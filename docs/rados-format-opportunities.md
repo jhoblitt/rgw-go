@@ -180,8 +180,11 @@ Add an entry whenever work meets a format cost, and update it when a measurement
   the replays left undone, each under its writer's op tag, `refused` or
   `pending`, which every write merges into under a compare of the value it
   read, and of the claim of a reader relisting the version, while one
-  does. An xattr, `rgw-go.prune-cursor`, holds the last
-  key a record write's prune examined. No radosgw format holds
+  does. A link that gives way to a removal whose DEL stays pending on the
+  version's data entry past its wait records that DEL as `stalled` under
+  the DEL's own prepare tag, keeping the OLH tag a record holds. An xattr,
+  `rgw-go.prune-cursor`, holds the last key a record write's prune
+  examined. No radosgw format holds
   this: the OLH log carries only the class's link, unlink and
   instance-removal ops
   ([cls_rgw_types.h:512-517](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw_types.h#L512-L517),

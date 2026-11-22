@@ -8110,9 +8110,17 @@ differ, rgw-go does the following.
   version whose object lock holds"). For each, the replay records the
   version in an rgw-go object before its head op, so before the trim that
   drops the removal from the OLH log (`applyOLHLog`,
-  `internal/driver/olh_head.go`). A keep is recorded only once an rgw-go
-  replay of the key runs: a writer whose gateway stops between its unlink
-  and its replay, whose request ends with its unlink in flight, or whose own
+  `internal/driver/olh_head.go`). A third case is a linker's: the relist
+  or the lifecycle transition's link that gives way to a removal whose DEL
+  is still pending on the version's data entry after its wait, a remover
+  stalled or stopped after its prepare ("A replay keeps a version a link
+  lists again after it read the log"), leaves the version stored and
+  unlisted and records it before it answers (`recordGaveWay`,
+  `internal/driver/link_removal.go`). `keepCurrent`'s give-way records its
+  version too, which the transition's link has listed: listed, and not
+  current under the OLH entry that names it. A keep is recorded only once
+  an rgw-go replay of the key runs: a writer whose gateway stops between its
+  unlink and its replay, whose request ends with its unlink in flight, or whose own
   replay runs out of passes leaves its removal logged, and nothing is
   recorded until a later request of the key, a read of its name, a write or
   a delete, replays the log and keeps the version. Until then, where the
@@ -8123,22 +8131,44 @@ differ, rgw-go does the following.
     with `%`, `/` and NUL percent-encoded, joined by `/`, so that no key
     holds the NUL at which librados cuts an omap listing's start key
     (`docs/cgo-limitations.md`, "go-ceph cuts object names at a NUL byte").
-    Each value is a JSON record of when a replay last changed it, of the
-    OLH tag that replay read the log under, of the removals of the version
-    the replays left undone, each under the op tag of the writer that
-    logged it, and, while a reader relists the version, of that reader's
-    claim. A removal is `refused` when the write tag its writer held it to
-    refused it, in that writer's own replay or in its check after it, and
+    Each value is a JSON record of when a replay or a linker last changed
+    it, of the OLH tag that writer read the version's removal or its own
+    link under, of the removals of the version they left undone, each under
+    the op tag of the writer that logged it, and, while a reader relists the
+    version, of that reader's claim. A removal is `refused` when the write
+    tag its writer held it to refused it, in that writer's own replay or in
+    its check after it, and
     `pending` when a replay kept another writer's removal for the
     version's lock; that writer's check after its replay takes it out of
-    the record, or marks it `refused` when it refuses it. Every write reads
-    the record and merges into it under a compare of the value read, and
-    reads and merges again when another write landed in between: a refusal
-    replaces what the record holds under its op tag, and a pending removal
-    is added only where it holds none, so no replay drops or changes a
-    removal another replay recorded. A replay whose merge leaves the
-    removals and the OLH tag as they were writes nothing, so replays of one
-    log entry, readers following the key among them, write its record once
+    the record, or marks it `refused` when it refuses it. A linker's
+    give-way records the DEL it gave way to as `stalled` under the DEL's
+    own prepare tag: a removal undone that its remover may still carry out.
+    That tag names no writer's op tag, so no writer's check reads it as its
+    own; the stalled removal keeps a relist from listing the version first,
+    which would only give way to the same DEL, and keeps the record from
+    the prune while the version is stored, for a reader to act on. A
+    record that exists keeps the OLH tag it holds, whatever it holds, and
+    only one a write makes takes that writer's: a replay's is the tag its
+    unlink was sent under, and a linker's give-way's the tag it held when it
+    decided to link, read before its link, which is the tag the relist lists
+    the version under, the one the transition read its epoch under, or the
+    one `keepCurrent`'s round read. Each is the generation the version's
+    instance epoch belongs to; a tag read later may be that of an OLH
+    cleared and made again since, under which the reader would take the
+    version for one of the current OLH and link it current over a newer
+    write. So every writer of the record follows that one rule, and a record
+    written with no tag at all keeps none, which the reader reads as the
+    current generation's. A version's instance epoch carries no record of
+    its own generation, so a record with no tag, and a relist that reads the
+    listing alone, can still place such a version over a newer write; task
+    V35 places a version by the generation its epoch belongs to. Every write
+    reads the record and merges into it under a compare of the value read,
+    and reads and merges again when another write landed in between: a
+    refusal replaces what the record holds under its op tag, and a pending
+    or stalled removal is added only where it holds none, so no writer
+    drops or changes a removal another recorded. A write whose merge leaves
+    the removals as they were writes nothing, so replays of one log entry,
+    readers following the key among them, write its record once
     rather than contend on it until one runs out of its tries and its
     request fails. A record written before records named their removals
     counts as one pending removal of a writer it does not name. radosgw
@@ -8157,22 +8187,144 @@ differ, rgw-go does the following.
     once its listing reads empty and before its multipart abort, read the
     object (`relistUnlisted`, `internal/driver/unlisted.go`). A version
     recorded at least 512 s before, the relist's backstop, that is still
-    stored and unlisted is claimed and listed again by the relist a refused
+    stored and unlisted is claimed. Each DEL pending on its data entry past
+    the shard's tag timeout, 120 s by default, is then canceled, as the
+    multipart abort cancels one and as the class's `dir_suggest_changes`
+    drops one
+    ([cls_rgw.cc:2283-2299](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L2283-L2299),
+    [cls_rgw.cc:2453-2469](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2453-L2469)),
+    a remover's whose gateway stopped after its prepare, to which the relist
+    would give way again (`clearStaleRemovals`,
+    `internal/driver/link_removal.go`), once the reader has fenced its
+    remover (below). While a younger DEL is pending the reader gives its
+    claim back, logs that it leaves the version, and lists nothing, for the
+    next pass. The 512 s settle is past the default tag timeout, so the DEL
+    a linker's give-way met is stale by then unless a later removal sent
+    another. The version is then listed again by the relist a refused
     removal runs: a newer version of its name recorded and held out of the
     listing listed again first, then current at a fresh epoch when no
     version of its name newer than it is listed, and otherwise at its own
     epoch below the newest, the null version's data as its own relist links
-    it. The record of a version listed, gone or without its head is
-    removed. The record of one the relist listed loses the refused removals
-    it named when the reader claimed it, and is removed once it names no
-    other removal; a pending removal, named then or merged in since, stays
-    with its record, without the claim, since its writer's check reads it to
+    it. The record of a version gone or without its head is removed, and so
+    is that of a version listed, but for one whose record names a stalled
+    removal: that is `keepCurrent`'s, whose version the transition's link
+    listed and left not current. The reader claims that record, fences and
+    cancels as above, and, while the OLH entry, read under its claim, names
+    the version under the OLH tag the record holds, links it current by
+    `keepCurrent`'s own link, which compares that entry and links nothing
+    over a newer write; otherwise it links nothing. It then removes the
+    record, unless a DEL younger than the tag timeout held it or a DEL sent
+    since made that link give way, a lost round that leaves the record,
+    that DEL merged in, for the next pass (`settleListed`,
+    `internal/driver/unlisted.go`). The record of one the relist listed
+    loses the refused removals it named when the reader claimed it, and the
+    stalled ones, whose DELs the reader canceled or found gone, and is
+    removed once it names no other removal; a pending removal, named then
+    or merged in since, stays with its record, without the claim, since its writer's check reads it to
     learn that a replay kept its removal, until that check takes it out, or
     the next pass or a prune takes the record once it is 512 s old, its
     version being listed (`takeListed`, `internal/driver/unlisted.go`). One
     the relist did not list gets its unclaimed record back for the next
     reader. A pass starts no relist past its stop time, and a bucket delete
     none more than 32 s after it began.
+  - Before it cancels a DEL the reader fences its remover: it gives the
+    version's head, the OLH head for the null version, a fresh write tag,
+    as an attribute write does, in one op that compares the tag it read and
+    keeps the head's mtime, with no index op (`fenceHead`,
+    `internal/driver/link_removal.go`). The version's data, its attrs but
+    `user.rgw.idtag`, its mtime and its index entry are left as they are,
+    and the tag radosgw then reads is one an attribute write could have
+    left. Every rgw-go removal of a version compares, in its head removal,
+    the write tag it read before its prepare, a head that carries none as
+    carrying none, so a remover that resumes after the cancel, one stalled
+    in RADOS or on a frozen gateway rather than stopped, removes nothing and
+    answers 409 ConcurrentModification, and the version keeps its head and
+    is listed: a live remover the reader misjudges is refused, not
+    half-applied. A fence that finds the head gone means that remover's head
+    removal landed first: the reader cancels nothing, links nothing and
+    drops the record, and the remover's completion removes the instance
+    entry. A fence that loses its compare to another write fences as well.
+  - What the fence costs is every other rgw-go request that still holds the
+    version's pre-fence write tag, which it refuses as an attribute write of
+    that version refuses them: a read of the version's head bytes answers
+    409 ConcurrentModification with no bytes, since a read of a head whose
+    state carries a write tag compares it, as radosgw's does
+    ([rgw_rados.cc:6597-6612](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6597-L6612),
+    [rgw_rados.cc:7211-7226](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7211-L7226));
+    a read of a head that carries none adds no compare, as radosgw's does
+    not either, so the fence does not refuse it, where it does refuse that
+    head's remover;
+    a conditional attribute write and a delete given its expected state
+    answer 409; and a CompleteMultipartUpload retry of a version an earlier
+    completion of that upload recorded answers NoSuchUpload for good, since
+    the write tag that completion froze on the upload's meta object is no
+    longer the head's and no retry refreshes it. The upload's abort is then
+    the exit: it judges a recorded version on its index entries, which a
+    fence writes no op of at all, so it removes a version no link of which
+    landed with its instance entry and retires the upload's parts, leaving
+    nothing unlisted, and answers 500 while a link of that version could
+    still land, which is while its pending modification stands. A version
+    an attribute write touched before the fence is the one state the abort
+    refuses outright: that write left the version's instance entry under
+    its own tag, which is no longer the head's either, so the abort answers
+    500 and removes nothing, the version's head, entry, listing and parts
+    and the upload's meta object all as they were, until a later write of
+    the version completes an index op of its own. Nothing is lost there,
+    where an abort that judged the head's tag alone retired the parts of a
+    version no listing named (entry "A CompleteMultipartUpload records
+    itself on the meta object before its head write"). A read is refused only where it reads the head bytes from
+    RADOS, which a GET does when it carries a Range header and when the
+    memory budget left its state no prefetch, and it loses nothing:
+    no byte of the body has gone out, since the head holds the object's
+    first bytes, and a read from a state taken after the fence succeeds.
+    What rgw-go adds is a gateway moving that tag with no client write to the
+    version, in a lifecycle pass, a DeleteBucket, a purge or a client's
+    delete of another version of the key; the alternative is the unfenced
+    remover above, which removes the version's head.
+  - A DEL is judged stale on the reader gateway's clock against the stamp
+    the OSD wrote at its prepare, where the class stamps and judges on the
+    OSD's clock alone
+    ([cls_rgw.cc:860](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L860) and
+    [cls_rgw.cc:2285-2290](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L2285-L2290),
+    [cls_rgw.cc:992](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L992) and
+    [cls_rgw.cc:2455-2460](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2455-L2460)),
+    so a gateway whose clock runs a tag timeout ahead of the OSDs' takes a
+    live DEL for a stale one. A head that carries no `user.rgw.idtag` at
+    all, which no release of radosgw or rgw-go leaves on a version it writes,
+    is fenced as any other: a version's removal keeps its guard with the attr
+    read as absent, which the OSD answers ENODATA and compares as empty
+    ([PrimaryLogPG.cc:6407](https://github.com/ceph/ceph/blob/v19.2.7/src/osd/PrimaryLogPG.cc#L6407),
+    [PrimaryLogPG.cc:6476](https://github.com/ceph/ceph/blob/v20.2.4/src/osd/PrimaryLogPG.cc#L6476)),
+    where radosgw drops the guard for an empty or faked tag
+    ([rgw_rados.cc:3201](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L3201),
+    [rgw_rados.cc:3298](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3298)).
+    An unversioned delete, of a key of a bucket never versioned, keeps
+    radosgw's rule: no record names such a key, so no reader fences it. The 512 s settle bounds how soon lifecycle's
+    pass and a bucket delete act after a give-way, but `listHeld`, the
+    relist's listing of a held version (entry "A relist lists again first
+    any newer version another refusal holds out of the listing"), reads a
+    record whatever its age, and the purge's reader cancels a DEL whatever
+    its age. On the `listHeld` path the true bound on a remover's pause
+    between its prepare and its head removal is the shard's tag timeout:
+    120 s by default, and 30 s while radosgw's quick tag timeout is set,
+    during a `radosgw-admin bucket check --check-objects --fix` and after
+    one that stopped before it set it back (entry "The admin index check
+    does not re-read every object's head"). The fence makes a remover that
+    pauses longer one that is refused.
+  - On a mixed fleet the fence does not reach radosgw's remover: its
+    removal compares no write tag in its head removal
+    ([rgw_rados.cc:6071-6080](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6071-L6080),
+    [rgw_rados.cc:6685-6694](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6685-L6694)),
+    so a radosgw remover that resumes after a reader canceled its DEL still
+    removes the head and answers success. The version is then left listed,
+    current, with no head, its instance entry in place and the OLH naming
+    it: a GET of the key answers 404 while the older version is stored and
+    listed, and the listings show the version. A second reader pass lists
+    nothing and drops the record, and the state stays. A later PutObject
+    links over it. The owner's deletes of both versions by id answer
+    success and leave the version's instance entry, so a DeleteBucket
+    answers 409 BucketNotEmpty, its index counting an entry no listing
+    shows, until the admin removal with `purge-objects`.
   - The 512 s is measured from the recording gateway's clock on the
     reader's, so it assumes clocks that agree within a few seconds, and it
     usually keeps a reader from relisting while the writer's own relist or
@@ -8225,9 +8377,15 @@ differ, rgw-go does the following.
     `purge-data`, list again every recorded version before they list the
     bucket, whatever the age of its record, since they remove everything,
     and so remove it with its head and tails (`PurgeBucket`,
-    `internal/op/adminpurge.go`). A failure to read the object is logged and
-    the purge goes on, leaving such a version as radosgw's purge does. A
-    bucket delete and the purge remove the object with the bucket.
+    `internal/op/adminpurge.go`). Their reader fences and cancels each DEL
+    pending on a recorded version's data entry whatever its age, since the
+    purge removes the version: the rule that leaves a removal that may still
+    be live protects a version that stays. A remover that resumes then finds
+    the head gone or fenced, or, its head removal landing first, leaves the
+    reader nothing to list, and either way nothing of the version is left.
+    A failure to read the object is logged and the purge goes on, leaving
+    such a version as radosgw's purge does. A bucket delete and the purge
+    remove the object with the bucket.
   - Not recorded, so found by no listing, lifecycle pass or bucket delete:
     a versioned write's version whose link's outcome is unknown, or whose
     removal after a failed link failed ("rgw-go removes the instance a
@@ -12581,9 +12739,9 @@ does the following.
   - when the meta object carries a completion record ("A
     CompleteMultipartUpload records itself on the meta object before its
     head write"), the head the record names, the recorded version read
-    without following the key's OLH, current or not; when it carries the
-    recorded tag and is a completed object, an unversioned head, the null
-    version, or a version whose link landed as the replay reads it, rgw-go
+    without following the key's OLH, current or not; when it is a completed
+    object, an unversioned head, the null version carrying the recorded tag,
+    or a version whose link landed as the replay reads it, rgw-go
     removes the meta object alone, behind its version and with its own size
     off the quota cache, lists no part and queues nothing, and answers 204,
     as
@@ -12593,7 +12751,28 @@ does the following.
     412, is removed first, its instance entry and then its head, its parts
     to the GC, and the abort goes on as for an upload never completed,
     where the PR's abort leaves that version unlisted with the upload's
-    parts. It is removed only once no link of it can land: the key's OLH
+    parts. An attribute write of the object — a PutObjectAcl,
+    PutObjectTagging, PutObjectRetention or PutObjectLegalHold, or a
+    lifecycle transition — completes the version's instance entry under a
+    fresh tag and writes the head's `user.rgw.idtag` from that tag in one op,
+    so neither carries the completion's tag afterwards; rgw-go then judges
+    the version by the head's live tag and the data of the list entry at its
+    epoch, as a completion that finds no record links the version it finds
+    (`linkRecorded`, `internal/driver/mp_complete.go`), and the linked
+    version's upload is still the one whose abort removes the meta object
+    alone while the unlinked version's is still reclaimed, where judging
+    such an entry by the recorded tag alone leaves both uploads no exit at
+    all. The recorded tag decides something narrower: whether a **replay**
+    may answer success for the version. A replay of a head that no longer
+    carries it answers 404 NoSuchUpload for good and links nothing, since
+    the head at the recorded instance is all that says the recorded
+    completion wrote the object, and for the null version that head is the
+    key's own, which every later write of the key replaces in place. It
+    does not say what the **abort** may retire, which the version's index
+    entries say, so an abort judges by the live tag where a replay may not,
+    and a completion whose own entry no longer names it is never answered
+    as written. An unlinked version is removed only once no link of it can land:
+    the key's OLH
     head carries no pending
     modification younger than `rgw_olh_pending_timeout_sec`, an hour by
     default, and the name's OLH log names no op on the version, both read
@@ -13497,7 +13676,8 @@ does the following.
     request's replay read before the refused replay trimmed it. The delete
     answers ConcurrentModification, so no delete was acknowledged. The
     version stays listed when the relist links before that other replay's
-    removal begins, and lands in the window below when it links after;
+    removal begins, and the relist gives way to that removal once its
+    prepare has landed (the window below);
   - the lifecycle transition's link and `keepCurrent`'s. Each reads the
     OLH entry, gives way while its log holds a removal of the version that
     no later link of its data drops, and compares that entry in its link (`linkTransition`,
@@ -13535,34 +13715,89 @@ does the following.
   and counted in the bucket's stats, in rgw-go as in radosgw, whose
   `set_attrs` cancels at the same version; this is tracked by V26.
 
-  One window stays, between the removal's prepare and its index
-  completion; plan task V25 tracks it. A link landing there finds the
-  instance entry still in place, or, where another removal of the version
-  has completed first, the placeholder entry the prepare wrote under its
-  pending tag, and lists the version; the completion then removes the
-  entry from under the list entry the link wrote. That leaves radosgw's
-  state: a list entry naming nothing and, for a link that logged a
-  LINK_OLH, the OLH naming the version, after which the key takes no write
-  that would become current. Every linker of an existing version reaches
-  it:
-  - a CompleteMultipartUpload retry's link, which gives way to nothing: its
-    version listed, current, with no head, and once the next replay runs
-    the OLH naming it;
-  - a relist after a refused removal, which gives way while the removal is
-    in the log: the refused delete's own replay trims it before the relist
-    runs, so another request's removal already prepared is not seen, and
-    the version is left listed with no head, at its own epoch below a newer
-    version, or current at a new epoch, which the next replay makes the OLH
-    name; the delete answered ConcurrentModification;
-  - the lifecycle transition's link and `keepCurrent`'s, which give way
-    the same way: the removal stays in the log until after the replay that
-    carries it out has awaited its completion (`completeDelSync`,
-    `internal/driver/indexop.go`), but a second replay of the same removal
-    can trim it while the first one's completion is still to land. The
-    version is left listed, with no head, and the transition notified;
-  - radosgw's links, which carry neither guard nor compare: its PutObject
-    naming a version's id leaves what the retry leaves, its transition what
-    rgw-go's transition leaves.
+  A window stays between the removal's prepare and its index completion. A
+  link landing there finds the instance entry still in place, or, where
+  another removal of the version has completed first, the placeholder entry
+  the prepare wrote under its pending tag, and lists the version: the class's
+  link refuses only a missing entry and never reads its `exists`
+  ([cls_rgw.cc:1668-1688](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1668-L1688),
+  [cls_rgw.cc:1809-1829](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1809-L1829);
+  [cls_rgw.cc:851-867](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L851-L867),
+  [cls_rgw.cc:983-999](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L983-L999)).
+  The completion then removes the entry from under the list entry the link
+  wrote, which leaves radosgw's state: a list entry naming nothing and, for
+  a link that logged a LINK_OLH, the OLH naming the version, after which the
+  key takes no write that would become current. A removal can be there with
+  its log entry gone: the refused delete's own replay trims its removal
+  before its relist runs while another request's replay of it has sent its
+  prepare, and a second replay of a removal can trim it while the first
+  one's completion is still to land.
+
+  So every rgw-go linker of a version written before, a relist's, a
+  retry's or a transition's, reads the version's data entry, the null
+  version's for the null data, after its own last write to it and before
+  its link (`linkEntry`, `internal/driver/link_removal.go`):
+  the relist at epoch 0 and below a newer version, after its reset; the
+  CompleteMultipartUpload retry, after it completes the entry; the lifecycle
+  transition, after its index completion; and `keepCurrent`.
+  - An entry that does not exist names no data, a placeholder or a
+    completed DEL with another op still pending, and the linker gives way
+    at once.
+  - A pending DEL is a removal between its prepare and its completion. The
+    linker waits it out, a conditional link's backoffs, 318-635 ms in all,
+    the entry read again after each, and gives way once the removal has
+    completed. A DEL still pending after them is given way to, whatever its
+    age: a removal stalled in RADOS and one whose gateway stopped are not
+    told apart before the shard's tag timeout, 120 s by default, and waiting
+    that long would hold a CompleteMultipartUpload or a lifecycle pass two
+    minutes a version. No linker cancels the DEL or links over it.
+  - A pending op of any other kind, such as an attribute write's, is no
+    reason to wait.
+  - The link's op compares the entry as read, an OMAP_CMP beside the one of
+    the OLH entry the relist's, the transition's and `keepCurrent`'s links
+    already compare, so a prepare landing after the read refuses the link
+    with nothing linked; the linker's next round, under its existing bound,
+    reads the DEL. The retry reads again within the same wait.
+  - The relist also reads the version's head after the entry, the OLH
+    head's null data for the null version, and links nothing once it is
+    gone.
+
+  A write's own first link is not among them. A named version's needs
+  neither the wait nor the compare, as no client knows its id before the
+  link. A null write's, a PutObject's, a CopyObject's of the null version
+  onto itself and a CompleteMultipartUpload's first link, links with no
+  entry to compare, and a delete naming `versionId=null` can land in its
+  window on rgw-go alone (entry "A versioned write whose version a delete
+  removes before its link succeeds").
+
+  A linker that gives way answers as its give-way to a logged removal does:
+  the relist links nothing and its delete answers ConcurrentModification;
+  the retry answers InternalError with the upload's meta object kept, since
+  success would answer for a version a delete is removing and would retire
+  the record of parts a stopped remover may have left stored; the transition
+  and `keepCurrent` answer NoSuchKey, with no `keepCurrent` and no
+  notification. The version is left as its removal leaves it: removed, or,
+  where the remover stopped after its prepare, stored under a DEL no one
+  completes, unlisted, or for `keepCurrent` listed and not current. The
+  relist and the transition record such a version for lifecycle and a
+  bucket delete, which fence its remover, cancel that DEL once it is past
+  the tag timeout and list the version again; `keepCurrent` records its
+  version, which they link current by `keepCurrent`'s own link while the
+  OLH entry names it under the record's tag (entry "Lifecycle and a bucket
+  delete list again a version a replay left unlisted"). A give-way on a
+  version the relist links that is not its own, the one a null delete
+  marker demoted, is a lost round and records nothing. The retry records
+  nothing, as its meta object names the version and the upload's abort
+  removes it once it has canceled the ops pending past the tag timeout. Until then the version is out of every
+  listing, as one a relist that ends before its link leaves. Nothing is
+  written that radosgw does not write: the compares are steps in the link's
+  own op, the waits only read, and the records go to rgw-go's own object.
+  radosgw's links carry neither the wait nor the compare, and its replay
+  compares nothing, so on a mixed fleet the window stays for its links as
+  for an rgw-go null write's first link: its PutObject naming a version's
+  id leaves the version listed, current, with no head,
+  and the OLH naming it once the next replay runs; its transition leaves the
+  version listed with no head, and notified.
 
   On a mixed fleet, rgw-go cannot change radosgw's side:
   - radosgw's replay removes the version whenever it has read the removal,
@@ -13575,6 +13810,14 @@ does the following.
     the version again without logging. rgw-go's replay of that delete then
     finds the version listed and keeps it, though the delete was answered:
     the version stays stored and listed, noncurrent.
+  - radosgw's removal prepares with no compare, so only it can leave a DEL
+    on a listed version. One whose gateway stopped there, on the version a
+    null delete marker demoted, is not recorded: the null relist's link of
+    that version gives way, a lost round, and a reader cancels DELs on its
+    own record's version alone, so the null relist loses every round to it,
+    at the refusal and at every pass after, until the DEL is gone. Until
+    then the null delete marker stays over the key, which reads as deleted,
+    and the null data stays unlisted under its own record.
 - **rgw-go removes the instance a failed versioned write made.** A
   versioned write writes its version's head and completes the version's
   instance entry in the bucket index before it links the version under the
@@ -13747,6 +13990,25 @@ does the following.
   completion, which answers InternalError, as it answers when it finds the
   version's entry gone before its link (entry "A CompleteMultipartUpload
   records itself on the meta object before its head write").
+
+  The delete can also land inside the null write's window, its removal's
+  prepare after the write's index completion and its index completion
+  after the write's link. The write's link is `setOLH` with no entry to
+  compare (`internal/driver/put_versioned.go`), unlike the linkers of a
+  version written before (entry "A replay keeps a version a link lists
+  again after it read the log"), and the class's link takes the entry the
+  prepare left in place, as it never reads its `exists`. The write answers
+  success, its replay dropping the removal as one a later link follows;
+  the removal, past its compare, takes the OLH head's null data and the
+  entry; the delete answers success. That leaves the key listed with the
+  null version current over no data, the OLH naming it, and a stat of the
+  key answers that it exists, with size 0 and no ETag. With versioning
+  enabled again a PutObject of the key fails NoSuchKey and leaves the key
+  as it was; a null PutObject under suspension succeeds and leaves two list
+  entries for the null version, both flagged current. A delete naming
+  `versionId=null` reaches it on rgw-go alone; the null delete marker and
+  lifecycle's expiration remove the null data through the same removal.
+  Task V33 changes it.
 
   A delete that carries conditions on the version it replaces has no
   write-first order: If-Match, `x-amz-if-match-size` or
@@ -14432,16 +14694,19 @@ does the following.
     version is held so when it is newer than the one being listed again, its
     head and instance record are there and its list entry is not, the
     bucket's record of unlisted versions names a refused removal of it and
-    none pending (entry "Lifecycle and a bucket delete list again a version
-    a replay left unlisted"), and the OLH log no longer holds its removal. A
-    removal is refused when the write tag its writer held it to refused it,
+    none pending or stalled (entry "Lifecycle and a bucket delete list again
+    a version a replay left unlisted"), and the OLH log no longer holds its
+    removal. A removal is refused when the write tag its writer held it to
+    refused it,
     in that writer's own replay or in its check after it: that writer
     removes nothing more, so the version is listed first whatever its
     lock. A removal a replay kept for the version's lock is
     pending until its writer's check after its own replay ends, and a
     version with a pending removal is never listed first, whatever its lock
-    now: that check still decides it. A record written before records named
-    their removals counts as one with a pending removal.
+    now: that check still decides it. Nor is one whose record names a
+    stalled removal, a DEL a linker gave way to, which a lifecycle pass or a
+    bucket delete cancels. A record written before records named their
+    removals counts as one with a pending removal.
     The relist lists the newest such version through the relist a reader of
     its record runs, under the claim it takes on that record, whatever the
     record's age: one listed, gone or without its head since is left as it
@@ -14537,6 +14802,30 @@ does the following.
       reads empty, or a purge lists it again, and then it lists below the
       relisted version, which stays current over it until the key's next
       write.
+    - So is a held version with a DEL pending on its data entry, in two
+      cases. The reader inside the relist leaves, logged, one whose DEL is
+      younger than the tag timeout, a removal that may still be live, and a
+      later relist of an older version lists it first once that DEL is past
+      the tag timeout. One whose own relist, run inside, gives way to a DEL
+      sent after the reader's fence and cancel is recorded with that DEL
+      `stalled`, and then no later relist lists it first: only a lifecycle
+      pass, a bucket delete once its listing reads empty, or a purge lists it
+      again. The first takes a remover of the held version stopped or
+      stalled after its prepare within the tag timeout of a refused delete
+      of an older version of the key, so two refused guarded deletes of one
+      key, lifecycle's expirations among them; the second, a removal of the
+      held version whose prepare lands inside the relist and stays past its
+      wait. The older version's relist links its own current at a fresh
+      epoch, and the held version is then listed below it, which stays
+      current over it until the key's next write. With v1, v2 and v3
+      written, v3's delete refused and its relist ended before its link, and
+      a remover of v3 stopped after its prepare, a refused delete of v2
+      within the tag timeout leaves v2 current and v3 in no listing; a
+      lifecycle pass 512 s later cancels the DEL and lists v3 below v2, so
+      the key lists v2, v3 and v1 and reads v2 until its next write. The
+      older version's relist goes on rather than end there, which would
+      leave it unlisted until a pass even where the remover is live and its
+      removal then completes.
     - A newer version whose remover's replay comes after the wait and then
       refuses its removal is listed below the relisted version, as before.
     - A lifecycle pass or a bucket delete that lists a version again keeps,
