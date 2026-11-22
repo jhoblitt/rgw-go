@@ -35427,14 +35427,29 @@ Every new entry adds its row to this table, in document order.
     operators hold when any pair differs, and its Null ignores its
     values](#squids-negated-condition-operators-hold-when-any-pair-differs-and-its-null-ignores-its-values)").
 - **Releases:** v20.2.4; v19.2.7 differs as above.
-- **rgw-go:** reproduces it: `tags.ParseHeader` keeps a repeated key
-  (`internal/tags/tags.go`), and `requestTagKeys` adds each pair
-  (`internal/authz/env.go`), so on Tentacle a negated string operator on
-  the key as written is false for such a request, in an Allow and in a
-  Deny. On Squid, for the key as written, it holds, as Squid's radosgw's
-  does. In a Deny on the key in another ASCII case, which the IAM User Guide
-  gives no answer for there, it holds on both releases (`docs/differences.md`,
-  "A Deny's condition key names match whatever their case").
+- **rgw-go:** does not reproduce it in a Deny, and reproduces it in an
+  Allow. Every write that stores an `x-amz-tagging` header refuses one that
+  names a key twice before it is authorized, 400 InvalidArgument
+  (`requestTags`, `internal/s3/putobject.go`; `docs/differences.md`, "A tag
+  set that names a key twice is refused"), so its checks hold no
+  `s3:RequestObjectTag` key with several values. A key with several values
+  still reaches a check from a stored tag set, an object's that radosgw
+  stored, under `s3:ExistingObjectTag/<key>` and `s3:ResourceTag/<key>`, or
+  a bucket's, under `s3:ResourceTag/<key>`, and from the header of a
+  CopyObject that keeps its source's metadata, which stores no tags from it
+  and is served as before, on its s3:PutObjectTagging check, which radosgw
+  does not make. There a Deny's negated string or ARN operator holds where
+  one value alone makes it hold, on both releases
+  (`policy.Condition.EvalFor`, `internal/policy/condition.go`;
+  `docs/differences.md`, "A Deny's typed condition on a repeated key holds
+  where any of its values makes it hold, and so does its negated string or
+  ARN condition"), and an Allow's keeps each release's reading, so on
+  Tentacle it is false for a key with a value that matches beside one that
+  does not, as Tentacle's radosgw's is. Keys that differ only in case are
+  two keys, as Amazon S3's are case-sensitive, and a Deny on the key in
+  another ASCII case holds where Amazon S3's answer for the spelling it does
+  not name holds (`docs/differences.md`, "A Deny's condition key names match
+  whatever their case").
 - **Upstream:** pending: sent to rgw-bug-reproduction. The root, a tag set
   that keeps a repeated key, is reported as [#58373](https://tracker.ceph.com/issues/58373) and [#73329](https://tracker.ceph.com/issues/73329).
 - **Found:** phase 2 task S10's adversarial review, 2026-11-19, probing a
@@ -36025,8 +36040,8 @@ Every new entry adds its row to this table, in document order.
 ## radosgw's typed condition operators read one value of a repeated tag key
 
 - **Kind:** defect, possibly security-relevant, conditional on a Deny or an
-  Allow with a typed condition operator over a request or existing object
-  tag key.
+  Allow with a typed condition operator over a request, existing object or
+  resource tag key.
   Unreproduced on radosgw: derived from the source.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - `set_from_string` adds every pair of a tag header, and
@@ -36040,6 +36055,15 @@ Every new entry adds its row to this table, in document order.
     a stored one as one `s3:ExistingObjectTag/<key>`
     ([rgw_op.cc:708-725](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L708-L725),
     [rgw_op.cc:738-755](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L738-L755)).
+  - A bucket's tag set repeats a key the same way: PutBucketTagging
+    rebuilds its body's tags through `check_and_add_tag`
+    ([rgw_rest_s3.cc:876-921](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L876-L921),
+    [rgw_rest_s3.cc:950-995](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L950-L995);
+    [rgw_tag_s3.cc:32-53](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_tag_s3.cc#L32-L53),
+    [rgw_tag_s3.cc:32-53](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_tag_s3.cc#L32-L53)),
+    and `rgw_iam_add_buckettags` adds each pair as `s3:ResourceTag/<key>`
+    ([rgw_op.cc:747-754](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L747-L754),
+    [rgw_op.cc:777-784](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L777-L784)).
   - `Condition::eval` takes one value of the key, `env.find(key)`'s
     ([rgw_iam_policy.cc:856](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L856),
     [rgw_iam_policy.cc:880](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L880);
@@ -36058,18 +36082,37 @@ Every new entry adds its row to this table, in document order.
   - Amazon S3 refuses such a tag set: "Tags that are associated with an
     object must have unique tag keys"
     ([object-tagging.md:6](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/object-tagging.md?plain=1#L6), in the user
-    guide's archived source).
+    guide's archived source), and of a bucket's, "Keys must be unique within
+    a tag set"
+    ([CostAllocTagging.md:23](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/CostAllocTagging.md?plain=1#L23)).
   - The negated string operators over the same key are the entry
     "[radosgw evaluates a repeated x-amz-tagging key as one multivalued
     s3:RequestObjectTag condition
     key](#radosgw-evaluates-a-repeated-x-amz-tagging-key-as-one-multivalued-s3requestobjecttag-condition-key)",
     at the same sink.
 - **Releases:** v19.2.7 and v20.2.4; older releases not checked.
-- **rgw-go:** reproduces it: `tags.ParseHeader` keeps a repeated key
-  (`internal/tags/tags.go`), and `policy.Env.Find` returns the one value
-  each release's `find` returns (`internal/policy/env.go`), on PutObject,
-  CreateMultipartUpload and a CopyObject under the REPLACE metadata
-  directive. Plan task S16 fixes rgw-go's side.
+- **rgw-go:** does not reproduce it in a Deny. Every write that takes a
+  tag set from the request refuses one that names a key twice, PutObject,
+  UploadPart, UploadPartCopy, a CopyObject under the REPLACE metadata
+  directive and CreateMultipartUpload with 400 InvalidArgument before they
+  are authorized, and PutObjectTagging and PutBucketTagging with 400
+  InvalidTag (`tags.Set.CheckUniqueKeys`, `internal/tags/tags.go`), so no
+  check of a write that stores the header holds a repeated request key, and
+  rgw-go accepts no tag set from a request that repeats a key. A set
+  radosgw stored with a repeated key survives rgw-go's writes that carry a
+  stored set forward: a CopyObject that keeps its source's metadata copies
+  its source's set as it is (`copyAttrs`, `internal/driver/copy.go:192`),
+  and a CompleteMultipartUpload stores the set of an upload radosgw created
+  with one (`internal/driver/mp_complete.go:423`). A Deny's typed operator
+  over a key with several values, from such a set, an object's or a
+  bucket's, or from the header of a CopyObject that keeps its source's
+  metadata on its s3:PutObjectTagging check, holds where any one value makes
+  it hold (`policy.Condition.EvalFor`, `internal/policy/condition.go`).
+  An Allow's reads the one value each release's `find` returns
+  (`policy.Env.Find`, `internal/policy/env.go`), as radosgw's does
+  (`docs/differences.md`, "A tag set that names a key twice is refused", "A
+  Deny's typed condition on a repeated key holds where any of its values
+  makes it hold, and so does its negated string or ARN condition").
 - **Upstream:** pending: sent to rgw-bug-reproduction. The root, a tag set
   that keeps a repeated key, is reported as [#58373](https://tracker.ceph.com/issues/58373) and [#73329](https://tracker.ceph.com/issues/73329).
 - **Found:** phase 2 task S13's adversarial review, 2026-11-20, probing a
