@@ -148,8 +148,8 @@ var _ = Describe("a stored tag set that repeats a key", func() {
 				Expect(f.getObject(bob(), "polbkt", "r12")).To(MatchError(op.ErrAccessDenied), "no value over 5")
 			})
 
-			// A bucket's tag set may repeat a key too: radosgw's
-			// PutBucketTagging and rgw-go's take one, and the key reaches a
+			// A bucket's tag set radosgw stored may repeat a key too:
+			// radosgw's PutBucketTagging takes one, and the key reaches a
 			// bucket check as one s3:ResourceTag key of several values.
 			It("refuses a bucket check under a Deny on a bucket tag key either value meets, in either order", func() {
 				f.setPolicy("priv", doc(numeric("Deny", "s3:ListBucket", "s3:ResourceTag/level", "arn:aws:s3:::priv")))

@@ -173,6 +173,26 @@ var _ = Describe("InitMultipart", func() {
 			Expect(stub.CreateUploadCallCount()).To(Equal(1))
 		})
 	})
+	It("runs Precheck once the bucket is loaded and before the requester is authorized, its error ending the request", func(ctx SpecContext) {
+		authz := &opfakes.FakeAuthorizer{}
+		f.env.Authz = authz
+		stub := &opfakes.FakeMultipartStore{}
+		stub.CreateUploadReturns(&op.Upload{ID: "2~x"}, nil)
+		f.env.Multipart = stub
+		calls := 0
+		precheck := func(context.Context, *op.InitMultipart) error { calls++; return op.ErrInvalidArgument }
+		Expect(op.Run(ctx, &op.InitMultipart{Precheck: precheck}, f.req(http.MethodPost, "nope", "k"))).To(MatchError(op.ErrNoSuchBucket))
+		Expect(calls).To(BeZero(), "a missing bucket answers first")
+		Expect(op.Run(ctx, &op.InitMultipart{Precheck: precheck}, f.req(http.MethodPost, "plain", "k"))).To(MatchError(op.ErrInvalidArgument))
+		Expect(calls).To(Equal(1))
+		Expect(authz.Invocations()).To(BeEmpty(), "no check is made")
+		Expect(stub.CreateUploadCallCount()).To(BeZero())
+		pass := func(context.Context, *op.InitMultipart) error { calls++; return nil }
+		Expect(op.Run(ctx, &op.InitMultipart{Precheck: pass}, f.req(http.MethodPost, "plain", "k"))).To(Succeed())
+		Expect(calls).To(Equal(2))
+		Expect(authz.VerifyBucketCallCount()).To(Equal(1))
+		Expect(stub.CreateUploadCallCount()).To(Equal(1))
+	})
 	It("creates nothing for a requester refused write permission", func(ctx SpecContext) {
 		stub := &opfakes.FakeMultipartStore{}
 		f.env.Multipart = stub

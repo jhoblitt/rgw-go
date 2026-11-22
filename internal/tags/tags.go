@@ -73,6 +73,26 @@ func (s *Set) Add(key, value string, limit int) error {
 // Len is the number of tags, RGWObjTags::count.
 func (s Set) Len() int { return len(s.Tags) }
 
+// CheckUniqueKeys returns ErrInvalidTag when two of the set's tags have the
+// same key, compared byte for byte. Amazon S3 refuses such a set: "Tags that
+// are associated with an object must have unique tag keys"
+// (https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/object-tagging.md?plain=1#L6),
+// and "The key and values are case sensitive"
+// (https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/object-tagging.md?plain=1#L8),
+// so keys that differ only in case are two keys. radosgw's multimap takes
+// it, and Add, ParseHeader, ParseXML and Decode take it as radosgw does: a
+// write that takes a tag set calls this, and a stored set is read whatever
+// its keys.
+func (s Set) CheckUniqueKeys() error {
+	t := s.ordered()
+	for i := 1; i < len(t); i++ {
+		if t[i].Key == t[i-1].Key {
+			return fmt.Errorf("%w: key %q named twice", ErrInvalidTag, t[i].Key)
+		}
+	}
+	return nil
+}
+
 // insert adds a tag where std::multimap::insert puts it: after every tag
 // whose key does not sort after it.
 func (s *Set) insert(key, value string) {

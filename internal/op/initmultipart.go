@@ -31,6 +31,10 @@ type InitMultipart struct {
 	// as the object's (UploadParams), each nil for none.
 	Retention *meta.ObjectRetention
 	LegalHold *meta.ObjectLegalHold
+	// Precheck, when set, refuses from the request alone what rgw-go refuses
+	// before the requester is authorized, where radosgw reads every parameter
+	// once authorized (Params): Init calls it once the bucket is loaded.
+	Precheck func(ctx context.Context, o *InitMultipart) error
 	// Defaults, when set, is the protocol's get_encryption_defaults, the first
 	// thing get_params does and so the first thing RGWInitMultipart::execute
 	// reads: Execute calls it once the placement is checked, ahead of the
@@ -66,11 +70,19 @@ func (o *InitMultipart) Action() policy.Action { return policy.S3PutObject }
 // OpMask is RGW_OP_TYPE_WRITE.
 func (o *InitMultipart) OpMask() uint32 { return OpTypeWrite }
 
-// Init is init_permissions' load of the bucket, a missing one NoSuchBucket.
-// Its check of the destination placement waits for the requester to be
-// authorized, as nothing the bucket holds is checked before (Execute;
-// docs/differences.md).
-func (o *InitMultipart) Init(ctx context.Context, r *Request) error { return loadBucket(ctx, r) }
+// Init is init_permissions' load of the bucket, a missing one NoSuchBucket,
+// then Precheck. Its check of the destination placement waits for the
+// requester to be authorized, as nothing the bucket holds is checked before
+// (Execute; docs/differences.md).
+func (o *InitMultipart) Init(ctx context.Context, r *Request) error {
+	if err := loadBucket(ctx, r); err != nil {
+		return err
+	}
+	if o.Precheck != nil {
+		return o.Precheck(ctx, o)
+	}
+	return nil
+}
 
 // VerifyPermission is RGWInitMultipart::verify_permission
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L6271-L6286 at v19.2.6,

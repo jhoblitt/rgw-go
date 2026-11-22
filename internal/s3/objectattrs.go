@@ -58,7 +58,9 @@ func putObjectACL(ctx context.Context, w http.ResponseWriter, r *op.Request) err
 // once the requester is authorized, the body read through what
 // authentication left in r.Body to its final Read, a body longer than
 // rgw_max_put_param_size InvalidRange, and the document parsed into at most
-// ten tags, its errors mapped through authz.ErrorFor; 200 with no body
+// ten tags, a set naming a key twice refused as Amazon S3 refuses it and
+// radosgw does not (tags.Set.CheckUniqueKeys; docs/differences.md), its errors
+// mapped through authz.ErrorFor; 200 with no body
 // (send_response
 // https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_s3.cc#L817-L825,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L899-L907;
@@ -70,6 +72,9 @@ func putObjectTags(ctx context.Context, w http.ResponseWriter, r *op.Request) er
 			return err
 		}
 		set, err := tags.ParseXML(body, tags.MaxObjectTags)
+		if err == nil {
+			err = set.CheckUniqueKeys()
+		}
 		if err != nil {
 			return authz.ErrorFor(err)
 		}
