@@ -5863,8 +5863,70 @@ rgw-go does the following.
   adds the environment's keys in radosgw's order, its tag keys at each
   op's own point. A radosgw built with another libstdc++, such as a Squid
   built with GCC 12 or later, which reads as Tentacle does, can read
-  another value. Only tag keys repeat, from a tag set or an
-  `x-amz-tagging` header that names a key twice.
+  another value. Only tag keys repeat, from a tag set that names a key
+  twice: an object's that radosgw stored, under
+  `s3:ExistingObjectTag/<key>` and `s3:ResourceTag/<key>`, a bucket's,
+  which PutBucketTagging takes on both gateways, under
+  `s3:ResourceTag/<key>`, or a request's `x-amz-tagging`, under
+  `s3:RequestObjectTag/<key>`. An Allow reads that one value; a Deny reads
+  every value (below).
+- **A Deny's typed condition on a repeated key holds where any of its
+  values makes it hold, and so does its negated string or ARN condition.**
+  radosgw's Numeric, Date, Bool, BinaryEquals, IpAddress and NotIpAddress
+  operators convert the one value `env.find` gives
+  ([rgw_iam_policy.cc:880](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L880),
+  [rgw_iam_policy.cc:900](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L900);
+  `docs/ceph-upstream-bugs.md`, "[radosgw's typed condition operators read
+  one value of a repeated tag
+  key](ceph-upstream-bugs.md#radosgws-typed-condition-operators-read-one-value-of-a-repeated-tag-key)"),
+  so a stored tag set that repeats a key with a value a Deny names and one
+  it does not escapes the Deny where the release reads the second. Its
+  negated string and ARN operators, `StringNotEquals`,
+  `StringNotEqualsIgnoreCase`, `StringNotLike`, `ArnNotEquals` and
+  `ArnNotLike`, compare every value, and on Tentacle hold only where no
+  value matches a condition value
+  ([rgw_iam_policy.cc:910-912](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L910-L912),
+  [rgw_iam_policy.h:514-525](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.h#L514-L525)),
+  where Squid's hold where any pair differs
+  ([rgw_iam_policy.cc:890-892](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L890-L892),
+  [rgw_iam_policy.h:482-493](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.h#L482-L493);
+  `docs/ceph-upstream-bugs.md`, "[radosgw evaluates a repeated
+  x-amz-tagging key as one multivalued s3:RequestObjectTag condition
+  key](ceph-upstream-bugs.md#radosgw-evaluates-a-repeated-x-amz-tagging-key-as-one-multivalued-s3requestobjecttag-condition-key)"),
+  so on Tentacle a value the Deny accepts beside one it was written to
+  refuse escapes it. Amazon S3 holds no such key: "Tags that are
+  associated with an object must have unique tag keys"
+  ([object-tagging.md:6](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/object-tagging.md?plain=1#L6)),
+  and a bucket's "Keys must be unique within a tag set"
+  ([CostAllocTagging.md:23](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/CostAllocTagging.md?plain=1#L23)).
+  rgw-go holds a Deny's typed, negated string or negated ARN condition
+  over a key with several values where one of them alone makes it hold, as
+  the release judges a key holding that value, the value radosgw reads
+  among them, on both releases (`policy.Condition.EvalFor`). So under a
+  bucket policy that denies `s3:GetObject` where `NumericGreaterThan`
+  `s3:ExistingObjectTag/level` `5`, an object radosgw stored with the tags
+  `level=9&level=1` is refused on both releases, where Squid's radosgw,
+  which reads 1, serves it, and one stored with `level=1&level=9` is
+  refused where Tentacle's radosgw serves it. A negated operator holds
+  where some value differs from the condition's, so `NumericNotEquals`
+  `s3:ExistingObjectTag/level` `5` refuses an object tagged
+  `level=5&level=6`, and `StringNotEquals` `s3:ExistingObjectTag/status`
+  `approved` one tagged `status=approved&status=draft`, which Tentacle's
+  radosgw serves. A negated condition whose values name a policy variable
+  holds the same way, one value at a time against Amazon S3's
+  substitution of the variable, so for the requester bob a Deny
+  `StringNotEquals` `s3:ExistingObjectTag/owner`
+  `["${aws:username}", "admin"]` refuses an object tagged
+  `owner=carol&owner=bob`, which Squid's radosgw, finding no key for its
+  runtime reading of the values, serves. An Allow keeps radosgw's reading,
+  so it grants what radosgw grants. A key whose values none makes the
+  condition hold is judged as before. The same holds for a bucket's tag
+  set under `s3:ResourceTag/<key>`. Each condition of a statement is
+  judged on its own, so two conditions met by different values hold
+  together: a Deny with `NumericGreaterThan` `5` and `NumericLessThan` `8`
+  on the key, a range, refuses an object tagged `level=9&level=1`, though
+  neither value is in the range. This over-refuses only for a set Amazon S3
+  refuses.
 - **A public-access block that does not decode refuses the request.**
   radosgw takes a bucket's `user.rgw.public-access` attr that does not
   decode for no block at all (`get_public_access_conf_from_attr`,
@@ -6958,10 +7020,13 @@ rgw-go does the following.
   and `test_bucket_policy_deny_null_false_key_present` the Null one. A key
   the request holds is evaluated as radosgw evaluates it, in either effect,
   except where a condition value names a policy variable or, in a Deny, the
-  request holds the key in another case, and so are the `IfExists` and
-  `ForAllValues` forms on an absent one, which hold on both evaluations. A
-  statement that names no Effect counts as a Deny, as radosgw's does, so it
-  takes this rule.
+  request holds the key in another case or holds several values under a
+  typed, negated string or negated ARN operator ("A Deny's typed condition
+  on a repeated key holds where any of its values makes it hold, and so
+  does its negated string or ARN condition", above), and so are the
+  `IfExists` and `ForAllValues` forms on an absent one, which hold on both
+  evaluations. A statement that names no Effect counts as a Deny, as
+  radosgw's does, so it takes this rule.
 
   A statement that allows keeps radosgw's evaluation of every condition:
   Amazon S3's answer would grant a request that a radosgw serving the same
