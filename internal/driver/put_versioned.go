@@ -357,7 +357,7 @@ func (s *Store) linkVersion(ctx context.Context, hw *headWrite, x *indexOp, ver 
 		// whose version a delete took first: its success would run
 		// keepCurrent and, on Tentacle, notify a transition of a version
 		// that is gone (lcBucket.transition).
-		return op.FromRADOS(s.linkTransition(ctx, x.rec, hw.key, hw.tag, l), op.ScopeObject)
+		return op.FromRADOS(s.linkTransition(ctx, x.rec, hw.key, hw.tag, hw.olhTag, l), op.ScopeObject)
 	}
 	l.WriteTag = []byte(hw.tag + "\x00")
 	return op.FromRADOS(s.setOLH(ctx, x.rec, hw.key, l), op.ScopeObject)
@@ -408,7 +408,22 @@ var errTransitionGaveWay = fmt.Errorf("%w: a delete's removal of the version is 
 // transition that gives way before any link cancels it. radosgw's transition
 // links with neither guard (docs/differences.md, "A replay keeps a version a
 // link lists again after it read the log").
-func (s *Store) linkTransition(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, tag string, l olhLink) error {
+//
+// A removal that has left the log can still be between its prepare and its
+// index completion, where a second replay of it trimmed the log first, and
+// a link landing there lists a version the completion then takes from under
+// its list entry. So after the OLH entry each round reads the version's data
+// entry, after the transition's own index completion, gives way to a
+// removal underway there (linkEntry), its entry gone included, and compares
+// that entry in its link, so that a prepare landing after the read refuses
+// the link and the next round reads its DEL. A give-way to a DEL still
+// pending past the wait records the version under olhTag, the OLH tag its
+// epoch was read under before the head write (transitionEpoch), never one
+// read since, which an OLH made again in between would have replaced
+// (recordGaveWay): where that DEL's remover stopped, the version stays as the
+// removal leaves it, its rewritten head and tails going to no removal, until
+// lifecycle or a bucket delete acts on that record (settleUnlisted).
+func (s *Store) linkTransition(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, tag string, olhTag []byte, l olhLink) error {
 	cancelInited := func() {
 		if l.Inited != nil {
 			s.olhCancelModification(context.WithoutCancel(ctx), l.Inited.head, l.Inited.opTag)
@@ -425,6 +440,7 @@ func (s *Store) linkTransition(ctx context.Context, rec *op.BucketRecord, key me
 		idx.dropHeadless(context.WithoutCancel(ctx), key, tag)
 		return fmt.Errorf("linking %s: a delete took its head: %w", versionName(rec, key), errTransitionGaveWay)
 	}
+	var w removalWait
 	for range olhAttempts {
 		e, bi, err := idx.getOLHBI(ctx, &op.ObjectState{Bucket: rec, Key: olhHeadKey(key)})
 		switch {
@@ -437,7 +453,20 @@ func (s *Store) linkTransition(ctx context.Context, rec *op.BucketRecord, key me
 			cancelInited()
 			return fmt.Errorf("linking %s: %w", versionName(rec, key), errTransitionGaveWay)
 		}
-		l.Relink = &olhRelink{olh: &bi}
+		entry, err := s.linkEntry(ctx, idx, key, &w)
+		switch {
+		case errors.Is(err, errRemovalUnderway):
+			cancelInited()
+			s.recordGaveWay(ctx, rec, key, err, olhTag)
+			return fmt.Errorf("linking %s: %w: %w", versionName(rec, key), errTransitionGaveWay, err)
+		case errors.Is(err, radosclient.ErrNotFound):
+			cancelInited()
+			return fmt.Errorf("linking %s: its index entry is gone: %w", versionName(rec, key), errTransitionGaveWay)
+		case err != nil:
+			cancelInited()
+			return fmt.Errorf("reading the index entry of %s before its transition's link: %w", versionName(rec, key), err)
+		}
+		l.Relink, l.Entry = &olhRelink{olh: &bi}, entry
 		if err = s.setOLH(ctx, rec, key, l); !errors.Is(err, errRelinkMoved) {
 			return err
 		}

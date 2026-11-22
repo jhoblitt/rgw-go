@@ -67,13 +67,15 @@ const unlistedPrunePerRecord = 2
 // last key a prune examined.
 const unlistedCursorAttr = "rgw-go.prune-cursor"
 
-// unlistedNote is a version's record: when a replay last changed it, the
-// OLH tag that replay read the log under, which relistVersion compares with
-// the OLH entry's to find an entry cleared and made again since (remade),
-// the removals of the version the replays left undone, by the op tag of the
-// writer that logged each, and the claim of the reader relisting it, while
-// one does. A record with no removals field, written before records named
-// their removals, reads as one pending removal of a writer no tag names
+// unlistedNote is a version's record: when a replay or a linker last changed
+// it; the OLH tag the version's removal or link was read under, which
+// relistVersion compares with the OLH entry's to find an entry cleared and
+// made again since (remade); the removals of the version left undone, each
+// keyed by the op tag of the writer that logged it or, for a removal a linker
+// gave way to (removalStalled), by the tag of the removal's prepare on the
+// version's data entry; and the claim of the reader relisting it, while one
+// does. A record with no removals field, written before records named their
+// removals, reads as one pending removal of a writer no tag names
 // (parseUnlistedNote).
 type unlistedNote struct {
 	Time     time.Time               `json:"time"`
@@ -95,6 +97,14 @@ const (
 	// own replay may still remove the version, or answer, until it ends and
 	// settles the removal (checkRemoval).
 	removalPending removalState = "pending"
+	// removalStalled is a removal whose DEL is pending on the version's data
+	// entry, between its prepare and its index completion, still after a
+	// linker's wait, keyed by that DEL's tag (recordGaveWay): its remover may
+	// still finish it, or have stopped, and no writer's check settles it. A
+	// reader of the record fences the remover, cancels the DEL once it is
+	// past the shard's tag timeout, or whatever its age for a purge, and
+	// takes the entry out (clearStaleRemovals, takeListed, settleListed).
+	removalStalled removalState = "stalled"
 )
 
 // unknownRemoval is the op tag of the removal a record written before
@@ -112,8 +122,10 @@ const unlistedMergeTries = 10
 // writer having moved past.
 var errRecordContended = fmt.Errorf("every one of %d tries lost its compare to another writer of the record", unlistedMergeTries)
 
-// unlistedVersion is a version a replay leaves unlisted, the op tag of the
-// writer whose removal it left, and where that removal stands.
+// unlistedVersion is a version a replay leaves unlisted, or a linker leaves
+// as its removal leaves it, with the tag its record keys the removal under,
+// the op tag of the writer that logged it or a stalled DEL's tag, and where
+// that removal stands.
 type unlistedVersion struct {
 	key   meta.ObjKey
 	opTag string
@@ -145,19 +157,20 @@ func (n *unlistedNote) holds(state removalState) bool {
 }
 
 // listableFirst reports whether e records a version a relist may list again
-// before its own: one with a refused removal and none still pending, so that
-// none of its writers removes it. A record that does not parse, or one
-// written before records named their removals, is not.
+// before its own: one with a refused removal and none still pending or
+// stalled, so that none of its writers removes it and no link of it gives way
+// to a DEL. A record that does not parse, or one written before records named
+// their removals, is not.
 func listableFirst(e unlistedEntry) bool {
 	n, ok := parseUnlistedNote(e.v)
-	return ok && n.holds(removalRefused) && !n.holds(removalPending)
+	return ok && n.holds(removalRefused) && !n.holds(removalPending) && !n.holds(removalStalled)
 }
 
 // merge adds u's removal to n: a refusal, which only its writer's own replay
 // or check records, replaces whatever n holds under its op tag, and a
-// pending removal is added only when n holds none under that tag, so that a
-// replay meeting a log entry another replay recorded first changes nothing
-// of it.
+// pending or stalled removal is added only when n holds none under that tag,
+// so that a replay meeting a log entry another replay recorded first, or a
+// second give-way to one DEL, changes nothing of it.
 func (n *unlistedNote) merge(u unlistedVersion) {
 	if _, ok := n.Removals[u.opTag]; ok && u.state != removalRefused {
 		return
@@ -202,19 +215,31 @@ func parseUnlistedKey(k string) (meta.ObjKey, bool) {
 }
 
 // recordUnlisted records vs, versions of rec's bucket a replay leaves
-// unlisted, each with the removal it left, olhTag being the OLH tag it read
-// their removals under, in one write that creates the object when it is
-// missing. Each version's record is read and merged into
-// (unlistedNote.merge), in vs's order, and the write compares each as read,
-// so a record another writer changed in between is read and merged again,
-// up to unlistedMergeTries times: no replay's record drops a removal another
-// recorded. A record the merge leaves as it was, its removals and OLH tag
-// the same, is not written, so that replays of one log entry, readers
-// following a key among them, write its record once rather than contend on
-// it; when none needs writing nothing is. A record written takes the new time
-// and OLH tag, and loses any reader's claim, whose compare then refuses. The
-// replay prunes the object once its head op and trim are done
-// (pruneUnlisted).
+// unlisted or a linker leaves as its removal leaves them, each with the
+// removal it left, in one write that creates the object when it is missing.
+// Each version's record is read and merged into (unlistedNote.merge), in vs's
+// order, and the write compares each as read, so a record another writer
+// changed in between is read and merged again, up to unlistedMergeTries
+// times: no writer's record drops a removal another recorded. A record the
+// merge leaves as it was is not written, so that replays of one log entry,
+// readers following a key among them, write its record once rather than
+// contend on it; when none needs writing nothing is. A record written takes
+// the new time and loses any reader's claim, whose compare then refuses.
+//
+// olhTag is the OLH tag the writer read its removals or its link under, and
+// only a record this write makes takes it: a record that exists keeps the tag
+// it holds, whatever it holds. That tag is the one the version's unlink was
+// sent under, or the one its linker held when it decided to link, which is
+// the generation the version's instance epoch belongs to; a tag read later,
+// after the OLH entry was cleared and made again, names another generation,
+// under which a reader would take the version for one of the current OLH and
+// link it current over a newer write (relistVersion's remade test). So the
+// replay's recorder and a linker's give-way follow one rule, and neither
+// writes the other's generation over the record (bucketOLHIndex.recordUnlisted,
+// recordGaveWay).
+//
+// A replay prunes the object once its head op and trim are done
+// (pruneUnlisted); a linker's give-way prunes nothing.
 func (s *Store) recordUnlisted(ctx context.Context, rec *op.BucketRecord, vs []unlistedVersion, olhTag []byte) error {
 	pool, err := s.indexPool(ctx, &rec.Info)
 	if err != nil {
@@ -244,10 +269,14 @@ func (s *Store) recordUnlisted(ctx context.Context, rec *op.BucketRecord, vs []u
 			for _, u := range byKey[k] {
 				n.merge(u)
 			}
-			if ok && maps.Equal(read, n.Removals) && bytes.Equal(n.OLHTag, olhTag) {
+			tag := olhTag
+			if ok {
+				tag = n.OLHTag
+			}
+			if ok && maps.Equal(read, n.Removals) && bytes.Equal(n.OLHTag, tag) {
 				continue
 			}
-			n.Time, n.OLHTag, n.Claim = s.now(), olhTag, nil
+			n.Time, n.OLHTag, n.Claim = s.now(), tag, nil
 			v, merr := json.Marshal(n)
 			if merr != nil {
 				return merr
@@ -353,14 +382,17 @@ func (s *Store) settleRemoval(ctx context.Context, rec *op.BucketRecord, key met
 // removal stays while it is younger than unlistedSettle, whatever its
 // version: that removal's writer reads it in its check after its replay
 // (checkRemoval), and without it a version a relist has listed again would
-// read as one that writer's removal never reached. A write that adds k
-// records has its prune examine 2k, so a cycle of the cursor through the
-// object removes every record stale when it began while adding at most half
-// as many, and the object holds at most about twice the records of versions
-// still unlisted, and of those whose pending removals are younger than
-// unlistedSettle. For k records it costs three reads of the object, up to 6k
-// index or head reads, and up to 2k+1 writes. A failure is logged and
-// changes no answer: the readers remove stale records too.
+// read as one that writer's removal never reached. A record naming a
+// stalled removal stays while its version is stored, listed or not: a
+// reader acts on it once its DEL is stale (settleUnlisted), keepCurrent's
+// version among them, which is listed. A write that adds k records has its
+// prune examine 2k, so a cycle of the cursor through the object removes every
+// record stale when it began while adding at most half as many, and the
+// object holds at most about twice the records of versions still unlisted,
+// of those whose pending removals are younger than unlistedSettle, and of
+// those a stalled removal holds. For k records it costs three reads of the
+// object, up to 6k index or head reads, and up to 2k+1 writes. A failure is
+// logged and changes no answer: the readers remove stale records too.
 func (s *Store) pruneUnlisted(ctx context.Context, rec *op.BucketRecord, keys []meta.ObjKey) {
 	attrs := []any{slog.String("bucket", rec.Info.Bucket.Name)}
 	pool, err := s.indexPool(ctx, &rec.Info)
@@ -401,8 +433,14 @@ func (s *Store) pruneUnlisted(ctx context.Context, rec *op.BucketRecord, keys []
 		}
 		key, ok := parseUnlistedKey(e.k)
 		if ok {
-			if n, parsed := parseUnlistedNote(e.v); parsed && n.holds(removalPending) && s.now().Sub(n.Time) < unlistedSettle {
+			n, parsed := parseUnlistedNote(e.v)
+			if parsed && n.holds(removalPending) && s.now().Sub(n.Time) < unlistedSettle {
 				continue
+			}
+			if parsed && n.holds(removalStalled) {
+				if stored, serr := s.versionStored(ctx, rec, key); serr != nil || stored {
+					continue
+				}
 			}
 			kept, kerr := s.storedUnlisted(ctx, rec, key)
 			if kerr != nil || kept {
@@ -445,21 +483,32 @@ func (s *Store) unlistedAfter(ctx context.Context, pool radosclient.Pool, oid, a
 // relistUnlisted lists again each version rec's unlisted-version object
 // names whose record is settle old, and returns how many it listed. For each
 // it reads the version's head, the OLH head for the null version, and its
-// instance entry (storedUnlisted). The record of a version listed, gone, or
-// left without data, which no link can list, is removed. One still stored
-// and unlisted is claimed (claimUnlisted), skipped while another reader's
-// claim is younger than settle, then goes through the relist a refused
+// instance entry (storedUnlisted). The record of a version gone, or left
+// without data, which no link can list, is removed, and so is that of a
+// version listed but for one a stalled removal holds (settleListed). One
+// still stored and unlisted is claimed (claimUnlisted), skipped while another
+// reader's claim is younger than settle. The reader then fences the remover
+// of each DEL pending on its data entry past the shard's tag timeout and
+// cancels the DEL, a removal whose remover stopped after its prepare, to
+// which the relist would give way (clearStaleRemovals, linkEntry); a fence
+// that finds the head gone has the record removed and nothing linked, and
+// while a younger DEL is pending the reader gives its claim back, logged, and
+// lists nothing, for the next pass. It then goes through the relist a refused
 // removal runs (runRelist): relistNull for the null version, relistVersion
 // for a named one, under the OLH tag its record carries. The record of a
-// version the relist listed loses the refused removals it named when claimed,
-// and is removed once it names no other (takeListed); one whose relist did
-// not list it gets its unclaimed record back for the next reader, logged;
-// both run, with the read before them, whatever ctx does, as the relist does.
-// Each removal or rewrite compares the record as last read or written, so one
-// a later replay wrote in between stays. A record that does not parse is
-// removed, logged. No relist starts once stop reports true or ctx has ended.
-// A purge passes settle 0, as it removes every version.
-func (s *Store) relistUnlisted(ctx context.Context, rec *op.BucketRecord, settle time.Duration, stop func() bool) (int, error) {
+// version the relist listed loses the refused and the stalled removals it
+// named when claimed, the latter's DELs canceled or gone by then, and is
+// removed once it names no other (takeListed); one whose relist did not list
+// it, or that a young DEL held, gets its unclaimed record back for the next
+// reader, logged; both run, with the read before them, whatever ctx does, as
+// the relist does. Each removal or rewrite compares the record as last read
+// or written, so one a later replay wrote in between stays. A record that
+// does not parse is removed, logged. No relist starts once stop reports true
+// or ctx has ended. A purge passes settle 0 and purge, as it removes every
+// version: its reader cancels each DEL whatever its age, so that the version
+// is listed and the purge deletes it rather than leave its head with the
+// bucket gone.
+func (s *Store) relistUnlisted(ctx context.Context, rec *op.BucketRecord, settle time.Duration, purge bool, stop func() bool) (int, error) {
 	pool, err := s.indexPool(ctx, &rec.Info)
 	if err != nil {
 		return 0, err
@@ -478,7 +527,7 @@ func (s *Store) relistUnlisted(ctx context.Context, rec *op.BucketRecord, settle
 			if ctx.Err() != nil || stop() {
 				return listed, ctx.Err()
 			}
-			if s.settleUnlisted(ctx, rec, pool, oid, e, settle) {
+			if s.settleUnlisted(ctx, rec, pool, oid, e, settle, purge) {
 				listed++
 			}
 		}
@@ -490,8 +539,8 @@ func (s *Store) relistUnlisted(ctx context.Context, rec *op.BucketRecord, settle
 }
 
 // settleUnlisted acts on record e (relistUnlisted), reporting whether its
-// version was listed again.
-func (s *Store) settleUnlisted(ctx context.Context, rec *op.BucketRecord, pool radosclient.Pool, oid string, e unlistedEntry, settle time.Duration) bool {
+// version was listed again; purge is relistUnlisted's.
+func (s *Store) settleUnlisted(ctx context.Context, rec *op.BucketRecord, pool radosclient.Pool, oid string, e unlistedEntry, settle time.Duration, purge bool) bool {
 	attrs := []any{slog.String("bucket", rec.Info.Bucket.Name)}
 	key, ok := parseUnlistedKey(e.k)
 	var note unlistedNote
@@ -513,12 +562,29 @@ func (s *Store) settleUnlisted(ctx context.Context, rec *op.BucketRecord, pool r
 	case err != nil:
 		slog.WarnContext(ctx, "could not read a version a replay left unlisted; the next pass reads it again", append(attrs, slog.Any("error", err))...)
 		return false
+	case !kept && note.holds(removalStalled):
+		s.settleListed(ctx, rec, pool, oid, e, note, key, purge, attrs)
+		return false
 	case !kept:
 		s.removeRecord(ctx, rec, pool, oid, e.k, e.v)
 		return false
 	}
 	claimed, ok := s.claimUnlisted(ctx, rec, pool, oid, e, note)
 	if !ok {
+		return false
+	}
+	young, gone, cerr := s.clearStaleRemovals(context.WithoutCancel(ctx), rec, key, purge)
+	switch {
+	case cerr != nil:
+		slog.WarnContext(ctx, "could not cancel the stale removals pending on a version a replay left unlisted; the next pass tries again", append(attrs, slog.Any("error", cerr))...)
+		s.swapRecord(context.WithoutCancel(ctx), rec, pool, oid, e.k, claimed, e.v)
+		return false
+	case gone:
+		s.removeRecord(context.WithoutCancel(ctx), rec, pool, oid, e.k, claimed)
+		return false
+	case young:
+		leftToRemoval(ctx, attrs)
+		s.swapRecord(context.WithoutCancel(ctx), rec, pool, oid, e.k, claimed, e.v)
 		return false
 	}
 	relist := s.relistNull
@@ -545,13 +611,97 @@ func (s *Store) settleUnlisted(ctx context.Context, rec *op.BucketRecord, pool r
 	return true
 }
 
+// settleListed acts on record e, note parsed, of key's version found not
+// stored and unlisted while the record holds a stalled removal: a linker gave
+// way to a DEL on it. A version gone has its record removed. One stored and
+// listed is keepCurrent's, whose link gave way: the transition's link landed
+// and left it listed, not current, under the OLH entry that names it, as it
+// would have stayed had no DEL been there for keepCurrent's link to give way
+// to. The reader claims the record, fences the DELs' removers and cancels
+// each DEL past the shard's tag timeout, or any with purge
+// (clearStaleRemovals), dropping the record with nothing linked when the
+// fence finds the head gone, and, while a younger DEL is pending, gives its
+// claim back, logged, linking nothing. Otherwise, when the OLH entry read
+// under the claim still names the version under the OLH tag the record holds,
+// it runs keepCurrent's own link under that tag, which lists the version
+// current again unless the entry names another since or the version is
+// current already, both of which it logs apart; a give-way or a lost bound
+// there gives the claim back, the record kept for a later pass. It then removes the record, as for any
+// version listed: with the OLH entry naming another version, or under another
+// tag, the version is noncurrent and listed, and nothing is linked over a
+// newer write, the stalled removals with it, their DELs canceled or gone.
+// Each removal or rewrite compares the record as claimed, so one a later
+// give-way wrote in between stays.
+func (s *Store) settleListed(ctx context.Context, rec *op.BucketRecord, pool radosclient.Pool, oid string, e unlistedEntry, note unlistedNote, key meta.ObjKey, purge bool, attrs []any) {
+	stored, err := s.versionStored(ctx, rec, key)
+	switch {
+	case err != nil:
+		slog.WarnContext(ctx, "could not read a version a linker gave way to a removal of; the next pass reads it again", append(attrs, slog.Any("error", err))...)
+		return
+	case !stored:
+		s.removeRecord(ctx, rec, pool, oid, e.k, e.v)
+		return
+	}
+	claimed, ok := s.claimUnlisted(ctx, rec, pool, oid, e, note)
+	if !ok {
+		return
+	}
+	dctx := context.WithoutCancel(ctx)
+	young, gone, err := s.clearStaleRemovals(dctx, rec, key, purge)
+	switch {
+	case err != nil:
+		slog.WarnContext(ctx, "could not cancel the stale removals pending on a version a linker gave way to; the next pass tries again", append(attrs, slog.Any("error", err))...)
+		s.swapRecord(dctx, rec, pool, oid, e.k, claimed, e.v)
+		return
+	case gone:
+		s.removeRecord(dctx, rec, pool, oid, e.k, claimed)
+		return
+	case young:
+		leftToRemoval(ctx, attrs)
+		s.swapRecord(dctx, rec, pool, oid, e.k, claimed, e.v)
+		return
+	}
+	olh, err := s.newOLHIndex(rec, key).getOLH(dctx, &op.ObjectState{Bucket: rec, Key: olhHeadKey(key)})
+	switch {
+	case errors.Is(err, radosclient.ErrNotFound):
+	case err != nil:
+		slog.WarnContext(ctx, "could not read the olh entry of a version a linker gave way to; the next pass reads it again", append(attrs, slog.Any("error", err))...)
+		s.swapRecord(dctx, rec, pool, oid, e.k, claimed, e.v)
+		return
+	case olhNames(olh, key) && len(note.OLHTag) > 0 && olh.Tag == string(note.OLHTag):
+		linked, kerr := s.keepCurrent(dctx, rec, key, note.OLHTag)
+		switch {
+		case kerr != nil:
+			slog.WarnContext(ctx, "listing current again a version a linker gave way to did not link it; the next pass tries again", append(attrs, slog.Any("error", kerr))...)
+			s.swapRecord(dctx, rec, pool, oid, e.k, claimed, e.v)
+			return
+		case linked:
+			slog.InfoContext(ctx, "listed current again a version a linker gave way to, under the olh entry that names it", attrs...)
+		default:
+			slog.InfoContext(ctx, "left a version a linker gave way to as the key's writers left it; its record is taken", attrs...)
+		}
+	}
+	s.removeRecord(dctx, rec, pool, oid, e.k, claimed)
+}
+
+// leftToRemoval logs a reader that leaves a recorded version, linking nothing,
+// to a DEL on its data entry younger than the shard's tag timeout, a removal
+// that may still be live: a purge then leaves the version's head and tails
+// with the bucket gone, and a lifecycle pass or a bucket delete acts on it at
+// a later one.
+func leftToRemoval(ctx context.Context, attrs []any) {
+	slog.WarnContext(ctx, "a removal younger than the tag timeout is pending on a recorded version; it leaves it", attrs...)
+}
+
 // takeListed takes out of record k, once a relist has listed its version,
 // the removals listedOn, the record as the relist claimed it, names refused,
-// and removes the record once it names no removal. A removal pending, named
-// when the record was claimed or merged in since, stays, as does the record
-// that names it: its writer's check after its own replay reads it to learn
-// that a replay kept its removal (checkRemoval), and the version listed again
-// is still one no replay removed for that writer. The record left loses its
+// and those it names stalled, whose DELs the reader canceled or found gone
+// before the relist (clearStaleRemovals), so that no record keeps a removal
+// that no longer exists, and removes the record once it names no removal. A
+// removal pending, named when the record was claimed or merged in since,
+// stays, as does the record that names it: its writer's check after its own
+// replay reads it to learn that a replay kept its removal (checkRemoval), and
+// the version listed again is still one no replay removed for that writer. The record left loses its
 // claim and keeps its time, so the prune takes it once that is unlistedSettle
 // old (pruneUnlisted). Each write compares the record as read, and a compare
 // another writer refused reads and takes out again, up to
@@ -574,7 +724,7 @@ func (s *Store) takeListed(ctx context.Context, rec *op.BucketRecord, pool rados
 			return
 		}
 		for tag, st := range listedOn.Removals {
-			if st == removalRefused && n.Removals[tag] == removalRefused {
+			if (st == removalRefused || st == removalStalled) && n.Removals[tag] == st {
 				delete(n.Removals, tag)
 			}
 		}
@@ -656,7 +806,7 @@ func (s *Store) storedUnlisted(ctx context.Context, rec *op.BucketRecord, key me
 // unlisted-version object names is listed again whatever its record's age,
 // so that the purge's listing deletes it (relistUnlisted).
 func (s *Store) RelistUnlisted(ctx context.Context, rec *op.BucketRecord) (int, error) {
-	return s.relistUnlisted(ctx, rec, 0, func() bool { return false })
+	return s.relistUnlisted(ctx, rec, 0, true, func() bool { return false })
 }
 
 // removeUnlistedRecords removes info's unlisted-version object with its

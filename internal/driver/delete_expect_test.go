@@ -5045,6 +5045,1725 @@ var _ = Describe("DeleteObject with an expected state", func() {
 			Entry("on tentacle", denc.Tentacle),
 		)
 	})
+	Describe("a link of a version whose removal has sent its prepare", func() {
+		// removalPrepareOf takes a replay's prepare of x's removal.
+		removalPrepareOf := func(x string) func(w *radosclient.WriteOp) bool {
+			return func(w *radosclient.WriteOp) bool {
+				k, ok := removalPrepareKey(w)
+				return ok && k == x
+			}
+		}
+		// completeDelOf takes a DEL completion of version x's index entry.
+		completeDelOf := func(x string) func(w *radosclient.WriteOp) bool {
+			return func(w *radosclient.WriteOp) bool {
+				for _, st := range w.Steps() {
+					if e, ok := st.(*radosclient.ExecStep); ok && e.Method == "bucket_complete_op" {
+						c := rgwcls.DecodeCompleteOp(denc.NewDecoder(e.In))
+						return c.Op == rgwcls.OpDel && c.Key.Instance == x
+					}
+				}
+				return false
+			}
+		}
+		// remover is another request's replay removing version x, which a
+		// trim no longer holds: it runs once start is called, and parks once
+		// its prepare has landed, before its head removal, or, with
+		// atCompletion, before its index completion, until release.
+		type remover struct {
+			parked   chan struct{}
+			done     chan error
+			release  func()
+			finished func() error
+		}
+		newRemover := func(ctx context.Context, x string, atCompletion bool) (*remover, func()) {
+			r := &remover{parked: make(chan struct{}), done: make(chan error, 1)}
+			goOn := make(chan struct{})
+			r.release = sync.OnceFunc(func() { close(goOn) })
+			DeferCleanup(r.release)
+			park := func() {
+				close(r.parked)
+				<-goOn
+			}
+			if atCompletion {
+				before(completeDelOf(x), 1, park)
+			} else {
+				at(removalPrepareOf(x), 1, park)
+			}
+			var got error
+			r.finished = sync.OnceValue(func() error {
+				r.release()
+				select {
+				case got = <-r.done:
+				case <-time.After(10 * time.Second):
+					got = errors.New("the removal never finished")
+				}
+				return got
+			})
+			start := func() {
+				go func() {
+					defer GinkgoRecover()
+					r.done <- s.NewOLHIndexForTest(rec, version(x)).RemoveInstance(ctx, version(x), nil)
+				}()
+				Eventually(r.parked).WithTimeout(10*time.Second).Should(BeClosed(), "the other replay's removal, parked")
+			}
+			return r, start
+		}
+		// finishOnWait has the first backoff a linker waits after r parked
+		// let r finish, and reports how many backoffs were waited since.
+		finishOnWait := func(r *remover) func() int {
+			var waits atomic.Int32
+			driver.SetCondSleepForTest(s, func(context.Context, time.Duration) error {
+				select {
+				case <-r.parked:
+					if waits.Add(1) == 1 {
+						Expect(r.finished()).To(Succeed(), "the other replay's removal")
+					}
+				default:
+				}
+				return nil
+			})
+			return func() int { return int(waits.Load()) }
+		}
+		// countWaits counts the backoffs waited once r parked.
+		countWaits := func(r *remover) func() int {
+			var waits atomic.Int32
+			driver.SetCondSleepForTest(s, func(context.Context, time.Duration) error {
+				select {
+				case <-r.parked:
+					waits.Add(1)
+				default:
+				}
+				return nil
+			})
+			return func() int { return int(waits.Load()) }
+		}
+		// pendingDels is the tags of the DELs pending on version x's entry.
+		pendingDels := func(x string) []string {
+			en, ok := instanceEntry(x)
+			if !ok {
+				return nil
+			}
+			var out []string
+			for _, p := range en.PendingMap {
+				if rgwcls.ModifyOp(p.Info.Op) == rgwcls.OpDel {
+					out = append(out, p.Tag)
+				}
+			}
+			return out
+		}
+		// gone checks version x's head, instance entry and list entry are
+		// gone and the OLH does not name x.
+		gone := func(x string) {
+			GinkgoHelper()
+			settle(s)
+			Expect(versionHead(x)).To(BeNil(), "%s's head", x)
+			_, ok := instanceEntry(x)
+			Expect(ok).To(BeFalse(), "%s's instance entry", x)
+			Expect(listed()).NotTo(ContainElement(x), "%s's list entry", x)
+			Expect(olhInfo().Target.Key.Instance).NotTo(Equal(x), "the OLH names %s", x)
+		}
+		// refusedDelete is a guarded delete of x whose own replay refuses its
+		// removal, an attr write having moved x's write tag after its unlink,
+		// with start run once that replay has trimmed the removal, before the
+		// relist; its answer is the delete's.
+		refusedDelete := func(ctx context.Context, x string, start func()) error {
+			expect := head(ctx, x)
+			at(calls("bucket_unlink_instance"), 1, func() { attrWrite(ctx, x) })
+			at(calls("bucket_trim_olh_log"), 1, start)
+			_, err := del(ctx, x, op.DeleteParams{Expect: expect})
+			return err
+		}
+		laterPut := func(ctx context.Context) {
+			GinkgoHelper()
+			_, err := s.PutObject(ctx, rec, version("v9"), strings.NewReader("data-v9"), op.PutParams{Attrs: attrs, Size: 7, Tag: "tag-v9"})
+			Expect(err).NotTo(HaveOccurred(), "a later write of the key links")
+			settledOn(ctx, "v9")
+		}
+
+		// Another request's replay read the guarded delete's removal of v2
+		// before the delete's own replay refused and trimmed it, and has sent
+		// its prepare, so the delete's relist finds a DEL pending on v2's
+		// instance entry and the log empty. The relist waits, the removal
+		// completes, and the relist links nothing: at epoch 0 with nothing
+		// newer listed, and below v3 when it is.
+		DescribeTable("the relist waits for the removal, then gives way, linking nothing",
+			func(ctx SpecContext, r denc.Release, newer, atCompletion bool) {
+				open(ctx, r)
+				put(ctx, "v1")
+				put(ctx, "v2")
+				if newer {
+					put(ctx, "v3")
+				}
+				rm, start := newRemover(ctx, "v2", atCompletion)
+				waits := finishOnWait(rm)
+				err := refusedDelete(ctx, "v2", start)
+				concurrent(err)
+				Expect(err).To(MatchError(driver.ErrRemovalRefused))
+				if atCompletion {
+					Expect(waits()).To(BeZero(), "v2's head is gone, so the relist links nothing without a wait")
+				} else {
+					Expect(waits()).To(BeNumerically(">=", 1), "the relist waited")
+				}
+				Expect(rm.finished()).To(Succeed())
+				gone("v2")
+				rmv, _ := s.UnlistedRemovalsForTest(ctx, rec, version("v2"))
+				Expect(rmv).To(ConsistOf(driver.RemovalRefused), "the refusing replay's record alone: a give-way to a removal that completed records nothing")
+				laterPut(ctx)
+			},
+			Entry("at epoch 0, the removal parked before its head removal, on squid", denc.Squid, false, false),
+			Entry("at epoch 0, the removal parked before its head removal, on tentacle", denc.Tentacle, false, false),
+			Entry("at epoch 0, the removal parked before its index completion, on squid", denc.Squid, false, true),
+			Entry("at epoch 0, the removal parked before its index completion, on tentacle", denc.Tentacle, false, true),
+			Entry("below v3, the removal parked before its head removal, on squid", denc.Squid, true, false),
+			Entry("below v3, the removal parked before its head removal, on tentacle", denc.Tentacle, true, false),
+			Entry("below v3, the removal parked before its index completion, on squid", denc.Squid, true, true),
+			Entry("below v3, the removal parked before its index completion, on tentacle", denc.Tentacle, true, true),
+		)
+
+		// As above with the removal held past the wait, as one whose gateway
+		// stopped there: the relist gives way, linking nothing, and records
+		// v2 with the DEL it gave way to pending, beside the delete's own
+		// refused removal. v2 stays as the removal left it. Parked before its
+		// index completion, the removal has taken v2's head, and the relist
+		// links nothing on its read of the head, with no wait and no record.
+		DescribeTable("the relist gives way to a removal held past its wait, recording the version",
+			func(ctx SpecContext, r denc.Release, newer, atCompletion bool) {
+				open(ctx, r)
+				put(ctx, "v1")
+				put(ctx, "v2")
+				if newer {
+					put(ctx, "v3")
+				}
+				rm, start := newRemover(ctx, "v2", atCompletion)
+				waits := countWaits(rm)
+				concurrent(refusedDelete(ctx, "v2", start))
+				Expect(listed()).NotTo(ContainElement("v2"), "nothing linked")
+				Expect(versionHead("v2") != nil).To(Equal(!atCompletion), "v2's head, as the removal left it")
+				en, ok := instanceEntry("v2")
+				Expect(ok).To(BeTrue(), "v2's instance entry")
+				Expect(en.Exists).To(BeTrue())
+				dels := pendingDels("v2")
+				Expect(dels).To(HaveLen(1), "the removal's DEL")
+				rmv, ok := s.UnlistedRemovalsForTest(ctx, rec, version("v2"))
+				Expect(ok).To(BeTrue(), "v2's record")
+				Expect(rmv).To(ContainElement(driver.RemovalRefused), "the delete's own removal, refused")
+				if atCompletion {
+					Expect(waits()).To(BeZero())
+					Expect(rmv).To(HaveLen(1), "nothing recorded for a version without its head")
+				} else {
+					Expect(waits()).To(Equal(driver.OLHCondBackoffs), "the relist's wait, to its bound")
+					Expect(rmv).To(HaveKeyWithValue(dels[0], driver.RemovalStalled), "the DEL the relist gave way to, stalled")
+					Expect(rmv).To(HaveLen(2))
+				}
+
+				Expect(rm.finished()).To(Succeed(), "the removal goes on")
+				gone("v2")
+				laterPut(ctx)
+			},
+			Entry("at epoch 0, before its head removal, on squid", denc.Squid, false, false),
+			Entry("at epoch 0, before its head removal, on tentacle", denc.Tentacle, false, false),
+			Entry("at epoch 0, before its index completion, on squid", denc.Squid, false, true),
+			Entry("at epoch 0, before its index completion, on tentacle", denc.Tentacle, false, true),
+			Entry("below v3, before its head removal, on squid", denc.Squid, true, false),
+			Entry("below v3, before its head removal, on tentacle", denc.Tentacle, true, false),
+			Entry("below v3, before its index completion, on squid", denc.Squid, true, true),
+			Entry("below v3, before its index completion, on tentacle", denc.Tentacle, true, true),
+		)
+		// olhEntryTag is the OLH tag k's OLH entry carries now, the one a
+		// transition reads its epoch under.
+		olhEntryTag := func() []byte {
+			e, _ := c.OLHEntry(rookIndexPool, "", shard, "k")
+			return []byte(e.Tag)
+		}
+		// stoppedRemoval is the prepare of a removal of version x whose
+		// gateway stopped straight after it: a DEL pending on x's data entry
+		// that nothing completes or cancels.
+		stoppedRemoval := func(ctx context.Context, x string) {
+			GinkgoHelper()
+			Expect(s.NewIndexOpForTest(rec, version(x), "stopped-"+x).Prepare(ctx, rgwcls.OpDel)).To(Succeed(), "the stopped removal's prepare")
+		}
+		// dropRecords removes the bucket's unlisted-version object, so that a
+		// spec reads only the records written after.
+		dropRecords := func(ctx context.Context) {
+			GinkgoHelper()
+			pool, err := c.Pool(ctx, rookIndexPool, "")
+			Expect(err).NotTo(HaveOccurred())
+			w := radosclient.NewWriteOp()
+			w.Remove()
+			_, err = pool.Write(ctx, driver.UnlistedOIDForTest(&rec.Info), w, radosclient.OpFlagNone)
+			Expect(err).NotTo(HaveOccurred())
+		}
+		// dataListed reports whether version x of data, never a delete
+		// marker, is listed.
+		dataListed := func(x string) bool {
+			return slices.ContainsFunc(list(), func(en rgwcls.DirEntry) bool {
+				return en.Key.Instance == x && en.Flags&rgwcls.FlagDeleteMarker == 0
+			})
+		}
+		// noWaits makes every backoff return at once and counts them.
+		noWaits := func() func() int {
+			var waits atomic.Int32
+			driver.SetCondSleepForTest(s, func(context.Context, time.Duration) error {
+				waits.Add(1)
+				return nil
+			})
+			return func() int { return int(waits.Load()) }
+		}
+		// removedHere completes a removal of version x a spec sent the
+		// prepare of under tag: x's head goes, then its index entry, by a DEL
+		// completion under that tag above the entry's version.
+		removedHere := func(ctx context.Context, x, tag string) {
+			GinkgoHelper()
+			c.Remove(testDataPool, "", instanceHeadOID(version(x)))
+			s.NewIndexOpForTest(rec, version(x), tag).CompleteDel(rgwcls.EntryVer{Pool: c.PoolID(testDataPool), Epoch: 1 << 40}, now())
+			settle(s)
+		}
+		// demotedV2 is v2 current on the key's OLH entry with its instance
+		// entry non-current, as a transition's index completion leaves it
+		// before its link, which lands below the entry's epoch once the
+		// noncurrent v1's removal raised it: so keepCurrent links v2 again.
+		demotedV2 := func(ctx context.Context) {
+			GinkgoHelper()
+			put(ctx, "v1")
+			put(ctx, "v2")
+			_, err := del(ctx, "v1", op.DeleteParams{})
+			Expect(err).NotTo(HaveOccurred())
+			settle(s)
+			reset := s.NewIndexOpForTest(rec, version("v2"), "completion")
+			Expect(reset.Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
+			reset.Cancel()
+			settle(s)
+			en, _ := instanceEntry("v2")
+			Expect(en.Flags&rgwcls.FlagCurrent).To(BeZero(), "v2's instance entry, non-current")
+			Expect(olhInfo().Target.Key.Instance).To(Equal("v2"), "the OLH names v2")
+		}
+
+		// The guarded delete's relist gives way to the removal held past its
+		// wait, leaving v2 unlisted with the DEL pending; a transition of v2
+		// then links it at its own epoch. It waits, then gives way, linking
+		// nothing: once the removal completes, or, held, recording v2.
+		DescribeTable("the transition's link waits for the removal, then gives way, linking nothing",
+			func(ctx SpecContext, r denc.Release, held bool) {
+				open(ctx, r)
+				put(ctx, "v1")
+				put(ctx, "v2")
+				rm, start := newRemover(ctx, "v2", false)
+				countWaits(rm)
+				concurrent(refusedDelete(ctx, "v2", start))
+				dropRecords(ctx)
+				waits := countWaits(rm)
+				if !held {
+					waits = finishOnWait(rm)
+				}
+				en, _ := instanceEntry("v2")
+				c.ResetCounters()
+				err := s.LinkTransitionForTest(ctx, rec, version("v2"), "tag-transition", olhEntryTag(), driver.OLHLink{Epoch: en.VersionedEpoch, KeepVersion: true})
+				Expect(err).To(MatchError(driver.ErrTransitionGaveWay))
+				Expect(err).To(MatchError(op.ErrNoSuchKey))
+				Expect(links()).To(BeZero(), "nothing linked")
+				if held {
+					Expect(waits()).To(Equal(driver.OLHCondBackoffs))
+					rmv, ok := s.UnlistedRemovalsForTest(ctx, rec, version("v2"))
+					Expect(ok).To(BeTrue(), "v2's record")
+					Expect(rmv).To(Equal(map[string]string{pendingDels("v2")[0]: driver.RemovalStalled}), "the DEL the link gave way to")
+					Expect(versionHead("v2")).NotTo(BeNil(), "v2, as the removal left it")
+				} else {
+					Expect(waits()).To(BeNumerically(">=", 1))
+					Expect(records()).To(BeEmpty())
+				}
+				Expect(rm.finished()).To(Succeed())
+				gone("v2")
+				laterPut(ctx)
+			},
+			Entry("the removal completing, on squid", denc.Squid, false),
+			Entry("the removal completing, on tentacle", denc.Tentacle, false),
+			Entry("the removal held, on squid", denc.Squid, true),
+			Entry("the removal held, on tentacle", denc.Tentacle, true),
+		)
+
+		// keepCurrent's link of v2 at the OLH entry's epoch meets a removal's
+		// DEL on v2's instance entry: it waits, then gives way, linking
+		// nothing, and records v2 when the DEL stays past the wait.
+		DescribeTable("keepCurrent waits for the removal, then gives way, linking nothing",
+			func(ctx SpecContext, r denc.Release, held bool) {
+				open(ctx, r)
+				demotedV2(ctx)
+				x := s.NewIndexOpForTest(rec, version("v2"), "remover")
+				Expect(x.Prepare(ctx, rgwcls.OpDel)).To(Succeed())
+				var waits atomic.Int32
+				driver.SetCondSleepForTest(s, func(ctx context.Context, _ time.Duration) error {
+					if waits.Add(1) == 1 && !held {
+						removedHere(ctx, "v2", "remover")
+					}
+					return nil
+				})
+				c.ResetCounters()
+				err := s.KeepCurrentForTest(ctx, rec, version("v2"))
+				Expect(err).To(MatchError(driver.ErrTransitionGaveWay))
+				Expect(links()).To(BeZero(), "nothing linked")
+				if held {
+					Expect(int(waits.Load())).To(Equal(driver.OLHCondBackoffs))
+					rmv, _ := s.UnlistedRemovalsForTest(ctx, rec, version("v2"))
+					Expect(rmv).To(Equal(map[string]string{"remover": driver.RemovalStalled}))
+					x.Cancel()
+					return
+				}
+				Expect(int(waits.Load())).To(BeNumerically(">=", 1))
+				_, ok := instanceEntry("v2")
+				Expect(ok).To(BeFalse(), "the removal took v2's instance entry")
+				Expect(records()).To(BeEmpty())
+			},
+			Entry("the removal completing, on squid", denc.Squid, false),
+			Entry("the removal completing, on tentacle", denc.Tentacle, false),
+			Entry("the removal held, on squid", denc.Squid, true),
+			Entry("the removal held, on tentacle", denc.Tentacle, true),
+		)
+
+		// A prepare that lands between a linker's read of the version's data
+		// entry and its link changes the entry its link compares: the link is
+		// refused with nothing linked, and the linker's next round reads the
+		// DEL, waits, and gives way.
+		DescribeTable("a removal's prepare landing between a linker's read of the entry and its link refuses the link",
+			func(ctx SpecContext, r denc.Release, linker string) {
+				open(ctx, r)
+				var run func() error
+				switch linker {
+				case "keepCurrent":
+					demotedV2(ctx)
+					run = func() error { return s.KeepCurrentForTest(ctx, rec, version("v2")) }
+				case "the transition":
+					put(ctx, "v1")
+					put(ctx, "v2")
+					run = func() error {
+						e, _ := c.OLHEntry(rookIndexPool, "", shard, "k")
+						return s.LinkTransitionForTest(ctx, rec, version("v2"), "tag-transition", olhEntryTag(), driver.OLHLink{Epoch: e.Epoch, KeepVersion: true})
+					}
+				default:
+					put(ctx, "v1")
+					put(ctx, "v2")
+					if linker == "the relist below v3" {
+						put(ctx, "v3")
+					}
+					run = func() error { return refusedDelete(ctx, "v2", func() {}) }
+				}
+				waits := noWaits()
+				before(relinks, 1, func() { stoppedRemoval(ctx, "v2") })
+				err := run()
+				Expect(err).To(HaveOccurred())
+				Expect(waits()).To(BeNumerically(">=", driver.OLHCondBackoffs), "the next round waited for the DEL")
+				switch linker {
+				case "keepCurrent":
+					en, _ := instanceEntry("v2")
+					Expect(en.Flags&rgwcls.FlagCurrent).To(BeZero(), "nothing linked: v2's instance entry still non-current")
+				case "the transition":
+					Expect(err).To(MatchError(driver.ErrTransitionGaveWay))
+				default:
+					Expect(listed()).NotTo(ContainElement("v2"), "nothing linked")
+				}
+				rmv, _ := s.UnlistedRemovalsForTest(ctx, rec, version("v2"))
+				Expect(rmv).To(HaveKeyWithValue("stopped-v2", driver.RemovalStalled), "the DEL it gave way to")
+			},
+			Entry("the relist at epoch 0, on squid", denc.Squid, "the relist at epoch 0"),
+			Entry("the relist at epoch 0, on tentacle", denc.Tentacle, "the relist at epoch 0"),
+			Entry("the relist below v3, on squid", denc.Squid, "the relist below v3"),
+			Entry("the relist below v3, on tentacle", denc.Tentacle, "the relist below v3"),
+			Entry("the transition, on squid", denc.Squid, "the transition"),
+			Entry("the transition, on tentacle", denc.Tentacle, "the transition"),
+			Entry("keepCurrent, on squid", denc.Squid, "keepCurrent"),
+			Entry("keepCurrent, on tentacle", denc.Tentacle, "keepCurrent"),
+		)
+
+		DescribeTable("links past an attribute write's pending op on the entry without waiting",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				put(ctx, "v1")
+				put(ctx, "v2")
+				aw := s.NewIndexOpForTest(rec, version("v2"), "attr-write")
+				waits := noWaits()
+				concurrent(refusedDelete(ctx, "v2", func() { Expect(aw.Prepare(ctx, rgwcls.OpAdd)).To(Succeed()) }))
+				Expect(waits()).To(BeZero(), "no wait on a pending ADD")
+				Expect(listEntry("v2").Flags&rgwcls.FlagCurrent).To(Equal(rgwcls.FlagCurrent), "v2 listed again, current")
+				aw.Cancel()
+				settledOn(ctx, "v2")
+			},
+			Entry("on squid", denc.Squid),
+			Entry("on tentacle", denc.Tentacle),
+		)
+
+		// The relist below v3 of a version whose head another replay removed,
+		// leaving its instance entry, once the relist's round read the head.
+		DescribeTable("links nothing for a version whose head is gone while its instance entry stays",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				put(ctx, "v1")
+				put(ctx, "v2")
+				put(ctx, "v3")
+				concurrent(refusedDelete(ctx, "v2", func() {
+					before(resetPrepare("v2"), 1, func() { c.Remove(testDataPool, "", instanceHeadOID(version("v2"))) })
+				}))
+				Expect(listed()).To(Equal([]string{"v3", "v1"}), "v2 not listed")
+				_, ok := instanceEntry("v2")
+				Expect(ok).To(BeTrue(), "v2's instance entry stays")
+				rmv, _ := s.UnlistedRemovalsForTest(ctx, rec, version("v2"))
+				Expect(rmv).To(ConsistOf(driver.RemovalRefused), "no give-way recorded")
+			},
+			Entry("on squid", denc.Squid),
+			Entry("on tentacle", denc.Tentacle),
+		)
+
+		// H5's shape: once the relist's round has read v2, another removal
+		// takes it whole, and a later removal's prepare writes the
+		// placeholder the class's link would land on. The relist gives way
+		// at once, with no wait and no record.
+		DescribeTable("gives way at once to the placeholder a later removal's prepare writes",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				put(ctx, "v1")
+				put(ctx, "v2")
+				put(ctx, "v3")
+				waits := noWaits()
+				concurrent(refusedDelete(ctx, "v2", func() {
+					before(resetPrepare("v2"), 1, func() {
+						Expect(s.NewOLHIndexForTest(rec, version("v2")).RemoveInstance(ctx, version("v2"), nil)).To(Succeed(), "another replay takes v2")
+						stoppedRemoval(ctx, "v2")
+						en, ok := instanceEntry("v2")
+						Expect(ok).To(BeTrue())
+						Expect(en.Exists).To(BeFalse(), "the placeholder")
+					})
+				}))
+				Expect(waits()).To(BeZero(), "no wait")
+				Expect(listed()).To(Equal([]string{"v3", "v1"}), "v2 not listed")
+				rmv, _ := s.UnlistedRemovalsForTest(ctx, rec, version("v2"))
+				Expect(rmv).To(ConsistOf(driver.RemovalRefused), "no give-way recorded")
+				s.NewIndexOpForTest(rec, version("v2"), "stopped-v2").CompleteDel(rgwcls.EntryVer{Pool: c.PoolID(testDataPool), Epoch: 1 << 40}, now())
+				settle(s)
+				gone("v2")
+				laterPut(ctx)
+			},
+			Entry("on squid", denc.Squid),
+			Entry("on tentacle", denc.Tentacle),
+		)
+
+		// A record the give-way writes that fails leaves the relist's answer.
+		DescribeTable("answers as a give-way does when its record fails, logging it",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				put(ctx, "v1")
+				put(ctx, "v2")
+				var waits atomic.Int32
+				driver.SetCondSleepForTest(s, func(context.Context, time.Duration) error {
+					if waits.Add(1) == driver.OLHCondBackoffs {
+						c.FailNextWrite(rookIndexPool, "", driver.UnlistedOIDForTest(&rec.Info), syscall.EIO)
+					}
+					return nil
+				})
+				logs := &syncBuffer{}
+				restore := driver.CaptureDebugLog(logs)
+				err := refusedDelete(ctx, "v2", func() { stoppedRemoval(ctx, "v2") })
+				restore()
+				concurrent(err)
+				Expect(logs.String()).To(ContainSubstring("could not record a version whose link gave way"))
+				Expect(listed()).NotTo(ContainElement("v2"))
+				rmv, _ := s.UnlistedRemovalsForTest(ctx, rec, version("v2"))
+				Expect(rmv).To(ConsistOf(driver.RemovalRefused), "the give-way's record failed")
+			},
+			Entry("on squid", denc.Squid),
+			Entry("on tentacle", denc.Tentacle),
+		)
+
+		// The relist's give-way to a removal whose gateway stopped after its
+		// prepare records the version. Once its record has settled, the
+		// lifecycle pass's relist of unlisted versions, and DeleteBucket on a
+		// bucket without lifecycle, cancel the stale DEL and list it again,
+		// DeleteBucket answering 409; its owner then removes it by its id,
+		// and the bucket deletes with nothing of it left.
+		DescribeTable("a reader of the record cancels the stale DEL of a stopped removal and lists the version again",
+			func(ctx SpecContext, r denc.Release, null, bucketDelete bool) {
+				open(ctx, r)
+				x := "v2"
+				if null {
+					x = ""
+					suspend()
+					nullPut(ctx, "tag-old", "old")
+					expect := head(ctx, "")
+					at(calls("bucket_link_olh"), 1, func() { attrWrite(ctx, "") })
+					at(calls("bucket_trim_olh_log"), 1, func() { stoppedRemoval(ctx, "") })
+					noWaits()
+					_, err := del(ctx, "", op.DeleteParams{Expect: expect})
+					concurrent(err)
+					Expect(olhHead().Data).To(Equal([]byte("old")), "the null data, kept")
+					_, err = del(ctx, "null", op.DeleteParams{})
+					Expect(err).NotTo(HaveOccurred(), "the delete naming null takes the null delete marker")
+					Expect(nullMarker()).To(BeFalse())
+				} else {
+					put(ctx, "v1")
+					put(ctx, "v2")
+					noWaits()
+					concurrent(refusedDelete(ctx, "v2", func() { stoppedRemoval(ctx, "v2") }))
+					_, err := del(ctx, "v1", op.DeleteParams{})
+					Expect(err).NotTo(HaveOccurred())
+				}
+				settle(s)
+				Expect(dataListed(x)).To(BeFalse(), "x unlisted")
+				rmv, _ := s.UnlistedRemovalsForTest(ctx, rec, version(x))
+				Expect(rmv).To(HaveKeyWithValue("stopped-"+x, driver.RemovalStalled), "the give-way's record")
+
+				clock.Add(int64(driver.UnlistedSettle))
+				if bucketDelete {
+					err := s.DeleteBucket(ctx, rec)
+					Expect(err).To(MatchError(op.ErrBucketNotEmpty))
+				} else {
+					n, err := s.RelistUnlistedForTest(ctx, rec)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(n).To(Equal(1), "x listed again")
+				}
+				settle(s)
+				Expect(pendingDels(x)).To(BeEmpty(), "the stale DEL, canceled")
+				Expect(dataListed(x)).To(BeTrue(), "x listed again")
+				Expect(listing(ctx, true)).To(ContainElement("k@"+orNull(x)), "ListObjectVersions shows x")
+
+				for _, v := range listed() {
+					_, err := del(ctx, orNull(v), op.DeleteParams{})
+					Expect(err).NotTo(HaveOccurred(), "the delete of %q by its id", v)
+				}
+				settle(s)
+				Expect(listing(ctx, true)).To(BeEmpty())
+				Expect(s.DeleteBucket(ctx, rec)).To(Succeed())
+				Expect(c.Object(rookIndexPool, "", shard)).To(BeNil(), "no index entry left")
+				Expect(recordObject()).To(BeNil(), "no record left")
+				Expect(versionHead("v2")).To(BeNil())
+				Expect(olhHead()).To(BeNil())
+			},
+			Entry("a named version, lifecycle's relist, on squid", denc.Squid, false, false),
+			Entry("a named version, lifecycle's relist, on tentacle", denc.Tentacle, false, false),
+			Entry("a named version, DeleteBucket, on squid", denc.Squid, false, true),
+			Entry("a named version, DeleteBucket, on tentacle", denc.Tentacle, false, true),
+			Entry("the null version, lifecycle's relist, on squid", denc.Squid, true, false),
+			Entry("the null version, lifecycle's relist, on tentacle", denc.Tentacle, true, false),
+			Entry("the null version, DeleteBucket, on squid", denc.Squid, true, true),
+			Entry("the null version, DeleteBucket, on tentacle", denc.Tentacle, true, true),
+		)
+
+		// The transition's give-way to a stopped removal records the version
+		// as the relist's does, and a reader lists it again the same way.
+		DescribeTable("a reader lists again a version whose transition gave way to a stopped removal",
+			func(ctx SpecContext, r denc.Release, null bool) {
+				open(ctx, r)
+				x := "v2"
+				if null {
+					x = ""
+					suspend()
+					nullPut(ctx, "tag-old", "old")
+					expect := head(ctx, "")
+					at(calls("bucket_link_olh"), 1, func() { attrWrite(ctx, "") })
+					at(calls("bucket_trim_olh_log"), 1, func() { stoppedRemoval(ctx, "") })
+					noWaits()
+					_, err := del(ctx, "", op.DeleteParams{Expect: expect})
+					concurrent(err)
+				} else {
+					put(ctx, "v1")
+					put(ctx, "v2")
+					noWaits()
+					concurrent(refusedDelete(ctx, "v2", func() { stoppedRemoval(ctx, "v2") }))
+				}
+				dropRecords(ctx)
+				en, _ := instanceEntry(x)
+				err := s.LinkTransitionForTest(ctx, rec, version(x), "tag-transition", olhEntryTag(), driver.OLHLink{Epoch: en.VersionedEpoch, KeepVersion: true})
+				Expect(err).To(MatchError(driver.ErrTransitionGaveWay))
+				rmv, _ := s.UnlistedRemovalsForTest(ctx, rec, version(x))
+				Expect(rmv).To(Equal(map[string]string{"stopped-" + x: driver.RemovalStalled}), "the transition's record")
+
+				clock.Add(int64(driver.UnlistedSettle))
+				n, err := s.RelistUnlistedForTest(ctx, rec)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(n).To(Equal(1))
+				settle(s)
+				Expect(pendingDels(x)).To(BeEmpty(), "the stale DEL, canceled")
+				Expect(listing(ctx, true)).To(ContainElement("k@" + orNull(x)))
+			},
+			Entry("a named version, on squid", denc.Squid, false),
+			Entry("a named version, on tentacle", denc.Tentacle, false),
+			Entry("the null version, on squid", denc.Squid, true),
+			Entry("the null version, on tentacle", denc.Tentacle, true),
+		)
+
+		// A DEL younger than the tag timeout when the reader runs, one a
+		// later removal sent, keeps the record and lists nothing; the next
+		// pass, once that DEL is stale, lists the version.
+		DescribeTable("a reader leaves the record while a DEL younger than the tag timeout is pending",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				put(ctx, "v1")
+				put(ctx, "v2")
+				noWaits()
+				concurrent(refusedDelete(ctx, "v2", func() { stoppedRemoval(ctx, "v2") }))
+				before1, _ := s.UnlistedRemovalsForTest(ctx, rec, version("v2"))
+				clock.Add(int64(driver.UnlistedSettle))
+				later := s.NewIndexOpForTest(rec, version("v2"), "later")
+				Expect(later.Prepare(ctx, rgwcls.OpDel)).To(Succeed())
+				logs := &syncBuffer{}
+				restore := driver.CaptureDebugLog(logs)
+				n, err := s.RelistUnlistedForTest(ctx, rec)
+				restore()
+				Expect(err).NotTo(HaveOccurred())
+				Expect(n).To(BeZero(), "nothing listed")
+				Expect(logs.String()).To(ContainSubstring("a removal younger than the tag timeout is pending on a recorded version; it leaves it"))
+				Expect(listed()).NotTo(ContainElement("v2"))
+				Expect(pendingDels("v2")).To(Equal([]string{"later"}), "the stale DEL canceled, the young one left")
+				after1, _ := s.UnlistedRemovalsForTest(ctx, rec, version("v2"))
+				Expect(after1).To(Equal(before1), "the record kept")
+
+				clock.Add(int64(3 * time.Minute))
+				n, err = s.RelistUnlistedForTest(ctx, rec)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(n).To(Equal(1), "listed once the later DEL is stale")
+				Expect(pendingDels("v2")).To(BeEmpty())
+				settledOn(ctx, "v2")
+			},
+			Entry("on squid", denc.Squid),
+			Entry("on tentacle", denc.Tentacle),
+		)
+
+		// The relist of the null data waits for another replay's removal of
+		// it, then gives way once it completes.
+		DescribeTable("the null data's relist waits for its removal, then gives way",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				suspend()
+				nullPut(ctx, "tag-old", "old")
+				expect := head(ctx, "")
+				rm, start := newRemover(ctx, "", false)
+				waits := finishOnWait(rm)
+				at(calls("bucket_link_olh"), 1, func() { attrWrite(ctx, "") })
+				at(calls("bucket_trim_olh_log"), 1, start)
+				_, err := del(ctx, "", op.DeleteParams{Expect: expect})
+				concurrent(err)
+				Expect(waits()).To(BeNumerically(">=", 1))
+				Expect(rm.finished()).To(Succeed())
+				settle(s)
+				Expect(olhHead().Data).To(BeEmpty(), "the null data, removed")
+				_, ok := c.Entry(rookIndexPool, "", shard, rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k"}, false))
+				Expect(ok).To(BeFalse(), "the null data's entry")
+				Expect(olhInfo().Removed).To(BeTrue(), "the null delete marker current")
+				nullPut(ctx, "tag-later", "later")
+				Expect(olhInfo().Target.Key.Instance).To(BeEmpty(), "a later write of the key links")
+				Expect(olhInfo().Removed).To(BeFalse())
+			},
+			Entry("on squid", denc.Squid),
+			Entry("on tentacle", denc.Tentacle),
+		)
+		// A delete marker's instance entry is not marked as existing, as the
+		// class writes it, and is no placeholder: the null relist links again
+		// the named delete marker the refused null delete marker demoted, then
+		// the null data below it, with no wait.
+		DescribeTable("links again a delete marker the null marker demoted, whose entry the class writes as not existing",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				suspend()
+				nullPut(ctx, "tag-old", "old")
+				rec.Info.Flags &^= meta.BucketVersionsSuspended
+				put(ctx, "v1")
+				res, err := del(ctx, "", op.DeleteParams{})
+				Expect(err).NotTo(HaveOccurred(), "a delete marker while versioning is enabled")
+				dm := res.VersionID
+				dmEntry, ok := instanceEntry(dm)
+				Expect(ok).To(BeTrue())
+				Expect(dmEntry.Exists).To(BeFalse(), "the class writes a delete marker's entry as not existing")
+				suspend()
+				expect := head(ctx, "")
+				at(calls("bucket_link_olh"), 1, func() { attrWrite(ctx, "") })
+				waits := noWaits()
+				_, err = del(ctx, "", op.DeleteParams{Expect: expect})
+				concurrent(err)
+				settle(s)
+				Expect(waits()).To(BeZero(), "no wait")
+				Expect(currents()).To(Equal([]string{dm}), "the demoted delete marker, current again")
+				Expect(dataListed("")).To(BeTrue(), "the null data, listed below it")
+				Expect(nullMarker()).To(BeFalse(), "the refused delete's null marker, taken by the null data's link")
+			},
+			Entry("on squid", denc.Squid),
+			Entry("on tentacle", denc.Tentacle),
+		)
+
+		// v3's refused delete's relist ended before its link, leaving v3
+		// unlisted and recorded refused, and a removal of v3 whose gateway
+		// stopped has sent its prepare. v2's refused delete's relist lists v3
+		// first through its record's reader, which cancels the DEL once it is
+		// past the tag timeout and lists v3, v2 then going below it; while the
+		// DEL is younger, the reader lists nothing and the relist goes on to
+		// v2's own link, as for a held version it could not list.
+		DescribeTable("a relist listing a held newer version first leaves it to a young DEL and goes on",
+			func(ctx SpecContext, r denc.Release, stale bool) {
+				open(ctx, r)
+				put(ctx, "v1")
+				put(ctx, "v2")
+				put(ctx, "v3")
+				driver.SetRelistBackstopForTest(s, time.Nanosecond)
+				concurrent(refusedDelete(ctx, "v3", func() {}))
+				driver.SetRelistBackstopForTest(s, 0)
+				Expect(listed()).NotTo(ContainElement("v3"), "v3's relist ended before its link")
+				stoppedRemoval(ctx, "v3")
+				if stale {
+					clock.Add(int64(3 * time.Minute))
+				}
+				waits := noWaits()
+				concurrent(refusedDelete(ctx, "v2", func() {}))
+				Expect(waits()).To(BeZero(), "no wait on v3's DEL")
+				settle(s)
+				if stale {
+					Expect(pendingDels("v3")).To(BeEmpty(), "the stale DEL, canceled")
+					Expect(listed()).To(Equal([]string{"v3", "v2", "v1"}), "v3 listed first, v2 below it")
+					settledOn(ctx, "v3")
+					return
+				}
+				Expect(pendingDels("v3")).To(Equal([]string{"stopped-v3"}), "the young DEL, left")
+				Expect(listed()).To(Equal([]string{"v2", "v1"}), "v3 not linked over its DEL; v2 linked at epoch 0")
+				Expect(currents()).To(Equal([]string{"v2"}))
+				rmv, _ := s.UnlistedRemovalsForTest(ctx, rec, version("v3"))
+				Expect(rmv).To(ConsistOf(driver.RemovalRefused), "v3's record, given back")
+			},
+			Entry("its DEL young, on squid", denc.Squid, false),
+			Entry("its DEL young, on tentacle", denc.Tentacle, false),
+			Entry("its DEL stale, on squid", denc.Squid, true),
+			Entry("its DEL stale, on tentacle", denc.Tentacle, true),
+		)
+		// instanceCurrent reports whether version x's instance entry is flagged
+		// current.
+		instanceCurrent := func(x string) bool {
+			en, _ := instanceEntry(x)
+			return en.Flags&rgwcls.FlagCurrent != 0
+		}
+		// reader runs the reader of the bucket's records, lifecycle's and a
+		// bucket delete's, and answers how many versions it listed.
+		reader := func(ctx context.Context) int {
+			GinkgoHelper()
+			n, err := s.RelistUnlistedForTest(ctx, rec)
+			Expect(err).NotTo(HaveOccurred())
+			settle(s)
+			return n
+		}
+		// keepGaveWay leaves v2 as keepCurrent's give-way to a stopped
+		// remover's DEL leaves it: listed, not current under the OLH entry that
+		// names it, the DEL "stopped-v2" pending, and recorded under it.
+		keepGaveWay := func(ctx context.Context) {
+			GinkgoHelper()
+			demotedV2(ctx)
+			stoppedRemoval(ctx, "v2")
+			noWaits()
+			Expect(s.KeepCurrentForTest(ctx, rec, version("v2"))).To(MatchError(driver.ErrTransitionGaveWay))
+			rmv, _ := s.UnlistedRemovalsForTest(ctx, rec, version("v2"))
+			Expect(rmv).To(Equal(map[string]string{"stopped-v2": driver.RemovalStalled}), "keepCurrent's record")
+			Expect(instanceCurrent("v2")).To(BeFalse(), "v2 not current")
+			Expect(olhInfo().Target.Key.Instance).To(Equal("v2"), "the OLH names v2")
+		}
+		// cancelOf takes the cancel of the op pending under tag on k's entries.
+		cancelOf := func(tag string) func(*radosclient.WriteOp) bool {
+			return func(w *radosclient.WriteOp) bool {
+				for _, st := range w.Steps() {
+					if e, ok := st.(*radosclient.ExecStep); ok && e.Method == "bucket_complete_op" {
+						co := rgwcls.DecodeCompleteOp(denc.NewDecoder(e.In))
+						return co.Op == rgwcls.OpCancel && co.Tag == tag
+					}
+				}
+				return false
+			}
+		}
+		// fences takes a reader's fence of a head: a write tag set, no call.
+		fences := func(w *radosclient.WriteOp) bool {
+			tagged := false
+			for _, st := range w.Steps() {
+				switch x := st.(type) {
+				case *radosclient.ExecStep:
+					return false
+				case *radosclient.SetXattrStep:
+					tagged = tagged || x.Name == meta.AttrIDTag
+				}
+			}
+			return tagged
+		}
+		// resumeGuarded is the next op of a remover of version x that read the
+		// head's write tag tag before its prepare: the head's removal, guarded
+		// on that tag, as every rgw-go removal sends it.
+		resumeGuarded := func(ctx context.Context, x string, tag []byte) error {
+			GinkgoHelper()
+			pool, err := c.Pool(ctx, testDataPool, "")
+			Expect(err).NotTo(HaveOccurred())
+			w := radosclient.NewWriteOp()
+			w.CmpXattr(meta.AttrIDTag, radosclient.CmpEQ, tag)
+			w.Remove()
+			_, err = pool.Write(ctx, instanceHeadOID(version(x)), w, radosclient.OpFlagNone)
+			return err
+		}
+		// readsKey checks a GET of the key reads version x.
+		readsKey := func(ctx context.Context, x string) {
+			GinkgoHelper()
+			st, err := s.StatObject(ctx, rec, version(""))
+			Expect(err).NotTo(HaveOccurred())
+			Expect([]any{st.Exists, st.Key.Instance}).To(Equal([]any{true, x}), "a GET of the key")
+		}
+
+		// keepCurrent gave way to a DEL a stopped remover left on v2, listed
+		// and named by the OLH: the reader, after its claim, fences and
+		// cancels the stale DEL and links v2 current by keepCurrent's own
+		// link, while the OLH names v2 under the record's tag; never over a
+		// newer write, never past a young DEL, and a give-way inside its link
+		// is a lost round.
+		DescribeTable("a reader lists current again the version keepCurrent's link gave way to",
+			func(ctx SpecContext, r denc.Release, which string) {
+				open(ctx, r)
+				if which == "a listed version whose record holds no give-way's entry" {
+					put(ctx, "v1")
+					put(ctx, "v2")
+					stoppedRemoval(ctx, "v2")
+					Expect(s.RecordRemovalForTest(ctx, rec, version("v2"), "go-w", driver.RemovalPending)).To(Succeed())
+					clock.Add(int64(driver.UnlistedSettle))
+					Expect(reader(ctx)).To(BeZero())
+					Expect(records()).To(BeEmpty(), "the record of a listed version, dropped as before")
+					Expect(pendingDels("v2")).To(Equal([]string{"stopped-v2"}), "its DEL, left")
+					return
+				}
+				keepGaveWay(ctx)
+				tag0 := head(ctx, "v2").Attrs[meta.AttrIDTag]
+				switch which {
+				case "the DEL stale":
+					mt0 := head(ctx, "v2").Mtime
+					clock.Add(int64(driver.UnlistedSettle))
+					logs := &syncBuffer{}
+					restore := driver.CaptureDebugLog(logs)
+					reader(ctx)
+					restore()
+					Expect(logs.String()).To(ContainSubstring("listed current again a version a linker gave way to, under the olh entry that names it"))
+					Expect(logs.String()).NotTo(ContainSubstring("left a version a linker gave way to as the key's writers left it"))
+					Expect(pendingDels("v2")).To(BeEmpty(), "the stale DEL, canceled")
+					Expect(head(ctx, "v2").Attrs[meta.AttrIDTag]).NotTo(Equal(tag0), "the head fenced")
+					Expect(head(ctx, "v2").Mtime).To(BeTemporally("==", mt0), "the fence keeps the head's mtime")
+					Expect(instanceCurrent("v2")).To(BeTrue(), "v2 current again")
+					Expect(records()).To(BeEmpty(), "the record, taken")
+					settledOn(ctx, "v2")
+				case "its claim lost":
+					clock.Add(int64(driver.UnlistedSettle))
+					before(claimWrite, 1, func() {
+						Expect(s.RecordRemovalForTest(ctx, rec, version("v2"), "other-v2", driver.RemovalStalled)).To(Succeed())
+					})
+					reader(ctx)
+					Expect(pendingDels("v2")).To(Equal([]string{"stopped-v2"}), "nothing canceled before the claim")
+					Expect(head(ctx, "v2").Attrs[meta.AttrIDTag]).To(Equal(tag0), "nothing fenced")
+					Expect(instanceCurrent("v2")).To(BeFalse(), "nothing linked")
+				case "a young DEL":
+					clock.Add(int64(driver.UnlistedSettle))
+					Expect(s.NewIndexOpForTest(rec, version("v2"), "later-v2").Prepare(ctx, rgwcls.OpDel)).To(Succeed())
+					logs := &syncBuffer{}
+					restore := driver.CaptureDebugLog(logs)
+					reader(ctx)
+					restore()
+					Expect(logs.String()).To(ContainSubstring("a removal younger than the tag timeout is pending on a recorded version; it leaves it"))
+					Expect(pendingDels("v2")).To(Equal([]string{"later-v2"}), "the stale DEL canceled, the young one left")
+					Expect(instanceCurrent("v2")).To(BeFalse(), "nothing linked")
+					rmv, _ := s.UnlistedRemovalsForTest(ctx, rec, version("v2"))
+					Expect(rmv).To(HaveKeyWithValue("stopped-v2", driver.RemovalStalled), "the record kept for a later pass")
+					clock.Add(int64(3 * time.Minute))
+					reader(ctx)
+					Expect(pendingDels("v2")).To(BeEmpty())
+					Expect(instanceCurrent("v2")).To(BeTrue(), "the later pass links v2 current")
+					Expect(records()).To(BeEmpty())
+					settledOn(ctx, "v2")
+				case "a newer write since":
+					put(ctx, "v3")
+					clock.Add(int64(driver.UnlistedSettle))
+					reader(ctx)
+					Expect(pendingDels("v2")).To(BeEmpty(), "the stale DEL, canceled")
+					Expect(instanceCurrent("v2")).To(BeFalse(), "nothing linked over v3")
+					Expect(records()).To(BeEmpty(), "the record, dropped")
+					settledOn(ctx, "v3")
+				case "the OLH under another tag":
+					// No writer replaces the tag of a record that exists, so
+					// the record of an earlier generation is written as that
+					// generation's replay left it.
+					Expect(s.WriteRecordForTest(ctx, rec, version("v2"), []byte("another-olh-tag"),
+						map[string]string{"stopped-v2": driver.RemovalStalled})).To(Succeed())
+					clock.Add(int64(driver.UnlistedSettle))
+					reader(ctx)
+					Expect(pendingDels("v2")).To(BeEmpty(), "the stale DEL, canceled")
+					Expect(instanceCurrent("v2")).To(BeFalse(), "nothing linked under another OLH tag")
+					Expect(records()).To(BeEmpty(), "the record, dropped")
+				case "a give-way inside its link":
+					clock.Add(int64(driver.UnlistedSettle))
+					at(cancelOf("stopped-v2"), 1, func() {
+						Expect(s.NewIndexOpForTest(rec, version("v2"), "racer-v2").Prepare(ctx, rgwcls.OpDel)).To(Succeed())
+					})
+					reader(ctx)
+					Expect(pendingDels("v2")).To(Equal([]string{"racer-v2"}))
+					Expect(instanceCurrent("v2")).To(BeFalse(), "a lost round: nothing linked")
+					rmv, _ := s.UnlistedRemovalsForTest(ctx, rec, version("v2"))
+					Expect(rmv).To(HaveKeyWithValue("racer-v2", driver.RemovalStalled), "the record kept, the give-way's DEL in it")
+					clock.Add(int64(driver.UnlistedSettle))
+					reader(ctx)
+					Expect(pendingDels("v2")).To(BeEmpty())
+					Expect(instanceCurrent("v2")).To(BeTrue(), "the next pass links v2 current")
+					Expect(records()).To(BeEmpty())
+				}
+			},
+			Entry("the DEL stale, on squid", denc.Squid, "the DEL stale"),
+			Entry("the DEL stale, on tentacle", denc.Tentacle, "the DEL stale"),
+			Entry("its claim lost, on squid", denc.Squid, "its claim lost"),
+			Entry("its claim lost, on tentacle", denc.Tentacle, "its claim lost"),
+			Entry("a young DEL, on squid", denc.Squid, "a young DEL"),
+			Entry("a young DEL, on tentacle", denc.Tentacle, "a young DEL"),
+			Entry("a newer write since, on squid", denc.Squid, "a newer write since"),
+			Entry("a newer write since, on tentacle", denc.Tentacle, "a newer write since"),
+			Entry("the OLH under another tag, on squid", denc.Squid, "the OLH under another tag"),
+			Entry("the OLH under another tag, on tentacle", denc.Tentacle, "the OLH under another tag"),
+			Entry("a give-way inside its link, on squid", denc.Squid, "a give-way inside its link"),
+			Entry("a give-way inside its link, on tentacle", denc.Tentacle, "a give-way inside its link"),
+			Entry("a listed version whose record holds no give-way's entry, on squid", denc.Squid, "a listed version whose record holds no give-way's entry"),
+			Entry("a listed version whose record holds no give-way's entry, on tentacle", denc.Tentacle, "a listed version whose record holds no give-way's entry"),
+		)
+
+		// A remover parked after its prepare, a reader acting past the tag
+		// timeout, then the remover resumed: the reader fenced it before its
+		// cancel, so its head removal removes nothing and it answers
+		// ConcurrentModification, and the version keeps its head, listed.
+		DescribeTable("a reader fences the remover whose DEL it cancels",
+			func(ctx SpecContext, r denc.Release, path string) {
+				open(ctx, r)
+				switch path {
+				case "keepCurrent's reader":
+					demotedV2(ctx)
+					tag0 := head(ctx, "v2").Attrs[meta.AttrIDTag]
+					stoppedRemoval(ctx, "v2")
+					noWaits()
+					Expect(s.KeepCurrentForTest(ctx, rec, version("v2"))).To(MatchError(driver.ErrTransitionGaveWay))
+					clock.Add(int64(driver.UnlistedSettle))
+					reader(ctx)
+					Expect(resumeGuarded(ctx, "v2", tag0)).To(MatchError(radosclient.ErrCanceled), "the resumed head removal, fenced")
+					Expect(versionHead("v2")).NotTo(BeNil(), "v2's head")
+					settledOn(ctx, "v2")
+					return
+				case "listHeld":
+					put(ctx, "v1")
+					put(ctx, "v2")
+					put(ctx, "v3")
+					driver.SetRelistBackstopForTest(s, time.Nanosecond)
+					concurrent(refusedDelete(ctx, "v3", func() {}))
+					driver.SetRelistBackstopForTest(s, 0)
+					rm, start := newRemover(ctx, "v3", false)
+					start()
+					clock.Add(int64(121 * time.Second))
+					noWaits()
+					concurrent(refusedDelete(ctx, "v2", func() {}))
+					Expect(rm.finished()).To(MatchError(op.ErrConcurrentModification), "the resumed remover of v3, fenced")
+					Expect(versionHead("v3")).NotTo(BeNil(), "v3's head")
+					settledOn(ctx, "v3")
+					return
+				}
+				var rm *remover
+				var start func()
+				if path == "DeleteBucket" {
+					// A bucket delete reads the record only once its listing
+					// reads empty, so there v2 is the key's one version, whose
+					// unlink the replay answers with a clear rather than a trim.
+					put(ctx, "v2")
+					rm, start = newRemover(ctx, "v2", false)
+					noWaits()
+					expect := head(ctx, "v2")
+					at(calls("bucket_unlink_instance"), 1, func() { attrWrite(ctx, "v2") })
+					at(calls("bucket_clear_olh"), 1, start)
+					_, err := del(ctx, "v2", op.DeleteParams{Expect: expect})
+					concurrent(err)
+				} else {
+					put(ctx, "v1")
+					put(ctx, "v2")
+					if path == "lifecycle's reader, below v3" {
+						put(ctx, "v3")
+					}
+					rm, start = newRemover(ctx, "v2", false)
+					noWaits()
+					concurrent(refusedDelete(ctx, "v2", start))
+				}
+				rmv, _ := s.UnlistedRemovalsForTest(ctx, rec, version("v2"))
+				Expect(rmv).To(ContainElement(driver.RemovalStalled), "the relist gave way to the parked remover")
+				clock.Add(int64(driver.UnlistedSettle))
+				if path == "DeleteBucket" {
+					Expect(s.DeleteBucket(ctx, rec)).To(MatchError(op.ErrBucketNotEmpty))
+					settle(s)
+				} else {
+					Expect(reader(ctx)).To(Equal(1), "v2 listed again")
+				}
+				Expect(rm.finished()).To(MatchError(op.ErrConcurrentModification), "the resumed remover, fenced")
+				Expect(versionHead("v2")).NotTo(BeNil(), "v2's head")
+				Expect(dataListed("v2")).To(BeTrue(), "v2 listed")
+				if path == "lifecycle's reader, below v3" {
+					settledOn(ctx, "v3")
+					return
+				}
+				settledOn(ctx, "v2")
+			},
+			Entry("lifecycle's reader, on squid", denc.Squid, "lifecycle's reader"),
+			Entry("lifecycle's reader, on tentacle", denc.Tentacle, "lifecycle's reader"),
+			Entry("lifecycle's reader, below v3, on squid", denc.Squid, "lifecycle's reader, below v3"),
+			Entry("lifecycle's reader, below v3, on tentacle", denc.Tentacle, "lifecycle's reader, below v3"),
+			Entry("DeleteBucket, on squid", denc.Squid, "DeleteBucket"),
+			Entry("DeleteBucket, on tentacle", denc.Tentacle, "DeleteBucket"),
+			Entry("listHeld, on squid", denc.Squid, "listHeld"),
+			Entry("listHeld, on tentacle", denc.Tentacle, "listHeld"),
+			Entry("keepCurrent's reader, on squid", denc.Squid, "keepCurrent's reader"),
+			Entry("keepCurrent's reader, on tentacle", denc.Tentacle, "keepCurrent's reader"),
+		)
+
+		// The remover resumes between the reader's read of the version and its
+		// fence and removes the head: the fence finds the head gone, so the
+		// reader cancels nothing and drops the record, and the remover's
+		// completion removes the instance entry.
+		DescribeTable("a reader whose fence finds the head gone drops the record and links nothing",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				put(ctx, "v1")
+				put(ctx, "v2")
+				parked1, go1, parked2, go2, done := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan error, 1)
+				release1, release2 := sync.OnceFunc(func() { close(go1) }), sync.OnceFunc(func() { close(go2) })
+				DeferCleanup(release2)
+				DeferCleanup(release1)
+				at(removalPrepareOf("v2"), 1, func() {
+					close(parked1)
+					<-go1
+				})
+				noWaits()
+				concurrent(refusedDelete(ctx, "v2", func() {
+					go func() {
+						defer GinkgoRecover()
+						done <- s.NewOLHIndexForTest(rec, version("v2")).RemoveInstance(ctx, version("v2"), nil)
+					}()
+					Eventually(parked1).WithTimeout(10*time.Second).Should(BeClosed(), "the remover, parked after its prepare")
+				}))
+				before(completeDelOf("v2"), 1, func() {
+					close(parked2)
+					<-go2
+				})
+				before(fences, 1, func() {
+					release1()
+					Eventually(parked2).WithTimeout(10*time.Second).Should(BeClosed(), "the remover, its head removed, before its completion")
+				})
+				clock.Add(int64(driver.UnlistedSettle))
+				Expect(reader(ctx)).To(BeZero(), "nothing listed")
+				release2()
+				Eventually(done).WithTimeout(10*time.Second).Should(Receive(Succeed()), "the remover finishes its removal")
+				gone("v2")
+				Expect(records()).To(BeEmpty(), "the record, dropped")
+				settledOn(ctx, "v1")
+			},
+			Entry("on squid", denc.Squid),
+			Entry("on tentacle", denc.Tentacle),
+		)
+
+		// v2's refused delete clears the OLH, v2 its last version, while a
+		// stopped remover's DEL sits on v2, and a write of v9 makes the OLH
+		// again. Whatever tag a give-way read, the record keeps the one v2's
+		// removal was read under, so the reader lists v2 below v9.
+		DescribeTable("a give-way keeps the OLH tag of the record it merges into",
+			func(ctx SpecContext, r denc.Release, how string) {
+				open(ctx, r)
+				put(ctx, "v1")
+				put(ctx, "v2")
+				_, err := del(ctx, "v1", op.DeleteParams{})
+				Expect(err).NotTo(HaveOccurred())
+				settle(s)
+				t1 := olhEntryTag()
+				noWaits()
+				expect := head(ctx, "v2")
+				at(calls("bucket_unlink_instance"), 1, func() { attrWrite(ctx, "v2") })
+				var placed atomic.Bool
+				place := func() {
+					if placed.CompareAndSwap(false, true) {
+						stoppedRemoval(ctx, "v2")
+					}
+				}
+				at(calls("bucket_clear_olh"), 1, place)
+				at(calls("bucket_trim_olh_log"), 1, place)
+				_, err = del(ctx, "v2", op.DeleteParams{Expect: expect})
+				concurrent(err)
+				settle(s)
+				en, _ := instanceEntry("v2")
+				transition := func() {
+					GinkgoHelper()
+					terr := s.LinkTransitionForTest(ctx, rec, version("v2"), "tag-transition", olhEntryTag(), driver.OLHLink{Epoch: en.VersionedEpoch, KeepVersion: true})
+					Expect(terr).To(MatchError(driver.ErrTransitionGaveWay))
+				}
+				if how == "the transition before the write" {
+					transition()
+				}
+				_, err = s.PutObject(ctx, rec, version("v9"), strings.NewReader("data-v9"), op.PutParams{Attrs: attrs, Size: 7, Tag: "tag-v9"})
+				Expect(err).NotTo(HaveOccurred())
+				settle(s)
+				if how == "the transition after the write" {
+					transition()
+				}
+				tag, _ := s.UnlistedOLHTagForTest(ctx, rec, version("v2"))
+				Expect(tag).To(Equal(t1), "the record keeps the tag v2's removal was read under")
+				clock.Add(int64(driver.UnlistedSettle))
+				reader(ctx)
+				Expect(listed()).To(Equal([]string{"v9", "v2"}), "v2 below v9, of the OLH made again")
+				settledOn(ctx, "v9")
+			},
+			Entry("no transition, on squid", denc.Squid, "no transition"),
+			Entry("no transition, on tentacle", denc.Tentacle, "no transition"),
+			Entry("the transition before the write, on squid", denc.Squid, "the transition before the write"),
+			Entry("the transition before the write, on tentacle", denc.Tentacle, "the transition before the write"),
+			Entry("the transition after the write, on squid", denc.Squid, "the transition after the write"),
+			Entry("the transition after the write, on tentacle", denc.Tentacle, "the transition after the write"),
+		)
+
+		// As above with no earlier record, each give-way writing the record:
+		// the relist records the tag it lists v2 under, the unlink's, and the
+		// transition the tag it read its epoch under before the OLH was made
+		// again between its head write and its link, never one read since.
+		//
+		// The transition row hands LinkTransitionForTest the tag of the
+		// generation the OLH entry carried when v2 was unlinked, which is what
+		// transitionEpoch answers to a transition that read its epoch before
+		// that unlink cleared the entry; a transition deciding after the key's
+		// next write would read the new generation's, and one deciding with no
+		// entry at all none. So the row pins the rule recordRemovals follows
+		// for the tag its linker hands it, not the read that produced it: the
+		// production path from transitionEpoch through copyData to the link is
+		// pinned by lc_transition_test.go, "records the version its link gave
+		// way to under the OLH tag its epoch was read under", whose mutation
+		// is N22.
+		DescribeTable("a give-way that writes a record records the OLH tag its linker decided under",
+			func(ctx SpecContext, r denc.Release, linker string) {
+				open(ctx, r)
+				put(ctx, "v1")
+				put(ctx, "v2")
+				_, err := del(ctx, "v1", op.DeleteParams{})
+				Expect(err).NotTo(HaveOccurred())
+				settle(s)
+				t1 := olhEntryTag()
+				noWaits()
+				expect := head(ctx, "v2")
+				at(calls("bucket_unlink_instance"), 1, func() { attrWrite(ctx, "v2") })
+				at(calls("bucket_clear_olh"), 1, func() {
+					dropRecords(ctx)
+					stoppedRemoval(ctx, "v2")
+				})
+				_, err = del(ctx, "v2", op.DeleteParams{Expect: expect})
+				concurrent(err)
+				settle(s)
+				en, _ := instanceEntry("v2")
+				_, err = s.PutObject(ctx, rec, version("v9"), strings.NewReader("data-v9"), op.PutParams{Attrs: attrs, Size: 7, Tag: "tag-v9"})
+				Expect(err).NotTo(HaveOccurred())
+				settle(s)
+				if linker == "the transition" {
+					dropRecords(ctx)
+					terr := s.LinkTransitionForTest(ctx, rec, version("v2"), "tag-transition", t1, driver.OLHLink{Epoch: en.VersionedEpoch, KeepVersion: true})
+					Expect(terr).To(MatchError(driver.ErrTransitionGaveWay))
+				}
+				rmv, _ := s.UnlistedRemovalsForTest(ctx, rec, version("v2"))
+				Expect(rmv).To(Equal(map[string]string{"stopped-v2": driver.RemovalStalled}), "the give-way's record")
+				tag, _ := s.UnlistedOLHTagForTest(ctx, rec, version("v2"))
+				Expect(tag).To(Equal(t1), "the tag the linker decided under")
+				clock.Add(int64(driver.UnlistedSettle))
+				reader(ctx)
+				Expect(listed()).To(Equal([]string{"v9", "v2"}), "v2 below v9, of the OLH made again")
+				settledOn(ctx, "v9")
+			},
+			Entry("the relist, on squid", denc.Squid, "the relist"),
+			Entry("the relist, on tentacle", denc.Tentacle, "the relist"),
+			Entry("the transition, on squid", denc.Squid, "the transition"),
+			Entry("the transition, on tentacle", denc.Tentacle, "the transition"),
+		)
+
+		// v3's delete was refused and its relist ended before its link; a
+		// remover of v3 stopped after its prepare; within the tag timeout a
+		// delete of v2 is refused. The young DEL keeps v3 from being listed
+		// first, v2's relist links v2 current, and the reader past the tag
+		// timeout lists v3 below it, where it stays until the key's next write.
+		DescribeTable("leaves a held newer version under a young DEL below the older version its relist links",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				put(ctx, "v1")
+				put(ctx, "v2")
+				put(ctx, "v3")
+				driver.SetRelistBackstopForTest(s, time.Nanosecond)
+				concurrent(refusedDelete(ctx, "v3", func() {}))
+				driver.SetRelistBackstopForTest(s, 0)
+				stoppedRemoval(ctx, "v3")
+				noWaits()
+				concurrent(refusedDelete(ctx, "v2", func() {}))
+				Expect(dataListed("v3")).To(BeFalse(), "v3, under its young DEL, not listed first")
+				Expect(currents()).To(Equal([]string{"v2"}))
+				clock.Add(int64(driver.UnlistedSettle))
+				reader(ctx)
+				Expect(pendingDels("v3")).To(BeEmpty(), "the stale DEL, canceled")
+				Expect(listed()).To(Equal([]string{"v2", "v3", "v1"}), "v3 below v2")
+				Expect(currents()).To(Equal([]string{"v2"}))
+				readsKey(ctx, "v2")
+				laterPut(ctx)
+			},
+			Entry("on squid", denc.Squid),
+			Entry("on tentacle", denc.Tentacle),
+		)
+
+		// A purge deletes every version, so its reader cancels a DEL whatever
+		// its age, lists the version and the purge deletes it: nothing of the
+		// bucket is left in the data pool, whether the remover stopped or
+		// resumes before or after the purge.
+		DescribeTable("a purge cancels a DEL whatever its age and leaves nothing of the version",
+			func(ctx SpecContext, r denc.Release, how string) {
+				open(ctx, r)
+				put(ctx, "v1")
+				put(ctx, "v2")
+				noWaits()
+				var rm *remover
+				if how == "the remover stopped" {
+					concurrent(refusedDelete(ctx, "v2", func() { stoppedRemoval(ctx, "v2") }))
+				} else {
+					var start func()
+					rm, start = newRemover(ctx, "v2", false)
+					concurrent(refusedDelete(ctx, "v2", start))
+				}
+				if how == "a live remover, its head removal before the purge's" {
+					Expect(rm.finished()).To(Succeed())
+				}
+				Expect(op.PurgeBucket(ctx, s.Env(), rec)).To(Succeed())
+				if how == "a live remover, its head removal after the purge's" {
+					Expect(rm.finished()).To(Succeed(), "the resumed remover finds the head gone, as a removal that finds it gone answers")
+				}
+				settle(s)
+				var left []string
+				for oid := range c.Objects(testDataPool, "") {
+					if strings.HasPrefix(oid, putBucketID) {
+						left = append(left, oid)
+					}
+				}
+				Expect(left).To(BeEmpty(), "nothing of the bucket left in the data pool")
+				Expect(c.Object(rookIndexPool, "", shard)).To(BeNil(), "the index shard")
+				Expect(recordObject()).To(BeNil(), "the record object")
+			},
+			Entry("the remover stopped, on squid", denc.Squid, "the remover stopped"),
+			Entry("the remover stopped, on tentacle", denc.Tentacle, "the remover stopped"),
+			Entry("a live remover, its head removal before the purge's, on squid", denc.Squid, "a live remover, its head removal before the purge's"),
+			Entry("a live remover, its head removal before the purge's, on tentacle", denc.Tentacle, "a live remover, its head removal before the purge's"),
+			Entry("a live remover, its head removal after the purge's, on squid", denc.Squid, "a live remover, its head removal after the purge's"),
+			Entry("a live remover, its head removal after the purge's, on tentacle", denc.Tentacle, "a live remover, its head removal after the purge's"),
+		)
+
+		// The remover's DEL completes after the give-way recorded v2: the
+		// reader finds v2 gone and drops the record.
+		DescribeTable("a reader drops the record of a version whose removal completed after its give-way",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				put(ctx, "v1")
+				put(ctx, "v2")
+				rm, start := newRemover(ctx, "v2", false)
+				countWaits(rm)
+				concurrent(refusedDelete(ctx, "v2", start))
+				rmv, _ := s.UnlistedRemovalsForTest(ctx, rec, version("v2"))
+				Expect(rmv).To(ContainElement(driver.RemovalStalled), "the give-way's record")
+				Expect(rm.finished()).To(Succeed())
+				gone("v2")
+				clock.Add(int64(driver.UnlistedSettle))
+				Expect(reader(ctx)).To(BeZero())
+				Expect(records()).To(BeEmpty(), "the record of a version gone, dropped")
+			},
+			Entry("on squid", denc.Squid),
+			Entry("on tentacle", denc.Tentacle),
+		)
+
+		// The reader that canceled the stale DEL and listed v2 takes out of
+		// the record the refused removal and the stalled one, and with them
+		// the record.
+		DescribeTable("a reader that listed the version takes the canceled DEL's removal out of its record",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				put(ctx, "v1")
+				put(ctx, "v2")
+				noWaits()
+				concurrent(refusedDelete(ctx, "v2", func() { stoppedRemoval(ctx, "v2") }))
+				clock.Add(int64(driver.UnlistedSettle))
+				Expect(reader(ctx)).To(Equal(1))
+				Expect(pendingDels("v2")).To(BeEmpty())
+				Expect(records()).To(BeEmpty(), "no removal left in the record, nor the record")
+				settledOn(ctx, "v2")
+			},
+			Entry("on squid", denc.Squid),
+			Entry("on tentacle", denc.Tentacle),
+		)
+
+		// The epoch-0 relist reads v2's head after its data entry and before
+		// its link: a head gone since the round's first read links nothing.
+		DescribeTable("the epoch-0 relist links nothing once the version's head is gone since its round began",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				put(ctx, "v1")
+				put(ctx, "v2")
+				concurrent(refusedDelete(ctx, "v2", func() {
+					afterListing(func() { c.Remove(testDataPool, "", instanceHeadOID(version("v2"))) })
+				}))
+				settle(s)
+				Expect(dataListed("v2")).To(BeFalse(), "v2 not listed with no head")
+				_, ok := instanceEntry("v2")
+				Expect(ok).To(BeTrue(), "v2's instance entry stays")
+				Expect(currents()).To(Equal([]string{"v1"}))
+			},
+			Entry("on squid", denc.Squid),
+			Entry("on tentacle", denc.Tentacle),
+		)
+
+		// radosgw's removal of the version a null delete marker demoted,
+		// stopped after its prepare: the null relist's link of that version
+		// waits, gives way, and loses the round, not the relist; once the DEL
+		// is gone the next round links it, and the null data below it.
+		DescribeTable("a give-way on the version the null marker demoted loses the round, not the relist",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				suspend()
+				nullPut(ctx, "tag-old", "old")
+				rec.Info.Flags &^= meta.BucketVersionsSuspended
+				put(ctx, "v1")
+				suspend()
+				x := s.NewIndexOpForTest(rec, version("v1"), "stopped-v1")
+				Expect(x.Prepare(ctx, rgwcls.OpDel)).To(Succeed())
+				var sleeps atomic.Int32
+				driver.SetCondSleepForTest(s, func(context.Context, time.Duration) error {
+					if sleeps.Add(1) == driver.OLHCondBackoffs+1 {
+						x.Cancel()
+						settle(s)
+					}
+					return nil
+				})
+				expect := head(ctx, "")
+				at(calls("bucket_link_olh"), 1, func() { attrWrite(ctx, "") })
+				_, err := del(ctx, "", op.DeleteParams{Expect: expect})
+				concurrent(err)
+				settle(s)
+				Expect(int(sleeps.Load())).To(BeNumerically(">", driver.OLHCondBackoffs), "the relist went on past the give-way")
+				Expect(currents()).To(Equal([]string{"v1"}), "v1 current again")
+				Expect(dataListed("")).To(BeTrue(), "the null data, listed below")
+				Expect(nullMarker()).To(BeFalse())
+				Expect(records()).NotTo(ContainElement(recordOf("v1")), "no record of the demoted version")
+			},
+			Entry("on squid", denc.Squid),
+			Entry("on tentacle", denc.Tentacle),
+		)
+		// radosgw's remover, stopped after its prepare, left a DEL on v1, the
+		// version the null marker demoted, which only radosgw's removal can
+		// prepare on while v1 is listed. The null relist's link of v1 gives
+		// way every round, a lost round each, and records nothing; a reader of
+		// the null data's record cancels DELs on the null data alone. So the
+		// marker stays over the key and the null data unlisted, at the refusal
+		// and at every pass after.
+		DescribeTable("a stale DEL on the version the null marker demoted holds the null relist off at every pass",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				suspend()
+				nullPut(ctx, "tag-old", "old")
+				rec.Info.Flags &^= meta.BucketVersionsSuspended
+				put(ctx, "v1")
+				suspend()
+				x := s.NewIndexOpForTest(rec, version("v1"), "stopped-v1")
+				Expect(x.Prepare(ctx, rgwcls.OpDel)).To(Succeed())
+				noWaits()
+				expect := head(ctx, "")
+				at(calls("bucket_link_olh"), 1, func() { attrWrite(ctx, "") })
+				_, err := del(ctx, "", op.DeleteParams{Expect: expect})
+				concurrent(err)
+				settle(s)
+				held := func(when string) {
+					GinkgoHelper()
+					Expect(nullMarker()).To(BeTrue(), when+": the null marker stays")
+					Expect(dataListed("")).To(BeFalse(), when+": the null data stays unlisted")
+					Expect(records()).To(Equal([]string{recordOf("")}), when+": the null data's record alone, none of v1")
+					Expect(pendingDels("v1")).To(Equal([]string{"stopped-v1"}), when+": the DEL stays")
+					st, serr := s.StatObject(ctx, rec, version(""))
+					Expect(serr).NotTo(HaveOccurred())
+					Expect(st.Exists).To(BeFalse(), when+": the key reads as deleted")
+				}
+				held("after the refusal")
+				clock.Add(int64(driver.UnlistedSettle))
+				n, rerr := s.RelistUnlistedForTest(ctx, rec)
+				Expect(rerr).NotTo(HaveOccurred())
+				Expect(n).To(BeZero())
+				settle(s)
+				held("after a reader pass")
+			},
+			Entry("on squid", denc.Squid),
+			Entry("on tentacle", denc.Tentacle),
+		)
+		// v3's refused delete's relist gave way to a stopped remover's DEL,
+		// recording v3 with that DEL stalled. A refused delete of v2 past the
+		// tag timeout does not list v3 first, as a stalled removal keeps a
+		// version from being listed first: v2 goes current, and the reader
+		// later cancels the DEL and lists v3 below it.
+		DescribeTable("does not list first a held newer version a give-way recorded, leaving it to a pass",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				put(ctx, "v1")
+				put(ctx, "v2")
+				put(ctx, "v3")
+				noWaits()
+				concurrent(refusedDelete(ctx, "v3", func() { stoppedRemoval(ctx, "v3") }))
+				rmv, _ := s.UnlistedRemovalsForTest(ctx, rec, version("v3"))
+				Expect(rmv).To(HaveKeyWithValue("stopped-v3", driver.RemovalStalled), "v3's record")
+				clock.Add(int64(3 * time.Minute))
+				concurrent(refusedDelete(ctx, "v2", func() {}))
+				settle(s)
+				Expect(pendingDels("v3")).To(Equal([]string{"stopped-v3"}), "v3 not taken up, its DEL left")
+				Expect(listed()).To(Equal([]string{"v2", "v1"}), "v2 linked at epoch 0, v3 not listed first")
+				clock.Add(int64(driver.UnlistedSettle))
+				reader(ctx)
+				Expect(pendingDels("v3")).To(BeEmpty(), "the stale DEL, canceled")
+				Expect(listed()).To(Equal([]string{"v2", "v3", "v1"}), "v3 below v2")
+				Expect(currents()).To(Equal([]string{"v2"}))
+			},
+			Entry("on squid", denc.Squid),
+			Entry("on tentacle", denc.Tentacle),
+		)
+
+		// A replay's prune passes over keepCurrent's record, its version
+		// listed, whatever its age, while the version is stored, and takes it
+		// once the version is gone.
+		DescribeTable("the prune keeps a give-way's record while its version is stored",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				keepGaveWay(ctx)
+				clock.Add(int64(driver.UnlistedSettle + time.Minute))
+				s.PruneUnlistedForTest(ctx, rec, []meta.ObjKey{version("other")})
+				Expect(records()).To(ContainElement(recordOf("v2")), "kept while v2 is stored, though listed and old")
+				c.Remove(testDataPool, "", instanceHeadOID(version("v2")))
+				s.PruneUnlistedForTest(ctx, rec, []meta.ObjKey{version("other")})
+				Expect(records()).NotTo(ContainElement(recordOf("v2")), "taken once v2 is gone")
+			},
+			Entry("on squid", denc.Squid),
+			Entry("on tentacle", denc.Tentacle),
+		)
+		// v2 is left stored and unlisted with a record, its OLH cleared by
+		// that unlink, a later write of the key makes the OLH again, and a
+		// second guarded delete of v2 is refused: its replay records the
+		// removal it left under the OLH tag it read the log under, the new
+		// generation's, and no writer of the record replaces the tag the first
+		// record holds. The reader then lists v2 below v9, never current over
+		// it.
+		DescribeTable("a replay's record keeps the OLH tag of the record it merges into",
+			func(ctx SpecContext, r denc.Release, second bool) {
+				open(ctx, r)
+				put(ctx, "v1")
+				put(ctx, "v2")
+				_, err := del(ctx, "v1", op.DeleteParams{})
+				Expect(err).NotTo(HaveOccurred())
+				settle(s)
+				t1 := olhEntryTag()
+				noWaits()
+				expect := head(ctx, "v2")
+				at(calls("bucket_unlink_instance"), 1, func() { attrWrite(ctx, "v2") })
+				var placed atomic.Bool
+				place := func() {
+					if placed.CompareAndSwap(false, true) {
+						stoppedRemoval(ctx, "v2")
+					}
+				}
+				at(calls("bucket_clear_olh"), 1, place)
+				at(calls("bucket_trim_olh_log"), 1, place)
+				_, err = del(ctx, "v2", op.DeleteParams{Expect: expect})
+				concurrent(err)
+				settle(s)
+				Expect(olhHead()).To(BeNil(), "the unlink of the key's last version cleared the OLH")
+				_, err = s.PutObject(ctx, rec, version("v9"), strings.NewReader("data-v9"), op.PutParams{Attrs: attrs, Size: 7, Tag: "tag-v9"})
+				Expect(err).NotTo(HaveOccurred())
+				settle(s)
+				Expect(olhEntryTag()).NotTo(Equal(t1), "the OLH made again under a fresh tag")
+				if second {
+					expect2 := head(ctx, "v2")
+					at(calls("bucket_unlink_instance"), 1, func() { attrWrite(ctx, "v2") })
+					_, derr := del(ctx, "v2", op.DeleteParams{Expect: expect2})
+					Expect(derr).To(MatchError(op.ErrConcurrentModification), "the second guarded delete of v2, refused")
+					settle(s)
+				}
+				tag, _ := s.UnlistedOLHTagForTest(ctx, rec, version("v2"))
+				Expect(tag).To(Equal(t1), "the record keeps the tag v2's unlink was sent under")
+				clock.Add(int64(driver.UnlistedSettle))
+				reader(ctx)
+				Expect(listed()).To(Equal([]string{"v9", "v2"}), "v2 below v9, of the OLH made again")
+				Expect(currents()).To(Equal([]string{"v9"}), "the acknowledged write stays current")
+				readsKey(ctx, "v9")
+			},
+			Entry("the give-way's record alone, on squid", denc.Squid, false),
+			Entry("the give-way's record alone, on tentacle", denc.Tentacle, false),
+			Entry("a second refused delete recording the new generation's tag, on squid", denc.Squid, true),
+			Entry("a second refused delete recording the new generation's tag, on tentacle", denc.Tentacle, true),
+		)
+
+		// The fence moves the head's write tag, which every request that read
+		// the head holds: a read of head bytes compares it, so one whose state
+		// was read before the fence answers 409 with no bytes and is retryable
+		// from a fresh state, and an attribute write and a conditional delete
+		// holding that state answer 409 too. The data, the mtime and the
+		// index entry are as they were.
+		DescribeTable("a fence refuses a request that holds the version's pre-fence head state",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				put(ctx, "v1")
+				put(ctx, "v2")
+				noWaits()
+				concurrent(refusedDelete(ctx, "v2", func() { stoppedRemoval(ctx, "v2") }))
+				settle(s)
+				st, err := s.StatObject(ctx, rec, version("v2"))
+				Expect(err).NotTo(HaveOccurred())
+				Expect(st.Exists).To(BeTrue(), "v2 is stored")
+				var before strings.Builder
+				Expect(s.ReadObject(ctx, st, op.ByteRange{Length: st.Size}, &before)).To(Succeed())
+				Expect(before.String()).To(Equal("data-v2"), "the read before the fence")
+				clock.Add(int64(driver.UnlistedSettle))
+				Expect(reader(ctx)).To(Equal(1), "v2 listed again")
+				fresh, err := s.StatObject(ctx, rec, version("v2"))
+				Expect(err).NotTo(HaveOccurred())
+				Expect(fresh.WriteTag).NotTo(Equal(st.WriteTag), "the head fenced")
+				Expect(fresh.Mtime).To(BeTemporally("==", st.Mtime), "the mtime kept")
+				var after strings.Builder
+				Expect(s.ReadObject(ctx, st, op.ByteRange{Length: st.Size}, &after)).To(MatchError(op.ErrConcurrentModification), "a read holding the pre-fence state")
+				Expect(after.String()).To(BeEmpty(), "no bytes of it")
+				policy := encode(acl.DefaultPolicy(meta.UserOwner(meta.UserID{ID: "dave"}), "Dave"))
+				Expect(s.SetObjectAttrs(ctx, st, map[string][]byte{meta.AttrACL: policy}, nil)).To(MatchError(op.ErrConcurrentModification), "an attribute write holding it")
+				_, derr := del(ctx, "v2", op.DeleteParams{Expect: st})
+				Expect(derr).To(MatchError(op.ErrConcurrentModification), "a delete given it as its expected state")
+				var again strings.Builder
+				Expect(s.ReadObject(ctx, fresh, op.ByteRange{Length: fresh.Size}, &again)).To(Succeed(), "a read from a fresh state")
+				Expect(again.String()).To(Equal("data-v2"), "the version's data, unchanged")
+			},
+			Entry("on squid", denc.Squid),
+			Entry("on tentacle", denc.Tentacle),
+		)
+
+		// A head that carries no write tag, which no release of radosgw or
+		// rgw-go writes but a pre-atomic write left, is fenced as any other:
+		// a version's removal compares the attr as absent, so a remover that
+		// read that head before the fence removes nothing, and one nothing has
+		// fenced removes the version.
+		DescribeTable("a fence refuses the remover of a head that carries no write tag",
+			func(ctx SpecContext, r denc.Release, fenced bool) {
+				open(ctx, r)
+				put(ctx, "v1")
+				put(ctx, "v2")
+				noWaits()
+				concurrent(refusedDelete(ctx, "v2", func() { stoppedRemoval(ctx, "v2") }))
+				settle(s)
+				w := radosclient.NewWriteOp()
+				w.RmXattr(meta.AttrIDTag)
+				pool, perr := c.Pool(ctx, testDataPool, "")
+				Expect(perr).NotTo(HaveOccurred())
+				_, perr = pool.Write(ctx, instanceHeadOID(version("v2")), w, radosclient.OpFlagNone)
+				Expect(perr).NotTo(HaveOccurred())
+				st, serr := s.StatObject(ctx, rec, version("v2"))
+				Expect(serr).NotTo(HaveOccurred())
+				Expect(st.WriteTag).To(BeEmpty(), "v2's head carries no write tag")
+				rm, start := newRemover(ctx, "v2", false)
+				start()
+				if fenced {
+					clock.Add(int64(driver.UnlistedSettle))
+					Expect(reader(ctx)).To(Equal(1), "v2 listed again")
+					Expect(rm.finished()).To(MatchError(op.ErrConcurrentModification), "the resumed remover, fenced")
+					Expect(versionHead("v2")).NotTo(BeNil(), "v2's head")
+					Expect(dataListed("v2")).To(BeTrue(), "v2 listed")
+					settledOn(ctx, "v2")
+					return
+				}
+				Expect(rm.finished()).To(Succeed(), "a removal of a tagless head nothing fenced")
+				settle(s)
+				Expect(versionHead("v2")).To(BeNil(), "v2's head, removed")
+				Expect(dataListed("v2")).To(BeFalse(), "v2's list entry")
+			},
+			Entry("the reader having fenced it, on squid", denc.Squid, true),
+			Entry("the reader having fenced it, on tentacle", denc.Tentacle, true),
+			Entry("nothing having fenced it, on squid", denc.Squid, false),
+			Entry("nothing having fenced it, on tentacle", denc.Tentacle, false),
+		)
+		// The version a keepCurrent give-way recorded can be current again
+		// before the pass runs, another writer's link having made it so: the
+		// reader claims the record, cancels nothing, finds the OLH entry
+		// naming the version under the record's tag, and keepCurrent answers
+		// that the version is current already, linking nothing of its own. The
+		// reader then logs what it left, not a link it did not make, and takes
+		// the record.
+		DescribeTable("a reader leaves a recorded version keepCurrent found current already, and says so",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				put(ctx, "v1")
+				put(ctx, "v2")
+				Expect(instanceCurrent("v2")).To(BeTrue(), "v2 is current")
+				Expect(s.WriteRecordForTest(ctx, rec, version("v2"), olhEntryTag(),
+					map[string]string{"stopped-v2": driver.RemovalStalled})).To(Succeed())
+				clock.Add(int64(driver.UnlistedSettle))
+				logs := &syncBuffer{}
+				restore := driver.CaptureDebugLog(logs)
+				reader(ctx)
+				restore()
+				Expect(logs.String()).To(ContainSubstring("left a version a linker gave way to as the key's writers left it"))
+				Expect(logs.String()).NotTo(ContainSubstring("listed current again a version a linker gave way to"))
+				Expect(records()).To(BeEmpty(), "the record, taken")
+				Expect(instanceCurrent("v2")).To(BeTrue(), "v2 still current")
+				settledOn(ctx, "v2")
+			},
+			Entry("on squid", denc.Squid),
+			Entry("on tentacle", denc.Tentacle),
+		)
+		// A fence that finds the head of a recorded version gone leaves the
+		// reader nothing to link: a link under the tag the record holds would
+		// list a version with no head, where the version's own removal is
+		// what the record was written for. The reader drops the record
+		// instead, linking nothing and canceling nothing, since the fence
+		// stops the cancels where they are. The head goes between the
+		// reader's read of the version and the fence, which is the window the
+		// fence exists to close: versionStored reads what fenceHead reads.
+		DescribeTable("a reader drops the record of a version whose head the fence finds gone",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				keepGaveWay(ctx)
+				Expect(versionHead("v2")).NotTo(BeNil(), "v2's head, which the reader reads as stored")
+				clock.Add(int64(driver.UnlistedSettle))
+				at(claimWrite, 1, func() { c.Remove(testDataPool, "", instanceHeadOID(version("v2"))) })
+				logs := &syncBuffer{}
+				restore := driver.CaptureDebugLog(logs)
+				Expect(reader(ctx)).To(BeZero(), "nothing listed again")
+				restore()
+				Expect(versionHead("v2")).To(BeNil(), "v2's head went before the fence")
+				Expect(records()).To(BeEmpty(), "the record of a version gone, dropped")
+				Expect(instanceCurrent("v2")).To(BeFalse(), "nothing linked")
+				Expect(pendingDels("v2")).To(Equal([]string{"stopped-v2"}), "the DEL, uncanceled: the fence stopped the cancels")
+				Expect(logs.String()).NotTo(ContainSubstring("listed current again a version a linker gave way to"))
+				Expect(logs.String()).NotTo(ContainSubstring("did not link it"))
+			},
+			Entry("on squid", denc.Squid),
+			Entry("on tentacle", denc.Tentacle),
+		)
+		// A record with no OLH tag at all says nothing about the generation
+		// its version's epoch belongs to, so the reader links nothing under
+		// it: the keepCurrent link runs only under a tag the record holds,
+		// never under whatever the OLH entry carries now. Only the null
+		// version's linker can write such a record on this code
+		// (transitionEpoch answers no tag with no OLH entry), and its reader
+		// is relistNull, which takes no tag; the guard is what keeps the
+		// generation hole a named version would otherwise fall into closed
+		// until task V35 places a version by its own generation.
+		DescribeTable("a reader links nothing for a recorded version whose record holds no OLH tag",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				demotedV2(ctx)
+				Expect(s.WriteRecordForTest(ctx, rec, version("v2"), nil,
+					map[string]string{"stopped-v2": driver.RemovalStalled})).To(Succeed())
+				tag, ok := s.UnlistedOLHTagForTest(ctx, rec, version("v2"))
+				Expect([]any{len(tag), ok}).To(Equal([]any{0, true}), "the record holds no OLH tag")
+				clock.Add(int64(driver.UnlistedSettle))
+				logs := &syncBuffer{}
+				restore := driver.CaptureDebugLog(logs)
+				reader(ctx)
+				restore()
+				Expect(instanceCurrent("v2")).To(BeFalse(), "nothing linked under the current OLH tag")
+				Expect(olhInfo().Target.Key.Instance).To(Equal("v2"), "the OLH entry still names v2")
+				Expect(logs.String()).NotTo(ContainSubstring("listed current again a version a linker gave way to"))
+				Expect(records()).To(BeEmpty(), "the record, dropped")
+			},
+			Entry("on squid", denc.Squid),
+			Entry("on tentacle", denc.Tentacle),
+		)
+	})
 })
 
 // prepares is a writeHook match of a bucket index prepare of mod for k's

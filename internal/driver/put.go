@@ -105,8 +105,9 @@ type streamWrite struct {
 	// incompressible hints every data write INCOMPRESSIBLE though no stage
 	// compresses the body: a copy of bytes another compressor made.
 	incompressible bool
-	// olhEpoch is the head write's (headWrite).
+	// olhEpoch and olhTag are the head write's (headWrite).
 	olhEpoch *uint64
+	olhTag   []byte
 	// expect, when set, is the head the write may land on alone, as the
 	// caller read it (headWrite.expect).
 	expect *op.ObjectState
@@ -221,7 +222,7 @@ func (s *Store) putStream(ctx context.Context, rec *op.BucketRecord, key meta.Ob
 	hw := &headWrite{
 		rec: rec, key: key, tag: w.tag, data: data, manifest: &m, attrs: attrs, mtime: w.mtime,
 		ifMatch: w.ifMatch, ifNoneMatch: w.ifNoneMatch, create: true, modifyTail: true, size: size, accountedSize: accounted,
-		incompressible: incompressible, olhEpoch: w.olhEpoch, expect: w.expect, keepLock: w.keepLock,
+		incompressible: incompressible, olhEpoch: w.olhEpoch, olhTag: w.olhTag, expect: w.expect, keepLock: w.keepLock,
 	}
 	res, err := s.writeMeta(ctx, hw, s.newIndexOp(rec, key, w.tag))
 	if err != nil {

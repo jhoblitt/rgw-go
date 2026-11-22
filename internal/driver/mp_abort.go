@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/jhoblitt/rgw-go/internal/cls/lock"
@@ -122,13 +123,23 @@ func (a *abortState) count(p meta.UploadPartInfo) {
 // abortRound is one round of abort. It reads the meta object, whose ENOENT
 // is NoSuchUpload, and then:
 //   - when the meta object carries a completion record whose head
-//     (recordedHead), the version the record names, current or not, carries
-//     the recorded tag and is a completed object (recordedCompleted), the
-//     upload was completed and its parts are that version's: the meta object
+//     (recordedHead), the version the record names, current or not, is a
+//     completed object (recordedCompleted), the upload was completed and its
+//     parts are that version's: the meta object
 //     alone is removed, as ceph/ceph#72103's abort does
 //     (https://github.com/ceph/ceph/blob/2c1db8239cc/src/rgw/driver/rados/rgw_sal_rados.cc#L4236-L4263
 //     at its head 2c1db8239cc), and no part is listed or queued. A version
-//     no link of which landed is removed first, and the abort goes on;
+//     no link of which landed is removed first, and the abort goes on. For a
+//     named version that judgement rests on its index entries, not on the
+//     head's write tag, which a reader's fence of the version (fenceHead) or
+//     an attribute write of it moves: a fence writes no index op at all, and
+//     an attribute write rewrites the instance entry's tag but not the list
+//     entry its link wrote, which recordedCompleted judges by instead. Before
+//     this the moved tag sent the abort past the whole branch, and it then
+//     retired the parts of a head no listing names, leaving that head and its
+//     instance entry with nothing to reclaim them. A version with no instance
+//     entry left has no tag evidence of any kind, and its removal rests on
+//     the record naming an instance only that completion chose;
 //   - otherwise, when a version of the key, current or not (uploadVersion),
 //     names an object of the upload, an earlier completion left its meta
 //     object behind without a record (tracker #80896): NoSuchUpload, with
@@ -161,7 +172,7 @@ func (s *Store) abortRound(ctx context.Context, up *op.Upload, ref mpRef, a *abo
 		if herr != nil {
 			return herr
 		}
-		if head.Exists && bytes.Equal(head.Attrs[meta.AttrIDTag], tag) {
+		if head.Exists {
 			completed, cerr := s.recordedCompleted(ctx, up, ref, head, tag, a)
 			if cerr != nil {
 				return cerr
@@ -221,10 +232,15 @@ func (s *Store) abortRound(ctx context.Context, up *op.Upload, ref mpRef, a *abo
 }
 
 // recordedCompleted reports whether head, the head a completion record of up
-// names, carrying the recorded tag, is a completed object, which keeps the
-// upload's parts: an unversioned head, the null version, whose head is its
-// key's OLH head and is left as a failed write leaves it, or a version a link
-// of which landed (recordedLinkState). A version no link of which landed,
+// names, is a completed object, which keeps the upload's parts: an
+// unversioned head, the null version, whose head is its key's OLH head and is
+// left as a failed write leaves it, or a version a link of which landed
+// (recordedLinkState). A version whose instance entry is not the recorded
+// tag's is judged again by the head's live tag and the data of the list entry
+// at its epoch, as a completion that finds no record judges the version it
+// finds (byData), since an attr write of the object moves the head's idtag and
+// that entry's tag together; one whose entry is neither tag's is refused, with
+// nothing removed. A version no link of which landed,
 // which a retry answered 500 or 412 for, is removed, its instance entry
 // before its head (removeUnlinkedRecorded), its parts to the GC, and false
 // lets the abort retire the upload, but only once no link of it can still
@@ -236,7 +252,12 @@ func (s *Store) abortRound(ctx context.Context, up *op.Upload, ref mpRef, a *abo
 // ServiceUnavailable, with nothing changed.
 func (s *Store) recordedCompleted(ctx context.Context, up *op.Upload, ref mpRef, head *op.ObjectState, tag []byte, a *abortState) (bool, error) {
 	if isNullVersion(head.Key) {
-		return true, nil
+		// The null version's head is its key's own, which every later null
+		// write and every attr write of the key writes, so its write tag is
+		// the only thing that says whether it still holds this completion's:
+		// one that moved leaves the parts to the abort, which refuses while a
+		// version of the key still names them (uploadVersion).
+		return bytes.Equal(head.Attrs[meta.AttrIDTag], tag), nil
 	}
 	rec := up.Bucket
 	settled, err := s.linkSettled(ctx, rec, head.Key)
@@ -244,9 +265,36 @@ func (s *Store) recordedCompleted(ctx context.Context, up *op.Upload, ref mpRef,
 		return false, err
 	}
 	rl, err := s.recordedLinkState(ctx, rec, head, tag, byTag)
-	switch {
-	case err != nil:
+	if err != nil {
 		return false, err
+	}
+	if rl.found && !rl.ours {
+		// An attr write of the version completes its instance entry under a
+		// fresh tag and writes the head's idtag from that tag in one op
+		// (SetObjectAttrs), so an entry that is not the recorded tag's says
+		// nothing about who wrote the version: the head's own tag does, and
+		// the list entry keeps the data its link wrote. Judge it as a
+		// completion that finds no record links the version it finds, by that
+		// tag and the list entry's data (completeLocked's link of cur,
+		// linkRecorded with byData), or an ordinary PutObjectAcl of a
+		// completed object would leave its upload no exit at all.
+		//
+		// Not as replayRecorded judges it, which is the asymmetry this rests
+		// on: the recorded tag decides whether a replay may answer success,
+		// and a replay of a head that no longer carries it refuses for good,
+		// because that head is all that says this completion wrote the
+		// object, and for the null version it is the key's own head, which
+		// every later write of the key replaces in place: a replay trusting
+		// the live tag would answer success for another write's bytes and
+		// retire this upload's parts as its. What the abort may
+		// retire is said by the version's index entries, which that write
+		// does not forge, so the abort judges by the live tag where a replay
+		// may not.
+		if rl, err = s.recordedLinkState(ctx, rec, head, head.Attrs[meta.AttrIDTag], byData); err != nil {
+			return false, err
+		}
+	}
+	switch {
 	case rl.linked:
 		return true, nil
 	case rl.found && !rl.ours:
@@ -264,7 +312,7 @@ func (s *Store) recordedCompleted(ctx context.Context, up *op.Upload, ref mpRef,
 	}
 	slog.InfoContext(ctx, "removing the version a recorded multipart completion wrote and never linked",
 		slog.String("upload", up.ID), slog.String("instance", rl.key.Instance))
-	if err := s.removeUnlinkedRecorded(ctx, rec, head, rl, tag); err != nil {
+	if err := s.removeUnlinkedRecorded(ctx, rec, head, rl); err != nil {
 		if errors.Is(err, errNotRemovable) {
 			return false, fmt.Errorf("%w: aborting upload %s: removing its unlinked %s: %w",
 				op.ErrInternalError, up.ID, versionName(rec, rl.key), err)
@@ -322,7 +370,7 @@ var errNotRemovable = errors.New("the version cannot be removed safely")
 // with nothing removed. An abort that stops between the entry's removal and
 // the head's leaves the head unindexed and the record naming it, and the
 // next abort removes it this way, judging the entry its own prepare makes.
-func (s *Store) removeUnlinkedRecorded(ctx context.Context, rec *op.BucketRecord, head *op.ObjectState, rl recordedLink, tag []byte) error {
+func (s *Store) removeUnlinkedRecorded(ctx context.Context, rec *op.BucketRecord, head *op.ObjectState, rl recordedLink) error {
 	key := rl.key
 	if rl.found && !rl.completed {
 		if err := s.completeRecordedEntry(ctx, rec, head, rl); err != nil {
@@ -342,7 +390,7 @@ func (s *Store) removeUnlinkedRecorded(ctx context.Context, rec *op.BucketRecord
 		x.cancel()
 		return err
 	}
-	return s.removeUnindexedHead(ctx, rec, key, head, tag)
+	return s.removeUnindexedHead(ctx, rec, key, head)
 }
 
 // removableEntryRead reads key's instance entry after x's prepare
@@ -401,37 +449,87 @@ const pendingOpExpiryDefault = 120 * time.Second
 // cancel the class answers EINVAL, its op completed meanwhile, counts as one
 // that changed the entry.
 func (s *Store) expireStaleOps(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, x *indexOp, en rgw.DirEntry, writeTag string) (bool, error) {
-	var others []rgw.PendingEntry
-	for _, p := range en.PendingMap {
-		if p.Tag != x.tag && p.Tag != writeTag {
-			others = append(others, p)
-		}
-	}
+	expired, _, err := s.cancelStaleOps(ctx, rec, key, x, en, func(p rgw.PendingEntry) bool {
+		return p.Tag != x.tag && p.Tag != writeTag
+	}, staleCancel{})
+	return expired, err
+}
+
+// staleCancel is what a caller of cancelStaleOps asks of it beyond the pick.
+// A reader of a recorded version passes both (clearStaleRemovals); the abort
+// passes neither.
+type staleCancel struct {
+	// anyAge cancels every op pick takes whatever its age, the purge's rule:
+	// it removes the version, so a removal that may still be live has no
+	// version left to protect.
+	anyAge bool
+	// before runs once, before the first cancel and only when there is one to
+	// make, and stops the cancels, with nothing canceled, when it reports
+	// true. The reader fences the ops' senders there (fenceHead).
+	before func(context.Context) (bool, error)
+	// logging logs the op about to be canceled, in place of the abort's own
+	// line, so that each caller's log says which rule canceled it.
+	logging func(context.Context, rgw.PendingEntry)
+}
+
+// cancelStaleOps cancels, as expireStaleOps says, each op pending on en, key's
+// index entry as read, that pick takes and that is older than the tag timeout
+// of x's shard, or whatever its age with how.anyAge, and reports whether it
+// canceled any, and whether any op pick took is younger, which it leaves. The
+// age is judged on this gateway's clock against the OSD's stamp of the op.
+func (s *Store) cancelStaleOps(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, x *indexOp, en rgw.DirEntry,
+	pick func(rgw.PendingEntry) bool, how staleCancel,
+) (expired, young bool, err error) {
+	others := slices.DeleteFunc(slices.Clone(en.PendingMap), func(p rgw.PendingEntry) bool { return !pick(p) })
 	if len(others) == 0 {
-		return false, nil
+		return false, false, nil
 	}
 	timeout, err := s.indexTagTimeout(ctx, x)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
-	now, expired := s.now(), false
+	now := s.now()
+	ran := false
 	for _, p := range others {
-		if !now.After(p.Info.Timestamp.Add(timeout)) {
+		if !how.anyAge && !now.After(p.Info.Timestamp.Add(timeout)) {
+			young = true
 			continue
 		}
-		slog.WarnContext(ctx, "canceling an op pending on a version's index entry past the tag timeout",
-			slog.String("bucket", rec.Info.Bucket.Name), slog.String("key", key.Name), slog.String("instance", key.Instance),
-			slog.String("tag", p.Tag), slog.Time("since", p.Info.Timestamp))
-		y := s.newIndexOp(rec, key, p.Tag)
-		y.bilogFlags = x.bilogFlags
-		c := y.completion(rgw.OpCancel, rgw.EntryVer{Pool: -1}, rgw.DirEntryMeta{Category: rgw.CategoryNone})
-		err := y.guardedWrite(ctx, func(w *radosclient.WriteOp) { rgw.BucketCompleteOp(w, c, s.release) })
-		if err != nil && !errors.Is(err, radosclient.ErrInvalid) {
-			return expired, op.FromRADOS(fmt.Errorf("canceling op %s on the index entry of %s: %w", p.Tag, versionName(rec, key), err), op.ScopeObject)
+		if how.before != nil && !ran {
+			ran = true
+			stop, berr := how.before(ctx)
+			if berr != nil || stop {
+				return expired, young, berr
+			}
+		}
+		if how.logging != nil {
+			how.logging(ctx, p)
+		} else {
+			slog.WarnContext(ctx, "canceling an op pending on a version's index entry past the tag timeout",
+				slog.String("bucket", rec.Info.Bucket.Name), slog.String("key", key.Name), slog.String("instance", key.Instance),
+				slog.String("tag", p.Tag), slog.Time("since", p.Info.Timestamp))
+		}
+		if cerr := s.cancelPendingOp(ctx, rec, key, x, p.Tag); cerr != nil {
+			return expired, young, cerr
 		}
 		expired = true
 	}
-	return expired, nil
+	return expired, young, nil
+}
+
+// cancelPendingOp cancels the op pending under tag on key's index entry with
+// complete_op CANCEL under that tag, sent and awaited, its bilog flags x's. A
+// cancel the class answers EINVAL, its op completed or canceled meanwhile, is
+// no error.
+func (s *Store) cancelPendingOp(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, x *indexOp, tag string) error {
+	y := s.newIndexOp(rec, key, tag)
+	y.bilogFlags = x.bilogFlags
+	c := y.completion(rgw.OpCancel, rgw.EntryVer{Pool: -1}, rgw.DirEntryMeta{Category: rgw.CategoryNone})
+	werr := y.guardedWrite(ctx, func(w *radosclient.WriteOp) { rgw.BucketCompleteOp(w, c, s.release) })
+	if werr != nil && !errors.Is(werr, radosclient.ErrInvalid) {
+		return op.FromRADOS(fmt.Errorf("canceling op %s on the index entry of %s: %w", tag, versionName(rec, key), werr), op.ScopeObject)
+	}
+	return nil
 }
 
 // indexTagTimeout is the tag timeout dir_suggest_changes takes for x's shard
@@ -518,18 +616,20 @@ func removableEntry(en rgw.DirEntry, writeTag, prepTag string) error {
 }
 
 // removeUnindexedHead removes head, the head of key's version, whose index
-// entry is gone, whole and guarded on tag, its write tag as the head stores
-// it, and then does what removeHeadFlagged does after its removal: the head's
-// tails to the GC and its size off the quota cache, also for a head already
-// gone. A head another write changed since keeps its data and wraps
+// entry is gone, whole and guarded on the write tag head carries as this
+// abort read it, and then does what removeHeadFlagged does after its removal:
+// the head's tails to the GC and its size off the quota cache, also for a
+// head already gone. So a write that moved that tag before the read, an attr
+// write or a reader's fence, is the expected value and no bar to the removal,
+// where one that lands after it keeps the head's data and wraps
 // errNotRemovable.
-func (s *Store) removeUnindexedHead(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, head *op.ObjectState, tag []byte) error {
+func (s *Store) removeUnindexedHead(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, head *op.ObjectState) error {
 	ref, err := s.headRef(ctx, rec, key)
 	if err != nil {
 		return err
 	}
 	w := radosclient.NewWriteOp()
-	w.CmpXattr(meta.AttrIDTag, radosclient.CmpEQ, tag)
+	w.CmpXattr(meta.AttrIDTag, radosclient.CmpEQ, head.Attrs[meta.AttrIDTag])
 	rgw.ObjRemove(w, headKeptAttrs(key), s.release)
 	_, err = ref.pool.Write(ctx, ref.oid, w, radosclient.OpFlagFullTry)
 	switch {

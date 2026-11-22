@@ -99,6 +99,10 @@ type headWrite struct {
 	// keeps the unversioned head write: radosgw gives no epoch to the
 	// multipart meta object or a part head.
 	olhEpoch *uint64
+	// olhTag is, for a lifecycle transition (keepLock), the OLH tag its epoch
+	// was read under before the head write (transitionEpoch), which a
+	// give-way of its link records (linkTransition).
+	olhTag []byte
 }
 
 // headResult is what write_meta leaves behind.

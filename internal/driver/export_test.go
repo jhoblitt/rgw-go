@@ -408,12 +408,13 @@ func (s *Store) UnlistedRemovalsForTest(ctx context.Context, rec *op.BucketRecor
 // ErrKeptStored is errKeptStored for the external specs.
 var ErrKeptStored = errKeptStored
 
-// RemovalRefused and RemovalPending are the states a record names a removal
-// in, and UnknownRemoval the op tag a record written before records named
+// RemovalRefused, RemovalPending and RemovalStalled are the states a record
+// names a removal in, and UnknownRemoval the op tag a record written before records named
 // their removals stands for, for the external specs.
 const (
 	RemovalRefused = string(removalRefused)
 	RemovalPending = string(removalPending)
+	RemovalStalled = string(removalStalled)
 	UnknownRemoval = unknownRemoval
 )
 
@@ -426,7 +427,7 @@ func (s *Store) PruneUnlistedForTest(ctx context.Context, rec *op.BucketRecord, 
 // RelistUnlistedForTest is relistUnlisted with no stop for the external
 // specs.
 func (s *Store) RelistUnlistedForTest(ctx context.Context, rec *op.BucketRecord) (int, error) {
-	return s.relistUnlisted(ctx, rec, unlistedSettle, func() bool { return false })
+	return s.relistUnlisted(ctx, rec, unlistedSettle, false, func() bool { return false })
 }
 
 // PendingCompletionsForTest is the number of bucket index completions
@@ -955,5 +956,5 @@ func HoldClaimForTest(s *Store, ctx context.Context, b meta.BucketID, owner meta
 // dstKey of dst under storageClass with attrs as its head's, raw or as
 // CopyObject streams it.
 func (s *Store) CopyDataForTest(ctx context.Context, src *op.ObjectState, dst *op.BucketRecord, dstKey meta.ObjKey, storageClass string, attrs map[string][]byte, raw bool) (*op.PutResult, error) {
-	return s.copyData(ctx, src, dst, dstKey, storageClass, attrs, time.Time{}, 0, raw)
+	return s.copyData(ctx, src, dst, dstKey, storageClass, attrs, time.Time{}, 0, nil, raw)
 }

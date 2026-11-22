@@ -115,7 +115,7 @@ func (b *lcBucket) transition(ctx context.Context, rec *op.BucketRecord, probe *
 		// versioning is not enabled or suspended."
 		dst.Instance = ""
 	}
-	epoch, err := b.transitionEpoch(ctx, rec, dst, st, &e)
+	epoch, olhTag, err := b.transitionEpoch(ctx, rec, dst, st, &e)
 	if err != nil {
 		slog.WarnContext(ctx, "lifecycle could not read the OLH of an object due for transition; it stays", append(attrs, slog.Any("error", err))...)
 		return
@@ -130,7 +130,7 @@ func (b *lcBucket) transition(ctx context.Context, rec *op.BucketRecord, probe *
 		slog.WarnContext(ctx, "lifecycle could not transition an object", append(attrs, slog.Any("error", err))...)
 		return
 	}
-	_, err = s.copyData(ctx, st, cur, dst, d.StorageClass, wattrs, e.Mtime, epoch, true)
+	_, err = s.copyData(ctx, st, cur, dst, d.StorageClass, wattrs, e.Mtime, epoch, olhTag, true)
 	switch {
 	case errors.Is(err, op.ErrConcurrentModification), errors.Is(err, op.ErrNoSuchKey):
 		slog.DebugContext(ctx, "lifecycle leaves an object written since its read for a later pass", append(attrs, slog.Any("error", err))...)
@@ -197,21 +197,24 @@ func (b *lcBucket) transitionListed(ctx context.Context, rec *op.BucketRecord, e
 // docs/ceph-upstream-bugs.md, "radosgw's lifecycle transition hides the
 // current version once another version of its key has been removed"). A
 // bucket never versioned has no OLH, and a name without an OLH entry, an
-// object written before versioning, links at its own epoch.
-func (b *lcBucket) transitionEpoch(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, st *op.ObjectState, e *op.ObjectEntry) (uint64, error) {
+// object written before versioning, links at its own epoch. olhTag is the
+// entry's OLH tag as read here, before the rewrite's head write: the tag the
+// transition decided to link under, which a give-way of its link records
+// (linkTransition), nil with no entry.
+func (b *lcBucket) transitionEpoch(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, st *op.ObjectState, e *op.ObjectEntry) (epoch uint64, olhTag []byte, err error) {
 	if !b.versioned {
-		return e.VersionedEpoch, nil
+		return e.VersionedEpoch, nil, nil
 	}
 	olh, err := b.p.s.newOLHIndex(rec, key).getOLH(ctx, st)
 	switch {
 	case errors.Is(err, radosclient.ErrNotFound):
-		return e.VersionedEpoch, nil
+		return e.VersionedEpoch, nil, nil
 	case err != nil:
-		return 0, err
+		return 0, nil, err
 	case !olhNames(olh, key):
-		return e.VersionedEpoch, nil
+		return e.VersionedEpoch, []byte(olh.Tag), nil
 	}
-	return olh.Epoch, nil
+	return olh.Epoch, []byte(olh.Tag), nil
 }
 
 // olhNames reports whether olh, a name's OLH entry, names key's version as
@@ -241,54 +244,82 @@ func olhNames(olh rgw.OLHEntry, key meta.ObjKey) bool {
 // link of its data drops (unpairedRemovals) it links nothing and answers
 // errTransitionGaveWay, and its link compares the entry
 // as the round read it, so a delete's unlink landing after that read refuses
-// the link, which the next round's read then gives way to.
+// the link, which the next round's read then gives way to. Before its link
+// each round also reads the version's data entry and gives way to a removal
+// underway there, as the transition's own link does (linkTransition,
+// linkEntry), recording the version when it gave way to a DEL still pending
+// past the wait, and its link compares that entry too.
 func (b *lcBucket) keepCurrent(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) error {
-	s := b.p.s
+	_, err := b.p.s.keepCurrent(ctx, rec, key, nil)
+	return err
+}
+
+// keepCurrent is lcBucket.keepCurrent's rounds, and reports whether a link of
+// its own landed: a round that finds nothing to do, the head gone, no OLH
+// entry, one naming another version or carrying another tag, no instance
+// entry, or the version current already, answers false with no error, and so
+// does one whose link another writer's link made unnecessary. With tag not nil
+// a round links only while the OLH entry carries that OLH tag, the one a
+// record of its earlier give-way holds, and otherwise does nothing: a reader
+// of that record links the version under the OLH it gave way under, never one
+// made again since (settleUnlisted).
+func (s *Store) keepCurrent(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, tag []byte) (linked bool, err error) {
 	idx := s.newOLHIndex(rec, key)
 	read := s.getInstanceEntry
 	if key.Instance == "" {
 		read = s.nullDataEntry
 	}
 	var w olhCondWait
+	var rw removalWait
 	for round := 0; round < relistRounds; {
 		head, err := s.readRelinkHead(ctx, rec, key)
 		if err != nil || !head.Exists {
-			return err
+			return false, err
 		}
 		olh, bi, err := idx.getOLHBI(ctx, head)
 		switch {
 		case errors.Is(err, radosclient.ErrNotFound):
-			return nil
+			return false, nil
 		case err != nil:
-			return err
+			return false, err
 		case unpairedRemovals(olh.PendingLog)[key.Instance]:
-			return fmt.Errorf("listing %s current again: %w", versionName(rec, key), errTransitionGaveWay)
-		case !olhNames(olh, key):
-			return nil
+			return false, fmt.Errorf("listing %s current again: %w", versionName(rec, key), errTransitionGaveWay)
+		case !olhNames(olh, key), tag != nil && olh.Tag != string(tag):
+			return false, nil
 		}
 		en, err := read(ctx, rec, key)
 		switch {
 		case errors.Is(err, radosclient.ErrNotFound):
-			return nil
+			return false, nil
 		case err != nil:
-			return err
+			return false, err
 		case en.Flags&rgw.FlagCurrent != 0:
-			return nil
+			return false, nil
 		}
 		wait, refuse, err := s.waitOLHPending(ctx, idx, head, &w)
 		switch {
 		case err != nil:
-			return err
+			return false, err
 		case wait:
 			continue
 		}
+		entry, err := s.linkEntry(ctx, idx, key, &rw)
+		switch {
+		case errors.Is(err, errRemovalUnderway):
+			s.recordGaveWay(ctx, rec, key, err, []byte(olh.Tag))
+			return false, fmt.Errorf("listing %s current again: %w: %w", versionName(rec, key), errTransitionGaveWay, err)
+		case errors.Is(err, radosclient.ErrNotFound):
+			return false, nil
+		case err != nil:
+			return false, err
+		}
 		round++
-		err = s.setOLH(ctx, rec, key, olhLink{Epoch: olh.Epoch, Relink: &olhRelink{head: head, pendingOK: !refuse, olh: &bi}})
+		err = s.setOLH(ctx, rec, key, olhLink{Epoch: olh.Epoch, Relink: &olhRelink{head: head, pendingOK: !refuse, olh: &bi}, Entry: entry})
 		if !errors.Is(err, errRelinkMoved) {
-			return err
+			return err == nil, err
 		}
 	}
-	return fmt.Errorf("listing %s current again: every one of %d rounds lost to another writer", versionName(rec, key), relistRounds)
+	return false, fmt.Errorf("listing %s current again: every one of %d rounds lost to another writer", versionName(rec, key), relistRounds)
 }
 
 // transitionAttrs is the attrs transition_obj hands copy_obj_data for st:
