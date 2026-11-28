@@ -355,7 +355,11 @@ func (b *lcBucket) listedAs(ctx context.Context, rec *op.BucketRecord, e *op.Obj
 // and a noncurrent version by the noncurrent expiration
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L1242-L1260 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L1262-L1281 at v20.2.4),
-// once it is still the version listed:
+// once it is still the version listed. Squid's removes no null delete
+// marker, whose get_obj_state answers -ENOENT, which remove_expired_obj
+// returns before its delete (docs/ceph-upstream-bugs.md, "radosgw's
+// lifecycle never removes a null delete marker on Squid"); rgw-go removes it
+// on both releases, as Tentacle does:
 //   - the version is read again by its key as its removal resolves it
 //     (StatForRemoval), so the null delete marker above null data a refused
 //     removal kept is read as the marker, and a listed null data version

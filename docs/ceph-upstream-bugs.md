@@ -364,6 +364,7 @@ fixes it, or when rgw-go's handling changes. go-ceph's defects live in
 | [radosgw verifies no checksum value sent without an algorithm header](#radosgw-verifies-no-checksum-value-sent-without-an-algorithm-header) | pending | pending | ✓ |
 | [radosgw does not verify a CRC64NVME or xxh3 upload's part sent without an algorithm header](#radosgw-does-not-verify-a-crc64nvme-or-xxh3-uploads-part-sent-without-an-algorithm-header) | pending | pending | ✓ |
 | [radosgw's lifecycle removes a current delete marker that ends a listing page](#radosgws-lifecycle-removes-a-current-delete-marker-that-ends-a-listing-page) | [#73539](https://tracker.ceph.com/issues/73539) | [ceph/ceph#65947](https://github.com/ceph/ceph/pull/65947), [ceph/ceph#67573](https://github.com/ceph/ceph/pull/67573) |  |
+| [radosgw's lifecycle never removes a null delete marker on Squid](#radosgws-lifecycle-never-removes-a-null-delete-marker-on-squid) | [#70853](https://tracker.ceph.com/issues/70853), [#72177](https://tracker.ceph.com/issues/72177) | [ceph/ceph#64272](https://github.com/ceph/ceph/pull/64272), [ceph/ceph#69543](https://github.com/ceph/ceph/pull/69543) |  |
 | [radosgw's lifecycle expiration deletes the current version of a versioning-suspended bucket](#radosgws-lifecycle-expiration-deletes-the-current-version-of-a-versioning-suspended-bucket) | pending | pending | ✓ |
 | [radosgw's lifecycle current expiration removes an object under object lock](#radosgws-lifecycle-current-expiration-removes-an-object-under-object-lock) | pending | pending | ✓ |
 | [radosgw's lifecycle never selects an action due at the epoch](#radosgws-lifecycle-never-selects-an-action-due-at-the-epoch) | pending | pending | ✓ |
@@ -22280,6 +22281,73 @@ Every new entry adds its row to this table, in document order.
   own state is not checked.
 - **Found:** phase 2 planning; confirmed by task C2, 2026-10-20, reading
   both tags. Not reproduced on a running radosgw.
+
+## radosgw's lifecycle never removes a null delete marker on Squid
+
+- **Kind:** defect: an expired null delete marker stays, on every pass.
+  Fixed in v20.2.3 and v20.2.4, unfixed at v19.2.7, its Squid backport
+  rejected. Prior art: upstream reported and fixed it before we met it;
+  nothing to file. Unreproduced: derived from the source.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - `remove_expired_obj` names a listed version's empty instance `null`
+    and reads its state with `get_obj_state`, returning any failure before
+    its delete at v19.2.7
+    ([rgw_lc.cc:617-628](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L617-L628)).
+    v20.2.4 reads it with `load_obj_state` and goes on past -ENOENT for a
+    delete marker
+    ([rgw_lc.cc:624-643](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L624-L643)).
+  - `get_obj_state_impl` follows the OLH only for an empty instance
+    ([rgw_rados.cc:6269](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6269),
+    [rgw_rados.cc:6883](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6883)),
+    answers a missing head 0 with `exists` false
+    ([rgw_rados.cc:6293-6307](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6293-L6307),
+    [rgw_rados.cc:6907-6921](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6907-L6921)),
+    and answers -ENOENT for `null` read on an OLH head without a manifest
+    ([rgw_rados.cc:6427-6433](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6427-L6433),
+    [rgw_rados.cc:7041-7047](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7041-L7047)).
+    That is the only head a null delete marker's key has: the class's link
+    of the marker over null data logs the data's removal
+    ([cls_rgw.cc:1705-1734](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1705-L1734),
+    [cls_rgw.cc:1846-1875](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1846-L1875)),
+    which the replay carries out. A named marker has no head, which answers
+    0, so its removal goes on.
+  - Each removal of a marker, the current expiration's
+    ([rgw_lc.cc:1172-1183](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L1172-L1183)),
+    the noncurrent expiration's
+    ([rgw_lc.cc:1242-1252](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L1242-L1252))
+    and ExpiredObjectDeleteMarker's
+    ([rgw_lc.cc:1287-1298](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L1287-L1298)),
+    logs that -ENOENT as an error at level 0 and returns it.
+- **Impact:** on v19.2.7, a suspended bucket's null delete markers never
+  expire: they stay listed by ListObjectVersions and in the bucket index,
+  each pass logging an error for each. The report upstream counted
+  millions on one bucket, with large omap warnings.
+- **Releases:** v19.2.7 and earlier Squid; fixed in v20.2.3 and v20.2.4
+  (`git tag --contains 5c82cbe78be`). The Squid backport,
+  [#72177](https://tracker.ceph.com/issues/72177), is Rejected, and the
+  squid branch holds no pick at d5dbda1c766 (2026-11-11).
+- **rgw-go:** removes the null delete marker on both releases, as Tentacle
+  does: lifecycle reads a version it removes as the removal resolves it,
+  the null delete marker's index entry before any data the key's OLH head
+  holds (`StatForRemoval`, `internal/driver/stat.go`; `lcBucket.removeVersion`,
+  `internal/driver/lc_actions.go`), which "removes a delete marker no version
+  follows" (`internal/driver/lc_bucket_test.go`) and "lifecycle removes the
+  marker and leaves the data whole" (`internal/driver/delete_lock_op_test.go`)
+  pin (`docs/differences.md`, "Lifecycle removes an object only as it was
+  listed").
+- **Upstream:** [#70853](https://tracker.ceph.com/issues/70853), reported
+  on 19.2.1 for a suspended bucket's null markers, Resolved; the fix is
+  224821147f2, merged on main by
+  [ceph/ceph#64272](https://github.com/ceph/ceph/pull/64272) (merge
+  3968e962591), and on tentacle as 5c82cbe78be by
+  [ceph/ceph#69543](https://github.com/ceph/ceph/pull/69543) (merge
+  7a2c3c0efb6), read from the ceph git history; backports
+  [#72176](https://tracker.ceph.com/issues/72176) (tentacle, Resolved),
+  [#72177](https://tracker.ceph.com/issues/72177) (squid, Rejected) and
+  [#72175](https://tracker.ceph.com/issues/72175) (reef, Rejected), read
+  from the tracker on 2026-11-21.
+- **Found:** task V27, 2026-11-21, tracing radosgw's lifecycle removal of a
+  null delete marker at both tags. Not reproduced on a running radosgw.
 
 ## radosgw's lifecycle expiration deletes the current version of a versioning-suspended bucket
 

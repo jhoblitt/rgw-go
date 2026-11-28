@@ -16592,7 +16592,14 @@ the correct S3 result, in RADOS state radosgw reads as its own.
     the marker's removal would clear, a retention or a legal hold on the
     data keeps the marker on a bucket with object lock, and the data stays
     whole, and a listed null data version whose index entry has become such
-    a marker since the listing reads as no data and is skipped.
+    a marker since the listing reads as no data and is skipped. Squid's
+    lifecycle removes no null delete marker: its `get_obj_state` answers
+    -ENOENT for `null` read on an OLH head without data, the only head a
+    null delete marker's key has in radosgw, and its `remove_expired_obj`
+    returns that before its delete (docs/ceph-upstream-bugs.md, "[radosgw's
+    lifecycle never removes a null delete marker on
+    Squid](ceph-upstream-bugs.md#radosgws-lifecycle-never-removes-a-null-delete-marker-on-squid)").
+    rgw-go removes it on both releases, as Tentacle does.
   - A noncurrent version is removed by its instance, `null` for an empty
     one, only while it is still the version listed, the null version judged
     by its index entry. The removal carries the listed ETag and mtime as
