@@ -34,14 +34,14 @@ The set's files:
 
 | File | Unit | Tasks |
 |---|---|---|
-| `00-index.md` | this index, and the shared tasks S1 to S27 | 27 |
-| `V-versioning.md` | the OLH protocol, versioned ops, ListObjectVersions, MFA delete | V0-V33 |
+| `00-index.md` | this index, and the shared tasks S1 to S28 | 28 |
+| `V-versioning.md` | the OLH protocol, versioned ops, ListObjectVersions, MFA delete | V0-V34 |
 | `L-object-lock.md` | object lock: configuration, retention, legal hold, enforcement | L1-L5b |
 | `C-lifecycle.md` | lifecycle configuration and the worker | C1-C16 |
 | `B-bucket-config.md` | CORS, website, encryption configuration, ownership controls, public access block, policy status, POST object | BC-2 to BC-35 |
-| `WP-write-path.md` | checksums, compression and placement on writes, `?layout`, admin otp | WP-1 to WP-21, WP-24 to WP-37 |
+| `WP-write-path.md` | checksums, compression and placement on writes, `?layout`, admin otp | WP-1 to WP-21, WP-24 to WP-38 |
 | `T-gate-tooling.md` | the s3-tests selection in Go, the include list, the harness, the phase 2 gate | T-tasks, with WP-22 and WP-23 |
-| `F-floor-19.2.7.md` | the floor bump to Squid v19.2.7: phase 1 maintenance that lands before phase 2, and F21 to F32, phase 1 maintenance numbered from the sweeps of 2026-11-21 and 2026-11-28 | F1-F32 |
+| `F-floor-19.2.7.md` | the floor bump to Squid v19.2.7: phase 1 maintenance that lands before phase 2, and F21 to F35, phase 1 maintenance numbered from the sweeps of 2026-11-21 and 2026-11-28 and the fuzz runs of 2026-11-28 | F1-F35 |
 | `CL-citation-links.md` | Ceph citations as clickable links, in the docs and in Go comments | CL1-CL6 |
 | `SM-service-map.md` | rgw-go's registration in the manager's service map: the go-ceph binding, the harness's radosgw readers, the gateway's metadata and status | SM1-SM6 |
 
@@ -1141,7 +1141,20 @@ Found by the authorization sweep of 2026-11-21 (F-E), on main, and numbered here
   - A stored bucket policy is parsed for each request that reaches its bucket's check (S21),
     and PutBucketPolicy takes a document as large as `rgw_max_put_param_size`
     (`internal/s3/bucketsubres.go:50-66`). The sweep measured seconds for one parse at that
-    size.
+    size. The xml-policy fuzz run (its F2) timed one statement on Tentacle on 2026-11-21, with
+    `GOMAXPROCS=4` beside a fuzz run:
+
+    | entries | bytes | parse |
+    |---|---|---|
+    | 1,000 principals | 8,111 | 7.4 ms |
+    | 4,000 principals | 32,111 | 116 ms |
+    | 16,000 principals | 128,111 | 1.89 s |
+    | 64,000 principals | 512,111 | 29.8 s |
+    | 130,000 principals | 1,040,111 | 2 min 3 s |
+    | 5,333 resources | 112,091 | 136 ms |
+    | 21,333 resources | 448,091 | 1.85 s |
+    | 43,333 resources | 910,091 | 7.39 s |
+    | 130,000 actions, `s3:Ge*` | 1,170,100 | 1.09 s, linear |
   - radosgw holds a statement's principals and resources in sorted sets, as
     `internal/policy/parse.go:538-546` and `:562-565` say of it; its cost was not measured.
 - **Decision:** membership is tested through a set beside each list. Reason: the lists keep
@@ -1453,14 +1466,91 @@ Found by S15's work (its report's concern 2), and numbered here before S15 merge
 - **Depends on:** S15, for its ruling and the record of an upload's keys. **PR:** one.
   **Brief:** about 40 lines.
 
+### Task S28: an ACL's owner and grantees are parsed once, as radosgw parses them
+
+Found by the rados-formats fuzz run of 2026-11-21 to 2026-11-28 (its F2), on main, and numbered
+here (PP-12). Mechanism only.
+
+- **Layer:** acl and authz, and the ops that read an ACL's ids. **Files:** `acl.Grant` and
+  `acl.Owner` (`internal/acl/grant.go`, `internal/acl/policy.go`) and every reader of their ids:
+  `internal/acl/eval.go`, `internal/acl/s3xml.go`, `internal/authz/identity.go`,
+  `internal/authz/write.go`, the ops that parse an ACL's owner id (`internal/op/bucketsubres.go`,
+  `internal/op/ownership.go`, `internal/op/objectread.go`, `internal/op/bucketops.go`) and
+  memstore (`internal/memstore/bucket.go`); their specs; `docs/ceph-upstream-bugs.md`.
+  **Cluster:** no.
+- **Security boundary:** authorization: which user an ACL's owner and grantees name; adversarial
+  review applies (PP-14).
+- **Why,** mechanism only:
+  - A user's string form and its parse are not inverses. `to_str` leaves out an empty tenant and
+    an empty namespace, and `from_str` splits at the first two `$`
+    ([rgw_user_types.h:77-89](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_user_types.h#L77-L89) and
+    [rgw_user_types.h:107-126](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_user_types.h#L107-L126),
+    [rgw_user_types.h:77-89](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_user_types.h#L77-L89) and
+    [rgw_user_types.h:107-126](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_user_types.h#L107-L126);
+    rgw-go's `ParseUserID` and `UserID.String`, `internal/meta/user_id.go:19-44`). So the string
+    form of a user with no tenant and no namespace whose id holds `$` parses as another user, and
+    so does a stored id that begins with two `$`.
+  - radosgw parses an ACL's stored owner id and each grantee id once, on decode, and writes the
+    held owner's string form once, on encode
+    ([rgw_acl.h:87-93](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_acl.h#L87-L93),
+    [rgw_acl.h:128-136](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_acl.h#L128-L136) and
+    [rgw_acl.h:360-374](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_acl.h#L360-L374),
+    [rgw_acl.h:87-93](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_acl.h#L87-L93),
+    [rgw_acl.h:128-136](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_acl.h#L128-L136) and
+    [rgw_acl.h:360-374](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_acl.h#L360-L374)).
+  - rgw-go holds the string form instead. `Grant.ID` and `Owner.ID` are the string form of the
+    decode's parse (`internal/acl/grant.go:175`, `internal/acl/policy.go:197`), and both encoders
+    parse that string again before they write it (`internal/acl/grant.go:127`,
+    `internal/acl/policy.go:188`), as do the owner check (`internal/authz/identity.go:30`) and the
+    other callers of `meta.ParseOwner` on an ACL's id. So for such an id rgw-go's decode names
+    another user than radosgw's does, and its re-encoding of a grantee writes other bytes than
+    radosgw's: the fuzz run's specs, and its ceph-dencoder pass at v19.2.7 over five inputs.
+  - radosgw's own rewrite stores the string form, which its next read parses as the other user.
+    That root is radosgw's, reproduced with ceph-dencoder alone.
+- **Decision:** an ACL holds its owner and its grantees as the decode's parse gave them, and every
+  reader uses that value; the encoders write its string form once. Reason: radosgw parses once and
+  formats once, so rgw-go then names the user radosgw names and writes the bytes radosgw writes,
+  before a rewrite and after one. Rejected: making the parse and the string form inverses, which
+  would read every stored id differently from radosgw.
+- **Behaviour:**
+  1. A stored owner or grantee id is parsed once, on decode. The owner check, the grant maps the
+     evaluation reads and every op that compares an ACL's owner use the parsed value.
+  2. Encode writes the string form of the held value, so an ACL decoded and written back is,
+     byte for byte, what radosgw writes back.
+  3. An ACL built from a request, its XML, a canned ACL or the grant headers, parses each id the
+     request names once, as today, and holds the result.
+  4. The JSON dumps and the S3 XML write the string form, as today.
+  5. Every id whose string form parses back to itself is read and written as today.
+- **Seams:** the type of the two id fields, with opfakes, driverfakes and memstore as the
+  hot-file rule says, and each reader listed under Files.
+- **Specs:** per release:
+  - the fuzz run's ids, a grant to `$$t$$u` and an owner `$$a$b`, and the form `t$$$u` its
+    differential pass met: decoded and re-encoded to the bytes ceph-dencoder writes at each
+    floor, recorded as goldens;
+  - for ACLs holding those ids, the owner check and the permission each requester gets: the
+    requester the radosgw decode names is the owner or the grantee, and the user the string form
+    parses as is not;
+  - ACLs read from S3 XML and canned ACLs, and the existing ACL and authorization specs,
+    unchanged.
+- **s3-tests (PP-19):** none: the ids that part need a user with no tenant whose id holds `$`, or
+  a stored id that begins with two `$`, and no S3 request makes either.
+- **Exclusions and registry:** a `docs/ceph-upstream-bugs.md` entry for radosgw's ACL rewrite
+  naming another user for an id whose string form does not parse back, mechanism only,
+  reproduced with ceph-dencoder alone; its rgw-go line. It is possibly security-relevant, so it
+  goes to the rgw-bug-reproduction session too.
+- **Depends on:** nothing. It changes two fields every ACL reader touches, so it merges apart from
+  any open task that changes `internal/acl` or authz's ACL checks, S5 among them, one after the
+  other. **PR:** one. **Brief:** about 40 lines.
+
 ## Order
 
-1. **Before any phase 2 task:** unit F, the floor bump, then the deferred benchmark run on v19.2.7 and v20.2.4 (spec §9), then S1, S2 and S3 in parallel, S4 once S1 lands, S5 at once, S6 once V2 lands, S7 once V10, BC-17, BC-23, BC-10 and BC-28a land, S8 and S11 at once, S9 and S10 once L7 lands, S12 once S8 lands, S13 once S12 lands, S14 once S9 lands, S15 and S16 once S13 lands, S17 and S18 once S14 lands, S19 once WP-31 lands, S20, S21, S22, S23, S25 and S26 at once, S24 once S16 and S19 land, and S27 once S15 lands.
+1. **Before any phase 2 task:** unit F, the floor bump, then the deferred benchmark run on v19.2.7 and v20.2.4 (spec §9), then S1, S2 and S3 in parallel, S4 once S1 lands, S5 at once, S6 once V2 lands, S7 once V10, BC-17, BC-23, BC-10 and BC-28a land, S8 and S11 at once, S9 and S10 once L7 lands, S12 once S8 lands, S13 once S12 lands, S14 once S9 lands, S15 and S16 once S13 lands, S17 and S18 once S14 lands, S19 once WP-31 lands, S20, S21, S22, S23, S25 and S26 at once, S24 once S16 and S19 land, S27 once S15 lands, and S28 at once, apart from any open task that changes `internal/acl`.
 2. **Then the units in parallel**, each in its own file's waves. V's foundation (V0 to V3b) comes first among the units, because L and C consume its OLH seams. B and WP start with S2, and the T and SM units start at once. Within the waves:
    - The cluster tasks of every unit run one at a time.
    - The recording tasks, which append to the parity ledgers, land one at a time through the controller.
    - The tasks numbered on 2026-11-28 from the sweeps of 2026-11-21 and 2026-11-28 wait for no wave. F21, F24, F26, F27, F28, F29, F30, F32, V32, C16, WP-33, WP-35, WP-36 and WP-37 start at once, and so does the presigned route of F22. F22's header route waits for the owner's ruling on FD-10 (unit F), F23 for that ruling and F22, F25 for F22, F31 for F30, and WP-34 for WP-33. The write side added to V28 follows V28's delete side. C16 merges apart from V27 and V28, which change the same file.
-   - V33, numbered on 2026-11-28 from V25's review, starts once V25 lands.
+   - V33 and V34, numbered on 2026-11-28 from V25's task review and its adversarial review, start once V25 lands.
+   - F33, F34, F35, S28 and WP-38, numbered on 2026-11-28 from the fuzz runs of 2026-11-21 to 2026-11-28, wait for no wave and start at once; S28 merges apart from any open task that changes `internal/acl`. The same runs added three forms to F21 and a measurement to S22.
 3. **The hot-file rule** (PP-5, settled after the whole-plan review). Where two tasks only add a field, a helper or one call line to a shared file, no order is fixed: whichever lands first, the later rebases. A fixed order stays only where two tasks change the same function body: WP-6, V11 and BC-26 on the write-path op files, and V7b and WP-9 on `mp_complete.go`.
 4. **The cross-unit dependencies,** stated in each unit's Seams:
    - L and C consume V's versioned delete and delete-marker writers.
