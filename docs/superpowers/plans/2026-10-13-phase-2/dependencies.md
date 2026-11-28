@@ -81,6 +81,7 @@ flowchart LR
   t_S25["S25"]
   t_S26["S26"]
   t_S27["S27"]
+  t_S28["S28"]
   t_V2["V2"]:::ext
   t_V10["V10"]:::ext
   t_BC_10["BC-10"]:::ext
@@ -137,6 +138,7 @@ flowchart LR
   click t_S25 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/00-index.md#task-s25-a-statement-matches-an-arns-account-by-the-comparison-that-grants-less" "S25: a statement matches an ARN's account by the comparison that grants less"
   click t_S26 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/00-index.md#task-s26-a-deny-reads-s3x-amz-copy-source-in-the-form-the-copy-reads-its-source-by" "S26: a Deny reads s3:x-amz-copy-source in the form the copy reads its source by"
   click t_S27 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/00-index.md#task-s27-uploadpart-and-uploadpartcopy-take-no-acl-header" "S27: UploadPart and UploadPartCopy take no ACL header"
+  click t_S28 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/00-index.md#task-s28-an-acls-owner-and-grantees-are-parsed-once-as-radosgw-parses-them" "S28: an ACL's owner and grantees are parsed once, as radosgw parses them"
   click t_V2 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md#task-v2-meta-olh-head-types-and-bucket-helpers" "V2: meta OLH head types and bucket helpers"
   click t_V10 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md#task-v10-op-and-s3-putbucketversioning-and-getbucketversioning" "V10: op and s3, PutBucketVersioning and GetBucketVersioning"
   click t_BC_10 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/B-bucket-config.md#task-bc-10-website-semantics-and-xml" "BC-10: Website semantics and XML"
@@ -175,6 +177,7 @@ flowchart LR
 - [S25](00-index.md#task-s25-a-statement-matches-an-arns-account-by-the-comparison-that-grants-less): a statement matches an ARN's account by the comparison that grants less
 - [S26](00-index.md#task-s26-a-deny-reads-s3x-amz-copy-source-in-the-form-the-copy-reads-its-source-by): a Deny reads s3:x-amz-copy-source in the form the copy reads its source by
 - [S27](00-index.md#task-s27-uploadpart-and-uploadpartcopy-take-no-acl-header): UploadPart and UploadPartCopy take no ACL header
+- [S28](00-index.md#task-s28-an-acls-owner-and-grantees-are-parsed-once-as-radosgw-parses-them): an ACL's owner and grantees are parsed once, as radosgw parses them
 
 ### F: floor 19.2.7
 
@@ -212,6 +215,9 @@ flowchart LR
   t_F30["F30"]
   t_F31["F31"]
   t_F32["F32"]
+  t_F33["F33"]
+  t_F34["F34"]
+  t_F35["F35"]
   t_F2 --> t_F3
   t_F2 --> t_F4
   t_F3 --> t_F4
@@ -270,6 +276,9 @@ flowchart LR
   click t_F30 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/F-floor-19.2.7.md#task-f30-frontend-a-read-no-handler-makes-has-a-deadline-and-options--reaches-the-handler" "F30: frontend, a read no handler makes has a deadline, and `OPTIONS *` reaches the handler"
   click t_F31 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/F-floor-19.2.7.md#task-f31-frontend-the-connection-of-a-request-that-names-two-framings-is-not-reused" "F31: frontend, the connection of a request that names two framings is not reused"
   click t_F32 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/F-floor-19.2.7.md#task-f32-frontend-what-nethttp-answers-or-rewrites-before-a-handler-is-recorded-and-pinned" "F32: frontend, what net/http answers or rewrites before a handler is recorded and pinned"
+  click t_F33 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/F-floor-19.2.7.md#task-f33-s3-op-and-authz-a-value-radosgw-compares-in-ascii-folds-ascii-letters-alone" "F33: s3, op and authz, a value radosgw compares in ASCII folds ASCII letters alone"
+  click t_F34 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/F-floor-19.2.7.md#task-f34-meta-a-fifo-log-layout-written-as-its-type-alone-decodes" "F34: meta, a FIFO log layout written as its type alone decodes"
+  click t_F35 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/F-floor-19.2.7.md#task-f35-meta-a-legacy-creation-time-wraps-as-real_clock-does" "F35: meta, a legacy creation time wraps as real_clock does"
 ```
 
 - [F1](F-floor-19.2.7.md#task-f1-docs-the-specs-squid-floor-is-v1927): docs, the spec's Squid floor is v19.2.7
@@ -304,6 +313,9 @@ flowchart LR
 - [F30](F-floor-19.2.7.md#task-f30-frontend-a-read-no-handler-makes-has-a-deadline-and-options--reaches-the-handler): frontend, a read no handler makes has a deadline, and `OPTIONS *` reaches the handler
 - [F31](F-floor-19.2.7.md#task-f31-frontend-the-connection-of-a-request-that-names-two-framings-is-not-reused): frontend, the connection of a request that names two framings is not reused
 - [F32](F-floor-19.2.7.md#task-f32-frontend-what-nethttp-answers-or-rewrites-before-a-handler-is-recorded-and-pinned): frontend, what net/http answers or rewrites before a handler is recorded and pinned
+- [F33](F-floor-19.2.7.md#task-f33-s3-op-and-authz-a-value-radosgw-compares-in-ascii-folds-ascii-letters-alone): s3, op and authz, a value radosgw compares in ASCII folds ASCII letters alone
+- [F34](F-floor-19.2.7.md#task-f34-meta-a-fifo-log-layout-written-as-its-type-alone-decodes): meta, a FIFO log layout written as its type alone decodes
+- [F35](F-floor-19.2.7.md#task-f35-meta-a-legacy-creation-time-wraps-as-real_clock-does): meta, a legacy creation time wraps as real_clock does
 
 ### V: versioning
 
@@ -352,6 +364,7 @@ flowchart LR
   t_V25["V25"]
   t_V32["V32"]
   t_V33["V33"]
+  t_V34["V34"]
   t_S1["S1"]:::ext
   t_S2["S2"]:::ext
   t_WP_16["WP-16"]:::ext
@@ -426,6 +439,7 @@ flowchart LR
   t_V23 --> t_V25
   t_V24 --> t_V25
   t_V25 --> t_V33
+  t_V25 --> t_V34
   click t_V0 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md#task-v0-a-failed-class-call-keeps-its-output" "V0: a failed class call keeps its output"
   click t_V1 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md#task-v1-clsrgw-olh-methods-bi_get-and-the-index-key-encoders" "V1: cls/rgw OLH methods, `bi_get` and the index key encoders"
   click t_V2 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md#task-v2-meta-olh-head-types-and-bucket-helpers" "V2: meta OLH head types and bucket helpers"
@@ -467,6 +481,7 @@ flowchart LR
   click t_V25 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md#task-v25-a-link-refuses-to-land-on-a-version-a-replays-removal-has-prepared" "V25: a link refuses to land on a version a replay's removal has prepared"
   click t_V32 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md#task-v32-a-version-id-holding-_-names-no-version" "V32: a version id holding `_` names no version"
   click t_V33 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md#task-v33-a-null-writes-first-link-waits-for-a-removal-of-the-null-data-and-gives-way-to-it" "V33: a null write's first link waits for a removal of the null data, and gives way to it"
+  click t_V34 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md#task-v34-a-lifecycle-transitions-link-lists-a-version-below-an-olh-made-again-since-its-decision" "V34: a lifecycle transition's link lists a version below an OLH made again since its decision"
   click t_S1 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/00-index.md#task-s1-fakeradoss-rgw-class-as-method-tables" "S1: fakerados's rgw class as method tables"
   click t_S2 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/00-index.md#task-s2-route-sets-per-feature-and-the-env-slots" "S2: route sets per feature and the Env slots"
   click t_WP_16 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/WP-write-path.md#task-wp-16-the-otp-class-client" "WP-16: the otp class client"
@@ -513,6 +528,7 @@ flowchart LR
 - [V25](V-versioning.md#task-v25-a-link-refuses-to-land-on-a-version-a-replays-removal-has-prepared): a link refuses to land on a version a replay's removal has prepared
 - [V32](V-versioning.md#task-v32-a-version-id-holding-_-names-no-version): a version id holding `_` names no version
 - [V33](V-versioning.md#task-v33-a-null-writes-first-link-waits-for-a-removal-of-the-null-data-and-gives-way-to-it): a null write's first link waits for a removal of the null data, and gives way to it
+- [V34](V-versioning.md#task-v34-a-lifecycle-transitions-link-lists-a-version-below-an-olh-made-again-since-its-decision): a lifecycle transition's link lists a version below an OLH made again since its decision
 
 ### L: object lock
 
@@ -1019,6 +1035,7 @@ flowchart LR
   t_WP_35["WP-35"]
   t_WP_36["WP-36"]
   t_WP_37["WP-37"]
+  t_WP_38["WP-38"]
   t_S1["S1"]:::ext
   t_S2["S2"]:::ext
   t_S4["S4"]:::ext
@@ -1120,6 +1137,7 @@ flowchart LR
   click t_WP_35 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/WP-write-path.md#task-wp-35-a-completions-part-checksums-are-compared-with-the-parts-stored" "WP-35: a completion's part checksums are compared with the parts stored"
   click t_WP_36 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/WP-write-path.md#task-wp-36-every-checksum-trailer-x-amz-trailer-lists-is-compared" "WP-36: every checksum trailer x-amz-trailer lists is compared"
   click t_WP_37 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/WP-write-path.md#task-wp-37-listparts-over-an-acl-whose-grants-do-not-decode-the-comment-and-a-spec" "WP-37: ListParts over an ACL whose grants do not decode: the comment and a spec"
+  click t_WP_38 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/WP-write-path.md#task-wp-38-a-zlib-block-is-inflated-by-one-reader-reset-at-each-stream" "WP-38: a zlib block is inflated by one reader, reset at each stream"
   click t_S1 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/00-index.md#task-s1-fakeradoss-rgw-class-as-method-tables" "S1: fakerados's rgw class as method tables"
   click t_S2 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/00-index.md#task-s2-route-sets-per-feature-and-the-env-slots" "S2: route sets per feature and the Env slots"
   click t_S4 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/00-index.md#task-s4-fakerados-refuses-an-unregistered-class-method-at-op-setup" "S4: fakerados refuses an unregistered class method at op setup"
@@ -1168,6 +1186,7 @@ flowchart LR
 - [WP-35](WP-write-path.md#task-wp-35-a-completions-part-checksums-are-compared-with-the-parts-stored): a completion's part checksums are compared with the parts stored
 - [WP-36](WP-write-path.md#task-wp-36-every-checksum-trailer-x-amz-trailer-lists-is-compared): every checksum trailer x-amz-trailer lists is compared
 - [WP-37](WP-write-path.md#task-wp-37-listparts-over-an-acl-whose-grants-do-not-decode-the-comment-and-a-spec): ListParts over an ACL whose grants do not decode: the comment and a spec
+- [WP-38](WP-write-path.md#task-wp-38-a-zlib-block-is-inflated-by-one-reader-reset-at-each-stream): a zlib block is inflated by one reader, reset at each stream
 
 ### T: gate tooling
 

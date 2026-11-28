@@ -3854,6 +3854,203 @@ named version's first link is safe, since no client knows its id before the link
 - **Depends on:** V25, whose read, wait, compare list and record it uses. **PR:** one.
   **Brief:** about 45 lines.
 
+### Task V34: a lifecycle transition's link lists a version below an OLH made again since its decision
+
+Found by V25's adversarial review (O1) while it proved its I2, ruled outside V25, since nothing on
+the path is V25's but its entry read and compare, and numbered here before V25 merged (PP-12). The
+review's probe ADV11 ran at V25's head on both releases; it was not run on main, whose link meets
+it the same way by reading. Mechanism only:
+
+- A key's last listed version, v2, is unlinked by a delete whose replay keeps its head: a removal
+  its guard refused, or one kept for the version's lock, which V23's record names under the OLH
+  tag the unlink was sent under (`recordUnlisted`, `internal/driver/unlisted.go:204-250`). With
+  no other version listed the replay clears the key's OLH, its head and its index entry, as
+  radosgw's `clear_olh` does (`clearOLHHead`, `internal/driver/olh_head.go:815`).
+- A write of the key makes the OLH again under a fresh tag, its epochs starting again at 2
+  ([cls_rgw.cc:1503-1517](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1503-L1517),
+  [cls_rgw.cc:1630-1644](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1630-L1644)),
+  and is acknowledged.
+- A lifecycle transition's link of v2 then lands at the epoch the transition chose before its
+  rewrite, v2's own or the old OLH entry's (`transitionEpoch`,
+  `internal/driver/lc_transition.go:201-215`), above the new OLH's. `linkTransition` reads the
+  OLH entry, gives way to a removal of v2 its pending log holds, and compares the entry as read
+  (`internal/driver/put_versioned.go:428-441`), and links on a missing entry as on an empty one
+  (`:431-432`). It never asks whether the entry is the one v2 was linked under, and the class
+  promotes the link of the higher epoch
+  ([cls_rgw.cc:1749-1766](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1749-L1766),
+  [cls_rgw.cc:1890-1907](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1890-L1907)).
+
+What is left, as ADV11 printed it on both releases: the link answers success, v2 and v9 are
+listed, v2 current and named by the OLH, and GET serves v2. The acknowledged write stays stored and
+is no longer current until the key's next write: the older-version-current outcome V21's
+adversarial harness counts. The relist has the test the link lacks: `remade` compares the record's tag with the OLH
+entry's (`internal/driver/delete_versioned.go:1277-1295`), and a version of the old OLH goes below
+every version of the new one, at epoch 1 (`relistVersion`, `:796-799`; `relinkBelow`,
+`:1206-1220`).
+
+What a lifecycle pass must meet. For a named version, the transition's checks between its listing
+and its link read the head alone: `listedAs` takes the head's existence, ETag and mtime
+(`internal/driver/lc_actions.go:330-345`), the probe the head's RADOS version
+(`internal/driver/lc_transition.go:108-111`), and the rewrite lands only on the head as read
+(`copyData` with raw set, `internal/driver/copy.go:568-576`). A version unlinked with its head
+untouched passes all three. So the pass reaches the link over an OLH made again when, after its
+listing gave it v2 and before its link: v2 is unlinked and kept as above; no other version of the
+key is listed, so the replay clears the OLH; v2's own relist ends before it links (ADV11 ends it
+with a 1 ns backstop); and a write of the key lands. The refused delete is lifecycle's own
+expiration, the one delete that is guarded (`internal/driver/lc_actions.go:294`), whose tag the
+transition's own rewrite can move (V25's review, I2), or a client's delete of a version a replay
+kept for its lock. ADV11 calls the link directly (`LinkTransitionForTest`), at v2's own epoch, as
+V25's specs do. Against main, per the review: a transition that links before the write links v2
+on the missing entry and makes the OLH again, and the write then goes current above it, which is
+the right order; one that links after the write is this task's defect.
+
+radosgw's link has no such test either. Its transition links at the listed entry's
+`versioned_epoch`
+([rgw_lc.cc:1515-1516](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L1515-L1516),
+[rgw_lc.cc:1561-1562](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L1561-L1562))
+through `set_olh`, which reads the OLH head again on each try and sends that head's tag
+([rgw_rados.cc:8694](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8694) and
+[rgw_rados.cc:8160](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8160),
+[rgw_rados.cc:9440](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9440) and
+[rgw_rados.cc:8906](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L8906)),
+so a link over an OLH made again passes the class's tag compare
+([cls_rgw.cc:1768-1777](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1768-L1777),
+[cls_rgw.cc:1909-1918](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1909-L1918)).
+radosgw keeps no version stored through a clear by itself: its replay removes every instance its
+log names before it clears
+([rgw_rados.cc:8529-8556](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8529-L8556),
+[rgw_rados.cc:9275-9302](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9275-L9302)).
+It reaches the link through its unguarded rewrite (docs/ceph-upstream-bugs.md, "radosgw's lifecycle
+transition of a version writes its head unguarded"): a delete of the key's last version during the
+copy removes it and clears the OLH, a write makes the OLH again, the rewrite writes the head and
+the instance entry back, and the link at the version's own epoch promotes the deleted version over
+the newer write. That entry's evidence has the link land below the OLH entry's epoch, which holds
+only while another version keeps the key's OLH. By reading at both tags, not run.
+
+- **Layer:** driver. **Files:** the transition's link (`linkTransition` in
+  `internal/driver/put_versioned.go`; `transitionEpoch` and `keepCurrent` in
+  `internal/driver/lc_transition.go`); the relist's placement (`relistVersion`, `relistBelow`,
+  `relinkBelow` and `remade` in `internal/driver/delete_versioned.go`), shared with the link;
+  the read of a version's record (`internal/driver/unlisted.go`); their specs;
+  `docs/differences.md`, "A lifecycle transition keeps the current version current"; the
+  registry entry and the correction below. **Cluster:** no.
+- **Security boundary:** the versioned write's and lifecycle's path; adversarial review applies
+  (PP-14). The outcome is an acknowledged write no longer served.
+- **Decision:** the transition's link treats an OLH made again as the relist does, so a version
+  of the old OLH goes below every version of the new one and is never linked current over a newer
+  write. Each round of the link judges from what it reads itself, never from an epoch read from
+  another OLH:
+  - a version the round finds not listed is listed as the relist and the record's reader list
+    it: below every version of an OLH made again since its unlink, its record's OLH tag against
+    the entry's (`remade`); below a newer listed version otherwise; current at a fresh epoch only
+    when neither holds;
+  - a version the round finds listed links at the round's OLH entry's epoch when that entry names
+    it, and otherwise at its own epoch as its entry holds it at the round.
+
+  Reason: an OLH made again holds only versions linked after the clear, and its epochs cannot be
+  compared with the old OLH's, so only the tag of the OLH the version belongs to says it is older
+  than all of them. For a version not listed, that tag is its record's: the replays and give-ways
+  that leave a stored version unlisted record it under the OLH tag they read (V23, V24, V25), and
+  Behaviour 6 settles the rest. The relist and the record's reader already end there, and ADV10's
+  control ends there too (listed v9, v2; v9 current).
+  Rejected:
+  - carrying the tag `transitionEpoch` reads to the link and comparing it there. The clear and
+    the write can both land before that read, which then carries the new OLH's tag, and the link
+    would still land above the write;
+  - a link that gives way and leaves the version to the reader. The rewrite has landed, a version
+    whose link fails is kept and listed ("A lifecycle transition whose index completion or link
+    fails keeps the version"), and the reader would list it below anyway, after the settle age.
+- **Behaviour:**
+  1. Each round of `linkTransition`, after V25's read of the version's entry, reads whether the
+     version is listed, as the relist reads it (`listed`, `internal/driver/stat.go:170-178`).
+  2. Not listed: the round reads the version's record and places the version by the relist's
+     rule (`relistVersion`, `internal/driver/delete_versioned.go:763-799`): below every version
+     at epoch 1 when the OLH entry was made again since the record's tag (`relinkBelow`), below
+     the newest listed version when that one is newer, and current at a fresh epoch otherwise.
+     Its link compares the OLH entry as read and the version's entry by V25's compare, so a
+     writer landing since refuses the round and the next reads again. A round that finds no OLH
+     entry links the version current and makes the OLH again, and a later write goes current
+     above it, as today.
+  3. Listed: the round links at the OLH entry's epoch when the entry names the version, as
+     `transitionEpoch` chooses today, and otherwise at the version's own epoch as the round reads
+     its entry, not the listing's.
+  4. The link below leaves one entry of the name flagged current. The class's link at an old epoch
+     adds FLAG_VER and clears nothing
+     ([cls_rgw.cc:1410-1427](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1410-L1427),
+     [cls_rgw.cc:1537-1554](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1537-L1554)),
+     so the version's instance entry must carry no current flag when it lands. The transition's
+     own index completion lands before the link; the task shows that it leaves the entry without
+     the flag and that no link of the version can set it again without moving the OLH entry the
+     round compares, or it resets the entry first, as `relistBelow` does
+     (`internal/driver/delete_versioned.go:1185`).
+  5. `keepCurrent` runs after the link as today. When the OLH made again names the version, its
+     own relist having linked it there, `keepCurrent` lists it current again at the entry's epoch
+     (`internal/driver/lc_transition.go:245-292`).
+  6. Trace, before implementing: the records Behaviour 2 reads. V25's give-way from the
+     transition's link and from `keepCurrent` writes the OLH tag of the round, the new OLH's once
+     the OLH has been made again, and V25's review (I2) asks that a give-way never replace the tag
+     of a record that exists. The task shows, after V25's ruling, that every record the link can
+     meet names the OLH its version was unlinked from, and what the link does with a version not
+     listed that has no record, which must never be current over a newer write; it pins both.
+  7. Trace: a version listed under the new OLH, its relist having linked it there under the fresh
+     tag (`docs/differences.md:7855-7860`). The task shows the epoch the round reads from its
+     entry once the transition's own index completion has landed, and pins that the version stays
+     listed once, where its relist put it.
+  8. Trace: the null version of a key with no OLH entry at the decision, a plain entry, whose OLH
+     a versioned write makes before the link. The task shows whether that link reaches the class
+     and pins that it never lists the null version current over that write.
+  9. The RADOS state stays radosgw's: each link is the class's `link_olh` at an epoch the relist
+     already sends, and the reads the rounds add write nothing.
+- **Seams:** the relist's placement, callable for one round of a link that is not the relist's
+  own: the version, its entry as V25 read it, its record's OLH tag and the OLH entry as the round
+  read it. V25's entry read, compare and give-way record are used as V25 leaves them.
+- **Specs:** on both releases, against the emulator:
+  - ADV11's schedule: v1 and v2 put; v1 deleted; a refused delete of v2 whose relist ends at a
+    1 ns backstop, so v2 is unlisted and recorded and the OLH cleared; a PutObject of v9, which
+    makes the OLH again at epoch 2; then the transition's link of v2 at its own epoch. The link
+    answers success; v9 and v2 are listed, v9 current and named by the OLH; GET serves v9; v2 is
+    non-current, in its target class and readable by id. The reader at the settle age then finds
+    v2 listed, links nothing and removes its record;
+  - its control, the transition before the write: v2 links on the missing entry, current; the
+    write then goes current above it; GET serves v9, as on main;
+  - the same link at the old OLH entry's epoch, which `transitionEpoch` chooses when the old OLH
+    named v2;
+  - through a lifecycle pass, the clear and the write both landing while the pass is parked
+    after its decision (`lcStepDecided`), so that `transitionEpoch` reads the OLH made again; the
+    clear landing there and the write after the rewrite, so that it reads no OLH entry; both after
+    its reread (`lcStepReread`); and both after its head write, before its link (a write hook):
+    each ends as ADV11's schedule does;
+  - the OLH not cleared, another version listed: the link lands as today;
+  - the OLH made again by v2's own relist, with no write since: the link below, then
+    `keepCurrent` lists v2 current; one entry of the name flagged current; GET serves v2;
+  - a writer's link landing between the round's read and its link refuses that link, and the next
+    round reads the new entry;
+  - a DEL pending on v2's entry after the OLH was made again: V25's give-way, and the reader then
+    lists v2 below v9 (Behaviour 6);
+  - Behaviour 7's and 8's traces, as the task settles them;
+  - V21's adversarial harness with V22's and V25's additions, and a family for this schedule,
+    2000 schedules a family: no older version current over a newer acknowledged write, no listed
+    version without data and no new lost delete.
+- **s3-tests (PP-19):** none: the window needs a version unlinked with its head kept, its key's OLH
+  cleared and made again, and a lifecycle pass held between its listing and its link. An S3 client
+  can neither hold a pass there nor time a replay's refusal into it.
+- **Exclusions and registry:** `docs/differences.md`, "A lifecycle transition keeps the current
+  version current", says what the link does over an OLH made again, and that radosgw's link lands
+  at the version's own epoch above the new OLH's. A `docs/ceph-upstream-bugs.md` entry for
+  radosgw's transition linking a version over an OLH made again, mechanism only, linked with
+  "radosgw's lifecycle transition of a version writes its head unguarded", whose evidence sentence
+  on the link landing below the OLH entry's epoch is corrected to the case where another version
+  keeps the OLH; its rgw-go line. The outcome, a deleted version served over a newer acknowledged
+  write, is possibly security-relevant, so the entry goes to the rgw-bug-reproduction session too.
+- **Depends on:** V25, whose entry read, compare and give-way record the link carries, and its
+  ruling on its review's I2, a give-way's record tag, which Behaviour 6 builds on. Nothing else:
+  it shares `internal/driver/put_versioned.go` with V30 and V33, which change `linkVersion`'s
+  other branches, `internal/driver/lc_transition.go` with C16, which changes
+  `transitionListed`, and `internal/driver/delete_versioned.go` with V26 to V28. It calls the
+  relist's placement and may factor it out of `relistVersion` for the Seam; where an open task
+  changes that function's body too, the two merge one after the other, and otherwise the
+  hot-file rule fixes no order. **PR:** one. **Brief:** about 50 lines.
+
 ## Order
 
 At most three implementers at once. A wave starts when the tasks it depends on have merged;
@@ -3875,7 +4072,7 @@ recordings land one at a time through the controller.
 | 10 | V12a, V14a | V11, V13d |
 | 11 | V16, then V15a, then V17, then V18, then V19, then V20, then V15b, then V15c, then V21, then V22, then V23, then V24, then V25, then V26, then V27, then V28, then V29, then V30, then V31 | everything above, WP-22 |
 | sweep | V32 | nothing: it changes no OLH code and can start at once |
-| after V25 | V33 | V25, whose read, wait, compare list and record it uses |
+| after V25 | V33, V34 | V25, whose read, wait, compare list and record V33 uses, and whose entry read, compare and give-way record V34's link carries |
 
 - V28 ships as two PRs, its delete side and then its write side (its Behaviour 7, added
   2026-11-28). V31, which depends on V28's guard, waits for the delete side alone.

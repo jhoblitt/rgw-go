@@ -11,7 +11,10 @@ bytes a bucket's tagger chose. Each of the seven gets adversarial review. F28 an
 a holder of an admin cap can make the gateway allocate, and get the standard review. F30 and
 F31, numbered from the frontend sweep of 2026-11-28, sit at the frontend, the first code an
 untrusted byte reaches: the requests net/http answers or frames before any rgw-go handler runs.
-Both get adversarial review. F32 changes no behaviour and gets the standard review.
+Both get adversarial review. F32 changes no behaviour and gets the standard review. F33, numbered
+from the xml-policy fuzz run of 2026-11-28, changes how CreateBucket reads values a client sends,
+and gets adversarial review. F34 and F35, from the rados-formats fuzz run of 2026-11-28, read
+stored metadata a gateway or an admin writes, and get the standard review.
 
 Source: `research/research-floor-19.2.7.md`, with
 task ids F1 to F11 kept. rgw-go paths are at origin/main 0239625. Line numbers in
@@ -44,6 +47,7 @@ radosgw at the v19.2.7 floor (index, "Before phase 2's tasks start").
 | What a signature covers: the query SigV4 signs and dispatch reads, the keys and arguments SigV2 leaves out, the order of an admin query, the body under a Content-MD5 (the sweeps of 2026-11-21) | F21 to F26 |
 | The admin API's output and bounds: a tag key in bucket stats, a new instance's shard count, the usage listing (the sweeps of 2026-11-21) | F27 to F29 |
 | The frontend, before any handler: the reads net/http makes with no deadline and `OPTIONS *`, a request that names two framings, and the answers and rewrites that are recorded (the frontend sweep of 2026-11-28) | F30 to F32 |
+| Values compared in ASCII, a FIFO log layout written as its type, and a legacy creation time past 2554 (the fuzz runs of 2026-11-28) | F33 to F35 |
 
 Not in this unit:
 - x-amz-expiration in v19.2.7's form is C2's and C8's (C-D7). The part lengths of an encrypted
@@ -809,7 +813,9 @@ Found in F17's work (its report's second round), and numbered here before F17 me
 
 ### Task F21: auth, the signature and dispatch read one query
 
-Found by the authentication sweep of 2026-11-21 (F1), on main, and numbered here (PP-12).
+Found by the authentication sweep of 2026-11-21 (F1), on main, and numbered here (PP-12). The
+auth-wire fuzz run of 2026-11-21 to 2026-11-28 found the same malformed escape (its F1) and three
+more forms of the same split (its F2 to F4), each on main, added here on 2026-11-28.
 
 - **Layer:** the router, auth, s3 and admin. **Cluster:** for the s3-tests run only.
 - **Files:** the request gate (`router.ServeHTTP`, `internal/cli/serve.go`) and its check beside
@@ -843,20 +849,75 @@ Found by the authentication sweep of 2026-11-21 (F1), on main, and numbered here
     either handler (`internal/cli/serve.go:774-778`; `s3.MalformedPath`,
     `internal/s3/request.go:167-170`; `docs/differences.md`, "Malformed percent-escapes in the
     path"). It does not read the query.
+  - Three more forms part the two readers in the same way, each with no malformed escape, at the
+    lines of the three parsers above (`internal/auth/request.go:79-88`,
+    `internal/s3/request.go:443-449` and `:461-465`, `internal/admin/request.go:49-58`) and of
+    the canonical query (`internal/auth/sigv4.go:281-294`). radosgw has each at both tags, in
+    the functions cited above.
+    - The parsers fold an `X-Amz-` name and keep the last value. A decoded name holding
+      `X-Amz-` has its ASCII letters lowered, so two spellings of one such name are one
+      argument, and a repeated name keeps its last value. The canonical query keeps each key as
+      sent and orders the pairs by it, so the two spellings are two keys whose order the query
+      does not set
+      ([rgw_common.cc:870-878](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L870-L878),
+      [rgw_common.cc:883-891](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L883-L891);
+      the multimap at
+      [rgw_auth_s3.cc:620](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L620),
+      [rgw_auth_s3.cc:626](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L626)).
+      So the order of the tokens decides which value the argument holds, and the signature does
+      not cover that order.
+    - The parsers drop a `?` that begins the query. The canonical query takes it into its first
+      key, recoded as an escape
+      ([rgw_common.cc:856-857](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L856-L857),
+      [rgw_common.cc:869-870](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L869-L870)).
+      So a leading `?` and a first key that begins with an escaped `?` have one canonical query,
+      and the parsers read two different names from them.
+    - The parsers split a pair at an escaped `=`: they decode the token before they split it.
+      The canonical query splits at a raw `=` alone and takes a token without one for a key
+      with an empty value
+      ([rgw_auth_s3.cc:626-631](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L626-L631),
+      [rgw_auth_s3.cc:632-637](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L632-L637);
+      `NameVal::parse` over the decoded token,
+      [rgw_common.cc:831-846](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L831-L846) and
+      [rgw_common.cc:865-867](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L865-L867),
+      [rgw_common.cc:844-859](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L844-L859) and
+      [rgw_common.cc:878-880](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L878-L880)).
+      So a token whose key part holds an escaped `=` is one key to the canonical query and a
+      name and a value to the parsers, and such a token without a raw `=` canonicalizes as the
+      same token with an empty value after one.
 - **Decision:** dispatch and the signature read the same query. A query on which the two readers
   can differ is refused before either reads it, and neither reader is changed. Reason: a
   signature must bind the request that is served, and one refusal ahead of both readers holds
   for every signature version and both handlers. Rejected:
   - building the canonical query from the parsed arguments, which changes the string a
     well-formed request must sign;
-  - having the parser split before it decodes, which changes how every argument of every request
-    is read: an escaped `=` separates today, as in radosgw.
+  - having the parser split before it decodes, which changes how the parsers read every
+    argument, where radosgw's decodes first: the gate refuses instead the tokens on which the
+    order of the two steps matters (Behaviour 1).
 - **Behaviour:**
   1. The request gate answers net/http's 400 (`badRequest`, `internal/cli/serve.go:802`), before
-     either handler and before authentication, to a query holding a token in which a `%` is not
-     followed by two hex digits. That is the test `s3.MalformedPath` makes of the path, made of
-     each `&`-separated token. It holds on both releases, for every signature version and route,
-     and for an anonymous request.
+     either handler and before authentication, to a query of any of four forms, each a test of
+     the raw query and its `&`-separated tokens. It holds on both releases, for every signature
+     version and route, and for an anonymous request.
+     - A token in which a `%` is not followed by two hex digits: the test `s3.MalformedPath`
+       makes of the path, made of each token.
+     - A token whose part before its first raw `=`, the whole token when it has none, holds an
+       escaped `=` (`%3D` or `%3d`). The parsers split such a token at the escaped `=`, and the
+       canonical query does not. An escaped `=` after a token's first raw `=` is admitted: both
+       readers take it into the value, the parsers because the first `=` of the decoded token
+       is then the raw one.
+     - A query whose first byte is `?`. The parsers drop it, and the canonical query keeps it in
+       the first key. A first key that begins with an escaped `?` is admitted: both readers
+       read the `?` into the name.
+     - Two tokens whose decoded names differ and which the parsers fold to one name, which is
+       the `X-Amz-` fold. The parsers keep the value of whichever comes last, and the canonical
+       query orders the two by spelling. Two tokens spelled alike are admitted: the canonical
+       query keeps them in the order the query sends them, and the parsers keep the last.
+
+     Once the second form is refused, a token's name is its part before its first raw `=`,
+     decoded, in both readers, and the canonical query writes each distinct decoded name as a
+     distinct key. So the fold is the only way left for the parsers to read two keys as one
+     name; the task shows this, for Behaviour 2, rather than assuming it.
   2. The invariant, which the task proves and does not assume: among the queries the gate
      admits, two with one SigV4 canonical query have the same arguments, name for name and value
      for value, in each of the three parsers. A property spec generates queries against it. Any
@@ -871,17 +932,28 @@ Found by the authentication sweep of 2026-11-21 (F1), on main, and numbered here
     is no hex digit, in a name and in a value: 400 from the gate, with nothing authenticated or
     dispatched, on a SigV4 header-signed request, a SigV4 presigned one, a SigV2 one of each
     route and an anonymous one, through the router to the S3 handler and to the admin handler;
-  - a well-formed escape, an escaped `=`, an escaped `&`, a `+`, an empty token and a name with
-    no `=`: served as today;
-  - the property spec of Behaviour 2, through `canonicalQueryV4` and each parser;
+  - a well-formed escape, an escaped `=` after a token's first raw `=`, an escaped `&`, a `+`, an
+    empty token, a name with no `=`, a first key that begins with an escaped `?`, and a name
+    holding `X-Amz-` sent twice in one spelling: served as today;
+  - each of the three further forms of Behaviour 1, on the same requests and routes as the
+    malformed escape: an escaped `=` before a token's first raw `=`, and in a token with no raw
+    `=`; a query that begins with `?`; and two spellings of one `X-Amz-` name, in either order
+    and with other tokens between them. Each is 400 from the gate, with nothing authenticated
+    or dispatched;
+  - the property spec of Behaviour 2, through `canonicalQueryV4` and each parser, generating
+    all four forms and the admitted neighbours above;
   - the path's refusal, unchanged.
 - **s3-tests (PP-19):** a request whose query holds a malformed escape answers 400, signed and
-  anonymous. radosgw's parser does not refuse such a query, by reading, so the test is
-  `fails_on_rgw`. The task moves the pin with the known-differences lines.
+  anonymous, and so does a request of each further form. radosgw's parser refuses none of
+  them, by reading, so the tests are `fails_on_rgw`. The task moves the pin with the
+  known-differences lines.
 - **Exclusions and registry:** `docs/differences.md`, beside "Malformed percent-escapes in the
-  path": the query's refusal, and each further form Behaviour 2 finds. The rgw-go line of the
-  registry entry.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 45 lines.
+  path": the query's refusal in each of Behaviour 1's four forms, and each further form
+  Behaviour 2 finds. The registry entry
+  "radosgw's SigV4 canonical query and its argument parser split and decode a query token in
+  opposite orders" names the malformed escape alone today; the task adds the three further
+  forms to it, mechanism only, and writes its rgw-go line.
+- **Depends on:** nothing. **PR:** one. **Brief:** about 60 lines.
 
 ### Task F22: auth and s3, a SigV2 request's op is one its signature names
 
@@ -1657,6 +1729,194 @@ Found by the frontend sweep of 2026-11-28 (F2, F3, and its list of differences t
   radosgw is not at fault.
 - **Depends on:** nothing. **PR:** one. **Brief:** about 20 lines.
 
+### Task F33: s3, op and authz, a value radosgw compares in ASCII folds ASCII letters alone
+
+Found by the xml-policy fuzz run of 2026-11-21 to 2026-11-28 (its F1, found by reading while its
+oracle was written, and the twin it names), on main, and numbered here (PP-12).
+
+- **Layer:** s3, op and authz. **Cluster:** no.
+- **Files:** `checkBucketIndex` (`internal/s3/bucket.go`), CreateBucket's object-lock header
+  (`internal/op/bucketops.go`), `cgiVar` (`internal/authz/env.go`), their specs;
+  `docs/differences.md`.
+- **Security boundary:** the request path: two of the three values are a client's request bytes
+  (the owner's rule of 2026-10-31), so adversarial review applies (PP-14). No fold here grants
+  anything: each takes a value radosgw refuses.
+- **Why:**
+  - `strings.EqualFold` folds by Unicode's simple case folding, under which two ASCII letters
+    have a partner outside ASCII: `k`, U+212A KELVIN SIGN, and `s`, U+017F LATIN SMALL LETTER
+    LONG S. `strings.ToUpper` also maps U+017F to `S` and U+0131 LATIN SMALL LETTER DOTLESS I to
+    `I`, and `strings.ToLower` maps U+0130 to `i` and U+212A to `k`. Checked over every rune
+    with Go 1.27.3.
+  - `checkBucketIndex` compares a BucketIndex `Type` with `Normal` and `Indexless` so
+    (`internal/s3/bucket.go:279-280`), on Tentacle alone (`:243-262`). A `Type` that spells
+    `Indexless` with a long s reads as Indexless: the op answers NotImplemented for a new bucket
+    and goes on to its answer for an existing one (`internal/op/bucketops.go:314-319`), and with
+    a NumShards the check answers that NumShards needs Type Normal. radosgw v20.2.4 answers 400
+    InvalidArgument, "Unknown Type in BucketIndex"
+    ([rgw_rest_s3.cc:2656-2660](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2656-L2660)):
+    its `parse` is `boost::iequals`
+    ([rgw_bucket_layout.cc:31-42](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_bucket_layout.cc#L31-L42)),
+    which compares byte by byte in the C locale, ASCII letters alone. v19.2.7 reads no
+    BucketIndex.
+  - CreateBucket compares `x-amz-bucket-object-lock-enabled` with `true` and `false` the same
+    way (`internal/op/bucketops.go:277-279`; the header read at `internal/s3/bucket.go:127`).
+    `false` spelled with a long s reads as false and the bucket is created without object lock,
+    where radosgw answers 400 InvalidArgument at both tags
+    ([rgw_rest_s3.cc:2544-2547](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L2544-L2547),
+    [rgw_rest_s3.cc:2697-2700](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2697-L2700)).
+    `true` holds neither letter.
+  - `cgiVar` upper-cases a CGI variable's name with `strings.ToUpper`
+    (`internal/authz/env.go:529-552`). Its one caller passes the operator's
+    `rgw_remote_addr_param` (`sourceIP`, `:506-516`), so a name holding U+017F or U+0131 reads a
+    header radosgw never finds: RGWEnv compares names with `strcasecmp`
+    ([rgw_string.h:15-21](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_string.h#L15-L21),
+    [rgw_string.h:15-21](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_string.h#L15-L21);
+    the map at
+    [rgw_common.h:470](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.h#L470),
+    [rgw_common.h:494](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.h#L494)).
+  - How the rest were searched: every call outside tests in `internal/` and `cmd/` of
+    `strings.EqualFold`, `bytes.EqualFold`, `strings.ToLower`, `strings.ToUpper`,
+    `strings.ToTitle`, `bytes.ToLower`, `bytes.ToUpper`, `unicode.ToLower`, `unicode.ToUpper`,
+    `unicode.SimpleFold` and a `(?i)` regular expression, each read for where its input comes
+    from and what it is compared with. A Unicode fold can part from an ASCII one only where its
+    literal holds `k` or `s`, or the mapped text can hold one of the four runes above. The three
+    uses above are every such use on a value radosgw compares in ASCII. The rest compare
+    literals that hold neither letter (`internal/meta/caps.go:173-179`,
+    `internal/op/objectretention.go:64-66`, `internal/op/writeacltags.go:24`,
+    `internal/s3/requestattrs.go:112-114`, `internal/s3/copyobject.go:111-112`,
+    `internal/s3/deleteobjects.go:187`, `internal/s3/listobjects.go:212` and `:494`,
+    `internal/s3/multipart.go:730`, `internal/authz/env.go:126`); fold in ASCII already
+    (`asciiEqualFold`, `internal/policy/condition.go:1349-1351`; `cStringEqualFold`,
+    `internal/postpolicy/policy.go:223-225`); fold in Unicode on purpose, for Amazon's reading
+    of a Deny (`internal/policy/condition.go:441`, `:504-505`); lower a Host that no product
+    code reads after (`op.Request.Host`, set at `internal/s3/request.go:96` and
+    `internal/admin/handler.go:161`); change the case of names rgw-go writes itself; or belong to
+    `AnonymousOnly`, which serves the handler specs alone (`internal/s3/auth.go:11-12`,
+    `:66-71`).
+- **Decision:** a value radosgw compares in ASCII is compared in ASCII, through one ASCII-only
+  fold the three packages share, as the policy package's `asciiEqualFold` folds. Reason:
+  `boost::iequals` and `strcasecmp` run in the C locale, and a value one gateway refuses must not
+  be one the other serves. Rejected: refusing non-ASCII bytes in each value, which answers a
+  different message where radosgw answers the one above.
+- **Behaviour:**
+  1. On Tentacle, a BucketIndex `Type` is Normal or Indexless under ASCII folding alone; any other
+     spelling answers 400 InvalidArgument, "Unknown Type in BucketIndex", before NumShards is
+     read.
+  2. `x-amz-bucket-object-lock-enabled` is `true` or `false` under ASCII folding alone; any other
+     value answers 400 InvalidArgument, with nothing created.
+  3. `cgiVar` upper-cases a name's ASCII letters alone.
+  4. Every ASCII spelling of each value is read as today.
+- **Seams:** the ASCII fold, exported where the three packages reach it.
+- **Specs:** per release:
+  - CreateBucket on Tentacle with a `Type` of `Indexleſſ` and of `INDEXLESſ`: 400 "Unknown Type
+    in BucketIndex", with and without a NumShards; `normal`, `INDEXLESS` and the other ASCII
+    spellings as today;
+  - CreateBucket with `x-amz-bucket-object-lock-enabled: falſe`: 400 InvalidArgument and no
+    bucket; `FALSE`, `true` and `True` as today;
+  - `sourceIP` with an `rgw_remote_addr_param` holding U+017F or U+0131: no value, as radosgw
+    finds none; its ASCII spellings in any case as today.
+- **s3-tests (PP-19):** a CreateBucket whose `x-amz-bucket-object-lock-enabled` is `false` with
+  a long s answers 400 InvalidArgument. radosgw answers so at both tags, by reading, so the test
+  carries no marker; the task moves the pin. The BucketIndex case reaches Tentacle alone, and the
+  task adds it only beside a BucketIndex test the pinned suite already has, with that test's
+  markers.
+- **Exclusions and registry:** none: rgw-go then answers as radosgw does. `docs/differences.md`
+  names no difference for these values, and the task confirms it.
+- **Depends on:** nothing. **PR:** one. **Brief:** about 30 lines.
+
+### Task F34: meta, a FIFO log layout written as its type alone decodes
+
+Found by the rados-formats fuzz run of 2026-11-21 to 2026-11-28 (its F1, found by reading while
+its rules were written), on main, and numbered here (PP-12).
+
+- **Layer:** meta. **Cluster:** no.
+- **Files:** `DecodeLogLayout` (`internal/meta/bucket_layout.go`) and its specs.
+- **Security boundary:** none: a bucket instance's layout is metadata a gateway or an admin
+  with `metadata=write` writes, so the standard review applies.
+- **Why:**
+  - `LogLayout.Encode` writes a log of any type but InIndex as its type alone, as Squid and
+    Tentacle write it (`internal/meta/bucket_layout.go:279-290`). `DecodeLogLayout` reads main's
+    FIFO payload after a type of 2 (`:292-306`). So the bytes rgw-go writes for a FIFO log do not
+    decode: alone the read runs short, and inside a bucket instance it reads past the layout's
+    struct end, which fails the instance's decode. The spec that pins the write
+    (`internal/meta/bucket_test.go:308-321`) never reads it back.
+  - radosgw at both floors reads and writes a log of any type but InIndex as its type alone
+    ([rgw_bucket_layout.cc:232-253](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_bucket_layout.cc#L232-L253),
+    [rgw_bucket_layout.cc:246-271](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_bucket_layout.cc#L246-L271)),
+    and its struct end skips a payload main wrote. So a bucket instance main wrote with a FIFO
+    log decodes in rgw-go only until rgw-go, or a radosgw at either floor, writes it back.
+  - A log of type 2 comes only from a gateway newer than both floors, or from damaged bytes.
+- **Decision:** a FIFO log's payload is read when the layout's struct holds bytes after the type,
+  and the type alone otherwise. Reason: main's bytes read as today, the floors' re-encoding reads
+  as both floors read it, and nothing rgw-go writes changes. Rejected: reading the type alone
+  always, which drops a payload main wrote that a later reader may want.
+- **Behaviour:**
+  1. A log layout of type 2 whose struct ends at its type decodes to a FIFO log with the member
+     initializers' FIFO layout, 7 shards.
+  2. One with a payload decodes as today, and a payload that is there and does not decode still
+     fails.
+  3. A bucket instance holding either decodes whole and is written back as today.
+- **Seams:** none.
+- **Specs:** per release: the fuzz run's minimal input, `01 01 01 00 00 00 02`, decodes whole; a
+  bucket instance holding it decodes and re-encodes to the same bytes; main's encoding, the spec
+  at `internal/meta/bucket_test.go:308-321`, read back after its write; a Deleted log and an
+  InIndex log as today; a truncated FIFO payload refused.
+- **s3-tests (PP-19):** none: no S3 request writes a bucket instance's log layout.
+- **Exclusions and registry:** none: radosgw reads these bytes at both floors, and the defect is
+  rgw-go's.
+- **Depends on:** nothing. **PR:** one. **Brief:** about 20 lines.
+
+### Task F35: meta, a legacy creation time wraps as real_clock does
+
+Found by the rados-formats fuzz run of 2026-11-21 to 2026-11-28 (its F4, met by its differential
+pass against ceph-dencoder), on main, and numbered here (PP-12).
+
+- **Layer:** meta. **Cluster:** no.
+- **Files:** `fromUnixSeconds` (`internal/meta/bucket_info.go`) and the specs of its callers;
+  `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** none: the field is in metadata a gateway or an admin writes, so the
+  standard review applies.
+- **Why:**
+  - Below struct version 17 a bucket instance, and below version 10 an entry point, keep the
+    creation time as a u64 of whole seconds, which rgw-go reads through `fromUnixSeconds`
+    (`internal/meta/bucket_info.go:155-161`; its callers at `:250-255` and
+    `internal/meta/bucket_entrypoint.go:61-64`). It keeps the seconds as they are, and the
+    re-encoding writes them back unchanged.
+  - radosgw reads them through `real_clock::from_time_t`
+    ([ceph_time.h:149-151](https://github.com/ceph/ceph/blob/v19.2.7/src/common/ceph_time.h#L149-L151),
+    [ceph_time.h:146-148](https://github.com/ceph/ceph/blob/v20.2.4/src/common/ceph_time.h#L146-L148)),
+    whose time point counts nanoseconds in a `uint64_t`
+    ([ceph_time.h:66-74](https://github.com/ceph/ceph/blob/v19.2.7/src/common/ceph_time.h#L66-L74),
+    [ceph_time.h:63-71](https://github.com/ceph/ceph/blob/v20.2.4/src/common/ceph_time.h#L63-L71));
+    the callers are
+    [rgw_common.h:1150-1152](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.h#L1150-L1152),
+    [rgw_common.h:1193-1195](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.h#L1193-L1195),
+    [rgw_common.cc:2335-2336](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L2335-L2336) and
+    [rgw_common.cc:2397-2398](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L2397-L2398).
+    A count of 18446744074 seconds or more, the first whose nanoseconds pass 64 bits, in the
+    year 2554, wraps there. The run's ceph-dencoder pass at v19.2.7 wrote 18446744073 s back as
+    itself and 18446744074 s back as 0 s with a real_time of 290448384 ns.
+  - An old bucket list entry's u32 creation time (`internal/meta/bucket_ent.go:41-44`) cannot
+    reach the wrap.
+  - Only damaged or hostile metadata holds such a time in a legacy field.
+- **Decision:** `fromUnixSeconds` is `from_time_t`: the stored count of seconds times 10^9,
+  modulo 2^64, as nanoseconds since the epoch. Reason: rgw-go writes back what radosgw writes
+  back. Rejected: refusing such a time, where radosgw reads it.
+- **Behaviour:**
+  1. A legacy creation time below 18446744074 s reads as today.
+  2. One at or above it reads as the wrapped instant, and is written back as radosgw writes it.
+  3. A count of 2^63 or more, which C++ casts to a negative `time_t` first, is checked against
+     ceph-dencoder at both floors and pinned.
+- **Seams:** none.
+- **Specs:** per release, for an entry point at version 8 and a bucket instance below version
+  17: 18446744073 s, 18446744074 s, 2^63 s and 2^64-1 s, each decoded and re-encoded to the bytes
+  ceph-dencoder writes at the floor, recorded as goldens.
+- **s3-tests (PP-19):** none: no S3 request writes a legacy struct version.
+- **Exclusions and registry:** a `docs/ceph-upstream-bugs.md` entry for radosgw reading a legacy
+  bucket creation time past 2554 as one in 1970, beside "radosgw's date conditions wrap past 2554
+  and before 1970", reproduced with ceph-dencoder alone; its rgw-go line.
+- **Depends on:** nothing. **PR:** one. **Brief:** about 20 lines.
+
 ## Order
 
 | Wave | Tasks | Waits for |
@@ -1667,14 +1927,15 @@ Found by the frontend sweep of 2026-11-28 (F2, F3, and its list of differences t
 | 4 | F9 | F8 |
 | cluster, one at a time | F11 | F1, F3, F4, F10; after F5 to F7 |
 | then | the deferred benchmark run (spec §9), then phase 2's S1 to S3 | every task of the waves above merged |
-| sweep, in parallel | F21, F22, F23, F24, F25, F26, F27, F28, F29, F30, F31, F32 | no wave above and no phase 2 task (F23 after F22; F25 after F22; the header route of F22, and F23, after FD-10's ruling; F31 after F30) |
+| sweep, in parallel | F21, F22, F23, F24, F25, F26, F27, F28, F29, F30, F31, F32, F33, F34, F35 | no wave above and no phase 2 task (F23 after F22; F25 after F22; the header route of F22, and F23, after FD-10's ruling; F31 after F30) |
 
 F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
 controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so
-none takes P3's Fable review. F21 to F32 were numbered on 2026-11-28, after phase 2 began: F21 to
-F29 from the sweeps of 2026-11-21, and F30 to F32 from the frontend sweep of 2026-11-28. They are
-maintenance of phase 1 code like the rest of the unit, but nothing waits for them except the
-phase 2 gate, which requires zero open findings. F21 to F27, F30 and F31 get adversarial review.
+none takes P3's Fable review. F21 to F35 were numbered on 2026-11-28, after phase 2 began: F21 to
+F29 from the sweeps of 2026-11-21, F30 to F32 from the frontend sweep of 2026-11-28, and F33 to
+F35 from the fuzz runs of 2026-11-28. They are maintenance of phase 1 code like the rest of the
+unit, but nothing waits for them except the phase 2 gate, which requires zero open findings. F21
+to F27, F30, F31 and F33 get adversarial review.
 
 ## Defects
 

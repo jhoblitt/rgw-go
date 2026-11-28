@@ -1762,6 +1762,58 @@ Found by the registry sweep of 2026-11-28, which read the code against
 - **Depends on:** nothing. It merges after the registry sweep's change to the entry, when that
   is open, since both name the entry's title. **PR:** one. **Brief:** about 15 lines.
 
+### Task WP-38: a zlib block is inflated by one reader, reset at each stream
+
+Found by the rados-formats fuzz run of 2026-11-21 to 2026-11-28 (its F3, found by reading while
+its allocation bound was written), on main, and numbered here (PP-12).
+
+- **Layer:** compression. **Files:** `zlibDecoder` and `openMember`
+  (`internal/compression/zlib.go`) and their specs. **Cluster:** no.
+- **Security boundary:** none: a stored block is RADOS state this unit defends against honest
+  mistakes alone (the threat model above), so the standard review applies.
+- **Why:**
+  - `zlibDecoder.Decode` opens a new reader for each deflate stream a block holds
+    (`internal/compression/zlib.go:72-82`; `openMember`, `:109-136`), each with its own window
+    and tables. A block of many empty raw-deflate streams, `03 00` each after the prefix byte,
+    decodes to nothing and allocates for every stream: the fuzz run's spec measured
+    591,440,728 bytes allocated across the decode of one 32,769-byte block of 16,384 streams,
+    about 36 kB a stream. The allocations are garbage one after another, not held at once, and
+    the block's limit bounds the decoded bytes alone.
+  - radosgw's `ZlibCompressor::decompress` initialises one stream for the block, resets it
+    where a stream ends before the input does, and takes one page for each `inflate` call
+    ([ZlibCompressor.cc:240](https://github.com/ceph/ceph/blob/v19.2.7/src/compressor/zlib/ZlibCompressor.cc#L240),
+    [ZlibCompressor.cc:258](https://github.com/ceph/ceph/blob/v19.2.7/src/compressor/zlib/ZlibCompressor.cc#L258) and
+    [ZlibCompressor.cc:271](https://github.com/ceph/ceph/blob/v19.2.7/src/compressor/zlib/ZlibCompressor.cc#L271),
+    [ZlibCompressor.cc:260](https://github.com/ceph/ceph/blob/v20.2.4/src/compressor/zlib/ZlibCompressor.cc#L260),
+    [ZlibCompressor.cc:278](https://github.com/ceph/ceph/blob/v20.2.4/src/compressor/zlib/ZlibCompressor.cc#L278) and
+    [ZlibCompressor.cc:291](https://github.com/ceph/ceph/blob/v20.2.4/src/compressor/zlib/ZlibCompressor.cc#L291)).
+    So radosgw pays a page a stream where rgw-go pays a reader; read from the source, not
+    measured.
+  - A cost, not a wrong answer: every block decodes to the bytes it holds.
+- **Decision:** one reader per block, reset at the head of each stream, as `inflateReset` resets
+  radosgw's. Reason: the cost of a stream is then the bytes it holds, and the codec library's
+  readers take a reset (`flate.Resetter`, `zlib.Resetter`, `gzip.Reader.Reset` in
+  klauspost/compress v1.20.4). Rejected: a bound on the streams a block may hold, which would
+  refuse a block radosgw decodes.
+- **Behaviour:**
+  1. A block is decoded by one reader of its wrapper, made at its first stream and reset at
+     each later one; under an auto-detecting window, by one reader of each wrapper its streams'
+     magic names.
+  2. Each stream's checks are kept: the zlib header's window and preset-dictionary checks, and
+     every answer `zlibFailure` gives today.
+  3. What every block decodes to, and the limit's refusal, are unchanged.
+- **Seams:** none.
+- **Specs:** the fuzz run's block, 16,384 empty raw-deflate streams, decoded to nothing within
+  the fuzz targets' allocation bound for its size; the same for zlib-wrapped and gzip streams,
+  and for an auto-detecting window over a block whose streams alternate the two wrappers; the
+  existing codec specs, unchanged; `FuzzDecode`'s exception for zlib's allocation removed once
+  the fuzz targets are on main.
+- **s3-tests (PP-19):** none: an S3 client writes an object's data, not the blocks a gateway
+  stores for it.
+- **Exclusions and registry:** none: radosgw's page a stream is the same cost in kind, not a
+  defect.
+- **Depends on:** nothing. **PR:** one. **Brief:** about 20 lines.
+
 ## Order
 
 Everything starts after the index's deferred benchmark run and the shared tasks it names.
@@ -1781,7 +1833,7 @@ Everything starts after the index's deferred benchmark run and the shared tasks 
 | any time | WP-30 | nothing |
 | after S12 | WP-31 | S12 |
 | after WP-29 | WP-32 | WP-29 |
-| any time | WP-33, WP-35, WP-36, WP-37 | nothing |
+| any time | WP-33, WP-35, WP-36, WP-37, WP-38 | nothing |
 | after WP-33 | WP-34 | WP-33 |
 | cluster, one at a time | WP-24, WP-15, WP-14 | WP-19 and WP-21; WP-8 to WP-11 and WP-13; WP-6 to WP-13, WP-22, T-1, and BC-34 or the POST line deselected |
 
