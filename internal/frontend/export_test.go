@@ -1,6 +1,15 @@
 package frontend
 
-import "time"
+import (
+	"net/http"
+	"time"
+)
+
+// Deadlines is the per-operation deadlines New wraps its handler in, for the
+// specs that drive them without a server. No other caller may install them:
+// the server's read timeout is the same request_timeout_ms and the two are
+// set together (New).
+func Deadlines(h http.Handler, timeout time.Duration) http.Handler { return withDeadlines(h, timeout) }
 
 // SetDrainTimeout shortens s's drain for the specs that let a drain expire.
 func SetDrainTimeout(s *Server, d time.Duration) { s.drain = d }

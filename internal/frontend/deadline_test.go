@@ -315,6 +315,16 @@ var _ = Describe("Deadlines", func() {
 		req.Body = &logBody{log: l, left: 6}
 	})
 
+	It("clears the read deadline the server armed for the whole request before the handler runs", func() {
+		var entered []string
+		frontend.Deadlines(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			entered = l.Events()
+			fmt.Fprint(w, "ok")
+		}), timeout).ServeHTTP(l, req)
+		Expect(entered).To(HaveExactElements("full duplex", "read clear"),
+			"the handler's own reads are timed one at a time, so a request that takes more than one timeout is not cut")
+	})
+
 	It("arms each operation's deadline as it starts and clears it when it returns", func() {
 		frontend.Deadlines(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			buf := make([]byte, 4)
@@ -329,7 +339,7 @@ var _ = Describe("Deadlines", func() {
 			Expect(http.NewResponseController(w).Flush()).To(Succeed())
 		}), timeout).ServeHTTP(l, req)
 		Expect(l.Events()).To(Equal([]string{
-			"full duplex",
+			"full duplex", "read clear",
 			"read arm", "body read", "read clear",
 			"read arm", "body read", "read clear",
 			"body read",
@@ -344,7 +354,7 @@ var _ = Describe("Deadlines", func() {
 			fmt.Fprint(w, "ok")
 		}), timeout).ServeHTTP(l, req)
 		Expect(l.Events()).To(Equal([]string{
-			"full duplex",
+			"full duplex", "read clear",
 			"write arm", "write", "write clear",
 			"read arm", "write arm",
 		}))
@@ -356,7 +366,7 @@ var _ = Describe("Deadlines", func() {
 			fmt.Fprint(w, "ok")
 		}), timeout).ServeHTTP(l, req)
 		Expect(l.Events()).To(Equal([]string{
-			"full duplex",
+			"full duplex", "read clear",
 			"read arm", "body close", "read clear",
 			"write arm", "write", "write clear",
 			"write arm",
@@ -371,7 +381,7 @@ var _ = Describe("Deadlines", func() {
 			fmt.Fprint(w, "late")
 		}), timeout).ServeHTTP(l, req)
 		Expect(l.Events()).To(Equal([]string{
-			"full duplex",
+			"full duplex", "read clear",
 			"read arm", "body read", "read expire", "write expire",
 			"write",
 		}))
@@ -398,7 +408,7 @@ var _ = Describe("Deadlines", func() {
 		frontend.Deadlines(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			Expect(http.NewResponseController(w).EnableFullDuplex()).To(Succeed())
 		}), timeout).ServeHTTP(l, req)
-		Expect(l.Events()).To(HaveExactElements("full duplex", "full duplex", "read arm", "write arm"),
+		Expect(l.Events()).To(HaveExactElements("full duplex", "read clear", "full duplex", "read arm", "write arm"),
 			"Deadlines enables full duplex itself, then the handler's call reaches the writer through Unwrap")
 	})
 })

@@ -23,10 +23,9 @@ import (
 // builds, until the spec ends, and returns its address.
 func startFrontend(ctx context.Context, root http.Handler) string {
 	GinkgoHelper()
-	spec := frontend.Spec{
+	srv, err := frontend.New(frontend.Spec{
 		Endpoints: []string{"127.0.0.1:0"}, RequestTimeout: time.Second, MaxHeaderSize: frontend.DefaultMaxHeaderSize,
-	}
-	srv, err := frontend.New(spec, frontend.Deadlines(root, spec.RequestTimeout))
+	}, root)
 	Expect(err).NotTo(HaveOccurred())
 	Expect(srv.Listen()).To(Succeed())
 	serveCtx, cancel := context.WithCancel(ctx)

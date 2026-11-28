@@ -10,9 +10,11 @@ import (
 	"time"
 )
 
-// Deadlines wraps h so each read of the request body and each write or flush
-// of the response must finish within timeout, beast's per-operation
-// request_timeout_ms, while the http.Server itself keeps zero timeouts. As
+// withDeadlines wraps h so each read of the request body and each write or
+// flush of the response must finish within timeout, beast's per-operation
+// request_timeout_ms. Only New installs it, since the http.Server's read
+// timeout, which bounds the reads net/http makes without a handler, is the
+// same timeout and would otherwise cut a request a handler serves. As
 // with beast's timer
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_asio_frontend_timer.h#L45-L56 at v19.2.6
 // and v20.2.4), a deadline is armed when an operation starts and cleared when
@@ -25,7 +27,7 @@ import (
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_asio_frontend.cc#L362-L389 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_asio_frontend.cc#L372-L399 at v20.2.4).
 // The deadlines bound that read and net/http's final flush too.
-func Deadlines(h http.Handler, timeout time.Duration) http.Handler {
+func withDeadlines(h http.Handler, timeout time.Duration) http.Handler {
 	return deadlines{h: h, timeout: timeout}
 }
 
@@ -45,6 +47,16 @@ func (d deadlines) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c := &connDeadlines{rc: rc, timeout: d.timeout}
+	// New gives the http.Server this same timeout as its read timeout, armed
+	// for the whole request once its header has been read, which bounds the
+	// reads net/http makes with no handler to run them. Inside the handler
+	// each read is timed below, one operation at a time, so that whole-request
+	// deadline is cleared here: it would otherwise cut an upload that takes
+	// more than one timeout in all. net/http clears it as well when it starts
+	// the background read that waits for the client to go away
+	// (connReader.startBackgroundRead, net/http/server.go:731-743 at
+	// go1.27.3), which it does not start while a body is unread.
+	c.disarm(true, false, nil)
 	if r.Body != nil && r.Body != http.NoBody {
 		c.unread.Store(true)
 		r2 := new(http.Request)

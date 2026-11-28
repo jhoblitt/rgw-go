@@ -2,7 +2,11 @@ package frontend_test
 
 import (
 	"bufio"
+	"crypto/tls"
+	"fmt"
+	"io"
 	"net/http"
+	"os"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -17,9 +21,28 @@ func timed(ctx SpecContext, timeout time.Duration, h http.Handler) string {
 	GinkgoHelper()
 	s := start(frontend.Spec{
 		Endpoints: []string{"127.0.0.1:0"}, RequestTimeout: timeout, MaxHeaderSize: frontend.DefaultMaxHeaderSize,
-	}, frontend.Deadlines(h, timeout))
+	}, h)
 	serve(ctx, s)
 	return s.Addrs()[0].String()
+}
+
+// timedClient serves h under request_timeout_ms timeout on a plain or a TLS
+// loopback listener, and returns its base URL and a client for it.
+func timedClient(ctx SpecContext, secure bool, timeout time.Duration, h http.Handler) (string, *http.Client) {
+	GinkgoHelper()
+	spec := frontend.Spec{RequestTimeout: timeout, MaxHeaderSize: frontend.DefaultMaxHeaderSize}
+	scheme := "http://"
+	var tlsConfig *tls.Config
+	if secure {
+		cert, _, roots := writeCertificate(GinkgoT().TempDir(), true)
+		spec.SSLEndpoints, spec.SSLCertificate = []string{"127.0.0.1:0"}, cert
+		scheme, tlsConfig = "https://", &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+	} else {
+		spec.Endpoints = []string{"127.0.0.1:0"}
+	}
+	s := start(spec, h)
+	serve(ctx, s)
+	return scheme + s.Addrs()[0].String(), newClient(tlsConfig)
 }
 
 // refuseRequest answers 405 without reading the request body, as the S3
@@ -31,6 +54,38 @@ func refuseRequest(seen chan<- string) http.HandlerFunc {
 		default:
 		}
 		http.Error(w, "MethodNotAllowed", http.StatusMethodNotAllowed)
+	}
+}
+
+// trickle is a request body of pieces bytes, "0" onwards, one every every.
+type trickle struct {
+	pieces, sent int
+	every        time.Duration
+}
+
+func (t *trickle) Read(p []byte) (int, error) {
+	if t.sent >= t.pieces {
+		return 0, io.EOF
+	}
+	time.Sleep(t.every)
+	p[0] = byte('0' + t.sent)
+	t.sent++
+	return 1, nil
+}
+
+// readSlowly reads r a byte at a time, waiting every between reads.
+func readSlowly(r io.Reader, every time.Duration) string {
+	GinkgoHelper()
+	var got []byte
+	buf := make([]byte, 1)
+	for {
+		n, err := r.Read(buf)
+		got = append(got, buf[:n]...)
+		if err != nil {
+			Expect(err).To(MatchError(io.EOF))
+			return string(got)
+		}
+		time.Sleep(every)
 	}
 }
 
@@ -64,4 +119,116 @@ var _ = Describe("a request target of *", func() {
 		Entry("by a chunk that never finishes", "OPTIONS * HTTP/1.1\r\nHost: s3\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab"),
 		Entry("as HTTP/1.0", "OPTIONS * HTTP/1.0\r\nContent-Length: 5\r\n\r\n"),
 	)
+})
+
+var _ = Describe("the server's request timeout", func() {
+	// A request whose Expect is not 100-continue is answered by net/http
+	// itself, which then reads what a declared body still owes with no
+	// handler to time that read: the http.Server's read timeout bounds it.
+	It("ends the connection of a request it answers 417 whose declared body never arrives", func(ctx SpecContext) {
+		seen := make(chan string, 1)
+		c := dial(ctx, timed(ctx, opTimeout, refuseRequest(seen)))
+		send(c, "PUT /b/o HTTP/1.1\r\nHost: s3\r\nExpect: 200\r\nContent-Length: 5\r\n\r\n")
+		r := bufio.NewReader(c)
+		Expect(readResponse(r)).To(And(HaveHTTPStatus(http.StatusExpectationFailed), HaveHTTPBody(BeEmpty())))
+		closedWithin(c, r, time.Second)
+		Expect(seen).NotTo(Receive(), "no handler ran")
+	})
+
+	It("ends the connection of a request it answers 417 whose body arrives, as it did before", func(ctx SpecContext) {
+		c := dial(ctx, timed(ctx, opTimeout, refuseRequest(nil)))
+		send(c, "PUT /b/o HTTP/1.1\r\nHost: s3\r\nExpect: 200\r\nContent-Length: 5\r\n\r\nhello")
+		r := bufio.NewReader(c)
+		Expect(readResponse(r)).To(And(HaveHTTPStatus(http.StatusExpectationFailed), HaveHTTPBody(BeEmpty())))
+		closedWithin(c, r, time.Second)
+	})
+
+	// The read timeout is armed per request, when the request's header has
+	// been read, so a connection serves on.
+	It("serves a second request on a kept connection and bounds its reads from its own start", func(ctx SpecContext) {
+		c := dial(ctx, timed(ctx, opTimeout, refuseRequest(nil)))
+		r := bufio.NewReader(c)
+		send(c, "GET /b/o HTTP/1.1\r\nHost: s3\r\n\r\n")
+		Expect(readResponse(r)).To(And(
+			HaveHTTPStatus(http.StatusMethodNotAllowed), HaveHTTPBody("MethodNotAllowed\n")))
+		send(c, "PUT /b/o HTTP/1.1\r\nHost: s3\r\nExpect: 200\r\nContent-Length: 5\r\n\r\n")
+		Expect(readResponse(r)).To(And(HaveHTTPStatus(http.StatusExpectationFailed), HaveHTTPBody(BeEmpty())))
+		closedWithin(c, r, time.Second)
+	})
+
+	// A request a handler serves is timed read by read and write by write,
+	// with no bound on the request as a whole, as beast's timer is.
+	DescribeTable("serves a body that arrives in pieces, each inside the timeout and more than one timeout in all",
+		func(ctx SpecContext, secure bool) {
+			const pieces = 5
+			base, client := timedClient(ctx, secure, opTimeout, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer GinkgoRecover()
+				body, err := io.ReadAll(r.Body)
+				Expect(err).NotTo(HaveOccurred())
+				_, err = w.Write(body)
+				Expect(err).NotTo(HaveOccurred())
+			}))
+			req, err := http.NewRequestWithContext(ctx, http.MethodPut, base+"/b/o", &trickle{pieces: pieces, every: opTimeout / 2})
+			Expect(err).NotTo(HaveOccurred())
+			req.ContentLength = pieces
+			began := time.Now()
+			res, err := client.Do(req)
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(res.Body.Close)
+			Expect(res).To(And(HaveHTTPStatus(http.StatusOK), HaveHTTPBody("01234")))
+			Expect(time.Since(began)).To(BeNumerically(">", 2*opTimeout))
+		},
+		Entry("on a plain listener", false),
+		Entry("on a TLS listener", true),
+	)
+
+	DescribeTable("delivers a response whose pieces each beat the timeout, read as slowly",
+		func(ctx SpecContext, secure bool) {
+			const pieces = 5
+			base, client := timedClient(ctx, secure, opTimeout, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				defer GinkgoRecover()
+				rc := http.NewResponseController(w)
+				for i := range pieces {
+					fmt.Fprintf(w, "%d", i)
+					Expect(rc.Flush()).To(Succeed())
+					time.Sleep(opTimeout / 2)
+				}
+			}))
+			began := time.Now()
+			res, err := get(ctx, client, base+"/b/o")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(readSlowly(res.Body, opTimeout/2)).To(Equal("01234"))
+			Expect(time.Since(began)).To(BeNumerically(">", 2*opTimeout))
+		},
+		Entry("on a plain listener", false),
+		Entry("on a TLS listener", true),
+	)
+
+	DescribeTable("answers a request with no body whose handler outlasts the timeout",
+		func(ctx SpecContext, secure bool) {
+			base, client := timedClient(ctx, secure, opTimeout, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer GinkgoRecover()
+				select {
+				case <-time.After(3 * opTimeout):
+					fmt.Fprint(w, "live")
+				case <-r.Context().Done():
+					http.Error(w, "the request ended while its handler ran", http.StatusInternalServerError)
+				}
+			}))
+			Expect(get(ctx, client, base+"/b/o")).To(And(HaveHTTPStatus(http.StatusOK), HaveHTTPBody("live")))
+		},
+		Entry("on a plain listener", false),
+		Entry("on a TLS listener", true),
+	)
+
+	It("arms no deadline for request_timeout_ms=0, the read of a body it answered 417 included", func(ctx SpecContext) {
+		c := dial(ctx, timed(ctx, 0, refuseRequest(nil)))
+		send(c, "PUT /b/o HTTP/1.1\r\nHost: s3\r\nExpect: 200\r\nContent-Length: 5\r\n\r\n")
+		r := bufio.NewReader(c)
+		Expect(readResponse(r)).To(And(HaveHTTPStatus(http.StatusExpectationFailed), HaveHTTPBody(BeEmpty())))
+		Expect(c.SetReadDeadline(time.Now().Add(5 * opTimeout))).To(Succeed())
+		n, err := r.Read(make([]byte, 1))
+		Expect(n).To(BeZero())
+		Expect(err).To(MatchError(os.ErrDeadlineExceeded), "the connection was ended without a timeout")
+	})
 })

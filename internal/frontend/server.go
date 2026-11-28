@@ -35,7 +35,11 @@ type Server struct {
 	drain     time.Duration
 }
 
-// New builds the server for spec around h. It loads the certificate when
+// New builds the server for spec around h, which it wraps in spec's
+// per-operation deadlines itself: those and the http.Server's read timeout
+// are the one request_timeout_ms applied to the reads a handler makes and to
+// the reads net/http makes without one, so nothing may install one without
+// the other. It loads the certificate when
 // spec has TLS listeners and fails on an unusable one, as ssl_init does.
 // Without a TLS listener the ssl_* keys do nothing, as they do in radosgw,
 // which never refuses them there: rgw_frontend_defaults gives every beast
@@ -44,7 +48,7 @@ type Server struct {
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_appmain.cc#L470-L472 at v20.2.4).
 // It logs once each key it does not apply.
 func New(spec Spec, h http.Handler) (*Server, error) {
-	s := &Server{spec: spec, handler: h, drain: DrainTimeout}
+	s := &Server{spec: spec, handler: withDeadlines(h, spec.RequestTimeout), drain: DrainTimeout}
 	if hasTLSListener(spec) {
 		cfg, err := TLSConfig(spec)
 		if err != nil {
@@ -228,7 +232,19 @@ func (s *Server) Serve(ctx context.Context) error {
 	srv := &http.Server{
 		Handler:           s.handler,
 		ReadHeaderTimeout: s.spec.RequestTimeout,
-		IdleTimeout:       s.spec.RequestTimeout,
+		// ReadTimeout times the reads net/http makes of a request no handler
+		// serves, the drain of a declared body it has answered 417 among
+		// them (sendExpectationFailed through finishRequest and body.Close,
+		// net/http/server.go:2280-2296 and :1737, net/http/transfer.go:1019-1039
+		// at go1.27.3): one deadline for all of them, armed when the request's
+		// header has been read (net/http/server.go:1037-1041 and :1103), where
+		// beast times each read of its own. net/http has no hook around the
+		// answers it makes itself, so nothing below can time those reads;
+		// withDeadlines clears this deadline as the handler starts and times
+		// each read the handler makes instead, since an upload or a download
+		// may take many timeouts in all.
+		ReadTimeout: s.spec.RequestTimeout,
+		IdleTimeout: s.spec.RequestTimeout,
 		// OPTIONS * goes to the handler, so it is routed, timed and answered
 		// as any other request. net/http would answer it itself, 200 with no
 		// request id, after reading up to 4 KiB of a declared body

@@ -232,9 +232,9 @@ var _ = Describe("Server", func() {
 
 	It("hands its handler the query as sent, as radosgw keeps a ';' inside a value", func(ctx SpecContext) {
 		queries := make(chan string, 1)
-		s := start(frontend.Spec{Endpoints: []string{"127.0.0.1:0"}}, frontend.Deadlines(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		s := start(frontend.Spec{Endpoints: []string{"127.0.0.1:0"}, RequestTimeout: time.Hour}, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 			queries <- r.URL.RawQuery
-		}), time.Hour))
+		}))
 		serve(ctx, s)
 		send(dial(ctx, s.Addrs()[0].String()), "GET /b?prefix=a;b&max-keys=1 HTTP/1.1\r\nHost: s3\r\n\r\n")
 		Eventually(queries).WithTimeout(time.Second).WithPolling(poll).Should(Receive(Equal("prefix=a;b&max-keys=1")))
