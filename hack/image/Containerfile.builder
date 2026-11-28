@@ -8,7 +8,7 @@
 # hack/rooket/<release>/values/, which .goreleaser.yaml repeats under make
 # release-pins-check, so a build that omits it must fail.
 ARG CEPH_IMAGE
-FROM docker.io/library/golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea AS go
+FROM docker.io/library/golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS go
 FROM ${CEPH_IMAGE}
 # The Ceph image deletes its ceph repo file after installing (container/Containerfile
 # in ceph.git, "CLEAN UP!"), so librados-devel comes from the release's repo.
