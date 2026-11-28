@@ -229,7 +229,22 @@ func (s *Server) Serve(ctx context.Context) error {
 		Handler:           s.handler,
 		ReadHeaderTimeout: s.spec.RequestTimeout,
 		IdleTimeout:       s.spec.RequestTimeout,
-		MaxHeaderBytes:    s.spec.MaxHeaderSize,
+		// OPTIONS * goes to the handler, so it is routed, timed and answered
+		// as any other request. net/http would answer it itself, 200 with no
+		// request id, after reading up to 4 KiB of a declared body
+		// (globalOptionsHandler, net/http/server.go:3432-3434 and :4187-4198),
+		// where radosgw answers 405 MethodNotAllowed: a target with no leading
+		// slash names no bucket
+		// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L4938-L4939 at v19.2.7,
+		// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L5468-L5469 at v20.2.4),
+		// the service handler has no OPTIONS op
+		// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.h#L549 at v19.2.7,
+		// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.h#L561 at v20.2.4),
+		// and an op that is null is refused
+		// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_process.cc#L325-L329 at v19.2.7,
+		// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_process.cc#L327-L331 at v20.2.4).
+		DisableGeneralOptionsHandler: true,
+		MaxHeaderBytes:               s.spec.MaxHeaderSize,
 		// beast bounds a request header by its size alone.
 		MaxHeaderValueCount: math.MaxInt,
 		Protocols:           &protocols,
