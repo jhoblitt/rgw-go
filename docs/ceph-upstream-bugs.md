@@ -35254,7 +35254,13 @@ Every new entry adds its row to this table, in document order.
   operator on an absent key grants nothing; a Deny statement's conditions
   hold where Amazon S3's evaluation or radosgw's does, so a Deny so guarded
   refuses the request (`docs/differences.md`, "A Deny's condition holds
-  where Amazon S3's evaluation or radosgw's holds").
+  where Amazon S3's evaluation or radosgw's holds"). A CompleteMultipartUpload
+  is judged without `s3:x-amz-acl`, as radosgw judges it, so under a Deny of
+  `s3:PutObject` where that key is `StringNotEquals`
+  `bucket-owner-full-control` rgw-go refuses every completion, whatever
+  canned ACL its upload was begun with, where radosgw completes it
+  (`docs/differences.md`, "CopyObject and CreateMultipartUpload evaluate
+  s3:PutObject with the keys of the ACL and the tags they set").
 - **Upstream:** pending: sent to rgw-bug-reproduction.
 - **Found:** phase 2 task L7's adversarial review, 2026-11-14, judging
   the object-lock condition keys a request can leave out; derived from the

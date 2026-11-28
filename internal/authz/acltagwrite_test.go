@@ -48,25 +48,10 @@ var _ = Describe("an object write's ACL and tags behind the S3 handler", func() 
 			BeforeEach(func() {
 				f = newFixture(rel.release)
 				queryMeta = nil
-				// A write checks its bucket owner's quota, which reads the owner.
-				for _, id := range []string{"alice", "bob"} {
-					f.store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: id}, DisplayName: id, OpMask: op.OpTypeAll})
-				}
-				f.store.AddAccount(meta.AccountInfo{ID: ownAcct, Name: "own"})
-				f.store.AddAccount(meta.AccountInfo{ID: otherAcct, Name: "other"})
+				h = writeHandler(f, func() *op.AuthResult { return &op.AuthResult{Identity: who, QueryMeta: queryMeta} })
 				owner := userOwner("", "alice")
 				f.bucket("pubw", owner, aclAttr(withGrant(publicRead(owner), groupGrant(acl.GroupAllUsers, acl.PermWrite))))
 				f.object("pubw", "src", aclAttr(publicRead(owner)), nil)
-				env := &op.Env{
-					Zone: f.store, Users: f.store, Accounts: f.store, Buckets: f.store, Objects: f.store, Multipart: f.store,
-					Stats: f.store, Usage: f.store, Metadata: f.store, Metrics: op.NopMetrics{},
-					Authz: f.eval,
-					Now:   func() time.Time { return time.Unix(0x68d7a1b2, 0) }, HostID: "4155-z-zg",
-				}
-				as := s3.AuthenticatorFunc(func(context.Context, *http.Request, op.PayloadForms) (*op.AuthResult, error) {
-					return &op.AuthResult{Identity: who, QueryMeta: queryMeta}, nil
-				})
-				h = s3.NewHandler(env, as, s3.Config{TransIDSuffix: "-4155-z", ServerHeader: "Ceph Object Gateway"})
 			})
 
 			// each runs body for every write, naming it.
@@ -409,10 +394,6 @@ var _ = Describe("an object write's ACL and tags behind the S3 handler", func() 
 						}
 					})
 				}
-				condition := func(effect, operator, key, value string) string {
-					return `{"Effect": "` + effect + `", "Principal": "*", "Action": "s3:PutObject",` +
-						` "Resource": "arn:aws:s3:::*", "Condition": {"` + operator + `": {` + strconv.Quote(key) + `: ` + strconv.Quote(value) + `}}}`
-				}
 
 				DescribeTable("refuses each write a bucket policy's Deny refuses",
 					func(ctx SpecContext, deny string, cases []writeCase) {
@@ -548,21 +529,13 @@ var _ = Describe("an object write's ACL and tags behind the S3 handler", func() 
 					})
 				})
 
-				// sendBody sends one request through h and returns its status and body.
+				// sendBody sends one request through h, stating an empty body's
+				// length, and returns its status and body.
 				sendBody := func(ctx context.Context, method, target, body string, hdr ...string) (int, string) {
-					var req *http.Request
 					if body == "" {
-						req = httptest.NewRequestWithContext(ctx, method, target, nil)
-						req.Header.Set("Content-Length", "0")
-					} else {
-						req = httptest.NewRequestWithContext(ctx, method, target, strings.NewReader(body))
+						hdr = append([]string{"Content-Length", "0"}, hdr...)
 					}
-					for i := 0; i+1 < len(hdr); i += 2 {
-						req.Header.Add(hdr[i], hdr[i+1])
-					}
-					rec := httptest.NewRecorder()
-					h.ServeHTTP(rec, req)
-					GinkgoWriter.Printf("%s %s %v: %d %s\n", method, target, hdr, rec.Code, rec.Body.String())
+					rec := serveRec(ctx, h, method, target, body, hdr...)
 					return rec.Code, rec.Body.String()
 				}
 				// startUpload begins an upload of bucket's k with hdr, and returns its id.
@@ -794,9 +767,15 @@ var aclTagWrites = []struct {
 	}},
 }
 
-// serve sends one request through h and returns its status. hdr is header
-// name, value pairs added in order, so a name given twice is sent twice.
+// serve sends one request through h and returns its status.
 func serve(ctx context.Context, h *s3.Handler, method, target, body string, hdr ...string) int {
+	return serveRec(ctx, h, method, target, body, hdr...).Code
+}
+
+// serveRec sends one request through h and returns its recorder. hdr is
+// header name, value pairs added in order, so a name given twice is sent
+// twice.
+func serveRec(ctx context.Context, h *s3.Handler, method, target, body string, hdr ...string) *httptest.ResponseRecorder {
 	var req *http.Request
 	if body == "" {
 		req = httptest.NewRequestWithContext(ctx, method, target, nil)
@@ -809,5 +788,33 @@ func serve(ctx context.Context, h *s3.Handler, method, target, body string, hdr 
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	GinkgoWriter.Printf("%s %s %v: %d %s\n", method, target, hdr, rec.Code, rec.Body.String())
-	return rec.Code
+	return rec
+}
+
+// writeHandler is an S3 handler over f's store and evaluator whose requests
+// authenticate as auth answers, with alice, bob and the two accounts in the
+// store: a write checks its bucket owner's quota, which reads the owner.
+func writeHandler(f *fixture, auth func() *op.AuthResult) *s3.Handler {
+	for _, id := range []string{"alice", "bob"} {
+		f.store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: id}, DisplayName: id, OpMask: op.OpTypeAll})
+	}
+	f.store.AddAccount(meta.AccountInfo{ID: ownAcct, Name: "own"})
+	f.store.AddAccount(meta.AccountInfo{ID: otherAcct, Name: "other"})
+	env := &op.Env{
+		Zone: f.store, Users: f.store, Accounts: f.store, Buckets: f.store, Objects: f.store, Multipart: f.store,
+		Stats: f.store, Usage: f.store, Metadata: f.store, Metrics: op.NopMetrics{},
+		Authz: f.eval,
+		Now:   func() time.Time { return time.Unix(0x68d7a1b2, 0) }, HostID: "4155-z-zg",
+	}
+	as := s3.AuthenticatorFunc(func(context.Context, *http.Request, op.PayloadForms) (*op.AuthResult, error) {
+		return auth(), nil
+	})
+	return s3.NewHandler(env, as, s3.Config{TransIDSuffix: "-4155-z", ServerHeader: "Ceph Object Gateway"})
+}
+
+// condition is a bucket policy statement of effect on s3:PutObject in every
+// bucket, for everyone, under operator on key's value.
+func condition(effect, operator, key, value string) string {
+	return `{"Effect": "` + effect + `", "Principal": "*", "Action": "s3:PutObject",` +
+		` "Resource": "arn:aws:s3:::*", "Condition": {"` + operator + `": {` + strconv.Quote(key) + `: ` + strconv.Quote(value) + `}}}`
 }

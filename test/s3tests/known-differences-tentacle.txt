@@ -221,3 +221,6 @@
 ^s3tests\.functional\.test_s3::test_bucket_policy_deny_unsigned_payload$
 ^s3tests\.functional\.test_s3::test_bucket_policy_deny_storage_class$
 ^s3tests\.functional\.test_s3::test_bucket_policy_deny_version_id$
+
+# rgw-go judges a CompleteMultipartUpload's s3:PutObject check without s3:x-amz-acl, neither its upload's nor one it sends, so a bucket policy Deny of s3:PutObject unless s3:x-amz-acl is bucket-owner-full-control refuses every completion and leaves the upload in progress, while a Deny of public-read refuses none; radosgw holds the negated operator false on the absent key and completes every upload (differences: "CopyObject and CreateMultipartUpload evaluate s3:PutObject with the keys of the ACL and the tags they set")
+^s3tests\.functional\.test_s3::test_bucket_policy_deny_complete_multipart_not_bucket_owner_full_control$
