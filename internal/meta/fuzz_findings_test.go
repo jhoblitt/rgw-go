@@ -1,0 +1,92 @@
+package meta_test
+
+import (
+	"encoding/hex"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	"github.com/jhoblitt/rgw-go/internal/denc"
+	"github.com/jhoblitt/rgw-go/internal/denc/fuzztest"
+	"github.com/jhoblitt/rgw-go/internal/meta"
+)
+
+// The findings of the 2026-11-21 fuzz sweep in this package. Each spec
+// states what its fix must make true (fuzztest.Unfixed).
+var _ = Describe("fuzz findings", func() {
+	// bucket_log_layout's decode reads a payload for InIndex alone at both
+	// floors
+	// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_bucket_layout.cc#L243-L253 at v19.2.7,
+	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_bucket_layout.cc#L259-L271 at v20.2.4),
+	// so radosgw reads a log layout of any other type from its type alone,
+	// which is also all its encode, and LogLayout.Encode, write of one.
+	Describe("a log layout of main's FIFO type without a payload", func() {
+		var typeOnly []byte
+
+		BeforeEach(func() {
+			typeOnly = []byte{1, 1, 1, 0, 0, 0, byte(meta.LogFIFO)}
+		})
+
+		It("is what LogLayout.Encode writes for a FIFO log", func() {
+			e := denc.NewEncoder()
+			meta.LogLayout{Type: meta.LogFIFO}.Encode(e, denc.Tentacle)
+			Expect(e.Bytes()).To(Equal(typeOnly))
+		})
+
+		It("decodes, as radosgw decodes it", func() {
+			fuzztest.Unfixed("DecodeLogLayout reads a FIFO payload radosgw's encoding of the type does not carry")
+			d := denc.NewDecoder(typeOnly)
+			l := meta.DecodeLogLayout(d)
+			Expect(d.Err()).NotTo(HaveOccurred())
+			Expect(l.Type).To(Equal(meta.LogFIFO))
+			Expect(d.Remaining()).To(BeZero())
+		})
+
+		It("decodes inside the bucket instance LogLayout.Encode wrote it into", func() {
+			fuzztest.Unfixed("a bucket instance holding a FIFO log does not decode once it is written back")
+			info := meta.NewBucketInfo()
+			info.Layout.Logs = []meta.LogLayoutGen{{Gen: 1, Layout: meta.LogLayout{Type: meta.LogFIFO}}}
+			e := denc.NewEncoder()
+			info.Encode(e, denc.Tentacle)
+			d := denc.NewDecoder(e.Bytes())
+			back := meta.DecodeBucketInfo(d)
+			Expect(d.Err()).NotTo(HaveOccurred())
+			Expect(back.Layout.Logs).To(HaveLen(1))
+			Expect(back.Layout.Logs[0].Layout.Type).To(Equal(meta.LogFIFO))
+		})
+	})
+
+	// real_clock counts nanoseconds in a uint64
+	// (https://github.com/ceph/ceph/blob/v19.2.7/src/common/ceph_time.h#L66-L74 at v19.2.7,
+	// https://github.com/ceph/ceph/blob/v20.2.4/src/common/ceph_time.h#L63-L71 at v20.2.4),
+	// so from_time_t wraps a time_t of 2^64/1e9 seconds, in the year 2554, or
+	// more. RGWBucketEntryPoint::decode reads a creation time stored as whole
+	// seconds through it below version 10
+	// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.h#L1151 at v19.2.7,
+	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.h#L1194 at v20.2.4),
+	// as RGWBucketInfo::decode does below version 17 and RGWBucketEnt's
+	// below 6.
+	Describe("a creation time stored as whole seconds past the range of ceph's clock", func() {
+		// An RGWBucketEntryPoint at version 8 for bucket "b" owned by "u",
+		// linked, created 18446744074 seconds after the epoch, the first
+		// second whose nanoseconds do not fit 64 bits.
+		const stored = "0808260000000a0a120000000100000062000000000000000000000000000100000075010afa824b04000000"
+		// ceph-dencoder v19.2.7's re-encoding of it: the wrapped time, 0
+		// seconds and 290448384 nanoseconds.
+		const cephWrites = "0a08410000000a0a12000000010000006200000000000000000000000000010000007501000000000000000002010d000000000000000100000075000000000000000000e44f11"
+
+		It("is written back as radosgw writes it", func() {
+			fuzztest.Unfixed("fromUnixSeconds keeps the seconds real_clock::from_time_t wraps")
+			in, err := hex.DecodeString(stored)
+			Expect(err).NotTo(HaveOccurred())
+			want, err := hex.DecodeString(cephWrites)
+			Expect(err).NotTo(HaveOccurred())
+			d := denc.NewDecoder(in)
+			ep := meta.DecodeBucketEntryPoint(d)
+			Expect(d.Err()).NotTo(HaveOccurred())
+			e := denc.NewEncoder()
+			ep.Encode(e, denc.Squid)
+			Expect(e.Bytes()).To(Equal(want))
+		})
+	})
+})
