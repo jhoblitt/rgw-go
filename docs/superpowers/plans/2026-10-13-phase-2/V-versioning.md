@@ -4051,6 +4051,222 @@ only while another version keeps the key's OLH. By reading at both tags, not run
   changes that function's body too, the two merge one after the other, and otherwise the
   hot-file rule fixes no order. **PR:** one. **Brief:** about 50 lines.
 
+### Task V35: a relist places a version by the OLH generation it was unlinked from
+
+Found by V25's adversarial re-review, in R1's Scope, while it proved R1; ruled outside V25, since
+the end state is reachable with none of V25's code, and numbered here before V25 merged (PP-12).
+The review's probe RRT2 (`.superpowers/sdd/reviews/V25-adv-rereview-probes/probes.go.txt`) ran at
+V25's head on both releases; it was not run on main, whose relist meets it the same way by the
+reading each step below cites. Mechanism only:
+
+- A delete that guards its removal on the version's write tag (`DeleteParams.Expect`: lifecycle's
+  expirations, `internal/driver/lc_actions.go:294` and `:424`, and a client's
+  delete of a version on an object-lock bucket, `internal/op/objectlock.go:68-78`,
+  `:154-165`), whose own replay that tag refuses,
+  leaves the version stored with no list entry, records it `refused` under the OLH tag that replay
+  read the log under, before its head op and its trim (`internal/driver/olh_head.go:591-634`,
+  `internal/driver/olh.go:1153-1154`), and lists it again (`refusedRemoval`,
+  `internal/driver/delete_versioned.go:190-209`).
+- That relist leaves the version unlisted wherever it ends at a bound rather than at a link: 100
+  tries lost to other writers, `relistCap` 32 s from the first lost try, or the `relistBackstop`
+  512 s on the relist up to its link (`relistBackoff`,
+  `internal/driver/delete_versioned.go:705-718`; `runRelist`, `:235-256`; the constants at
+  `:616-646`). The record then stands alone, with no
+  give-way and no removal pending anywhere. With the version its key's last listed one, that
+  replay has also cleared the key's OLH, its head and its index entry (`clearOLHHead`,
+  `internal/driver/olh_head.go:815`), a clear it skips only for null data it keeps (`:733-744`).
+- A write of the key makes the OLH again under a fresh tag, its epochs starting again at 2
+  ([cls_rgw.cc:1503-1517](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1503-L1517),
+  [cls_rgw.cc:1630-1644](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1630-L1644)),
+  and is acknowledged.
+- A second delete of the same version, any that reaches the path above, unlinks it again and its
+  replay refuses it again. Its relist is given the OLH tag that unlink read, which is the new
+  OLH's (`unlinkVersion`, `internal/driver/olh.go:568`; the relist's call,
+  `internal/driver/delete_versioned.go:408-424`), so `remade` answers false (`:787`, `:1283-1295`),
+  and `newestListed` with `listsBefore` compare the version's epoch, the cleared generation's, with
+  the new OLH's as if the two were one sequence (`:791-799`, `:1339-1341`;
+  `internal/cls/rgw/indexkey.go:51-53`, where the list key holds the epoch decreasing), so an epoch
+  above the new OLH's lists first. `below` is then false, and the round links the version current at
+  a fresh epoch (`relinkOrMove`, `:837`) over the acknowledged write.
+
+What is left, as RRT2 printed it on both releases: with v1 and v2 written, v1 deleted, a guarded
+delete of v2 refused and its relist ended at a 1 ns backstop, v2 unlisted at epoch 3 and the OLH
+cleared with the record `{refused}` under the unlink's tag, and a PutObject of v9 acknowledged at
+epoch 2, the second guarded delete's own relist lists v2 **current at epoch 4** over v9 — `listed
+[v2 v9]`, `currents [v2]`, the OLH entry naming v2, GET serving v2 — with v9 stored and no longer
+current, before any reader runs. Its control, without the second delete, ends with v9 current: the
+reader takes the tag the record carries, the cleared OLH's (`settleUnlisted`,
+`internal/driver/unlisted.go:524-529`), and `remade` then answers true.
+
+The root is that nothing on a version records the OLH generation it was linked in — not its
+instance entry, not its epoch, and not its head, since only an OLH head's own write re-sets
+`olh.idtag` (`isOLHHead`, `internal/driver/headwrite.go:323-328`), as radosgw's `_do_write_meta`
+does under `state->is_olh`
+([rgw_rados.cc:3223-3225](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L3223-L3225),
+[rgw_rados.cc:3320-3322](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3320-L3322)).
+So `remade` can compare only a tag some other read handed it, and the epoch comparison it falls
+back on means nothing across a clear. `remade` and the unlink's tag came with V8c, the record's
+`olh_tag` that the reader compares with V23, whose placement rule this is; the record's tag being
+replaced by a later replay is R1, V25's by its ruling 2, and this task is the blind spot under it.
+
+radosgw has no such blind spot, because it lists no unlisted version again: nothing but a writer
+calls `set_olh`, and its listing repair never writes a version's list entry
+(`docs/ceph-upstream-bugs.md`, "radosgw's listing never repairs a version's list entry"). What it
+does instead is retry the
+logged removal at every replay: `apply_olh_log` removes every instance its log names before its
+head op and its clear or trim, and a removal that fails with anything but ENOENT returns before
+them, leaving the entry in the log for the next replay
+([rgw_rados.cc:8529-8563](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8529-L8563),
+[rgw_rados.cc:9275-9309](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9275-L9309)),
+so no version of radosgw's waits on a relist. The class's own cross-generation epoch test is the
+same one — a link below the entry's epoch writes the version's entry non-current and touches no
+OLH entry, with no tag compare
+([cls_rgw.cc:1749-1760](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1749-L1760),
+[cls_rgw.cc:1890-1901](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1890-L1901))
+— and radosgw reaches it only by linking at an epoch read earlier, which is its lifecycle
+transition's link (V34) and multisite sync's, a zone rgw-go does not serve. So no registry entry
+of radosgw's is warranted here, and the defect being rgw-go's own rather than Ceph's, nothing goes
+to the rgw-bug-reproduction session (PP-4).
+
+- **Layer:** driver. **Files:** the relist's placement in
+  `internal/driver/delete_versioned.go` (`relistVersion`, `relistBelow`, `relinkBelow`, `remade`,
+  `newestListed`, `listsBefore`, `heldNewer` and `unlistedNewer`, and `relistNull`'s nil tag); its
+  callers, the refused delete (`removeVersionOnce`, `refusedRemoval`) and the reader
+  (`settleUnlisted` and the record in `internal/driver/unlisted.go`); their specs;
+  `docs/differences.md`, "A refused versioned removal re-links the version, unless a newer null
+  write owns the null key" and "Lifecycle and a bucket delete list again a version a replay left
+  unlisted"; the `docs/rados-format-opportunities.md` entry below. **Cluster:** no.
+- **Security boundary:** the versioned delete's and lifecycle's path; adversarial review applies
+  (PP-14). The outcome is an acknowledged write no longer served, and a version a delete answered
+  for served in its place.
+- **Decision:** a relist places a version it finds not listed by the OLH generation that version
+  was last linked in, and it accepts as that generation only a tag written while the version was
+  still linked in it: the version's record, whose OLH tag the unlink that unlisted it wrote (V23)
+  and which no later writer replaces (V25's ruling 2). The tag a relist's caller read at its own
+  unlink counts only where that unlink took the version's list entry; for a version already
+  unlisted it does not. A relist with no such tag links the version below every version the key's
+  OLH entry holds, the placement `remade` already chooses, and never current at a fresh epoch.
+
+  Reason: a cleared OLH entry is made again under a fresh tag with its epochs starting at 2, so
+  epochs cannot be compared across generations, and only the tag of the OLH a version belongs to
+  says it is older than all of the new one's. Nothing on the version carries that tag, so it has
+  to come from a writer that saw the version linked, and a tag read after the version was unlisted
+  is not it: the clear and a later write can both land before that read. The outcome to forbid is
+  an older version linked current at a fresh epoch over a newer acknowledged write; the cost
+  accepted is that a version whose generation nothing witnesses is listed non-current instead of
+  current again, which is what the relist's own bounds already leave ("A refused versioned removal
+  re-links the version…").
+  Rejected:
+  - carrying the OLH generation in the record as a field of its own. The record's OLH tag already
+    is that generation once V25's rule keeps it, and a second field would be written by the same
+    writers at the same moment, so it adds a format to keep consistent and says nothing more;
+  - comparing the OLH entry's own tag at the link, the tag the round reads itself. That is the tag
+    the blind spot already trusts — the second unlink read exactly it — so the comparison would
+    answer "not made again" for every version of a cleared generation;
+  - ending the relist where it cannot tell, leaving the version unlisted with its record for the
+    next reader. The next reader reads the same record and can tell no more, so the version would
+    stay unlisted until a write of the key, and a version stored and unlisted is one no listing
+    shows, lifecycle does not expire and a bucket delete refuses (V24). Below every version the
+    OLH holds keeps it readable and listed and is reachable in one link.
+- **Behaviour:**
+  1. A round of `relistVersion` that finds the version not listed places it by the generation the
+     version was unlinked in: below every version the key's OLH entry holds, at epoch 1
+     (`relinkBelow`), when that entry carries another tag; below the newest listed version when
+     that one is newer; current at a fresh epoch only when neither holds. No round links a version
+     current at a fresh epoch while the OLH entry it reads is one the version was not linked
+     under.
+  2. The generation comes from the version's record, which the round reads anyway for a newer held
+     version (`recordedInstances`, `internal/driver/delete_versioned.go:1464-1491`), and from the
+     caller's unlink tag only where that unlink took the version's list entry, which the delete can
+     read from the instance entry it already has before its unlink (`listed`,
+     `internal/driver/stat.go:170-178`; `removeVersionOnce`, `:374-424`). The reader's relist
+     passes the record's tag as it does today.
+  3. With no OLH entry at all the round links the version as today, current, and makes the key's
+     OLH again; a later write then goes current above it.
+  4. A round with no generation at all — no record naming one and no unlink of its own that
+     unlisted the version — links below every version the OLH entry holds, after the reset
+     (`resetCurrent`), under the same compare of that entry (`relinkOLHEntry`), so a writer landing
+     since refuses the round and the next reads again.
+  5. Trace, before implementing: whether a version stored and unlisted can be left with no record
+     at all, given that the replay's record precedes its head op and its trim and a failed record
+     ends the pass (`internal/driver/olh_head.go:630-634`), that the prune keeps a record while its
+     version is stored and unlisted (`internal/driver/unlisted.go:404-410`), and that a record that
+     does not parse is removed (`:501-505`). The task pins the answer and what a later refusal's
+     fresh record then names.
+  6. Trace: `heldNewer` and `unlistedNewer` order a held version by `listsBefore` alone
+     (`internal/driver/delete_versioned.go:1412-1426`, `:1445`), epochs across generations
+     included. The task shows what a round does with a held version of a cleared generation and
+     pins that none is listed ahead of a newer acknowledged write.
+  7. Trace: the null version, whose relist passes no tag at all (`relistNull`). The clear is
+     skipped while the head holds null data a refusal or a lock kept (`finishOLHLog`,
+     `internal/driver/olh_head.go:733-744`), and the clear removes the head the null data lives in
+     (`clearOLHHead`, `:815-836`), so the task pins whether a null version can meet an OLH made
+     again at all, and keeps or changes the nil accordingly.
+  8. The RADOS state stays radosgw's: each link is the class's `link_olh` at an epoch the relist
+     already sends, the link below writes the version's entry non-current and no OLH entry
+     ([cls_rgw.cc:1749-1760](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1749-L1760),
+     [cls_rgw.cc:1890-1901](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1890-L1901)),
+     and the reads the rounds add write nothing. Exactly one entry of the name stays flagged
+     current, as `relistBelow`'s reset already holds (`:1185`).
+- **Seams:** the relist's placement, called with the generation tag rather than the caller's unlink
+  tag: the version, its record's OLH tag where one names it, and the OLH entry as the round read
+  it. Where V34 has factored that placement out for its own link, this task changes what it
+  compares and both use the one seam.
+- **Specs:** on both releases, against the emulator:
+  - RRT2's schedule: v1 and v2 put; v1 deleted; a guarded delete of v2 refused, its relist ending
+    at a 1 ns backstop, so v2 is unlisted at epoch 3, recorded `refused` under the unlink's tag and
+    the OLH cleared; a PutObject of v9, acknowledged, which makes the OLH again at epoch 2; then a
+    second guarded delete of v2, refused by its own replay. It answers 409; v9 stays current and
+    named by the OLH; GET serves v9; v2 is listed below v9 at epoch 1, non-current and readable by
+    its id; exactly one entry of the name is flagged current. The reader at the settle age then
+    finds v2 listed, links nothing and removes its record (`storedUnlisted`,
+    `internal/driver/unlisted.go:647-653`);
+  - RRT2's control, without the second delete: the reader at the settle age lists v2 below v9 with
+    v9 current, as today;
+  - the same with a later replay having rewritten the record's tag and the reader reaching it
+    (R1's route): the record keeps the unlink's tag, so the reader lists v2 below v9;
+  - Behaviour 4's state, as Behaviour 5's trace settles it: a relist with no generation lists the
+    version below every version the OLH holds and never current over the newer write;
+  - the OLH not cleared, another version of the key still listed: the second refused delete's
+    relist links as today, current at a fresh epoch where no listed version is newer;
+  - the first refused delete alone, the OLH cleared and no write since: its relist links the
+    version current and makes the OLH again, as today, and a later write goes current above it;
+  - the same schedule with the unlisted version's epoch at or below the new OLH's, where today's
+    epoch comparison happens to place it right: the rule ends it the same way, the newer write
+    current and the version below it;
+  - lifecycle's expiration as the second delete, through a pass, ending as the schedule does;
+  - Behaviour 6's and 7's traces, as the task settles them;
+  - V21's adversarial harness with V22's to V25's additions, and a family for this schedule, 2000
+    schedules a family: no older version current over a newer acknowledged write, no listed version
+    without data and no new lost delete.
+- **s3-tests (PP-19):** none. An S3 client can reach every piece — a guarded delete is a delete of
+  a version on an object-lock bucket or lifecycle's own expiration, and an attr write of that
+  version moves the write tag its replay holds the removal to — but not the timing between them:
+  the window needs that delete's relist to end at a bound rather than at a link, which takes 32 s
+  to 512 s of other writers refusing its link or a RADOS failure, and then a write of the key and a
+  second such delete before any reader settles the record. The specs reach it by setting the
+  backstop to 1 ns, which no client can do. The pin and its deselect lines need no change.
+- **Exclusions and registry:** `docs/differences.md`, in "A refused versioned removal re-links the
+  version, unless a newer null write owns the null key" and "Lifecycle and a bucket delete list
+  again a version a replay left unlisted", says which tag decides an OLH made again and what a
+  relist does with a version whose generation nothing witnesses, and that no relist lists a version
+  current over a newer acknowledged write; the first entry's "made again" sentence, which today
+  reads as the tag the unlink sent, is corrected there. A
+  `docs/rados-format-opportunities.md` entry: a version's instance entry and head carry no record
+  of the OLH generation it was linked in, so epochs cannot be compared across a clear and a relist
+  must take the generation from a record of its own or place the version conservatively; radosgw
+  writes no such field, so a version it wrote would carry none. No `docs/ceph-upstream-bugs.md`
+  entry: radosgw lists no unlisted version again, as above.
+- **Depends on:** V25, which merges first: its ruling 2 keeps a record's OLH tag once written,
+  which is what makes that tag the generation the version was unlinked in, and the decision rests
+  on it. V8c, V23 and V24 are merged, and supply what the task builds on: V8c `remade` and the
+  unlink's tag, V23 the record's `olh_tag` and the rule that no relist lists its version current
+  over a newer version another refusal holds out of the listing, V24 the reader that relists a
+  settled record. It shares `internal/driver/delete_versioned.go` with V26 to V28, which change
+  other functions, and `internal/driver/unlisted.go` with V24's merged code alone, so the hot-file
+  rule fixes no order there; it must merge one after the other with V34, which changes the same
+  placement for its link. **PR:** one. **Brief:** about 45 lines.
+
 ## Order
 
 At most three implementers at once. A wave starts when the tasks it depends on have merged;
@@ -4072,10 +4288,12 @@ recordings land one at a time through the controller.
 | 10 | V12a, V14a | V11, V13d |
 | 11 | V16, then V15a, then V17, then V18, then V19, then V20, then V15b, then V15c, then V21, then V22, then V23, then V24, then V25, then V26, then V27, then V28, then V29, then V30, then V31 | everything above, WP-22 |
 | sweep | V32 | nothing: it changes no OLH code and can start at once |
-| after V25 | V33, V34 | V25, whose read, wait, compare list and record V33 uses, and whose entry read, compare and give-way record V34's link carries |
+| after V25 | V33, V34, V35 | V25, whose read, wait, compare list and record V33 uses, whose entry read, compare and give-way record V34's link carries, and whose rule that a record keeps its OLH tag V35's placement rests on |
 
 - V28 ships as two PRs, its delete side and then its write side (its Behaviour 7, added
   2026-11-28). V31, which depends on V28's guard, waits for the delete side alone.
+- V34 and V35 both change the relist's placement (`relistVersion`, `relinkBelow` and `remade`),
+  so they merge one after the other, in either order; the later rebases and uses the one seam.
 - V10's recording PR is a cluster task the controller schedules after its first PR merges.
 - The critical path is V1, V3b, V4, V5a, V5b, V5c, V7a, V7b, V11, V14a, V15a. L and C start
   their versioned work from V6, V8a, V8c and V9 (index, Order 2); L4 and C10b need V8c for

@@ -365,6 +365,7 @@ flowchart LR
   t_V32["V32"]
   t_V33["V33"]
   t_V34["V34"]
+  t_V35["V35"]
   t_S1["S1"]:::ext
   t_S2["S2"]:::ext
   t_WP_16["WP-16"]:::ext
@@ -440,6 +441,7 @@ flowchart LR
   t_V24 --> t_V25
   t_V25 --> t_V33
   t_V25 --> t_V34
+  t_V25 --> t_V35
   click t_V0 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md#task-v0-a-failed-class-call-keeps-its-output" "V0: a failed class call keeps its output"
   click t_V1 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md#task-v1-clsrgw-olh-methods-bi_get-and-the-index-key-encoders" "V1: cls/rgw OLH methods, `bi_get` and the index key encoders"
   click t_V2 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md#task-v2-meta-olh-head-types-and-bucket-helpers" "V2: meta OLH head types and bucket helpers"
@@ -482,6 +484,7 @@ flowchart LR
   click t_V32 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md#task-v32-a-version-id-holding-_-names-no-version" "V32: a version id holding `_` names no version"
   click t_V33 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md#task-v33-a-null-writes-first-link-waits-for-a-removal-of-the-null-data-and-gives-way-to-it" "V33: a null write's first link waits for a removal of the null data, and gives way to it"
   click t_V34 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md#task-v34-a-lifecycle-transitions-link-lists-a-version-below-an-olh-made-again-since-its-decision" "V34: a lifecycle transition's link lists a version below an OLH made again since its decision"
+  click t_V35 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md#task-v35-a-relist-places-a-version-by-the-olh-generation-it-was-unlinked-from" "V35: a relist places a version by the OLH generation it was unlinked from"
   click t_S1 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/00-index.md#task-s1-fakeradoss-rgw-class-as-method-tables" "S1: fakerados's rgw class as method tables"
   click t_S2 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/00-index.md#task-s2-route-sets-per-feature-and-the-env-slots" "S2: route sets per feature and the Env slots"
   click t_WP_16 href "https://github.com/jhoblitt/rgw-go/blob/main/docs/superpowers/plans/2026-10-13-phase-2/WP-write-path.md#task-wp-16-the-otp-class-client" "WP-16: the otp class client"
@@ -529,6 +532,7 @@ flowchart LR
 - [V32](V-versioning.md#task-v32-a-version-id-holding-_-names-no-version): a version id holding `_` names no version
 - [V33](V-versioning.md#task-v33-a-null-writes-first-link-waits-for-a-removal-of-the-null-data-and-gives-way-to-it): a null write's first link waits for a removal of the null data, and gives way to it
 - [V34](V-versioning.md#task-v34-a-lifecycle-transitions-link-lists-a-version-below-an-olh-made-again-since-its-decision): a lifecycle transition's link lists a version below an OLH made again since its decision
+- [V35](V-versioning.md#task-v35-a-relist-places-a-version-by-the-olh-generation-it-was-unlinked-from): a relist places a version by the OLH generation it was unlinked from
 
 ### L: object lock
 
