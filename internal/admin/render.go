@@ -36,9 +36,9 @@ func (q Request) newFormatter() formatter.Formatter {
 	switch q.Format {
 	case FormatXML:
 		mm, _ := q.Args.Get("multipart-manifest")
-		return formatter.NewXML(false, q.Args.Has("bulk-delete") || mm == "delete")
+		return formatter.NewAdminXML(false, q.Args.Has("bulk-delete") || mm == "delete")
 	case FormatHTML:
-		return formatter.NewHTML(false)
+		return formatter.NewAdminHTML(false)
 	default:
 		return formatter.NewJSON(false)
 	}

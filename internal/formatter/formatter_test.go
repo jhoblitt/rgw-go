@@ -1,13 +1,33 @@
 package formatter_test
 
 import (
+	"encoding/json"
+	"encoding/xml"
 	"errors"
+	"io"
+	"strconv"
+	"strings"
+	"unicode/utf8"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/formatter"
 )
+
+// xmlParses reads doc to its end, so a spec can assert that a document every
+// reader must accept is well-formed.
+func xmlParses(doc string) error {
+	d := xml.NewDecoder(strings.NewReader(doc))
+	for {
+		if _, err := d.Token(); err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+	}
+}
 
 // The byte strings below follow ceph's Formatter.cc (v19.2.6 and v20.2.4
 // write the same bytes): JSONFormatter's print_comma, print_name and
@@ -104,17 +124,130 @@ var _ = Describe("formatter", func() {
 		Expect(string(f.Bytes())).To(Equal(`<?xml version="1.0" encoding="UTF-8"?>`))
 		Expect(string(formatter.NewJSON(false).Bytes())).To(BeEmpty(), "JSONFormatter has no header")
 	})
-	It("writes names raw, underscores XML element names and honors lowercased", func() {
+	It("escapes a member's name in JSON, where print_name writes it as it stands", func() {
 		j := formatter.NewJSON(false)
 		j.OpenObjectSection("tagset")
 		j.DumpString(`k"1`, "v")
+		j.DumpString("k\\2\x00", "v")
 		j.CloseSection()
-		Expect(string(j.Bytes())).To(Equal(`{"k"1":"v"}`), "print_name writes the name unescaped")
+		Expect(string(j.Bytes())).To(Equal(`{"k\"1":"v","k\\2\u0000":"v"}`))
+	})
+	It("underscores an XML element name and honors lowercased, and skips both for dump_stream", func() {
 		x := formatter.NewXML(false, true)
 		x.DumpString("Tag Name", "v")
-		x.DumpStream("Tag Name", "v")
-		Expect(string(x.Bytes())).To(Equal(`<tag_name>v</tag_name><Tag Name>v</Tag Name>`), "dump_stream skips get_xml_name")
+		x.DumpStream("TagName", "v")
+		Expect(string(x.Bytes())).To(Equal(`<tag_name>v</tag_name><TagName>v</TagName>`), "dump_stream skips get_xml_name")
 	})
+	It("keeps an element name that is an XML name, a UTF-8 letter included", func() {
+		x := formatter.NewXML(false, false)
+		x.DumpString("aé-b.c_d1", "v")
+		Expect(string(x.Bytes())).To(Equal(`<aé-b.c_d1>v</aé-b.c_d1>`))
+	})
+	// The entries below are computed from XML 1.0's fourth edition, Appendix B
+	// (https://www.w3.org/TR/2006/REC-xml-20060816/#CharClasses), one pair at
+	// each production's boundary, and every rendering was checked against
+	// expat with namespace processing on.
+	DescribeTable("names an element only with a fourth-edition NCName",
+		func(name, want string) {
+			x := formatter.NewXML(false, false)
+			x.DumpString(name, "v")
+			Expect(string(x.Bytes())).To(Equal(want), "name %q", name)
+		},
+		Entry("BaseChar's first ASCII range", "A", `<A>v</A>`),
+		Entry("the byte below it", "@", `<_escaped name="%40">v</_escaped>`),
+		Entry("its last", "Z", `<Z>v</Z>`),
+		Entry("the byte above it", "[", `<_escaped name="%5B">v</_escaped>`),
+		Entry("a Latin-1 BaseChar", "é", `<é>v</é>`),
+		Entry("a Latin-1 rune that is no letter", "¿", `<_escaped name="%C2%BF">v</_escaped>`),
+		Entry("Ā, a fourth-edition BaseChar", "Ā", `<Ā>v</Ā>`),
+		Entry("ș, a fifth-edition letter the fourth omits", "ș", `<_escaped name="%C8%99">v</_escaped>`),
+		Entry("ț, likewise", "ț", `<_escaped name="%C8%9B">v</_escaped>`),
+		Entry("U+0241, likewise", "Ɂ", `<_escaped name="%C9%81">v</_escaped>`),
+		Entry("the replacement character", "�", `<_escaped name="%EF%BF%BD">v</_escaped>`),
+		Entry("Ideographic's first", "一", `<一>v</一>`),
+		Entry("the rune below it", "䷿", `<_escaped name="%E4%B7%BF">v</_escaped>`),
+		Entry("an underscore", "_", `<_>v</_>`),
+		Entry("a colon, which Name admits and NCName does not", ":", `<_escaped name="%3A">v</_escaped>`),
+		Entry("a digit, which may not start a name", "0", `<_escaped name="0">v</_escaped>`),
+		Entry("a hyphen, which may not either", "-", `<_escaped name="-">v</_escaped>`),
+		Entry("a full stop, which may not either", ".", `<_escaped name=".">v</_escaped>`),
+		Entry("a tilde, which is no NameChar at all", "~", `<_escaped name="~">v</_escaped>`),
+		Entry("a word of letters", "Département", `<Département>v</Département>`),
+		Entry("a digit after a letter", "a0", `<a0>v</a0>`),
+		Entry("a hyphen after a letter", "a-", `<a->v</a->`),
+		Entry("a full stop after a letter", "a.", `<a.>v</a.>`),
+		Entry("a colon after a letter", "a:", `<_escaped name="a%3A">v</_escaped>`),
+		Entry("CombiningChar's first", "à", "<à>v</à>"),
+		Entry("the rune below it", "a˿", `<_escaped name="a%CB%BF">v</_escaped>`),
+		Entry("Extender's middle dot", "a·", `<a·>v</a·>`),
+		Entry("Extender's iteration mark", "a々", "<a々>v</a々>"),
+		Entry("Digit's Arabic-Indic zero", "a٠", "<a٠>v</a٠>"),
+		Entry("the rune below it", "aٟ", `<_escaped name="a%D9%9F">v</_escaped>`),
+		Entry("Extender's tatweel", "aـ", "<aـ>v</aـ>"),
+	)
+	DescribeTable("escapes every name whose element would be the fallback's own",
+		func(lowercased bool, want string) {
+			x := formatter.NewXML(false, lowercased)
+			x.OpenObjectSection("tagset")
+			x.DumpString("_escaped", "1")
+			x.DumpString(" escaped", "2")
+			x.DumpString("_ESCAPED", "3")
+			x.CloseSection()
+			Expect(string(x.Bytes())).To(Equal(want))
+		},
+		Entry("as the formatter the admin API usually selects", false,
+			`<tagset><_escaped name="_escaped">1</_escaped><_escaped name="%20escaped">2</_escaped><_ESCAPED>3</_ESCAPED></tagset>`),
+		Entry("as the lowercasing one a bulk-delete query selects", true,
+			`<tagset><_escaped name="_escaped">1</_escaped><_escaped name="%20escaped">2</_escaped><_escaped name="_ESCAPED">3</_escaped></tagset>`),
+	)
+	DescribeTable("writes a name no element may be named as an escaped element",
+		func(name, want string) {
+			x := formatter.NewXML(false, false)
+			x.DumpString(name, "v")
+			Expect(string(x.Bytes())).To(Equal(want), "name %q", name)
+		},
+		Entry("markup", `a><b`, `<_escaped name="a%3E%3Cb">v</_escaped>`),
+		Entry("a quote", `a"b`, `<_escaped name="a%22b">v</_escaped>`),
+		Entry("a backslash", `a\b`, `<_escaped name="a%5Cb">v</_escaped>`),
+		Entry("a control byte", "a\x01b", `<_escaped name="a%01b">v</_escaped>`),
+		Entry("a NUL", "a\x00b", `<_escaped name="a%00b">v</_escaped>`),
+		Entry("a space", "a b", `<a_b>v</a_b>`),
+		Entry("an empty name", "", `<_escaped name="">v</_escaped>`),
+		Entry("a leading digit", "1a", `<_escaped name="1a">v</_escaped>`),
+		Entry("a byte that is not valid UTF-8", "a\xffb", `<_escaped name="a%FFb">v</_escaped>`),
+	)
+	It("writes a section, a dump_null and a dump_stream of such a name under the same element", func() {
+		x := formatter.NewXML(false, false)
+		x.OpenObjectSection("a<b")
+		x.DumpNull("c&d")
+		x.DumpStream("Tag Name", "v")
+		x.CloseSection()
+		Expect(string(x.Bytes())).To(Equal(`<_escaped name="a%3Cb">` +
+			`<_escaped name="c%26d" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:nil="true" />` +
+			`<_escaped name="Tag%20Name">v</_escaped></_escaped>`))
+	})
+	It("escapes an HTML list item's name, which radosgw writes as it stands", func() {
+		h := formatter.NewHTML(false)
+		h.DumpString("a<b", "v")
+		h.DumpStream("c&d", "v")
+		Expect(string(h.Bytes())).To(Equal(`<li>a&lt;b: v</li><li>c&amp;d: v</li>`))
+	})
+	DescribeTable("keeps two names that differ distinct",
+		func(newFormatter func() formatter.Formatter, want string) {
+			f := newFormatter()
+			f.OpenObjectSection("tagset")
+			f.DumpString(`a"b`, "1")
+			f.DumpString(`a\"b`, "2")
+			f.CloseSection()
+			Expect(string(f.Bytes())).To(Equal(want))
+		},
+		Entry("JSON", func() formatter.Formatter { return formatter.NewJSON(false) },
+			`{"a\"b":"1","a\\\"b":"2"}`),
+		Entry("XML", func() formatter.Formatter { return formatter.NewXML(false, false) },
+			`<tagset><_escaped name="a%22b">1</_escaped><_escaped name="a%5C%22b">2</_escaped></tagset>`),
+		Entry("HTML", func() formatter.Formatter { return formatter.NewHTML(false) },
+			`<tagset><li>a&quot;b: 1</li><li>a\&quot;b: 2</li></tagset>`),
+	)
 	It("writes a top-level scalar without a name and dump_null in each form", func() {
 		j := formatter.NewJSON(false)
 		j.DumpString("ignored", "v")
@@ -132,12 +265,13 @@ var _ = Describe("formatter", func() {
 		h.DumpNull("n")
 		Expect(string(h.Bytes())).To(Equal(`<n xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:nil="true" />`), "HTMLFormatter keeps XMLFormatter's dump_null")
 	})
-	It("writes a dump_stream with an empty name as an empty tag and keeps its value for the next", func() {
+	It("closes a dump_stream of an empty name, which radosgw leaves open for the next", func() {
 		x := formatter.NewXML(false, false)
 		x.DumpStream("", "a")
 		x.DumpString("k", "v")
 		x.DumpStream("t", "b")
-		Expect(string(x.Bytes())).To(Equal("<><k>v</k><t>ab</t>"), "finish_pending_string writes nothing for an empty name, Formatter.cc:624-635")
+		Expect(string(x.Bytes())).To(Equal(`<_escaped name="">a</_escaped><k>v</k><t>b</t>`),
+			`radosgw writes "<>", leaves m_pending_string_name empty and carries "a" into the next element`)
 	})
 	It("cuts an unquoted value at its first NUL, where vsnprintf's %s stops", func() {
 		j := formatter.NewJSON(false)
@@ -180,11 +314,86 @@ var _ = Describe("formatter", func() {
 		Entry("UTF-8 is copied", "é", "é"),
 	)
 	It("writes XML and HTML text through xml_stream_escaper", func() {
-		x := formatter.NewXML(false, false)
+		x := formatter.NewAdminXML(false, false)
 		x.DumpString("k", "\"'<&>\t\r\x01\x7f\xff")
-		Expect(string(x.Bytes())).To(Equal("<k>&quot;&apos;&lt;&amp;&gt;\t&#x0d;&#x01;&#x7f;\xff</k>"))
-		h := formatter.NewHTML(false)
+		Expect(string(x.Bytes())).To(Equal("<k>&quot;&apos;&lt;&amp;&gt;\t&#x0d;�&#x7f;�</k>"),
+			"radosgw writes &#x01; and the raw 0xff, which XML forbids")
+		h := formatter.NewAdminHTML(false)
 		h.DumpString("k", "a<b")
 		Expect(string(h.Bytes())).To(Equal("<li>k: a&lt;b</li>"))
+	})
+	It("replaces in an admin value every byte XML cannot carry, which radosgw writes", func() {
+		x := formatter.NewAdminXML(false, false)
+		x.OpenObjectSection("tagset")
+		x.DumpString("k", "a\x00b")
+		x.DumpString("m", "c\xffd")
+		x.DumpStream("t", "e\x1ff")
+		// A value whose first byte is not ASCII: the test for a rune XML
+		// cannot carry must not stop at it.
+		x.DumpString("u", "\u00e9\x00f")
+		x.DumpStream("w", "\u4e00\x1dg")
+		// U+FFFE and U+FFFF are valid UTF-8 and hold no byte below 0x20, and
+		// Char excludes both: a rule written over bytes keeps them and the
+		// document does not parse.
+		x.DumpString("y", "a\ufffeb")
+		x.DumpString("z", "a\uffffb")
+		x.CloseSection()
+		doc := string(x.Bytes())
+		Expect(doc).To(Equal("<tagset><k>a�b</k><m>c�d</m><t>e�f</t>" +
+			"<u>\u00e9�f</u><w>\u4e00�g</w>" +
+			"<y>a�b</y><z>a�b</z></tagset>"))
+		Expect(xmlParses(doc)).To(Succeed(), doc)
+		h := formatter.NewAdminHTML(false)
+		h.DumpString("a\x00b", "c\xffd")
+		Expect(string(h.Bytes())).To(Equal("<li>a�b: c�d</li>"), "the name is text here too")
+	})
+	It("keeps every byte of an S3 value, as radosgw's own formatter does", func() {
+		// The S3 responses are radosgw's byte for byte, an ill-formed
+		// document included: only an admin formatter replaces (NewAdminXML).
+		x := formatter.NewXML(false, false)
+		x.DumpString("k", "a\x00b")
+		x.DumpString("m", "c\xffd")
+		Expect(string(x.Bytes())).To(Equal("<k>a&#x00;b</k><m>c\xffd</m>"))
+		h := formatter.NewHTML(false)
+		h.DumpString("a\x00b", "c\xffd")
+		Expect(string(h.Bytes())).To(Equal("<li>a&#x00;b: c\xffd</li>"))
+	})
+	It("keeps a value's tab, line feed and carriage return, which XML carries", func() {
+		x := formatter.NewAdminXML(false, false)
+		x.DumpString("k", "a\tb\nc\rd")
+		Expect(string(x.Bytes())).To(Equal("<k>a\tb\nc&#x0d;d</k>"))
+	})
+	It("keeps every rune Char admits, at each of its bounds", func() {
+		x := formatter.NewAdminXML(false, false)
+		x.OpenObjectSection("s")
+		// The ends of Char's ranges, and the replacement character itself,
+		// which a value may hold already.
+		for i, v := range []string{"\u0020", "\ud7ff", "\ue000", "\ufffd", "\U00010000", "\U0010ffff"} {
+			x.DumpInt(string(rune('a'+i)), 0)
+			x.DumpString(string(rune('A'+i)), v)
+		}
+		x.CloseSection()
+		doc := string(x.Bytes())
+		Expect(doc).To(ContainSubstring("<A> </A>"))
+		Expect(doc).To(ContainSubstring("<B>\ud7ff</B>"))
+		Expect(doc).To(ContainSubstring("<C>\ue000</C>"))
+		Expect(doc).To(ContainSubstring("<D>\ufffd</D>"), "a U+FFFD the value held")
+		Expect(doc).To(ContainSubstring("<E>\U00010000</E>"))
+		Expect(doc).To(ContainSubstring("<F>\U0010ffff</F>"))
+		Expect(xmlParses(doc)).To(Succeed(), doc)
+	})
+	It("percent-encodes a JSON member name that is not valid UTF-8, where radosgw copies it", func() {
+		j := formatter.NewJSON(false)
+		j.OpenObjectSection("tagset")
+		for i, name := range []string{"k\xc0\xaf", "k\xed\xa0\x80", "k\xfe", "k\xff", "k\x7f"} {
+			j.DumpString(name, strconv.Itoa(i))
+		}
+		j.CloseSection()
+		doc := string(j.Bytes())
+		Expect(doc).To(Equal(`{"k%C0%AF":"0","k%ED%A0%80":"1","k%FE":"2","k%FF":"3","k\u007f":"4"}`))
+		Expect(utf8.ValidString(doc)).To(BeTrue(), "radosgw's document carries the bytes raw")
+		var m map[string]string
+		Expect(json.Unmarshal([]byte(doc), &m)).To(Succeed())
+		Expect(m).To(HaveLen(5), "five keys, five members: %v", m)
 	})
 })

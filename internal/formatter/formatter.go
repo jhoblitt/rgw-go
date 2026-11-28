@@ -6,8 +6,11 @@ import (
 )
 
 // Formatter is the part of ceph::Formatter (src/common/Formatter.h) that
-// radosgw's admin handlers call. Names are written exactly as given,
-// unescaped, as the C++ writes them; string values are escaped.
+// radosgw's admin handlers call. String values are escaped, as the C++ escapes
+// them, and so is a name, which the C++ writes as it stands: a name that needs
+// no escaping keeps radosgw's bytes, and one that does not is never the
+// document's structure (docs/differences.md, "A member's name is escaped in
+// JSON and an element's is an XML name").
 type Formatter interface {
 	OpenObjectSection(name string)
 	OpenArraySection(name string)

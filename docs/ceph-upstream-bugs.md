@@ -37529,17 +37529,45 @@ Every new entry adds its row to this table, in document order.
     (`check_and_add_tag`,
     [rgw_tag.cc:23-34](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_tag.cc#L23-L34),
     [rgw_tag.cc:23-34](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_tag.cc#L23-L34)).
+  - The other two formatters the admin API serves, which `format=xml` and
+    `format=html` select, do the same. `XMLFormatter::get_xml_name` maps a
+    space to `_` and, when the formatter lowercases, lowers every A-Z byte,
+    and the result is written as the element's name whatever it holds
+    ([Formatter.cc:473-479](https://github.com/ceph/ceph/blob/v19.2.7/src/common/Formatter.cc#L473-L479),
+    [Formatter.cc:481-487](https://github.com/ceph/ceph/blob/v20.2.4/src/common/Formatter.cc#L481-L487);
+    `dump_string`,
+    [Formatter.cc:527-534](https://github.com/ceph/ceph/blob/v19.2.7/src/common/Formatter.cc#L527-L534),
+    [Formatter.cc:535-542](https://github.com/ceph/ceph/blob/v20.2.4/src/common/Formatter.cc#L535-L542)),
+    where the value goes through `xml_stream_escaper`.
+    `HTMLFormatter::dump_template` writes the name as the text of a list
+    item, escaping the value alone
+    ([HTMLFormatter.cc:93-100](https://github.com/ceph/ceph/blob/v19.2.7/src/common/HTMLFormatter.cc#L93-L100),
+    [HTMLFormatter.cc:93-100](https://github.com/ceph/ceph/blob/v20.2.4/src/common/HTMLFormatter.cc#L93-L100),
+    the file being the same at both tags).
   - So the bytes of a key are written into the stats document as markup,
-    not as text. The XML formatter was not read. A neighbouring entry
+    not as text, in each of the three formats. A neighbouring entry
     records the ACL names the S3 XML writes so:
     "[radosgw writes ACL owner and grantee names into its XML unescaped](#radosgw-writes-acl-owner-and-grantee-names-into-its-xml-unescaped)".
 - **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** reproduces it. `dumpBucketStats` renders the tag set with
-  each key as its member's name (`internal/admin/bucket.go`), and its
-  formatters write a name as it stands (`printName`,
-  `internal/formatter/json.go`; `internal/formatter/xml.go`). It writes the
-  whole key, where radosgw's `c_str()` ends at a NUL. A numbered plan task
-  will change it.
+- **rgw-go:** no longer writes a name as markup. `dumpBucketStats` renders
+  the tag set with each key as its member's name, as radosgw does
+  (`internal/admin/bucket.go`), but the formatters escape a name: JSON
+  escapes it as a string value and percent-encodes one that is not valid
+  UTF-8 (`printName`, `escapeJSONName`, `internal/formatter/json.go`,
+  `name.go`), XML and HTML name an element only with a fourth-edition
+  NCName and write any other name's bytes percent-encoded in an attribute
+  (`xmlTags`, `isXMLName`, `internal/formatter/name.go`, `xmlname.go`), and
+  HTML escapes a list item's name as its text (`item`,
+  `internal/formatter/html.go`). A name that needs no escaping keeps
+  radosgw's bytes (phase-2 task F27; `docs/differences.md`, "A member's name
+  is escaped in JSON and an element's is an XML name"). Two differences from
+  radosgw's document remain, both recorded there: rgw-go writes the whole
+  key, where radosgw's `c_str()` ends its name at a NUL, so for the key
+  `k\0z` radosgw writes the member `k`; and in the admin document every rune
+  XML 1.0's `Char` production excludes is written as U+FFFD, where radosgw
+  writes the `&#x00;` no reader accepts for a C0 control and copies U+FFFE and
+  U+FFFF. The JSON document still carries such a value's bytes raw, as radosgw
+  does, which a numbered plan task closes.
 - **Upstream:** pending.
 - **Found:** the adversarial sweep of multipart and the admin API,
   2026-11-21; seen on rgw-go's admin handler on both releases, and derived

@@ -4,9 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/xml"
+	"errors"
+	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +24,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/tags"
 )
 
 // doc decodes a JSON document of any shape.
@@ -27,6 +33,43 @@ func doc(b string) any {
 	var v any
 	Expect(json.Unmarshal([]byte(b), &v)).To(Succeed(), b)
 	return v
+}
+
+// tagValue is the value the tag-key spec gives a key: the one key named for
+// it carries a byte XML cannot represent, every other a plain "v".
+func tagValue(key string) string {
+	if key == "nulval" {
+		return "a\x00b"
+	}
+	return "v"
+}
+
+// xmlElements is every element of the XML document b, in document order, each
+// as its path under the root and its attributes, so a spec can assert that the
+// document parses and that it holds only the elements the dump named. It fails
+// the spec for a document encoding/xml refuses.
+func xmlElements(b string) []string {
+	GinkgoHelper()
+	d := xml.NewDecoder(strings.NewReader(b))
+	var path, out []string
+	for {
+		t, err := d.Token()
+		if errors.Is(err, io.EOF) {
+			return out
+		}
+		Expect(err).NotTo(HaveOccurred(), b)
+		switch e := t.(type) {
+		case xml.StartElement:
+			path = append(path, e.Name.Local)
+			el := []string{strings.Join(path, "/")}
+			for _, a := range e.Attr {
+				el = append(el, a.Name.Local+"="+strconv.Quote(a.Value))
+			}
+			out = append(out, strings.Join(el, " "))
+		case xml.EndElement:
+			path = path[:len(path)-1]
+		}
+	}
 }
 
 var _ = Describe("admin bucket routes", func() {
@@ -145,6 +188,99 @@ var _ = Describe("admin bucket routes", func() {
 		Expect(b).To(ContainSubstring(`"index_generation":0,"reshard_status":"None","judge_reshard_lock_time":"0.000000","object_lock_enabled":false`))
 		Expect(b).To(HaveSuffix(`,"read_tracker":` + strconv.FormatUint(rec.Version.Ver, 10) + `}`))
 	})
+	DescribeTable("GET /admin/bucket?bucket= writes a bucket tag's key as a name and never as markup",
+		func(rel denc.Release, wantMembers []string) {
+			setup(rel)
+			o := meta.UserOwner(meta.UserID{ID: "admin"})
+			e := denc.NewEncoder()
+			acl.DefaultPolicy(o, "This is admin").Encode(e, denc.Squid)
+			// tagKeys are the bytes a stored tag set may hold: the two a
+			// member name and an element name would carry markup into, one
+			// key for each byte the escapers hold, a colon, which no
+			// namespace-aware reader accepts in a name that binds no prefix,
+			// and a letter XML 1.0's fifth edition admits where its fourth,
+			// which expat implements, does not. The value of "nulval" holds a
+			// byte XML cannot carry.
+			//
+			// The set is built with tags.Set.Add and stored as the attr, which
+			// is what the stats route reads, and not through
+			// tags.ParseXML: PutBucketTagging's own parse refuses a key or a
+			// value holding a byte XML cannot carry, so a tag set holding one
+			// comes from another gateway, another release, or a metadata put.
+			// What this pins is the rendering of whatever the attr holds.
+			tagKeys := []string{
+				`a":""},"owner":"mallory","bucket_quota":{"enabled":false,"max_size":-1,"x`,
+				`a><owner>mallory</owner><b`,
+				`q"k`, `b\k`, "c\x01k", "l<k", "g>k", "a&k", "s k", "n\x00k",
+				"a:b", "\u0219", "nulval",
+			}
+			var set tags.Set
+			for _, k := range tagKeys {
+				Expect(set.Add(k, tagValue(k), tags.MaxBucketTags)).To(Succeed(), "key %q", k)
+			}
+			te := denc.NewEncoder()
+			set.Encode(te, rel)
+			ctx := context.Background()
+			rec, err := fx.store.CreateBucket(ctx, op.CreateBucketParams{
+				Name: "tagged", Owner: o, Zonegroup: fx.store.ZoneGroup().ID, Placement: meta.PlacementRule{Name: "default-placement"},
+				Attrs: map[string][]byte{meta.AttrACL: e.Bytes(), tags.Attr: te.Bytes()},
+				Quota: meta.Quota{Enabled: true, MaxSize: -1, MaxObjects: -1},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(rec.Attrs).To(HaveKey(tags.Attr))
+
+			m := stats("/admin/bucket?bucket=tagged")
+			Expect(m).To(HaveKeyWithValue("owner", "admin"), "no key's bytes replace a member of the stats")
+			Expect(m["bucket_quota"]).To(HaveKeyWithValue("enabled", true))
+			ts, ok := m["tagset"].(map[string]any)
+			Expect(ok).To(BeTrue(), "tagset: %v", m["tagset"])
+			want := map[string]any{}
+			for _, k := range tagKeys {
+				want[k] = tagValue(k)
+			}
+			Expect(ts).To(Equal(want), "each key once, as a key")
+			Expect(slices.Sorted(maps.Keys(m))).To(Equal(wantMembers), "the members dumpBucketStats names, and no other")
+
+			xmlBody := body(fx.get("/admin/bucket?bucket=tagged&format=xml", "admin"))
+			els := xmlElements(xmlBody)
+			var inTagset []string
+			for _, el := range els {
+				if name, ok := strings.CutPrefix(el, "stats/tagset/"); ok {
+					inTagset = append(inTagset, name)
+				}
+			}
+			Expect(inTagset).To(Equal([]string{
+				`_escaped name="a%22%3A%22%22%7D%2C%22owner%22%3A%22mallory%22%2C%22bucket_quota%22%3A%7B%22enabled%22%3Afalse%2C%22max_size%22%3A-1%2C%22x"`,
+				`_escaped name="a%26k"`,
+				`_escaped name="a%3Ab"`,
+				`_escaped name="a%3E%3Cowner%3Emallory%3C%2Fowner%3E%3Cb"`,
+				`_escaped name="b%5Ck"`,
+				`_escaped name="c%01k"`,
+				`_escaped name="g%3Ek"`,
+				`_escaped name="l%3Ck"`,
+				`_escaped name="n%00k"`,
+				"nulval",
+				`_escaped name="q%22k"`,
+				"s_k",
+				`_escaped name="%C8%99"`,
+			}), "every key an element of its own, in multimap order; only a space takes get_xml_name's form")
+			Expect(els).To(ContainElement("stats/owner"))
+			Expect(els).NotTo(ContainElement("stats/tagset/owner"), "no element a key's bytes opened")
+			Expect(xmlBody).To(ContainSubstring("<nulval>a\ufffdb</nulval>"), "a value XML cannot carry")
+		},
+		Entry("Squid", denc.Squid, []string{
+			"bucket", "bucket_quota", "creation_time", "explicit_placement", "id", "index_generation",
+			"index_type", "marker", "master_ver", "max_marker", "mfa_enabled", "mtime", "num_shards",
+			"object_lock_enabled", "owner", "placement_rule", "tagset", "tenant", "usage", "ver",
+			"versioning", "zonegroup",
+		}),
+		Entry("Tentacle", denc.Tentacle, []string{
+			"bucket", "bucket_quota", "creation_time", "explicit_placement", "id", "index_generation",
+			"index_type", "judge_reshard_lock_time", "marker", "master_ver", "max_marker", "mfa_enabled",
+			"mtime", "num_shards", "object_lock_enabled", "owner", "placement_rule", "read_tracker",
+			"reshard_status", "tagset", "tenant", "usage", "ver", "versioning", "zonegroup",
+		}),
+	)
 	It("GET /admin/bucket?policy renders the policy", func() {
 		res := fx.get("/admin/bucket?policy&bucket=foo", "admin")
 		Expect(res.StatusCode).To(Equal(404))
