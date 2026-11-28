@@ -355,7 +355,7 @@ fixes it, or when rgw-go's handling changes. go-ceph's defects live in
 | [cls_rgw's lc_get_entry and lc_get_next_entry refuse an lc entry stored in its old pair form, which stalls the shard](#cls_rgws-lc_get_entry-and-lc_get_next_entry-refuse-an-lc-entry-stored-in-its-old-pair-form-which-stalls-the-shard) | pending | pending | ✓ |
 | [cls_rgw's lc_get_entry logs a request it cannot decode as lc_set_entry's](#cls_rgws-lc_get_entry-logs-a-request-it-cannot-decode-as-lc_set_entrys) | pending | pending | ✓ |
 | [radosgw's object-lock dates wrap past 2554](#radosgws-object-lock-dates-wrap-past-2554) | pending | pending | ✓ |
-| [radosgw's PutObjectRetention holds a lapsed retention's mode and date](#radosgws-putobjectretention-holds-a-lapsed-retentions-mode-and-date) | pending | pending | ✓ |
+| [radosgw's PutObjectRetention holds a lapsed retention's mode](#radosgws-putobjectretention-holds-a-lapsed-retentions-mode) | pending | pending | ✓ |
 | [radosgw aborts on an object-lock attr with bytes past its encoding](#radosgw-aborts-on-an-object-lock-attr-with-bytes-past-its-encoding) | pending | pending | ✓ |
 | [radosgw stores an empty lifecycle configuration for a body whose root is not LifecycleConfiguration](#radosgw-stores-an-empty-lifecycle-configuration-for-a-body-whose-root-is-not-lifecycleconfiguration) | pending | pending | ✓ |
 | [radosgw's lifecycle grammar reads its numbers as text](#radosgws-lifecycle-grammar-reads-its-numbers-as-text) | pending | pending | ✓ |
@@ -21458,12 +21458,20 @@ Every new entry adds its row to this table, in document order.
 ## radosgw's object-lock dates wrap past 2554
 
 - **Kind:** defect, unfixed at v19.2.7, v20.2.4 and main at 8aa24c51928
-  (2026-10-30); security-relevant,
-  a WORM fail-open: a bucket's default retention long enough to pass 2554,
-  a value a bucket owner sets in ordinary use with no operator opt-in, leaves
-  each new object unprotected, or protected for far less than the rule says.
-  Unreproduced: derived from the source, with radosgw's u64 arithmetic
-  computed.
+  (2026-10-30); security-relevant: a retain-until date past
+  2554-07-21, from a bucket's default retention or from an explicit date,
+  wraps in real_time's u64 nanoseconds to an earlier date.
+  Reproduced on v19.2.7 and v20.2.4 on 2026-11-28 by the object-lock gate's
+  spec "refuses a default retention or a retain-until date past
+  real_time's range, clamps a default radosgw stored, and records what
+  radosgw stores" (`test/integration/objectlock_test.go`) in
+  [integration run 46184331448](https://github.com/jhoblitt/rgw-go/actions/runs/46184331448).
+  On both releases radosgw stored a rule of `Years` 600 and gave an object
+  written at 2026-11-28T20:22:45Z (v19.2.7) or 20:22:21Z (v20.2.4) a
+  GOVERNANCE retention until 2042-05-10, the u64 nanosecond sum to the
+  nanosecond, not 2626. It also stored a PutObject's
+  `x-amz-object-lock-retain-until-date` of 3000-01-01T00:00:00Z as
+  2415-06-13T00:25:26.290448384Z, the wrapped `from_time_t`.
 - **Evidence:** paths are under `src/`.
   - A `ceph::real_time` counts nanoseconds since the epoch in a `timespan`,
     whose `rep` is `uint64_t`, so its last instant is
@@ -21537,18 +21545,14 @@ Every new entry adds its row to this table, in document order.
     ([rgw_object_lock.cc:105-113](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_object_lock.cc#L105-L113),
     at 8aa24c51928).
 - **Impact:**
-  - The default rule, for an object written at 2026-10-20T00:00:00Z: a rule
-    of `Years` 528, the first that passes the limit, locks it until
-    1970-04-01T01:23:02Z, so not at all; `Years` 584 until 2026-03-31,
-    already past; `Years` 600 until 2042-03-31, not 2626; and `Years` 1000,
-    meant as forever, until 2442-03-31.
-  - An explicit date on a version with no retention in force:
-    `2611-05-12T00:00:00Z` wraps to 2026-10-21T00:25:26Z, about a one-day
-    lock, and `3000-01-01T00:00:00Z` to 2415-06-13; `2600-01-01T00:00:00Z`
-    wraps into the past and is refused.
-  - The `00` direction: `1970-01-00`, a past date, locks the object until
-    2554-07-20, which in COMPLIANCE mode no one can shorten. That is
-    availability only, since the writer could send 2554-07-21 itself.
+  - The default rule's sum, for an object written at 2026-10-20T00:00:00Z:
+    `Years` 528, the first that passes the limit, gives
+    1970-04-01T01:23:02Z; `Years` 584 gives 2026-03-31; `Years` 600 gives
+    2042-03-31, not 2626; and `Years` 1000 gives 2442-03-31.
+  - An explicit date: `2611-05-12T00:00:00Z` wraps to 2026-10-21T00:25:26Z,
+    and `3000-01-01T00:00:00Z` to 2415-06-13; `2600-01-01T00:00:00Z` wraps
+    to a date before the clock's, which the check of the date against the
+    clock refuses.
 - **Releases:** v19.2.7, v20.2.4 and main 8aa24c51928.
 - **rgw-go:** does not reproduce it. `iso8601.Parse` refuses a time before
   the epoch or past the limit, in a header and in PutObjectRetention's body
@@ -21558,14 +21562,23 @@ Every new entry adds its row to this table, in document order.
   hold is refused").
 - **Upstream:** pending: sent to rgw-bug-reproduction (L1-1).
 - **Found:** phase 2 Task L1, 2026-10-20, transcribing `from_iso_8601` and
-  `get_lock_until_date`; derived from the source, not reproduced.
+  `get_lock_until_date`; derived from the source, and reproduced by phase 2
+  Task C13 (a), 2026-11-28.
 
-## radosgw's PutObjectRetention holds a lapsed retention's mode and date
+## radosgw's PutObjectRetention holds a lapsed retention's mode
 
 - **Kind:** defect, unfixed at v19.2.7, v20.2.4 and main at 8aa24c51928
   (2026-10-30); S3-correctness,
   not security-relevant: it fails closed, a retention that protects nothing
-  still refusing changes. Unreproduced: derived from the source.
+  still refusing a change of its mode. That refusal, which is the whole
+  defect (Evidence), was reproduced on v19.2.7 and v20.2.4 on 2026-11-28 by
+  the object-lock gate's spec "lets a lapsed COMPLIANCE retention set
+  through radosgw become GOVERNANCE through rgw-go, and records radosgw's
+  answer to the same" (`test/integration/objectlock_test.go`) in
+  [integration run 46184331448](https://github.com/jhoblitt/rgw-go/actions/runs/46184331448):
+  on both releases radosgw answered a GOVERNANCE retention over a
+  COMPLIANCE retention past its date with 403 AccessDenied, "can't change
+  retention mode from COMPLIANCE to GOVERNANCE".
 - **Evidence:** paths are under `src/rgw/`.
   - PutObjectRetention reads the version's existing retention and, whatever
     its date, refuses a proposed retain-until date earlier than the existing
@@ -21577,15 +21590,24 @@ Every new entry adds its row to this table, in document order.
     refuses a delete only while the retain-until second is after now's
     ([rgw_common.cc:1649-1653](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L1649-L1653),
     [rgw_common.cc:1712-1716](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L1712-L1716)).
+  - Only the mode refusal can meet a lapsed retention. Before it reads the
+    existing retention, PutObjectRetention refuses a proposed date whose
+    second is before the clock's with 400 InvalidArgument, "the retain-until
+    date must be in the future"
+    ([rgw_op.cc:8387-8392](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L8387-L8392),
+    [rgw_op.cc:9322-9327](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L9322-L9327)).
+    A lapsed retention's second is not after the clock's, so no date that
+    passes that check is earlier than it, and the shortening check never
+    refuses one.
   - Main has the same check
     ([rgw_op.cc:9910-9926](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_op.cc#L9910-L9926),
     at 8aa24c51928).
 - **Impact:** a version whose COMPLIANCE retention has lapsed answers 403
   AccessDenied, "can't change retention mode from COMPLIANCE to
-  GOVERNANCE", to every GOVERNANCE retention, and "proposed retain-until
-  date shortens an existing retention period and governance bypass check
-  failed" to any date before the lapsed one, though anyone allowed to delete
-  it may. In S3 a lapsed retention is no retention.
+  GOVERNANCE", to every GOVERNANCE retention, though anyone allowed to
+  delete it may. A date before the lapsed one is in the past, and answers
+  400 InvalidArgument before the dates are compared. In S3 a lapsed
+  retention is no retention.
 - **Releases:** v19.2.7, v20.2.4 and main 8aa24c51928.
 - **rgw-go:** does not reproduce it. Its PutObjectRetention
   (`op.PutObjectRetention`) checks the change with
@@ -21594,7 +21616,8 @@ Every new entry adds its row to this table, in document order.
   retention binds no retention change").
 - **Upstream:** pending: sent to rgw-bug-reproduction (L1-2).
 - **Found:** phase 2 Task L1, 2026-10-20, transcribing
-  `RGWPutObjRetention::execute`; derived from the source, not reproduced.
+  `RGWPutObjRetention::execute`; derived from the source, and reproduced by
+  phase 2 Task C13 (a), 2026-11-28.
 
 ## radosgw aborts on an object-lock attr with bytes past its encoding
 
@@ -33087,9 +33110,14 @@ Every new entry adds its row to this table, in document order.
 - **Kind:** defect, security-relevant: DeleteObjects evaluates
   s3:BypassGovernanceRetention once, on the bucket's ARN, where DeleteObject
   evaluates it on the object's ARN, so the two deletes of one version match
-  a policy statement against different resources. Unreproduced: derived from
-  the source; the reproduction is budgeted to the object-lock cross-gateway
-  cases (phase 2 task C13 (a)).
+  a policy statement against different resources. Reproduced on v19.2.7 and
+  v20.2.4 on 2026-11-28 by the object-lock gate's spec "refuses the
+  governance bypass a Deny on the keys' ARN forbids to DeleteObject through
+  both gateways and to rgw-go's DeleteObjects, and records radosgw's
+  DeleteObjects" (`test/integration/objectlock_test.go`) in
+  [integration run 46184331448](https://github.com/jhoblitt/rgw-go/actions/runs/46184331448).
+  On both releases the two deletes gave different answers to one statement
+  on the keys' ARN, as the two evaluations predict.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - `RGWDeleteMultiObj::verify_permission` evaluates the bypass once, when
     the bucket has object lock and the request sends
@@ -33132,7 +33160,8 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** pending: sent to rgw-bug-reproduction.
 - **Found:** phase 2 planning of unit L (object lock), 2026-10-13, comparing
   the two deletes' `verify_permission`; registered by task L4, 2026-10-28.
-  Derived from the source, not reproduced.
+  Derived from the source, and reproduced by phase 2 Task C13 (a),
+  2026-11-28.
 
 ## radosgw's S3 deletes naming no version remove an object under object lock when the bucket's versioning is not enabled
 

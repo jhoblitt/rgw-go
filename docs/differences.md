@@ -11123,14 +11123,19 @@ does the following.
   ([rgw_op.cc:8413-8429](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L8413-L8429),
   [rgw_op.cc:9348-9364](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L9348-L9364)).
   So a version whose COMPLIANCE retention has lapsed can never be given a
-  GOVERNANCE retention, nor one ending before the lapsed date, though the
-  lapsed retention protects nothing: radosgw's `verify_object_lock` lets
-  a delete through once the date's second is not after now's
+  GOVERNANCE retention, though the lapsed retention protects nothing:
+  radosgw's `verify_object_lock` lets a delete through once the date's
+  second is not after now's
   ([rgw_common.cc:1649-1653](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L1649-L1653),
   [rgw_common.cc:1712-1716](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L1712-L1716))
   (`docs/ceph-upstream-bugs.md`, "[radosgw's PutObjectRetention holds a
-  lapsed retention's mode and
-  date](ceph-upstream-bugs.md#radosgws-putobjectretention-holds-a-lapsed-retentions-mode-and-date)").
+  lapsed retention's
+  mode](ceph-upstream-bugs.md#radosgws-putobjectretention-holds-a-lapsed-retentions-mode)").
+  A date before the lapsed one never reaches the comparison: it is in the
+  past, which PutObjectRetention refuses first, 400 InvalidArgument
+  ([rgw_op.cc:8387-8392](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L8387-L8392),
+  [rgw_op.cc:9322-9327](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L9322-L9327)),
+  as rgw-go's does.
   rgw-go's PutObjectRetention (`op.PutObjectRetention`) checks the change
   with `objectlock.RetentionChange`, which takes an existing retention whose
   retain-until second is not after now's for none, so the new retention is
