@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +19,8 @@ import (
 	rgwcls "github.com/jhoblitt/rgw-go/internal/cls/rgw"
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/driver"
+	"github.com/jhoblitt/rgw-go/internal/lifecycle"
+	"github.com/jhoblitt/rgw-go/internal/lifecycle/lifecyclefakes"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/objectlock"
 	"github.com/jhoblitt/rgw-go/internal/op"
@@ -25,9 +28,16 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
 )
 
-// statHook is an object store whose StatObject runs fn once, after the first
-// read it answers: a write landing between a delete's object-lock check and
-// its removal.
+// indexFailures are the errors the specs fail an index completion with: no
+// space, and a timeout, whose op may yet land.
+var indexFailures = []struct {
+	name string
+	err  error
+}{{"ENOSPC", radosclient.ErrNoSpace}, {"a timeout", radosclient.ErrTimedOut}}
+
+// statHook is an object store whose StatObject and StatForRemoval run fn
+// once, after the first read either answers: a write landing between a
+// delete's object-lock check and its removal.
 type statHook struct {
 	op.ObjectStore
 	once sync.Once
@@ -36,6 +46,12 @@ type statHook struct {
 
 func (h *statHook) StatObject(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error) {
 	st, err := h.ObjectStore.StatObject(ctx, rec, key)
+	h.once.Do(h.fn)
+	return st, err
+}
+
+func (h *statHook) StatForRemoval(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error) {
+	st, err := h.ObjectStore.StatForRemoval(ctx, rec, key)
 	h.once.Do(h.fn)
 	return st, err
 }
@@ -839,4 +855,1353 @@ var _ = Describe("DeleteObject and DeleteObjects over the RADOS store on a bucke
 			Expect(listed()).To(ConsistOf("v2", "v1"))
 		})
 	})
+})
+
+// The state a refused null delete leaves: on a suspended bucket, a null
+// delete whose removal of the null data an attr write refused after the
+// marker's link, its relist ended, leaves its null delete marker current over
+// that data, which has tails, over v1 when older. The bucket's versioning,
+// then object lock, are enabled since, as PutObjectLockConfiguration sets the
+// flag on a versioning-enabled bucket (internal/op/bucketobjectlock.go:155-159).
+// A delete naming null reads the version as its removal resolves it, the
+// marker first, which holds no lock: it takes the marker and leaves the data,
+// whose record the index marks as existing, and whose lock then holds.
+// radosgw never reaches the state, its marker's replay removing the data.
+var _ = Describe("a delete naming null over the null data a refused null delete kept below its marker", func() {
+	const chunk = 4096
+	var (
+		c     *fakerados.Cluster
+		ac    *aroundCluster
+		hooks *writeHooks
+		s     *driver.Store
+		env   *op.Env
+		rec   *op.BucketRecord
+		alice op.Identity
+		clock atomic.Int64
+		shard string
+		// body is the null data, with tails; retainUntil, an hour after the
+		// specs' start, is its COMPLIANCE retention's date; null names it.
+		body        string
+		retainUntil time.Time
+		null        meta.ObjKey
+	)
+	now := func() time.Time { return time.Unix(0, clock.Load()).UTC() }
+	version := func(instance string) meta.ObjKey { return meta.ObjKey{Name: "k", Instance: instance} }
+
+	// setFlags stores the bucket's flags with set added and clear taken away,
+	// as a bucket metadata write does, and reads its record again.
+	setFlags := func(ctx context.Context, set, clear uint32) {
+		GinkgoHelper()
+		rec.Info.Flags = rec.Info.Flags&^clear | set
+		Expect(s.PutBucketInfo(ctx, rec)).To(Succeed())
+		var err error
+		rec, err = s.GetBucket(ctx, "", "locked")
+		Expect(err).NotTo(HaveOccurred())
+	}
+	// open opens the store at r over a fresh cluster, with chunks small enough
+	// that the null data has tails and the bucket pass specs' lifecycle day,
+	// and creates the bucket, its versioning never enabled.
+	open := func(ctx context.Context, r denc.Release) {
+		GinkgoHelper()
+		start := time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)
+		clock.Store(start.UnixNano())
+		body, retainUntil, null = strings.Repeat("n", 3*chunk), start.Add(time.Hour), version(meta.NullInstance)
+		c = newPutCluster()
+		c.SetClock(now)
+		hooks = &writeHooks{}
+		ac = &aroundCluster{Cluster: c}
+		ac.set(hooks.around)
+		var err error
+		s, err = driver.Open(ctx, ac, conf(map[string]string{
+			"rgw_cache_enabled": "false", "rgw_max_chunk_size": "4096", "rgw_obj_stripe_size": "4096",
+			"rgw_lc_debug_interval": "10", "rgw_lc_max_objs": "1",
+		}), driver.Options{Release: &r})
+		Expect(err).NotTo(HaveOccurred())
+		driver.SetClock(s, now)
+		s.SetReshardWaitForTest(0)
+		driver.SetCondSleepForTest(s, func(context.Context, time.Duration) error { return nil })
+		DeferCleanup(s.Close)
+		DeferCleanup(func() {
+			ac.set(nil)
+			settle(s)
+		})
+		env = s.Env()
+		env.Authz = op.OwnerOnly{}
+		env.Now = now
+		u := meta.NewUserInfo()
+		u.UserID, u.DisplayName = meta.UserID{ID: "alice"}, "Alice"
+		alice = op.Identity{User: &u, Owner: initiator, OpMask: op.OpTypeAll}
+		rec, err = s.CreateBucket(ctx, op.CreateBucketParams{
+			Name: "locked", Owner: initiator, Zonegroup: "zg-ceph-objectstore",
+			Placement: meta.PlacementRule{Name: "default-placement"},
+			Attrs:     attrsWithACL(initiator), Exclusive: true,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		shard = indexShardOID(rec, "k")
+	}
+	put := func(ctx context.Context, key meta.ObjKey, data string) {
+		GinkgoHelper()
+		_, err := s.PutObject(ctx, rec, key, strings.NewReader(data), op.PutParams{Attrs: attrsWithACL(initiator), Size: int64(len(data))})
+		Expect(err).NotTo(HaveOccurred(), "the put of %v", key)
+		settle(s)
+	}
+
+	headOf := func(key meta.ObjKey) *fakerados.Object {
+		return c.Object(testDataPool, "", rec.Info.Bucket.Marker+"_"+key.OID())
+	}
+	olhHead := func() *fakerados.Object { return headOf(version("")) }
+	nullStored := func() bool { return olhHead() != nil && len(olhHead().Data) > 0 }
+	nullRecord := func() bool {
+		_, ok := c.InstanceEntry(rookIndexPool, "", shard, rgwcls.ObjKey{Name: "k"})
+		return ok
+	}
+	// recordMarked reports whether the index holds the null data's record
+	// marked as existing: what StatForRemoval reads before it judges the
+	// data's lock, and what the replay's clear reads again before it keeps
+	// the head.
+	recordMarked := func() bool {
+		en, ok := c.InstanceEntry(rookIndexPool, "", shard, rgwcls.ObjKey{Name: "k"})
+		return ok && en.Exists
+	}
+	// headHoldsNull reports whether the OLH head holds the null version's
+	// data as the replay's clear reads it, by its bytes or its manifest
+	// (heldNull): a multipart null version's head holds the manifest alone.
+	headHoldsNull := func() bool {
+		h := olhHead()
+		if h == nil {
+			return false
+		}
+		_, manifest := h.Xattrs[meta.AttrManifest]
+		return len(h.Data) > 0 || manifest
+	}
+	// nullMarker reports whether k holds the null delete marker's instance or
+	// list entry.
+	nullMarker := func() bool {
+		if _, ok := c.Entry(rookIndexPool, "", shard, rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k"}, true)); ok {
+			return true
+		}
+		for _, en := range c.ListEntries(rookIndexPool, "", shard, "k") {
+			if en.Key.Instance == "" && en.Flags&rgwcls.FlagDeleteMarker != 0 {
+				return true
+			}
+		}
+		return false
+	}
+	held := func() bool {
+		_, hold := olhHead().Xattrs[meta.AttrObjectLegalHold]
+		_, retention := olhHead().Xattrs[meta.AttrObjectRetention]
+		return hold || retention
+	}
+	versions := func(ctx context.Context) []string {
+		GinkgoHelper()
+		res, err := s.ListObjects(ctx, rec, op.ListObjectsParams{MaxKeys: 100, ListVersions: true})
+		Expect(err).NotTo(HaveOccurred())
+		return versionIDs(res.Entries)
+	}
+	tails := func(ctx context.Context) []string {
+		var out []string
+		for _, oid := range poolObjects(ctx, c, testDataPool, "") {
+			if strings.Contains(oid, "__shadow_") {
+				out = append(out, oid)
+			}
+		}
+		return out
+	}
+	queued := func() map[string]bool {
+		out := map[string]bool{}
+		for i := range 32 {
+			for _, e := range c.GCEntries(gcPoolName, gcNS, fmt.Sprintf("gc.%d", i)) {
+				for _, o := range e.Chain {
+					out[o.Key.Name] = true
+				}
+			}
+		}
+		return out
+	}
+	// check checks, after step, that the index header's count and BucketStats
+	// are the versions stored, the null data's record is in the index exactly
+	// while its head holds the data, and each tail is the stored null data's
+	// or, once that is gone, queued for the garbage collector.
+	check := func(ctx context.Context, step string) {
+		GinkgoHelper()
+		settle(s)
+		want := 0
+		if nullStored() {
+			want++
+		}
+		for _, v := range []string{"v1", "v2"} {
+			if headOf(version(v)) != nil {
+				want++
+			}
+		}
+		Expect(c.Header(rookIndexPool, "", shard).Stats[rgwcls.CategoryMain].NumEntries).To(BeEquivalentTo(want), "%s: the index header's count of the versions stored", step)
+		stats, err := s.BucketStats(ctx, rec)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(stats.NumObjects).To(BeEquivalentTo(want), "%s: BucketStats", step)
+		Expect(nullRecord()).To(Equal(nullStored()), "%s: the null data's record is in the index exactly while its head holds the data", step)
+		q := queued()
+		var unnamed []string
+		for _, t := range tails(ctx) {
+			if nullStored() == q[t] {
+				unnamed = append(unnamed, t)
+			}
+		}
+		Expect(unnamed).To(BeEmpty(), "%s: tails neither the stored null data's nor, once it is gone, queued for the garbage collector", step)
+	}
+
+	// refusedNull leaves the precondition on the bucket, versioning enabled
+	// for v1 when older, then suspended: null data with tails, and a null
+	// delete whose removal of it an attr write refused after the marker's
+	// link, its relist ended before it linked, as its gateway stopping after
+	// the refused replay's trim leaves it: here its backstop passes at once.
+	refusedNull := func(ctx context.Context, older bool) {
+		GinkgoHelper()
+		setFlags(ctx, meta.BucketVersioned, 0)
+		if older {
+			put(ctx, version("v1"), "data-v1")
+		}
+		setFlags(ctx, meta.BucketVersionsSuspended, 0)
+		put(ctx, version(""), body)
+		Expect(tails(ctx)).To(HaveLen(2), "the null data's tails")
+		expect, err := s.ReadOLHHeadForTest(ctx, rec, version(""))
+		Expect(err).NotTo(HaveOccurred())
+		hooks.add(&writeHook{match: func(w *radosclient.WriteOp) bool { return callsMethod(w.Steps(), "bucket_link_olh") }, n: 1, fn: func() {
+			h, herr := s.ReadOLHHeadForTest(ctx, rec, version(""))
+			Expect(herr).NotTo(HaveOccurred())
+			carol := encode(acl.DefaultPolicy(meta.UserOwner(meta.UserID{ID: "carol"}), "Carol"))
+			Expect(s.SetObjectAttrs(ctx, h, map[string][]byte{meta.AttrACL: carol}, nil)).To(Succeed())
+			settle(s)
+		}})
+		driver.SetRelistBackstopForTest(s, time.Nanosecond)
+		_, err = s.DeleteObject(ctx, rec, version(""), op.DeleteParams{Expect: expect})
+		Expect(err).To(MatchError(op.ErrConcurrentModification), "the refused null delete")
+		driver.SetRelistBackstopForTest(s, 0)
+		settle(s)
+		Expect(nullMarker()).To(BeTrue(), "the refused delete's marker stays")
+		Expect(nullStored()).To(BeTrue(), "the refusal kept the null data in the OLH head")
+	}
+	// enable enables the bucket's versioning, then object lock when
+	// objectLock is set.
+	enable := func(ctx context.Context, objectLock bool) {
+		GinkgoHelper()
+		setFlags(ctx, 0, meta.BucketVersionsSuspended)
+		if objectLock {
+			setFlags(ctx, meta.BucketObjLockEnabled, 0)
+		}
+	}
+	// setNull writes attrs to the null version through a write naming null,
+	// which reads the OLH head's data, as PutObjectLegalHold and
+	// PutObjectRetention naming versionId=null do while the marker is
+	// current.
+	setNull := func(ctx context.Context, attrs map[string][]byte) {
+		GinkgoHelper()
+		st, err := s.StatObject(ctx, rec, null)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(st.Exists).To(BeTrue(), "the null data, which a read naming null returns")
+		Expect(s.SetObjectAttrs(ctx, st, attrs, nil)).To(Succeed())
+		settle(s)
+	}
+	// lock puts lock on the null data: a legal hold, or a COMPLIANCE
+	// retention to retainUntil.
+	lock := func(ctx context.Context, lock string) {
+		GinkgoHelper()
+		switch lock {
+		case "legal hold":
+			setNull(ctx, map[string][]byte{meta.AttrObjectLegalHold: objectlock.EncodeLegalHold(meta.ObjectLegalHold{Status: "ON"})})
+		case "COMPLIANCE":
+			setNull(ctx, map[string][]byte{meta.AttrObjectRetention: encode(meta.ObjectRetention{Mode: "COMPLIANCE", RetainUntil: retainUntil})})
+		}
+	}
+	// unlock ends lock: the legal hold turned off, or the clock past the
+	// retention's retain-until date.
+	unlock := func(ctx context.Context, lock string) {
+		GinkgoHelper()
+		switch lock {
+		case "legal hold":
+			setNull(ctx, map[string][]byte{meta.AttrObjectLegalHold: objectlock.EncodeLegalHold(meta.ObjectLegalHold{Status: "OFF"})})
+		case "COMPLIANCE":
+			clock.Store(retainUntil.Add(time.Second).UnixNano())
+		}
+	}
+
+	// answer is a delete's answer: whether it names a delete marker, the
+	// version it names, and its error.
+	type answer struct {
+		marker  bool
+		version string
+		err     error
+	}
+	// deleteKey deletes key through DeleteObject, or a DeleteObjects key when
+	// viaMulti is set, its completions settled.
+	deleteKey := func(ctx context.Context, viaMulti bool, key meta.ObjKey) answer {
+		GinkgoHelper()
+		defer settle(s)
+		if !viaMulti {
+			r := &op.Request{Method: http.MethodDelete, Bucket: "locked", Object: key, Identity: alice, Env: env, Header: http.Header{}, Query: url.Values{}}
+			o := &op.DeleteObject{}
+			err := op.Run(ctx, o, r)
+			return answer{marker: o.DeleteMarker, version: o.VersionID, err: err}
+		}
+		var results []op.DeleteResult
+		o := &op.DeleteObjects{
+			Parse:  func([]byte) ([]op.DeleteObjectsEntry, error) { return []op.DeleteObjectsEntry{{Key: key}}, nil },
+			Status: func(err error) { Fail("the request was refused: " + err.Error()) },
+			Begin:  func() error { return nil },
+			Result: func(res op.DeleteResult) { results = append(results, res) },
+		}
+		r := &op.Request{
+			Method: http.MethodPost, Bucket: "locked", Identity: alice, Env: env,
+			Header: http.Header{"Content-Length": {"1"}}, Query: url.Values{}, Body: strings.NewReader("x"), ContentLength: 1,
+		}
+		Expect(op.Run(ctx, o, r)).To(Succeed())
+		Expect(results).To(HaveLen(1))
+		return answer{marker: results[0].DeleteMarker, version: results[0].MarkerVersionID, err: results[0].Err}
+	}
+	expectForbidden := func(viaMulti bool, a answer) {
+		GinkgoHelper()
+		Expect(a.err).To(MatchError(op.ErrAccessDenied))
+		if !viaMulti {
+			Expect(op.AsError(a.err).Message).To(Equal("forbidden by object lock"))
+		}
+	}
+	// takesMarker checks a delete's answer for the null delete marker it
+	// took, and the null data whole below it.
+	takesMarker := func(ctx context.Context, a answer, step string) {
+		GinkgoHelper()
+		Expect(a.err).NotTo(HaveOccurred(), step)
+		Expect([]any{a.marker, a.version}).To(Equal([]any{true, meta.NullInstance}), "%s: the delete marker it took", step)
+		Expect(nullMarker()).To(BeFalse(), "%s: the marker taken", step)
+		Expect(nullStored()).To(BeTrue(), "%s: the null data whole", step)
+		check(ctx, step)
+	}
+	// takesData checks a delete's answer for the null data it took.
+	takesData := func(ctx context.Context, viaMulti bool, a answer, older bool, step string) {
+		GinkgoHelper()
+		Expect(a.err).NotTo(HaveOccurred(), step)
+		Expect(a.marker).To(BeFalse(), "%s: no delete marker", step)
+		if !viaMulti {
+			Expect(a.version).To(Equal(meta.NullInstance), step)
+		}
+		Expect(nullStored()).To(BeFalse(), "%s: the null data taken", step)
+		check(ctx, step)
+		q := queued()
+		for _, t := range tails(ctx) {
+			Expect(q).To(HaveKey(t), "%s: tail %s, queued for the garbage collector", step, t)
+		}
+		want := []string{}
+		if older {
+			want = []string{"k@v1"}
+		}
+		Expect(versions(ctx)).To(Equal(want), "%s: ListObjectVersions", step)
+	}
+
+	locks := func(entry func(name, lock string) TableEntry) []TableEntry {
+		var out []TableEntry
+		for _, l := range []string{"legal hold", "COMPLIANCE", ""} {
+			name := "no lock"
+			if l != "" {
+				name = "a " + l
+			}
+			out = append(out, entry(name, l))
+		}
+		return out
+	}
+	shapes := func(entry func(name string, r denc.Release, older bool) []TableEntry) []TableEntry {
+		var out []TableEntry
+		for _, r := range []denc.Release{denc.Squid, denc.Tentacle} {
+			for _, older := range []bool{false, true} {
+				name := "the key's only version"
+				if older {
+					name = "over an older version"
+				}
+				out = append(out, entry(fmt.Sprintf("%s, on %s", name, r), r, older)...)
+			}
+		}
+		return out
+	}
+
+	DescribeTable("takes the marker, which holds no lock, then the data once its lock allows",
+		func(ctx SpecContext, r denc.Release, older, viaMulti bool, l string) {
+			open(ctx, r)
+			refusedNull(ctx, older)
+			enable(ctx, true)
+			lock(ctx, l)
+			check(ctx, "after the refused null delete")
+
+			takesMarker(ctx, deleteKey(ctx, viaMulti, null), "the first delete naming null")
+			Expect(held()).To(Equal(l != ""), "the null data's lock")
+			if l != "" {
+				expectForbidden(viaMulti, deleteKey(ctx, viaMulti, null))
+				Expect(nullStored()).To(BeTrue(), "the null data, kept under its lock")
+				check(ctx, "after the delete its lock refused")
+				unlock(ctx, l)
+			}
+			takesData(ctx, viaMulti, deleteKey(ctx, viaMulti, null), older, "the delete that takes the data")
+		},
+		shapes(func(shape string, r denc.Release, older bool) []TableEntry {
+			var out []TableEntry
+			for _, viaMulti := range []bool{false, true} {
+				via := "DeleteObject"
+				if viaMulti {
+					via = "DeleteObjects"
+				}
+				out = append(out, locks(func(name, l string) TableEntry {
+					return Entry(fmt.Sprintf("%s, %s, %s", shape, via, name), r, older, viaMulti, l)
+				})...)
+			}
+			return out
+		}),
+	)
+
+	// Another delete naming null takes the marker between the delete's check,
+	// which read the marker over held data, and its removal, which then finds
+	// the data: the removal held to the marker is refused, and the delete
+	// checks the data's lock.
+	DescribeTable("checks the data's lock when another delete takes the marker between the check and the removal",
+		func(ctx SpecContext, r denc.Release, older bool) {
+			open(ctx, r)
+			refusedNull(ctx, older)
+			enable(ctx, true)
+			lock(ctx, "legal hold")
+			env.Objects = &statHook{ObjectStore: s, fn: func() {
+				res, err := s.DeleteObject(ctx, rec, null, op.DeleteParams{})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(res.DeleteMarker).To(BeTrue(), "the other delete takes the marker")
+				settle(s)
+			}}
+			expectForbidden(false, deleteKey(ctx, false, null))
+			Expect(nullMarker()).To(BeFalse(), "the marker, taken by the other delete")
+			Expect(nullStored()).To(BeTrue(), "the null data, kept")
+			Expect(held()).To(BeTrue(), "its legal hold")
+			check(ctx, "after the delete")
+		},
+		shapes(func(shape string, r denc.Release, older bool) []TableEntry {
+			return []TableEntry{Entry(shape, r, older)}
+		}),
+	)
+
+	// A legal hold lands on the data between the delete's check, which read
+	// the marker, and its removal of the marker: the data's record is marked
+	// existing, so the replay's clear keeps the head, and the hold holds the
+	// data against the next delete.
+	DescribeTable("leaves the data, and its lock, when a hold lands between the check and the removal of the marker",
+		func(ctx SpecContext, r denc.Release, older bool) {
+			open(ctx, r)
+			refusedNull(ctx, older)
+			enable(ctx, true)
+			env.Objects = &statHook{ObjectStore: s, fn: func() { lock(ctx, "legal hold") }}
+			takesMarker(ctx, deleteKey(ctx, false, null), "the delete naming null")
+			Expect(held()).To(BeTrue(), "the hold that landed in the window")
+			env.Objects = s
+			expectForbidden(false, deleteKey(ctx, false, null))
+			Expect(nullStored() && held()).To(BeTrue(), "the null data, kept under its hold")
+			check(ctx, "after the delete the hold refused")
+		},
+		shapes(func(shape string, r denc.Release, older bool) []TableEntry {
+			return []TableEntry{Entry(shape, r, older)}
+		}),
+	)
+
+	// A null write lands between the delete's check, which read the marker,
+	// and its removal: its link takes the marker's entries, a legal hold is
+	// written to the new data, and the removal, held to the marker, finds the
+	// data, is refused, and the delete checks the new data's lock.
+	DescribeTable("checks the lock of null data written between the check and the removal",
+		func(ctx SpecContext, r denc.Release, older bool) {
+			open(ctx, r)
+			refusedNull(ctx, older)
+			enable(ctx, true)
+			suspended := *rec
+			suspended.Info.Flags |= meta.BucketVersionsSuspended
+			env.Objects = &statHook{ObjectStore: s, fn: func() {
+				_, err := s.PutObject(ctx, &suspended, version(""), strings.NewReader("newer"), op.PutParams{Attrs: attrsWithACL(initiator), Size: 5})
+				Expect(err).NotTo(HaveOccurred(), "the null write in the window")
+				settle(s)
+				lock(ctx, "legal hold")
+			}}
+			expectForbidden(false, deleteKey(ctx, false, null))
+			Expect(nullMarker()).To(BeFalse(), "the marker, taken by the null write's link")
+			Expect(olhHead()).NotTo(BeNil())
+			Expect(olhHead().Data).To(Equal([]byte("newer")), "the null write's data, kept")
+			Expect(held()).To(BeTrue(), "its legal hold")
+		},
+		shapes(func(shape string, r denc.Release, older bool) []TableEntry {
+			return []TableEntry{Entry(shape, r, older)}
+		}),
+	)
+
+	// Between the delete's check, which read the marker over unlocked data,
+	// and its removal, a legal hold lands on the data and another delete
+	// naming null takes the marker: the removal, held to the marker, finds
+	// the data and is refused, and the delete checks the data's lock.
+	DescribeTable("checks the data's lock when another delete takes the marker and a hold lands between the check and the removal",
+		func(ctx SpecContext, r denc.Release, older bool) {
+			open(ctx, r)
+			refusedNull(ctx, older)
+			enable(ctx, true)
+			env.Objects = &statHook{ObjectStore: s, fn: func() {
+				lock(ctx, "legal hold")
+				res, err := s.DeleteObject(ctx, rec, null, op.DeleteParams{})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(res.DeleteMarker).To(BeTrue(), "the other delete takes the marker")
+				settle(s)
+			}}
+			expectForbidden(false, deleteKey(ctx, false, null))
+			Expect(nullMarker()).To(BeFalse(), "the marker, taken by the other delete")
+			Expect(nullStored()).To(BeTrue(), "the null data, kept")
+			Expect(held()).To(BeTrue(), "its legal hold")
+			check(ctx, "after the delete")
+		},
+		shapes(func(shape string, r denc.Release, older bool) []TableEntry {
+			return []TableEntry{Entry(shape, r, older)}
+		}),
+	)
+
+	// The check reads a null delete marker whose list entry is gone, so as no
+	// version, over unlocked data whose head carries no write tag. Between the
+	// check and the removal a legal hold lands on the data, the head still
+	// carrying no write tag, and another delete naming null takes the marker.
+	// The removal, held to no version, finds the data: the empty write tag it
+	// holds matches the head's absent one, so only its refusal of data the
+	// check did not read keeps the data, and the delete then checks its lock.
+	DescribeTable("checks the data's lock when another delete takes an unlisted marker and a hold lands, on a head with no write tag, between the check and the removal",
+		func(ctx SpecContext, r denc.Release, older bool) {
+			open(ctx, r)
+			refusedNull(ctx, older)
+			enable(ctx, true)
+			delete(olhHead().Xattrs, meta.AttrIDTag)
+			marker, ok := c.Entry(rookIndexPool, "", shard, rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k"}, true))
+			Expect(ok).To(BeTrue(), "the null marker's instance entry")
+			listKey := rgwcls.ListIndexKey(marker.Key, marker.VersionedEpoch)
+			Expect(c.Object(rookIndexPool, "", shard).Omap).To(HaveKey(listKey), "the null marker's list entry")
+			delete(c.Object(rookIndexPool, "", shard).Omap, listKey)
+			st, err := s.StatForRemoval(ctx, rec, null)
+			Expect(err).NotTo(HaveOccurred())
+			Expect([]bool{st.Exists, st.DeleteMarker}).To(Equal([]bool{false, false}), "an unlisted marker reads as no version")
+			env.Objects = &statHook{ObjectStore: s, fn: func() {
+				olhHead().Xattrs[meta.AttrObjectLegalHold] = objectlock.EncodeLegalHold(meta.ObjectLegalHold{Status: "ON"})
+				res, derr := s.DeleteObject(ctx, rec, null, op.DeleteParams{})
+				Expect(derr).NotTo(HaveOccurred())
+				Expect(res.DeleteMarker).To(BeTrue(), "the other delete takes the marker")
+				settle(s)
+			}}
+			a := deleteKey(ctx, false, null)
+			Expect(nullStored()).To(BeTrue(), "the null data, kept under its legal hold")
+			Expect(held()).To(BeTrue(), "its legal hold")
+			expectForbidden(false, a)
+		},
+		shapes(func(shape string, r denc.Release, older bool) []TableEntry {
+			return []TableEntry{Entry(shape, r, older)}
+		}),
+	)
+
+	// Another gateway's suspended delete links the null delete marker over
+	// the null data, which no lock holds, between the delete's check, which
+	// read the data, and its removal, which then finds the marker: the
+	// removal held to the data is refused, and the delete takes the marker in
+	// a later round. The marker's own replay removed the data.
+	DescribeTable("takes a null delete marker linked over the data between the check and the removal",
+		func(ctx SpecContext, r denc.Release, older bool) {
+			open(ctx, r)
+			setFlags(ctx, meta.BucketVersioned, 0)
+			if older {
+				put(ctx, version("v1"), "data-v1")
+			}
+			setFlags(ctx, meta.BucketVersionsSuspended, 0)
+			put(ctx, version(""), body)
+			enable(ctx, true)
+			suspended := *rec
+			suspended.Info.Flags |= meta.BucketVersionsSuspended
+			env.Objects = &statHook{ObjectStore: s, fn: func() {
+				res, err := s.DeleteObject(ctx, &suspended, version(""), op.DeleteParams{})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(res.DeleteMarker).To(BeTrue(), "the null delete marker linked over the data")
+				settle(s)
+			}}
+			a := deleteKey(ctx, false, null)
+			Expect(a.err).NotTo(HaveOccurred())
+			Expect([]any{a.marker, a.version}).To(Equal([]any{true, meta.NullInstance}), "the marker, taken in a later round")
+			Expect(nullMarker()).To(BeFalse(), "the marker taken")
+			Expect(nullStored()).To(BeFalse(), "the null data, which the marker's replay removed")
+			check(ctx, "after the delete")
+		},
+		shapes(func(shape string, r denc.Release, older bool) []TableEntry {
+			return []TableEntry{Entry(shape, r, older)}
+		}),
+	)
+
+	// The null delete marker expires: in the null-only shape, where the
+	// listing shows the marker alone, by ExpiredObjectDeleteMarker, and over
+	// an older version, once a newer version is written, by the noncurrent
+	// expiration, which takes v1 too. The data's record is marked existing, so
+	// the marker goes whatever locks the data. The pass runs within
+	// unlistedSettle of the refused delete's record, so it lists nothing again
+	// from it.
+	DescribeTable("lifecycle removes the marker and leaves the data whole",
+		func(ctx SpecContext, r denc.Release, older, objectLock bool, l string) {
+			open(ctx, r)
+			refusedNull(ctx, older)
+			enable(ctx, objectLock)
+			lock(ctx, l)
+			rule := lifecycle.Rule{ID: "markers", Status: "Enabled", DMExpiration: true}
+			if older {
+				put(ctx, version("v2"), "data-v2")
+				rule = lifecycle.Rule{ID: "noncurrent", Status: "Enabled", NoncurExpiration: lifecycle.Expiration{Days: "1"}}
+			}
+			Expect(s.PutBucketAttrs(ctx, rec, map[string][]byte{op.AttrLC: lcAttr(rule)}, nil)).To(Succeed())
+			var err error
+			rec, err = s.GetBucket(ctx, "", "locked")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(s.SetEntry(ctx, rec)).To(Succeed())
+			check(ctx, "before the pass")
+			clock.Add(int64(2 * lcDay))
+			h := s.LCHarnessForTest(now)
+			h.SetNotifier(&lifecyclefakes.FakeNotifier{})
+			Expect(h.RunForTest(ctx, ":locked:"+rec.Info.Bucket.Marker)).To(Succeed())
+			settle(s)
+			Expect(nullMarker()).To(BeFalse(), "the marker removed")
+			Expect(nullStored()).To(BeTrue(), "the null data whole")
+			Expect(held()).To(Equal(l != ""), "the null data's lock")
+			check(ctx, "after the pass")
+			want := []string{}
+			if older {
+				want = []string{"k@v2"}
+			}
+			Expect(versions(ctx)).To(Equal(want), "ListObjectVersions: the null data unlisted")
+		},
+		shapes(func(shape string, r denc.Release, older bool) []TableEntry {
+			var out []TableEntry
+			for _, objectLock := range []bool{true, false} {
+				bucket := "with object lock"
+				if !objectLock {
+					bucket = "without object lock"
+				}
+				for _, l := range []string{"legal hold", ""} {
+					name := "no lock"
+					if l != "" {
+						name = "a legal hold"
+					}
+					out = append(out, Entry(fmt.Sprintf("%s, %s, %s", shape, bucket, name), r, older, objectLock, l))
+				}
+			}
+			return out
+		}),
+	)
+
+	// A delete naming no version on the bucket stored as suspended again
+	// writes the null delete marker, which replaces the marker's entry and
+	// logs the null data's removal, so it checks the data's lock, read as
+	// StatObject reads null, the head first.
+	DescribeTable("checks the data's lock for a delete naming no version on the bucket stored as suspended",
+		func(ctx SpecContext, r denc.Release, older bool) {
+			open(ctx, r)
+			refusedNull(ctx, older)
+			enable(ctx, true)
+			lock(ctx, "legal hold")
+			setFlags(ctx, meta.BucketVersionsSuspended, 0)
+			expectForbidden(false, deleteKey(ctx, false, version("")))
+			Expect(nullMarker()).To(BeTrue(), "the marker kept")
+			Expect(nullStored()).To(BeTrue(), "the null data kept")
+			check(ctx, "after the delete")
+		},
+		shapes(func(shape string, r denc.Release, older bool) []TableEntry {
+			return []TableEntry{Entry(shape, r, older)}
+		}),
+	)
+
+	DescribeTable("takes the marker, then the data, whatever lock the data carries, on a bucket without object lock, as before",
+		func(ctx SpecContext, r denc.Release, older bool) {
+			open(ctx, r)
+			refusedNull(ctx, older)
+			enable(ctx, false)
+			lock(ctx, "legal hold")
+			takesMarker(ctx, deleteKey(ctx, false, null), "the first delete naming null")
+			takesData(ctx, false, deleteKey(ctx, false, null), older, "the second delete naming null")
+		},
+		shapes(func(shape string, r denc.Release, older bool) []TableEntry {
+			return []TableEntry{Entry(shape, r, older)}
+		}),
+	)
+
+	DescribeTable("takes the null delete marker of a key whose head holds no null data, as before",
+		func(ctx SpecContext, r denc.Release) {
+			open(ctx, r)
+			setFlags(ctx, meta.BucketVersioned, 0)
+			put(ctx, version("v1"), "data-v1")
+			setFlags(ctx, meta.BucketVersionsSuspended, 0)
+			res, err := s.DeleteObject(ctx, rec, version(""), op.DeleteParams{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.DeleteMarker).To(BeTrue())
+			settle(s)
+			Expect(nullStored()).To(BeFalse(), "the OLH head holds no null data")
+			enable(ctx, true)
+			a := deleteKey(ctx, false, null)
+			Expect(a.err).NotTo(HaveOccurred())
+			Expect([]any{a.marker, a.version}).To(Equal([]any{true, meta.NullInstance}))
+			Expect(nullMarker()).To(BeFalse())
+			Expect(versions(ctx)).To(Equal([]string{"k@v1"}))
+			check(ctx, "after the delete")
+		},
+		Entry("on squid", denc.Squid),
+		Entry("on tentacle", denc.Tentacle),
+	)
+
+	DescribeTable("checks the lock of a plain key's null version and takes it once the lock allows, as before",
+		func(ctx SpecContext, r denc.Release) {
+			open(ctx, r)
+			put(ctx, version(""), body)
+			setFlags(ctx, meta.BucketVersioned|meta.BucketObjLockEnabled, 0)
+			_, olh := olhHead().Xattrs[meta.AttrOLHVer]
+			Expect(olh).To(BeFalse(), "a plain head")
+			lock(ctx, "legal hold")
+			expectForbidden(false, deleteKey(ctx, false, null))
+			Expect(nullStored()).To(BeTrue(), "kept under its hold")
+			unlock(ctx, "legal hold")
+			a := deleteKey(ctx, false, null)
+			Expect(a.err).NotTo(HaveOccurred())
+			Expect(a.marker).To(BeFalse())
+			Expect(olhHead()).To(BeNil(), "the plain object removed")
+			Expect(c.Header(rookIndexPool, "", shard).Stats[rgwcls.CategoryMain].NumEntries).To(BeZero())
+		},
+		Entry("on squid", denc.Squid),
+		Entry("on tentacle", denc.Tentacle),
+	)
+
+	// StatForRemoval makes StatObject's reads, and index reads beyond them
+	// only for null named on an OLH head that holds null data:
+	// read_key_entry's, up to three, the plain key, then the null delete
+	// marker's and, when it is absent, the null data's, and for a marker the
+	// read of its list entry in place of the third and the read of the null
+	// data's record.
+	DescribeTable("reads as StatObject does but for null on an OLH head holding null data, with up to four index reads more",
+		func(ctx SpecContext, r denc.Release) {
+			open(ctx, r)
+			put(ctx, meta.ObjKey{Name: "plain"}, "plain-data")
+			setFlags(ctx, meta.BucketVersioned, 0)
+			for _, name := range []string{"marker", "data"} {
+				put(ctx, meta.ObjKey{Name: name, Instance: "v1"}, "data-v1")
+			}
+			setFlags(ctx, meta.BucketVersionsSuspended, 0)
+			_, err := s.DeleteObject(ctx, rec, meta.ObjKey{Name: "marker"}, op.DeleteParams{})
+			Expect(err).NotTo(HaveOccurred())
+			put(ctx, meta.ObjKey{Name: "data"}, "null-data")
+			refusedNull(ctx, false)
+			enable(ctx, true)
+
+			var reads, indexReads atomic.Int32
+			ac.setBeforeRead(func(r *radosclient.ReadOp) {
+				reads.Add(1)
+				if callsMethod(r.Steps(), "bi_get") {
+					indexReads.Add(1)
+				}
+			})
+			DeferCleanup(func() { ac.setBeforeRead(nil) })
+			count := func(read func(context.Context, *op.BucketRecord, meta.ObjKey) (*op.ObjectState, error), key meta.ObjKey) (*op.ObjectState, int32, int32) {
+				GinkgoHelper()
+				reads.Store(0)
+				indexReads.Store(0)
+				st, rerr := read(ctx, rec, key)
+				Expect(rerr).NotTo(HaveOccurred())
+				return st, reads.Load(), indexReads.Load()
+			}
+			for _, k := range []struct {
+				key   meta.ObjKey
+				more  int32
+				state []bool
+			}{
+				{meta.ObjKey{Name: "plain", Instance: meta.NullInstance}, 0, []bool{true, false}},
+				{meta.ObjKey{Name: "marker", Instance: meta.NullInstance}, 0, []bool{false, true}},
+				{meta.ObjKey{Name: "marker", Instance: "v1"}, 0, []bool{true, false}},
+				{meta.ObjKey{Name: "data", Instance: meta.NullInstance}, 3, []bool{true, false}},
+				{null, 4, []bool{false, true}},
+			} {
+				stat, statReads, statIndex := count(s.StatObject, k.key)
+				st, removalReads, removalIndex := count(s.StatForRemoval, k.key)
+				Expect(removalIndex-statIndex).To(Equal(k.more), "%v: the index reads beyond StatObject's", k.key)
+				Expect(removalReads-statReads).To(Equal(k.more), "%v: every read beyond StatObject's is an index read", k.key)
+				Expect([]bool{st.Exists, st.DeleteMarker}).To(Equal(k.state), "%v: what StatForRemoval answers", k.key)
+				if k.more == 0 || st.Exists {
+					Expect([]any{st.Exists, st.DeleteMarker, st.Epoch, st.ETag, st.VersionedEpoch}).To(Equal([]any{stat.Exists, stat.DeleteMarker, stat.Epoch, stat.ETag, stat.VersionedEpoch}),
+						"%v: StatObject's answer", k.key)
+				}
+			}
+			stat, err := s.StatObject(ctx, rec, null)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(stat.Exists).To(BeTrue(), "StatObject, which GET and HEAD read, still answers null with the head's data")
+		},
+		Entry("on squid", denc.Squid),
+		Entry("on tentacle", denc.Tentacle),
+	)
+
+	// noRecord leaves, on the suspended bucket, null data in the OLH head
+	// below the null delete marker with no record of it marked as existing:
+	// a null write over the marker whose index completion fails with fail
+	// answers its error and leaves its data in the head, the index holding no
+	// record of it (ENOSPC) or one not marked as existing (a timeout). The
+	// marker is the key's only version, or lies over v1 when older.
+	noRecord := func(ctx context.Context, older bool, fail error) {
+		GinkgoHelper()
+		setFlags(ctx, meta.BucketVersioned, 0)
+		if older {
+			put(ctx, version("v1"), "data-v1")
+		}
+		setFlags(ctx, meta.BucketVersionsSuspended, 0)
+		if !older {
+			put(ctx, version(""), "first")
+		}
+		res, err := s.DeleteObject(ctx, rec, version(""), op.DeleteParams{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.DeleteMarker).To(BeTrue())
+		settle(s)
+		Expect(nullStored()).To(BeFalse(), "no null data below the marker")
+		var failed atomic.Bool
+		ac.set(func(w *radosclient.WriteOp, send sendFunc) (uint64, error) {
+			if callsMethod(w.Steps(), "bucket_complete_op") && failed.CompareAndSwap(false, true) {
+				return 0, fail
+			}
+			return send()
+		})
+		_, err = s.PutObject(ctx, rec, version(""), strings.NewReader(body), op.PutParams{Attrs: attrsWithACL(initiator), Size: int64(len(body))})
+		Expect(err).To(HaveOccurred(), "the null write whose index completion failed")
+		settle(s)
+		ac.set(hooks.around)
+		Expect(failed.Load()).To(BeTrue())
+		Expect(nullStored()).To(BeTrue(), "the failed write's data stays in the OLH head")
+		Expect(nullMarker()).To(BeTrue(), "the marker stays")
+		Expect(recordMarked()).To(BeFalse(), "no record of the null data marked as existing")
+	}
+	heldStored := func() bool { return olhHead() != nil && nullStored() && held() }
+	legalHold := func() map[string][]byte {
+		return map[string][]byte{meta.AttrObjectLegalHold: objectlock.EncodeLegalHold(meta.ObjectLegalHold{Status: "ON"})}
+	}
+	// lockUncompleted writes attrs, a lock, to versionId=null over noRecord's
+	// data, its head write landing and its index completion failing with
+	// ENOSPC, so no record of the data is marked as existing still.
+	lockUncompleted := func(ctx context.Context, attrs map[string][]byte) {
+		GinkgoHelper()
+		var failed atomic.Bool
+		ac.set(func(w *radosclient.WriteOp, send sendFunc) (uint64, error) {
+			if callsMethod(w.Steps(), "bucket_complete_op") && failed.CompareAndSwap(false, true) {
+				return 0, radosclient.ErrNoSpace
+			}
+			return hooks.around(w, send)
+		})
+		setNull(ctx, attrs)
+		ac.set(hooks.around)
+		Expect(failed.Load()).To(BeTrue(), "the hold's index completion failed")
+		Expect(recordMarked()).To(BeFalse(), "still no record of the null data marked as existing")
+	}
+	// holdUncompleted is lockUncompleted with a legal hold.
+	holdUncompleted := func(ctx context.Context) {
+		GinkgoHelper()
+		lockUncompleted(ctx, legalHold())
+	}
+
+	// A legal hold is written to versionId=null over noRecord's data, its head
+	// write landing. Its index completion, which marks a record existing and
+	// which SetObjectAttrs awaits but only logs the failure of, "failed" with
+	// ENOSPC, the hold answered as written; is "in flight", the attack running
+	// after the hold's head write and before its completion; or "landed"
+	// before the attack. The attack is a delete naming null or a lifecycle
+	// pass with an ExpiredObjectDeleteMarker rule. While no record of the data
+	// is marked existing, the marker's removal would clear the data with the
+	// head, so the attack judges the data's lock: the delete is refused and
+	// the pass keeps the marker. Once the hold's completion has marked the
+	// record existing, the attack takes the marker alone. Either way the data
+	// stays with its hold.
+	DescribeTable("keeps the held null data of a write that never completed, below the null delete marker",
+		func(ctx SpecContext, r denc.Release, fail error, completion string, viaLC bool) {
+			open(ctx, r)
+			noRecord(ctx, false, fail)
+			enable(ctx, true)
+			if viaLC {
+				Expect(s.PutBucketAttrs(ctx, rec, map[string][]byte{op.AttrLC: lcAttr(lifecycle.Rule{ID: "markers", Status: "Enabled", DMExpiration: true})}, nil)).To(Succeed())
+				var err error
+				rec, err = s.GetBucket(ctx, "", "locked")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(s.SetEntry(ctx, rec)).To(Succeed())
+				clock.Add(int64(2 * lcDay))
+			}
+			// attack waits for no completion: it may run inside the hold's
+			// request.
+			var answered *answer
+			attack := func() {
+				if viaLC {
+					h := s.LCHarnessForTest(now)
+					h.SetNotifier(&lifecyclefakes.FakeNotifier{})
+					Expect(h.RunForTest(ctx, ":locked:"+rec.Info.Bucket.Marker)).To(Succeed())
+					return
+				}
+				dr := &op.Request{Method: http.MethodDelete, Bucket: "locked", Object: null, Identity: alice, Env: env, Header: http.Header{}, Query: url.Values{}}
+				o := &op.DeleteObject{}
+				err := op.Run(ctx, o, dr)
+				answered = &answer{marker: o.DeleteMarker, version: o.VersionID, err: err}
+			}
+			st, err := s.StatObject(ctx, rec, null)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(st.Exists).To(BeTrue(), "a read naming null returns the data")
+			var once atomic.Bool
+			if completion != "landed" {
+				ac.set(func(w *radosclient.WriteOp, send sendFunc) (uint64, error) {
+					if !callsMethod(w.Steps(), "bucket_complete_op") || !once.CompareAndSwap(false, true) {
+						return send()
+					}
+					if completion == "failed" {
+						return 0, radosclient.ErrNoSpace
+					}
+					Expect(olhHead().Xattrs).To(HaveKey(meta.AttrObjectLegalHold), "the hold's head write has landed")
+					attack()
+					return send()
+				})
+			}
+			Expect(s.SetObjectAttrs(ctx, st, legalHold(), nil)).To(Succeed(), "the legal hold is answered as written")
+			settle(s)
+			ac.set(hooks.around)
+			if completion != "landed" {
+				Expect(once.Load()).To(BeTrue(), "the hold's index completion was met")
+			}
+			if completion != "in flight" {
+				Expect(heldStored()).To(BeTrue(), "the legal hold is on the null data")
+				attack()
+			}
+			settle(s)
+			recorded := completion == "landed"
+			switch {
+			case viaLC:
+				Expect(nullMarker()).To(Equal(!recorded), "the marker, kept by the data's lock while no record is marked existing")
+			case recorded:
+				Expect(answered).NotTo(BeNil())
+				Expect(answered.err).NotTo(HaveOccurred())
+				Expect([]any{answered.marker, answered.version}).To(Equal([]any{true, meta.NullInstance}), "the marker taken")
+				Expect(nullMarker()).To(BeFalse(), "the marker taken")
+			default:
+				Expect(answered).NotTo(BeNil())
+				expectForbidden(false, *answered)
+				Expect(nullMarker()).To(BeTrue(), "the marker, kept while the data's lock holds")
+			}
+			Expect(heldStored()).To(BeTrue(), "the null data, kept under its legal hold")
+		},
+		func() []TableEntry {
+			var out []TableEntry
+			for _, r := range []denc.Release{denc.Squid, denc.Tentacle} {
+				for _, f := range indexFailures {
+					for _, completion := range []string{"failed", "in flight", "landed"} {
+						for _, viaLC := range []bool{false, true} {
+							via := "a delete naming null"
+							if viaLC {
+								via = "lifecycle's ExpiredObjectDeleteMarker"
+							}
+							out = append(out, Entry(fmt.Sprintf("on %s, the write's completion failing with %s, the hold's completion %s, %s", r, f.name, completion, via), r, f.err, completion, viaLC))
+						}
+					}
+				}
+			}
+			return out
+		}(),
+	)
+
+	// noRecord's state over v1 with a legal hold on the data. With no record
+	// of the data marked existing the delete naming null is refused and the
+	// marker stays current; once the hold's completion has marked the record
+	// existing the delete takes the marker and v1 is current. The later
+	// delete of v1 takes v1 alone, its replay's clear keeping the head.
+	DescribeTable("keeps the held null data of a write that never completed, below the null delete marker and over an older version",
+		func(ctx SpecContext, r denc.Release, completion string) {
+			open(ctx, r)
+			noRecord(ctx, true, radosclient.ErrNoSpace)
+			enable(ctx, true)
+			st, err := s.StatObject(ctx, rec, null)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(st.Exists).To(BeTrue(), "a read naming null returns the data")
+			if completion != "landed" {
+				var once atomic.Bool
+				ac.set(func(w *radosclient.WriteOp, send sendFunc) (uint64, error) {
+					if callsMethod(w.Steps(), "bucket_complete_op") && once.CompareAndSwap(false, true) {
+						return 0, radosclient.ErrNoSpace
+					}
+					return send()
+				})
+			}
+			Expect(s.SetObjectAttrs(ctx, st, legalHold(), nil)).To(Succeed())
+			settle(s)
+			ac.set(hooks.around)
+			Expect(heldStored()).To(BeTrue(), "the legal hold is on the null data")
+			a := deleteKey(ctx, false, null)
+			if completion == "landed" {
+				Expect(a.err).NotTo(HaveOccurred())
+				Expect([]any{a.marker, a.version}).To(Equal([]any{true, meta.NullInstance}), "the marker taken")
+			} else {
+				expectForbidden(false, a)
+			}
+			Expect(nullMarker()).To(Equal(completion != "landed"), "the marker, kept while no record is marked existing")
+			Expect(heldStored()).To(BeTrue(), "the null data, kept under its legal hold, after the delete naming null")
+			a = deleteKey(ctx, false, version("v1"))
+			Expect(a.err).NotTo(HaveOccurred(), "the delete of v1")
+			Expect(headOf(version("v1"))).To(BeNil(), "v1 taken")
+			Expect(heldStored()).To(BeTrue(), "the null data, kept under its legal hold")
+		},
+		Entry("on squid, the hold's completion failed", denc.Squid, "failed"),
+		Entry("on tentacle, the hold's completion failed", denc.Tentacle, "failed"),
+		Entry("on squid, the hold's completion landed", denc.Squid, "landed"),
+		Entry("on tentacle, the hold's completion landed", denc.Tentacle, "landed"),
+	)
+
+	// noRecord's data under a legal hold, below the null delete marker, met
+	// by a removal of the marker that judged no lock of the data: a delete
+	// that checked nothing, as a request whose bucket record predates object
+	// lock sends it; lifecycle on a bucket without object lock; or a delete
+	// through the op layer whose check read the data unlocked, the hold
+	// landing between its check and its removal. Over v1, the marker's
+	// removal makes v1 current, and the clear comes with the later delete of
+	// v1. The replay's clear keeps the held data whatever its record says.
+	DescribeTable("the replay's clear keeps null data under a lock, though no record of it is marked existing",
+		func(ctx SpecContext, r denc.Release, fail error, older bool, via string) {
+			open(ctx, r)
+			noRecord(ctx, older, fail)
+			enable(ctx, via != "lifecycle on a bucket without object lock")
+			if via != "the hold landing between the check and the removal" {
+				holdUncompleted(ctx)
+			}
+			switch via {
+			case "a delete that checked nothing":
+				res, err := s.DeleteObject(ctx, rec, null, op.DeleteParams{})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(res.DeleteMarker).To(BeTrue(), "the marker taken")
+			case "lifecycle on a bucket without object lock":
+				Expect(s.PutBucketAttrs(ctx, rec, map[string][]byte{op.AttrLC: lcAttr(lifecycle.Rule{ID: "markers", Status: "Enabled", DMExpiration: true})}, nil)).To(Succeed())
+				var err error
+				rec, err = s.GetBucket(ctx, "", "locked")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(s.SetEntry(ctx, rec)).To(Succeed())
+				clock.Add(int64(2 * lcDay))
+				h := s.LCHarnessForTest(now)
+				h.SetNotifier(&lifecyclefakes.FakeNotifier{})
+				Expect(h.RunForTest(ctx, ":locked:"+rec.Info.Bucket.Marker)).To(Succeed())
+			case "the hold landing between the check and the removal":
+				env.Objects = &statHook{ObjectStore: s, fn: func() { holdUncompleted(ctx) }}
+				takesMarkerOnly := deleteKey(ctx, false, null)
+				Expect(takesMarkerOnly.err).NotTo(HaveOccurred())
+				Expect([]any{takesMarkerOnly.marker, takesMarkerOnly.version}).To(Equal([]any{true, meta.NullInstance}), "the marker taken")
+			}
+			settle(s)
+			Expect(nullMarker()).To(BeFalse(), "the marker taken")
+			Expect(heldStored()).To(BeTrue(), "the null data, kept under its legal hold")
+			if older {
+				res, err := s.DeleteObject(ctx, rec, version("v1"), op.DeleteParams{})
+				Expect(err).NotTo(HaveOccurred(), "the delete of v1, then the key's last listed version")
+				Expect(res.VersionID).To(Equal("v1"))
+				settle(s)
+				Expect(headOf(version("v1"))).To(BeNil(), "v1 taken")
+				Expect(heldStored()).To(BeTrue(), "the null data, kept under its legal hold, after the clear v1's delete reached")
+			}
+		},
+		func() []TableEntry {
+			var out []TableEntry
+			for _, r := range []denc.Release{denc.Squid, denc.Tentacle} {
+				for _, f := range indexFailures {
+					for _, older := range []bool{false, true} {
+						shape := "the key's only version"
+						if older {
+							shape = "over an older version"
+						}
+						for _, via := range []string{"a delete that checked nothing", "lifecycle on a bucket without object lock", "the hold landing between the check and the removal"} {
+							if older && via == "lifecycle on a bucket without object lock" {
+								continue
+							}
+							out = append(out, Entry(fmt.Sprintf("on %s, %s, the write's completion failing with %s, %s", r, shape, f.name, via), r, f.err, older, via))
+						}
+					}
+				}
+			}
+			return out
+		}(),
+	)
+
+	// A legal hold lands on noRecord's data, which no lock held when the
+	// replay read the head, between that read and the clear's removal of the
+	// head: the removal, held to the write tag the replay read, is refused,
+	// and the trim takes the clear's place.
+	DescribeTable("the replay's clear is held to the write tag it read",
+		func(ctx SpecContext, r denc.Release, fail error) {
+			open(ctx, r)
+			noRecord(ctx, false, fail)
+			enable(ctx, true)
+			ran := false
+			hooks.add(&writeHook{match: func(w *radosclient.WriteOp) bool {
+				return slices.ContainsFunc(w.Steps(), func(st radosclient.Step) bool {
+					_, ok := st.(*radosclient.RemoveStep)
+					return ok
+				})
+			}, n: 1, before: true, fn: func() {
+				ran = true
+				Expect(heldStored()).To(BeFalse(), "no lock on the data when the replay read the head")
+				setNull(ctx, legalHold())
+			}})
+			res, err := s.DeleteObject(ctx, rec, null, op.DeleteParams{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.DeleteMarker).To(BeTrue(), "the marker taken")
+			settle(s)
+			Expect(ran).To(BeTrue(), "the clear's removal was met")
+			Expect(heldStored()).To(BeTrue(), "the null data, kept under its legal hold")
+		},
+		Entry("on squid, ENOSPC", denc.Squid, radosclient.ErrNoSpace),
+		Entry("on tentacle, ENOSPC", denc.Tentacle, radosclient.ErrNoSpace),
+		Entry("on squid, a timeout", denc.Squid, radosclient.ErrTimedOut),
+		Entry("on tentacle, a timeout", denc.Tentacle, radosclient.ErrTimedOut),
+	)
+
+	// With no lock on noRecord's data, the delete naming null takes the
+	// marker and the replay's clear takes the head with the data, as
+	// radosgw's delete of null unlinks the marker and clears the OLH.
+	DescribeTable("takes the marker and clears the head of unlocked null data no record of which is marked existing",
+		func(ctx SpecContext, r denc.Release, fail error) {
+			open(ctx, r)
+			noRecord(ctx, false, fail)
+			enable(ctx, true)
+			a := deleteKey(ctx, false, null)
+			Expect(a.err).NotTo(HaveOccurred())
+			Expect([]any{a.marker, a.version}).To(Equal([]any{true, meta.NullInstance}), "the marker taken")
+			Expect(olhHead()).To(BeNil(), "the OLH head, with the data, cleared")
+		},
+		Entry("on squid, ENOSPC", denc.Squid, radosclient.ErrNoSpace),
+		Entry("on tentacle, ENOSPC", denc.Tentacle, radosclient.ErrNoSpace),
+		Entry("on squid, a timeout", denc.Squid, radosclient.ErrTimedOut),
+		Entry("on tentacle, a timeout", denc.Tentacle, radosclient.ErrTimedOut),
+	)
+
+	// rgw-go versions no namespaced key (completePlain), so no namespaced
+	// head carries OLH attrs; one is made so by hand here, below the name a
+	// null delete marker of the default namespace shares. StatForRemoval of
+	// its null version reads its own name's entry, its data, and not the
+	// marker.
+	DescribeTable("reads the index entry of a namespaced key's own name",
+		func(ctx SpecContext, r denc.Release) {
+			open(ctx, r)
+			setFlags(ctx, meta.BucketVersioned, 0)
+			setFlags(ctx, meta.BucketVersionsSuspended, 0)
+			put(ctx, version(""), "first")
+			res, err := s.DeleteObject(ctx, rec, version(""), op.DeleteParams{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.DeleteMarker).To(BeTrue(), "the null marker of the default namespace's k")
+			settle(s)
+			ns := meta.ObjKey{Name: "k", NS: "x"}
+			put(ctx, ns, "namespaced")
+			nsHead := headOf(ns)
+			Expect(nsHead).NotTo(BeNil(), "the namespaced head")
+			nsHead.Xattrs[meta.AttrOLHVer] = []byte("1")
+			ns.Instance = meta.NullInstance
+			st, err := s.StatForRemoval(ctx, rec, ns)
+			Expect(err).NotTo(HaveOccurred())
+			Expect([]bool{st.Exists, st.DeleteMarker}).To(Equal([]bool{true, false}), "the namespaced key's own data, not the other name's marker")
+		},
+		Entry("on squid", denc.Squid),
+		Entry("on tentacle", denc.Tentacle),
+	)
+
+	// noRecord's data under a GOVERNANCE retention, below the null delete
+	// marker, no record of it marked existing: the marker's removal would
+	// clear the data with the head, so a delete naming null is checked as a
+	// delete of the data. Without the bypass it is refused; with the bypass,
+	// which the bucket's owner is allowed, it takes the marker and the
+	// replay's clear takes the data.
+	DescribeTable("checks a GOVERNANCE retention on null data no record of which is marked existing against the request's bypass",
+		func(ctx SpecContext, r denc.Release, fail error, viaMulti, header bool) {
+			open(ctx, r)
+			noRecord(ctx, false, fail)
+			enable(ctx, true)
+			lockUncompleted(ctx, map[string][]byte{meta.AttrObjectRetention: encode(meta.ObjectRetention{Mode: "GOVERNANCE", RetainUntil: retainUntil})})
+			var a answer
+			if viaMulti {
+				var results []op.DeleteResult
+				o := &op.DeleteObjects{
+					Parse:        func([]byte) ([]op.DeleteObjectsEntry, error) { return []op.DeleteObjectsEntry{{Key: null}}, nil },
+					Status:       func(err error) { Fail("the request was refused: " + err.Error()) },
+					Begin:        func() error { return nil },
+					Result:       func(res op.DeleteResult) { results = append(results, res) },
+					BypassHeader: header,
+				}
+				mr := &op.Request{
+					Method: http.MethodPost, Bucket: "locked", Identity: alice, Env: env,
+					Header: http.Header{"Content-Length": {"1"}}, Query: url.Values{}, Body: strings.NewReader("x"), ContentLength: 1,
+				}
+				Expect(op.Run(ctx, o, mr)).To(Succeed())
+				Expect(results).To(HaveLen(1))
+				a = answer{marker: results[0].DeleteMarker, version: results[0].MarkerVersionID, err: results[0].Err}
+			} else {
+				dr := &op.Request{Method: http.MethodDelete, Bucket: "locked", Object: null, Identity: alice, Env: env, Header: http.Header{}, Query: url.Values{}}
+				o := &op.DeleteObject{BypassHeader: header}
+				err := op.Run(ctx, o, dr)
+				a = answer{marker: o.DeleteMarker, version: o.VersionID, err: err}
+			}
+			settle(s)
+			if !header {
+				expectForbidden(viaMulti, a)
+				Expect(nullMarker()).To(BeTrue(), "the marker kept")
+				Expect(heldStored()).To(BeTrue(), "the null data, kept under its retention")
+				return
+			}
+			Expect(a.err).NotTo(HaveOccurred())
+			Expect(a.marker).To(BeTrue(), "the marker taken")
+			Expect(nullMarker()).To(BeFalse(), "the marker taken")
+			Expect(olhHead()).To(BeNil(), "the OLH head, with the data the bypass passed, cleared")
+		},
+		func() []TableEntry {
+			var out []TableEntry
+			for _, r := range []denc.Release{denc.Squid, denc.Tentacle} {
+				for _, f := range indexFailures {
+					for _, viaMulti := range []bool{false, true} {
+						via := "DeleteObject"
+						if viaMulti {
+							via = "DeleteObjects"
+						}
+						for _, header := range []bool{false, true} {
+							bypass := "without the bypass"
+							if header {
+								bypass = "with the bypass"
+							}
+							out = append(out, Entry(fmt.Sprintf("on %s, the write's completion failing with %s, %s, %s", r, f.name, via, bypass), r, f.err, viaMulti, header))
+						}
+					}
+				}
+			}
+			return out
+		}(),
+	)
+
+	// What a delete that takes the marker alone leaves rests on the index
+	// record: nothing judges the lock of the data it leaves, and the clear
+	// that would meet that data passes a GOVERNANCE retention, which a replay
+	// cannot tell from a delete that bypassed one (clearOLHHead, lockHolds).
+	// The clear is reached only once no record of the data is marked as
+	// existing, so the record staying marked while the head holds the data is
+	// what keeps a delete that judged no lock from reaching it. The class
+	// unmarks a record in a DEL completion alone, which removes the entry
+	// when no other tag is pending and otherwise marks it not existing
+	// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1130-L1165 at v19.2.7,
+	// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1262-L1299 at v20.2.4),
+	// and a prepare marks a record not existing only where it writes one for
+	// a key the shard does not hold
+	// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L846-L862 at v19.2.7,
+	// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L978-L996 at v20.2.4);
+	// the null data's own DEL completion follows the removal of its head
+	// (removeHeadFlagged). Each writer that reaches the record of the data a
+	// refused null delete kept is run over that state here, and leaves the
+	// record marked as existing while the head holds the data, whether the
+	// writer's own index completion lands or fails. A writer that broke this
+	// would put null data under a GOVERNANCE retention in reach of the clear.
+	DescribeTable("keeps the null data's record marked as existing while the head holds the data, whatever writer reaches it",
+		func(ctx SpecContext, r denc.Release, keepsData bool, write func(ctx context.Context)) {
+			open(ctx, r)
+			refusedNull(ctx, false)
+			enable(ctx, true)
+			Expect(recordMarked() && headHoldsNull()).To(BeTrue(), "the record marked as existing above the data")
+			write(ctx)
+			settle(s)
+			Expect(headHoldsNull()).To(Equal(keepsData), "the null version's data in the OLH head")
+			Expect(recordMarked()).To(Equal(headHoldsNull()), "the record marked as existing exactly while the head holds the data")
+		},
+		func() []TableEntry {
+			// suspendedRec is the bucket record as it was stored before
+			// versioning was enabled again, which a request in flight across
+			// that write holds: a write of k through it writes the null
+			// version over the marker, as the class's link does.
+			suspendedRec := func() *op.BucketRecord {
+				sr := *rec
+				sr.Info.Flags |= meta.BucketVersionsSuspended
+				return &sr
+			}
+			// failCompletion fails the first index completion of fn's writes,
+			// which leaves a record as it was: the write answers its error, or
+			// SetObjectAttrs logs the failure and answers as written.
+			failCompletion := func(fn func()) {
+				GinkgoHelper()
+				var failed atomic.Bool
+				ac.set(func(w *radosclient.WriteOp, send sendFunc) (uint64, error) {
+					if callsMethod(w.Steps(), "bucket_complete_op") && failed.CompareAndSwap(false, true) {
+						return 0, radosclient.ErrNoSpace
+					}
+					return hooks.around(w, send)
+				})
+				fn()
+				ac.set(hooks.around)
+				Expect(failed.Load()).To(BeTrue(), "an index completion failed")
+			}
+			nullPut := func(ctx context.Context, data string) error {
+				_, err := s.PutObject(ctx, suspendedRec(), version(""), strings.NewReader(data), op.PutParams{Attrs: attrsWithACL(initiator), Size: int64(len(data))})
+				return err
+			}
+			writers := []struct {
+				name      string
+				keepsData bool
+				write     func(ctx context.Context)
+			}{
+				{"an attr write naming null", true, func(ctx context.Context) {
+					setNull(ctx, map[string][]byte{meta.AttrACL: encode(acl.DefaultPolicy(initiator, "Alice null"))})
+				}},
+				{"an attr write naming null whose index completion fails", true, func(ctx context.Context) {
+					failCompletion(func() {
+						setNull(ctx, map[string][]byte{meta.AttrACL: encode(acl.DefaultPolicy(initiator, "Alice null"))})
+					})
+				}},
+				{"a null write over the marker", true, func(ctx context.Context) {
+					Expect(nullPut(ctx, "newer")).To(Succeed())
+				}},
+				{"a null write over the marker whose index completion fails", true, func(ctx context.Context) {
+					failCompletion(func() { Expect(nullPut(ctx, "newer")).NotTo(Succeed()) })
+				}},
+				{"a multipart completion naming the key", true, func(ctx context.Context) {
+					up, err := s.CreateUpload(ctx, suspendedRec(), version(""), op.UploadParams{
+						Owner: initiator, OwnerName: "Alice",
+						Placement: meta.PlacementRule{Name: "default-placement"}, Attrs: attrsWithACL(initiator),
+					})
+					Expect(err).NotTo(HaveOccurred())
+					part := strings.Repeat("m", chunk)
+					pr, err := s.PutPart(ctx, up, 1, strings.NewReader(part), op.PutParams{Attrs: attrsWithACL(initiator), Size: int64(len(part))})
+					Expect(err).NotTo(HaveOccurred())
+					settle(s)
+					_, err = s.Complete(ctx, up, []op.CompletePart{{Number: 1, ETag: `"` + pr.ETag + `"`}})
+					Expect(err).NotTo(HaveOccurred())
+				}},
+				{"a delete naming null, which takes the marker", true, func(ctx context.Context) {
+					takesMarker(ctx, deleteKey(ctx, false, null), "the delete that takes the marker")
+				}},
+				{"the delete naming null that takes the data, the marker gone", false, func(ctx context.Context) {
+					takesMarker(ctx, deleteKey(ctx, false, null), "the delete that takes the marker")
+					a := deleteKey(ctx, false, null)
+					Expect(a.err).NotTo(HaveOccurred(), "the delete that takes the data")
+				}},
+				{"a lifecycle pass that removes the marker", true, func(ctx context.Context) {
+					rule := lifecycle.Rule{ID: "markers", Status: "Enabled", DMExpiration: true}
+					Expect(s.PutBucketAttrs(ctx, rec, map[string][]byte{op.AttrLC: lcAttr(rule)}, nil)).To(Succeed())
+					var err error
+					rec, err = s.GetBucket(ctx, "", "locked")
+					Expect(err).NotTo(HaveOccurred())
+					Expect(s.SetEntry(ctx, rec)).To(Succeed())
+					clock.Add(int64(2 * lcDay))
+					h := s.LCHarnessForTest(now)
+					h.SetNotifier(&lifecyclefakes.FakeNotifier{})
+					Expect(h.RunForTest(ctx, ":locked:"+rec.Info.Bucket.Marker)).To(Succeed())
+					Expect(nullMarker()).To(BeFalse(), "the marker the pass removed")
+				}},
+				{"a read of the key, whose follow of its OLH replays what the refused delete left", true, func(ctx context.Context) {
+					st, err := s.StatObject(ctx, rec, version(""))
+					Expect(err).NotTo(HaveOccurred())
+					Expect(st.Exists).To(BeFalse(), "the key, whose current version is the marker")
+				}},
+				{"a write of another version and its delete", true, func(ctx context.Context) {
+					put(ctx, version("v2"), "data-v2")
+					a := deleteKey(ctx, false, version("v2"))
+					Expect(a.err).NotTo(HaveOccurred(), "the delete of v2")
+					Expect(headOf(version("v2"))).To(BeNil(), "v2 taken")
+				}},
+			}
+			var out []TableEntry
+			for _, r := range []denc.Release{denc.Squid, denc.Tentacle} {
+				for _, w := range writers {
+					out = append(out, Entry(fmt.Sprintf("%s, on %s", w.name, r), r, w.keepsData, w.write))
+				}
+			}
+			return out
+		}(),
+	)
 })

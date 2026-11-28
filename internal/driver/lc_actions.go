@@ -356,22 +356,28 @@ func (b *lcBucket) listedAs(ctx context.Context, rec *op.BucketRecord, e *op.Obj
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L1242-L1260 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L1262-L1281 at v20.2.4),
 // once it is still the version listed:
-//   - the version is read again by its key; a delete marker, read so, must
-//     still be a marker at e's versioned_epoch, which tells one marker from
-//     another, and any other version still as listed (listedAs) and at the
-//     RADOS version probe read for Decide; one gone or changed is skipped. A
-//     marker's listed mtime is not compared: a listing reports a marker whose
-//     index entry carries a pending op with its OLH head's state
-//     (checkDiskState, internal/driver/list.go), and a null delete marker
-//     takes the pending op of the null entry it replaces, which the
-//     writer's completion then clears from the null data key alone, so such
-//     a marker would never match its listing (docs/ceph-upstream-bugs.md,
-//     "radosgw's listing repair of a null version's list entry overwrites or
-//     removes the key's version marker");
+//   - the version is read again by its key as its removal resolves it
+//     (StatForRemoval), so the null delete marker above null data a refused
+//     removal kept is read as the marker, and a listed null data version
+//     whose entry has become that marker since reads as no data; a delete
+//     marker, read so, must still be a marker at e's versioned_epoch, which
+//     tells one marker from another, and any other version still as listed
+//     (listedAs) and at the RADOS version probe read for Decide; one gone or
+//     changed is skipped. A marker's listed mtime is not compared: a listing
+//     reports a marker whose index entry carries a pending op with its OLH
+//     head's state (checkDiskState, internal/driver/list.go), and a null
+//     delete marker takes the pending op of the null entry it replaces,
+//     which the writer's completion then clears from the null data key
+//     alone, so such a marker would never match its listing
+//     (docs/ceph-upstream-bugs.md, "radosgw's listing repair of a null
+//     version's list entry overwrites or removes the key's version marker");
 //   - the bucket's record is read again (recheck);
 //   - on a bucket with object lock as that record has it, a retention or
 //     legal hold on a version that is no marker keeps it (lcLockCheck); a
-//     marker holds no lock;
+//     marker holds no lock, but a null delete marker read above null data
+//     the key's OLH head holds, no record of which is marked as existing,
+//     is kept by that data's lock, as the marker's removal would clear the
+//     data with the head (op.ObjectState.NullData);
 //   - the removal carries as IfMatchLastModified e's mtime, or a marker's as
 //     read again, and for a version that is no marker e's ETag as IfMatch,
 //     which DeleteObject checks on the version's index entry; e's mtime as
@@ -390,7 +396,7 @@ func (b *lcBucket) removeVersion(ctx context.Context, rec *op.BucketRecord, prob
 	key := d.Key
 	attrs := []any{slog.String("bucket", b.c.entry.Bucket), slog.String("key", key.Name), slog.String("instance", key.Instance)}
 	b.p.at(ctx, lcStepDecided, key)
-	st, err := s.StatObject(ctx, rec, key)
+	st, err := s.StatForRemoval(ctx, rec, key)
 	if err != nil {
 		slog.WarnContext(ctx, "lifecycle could not read an expired version again; it stays", append(attrs, slog.Any("error", err))...)
 		return
@@ -415,9 +421,13 @@ func (b *lcBucket) removeVersion(ctx context.Context, rec *op.BucketRecord, prob
 	if cur == nil {
 		return
 	}
-	if !e.DeleteMarker && cur.Info.ObjLockEnabled() {
-		if lerr := lcLockCheck(ctx, st, b.w.now()); lerr != nil {
-			slog.DebugContext(ctx, "lifecycle keeps a locked version", append(attrs, slog.Any("error", lerr))...)
+	locked := st
+	if e.DeleteMarker {
+		locked = st.NullData
+	}
+	if locked != nil && cur.Info.ObjLockEnabled() {
+		if lerr := lcLockCheck(ctx, locked, b.w.now()); lerr != nil {
+			slog.DebugContext(ctx, "lifecycle keeps a locked version, or a null delete marker over locked null data", append(attrs, slog.Any("error", lerr))...)
 			return
 		}
 	}

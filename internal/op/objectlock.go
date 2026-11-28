@@ -27,11 +27,22 @@ const lockedDeleteRetries = 3
 // each key of DeleteObjects make it, with radosgw's object-lock check where it
 // applies (lockTarget): the version the delete removes for good is read,
 // following the key's OLH as get_obj_state does, and a state that exists is
-// checked by objectlock.VerifyDelete at r.Env.Clock(). bypass is that the
-// request asks for the governance bypass, x-amz-bypass-governance-retention,
-// for a requester whose bypass permission may be evaluated, and only then is
-// it (bypassAllowed). A state that does not exist, a delete marker's own
-// version among them, is not checked, as radosgw skips the check on -ENOENT
+// checked by objectlock.VerifyDelete at r.Env.Clock(). A delete naming a
+// version reads it as its removal resolves it (ObjectStore.StatForRemoval),
+// so the null delete marker above null data a refused removal kept, the
+// version a delete naming null unlinks, is read as the marker, which holds
+// no lock, and the removal is held to the marker, which leaves the data.
+// Where no record of that data is marked as existing, the marker's removal
+// would clear the data with the head, so the data's lock is checked as for
+// a removal of the data (ObjectState.NullData, verifyDeleteLock). A delete
+// naming no version on a suspended bucket reads the null version through
+// StatObject: its null delete marker replaces the null version's entry, a
+// marker's included, and logs the removal of the null data, whose lock it
+// checks. bypass is that the request asks for the governance bypass,
+// x-amz-bypass-governance-retention, for a requester whose bypass permission
+// may be evaluated, and only then is it (bypassAllowed). A state that does
+// not exist, a delete marker's own version among them, is not checked, as
+// radosgw skips the check on -ENOENT
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L5186-L5221 and
 // https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6852-L6879 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L5576-L5611 and
@@ -56,9 +67,13 @@ func deleteUnderLock(ctx context.Context, r *Request, key meta.ObjKey, p DeleteP
 	if !checked {
 		return r.Env.Objects.DeleteObject(ctx, rec, key, p)
 	}
+	read := r.Env.Objects.StatObject
+	if key.Instance != "" {
+		read = r.Env.Objects.StatForRemoval
+	}
 	var lost error
 	for range lockedDeleteRetries + 1 {
-		st, err := r.Env.Objects.StatObject(ctx, rec, target)
+		st, err := read(ctx, rec, target)
 		if err != nil {
 			return nil, err
 		}
@@ -102,10 +117,15 @@ func lockTarget(rec *BucketRecord, key meta.ObjKey) (meta.ObjKey, bool) {
 }
 
 // verifyDeleteLock is verify_object_lock on st, the version target as read,
-// when it exists, with deleteUnderLock's bypass.
+// when it exists, with deleteUnderLock's bypass, and otherwise on the null
+// data a null delete marker read so lies above, which the marker's removal
+// would clear with it (ObjectState.NullData): the marker holds no lock.
 func verifyDeleteLock(ctx context.Context, r *Request, target meta.ObjKey, st *ObjectState, bypass bool) error {
 	if !st.Exists {
-		return nil
+		if st.NullData == nil || !st.NullData.Exists {
+			return nil
+		}
+		st = st.NullData
 	}
 	allowed := bypass && bypassAllowed(ctx, r, target, st)
 	err := objectlock.VerifyDelete(st.Attrs, r.Env.Clock(), bypass, allowed)

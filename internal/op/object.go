@@ -35,7 +35,14 @@ type ObjectState struct {
 	// any other, every marker carrying the same index entry tag
 	// (DeleteParams.Expect).
 	VersionedEpoch uint64
-	Attrs          map[string][]byte
+	// NullData is set on the state of a null delete marker that
+	// ObjectStore.StatForRemoval read above null data the key's OLH head
+	// holds, no record of which the index marks as existing: that data's
+	// state. A removal of the marker would clear the data with the head, so
+	// a check of the removal judges the data's lock as for a removal of the
+	// data.
+	NullData *ObjectState
+	Attrs    map[string][]byte
 	// Manifest is nil for an object held entirely in its head.
 	Manifest    *meta.Manifest
 	Compression *meta.CompressionInfo
@@ -327,6 +334,18 @@ type ObjectStore interface {
 	// returns. A missing object returns a state with Exists false and no
 	// error.
 	StatObject(ctx context.Context, rec *BucketRecord, key meta.ObjKey) (*ObjectState, error)
+	// StatForRemoval is StatObject for the read that decides a removal of
+	// the version key names, null included: a delete's object-lock check and
+	// lifecycle's read again of a version it listed. The null version, named
+	// on a versioned key whose OLH head holds the null version's data, is
+	// resolved in the order the removal resolves it, the null delete marker
+	// first: a marker there is answered as StatObject answers a marker read
+	// by its version, a state that does not exist, DeleteMarker set, with
+	// its index entry's VersionedEpoch and Mtime, when it is listed, and,
+	// where no record of the null data is marked as existing, the head's
+	// state as its NullData. Every other key answers what StatObject
+	// answers.
+	StatForRemoval(ctx context.Context, rec *BucketRecord, key meta.ObjKey) (*ObjectState, error)
 	// PrefetchObject is StatObject plus the head's first rgw_max_chunk_size
 	// bytes in the same RADOS op, as RGWRados::raw_obj_stat reads them when
 	// radosgw's prefetch_data asks for a first chunk; after a follow, the

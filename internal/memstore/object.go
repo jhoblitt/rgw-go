@@ -40,6 +40,12 @@ func (s *Store) StatObject(_ context.Context, rec *op.BucketRecord, key meta.Obj
 	return st, err
 }
 
+// StatForRemoval implements op.ObjectStore: StatObject, as memstore keeps no
+// OLH and so no null delete marker above null data.
+func (s *Store) StatForRemoval(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error) {
+	return s.StatObject(ctx, rec, key)
+}
+
 // PrefetchObject implements op.ObjectStore: StatObject plus a copy of the
 // object's first prefetchLen bytes, memstore holding the object whole.
 func (s *Store) PrefetchObject(_ context.Context, rec *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error) {

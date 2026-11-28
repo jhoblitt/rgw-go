@@ -198,6 +198,7 @@ var _ = Describe("the object-lock check of DeleteObject and DeleteObjects", func
 			st := f.stat(ctx, "small")
 			stub := &opfakes.FakeObjectStore{}
 			stub.StatObjectReturns(st, nil)
+			stub.StatForRemovalReturns(st, nil)
 			stub.DeleteObjectReturns(&op.DeleteObjectResult{}, nil)
 			f.env.Objects = stub
 			for _, key := range []meta.ObjKey{small(""), small(meta.NullInstance)} {
@@ -350,12 +351,13 @@ var _ = Describe("the object-lock check of DeleteObject and DeleteObjects", func
 			f.setBucketFlags(ctx, meta.BucketVersioned|meta.BucketObjLockEnabled)
 			states = nil
 			stub = &opfakes.FakeObjectStore{}
-			// StatObject answers states in turn, the last for every read past
-			// them.
-			stub.StatObjectStub = func(context.Context, *op.BucketRecord, meta.ObjKey) (*op.ObjectState, error) {
-				n := min(stub.StatObjectCallCount(), len(states)) - 1
+			// StatObject and StatForRemoval answer states in turn, between
+			// them, the last for every read past them.
+			read := func(context.Context, *op.BucketRecord, meta.ObjKey) (*op.ObjectState, error) {
+				n := min(stub.StatObjectCallCount()+stub.StatForRemovalCallCount(), len(states)) - 1
 				return states[n], nil
 			}
+			stub.StatObjectStub, stub.StatForRemovalStub = read, read
 			stub.DeleteObjectReturns(&op.DeleteObjectResult{VersionID: "v1"}, nil)
 			f.env.Objects = stub
 		})
@@ -369,7 +371,7 @@ var _ = Describe("the object-lock check of DeleteObject and DeleteObjects", func
 			return p
 		}
 
-		DescribeTable("reads the version a delete names and holds its removal to the state read",
+		DescribeTable("reads the version a delete names as its removal resolves it and holds its removal to the state read",
 			func(ctx SpecContext, viaMulti bool, instance string) {
 				states = []*op.ObjectState{state(instance, nil)}
 				if viaMulti {
@@ -378,8 +380,9 @@ var _ = Describe("the object-lock check of DeleteObject and DeleteObjects", func
 					_, err := del(ctx, f.alice, small(instance), false)
 					Expect(err).NotTo(HaveOccurred())
 				}
-				Expect(stub.StatObjectCallCount()).To(Equal(1))
-				_, rec, key := stub.StatObjectArgsForCall(0)
+				Expect(stub.StatObjectCallCount()).To(BeZero())
+				Expect(stub.StatForRemovalCallCount()).To(Equal(1))
+				_, rec, key := stub.StatForRemovalArgsForCall(0)
 				Expect(rec.Info.Bucket.Name).To(Equal("plain"))
 				Expect(key).To(Equal(small(instance)))
 				_, _, key, p := stub.DeleteObjectArgsForCall(0)
@@ -418,6 +421,40 @@ var _ = Describe("the object-lock check of DeleteObject and DeleteObjects", func
 			Expect(params(0).Expect).To(BeIdenticalTo(marker))
 			Expect(fake.VerifyBucketOwnerOrPolicyCallCount()).To(BeZero(), "a marker holds no lock to bypass")
 		})
+		// A null delete marker the read answers above null data the key's OLH
+		// head holds carries that data's state, whose lock the check judges as
+		// the marker's: the data is what a request naming null reads.
+		DescribeTable("checks the lock of the null data below a null delete marker, holding the removal to the marker",
+			func(ctx SpecContext, viaMulti bool, attrs map[string][]byte, header, locked bool) {
+				marker := &op.ObjectState{
+					Bucket: f.rec, Key: small(meta.NullInstance), DeleteMarker: true, VersionedEpoch: 5, Mtime: lockNow,
+					NullData: state(meta.NullInstance, attrs),
+				}
+				states = []*op.ObjectState{marker}
+				f.env.Authz = bypassFake(func(*op.Request) bool { return true })
+				var err error
+				if viaMulti {
+					err = multi(ctx, f.alice, header, small(meta.NullInstance))["small"]
+				} else {
+					_, err = del(ctx, f.alice, small(meta.NullInstance), header)
+				}
+				if locked {
+					Expect(err).To(MatchError(op.ErrAccessDenied))
+					if !viaMulti {
+						expectForbidden(err)
+					}
+					expectNoDelete()
+					return
+				}
+				Expect(err).NotTo(HaveOccurred())
+				Expect(params(0).Expect).To(BeIdenticalTo(marker), "the removal held to the marker")
+			},
+			Entry("COMPLIANCE, DeleteObject", false, compliance(), false, true),
+			Entry("a legal hold, DeleteObjects", true, map[string][]byte{meta.AttrObjectLegalHold: legalHoldBytes("ON")}, false, true),
+			Entry("GOVERNANCE without the bypass, DeleteObject", false, governance(), false, true),
+			Entry("GOVERNANCE bypassed, DeleteObject", false, governance(), true, false),
+			Entry("no lock, DeleteObjects", true, nil, false, false),
+		)
 		It("holds the removal of a version that does not exist to the state that found none, which the store answers NoSuchKey, radosgw's 204", func(ctx SpecContext) {
 			states = []*op.ObjectState{{Bucket: f.rec, Key: small("v9")}}
 			stub.DeleteObjectReturns(nil, op.ErrNoSuchKey)
@@ -434,7 +471,7 @@ var _ = Describe("the object-lock check of DeleteObject and DeleteObjects", func
 					_, err := del(ctx, f.alice, small(""), true)
 					Expect(err).NotTo(HaveOccurred())
 				}
-				Expect(stub.StatObjectCallCount()).To(BeZero())
+				Expect(stub.StatObjectCallCount() + stub.StatForRemovalCallCount()).To(BeZero())
 				_, _, key, p := stub.DeleteObjectArgsForCall(0)
 				Expect(key).To(Equal(small("")))
 				Expect(p.Expect).To(BeNil())
@@ -444,11 +481,12 @@ var _ = Describe("the object-lock check of DeleteObject and DeleteObjects", func
 		)
 		Describe("on a suspended bucket", func() {
 			BeforeEach(func(ctx SpecContext) { f.setBucketFlags(ctx, meta.BucketVersionsSuspended) })
-			It("checks the null version a delete naming no version replaces with the null delete marker", func(ctx SpecContext) {
+			It("checks the null version a delete naming no version replaces with the null delete marker, read as StatObject reads it", func(ctx SpecContext) {
 				states = []*op.ObjectState{state(meta.NullInstance, compliance())}
 				_, err := del(ctx, f.alice, small(""), false)
 				expectForbidden(err)
 				expectNoDelete()
+				Expect(stub.StatForRemovalCallCount()).To(BeZero(), "the marker replaces the null version's entry and removes its data, whose lock it checks")
 				_, _, key := stub.StatObjectArgsForCall(0)
 				Expect(key).To(Equal(small(meta.NullInstance)))
 			})
@@ -467,8 +505,8 @@ var _ = Describe("the object-lock check of DeleteObject and DeleteObjects", func
 			})
 		})
 		It("answers a failed read as the delete's error, for DeleteObject and a DeleteObjects key", func(ctx SpecContext) {
-			stub.StatObjectStub = nil
-			stub.StatObjectReturns(nil, op.ErrServiceUnavailable)
+			stub.StatForRemovalStub = nil
+			stub.StatForRemovalReturns(nil, op.ErrServiceUnavailable)
 			_, err := del(ctx, f.alice, small("v1"), false)
 			Expect(err).To(MatchError(op.ErrServiceUnavailable))
 			Expect(multi(ctx, f.alice, false, small("v1"))["small"]).To(MatchError(op.ErrServiceUnavailable))
@@ -482,7 +520,7 @@ var _ = Describe("the object-lock check of DeleteObject and DeleteObjects", func
 				_, err := del(ctx, f.alice, small("v1"), false)
 				expectForbidden(err)
 				Expect(stub.DeleteObjectCallCount()).To(Equal(1))
-				Expect(stub.StatObjectCallCount()).To(Equal(2))
+				Expect(stub.StatForRemovalCallCount()).To(Equal(2))
 			})
 			DescribeTable("retries the delete held to the state read again",
 				func(ctx SpecContext, viaMulti bool) {
@@ -540,7 +578,7 @@ var _ = Describe("the object-lock check of DeleteObject and DeleteObjects", func
 						expectForbidden(err)
 					}
 					Expect(params(0).Expect).To(BeIdenticalTo(states[0]))
-					Expect(stub.StatObjectCallCount()).To(Equal(2))
+					Expect(stub.StatForRemovalCallCount()).To(Equal(2))
 					Expect(stub.DeleteObjectCallCount()).To(Equal(1), "the version is kept")
 				},
 				Entry("DeleteObject", false),
@@ -633,10 +671,12 @@ var _ = Describe("the object-lock check of DeleteObject and DeleteObjects", func
 		func(ctx SpecContext, flags uint32) {
 			f.setBucketFlags(ctx, flags)
 			stub := &opfakes.FakeObjectStore{}
-			stub.StatObjectReturns(&op.ObjectState{
+			locked := &op.ObjectState{
 				Bucket: f.rec, Key: small(meta.NullInstance), Exists: true, Epoch: 7,
 				Attrs: map[string][]byte{meta.AttrObjectRetention: retentionBytes("COMPLIANCE", day(3))},
-			}, nil)
+			}
+			stub.StatObjectReturns(locked, nil)
+			stub.StatForRemovalReturns(locked, nil)
 			stub.DeleteObjectReturns(&op.DeleteObjectResult{}, nil)
 			f.env.Objects = stub
 			fake := bypassFake(func(*op.Request) bool { return true })
@@ -647,7 +687,7 @@ var _ = Describe("the object-lock check of DeleteObject and DeleteObjects", func
 			}
 			keys := []meta.ObjKey{{Name: "a"}, {Name: "b", Instance: meta.NullInstance}, {Name: "c", Instance: "v1"}}
 			Expect(multi(ctx, f.alice, true, keys...)).To(Equal(map[string]error{"a": nil, "b": nil, "c": nil}))
-			Expect(stub.StatObjectCallCount()).To(BeZero())
+			Expect(stub.StatObjectCallCount() + stub.StatForRemovalCallCount()).To(BeZero())
 			Expect(fake.VerifyBucketOwnerOrPolicyCallCount()).To(BeZero())
 			Expect(stub.DeleteObjectCallCount()).To(Equal(6))
 			for i := range stub.DeleteObjectCallCount() {

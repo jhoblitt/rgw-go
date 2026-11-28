@@ -3792,6 +3792,48 @@ var _ = Describe("DeleteObject with an expected state", func() {
 			Entry("over an older version, on tentacle", denc.Tentacle, true),
 		)
 
+		// The removal of versionId=null held to the version as StatForRemoval
+		// reads it, as the op layer's object-lock check and lifecycle hold it,
+		// once versioning and object lock are enabled: the read finds the null
+		// delete marker above the data a refused null delete kept, which the
+		// removal takes, and then the data, which the next removal takes.
+		// StatObject, which a GET reads, answers the data throughout.
+		DescribeTable("a removal of null held to StatForRemoval's read takes the null marker above the null data a refused null delete kept, then the data",
+			func(ctx SpecContext, r denc.Release, older bool) {
+				open(ctx, r)
+				refusedNull(ctx, older, "null-body")
+				rec.Info.Flags &^= meta.BucketVersionsSuspended
+				rec.Info.Flags |= meta.BucketObjLockEnabled
+				stat, err := s.StatObject(ctx, rec, version("null"))
+				Expect(err).NotTo(HaveOccurred())
+				Expect(stat.Exists).To(BeTrue(), "StatObject reads the head's data")
+				st, err := s.StatForRemoval(ctx, rec, version("null"))
+				Expect(err).NotTo(HaveOccurred())
+				Expect([]bool{st.Exists, st.DeleteMarker}).To(Equal([]bool{false, true}), "StatForRemoval reads the marker first")
+				Expect(del(ctx, "null", op.DeleteParams{Expect: st})).To(Equal(&op.DeleteObjectResult{VersionID: "null", DeleteMarker: true}))
+				settle(s)
+				Expect(nullMarker()).To(BeFalse(), "the marker taken")
+				Expect(olhHead().Data).To(Equal([]byte("null-body")), "the null data, kept whole")
+				want := 1
+				if older {
+					want = 2
+				}
+				Expect(c.Header(rookIndexPool, "", shard).Stats[rgwcls.CategoryMain].NumEntries).To(BeEquivalentTo(want), "the index header's count of the versions stored")
+				st, err = s.StatForRemoval(ctx, rec, version("null"))
+				Expect(err).NotTo(HaveOccurred())
+				Expect(st.Exists).To(BeTrue(), "the data, read once the marker is gone")
+				Expect(del(ctx, "null", op.DeleteParams{Expect: st})).To(Equal(&op.DeleteObjectResult{VersionID: "null"}))
+				settle(s)
+				_, ok := instanceEntry("")
+				Expect(ok).To(BeFalse(), "the null data's record")
+				Expect(c.Header(rookIndexPool, "", shard).Stats[rgwcls.CategoryMain].NumEntries).To(BeEquivalentTo(want-1), "the index header's count")
+			},
+			Entry("the key's only version, on squid", denc.Squid, false),
+			Entry("the key's only version, on tentacle", denc.Tentacle, false),
+			Entry("over an older version, on squid", denc.Squid, true),
+			Entry("over an older version, on tentacle", denc.Tentacle, true),
+		)
+
 		// An Expect that found no version, as a delete marker read by its
 		// version answers once an older-epoch unlink took its list entry,
 		// carries no write tag, which expectTag reads as empty, as it reads a
