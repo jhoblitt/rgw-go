@@ -11979,14 +11979,15 @@ does the following.
   rgw-go's authorizer and its `ListParts.Execute` decode the whole policy
   too (`decodeACL`, `internal/op/objectread.go`; `acl.DecodePolicy`,
   `internal/acl/policy.go`), so an ACL whose owner decodes and whose grants
-  do not answers 500 UnknownError to the bucket's owner and to another user
-  alike, and lists nothing. A spec pins the 500 for an ACL that does not
-  decode at all (`internal/op/listparts_test.go`); the case of an owner
-  that decodes before grants that do not was run on both releases on
-  2026-11-28 and has no spec of its own. The driver still reads the owner
-  alone into the upload it returns (`uploadFromMeta`,
+  do not answers 500 UnknownError to the upload's owner and to another user
+  alike, and lists nothing. Specs pin both the 500 for an ACL that does not
+  decode at all and the 500 for an owner that decodes before grants that do
+  not, in the op (`internal/op/listparts_test.go`) and through the handler on
+  both releases (`internal/s3/multipart_test.go`). The driver still reads the
+  owner alone into the upload it returns (`uploadFromMeta`,
   `internal/driver/mp_layout.go`), as `decode_policy` does for the index
-  entries `set_attrs` and the listing's reconciliation write, but ListParts
+  entries `set_attrs` and the listing's reconciliation write, which
+  `internal/driver/mp_upload_test.go` pins on both releases, but ListParts
   does not render that owner. No S3 op writes such an ACL.
 - **UploadPartCopy refuses a cloud-tiered source with a range too.**
   radosgw refuses a source transitioned to a cloud tier with 403

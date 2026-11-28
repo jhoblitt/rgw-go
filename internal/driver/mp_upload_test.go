@@ -175,6 +175,32 @@ var _ = Describe("CreateUpload and GetUpload", func() {
 		Expect(up.OwnerName).To(Equal("Bob"))
 	})
 
+	// decode_policy reads the owner and leaves the rest, so the driver names
+	// the owner of a policy whose grant list is two bytes where
+	// RGWAccessControlList::decode wants a struct header. No response carries
+	// that owner: ListParts decodes the whole policy and answers 500
+	// UnknownError for this ACL (internal/op/listparts_test.go,
+	// internal/s3/multipart_test.go; docs/differences.md, "ListParts answers
+	// 500 for an upload ACL whose grants do not decode, as radosgw does").
+	DescribeTable("takes the owner of a meta object ACL whose grants do not decode, refusing the upload on neither release",
+		func(ctx SpecContext, rel denc.Release) {
+			bob := meta.UserOwner(meta.UserID{Tenant: "t", ID: "bob"})
+			e := denc.NewEncoder()
+			fr := e.BeginStruct(2, 2)
+			acl.Owner{ID: bob.String(), DisplayName: "Bob"}.Encode(e, rel)
+			e.Raw([]byte{0xff, 0xff})
+			e.EndStruct(fr)
+			seedMeta(ctx, c, rec, "k", "2~x", meta.PlacementRule{Name: "default-placement"},
+				map[string][]byte{meta.AttrACL: e.Bytes()}, nil)
+			up, err := openPutStore(ctx, c, rel, nil, now).GetUpload(ctx, rec, key, "2~x")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(up.Owner).To(Equal(bob))
+			Expect(up.OwnerName).To(Equal("Bob"))
+		},
+		Entry("on Squid", denc.Squid),
+		Entry("on Tentacle", denc.Tentacle),
+	)
+
 	It("answers NoSuchUpload for an unknown id", func(ctx SpecContext) {
 		_, err := s.GetUpload(ctx, rec, key, "2~nope")
 		Expect(err).To(MatchError(op.ErrNoSuchUpload))

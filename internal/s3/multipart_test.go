@@ -115,6 +115,29 @@ func (brokenUploads) GetUpload(context.Context, *op.BucketRecord, meta.ObjKey, s
 	return nil, op.ErrUnknown
 }
 
+// brokenGrants is a multipart store whose uploads carry an ACL whose owner
+// decodes and whose grant list does not: two bytes where
+// RGWAccessControlList::decode wants a struct header. It stands for a meta
+// object holding such a policy, which no S3 op writes; the RADOS driver reads
+// the owner of one alone into the upload (uploadFromMeta), so the attr, not
+// the owner, is what a requester meets.
+type brokenGrants struct{ op.MultipartStore }
+
+func (b brokenGrants) GetUpload(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, id string) (*op.Upload, error) {
+	up, err := b.MultipartStore.GetUpload(ctx, rec, key, id)
+	if err != nil {
+		return nil, err
+	}
+	e := denc.NewEncoder()
+	f := e.BeginStruct(2, 2)
+	acl.Owner{ID: up.Owner.String(), DisplayName: up.OwnerName}.Encode(e, denc.Squid)
+	e.Raw([]byte{0xff, 0xff})
+	e.EndStruct(f)
+	up.Attrs = maps.Clone(up.Attrs)
+	up.Attrs[meta.AttrACL] = e.Bytes()
+	return up, nil
+}
+
 // expectChunkedXML checks rec is a 200 listing framed as end_header(...,
 // CHUNKED_TRANSFER_ENCODING) frames it: no length and no Accept-Ranges.
 func expectChunkedXML(rec *httptest.ResponseRecorder) {
@@ -312,6 +335,33 @@ var _ = Describe("multipart handlers", func() {
 		w.put(ctx, "k", "x", nil)
 		expectError(w.send(w.alice, http.MethodGet, "/plain/k?uploadId=", ""), 404, "NoSuchUpload")
 	})
+
+	// radosgw's read of the object policy and its RGWListMultipart::execute
+	// both decode the whole policy and answer -EIO for one that does not
+	// (docs/differences.md, "ListParts answers 500 for an upload ACL whose
+	// grants do not decode, as radosgw does"), so the owner the driver reads
+	// alone out of such an ACL reaches no response.
+	DescribeTable("answers ListParts of an upload whose ACL names an owner but whose grants do not decode 500 UnknownError, to its owner and to another user, listing nothing",
+		func(ctx SpecContext, rel denc.Release) {
+			w = newWriteWorld(ctx, rel)
+			id := w.initUpload(w.alice, "/plain/k")
+			Expect(w.send(w.alice, http.MethodPut, "/plain/k?uploadId="+id+"&partNumber=1", "x").Code).To(Equal(200))
+			Expect(w.parts(ctx, "k", id)).To(HaveLen(1), "the part is there to list")
+			w.env.Multipart = brokenGrants{MultipartStore: w.store}
+			requesters := []struct {
+				who  *op.UserRecord
+				name string
+			}{{w.alice, "the upload's owner"}, {w.bob, "another user"}}
+			for _, r := range requesters {
+				rec := w.send(r.who, http.MethodGet, "/plain/k?uploadId="+id, "")
+				expectError(rec, 500, "UnknownError")
+				Expect(rec.Body.String()).NotTo(ContainSubstring("<Part>"), r.name)
+				Expect(rec.Body.String()).NotTo(ContainSubstring("alice"), "%s: no owner is named", r.name)
+			}
+		},
+		Entry("on Squid", denc.Squid),
+		Entry("on Tentacle", denc.Tentacle),
+	)
 
 	It("serves a PUT with an empty uploadId as a PutObject, as get_params reads it", func(ctx SpecContext) {
 		Expect(w.send(w.alice, http.MethodPut, "/plain/k?uploadId=&partNumber=3", "hello").Code).To(Equal(200))
