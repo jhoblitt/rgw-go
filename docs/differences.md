@@ -6868,7 +6868,16 @@ rgw-go does the following.
   `aws:Referer` key
   ([rgw_op.cc:860-863](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L860-L863),
   [rgw_op.cc:895-898](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L895-L898)).
-  radosgw serves the second and rgw-go refuses it, 403 AccessDenied.
+  radosgw serves the second and rgw-go refuses it, 403 AccessDenied. A
+  bucket policy that denies `s3:PutObject` where `s3:x-amz-acl` is
+  `StringNotEquals` `bucket-owner-full-control`, the Deny form of requiring
+  that canned ACL, refuses every CompleteMultipartUpload the same way: the
+  completion's check carries no `s3:x-amz-acl`, neither its upload's nor one
+  it sends, so under that Deny no multipart upload completes on rgw-go, 403
+  AccessDenied, whatever its CreateMultipartUpload named, where radosgw
+  completes every one. Whether Amazon S3 refuses such a completion is not
+  established ("CopyObject and CreateMultipartUpload evaluate s3:PutObject
+  with the keys of the ACL and the tags they set", below).
 
   A string or ARN operator whose values name policy variables is evaluated
   differently too. Amazon S3 allows variables in "string comparisons in the
@@ -11469,14 +11478,45 @@ does the following.
   must not grant a copy that does not set it. The header still needs
   s3:PutObjectTagging under every directive ("A write's ACL and tag headers
   need s3:PutObjectAcl and s3:PutObjectTagging", above).
-  CompleteMultipartUpload, which sets neither, adds none, and UploadPart has
-  PutObject's keys already, as radosgw's RGWPutObj serves it. So under a Deny
-  by a negated operator on `s3:x-amz-acl`, such as `StringNotEquals`
-  `bucket-owner-full-control`, which rgw-go holds on the completion's absent
-  key ("A Deny's condition holds where Amazon S3's evaluation or radosgw's
-  holds", above), an upload that carries the header now begins and its
-  completion is refused, 403 AccessDenied, leaving it in progress, where
-  radosgw completes it; plan task S15 tracks it.
+  CompleteMultipartUpload, which sets neither, adds none: neither the keys of
+  the ACL its upload was begun with nor those of an `x-amz-acl` or grant
+  header it sends itself, as radosgw's adds none
+  ([rgw_op.cc:6348-6363](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6348-L6363),
+  [rgw_op.cc:7021-7036](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7021-L7036)).
+  UploadPart has PutObject's keys already, as radosgw's RGWPutObj serves it.
+  So under a Deny by a negated operator on `s3:x-amz-acl`, such as
+  `StringNotEquals` `bucket-owner-full-control`, which rgw-go holds on the
+  completion's absent key ("A Deny's condition holds where Amazon S3's
+  evaluation or radosgw's holds", above), no multipart upload completes: an
+  upload that names the canned ACL begins, its parts that repeat the header
+  are stored, and every completion of it is refused, 403 AccessDenied,
+  leaving it in progress to complete once the Deny is gone, where radosgw
+  completes it. A Deny by a positive operator, such as `StringEquals`
+  `public-read`, refuses no completion on either gateway, whatever its
+  upload named. Under Amazon's own form, an Allow on `StringEquals`
+  `s3:x-amz-acl` `bucket-owner-full-control` as the only grant
+  ([ensure-object-ownership.md:41-67](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/ensure-object-ownership.md?plain=1#L41-L67)),
+  both gateways refuse every completion. No archived Amazon text says
+  whether Amazon S3 judges a completion with its upload's `s3:x-amz-acl`:
+  the user guide requires s3:PutObject "to complete a multipart upload" and
+  names no condition key
+  ([mpuoverview.md:125](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/mpuoverview.md?plain=1#L125)).
+  The one first-hand record of Amazon S3's answer found is
+  [aws/aws-cli#1674](https://github.com/aws/aws-cli/issues/1674) (read
+  2026-11-21); the Service Authorization Reference and the AWS knowledge
+  center were not read. From 2015 to 2018 an `aws s3 cp --acl
+  bucket-owner-full-control` large enough to go multipart failed under the
+  Deny form and under the Allow form, 403 AccessDenied at its UploadPart,
+  before any completion, and Amazon S3 refused an UploadPart that sent
+  `x-amz-acl`, 400 InvalidArgument ("The specified header is not valid in
+  this context"), where rgw-go and radosgw take the header and judge the
+  part by it; plan task S27 settles UploadPart's answer. A 2018 comment
+  there says AWS fixed this on its side; no AWS reply there confirms it,
+  and none says what changed. rgw-go keeps
+  refusing: the completion does not set the ACL, and the upload's stored
+  ACL does not always tell which canned ACL, if any, made it, since no
+  header, `private` and, from the bucket's owner, `bucket-owner-full-control`
+  store the same one (`acl.Canned`, `internal/acl/s3xml.go`).
 
   Where radosgw adds `s3:x-amz-acl` empty for a request that sends no
   `x-amz-acl` (`docs/ceph-upstream-bugs.md`, "[radosgw adds an empty
