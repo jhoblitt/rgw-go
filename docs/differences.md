@@ -259,7 +259,18 @@ review and verified against the tree.
   with; where zlib widens 8 bits to 9, the stream's header says 9, which
   both gateways refuse (`docs/ceph-upstream-bugs.md`,
   "compressor_zlib_winsize 8 writes zlib blocks radosgw cannot read
-  back").
+  back"). Beside it, and the same way round: a zlib block holds one
+  stream or several, and under a `compressor_message` of 0, which takes
+  each stream's window from its own header, rgw-go holds no stream of
+  such a block to a declared window, because its check compares the
+  header's window with the message's and the message names none. zlib
+  fixes `state->wbits` from the first header it reads and `inflateReset`
+  leaves it set, so inflate holds every later stream of the block to the
+  first stream's window. A block whose first stream declares an 8-bit
+  window and whose second declares 32 KiB therefore decodes here and is
+  -1, "invalid window size", there, measured against radosgw on
+  2026-11-29. Neither gateway's compressor writes such a block: each
+  deflates a whole block with one window.
 - **User stats and quota bookkeeping stay exact.** The user-class calls
   that set bucket stats and synchronize user stats keep radosgw's
   semantics, or `radosgw-admin user stats` and quota enforcement drift
