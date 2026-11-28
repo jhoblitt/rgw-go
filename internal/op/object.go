@@ -243,7 +243,8 @@ type DeleteParams struct {
 	SkipOLHUpdate bool
 	// Expect, when not nil, is the version a versioned delete's removal must
 	// still find, as its caller read it. A version with a head must still
-	// carry the user.rgw.idtag Expect.Attrs holds, absent read as empty. A
+	// carry the user.rgw.idtag Expect.Attrs holds, absent read as empty, and
+	// an Expect that found no version takes none whose head holds data. A
 	// delete marker has no head, and every marker's index entry carries the
 	// same tag, so Expect must be a marker's state with the entry's
 	// VersionedEpoch and Mtime, as StatObject's state of a marker read by its

@@ -3791,6 +3791,54 @@ var _ = Describe("DeleteObject with an expected state", func() {
 			Entry("over an older version, on squid", denc.Squid, true),
 			Entry("over an older version, on tentacle", denc.Tentacle, true),
 		)
+
+		// An Expect that found no version, as a delete marker read by its
+		// version answers once an older-epoch unlink took its list entry,
+		// carries no write tag, which expectTag reads as empty, as it reads a
+		// head's absent one. A version whose head holds data and carries no tag
+		// would match it: its removal, after a check that read no data, is
+		// refused with nothing written. The null data is judged by the OLH
+		// head's manifest, as the reads judge it, so a head that carries no
+		// ETag either is refused too.
+		DescribeTable("refuses a version whose head holds data for an Expect that found no version, though the head carries no write tag",
+			func(ctx SpecContext, r denc.Release, instance string, noETag bool) {
+				open(ctx, r)
+				put(ctx, "v1")
+				suspend()
+				nullPut(ctx, "tag-old", "null-body")
+				settle(s)
+				target := olhHead()
+				if instance != "" {
+					target = versionHead(instance)
+				}
+				Expect(target.Xattrs).To(HaveKey(meta.AttrIDTag))
+				delete(target.Xattrs, meta.AttrIDTag)
+				if noETag {
+					Expect(target.Xattrs).To(HaveKey(meta.AttrManifest), "the null data's manifest")
+					delete(target.Xattrs, meta.AttrETag)
+				}
+				rec.Info.Flags &^= meta.BucketVersionsSuspended
+				c.ResetCounters()
+				_, err := del(ctx, orNull(instance), op.DeleteParams{Expect: &op.ObjectState{Bucket: rec, Key: version(orNull(instance))}})
+				concurrent(err)
+				Expect(c.WritesTo(rookIndexPool, "", shard)).To(BeEmpty(), "nothing written to the index")
+				Expect(c.Writes(testDataPool, "", olhOID)).To(BeZero(), "nothing written to the OLH head")
+				settle(s)
+				_, ok := instanceEntry(instance)
+				Expect(ok).To(BeTrue(), "the version's record")
+				if instance == "" {
+					Expect(olhHead().Data).To(Equal([]byte("null-body")), "the null data")
+					return
+				}
+				Expect(versionHead(instance)).NotTo(BeNil(), "the version's head")
+			},
+			Entry("the null data, on squid", denc.Squid, "", false),
+			Entry("the null data, on tentacle", denc.Tentacle, "", false),
+			Entry("the null data, its head carrying no ETag either, on squid", denc.Squid, "", true),
+			Entry("the null data, its head carrying no ETag either, on tentacle", denc.Tentacle, "", true),
+			Entry("a named version, on squid", denc.Squid, "v1", false),
+			Entry("a named version, on tentacle", denc.Tentacle, "v1", false),
+		)
 	})
 
 	// With no other writer refusing its link, a relist has no bound in time:
