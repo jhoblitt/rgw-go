@@ -1638,7 +1638,7 @@ func (s *Store) clearVersionlessOLH(ctx context.Context, idx *bucketOLHIndex, ke
 			slog.String("bucket", idx.x.rec.Info.Bucket.Name), slog.String("key", key.Name), slog.Any("error", perr))
 		return nil
 	}
-	if err = s.clearOLHHead(ctx, idx, head, ver); errors.Is(err, radosclient.ErrCanceled) {
+	if err = s.clearOLHHead(ctx, idx, head, ver, holdsNullData(head) || head.Manifest != nil); errors.Is(err, radosclient.ErrCanceled) {
 		return nil
 	}
 	return err

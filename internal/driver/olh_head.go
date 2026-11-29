@@ -650,7 +650,7 @@ func (s *Store) applyOLHLog(ctx context.Context, idx olhIndex, head *op.ObjectSt
 	}
 	t := olhLogTail{
 		last: last, clear: remove, keep: refused != nil, keepHead: keepHead,
-		heldNull: !keepHead && !nullTaken && holdsNullData(head), opTag: opTag,
+		heldNull: !keepHead && !nullTaken && (holdsNullData(head) || head.Manifest != nil), opTag: opTag,
 	}
 	err := s.finishOLHLog(ctx, idx, head, t)
 	if len(unlisted) > 0 {
@@ -665,11 +665,12 @@ func (s *Store) applyOLHLog(ctx context.Context, idx olhIndex, head *op.ObjectSt
 // olhLogTail is the step that ends a replay once its head op has written
 // last to olh.ver: the clear of an OLH the replay left without a version,
 // or otherwise the log's trim to last. keep is set while a removal the
-// writer's expected write tag refused is pending, keepHead when that removal,
-// or another writer's the replay passed over for its object lock, was the
-// null version's, whose data is the OLH head's, heldNull when the head as
-// the replay read it holds null data that none of its removals took, and
-// opTag is the writer's op tag, which its entries in the log carry.
+// writer's expected write tag refused is pending, keepHead when that
+// removal, or another writer's the replay passed over for its object lock,
+// was the null version's, whose data is the OLH head's, heldNull when the
+// head as the replay read it holds null data that none of its removals
+// took, by its manifest or its ETag, and opTag is the writer's op tag,
+// which its entries in the log carry.
 type olhLogTail struct {
 	last     uint64
 	clear    bool
@@ -716,7 +717,12 @@ func (e *olhTailError) Unwrap() error { return e.err }
 // none does once an earlier delete's refusal has been trimmed, and the
 // clear's plain removal of the head would take it and leave its record
 // counted in the index and its tails named by nothing, where no request
-// reaches either.
+// reaches either. Whatever the record says, the clear keeps null data under
+// a lock no delete passes, and is held to the head's write tag as the replay
+// read it (clearOLHHead): a clear so refused is followed by the trim, the
+// head kept. Null data with no record marked as existing and no such lock,
+// which a write whose index completion failed leaves, goes with the head,
+// as radosgw's clear takes it.
 // radosgw never reaches that state: the class's link of a null delete
 // marker over null data logs the data's removal in the same call
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1705-L1734 and
@@ -743,18 +749,19 @@ func (s *Store) finishOLHLog(ctx context.Context, idx olhIndex, head *op.ObjectS
 		}
 	}
 	if t.clear {
-		err := s.clearOLHHead(ctx, idx, head, t.last)
+		err := s.clearOLHHead(ctx, idx, head, t.last, t.heldNull)
 		switch {
 		case err == nil:
 			return nil
 		case !errors.Is(err, radosclient.ErrCanceled):
 			return &olhTailError{tail: t, err: fmt.Errorf("replaying the olh log of %s: clearing it at epoch %d: %w", what, t.last, err)}
-		case !t.keep:
+		case !t.keep && !t.heldNull:
 			return nil
 		}
 		// Another writer came between the head op and the clear, so the
 		// refused entry is still in the log, where the next replay would
-		// remove the version unguarded.
+		// remove the version unguarded; or the head holds null data the clear
+		// keeps, which the trim leaves.
 		t.clear = false
 	}
 	err := idx.trimLog(ctx, head, t.last)
@@ -812,7 +819,19 @@ func (s *Store) settleOLHRefusal(ctx context.Context, idx olhIndex, head *op.Obj
 // fails otherwise, the head gone included, still clears the index, as
 // clear_olh does (docs/ceph-upstream-bugs.md). The decimal ver is the bytes
 // radosgw's u64 compare matches, as an apply writes olh.ver.
-func (s *Store) clearOLHHead(ctx context.Context, idx olhIndex, head *op.ObjectState, ver uint64) error {
+//
+// data is that head, as read, holds null data the caller leaves to the
+// clear. Data under a lock no delete passes (lockHolds) is never removed,
+// whatever its index record says: the clear answers ECANCELED with nothing
+// written. Any other is removed only while the head carries the write tag it
+// was read with, absent read as empty, so that a lock written since refuses
+// the removal, which is ECANCELED too. radosgw's clear compares neither, and
+// removes the head whatever it holds.
+func (s *Store) clearOLHHead(ctx context.Context, idx olhIndex, head *op.ObjectState, ver uint64, data bool) error {
+	if data && s.lockHolds(head) {
+		return fmt.Errorf("%w: %s/%s holds null data under an object lock, which the clear keeps",
+			radosclient.ErrCanceled, head.Bucket.Info.Bucket.Name, head.Key.Name)
+	}
 	if _, err := s.expireOLHPending(ctx, head); err != nil {
 		return err
 	}
@@ -820,6 +839,9 @@ func (s *Store) clearOLHHead(ctx context.Context, idx olhIndex, head *op.ObjectS
 	guardOLHTag(rm, head)
 	rm.CmpXattr(meta.AttrOLHVer, radosclient.CmpEQ, []byte(strconv.FormatUint(ver, 10)))
 	rgw.ObjCheckAttrsPrefix(rm, meta.AttrOLHPendingPrefix, true, s.release)
+	if data {
+		rm.CmpXattr(meta.AttrIDTag, radosclient.CmpEQ, expectTag(head))
+	}
 	rm.Remove()
 	err := s.writeOLHHead(ctx, head, rm)
 	if errors.Is(err, radosclient.ErrCanceled) {

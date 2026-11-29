@@ -14053,8 +14053,74 @@ does the following.
     Squid no such header. No listing shows the key or any marker. A read
     naming `null` returns the data, and the next delete naming `null` takes
     the data, its record and the bucket's count of it, and clears the key's
-    OLH, leaving nothing of the key. Until then the null data is in the
-    state a relist that ends leaves a refused version in, stored, counted
+    OLH, leaving nothing of the key. On a bucket whose versioning and then
+    object lock were enabled since, as PutObjectLockConfiguration enables it
+    on a versioning-enabled bucket, a delete naming `null` reads the version
+    as the removal resolves it, the null delete marker before the data the
+    head holds (`StatForRemoval`, `internal/driver/stat.go`;
+    `deleteUnderLock`, `internal/op/objectlock.go`). A marker holds no lock,
+    so the delete answers 204 with `x-amz-delete-marker: true`, its removal
+    held to the marker as read, and leaves the data, whose lock then holds;
+    so does lifecycle's removal of the marker (entry "Lifecycle removes an
+    object only as it was listed"). The next delete naming `null` reads the
+    data and checks its lock, answering 403 AccessDenied, "forbidden by
+    object lock", with nothing removed while a legal hold, a COMPLIANCE
+    retention, or a GOVERNANCE retention the request does not bypass holds
+    it. That rests on the keep above, which holds while the index marks the
+    data's record as existing. Where it does not, the marker's removal ends
+    in the clear, which would take the head and the data with it (the next
+    bullet), so the read reads the record, one index read more, and the
+    check judges the data's lock as for a delete of the data: the delete is
+    refused while the lock holds, a GOVERNANCE retention against the
+    request's bypass, and lifecycle keeps the marker; with no lock the
+    delete takes the marker and the clear the data. That a delete which
+    judged no lock may leave locked data rests on the record: while the head
+    holds the null version's data its record is marked as existing, so the
+    clear's own read of it keeps the head, and the only index op that marks
+    an existing record as not existing is the removal of that version, which
+    takes the head first. A writer that unmarked a record and left the data
+    would put null data under a GOVERNANCE retention, which the clear cannot
+    judge, in reach of a delete that judged nothing; every writer that
+    reaches such a record is pinned by a spec
+    (`internal/driver/delete_lock_op_test.go`), and plan task V28 owns the
+    stale bucket record whose delete skips the check. Nothing that lands
+    between the check and the unlink lets the clear take locked data after a
+    check that read the record as existing: another delete or a null write
+    takes the marker's entries, which refuses the removal held to the
+    marker, and the delete reads again and checks what it finds; a lock
+    write leaves the record existing, so the replay's clear keeps the head.
+    A removal held to a marker, or to no version, never takes data the head
+    holds, judged by its manifest, whatever its write tag: it is refused,
+    and the delete checks again, on the data. A delete naming no version on
+    the bucket stored as suspended reads the head first and checks the
+    data's lock, as its null delete marker logs the data's removal, and so
+    do a GET and a HEAD naming `null`, which return the data, as radosgw's
+    `get_obj_state` reads `null`
+    ([rgw_rados.cc:6269](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6269) and
+    [rgw_rados.cc:6427-6433](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6427-L6433),
+    [rgw_rados.cc:6883](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6883) and
+    [rgw_rados.cc:7041-7047](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7041-L7047)).
+    radosgw's check reads that state too
+    ([rgw_op.cc:5186-5221](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L5186-L5221),
+    [rgw_op.cc:5576-5611](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L5576-L5611)),
+    and rgw-go's answers as it does where the head below a null delete
+    marker holds no data, and where it holds data no record of which is
+    marked as existing, which radosgw's failed null write leaves (the next
+    bullet). Where the record is marked as existing the two answers differ:
+    rgw-go answers 204 and takes the marker alone, whatever lock the data
+    carries, and radosgw refuses the delete under a legal hold, a COMPLIANCE
+    retention or an unbypassed GOVERNANCE retention, its check reading the
+    head's data through the same `get_obj_state`. radosgw reaches that state
+    only inside its own window between a null delete marker's link, which
+    logs the data's removal, and the replay that carries that removal out
+    ([rgw_rados.cc:8530-8541](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8530-L8541),
+    [rgw_rados.cc:9276-9287](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9276-L9287)),
+    a window a request that dies between the two leaves open until the next
+    update of the key's OLH; rgw-go's state is the one a refusal or a lock
+    kept, which that replay would have cleared, so "radosgw never reaches
+    the state" below is about that one and not about the window. Until a
+    delete takes it, the null data is in the state a relist that ends leaves
+    a refused version in, stored, counted
     and in no listing (entry "A replay keeps a named version that a later
     link in the same log names"), until a lifecycle pass or a bucket delete
     lists it again from the record the refused replay wrote, current
@@ -14088,6 +14154,50 @@ does the following.
     [rgw_rados.cc:9314-9380](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9314-L9380)).
     That leaves the null data's record counted with its head gone and its
     tails named by nothing.
+  - The clear never removes null data under a lock no delete passes, a
+    legal hold or a COMPLIANCE retention whose date is ahead, whatever the
+    index says of the data's record (`clearOLHHead`,
+    `internal/driver/olh_head.go`). A null write over a null delete marker
+    whose index completion fails, with ENOSPC or a timeout, answers its
+    error and leaves its data in the OLH head with no record of it, or with
+    one not marked as existing, below the marker. A lock written to
+    `versionId=null` then lands on that head, and its own index completion,
+    which would mark the record existing, may fail too, or not have landed
+    yet. A delete naming `null` on an object-lock bucket reads that data's
+    lock and is refused, as above, and lifecycle there keeps the marker. A
+    removal that checks no lock still reaches the clear: a delete whose
+    bucket record predates object lock (`docs/ceph-upstream-bugs.md`,
+    "[radosgw decides a delete's object-lock check on bucket info loaded
+    before object lock was
+    enabled](ceph-upstream-bugs.md#radosgw-decides-a-deletes-object-lock-check-on-bucket-info-loaded-before-object-lock-was-enabled)"),
+    lifecycle on a bucket without object lock, or a delete whose check read
+    the data before the lock landed. Its replay, leaving the key no listed
+    version, trims in the clear's place and keeps the head with its data and
+    its lock, and over an older version so does the later delete of that
+    version. The clear is also held to the write tag of the head as the
+    replay read it, so a lock written after that read refuses it, and the
+    trim follows. Data so kept is in no listing, and once its lock ends a
+    delete naming `null` takes it and its head, leaving in the index a
+    record of it not marked as existing, which nothing counts. Null data
+    with no record marked as existing and no such lock goes with the head,
+    as radosgw's clear takes it
+    ([rgw_rados.cc:8583-8634](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8583-L8634),
+    [rgw_rados.cc:9329-9380](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9329-L9380)),
+    and so does null data under a GOVERNANCE retention, which a delete with
+    the bypass passes and a replay cannot tell from one without it (entry "A
+    replay keeps another writer's version whose object lock holds"). A
+    removal that checks no lock clears such GOVERNANCE data too, and the
+    delete whose bucket record predates object lock is one; plan task V28
+    owns that removal, which makes the delete decide object lock on the
+    bucket's current state. The two reads of whether the head holds null
+    data differ by design: a removal held to no version judges it by the
+    head's manifest, as the reads of the version do, and the clear by its
+    manifest or its ETag, the wider of the two, so that it keeps more. The
+    null version's removal strips both, keeping only the head's OLH attrs
+    (`headKeptAttrs`, `internal/driver/delete.go`), so they differ only on
+    a head that carries one without the other. radosgw's clear removes the
+    head whatever it holds, so there only its check, which reads the data's
+    lock through `get_obj_state`, stands between such a lock and the clear.
 
   Exactly one entry of the name is then flagged current, but for one window
   of rgw-go's own, since radosgw never re-links, and one of radosgw's. A
@@ -16472,7 +16582,24 @@ the correct S3 result, in RADOS state radosgw reads as its own.
     (docs/ceph-upstream-bugs.md, "[radosgw's listing repair of a null
     version's list entry overwrites or removes the key's version
     marker](ceph-upstream-bugs.md#radosgws-listing-repair-of-a-null-versions-list-entry-overwrites-or-removes-the-keys-version-marker)"),
-    so such a marker would never match its listing and never expire.
+    so such a marker would never match its listing and never expire. The
+    null delete marker is read again in the index's order, before the null
+    data the key's OLH head holds where a refused removal kept it below the
+    marker ("A refused versioned removal re-links the version, unless a
+    newer null write owns the null key"; `StatForRemoval`,
+    `internal/driver/stat.go`), so lifecycle removes that marker and leaves
+    the data, but where no record of the data is marked as existing, which
+    the marker's removal would clear, a retention or a legal hold on the
+    data keeps the marker on a bucket with object lock, and the data stays
+    whole, and a listed null data version whose index entry has become such
+    a marker since the listing reads as no data and is skipped. Squid's
+    lifecycle removes no null delete marker: its `get_obj_state` answers
+    -ENOENT for `null` read on an OLH head without data, the only head a
+    null delete marker's key has in radosgw, and its `remove_expired_obj`
+    returns that before its delete (docs/ceph-upstream-bugs.md, "[radosgw's
+    lifecycle never removes a null delete marker on
+    Squid](ceph-upstream-bugs.md#radosgws-lifecycle-never-removes-a-null-delete-marker-on-squid)").
+    rgw-go removes it on both releases, as Tentacle does.
   - A noncurrent version is removed by its instance, `null` for an empty
     one, only while it is still the version listed, the null version judged
     by its index entry. The removal carries the listed ETag and mtime as

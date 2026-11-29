@@ -104,6 +104,21 @@ type FakeObjectStore struct {
 	setObjectAttrsReturnsOnCall map[int]struct {
 		result1 error
 	}
+	StatForRemovalStub        func(context.Context, *op.BucketRecord, meta.ObjKey) (*op.ObjectState, error)
+	statForRemovalMutex       sync.RWMutex
+	statForRemovalArgsForCall []struct {
+		arg1 context.Context
+		arg2 *op.BucketRecord
+		arg3 meta.ObjKey
+	}
+	statForRemovalReturns struct {
+		result1 *op.ObjectState
+		result2 error
+	}
+	statForRemovalReturnsOnCall map[int]struct {
+		result1 *op.ObjectState
+		result2 error
+	}
 	StatObjectStub        func(context.Context, *op.BucketRecord, meta.ObjKey) (*op.ObjectState, error)
 	statObjectMutex       sync.RWMutex
 	statObjectArgsForCall []struct {
@@ -536,6 +551,72 @@ func (fake *FakeObjectStore) SetObjectAttrsReturnsOnCall(i int, result1 error) {
 	fake.setObjectAttrsReturnsOnCall[i] = struct {
 		result1 error
 	}{result1}
+}
+
+func (fake *FakeObjectStore) StatForRemoval(arg1 context.Context, arg2 *op.BucketRecord, arg3 meta.ObjKey) (*op.ObjectState, error) {
+	fake.statForRemovalMutex.Lock()
+	ret, specificReturn := fake.statForRemovalReturnsOnCall[len(fake.statForRemovalArgsForCall)]
+	fake.statForRemovalArgsForCall = append(fake.statForRemovalArgsForCall, struct {
+		arg1 context.Context
+		arg2 *op.BucketRecord
+		arg3 meta.ObjKey
+	}{arg1, arg2, arg3})
+	stub := fake.StatForRemovalStub
+	fakeReturns := fake.statForRemovalReturns
+	fake.recordInvocation("StatForRemoval", []interface{}{arg1, arg2, arg3})
+	fake.statForRemovalMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2, arg3)
+	}
+	if specificReturn {
+		return ret.result1, ret.result2
+	}
+	return fakeReturns.result1, fakeReturns.result2
+}
+
+func (fake *FakeObjectStore) StatForRemovalCallCount() int {
+	fake.statForRemovalMutex.RLock()
+	defer fake.statForRemovalMutex.RUnlock()
+	return len(fake.statForRemovalArgsForCall)
+}
+
+func (fake *FakeObjectStore) StatForRemovalCalls(stub func(context.Context, *op.BucketRecord, meta.ObjKey) (*op.ObjectState, error)) {
+	fake.statForRemovalMutex.Lock()
+	defer fake.statForRemovalMutex.Unlock()
+	fake.StatForRemovalStub = stub
+}
+
+func (fake *FakeObjectStore) StatForRemovalArgsForCall(i int) (context.Context, *op.BucketRecord, meta.ObjKey) {
+	fake.statForRemovalMutex.RLock()
+	defer fake.statForRemovalMutex.RUnlock()
+	argsForCall := fake.statForRemovalArgsForCall[i]
+	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+}
+
+func (fake *FakeObjectStore) StatForRemovalReturns(result1 *op.ObjectState, result2 error) {
+	fake.statForRemovalMutex.Lock()
+	defer fake.statForRemovalMutex.Unlock()
+	fake.StatForRemovalStub = nil
+	fake.statForRemovalReturns = struct {
+		result1 *op.ObjectState
+		result2 error
+	}{result1, result2}
+}
+
+func (fake *FakeObjectStore) StatForRemovalReturnsOnCall(i int, result1 *op.ObjectState, result2 error) {
+	fake.statForRemovalMutex.Lock()
+	defer fake.statForRemovalMutex.Unlock()
+	fake.StatForRemovalStub = nil
+	if fake.statForRemovalReturnsOnCall == nil {
+		fake.statForRemovalReturnsOnCall = make(map[int]struct {
+			result1 *op.ObjectState
+			result2 error
+		})
+	}
+	fake.statForRemovalReturnsOnCall[i] = struct {
+		result1 *op.ObjectState
+		result2 error
+	}{result1, result2}
 }
 
 func (fake *FakeObjectStore) StatObject(arg1 context.Context, arg2 *op.BucketRecord, arg3 meta.ObjKey) (*op.ObjectState, error) {

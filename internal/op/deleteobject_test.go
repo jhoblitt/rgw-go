@@ -373,6 +373,7 @@ var _ = Describe("DeleteObject", func() {
 			func(ctx SpecContext, instance string) {
 				f.setBucketFlags(ctx, meta.BucketVersioned|meta.BucketObjLockEnabled)
 				stub.StatObjectReturns(&op.ObjectState{Exists: true}, nil)
+				stub.StatForRemovalReturns(&op.ObjectState{Exists: true}, nil)
 				r := f.req(http.MethodDelete, "plain", "small")
 				r.Object.Instance = instance
 				Expect(op.Run(ctx, &op.DeleteObject{}, r)).To(Succeed())

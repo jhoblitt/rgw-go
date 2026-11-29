@@ -966,12 +966,13 @@ var _ = Describe("DeleteObjects", func() {
 		})
 		It("serves a bucket with object lock, deleting each key once its lock is checked", func(ctx SpecContext) {
 			f.setBucketFlags(ctx, meta.BucketObjLockEnabled)
-			stub.StatObjectReturns(&op.ObjectState{Exists: true}, nil)
+			stub.StatForRemovalReturns(&op.ObjectState{Exists: true}, nil)
 			Expect(op.Run(ctx, m.op(keys("a", "b@v1"), nil), f.multiReq("x"))).To(Succeed())
 			Expect(m.statuses).To(BeEmpty())
 			Expect(errByKey(m.results)).To(Equal(map[string]error{"a": nil, "b": nil}))
 			Expect(stub.DeleteObjectCallCount()).To(Equal(2))
-			Expect(stub.StatObjectCallCount()).To(Equal(1), "the version b names; a's delete marker removes nothing")
+			Expect(stub.StatForRemovalCallCount()).To(Equal(1), "the version b names; a's delete marker removes nothing")
+			Expect(stub.StatObjectCallCount()).To(BeZero())
 		})
 	})
 	It("deletes a key naming a version on a bucket whose versioning was never enabled", func(ctx SpecContext) {

@@ -450,7 +450,12 @@ func (s *Store) removeVersionOnce(ctx context.Context, rec *op.BucketRecord, key
 //     https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6517-L6565 at v20.2.4).
 //   - Any other version must be one e names as data, and its head, the key's
 //     OLH head for the null version, must carry e's write tag (expectTag),
-//     which then guards the removal.
+//     which then guards the removal. An e that found no version, a delete
+//     marker whose list entry is gone among them (namedVersion), carries no
+//     tag, which expectTag reads as empty, as it reads a head's absent one:
+//     a head that holds data, the OLH head's null data for the null
+//     version, judged by its manifest as headState judges it, refuses it
+//     whatever its tag, as the check e records read no data.
 func (s *Store) expectRemoval(ctx context.Context, rec *op.BucketRecord, v meta.ObjKey, en rgw.DirEntry, e *op.ObjectState) ([]byte, error) {
 	marker := en.Flags&rgw.FlagDeleteMarker != 0
 	switch {
@@ -466,6 +471,13 @@ func (s *Store) expectRemoval(ctx context.Context, rec *op.BucketRecord, v meta.
 	head, err := s.readOLHHead(ctx, rec, v)
 	if err != nil {
 		return nil, fmt.Errorf("reading its head: %w", err)
+	}
+	stored := head.Exists
+	if v.Instance == "" {
+		stored = head.Exists && head.Manifest != nil
+	}
+	if !e.Exists && stored {
+		return nil, fmt.Errorf("%w: the version was read as none, and its head holds data", op.ErrConcurrentModification)
 	}
 	tag := expectTag(e)
 	if !bytes.Equal(head.Attrs[meta.AttrIDTag], tag) {

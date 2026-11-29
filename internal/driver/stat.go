@@ -27,6 +27,83 @@ func (s *Store) StatObject(ctx context.Context, rec *op.BucketRecord, key meta.O
 	return s.objectState(ctx, rec, key, false)
 }
 
+// StatForRemoval implements op.ObjectStore: objectState without prefetch,
+// and for the null version named on a versioned key's OLH head that holds
+// the null version's data, the entry the removal unlinks, which the class
+// resolves in read_key_entry's order, the null delete marker first
+// (getInstanceEntry). headState answers that head as the null data, as
+// radosgw's get_obj_state does, and a null delete marker linked over the data
+// leaves it there until the marker's replay removes it, for good where a
+// refusal or a lock kept it, a state radosgw's unguarded replay never leaves
+// (docs/differences.md, "A refused versioned removal re-links the version,
+// unless a newer null write owns the null key"). A marker there is answered
+// as namedVersion answers one. Its removal leaves the data while the index
+// holds the data's record marked as existing, the replay's clear then
+// trimming in its place (finishOLHLog); the record is read, one index read
+// more, and where it is absent or not marked existing the marker's removal
+// would clear the head and the data with it, so the head's state is the
+// marker's NullData, whose lock a check of the removal judges as for a
+// removal of the data. Anything else is answered as the head. The index is
+// read only there: a head without OLH attrs has no version marker and so no
+// null delete marker, and an OLH head without a manifest already goes to
+// namedVersion.
+func (s *Store) StatForRemoval(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error) {
+	st, err := s.objectState(ctx, rec, key, false)
+	if err != nil || key.Instance != meta.NullInstance || !st.Exists || !rec.Info.Versioned() {
+		return st, err
+	}
+	if _, olh := st.Attrs[meta.AttrOLHVer]; !olh {
+		return st, nil
+	}
+	v := key
+	v.Instance = ""
+	en, err := s.getInstanceEntry(ctx, rec, v)
+	switch {
+	case errors.Is(err, radosclient.ErrNotFound):
+		return st, nil
+	case err != nil:
+		st.ReleaseHead()
+		return nil, fmt.Errorf("looking up %s: %w", versionName(rec, key), err)
+	case en.Flags&rgw.FlagDeleteMarker == 0:
+		return st, nil
+	}
+	marker := &op.ObjectState{Bucket: rec, Key: key}
+	recorded, err := s.nullDataRecorded(ctx, rec, v)
+	switch {
+	case err != nil:
+		st.ReleaseHead()
+		return nil, fmt.Errorf("looking up the record of the null data of %s: %w", versionName(rec, key), err)
+	case recorded:
+		st.ReleaseHead()
+	default:
+		marker.NullData = st
+	}
+	return s.markerState(ctx, marker, en)
+}
+
+// nullDataRecorded reports whether the index holds the record of the null
+// version's data of key's name marked as existing, key's plain entry being
+// the version marker: one bi_get of the null data key, which the class's
+// link and unlink read behind it (nullDataEntry), and the read the replay's
+// clear makes before it keeps the head (nullDataStored).
+func (s *Store) nullDataRecorded(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (bool, error) {
+	x := s.newOLHIndex(rec, key).x
+	k := versionKey(olhHeadKey(key))
+	var en rgw.DirEntry
+	err := x.readShard(ctx, func(sh indexShard) error {
+		var err error
+		en, err = x.dirEntry(ctx, sh, rgw.ObjKey{Name: rgw.InstanceIndexKey(k, false)}, rgw.BIIndexPlain)
+		return err
+	})
+	switch {
+	case errors.Is(err, radosclient.ErrNotFound):
+		return false, nil
+	case err != nil:
+		return false, err
+	}
+	return en.Exists, nil
+}
+
 // PrefetchObject implements op.ObjectStore: objectState with prefetch.
 func (s *Store) PrefetchObject(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error) {
 	return s.objectState(ctx, rec, key, true)
@@ -158,10 +235,23 @@ func (s *Store) namedVersion(ctx context.Context, st *op.ObjectState) (*op.Objec
 	if en.Flags&rgw.FlagDeleteMarker == 0 {
 		return st, nil
 	}
-	if st.DeleteMarker, err = s.listed(ctx, rec, key, en); err != nil {
-		return nil, fmt.Errorf("looking up the list entry of %s: %w", versionName(rec, st.Key), err)
+	return s.markerState(ctx, st, en)
+}
+
+// markerState is st, the state of a version a request named, as en, its
+// index entry, a delete marker's, makes it: DeleteMarker set, with en's
+// mtime and versioned_epoch, when en is listed.
+func (s *Store) markerState(ctx context.Context, st *op.ObjectState, en rgw.DirEntry) (*op.ObjectState, error) {
+	key := st.Key
+	if key.Instance == meta.NullInstance {
+		key.Instance = ""
 	}
-	if st.DeleteMarker {
+	listed, err := s.listed(ctx, st.Bucket, key, en)
+	if err != nil {
+		return nil, fmt.Errorf("looking up the list entry of %s: %w", versionName(st.Bucket, st.Key), err)
+	}
+	st.DeleteMarker = listed
+	if listed {
 		st.Mtime, st.VersionedEpoch = en.Meta.Mtime, en.VersionedEpoch
 	}
 	return st, nil
