@@ -141,6 +141,14 @@ func (j *jsonFormatter) OutputHeader()                      {}
 func (j *jsonFormatter) OutputFooter()                      {}
 func (j *jsonFormatter) Bytes() []byte                      { return j.buf.Bytes() }
 
+// Flush is flush(ostream): the output taken from the formatter, the stack
+// left alone.
+func (j *jsonFormatter) Flush() []byte {
+	out := bytes.Clone(j.buf.Bytes())
+	j.buf.Reset()
+	return out
+}
+
 func (j *jsonFormatter) Reset() {
 	j.buf.Reset()
 	j.stack = j.stack[:0]

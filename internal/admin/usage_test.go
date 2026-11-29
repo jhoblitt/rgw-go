@@ -155,6 +155,90 @@ var _ = Describe("admin usage routes", func() {
 		Expect(b).To(ContainSubstring(`]},{"user":"","buckets":[{"bucket":"nobody"`))
 	})
 
+	Describe("rendering the entries page by page", func() {
+		var e uint64
+		// record is one bucket record of the document, every field but the
+		// bucket and the owner at its zero.
+		record := func(bucket, owner string) string {
+			return fmt.Sprintf(`{"bucket":%q,"time":"2026-09-25T01:00:00.000000Z","epoch":%d,"owner":%q,`+
+				`"categories":[],"s3select":{"bytes_processed":0,"bytes_returned":0}}`, bucket, e, owner)
+		}
+		// reusedPages is a store that hands out one page at a time and
+		// overwrites the last page's records on its next read, so a record
+		// rendered after the page it came from shows up scribbled over.
+		reusedPages := func(recs ...op.UsageRecord) *opfakes.FakeUsageReader {
+			fake := new(opfakes.FakeUsageReader)
+			var last []op.UsageRecord
+			i := 0
+			fake.ReadUsageCalls(func(context.Context, string, string, uint64, uint64, uint32, *op.UsageIter) ([]op.UsageRecord, bool, error) {
+				for j := range last {
+					last[j] = op.UsageRecord{User: "scribbled", Owner: "scribbled", Bucket: "scribbled"}
+				}
+				last = []op.UsageRecord{recs[i]}
+				i++
+				return last, i < len(recs), nil
+			})
+			return fake
+		}
+		BeforeEach(func() { e = at(25, 1) })
+
+		It("writes each page as it is read, in the document radosgw writes", func() {
+			fx.env.UsageReader = reusedPages(
+				op.UsageRecord{User: "alice", Owner: "alice", Bucket: "a1", Epoch: e},
+				op.UsageRecord{User: "alice", Owner: "alice", Bucket: "a2", Epoch: e},
+				op.UsageRecord{User: "bob", Owner: "bob", Bucket: "b1", Epoch: e},
+			)
+			Expect(get("/admin/usage?show-summary=false")).To(Equal(
+				`{"entries":[{"user":"alice","buckets":[`+record("a1", "alice")+`,`+record("a2", "alice")+`]},`+
+					`{"user":"bob","buckets":[`+record("b1", "bob")+`]}]}`),
+				"a user's run crosses a page, and the next user opens a section of its own")
+		})
+
+		It("names the length of a listing that fits the response buffer and frames a larger one chunked", func() {
+			put("alice", "plain", e, "put_obj", 1)
+			res := fx.get("/admin/usage?show-summary=false", "usager")
+			b := body(res)
+			Expect(res.ContentLength).To(Equal(int64(len(b))), "net/http completes a short body with its length, as radosgw's frontend does")
+			Expect(res.TransferEncoding).To(BeEmpty())
+
+			var many []op.UsageRecord
+			for i := range 30 {
+				many = append(many, op.UsageRecord{User: "alice", Owner: "alice", Bucket: fmt.Sprintf("b%02d", i), Epoch: e})
+			}
+			fx.env.UsageReader = reusedPages(many...)
+			res = fx.get("/admin/usage?show-summary=false", "usager")
+			b = body(res)
+			Expect(len(b)).To(BeNumerically(">", 2048))
+			// The framing is all this pins: net/http chunks any body that
+			// outgrows its response buffer, whether the route wrote it page
+			// by page or whole. That the pages go out as they are read is
+			// pinned by "ends the response where it stands when a page after
+			// the first fails", which needs a page already written.
+			Expect(res.TransferEncoding).To(Equal([]string{"chunked"}), "a listing larger than the buffer names no length")
+			Expect(b).To(HaveSuffix(record("b29", "alice") + `]}]}`))
+		})
+
+		It("ends the response where it stands when a page after the first fails", func() {
+			pages := new(opfakes.FakeUsageReader)
+			pages.ReadUsageReturnsOnCall(0, []op.UsageRecord{{User: "alice", Owner: "alice", Bucket: "a1", Epoch: e}}, true, nil)
+			pages.ReadUsageReturnsOnCall(1, nil, false, op.ErrInternalError)
+			fx.env.UsageReader = pages
+			res := fx.get("/admin/usage?show-summary=false", "usager")
+			Expect(res.StatusCode).To(Equal(http.StatusOK), "the status is fixed once a page has gone out")
+			Expect(body(res)).To(Equal(`{"entries":[{"user":"alice","buckets":[`+record("a1", "alice")),
+				"the document ends unclosed, as radosgw's does")
+		})
+
+		It("answers the error document when the first page fails", func() {
+			first := new(opfakes.FakeUsageReader)
+			first.ReadUsageReturns(nil, false, op.ErrInternalError)
+			fx.env.UsageReader = first
+			res := fx.get("/admin/usage", "usager")
+			Expect(res.StatusCode).To(Equal(500))
+			Expect(errCode(res)).To(Equal("InternalError"))
+		})
+	})
+
 	It("filters by uid and by start and end dates", func() {
 		put("alice", "plain", at(25, 1), "put_obj", 1)
 		put("alice", "plain", at(25, 17), "get_obj", 2)

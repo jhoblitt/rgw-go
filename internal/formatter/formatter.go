@@ -42,10 +42,19 @@ type Formatter interface {
 	// such failure; ceph's Formatter has no counterpart.
 	Fail(err error)
 	Err() error
-	// Bytes is what has been written since the last Reset: what flush writes,
-	// without the line break a pretty XMLFormatter adds
+	// Bytes is what has been written since the last Reset or Flush: what flush
+	// writes, without the line break a pretty XMLFormatter adds
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/common/Formatter.cc#L388-L401).
 	Bytes() []byte
+	// Flush is Bytes, taken from the formatter and the caller's, with the open
+	// sections kept, as flush(ostream) leaves the formatter
+	// (https://github.com/ceph/ceph/blob/v19.2.7/src/common/Formatter.cc#L154-L162 at v19.2.7,
+	// https://github.com/ceph/ceph/blob/v20.2.4/src/common/Formatter.cc#L162-L170 at v20.2.4).
+	// It is what rgw_flush_formatter sends between the records of a listing,
+	// where rgw_flush_formatter_and_reset ends one
+	// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L316-L324 at v19.2.7
+	// and v20.2.4).
+	Flush() []byte
 	// Reset is reset: the output, the open sections, XMLFormatter's header
 	// flag and HTMLFormatter's status are cleared, and so is the failure.
 	Reset()

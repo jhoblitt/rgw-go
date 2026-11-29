@@ -222,6 +222,16 @@ func (x *xmlFormatter) Bytes() []byte {
 	return x.buf.Bytes()
 }
 
+// Flush is flush(ostream): the output taken from the formatter, the open
+// sections and the header flag left alone. HTMLFormatter shares it, as it
+// shares the buffer.
+func (x *xmlFormatter) Flush() []byte {
+	x.finishPending()
+	out := bytes.Clone(x.buf.Bytes())
+	x.buf.Reset()
+	return out
+}
+
 // Reset is reset
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/common/Formatter.cc#L403-L412),
 // which also clears the header flag.
