@@ -252,3 +252,9 @@
 
 # rgw-go judges a CompleteMultipartUpload's s3:PutObject check without s3:x-amz-acl, neither its upload's nor one it sends, so a bucket policy Deny of s3:PutObject unless s3:x-amz-acl is bucket-owner-full-control refuses every completion and leaves the upload in progress, while a Deny of public-read refuses none; radosgw holds the negated operator false on the absent key and completes every upload (differences: "CopyObject and CreateMultipartUpload evaluate s3:PutObject with the keys of the ACL and the tags they set")
 ^s3tests\.functional\.test_s3::test_bucket_policy_deny_complete_multipart_not_bucket_owner_full_control$
+
+# A tag set that names a key twice is refused: PutObject, a CopyObject replacing its metadata and CreateMultipartUpload answer 400 before they are authorized, and PutObjectTagging and PutBucketTagging 400 InvalidTag, so a Deny on a numeric tag cannot be evaded by repeating its key; radosgw takes the set and its typed operators read one value of the key (differences: "A tag set that names a key twice is refused")
+^s3tests\.functional\.test_s3::test_bucket_policy_deny_put_obj_request_tag_repeated_key$
+^s3tests\.functional\.test_s3::test_put_obj_tagging_repeated_key$
+^s3tests\.functional\.test_s3::test_put_obj_tagging_body_repeated_key$
+^s3tests\.functional\.test_s3::test_put_bucket_tagging_repeated_key$
