@@ -7587,29 +7587,6 @@ differ, rgw-go does the following.
   gateway loads such a bucket by name (`docs/ceph-upstream-bugs.md`,
   "[radosgw cannot load a bucket whose entry point is from before version
   8](ceph-upstream-bugs.md#radosgw-cannot-load-a-bucket-whose-entry-point-is-from-before-version-8)").
-- **A bucket instance whose log layout holds bytes that are no FIFO layout
-  is refused.** A `bucket_log_layout` carries its type and, for an InIndex
-  log, that log's layout; both floors read nothing after any other type and
-  let `DECODE_FINISH` skip the rest of the struct, so a type they do not know
-  passes through uninspected, whatever follows it
-  ([rgw_bucket_layout.cc:243-253](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_bucket_layout.cc#L243-L253),
-  [rgw_bucket_layout.cc:259-271](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_bucket_layout.cc#L259-L271);
-  their `BucketLogType` is `InIndex` alone at v19.2.7 and `InIndex, Deleted`
-  at v20.2.4,
-  [rgw_bucket_layout.h:131-134](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_bucket_layout.h#L131-L134),
-  [rgw_bucket_layout.h:136-140](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_bucket_layout.h#L136-L140)).
-  rgw-go reads the FIFO payload main writes for a log of type 2, so that a
-  layout main wrote keeps its meaning, and reads a log written as its type
-  alone as both floors read it; a type 2 whose struct holds bytes that are no
-  `bucket_fifo_log_layout` fails the layout's decode, which fails the
-  instance's, and every request on that bucket answers 500 UnknownError,
-  where radosgw loads the instance and serves the bucket. Two sources reach
-  that: a gateway newer than main, since main still writes the type and a
-  payload rgw-go decodes, with trailing bytes after it accepted
-  ([rgw_bucket_layout.cc:279-311](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_bucket_layout.cc#L279-L311)
-  at 8aa24c51928); and damaged or hostile bytes in the instance, which reach
-  it today. A log of any type but InIndex is written back as its type alone on
-  both, so neither keeps a payload it did not understand.
 - **CreateBucket answers 409 whenever another owner holds the name.**
   When another owner's create of the same name lands while a CreateBucket
   runs, radosgw answers 200 to the loser for a bucket it does not own
