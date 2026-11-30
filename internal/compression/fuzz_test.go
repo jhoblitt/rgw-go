@@ -84,10 +84,7 @@ func FuzzDecode(f *testing.F) {
 		}
 		before := fuzztest.Allocated()
 		out, err := dec.Decode(nil, block, lim, msg)
-		// zlib is left out while a finding stands (fuzz_findings_test.go, "a
-		// zlib block of many empty deflate streams"): its decoder opens an
-		// inflater for each stream of a block. Its fix removes the exception.
-		if grew, most := fuzztest.Allocated()-before, fuzztest.AllocLimit(len(block))+2*uint64(lim); grew > most && codec != compression.Zlib { //nolint:gosec // lim is not negative
+		if grew, most := fuzztest.Allocated()-before, fuzztest.AllocLimit(len(block))+2*uint64(lim); grew > most { //nolint:gosec // lim is not negative
 			t.Fatalf("%s: decoding %d bytes under a limit of %d allocated %d, more than %d", codec, len(block), lim, grew, most)
 		}
 		if err != nil {
@@ -207,7 +204,16 @@ func FuzzStream(f *testing.F) {
 			return
 		}
 		data := stored[win.CompOfs : win.CompEnd+1]
+		before := fuzztest.Allocated()
 		whole, werr := streamed(dec, ci, win, data, len(data))
+		// A Stream decodes the window a block at a time, so the bound is
+		// fuzztest's for the stored bytes it reads, and the decoded bytes
+		// besides: every block of the window decodes into the buffer and the
+		// range is delivered out of it, both bounded by the object's own
+		// OrigSize, which this target keeps under maxDecoded.
+		if grew, most := fuzztest.Allocated()-before, fuzztest.AllocLimit(len(data))+2*maxDecoded; grew > most {
+			t.Fatalf("a window of %d stored bytes delivering %d allocated %d, more than %d", len(data), length, grew, most)
+		}
 		pieces, perr := streamed(dec, ci, win, data, int(chunk)%257+1)
 		for _, err := range []error{werr, perr} {
 			if err != nil && !errors.Is(err, compression.ErrCorrupt) && !errors.Is(err, io.ErrUnexpectedEOF) {

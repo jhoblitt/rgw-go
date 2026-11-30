@@ -42,6 +42,20 @@ func withSSEC(algorithm string, key, md5Of []byte) func(*op.ListParts) {
 	}
 }
 
+// brokenGrantsACL is an RGWAccessControlPolicy whose owner decodes and whose
+// grant list does not: two bytes where RGWAccessControlList::decode wants a
+// struct header. decode_policy reads the owner of it and nothing else
+// (entryOwner, internal/driver/attrs_test.go), while a decode of the whole
+// policy fails, as the authorizer's and ListParts' do. No S3 op writes one.
+func brokenGrantsACL(owner acl.Owner) []byte {
+	e := denc.NewEncoder()
+	f := e.BeginStruct(2, 2)
+	owner.Encode(e, denc.Squid)
+	e.Raw([]byte{0xff, 0xff})
+	e.EndStruct(f)
+	return e.Bytes()
+}
+
 // overHTTP is headers sent over a transport that is not secure.
 func overHTTP(headers func(*op.ListParts)) func(*op.ListParts) {
 	return func(o *op.ListParts) {
@@ -275,6 +289,16 @@ var _ = Describe("ListParts", func() {
 		Expect(op.Run(ctx, &op.ListParts{UploadID: id, MaxParts: 10}, f.req(http.MethodGet, "plain", "k"))).To(MatchError(op.ErrUnknown))
 		Expect(stub.ListPartsCallCount()).To(BeZero())
 	})
+	It("answers 500 UnknownError for a meta object ACL whose owner decodes and whose grants do not, naming no owner and listing nothing", func(ctx SpecContext) {
+		owner := acl.Owner{ID: f.alice.Owner.String(), DisplayName: "Alice"}
+		stub := stubbed(&op.Upload{ID: id, Attrs: map[string][]byte{meta.AttrACL: brokenGrantsACL(owner)}})
+		f.env.Authz = &opfakes.FakeAuthorizer{}
+		o := &op.ListParts{UploadID: id, MaxParts: 10}
+		Expect(op.Run(ctx, o, f.req(http.MethodGet, "plain", "k"))).To(MatchError(op.ErrUnknown))
+		Expect(o.Owner).To(Equal(acl.Owner{}), "the owner the policy names is not the result's")
+		Expect(o.Result.Parts).To(BeEmpty())
+		Expect(stub.ListPartsCallCount()).To(BeZero())
+	})
 	It("lists nothing for a requester refused permission", func(ctx SpecContext) {
 		r := f.req(http.MethodGet, "plain", "k")
 		r.Identity = f.bob
@@ -364,6 +388,18 @@ var _ = Describe("ListParts", func() {
 			Expect(err).To(MatchError(op.ErrUnknown))
 			Expect(op.IsBeforeVerify(err)).To(BeTrue())
 			Expect(op.Run(ctx, &op.ListParts{UploadID: id, MaxParts: 10}, f.req(http.MethodGet, "plain", "k"))).To(MatchError(op.ErrUnknown))
+			Expect(stub.ListPartsCallCount()).To(BeZero())
+		})
+		It("refuses the upload's owner and another user alike a meta object whose ACL names an owner but whose grants do not decode", func(ctx SpecContext) {
+			owner := acl.Owner{ID: f.alice.Owner.String(), DisplayName: "Alice"}
+			stub := stubbed(&op.Upload{ID: id, Owner: f.alice.Owner, OwnerName: "Alice", Attrs: map[string][]byte{meta.AttrACL: brokenGrantsACL(owner)}})
+			o, err := bobLists(ctx, id)
+			Expect(err).To(MatchError(op.ErrUnknown), "another user")
+			Expect(op.IsBeforeVerify(err)).To(BeTrue(), "the policy read refuses it before the op mask")
+			Expect(o.Result.Parts).To(BeEmpty())
+			own := &op.ListParts{UploadID: id, MaxParts: 10}
+			Expect(op.Run(ctx, own, f.req(http.MethodGet, "plain", "k"))).To(MatchError(op.ErrUnknown), "the upload's owner")
+			Expect(own.Result.Parts).To(BeEmpty())
 			Expect(stub.ListPartsCallCount()).To(BeZero())
 		})
 		It("lists no upload's parts for an empty upload id, whatever the object's ACL grants", func(ctx SpecContext) {

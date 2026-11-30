@@ -259,7 +259,18 @@ review and verified against the tree.
   with; where zlib widens 8 bits to 9, the stream's header says 9, which
   both gateways refuse (`docs/ceph-upstream-bugs.md`,
   "compressor_zlib_winsize 8 writes zlib blocks radosgw cannot read
-  back").
+  back"). Beside it, and the same way round: a zlib block holds one
+  stream or several, and under a `compressor_message` of 0, which takes
+  each stream's window from its own header, rgw-go holds no stream of
+  such a block to a declared window, because its check compares the
+  header's window with the message's and the message names none. zlib
+  fixes `state->wbits` from the first header it reads and `inflateReset`
+  leaves it set, so inflate holds every later stream of the block to the
+  first stream's window. A block whose first stream declares an 8-bit
+  window and whose second declares 32 KiB therefore decodes here and is
+  -1, "invalid window size", there, measured against radosgw on
+  2026-11-29. Neither gateway's compressor writes such a block: each
+  deflates a whole block with one window.
 - **User stats and quota bookkeeping stay exact.** The user-class calls
   that set bucket stats and synchronize user stats keep radosgw's
   semantics, or `radosgw-admin user stats` and quota enforcement drift
@@ -11956,14 +11967,15 @@ does the following.
   rgw-go's authorizer and its `ListParts.Execute` decode the whole policy
   too (`decodeACL`, `internal/op/objectread.go`; `acl.DecodePolicy`,
   `internal/acl/policy.go`), so an ACL whose owner decodes and whose grants
-  do not answers 500 UnknownError to the bucket's owner and to another user
-  alike, and lists nothing. A spec pins the 500 for an ACL that does not
-  decode at all (`internal/op/listparts_test.go`); the case of an owner
-  that decodes before grants that do not was run on both releases on
-  2026-11-28 and has no spec of its own. The driver still reads the owner
-  alone into the upload it returns (`uploadFromMeta`,
+  do not answers 500 UnknownError to the upload's owner and to another user
+  alike, and lists nothing. Specs pin both the 500 for an ACL that does not
+  decode at all and the 500 for an owner that decodes before grants that do
+  not, in the op (`internal/op/listparts_test.go`) and through the handler on
+  both releases (`internal/s3/multipart_test.go`). The driver still reads the
+  owner alone into the upload it returns (`uploadFromMeta`,
   `internal/driver/mp_layout.go`), as `decode_policy` does for the index
-  entries `set_attrs` and the listing's reconciliation write, but ListParts
+  entries `set_attrs` and the listing's reconciliation write, which
+  `internal/driver/mp_upload_test.go` pins on both releases, but ListParts
   does not render that owner. No S3 op writes such an ACL.
 - **UploadPartCopy refuses a cloud-tiered source with a range too.**
   radosgw refuses a source transitioned to a cloud tier with 403

@@ -17,6 +17,7 @@ import (
 	"github.com/pierrec/lz4/v4"
 
 	"github.com/jhoblitt/rgw-go/internal/compression"
+	"github.com/jhoblitt/rgw-go/internal/denc/fuzztest"
 )
 
 // plaintext is compressible and seeded, like populate.sh's payload_compressible.
@@ -32,30 +33,56 @@ func plaintext(n int) []byte {
 
 // Encoders in Ceph's framing, src/compressor at v19.2.6 and v20.2.4.
 
+// mustFixture panics on a failure no fixture here can have: a write to a
+// bytes.Buffer, or a compression level the library takes. It panics rather
+// than asserting so that the fixtures it guards are callable from a plain go
+// test or testing.F — fuzz_test.go in this package is one — where a Gomega
+// assertion panics for want of a registered fail handler instead of failing.
+func mustFixture(err error) {
+	if err != nil {
+		panic("compression fixture: " + err.Error())
+	}
+}
+
 // deflateMember is one stream of the kind the window bits select: raw deflate
-// below 0, the zlib wrapper up to 15, gzip above.
+// below 0, the zlib wrapper up to 15, gzip above. It makes no assertion, so a
+// fuzz target may build a seed with it.
 func deflateMember(src []byte, winBits int) []byte {
 	var b bytes.Buffer
 	switch {
 	case winBits < 0:
 		w, err := flate.NewWriter(&b, 5)
-		Expect(err).NotTo(HaveOccurred())
+		mustFixture(err)
 		_, err = w.Write(src)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(w.Close()).To(Succeed())
+		mustFixture(err)
+		mustFixture(w.Close())
 	case winBits <= 15:
 		w := zlib.NewWriter(&b)
 		_, err := w.Write(src)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(w.Close()).To(Succeed())
+		mustFixture(err)
+		mustFixture(w.Close())
 	default:
 		w := gzip.NewWriter(&b)
 		// QatAccel writes QZ_DEFLATE_GZIP_EXT members, which carry an extra field.
 		w.Extra = []byte{'Q', 'Z', 8, 0, 0, 0, 0, 0, 0, 0, 0, 0}
 		_, err := w.Write(src)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(w.Close()).To(Succeed())
+		mustFixture(err)
+		mustFixture(w.Close())
 	}
+	return b.Bytes()
+}
+
+// dictMember is a raw deflate stream written against dict as its preset
+// dictionary, so that its matches reach back into dict's bytes: what a
+// reader carrying the previous stream's window would resolve and one reset
+// for the stream, as inflateReset leaves no history, refuses.
+func dictMember(src, dict []byte) []byte {
+	var b bytes.Buffer
+	w, err := flate.NewWriterDict(&b, 5, dict)
+	mustFixture(err)
+	_, err = w.Write(src)
+	mustFixture(err)
+	mustFixture(w.Close())
 	return b.Bytes()
 }
 
@@ -159,6 +186,27 @@ func zlibSplit(winBits, at int) encoder {
 	return split(at, func(m ...[]byte) []byte { return cephZlib(winBits, m...) })
 }
 
+// rawDeflateEmpty is a whole raw deflate stream that holds nothing: a final
+// fixed-Huffman block of the end-of-block symbol alone. The rados-formats
+// fuzz run's F3 is a block of 16,384 of these.
+var rawDeflateEmpty = []byte{0x03, 0x00}
+
+// blockOf is ZlibCompressor's block of the streams back to back after the
+// prefix byte, each copied n times in turn.
+func blockOf(n int, streams ...[]byte) []byte {
+	size := 1
+	for _, s := range streams {
+		size += n * len(s)
+	}
+	out := make([]byte, 1, size)
+	for range n {
+		for _, s := range streams {
+			out = append(out, s...)
+		}
+	}
+	return out
+}
+
 // withHeader replaces the two-byte zlib header that follows the prefix byte.
 func withHeader(cmf, flg byte) encoder {
 	return func(src []byte) []byte {
@@ -182,6 +230,10 @@ var _ = Describe("Decoder", func() {
 		Entry("zlib, raw deflate, message -15", compression.Zlib, zlibOf(-15), new(int32(-15))),
 		Entry("zlib, raw deflate streams back to back", compression.Zlib, zlibSplit(-15, 300000), nil),
 		Entry("zlib, zlib wrapper, message 15", compression.Zlib, zlibOf(15), new(int32(15))),
+		// The wrapper's reader is reset at the second stream, which carries
+		// its own adler32, so a digest held over from the first would refuse
+		// it.
+		Entry("zlib, zlib-wrapped streams back to back, message 15", compression.Zlib, zlibSplit(15, 300000), new(int32(15))),
 		Entry("zlib, zlib wrapper, message 0 takes the header's window", compression.Zlib, zlibOf(15), new(int32(0))),
 		Entry("zlib, gzip wrapper, message 31", compression.Zlib, zlibOf(31), new(int32(31))),
 		Entry("zlib, gzip members back to back as QatAccel writes them, message 31", compression.Zlib, zlibSplit(31, 65536), new(int32(31))),
@@ -191,6 +243,18 @@ var _ = Describe("Decoder", func() {
 		Entry("zlib, automatic detection, members of both kinds", compression.Zlib, func(src []byte) []byte {
 			return append(cephZlib(31, src[:1000]), deflateMember(src[1000:], 15)...)
 		}, new(int32(32))),
+		// Five members alternating the wrappers reset each wrapper's reader
+		// twice, with the other wrapper's stream read in between; the gzip
+		// member before the last is one a reader left on multistream would
+		// read the zlib member after it as part of.
+		Entry("zlib, automatic detection, five members alternating the wrappers", compression.Zlib, func(src []byte) []byte {
+			q := len(src) / 5
+			out := cephZlib(15, src[:q])
+			out = append(out, deflateMember(src[q:2*q], 31)...)
+			out = append(out, deflateMember(src[2*q:3*q], 15)...)
+			out = append(out, deflateMember(src[3*q:4*q], 31)...)
+			return append(out, deflateMember(src[4*q:], 15)...)
+		}, new(int32(47))),
 		Entry("snappy", compression.Snappy, cephSnappy, nil),
 		Entry("zstd", compression.Zstd, cephZstd, nil),
 		Entry("lz4, one block", compression.LZ4, func(src []byte) []byte { return cephLZ4(src) }, nil),
@@ -288,6 +352,26 @@ var _ = Describe("Decoder", func() {
 			hdr := []byte{0, 0x78, 0x20, 0, 0, 0, 1}
 			return append(hdr, b[3:]...)
 		}, new(int32(15)), -1),
+		// The preset-dictionary check is made at every stream, the ones a
+		// reset reader starts included. The later member is the whole stream
+		// radosgw was measured answering -1, Z_NEED_DICT, for: a header whose
+		// FCHECK is valid with FDICT set, the DICTID of an empty dictionary,
+		// an empty deflate stream and its adler32. Setting FDICT on a header
+		// that was valid without it would break that header's own sum
+		// instead, which the library refuses whether or not rgw-go's check
+		// runs. The window check is not made at every stream: see the block
+		// map entry's note in docs/differences.md.
+		Entry("zlib, a later zlib header asking for a preset dictionary", compression.Zlib, func(src []byte) []byte {
+			second := []byte{0x78, 0x20, 0x00, 0x00, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01}
+			return append(cephZlib(15, src), second...)
+		}, new(int32(15)), -1),
+		// Reader reuse has one failure mode that would decode a block to the
+		// wrong bytes rather than refuse it: a window carried over from the
+		// stream before. A stream whose matches reach into the stream before
+		// it is refused, as inflateReset's empty history refuses it.
+		Entry("zlib, a later raw deflate stream whose matches reach into the first stream's output", compression.Zlib, func(src []byte) []byte {
+			return append(cephZlib(-15, src), dictMember(src, src)...)
+		}, nil, -1),
 		Entry("zlib, message -16", compression.Zlib, zlibOf(-15), new(int32(-16)), -1),
 		Entry("zlib, message -7", compression.Zlib, zlibOf(-15), new(int32(-7)), -1),
 		Entry("zlib, message 7", compression.Zlib, zlibOf(15), new(int32(7)), -1),
@@ -395,6 +479,31 @@ var _ = Describe("Decoder", func() {
 		Expect(out).To(BeNil())
 	})
 
+	// decompress initializes one z_stream for the block and resets it at each
+	// stream, so a stream costs the bytes it holds and a page of inflate's
+	// output, not an inflater. The rados-formats fuzz run's F3 measured
+	// 591,440,728 bytes allocated across the decode of the first block below,
+	// about 36 kB a stream, when the decoder made a reader for every stream,
+	// where fuzztest.AllocLimit allows 25,166,336 for a block of that size.
+	// fuzz_findings_test.go holds that block as the finding's regression.
+	DescribeTable("inflates a block of many empty streams within the fuzz targets' allocation bound",
+		func(block []byte, message *int32) {
+			dec, err := compression.NewDecoder(compression.Zlib)
+			Expect(err).NotTo(HaveOccurred())
+			before := fuzztest.Allocated()
+			got, err := dec.Decode(nil, block, noLimit, message)
+			used := fuzztest.Allocated() - before
+			Expect(err).NotTo(HaveOccurred())
+			Expect(got).To(BeEmpty(), "every stream holds nothing")
+			Expect(used).To(BeNumerically("<=", fuzztest.AllocLimit(len(block))), "a block of %d bytes", len(block))
+		},
+		Entry("16,384 raw deflate streams, the fuzz run's 32,769-byte block", blockOf(16384, rawDeflateEmpty), nil),
+		Entry("16,384 zlib-wrapped streams, message 15", blockOf(16384, deflateMember(nil, 15)), new(int32(15))),
+		Entry("16,384 gzip members, message 31", blockOf(16384, deflateMember(nil, 31)), new(int32(31))),
+		Entry("8,192 of each wrapper in turn under automatic detection, message 47",
+			blockOf(8192, deflateMember(nil, 15), deflateMember(nil, 31)), new(int32(47))),
+	)
+
 	// ZlibCompressor::decompress inflates nothing from a block of no bytes
 	// or of the prefix byte alone, and returns 0
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/compressor/zlib/ZlibCompressor.cc#L247-L277 at v19.2.6,
@@ -420,6 +529,11 @@ var _ = Describe("Decoder", func() {
 
 	Describe("the framing the fixtures pin", func() {
 		It("zlib starts with the prefix byte", func() { Expect(cephZlib(-15, []byte("x"))[0]).To(BeZero()) })
+		It("an empty raw deflate stream is the two bytes the fuzz run's block repeats", func() {
+			Expect(cephZlib(-15)).To(Equal([]byte{0}), "no stream at all")
+			Expect(cephZlib(-15, nil)).To(Equal(append([]byte{0}, rawDeflateEmpty...)))
+			Expect(blockOf(2, rawDeflateEmpty)).To(Equal([]byte{0, 0x03, 0x00, 0x03, 0x00}))
+		})
 		It("zstd starts with the little-endian length", func() {
 			src := plaintext(1 << 16)
 			Expect(binary.LittleEndian.Uint32(cephZstd(src)[:4])).To(BeEquivalentTo(len(src)))

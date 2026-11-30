@@ -69,14 +69,19 @@ func (zlibDecoder) Decode(dst, block []byte, limit int, message *int32) ([]byte,
 	in := block[min(1, len(block)):]
 	limit = max(limit, 0)
 	out := grow(dst, min(4*len(in), limit))
+	var infl inflaters
+	r := bytes.NewReader(nil)
 	for len(in) > 0 {
-		r := bytes.NewReader(in)
-		m, err := openMember(r, in, w, wbits)
+		r.Reset(in)
+		m, err := infl.open(r, in, w, wbits)
 		if err != nil {
 			return nil, zlibFailure(err)
 		}
 		if out, err = readAll(out, m, limit); err != nil {
 			return nil, zlibFailure(err)
+		}
+		if r.Len() == len(in) {
+			return nil, failed("zlib", -1, errors.New("a stream consumed no input"))
 		}
 		in = in[len(in)-r.Len():]
 	}
@@ -101,12 +106,45 @@ func zlibFailure(err error) error {
 	return failed("zlib", -1, err)
 }
 
-// openMember starts the stream at the head of in, which r reads. Go's readers
+// resetReader is a codec library's reader that takes a new stream, as the
+// readers flate.NewReader and zlib.NewReader return do (flate.Resetter,
+// zlib.Resetter).
+type resetReader interface {
+	io.Reader
+	Reset(r io.Reader, dict []byte) error
+}
+
+// inflaters are one block's readers, one of each wrapper its streams use: made
+// at the first stream of that wrapper and reset at every later one, as
+// decompress resets with inflateReset the one z_stream it initializes for the
+// block. A reader holds a 32 KiB window and its tables, so making one a stream
+// would cost far more than the stream's own bytes. Only an auto-detecting
+// window names more than one wrapper, and then at most two.
+//
+// Decode's loop advances by what the stream it opened consumed, so starting a
+// stream must consume at least one byte of the block, which every wrapper's
+// start does: zlib's and gzip's resets read their stream's header, and raw
+// deflate reads bits on its first Read. A reader that broke that would leave
+// the loop making no progress, which the loop refuses rather than spins on.
+// A reset also leaves the reader no window history, so a stream's
+// back-reference past its own start is refused as it is for a new reader.
+type inflaters struct {
+	raw  resetReader
+	zlib resetReader
+	gzip *gzip.Reader
+}
+
+// open starts the stream at the head of in, which r reads. Go's readers
 // consume exactly one member from an io.ByteReader, leaving r at the next. For
 // a zlib header it adds two checks inflate makes and Go's reader does not: a
 // window no wider than the window bits allow, and no preset dictionary, for
-// which inflate answers Z_NEED_DICT.
-func openMember(r *bytes.Reader, in []byte, w wrapper, wbits int) (io.Reader, error) {
+// which inflate answers Z_NEED_DICT. The preset-dictionary check is made for
+// every stream of the block; the window check compares against the message's
+// window bits, so a message of 0, which takes each header's own window, makes
+// it for no stream, where inflate holds every later stream to the window the
+// block's first header declared (docs/differences.md, "Compression: decode all
+// four codecs on read").
+func (z *inflaters) open(r *bytes.Reader, in []byte, w wrapper, wbits int) (io.Reader, error) {
 	if w == autoWrapper {
 		w = zlibWrapper
 		if len(in) >= 2 && in[0] == 0x1f && in[1] == 0x8b {
@@ -115,14 +153,29 @@ func openMember(r *bytes.Reader, in []byte, w wrapper, wbits int) (io.Reader, er
 	}
 	switch w {
 	case rawDeflate:
-		return flate.NewReader(r), nil
+		if z.raw != nil {
+			if err := z.raw.Reset(r, nil); err != nil {
+				return nil, err
+			}
+			return z.raw, nil
+		}
+		rd := flate.NewReader(r)
+		z.raw = resettable(rd)
+		return rd, nil
 	case gzipWrapper:
-		z, err := gzip.NewReader(r)
-		if err != nil {
+		if z.gzip == nil {
+			g, err := gzip.NewReader(r)
+			if err != nil {
+				return nil, err
+			}
+			z.gzip = g
+		} else if err := z.gzip.Reset(r); err != nil {
 			return nil, err
 		}
-		z.Multistream(false)
-		return z, nil
+		// Reset turns multistream back on, so each stream asks again for the
+		// one member decompress's inflate takes.
+		z.gzip.Multistream(false)
+		return z.gzip, nil
 	}
 	if len(in) >= 2 {
 		if size := int(in[0]>>4) + 8; wbits != 0 && size > wbits {
@@ -132,7 +185,29 @@ func openMember(r *bytes.Reader, in []byte, w wrapper, wbits int) (io.Reader, er
 			return nil, errors.New("header asks for a preset dictionary")
 		}
 	}
-	return zlib.NewReader(r)
+	if z.zlib != nil {
+		if err := z.zlib.Reset(r, nil); err != nil {
+			return nil, err
+		}
+		return z.zlib, nil
+	}
+	rd, err := zlib.NewReader(r)
+	if err != nil {
+		return nil, err
+	}
+	z.zlib = resettable(rd)
+	return rd, nil
+}
+
+// resettable is rd to keep for the block's later streams of its wrapper, nil
+// for one that takes no reset: klauspost/compress's readers all take one, and
+// a reader that did not would be made again at each stream, as before.
+func resettable(rd io.ReadCloser) resetReader {
+	rr, ok := rd.(resetReader)
+	if !ok {
+		return nil
+	}
+	return rr
 }
 
 // readAll appends what r yields to b until io.EOF, filling b's spare capacity
