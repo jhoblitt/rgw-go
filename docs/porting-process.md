@@ -1216,4 +1216,49 @@ Each fix below that is not this document lands on main before phase 2's tasks st
   the implementer is told to treat it as a starting point, which F30's reviewer did and which is why
   its reader found the rest. A fix brief quotes the review's own numbering rather than paraphrasing
   it.
+- **Recurrence, 2026-11-30, four in one brief (V32).** The brief for V32 carried: a missed fourth
+  entry point (`partCopySource`, which the implementer found and the task review confirmed is reached
+  only from UploadPartCopy and shares no code with `parseCopySource`); a citation into a doc comment
+  (`copyobject.go:205` is inside `parseCopySource`'s comment, the function starting at `:207`); a
+  named code path that does not exist ("DeleteBucket's walk" — `checkBucketEmpty` refuses on the
+  first listed plain entry and `relistBeforeDelete` walks only unlisted-version records); and a
+  required spec shape, "through the handler over the RADOS store on the emulator", that **no harness
+  in the project supports**. The last is the one with a future: every brief asking for handler-level
+  specs over the real store will hit the same wall, since `memstore` has no non-test importer and the
+  handler suites all run over it. Worth deciding separately whether that harness is its own numbered
+  task.
 - **Candidate home:** the review brief; the implementer brief template.
+
+
+## PP-69: Review rounds kept correcting WHY a mechanism works, not THAT it works
+
+- **Severity:** Major. **Status:** open; carried to the end-of-phase process review.
+- **What happened.** Across one day's wave — F24, F30, F41, F43, V32, V33, WP-36 — the corrections
+  that cost rounds were overwhelmingly about the *reason* for a behaviour rather than the behaviour.
+  F43's implementer put it best and its count is the evidence: three of its four rounds' corrections
+  were "claims about why a mechanism works rather than that it works", and **what caught all three
+  was running the mutation and reading the called function, not re-reading its own prose**.
+- **The same shape in the controller's briefs.** Nine factual errors of mine were corrected by
+  implementers or reviewers in that wave, and the conclusions were mostly right while the
+  because-clauses were invented: a five-file scope that was the cost of one of two options; "no inner
+  collapse" where the canonical form does collapse inner runs; `WriteHeader` named as the mutex-taker
+  where `(*response).write` is; two attack families said to need repointing when they measure a
+  different version; a skew bound stated as 120 s when skew and stall trade off. Two of the nine would
+  have **created** a defect rather than misdescribed one, because an instruction is a claim about what
+  is safe.
+- **Why it is not simply carelessness.** A "why" claim reads as settled once written, survives review
+  by sounding mechanical, and is the one kind of claim neither a gate nor a spec checks. `make check`
+  cannot fail a true behaviour with a false explanation, and a spec that passes for the wrong reason
+  is indistinguishable from one that passes for the right one — F43's bite C and WP-36's M4 both
+  demonstrated exactly that.
+- **Cost.** Four extra fix rounds across F41, F43, WP-36 and V33; one Major defect (V33's F1) whose
+  severity was mis-sized because the controller accepted the implementer's bound on the wrong model;
+  one reproduced DoS (V33's F2) that two reviewers missed because both checked the function and
+  neither followed what its side effect set in motion.
+- **Improvement.** A claim about *why* earns the same treatment as a claim about *what*: either the
+  mutation that fails without it, the called function read at its own source, or the words "not
+  established" — and a brief's behavioural instruction is checked against the code before it is sent,
+  because an instruction is a claim. Candidate mechanics: a review prompt that asks for the because-
+  clause's evidence by name, and an implementer contract that reports "why" claims separately from
+  "what" claims so a reviewer can see which are load-bearing.
+- **Candidate home:** `impl-brief-common.md` and the review briefs; the end-of-phase process review.
