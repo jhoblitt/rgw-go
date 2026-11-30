@@ -27,14 +27,27 @@ import (
 
 const (
 	// bounded is the one deadline a spec drives, short enough to wait out,
-	// and generous is every other, which no spec waits for: a connection
-	// that ends soon after bounded was ended by the deadline the spec set
-	// and not by one of the rest. The margin is the second a spec allows
-	// past bounded, more than three times it, where the next deadline is
-	// more than thirty times it.
+	// and generous is every other, which no spec waits for.
 	bounded  = 300 * time.Millisecond
 	generous = 10 * time.Second
-	margin   = time.Second
+	// margin is the grace a spec allows a wait past a timeout the code it
+	// waits on holds itself to.
+	margin = time.Second
+	// byBounded is the longest a connection may live for its end to be
+	// bounded's doing rather than one of the rest: midway between the two
+	// deadlines it has to tell apart. A spec's measurement runs longer than
+	// the deadline that fired and never shorter (endedBounded), so a
+	// connection generous ended is never seen in under generous, and halving
+	// the gap keeps that whole while still leaving a loaded runner seconds of
+	// scheduling delay. The second this once allowed left far less than the
+	// gap affords: two of these specs failed twice in three hours on pull
+	// requests that touch nothing here, under -race on a shared runner.
+	byBounded = bounded + (generous-bounded)/2
+	// awaited is how long a spec waits for that end. It is past generous so
+	// that a connection a later deadline ended is read and blamed on that
+	// deadline, where a shorter wait would only report that nothing ended
+	// the connection in time.
+	awaited = generous + margin
 	// watched is how long a spec asks a pprof endpoint to watch the
 	// process, past both deadlines it runs under.
 	watched = time.Second
@@ -140,21 +153,32 @@ func sendOn(c *net.TCPConn, request string) {
 }
 
 // endedAfter returns how long after began the server ended c, and whatever
-// it sent before that; a connection still open after wait fails the spec.
-func endedAfter(c *net.TCPConn, began time.Time, wait time.Duration) (time.Duration, string) {
+// it sent before that; a connection still open after awaited fails the spec.
+func endedAfter(c *net.TCPConn, began time.Time) (time.Duration, string) {
 	GinkgoHelper()
-	Expect(c.SetReadDeadline(time.Now().Add(wait))).To(Succeed())
+	Expect(c.SetReadDeadline(time.Now().Add(awaited))).To(Succeed())
 	sent, err := io.ReadAll(c)
-	Expect(err).NotTo(HaveOccurred(), "the server did not end the connection within %s", wait)
+	Expect(err).NotTo(HaveOccurred(), "the server did not end the connection within %s", awaited)
 	return time.Since(began), string(sent)
 }
 
 // endedBounded expects the deadline the spec set to bounded to be what ended
-// the connection: later than it and well before any other.
+// the connection: later than it and well before any other. A spec starts its
+// clock before it dials, the one origin earlier than every point net/http
+// arms a deadline from: accept, for the header deadline of a connection's
+// first request (net/http/server.go:2058-2060 at go1.27.3) and for the read
+// deadline, whose expiry is readRequest's t0 plus the timeout and not the
+// moment the header lands (:1037-1040 and :1103); the end of the previous
+// response, for the idle deadline (:2183-2187); and the return of
+// readRequest, for the write deadline (:1042-1046). So took runs longer than
+// the deadline that fired and never shorter, by the dial and whatever the
+// spec sends before the wait. It ran shorter when a spec started its clock
+// after the dial instead, by up to 190 us of the 300 ms it was testing, and
+// the idle spec failed its lower bound 5 times in 40 on one P.
 func endedBounded(took time.Duration) {
 	GinkgoHelper()
 	Expect(took).To(BeNumerically(">=", bounded), "the connection ended before the deadline it ran under")
-	Expect(took).To(BeNumerically("<", bounded+margin), "another deadline, or none, ended the connection")
+	Expect(took).To(BeNumerically("<", byBounded), "another deadline, or none, ended the connection")
 }
 
 // stalling hands out connections whose send buffer is too small to take a
@@ -214,8 +238,8 @@ var _ = Describe("the metrics listener's deadlines", func() {
 		// held for as long as the peer stays silent.
 		It("ends a request whose declared body never arrives, holding the answer until it does", func(ctx SpecContext) {
 			addr := metricsAddr(ctx, cli.MetricsDeadlines{Header: generous, Read: bounded, Write: generous, Idle: generous})
-			c := dialMetrics(ctx, addr)
 			began := time.Now()
+			c := dialMetrics(ctx, addr)
 			sendOn(c, "POST /metrics HTTP/1.1\r\nHost: m\r\nContent-Length: 100\r\n\r\n")
 			// With no handler asking for full duplex, net/http reads the
 			// body it was promised before it sends the response the handler
@@ -223,17 +247,17 @@ var _ = Describe("the metrics listener's deadlines", func() {
 			Expect(c.SetReadDeadline(time.Now().Add(bounded / 2))).To(Succeed())
 			Expect(c.Read(make([]byte, 1))).Error().To(MatchError(os.ErrDeadlineExceeded),
 				"the answer was sent while the promised body was still outstanding")
-			took, sent := endedAfter(c, began, bounded+2*margin)
+			took, sent := endedAfter(c, began)
 			Expect(sent).To(HavePrefix("HTTP/1.1 200 OK"), "the answer net/http held while it read")
 			endedBounded(took)
 		})
 
 		It("ends the drain of a declared body net/http refused itself, no handler having run", func(ctx SpecContext) {
 			addr := metricsAddr(ctx, cli.MetricsDeadlines{Header: generous, Read: bounded, Write: generous, Idle: generous})
-			c := dialMetrics(ctx, addr)
 			began := time.Now()
+			c := dialMetrics(ctx, addr)
 			sendOn(c, "POST /metrics HTTP/1.1\r\nHost: m\r\nExpect: everything\r\nContent-Length: 100\r\n\r\n")
-			took, sent := endedAfter(c, began, bounded+2*margin)
+			took, sent := endedAfter(c, began)
 			Expect(sent).To(HavePrefix("HTTP/1.1 417 Expectation Failed"),
 				"net/http answers an Expect it does not know with no handler, then reads the body it was promised")
 			endedBounded(took)
@@ -243,10 +267,10 @@ var _ = Describe("the metrics listener's deadlines", func() {
 	Describe("the header timeout", func() {
 		It("ends a request whose header never finishes, as it did before the other deadlines", func(ctx SpecContext) {
 			addr := metricsAddr(ctx, cli.MetricsDeadlines{Header: bounded, Read: generous, Write: generous, Idle: generous})
-			c := dialMetrics(ctx, addr)
 			began := time.Now()
+			c := dialMetrics(ctx, addr)
 			sendOn(c, "GET /metrics HTTP/1.1\r\nHost: m\r\n")
-			took, sent := endedAfter(c, began, bounded+2*margin)
+			took, sent := endedAfter(c, began)
 			Expect(sent).To(BeEmpty())
 			endedBounded(took)
 		})
@@ -255,6 +279,7 @@ var _ = Describe("the metrics listener's deadlines", func() {
 	Describe("the idle timeout", func() {
 		It("closes a kept-alive connection left idle after a request", func(ctx SpecContext) {
 			addr := metricsAddr(ctx, cli.MetricsDeadlines{Header: generous, Read: generous, Write: generous, Idle: bounded})
+			began := time.Now()
 			c := dialMetrics(ctx, addr)
 			Expect(c.SetReadDeadline(time.Now().Add(generous))).To(Succeed())
 			sendOn(c, "GET /metrics HTTP/1.1\r\nHost: m\r\n\r\n")
@@ -264,8 +289,7 @@ var _ = Describe("the metrics listener's deadlines", func() {
 			Expect(io.ReadAll(res.Body)).NotTo(BeEmpty())
 			Expect(res).To(HaveHTTPStatus(http.StatusOK))
 
-			began := time.Now()
-			took, sent := endedAfter(c, began, bounded+2*margin)
+			took, sent := endedAfter(c, began)
 			Expect(sent).To(BeEmpty())
 			endedBounded(took)
 		})
@@ -311,13 +335,13 @@ var _ = Describe("the metrics listener's deadlines", func() {
 			closed := make(chan time.Time, 1)
 			serveMetricsOn(ctx, &stalling{Listener: ln, closed: closed},
 				cli.MetricsDeadlines{Header: generous, Read: generous, Write: bounded, Idle: generous}, metrics.New())
+			began := time.Now()
 			c := dialMetrics(ctx, ln.Addr().String())
 			Expect(c.SetReadBuffer(1024)).To(Succeed())
-			began := time.Now()
 			sendOn(c, "GET /debug/pprof/goroutine?debug=2 HTTP/1.1\r\nHost: m\r\n\r\n")
 
 			var at time.Time
-			Eventually(closed).WithTimeout(bounded+2*margin).WithPolling(metricsPoll).Should(Receive(&at),
+			Eventually(closed).WithTimeout(awaited).WithPolling(metricsPoll).Should(Receive(&at),
 				"the server held the connection, and the goroutine writing to it, past its write timeout")
 			endedBounded(at.Sub(began))
 		})
