@@ -289,14 +289,8 @@ func (l LogLayout) Encode(e *denc.Encoder, r denc.Release) {
 	e.EndStruct(f)
 }
 
-// DecodeLogLayout mirrors decode(bucket_log_layout&), DECODE_START(1). Main
-// writes a FIFO log's payload after the type and reads it back; Squid and
-// Tentacle, which Encode follows, write such a log as its type alone and skip
-// whatever main left after it. So the payload is read when the struct holds
-// bytes after the type, and the type alone otherwise: a layout main wrote
-// reads as main reads it, and one a floor or rgw-go re-encoded reads as both
-// floors read it. A payload that is there and does not decode fails, bounded
-// by the struct's length.
+// DecodeLogLayout mirrors main's decode(bucket_log_layout&), DECODE_START(1),
+// which reads the FIFO payload too.
 func DecodeLogLayout(d *denc.Decoder) LogLayout {
 	h := d.BeginStruct(1)
 	l := newLogLayout()
@@ -305,11 +299,7 @@ func DecodeLogLayout(d *denc.Decoder) LogLayout {
 	case LogInIndex:
 		l.InIndex = DecodeIndexLogLayout(d)
 	case LogFIFO:
-		if body := d.RestOfStruct(h); len(body) > 0 {
-			sub := denc.NewDecoder(body)
-			l.FIFO = DecodeFIFOLogLayout(sub)
-			d.Fail(sub.Err())
-		}
+		l.FIFO = DecodeFIFOLogLayout(d)
 	}
 	d.EndStruct(h)
 	return l

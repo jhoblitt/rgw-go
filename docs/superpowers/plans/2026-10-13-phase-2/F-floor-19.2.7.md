@@ -2132,6 +2132,245 @@ and numbered here (PP-12).
   beside F29's.
 - **Depends on:** F29 merged. **PR:** one. **Brief:** about 15 lines.
 
+### Task F41: cli, the metrics listener bounds the reads net/http makes for it
+
+F30's task review found that the `--metrics-addr` listener has the same unbounded read F30 closed on
+the frontend, one listener over. Numbered here before F30's PR merges (PP-12).
+
+- **Layer:** cli. **Cluster:** no.
+- **Files:** `serveMetrics` (`internal/cli/serve.go`) and its specs; `docs/differences.md` only if the
+  listener's behaviour becomes something radosgw can be compared against.
+- **Security boundary:** yes. The listener takes connections from whoever can reach its address, and
+  it serves pprof, so an unbounded read there holds a goroutine and a connection for as long as the
+  peer stays silent. Adversarial review applies, with the same attacks F30's had.
+- **Why:**
+  - `serveMetrics` builds `&http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}`
+    (`internal/cli/serve.go:893`): no `ReadTimeout`, no `WriteTimeout`, no `IdleTimeout`, and no
+    wrapper of the kind F30 added to the frontend.
+  - No handler on that mux reads a request body, so a request with a declared body that never
+    arrives reaches net/http's own drain in `finishRequest` with no deadline at all — the exact
+    mechanism F30 fixed, reached by the same request shape.
+  - The frontend's fix is a per-request deadline armed around the handler. The metrics listener does
+    not need that machinery: it has no handler that reads a body and none that streams, so the
+    server's own fields suffice.
+- **Decision:** set `ReadTimeout` and `IdleTimeout` on the metrics server, keeping
+  `ReadHeaderTimeout`, and decide `WriteTimeout` deliberately rather than by omission. Reason: the
+  smallest change that bounds every read, with no wrapper to maintain on a listener whose handlers
+  are fixed and few. Rejected: reusing the frontend's wrapper, which would make the metrics
+  listener depend on `internal/frontend` for a guarantee three fields give.
+  - **The open question the task must settle, not assume:** whether a pprof profile that legitimately
+    takes longer than the write timeout is cut off by it. F30's implementer judged the deliberate
+    absence of a write timeout here sound for exactly that reason, and the reviewer agreed. So either
+    set no write timeout and say why in a comment, or set one above the longest profile the
+    endpoints can produce and show the number. Do not set a round number and hope.
+- **Behaviour:**
+  1. A request to the metrics listener declaring a body that never arrives has its connection ended
+     within the read timeout, with no handler having run.
+  2. A request whose headers never finish is ended by `ReadHeaderTimeout`, as today.
+  3. An idle kept-alive connection is closed by the idle timeout.
+  4. A pprof endpoint that legitimately runs long is not cut off — whatever the write-timeout
+     decision, a spec pins it.
+- **Seams:** none. The frontend's wrapper is deliberately not reused.
+- **Specs:** per release is unnecessary — this listener has no release branch — but say so rather
+  than leaving it unstated. A spec per Behaviour, each driving a real connection to a real
+  `serveMetrics` listener as F30's `internal/cli` specs do, not a unit test of the struct's fields:
+  a field assertion passes on a server nobody serves with.
+- **s3-tests (PP-19):** none: the metrics listener is not S3 and no S3 client reaches it.
+- **Exclusions and registry:** none. radosgw's own admin and metrics surfaces are not this listener,
+  so there is no parity claim to record; if the task finds one, it records it then.
+- **Depends on:** F30 merged, since it is the same mechanism and F30's specs are the pattern.
+  **PR:** one. **Brief:** about 20 lines.
+
+### Task F42: op, whether an upload's owner is decoded at all
+
+WP-37's task review found that `uploadFromMeta`'s owner has no consumer outside tests, so WP-37's
+own driver table pins a value nothing reads. Raised independently by the implementer and the
+reviewer, and numbered here (PP-12).
+
+- **Layer:** op and driver. **Cluster:** no.
+- **Files:** `uploadFromMeta` and `GetUpload` (`internal/driver/mp_upload.go`), `op.Upload`
+  (`internal/op/object.go`), and the specs of whichever side changes.
+- **Security boundary:** none: the owner is decoded from a record rgw-go wrote, and nothing renders
+  it. The standard review applies.
+- **Why:**
+  - The only render of `Upload.Owner` is ListMultipartUploads (`internal/s3/multipart.go:779`), and
+    it takes the owner from the index entry through `UploadsFromListing`
+    (`internal/driver/mp_list.go:195`), not from `GetUpload`. ListParts answers `o.Owner` from its
+    own decode (`internal/op/listparts.go:164`).
+  - So `uploadFromMeta`'s decode of the owner feeds nothing, and WP-37 added a spec that pins it.
+    A spec over an unread value is how a decode ossifies: the next reader cannot tell whether the
+    field is required or merely decoded.
+- **Decision:** decide, with the answer written down either way — either the decode goes and its
+  spec with it, or the decode stays and a comment says what reads it and why it is kept (a future
+  renderer, parity with radosgw's own read, or the cost of leaving the attr unparsed). Reason: both
+  answers are defensible and the defect is that neither is recorded. Rejected: leaving it as is,
+  which is the state this task exists to end.
+- **Behaviour:**
+  1. Whatever is decided, ListParts and ListMultipartUploads answer exactly the owners they answer
+     today, pinned per release.
+  2. If the decode goes, no spec asserts a value nothing reads.
+  3. If it stays, a comment names what justifies it.
+- **Seams:** none.
+- **Specs:** the two listing answers unchanged, per release; plus whichever of 2 or 3 the decision
+  takes.
+- **s3-tests (PP-19):** none: both listings' owners are already covered.
+- **Exclusions and registry:** none unless the decode's removal changes a byte, which it should not.
+- **Depends on:** WP-37 merged. **PR:** one. **Brief:** about 15 lines.
+
+### Task F43: frontend, the timeouts F30 left
+
+F30's adversarial review found two gaps beside the one F30 closed: the post-handler arm reaches a
+hijacked connection, and no `WriteTimeout` bounds the responses net/http writes without a handler.
+Numbered here (PP-12).
+
+- **Layer:** frontend. **Cluster:** no.
+- **Files:** `internal/frontend/deadline.go` and `server.go`, their specs, and
+  `docs/differences.md`'s "Timeouts per operation" and 417 entries.
+- **Security boundary:** yes, the same one F30 had: the frontend is where untrusted bytes arrive.
+  Adversarial review applies, and F30's 21-row attack table is the pattern to extend.
+- **Why:**
+  - **The hijack.** The deferred `c.arm` runs whatever the handler did, and net/http tests for a
+    hijack only after the handler returns (`server.go:2159-2162`), so a hijacked connection carries
+    read and write deadlines of `now + request_timeout_ms` — deadlines `hijackLocked` had cleared
+    for the hijacker. `(*http.response).SetReadDeadline` and `SetWriteDeadline`
+    (`server.go:501-507`) have no hijack guard. Measured by the review: the hijacker's own write
+    failed `i/o timeout`, and its read too when the body was unread. No rgw-go handler hijacks
+    today, and the non-panic half of this predates F30.
+  - **The write.** There is no `WriteTimeout`, so the 417, the 400, the 431 and the 501 that
+    net/http writes without a handler go out under no deadline, where beast times each
+    `async_write` including the 400 after a failed header read. This is the one place rgw-go is
+    looser than radosgw, recorded by F30 as UNREPRODUCED — each such response is under ~200 bytes.
+- **Decision:** both are decided by this task, and neither answer is assumed. For the hijack, either
+  wrap the `Hijacker` interface so the arm can skip a hijacked connection, or record that rgw-go
+  serves no hijacking handler and that a future one must handle its own deadlines — and if the
+  latter, say what would catch a handler that forgets. For the write, either set a `WriteTimeout`
+  and show it does not cut off a legitimate slow response, or state why per-response bounding is not
+  needed given the sizes. Reason: F30's reviewer could not make either stall, so the cost of being
+  wrong is low and the cost of guessing in code is a wrapper nobody needs.
+- **Behaviour:**
+  1. A handler that hijacks gets a connection whose deadlines are whatever the decision says, pinned
+     by a spec that hijacks.
+  2. The responses net/http writes without a handler are bounded as the decision says, pinned.
+  3. Every row of F30's attack table still ends as it ends today.
+- **Seams:** F30's `connDeadlines` and the wrapper. This task may change both; it does not change
+  what F30 pinned.
+- **Specs:** per the decision, plus a re-run of F30's own frontend and cli suites unchanged. A
+  timing spec states its margin, as F30's do.
+- **s3-tests (PP-19):** none: no S3 client hijacks, and the no-handler responses are not S3.
+- **Exclusions and registry:** the `docs/differences.md` lines F30 added are rewritten by whichever
+  way this task decides; the looser-than-beast line goes if a `WriteTimeout` lands.
+- **Depends on:** F30 merged. **PR:** one. **Brief:** about 25 lines.
+
+### Task F44: frontend and s3, a target of `*` with bytes after it
+
+F30's adversarial review found that `*` with any byte after it answers net/http's 400 with no
+request id, where radosgw answers 405 with one. Pre-existing, adjacent to what F30 fixed, recorded
+nowhere, and numbered here (PP-12).
+
+- **Layer:** frontend and s3. **Cluster:** no.
+- **Files:** the frontend's target handling and `internal/vhost`'s request target, with their specs;
+  `docs/differences.md`.
+- **Security boundary:** yes, by the project's rule — the request target is a value an untrusted
+  client chooses, reaching the router. Adversarial review applies.
+- **Why:**
+  - `*?acl` and `*x` are refused by net/http before any handler runs, so rgw-go answers a 400 with
+    no request id. radosgw's `req_info` splits the target at the `?`, leaving `*`, and answers 405
+    with a request id.
+  - A client that logs the request id to correlate a failure gets nothing from rgw-go for these
+    targets, where radosgw gives it something.
+- **Decision:** the task decides whether rgw-go answers as radosgw does here, and it must establish
+  first whether net/http can be made to hand such a target to the handler at all — if it cannot, the
+  answer is a recorded difference, not a fix. Reason: F30 established that `OPTIONS *` itself
+  reaches the router; this is about targets net/http rejects before that, which may not be
+  reachable without replacing its parser.
+- **Behaviour:**
+  1. `*` alone is unchanged — F30 pinned it and this task must not move it.
+  2. `*` with trailing bytes answers whatever the decision says, per release, with its request id if
+     one is possible.
+  3. The answer is recorded in `docs/differences.md` whichever way it goes.
+- **Seams:** none new.
+- **Specs:** per release: `*?acl`, `*x`, `* ` with a trailing space, and `*` alone unchanged, each
+  driving a real connection as F30's specs do.
+- **s3-tests (PP-19):** none: no S3 client sends such a target, and botocore cannot construct one.
+- **Exclusions and registry:** a `docs/differences.md` entry either way, beside F30's.
+- **Depends on:** F30 merged. **PR:** one. **Brief:** about 15 lines.
+
+### Task F45: the COPY rule against radosgw's own fix
+
+WP-31's task review found that rgw-go's REPLACE copy differs from ceph/ceph#70051 in three places,
+and asked that they be a named question rather than a ledger line. WP-31's `docs/differences.md`
+points at this task by description, so this number lands with it. Numbered here (PP-12).
+
+- **Layer:** s3, op and authz. **Cluster:** no.
+- **Files:** `internal/s3/copyobject.go`, `internal/op/copyobject.go`, `internal/authz/env.go` and
+  their specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`'s tagging-directive entry.
+- **Security boundary:** yes: the rule decides which permission a copy's tags need, so it is an
+  authorization boundary. Adversarial review applies.
+- **Why, the three differences, each already recorded:**
+  1. **COPY needs `s3:PutObject` alone.** rgw-go asks for `s3:PutObjectTagging` only under tagging
+     REPLACE (`internal/op/copyobject.go:206`); the question is what the upstream fix asks and
+     whether a copy that keeps its source's tags should need the tagging permission at all.
+  2. **The source side.** Whether a copy's read of its source's tags needs a tagging permission.
+     radosgw checks the read action alone at both floors and under the fix, so rgw-go matches today;
+     the question is whether that is right rather than merely matching.
+  3. **The refused tag header.** rgw-go refuses a REPLACE copy whose `x-amz-tagging` holds a control
+     character or bytes that are not UTF-8, where the upstream fix at e82ccd08 validates with
+     `set_from_string` alone and serves it. It fails closed, and S13's pinned s3-test
+     `test_copy_object_replace_tagging_control_character` asserts the 400, so relaxing it is not an
+     additive s3-tests change.
+- **Decision:** each of the three is settled with its reason written down, and any change carries the
+  s3-tests move its flip requires (PP-19). Reason: three recorded differences from an upstream fix,
+  in an authorization rule, is the kind of thing that is cheap to settle now and expensive to
+  discover from a user's report. Rejected: closing them one at a time as they come up, which is how
+  they accumulated.
+- **Behaviour:**
+  1. Each of the three answers is pinned per release, whichever way it goes.
+  2. A difference that stays is in `docs/differences.md` with its reason; one that goes takes its
+     entry with it.
+  3. No pinned s3-test flips without its move landing in the same change.
+- **Seams:** none new.
+- **Specs:** per release, one per difference, under a Deny and under an Allow as the only grant, as
+  WP-31's authz specs are built.
+- **s3-tests (PP-19):** whatever difference 3's answer requires, with the pin move in the same task.
+- **Exclusions and registry:** the registry's tagging-directive entry gains whatever this settles.
+- **Depends on:** WP-31 merged. **PR:** one per difference if they diverge; one otherwise.
+  **Brief:** about 30 lines.
+
+### Task F46: memstore applies every request attr over the source's under metadata COPY
+
+WP-31's adversarial review found it (its M5). Pre-existing in the in-memory store, outside WP-31's
+change, and numbered here because PP-12 forbids a ledger line being a finding's only record.
+
+- **Layer:** memstore. **Cluster:** no.
+- **Files:** `internal/memstore/object.go` and the conformance suite that covers both stores.
+- **Security boundary:** none: the in-memory store serves tests and the emulator, not a request from
+  a client. The standard review applies.
+- **Why:**
+  - Under the metadata COPY directive, the in-memory store merges every attr the request carries
+    over the source's, where the RADOS store takes the source's set and applies only what
+    `CopyParams` names. `CopyParams.Attrs`' own doc states the rule
+    (`internal/op/object.go:296-297`), so nothing written is false — but the two stores differ, and
+    the conformance suite is what is supposed to stop that.
+  - A store difference that the conformance suite does not catch is a hole in the suite as much as
+    in the store: a task that relies on memstore for a copy's attrs gets an answer the RADOS store
+    would not give.
+- **Decision:** the in-memory store follows `CopyParams`' documented rule, and the conformance suite
+  gains the case that would have caught it. Reason: the suite exists so a test's store answers as
+  the real one does. Rejected: documenting the difference, which leaves every future copy test on
+  memstore quietly wrong.
+- **Behaviour:**
+  1. Under metadata COPY, the in-memory store applies exactly what `CopyParams` names over the
+     source's attrs, as the RADOS store does.
+  2. The conformance suite fails against the old behaviour.
+  3. Every existing copy spec on memstore still passes, or its expectation was wrong and is
+     corrected with a note saying so.
+- **Seams:** the conformance suite's copy section, shared by both stores.
+- **Specs:** the conformance case, run against both stores, per release.
+- **s3-tests (PP-19):** none: no S3 request reaches the in-memory store.
+- **Exclusions and registry:** none.
+- **Depends on:** WP-31 merged, since it changed the same function. **PR:** one.
+  **Brief:** about 15 lines.
+
 ## Order
 
 | Wave | Tasks | Waits for |
@@ -2142,7 +2381,7 @@ and numbered here (PP-12).
 | 4 | F9 | F8 |
 | cluster, one at a time | F11 | F1, F3, F4, F10; after F5 to F7 |
 | then | the deferred benchmark run (spec §9), then phase 2's S1 to S3 | every task of the waves above merged |
-| sweep, in parallel | F21, F22, F23, F24, F25, F26, F27, F28, F29, F30, F31, F32, F33, F34, F35, F36, F37, F38, F39, F40 | no wave above and no phase 2 task (F23 after F22; F25 after F22; the header route of F22, and F23, after FD-10's ruling; F31 after F30; F38 after F37; F39 after F27; F40 after F29) |
+| sweep, in parallel | F21, F22, F23, F24, F25, F26, F27, F28, F29, F30, F31, F32, F33, F34, F35, F36, F37, F38, F39, F40, F41, F42, F43, F44, F45, F46 | no wave above and no phase 2 task (F23 after F22; F25 after F22; the header route of F22, and F23, after FD-10's ruling; F31 after F30; F38 after F37; F39 after F27; F40 after F29; F41 after F30; F42 after WP-37; F43 and F44 after F30; F45 and F46 after WP-31) |
 
 F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
 controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so
@@ -2152,9 +2391,13 @@ F35 from the fuzz runs of 2026-11-28; F36 to F38 were numbered on 2026-11-29 fro
 rados-formats fuzz run, F38 being the audit that run named rather than a defect it found. F39 and F40 were numbered on
 2026-11-29 from F27 and F29's own task and adversarial reviews: F39 is the cluster case F27's brief
 asked for and a Cluster: no task cannot carry, F40 the collect-then-render shape F29 removed from
-the usage route and left in the bucket listing. They are maintenance of phase 1 code like the rest of the
+the usage route and left in the bucket listing, and F41 the same unbounded read F30 closed on the
+frontend, found one listener over on the metrics server. F42 to F46 were numbered on 2026-11-30
+from the same wave's reviews: F42 from WP-37's, F43 and F44 from F30's adversarial pass, F45 and
+F46 from WP-31's two. They are maintenance of phase 1 code like the rest of the
 unit, but nothing waits for them except the phase 2 gate, which requires zero open findings. F21
-to F27, F30, F31 and F33 get adversarial review, and so does F39, whose value a client chooses;
+to F27, F30, F31 and F33 get adversarial review, and so do F39, whose value a client chooses, F41, whose listener serves pprof, F43, which is
+F30's own boundary, F44, whose target a client chooses, and F45, which is an authorization rule;
 F36 to F38 and F40 do not, since no request writes the records they decode or chooses what the
 listing holds.
 
