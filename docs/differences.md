@@ -11480,28 +11480,55 @@ does the following.
 
   An `x-amz-tagging` header sent empty is checked as one that names tags,
   since the request's attrs hold the header as sent under the tag attr's
-  name, whatever it holds, and a write leaves it there unless a tag set
-  replaces it
+  name, whatever it holds, and a PutObject or a CreateMultipartUpload leaves
+  it there unless a tag set replaces it
   ([rgw_op.h:2175-2237](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.h#L2175-L2237),
-  [rgw_op.h:2338-2408](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.h#L2338-L2408)):
-  a CopyObject that replaces its metadata keeps as sent a value that parses
-  and that format_xattr stores unchanged, which the tag set's decode reads as
-  the text older objects stored
-  ([rgw_tag.h:32-62](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_tag.h#L32-L62),
-  [rgw_tag.h:32-62](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_tag.h#L32-L62)),
-  and refuses any other ("CopyObject and CreateMultipartUpload evaluate
-  s3:PutObject with the keys of the ACL and the tags they set", below),
-  though radosgw and rgw-go read no `x-amz-tagging-directive`
+  [rgw_op.h:2338-2408](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.h#L2338-L2408)).
+  A CopyObject's header names its tags only under
+  `x-amz-tagging-directive: REPLACE`, whatever its metadata directive, the
+  one directive under which the copy stores the header's tags, an empty one
+  replacing its source's tags with none ("CopyObject honours
+  x-amz-tagging-directive", below). Under COPY, the default, the copy
+  carries its source's tag set and stores nothing of its header, and it needs
+  s3:PutObject alone, whatever its `x-amz-tagging` holds. Amazon's table
+  lists s3:PutObjectTagging "if you want to put the copied object with object
+  tagging", and no Amazon text rgw-go could read says whether a tag set the
+  copy carries from its source counts: the archived user guide says only
+  that the directive has Amazon S3 "either copy (default behavior) the tags
+  or replace tags by a new set of tags provided in the request"
+  ([object-tagging.md:92](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/object-tagging.md?plain=1#L92)),
+  and the SDK's CopyObject reference asks s3:GetObject of the source and
+  s3:PutObject of the destination alone
+  ([api_op_CopyObject.go:71-82](https://github.com/aws/aws-sdk-go-v2/blob/service/s3/v1.114.7/service/s3/api_op_CopyObject.go#L71-L82)).
+  If Amazon S3 does ask for s3:PutObjectTagging there, rgw-go serves a copy
+  that it refuses, which a Deny of s3:PutObjectTagging does not reach
+  either. The same SDK reference does count a COPY from a tagged source as a
+  request that writes tags, where it refuses non-empty tags on a directory
+  bucket "When you attempt to COPY the tag-set from an S3 source object that
+  has non-empty tags" and "When you don't set the x-amz-tagging-directive
+  header and the source object has non-empty tags"
+  ([api_op_CopyObject.go:825-839](https://github.com/aws/aws-sdk-go-v2/blob/service/s3/v1.114.7/service/s3/api_op_CopyObject.go#L825-L839)),
+  which names no permission and so settles nothing on its own. radosgw's fix
+  of the directive, at main
+  e82ccd0873677ffd0cac1d081ecdea512dbc05bd and in v21.1.2, asks for it of a
+  copy under COPY whose source has tags, and of every copy
+  under REPLACE, an empty or absent header included, and adds a COPY's
+  source tags to its s3:PutObject check as `s3:RequestObjectTag/<key>` keys
   (`docs/ceph-upstream-bugs.md`, "[radosgw's CopyObject ignores
-  x-amz-tagging-directive](ceph-upstream-bugs.md#radosgws-copyobject-ignores-x-amz-tagging-directive)").
-  A CopyObject under the default COPY directive carries its source's tag set
-  to the destination with no `x-amz-tagging` header, so with no
-  s3:PutObjectTagging check; Amazon's table lists the action "if you want to
-  put the copied object with object tagging" and says nothing of a tag set
-  copied by COPY, so whether it counts is undecided, and plan task WP-31,
-  which serves `x-amz-tagging-directive`, decides it. An UploadPart's
-  headers, which only its part's head stores and nothing enforces, need
-  s3:PutObject alone.
+  x-amz-tagging-directive](ceph-upstream-bugs.md#radosgws-copyobject-ignores-x-amz-tagging-directive)");
+  v19.2.7 and v20.2.4 ask for it of no copy, and rgw-go only of a copy under
+  REPLACE that sends the header, with no key for a source's tags. Two copies
+  the fix judges are therefore served here: a Deny of s3:PutObject
+  conditioned on `s3:RequestObjectTag/<key>` does not refuse a copy that
+  keeps a source carrying that tag, and a copy under REPLACE that sends no
+  header clears its destination's tags under a Deny of s3:PutObjectTagging.
+  Those two, and the tag header rgw-go refuses where the fix stores it
+  ("CopyObject and CreateMultipartUpload evaluate s3:PutObject with the keys
+  of the ACL and the tags they set", below), are the three places rgw-go's
+  copy differs from the fix; whether rgw-go follows it in each is an open
+  question, which plan task F45 decides. An
+  UploadPart's headers, which only its part's head stores and nothing
+  enforces, need s3:PutObject alone.
 
   A requester refused the action is told 403 AccessDenied whatever its
   headers would have answered when parsed, those that rgw-go parses once the
@@ -11509,9 +11536,10 @@ does the following.
   tags of a CreateMultipartUpload but for a tag header that names a key
   twice ("A tag set that names a key twice is refused", below). A
   PutObject's `x-amz-tagging` that does not parse is 400 InvalidArgument for
-  every requester, as its get_params reads it before the permission check.
-  The POST object upload is not served yet; its form's `acl` and `tagging`
-  fields are to need the same actions.
+  every requester, as its get_params reads it before the permission check,
+  and so is a CopyObject's under `x-amz-tagging-directive: REPLACE`. The POST
+  object upload is not served yet; its form's `acl` and `tagging` fields are
+  to need the same actions.
 - **CopyObject and CreateMultipartUpload evaluate s3:PutObject with the keys
   of the ACL and the tags they set.** radosgw's PutObject adds
   `s3:x-amz-acl`, the `s3:x-amz-grant-*` keys and an
@@ -11544,12 +11572,16 @@ does the following.
   one of commas alone, which grants nothing (`sentACLKeys`). They come after
   the keys radosgw's two operations add, the object's or the bucket's tags
   among them, so no value Tentacle's typed operators read from those moves. A
-  CopyObject adds the tag keys only under `x-amz-metadata-directive: REPLACE`,
-  in any case, the one directive under which it stores its header's tags:
-  under COPY it keeps its source's tag set, and an Allow conditioned on a tag
-  must not grant a copy that does not set it. The header still needs
-  s3:PutObjectTagging under every directive ("A write's ACL and tag headers
-  need s3:PutObjectAcl and s3:PutObjectTagging", above).
+  CopyObject adds the tag keys only under `x-amz-tagging-directive: REPLACE`,
+  in any case, the one directive under which it stores its header's tags,
+  whatever its `x-amz-metadata-directive` says ("CopyObject honours
+  x-amz-tagging-directive", below): under COPY it keeps its source's tag
+  set, and an Allow conditioned on a tag must not grant a copy that does not
+  set it, nor a Deny miss one that does. The copy and its check read the
+  directive through one function (`op.CopyTaggingDirective`), so the keys the
+  check holds are those of the tags the copy stores. The header needs
+  s3:PutObjectTagging under the same directive alone ("A write's ACL and tag
+  headers need s3:PutObjectAcl and s3:PutObjectTagging", above).
   CompleteMultipartUpload, which sets neither, adds none: neither the keys of
   the ACL its upload was begun with nor those of an `x-amz-acl` or grant
   header it sends itself, as radosgw's adds none
@@ -11622,13 +11654,14 @@ does the following.
   the owner names a grantee, and one with an item that does not parse, such as
   `, ,`, is judged as sent and refused with a 400 once authorized.
 
-  A CopyObject that replaces its metadata refuses an `x-amz-tagging` header
-  that does not parse as a tag set, an empty tag key or more than ten tags
-  among them, with 400 InvalidArgument before it is authorized, as a
-  PutObject refuses it, and refuses the same way one that format_xattr would
-  store rewritten, a value holding a control character, a tab among them, or
-  a byte that is not UTF-8, which it stores as `=?UTF-8?Q?...?=` text that
-  the tag set's decode reads as no tags
+  A CopyObject that replaces its tags, under
+  `x-amz-tagging-directive: REPLACE` whatever its metadata directive, refuses
+  an `x-amz-tagging` header that does not parse as a tag set, an empty tag
+  key or more than ten tags among them, with 400 InvalidArgument before it is
+  authorized, as a PutObject refuses it, and refuses the same way one that
+  format_xattr would store rewritten, a value holding a control character, a
+  tab among them, or a byte that is not UTF-8, which radosgw's copy stores
+  as `=?UTF-8?Q?...?=` text that the tag set's decode reads as no tags
   ([rgw_op.h:2145-2164](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.h#L2145-L2164),
   [rgw_op.h:2308-2327](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.h#L2308-L2327))
   (`replaceTags`, `internal/s3/copyobject.go`). A PutObject and a
@@ -11645,12 +11678,20 @@ does the following.
   x-amz-tagging header it does not
   validate](ceph-upstream-bugs.md#radosgws-copyobject-stores-an-x-amz-tagging-header-it-does-not-validate)"). rgw-go's
   checks of the copy take the request's tag keys from the parsed header, so
-  either header would leave them judging tags other than those stored: a
-  Deny conditioned on a tag unevaluated, or an Allow conditioned on one
-  granting a copy that stores none. A copy under COPY, which does not store
-  the header, is served as before,
-  and a CreateMultipartUpload refuses such a header once authorized, before
-  it creates the upload, as radosgw's does.
+  a header that does not parse would leave them judging no tags. rgw-go's
+  copy stores the parsed set, not the header's text ("CopyObject honours
+  x-amz-tagging-directive", below), so a header format_xattr would rewrite
+  could be stored as the tags its checks judge; it is refused all the same,
+  as a radosgw copy of it stores no tags a reader decodes, which a PutObject
+  of it serves, and which radosgw's fix of the directive serves too, storing
+  the set its `set_from_string` parsed and checking nothing else
+  ([rgw_rest_s3.cc:3984-3995](https://github.com/ceph/ceph/blob/e82ccd0873677ffd0cac1d081ecdea512dbc05bd/src/rgw/rgw_rest_s3.cc#L3984-L3995)):
+  whether rgw-go keeps the refusal is the third part of the open question
+  plan task F45 decides. A copy under COPY, which
+  does not store the header, is
+  served whatever it holds, under either metadata directive, and a
+  CreateMultipartUpload refuses such a header once authorized, before it
+  creates the upload, as radosgw's does.
 
   So, on both releases, a bucket or identity policy that conditions
   s3:PutObject on one of the keys judges a CopyObject or a
@@ -11726,15 +11767,13 @@ does the following.
     (`requestTags`, `internal/s3/putobject.go`), as PutObject refuses an
     eleven-tag header. radosgw's RGWPutObj serves the parts too, and their
     s3:PutObject check carries the keys;
-  - a CopyObject under `x-amz-metadata-directive: REPLACE`, the directive
-    under which it stores the header's tags, 400 InvalidArgument
-    (`replaceTags`); under COPY it stores no tags from the header and adds
-    none of its keys to its s3:PutObject check, so it is served as before,
-    and only its s3:PutObjectTagging check takes the header's repeated key,
-    with several values, over which a Deny's typed or negated condition
-    holds where one value alone makes it hold ("A Deny's typed condition on
-    a repeated key holds where any of its values makes it hold, and so does
-    its negated string or ARN condition");
+  - a CopyObject under `x-amz-tagging-directive: REPLACE`, whatever its
+    metadata directive, the directive under which it stores the header's
+    tags, 400 InvalidArgument (`replaceTags`); under COPY, the default, it
+    stores no tags from the header, adds none of its keys to its
+    s3:PutObject check and makes no s3:PutObjectTagging check for it
+    ("CopyObject honours x-amz-tagging-directive", below), so it is served
+    whatever the header holds and no check of it reads one value of the key;
   - CreateMultipartUpload, 400 InvalidArgument once the bucket is loaded
     and before the requester is authorized (`repeatedTagKey`,
     `op.InitMultipart.Precheck`), where it refuses every other tag header
@@ -11757,15 +11796,85 @@ does the following.
   a key, an object's or a bucket's, is still read, by GetObjectTagging,
   GetBucketTagging and the policies, over which a Deny's typed or negated
   condition holds where one value alone makes it hold, and is carried
-  forward as it is: a CopyObject that keeps its source's metadata, under
-  `x-amz-metadata-directive: COPY` or with no directive, copies its source's
-  set (`copyAttrs`, `internal/driver/copy.go:192`), and a
+  forward as it is: a CopyObject that keeps its source's tags, under
+  `x-amz-tagging-directive: COPY` or with no tagging directive, copies its
+  source's set (`copyAttrs`, `internal/driver/copy.go:198`), and a
   CompleteMultipartUpload stores the set of an upload radosgw created with
   one (`internal/driver/mp_complete.go:423`). The s3-tests
   `test_bucket_policy_deny_put_obj_request_tag_repeated_key`,
   `test_put_obj_tagging_repeated_key`,
   `test_put_obj_tagging_body_repeated_key` and
   `test_put_bucket_tagging_repeated_key` check the refusals.
+- **CopyObject honours x-amz-tagging-directive.** radosgw reads no
+  `x-amz-tagging-directive` (`docs/ceph-upstream-bugs.md`, "[radosgw's
+  CopyObject ignores
+  x-amz-tagging-directive](ceph-upstream-bugs.md#radosgws-copyobject-ignores-x-amz-tagging-directive)"),
+  so its copy's tags follow its metadata directive: under COPY the copy
+  takes its source's attrs, the tags attr among them, and under REPLACE the
+  request's, which hold the `x-amz-tagging` header's text, or no tags when
+  the header is absent
+  ([rgw_rados.cc:3710-3713](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L3710-L3713),
+  [rgw_rados.cc:3863-3866](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3863-L3866)).
+  rgw-go reads the header as the SDK's CopyObject reference documents it,
+  COPY or REPLACE with COPY the default
+  ([api_op_CopyObject.go:816-900](https://github.com/aws/aws-sdk-go-v2/blob/service/s3/v1.114.7/service/s3/api_op_CopyObject.go#L816-L900)),
+  each in any case and up to a NUL, as get_params reads
+  `x-amz-metadata-directive`
+  ([rgw_rest_s3.cc:3555-3567](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L3555-L3567),
+  [rgw_rest_s3.cc:3805-3817](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3805-L3817);
+  `op.CopyTaggingDirective`, `internal/op/request.go`). The reference
+  documents no error for another value, so rgw-go answers one, an empty one
+  included, as radosgw answers an unknown metadata directive and as
+  radosgw's fix of the directive answers it, at main
+  e82ccd0873677ffd0cac1d081ecdea512dbc05bd
+  ([rgw_rest_s3.cc:3977-4001](https://github.com/ceph/ceph/blob/e82ccd0873677ffd0cac1d081ecdea512dbc05bd/src/rgw/rgw_rest_s3.cc#L3977-L4001)): 400 InvalidArgument,
+  "Unknown tagging directive.", before it is authorized and before it reads
+  the source (`copyObjectParams`, `internal/s3/copyobject.go`), where v19.2.7
+  and v20.2.4 serve the copy.
+
+  A copy's tags follow the tagging directive alone, whatever its metadata
+  directive: under COPY the copy keeps its source's tags, and under REPLACE
+  it stores the tag set of its `x-amz-tagging` header, none when the header
+  is absent or empty. So a copy that replaces its metadata keeps its
+  source's tags unless it names `x-amz-tagging-directive: REPLACE`, where
+  radosgw stores the header's tags or, with no header, none; and a copy that
+  keeps its metadata and replaces its tags stores the header's tags, or
+  none, where radosgw keeps its source's. Under REPLACE rgw-go stores the
+  tag set it parsed in RGWObjTags' encoding, as a PutObject stores one
+  ([rgw_tag.h:26-30](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_tag.h#L26-L30),
+  [rgw_tag.h:26-30](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_tag.h#L26-L30)),
+  where a radosgw copy that replaces its metadata stores the header's text,
+  which radosgw reads back through its decode's fallback to that text
+  ([rgw_tag.h:32-62](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_tag.h#L32-L62),
+  [rgw_tag.h:32-62](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_tag.h#L32-L62)):
+  either gateway reads the tags of a copy the other made, and no tags attr is
+  stored for no tags. A copy onto itself that replaces its tags alone is
+  still refused 400 InvalidRequest, as radosgw refuses one that does not
+  replace its metadata
+  ([rgw_rest_s3.cc:3570-3577](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L3570-L3577),
+  [rgw_rest_s3.cc:3821-3828](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3821-L3828)).
+
+  The copy's checks follow the same directive: its s3:PutObject check
+  carries the header's `s3:RequestObjectTag/<key>` keys, its header is
+  validated before it is authorized, and it needs s3:PutObjectTagging, only
+  under REPLACE ("A write's ACL and tag headers need s3:PutObjectAcl and
+  s3:PutObjectTagging" and "CopyObject and CreateMultipartUpload evaluate
+  s3:PutObject with the keys of the ACL and the tags they set", above). No
+  condition key names the tagging directive, so where rgw-go's earlier rule
+  let a policy confine a copy's tags by refusing every copy that does not
+  name `x-amz-metadata-directive: REPLACE`, since only such a copy stored
+  its header's tags, such a policy now leaves a copy under metadata REPLACE
+  free to carry its source's tags with no request-tag key and no
+  s3:PutObjectTagging check, as radosgw's copy under that directive stores
+  its header's tags with neither. The
+  s3-tests `test_object_copy_replacing_tagging`,
+  `test_object_copy_replacing_tagging_with_none` and
+  `test_object_copy_replacing_metadata_and_copying_tagging`, which radosgw
+  fails, pass on rgw-go, and `test_object_copy_tagging_invalid_directive`,
+  `test_object_copy_tagging_directive_bad_header`,
+  `test_object_copy_tagging_directive_deny_request_tag` and
+  `test_object_copy_tagging_directive_allow_request_tag` check the refusals
+  and the mixed directives.
 - **A date whose time names a conversion rgw-go does not run is refused.**
   radosgw reads DeleteObject's `x-amz-delete-if-unmodified-since` and the
   admin API's date arguments, such as the usage API's `start` and `end`,
@@ -16293,14 +16402,10 @@ the correct S3 result, in RADOS state radosgw reads as its own.
   ([api_op_CompleteMultipartUpload.go:512-516](https://github.com/aws/aws-sdk-go-v2/blob/service/s3/v1.114.7/service/s3/api_op_CompleteMultipartUpload.go#L512-L516)).
   rgw-go sends it on both, computed as a PutObject's is for the object the
   response names. A copy's is the destination as the copy wrote it: its
-  mtime, its tags as stored, which are the source's under COPY and the
-  request's under REPLACE, and its size before compression, which is the
-  source's. The tags follow the metadata directive, as radosgw's copy
-  reads no `x-amz-tagging-directive`, where S3's default tagging
-  directive keeps the source's tags under REPLACE too, so a REPLACE copy's
-  header can differ from S3's (docs/ceph-upstream-bugs.md, "[radosgw's
-  CopyObject ignores
-  x-amz-tagging-directive](ceph-upstream-bugs.md#radosgws-copyobject-ignores-x-amz-tagging-directive)").
+  mtime, its tags as stored, which are the source's under
+  `x-amz-tagging-directive: COPY` and the request's under REPLACE, whatever
+  the metadata directive ("CopyObject honours x-amz-tagging-directive"), and
+  its size before compression, which is the source's.
   A completion's is the completed object: the upload's tags and
   its parts' size before compression, and, for a completion retried after
   it succeeded, the object found, whose mtime and tags those are

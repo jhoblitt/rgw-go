@@ -305,6 +305,11 @@ type CopyParams struct {
 	// merged over the source's.
 	Attrs        map[string][]byte
 	ReplaceAttrs bool
+	// ReplaceTags is x-amz-tagging-directive REPLACE: the destination's tags
+	// attr is Attrs', none when Attrs holds none. Without it the destination
+	// keeps the source's tags attr, none when the source has none. Either
+	// holds whatever ReplaceAttrs says.
+	ReplaceTags  bool
 	Mtime        time.Time
 	StorageClass string
 	// IfMatch and IfNoneMatch are the x-amz-copy-source-if-match and

@@ -16,7 +16,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/policy"
-	"github.com/jhoblitt/rgw-go/internal/rgwtext"
 	"github.com/jhoblitt/rgw-go/internal/tags"
 )
 
@@ -94,10 +93,12 @@ func markUnsent(env *policy.Env, r *op.Request) {
 // tag condition keys"), so a policy on s3:PutObject that names one, such as
 // one requiring bucket-owner-full-control, would bind a PutObject alone
 // (docs/differences.md). A copy sets
-// the tags of its x-amz-tagging header only when it replaces its source's
-// metadata, and keeps the source's otherwise, so only then does it add
-// their keys: an Allow conditioned on a tag must not grant a copy that does
-// not set it.
+// the tags of its x-amz-tagging header only under x-amz-tagging-directive
+// REPLACE, whatever its x-amz-metadata-directive says, and keeps the
+// source's otherwise, so only then does it add their keys, reading the
+// directive as the copy does (op.CopyTaggingDirective): a Deny conditioned
+// on a tag must judge every copy that sets it, and an Allow conditioned on
+// one must not grant a copy that does not.
 func writeKeys(r *op.Request, a policy.Action) []envPair {
 	if a != policy.S3PutObject {
 		return nil
@@ -105,7 +106,7 @@ func writeKeys(r *op.Request, a policy.Action) []envPair {
 	var withTags bool
 	switch {
 	case r.Method == http.MethodPut && isCopyObject(r):
-		withTags = replacesMetadata(r)
+		withTags, _ = op.CopyTaggingDirective(r.Header)
 	case isCreateMultipartUpload(r):
 		withTags = true
 	default:
@@ -116,14 +117,6 @@ func writeKeys(r *op.Request, a policy.Action) []envPair {
 		ps = append(ps, requestTagKeys(r)...)
 	}
 	return ps
-}
-
-// replacesMetadata reports whether a copy's x-amz-metadata-directive is
-// REPLACE as the copy reads it (internal/s3/copyobject.go,
-// copyObjectParams): up to a NUL, in any case.
-func replacesMetadata(r *op.Request) bool {
-	d, ok := op.HeaderValue(r.Header, "X-Amz-Metadata-Directive")
-	return ok && strings.EqualFold(rgwtext.CString(d), "REPLACE")
 }
 
 // lockKeys are the object-lock condition keys of r.Lock, the lock the

@@ -101,15 +101,18 @@ var _ = Describe("a tag set that names a key twice", func() {
 				return rec.Code, code
 			}
 			// writes sends each of PutObject, a CopyObject of acctbkt's o that
-			// replaces its metadata, and a CreateMultipartUpload, of k into
-			// bucket with hdr, and returns each one's status and error code.
+			// replaces its metadata and its tags, the directive under which
+			// the copy stores its tag header, and a CreateMultipartUpload, of
+			// k into bucket with hdr, and returns each one's status and error
+			// code.
 			writes := func(ctx context.Context, bucket string, hdr ...string) map[string][2]any {
 				GinkgoHelper()
 				got := map[string][2]any{}
 				status, code := send(ctx, http.MethodPut, "/"+bucket+"/k", "x", hdr...)
 				got["PutObject"] = [2]any{status, code}
 				status, code = send(ctx, http.MethodPut, "/"+bucket+"/k", "",
-					append(hdr, "X-Amz-Copy-Source", "/acctbkt/o", "X-Amz-Metadata-Directive", "REPLACE")...)
+					append(hdr, "X-Amz-Copy-Source", "/acctbkt/o",
+						"X-Amz-Metadata-Directive", "REPLACE", "X-Amz-Tagging-Directive", "REPLACE")...)
 				got["CopyObject"] = [2]any{status, code}
 				status, code = send(ctx, http.MethodPost, "/"+bucket+"/k?uploads", "", hdr...)
 				got["CreateMultipartUpload"] = [2]any{status, code}
@@ -189,43 +192,23 @@ var _ = Describe("a tag set that names a key twice", func() {
 				Expect(set.Tags).To(Equal([]tags.Tag{{Key: "Level", Value: "1"}, {Key: "level", Value: "2"}}))
 			})
 
-			// The RADOS driver keeps the source's tags under COPY
-			// (internal/driver/copy.go); memstore applies the request's attrs,
-			// so only the answer is checked.
-			It("serves a copy that keeps its source's metadata, which does not store the header", func(ctx SpecContext) {
-				for _, directive := range [][]string{nil, {"X-Amz-Metadata-Directive", "COPY"}} {
+			// A copy keeps its source's tags under the default tagging
+			// directive whatever its metadata directive, so its header is
+			// neither parsed nor stored and reaches no check of it
+			// (docs/differences.md, the copy's tagging directive). acctbkt's o
+			// has no tags, so the destination ends with no tag attr.
+			It("serves a copy that keeps its source's tags, which does not store the header", func(ctx SpecContext) {
+				for _, directive := range [][]string{
+					nil,
+					{"X-Amz-Tagging-Directive", "COPY"},
+					{"X-Amz-Metadata-Directive", "REPLACE"},
+				} {
 					hdr := append([]string{setTags, "level=9&level=1", "X-Amz-Copy-Source", "/acctbkt/o"}, directive...)
 					status, _ := send(ctx, http.MethodPut, "/acctbkt/k", "", hdr...)
 					Expect(status).To(Equal(http.StatusOK), "directive %v", directive)
-				}
-			})
-
-			// Such a copy's s3:PutObjectTagging check, which radosgw does not
-			// make, still takes the header's keys.
-			It("refuses a copy that keeps its source's metadata under a Deny of s3:PutObjectTagging either value meets", func(ctx SpecContext) {
-				f.setPolicy("acctbkt", doc(numeric("Deny", "s3:PutObjectTagging", levelKey, "arn:aws:s3:::*")))
-				for hdr, want := range map[string]int{"level=9&level=1": 403, "level=1&level=9": 403, "level=1&level=2": 200} {
-					status, _ := send(ctx, http.MethodPut, "/acctbkt/k", "", setTags, hdr, "X-Amz-Copy-Source", "/acctbkt/o")
-					Expect(status).To(Equal(want), "%q", hdr)
-				}
-				f.setPolicy("acctbkt", doc(stmt("Deny", `"*"`, "s3:PutObjectTagging", "arn:aws:s3:::*",
-					`{"StringNotEquals": {"s3:RequestObjectTag/project": "a"}}`)))
-				for hdr, want := range map[string]int{"project=a&project=b": 403, "project=b&project=a": 403, "project=a&project=a": 200, "project=a": 200} {
-					status, _ := send(ctx, http.MethodPut, "/acctbkt/k", "", setTags, hdr, "X-Amz-Copy-Source", "/acctbkt/o")
-					Expect(status).To(Equal(want), "%q under a negated string Deny", hdr)
-				}
-				f.setPolicy("acctbkt", doc(stmt("Deny", `"*"`, "s3:PutObjectTagging", "arn:aws:s3:::*",
-					`{"StringNotEquals": {"s3:RequestObjectTag/owner": ["${aws:username}", "admin"]}}`)))
-				// radosgw's runtime reading finds no key for these values: the
-				// requester's name alone is served on Squid and refused on
-				// Tentacle, as each release's radosgw answers it.
-				alone := http.StatusOK
-				if rel.release == denc.Tentacle {
-					alone = http.StatusForbidden
-				}
-				for hdr, want := range map[string]int{"owner=carol&owner=u1": 403, "owner=u1&owner=carol": 403, "owner=carol": 403, "owner=u1": alone} {
-					status, _ := send(ctx, http.MethodPut, "/acctbkt/k", "", setTags, hdr, "X-Amz-Copy-Source", "/acctbkt/o")
-					Expect(status).To(Equal(want), "%q under a negated Deny naming a policy variable", hdr)
+					st, err := f.store.StatObject(ctx, f.record("", "acctbkt"), meta.ObjKey{Name: "k"})
+					Expect(err).NotTo(HaveOccurred())
+					Expect(st.Attrs).NotTo(HaveKey(tags.Attr), "directive %v stored no tags", directive)
 				}
 			})
 

@@ -67,13 +67,13 @@ var _ = Describe("what the stores report for the lifecycle headers", func() {
 			return st
 		}
 
-		DescribeTable("reports the destination's tags as stored, the source's under COPY and the request's under REPLACE, and its size",
-			func(ctx SpecContext, size int, replace bool, request map[string][]byte, want []byte) {
+		DescribeTable("reports the destination's tags as stored, the source's or under ReplaceTags the request's, and its size",
+			func(ctx SpecContext, size int, replace, replaceTags bool, request map[string][]byte, want []byte) {
 				src := put(ctx, "src", size, map[string][]byte{tags.Attr: []byte(tagged)})
 				attrs := attrsWithACL(initiator)
 				maps.Copy(attrs, request)
 				s.SetRandForTest(fixedRand(secondPrefix))
-				res, err := s.CopyObject(ctx, src, rec, dstKey, op.CopyParams{Attrs: attrs, ReplaceAttrs: replace, Tag: "tx-copy"})
+				res, err := s.CopyObject(ctx, src, rec, dstKey, op.CopyParams{Attrs: attrs, ReplaceAttrs: replace, ReplaceTags: replaceTags, Tag: "tx-copy"})
 				Expect(err).NotTo(HaveOccurred())
 				settle(s)
 				Expect(res.Tags).To(Equal(want))
@@ -82,12 +82,19 @@ var _ = Describe("what the stores report for the lifecycle headers", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(dst.Attrs[tags.Attr]).To(Equal(want), "what the result reports is what the head stores")
 			},
-			Entry("COPY of a source held in its head, streamed", 1<<10, false, nil, []byte(tagged)),
-			Entry("COPY of a source with tails, which the copy shares", 6<<20, false, nil, []byte(tagged)),
-			Entry("REPLACE without tags, streamed", 1<<10, true, nil, nil),
-			Entry("REPLACE without tags, tails shared", 6<<20, true, nil, nil),
-			Entry("REPLACE with the request's tags, streamed", 1<<10, true, map[string][]byte{tags.Attr: []byte("a=b\x00")}, []byte("a=b\x00")),
-			Entry("REPLACE with the request's tags, tails shared", 6<<20, true, map[string][]byte{tags.Attr: []byte("a=b\x00")}, []byte("a=b\x00")),
+			Entry("COPY of a source held in its head, streamed", 1<<10, false, false, nil, []byte(tagged)),
+			Entry("COPY of a source with tails, which the copy shares", 6<<20, false, false, nil, []byte(tagged)),
+			Entry("COPY beside a request's tags attr, streamed", 1<<10, false, false, map[string][]byte{tags.Attr: []byte("a=b\x00")}, []byte(tagged)),
+			Entry("COPY with tags replaced by the request's, streamed", 1<<10, false, true, map[string][]byte{tags.Attr: []byte("a=b\x00")}, []byte("a=b\x00")),
+			Entry("COPY with tags replaced by the request's, tails shared", 6<<20, false, true, map[string][]byte{tags.Attr: []byte("a=b\x00")}, []byte("a=b\x00")),
+			Entry("COPY with tags replaced by none, streamed", 1<<10, false, true, nil, nil),
+			Entry("REPLACE keeping the source's tags, streamed", 1<<10, true, false, nil, []byte(tagged)),
+			Entry("REPLACE keeping the source's tags beside a request's tags attr, tails shared", 6<<20, true, false,
+				map[string][]byte{tags.Attr: []byte("a=b\x00")}, []byte(tagged)),
+			Entry("REPLACE with tags replaced by none, streamed", 1<<10, true, true, nil, nil),
+			Entry("REPLACE with tags replaced by none, tails shared", 6<<20, true, true, nil, nil),
+			Entry("REPLACE with tags replaced by the request's, streamed", 1<<10, true, true, map[string][]byte{tags.Attr: []byte("a=b\x00")}, []byte("a=b\x00")),
+			Entry("REPLACE with tags replaced by the request's, tails shared", 6<<20, true, true, map[string][]byte{tags.Attr: []byte("a=b\x00")}, []byte("a=b\x00")),
 		)
 
 		DescribeTable("reports the size before compression of a compressed source, whose copy keeps the compression info",

@@ -25,8 +25,8 @@ func RunLifecycleInputs(newEnv func(ctx context.Context) (*op.Env, func())) {
 		var f checksumFixture
 		f.beforeEach(newEnv)
 
-		DescribeTable("reports the tags attr and the size of the object a copy wrote: the source's under COPY and the request's under REPLACE",
-			func(ctx SpecContext, replace bool, request map[string][]byte, want []byte) {
+		DescribeTable("reports the tags attr and the size of the object a copy wrote: the source's, or the request's under ReplaceTags, whatever ReplaceAttrs says",
+			func(ctx SpecContext, replace, replaceTags bool, request map[string][]byte, want []byte) {
 				const body = "a source to copy"
 				_, err := f.env.Objects.PutObject(ctx, f.rec, meta.ObjKey{Name: "src"}, strings.NewReader(body),
 					op.PutParams{Size: int64(len(body)), Attrs: map[string][]byte{meta.AttrACL: f.acl(), tags.Attr: []byte(tagged)}})
@@ -35,16 +35,23 @@ func RunLifecycleInputs(newEnv func(ctx context.Context) (*op.Env, func())) {
 				Expect(err).NotTo(HaveOccurred())
 				attrs := map[string][]byte{meta.AttrACL: f.acl()}
 				maps.Copy(attrs, request)
-				res, err := f.env.Objects.CopyObject(ctx, src, f.rec, meta.ObjKey{Name: "dst"}, op.CopyParams{Attrs: attrs, ReplaceAttrs: replace})
+				res, err := f.env.Objects.CopyObject(ctx, src, f.rec, meta.ObjKey{Name: "dst"},
+					op.CopyParams{Attrs: attrs, ReplaceAttrs: replace, ReplaceTags: replaceTags})
 				src.ReleaseHead()
 				Expect(err).NotTo(HaveOccurred(), "copying")
 				Expect(res.Tags).To(Equal(want), "the result")
 				Expect(res.OrigSize).To(BeEquivalentTo(len(body)), "the result's size before compression")
 				Expect(f.stat(ctx, "dst").Attrs[tags.Attr]).To(Equal(want), "what the head stores")
 			},
-			Entry("COPY", false, nil, []byte(tagged)),
-			Entry("REPLACE without tags", true, nil, nil),
-			Entry("REPLACE with the request's tags", true, map[string][]byte{tags.Attr: []byte("a=b\x00")}, []byte("a=b\x00")),
+			Entry("COPY", false, false, nil, []byte(tagged)),
+			Entry("COPY, beside a request's tags attr", false, false, map[string][]byte{tags.Attr: []byte("a=b\x00")}, []byte(tagged)),
+			Entry("COPY with tags replaced by the request's", false, true, map[string][]byte{tags.Attr: []byte("a=b\x00")}, []byte("a=b\x00")),
+			Entry("COPY with tags replaced by none", false, true, nil, nil),
+			Entry("REPLACE, keeping the source's tags", true, false, nil, []byte(tagged)),
+			Entry("REPLACE, keeping the source's tags beside a request's tags attr", true, false,
+				map[string][]byte{tags.Attr: []byte("a=b\x00")}, []byte(tagged)),
+			Entry("REPLACE with tags replaced by none", true, true, nil, nil),
+			Entry("REPLACE with tags replaced by the request's", true, true, map[string][]byte{tags.Attr: []byte("a=b\x00")}, []byte("a=b\x00")),
 		)
 
 		It("reports the tags attr and the size of the object a completion wrote, and of the object a completion retried after it succeeded finds", func(ctx SpecContext) {

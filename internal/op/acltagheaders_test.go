@@ -39,8 +39,12 @@ var _ = Describe("the permissions a write's ACL and tag headers need", func() {
 			"PutObject": func(ctx context.Context, r *op.Request) error {
 				return op.Run(ctx, &op.PutObject{Body: strings.NewReader("x"), Size: 1}, r)
 			},
+			// A copy that replaces its source's tags, the one whose tag
+			// header its handler has it store.
 			"CopyObject": func(ctx context.Context, r *op.Request) error {
-				return op.Run(ctx, f.copyOf("small"), r)
+				o := f.copyOf("small")
+				o.ReplaceTags = true
+				return op.Run(ctx, o, r)
 			},
 			"CreateMultipartUpload": func(ctx context.Context, r *op.Request) error {
 				return op.Run(ctx, &op.InitMultipart{}, r)
@@ -104,7 +108,7 @@ var _ = Describe("the permissions a write's ACL and tag headers need", func() {
 		Entry("a grant header and private", []string{"X-Amz-Acl", "private", "X-Amz-Grant-Write-Acp", `id="bob"`},
 			[]string{"s3:PutObjectAcl k"}),
 		Entry("tags", []string{"X-Amz-Tagging", "a=b"}, []string{"s3:PutObjectTagging k"}),
-		Entry("tags sent empty, which a copy that replaces its metadata stores as the tag attr", []string{"X-Amz-Tagging", ""},
+		Entry("tags sent empty, which PutObject leaves as the tag attr and which take away the tags a copy replaces", []string{"X-Amz-Tagging", ""},
 			[]string{"s3:PutObjectTagging k"}),
 		Entry("an ACL and tags, the ACL first", []string{"X-Amz-Tagging", "a=b", "X-Amz-Acl", "public-read"},
 			[]string{"s3:PutObjectAcl k", "s3:PutObjectTagging k"}),
@@ -157,6 +161,14 @@ var _ = Describe("the permissions a write's ACL and tag headers need", func() {
 			r.Identity.Admin = true
 			Expect(write(ctx, r)).To(Succeed(), name)
 		}
+		Expect(f.stat(ctx, "k").Exists).To(BeTrue())
+	})
+	It("leave the tag header of a copy that keeps its source's tags, which it does not store, to s3:PutObject", func(ctx SpecContext) {
+		denied[policy.S3PutObjectTagging] = true
+		for _, hdr := range [][]string{{"X-Amz-Tagging", "a=b"}, {"X-Amz-Tagging", ""}} {
+			Expect(op.Run(ctx, f.copyOf("small"), headerReq(hdr...))).To(Succeed(), "%q", hdr)
+		}
+		Expect(checks(0)).To(BeEmpty())
 		Expect(f.stat(ctx, "k").Exists).To(BeTrue())
 	})
 	It("leave UploadPart's headers, which only its part's head stores, to s3:PutObject", func(ctx SpecContext) {

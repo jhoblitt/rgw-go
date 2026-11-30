@@ -19,6 +19,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
+	"github.com/jhoblitt/rgw-go/internal/tags"
 )
 
 // copyMsg is check_storage_class's message for a copy onto itself.
@@ -126,6 +127,38 @@ var _ = Describe("CopyObject", func() {
 		Expect(p.IfNoneMatch).To(Equal("f"))
 		Expect(o.Attrs).To(HaveLen(1), "the request's attrs stay as the handler gave them")
 		Expect(o.VersionID).To(BeEmpty(), "an object of a bucket never versioned has no version id")
+	})
+	It("passes the tag set REPLACE sets in RGWObjTags' encoding, none for none, and leaves the tags to the store under COPY", func(ctx SpecContext) {
+		var set tags.Set
+		Expect(set.Add("a", "b", tags.MaxObjectTags)).To(Succeed())
+		for _, c := range []struct {
+			name    string
+			replace bool
+			set     *tags.Set
+			want    []byte
+		}{
+			{"COPY, beside the header's text among the request's attrs", false, &set, nil},
+			{"REPLACE with a tag set", true, &set, encodeTags(set)},
+			{"REPLACE without a tag header", true, nil, nil},
+			{"REPLACE with an empty tag set", true, &tags.Set{}, nil},
+		} {
+			stub := &opfakes.FakeObjectStore{}
+			stub.PrefetchObjectReturns(&op.ObjectState{Exists: true, Size: 5, Attrs: map[string][]byte{meta.AttrETag: []byte("e")}}, nil)
+			stub.CopyObjectReturns(&op.PutResult{ETag: "e", Mtime: smallMtime()}, nil)
+			f.env.Objects = stub
+			o := f.copyOf("src")
+			o.Attrs = map[string][]byte{tags.Attr: []byte("a=b\x00")}
+			o.ReplaceTags, o.TagSet = c.replace, c.set
+			Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "dst"))).To(Succeed(), c.name)
+			_, _, _, _, p := stub.CopyObjectArgsForCall(0)
+			Expect(p.ReplaceTags).To(Equal(c.replace), c.name)
+			if c.want == nil {
+				Expect(p.Attrs).NotTo(HaveKey(tags.Attr), c.name)
+			} else {
+				Expect(p.Attrs).To(HaveKeyWithValue(tags.Attr, c.want), c.name)
+			}
+			Expect(o.Attrs).To(HaveKeyWithValue(tags.Attr, []byte("a=b\x00")), "%s: the request's attrs stay as the handler gave them", c.name)
+		}
 	})
 	Describe("the source's prefetched head", func() {
 		var (

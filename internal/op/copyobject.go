@@ -10,6 +10,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/policy"
+	"github.com/jhoblitt/rgw-go/internal/tags"
 )
 
 // copyOntoItselfMsg is the message check_storage_class sets
@@ -35,6 +36,11 @@ type CopyObject struct {
 	ACL acl.Policy
 	// Replace is x-amz-metadata-directive: REPLACE.
 	Replace bool
+	// ReplaceTags is x-amz-tagging-directive: REPLACE (CopyTaggingDirective),
+	// and TagSet the tag set its x-amz-tagging header sets, nil when the
+	// header is absent.
+	ReplaceTags bool
+	TagSet      *tags.Set
 	// StorageClass is x-amz-storage-class, "" when absent.
 	StorageClass string
 	// CheckStorageClass is need_to_check_storage_class: the source is the
@@ -139,7 +145,12 @@ func (o *CopyObject) Init(ctx context.Context, r *Request) error {
 // marker's version is refused ahead of the missing source's rule
 // (copySourceMarker). Last come the permissions the request's object-lock,
 // ACL and tag headers need on the destination (verifyWriteHeaders), which
-// radosgw does not check.
+// radosgw does not check. The tag header needs s3:PutObjectTagging only under
+// ReplaceTags, the one directive under which the copy stores it; a copy that
+// keeps its source's tags needs no more than s3:PutObject, the destination's
+// permission Amazon S3 documents for a copy
+// (https://github.com/aws/aws-sdk-go-v2/blob/service/s3/v1.114.7/service/s3/api_op_CopyObject.go#L71-L82;
+// docs/differences.md).
 func (o *CopyObject) VerifyPermission(ctx context.Context, r *Request) error {
 	a := policy.S3GetObject
 	if o.SrcKey.Instance != "" {
@@ -192,7 +203,7 @@ func (o *CopyObject) VerifyPermission(ctx context.Context, r *Request) error {
 	if destErr != nil {
 		return destErr
 	}
-	return verifyWriteHeaders(ctx, r)
+	return verifyWriteHeaders(ctx, r, o.ReplaceTags && namesTags(r.Header))
 }
 
 // checkStorageClass is RGWCopyObj_ObjStore_S3::check_storage_class
@@ -263,14 +274,23 @@ func (o *CopyObject) Execute(ctx context.Context, r *Request) error {
 	if err := conds.check(o.src); err != nil {
 		return err
 	}
+	release := r.Env.Zone.Release()
 	attrs := maps.Clone(o.Attrs)
 	if attrs == nil {
 		attrs = map[string][]byte{}
 	}
-	attrs[meta.AttrACL] = encodeAt(o.ACL, r.Env.Zone.Release())
+	attrs[meta.AttrACL] = encodeAt(o.ACL, release)
+	// The request's attrs hold x-amz-tagging as sent. Under ReplaceTags the
+	// copy stores the tag set it parses, in RGWObjTags' encoding as PutObject
+	// stores one, and no tags for an empty set; otherwise the store keeps
+	// the source's.
+	delete(attrs, tags.Attr)
+	if o.ReplaceTags && o.TagSet != nil && o.TagSet.Len() > 0 {
+		attrs[tags.Attr] = encodeAt(*o.TagSet, release)
+	}
 	key := writeKey(r)
 	res, err := r.Env.Objects.CopyObject(ctx, o.src, r.BucketRec, key, CopyParams{
-		Attrs: attrs, ReplaceAttrs: o.Replace, StorageClass: o.StorageClass,
+		Attrs: attrs, ReplaceAttrs: o.Replace, ReplaceTags: o.ReplaceTags, StorageClass: o.StorageClass,
 		IfMatch: storeCondition(o.IfMatch), IfNoneMatch: storeCondition(o.IfNoneMatch), Tag: r.ID,
 	})
 	if err != nil {

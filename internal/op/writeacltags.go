@@ -64,13 +64,11 @@ func namesACL(h http.Header) bool {
 // (rgw_get_request_metadata,
 // https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.h#L2175-L2237 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.h#L2338-L2408 at v20.2.4),
-// where a write that stores them leaves it unless a tag set replaces it. A
-// copy that replaces its metadata keeps any value as sent, and RGWObjTags
-// reads that text as the tags older objects stored
-// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_tag.h#L32-L62 at v19.2.7 and
-// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_tag.h#L32-L62 at v20.2.4;
-// tags.Decode), so the header sets the copy's tags. The other writes leave
-// an empty one, which no reader decodes, and still change what is stored.
+// where a write that stores them leaves it unless a tag set replaces it, so
+// PutObject and CreateMultipartUpload leave an empty one, which no reader
+// decodes, and still change what is stored. A copy's header names its tags
+// only under x-amz-tagging-directive REPLACE, which replaces its source's
+// tags with the header's, none for an empty one (CopyObject.VerifyPermission).
 func namesTags(h http.Header) bool {
 	_, ok := HeaderValue(h, "X-Amz-Tagging")
 	return ok
@@ -118,10 +116,11 @@ func verifyACLAndTags(ctx context.Context, r *Request, setsACL, setsTags bool) e
 
 // verifyWriteHeaders is what a write's headers need beside s3:PutObject: the
 // permissions its object-lock headers need (verifyLockHeaders), then those
-// its ACL and tag headers need (verifyACLAndTags).
-func verifyWriteHeaders(ctx context.Context, r *Request) error {
+// its ACL headers need and, when setsTags, those its tag header needs
+// (verifyACLAndTags).
+func verifyWriteHeaders(ctx context.Context, r *Request, setsTags bool) error {
 	if err := verifyLockHeaders(ctx, r); err != nil {
 		return err
 	}
-	return verifyACLAndTags(ctx, r, namesACL(r.Header), namesTags(r.Header))
+	return verifyACLAndTags(ctx, r, namesACL(r.Header), setsTags)
 }

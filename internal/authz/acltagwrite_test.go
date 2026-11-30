@@ -365,7 +365,7 @@ var _ = Describe("an object write's ACL and tags behind the S3 handler", func() 
 						Expect(write(ctx, "acctbkt", "o")).To(Equal(200), name+" with an ACL that needs no action")
 						Expect(write(ctx, "acctbkt", "o", setACL, "public-read")).To(Equal(200),
 							name+" with the query meta's ACL over the header's")
-						queryMeta = map[string]string{"x-amz-tagging": "k=v"}
+						queryMeta = map[string]string{"x-amz-tagging": "k=v", "x-amz-tagging-directive": "REPLACE"}
 						Expect(write(ctx, "acctbkt", "o")).To(Equal(403), name+" with tags only the query meta names")
 					})
 				})
@@ -374,8 +374,8 @@ var _ = Describe("an object write's ACL and tags behind the S3 handler", func() 
 			// radosgw adds these keys to PutObject's s3:PutObject check alone,
 			// and rgw-go to all three writes', so that a policy written for
 			// every write of an object binds each. A copy sets its tag header's
-			// tags under the REPLACE metadata directive alone, so the copy here
-			// replaces its source's metadata.
+			// tags under the REPLACE tagging directive alone, which aclTagWrites
+			// names for a copy that sends one.
 			Describe("a policy that conditions s3:PutObject on the ACL's and the tags' keys", func() {
 				type writeCase struct {
 					hdr  []string
@@ -386,11 +386,7 @@ var _ = Describe("an object write's ACL and tags behind the S3 handler", func() 
 					GinkgoHelper()
 					each(func(name string, write func(context.Context, string, string, ...string) int) {
 						for _, c := range cases {
-							hdr := c.hdr
-							if name == "CopyObject" {
-								hdr = slices.Concat(hdr, []string{"X-Amz-Metadata-Directive", "REPLACE"})
-							}
-							Expect(write(ctx, bucket, "o", hdr...)).To(Equal(c.want), "%s %v", name, c.hdr)
+							Expect(write(ctx, bucket, "o", c.hdr...)).To(Equal(c.want), "%s %v", name, c.hdr)
 						}
 					})
 				}
@@ -451,7 +447,7 @@ var _ = Describe("an object write's ACL and tags behind the S3 handler", func() 
 
 				// A tag header that does not parse adds no tag keys, so each
 				// write that would store it refuses it: PutObject and a copy
-				// replacing its metadata before they are authorized,
+				// replacing its tags before they are authorized,
 				// CreateMultipartUpload once authorized, before it creates
 				// the upload.
 				It("serves no write whose tag header does not parse under a Deny on a tag", func(ctx SpecContext) {
@@ -464,15 +460,16 @@ var _ = Describe("an object write's ACL and tags behind the S3 handler", func() 
 						{[]string{setTags, "other=1"}, 200},
 					})
 					Expect(serve(ctx, h, http.MethodPut, "/acctbkt/k", "", setTags, "classified=yes&", "X-Amz-Copy-Source", "/acctbkt/o")).
-						To(Equal(200), "a copy that keeps its source's metadata, and so does not store the header")
+						To(Equal(200), "a copy that keeps its source's tags, and so does not store the header")
 				})
 
-				// A copy that replaces its metadata stores its tag header
-				// through formatXattr, which Q-encodes one holding a control
-				// character or a byte that is not UTF-8 into text that
-				// decodes to no tags; PutObject and CreateMultipartUpload
-				// store the parsed set.
-				It("refuses a copy whose tag header would be stored as other text than the tags its checks judge", func(ctx SpecContext) {
+				// radosgw's copy stores its tag header through formatXattr,
+				// which Q-encodes one holding a control character or a byte
+				// that is not UTF-8 into text that decodes to no tags; rgw-go
+				// refuses such a header for a copy that replaces its tags,
+				// while PutObject and CreateMultipartUpload store the parsed
+				// set.
+				It("refuses a copy replacing its tags with a header radosgw's copy would store as text that decodes to no tags", func(ctx SpecContext) {
 					for _, hdr := range []string{"project=a&z=1\t2", "project=a&z=\xff"} {
 						who = withUserPolicy(accountIdentity(ownAcct, "u1", meta.IdentityRGW), doc(policyStmt("Allow", "Action", "*", "s3:*")))
 						f.setPolicy("acctbkt", doc(condition("Deny", "StringNotEquals", "s3:RequestObjectTag/project", "a")))
@@ -481,7 +478,7 @@ var _ = Describe("an object write's ACL and tags behind the S3 handler", func() 
 							if name == "CopyObject" {
 								want = 400
 							}
-							Expect(write(ctx, "acctbkt", "o", setTags, hdr, "X-Amz-Metadata-Directive", "REPLACE")).
+							Expect(write(ctx, "acctbkt", "o", setTags, hdr)).
 								To(Equal(want), "%s %q under the Deny", name, hdr)
 						})
 						who = bob()
@@ -492,7 +489,7 @@ var _ = Describe("an object write's ACL and tags behind the S3 handler", func() 
 							if name == "CopyObject" {
 								want = 400
 							}
-							Expect(write(ctx, "polbkt", "o", setTags, hdr, "X-Amz-Metadata-Directive", "REPLACE")).
+							Expect(write(ctx, "polbkt", "o", setTags, hdr)).
 								To(Equal(want), "%s %q under the Allow", name, hdr)
 						})
 					}
@@ -725,7 +722,7 @@ var _ = Describe("an object write's ACL and tags behind the S3 handler", func() 
 					})
 				})
 
-				It("judges a copy that keeps its source's metadata without the tags of its tag header, which it does not set", func(ctx SpecContext) {
+				It("judges a copy that keeps its source's tags without the tags of its tag header, which it does not set", func(ctx SpecContext) {
 					copyKeeping := func(hdr ...string) int {
 						return serve(ctx, h, http.MethodPut, "/polbkt/k", "", append(hdr, "X-Amz-Copy-Source", "/polbkt/o")...)
 					}
@@ -734,9 +731,14 @@ var _ = Describe("an object write's ACL and tags behind the S3 handler", func() 
 					writeO := `{"Effect": "Allow", "Principal": "*", "Action": "s3:PutObject", "Resource": "arn:aws:s3:::polbkt/*"}`
 					f.setPolicy("polbkt", doc(readO, condition("Allow", "StringEquals", "s3:RequestObjectTag/project", "a")))
 					Expect(copyKeeping(setTags, "project=a")).To(Equal(403), "an Allow on the tag")
-					Expect(copyKeeping(setTags, "project=a", "X-Amz-Metadata-Directive", "COPY")).To(Equal(403), "an Allow on the tag, under COPY")
+					Expect(copyKeeping(setTags, "project=a", "X-Amz-Metadata-Directive", "COPY")).To(Equal(403), "an Allow on the tag, under metadata COPY")
+					Expect(copyKeeping(setTags, "project=a", "X-Amz-Metadata-Directive", "REPLACE")).To(Equal(403),
+						"an Allow on the tag, under metadata REPLACE, which keeps the source's tags too")
+					Expect(copyKeeping(setTags, "project=a", "X-Amz-Tagging-Directive", "COPY")).To(Equal(403), "an Allow on the tag, under tagging COPY")
 					f.setPolicy("polbkt", doc(readO, writeO, condition("Deny", "StringNotEquals", "s3:RequestObjectTag/project", "a")))
 					Expect(copyKeeping(setTags, "project=a")).To(Equal(403), "a Deny on any other value of the tag")
+					Expect(copyKeeping(setTags, "project=a", "X-Amz-Metadata-Directive", "REPLACE")).To(Equal(403),
+						"a Deny on any other value of the tag, under metadata REPLACE")
 					f.setPolicy("polbkt", doc(readO, writeO, condition("Deny", "StringEquals", "s3:x-amz-acl", "public-read")))
 					Expect(copyKeeping(setACL, "public-read")).To(Equal(403), "a Deny on the ACL, which a copy sets under every directive")
 					Expect(copyKeeping(setACL, "authenticated-read")).To(Equal(200), "the same Deny, on another ACL")
@@ -751,7 +753,9 @@ const readPolbkt = `{"Effect": "Allow", "Principal": "*", "Action": "s3:GetObjec
 
 // aclTagWrites send each write of key "k" into bucket, with hdr: a
 // PutObject, a CopyObject from the bucket's object src, and a
-// CreateMultipartUpload.
+// CreateMultipartUpload. A copy whose hdr sends x-amz-tagging and names no
+// tagging directive names REPLACE, the one under which it sets the header's
+// tags, as the s3-tests' copies that set tags do.
 var aclTagWrites = []struct {
 	name string
 	send func(ctx context.Context, h *s3.Handler, bucket, src string, hdr ...string) int
@@ -760,11 +764,26 @@ var aclTagWrites = []struct {
 		return serve(ctx, h, http.MethodPut, "/"+bucket+"/k", "x", hdr...)
 	}},
 	{"CopyObject", func(ctx context.Context, h *s3.Handler, bucket, src string, hdr ...string) int {
-		return serve(ctx, h, http.MethodPut, "/"+bucket+"/k", "", append(hdr, "X-Amz-Copy-Source", "/"+bucket+"/"+src)...)
+		hdr = append(slices.Clone(hdr), "X-Amz-Copy-Source", "/"+bucket+"/"+src)
+		if names(hdr, "X-Amz-Tagging") && !names(hdr, "X-Amz-Tagging-Directive") {
+			hdr = append(hdr, "X-Amz-Tagging-Directive", "REPLACE")
+		}
+		return serve(ctx, h, http.MethodPut, "/"+bucket+"/k", "", hdr...)
 	}},
 	{"CreateMultipartUpload", func(ctx context.Context, h *s3.Handler, bucket, _ string, hdr ...string) int {
 		return serve(ctx, h, http.MethodPost, "/"+bucket+"/k?uploads", "", hdr...)
 	}},
+}
+
+// names reports whether the header name, value pairs hdr send a header
+// named name.
+func names(hdr []string, name string) bool {
+	for i := 0; i+1 < len(hdr); i += 2 {
+		if http.CanonicalHeaderKey(hdr[i]) == name {
+			return true
+		}
+	}
+	return false
 }
 
 // serve sends one request through h and returns its status.
