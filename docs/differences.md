@@ -3629,6 +3629,32 @@ crypto/tls and net/url ones go1.27.1's.
   the handler left of the body only up to 256 KiB and otherwise closes
   the connection (`transfer.go:999-1019`), where beast discards all of it
   to keep the connection (`:362-389` at v19.2.6, `:372-399` at v20.2.4).
+  A read net/http makes of a request no handler serves, the drain of a
+  declared body it has answered 417 among them, falls under one deadline
+  for the whole of it: `request_timeout_ms`, counted from the start of the
+  request and armed once its header has been read
+  (`server.go:1037-1041` and `:1103` at go1.27.3), where beast times each
+  read of its own. The header's own wait comes out of that same budget,
+  since `t0` is taken before the header is read, so a header that spends
+  0.8 of the timeout leaves the drain the remaining 0.2: 40.1 ms measured
+  of a 200 ms `request_timeout_ms`, where beast's timer would give that
+  read the whole of it. net/http has no hook around the answers it makes
+  itself, so nothing below it can time those reads one at a time; a read
+  past that deadline ends the connection. The reads a handler makes keep a
+  deadline each, since the handler's wrapper clears that one as it starts.
+  Nothing bounds the writing of those answers: the http.Server has no
+  `WriteTimeout`, so the 417, the 400, the 431 and the 501 net/http writes
+  without a handler go out under no deadline, where beast times each
+  `async_write` it makes, the empty 400 after a failed header read
+  included
+  ([`rgw_asio_frontend.cc:133-136`](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_asio_frontend.cc#L133-L136)
+  and
+  [`:280-282`](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_asio_frontend.cc#L280-L282) at
+  v19.2.7,
+  [`:134-137`](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_asio_frontend.cc#L134-L137) and
+  [`:281-283`](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_asio_frontend.cc#L281-L283) at
+  v20.2.4). Unreproduced as a stall: each such answer is under about 200
+  bytes, so none has been seen held open; F43 carries the fix.
 - **Header limit and malformed requests.** net/http enforces
   `max_header_size` with 4096 bytes of slack for its read buffer and
   answers a longer header with `431 Request Header Fields Too Large` and
@@ -3691,6 +3717,14 @@ crypto/tls and net/url ones go1.27.1's.
   (`server.go:2104-2116`, `sendExpectationFailed` at `:2260-2276`). RFC
   9110 §10.1.1 allows it: a server that receives an Expect field value
   containing a member other than 100-continue MAY respond with 417.
+  The connection ends with the 417: net/http reads what a declared body
+  still owes first, up to 256 KiB (`finishRequest` at `server.go:1737`,
+  `body.Close` at `transfer.go:1019-1039`, both at go1.27.3), and
+  `request_timeout_ms` bounds that read from the start of the request, as
+  the entry above says: `t0` is taken as the header read begins and the
+  deadline armed once the header is in (`server.go:1037` and `:1103`), so a
+  declared body that never arrives ends the connection within one timeout
+  of the request's first byte rather than holding it open.
   radosgw ignores such a header and serves the request: beast reads
   `Expect` only to note a `100-continue` (`rgw_asio_frontend.cc:291` at
   both tags), and radosgw sends `100 Continue` only when

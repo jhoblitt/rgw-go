@@ -343,7 +343,8 @@ func (s serveSettings) run(ctx context.Context, early cephconf.EarlyArgs) (err e
 	}
 	root := newRouter(s3h, adminH, adminPath, newUnservedHandler(env, s3cfg), s3cfg, unserved)
 
-	fe, err := frontend.New(spec, frontend.Deadlines(root, spec.RequestTimeout))
+	// frontend.New puts the request timeout's deadlines around root itself.
+	fe, err := frontend.New(spec, root)
 	if err != nil {
 		return fmt.Errorf("configuring the frontend: %w", err)
 	}
