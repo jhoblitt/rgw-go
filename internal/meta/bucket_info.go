@@ -152,12 +152,28 @@ func unixSeconds(t Time) uint64 {
 	return uint64(t.Unix()) //nolint:gosec // C++ casts time_t to uint64_t
 }
 
-// fromUnixSeconds is real_clock::from_time_t; zero is the zero Time.
+// nanosPerSecond is the unit of ceph::timespan, which counts nanoseconds in a
+// uint64_t
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/common/ceph_time.h#L66-L74 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/common/ceph_time.h#L63-L71 at v20.2.4).
+const nanosPerSecond uint64 = uint64(time.Second)
+
+// fromUnixSeconds is real_clock::from_time_t
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/common/ceph_time.h#L149-L151 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/common/ceph_time.h#L146-L148 at v20.2.4),
+// which the bucket decoders read a legacy creation time through: the stored
+// count of seconds as nanoseconds since the epoch, modulo 2^64, so a count of
+// 18446744074 or more, in the year 2554, wraps. C++ casts the stored u64 to a
+// time_t, negative from 2^63, and the conversion casts it back, which leaves
+// the count unchanged. An instant at the epoch is the zero Time, which encodes
+// as the 0 seconds and 0 nanoseconds radosgw writes for it.
 func fromUnixSeconds(s uint64) Time {
-	if s == 0 {
+	nanos := s * nanosPerSecond
+	if nanos == 0 {
 		return Time{}
 	}
-	return Time{time.Unix(int64(s), 0).UTC()} //nolint:gosec // C++ casts uint64_t to time_t
+	sec, nsec := nanos/nanosPerSecond, nanos%nanosPerSecond
+	return Time{time.Unix(int64(sec), int64(nsec)).UTC()} //nolint:gosec // sec is at most 2^64/1e9 and nsec under 1e9, both far inside int64
 }
 
 // ownerUser is the rgw_user the bucket encoders duplicate into their legacy

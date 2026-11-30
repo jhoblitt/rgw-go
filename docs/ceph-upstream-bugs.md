@@ -119,6 +119,7 @@ fixes it, or when rgw-go's handling changes. go-ceph's defects live in
 | [cls_user reset_user_stats2 drops the stats of every page but the last](#cls_user-reset_user_stats2-drops-the-stats-of-every-page-but-the-last) | none | none | ✓ |
 | [Squid's negated condition operators hold when any pair differs, and its Null ignores its values](#squids-negated-condition-operators-hold-when-any-pair-differs-and-its-null-ignores-its-values) | [#73146](https://tracker.ceph.com/issues/73146), [#74736](https://tracker.ceph.com/issues/74736) | [ceph/ceph#65606](https://github.com/ceph/ceph/pull/65606), [ceph/ceph#67188](https://github.com/ceph/ceph/pull/67188), [ceph/ceph#67214](https://github.com/ceph/ceph/pull/67214), [ceph/ceph#68444](https://github.com/ceph/ceph/pull/68444), [ceph/ceph#67213](https://github.com/ceph/ceph/pull/67213), [ceph/ceph#68445](https://github.com/ceph/ceph/pull/68445) |  |
 | [radosgw's date conditions wrap past 2554 and before 1970](#radosgws-date-conditions-wrap-past-2554-and-before-1970) | none | none | ✓ |
+| [radosgw reads a legacy bucket creation time past 2554 as one in 1970](#radosgw-reads-a-legacy-bucket-creation-time-past-2554-as-one-in-1970) | none | none | ✓ |
 | [radosgw swaps aws:CurrentTime and aws:EpochTime](#radosgw-swaps-awscurrenttime-and-awsepochtime) | pending | pending | ✓ |
 | [radosgw never expires a presigned SigV4 URL dated before 1970](#radosgw-never-expires-a-presigned-sigv4-url-dated-before-1970) | none | none | ✓ |
 | [radosgw does not check aws-chunked framing against x-amz-decoded-content-length](#radosgw-does-not-check-aws-chunked-framing-against-x-amz-decoded-content-length) | none | none | ✓ |
@@ -6295,6 +6296,82 @@ Every new entry adds its row to this table, in document order.
   `internal_timegm`, compiled with GCC 15.3, agrees with rgw-go on 43 date
   inputs, and its double-to-integer arithmetic gives the same answers under
   GCC 11.5 and 13.5; not reproduced on a running radosgw.
+
+## radosgw reads a legacy bucket creation time past 2554 as one in 1970
+
+- **Kind:** defect, unfixed at v19.2.7, v20.2.4 and main at 8aa24c51928
+  (2026-10-30); not security-relevant: the field is in metadata only a gateway
+  or an admin with `metadata=write` writes. Reproduced with ceph-dencoder in
+  `quay.io/ceph/ceph:v19.2.7` and `:v20.2.4` on 2026-11-28, not on a running
+  radosgw.
+- **Evidence:** paths are under `src/`.
+  - A bucket entry point below struct version 10, and a bucket instance below
+    version 17, hold the creation time as a u64 of whole seconds, which the
+    decoders convert with `real_clock::from_time_t`
+    ([rgw_common.h:1150-1152](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.h#L1150-L1152),
+    [rgw_common.h:1193-1195](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.h#L1193-L1195);
+    [rgw_common.cc:2335-2336](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L2335-L2336),
+    [rgw_common.cc:2397-2398](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L2397-L2398)).
+  - `from_time_t` builds a time point from `std::chrono::seconds`
+    ([ceph_time.h:149-151](https://github.com/ceph/ceph/blob/v19.2.7/src/common/ceph_time.h#L149-L151),
+    [ceph_time.h:146-148](https://github.com/ceph/ceph/blob/v20.2.4/src/common/ceph_time.h#L146-L148)),
+    whose duration is `timespan`, a count of nanoseconds whose `rep` is
+    `uint64_t`
+    ([ceph_time.h:66-74](https://github.com/ceph/ceph/blob/v19.2.7/src/common/ceph_time.h#L66-L74),
+    [ceph_time.h:63-71](https://github.com/ceph/ceph/blob/v20.2.4/src/common/ceph_time.h#L63-L71)).
+    The conversion multiplies by 10^9 in the common type of the two
+    representations, `uint64_t`, so the product wraps from 18446744074
+    seconds, in 2554. The callers' cast to `time_t` is undone by the
+    conversion's cast back to the unsigned representation, so a count of 2^63
+    or more, negative as a `time_t`, wraps the same way.
+  - Nothing checks the stored count, and the re-encoding writes the wrapped
+    instant back, both as `to_time_t` seconds in the u64 and as a `real_time`,
+    so the wrap is durable: the next gateway to write the object stores the
+    wrapped date rather than the stored count.
+  - `ceph-dencoder` at both tags, over an `RGWBucketEntryPoint` at version 8
+    and an `RGWBucketInfo` at version 16 of an empty bucket, writes the u64
+    and the `real_time` beside it as follows. The `real_time`'s seconds are
+    the low 32 bits of the u64, since `ceph_timespec` holds them in a
+    `__le32`. 18446744073 s is written back as itself, with a `real_time` of
+    1266874889 s 0 ns, dumped `2010-02-22T21:41:29.000000Z`; 18446744074 s as
+    0 s, with 0 s 290448384 ns, dumped `0.290448`; 2^63 s as 0 s, with
+    0 s 0 ns, dumped `0.000000`; and 2^64-1 s as 18446744072 s, with
+    1266874888 s 709551616 ns, dumped `2010-02-22T21:41:28.709551Z`. The two
+    releases answer alike. The inputs and both releases' re-encodings are
+    `internal/meta/testdata/ctime`.
+  - Main decodes the two fields the same way
+    ([rgw_common.h:1228](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_common.h#L1228),
+    [rgw_common.cc:2484](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_common.cc#L2484),
+    at 8aa24c51928).
+  - "[radosgw's date conditions wrap past 2554 and before
+    1970](#radosgws-date-conditions-wrap-past-2554-and-before-1970)" and
+    "[radosgw's object-lock dates wrap past 2554](#radosgws-object-lock-dates-wrap-past-2554)"
+    have the same root, real_time's unsigned nanoseconds. This is that root
+    reached from a stored legacy field rather than from a request, and its
+    sink is a reported and rewritten date, not a comparison.
+- **Impact:** a bucket whose stored legacy creation time is past
+  2554-07-21T23:34:33.709551615Z is reported with, and rewritten to, a date in
+  1970 or soon after. Only a legacy struct version carries such a field, so
+  the bytes come from a very old gateway, a converted store, or damage; no S3
+  or admin request writes one.
+- **Releases:** v19.2.7, v20.2.4 and main 8aa24c51928; older releases not
+  checked.
+- **rgw-go:** reproduces it. `fromUnixSeconds` is `from_time_t`, the stored
+  count of seconds times 10^9 modulo 2^64 as nanoseconds since the epoch
+  (`internal/meta/bucket_info.go`), so rgw-go writes back what radosgw writes
+  back; the goldens above pin it at both floors.
+- **Upstream:** none. A prior-art search on 2026-11-28 found no tracker issue:
+  of the nearest, [#56993](https://tracker.ceph.com/issues/56993), the object
+  lock retention date's overflow, and
+  [#17367](https://tracker.ceph.com/issues/17367), NFS creation times for
+  S3-created buckets, neither is this. No fix is in review: of ceph/ceph's
+  pull requests naming `from_time_t` or a bucket creation time, the most
+  recent is [ceph/ceph#68675](https://github.com/ceph/ceph/pull/68675)
+  (merged 2026-06-25), which records the creation time at an archive zone. It
+  is unfiled while filing is paused, and a report waits on a cluster
+  reproduction.
+- **Found:** phase 2 Task F35, 2026-11-28, from the rados-formats fuzz run's
+  differential pass against ceph-dencoder (its F4).
 
 ## radosgw swaps aws:CurrentTime and aws:EpochTime
 

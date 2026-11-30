@@ -205,6 +205,25 @@ func beginEnd(e *denc.Encoder, v, c uint8, body func()) {
 
 var normal = meta.IndexNormalLayout{NumShards: 11, MinNumShards: 3}
 
+// typeOnlyFIFO is a bucket_log_layout of main's FIFO type as Squid, Tentacle
+// and rgw-go write it: the type alone, no payload. It is the fuzz run's
+// minimal input for the decode that used to run short on it.
+var typeOnlyFIFO = []byte{1, 1, 1, 0, 0, 0, 2}
+
+// fifoInitShards is bucket_fifo_log_layout's num_shards initializer, which a
+// FIFO log stored as its type alone keeps.
+const fifoInitShards = 7
+
+// fifoLog is a FIFO log layout of shards shards, beside the InIndex member the
+// bucket_log_layout initializers leave in place.
+func fifoLog(shards uint32) meta.LogLayout {
+	return meta.LogLayout{
+		Type:    meta.LogFIFO,
+		InIndex: meta.IndexLogLayout{Layout: meta.NewIndexNormalLayout()},
+		FIFO:    meta.FIFOLogLayout{NumShards: shards},
+	}
+}
+
 var _ = Describe("bucket index layout", func() {
 	It("writes bucket_index_normal_layout v1 on Squid and v2 with min_num_shards on Tentacle", func() {
 		Expect(encodeWith(denc.Squid, normal.Encode)).To(Equal(indexNormalBytes(denc.Squid, 11, 3)))
@@ -305,26 +324,70 @@ var _ = Describe("bucket index layout", func() {
 		}}}
 		Expect(decodeWhole(e.Bytes(), meta.DecodeBucketLayout)).To(Equal(want))
 	})
-	It("reads main's FIFO log layout and writes only its type, as Squid and Tentacle do", func() {
-		e := denc.NewEncoder()
-		beginEnd(e, 1, 1, func() {
-			e.U8(2)
+	DescribeTable("reads a FIFO log layout whose struct ends at its type, with the FIFO initializers",
+		func(r denc.Release) {
+			Expect(decodeWhole(typeOnlyFIFO, meta.DecodeLogLayout)).To(Equal(fifoLog(fifoInitShards)))
+			Expect(encodeWith(r, fifoLog(fifoInitShards).Encode)).To(Equal(typeOnlyFIFO))
+		},
+		Entry("on Squid", denc.Squid),
+		Entry("on Tentacle", denc.Tentacle),
+	)
+	DescribeTable("reads main's FIFO log layout, writes only its type as Squid and Tentacle do, and reads that back",
+		func(r denc.Release) {
+			e := denc.NewEncoder()
 			beginEnd(e, 1, 1, func() {
-				e.U32(13)
-				e.U8(0)
+				e.U8(2)
+				beginEnd(e, 1, 1, func() {
+					e.U32(13)
+					e.U8(0)
+				})
 			})
-		})
-		got := decodeWhole(e.Bytes(), meta.DecodeLogLayout)
-		Expect(got.Type).To(Equal(meta.LogFIFO))
-		Expect(got.FIFO).To(Equal(meta.FIFOLogLayout{NumShards: 13}))
-		Expect(encodeWith(denc.Tentacle, got.Encode)).To(Equal([]byte{1, 1, 1, 0, 0, 0, 2}))
-	})
-	It("reads and writes Tentacle's Deleted log layout as its type alone", func() {
-		b := []byte{1, 1, 1, 0, 0, 0, 1}
-		got := decodeWhole(b, meta.DecodeLogLayout)
-		Expect(got.Type).To(Equal(meta.LogDeleted))
-		Expect(encodeWith(denc.Squid, got.Encode)).To(Equal(b))
-	})
+			got := decodeWhole(e.Bytes(), meta.DecodeLogLayout)
+			Expect(got).To(Equal(fifoLog(13)))
+			Expect(encodeWith(r, got.Encode)).To(Equal(typeOnlyFIFO))
+			Expect(decodeWhole(typeOnlyFIFO, meta.DecodeLogLayout)).To(Equal(fifoLog(fifoInitShards)),
+				"the written form reads back as the floors read it")
+		},
+		Entry("on Squid", denc.Squid),
+		Entry("on Tentacle", denc.Tentacle),
+	)
+	DescribeTable("reads and writes a bucket instance whose log is main's FIFO type written as its type alone",
+		func(r denc.Release) {
+			b := meta.NewBucketInfo()
+			b.Bucket = meta.BucketID{Name: "b", ID: "1"}
+			b.Layout.Logs = []meta.LogLayoutGen{{Gen: 3, Layout: fifoLog(fifoInitShards)}}
+			enc := encodeWith(r, b.Encode)
+			Expect(encodeWith(r, b.Layout.Logs[0].Layout.Encode)).To(Equal(typeOnlyFIFO),
+				"the log layout the instance carries")
+			got := decodeWhole(enc, meta.DecodeBucketInfo)
+			Expect(got).To(Equal(b))
+			Expect(encodeWith(r, got.Encode)).To(Equal(enc))
+		},
+		Entry("on Squid", denc.Squid),
+		Entry("on Tentacle", denc.Tentacle),
+	)
+	DescribeTable("refuses a FIFO payload that is there and does not decode",
+		func(body []byte) {
+			e := denc.NewEncoder()
+			beginEnd(e, 1, 1, func() {
+				e.U8(2)
+				e.Raw(body)
+			})
+			Expect(decodeErr(e.Bytes(), meta.DecodeLogLayout)).To(MatchError(denc.ErrShortBuffer))
+		},
+		Entry("a payload cut inside its header", []byte{1}),
+		Entry("a payload whose struct_len runs past the layout's struct end", []byte{1, 1, 9, 0, 0, 0, 7}),
+	)
+	DescribeTable("reads and writes Tentacle's Deleted log layout as its type alone",
+		func(r denc.Release) {
+			b := []byte{1, 1, 1, 0, 0, 0, 1}
+			got := decodeWhole(b, meta.DecodeLogLayout)
+			Expect(got.Type).To(Equal(meta.LogDeleted))
+			Expect(encodeWith(r, got.Encode)).To(Equal(b))
+		},
+		Entry("on Squid", denc.Squid),
+		Entry("on Tentacle", denc.Tentacle),
+	)
 	It("marshals as encode_json_impl does on Tentacle", func() {
 		l := layout()
 		Expect(mustMarshal(l)).To(MatchJSON(`{
