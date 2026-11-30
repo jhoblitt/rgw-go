@@ -228,14 +228,27 @@
 ^s3tests\.functional\.test_s3::test_bucket_policy_put_obj_bucket_owner_full_control_copy_and_multipart$
 ^s3tests\.functional\.test_s3::test_bucket_policy_deny_put_obj_request_tag_copy_and_multipart$
 
-# A CopyObject replacing its metadata with an x-amz-tagging header that does not parse, here eleven tags, is refused 400 InvalidArgument before it is authorized, as PutObject is; radosgw's copy parses no tag header and stores it as sent (differences: "CopyObject and CreateMultipartUpload evaluate s3:PutObject with the keys of the ACL and the tags they set")
+# A CopyObject replacing its tags with an x-amz-tagging header that does not parse, here eleven tags, is refused 400 InvalidArgument before it is authorized, as PutObject is; radosgw's copy parses no tag header and stores it as sent (differences: "CopyObject and CreateMultipartUpload evaluate s3:PutObject with the keys of the ACL and the tags they set")
 ^s3tests\.functional\.test_s3::test_copy_object_replace_tagging_too_many_tags$
 
 # A bucket policy Deny of s3:PutObject unless s3:x-amz-acl is bucket-owner-full-control refuses a CopyObject and a CreateMultipartUpload that name another canned ACL or none, as a PutObject; radosgw adds the key to PutObject's check alone and serves them (differences: "CopyObject and CreateMultipartUpload evaluate s3:PutObject with the keys of the ACL and the tags they set")
 ^s3tests\.functional\.test_s3::test_bucket_policy_deny_put_obj_not_bucket_owner_full_control_copy_and_multipart$
 
-# A CopyObject replacing its metadata with an x-amz-tagging value holding a tab is refused 400 InvalidArgument before it is authorized; radosgw stores it quoted-printable, as text that decodes to no tags (differences: "CopyObject and CreateMultipartUpload evaluate s3:PutObject with the keys of the ACL and the tags they set")
+# A CopyObject replacing its tags with an x-amz-tagging value holding a tab is refused 400 InvalidArgument before it is authorized; radosgw stores it quoted-printable, as text that decodes to no tags (differences: "CopyObject and CreateMultipartUpload evaluate s3:PutObject with the keys of the ACL and the tags they set")
 ^s3tests\.functional\.test_s3::test_copy_object_replace_tagging_control_character$
+
+# A CopyObject's tags follow x-amz-tagging-directive whatever its metadata directive: REPLACE stores the request's x-amz-tagging, none without one, and COPY, the default, keeps the source's under a metadata REPLACE too; radosgw reads no tagging directive, so its copy keeps the source's tags under metadata COPY and takes the request's attrs, without tags here, under metadata REPLACE (differences: "CopyObject honours x-amz-tagging-directive")
+^s3tests\.functional\.test_s3::test_object_copy_replacing_tagging$
+^s3tests\.functional\.test_s3::test_object_copy_replacing_tagging_with_none$
+^s3tests\.functional\.test_s3::test_object_copy_replacing_metadata_and_copying_tagging$
+
+# A CopyObject naming an x-amz-tagging-directive other than COPY or REPLACE is refused 400 InvalidArgument before it is authorized, and one replacing its tags with an x-amz-tagging that does not parse, here eleven tags, is refused 400 under either metadata directive, where one keeping its source's tags ignores the header; radosgw reads no tagging directive, so it copies under the COPY metadata directive whatever the header holds (differences: "CopyObject honours x-amz-tagging-directive")
+^s3tests\.functional\.test_s3::test_object_copy_tagging_invalid_directive$
+^s3tests\.functional\.test_s3::test_object_copy_tagging_directive_bad_header$
+
+# A bucket policy conditioning s3:PutObject on s3:RequestObjectTag judges a CopyObject by the tags its tagging directive has it store, whatever its metadata directive: a Deny refuses, and an Allow serves, a copy replacing its tags with the tag it names, and a copy keeping its source's tags is judged without its tag header; radosgw adds no request tag to a copy's check (differences: "CopyObject honours x-amz-tagging-directive")
+^s3tests\.functional\.test_s3::test_object_copy_tagging_directive_deny_request_tag$
+^s3tests\.functional\.test_s3::test_object_copy_tagging_directive_allow_request_tag$
 
 # A Deny written for the absence of x-amz-acl (Null s3:x-amz-acl true) refuses a PutObject that sends no x-amz-acl and a PutObjectAcl that sets its ACL by its body; radosgw adds the key empty to those checks and serves both (differences: "CopyObject and CreateMultipartUpload evaluate s3:PutObject with the keys of the ACL and the tags they set")
 ^s3tests\.functional\.test_s3::test_bucket_policy_deny_put_obj_null_acl$
@@ -253,7 +266,7 @@
 # rgw-go judges a CompleteMultipartUpload's s3:PutObject check without s3:x-amz-acl, neither its upload's nor one it sends, so a bucket policy Deny of s3:PutObject unless s3:x-amz-acl is bucket-owner-full-control refuses every completion and leaves the upload in progress, while a Deny of public-read refuses none; radosgw holds the negated operator false on the absent key and completes every upload (differences: "CopyObject and CreateMultipartUpload evaluate s3:PutObject with the keys of the ACL and the tags they set")
 ^s3tests\.functional\.test_s3::test_bucket_policy_deny_complete_multipart_not_bucket_owner_full_control$
 
-# A tag set that names a key twice is refused: PutObject, a CopyObject replacing its metadata and CreateMultipartUpload answer 400 before they are authorized, and PutObjectTagging and PutBucketTagging 400 InvalidTag, so a Deny on a numeric tag cannot be evaded by repeating its key; radosgw takes the set and its typed operators read one value of the key (differences: "A tag set that names a key twice is refused")
+# A tag set that names a key twice is refused: PutObject, a CopyObject replacing its tags and CreateMultipartUpload answer 400 before they are authorized, and PutObjectTagging and PutBucketTagging 400 InvalidTag, so a Deny on a numeric tag cannot be evaded by repeating its key; radosgw takes the set and its typed operators read one value of the key (differences: "A tag set that names a key twice is refused")
 ^s3tests\.functional\.test_s3::test_bucket_policy_deny_put_obj_request_tag_repeated_key$
 ^s3tests\.functional\.test_s3::test_put_obj_tagging_repeated_key$
 ^s3tests\.functional\.test_s3::test_put_obj_tagging_body_repeated_key$

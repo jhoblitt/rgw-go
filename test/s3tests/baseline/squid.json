@@ -25,7 +25,8 @@
     {"source":"f5517ae22550981d616b29ef6f8618f622206a22","admitted":"additive"},
     {"source":"5494e1f396b2dee2ccef9db88239c520bea1d9f0","admitted":"additive"},
     {"source":"4293d9d289fc5e5122c11f0ed08503e4f7e51253","admitted":"additive"},
-    {"source":"9e8536710f6698eef7202f537b3823cc5f46fa07","admitted":"additive"}
+    {"source":"9e8536710f6698eef7202f537b3823cc5f46fa07","admitted":"additive"},
+    {"source":"7b27a2968cd94ca025e6886055b468b9961143f3","admitted":"additive"}
   ],
   "tests": {
     "s3tests.functional.test_headers::test_bucket_create_bad_authorization_empty": [
