@@ -181,7 +181,12 @@ func (p *bypassPurge) stop(err error) error {
 // whole (docs/differences.md, "The admin bucket removal with bypass-gc
 // leaves a versioned key's OLH head to the ordinary purge").
 func (p *bypassPurge) object(ctx context.Context, key meta.ObjKey) error {
-	st, err := p.s.readOLHHead(ctx, p.rec, key)
+	// readOLHHead through purgeRef, so that an entry another gateway left at
+	// an instance that names no version is read and freed here: no request
+	// can reach that head (headRef), and this pass is the only one that
+	// frees it. Without the exemption the read refuses and the purge stops at
+	// that entry, having already purged the ones before it in the page.
+	st, err := p.s.statHeadVia(ctx, p.s.purgeRef, p.rec, key, false)
 	if err != nil {
 		return err
 	}
@@ -279,7 +284,9 @@ func (p *bypassPurge) tail(ctx context.Context, o rgw.GCObj, tag string) error {
 // the delete without waiting for the removal; a timed-out one leaves the
 // pending entry for a listing's check, as an object delete does.
 func (p *bypassPurge) head(ctx context.Context, key meta.ObjKey, st *op.ObjectState) error {
-	ref, err := p.s.headRef(ctx, p.rec, key)
+	// purgeRef, as the read was: the removal reaches the head an entry at an
+	// instance naming no version spells, which nothing else can.
+	ref, err := p.s.purgeRef(ctx, p.rec, key)
 	if err != nil {
 		return err
 	}

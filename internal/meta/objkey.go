@@ -81,6 +81,38 @@ func (k ObjKey) OID() string {
 	return oid + "_" + k.Name
 }
 
+// AliasedInstance reports whether instance names no version of any key,
+// because a head named with it answers for more than one key: OID joins the
+// instance and the name with "_" and escapes neither, so key "a" at instance
+// "x_y" and key "y_a" at instance "x" both name "_:x_y_a", which
+// ParseIndexKeyName reads back as the second pair. An instance that is one
+// "_" aliases the other way: "_:__a" reads back as the plain key "_a", which
+// has no instance at all. NullInstance never reaches a head's name
+// (encodesInstance), so it names a version whatever it holds, and an
+// instance without a "_" names one key alone.
+//
+// No gateway generates such an instance. radosgw's generator draws from
+// gen_rand_alphanumeric_no_underscore, "no underscore for instance name due
+// to the way we encode the raw keys"
+// (RGWRados::gen_rand_obj_instance_name,
+// https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8868-L8877 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9614-L9623 at v20.2.4),
+// and no release ever drew one that could hold a "_": the generator came
+// with versioning drawing gen_rand_base64, took gen_rand_alphanumeric,
+// whose table ends "-_", in 376b5854691 on 2015-01-22, and lost it again in
+// caefe693562 ("rgw: version id should not contain underscore") on
+// 2015-01-23, so the "_"-capable draw lived one day on the development
+// branch and the first release to carry versioning at all, v0.93, already
+// had the fix. NewInstance draws the same alphabet (noUnderscoreAlnum).
+// Neither gateway holds a request's versionId to that rule, so one can only
+// arrive as a request names it, or as a write naming it on a bucket whose
+// versioning is not enabled left it in a shared zone's index
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4278-L4285 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4491-L4498 at v20.2.4).
+func AliasedInstance(instance string) bool {
+	return instance != NullInstance && strings.Contains(instance, "_")
+}
+
 // Locator is rgw_obj_key::get_loc: the name when it starts with "_" outside
 // a namespace, kept for objects older releases wrote with a locator, and ""
 // otherwise.

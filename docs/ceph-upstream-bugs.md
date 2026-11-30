@@ -37475,8 +37475,8 @@ Every new entry adds its row to this table, in document order.
 ## radosgw holds a request's versionId to no rule, though its head names rely on version ids without an underscore
 
 - **Kind:** defect, possibly security-relevant. Unreproduced on radosgw:
-  derived from the source, and seen on rgw-go, which mirrors it, over its
-  RADOS emulator.
+  derived from the source, and seen on rgw-go over its RADOS emulator while
+  it mirrored it.
 - **Evidence:** paths are under `src/rgw/`; each pair of links is
   v19.2.7's, then v20.2.4's.
   - `rgw_obj_key::get_oid` names a version's head `_:<instance>_<name>`:
@@ -37500,11 +37500,21 @@ Every new entry adds its row to this table, in document order.
     to it. The upload id's form of the same sink is
     "[radosgw lets an upload id address another key's multipart upload](#radosgw-lets-an-upload-id-address-another-keys-multipart-upload)".
 - **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** reproduces it. `meta.ObjKey.OID` builds the same name
-  (`internal/meta/objkey.go`), the instances it makes hold no `_`
-  (`noUnderscoreAlnum`, `internal/meta/olh.go`), and a request's
-  `versionId` is checked for a NUL alone (`refuseNUL`,
-  `internal/s3/request.go`). A numbered plan task will change it.
+- **rgw-go:** does not reproduce it. `meta.ObjKey.OID` builds the same name
+  (`internal/meta/objkey.go`) and the instances it makes hold no `_`
+  (`noUnderscoreAlnum`, `internal/meta/olh.go`), and a request's `versionId`
+  reaches the driver as sent, checked for a NUL alone (`refuseNUL`,
+  `internal/s3/request.go`), but there an instance other than `null` that
+  holds a `_` names no version (`meta.AliasedInstance`): every read of one
+  answers a version that does not exist, without reading the head its name
+  spells or any index entry of it (`noVersion`, `internal/driver/stat.go`);
+  a delete of one is ErrNoSuchKey before the index is read
+  (`DeleteObject`, `internal/driver/delete.go`), which the op answers 204;
+  and the head's name is refused whoever asks (`headRef`,
+  `internal/driver/readpool.go`), as an upload id holding a `.` is
+  (`metaRef`, `internal/driver/mp_layout.go`). An entry another gateway left
+  at such an instance is listed and served by nothing (docs/differences.md,
+  "A version id holding an underscore names no version").
 - **Upstream:** pending.
 - **Found:** the adversarial sweep of the RADOS formats, 2026-11-21,
   reading how a request's key becomes a head name; seen on rgw-go over

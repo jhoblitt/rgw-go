@@ -144,6 +144,42 @@ func (s *Store) openRef(ctx context.Context, p resolvedPool, obj meta.Obj, scope
 
 // headRef is rawRef for the head object of key in rec's bucket, which the
 // bucket's placement rule places.
+//
+// An instance that names no version of the key is ErrNoSuchKey, whoever
+// asks: the name it spells answers for another key and instance too
+// (meta.AliasedInstance), so a read of it would leave the key the request is
+// authorized on, and a write would write another version's head. The reads
+// and the delete answer such an instance before they reach a name
+// (noVersion, DeleteObject); this is the refusal its other callers meet —
+// headwrite.go, link_removal.go, olh_head.go, delete.go, attrs.go,
+// mp_abort.go, mp_complete.go and stat.go — as the upload id's is repeated
+// in metaRef. The admin bypass-gc purge is the one caller past it, through
+// purgeRef.
 func (s *Store) headRef(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (objRef, error) {
+	if meta.AliasedInstance(key.Instance) {
+		return objRef{}, fmt.Errorf("%w: %s names no version: its id holds an underscore", op.ErrNoSuchKey, versionName(rec, key))
+	}
+	return s.purgeRef(ctx, rec, key)
+}
+
+// purgeRef is headRef without its refusal of an instance that names no
+// version: the reference headRef builds once the instance has passed, and
+// the one the admin bypass-gc purge builds without the refusal
+// (bypassPurge), which is its only caller that skips it. The purge needs it:
+// its first act on each listed entry is a head read, so without the
+// exemption `radosgw-admin bucket rm --purge-objects --bypass-gc` stops at
+// such an entry with ErrNoSuchKey, having purged the entries before it in
+// the page, instead of freeing the head and the tails an entry another
+// gateway left at that instance. No path removes a bucket whose entry stays
+// listed, before or after this change, so the data pass is what the
+// exemption buys (docs/differences.md, "A version id holding an underscore
+// names no version").
+//
+// The head it names answers for another key and instance too, and both are
+// in the bucket being purged while bucket markers hold no "_" and no ":":
+// prependMarker joins the marker and the oid with an unescaped "_"
+// (internal/meta/rawobj.go), which nothing checks, so a marker holding
+// either byte aliases across buckets for any key, aliased instance or not.
+func (s *Store) purgeRef(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (objRef, error) {
 	return s.rawRef(ctx, rec.Info.PlacementRule, meta.Obj{Bucket: rec.Info.Bucket, Key: key})
 }

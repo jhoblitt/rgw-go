@@ -47,6 +47,14 @@ import (
 // delete makes, its own replay's, a relist's and its check's, shares one
 // backoff deadline (removalDeadline).
 func (s *Store) DeleteObject(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, p op.DeleteParams) (*op.DeleteObjectResult, error) {
+	// An instance that names no version (meta.AliasedInstance) is answered
+	// before the versioned branch reads the version's index entry and before
+	// the unversioned branch reads a head, so nothing of the key is read or
+	// written for it: ErrNoSuchKey, which the op answers 204, as it answers
+	// a version that does not exist.
+	if meta.AliasedInstance(key.Instance) {
+		return nil, fmt.Errorf("%w: %s names no version: its id holds an underscore", op.ErrNoSuchKey, versionName(rec, key))
+	}
 	if p.Expect != nil && !rec.Info.Versioned() {
 		return nil, fmt.Errorf("%w: a delete's expected state", op.ErrNotImplemented)
 	}
