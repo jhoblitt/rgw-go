@@ -2054,6 +2054,84 @@ each side can be identical, so only a comparison against the C++ struct finds it
 - **Depends on:** F37, whose fix is the pattern this follows. **PR:** one per package, since the
   packages are unrelated (PP-13). **Brief:** about 30 lines, with the audit table's columns.
 
+### Task F39: admin, a tag key's rendering is checked against radosgw's on a cluster
+
+F27's task review found that F27's brief asked for a go-ceph admin case or an integration spec on
+both releases and neither exists, and that neither is reachable from a `Cluster: no` task, since
+`hack/admin/run.sh` needs a cluster. Numbered here before F27's PR merges (PP-12).
+
+- **Layer:** admin. **Cluster:** yes.
+- **Files:** `hack/admin/` and the integration suite it drives; no production file.
+- **Security boundary:** yes — the value is a tag key an untrusted client chose, and the check is
+  whether rgw-go's rendered document and radosgw's agree on it. Adversarial review applies.
+- **Why:**
+  - F27 made a tag's key safe to render in all three formats, pinned by unit specs over a fake
+    store. What no spec covers is the whole path on a cluster: a client sets the tag through S3,
+    the admin API renders the bucket's stats, and the two gateways' documents are compared.
+  - The unit specs take the key as rgw-go stores it. A cluster run is the only thing that shows
+    radosgw and rgw-go agree on what is stored for a key that needs escaping, and that radosgw's
+    own admin API renders the same bytes rgw-go does — the parity the project's contract rests on.
+- **Decision:** one integration case per release, driven from `hack/admin/`, that sets a tag whose
+  key needs escaping in every format, reads the bucket's stats from both gateways in JSON, XML and
+  HTML, and compares. Reason: the escaping is rgw-go's choice where radosgw writes the bytes raw,
+  so the comparison records the difference rather than asserting equality — the case pins which
+  bytes each writes, and fails when either changes. Rejected: asserting the documents equal, which
+  would fail by design.
+- **Behaviour:**
+  1. A tag key containing `<`, `&`, a quote, a byte below 0x20 and invalid UTF-8 is set through S3
+     on both gateways, and each gateway's admin bucket stats are read in all three formats.
+  2. Each document is recorded: rgw-go's escaped form and radosgw's raw form, per format, per
+     release. A document that does not parse is a failure for the gateway that wrote it.
+  3. The case fails when rgw-go's bytes change, and reports — without failing — when radosgw's do.
+- **Seams:** the integration suite's existing fixture for a bucket with tags.
+- **Specs:** the case itself, per release, in the cluster suite; no unit spec, which F27 covers.
+- **s3-tests (PP-19):** the tagging test F27 carries already sets such a key; this task adds no
+  s3-tests change and moves no pin.
+- **Exclusions and registry:** the registry entry for radosgw writing these bytes unescaped is
+  F27's, not this task's; this task cites it.
+- **Depends on:** F27 merged. **PR:** one. **Brief:** about 20 lines.
+
+### Task F40: op, the admin bucket listing renders as it reads
+
+F27 and F29's task review found, outside both briefs, that `internal/op/adminbucket.go:295-409`
+has the same unbounded collect-then-render shape F29 removed from the usage route. Pre-existing,
+and numbered here (PP-12).
+
+- **Layer:** op and admin. **Cluster:** no.
+- **Files:** `internal/op/adminbucket.go:295-409` and its specs; `docs/differences.md` if the
+  framing changes as F29's did.
+- **Security boundary:** none beyond the standard review: the route is an admin route, and what it
+  holds is bounded by the number of buckets it lists, not by a value a request carries. The
+  standard review applies, as it did to F29.
+- **Why:**
+  - The route accumulates every bucket of a listing and renders once at the end, so the gateway
+    holds the whole document and every record it was built from. F29 made the usage route render
+    inside its paging loop, keeping one page, and added the `Formatter.Flush` that makes that
+    possible; the mechanism is in place and this route does not use it.
+  - F29's own entry records that radosgw buffers the whole document and sends it with a
+    Content-Length, so a route that renders as it reads frames a long listing chunked. Whatever
+    this task finds, it inherits that reasoning rather than re-deriving it.
+- **Decision:** the route renders each page inside the paging loop, as the usage route now does,
+  and holds only what it must across pages. Reason: one shape for both admin listings, and the
+  cost of the old one grows with the cluster. Rejected: a cap on the number of buckets held, which
+  changes what the route answers.
+- **Behaviour:**
+  1. A listing of many buckets holds one page, whatever the page count, and the handover happens
+     inside the loop.
+  2. The document is byte-identical to today's for a listing that fits one page.
+  3. A failure part-way leaves the document as F29's route leaves one, and the error is reported
+     the same way.
+- **Seams:** `Formatter.Flush` and the page sink F29 introduced; this task consumes them, and
+  changes neither.
+- **Specs:** one page held over a listing of many, bitten by moving the handover out of the loop;
+  the single-page document unchanged; the error part-way through. Bound the fake store so the
+  loop ends whatever the code does with a page — F29's runaway came from a fake that always
+  answered truncated.
+- **s3-tests (PP-19):** none: no S3 request reaches an admin bucket listing.
+- **Exclusions and registry:** a `docs/differences.md` line only if this route's framing changes,
+  beside F29's.
+- **Depends on:** F29 merged. **PR:** one. **Brief:** about 15 lines.
+
 ## Order
 
 | Wave | Tasks | Waits for |
@@ -2064,17 +2142,21 @@ each side can be identical, so only a comparison against the C++ struct finds it
 | 4 | F9 | F8 |
 | cluster, one at a time | F11 | F1, F3, F4, F10; after F5 to F7 |
 | then | the deferred benchmark run (spec §9), then phase 2's S1 to S3 | every task of the waves above merged |
-| sweep, in parallel | F21, F22, F23, F24, F25, F26, F27, F28, F29, F30, F31, F32, F33, F34, F35, F36, F37, F38 | no wave above and no phase 2 task (F23 after F22; F25 after F22; the header route of F22, and F23, after FD-10's ruling; F31 after F30; F38 after F37) |
+| sweep, in parallel | F21, F22, F23, F24, F25, F26, F27, F28, F29, F30, F31, F32, F33, F34, F35, F36, F37, F38, F39, F40 | no wave above and no phase 2 task (F23 after F22; F25 after F22; the header route of F22, and F23, after FD-10's ruling; F31 after F30; F38 after F37; F39 after F27; F40 after F29) |
 
 F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
 controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so
 none takes P3's Fable review. F21 to F35 were numbered on 2026-11-28, after phase 2 began: F21 to
 F29 from the sweeps of 2026-11-21, F30 to F32 from the frontend sweep of 2026-11-28, and F33 to
 F35 from the fuzz runs of 2026-11-28; F36 to F38 were numbered on 2026-11-29 from the
-rados-formats fuzz run, F38 being the audit that run named rather than a defect it found. They are maintenance of phase 1 code like the rest of the
+rados-formats fuzz run, F38 being the audit that run named rather than a defect it found. F39 and F40 were numbered on
+2026-11-29 from F27 and F29's own task and adversarial reviews: F39 is the cluster case F27's brief
+asked for and a Cluster: no task cannot carry, F40 the collect-then-render shape F29 removed from
+the usage route and left in the bucket listing. They are maintenance of phase 1 code like the rest of the
 unit, but nothing waits for them except the phase 2 gate, which requires zero open findings. F21
-to F27, F30, F31 and F33 get adversarial review; F36 to F38 do not, since no request writes the
-records they decode.
+to F27, F30, F31 and F33 get adversarial review, and so does F39, whose value a client chooses;
+F36 to F38 and F40 do not, since no request writes the records they decode or chooses what the
+listing holds.
 
 ## Defects
 
