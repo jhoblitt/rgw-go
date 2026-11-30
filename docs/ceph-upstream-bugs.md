@@ -37617,15 +37617,36 @@ Every new entry adds its row to this table, in document order.
     `get_bucket_index_objects`,
     [svc_bi_rados.cc:130-148](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_bi_rados.cc#L130-L148),
     [svc_bi_rados.cc:138-156](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_bi_rados.cc#L138-L156)).
-  - No bound on the count was found on this path at either tag. Whether
-    one applies elsewhere was not established.
+  - No bound on the count applies on this path at either tag, while
+    radosgw bounds a bucket's shard count at 65521, `rgw_shards_max()`
+    (`RGWSI_BucketIndex_RADOS::shards_max`,
+    [svc_bi_rados.h:94-96](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_bi_rados.h#L94-L96),
+    [svc_bi_rados.h:95-97](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_bi_rados.h#L95-L97)),
+    wherever it chooses one: `RGWRados::init_complete` clamps
+    `rgw_override_bucket_index_max_shards` and the zone's
+    `bucket_index_max_shards` to it at startup
+    ([rgw_rados.cc:1266-1273](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L1266-L1273),
+    [rgw_rados.cc:1323-1330](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L1323-L1330)),
+    `RGWRados::add_bucket_to_reshard` clamps a reshard target to it
+    ([rgw_rados.cc:10781-10787](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L10781-L10787),
+    [rgw_rados.cc:11514-11521](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L11514-L11521)),
+    and `radosgw-admin bucket reshard` refuses a `--num-shards` above it
+    with -EINVAL
+    ([rgw_admin.cc:3027-3030](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_admin.cc#L3027-L3030),
+    [radosgw-admin.cc:3224-3227](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/radosgw-admin/radosgw-admin.cc#L3224-L3227)).
+    Those are every caller of `RGWRados::get_max_bucket_shards` at each
+    tag; the metadata put is not among them.
 - **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** the same shape, by reading. `BucketInfo.UnmarshalJSON` reads
-  any 32-bit `num_shards` (`internal/meta/bucket_json.go`), `newInstance`
-  checks a new instance's marker, placement and id and not its shard count
-  (`internal/driver/metadata_instance.go`), and `shardOIDs` makes a name
-  for every shard (`internal/driver/index.go`). A numbered plan task will
-  change it.
+- **rgw-go:** fixed. `newInstance` refuses a new instance whose
+  `num_shards` is above `meta.ShardsMax`, 65521 — radosgw's own ceiling —
+  with 400 InvalidArgument, before the claim, the instance or an index
+  shard is written (`internal/driver/metadata_instance.go`;
+  `docs/differences.md`, "A new bucket instance's shard count is bounded").
+  `BucketInfo.UnmarshalJSON` still reads any 32-bit `num_shards`
+  (`internal/meta/bucket_json.go`) and `shardOIDs` still makes a name for
+  every shard (`internal/driver/index.go`), so an instance a radosgw stored
+  with a larger count is read and walked as it stands; only a new instance
+  is bounded.
 - **Upstream:** pending.
 - **Found:** the adversarial sweep of multipart and the admin API,
   2026-11-21; derived by reading both gateways, not run.

@@ -1398,7 +1398,11 @@ review and verified against the tree.
     `user.rgw.rgw-go-removing`, which a document cannot write; a document
     changing the marker, the shard count, the hash type or the index type,
     or turning object lock off, answers 400 InvalidArgument, where radosgw
-    writes it, re-sharding the index under its entries. A put stores the
+    writes it, re-sharding the index under its entries. A new instance whose
+    shard count is above 65521 answers 400 InvalidArgument too, where
+    radosgw stores it and then names that many index shards ("A new bucket
+    instance's shard count is bounded" under "Zone and placement
+    differences"). A put stores the
     object lock configuration the document carries as `obj_lock`, which
     is read while the document's flags enable object lock ("The bucket
     instance document carries `obj_lock` on Tentacle too"), as a v19.2.7
@@ -3940,6 +3944,51 @@ does the following.
   and a new bucket's index shard count (`rgw_bucket_layout.h:55` at v19.2.6
   and v20.2.4). At v19.2.6 it narrows an AIO limit above 2^32-1 the same
   way (`cls/rgw/cls_rgw_client.h:277`).
+- **A new bucket instance's shard count is bounded.** rgw-go refuses a
+  `bucket.instance` metadata put that would create an instance whose
+  `num_shards` is above 65521 with 400 InvalidArgument, before it writes the
+  instance, its claim or an index shard; radosgw takes any 32-bit count the
+  document gives, stores the instance and then names one index shard per
+  shard. 65521 is radosgw's own ceiling for a bucket's shard count,
+  `rgw_shards_max()`, and the two gateways do not differ on the value: they
+  differ on where it is applied. radosgw applies it wherever a count is
+  chosen — to `rgw_override_bucket_index_max_shards` and the zone's
+  `bucket_index_max_shards` at startup
+  ([rgw_rados.cc:1266-1273](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L1266-L1273),
+  [rgw_rados.cc:1323-1330](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L1323-L1330)),
+  to a dynamic reshard's target
+  ([rgw_rados.cc:10781-10787](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L10781-L10787),
+  [rgw_rados.cc:11514-11521](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L11514-L11521))
+  and to `radosgw-admin bucket reshard --num-shards`, which it refuses above
+  it with "num_shards too high"
+  ([rgw_admin.cc:3027-3030](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_admin.cc#L3027-L3030),
+  [radosgw-admin.cc:3224-3227](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/radosgw-admin/radosgw-admin.cc#L3224-L3227))
+  — and nowhere on the put path, whose checks leave a document's count as it
+  stands
+  ([rgw_bucket.cc:2803-2864](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L2803-L2864),
+  [rgw_bucket.cc:2921-2997](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L2921-L2997);
+  `docs/ceph-upstream-bugs.md`, "[radosgw's bucket instance metadata put names
+  every index shard a document's num_shards counts](ceph-upstream-bugs.md#radosgws-bucket-instance-metadata-put-names-every-index-shard-a-documents-num_shards-counts)").
+  A count at or below 65521, 0 among them, is taken as radosgw takes it: no
+  key hashes to a shard past that many, `rgw_shards_mod`'s larger prime, so a
+  larger count is never a working index. This ceiling is not what bounds a
+  bucket created through S3: there both gateways take the default count from
+  `rgw_override_bucket_index_max_shards`, or the zone's
+  `bucket_index_max_shards`, unclamped, and rgw-go keeps that as it stands
+  (`docs/ceph-upstream-bugs.md`, "[radosgw clamps a copy of
+  rgw_override_bucket_index_max_shards that bucket creation never reads](ceph-upstream-bugs.md#radosgw-clamps-a-copy-of-rgw_override_bucket_index_max_shards-that-bucket-creation-never-reads)"),
+  while a Tentacle CreateBucket that carries `<BucketIndex><NumShards>` is
+  bounded at `rgw_max_dynamic_shards`, 1999 by default, by radosgw
+  ([rgw_rest_s3.cc:2663-2682](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2663-L2682))
+  and by rgw-go, which mirrors it (`internal/s3/bucket.go:296-306`).
+  The bound reaches a new instance alone. An instance a radosgw stored with
+  a larger count is read, listed and served as it stands, a put over it that
+  leaves its count alone is taken, and every walk of its index — that put's
+  own initialization, a listing, a stats read — names each of the shards its
+  count gives, as radosgw's does;
+  rgw-go refuses only a put that would change a stored instance's count,
+  which radosgw takes (under "Coexistence obligations", the bucket instance
+  put's refusals).
 - **A cache expiry interval too large for radosgw's clock.** rgw-go caps
   `rgw_cache_expiry_interval` at 9223372036 s, about 292 years, the longest
   interval its clock holds, so with a larger value an entry of its metadata
