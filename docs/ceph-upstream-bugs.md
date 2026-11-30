@@ -544,7 +544,7 @@ fixes it, or when rgw-go's handling changes. go-ceph's defects live in
 | [radosgw's base64 decoder takes the URL-safe alphabet and ignores what follows the padding](#radosgws-base64-decoder-takes-the-url-safe-alphabet-and-ignores-what-follows-the-padding) | none | none | ✓ |
 | [radosgw-admin mfa check names the serial number when --totp-pin is missing](#radosgw-admin-mfa-check-names-the-serial-number-when---totp-pin-is-missing) | pending | pending | ✓ |
 | [radosgw skips a bucket's default encryption for a write that sends an empty encryption header](#radosgw-skips-a-buckets-default-encryption-for-a-write-that-sends-an-empty-encryption-header) | [#79506](https://tracker.ceph.com/issues/79506), [#80258](https://tracker.ceph.com/issues/80258), [#80260](https://tracker.ceph.com/issues/80260) | [ceph/ceph#71073](https://github.com/ceph/ceph/pull/71073), [ceph/ceph#71534](https://github.com/ceph/ceph/pull/71534), [ceph/ceph#71535](https://github.com/ceph/ceph/pull/71535) | ✓ |
-| [radosgw's CopyObject ignores x-amz-tagging-directive](#radosgws-copyobject-ignores-x-amz-tagging-directive) | pending | pending | ✓ |
+| [radosgw's CopyObject ignores x-amz-tagging-directive](#radosgws-copyobject-ignores-x-amz-tagging-directive) | [#72646](https://tracker.ceph.com/issues/72646) | [ceph/ceph#70051](https://github.com/ceph/ceph/pull/70051), [ceph/ceph#70681](https://github.com/ceph/ceph/pull/70681) | ✓ |
 | [radosgw's CopyObject and CreateMultipartUpload evaluate s3:PutObject without the request's ACL and tag condition keys](#radosgws-copyobject-and-createmultipartupload-evaluate-s3putobject-without-the-requests-acl-and-tag-condition-keys) | [#72646](https://tracker.ceph.com/issues/72646) | [ceph/ceph#70051](https://github.com/ceph/ceph/pull/70051), [ceph/ceph#70681](https://github.com/ceph/ceph/pull/70681) | ✓ |
 | [radosgw adds an empty s3:x-amz-acl key to a PutObject that sends no x-amz-acl](#radosgw-adds-an-empty-s3x-amz-acl-key-to-a-putobject-that-sends-no-x-amz-acl) | pending | pending | ✓ |
 | [radosgw's CopyObject stores an x-amz-tagging header it does not validate](#radosgws-copyobject-stores-an-x-amz-tagging-header-it-does-not-validate) | [#72646](https://tracker.ceph.com/issues/72646) | [ceph/ceph#70051](https://github.com/ceph/ceph/pull/70051), [ceph/ceph#70681](https://github.com/ceph/ceph/pull/70681) | ✓ |
@@ -35433,13 +35433,14 @@ Every new entry adds its row to this table, in document order.
   names a key twice before it is authorized, 400 InvalidArgument
   (`requestTags`, `internal/s3/putobject.go`; `docs/differences.md`, "A tag
   set that names a key twice is refused"), so its checks hold no
-  `s3:RequestObjectTag` key with several values. A key with several values
-  still reaches a check from a stored tag set, an object's that radosgw
-  stored, under `s3:ExistingObjectTag/<key>` and `s3:ResourceTag/<key>`, or
-  a bucket's, under `s3:ResourceTag/<key>`, and from the header of a
-  CopyObject that keeps its source's metadata, which stores no tags from it
-  and is served as before, on its s3:PutObjectTagging check, which radosgw
-  does not make. There a Deny's negated string or ARN operator holds where
+  `s3:RequestObjectTag` key with several values; a CopyObject that keeps its
+  source's tags, under `x-amz-tagging-directive: COPY` or with no tagging
+  directive, parses its header for neither check and stores no tags from it
+  (`docs/differences.md`, "CopyObject honours x-amz-tagging-directive"). A
+  key with several values still reaches a check from a stored tag set, an
+  object's that radosgw stored, under `s3:ExistingObjectTag/<key>` and
+  `s3:ResourceTag/<key>`, or a bucket's, under `s3:ResourceTag/<key>`.
+  There a Deny's negated string or ARN operator holds where
   one value alone makes it hold, on both releases
   (`policy.Condition.EvalFor`, `internal/policy/condition.go`;
   `docs/differences.md`, "A Deny's typed condition on a repeated key holds
@@ -35846,11 +35847,33 @@ Every new entry adds its row to this table, in document order.
     and test_object_copy_tagging_ignored_without_directive, are recorded
     passed.
 - **Releases:** v19.2.7 and v20.2.4; the baseline also holds v19.2.6.
-- **rgw-go:** reproduces it. rgw-go reads no `x-amz-tagging-directive`
-  either (`internal/s3/copyobject.go`), until plan task WP-31 serves it.
-  The write's tag header is checked as s3:PutObjectTagging meanwhile (`docs/differences.md`, "A write's ACL and
-  tag headers need s3:PutObjectAcl and s3:PutObjectTagging").
-- **Upstream:** pending; prior art not searched.
+- **rgw-go:** does not reproduce it. rgw-go reads `x-amz-tagging-directive`,
+  COPY or REPLACE in any case and anything else 400 InvalidArgument, and a
+  copy's tags follow it whatever the metadata directive: the source's under
+  COPY, the `x-amz-tagging` header's set under REPLACE, stored in RGWObjTags'
+  encoding (`op.CopyTaggingDirective`, `internal/op/request.go`;
+  `copyObjectParams`, `internal/s3/copyobject.go`). The copy's request-tag
+  keys, its header's validation and its s3:PutObjectTagging check follow the
+  same directive (`docs/differences.md`, "CopyObject honours
+  x-amz-tagging-directive").
+- **Upstream:** [#72646](https://tracker.ceph.com/issues/72646), fixed on main by
+  [ceph/ceph#70051](https://github.com/ceph/ceph/pull/70051), at main
+  e82ccd0873677ffd0cac1d081ecdea512dbc05bd ("rgw: honor CopyObject
+  tagging-directive"), and backported in
+  [ceph/ceph#70681](https://github.com/ceph/ceph/pull/70681), which v21.1.2
+  carries; the issue is named by the pull request, not by its commits. It
+  reads the directive as
+  rgw-go does, with the same message for another value
+  ([rgw_rest_s3.cc:3977-4001](https://github.com/ceph/ceph/blob/e82ccd0873677ffd0cac1d081ecdea512dbc05bd/src/rgw/rgw_rest_s3.cc#L3977-L4001)),
+  and stores a replaced tag set in RGWObjTags' encoding
+  ([rgw_op.cc:6410-6412](https://github.com/ceph/ceph/blob/e82ccd0873677ffd0cac1d081ecdea512dbc05bd/src/rgw/rgw_op.cc#L6410-L6412)).
+  Its authorization goes further than rgw-go's: under COPY it adds the
+  source's tags as `s3:RequestObjectTag/<key>` keys to the s3:PutObject
+  check, and it requires s3:PutObjectTagging of a copy under REPLACE, an
+  empty or absent header included, and of one under COPY whose source has
+  tags
+  ([rgw_op.cc:6327-6371](https://github.com/ceph/ceph/blob/e82ccd0873677ffd0cac1d081ecdea512dbc05bd/src/rgw/rgw_op.cc#L6327-L6371)).
+  Neither v19.2.7 nor v20.2.4 has the fix.
 - **Found:** phase 2 task S12's review, 2026-11-14, while checking which
   headers a CopyObject takes its tags from; derived from the source and the
   pinned baselines.
@@ -35906,7 +35929,7 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** does not reproduce it. The s3:PutObject checks of CopyObject
   and CreateMultipartUpload carry, after the keys radosgw's operations add,
   the grant keys, `s3:x-amz-acl` and the request's tag keys, as PutObject's
-  does; a copy carries the tag keys only under the REPLACE metadata
+  does; a copy carries the tag keys only under the REPLACE tagging
   directive, the one under which it stores its header's tags (`writeKeys`,
   `internal/authz/env.go`; `docs/differences.md`, "CopyObject and
   CreateMultipartUpload evaluate s3:PutObject with the keys of the ACL and
@@ -36023,11 +36046,13 @@ Every new entry adds its row to this table, in document order.
     records.
 - **Releases:** v19.2.7 and v20.2.4; older releases not checked.
 - **rgw-go:** does not reproduce it: a CopyObject under the REPLACE
-  metadata directive refuses, with 400 InvalidArgument before it is
-  authorized, an `x-amz-tagging` header that does not parse or that
-  `formatXattr` would rewrite (`replaceTags`, `internal/s3/copyobject.go`;
-  `docs/differences.md`, "CopyObject and CreateMultipartUpload evaluate
-  s3:PutObject with the keys of the ACL and the tags they set").
+  tagging directive, the one under which it stores its tag header, refuses,
+  with 400 InvalidArgument before it is authorized, an `x-amz-tagging`
+  header that does not parse or that `formatXattr` would rewrite, and
+  stores the set it parsed in RGWObjTags' encoding (`replaceTags`,
+  `internal/s3/copyobject.go`; `docs/differences.md`, "CopyObject and
+  CreateMultipartUpload evaluate s3:PutObject with the keys of the ACL and
+  the tags they set" and "CopyObject honours x-amz-tagging-directive").
 - **Upstream:** [#72646](https://tracker.ceph.com/issues/72646), fixed for a copy whose
   `x-amz-tagging-directive` is REPLACE by
   [ceph/ceph#70051](https://github.com/ceph/ceph/pull/70051), at main e82ccd0873677ffd0cac1d081ecdea512dbc05bd, which then parses
@@ -36094,20 +36119,19 @@ Every new entry adds its row to this table, in document order.
 - **Releases:** v19.2.7 and v20.2.4; older releases not checked.
 - **rgw-go:** does not reproduce it in a Deny. Every write that takes a
   tag set from the request refuses one that names a key twice, PutObject,
-  UploadPart, UploadPartCopy, a CopyObject under the REPLACE metadata
+  UploadPart, UploadPartCopy, a CopyObject under the REPLACE tagging
   directive and CreateMultipartUpload with 400 InvalidArgument before they
   are authorized, and PutObjectTagging and PutBucketTagging with 400
   InvalidTag (`tags.Set.CheckUniqueKeys`, `internal/tags/tags.go`), so no
   check of a write that stores the header holds a repeated request key, and
   rgw-go accepts no tag set from a request that repeats a key. A set
   radosgw stored with a repeated key survives rgw-go's writes that carry a
-  stored set forward: a CopyObject that keeps its source's metadata copies
-  its source's set as it is (`copyAttrs`, `internal/driver/copy.go:192`),
+  stored set forward: a CopyObject that keeps its source's tags copies
+  its source's set as it is (`copyAttrs`, `internal/driver/copy.go:198`),
   and a CompleteMultipartUpload stores the set of an upload radosgw created
   with one (`internal/driver/mp_complete.go:423`). A Deny's typed operator
   over a key with several values, from such a set, an object's or a
-  bucket's, or from the header of a CopyObject that keeps its source's
-  metadata on its s3:PutObjectTagging check, holds where any one value makes
+  bucket's, holds where any one value makes
   it hold (`policy.Condition.EvalFor`, `internal/policy/condition.go`).
   An Allow's reads the one value each release's `find` returns
   (`policy.Env.Find`, `internal/policy/env.go`), as radosgw's does
