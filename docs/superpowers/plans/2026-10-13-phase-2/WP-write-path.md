@@ -1901,6 +1901,93 @@ line being a finding's only record.
 - **Depends on:** WP-31 merged. **PR:** one, or one per path group if the enumeration is large
   (PP-13). **Brief:** about 20 lines.
 
+### Task WP-41: the repeated `x-amz-trailer` refusal on every route, or the fail-open clause owned
+
+WP-36's task review found it (its Important 2), after WP-36's own report mis-scoped the work;
+numbered here because PP-12 forbids a ledger line being a finding's only record.
+
+- **Layer:** s3 and op. **Cluster:** no.
+- **Files:** `internal/s3/checksum.go` (`checksumField`), `internal/op/checksumreq.go`
+  (`TrailerNames`, `trailerValues`), the ops that build the checksum input
+  (`internal/op/putobject.go`, `uploadpart.go`, `initmultipart.go`, `completemultipart.go`) only
+  where the field lookup's signature reaches them, their specs; `docs/differences.md`.
+- **Security boundary:** yes — the field is read from an untrusted request's headers, and what it
+  reads decides whether a checksum is compared at all. Adversarial review applies (PP-14).
+- **Why:**
+  - **The gap.** WP-36 states the arity rule once, in `TrailerNames`
+    (`internal/op/checksumreq.go:164-166`), and the only caller that passes it more than one value
+    is the authenticator, which runs for SigV4 routes alone. Everywhere else the op reads the field
+    through `op.HeaderValue`, which returns the **last** instance
+    (`internal/op/request.go:190-196`), so on an anonymous or SigV2 route a checksum trailer that
+    only an earlier instance lists is not read at all. `docs/differences.md:2157-2160` records that
+    as "the one place the reading stays fail-open": such a write succeeds, storing the checksum an
+    algorithm header names, computed and unverified, or storing none when it names none.
+  - **The cost is not the five-file figure WP-36's report gave.** Its §9 scoped the fix as the
+    checksum seam becoming multi-valued through five files. That is true of the *combining* option
+    only. The refusing option needs no seam change: the whole `http.Header` is already in view
+    where the lookup is built — `checksumField(r *op.Request)` closes over `r.Header`
+    (`internal/s3/checksum.go:23-25`) — so one arity check there covers every route. The review
+    asked for the task to be numbered on that basis, so the gap is not left open because the work
+    looks dearer than it is.
+  - **What the refusing option costs instead.** Refusing on every route refuses a request radosgw
+    serves: beast sets one environment variable per header field in arrival order, so radosgw reads
+    the last instance on every route
+    ([rgw_asio_client.cc:36-66](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_asio_client.cc#L36-L66)
+    at v19.2.7 and
+    [rgw_asio_client.cc:36-66](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_asio_client.cc#L36-L66)
+    at v20.2.4). That is the whole trade, and the route asymmetry goes with it.
+- **Decision:** the arity rule applies on every route, refusing a request that carries more than one
+  instance of the field — unless the task finds the rule cannot be stated where every instance is
+  in view without a second copy of it, in which case the fail-open clause is owned instead: the
+  difference entry names which routes read the last instance and what such a write then stores, and
+  a spec pins it so it cannot drift. Reason: a rule that holds on one route and not another is the
+  shape a reader gets wrong, and the parity cost is a request no legitimate client sends — an
+  intermediary that legally splits `x-amz-trailer: a, b` into two field lines already fails a SigV4
+  signature today, so the change only moves which error such traffic gets, and on an unsigned route
+  a second instance is an on-path addition. Rejected: combining the instances into one list — it
+  would take checksum names from an instance anyone on the path can add to a signed request without
+  disturbing its signature, which is the reasoning WP-36 settled and this task does not reopen.
+- **Behaviour:**
+  1. A request carrying more than one instance of the field is refused with the status and code
+     WP-36's SigV4 refusal answers, 400 InvalidArgument, on every route the field is read on:
+     anonymous, SigV2, single-chunk SigV4, UNSIGNED-PAYLOAD and the presigned routes.
+  2. Two instances differing only in the case of the header's name are one repetition, as they are
+     after WP-36, since Go keys a header by its canonical spelling.
+  3. A request carrying exactly one instance behaves exactly as it does today, trim included. The
+     task changes no parse and no trim.
+  4. The rule is stated in one place. A second copy of the arity test is a failure of this task,
+     not an implementation detail: `TrailerNames` holds the rule, and whatever reads the field
+     passes every instance to it rather than counting them itself.
+  5. `trailerValues`' unreachable error path either goes or says in its comment why it is
+     unreachable — WP-36's review Minor 5, folded in here because this task is what changes who can
+     reach it.
+  6. The refusal's wire answer is pinned end to end. WP-36's review Minor 7 records that nothing
+     does: the 400 rests on `op.ErrInvalidArgument`'s mapping (`internal/op/errors.go`) plus the
+     verifier's own spec, since `internal/s3`'s suite stubs the authenticator.
+- **Seams:** the lookup `op.ChecksumInput.Field` is built from — `checksumField` in
+  `internal/s3/checksum.go` — whose signature may have to carry every instance of a name rather
+  than one. If it does, that new signature is this task's one seam and its report states it; the
+  ops above are touched only to pass it through.
+- **Specs:** on both releases:
+  - one per route in Behaviour 1, asserting 400 InvalidArgument and that nothing is stored;
+  - the case-differing pair, asserting one repetition;
+  - a single-instance request on each of those routes, unchanged, including the OWS spelling
+    WP-36's trim brought under its BadDigest rule;
+  - the spec that bites: a request whose earlier instance lists a checksum trailer and whose last
+    does not. Today it succeeds with an unverified or absent checksum;
+  - Behaviour 6's end-to-end spec, through `s3.NewHandler`;
+  - a mutation that restores the last-instance read on any route must fail.
+- **s3-tests (PP-19):** a test that a write repeating `x-amz-trailer` is refused, merged into
+  `jhoblitt/ceph`'s `rgw-go-s3tests` on green fork CI as part of the task, with the pin and the
+  known-differences and deselect lines the move needs in the same change. WP-36's own s3-tests
+  obligation was left to the controller as a coordination item; this task does not inherit that
+  deferral.
+- **Exclusions and registry:** `docs/differences.md:2129-2160`: the repeated-header bullet loses its
+  SigV4-only qualifier and its fail-open clause if the refusal becomes route-independent, and gains
+  an explicit per-route statement if it does not. `docs/ceph-upstream-bugs.md` gains nothing:
+  radosgw's last-instance reading is its frontend's documented behaviour, not a defect.
+- **Depends on:** WP-36 merged. **PR:** one. **Brief:** about 25 lines.
+
 ## Order
 
 Everything starts after the index's deferred benchmark run and the shared tasks it names.
@@ -1924,6 +2011,7 @@ Everything starts after the index's deferred benchmark run and the shared tasks 
 | after WP-33 | WP-34 | WP-33 |
 | cluster, one at a time | WP-24, WP-15, WP-14 | WP-19 and WP-21; WP-8 to WP-11 and WP-13; WP-6 to WP-13, WP-22, T-1, and BC-34 or the POST line deselected |
 | late | WP-39, WP-40 | WP-37 and WP-38 merged; WP-31 merged |
+| late | WP-41 | WP-36 merged |
 
 - Wave 1 is wider than the subagent budget allows at once; the controller starts WP-10 (a),
   WP-1 and WP-16, which unblock the most.

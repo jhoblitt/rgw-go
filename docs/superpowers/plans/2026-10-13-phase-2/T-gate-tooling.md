@@ -495,6 +495,155 @@ Found by T-7's task review (Concern 1), and numbered here before T-7 merged (PP-
   - The ledgers at this task's head equal main's.
 - **Depends on:** T-7. **PR:** one. **Brief:** about 40 lines.
 
+### Task T-9: the schedule harness's parts-retired check, made real or withdrawn
+
+Found by the controller reading the newly committed schedule harness against the reviews that cite
+its coverage, and numbered here rather than carried as a ledger line (PP-12). It is a gate defect
+rather than a behaviour: nothing about the gateway changes, and what changes is whether a claim of
+coverage is true.
+
+- **Layer:** test tooling. **Cluster:** no.
+- **Files:** `hack/olhsched/testdata/v33adv_a_test.go` (the GC column, the verdict function and the
+  line format), `hack/olhsched/testdata/v21adv_b_test.go` (`advEnv.invariants`), the scripts that
+  read the lines (`hack/olhsched/verdicts.sh`, `summ.sh`, `verdict-diff.py`),
+  `hack/olhsched/README.md`; `docs/porting-process.md`.
+- **Why:**
+  - **What the check is.** The V33 family sums the entries queued on the 32 garbage-collector
+    shards it seeds and prints the sum as `gc=<n>` on each schedule's line
+    (`hack/olhsched/testdata/v33adv_a_test.go:253-264` and `:461-463`). Its own comment says what
+    it is not: "It does not say whose tails they are: matching a queued tail against the manifest
+    the OLH head still holds needs the manifest decoded, which this family does not do, so 'a head
+    in place with its parts retired' is read here only as a count one tree reaches and the other
+    does not."
+  - **The premise that count rests on is false.** The number is `gc=0` on every line of every run,
+    at base and at head, before and after V33's fix: no schedule in the family ever queues anything
+    to the collector. So it is not "a count one tree reaches and the other does not" — it is a
+    constant, and a constant distinguishes nothing. Confirming or refuting that on a fresh run is
+    the task's first step, because everything below follows from it.
+  - **Nothing consumes it in any case.** The family's verdict function
+    (`hack/olhsched/testdata/v33adv_a_test.go:299-336`) never calls the GC sum, so the number
+    reaches no verdict, and no script that reads the lines mentions it. `advEnv.invariants`
+    (`hack/olhsched/testdata/v21adv_b_test.go:589-640`) reads no manifest, no GC shard and no tail
+    either, and the harness's README lists the invariants the families model without naming one.
+    The word "retired" appears exactly once in the whole of `hack/olhsched/`, in that comment.
+  - **Why that matters outside the harness.** "No answer leaves the head in place with its parts
+    retired" is V25's invariant, which Task V36 carries forward as something it must not disturb,
+    and which three reviews have cited as satisfied. On this evidence the schedule harness checks
+    it nowhere. The defect is the unsupported claim of coverage; whether the invariant itself holds
+    is not in question here, and the task must not imply that it is.
+- **Decision:** make it a real check if the harness can decode a manifest, and delete it, with a
+  plain statement that the invariant is unverified, if it cannot. **Making it real is preferred.**
+  Reason: the harness exists because a spec pins the behaviour its author thought of while these
+  families draw the interleavings nobody did, and this invariant is the one a reviewer most wants
+  from them; the deletion makes the gap honest but leaves the coverage gap where it is, while the
+  match needs only the manifest the head already carries and the tails the shards already hold. The
+  deletion is acceptable, not equivalent: if it is taken, every place that cites the harness as
+  covering the invariant is corrected in the same change, and the README says which invariant the
+  families do not model.
+- **Behaviour:**
+  1. The column either matches or is gone. If it matches, it compares the tails queued on the GC
+     shards against the tails the manifest the head still holds names, and reports a fault when a
+     tail the head still names is queued, or when a head is gone and a tail it named is not.
+  2. A fault it reports reaches a verdict, so the family's verdict function carries it — or
+     `advEnv.invariants` does, if the check belongs there instead — and the scripts that diff
+     verdicts see it. A column no verdict reads is what this task exists to end.
+  3. The check has a schedule that makes it fire. A check green on every schedule of every family
+     repeats this task's own defect, so the task builds the arm that queues something to the
+     collector — a schedule whose write overwrites data a previous write's manifest named is the
+     candidate — and shows the check red before it shows it green.
+  4. If no schedule can be made to fire it, the check is deleted under the second half of the
+     decision rather than left in place green.
+  5. The existing families' verdicts do not move. The task's gate is that every family's
+     per-schedule line and `-total` line, at the same seeds, carries the same verdicts as before
+     but for the new fault, which is what the verdict diff exists to show.
+  6. Whichever branch is taken, the README's invariants list says what the families do and do not
+     model, and the reviews' claim that the invariant is covered is either made true or withdrawn.
+- **Seams:** the family's verdict function and, if the check is general rather than the V33 family's
+  alone, `advEnv.invariants`. The task says which, and adds no third place a fault can be reported
+  from.
+- **Specs:** the harness runs no specs of its own; its gate is a run. The task's gate is:
+  - the new arm's schedule, shown red with the check in place and the fault seeded, then green;
+  - the verdict diff over every family at a fixed seed set, base against head, showing only the new
+    fault;
+  - `gc=` either carries a matched verdict or no longer appears in the line format.
+- **s3-tests (PP-19):** none: this is harness tooling and reaches no S3 behaviour.
+- **Exclusions and registry:** nothing in `docs/differences.md`. `docs/porting-process.md` gains an
+  entry: a measurement column that no verdict reads was cited as coverage by three reviews, which
+  is a planning cost rather than a code defect.
+- **Depends on:** the schedule harness merged — it is on `origin/olhsched-harness` and not on main.
+  **PR:** one. **Brief:** about 30 lines.
+
+### Task T-10: a schedule family for the recorded-completion fence
+
+V33's second finding (F2) is the record's consumer fencing a head a recorded completion froze; a
+re-review of its fix found that no schedule in the newly committed family reaches either the defect
+or the fix. Numbered here rather than let an existing number stand in for coverage it does not
+provide (PP-12).
+
+- **Layer:** test tooling. **Cluster:** no.
+- **Files:** a new family under `hack/olhsched/testdata/`, the focus set in `hack/olhsched/run.sh`,
+  `hack/olhsched/README.md`; `docs/porting-process.md`.
+- **Why:**
+  - **What F2 is.** A null multipart completion answered 503 writes a record. The record's consumer
+    runs `clearStaleRemovals` (`internal/driver/link_removal.go:201`), which fences the head
+    (`fenceHead`, `internal/driver/link_removal.go:228`) — moving the very write tag the completion
+    froze. The completion's retry then answers 404 NoSuchUpload, the abort answers the same, and
+    `ListMultipartUploads` still reports the upload: no exit. V33's fix for it is
+    `recordedCompletionHeld` in `internal/driver/mp_abort.go`, called from `clearStaleRemovals`.
+  - **Nothing executes it.** No schedule in the newly committed 60,000-schedule family runs either
+    function: not one of those schedules involves a multipart upload, and not one runs a consumer
+    pass; V25's families run the consumer for named versions alone. So the whole of F2 — the 503,
+    the error on the retry, and the upload that can be neither completed nor aborted — is outside
+    every existing family's reach. The one spec that does pass reaches `fenceHead` directly, so it
+    does not exercise the predicate either.
+  - **Why the part-resend arm is load-bearing rather than decorative.** A re-review has already
+    reproduced F2 in full by sending a part again: a part sent again takes a fresh random prefix,
+    which for a one-part upload becomes the completed head's whole prefix, so a predicate that
+    inverts a prefix looks for one the head no longer carries. A family without that arm would pass
+    over the defect exactly as the existing ones do.
+  - **The fix is being made now**, under V33's second fix round. So this family's job is not to find
+    the defect: it is to **keep** it fixed, and to cover the shapes the fix's own specs will not.
+- **Decision:** a family of its own, with a multipart fixture and a consumer pass, parameterized
+  over at least a part-resend arm. Reason: the gap is structural rather than a missing assertion —
+  no existing family has a multipart upload in it at all — so extending one would mean building the
+  fixture anyway, and a family named for the finding is what a later reviewer will look for.
+  Rejected: adding the assertions to the V33 family, which would lengthen its schedules for every
+  arm while covering the multipart shapes in none of them.
+- **Behaviour:**
+  1. The fixture is a multipart upload of the null version on a bucket whose versioning is
+     suspended, completed while a removal of the null data is pending, followed by a consumer pass
+     over the record the completion's give-way wrote.
+  2. Its parameters include a part-resend arm, which sends a part again before the completion, so
+     that the completed head's prefix is not the one the upload's first part wrote.
+  3. Each schedule reports, per release: what the completion answered, what an immediate retry
+     answered, what an abort answered, whether `ListMultipartUploads` still names the upload, and
+     whether the head's write tag moved across the consumer's pass.
+  4. The faults it names are F2's end state and its neighbours: an upload that can be neither
+     completed nor aborted; a head whose tag the consumer moved while a recorded completion held
+     it; and a completion acknowledged over no data.
+  5. It covers the three shapes the fix's own specs will not: a head assembled from more than one
+     upload prefix; a meta object already gone when the consumer runs; and a completion of a
+     different upload of the same key.
+  6. It is red at the commit before V33's second fix round and green after it, and the task's report
+     carries both runs. A family green at both commits has not reached the defect and is not
+     finished.
+- **Seams:** the harness's step scheduler and its actor spawning, as the existing families use them.
+  No new harness seam if a multipart actor can be spawned the way a write and a delete are, and a
+  named one, with its signature in the task's report, if it cannot.
+- **Specs:** a run, as the harness's gate is:
+  - the family at the commit before the fix: F2's end state reported, on the part-resend arm;
+  - the same at the fix's head: no fault;
+  - the three extra shapes of Behaviour 5, each at both commits;
+  - the verdict diff across the two trees, showing this family's faults and no change to any other
+    family.
+- **s3-tests (PP-19):** none: the window lies between two RADOS ops of one request, and no S3 client
+  can hold it open.
+- **Exclusions and registry:** nothing in `docs/differences.md`. `docs/porting-process.md` gains an
+  entry: a finding's fix shipped with no schedule family reaching it, while an existing family was
+  cited as its coverage.
+- **Depends on:** the schedule harness merged (`origin/olhsched-harness`), and V33's second fix
+  round, which the family measures across. **PR:** one. **Brief:** about 30 lines.
+
 ## Order
 
 The unit starts at once (index, Order 2).
@@ -510,6 +659,7 @@ The unit starts at once (index, Order 2).
 | after its inputs (a cluster slot) | T-6 | BC-8, WP-7, L4, V12a |
 | after its input | T-7 | T-6 |
 | after its input | T-8 | T-7 |
+| after the schedule harness merges | T-9, then T-10 | the harness on `origin/olhsched-harness`; T-10 also V33's second fix round |
 | last | T-gate (a), (b), (c) | every task of every unit |
 
 The cluster tasks share the plan's one-at-a-time slot with every unit's.
