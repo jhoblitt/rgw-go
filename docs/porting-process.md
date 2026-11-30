@@ -1262,3 +1262,27 @@ Each fix below that is not this document lands on main before phase 2's tasks st
   clause's evidence by name, and an implementer contract that reports "why" claims separately from
   "what" claims so a reviewer can see which are load-bearing.
 - **Candidate home:** `impl-brief-common.md` and the review briefs; the end-of-phase process review.
+## PP-70: A tool three reviews depended on was untracked, so the record could not say whether it existed
+
+- **Severity:** Major. **Status:** closed by `hack/olhsched/`.
+- **Observed:**
+  - The adversarial schedule harness built for V25's review — a step scheduler over the emulator
+    and twenty-three families of interleavings — lived only in one agent's scratch directory under
+    `TMPDIR`, outside every checkout. V22's, V25's and V33's reviews each used it.
+  - The controller recorded in its own ledger that the harness had been lost with V25's worktree. A
+    reviewer corrected that from memory. Neither the claim nor the correction could be checked
+    against anything: an untracked tool's existence is not a fact the record holds.
+  - It had also rotted where nobody could see. `v22adv_export_test.go` called `copyData` with the
+    arguments it took before `olhTag` was added, so by 2026-11-30 the harness did not compile
+    against `main` at all, while three reports still described it as the coverage of record.
+  - The same shape as PP-51 (review output lost to worktree handling), one level up: there the
+    artifact was a report, here it is the instrument the report's conclusions rest on.
+- **Cost:** a ledger line that was wrong about a load-bearing artifact; a tool that would have
+  failed to compile for whoever reached for it next, with no way to tell how long it had been
+  broken; three reviews whose coverage claim could not be reproduced from the repository.
+- **Improvement:** an instrument whose output a review's conclusion rests on is committed in the
+  same wave, with a README that says what it models, how to run it, what a failure looks like and
+  what it costs. A tool is not scratch because it was written during a review. Scratch is what a
+  tool writes.
+- **Candidate home:** the reviewer dispatch (what a review leaves behind); the controller's
+  end-of-wave checklist.

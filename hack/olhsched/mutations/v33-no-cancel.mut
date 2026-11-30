@@ -1,0 +1,15 @@
+# The cancel of a stale removal, taken out of linkNull as it first shipped:
+# the wait and the give-way stay. Family V33ADV's skewed arms lose their
+# LISTED-NO-DATA count on a tree this applies to, which is what showed the
+# cancel to be the source of that state rather than the wait.
+#
+# It applies to V33 before its fix round, which deleted the cancel outright;
+# on any later tree it fails loudly, there being no such line, which is what a
+# mutation of a behaviour that is not there should do. Kept because it is the
+# record of how the question was settled: run it against the commit it names
+# (c06755f) and the counts move, which no reading of the code establishes.
+file internal/driver/put_versioned.go
+--- old
+			if len(ru.dels) > 0 && !cleared {
+--- new
+			if false && len(ru.dels) > 0 && !cleared {
