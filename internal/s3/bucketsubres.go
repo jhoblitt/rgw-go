@@ -98,10 +98,12 @@ func getBucketTags(ctx context.Context, w http.ResponseWriter, r *op.Request) er
 }
 
 // putBucketTags is put_bucket_tags: RGWPutBucketTags_ObjStore_S3::get_params
-// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_s3.cc#L868-L913 at v19.2.6,
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L876-L921 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L950-L995 at v20.2.4),
-// the body parsed into at most fifty tags, its errors mapped through
-// authz.ErrorFor; 200 with no body (writeEmptyXML).
+// the body parsed into at most fifty tags, a set naming a key twice refused
+// as Amazon S3 refuses it and radosgw does not (tags.Set.CheckUniqueKeys;
+// docs/differences.md), its errors mapped through authz.ErrorFor; 200 with no
+// body (writeEmptyXML).
 func putBucketTags(ctx context.Context, w http.ResponseWriter, r *op.Request) error {
 	o := &op.PutBucketTagging{Params: func(_ context.Context, o *op.PutBucketTagging) error {
 		body, err := readParamBody(r, invalidRange)
@@ -109,6 +111,9 @@ func putBucketTags(ctx context.Context, w http.ResponseWriter, r *op.Request) er
 			return err
 		}
 		set, err := tags.ParseXML(body, tags.MaxBucketTags)
+		if err == nil {
+			err = set.CheckUniqueKeys()
+		}
 		if err != nil {
 			return authz.ErrorFor(err)
 		}

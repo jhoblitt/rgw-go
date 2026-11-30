@@ -82,10 +82,7 @@ func (wr *objectWrites) putObject(ctx context.Context, w http.ResponseWriter, r 
 // request alone: a body without a Content-Length that is not chunked is
 // MissingContentLength; a request that asks for encryption is refused, as
 // are names that do not go together and an encryption header sent with no
-// value (checkEncryption); x-amz-tagging that set_from_string refuses is
-// InvalidArgument, as radosgw answers any such refusal on a PUT
-// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_s3.cc#L2626-L2637,
-// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2787-L2798);
+// value (checkEncryption); x-amz-tagging, refused as requestTags refuses it;
 // the object-lock headers' retention and legal hold (objectLockHeaders),
 // which r.Lock gives the policies' object-lock keys before the op authorizes;
 // a partNumber is read as for a part (partNumberArg); an append's position
@@ -104,9 +101,9 @@ func (wr *objectWrites) putObjectParams(r *op.Request, o *op.PutObject) error {
 		return err
 	}
 	if v, ok := op.HeaderValue(r.Header, "X-Amz-Tagging"); ok {
-		set, terr := tags.ParseHeader(v, tags.MaxObjectTags)
+		set, terr := requestTags(v)
 		if terr != nil {
-			return op.ErrInvalidArgument
+			return terr
 		}
 		o.Tags = &set
 	}
@@ -137,6 +134,26 @@ func (wr *objectWrites) putObjectParams(r *op.Request, o *op.PutObject) error {
 	lock.addAttrs(attrs)
 	o.Attrs = attrs
 	return nil
+}
+
+// requestTags is the tag set of an x-amz-tagging header v that a write
+// stores, set_from_string's, InvalidArgument when set_from_string refuses it,
+// as radosgw answers any such refusal on a PUT
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L2634-L2645 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2787-L2798 at v20.2.4),
+// and when it names a key twice, which radosgw takes and Amazon S3 refuses
+// (tags.Set.CheckUniqueKeys; docs/differences.md). Taken, such a key would
+// reach a policy as one s3:RequestObjectTag key with several values, of which
+// radosgw's typed condition operators read one.
+func requestTags(v string) (tags.Set, error) {
+	set, err := tags.ParseHeader(v, tags.MaxObjectTags)
+	if err == nil {
+		err = set.CheckUniqueKeys()
+	}
+	if err != nil {
+		return tags.Set{}, op.ErrInvalidArgument
+	}
+	return set, nil
 }
 
 // partNumberArg is get_params' read of partNumber beside uploadId

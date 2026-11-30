@@ -137,6 +137,43 @@ var _ = Describe("Set.Add", func() {
 	})
 })
 
+var _ = Describe("Set.CheckUniqueKeys", func() {
+	DescribeTable("takes a set whose keys all differ",
+		func(s tags.Set) { Expect(s.CheckUniqueKeys()).To(Succeed()) },
+		Entry("the empty set", tags.Set{}),
+		Entry("one tag", tags.Set{Tags: []tags.Tag{{Key: "level", Value: "9"}}}),
+		Entry("keys that differ only in case, as Amazon S3's keys are case-sensitive",
+			tags.Set{Tags: []tags.Tag{{Key: "Level", Value: "9"}, {Key: "level", Value: "1"}}}),
+		Entry("keys that differ only past a NUL", tags.Set{Tags: []tags.Tag{{Key: "level", Value: "9"}, {Key: "level\x00", Value: "1"}}}),
+		Entry("equal values under different keys", tags.Set{Tags: []tags.Tag{{Key: "a", Value: "v"}, {Key: "b", Value: "v"}}}),
+	)
+	DescribeTable("refuses a set that names a key twice with ErrInvalidTag",
+		func(s tags.Set) { Expect(s.CheckUniqueKeys()).To(MatchError(tags.ErrInvalidTag)) },
+		Entry("with two values", tags.Set{Tags: []tags.Tag{{Key: "level", Value: "9"}, {Key: "level", Value: "1"}}}),
+		Entry("with one value twice", tags.Set{Tags: []tags.Tag{{Key: "level", Value: "9"}, {Key: "level", Value: "9"}}}),
+		Entry("with an empty value", tags.Set{Tags: []tags.Tag{{Key: "level", Value: ""}, {Key: "level", Value: "1"}}}),
+		Entry("between other keys", tags.Set{Tags: []tags.Tag{
+			{Key: "a", Value: "1"},
+			{Key: "level", Value: "1"},
+			{Key: "level", Value: "9"},
+			{Key: "z", Value: "1"},
+		}}),
+		Entry("built out of multimap order, the two apart",
+			tags.Set{Tags: []tags.Tag{{Key: "level", Value: "1"}, {Key: "a", Value: "1"}, {Key: "level", Value: "9"}}}),
+	)
+	It("refuses keys that are one once the header is decoded", func() {
+		s, err := tags.ParseHeader("level=1&lev%65l=9", tags.MaxObjectTags)
+		Expect(err).NotTo(HaveOccurred(), "the header parses, a repeated key kept as radosgw keeps it")
+		Expect(s.Tags).To(Equal([]tags.Tag{{Key: "level", Value: "1"}, {Key: "level", Value: "9"}}))
+		Expect(s.CheckUniqueKeys()).To(MatchError(ContainSubstring(`key "level" named twice`)))
+	})
+	It("leaves the decode of a stored set that repeats a key to read it", func() {
+		s := decodeWhole(tagsBytes(1, 1, "level", "9", "level", "1"))
+		Expect(s.Tags).To(Equal([]tags.Tag{{Key: "level", Value: "9"}, {Key: "level", Value: "1"}}))
+		Expect(s.CheckUniqueKeys()).To(MatchError(tags.ErrInvalidTag))
+	})
+})
+
 var _ = Describe("Set.Encode", func() {
 	It("writes ENCODE_START(1, 1) around the multimap", func() {
 		s := tags.Set{Tags: []tags.Tag{{Key: "k1", Value: "v1"}, {Key: "k2", Value: "v2"}}}

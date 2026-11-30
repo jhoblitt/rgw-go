@@ -180,7 +180,7 @@ func (c Condition) Eval(env Env, sem Semantics) bool {
 // does, so that it refuses what either refuses; an Allow statement's keeps
 // radosgw's, so that rgw-go never grants what a radosgw serving the same zone
 // refuses (docs/differences.md, "A Deny's condition holds where Amazon S3's
-// evaluation or radosgw's holds"). The two differ in four places:
+// evaluation or radosgw's holds"). The two differ in five places:
 //
 //   - The case of the key's name. Amazon S3 finds the key whatever its case:
 //     "Condition key names are not case-sensitive. For example, including the
@@ -245,10 +245,25 @@ func (c Condition) Eval(env Env, sem Semantics) bool {
 //     (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.h#L514-L525,
 //     https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.h#L482-L493).
 //
+//   - A typed or negated operator over a key holding several values.
+//     radosgw's typed operators convert the one value env.find gives
+//     (Env.Find), and the releases find different ones; its negated string
+//     and ARN operators hold on Squid where some value differs from a
+//     condition value, and on Tentacle only where no value matches one
+//     (notPair). Amazon S3 holds no such key: the keys a request holds more
+//     than once are tag keys of a tag set that names a key twice, and "Tags
+//     that are associated with an object must have unique tag keys"
+//     (https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/object-tagging.md?plain=1#L6),
+//     as a bucket's "Keys must be unique within a tag set"
+//     (https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/CostAllocTagging.md?plain=1#L23).
+//     It gives no answer there, and a Deny's typed or negated condition holds
+//     where one value alone makes it hold, whichever value radosgw reads.
+//
 // A key the request holds as written is evaluated as radosgw evaluates it, in
 // either effect, except where a condition value names a policy variable or,
-// in a Deny, the request holds the key in another case too. An effect other
-// than Deny, Pass included, gets radosgw's evaluation.
+// in a Deny, the request holds the key in another case too or holds several
+// values under a typed or negated operator. An effect other than Deny, Pass
+// included, gets radosgw's evaluation.
 func (c Condition) EvalFor(env Env, sem Semantics, effect Effect) bool {
 	if effect != Deny {
 		return c.eval(env, sem, false)
@@ -298,6 +313,12 @@ func (c Condition) eval(env Env, sem Semantics, deny bool) bool {
 	}
 
 	vs := env.Lookup(c.Key)
+	if c.Op.typed() {
+		if deny {
+			return slices.ContainsFunc(vs, func(v string) bool { return c.evalTyped(v, sem) })
+		}
+		return c.evalTyped(s, sem)
+	}
 	if deny && c.holdsOverVariables(env, vs) {
 		return true
 	}
@@ -305,26 +326,49 @@ func (c Condition) eval(env Env, sem Semantics, deny bool) bool {
 	if c.IsRuntime {
 		ds = env.Lookup(runtimeKey(c.Values))
 	}
+	// A Deny's negated operator holds where one value of the key alone makes
+	// it hold, as a typed one does (EvalFor).
+	not := func(f func(v, d string) bool) bool {
+		if deny {
+			return slices.ContainsFunc(vs, func(v string) bool { return notPair(sem, []string{v}, ds, f) })
+		}
+		return notPair(sem, vs, ds, f)
+	}
 	switch c.Op {
 	case OpStringEquals, OpForAnyValueStringEquals:
 		return anyPair(vs, ds, equal[string])
 	case OpStringNotEquals:
-		return notPair(sem, vs, ds, equal[string])
+		return not(equal[string])
 	case OpStringEqualsIgnoreCase, OpForAnyValueStringEqualsIgnoreCase:
 		return anyPair(vs, ds, asciiEqualFold)
 	case OpStringNotEqualsIgnoreCase:
-		return notPair(sem, vs, ds, asciiEqualFold)
+		return not(asciiEqualFold)
 	case OpStringLike, OpForAnyValueStringLike:
 		return anyPair(vs, ds, stringLike)
 	case OpStringNotLike:
-		return notPair(sem, vs, ds, stringLike)
+		return not(stringLike)
 	case OpForAllValuesStringEquals:
 		return allPairs(vs, ds, equal[string])
 	case OpForAllValuesStringLike:
 		return allPairs(vs, ds, stringLike)
 	case OpForAllValuesStringEqualsIgnoreCase:
 		return allPairs(vs, ds, asciiEqualFold)
+	case OpArnEquals, OpArnLike:
+		return anyPair(vs, ds, arnLike)
+	case OpArnNotEquals, OpArnNotLike:
+		return not(arnLike)
+	}
+	return false
+}
 
+// typed is whether o is a typed operator, Numeric, Date, Bool, BinaryEquals,
+// IpAddress or NotIpAddress, which converts one value of the key.
+func (o Operator) typed() bool { return o >= OpNumericEquals && o <= OpNotIPAddress }
+
+// evalTyped is radosgw's evaluation of c, a typed operator, over s, one value
+// of the key.
+func (c Condition) evalTyped(s string, sem Semantics) bool {
+	switch c.Op {
 	case OpNumericEquals:
 		return typedAny(s, c.Values, AsNumber, equal[float64])
 	case OpNumericNotEquals:
@@ -361,11 +405,6 @@ func (c Condition) eval(env Env, sem Semantics, deny bool) bool {
 		// Both releases: v19.2.6 spells typed_none out
 		// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_iam_policy.cc#L974-L992).
 		return typedNone(s, c.Values, ParseMaskedIP, MaskedIP.Equal)
-
-	case OpArnEquals, OpArnLike:
-		return anyPair(vs, ds, arnLike)
-	case OpArnNotEquals, OpArnNotLike:
-		return notPair(sem, vs, ds, arnLike)
 	}
 	return false
 }
@@ -1146,8 +1185,10 @@ func variableForm(op Operator) (match func(v, d string) bool, holds func(vs, ds 
 // value for is null and matches nothing, so a negated operator naming no
 // other value holds and a positive one does not. A value that holds ${*}, ${?}
 // or ${$}, which stand for a character the matching cannot express, makes the
-// operator hold: a Deny errs toward refusing there. A condition naming no
-// variable is not answered here; radosgw's answer stands for it.
+// operator hold: a Deny errs toward refusing there. A negated operator holds
+// where one value of the key alone makes it hold, as a Deny's does without a
+// variable (EvalFor); only a Deny asks. A condition naming no variable is not
+// answered here; radosgw's answer stands for it.
 func (c Condition) holdsOverVariables(env Env, vs []string) bool {
 	match, holds, ok := variableForm(c.Op)
 	if !ok {
@@ -1171,6 +1212,9 @@ func (c Condition) holdsOverVariables(env Env, vs []string) bool {
 		} else if v, ok := substituteVariables(values, d); ok {
 			ds = append(ds, v)
 		}
+	}
+	if c.Op.negated() {
+		return slices.ContainsFunc(vs, func(v string) bool { return holds([]string{v}, ds, match) })
 	}
 	return holds(vs, ds, match)
 }

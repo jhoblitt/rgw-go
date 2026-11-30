@@ -5863,8 +5863,75 @@ rgw-go does the following.
   adds the environment's keys in radosgw's order, its tag keys at each
   op's own point. A radosgw built with another libstdc++, such as a Squid
   built with GCC 12 or later, which reads as Tentacle does, can read
-  another value. Only tag keys repeat, from a tag set or an
-  `x-amz-tagging` header that names a key twice.
+  another value. Only tag keys repeat, from a tag set that radosgw stored
+  naming a key twice: an object's, under `s3:ExistingObjectTag/<key>` and
+  `s3:ResourceTag/<key>`, or a bucket's, under `s3:ResourceTag/<key>`. The
+  writes that take a tag set from the request refuse one that names a key
+  twice ("A tag set that names a key twice is refused"), but a CopyObject
+  that keeps its source's metadata copies its source's set as it is, and a
+  CompleteMultipartUpload stores the set of the upload it completes, so a
+  set radosgw stored with a repeated key survives them. A request's
+  `x-amz-tagging` repeats a key only in the s3:PutObjectTagging check of a
+  CopyObject that keeps its source's metadata, which does not store the
+  header. An Allow reads that one value; a Deny's typed or negated
+  condition holds where one value alone makes it hold (below).
+- **A Deny's typed condition on a repeated key holds where any of its
+  values makes it hold, and so does its negated string or ARN condition.**
+  radosgw's Numeric, Date, Bool, BinaryEquals, IpAddress and NotIpAddress
+  operators convert the one value `env.find` gives
+  ([rgw_iam_policy.cc:880](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L880),
+  [rgw_iam_policy.cc:900](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L900);
+  `docs/ceph-upstream-bugs.md`, "[radosgw's typed condition operators read
+  one value of a repeated tag
+  key](ceph-upstream-bugs.md#radosgws-typed-condition-operators-read-one-value-of-a-repeated-tag-key)"),
+  so a stored tag set that repeats a key with a value a Deny names and one
+  it does not escapes the Deny where the release reads the second. Its
+  negated string and ARN operators, `StringNotEquals`,
+  `StringNotEqualsIgnoreCase`, `StringNotLike`, `ArnNotEquals` and
+  `ArnNotLike`, compare every value, and on Tentacle hold only where no
+  value matches a condition value
+  ([rgw_iam_policy.cc:910-912](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L910-L912),
+  [rgw_iam_policy.h:514-525](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.h#L514-L525)),
+  where Squid's hold where any pair differs
+  ([rgw_iam_policy.cc:890-892](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L890-L892),
+  [rgw_iam_policy.h:482-493](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.h#L482-L493);
+  `docs/ceph-upstream-bugs.md`, "[radosgw evaluates a repeated
+  x-amz-tagging key as one multivalued s3:RequestObjectTag condition
+  key](ceph-upstream-bugs.md#radosgw-evaluates-a-repeated-x-amz-tagging-key-as-one-multivalued-s3requestobjecttag-condition-key)"),
+  so on Tentacle a value the Deny accepts beside one it was written to
+  refuse escapes it. Amazon S3 holds no such key: "Tags that are
+  associated with an object must have unique tag keys"
+  ([object-tagging.md:6](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/object-tagging.md?plain=1#L6)),
+  and a bucket's "Keys must be unique within a tag set"
+  ([CostAllocTagging.md:23](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/CostAllocTagging.md?plain=1#L23)).
+  rgw-go holds a Deny's typed, negated string or negated ARN condition
+  over a key with several values where one of them alone makes it hold, as
+  the release judges a key holding that value, the value radosgw reads
+  among them, on both releases (`policy.Condition.EvalFor`). So under a
+  bucket policy that denies `s3:GetObject` where `NumericGreaterThan`
+  `s3:ExistingObjectTag/level` `5`, an object radosgw stored with the tags
+  `level=9&level=1` is refused on both releases, where Squid's radosgw,
+  which reads 1, serves it, and one stored with `level=1&level=9` is
+  refused where Tentacle's radosgw serves it. A negated operator holds
+  where some value differs from the condition's, so `NumericNotEquals`
+  `s3:ExistingObjectTag/level` `5` refuses an object tagged
+  `level=5&level=6`, and `StringNotEquals` `s3:ExistingObjectTag/status`
+  `approved` one tagged `status=approved&status=draft`, which Tentacle's
+  radosgw serves. A negated condition whose values name a policy variable
+  holds the same way, one value at a time against Amazon S3's
+  substitution of the variable, so for the requester bob a Deny
+  `StringNotEquals` `s3:ExistingObjectTag/owner`
+  `["${aws:username}", "admin"]` refuses an object tagged
+  `owner=carol&owner=bob`, which Squid's radosgw, finding no key for its
+  runtime reading of the values, serves. An Allow keeps radosgw's reading,
+  so it grants what radosgw grants. A key whose values none makes the
+  condition hold is judged as before. The same holds for a bucket's tag
+  set under `s3:ResourceTag/<key>`. Each condition of a statement is
+  judged on its own, so two conditions met by different values hold
+  together: a Deny with `NumericGreaterThan` `5` and `NumericLessThan` `8`
+  on the key, a range, refuses an object tagged `level=9&level=1`, though
+  neither value is in the range. This over-refuses only for a set Amazon S3
+  refuses.
 - **A public-access block that does not decode refuses the request.**
   radosgw takes a bucket's `user.rgw.public-access` attr that does not
   decode for no block at all (`get_public_access_conf_from_attr`,
@@ -6958,10 +7025,13 @@ rgw-go does the following.
   and `test_bucket_policy_deny_null_false_key_present` the Null one. A key
   the request holds is evaluated as radosgw evaluates it, in either effect,
   except where a condition value names a policy variable or, in a Deny, the
-  request holds the key in another case, and so are the `IfExists` and
-  `ForAllValues` forms on an absent one, which hold on both evaluations. A
-  statement that names no Effect counts as a Deny, as radosgw's does, so it
-  takes this rule.
+  request holds the key in another case or holds several values under a
+  typed, negated string or negated ARN operator ("A Deny's typed condition
+  on a repeated key holds where any of its values makes it hold, and so
+  does its negated string or ARN condition", above), and so are the
+  `IfExists` and `ForAllValues` forms on an absent one, which hold on both
+  evaluations. A statement that names no Effect counts as a Deny, as
+  radosgw's does, so it takes this rule.
 
   A statement that allows keeps radosgw's evaluation of every condition:
   Amazon S3's answer would grant a request that a radosgw serving the same
@@ -11436,10 +11506,12 @@ does the following.
   A requester refused the action is told 403 AccessDenied whatever its
   headers would have answered when parsed, those that rgw-go parses once the
   requester is authorized: a canned ACL radosgw refuses, and the ACL and
-  tags of a CreateMultipartUpload. A PutObject's `x-amz-tagging` that does
-  not parse is 400 InvalidArgument for every requester, as its get_params
-  reads it before the permission check. The POST object upload is not served
-  yet; its form's `acl` and `tagging` fields are to need the same actions.
+  tags of a CreateMultipartUpload but for a tag header that names a key
+  twice ("A tag set that names a key twice is refused", below). A
+  PutObject's `x-amz-tagging` that does not parse is 400 InvalidArgument for
+  every requester, as its get_params reads it before the permission check.
+  The POST object upload is not served yet; its form's `acl` and `tagging`
+  fields are to need the same actions.
 - **CopyObject and CreateMultipartUpload evaluate s3:PutObject with the keys
   of the ACL and the tags they set.** radosgw's PutObject adds
   `s3:x-amz-acl`, the `s3:x-amz-grant-*` keys and an
@@ -11601,6 +11673,99 @@ does the following.
   the three writes alike, and `test_copy_object_replace_tagging_too_many_tags`
   and `test_copy_object_replace_tagging_control_character` the copy's
   refusals.
+- **A tag set that names a key twice is refused.** radosgw takes a tag set
+  that names a key twice on every write that takes one: `check_and_add_tag`
+  refuses only a full set, an empty key and an overlong key or value, and
+  the set is a `std::multimap`
+  ([rgw_tag.cc:23-35](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_tag.cc#L23-L35),
+  [rgw_tag.cc:23-35](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_tag.cc#L23-L35);
+  [rgw_tag.h:13-16](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_tag.h#L13-L16),
+  [rgw_tag.h:13-16](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_tag.h#L13-L16)),
+  and PutObjectTagging's and PutBucketTagging's bodies go through the same
+  check
+  ([rgw_tag_s3.cc:32-53](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_tag_s3.cc#L32-L53),
+  [rgw_tag_s3.cc:32-53](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_tag_s3.cc#L32-L53);
+  [rgw_rest_s3.cc:876-921](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L876-L921),
+  [rgw_rest_s3.cc:950-995](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L950-L995)).
+  PutObject then adds every pair of `x-amz-tagging` to its environment, a
+  repeated key as one `s3:RequestObjectTag/<key>` with several values
+  ([rgw_op.cc:3970-3972](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3970-L3972),
+  [rgw_op.cc:4179-4181](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4179-L4181)),
+  of which a typed operator reads one, Squid's the value named last and
+  Tentacle's the first (`docs/ceph-upstream-bugs.md`, "[radosgw's typed
+  condition operators read one value of a repeated tag
+  key](ceph-upstream-bugs.md#radosgws-typed-condition-operators-read-one-value-of-a-repeated-tag-key)"),
+  and over which Tentacle's negated string operators hold only where no
+  value matches ("[radosgw evaluates a repeated x-amz-tagging key as one
+  multivalued s3:RequestObjectTag condition
+  key](ceph-upstream-bugs.md#radosgw-evaluates-a-repeated-x-amz-tagging-key-as-one-multivalued-s3requestobjecttag-condition-key)").
+  So a bucket policy that denies `s3:PutObject` where `NumericGreaterThan`
+  `s3:RequestObjectTag/level` `5` is evaded on Squid by
+  `x-amz-tagging: level=9&level=1` and on Tentacle by `level=1&level=9`,
+  and the object stores both tags. Amazon S3 refuses the set: "Tags that are
+  associated with an object must have unique tag keys"
+  ([object-tagging.md:6](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/object-tagging.md?plain=1#L6)),
+  and of a bucket's, "Keys must be unique within a tag set"
+  ([CostAllocTagging.md:23](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/CostAllocTagging.md?plain=1#L23));
+  its PutObjectTagging and PutBucketTagging references name `InvalidTag`
+  for a tag that does not pass input validation
+  ([service-2.json:1307](https://github.com/boto/botocore/blob/ec0fda75811484e708c0c09e476a6c94f2b93ede/botocore/data/s3/2006-03-01/service-2.json#L1307),
+  [service-2.json:1181](https://github.com/boto/botocore/blob/ec0fda75811484e708c0c09e476a6c94f2b93ede/botocore/data/s3/2006-03-01/service-2.json#L1181),
+  botocore 1.35.0). rgw-go refuses a tag set that names a key twice
+  (`tags.Set.CheckUniqueKeys`), comparing keys byte for byte once the
+  header's are URL-decoded, as Amazon S3's keys are case-sensitive ("The key
+  and values are case sensitive",
+  [object-tagging.md:8](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/object-tagging.md?plain=1#L8)),
+  so `Level=9&level=1` names two keys and is taken, as on radosgw, and a
+  Deny reads the spelling it does not name as Amazon S3 reads it ("A Deny's
+  condition key names match whatever their case"). Each write refuses it as
+  it refuses a tag set that `check_and_add_tag` refuses, a header before the
+  write is authorized, so that no check of the request reads one value of
+  the key:
+  - PutObject, UploadPart and UploadPartCopy, 400 InvalidArgument
+    (`requestTags`, `internal/s3/putobject.go`), as PutObject refuses an
+    eleven-tag header. radosgw's RGWPutObj serves the parts too, and their
+    s3:PutObject check carries the keys;
+  - a CopyObject under `x-amz-metadata-directive: REPLACE`, the directive
+    under which it stores the header's tags, 400 InvalidArgument
+    (`replaceTags`); under COPY it stores no tags from the header and adds
+    none of its keys to its s3:PutObject check, so it is served as before,
+    and only its s3:PutObjectTagging check takes the header's repeated key,
+    with several values, over which a Deny's typed or negated condition
+    holds where one value alone makes it hold ("A Deny's typed condition on
+    a repeated key holds where any of its values makes it hold, and so does
+    its negated string or ARN condition");
+  - CreateMultipartUpload, 400 InvalidArgument once the bucket is loaded
+    and before the requester is authorized (`repeatedTagKey`,
+    `op.InitMultipart.Precheck`), where it refuses every other tag header
+    that does not parse once authorized, as radosgw does
+    ([rgw_op.cc:6302](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6302),
+    [rgw_op.cc:6968](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6968));
+  - PutObjectTagging's body, 400 InvalidTag once authorized, as it refuses
+    an eleven-tag body. Its tags add no `s3:RequestObjectTag` key on either
+    gateway, so no condition reads them, repeated or not; the refusal
+    follows Amazon's rule about the set an object holds;
+  - PutBucketTagging's body, 400 InvalidTag once authorized, as it refuses
+    a body of 51 tags. Its tags add no condition key to its own check
+    either; a bucket's set reaches later checks as `s3:ResourceTag/<key>`.
+
+  A requester refused the write is told 400 rather than 403 for such a
+  header, on PutObject as for any header that does not parse, and on
+  CreateMultipartUpload; the answer depends on the header's bytes alone. The
+  POST object upload, not served yet, is to refuse its form's `tagging`
+  field the same way. A tag set radosgw stored on the same zone that repeats
+  a key, an object's or a bucket's, is still read, by GetObjectTagging,
+  GetBucketTagging and the policies, over which a Deny's typed or negated
+  condition holds where one value alone makes it hold, and is carried
+  forward as it is: a CopyObject that keeps its source's metadata, under
+  `x-amz-metadata-directive: COPY` or with no directive, copies its source's
+  set (`copyAttrs`, `internal/driver/copy.go:192`), and a
+  CompleteMultipartUpload stores the set of an upload radosgw created with
+  one (`internal/driver/mp_complete.go:423`). The s3-tests
+  `test_bucket_policy_deny_put_obj_request_tag_repeated_key`,
+  `test_put_obj_tagging_repeated_key`,
+  `test_put_obj_tagging_body_repeated_key` and
+  `test_put_bucket_tagging_repeated_key` check the refusals.
 - **A date whose time names a conversion rgw-go does not run is refused.**
   radosgw reads DeleteObject's `x-amz-delete-if-unmodified-since` and the
   admin API's date arguments, such as the usage API's `start` and `end`,

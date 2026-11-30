@@ -55,7 +55,9 @@ type initiateMultipartUploadResult struct {
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L6299 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6968 at v20.2.4),
 // but for the object-lock headers, which are read first for the policies'
-// object-lock keys (r.Lock), their refusal kept for initMultipartParams.
+// object-lock keys (r.Lock), their refusal kept for initMultipartParams, and
+// a tag header naming a key twice, refused before the requester is authorized
+// (repeatedTagKey).
 // The success is send_response's
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_s3.cc#L4029-L4055,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L4526-L4556):
@@ -69,6 +71,7 @@ func (wr *objectWrites) initMultipart(ctx context.Context, w http.ResponseWriter
 	if lerr == nil {
 		r.Lock = lock.conditions()
 	}
+	o.Precheck = func(context.Context, *op.InitMultipart) error { return repeatedTagKey(r) }
 	o.Defaults = func(context.Context, *op.InitMultipart) error { return encryptionDefaultsError(r, false) }
 	o.Params = func(ctx context.Context, o *op.InitMultipart) error {
 		return wr.initMultipartParams(ctx, r, o, lock, lerr)
@@ -96,7 +99,7 @@ func (wr *objectWrites) initMultipart(ctx context.Context, w http.ResponseWriter
 // not go together (encryptionDefaultsError, the op's Defaults): the ACL,
 // create_s3_policy's for the requester, its bucket-owner grants naming the
 // bucket's ACL owner;
-// x-amz-tagging, any refusal InvalidArgument; the object-lock headers'
+// x-amz-tagging, refused as requestTags refuses it; the object-lock headers'
 // retention and legal hold, lock or the refusal lerr, as objectLockHeaders
 // read them before the op ran, so that r.Lock gave the policies' object-lock
 // keys to its check, refused on a bucket without object lock (objectLock) and
@@ -111,9 +114,9 @@ func (wr *objectWrites) initMultipartParams(ctx context.Context, r *op.Request, 
 	}
 	o.ACL = p
 	if v, ok := op.HeaderValue(r.Header, "X-Amz-Tagging"); ok {
-		set, terr := tags.ParseHeader(v, tags.MaxObjectTags)
+		set, terr := requestTags(v)
 		if terr != nil {
-			return op.ErrInvalidArgument
+			return terr
 		}
 		o.Tags = &set
 	}
@@ -130,6 +133,22 @@ func (wr *objectWrites) initMultipartParams(ctx context.Context, r *op.Request, 
 	attrs, err := requestAttrs(r, wr.generic, false)
 	o.Attrs = attrs
 	return err
+}
+
+// repeatedTagKey refuses, InvalidArgument as requestTags refuses it, an
+// x-amz-tagging header that parses as a tag set naming a key twice, so that no
+// check of the request reads one value of the key's s3:RequestObjectTag key.
+// One that does not parse adds no tag key, and initMultipartParams refuses it
+// once the requester is authorized, as radosgw does.
+func repeatedTagKey(r *op.Request) error {
+	v, ok := op.HeaderValue(r.Header, "X-Amz-Tagging")
+	if !ok {
+		return nil
+	}
+	if set, err := tags.ParseHeader(v, tags.MaxObjectTags); err == nil && set.CheckUniqueKeys() != nil {
+		return op.ErrInvalidArgument
+	}
+	return nil
 }
 
 // copyPartResult is send_response's document for a part copied from a
@@ -241,8 +260,8 @@ func (wr *objectWrites) uploadPart(ctx context.Context, w http.ResponseWriter, r
 // by a header or by the query, is refused, and names that do not go together
 // are (readEncryption); an encryption header sent with no value is the
 // op's to refuse (op.UploadPart.EmptyEncryption), as only an upload without
-// a crypt mode is refused for it; x-amz-tagging, any refusal
-// InvalidArgument, whose tags it returns; the object-lock headers'
+// a crypt mode is refused for it; x-amz-tagging, refused as requestTags
+// refuses it, whose tags it returns; the object-lock headers'
 // retention and legal hold (objectLockHeaders), which it returns; and
 // partNumber (partNumberArg), which refuses an empty or absent one beside an
 // upload id.
@@ -257,9 +276,9 @@ func uploadPartParams(r *op.Request, o *op.UploadPart) (*tags.Set, requestLock, 
 	o.EmptyEncryption = c.emptyRefusal()
 	var set *tags.Set
 	if v, ok := op.HeaderValue(r.Header, "X-Amz-Tagging"); ok {
-		s, err := tags.ParseHeader(v, tags.MaxObjectTags)
+		s, err := requestTags(v)
 		if err != nil {
-			return nil, requestLock{}, op.ErrInvalidArgument
+			return nil, requestLock{}, err
 		}
 		set = &s
 	}
