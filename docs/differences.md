@@ -2018,6 +2018,18 @@ review and verified against the tree.
   line named `x-amz-trailer-signature`, never a trailer; a declared
   signature that is missing or differs is 403 SignatureDoesNotMatch, and no
   trailer is kept.
+  rgw-go reads `x-amz-trailer` as an HTTP list: its names are the parts of
+  the value split on "," alone, as radosgw splits it, each without the
+  spaces and tabs around it, the optional white space HTTP allows around a
+  list's member and counts as no part of one. A part that holds nothing else
+  names nothing and is dropped, as `ceph::split` drops an empty part by
+  skipping each run of delimiters
+  ([split.h:32-38](https://github.com/ceph/ceph/blob/v19.2.7/src/common/split.h#L32-L38)
+  at v19.2.7 and v20.2.4), so neither gateway ever holds an empty trailer
+  name. One reader serves the authenticator, which looks each name up in the
+  section, and the write's checksum request, which looks for a checksum's
+  name among them (`op.TrailerNames`), so the two never read different
+  names.
   radosgw instead searches the up to 255 bytes it reads after the chunk at
   the decoded length for `x-amz-trailer-signature:` and for each listed
   name anywhere, takes the text from the first match of each to the next
@@ -2090,6 +2102,62 @@ review and verified against the tree.
     `multipart_cksum_type`
     ([rgw_op.cc:4471-4472](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4471-L4472)).
     rgw-go reads no trailer from such a payload.
+  - A name the list writes with white space around it, the second member of
+    `x-amz-meta-note, x-amz-checksum-crc32c` among them: radosgw keeps that
+    white space in the name and finds no line bearing it, so a Tentacle
+    radosgw stores the checksum it computed unverified, and a payload that
+    signs its trailers fails its trailer signature, which radosgw computes
+    over the empty set of trailers it found (`docs/ceph-upstream-bugs.md`,
+    "[radosgw splits x-amz-trailer on commas alone, so a name listed after
+    white space is never
+    found](ceph-upstream-bugs.md#radosgw-splits-x-amz-trailer-on-commas-alone-so-a-name-listed-after-white-space-is-never-found)").
+    rgw-go reads the name without it, so the trailer is declared and kept:
+    its value is compared, a wrong one or a trailer the section lacks is 400
+    BadDigest with nothing stored ("A declared checksum trailer that brings
+    no value is refused"), and a payload whose client signed the trailer it
+    sent verifies where radosgw answers 403 SignatureDoesNotMatch.
+    Reading the name also moves requests **into** that refusal on the routes
+    that can carry no trailer at all: a PutObject with a plain body and
+    `x-amz-trailer: x-amz-meta-note, x-amz-checksum-crc32` declares a
+    checksum trailer whose value nothing can supply, so rgw-go answers 400
+    BadDigest and stores nothing where radosgw answers 200 at both tags:
+    without an algorithm header it builds no checksum filter and stores no
+    checksum, and with one a Tentacle radosgw stores the checksum it
+    computed, unverified, where Squid's stores none. A request written
+    without the white space has had rgw-go's answer since the rule was
+    introduced; the trim only brings this spelling under it.
+  - A repeated `x-amz-trailer`: beast sets one environment variable per
+    header field in arrival order, so radosgw reads the last instance alone,
+    on every route
+    ([rgw_asio_client.cc:36-66](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_asio_client.cc#L36-L66)
+    at v19.2.7 and v20.2.4;
+    [rgw_auth_s3.h:425-428](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.h#L425-L428),
+    [rgw_auth_s3.h:427-430](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.h#L427-L430)).
+    rgw-go refuses a SigV4 request that carries more than one instance with
+    400 InvalidArgument, whatever the payload's form, in the authenticator,
+    the one reader that sees every instance; on the CORS preflight route,
+    where no signature is compared, the refusal is made on the access key
+    id alone. HTTP reads the instances as one list, while the SigV4
+    canonical request, where one is compared, covers the last alone, so
+    reading them as one list would take names from an instance anyone on the
+    path can add to a signed request without disturbing its signature, and
+    reading the last alone would drop a checksum trailer an earlier instance
+    lists. Two instances that differ only in the case of the header's name
+    are one repetition here, since Go keys a header by its canonical
+    spelling; radosgw folds them to one environment variable as well
+    (`ys_header_mangle`,
+    [rgw_common.h:2086-2096](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.h#L2086-L2096),
+    [rgw_common.h:2080-2090](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.h#L2080-L2090)),
+    reads the last and serves the request.
+    An anonymous or SigV2 request, whose payload the authenticator reads no
+    trailer from, keeps radosgw's reading: the write's checksum request
+    reads the last instance, which is the instance a SigV2 signature covers
+    and the one radosgw reads on any route, and no trailer of such a payload
+    brings a value, so a checksum trailer it lists is refused with 400
+    BadDigest. A checksum trailer only an earlier instance lists is not read
+    at all, and that is the one place the reading stays fail-open: such a
+    write succeeds, with the checksum an algorithm header names computed and
+    stored unverified, or with no checksum at all when it names none.
 - **Some bucket sub-records are carried opaque in phase 0.**
   RGWBucketInfo's object-lock configuration and sync policy are kept as
   the encoded bytes radosgw wrote and written back unchanged; the compat

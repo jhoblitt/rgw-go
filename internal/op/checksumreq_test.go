@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -92,6 +93,80 @@ var bothReleases = []denc.Release{denc.Squid, denc.Tentacle}
 
 const checksummedBody = "a body to checksum"
 
+var _ = Describe("TrailerNames", func() {
+	// The function's contract over every list an attacker can write, which is
+	// wider than what a client can send: net/http strips a header value's
+	// leading and trailing spaces and tabs, so the entries whose white space
+	// sits at the value's ends pin the reader, not a request.
+	DescribeTable("reads the list's names, less the white space HTTP allows around a member",
+		func(list string, want []string) {
+			got, err := op.TrailerNames([]string{list})
+			Expect(err).NotTo(HaveOccurred())
+			// An empty want is no name, whether the slice was allocated or
+			// not: the allocation is the spec below's.
+			if len(want) == 0 {
+				Expect(got).To(BeEmpty())
+				return
+			}
+			Expect(got).To(Equal(want))
+		},
+		Entry("one name", "x-amz-checksum-crc32", []string{"x-amz-checksum-crc32"}),
+		Entry("two names", "x-amz-checksum-crc32,x-amz-meta-note", []string{"x-amz-checksum-crc32", "x-amz-meta-note"}),
+		Entry("a name after a comma and a space", "x-amz-meta-note, x-amz-checksum-crc32",
+			[]string{"x-amz-meta-note", "x-amz-checksum-crc32"}),
+		Entry("a name after a comma and a tab", "x-amz-meta-note,\tx-amz-checksum-crc32",
+			[]string{"x-amz-meta-note", "x-amz-checksum-crc32"}),
+		Entry("a name before a space and the comma", "x-amz-checksum-crc32 ,x-amz-meta-note",
+			[]string{"x-amz-checksum-crc32", "x-amz-meta-note"}),
+		Entry("names between spaces and tabs on both sides", " \tx-amz-checksum-crc32 \t,\t x-amz-meta-note \t",
+			[]string{"x-amz-checksum-crc32", "x-amz-meta-note"}),
+		Entry("white space inside a name, which is part of it", "x-amz checksum crc32", []string{"x-amz checksum crc32"}),
+		// ceph::split skips each run of delimiters, so radosgw never has an
+		// empty part and neither has this reader.
+		Entry("an empty member, dropped", "x-amz-checksum-crc32,", []string{"x-amz-checksum-crc32"}),
+		Entry("a member of white space alone, dropped", "x-amz-checksum-crc32, \t", []string{"x-amz-checksum-crc32"}),
+		Entry("every empty member of a list that is mostly commas", ",,x-amz-checksum-crc32,, \t,", []string{"x-amz-checksum-crc32"}),
+		Entry("an empty list, no name", "", []string{}),
+		Entry("a value of white space alone, no name", " \t", []string{}),
+		Entry("a list of commas alone, no name", ",,,,,", []string{}),
+	)
+
+	It("names nothing for a header the request does not carry", func() {
+		Expect(op.TrailerNames(nil)).To(BeNil())
+		Expect(op.TrailerNames([]string{})).To(BeNil())
+	})
+
+	// The names are sized from the list's commas before the split, so a long
+	// list costs one allocation and not the growth series append would make
+	// of 16-byte name headers, which is what an attacker-chosen list of a
+	// header's worth of commas buys. The capacity itself is not pinned.
+	It("reads a list of thirty thousand names in one allocation, not a growth series", func() {
+		list := []string{strings.Repeat("x-amz-meta-note,", 30000)}
+		var names []string
+		var err error
+		allocs := testing.AllocsPerRun(1, func() { names, err = op.TrailerNames(list) })
+		Expect(err).NotTo(HaveOccurred())
+		Expect(names).To(HaveLen(30000))
+		Expect(allocs).To(BeNumerically("<=", 2), "growing the names would take about fifteen")
+	})
+
+	// HTTP reads the instances as one list and radosgw's environment keeps
+	// the last alone, which is also the instance a SigV4 canonical request
+	// covers, so neither reading can be had without dropping names the
+	// client asked to have checked or taking names no signature fixed.
+	DescribeTable("refuses a repeated header",
+		func(values []string) {
+			names, err := op.TrailerNames(values)
+			Expect(err).To(MatchError(op.ErrInvalidArgument))
+			Expect(names).To(BeNil())
+		},
+		Entry("two instances", []string{"x-amz-checksum-crc32", "x-amz-meta-note"}),
+		Entry("two instances of the same list", []string{"x-amz-checksum-crc32", "x-amz-checksum-crc32"}),
+		Entry("an empty instance beside a list", []string{"", "x-amz-checksum-crc32"}),
+		Entry("three instances", []string{"a", "b", "c"}),
+	)
+})
+
 var _ = Describe("ChecksumForPut", func() {
 	DescribeTable("takes the algorithm field, else the one value's algorithm, and that value",
 		func(fs []string, trailers op.Trailers, want *asked) {
@@ -135,7 +210,23 @@ var _ = Describe("ChecksumForPut", func() {
 			[]string{"x-amz-checksum-algorithm", "CRC32", "x-amz-trailer", "x-amz-checksum-crc32"}, nil,
 			&asked{Type: cksum.CRC32, Expects: true, Supplied: true}),
 		Entry("nothing, for trailers that name no checksum",
-			[]string{"x-amz-trailer", "x-amz-meta-a,x-amz-checksum-type,x-amz-checksum-crc33, x-amz-checksum-crc32,"}, trailerSet{}, (*asked)(nil)),
+			[]string{"x-amz-trailer", "x-amz-meta-a,x-amz-checksum-type,x-amz-checksum-crc33, x-amz-meta-b,"}, trailerSet{}, (*asked)(nil)),
+		Entry("a checksum trailer the list names after a comma and a space",
+			[]string{"x-amz-trailer", "x-amz-meta-note, x-amz-checksum-sha256"}, trailerSet{"x-amz-checksum-sha256": "t=="},
+			&asked{Type: cksum.SHA256, Expects: true, Value: "t==", Supplied: true}),
+		Entry("a checksum trailer the list names after a comma and a tab",
+			[]string{"x-amz-trailer", "x-amz-meta-note,\tx-amz-checksum-sha256"}, trailerSet{"x-amz-checksum-sha256": "t=="},
+			&asked{Type: cksum.SHA256, Expects: true, Value: "t==", Supplied: true}),
+		Entry("a checksum trailer the list names before a space and the comma",
+			[]string{"x-amz-trailer", "x-amz-checksum-sha256 ,x-amz-meta-note"}, trailerSet{"x-amz-checksum-sha256": "t=="},
+			&asked{Type: cksum.SHA256, Expects: true, Value: "t==", Supplied: true}),
+		Entry("a checksum trailer of a list with a member of white space alone between two names",
+			[]string{"x-amz-trailer", "x-amz-checksum-sha256, \t,x-amz-meta-note"}, trailerSet{"x-amz-checksum-sha256": "t=="},
+			&asked{Type: cksum.SHA256, Expects: true, Value: "t==", Supplied: true}),
+		Entry("the last instance of a repeated x-amz-trailer, the one a SigV4 signature covers",
+			[]string{"x-amz-trailer", "x-amz-checksum-sha256", "x-amz-trailer", "x-amz-checksum-crc32"},
+			trailerSet{"x-amz-checksum-crc32": "t==", "x-amz-checksum-sha256": "s=="},
+			&asked{Type: cksum.CRC32, Expects: true, Value: "t==", Supplied: true}),
 	)
 
 	DescribeTable("refuses a request it cannot verify, before the body is read",
@@ -159,6 +250,12 @@ var _ = Describe("ChecksumForPut", func() {
 		Entry("a value field and a trailer of its algorithm", op.ErrInvalidRequest,
 			"x-amz-checksum-crc32", "a", "x-amz-trailer", "x-amz-checksum-crc32"),
 		Entry("two checksum trailers", op.ErrInvalidRequest, "x-amz-trailer", "x-amz-checksum-crc32,x-amz-checksum-sha1"),
+		Entry("two checksum trailers the list writes with white space between them", op.ErrInvalidRequest,
+			"x-amz-trailer", "x-amz-checksum-crc32 , x-amz-checksum-sha1"),
+		Entry("a checksum trailer the list names after a comma and a space, of another algorithm than the algorithm field's",
+			op.ErrInvalidRequest, "x-amz-checksum-algorithm", "CRC32", "x-amz-trailer", "x-amz-meta-note, x-amz-checksum-sha1"),
+		Entry("a checksum trailer the list names after a comma and a space, of a type rgw-go does not compute",
+			op.ErrInvalidArgument, "x-amz-trailer", "x-amz-meta-note, x-amz-checksum-blake3"),
 		Entry("a refused name beside a value it does not refuse", op.ErrInvalidArgument,
 			"x-amz-checksum-crc32", "a", "x-amz-checksum-md5", "b"),
 	)
@@ -526,10 +623,22 @@ func (f *writeFixture) initChecksumUpload(ctx context.Context, kv ...string) str
 type trailerCase struct {
 	// trailers are the request's, for the write's body.
 	trailers func(body []byte) op.Trailers
+	// list is the request's x-amz-trailer, the trailer's name alone when
+	// empty.
+	list string
 	// early has the store ask for the value before it reads the body.
 	early bool
 	// want is the write's refusal, nil when the value is verified and stored.
 	want error
+}
+
+// fields is the field lookup of a write that lists c's trailer.
+func (c trailerCase) fields() func(string) (string, bool) {
+	list := c.list
+	if list == "" {
+		list = "x-amz-checksum-crc32c"
+	}
+	return checksumFields("x-amz-trailer", list)
 }
 
 func trailerCases() []TableEntry {
@@ -551,13 +660,23 @@ func trailerCases() []TableEntry {
 			trailerCase{trailers: func([]byte) op.Trailers { return nil }, want: op.ErrBadDigest}),
 		Entry("the right value, asked for by a store before the body has ended, BadDigest",
 			trailerCase{trailers: crc32c(""), early: true, want: op.ErrBadDigest}),
+		// A list written as HTTP allows: the trailer is declared, so its
+		// value is compared and a write that cannot be verified stores
+		// nothing, where radosgw finds no value and stores its own checksum
+		// unverified (docs/ceph-upstream-bugs.md, "radosgw splits
+		// x-amz-trailer on commas alone, so a name listed after white space
+		// is never found").
+		Entry("the value the trailers hold for a name the list writes after a comma and a space, verified",
+			trailerCase{list: "x-amz-meta-note, x-amz-checksum-crc32c", trailers: crc32c("")}),
+		Entry("a value the trailers hold for such a name that is not the body's, BadDigest",
+			trailerCase{list: "x-amz-meta-note, x-amz-checksum-crc32c", trailers: crc32c("other"), want: op.ErrBadDigest}),
+		Entry("such a name the payload never sent a trailer for, BadDigest",
+			trailerCase{list: "x-amz-meta-note, x-amz-checksum-crc32c", trailers: func([]byte) op.Trailers { return trailerSet{} }, want: op.ErrBadDigest}),
+		Entry("such a name after a tab, whose value is not the body's, BadDigest",
+			trailerCase{list: "x-amz-meta-note,\tx-amz-checksum-crc32c", trailers: crc32c("other"), want: op.ErrBadDigest}),
+		Entry("such a name before a space and the comma, verified",
+			trailerCase{list: "x-amz-checksum-crc32c ,x-amz-meta-note", trailers: crc32c("")}),
 	}
-}
-
-// crc32cTrailer is the field lookup of a request that lists the trailer
-// x-amz-checksum-crc32c.
-func crc32cTrailer() func(string) (string, bool) {
-	return checksumFields("x-amz-trailer", "x-amz-checksum-crc32c")
 }
 
 var _ = Describe("a checksum value from a trailer", func() {
@@ -570,7 +689,7 @@ var _ = Describe("a checksum value from a trailer", func() {
 			}
 			o := &op.PutObject{
 				Body: bytes.NewReader(body), Size: int64(len(body)), ACL: acl.DefaultPolicy(f.alice.Owner, "Alice"),
-				ChecksumField: crc32cTrailer(),
+				ChecksumField: c.fields(),
 			}
 			r := f.req(http.MethodPut, "plain", "k")
 			r.Trailers = c.trailers(body)
@@ -597,7 +716,7 @@ var _ = Describe("a checksum value from a trailer", func() {
 				f.env.Multipart = askEarlyParts{f.store}
 			}
 			o := f.partOf(id, 1, "")
-			o.Body, o.Size, o.ChecksumField = bytes.NewReader(body), int64(len(body)), crc32cTrailer()
+			o.Body, o.Size, o.ChecksumField = bytes.NewReader(body), int64(len(body)), c.fields()
 			r := f.req(http.MethodPut, "plain", "k")
 			r.Trailers = c.trailers(body)
 			err := op.Run(ctx, o, r)

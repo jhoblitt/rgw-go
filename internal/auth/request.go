@@ -131,6 +131,17 @@ func (rv *requestView) header(name string) (string, bool) {
 	return vs[len(vs)-1], true
 }
 
+// headerValues is every instance of a header, in the order sent, where
+// header answers the last alone, as radosgw's environment holds it. It is
+// the aws-chunked trailer list's reading, which op.TrailerNames refuses when
+// a request carries more than one instance; a signature covers the last
+// instance either way (canonicalHeadersV4 signs through header). Host and
+// Transfer-Encoding, which header answers from outside the map, are not
+// asked for here.
+func (rv *requestView) headerValues(name string) []string {
+	return rv.req.Header.Values(name)
+}
+
 // contentLength is the request's Content-Length, -1 for a chunked transfer
 // encoding.
 func (rv *requestView) contentLength() int64 { return rv.req.ContentLength }

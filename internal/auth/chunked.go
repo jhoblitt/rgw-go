@@ -52,8 +52,8 @@ type chunkedParams struct {
 	seedSignature string
 	signingKey    []byte // signingKeyV4(secret, scope)
 	class         payloadClass
-	// trailerNames is x-amz-trailer split on ","; only these headers enter
-	// the trailer map.
+	// trailerNames is x-amz-trailer's list as op.TrailerNames reads it; only
+	// a section line whose name is one of these enters the trailer map.
 	trailerNames []string
 	// decoded is x-amz-decoded-content-length, the payload's length, as
 	// RGWPutObj_ObjStore::get_data takes it
@@ -430,6 +430,11 @@ func trailerStringToSign(date, scope, finalChunkSig, canonicalTrailers string) s
 // x_amz_trailer is set
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L1681-L1683 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L1636-L1638 at v20.2.4).
+// The names it looks for are op.TrailerNames's reading of the list, so the
+// white space HTTP allows around a list's member is no part of a name, where
+// radosgw keeps it and then finds no line bearing it
+// (docs/ceph-upstream-bugs.md, "radosgw splits x-amz-trailer on commas
+// alone, so a name listed after white space is never found").
 // The section is read as lines that end in CRLF, each split at its first
 // colon into a name and an untrimmed value. The first line named
 // x-amz-trailer-signature declares the signature, and the first line bearing
@@ -463,9 +468,10 @@ func (r *chunkedReader) trailers(section []byte, finalChunkSig string) (map[stri
 			if !haveDeclared {
 				declared, haveDeclared = value, true
 			}
-		// trailerNames holds an empty name for each empty part of
-		// x-amz-trailer, which ceph::split drops (common/split.h at both
-		// tags).
+		// op.TrailerNames drops a part of x-amz-trailer that names nothing,
+		// as ceph::split drops an empty part (common/split.h at both tags),
+		// so no empty name is ever listed; the guard keeps a section line
+		// with an empty name out of the trailers even if one were.
 		case name != "" && slices.Contains(r.p.trailerNames, name):
 			if _, seen := listed[name]; !seen {
 				listed[name] = value

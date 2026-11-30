@@ -37774,7 +37774,8 @@ Every new entry adds its row to this table, in document order.
 
 - **Kind:** defect, not security-relevant: an integrity check a client
   asked for is skipped while the write succeeds. Unreproduced on radosgw:
-  derived from the source, and seen on rgw-go, which mirrors it.
+  derived from the source, and seen on rgw-go, which mirrored it until the
+  change the rgw-go line below records.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - `extract_trailing_headers` splits `x-amz-trailer` with
     `ceph::split(x_amz_trailer, ",")` and searches the trailer section for
@@ -37797,13 +37798,17 @@ Every new entry adds its row to this table, in document order.
     and
     "[radosgw verifies no checksum value sent without an algorithm header](#radosgw-verifies-no-checksum-value-sent-without-an-algorithm-header)".
 - **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** reproduces it. Its authenticator and its op both split the
-  list on "," alone and use each name as it stands
-  (`internal/auth/payload.go`, `internal/auth/chunked.go`; `trailerValues`,
-  `internal/op/checksumreq.go`), so such a trailer is not taken for
-  declared, and the refusal of a declared trailer that brings no value
-  (`docs/differences.md`, "A declared checksum trailer that brings no value
-  is refused") does not reach it. A numbered plan task will change it.
+- **rgw-go:** does not reproduce it. One reader splits the list on ","
+  alone and takes each name without the spaces and tabs around it
+  (`op.TrailerNames`, `internal/op/checksumreq.go`), and it serves both the
+  authenticator, which looks the name up in the trailer section
+  (`internal/auth/payload.go`, `internal/auth/chunked.go`), and the write's
+  checksum request (`trailerValues`), so such a trailer is taken for
+  declared and the refusal of a declared trailer that brings no value
+  reaches it (`docs/differences.md`, "A declared checksum trailer that
+  brings no value is refused", and "aws-chunked trailer sections are read
+  line by line" for the reading and for a repeated header). It reproduced
+  it until that task.
 - **Upstream:** pending.
 - **Found:** the adversarial sweep of encryption and integrity,
   2026-11-21; seen on rgw-go on both releases, and derived from the source

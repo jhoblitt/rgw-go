@@ -25,8 +25,12 @@ const (
 )
 
 // decodedContentLengthHeader carries an aws-chunked payload's length once
-// its framing is removed.
-const decodedContentLengthHeader = "x-amz-decoded-content-length"
+// its framing is removed, and trailerListHeader the names of the trailers
+// its section carries.
+const (
+	decodedContentLengthHeader = "x-amz-decoded-content-length"
+	trailerListHeader          = "x-amz-trailer"
+)
 
 // payloadKind is the completer get_auth_data_v4 builds.
 type payloadKind uint8
@@ -154,7 +158,25 @@ func (r *hashReader) Read(p []byte) (int, error) {
 // https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_auth_s3.cc#L1532-L1548 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L1509-L1525 at v20.2.4).
 // Only a payload whose x-amz-content-sha256 ends in TRAILER has trailers.
+//
+// The trailer list is read for every SigV4 request, whatever its payload's
+// form, so that a request carrying x-amz-trailer more than once is refused
+// here, where every instance is in view: the op sees the last instance alone
+// (op.TrailerNames, trailerValues, internal/op/checksumreq.go). The last
+// instance is also the one the canonical request covers
+// (canonicalHeadersV4) where a signature is compared at all, so a reader
+// that combined the instances would take names from an instance an on-path
+// attacker could prepend to a signed request without disturbing its
+// signature. On the preflight route no signature is compared (isPreflight,
+// internal/auth/verifier.go), so there the list is read, and a repetition
+// refused, on the access key id alone; that is also where the reading's
+// cost is bounded rather than paid for by a verified caller
+// (op.TrailerNames).
 func (d *authData) completer(rv *requestView, secret string) (body io.Reader, contentLength int64, trailers op.Trailers, err error) {
+	trailerNames, err := op.TrailerNames(rv.headerValues(trailerListHeader))
+	if err != nil {
+		return nil, 0, nil, err
+	}
 	switch d.payload.kind {
 	case payloadSingle:
 		return newHashReader(rv.req.Body, d.payloadHash), rv.contentLength(), nil, nil
@@ -166,10 +188,6 @@ func (d *authData) completer(rv *requestView, secret string) (body io.Reader, co
 		decoded := parseContentLength(v)
 		if decoded < 0 {
 			return nil, 0, nil, fmt.Errorf("%w: malformed %s", op.ErrInvalidArgument, decodedContentLengthHeader)
-		}
-		var trailerNames []string
-		if t, ok := rv.header("x-amz-trailer"); ok {
-			trailerNames = strings.Split(t, ",")
 		}
 		r := newChunkedReader(rv.req.Body, chunkedParams{
 			date: d.v4.date, scope: d.v4.scope, seedSignature: d.signature,

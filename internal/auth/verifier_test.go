@@ -483,6 +483,55 @@ var _ = Describe("Verifier", func() {
 			Expect(fmt.Sprintf("%T", res.Trailers)).To(Equal("<nil>"), "a signed single chunk")
 		})
 
+		// The trailer list as HTTP writes one: the white space around a
+		// member is no part of the name (docs/ceph-upstream-bugs.md,
+		// "radosgw splits x-amz-trailer on commas alone, so a name listed
+		// after white space is never found").
+		DescribeTable("offers a trailer the list names with white space around the name",
+			func(ctx SpecContext, listed string) {
+				req := unsignedPut(ctx, streamingUnsignedTrailer, helloWorldTrailerBody)
+				req.Header.Set("X-Amz-Decoded-Content-Length", "11")
+				req.Header.Set("X-Amz-Trailer", listed)
+				res, err := v.Authenticate(ctx, signedAs(ctx, req, "alice"), anyPayload)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(io.ReadAll(res.Body)).To(Equal([]byte("hello world")))
+				got, ok := res.Trailers.Trailer("x-amz-checksum-crc32")
+				Expect([]any{got, ok}).To(Equal([]any{"DUoRhQ==", true}))
+			},
+			Entry("after a comma and a space", "x-amz-meta-note, x-amz-checksum-crc32"),
+			Entry("after a comma and a tab", "x-amz-meta-note,\tx-amz-checksum-crc32"),
+			Entry("before a space and the comma", "x-amz-checksum-crc32 ,x-amz-meta-note"),
+		)
+
+		// Prepending the instance after the request is signed leaves the
+		// signature valid, since the canonical request covers the last
+		// instance alone; the authenticator refuses the repetition rather
+		// than read names from an instance no signature fixed.
+		It("refuses a request that carries x-amz-trailer twice, which HTTP reads as one list", func(ctx SpecContext) {
+			trailerPut := func() *http.Request {
+				req := unsignedPut(ctx, streamingUnsignedTrailer, helloWorldTrailerBody)
+				req.Header.Set("X-Amz-Decoded-Content-Length", "11")
+				req.Header.Set("X-Amz-Trailer", "x-amz-checksum-crc32")
+				return signedAs(ctx, req, "alice")
+			}
+			res, err := v.Authenticate(ctx, trailerPut(), anyPayload)
+			Expect(err).NotTo(HaveOccurred(), "the one-instance request authenticates")
+			Expect(res.Trailers).NotTo(BeNil())
+
+			repeated := trailerPut()
+			repeated.Header["X-Amz-Trailer"] = append([]string{"x-amz-checksum-sha256"}, repeated.Header["X-Amz-Trailer"]...)
+			_, err = v.Authenticate(ctx, repeated, anyPayload)
+			Expect(err).To(MatchError(op.ErrInvalidArgument))
+
+			// The refusal holds for a payload that carries no trailer at all.
+			plain := unsignedPut(ctx, helloSHA256, "hello")
+			plain.Header.Set("X-Amz-Trailer", "x-amz-checksum-crc32")
+			single := signedAs(ctx, plain, "alice")
+			single.Header["X-Amz-Trailer"] = append([]string{"x-amz-checksum-sha256"}, single.Header["X-Amz-Trailer"]...)
+			_, err = v.Authenticate(ctx, single, anyPayload)
+			Expect(err).To(MatchError(op.ErrInvalidArgument))
+		})
+
 		It("hands over no body for an unsigned payload", func(ctx SpecContext) {
 			res, err := v.Authenticate(ctx, put(ctx, "UNSIGNED-PAYLOAD", "hello"), anyPayload)
 			Expect(err).NotTo(HaveOccurred())
