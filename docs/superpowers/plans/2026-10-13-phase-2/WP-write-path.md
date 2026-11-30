@@ -1814,6 +1814,93 @@ its allocation bound was written), on main, and numbered here (PP-12).
   defect.
 - **Depends on:** nothing. **PR:** one. **Brief:** about 20 lines.
 
+### Task WP-39: compression, whether a later stream is held to the first stream's zlib window
+
+WP-38's review raised it as its I3. Outside WP-38's change, and numbered here because PP-12 forbids
+a ledger line being a finding's only record.
+
+- **Layer:** compression. **Cluster:** no.
+- **Files:** `internal/compression/` — the zlib decode path and its specs; `docs/differences.md`.
+- **Security boundary:** yes. A stored block's bytes decide what the decompressor does, and an object
+  can be written by one party and read by another, so the window a header claims is untrusted input.
+  Adversarial review applies.
+- **Why:**
+  - rgw-go reads a compressed object as a sequence of blocks. The question is whether a block after
+    the first may declare a different zlib window than the first did, and what rgw-go does when one
+    does.
+  - It matters because it changes **what rgw-go accepts**: holding every later stream to the first
+    stream's window refuses objects radosgw would serve, and accepting any window per block serves
+    objects whose block map and window disagree.
+  - `docs/differences.md` already records the neighbouring case — where zlib widens 8 bits to 9, the
+    stream's header says 9, and both gateways refuse it (`docs/ceph-upstream-bugs.md`,
+    "compressor_zlib_winsize 8 writes zlib blocks radosgw cannot read").
+- **Decision:** rgw-go accepts what radosgw accepts, per block, and the task's first job is to
+  establish from the Ceph source at both floors what radosgw actually does — whether its
+  decompressor is reinitialised per block or carries the first block's window. Reason: parity is the
+  contract, and this is a read path where refusing a readable object loses a user's data access.
+  Rejected: picking the stricter rule for safety, which would make rgw-go unable to read objects
+  radosgw wrote.
+- **Behaviour:**
+  1. A multi-block object whose later blocks declare the same window reads as it does today.
+  2. A multi-block object whose later blocks declare a different window reads exactly as radosgw
+     reads it, with the source citation that establishes what that is.
+  3. A block whose declared window is one neither gateway supports still fails the read, as the
+     recorded difference says.
+- **Seams:** the per-block decode entry in `internal/compression/`.
+- **Specs:** a multi-block fixture with a differing window, asserting rgw-go's answer matches the
+  cited radosgw behaviour; the existing single-window specs still green, per release.
+- **s3-tests (PP-19):** a test only if the fixture can be produced through S3; a window is chosen by
+  the writer's configuration, so the task may have to state that it cannot and why.
+- **Exclusions and registry:** `docs/differences.md` gains or extends the zlib entry;
+  `docs/ceph-upstream-bugs.md` gains an entry if radosgw's own behaviour here is incoherent.
+- **Depends on:** WP-37 and WP-38 merged. **PR:** one. **Brief:** about 20 lines.
+
+### Task WP-40: s3 and authz, every path that can name a tag key twice is pinned
+
+WP-31's review found it. Outside WP-31's change, and numbered here because PP-12 forbids a ledger
+line being a finding's only record.
+
+- **Layer:** s3 and authz. **Cluster:** no.
+- **Files:** the tag-carrying request paths in `internal/s3/` and their specs; `internal/authz/env.go`
+  only if the enumeration finds a gap it must close.
+- **Security boundary:** yes. This is an authorization invariant: which value a policy condition sees
+  for a key the request names twice. Adversarial review applies.
+- **Why:**
+  - The invariant is that no check of a request ever reads one value of a key the request names
+    twice, so a policy that allows on `s3:RequestObjectTag` cannot be satisfied by a second value the
+    rest of the request ignores.
+  - It used to rest on both sides performing the same parse. It no longer does: `requestTagKeys`
+    (`internal/authz/env.go:708`) does not call `CheckUniqueKeys`, so the invariant now rests
+    entirely on a repeated key being refused **before** `VerifyPermission` — and the comment beside
+    it says so instead of the old claim.
+  - That refusal exists in exactly one place: `repeatedTagKey` (`internal/s3/multipart.go:143`),
+    whose only caller is the multipart-initiate precheck (`internal/s3/multipart.go:74`). Every
+    other path that can introduce a tag key into the authorization environment rests on an
+    assumption nobody has pinned.
+- **Decision:** enumerate every request that can put a tag key into the authorization environment —
+  the tagging header, the tagging sub-resource, a copy's tagging directive, the attributes path, a
+  part upload — and for each, pin the answer with a spec; close any that is not already refused
+  before authorization. Reason: an authorization invariant resting on an unpinned assumption is one
+  refactor away from silently inverting, and this one already changed shape once. Rejected: adding
+  the check at the authz seam instead, which fixes the symptom at the cost of answering a different
+  status than radosgw for every one of these paths.
+- **Behaviour:**
+  1. For every enumerated path, a request naming a tag key twice is refused before any policy
+     condition reads a value of that key, and the task's report lists the paths and their answers.
+  2. The status each path answers is radosgw's, cited per path. `repeatedTagKey`'s existing answer,
+     InvalidArgument, is the precedent, not automatically the right answer elsewhere.
+  3. A request whose tagging does not parse adds no tag key, and is refused once the requester is
+     authorized, as radosgw does — today's behaviour, which must not change.
+- **Seams:** the per-op precheck hook the multipart path already uses, and `requestTagKeys`.
+- **Specs:** one per enumerated path, asserting the refusal happens before authorization — a spec
+  that merely asserts the status would pass on a build where the order inverted. Per release.
+- **s3-tests (PP-19):** a test for each path whose repeated key is expressible through S3; the header
+  form is, so at least one is.
+- **Exclusions and registry:** `docs/differences.md` gains a line per path whose answer differs from
+  radosgw's, extending WP-31's existing entry rather than duplicating it.
+- **Depends on:** WP-31 merged. **PR:** one, or one per path group if the enumeration is large
+  (PP-13). **Brief:** about 20 lines.
+
 ## Order
 
 Everything starts after the index's deferred benchmark run and the shared tasks it names.
@@ -1836,6 +1923,7 @@ Everything starts after the index's deferred benchmark run and the shared tasks 
 | any time | WP-33, WP-35, WP-36, WP-37, WP-38 | nothing |
 | after WP-33 | WP-34 | WP-33 |
 | cluster, one at a time | WP-24, WP-15, WP-14 | WP-19 and WP-21; WP-8 to WP-11 and WP-13; WP-6 to WP-13, WP-22, T-1, and BC-34 or the POST line deselected |
+| late | WP-39, WP-40 | WP-37 and WP-38 merged; WP-31 merged |
 
 - Wave 1 is wider than the subagent budget allows at once; the controller starts WP-10 (a),
   WP-1 and WP-16, which unblock the most.

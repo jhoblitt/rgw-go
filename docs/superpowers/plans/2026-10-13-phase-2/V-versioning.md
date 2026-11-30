@@ -4267,6 +4267,51 @@ to the rgw-bug-reproduction session (PP-4).
   rule fixes no order there; it must merge one after the other with V34, which changes the same
   placement for its link. **PR:** one. **Brief:** about 45 lines.
 
+### Task V36: driver, what a multipart abort answers when a modification is pending
+
+V25's round-4 re-review found it. Accepted with no action inside V25 because changing the code
+touches every refusal in the abort path and its entry, which is more than that PR's change.
+Numbered here because PP-12 forbids a ledger line being a finding's only record.
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `internal/driver/mp_abort.go` and the refusals it reaches, their specs, and the entry
+  that maps them; `docs/differences.md`.
+- **Security boundary:** yes — the abort path is reached by an untrusted request, and V25 is why
+  this file is sensitive. Adversarial review applies.
+- **Why:**
+  - V25 made the abort refuse rather than proceed when it finds the upload's state modified under
+    it, and every such refusal answers **500**. V25's own review established that the path cannot
+    answer 409: `errNotRemovable` intercepts `ECANCELED` before `op.FromRADOS` could map it, so
+    every refusal in that path is 500. (This was asserted wrongly once, in V25's first differences
+    bullet and in the controller's ruling text, before the re-review checked it. Do not restate the
+    409 claim.)
+  - 503 is the file's own idiom for retry-later, and a pending modification is exactly that: the
+    client's correct response is to retry, which 500 does not say and 503 does.
+  - What makes this a task rather than a one-line change is the blast radius: the code reaches these
+    refusals from several arms, and the entry maps them for the whole path, so changing one changes
+    what the others answer too.
+- **Decision:** the pending-modification arm answers **503** and the other refusals keep 500, if and
+  only if the task can separate them without widening what 503 covers. Reason: a retryable condition
+  should say so, and 503 is the idiom already in the file. If the arms cannot be separated cleanly,
+  the answer stays 500 everywhere and `docs/differences.md` records why — a half-done split that
+  makes an unretryable failure look retryable is worse than the status quo.
+- **Behaviour:**
+  1. An abort that finds a modification pending answers 503, and a client that retries after the
+     modification lands succeeds.
+  2. Every other refusal in the path answers what it answers today.
+  3. No answer leaves the head in place with its parts retired — V25's invariant, which this must
+     not disturb, and which its 15 probe specs assert.
+  4. A write in the abort's window still turns a 204 into a refusal, never a refusal into a 204 and
+     never into a removal.
+- **Seams:** `errNotRemovable` and the entry that maps the path's errors.
+- **Specs:** the pending-modification arm asserting 503; each other refusal asserting its own code;
+  V25's probe specs still green, per release.
+- **s3-tests (PP-19):** a test that an abort racing a modification answers a retryable status, if the
+  race can be driven from s3-tests at all; if it cannot, the task says so rather than deferring it.
+- **Exclusions and registry:** `docs/differences.md` records the status rgw-go answers where radosgw
+  answers otherwise, and drops V25's 409 claim if any of it survives.
+- **Depends on:** V25 merged. **PR:** one. **Brief:** about 20 lines.
+
 ## Order
 
 At most three implementers at once. A wave starts when the tasks it depends on have merged;
@@ -4289,6 +4334,7 @@ recordings land one at a time through the controller.
 | 11 | V16, then V15a, then V17, then V18, then V19, then V20, then V15b, then V15c, then V21, then V22, then V23, then V24, then V25, then V26, then V27, then V28, then V29, then V30, then V31 | everything above, WP-22 |
 | sweep | V32 | nothing: it changes no OLH code and can start at once |
 | after V25 | V33, V34, V35 | V25, whose read, wait, compare list and record V33 uses, whose entry read, compare and give-way record V34's link carries, and whose rule that a record keeps its OLH tag V35's placement rests on |
+| late | V36 | V25 merged |
 
 - V28 ships as two PRs, its delete side and then its write side (its Behaviour 7, added
   2026-11-28). V31, which depends on V28's guard, waits for the delete side alone.
