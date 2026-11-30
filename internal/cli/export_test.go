@@ -25,6 +25,7 @@ var (
 	ResourcePaths   = resourcePaths
 	S3Config        = s3Config
 	GatewayConfigs  = gatewayConfigs
+	MaxMetricsBody  = maxMetricsBody
 	ServeAndRun     = serveAndRun
 	WatchRADOS      = watchRADOS
 	WatchStore      = watchStore

@@ -3,10 +3,15 @@ package cli_test
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
+	"reflect"
+	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -60,6 +65,22 @@ func metricsAddr(ctx context.Context, d cli.MetricsDeadlines) string {
 	Expect(err).NotTo(HaveOccurred())
 	serveMetricsOn(ctx, ln, d, metrics.New())
 	return ln.Addr().String()
+}
+
+// symbolize posts body to the symbol lookup on addr and returns the response
+// and its body.
+func symbolize(ctx context.Context, addr, body string) (*http.Response, string) {
+	GinkgoHelper()
+	c := dialMetrics(ctx, addr)
+	Expect(c.SetDeadline(time.Now().Add(generous))).To(Succeed())
+	sendOn(c, "POST /debug/pprof/symbol HTTP/1.1\r\nHost: m\r\nContent-Length: "+strconv.Itoa(len(body))+"\r\n\r\n")
+	sendOn(c, body)
+	res, err := http.ReadResponse(bufio.NewReader(c), nil)
+	Expect(err).NotTo(HaveOccurred())
+	DeferCleanup(res.Body.Close)
+	read, err := io.ReadAll(res.Body)
+	Expect(err).NotTo(HaveOccurred())
+	return res, string(read)
 }
 
 // dialMetrics dials addr, closing the connection when the spec ends.
@@ -262,6 +283,31 @@ var _ = Describe("the metrics listener's deadlines", func() {
 			Eventually(closed).WithTimeout(bounded+2*margin).WithPolling(metricsPoll).Should(Receive(&at),
 				"the server held the connection, and the goroutine writing to it, past its write timeout")
 			endedBounded(at.Sub(began))
+		})
+	})
+
+	// The deadlines bound a request body in time; its size is bounded by
+	// maxMetricsBody, since pprof.Symbol reads the whole body and buffers a
+	// line naming the symbol for every program counter in it.
+	Describe("the request body cap", func() {
+		It("refuses a body over the cap, having buffered no line for the counters in it", func(ctx SpecContext) {
+			Expect(cli.MaxMetricsBody).To(BeNumerically("<=", 1<<20), "the spec posts the cap and a kibibyte more")
+			addr := metricsAddr(ctx, cli.MetricsDeadlines{Header: generous, Read: generous, Write: generous, Idle: generous})
+			// A counter of zero names no symbol, so a line for each would
+			// be the handler's doing and not this body's size.
+			res, read := symbolize(ctx, addr, strings.Repeat("0+", (cli.MaxMetricsBody+(1<<10))/2))
+			Expect(res).To(HaveHTTPStatus(http.StatusOK))
+			Expect(read).To(ContainSubstring("reading request: http: request body too large"))
+			Expect(read).To(HaveLen(len("num_symbols: 1\nreading request: http: request body too large\n")))
+		})
+
+		It("answers a lookup under the cap with the symbol for the counter it names", func(ctx SpecContext) {
+			addr := metricsAddr(ctx, cli.MetricsDeadlines{Header: generous, Read: generous, Write: generous, Idle: generous})
+			pc := reflect.ValueOf(block).Pointer()
+			res, read := symbolize(ctx, addr, fmt.Sprintf("%#x+", pc))
+			Expect(res).To(HaveHTTPStatus(http.StatusOK))
+			Expect(read).To(HavePrefix("num_symbols: 1\n"))
+			Expect(read).To(ContainSubstring(runtime.FuncForPC(pc).Name()), "the cap leaves a lookup of a few counters alone")
 		})
 	})
 })

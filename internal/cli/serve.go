@@ -922,23 +922,26 @@ type serverDeadlines struct {
 
 // metricsDeadlines bound every read and write the metrics listener makes.
 // Nothing legitimate sends it a body but pprof.Symbol's list of program
-// counters (net/http/pprof/pprof.go:209-211 at go1.27.3), so the 10 s the
-// header read had is the whole read budget, and a kept-alive connection
-// waits no longer than that between requests: a scraper reconnects, where a
-// peer that opened a connection and went quiet is gone.
+// counters (net/http/pprof/pprof.go:200-201 and :209-237 at go1.27.3), so
+// the 10 s the header read had is the whole read budget, and a kept-alive
+// connection waits no longer than that between requests: a scraper
+// reconnects, where a peer that opened a connection and went quiet is gone.
 //
-// The write budget is the one number no endpoint bounds for itself. It has
-// to cover the largest response the listener writes, /debug/pprof/goroutine
-// with debug=2, measured at 5.5 KiB a goroutine with 40 frames each: 5.8 MB
-// with radosgw's default rgw_max_concurrent_requests of 1024 requests in
-// flight
+// The write budget is the one number no endpoint bounds for itself, and two
+// responses contend for it. One is /debug/pprof/goroutine with debug=2,
+// measured at 5.5 KiB a goroutine with 40 frames each: 5.8 MB with radosgw's
+// default rgw_max_concurrent_requests of 1024 requests in flight
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/common/options/rgw.yaml.in#L3471-L3477 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/common/options/rgw.yaml.in#L3650-L3656 at v20.2.4),
-// 23 MB with 4096, produced in 66 ms and 355 ms (go1.27.3, 2026-11-30). Two
-// minutes takes the 23 MB dump at 193 KB/s and the 5.8 MB one at 48 KB/s,
-// under any link an operator reads a gateway's stacks over, and still bounds
-// a peer that asks for a response and never reads it, which would otherwise
-// hold a connection and its goroutine for as long as it stayed silent.
+// 23 MB with 4096, produced in 66 ms and 355 ms (go1.27.3, 2026-11-30). The
+// other is a symbol lookup filled with program counters, maxMetricsBody
+// times the length of a symbol line over the counter that names it: 8.4x for
+// names as long as rgw-go's, so about 8.9 MB.
+//
+// Two minutes takes 23 MB at 193 KB/s and 5.8 MB at 48 KB/s, under any link
+// an operator reads a gateway's stacks over, and still bounds a peer that
+// asks for a response and never reads it, which would otherwise hold a
+// connection and its goroutine for as long as it stayed silent.
 var metricsDeadlines = serverDeadlines{
 	header: 10 * time.Second,
 	read:   10 * time.Second,
@@ -946,9 +949,22 @@ var metricsDeadlines = serverDeadlines{
 	idle:   10 * time.Second,
 }
 
+// maxMetricsBody bounds a request body the metrics listener reads, which the
+// deadlines bound in time alone. Only pprof.Symbol reads one, and it buffers
+// a line naming the symbol for every program counter the body holds, so the
+// body's size is the response's: a counter repeated to fill 16 MiB came back
+// as 142 MB and took 645 MB of heap with it (go1.27.3, 2026-11-30), from one
+// request. 1 MiB is what net/http already allows the same lookup's other
+// form, where the counters ride in the query (DefaultMaxHeaderBytes,
+// net/http/server.go:935-938 at go1.27.3), so both forms answer for the same
+// size, and a few thousand counters, which is what a caller asks after,
+// are tens of kilobytes written out, more than an order inside it.
+const maxMetricsBody = 1 << 20
+
 // serveMetrics serves reg at /metrics and net/http/pprof at /debug/pprof/ on
 // ln until ctx ends, then drains for up to the frontend's DrainTimeout. Every
-// read and write it makes is bounded by d.
+// read and write it makes is bounded by d, and every request body by
+// maxMetricsBody.
 func serveMetrics(ctx context.Context, g *errgroup.Group, ln net.Listener, reg *metrics.Registry,
 	d serverDeadlines,
 ) {
@@ -960,7 +976,7 @@ func serveMetrics(ctx context.Context, g *errgroup.Group, ln net.Listener, reg *
 	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
 	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
 	srv := &http.Server{
-		Handler:           mux,
+		Handler:           http.MaxBytesHandler(mux, maxMetricsBody),
 		ReadHeaderTimeout: d.header,
 		ReadTimeout:       d.read,
 		WriteTimeout:      d.write,
