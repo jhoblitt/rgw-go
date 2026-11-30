@@ -45,21 +45,13 @@ type MetricsDeadlines struct {
 	Idle   time.Duration
 }
 
-// MetricsListenerDeadlines are the deadlines serveMetrics gives the metrics
-// listener, the ones a deployment runs under.
-var MetricsListenerDeadlines = MetricsDeadlines{
-	Header: metricsDeadlines.header,
-	Read:   metricsDeadlines.read,
-	Write:  metricsDeadlines.write,
-	Idle:   metricsDeadlines.idle,
-}
-
 // ServeMetricsWithin is the metrics listener under d, so that a spec can
 // outlast a deadline without waiting out the production one.
 func ServeMetricsWithin(ctx context.Context, g *errgroup.Group, ln net.Listener, reg *metrics.Registry,
 	d MetricsDeadlines,
-) {
-	serveMetricsWithin(ctx, g, ln, reg, serverDeadlines{header: d.Header, read: d.Read, write: d.Write, idle: d.Idle})
+) *http.Server {
+	return serveMetricsWithin(ctx, g, ln, reg,
+		serverDeadlines{header: d.Header, read: d.Read, write: d.Write, idle: d.Idle})
 }
 
 // NewRouter is the handler serve puts behind the frontend: s3h, nil when S3

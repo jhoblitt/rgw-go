@@ -74,17 +74,17 @@ func metricsAddr(ctx context.Context, d cli.MetricsDeadlines) string {
 	return ln.Addr().String()
 }
 
-// servedMetricsAddr serves a metrics listener the way serve does, under the
-// deadlines serve gives it, until the spec ends, and returns its address.
-func servedMetricsAddr(ctx context.Context) string {
+// servedMetricsServer serves a metrics listener the way serve does, until
+// the spec ends, and returns the server serve composed for it.
+func servedMetricsServer(ctx context.Context) *http.Server {
 	GinkgoHelper()
 	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
 	Expect(err).NotTo(HaveOccurred())
 	serveCtx, cancel := context.WithCancel(ctx)
 	g, gctx := errgroup.WithContext(serveCtx)
-	cli.ServeMetrics(gctx, g, ln, metrics.New())
+	srv := cli.ServeMetrics(gctx, g, ln, metrics.New())
 	drainsWhenTheSpecEnds(cancel, g)
-	return ln.Addr().String()
+	return srv
 }
 
 // symbolize posts body to the symbol lookup on addr and returns the response
@@ -332,31 +332,19 @@ var _ = Describe("the metrics listener's deadlines", func() {
 	})
 
 	// Every spec above serves under deadlines of its own, so none of them
-	// touches the values serve passes. With all four of those at zero the
-	// whole package still passes, and that is not even the behavior this
-	// listener had before them: net/http reads a zero header timeout as the
-	// read timeout, which would then be zero too.
-	Describe("the deadlines serve gives the listener", func() {
-		It("holds every one of net/http's four to a deadline", func() {
-			d := cli.MetricsListenerDeadlines
-			Expect(d.Read).To(BeNumerically(">", 0), "a zero read timeout is the unbounded read this closed")
-			Expect(d.Header).To(BeNumerically(">", 0), "a zero header timeout falls back to the read timeout")
-			Expect(d.Idle).To(BeNumerically(">", 0), "a zero idle timeout falls back to the read timeout")
-			Expect(d.Write).To(BeNumerically(">", 0), "a zero write timeout holds the connection of a peer that never reads")
-		})
-
-		// The one spec that waits a production deadline out, so that what
-		// serve hands the server is pinned and not only the values
-		// themselves.
-		It("ends a request whose declared body never arrives, at the read deadline serve gives it", func(ctx SpecContext) {
-			read := cli.MetricsListenerDeadlines.Read
-			c := dialMetrics(ctx, servedMetricsAddr(ctx))
-			began := time.Now()
-			sendOn(c, "POST /metrics HTTP/1.1\r\nHost: m\r\nContent-Length: 100\r\n\r\n")
-			took, sent := endedAfter(c, began, read+2*margin)
-			Expect(sent).To(HavePrefix("HTTP/1.1 200 OK"), "the answer net/http held while it read")
-			Expect(took).To(BeNumerically(">=", read), "the connection ended before the deadline serve gives it")
-			Expect(took).To(BeNumerically("<", read+margin), "another deadline, or none, ended the connection")
+	// touches what serve composes. With serve's four at zero the whole
+	// package still passed, and that is not even the behavior this listener
+	// had before them: net/http reads a zero header timeout as the read
+	// timeout, which would then be zero too. The specs above are the
+	// wire-level proof that net/http honors each field; this one is the
+	// proof that the listener serve runs carries them.
+	Describe("the bounds serve composes for the listener", func() {
+		It("holds it to every one of net/http's four deadlines", func(ctx SpecContext) {
+			srv := servedMetricsServer(ctx)
+			Expect(srv.ReadHeaderTimeout).To(Equal(10*time.Second), "the header read's own budget")
+			Expect(srv.ReadTimeout).To(Equal(10*time.Second), "every read a request makes, the one this task closed")
+			Expect(srv.WriteTimeout).To(Equal(2*time.Minute), "producing and sending a response")
+			Expect(srv.IdleTimeout).To(Equal(10*time.Second), "the wait between requests on a kept-alive connection")
 		})
 	})
 })

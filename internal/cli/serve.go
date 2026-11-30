@@ -430,6 +430,7 @@ func (st startup) start(ctx context.Context) error {
 	g, gctx := errgroup.WithContext(ctx)
 	serveAndRun(gctx, g, st.frontend.Serve, st.run)
 	if metricsLn != nil {
+		// The server it composes is a spec's to read, not serve's.
 		serveMetrics(gctx, g, metricsLn, st.registry)
 	}
 	if registered {
@@ -972,15 +973,17 @@ const maxMetricsBody = 1 << 20
 // serveMetrics serves reg at /metrics and net/http/pprof at /debug/pprof/ on
 // ln until ctx ends, then drains for up to the frontend's DrainTimeout, under
 // the deadlines the metrics listener holds every connection to.
-func serveMetrics(ctx context.Context, g *errgroup.Group, ln net.Listener, reg *metrics.Registry) {
-	serveMetricsWithin(ctx, g, ln, reg, metricsDeadlines)
+func serveMetrics(ctx context.Context, g *errgroup.Group, ln net.Listener, reg *metrics.Registry) *http.Server {
+	return serveMetricsWithin(ctx, g, ln, reg, metricsDeadlines)
 }
 
 // serveMetricsWithin is serveMetrics under d, which a spec shortens so that
-// it can outlast a deadline without waiting out a production one.
+// it can outlast a deadline without waiting out a production one. It returns
+// the server it serves with, which a spec reads the bounds off that serve
+// itself composed; serve has no use for it.
 func serveMetricsWithin(ctx context.Context, g *errgroup.Group, ln net.Listener, reg *metrics.Registry,
 	d serverDeadlines,
-) {
+) *http.Server {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", reg.Handler())
 	mux.HandleFunc("/debug/pprof/", pprof.Index)
@@ -1010,4 +1013,5 @@ func serveMetricsWithin(ctx context.Context, g *errgroup.Group, ln net.Listener,
 		}
 		return srv.Close()
 	})
+	return srv
 }
