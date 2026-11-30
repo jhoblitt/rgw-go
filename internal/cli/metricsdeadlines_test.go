@@ -87,14 +87,31 @@ func servedMetricsServer(ctx context.Context) *http.Server {
 	return srv
 }
 
-// symbolize posts body to the symbol lookup on addr and returns the response
-// and its body.
-func symbolize(ctx context.Context, addr, body string) (*http.Response, string) {
+// symbolize posts counters to the symbol lookup on addr and returns the
+// response and its body.
+func symbolize(ctx context.Context, addr, counters string) (*http.Response, string) {
 	GinkgoHelper()
 	c := dialMetrics(ctx, addr)
 	Expect(c.SetDeadline(time.Now().Add(generous))).To(Succeed())
-	sendOn(c, "POST /debug/pprof/symbol HTTP/1.1\r\nHost: m\r\nContent-Length: "+strconv.Itoa(len(body))+"\r\n\r\n")
-	sendOn(c, body)
+	sendOn(c, "POST /debug/pprof/symbol HTTP/1.1\r\nHost: m\r\nContent-Length: "+strconv.Itoa(len(counters))+"\r\n\r\n")
+	sendOn(c, counters)
+	return answerTo(c)
+}
+
+// symbolizeQuery asks the symbol lookup on addr about counters the other way
+// it takes them, in the query of a GET, and returns the response and its
+// body.
+func symbolizeQuery(ctx context.Context, addr, counters string) (*http.Response, string) {
+	GinkgoHelper()
+	c := dialMetrics(ctx, addr)
+	Expect(c.SetDeadline(time.Now().Add(generous))).To(Succeed())
+	sendOn(c, "GET /debug/pprof/symbol?"+counters+" HTTP/1.1\r\nHost: m\r\n\r\n")
+	return answerTo(c)
+}
+
+// answerTo reads one response from c.
+func answerTo(c *net.TCPConn) (*http.Response, string) {
+	GinkgoHelper()
 	res, err := http.ReadResponse(bufio.NewReader(c), nil)
 	Expect(err).NotTo(HaveOccurred())
 	DeferCleanup(res.Body.Close)
@@ -306,12 +323,12 @@ var _ = Describe("the metrics listener's deadlines", func() {
 		})
 	})
 
-	// The deadlines bound a request body in time; its size is bounded by
-	// maxMetricsBody, since pprof.Symbol reads the whole body and buffers a
-	// line naming the symbol for every program counter in it.
-	Describe("the request body cap", func() {
+	// The deadlines bound a symbol lookup in time; its size is bounded by
+	// maxMetricsBody, since pprof.Symbol buffers a line naming the symbol for
+	// every program counter it is given, in whichever of the two forms.
+	Describe("the size a symbol lookup answers for", func() {
 		It("refuses a body over the cap, having buffered no line for the counters in it", func(ctx SpecContext) {
-			Expect(cli.MaxMetricsBody).To(BeNumerically("<=", 1<<20), "the spec posts the cap and a kibibyte more")
+			Expect(cli.MaxMetricsBody).To(BeNumerically("<=", 256<<10), "the spec sends the cap and a little more")
 			addr := metricsAddr(ctx, cli.MetricsDeadlines{Header: generous, Read: generous, Write: generous, Idle: generous})
 			// A counter of zero names no symbol, so a line for each would
 			// be the handler's doing and not this body's size.
@@ -319,6 +336,15 @@ var _ = Describe("the metrics listener's deadlines", func() {
 			Expect(res).To(HaveHTTPStatus(http.StatusOK))
 			Expect(read).To(ContainSubstring("reading request: http: request body too large"))
 			Expect(read).To(HaveLen(len("num_symbols: 1\nreading request: http: request body too large\n")))
+		})
+
+		It("refuses a query over the cap, which no body cap would bound", func(ctx SpecContext) {
+			addr := metricsAddr(ctx, cli.MetricsDeadlines{Header: generous, Read: generous, Write: generous, Idle: generous})
+			// net/http reads 4 KiB past the header allowance before it
+			// refuses, so the query clears that too.
+			res, _ := symbolizeQuery(ctx, addr, strings.Repeat("0+", (cli.MaxMetricsBody+(8<<10))/2))
+			Expect(res).To(HaveHTTPStatus(http.StatusRequestHeaderFieldsTooLarge),
+				"the counters ride in the query of a GET, where only the header allowance bounds them")
 		})
 
 		It("answers a lookup under the cap with the symbol for the counter it names", func(ctx SpecContext) {
@@ -331,20 +357,22 @@ var _ = Describe("the metrics listener's deadlines", func() {
 		})
 	})
 
-	// Every spec above serves under deadlines of its own, so none of them
-	// touches what serve composes. With serve's four at zero the whole
-	// package still passed, and that is not even the behavior this listener
-	// had before them: net/http reads a zero header timeout as the read
-	// timeout, which would then be zero too. The specs above are the
+	// Every spec above serves under bounds of its own, so none of them
+	// touches what serve composes. With serve's four deadlines at zero the
+	// whole package still passed, and that is not even the behavior this
+	// listener had before them: net/http reads a zero header timeout as the
+	// read timeout, which would then be zero too. The specs above are the
 	// wire-level proof that net/http honors each field; this one is the
 	// proof that the listener serve runs carries them.
 	Describe("the bounds serve composes for the listener", func() {
-		It("holds it to every one of net/http's four deadlines", func(ctx SpecContext) {
+		It("holds it to every one of net/http's four deadlines and to the body cap in both forms", func(ctx SpecContext) {
 			srv := servedMetricsServer(ctx)
 			Expect(srv.ReadHeaderTimeout).To(Equal(10*time.Second), "the header read's own budget")
 			Expect(srv.ReadTimeout).To(Equal(10*time.Second), "every read a request makes, the one this task closed")
 			Expect(srv.WriteTimeout).To(Equal(2*time.Minute), "producing and sending a response")
 			Expect(srv.IdleTimeout).To(Equal(10*time.Second), "the wait between requests on a kept-alive connection")
+			Expect(srv.MaxHeaderBytes).To(Equal(cli.MaxMetricsBody),
+				"a symbol lookup answers for the same size whichever form it takes, the query's bound being this")
 		})
 	})
 })

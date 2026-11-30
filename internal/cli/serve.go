@@ -942,15 +942,15 @@ type serverDeadlines struct {
 // https://github.com/ceph/ceph/blob/v20.2.4/src/common/options/rgw.yaml.in#L3650-L3656 at v20.2.4),
 // which caps requests in flight rather than goroutines — a connection holds
 // one whether or not its request was admitted — but a connection waiting for
-// a request stands a few frames deep where a handler stands tens. The other
-// is a symbol lookup filled with program counters, maxMetricsBody times the
-// length of a symbol line over the counter that names it: 8.4x for names as
-// long as rgw-go's, so about 8.9 MB.
+// a request stands a few frames deep where a handler stands tens. The dump is
+// the larger of the two: the other is a symbol lookup filled with program
+// counters, which maxMetricsBody bounds at 6.2 MB.
 //
-// Two minutes takes 23 MB at 193 KB/s and 5.8 MB at 48 KB/s, under any link
-// an operator reads a gateway's stacks over, and still bounds a peer that
-// asks for a response and never reads it, which would otherwise hold a
-// connection and its goroutine for as long as it stayed silent.
+// Two minutes takes 23 MB at 193 KB/s, 6.2 MB at 52 KB/s and 5.8 MB at
+// 48 KB/s, under any link an operator reads a gateway's stacks over, and
+// still bounds a peer that asks for a response and never reads it, which
+// would otherwise hold a connection and its goroutine for as long as it
+// stayed silent.
 var metricsDeadlines = serverDeadlines{
 	header: 10 * time.Second,
 	read:   10 * time.Second,
@@ -958,17 +958,44 @@ var metricsDeadlines = serverDeadlines{
 	idle:   10 * time.Second,
 }
 
-// maxMetricsBody bounds a request body the metrics listener reads, which the
-// deadlines bound in time alone. Only pprof.Symbol reads one, and it buffers
-// a line naming the symbol for every program counter the body holds, so the
-// body's size is the response's: a counter repeated to fill 16 MiB came back
-// as 142 MB and took 645 MB of heap with it (go1.27.3, 2026-11-30), from one
-// request. 1 MiB is what net/http already allows the same lookup's other
-// form, where the counters ride in the query (DefaultMaxHeaderBytes,
-// net/http/server.go:935-938 at go1.27.3), so both forms answer for the same
-// size, and a few thousand counters, which is what a caller asks after,
-// are tens of kilobytes written out, more than an order inside it.
-const maxMetricsBody = 1 << 20
+// maxMetricsBody bounds a symbol lookup, which the deadlines bound in time
+// alone. Four of the handlers below read a request body: Profile, Trace,
+// the one behind a profile's name and that one's delta form take their
+// parameters through r.FormValue, which parses a urlencoded POST
+// (net/http/pprof/pprof.go:146, :172, :257-265 and :289 at go1.27.3), and
+// Index reaches the last two by delegating to them. pprof.Symbol is the one
+// whose answer is a multiple of the body it reads, which is what this
+// bounds: it buffers a line naming the symbol for every program counter it
+// is given, so what it is given bounds what it answers. The multiplier is a
+// symbol line over the counter that names it, and the caller picks the
+// counter, so the ceiling is the longest name the binary holds: 23.56x
+// here, a 202-byte promhttp response-writer wrapper, with 25 of the
+// binary's 18,471 text symbols within a tenth of it and the median at 6.56x
+// (measured against this binary at go1.27.3, 2026-11-30; the 970 generic
+// instantiations do not reach it, since the runtime elides their type
+// arguments). Uncapped, a counter repeated to fill 16 MiB came back as 142
+// MB and took 645 MB of heap with it, from one request, and rgw-go sizes
+// its heap from its cgroup limit.
+//
+// 256 KiB is the number because the lookup has two forms and this bounds
+// both: the counters ride in the body of a POST, which this caps, or in the
+// query of a GET, which net/http caps at MaxHeaderBytes, set to the same
+// number below, plus the 4 KiB of bufio slop it reads past it
+// (initialReadLimitSize, net/http/server.go:960-961 at go1.27.3, over
+// DefaultMaxHeaderBytes, :939). The two are separate budgets rather than
+// one, so a request can spend both, and one that does amplifies only the
+// form Symbol reads. A client asking this server to symbolize anything is
+// already unusual — a Go profile arrives with its locations named, so go
+// tool pprof sends no list at all — and 256 KiB holds 29,127 counters as go
+// tool pprof writes an address, 1.58 times the binary's 18,471 functions. A
+// client asks about one counter for every location it cannot name, and a
+// profile holds many inside one function, so the function count is not the
+// bound; a list that long against a binary this size is well past naming
+// every function once. An over-cap request is answered 200 with `reading
+// request: http: request body too large` where the symbols would be, since
+// Symbol writes its first line before it reads, so a client that does not
+// read the body's last line takes a partial table for a whole one.
+const maxMetricsBody = 256 << 10
 
 // serveMetrics serves reg at /metrics and net/http/pprof at /debug/pprof/ on
 // ln until ctx ends, then drains for up to the frontend's DrainTimeout, under
@@ -997,6 +1024,9 @@ func serveMetricsWithin(ctx context.Context, g *errgroup.Group, ln net.Listener,
 		ReadTimeout:       d.read,
 		WriteTimeout:      d.write,
 		IdleTimeout:       d.idle,
+		// The other form of a symbol lookup, where the counters ride in
+		// the query, is bounded by this rather than by the body cap.
+		MaxHeaderBytes: maxMetricsBody,
 	}
 	g.Go(func() error {
 		if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
