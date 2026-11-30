@@ -64,12 +64,19 @@ func (d deadlines) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r2.Body = &deadlineBody{ReadCloser: r.Body, c: c}
 		r = r2
 	}
-	d.h.ServeHTTP(&deadlineWriter{ResponseWriter: w, c: c}, r)
 	// After h returns net/http flushes what h left buffered, then reads up to
 	// 256 KiB of the body h left unread (response.finishRequest), operations
 	// beast times too. It clears the write deadline once the response is out
-	// and sets the read deadline for the idle wait (conn.serve).
-	c.arm(c.unread.Load(), true)
+	// and sets the read deadline for the idle wait (conn.serve). A panic
+	// unwinds past h, and net/http then makes that read of an unread body in
+	// its connection loop's deferred function instead, before it closes the
+	// connection (conn.serve's defer, net/http/server.go:1955-1974 and :1969
+	// at go1.27.3): the arming is deferred so it covers that read too. A
+	// hijacked connection is armed as well, since net/http tests for the
+	// hijack only after h has returned (:2159-2162), so a hijacker inherits
+	// deadlines one timeout out; no handler rgw-go serves hijacks.
+	defer func() { c.arm(c.unread.Load(), true) }()
+	d.h.ServeHTTP(&deadlineWriter{ResponseWriter: w, c: c}, r)
 }
 
 // connDeadlines is one request's hold on its connection's two deadlines. The

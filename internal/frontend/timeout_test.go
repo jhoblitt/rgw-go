@@ -221,6 +221,17 @@ var _ = Describe("the server's request timeout", func() {
 		Entry("on a TLS listener", true),
 	)
 
+	// A handler that panics unwinds through the wrapper, and net/http reads the
+	// body it left unread in its connection loop's defer before it closes the
+	// connection.
+	It("ends the connection of a request whose handler panicked with its body unread", func(ctx SpecContext) {
+		c := dial(ctx, timed(ctx, opTimeout, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			panic(http.ErrAbortHandler)
+		})))
+		send(c, "PUT /b/o HTTP/1.1\r\nHost: s3\r\nContent-Length: 5\r\n\r\n")
+		closedWithin(c, bufio.NewReader(c), time.Second)
+	})
+
 	It("arms no deadline for request_timeout_ms=0, the read of a body it answered 417 included", func(ctx SpecContext) {
 		c := dial(ctx, timed(ctx, 0, refuseRequest(nil)))
 		send(c, "PUT /b/o HTTP/1.1\r\nHost: s3\r\nExpect: 200\r\nContent-Length: 5\r\n\r\n")
