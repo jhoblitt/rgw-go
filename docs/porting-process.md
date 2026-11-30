@@ -1078,3 +1078,126 @@ Each fix below that is not this document lands on main before phase 2's tasks st
   `make s3tests-pin` admits its head, run against a scratch `PARITY_CEPH_REPO` before the merge.
   Every s3-tests commit an implementer hands back sits on a pushed `s3t-*` branch.
 - **Candidate home:** PP-19's flow in the project CLAUDE.md; the implementer brief template.
+
+## PP-64: The host-wide build limiter capped parallelism and not memory
+
+- **Severity:** Major. **Status:** fixed 2026-11-29.
+- **Observed:**
+  - `gobuild.sh` has held every go, make and golangci-lint command on the host since 2026-10-21,
+    under a four-slot semaphore with `GOFLAGS=-p=4 GOMAXPROCS=4`, because two uncapped runs had
+    taken the desktop's load past 600. It bounded concurrency and said nothing about memory.
+  - On 2026-11-28 at 16:12 and again on 2026-11-29 at 15:08 the kernel's OOM killer fired on the
+    owner's desktop, both times choosing `op.test`, with an anonymous RSS of 53 GB and 52 GB on a
+    61 GB host.
+  - The cause was not the committed code. An agent's mutation script, which reverts a line, runs a
+    suite and restores it, was itself killed mid-run by the first OOM, so the revert stayed on disk:
+    `git log` read the branch head while `git diff` showed the mutation. With that revert applied, a
+    page hand-over moved out of its loop and a spec whose fake store always answered truncated had
+    nothing to end it. Each kill re-armed the next.
+  - The controller's first diagnosis was wrong. It read the committed diff while the working tree
+    held the cause, having seen "dirty=4" in its own inventory without once reading what was dirty.
+  - The fix for the lost revert then lost work of its own. Hardening the runner to start every run
+    from the committed sources meant its `git checkout` discarded two uncommitted comment edits the
+    same agent had just written. It was caught in `git status`, the edits were re-applied, and the
+    runner now refuses to start while any file a mutation names is dirty rather than discarding it.
+- **Cost:** two desktop-wide OOM events; one wrong published diagnosis, corrected; a day's
+  suspicion of an innocent change.
+- **Improvement:** `gobuild.sh` now runs each command in its own `systemd-run --scope` with
+  `MemoryMax=8G` and `MemorySwapMax=0`, so a run that allocates without bound dies in its own cgroup
+  rather than letting the kernel choose a victim. The heaviest honest suite, `internal/driver` with
+  the race detector, peaks at 3.2 GB, so the cap is over twice the real need. A mutation script
+  restores on kill — a trap, `atexit`, and `git checkout HEAD -- <path>` before each run as well as
+  after — and refuses to start while a file it would mutate is dirty, so the restore cannot eat
+  uncommitted work. When a worktree is dirty, read the dirt before diagnosing from the commits.
+- **Candidate home:** the controller's `gobuild.sh`; the implementer brief's mutation section.
+
+## PP-65: A conflicting pull request gets no CI at all, and looks healthy
+
+- **Severity:** Major. **Status:** fixed for #695; open as a watcher rule.
+- **Observed:**
+  - #695 sat for a day described as "in CI". It had never run CI. GitHub cannot build a merge ref
+    for a conflicting pull request, so no `pull_request` workflow runs — not queued, not failed,
+    none. Only `ledgers` had run, because it is `pull_request_target` and keyed on the base.
+  - `gh pr checks` showed one passing check and read as healthy. The tells were `mergeable
+    CONFLICTING` and a `check-runs` total of 1 on the head. Closing and reopening the pull request
+    did not help.
+  - After the rebase the same head went from one check-run to fourteen across thirteen workflows,
+    which is what confirmed the diagnosis.
+- **Cost:** a day of a finished branch sitting unmerged, and a watcher waiting on a run that would
+  never start.
+- **Improvement:** a ship watcher treats a head with no `ci` run as a conflict suspicion, not as
+  "still queued": it reads `mergeable` and the head's `check-runs` count, and reports a conflict
+  rather than polling. A branch's conflict state is checked with `git merge-tree --write-tree`
+  before a rebase is attempted, which is cheap and needs no worktree.
+- **Candidate home:** the controller's ship tools; github-conventions' "Watching CI".
+
+## PP-66: The sandbox's own path list outgrew the shell argument limit
+
+- **Severity:** Major. **Status:** mitigated 2026-11-29; structural.
+- **Observed:**
+  - Every sandboxed Bash command on the host began failing before it ran: "Sandboxed command is too
+    long for one shell argument even with the mounts passed through a file (133,777 bytes; the limit
+    here is 131,071)". A one-word `grep` failed. The length is the sandbox's own mount and allowlist
+    text, which grows with every agent worktree.
+  - 46 agent worktrees had accumulated. Pruning 28 brought it under the limit; dispatching two more
+    agents put it back over, and six agents in sequence each reported the same failure and ran
+    unsandboxed instead.
+  - `git merge-base --is-ancestor` calls a reviewer's detached head unmerged even when its content
+    merged, so the obvious prune test never frees a reviewer's worktree. That is how they
+    accumulated unnoticed.
+- **Cost:** six agents' commands all ran without the sandbox's protection; one controller inventory
+  and prune mid-session.
+- **Improvement:** a worktree is removed when its task's pull request merges, not when the content
+  is noticed to have merged, and a reviewer's worktree is removed when its report is copied to the
+  ledger. The prune does not use the ancestor test alone. A session that runs more than about ten
+  agent worktrees at once should expect the sandbox to be unavailable and say so in each brief
+  rather than letting each agent rediscover it.
+- **Candidate home:** the controller's worktree bookkeeping; the implementer brief's harness notes.
+
+## PP-67: `make citecheck` validates Ceph citations only, so our own go stale silently
+
+- **Severity:** Minor. **Status:** open.
+- **Observed:**
+  - WP-31's merge moved `copyAttrs` in `internal/driver/copy.go` from line 192 to 198. Two citations
+    S16 had written as `copy.go:192` then named a comment line. `make citecheck` and
+    `make citation-go-check` passed, because both check citations of Ceph source pinned to a tag and
+    say nothing about an rgw-go `path:line`.
+  - The implementer found them by reading the merge, not by a gate.
+- **Cost:** two citations would have merged pointing at the wrong line; every merge that shifts a
+  line can rot our own citations invisibly.
+- **Improvement:** a check that an rgw-go `path:line` citation names a line that still exists and
+  still holds what the citing text claims is not mechanical, but a weaker one is: that the file
+  exists and the line is within it, and that the line is not blank or a comment where the citation
+  claims a declaration. Until then, a merge that moves a declaration re-reads every citation of it.
+- **Candidate home:** `make citecheck`'s own target; the review brief's merge section.
+
+## PP-68: A brief cited specs that did not exist, and a derived conflict list was incomplete
+
+- **Severity:** Minor. **Status:** open.
+- **Observed:**
+  - F30's brief listed, as specs that must stay unchanged, a kept-connection spec and an
+    idle-timeout spec that exist in neither file it named. The implementer wrote the first and
+    reported the second as uncoverable without a flaky sleep.
+  - WP-31's merge recipe, derived by its reviewer from the code, named five semantic conflicts and
+    two textual ones. The textual set was three files; a third file's doc comment collided
+    unpredicted; S16's prose was wrong in three places, not two; and a sixth conflict — a moved
+    declaration rotting two citations — was in nobody's list. The reviewer had said which of its
+    items were derived by reading rather than running, which is what made the gap findable.
+  - The controller's own fix brief mislabelled a review's numbered finding, calling the nil-pointer
+    item "the `BeforeEach` nit" when the review's mention of `BeforeEach` fixtures was praise.
+  - The controller's V25 fix brief carried a ruling that belonged to V27, quoted verbatim from
+    V27's own ledger line, and asked V25's re-reviewer to verify it against a range that touches no
+    such code. The re-reviewer established that it belonged elsewhere rather than hunting for
+    something to satisfy it, which is what kept the error cheap.
+  - The controller accepted an implementer's concern that a log line was unreachable. The
+    re-reviewer reached it with no race at all, by a second path through the same predicate, and
+    proved it with a probe. An accepted "not reachable" is a claim like any other.
+- **Cost:** one spec written against a citation that could not be met; a merge whose recipe covered
+  rather more than half of what the merge needed; one implementer having to reconcile a brief
+  against the review it summarised.
+- **Improvement:** a brief that cites an existing spec names it by file and line and the citation is
+  checked before the brief is sent. A conflict list derived by reading is labelled as derived and
+  the implementer is told to treat it as a starting point, which F30's reviewer did and which is why
+  its reader found the rest. A fix brief quotes the review's own numbering rather than paraphrasing
+  it.
+- **Candidate home:** the review brief; the implementer brief template.
