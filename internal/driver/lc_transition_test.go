@@ -739,6 +739,49 @@ var _ = Describe("the lifecycle transition", func() {
 			Expect(links(indexShardOID(rec, "k"))).To(Equal(1), "one link, at the OLH entry's epoch, and no re-link")
 		})
 
+		// A removal of the version the transition rewrites has sent its prepare
+		// and stopped: the transition's link reads the version's data entry,
+		// waits, gives way, and records the version under the OLH tag
+		// transitionEpoch read before the rewrite's head write, which reaches
+		// the link through that write (copyData, streamWrite, headWrite,
+		// linkTransition). A reader of that record lists the version under the
+		// OLH it was read under, never one made again since, so the tag is the
+		// generation the version's epoch belongs to.
+		DescribeTable("records the version its link gave way to under the OLH tag its epoch was read under",
+			func(ctx SpecContext, r denc.Release) {
+				rel = r
+				open(ctx)
+				rec, _ = create(ctx, "versioned", meta.BucketVersioned, transitionTo("cold", "", "COLD"))
+				put(ctx, rec, "k", "v1", nil, "")
+				v2 := put(ctx, rec, "k", "v2", nil, "")
+				olh, ok := c.OLHEntry(rookIndexPool, "", indexShardOID(rec, "k"), "k")
+				Expect(ok).To(BeTrue(), "k's OLH entry")
+				Expect(olh.Tag).NotTo(BeEmpty())
+				var once sync.Once
+				c.AfterWrite(testDataPool, "", headOID(rec, v2), func() {
+					once.Do(func() {
+						defer GinkgoRecover()
+						Expect(s.NewIndexOpForTest(rec, v2, "stopped-v2").Prepare(ctx, rgwcls.OpDel)).To(Succeed(), "the stopped remover's prepare")
+					})
+				})
+				clk.Advance(lcDay)
+				logs := &syncBuffer{}
+				restore := driver.CaptureDebugLog(logs)
+				pass(ctx)
+				restore()
+				c.AfterWrite(testDataPool, "", headOID(rec, v2), nil)
+				Expect(logs.String()).To(ContainSubstring("lifecycle leaves an object written since its read for a later pass"))
+				Expect(notes.NotifyCallCount()).To(BeZero(), "no transition notified")
+				rmv, ok := s.UnlistedRemovalsForTest(ctx, rec, v2)
+				Expect(ok).To(BeTrue(), "v2's record")
+				Expect(rmv).To(HaveKeyWithValue("stopped-v2", driver.RemovalStalled), "the DEL its link gave way to")
+				tag, _ := s.UnlistedOLHTagForTest(ctx, rec, v2)
+				Expect(string(tag)).To(Equal(olh.Tag), "the OLH tag the transition read its epoch under")
+			},
+			Entry("on squid", denc.Squid),
+			Entry("on tentacle", denc.Tentacle),
+		)
+
 		// A delete of the current version v2 unlinks it after the transition
 		// has read it, its replay left to a later request as a DeleteObjects
 		// entry's is. The transition's link, or keepCurrent's relink, gives way

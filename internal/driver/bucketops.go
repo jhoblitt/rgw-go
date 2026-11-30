@@ -439,7 +439,7 @@ func (s *Store) checkIndexCount(ctx context.Context, cur *op.BucketRecord, liste
 func (s *Store) relistBeforeDelete(ctx context.Context, rec *op.BucketRecord) error {
 	name := rec.Info.Bucket.Name
 	deadline := s.now().Add(indexAwaitCap)
-	n, err := s.relistUnlisted(ctx, rec, unlistedSettle, func() bool { return s.now().After(deadline) })
+	n, err := s.relistUnlisted(ctx, rec, unlistedSettle, false, func() bool { return s.now().After(deadline) })
 	switch {
 	case err != nil && ctx.Err() != nil:
 		return err

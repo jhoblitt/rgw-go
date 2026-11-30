@@ -261,7 +261,7 @@ func (b *lcBucket) current(ctx context.Context) (*op.BucketRecord, error) {
 // so no rule of its acts on such a version. A failure is logged and the
 // rules run on what is listed.
 func (b *lcBucket) relistUnlisted(ctx context.Context, rec *op.BucketRecord) {
-	n, err := b.p.s.relistUnlisted(ctx, rec, unlistedSettle, func() bool { return b.w.now().Unix() > b.stopAt.Unix() })
+	n, err := b.p.s.relistUnlisted(ctx, rec, unlistedSettle, false, func() bool { return b.w.now().Unix() > b.stopAt.Unix() })
 	if err != nil {
 		slog.WarnContext(ctx, "lifecycle could not list again the versions a replay left unlisted", slog.String("bucket", b.c.entry.Bucket), slog.Any("error", err))
 	}

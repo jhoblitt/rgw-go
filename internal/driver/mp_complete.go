@@ -625,6 +625,18 @@ func (s *Store) recordedLinkState(ctx context.Context, rec *op.BucketRecord, cur
 // version (Store.Abort); a condition that no longer holds answers as a
 // completion's would (docs/differences.md, "A CompleteMultipartUpload records
 // itself on the meta object before its head write").
+//
+// Before the link, after its completion of the entry, it reads the version's
+// data entry and gives way to a removal underway there (linkEntry), and the
+// link compares that entry, so that a removal's prepare landing after the
+// read refuses the link, nothing linked: a link between a removal's prepare
+// and its completion would list a version the completion then takes. A
+// refused link reads the entry again after a backoff of the same wait, and
+// once the wait is spent the retry answers as a give-way does. A give-way is
+// InternalError with the meta object kept, the parts' record, which a
+// stopped remover may have left stored, and records nothing: the meta object
+// names the version, and the abort removes it once it has canceled the ops
+// pending past the tag timeout (expireStaleOps).
 func (s *Store) linkRecorded(ctx context.Context, up *op.Upload, cur *op.ObjectState, tag []byte, by linkedBy) error {
 	rec := up.Bucket
 	rl, err := s.recordedLinkState(ctx, rec, cur, tag, by)
@@ -652,14 +664,35 @@ func (s *Store) linkRecorded(ctx context.Context, up *op.Upload, cur *op.ObjectS
 		}
 	}
 	hw := &headWrite{rec: rec, key: key, ifMatch: up.IfMatch, ifNoneMatch: up.IfNoneMatch}
-	lerr := s.setOLH(ctx, rec, key, olhLink{Cond: s.linkCond(hw), KeepVersion: true})
-	switch {
-	case lerr == nil:
-		return nil
-	case errors.Is(lerr, op.ErrPreconditionFailed):
-		return lerr
+	idx := s.newOLHIndex(rec, key)
+	var w removalWait
+	for {
+		entry, eerr := s.linkEntry(ctx, idx, key, &w)
+		switch {
+		case errors.Is(eerr, errRemovalUnderway):
+			return unsafe("a removal of it is underway", eerr)
+		case errors.Is(eerr, radosclient.ErrNotFound):
+			return unsafe("its index entry is gone", eerr)
+		case eerr != nil:
+			return unsafe("reading its index entry", eerr)
+		}
+		lerr := s.setOLH(ctx, rec, key, olhLink{Cond: s.linkCond(hw), KeepVersion: true, Entry: entry})
+		switch {
+		case lerr == nil:
+			return nil
+		case errors.Is(lerr, op.ErrPreconditionFailed):
+			return lerr
+		case !errors.Is(lerr, errRelinkMoved):
+			return unsafe("its link", lerr)
+		case w.backoffs >= olhCondBackoffs:
+			return unsafe("its index entry kept changing under its link", lerr)
+		}
+		d := olhCondBackoff(w.backoffs)
+		w.backoffs++
+		if berr := s.condBackoff(ctx, d); berr != nil {
+			return unsafe("its link", berr)
+		}
 	}
-	return unsafe("its link", lerr)
 }
 
 // completeRecordedEntry completes the instance entry of rl's version, which

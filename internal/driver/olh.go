@@ -64,7 +64,11 @@ const (
 // data it must not lose, a completion's parts; a link the check after it
 // voids is still unlinked. WriteTag, when not nil, is the user.rgw.idtag the
 // head write that made the version stored, for the link of a client's write,
-// which succeeds when a delete took its version first (versionTaken).
+// which succeeds when a delete took its version first (versionTaken). Entry,
+// when not nil, is the version's data entry as the caller read it last
+// (linkEntry), which the link's op compares unchanged beside any olhRelink
+// OLH entry: a removal's prepare landing after that read adds its DEL to
+// the entry, and the link is refused with nothing linked (errRelinkMoved).
 type olhLink struct {
 	DeleteMarker  bool
 	Meta          rgw.DirEntryMeta
@@ -79,6 +83,7 @@ type olhLink struct {
 	Relink        *olhRelink
 	KeepVersion   bool
 	WriteTag      []byte
+	Entry         *rgw.BIEntry
 }
 
 // olhRelink is a link that lists again a version a refused removal left
@@ -279,7 +284,10 @@ func (s *Store) stopsAfterLink() bool { return olhStopAfterLink != nil && olhSto
 //     with the link, has that removal checked after it (checkRemoval).
 //   - p.ExpectTag, p.Cond and p.Relink add their checks to each attempt
 //     before its init (prepareOLHAttempt), and a conditional link is
-//     checked after it lands, before the replay (checkOLHLink). Each backoff
+//     checked after it lands, before the replay (checkOLHLink). The OLH
+//     entry p.Relink names and p.Entry are compared in the link's op, and a
+//     link so compared that the index refuses answers errRelinkMoved once
+//     the head is repaired, for its caller's next round. Each backoff
 //     of a conditional link waiting for other writers is one of the
 //     olhAttempts.
 //   - p.ExpectHead takes the write tag of the head an attempt followed, after
@@ -310,8 +318,11 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 	what := versionName(rec, key)
 	idx := s.newOLHIndex(rec, key)
 	f := olhLinkFields{deleteMarker: p.DeleteMarker, meta: p.Meta, epoch: p.Epoch, unmodSince: p.UnmodSince, highPrecision: p.HighPrecision}
-	if p.Relink != nil {
-		f.cmp = p.Relink.olh
+	if p.Relink != nil && p.Relink.olh != nil {
+		f.cmps = append(f.cmps, *p.Relink.olh)
+	}
+	if p.Entry != nil {
+		f.cmps = append(f.cmps, *p.Entry)
 	}
 	removes := !p.DeleteMarker && p.Relink == nil && !p.KeepVersion
 	unlinked := func(err error) error {
@@ -400,7 +411,7 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 			if rerr := s.repairOLH(ctx, idx, head); rerr != nil && !errors.Is(rerr, radosclient.ErrCanceled) {
 				return unlinked(fmt.Errorf("linking %s: %w", what, rerr))
 			}
-			if f.cmp != nil {
+			if len(f.cmps) > 0 {
 				return fmt.Errorf("linking %s: %w", what, errRelinkMoved)
 			}
 			continue
@@ -1140,8 +1151,11 @@ func versionName(rec *op.BucketRecord, key meta.ObjKey) string {
 // removes the version whoever links it after the replay read the log
 // (docs/differences.md, "A replay keeps a version a link lists again after it
 // read the log"). A link landing after the prepare and before the removal's
-// completion finds the instance entry still there, and the completion then
-// removes it from under the list entry the link wrote.
+// completion would find the instance entry still there, and the completion
+// would then remove it from under the list entry the link wrote: rgw-go's
+// linkers read the entry before their link, wait for and give way to the
+// prepare's DEL, and compare the entry in their link (linkEntry), and only
+// radosgw's links land there.
 func (b *bucketOLHIndex) removeInstance(ctx context.Context, key meta.ObjKey, expectTag []byte, keepLocked bool) error {
 	return b.removeVersion(ctx, key, expectTag, keepLocked, true)
 }
@@ -1149,7 +1163,8 @@ func (b *bucketOLHIndex) removeInstance(ctx context.Context, key meta.ObjKey, ex
 // recordUnlisted records vs, versions of head's name a replay leaves
 // unlisted and why, in the bucket's unlisted-version object
 // (Store.recordUnlisted), under head's OLH tag, the one the replay read the
-// log under.
+// log under, which only a record this write makes takes: a record that exists
+// keeps the tag it holds, the generation its version's epoch belongs to.
 func (b *bucketOLHIndex) recordUnlisted(ctx context.Context, head *op.ObjectState, vs []unlistedVersion) error {
 	return b.x.s.recordUnlisted(ctx, b.x.rec, vs, head.Attrs[meta.AttrOLHIDTag])
 }
@@ -1211,7 +1226,24 @@ func (b *bucketOLHIndex) removeVersion(ctx context.Context, key meta.ObjKey, exp
 				return fmt.Errorf("%s: %w", versionName(rec, key), errRemovalLocked)
 			}
 			w.CmpXattr(meta.AttrIDTag, radosclient.CmpEQ, st.Attrs[meta.AttrIDTag])
-		case st.WriteTag != "":
+		default:
+			// radosgw adds no such compare for a head whose write tag is
+			// empty or faked, in a read or a write: append_atomic_test, which
+			// every op of its that guards on the tag goes through, writes the
+			// cmpxattr only for a tag it has
+			// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6597-L6612 at v19.2.7,
+			// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7211-L7226 at v20.2.4),
+			// and its own removal adds none at all (removeHeadFlagged,
+			// docs/differences.md, "Lifecycle and a bucket delete list again a
+			// version a replay left unlisted"). rgw-go fakes no tag
+			// (ObjectState.WriteTag, stat.go). A
+			// version's removal keeps the guard with the attr read as absent,
+			// which the OSD answers ENODATA and compares as empty
+			// (https://github.com/ceph/ceph/blob/v19.2.7/src/osd/PrimaryLogPG.cc#L6407 at v19.2.7,
+			// https://github.com/ceph/ceph/blob/v20.2.4/src/osd/PrimaryLogPG.cc#L6476 at v20.2.4):
+			// a head with no write tag is still a head a reader's fence can
+			// give one (fenceHead), and a removal that read it before must be
+			// refused as any other is.
 			w.CmpXattr(meta.AttrIDTag, radosclient.CmpEQ, st.Attrs[meta.AttrIDTag])
 		}
 		cmps, err := b.removalCmps(ctx, key)
@@ -1357,7 +1389,9 @@ func listsData(en rgw.DirEntry) bool {
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L847-L875 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L979-L1005 at v20.2.4),
 // which a link landing after it finds and lists, as it finds any entry in the
-// window between a removal's prepare and its completion.
+// window between a removal's prepare and its completion; rgw-go's linkers
+// give way to an entry that does not exist, and wait for a pending DEL
+// (linkEntry).
 func (b *bucketOLHIndex) removalCmps(ctx context.Context, key meta.ObjKey) ([]rgw.BIEntry, error) {
 	en, bi, err := b.dataEntry(ctx, key)
 	switch {

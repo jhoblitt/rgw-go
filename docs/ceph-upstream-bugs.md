@@ -36232,7 +36232,9 @@ Every new entry adds its row to this table, in document order.
   precedes, a relist that ends before its link leaves that version stored
   and counted, with or without a lock, and out of every listing and
   lifecycle pass until a lifecycle pass or a bucket delete lists it again
-  from the record the refused replay wrote before its trim. A request naming the version's id reads it. Where it was
+  from the record the refused replay wrote before its trim; so does a relist
+  that gives way to a removal whose remover stopped after its prepare, from
+  the record that give-way writes. A request naming the version's id reads it. Where it was
   the key's current version the key no longer does: after a delete naming
   the version's id, `null` included, the key reads the next older version
   listed, or answers 404 when none is, except that a delete naming `null`
@@ -36303,20 +36305,45 @@ Every new entry adds its row to this table, in document order.
   OLH entry it read, so none undoes that delete (`relinkOLHEntry`,
   `internal/driver/delete_versioned.go`; `linkTransition`,
   `internal/driver/put_versioned.go`; `keepCurrent`,
-  `internal/driver/lc_transition.go`). rgw-go still leaves the state above
-  for a link that lands between the removal's first index op and its index
-  completion, which finds the instance entry, or the placeholder the
-  prepare wrote, still in place (tracked by plan task V25):
-  - a CompleteMultipartUpload retry's link, which gives way to nothing: the
-    version listed current with no head, and the OLH naming it;
-  - rgw-go's relist, once the refused delete's own replay has trimmed the
-    removal another request's replay is still carrying out: the version
-    listed with no head, and for a link at a new epoch the OLH naming it;
-  - the lifecycle transition's link and `keepCurrent`'s, once a second
-    replay of the same removal has trimmed it while the first one's
-    completion is still to land: the version listed with no head, and the
-    transition notified;
-  - a radosgw link: the same as the retry's, or as the transition's.
+  `internal/driver/lc_transition.go`). A link that lands between the
+  removal's first index op and its index completion finds the instance
+  entry, or the placeholder the prepare wrote, still in place, since the
+  class's link refuses only a missing entry
+  ([cls_rgw.cc:1668-1688](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1668-L1688),
+  [cls_rgw.cc:1809-1829](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1809-L1829)),
+  and the completion leaves the state above. Every rgw-go linker of a
+  version written before, the relist, the CompleteMultipartUpload retry,
+  the lifecycle transition and `keepCurrent`, reads the version's data
+  entry before its link, gives way at once to one that does not exist,
+  waits up to a conditional link's backoffs, 318-635 ms, for a pending DEL
+  and then gives way, and compares the entry in its link's op, so that a
+  prepare landing
+  after the read refuses the link with nothing linked (`linkEntry`,
+  `internal/driver/link_removal.go`; `docs/differences.md`, "A replay keeps a
+  version a link lists again after it read the log"). The emulator specs park
+  a replay's removal after its prepare and before its index completion under
+  the relist, the retry and the transition, and the version ends removed,
+  or, its remover stopped, stored, unlisted and recorded for lifecycle and a
+  bucket delete, whose reader fences the remover, cancels the DEL and lists
+  the version again. The fence is a fresh write tag on the version's head,
+  which every rgw-go removal of a version compares in its head removal; a
+  radosgw remover resumed after that cancel compares no tag and still removes
+  the head, so a mixed fleet keeps the state this entry describes
+  (`docs/differences.md`, "Lifecycle and a bucket delete list again a version
+  a replay left unlisted"). Under `keepCurrent`, whose version the transition's
+  link has listed, they park a DEL alone, as only radosgw's removal, which
+  compares nothing at its prepare, leaves one on a listed version: the
+  version stays listed and not current until the reader cancels the DEL
+  and links it current while the OLH names it. radosgw's links and replay
+  still reach the state, and so does rgw-go's null write's own first link,
+  which compares no entry: a delete naming `versionId=null` whose removal
+  prepares between the write's index completion and its link leaves the
+  null version listed current over no data and the OLH naming it, which
+  task V33 changes (`docs/differences.md`, "A versioned write whose version
+  a delete removes before its link succeeds").
+  radosgw's PutObject naming a version's id leaves the version listed
+  current with no head and the OLH naming it, and its transition leaves
+  the version listed with no head and notified.
 
   On a mixed fleet radosgw's replay removes the version whenever it has read
   the removal from the log. radosgw's transition link, below the OLH

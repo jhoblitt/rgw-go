@@ -134,7 +134,7 @@ func (s *Store) CopyObject(ctx context.Context, src *op.ObjectState, dst *op.Buc
 	}
 	if copyData {
 		delete(attrs, meta.AttrTailTag)
-		return s.copyData(ctx, src, dst, dstKey, p.StorageClass, attrs, p.Mtime, 0, false)
+		return s.copyData(ctx, src, dst, dstKey, p.StorageClass, attrs, p.Mtime, 0, nil, false)
 	}
 	tag := p.Tag
 	if tag == "" {
@@ -580,14 +580,14 @@ func (s *Store) unrefTails(refs []objRef, tag string) {
 // sides: the read window and the destination's head and compressor. The
 // read side then draws nothing, so its results, which wait in the pipe for
 // the write side's pieces, never hold a share those pieces wait for.
-func (s *Store) copyData(ctx context.Context, src *op.ObjectState, dst *op.BucketRecord, dstKey meta.ObjKey, storageClass string, attrs map[string][]byte, mtime time.Time, epoch uint64, raw bool) (*op.PutResult, error) {
+func (s *Store) copyData(ctx context.Context, src *op.ObjectState, dst *op.BucketRecord, dstKey meta.ObjKey, storageClass string, attrs map[string][]byte, mtime time.Time, epoch uint64, olhTag []byte, raw bool) (*op.PutResult, error) {
 	l, err := s.planPut(ctx, dst, dstKey, storageClass)
 	if err != nil {
 		return nil, err
 	}
 	w := streamWrite{tag: s.w.randTag(), attrs: attrs, size: int64(src.Size), mtime: mtime, olhEpoch: &epoch} //nolint:gosec // an object size is far below 2^63
 	if raw {
-		w.expect, w.keepLock = src, true
+		w.expect, w.keepLock, w.olhTag = src, true, olhTag
 	} else {
 		if b, ok := attrs[meta.AttrCksum]; ok {
 			var drop bool

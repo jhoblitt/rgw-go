@@ -946,6 +946,394 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 			Expect(target()).To(Equal(version("c1")))
 		})
 
+		// Another request's replay removes c1, the version an earlier
+		// completion wrote and never linked, and has sent its prepare when the
+		// retry's link reads c1's instance entry: the retry waits, then gives
+		// way, linking nothing, with InternalError and the meta object kept.
+		// Once the removal completes, c1 is gone and a later write links; held
+		// past the wait, as by a gateway that stopped there, the retry records
+		// nothing, and the abort, past the tag timeout, cancels the stale DEL
+		// and removes c1.
+		DescribeTable("waits for a removal of the version that has sent its prepare, then gives way with 500",
+			func(ctx SpecContext, r denc.Release, held bool) {
+				st, err := driver.Open(ctx, ac, conf(nil), driver.Options{Release: &r})
+				Expect(err).NotTo(HaveOccurred())
+				driver.SetClock(st, now)
+				st.SetReshardWaitForTest(0)
+				s = st
+				mustPut(ctx, "v1", "one")
+				up, etags := upload(ctx, reprefix, 5<<20)
+				up.WriteTag = "tx-first"
+				ac.set(onFirst("bucket_link_olh", failWith(syscall.ETIMEDOUT)))
+				_, err = complete(ctx, up, "c1", etags)
+				Expect(err).To(MatchError(op.ErrRequestTimedOut))
+				settle(s)
+				Expect(listed()).To(Equal([]string{"v1"}), "no link landed")
+
+				parked, goOn, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+				release := sync.OnceFunc(func() { close(goOn) })
+				DeferCleanup(release)
+				var once atomic.Bool
+				ac.set(func(w *radosclient.WriteOp, send sendFunc) (uint64, error) {
+					ver, serr := send()
+					if k, ok := removalPrepareKey(w); ok && k == "c1" && once.CompareAndSwap(false, true) {
+						close(parked)
+						<-goOn
+					}
+					return ver, serr
+				})
+				// The removal's prepare takes a tag of its own, which a later
+				// abort's does not share.
+				s.SetRandForTest(fixedRand("REMOVERREMOVERREMOVERREMOVERREM"))
+				go func() {
+					defer GinkgoRecover()
+					done <- s.NewOLHIndexForTest(rec, version("c1")).RemoveInstance(ctx, version("c1"), nil)
+				}()
+				Eventually(parked).WithTimeout(10*time.Second).Should(BeClosed(), "the other replay's removal of c1, parked after its prepare")
+				s.SetRandForTest(fixedRand(reprefix))
+				var waits atomic.Int32
+				driver.SetCondSleepForTest(s, func(context.Context, time.Duration) error {
+					if waits.Add(1) == 1 && !held {
+						release()
+						Expect(<-done).To(Succeed(), "the other replay's removal")
+					}
+					return nil
+				})
+				c.ResetCounters()
+				up.WriteTag = "tx-retry"
+				_, err = complete(ctx, up, "c2", etags)
+				Expect(err).To(MatchError(op.ErrInternalError))
+				Expect(links()).To(BeZero(), "nothing linked")
+				Expect(c.Object(extraPoolName, "", mOID(up))).NotTo(BeNil(), "the meta object stays")
+				Expect(c.Object(rookIndexPool, "", driver.UnlistedOIDForTest(&rec.Info))).To(BeNil(), "nothing recorded")
+				if held {
+					Expect(int(waits.Load())).To(Equal(driver.OLHCondBackoffs), "the wait, to its bound")
+					Expect(head("c1")).NotTo(BeNil(), "c1, as the removal left it")
+					ac.set(nil)
+					clock.Add(int64(2 * time.Hour))
+					Expect(s.Abort(ctx, up)).To(Succeed(), "the abort cancels the stale DEL and removes c1")
+					settle(s)
+					Expect(c.Object(extraPoolName, "", mOID(up))).To(BeNil(), "the upload is gone")
+				} else {
+					Expect(int(waits.Load())).To(BeNumerically(">=", 1), "the retry waited")
+					ac.set(nil)
+				}
+				settle(s)
+				Expect(head("c1")).To(BeNil(), "c1's head")
+				_, ok := c.InstanceEntry(rookIndexPool, "", shard, rgwcls.ObjKey{Name: "k", Instance: "c1"})
+				Expect(ok).To(BeFalse(), "c1's instance entry")
+				Expect(listed()).To(Equal([]string{"v1"}), "c1 not listed")
+				Expect(target()).To(Equal(version("v1")), "the OLH names v1")
+				mustPut(ctx, "v3", "three")
+				Expect(target()).To(Equal(version("v3")), "a later PutObject of the key links")
+				Expect(listed()).To(Equal([]string{"v3", "v1"}))
+			},
+			Entry("the removal completing, on squid", denc.Squid, false),
+			Entry("the removal completing, on tentacle", denc.Tentacle, false),
+			Entry("the removal held, on squid", denc.Squid, true),
+			Entry("the removal held, on tentacle", denc.Tentacle, true),
+		)
+
+		// A reader's fence of a version's head moves the write tag an earlier
+		// completion left on it, the tag its meta object records, so the
+		// client's retry of that completion is refused: it answers NoSuchUpload
+		// with nothing removed, the version's head, its parts and the upload's
+		// meta object kept, where without the fence it links the version and
+		// answers success. The fence refuses the retry as an attribute write of
+		// that version does; a reader fences a version a linker gave way to
+		// before it cancels the DEL it gave way to (docs/differences.md,
+		// "Lifecycle and a bucket delete list again a version a replay left
+		// unlisted").
+		DescribeTable("is refused once a reader's fence has moved the write tag its earlier completion left",
+			func(ctx SpecContext, r denc.Release, fenced bool) {
+				st, err := driver.Open(ctx, ac, conf(nil), driver.Options{Release: &r})
+				Expect(err).NotTo(HaveOccurred())
+				driver.SetClock(st, now)
+				st.SetReshardWaitForTest(0)
+				s = st
+				mustPut(ctx, "v1", "one")
+				up, etags := upload(ctx, reprefix, 5<<20)
+				up.WriteTag = "tx-first"
+				ac.set(onFirst("bucket_link_olh", failWith(syscall.ETIMEDOUT)))
+				_, err = complete(ctx, up, "c1", etags)
+				Expect(err).To(MatchError(op.ErrRequestTimedOut))
+				settle(s)
+				ac.set(nil)
+				Expect(listed()).To(Equal([]string{"v1"}), "no link landed")
+				en, ok := c.InstanceEntry(rookIndexPool, "", shard, rgwcls.ObjKey{Name: "k", Instance: "c1"})
+				Expect(ok).To(BeTrue(), "c1's instance entry")
+				Expect(en.Tag).To(Equal("tx-first"), "the entry carries the completion's write tag")
+				Expect(record(up)).To(Equal([]string{"tx-first\x00", "c1"}), "the meta object records it")
+				if fenced {
+					gone, ferr := s.FenceHeadForTest(ctx, rec, version("c1"))
+					Expect(ferr).NotTo(HaveOccurred())
+					Expect(gone).To(BeFalse(), "c1's head is there to fence")
+					Expect(string(head("c1").Xattrs[meta.AttrIDTag])).NotTo(Equal("tx-first\x00"), "the head fenced")
+					en2, _ := c.InstanceEntry(rookIndexPool, "", shard, rgwcls.ObjKey{Name: "k", Instance: "c1"})
+					Expect(en2.Tag).To(Equal("tx-first"), "the instance entry's tag, which the fence does not touch")
+				}
+				up.WriteTag = "tx-retry"
+				_, rerr := complete(ctx, up, "c2", etags)
+				settle(s)
+				if !fenced {
+					Expect(rerr).NotTo(HaveOccurred(), "the retry links c1 and answers for it")
+					Expect(listed()).To(Equal([]string{"c1", "v1"}))
+					return
+				}
+				Expect(rerr).To(MatchError(op.ErrNoSuchUpload), "the retry, refused by the fence")
+				Expect(head("c1")).NotTo(BeNil(), "c1's head")
+				Expect(chainOIDs(allGCEntries(c))).NotTo(ContainElement(partHeadOID("k."+up.ID, 1)), "c1's parts")
+				Expect(c.Object(extraPoolName, "", mOID(up))).NotTo(BeNil(), "the upload's meta object")
+				Expect(listed()).To(Equal([]string{"v1"}), "c1 still unlisted")
+				// The client's abort then reclaims what the refused retry
+				// leaves: the version the completion wrote and never linked,
+				// its index entry, its parts and the meta object. The abort
+				// judges the version on the index entries the completion left,
+				// which the fence does not touch, so a moved write tag no
+				// longer sends it past the branch that reclaims. It waits, as
+				// it waits for any unlinked recorded version, while a link of
+				// it could still land: the first completion's own link left a
+				// pending modification on the key's OLH head, so an abort
+				// before it expires answers 500 and changes nothing.
+				Expect(s.Abort(ctx, up)).To(MatchError(op.ErrInternalError), "an abort while the first link's modification is pending")
+				settle(s)
+				Expect(head("c1")).NotTo(BeNil(), "c1's head, untouched by that abort")
+				Expect(c.Object(extraPoolName, "", mOID(up))).NotTo(BeNil(), "the upload's meta object, untouched")
+				clock.Add(int64(2 * time.Hour))
+				Expect(s.Abort(ctx, up)).To(Succeed(), "the abort once that modification has expired")
+				settle(s)
+				Expect(head("c1")).To(BeNil(), "c1's head, reclaimed")
+				_, entry := c.InstanceEntry(rookIndexPool, "", shard, rgwcls.ObjKey{Name: "k", Instance: "c1"})
+				Expect(entry).To(BeFalse(), "c1's instance entry, reclaimed")
+				Expect(listed()).To(Equal([]string{"v1"}), "nothing of c1 left unlisted")
+				Expect(chainOIDs(allGCEntries(c))).To(ContainElement(partHeadOID("k."+up.ID, 1)), "its parts, queued for the GC")
+				Expect(c.Object(extraPoolName, "", mOID(up))).To(BeNil(), "the upload is gone")
+				Expect(s.DeleteBucket(ctx, rec)).To(MatchError(op.ErrBucketNotEmpty), "the bucket holds v1 alone")
+			},
+			Entry("fenced, on squid", denc.Squid, true),
+			Entry("fenced, on tentacle", denc.Tentacle, true),
+			Entry("unfenced, on squid", denc.Squid, false),
+			Entry("unfenced, on tentacle", denc.Tentacle, false),
+		)
+
+		// An attr write of a recorded completion's object — a PutObjectAcl,
+		// PutObjectTagging, PutObjectRetention or PutObjectLegalHold, or a
+		// lifecycle transition — completes the version's instance entry under
+		// a fresh tag and writes the head's idtag from it in one op
+		// (SetObjectAttrs), so neither carries the completion's tag
+		// afterwards. It changes nothing about what the abort answers: the
+		// linked version is still the object the upload's parts back, and the
+		// abort removes the meta object alone, as it does for a linked
+		// recorded version whose tags no write moved (docs/differences.md,
+		// "AbortMultipartUpload leaves a completed upload's parts alone"); the
+		// version no link of which landed is still the version nothing but
+		// this abort will reclaim. Judging such an entry by the recorded tag
+		// alone answered 500 for ever and left the client and lifecycle no
+		// exit from the upload.
+		DescribeTable("answers an attr write of its recorded version as it answers the version",
+			func(ctx SpecContext, r denc.Release, linked bool) {
+				st, err := driver.Open(ctx, ac, conf(nil), driver.Options{Release: &r})
+				Expect(err).NotTo(HaveOccurred())
+				driver.SetClock(st, now)
+				st.SetReshardWaitForTest(0)
+				s = st
+				mustPut(ctx, "v1", "one")
+				up, etags := upload(ctx, reprefix, 5<<20)
+				up.WriteTag = "tx-first"
+				if linked {
+					// The link lands and the reply times out, which is what
+					// leaves a record of a listed version.
+					ac.set(onFirst("bucket_link_olh", func(send sendFunc) (uint64, error) {
+						_, serr := send()
+						Expect(serr).NotTo(HaveOccurred(), "the link itself lands")
+						return 0, &radosclient.Error{Errno: int32(syscall.ETIMEDOUT), Op: "write"}
+					}))
+				} else {
+					ac.set(onFirst("bucket_link_olh", failWith(syscall.ETIMEDOUT)))
+				}
+				_, err = complete(ctx, up, "c1", etags)
+				Expect(err).To(MatchError(op.ErrRequestTimedOut))
+				settle(s)
+				ac.set(nil)
+				Expect(record(up)).To(Equal([]string{"tx-first\x00", "c1"}), "the record stays")
+				if linked {
+					Expect(listed()).To(Equal([]string{"c1", "v1"}), "the link landed")
+				} else {
+					Expect(listed()).To(Equal([]string{"v1"}), "no link landed")
+				}
+				cur, serr := s.ReadOLHHeadForTest(ctx, rec, version("c1"))
+				Expect(serr).NotTo(HaveOccurred())
+				policy := encode(acl.DefaultPolicy(meta.UserOwner(meta.UserID{ID: "carol"}), "Carol"))
+				Expect(s.SetObjectAttrs(ctx, cur, map[string][]byte{meta.AttrACL: policy}, nil)).To(Succeed())
+				settle(s)
+				en, ok := c.InstanceEntry(rookIndexPool, "", shard, rgwcls.ObjKey{Name: "k", Instance: "c1"})
+				Expect(ok).To(BeTrue(), "c1's instance entry")
+				Expect(en.Tag).NotTo(Equal("tx-first"), "the attr write completed the entry under its own tag")
+				Expect(string(head("c1").Xattrs[meta.AttrIDTag])).NotTo(Equal("tx-first\x00"), "and moved the head's write tag")
+				if linked {
+					Expect(s.Abort(ctx, up)).To(Succeed(), "the abort of the attr-written linked version")
+					settle(s)
+					Expect(listed()).To(Equal([]string{"c1", "v1"}), "the object stands")
+					Expect(head("c1")).NotTo(BeNil(), "c1's head stands")
+					Expect(chainOIDs(allGCEntries(c))).NotTo(ContainElement(partHeadOID("k."+up.ID, 1)), "its parts are the object's")
+					Expect(c.Object(extraPoolName, "", mOID(up))).To(BeNil(), "the meta object alone is removed")
+					Expect(s.Abort(ctx, up)).To(MatchError(op.ErrNoSuchUpload), "the upload is gone, the client's exit taken")
+					return
+				}
+				// The first completion's own link left a pending modification
+				// on the key's OLH head; once it expires the abort reclaims
+				// the version an attr write touched as it reclaims any other
+				// no link of which landed.
+				Expect(s.Abort(ctx, up)).To(MatchError(op.ErrInternalError), "an abort while that link's modification is pending")
+				clock.Add(int64(2 * time.Hour))
+				Expect(s.Abort(ctx, up)).To(Succeed(), "the abort of the attr-written unlinked version")
+				settle(s)
+				Expect(head("c1")).To(BeNil(), "c1's head, reclaimed")
+				_, entry := c.InstanceEntry(rookIndexPool, "", shard, rgwcls.ObjKey{Name: "k", Instance: "c1"})
+				Expect(entry).To(BeFalse(), "c1's instance entry, reclaimed")
+				Expect(listed()).To(Equal([]string{"v1"}), "nothing of c1 left unlisted")
+				Expect(chainOIDs(allGCEntries(c))).To(ContainElement(partHeadOID("k."+up.ID, 1)), "its parts, queued for the GC")
+				Expect(c.Object(extraPoolName, "", mOID(up))).To(BeNil(), "the upload is gone")
+			},
+			Entry("linked, on squid", denc.Squid, true),
+			Entry("linked, on tentacle", denc.Tentacle, true),
+			Entry("unlinked, on squid", denc.Squid, false),
+			Entry("unlinked, on tentacle", denc.Tentacle, false),
+		)
+
+		// The third outcome of that judgement, which a third write reaches:
+		// an attr write of the object leaves the version's instance entry
+		// under its own tag, and a reader's fence then moves the head's tag
+		// past it, so neither the recorded tag nor the head's live tag is the
+		// entry's. The abort refuses: 500 with the head, the entry, the
+		// listing, the parts and the meta object all as they were, until a
+		// later write of the version completes an index op of its own. The
+		// refusal is what keeps the abort from completing a healthy current
+		// version's instance entry under the fence's tag on its way to a
+		// removal that cannot succeed.
+		DescribeTable("refuses the abort of a recorded version whose index entry is neither tag's",
+			func(ctx SpecContext, r denc.Release) {
+				st, err := driver.Open(ctx, ac, conf(nil), driver.Options{Release: &r})
+				Expect(err).NotTo(HaveOccurred())
+				driver.SetClock(st, now)
+				st.SetReshardWaitForTest(0)
+				s = st
+				mustPut(ctx, "v1", "one")
+				up, etags := upload(ctx, reprefix, 5<<20)
+				up.WriteTag = "tx-first"
+				ac.set(onFirst("bucket_link_olh", func(send sendFunc) (uint64, error) {
+					_, serr := send()
+					Expect(serr).NotTo(HaveOccurred(), "the link itself lands")
+					return 0, &radosclient.Error{Errno: int32(syscall.ETIMEDOUT), Op: "write"}
+				}))
+				_, err = complete(ctx, up, "c1", etags)
+				Expect(err).To(MatchError(op.ErrRequestTimedOut))
+				settle(s)
+				ac.set(nil)
+				Expect(listed()).To(Equal([]string{"c1", "v1"}), "the link landed")
+				// Every write from here needs a tag of its own: the fence's
+				// has to differ from the attr write's, where the suite's
+				// default generator answers one fixed string.
+				s.SetRandForTest(uniqueRand())
+				cur, serr := s.ReadOLHHeadForTest(ctx, rec, version("c1"))
+				Expect(serr).NotTo(HaveOccurred())
+				policy := encode(acl.DefaultPolicy(meta.UserOwner(meta.UserID{ID: "carol"}), "Carol"))
+				Expect(s.SetObjectAttrs(ctx, cur, map[string][]byte{meta.AttrACL: policy}, nil)).To(Succeed())
+				settle(s)
+				attrTag := func() string {
+					en, ok := c.InstanceEntry(rookIndexPool, "", shard, rgwcls.ObjKey{Name: "k", Instance: "c1"})
+					Expect(ok).To(BeTrue(), "c1's instance entry")
+					return en.Tag
+				}
+				entryTag := attrTag()
+				Expect(entryTag).NotTo(Equal("tx-first"), "the attr write's tag on the entry")
+				gone, ferr := s.FenceHeadForTest(ctx, rec, version("c1"))
+				Expect([]any{gone, ferr}).To(Equal([]any{false, nil}), "the fence of c1's head")
+				headTag := string(head("c1").Xattrs[meta.AttrIDTag])
+				Expect(headTag).NotTo(Equal(entryTag+"\x00"), "the head's tag, the fence's, is not the entry's")
+				// Past the OLH pending timeout, so that the refusal is this
+				// judgement's and not the wait for a link that could still
+				// land: with nothing left to wait for, an abort that did not
+				// refuse here would go on to complete the entry under the
+				// fence's tag before its removal was refused.
+				clock.Add(int64(2 * time.Hour))
+				settle(s)
+				shardWrites := c.Writes(rookIndexPool, "", shard)
+				aerr := s.Abort(ctx, up)
+				settle(s)
+				Expect(aerr).To(MatchError(op.ErrInternalError), "the abort of a version whose entry is neither tag's")
+				Expect(aerr.Error()).To(ContainSubstring("has another write's index entry"),
+					"refused on the entry it read, not on a wait or a removal it tried")
+				Expect(c.Writes(rookIndexPool, "", shard)).To(Equal(shardWrites),
+					"the refusal sends no index op: no prepare of a removal for a linker of the version to give way to")
+				Expect(attrTag()).To(Equal(entryTag), "the entry, not completed under the fence's tag")
+				Expect(string(head("c1").Xattrs[meta.AttrIDTag])).To(Equal(headTag), "c1's head, untouched")
+				Expect(listed()).To(Equal([]string{"c1", "v1"}), "the object stands")
+				Expect(chainOIDs(allGCEntries(c))).NotTo(ContainElement(partHeadOID("k."+up.ID, 1)), "its parts are the object's")
+				Expect(c.Object(extraPoolName, "", mOID(up))).NotTo(BeNil(), "the upload's meta object stays")
+				// A write of the version answers the abort again: a second
+				// attr write completes the entry under the head's tag, and
+				// the abort then reads the version as linked.
+				cur, serr = s.ReadOLHHeadForTest(ctx, rec, version("c1"))
+				Expect(serr).NotTo(HaveOccurred())
+				Expect(s.SetObjectAttrs(ctx, cur, map[string][]byte{meta.AttrACL: policy}, nil)).To(Succeed())
+				settle(s)
+				Expect(s.Abort(ctx, up)).To(Succeed(), "the abort once a write of the version has settled it")
+				settle(s)
+				Expect(listed()).To(Equal([]string{"c1", "v1"}), "the object still stands")
+				Expect(c.Object(extraPoolName, "", mOID(up))).To(BeNil(), "the meta object alone is removed")
+			},
+			Entry("on squid", denc.Squid),
+			Entry("on tentacle", denc.Tentacle),
+		)
+
+		// A removal's prepare that lands between the retry's read of the
+		// version's instance entry and its link refuses the link, which
+		// compares that entry; the retry reads the entry again, waits for
+		// the DEL and gives way with 500.
+		DescribeTable("a removal's prepare landing between its read of the entry and its link refuses the link",
+			func(ctx SpecContext, r denc.Release) {
+				st, err := driver.Open(ctx, ac, conf(nil), driver.Options{Release: &r})
+				Expect(err).NotTo(HaveOccurred())
+				driver.SetClock(st, now)
+				st.SetReshardWaitForTest(0)
+				var waits atomic.Int32
+				driver.SetCondSleepForTest(st, func(context.Context, time.Duration) error {
+					waits.Add(1)
+					return nil
+				})
+				s = st
+				mustPut(ctx, "v1", "one")
+				up, etags := upload(ctx, reprefix, 5<<20)
+				up.WriteTag = "tx-first"
+				ac.set(onFirst("bucket_link_olh", failWith(syscall.ETIMEDOUT)))
+				_, err = complete(ctx, up, "c1", etags)
+				Expect(err).To(MatchError(op.ErrRequestTimedOut))
+				settle(s)
+				remover := s.NewIndexOpForTest(rec, version("c1"), "stopped")
+				var once atomic.Bool
+				ac.set(func(w *radosclient.WriteOp, send sendFunc) (uint64, error) {
+					if callsMethod(w.Steps(), "bucket_link_olh") && once.CompareAndSwap(false, true) {
+						Expect(remover.Prepare(ctx, rgwcls.OpDel)).To(Succeed(), "a removal's prepare, before the retry's link")
+					}
+					return send()
+				})
+				waits.Store(0)
+				up.WriteTag = "tx-retry"
+				_, err = complete(ctx, up, "c2", etags)
+				Expect(err).To(MatchError(op.ErrInternalError))
+				Expect(int(waits.Load())).To(BeNumerically(">", driver.OLHCondBackoffs-1), "the retry read again and waited")
+				Expect(listed()).To(Equal([]string{"v1"}), "nothing linked")
+				Expect(c.Object(extraPoolName, "", mOID(up))).NotTo(BeNil(), "the meta object stays")
+				ac.set(nil)
+				remover.Cancel()
+				settle(s)
+				retry(ctx, up, etags)
+			},
+			Entry("on squid", denc.Squid),
+			Entry("on tentacle", denc.Tentacle),
+		)
+
 		DescribeTable("an abort after a retry answered 500 removes the unlinked version, and its parts go to the GC",
 			func(ctx SpecContext, fail string) {
 				mustPut(ctx, "v1", "one")
