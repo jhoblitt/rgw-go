@@ -3,6 +3,7 @@ package authz_test
 import (
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"time"
 
@@ -477,12 +478,12 @@ var _ = Describe("BuildEnv", func() {
 					"no tags from a header the upload refuses once authorized")
 			})
 
-			It("adds a copy's tags only when it replaces the source's metadata, the one directive under which it stores them", func() {
+			It("adds a copy's tags only when it replaces the source's tags, the one directive under which it stores them", func() {
 				for _, d := range []string{"REPLACE", "replace", "Replace\x00x"} {
 					r := envRequest(http.MethodPut, "b", "o", "", append(aclAndTags(),
-						"X-Amz-Copy-Source", "/src/k", "X-Amz-Metadata-Directive", d)...)
+						"X-Amz-Copy-Source", "/src/k", "X-Amz-Tagging-Directive", d)...)
 					Expect(pairsOf(cfg, r, policy.S3PutObject)).To(Equal(with(baseFor(""),
-						"s3:x-amz-copy-source", "/src/k", "s3:x-amz-metadata-directive", d,
+						"s3:x-amz-copy-source", "/src/k",
 						"s3:x-amz-grant-read", `id="bob"`,
 						"s3:x-amz-acl", "public-read",
 						"s3:RequestObjectTag/k", "b", "s3:RequestObjectTag/k", "a", "s3:RequestObjectTag/k2", "v2")), "%q", d)
@@ -495,15 +496,31 @@ var _ = Describe("BuildEnv", func() {
 					"X-Amz-Metadata-Directive", "COPY", "X-Amz-Tagging-Directive", "REPLACE")...)
 				Expect(pairsOf(cfg, r, policy.S3PutObject)).To(Equal(with(baseFor(""),
 					"s3:x-amz-copy-source", "/src/k", "s3:x-amz-metadata-directive", "COPY",
-					"s3:x-amz-grant-read", `id="bob"`, "s3:x-amz-acl", "public-read")),
-					"COPY, with a tagging directive the copy does not read")
+					"s3:x-amz-grant-read", `id="bob"`, "s3:x-amz-acl", "public-read",
+					"s3:RequestObjectTag/k", "b", "s3:RequestObjectTag/k", "a", "s3:RequestObjectTag/k2", "v2")),
+					"metadata COPY, tagging REPLACE")
+				for _, d := range [][]string{
+					{"X-Amz-Metadata-Directive", "REPLACE"},
+					{"X-Amz-Metadata-Directive", "REPLACE", "X-Amz-Tagging-Directive", "COPY"},
+					{"X-Amz-Tagging-Directive", "copy"},
+					{"X-Amz-Tagging-Directive", "FOO"},
+				} {
+					r = envRequest(http.MethodPut, "b", "o", "", slices.Concat(aclAndTags(), []string{"X-Amz-Copy-Source", "/src/k"}, d)...)
+					want := with(baseFor(""), "s3:x-amz-copy-source", "/src/k")
+					if d[0] == "X-Amz-Metadata-Directive" {
+						want = with(want, "s3:x-amz-metadata-directive", d[1])
+					}
+					Expect(pairsOf(cfg, r, policy.S3PutObject)).To(Equal(with(want,
+						"s3:x-amz-grant-read", `id="bob"`, "s3:x-amz-acl", "public-read")),
+						"%q, which does not store the header's tags", d)
+				}
 			})
 
 			It("adds them to the s3:PutObject check alone", func() {
 				for _, r := range []*op.Request{
 					envRequest(http.MethodPost, "b", "o", "uploads", aclAndTags()...),
 					envRequest(http.MethodPut, "b", "o", "", append(aclAndTags(),
-						"X-Amz-Copy-Source", "/src/k", "X-Amz-Metadata-Directive", "REPLACE")...),
+						"X-Amz-Copy-Source", "/src/k", "X-Amz-Tagging-Directive", "REPLACE")...),
 				} {
 					Expect(pairsOf(cfg, r, policy.S3GetObject)).To(Equal(baseFor("")), "%s s3:GetObject", r.Method)
 					Expect(pairsOf(cfg, r, policy.S3PutObjectTagging)).To(Equal(with(baseFor(""),
@@ -608,7 +625,7 @@ var _ = Describe("BuildEnv", func() {
 			for _, r := range []*op.Request{
 				envRequest(http.MethodPost, "b", "o", "uploads", hdr...),
 				envRequest(http.MethodPut, "b", "o", "", append(hdr,
-					"X-Amz-Copy-Source", "/src/k", "X-Amz-Metadata-Directive", "REPLACE")...),
+					"X-Amz-Copy-Source", "/src/k", "X-Amz-Tagging-Directive", "REPLACE")...),
 			} {
 				env := authz.BuildEnvWithTags(envConfig(denc.Tentacle), r, policy.S3PutObject, bucketTags)
 				Expect(env.Lookup("s3:RequestObjectTag/j")).To(Equal([]string{"10"}), r.Method)

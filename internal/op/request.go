@@ -215,6 +215,31 @@ func CopySourceBucket(v string) (string, bool) {
 	return bucket, true
 }
 
+// CopyTaggingDirective reads a CopyObject's x-amz-tagging-directive, which
+// radosgw does not read (docs/ceph-upstream-bugs.md, "radosgw's CopyObject
+// ignores x-amz-tagging-directive"): replace is REPLACE, which has the copy
+// store its x-amz-tagging header's tags, and an absent header is COPY, which
+// keeps its source's. A value is read as get_params reads
+// x-amz-metadata-directive, up to a NUL and in any case
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L3555-L3567 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3805-L3817 at v20.2.4),
+// and valid is false for any other value. The copy and its authorization
+// both read the directive here, so that the tags its checks judge are the
+// tags it stores.
+func CopyTaggingDirective(h http.Header) (replace, valid bool) {
+	d, ok := HeaderValue(h, "X-Amz-Tagging-Directive")
+	if !ok {
+		return false, true
+	}
+	switch d = rgwtext.CString(d); {
+	case strings.EqualFold(d, "COPY"):
+		return false, true
+	case strings.EqualFold(d, "REPLACE"):
+		return true, true
+	}
+	return false, false
+}
+
 // Scope reports the resource level the request addresses.
 func (r *Request) Scope() Scope {
 	switch {

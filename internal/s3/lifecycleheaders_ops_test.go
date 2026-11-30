@@ -113,7 +113,7 @@ var _ = Describe("the lifecycle headers on CopyObject, CompleteMultipartUpload a
 					Expect(rec.Header()).NotTo(haveHeaderAnyCase("x-amz-expiration"))
 				})
 
-				It("matches the tags the destination holds: the source's under COPY, the request's under REPLACE", func() {
+				It("matches the tags the destination holds: the source's under tagging COPY, the request's under tagging REPLACE", func() {
 					w.putLifecycle(tag1Rule)
 					Expect(w.send(w.alice, http.MethodPut, "/plain/tagged", "x", "X-Amz-Tagging", "key1=tag1&key5=tag5").Code).To(Equal(http.StatusOK))
 
@@ -121,14 +121,20 @@ var _ = Describe("the lifecycle headers on CopyObject, CompleteMultipartUpload a
 					Expect(rec.Code).To(Equal(http.StatusOK), rec.Body.String())
 					Expect(exactValues(rec.Header(), "x-amz-expiration")).To(Equal([]string{day1Expiry}), "COPY keeps the source's tags")
 
-					rec = w.send(w.alice, http.MethodPut, "/plain/replaced", "", copyFrom("/plain/tagged", "X-Amz-Metadata-Directive", "REPLACE")...)
+					rec = w.send(w.alice, http.MethodPut, "/plain/remeta", "", copyFrom("/plain/tagged", "X-Amz-Metadata-Directive", "REPLACE")...)
 					Expect(rec.Code).To(Equal(http.StatusOK), rec.Body.String())
-					Expect(rec.Header()).NotTo(haveHeaderAnyCase("x-amz-expiration"), "REPLACE gives the destination the request's tags, none")
+					Expect(exactValues(rec.Header(), "x-amz-expiration")).To(Equal([]string{day1Expiry}),
+						"metadata REPLACE keeps the source's tags under tagging COPY")
+
+					rec = w.send(w.alice, http.MethodPut, "/plain/replaced", "", copyFrom("/plain/tagged", "X-Amz-Tagging-Directive", "REPLACE")...)
+					Expect(rec.Code).To(Equal(http.StatusOK), rec.Body.String())
+					Expect(rec.Header()).NotTo(haveHeaderAnyCase("x-amz-expiration"), "tagging REPLACE gives the destination the request's tags, none")
 
 					rec = w.send(w.alice, http.MethodPut, "/plain/retagged", "",
-						copyFrom("/plain/src", "X-Amz-Metadata-Directive", "REPLACE", "X-Amz-Tagging", "key1=tag1&key5=tag5")...)
+						copyFrom("/plain/src", "X-Amz-Tagging-Directive", "REPLACE", "X-Amz-Tagging", "key1=tag1&key5=tag5")...)
 					Expect(rec.Code).To(Equal(http.StatusOK), rec.Body.String())
-					Expect(exactValues(rec.Header(), "x-amz-expiration")).To(Equal([]string{day1Expiry}), "REPLACE stores the request's x-amz-tagging as the destination's tags")
+					Expect(exactValues(rec.Header(), "x-amz-expiration")).To(Equal([]string{day1Expiry}),
+						"tagging REPLACE stores the request's x-amz-tagging as the destination's tags")
 				})
 
 				It("is not sent for a tag rule when neither the source nor the request gives the destination tags", func() {

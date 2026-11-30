@@ -283,7 +283,8 @@ func deleteAllowed(st *op.ObjectState, p op.DeleteParams) bool {
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rados.cc#L6970-L6990 at v19.2.6).
 // COPY keeps the source's attrs but its retention and legal hold
 // (withoutLockAttrs), and the copy takes its bucket's default retention
-// (withDefaultRetention).
+// (withDefaultRetention). The tags attr is the source's, or under
+// ReplaceTags the request's, as the RADOS driver takes it.
 func (s *Store) CopyObject(_ context.Context, src *op.ObjectState, dst *op.BucketRecord, dstKey meta.ObjKey, p op.CopyParams) (*op.PutResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -305,6 +306,18 @@ func (s *Store) CopyObject(_ context.Context, src *op.ObjectState, dst *op.Bucke
 	attrs := cloneAttrs(p.Attrs)
 	if !p.ReplaceAttrs {
 		attrs = applyAttrs(withoutLockAttrs(so.state.Attrs), p.Attrs, nil)
+	}
+	tagsFrom := so.state.Attrs
+	if p.ReplaceTags {
+		tagsFrom = p.Attrs
+	}
+	if t, ok := tagsFrom[tags.Attr]; ok {
+		if attrs == nil {
+			attrs = map[string][]byte{}
+		}
+		attrs[tags.Attr] = bytes.Clone(t)
+	} else {
+		delete(attrs, tags.Attr)
 	}
 	k := objKey(dstKey)
 	o := s.newObject(k, so.data, etag, attrs, p.Mtime, cmp.Or(p.StorageClass, so.state.StorageClass))

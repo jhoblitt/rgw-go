@@ -77,7 +77,7 @@ func (s *Store) CopyObject(ctx context.Context, src *op.ObjectState, dst *op.Buc
 	if !src.Exists {
 		return nil, fmt.Errorf("copy source %s: %w", objName(src), op.ErrNoSuchKey)
 	}
-	attrs, err := s.copyAttrs(src, p.Attrs, p.ReplaceAttrs)
+	attrs, err := s.copyAttrs(src, p.Attrs, p.ReplaceAttrs, p.ReplaceTags)
 	if err != nil {
 		return nil, err
 	}
@@ -158,6 +158,12 @@ func (s *Store) CopyObject(ctx context.Context, src *op.ObjectState, dst *op.Buc
 // tail tag where it has none for REPLACE; then without idtag, pg_ver and
 // source_zone, and with the source's compression info.
 //
+// The tags attr is the source's, or the request's when replaceTags,
+// x-amz-tagging-directive REPLACE, none where the one taken has none,
+// whatever replace says. radosgw reads no tagging directive and takes the
+// tags attr with the rest (docs/ceph-upstream-bugs.md, "radosgw's CopyObject
+// ignores x-amz-tagging-directive").
+//
 // The source's OLH attrs, which a null version's source carries as its key's
 // OLH head, describe that key's OLH, so every copy drops them, pending
 // modifications included; a destination OLH head keeps its own through the
@@ -189,7 +195,7 @@ func (s *Store) CopyObject(ctx context.Context, src *op.ObjectState, dst *op.Buc
 // UploadPartCopy decides its source as get_data does
 // (UploadPart.refuseEncryptedSource), and the stores' CopyPart refuse a
 // non-empty mode (op.RefuseEncryptedPartSource).
-func (s *Store) copyAttrs(src *op.ObjectState, req map[string][]byte, replace bool) (map[string][]byte, error) {
+func (s *Store) copyAttrs(src *op.ObjectState, req map[string][]byte, replace, replaceTags bool) (map[string][]byte, error) {
 	if err := op.RefuseEncryptedSource(src); err != nil {
 		return nil, err
 	}
@@ -229,6 +235,15 @@ func (s *Store) copyAttrs(src *op.ObjectState, req map[string][]byte, replace bo
 	delete(attrs, meta.AttrSourceZone)
 	if c, ok := srcAttrs[meta.AttrCompression]; ok {
 		attrs[meta.AttrCompression] = c
+	}
+	tagsFrom := srcAttrs
+	if replaceTags {
+		tagsFrom = req
+	}
+	if t, ok := tagsFrom[tags.Attr]; ok {
+		attrs[tags.Attr] = t
+	} else {
+		delete(attrs, tags.Attr)
 	}
 	return attrs, nil
 }

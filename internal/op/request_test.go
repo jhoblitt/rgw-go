@@ -56,3 +56,27 @@ var _ = Describe("HeaderValue", func() {
 		Expect([]any{v, ok}).To(Equal([]any{"", false}))
 	})
 })
+
+var _ = Describe("CopyTaggingDirective", func() {
+	DescribeTable("reads x-amz-tagging-directive as get_params reads x-amz-metadata-directive",
+		func(values []string, replace, valid bool) {
+			h := http.Header{}
+			for _, v := range values {
+				h.Add("X-Amz-Tagging-Directive", v)
+			}
+			gotReplace, gotValid := op.CopyTaggingDirective(h)
+			Expect([]bool{gotReplace, gotValid}).To(Equal([]bool{replace, valid}))
+		},
+		Entry("absent, which is COPY", nil, false, true),
+		Entry("COPY", []string{"COPY"}, false, true),
+		Entry("REPLACE", []string{"REPLACE"}, true, true),
+		Entry("REPLACE in another case", []string{"rEpLaCe"}, true, true),
+		Entry("COPY in another case", []string{"copy"}, false, true),
+		Entry("REPLACE up to a NUL", []string{"REPLACE\x00junk"}, true, true),
+		Entry("the last of a repeated header", []string{"COPY", "REPLACE"}, true, true),
+		Entry("empty", []string{""}, false, false),
+		Entry("another word", []string{"MERGE"}, false, false),
+		Entry("REPLACE with more after it", []string{"REPLACED"}, false, false),
+		Entry("REPLACE after a NUL", []string{"\x00REPLACE"}, false, false),
+	)
+})

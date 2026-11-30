@@ -11,6 +11,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/rgwtext"
+	"github.com/jhoblitt/rgw-go/internal/tags"
 	"github.com/jhoblitt/rgw-go/internal/xmltext"
 )
 
@@ -91,14 +92,18 @@ func (wr *objectWrites) copyObject(ctx context.Context, w http.ResponseWriter, r
 // legal hold (objectLockHeaders, with the messages a copy sets), which r.Lock
 // gives the policies' object-lock keys before the op authorizes;
 // x-amz-metadata-directive, COPY or REPLACE in any case and anything else
-// InvalidArgument, "Unknown metadata directive."; under REPLACE, the
-// x-amz-tagging replaceTags refuses refused InvalidArgument; the
-// storage-class check of a copy onto itself that does not replace the metadata
-// (need_to_check_storage_class); a request that asks for encryption refused,
-// and one that sends a header emptyMessage covers with no value
-// (refuseEncryption); and the attrs, the headers' alone (requestAttrs), with
-// the retention's and the legal hold's (requestLock.addAttrs), which the copy
-// keeps under COPY and REPLACE alike in place of its source's.
+// InvalidArgument, "Unknown metadata directive."; x-amz-tagging-directive,
+// which radosgw does not read, as op.CopyTaggingDirective reads it, anything
+// but COPY and REPLACE InvalidArgument, "Unknown tagging directive.", and
+// under REPLACE the tag set of x-amz-tagging, one replaceTags refuses
+// refused InvalidArgument; the storage-class check of a copy onto itself that
+// does not replace the metadata (need_to_check_storage_class), which
+// replacing the tags alone does not pass, as on radosgw; a request that asks
+// for encryption refused, and one that sends a header emptyMessage covers
+// with no value (refuseEncryption); and the attrs, the headers' alone
+// (requestAttrs), with the retention's and the legal hold's
+// (requestLock.addAttrs), which the copy keeps under COPY and REPLACE alike
+// in place of its source's.
 func (wr *objectWrites) copyObjectParams(r *op.Request, o *op.CopyObject) error {
 	lock, lerr := objectLockHeaders(r, true)
 	if lerr != nil {
@@ -114,10 +119,16 @@ func (wr *objectWrites) copyObjectParams(r *op.Request, o *op.CopyObject) error 
 			return op.ErrInvalidArgument.WithMessage("Unknown metadata directive.")
 		}
 	}
-	if o.Replace {
-		if err := replaceTags(r); err != nil {
+	replace, valid := op.CopyTaggingDirective(r.Header)
+	if !valid {
+		return op.ErrInvalidArgument.WithMessage("Unknown tagging directive.")
+	}
+	if replace {
+		set, err := replaceTags(r)
+		if err != nil {
 			return err
 		}
+		o.ReplaceTags, o.TagSet = true, set
 	}
 	o.CheckStorageClass = r.Tenant == o.SrcTenant && r.Bucket == o.SrcBucket && r.Object.Name == o.SrcKey.Name &&
 		o.SrcKey.Instance == "" && !o.Replace
@@ -133,31 +144,34 @@ func (wr *objectWrites) copyObjectParams(r *op.Request, o *op.CopyObject) error 
 	return nil
 }
 
-// replaceTags refuses, InvalidArgument as PutObject refuses it (requestTags),
-// the x-amz-tagging header of a copy that replaces its metadata, and so stores
-// the header, when the header does not parse as a tag set or names a key
-// twice, or when formatXattr would store it rewritten, as text that is not the
-// tag set parsed and that the tag set's decode does not read. radosgw parses no
-// tag header for a copy: its get_params reads none
+// replaceTags is the tag set of the x-amz-tagging header of a copy that
+// replaces its source's tags, nil when the header is absent. It refuses,
+// InvalidArgument as PutObject refuses it (requestTags), a header that does
+// not parse as a tag set, whose tags would reach neither the copy's checks nor
+// what it stores, or that names a key twice, and one formatXattr would
+// rewrite, which radosgw's copy stores as text that the tag set's decode does
+// not read (docs/ceph-upstream-bugs.md, "radosgw's CopyObject stores an
+// x-amz-tagging header it does not validate"). radosgw parses no tag header
+// for a copy: its get_params reads none
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L3508-L3581 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3758-L3831 at v20.2.4),
 // and init_common stores it as sent, once authorized
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L5526 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6089 at v20.2.4).
 // The copy's s3:PutObject and s3:PutObjectTagging checks take the request's
-// tag keys from the parsed header, so either would leave the checks judging
-// tags other than those stored: a Deny conditioned on a tag unevaluated, or
-// an Allow conditioned on one granting a copy that stores none
-// (docs/differences.md).
-func replaceTags(r *op.Request) error {
+// tag keys from the header through the same parse, and a header this refuses
+// is InvalidArgument before the copy is authorized, so the tags they judge
+// are the set the copy stores (docs/differences.md).
+func replaceTags(r *op.Request) (*tags.Set, error) {
 	v, ok := op.HeaderValue(r.Header, "X-Amz-Tagging")
 	if !ok {
-		return nil
+		return nil, nil
 	}
-	if _, err := requestTags(v); err != nil || formatXattr(v) != v {
-		return op.ErrInvalidArgument
+	set, err := requestTags(v)
+	if err != nil || formatXattr(v) != v {
+		return nil, op.ErrInvalidArgument
 	}
-	return nil
+	return &set, nil
 }
 
 // copyObjectChecks is, once the destination and the source allow the
