@@ -2456,6 +2456,98 @@ finding's only record.
   the entry for radosgw's unparsable admin output.
 - **Depends on:** F27 merged. **PR:** one. **Brief:** about 20 lines.
 
+### Task F49: cli, a profile's duration is the caller's and nothing bounds it
+
+F41's review found it, as its Minor 3 and its own attack table's one unbounded row. Outside F41's
+change — F41 adds the bounds net/http can apply, and this is the one it cannot — and numbered here
+because PP-12 forbids a ledger line being a finding's only record.
+
+- **Layer:** cli. **Cluster:** no.
+- **Files:** `serveMetrics` and its mux (`internal/cli/serve.go`) and its specs; `docs/differences.md`
+  or `docs/exclusions.md` depending on the decision.
+- **Security boundary:** yes. The `--metrics-addr` listener has no authentication and its default
+  `:9100` binds every interface, so the duration is chosen by whoever can route to it. Adversarial
+  review applies.
+- **Why:**
+  - `net/http/pprof` extends the write deadline by the caller's own `seconds` parameter —
+    `configureWriteDeadline` sets it to `WriteTimeout + seconds` — so `profile?seconds=86400` holds a
+    goroutine and the process's single CPU profiler for a day, and `trace?seconds=` is worse because
+    it also writes for that whole time. F41 verified this mechanism at the toolchain the project
+    builds with; it is what makes F41's 2-minute write timeout safe for a legitimate profile, and it
+    is also what makes this hold unbounded.
+  - **No timeout can close it**, which is why it is a task rather than a field: the extension is the
+    attacker's parameter, so any write deadline is extended by exactly the amount that matters.
+  - Extreme values self-defeat — a float-to-Duration overflow yields an already-expired deadline —
+    so the reachable range is the one that is merely very long, not the one that is absurd.
+- **Decision:** the task decides between clamping `seconds` to a configured maximum and refusing a
+  profile that asks for more, and it states which radosgw does for its own admin socket profiling so
+  the answer is anchored rather than invented. Reason to prefer a clamp: a profile is a diagnostic an
+  operator wants to succeed, and silently shortening it is friendlier than refusing it — but a clamp
+  that is not recorded surprises whoever reads the flag, so the clamp's value is a flag with a
+  default and `docs/differences.md` records it. Rejected without more evidence: removing the
+  duration-taking endpoints, which would cost the operator the diagnostic the listener exists for.
+- **Behaviour:**
+  1. A profile or trace asking for more than the configured maximum is clamped (or refused) and the
+     answer says which, rather than appearing to honour the request.
+  2. A profile within the maximum behaves exactly as it does today, including the write-deadline
+     extension F41 depends on — F41's three long-profile specs stay green.
+  3. The concurrent-profile case is stated: the CPU profiler is process-wide and one profile excludes
+     another, so the task says what a second asker gets.
+- **Seams:** the mux registration in `serveMetrics`, and the deadline fields F41 placed beside it.
+- **Specs:** a request over the maximum, one at it, one under it, and a second concurrent profile,
+  each driving a real connection to a real `serveMetrics` listener as F41's specs do. A timing spec
+  states its margin.
+- **s3-tests (PP-19):** none — this listener serves no S3 request.
+- **Exclusions and registry:** `docs/differences.md` records the flag and its default, since radosgw
+  has no counterpart listener; `docs/ceph-upstream-bugs.md` only if radosgw's own profiling path is
+  found to have the same unbounded shape.
+- **Depends on:** F41 merged, whose comment already names the mechanism. **PR:** one.
+  **Brief:** about 20 lines.
+
+### Task F50: cli, what the metrics listener exposes to anyone who can reach it
+
+F41's review named this the real exposure, beside which the refusals F41 bounds are not worth
+defending. Outside F41's change and numbered here because PP-12 forbids a ledger line being a
+finding's only record.
+
+- **Layer:** cli. **Cluster:** no.
+- **Files:** `serveMetrics` and the flag that configures it (`internal/cli/serve.go`), its specs,
+  and `docs/differences.md`.
+- **Security boundary:** yes, and it is the whole task. Adversarial review applies.
+- **Why:**
+  - The listener has **no authentication**, and `--metrics-addr`'s default `:9100` binds every
+    interface rather than loopback. Anyone who can route to it gets `/debug/pprof/goroutine?debug=2`
+    (every goroutine's stack, which F41 measured at 5.8 MB for 1024 of them), `heap`, `cmdline` —
+    whose output is the process's argv — and `/metrics`.
+  - Two of those are worth separating. A goroutine or heap dump leaks the shape of what the gateway
+    is doing and the addresses it is doing it at. `cmdline`'s argv is different in kind: it is
+    whatever the operator put on the command line, which in a deployment that passes a secret as a
+    flag is that secret.
+  - F41 bounded what this listener will *hold*. It did not change what it will *tell*, and nothing
+    in the project records that the two are different questions.
+- **Decision:** the task decides what the default should be, and the candidates are a loopback
+  default, authentication, serving metrics without pprof unless pprof is asked for, or leaving it and
+  recording the exposure. It states what radosgw's own admin socket does — that socket is a unix
+  socket with filesystem permissions, which is the comparison that matters and which the task must
+  verify rather than assume. **The one thing it may not do is leave the default as it is without a
+  recorded difference**, because a port that binds every interface and answers argv to anyone is a
+  deployment hazard an operator should meet in the documentation rather than in an incident.
+- **Behaviour:**
+  1. The default is whatever the task decides, and `docs/differences.md` states it and why.
+  2. If pprof becomes separately gated, `/metrics` still works with the gate closed, and the specs
+     prove both halves.
+  3. An operator who wants today's behaviour can still ask for it, and the flag that does so is
+     documented.
+- **Seams:** the flag, and the mux `serveMetrics` builds.
+- **Specs:** one per decided behaviour, driving real connections as F41's do; a spec that `/metrics`
+  survives whatever gate pprof gains.
+- **s3-tests (PP-19):** none.
+- **Exclusions and registry:** `docs/differences.md` records the listener's exposure and the default,
+  against radosgw's admin socket. If the comparison shows radosgw's socket is reachable in a way
+  nobody has recorded, that is a `docs/ceph-upstream-bugs.md` entry.
+- **Depends on:** F41 merged. **PR:** one, or two if the pprof gate and the default are separable
+  (PP-13). **Brief:** about 20 lines.
+
 ## Order
 
 | Wave | Tasks | Waits for |
@@ -2468,6 +2560,7 @@ finding's only record.
 | then | the deferred benchmark run (spec §9), then phase 2's S1 to S3 | every task of the waves above merged |
 | sweep, in parallel | F21, F22, F23, F24, F25, F26, F27, F28, F29, F30, F31, F32, F33, F34, F35, F36, F37, F38, F39, F40, F41, F42, F43, F44, F45, F46 | no wave above and no phase 2 task (F23 after F22; F25 after F22; the header route of F22, and F23, after FD-10's ruling; F31 after F30; F38 after F37; F39 after F27; F40 after F29; F41 after F30; F42 after WP-37; F43 and F44 after F30; F45 and F46 after WP-31) |
 | late sweep | F47, F48 | F28 merged; F27 merged |
+| late sweep | F49, F50 | F41 merged |
 
 F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
 controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so
