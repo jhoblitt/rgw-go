@@ -51,7 +51,11 @@ func (j *jsonFormatter) printComma(s *jsonSection) {
 
 // printName is print_name
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/common/Formatter.cc#L198-L217):
-// nothing at the top level, and no name inside an array.
+// nothing at the top level, and no name inside an array. radosgw writes the
+// name between the quotes as it stands, where rgw-go escapes it as it escapes
+// a string value, a name that is not valid UTF-8 percent-encoded whole
+// (escapeJSONName; docs/differences.md, "A member's name is escaped in JSON
+// and an element's is an XML name").
 func (j *jsonFormatter) printName(name string) {
 	if len(j.stack) == 0 {
 		return
@@ -63,7 +67,7 @@ func (j *jsonFormatter) printName(name string) {
 			j.buf.WriteString("    ")
 		}
 		j.buf.WriteByte('"')
-		j.buf.WriteString(name)
+		j.buf.WriteString(escapeJSONName(name))
 		j.buf.WriteByte('"')
 		if j.pretty {
 			j.buf.WriteString(": ")
@@ -136,6 +140,14 @@ func (j *jsonFormatter) SetStatus(int, string)              {}
 func (j *jsonFormatter) OutputHeader()                      {}
 func (j *jsonFormatter) OutputFooter()                      {}
 func (j *jsonFormatter) Bytes() []byte                      { return j.buf.Bytes() }
+
+// Flush is flush(ostream): the output taken from the formatter, the stack
+// left alone.
+func (j *jsonFormatter) Flush() []byte {
+	out := bytes.Clone(j.buf.Bytes())
+	j.buf.Reset()
+	return out
+}
 
 func (j *jsonFormatter) Reset() {
 	j.buf.Reset()

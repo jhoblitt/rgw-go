@@ -174,8 +174,12 @@ func dumpBucketStats(f formatter.Formatter, d op.BucketStatsData, rel denc.Relea
 	f.CloseSection()
 	if d.Tags != nil {
 		// RGWObjTags::dump
-		// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_tag.cc#L59-L66):
-		// each tag's key is its field name, in multimap order.
+		// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_tag.cc#L59-L66 at v19.2.7,
+		// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_tag.cc#L59-L66 at v20.2.4):
+		// each tag's key is its field name, in multimap order. A key is any
+		// bytes a tagger chose, which the formatter escapes
+		// (docs/ceph-upstream-bugs.md, "radosgw writes a bucket tag's key as a
+		// member name, unescaped, in the admin bucket stats").
 		f.OpenObjectSection("tagset")
 		for _, t := range d.Tags.Tags {
 			f.DumpString(t.Key, t.Value)

@@ -42,7 +42,10 @@ func usageArgs(a Args) (uid, bucket, tenant string) {
 // cannot parse is its default, and so, in rgw-go, is a date get_epoch
 // cannot parse (docs/differences.md, "The admin usage routes give a date
 // they cannot parse a value of their own"). The categories split on
-// get_str_list's delimiters.
+// get_str_list's delimiters. The document is written page by page, as
+// RGWUsage::show writes it, so a listing of the whole usage log holds one
+// page at a time (docs/differences.md, "The usage listing is written as it
+// is read, so a long one is framed chunked").
 func getUsage(ctx context.Context, w http.ResponseWriter, r *op.Request, q Request) error {
 	a := q.Args
 	o := &op.ShowUsage{}
@@ -57,10 +60,18 @@ func getUsage(ctx context.Context, w http.ResponseWriter, r *op.Request, q Reque
 			o.Categories[c] = true
 		}
 	}
+	body := startBody(w, r, q)
+	d := &usageDoc{f: body.f, o: o}
+	d.open()
+	o.Page = func(recs []op.UsageRecord) error {
+		d.page(recs)
+		return body.flush()
+	}
 	if err := op.Run(ctx, o, r); err != nil {
 		return err
 	}
-	return WriteBody(w, r, q, func(f formatter.Formatter) { dumpUsage(f, o) })
+	d.close()
+	return body.flush()
 }
 
 // epochArg is RESTArgs::get_epoch as the usage show calls it, unchecked,
@@ -101,55 +112,83 @@ func trimUsage(ctx context.Context, w http.ResponseWriter, r *op.Request, q Requ
 	return nil
 }
 
-// dumpUsage is RGWUsage::show's document
-// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_usage.cc#L50-L160 at v19.2.6
-// and v20.2.4), which it writes after starting the flusher
-// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_usage.cc#L48):
-// the entries when shown, the summary when shown. A bucket's time is
-// utime_t(epoch, 0)'s gmtime and its epoch dump_int's; its s3select
-// counters, and the summary's categories and total, follow the category
-// filter.
-func dumpUsage(f formatter.Formatter, o *op.ShowUsage) {
-	f.OpenObjectSection("usage")
+// usageDoc writes RGWUsage::show's document
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_usage.cc#L50-L161 at v19.2.7
+// and v20.2.4) as the pages arrive, after the flusher's start
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_usage.cc#L48 at v19.2.7
+// and v20.2.4): the entries when shown, the summary when shown. It carries
+// show's own last_owner and userOpen across the pages, since a user's run
+// can cross one.
+type usageDoc struct {
+	f formatter.Formatter
+	o *op.ShowUsage
+	// lastUser is last_owner, "" before the first record, so records filed
+	// under no user at the listing's start go into entries bare
+	// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_usage.cc#L54-L55 at v19.2.7
+	// and v20.2.4).
+	lastUser string
+	// userOpen is user_section_open: a "user" section and its "buckets"
+	// array stand open.
+	userOpen bool
+}
+
+// open writes the usage section and, with show-entries, the entries array.
+func (d *usageDoc) open() {
+	d.f.OpenObjectSection("usage")
+	if d.o.ShowEntries {
+		d.f.OpenArraySection("entries")
+	}
+}
+
+// page writes one page's records, opening a user's section whenever the
+// user differs from the last
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_usage.cc#L85-L120 at v19.2.7
+// and v20.2.4). A bucket's time is utime_t(epoch, 0)'s gmtime and its epoch
+// dump_int's; its s3select counters follow the category filter.
+func (d *usageDoc) page(recs []op.UsageRecord) {
+	f := d.f
+	for i := range recs {
+		b := &recs[i]
+		if b.User != d.lastUser {
+			if d.userOpen {
+				f.CloseSection()
+				f.CloseSection()
+			}
+			f.OpenObjectSection("user")
+			f.DumpString("user", b.User)
+			f.OpenArraySection("buckets")
+			d.userOpen = true
+			d.lastUser = b.User
+		}
+		epoch := int64(b.Epoch) //nolint:gosec // dump_int writes the epoch signed (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_usage.cc#L101)
+		f.OpenObjectSection("bucket")
+		f.DumpString("bucket", b.Bucket)
+		f.DumpStream("time", meta.Time{Time: time.Unix(epoch, 0)}.Gmtime())
+		f.DumpInt("epoch", epoch)
+		f.DumpString("owner", b.Owner)
+		if b.Payer != "" && b.Payer != b.Owner {
+			f.DumpString("payer", b.Payer)
+		}
+		dumpUsageCategories(f, b.Categories, d.o.Categories)
+		f.OpenObjectSection("s3select")
+		if _, ok := d.o.Categories["s3select"]; len(d.o.Categories) == 0 || ok {
+			f.DumpUnsigned("bytes_processed", b.S3Select.BytesProcessed)
+			f.DumpUnsigned("bytes_returned", b.S3Select.BytesReturned)
+		}
+		f.CloseSection()
+		f.CloseSection()
+	}
+}
+
+// close closes the last user's section and the entries array, then writes
+// the summary, whose categories and total follow the category filter, and
+// closes the usage section.
+func (d *usageDoc) close() {
+	f, o := d.f, d.o
 	if o.ShowEntries {
-		f.OpenArraySection("entries")
-		for i, u := range o.Entries {
-			// show opens a user's section when the user differs from the
-			// last, which starts as "", so records filed under no user at the
-			// listing's start go into entries bare
-			// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_usage.cc#L54-L55
-			// and
-			// https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_usage.cc#L86-L96).
-			bare := i == 0 && u.User == ""
-			if !bare {
-				f.OpenObjectSection("user")
-				f.DumpString("user", u.User)
-				f.OpenArraySection("buckets")
-			}
-			for j := range u.Buckets {
-				b := &u.Buckets[j]
-				epoch := int64(b.Epoch) //nolint:gosec // dump_int writes the epoch signed (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_usage.cc#L101)
-				f.OpenObjectSection("bucket")
-				f.DumpString("bucket", b.Bucket)
-				f.DumpStream("time", meta.Time{Time: time.Unix(epoch, 0)}.Gmtime())
-				f.DumpInt("epoch", epoch)
-				f.DumpString("owner", b.Owner)
-				if b.Payer != "" && b.Payer != b.Owner {
-					f.DumpString("payer", b.Payer)
-				}
-				dumpUsageCategories(f, b.Categories, o.Categories)
-				f.OpenObjectSection("s3select")
-				if _, ok := o.Categories["s3select"]; len(o.Categories) == 0 || ok {
-					f.DumpUnsigned("bytes_processed", b.S3Select.BytesProcessed)
-					f.DumpUnsigned("bytes_returned", b.S3Select.BytesReturned)
-				}
-				f.CloseSection()
-				f.CloseSection()
-			}
-			if !bare {
-				f.CloseSection()
-				f.CloseSection()
-			}
+		if d.userOpen {
+			f.CloseSection()
+			f.CloseSection()
 		}
 		f.CloseSection()
 	}

@@ -442,7 +442,8 @@ review and verified against the tree.
   after the multipart entries, one whose index read or entry removal
   fails a 200 cut short there, and a usage or user listing whose RADOS
   read fails midway a partial one. rgw-go renders the whole body first and
-  answers each of these with the error document and its status. It also
+  answers each of these with the error document and its status, the usage
+  listing excepted: see the entry below. It also
   answers the failure of an index check's object listing, a page radosgw
   lists again for as long as it fails, holding the request for good when
   the failure persists ([radosgw's bucket check object listing retries a failed page without
@@ -456,6 +457,166 @@ review and verified against the tree.
   alone. Clients
   that read the body, go-ceph and Rook among them, see no difference on
   success; one that inspects the headers does.
+- **The usage listing is written as it is read, so a long one is framed
+  chunked.** `GET /admin/usage` writes each page of records to the response
+  as it reads it, in the document `RGWUsage::show` writes, and keeps only
+  the per-user summary until the last page, so the memory a request takes
+  does not grow with the usage log. radosgw's op does the same with its
+  formatter, flushing after each bucket record
+  ([rgw_usage.cc:97-119](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_usage.cc#L97-L119),
+  [rgw_usage.cc:97-119](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_usage.cc#L97-L119)),
+  but its flusher names no length, so its frontend's `BufferingFilter`
+  holds every flushed byte and sends the whole document with a
+  Content-Length at the end
+  ([rgw_client_io_filters.h:178-253](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_client_io_filters.h#L178-L253),
+  [rgw_client_io_filters.h:178-253](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_client_io_filters.h#L178-L253)).
+  rgw-go names no length either, and net/http completes a document that
+  fits its response buffer with a Content-Length, as radosgw does, and
+  frames a larger one with `Transfer-Encoding: chunked`, which radosgw
+  never sends here. Where radosgw's flusher starts the response before its
+  first read
+  ([rgw_rest.cc:1040-1047](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L1040-L1047),
+  [rgw_rest.cc:1040-1047](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L1040-L1047)),
+  rgw-go writes nothing until the first page: a read that fails before any
+  page is answered with the error document and its status, as the entry
+  above describes, and one that fails after a page has gone out ends the
+  response there with the document unclosed, under the 200 already sent, as
+  radosgw's does. A client that goes away ends the listing. The bytes of a
+  document that completes are radosgw's, whatever the framing.
+- **A member's name is escaped in JSON and an element's is an XML name.**
+  radosgw's formatters write a name as it stands, where they escape a value:
+  `JSONFormatter::print_name` writes the name between two quotes
+  ([Formatter.cc:199-218](https://github.com/ceph/ceph/blob/v19.2.7/src/common/Formatter.cc#L199-L218),
+  [Formatter.cc:207-226](https://github.com/ceph/ceph/blob/v20.2.4/src/common/Formatter.cc#L207-L226)),
+  `XMLFormatter::get_xml_name` maps a space to `_` and, when the formatter
+  lowercases, lowers every A-Z byte, and the result names the element
+  ([Formatter.cc:473-479](https://github.com/ceph/ceph/blob/v19.2.7/src/common/Formatter.cc#L473-L479),
+  [Formatter.cc:481-487](https://github.com/ceph/ceph/blob/v20.2.4/src/common/Formatter.cc#L481-L487)),
+  and `HTMLFormatter::dump_template` writes the name as the text of a list
+  item
+  ([HTMLFormatter.cc:93-100](https://github.com/ceph/ceph/blob/v19.2.7/src/common/HTMLFormatter.cc#L93-L100),
+  [HTMLFormatter.cc:93-100](https://github.com/ceph/ceph/blob/v20.2.4/src/common/HTMLFormatter.cc#L93-L100)).
+  Nearly every name the admin API writes is fixed, but the bucket stats
+  write a bucket's tag set with each tag's key as a member's name
+  (`RGWObjTags::dump`,
+  [rgw_tag.cc:59-66](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_tag.cc#L59-L66),
+  [rgw_tag.cc:59-66](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_tag.cc#L59-L66);
+  [rgw_bucket.cc:1419-1425](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L1419-L1425),
+  [rgw_bucket.cc:1584-1590](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L1584-L1590)),
+  and a key is checked for its length alone (`check_and_add_tag`,
+  [rgw_tag.cc:23-34](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_tag.cc#L23-L34),
+  [rgw_tag.cc:23-34](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_tag.cc#L23-L34)),
+  so the bytes of that name become the document's structure
+  ([radosgw writes a bucket tag's key as a member name, unescaped, in the
+  admin bucket
+  stats](ceph-upstream-bugs.md#radosgw-writes-a-bucket-tags-key-as-a-member-name-unescaped-in-the-admin-bucket-stats)).
+  rgw-go escapes a name in every format, in the formatters and not on the
+  bucket route, so a name any caller computes is covered:
+  - In JSON a name is escaped as `json_stream_escaper` escapes a value, so
+    one holding no `"`, `\`, byte below 0x20 or 0x7f keeps radosgw's bytes.
+    A name that is not valid UTF-8 is percent-encoded whole instead, as the
+    XML fallback encodes one: `json_stream_escaper` copies every byte from
+    0x80 up, so radosgw's document carries those bytes raw, no compliant
+    reader accepts them, Go's `encoding/json` maps each to U+FFFD, and two
+    names that differ only there become one member. The one collision this
+    leaves is a name that literally spells another's encoding, since a name
+    that is valid UTF-8 keeps radosgw's bytes and its percent sign is
+    written as it stands: the two are then a repeated member of the same
+    name, and a reader that keeps the last of a repeated name, as Go's
+    `encoding/json` does, discards the earlier one's value. That is
+    narrower than what it replaces, where every pair of names differing
+    only in bytes no reader accepts collided, and both names are the same
+    client's own.
+  - **A value that is not valid UTF-8 still goes out raw in JSON, so a
+    strict reader refuses the document.** `json_stream_escaper` copies
+    every byte from 0x80 up, and rgw-go copies them too, so the admin
+    JSON document of a bucket whose tag value holds such a byte raises
+    `UnicodeDecodeError` in Python's `json.loads`, where the same bucket's
+    XML document parses (the value bullet below). The key half of the same
+    hole is closed, above; the value half is a numbered plan task, because
+    the escaping it needs is the admin-only one the value bullet
+    introduces.
+  - In XML every element, and in HTML a section and a `dump_null`, is named
+    only by a name that is an
+    [NCName](https://www.w3.org/TR/xml-names/#NT-NCName) built from the
+    productions of XML 1.0's **fourth** edition, Appendix B
+    ([Character Classes](https://www.w3.org/TR/2006/REC-xml-20060816/#CharClasses)),
+    tested after `get_xml_name`'s transform. That keeps radosgw's bytes for
+    every name radosgw's own dumps pass, the category names `rgw.main` and
+    `rgw.none` among them, and for a tag key of letters, digits, `_`, `-`
+    and `.` that starts with a letter or `_`, `Département` included. Two
+    narrowings of the published `Name` production are deliberate:
+    - **The fourth edition, not the fifth.** The fifth edition replaced the
+      exhaustive `Letter`, `CombiningChar`, `Extender` and `Digit` tables
+      with broad ranges, and expat — which ceph's own `RGWXMLParser` is
+      built on, as is Python's XML surface — implements the fourth. A name
+      inside a fifth-edition range but outside the fourth's tables, `ș`
+      U+0219 and `ț` U+021B among them, is refused as an element's name,
+      so rgw-go does not write one. The parser the readers run decides what
+      a document may be.
+    - **No colon**, although `Name` admits one. A document rgw-go writes
+      binds no prefix, so `a:b` is an unbound prefix to every
+      namespace-aware reader, Python's `ElementTree` among them, and a name
+      beginning with a colon is not well-formed at all.
+    Any other name, the empty one and one that is not valid UTF-8 included,
+    is written as the element `_escaped` whose `name` attribute carries the
+    name's bytes percent-encoded, as in
+    `<_escaped name="a%3Eb">v</_escaped>`: the bytes are never markup, and
+    two names that differ stay distinct. radosgw writes a name with a space
+    through `get_xml_name`, so `a b` is still the element `a_b`, and two
+    keys that differ only there still share an element, as on radosgw. A
+    name whose transform is `_escaped` itself takes the escaped form too,
+    so that `_escaped`, `" escaped"` and, under the lowercasing formatter a
+    `bulk-delete` query selects, every case variant each carry their own
+    `name` attribute rather than sharing the bare element.
+    Percent-encoding, and not the text escaper, carries the name because a
+    byte below 0x20 has no text form: the escaper writes a character
+    reference such as `&#x00;`, which XML forbids.
+  - `XMLFormatter::dump_stream` writes its name without `get_xml_name`, and
+    an empty one as `<>`, leaving `m_pending_string_name` empty so that
+    `finish_pending_string` writes no closing tag and carries the value into
+    the next element
+    ([Formatter.cc:536-542](https://github.com/ceph/ceph/blob/v19.2.7/src/common/Formatter.cc#L536-L542),
+    [Formatter.cc:544-550](https://github.com/ceph/ceph/blob/v20.2.4/src/common/Formatter.cc#L544-L550)).
+    rgw-go tests such a name as it stands, and writes an empty one as
+    `_escaped` with its own closing tag, so no value carries over. Every
+    `dump_stream` either gateway makes names a fixed element.
+  - In HTML the name is escaped as the list item's text is, so one holding
+    no `&`, `<`, `>`, `'`, `"`, byte below 0x20 or 0x7f keeps radosgw's
+    bytes.
+  - **Every value, and an HTML name, drops what XML cannot carry: the rule
+    is the `Char` production, not a list of characters.** Every rune XML
+    1.0's
+    [Char](https://www.w3.org/TR/2006/REC-xml-20060816/#NT-Char) production
+    excludes is written as U+FFFD, the replacement character a conforming
+    writer uses, and so is a byte that is not part of valid UTF-8, a
+    surrogate's and an overlong encoding's bytes included, which the decode
+    yields as U+FFFD. `Char` is
+    `#x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]`,
+    so what it excludes is a C0 control other than tab, line feed and
+    carriage return, for which `xml_stream_escaper` writes a character
+    reference such as `&#x00;`, and U+FFFE and U+FFFF, which it copies:
+    radosgw's admin XML document holding any of them is ill-formed, and
+    rgw-go's parses. Every rune `Char` admits keeps radosgw's bytes, the
+    tab, the line feed, `&#x0d;` for a carriage return, 0x7f and a U+FFFD
+    the value already held among them. The rule is stated as the production
+    rather than as the characters met so far, so a character of this kind
+    needs no entry of its own. **Only a formatter the admin handler built does this**, which the
+    formatter carries as its own state and not as a property of the package
+    it lives in: the S3 responses, the website endpoint's HTML error page
+    among them, write radosgw's bytes exactly, an ill-formed document
+    included, so a bucket name holding an invalid byte reaches that page
+    raw as it does on radosgw.
+  - **A key's whole bytes name the member, where radosgw's name stops at a
+    NUL.** `RGWObjTags::dump` passes `tag.first.c_str()` into a
+    `std::string_view`
+    ([rgw_tag.cc:59-66](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_tag.cc#L59-L66),
+    [rgw_tag.cc:59-66](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_tag.cc#L59-L66)),
+    so for a key `k\0z` radosgw writes the member `k`: `"k":"v"` and
+    `<k>v</k>`. rgw-go writes the key it stored, `"k\u0000z"`,
+    `<_escaped name="k%00z">v</_escaped>` and `<li>k\ufffdz: v</li>`, so two
+    keys that radosgw's document cannot tell apart stay distinct in
+    rgw-go's.
 - **A purging bucket removal checks the index is empty at the end.**
   Removing a bucket with purge-objects, or a user or account with
   purge-data, deletes every listed object and then removes the bucket

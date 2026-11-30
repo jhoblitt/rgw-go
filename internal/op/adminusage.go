@@ -28,12 +28,12 @@ const usageShowPage = 1000
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L359-L366 at v20.2.4).
 var errAccountUsage = &Error{Code: "UnknownError", Status: 500, Errno: int(syscall.ENOTSUP)}
 
-// UsageUser is one user section of the usage document's entries: the
-// records of a run of one user's records in page order.
-type UsageUser struct {
-	User    string
-	Buckets []UsageRecord
-}
+// UsagePage renders one page of the usage listing's records, in page order.
+// RGWUsage::show writes a record as it reads it and flushes its formatter
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_usage.cc#L97-L119 at v19.2.7
+// and v20.2.4), so the op holds no record of its own and a listing of the
+// whole usage log holds one page at a time. An error ends the listing.
+type UsagePage func(recs []UsageRecord) error
 
 // UsageSummary is one user's summary_map entry, rgw_usage_log_entry
 // aggregated under the category filter: only the categories it names, all
@@ -85,9 +85,10 @@ type ShowUsage struct {
 	ShowSummary bool
 	// Categories filters the categories shown, all when it is empty.
 	Categories map[string]bool
-	// Entries are the records in the order the pages delivered them, a new
-	// section whenever the user changes, so a user can have several.
-	Entries []UsageUser
+	// Page renders each page of records as it is read, when ShowEntries is
+	// set; a nil Page renders none. It is the route's, which holds the
+	// formatter.
+	Page UsagePage
 	// Summary is each user's, in user order.
 	Summary []UsageSummary
 }
@@ -100,14 +101,15 @@ func (o *ShowUsage) VerifyPermission(_ context.Context, r *Request) error {
 	return CheckCaps(r, "usage", meta.CapRead)
 }
 
-// Execute pages the usage until a page is not truncated, grouping the
-// entries and summing each user's summary as RGWUsage::show does.
+// Execute pages the usage until a page is not truncated, rendering each page
+// through Page as it is read and summing each user's summary, as
+// RGWUsage::show does. Only the summary outlives a page.
 func (o *ShowUsage) Execute(ctx context.Context, r *Request) error {
 	user, bucket, err := usageScope(ctx, r.Env, o.UID, o.Tenant, o.Bucket)
 	if err != nil {
 		return err
 	}
-	o.Entries, o.Summary = nil, nil
+	o.Summary = nil
 	summary := map[string]*UsageSummary{}
 	var it UsageIter
 	for {
@@ -120,15 +122,13 @@ func (o *ShowUsage) Execute(ctx context.Context, r *Request) error {
 		if err != nil {
 			return err
 		}
+		if o.ShowEntries && o.Page != nil {
+			if err := o.Page(recs); err != nil {
+				return err
+			}
+		}
 		for i := range recs {
 			rec := &recs[i]
-			if o.ShowEntries {
-				if n := len(o.Entries); n == 0 || o.Entries[n-1].User != rec.User {
-					o.Entries = append(o.Entries, UsageUser{User: rec.User})
-				}
-				last := &o.Entries[len(o.Entries)-1]
-				last.Buckets = append(last.Buckets, *rec)
-			}
 			s := summary[rec.User]
 			if s == nil {
 				s = &UsageSummary{User: rec.User}

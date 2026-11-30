@@ -4,7 +4,6 @@ import (
 	"strconv"
 
 	"github.com/jhoblitt/rgw-go/internal/rgwtext"
-	"github.com/jhoblitt/rgw-go/internal/xmltext"
 )
 
 // htmlFormatter is HTMLFormatter: XMLFormatter's sections and dump_null, with
@@ -20,22 +19,35 @@ type htmlFormatter struct {
 // an XMLFormatter that neither lowercases nor keeps spaces in section
 // names.
 func NewHTML(pretty bool) Formatter {
-	return &htmlFormatter{pretty: pretty}
+	h := &htmlFormatter{}
+	h.pretty = pretty
+	return h
+}
+
+// NewAdminHTML is NewHTML for a document the admin API serves, whose text
+// drops the runes XML cannot carry. Only internal/admin may call it, for the
+// reason NewAdminXML gives.
+func NewAdminHTML(pretty bool) Formatter {
+	h := &htmlFormatter{}
+	h.pretty, h.admin = pretty, true
+	return h
 }
 
 // item is dump_template and dump_format_va
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/common/HTMLFormatter.cc#L93-L100,
 // https://github.com/ceph/ceph/blob/v19.2.6/src/common/HTMLFormatter.cc#L141-L168):
-// the name as given, the value escaped when it is text.
+// the value escaped when it is text, and the name escaped too, which radosgw
+// writes as it stands (docs/differences.md, "A member's name is escaped in
+// JSON and an element's is an XML name").
 func (h *htmlFormatter) item(name, text string) {
 	h.printSpaces()
-	h.buf.WriteString("<li>" + name + ": " + text + "</li>")
+	h.buf.WriteString("<li>" + h.text(name) + ": " + text + "</li>")
 	h.newline()
 }
 
-func (h *htmlFormatter) DumpString(name, s string) { h.item(name, xmltext.Escape(s)) }
+func (h *htmlFormatter) DumpString(name, s string) { h.item(name, h.text(s)) }
 func (h *htmlFormatter) DumpUnquoted(name, s string) {
-	h.item(name, xmltext.Escape(rgwtext.CString(s)))
+	h.item(name, h.text(rgwtext.CString(s)))
 }
 func (h *htmlFormatter) DumpInt(name string, v int64) { h.item(name, strconv.FormatInt(v, 10)) }
 
@@ -44,11 +56,11 @@ func (h *htmlFormatter) DumpBool(name string, v bool)       { h.item(name, strco
 
 // DumpStream is dump_stream
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/common/HTMLFormatter.cc#L133-L139):
-// the list item opened now, its value pending under the name "li" until
-// finishPending.
+// the list item opened now, its name escaped as item escapes it, its value
+// pending under the name "li" until finishPending.
 func (h *htmlFormatter) DumpStream(name, s string) {
 	h.printSpaces()
-	h.buf.WriteString("<li>" + name + ": ")
+	h.buf.WriteString("<li>" + h.text(name) + ": ")
 	h.pendingName = "li"
 	h.pending.WriteString(s)
 }

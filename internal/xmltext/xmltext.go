@@ -1,8 +1,12 @@
 // Package xmltext writes and reads XML as radosgw does. It escapes element
-// text as ceph's XMLFormatter does, so the XML documents rgw-go writes, the S3
-// responses and the admin API's XML alike, carry radosgw's bytes, and it reads
-// a request body into the element tree radosgw's RGWXMLParser builds, refusing
-// what expat refuses. It imports only the standard library, so any package
+// text as ceph's XMLFormatter does, so the S3 responses rgw-go writes carry
+// radosgw's bytes, and it reads a request body into the element tree radosgw's
+// RGWXMLParser builds, refusing what expat refuses. The admin API's XML is one
+// step away from that: its formatter escapes through this package but writes
+// U+FFFD for a rune XML 1.0's Char production excludes, where radosgw writes
+// bytes no reader accepts (internal/formatter, xmlCharData;
+// docs/differences.md, "A member's name is escaped in JSON and an element's is
+// an XML name"). It imports only the standard library, so any package
 // that renders or parses XML may use it.
 package xmltext
 

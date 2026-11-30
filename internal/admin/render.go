@@ -36,9 +36,9 @@ func (q Request) newFormatter() formatter.Formatter {
 	switch q.Format {
 	case FormatXML:
 		mm, _ := q.Args.Get("multipart-manifest")
-		return formatter.NewXML(false, q.Args.Has("bulk-delete") || mm == "delete")
+		return formatter.NewAdminXML(false, q.Args.Has("bulk-delete") || mm == "delete")
 	case FormatHTML:
-		return formatter.NewHTML(false)
+		return formatter.NewAdminHTML(false)
 	default:
 		return formatter.NewJSON(false)
 	}
@@ -64,6 +64,69 @@ func WriteBody(w http.ResponseWriter, r *op.Request, q Request, dump func(format
 	}
 	write(w, r, http.StatusOK, q.Format.mimeType(), append(head, f.Bytes()...), false)
 	return nil
+}
+
+// bodyStream is WriteBody for a body the op renders page by page as it reads
+// it, where radosgw's op flushes its formatter and the frontend buffers what
+// it flushed (rgw_flush_formatter,
+// https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L316-L324 at v19.2.7
+// and v20.2.4; BufferingFilter,
+// https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_client_io_filters.h#L178-L253 at v19.2.7
+// and v20.2.4). WriteBody's head goes out with the first page, and the
+// response names no length, so net/http completes a document that fits its
+// response buffer with a Content-Length, as radosgw's frontend completes
+// every one, and frames a larger one chunked, where radosgw holds the whole
+// document (docs/differences.md, "The usage listing is written as it is read,
+// so a long one is framed chunked"). Nothing is written until the first page,
+// so a failure before one is still answered with the error document, where
+// radosgw's flusher has already started the response (RGWRESTFlusher::do_start,
+// https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L1040-L1047 at v19.2.7
+// and v20.2.4).
+type bodyStream struct {
+	w http.ResponseWriter
+	r *op.Request
+	q Request
+	f formatter.Formatter
+	// head is the bytes dump_start wrote, empty for a JSON body, and started
+	// says they and the headers have gone out.
+	head    []byte
+	started bool
+}
+
+// startBody prepares the stream and the formatter the route dumps into. It
+// writes nothing.
+func startBody(w http.ResponseWriter, r *op.Request, q Request) *bodyStream {
+	f := q.newFormatter()
+	f.SetStatus(http.StatusOK, formatter.StatusName(http.StatusOK))
+	f.OutputHeader()
+	f.OutputFooter()
+	head := bytes.Clone(f.Bytes())
+	f.Reset()
+	return &bodyStream{w: w, r: r, q: q, f: f, head: head}
+}
+
+// flush sends what the formatter holds and nothing when it holds nothing, as
+// rgw_flush_formatter skips empty output. One write per flush keeps a flush
+// one chunk. It returns a dump's Fail, which ends the response where it
+// stands once a page has gone out, or the write's failure, which says the
+// client is gone.
+func (b *bodyStream) flush() error {
+	out := b.f.Flush()
+	if err := b.f.Err(); err != nil {
+		return err
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	if !b.started {
+		b.started = true
+		out = append(b.head, out...)
+		b.head = nil
+		s3.SetCommonHeaders(b.w, b.r)
+		b.w.Header().Set("Content-Type", b.q.Format.mimeType())
+	}
+	_, err := b.w.Write(out) //nolint:gosec // the formatters escape every value and every name, as radosgw's do
+	return err
 }
 
 // WriteDumped writes a body the op dumped without dump_start, as the zone

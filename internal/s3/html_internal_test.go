@@ -51,10 +51,23 @@ var _ = Describe("htmlErrorPage", func() {
 		Entry("a status http_codes lacks, named by the number alone", 423, "423"),
 	)
 
-	It("escapes each value as xml_stream_escaper does and writes the names as they are", func() {
+	It("escapes each value and each name as xml_stream_escaper does", func() {
 		got := htmlErrorPage(request("b&<>", "t'\""), 400, "InvalidArgument", "a\rb")
 		Expect(string(got)).To(ContainSubstring("   <li>Code: InvalidArgument</li>\n   <li>Message: a&#x0d;b</li>\n" +
 			"   <li>BucketName: b&amp;&lt;&gt;</li>\n   <li>RequestId: t&apos;&quot;</li>\n"))
+	})
+
+	It("keeps radosgw's bytes for a bucket name that is not valid UTF-8", func() {
+		// GET /b%FFq/k leaves r.Bucket holding the raw byte, and radosgw's
+		// xml_stream_escaper copies it into the page. The admin API's
+		// formatter writes U+FFFD in its place, which this page must not:
+		// an S3 response is radosgw's byte for byte
+		// (docs/differences.md, "A member's name is escaped in JSON and an
+		// element's is an XML name").
+		got := string(htmlErrorPage(request("b\xffq", "tx"), 404, "NoSuchKey", "a\x00b"))
+		Expect(got).To(ContainSubstring("   <li>Message: a&#x00;b</li>\n"))
+		Expect(got).To(ContainSubstring("   <li>BucketName: b\xffq</li>\n"))
+		Expect(got).NotTo(ContainSubstring("\ufffd"))
 	})
 
 	It("sends no x-amz-request-charged, which end_header adds only to a success", func() {
