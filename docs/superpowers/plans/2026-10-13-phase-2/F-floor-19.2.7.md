@@ -1917,6 +1917,143 @@ pass against ceph-dencoder), on main, and numbered here (PP-12).
   and before 1970", reproduced with ceph-dencoder alone; its rgw-go line.
 - **Depends on:** nothing. **PR:** one. **Brief:** about 20 lines.
 
+### Task F36: meta, a legacy `rgw_raw_obj` is refused where radosgw refuses it
+
+Found by the rados-formats fuzz run of 2026-11-21 to 2026-11-28 (its F5, met by its second
+differential pass against ceph-dencoder), on main, and numbered here (PP-12).
+
+- **Layer:** meta. **Cluster:** no.
+- **Files:** `DecodeRawObj` (`internal/meta/rawobj.go`) and its specs; the gated spec in
+  `internal/meta/fuzz_findings_test.go`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** none, and the reason is the reach: the only bytes that arrive here are a
+  cache notification on the control pool, read by `notifier.onNotify`
+  (`internal/driver/notify.go:248-256`) through `DecodeCacheNotifyInfo`
+  (`internal/meta/cachenotify.go:58`), so no request writes them. The standard review applies.
+- **Why:**
+  - `rgw_raw_obj::decode` reads a whole `DECODE_START(6)` header — version, compat and length —
+    before the version tells it the bytes are a legacy `rgw_obj`, and seeks back only then
+    ([rgw_obj_types.h:444-460](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_obj_types.h#L444-L460)
+    at v19.2.7,
+    [rgw_obj_types.h:444-460](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_obj_types.h#L444-L460)
+    at v20.2.4). `DECODE_START` refuses a length past the buffer before any of that
+    ([encoding.h:1519-1520](https://github.com/ceph/ceph/blob/v19.2.7/src/include/encoding.h#L1519-L1520)
+    at v19.2.7,
+    [encoding.h:1521-1522](https://github.com/ceph/ceph/blob/v20.2.4/src/include/encoding.h#L1521-L1522)
+    at v20.2.4). So four bytes of a legacy body are read as a length and checked against the
+    buffer, and an encoding whose body reads large there is refused.
+  - `DecodeRawObj` reads the legacy header alone (`internal/meta/rawobj.go:31`), which below
+    version 3 carries neither compat nor length, so the check never runs and the body decodes.
+  - The run's minimal input, 18 bytes, is `00` `00000000` `01000000` `30` `00000000` `00000000`:
+    a legacy `rgw_obj` at version 0, empty bucket name, one-byte locator, empty namespace and
+    empty name. Its bytes 5 to 8 read 0x01000000 where twelve remain, and ceph-dencoder at both
+    floors exits 1 with "decode past end of struct encoding: Malformed input".
+- **Decision:** `DecodeRawObj` applies `DECODE_START`'s length check before it dispatches on the
+  version, so it refuses what radosgw refuses, byte for byte. Reason: the formats stay identical,
+  and rgw-go is the permissive side of a decode that another gateway's bytes reach. Rejected:
+  recording the deviation in `docs/differences.md` and keeping the permissive read — rgw-go would
+  act on a notification radosgw drops, and the drop is the behaviour a cluster is built on.
+  The deviation comment at `internal/meta/rawobj.go:25-29` goes in the same change that removes
+  the deviation.
+- **Behaviour:**
+  1. A legacy encoding (version below 3) whose bytes 5 to 8, read as a u32, exceed what remains
+     after them is refused, as a malformed struct is.
+  2. One whose those bytes read within the buffer decodes exactly as today.
+  3. Version 3 and later are unchanged, as is every encoding the existing specs cover.
+- **Seams:** none.
+- **Specs:** per release: the run's 18-byte input refused; the same input with its locator grown
+  so the length word reads within the buffer, accepted and re-encoded to its own bytes; the gated
+  spec in `internal/meta/fuzz_findings_test.go` turned on; every existing `DecodeRawObj` spec
+  unchanged; a cache notification carrying each, through `DecodeCacheNotifyInfo`.
+- **s3-tests (PP-19):** none: no S3 request writes a cache notification.
+- **Exclusions and registry:** a `docs/ceph-upstream-bugs.md` entry for radosgw refusing a
+  well-formed legacy `rgw_raw_obj` whose body reads as a length past the buffer — a quirk of
+  `DECODE_START` running before the version dispatch — reproduced with ceph-dencoder alone at
+  both floors, with its rgw-go line.
+- **Depends on:** nothing. **PR:** one. **Brief:** about 20 lines.
+
+### Task F37: meta, a field an older zone params does not carry takes its member initializer
+
+Found by the rados-formats fuzz run of 2026-11-21 to 2026-11-28 (its F6, met by its second
+differential pass against ceph-dencoder), on main, and numbered here (PP-12).
+
+- **Layer:** meta. **Cluster:** no.
+- **Files:** `DecodeZoneParams` (`internal/meta/zone_params.go`) and its specs.
+- **Security boundary:** none: a zone params record is metadata a gateway or an admin with
+  `zone=write` writes, so the standard review applies.
+- **Why:**
+  - `RGWAccessKey` initialises its active flag true
+    ([rgw_acl_types.h:44-49](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_acl_types.h#L44-L49),
+    the same lines at v20.2.4) and its encode writes the flag
+    ([rgw_acl_types.h:55-63](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_acl_types.h#L55-L63)),
+    while `RGWZoneParams::decode` reads the system key only from version 3
+    ([rgw_zone.h:206-207](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_zone.h#L206-L207)
+    at v19.2.7,
+    [rgw_zone.h:213-214](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_zone.h#L213-L214)
+    at v20.2.4). A zone stored below version 3 therefore keeps an ACTIVE system key, and
+    ceph-dencoder writes it back active.
+  - `DecodeZoneParams` starts from `var z ZoneParams` (`internal/meta/zone_params.go:124`) and
+    reads the key only from version 3 (`:138-140`), so an absent key keeps Go's zero
+    `AccessKey`, whose `Active` is false (`internal/meta/user.go:16-26`), and `AccessKey.Encode`
+    writes that bool (`internal/meta/user.go:34`). The two re-encodings differ in that one byte
+    and in nothing else; ceph-dencoder's JSON of each is identical, since
+    `RGWAccessKey::dump_plain` renders only the two key strings, which is why no fuzz target
+    saw it.
+  - rgw-go already has the constructor this needs, `meta.NewAccessKey`, and uses it for the
+    analogous default in `NewZoneGroupPlacementTierS3` (`internal/meta/zonegroup.go:424-432`).
+- **Decision:** a zone params below version 3 decodes with `meta.NewAccessKey`'s default system
+  key, so the re-encoding is radosgw's byte for byte. Reason: the member initializer is part of
+  the format, not of the struct that happens to express it. Rejected: writing the zero value
+  back, which changes a byte radosgw does not.
+- **Behaviour:**
+  1. A zone params at version 2 decodes with a system key whose active flag is set, and
+     re-encodes to ceph-dencoder's bytes.
+  2. Version 3 and later are unchanged.
+- **Seams:** none.
+- **Specs:** per release: the run's 61-byte input, an `RGWZoneParams` at version 2 whose ten
+  pools and name are empty, decoded and re-encoded to the bytes ceph-dencoder writes at the
+  floor, recorded as a golden; an existing version 3 record unchanged.
+- **s3-tests (PP-19):** none: no S3 request writes a zone params record.
+- **Exclusions and registry:** none: the defect is rgw-go's.
+- **Depends on:** nothing. **PR:** one. **Brief:** about 15 lines.
+
+### Task F38: an audit of every field a decoder skips for an older struct version
+
+The class F37 belongs to, named by the rados-formats fuzz run of 2026-11-21 to 2026-11-28 as an
+audit worth its own task, and numbered here (PP-12). It exists because the fuzz targets cannot
+find this class: rgw-go's own decode, encode and re-decode agree, and ceph-dencoder's JSON of
+each side can be identical, so only a comparison against the C++ struct finds it.
+
+- **Layer:** meta, cls and denc. **Cluster:** no.
+- **Files:** every decoder that reads a field conditionally on a struct version — `internal/meta`,
+  `internal/cls/*` and anything else `internal/denc` serves — and the specs of the ones that
+  change.
+- **Security boundary:** none in itself; a field that decides an authorization or a key's
+  validity is reported as found, and if one is, its fix is its own task with its own review.
+- **Why:** a field absent from an older struct version must take the C++ member initializer's
+  value, not Go's zero value. Where the two differ, rgw-go writes a byte radosgw does not, and
+  a bool is the dangerous case: C++ initialises several to true.
+- **Decision:** audit, then fix. The audit's table is the deliverable even where nothing is
+  wrong; each field it finds wrong is fixed with a golden spec per release. Reason: the class is
+  invisible to the differential pass that found its first member, so it has to be read for.
+- **Behaviour:**
+  1. Every conditional field read in those packages is listed with its struct, its version
+     threshold, Go's zero value, the C++ member initializer at both floors with a pinned
+     citation, and a verdict: agrees, differs, or not applicable because the field is always
+     written.
+  2. Every field that differs decodes to the member initializer's value and re-encodes to
+     ceph-dencoder's bytes.
+  3. A field whose C++ initializer cannot be read from the struct — one set in a constructor or
+     by a caller — is listed as such, not guessed.
+- **Seams:** none.
+- **Specs:** per release, a golden per fixed field: the minimal record at the version that omits
+  it, decoded and re-encoded to ceph-dencoder's bytes.
+- **s3-tests (PP-19):** none unless a fixed field is reachable from an S3 request, in which case
+  that field's fix carries one.
+- **Exclusions and registry:** a `docs/differences.md` line for any field deliberately left
+  differing, with its reason; nothing otherwise.
+- **Depends on:** F37, whose fix is the pattern this follows. **PR:** one per package, since the
+  packages are unrelated (PP-13). **Brief:** about 30 lines, with the audit table's columns.
+
 ## Order
 
 | Wave | Tasks | Waits for |
@@ -1927,15 +2064,17 @@ pass against ceph-dencoder), on main, and numbered here (PP-12).
 | 4 | F9 | F8 |
 | cluster, one at a time | F11 | F1, F3, F4, F10; after F5 to F7 |
 | then | the deferred benchmark run (spec §9), then phase 2's S1 to S3 | every task of the waves above merged |
-| sweep, in parallel | F21, F22, F23, F24, F25, F26, F27, F28, F29, F30, F31, F32, F33, F34, F35 | no wave above and no phase 2 task (F23 after F22; F25 after F22; the header route of F22, and F23, after FD-10's ruling; F31 after F30) |
+| sweep, in parallel | F21, F22, F23, F24, F25, F26, F27, F28, F29, F30, F31, F32, F33, F34, F35, F36, F37, F38 | no wave above and no phase 2 task (F23 after F22; F25 after F22; the header route of F22, and F23, after FD-10's ruling; F31 after F30; F38 after F37) |
 
 F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
 controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so
 none takes P3's Fable review. F21 to F35 were numbered on 2026-11-28, after phase 2 began: F21 to
 F29 from the sweeps of 2026-11-21, F30 to F32 from the frontend sweep of 2026-11-28, and F33 to
-F35 from the fuzz runs of 2026-11-28. They are maintenance of phase 1 code like the rest of the
+F35 from the fuzz runs of 2026-11-28; F36 to F38 were numbered on 2026-11-29 from the
+rados-formats fuzz run, F38 being the audit that run named rather than a defect it found. They are maintenance of phase 1 code like the rest of the
 unit, but nothing waits for them except the phase 2 gate, which requires zero open findings. F21
-to F27, F30, F31 and F33 get adversarial review.
+to F27, F30, F31 and F33 get adversarial review; F36 to F38 do not, since no request writes the
+records they decode.
 
 ## Defects
 
