@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"runtime"
 	"strings"
 	"syscall"
 
@@ -894,6 +895,13 @@ var _ = Describe("MetadataStore", func() {
 			info.Layout.Current.Layout.Normal.NumShards = 3
 			return info
 		}
+		openAt := func(ctx context.Context, rel denc.Release) {
+			GinkgoHelper()
+			st, err := driver.Open(ctx, c, conf(map[string]string{"rgw_cache_enabled": "false"}), driver.Options{Release: &rel})
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(st.Close)
+			s = st
+		}
 
 		It("creates a bucket instance from a put and initializes its index", func(ctx SpecContext) {
 			data, err := json.Marshal(meta.BucketCompleteInfo{Info: freshInfo("fresh", "z.1.9")})
@@ -941,6 +949,126 @@ var _ = Describe("MetadataStore", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(s.Put(ctx, "bucket.instance", "alias:"+id, op.MetadataEntry{Data: data}, op.PutMetadataOptions{})).To(MatchError(op.ErrBucketAlreadyExists))
 			Expect(c.Object(rookMetaPool, rookRoot, ".bucket.meta.alias:"+id)).To(BeNil())
+		})
+
+		Describe("of a new instance's shard count", func() {
+			const claims = rookRoot + ".rgw-go-bucket-claims"
+			// doc is the document of a new instance fresh:z.1.9 naming
+			// shards shards.
+			doc := func(shards uint32) json.RawMessage {
+				GinkgoHelper()
+				info := freshInfo("fresh", "z.1.9")
+				info.Layout.Current.Layout.Normal.NumShards = shards
+				data, err := json.Marshal(meta.BucketCompleteInfo{Info: info})
+				Expect(err).NotTo(HaveOccurred())
+				return data
+			}
+			// written is every object the new instance's put wrote: its
+			// instance object, any claim, and any index shard of its id,
+			// which plain's shards do not share.
+			written := func() []string {
+				GinkgoHelper()
+				out := []string{}
+				for _, oid := range c.WriteOrder(rookMetaPool, rookRoot) {
+					if oid == ".bucket.meta.fresh:z.1.9" {
+						out = append(out, oid)
+					}
+				}
+				out = append(out, c.WriteOrder(rookMetaPool, claims)...)
+				for _, oid := range c.WriteOrder(indexPool, "") {
+					if strings.HasPrefix(oid, ".dir.z.1.9") {
+						out = append(out, oid)
+					}
+				}
+				return out
+			}
+			// allocated is the bytes body allocates, as the runtime counts
+			// them. shardOIDs takes 16 bytes a shard for the slice of
+			// names alone, before the names themselves, so a put that
+			// refuses a count before it reaches shardOIDs allocates orders
+			// of magnitude less than one that does not. TotalAlloc counts
+			// the whole process, and measures the put alone here because
+			// driver.Open registers the driver's workers without starting
+			// them (AddWorker and Run, internal/driver/run.go:21-53) and
+			// this suite never calls Run.
+			allocated := func(body func()) uint64 {
+				GinkgoHelper()
+				var before, after runtime.MemStats
+				runtime.ReadMemStats(&before)
+				body()
+				runtime.ReadMemStats(&after)
+				return after.TotalAlloc - before.TotalAlloc
+			}
+
+			DescribeTable("stores a count of 65521, the most a key hashes to",
+				func(ctx SpecContext, rel denc.Release) {
+					openAt(ctx, rel)
+					Expect(s.Put(ctx, "bucket.instance", "fresh:z.1.9", op.MetadataEntry{Data: doc(65521)}, op.PutMetadataOptions{})).To(Succeed())
+					got, err := s.GetBucketInstance(ctx, meta.BucketID{Name: "fresh", ID: "z.1.9"})
+					Expect(err).NotTo(HaveOccurred())
+					Expect(got.Info.Layout.Current.Layout.Normal.NumShards).To(Equal(uint32(65521)), "meta.ShardsMax, rgw_shards_max()")
+					Expect(shardsExist(&got.Info)).To(BeTrue())
+				},
+				Entry("on Squid", denc.Squid),
+				Entry("on Tentacle", denc.Tentacle),
+			)
+
+			// The 4294967295 entries are refused before shardOIDs runs. With
+			// the bound gone the put names that many index shards, and
+			// writing that many names takes about 68 GB, so the test process
+			// is killed rather than failed: exit 137 or 143 with no output.
+			// An exit 143 on this package is that, not a flake.
+			DescribeTable("refuses a count above it, writing no instance, claim or index shard",
+				func(ctx SpecContext, rel denc.Release, shards uint32) {
+					openAt(ctx, rel)
+					Expect(s.Put(ctx, "bucket.instance", "fresh:z.1.9", op.MetadataEntry{Data: doc(shards)}, op.PutMetadataOptions{})).
+						To(MatchError(op.ErrInvalidArgument))
+					Expect(written()).To(BeEmpty())
+					_, err := s.GetBucketInstance(ctx, meta.BucketID{Name: "fresh", ID: "z.1.9"})
+					Expect(err).To(MatchError(op.ErrNoSuchBucket))
+				},
+				Entry("on Squid, one shard past the bound", denc.Squid, uint32(65522)),
+				Entry("on Squid, every 32-bit count", denc.Squid, uint32(4294967295)),
+				Entry("on Tentacle, one shard past the bound", denc.Tentacle, uint32(65522)),
+				Entry("on Tentacle, every 32-bit count", denc.Tentacle, uint32(4294967295)),
+			)
+
+			DescribeTable("refuses a count of 2000000 before the index allocates a name for every shard",
+				func(ctx SpecContext, rel denc.Release) {
+					openAt(ctx, rel)
+					const shards = 2000000
+					data := doc(shards)
+					var err error
+					used := allocated(func() {
+						err = s.Put(ctx, "bucket.instance", "fresh:z.1.9", op.MetadataEntry{Data: data}, op.PutMetadataOptions{})
+					})
+					Expect(err).To(MatchError(op.ErrInvalidArgument))
+					Expect(used).To(BeNumerically("<", uint64(1<<20)),
+						"the put allocated %d bytes; shardOIDs' slice of %d names alone is %d", used, shards, shards*16)
+					Expect(written()).To(BeEmpty())
+				},
+				Entry("on Squid", denc.Squid),
+				Entry("on Tentacle", denc.Tentacle),
+			)
+
+			DescribeTable("leaves a stored instance's larger count alone, as radosgw stored it",
+				func(ctx SpecContext, rel denc.Release) {
+					openAt(ctx, rel)
+					key := "plain:" + plain.Info.Bucket.ID
+					rec := *plain
+					rec.Info.Layout.Current.Layout.Normal.NumShards = 65522
+					rec.Info.Layout.Logs = []meta.LogLayoutGen{meta.LogLayoutFromIndex(0, rec.Info.Layout.Current)}
+					Expect(s.PutBucketInfo(ctx, &rec)).To(Succeed())
+					data, v := instDoc(ctx, key, func(bi *meta.BucketCompleteInfo) { bi.Info.RequesterPays = true })
+					Expect(s.Put(ctx, "bucket.instance", key, op.MetadataEntry{Data: data}, op.PutMetadataOptions{IfVersion: &v})).To(Succeed())
+					got, err := s.GetBucketInstance(ctx, plain.Info.Bucket)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(got.Info.RequesterPays).To(BeTrue(), "the put lands")
+					Expect(got.Info.Layout.Current.Layout.Normal.NumShards).To(Equal(uint32(65522)), "the bound reaches a new instance alone")
+				},
+				Entry("on Squid", denc.Squid),
+				Entry("on Tentacle", denc.Tentacle),
+			)
 		})
 
 		It("keeps a stored instance's placement and the attrs rgw-go keeps for itself", func(ctx SpecContext) {
@@ -1025,13 +1153,6 @@ var _ = Describe("MetadataStore", func() {
 		Describe("of an object lock configuration", func() {
 			lockOf := func(days int32) meta.ObjectLock {
 				return meta.ObjectLock{Enabled: true, Rule: &meta.ObjectLockRule{DefaultRetention: meta.DefaultRetention{Mode: "COMPLIANCE", Days: days}}}
-			}
-			openAt := func(ctx context.Context, rel denc.Release) {
-				GinkgoHelper()
-				st, err := driver.Open(ctx, c, conf(map[string]string{"rgw_cache_enabled": "false"}), driver.Options{Release: &rel})
-				Expect(err).NotTo(HaveOccurred())
-				DeferCleanup(st.Close)
-				s = st
 			}
 			// lockPlain gives plain object lock with a rule of seven days.
 			lockPlain := func(ctx context.Context) string {

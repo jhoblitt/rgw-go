@@ -196,8 +196,9 @@ func (s *Store) refuseIDElsewhere(ctx context.Context, b meta.BucketID) error {
 //     object lock;
 //   - an owner other than that of an entry point naming the instance is
 //     ErrInvalidArgument, a second owner as for putEntryPoint;
-//   - a new instance whose marker is not its id is ErrInvalidArgument, and
-//     one whose id another instance carries as its id or marker
+//   - a new instance whose marker is not its id, or whose shard count is
+//     above meta.ShardsMax, is ErrInvalidArgument (newInstance), and one
+//     whose id another instance carries as its id or marker
 //     ErrBucketAlreadyExists (refuseIDElsewhere), as either shares another
 //     bucket's objects or index;
 //   - an id another bucket's claim holds is ErrBucketAlreadyExists, and a
@@ -371,9 +372,40 @@ func (s *Store) keepInstance(ctx context.Context, info *meta.BucketInfo, attrs m
 
 // newInstance is put_check's new-instance branch and rgw-go's refusals for
 // one: info's index type is its placement rule's.
+//
+// A shard count above meta.ShardsMax is refused here, before the claim, the
+// instance and the index are written: meta.ShardsMod reduces a key's hash
+// modulo meta.ShardsMax before the shard count, so a shard past it is never
+// addressed, and the index would name a shard the host cannot back. The
+// check comes before the index type is resolved below, which is
+// load-bearing: hasIndexObjects is true for every index type on Squid, so
+// even an Indexless instance reaches shardOIDs there.
+// radosgw's own ceiling for a bucket's shard count is the same value, which
+// it applies wherever a count is chosen and nowhere a document's count is
+// accepted: at startup to rgw_override_bucket_index_max_shards and the
+// zone's bucket_index_max_shards
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L1266-L1273;
+// v20.2.4
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L1323-L1330),
+// to a reshard target
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L10781-L10787;
+// v20.2.4
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L11514-L11521)
+// and to radosgw-admin's --num-shards
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_admin.cc#L3027-L3030;
+// v20.2.4
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/radosgw-admin/radosgw-admin.cc#L3224-L3227)
+// (docs/differences.md, "A new bucket instance's shard count is bounded";
+// docs/ceph-upstream-bugs.md, "radosgw's bucket instance metadata put names
+// every index shard a document's num_shards counts"). A stored instance
+// keeps the count it holds, which keepInstance refuses to change.
 func (s *Store) newInstance(ctx context.Context, info *meta.BucketInfo) error {
 	if info.Bucket.Marker != info.Bucket.ID {
 		return fmt.Errorf("%w: bucket instance %s: the marker of a new instance must be its id", op.ErrInvalidArgument, info.Bucket.Key())
+	}
+	if n := info.Layout.Current.Layout.Normal.NumShards; n > meta.ShardsMax {
+		return fmt.Errorf("%w: bucket instance %s: a new instance's num_shards of %d is above %d, the most shards an index may have",
+			op.ErrInvalidArgument, info.Bucket.Key(), n, meta.ShardsMax)
 	}
 	if info.PlacementRule.Name == "" {
 		return fmt.Errorf("%w: bucket instance %s names no placement rule", op.ErrInvalidArgument, info.Bucket.Key())
