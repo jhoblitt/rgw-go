@@ -18,10 +18,20 @@ var _ = Describe("ParseArgs", func() {
 		Expect(v).To(Equal("b"), "RGWHTTPArgs::append assigns: val_map[name] = val, rgw_common.cc:923")
 		v, _ = a.String("x", "")
 		Expect(v).To(Equal("1 2"))
-		Expect(a.SubResource()).To(Equal("key"), "the first admin sub-resource in the query wins")
-		Expect(admin.ParseArgs("quota&key").SubResource()).To(Equal("quota"))
-		Expect(admin.ParseArgs("uid=a").SubResource()).To(BeEmpty())
-		Expect(admin.ParseArgs("acl&caps").SubResource()).To(Equal("caps"), "an S3 sub-resource is not an admin one")
+		Expect(a.SubResources()).To(Equal([]string{"key", "quota"}), "every admin sub-resource the query holds")
+	})
+	It("answers the set of admin sub-resources a query holds, never the query's order", func() {
+		Expect(admin.ParseArgs("quota&key").SubResources()).To(Equal([]string{"key", "quota"}),
+			"the set is in the order RGWHTTPArgs::append tests the nine names, not the query's")
+		Expect(admin.ParseArgs("key&quota").SubResources()).To(Equal([]string{"key", "quota"}))
+		Expect(admin.ParseArgs("uid=a").SubResources()).To(BeEmpty())
+		Expect(admin.ParseArgs("acl&caps").SubResources()).To(Equal([]string{"caps"}), "an S3 sub-resource is not an admin one")
+		Expect(admin.ParseArgs("key&key=x").SubResources()).To(Equal([]string{"key"}), "a repeated name is held once")
+		Expect(admin.ParseArgs("object=o&policy").SubResources()).To(Equal([]string{"policy", "object"}),
+			"a name with a value is held, as append keys on the name alone")
+		Expect(admin.ParseArgs("sync&object&list&quota&policy&index&caps&key&subuser").SubResources()).
+			To(Equal([]string{"subuser", "key", "caps", "index", "policy", "quota", "list", "object", "sync"}),
+				"all nine, in append's order, from a query in the reverse")
 	})
 	It("decodes each pair whole, so an escaped '=' separates and '+' is a space", func() {
 		a := admin.ParseArgs("a%3Db=c&d=e+f&X-Amz-Date=1")

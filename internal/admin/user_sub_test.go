@@ -232,10 +232,30 @@ var _ = Describe("admin user key, subuser, caps and quota routes", func() {
 		b := body(fx.request(http.MethodPut, "/admin/user?key&uid=leseb&format=xml", "admin"))
 		Expect(b).To(MatchRegexp(`^<\?xml version="1\.0" encoding="UTF-8"\?><keys>(<key><user>leseb</user><access_key>[0-9A-Z]{20}</access_key><secret_key>[A-Za-z0-9]{40}</secret_key><active>true</active></key>|<key><user>leseb:foo</user><access_key>SUBUSER_ACCESS_KEY</access_key><secret_key>SUBUSER_SECRET_KEY</secret_key><active>true</active></key>){3}</keys>$`))
 	})
-	It("takes the first sub-resource in the query", func() {
-		b := body(fx.request(http.MethodPut, "/admin/user?key&quota&uid=leseb", "admin"))
-		Expect(b).To(MatchRegexp(`^\[`+keyDoc+`,`+keyDoc+`\]$`), "the key route answers the keys")
-		Expect(stored("leseb").AccessKeys).To(HaveLen(2))
+	It("takes key beside subuser as the key op in either order, as the Admin Ops API documents the request", func() {
+		Expect(fx.request(http.MethodPut,
+			"/admin/user?uid=leseb&subuser=foo&access=readwrite&key-type=s3&access-key=SUBUSER_ACCESS_KEY&secret-key=SUBUSER_SECRET_KEY",
+			"admin").StatusCode).To(Equal(200))
+		for _, query := range []string{"key&uid=leseb&subuser=foo&key-type=s3", "subuser=foo&key&uid=leseb&key-type=s3"} {
+			before := len(stored("leseb").AccessKeys)
+			res := fx.request(http.MethodPut, "/admin/user?"+query, "admin")
+			Expect(res.StatusCode).To(Equal(200), query)
+			Expect(jsonArray(body(res))).To(ContainElement(HaveKeyWithValue("user", "leseb:foo")),
+				"%s answers the keys, the subuser's among them", query)
+			Expect(stored("leseb").AccessKeys).To(HaveLen(before+1), "%s created one key", query)
+		}
+	})
+	It("refuses 400 a query naming two names the method tests, before authentication and changing nothing", func() {
+		before := fx.authenticated()
+		res := fx.request(http.MethodPut, "/admin/user?key&quota&uid=leseb", "admin")
+		Expect(res.StatusCode).To(Equal(400))
+		Expect(body(res)).To(HavePrefix(`{"Code":"InvalidArgument","Message":"","RequestId":"`))
+		Expect(fx.authenticated()).To(Equal(before), "dispatch refuses before the authenticator, so no op runs")
+		Expect(stored("leseb").AccessKeys).To(HaveLen(1), "no key was created")
+		res = fx.request(http.MethodPut, "/admin/user?quota&key&uid=leseb&format=xml", "admin")
+		Expect(res.StatusCode).To(Equal(400), "in either order")
+		Expect(body(res)).To(HavePrefix(`<?xml version="1.0" encoding="UTF-8"?><Error><Code>InvalidArgument</Code>`),
+			"the handler has selected the format before dispatch")
 	})
 
 	Describe("security", func() {

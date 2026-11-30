@@ -68,7 +68,12 @@ func adminCall(ctx context.Context, g adminGateway, k keyPair, method, pathQuery
 	GinkgoHelper()
 	req, err := http.NewRequestWithContext(ctx, method, g.url+pathQuery, http.NoBody)
 	Expect(err).NotTo(HaveOccurred())
+	// The signer writes the query back in the canonical order, which would send
+	// every request with its names sorted. The signature covers the sorted query,
+	// so the one asked for can be sent under it.
+	query := req.URL.RawQuery
 	Expect(v4.NewSigner().SignHTTP(ctx, k.creds(), req, "UNSIGNED-PAYLOAD", "s3", "default", time.Now())).To(Succeed())
+	req.URL.RawQuery = query
 	resp, err := rawClient.Do(req)
 	Expect(err).NotTo(HaveOccurred(), "%s %s on %s", method, pathQuery, g.name)
 	defer func() { Expect(resp.Body.Close()).To(Succeed()) }()

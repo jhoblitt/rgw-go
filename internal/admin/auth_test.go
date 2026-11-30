@@ -1,6 +1,7 @@
 package admin_test
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"time"
@@ -22,7 +23,7 @@ import (
 // not from a fake's.
 var _ = Describe("admin handler behind the auth verifier", func() {
 	var (
-		h   http.Handler
+		h   *admin.Handler
 		now time.Time
 	)
 
@@ -70,5 +71,59 @@ var _ = Describe("admin handler behind the auth verifier", func() {
 		Expect(rec.Code).To(Equal(http.StatusForbidden))
 		Expect(rec.Body.String()).To(HavePrefix(`{"Code":"AccessDenied",`))
 		Expect(get(ctx, "").Code).To(Equal(http.StatusForbidden))
+	})
+
+	// sendReordered signs the request with signQuery, then sends sendQuery
+	// in its place. One signature covers both, because get_v4_canonical_qs
+	// writes the query's pairs in a std::multimap's order, not the query's
+	// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L604-L660 at v19.2.7,
+	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L610-L666 at v20.2.4;
+	// internal/auth/sigv4.go:294), which is why the op must not rest on the
+	// order either.
+	sendReordered := func(ctx SpecContext, user, path, signQuery, sendQuery string) *httptest.ResponseRecorder {
+		GinkgoHelper()
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1"+path+"?"+signQuery, nil)
+		req.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
+		if user != "" {
+			creds := aws.Credentials{AccessKeyID: "AK" + user, SecretAccessKey: "SK" + user}
+			Expect(v4.NewSigner().SignHTTP(ctx, creds, req, "UNSIGNED-PAYLOAD", "s3", "us-east-1", now)).To(Succeed())
+		}
+		req.URL.RawQuery, req.RequestURI = sendQuery, path+"?"+sendQuery
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	It("runs one op for a request signed in one query order and sent in another", func(ctx SpecContext) {
+		var ran []string
+		for _, name := range admin.RouteNamesForTest {
+			h.Register(name, func(_ context.Context, w http.ResponseWriter, _ *op.Request, _ admin.Request) error {
+				ran = append(ran, name)
+				w.WriteHeader(http.StatusNoContent)
+				return nil
+			})
+		}
+		// key selects nothing for a user GET and quota selects the quota
+		// get, so radosgw serves get_user_info for one order of this query
+		// and get_quota_info for the other.
+		orders := []string{"key&quota&uid=sys", "quota&key&uid=sys", "uid=sys&quota&key"}
+		for _, signQuery := range orders {
+			for _, sendQuery := range orders {
+				rec := sendReordered(ctx, "sys", "/admin/user", signQuery, sendQuery)
+				Expect(rec.Code).To(Equal(http.StatusNoContent), "signed %q, sent %q: %s", signQuery, sendQuery, rec.Body.String())
+			}
+		}
+		Expect(ran).To(HaveLen(len(orders) * len(orders)))
+		Expect(ran).To(HaveEach("get_quota_info"))
+		// Order is all that may change under one signature only while the
+		// canonical query and ParseArgs read the query alike, as they do
+		// here. A malformed percent-escape or a leading '?' can part them
+		// (docs/ceph-upstream-bugs.md, "radosgw's SigV4 canonical query and
+		// its argument parser split and decode a query token in opposite
+		// orders"), until task F21 refuses such a query ahead of both.
+		rec := sendReordered(ctx, "sys", "/admin/user", "key&quota&uid=sys", "key&quota&uid=other")
+		Expect(rec.Code).To(Equal(http.StatusForbidden), rec.Body.String())
+		Expect(rec.Body.String()).To(HavePrefix(`{"Code":"SignatureDoesNotMatch",`),
+			"the canonical query holds this query's names and values, so another uid does not verify")
 	})
 })

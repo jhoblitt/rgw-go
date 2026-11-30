@@ -1,7 +1,10 @@
 package admin
 
 import (
+	"fmt"
 	"net/http"
+	"slices"
+	"strings"
 
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
@@ -139,8 +142,16 @@ func accountCaps(name string, rel denc.Release) []capPair {
 // that differs by release: PUT account?quota, which Squid's op_put has no
 // branch for and so runs as modify_account (v20.2.4
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_account.cc#L306-L311).
+// The op comes from the set of admin sub-resource names the query holds and
+// never from their order, which no signature covers: a query naming more
+// than one of the names a method's handler tests is ErrInvalidArgument
+// here, before authentication, but for the one pair the Admin Ops API
+// documents (pick, docs/differences.md).
 func Dispatch(method string, q Request, rel denc.Release) (Route, error) {
-	name := opName(method, q, rel)
+	name, err := opName(method, q, rel)
+	if err != nil {
+		return Route{}, err
+	}
 	if name == "" {
 		return Route{}, op.ErrMethodNotAllowed
 	}
@@ -151,77 +162,80 @@ func Dispatch(method string, q Request, rel denc.Release) (Route, error) {
 	return r, nil
 }
 
-// opName is the route method and q select at rel, "" for none.
-func opName(method string, q Request, rel denc.Release) string {
-	sub := q.Args.SubResource()
+// opName is the route method and q select at rel, "" for none, and
+// ErrInvalidArgument for a query whose admin sub-resource names select
+// more than one op.
+func opName(method string, q Request, rel denc.Release) (string, error) {
+	subs := q.Args.SubResources()
 	switch q.Resource {
 	case "info":
 		if method == http.MethodGet {
-			return "get_info"
+			return "get_info", nil
 		}
 	case "config":
 		if t, _ := q.Args.Get("type"); method == http.MethodGet && t == "zone" {
-			return "get_zone_config"
+			return "get_zone_config", nil
 		}
 	case "user":
-		return userOp(method, sub)
+		return userOp(method, subs)
 	case "bucket":
-		return bucketOp(method, sub)
+		return bucketOp(method, subs)
 	case "metadata":
-		return metadataOp(method, q.Args)
+		return metadataOp(method, q.Args), nil
 	case "usage":
 		switch method {
 		case http.MethodGet:
-			return "get_usage"
+			return "get_usage", nil
 		case http.MethodDelete:
-			return "trim_usage"
+			return "trim_usage", nil
 		}
 	case "account":
-		return accountOp(method, sub, rel)
+		return accountOp(method, subs, rel)
 	case "ratelimit":
 		switch method {
 		case http.MethodGet:
-			return "get_ratelimit_info"
+			return "get_ratelimit_info", nil
 		case http.MethodPost:
-			return "put_ratelimit_info"
+			return "put_ratelimit_info", nil
 		}
 	case "realm":
-		return realmOp(method, q)
+		return realmOp(method, q.Sub, subs)
 	}
-	return ""
+	return "", nil
 }
 
-func userOp(method, sub string) string {
+func userOp(method string, subs []string) (string, error) {
 	switch method {
 	case http.MethodGet:
-		return pick(sub, map[string]string{"quota": "get_quota_info", "list": "list_user"}, "get_user_info")
+		return pick(subs, map[string]string{"quota": "get_quota_info", "list": "list_user"}, "get_user_info")
 	case http.MethodPut:
-		return pick(sub, map[string]string{
+		return pick(subs, map[string]string{
 			"subuser": "create_subuser", "key": "create_access_key", "caps": "add_user_caps", "quota": "set_quota_info",
 		}, "create_user")
 	case http.MethodPost:
-		return pick(sub, map[string]string{"subuser": "modify_subuser"}, "modify_user")
+		return pick(subs, map[string]string{"subuser": "modify_subuser"}, "modify_user")
 	case http.MethodDelete:
-		return pick(sub, map[string]string{
+		return pick(subs, map[string]string{
 			"subuser": "remove_subuser", "key": "remove_access_key", "caps": "remove_user_caps",
 		}, "remove_user")
 	}
-	return ""
+	return "", nil
 }
 
-func bucketOp(method, sub string) string {
+func bucketOp(method string, subs []string) (string, error) {
 	switch method {
 	case http.MethodGet:
-		return pick(sub, map[string]string{"policy": "get_policy", "index": "check_bucket_index"}, "get_bucket_info")
+		return pick(subs, map[string]string{"policy": "get_policy", "index": "check_bucket_index"}, "get_bucket_info")
 	case http.MethodPut:
-		// RGWOp_Sync_Bucket is excluded with multisite: no route.
-		return pick(sub, map[string]string{"quota": "set_bucket_quota", "sync": ""}, "link_bucket")
+		// RGWOp_Sync_Bucket is excluded with multisite: no route. It still
+		// selects, so sync beside quota is a refused pair, not a quota set.
+		return pick(subs, map[string]string{"quota": "set_bucket_quota", "sync": ""}, "link_bucket")
 	case http.MethodPost:
-		return "unlink_bucket"
+		return "unlink_bucket", nil
 	case http.MethodDelete:
-		return pick(sub, map[string]string{"object": "remove_object"}, "remove_bucket")
+		return pick(subs, map[string]string{"object": "remove_object"}, "remove_bucket")
 	}
-	return ""
+	return "", nil
 }
 
 // metadataOp tests the arguments themselves, args.exists, not the
@@ -245,40 +259,72 @@ func metadataOp(method string, a Args) string {
 	return ""
 }
 
-func accountOp(method, sub string, rel denc.Release) string {
+func accountOp(method string, subs []string, rel denc.Release) (string, error) {
 	switch method {
 	case http.MethodPost:
-		return "create_account"
+		return "create_account", nil
 	case http.MethodPut:
-		if rel >= denc.Tentacle && sub == "quota" {
-			return "set_account_quota_info"
+		if rel < denc.Tentacle {
+			// Squid's op_put tests no sub-resource, so none selects there.
+			return "modify_account", nil
 		}
-		return "modify_account"
+		return pick(subs, map[string]string{"quota": "set_account_quota_info"}, "modify_account")
 	case http.MethodGet:
-		return "get_account"
+		return "get_account", nil
 	case http.MethodDelete:
-		return "delete_account"
+		return "delete_account", nil
 	}
-	return ""
+	return "", nil
 }
 
-// realmOp is RGWHandler_Realm's op_get and, under the period manager
-// RGWRESTMgr_Realm registers, RGWHandler_Period's; its POST is excluded
-// with multisite.
-func realmOp(method string, q Request) string {
+// realmOp is RGWHandler_Realm's op_get for the resource's second segment
+// sub and, under the period manager RGWRESTMgr_Realm registers,
+// RGWHandler_Period's; its POST is excluded with multisite.
+func realmOp(method, sub string, subs []string) (string, error) {
 	if method != http.MethodGet {
-		return ""
+		return "", nil
 	}
-	if q.Sub == "period" {
-		return "get_period"
+	if sub == "period" {
+		return "get_period", nil
 	}
-	return pick(q.Args.SubResource(), map[string]string{"list": "list_realms"}, "get_realm")
+	return pick(subs, map[string]string{"list": "list_realms"}, "get_realm")
 }
 
-// pick is the sub-resource's op, or def when the sub-resource selects none.
-func pick(sub string, ops map[string]string, def string) string {
-	if name, ok := ops[sub]; ok {
-		return name
+// keyPair is the one pair of selecting names one documented Admin Ops API
+// request carries, in SubResources' order: the key create and remove take a
+// subuser argument
+// (https://github.com/ceph/ceph/blob/v19.2.7/doc/radosgw/adminops.rst#L1118-L1137
+// and
+// https://github.com/ceph/ceph/blob/v19.2.7/doc/radosgw/adminops.rst#L1242-L1268 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/doc/radosgw/adminops.rst#L1839-L1858
+// and
+// https://github.com/ceph/ceph/blob/v20.2.4/doc/radosgw/adminops.rst#L1963-L1989 at v20.2.4).
+// Only the user PUT and DELETE tables test both names, so only they can
+// select both.
+var keyPair = []string{"subuser", "key"}
+
+// pick is the op the admin sub-resource names subs select for a method
+// whose handler tests the names of ops: def when subs holds none of them,
+// and the name's op when it holds exactly one, wherever that name stands in
+// the query. keyPair is the key op. Any other pair, or more, is
+// ErrInvalidArgument, because radosgw serves whichever of them its query
+// names first and SigV4's canonical query does not hold that order
+// (docs/differences.md).
+func pick(subs []string, ops map[string]string, def string) (string, error) {
+	sel := make([]string, 0, len(subs))
+	for _, name := range subs {
+		if _, ok := ops[name]; ok {
+			sel = append(sel, name)
+		}
 	}
-	return def
+	switch {
+	case len(sel) == 0:
+		return def, nil
+	case len(sel) == 1:
+		return ops[sel[0]], nil
+	case slices.Equal(sel, keyPair):
+		return ops["key"], nil
+	}
+	return "", fmt.Errorf("%w: a query naming %s selects more than one admin op",
+		op.ErrInvalidArgument, strings.Join(sel, " and "))
 }

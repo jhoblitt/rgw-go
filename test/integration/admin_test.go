@@ -524,6 +524,20 @@ var _ = Describe("the admin gate", Ordered, ContinueOnFailure, Label("integratio
 			{what: "a uid's buckets paged", path: "/admin/bucket?uid=" + gateUser + "&max-entries=1"},
 			{what: "bucket policy", path: "/admin/bucket?policy&bucket=" + gateBucket},
 			{what: "object policy", path: "/admin/bucket?policy&bucket=" + gateBucket + "&object=obj1"},
+			{
+				// The documented object policy request names two of the nine
+				// admin sub-resources, so radosgw answers the bucket info
+				// when object comes first; rgw-go reads the object's policy
+				// whatever the order.
+				what: "object policy with object ahead of policy",
+				path: "/admin/bucket?object=obj1&policy&bucket=" + gateBucket,
+				exclusion: `docs/differences.md, "An admin request's op is chosen from the set of admin sub-resource ` +
+					`names its query holds, never from their order"`,
+				oracle: &oracleRequest{
+					method: http.MethodGet,
+					path:   "/admin/bucket?policy&bucket=" + gateBucket + "&object=obj1",
+				},
+			},
 			{what: "bucket index check", path: "/admin/bucket?index&bucket=" + gateBucket + "&check-objects=true&fix=true"},
 			{what: "account get", path: "/admin/account?id=" + accountID, status: accountGetStatus},
 			{what: "metadata get user", path: "/admin/metadata/user?key=" + gateUser},
