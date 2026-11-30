@@ -430,6 +430,7 @@ func (st startup) start(ctx context.Context) error {
 	g, gctx := errgroup.WithContext(ctx)
 	serveAndRun(gctx, g, st.frontend.Serve, st.run)
 	if metricsLn != nil {
+		// The server it composes is a spec's to read, not serve's.
 		serveMetrics(gctx, g, metricsLn, st.registry)
 	}
 	if registered {
@@ -878,9 +879,138 @@ func (w *countingWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// serverDeadlines are the deadlines an http.Server holds a connection to,
+// net/http's four. For a listener whose handlers each finish a request
+// within one deadline they are the whole bound it needs, which is the
+// metrics listener's case: the only body one of them reads is pprof.Symbol's
+// list of program counters, and the only ones that hold a connection for a
+// while are pprof's, which push their own deadline out, as write below says.
+// The frontend serves uploads and downloads that may take many deadlines in
+// all, so there each read and write is timed on its own instead
+// (withDeadlines).
+type serverDeadlines struct {
+	// header bounds the read of a request's header, armed before its first
+	// byte (ReadHeaderTimeout, net/http/server.go:2058-2060 and :2197-2201
+	// at go1.27.3).
+	header time.Duration
+	// read bounds every read net/http makes once a request's header is in:
+	// a body a handler reads, and the drain of a declared body no handler
+	// read, which net/http makes with no handler to run it, before it sends
+	// the response where no handler enabled full duplex
+	// (chunkWriter.writeHeader, net/http/server.go:1456-1476 at go1.27.3)
+	// and after it where one did (finishRequest, :1737). One deadline for
+	// all of them, armed when the header has been read (ReadTimeout,
+	// net/http/server.go:1037-1040 and :1103), and cleared again for a
+	// request with nothing left to read, whose background read takes the
+	// connection instead (:2143-2147 and connReader.startBackgroundRead,
+	// :731-743), so it cannot cut a response a handler is still producing.
+	read time.Duration
+	// write bounds the time a response takes to be produced and sent, armed
+	// when the request's header has been read (WriteTimeout,
+	// net/http/server.go:1042-1046 at go1.27.3). A pprof endpoint that
+	// watches the process for a while first pushes the deadline out by that
+	// time, so this bounds the sending and not the watching
+	// (configureWriteDeadline, net/http/pprof/pprof.go:123-131 at go1.27.3,
+	// called by Profile at :151, by Trace at :177 and for a delta profile
+	// at :287). The push is the caller's to ask for, and it is as long as the
+	// caller asks: profile?seconds= and trace?seconds= hold a connection, a
+	// goroutine and the process's one profiler for whatever they name, which
+	// no deadline here can bound.
+	write time.Duration
+	// idle bounds the wait for the next request on a kept-alive connection
+	// (IdleTimeout, net/http/server.go:2183-2187 at go1.27.3). A zero idle
+	// is the read deadline (:3768-3773), and a zero header is as well
+	// (:3775-3780), so each is set rather than left to that.
+	idle time.Duration
+}
+
+// metricsDeadlines bound every read and write the metrics listener makes.
+// Nothing legitimate sends it a body but pprof.Symbol's list of program
+// counters (net/http/pprof/pprof.go:200-201 and :209-237 at go1.27.3), so
+// the 10 s the header read had is the whole read budget, and a kept-alive
+// connection waits no longer than that between requests: a scraper
+// reconnects, where a peer that opened a connection and went quiet is gone.
+//
+// The write budget is the one number no endpoint bounds for itself, and two
+// responses contend for it. One is /debug/pprof/goroutine with debug=2,
+// linear in goroutines: 5.8 MB for 1024 and 23 MB for 4096, produced in
+// 66 ms and 355 ms (go1.27.3, 2026-11-30, 5,658 B a goroutine for stacks 40
+// frames deep, of which the absolute source path printed on every frame line
+// is a large part, so a -trimpath release writes less). 1024 is radosgw's
+// default rgw_max_concurrent_requests
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/common/options/rgw.yaml.in#L3471-L3477 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/common/options/rgw.yaml.in#L3650-L3656 at v20.2.4),
+// which caps requests in flight rather than goroutines — a connection holds
+// one whether or not its request was admitted — but a connection waiting for
+// a request stands a few frames deep where a handler stands tens. The dump is
+// the larger of the two: the other is a symbol lookup filled with program
+// counters, which maxMetricsBody bounds at 6.2 MB.
+//
+// Two minutes takes 23 MB at 193 KB/s, 6.2 MB at 52 KB/s and 5.8 MB at
+// 48 KB/s, under any link an operator reads a gateway's stacks over, and
+// still bounds a peer that asks for a response and never reads it, which
+// would otherwise hold a connection and its goroutine for as long as it
+// stayed silent.
+var metricsDeadlines = serverDeadlines{
+	header: 10 * time.Second,
+	read:   10 * time.Second,
+	write:  2 * time.Minute,
+	idle:   10 * time.Second,
+}
+
+// maxMetricsBody bounds a symbol lookup, which the deadlines bound in time
+// alone. Four of the handlers below read a request body: Profile, Trace,
+// the one behind a profile's name and that one's delta form take their
+// parameters through r.FormValue, which parses a urlencoded POST
+// (net/http/pprof/pprof.go:146, :172, :257-265 and :289 at go1.27.3), and
+// Index reaches the last two by delegating to them. pprof.Symbol is the one
+// whose answer is a multiple of the body it reads, which is what this
+// bounds: it buffers a line naming the symbol for every program counter it
+// is given, so what it is given bounds what it answers. The multiplier is a
+// symbol line over the counter that names it, and the caller picks the
+// counter, so the ceiling is the longest name the binary holds: 23.56x
+// here, a 202-byte promhttp response-writer wrapper, with 25 of the
+// binary's 18,471 text symbols within a tenth of it and the median at 6.56x
+// (measured against this binary at go1.27.3, 2026-11-30; the 970 generic
+// instantiations do not reach it, since the runtime elides their type
+// arguments). Uncapped, a counter repeated to fill 16 MiB came back as 142
+// MB and took 645 MB of heap with it, from one request, and rgw-go sizes
+// its heap from its cgroup limit.
+//
+// 256 KiB is the number because the lookup has two forms and this bounds
+// both: the counters ride in the body of a POST, which this caps, or in the
+// query of a GET, which net/http caps at MaxHeaderBytes, set to the same
+// number below, plus the 4 KiB of bufio slop it reads past it
+// (initialReadLimitSize, net/http/server.go:960-961 at go1.27.3, over
+// DefaultMaxHeaderBytes, :939). The two are separate budgets rather than
+// one, so a request can spend both, and one that does amplifies only the
+// form Symbol reads. A client asking this server to symbolize anything is
+// already unusual — a Go profile arrives with its locations named, so go
+// tool pprof sends no list at all — and 256 KiB holds 29,127 counters as go
+// tool pprof writes an address, 1.58 times the binary's 18,471 functions. A
+// client asks about one counter for every location it cannot name, and a
+// profile holds many inside one function, so the function count is not the
+// bound; a list that long against a binary this size is well past naming
+// every function once. An over-cap request is answered 200 with `reading
+// request: http: request body too large` where the symbols would be, since
+// Symbol writes its first line before it reads, so a client that does not
+// read the body's last line takes a partial table for a whole one.
+const maxMetricsBody = 256 << 10
+
 // serveMetrics serves reg at /metrics and net/http/pprof at /debug/pprof/ on
-// ln until ctx ends, then drains for up to the frontend's DrainTimeout.
-func serveMetrics(ctx context.Context, g *errgroup.Group, ln net.Listener, reg *metrics.Registry) {
+// ln until ctx ends, then drains for up to the frontend's DrainTimeout, under
+// the deadlines the metrics listener holds every connection to.
+func serveMetrics(ctx context.Context, g *errgroup.Group, ln net.Listener, reg *metrics.Registry) *http.Server {
+	return serveMetricsWithin(ctx, g, ln, reg, metricsDeadlines)
+}
+
+// serveMetricsWithin is serveMetrics under d, which a spec shortens so that
+// it can outlast a deadline without waiting out a production one. It returns
+// the server it serves with, which a spec reads the bounds off that serve
+// itself composed; serve has no use for it.
+func serveMetricsWithin(ctx context.Context, g *errgroup.Group, ln net.Listener, reg *metrics.Registry,
+	d serverDeadlines,
+) *http.Server {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", reg.Handler())
 	mux.HandleFunc("/debug/pprof/", pprof.Index)
@@ -888,9 +1018,16 @@ func serveMetrics(ctx context.Context, g *errgroup.Group, ln net.Listener, reg *
 	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
 	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
 	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
-	// No write timeout: a CPU profile or a trace streams for as long as its
-	// seconds parameter asks.
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{
+		Handler:           http.MaxBytesHandler(mux, maxMetricsBody),
+		ReadHeaderTimeout: d.header,
+		ReadTimeout:       d.read,
+		WriteTimeout:      d.write,
+		IdleTimeout:       d.idle,
+		// The other form of a symbol lookup, where the counters ride in
+		// the query, is bounded by this rather than by the body cap.
+		MaxHeaderBytes: maxMetricsBody,
+	}
 	g.Go(func() error {
 		if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
 			return fmt.Errorf("serving metrics on %s: %w", ln.Addr(), err)
@@ -906,4 +1043,5 @@ func serveMetrics(ctx context.Context, g *errgroup.Group, ln net.Listener, reg *
 		}
 		return srv.Close()
 	})
+	return srv
 }

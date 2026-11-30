@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
 	"github.com/jhoblitt/rgw-go/internal/memlimit"
 	"github.com/jhoblitt/rgw-go/internal/meta"
@@ -24,6 +26,7 @@ var (
 	S3Config        = s3Config
 	GatewayConfigs  = gatewayConfigs
 	ServeMetrics    = serveMetrics
+	MaxMetricsBody  = maxMetricsBody
 	ServeAndRun     = serveAndRun
 	WatchRADOS      = watchRADOS
 	WatchStore      = watchStore
@@ -32,6 +35,24 @@ var (
 	RadosConfig     = radosConfig
 	ServiceDaemon   = serviceDaemon
 )
+
+// MetricsDeadlines are the deadlines a metrics listener holds a connection
+// to, net/http's four.
+type MetricsDeadlines struct {
+	Header time.Duration
+	Read   time.Duration
+	Write  time.Duration
+	Idle   time.Duration
+}
+
+// ServeMetricsWithin is the metrics listener under d, so that a spec can
+// outlast a deadline without waiting out the production one.
+func ServeMetricsWithin(ctx context.Context, g *errgroup.Group, ln net.Listener, reg *metrics.Registry,
+	d MetricsDeadlines,
+) *http.Server {
+	return serveMetricsWithin(ctx, g, ln, reg,
+		serverDeadlines{header: d.Header, read: d.Read, write: d.Write, idle: d.Idle})
+}
 
 // NewRouter is the handler serve puts behind the frontend: s3h, nil when S3
 // is off, for every path but the unserved ones, which get radosgw's answer
