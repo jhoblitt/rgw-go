@@ -25,6 +25,7 @@ var (
 	ResourcePaths   = resourcePaths
 	S3Config        = s3Config
 	GatewayConfigs  = gatewayConfigs
+	ServeMetrics    = serveMetrics
 	MaxMetricsBody  = maxMetricsBody
 	ServeAndRun     = serveAndRun
 	WatchRADOS      = watchRADOS
@@ -44,10 +45,13 @@ type MetricsDeadlines struct {
 	Idle   time.Duration
 }
 
-// ServeMetrics is the metrics listener serve runs, under the deadlines serve
-// gives it.
-func ServeMetrics(ctx context.Context, g *errgroup.Group, ln net.Listener, reg *metrics.Registry) {
-	serveMetrics(ctx, g, ln, reg, metricsDeadlines)
+// MetricsListenerDeadlines are the deadlines serveMetrics gives the metrics
+// listener, the ones a deployment runs under.
+var MetricsListenerDeadlines = MetricsDeadlines{
+	Header: metricsDeadlines.header,
+	Read:   metricsDeadlines.read,
+	Write:  metricsDeadlines.write,
+	Idle:   metricsDeadlines.idle,
 }
 
 // ServeMetricsWithin is the metrics listener under d, so that a spec can
@@ -55,7 +59,7 @@ func ServeMetrics(ctx context.Context, g *errgroup.Group, ln net.Listener, reg *
 func ServeMetricsWithin(ctx context.Context, g *errgroup.Group, ln net.Listener, reg *metrics.Registry,
 	d MetricsDeadlines,
 ) {
-	serveMetrics(ctx, g, ln, reg, serverDeadlines{header: d.Header, read: d.Read, write: d.Write, idle: d.Idle})
+	serveMetricsWithin(ctx, g, ln, reg, serverDeadlines{header: d.Header, read: d.Read, write: d.Write, idle: d.Idle})
 }
 
 // NewRouter is the handler serve puts behind the frontend: s3h, nil when S3

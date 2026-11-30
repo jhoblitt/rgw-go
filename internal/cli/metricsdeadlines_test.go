@@ -42,19 +42,26 @@ const (
 	metricsPoll = 10 * time.Millisecond
 )
 
-// serveMetricsOn serves reg and net/http/pprof on ln under d until the spec
-// ends, then expects the drain to finish.
-func serveMetricsOn(ctx context.Context, ln net.Listener, d cli.MetricsDeadlines, reg *metrics.Registry) {
+// drainsWhenTheSpecEnds ends the listener g serves when the spec does, and
+// expects its drain to finish.
+func drainsWhenTheSpecEnds(cancel context.CancelFunc, g *errgroup.Group) {
 	GinkgoHelper()
-	serveCtx, cancel := context.WithCancel(ctx)
-	g, gctx := errgroup.WithContext(serveCtx)
-	cli.ServeMetricsWithin(gctx, g, ln, reg, d)
 	DeferCleanup(func() {
 		cancel()
 		served := make(chan error, 1)
 		go func() { served <- g.Wait() }()
 		Eventually(served).WithTimeout(frontend.DrainTimeout + margin).WithPolling(metricsPoll).Should(Receive(BeNil()))
 	})
+}
+
+// serveMetricsOn serves reg and net/http/pprof on ln under d until the spec
+// ends.
+func serveMetricsOn(ctx context.Context, ln net.Listener, d cli.MetricsDeadlines, reg *metrics.Registry) {
+	GinkgoHelper()
+	serveCtx, cancel := context.WithCancel(ctx)
+	g, gctx := errgroup.WithContext(serveCtx)
+	cli.ServeMetricsWithin(gctx, g, ln, reg, d)
+	drainsWhenTheSpecEnds(cancel, g)
 }
 
 // metricsAddr serves a metrics listener on a loopback port under d until the
@@ -64,6 +71,19 @@ func metricsAddr(ctx context.Context, d cli.MetricsDeadlines) string {
 	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
 	Expect(err).NotTo(HaveOccurred())
 	serveMetricsOn(ctx, ln, d, metrics.New())
+	return ln.Addr().String()
+}
+
+// servedMetricsAddr serves a metrics listener the way serve does, under the
+// deadlines serve gives it, until the spec ends, and returns its address.
+func servedMetricsAddr(ctx context.Context) string {
+	GinkgoHelper()
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+	Expect(err).NotTo(HaveOccurred())
+	serveCtx, cancel := context.WithCancel(ctx)
+	g, gctx := errgroup.WithContext(serveCtx)
+	cli.ServeMetrics(gctx, g, ln, metrics.New())
+	drainsWhenTheSpecEnds(cancel, g)
 	return ln.Addr().String()
 }
 
@@ -308,6 +328,35 @@ var _ = Describe("the metrics listener's deadlines", func() {
 			Expect(res).To(HaveHTTPStatus(http.StatusOK))
 			Expect(read).To(HavePrefix("num_symbols: 1\n"))
 			Expect(read).To(ContainSubstring(runtime.FuncForPC(pc).Name()), "the cap leaves a lookup of a few counters alone")
+		})
+	})
+
+	// Every spec above serves under deadlines of its own, so none of them
+	// touches the values serve passes. With all four of those at zero the
+	// whole package still passes, and that is not even the behavior this
+	// listener had before them: net/http reads a zero header timeout as the
+	// read timeout, which would then be zero too.
+	Describe("the deadlines serve gives the listener", func() {
+		It("holds every one of net/http's four to a deadline", func() {
+			d := cli.MetricsListenerDeadlines
+			Expect(d.Read).To(BeNumerically(">", 0), "a zero read timeout is the unbounded read this closed")
+			Expect(d.Header).To(BeNumerically(">", 0), "a zero header timeout falls back to the read timeout")
+			Expect(d.Idle).To(BeNumerically(">", 0), "a zero idle timeout falls back to the read timeout")
+			Expect(d.Write).To(BeNumerically(">", 0), "a zero write timeout holds the connection of a peer that never reads")
+		})
+
+		// The one spec that waits a production deadline out, so that what
+		// serve hands the server is pinned and not only the values
+		// themselves.
+		It("ends a request whose declared body never arrives, at the read deadline serve gives it", func(ctx SpecContext) {
+			read := cli.MetricsListenerDeadlines.Read
+			c := dialMetrics(ctx, servedMetricsAddr(ctx))
+			began := time.Now()
+			sendOn(c, "POST /metrics HTTP/1.1\r\nHost: m\r\nContent-Length: 100\r\n\r\n")
+			took, sent := endedAfter(c, began, read+2*margin)
+			Expect(sent).To(HavePrefix("HTTP/1.1 200 OK"), "the answer net/http held while it read")
+			Expect(took).To(BeNumerically(">=", read), "the connection ended before the deadline serve gives it")
+			Expect(took).To(BeNumerically("<", read+margin), "another deadline, or none, ended the connection")
 		})
 	})
 })

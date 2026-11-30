@@ -430,7 +430,7 @@ func (st startup) start(ctx context.Context) error {
 	g, gctx := errgroup.WithContext(ctx)
 	serveAndRun(gctx, g, st.frontend.Serve, st.run)
 	if metricsLn != nil {
-		serveMetrics(gctx, g, metricsLn, st.registry, metricsDeadlines)
+		serveMetrics(gctx, g, metricsLn, st.registry)
 	}
 	if registered {
 		g.Go(func() error { return st.serviceMap.report(gctx) })
@@ -911,7 +911,10 @@ type serverDeadlines struct {
 	// time, so this bounds the sending and not the watching
 	// (configureWriteDeadline, net/http/pprof/pprof.go:123-131 at go1.27.3,
 	// called by Profile at :151, by Trace at :177 and for a delta profile
-	// at :287).
+	// at :287). The push is the caller's to ask for, and it is as long as the
+	// caller asks: profile?seconds= and trace?seconds= hold a connection, a
+	// goroutine and the process's one profiler for whatever they name, which
+	// no deadline here can bound.
 	write time.Duration
 	// idle bounds the wait for the next request on a kept-alive connection
 	// (IdleTimeout, net/http/server.go:2183-2187 at go1.27.3). A zero idle
@@ -929,14 +932,19 @@ type serverDeadlines struct {
 //
 // The write budget is the one number no endpoint bounds for itself, and two
 // responses contend for it. One is /debug/pprof/goroutine with debug=2,
-// measured at 5.5 KiB a goroutine with 40 frames each: 5.8 MB with radosgw's
-// default rgw_max_concurrent_requests of 1024 requests in flight
+// linear in goroutines: 5.8 MB for 1024 and 23 MB for 4096, produced in
+// 66 ms and 355 ms (go1.27.3, 2026-11-30, 5,658 B a goroutine for stacks 40
+// frames deep, of which the absolute source path printed on every frame line
+// is a large part, so a -trimpath release writes less). 1024 is radosgw's
+// default rgw_max_concurrent_requests
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/common/options/rgw.yaml.in#L3471-L3477 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/common/options/rgw.yaml.in#L3650-L3656 at v20.2.4),
-// 23 MB with 4096, produced in 66 ms and 355 ms (go1.27.3, 2026-11-30). The
-// other is a symbol lookup filled with program counters, maxMetricsBody
-// times the length of a symbol line over the counter that names it: 8.4x for
-// names as long as rgw-go's, so about 8.9 MB.
+// which caps requests in flight rather than goroutines — a connection holds
+// one whether or not its request was admitted — but a connection waiting for
+// a request stands a few frames deep where a handler stands tens. The other
+// is a symbol lookup filled with program counters, maxMetricsBody times the
+// length of a symbol line over the counter that names it: 8.4x for names as
+// long as rgw-go's, so about 8.9 MB.
 //
 // Two minutes takes 23 MB at 193 KB/s and 5.8 MB at 48 KB/s, under any link
 // an operator reads a gateway's stacks over, and still bounds a peer that
@@ -962,10 +970,15 @@ var metricsDeadlines = serverDeadlines{
 const maxMetricsBody = 1 << 20
 
 // serveMetrics serves reg at /metrics and net/http/pprof at /debug/pprof/ on
-// ln until ctx ends, then drains for up to the frontend's DrainTimeout. Every
-// read and write it makes is bounded by d, and every request body by
-// maxMetricsBody.
-func serveMetrics(ctx context.Context, g *errgroup.Group, ln net.Listener, reg *metrics.Registry,
+// ln until ctx ends, then drains for up to the frontend's DrainTimeout, under
+// the deadlines the metrics listener holds every connection to.
+func serveMetrics(ctx context.Context, g *errgroup.Group, ln net.Listener, reg *metrics.Registry) {
+	serveMetricsWithin(ctx, g, ln, reg, metricsDeadlines)
+}
+
+// serveMetricsWithin is serveMetrics under d, which a spec shortens so that
+// it can outlast a deadline without waiting out a production one.
+func serveMetricsWithin(ctx context.Context, g *errgroup.Group, ln net.Listener, reg *metrics.Registry,
 	d serverDeadlines,
 ) {
 	mux := http.NewServeMux()
