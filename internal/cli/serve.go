@@ -430,7 +430,7 @@ func (st startup) start(ctx context.Context) error {
 	g, gctx := errgroup.WithContext(ctx)
 	serveAndRun(gctx, g, st.frontend.Serve, st.run)
 	if metricsLn != nil {
-		serveMetrics(gctx, g, metricsLn, st.registry)
+		serveMetrics(gctx, g, metricsLn, st.registry, metricsDeadlines)
 	}
 	if registered {
 		g.Go(func() error { return st.serviceMap.report(gctx) })
@@ -878,9 +878,80 @@ func (w *countingWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// serverDeadlines are the deadlines an http.Server holds a connection to,
+// net/http's four. For a listener whose handlers each finish a request
+// within one deadline they are the whole bound it needs, which is the
+// metrics listener's case: the only body one of them reads is pprof.Symbol's
+// list of program counters, and the only ones that hold a connection for a
+// while are pprof's, which push their own deadline out, as write below says.
+// The frontend serves uploads and downloads that may take many deadlines in
+// all, so there each read and write is timed on its own instead
+// (withDeadlines).
+type serverDeadlines struct {
+	// header bounds the read of a request's header, armed before its first
+	// byte (ReadHeaderTimeout, net/http/server.go:2058-2060 and :2197-2201
+	// at go1.27.3).
+	header time.Duration
+	// read bounds every read net/http makes once a request's header is in:
+	// a body a handler reads, and the drain of a declared body no handler
+	// read, which net/http makes with no handler to run it, before it sends
+	// the response where no handler enabled full duplex
+	// (chunkWriter.writeHeader, net/http/server.go:1456-1476 at go1.27.3)
+	// and after it where one did (finishRequest, :1737). One deadline for
+	// all of them, armed when the header has been read (ReadTimeout,
+	// net/http/server.go:1037-1040 and :1103), and cleared again for a
+	// request with nothing left to read, whose background read takes the
+	// connection instead (:2143-2147 and connReader.startBackgroundRead,
+	// :731-743), so it cannot cut a response a handler is still producing.
+	read time.Duration
+	// write bounds the time a response takes to be produced and sent, armed
+	// when the request's header has been read (WriteTimeout,
+	// net/http/server.go:1042-1046 at go1.27.3). A pprof endpoint that
+	// watches the process for a while first pushes the deadline out by that
+	// time, so this bounds the sending and not the watching
+	// (configureWriteDeadline, net/http/pprof/pprof.go:123-131 at go1.27.3,
+	// called by Profile at :151, by Trace at :177 and for a delta profile
+	// at :287).
+	write time.Duration
+	// idle bounds the wait for the next request on a kept-alive connection
+	// (IdleTimeout, net/http/server.go:2183-2187 at go1.27.3). A zero idle
+	// is the read deadline (:3768-3773), and a zero header is as well
+	// (:3775-3780), so each is set rather than left to that.
+	idle time.Duration
+}
+
+// metricsDeadlines bound every read and write the metrics listener makes.
+// Nothing legitimate sends it a body but pprof.Symbol's list of program
+// counters (net/http/pprof/pprof.go:209-211 at go1.27.3), so the 10 s the
+// header read had is the whole read budget, and a kept-alive connection
+// waits no longer than that between requests: a scraper reconnects, where a
+// peer that opened a connection and went quiet is gone.
+//
+// The write budget is the one number no endpoint bounds for itself. It has
+// to cover the largest response the listener writes, /debug/pprof/goroutine
+// with debug=2, measured at 5.5 KiB a goroutine with 40 frames each: 5.8 MB
+// with radosgw's default rgw_max_concurrent_requests of 1024 requests in
+// flight
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/common/options/rgw.yaml.in#L3471-L3477 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/common/options/rgw.yaml.in#L3650-L3656 at v20.2.4),
+// 23 MB with 4096, produced in 66 ms and 355 ms (go1.27.3, 2026-11-30). Two
+// minutes takes the 23 MB dump at 193 KB/s and the 5.8 MB one at 48 KB/s,
+// under any link an operator reads a gateway's stacks over, and still bounds
+// a peer that asks for a response and never reads it, which would otherwise
+// hold a connection and its goroutine for as long as it stayed silent.
+var metricsDeadlines = serverDeadlines{
+	header: 10 * time.Second,
+	read:   10 * time.Second,
+	write:  2 * time.Minute,
+	idle:   10 * time.Second,
+}
+
 // serveMetrics serves reg at /metrics and net/http/pprof at /debug/pprof/ on
-// ln until ctx ends, then drains for up to the frontend's DrainTimeout.
-func serveMetrics(ctx context.Context, g *errgroup.Group, ln net.Listener, reg *metrics.Registry) {
+// ln until ctx ends, then drains for up to the frontend's DrainTimeout. Every
+// read and write it makes is bounded by d.
+func serveMetrics(ctx context.Context, g *errgroup.Group, ln net.Listener, reg *metrics.Registry,
+	d serverDeadlines,
+) {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", reg.Handler())
 	mux.HandleFunc("/debug/pprof/", pprof.Index)
@@ -888,9 +959,13 @@ func serveMetrics(ctx context.Context, g *errgroup.Group, ln net.Listener, reg *
 	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
 	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
 	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
-	// No write timeout: a CPU profile or a trace streams for as long as its
-	// seconds parameter asks.
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: d.header,
+		ReadTimeout:       d.read,
+		WriteTimeout:      d.write,
+		IdleTimeout:       d.idle,
+	}
 	g.Go(func() error {
 		if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
 			return fmt.Errorf("serving metrics on %s: %w", ln.Addr(), err)
