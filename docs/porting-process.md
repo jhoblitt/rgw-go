@@ -1040,6 +1040,22 @@ Each fix below that is not this document lands on main before phase 2's tasks st
 - **Improvement:** a record step appends entries only for the tests it was asked to record. Or the
   concurrency tests carry a known-unstable list the comparison honours, rather than a
   known-differences line their flips break.
+- **Recurrence, 2026-11-30, on a time-driven test rather than a `_concurrent` one.** A
+  record-baseline dispatch for WP-31's four copy-tagging tests appended, on tentacle only, an
+  unstable re-observation of `test_lifecycle_deletemarker_expiration_with_days_tag` — `failed`
+  against a committed `passed`, two runs, unstable, with a draft `unreviewed:` reason. The four
+  entries it was asked for were folded and the re-observation left out, as BC-22, WP-28 and T-3 each
+  did. Two things make it worth recording beyond the count. It was **quieter** than the earlier
+  three: the test carries no known-differences line, so nothing failed the parity job and the only
+  cost was a ledger `validate` refuses until the draft reason is replaced — so a recurrence can look
+  like nothing worse than a blocked commit. And committing it would have been **worse than noisy**:
+  the comparison treats an unstable entry as a silent exemption, skipping the test and accepting any
+  rgw-go outcome until a later record appends an entry (`hack/parity/internal/parity/parity.go:244-248`),
+  so one of the 25 gate-only lifecycle tests would have stopped being a gate with nothing to show it.
+  Both obvious repairs fail: a known-differences line for an unstable test reports `known difference
+  matches no test`, because the skip happens before the match (`hack/parity/internal/parity/parity_test.go:364-369`),
+  and no known-unstable list exists — the flag is the mechanism, which is what this entry proposes
+  changing.
 - **Candidate home:** `hack/parity`'s record and append; the next T task.
 
 ## PP-62: Stopping a ship chain mid-way left the pull request's head moved
