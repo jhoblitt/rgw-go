@@ -12,10 +12,10 @@ import (
 
 // withDeadlines wraps h so each read of the request body and each write or
 // flush of the response must finish within timeout, beast's per-operation
-// request_timeout_ms. Only New installs it, since the http.Server's read
-// timeout, which bounds the reads net/http makes without a handler, is the
-// same timeout and would otherwise cut a request a handler serves. As
-// with beast's timer
+// request_timeout_ms. Only New installs it, since the http.Server's read and
+// write timeouts, which bound the reads and writes net/http makes without a
+// handler, are the same timeout and would otherwise cut a request a handler
+// serves. As with beast's timer
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_asio_frontend_timer.h#L45-L56 at v19.2.6
 // and v20.2.4), a deadline is armed when an operation starts and cleared when
 // it returns, a timeout of zero arms nothing, and an operation that times out
@@ -47,16 +47,21 @@ func (d deadlines) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c := &connDeadlines{rc: rc, timeout: d.timeout}
-	// New gives the http.Server this same timeout as its read timeout, armed
-	// for the whole request once its header has been read, which bounds the
-	// reads net/http makes with no handler to run them. Inside the handler
-	// each read is timed below, one operation at a time, so that whole-request
-	// deadline is cleared here: it would otherwise cut an upload that takes
-	// more than one timeout in all. net/http clears it as well when it starts
-	// the background read that waits for the client to go away
-	// (connReader.startBackgroundRead, net/http/server.go:731-743 at
+	// New gives the http.Server this same timeout as its read and its write
+	// timeout, each armed for the whole request once its header has been read,
+	// which bounds the reads and the writes net/http makes with no handler to
+	// run them. Inside the handler each operation is timed below, one at a
+	// time, so both whole-request deadlines are cleared here: no operation of
+	// a request a handler serves is bounded from the header rather than from
+	// its own start, as beast bounds none. Every operation below arms its own
+	// instead, the writes net/http makes from inside the handler included — of
+	// those the one that matters is the 100 Continue it sends inside the
+	// handler's first read of the body — so this clear is the contract those
+	// arms keep and not the bound itself. net/http clears the read one as
+	// well when it starts the background read that waits for the client to go
+	// away (connReader.startBackgroundRead, net/http/server.go:731-743 at
 	// go1.27.3), which it does not start while a body is unread.
-	c.disarm(true, false, nil)
+	c.disarm(true, true, nil)
 	if r.Body != nil && r.Body != http.NoBody {
 		c.unread.Store(true)
 		r2 := new(http.Request)
@@ -152,13 +157,34 @@ type deadlineBody struct {
 	c *connDeadlines
 }
 
+// Read times the read, and the write net/http makes inside it: the first read
+// of a body the client asked to send sends the 100 Continue, straight to the
+// connection and holding writeContinueMu while it does
+// (expectContinueReader.Read, net/http/server.go:995-1007 at go1.27.3). That
+// write is the one the wrapper does not make itself, and with no deadline on
+// the socket a peer that stops reading holds the handler, its goroutine and
+// its in-flight slot in it for as long as it likes; beast bounds its own
+// interim response, through write_data's timer
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_asio_client.cc#L120-L128 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_asio_client.cc#L120-L128 at v20.2.4).
+// The write deadline is armed for it and not cleared when the read returns:
+// clearing it is what would leave that write unbounded, and arming only ever
+// moves a deadline later, so no write of the handler's is cut short by it and
+// every write of the handler's arms its own anyway. Nor can a write of the
+// handler's clear it while that interim write is in flight: (*response).write
+// waits on the writeContinueMu the interim write holds, through
+// disableWriteContinue, before it reaches a clear of this wrapper's
+// (net/http/server.go:1688-1691 over :582-598). A Flush after an explicit
+// WriteHeader(101) is the one shape that could, since 101 leaves the header
+// written with the interim path still live, and no rgw-go handler writes a
+// 1xx.
 func (b *deadlineBody) Read(p []byte) (int, error) {
 	if !b.c.unread.Load() {
 		// net/http's background read, which starts at EOF, must not inherit
 		// a deadline.
 		return b.ReadCloser.Read(p)
 	}
-	b.c.arm(true, false)
+	b.c.arm(true, true)
 	n, err := b.ReadCloser.Read(p)
 	if errors.Is(err, io.EOF) {
 		b.c.unread.Store(false)
@@ -191,6 +217,16 @@ func (w *deadlineWriter) Write(p []byte) (int, error) {
 	n, err := w.ResponseWriter.Write(p)
 	w.c.disarm(false, true, err)
 	return n, err
+}
+
+// WriteHeader times the interim response net/http writes for a 1xx status
+// other than 101, which goes straight to the connection and is flushed there
+// (net/http/server.go:1225-1235 at go1.27.3); for any other status the header
+// is buffered and the write or flush that sends it arms its own deadline. As
+// in deadlineBody.Read, the deadline is not cleared afterwards.
+func (w *deadlineWriter) WriteHeader(status int) {
+	w.c.arm(false, true)
+	w.ResponseWriter.WriteHeader(status)
 }
 
 // FlushError flushes the response; http.ResponseController.Flush calls it.

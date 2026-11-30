@@ -232,6 +232,53 @@ var _ = Describe("the server's request timeout", func() {
 		closedWithin(c, bufio.NewReader(c), time.Second)
 	})
 
+	// The answers net/http writes with no handler to write them — the 417,
+	// the 400, the 431, the 501 — are each under 200 bytes and carry
+	// Connection: close, so no client has been made to stall one and no spec
+	// can; what bounds them is the http.Server's write timeout, where beast
+	// arms a timer around every write of its own.
+	DescribeTable("bounds every operation net/http makes without a handler by request_timeout_ms",
+		func(timeout time.Duration) {
+			s, err := frontend.New(frontend.Spec{Endpoints: []string{"127.0.0.1:0"}, RequestTimeout: timeout}, refuseRequest(nil))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(frontend.HTTPServerOf(s)).To(And(
+				HaveField("ReadHeaderTimeout", timeout),
+				HaveField("ReadTimeout", timeout),
+				HaveField("WriteTimeout", timeout),
+				HaveField("IdleTimeout", timeout),
+			))
+		},
+		Entry("a positive request_timeout_ms", opTimeout),
+		Entry("request_timeout_ms=0, which arms nothing anywhere", time.Duration(0)),
+	)
+
+	// net/http writes the 100 Continue inside the handler's first read of the
+	// body, and that read's own arm bounds it, one timeout from the read
+	// rather than from the header: this handler reads three timeouts late, so
+	// a deadline armed when the header was read would have been two timeouts
+	// past, where beast times its own interim write from that write's start.
+	It("sends the 100 Continue of a handler that reads the body more than one timeout after the header", func(ctx SpecContext) {
+		addr := timed(ctx, opTimeout, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer GinkgoRecover()
+			select {
+			case <-time.After(3 * opTimeout):
+			case <-r.Context().Done():
+				http.Error(w, "the request ended while its handler waited", http.StatusInternalServerError)
+				return
+			}
+			body, err := io.ReadAll(r.Body)
+			Expect(err).NotTo(HaveOccurred())
+			_, err = w.Write(body)
+			Expect(err).NotTo(HaveOccurred())
+		}))
+		c := dial(ctx, addr)
+		send(c, "PUT /b/o HTTP/1.1\r\nHost: s3\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n")
+		r := bufio.NewReader(c)
+		Expect(readResponse(r)).To(HaveHTTPStatus(http.StatusContinue))
+		send(c, "hello")
+		Expect(readResponse(r)).To(And(HaveHTTPStatus(http.StatusOK), HaveHTTPBody("hello")))
+	})
+
 	It("arms no deadline for request_timeout_ms=0, the read of a body it answered 417 included", func(ctx SpecContext) {
 		c := dial(ctx, timed(ctx, 0, refuseRequest(nil)))
 		send(c, "PUT /b/o HTTP/1.1\r\nHost: s3\r\nExpect: 200\r\nContent-Length: 5\r\n\r\n")
