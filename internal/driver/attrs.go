@@ -31,7 +31,9 @@ const restoreTemporary = 1
 // names and its index entry, a version's instance entry when st.Key names
 // one: for a key read without an instance, StatObject's state is the
 // version current on its OLH, as modify_obj_attrs writes the target its
-// get_obj_attrs followed to.
+// get_obj_attrs followed to. An instance that names no version is refused
+// where the head's name is built, before the write and before the index
+// prepare, so neither an attr nor an entry is written for one (headRef).
 func (s *Store) SetObjectAttrs(ctx context.Context, st *op.ObjectState, set map[string][]byte, rm []string) error {
 	rec := st.Bucket
 	key := st.Key

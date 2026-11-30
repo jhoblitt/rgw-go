@@ -10795,6 +10795,109 @@ does the following.
   [rgw_common.cc:62](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L62) at v20.2.4),
   where rgw-go serves it. No radosgw component sends either parameter at
   either release; they belong to multisite, which is excluded (docs/exclusions.md, "Multisite").
+- **A version id holding an underscore names no version.** A version's head
+  is named from its instance and its key's name, joined by `_` with neither
+  escaped, so one name answers for two key-and-instance pairs: key `k` at
+  instance `x_y` and key `y_k` at instance `x` both name `_:x_y_k`, which
+  `parse_raw_oid` reads back as the second (`rgw_obj_key::get_oid`,
+  [rgw_obj_types.h:238-254](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_obj_types.h#L238-L254) at v19.2.7,
+  [rgw_obj_types.h:238-254](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_obj_types.h#L238-L254) at v20.2.4;
+  `meta.ObjKey.OID`, `internal/meta/objkey.go`). Both gateways generate
+  instances that hold no `_`, and radosgw's generator says why: "no
+  underscore for instance name due to the way we encode the raw keys"
+  (`gen_rand_obj_instance_name`,
+  [rgw_rados.cc:8868-8877](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8868-L8877) at v19.2.7,
+  [rgw_rados.cc:9614-9623](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9614-L9623) at v20.2.4),
+  and no release's generator ever drew one that could hold a `_`: it came
+  with versioning drawing `gen_rand_base64`, took `gen_rand_alphanumeric`,
+  whose table ends `-_`, in
+  [376b5854691](https://github.com/ceph/ceph/commit/376b585469143406a640d591d0b4c438205cb33a)
+  on 2015-01-22, and lost it again in
+  [caefe693562](https://github.com/ceph/ceph/commit/caefe693562837f9c9071d3bb273b47c5821f169)
+  ("rgw: version id should not contain underscore") on 2015-01-23, so the
+  `_`-capable draw lived one day on the development branch and the first
+  release to carry versioning at all, v0.93, already had the fix.
+  Neither gateway holds a request's `versionId` to that rule: radosgw takes
+  it as sent
+  ([rgw_rest_s3.cc:4976-4985](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L4976-L4985) at v19.2.7,
+  [rgw_rest_s3.cc:5506-5515](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L5506-L5515) at v20.2.4;
+  `docs/ceph-upstream-bugs.md`, "[radosgw holds a request's versionId to no
+  rule, though its head names rely on version ids without an
+  underscore](ceph-upstream-bugs.md#radosgw-holds-a-requests-versionid-to-no-rule-though-its-head-names-rely-on-version-ids-without-an-underscore)"),
+  and so does rgw-go's frontend. rgw-go's driver then answers a version id
+  other than `null` that holds a `_` as a version that does not exist: the
+  reads, the attr reads, a copy's source, a versioned DeleteObject and a
+  DeleteObjects entry alike, with nothing read from or written to the data
+  pool or the index for it (`noVersion`, `internal/driver/stat.go`;
+  `DeleteObject`, `internal/driver/delete.go`), and the head's name is
+  refused whoever asks, so an attr write writes neither attr nor index
+  entry (`headRef`, `internal/driver/readpool.go`), as an upload id holding
+  a `.` is refused in the op and again in the driver (`aliasedUpload`,
+  `internal/op/uploadpart.go`; `metaRef`, `internal/driver/mp_layout.go`).
+  radosgw serves every one of those requests against the head the name
+  spells. `null`, an empty id and every id either gateway generates are
+  unchanged, and a write's `versionId` is ignored either way (entry "A
+  write's versionId is ignored", above).
+
+  A shared zone can hold an index entry at such an instance, since radosgw
+  keeps a write's `versionId` as the instance on a bucket whose versioning
+  is not enabled
+  ([rgw_op.cc:4278-4285](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4278-L4285) at v19.2.7,
+  [rgw_op.cc:4491-4498](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4491-L4498) at v20.2.4;
+  `docs/ceph-upstream-bugs.md`, "[radosgw indexes a PutObject naming
+  versionId=null on an unversioned bucket under the null
+  instance](ceph-upstream-bugs.md#radosgw-indexes-a-putobject-naming-versionidnull-on-an-unversioned-bucket-under-the-null-instance)").
+  rgw-go lists such an entry and serves no request that names it. A
+  lifecycle pass meets a version that does not exist and skips it, and so
+  does a listing's check of a pending or absent entry at such an instance,
+  which then suggests the entry away (`noVersion`;
+  `unfollowedHeads.StatObject`, `internal/driver/stat.go`). That skip has a
+  cost: an entry at such an instance **whose head exists** is dropped from
+  the listing, so the bypass-gc purge, which lists the same way, never sees
+  it, and its head and tails are reclaimed by nothing while the bucket
+  delete, finding nothing listed, succeeds over them. Reading that head as
+  the purge reads its own would keep the entry listed and free it; that is a
+  separate change. The shape is unreproduced: a write's prepare keys the
+  bucket-index-prefixed instance entry, which a listing skips.
+
+  An entry at such an instance that is **listed** — the completed shape —
+  has its head and tails freed by the admin bucket removal with
+  `--purge-objects --bypass-gc`: that purge is the one caller that builds
+  such a head's name past the refusal (`purgeRef`,
+  `internal/driver/readpool.go`), without which it stops at that entry,
+  having purged the ones before it in the page. **No path removes a bucket
+  whose entry stays listed**, before or after this: the entry stays because
+  the purge's `complete_del` acts on the key's instance entry rather than
+  the plain-range one, and `checkBucketEmpty` runs whether or not the bucket
+  was purged, so the bucket delete answers BucketNotEmpty. That is rgw-go's
+  own behaviour for any object whose key carries an instance on a bucket
+  whose versioning is not enabled, aliased or not. radosgw removes such a
+  bucket: its removal lists and deletes while the listing is truncated and
+  takes -ENOENT from a delete (`RadosBucket::remove`,
+  [rgw_sal_rados.cc:350-391](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L350-L391) at v19.2.7,
+  [rgw_sal_rados.cc:367-410](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L367-L410) at v20.2.4),
+  then forces the removal because it deleted children
+  ([rgw_sal_rados.cc:441-445](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L441-L445) at v19.2.7,
+  [rgw_sal_rados.cc:458-462](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L458-L462) at v20.2.4),
+  which leaves `delete_bucket`'s emptiness check unrun
+  ([rgw_rados.cc:5320-5325](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5320-L5325) at v19.2.7,
+  [rgw_rados.cc:5945-5950](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L5945-L5950) at v20.2.4).
+
+  A key whose *current* version is at such an instance — which a radosgw's
+  write of a `versionId` on a bucket whose versioning is not enabled leaves,
+  since it links the instance it keeps — answers 404 for a request that
+  names no version at all, where radosgw serves that version. Its OLH
+  resolves to an instance whose head's name is refused, and the refusal is
+  the answer.
+
+  A request's `versionId` still reaches a RADOS name outside a version's
+  head: `UploadPart` keeps it on the upload's key, so a part's stripes are
+  named `_multipart:<versionId>_<key>.<upload id>.<n>` and `_shadow:…`
+  (`implicitLocation`, `internal/meta/manifest_iter.go`), which the head
+  write reaches without `headRef` (`headWriteRef`,
+  `internal/driver/headwrite.go`). radosgw builds the same names from the
+  same input, so the names match; nothing reads a namespaced object by key
+  and instance.
 - **Writes name the null version's id and a copy's two versions.**
   PutObject and CompleteMultipartUpload send `x-amz-version-id` with the
   id of the version written: its instance on a bucket whose versioning is

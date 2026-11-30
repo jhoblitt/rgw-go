@@ -27,6 +27,28 @@ func (s *Store) StatObject(ctx context.Context, rec *op.BucketRecord, key meta.O
 	return s.objectState(ctx, rec, key, false)
 }
 
+// noVersion is the state of a key whose instance names no version of it
+// (meta.AliasedInstance), and nil for every other key: a state that does not
+// exist, made without one RADOS op, so that each op answers such an instance
+// as it answers a version that does not exist, on the key it is authorized
+// on, and no head the instance spells is read and no entry of it looked up.
+// A lifecycle pass and a listing's read again of an entry another gateway
+// left at such an instance meet it here, and skip the version as they skip
+// one whose head is gone (docs/differences.md, "A version id holding an
+// underscore names no version").
+//
+// The refusal is repeated where a head's name is built (headRef), as the
+// upload id's is (metaRef), so a caller that reads no state first is covered
+// too.
+func noVersion(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) *op.ObjectState {
+	if !meta.AliasedInstance(key.Instance) {
+		return nil
+	}
+	slog.DebugContext(ctx, "a version id holding an underscore names no version; answering as a version that does not exist",
+		slog.String("bucket", rec.Info.Bucket.Name), slog.String("key", key.Name), slog.String("instance", key.Instance))
+	return &op.ObjectState{Bucket: rec, Key: key}
+}
+
 // StatForRemoval implements op.ObjectStore: objectState without prefetch,
 // and for the null version named on a versioned key's OLH head that holds
 // the null version's data, the entry the removal unlinks, which the class
@@ -115,8 +137,14 @@ func (s *Store) PrefetchObject(ctx context.Context, rec *op.BucketRecord, key me
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6874-L7051 at v20.2.4):
 // headState, and for a key named without an instance whose head carries
 // olh.ver, the OLH head of a versioned key, followHead. A named version
-// whose head is missing is looked up in the index (namedVersion).
+// whose head is missing is looked up in the index (namedVersion). An
+// instance that names no version is answered before either read
+// (noVersion), so StatObject, StatForRemoval and PrefetchObject all answer
+// it as a version that does not exist.
 func (s *Store) objectState(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, prefetch bool) (*op.ObjectState, error) {
+	if st := noVersion(ctx, rec, key); st != nil {
+		return st, nil
+	}
 	st, err := s.headState(ctx, rec, key, prefetch)
 	if err != nil {
 		return nil, err
@@ -287,8 +315,27 @@ func (s *Store) listEntry(ctx context.Context, rec *op.BucketRecord, key meta.Ob
 // with: readOLHHead, which reads an OLH head as any other head.
 type unfollowedHeads struct{ s *Store }
 
-// StatObject implements HeadStater.
+// StatObject implements HeadStater. An instance that names no version
+// answers noVersion, as every other read of a state does: the listing's
+// check of a pending or absent entry at such an instance is a reconciliation,
+// not a request, and it must find no head rather than the refusal headRef
+// would give it — an error there fails the whole listing, and with it every
+// purge and every bucket removal, since each starts with a listing
+// (checkDiskState, internal/driver/list.go).
+//
+// What that costs: told there is no head, the check suggests the entry away,
+// so an entry whose head does exist is dropped from the listing, and the
+// bypass-gc purge, which lists the same way, never sees it. Its head and
+// tails are then reclaimed by nothing, where the refusal's predecessor freed
+// them, and the purged bucket delete succeeds over them. Reading this head
+// through purgeRef, as the purge's own read does, would keep the entry listed
+// and let the purge free it; that is a numbered task, not this change
+// (docs/differences.md, "A version id holding an underscore names no
+// version").
 func (h unfollowedHeads) StatObject(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error) {
+	if st := noVersion(ctx, rec, key); st != nil {
+		return st, nil
+	}
 	return h.s.readOLHHead(ctx, rec, key)
 }
 
@@ -346,7 +393,17 @@ func (s *Store) readOLHHead(ctx context.Context, rec *op.BucketRecord, key meta.
 // the buffer keeps the buffer's whole share; a copied one keeps its length,
 // the rest going back as statHead returns.
 func (s *Store) statHead(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, prefetch bool) (*op.ObjectState, error) {
-	ref, err := s.headRef(ctx, rec, key)
+	return s.statHeadVia(ctx, s.headRef, rec, key, prefetch)
+}
+
+// headRefOf names a head object, as headRef and the purge's purgeRef do.
+type headRefOf func(context.Context, *op.BucketRecord, meta.ObjKey) (objRef, error)
+
+// statHeadVia is statHead reading the head ref names: s.headRef for every
+// caller but the admin bypass-gc purge, which reads the head an instance
+// naming no version spells to free it (s.purgeRef).
+func (s *Store) statHeadVia(ctx context.Context, refOf headRefOf, rec *op.BucketRecord, key meta.ObjKey, prefetch bool) (*op.ObjectState, error) {
+	ref, err := refOf(ctx, rec, key)
 	if errors.Is(err, radosclient.ErrNotFound) {
 		// radosgw's stat creates a missing data pool, opening it with create
 		// set (rgw_get_rados_ref,
