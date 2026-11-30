@@ -580,6 +580,7 @@ fixes it, or when rgw-go's handling changes. go-ceph's defects live in
 | [radosgw's writes naming no version replace an object under object lock when the bucket's versioning is not enabled](#radosgws-writes-naming-no-version-replace-an-object-under-object-lock-when-the-buckets-versioning-is-not-enabled) | private report | pending |  |
 | [radosgw decides a write's version on bucket info loaded before versioning and object lock were enabled](#radosgw-decides-a-writes-version-on-bucket-info-loaded-before-versioning-and-object-lock-were-enabled) | pending | pending | ✓ |
 | [radosgw's lifecycle never transitions a version whose attrs were written after its link](#radosgws-lifecycle-never-transitions-a-version-whose-attrs-were-written-after-its-link) | pending | pending | ✓ |
+| [JSONFormattable's decode recurses once per nesting level, and faults at about 16,000](#jsonformattables-decode-recurses-once-per-nesting-level-and-faults-at-about-16000) | pending | pending | ✓ |
 
 A ✓ under Found by us marks a defect first found by the project's own sessions, the repository owner's Claude Code sessions such as rgw-go, rgw-rs and rgw-bug-reproduction, with no earlier upstream report or fix PR.
 
@@ -37866,3 +37867,44 @@ Every new entry adds its row to this table, in document order.
 - **Found:** the adversarial sweep of versioning and lifecycle,
   2026-11-21; seen on rgw-go over its emulator on both releases, and
   derived from the source for radosgw, not reproduced.
+
+## JSONFormattable's decode recurses once per nesting level, and faults at about 16,000
+
+- **Kind:** defect; unfixed at v19.2.7 and v20.2.4. Reproduced with
+  ceph-dencoder in both release images; not on a running radosgw.
+- **Evidence:**
+  - `JSONFormattable::decode` decodes each array and object member by
+    recursion, with no depth bound
+    ([ceph_json.h:840-841](https://github.com/ceph/ceph/blob/v19.2.7/src/common/ceph_json.h#L840-L841)
+    at v19.2.7,
+    [ceph_json.h:845-846](https://github.com/ceph/ceph/blob/v20.2.4/src/common/ceph_json.h#L845-L846)
+    at v20.2.4), so an encoding's nesting depth decides the decoder's stack
+    depth.
+  - `RGWZoneParams::decode` reads `tier_config` through it
+    ([rgw_zone.h:242](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_zone.h#L242)
+    at v19.2.7,
+    [rgw_zone.h:249](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_zone.h#L249)
+    at v20.2.4), so the nesting arrives in a stored zone params record.
+  - An encoding nested N arrays deep is 20N bytes. In the release images,
+    whose stack is 8192 KiB, `ceph-dencoder type JSONFormattable import F
+    decode` decodes N=14000 (280 kB) and exits 139 at N=16000 (320 kB) at
+    v19.2.7, and decodes N=16000 and exits 139 at N=18000 (360 kB) at
+    v20.2.4.
+- **Releases:** v19.2.7 and v20.2.4.
+- **rgw-go:** not reached, checked rather than assumed.
+  `meta.DecodeJSONFormattable` recurses the same way
+  (`internal/meta/jsonformattable.go:51-65`) with no bound of its own, and
+  measured on this host it decodes a nesting of 1,000,000 (20 MB) in 0.7 s
+  and ends the process with `fatal error: stack overflow` at 2,000,000
+  (40 MB). Its only caller outside tests is `DecodeZoneParams`
+  (`internal/meta/zone_params.go:159`), whose only caller outside tests is
+  `readRoot` (`internal/driver/zone.go:320`), which reads through
+  `readWhole`; that refuses an object of `rootObjectMax`, 4 MiB, or more
+  (`internal/driver/zone.go:132`, `:141-153`). 4 MiB holds at most 209,715
+  levels, a fifth of the nesting measured to decode. What the cap does not
+  state is the decoder's own limit: a second caller, or a larger
+  `rootObjectMax`, would have to stay under about a million levels.
+- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Found:** the rados-formats fuzz run, 2026-11-21 to 2026-11-28, its O1,
+  reading `RGWZoneParams::decode` while its differential pass was written;
+  reproduced with ceph-dencoder in both release images.
