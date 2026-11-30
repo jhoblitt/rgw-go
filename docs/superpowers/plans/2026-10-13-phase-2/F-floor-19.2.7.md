@@ -2371,6 +2371,91 @@ change, and numbered here because PP-12 forbids a ledger line being a finding's 
 - **Depends on:** WP-31 merged, since it changed the same function. **PR:** one.
   **Brief:** about 15 lines.
 
+### Task F47: driver, bucket creation's shard count and upstream's draft clamp
+
+F28's adversarial review found it. Outside F28's change, and numbered here because PP-12 forbids a
+ledger line being a finding's only record.
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `defaultLayout` (`internal/driver/bucketops.go`) and its specs;
+  `docs/ceph-upstream-bugs.md`; `docs/differences.md` only if the decision creates a difference.
+- **Security boundary:** none by itself — the shard count comes from the zone's configuration, not
+  from a request. The standard review applies. If the task finds a request-reachable route to the
+  count, it becomes one and says so.
+- **Why:**
+  - F28 bounded the shard count a bucket *instance put* carries at `meta.ShardsMax`
+    (`internal/driver/metadata_instance.go:406`), and that bound is radosgw's own: `rgw_shards_max()`.
+  - Bucket *creation* takes its count from the zone's `bucket_index_max_shards`, or
+    `rgw_override_bucket_index_max_shards` when set, and bounds neither — `internal/driver/bucketops.go`
+    says so in `defaultLayout`'s comment and cites the registry entry "radosgw clamps a copy of
+    `rgw_override_bucket_index_max_shards` that bucket creation never reads".
+  - So rgw-go has a bound on one path and none on the other, and **both are parity**: released
+    radosgw bounds the instance put and not creation. The asymmetry is radosgw's, reproduced
+    faithfully. ceph/ceph#72256 is an unmerged draft that would clamp creation too.
+- **Decision:** rgw-go keeps released radosgw's behaviour and does **not** clamp creation. Reason:
+  rgw-go's contract is parity with the release floors, not with an unmerged draft; clamping would
+  make rgw-go refuse a configuration radosgw accepts, which is a difference a user meets as a
+  broken deployment. Rejected: following the draft, which bets on a patch that may change shape or
+  never merge. The task's work is therefore to **prove the unbounded count is safe in rgw-go's own
+  index arithmetic**, not to add a bound.
+- **Behaviour:**
+  1. A zone configured with a shard count above `meta.ShardsMax` creates a bucket, as radosgw does.
+  2. Every shard computation on that layout stays in range and selects a shard object that exists —
+     index writes, reads, listing, and the in-index log. The task states what it checked.
+  3. If any arithmetic cannot be made safe without a bound, the decision above is reversed, and the
+     reversal is recorded with the arithmetic that forced it.
+- **Seams:** `defaultLayout`'s returned layout, consumed by every index path.
+- **Specs:** a creation at a count above `meta.ShardsMax`, and a shard selection on that layout at
+  the extremes, per release.
+- **s3-tests (PP-19):** none unless the task reverses the decision — the count is zone
+  configuration, which s3-tests does not set.
+- **Exclusions and registry:** the registry entry gains rgw-go's position on #72256, so a later
+  reader does not re-litigate it. Track the PR; a merge in a release rgw-go floors on makes
+  clamping parity and reopens this task.
+- **Depends on:** F28 merged. **PR:** one. **Brief:** about 20 lines.
+
+### Task F48: formatter and admin, a JSON value is never written as invalid UTF-8
+
+F27's round-3 re-review found it (its JSON residual). Deferred out of F27 deliberately: the right
+fix depends on the admin-only mechanism F27 introduced, and stacking another escaping change on a
+scoping bug was the wrong order. Numbered here because PP-12 forbids a ledger line being a
+finding's only record.
+
+- **Layer:** formatter and admin. **Cluster:** no.
+- **Files:** `internal/formatter/json.go` and its specs; `docs/differences.md`.
+- **Security boundary:** yes. The admin API's JSON is reachable by an untrusted key name — F27
+  measured that `validObjectName` admits a NUL and U+FFFF, so `/admin/bucket?index&check-objects`
+  carries attacker-chosen bytes into a response document. Every rule for a request-path boundary
+  applies, adversarial review included.
+- **Why:**
+  - F27 closed the XML side: an admin document's character data is written through a predicate
+    restated as XML 1.0's `Char` production over runes, so the class is closed rather than an
+    accumulating set of byte patterns. That shape change is the lesson the JSON side inherits.
+  - The JSON side still writes values through `rgwtext.CString`, which reproduces radosgw's
+    escaping byte for byte — and radosgw's output for these inputs is not valid UTF-8, so a strict
+    JSON parser rejects the document.
+  - The question is therefore the same one F27 answered for XML, and the answer must be the same
+    kind: a closed definition, not a patch per character class found.
+- **Decision:** the admin API's JSON values are written so the document parses, through the
+  admin-only seam F27 established — the formatter carries an unexported `admin` field that only the
+  admin constructors set, so S3 responses keep radosgw's bytes untouched. Reason: F27 settled that
+  this split is the right one and that it is structurally safe, because `internal/admin` imports
+  `internal/s3`, so `internal/s3` cannot import `internal/admin` and cannot reach the admin form.
+  Rejected: changing the escaping for every caller, which would break S3 byte parity.
+- **Behaviour:**
+  1. An admin JSON document whose values hold invalid UTF-8, a NUL, or a non-character parses.
+  2. An S3 JSON response, if any path writes one, is byte-identical to radosgw's as before.
+  3. The rule is stated as a closed definition over runes, so a character of a kind nobody enumerated
+     is handled by the definition rather than by a later round.
+- **Seams:** the formatter's admin field and the admin constructors, as F27 left them.
+- **Specs:** the invalid sequences through the admin route, asserting the document parses; an S3
+  route asserting byte identity; a fuzz target over the value writer if one does not already cover it.
+- **s3-tests (PP-19):** none — s3-tests does not exercise the admin API.
+- **Exclusions and registry:** `docs/differences.md` records that the admin API's JSON parses where
+  radosgw's does not, beside F27's entry for the XML; `docs/ceph-upstream-bugs.md` gains or extends
+  the entry for radosgw's unparsable admin output.
+- **Depends on:** F27 merged. **PR:** one. **Brief:** about 20 lines.
+
 ## Order
 
 | Wave | Tasks | Waits for |
@@ -2382,6 +2467,7 @@ change, and numbered here because PP-12 forbids a ledger line being a finding's 
 | cluster, one at a time | F11 | F1, F3, F4, F10; after F5 to F7 |
 | then | the deferred benchmark run (spec §9), then phase 2's S1 to S3 | every task of the waves above merged |
 | sweep, in parallel | F21, F22, F23, F24, F25, F26, F27, F28, F29, F30, F31, F32, F33, F34, F35, F36, F37, F38, F39, F40, F41, F42, F43, F44, F45, F46 | no wave above and no phase 2 task (F23 after F22; F25 after F22; the header route of F22, and F23, after FD-10's ruling; F31 after F30; F38 after F37; F39 after F27; F40 after F29; F41 after F30; F42 after WP-37; F43 and F44 after F30; F45 and F46 after WP-31) |
+| late sweep | F47, F48 | F28 merged; F27 merged |
 
 F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
 controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so
