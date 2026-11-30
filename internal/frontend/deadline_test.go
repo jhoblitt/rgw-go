@@ -63,6 +63,17 @@ func closedWithin(c *net.TCPConn, r *bufio.Reader, d time.Duration) {
 	Expect(err).To(MatchError(io.EOF))
 }
 
+// quietFor expects the server to leave c alone for d, sending nothing and
+// closing nothing, and gives c dial's own deadline back.
+func quietFor(c *net.TCPConn, d time.Duration) {
+	GinkgoHelper()
+	Expect(c.SetReadDeadline(time.Now().Add(d))).To(Succeed())
+	n, err := c.Read(make([]byte, 1))
+	Expect(n).To(BeZero())
+	Expect(err).To(MatchError(os.ErrDeadlineExceeded))
+	Expect(c.SetDeadline(time.Now().Add(10 * time.Second))).To(Succeed())
+}
+
 var _ = Describe("Deadlines on a connection", func() {
 	It("fails a body read the client stalls, and ends the request's context", func(ctx SpecContext) {
 		readErr, canceled := make(chan error, 1), make(chan struct{})
@@ -301,6 +312,35 @@ func (b *logBody) Close() error {
 	return nil
 }
 
+// hijackLog is a deadlineLog whose connection a handler may take over, as
+// net/http's own response writer lets one; deadlineLog itself cannot, as a
+// writer with no connection behind it cannot. A second hijack is refused
+// http.ErrHijacked, as conn.hijackLocked refuses one.
+type hijackLog struct {
+	*deadlineLog
+	conn  net.Conn
+	taken bool
+}
+
+func (l *hijackLog) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	l.log("hijack")
+	if l.taken {
+		return nil, nil, http.ErrHijacked
+	}
+	l.taken = true
+	return l.conn, bufio.NewReadWriter(bufio.NewReader(l.conn), bufio.NewWriter(l.conn)), nil
+}
+
+// hijackable gives l a connection to hand over, closed at both ends when the
+// spec ends.
+func hijackable(l *deadlineLog) *hijackLog {
+	GinkgoHelper()
+	conn, peer := net.Pipe()
+	DeferCleanup(conn.Close)
+	DeferCleanup(peer.Close)
+	return &hijackLog{deadlineLog: l, conn: conn}
+}
+
 var _ = Describe("Deadlines", func() {
 	const timeout = time.Hour
 
@@ -405,6 +445,56 @@ var _ = Describe("Deadlines", func() {
 			"write arm", "write", "write clear",
 			"write arm",
 		}))
+	})
+
+	It("arms nothing once the handler has hijacked the connection, which the hijacker owns", func() {
+		frontend.Deadlines(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			got, buf, err := http.NewResponseController(w).Hijack()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(got).NotTo(BeNil())
+			Expect(buf).NotTo(BeNil())
+		}), timeout).ServeHTTP(hijackable(l), req)
+		Expect(l.Events()).To(HaveExactElements("full duplex", "read clear", "write clear", "write arm", "hijack"),
+			"the arm before the hand-over bounds the flush of a header already written, and net/http clears every deadline for the hijacker; the body is unread, so the arming after the handler would have armed both")
+	})
+
+	It("arms nothing when the handler panics after it hijacked the connection", func() {
+		h := frontend.Deadlines(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _, err := http.NewResponseController(w).Hijack()
+			Expect(err).NotTo(HaveOccurred())
+			panic(http.ErrAbortHandler)
+		}), timeout)
+		w := hijackable(l)
+		Expect(func() { h.ServeHTTP(w, req) }).To(PanicWith(http.ErrAbortHandler))
+		Expect(l.Events()).To(HaveExactElements("full duplex", "read clear", "write clear", "write arm", "hijack"),
+			"the deferred arming runs on the panic path too, and the latch stops it there as well")
+	})
+
+	It("keeps the deadlines off when a second hijack of the same connection is refused", func() {
+		frontend.Deadlines(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			rc := http.NewResponseController(w)
+			_, _, err := rc.Hijack()
+			Expect(err).NotTo(HaveOccurred())
+			_, _, err = rc.Hijack()
+			Expect(err).To(MatchError(http.ErrHijacked))
+		}), timeout).ServeHTTP(hijackable(l), req)
+		Expect(l.Events()).To(HaveExactElements("full duplex", "read clear", "write clear", "write arm", "hijack", "hijack"),
+			"a connection whose second hijack is refused is hijacked all the same, so the refusal does not take the deadlines back")
+	})
+
+	It("times the operations of a handler whose hijack the writer refuses", func() {
+		frontend.Deadlines(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			conn, buf, err := http.NewResponseController(w).Hijack()
+			Expect(err).To(MatchError(http.ErrNotSupported))
+			Expect(conn).To(BeNil())
+			Expect(buf).To(BeNil())
+			fmt.Fprint(w, "ok")
+		}), timeout).ServeHTTP(l, req)
+		Expect(l.Events()).To(Equal([]string{
+			"full duplex", "read clear", "write clear",
+			"write arm", "write", "write clear",
+			"read arm", "write arm",
+		}), "a hijack the writer cannot serve leaves the request this wrapper's to time")
 	})
 
 	It("expires both deadlines when an operation times out and arms none after, as beast's timer shuts the socket down", func() {

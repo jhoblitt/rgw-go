@@ -1,8 +1,10 @@
 package frontend
 
 import (
+	"bufio"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"sync"
@@ -77,9 +79,10 @@ func (d deadlines) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// its connection loop's deferred function instead, before it closes the
 	// connection (conn.serve's defer, net/http/server.go:1955-1974 and :1969
 	// at go1.27.3): the arming is deferred so it covers that read too. A
-	// hijacked connection is armed as well, since net/http tests for the
-	// hijack only after h has returned (:2159-2162), so a hijacker inherits
-	// deadlines one timeout out; no handler rgw-go serves hijacks.
+	// connection h hijacked is left alone, since deadlineWriter.Hijack has
+	// latched its deadlines off: net/http tests for the hijack only after h
+	// has returned (:2160-2163), so this arming is what a hijacker would
+	// otherwise inherit.
 	defer func() { c.arm(c.unread.Load(), true) }()
 	d.h.ServeHTTP(&deadlineWriter{ResponseWriter: w, c: c}, r)
 }
@@ -99,6 +102,9 @@ type connDeadlines struct {
 
 	mu      sync.Mutex
 	expired bool
+	// hijacked is set once a handler has taken the connection over, which
+	// makes it the hijacker's to time.
+	hijacked bool
 }
 
 // aLongTimeAgo is a deadline already passed, which fails every read and
@@ -138,12 +144,22 @@ func (c *connDeadlines) disarm(read, write bool, err error) {
 	}
 }
 
-// set applies a deadline unless the connection has expired. net/http fails
-// it only for a closed connection, which ends the request as a timeout does,
-// and a writer without a connection answers http.ErrNotSupported and has no
-// deadline to set.
+// setHijacked leaves the connection's deadlines to a handler taking it over,
+// or takes them back when its hijack failed, and reports what it replaced.
+func (c *connDeadlines) setHijacked(hijacked bool) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	was := c.hijacked
+	c.hijacked = hijacked
+	return was
+}
+
+// set applies a deadline unless the connection has expired or a handler has
+// hijacked it. net/http fails it only for a closed connection, which ends the
+// request as a timeout does, and a writer without a connection answers
+// http.ErrNotSupported and has no deadline to set.
 func (c *connDeadlines) set(apply func(time.Time) error, t time.Time) {
-	if c.expired {
+	if c.expired || c.hijacked {
 		return
 	}
 	if err := apply(t); err != nil && !errors.Is(err, http.ErrNotSupported) {
@@ -240,6 +256,42 @@ func (w *deadlineWriter) FlushError() error {
 // Flush is FlushError for a caller holding an http.Flusher.
 func (w *deadlineWriter) Flush() {
 	_ = w.FlushError() //nolint:errcheck // http.Flusher has no error to return, and the next write fails the same way
+}
+
+// Hijack latches this request's deadlines off and hands the connection over,
+// as conn.hijackLocked clears them for the hijacker to own
+// (net/http/server.go:318-338 at go1.27.3). net/http tests for the hijack
+// only after the handler has returned (:2160-2163), so the arming after the
+// handler is what a hijacker would otherwise inherit, a read and a write
+// deadline one timeout out.
+//
+// The latch goes on before the hand-over, since hijackLocked clears the
+// deadlines and marks the connection hijacked before this call returns: an
+// operation of the handler's still in flight would otherwise set a deadline
+// on a connection that is already the hijacker's, and a body read the hijack
+// aborts fails with os.ErrDeadlineExceeded, whose disarm expires both
+// deadlines for good. A hijack that fails takes the latch back, so that
+// handler's request is still timed, unless the latch was already on: a
+// connection whose second hijack is refused is hijacked all the same. The arm
+// before it bounds the one write (*response).Hijack makes, the flush of a
+// header the handler had already written (:2305-2307), which hijackLocked
+// then clears along with every other deadline.
+//
+// http.ResponseController.Hijack reaches this method over the Unwrap chain,
+// and a writer with no connection to hand over, as a recorder has none, gets
+// the error that controller would have answered.
+func (w *deadlineWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h, ok := w.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, http.ErrNotSupported
+	}
+	w.c.arm(false, true)
+	was := w.c.setHijacked(true)
+	conn, buf, err := h.Hijack()
+	if err != nil && !was {
+		w.c.setHijacked(false)
+	}
+	return conn, buf, err
 }
 
 // Unwrap lets http.ResponseController reach the connection's other controls.

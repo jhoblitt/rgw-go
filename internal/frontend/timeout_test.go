@@ -279,6 +279,47 @@ var _ = Describe("the server's request timeout", func() {
 		Expect(readResponse(r)).To(And(HaveHTTPStatus(http.StatusOK), HaveHTTPBody("hello")))
 	})
 
+	// A handler that hijacks takes the connection over with the deadlines
+	// net/http cleared for it, since the wrapper's arming after the handler
+	// would otherwise leave it one timeout to live. The hijacker answers five
+	// timeouts after the handler returned, so such a deadline would have been
+	// four timeouts past when it wrote.
+	It("leaves a connection its handler hijacked to the hijacker, deadlines and all", func(ctx SpecContext) {
+		answer := make(chan struct{})
+		wrote, read := make(chan error, 1), make(chan string, 1)
+		addr := timed(ctx, opTimeout, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			defer GinkgoRecover()
+			conn, buf, err := http.NewResponseController(w).Hijack()
+			Expect(err).NotTo(HaveOccurred())
+			go func() {
+				defer GinkgoRecover()
+				<-answer
+				_, err := conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"))
+				wrote <- err
+				body := make([]byte, 5)
+				_, readErr := io.ReadFull(buf, body)
+				// Every assertion of this goroutine's runs before the send
+				// the spec's last Eventually waits on.
+				Expect(conn.Close()).To(Succeed())
+				if readErr != nil {
+					read <- readErr.Error()
+					return
+				}
+				read <- string(body)
+			}()
+		}))
+		c := dial(ctx, addr)
+		// The declared body never arrives, so the arming after the handler
+		// would arm the read deadline as well as the write one.
+		send(c, "PUT /b/o HTTP/1.1\r\nHost: s3\r\nContent-Length: 5\r\n\r\n")
+		quietFor(c, 5*opTimeout)
+		close(answer)
+		Eventually(wrote).WithTimeout(time.Second).WithPolling(poll).Should(Receive(BeNil()))
+		Expect(readResponse(bufio.NewReader(c))).To(And(HaveHTTPStatus(http.StatusOK), HaveHTTPBody("hi")))
+		send(c, "hello")
+		Eventually(read).WithTimeout(time.Second).WithPolling(poll).Should(Receive(Equal("hello")))
+	})
+
 	It("arms no deadline for request_timeout_ms=0, the read of a body it answered 417 included", func(ctx SpecContext) {
 		c := dial(ctx, timed(ctx, 0, refuseRequest(nil)))
 		send(c, "PUT /b/o HTTP/1.1\r\nHost: s3\r\nExpect: 200\r\nContent-Length: 5\r\n\r\n")
