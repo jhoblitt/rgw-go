@@ -1,8 +1,10 @@
 package frontend
 
 import (
+	"bufio"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"sync"
@@ -12,10 +14,10 @@ import (
 
 // withDeadlines wraps h so each read of the request body and each write or
 // flush of the response must finish within timeout, beast's per-operation
-// request_timeout_ms. Only New installs it, since the http.Server's read
-// timeout, which bounds the reads net/http makes without a handler, is the
-// same timeout and would otherwise cut a request a handler serves. As
-// with beast's timer
+// request_timeout_ms. Only New installs it, since the http.Server's read and
+// write timeouts, which bound the reads and writes net/http makes without a
+// handler, are the same timeout and would otherwise cut a request a handler
+// serves. As with beast's timer
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_asio_frontend_timer.h#L45-L56 at v19.2.6
 // and v20.2.4), a deadline is armed when an operation starts and cleared when
 // it returns, a timeout of zero arms nothing, and an operation that times out
@@ -47,16 +49,21 @@ func (d deadlines) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c := &connDeadlines{rc: rc, timeout: d.timeout}
-	// New gives the http.Server this same timeout as its read timeout, armed
-	// for the whole request once its header has been read, which bounds the
-	// reads net/http makes with no handler to run them. Inside the handler
-	// each read is timed below, one operation at a time, so that whole-request
-	// deadline is cleared here: it would otherwise cut an upload that takes
-	// more than one timeout in all. net/http clears it as well when it starts
-	// the background read that waits for the client to go away
-	// (connReader.startBackgroundRead, net/http/server.go:731-743 at
+	// New gives the http.Server this same timeout as its read and its write
+	// timeout, each armed for the whole request once its header has been read,
+	// which bounds the reads and the writes net/http makes with no handler to
+	// run them. Inside the handler each operation is timed below, one at a
+	// time, so both whole-request deadlines are cleared here: no operation of
+	// a request a handler serves is bounded from the header rather than from
+	// its own start, as beast bounds none. Every operation below arms its own
+	// instead, the writes net/http makes from inside the handler included — of
+	// those the one that matters is the 100 Continue it sends inside the
+	// handler's first read of the body — so this clear is the contract those
+	// arms keep and not the bound itself. net/http clears the read one as
+	// well when it starts the background read that waits for the client to go
+	// away (connReader.startBackgroundRead, net/http/server.go:731-743 at
 	// go1.27.3), which it does not start while a body is unread.
-	c.disarm(true, false, nil)
+	c.disarm(true, true, nil)
 	if r.Body != nil && r.Body != http.NoBody {
 		c.unread.Store(true)
 		r2 := new(http.Request)
@@ -72,9 +79,10 @@ func (d deadlines) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// its connection loop's deferred function instead, before it closes the
 	// connection (conn.serve's defer, net/http/server.go:1955-1974 and :1969
 	// at go1.27.3): the arming is deferred so it covers that read too. A
-	// hijacked connection is armed as well, since net/http tests for the
-	// hijack only after h has returned (:2159-2162), so a hijacker inherits
-	// deadlines one timeout out; no handler rgw-go serves hijacks.
+	// connection h hijacked is left alone, since deadlineWriter.Hijack has
+	// latched its deadlines off: net/http tests for the hijack only after h
+	// has returned (:2160-2163), so this arming is what a hijacker would
+	// otherwise inherit.
 	defer func() { c.arm(c.unread.Load(), true) }()
 	d.h.ServeHTTP(&deadlineWriter{ResponseWriter: w, c: c}, r)
 }
@@ -94,6 +102,9 @@ type connDeadlines struct {
 
 	mu      sync.Mutex
 	expired bool
+	// hijacked is set once a handler has taken the connection over, which
+	// makes it the hijacker's to time.
+	hijacked bool
 }
 
 // aLongTimeAgo is a deadline already passed, which fails every read and
@@ -133,12 +144,22 @@ func (c *connDeadlines) disarm(read, write bool, err error) {
 	}
 }
 
-// set applies a deadline unless the connection has expired. net/http fails
-// it only for a closed connection, which ends the request as a timeout does,
-// and a writer without a connection answers http.ErrNotSupported and has no
-// deadline to set.
+// setHijacked leaves the connection's deadlines to a handler taking it over,
+// or takes them back when its hijack failed, and reports what it replaced.
+func (c *connDeadlines) setHijacked(hijacked bool) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	was := c.hijacked
+	c.hijacked = hijacked
+	return was
+}
+
+// set applies a deadline unless the connection has expired or a handler has
+// hijacked it. net/http fails it only for a closed connection, which ends the
+// request as a timeout does, and a writer without a connection answers
+// http.ErrNotSupported and has no deadline to set.
 func (c *connDeadlines) set(apply func(time.Time) error, t time.Time) {
-	if c.expired {
+	if c.expired || c.hijacked {
 		return
 	}
 	if err := apply(t); err != nil && !errors.Is(err, http.ErrNotSupported) {
@@ -152,13 +173,34 @@ type deadlineBody struct {
 	c *connDeadlines
 }
 
+// Read times the read, and the write net/http makes inside it: the first read
+// of a body the client asked to send sends the 100 Continue, straight to the
+// connection and holding writeContinueMu while it does
+// (expectContinueReader.Read, net/http/server.go:995-1007 at go1.27.3). That
+// write is the one the wrapper does not make itself, and with no deadline on
+// the socket a peer that stops reading holds the handler, its goroutine and
+// its in-flight slot in it for as long as it likes; beast bounds its own
+// interim response, through write_data's timer
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_asio_client.cc#L120-L128 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_asio_client.cc#L120-L128 at v20.2.4).
+// The write deadline is armed for it and not cleared when the read returns:
+// clearing it is what would leave that write unbounded, and arming only ever
+// moves a deadline later, so no write of the handler's is cut short by it and
+// every write of the handler's arms its own anyway. Nor can a write of the
+// handler's clear it while that interim write is in flight: (*response).write
+// waits on the writeContinueMu the interim write holds, through
+// disableWriteContinue, before it reaches a clear of this wrapper's
+// (net/http/server.go:1688-1691 over :582-598). A Flush after an explicit
+// WriteHeader(101) is the one shape that could, since 101 leaves the header
+// written with the interim path still live, and no rgw-go handler writes a
+// 1xx.
 func (b *deadlineBody) Read(p []byte) (int, error) {
 	if !b.c.unread.Load() {
 		// net/http's background read, which starts at EOF, must not inherit
 		// a deadline.
 		return b.ReadCloser.Read(p)
 	}
-	b.c.arm(true, false)
+	b.c.arm(true, true)
 	n, err := b.ReadCloser.Read(p)
 	if errors.Is(err, io.EOF) {
 		b.c.unread.Store(false)
@@ -193,6 +235,16 @@ func (w *deadlineWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// WriteHeader times the interim response net/http writes for a 1xx status
+// other than 101, which goes straight to the connection and is flushed there
+// (net/http/server.go:1225-1235 at go1.27.3); for any other status the header
+// is buffered and the write or flush that sends it arms its own deadline. As
+// in deadlineBody.Read, the deadline is not cleared afterwards.
+func (w *deadlineWriter) WriteHeader(status int) {
+	w.c.arm(false, true)
+	w.ResponseWriter.WriteHeader(status)
+}
+
 // FlushError flushes the response; http.ResponseController.Flush calls it.
 func (w *deadlineWriter) FlushError() error {
 	w.c.arm(false, true)
@@ -204,6 +256,42 @@ func (w *deadlineWriter) FlushError() error {
 // Flush is FlushError for a caller holding an http.Flusher.
 func (w *deadlineWriter) Flush() {
 	_ = w.FlushError() //nolint:errcheck // http.Flusher has no error to return, and the next write fails the same way
+}
+
+// Hijack latches this request's deadlines off and hands the connection over,
+// as conn.hijackLocked clears them for the hijacker to own
+// (net/http/server.go:318-338 at go1.27.3). net/http tests for the hijack
+// only after the handler has returned (:2160-2163), so the arming after the
+// handler is what a hijacker would otherwise inherit, a read and a write
+// deadline one timeout out.
+//
+// The latch goes on before the hand-over, since hijackLocked clears the
+// deadlines and marks the connection hijacked before this call returns: an
+// operation of the handler's still in flight would otherwise set a deadline
+// on a connection that is already the hijacker's, and a body read the hijack
+// aborts fails with os.ErrDeadlineExceeded, whose disarm expires both
+// deadlines for good. A hijack that fails takes the latch back, so that
+// handler's request is still timed, unless the latch was already on: a
+// connection whose second hijack is refused is hijacked all the same. The arm
+// before it bounds the one write (*response).Hijack makes, the flush of a
+// header the handler had already written (:2305-2307), which hijackLocked
+// then clears along with every other deadline.
+//
+// http.ResponseController.Hijack reaches this method over the Unwrap chain,
+// and a writer with no connection to hand over, as a recorder has none, gets
+// the error that controller would have answered.
+func (w *deadlineWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h, ok := w.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, http.ErrNotSupported
+	}
+	w.c.arm(false, true)
+	was := w.c.setHijacked(true)
+	conn, buf, err := h.Hijack()
+	if err != nil && !was {
+		w.c.setHijacked(false)
+	}
+	return conn, buf, err
 }
 
 // Unwrap lets http.ResponseController reach the connection's other controls.

@@ -36,10 +36,10 @@ type Server struct {
 }
 
 // New builds the server for spec around h, which it wraps in spec's
-// per-operation deadlines itself: those and the http.Server's read timeout
-// are the one request_timeout_ms applied to the reads a handler makes and to
-// the reads net/http makes without one, so nothing may install one without
-// the other. It loads the certificate when
+// per-operation deadlines itself: those and the http.Server's read and write
+// timeouts are the one request_timeout_ms applied to the operations a handler
+// makes and to those net/http makes without one, so nothing may install one
+// without the other. It loads the certificate when
 // spec has TLS listeners and fails on an unusable one, as ssl_init does.
 // Without a TLS listener the ssl_* keys do nothing, as they do in radosgw,
 // which never refuses them there: rgw_frontend_defaults gives every beast
@@ -222,6 +222,39 @@ func (s *Server) Serve(ctx context.Context) error {
 	// A connection's goroutine runs its handlers, so its end is theirs; a
 	// hijacked connection's handler is the hijacker's to finish.
 	var conns sync.WaitGroup
+	srv := s.httpServer(base, &conns)
+	g, gctx := errgroup.WithContext(ctx)
+	for _, l := range s.listeners {
+		g.Go(func() error {
+			if err := srv.Serve(l); !errors.Is(err, http.ErrServerClosed) {
+				return fmt.Errorf("serving on %s: %w", l.Addr(), err)
+			}
+			return nil
+		})
+	}
+	g.Go(func() error {
+		<-gctx.Done()
+		drainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.drain)
+		defer cancel()
+		var err error
+		if shutdownErr := srv.Shutdown(drainCtx); shutdownErr != nil {
+			err = fmt.Errorf("draining: %w", shutdownErr)
+		}
+		err = errors.Join(err, srv.Close())
+		stop()
+		return err
+	})
+	err := g.Wait()
+	// Each connection was counted in an accept loop, and every accept loop
+	// has returned.
+	conns.Wait()
+	return err
+}
+
+// httpServer is the net/http server Serve runs on every listener, counting
+// each connection it accepts in conns and giving each request a context from
+// base.
+func (s *Server) httpServer(base context.Context, conns *sync.WaitGroup) *http.Server {
 	// beast speaks HTTP/1.x alone. The driver also depends on it: it recycles
 	// a buffer, a pooled read piece or a prefetched head, as soon as the
 	// response's Write returns, which holds for HTTP/1.x, where Write has
@@ -229,7 +262,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	// write can return before the frame that holds the slice is sent.
 	var protocols http.Protocols
 	protocols.SetHTTP1(true)
-	srv := &http.Server{
+	return &http.Server{
 		Handler:           s.handler,
 		ReadHeaderTimeout: s.spec.RequestTimeout,
 		// ReadTimeout times the reads net/http makes of a request no handler
@@ -244,7 +277,30 @@ func (s *Server) Serve(ctx context.Context) error {
 		// each read the handler makes instead, since an upload or a download
 		// may take many timeouts in all.
 		ReadTimeout: s.spec.RequestTimeout,
-		IdleTimeout: s.spec.RequestTimeout,
+		// WriteTimeout times the answers net/http writes with no handler to
+		// write them: the 417 (:2134), and the 431, the 501 and the 400 for a
+		// header it cannot read or a Host it refuses, each written straight to
+		// the connection (:2087-2124). One deadline covers each, armed once
+		// the request's header has been read or has failed to be
+		// (readRequest's defer, :1042-1046), where beast arms its timer around
+		// every async_write, the 400 after a failed header read included
+		// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_asio_frontend.cc#L133-L136
+		// and
+		// https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_asio_frontend.cc#L280-L282 at v19.2.7,
+		// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_asio_frontend.cc#L134-L137
+		// and
+		// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_asio_frontend.cc#L281-L283 at v20.2.4).
+		// A request a handler serves is timed write by write by withDeadlines
+		// instead, which arms a deadline of its own before each write, so a
+		// download, or a response whose first byte waits on the cluster, is
+		// not cut; it clears this whole-request deadline as the handler
+		// starts, as it clears the read one, and arms its own around the
+		// writes net/http makes from inside the handler, the 100 Continue
+		// among them. Setting this leaves the TLS handshake's timeout where it was,
+		// the minimum of the three positive ones (tlsHandshakeTimeout,
+		// net/http/server.go:969-984).
+		WriteTimeout: s.spec.RequestTimeout,
+		IdleTimeout:  s.spec.RequestTimeout,
 		// OPTIONS * goes to the handler, so it is routed, timed and answered
 		// as any other request. net/http would answer it itself, 200 with no
 		// request id, after reading up to 4 KiB of a declared body
@@ -275,32 +331,6 @@ func (s *Server) Serve(ctx context.Context) error {
 		},
 		ErrorLog: slog.NewLogLogger(serverErrors{}, slog.LevelWarn),
 	}
-	g, gctx := errgroup.WithContext(ctx)
-	for _, l := range s.listeners {
-		g.Go(func() error {
-			if err := srv.Serve(l); !errors.Is(err, http.ErrServerClosed) {
-				return fmt.Errorf("serving on %s: %w", l.Addr(), err)
-			}
-			return nil
-		})
-	}
-	g.Go(func() error {
-		<-gctx.Done()
-		drainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.drain)
-		defer cancel()
-		var err error
-		if shutdownErr := srv.Shutdown(drainCtx); shutdownErr != nil {
-			err = fmt.Errorf("draining: %w", shutdownErr)
-		}
-		err = errors.Join(err, srv.Close())
-		stop()
-		return err
-	})
-	err := g.Wait()
-	// Each connection was counted in an accept loop, and every accept loop
-	// has returned.
-	conns.Wait()
-	return err
 }
 
 // serverErrors files each line net/http logs, TLS handshake failures and

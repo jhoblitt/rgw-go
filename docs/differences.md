@@ -3641,20 +3641,40 @@ crypto/tls and net/url ones go1.27.1's.
   read the whole of it. net/http has no hook around the answers it makes
   itself, so nothing below it can time those reads one at a time; a read
   past that deadline ends the connection. The reads a handler makes keep a
-  deadline each, since the handler's wrapper clears that one as it starts.
-  Nothing bounds the writing of those answers: the http.Server has no
-  `WriteTimeout`, so the 417, the 400, the 431 and the 501 net/http writes
-  without a handler go out under no deadline, where beast times each
-  `async_write` it makes, the empty 400 after a failed header read
-  included
+  deadline each, armed by the handler's wrapper before every read, which
+  clears this one as it starts.
+  The writing of those answers is bounded by the same `request_timeout_ms`,
+  the http.Server's write timeout, armed once the request's header has been
+  read or has failed to be (`server.go:1042-1046`): the 417, the 400, the
+  431 and the 501 net/http writes without a handler each get one deadline,
+  where beast arms its timer around each `async_write` it makes, the empty
+  400 after a failed header read included
   ([`rgw_asio_frontend.cc:133-136`](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_asio_frontend.cc#L133-L136)
   and
   [`:280-282`](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_asio_frontend.cc#L280-L282) at
   v19.2.7,
   [`:134-137`](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_asio_frontend.cc#L134-L137) and
   [`:281-283`](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_asio_frontend.cc#L281-L283) at
-  v20.2.4). Unreproduced as a stall: each such answer is under about 200
-  bytes, so none has been seen held open; F43 carries the fix.
+  v20.2.4); each of those answers is one write, so the two bound the same
+  thing. A request a handler serves is timed write by write instead, by the
+  handler's wrapper, which arms a deadline of its own before each write, so
+  a download, or a response whose first byte waits on the cluster, is not
+  cut. The wrapper clears the whole-request write deadline as the handler
+  starts, as it clears the read one, and arms a deadline of its own around
+  the writes net/http makes from inside the handler that do not pass
+  through it: the 25-byte `100 Continue` it sends inside the handler's
+  first read of the body, which that read's own arm covers; a 1xx interim
+  response from `WriteHeader`, which no rgw-go handler writes; and the
+  flush of an already-written header that a hijack makes. beast bounds its
+  own interim response the same way, through the timed path
+  ([`rgw_asio_client.cc:120-128`](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_asio_client.cc#L120-L128)
+  at v19.2.7,
+  [`:120-128`](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_asio_client.cc#L120-L128) at
+  v20.2.4, whose `flush` is `write_data`), and writes it as
+  `HTTP/1.1 100 CONTINUE` from that literal, where net/http writes
+  `HTTP/1.1 100 Continue`: the interim response is the exception to "Go's
+  reason phrases" below, since it does not come from radosgw's `http_codes`
+  table.
 - **Header limit and malformed requests.** net/http enforces
   `max_header_size` with 4096 bytes of slack for its read buffer and
   answers a longer header with `431 Request Header Fields Too Large` and
@@ -3724,7 +3744,8 @@ crypto/tls and net/url ones go1.27.1's.
   the entry above says: `t0` is taken as the header read begins and the
   deadline armed once the header is in (`server.go:1037` and `:1103`), so a
   declared body that never arrives ends the connection within one timeout
-  of the request's first byte rather than holding it open.
+  of the request's first byte rather than holding it open. The write of the
+  417 itself falls under that same timeout, as the entry above says.
   radosgw ignores such a header and serves the request: beast reads
   `Expect` only to note a `100-continue` (`rgw_asio_frontend.cc:291` at
   both tags), and radosgw sends `100 Continue` only when
@@ -4371,7 +4392,18 @@ v20.2.4 tags, rgw-go does the following.
   wherever the two phrases differ: a SlowDown or ServiceUnavailable error
   is `503 Service Unavailable` from rgw-go and `503 Slow Down` from radosgw
   (`:85`). net/http cannot send another phrase without taking over the
-  connection, and clients act on the code.
+  connection, and clients act on the code. The interim response is this
+  entry's exception, and the one place radosgw's phrase is not that table's:
+  `send_100_continue` writes the literal `HTTP/1.1 100 CONTINUE`
+  ([`rgw_asio_client.cc:120-128`](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_asio_client.cc#L120-L128)
+  at v19.2.7,
+  [`:120-128`](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_asio_client.cc#L120-L128) at
+  v20.2.4) where the table holds `{ 100, "Continue" }`
+  ([`rgw_rest.cc:45`](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L45) at
+  v19.2.7,
+  [`:45`](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L45) at v20.2.4), and
+  net/http writes `HTTP/1.1 100 Continue` (the "Timeouts per operation"
+  entry above).
 - **A 204 or 304 carries no Content-Length, whatever
   rgw_print_prohibited_content_length says.** radosgw's frontend completes
   a response whose `end_header` named no length with the length of its

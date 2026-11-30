@@ -63,6 +63,17 @@ func closedWithin(c *net.TCPConn, r *bufio.Reader, d time.Duration) {
 	Expect(err).To(MatchError(io.EOF))
 }
 
+// quietFor expects the server to leave c alone for d, sending nothing and
+// closing nothing, and gives c dial's own deadline back.
+func quietFor(c *net.TCPConn, d time.Duration) {
+	GinkgoHelper()
+	Expect(c.SetReadDeadline(time.Now().Add(d))).To(Succeed())
+	n, err := c.Read(make([]byte, 1))
+	Expect(n).To(BeZero())
+	Expect(err).To(MatchError(os.ErrDeadlineExceeded))
+	Expect(c.SetDeadline(time.Now().Add(10 * time.Second))).To(Succeed())
+}
+
 var _ = Describe("Deadlines on a connection", func() {
 	It("fails a body read the client stalls, and ends the request's context", func(ctx SpecContext) {
 		readErr, canceled := make(chan error, 1), make(chan struct{})
@@ -301,6 +312,35 @@ func (b *logBody) Close() error {
 	return nil
 }
 
+// hijackLog is a deadlineLog whose connection a handler may take over, as
+// net/http's own response writer lets one; deadlineLog itself cannot, as a
+// writer with no connection behind it cannot. A second hijack is refused
+// http.ErrHijacked, as conn.hijackLocked refuses one.
+type hijackLog struct {
+	*deadlineLog
+	conn  net.Conn
+	taken bool
+}
+
+func (l *hijackLog) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	l.log("hijack")
+	if l.taken {
+		return nil, nil, http.ErrHijacked
+	}
+	l.taken = true
+	return l.conn, bufio.NewReadWriter(bufio.NewReader(l.conn), bufio.NewWriter(l.conn)), nil
+}
+
+// hijackable gives l a connection to hand over, closed at both ends when the
+// spec ends.
+func hijackable(l *deadlineLog) *hijackLog {
+	GinkgoHelper()
+	conn, peer := net.Pipe()
+	DeferCleanup(conn.Close)
+	DeferCleanup(peer.Close)
+	return &hijackLog{deadlineLog: l, conn: conn}
+}
+
 var _ = Describe("Deadlines", func() {
 	const timeout = time.Hour
 
@@ -315,14 +355,14 @@ var _ = Describe("Deadlines", func() {
 		req.Body = &logBody{log: l, left: 6}
 	})
 
-	It("clears the read deadline the server armed for the whole request before the handler runs", func() {
+	It("clears the read and the write deadline the server armed for the whole request before the handler runs", func() {
 		var entered []string
 		frontend.Deadlines(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			entered = l.Events()
 			fmt.Fprint(w, "ok")
 		}), timeout).ServeHTTP(l, req)
-		Expect(entered).To(HaveExactElements("full duplex", "read clear"),
-			"the handler's own reads are timed one at a time, so a request that takes more than one timeout is not cut")
+		Expect(entered).To(HaveExactElements("full duplex", "read clear", "write clear"),
+			"the handler's own reads and writes are timed one at a time, so a request that takes more than one timeout, or whose first byte does, is not cut")
 	})
 
 	It("arms each operation's deadline as it starts and clears it when it returns", func() {
@@ -339,9 +379,9 @@ var _ = Describe("Deadlines", func() {
 			Expect(http.NewResponseController(w).Flush()).To(Succeed())
 		}), timeout).ServeHTTP(l, req)
 		Expect(l.Events()).To(Equal([]string{
-			"full duplex", "read clear",
-			"read arm", "body read", "read clear",
-			"read arm", "body read", "read clear",
+			"full duplex", "read clear", "write clear",
+			"read arm", "write arm", "body read", "read clear",
+			"read arm", "write arm", "body read", "read clear",
 			"body read",
 			"write arm", "write", "write clear",
 			"write arm", "flush", "write clear",
@@ -349,12 +389,46 @@ var _ = Describe("Deadlines", func() {
 		}), "a read at EOF leaves the connection alone, and the write deadline stays armed for net/http's final flush")
 	})
 
+	// net/http writes the 100 Continue inside the first read of a body the
+	// client asked to send, straight to the connection, so that read arms the
+	// write deadline as well and leaves it armed: clearing it is what left
+	// that write with no bound, and a peer that stops reading held the
+	// handler, its goroutine and its in-flight slot in it with no bound at
+	// all.
+	It("arms the write deadline for the writes net/http makes inside a body read, and leaves it armed", func() {
+		frontend.Deadlines(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			Expect(r.Body.Read(make([]byte, 4))).To(Equal(4))
+		}), timeout).ServeHTTP(l, req)
+		Expect(l.Events()).To(Equal([]string{
+			"full duplex", "read clear", "write clear",
+			"read arm", "write arm", "body read", "read clear",
+			"read arm", "write arm",
+		}), "the read clears its own deadline when it returns and leaves the write one, which only ever moves later")
+	})
+
+	// net/http writes a 1xx status other than 101 straight to the connection
+	// from WriteHeader, so that call is armed too; for any other status the
+	// header is buffered and the write that sends it arms its own. No rgw-go
+	// handler writes a 1xx, so this is the contract rather than a path.
+	It("arms the write deadline for the header WriteHeader may write itself", func() {
+		frontend.Deadlines(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusContinue)
+			fmt.Fprint(w, "ok")
+		}), timeout).ServeHTTP(l, req)
+		Expect(l.Events()).To(Equal([]string{
+			"full duplex", "read clear", "write clear",
+			"write arm",
+			"write arm", "write", "write clear",
+			"read arm", "write arm",
+		}))
+	})
+
 	It("arms the read deadline after the handler while the body is unread, for net/http's read of the rest", func() {
 		frontend.Deadlines(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			fmt.Fprint(w, "ok")
 		}), timeout).ServeHTTP(l, req)
 		Expect(l.Events()).To(Equal([]string{
-			"full duplex", "read clear",
+			"full duplex", "read clear", "write clear",
 			"write arm", "write", "write clear",
 			"read arm", "write arm",
 		}))
@@ -366,11 +440,61 @@ var _ = Describe("Deadlines", func() {
 			fmt.Fprint(w, "ok")
 		}), timeout).ServeHTTP(l, req)
 		Expect(l.Events()).To(Equal([]string{
-			"full duplex", "read clear",
+			"full duplex", "read clear", "write clear",
 			"read arm", "body close", "read clear",
 			"write arm", "write", "write clear",
 			"write arm",
 		}))
+	})
+
+	It("arms nothing once the handler has hijacked the connection, which the hijacker owns", func() {
+		frontend.Deadlines(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			got, buf, err := http.NewResponseController(w).Hijack()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(got).NotTo(BeNil())
+			Expect(buf).NotTo(BeNil())
+		}), timeout).ServeHTTP(hijackable(l), req)
+		Expect(l.Events()).To(HaveExactElements("full duplex", "read clear", "write clear", "write arm", "hijack"),
+			"the arm before the hand-over bounds the flush of a header already written, and net/http clears every deadline for the hijacker; the body is unread, so the arming after the handler would have armed both")
+	})
+
+	It("arms nothing when the handler panics after it hijacked the connection", func() {
+		h := frontend.Deadlines(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _, err := http.NewResponseController(w).Hijack()
+			Expect(err).NotTo(HaveOccurred())
+			panic(http.ErrAbortHandler)
+		}), timeout)
+		w := hijackable(l)
+		Expect(func() { h.ServeHTTP(w, req) }).To(PanicWith(http.ErrAbortHandler))
+		Expect(l.Events()).To(HaveExactElements("full duplex", "read clear", "write clear", "write arm", "hijack"),
+			"the deferred arming runs on the panic path too, and the latch stops it there as well")
+	})
+
+	It("keeps the deadlines off when a second hijack of the same connection is refused", func() {
+		frontend.Deadlines(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			rc := http.NewResponseController(w)
+			_, _, err := rc.Hijack()
+			Expect(err).NotTo(HaveOccurred())
+			_, _, err = rc.Hijack()
+			Expect(err).To(MatchError(http.ErrHijacked))
+		}), timeout).ServeHTTP(hijackable(l), req)
+		Expect(l.Events()).To(HaveExactElements("full duplex", "read clear", "write clear", "write arm", "hijack", "hijack"),
+			"a connection whose second hijack is refused is hijacked all the same, so the refusal does not take the deadlines back")
+	})
+
+	It("times the operations of a handler whose hijack the writer refuses", func() {
+		frontend.Deadlines(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			conn, buf, err := http.NewResponseController(w).Hijack()
+			Expect(err).To(MatchError(http.ErrNotSupported))
+			Expect(conn).To(BeNil())
+			Expect(buf).To(BeNil())
+			fmt.Fprint(w, "ok")
+		}), timeout).ServeHTTP(l, req)
+		Expect(l.Events()).To(Equal([]string{
+			"full duplex", "read clear", "write clear",
+			"write arm", "write", "write clear",
+			"read arm", "write arm",
+		}), "a hijack the writer cannot serve leaves the request this wrapper's to time")
 	})
 
 	It("expires both deadlines when an operation times out and arms none after, as beast's timer shuts the socket down", func() {
@@ -381,8 +505,8 @@ var _ = Describe("Deadlines", func() {
 			fmt.Fprint(w, "late")
 		}), timeout).ServeHTTP(l, req)
 		Expect(l.Events()).To(Equal([]string{
-			"full duplex", "read clear",
-			"read arm", "body read", "read expire", "write expire",
+			"full duplex", "read clear", "write clear",
+			"read arm", "write arm", "body read", "read expire", "write expire",
 			"write",
 		}))
 	})
@@ -408,7 +532,7 @@ var _ = Describe("Deadlines", func() {
 		frontend.Deadlines(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			Expect(http.NewResponseController(w).EnableFullDuplex()).To(Succeed())
 		}), timeout).ServeHTTP(l, req)
-		Expect(l.Events()).To(HaveExactElements("full duplex", "read clear", "full duplex", "read arm", "write arm"),
+		Expect(l.Events()).To(HaveExactElements("full duplex", "read clear", "write clear", "full duplex", "read arm", "write arm"),
 			"Deadlines enables full duplex itself, then the handler's call reaches the writer through Unwrap")
 	})
 })
