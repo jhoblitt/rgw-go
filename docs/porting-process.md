@@ -1286,3 +1286,32 @@ Each fix below that is not this document lands on main before phase 2's tasks st
   tool writes.
 - **Candidate home:** the reviewer dispatch (what a review leaves behind); the controller's
   end-of-wave checklist.
+
+## PP-71: A wait loop matched its own command line, and the controller explained the symptom away
+
+Two implementers backgrounded a gate and waited for it with
+`while pgrep -f "<path>" >/dev/null; do sleep 30; done`. `pgrep -f` matches
+full command lines, and the pattern was part of the command line of the shell
+running the loop, so each loop matched itself and its condition could never go
+false. Six ran for 6h15m, 5h45m, 3h02m, 5h03m, 3h47m and 2h30m — about 27 hours
+of wall-clock — while no build process existed. Both agents had finished their
+work and reported none of it.
+
+The second half is the costly half. The controller was asked about the quiet
+twice and both times explained it as a build-lock queue, in detail, because the
+limiter is real and a `-race` suite is genuinely slow. **A true fact about the
+system explained the symptom well enough that the cause was never checked.**
+The owner found it from a UI pane and had to ask. This is PP-69's shape at the
+level of diagnosis rather than code: a correct mechanism offered as the reason
+for something it did not cause.
+
+- **Mechanism:** `.superpowers/tools/ctrl/gate.sh` runs a gate in the
+  foreground and reports its verdict, so nothing needs polling; the harness
+  notifies on exit if it is backgrounded.
+  `.superpowers/tools/ctrl/stuck.sh` prints the build-process count beside
+  every long-lived shell in an agent worktree — a long shell with zero builds
+  is stuck, not queued. `impl-brief-common.md` forbids hand-rolled wait loops,
+  requires self-exclusion and a bound if one is ever unavoidable, and names the
+  self-matching `pgrep`.
+- **Candidate home:** the implementer brief, and the controller's own check
+  before any claim that an agent is waiting on something.
