@@ -29,7 +29,13 @@ func ParseUserID(s string) UserID {
 	return UserID{Tenant: tenant, ID: rest}
 }
 
-// String is rgw_user::to_str, the inverse of ParseUserID.
+// String is rgw_user::to_str. It is NOT the inverse of ParseUserID: with an
+// empty tenant and an empty namespace it writes the id alone, so an id holding
+// the tenant delimiter comes back as a tenant and an id. radosgw's pair parts
+// the same way, and radosgw validates the delimiter in an account name but not
+// in a user id (docs/ceph-upstream-bugs.md, "radosgw's user id string form and
+// its parse are not inverses when an id holds the tenant delimiter").
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_user_types.h#L77
 func (u UserID) String() string {
 	switch {
 	case u.Tenant != "" && u.NS != "":

@@ -38008,3 +38008,63 @@ Every new entry adds its row to this table, in document order.
 - **Found:** the rados-formats fuzz run, 2026-11-21 to 2026-11-28, its O1,
   reading `RGWZoneParams::decode` while its differential pass was written;
   reproduced with ceph-dencoder in both release images.
+
+## radosgw's user id string form and its parse are not inverses when an id holds the tenant delimiter
+
+- **Kind:** defect; unfixed at v19.2.7 and v20.2.4. Derived from the source
+  at both tags; not reproduced on a running radosgw.
+- **Evidence:**
+  - `rgw_user::from_str` splits a uid string on `$`: the first `$` ends the
+    tenant, the first `$` of the remainder ends the namespace, and the id
+    takes the unsplit tail, so an id may itself hold the delimiter
+    ([rgw_user_types.h:107](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_user_types.h#L107)
+    at v19.2.7,
+    [rgw_user_types.h:107](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_user_types.h#L107)
+    at v20.2.4; the file is byte-identical at both tags).
+  - `rgw_user::to_str` with an empty tenant and an empty namespace writes the
+    id verbatim, with no escaping and no prefix
+    ([rgw_user_types.h:77-88](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_user_types.h#L77-L88)
+    at v19.2.7,
+    [rgw_user_types.h:77-88](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_user_types.h#L77-L88)
+    at v20.2.4). So the two are not inverses over that id set: a string the
+    one writes is not a string the other parses back to the same user.
+  - **A user id is not validated for the delimiter on any path.** The admin
+    REST create passes the raw `uid` argument straight through the parse
+    ([rgw_rest_user.cc:174](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rest_user.cc#L174)
+    at v19.2.7,
+    [rgw_rest_user.cc:175](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rest_user.cc#L175)
+    at v20.2.4); the user-ops layer validates the tenant alone
+    ([rgw_user.cc:1532](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_user.cc#L1532)
+    at v19.2.7,
+    [rgw_user.cc:1537](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L1537)
+    at v20.2.4), which an empty tenant passes vacuously; and
+    `radosgw-admin user create` checks only that the id is non-empty
+    ([rgw_admin.cc:3625-3630](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_admin.cc#L3625-L3630)
+    at v19.2.7,
+    [radosgw-admin.cc:3831-3836](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/radosgw-admin/radosgw-admin.cc#L3831-L3836)
+    at v20.2.4, the file having been relocated between tags).
+  - **The contrast, in radosgw's own source:** an account *name* is refused
+    when it holds a `$`, with the comment that it must not contain the
+    tenant delimiter
+    ([rgw_account.cc:82-87](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_account.cc#L82-L87)
+    at v19.2.7,
+    [rgw_account.cc:84](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_account.cc#L84)
+    at v20.2.4). The guard exists for one of the two namespaces and not the
+    other.
+- **Releases:** v19.2.7 and v20.2.4, identical in everything load-bearing
+  here. v20.2.4 adds a `full_user_id` field to the user-info dump
+  ([rgw_user.cc:137](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L137)),
+  which shows the composed string beside the split fields, but nothing
+  decodes it.
+- **rgw-go:** reproduces the pair faithfully — `meta.ParseUserID` and
+  `meta.UserID.String` part and compose exactly as radosgw's do
+  (`internal/meta/user_id.go:21-42`). rgw-go adds no validation of its own
+  and must not, since the string form is what radosgw reads. `String`'s doc
+  comment claimed to be the inverse of `ParseUserID`; that claim was false
+  over this id set and is corrected in the same change as this entry.
+- **Upstream:** pending: sent to rgw-bug-reproduction, which holds the row
+  as possibly security-relevant with no reproduction scheduled.
+- **Found:** the rados-formats fuzz run, 2026-11-21 to 2026-11-28, its F2;
+  the create and external-identity paths traced from the source at both
+  tags on 2026-11-30
+  (`.superpowers/sdd/sweep/rgw-user-dollar-sources.md`).
