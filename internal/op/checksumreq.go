@@ -90,6 +90,93 @@ func algorithmField(in ChecksumInput) (string, bool) {
 	return "", false
 }
 
+// TrailerNames are the names an x-amz-trailer list names, in the order the
+// list writes them: each part of the list split on "," alone, as radosgw
+// splits it with that one delimiter (extract_trailing_headers,
+// https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L1504-L1532 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L1459-L1487 at v20.2.4),
+// less the spaces and tabs around it, the optional white space HTTP allows
+// around a list's members and counts as no part of one. A part that holds
+// nothing else names nothing and is dropped, as ceph::split drops an empty
+// part, skipping each run of delimiters
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/common/split.h#L32-L38 at
+// v19.2.7 and v20.2.4), so neither reader is ever offered an empty name.
+// radosgw keeps that white space in the name and then finds no line bearing
+// it (docs/ceph-upstream-bugs.md, "radosgw splits x-amz-trailer on commas
+// alone, so a name listed after white space is never found").
+//
+// What the signature does not fix, this reading must fold away: a SigV4
+// signature covers the canonical form of the header, so two raw values with
+// one canonical form must give one set of names, or an on-path attacker
+// could swap them and change which checksum is compared. The canonical form
+// is collapseSpace(trimSpace(v)) (canonicalHeadersV4, internal/auth/sigv4.go;
+// internal/auth/encoding.go), and it folds in two ways, each with its own
+// half of the rule:
+//
+//   - trimSpace removes white space from the value's ends, which are also
+//     the first and last name's ends, so the trim here must cover every byte
+//     trimSpace removes that net/http admits in a header value. trimSpace's
+//     set is isSpace, " \t\n\v\f\r"; net/http admits SP, HTAB and the
+//     printable bytes, and strips SP and HTAB from a value's ends itself, so
+//     the deliverable intersection is exactly " \t". A frontend that
+//     admitted "\v", or an isSpace that gained a deliverable byte, would
+//     need that byte here too.
+//   - collapseSpace folds each inner run of white space to the run's first
+//     byte, so a run of spaces and tabs inside the value is foldable too.
+//     That is safe only while the run's first byte survives: a name holding
+//     interior white space, "x-amz-checksum- crc32", keeps its space in the
+//     canonical form and so stays a different signature's from
+//     "x-amz-checksum-crc32". A collapseSpace that dropped a run instead
+//     would give those two one canonical form and two checksum sets, crc32
+//     and none, with isSpace and the trim set untouched. Any change to
+//     collapseSpace must keep a run's first byte.
+//
+// Over the pairs today's fold identifies the names are equal: a run of
+// spaces and tabs around a member is trimmed whole, however the fold
+// shortens it. An adversarial review searched for a substitution that
+// breaks this and found none.
+//
+// One reader serves the authenticator, which matches each name against the
+// trailer section, and the op, which looks for a checksum's name among them,
+// so that no name the one keeps the other drops.
+//
+// values is every instance of the header the request carries, and the arity
+// rule is stated here alone: zero names nothing, one is the list, and more
+// than one is ErrInvalidArgument, so a caller that can carry only one value
+// (trailerValues) never sees that error. HTTP reads a repeated list header
+// as one list, radosgw's environment keeps the last instance alone (one env
+// variable per header field in arrival order,
+// https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_asio_client.cc#L36-L66 at v19.2.7
+// and v20.2.4), and reading the last here would leave a checksum trailer an
+// earlier instance lists uncompared.
+//
+// The reading is bounded by the frontend's header limit, 16 KiB by default
+// and 64 KiB at most (internal/frontend/spec.go), which net/http enforces
+// before the authenticator runs. The term that dominates is not the bytes
+// but the slice: a name costs a 16-byte string header, so a list of nothing
+// but commas asks for 16 bytes of header per attacker byte, and letting
+// append grow the slice copies those headers again as it doubles. The
+// capacity is therefore taken at once, one name per "," at most, and an
+// empty name is never stored; at the 64 KiB cap that bounds the reading at
+// about 1 MB and a millisecond. This runs before any signature is compared
+// on the preflight route (internal/auth/payload.go), so it is the cost of an
+// access key id alone.
+func TrailerNames(values []string) ([]string, error) {
+	if len(values) > 1 {
+		return nil, fmt.Errorf("%w: %d %s headers, which name one list", ErrInvalidArgument, len(values), trailerField)
+	}
+	if len(values) == 0 {
+		return nil, nil
+	}
+	names := make([]string, 0, strings.Count(values[0], ",")+1)
+	for part := range strings.SplitSeq(values[0], ",") {
+		if name := strings.Trim(part, " \t"); name != "" {
+			names = append(names, name)
+		}
+	}
+	return names, nil
+}
+
 // checksumValue is where a request supplies a checksum's value: a field
 // x-amz-checksum-<alg>, whose value it holds, or a trailer x-amz-trailer
 // names.
@@ -117,17 +204,26 @@ func valueFields(in ChecksumInput) ([]checksumValue, error) {
 	return vs, nil
 }
 
-// trailerValues are the checksum trailers x-amz-trailer names: each name,
-// split on "," as the aws-chunked reader splits it, that is
-// x-amz-checksum- in any case followed by an algorithm's name, once
+// trailerValues are the checksum trailers x-amz-trailer names: each name
+// TrailerNames reads from the list, as the aws-chunked reader reads it, that
+// is x-amz-checksum- in any case followed by an algorithm's name, once
 // however often it is listed. Any other name is no checksum's.
+//
+// The field carries one value per name, the last instance of a repeated
+// header as radosgw's environment holds it, so a request that repeats
+// x-amz-trailer is refused where every instance is in view, in the
+// authenticator (internal/auth/payload.go).
 func trailerValues(in ChecksumInput) ([]checksumValue, error) {
 	list, ok := in.field(trailerField)
 	if !ok {
 		return nil, nil
 	}
+	names, err := TrailerNames([]string{list})
+	if err != nil {
+		return nil, err
+	}
 	var vs []checksumValue
-	for name := range strings.SplitSeq(list, ",") {
+	for _, name := range names {
 		if len(name) < len(checksumValuePrefix) || !foldEqual(name[:len(checksumValuePrefix)], checksumValuePrefix) {
 			continue
 		}

@@ -219,6 +219,38 @@ var _ = Describe("checksums on writes", func() {
 				expectError(rec, 400, "BadDigest")
 				Expect(w.stat(ctx, "j").Exists).To(BeFalse())
 			})
+			// A list written with the white space HTTP allows around a
+			// member: the trailer is declared, so it is compared, where
+			// radosgw finds no value under the name it reads and stores the
+			// checksum it computed unverified (docs/ceph-upstream-bugs.md,
+			// "radosgw splits x-amz-trailer on commas alone, so a name
+			// listed after white space is never found").
+			DescribeTable("verifies a checksum trailer the list names with white space around the name",
+				func(ctx SpecContext, listed string, algorithm []string) {
+					rec := w.sendTrailers("/plain/k", "hello", keptTrailers{"x-amz-checksum-crc32c": helloCRC32C},
+						append([]string{"X-Amz-Trailer", listed}, algorithm...)...)
+					Expect(rec.Code).To(Equal(200), rec.Body.String())
+					Expect(checksumHeaders(rec.Header())).To(Equal(map[string]string{"x-amz-checksum-type": "FULL_OBJECT", "x-amz-checksum-crc32c": helloCRC32C}))
+					Expect(w.stat(ctx, "k").Checksum.Armor()).To(Equal(helloCRC32C))
+
+					rec = w.sendTrailers("/plain/j", "hello", keptTrailers{"x-amz-checksum-crc32c": helloCRC32},
+						append([]string{"X-Amz-Trailer", listed}, algorithm...)...)
+					expectError(rec, 400, "BadDigest")
+					Expect(checksumHeaders(rec.Header())).To(BeEmpty())
+					Expect(w.stat(ctx, "j").Exists).To(BeFalse())
+
+					rec = w.sendTrailers("/plain/i", "hello", keptTrailers{},
+						append([]string{"X-Amz-Trailer", listed}, algorithm...)...)
+					expectError(rec, 400, "BadDigest")
+					Expect(w.stat(ctx, "i").Exists).To(BeFalse(), "a declared trailer the payload never sent")
+				},
+				Entry("after a comma and a space, without an algorithm header", "x-amz-meta-note, x-amz-checksum-crc32c", nil),
+				Entry("after a comma and a space, with an algorithm header", "x-amz-meta-note, x-amz-checksum-crc32c",
+					[]string{"X-Amz-Checksum-Algorithm", "CRC32C"}),
+				Entry("after a comma and a tab, without an algorithm header", "x-amz-meta-note,\tx-amz-checksum-crc32c", nil),
+				Entry("before a space and the comma, with an algorithm header", "x-amz-checksum-crc32c ,x-amz-meta-note",
+					[]string{"X-Amz-Checksum-Algorithm", "CRC32C"}),
+			)
 			It("refuses an algorithm rgw-go does not compute with InvalidArgument, storing nothing", func(ctx SpecContext) {
 				expectError(w.send(w.alice, http.MethodPut, "/plain/k", "hello", "X-Amz-Checksum-Algorithm", "MD5"), 400, "InvalidArgument")
 				Expect(w.stat(ctx, "k").Exists).To(BeFalse())

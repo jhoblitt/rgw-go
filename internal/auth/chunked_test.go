@@ -100,7 +100,13 @@ func chunkedFor(src io.Reader, class payloadClass, decoded uint64, trailer strin
 		signingKey: signingKeyV4(testSecret, streamScope), class: class, decoded: decoded,
 	}
 	if trailer != "" {
-		p.trailerNames = strings.Split(trailer, ",")
+		// The names the authenticator would read. TrailerNames refuses only
+		// a repeated header, which one value is not.
+		names, err := op.TrailerNames([]string{trailer})
+		if err != nil {
+			panic(err)
+		}
+		p.trailerNames = names
 	}
 	return newChunkedReader(src, p)
 }

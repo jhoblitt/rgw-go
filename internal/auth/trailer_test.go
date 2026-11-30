@@ -174,7 +174,7 @@ var _ = Describe("chunkedReader, trailers", func() {
 		Entry("not from a longer name", "x-amz-checksum-crc32c", "x-amz-checksum-crc32c-extra:sOO8/Q==\r\n"),
 		Entry("not from a name it is the tail of", "checksum-crc32c", crc),
 		Entry("not from a line without a colon", "x-amz-checksum-crc32c", "x-amz-checksum-crc32c sOO8/Q==\r\n"),
-		Entry("not from a nameless line for an empty name in the list", "x-amz-checksum-crc32c,", ":sOO8/Q==\r\n"),
+		Entry("not from a nameless line, for which a trailing comma lists nothing", "x-amz-checksum-crc32c,", ":sOO8/Q==\r\n"),
 	)
 
 	It("does not validate the checksum value and ignores a trailer on the plain streaming form", func(ctx SpecContext) {
@@ -272,6 +272,31 @@ var _ = Describe("chunkedReader, trailer values", func() {
 		},
 		Entry("the signed-trailer payload", trailerSignedClass),
 		Entry("the unsigned-trailer payload", unsignedClass),
+	)
+
+	// The white space HTTP allows around a list's members is no part of a
+	// name, so the trailer is kept and a signed payload's trailer signature
+	// covers it, where radosgw keeps the white space in the name and finds
+	// no line bearing it (docs/ceph-upstream-bugs.md, "radosgw splits
+	// x-amz-trailer on commas alone, so a name listed after white space is
+	// never found"). The first six entries are lists a client can send; the
+	// last two put white space at the value's ends, which net/http strips
+	// from a header value, so they hold the reader to the rule rather than
+	// reproduce a request.
+	DescribeTable("offers a listed CRC32 trailer whose name the list writes with white space around it",
+		func(ctx SpecContext, class payloadClass, listed string) {
+			r := chunkedFor(bytes.NewReader(helloWith(ctx, class, crc32Line, crc32Canon)), class, 5, listed)
+			readHello(r)
+			Expect(ask(r, crc32Name)).To(Equal(helloCRC))
+		},
+		Entry("after a comma and a space, signed", trailerSignedClass, "x-amz-meta-note, "+crc32Name),
+		Entry("after a comma and a space, unsigned", unsignedClass, "x-amz-meta-note, "+crc32Name),
+		Entry("after a comma and a tab, signed", trailerSignedClass, "x-amz-meta-note,\t"+crc32Name),
+		Entry("after a comma and a tab, unsigned", unsignedClass, "x-amz-meta-note,\t"+crc32Name),
+		Entry("before a space and the comma, signed", trailerSignedClass, crc32Name+" ,x-amz-meta-note"),
+		Entry("before a space and the comma, unsigned", unsignedClass, crc32Name+" ,x-amz-meta-note"),
+		Entry("between spaces and tabs at the value's ends, signed, which no client sends", trailerSignedClass, " \t"+crc32Name+" \t, x-amz-meta-note"),
+		Entry("in a list whose other member is white space alone, unsigned, which no client sends", unsignedClass, " "+crc32Name+" , \t"),
 	)
 
 	DescribeTable("answers not found until the Read that returns io.EOF, and never from the data",
@@ -439,6 +464,6 @@ var _ = Describe("chunkedReader, trailer values", func() {
 		Entry("not across a Unicode case fold", "x-amz-chec\u212asum-crc32", "x-amz-chec\u212asum-crc32:"+helloCRC32+"\r\n",
 			crc32Name, trailerAnswer{}),
 		Entry("not across '-' and '_'", "x_amz_checksum_crc32", "x_amz_checksum_crc32:"+helloCRC32+"\r\n", crc32Name, trailerAnswer{}),
-		Entry("not for an empty name an empty part of x-amz-trailer gives", crc32Name+",", ":"+helloCRC32+"\r\n", "", trailerAnswer{}),
+		Entry("not for an empty name, which no part of x-amz-trailer yields", crc32Name+",", ":"+helloCRC32+"\r\n", "", trailerAnswer{}),
 	)
 })
