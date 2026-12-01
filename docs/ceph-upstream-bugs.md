@@ -37,18 +37,18 @@ fixes it, or when rgw-go's handling changes. go-ceph's defects live in
 | [radosgw faults on a zero rgw_gc_max_objs, rgw_lc_max_objs or rgw_usage_max_shards](#radosgw-faults-on-a-zero-rgw_gc_max_objs-rgw_lc_max_objs-or-rgw_usage_max_shards) | [#80991](https://tracker.ceph.com/issues/80991) | [ceph/ceph#72160](https://github.com/ceph/ceph/pull/72160) | ✓ |
 | [radosgw truncates a long aws-chunked trailer section instead of rejecting it](#radosgw-truncates-a-long-aws-chunked-trailer-section-instead-of-rejecting-it) | [#81122](https://tracker.ceph.com/issues/81122) | [ceph/ceph#72308](https://github.com/ceph/ceph/pull/72308) | ✓ |
 | [radosgw accepts a negative or overflowing aws-chunked chunk size](#radosgw-accepts-a-negative-or-overflowing-aws-chunked-chunk-size) | [#81123](https://tracker.ceph.com/issues/81123) | [ceph/ceph#72309](https://github.com/ceph/ceph/pull/72309) | ✓ |
-| [radosgw writes ACL owner and grantee names into its XML unescaped](#radosgw-writes-acl-owner-and-grantee-names-into-its-xml-unescaped) | none | none | ✓ |
+| [radosgw writes ACL owner and grantee names into its XML unescaped](#radosgw-writes-acl-owner-and-grantee-names-into-its-xml-unescaped) | [#83788](https://tracker.ceph.com/issues/83788) | [ceph/ceph#74595](https://github.com/ceph/ceph/pull/74595) | ✓ |
 | [radosgw ignores a payload-hash mismatch on bodies read by read_all_input](#radosgw-ignores-a-payload-hash-mismatch-on-bodies-read-by-read_all_input) | [#81230](https://tracker.ceph.com/issues/81230) | [ceph/ceph#72263](https://github.com/ceph/ceph/pull/72263) | ✓ |
 | [radosgw 19.2.6 and 20.2.4 reject a SigV4 request whose Content-Type is unsigned](#radosgw-1926-and-2024-reject-a-sigv4-request-whose-content-type-is-unsigned) | [#79674](https://tracker.ceph.com/issues/79674), [#79708](https://tracker.ceph.com/issues/79708), [#79723](https://tracker.ceph.com/issues/79723), [#79725](https://tracker.ceph.com/issues/79725), [#79724](https://tracker.ceph.com/issues/79724) | [ceph/ceph#71192](https://github.com/ceph/ceph/pull/71192), [ceph/ceph#71296](https://github.com/ceph/ceph/pull/71296), [ceph/ceph#71364](https://github.com/ceph/ceph/pull/71364), [ceph/ceph#71363](https://github.com/ceph/ceph/pull/71363) |  |
 | [radosgw 19.2.6 and 20.2.4 reject a SigV4 request whose x-amz-content-sha256 is unsigned](#radosgw-1926-and-2024-reject-a-sigv4-request-whose-x-amz-content-sha256-is-unsigned) | [#79803](https://tracker.ceph.com/issues/79803), [#79873](https://tracker.ceph.com/issues/79873), [#79871](https://tracker.ceph.com/issues/79871), [#79872](https://tracker.ceph.com/issues/79872) | [ceph/ceph#71292](https://github.com/ceph/ceph/pull/71292), [ceph/ceph#71360](https://github.com/ceph/ceph/pull/71360), [ceph/ceph#71364](https://github.com/ceph/ceph/pull/71364), [ceph/ceph#71363](https://github.com/ceph/ceph/pull/71363) |  |
-| [radosgw's SigV4 check misses the meta-prefixed headers init_meta_info renames to x-amz](#radosgws-sigv4-check-misses-the-meta-prefixed-headers-init_meta_info-renames-to-x-amz) | pending | pending | ✓ |
-| [radosgw's SigV2 signature survives moving a signed x-amz directive under another meta prefix](#radosgws-sigv2-signature-survives-moving-a-signed-x-amz-directive-under-another-meta-prefix) | pending | pending | ✓ |
+| [radosgw's SigV4 check misses the meta-prefixed headers init_meta_info renames to x-amz](#radosgws-sigv4-check-misses-the-meta-prefixed-headers-init_meta_info-renames-to-x-amz) | [#42803](https://tracker.ceph.com/issues/42803) | [ceph/ceph#74618](https://github.com/ceph/ceph/pull/74618) | ✓ |
+| [radosgw's SigV2 signature survives moving a signed x-amz directive under another meta prefix](#radosgws-sigv2-signature-survives-moving-a-signed-x-amz-directive-under-another-meta-prefix) | [#42803](https://tracker.ceph.com/issues/42803) | [ceph/ceph#74618](https://github.com/ceph/ceph/pull/74618) | ✓ |
 | [radosgw's presigned SigV2 signature survives moving signed meta or a session token between the headers and the query](#radosgws-presigned-sigv2-signature-survives-moving-signed-meta-or-a-session-token-between-the-headers-and-the-query) | pending | pending | ✓ |
-| [radosgw's presigned SigV2 string to sign takes a line break in a query meta name or value for a line of its own](#radosgws-presigned-sigv2-string-to-sign-takes-a-line-break-in-a-query-meta-name-or-value-for-a-line-of-its-own) | pending | pending | ✓ |
-| [radosgw's presigned SigV2 date line takes a line break in Expires for a line of its own](#radosgws-presigned-sigv2-date-line-takes-a-line-break-in-expires-for-a-line-of-its-own) | pending | pending | ✓ |
-| [radosgw's presigned SigV2 string to sign takes a colon in a query meta name for the end of the name](#radosgws-presigned-sigv2-string-to-sign-takes-a-colon-in-a-query-meta-name-for-the-end-of-the-name) | pending | pending | ✓ |
-| [radosgw's SigV2 canonical resource takes an ampersand in a sub-resource value for the next sub-resource](#radosgws-sigv2-canonical-resource-takes-an-ampersand-in-a-sub-resource-value-for-the-next-sub-resource) | pending | pending | ✓ |
-| [radosgw takes query meta and encryption settings a SigV2 request does not sign](#radosgw-takes-query-meta-and-encryption-settings-a-sigv2-request-does-not-sign) | pending | pending | ✓ |
+| [radosgw's presigned SigV2 string to sign takes a line break in a query meta name or value for a line of its own](#radosgws-presigned-sigv2-string-to-sign-takes-a-line-break-in-a-query-meta-name-or-value-for-a-line-of-its-own) | [#83813](https://tracker.ceph.com/issues/83813) | [ceph/ceph#74619](https://github.com/ceph/ceph/pull/74619) | ✓ |
+| [radosgw's presigned SigV2 date line takes a line break in Expires for a line of its own](#radosgws-presigned-sigv2-date-line-takes-a-line-break-in-expires-for-a-line-of-its-own) | [#83813](https://tracker.ceph.com/issues/83813) | [ceph/ceph#74619](https://github.com/ceph/ceph/pull/74619) | ✓ |
+| [radosgw's presigned SigV2 string to sign takes a colon in a query meta name for the end of the name](#radosgws-presigned-sigv2-string-to-sign-takes-a-colon-in-a-query-meta-name-for-the-end-of-the-name) | [#83813](https://tracker.ceph.com/issues/83813) | [ceph/ceph#74619](https://github.com/ceph/ceph/pull/74619) | ✓ |
+| [radosgw's SigV2 canonical resource takes an ampersand in a sub-resource value for the next sub-resource](#radosgws-sigv2-canonical-resource-takes-an-ampersand-in-a-sub-resource-value-for-the-next-sub-resource) | [#83813](https://tracker.ceph.com/issues/83813) | [ceph/ceph#74619](https://github.com/ceph/ceph/pull/74619) | ✓ |
+| [radosgw takes query meta and encryption settings a SigV2 request does not sign](#radosgw-takes-query-meta-and-encryption-settings-a-sigv2-request-does-not-sign) | [#83814](https://tracker.ceph.com/issues/83814) | [ceph/ceph#74620](https://github.com/ceph/ceph/pull/74620) | ✓ |
 | [radosgw's SigV4 signing key is undefined for a secret byte above 0x7f](#radosgws-sigv4-signing-key-is-undefined-for-a-secret-byte-above-0x7f) | none | none | ✓ |
 | [radosgw checks a copy source with inputs from the destination bucket](#radosgw-checks-a-copy-source-with-inputs-from-the-destination-bucket) | [#81248](https://tracker.ceph.com/issues/81248) | [ceph/ceph#72270](https://github.com/ceph/ceph/pull/72270) | ✓ |
 | [radosgw terminates on a copy source or system request whose bucket policy does not parse](#radosgw-terminates-on-a-copy-source-or-system-request-whose-bucket-policy-does-not-parse) | [#81253](https://tracker.ceph.com/issues/81253) | [ceph/ceph#72271](https://github.com/ceph/ceph/pull/72271) | ✓ |
@@ -97,8 +97,8 @@ fixes it, or when rgw-go's handling changes. go-ceph's defects live in
 | [compressor_zlib_winsize 8 writes zlib blocks radosgw cannot read back](#compressor_zlib_winsize-8-writes-zlib-blocks-radosgw-cannot-read-back) | none | none | ✓ |
 | [radosgw's zstd decompress reports success on a frame that fails or decodes short](#radosgws-zstd-decompress-reports-success-on-a-frame-that-fails-or-decodes-short) | [#77334](https://tracker.ceph.com/issues/77334) | [ceph/ceph#69733](https://github.com/ceph/ceph/pull/69733) |  |
 | [radosgw's zlib decompress reports success on a truncated stream](#radosgws-zlib-decompress-reports-success-on-a-truncated-stream) | none | none | ✓ |
-| [radosgw lets a user take an account's email and deletes it with the account](#radosgw-lets-a-user-take-an-accounts-email-and-deletes-it-with-the-account) | none | none | ✓ |
-| [radosgw's LZ4 decompress trusts its block's pair table](#radosgws-lz4-decompress-trusts-its-blocks-pair-table) | none | none | ✓ |
+| [radosgw lets a user take an account's email and deletes it with the account](#radosgw-lets-a-user-take-an-accounts-email-and-deletes-it-with-the-account) | [#83791](https://tracker.ceph.com/issues/83791) | [ceph/ceph#74598](https://github.com/ceph/ceph/pull/74598) | ✓ |
+| [radosgw's LZ4 decompress trusts its block's pair table](#radosgws-lz4-decompress-trusts-its-blocks-pair-table) | [#83757](https://tracker.ceph.com/issues/83757) | [ceph/ceph#74517](https://github.com/ceph/ceph/pull/74517) | ✓ |
 | [radosgw hangs or faults walking a manifest whose rule has a stripe size of 0](#radosgw-hangs-or-faults-walking-a-manifest-whose-rule-has-a-stripe-size-of-0) | none | none | ✓ |
 | [radosgw divides by zero writing with an rgw_obj_stripe_size of 0](#radosgw-divides-by-zero-writing-with-an-rgw_obj_stripe_size-of-0) | none | none | ✓ |
 | [cls_rgw's omap gc log loses an entry due in the same nanosecond as another](#cls_rgws-omap-gc-log-loses-an-entry-due-in-the-same-nanosecond-as-another) | none | none | ✓ |
@@ -114,7 +114,7 @@ fixes it, or when rgw-go's handling changes. go-ceph's defects live in
 | [radosgw's parse_time drops a numeric zone offset](#radosgws-parse_time-drops-a-numeric-zone-offset) | none | [ceph/ceph#20453](https://github.com/ceph/ceph/pull/20453), [ceph/ceph#34083](https://github.com/ceph/ceph/pull/34083) |  |
 | [radosgw's parse_time wraps a date outside 1970 to 2106](#radosgws-parse_time-wraps-a-date-outside-1970-to-2106) | none | none | ✓ |
 | [radosgw sends no response, or two status lines, when it refuses a response-* parameter](#radosgw-sends-no-response-or-two-status-lines-when-it-refuses-a-response--parameter) | none | none | ✓ |
-| [radosgw terminates on a stored lz4 block too short for its pair table](#radosgw-terminates-on-a-stored-lz4-block-too-short-for-its-pair-table) | pending | pending | ✓ |
+| [radosgw terminates on a stored lz4 block too short for its pair table](#radosgw-terminates-on-a-stored-lz4-block-too-short-for-its-pair-table) | [#83757](https://tracker.ceph.com/issues/83757) | [ceph/ceph#74517](https://github.com/ceph/ceph/pull/74517) | ✓ |
 | [Tentacle's radosgw answers EIO for an index shard its header read means to skip](#tentacles-radosgw-answers-eio-for-an-index-shard-its-header-read-means-to-skip) | none | none | ✓ |
 | [cls_user reset_user_stats2 drops the stats of every page but the last](#cls_user-reset_user_stats2-drops-the-stats-of-every-page-but-the-last) | none | none | ✓ |
 | [Squid's negated condition operators hold when any pair differs, and its Null ignores its values](#squids-negated-condition-operators-hold-when-any-pair-differs-and-its-null-ignores-its-values) | [#73146](https://tracker.ceph.com/issues/73146), [#74736](https://tracker.ceph.com/issues/74736) | [ceph/ceph#65606](https://github.com/ceph/ceph/pull/65606), [ceph/ceph#67188](https://github.com/ceph/ceph/pull/67188), [ceph/ceph#67214](https://github.com/ceph/ceph/pull/67214), [ceph/ceph#68444](https://github.com/ceph/ceph/pull/68444), [ceph/ceph#67213](https://github.com/ceph/ceph/pull/67213), [ceph/ceph#68445](https://github.com/ceph/ceph/pull/68445) |  |
@@ -126,14 +126,14 @@ fixes it, or when rgw-go's handling changes. go-ceph's defects live in
 | [radosgw counts and pages a multipart object's parts as if their numbers had no gaps](#radosgw-counts-and-pages-a-multipart-objects-parts-as-if-their-numbers-had-no-gaps) | none | none | ✓ |
 | [Squid's account admin API checks a cap type that does not exist for get and delete](#squids-account-admin-api-checks-a-cap-type-that-does-not-exist-for-get-and-delete) | [#72527](https://tracker.ceph.com/issues/72527), [#69544](https://tracker.ceph.com/issues/69544) | [ceph/ceph#65480](https://github.com/ceph/ceph/pull/65480), [ceph/ceph#66905](https://github.com/ceph/ceph/pull/66905), [ceph/ceph#66919](https://github.com/ceph/ceph/pull/66919), [ceph/ceph#71186](https://github.com/ceph/ceph/pull/71186) |  |
 | [radosgw's eval_principal skips NotPrincipal for a role that Principal names, but not for a user](#radosgws-eval_principal-skips-notprincipal-for-a-role-that-principal-names-but-not-for-a-user) | none | none | ✓ |
-| [radosgw's is_public judges a wildcard-principal statement against a fixed three-key environment](#radosgws-is_public-judges-a-wildcard-principal-statement-against-a-fixed-three-key-environment) | none | none | ✓ |
+| [radosgw's is_public judges a wildcard-principal statement against a fixed three-key environment](#radosgws-is_public-judges-a-wildcard-principal-statement-against-a-fixed-three-key-environment) | [#83764](https://tracker.ceph.com/issues/83764) | [ceph/ceph#74525](https://github.com/ceph/ceph/pull/74525) | ✓ |
 | [radosgw's SigV2 date check wraps the request time to 32 bits](#radosgws-sigv2-date-check-wraps-the-request-time-to-32-bits) | none | none | ✓ |
 | [radosgw signs only the last value of a repeated x-amz- header](#radosgw-signs-only-the-last-value-of-a-repeated-x-amz--header) | [#75304](https://tracker.ceph.com/issues/75304) | [ceph/ceph#70459](https://github.com/ceph/ceph/pull/70459) |  |
 | [radosgw's SigV2 resource lists encryption and object-lock but never signs them](#radosgws-sigv2-resource-lists-encryption-and-object-lock-but-never-signs-them) | none | none | ✓ |
 | [radosgw cuts an aws-chunked trailer section by its trailers' length, not their position](#radosgw-cuts-an-aws-chunked-trailer-section-by-its-trailers-length-not-their-position) | pending | pending | ✓ |
 | [radosgw reads an aws-chunked trailer line's value only up to a second colon, and drops an empty one](#radosgw-reads-an-aws-chunked-trailer-lines-value-only-up-to-a-second-colon-and-drops-an-empty-one) | pending | pending | ✓ |
 | [radosgw's from_base64 reads before an all-'=' input](#radosgws-from_base64-reads-before-an-all--input) | none | none | ✓ |
-| [radosgw reads a runtime condition's key from its last value, and terminates when that value is short](#radosgw-reads-a-runtime-conditions-key-from-its-last-value-and-terminates-when-that-value-is-short) | none | none | ✓ |
+| [radosgw reads a runtime condition's key from its last value, and terminates when that value is short](#radosgw-reads-a-runtime-conditions-key-from-its-last-value-and-terminates-when-that-value-is-short) | [#83760](https://tracker.ceph.com/issues/83760) | [ceph/ceph#74520](https://github.com/ceph/ceph/pull/74520) | ✓ |
 | [radosgw spins on a ranged GET of a compressed block larger than rgw_max_chunk_size](#radosgw-spins-on-a-ranged-get-of-a-compressed-block-larger-than-rgw_max_chunk_size) | none | none | ✓ |
 | [radosgw renders GetObjectAttributes's NextPartNumberMarker from an unset variable when max-parts is below 1](#radosgw-renders-getobjectattributess-nextpartnumbermarker-from-an-unset-variable-when-max-parts-is-below-1) | pending | pending | ✓ |
 | [radosgw's ObjectParts gives a part without a checksum the checksum of the part before it](#radosgws-objectparts-gives-a-part-without-a-checksum-the-checksum-of-the-part-before-it) | pending | pending | ✓ |
@@ -143,14 +143,14 @@ fixes it, or when rgw-go's handling changes. go-ceph's defects live in
 | [radosgw finds the aws-chunked trailer signature and trailers by substring search anywhere in its window](#radosgw-finds-the-aws-chunked-trailer-signature-and-trailers-by-substring-search-anywhere-in-its-window) | none | none | ✓ |
 | [Squid's cls_rgw reshard guard and Squid's radosgw reshard wait disagree, so guard_reshard spins without waiting](#squids-cls_rgw-reshard-guard-and-squids-radosgw-reshard-wait-disagree-so-guard_reshard-spins-without-waiting) | pending | pending | ✓ |
 | [radosgw's garbage collector runs one more concurrent IO than rgw_gc_max_concurrent_io](#radosgws-garbage-collector-runs-one-more-concurrent-io-than-rgw_gc_max_concurrent_io) | pending | pending | ✓ |
-| [radosgw re-reads a resharding bucket by name, so a write can land in a bucket recreated under that name](#radosgw-re-reads-a-resharding-bucket-by-name-so-a-write-can-land-in-a-bucket-recreated-under-that-name) | pending | pending | ✓ |
+| [radosgw re-reads a resharding bucket by name, so a write can land in a bucket recreated under that name](#radosgw-re-reads-a-resharding-bucket-by-name-so-a-write-can-land-in-a-bucket-recreated-under-that-name) | [#83809](https://tracker.ceph.com/issues/83809) | [ceph/ceph#74616](https://github.com/ceph/ceph/pull/74616) | ✓ |
 | [radosgw turns a negative rgw_gc_max_concurrent_io or rgw_gc_max_trim_chunk into a huge unsigned limit](#radosgw-turns-a-negative-rgw_gc_max_concurrent_io-or-rgw_gc_max_trim_chunk-into-a-huge-unsigned-limit) | pending | pending | ✓ |
 | [Squid's is_public counts every Allow statement whose NotPrincipal is not the wildcard](#squids-is_public-counts-every-allow-statement-whose-notprincipal-is-not-the-wildcard) | [#67047](https://tracker.ceph.com/issues/67047), [#67048](https://tracker.ceph.com/issues/67048), [#67176](https://tracker.ceph.com/issues/67176), [#67177](https://tracker.ceph.com/issues/67177) | [ceph/ceph#58686](https://github.com/ceph/ceph/pull/58686) |  |
-| [Tentacle's is_public misses a fixed principal that admits the anonymous requester](#tentacles-is_public-misses-a-fixed-principal-that-admits-the-anonymous-requester) | pending | pending | ✓ |
-| [radosgw ignores NotResource in a statement that also names Resource](#radosgw-ignores-notresource-in-a-statement-that-also-names-resource) | none | none | ✓ |
+| [Tentacle's is_public misses a fixed principal that admits the anonymous requester](#tentacles-is_public-misses-a-fixed-principal-that-admits-the-anonymous-requester) | [#83792](https://tracker.ceph.com/issues/83792) | [ceph/ceph#74599](https://github.com/ceph/ceph/pull/74599) | ✓ |
+| [radosgw ignores NotResource in a statement that also names Resource](#radosgw-ignores-notresource-in-a-statement-that-also-names-resource) | [#83758](https://tracker.ceph.com/issues/83758) | [ceph/ceph#74518](https://github.com/ceph/ceph/pull/74518) | ✓ |
 | [radosgw's princ_type after Policy::eval reflects the last statement evaluated, not the one that matched](#radosgws-princ_type-after-policyeval-reflects-the-last-statement-evaluated-not-the-one-that-matched) | none | none | ✓ |
 | [radosgw accepts a policy statement with no Effect and evaluates it as Deny](#radosgw-accepts-a-policy-statement-with-no-effect-and-evaluates-it-as-deny) | none | none | ✓ |
-| [Tentacle's radosgw aborts on a policy whose Statement is a string](#tentacles-radosgw-aborts-on-a-policy-whose-statement-is-a-string) | none | none | ✓ |
+| [Tentacle's radosgw aborts on a policy whose Statement is a string](#tentacles-radosgw-aborts-on-a-policy-whose-statement-is-a-string) | [#83759](https://tracker.ceph.com/issues/83759) | [ceph/ceph#74519](https://github.com/ceph/ceph/pull/74519) | ✓ |
 | [radosgw aborts on a stored IAM policy attr with bytes past its encoding](#radosgw-aborts-on-a-stored-iam-policy-attr-with-bytes-past-its-encoding) | pending | pending | ✓ |
 | [radosgw's ARN ordering is not a strict weak ordering](#radosgws-arn-ordering-is-not-a-strict-weak-ordering) | pending | pending | ✓ |
 | [radosgw's policy parser forgets a statement's keys when an object in an array closes](#radosgws-policy-parser-forgets-a-statements-keys-when-an-object-in-an-array-closes) | pending | pending | ✓ |
@@ -161,7 +161,7 @@ fixes it, or when rgw-go's handling changes. go-ceph's defects live in
 | [Tentacle's delete_objs_inline puts every ref through the first object's pool, without its locator](#tentacles-delete_objs_inline-puts-every-ref-through-the-first-objects-pool-without-its-locator) | none | none | ✓ |
 | [radosgw files a 404 on an existing bucket under the usage bucket "-", and never logs a missing bucket](#radosgw-files-a-404-on-an-existing-bucket-under-the-usage-bucket---and-never-logs-a-missing-bucket) | none | none | ✓ |
 | [radosgw files the first second of each hour's usage under the hour before](#radosgw-files-the-first-second-of-each-hours-usage-under-the-hour-before) | none | none | ✓ |
-| [cls_rgw's usage reads and trims take in other users' records](#cls_rgws-usage-reads-and-trims-take-in-other-users-records) | none; [#72593](https://tracker.ceph.com/issues/72593) (the `0` half) | none; [ceph/ceph#65329](https://github.com/ceph/ceph/pull/65329) (the `0` half) | ✓ |
+| [cls_rgw's usage reads and trims take in other users' records](#cls_rgws-usage-reads-and-trims-take-in-other-users-records) | [#48208](https://tracker.ceph.com/issues/48208); [#72593](https://tracker.ceph.com/issues/72593) (the `0` half) | [ceph/ceph#74539](https://github.com/ceph/ceph/pull/74539); [ceph/ceph#65329](https://github.com/ceph/ceph/pull/65329) (the `0` half) | ✓ |
 | [radosgw cuts X-Forwarded-For only for an rgw_remote_addr_param written in capitals](#radosgw-cuts-x-forwarded-for-only-for-an-rgw_remote_addr_param-written-in-capitals) | none | none | ✓ |
 | [radosgw ignores a public-access block that does not decode](#radosgw-ignores-a-public-access-block-that-does-not-decode) | none | none | ✓ |
 | [Squid's DeleteObjectTagging stamps the object with the epoch plus one nanosecond](#squids-deleteobjecttagging-stamps-the-object-with-the-epoch-plus-one-nanosecond) | pending | pending | ✓ |
@@ -173,20 +173,20 @@ fixes it, or when rgw-go's handling changes. go-ceph's defects live in
 | [radosgw keeps every modified bucket for good when its quota threads are off](#radosgw-keeps-every-modified-bucket-for-good-when-its-quota-threads-are-off) | none | none |  |
 | [radosgw's DeleteObject removes the head without checking its write tag](#radosgws-deleteobject-removes-the-head-without-checking-its-write-tag) | [#80898](https://tracker.ceph.com/issues/80898), [#80906](https://tracker.ceph.com/issues/80906) | [ceph/ceph#72100](https://github.com/ceph/ceph/pull/72100), [ceph/ceph#72096](https://github.com/ceph/ceph/pull/72096), [ceph/ceph#72101](https://github.com/ceph/ceph/pull/72101) |  |
 | [radosgw evaluates a tag-conditioned policy without the tags it fails to read](#radosgw-evaluates-a-tag-conditioned-policy-without-the-tags-it-fails-to-read) | pending | pending | ✓ |
-| [A failed UploadPart shrinks radosgw's quota cache](#a-failed-uploadpart-shrinks-radosgws-quota-cache) | none | none | ✓ |
+| [A failed UploadPart shrinks radosgw's quota cache](#a-failed-uploadpart-shrinks-radosgws-quota-cache) | [#83789](https://tracker.ceph.com/issues/83789) | [ceph/ceph#74596](https://github.com/ceph/ceph/pull/74596) | ✓ |
 | [Tentacle fails an UploadPart that sends If-None-Match: * for a part in the bucket placement's pool](#tentacle-fails-an-uploadpart-that-sends-if-none-match--for-a-part-in-the-bucket-placements-pool) | [#68183](https://tracker.ceph.com/issues/68183) | [ceph/ceph#63348](https://github.com/ceph/ceph/pull/63348), [ceph/ceph#65949](https://github.com/ceph/ceph/pull/65949), [ceph/ceph#65932](https://github.com/ceph/ceph/pull/65932) |  |
-| [radosgw's UploadPartCopy can assemble a part from two versions of its source](#radosgws-uploadpartcopy-can-assemble-a-part-from-two-versions-of-its-source) | none | none | ✓ |
+| [radosgw's UploadPartCopy can assemble a part from two versions of its source](#radosgws-uploadpartcopy-can-assemble-a-part-from-two-versions-of-its-source) | [#83781](https://tracker.ceph.com/issues/83781) | [ceph/ceph#74588](https://github.com/ceph/ceph/pull/74588) | ✓ |
 | [radosgw registers a part whose head write lost a race and then removes its data](#radosgw-registers-a-part-whose-head-write-lost-a-race-and-then-removes-its-data) | none | none | ✓ |
 | [radosgw's gc removes queue entries by count, so a pass drops entries not yet due that precede due ones](#radosgws-gc-removes-queue-entries-by-count-so-a-pass-drops-entries-not-yet-due-that-precede-due-ones) | none | none | ✓ |
 | [radosgw's gc worker runs its passes without pause on a non-positive rgw_gc_processor_period](#radosgws-gc-worker-runs-its-passes-without-pause-on-a-non-positive-rgw_gc_processor_period) | none | none | ✓ |
-| [radosgw's gc processor faults on a chain object without a pool](#radosgws-gc-processor-faults-on-a-chain-object-without-a-pool) | none | none | ✓ |
+| [radosgw's gc processor faults on a chain object without a pool](#radosgws-gc-processor-faults-on-a-chain-object-without-a-pool) | [#83756](https://tracker.ceph.com/issues/83756) | [ceph/ceph#74516](https://github.com/ceph/ceph/pull/74516) | ✓ |
 | [radosgw's gc stalls a converted shard behind an entry it cannot free](#radosgws-gc-stalls-a-converted-shard-behind-an-entry-it-cannot-free) | [#68169](https://tracker.ceph.com/issues/68169), [#77098](https://tracker.ceph.com/issues/77098) | [ceph/ceph#59902](https://github.com/ceph/ceph/pull/59902), [ceph/ceph#70395](https://github.com/ceph/ceph/pull/70395), [ceph/ceph#70396](https://github.com/ceph/ceph/pull/70396) |  |
 | [radosgw's gc takes a failed omap listing of a converted shard for an empty one](#radosgws-gc-takes-a-failed-omap-listing-of-a-converted-shard-for-an-empty-one) | none | none | ✓ |
 | [A negative or overlong rgw_gc_obj_min_wait makes radosgw's gc free overwritten tails at its next pass](#a-negative-or-overlong-rgw_gc_obj_min_wait-makes-radosgws-gc-free-overwritten-tails-at-its-next-pass) | none | none | ✓ |
 | [radosgw's gc can remove a queue page twice when a pass outlives its shard lock](#radosgws-gc-can-remove-a-queue-page-twice-when-a-pass-outlives-its-shard-lock) | none | none | ✓ |
 | [Tentacle's radosgw never applies rgwx-perm-check-uid, so a user-mode sync pipe's source read goes unchecked](#tentacles-radosgw-never-applies-rgwx-perm-check-uid-so-a-user-mode-sync-pipes-source-read-goes-unchecked) | none | none | ✓ |
-| [radosgw grants a signed CORS preflight without comparing its signature](#radosgw-grants-a-signed-cors-preflight-without-comparing-its-signature) | [#64308](https://tracker.ceph.com/issues/64308) | [ceph/ceph#55458](https://github.com/ceph/ceph/pull/55458), [ceph/ceph#59977](https://github.com/ceph/ceph/pull/59977) | ✓ (the rate-limit charge and the answers by key kind) |
-| [radosgw's signed CORS preflight takes a system key's rgwx-uid unverified](#radosgws-signed-cors-preflight-takes-a-system-keys-rgwx-uid-unverified) | pending | pending | ✓ |
+| [radosgw grants a signed CORS preflight without comparing its signature](#radosgw-grants-a-signed-cors-preflight-without-comparing-its-signature) | [#64308](https://tracker.ceph.com/issues/64308), [#83761](https://tracker.ceph.com/issues/83761) (the rate-limit charge) | [ceph/ceph#55458](https://github.com/ceph/ceph/pull/55458), [ceph/ceph#59977](https://github.com/ceph/ceph/pull/59977), [ceph/ceph#74521](https://github.com/ceph/ceph/pull/74521) (the rate-limit charge) | ✓ (the rate-limit charge and the answers by key kind) |
+| [radosgw's signed CORS preflight takes a system key's rgwx-uid unverified](#radosgws-signed-cors-preflight-takes-a-system-keys-rgwx-uid-unverified) | [#83761](https://tracker.ceph.com/issues/83761) | [ceph/ceph#74521](https://github.com/ceph/ceph/pull/74521) | ✓ |
 | [radosgw's copy drops its tail references after a head write that timed out](#radosgws-copy-drops-its-tail-references-after-a-head-write-that-timed-out) | [#80899](https://tracker.ceph.com/issues/80899) | [ceph/ceph#72098](https://github.com/ceph/ceph/pull/72098) |  |
 | [radosgw's copy keeps its tail references when its head write loses a race](#radosgws-copy-keeps-its-tail-references-when-its-head-write-loses-a-race) | [#80899](https://tracker.ceph.com/issues/80899), [#80902](https://tracker.ceph.com/issues/80902) | [ceph/ceph#72098](https://github.com/ceph/ceph/pull/72098) |  |
 | [Squid labels a copy to another storage class with its source's class](#squid-labels-a-copy-to-another-storage-class-with-its-sources-class) | [#23264](https://tracker.ceph.com/issues/23264) | [ceph/ceph#63794](https://github.com/ceph/ceph/pull/63794), [ceph/ceph#69277](https://github.com/ceph/ceph/pull/69277) |  |
@@ -209,7 +209,7 @@ fixes it, or when rgw-go's handling changes. go-ceph's defects live in
 | [RESTArgs::get_string url-decodes an admin argument a second time](#restargsget_string-url-decodes-an-admin-argument-a-second-time) | pending | pending | ✓ |
 | [radosgw's integer argument readers refuse their type's maximum and truncate to 32 bits](#radosgws-integer-argument-readers-refuse-their-types-maximum-and-truncate-to-32-bits) | pending | pending | ✓ |
 | [HTMLFormatter formats a long value from an ended va_list](#htmlformatter-formats-a-long-value-from-an-ended-va_list) | pending | pending | ✓ |
-| [radosgw drops a role or session policy that does not parse, and evaluates the request without it](#radosgw-drops-a-role-or-session-policy-that-does-not-parse-and-evaluates-the-request-without-it) | none | none | ✓ |
+| [radosgw drops a role or session policy that does not parse, and evaluates the request without it](#radosgw-drops-a-role-or-session-policy-that-does-not-parse-and-evaluates-the-request-without-it) | [#83763](https://tracker.ceph.com/issues/83763) | [ceph/ceph#74523](https://github.com/ceph/ceph/pull/74523) | ✓ |
 | [A refused CompleteMultipartUpload drops its parts' index entries](#a-refused-completemultipartupload-drops-its-parts-index-entries) | [#80907](https://tracker.ceph.com/issues/80907) | [ceph/ceph#72109](https://github.com/ceph/ceph/pull/72109) |  |
 | [A multipart completion whose meta object outlives its head write lets a retry or an abort delete the object's data](#a-multipart-completion-whose-meta-object-outlives-its-head-write-lets-a-retry-or-an-abort-delete-the-objects-data) | [#80896](https://tracker.ceph.com/issues/80896), [#75375](https://tracker.ceph.com/issues/75375) | [ceph/ceph#72103](https://github.com/ceph/ceph/pull/72103) |  |
 | [radosgw's CompleteMultipartUpload does not keep its lock past rgw_mp_lock_max_time](#radosgws-completemultipartupload-does-not-keep-its-lock-past-rgw_mp_lock_max_time) | [#75375](https://tracker.ceph.com/issues/75375) | [ceph/ceph#67696](https://github.com/ceph/ceph/pull/67696) |  |
@@ -219,38 +219,38 @@ fixes it, or when rgw-go's handling changes. go-ceph's defects live in
 | [radosgw's PutBucketAcl takes any canned ACL whose name holds "bucket" for private](#radosgws-putbucketacl-takes-any-canned-acl-whose-name-holds-bucket-for-private) | pending | pending | ✓ |
 | [Tentacle's radosgw terminates on a GET or HEAD of an object whose restore attr does not decode](#tentacles-radosgw-terminates-on-a-get-or-head-of-an-object-whose-restore-attr-does-not-decode) | none | none | ✓ |
 | [radosgw sends the ACL document as a body after the headers of a HEAD ?acl](#radosgw-sends-the-acl-document-as-a-body-after-the-headers-of-a-head-acl) | none | none | ✓ |
-| [radosgw stores a POST upload's x-amz-meta fields with their CR and LF and sends them raw on GET](#radosgw-stores-a-post-uploads-x-amz-meta-fields-with-their-cr-and-lf-and-sends-them-raw-on-get) | none | none | ✓ |
-| [radosgw sends a query-string x-amz-meta name's CR and LF raw in GET's headers](#radosgw-sends-a-query-string-x-amz-meta-names-cr-and-lf-raw-in-gets-headers) | none | none | ✓ |
+| [radosgw stores a POST upload's x-amz-meta fields with their CR and LF and sends them raw on GET](#radosgw-stores-a-post-uploads-x-amz-meta-fields-with-their-cr-and-lf-and-sends-them-raw-on-get) | [#83782](https://tracker.ceph.com/issues/83782) | [ceph/ceph#74589](https://github.com/ceph/ceph/pull/74589) | ✓ |
+| [radosgw sends a query-string x-amz-meta name's CR and LF raw in GET's headers](#radosgw-sends-a-query-string-x-amz-meta-names-cr-and-lf-raw-in-gets-headers) | [#83783](https://tracker.ceph.com/issues/83783), [#83782](https://tracker.ceph.com/issues/83782) | [ceph/ceph#74590](https://github.com/ceph/ceph/pull/74590), [ceph/ceph#74589](https://github.com/ceph/ceph/pull/74589) | ✓ |
 | [radosgw's AbortMultipartUpload queues the parts for the GC before it removes the upload](#radosgws-abortmultipartupload-queues-the-parts-for-the-gc-before-it-removes-the-upload) | [#80896](https://tracker.ceph.com/issues/80896) | none |  |
 | [radosgw's bucket delete aborts each page of multipart uploads again on every later page](#radosgws-bucket-delete-aborts-each-page-of-multipart-uploads-again-on-every-later-page) | pending | pending | ✓ |
-| [radosgw's retried bucket write can land in a bucket re-created under the same name](#radosgws-retried-bucket-write-can-land-in-a-bucket-re-created-under-the-same-name) | none | none | ✓ |
-| [radosgw's PutBucketPolicy retry writes back the bucket attrs its request started with](#radosgws-putbucketpolicy-retry-writes-back-the-bucket-attrs-its-request-started-with) | [#51572](https://tracker.ceph.com/issues/51572) | none |  |
+| [radosgw's retried bucket write can land in a bucket re-created under the same name](#radosgws-retried-bucket-write-can-land-in-a-bucket-re-created-under-the-same-name) | [#83808](https://tracker.ceph.com/issues/83808) | [ceph/ceph#74615](https://github.com/ceph/ceph/pull/74615) | ✓ |
+| [radosgw's PutBucketPolicy retry writes back the bucket attrs its request started with](#radosgws-putbucketpolicy-retry-writes-back-the-bucket-attrs-its-request-started-with) | [#51572](https://tracker.ceph.com/issues/51572) | [ceph/ceph#74538](https://github.com/ceph/ceph/pull/74538) |  |
 | [radosgw's PutBucketAcl answers success when its write loses a race](#radosgws-putbucketacl-answers-success-when-its-write-loses-a-race) | [#16930](https://tracker.ceph.com/issues/16930) | none |  |
 | [Tentacle never stores the confirmation of x-amz-confirm-remove-self-bucket-access](#tentacle-never-stores-the-confirmation-of-x-amz-confirm-remove-self-bucket-access) | none; [#66177](https://tracker.ceph.com/issues/66177) (the feature) | none; [ceph/ceph#57629](https://github.com/ceph/ceph/pull/57629) (the feature) | ✓ |
 | [radosgw's PutBucketAcl and PutObjectAcl refuse a request without a Content-Length that they mean to accept](#radosgws-putbucketacl-and-putobjectacl-refuse-a-request-without-a-content-length-that-they-mean-to-accept) | [#43148](https://tracker.ceph.com/issues/43148) | [ceph/ceph#31987](https://github.com/ceph/ceph/pull/31987) | ✓ (the dead guard) |
-| [radosgw lets an upload id address another key's multipart upload](#radosgw-lets-an-upload-id-address-another-keys-multipart-upload) | none | none | ✓ |
-| [radosgw holds a copy-source range's bounds in an off_t, so a bound past 2^63 reads as a suffix](#radosgw-holds-a-copy-source-ranges-bounds-in-an-off_t-so-a-bound-past-263-reads-as-a-suffix) | none | none | ✓ |
+| [radosgw lets an upload id address another key's multipart upload](#radosgw-lets-an-upload-id-address-another-keys-multipart-upload) | [#83777](https://tracker.ceph.com/issues/83777) | [ceph/ceph#74544](https://github.com/ceph/ceph/pull/74544) | ✓ |
+| [radosgw holds a copy-source range's bounds in an off_t, so a bound past 2^63 reads as a suffix](#radosgw-holds-a-copy-source-ranges-bounds-in-an-off_t-so-a-bound-past-263-reads-as-a-suffix) | [#83776](https://tracker.ceph.com/issues/83776) | [ceph/ceph#74543](https://github.com/ceph/ceph/pull/74543) | ✓ |
 | [RGWOp::read_all_input ignores its allow_chunked argument](#rgwopread_all_input-ignores-its-allow_chunked-argument) | none | none | ✓ |
 | [Removing an account's root user leaves its name in the account's users index](#removing-an-accounts-root-user-leaves-its-name-in-the-accounts-users-index) | none | none | ✓ |
 | [radosgw cannot remove an account user whose users index entry is gone](#radosgw-cannot-remove-an-account-user-whose-users-index-entry-is-gone) | none | none | ✓ |
 | [radosgw's admin user info shows the Swift TempURL keys to a caller it withholds keys from](#radosgws-admin-user-info-shows-the-swift-tempurl-keys-to-a-caller-it-withholds-keys-from) | none | none | ✓ |
-| [A stale bucket list entry blocks a user's removal for good](#a-stale-bucket-list-entry-blocks-a-users-removal-for-good) | none | none | ✓ |
+| [A stale bucket list entry blocks a user's removal for good](#a-stale-bucket-list-entry-blocks-a-users-removal-for-good) | [#83804](https://tracker.ceph.com/issues/83804) | [ceph/ceph#74611](https://github.com/ceph/ceph/pull/74611) | ✓ |
 | [radosgw stores request credentials as object attrs](#radosgw-stores-request-credentials-as-object-attrs) | [#65460](https://tracker.ceph.com/issues/65460) | [ceph/ceph#63794](https://github.com/ceph/ceph/pull/63794), [ceph/ceph#69277](https://github.com/ceph/ceph/pull/69277) |  |
 | [radosgw's CopyObject stores an object lock on a bucket without object lock](#radosgws-copyobject-stores-an-object-lock-on-a-bucket-without-object-lock) | [#82248](https://tracker.ceph.com/issues/82248) | [ceph/ceph#73214](https://github.com/ceph/ceph/pull/73214) (open) | ✓ |
-| [radosgw's Swift key modify rebuilds the key](#radosgws-swift-key-modify-rebuilds-the-key) | pending | pending | ✓ |
+| [radosgw's Swift key modify rebuilds the key](#radosgws-swift-key-modify-rebuilds-the-key) | [#83778](https://tracker.ceph.com/issues/83778) | [ceph/ceph#74545](https://github.com/ceph/ceph/pull/74545) | ✓ |
 | [radosgw's quota set stores garbage for an unparsable max-size-kb](#radosgws-quota-set-stores-garbage-for-an-unparsable-max-size-kb) | pending | pending | ✓ |
 | [radosgw's admin API takes an unparsable boolean argument as its default](#radosgws-admin-api-takes-an-unparsable-boolean-argument-as-its-default) | pending | pending | ✓ |
 | [radosgw lets another user take an inactive access key's id](#radosgw-lets-another-user-take-an-inactive-access-keys-id) | pending | pending | ✓ |
 | [radosgw's ListParts drops its refusal of an empty upload id](#radosgws-listparts-drops-its-refusal-of-an-empty-upload-id) | pending | pending | ✓ |
 | [radosgw's CompleteMultipartUpload Location has no scheme under a configured domain](#radosgws-completemultipartupload-location-has-no-scheme-under-a-configured-domain) | pending | pending | ✓ |
 | [radosgw's retried bucket writes are not authorized again](#radosgws-retried-bucket-writes-are-not-authorized-again) | pending | pending | ✓ |
-| [radosgw's bucket link overwrites the entry point of the bucket it renames onto](#radosgws-bucket-link-overwrites-the-entry-point-of-the-bucket-it-renames-onto) | pending | pending | ✓ |
-| [radosgw's failed bucket rename leaves the old name to the old owner](#radosgws-failed-bucket-rename-leaves-the-old-name-to-the-old-owner) | pending | pending | ✓ |
-| [radosgw's bucket rename loses a bucket config write made through the old name](#radosgws-bucket-rename-loses-a-bucket-config-write-made-through-the-old-name) | pending | pending | ✓ |
+| [radosgw's bucket link overwrites the entry point of the bucket it renames onto](#radosgws-bucket-link-overwrites-the-entry-point-of-the-bucket-it-renames-onto) | [#83766](https://tracker.ceph.com/issues/83766) | [ceph/ceph#74528](https://github.com/ceph/ceph/pull/74528) | ✓ |
+| [radosgw's failed bucket rename leaves the old name to the old owner](#radosgws-failed-bucket-rename-leaves-the-old-name-to-the-old-owner) | [#83780](https://tracker.ceph.com/issues/83780) | [ceph/ceph#74586](https://github.com/ceph/ceph/pull/74586) | ✓ |
+| [radosgw's bucket rename loses a bucket config write made through the old name](#radosgws-bucket-rename-loses-a-bucket-config-write-made-through-the-old-name) | [#83780](https://tracker.ceph.com/issues/83780) | [ceph/ceph#74586](https://github.com/ceph/ceph/pull/74586) | ✓ |
 | [radosgw's bucket link to an account moves the bucket out of the account's tenant](#radosgws-bucket-link-to-an-account-moves-the-bucket-out-of-the-accounts-tenant) | pending | pending | ✓ |
 | [radosgw's admin bucket info answers nothing for a tenant/name bucket when the uid names a tenant](#radosgws-admin-bucket-info-answers-nothing-for-a-tenantname-bucket-when-the-uid-names-a-tenant) | pending | pending | ✓ |
 | [radosgw's admin bucket removal never recognizes a forwarded request](#radosgws-admin-bucket-removal-never-recognizes-a-forwarded-request) | pending | pending | ✓ |
-| [radosgw's bucket link by bucket id takes the name from the live bucket](#radosgws-bucket-link-by-bucket-id-takes-the-name-from-the-live-bucket) | pending | pending | ✓ |
+| [radosgw's bucket link by bucket id takes the name from the live bucket](#radosgws-bucket-link-by-bucket-id-takes-the-name-from-the-live-bucket) | [#83766](https://tracker.ceph.com/issues/83766) | [ceph/ceph#74528](https://github.com/ceph/ceph/pull/74528) | ✓ |
 | [radosgw's stale-instance cleanup purges a live bucket's index](#radosgws-stale-instance-cleanup-purges-a-live-buckets-index) | pending | pending | ✓ |
 | [radosgw's beast frontend passes Boost error codes off as errno](#radosgws-beast-frontend-passes-boost-error-codes-off-as-errno) | pending | pending | ✓ |
 | [radosgw's account removal never sees the account's topics](#radosgws-account-removal-never-sees-the-accounts-topics) | pending | pending | ✓ |
@@ -263,7 +263,7 @@ fixes it, or when rgw-go's handling changes. go-ceph's defects live in
 | [radosgw's bucket instance metadata put overwrites unguarded on Tentacle](#radosgws-bucket-instance-metadata-put-overwrites-unguarded-on-tentacle) | pending | pending | ✓ |
 | [radosgw's bucket instance metadata put drops the bucket's object lock rule](#radosgws-bucket-instance-metadata-put-drops-the-buckets-object-lock-rule) | [#71157](https://tracker.ceph.com/issues/71157), [#73067](https://tracker.ceph.com/issues/73067), [#73069](https://tracker.ceph.com/issues/73069) | [ceph/ceph#63089](https://github.com/ceph/ceph/pull/63089), [ceph/ceph#70501](https://github.com/ceph/ceph/pull/70501), [ceph/ceph#70500](https://github.com/ceph/ceph/pull/70500) |  |
 | [radosgw's metadata put writes a document's attrs raw, the object's version among them](#radosgws-metadata-put-writes-a-documents-attrs-raw-the-objects-version-among-them) | pending | pending | ✓ |
-| [radosgw's policy match cuts an object name at a NUL that its RADOS name keeps](#radosgws-policy-match-cuts-an-object-name-at-a-nul-that-its-rados-name-keeps) | none | none | ✓ |
+| [radosgw's policy match cuts an object name at a NUL that its RADOS name keeps](#radosgws-policy-match-cuts-an-object-name-at-a-nul-that-its-rados-name-keeps) | [#83790](https://tracker.ceph.com/issues/83790) | [ceph/ceph#74597](https://github.com/ceph/ceph/pull/74597) | ✓ |
 | [radosgw's GET compares If-Match and If-None-Match as prefixes and takes `*` literally](#radosgws-get-compares-if-match-and-if-none-match-as-prefixes-and-takes--literally) | [#80924](https://tracker.ceph.com/issues/80924) | [ceph/ceph#72117](https://github.com/ceph/ceph/pull/72117), [ceph/ceph#64428](https://github.com/ceph/ceph/pull/64428) (the `*` half) |  |
 | [radosgw's set_obj_attrs moves an object's mtime one nanosecond on](#radosgws-set_obj_attrs-moves-an-objects-mtime-one-nanosecond-on) | pending | pending |  |
 | [radosgw defines rgw_put_obj_max_window_size and never reads it](#radosgw-defines-rgw_put_obj_max_window_size-and-never-reads-it) | pending | pending |  |
@@ -280,17 +280,17 @@ fixes it, or when rgw-go's handling changes. go-ceph's defects live in
 | [radosgw's ratelimit get reports a failure for limits it answered 200](#radosgws-ratelimit-get-reports-a-failure-for-limits-it-answered-200) | pending | pending | ✓ |
 | [radosgw hands a cloud tier's secret key to any holder of zone=read](#radosgw-hands-a-cloud-tiers-secret-key-to-any-holder-of-zoneread) | [#76359](https://tracker.ceph.com/issues/76359) | [ceph/ceph#68690](https://github.com/ceph/ceph/pull/68690) |  |
 | [radosgw's global ratelimit set rewrites the period config unguarded](#radosgws-global-ratelimit-set-rewrites-the-period-config-unguarded) | pending | pending | ✓ |
-| [radosgw hands the zone's system key to any holder of zone=read](#radosgw-hands-the-zones-system-key-to-any-holder-of-zoneread) | none | none | ✓ |
+| [radosgw hands the zone's system key to any holder of zone=read](#radosgw-hands-the-zones-system-key-to-any-holder-of-zoneread) | [#83765](https://tracker.ceph.com/issues/83765) | [ceph/ceph#74526](https://github.com/ceph/ceph/pull/74526) | ✓ |
 | [radosgw's account modify answers BucketAlreadyExists for a taken name or email](#radosgws-account-modify-answers-bucketalreadyexists-for-a-taken-name-or-email) | pending | pending | ✓ |
 | [radosgw's bucket delete and user purge orphan the objects of a bucket with no zonegroup id](#radosgws-bucket-delete-and-user-purge-orphan-the-objects-of-a-bucket-with-no-zonegroup-id) | pending | pending | ✓ |
-| [radosgw's user suspension and account adoption act on another owner's bucket through a stale list entry](#radosgws-user-suspension-and-account-adoption-act-on-another-owners-bucket-through-a-stale-list-entry) | none | none | ✓ |
+| [radosgw's user suspension and account adoption act on another owner's bucket through a stale list entry](#radosgws-user-suspension-and-account-adoption-act-on-another-owners-bucket-through-a-stale-list-entry) | [#83804](https://tracker.ceph.com/issues/83804) | [ceph/ceph#74611](https://github.com/ceph/ceph/pull/74611) | ✓ |
 | [radosgw's x-amz-expiration reports a NoncurrentVersionExpiration rule](#radosgws-x-amz-expiration-reports-a-noncurrentversionexpiration-rule) | [#77564](https://tracker.ceph.com/issues/77564) | [ceph/ceph#69642](https://github.com/ceph/ceph/pull/69642), [ceph/ceph#70493](https://github.com/ceph/ceph/pull/70493), [ceph/ceph#70494](https://github.com/ceph/ceph/pull/70494) |  |
 | [radosgw's lifecycle transition of an encrypted multipart object drops its part lengths](#radosgws-lifecycle-transition-of-an-encrypted-multipart-object-drops-its-part-lengths) | [#23264](https://tracker.ceph.com/issues/23264) | [ceph/ceph#63794](https://github.com/ceph/ceph/pull/63794), [ceph/ceph#68807](https://github.com/ceph/ceph/pull/68807), [ceph/ceph#68826](https://github.com/ceph/ceph/pull/68826) |  |
 | [s3-tests' TargetObjectKeyFormat probe always answers True](#s3-tests-targetobjectkeyformat-probe-always-answers-true) | pending | pending | ✓ |
 | [radosgw logs an upload id without a part number as a part number without an upload id](#radosgw-logs-an-upload-id-without-a-part-number-as-a-part-number-without-an-upload-id) | pending | pending | ✓ |
-| [radosgw's IgnorePublicAcls and ACL is_public miss Swift's grants to everyone](#radosgws-ignorepublicacls-and-acl-is_public-miss-swifts-grants-to-everyone) | pending | pending | ✓ |
+| [radosgw's IgnorePublicAcls and ACL is_public miss Swift's grants to everyone](#radosgws-ignorepublicacls-and-acl-is_public-miss-swifts-grants-to-everyone) | [#83802](https://tracker.ceph.com/issues/83802) | [ceph/ceph#74609](https://github.com/ceph/ceph/pull/74609) | ✓ |
 | [radosgw's version instances are 31 characters, one short of their buffer](#radosgws-version-instances-are-31-characters-one-short-of-their-buffer) | pending | pending | ✓ |
-| [radosgw's checksum decode overruns its digest buffer and its type table](#radosgws-checksum-decode-overruns-its-digest-buffer-and-its-type-table) | pending | pending | ✓ |
+| [radosgw's checksum decode overruns its digest buffer and its type table](#radosgws-checksum-decode-overruns-its-digest-buffer-and-its-type-table) | [#83787](https://tracker.ceph.com/issues/83787) | [ceph/ceph#74594](https://github.com/ceph/ceph/pull/74594) | ✓ |
 | [radosgw aborts on a checksum-mode GET of an object whose checksum attr has bytes past its record](#radosgw-aborts-on-a-checksum-mode-get-of-an-object-whose-checksum-attr-has-bytes-past-its-record) | pending | pending | ✓ |
 | [cls_rgw mis-sorts and cannot list versions whose epoch is 2^32 or more](#cls_rgw-mis-sorts-and-cannot-list-versions-whose-epoch-is-232-or-more) | pending | [ceph/ceph#62469](https://github.com/ceph/ceph/pull/62469) |  |
 | [cls_rgw's read_olh_log reads the first epoch of an empty pending log](#cls_rgws-read_olh_log-reads-the-first-epoch-of-an-empty-pending-log) | pending | pending | ✓ |
@@ -300,7 +300,7 @@ fixes it, or when rgw-go's handling changes. go-ceph's defects live in
 | [radosgw's zstd compress leaks its compression stream when libzstd fails](#radosgws-zstd-compress-leaks-its-compression-stream-when-libzstd-fails) | [#73522](https://tracker.ceph.com/issues/73522) | [ceph/ceph#65915](https://github.com/ceph/ceph/pull/65915) |  |
 | [radosgw's rate limiter answers SlowDown for a rate-limit attr that does not decode](#radosgws-rate-limiter-answers-slowdown-for-a-rate-limit-attr-that-does-not-decode) | pending | pending | ✓ |
 | [radosgw v21 writes rate limits that Squid and Tentacle misread without error](#radosgw-v21-writes-rate-limits-that-squid-and-tentacle-misread-without-error) | pending | pending | ✓ |
-| [Main's radosgw reads an empty account when its rate limiter gives tokens back](#mains-radosgw-reads-an-empty-account-when-its-rate-limiter-gives-tokens-back) | none | none | ✓ |
+| [Main's radosgw reads an empty account when its rate limiter gives tokens back](#mains-radosgw-reads-an-empty-account-when-its-rate-limiter-gives-tokens-back) | [#83794](https://tracker.ceph.com/issues/83794) | [ceph/ceph#74601](https://github.com/ceph/ceph/pull/74601) | ✓ |
 | [radosgw stores a COMPOSITE CRC upload's checksum as a full-object CRC](#radosgw-stores-a-composite-crc-uploads-checksum-as-a-full-object-crc) | pending | pending | ✓ |
 | [radosgw reports a single-part CRC upload's full-object checksum as COMPOSITE](#radosgw-reports-a-single-part-crc-uploads-full-object-checksum-as-composite) | pending | pending | ✓ |
 | [radosgw's bucket instance JSON drops a Swift container's web listing settings](#radosgws-bucket-instance-json-drops-a-swift-containers-web-listing-settings) | pending | pending | ✓ |
@@ -313,10 +313,10 @@ fixes it, or when rgw-go's handling changes. go-ceph's defects live in
 | [cls_otp's otp_set puts an array as long as the seed on the OSD's stack](#cls_otps-otp_set-puts-an-array-as-long-as-the-seed-on-the-osds-stack) | none | [ceph/ceph#68014](https://github.com/ceph/ceph/pull/68014) |  |
 | [radosgw's otp check sends the otp_check request to otp_get_result](#radosgws-otp-check-sends-the-otp_check-request-to-otp_get_result) | pending | pending | ✓ |
 | [radosgw writes a compressed part's stripes without the incompressible hint](#radosgw-writes-a-compressed-parts-stripes-without-the-incompressible-hint) | pending | pending | ✓ |
-| [radosgw's retried PutBucketVersioning skips its object-lock and MFA delete checks](#radosgws-retried-putbucketversioning-skips-its-object-lock-and-mfa-delete-checks) | pending | pending | ✓ |
+| [radosgw's retried PutBucketVersioning skips its object-lock and MFA delete checks](#radosgws-retried-putbucketversioning-skips-its-object-lock-and-mfa-delete-checks) | [#83806](https://tracker.ceph.com/issues/83806) | [ceph/ceph#74613](https://github.com/ceph/ceph/pull/74613) | ✓ |
 | [radosgw's GetPublicAccessBlock document lacks the S3 namespace](#radosgws-getpublicaccessblock-document-lacks-the-s3-namespace) | pending | pending | ✓ |
 | [radosgw stores false for a public access block setting it cannot find](#radosgw-stores-false-for-a-public-access-block-setting-it-cannot-find) | pending | pending | ✓ |
-| [radosgw's XML parser expands the entities a request body declares](#radosgws-xml-parser-expands-the-entities-a-request-body-declares) | pending | pending | ✓ |
+| [radosgw's XML parser expands the entities a request body declares](#radosgws-xml-parser-expands-the-entities-a-request-body-declares) | [#83770](https://tracker.ceph.com/issues/83770) | [ceph/ceph#74534](https://github.com/ceph/ceph/pull/74534) | ✓ |
 | [radosgw's PutBucketEncryption stores any SSEAlgorithm, and a KMS key id with any algorithm](#radosgws-putbucketencryption-stores-any-ssealgorithm-and-a-kms-key-id-with-any-algorithm) | pending | pending | ✓ |
 | [radosgw's PutBucketEncryption stores a configuration without the elements it cannot find](#radosgws-putbucketencryption-stores-a-configuration-without-the-elements-it-cannot-find) | pending | [ceph/ceph#71247](https://github.com/ceph/ceph/pull/71247), [ceph/ceph#72634](https://github.com/ceph/ceph/pull/72634) |  |
 | [radosgw writes GetBucketEncryption's BucketKeyEnabled as True, which botocore reads as false](#radosgw-writes-getbucketencryptions-bucketkeyenabled-as-true-which-botocore-reads-as-false) | pending | pending | ✓ |
@@ -328,33 +328,33 @@ fixes it, or when rgw-go's handling changes. go-ceph's defects live in
 | [radosgw writes a website redirect's key, host and protocol raw into its Location](#radosgw-writes-a-website-redirects-key-host-and-protocol-raw-into-its-location) | pending | pending | ✓ |
 | [radosgw answers a CORS request with the first rule whose origin matches](#radosgw-answers-a-cors-request-with-the-first-rule-whose-origin-matches) | [#77575](https://tracker.ceph.com/issues/77575), [#77584](https://tracker.ceph.com/issues/77584), [#77586](https://tracker.ceph.com/issues/77586), [#77585](https://tracker.ceph.com/issues/77585) | [ceph/ceph#69190](https://github.com/ceph/ceph/pull/69190), [ceph/ceph#69647](https://github.com/ceph/ceph/pull/69647), [ceph/ceph#69648](https://github.com/ceph/ceph/pull/69648), [ceph/ceph#69651](https://github.com/ceph/ceph/pull/69651) |  |
 | [radosgw serves a request whose Origin no CORS rule allows](#radosgw-serves-a-request-whose-origin-no-cors-rule-allows) | pending | [ceph/ceph#70697](https://github.com/ceph/ceph/pull/70697) |  |
-| [radosgw's CORS wildcard match allows origins and headers its pattern does not cover](#radosgws-cors-wildcard-match-allows-origins-and-headers-its-pattern-does-not-cover) | pending | pending | ✓ |
-| [radosgw from Quincy on lacks CVE-2021-3524's fix for CORS expose headers](#radosgw-from-quincy-on-lacks-cve-2021-3524s-fix-for-cors-expose-headers) | [CVE-2021-3524](https://nvd.nist.gov/vuln/detail/CVE-2021-3524) | none |  |
+| [radosgw's CORS wildcard match allows origins and headers its pattern does not cover](#radosgws-cors-wildcard-match-allows-origins-and-headers-its-pattern-does-not-cover) | [#83769](https://tracker.ceph.com/issues/83769) | [ceph/ceph#74532](https://github.com/ceph/ceph/pull/74532) | ✓ |
+| [radosgw from Quincy on lacks CVE-2021-3524's fix for CORS expose headers](#radosgw-from-quincy-on-lacks-cve-2021-3524s-fix-for-cors-expose-headers) | [CVE-2021-3524](https://nvd.nist.gov/vuln/detail/CVE-2021-3524), [#83768](https://tracker.ceph.com/issues/83768) | [ceph/ceph#74530](https://github.com/ceph/ceph/pull/74530) |  |
 | [radosgw's IgnorePublicAcls and ACL is_public miss grants to the anonymous user](#radosgws-ignorepublicacls-and-acl-is_public-miss-grants-to-the-anonymous-user) | pending | pending | ✓ |
 | [radosgw lets an ACL grant change a bucket's public access block](#radosgw-lets-an-acl-grant-change-a-buckets-public-access-block) | pending | pending | ✓ |
 | [cls_rgw from v21.0.0 cannot find the list keys of versions that Squid and Tentacle wrote at epochs of 2^32 or more](#cls_rgw-from-v2100-cannot-find-the-list-keys-of-versions-that-squid-and-tentacle-wrote-at-epochs-of-232-or-more) | [#82574](https://tracker.ceph.com/issues/82574) | none | ✓ |
 | [radosgw's otp metadata put keeps a dropped device's id in the otp header](#radosgws-otp-metadata-put-keeps-a-dropped-devices-id-in-the-otp-header) | pending | pending | ✓ |
 | [radosgw's otp replay state stays in the zone that recorded it](#radosgws-otp-replay-state-stays-in-the-zone-that-recorded-it) | [#82571](https://tracker.ceph.com/issues/82571) | none | ✓ |
-| [radosgw adds any header an aws-chunked trailer names to the request after its body](#radosgw-adds-any-header-an-aws-chunked-trailer-names-to-the-request-after-its-body) | pending | pending | ✓ |
+| [radosgw adds any header an aws-chunked trailer names to the request after its body](#radosgw-adds-any-header-an-aws-chunked-trailer-names-to-the-request-after-its-body) | [#83795](https://tracker.ceph.com/issues/83795) | [ceph/ceph#74602](https://github.com/ceph/ceph/pull/74602) | ✓ |
 | [radosgw's verify_mfa logs an x-amz-mfa value that does not split in two, its code included](#radosgws-verify_mfa-logs-an-x-amz-mfa-value-that-does-not-split-in-two-its-code-included) | pending | pending | ✓ |
 | [radosgw serves bucket configuration requests it has no op for as ListObjects, CreateBucket and DeleteBucket, deleting an empty bucket](#radosgw-serves-bucket-configuration-requests-it-has-no-op-for-as-listobjects-createbucket-and-deletebucket-deleting-an-empty-bucket) | pending | [ceph/ceph#64152](https://github.com/ceph/ceph/pull/64152) |  |
 | [radosgw serves PutObjectAnnotation and DeleteObjectAnnotation as PutObject and DeleteObject, overwriting or deleting the object](#radosgw-serves-putobjectannotation-and-deleteobjectannotation-as-putobject-and-deleteobject-overwriting-or-deleting-the-object) | pending | pending | ✓ |
 | [radosgw serves RenameObject and UpdateObjectEncryption as PutObject, overwriting the object](#radosgw-serves-renameobject-and-updateobjectencryption-as-putobject-overwriting-the-object) | pending | pending | ✓ |
-| [Tentacle's POST policy excepts a field whose name holds a NUL after a checksum algorithm's](#tentacles-post-policy-excepts-a-field-whose-name-holds-a-nul-after-a-checksum-algorithms) | pending | pending | ✓ |
-| [radosgw's JSON parser recurses without limit on a POST policy's nesting](#radosgws-json-parser-recurses-without-limit-on-a-post-policys-nesting) | pending | pending | ✓ |
+| [Tentacle's POST policy excepts a field whose name holds a NUL after a checksum algorithm's](#tentacles-post-policy-excepts-a-field-whose-name-holds-a-nul-after-a-checksum-algorithms) | [#83773](https://tracker.ceph.com/issues/83773) | [ceph/ceph#74537](https://github.com/ceph/ceph/pull/74537) | ✓ |
+| [radosgw's JSON parser recurses without limit on a POST policy's nesting](#radosgws-json-parser-recurses-without-limit-on-a-post-policys-nesting) | [#83799](https://tracker.ceph.com/issues/83799) | [ceph/ceph#74606](https://github.com/ceph/ceph/pull/74606) | ✓ |
 | [radosgw's POST policy never expires when its expiration is before 1970](#radosgws-post-policy-never-expires-when-its-expiration-is-before-1970) | pending | pending | ✓ |
-| [Tentacle's radosgw aborts on a POST upload that names a checksum algorithm but sends no checksum](#tentacles-radosgw-aborts-on-a-post-upload-that-names-a-checksum-algorithm-but-sends-no-checksum) | pending | pending | ✓ |
+| [Tentacle's radosgw aborts on a POST upload that names a checksum algorithm but sends no checksum](#tentacles-radosgw-aborts-on-a-post-upload-that-names-a-checksum-algorithm-but-sends-no-checksum) | [#83771](https://tracker.ceph.com/issues/83771) | [ceph/ceph#74535](https://github.com/ceph/ceph/pull/74535) | ✓ |
 | [radosgw's DeleteBucketCors refuses, and keeps, a CORS configuration that does not decode](#radosgws-deletebucketcors-refuses-and-keeps-a-cors-configuration-that-does-not-decode) | none | none | ✓ |
 | [radosgw's GetBucketCors sends its document without the XML declaration](#radosgws-getbucketcors-sends-its-document-without-the-xml-declaration) | pending | pending | ✓ |
 | [cls_rgw's bucket_list ignores its start key when it cannot read that key's instance entry](#cls_rgws-bucket_list-ignores-its-start-key-when-it-cannot-read-that-keys-instance-entry) | pending | pending | ✓ |
 | [Squid's radosgw serves a request with no Host as S3 when s3website outranks s3](#squids-radosgw-serves-a-request-with-no-host-as-s3-when-s3website-outranks-s3) | [#66748](https://tracker.ceph.com/issues/66748), [#66820](https://tracker.ceph.com/issues/66820) | [ceph/ceph#58339](https://github.com/ceph/ceph/pull/58339) |  |
 | [radosgw keeps the hostnames a realm reload drops until it restarts](#radosgw-keeps-the-hostnames-a-realm-reload-drops-until-it-restarts) | pending | pending | ✓ |
-| [radosgw sends a public access block after GetPublicAccessBlock's error document, past its Content-Length](#radosgw-sends-a-public-access-block-after-getpublicaccessblocks-error-document-past-its-content-length) | pending | pending | ✓ |
+| [radosgw sends a public access block after GetPublicAccessBlock's error document, past its Content-Length](#radosgw-sends-a-public-access-block-after-getpublicaccessblocks-error-document-past-its-content-length) | [#83793](https://tracker.ceph.com/issues/83793) | [ceph/ceph#74600](https://github.com/ceph/ceph/pull/74600) | ✓ |
 | [radosgw's ?layout dereferences a null manifest](#radosgws-layout-dereferences-a-null-manifest) | pending | pending | ✓ |
 | [radosgw's ?layout hands a cloud tier's S3 secret to any holder of admin=read](#radosgws-layout-hands-a-cloud-tiers-s3-secret-to-any-holder-of-adminread) | pending | pending | ✓ |
 | [cls_rgw's lc_get_entry and lc_get_next_entry refuse an lc entry stored in its old pair form, which stalls the shard](#cls_rgws-lc_get_entry-and-lc_get_next_entry-refuse-an-lc-entry-stored-in-its-old-pair-form-which-stalls-the-shard) | pending | pending | ✓ |
 | [cls_rgw's lc_get_entry logs a request it cannot decode as lc_set_entry's](#cls_rgws-lc_get_entry-logs-a-request-it-cannot-decode-as-lc_set_entrys) | pending | pending | ✓ |
-| [radosgw's object-lock dates wrap past 2554](#radosgws-object-lock-dates-wrap-past-2554) | pending | pending | ✓ |
+| [radosgw's object-lock dates wrap past 2554](#radosgws-object-lock-dates-wrap-past-2554) | [#83774](https://tracker.ceph.com/issues/83774) | [ceph/ceph#74540](https://github.com/ceph/ceph/pull/74540) | ✓ |
 | [radosgw's PutObjectRetention holds a lapsed retention's mode](#radosgws-putobjectretention-holds-a-lapsed-retentions-mode) | pending | pending | ✓ |
 | [radosgw aborts on an object-lock attr with bytes past its encoding](#radosgw-aborts-on-an-object-lock-attr-with-bytes-past-its-encoding) | pending | pending | ✓ |
 | [radosgw stores an empty lifecycle configuration for a body whose root is not LifecycleConfiguration](#radosgw-stores-an-empty-lifecycle-configuration-for-a-body-whose-root-is-not-lifecycleconfiguration) | pending | pending | ✓ |
@@ -366,23 +366,23 @@ fixes it, or when rgw-go's handling changes. go-ceph's defects live in
 | [radosgw's lifecycle removes a current delete marker that ends a listing page](#radosgws-lifecycle-removes-a-current-delete-marker-that-ends-a-listing-page) | [#73539](https://tracker.ceph.com/issues/73539) | [ceph/ceph#65947](https://github.com/ceph/ceph/pull/65947), [ceph/ceph#67573](https://github.com/ceph/ceph/pull/67573) |  |
 | [radosgw's lifecycle never removes a null delete marker on Squid](#radosgws-lifecycle-never-removes-a-null-delete-marker-on-squid) | [#70853](https://tracker.ceph.com/issues/70853), [#72177](https://tracker.ceph.com/issues/72177) | [ceph/ceph#64272](https://github.com/ceph/ceph/pull/64272), [ceph/ceph#69543](https://github.com/ceph/ceph/pull/69543) |  |
 | [radosgw's lifecycle expiration deletes the current version of a versioning-suspended bucket](#radosgws-lifecycle-expiration-deletes-the-current-version-of-a-versioning-suspended-bucket) | pending | pending | ✓ |
-| [radosgw's lifecycle current expiration removes an object under object lock](#radosgws-lifecycle-current-expiration-removes-an-object-under-object-lock) | pending | pending | ✓ |
+| [radosgw's lifecycle current expiration removes an object under object lock](#radosgws-lifecycle-current-expiration-removes-an-object-under-object-lock) | [#83807](https://tracker.ceph.com/issues/83807) | [ceph/ceph#74614](https://github.com/ceph/ceph/pull/74614) | ✓ |
 | [radosgw's lifecycle never selects an action due at the epoch](#radosgws-lifecycle-never-selects-an-action-due-at-the-epoch) | pending | pending | ✓ |
 | [radosgw's lifecycle size filter reads the wrong size](#radosgws-lifecycle-size-filter-reads-the-wrong-size) | pending | pending | ✓ |
 | [radosgw's lifecycle tag filter counts an object's repeated tag key toward the rule's other tags](#radosgws-lifecycle-tag-filter-counts-an-objects-repeated-tag-key-toward-the-rules-other-tags) | pending | pending | ✓ |
 | [radosgw's lifecycle headers wrap a date past 24855 days or real_time](#radosgws-lifecycle-headers-wrap-a-date-past-24855-days-or-real_time) | pending | pending | ✓ |
-| [radosgw sends a lifecycle rule ID's CR and LF raw in x-amz-expiration and x-amz-abort-rule-id](#radosgw-sends-a-lifecycle-rule-ids-cr-and-lf-raw-in-x-amz-expiration-and-x-amz-abort-rule-id) | pending | pending | ✓ |
+| [radosgw sends a lifecycle rule ID's CR and LF raw in x-amz-expiration and x-amz-abort-rule-id](#radosgw-sends-a-lifecycle-rule-ids-cr-and-lf-raw-in-x-amz-expiration-and-x-amz-abort-rule-id) | [#83782](https://tracker.ceph.com/issues/83782) | [ceph/ceph#74589](https://github.com/ceph/ceph/pull/74589) | ✓ |
 | [radosgw's lifecycle transitions share their class check across work-pool threads](#radosgws-lifecycle-transitions-share-their-class-check-across-work-pool-threads) | pending | pending | ✓ |
 | [radosgw's lifecycle times a noncurrent version listed before its current version from another entry's mtime](#radosgws-lifecycle-times-a-noncurrent-version-listed-before-its-current-version-from-another-entrys-mtime) | pending | pending | ✓ |
 | [radosgw's ExpiredObjectDeleteMarker removes a noncurrent delete marker](#radosgws-expiredobjectdeletemarker-removes-a-noncurrent-delete-marker) | pending | pending | ✓ |
 | [radosgw's lifecycle lets a transition to an object's own class mask its due expiration](#radosgws-lifecycle-lets-a-transition-to-an-objects-own-class-mask-its-due-expiration) | pending | pending | ✓ |
 | [radosgw's lifecycle headers name the day after the worker acts for an object written in a day's first second](#radosgws-lifecycle-headers-name-the-day-after-the-worker-acts-for-an-object-written-in-a-days-first-second) | pending | pending | ✓ |
 | [radosgw's lifecycle finds nothing due on a day whose local midnight a zone skips without a DST change](#radosgws-lifecycle-finds-nothing-due-on-a-day-whose-local-midnight-a-zone-skips-without-a-dst-change) | pending | pending | ✓ |
-| [radosgw takes a system key's rgwx-uid from a query its signature does not cover](#radosgw-takes-a-system-keys-rgwx-uid-from-a-query-its-signature-does-not-cover) | pending | pending | ✓ |
+| [radosgw takes a system key's rgwx-uid from a query its signature does not cover](#radosgw-takes-a-system-keys-rgwx-uid-from-a-query-its-signature-does-not-cover) | [#83762](https://tracker.ceph.com/issues/83762) | [ceph/ceph#74522](https://github.com/ceph/ceph/pull/74522) | ✓ |
 | [radosgw takes a SigV4 browser upload's credential without a slash as both its key id and its scope](#radosgw-takes-a-sigv4-browser-uploads-credential-without-a-slash-as-both-its-key-id-and-its-scope) | pending | pending | ✓ |
-| [radosgw compares a request's signature in non-constant time](#radosgw-compares-a-requests-signature-in-non-constant-time) | pending | pending | ✓ |
-| [radosgw logs the signature it expects for a request before it refuses it](#radosgw-logs-the-signature-it-expects-for-a-request-before-it-refuses-it) | pending | pending | ✓ |
-| [radosgw logs a SigV4 request's signing key at debug level 10](#radosgw-logs-a-sigv4-requests-signing-key-at-debug-level-10) | pending | pending | ✓ |
+| [radosgw compares a request's signature in non-constant time](#radosgw-compares-a-requests-signature-in-non-constant-time) | [#83801](https://tracker.ceph.com/issues/83801) | [ceph/ceph#74608](https://github.com/ceph/ceph/pull/74608) | ✓ |
+| [radosgw logs the signature it expects for a request before it refuses it](#radosgw-logs-the-signature-it-expects-for-a-request-before-it-refuses-it) | [#83800](https://tracker.ceph.com/issues/83800) | [ceph/ceph#74607](https://github.com/ceph/ceph/pull/74607) | ✓ |
+| [radosgw logs a SigV4 request's signing key at debug level 10](#radosgw-logs-a-sigv4-requests-signing-key-at-debug-level-10) | [#83800](https://tracker.ceph.com/issues/83800) | [ceph/ceph#74607](https://github.com/ceph/ceph/pull/74607) | ✓ |
 | [radosgw's CompleteMultipartUpload combines the checksums of the parts it lists, not of those it completes](#radosgws-completemultipartupload-combines-the-checksums-of-the-parts-it-lists-not-of-those-it-completes) | pending | pending | ✓ |
 | [radosgw's CompleteMultipartUpload never compares a supplied CRC64NVME checksum](#radosgws-completemultipartupload-never-compares-a-supplied-crc64nvme-checksum) | pending | [ceph/ceph#71484](https://github.com/ceph/ceph/pull/71484) |  |
 | [radosgw's CompleteMultipartUpload accepts a supplied checksum that only starts with its own](#radosgws-completemultipartupload-accepts-a-supplied-checksum-that-only-starts-with-its-own) | pending | pending | ✓ |
@@ -408,22 +408,22 @@ fixes it, or when rgw-go's handling changes. go-ceph's defects live in
 | [radosgw's ListParts never reports its upload's checksum algorithm](#radosgws-listparts-never-reports-its-uploads-checksum-algorithm) | pending | pending | ✓ |
 | [radosgw's bucket delete drops the lifecycle entry of a bucket it then fails to remove](#radosgws-bucket-delete-drops-the-lifecycle-entry-of-a-bucket-it-then-fails-to-remove) | pending | pending | ✓ |
 | [radosgw's bucket rename leaves the renamed bucket out of the lifecycle index](#radosgws-bucket-rename-leaves-the-renamed-bucket-out-of-the-lifecycle-index) | pending | pending | ✓ |
-| [radosgw's retried PutObjectLockConfiguration can lock a bucket re-created under the same name](#radosgws-retried-putobjectlockconfiguration-can-lock-a-bucket-re-created-under-the-same-name) | pending | pending | ✓ |
-| [radosgw's CreateBucket with object lock skips the two permissions Amazon S3 requires for it](#radosgws-createbucket-with-object-lock-skips-the-two-permissions-amazon-s3-requires-for-it) | pending | pending | ✓ |
-| [radosgw's CreateBucket checks s3:PutBucketOwnershipControls before it reads x-amz-object-ownership](#radosgws-createbucket-checks-s3putbucketownershipcontrols-before-it-reads-x-amz-object-ownership) | pending | pending | ✓ |
-| [radosgw's CreateBucket takes an ACL other than private without s3:PutBucketAcl](#radosgws-createbucket-takes-an-acl-other-than-private-without-s3putbucketacl) | pending | pending | ✓ |
+| [radosgw's retried PutObjectLockConfiguration can lock a bucket re-created under the same name](#radosgws-retried-putobjectlockconfiguration-can-lock-a-bucket-re-created-under-the-same-name) | [#83808](https://tracker.ceph.com/issues/83808) | [ceph/ceph#74615](https://github.com/ceph/ceph/pull/74615) | ✓ |
+| [radosgw's CreateBucket with object lock skips the two permissions Amazon S3 requires for it](#radosgws-createbucket-with-object-lock-skips-the-two-permissions-amazon-s3-requires-for-it) | [#83767](https://tracker.ceph.com/issues/83767) | [ceph/ceph#74529](https://github.com/ceph/ceph/pull/74529) | ✓ |
+| [radosgw's CreateBucket checks s3:PutBucketOwnershipControls before it reads x-amz-object-ownership](#radosgws-createbucket-checks-s3putbucketownershipcontrols-before-it-reads-x-amz-object-ownership) | [#83767](https://tracker.ceph.com/issues/83767) | [ceph/ceph#74529](https://github.com/ceph/ceph/pull/74529) | ✓ |
+| [radosgw's CreateBucket takes an ACL other than private without s3:PutBucketAcl](#radosgws-createbucket-takes-an-acl-other-than-private-without-s3putbucketacl) | [#83767](https://tracker.ceph.com/issues/83767) | [ceph/ceph#74529](https://github.com/ceph/ceph/pull/74529) | ✓ |
 | [Squid stores a lifecycle configuration on an indexless bucket, which its worker cannot list](#squid-stores-a-lifecycle-configuration-on-an-indexless-bucket-which-its-worker-cannot-list) | none | [ceph/ceph#61269](https://github.com/ceph/ceph/pull/61269) | ✓ |
 | [radosgw's lifecycle configuration put and delete fail on a lost bucket race instead of retrying](#radosgws-lifecycle-configuration-put-and-delete-fail-on-a-lost-bucket-race-instead-of-retrying) | pending | pending | ✓ |
 | [radosgw's PutBucketLifecycle compares 16 bytes of a Content-MD5 of any length](#radosgws-putbucketlifecycle-compares-16-bytes-of-a-content-md5-of-any-length) | pending | pending | ✓ |
 | [radosgw's PutBucketLifecycle logs the body's MD5 as a C string, reading past its stack array](#radosgws-putbucketlifecycle-logs-the-bodys-md5-as-a-c-string-reading-past-its-stack-array) | pending | pending | ✓ |
 | [radosgw cuts a POST upload's file at its boundary's text mid-line](#radosgw-cuts-a-post-uploads-file-at-its-boundarys-text-mid-line) | pending | pending | ✓ |
-| [radosgw holds every POST form field in memory before it authenticates the form](#radosgw-holds-every-post-form-field-in-memory-before-it-authenticates-the-form) | pending | pending | ✓ |
+| [radosgw holds every POST form field in memory before it authenticates the form](#radosgw-holds-every-post-form-field-in-memory-before-it-authenticates-the-form) | [#83796](https://tracker.ceph.com/issues/83796) | [ceph/ceph#74603](https://github.com/ceph/ceph/pull/74603) | ✓ |
 | [radosgw cuts a POST form's quoted parameter at a semicolon](#radosgw-cuts-a-post-forms-quoted-parameter-at-a-semicolon) | pending | pending | ✓ |
 | [radosgw stores a POST form with no file part, or a file part no delimiter ends](#radosgw-stores-a-post-form-with-no-file-part-or-a-file-part-no-delimiter-ends) | pending | pending | ✓ |
 | [radosgw parses a POST form's preamble as its first part's header lines](#radosgw-parses-a-post-forms-preamble-as-its-first-parts-header-lines) | pending | pending | ✓ |
 | [radosgw cuts a POST form header line longer than its read window and reads the rest as another header line](#radosgw-cuts-a-post-form-header-line-longer-than-its-read-window-and-reads-the-rest-as-another-header-line) | pending | pending | ✓ |
 | [radosgw reads the part after a padded POST form delimiter without its headers](#radosgw-reads-the-part-after-a-padded-post-form-delimiter-without-its-headers) | pending | pending | ✓ |
-| [radosgw answers a website GET of an object with a redirect location twice](#radosgw-answers-a-website-get-of-an-object-with-a-redirect-location-twice) | pending | pending | ✓ |
+| [radosgw answers a website GET of an object with a redirect location twice](#radosgw-answers-a-website-get-of-an-object-with-a-redirect-location-twice) | [#83793](https://tracker.ceph.com/issues/83793) | [ceph/ceph#74600](https://github.com/ceph/ceph/pull/74600) | ✓ |
 | [radosgw's website file test decodes the key a second time](#radosgws-website-file-test-decodes-the-key-a-second-time) | pending | pending | ✓ |
 | [radosgw stores a POST upload's x-amz-website-redirect-location with its CR and LF and sends it raw](#radosgw-stores-a-post-uploads-x-amz-website-redirect-location-with-its-cr-and-lf-and-sends-it-raw) | pending | pending | ✓ |
 | [radosgw copies an empty x-amz-website-redirect-location attr from a null pointer](#radosgw-copies-an-empty-x-amz-website-redirect-location-attr-from-a-null-pointer) | pending | pending | ✓ |
@@ -432,7 +432,7 @@ fixes it, or when rgw-go's handling changes. go-ceph's defects live in
 | [radosgw's attr writes put a null-current OLH head's OLH attrs back, reverting a link that lands in between](#radosgws-attr-writes-put-a-null-current-olh-heads-olh-attrs-back-reverting-a-link-that-lands-in-between) | pending | pending | ✓ |
 | [radosgw sends a website error page one byte past its Content-Length](#radosgw-sends-a-website-error-page-one-byte-past-its-content-length) | pending | pending | ✓ |
 | [radosgw's website error document read takes the request's Range and conditionals back](#radosgws-website-error-document-read-takes-the-requests-range-and-conditionals-back) | pending | pending | ✓ |
-| [radosgw sends a website HEAD the error document's body](#radosgw-sends-a-website-head-the-error-documents-body) | pending | pending | ✓ |
+| [radosgw sends a website HEAD the error document's body](#radosgw-sends-a-website-head-the-error-documents-body) | [#83793](https://tracker.ceph.com/issues/83793) | [ceph/ceph#74600](https://github.com/ceph/ceph/pull/74600) | ✓ |
 | [radosgw writes a status its name table lacks with a null reason phrase](#radosgw-writes-a-status-its-name-table-lacks-with-a-null-reason-phrase) | pending | pending | ✓ |
 | [radosgw serves a website's custom error document for every error status, where S3 serves it for 4XX only](#radosgw-serves-a-websites-custom-error-document-for-every-error-status-where-s3-serves-it-for-4xx-only) | pending | pending | ✓ |
 | [radosgw logs a served error document as a 200 success](#radosgw-logs-a-served-error-document-as-a-200-success) | pending | pending | ✓ |
@@ -450,14 +450,14 @@ fixes it, or when rgw-go's handling changes. go-ceph's defects live in
 | [radosgw's conditional versioned write checks its condition once and links unguarded](#radosgws-conditional-versioned-write-checks-its-condition-once-and-links-unguarded) | pending | pending | ✓ |
 | [radosgw checks a suspended bucket's write conditions against the OLH head](#radosgw-checks-a-suspended-buckets-write-conditions-against-the-olh-head) | pending | [ceph/ceph#71584](https://github.com/ceph/ceph/pull/71584), [ceph/ceph#72050](https://github.com/ceph/ceph/pull/72050) | |
 | [radosgw's versioned PutObject deletes its tails when its link fails](#radosgws-versioned-putobject-deletes-its-tails-when-its-link-fails) | pending | pending | ✓ |
-| [radosgw checks a signed CORS preflight's x-amz-mfa against its key's user's device](#radosgw-checks-a-signed-cors-preflights-x-amz-mfa-against-its-keys-users-device) | pending | pending | ✓ |
+| [radosgw checks a signed CORS preflight's x-amz-mfa against its key's user's device](#radosgw-checks-a-signed-cors-preflights-x-amz-mfa-against-its-keys-users-device) | [#83761](https://tracker.ceph.com/issues/83761) | [ceph/ceph#74521](https://github.com/ceph/ceph/pull/74521) | ✓ |
 | [radosgw's user removal leaves the user's MFA devices and their seeds in the otp pool](#radosgws-user-removal-leaves-the-users-mfa-devices-and-their-seeds-in-the-otp-pool) | pending | pending | ✓ |
-| [radosgw lets a requester's own MFA device satisfy another owner's MFA delete](#radosgw-lets-a-requesters-own-mfa-device-satisfy-another-owners-mfa-delete) | pending | pending | ✓ |
+| [radosgw lets a requester's own MFA device satisfy another owner's MFA delete](#radosgw-lets-a-requesters-own-mfa-device-satisfy-another-owners-mfa-delete) | [#83798](https://tracker.ceph.com/issues/83798) | [ceph/ceph#74605](https://github.com/ceph/ceph/pull/74605) | ✓ |
 | [radosgw's lifecycle expiration guards its removal with the listed mtime's second alone](#radosgws-lifecycle-expiration-guards-its-removal-with-the-listed-mtimes-second-alone) | pending | pending | ✓ |
 | [radosgw's lifecycle pass acts on the bucket record it loaded at its start](#radosgws-lifecycle-pass-acts-on-the-bucket-record-it-loaded-at-its-start) | pending | pending | ✓ |
 | [radosgw's lifecycle aborts an expired multipart upload without its completion lock](#radosgws-lifecycle-aborts-an-expired-multipart-upload-without-its-completion-lock) | [#80895](https://tracker.ceph.com/issues/80895) | [ceph/ceph#72099](https://github.com/ceph/ceph/pull/72099) | ✓ |
 | [v21's ownership controls ops let an ACL grant change a bucket's object ownership](#v21s-ownership-controls-ops-let-an-acl-grant-change-a-buckets-object-ownership) | pending | pending | ✓ |
-| [v21's CreateBucket stores an ACL other than private on a bucket it makes BucketOwnerEnforced](#v21s-createbucket-stores-an-acl-other-than-private-on-a-bucket-it-makes-bucketownerenforced) | pending | pending | ✓ |
+| [v21's CreateBucket stores an ACL other than private on a bucket it makes BucketOwnerEnforced](#v21s-createbucket-stores-an-acl-other-than-private-on-a-bucket-it-makes-bucketownerenforced) | [#83767](https://tracker.ceph.com/issues/83767) | [ceph/ceph#74529](https://github.com/ceph/ceph/pull/74529) | ✓ |
 | [radosgw's null version removal takes the data of a null PutObject that links after it](#radosgws-null-version-removal-takes-the-data-of-a-null-putobject-that-links-after-it) | pending | pending | ✓ |
 | [cls_otp verifies any stored window, an OSD CPU cost per check](#cls_otp-verifies-any-stored-window-an-osd-cpu-cost-per-check) | pending | pending | ✓ |
 | [radosgw's otp metadata put stores a device without a seed, whose codes anyone can make](#radosgws-otp-metadata-put-stores-a-device-without-a-seed-whose-codes-anyone-can-make) | pending | pending | ✓ |
@@ -479,13 +479,13 @@ fixes it, or when rgw-go's handling changes. go-ceph's defects live in
 | [radosgw's ?layout answers 200 with an empty document when its layout fails](#radosgws-layout-answers-200-with-an-empty-document-when-its-layout-fails) | pending | pending | ✓ |
 | [radosgw's ?layout checks a cap type no caps command can grant](#radosgws-layout-checks-a-cap-type-no-caps-command-can-grant) | pending | pending | ✓ |
 | [radosgw's CompleteMultipartUpload ignores a failed read of its upload info and drops the upload's retention and legal hold](#radosgws-completemultipartupload-ignores-a-failed-read-of-its-upload-info-and-drops-the-uploads-retention-and-legal-hold) | pending | pending | ✓ |
-| [radosgw hands a sync zone's endpoint credentials to any holder of zone=read](#radosgw-hands-a-sync-zones-endpoint-credentials-to-any-holder-of-zoneread) | pending | pending | ✓ |
+| [radosgw hands a sync zone's endpoint credentials to any holder of zone=read](#radosgw-hands-a-sync-zones-endpoint-credentials-to-any-holder-of-zoneread) | [#83765](https://tracker.ceph.com/issues/83765) | [ceph/ceph#74526](https://github.com/ceph/ceph/pull/74526) | ✓ |
 | [radosgw's CopyObject sends neither x-amz-version-id nor x-amz-copy-source-version-id](#radosgws-copyobject-sends-neither-x-amz-version-id-nor-x-amz-copy-source-version-id) | pending | pending | ✓ |
 | [radosgw sends no x-amz-version-id for the null version a write makes](#radosgw-sends-no-x-amz-version-id-for-the-null-version-a-write-makes) | pending | pending | ✓ |
 | [radosgw's OLH init, replay and repair set back the mtime of a null write landing after their read](#radosgws-olh-init-replay-and-repair-set-back-the-mtime-of-a-null-write-landing-after-their-read) | pending | pending | ✓ |
 | [Squid's 404 for a key whose current version is a delete marker carries no x-amz-delete-marker](#squids-404-for-a-key-whose-current-version-is-a-delete-marker-carries-no-x-amz-delete-marker) | pending | pending | |
 | [radosgw's GET and HEAD send no x-amz-version-id for the null version they read](#radosgws-get-and-head-send-no-x-amz-version-id-for-the-null-version-they-read) | pending | pending | ✓ |
-| [radosgw's DeleteObjectTagging naming no version writes the key's OLH head, not its current version](#radosgws-deleteobjecttagging-naming-no-version-writes-the-keys-olh-head-not-its-current-version) | pending | pending | ✓ |
+| [radosgw's DeleteObjectTagging naming no version writes the key's OLH head, not its current version](#radosgws-deleteobjecttagging-naming-no-version-writes-the-keys-olh-head-not-its-current-version) | [#54214](https://tracker.ceph.com/issues/54214) | [ceph/ceph#74541](https://github.com/ceph/ceph/pull/74541) | ✓ |
 | [radosgw answers a copy source naming a delete marker's version 404 NoSuchKey](#radosgw-answers-a-copy-source-naming-a-delete-markers-version-404-nosuchkey) | pending | pending | ✓ |
 | [radosgw links a versioned write whose index completion the class refused, leaving its list entry pending until the version is removed](#radosgw-links-a-versioned-write-whose-index-completion-the-class-refused-leaving-its-list-entry-pending-until-the-version-is-removed) | pending | pending | ✓ |
 | [radosgw's lifecycle transition of a version writes its head unguarded](#radosgws-lifecycle-transition-of-a-version-writes-its-head-unguarded) | [#81669](https://tracker.ceph.com/issues/81669) (the lost race's success); pending | [ceph/ceph#72609](https://github.com/ceph/ceph/pull/72609) (the lost race's success); pending | ✓ |
@@ -497,18 +497,18 @@ fixes it, or when rgw-go's handling changes. go-ceph's defects live in
 | [radosgw's JSON parser lexes `\x` and `\X` escapes by the CPU's char signedness, and drops octal and `\X` escapes](#radosgws-json-parser-lexes-x-and-x-escapes-by-the-cpus-char-signedness-and-drops-octal-and-x-escapes) | pending | pending | ✓ |
 | [radosgw's JSON parser reads a short `\u` escape through the next escape's backslash](#radosgws-json-parser-reads-a-short-u-escape-through-the-next-escapes-backslash) | pending | pending | ✓ |
 | [radosgw's permission override lets an admin delete a version under MFA delete without a code](#radosgws-permission-override-lets-an-admin-delete-a-version-under-mfa-delete-without-a-code) | pending | pending | ✓ |
-| [The manager's config show reads an rgw service daemon's id without checking it exists](#the-managers-config-show-reads-an-rgw-service-daemons-id-without-checking-it-exists) | none | none | ✓ |
+| [The manager's config show reads an rgw service daemon's id without checking it exists](#the-managers-config-show-reads-an-rgw-service-daemons-id-without-checking-it-exists) | [#83797](https://tracker.ceph.com/issues/83797) | [ceph/ceph#74604](https://github.com/ceph/ceph/pull/74604) | ✓ |
 | [radosgw's first sync of a bucket from a peer zone never applies the peer's earlier removals](#radosgws-first-sync-of-a-bucket-from-a-peer-zone-never-applies-the-peers-earlier-removals) | [#58939](https://tracker.ceph.com/issues/58939) | none |  |
 | [radosgw's sync stores a peer's null delete marker as a numbered one once the destination sees versioning enabled](#radosgws-sync-stores-a-peers-null-delete-marker-as-a-numbered-one-once-the-destination-sees-versioning-enabled) | [#73540](https://tracker.ceph.com/issues/73540) (Resolved; this case remains) | none; [ceph/ceph#65948](https://github.com/ceph/ceph/pull/65948) fixed #73540 and leaves this case |  |
 | [A Squid or Tentacle zone lists none of the versions it syncs from a v21 zone](#a-squid-or-tentacle-zone-lists-none-of-the-versions-it-syncs-from-a-v21-zone) | [#82574](https://tracker.ceph.com/issues/82574), [#73058](https://tracker.ceph.com/issues/73058), [#73059](https://tracker.ceph.com/issues/73059) | [ceph/ceph#62469](https://github.com/ceph/ceph/pull/62469) (not backported) |  |
 | [radosgw from v21.0.0 deletes the current null version's data for a stale synced null delete marker](#radosgw-from-v2100-deletes-the-current-null-versions-data-for-a-stale-synced-null-delete-marker) | [#82573](https://tracker.ceph.com/issues/82573) | [ceph/ceph#72762](https://github.com/ceph/ceph/pull/72762) (open; stops the case observed) | ✓ |
-| [radosgw holds about 8 KiB of librados memory for each metadata header a PUT sends](#radosgw-holds-about-8-kib-of-librados-memory-for-each-metadata-header-a-put-sends) | none | none | ✓ |
+| [radosgw holds about 8 KiB of librados memory for each metadata header a PUT sends](#radosgw-holds-about-8-kib-of-librados-memory-for-each-metadata-header-a-put-sends) | [#83815](https://tracker.ceph.com/issues/83815), [#83816](https://tracker.ceph.com/issues/83816) | [ceph/ceph#74621](https://github.com/ceph/ceph/pull/74621), [ceph/ceph#74622](https://github.com/ceph/ceph/pull/74622) | ✓ |
 | [librados's op budget wraps negative for a read of 2 GiB, which aborts a Squid client and leaks a Tentacle client's throttle](#libradoss-op-budget-wraps-negative-for-a-read-of-2-gib-which-aborts-a-squid-client-and-leaks-a-tentacle-clients-throttle) | [#50031](https://tracker.ceph.com/issues/50031) | none; [ceph/ceph#24984](https://github.com/ceph/ceph/pull/24984) closed unmerged |  |
 | [radosgw answers no SHA512 checksum to a write and names it outside AWS's names](#radosgw-answers-no-sha512-checksum-to-a-write-and-names-it-outside-awss-names) | pending | [ceph/ceph#71484](https://github.com/ceph/ceph/pull/71484) |  |
 | [radosgw's UploadPartCopy answers the copied part's checksum in headers, not in CopyPartResult](#radosgws-uploadpartcopy-answers-the-copied-parts-checksum-in-headers-not-in-copypartresult) | pending | pending | ✓ |
 | [radosgw's CreateMultipartUpload answers no x-amz-checksum-type](#radosgws-createmultipartupload-answers-no-x-amz-checksum-type) | pending | pending | ✓ |
 | [radosgw's permission override lets an admin's DeleteObject bypass GOVERNANCE retention without s3:BypassGovernanceRetention](#radosgws-permission-override-lets-an-admins-deleteobject-bypass-governance-retention-without-s3bypassgovernanceretention) | pending | pending | ✓ |
-| [radosgw's DeleteObjects checks s3:BypassGovernanceRetention on the bucket's ARN, not each key's](#radosgws-deleteobjects-checks-s3bypassgovernanceretention-on-the-buckets-arn-not-each-keys) | pending | pending | ✓ |
+| [radosgw's DeleteObjects checks s3:BypassGovernanceRetention on the bucket's ARN, not each key's](#radosgws-deleteobjects-checks-s3bypassgovernanceretention-on-the-buckets-arn-not-each-keys) | [#83805](https://tracker.ceph.com/issues/83805) | [ceph/ceph#74612](https://github.com/ceph/ceph/pull/74612) | ✓ |
 | [radosgw's S3 deletes naming no version remove an object under object lock when the bucket's versioning is not enabled](#radosgws-s3-deletes-naming-no-version-remove-an-object-under-object-lock-when-the-buckets-versioning-is-not-enabled) | pending | pending | ✓ |
 | [radosgw's GetObjectAttributes needs s3:GetObject or s3:GetObjectAttributes, not both](#radosgws-getobjectattributes-needs-s3getobject-or-s3getobjectattributes-not-both) | [#72915](https://tracker.ceph.com/issues/72915) | [ceph/ceph#65441](https://github.com/ceph/ceph/pull/65441) |  |
 | [radosgw shows an encrypted upload's plaintext checksums to a requester without its key](#radosgw-shows-an-encrypted-uploads-plaintext-checksums-to-a-requester-without-its-key) | none | none | ✓ |
@@ -521,7 +521,7 @@ fixes it, or when rgw-go's handling changes. go-ceph's defects live in
 | [radosgw's DeleteObjects leaves a name's skipped OLH updates pending when its last delete fails or finds its version gone](#radosgws-deleteobjects-leaves-a-names-skipped-olh-updates-pending-when-its-last-delete-fails-or-finds-its-version-gone) | [#80886](https://tracker.ceph.com/issues/80886), [#81649](https://tracker.ceph.com/issues/81649), [#81650](https://tracker.ceph.com/issues/81650) | [ceph/ceph#72130](https://github.com/ceph/ceph/pull/72130), [ceph/ceph#72632](https://github.com/ceph/ceph/pull/72632) |  |
 | [librados keeps a service registration it answers EBUSY](#librados-keeps-a-service-registration-it-answers-ebusy) | pending | pending | ✓ |
 | [librados's rados_connect leaves the handle connecting when its monitor bootstrap fails](#libradoss-rados_connect-leaves-the-handle-connecting-when-its-monitor-bootstrap-fails) | pending | pending | ✓ |
-| [radosgw stores a NUL from a PutObject's query-string x-amz-meta value and sends it raw on GET](#radosgw-stores-a-nul-from-a-putobjects-query-string-x-amz-meta-value-and-sends-it-raw-on-get) | pending | pending | ✓ |
+| [radosgw stores a NUL from a PutObject's query-string x-amz-meta value and sends it raw on GET](#radosgw-stores-a-nul-from-a-putobjects-query-string-x-amz-meta-value-and-sends-it-raw-on-get) | [#83782](https://tracker.ceph.com/issues/83782) | [ceph/ceph#74589](https://github.com/ceph/ceph/pull/74589) | ✓ |
 | [radosgw's format_xattr cuts a quoted-printable metadata value at its first NUL](#radosgws-format_xattr-cuts-a-quoted-printable-metadata-value-at-its-first-nul) | pending | pending | ✓ |
 | [radosgw sends a metadata put's objv tag raw in RGWX_UPDATE_VERSION](#radosgw-sends-a-metadata-puts-objv-tag-raw-in-rgwx_update_version) | pending | pending | ✓ |
 | [radosgw's replay of another request's versioned delete removes a version locked after that delete's check](#radosgws-replay-of-another-requests-versioned-delete-removes-a-version-locked-after-that-deletes-check) | pending | pending | ✓ |
@@ -581,6 +581,7 @@ fixes it, or when rgw-go's handling changes. go-ceph's defects live in
 | [radosgw decides a write's version on bucket info loaded before versioning and object lock were enabled](#radosgw-decides-a-writes-version-on-bucket-info-loaded-before-versioning-and-object-lock-were-enabled) | pending | pending | ✓ |
 | [radosgw's lifecycle never transitions a version whose attrs were written after its link](#radosgws-lifecycle-never-transitions-a-version-whose-attrs-were-written-after-its-link) | pending | pending | ✓ |
 | [JSONFormattable's decode recurses once per nesting level, and faults at about 16,000](#jsonformattables-decode-recurses-once-per-nesting-level-and-faults-at-about-16000) | pending | pending | ✓ |
+| [radosgw's user id string form and its parse are not inverses when an id holds the tenant delimiter](#radosgws-user-id-string-form-and-its-parse-are-not-inverses-when-an-id-holds-the-tenant-delimiter) | pending | pending | ✓ |
 
 A ✓ under Found by us marks a defect first found by the project's own sessions, the repository owner's Claude Code sessions such as rgw-go, rgw-rs and rgw-bug-reproduction, with no earlier upstream report or fix PR.
 
@@ -1239,8 +1240,10 @@ Every new entry adds its row to this table, in document order.
   - Related: [#59077](https://tracker.ceph.com/issues/59077), open since
     2023-03, proposes refusing user IDs and display names that hold REST or
     IAM-policy delimiters; it does not mention the ACL documents.
-  - Not filed: the defect has not been reproduced on a running cluster.
-    Pending: rgw-bug-reproduction will classify it.
+  - We filed [#83788](https://tracker.ceph.com/issues/83788), whose fix,
+    [ceph/ceph#74595](https://github.com/ceph/ceph/pull/74595), is open: the writer
+    escapes every string it emits with `xml_stream_escaper`, as the Formatter
+    does. rgw-bug-reproduction will classify it.
 - **Found:** phase 1 planning of unit Z, 2026-09-29; derived from the
   source, not reproduced.
 
@@ -1538,7 +1541,15 @@ Every new entry adds its row to this table, in document order.
   `X-Goog-Meta-Foo` and passes when no metadata is stored from it. Run against the clusters of both releases on
   2026-10-14, rgw-go stored the PUT with no metadata, and radosgw stored the
   unsigned header's value as `x-amz-meta-foo`.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** our fix,
+  [ceph/ceph#74618](https://github.com/ceph/ceph/pull/74618), open, files the other meta
+  prefixes under their x-amz- names for Swift alone, so SigV4's unsigned-header
+  check and the raw X-Amz- reads see the same headers; it attaches with a
+  `Fixes:` trailer to [#42803](https://tracker.ceph.com/issues/42803), an older issue of
+  another reporter's, not one we filed. The same pull request covers "[radosgw's
+  SigV2 signature survives moving a signed x-amz directive under another meta
+  prefix](#radosgws-sigv2-signature-survives-moving-a-signed-x-amz-directive-under-another-meta-prefix)",
+  below. Sent to rgw-bug-reproduction.
 - **Found:** phase 2 unit F, task F4, 2026-10-14, in the threat analysis of
   the SigV4 relaxation; derived from the source, and the meta case
   reproduced on running radosgw v19.2.7 and v20.2.4 on 2026-10-14 (task
@@ -1718,7 +1729,12 @@ Every new entry adds its row to this table, in document order.
   it 403 SignatureDoesNotMatch and wrote no object, and radosgw answered
   200, as in task F15's run, which radosgw logged as `op=put_obj` at
   v20.2.4.
-- **Upstream:** pending: rgw-bug-reproduction confirmed it in triage on
+- **Upstream:** our fix,
+  [ceph/ceph#74618](https://github.com/ceph/ceph/pull/74618), open, covers this too:
+  filing the other meta prefixes for Swift alone leaves a renamed header out of
+  SigV2's `x_meta_map`. It attaches with a `Fixes:` trailer to
+  [#42803](https://tracker.ceph.com/issues/42803), an older issue of another
+  reporter's, not one we filed. rgw-bug-reproduction confirmed it in triage on
   2026-10-14.
 - **Found:** phase 2 unit F, the review of task F13, 2026-10-14; derived
   from the source, and the copy-source case reproduced on running radosgw
@@ -1920,8 +1936,12 @@ Every new entry adds its row to this table, in document order.
   with its two meta parameters packed into one. Run against the clusters
   of both releases on 2026-10-14, rgw-go refused it, and radosgw answered
   200 and logged the request as `op=put_obj` at v20.2.4.
-- **Upstream:** pending: rgw-bug-reproduction confirmed it in triage on
-  2026-10-14.
+- **Upstream:** we filed [#83813](https://tracker.ceph.com/issues/83813), whose fix,
+  [ceph/ceph#74619](https://github.com/ceph/ceph/pull/74619), is open: it refuses the
+  ambiguous values of all four string-to-sign entries here, a line break in a
+  query name or value among them, where a received request is authenticated;
+  radosgw's own SigV2 signer is unchanged. rgw-bug-reproduction confirmed it in
+  triage on 2026-10-14.
 - **Found:** phase 2 unit F, task F17, 2026-10-14, while checking which
   bytes a query meta line can carry; derived from the source, and the
   packed meta reproduced on running radosgw v19.2.7 and v20.2.4 the same
@@ -1976,8 +1996,11 @@ Every new entry adds its row to this table, in document order.
   signed `X-Amz-Copy-Source` inside `Expires`. Run against the clusters of
   both releases on 2026-10-14, rgw-go refused it, and radosgw answered 200
   and logged the request as `op=put_obj` at v20.2.4.
-- **Upstream:** pending: rgw-bug-reproduction confirmed it in triage on
-  2026-10-14.
+- **Upstream:** [#83813](https://tracker.ceph.com/issues/83813), which we filed for the
+  ambiguous values of the SigV2 string to sign, covers this: its fix,
+  [ceph/ceph#74619](https://github.com/ceph/ceph/pull/74619), open, refuses an `Expires`
+  the expiry check would read only the leading digits of.
+  rgw-bug-reproduction confirmed it in triage on 2026-10-14.
 - **Found:** phase 2 unit F, task F17, 2026-10-14, while checking which
   bytes the presigned date line can carry; derived from the source, and
   reproduced on running radosgw v19.2.7 and v20.2.4 the same day.
@@ -2025,7 +2048,10 @@ Every new entry adds its row to this table, in document order.
   `x:y` to `x-amz-meta-a:x` of `y`. Run against the clusters of both
   releases on 2026-10-14, rgw-go refused it, and radosgw stored it with
   200.
-- **Upstream:** pending: rgw-bug-reproduction confirmed it in triage on
+- **Upstream:** [#83813](https://tracker.ceph.com/issues/83813), which we filed for the
+  ambiguous values of the SigV2 string to sign, covers this: its fix,
+  [ceph/ceph#74619](https://github.com/ceph/ceph/pull/74619), open, refuses a colon in a
+  query meta name. rgw-bug-reproduction confirmed it in triage on
   2026-10-14.
 - **Found:** phase 2 unit F, task F17, 2026-10-14, in the audit of the
   separators the SigV2 string to sign carries; derived from the source,
@@ -2089,8 +2115,11 @@ Every new entry adds its row to this table, in document order.
   against the clusters of both releases on 2026-10-14, rgw-go answered 403
   and radosgw 400, its part number check, and neither stored anything; the
   `response-*` case was not run, as it needs a versioned bucket.
-- **Upstream:** pending: rgw-bug-reproduction confirmed it in triage on
-  2026-10-14.
+- **Upstream:** [#83813](https://tracker.ceph.com/issues/83813), which we filed for the
+  ambiguous values of the SigV2 string to sign, covers this: its fix,
+  [ceph/ceph#74619](https://github.com/ceph/ceph/pull/74619), open, refuses a
+  sub-resource value that the `&` join would read as another sub-resource.
+  rgw-bug-reproduction confirmed it in triage on 2026-10-14.
 - **Found:** phase 2 unit F, task F17, 2026-10-14, in the audit of the
   separators the SigV2 string to sign carries; derived from the source,
   not reproduced.
@@ -2191,8 +2220,12 @@ Every new entry adds its row to this table, in document order.
   header-signed PutObject with `?x-amz-meta-x=1`. Run against the clusters
   of both releases on 2026-10-14, rgw-go stored the signed `foo` alone, and
   radosgw answered 200 and stored `x` beside it.
-- **Upstream:** pending: rgw-bug-reproduction confirmed it in triage on
-  2026-10-14.
+- **Upstream:** we filed [#83814](https://tracker.ceph.com/issues/83814), whose fix,
+  [ceph/ceph#74620](https://github.com/ceph/ceph/pull/74620), is open: on a SigV2
+  request it refuses the query parameters those operations would apply
+  unsigned, and presigned query metadata other operations would drop;
+  radosgw's own SigV2 signer is unchanged. rgw-bug-reproduction confirmed it in
+  triage on 2026-10-14.
 - **Found:** phase 2 unit F, task F17, 2026-10-14, while checking which
   reads take the query's meta, and its presigned half in task F19's
   review; derived from the source, and the header route's metadata
@@ -4936,8 +4969,11 @@ Every new entry adds its row to this table, in document order.
   wrote, which has no version to check, when an account takes the email
   between the claim's read and the write over it. A radosgw gateway
   sharing the zone still takes the email.
-- **Upstream:** none for this defect. A prior-art search on 2026-10-01 found
-  no issue or fix PR; it is unfiled while filing is paused.
+- **Upstream:** we filed [#83791](https://tracker.ceph.com/issues/83791), whose fix,
+  [ceph/ceph#74598](https://github.com/ceph/ceph/pull/74598), is open: a user write that
+  would take an account's email entry is refused 409 EmailExists, and account
+  removal deletes the entry only while it names the account. A prior-art
+  search on 2026-10-01 found no earlier issue or fix PR.
 - **Found:** phase 1 admin API work (unit N, Task 1 review), 2026-10-01,
   building the memstore's shared user and account email index; derived from
   the source, not reproduced.
@@ -4993,9 +5029,15 @@ Every new entry adds its row to this table, in document order.
   sizes its output from that exact sum so every pair fits it, and checks
   each pair's compressed length against the input that remains.
 - **Upstream:** reported to the Ceph security team (security@ceph.io) on
-  2026-10-05; awaiting response. A prior-art search on 2026-10-01 found no
-  issue or fix PR; it is unfiled while filing is paused. Though a
-  memory-safety defect, it is disclosed publicly, as every defect here is.
+  2026-10-05; awaiting response. We filed [#83757](https://tracker.ceph.com/issues/83757),
+  whose fix, [ceph/ceph#74517](https://github.com/ceph/ceph/pull/74517), is open: it
+  returns an error when the chunk table does not fit in the block, when the
+  original lengths exceed a `uint32_t`, and when a chunk is longer than the
+  remaining input or output. The same pull request covers "[radosgw terminates
+  on a stored lz4 block too short for its pair table](#radosgw-terminates-on-a-stored-lz4-block-too-short-for-its-pair-table)",
+  below, whose table is one that does not fit. A prior-art search on 2026-10-01
+  found no earlier issue or fix PR. Though a memory-safety defect, it is
+  disclosed publicly, as every defect here is.
 - **Found:** phase 1 unit R, Task 2, 2026-10-01, transcribing radosgw's lz4
   decompressor; derived from the source, not reproduced.
 
@@ -6009,7 +6051,11 @@ Every new entry adds its row to this table, in document order.
   block's length against its count and pair table before it reads or
   allocates anything, and the driver fails the read with 500 UnknownError;
   `docs/differences.md` records the difference.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** [#83757](https://tracker.ceph.com/issues/83757), which we filed for
+  "[radosgw's LZ4 decompress trusts its block's pair table](#radosgws-lz4-decompress-trusts-its-blocks-pair-table)",
+  above, covers this too: its fix, [ceph/ceph#74517](https://github.com/ceph/ceph/pull/74517),
+  open, returns an error when the chunk table does not fit in the block instead
+  of decoding past its end. Sent to rgw-bug-reproduction.
 - **Found:** phase 1 unit R, Task 4, 2026-10-02, checking whether radosgw
   refuses the short lz4 blocks rgw-go's decoder specs refuse; derived from
   the source, not reproduced.
@@ -6789,8 +6835,11 @@ Every new entry adds its row to this table, in document order.
   019aaa4d101 with
   [ceph/ceph#58686](https://github.com/ceph/ceph/pull/58686), is first
   tagged in v20.0.0 and released in v20.2.0; the squid backport tracker,
-  [#67176](https://tracker.ceph.com/issues/67176), has no PR yet. This
-  defect is unfiled while filing is paused.
+  [#67176](https://tracker.ceph.com/issues/67176), has no PR yet. We filed
+  this defect as [#83764](https://tracker.ceph.com/issues/83764), whose fix,
+  [ceph/ceph#74525](https://github.com/ceph/ceph/pull/74525), is open: it judges such a
+  statement by the S3 user guide's rule, a condition limiting it to fixed
+  values of a listed key, rather than against one sample request.
 - **Found:** phase 1 unit Z, Task 4, 2026-10-04, transcribing `is_public`;
   derived from the source, and reproduced on 2026-10-15 in phase 2 task S3.
 
@@ -7174,7 +7223,9 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#72270](https://github.com/ceph/ceph/pull/72270). On main since
   5d85c65ff1af (2021), first tagged v17.1.0. Severity estimate from triage:
   CVSS 7.5 unauthenticated, 6.5 for the authenticated floor (triage
-  estimate). It is unfiled while filing is paused.
+  estimate). We filed [#83760](https://tracker.ceph.com/issues/83760), whose fix,
+  [ceph/ceph#74520](https://github.com/ceph/ceph/pull/74520), is open: `eval()` looks at
+  every value and resolves each `${...}` variable among them.
 - **Found:** phase 1 unit Z, Task 3, 2026-10-02, transcribing
   `Condition::eval`; derived from the source, with the throwing erase
   compiled and run, not reproduced on a running radosgw.
@@ -7638,7 +7689,10 @@ Every new entry adds its row to this table, in document order.
   the write resumes is 404 NoSuchKey and a same-name bucket created in that
   time does not receive the write's entries. `docs/exclusions.md` records
   the difference.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** we filed [#83809](https://tracker.ceph.com/issues/83809), whose fix,
+  [ceph/ceph#74616](https://github.com/ceph/ceph/pull/74616), is open: the write keeps
+  the bucket id and fails with NoSuchBucket when the name resolves to another
+  instance. Sent to rgw-bug-reproduction.
 - **Found:** phase 1 unit W, Task 4, 2026-10-04; derived from the source,
   not reproduced.
 
@@ -7804,7 +7858,12 @@ Every new entry adds its row to this table, in document order.
   principal (`admitsAnonymous`, `internal/policy/policy.go`;
   `docs/differences.md`, "A bucket policy is public as Amazon S3 judges
   it").
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** we filed [#83792](https://tracker.ceph.com/issues/83792), whose fix,
+  [ceph/ceph#74599](https://github.com/ceph/ceph/pull/74599), is open and closes the
+  mismatch from the identity side: `LocalApplier::is_identity` matches the
+  anonymous user only to `"*"`, so `arn:aws:iam:::root`, `""` and
+  `arn:aws:iam:::user/anonymous` no longer match an unauthenticated request.
+  Sent to rgw-bug-reproduction.
 - **Found:** review of phase 2 task S3, 2026-10-15, in an adversarial pass
   over rgw-go's judgment; derived from the source, and reproduced the same
   day.
@@ -7842,7 +7901,9 @@ Every new entry adds its row to this table, in document order.
   `else if` is original to 24d295237ef ("rgw: policy: fix NotPricipal,
   NotResource does not take effect", 2018, first tagged v14.0.1), which
   created it while fixing a different bug; cite it as the origin, not prior
-  art. It is unfiled while filing is paused.
+  art. We filed [#83758](https://tracker.ceph.com/issues/83758), whose fix,
+  [ceph/ceph#74518](https://github.com/ceph/ceph/pull/74518), is open: both lists are
+  checked when a statement names both.
 - **Found:** phase 1 unit Z, Task 4, 2026-10-04, transcribing
   `Statement::eval`; derived from the source, not reproduced.
 
@@ -7982,8 +8043,9 @@ Every new entry adds its row to this table, in document order.
   found no tracker issue and no fix. The cause is 04f26b29e0c, which came
   with [ceph/ceph#59731](https://github.com/ceph/ceph/pull/59731) for
   [#68029](https://tracker.ceph.com/issues/68029): its fix for a clang-tidy
-  null dereference added the assertion. It is unfiled while filing is
-  paused.
+  null dereference added the assertion. We filed [#83759](https://tracker.ceph.com/issues/83759),
+  whose fix, [ceph/ceph#74519](https://github.com/ceph/ceph/pull/74519), is open:
+  `do_string()` returns a parse failure where it asserted.
 - **Found:** phase 1 unit Z, Task 5, 2026-10-04, transcribing `do_string`;
   derived from the source, not reproduced.
 
@@ -8547,8 +8609,11 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#65329](https://github.com/ceph/ceph/pull/65329) (commit
   674d42d9023), is on main only, and
   [#80999](https://tracker.ceph.com/issues/80999), the payer and owner keys
-  ("cls_rgw usage trim never removes a payer-keyed record"). It is unfiled while
-  filing is paused, and a report needs a reproduction on a running system.
+  ("cls_rgw usage trim never removes a payer-keyed record"). Our fix,
+  [ceph/ceph#74539](https://github.com/ceph/ceph/pull/74539), open, passes the requested
+  user to `usage_handle_range()`, which skips records of any other user; it
+  attaches with a `Fixes:` trailer to [#48208](https://tracker.ceph.com/issues/48208), an
+  older issue of another reporter's, not one we filed.
 - **Found:** phase 1 unit M, Task 10b, 2026-10-04, emulating
   `user_usage_log_add`'s keys in fakerados; derived from the source, not
   reproduced.
@@ -9144,8 +9209,11 @@ Every new entry adds its row to this table, in document order.
   the head's write_meta had added the part (`removePartHead`,
   `internal/driver/mp_part.go`; `docs/differences.md`, "A failed part
   upload does not shrink the quota cache").
-- **Upstream:** none. rgw-bug-reproduction's prior-art search found no
-  report or fix. It is unfiled while filing is paused.
+- **Upstream:** we filed [#83789](https://tracker.ceph.com/issues/83789), whose fix,
+  [ceph/ceph#74596](https://github.com/ceph/ceph/pull/74596), is open: a new
+  `DeleteParams::update_quota_stats` skips the update for a head whose meta
+  was never written. rgw-bug-reproduction's prior-art search found no earlier
+  report or fix.
 - **Found:** phase 1 unit P, Task 4, 2026-10-05, transcribing
   `~RadosWriter`'s removal of a part head; derived from the source, not
   reproduced.
@@ -9255,8 +9323,12 @@ Every new entry adds its row to this table, in document order.
   [#80898](https://tracker.ceph.com/issues/80898),
   [#80899](https://tracker.ceph.com/issues/80899),
   [#80900](https://tracker.ceph.com/issues/80900) and
-  [#80906](https://tracker.ceph.com/issues/80906). It is unfiled while
-  filing is paused.
+  [#80906](https://tracker.ceph.com/issues/80906). We filed
+  [#83781](https://tracker.ceph.com/issues/83781), whose fix,
+  [ceph/ceph#74588](https://github.com/ceph/ceph/pull/74588), is open: the copy
+  remembers the first chunk's ETag, fails with ConcurrentModification when a
+  later chunk sees another, and passes `x-amz-copy-source-if-match` to the
+  read.
 - **Found:** phase 1 unit P, Task 4, 2026-10-05, transcribing
   UploadPartCopy's read of its source; derived from the source, not
   reproduced.
@@ -9438,11 +9510,14 @@ Every new entry adds its row to this table, in document order.
   pool does, on every page, and fails gracefully (`internal/driver/gc.go`;
   `docs/differences.md`, "The gc worker opens a chain object's pool even
   when it has none").
-- **Upstream:** none. rgw-bug-reproduction's prior-art search found no report or
-  fix. It is distinct from [#68169](https://tracker.ceph.com/issues/68169), the
+- **Upstream:** we filed [#83756](https://tracker.ceph.com/issues/83756), whose fix,
+  [ceph/ceph#74516](https://github.com/ceph/ceph/pull/74516), is open: the gc logs and
+  skips a chain object whose pool is empty, and removes the queue entry.
+  rgw-bug-reproduction's prior-art search found no earlier report or fix. It is
+  distinct from [#68169](https://tracker.ceph.com/issues/68169), the
   stall on a pool that does not exist, whose fix,
   [ceph/ceph#59902](https://github.com/ceph/ceph/pull/59902), adds no guard for
-  an empty pool. A robustness fix is worth filing once filing resumes.
+  an empty pool.
 - **Found:** phase 1 unit W, Task 9, 2026-10-05, transcribing
   `RGWGC::process`; derived from the source, not reproduced.
 
@@ -10018,8 +10093,10 @@ Every new entry adds its row to this table, in document order.
   2026-10-05; awaiting response. The skip is
   [#64308](https://tracker.ceph.com/issues/64308)'s, named by fe15b52edb5's
   message. For the rate-limit charge, rgw-bug-reproduction's prior-art
-  search found no report or fix; the fix would exempt `RGW_OP_OPTIONS_CORS`
-  from `rate_limit()`. It is unfiled while filing is paused. For the
+  search found no report or fix; we filed it with [#83761](https://tracker.ceph.com/issues/83761),
+  whose fix, [ceph/ceph#74521](https://github.com/ceph/ceph/pull/74521), is open and
+  exempts `RGW_OP_OPTIONS_CORS` from `rate_limit()`. That pull request leaves
+  the signature skip itself unchanged. For the
   answers by key kind, rgw-bug-reproduction verified the
   `rgwx-bucket-instance` path end to end at v20.2.4; the `init_quota` tell
   is ours and unverified by it. Both are unfiled while filing is paused.
@@ -10097,7 +10174,10 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** differs: a preflight's identity takes no `rgwx-uid`
   (`internal/auth/verifier.go:132-137`; `docs/differences.md`, "A
   preflight's answer says nothing of its key's user").
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** we filed [#83761](https://tracker.ceph.com/issues/83761), whose fix,
+  [ceph/ceph#74521](https://github.com/ceph/ceph/pull/74521), is open: a preflight gets a
+  bare `LocalApplier`, so no `SysReqApplier` reads its `rgwx-uid`. Sent to
+  rgw-bug-reproduction.
 - **Found:** phase 2 task BC-5, 2026-10-15, by the security review of its
   preflight signing, tracing what a forged preflight's answer tells its
   sender. Derived from the source, not reproduced.
@@ -11214,8 +11294,10 @@ Every new entry adds its row to this table, in document order.
   [#74392](https://tracker.ceph.com/issues/74392) are distinct, and the
   sibling [#81253](https://tracker.ceph.com/issues/81253), whose fix
   [ceph/ceph#72271](https://github.com/ceph/ceph/pull/72271) touches only
-  `rgw_op.cc`, leaves these handlers as they are. It is unfiled while filing
-  is paused.
+  `rgw_op.cc`, leaves these handlers as they are. We filed
+  [#83763](https://tracker.ceph.com/issues/83763), whose fix,
+  [ceph/ceph#74523](https://github.com/ceph/ceph/pull/74523), is open: a policy that
+  fails to parse throws `-EACCES` instead of being dropped.
 - **Found:** rgw-bug-reproduction, 2026-10-04, while triaging "Tentacle's
   radosgw aborts on a policy whose Statement is a string"; derived from
   the source, not reproduced.
@@ -11753,8 +11835,12 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** reported to the Ceph security team (security@ceph.io) on
   2026-10-07; awaiting response. rgw-bug-reproduction's prior-art search
   found no report or fix. CVE-2020-1760 is the response-* parameter
-  variant, and its fix does not reach a stored value. The fix would refuse,
-  or strip, control characters in a POST upload's metadata fields.
+  variant, and its fix does not reach a stored value. We filed the sink as
+  [#83782](https://tracker.ceph.com/issues/83782), whose fix,
+  [ceph/ceph#74589](https://github.com/ceph/ceph/pull/74589), is open: `dump_header`
+  replaces CR, LF and NUL in a header value with a space, so a stored value no
+  longer reaches a response header line. It does not stop the POST form
+  storing those bytes.
   The name variant is "[radosgw sends a query-string x-amz-meta name's CR
   and LF raw in GET's headers](#radosgw-sends-a-query-string-x-amz-meta-names-cr-and-lf-raw-in-gets-headers)".
 - **Found:** phase 1 unit R, Task 7 review, 2026-10-05, tracing a POST
@@ -11835,8 +11921,13 @@ Every new entry adds its row to this table, in document order.
   name is not sent", added by #202).
 - **Upstream:** reported to the Ceph security team (security@ceph.io) on
   2026-10-12; awaiting response. CVE-2020-1760 is the response-* parameter
-  variant, and its fix does not reach a stored name. The fix would refuse,
-  or strip, control characters in a metadata name, wherever it arrives.
+  variant, and its fix does not reach a stored name. We filed two issues, each
+  with an open fix: [#83783](https://tracker.ceph.com/issues/83783), whose
+  [ceph/ceph#74590](https://github.com/ceph/ceph/pull/74590) refuses a metadata name
+  holding a C0 control character or DEL with InvalidArgument, and
+  [#83782](https://tracker.ceph.com/issues/83782), whose
+  [ceph/ceph#74589](https://github.com/ceph/ceph/pull/74589) sends no response header
+  whose name holds CR, LF or NUL.
 - **Found:** phase 1, X14's task review, 2026-10-08, while checking header
   spellings. Derived from the source, not reproduced on a running system.
 
@@ -12019,7 +12110,13 @@ Every new entry adds its row to this table, in document order.
   write stops when the name names another bucket"). The block writes of
   `internal/op/publicaccess.go` and the ownership controls writes of
   `internal/op/ownership.go` retry through it.
-- **Upstream:** none. rgw-bug-reproduction's triage on 2026-10-07 found no
+- **Upstream:** we filed [#83808](https://tracker.ceph.com/issues/83808), whose fix,
+  [ceph/ceph#74615](https://github.com/ceph/ceph/pull/74615), is open: the retry keeps
+  the bucket id and fails with NoSuchBucket when the name resolves to another
+  instance or to none, which also covers "[radosgw's retried
+  PutObjectLockConfiguration can lock a bucket re-created under the same
+  name](#radosgws-retried-putobjectlockconfiguration-can-lock-a-bucket-re-created-under-the-same-name)",
+  below. rgw-bug-reproduction's triage on 2026-10-07 found no earlier
   report or fix; [#51572](https://tracker.ceph.com/issues/51572) reports a
   distinct defect of the same retry ("radosgw's PutBucketPolicy retry
   writes back the bucket attrs its request started with", below).
@@ -12121,9 +12218,12 @@ Every new entry adds its row to this table, in document order.
   since 2021-07-07, reports the same mechanism and the same fix, building
   the attrs from the refreshed bucket inside the retried write, and gives
   RGWPutCORS and RGWDeleteCORS as its examples; found as prior art by
-  rgw-bug-reproduction's triage. No fix PR: a search on 2026-10-28 of
-  ceph/ceph's pull requests for `retry_raced_bucket_write` and for #51572
-  found none that builds the attrs afresh.
+  rgw-bug-reproduction's triage. No fix PR but ours: a search on 2026-10-28
+  of ceph/ceph's pull requests for `retry_raced_bucket_write` and for #51572
+  found none that builds the attrs afresh, and
+  [ceph/ceph#74538](https://github.com/ceph/ceph/pull/74538), open, now does, attaching
+  to that issue with a `Fixes:` trailer. The issue is its reporter's, not
+  ours.
 - **Found:** phase 1 unit M, Task 11, 2026-10-07, transcribing
   `RGWPutBucketPolicy::execute` at v19.2.6; reported upstream before us.
   PutBucketCors's race reproduced by task BC-8, 2026-10-28, and every
@@ -12315,8 +12415,10 @@ Every new entry adds its row to this table, in document order.
   `internal/driver/mp_layout.go`; `docs/differences.md`, "An upload id
   holding a "." is NoSuchUpload").
 - **Upstream:** reported to the Ceph security team (security@ceph.io) on
-  2026-10-07; awaiting response. The fix would check that an upload id is
-  well formed at the four handlers before it names an upload.
+  2026-10-07; awaiting response. We filed [#83777](https://tracker.ceph.com/issues/83777),
+  whose fix, [ceph/ceph#74544](https://github.com/ceph/ceph/pull/74544), is open: the
+  four handlers answer NoSuchUpload for an upload id holding a `.`, which the
+  ids radosgw generates never do.
 - **Found:** phase 1 unit P, Task 8 review, 2026-10-07, reading how the
   multipart ops name their upload; derived from the source, not reproduced.
 
@@ -12366,8 +12468,10 @@ Every new entry adds its row to this table, in document order.
   covers only the parse's digit check, and relates it to
   [#71458](https://tracker.ceph.com/issues/71458), CVE-2025-48052, an
   UploadPartCopy crash on a copy source's url escape: the same op, a
-  distinct defect. The fix would refuse a negative or out-of-range bound
-  with 416 in `init_processing`, before the loop, as rgw-go does.
+  distinct defect. We filed [#83776](https://tracker.ceph.com/issues/83776), whose fix,
+  [ceph/ceph#74543](https://github.com/ceph/ceph/pull/74543), is open: `init_processing`
+  refuses a range with a negative bound with `ERANGE`, 416 InvalidRange,
+  before the loop, as rgw-go does.
 - **Found:** phase 1 unit P, Task 8, 2026-10-07, transcribing
   init_processing's range parse; derived from the source, not reproduced.
 
@@ -12617,9 +12721,14 @@ Every new entry adds its row to this table, in document order.
   too (`DeleteBucket`, `internal/driver/bucketops.go`), and its user
   removal answers a listed bucket that is gone with NoSuchUser
   (`RemoveUser`, `internal/op/adminuser.go`).
-- **Upstream:** none. rgw-bug-reproduction's triage found no report or
-  fix. The fix would unlink the bucket before it deletes it, or let the
-  user removal take a listed bucket that is gone as removed.
+- **Upstream:** [#83804](https://tracker.ceph.com/issues/83804), which we filed for the
+  walks that act on a bucket the list's owner no longer holds, takes the
+  second of those courses for the purge path: its fix,
+  [ceph/ceph#74611](https://github.com/ceph/ceph/pull/74611), open, has
+  `execute_remove` skip a listed bucket whose name no longer holds the listed
+  instance, so `user rm --purge-data` no longer answers NoSuchUser. A removal
+  without purge-data still refuses with EEXIST while the entry is there.
+  rgw-bug-reproduction's triage found no earlier report or fix.
 - **Found:** re-review of phase 1 unit N, Task 4, 2026-10-07, reading the
   user removal's bucket loop; derived from the source, not reproduced.
 
@@ -12799,8 +12908,10 @@ Every new entry adds its row to this table, in document order.
   API and Swift authentication"); a later phase that adds it must refuse
   an empty key.
 - **Upstream:** reported to the Ceph security team (security@ceph.io) on
-  2026-10-12; awaiting response. rgw-bug-reproduction classified it on
-  2026-10-07.
+  2026-10-12; awaiting response. We filed [#83778](https://tracker.ceph.com/issues/83778),
+  whose fix, [ceph/ceph#74545](https://github.com/ceph/ceph/pull/74545), is open: the
+  modify starts from the stored Swift key, and TempAuth refuses a key whose
+  stored secret is empty. rgw-bug-reproduction classified it on 2026-10-07.
 - **Found:** phase 1 unit N, Task 5, 2026-10-07, transcribing
   `RGWAccessKeyPool` for the admin key and subuser routes; derived from
   the source, and confirmed by rgw-bug-reproduction.
@@ -13156,8 +13267,12 @@ Every new entry adds its row to this table, in document order.
   `internal/driver/bucketadmin.go`; `docs/differences.md`, "Bucket link and
   unlink write differently from radosgw").
 - **Upstream:** reported to the Ceph security team (security@ceph.io) on
-  2026-10-12; awaiting response. rgw-bug-reproduction classified it on
-  2026-10-08.
+  2026-10-12; awaiting response. We filed [#83766](https://tracker.ceph.com/issues/83766),
+  whose fix, [ceph/ceph#74528](https://github.com/ceph/ceph/pull/74528), is open: the
+  link reads the target name's entry point first and refuses with EEXIST when
+  it names a different bucket id, which also covers "[radosgw's bucket link by
+  bucket id takes the name from the live bucket](#radosgws-bucket-link-by-bucket-id-takes-the-name-from-the-live-bucket)",
+  below. rgw-bug-reproduction classified it on 2026-10-08.
 - **Found:** phase 1 unit N, Task 6, 2026-10-08, reading the admin bucket
   routes; derived from the source, not reproduced.
 
@@ -13206,8 +13321,12 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** reported to the Ceph security team (security@ceph.io) on
   2026-10-12 together with "[radosgw's bucket rename loses a bucket config
   write made through the old name](#radosgws-bucket-rename-loses-a-bucket-config-write-made-through-the-old-name)",
-  as one combined fix; awaiting response. rgw-bug-reproduction classified
-  it on 2026-10-08 (transient; heals on retry).
+  as one combined fix; awaiting response. We filed that combined fix as
+  [#83780](https://tracker.ceph.com/issues/83780), whose pull request,
+  [ceph/ceph#74586](https://github.com/ceph/ceph/pull/74586), is open: it removes the old
+  instance first, checked against the version `link()` read, and rolls the new
+  name back when that fails. rgw-bug-reproduction classified it on 2026-10-08
+  (transient; heals on retry).
 - **Found:** phase 1 unit N, Task 6, 2026-10-08, reading the admin bucket
   routes; derived from the source, not reproduced.
 
@@ -13288,9 +13407,13 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** reported to the Ceph security team (security@ceph.io) on
   2026-10-12 together with "[radosgw's failed bucket rename leaves the old
   name to the old owner](#radosgws-failed-bucket-rename-leaves-the-old-name-to-the-old-owner)",
-  as one combined fix; awaiting response. The retry-path evidence above
-  was found after that report and passed to rgw-bug-reproduction as an
-  addendum.
+  as one combined fix; awaiting response. We filed that combined fix as
+  [#83780](https://tracker.ceph.com/issues/83780), whose pull request,
+  [ceph/ceph#74586](https://github.com/ceph/ceph/pull/74586), is open: the old instance
+  is removed first, checked against the version `link()` read, so a config
+  write through the old name that lands in between is not lost. The retry-path
+  evidence above was found after that report and passed to
+  rgw-bug-reproduction as an addendum.
 - **Found:** phase 1 closing review, an unverified lead traced in
   follow-up X40, 2026-10-12, reading the admin bucket rename; the retry
   path in follow-up X42, 2026-10-12; derived from the source, not
@@ -13427,7 +13550,12 @@ Every new entry adds its row to this table, in document order.
   missing one is created exclusively (`claimName`,
   `internal/driver/bucketadmin.go`; `docs/differences.md`, "Bucket link and
   unlink write differently from radosgw").
-- **Upstream:** pending: rgw-bug-reproduction will classify it.
+- **Upstream:** [#83766](https://tracker.ceph.com/issues/83766), which we filed for the
+  link that overwrites a live name, covers this too: its fix,
+  [ceph/ceph#74528](https://github.com/ceph/ceph/pull/74528), open, reads the target
+  name's entry point first and refuses a link, one made with `--bucket-id`
+  included, whose target name holds a different bucket id.
+  rgw-bug-reproduction will classify it.
 - **Found:** review of phase 1 unit N, Task 6, 2026-10-08; derived from
   the source, not reproduced.
 
@@ -14354,9 +14482,12 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#57901](https://github.com/ceph/ceph/pull/57901) and to
   quincy by [ceph/ceph#57907](https://github.com/ceph/ceph/pull/57907).
   The matcher it replaced walked both `std::string_view`s to their ends, a
-  NUL included (`rgw/rgw_string.cc:16-45` at 94fa9bd2d90's parent). The
-  fix would make `match_wildcards` compare whole strings, or refuse a NUL
-  in an object name as the path's check does.
+  NUL included (`rgw/rgw_string.cc:16-45` at 94fa9bd2d90's parent). We filed
+  [#83790](https://tracker.ceph.com/issues/83790), whose fix,
+  [ceph/ceph#74597](https://github.com/ceph/ceph/pull/74597), is open and takes
+  the second course for the one path that can name such an object: a POST object
+  key holding a NUL, after `${filename}` substitution, is refused with
+  InvalidArgument. `match_wildcards` still cuts at a NUL.
 - **Found:** review of follow-up X23, 2026-10-08; derived from the source,
   not reproduced.
 
@@ -15188,8 +15319,14 @@ Every new entry adds its row to this table, in document order.
   does (`getZoneConfig`, `internal/admin/info.go`; `ZoneParams.Dump`,
   `internal/meta/dump_zone.go`), and logs neither.
 - **Upstream:** reported to the Ceph security team (security@ceph.io) on
-  2026-10-12; awaiting response. rgw-bug-reproduction's prior-art search
-  found no report or fix for this endpoint and cap. Main is unfixed:
+  2026-10-12; awaiting response. We filed [#83765](https://tracker.ceph.com/issues/83765),
+  whose fix, [ceph/ceph#74526](https://github.com/ceph/ceph/pull/74526), is open: the op
+  encodes a copy with `system_key` cleared and with `tier_config`'s secrets and
+  passwords and every endpoint's userinfo replaced, so it also covers "[radosgw
+  hands a sync zone's endpoint credentials to any holder of
+  zone=read](#radosgw-hands-a-sync-zones-endpoint-credentials-to-any-holder-of-zoneread)".
+  rgw-bug-reproduction's prior-art search found no earlier report or fix for
+  this endpoint and cap. Main is unfixed:
   `RGWOp_ZoneConfig_Get` still checks `zone=read` alone and dumps the zone
   parameters
   ([rgw_rest_config.h:28](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_rest_config.h#L28)
@@ -15447,9 +15584,10 @@ Every new entry adds its row to this table, in document order.
   bucket given to a new owner, outside any account, whose existing
   objects answer that owner 403 while new ones work, which the reporter
   puts down to the objects' old ACLs, the mechanism the Impact derives.
-  The fix would compare each loaded bucket's owner with the user, in
-  every try, and write the adopted bucket's entry point only under the
-  version of one that still names that instance.
+  We filed [#83804](https://tracker.ceph.com/issues/83804), whose fix,
+  [ceph/ceph#74611](https://github.com/ceph/ceph/pull/74611), is open: each walk acts on
+  a listed bucket only while its name holds the listed instance and the list's
+  owner owns it, and skips the other entries.
 - **Found:** follow-up X32, 2026-10-12: the suspension while fixing
   rgw-go's adoption, the adoption of an entry without an id in its fix
   round, and the adoption of a listed instance another owner holds and
@@ -15807,7 +15945,10 @@ Every new entry adds its row to this table, in document order.
   refused the anonymous GetObject and ListBucket, with and without a
   Referer, where the build before the fix served the GetObject and the
   ListBucket that sent one. radosgw's own answer was not asked.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** we filed [#83802](https://tracker.ceph.com/issues/83802), whose fix,
+  [ceph/ceph#74609](https://github.com/ceph/ceph/pull/74609), is open: a Swift container
+  ACL's `.r:*` or `anonymous` grant counts as public. Sent to
+  rgw-bug-reproduction.
 - **Found:** phase 2 task S3, 2026-10-15, checking `acl.Policy.IsPublic`
   against Amazon S3's rule for ACLs. Its review traced the IgnorePublicAcls
   escape the same day. Derived from the source, not reproduced.
@@ -15983,7 +16124,10 @@ Every new entry adds its row to this table, in document order.
   400 InvalidArgument before the body (`internal/op/checksumreq.go`;
   `docs/differences.md`, "A checksum algorithm rgw-go does not compute is
   refused at write").
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** we filed [#83787](https://tracker.ceph.com/issues/83787), whose fix,
+  [ceph/ceph#74594](https://github.com/ceph/ceph/pull/74594), is open: `Cksum::decode`
+  throws `buffer::malformed_input` for an unknown type id or a length other
+  than the type's digest size. Sent to rgw-bug-reproduction.
 - **Found:** the phase 2 write-path research, 2026-10-13
   (`docs/superpowers/plans/2026-10-13-phase-2/research/research-writepath.md`,
   §6, defect 9); recorded by phase 2 task WP-1, 2026-10-15, which added the
@@ -16846,8 +16990,10 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** not affected: it has no rate limiter yet. Phase 3's must give
   an account's tokens back only for a request whose identity has an
   account.
-- **Upstream:** none found; unfiled. Searched 2026-10-30, each method first
-  run on a known match:
+- **Upstream:** we filed [#83794](https://tracker.ceph.com/issues/83794), whose fix,
+  [ceph/ceph#74601](https://github.com/ceph/ceph/pull/74601), is open: the token goes
+  back only when the requester has an account. No earlier report or fix.
+  Searched 2026-10-30, each method first run on a known match:
   - ceph/ceph pull requests, through `gh search prs` (ceph/ceph has GitHub
     issues disabled), which finds #71681 by `IAM account rate limiter` and
     the open [ceph/ceph#70008](https://github.com/ceph/ceph/pull/70008),
@@ -17828,7 +17974,9 @@ Every new entry adds its row to this table, in document order.
   MFA delete again"). The specs "refuses the retry once the write it lost to
   enabled MFA delete" and "refuses the retry once the write it lost to
   enabled object lock" (`internal/op/bucketversioning_test.go`) pin it.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** we filed [#83806](https://tracker.ceph.com/issues/83806), whose fix,
+  [ceph/ceph#74613](https://github.com/ceph/ceph/pull/74613), is open: both checks run
+  again inside the retried write's lambda. Sent to rgw-bug-reproduction.
 - **Found:** phase 2 Task V10, 2026-10-15, transcribing
   `RGWSetBucketVersioning::execute`; derived from the source, not
   reproduced.
@@ -18105,7 +18253,10 @@ Every new entry adds its row to this table, in document order.
   past 131,072 elements and attributes or 64 levels, and a start tag past
   16 KiB (docs/differences.md, "An XML request body is held to 131,072
   elements and attributes, 64 levels and 16 KiB a start tag").
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** we filed [#83770](https://tracker.ceph.com/issues/83770), whose fix,
+  [ceph/ceph#74534](https://github.com/ceph/ceph/pull/74534), is open: the parser
+  installs doctype and entity-declaration handlers, so a body carrying a DTD
+  fails to parse. Sent to rgw-bug-reproduction.
 - **Found:** phase 2 task BC-17, 2026-10-15, recording what radosgw does
   with a DTD in a PutPublicAccessBlock body; its bound and its
   pre-authorization reach corrected by the task's review the same day. The
@@ -19146,8 +19297,11 @@ Every new entry adds its row to this table, in document order.
   descriptions and notes for `is_string_in_set`, `AllowedOrigin` and "CORS
   rule", and of ceph/ceph's pull requests for `is_string_in_set`, found
   only that fix, its backports and the 2013 request for a unit test,
-  [#6232](https://tracker.ceph.com/issues/6232). The over-match itself is
-  pending: sent to rgw-bug-reproduction.
+  [#6232](https://tracker.ceph.com/issues/6232). We filed the over-match as
+  [#83769](https://tracker.ceph.com/issues/83769), whose fix,
+  [ceph/ceph#74532](https://github.com/ceph/ceph/pull/74532), is open: the pattern is
+  split on `*` alone and the value must be at least as long as prefix plus
+  suffix. Sent to rgw-bug-reproduction.
 - **Found:** phase 2 task BC-2, 2026-10-15, transcribing
   `is_string_in_set`; its two-`*` behaviour corrected by the task review
   the same day; reproduced by task BC-8, 2026-10-28.
@@ -19253,8 +19407,10 @@ Every new entry adds its row to this table, in document order.
   [#50812](https://tracker.ceph.com/issues/50812)) and a release-notes
   backport, [#55855](https://tracker.ceph.com/issues/55855), and a search
   of ceph/ceph's pull requests for `ExposeHeader` and CVE-2021-3524 found
-  the newline half's #35773 and its two backports alone. A forward port to
-  main and the supported branches is pending: sent to
+  the newline half's #35773 and its two backports alone. We filed the forward
+  port as [#83768](https://tracker.ceph.com/issues/83768), whose fix,
+  [ceph/ceph#74530](https://github.com/ceph/ceph/pull/74530), is open and ports the
+  pacific commit to main: escape `\n` and then `\r`. Sent to
   rgw-bug-reproduction.
 - **Found:** phase 2 task BC-2, 2026-10-15, reading `format_exp_headers`;
   the task review matched it to CVE-2021-3524 the same day; reproduced by
@@ -20028,8 +20184,10 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** not affected. Its trailers never reach the request's
   headers: `op.AuthResult.Trailers` answers only the name a reader asks
   for (`internal/op/identity.go`, `internal/auth/chunked.go`).
-- **Upstream:** pending: sent to rgw-bug-reproduction. Prior art not
-  searched.
+- **Upstream:** we filed [#83795](https://tracker.ceph.com/issues/83795), whose fix,
+  [ceph/ceph#74602](https://github.com/ceph/ceph/pull/74602), is open: only
+  `x-amz-checksum-*` trailers, which the checksum filter reads, reach
+  `req_info.env`. Sent to rgw-bug-reproduction; prior art not searched.
 - **Found:** phase 2 task WP-3, 2026-10-19, reading
   `extract_trailing_headers` to keep rgw-go's trailer values. The task's
   adversarial review the same day added the bucket log, the bare LF and
@@ -20488,7 +20646,12 @@ Every new entry adds its row to this table, in document order.
   would need a condition (docs/differences.md, "A POST policy needs no
   condition for a checksum field" and "POST policy names are compared over
   all their bytes").
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** we filed [#83773](https://tracker.ceph.com/issues/83773), whose fix,
+  [ceph/ceph#74537](https://github.com/ceph/ceph/pull/74537), is open: the
+  `x-amz-checksum-` literal must be a prefix, the algorithm is compared by
+  length, a form-part name holding a control byte is refused, and
+  `ltstr_nocase` compares the strings' full lengths. Sent to
+  rgw-bug-reproduction.
 - **Found:** phase 2 task BC-30, 2026-10-19, transcribing Tentacle's
   checksum exception; the acl, Content-Type, tagging and key sinks by the
   task's review the same day, and the Kind raised to security by
@@ -20553,7 +20716,10 @@ Every new entry adds its row to this table, in document order.
   (docs/differences.md, "A POST policy with a `\x` or `\X` escape, a
   number json_spirit takes from the host's libm, or nesting past 10000 is
   refused").
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** we filed [#83799](https://tracker.ceph.com/issues/83799), whose fix,
+  [ceph/ceph#74606](https://github.com/ceph/ceph/pull/74606), is open: every
+  `JSONParser::parse()` overload refuses input nested deeper than 200 levels,
+  before json_spirit reads it. Sent to rgw-bug-reproduction.
 - **Found:** phase 2 task BC-30, 2026-10-19, reading how JSONParser reads
   a policy; the stack measured by the task's review and its fix round.
   Not reproduced on a running system.
@@ -20755,7 +20921,11 @@ Every new entry adds its row to this table, in document order.
   authentication, and reads no checksum field (`internal/s3/handler.go:434-441`;
   `docs/differences.md`, "PutObject and CopyObject authorize a request before
   they read what the store holds for it").
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** we filed [#83771](https://tracker.ceph.com/issues/83771), whose fix,
+  [ceph/ceph#74535](https://github.com/ceph/ceph/pull/74535), is open: it ports
+  `RGWPutObj::execute`'s handling, so a missing checksum value is no checksum
+  supplied and the logged arguments are null-guarded. Sent to
+  rgw-bug-reproduction.
 - **Found:** rgw-bug-reproduction's triage of phase 2 task BC-30,
   2026-10-20; reproduced on a disposable cluster.
 
@@ -21134,7 +21304,10 @@ Every new entry adds its row to this table, in document order.
   (`getPublicAccessBlock`, `internal/s3/publicaccess.go`;
   `docs/differences.md`, "A GetPublicAccessBlock error is its error document
   alone").
-- **Upstream:** pending: logged by rgw-bug-reproduction (BC19-1).
+- **Upstream:** we filed [#83793](https://tracker.ceph.com/issues/83793), whose fix,
+  [ceph/ceph#74600](https://github.com/ceph/ceph/pull/74600), is open: the op returns
+  after the error header. That one tracker and pull request cover the three
+  framing entries here. Logged by rgw-bug-reproduction (BC19-1).
 - **Found:** phase 2 planning, 2026-10-13, reading
   `RGWGetBucketPublicAccessBlock_ObjStore_S3::send_response`; checked at
   v19.2.7 and v20.2.4 by task BC-19, 2026-10-20, and rated possibly
@@ -21562,7 +21735,11 @@ Every new entry adds its row to this table, in document order.
   retention to the limit, and `objectlock.PeriodFits` tells a rule whose
   period from now passes it (`docs/differences.md`, "A date real_time cannot
   hold is refused").
-- **Upstream:** pending: sent to rgw-bug-reproduction (L1-1).
+- **Upstream:** we filed [#83774](https://tracker.ceph.com/issues/83774), whose fix,
+  [ceph/ceph#74540](https://github.com/ceph/ceph/pull/74540), is open:
+  `retention_period_valid()` bounds Days and Years, and
+  `get_lock_until_date()` returns nullopt when the modification time plus the
+  period overflows. Sent to rgw-bug-reproduction (L1-1).
 - **Found:** phase 2 Task L1, 2026-10-20, transcribing `from_iso_8601` and
   `get_lock_until_date`; derived from the source, and reproduced by phase 2
   Task C13 (a), 2026-11-28.
@@ -22495,7 +22672,10 @@ Every new entry adds its row to this table, in document order.
   It does not reproduce the race either: its PutBucketVersioning checks
   object lock again on each try (`internal/op/bucketversioning.go:129-135`,
   `:149-152`).
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** we filed [#83807](https://tracker.ceph.com/issues/83807), whose fix,
+  [ceph/ceph#74614](https://github.com/ceph/ceph/pull/74614), is open: a current
+  expiration that removes the version itself skips the removal when
+  `pass_object_lock_check()` refuses. Sent to rgw-bug-reproduction.
 - **Found:** phase 2 planning; confirmed by task C2, 2026-10-20, reading
   both tags; Kind and reachability corrected by C2's review and
   rgw-bug-reproduction's triage, 2026-10-20. Not reproduced on a running
@@ -22766,12 +22946,15 @@ Every new entry adds its row to this table, in document order.
   bytes as %XX in both headers, which a strict client reads, starting no
   header of its own" (`internal/s3/lifecycleheaders_test.go`) pins it
   through a server.
-- **Upstream:** pending: sent to rgw-bug-reproduction, which takes it to
+- **Upstream:** we filed the sink as [#83782](https://tracker.ceph.com/issues/83782),
+  whose fix, [ceph/ceph#74589](https://github.com/ceph/ceph/pull/74589), is open:
+  `dump_header` sends no header whose name holds CR, LF or NUL and replaces
+  each of the three with a space in a value, and a rule ID with a control
+  character is refused with InvalidArgument. It therefore covers all three
+  paths. Sent to rgw-bug-reproduction, which takes it to
   security@ceph.io as an addendum to the thread of "[radosgw stores a POST upload's x-amz-meta fields with their CR and LF and sends them raw on GET](#radosgw-stores-a-post-uploads-x-amz-meta-fields-with-their-cr-and-lf-and-sends-them-raw-on-get)" and "[radosgw sends a query-string x-amz-meta name's CR and LF raw in GET's headers](#radosgw-sends-a-query-string-x-amz-meta-names-cr-and-lf-raw-in-gets-headers)".
   Their filed fixes refuse the bad bytes where each input arrives, so
-  neither covers this path; the fix that covers all three belongs at the
-  sink, refusing or percent-encoding CR and LF in `dump_header` or
-  `ClientIO::send_header`. Prior art for the lifecycle path not searched.
+  neither covers this path. Prior art for the lifecycle path not searched.
 - **Found:** task C2, 2026-10-20, reading the header builders at both
   tags; the copy-source site, the character-reference note and the guard
   added by C2's review and rgw-bug-reproduction's triage, 2026-10-20; the
@@ -23241,7 +23424,10 @@ Every new entry adds its row to this table, in document order.
   `rgw_s3_client_max_sig_ver` is set to 1, 2 or 3; such a peer's forwarded
   and fetch requests would run on rgw-go as the system user. Multisite is
   excluded, so nothing rgw-go serves today breaks.
-- **Upstream:** pending: sent to rgw-bug-reproduction, which sends it
+- **Upstream:** we filed [#83762](https://tracker.ceph.com/issues/83762), whose fix,
+  [ceph/ceph#74522](https://github.com/ceph/ceph/pull/74522), is open: a SigV2 header or
+  query-string request, and a POST form request, carrying any `rgwx-` argument
+  is refused with AccessDenied. Sent to rgw-bug-reproduction, which sends it
   upstream as an addendum with the preflight entry above.
 - **Found:** phase 2 task BC-31, 2026-10-20, tracing what of the request
   the browser-upload strategy's identity reads, and then which signatures
@@ -23329,7 +23515,10 @@ Every new entry adds its row to this table, in document order.
   `subtle.ConstantTimeCompare` on the header path, presigned URLs and POST
   forms alike (`internal/auth/sigv4.go:79-95`). No client sees a
   difference, so no exclusion.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** we filed [#83801](https://tracker.ceph.com/issues/83801), whose fix,
+  [ceph/ceph#74608](https://github.com/ceph/ceph/pull/74608), is open: a new
+  `rgw_signature_equal()`, a length check and `CRYPTO_memcmp()`, replaces the
+  lexicographic compare in both engines. Sent to rgw-bug-reproduction.
 - **Found:** phase 2 task BC-31's review, 2026-10-20, transcribing
   `LocalEngine::authenticate` for the browser-upload path; written as a
   hardening finding by rgw-bug-reproduction's triage the same day. Derived
@@ -23413,7 +23602,11 @@ Every new entry adds its row to this table, in document order.
   credentials in a refusal or in its log"
   (`internal/auth/browserupload_test.go`) pins it for a form. No client
   sees a difference, so no exclusion.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** we filed [#83800](https://tracker.ceph.com/issues/83800), whose fix,
+  [ceph/ceph#74607](https://github.com/ceph/ceph/pull/74607), is open: it removes these
+  lines, and the signing-key lines of "[radosgw logs a SigV4 request's signing
+  key at debug level 10](#radosgw-logs-a-sigv4-requests-signing-key-at-debug-level-10)",
+  below, which the same tracker covers. Sent to rgw-bug-reproduction.
 - **Found:** phase 2 task BC-31's review, 2026-10-20, transcribing
   `LocalEngine::authenticate` for the browser-upload path; the oracle, the
   POST forgery and the gather-level check by rgw-bug-reproduction's triage
@@ -23529,7 +23722,11 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** unaffected: `internal/auth` logs no signing key or signature
   at any level (`internal/auth/doc.go:5-7`). No client sees a difference,
   so no exclusion.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** [#83800](https://tracker.ceph.com/issues/83800), which we filed for the
+  logged signatures and signing keys together, covers this: its fix,
+  [ceph/ceph#74607](https://github.com/ceph/ceph/pull/74607), open, removes the `date_k`
+  through `signing_k` lines, the computed-signature lines and the aws-chunked
+  chunk and trailer signature lines. Sent to rgw-bug-reproduction.
 - **Found:** phase 2 task BC-31's fix round, 2026-10-20, checking what else
   on the path to the signature compare logs key material. Derived from the
   source, not reproduced.
@@ -25243,7 +25440,12 @@ Every new entry adds its row to this table, in document order.
   writing nothing, when the name names another instance, and authorizes
   each retry again (`internal/op/bucketobjectlock.go`; `docs/differences.md`,
   "A retried bucket write stops when the name names another bucket").
-- **Upstream:** pending: sent to rgw-bug-reproduction, whose triage on
+- **Upstream:** [#83808](https://tracker.ceph.com/issues/83808), which we filed for the
+  by-name refresh, covers this: its fix,
+  [ceph/ceph#74615](https://github.com/ceph/ceph/pull/74615), open, fails the retried
+  write with NoSuchBucket when the name no longer resolves to the instance the
+  request was authorized against. The unauthorized retry it also composes is
+  untouched. Sent to rgw-bug-reproduction, whose triage on
   2026-10-21 added no row of its own: the case composes the two it tracks,
   the by-name refresh and the unauthorized retry.
 - **Found:** phase 2 task L2, 2026-10-21, reading the retry of
@@ -25342,7 +25544,11 @@ Every new entry adds its row to this table, in document order.
   s3:PutBucketObjectLockConfiguration and s3:PutBucketVersioning too").
   rgw-go reads the header in the handler and checks it in the op's execute,
   before anything is written.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** [#83767](https://tracker.ceph.com/issues/83767), which we filed for the
+  permissions CreateBucket's config headers require, covers this: its fix,
+  [ceph/ceph#74529](https://github.com/ceph/ceph/pull/74529), open, tests
+  s3:PutBucketObjectLockConfiguration and s3:PutBucketVersioning when the
+  object-lock header is sent. Sent to rgw-bug-reproduction.
 - **Found:** phase 2 task L2's review, 2026-10-21, against Amazon S3's
   CreateBucket reference. The ownership check this entry first took for a
   working sibling was found dead by the scoped re-review and verified here
@@ -25440,7 +25646,11 @@ Every new entry adds its row to this table, in document order.
   x-amz-object-ownership is authorized as s3:PutBucketOwnershipControls
   too"). The S3 handler does not read the header yet, so no request reaches
   the check until it does.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** [#83767](https://tracker.ceph.com/issues/83767), which we filed for the
+  permissions CreateBucket's config headers require, covers this: its fix,
+  [ceph/ceph#74529](https://github.com/ceph/ceph/pull/74529), open, parses the headers
+  before `verify_permission`, so the ownership check reads a value that is
+  there. Sent to rgw-bug-reproduction.
 - **Found:** phase 2 task L2's scoped re-review, 2026-10-21, checking the
   sibling the CreateBucket-with-object-lock entry led with; verified here
   and independently by rgw-bug-reproduction. Derived from the source, not
@@ -25503,7 +25713,13 @@ Every new entry adds its row to this table, in document order.
   (`NonPrivateACL`, `internal/s3/bucket.go` and `internal/op/bucketops.go`;
   `docs/differences.md`, "CreateBucket with an ACL other than private is
   authorized as s3:PutBucketAcl too").
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** we filed [#83767](https://tracker.ceph.com/issues/83767), whose fix,
+  [ceph/ceph#74529](https://github.com/ceph/ceph/pull/74529), is open: CreateBucket's
+  config headers are parsed before `verify_permission`, which then tests
+  s3:PutBucketAcl, s3:PutBucketObjectLockConfiguration, s3:PutBucketVersioning
+  and s3:PutBucketOwnershipControls as each header requires. That one tracker
+  and pull request cover the four CreateBucket entries here. Sent to
+  rgw-bug-reproduction.
 - **Found:** phase 2 task L2's review, 2026-10-21, beside the object-lock
   permissions on the same Amazon S3 page; ceph main's BlockPublicAcls check
   found by the controller and verified here. Derived from the source, not
@@ -26015,7 +26231,12 @@ Every new entry adds its row to this table, in document order.
   times the line, and keeps none of them; before rgw-go kept only those two
   it allocated 109,653,680 bytes, 26.1 times (task BC-29's fix round,
   under `-race`).
-- **Upstream:** pending: sent to rgw-bug-reproduction, which logged it as
+- **Upstream:** we filed [#83796](https://tracker.ceph.com/issues/83796), whose fix,
+  [ceph/ceph#74603](https://github.com/ceph/ceph/pull/74603), is open: a new
+  `rgw_max_post_pre_data_length`, 20 KiB by default, bounds the form data kept
+  before the file part, a form past it gets 400
+  MaxPostPreDataLengthExceeded, and kept fields are copied out of the receive
+  buffer. Sent to rgw-bug-reproduction, which logged it as
   BC29-1, security conditional, and confirmed the mechanism and the order
   from the source.
 - **Found:** phase 2 task BC-29, 2026-10-21, bounding the form reader's
@@ -26343,7 +26564,10 @@ Every new entry adds its row to this table, in document order.
   `internal/op/website_get.go`; `websiteGet.serveErrorDoc`,
   `internal/s3/website_serve.go`; `docs/differences.md`, "An object's
   website redirect is answered once").
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** [#83793](https://tracker.ceph.com/issues/83793), which we filed for the
+  three S3 paths that write past their declared framing, covers this: its fix,
+  [ceph/ceph#74600](https://github.com/ceph/ceph/pull/74600), open, marks the redirect
+  sent. Sent to rgw-bug-reproduction.
 - **Found:** phase 2 unit B, Task BC-14, 2026-10-22, porting the website
   GetObject's redirect. Derived from the source, not reproduced.
 
@@ -26962,7 +27186,10 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** differs: a HEAD gets the document's headers alone
   (`websiteGet.serveErrorDoc`, `internal/s3/website_serve.go`;
   `docs/differences.md`, "A website HEAD's error document has no body").
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** [#83793](https://tracker.ceph.com/issues/83793), which we filed for the
+  three S3 paths that write past their declared framing, covers this: its fix,
+  [ceph/ceph#74600](https://github.com/ceph/ceph/pull/74600), open, builds the HEAD
+  error-document op without data. Sent to rgw-bug-reproduction.
 - **Found:** phase 2 unit B, Task BC-15, 2026-10-22, porting
   `serve_errordoc`. Derived from the source, not reproduced.
 
@@ -28215,10 +28442,11 @@ Every new entry adds its row to this table, in document order.
   verifier granted on its key's id alone (`verifyMFA`,
   `internal/s3/request.go`; `docs/differences.md`, "A preflight's x-amz-mfa
   is not checked").
-- **Upstream:** pending: sent to rgw-bug-reproduction. Prior art not
-  searched. The fix belongs at the sink, where the preflight is granted
-  without its signature compared: giving it the key's tenant and nothing
-  else of the key's user leaves `verify_mfa` no device to check.
+- **Upstream:** we filed [#83761](https://tracker.ceph.com/issues/83761), whose fix,
+  [ceph/ceph#74521](https://github.com/ceph/ceph/pull/74521), is open and takes the sink:
+  a preflight skips the MFA check and gets a bare `LocalApplier`, so
+  `verify_mfa` has no device to check. Sent to rgw-bug-reproduction; prior art
+  not searched.
 - **Found:** phase 2 Task V13d, 2026-10-22, reading what `postauth_init`
   does for a request its identity's grant did not verify. Derived from the
   source, not reproduced.
@@ -28410,8 +28638,10 @@ Every new entry adds its row to this table, in document order.
   verdict the same way (`internal/op/deleteobject.go`,
   `internal/op/deleteobjects.go`), so a requester's own device satisfies
   neither unless the requester owns the bucket.
-- **Upstream:** pending: sent to rgw-bug-reproduction. Prior art not
-  searched.
+- **Upstream:** we filed [#83798](https://tracker.ceph.com/issues/83798), whose fix,
+  [ceph/ceph#74605](https://github.com/ceph/ceph/pull/74605), is open: a verified pin
+  counts only from the bucket owner's root identity or an admin. Sent to
+  rgw-bug-reproduction; prior art not searched.
 - **Found:** phase 2 Task V13d's automated security review, 2026-10-22;
   traced at both tags in the task's first fix round; verified at v20.2.4 by
   rgw-bug-reproduction's triage the same day, which filed it as security:
@@ -28772,7 +29002,11 @@ Every new entry adds its row to this table, in document order.
   `docs/differences.md`, "CreateBucket with x-amz-object-ownership is
   authorized as s3:PutBucketOwnershipControls too"). The S3 handler does not
   read the header yet.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** [#83767](https://tracker.ceph.com/issues/83767), which we filed for the
+  permissions CreateBucket's config headers require, covers this: its fix,
+  [ceph/ceph#74529](https://github.com/ceph/ceph/pull/74529), open, refuses
+  BucketOwnerEnforced together with an ACL other than private, with
+  InvalidBucketAclWithObjectOwnership. Sent to rgw-bug-reproduction.
 - **Found:** phase 2 task BC-28c, 2026-10-23, comparing v21.1.2's
   CreateBucket with its PutBucketOwnershipControls against Amazon S3's
   reference. Derived from the source, not reproduced.
@@ -30628,7 +30862,11 @@ Every new entry adds its row to this table, in document order.
   "masks only the document, so the zone the gateway holds keeps its secrets"
   (`internal/admin/info_test.go`) and those of `MaskZoneSecrets`
   (`internal/meta/dump_zone_test.go`) pin it.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** [#83765](https://tracker.ceph.com/issues/83765), which we filed for the
+  zone's system key, covers this too: its fix,
+  [ceph/ceph#74526](https://github.com/ceph/ceph/pull/74526), open, replaces every
+  `secret` and `password` in `tier_config` and the userinfo of every
+  `endpoint`. Sent to rgw-bug-reproduction.
 - **Found:** phase 2 task WP-20b, 2026-10-27, auditing the admin answers
   that render zone configuration for tier secrets. Derived from the source,
   not reproduced.
@@ -31056,8 +31294,13 @@ Every new entry adds its row to this table, in document order.
   null instance entry it left; rgw-go's read of `versionId=null` there
   finds a head without a manifest and an entry that is no delete marker,
   and answers 404 NoSuchKey (`namedVersion`, `internal/driver/stat.go`).
-- **Upstream:** pending: triaged by rgw-bug-reproduction, 2026-10-27;
-  prior art not searched.
+- **Upstream:** our fix,
+  [ceph/ceph#74541](https://github.com/ceph/ceph/pull/74541), open, resolves the target
+  as `modify_obj_attrs()` does, reading through `read_attrs()` so an empty
+  instance follows the olh; it attaches with a `Fixes:` trailer to
+  [#54214](https://tracker.ceph.com/issues/54214), an older issue of another
+  reporter's, not one we filed. Triaged by rgw-bug-reproduction, 2026-10-27;
+  prior art not searched beyond that issue.
 - **Found:** phase 2 task V14a, 2026-10-27, serving DeleteObjectTagging on
   versioned buckets, tracing a lead from task V6's review; reproduced at
   v20.2.4 by rgw-bug-reproduction, 2026-10-27.
@@ -32161,8 +32404,11 @@ Every new entry adds its row to this table, in document order.
   now under the daemon's lock (ceph/ceph#71039).
 - **rgw-go:** not affected: it writes `id` in every registration, as
   radosgw does (`serviceMetadata`, `internal/cli/servicemap.go`).
-- **Upstream:** none. A prior-art search on 2026-10-30 found no issue or fix
-  PR, each search first checked against a known match. It covered GitHub
+- **Upstream:** we filed [#83797](https://tracker.ceph.com/issues/83797), whose fix,
+  [ceph/ceph#74604](https://github.com/ceph/ceph/pull/74604), is open: the walk moves
+  into `DaemonStateIndex::resolve_rgw_key()`, which skips a daemon without an
+  `id`. A prior-art search on 2026-10-30 found no earlier issue or fix PR,
+  each search first checked against a known match. It covered GitHub
   pull requests on ceph/ceph, where issues are disabled, for
   `metadata.find("id")`; `"config show"` with rgw, crash or segfault;
   `handle_open service_daemon`; `"service daemon" caps mgr`;
@@ -32733,8 +32979,15 @@ Every new entry adds its row to this table, in document order.
   about 200 more headers fit; and its in-flight byte limit weighs these
   steps as librados budgets them, by their names' and values' bytes rather
   than the buffers they hold (`internal/radosclient/goceph/limiter.go:144-263`).
-- **Upstream:** none found. A prior-art search on 2026-11-03 found no issue
-  or fix PR, each search first checked against a known match. It covered
+- **Upstream:** we filed one issue per buffer:
+  [#83815](https://tracker.ceph.com/issues/83815), whose fix,
+  [ceph/ceph#74621](https://github.com/ceph/ceph/pull/74621), is open and copies each
+  `x-amz-meta-*` value into a buffer of its own size, and
+  [#83816](https://tracker.ceph.com/issues/83816), whose fix,
+  [ceph/ceph#74622](https://github.com/ceph/ceph/pull/74622), is open and does the same
+  for the attribute name `ObjectOperation::add_xattr` appends to the step's
+  `indata`. A prior-art search on 2026-11-03 found no earlier issue or fix PR,
+  each search first checked against a known match. It covered
   tracker.ceph.com's full-text issue search for `rgw_max_attrs_num_in_req`,
   `rgw_max_attr_size` and `rgw_max_attr_name_len`; `max_header_size` alone
   and with memory, attrs or metadata; `add_xattr` alone and with memory;
@@ -33226,7 +33479,10 @@ Every new entry adds its row to this table, in document order.
   `internal/op/objectlock.go`; `docs/differences.md`, "DeleteObjects checks
   s3:BypassGovernanceRetention for each key, on the key's ARN"), pinned in
   `internal/op/objectlock_test.go`.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** we filed [#83805](https://tracker.ceph.com/issues/83805), whose fix,
+  [ceph/ceph#74612](https://github.com/ceph/ceph/pull/74612), is open: DeleteObjects
+  evaluates the action per object, against the object's ARN. Sent to
+  rgw-bug-reproduction.
 - **Found:** phase 2 planning of unit L (object lock), 2026-10-13, comparing
   the two deletes' `verify_permission`; registered by task L4, 2026-10-28.
   Derived from the source, and reproduced by phase 2 Task C13 (a),
@@ -34327,7 +34583,11 @@ Every new entry adds its row to this table, in document order.
   NUL included (`fieldValue`, `internal/s3/headers.go`;
   `docs/differences.md`, "A stored header value's NUL and other control
   bytes go out as spaces").
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** [#83782](https://tracker.ceph.com/issues/83782), which we filed for the
+  response-header sink, covers the send: its fix,
+  [ceph/ceph#74589](https://github.com/ceph/ceph/pull/74589), open, replaces a NUL in a
+  header value with a space. It does not stop the attr being stored with the
+  NUL. Sent to rgw-bug-reproduction.
 - **Found:** phase 2 task WP-28, 2026-11-14, tracing whether a client can
   store the NUL that GET sends; derived from the source, not reproduced.
 
