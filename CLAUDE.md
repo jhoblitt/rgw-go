@@ -60,6 +60,14 @@ before writing Go here.
 - `docs/exclusions.md` and `docs/differences.md` are canonical for rgw-rs too: announce every
   material change to either to the rgw-rs Claude session.
 - Design: docs/superpowers/specs/2026-09-25-rgw-go-design.md. Plans: docs/superpowers/plans/.
+- Progress is shown as a flood bar: `python3 .superpowers/tools/phase2_bar.py`
+  from the worktree root (`phase1_bar.py` for the finished phase). The owner
+  asks for it by name, as "the task flood bar". It counts the `### Task <ID>:`
+  headings of the phase 2 unit plans as `origin/main` holds them, and reads each
+  task's state from `.superpowers/sdd/00-index/phase2-state.txt` — one
+  `<ID> done|busy` line per task, last line per task wins, no line means
+  waiting. That state file is maintained by hand, not derived from git, so the
+  bar under-reports whenever it is behind; update it as tasks merge.
 
 ## Working rules (end-of-phase-1 review, docs/porting-process.md)
 
