@@ -95,10 +95,18 @@ var _ = Describe("the ledgers workflow", func() {
 		check = stepIndex(steps, "run the check", func(s workflowStep) bool { return strings.Contains(s.Run, "parity\" check") })
 	})
 
-	It("runs on pull_request_target alone, so that GitHub runs the default branch's copy, on every pull request", func() {
+	// pull_request, not pull_request_target: every pull_request_target run of
+	// this workflow has ended in startup_failure since 2026-12-05, and a
+	// startup failure creates no check run, so a required check that can never
+	// report blocked every pull request. The trigger goes back when GitHub
+	// starts those runs again, and this spec with it. What the old trigger
+	// guaranteed and this one cannot is that the definition itself comes from
+	// the default branch; what the checker READS is still pinned, by the
+	// checkout spec below.
+	It("runs on pull_request alone, with no filter, so the check reports on every pull request", func() {
 		Expect(wf.On).To(HaveLen(1))
-		Expect(wf.On).To(HaveKey("pull_request_target"))
-		trigger := wf.On["pull_request_target"]
+		Expect(wf.On).To(HaveKey("pull_request"))
+		trigger := wf.On["pull_request"]
 		for _, filter := range []string{"paths", "paths-ignore", "branches", "branches-ignore"} {
 			Expect(trigger).NotTo(HaveKey(filter))
 		}
@@ -124,7 +132,12 @@ var _ = Describe("the ledgers workflow", func() {
 		checkout := steps[stepIndex(steps, "use actions/checkout", func(s workflowStep) bool {
 			return strings.HasPrefix(s.Uses, "actions/checkout@")
 		})]
-		Expect(checkout.With).NotTo(HaveKey("ref"))
+		// Explicit under pull_request, whose default is the pull request's
+		// merge commit; pull_request_target defaulted to the base branch and
+		// needed no ref at all. Pinned to the BASE ref rather than merely
+		// forbidden: anything naming the head would build the checker from the
+		// pull request's own sources.
+		Expect(checkout.With).To(HaveKeyWithValue("ref", "${{ github.event.pull_request.base.ref }}"))
 		Expect(checkout.With).NotTo(HaveKey("repository"))
 		for _, s := range steps {
 			for _, verb := range []string{"checkout", "switch", "worktree", "reset", "restore", "read-tree", "archive", "source ", "bash ", "make "} {
