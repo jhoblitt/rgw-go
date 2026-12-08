@@ -409,6 +409,57 @@ way to get something the agent already wants, not a chore beside it.
   record at all. The remainder is adjudication, and no verb yet records an
   adjudication.
 
+## Round-1 findings the first rework missed
+
+Five more from the round-1 reviews, applied 2026-12-08.
+
+### Definitions are read at a pinned ref, never from the working tree
+
+Measured today: the agent worktrees run **9, 12, 36, 39 and 39 commits behind
+`origin/main`**, and the main clone 183 behind. A gate that calls
+`LoadDefs("docs/tasks/")` against whatever the caller happens to have checked
+out decides against a stale graph — it can miss a blocker that merged this
+morning, and two agents in different worktrees can reach opposite decisions
+about the same task in the same minute.
+
+Definitions are therefore resolved from a **named ref**, `origin/main` by
+default, read through git rather than the filesystem. A `--defs-ref` flag
+exists for testing and for the owner, and the ref actually used is printed with
+any refusal, so a surprising decision can be traced to the tree it was made
+against.
+
+### An event carries the tip it was appended at
+
+Two intended occurrences with identical content hash to one id and coalesce
+into a single file, silently losing one. Including the parent tip in the
+event's content makes two events from different tips distinct, and gives the
+log a causal chain as a side effect — the fold's order stops depending on
+anything self-reported.
+
+### Backfilled judgments are exempt from the merged-pull-request check
+
+A `Done` event written by the migration predates the `Task:` trailer
+convention entirely, so the pull-request lookup finds nothing and reports every
+backfilled task. The new check would be red on the day it lands, which is how a
+check gets disabled. Backfilled events carry their origin in `Reason`, and
+reconciliation exempts them from that finding while still reporting them under
+a distinct kind, so they are visible without being failures.
+
+### Registration needs no file
+
+`register` writes a `Registered` event carrying id and title and nothing else.
+Requiring a definition file would mean a pull request to capture a task, which
+is the ceremony this design exists to remove — and review findings become tasks
+continually.
+
+### Reconciliation refuses to pass vacuously
+
+A wrong `--defs-ref`, a wrong root, or a changed heading grammar yields zero
+definitions and therefore zero findings, which reads as green. Finding nothing
+to check is not the same as finding nothing wrong: reconcile reports the counts
+it worked from, and **exits non-zero when it loaded no definitions or no plan
+headings at all.**
+
 ## Settled by the author, not the owner
 
 These came from the builder check of 2026-12-07 and are my calls. Each changes

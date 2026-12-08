@@ -66,9 +66,9 @@ From the adversarial review of 2026-12-08, whose top finding three reviewers rea
 
 **Files:** Create `event.go`, `event_test.go`, `task_suite_test.go`
 
-**Interfaces:** Produces `type Event struct` with `Task, Kind, Actor, Reason, DefHash, Overrides string` and `Evidence []Result`; `EventKind` constants `Registered, CriteriaSet, Claimed, Shipped, Done, Released, Retracted, Forced`; `type Result struct { Criterion int; Command []string; ExitCode int; Tail, Attested, Tree string }`; `func (e Event) ID() string`; `Encode`/`Decode`.
+**Interfaces:** Produces `type Event struct` with `Task, Kind, Actor, Reason, DefHash, Overrides, Parent string` and `Evidence []Result`, where `Parent` is the log tip the event was appended at, so two otherwise identical events do not hash to one id and coalesce; `EventKind` constants `Registered, CriteriaSet, Claimed, Shipped, Done, Released, Retracted, Forced`; `type Result struct { Criterion int; Command []string; ExitCode int; Tail, Attested, Tree string }`; `func (e Event) ID() string`; `Encode`/`Decode`.
 
-- [ ] **Step 1: Specs** — identical content yields one id; any field change changes it; `Decode(Encode(e))` round-trips including empty `Evidence`; encoding 100 times yields one id, so no map iteration reaches the bytes.
+- [ ] **Step 1: Specs** — **two events identical but for `Parent` have different ids**, so a repeated intentional action is not silently coalesced; identical content yields one id; any field change changes it; `Decode(Encode(e))` round-trips including empty `Evidence`; encoding 100 times yields one id, so no map iteration reaches the bytes.
 - [ ] **Step 2: Watch them fail.**
 - [ ] **Step 3: Implement.** `Overrides` names the refusal a `Forced` event overrides, so Task 6 can lapse it. `Result.Tree` records the tree an executable criterion ran against; evidence naming no tree is unfalsifiable.
 - [ ] **Step 4: Specs pass.**
@@ -96,13 +96,13 @@ From the adversarial review of 2026-12-08, whose top finding three reviewers rea
 
 **Files:** Create `def.go`, `def_test.go`, `docs/tasks/README.md`
 
-**Interfaces:** Produces `type Release string` — `ReleaseMerged, ReleaseDone`; `type GateOp string` — `OpClaim, OpClose`; `type Blocker struct { Task string; On GateOp; Rel Release }`; `type Criterion struct { Text string; Command []string }`; `type Def struct { ID, Title, Unit, Heading string; Criteria []Criterion; Blockers []Blocker }`; `func LoadDefs(planDir, critDir string) (map[string]Def, []Finding, error)`; `func (d Def) Hash() string`.
+**Interfaces:** Produces `type Release string` — `ReleaseMerged, ReleaseDone`; `type GateOp string` — `OpClaim, OpClose`; `type Blocker struct { Task string; On GateOp; Rel Release }`; `type Criterion struct { Text string; Command []string }`; `type Def struct { ID, Title, Unit, Heading string; Criteria []Criterion; Blockers []Blocker }`; `func LoadDefs(repo, ref, planDir, critDir string) (map[string]Def, []Finding, error)`; `func (d Def) Hash() string`.
 
 **Dependencies are parsed from the plans, not re-authored.** Criteria live in their own small files so adding them never rewrites a plan.
 
 - [ ] **Step 1: Specs** — `Depends on: S1, V0.` yields blockers with `Rel=ReleaseDone`; `Depends on: V32 merged.` yields `Rel=ReleaseMerged`; `nothing` yields none; a prerequisite naming an unknown id becomes a `Finding`, not an error; `Unit` comes from the definition, **not** the id prefix — pin `WP-22` in the `T` unit file, which is real today; a task with no criteria file loads and is `Draft`; `Hash()` covers criteria and blockers and ignores whitespace.
 - [ ] **Step 2: Watch them fail.**
-- [ ] **Step 3: Implement.** Port `ready.py`'s parser — read it first rather than writing a second grammar for the same lines.
+- [ ] **Step 3: Implement.** Definitions are read **from `ref` through git**, never from the working tree: worktrees here run 9 to 183 commits behind `origin/main`, so a filesystem read decides against a stale graph. Port `ready.py`'s parser — read it first rather than writing a second grammar for the same lines.
 - [ ] **Step 4: Specs pass.**
 - [ ] **Step 5: Commit** `feat(task): load definitions from the plans' dependency lines`
 
@@ -214,7 +214,7 @@ From the adversarial review of 2026-12-08, whose top finding three reviewers rea
 
 **`MergedWithoutTask` is the finding the first draft lacked.** Every other check fires on something written; this one fires on nothing being written, which is the 32% case.
 
-- [ ] **Step 1: Specs** — **a merged pull request naming no task yields a finding**; **a task whose criteria exist only as an event and never reached its definition file yields a finding**, so the deferred review is not a skipped one, and a task closed against event-only criteria yields one at error severity; a `Shipped` task whose pull requests merged with no close yields one; a `Done` task whose lookup reports no merged pull request yields one; a definition claiming a non-existent heading yields one naming both; a heading with no definition yields one, a definition with no heading does **not**; a closed task whose definition hash changed yields one; **an unlapsed `Forced` yields one carrying its reason**; a retraction with claimed dependents yields one per dependent; **`reconcile` exits non-zero when any finding is at or above error severity** — pin that exit code, since a check that cannot fail is this project's recurring defect.
+- [ ] **Step 1: Specs** — **a merged pull request naming no task yields a finding**; **a task whose criteria exist only as an event and never reached its definition file yields a finding**, so the deferred review is not a skipped one, and a task closed against event-only criteria yields one at error severity; a `Shipped` task whose pull requests merged with no close yields one; a `Done` task whose lookup reports no merged pull request yields one; a definition claiming a non-existent heading yields one naming both; a heading with no definition yields one, a definition with no heading does **not**; a closed task whose definition hash changed yields one; **an unlapsed `Forced` yields one carrying its reason**; a retraction with claimed dependents yields one per dependent; **a backfilled `Done` is exempt from the merged-pull-request finding** and reported under its own kind, since it predates the trailer and would otherwise make the check red on the day it lands; **reconcile exits non-zero if it loaded no definitions or no headings at all**, because finding nothing to check is not finding nothing wrong; **`reconcile` exits non-zero when any finding is at or above error severity** — pin that exit code, since a check that cannot fail is this project's recurring defect.
 - [ ] **Step 2: Watch them fail.** **Step 3: Implement.** `PRLookup` is an interface: specs use a fake, CI a `gh`-backed one. Some tasks ship into `jhoblitt/ceph` and the go-ceph fork, so the lookup needs a token beyond `contents: read` — Task 13 wires it.
 - [ ] **Step 4: Specs pass.**
 - [ ] **Step 5: Commit** `feat(task): reconcile contradiction and omission`
@@ -239,7 +239,7 @@ From the adversarial review of 2026-12-08, whose top finding three reviewers rea
 
 **Files:** Create `main.go`, `cli.go`, `cli_test.go`
 
-- [ ] **Step 1: Specs** — subcommands `register`, `criteria`, `claim`, `release`, `close`, `retract`, `adjudicate`, `status`, `graph`, `reconcile`, `migrate`; **`register` takes an id and a title and nothing else**, so capture costs one command; `graph --format mermaid|dot [--unit U] [--task X --depth N]` writes to stdout; **the exit-code contract asserted on all three paths** — refused `1`, usage `2`, success `0`; `--force` requires `--reason` and `--overrides` at the CLI layer as well as in the gate; `status` on a missing ref exits non-zero rather than printing an empty board.
+- [ ] **Step 1: Specs** — subcommands `register`, `criteria`, `claim`, `release`, `close`, `retract`, `adjudicate`, `status`, `graph`, `reconcile`, `migrate`; **`register` takes an id and a title and nothing else and writes no file**, so capture costs one command and never a pull request; `graph --format mermaid|dot [--unit U] [--task X --depth N]` writes to stdout; **the exit-code contract asserted on all three paths** — refused `1`, usage `2`, success `0`; `--force` requires `--reason` and `--overrides` at the CLI layer as well as in the gate; `status` on a missing ref exits non-zero rather than printing an empty board.
 - [ ] **Step 2: Watch them fail.** **Step 3: Implement**, following `hack/parity`'s cobra shape and package-doc usage block.
 - [ ] **Step 4: Specs pass.**
 - [ ] **Step 5: Commit** `feat(task): wire the CLI and the exit-code contract`
