@@ -66,7 +66,7 @@ From the adversarial review of 2026-12-08, whose top finding three reviewers rea
 
 **Files:** Create `event.go`, `event_test.go`, `task_suite_test.go`
 
-**Interfaces:** Produces `type Event struct` with `Task, Kind, Actor, Reason, DefHash, Overrides, Parent string` and `Evidence []Result`, where `Parent` is the log tip the event was appended at, so two otherwise identical events do not hash to one id and coalesce; `EventKind` constants `Registered, CriteriaSet, Claimed, Shipped, Done, Released, Retracted, Forced`; `type Result struct { Criterion int; Command []string; ExitCode int; Tail, Attested, Tree string }`; `func (e Event) ID() string`; `Encode`/`Decode`.
+**Interfaces:** Produces `type Event struct` with `Task, Kind, Actor, Reason, DefHash, Overrides, Parent string` and `Evidence []Result`, where `Parent` is the log tip the event was appended at, so two otherwise identical events do not hash to one id and coalesce; `EventKind` constants `Registered, CriteriaSet, Claimed, Shipped, Done, Released, Retracted, Forced, Adjudicated`; `type Result struct { Criterion int; Command []string; ExitCode int; Tail, Attested, Tree string }`; `func (e Event) ID() string`; `Encode`/`Decode`.
 
 - [ ] **Step 1: Specs** — **two events identical but for `Parent` have different ids**, so a repeated intentional action is not silently coalesced; identical content yields one id; any field change changes it; `Decode(Encode(e))` round-trips including empty `Evidence`; encoding 100 times yields one id, so no map iteration reaches the bytes.
 - [ ] **Step 2: Watch them fail.**
@@ -229,7 +229,7 @@ From the adversarial review of 2026-12-08, whose top finding three reviewers rea
 
 **Verified counts.** 264 headings. The hand file marks 180 done; **57 are corroborated by a ledger line**; **79 ids have no record at all**. "180 done" is not reconstructible, so this writes what is defensible and lists the rest.
 
-- [ ] **Step 1: Specs** — `SeedDefs` emits one definition per heading with its parsed blockers and no criteria, so every seeded task is `Draft`; an id that already has a definition is left alone and reported; **`Backfill` writes `Done` events only for the 57 corroborated**, each marked backfilled in `Reason` with no invented evidence; a hand-done task with no corroboration becomes a `Finding`, never an event; the 79 unrecorded ids are a distinct finding kind; **`Adjudicate` records a human verdict**, so adjudication is not spelled `close --force`; ids parse for every real shape — pin `F10`, `V3b`, `WP-31`, `T-6`, `BC-22`, `CL4`.
+- [ ] **Step 1: Specs** — `SeedDefs` emits one definition per heading with its parsed blockers and no criteria, so every seeded task is `Draft`; an id that already has a definition is left alone and reported; **`Backfill` writes `Done` events only for the 57 corroborated**, each marked backfilled in `Reason` with no invented evidence; a hand-done task with no corroboration becomes a `Finding`, never an event; the 79 unrecorded ids are a distinct finding kind; **`Adjudicate` writes its own `Adjudicated` kind**, which the fold treats as `Done`-with-no-evidence and which reconcile always reports — so adjudication is not an ungated `close` wearing another name, and the ~200 judgments the migration needs are visible as a block rather than indistinguishable from verified work; ids parse for every real shape — pin `F10`, `V3b`, `WP-31`, `T-6`, `BC-22`, `CL4`.
 - [ ] **Step 2: Watch them fail.** **Step 3: Implement.** **Step 4: Specs pass.**
 - [ ] **Step 5: Commit** `feat(task): seed definitions and backfill only what is corroborated`
 
@@ -246,15 +246,15 @@ From the adversarial review of 2026-12-08, whose top finding three reviewers rea
 
 ---
 
-### Task 13: Put recording on the critical path
+### Task 13: Put recording where GitHub enforces it
 
-**Files:** Modify `.superpowers/tools/ctrl/ship.sh`, `.superpowers/tools/ctrl/merge_gate.sh`, `.superpowers/sdd/00-index/impl-brief-common.md`, `Makefile`, a CI workflow; retire `phase2-state.txt`; point `phase2_bar.py` and `ready.py` at the tool.
+**Files:** Create `.github/workflows/tasks.yml`; create `hack/task/internal/task/trailer.go`, `trailer_test.go`; modify `Makefile`; retire `phase2-state.txt`; point `phase2_bar.py` and `ready.py` at the tool.
 
-**This task is why the design was rewritten.** Without it the tool is a better place to write state nobody writes.
+**This task is why the design was rewritten, and the first rework put it in the wrong place.** `.superpowers/` has **zero tracked files**, so welding the path to `ship.sh` and `merge_gate.sh` would have put the critical path where no commit, pull request or review can see it — and an agent can run `gh pr create` itself regardless, as the 2026-12-07 pull requests did. The only unskippable thing here is a **required status check**, because the ruleset refuses a merge without one.
 
-- [ ] **Step 1: Specs** — `ship.sh` takes a task id, writes the `Task:` trailer into the pull request body, appends a `Shipped` event, and **refuses to open a pull request without one**, in the same spirit as its existing refusal to half-ship; `merge_gate.sh` refuses a merge whose pull request names no task; `make task` builds `bin/task`; the CI job runs `task reconcile` and fails on error-severity findings.
+- [ ] **Step 1: Specs** — `ParseTrailer(body string) ([]string, error)` reads every `Task: <id>` line, accepts **several** (4 merged pull requests carried two tasks, and 24 tasks took two or more), and accepts the literal `none`; the check **fails a pull request whose body names no task at all**, so `Task: none` is a recorded answer rather than an omission — 248 of 460 pull requests since phase 2 began are plan, registry, process or dependency work, and a scheme with no answer for them is bypassed on day one; **on merge, CI appends a `Shipped` event per named task**, so `Shipped` means merged and not "a draft was opened", which in the first rework released dependents a median of 31 minutes and at worst 146 hours early and had no reverse edge for a pull request closed unmerged; `make task` builds `bin/task`; the workflow also runs `task reconcile` and fails on error-severity findings.
 - [ ] **Step 2: Watch them fail.**
-- [ ] **Step 3: Implement.** Add the claim-returns-brief rule to `impl-brief-common.md`, so an implementer's first command is its claim. Point the flood bar and `ready.py` at `task status --json`. `.superpowers/` is untracked, so retiring the hand file is a filesystem step rather than part of a commit — say so in the step instead of promising a commit that cannot exist.
+- [ ] **Step 3: Implement.** The workflow follows `ledgers.yml`, including its `pull_request_target` trigger and `edited` type so a trailer added after opening re-runs it. Point the flood bar and `ready.py` at `task status --json`. `.superpowers/` is untracked, so retiring the hand file is a filesystem step rather than part of a commit, and `ship.sh` keeps a convenience `--task` flag but **no enforcement role** — nothing may depend on an agent choosing to use it.
 - [ ] **Step 4:** Run `make check`; confirm green.
 - [ ] **Step 5: Commit** `feat(task): make shipping and merging record task state`
 

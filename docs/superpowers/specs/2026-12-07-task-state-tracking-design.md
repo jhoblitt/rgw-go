@@ -517,6 +517,47 @@ round 2 found the document arguing with itself. The later text governs:
 - The fold orders by **log position**, not "the latest event per task".
 - The tool **records** an executable criterion's result; it does not run it.
 
+## Round 2: the weld was in the wrong place
+
+The first rework welded recording to `ship.sh` and `merge_gate.sh`. Measured
+2026-12-08, that cannot work:
+
+- **`.superpowers/` has zero tracked files.** Both scripts are untracked, so
+  every edit to them is in no commit, no pull request, no CI run and no review.
+  The critical path would have lived where nothing can see it.
+- The path the plan named for the merge gate — `.superpowers/tools/ctrl/` —
+  **does not exist**; the script is one directory up.
+- An agent can always run `git push` and `gh pr create` itself. **It already
+  has:** the pull requests opened on 2026-12-07 bypassed `ship.sh` entirely.
+- Welding to shell scripts and Python tools contradicts this plan's own
+  statement that the implementation is Go.
+
+### The enforcement moves to a required check, and CI writes the event
+
+The only thing in this project that is genuinely unskippable is **a required
+status check on the pull request**, because the ruleset refuses a merge
+without one. `ledgers.yml` is the working precedent, including its
+`pull_request_target` trigger.
+
+- **A required check refuses a pull request whose body names no task**, with
+  `Task: none` an explicit, recorded answer for the plan, registry, process and
+  dependency work that is not task work — measured, that is 248 of the 460
+  pull requests merged since phase 2 began, so a scheme with no answer for it
+  would be bypassed on its first day.
+- **CI appends the `Shipped` event when a pull request carrying a task trailer
+  merges.** Not the agent, and not at draft time.
+
+That second point fixes a defect round 2 found in the first rework:
+`Shipped` was written by `ship.sh` when it *opened* a draft, so
+`ReleaseMerged` dependents were released a median of 31 minutes — and at worst
+146 hours — before the work actually landed, and a pull request later closed
+unmerged left its task `Shipped` for ever with no reverse edge. Writing the
+event at merge, from CI, makes the state mean what its name says and gives it
+no way to be wrong.
+
+`ship.sh` keeps its convenience role and loses its enforcement role. Nothing
+depends on an agent choosing to use it.
+
 ## Settled by the author, not the owner
 
 These came from the builder check of 2026-12-07 and are my calls. Each changes
