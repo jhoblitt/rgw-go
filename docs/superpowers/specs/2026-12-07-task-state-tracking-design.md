@@ -284,6 +284,98 @@ Documented and tested, because no surveyed tool documents one: `0` success,
 criterion), `2` usage error. A refusal and a crash must not look alike to a
 script.
 
+## Adversarial review, 2026-12-08: the premise failed
+
+Three reviewers — fable, astra and hydrogen, reading the design and plan
+together — returned the same headline independently: **wrong in its bones, the
+premise fails, nothing puts recording on the critical path.** Convergence
+across three model families on the top finding is the strongest signal this
+review could produce, and the design below is revised rather than patched.
+
+### The misdiagnosis
+
+The failure was filed as PP-9, "the ledger has an implicit grammar", and this
+document answered it with better storage. That was the wrong diagnosis.
+`phase2-state.txt` is **already** an append-only log folded last-line-wins. It
+never conflicted. It never drifted from a stored field. Nothing was appended to
+it for nine days. In fable's words: *a validated grammar fixes malformed lines,
+not absent ones.* The original failure was **omission**, and nothing in the
+first draft addressed omission.
+
+The project had already written the principle down. `ship.sh`'s own header,
+after an identical failure a week earlier:
+
+> "it cannot be a step someone remembers — it has to be this script's last
+> line."
+
+The first draft's wiring task touched the Makefile, a workflow and the flood
+bar, and touched none of `ship.sh`, `merge_gate.sh`, the dispatch brief, or the
+skill step that appends completions. Every transition remained a call an agent
+must remember to make, which is the thing that failed.
+
+### What already exists, which the first draft reinvented
+
+Verified on `origin/main` after the review claimed it, and after a first check
+of mine wrongly reported it absent — the dependency lines are list items and an
+anchored regex missed all 271 of them:
+
+- **Every task already declares its dependencies.** 271 `- **Depends on:**`
+  lines across the phase-2 unit files, naming prerequisites and the pull
+  requests each task expects.
+- **The graph is already generated from them**:
+  `docs/superpowers/plans/2026-10-13-phase-2/dependencies.md`, "generated from
+  every task's **Depends on:** line in the unit files", carrying Mermaid graphs
+  with cross-unit prerequisites drawn as dashed boxes.
+- **Readiness is already computed**: `.superpowers/tools/ctrl/ready.py` folds
+  the state file against those dependency lines.
+
+So the dependency graph, its Mermaid rendering and readiness were all to be
+rebuilt from scratch beside working versions. The DAG export of Task 9b is a
+*replacement* for `dependencies.md`'s generator, not a new capability, and the
+edges come from the existing lines rather than from the wave tables.
+
+### The revision: recording rides on the critical path
+
+The structural fix, which all three reviewers name: a transition must be the
+way to get something the agent already wants, not a chore beside it.
+
+- **`task claim` is how an implementer gets its brief.** The brief is printed
+  by the claim, so claiming is not bookkeeping before the work — it is how the
+  work starts. An unclaimed task yields no brief.
+- **`ship.sh` takes the task id** and writes both the `Task:` trailer and a
+  `shipped` event as part of opening the pull request. It already refuses to
+  half-ship; it gains one more thing it will not skip.
+- **`merge_gate.sh` refuses a merge whose pull request names no task.** It
+  already refuses a merge until every review item has a recorded disposition.
+- **Reconciliation detects omission, not only contradiction.** The first draft's
+  six findings all fired on something *written*; a merged pull request with no
+  task binding produced nothing. That is precisely the 32% case, and it is now
+  the first finding the check reports.
+
+### Corrections the review forced
+
+- **A dependency on "X merged" is expressible.** 24 of the existing dependency
+  lines say merged, not done. Done-only release would make V37, V38, V39 and
+  V41 unclaimable behind V32's acceptance — their own follow-ups blocked by the
+  task they follow up. Blockers therefore carry `on=claim|close` **and** a
+  release condition of `merged|done`, defaulting to done, with merged written
+  where the plans already say so.
+- **Close requires an active claim by the closing actor.** Without it a draft
+  task with zero criteria is closable by zero results, routing around both the
+  criteria gate and every blocker.
+- **Fold orders by log position, not by the event's own timestamp**, and the
+  gate is evaluated at the tip being swapped from, so compare-and-swap *is* the
+  mutual exclusion. The first draft's check-append-verify patched a hole it had
+  created by folding on a self-reported clock.
+- **Force must lapse.** A force names the refusal it overrides and expires with
+  it; reconciliation fails on an unacknowledged force. Otherwise, as all three
+  noted, it is the only route past a dead agent's claim, past adoption, and
+  past every merged-edge — standard procedure by the end of week one.
+- **The migration backfills 57, not 180.** Verified: 264 headings, 180 marked
+  done by hand, 57 of those corroborated by a ledger line, 79 ids with no
+  record at all. The remainder is adjudication, and no verb yet records an
+  adjudication.
+
 ## Settled by the author, not the owner
 
 These came from the builder check of 2026-12-07 and are my calls. Each changes
