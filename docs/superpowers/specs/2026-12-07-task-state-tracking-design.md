@@ -214,6 +214,39 @@ events with no criteria; they never meet a claim gate because they are already
 finished. Tasks already in progress at adoption are not retro-gated: the claim
 gate applies to claims made after the tool lands. *(My call, 2026-12-08.)*
 
+### Criteria are set by an event, and reviewed after the fact
+
+Round 1 found a contradiction the first rework left standing. Criteria were
+required before a claim **and** lived in definition files on `main`, which
+change only through a reviewed pull request. Composed, that means: before an
+agent may start any of the ~80 unfinished tasks — all seeded `Draft` with no
+criteria — it must first open a preparatory pull request to `main` carrying
+nothing but criteria, and wait for review and a full CI run. That is precisely
+the pull-request-for-bookkeeping bottleneck that produced batching and then the
+nine-day drift. Keeping both halves would have rebuilt the disease.
+
+Neither horn is acceptable on its own: criteria nobody reviews are criteria an
+agent writes to pass its own gate, and criteria behind a pull request are
+criteria nobody writes.
+
+The resolution splits *setting* from *reviewing*:
+
+- **`task criteria <id>` writes a `CriteriaSet` event.** One command, no pull
+  request, no CI. The claim gate is satisfied by the event, so starting work
+  costs nothing beyond stating what finished means.
+- **The definition file on `main` remains the reviewed home.** The task's own
+  work pull request carries the criteria into it, where they are reviewed
+  alongside the change they describe — which is where a reviewer can actually
+  judge whether they were the right criteria.
+- **Reconciliation reports criteria set by event that never reached the
+  repository**, so the review is deferred rather than skipped. A task closed
+  against event-only criteria is a finding, not a silent pass.
+
+The owner's requirement — that changing acceptance criteria costs a review —
+holds for every task whose criteria have landed. What changes is that the
+*first* statement of criteria no longer blocks the work on a round trip through
+CI.
+
 ### The derived states
 
 Status is a fold over events, never a stored field:
