@@ -275,4 +275,3 @@ From the adversarial review of 2026-12-08, whose top finding three reviewers rea
 | 9 | 13 | 12 |
 
 Tasks 1 and 3 are independent. Tasks 7 and 8 both modify `gate.go` and must not run in parallel. Tasks 9 and 9b are independent of each other. Task 13 is last because it binds the finished tool into the tools that cannot be skipped.
-</content>

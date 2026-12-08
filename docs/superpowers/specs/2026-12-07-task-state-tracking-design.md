@@ -460,6 +460,63 @@ to check is not the same as finding nothing wrong: reconcile reports the counts
 it worked from, and **exits non-zero when it loaded no definitions or no plan
 headings at all.**
 
+## Round 2: the reuse premise failed too
+
+Measured on `origin/main` 2026-12-08, after round 2 disputed round 1's numbers
+and my own:
+
+- **264 `Depends on:` lines, and 83 of them are prose** — not id lists. They
+  carry ranges ("V25 to V31"), parts ("L1 (c)"), quantifiers ("every task
+  above") and **negation**: V32's own line reads *"It does not wait for V25 to
+  V31"*, which a regex turns into blockers on V25 and V31. The pinned example
+  in this design parsed backwards.
+- **`dependencies.md` has no generator.** Its header says "Generated from every
+  task's **Depends on:** line", and I read that sentence as evidence a
+  generator exists. None does, tracked or untracked. It omits 32 tasks and
+  differs from `ready.py`'s parse by 80 edges.
+- **`ready.py` is two regexes, not a parser.** It reads only the first physical
+  line, and 92 of the lines wrap.
+- **Today's `main` already contains a cycle** between BC-26 and BC-27. Since
+  `BuildGraph` rejects cycles, a tool seeded from these lines fails every verb
+  on the day it lands.
+
+So "reuse what exists" was as wrong as "put recording on the critical path"
+was. The lines are a human shorthand that has never been machine-read, and
+treating them as a grammar produces a graph wrong in both directions.
+
+### The resolution: parse what parses, block on the rest
+
+A partial graph silently missing an edge is worse than no graph, because it
+lets a task start whose real prerequisite was never seen. So the incompleteness
+is made explicit and fails safe:
+
+- **Lines that are clean id lists are parsed into blockers** — about 181 of
+  264.
+- **A line that does not parse makes its task blocked pending adjudication**,
+  not unblocked. `Draft` is the floor, never `Ready`. An unparsed dependency is
+  a question, not an absence.
+- **Each unparsed line is a `Finding`** naming the task and the text, so the 83
+  are a worklist rather than silent gaps.
+- **`BuildGraph` reports a cycle as a finding at migration time**, so BC-26 and
+  BC-27 are adjudicated rather than bricking every verb.
+
+This keeps the owner's rule honest: a task whose prerequisites are understood
+is gated by them, and a task whose prerequisites are not understood cannot be
+claimed by accident.
+
+### Superseded decisions
+
+Earlier sections of this document decided things later sections overturn, and
+round 2 found the document arguing with itself. The later text governs:
+
+- Dependency release is `merged` **or** `done` per blocker, not "only on
+  `done`". The owner's task-bloat reasoning still holds for `done`; the merged
+  condition exists because 24 dependency lines already say merged.
+- The state table has **six** states; `Shipped` was added so a forgotten close
+  is distinguishable from live work.
+- The fold orders by **log position**, not "the latest event per task".
+- The tool **records** an executable criterion's result; it does not run it.
+
 ## Settled by the author, not the owner
 
 These came from the builder check of 2026-12-07 and are my calls. Each changes
@@ -523,5 +580,3 @@ what gets built, so they are recorded rather than left implicit.
 - Whether the orphan branch is protected, and how its loss would be detected.
 - The flood bar reads this tool rather than its own state file; the hand file
   is deleted.
-</content>
-</invoke>
