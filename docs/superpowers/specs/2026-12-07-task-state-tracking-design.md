@@ -1,0 +1,351 @@
+# Task state tracking design
+
+## Intent
+
+rgw-go's phase 2 has 257 planned tasks. Their state is recorded twice: in
+per-unit SDD ledgers, as `- Task F10: MERGED #283` lines the controller writes
+from memory, and in `.superpowers/sdd/00-index/phase2-state.txt`, a file
+maintained by hand. On 2026-12-07 the owner asked for the progress bar and it
+read 173/257 — nine days stale, because the hand file had not been touched
+since 2026-11-28 while twenty-eight pull requests merged.
+
+The structured record covers **57 of 180 completed tasks: 32% compliance.** The
+mechanical cause is that `.superpowers/tools/ledger_append.py` appends
+`"- " + line` with no validation — no id check, no state enum — so the grammar
+exists only in an agent's memory, and memory does not survive compaction. This
+was already filed as **PP-9, "the progress ledger has an implicit grammar"**,
+rated Minor and carried unfixed, with a recorded recurrence. The severity was
+misjudged: a grammar only an un-compacted agent remembers degrades to about a
+third.
+
+This replaces both records with one, owned by a program.
+
+## Why not derive state from merged pull requests
+
+The obvious automation is wrong, and this project has three counter-examples
+from a single week:
+
+- F41's deadline fix merged; its specs were still flaky, and two more pull
+  requests followed.
+- WP-36 merged without the s3-tests test PP-19 requires.
+- V32 merged with a reproduced data leak, recorded as a follow-up task.
+
+Under derived completion all three would have flipped to done on merge. **A
+merged pull request means shipped, not finished.** Completion is a judgment
+against written criteria, made deliberately, and it is the one fact no
+automation can supply. (Prior art agrees: of every agent task tracker surveyed,
+none auto-completes from a merged pull request, and none offers it.)
+
+## Goals
+
+- One source of truth for task state, with no second record to reconcile.
+- Status is computed, never hand-calculated and never hand-maintained.
+- Every task carries a description and acceptance criteria, written before the
+  work.
+- A task becomes done only when an agent checks it against those criteria and
+  records the check, with evidence of what was checked.
+- Tasks form a directed acyclic graph; cycles are refused when written.
+- A task cannot be started while any task it depends on is unfinished. This is
+  enforced by the program, not by instructions.
+- The owner runs the same tool, from a terminal, without the agent's help and
+  without Claude Code.
+
+## Non-goals
+
+- Replacing the plans. Plans stay the authored source of what a task *is*;
+  this tracks *where each task stands*.
+- A web interface, a daemon, or a server. The owner is at a terminal.
+- Time tracking, estimates, burndown, assignees beyond a single claimant.
+- Semantic checking of acceptance criteria. No program judges whether prose was
+  satisfied; see "Executable where possible" below.
+
+## Anti-goals
+
+Things that would make this a failure even if it worked:
+
+- **A second place to look.** If the tool's answer and the repository's reality
+  can disagree silently, this has reproduced the defect it replaces.
+- **Ceremony that gets skipped.** Prior art's clearest lesson: "updating
+  tickets is the unpaid ETL job of software development, and unpaid ETL jobs
+  get skipped." A transition that costs three commands will be skipped, and
+  32% compliance is what skipping looks like.
+- **A check that cannot fail.** This project shipped two of those recently: a
+  harness invariant that counted something always zero, and a registry summary
+  table nothing reconciled against its own entries.
+- **A gate the agent can route around.** `balls` ships this defect knowingly:
+  `claim` enforces its gate while `update status=...` sets the field directly.
+  Gate the field, not only the convenience verb.
+
+## Constraints
+
+- **Go**, per the repository's conventions; a CLI, not a skill and not an MCP
+  server, so the owner can run it directly.
+- Lives in this repository and is built from it, so a clone yields the tool.
+- Must work with up to four agents in flight on separate worktrees and
+  branches.
+- The repository's ruleset requires a pull request and passing checks to land
+  on `main`; direct pushes to `main` are refused.
+- Must survive context compaction: nothing load-bearing may depend on an agent
+  remembering a convention.
+
+## Approaches
+
+### A — definitions and state both in the repository on `main`
+
+Task files committed; state changes ride in the pull request that does the
+work.
+
+Rejected for two reasons. Completion is decided *after* a pull request merges,
+so recording it needs its own commit to `main` — which under the ruleset means
+a pull request and a full CI run to tick a box. That is exactly the friction
+that produced batching and then drift. And in-tree mutable state forks with
+branches: a task closed on a branch is open again on `main` until merge, which
+the prior-art sweep names as the structural defect of in-tree issue files.
+
+### B — a side branch in this repository, one file per task
+
+An orphan `tasks` branch with no shared history, checked out as a second
+worktree. Code pull requests never touch it; the tool commits and pushes to it
+directly, with no pull request and no CI.
+
+Viable, and the shape `balls` had at 0.3.x. Everything stays in one repository:
+one clone, one backup, and the owner can read it with `git log`. The costs are
+real but bounded — an orphan branch looks like any other, so a mirror push can
+delete it and branch protection tends to miss it, and parallel agents pushing
+one branch race, needing compare-and-swap with retry.
+
+### C — definitions in the repository, state as an event log on a side branch
+
+**Chosen.** Split the data by what it actually is.
+
+*Definitions* — description, acceptance criteria, dependency edges — are
+authored content. They live in the repository on `main`, beside the plans, and
+change through pull requests. Changing a task's acceptance criteria **should**
+cost a review.
+
+*State* — claimed, done, with evidence — is an append-only event log on an
+orphan `tasks` branch: one immutable file per event, named by content hash.
+
+Why this over B:
+
+- **Conflicts become structurally impossible** rather than merely unlikely. Two
+  branches never write the same file, because every event has its own name.
+  This matters more than it sounds: the prior-art sweep found that `balls`
+  tried a merge-friendly schema with sorted keys and `merge=union`, and
+  **abandoned it** in its 0.5.0 rewrite for refuse-on-conflict. A design whose
+  correctness rests on git merging text well is a design someone else already
+  retreated from.
+- **Status cannot drift from a stored field, because there is no stored
+  field.** Status is a fold over events. `balls` reached the same conclusion
+  independently: "no `status`/`state` field: status is a DERIVED view."
+- **Evidence has a natural home.** The done event records which criteria were
+  checked, how, and with what result.
+- **Friction lands in the right place.** Tightening criteria costs a reviewed
+  pull request; recording that you finished costs one command.
+
+## Decisions
+
+### The blocker primitive
+
+One edge type, not two: a blocker is `{task, on}` where `on` is the operation
+it blocks — `claim` or `close`.
+
+- `on=claim` is the owner's dependency rule: a task cannot start while this
+  blocker is unresolved.
+- `on=close` is acceptance gating: a task cannot be marked done while this
+  blocker is unresolved.
+
+This is taken from `balls` 0.5.x, which collapsed a dedicated `gates` edge type
+into exactly this: "there is no special gate type — 'review before close,'
+sign-offs and build gates are all emergent."
+
+### When a dependency releases: only on `done`
+
+A blocker with `on=claim` resolves when its task is marked **done**, never when
+its pull requests merge. The owner ruled this on 2026-12-08, and the reason is
+not pedantry about words:
+
+> "We want to leave open that even after merging the last planned PR in a task,
+> an additional follow up PR will be needed based on what was discovered. I
+> don't want to repeat the problems we've had with task bloat where tiny tasks
+> are created for small follow up PRs."
+
+Releasing on merge would force a choice every time a merged task turns out to
+need more work: close it dishonestly, or mint a micro-task to carry one small
+pull request. Neither is acceptable, and the second is a failure mode this
+project has already lived through. A task therefore spans however many pull
+requests it takes, planned or discovered, and stays open until its criteria are
+met.
+
+The cost is that the graph can stall behind acceptance work. That is what the
+escape hatch below is for, and the two decisions were made together.
+
+### The escape hatch
+
+Any gate can be overridden. The override is a last resort and it is never
+silent:
+
+- it writes a distinct `forced` event carrying a reason, so the exception is a
+  record rather than an absence;
+- `status` marks a task whose current state rests on a forced transition;
+- the reconciliation check reports forced transitions rather than passing over
+  them.
+
+The point is not to make the gate unbreakable — Org-mode, the only widely-used
+tool that truly blocks, ships a deliberate escape hatch — but to make breaking
+it leave a mark. A gate with no hatch gets routed around outside the tool,
+where nothing records it at all.
+
+### Registration is cheap; the gate is at the start, not the end
+
+A task may be registered with nothing but an id and a title. **Acceptance
+criteria must exist before a task can be claimed**, not before it can be closed.
+
+This is the owner's refinement of 2026-12-08 and it is better than gating the
+close, for two reasons. Cheap registration attacks the failure mode that
+produced this project: prior art's clearest finding is that "updating tickets
+is the unpaid ETL job of software development, and unpaid ETL jobs get skipped",
+and a capture step that costs one argument does not get skipped. And criteria
+written at claim time are written *before the work*, which is when they are
+worth something — criteria authored at close time describe what was built.
+
+It also dissolves the migration problem. The 180 historical tasks get done
+events with no criteria; they never meet a claim gate because they are already
+finished. Tasks already in progress at adoption are not retro-gated: the claim
+gate applies to claims made after the tool lands. *(My call, 2026-12-08.)*
+
+### The derived states
+
+Status is a fold over events, never a stored field:
+
+| State | Means |
+|---|---|
+| `draft` | registered, no acceptance criteria yet |
+| `blocked` | has criteria, but an `on=claim` blocker is unresolved |
+| `ready` | has criteria, blockers resolved, unclaimed |
+| `in progress` | claimed |
+| `done` | closed against its criteria |
+
+`draft` is deliberately a first-class state rather than an error: it is where a
+task lives between "we know this needs doing" and "we know what finished looks
+like".
+
+### Acceptance criteria, and what "checked" means
+
+Each task carries numbered criteria. Each is either:
+
+- **Executable** — a command. The tool runs it, records the exit status and the
+  output's tail, and refuses the done transition if it fails. This is the
+  pattern worth stealing from `balls` 0.5.x, whose close runs the repository's
+  own pre-commit hook **on the exact tree that will land** and aborts on
+  failure, leaving the task claimed and the workspace standing so nobody can
+  report done.
+- **Attested** — prose an agent judges. The tool cannot check it, so it records
+  *what the agent says it checked*, which makes a bad call falsifiable by a
+  later reader rather than invisible.
+
+A task with no criteria cannot be **claimed**. `Claudia` shows what the weaker
+form costs: it allows skipping verification when no criteria are defined, which
+converts its gate into an opt-out.
+
+### Cycles
+
+Refused at write time, when an edge is added, naming the full cycle. Not at
+query time — a cycle that renders as `(cycle)` in a report is a cycle that has
+already misled someone.
+
+### Concurrency
+
+Events are immutable and content-named, so creation never conflicts. The branch
+push uses fast-forward-only compare-and-swap: a losing writer re-reads and
+retries. No lock file — `balls` removed both of its flocks with the reasoning
+that "a lock would trade a torn field for a stale lockfile bricking every later
+write."
+
+### Reconciliation, which is the part that must be able to fail
+
+A CI check, run on every pull request, that fails when the tracker and the
+repository disagree:
+
+- a task recorded done whose named pull request did not merge;
+- an open pull request claiming a task that nobody claimed;
+- a plan task heading with no definition file, or a definition with no heading.
+
+"A board that disagrees with the repo fails the gate like a red test." This is
+the descendant of this repository's own `merge_gate.sh`, which already refuses
+a merge until every review item has an explicit recorded disposition, and which
+already encodes the principle in miniature: *a fixed code-scanning alert is not
+an acknowledgement.*
+
+### Exit codes
+
+Documented and tested, because no surveyed tool documents one: `0` success,
+`1` the operation was refused (a gate, an unmet dependency, a failed
+criterion), `2` usage error. A refusal and a crash must not look alike to a
+script.
+
+## Settled by the author, not the owner
+
+These came from the builder check of 2026-12-07 and are my calls. Each changes
+what gets built, so they are recorded rather than left implicit.
+
+- **A claim is a transaction, not an append.** Content-named events never
+  collide, so compare-and-swap orders pushes but provides no mutual exclusion:
+  two agents can each mint a structurally valid claim for one task. Claim
+  re-reads the log after winning the push and discards its own event if another
+  claim landed first. This was a hole in the first draft.
+- **A done event pins the definition it was judged against**, by content hash.
+  Criteria live on `main` behind review while events live on a branch; without
+  the pin, tightening criteria later would silently re-interpret past
+  judgments. Reconciliation reports a task whose criteria changed after it
+  closed.
+- **The tool records an executable criterion's result; it does not run long
+  builds itself.** On this host every go and make command passes through one
+  host-wide lock and `make check` runs for many minutes, and acceptance happens
+  after merge, so a criterion would run against `main` where unrelated breakage
+  would fail an unrelated close. The tool takes a command's exit status and
+  output tail as evidence, and may run short checks directly.
+- **Retraction is an explicit event**, not a deletion. The fold applies the
+  latest event per task. A retracted done whose dependents already claimed is
+  reported by reconciliation rather than cascading automatically — unwinding
+  other agents' started work is worse than surfacing it.
+- **Task ids come from the plans; unit comes from the definition, not the id
+  prefix.** The plans hold `WP-` ids inside the `T` unit file, so deriving unit
+  from the prefix is already wrong today.
+- **A task may exist with no plan heading.** Review findings become tasks
+  continually, and requiring a plan pull request to register one would reinstate
+  the ceremony this design exists to remove. Reconciliation flags a definition
+  that *claims* a heading that does not exist, not a definition without one.
+- **Events carry an actor**, and review is modelled as an `on=close` blocker
+  rather than a role check, so "someone else must accept this" is expressed with
+  the same primitive as everything else.
+- **The task-to-pull-request binding is a trailer in the pull request body.**
+  Branch names only hint, and the repository's own rule keeps task ids out of
+  code. Some tasks ship into other repositories, so reconciliation needs a token
+  that can read them; the ledgers workflow runs with `contents: read` today.
+- **State is reconstructible.** The event log is pushed to the remote, which is
+  its durable copy; the tool verifies the log's integrity on read and reports a
+  ref that has gone missing or diverged rather than silently starting over.
+- **Exit codes are documented and tested**: `0` success, `1` refused, `2` usage
+  error. A refusal and a crash must not look alike to a script, and no surveyed
+  tool documents one.
+- **The flood bar reads this tool.** `phase2-state.txt` is deleted, not kept in
+  sync.
+
+## What is left to the builder
+
+- The event schema and the fold, including how a later event supersedes an
+  earlier one.
+- Identifier scheme for events; task ids come from the plans and already exist.
+- Where definitions live in the tree, and how they are seeded from the existing
+  257 task headings.
+- How the dependency graph is seeded from the plans' existing wave-based Order
+  tables, which already express "wave 2 waits on S1, S2, V0, V1, V2" and cross
+  units.
+- The backfill: 180 already-complete tasks need done events without criteria,
+  marked explicitly as backfilled rather than given invented evidence.
+- Whether the orphan branch is protected, and how its loss would be detected.
+- The flood bar reads this tool rather than its own state file; the hand file
+  is deleted.
+</content>
+</invoke>
