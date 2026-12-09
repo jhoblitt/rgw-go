@@ -472,7 +472,7 @@ headings at all.**
 Measured on `origin/main` 2026-12-08, after round 2 disputed round 1's numbers
 and my own:
 
-- **263 `Depends on:` lines for 264 headings, and 82 to 84 are prose** — not id lists. They
+- **263 `Depends on:` lines for 264 headings, and 86 are prose** — not id lists. They
   carry ranges ("V25 to V31"), parts ("L1 (c)"), quantifiers ("every task
   above") and **negation**: V32's own line reads *"It does not wait for V25 to
   V31"*, which a regex turns into blockers on V25 and V31. The pinned example
@@ -775,49 +775,64 @@ With no standing findings, a check that tests a single pull request is safe to
 require **in the same sitting**, which is what makes enforcement real rather
 than deferred.
 
-## The dependency grammar, written down
+## The dependency grammar, measured
 
-The migration now blocks on this grammar, so it is stated exactly rather than
-left to the implementer. A `Depends on:` line is either clean or it is a
-migration-blocking error; there is no third outcome and nothing is guessed.
+The first draft of this grammar was never run, and it showed: it required a
+hyphen that 170 of 264 ids lack, so its own stated examples failed it, and it
+ran to end-of-line when 254 of 263 items carry another `**Field:**` after the
+dependency list. A grammar nobody has executed is not written down. This one
+was run over all 263 real lines, and every number below is measured.
 
-```
-line     = "Depends on:" WS* body
-body     = "nothing" / deps
-deps     = dep (WS* "," WS* dep)*
-dep      = id (WS+ "merged")?
-id       = unit "-" number ( letter )?        ; V32, BC-28d, WP-14, S28
-unit     = 1*(ALPHA)                          ; V, BC, WP, S, F, C, T
-```
+### The rule
 
-Case-insensitive on `nothing` and `merged`; surrounding whitespace and a
-trailing full stop are ignored; a line may wrap, and continuation lines join
-with a single space before parsing (92 of the real lines wrap, which is why
-reading only the first physical line was wrong).
+A line is a Markdown list item, `- **Depends on:** <body>`, where the body
+ends at the next bold field. The body is `nothing` or a list of ids separated
+by commas or `and`, each optionally followed by `merged`; an id is letters,
+an optional hyphen, digits, an optional letter suffix (`V32`, `S28`, `BC-28d`).
+A range, `BC-3 to BC-7`, expands over the unit's numbering.
 
-**Everything else is an error naming the line and what it could not read.**
-Concretely, from the real files: a range (`WP-6 to WP-13`), a parenthesised
-part (`BC-34, or the POST / line deselected`), a quantifier (`every task
-above`), a negation (`It does not wait for V25 to V31`), an external branch
-(`the schedule harness merged`), and prose with no identifier at all. Each is
-rewritten by hand in the grammar-rewrite pull request, which is what makes the
-grammar safe to depend on: it never has to interpret one of these.
+**The body may be followed by rationale prose, which the parser ignores.** The
+rationale starts at the first `;`, `:`, `(`, sentence break, or one of a small
+set of connectives (`which`, `whose`, `since`, `because`, `so`, `as`, `for`,
+`after`, `once`). This is what makes the lines readable as written: they were
+authored for humans, and the reason a dependency exists is the most useful
+thing on the line.
 
-**Two readers must agree on what parses.** The test for that is mechanical and
-belongs in the migration task: the parser runs over all 263 lines and prints
-the clean set and the error set; the counts go in the migration's commit
-message. A grammar whose accepted set nobody has printed is not written down,
-whatever the prose says.
+### The one rule that makes ignoring prose safe
 
-### The twelve the owner must answer
+Discarding a tail can discard a real prerequisite. Measured: **35 of the 263
+lines name an id in the rationale that does not appear in the head** — `S16,
+which ... and S19` would parse as `S16` alone and lose an edge, and a lost
+edge is worse than a line somebody has to read, because nothing reveals it.
 
-The rewrite cannot be mechanical for twelve lines, and one is not a parsing
-question at all: **BC-26 and BC-27 depend on each other**, which is a real
-question about how that work is ordered, not a defect in a regex. The other
-eleven — S28, BC-32, C16, F22, F23, T-gate, T-9, T-10, WP-14, WP-37 — each
-state a prerequisite the grammar cannot express, so the owner decides what
-they should say. Those twelve are the only part of this design that cannot
-proceed without the owner.
+So: **if the discarded rationale contains anything that looks like a task id
+the head does not already name, the line is flagged for a human.** With that
+rule, over the real files:
+
+| | Lines |
+|---|---|
+| Parse with no human involvement | **216** |
+| Flagged: rationale names an id the head does not | 35 |
+| Flagged: not parseable at all | 12 |
+| **Edges silently lost** | **0** |
+
+The 12 unparseable ones are four kinds, and they are the only genuine design
+questions: pull-request parts (`(a) nothing; (b) BC-23 to BC-26`, and V24's
+three), quantifiers (`every task above`, `every task of every unit`), an
+external branch (`the schedule harness merged`, on `origin/olhsched-harness`),
+and three odd forms (`SM1's bump`, `CL5, its sweep included`, `V's versioned
+writes (V7a, V11)`).
+
+Together with the BC-26/BC-27 mutual dependency — which the parser now reports
+as a cycle, because both lines parse — those are what the owner decides. The
+other 35 are mechanical: confirm the tail's id is or is not a prerequisite.
+
+### The golden set
+
+The accepted set is committed as test data, not described in prose: the parser
+prints the clean, flagged and unparseable sets, the counts above go in the
+migration's commit message, and a change in any count fails the test. That is
+the only way two readers can agree on what parses.
 
 ## Settled by the author, not the owner
 
