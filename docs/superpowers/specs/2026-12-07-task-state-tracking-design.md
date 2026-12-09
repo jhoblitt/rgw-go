@@ -953,6 +953,59 @@ reviewed pull request are clean. That is the only version of this audit that
 costs a fabricator anything, and it also cuts the noise: an attestation by
 someone who did not write the criterion is unremarkable.
 
+## Round 7: every input was typed by the closer
+
+Three rounds of audit predicates failed for one reason I did not see until it
+was demonstrated: **the closer types every input the audit reads.**
+
+- `actor` is a string passed on the command line. Every agent and the
+  controller run one binary, as one user, with one git identity and one token.
+  A fabricator types one name for `criteria` and another for `close` and is
+  not self-authored. It costs nothing.
+- **The tool does not run the command.** The closer types the exit code. So
+  "at least one criterion must close on a command `Result`" is satisfied by
+  typing `0`.
+- Under the sanctioned handoff the predicate is constant: the implementer's
+  brief forbids it to push, every appending verb pushes, so the controller
+  sets the criteria, claims and closes. **Every honestly closed task is
+  self-authored**, and the audit lists exactly those. The 180 closed at
+  adoption are never listed at all.
+- "A reviewed pull request" means a merged one: the ruleset requires status
+  checks and **no review**, and the median open-to-merge is 15 minutes. So
+  putting criteria in a docs-only pull request launders them clean for the
+  price of one small pull request.
+
+### The fix: an unforgeable witness, or no claim
+
+There is exactly one input in this system the closer cannot type: **a CI run
+GitHub attests to.** So:
+
+- **`actor` comes from the credential, never a flag** — the authenticated
+  login, recorded by the tool, not supplied to it.
+- **Evidence that satisfies a criterion is a CI run id and conclusion fetched
+  from GitHub by `sync`**, against the merge commit. A typed exit code is
+  recorded as **unwitnessed** and never satisfies the requirement. This is
+  what makes the close gate mean anything: the witness is outside the closer's
+  reach.
+- A criterion that genuinely cannot be checked by a command stays an
+  attestation, recorded as such, and the task is listed — but now the list is
+  short and meaningful rather than naming every honest close.
+
+### And the claim the design should stop making
+
+Even with the witness, a determined fabricator with the owner's credentials
+can write a passing CI job. **This system does not make a false `Done`
+expensive, and the design no longer claims it does.** What it does is make the
+record complete, attributable and inspectable: every transition has an actor
+from a credential, a time, a reason, and either a witnessed result or an
+explicit mark that nobody witnessed it.
+
+That is what was actually asked for — a task is not done because its pull
+requests merged, and somebody has to say what done meant and check it. It is
+a bookkeeping guarantee, not a security boundary, and the parity ledgers'
+precedent in this project is the right one: harden against honest mistakes,
+and do not pretend a cooperative tool resists its own operator.
+
 ## Settled by the author, not the owner
 
 These came from the builder check of 2026-12-07 and are my calls. Each changes
