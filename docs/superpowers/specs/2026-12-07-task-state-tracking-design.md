@@ -775,6 +775,50 @@ With no standing findings, a check that tests a single pull request is safe to
 require **in the same sitting**, which is what makes enforcement real rather
 than deferred.
 
+## The dependency grammar, written down
+
+The migration now blocks on this grammar, so it is stated exactly rather than
+left to the implementer. A `Depends on:` line is either clean or it is a
+migration-blocking error; there is no third outcome and nothing is guessed.
+
+```
+line     = "Depends on:" WS* body
+body     = "nothing" / deps
+deps     = dep (WS* "," WS* dep)*
+dep      = id (WS+ "merged")?
+id       = unit "-" number ( letter )?        ; V32, BC-28d, WP-14, S28
+unit     = 1*(ALPHA)                          ; V, BC, WP, S, F, C, T
+```
+
+Case-insensitive on `nothing` and `merged`; surrounding whitespace and a
+trailing full stop are ignored; a line may wrap, and continuation lines join
+with a single space before parsing (92 of the real lines wrap, which is why
+reading only the first physical line was wrong).
+
+**Everything else is an error naming the line and what it could not read.**
+Concretely, from the real files: a range (`WP-6 to WP-13`), a parenthesised
+part (`BC-34, or the POST / line deselected`), a quantifier (`every task
+above`), a negation (`It does not wait for V25 to V31`), an external branch
+(`the schedule harness merged`), and prose with no identifier at all. Each is
+rewritten by hand in the grammar-rewrite pull request, which is what makes the
+grammar safe to depend on: it never has to interpret one of these.
+
+**Two readers must agree on what parses.** The test for that is mechanical and
+belongs in the migration task: the parser runs over all 263 lines and prints
+the clean set and the error set; the counts go in the migration's commit
+message. A grammar whose accepted set nobody has printed is not written down,
+whatever the prose says.
+
+### The twelve the owner must answer
+
+The rewrite cannot be mechanical for twelve lines, and one is not a parsing
+question at all: **BC-26 and BC-27 depend on each other**, which is a real
+question about how that work is ordered, not a defect in a regex. The other
+eleven — S28, BC-32, C16, F22, F23, T-gate, T-9, T-10, WP-14, WP-37 — each
+state a prerequisite the grammar cannot express, so the owner decides what
+they should say. Those twelve are the only part of this design that cannot
+proceed without the owner.
+
 ## Settled by the author, not the owner
 
 These came from the builder check of 2026-12-07 and are my calls. Each changes
