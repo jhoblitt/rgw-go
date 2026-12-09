@@ -161,6 +161,10 @@ sign-offs and build gates are all emergent."
 
 ### When a dependency releases: only on `done`
 
+> **Superseded 2026-12-08.** A blocker now carries `merged` or `done`; 24 of
+> the existing dependency lines say merged. The task-bloat reasoning below
+> still holds for `done`. See "Superseded decisions".
+
 A blocker with `on=claim` resolves when its task is marked **done**, never when
 its pull requests merge. The owner ruled this on 2026-12-08, and the reason is
 not pedantry about words:
@@ -267,7 +271,10 @@ like".
 
 Each task carries numbered criteria. Each is either:
 
-- **Executable** — a command. The tool runs it, records the exit status and the
+- **Executable** — a command. *(Superseded 2026-12-08: the tool **records** a
+  result it is given; it does not run multi-minute builds, which queue behind
+  the host-wide semaphore and would judge a `main` another change broke.)* The
+  tool records the exit status and the
   output's tail, and refuses the done transition if it fails. This is the
   pattern worth stealing from `balls` 0.5.x, whose close runs the repository's
   own pre-commit hook **on the exact tree that will land** and aborts on
@@ -352,8 +359,8 @@ Verified on `origin/main` after the review claimed it, and after a first check
 of mine wrongly reported it absent — the dependency lines are list items and an
 anchored regex missed all 271 of them:
 
-- **Every task already declares its dependencies.** 271 `- **Depends on:**`
-  lines across the phase-2 unit files, naming prerequisites and the pull
+- **Every task already declares its dependencies.** 263 `Depends on:` lines (verified again 2026-12-09; 271 and 264 were both
+  wrong) across the phase-2 unit files, naming prerequisites and the pull
   requests each task expects.
 - **The graph is already generated from them**:
   `docs/superpowers/plans/2026-10-13-phase-2/dependencies.md`, "generated from
@@ -465,7 +472,7 @@ headings at all.**
 Measured on `origin/main` 2026-12-08, after round 2 disputed round 1's numbers
 and my own:
 
-- **264 `Depends on:` lines, and 83 of them are prose** — not id lists. They
+- **263 `Depends on:` lines for 264 headings, and 82 to 84 are prose** — not id lists. They
   carry ranges ("V25 to V31"), parts ("L1 (c)"), quantifiers ("every task
   above") and **negation**: V32's own line reads *"It does not wait for V25 to
   V31"*, which a regex turns into blockers on V25 and V31. The pinned example
@@ -739,7 +746,8 @@ what gets built, so they are recorded rather than left implicit.
   would fail an unrelated close. The tool takes a command's exit status and
   output tail as evidence, and may run short checks directly.
 - **Retraction is an explicit event**, not a deletion. The fold applies the
-  latest event per task. A retracted done whose dependents already claimed is
+  latest event per task *(superseded 2026-12-08: the fold orders by **log
+  position**)*. A retracted done whose dependents already claimed is
   reported by reconciliation rather than cascading automatically — unwinding
   other agents' started work is worse than surfacing it.
 - **Task ids come from the plans; unit comes from the definition, not the id
