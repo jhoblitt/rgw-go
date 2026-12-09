@@ -661,6 +661,62 @@ a human can actually read.
 which skewed recent. The 146-hour maximum stands, and the argument for writing
 `Shipped` at merge is unaffected.
 
+## Round 3, second pass: the split brain, and what a check may be
+
+All three reviewers reached the same lead finding, and my first answer fixed
+only half of it.
+
+### The log is pushed; the desktop is still the only writer
+
+Making the desktop the sole writer stopped the two-writer race, but the check
+still has to *read* the log, and a fresh runner cannot see a local ref. So the
+desktop **pushes** `refs/tasks/log` after every append, and CI fetches it
+read-only. One writer, one authoritative copy, and a push failure is a loud
+local error rather than a silent divergence — the append already succeeded
+locally, so the fix is to retry the push, never to re-mint the event.
+
+### Reconcile is advisory on a pull request and binding on `main`
+
+A repository-wide reconciliation as a *required* check makes every merge depend
+on every unrelated finding and on GitHub's availability. This repository is
+already living that failure: nothing has merged since 2026-12-01 because a
+required check cannot start. So the pull-request check tests **only that
+pull request** — does it name a task, does the task exist, is it claimed — and
+the repository-wide reconciliation runs on `main` after merge and on a
+schedule, where it can be red without freezing the fleet.
+
+Adding the workflow does not make it required. Requiring it is a ruleset change
+and an explicit, separate step, taken **after** the migration has run and the
+board is honest — requiring it on day one would freeze merges behind 340
+standing findings.
+
+### `none` is checked against what the pull request touched
+
+A category alone does not distinguish an implementation pull request from a
+registry one, because both can type the same word. Reconcile compares the
+declared category with the paths the pull request changed, and reports a `none`
+that touched non-test product code. That is the ~3-a-week list a human can
+actually read, and it makes the bypass visible rather than merely spelled.
+
+### Two debts need a discharge path, or they are noise
+
+- **The 123 adjudicated** need a transition to verified: `task close` against
+  real criteria supersedes an `Adjudicated` event, and the bar shows the
+  adjudicated count falling. A debt with no way down is a permanent warning
+  everyone learns to scroll past.
+- **An unparsed dependency line** needs an adjudication that is *not* a plan
+  pull request, or 83 tasks wait on review: `task deps <id> --set "..."` writes
+  the edges as an event, reported until the plan line is corrected to match.
+
+### Criteria that land in the work's own pull request change their own hash
+
+The design says criteria are carried into the definition file by the task's own
+pull request, and that `Done` pins the hash read at claim. Both cannot hold:
+review of those criteria changes the hash between claim and close, and the
+close is refused for doing exactly what was asked. The pin is therefore on the
+**criteria content** the claim saw, not on the whole definition, and a
+reworded-but-equivalent criterion is reported rather than refused.
+
 ## Settled by the author, not the owner
 
 These came from the builder check of 2026-12-07 and are my calls. Each changes
