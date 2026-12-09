@@ -25,11 +25,11 @@
 
 Verified on `origin/main`. The first draft of this plan rebuilt all three.
 
-- **271 `Depends on:` lines** across the phase-2 unit files already declare every task's prerequisites, and 24 of them say *merged* rather than done.
-- **`docs/superpowers/plans/2026-10-13-phase-2/dependencies.md`** is generated from those lines and already renders Mermaid graphs with cross-unit prerequisites as dashed boxes.
-- **`.superpowers/tools/ctrl/ready.py`** already folds state against those lines to compute readiness.
+- **263 `Depends on:` lines** for 264 headings (F16 has none), and **82 to 84 are prose**, not id lists: ranges, pull-request parts, quantifiers, and negation. They are a human shorthand no machine has ever read.
+- **`dependencies.md` has no generator**, tracked or untracked; its header's "Generated from" describes a process that no longer exists. It omits 32 tasks and differs from `ready.py`'s parse by 80 edges, so it is not an oracle.
+- **`ready.py` is two regexes**, reading only each line's first physical line while 92 wrap, with no notion of merged, ranges, parts or negation. It is an advisory scraper, not a parser, and must not become a gate.
 
-Task 3 parses the existing lines. Task 9b replaces `dependencies.md`'s generator rather than inventing an export. Nothing re-authors dependency data.
+**So the lines are parsed only where they are unambiguous.** Task 3 parses clean id lists, makes every other line a finding, and leaves its task blocked pending adjudication — never silently unblocked. Task 4 reports a cycle as a migration finding rather than failing every verb, because `main` already holds one (BC-26/BC-27). Task 9b writes the export `dependencies.md` claims to have.
 
 ## Review Focus
 
@@ -102,7 +102,7 @@ From the adversarial review of 2026-12-08, whose top finding three reviewers rea
 
 - [ ] **Step 1: Specs** — `Depends on: S1, V0.` yields blockers with `Rel=ReleaseDone`; `Depends on: V32 merged.` yields `Rel=ReleaseMerged`; `nothing` yields none; a prerequisite naming an unknown id becomes a `Finding`, not an error; `Unit` comes from the definition, **not** the id prefix — pin `WP-22` in the `T` unit file, which is real today; a task with no criteria file loads and is `Draft`; `Hash()` covers criteria and blockers and ignores whitespace.
 - [ ] **Step 2: Watch them fail.**
-- [ ] **Step 3: Implement.** Definitions are read **from `ref` through git**, never from the working tree: worktrees here run 9 to 183 commits behind `origin/main`, so a filesystem read decides against a stale graph. Port `ready.py`'s parser — read it first rather than writing a second grammar for the same lines.
+- [ ] **Step 3: Implement.** Definitions are read **from `ref` through git**, never from the working tree: worktrees run 9 to 183 commits behind `origin/main`, so a filesystem read decides against a stale graph. **Write the grammar down first** — a clean line is `nothing` or a comma-separated id list, optionally each followed by `merged`; anything else is prose and is not guessed at. Read `ready.py` to see what it accepts, and do not port it: it reads one physical line of each, and 92 wrap.
 - [ ] **Step 4: Specs pass.**
 - [ ] **Step 5: Commit** `feat(task): load definitions from the plans' dependency lines`
 
@@ -114,7 +114,7 @@ From the adversarial review of 2026-12-08, whose top finding three reviewers rea
 
 **Interfaces:** Consumes `Def`, `Blocker`, `Release`, `GateOp` (3); `State`, `Status` (2). Produces `func BuildGraph(map[string]Def) (Graph, error)`; `func (g Graph) Unresolved(task string, op GateOp, st map[string]State) []string`.
 
-- [ ] **Step 1: Specs** — a cycle is rejected naming **every task in the loop in order**; a self-edge is a cycle; a mixed `claim`/`close` cycle is still a cycle; `on=claim` and `on=close` are independent; **`ReleaseMerged` resolves at `Shipped` or `Done`, `ReleaseDone` only at `Done`** — pin the real case: V37 depends on "V32 merged" and is claimable once V32 ships, before V32's acceptance; a blocker whose task has no definition is unresolved and named.
+- [ ] **Step 1: Specs** — a cycle is **reported as a finding naming every task in the loop in order, not an error** — `main` holds BC-26/BC-27 today, so a build that fails on a cycle fails every verb on arrival; a self-edge is a cycle; a mixed `claim`/`close` cycle is still a cycle; `on=claim` and `on=close` are independent; **`ReleaseMerged` resolves at `Shipped` or `Done`, `ReleaseDone` only at `Done`** — pin the real case: V37 depends on "V32 merged" and is claimable once V32 ships, before V32's acceptance; a blocker whose task has no definition is unresolved and named.
 - [ ] **Step 2: Watch them fail.**
 - [ ] **Step 3: Implement.** Detection at build time, not query time.
 - [ ] **Step 4: Specs pass.**
@@ -144,7 +144,7 @@ From the adversarial review of 2026-12-08, whose top finding three reviewers rea
 
 **Interfaces:** Produces `func Claim(...) (brief string, err error)`; `func Release(...) error`; `func SetCriteria(l *Log, task string, cs []Criterion, actor string) error`.
 
-**`Claim` returns the task's brief.** That is the structural fix: claiming is how an implementer gets what it needs, not a chore beside it.
+**Claiming is enforced by the required check, not by withholding the brief** — the brief is plan text anyone can read, so withholding it was theatre. `Claim` prints criteria, blockers and the plan excerpt as a convenience.
 
 - [ ] **Step 1: Specs** — **`SetCriteria` writes a `CriteriaSet` event and needs no pull request**, so stating what finished means costs one command; the claim gate is satisfied by criteria from the event log **or** from the definition file, whichever exists, and prefers the file when both do; claiming with no criteria from either source is refused naming the task; with an unresolved `on=claim` blocker, refused naming it; an already-claimed task refused naming the claimant; **the gate is evaluated at a tip and `AppendAt` uses that tip, so of two interleaved claims exactly one lands and the loser gets `ErrLostRace` with no event written**; `Release` frees a claim, so a dead agent is not a reason to force; a force requires a reason **and** names the refusal it overrides, and **the named refusal must be one the gate actually raised in that call** — a force citing a refusal that never held is refused, or lapsing is vacuous; `State` keeps **every** unlapsed override, not the most recent, so a second force cannot erase the record of the first; **a force lapses** — once the named refusal no longer holds, reconcile stops reporting it.
 - [ ] **Step 2: Watch them fail.**
@@ -210,7 +210,7 @@ From the adversarial review of 2026-12-08, whose top finding three reviewers rea
 
 **Files:** Create `reconcile.go`, `reconcile_test.go`
 
-**Interfaces:** Produces `type Severity int`; `type Finding struct { Task, Kind, Detail string; Severity Severity }`; `func Reconcile(...) []Finding`; `type PRLookup interface { MergedFor(task string) ([]int, error); MergedWithoutTask() ([]int, error) }`.
+**Interfaces:** Produces `func Sync(l *Log, prs PRLookup, since string) ([]Event, error)` — idempotent, derives `Shipped` from merged pull requests carrying a trailer, and is the only writer of that kind; `type Severity int`; `type Finding struct { Task, Kind, Detail string; Severity Severity }`; `func Reconcile(...) []Finding`; `type PRLookup interface { MergedFor(task string) ([]int, error); MergedWithoutTask() ([]int, error) }`.
 
 **`MergedWithoutTask` is the finding the first draft lacked.** Every other check fires on something written; this one fires on nothing being written, which is the 32% case.
 
@@ -250,9 +250,11 @@ From the adversarial review of 2026-12-08, whose top finding three reviewers rea
 
 **Files:** Create `.github/workflows/tasks.yml`; create `hack/task/internal/task/trailer.go`, `trailer_test.go`; modify `Makefile`; retire `phase2-state.txt`; point `phase2_bar.py` and `ready.py` at the tool.
 
+**A required check is the strongest lever here, and it is weaker than it sounds.** Measured 2026-12-09: every `pull_request_target` run of `ledgers.yml` since 12-05 ends in `startup_failure`, nothing has merged since 12-01, and pull request #734 satisfied the required context with **its own copy of the workflow** — a required context is a string, and a branch that edits the workflow supplies it. So the check catches forgetting, not evasion, and `task reconcile` therefore **also runs on `main` after merge**, where a branch cannot have edited what judges it.
+
 **This task is why the design was rewritten, and the first rework put it in the wrong place.** `.superpowers/` has **zero tracked files**, so welding the path to `ship.sh` and `merge_gate.sh` would have put the critical path where no commit, pull request or review can see it — and an agent can run `gh pr create` itself regardless, as the 2026-12-07 pull requests did. The only unskippable thing here is a **required status check**, because the ruleset refuses a merge without one.
 
-- [ ] **Step 1: Specs** — **the check fails a pull request whose named task has no `Claimed` event**, which is what actually enforces claiming — withholding the brief did not, since the brief is plan text anyone can read; `ParseTrailer(body string) ([]string, error)` reads every `Task: <id>` line, accepts **several** (4 merged pull requests carried two tasks, and 24 tasks took two or more), and accepts the literal `none`; the check **fails a pull request whose body names no task at all**, so `Task: none` is a recorded answer rather than an omission — 248 of 460 pull requests since phase 2 began are plan, registry, process or dependency work, and a scheme with no answer for them is bypassed on day one; **`MergedWithoutTask` applies only to pull requests merged after a pinned adoption event**, the log's first, or it reports all 717 merged pull requests on day one and gets switched off; **on merge, CI appends a `Shipped` event per named task**, so `Shipped` means merged and not "a draft was opened", which in the first rework released dependents a median of 31 minutes and at worst 146 hours early and had no reverse edge for a pull request closed unmerged; `make task` builds `bin/task`; the workflow also runs `task reconcile` and fails on error-severity findings.
+- [ ] **Step 1: Specs** — **the check fails a pull request whose named task has no `Claimed` event**, which is what actually enforces claiming — withholding the brief did not, since the brief is plan text anyone can read; `ParseTrailer(body string) ([]string, error)` reads every `Task: <id>` line, accepts **several** (4 merged pull requests carried two tasks, and 24 tasks took two or more), and accepts the literal `none`; the check **fails a pull request whose body names no task at all**, so `Task: none` is a recorded answer rather than an omission — 248 of 460 pull requests since phase 2 began are plan, registry, process or dependency work, and a scheme with no answer for them is bypassed on day one; **`MergedWithoutTask` applies only to pull requests merged after a pinned adoption event**, the log's first, or it reports all 717 merged pull requests on day one and gets switched off; **CI never writes the log** — it reads a copy fetched from the desktop's pushed ref, because two writers with no sync was this round's lead finding: the claim would live on the desktop where the check cannot see it, and `Shipped` would live in CI where no gate reads it. Instead **`task sync` derives `Shipped` on the desktop from GitHub's merged pull requests**, idempotently, which also recovers the 18 tasks that merged between 11-28 and 12-01 and every pull request CI missed; so `Shipped` means merged and not "a draft was opened", which in the first rework released dependents a median of 31 minutes and at worst 146 hours early and had no reverse edge for a pull request closed unmerged; `make task` builds `bin/task`; the workflow also runs `task reconcile` and fails on error-severity findings.
 - [ ] **Step 2: Watch them fail.**
 - [ ] **Step 3: Implement.** Resolve the handoff the brief rules create: `impl-brief-common.md` forbids implementers to push, so the implementer claims and the controller ships and closes. Both are recorded actors, and the check requires the `Claimed` event rather than caring which actor shipped. The workflow follows `ledgers.yml`, including its `pull_request_target` trigger and `edited` type so a trailer added after opening re-runs it. Point the flood bar and `ready.py` at `task status --json`. `.superpowers/` is untracked, so retiring the hand file is a filesystem step rather than part of a commit, and `ship.sh` keeps a convenience `--task` flag but **no enforcement role** — nothing may depend on an agent choosing to use it.
 - [ ] **Step 4:** Run `make check`; confirm green.
