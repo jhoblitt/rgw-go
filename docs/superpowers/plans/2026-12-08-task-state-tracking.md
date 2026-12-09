@@ -10,6 +10,49 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-07-task-state-tracking-design.md`
 
+
+## Round 8: the plan after the cuts (2026-12-09, final)
+
+Eight rounds of adversarial review ended with "do not build it as written;
+build a smaller version". The design's "Round 8, final" section has the
+measurements; this is the task list that survives. **Where a task below
+disagrees with this section, this section governs.**
+
+| Task | Status after round 8 |
+|---|---|
+| 1 Event record | Build. Drop `CriteriaSet` and `Adjudicated` from `EventKind`. |
+| 2 Fold | Build. Table total over every (state, kind) pair. |
+| 3 Definitions | Build, changed: **acceptance obligations are the plan fields the task already has** (`Specs:`, s3-tests, registry, security review). No criteria artifact, no `task criteria`, no criteria files, no retroactive machinery. |
+| 4 Graph | Build. `*` excludes the declarer and every task transitively depending on it; ranges expand before any split. |
+| 5 Log | Build. One writer, push fast-forward only, confirmed by read-back. |
+| 6 Claim/release/force | Build, **much smaller**: the witness gate and the audit are cut. |
+| 7 Close | Build, changed: **one result per plan field**, two of them checked against committed data — an s3-tests test id must be in `test/s3tests/baseline/*.json`, and a registry entry's title must be in the named file. The rest are recorded as stated, with a named actor and no pretence of verification. |
+| 8 Retract | Build. |
+| 9 Status | Build. Shows the merge commit's `ci` conclusion **as context only**. |
+| 9b DAG export | **Deferred.** `dependencies.md` is not an oracle and nothing depends on the export. |
+| 10 Reconcile | Build, narrowed: history is a count, not a finding; `none` needs a category checked against changed paths. |
+| 11 Migration | Build, and it is still the riskiest task: silent mistakes, append-only log. **It no longer blocks on a human pass** — see below. |
+| 12 CLI | Build. Verbs: `register`, `claim`, `release`, `close`, `retract`, `status`, `show`, `sync`, `push`, `check`, `reconcile`, `migrate`. No `criteria`, no `adjudicate`, no `deps --set`. |
+| 13 The check | Build **advisory**. Requiring it is a phase-gate decision on measured trailer compliance. |
+| 14 Turn enforcement on | **Cut from this plan.** It belongs to the phase gate, with the compliance number in hand. |
+
+**Adoption is no longer a precondition.** The claim gate binds on the **58
+clean open dependency lines** from day one; for the other **27**, `claim`
+prints the line and does not refuse until one plan pull request rewrites them.
+
+**Three tasks split** (owner's ruling, reading 1): **BC-27**, **BC-26**,
+**F22** — six ids in one plan pull request, plus the lines of BC-32, F23 and
+F25. C13 is a state question: its row must not claim all of it shipped.
+
+**Day one, measured:** 86 open tasks, 42 startable, 25 blocked plus the phase
+gate, 18 shipped awaiting acceptance, 180 closed at adoption, 18 standing
+findings.
+
+**Order:** unfreeze `main` (nothing has merged since 2026-12-01 because a
+required check cannot start), then Tasks 1 to 5, then 7, 9, 10, 11, 12, 13.
+
+---
+
 ## Global Constraints
 
 - **Go 1.27.** cobra for the CLI; Ginkgo v2 + Gomega for specs; `log/slog` if anything logs. Layout mirrors `hack/parity`.
@@ -194,7 +237,7 @@ The fold's table is **total over every (state, kind) pair**, written out rather 
 
 ---
 
-### Task 9b: The graph as a picture, replacing the existing generator
+### Task 9b (DEFERRED — round 8): The graph as a picture, replacing the existing generator
 
 **Files:** Create `export.go`, `export_test.go`
 
@@ -283,7 +326,11 @@ Tasks 1 and 3 are independent. Tasks 7 and 8 both modify `gate.go` and must not 
 
 ---
 
-## Task 14: turn enforcement on
+## Task 14: turn enforcement on — CUT (round 8)
+
+> **Cut from this plan.** Requiring the check is a phase-gate decision taken
+> on measured trailer compliance, not a task here. The entry condition below
+> was also written against counts the owner's rulings changed.
 
 **Why this is a task and not a sentence.** Every earlier round moved
 enforcement somewhere better and left *switching it on* as a clause. A check
