@@ -229,7 +229,7 @@ From the adversarial review of 2026-12-08, whose top finding three reviewers rea
 
 **Verified counts.** 264 headings. The hand file marks 180 done; **57 are corroborated by a ledger line**; **79 ids have no record at all**. "180 done" is not reconstructible, so this writes what is defensible and lists the rest.
 
-- [ ] **Step 1: Specs** — `SeedDefs` emits one definition per heading with its parsed blockers and no criteria, so every seeded task is `Draft`; an id that already has a definition is left alone and reported; **`Backfill` writes `Done` events only for the 57 corroborated**, each marked backfilled in `Reason` with no invented evidence; **the 123 hand-done but uncorroborated get an `Adjudicated` event citing the hand file**, because leaving them `Draft` blocks 61 of the 84 open tasks behind prerequisites nothing vouches for — conservative about evidence and then hard-gating on the result is not conservative, it stops the fleet; every adjudication is reported by reconcile and marked in the bar, so it is visible debt rather than a silent claim; the 79 unrecorded ids are a distinct finding kind; **a `close` against real criteria supersedes an `Adjudicated` event**, and the bar shows the adjudicated count falling, so the debt has a way down rather than being a permanent warning; **`task deps <id> --set` writes edges as an event** so an unparsed line is adjudicated without a plan pull request, reported until the line itself is corrected; **`Adjudicate` writes its own `Adjudicated` kind**, which the fold treats as `Done`-with-no-evidence and which reconcile always reports — so adjudication is not an ungated `close` wearing another name, and the ~200 judgments the migration needs are visible as a block rather than indistinguishable from verified work; ids parse for every real shape — pin `F10`, `V3b`, `WP-31`, `T-6`, `BC-22`, `CL4`.
+- [ ] **Step 1: Specs** — `SeedDefs` emits one definition per heading with its parsed blockers and no criteria, so every seeded task is `Draft`; an id that already has a definition is left alone and reported; **the migration's debt is paid once, in review, before the tool runs** — a committed **18-row table of task to pull request** read by `sync` once, since no pull request body has ever carried a trailer and `sync` would otherwise recover 0 of 18; and **one plan pull request rewriting the 46 open tasks' dependency lines into the grammar**, of which **12 need the owner's judgment** (S28, BC-26, BC-27, BC-32, C16, F22, F23, T-gate, T-9, T-10, WP-14, WP-37, the first of which is the BC-26/BC-27 cycle and is a real question about the work). Closed tasks' lines are never parsed. **`Backfill` then writes `Done` for the corroborated and nothing for anything else**: no `Adjudicated` debt, no "unrecorded" kind, no unparsed-line block. **History is a count on the bar, never a finding**, so day one carries 0 standing findings instead of 345; the 79 unrecorded ids are a distinct finding kind; **`Adjudicate` writes its own `Adjudicated` kind**, which the fold treats as `Done`-with-no-evidence and which reconcile always reports — so adjudication is not an ungated `close` wearing another name, and the ~200 judgments the migration needs are visible as a block rather than indistinguishable from verified work; ids parse for every real shape — pin `F10`, `V3b`, `WP-31`, `T-6`, `BC-22`, `CL4`.
 - [ ] **Step 2: Watch them fail.** **Step 3: Implement.** **Step 4: Specs pass.**
 - [ ] **Step 5: Commit** `feat(task): seed definitions and backfill only what is corroborated`
 
@@ -257,7 +257,7 @@ From the adversarial review of 2026-12-08, whose top finding three reviewers rea
 - [ ] **Step 1: Specs** — **the pull-request check tests only that pull request** — names a task, the task exists, the task is claimed — and **does not run the repository-wide reconciliation**, which as a required check would make every merge depend on every unrelated finding; **the check fails a pull request whose named task has no `Claimed` event**, which is what actually enforces claiming — withholding the brief did not, since the brief is plan text anyone can read; `ParseTrailer(body string) ([]string, error)` reads every `Task: <id>` line, accepts **several** (4 merged pull requests carried two tasks, and 24 tasks took two or more), and accepts `none` **with a category** — plan, registry, process or dependency — since a bare `none` is the one-call fix for any red check and therefore the predicted bypass; **reconcile lists the `none` pull requests that touched non-test product code**, about three a week, which is a list a human can read; the check **fails a pull request whose body names no task at all**, so `Task: none` is a recorded answer rather than an omission — 248 of 460 pull requests since phase 2 began are plan, registry, process or dependency work, and a scheme with no answer for them is bypassed on day one; **`MergedWithoutTask` applies only to pull requests merged after a pinned adoption event**, the log's first, or it reports all 717 merged pull requests on day one and gets switched off; **CI never writes the log** — it reads a copy fetched from the desktop's pushed ref, because two writers with no sync was this round's lead finding: the claim would live on the desktop where the check cannot see it, and `Shipped` would live in CI where no gate reads it. Instead **`task sync` derives `Shipped` on the desktop from GitHub's merged pull requests**, idempotently, which also recovers the 18 tasks that merged between 11-28 and 12-01 and every pull request CI missed; so `Shipped` means merged and not "a draft was opened", which in the first rework released dependents a median of 31 minutes and at worst 146 hours early and had no reverse edge for a pull request closed unmerged; `make task` builds `bin/task`; the workflow also runs `task reconcile` and fails on error-severity findings.
 - [ ] **Step 2: Watch them fail.**
 - [ ] **Step 3: Implement.** Resolve the handoff the brief rules create: `impl-brief-common.md` forbids implementers to push, so the implementer claims and the controller ships and closes. Both are recorded actors, and the check requires the `Claimed` event rather than caring which actor shipped. The workflow follows `ledgers.yml`, including its `pull_request_target` trigger and `edited` type so a trailer added after opening re-runs it. Point the flood bar and `ready.py` at `task status --json`. `.superpowers/` is untracked, so retiring the hand file is a filesystem step rather than part of a commit, and `ship.sh` keeps a convenience `--task` flag but **no enforcement role** — nothing may depend on an agent choosing to use it.
-- [ ] **Step 4:** **Making the check required is a separate ruleset change, taken after the migration**, not part of this task — adding a workflow does not add it to the required contexts, and requiring it on day one would freeze merges behind the migration's standing findings. The merge writer subscribes to `closed` with a merged test, which `ledgers.yml` does not and so is no precedent for. Add `task sync` to the workflow on `main` after merge, and a scheduled run, so a `Shipped` missed by a cancelled or failed job is recovered rather than lost for ever. Dependabot's 32 pull requests cannot write a trailer: the check treats a Dependabot author as `none: dependency` automatically.
+- [ ] **Step 4:** The pull-request check **reads only**. `task sync` and `task reconcile` run **on the desktop** — on a timer and after a merge notification — never in the workflow: putting them in CI is the two-writer split again, and this plan said both things in one task. Dependabot's 32 pull requests cannot write a trailer, so the check treats a Dependabot author as `none: dependency` automatically. **A follow-up pull request naming a backfilled task must pass**: `Shipped`/`Done` satisfies the claim test as well as `Claimed` does, or honesty fails the check where `Task: none` passes it.
 - [ ] **Step 5:** Run `make check`; confirm green.
 - [ ] **Step 6: Commit** `feat(task): make shipping and merging record task state`
 
@@ -278,3 +278,37 @@ From the adversarial review of 2026-12-08, whose top finding three reviewers rea
 | 9 | 13 | 12 |
 
 Tasks 1 and 3 are independent. Tasks 7 and 8 both modify `gate.go` and must not run in parallel. Tasks 9 and 9b are independent of each other. Task 13 is last because it binds the finished tool into the tools that cannot be skipped.
+
+---
+
+## Task 14: turn enforcement on
+
+**Why this is a task and not a sentence.** Every earlier round moved
+enforcement somewhere better and left *switching it on* as a clause. A check
+that is not in the branch ruleset's required contexts is advisory, and the
+plan's own words — "a separate ruleset change" — name no owner, no entry
+condition and no test. Until this task runs, a pull request with no trailer
+merges exactly as before, which is the status quo the whole design exists to
+end.
+
+**Files:** `docs/superpowers/plans/2026-10-13-phase-2/` (the grammar rewrite),
+the branch ruleset (via `gh api`), `docs/porting-process.md`.
+
+**Interfaces:** Consumes Task 11's migration and Task 13's check.
+
+- [ ] **Step 1: The entry condition, observable before the switch.**
+  `task reconcile` exits 0 on `main`: 0 standing findings, every open task's
+  dependency line parses, and the 18 historical ships are recorded. If it does
+  not exit 0, this task stops — the condition is the gate, not a judgment.
+- [ ] **Step 2: A negative test, before the ruleset changes.** Open a pull
+  request with no `Task:` trailer and confirm the check **fails** it; open one
+  naming a task with no claim and confirm the same. A check nobody has watched
+  fail is not known to work: `ledgers` reported `success` while failing to
+  start on nine runs.
+- [ ] **Step 3: Add `tasks` to the required contexts** with `gh api`, naming
+  the context string exactly as the workflow reports it.
+- [ ] **Step 4: Confirm a trailerless pull request is now blocked from
+  merging**, not merely red, and that one with a trailer merges.
+- [ ] **Step 5: Record it** in `docs/porting-process.md` as the entry that
+  closes PP-9, with the date and the measured compliance before and after.
+- [ ] **Step 6: Commit** `feat(task): require the task check on main`
