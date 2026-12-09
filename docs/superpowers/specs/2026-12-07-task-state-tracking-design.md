@@ -640,7 +640,7 @@ verb could reach.
 Measured 2026-12-09, the premise that a required check is unskippable is
 weaker than it sounded:
 
-- **Every `pull_request_target` run of `ledgers.yml` since 2026-12-05 ends in
+- **Every `pull_request_target` run of `ledgers.yml` since 2026-12-01 ends in
   `startup_failure`**, which creates no check run at all. Nothing has merged in
   this repository since 2026-12-01.
 - **A required context is only a string.** Pull request #734 moves the
@@ -723,6 +723,57 @@ review of those criteria changes the hash between claim and close, and the
 close is refused for doing exactly what was asked. The pin is therefore on the
 **criteria content** the claim saw, not on the whole definition, and a
 reworded-but-equivalent criterion is reported rather than refused.
+
+## Round 4: pay the migration's debt once, in review, before the tool runs
+
+Round 4 walked day one against the real repository and found it unchanged by
+three rounds of fixes: **61 of 85 open tasks blocked**, about **345 standing
+findings**, `sync` recovering **0 of 18** merged tasks because no pull request
+body has ever carried a trailer, and `ready.py` — the two-regex scraper this
+replaces — showing 38 ready where the new tool shows 24. A tool that blocks
+more than the scraper it replaces, and hands its owner 345 findings on the
+first morning, does not get adopted; it gets bypassed.
+
+The error was mine and it was structural: I kept choosing to **represent** the
+unknown rather than **resolve** it. Every round added a finding kind, a debt
+marker, an adjudication verb — machinery for carrying ignorance forward. The
+migration should instead end with nothing unknown.
+
+**So the debt is paid once, in review, before the tool runs:**
+
+1. **An 18-row table of task to pull request**, committed with the migration
+   and read by `sync` once. That is the whole of the history `sync` cannot
+   derive, because no body carries a trailer.
+2. **One plan pull request rewriting the 46 open tasks' dependency lines** into
+   the grammar. **Twelve need the owner's judgment** — S28, BC-26, BC-27,
+   BC-32, C16, F22, F23, T-gate, T-9, T-10, WP-14, WP-37 — including the
+   BC-26/BC-27 cycle, which is a real question about the work and not a parsing
+   problem. Closed tasks' lines are never parsed, so they need nothing.
+3. **History is a count on the bar, never a finding.** What merged before
+   adoption is context, not a defect to be reported every day.
+
+Measured result: **0 standing findings**, 18 tasks `Shipped` awaiting
+acceptance, about 39 startable and about 28 blocked by a genuinely open
+prerequisite.
+
+### What this deletes
+
+Four things I invented in earlier rounds, each a way of carrying ignorance:
+
+- **`deps --set`** — an unreviewed override, written by the claimant, with
+  nothing stopping `--set "nothing"`, which was to be the designed path for 46
+  of 85 tasks. It was cheaper than the force and never lapsed.
+- **The `Adjudicated` debt of 123** — payable only by writing criteria after
+  the fact, claiming a finished task, and producing evidence on a weeks-old
+  tree that the close gate refuses.
+- **The "unrecorded" finding kind** — which was 79 open tasks nobody had
+  started, reported daily as if that were news.
+- **The unparsed-line block** — a fail-safe for a case that no longer exists
+  once the lines are written in the grammar.
+
+With no standing findings, a check that tests a single pull request is safe to
+require **in the same sitting**, which is what makes enforcement real rather
+than deferred.
 
 ## Settled by the author, not the owner
 
