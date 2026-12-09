@@ -834,6 +834,65 @@ prints the clean, flagged and unparseable sets, the counts above go in the
 migration's commit message, and a change in any count fails the test. That is
 the only way two readers can agree on what parses.
 
+## The owner's rulings on the twelve, 2026-12-09
+
+The twelve unparseable dependency lines were put to the owner. Four rulings,
+each recorded with what it costs:
+
+### 1. A blocker never names a part of a task. A task that ships as several pull requests is split into several tasks.
+
+Eight of the twelve named a part — `BC-27 (a)`, `T-2 (a)`, `WP-10 (b)`,
+`SM1's bump`, `CL5, its sweep included`, and V24's "Behaviour 7 PR" and
+"lifecycle-and-listing PR" across four V-tasks. Part-level blockers are
+**rejected**; so is depending on the whole task instead.
+
+This is not the task bloat the owner ruled out earlier. That rule is about
+inventing a tiny new task for an *unplanned* follow-up pull request discovered
+mid-work. Splitting a task that was always going to ship as three pull
+requests is recognising what it already is, and it buys a graph that can
+actually express the order.
+
+**It resolves the BC-26/BC-27 cycle correctly.** BC-26 depends on BC-27's
+first pull request; BC-27's second depends on BC-26. As one task each that is
+a deadlock, and depending on whole tasks would have manufactured one. Split —
+BC-27a, BC-27b — the real order appears: BC-27a → BC-26 → BC-27b. No cycle
+and nothing lost.
+
+**Cost.** At least ten tasks split: BC-27, V24, T-2, WP-10, CL5, CL6, SM1,
+SM4, T-5, T-6. The exact set is mechanical to enumerate — each task's own
+`**PR:**` field says how many it ships — and the migration enumerates it
+rather than guessing. Split ids take a letter suffix (`BC-27a`), which the
+grammar already accepts. A task already merged under its unsplit id keeps that
+id in history: the migration maps old to new and never rewrites a recorded
+ship.
+
+### 2. `*` is a dependency meaning every task. A positional quantifier is not.
+
+T-gate depends on "every task of every unit", and as the phase gate it must
+stay correct as tasks are added, so `*` is accepted and expanded at fold time.
+
+V15b's "every task above" is **rejected**: "above" is a position in a
+Markdown file, not a dependency, and no expansion of it can be relied on.
+V15b gets an explicit id list, written once and reviewed.
+
+### 3. A prerequisite outside the task list becomes a task.
+
+The schedule harness, on `origin/olhsched-harness` and not on `main`, is
+registered as a real task with its own `done`. T-9 and T-10 then depend on it
+with no new blocker kind, and the harness's own state becomes visible, which
+it is not today. There is exactly one kind of prerequisite.
+
+### 4. No part-naming scheme is needed.
+
+It followed from ruling 1, and the two schemes in the plans — letters and
+descriptions — both disappear with the parts.
+
+### What these rulings leave
+
+Nothing in the twelve now needs the owner. The remaining work is mechanical:
+split ten tasks, write V15b's list, register the harness, and confirm the 35
+flagged lines whose rationale names an id the head does not.
+
 ## Settled by the author, not the owner
 
 These came from the builder check of 2026-12-07 and are my calls. Each changes
