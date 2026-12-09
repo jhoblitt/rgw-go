@@ -893,6 +893,66 @@ Nothing in the twelve now needs the owner. The remaining work is mechanical:
 split ten tasks, write V15b's list, register the harness, and confirm the 35
 flagged lines whose rationale names an id the head does not.
 
+## Round 6: the split applies only to open tasks
+
+Round 6 attacked the owner's split ruling and found the version I wrote was
+far more destructive than the ruling required.
+
+### A closed task keeps its id for ever
+
+Two reviewers independently measured that **most of the ten named tasks are
+already done** — reported as nine of ten. Splitting a finished task rewrites
+history for no benefit: it breaks the single `ClosedAtAdoption` event, orphans
+the hand records and ledger rows that name the old id, invalidates `ready.py`
+and `phase2_bar.py`'s keys, breaks `dependencies.md`'s nodes, anchors and deep
+links, and falsifies the registries that attribute work to it —
+`docs/ceph-upstream-bugs.md` attributes reviews to V24, and
+`docs/porting-process.md` refers to SM1's.
+
+So the rule is narrower than the ruling's text: **only a task that is still
+open splits.** A task already closed keeps its id permanently, and the
+migration enumerates the open multi-pull-request tasks rather than the ten,
+which was a lower bound anyway — BC-26 itself has two deliveries and was not
+on the list.
+
+This is the whole value of the split preserved at a fraction of the cost: the
+split exists so the graph can express the order of work *still to be done*.
+Work already finished needs no order.
+
+### Ranges are expanded before anything splits
+
+`BC-23 to BC-26` and `WP-6 to WP-13` span ids that may split, and a range
+whose endpoint becomes two tasks means nothing. The migration expands every
+range to explicit ids **first**, then splits. Order matters and the plan says
+so.
+
+### `*` means every *other* task
+
+Literal `*` includes its issuer, so T-gate's own dependency list would contain
+T-gate: a guaranteed self-edge, and a cycle in the one task whose job is to
+depend on everything. `*` is every task except the one declaring it.
+
+### The harness is already merged
+
+Verified: `#727`, "test(olhsched): commit the OLH schedule harness", merged
+2026-11-30. So registering it imports a *historical fact*, not a new unstarted
+task, and T-9 and T-10's prerequisite is already satisfied — they are not
+blocked at all. The ruling stands; what it registers is a closed task.
+
+### The attestation audit was the wrong predicate
+
+Naming attested closes in the audit does not raise the cost of a false `Done`,
+because a claimant can pick a criterion a genuine command satisfies trivially
+— "the checkout exists" — and close with real evidence that proves nothing.
+Auditing attestations catches the honest shape and misses the dishonest one.
+
+**The predicate is self-authorship, not attestation.** A task whose criteria
+were set by the actor who closed it is named, whether it closed on an
+attestation or on a command. Criteria that came from the definition file in a
+reviewed pull request are clean. That is the only version of this audit that
+costs a fabricator anything, and it also cuts the noise: an attestation by
+someone who did not write the criterion is unremarkable.
+
 ## Settled by the author, not the owner
 
 These came from the builder check of 2026-12-07 and are my calls. Each changes
