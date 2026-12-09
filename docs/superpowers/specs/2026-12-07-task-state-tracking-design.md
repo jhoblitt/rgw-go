@@ -558,6 +558,60 @@ no way to be wrong.
 `ship.sh` keeps its convenience role and loses its enforcement role. Nothing
 depends on an agent choosing to use it.
 
+## Round 2, second pass: five more
+
+### All worktrees share one `.git`, so the ref is local and the race is local
+
+Verified: every worktree's `.git` file points into
+`/home/jhoblitt/github/rgw-go/.git/worktrees/<name>`. There is **one object
+store and one ref namespace** for all four agents. So `AppendAt`'s
+compare-and-swap is mutual exclusion across every agent on this machine with
+**no network at all**, which resolves the apparent conflict between "no network
+to decide a gate" and "compare-and-swap across four worktrees". The remote copy
+is a backup that CI pushes; nothing reads it to decide anything.
+
+### The tool is a built binary, never `go run`
+
+`go run ./hack/task` would take a slot in `gobuild.sh`'s four-slot host-wide
+semaphore, so every `task status` would queue behind whatever build is running
+— minutes, for a command that reads a log. `make task` builds `bin/task` once;
+agents and the owner both invoke the binary. The only `go` commands that take a
+slot are the ones that compile or test it.
+
+### Claiming is enforced by the check, not by withholding the brief
+
+"`task claim` returns the brief" was theatre: the brief is plan text on `main`
+that anyone can read, so nothing was actually withheld, and a refused claim
+left an implementer with a task id and a plan path it would simply `cat`.
+
+The enforcement is the same required check that refuses an untagged pull
+request: **a pull request whose named task has no `Claimed` event fails it.**
+That is a real gate, because the merge depends on it. `claim` still prints the
+task's criteria, blockers and plan excerpt as a convenience, and a read-only
+`task show` exists so a re-dispatched implementer is never locked out of its
+own brief.
+
+### The omission check needs an adoption boundary
+
+`MergedWithoutTask` over all history would report **717 merged pull requests**
+on the day it lands, which is how a check gets switched off. It applies only to
+pull requests merged after a pinned adoption commit, recorded in the log as the
+first event, so the boundary is data rather than a constant someone edits.
+
+### The uncorroborated 123 are adjudicated in bulk, not left `Draft`
+
+Backfilling only the 57 corroborated leaves 123 hand-done tasks as `Draft`,
+and measured, that blocks **61 of the 84 open tasks** behind prerequisites
+nothing vouches for. Being conservative about evidence and then hard-gating on
+the result is not conservative; it stops the fleet.
+
+So the migration writes an `Adjudicated` event for each of the 123, carrying
+the hand file as its stated basis. They are not `Done`: reconcile reports every
+one, the flood bar marks them, and they are a visible debt to be discharged
+rather than a silent claim of verification. The alternative — 200 judgments
+laundered through `close --force` to restart the fleet — is how the override
+becomes routine in week one.
+
 ## Settled by the author, not the owner
 
 These came from the builder check of 2026-12-07 and are my calls. Each changes
