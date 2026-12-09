@@ -68,7 +68,7 @@ required check cannot start), then Tasks 1 to 5, then 7, 9, 10, 11, 12, 13.
 
 Verified on `origin/main`. The first draft of this plan rebuilt all three.
 
-- **263 `Depends on:` lines** for 264 headings (F16 has none), and **82 to 84 are prose**, not id lists: ranges, pull-request parts, quantifiers, and negation. They are a human shorthand no machine has ever read.
+- **263 `Depends on:` lines** for 264 headings (F16 has none), and **86 are prose under a strict comma grammar; 47 need a human once rationale prose is ignored, of which only 27 are on open tasks**, not id lists: ranges, pull-request parts, quantifiers, and negation. They are a human shorthand no machine has ever read.
 - **`dependencies.md` has no generator**, tracked or untracked; its header's "Generated from" describes a process that no longer exists. It omits 32 tasks and differs from `ready.py`'s parse by 80 edges, so it is not an oracle.
 - **`ready.py` is two regexes**, reading only each line's first physical line while 92 wrap, with no notion of merged, ranges, parts or negation. It is an advisory scraper, not a parser, and must not become a gate.
 
@@ -190,6 +190,13 @@ The fold's table is **total over every (state, kind) pair**, written out rather 
 **Interfaces:** Produces `func Claim(...) (brief string, err error)`; `func Release(...) error`; `func SetCriteria(l *Log, task string, cs []Criterion, actor string) error`.
 
 **Claiming is enforced by the required check, not by withholding the brief** — the brief is plan text anyone can read, so withholding it was theatre. `Claim` prints criteria, blockers and the plan excerpt as a convenience.
+
+> **CUT (round 8).** There is no criteria artifact and no `CriteriaSet`
+> event. A task's acceptance obligations are the plan fields it already
+> carries (`Specs:`, s3-tests, registry, security review), written in a plan
+> pull request that is already merged. All 85 open tasks have them today;
+> authoring a second set meant retyping 85 of them. The steps below are
+> superseded by the task table at the top of this plan.
 
 - [ ] **Step 1: Specs** — **`SetCriteria` writes a `CriteriaSet` event and needs no pull request**, so stating what finished means costs one command. **That convenience is also the cheapest fabrication in the design, and the close gate is what closes it**: on a task whose dependencies are `nothing`, one vacuous criterion set and attested by the same actor in the same minute is a complete false `Done` with no force and no finding. So **at least one criterion per task must close on a WITNESSED result** — a CI run id and conclusion that `sync` fetches from GitHub against the merge commit, which is the only input in this system the closer cannot type; **a typed exit code is recorded as unwitnessed and satisfies nothing**, because the tool does not run the command and never did, and **a task closed with no witnessed result is listed by name in `status --audit` and by `reconcile`, permanently** — self-authorship is the predicate, not attestation: auditing attestations catches the honest shape and misses the dishonest one, since a claimant can pick a criterion a real command satisfies trivially ("the checkout exists") and close with evidence that proves nothing. Criteria that came from the definition file in a reviewed pull request are clean — the record does not hide that a human vouched instead of a command. An attestation stays legal, because some criteria genuinely are judgments; it is never invisible; the claim gate is satisfied by criteria from the event log **or** from the definition file, whichever exists, and prefers the file when both do; claiming with no criteria from either source is refused naming the task; with an unresolved `on=claim` blocker, refused naming it; an already-claimed task refused naming the claimant; **the gate is evaluated at a tip and `AppendAt` uses that tip, so of two interleaved claims exactly one lands and the loser gets `ErrLostRace` with no event written**; `Release` frees a claim, so a dead agent is not a reason to force; a force requires a reason **and** names the refusal it overrides, and **the named refusal must be one the gate actually raised in that call** — a force citing a refusal that never held is refused, or lapsing is vacuous; `State` keeps **every** unlapsed override, not the most recent, so a second force cannot erase the record of the first; **a force lapses** — once the named refusal no longer holds, reconcile stops reporting it.
 - [ ] **Step 2: Watch them fail.**
