@@ -1088,6 +1088,27 @@ a named actor, with no pretence that anything verified them.
   obligations exist before it can be claimed, and the record says who accepted
   it and on what.
 
+## Round 8, addendum: the actor is provenance, not identity
+
+Two reviewers independently measured what I had called a fix. **`Actor` from
+the credential is a constant here:** all 702 non-Dependabot pull requests were
+opened by `jhoblitt`, and the four implementers, the controller and the owner
+share one login, one git identity and one token. Inside the Bash sandbox there
+is no credential at all, so a credential-derived actor also breaks an offline
+read.
+
+So `Actor` is **provenance, not identity**: the authenticated login where one
+is available, plus a free-form session label, recorded and never compared by a
+gate. Nothing in the design may depend on two actors differing, because in
+this project they never do. That is a limitation of a one-human project, not a
+defect to engineer around, and it is the reason the security claim is gone.
+
+**A related measurement, for the `ci` conclusion `status` now shows as
+context:** a conclusion is not stable for a SHA. Run `46542045289` on
+`84d8e352317` returned **failure, failure, success** across attempts 1 to 3,
+under one run id. So the context line names the attempt it read, or it is
+reporting a value that changes under it.
+
 ## Settled by the author, not the owner
 
 These came from the builder check of 2026-12-07 and are my calls. Each changes
