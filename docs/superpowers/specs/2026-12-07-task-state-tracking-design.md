@@ -1006,6 +1006,88 @@ a bookkeeping guarantee, not a security boundary, and the parity ledgers'
 precedent in this project is the right one: harden against honest mistakes,
 and do not pretend a cooperative tool resists its own operator.
 
+## Round 8, final: build the smaller version
+
+Eight rounds, and the closing verdict is **do not build it as written; build a
+smaller version of it.** The measurements behind that are the most useful
+output of the whole review.
+
+### The witness was advisory under a new name
+
+Round 7's CI witness lasted one round. Measured over the 234 acceptance
+obligations in the 85 open tasks' plan fields:
+
+| Reachable by | Obligations | Share |
+|---|---|---|
+| A run on the merge commit | 76 | 32% |
+| A pull-request run only (cluster suites, s3-tests) | 31 | 13% |
+| **No CI run at all** (61 registry entries, 56 adversarial reviews, 10 harness tasks) | **127** | **54%** |
+
+And where it does exist it is a constant: `ci` is `success` on **693 of 710**
+merge commits, none of the 13 failures was ever re-run, and **17 of the 18
+shipped tasks already hold a green merge-commit run before anyone accepts
+them**. Its own examples defeat it — WP-36's merge commit is green though the
+task lacked its required s3-tests test, and V32's is red because of an
+unrelated flaky spec. A run's conclusion is one bit about a suite, and a spec
+nobody wrote fails nothing.
+
+So the witness gate and the audit are **cut**. `status` shows the merge
+commit's `ci` conclusion as context, and claims nothing.
+
+### The criteria already exist, in a reviewed pull request
+
+The design had the controller author acceptance criteria as a second
+artifact. But **all 85 open tasks already carry a `**Specs:**` field**, plus
+s3-tests, registry and security-review obligations, written in plan pull
+requests that are already merged. As written, no task has criteria on day one
+and somebody retypes 85 sets of them.
+
+So criteria are **the plan fields the task already has**. `CriteriaSet`,
+`task criteria`, criteria files, and the event-only and retroactive machinery
+are all cut with them.
+
+### Two obligations can be checked against committed data
+
+This is the real witness, and it was in the repository all along:
+
+- **An s3-tests obligation names a test id that must be present in the
+  committed ledger** (`test/s3tests/baseline/*.json`). Committed data, readable
+  offline, not typed by the closer — and it **refuses WP-36 today, correctly**,
+  which is exactly the failure that started this whole design.
+- **A registry obligation's entry title must be present in the named file.**
+  Partial: it cannot see an edit to an existing entry, and the design says so
+  rather than implying more.
+
+The rest — adversarial reviews, design judgments — are recorded as stated, by
+a named actor, with no pretence that anything verified them.
+
+### Adoption is not a precondition any more
+
+- **The dependency-line rewrite stops being a gate.** The claim gate binds on
+  the **58 clean open lines** from day one; for the other **27**, `claim`
+  prints the line and does not refuse until one plan pull request rewrites
+  them. The migration no longer blocks on a human pass.
+- **Task 13's check is advisory in phase 2.** Requiring it is a decision at
+  the phase gate, taken on measured trailer compliance — not a task in this
+  plan. Task 14 is cut from here.
+- **Three tasks split, not eleven** (below). Task 9b is deferred.
+
+### The owner's two rulings, 2026-12-09
+
+- **Split scope: only where an open task depends on a part.** That is
+  **BC-27** (it is the cycle), **BC-26** (BC-32 names its part (a)), and
+  **F22** (while FD-10 is undecided) — six ids in one plan pull request, plus
+  the lines of BC-32, F23 and F25. C13 is a state question, not an order one:
+  its row must simply not claim all of it shipped. The broader readings buy
+  "one task, one pull request" against a `**PR:**` field that is a forecast —
+  only 13 of 29 closed multi-part tasks merged the number they planned — and
+  bring ids the grammar cannot spell.
+- **The security claim stays dropped.** This is a bookkeeping guarantee, not a
+  boundary, on the parity ledgers' precedent. The three things actually asked
+  for survive the cuts: merging never implies done, every task's acceptance
+  obligations exist before it can be claimed, and the record says who accepted
+  it and on what.
+
 ## Settled by the author, not the owner
 
 These came from the builder check of 2026-12-07 and are my calls. Each changes
