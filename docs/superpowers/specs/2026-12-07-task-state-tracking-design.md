@@ -612,6 +612,55 @@ rather than a silent claim of verification. The alternative — 200 judgments
 laundered through `close --force` to restart the fleet — is how the override
 becomes routine in week one.
 
+## Round 3: one writer, and the limits of a required check
+
+### Two copies and two writers was the worst idea in the design
+
+The ref was local so compare-and-swap needed no network; then a GitHub check
+read `Claimed` and CI wrote `Shipped`. Nothing moved events between the
+desktop and GitHub, and GitHub has no `tasks` ref at all. The first task pull
+request would have failed its check because the claim was on the desktop, and
+the first merge would have written `Shipped` where no gate could read it.
+
+**There is one writer: the desktop.** CI only reads a copy. `task sync`
+derives `Shipped` from GitHub's merged pull requests, idempotently — which
+also recovers the 18 open tasks that merged between 11-28 and 12-01, including
+F41, WP-36 and V32, this design's own three counter-examples, which no other
+verb could reach.
+
+### A required check catches forgetting, not evasion
+
+Measured 2026-12-09, the premise that a required check is unskippable is
+weaker than it sounded:
+
+- **Every `pull_request_target` run of `ledgers.yml` since 2026-12-05 ends in
+  `startup_failure`**, which creates no check run at all. Nothing has merged in
+  this repository since 2026-12-01.
+- **A required context is only a string.** Pull request #734 moves the
+  workflow to `pull_request`, and *its own copy* reported the required context
+  and satisfied it. A branch that edits the workflow supplies its own judge.
+
+So the check is worth having — it catches the omission that produced 32%
+compliance — but it is not a wall. `task reconcile` therefore also runs on
+`main` after merge, where a branch cannot have edited what judges it, and the
+design no longer claims anything is unskippable.
+
+### `Task: none` must carry a category
+
+`none` is the honest answer for roughly half of what this repository merges,
+and as a bare word it is also the one-call fix for any red check, which makes
+it the predicted bypass. It therefore carries a category — plan, registry,
+process, dependency — and reconcile reports the `none` pull requests that
+touched non-test product code, which runs at about three a week and is a list
+a human can actually read.
+
+### Numbers corrected again
+
+263 dependency lines for 264 headings, not 271 or 264. Median open-to-merge is
+15.2 minutes over all 717 pull requests, not 31 — my sample was the last 30,
+which skewed recent. The 146-hour maximum stands, and the argument for writing
+`Shipped` at merge is unaffected.
+
 ## Settled by the author, not the owner
 
 These came from the builder check of 2026-12-07 and are my calls. Each changes
