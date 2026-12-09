@@ -104,7 +104,7 @@ the prior-art sweep names as the structural defect of in-tree issue files.
 
 ### B — a side branch in this repository, one file per task
 
-An orphan `tasks` branch with no shared history, checked out as a second
+An `refs/tasks/log` ref with no shared history, checked out as a second
 worktree. Code pull requests never touch it; the tool commits and pushes to it
 directly, with no pull request and no CI.
 
@@ -124,7 +124,7 @@ change through pull requests. Changing a task's acceptance criteria **should**
 cost a review.
 
 *State* — claimed, done, with evidence — is an append-only event log on an
-orphan `tasks` branch: one immutable file per event, named by content hash.
+`refs/tasks/log` ref: one immutable file per event, named by content hash.
 
 Why this over B:
 
