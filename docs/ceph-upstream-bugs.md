@@ -38083,3 +38083,40 @@ Every new entry adds its row to this table, in document order.
   the create and external-identity paths traced from the source at both
   tags on 2026-11-30
   (`.superpowers/sdd/sweep/rgw-user-dollar-sources.md`).
+
+## librados segfaults in the OSD op reply path under radosgw-admin bucket list
+
+- **Kind:** defect, possible security relevance (a segfault in the reply path
+  is a potential remote crash or memory-safety bug, so it is reportable to the
+  bug-reproduction session). **Observed at runtime, not yet reproducible on
+  demand** -- one occurrence, no source-level cause identified.
+- **Evidence:** observed in rgw-go CI, run
+  [47938969428](https://github.com/jhoblitt/rgw-go/actions/runs/47938969428),
+  job `tentacle / cluster`, 2026-12-07T23:10:57Z, against a rooket cluster at
+  `ceph version 20.2.4 (7f793731f1b39eb4f465e960113d2363c311b964) tentacle
+  (stable - RelWithDebInfo)`.
+  - The crashing command was
+    `radosgw-admin bucket list --bucket <bucket> --max-entries 10000`, which
+    exited 139 (`SIGSEGV`).
+  - The fault was in thread `msgr-worker-1`, under
+    `Objecter::handle_osd_op_reply(MOSDOpReply*)+0x15e1`, reached from
+    `Objecter::ms_dispatch2` -> `DispatchQueue::fast_dispatch` ->
+    `ProtocolV2::handle_message` -> `AsyncConnection::process` ->
+    `EventCenter::process_events`. The three frames above
+    `handle_osd_op_reply` are unsymbolised offsets in `librados.so.2`
+    (`+0xd5a3f`, `+0xaa00c`, `+0x4988d`), so the crash is in the
+    reply-completion path that `handle_osd_op_reply` calls into, and this
+    entry deliberately does not guess which.
+  - **It is intermittent.** The same branch at the same commit ran the same
+    suite green 21 minutes earlier and crashed at 22:54, and the other 11
+    integration runs between 2026-11-30 and 2026-12-07 all passed.
+- **Upstream:** not filed. It does not meet this project's filing bar: there
+  is no reproducer, and the rule is that a defect not reproduced on a running
+  system on demand stays here, marked unreproduced, until it is. Filing needs
+  a deterministic reproducer and a symbolised backtrace -- the build is
+  `RelWithDebInfo`, so a core dump plus `objdump -rdS` over the matching
+  `librados.so.2` would name the three unknown frames.
+- **rgw-go impact:** none on the request path. The crash is in the
+  `radosgw-admin` tool used by the integration gate's helpers, so its effect
+  is a flaky gate, not a behaviour difference. No `docs/differences.md` entry
+  follows from it.
