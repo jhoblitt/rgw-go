@@ -2,13 +2,33 @@
 # request. Its hygiene follows github-conventions' references/workflows.md.
 name: ledgers
 
-# pull_request_target, not pull_request: GitHub runs this file as the
-# default branch holds it, so every pull request is checked by the rules
-# already merged, and a change to them takes effect once it merges. No paths
-# filter: a required check must report on every pull request, and the
-# checker itself picks the ledgers out.
+# pull_request, with the checker still built from the default branch.
+#
+# This was pull_request_target, so that GitHub ran this file as the default
+# branch holds it. From 2026-12-05 every pull_request_target run of this
+# workflow ends in startup_failure, which creates no check run at all, so a
+# required check that can never report blocked every pull request in the
+# repository. The cause is not here: the file is unchanged since 2026-11-21,
+# parses, passes actionlint, and a run that succeeded on 2026-12-01 fails at
+# startup when re-run unchanged, while pull_request and schedule workflows in
+# this repository start normally in the same minute.
+#
+# What the old trigger bought, and what this costs: the workflow definition
+# came from the default branch, so a pull request could not edit the rules
+# that judge it. Under pull_request the definition comes from the head, so a
+# pull request that edits this file changes its own check. The parity ledgers
+# are a regression test rather than a security boundary and are hardened
+# against honest mistakes only, and an honest mistake does not rewrite the
+# workflow — but this is a real reduction, and the trigger goes back to
+# pull_request_target once GitHub starts those runs again.
+#
+# The checker itself is unaffected: the checkout below names the base branch
+# explicitly, where pull_request_target got it by default, so the ledgers are
+# still judged by the rules already merged. No paths filter: a required check
+# must report on every pull request, and the checker itself picks the ledgers
+# out.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened, edited]
 
 permissions:
@@ -47,6 +67,10 @@ jobs:
       - name: Check out the default branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Explicit under pull_request: its default is the pull request's
+          # merge commit, which would build the checker from the pull
+          # request's own sources. pull_request_target defaulted to this.
+          ref: ${{ github.event.pull_request.base.ref }}
           fetch-depth: 0
           persist-credentials: false
 
