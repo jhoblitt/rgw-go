@@ -38111,9 +38111,11 @@ Every new entry adds its row to this table, in document order.
     (`+0xd5a3f`, `+0xaa00c`, `+0x4988d`), so the crash is in the
     reply-completion path that `handle_osd_op_reply` calls into.
   - **What the three offsets are.** Disassembled in the stripped
-    `librados.so.2.0.0` of the local 20.2.4 library set (build id
-    `a3ce69765aef950c7035117e6c4a225e9ed37426`; no debug info, so no function
-    names, and the CI image's build id has not been confirmed to match):
+    `librados.so.2.0.0` of that image's own copy, build id
+    `a3ce69765aef950c7035117e6c4a225e9ed37426` (no debug info, so no function
+    names). The build id and the `.text` section are identical between the
+    image's copy and the local 20.2.4 library set, so the offsets are tied to
+    this exact build:
     - `+0x4988d` is the return address of an indirect call (`call *(%rax)`),
       so a virtually dispatched completion invoked from
       `Objecter::handle_osd_op_reply()`.
