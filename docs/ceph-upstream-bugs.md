@@ -38098,6 +38098,10 @@ Every new entry adds its row to this table, in document order.
   - The crashing command was
     `radosgw-admin bucket list --bucket <bucket> --max-entries 10000`, which
     exited 139 (`SIGSEGV`).
+  - The image was
+    `quay.io/ceph/ceph:v20.2.4@sha256:6bb1c8a42fbc0bf87938946990b65174466997bc11c31eb5a323225a779fd8f9`,
+    read from the crashing job's own log, so the offsets below tie to that
+    build.
   - The fault was in thread `msgr-worker-1`, under
     `Objecter::handle_osd_op_reply(MOSDOpReply*)+0x15e1`, reached from
     `Objecter::ms_dispatch2` -> `DispatchQueue::fast_dispatch` ->
@@ -38105,17 +38109,40 @@ Every new entry adds its row to this table, in document order.
     `EventCenter::process_events`. The three frames above
     `handle_osd_op_reply` are unsymbolised offsets in `librados.so.2`
     (`+0xd5a3f`, `+0xaa00c`, `+0x4988d`), so the crash is in the
-    reply-completion path that `handle_osd_op_reply` calls into, and this
-    entry deliberately does not guess which.
+    reply-completion path that `handle_osd_op_reply` calls into.
+  - **What the three offsets are.** Disassembled in the stripped
+    `librados.so.2.0.0` of the local 20.2.4 library set (build id
+    `a3ce69765aef950c7035117e6c4a225e9ed37426`; no debug info, so no function
+    names, and the CI image's build id has not been confirmed to match):
+    - `+0x4988d` is the return address of an indirect call (`call *(%rax)`),
+      so a virtually dispatched completion invoked from
+      `Objecter::handle_osd_op_reply()`.
+    - `+0xaa00c` is inside a function that calls
+      `std::condition_variable::notify_all()` and then walks a linked list
+      (`mov 0x8(%rbx),%rbx`), calling the function at `0xd5a30` once per
+      element.
+    - `+0xd5a3f` is the fault: the fourth instruction of that per-element
+      function (`movdqu 0x8(%rdi),%xmm0`), its first read through its first
+      argument.
+    So the object handed to the per-element call was unreadable. The shape
+    fits a completion that wakes its waiter and then keeps using memory the
+    woken thread may already have released — **that is inferred from the
+    instruction shape, not established**, and no source line is claimed.
   - **It is intermittent.** The same branch at the same commit ran the same
     suite green 21 minutes earlier and crashed at 22:54, and the other 11
-    integration runs between 2026-11-30 and 2026-12-07 all passed.
+    integration runs between 2026-11-30 and 2026-12-07 all passed. Those 11
+    are whole-workflow runs, not invocations: the crashing command runs in a
+    helper many specs use, so the rate per `bucket list` call is lower than
+    1-in-12, and this entry does not state a per-call rate.
 - **Upstream:** not filed. It does not meet this project's filing bar: there
   is no reproducer, and the rule is that a defect not reproduced on a running
   system on demand stays here, marked unreproduced, until it is. Filing needs
   a deterministic reproducer and a symbolised backtrace -- the build is
   `RelWithDebInfo`, so a core dump plus `objdump -rdS` over the matching
-  `librados.so.2` would name the three unknown frames.
+  `librados.so.2` would name the three frames above. rgw-go CI keeps no core:
+  nothing sets a core pattern or uploads one, so capturing a recurrence needs
+  a change to `hack/rooket/` and the integration workflow, which is not made
+  here.
 - **rgw-go impact:** none on the request path. The crash is in the
   `radosgw-admin` tool used by the integration gate's helpers, so its effect
   is a flaky gate, not a behaviour difference. No `docs/differences.md` entry
