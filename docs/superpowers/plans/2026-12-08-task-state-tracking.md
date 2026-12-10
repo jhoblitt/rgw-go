@@ -6,10 +6,60 @@
 
 **Architecture:** Definitions live in the repository and already exist as the plans' `Depends on:` lines. State is an append-only log of content-addressed events on an orphan `tasks` branch, read and written through git plumbing with no checkout, folded **in log order**. One blocker primitive `{task, on, release}` expresses the dependency rule, acceptance gating, and the merged-versus-done distinction the plans already use. Recording rides on tools that cannot be skipped: `task claim` is how an implementer gets its brief, `ship.sh` writes the binding when it opens a pull request, and `merge_gate.sh` refuses a merge naming no task.
 
-**Implementation language: Go.** A Go command in a Go repository, built from it, following `hack/parity`'s layout — `hack/task/main.go` with a package doc carrying usage lines, implementation under `hack/task/internal/task/`. Go 1.27, cobra for the CLI, Ginkgo v2 and Gomega for every spec, per the repository's `go-conventions` canon. No part of this is a shell script, a Python tool or a skill: the owner runs the same compiled binary from a terminal that the agent runs through Bash.
+**Implementation language: Go.** A Go command in a Go repository, built from it, following `hack/parity`'s layout — `cmd/pitmaster/main.go` with a package doc carrying usage lines, implementation under `internal/task/`. Go 1.27, cobra for the CLI, Ginkgo v2 and Gomega for every spec, per the repository's `go-conventions` canon. No part of this is a shell script, a Python tool or a skill: the owner runs the same compiled binary from a terminal that the agent runs through Bash.
 
 **Spec:** `docs/superpowers/specs/2026-12-07-task-state-tracking-design.md`
 
+
+## The tool is its own repository (2026-12-10, owner's decision)
+
+The tool does not live in rgw-go. **Where a task below still assumes it does,
+this section governs.**
+
+| What | Where |
+|---|---|
+| The tool | **`jhoblitt/pitmaster`**, public. Binary `pitmaster`, module `github.com/jhoblitt/pitmaster`, env prefix `PITMASTER_`. Released by semantic-release plus goreleaser. |
+| The plugin and skills that drive it | **`jhoblitt/pitmaster-claude`**, public, following the other `*-claude` marketplace repos. |
+| rgw-go's task **state** | **A branch in the rgw-go repository**, nothing else. No tool code, no definitions format baked in. |
+| rgw-go's task **definitions** | The phase-2 plan files it already has, found and parsed according to a config file in rgw-go. |
+
+### What this changes
+
+- **The state ref is a branch**, not `refs/tasks/log`. A branch is what the
+  owner asked for and it is the better choice anyway: a ref outside
+  `refs/heads` has unverified ruleset and push-protection coverage, which
+  round 6 flagged and nobody confirmed. It is an orphan branch — no commit of
+  it shares history with `main` — so it never appears in a diff or a merge.
+- **pitmaster is generic; rgw-go's conventions are configuration.** The
+  measured dependency grammar, the 263 `Depends on:` lines, the flagging rule
+  for a rationale tail naming an id the head does not, and the phase-2 plan
+  layout are **not** pitmaster's. pitmaster reads a config file naming where
+  definitions live and which grammar reads them; rgw-go's config supplies
+  rgw-go's answers. The measurements stay in the design as the thing the
+  config has to be able to express, not as the tool's built-in behaviour.
+- **Task 3 and Task 4** therefore take a config contract as their seam: a
+  definition source and a dependency parser chosen by configuration, with
+  rgw-go's grammar as the first implementation and the golden set as its test
+  data. The 216/35/12 counts remain the acceptance test for that
+  implementation.
+- **Task 12's CLI** is pitmaster's own `cmd/pitmaster` command tree, which the
+  scaffold already provides; it is no longer a `hack/` command in rgw-go.
+- **Task 13's check** stays in rgw-go, because that is the repository whose
+  pull requests it judges. It invokes a released `pitmaster` rather than
+  building one, so rgw-go's CI gains a pinned tool version and no Go build.
+- **`make check` for the tool** runs in pitmaster. rgw-go's gates are
+  unchanged by any of this.
+
+### What has not changed
+
+Every decision eight rounds of review settled still holds: one writer, a
+push-then-read-back log, `Shipped` derived from merged pull requests rather
+than asserted, acceptance obligations that are the plan fields a task already
+carries, the two obligations checked against committed data, `*` meaning
+every other task, and an advisory check until measured compliance justifies
+requiring it.
+
+---
 
 ## Round 8: the plan after the cuts (2026-12-09, final)
 
@@ -56,7 +106,7 @@ required check cannot start), then Tasks 1 to 5, then 7, 9, 10, 11, 12, 13.
 ## Global Constraints
 
 - **Go 1.27.** cobra for the CLI; Ginkgo v2 + Gomega for specs; `log/slog` if anything logs. Layout mirrors `hack/parity`.
-- **`make task` builds `bin/task`; both the agent and the owner run the binary.** Never `go run`: it takes a slot in the four-slot host-wide build semaphore, so a status read would queue behind a compile.
+- **`make build` builds `bin/pitmaster`; both the agent and the owner run the binary.** Never `go run`: it takes a slot in the four-slot host-wide build semaphore, so a status read would queue behind a compile.
 - **Exit codes are contract and are tested:** `0` success, `1` refused (unmet gate, failed criterion, lost race), `2` usage error.
 - **Status is never stored.** A field named `status` or `state` on a task is a defect.
 - **The fold orders by log position**, never by an event's self-reported clock.
@@ -90,18 +140,18 @@ From the adversarial review of 2026-12-08, whose top finding three reviewers rea
 
 | File | Responsibility |
 |---|---|
-| `hack/task/main.go` | package doc with usage lines; delegates to `internal/task` |
-| `hack/task/internal/task/event.go` | the event record, canonical encoding, content id, `Result` |
-| `hack/task/internal/task/fold.go` | events to derived state, in log order |
-| `hack/task/internal/task/def.go` | definitions: the plans' `Depends on:` lines plus criteria files |
-| `hack/task/internal/task/graph.go` | blockers, release conditions, cycle detection |
-| `hack/task/internal/task/log.go` | the orphan ref: read, append-at-tip, integrity |
-| `hack/task/internal/task/gate.go` | claim, release, close, retract, the lapsing force |
-| `hack/task/internal/task/status.go` | status, JSON, the flood bar |
-| `hack/task/internal/task/export.go` | the graph as Mermaid or Graphviz |
-| `hack/task/internal/task/reconcile.go` | contradiction **and omission** |
-| `hack/task/internal/task/migrate.go` | seed from the plans; backfill what is corroborated |
-| `hack/task/internal/task/cli.go` | cobra wiring and the exit-code contract |
+| `cmd/pitmaster/main.go` | package doc with usage lines; delegates to `internal/task` |
+| `internal/task/event.go` | the event record, canonical encoding, content id, `Result` |
+| `internal/task/fold.go` | events to derived state, in log order |
+| `internal/task/def.go` | definitions: the plans' `Depends on:` lines plus criteria files |
+| `internal/task/graph.go` | blockers, release conditions, cycle detection |
+| `internal/task/log.go` | the orphan ref: read, append-at-tip, integrity |
+| `internal/task/gate.go` | claim, release, close, retract, the lapsing force |
+| `internal/task/status.go` | status, JSON, the flood bar |
+| `internal/task/export.go` | the graph as Mermaid or Graphviz |
+| `internal/task/reconcile.go` | contradiction **and omission** |
+| `internal/task/migrate.go` | seed from the plans; backfill what is corroborated |
+| `internal/task/cli.go` | cobra wiring and the exit-code contract |
 
 ---
 
@@ -109,7 +159,7 @@ From the adversarial review of 2026-12-08, whose top finding three reviewers rea
 
 **Files:** Create `event.go`, `event_test.go`, `task_suite_test.go`
 
-**Interfaces:** Produces `type Event struct` with `Task, Kind, Actor, Reason, DefHash, Overrides, Parent string` — **`Actor` is provenance, not identity**: the authenticated login where one exists, plus a free-form session label. It is a constant in this project — one login across all 702 non-Dependabot pull requests, and no credential at all inside the sandbox — so **no gate may depend on two actors differing** and `Evidence []Result`, where `Parent` is the log tip the event was appended at, so two otherwise identical events do not hash to one id and coalesce; `EventKind` constants `Registered, CriteriaSet, Claimed, Shipped, Done, Released, Retracted, Forced, ClosedAtAdoption`; `type Result struct { Criterion int; Command []string; ExitCode int; Tail, Attested, Tree string }`; `func (e Event) ID() string`; `Encode`/`Decode`. Every event carries a **schema version**; a binary meeting a newer version refuses with a message naming `make task`, because four worktrees build at different times and a silently-misread log is worse than a refusal.
+**Interfaces:** Produces `type Event struct` with `Task, Kind, Actor, Reason, DefHash, Overrides, Parent string` — **`Actor` is provenance, not identity**: the authenticated login where one exists, plus a free-form session label. It is a constant in this project — one login across all 702 non-Dependabot pull requests, and no credential at all inside the sandbox — so **no gate may depend on two actors differing** and `Evidence []Result`, where `Parent` is the log tip the event was appended at, so two otherwise identical events do not hash to one id and coalesce; `EventKind` constants `Registered, CriteriaSet, Claimed, Shipped, Done, Released, Retracted, Forced, ClosedAtAdoption`; `type Result struct { Criterion int; Command []string; ExitCode int; Tail, Attested, Tree string }`; `func (e Event) ID() string`; `Encode`/`Decode`. Every event carries a **schema version**; a binary meeting a newer version refuses with a message naming `make build`, because four worktrees build at different times and a silently-misread log is worse than a refusal.
 
 - [ ] **Step 1: Specs** — **a log containing a newer schema version is refused, naming the rebuild command**; **two events identical but for `Parent` have different ids**, so a repeated intentional action is not silently coalesced; identical content yields one id; any field change changes it; `Decode(Encode(e))` round-trips including empty `Evidence`; encoding 100 times yields one id, so no map iteration reaches the bytes.
 - [ ] **Step 2: Watch them fail.**
@@ -300,13 +350,13 @@ The fold's table is **total over every (state, kind) pair**, written out rather 
 
 ### Task 13: Put recording where GitHub enforces it
 
-**Files:** Create `.github/workflows/tasks.yml`; create `hack/task/internal/task/trailer.go`, `trailer_test.go`; modify `Makefile`; retire `phase2-state.txt`; point `phase2_bar.py` and `ready.py` at the tool.
+**Files:** Create `.github/workflows/tasks.yml`; create `internal/task/trailer.go`, `trailer_test.go`; modify `Makefile`; retire `phase2-state.txt`; point `phase2_bar.py` and `ready.py` at the tool.
 
 **A required check is the strongest lever here, and it is weaker than it sounds.** Measured 2026-12-09: every `pull_request_target` run of `ledgers.yml` since 12-05 ends in `startup_failure`, nothing has merged since 12-01, and pull request #734 satisfied the required context with **its own copy of the workflow** — a required context is a string, and a branch that edits the workflow supplies it. So the check catches forgetting, not evasion, and `task reconcile` therefore **also runs on `main` after merge**, where a branch cannot have edited what judges it.
 
 **This task is why the design was rewritten, and the first rework put it in the wrong place.** `.superpowers/` has **zero tracked files**, so welding the path to `ship.sh` and `merge_gate.sh` would have put the critical path where no commit, pull request or review can see it — and an agent can run `gh pr create` itself regardless, as the 2026-12-07 pull requests did. The only unskippable thing here is a **required status check**, because the ruleset refuses a merge without one.
 
-- [ ] **Step 1: Specs** — **the claim gate binds on a task whose own dependency line parses — the 58 clean open lines on day one — and for the 27 flagged ones `claim` prints the line and does not refuse**, so adoption is not a precondition and no plan pull request gates the tool's first use; **the pull-request check tests only that pull request** — names a task, the task exists, the task is claimed, **and the claim is live for that task with its blockers released**, since "has a `Claimed` event" is satisfied by naming any shipped or finished task and would make starting a blocked task free — and **does not run the repository-wide reconciliation**, which as a required check would make every merge depend on every unrelated finding; **the check fails a pull request whose named task has no `Claimed` event**, which is what actually enforces claiming — withholding the brief did not, since the brief is plan text anyone can read; `ParseTrailer(body string) ([]string, error)` reads every `Task: <id>` line, accepts **several** (4 merged pull requests carried two tasks, and 24 tasks took two or more), and accepts `none` **with a category** — plan, registry, process, dependency, or `other` with a one-line reason, since four categories fit only about two thirds of the honest cases and a forced-fit category is worse than a stated reason — since a bare `none` is the one-call fix for any red check and therefore the predicted bypass; **reconcile lists the `none` pull requests that touched non-test product code**, about three a week, which is a list a human can read; the check **fails a pull request whose body names no task at all**, so `Task: none` is a recorded answer rather than an omission — 248 of 460 pull requests since phase 2 began are plan, registry, process or dependency work, and a scheme with no answer for them is bypassed on day one; **`MergedWithoutTask` applies only to pull requests merged after a pinned adoption event**, the log's first, or it reports all 717 merged pull requests on day one and gets switched off; **CI never writes the log** — it reads a copy fetched from the desktop's pushed ref, because two writers with no sync was this round's lead finding: the claim would live on the desktop where the check cannot see it, and `Shipped` would live in CI where no gate reads it. Instead **`task sync` derives `Shipped` on the desktop from GitHub's merged pull requests**, idempotently, which also recovers the 18 tasks that merged between 11-28 and 12-01 and every pull request CI missed; so `Shipped` means merged and not "a draft was opened", which in the first rework released dependents a median of 31 minutes and at worst 146 hours early and had no reverse edge for a pull request closed unmerged; `make task` builds `bin/task`; the workflow also runs `task reconcile` and fails on error-severity findings.
+- [ ] **Step 1: Specs** — **the claim gate binds on a task whose own dependency line parses — the 58 clean open lines on day one — and for the 27 flagged ones `claim` prints the line and does not refuse**, so adoption is not a precondition and no plan pull request gates the tool's first use; **the pull-request check tests only that pull request** — names a task, the task exists, the task is claimed, **and the claim is live for that task with its blockers released**, since "has a `Claimed` event" is satisfied by naming any shipped or finished task and would make starting a blocked task free — and **does not run the repository-wide reconciliation**, which as a required check would make every merge depend on every unrelated finding; **the check fails a pull request whose named task has no `Claimed` event**, which is what actually enforces claiming — withholding the brief did not, since the brief is plan text anyone can read; `ParseTrailer(body string) ([]string, error)` reads every `Task: <id>` line, accepts **several** (4 merged pull requests carried two tasks, and 24 tasks took two or more), and accepts `none` **with a category** — plan, registry, process, dependency, or `other` with a one-line reason, since four categories fit only about two thirds of the honest cases and a forced-fit category is worse than a stated reason — since a bare `none` is the one-call fix for any red check and therefore the predicted bypass; **reconcile lists the `none` pull requests that touched non-test product code**, about three a week, which is a list a human can read; the check **fails a pull request whose body names no task at all**, so `Task: none` is a recorded answer rather than an omission — 248 of 460 pull requests since phase 2 began are plan, registry, process or dependency work, and a scheme with no answer for them is bypassed on day one; **`MergedWithoutTask` applies only to pull requests merged after a pinned adoption event**, the log's first, or it reports all 717 merged pull requests on day one and gets switched off; **CI never writes the log** — it reads a copy fetched from the desktop's pushed ref, because two writers with no sync was this round's lead finding: the claim would live on the desktop where the check cannot see it, and `Shipped` would live in CI where no gate reads it. Instead **`task sync` derives `Shipped` on the desktop from GitHub's merged pull requests**, idempotently, which also recovers the 18 tasks that merged between 11-28 and 12-01 and every pull request CI missed; so `Shipped` means merged and not "a draft was opened", which in the first rework released dependents a median of 31 minutes and at worst 146 hours early and had no reverse edge for a pull request closed unmerged; `make build` builds `bin/pitmaster`; the workflow also runs `task reconcile` and fails on error-severity findings.
 - [ ] **Step 2: Watch them fail.**
 - [ ] **Step 3: Implement.** Resolve the handoff the brief rules create: `impl-brief-common.md` forbids implementers to push, so the implementer claims and the controller ships and closes. Both are recorded actors, the check requires the `Claimed` event rather than caring which actor shipped, and **`close` accepts the controller as well as the claimant** — Task 7 refusing any closer but the claimant makes the only sanctioned handoff illegal. The closer is recorded, and a close by neither is refused. The workflow follows `ledgers.yml`, including its `pull_request_target` trigger and `edited` type so a trailer added after opening re-runs it. Point the flood bar and `ready.py` at `task status --json`. `.superpowers/` is untracked, so retiring the hand file is a filesystem step rather than part of a commit, and `ship.sh` keeps a convenience `--task` flag but **no enforcement role** — nothing may depend on an agent choosing to use it.
 - [ ] **Step 4:** The pull-request check **reads only**. `task sync` and `task reconcile` run **on the desktop** — on a timer and after a merge notification — never in the workflow: putting them in CI is the two-writer split again, and this plan said both things in one task. Dependabot's 32 pull requests cannot write a trailer, so the check treats a Dependabot author as `none: dependency` automatically. **the check lints the dependency lines of any pull request touching a plan file** — 37 of the 78 lines added since 2026-11-16 are prose, so a one-time cleanup with no lint decays at roughly the rate it was cleaned; a new or edited line that does not parse, names an unknown id, or closes a cycle fails the check, which is the only thing that keeps the migration from being re-paid every month. **A follow-up pull request naming a backfilled task must pass**: `Shipped`/`Done` satisfies the claim test as well as `Claimed` does, or honesty fails the check where `Task: none` passes it.
