@@ -38149,3 +38149,43 @@ Every new entry adds its row to this table, in document order.
   `radosgw-admin` tool used by the integration gate's helpers, so its effect
   is a flaky gate, not a behaviour difference. No `docs/differences.md` entry
   follows from it.
+
+## radosgw applies a subuser's access level only where an ACL is evaluated
+
+- **Kind:** defect, security-relevant: privilege escalation from a subuser
+  below `full` to its user. Reported to the Ceph security team on 2026-12-10;
+  reproduced on v20.2.4 and on a build of `main`.
+- **Scope recorded here.** Only the surfaces that are **already public** are
+  described below. The report names further affected operations that are not
+  public yet; an upstream public pull request is expected from 2026-12-18,
+  and this entry is completed then. rgw-go is a public repository, so writing
+  an unpublished escalation path into this file would publish it ahead of the
+  fix, which no registry rule asks for.
+- **Mechanism.** A subuser's access level (`read`, `write`, `readwrite`,
+  `full`, or none) is a permission mask radosgw consults **only where an ACL
+  is evaluated**. Where ownership decides instead, the subuser is indis-
+  tinguishable from its user, because the identity a subuser authenticates as
+  *is* its user: `is_owner_of` compares the owner id and no mask is consulted.
+  Verified in this session against the pinned release:
+  - Topic permission falls through to an owner grant with no mask:
+    [rgw_rest_pubsub.cc:210-212](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_pubsub.cc#L210-L212).
+  - Bucket metadata search configuration checks ownership and nothing else:
+    [rgw_op.cc:8852-8859](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L8852-L8859).
+  - `GetUsage` refuses only anonymous requests:
+    [rgw_op.cc:2734-2741](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L2734-L2741).
+- **Reach.** It needs a key, or a session token, of such a subuser of a
+  non-account user. Anonymous requests and other users are refused. Subusers
+  of users carrying the admin or system flag are a separate case.
+- **Upstream:** [tracker 63791](https://tracker.ceph.com/issues/63791) covers
+  the public part, bucket creation and listing. Its fix,
+  [ceph/ceph#55661](https://github.com/ceph/ceph/pull/55661), merged in April
+  2024 and was **reverted** because it refused the topic actions to every
+  user. [ceph/ceph#70372](https://github.com/ceph/ceph/pull/70372) applies the
+  mask for capped Keystone identities only. The remaining pull request is not
+  open yet.
+- **rgw-go impact.** rgw-go must decide whether to apply a subuser's mask
+  where ownership decides, which is what the proposed upstream fix does. Doing
+  so before upstream lands is a deliberate behaviour difference and gets a
+  `docs/differences.md` entry in the change that makes it; matching radosgw's
+  current behaviour instead carries the same escalation. **Not yet decided**,
+  and no rgw-go code implements either choice today.
