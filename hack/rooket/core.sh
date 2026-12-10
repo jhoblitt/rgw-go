@@ -9,7 +9,9 @@
 # process memory rather than in fields a filter can cut. So this script emits
 # text only -- backtraces, build ids, the core's size -- and holds to the same
 # contract as diag.sh: nothing collected holds the admin keyring or an S3
-# secret key.
+# secret key. That contract is ENFORCED, not asserted: gdb is told to print
+# no frame arguments, and the finished report is then grepped for key material
+# and withheld if any survived.
 #
 # Cores land in /tmp of the crashing process's mount namespace, which for a
 # Ceph client is the toolbox container. /tmp is chosen because it already
@@ -93,12 +95,40 @@ for c in ${cores}; do
 		echo "== backtrace for ${c}"
 		# No core is copied out and no keyring is printed: only gdb's own
 		# frame list leaves the pod.
+		# Frame names and offsets only. gdb prints frame arguments by
+		# default, and an argument of a Ceph client's auth path can be key
+		# material -- a std::string holding a key, or a buffer gdb renders.
+		# That is what makes this text safe to publish, rather than merely
+		# smaller than a core.
 		tb sh -c "gdb --batch --nx -q \
 			-ex 'set pagination off' \
+			-ex 'set print frame-arguments none' \
+			-ex 'set print address off' \
+			-ex 'set print entry-values no' \
 			-ex 'thread apply all bt' \
 			/usr/bin/radosgw-admin ${c} 2>&1" ||
 			echo "(gdb failed on ${c}; the crash handler's offsets above are what there is)"
 	} >>"${out}"
 done
+
+# The upload takes this whole directory, so the file guards itself rather than
+# trusting the flags above. diag.sh's contract -- nothing collected holds the
+# admin keyring or an S3 secret key -- is enforced here, on the same
+# scrub-then-gate pattern integration-cluster.yml uses for the admin reports:
+# if anything that looks like key material survived, the report is replaced by
+# the reason it was withheld, which is still a useful signal.
+if grep -qiE 'AQ[A-Za-z0-9+/=]{20,}|key *= *AQ|secret[_-]?key|cephx|keyring' "${out}"; then
+	{
+		echo "${script}: WITHHELD"
+		echo
+		echo "A keyring, cephx or secret-key pattern survived gdb's frame-only"
+		echo "settings, so this report was not published. A core is in"
+		echo "${core_dir} of the ${release} toolbox until the cluster is torn"
+		echo "down; read it there, in place."
+	} >"${out}.withheld"
+	mv -f "${out}.withheld" "${out}"
+	echo "${script}: withheld ${out}: it matched a key-material pattern"
+	exit 0
+fi
 
 echo "${script}: wrote ${out}"
