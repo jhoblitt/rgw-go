@@ -186,8 +186,15 @@ use_manifest_site() {
 
 # Without the site options radosgw-admin works in a zone named default, which
 # it creates on first use and the radosgw never serves.
+# admin lifts the core limit before exec'ing the tool. A container's soft
+# core limit is 0, so without this a SIGSEGV in a Ceph client leaves nothing
+# behind; the kernel-wide core pattern and the directory it names are set by
+# the integration workflow and hack/rooket/core.sh. The limit is lifted in a
+# subshell that exec's the tool, so the tool keeps the exit status and signal
+# the caller reads.
 admin() {
-	toolbox radosgw-admin "$@" --rgw-realm="${realm}" --rgw-zonegroup="${zonegroup}" --rgw-zone="${zone}"
+	toolbox sh -c 'ulimit -c unlimited 2>/dev/null; exec radosgw-admin "$@"' radosgw-admin \
+		"$@" --rgw-realm="${realm}" --rgw-zonegroup="${zonegroup}" --rgw-zone="${zone}"
 }
 
 # rgw_entity prints the config entity of the radosgw whose service map entry
