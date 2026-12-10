@@ -65,6 +65,17 @@ jobs:
 
       # rooket's pin lives in the action, which s3tests.yml shares, and kind's,
       # kubectl's and helm's in the jhoblitt/rooket-action it runs.
+      - name: Keep a core if a Ceph client crashes
+        # The core pattern is kernel-wide, so it is the runner's to set and
+        # has to be in place before anything can crash. The kernel resolves
+        # the path in the crashing process's mount namespace, so the core
+        # lands inside the toolbox and never on the runner. /tmp is the path
+  #   because the toolbox does not run as root: /var/crash was denied, and
+  #   a pattern the process cannot write is one the kernel drops.
+        run: |
+          sudo -n sysctl -w kernel.core_pattern='/tmp/core.%e.%p.%t'
+          cat /proc/sys/kernel/core_pattern
+
       - name: Start and populate the cluster
         id: cluster
         uses: ./.github/actions/rooket-cluster
@@ -74,6 +85,7 @@ jobs:
       # Each check runs once the step it needs has succeeded, whatever the
       # checks before it did, so one failure does not hide the others; the
       # job still fails with any of them.
+
       - name: Integration suite
         if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
         run: make integration "RELEASE=${RELEASE}"
@@ -137,6 +149,13 @@ jobs:
       # Collected before teardown, which removes the cluster and out/. A
       # timeout cancels the job rather than failing it. diag.sh leaves out the
       # admin keyring and the populated users' S3 secrets.
+      - name: Report any Ceph client core
+        if: failure() || cancelled()
+        # Text only. A client core holds the admin keyring in memory and
+        # this repository is public, so the core never leaves the cluster;
+        # unlike the admin reports it cannot be scrubbed.
+        run: hack/rooket/core.sh "${{ env.RELEASE }}" "${{ runner.temp }}/diagnostics"
+
       - name: Collect cluster diagnostics
         if: failure() || cancelled()
         timeout-minutes: 10
