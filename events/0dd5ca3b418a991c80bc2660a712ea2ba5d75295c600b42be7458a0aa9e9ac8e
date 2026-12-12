@@ -1,0 +1,1 @@
+{"v":1,"task":"V37","kind":"registered","actor":"pitmaster-migrate","reason":"a key with an instance on a bucket whose versioning is not enabled keeps the bucket from every removal path","parent":"dc7db342c2eb0bf0ffa5f24e7a3539331ad22eb5"}
