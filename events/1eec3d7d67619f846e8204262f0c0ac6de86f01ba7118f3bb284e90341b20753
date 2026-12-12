@@ -1,0 +1,1 @@
+{"v":1,"task":"S23","kind":"registered","actor":"pitmaster-migrate","reason":"a Deny reads aws:SourceIp as an address","parent":"93c2306675c3344794ec27c3f8764e5a9efe72b2"}
