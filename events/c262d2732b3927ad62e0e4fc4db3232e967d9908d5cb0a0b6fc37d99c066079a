@@ -1,0 +1,1 @@
+{"v":1,"task":"S26","kind":"registered","actor":"pitmaster-migrate","reason":"a Deny reads s3:x-amz-copy-source in the form the copy reads its source by","parent":"6ce7d05fde289c87c7edb8225ee7a332d0d922ed"}
