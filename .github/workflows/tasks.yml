@@ -86,7 +86,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: jhoblitt/pitmaster
-          ref: b7c3275b88e317bbbd96a9384848aba321e2108b # main, 2026-12-11
+          ref: f2e82717354e9ce5b959899635e8dc582d07f337 # main, 2026-12-12
           path: .pitmaster
           persist-credentials: false
 
