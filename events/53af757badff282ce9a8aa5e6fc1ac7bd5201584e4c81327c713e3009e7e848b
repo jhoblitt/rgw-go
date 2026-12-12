@@ -1,0 +1,1 @@
+{"v":1,"task":"F46","kind":"registered","actor":"pitmaster-migrate","reason":"memstore applies every request attr over the source's under metadata COPY","parent":"bde15bf3f1d1bd5c5affb9aa06b4fc888e5dfeb5"}
