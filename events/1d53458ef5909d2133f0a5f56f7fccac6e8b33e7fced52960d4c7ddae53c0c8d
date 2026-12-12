@@ -1,0 +1,1 @@
+{"v":1,"task":"V26","kind":"registered","actor":"pitmaster-migrate","reason":"a cancel never lowers an index entry below a landed write","parent":"d0e56e8db06a76aa7f31aeacaa2a9d80216c0ea9"}
