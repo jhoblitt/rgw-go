@@ -1,0 +1,1 @@
+{"v":1,"task":"S28","kind":"registered","actor":"pitmaster-migrate","reason":"an ACL's owner and grantees are parsed once, as radosgw parses them","parent":"46b6237a188efde9a7059e4bebeafc61681a3704"}
