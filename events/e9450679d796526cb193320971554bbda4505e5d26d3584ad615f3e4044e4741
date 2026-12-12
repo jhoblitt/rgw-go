@@ -1,0 +1,1 @@
+{"v":1,"task":"WP-15","kind":"closed_at_adoption","actor":"pitmaster-migrate","reason":"finished before the log existed: /home/jhoblitt/tmp-claude-personal/rgw-go-gate/hand.txt:180 marks it done, and no ledger line records a merged pull request for it","parent":"83c63b456cf862ee8978662cf1486ae834a7c802"}
