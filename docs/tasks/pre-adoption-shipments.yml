@@ -1,0 +1,118 @@
+# Pre-adoption shipments: task to pull request.
+#
+# Read once by pitmaster's migration. This is the whole of the history `sync`
+# cannot derive: no pull request body in this repository has ever carried a
+# `Task:` trailer, so without these rows all 18 of these tasks read as never
+# shipped.
+#
+# Every defect here is an error and no row is skipped, because a row mints a
+# record that merged work exists in a log nobody can edit afterwards. Each row
+# carries its merge commit and branch so a reviewer has something independent
+# to check -- a row asserting only "task X shipped in pull request N" is
+# unreviewable.
+#
+# A pull request is named owner/repo#number, never a bare number: work lands in
+# jhoblitt/ceph and a go-ceph fork as well as here, and bare numbers collide
+# across all three. The merge commit is the full object name, since an
+# abbreviated one is ambiguous.
+#
+# Derived from GitHub's merge data: every pull request merged into main between
+# 2026-11-28 and 2026-12-01, task ids read from the branch name, a token
+# counting as an id only when a real unit prefix consumes it whole. That last
+# rule matters -- an earlier attempt matched `s3tests` partially and invented a
+# task called S3T.
+#
+# 18 tasks across 18 pull requests in 21 rows. The task count agrees with the
+# design's independently measured 18, and the row count differs from it in both
+# directions as the design predicted: three pairs share a pull request, and
+# three tasks took two each.
+#
+# Six pull requests in the window are deliberately absent, pending review:
+# make-test-timeout, spec-coverage-b, three fuzz-* branches and one more. Each
+# is test or build work whose branch names no task, so assigning one would be
+# invention. Adding a missing row later is cheap; removing a wrong one is not.
+
+- task: C13
+  pr: jhoblitt/rgw-go#697
+  merge_commit: 6b866bfc11b2be2330e7c97d6ab1bbbad4e33198
+  branch: c13-cross-gateway-lock
+- task: F27
+  pr: jhoblitt/rgw-go#716
+  merge_commit: 100ac3538ca2700e0d5bdded8afa40a02366d04a
+  branch: f27-f29-admin-rendering
+- task: F28
+  pr: jhoblitt/rgw-go#714
+  merge_commit: 0c8c49070d1b9d3dca1d8df6f3ecce1fa4c8b92f
+  branch: f28-instance-shard-bound
+- task: F29
+  pr: jhoblitt/rgw-go#716
+  merge_commit: 100ac3538ca2700e0d5bdded8afa40a02366d04a
+  branch: f27-f29-admin-rendering
+- task: F30
+  pr: jhoblitt/rgw-go#712
+  merge_commit: b3f688f1964f32e1bf04e926aba9eff0f1436659
+  branch: f30-frontend-deadlines
+- task: F30
+  pr: jhoblitt/rgw-go#718
+  merge_commit: 4a052cc0223a45dfb6e7380fd346680620b23393
+  branch: f30-s3tests-pin
+- task: F34
+  pr: jhoblitt/rgw-go#709
+  merge_commit: 9405f2a1d22a6ef7d8ef4344c316a18d5b79d117
+  branch: f34-f35-meta-decoders
+- task: F35
+  pr: jhoblitt/rgw-go#709
+  merge_commit: 9405f2a1d22a6ef7d8ef4344c316a18d5b79d117
+  branch: f34-f35-meta-decoders
+- task: F41
+  pr: jhoblitt/rgw-go#726
+  merge_commit: 1cc4fc6c2222da34dfca97b452ef0f499bbd07d4
+  branch: f41-metrics-read-bound
+- task: F41
+  pr: jhoblitt/rgw-go#731
+  merge_commit: 3b4563d2f952501826d25583dea9dd18a80b0ea1
+  branch: f41-flake-margin
+- task: F43
+  pr: jhoblitt/rgw-go#723
+  merge_commit: e3837088185e2043561fbbd47e539861c4316665
+  branch: f43-frontend-timeouts
+- task: S15
+  pr: jhoblitt/rgw-go#698
+  merge_commit: 672c674610441ce5aa53b7a10b4f27da91e45d24
+  branch: s15-complete-under-acl-deny
+- task: S16
+  pr: jhoblitt/rgw-go#705
+  merge_commit: 4945ec449f2f28e3952735d5fbacb202a2bda61d
+  branch: s16-repeated-tag-key
+- task: V25
+  pr: jhoblitt/rgw-go#717
+  merge_commit: 90b83f45ed799265fad7eda78dc124771588ed46
+  branch: v25-link-refuses-removal
+- task: V27
+  pr: jhoblitt/rgw-go#704
+  merge_commit: e243ffbc703042d06bb7f0f3f7626d1c7cf2b20a
+  branch: v27-null-delete-lock
+- task: V32
+  pr: jhoblitt/rgw-go#729
+  merge_commit: 7fe714345eafd7e286f896d8c9674e92d99213fc
+  branch: v32
+- task: WP-31
+  pr: jhoblitt/rgw-go#715
+  merge_commit: fa518591cffe86bc8895a747de6c9f25ee2bf105
+  branch: wp31-copy-tagging-directive
+- task: WP-31
+  pr: jhoblitt/rgw-go#722
+  merge_commit: 2cf0b8fd9889277d507ce62f120ee33fd539a972
+  branch: baseline-fold-wp31
+- task: WP-36
+  pr: jhoblitt/rgw-go#724
+  merge_commit: 711edbb22ca062210e451d47da55d2c45bc5e24a
+  branch: wp36
+- task: WP-37
+  pr: jhoblitt/rgw-go#713
+  merge_commit: 7b65ffb1c8e0e5005f1f03757a91129b0a471b3a
+  branch: wp37-wp38-listparts-zlib
+- task: WP-38
+  pr: jhoblitt/rgw-go#713
+  merge_commit: 7b65ffb1c8e0e5005f1f03757a91129b0a471b3a
+  branch: wp37-wp38-listparts-zlib
