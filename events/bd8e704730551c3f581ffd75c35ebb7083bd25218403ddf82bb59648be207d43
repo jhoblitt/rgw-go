@@ -1,0 +1,1 @@
+{"v":1,"task":"F38","kind":"registered","actor":"pitmaster-migrate","reason":"an audit of every field a decoder skips for an older struct version","parent":"e68c1f2e26fed62ca535234018c7821c974ce738"}
