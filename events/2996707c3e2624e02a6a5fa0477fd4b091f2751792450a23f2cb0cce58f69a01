@@ -1,0 +1,1 @@
+{"v":1,"task":"F36","kind":"registered","actor":"pitmaster-migrate","reason":"meta, a legacy `rgw_raw_obj` is refused where radosgw refuses it","parent":"caf10f1e7a81ee1e0be0c7f10663d7c818a07d34"}
