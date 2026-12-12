@@ -1,0 +1,1 @@
+{"v":1,"task":"F16","kind":"registered","actor":"pitmaster-migrate","reason":"s3, CreateBucket reads its object lock header from the renamed map","parent":"69c464ca770c99cec2b5fd4782c9ace11d88d53c"}
