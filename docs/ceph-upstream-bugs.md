@@ -25,6 +25,15 @@ defect or quirk. Update it when an upstream issue is filed, when upstream
 fixes it, or when rgw-go's handling changes. go-ceph's defects live in
 `docs/cgo-limitations.md`, not here.
 
+Two phrases in the entries are records rather than asides. **Sent for
+reproduction and disclosure** says the defect was handed to this project's
+reproduction and disclosure step, which reproduces a possible security defect
+on a disposable cluster, rates it, and decides between a public tracker issue
+and a private report to the Ceph security team. Every possible security defect
+this project finds goes there, and the phrase is the record that this one did.
+**Triage** is that step's own work: its ratings, its prior-art searches and
+its checks against the source at a named tag.
+
 | Entry | Upstream issues | Upstream fix PRs | Found by us |
 | --- | --- | --- | --- |
 | [Squid does not guard listing-time index suggestions against resharding](#squid-does-not-guard-listing-time-index-suggestions-against-resharding) | [#81000](https://tracker.ceph.com/issues/81000), [#81217](https://tracker.ceph.com/issues/81217) | [ceph/ceph#59609](https://github.com/ceph/ceph/pull/59609), [ceph/ceph#72254](https://github.com/ceph/ceph/pull/72254) |  |
@@ -583,7 +592,7 @@ fixes it, or when rgw-go's handling changes. go-ceph's defects live in
 | [JSONFormattable's decode recurses once per nesting level, and faults at about 16,000](#jsonformattables-decode-recurses-once-per-nesting-level-and-faults-at-about-16000) | pending | pending | ✓ |
 | [radosgw's user id string form and its parse are not inverses when an id holds the tenant delimiter](#radosgws-user-id-string-form-and-its-parse-are-not-inverses-when-an-id-holds-the-tenant-delimiter) | pending | pending | ✓ |
 
-A ✓ under Found by us marks a defect first found by the project's own sessions, the repository owner's Claude Code sessions such as rgw-go, rgw-rs and rgw-bug-reproduction, with no earlier upstream report or fix PR.
+A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
 In the Upstream issues and Upstream fix PRs columns, "pending" means no prior-art search has run yet, and "none" means a search ran and found nothing.
 
@@ -1243,7 +1252,7 @@ Every new entry adds its row to this table, in document order.
   - We filed [#83788](https://tracker.ceph.com/issues/83788), whose fix,
     [ceph/ceph#74595](https://github.com/ceph/ceph/pull/74595), is open: the writer
     escapes every string it emits with `xml_stream_escaper`, as the Formatter
-    does. rgw-bug-reproduction will classify it.
+    does. Triage will classify it.
 - **Found:** phase 1 planning of unit Z, 2026-09-29; derived from the
   source, not reproduced.
 
@@ -1549,7 +1558,7 @@ Every new entry adds its row to this table, in document order.
   another reporter's, not one we filed. The same pull request covers "[radosgw's
   SigV2 signature survives moving a signed x-amz directive under another meta
   prefix](#radosgws-sigv2-signature-survives-moving-a-signed-x-amz-directive-under-another-meta-prefix)",
-  below. Sent to rgw-bug-reproduction.
+  below. Sent for reproduction and disclosure.
 - **Found:** phase 2 unit F, task F4, 2026-10-14, in the threat analysis of
   the SigV4 relaxation; derived from the source, and the meta case
   reproduced on running radosgw v19.2.7 and v20.2.4 on 2026-10-14 (task
@@ -1734,8 +1743,7 @@ Every new entry adds its row to this table, in document order.
   filing the other meta prefixes for Swift alone leaves a renamed header out of
   SigV2's `x_meta_map`. It attaches with a `Fixes:` trailer to
   [#42803](https://tracker.ceph.com/issues/42803), an older issue of another
-  reporter's, not one we filed. rgw-bug-reproduction confirmed it in triage on
-  2026-10-14.
+  reporter's, not one we filed. Triage confirmed it on 2026-10-14.
 - **Found:** phase 2 unit F, the review of task F13, 2026-10-14; derived
   from the source, and the copy-source case reproduced on running radosgw
   v19.2.7 and v20.2.4 on 2026-10-14 (task F15).
@@ -1839,8 +1847,7 @@ Every new entry adds its row to this table, in document order.
   clusters of both releases on 2026-10-14, rgw-go stored the meta in both
   forms, and radosgw answered each 200 and stored none from the query
   form.
-- **Upstream:** pending: rgw-bug-reproduction confirmed it in triage on
-  2026-10-14.
+- **Upstream:** pending: triage confirmed it on 2026-10-14.
 - **Found:** phase 2 unit F, task F15, 2026-10-14, while checking the SigV2
   string to sign; derived from the source, and the meta reproduced on
   running radosgw v19.2.7 and v20.2.4 on 2026-10-14 (task F17).
@@ -1940,8 +1947,7 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#74619](https://github.com/ceph/ceph/pull/74619), is open: it refuses the
   ambiguous values of all four string-to-sign entries here, a line break in a
   query name or value among them, where a received request is authenticated;
-  radosgw's own SigV2 signer is unchanged. rgw-bug-reproduction confirmed it in
-  triage on 2026-10-14.
+  radosgw's own SigV2 signer is unchanged. Triage confirmed it on 2026-10-14.
 - **Found:** phase 2 unit F, task F17, 2026-10-14, while checking which
   bytes a query meta line can carry; derived from the source, and the
   packed meta reproduced on running radosgw v19.2.7 and v20.2.4 the same
@@ -2000,7 +2006,7 @@ Every new entry adds its row to this table, in document order.
   ambiguous values of the SigV2 string to sign, covers this: its fix,
   [ceph/ceph#74619](https://github.com/ceph/ceph/pull/74619), open, refuses an `Expires`
   the expiry check would read only the leading digits of.
-  rgw-bug-reproduction confirmed it in triage on 2026-10-14.
+  Triage confirmed it on 2026-10-14.
 - **Found:** phase 2 unit F, task F17, 2026-10-14, while checking which
   bytes the presigned date line can carry; derived from the source, and
   reproduced on running radosgw v19.2.7 and v20.2.4 the same day.
@@ -2051,8 +2057,7 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** [#83813](https://tracker.ceph.com/issues/83813), which we filed for the
   ambiguous values of the SigV2 string to sign, covers this: its fix,
   [ceph/ceph#74619](https://github.com/ceph/ceph/pull/74619), open, refuses a colon in a
-  query meta name. rgw-bug-reproduction confirmed it in triage on
-  2026-10-14.
+  query meta name. Triage confirmed it on 2026-10-14.
 - **Found:** phase 2 unit F, task F17, 2026-10-14, in the audit of the
   separators the SigV2 string to sign carries; derived from the source,
   and reproduced on running radosgw v19.2.7 and v20.2.4 the same day.
@@ -2119,7 +2124,7 @@ Every new entry adds its row to this table, in document order.
   ambiguous values of the SigV2 string to sign, covers this: its fix,
   [ceph/ceph#74619](https://github.com/ceph/ceph/pull/74619), open, refuses a
   sub-resource value that the `&` join would read as another sub-resource.
-  rgw-bug-reproduction confirmed it in triage on 2026-10-14.
+  Triage confirmed it on 2026-10-14.
 - **Found:** phase 2 unit F, task F17, 2026-10-14, in the audit of the
   separators the SigV2 string to sign carries; derived from the source,
   not reproduced.
@@ -2192,8 +2197,8 @@ Every new entry adds its row to this table, in document order.
     replaces the signed header's value, or adds a setting the signer never
     asked for, so the write is encrypted as the holder chooses rather than
     as signed, and the policy's `s3:x-amz-server-side-encryption*`
-    condition keys see the holder's value (rgw-bug-reproduction's triage
-    note on the header route, 2026-10-14).
+    condition keys see the holder's value (triage note on the header
+    route, 2026-10-14).
 - **Releases:** v19.2.7 and v20.2.4, by source reading and, for the
   header route's metadata, on running clusters; earlier releases were not
   checked.
@@ -2224,8 +2229,7 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#74620](https://github.com/ceph/ceph/pull/74620), is open: on a SigV2
   request it refuses the query parameters those operations would apply
   unsigned, and presigned query metadata other operations would drop;
-  radosgw's own SigV2 signer is unchanged. rgw-bug-reproduction confirmed it in
-  triage on 2026-10-14.
+  radosgw's own SigV2 signer is unchanged. Triage confirmed it on 2026-10-14.
 - **Found:** phase 2 unit F, task F17, 2026-10-14, while checking which
   reads take the query's meta, and its presigned half in task F19's
   review; derived from the source, and the header route's metadata
@@ -2655,9 +2659,9 @@ Every new entry adds its row to this table, in document order.
   later, off by default) answers 409 to every `-ERR_BUCKET_EXISTS`, the race
   included.
 - **Found:** phase 1 planning of unit M, 2026-09-29; derived from the source
-  and verified 2026-09-30. The rgw-bug-reproduction session confirmed the
-  mechanism at v19.2.6, v20.2.4 and main, and checked that #68722 changes
-  the race's path; it was not reproduced on a running cluster.
+  and verified 2026-09-30. Triage confirmed the mechanism at v19.2.6,
+  v20.2.4 and main, and checked that #68722 changes the race's path; it was
+  not reproduced on a running cluster.
 
 ## radosgw's admin API bypass-gc removal leaks a tail and runs unbounded
 
@@ -2723,12 +2727,11 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#71016](https://github.com/ceph/ceph/pull/71016), the fix for
   [#80213](https://tracker.ceph.com/issues/80213).
 - **Found:** phase 1 planning of unit N, 2026-09-29; derived from the source.
-  The rgw-bug-reproduction session reproduced it on running v19.2.6 and
-  v20.2.4 clusters on 2026-10-01. It removed a bucket of five 16 MiB
-  multipart objects through the admin API with `bypass-gc` and
-  `purge-objects`. The bucket was gone, but four tail stripes of one object
-  remained (two `__multipart_`, two `__shadow_`). The same removal through
-  `radosgw-admin` left none.
+  Triage reproduced it on running v19.2.6 and v20.2.4 clusters on 2026-10-01.
+  It removed a bucket of five 16 MiB multipart objects through the admin API
+  with `bypass-gc` and `purge-objects`. The bucket was gone, but four tail
+  stripes of one object remained (two `__multipart_`, two `__shadow_`). The
+  same removal through `radosgw-admin` left none.
 
 ## radosgw's bypass-gc bucket removal fails once a tail stripe is gone
 
@@ -2839,7 +2842,7 @@ Every new entry adds its row to this table, in document order.
   removes the head as `delete_obj_aio` does, unguarded, and a write racing
   the purge leaks its tails the same way (`docs/differences.md`, "The admin
   bucket removal with bypass-gc deletes every tail, and with a bound").
-- **Upstream:** pending: rgw-bug-reproduction classified it on 2026-10-12
+- **Upstream:** pending: triage classified it on 2026-10-12
   (non-security).
 - **Found:** phase 1 unit N, Task 14 review, 2026-10-12, reviewing the
   bypass-gc head removal; derived from the source, not reproduced.
@@ -3198,8 +3201,8 @@ Every new entry adds its row to this table, in document order.
   re-registering with its backoff (`internal/driver/notify.go`'s
   `watchLoop`), so its watch comes back. `docs/differences.md` records the
   difference.
-- **Upstream:** pending: sent to rgw-bug-reproduction, which decides
-  whether to reopen #59217 or file the regression new.
+- **Upstream:** pending: sent for reproduction and disclosure; triage
+  decides whether to reopen #59217 or file the regression new.
   [#59217](https://tracker.ceph.com/issues/59217), "metadata cache: if a
   watcher is disconnected and reinit() fails, it won't be retried again",
   reported the abandonment, and
@@ -3657,17 +3660,17 @@ Every new entry adds its row to this table, in document order.
     [radosgw-admin.cc:11415-11421](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/radosgw-admin/radosgw-admin.cc#L11415-L11421)).
   - So a code seen in one MFA request verifies another for up to `window`
     steps after its own, against RFC 6238's one-time use (section 5.2).
-  - Possibly security-relevant; sent to rgw-bug-reproduction. Found by phase
-    2 task V13b, 2026-10-20, when fakerados's emulation of the class
-    accepted a reused code. Reproduced on running radosgw at v19.2.7 and
-    v20.2.4, on rooket clusters of each release's own image, on 2026-10-22
-    by phase 2 Task V13d's s3-test `test_versioning_mfa_delete_code_used_once`
-    (jhoblitt/ceph 20ae11c8503a; the v20.2.4 run used its first form,
-    4b8dea3dfb6d, which lacked only the `fails_on_rgw` marker), at
-    radosgw-admin's default step and window: the code that enabled MFA
-    delete was refused again in its own step and accepted again just after
-    the next step began. The second replay, at distance 2, was not
-    exercised there.
+  - Possibly security-relevant; sent for reproduction and disclosure. Found
+    by phase 2 task V13b, 2026-10-20, when fakerados's emulation of the
+    class accepted a reused code. Reproduced on running radosgw at v19.2.7
+    and v20.2.4, on rooket clusters of each release's own image, on
+    2026-10-22 by phase 2 Task V13d's s3-test
+    `test_versioning_mfa_delete_code_used_once` (jhoblitt/ceph 20ae11c8503a;
+    the v20.2.4 run used its first form, 4b8dea3dfb6d, which lacked only the
+    `fails_on_rgw` marker), at radosgw-admin's default step and window: the
+    code that enabled MFA delete was refused again in its own step and
+    accepted again just after the next step began. The second replay, at
+    distance 2, was not exercised there.
   - The refusal of a fresh code reproduced on rooket clusters of v19.2.7
     and v20.2.4 on 2026-11-10, by phase 2 Task T-6, at the same defaults.
     Run right after that test's replay, which the class records a step
@@ -3735,7 +3738,7 @@ Every new entry adds its row to this table, in document order.
   describes only the refusal of intervening codes: its description says "It
   does not bypass MFA", as does its note 373349, and neither mentions the
   replay (read 2026-10-21). Its update is pending through
-  rgw-bug-reproduction.
+  triage.
 - **Found:** reported by rgw-rs (rados-rs CEPH-BUG-013); liboath premise
   verified 2026-09-27 and confirmed at oath-toolkit-2.6.11, whose
   `liboath/totp.c` returns the absolute position and carries its sign only in
@@ -3916,11 +3919,11 @@ Every new entry adds its row to this table, in document order.
   ed70d843df4 (spelling) have changed the function since the IPv6 branch
   arrived.
 - **Found:** phase 1 frontend work (unit G), 2026-09-29; the reproducer
-  was run in review. The rgw-bug-reproduction session confirmed it on
-  2026-10-01 with its own reproducer, the two functions copied verbatim
-  against a real boost::asio: `[::1]:notaport` gives port 0 and
-  `[::1]:99999` port 34463, both with no error, while
-  `127.0.0.1:notaport` is refused. Not reproduced on a running radosgw.
+  was run in review. Triage confirmed it on 2026-10-01 with its own
+  reproducer, the two functions copied verbatim against a real
+  boost::asio: `[::1]:notaport` gives port 0 and `[::1]:99999` port
+  34463, both with no error, while `127.0.0.1:notaport` is refused. Not
+  reproduced on a running radosgw.
 
 ## Squid's radosgw fails to start when its realm search meets a realm whose period cannot be read
 
@@ -4161,9 +4164,9 @@ Every new entry adds its row to this table, in document order.
     signed char` (none), and `url_decode` (23 pull requests; none changes
     `hex_to_num`).
 - **Found:** phase 1 auth work (unit A), transcribing `url_decode`,
-  2026-09-29; the shipped libraries were called the same day. The
-  rgw-bug-reproduction session reproduced it under AddressSanitizer on
-  2026-09-30, and attached the reproducer to the tracker issue.
+  2026-09-29; the shipped libraries were called the same day. Triage
+  reproduced it under AddressSanitizer on 2026-09-30, and attached the
+  reproducer to the tracker issue.
 
 ## A malformed percent-escape in the path makes radosgw serve another path
 
@@ -4237,18 +4240,17 @@ Every new entry adds its row to this table, in document order.
   described in #81301, but the fix in review covers it: ceph/ceph#72301
   refuses the malformed decode in `rgw_rest_transform_s3_vhost_style` as
   well as in `preprocess`, and both run before authentication.
-  rgw-bug-reproduction's triage, 2026-10-12, found no other prior art.
+  Triage, 2026-10-12, found no other prior art.
 - **Found:** phase 1 auth work (unit A), checking the frontend's
-  percent-escape entry against `url_decode`, 2026-09-30. The
-  rgw-bug-reproduction session reproduced it on running v19.2.6 and v20.2.4
-  clusters the same day. `GET /repro/k%` returns the body of key `k`, while
-  `GET /repro/k%25` answers 404. `GET /repro/%zz` returns a ListAllMyBuckets
-  result for a URL that names an object in bucket `repro`. The radosgw log
-  shows the routing on the decoded path. The reproducer, written in Go, its
-  output and the log are attached to the tracker issue. The virtual-hosted
-  signature reuse was found on 2026-10-12, while routing rgw-go's requests
-  on the request target, by reading `preprocess` and
-  `get_v4_canonical_uri` at both tags.
+  percent-escape entry against `url_decode`, 2026-09-30. Triage reproduced
+  it on running v19.2.6 and v20.2.4 clusters the same day. `GET /repro/k%`
+  returns the body of key `k`, while `GET /repro/k%25` answers 404. `GET
+  /repro/%zz` returns a ListAllMyBuckets result for a URL that names an
+  object in bucket `repro`. The radosgw log shows the routing on the decoded
+  path. The reproducer, written in Go, its output and the log are attached
+  to the tracker issue. The virtual-hosted signature reuse was found on
+  2026-10-12, while routing rgw-go's requests on the request target, by
+  reading `preprocess` and `get_v4_canonical_uri` at both tags.
 
 ## radosgw skips or never finishes every bucket-index batch on a zero rgw_bucket_index_max_aio
 
@@ -4303,10 +4305,10 @@ Every new entry adds its row to this table, in document order.
     requests (#28558, #49795, #59199, #59222, #60628 and #61760), none
     about a zero window.
 - **Found:** phase 1 unit M, validating the driver's options, 2026-09-30.
-  The rgw-bug-reproduction session reproduced it on running clusters the
-  same day with `radosgw-admin bucket list --rgw-bucket-index-max-aio=0` on
-  a bucket holding eight objects. On v19.2.6 it printed `[]` and exited 0;
-  on v20.2.4 it hung until a 30-second timeout ended it (exit 124). The
+  Triage reproduced it on running clusters the same day with
+  `radosgw-admin bucket list --rgw-bucket-index-max-aio=0` on a bucket
+  holding eight objects. On v19.2.6 it printed `[]` and exited 0; on
+  v20.2.4 it hung until a 30-second timeout ended it (exit 124). The
   output and the patch are attached to the tracker issue.
 
 ## radosgw clamps a copy of rgw_override_bucket_index_max_shards that bucket creation never reads
@@ -5184,8 +5186,8 @@ Every new entry adds its row to this table, in document order.
   which [ceph/ceph#58288](https://github.com/ceph/ceph/pull/58288) fixed;
   that fix does not reach a stripe-0 rule, whose iterator never gets to the
   end. Though a crash and a cross-zone hang, it is disclosed publicly, as
-  every defect here is. The `dump_obj_layout` path: pending: sent to
-  rgw-bug-reproduction. Prior art not searched.
+  every defect here is. The `dump_obj_layout` path: pending: sent for
+  reproduction and disclosure. Prior art not searched.
 - **Found:** phase 1 object read work (unit R, Task 1), 2026-10-01, in
   review of rgw-go's part lookup; derived from the source, not reproduced.
   The `dump_obj_layout` path: phase 2 task WP-20's review, 2026-10-20.
@@ -6055,7 +6057,7 @@ Every new entry adds its row to this table, in document order.
   "[radosgw's LZ4 decompress trusts its block's pair table](#radosgws-lz4-decompress-trusts-its-blocks-pair-table)",
   above, covers this too: its fix, [ceph/ceph#74517](https://github.com/ceph/ceph/pull/74517),
   open, returns an error when the chunk table does not fit in the block instead
-  of decoding past its end. Sent to rgw-bug-reproduction.
+  of decoding past its end. Sent for reproduction and disclosure.
 - **Found:** phase 1 unit R, Task 4, 2026-10-02, checking whether radosgw
   refuses the short lz4 blocks rgw-go's decoder specs refuse; derived from
   the source, not reproduced.
@@ -6705,13 +6707,12 @@ Every new entry adds its row to this table, in document order.
 
 - **Kind:** defect on the squid and tentacle branches; main lost it to a
   refactor (checked at 8aa24c51928, 2026-10-30). Not security-relevant
-  (rgw-bug-reproduction's triage, 2026-10-12): the skip matters only for a
-  role identity (TYPE_ROLE),
-  under a statement that names it in both Principal and NotPrincipal,
-  which AWS does not allow and which only the policy's author writes.
-  `eval_principal` is the same at v19.2.6 and v20.2.4; for this rule the
-  releases differ only in whether the parser accepts an Allow with
-  NotPrincipal. Unreproduced: derived from the source.
+  (triage, 2026-10-12): the skip matters only for a role identity
+  (TYPE_ROLE), under a statement that names it in both Principal and
+  NotPrincipal, which AWS does not allow and which only the policy's
+  author writes. `eval_principal` is the same at v19.2.6 and v20.2.4; for
+  this rule the releases differ only in whether the parser accepts an
+  Allow with NotPrincipal. Unreproduced: derived from the source.
 - **Evidence:** paths are under `src/rgw/`; each pair of lines is v19.2.6's,
   then v20.2.4's.
   - `Statement::eval_principal` checks a non-role identity against a
@@ -6874,10 +6875,9 @@ Every new entry adds its row to this table, in document order.
   ([utime.h:50](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/include/utime.h#L50)).
 - **rgw-go:** differs: it compares the full time and answers such a request
   with 403 RequestTimeTooSkewed (`docs/differences.md`).
-- **Upstream:** none. rgw-bug-reproduction's prior-art search found no
-  report or fix. The wrap is `utime_t`'s 32-bit seconds, as in "radosgw's
-  parse_time wraps a date outside 1970 to 2106". It is unfiled while filing
-  is paused.
+- **Upstream:** none. A prior-art search found no report or fix. The wrap
+  is `utime_t`'s 32-bit seconds, as in "radosgw's parse_time wraps a date
+  outside 1970 to 2106". It is unfiled while filing is paused.
 - **Found:** phase 1 unit A, Task 8, 2026-10-04, transcribing SigV2's
   header time; derived from the source, not reproduced.
 
@@ -6950,8 +6950,8 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** reproduces it: `signedSubresourcesV2`
   (`internal/auth/sigv2.go`) lists both names, and the request parser files
   neither as a sub-resource, so neither is signed.
-- **Upstream:** none. rgw-bug-reproduction's prior-art search found no
-  report or fix. It is unfiled while filing is paused.
+- **Upstream:** none. A prior-art search found no report or fix. It is
+  unfiled while filing is paused.
 - **Found:** phase 1 unit A, Task 8's review, 2026-10-04, checking
   `signed_subresources` against `RGWHTTPArgs::append`; derived from the
   source, not reproduced.
@@ -7025,7 +7025,7 @@ Every new entry adds its row to this table, in document order.
   past the section, and only for a payload whose `x-amz-content-sha256`
   ends in `TRAILER`; `docs/differences.md` records the difference
   ("aws-chunked trailer sections are read line by line").
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 1 unit A, Task 7, 2026-10-04, reading `complete()`'s
   trailer parse to implement rgw-go's; derived from the source, not
   reproduced.
@@ -7060,7 +7060,7 @@ Every new entry adds its row to this table, in document order.
   line at its first colon and takes the rest of it, untrimmed and possibly
   empty, as the value; `docs/differences.md` records the difference
   ("aws-chunked trailer sections are read line by line").
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 1 unit A, Task 7, 2026-10-04, reading `split_header` to
   implement rgw-go's trailer parse; derived from the source, not
   reproduced.
@@ -7392,8 +7392,8 @@ Every new entry adds its row to this table, in document order.
   of that part, which it stats, carries, and a part whose head has none, or
   one rgw-go cannot read, shows none (`listParts`,
   `internal/op/objectread.go`; `partChecksum`, `internal/s3/checksum.go`).
-- **Upstream:** pending: rgw-bug-reproduction classified it on 2026-10-05
-  and has not reported a prior-art result.
+- **Upstream:** pending: triage classified it on 2026-10-05 and has not
+  reported a prior-art result.
 - **Found:** review of phase 1 unit R, Task 6, 2026-10-04; derived from the
   source, not reproduced. Phase 2 task WP-5 gave rgw-go's parts their own
   heads' checksums, and phase 2 task WP-12 stopped showing one of type none,
@@ -7431,8 +7431,8 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** unaffected: its reader counts the trailer section from the
   bytes it reads after the last data chunk, and keeps no leftover count
   (`internal/auth/chunked.go`, `finish`).
-- **Upstream:** pending: rgw-bug-reproduction classified it on 2026-10-05
-  and has not reported a prior-art result.
+- **Upstream:** pending: triage classified it on 2026-10-05 and has not
+  reported a prior-art result.
 - **Found:** phase 1 unit A, Task 6 review, 2026-10-02; derived from the
   source, not reproduced.
 
@@ -7627,7 +7627,7 @@ Every new entry adds its row to this table, in document order.
   (`internal/driver/indexop.go`); a shard that keeps refusing while its
   status reads as finished uses up the ten calls and answers 500
   UnknownError. `docs/exclusions.md` records the difference.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 1 unit W, Task 4, 2026-10-04, implementing the index
   reshard guard; derived from the source, not reproduced.
 
@@ -7652,7 +7652,7 @@ Every new entry adds its row to this table, in document order.
   (`internal/driver`, `writer.go`), and its gc worker keeps up to one more
   put than the option in flight, as `schedule_io` does
   (`internal/driver/gc.go`), which a spec pins.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 1 unit W, Task 4, 2026-10-04; derived from the source,
   not reproduced.
 
@@ -7661,8 +7661,7 @@ Every new entry adds its row to this table, in document order.
 - **Kind:** defect, unfixed through main at 8aa24c51928 (2026-10-30).
   Unreproduced: derived from the source. Whether a bucket can be removed and its name created again
   while a write waits out a reshard is not established from the source;
-  rgw-bug-reproduction parked it on 2026-10-12 for a reproduction on a
-  disposable cluster.
+  triage parked it on 2026-10-12 for a reproduction on a disposable cluster.
 - **Evidence:** paths are under `src/rgw/`; each pair of lines is
   v19.2.6's, then v20.2.4's.
   - `block_while_resharding`'s `fetch_new_bucket_info` re-reads the bucket
@@ -7692,7 +7691,7 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** we filed [#83809](https://tracker.ceph.com/issues/83809), whose fix,
   [ceph/ceph#74616](https://github.com/ceph/ceph/pull/74616), is open: the write keeps
   the bucket id and fails with NoSuchBucket when the name resolves to another
-  instance. Sent to rgw-bug-reproduction.
+  instance. Sent for reproduction and disclosure.
 - **Found:** phase 1 unit W, Task 4, 2026-10-04; derived from the source,
   not reproduced.
 
@@ -7718,8 +7717,8 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** keeps both options as radosgw reads them (`internal/driver`,
   `writer.go`), and its gc worker converts them as `RGWGCIOManager` does
   (`internal/driver/gc.go`), so a negative one bounds nothing there either.
-- **Upstream:** pending: rgw-bug-reproduction classified it on 2026-10-05
-  and has not reported a prior-art result.
+- **Upstream:** pending: triage classified it on 2026-10-05 and has not
+  reported a prior-art result.
 - **Found:** phase 1 unit W, Task 4 review, 2026-10-04; derived from the
   source, not reproduced.
 
@@ -7863,7 +7862,7 @@ Every new entry adds its row to this table, in document order.
   mismatch from the identity side: `LocalApplier::is_identity` matches the
   anonymous user only to `"*"`, so `arn:aws:iam:::root`, `""` and
   `arn:aws:iam:::user/anonymous` no longer match an unauthenticated request.
-  Sent to rgw-bug-reproduction.
+  Sent for reproduction and disclosure.
 - **Found:** review of phase 2 task S3, 2026-10-15, in an adversarial pass
   over rgw-go's judgment; derived from the source, and reproduced the same
   day.
@@ -8039,9 +8038,9 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** differs on Tentacle: `policy.Parse` refuses the document with
   v19.2.6's annotation on both releases (`docs/differences.md`).
 - **Upstream:** reported to the Ceph security team (security@ceph.io) on
-  2026-10-05; awaiting response. rgw-bug-reproduction's prior-art search
-  found no tracker issue and no fix. The cause is 04f26b29e0c, which came
-  with [ceph/ceph#59731](https://github.com/ceph/ceph/pull/59731) for
+  2026-10-05; awaiting response. A prior-art search found no tracker
+  issue and no fix. The cause is 04f26b29e0c, which came with
+  [ceph/ceph#59731](https://github.com/ceph/ceph/pull/59731) for
   [#68029](https://tracker.ceph.com/issues/68029): its fix for a clang-tidy
   null dereference added the assertion. We filed [#83759](https://tracker.ceph.com/issues/83759),
   whose fix, [ceph/ceph#74519](https://github.com/ceph/ceph/pull/74519), is open:
@@ -8084,8 +8083,8 @@ Every new entry adds its row to this table, in document order.
   `policy.DecodeManagedPolicies` fail on bytes past the encoding, so the
   request is refused as for an attr that does not decode
   (`docs/differences.md`).
-- **Upstream:** pending: rgw-bug-reproduction classified it on 2026-10-05
-  and has not reported a prior-art result.
+- **Upstream:** pending: triage classified it on 2026-10-05 and has not
+  reported a prior-art result.
 - **Found:** phase 1 unit Z, Task 5, 2026-10-04, transcribing
   `load_inline_policy`; derived from the source, not reproduced.
 
@@ -8127,8 +8126,8 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** keeps a statement's resources in document order, each once
   (`policy.Parse`); evaluation is unaffected. Its bucket notifications are
   not written yet.
-- **Upstream:** pending: rgw-bug-reproduction classified it on 2026-10-05
-  and has not reported a prior-art result.
+- **Upstream:** pending: triage classified it on 2026-10-05 and has not
+  reported a prior-art result.
 - **Found:** phase 1 unit Z, Task 5, 2026-10-04, choosing the order of
   parsed resources; derived from the source, not reproduced.
 
@@ -8163,8 +8162,8 @@ Every new entry adds its row to this table, in document order.
 - **Releases:** v19.2.6, v20.2.4 and main 8aa24c51928.
 - **rgw-go:** reproduces it (`policy.Parse`), since a stored policy must
   parse as the zone's radosgw parses it.
-- **Upstream:** pending: rgw-bug-reproduction classified it on 2026-10-05
-  and has not reported a prior-art result.
+- **Upstream:** pending: triage classified it on 2026-10-05 and has not
+  reported a prior-art result.
 - **Found:** phase 1 unit Z, Task 5, 2026-10-04, transcribing `obj_end`;
   derived from the source, not reproduced.
 
@@ -8201,8 +8200,8 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** reproduces it: `policy.Parse` refuses a literal with the same
   message and offset (`internal/policy/parse.go`), since a policy rgw-go
   stores must parse in the zone's radosgw.
-- **Upstream:** none. rgw-bug-reproduction's prior-art search found no report or
-  fix; [#74736](https://tracker.ceph.com/issues/74736) and
+- **Upstream:** none. A prior-art search found no report or fix;
+  [#74736](https://tracker.ceph.com/issues/74736) and
   [#64189](https://tracker.ceph.com/issues/64189) are distinct. The fix is to
   handle `Bool()` and `Null()` as `String()` and `RawNumber()` are; a
   low-priority usability report once filing resumes.
@@ -8393,9 +8392,9 @@ Every new entry adds its row to this table, in document order.
   large for an entry in an entry of its own (`enqueueGC`,
   `internal/driver/gc_enqueue.go`; `docs/differences.md`, "A GC chain object
   too large for one entry is queued alone").
-- **Upstream:** none. rgw-bug-reproduction's prior-art search found no
-  tracker issue or fix PR; earlier work on GC chains concerns other
-  defects. The batching came with
+- **Upstream:** none. A prior-art search found no tracker issue or fix
+  PR; earlier work on GC chains concerns other defects. The batching
+  came with
   [ceph/ceph#46020](https://github.com/ceph/ceph/pull/46020). It is unfiled
   while filing is paused.
 - **Found:** phase 1 unit W, Task 5, 2026-10-04, writing the GC enqueue;
@@ -8441,8 +8440,7 @@ Every new entry adds its row to this table, in document order.
   that spans pools or holds an object with a locator would have its refs
   put on the wrong object or on none: a missed delete that orphans tails,
   never the deletion of a live object. The only such chain
-  rgw-bug-reproduction found is a manifest with explicit objects, from
-  before 2015.
+  triage found is a manifest with explicit objects, from before 2015.
 - **Releases:** v20.2.4 and main (8aa24c51928, 2026-10-30). v19.2.6 is not
   affected.
 - **rgw-go:** puts each object's ref through its own pool and locator, as
@@ -8498,10 +8496,9 @@ Every new entry adds its row to this table, in document order.
   nothing for a request whose bucket was not loaded
   (`internal/op/usagelog.go`), and the driver files an entry under the
   bucket it is given (`internal/driver/usage.go`).
-- **Upstream:** none. rgw-bug-reproduction's prior-art search found no
-  report or fix. The fix would scope `-` to the missing bucket. It is
-  unfiled while filing is paused, and a report needs a reproduction on a
-  running system.
+- **Upstream:** none. A prior-art search found no report or fix. The fix
+  would scope `-` to the missing bucket. It is unfiled while filing is
+  paused, and a report needs a reproduction on a running system.
 - **Found:** phase 1 unit M, Task 10b, 2026-10-04, deciding whether rgw-go
   keeps `log_usage`'s `-`; derived from the source, not reproduced.
 
@@ -8531,9 +8528,9 @@ Every new entry adds its row to this table, in document order.
 - **Releases:** v19.2.6, v20.2.4 and main 8aa24c51928.
 - **rgw-go:** reproduces it (`Store.Log` in `internal/driver/usage.go`), so
   that both gateways file a request of the same second under the same hour.
-- **Upstream:** none. rgw-bug-reproduction's prior-art search found no
-  report or fix. The fix is `>=` for the strict `>`. It is unfiled while
-  filing is paused, and a report needs a reproduction on a running system.
+- **Upstream:** none. A prior-art search found no report or fix. The fix
+  is `>=` for the strict `>`. It is unfiled while filing is paused, and
+  a report needs a reproduction on a running system.
 - **Found:** phase 1 unit M, Task 10b, 2026-10-04, transcribing
   `insert_user`; derived from the source, not reproduced.
 
@@ -8603,8 +8600,8 @@ Every new entry adds its row to this table, in document order.
   `Cluster.UsageEntries` tells the two keys apart by rebuilding each
   record's by-time key.
 - **Upstream:** none for the prefix match and the double count.
-  rgw-bug-reproduction's prior-art search found no report or fix; the nearest
-  are [#72593](https://tracker.ceph.com/issues/72593), the intermingling of ids
+  A prior-art search found no report or fix; the nearest are
+  [#72593](https://tracker.ceph.com/issues/72593), the intermingling of ids
   beginning with `0`, whose fix,
   [ceph/ceph#65329](https://github.com/ceph/ceph/pull/65329) (commit
   674d42d9023), is on main only, and
@@ -8646,9 +8643,9 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** reproduces it: the lookup ignores case and the cut needs the
   exact name (`sourceIP`, `internal/authz/env.go`), so a policy evaluates as
   on the zone's radosgw.
-- **Upstream:** none. rgw-bug-reproduction's prior-art search found no report or
-  fix. Related: [#64489](https://tracker.ceph.com/issues/64489) (Fix Under
-  Review), the spoofable leftmost X-Forwarded-For this amplifies, and
+- **Upstream:** none. A prior-art search found no report or fix. Related:
+  [#64489](https://tracker.ceph.com/issues/64489) (Fix Under Review), the
+  spoofable leftmost X-Forwarded-For this amplifies, and
   [#23831](https://tracker.ceph.com/issues/23831). The fix is a case-insensitive
   test, or a cut of the value the lookup resolved. It is unfiled while filing is
   paused.
@@ -8694,8 +8691,8 @@ Every new entry adds its row to this table, in document order.
   ([rgw_op.cc:8703-8710](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L8703-L8710),
   [rgw_op.cc:9671-9678](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L9671-L9678);
   `op.GetPublicAccessBlock`, `internal/op/publicaccess.go`).
-- **Upstream:** none. rgw-bug-reproduction's prior-art search found no report or
-  fix. The fix would fail closed on `buffer::error`. The block came with
+- **Upstream:** none. A prior-art search found no report or fix. The fix would
+  fail closed on `buffer::error`. The block came with
   [ceph/ceph#30033](https://github.com/ceph/ceph/pull/30033); related:
   [ceph/ceph#57206](https://github.com/ceph/ceph/pull/57206) and
   [#65741](https://tracker.ceph.com/issues/65741). It is unfiled while filing is
@@ -8748,7 +8745,7 @@ Every new entry adds its row to this table, in document order.
   stored mtime is the one nudged. `docs/differences.md` records the
   difference from v19.2.6 ("DeleteObjectTagging keeps the object's mtime
   on Squid too").
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 1 unit W, Task 7 review, 2026-10-05, tracing the
   callers of `set_attrs`; derived from the source, not reproduced.
 
@@ -8782,7 +8779,7 @@ Every new entry adds its row to this table, in document order.
 - **Releases:** v19.2.6 and v20.2.4.
 - **rgw-go:** takes the branch radosgw takes; `listObjectsOrdered`
   (`internal/driver/list.go`) keeps no filtered branch.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 1 unit M, Task 8, 2026-10-05, transcribing
   `list_objects_ordered`; derived from the source, not reproduced.
 
@@ -8814,7 +8811,7 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** renders the document as radosgw does, element for element
   (`internal/s3/listobjects.go`), so a client sees one shape from either
   gateway.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 1 unit M, Task 8, 2026-10-05, transcribing the S3
   listings; derived from the source, not reproduced.
 
@@ -8859,7 +8856,7 @@ Every new entry adds its row to this table, in document order.
   namespace as upload meta objects and checks every other entry in the
   data pool (`docs/differences.md`, "A plain object whose name ends in .meta
   is checked where it is stored").
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 1 unit M, Task 8 review, 2026-10-05; derived from the
   source, not reproduced.
 
@@ -8890,7 +8887,7 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** reproduces it: the driver lists through the same class call
   and parse (`internal/driver/list.go`), and a driver spec pins both
   delimiters.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 1 unit M, Task 8 review, 2026-10-05; derived from the
   source, not reproduced.
 
@@ -8939,8 +8936,8 @@ Every new entry adds its row to this table, in document order.
   without a guard (`CreateUpload`, `internal/driver/mp_upload.go`), so the
   meta object a shared zone sees is the one radosgw would write; its upload
   ids carry the same 186 random bits.
-- **Upstream:** none. rgw-bug-reproduction's prior-art search found no report or
-  fix; [#44660](https://tracker.ceph.com/issues/44660) and
+- **Upstream:** none. A prior-art search found no report or fix;
+  [#44660](https://tracker.ceph.com/issues/44660) and
   [#50141](https://tracker.ceph.com/issues/50141) are unrelated. The code is the
   same on main at 8aa24c51928.
 - **Found:** phase 1 unit P, Task 3, 2026-10-05, transcribing
@@ -9144,7 +9141,7 @@ Every new entry adds its row to this table, in document order.
   InternalError, which `op.Run` never overrides; a missing object still
   adds no tags. That is a difference from radosgw, which
   `docs/differences.md` records.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 1 unit Z, Task 10 review, 2026-10-05; derived from the
   source, not reproduced.
 
@@ -9212,8 +9209,7 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** we filed [#83789](https://tracker.ceph.com/issues/83789), whose fix,
   [ceph/ceph#74596](https://github.com/ceph/ceph/pull/74596), is open: a new
   `DeleteParams::update_quota_stats` skips the update for a head whose meta
-  was never written. rgw-bug-reproduction's prior-art search found no earlier
-  report or fix.
+  was never written. A prior-art search found no earlier report or fix.
 - **Found:** phase 1 unit P, Task 4, 2026-10-05, transcribing
   `~RadosWriter`'s removal of a part head; derived from the source, not
   reproduced.
@@ -9317,8 +9313,8 @@ Every new entry adds its row to this table, in document order.
   `docs/differences.md`, "UploadPartCopy checks the copy-source
   conditions").
 - **Upstream:** reported to the Ceph security team (security@ceph.io) on
-  2026-10-07; awaiting response. rgw-bug-reproduction's prior-art search
-  found no report or fix; it is distinct from the public overwrite reports
+  2026-10-07; awaiting response. A prior-art search found no report or fix;
+  it is distinct from the public overwrite reports
   [#80896](https://tracker.ceph.com/issues/80896),
   [#80898](https://tracker.ceph.com/issues/80898),
   [#80899](https://tracker.ceph.com/issues/80899),
@@ -9364,10 +9360,10 @@ Every new entry adds its row to this table, in document order.
   the part's objects and fails the UploadPart without registering it
   (`registerPart`, `internal/driver/mp_part.go`; `docs/differences.md`, "A
   part whose head write lost a race is not registered").
-- **Upstream:** none. rgw-bug-reproduction's prior-art search found no
-  report or fix; it is distinct from #80896 to #80907. The fix would
-  register the part only when the write was not canceled; it is a heads-up
-  for upstream, not a report, once filing resumes.
+- **Upstream:** none. A prior-art search found no report or fix; it is
+  distinct from #80896 to #80907. The fix would register the part only
+  when the write was not canceled; it is a heads-up for upstream, not a
+  report, once filing resumes.
 - **Found:** phase 1 unit P, Task 4, 2026-10-05, transcribing
   `MultipartObjectProcessor::complete`; derived from the source, not
   reproduced.
@@ -9412,11 +9408,11 @@ Every new entry adds its row to this table, in document order.
   share one queue and its class's semantics: its gc worker sends the same
   listing and removal (`internal/driver/gc.go`), and a spec pins the
   dropped entry. `docs/differences.md` has no entry for it.
-- **Upstream:** none. rgw-bug-reproduction's prior-art search found no
-  report or fix; the gc stall reports
-  ([#77098](https://tracker.ceph.com/issues/77098) among them) are
-  distinct. The fix would stop the listing at the first entry not yet due,
-  or remove entries up to the marker of the last one processed.
+- **Upstream:** none. A prior-art search found no report or fix; the gc
+  stall reports ([#77098](https://tracker.ceph.com/issues/77098) among
+  them) are distinct. The fix would stop the listing at the first entry
+  not yet due, or remove entries up to the marker of the last one
+  processed.
 - **Found:** phase 1 unit W, Task 9, 2026-10-05, transcribing
   `RGWGC::process`; derived from the source, not reproduced.
 
@@ -9450,8 +9446,8 @@ Every new entry adds its row to this table, in document order.
   after a pass when the period is not positive and logs an error naming the
   option (`internal/driver/gc.go`; `docs/differences.md`, "A gc processor
   period that is not positive").
-- **Upstream:** none. rgw-bug-reproduction's prior-art search found no
-  report or fix; the fix would clamp the period to a floor. Related:
+- **Upstream:** none. A prior-art search found no report or fix; the
+  fix would clamp the period to a floor. Related:
   [#81226](https://tracker.ceph.com/issues/81226) reports the same class of
   defect for the usage-log and quota intervals.
 - **Found:** phase 1 unit W, Task 9, 2026-10-05, transcribing
@@ -9513,9 +9509,9 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** we filed [#83756](https://tracker.ceph.com/issues/83756), whose fix,
   [ceph/ceph#74516](https://github.com/ceph/ceph/pull/74516), is open: the gc logs and
   skips a chain object whose pool is empty, and removes the queue entry.
-  rgw-bug-reproduction's prior-art search found no earlier report or fix. It is
-  distinct from [#68169](https://tracker.ceph.com/issues/68169), the
-  stall on a pool that does not exist, whose fix,
+  A prior-art search found no earlier report or fix. It is distinct from
+  [#68169](https://tracker.ceph.com/issues/68169), the stall on a pool that
+  does not exist, whose fix,
   [ceph/ceph#59902](https://github.com/ceph/ceph/pull/59902), adds no guard for
   an empty pool.
 - **Found:** phase 1 unit W, Task 9, 2026-10-05, transcribing
@@ -9626,9 +9622,9 @@ Every new entry adds its row to this table, in document order.
   converted when the second listing returns no entries, without checking
   that listing's error, and keeps the mark in memory for the worker's life
   (`shardPass`, `internal/driver/gc.go`).
-- **Upstream:** none. rgw-bug-reproduction's prior-art search found no
-  report or fix. The fix would end the pass when the second listing fails,
-  `if (ret < 0) goto done;`, before the mark.
+- **Upstream:** none. A prior-art search found no report or fix. The fix
+  would end the pass when the second listing fails, `if (ret < 0) goto
+  done;`, before the mark.
 - **Found:** phase 1 unit W, Task 9, 2026-10-05, transcribing
   `RGWGC::process`; derived from the source, not reproduced.
 
@@ -9677,9 +9673,9 @@ Every new entry adds its row to this table, in document order.
   and the most negative int64 to 7200 s, and the most positive int64 and
   the first wait that would overflow to a due time a day short of 2106,
   through the gc worker, which leaves those tails in place.
-- **Upstream:** none. rgw-bug-reproduction's prior-art search found no
-  report or fix. The fix would bound the wait at zero and encode the due
-  time in 64 bits; a robustness report once filing resumes.
+- **Upstream:** none. A prior-art search found no report or fix. The fix
+  would bound the wait at zero and encode the due time in 64 bits; a
+  robustness report once filing resumes.
 - **Found:** phase 1 unit W, Task 9, 2026-10-05, pinning a negative
   `rgw_gc_obj_min_wait` through the gc worker; derived from the source, not
   reproduced.
@@ -9715,9 +9711,8 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** meets it as radosgw does: its gc worker takes the same lock
   for the same time, never renews it, and drains and removes as radosgw
   does (`internal/driver/gc.go`), so it carries the same leak risk.
-- **Upstream:** none. rgw-bug-reproduction's prior-art search found no
-  report or fix. The fix would renew the lock before each destructive
-  step.
+- **Upstream:** none. A prior-art search found no report or fix. The
+  fix would renew the lock before each destructive step.
 - **Found:** phase 1 unit W, Task 9 review, 2026-10-05, reading
   `RGWGC::process`; derived from the source, not reproduced.
 
@@ -9802,9 +9797,9 @@ Every new entry adds its row to this table, in document order.
   as Tentacle does in effect (`docs/differences.md`, "A system request's
   rgwx-uid names its owner, not its user record").
 - **Upstream:** reported to the Ceph security team (security@ceph.io) on
-  2026-10-05; awaiting response. rgw-bug-reproduction's prior-art search
-  found no report or fix; the regression came only with ceph/ceph#61962
-  (above). a3f40b4ec6f's message names
+  2026-10-05; awaiting response. A prior-art search found no report or
+  fix; the regression came only with ceph/ceph#61962 (above).
+  a3f40b4ec6f's message names
   [#68884](https://tracker.ceph.com/issues/68884). It is unfiled while
   filing is paused.
 - **Found:** phase 1 unit A, Task 9 review, 2026-10-04, by code reading; the
@@ -10092,14 +10087,14 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** reported to the Ceph security team (security@ceph.io) on
   2026-10-05; awaiting response. The skip is
   [#64308](https://tracker.ceph.com/issues/64308)'s, named by fe15b52edb5's
-  message. For the rate-limit charge, rgw-bug-reproduction's prior-art
-  search found no report or fix; we filed it with [#83761](https://tracker.ceph.com/issues/83761),
-  whose fix, [ceph/ceph#74521](https://github.com/ceph/ceph/pull/74521), is open and
-  exempts `RGW_OP_OPTIONS_CORS` from `rate_limit()`. That pull request leaves
-  the signature skip itself unchanged. For the
-  answers by key kind, rgw-bug-reproduction verified the
-  `rgwx-bucket-instance` path end to end at v20.2.4; the `init_quota` tell
-  is ours and unverified by it. Both are unfiled while filing is paused.
+  message. For the rate-limit charge, a prior-art search found no report or
+  fix; we filed it with [#83761](https://tracker.ceph.com/issues/83761),
+  whose fix, [ceph/ceph#74521](https://github.com/ceph/ceph/pull/74521), is
+  open and exempts `RGW_OP_OPTIONS_CORS` from `rate_limit()`. That pull
+  request leaves the signature skip itself unchanged. For the answers by key
+  kind, triage verified the `rgwx-bucket-instance` path end to end at
+  v20.2.4; the `init_quota` tell is ours and unverified by it. Both are
+  unfiled while filing is paused.
 - **Found:** phase 1 unit A, Task 9, 2026-10-04, transcribing
   `LocalEngine::authenticate`; confirmed by the Task 9 review. Not
   reproduced. The bucket load's exemptions: phase 2 task BC-3, 2026-10-19,
@@ -10176,8 +10171,8 @@ Every new entry adds its row to this table, in document order.
   preflight's answer says nothing of its key's user").
 - **Upstream:** we filed [#83761](https://tracker.ceph.com/issues/83761), whose fix,
   [ceph/ceph#74521](https://github.com/ceph/ceph/pull/74521), is open: a preflight gets a
-  bare `LocalApplier`, so no `SysReqApplier` reads its `rgwx-uid`. Sent to
-  rgw-bug-reproduction.
+  bare `LocalApplier`, so no `SysReqApplier` reads its `rgwx-uid`. Sent
+  for reproduction and disclosure.
 - **Found:** phase 2 task BC-5, 2026-10-15, by the security review of its
   preflight signing, tracing what a forged preflight's answer tells its
   sender. Derived from the source, not reproduced.
@@ -10386,7 +10381,7 @@ Every new entry adds its row to this table, in document order.
   deletion (`shareTails`, `internal/driver/copy.go`, and `headWrite.expect`,
   `internal/driver/headwrite.go`; `docs/differences.md`, "A copy onto
   itself is guarded on the head it read").
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 1 unit W, Task 8 review, 2026-10-05, reading
   `copy_obj`'s self-copy path with `write_meta`; derived from the source,
   not reproduced.
@@ -10417,7 +10412,7 @@ Every new entry adds its row to this table, in document order.
   `internal/driver/writer.go`; `docs/differences.md`, "Shard counts, the
   bucket-index AIO limit and the copy concurrency that are not positive"),
   and keeps a negative value, which limits nothing, as radosgw does.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 1 unit W, Task 8, 2026-10-05, transcribing
   `copy_obj`'s refcount loop; derived from the source, not reproduced.
 
@@ -10460,8 +10455,7 @@ Every new entry adds its row to this table, in document order.
   try and gives each try a fresh layout: it builds a new bucket info on
   every try (`Store.CreateBucket` in `internal/driver/bucketops.go`;
   `docs/differences.md`, "An abandoned bucket-creation try is removed").
-- **Upstream:** none. rgw-bug-reproduction's prior-art search found no
-  report or fix.
+- **Upstream:** none. A prior-art search found no report or fix.
 - **Found:** phase 1 unit M, Task 7, 2026-10-05, transcribing
   `create_bucket` at both tags; derived from the source, not reproduced.
 
@@ -10497,8 +10491,8 @@ Every new entry adds its row to this table, in document order.
   radosgw does, leaves the instance and entry point for the owner's
   re-create (`Store.CreateBucket` in `internal/driver/bucketops.go`;
   `docs/differences.md`, "A failed owner link fails the create").
-- **Upstream:** none. rgw-bug-reproduction's prior-art search found no
-  report or fix. The nearest is the inverse defect,
+- **Upstream:** none. A prior-art search found no report or fix. The
+  nearest is the inverse defect,
   [#69738](https://tracker.ceph.com/issues/69738), an owner's list still
   naming a bucket that a delete racing its creation removed, which
   [ceph/ceph#61684](https://github.com/ceph/ceph/pull/61684) fixed on the
@@ -10601,9 +10595,9 @@ Every new entry adds its row to this table, in document order.
   under a comparison with the entry it read, retrying a lost comparison up
   to five times (`Store.unlinkInstance` in `internal/driver/bucketops.go`;
   `docs/differences.md`, "An owner's entry naming another instance stays").
-- **Upstream:** none. rgw-bug-reproduction's prior-art search found no
-  report or fix; [ceph/ceph#61684](https://github.com/ceph/ceph/pull/61684)
-  fixed only the create side of
+- **Upstream:** none. A prior-art search found no report or fix;
+  [ceph/ceph#61684](https://github.com/ceph/ceph/pull/61684) fixed
+  only the create side of
   [#69738](https://tracker.ceph.com/issues/69738). The fix would remove the
   entry only when its bucket id and marker match the op's.
 - **Found:** phase 1 unit M, Task 7 review, 2026-10-05, transcribing
@@ -10655,9 +10649,8 @@ Every new entry adds its row to this table, in document order.
   in `bucketops_test.go`; `docs/differences.md`, "An indexless bucket is
   deleted as each release deletes it"). Skipping the check could orphan
   objects.
-- **Upstream:** none. rgw-bug-reproduction's prior-art search found no
-  report or fix; the closest,
-  [#73861](https://tracker.ceph.com/issues/73861) and
+- **Upstream:** none. A prior-art search found no report or fix; the
+  closest, [#73861](https://tracker.ceph.com/issues/73861) and
   [ceph/ceph#69533](https://github.com/ceph/ceph/pull/69533), concern
   another path. The fix would guard `check_bucket_empty` as the other two
   are guarded.
@@ -10685,7 +10678,7 @@ Every new entry adds its row to this table, in document order.
   It is a hard requirement: go-ceph's rgw/admin client, which Rook runs,
   signs with the unsigned-payload hash and never sends the header
   (`docs/differences.md`, "Signature quirks are radosgw's, not AWS's").
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 1 unit A's plan, transcribing `get_v4_exp_payload_hash`;
   registered in unit A, Task 10, 2026-10-05. Derived from the source, not
   reproduced.
@@ -10721,10 +10714,9 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** mirrors it, so a cluster that sets the option behaves the
   same with either gateway (`Verifier.Authenticate`,
   `internal/auth/verifier.go`).
-- **Upstream:** none. rgw-bug-reproduction's prior-art search found no
-  report or fix. The option came with
-  [#64797](https://tracker.ceph.com/issues/64797), which its commit
-  message names, through
+- **Upstream:** none. A prior-art search found no report or fix. The option
+  came with [#64797](https://tracker.ceph.com/issues/64797), which its
+  commit message names, through
   [ceph/ceph#56044](https://github.com/ceph/ceph/pull/56044) on main
   (checked at 8aa24c51928) and ceph/ceph#56343 on squid. The fix would check
   that the route is the query string before refusing.
@@ -10757,7 +10749,7 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** mirrors it: `canonicalQueryV4` sorts the pairs stably by key
   alone (`internal/auth/sigv4.go`), so a request radosgw verifies, rgw-go
   verifies.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 1 unit A's plan, transcribing `get_v4_canonical_qs`;
   registered in unit A, Task 10, 2026-10-05. Derived from the source, not
   reproduced.
@@ -10787,7 +10779,7 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** mirrors it: `parseCredScope` and `signingKeyV4`
   (`internal/auth/sigv4.go`) use the scope's fields for the key alone, so a
   signature computed for any region verifies against the same secret.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 1 unit A's plan, transcribing `parse_cred_scope`;
   registered in unit A, Task 10, 2026-10-05. Derived from the source, not
   reproduced.
@@ -10843,9 +10835,8 @@ Every new entry adds its row to this table, in document order.
   upload id marker (`op.UploadListing` and `op.UploadsFromListing` in
   `internal/op/multipart.go`; `docs/differences.md`, "ListMultipartUploads
   keeps the common prefixes radosgw drops").
-- **Upstream:** none. rgw-bug-reproduction's prior-art search found no
-  report or fix for the drop;
-  [#47527](https://tracker.ceph.com/issues/47527) and its fix,
+- **Upstream:** none. A prior-art search found no report or fix for the
+  drop; [#47527](https://tracker.ceph.com/issues/47527) and its fix,
   [ceph/ceph#43779](https://github.com/ceph/ceph/pull/43779), named the
   common prefixes in the response's XML, a different layer. The fix would
   run the filter after the rollup, or exempt the common-prefix entries,
@@ -10898,11 +10889,10 @@ Every new entry adds its row to this table, in document order.
   `op.UploadsFromListing` in `internal/op/multipart.go`). An upload a
   delimiter rolls up stays reachable through its common prefix, which
   rgw-go lists.
-- **Upstream:** none. rgw-bug-reproduction's prior-art search found no
-  report or fix. It shares its root with the previous entry, and so its
-  fix: compare the prefix, the delimiter and the markers with the key
-  recovered from the meta name, and start a key marker's listing after
-  that key.
+- **Upstream:** none. A prior-art search found no report or fix. It
+  shares its root with the previous entry, and so its fix: compare the
+  prefix, the delimiter and the markers with the key recovered from the
+  meta name, and start a key marker's listing after that key.
 - **Found:** phase 1 unit P, Task 5, 2026-10-05, transcribing
   `list_multiparts` at both tags; derived from the source, not reproduced.
 
@@ -10957,7 +10947,7 @@ Every new entry adds its row to this table, in document order.
   (merge 8131835af85, still fixed at 8aa24c51928). The backport tracker,
   [#78708](https://tracker.ceph.com/issues/78708), under
   [#78707](https://tracker.ceph.com/issues/78707), is New with no PR, as
-  rgw-bug-reproduction's triage found it.
+  triage found it.
 - **Found:** phase 1 unit W, Task 10, 2026-10-05, reading
   `RGWDeleteMultiObj::execute` at both tags; derived from the source.
   Reproduced by phase 2 task V15b's versioning gate, integration run
@@ -11036,9 +11026,9 @@ Every new entry adds its row to this table, in document order.
   (`docs/differences.md`, "A date whose time names a conversion rgw-go does
   not run is refused").
 - **Upstream:** reported to the Ceph security team (security@ceph.io) on
-  2026-10-07; awaiting response. rgw-bug-reproduction's prior-art search
-  found no report, and no fix on any branch. The fix would size the format
-  buffer for the `%z` it appends, or bound the digit walk.
+  2026-10-07; awaiting response. A prior-art search found no report, and
+  no fix on any branch. The fix would size the format buffer for the `%z`
+  it appends, or bound the digit walk.
 - **Found:** phase 1 unit W, Task 10, 2026-10-05, porting `parse_date`;
   derived from the source, not reproduced.
 - **Found:** phase 1 unit N, Task 3, 2026-10-05, transcribing `parse_date`
@@ -11136,12 +11126,11 @@ Every new entry adds its row to this table, in document order.
   and UploadPart"). rgw-go serves no POST object yet; the phase 2 plan's
   POST object op judges the policy it builds from the form's `acl` field
   with `acl.Policy.IsPublic` and refuses a public one under the block.
-- **Upstream:** POST object: unfiled; rgw-bug-reproduction verified it at
-  v20.2.4 and logged it as security-relevant, since the disclosure below
-  did not name it. The rest: reported to the Ceph
-  security team (security@ceph.io) on
-  2026-10-07; awaiting response. rgw-bug-reproduction's prior-art search
-  found no report or fix. The nearest work covers the canned ACLs alone:
+- **Upstream:** POST object: unfiled; triage verified it at v20.2.4 and
+  logged it as security-relevant, since the disclosure below did not name
+  it. The rest: reported to the Ceph security team (security@ceph.io) on
+  2026-10-07; awaiting response. A prior-art search found no report or
+  fix. The nearest work covers the canned ACLs alone:
   [#49135](https://tracker.ceph.com/issues/49135) and its fix,
   [ceph/ceph#64290](https://github.com/ceph/ceph/pull/64290), "rgw/s3: fix
   PutObject's canned_acl comparisons for BlockPublicAcls".
@@ -11175,7 +11164,7 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** mirrors it (`Args.String`, `internal/admin/request.go`), so
   an admin request means the same with either gateway; `Args.Get` keeps
   the single decoding the handlers' own `args.get` calls see.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 1 unit N, Task 3, 2026-10-05, transcribing `RESTArgs`;
   derived from the source, not reproduced.
 
@@ -11205,7 +11194,7 @@ Every new entry adds its row to this table, in document order.
   ([rgw_string.h:38-100](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_string.h#L38-L100)).
 - **rgw-go:** mirrors it (`Args.Int64`, `Int32`, `Uint64` and `Uint32`,
   `internal/admin/request.go`).
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 1 unit N, Task 3, 2026-10-05, transcribing `RESTArgs`;
   derived from the source, not reproduced.
 
@@ -11231,7 +11220,7 @@ Every new entry adds its row to this table, in document order.
   ([HTMLFormatter.cc:148-153](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/common/HTMLFormatter.cc#L148-L153)).
 - **rgw-go:** unaffected; `NewHTML` (`internal/formatter/html.go`) writes
   the value whole.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 1 unit N, Task 3, 2026-10-05, transcribing
   HTMLFormatter; derived from the source, not reproduced.
 
@@ -11288,8 +11277,8 @@ Every new entry adds its row to this table, in document order.
   drop without an owner ruling, and records its choice in
   `docs/differences.md`.
 - **Upstream:** reported to the Ceph security team (security@ceph.io) on
-  2026-10-05; awaiting response. rgw-bug-reproduction's prior-art search
-  found no report or fix; [#78697](https://tracker.ceph.com/issues/78697),
+  2026-10-05; awaiting response. A prior-art search found no report or
+  fix; [#78697](https://tracker.ceph.com/issues/78697),
   [#73659](https://tracker.ceph.com/issues/73659) and
   [#74392](https://tracker.ceph.com/issues/74392) are distinct, and the
   sibling [#81253](https://tracker.ceph.com/issues/81253), whose fix
@@ -11298,9 +11287,9 @@ Every new entry adds its row to this table, in document order.
   [#83763](https://tracker.ceph.com/issues/83763), whose fix,
   [ceph/ceph#74523](https://github.com/ceph/ceph/pull/74523), is open: a policy that
   fails to parse throws `-EACCES` instead of being dropped.
-- **Found:** rgw-bug-reproduction, 2026-10-04, while triaging "Tentacle's
-  radosgw aborts on a policy whose Statement is a string"; derived from
-  the source, not reproduced.
+- **Found:** triage of "Tentacle's radosgw aborts on a policy whose
+  Statement is a string", 2026-10-04; derived from the source, not
+  reproduced.
 
 ## A refused CompleteMultipartUpload drops its parts' index entries
 
@@ -11526,8 +11515,8 @@ Every new entry adds its row to this table, in document order.
   shard it meets the defect only for a chain long enough to split, or for
   an upload whose earlier completion queued part history under the same
   upload id before its object was overwritten.
-- **Upstream:** none. rgw-bug-reproduction's prior-art search found no
-  report or fix; it places the entry in the lineage of the gc work in
+- **Upstream:** none. A prior-art search found no report or fix; it
+  places the entry in the lineage of the gc work in
   [ceph/ceph#28421](https://github.com/ceph/ceph/pull/28421),
   [ceph/ceph#46020](https://github.com/ceph/ceph/pull/46020) and
   [ceph/ceph#50206](https://github.com/ceph/ceph/pull/50206), and apart from
@@ -11569,7 +11558,7 @@ Every new entry adds its row to this table, in document order.
   the race may be another completion of the same upload, whose head names
   the parts' current objects (`Store.Complete`,
   `internal/driver/mp_complete.go`).
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 1 unit P, Task 6 review, 2026-10-05, reading
   `done_cancel` for the completion's lost race; derived from the source, not
   reproduced.
@@ -11622,7 +11611,8 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#70108](https://github.com/ceph/ceph/pull/70108)
   (tentacle) and [ceph/ceph#70067](https://github.com/ceph/ceph/pull/70067)
   (squid), read from the merge commits in the ceph git history. The
-  tracker's own state is pending: sent to rgw-bug-reproduction.
+  tracker's own state is pending: sent for reproduction and
+  disclosure.
 - **Found:** phase 1 unit P, Task 6, 2026-10-05, writing the re-sent
   completion's answer; recorded in Task 11, 2026-10-11.
 
@@ -11661,7 +11651,7 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** reproduces it (`(*authz.Evaluator).BuildACL`,
   `internal/authz/write.go`), so a bucket ACL request means the same with
   either gateway.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 1 unit Z, Task 11, 2026-10-05, transcribing
   `RGWPutACLs::execute` for `BuildACL`; derived from the source, not
   reproduced.
@@ -11721,9 +11711,9 @@ Every new entry adds its row to this table, in document order.
   before it writes the header and omits `x-amz-restore` for one that does
   not decode (`internal/s3/getobject.go`; `docs/differences.md`, "A restore
   attr that does not decode").
-- **Upstream:** none. rgw-bug-reproduction's prior-art search found no
-  report or fix; only the PRs that built the restore feature touch this
-  code ([ceph/ceph#59311](https://github.com/ceph/ceph/pull/59311),
+- **Upstream:** none. A prior-art search found no report or fix; only the
+  PRs that built the restore feature touch this code
+  ([ceph/ceph#59311](https://github.com/ceph/ceph/pull/59311),
   [ceph/ceph#62713](https://github.com/ceph/ceph/pull/62713),
   [ceph/ceph#67547](https://github.com/ceph/ceph/pull/67547)). The
   hardening would wrap the block in a `try` that catches `buffer::error`,
@@ -11734,8 +11724,8 @@ Every new entry adds its row to this table, in document order.
 ## radosgw sends the ACL document as a body after the headers of a HEAD ?acl
 
 - **Kind:** defect, protocol conformance, low: informational, not a
-  request-smuggling vector. Confirmed on the wire by rgw-bug-reproduction;
-  not reproduced here.
+  request-smuggling vector. Confirmed on the wire in triage; not
+  reproduced here.
 - **Evidence:** paths are under `src/rgw/`; each pair of lines is v19.2.6's,
   then v20.2.4's.
   - A HEAD with `?acl` runs `RGWGetACLs_ObjStore_S3`, at object scope
@@ -11763,16 +11753,16 @@ Every new entry adds its row to this table, in document order.
   on the connection; mature clients and proxies close such a connection.
   Only an intermediary that both reads no body and pools the connection
   without checking for leftover bytes would hand them to another request,
-  which rgw-bug-reproduction's triage judged theoretical and unproven. Any
-  reader of the ACL can send the HEAD, at object and bucket scope.
+  which triage judged theoretical and unproven. Any reader of the ACL can
+  send the HEAD, at object and bucket scope.
 - **Releases:** checked at v19.2.6 and v20.2.4.
 - **rgw-go:** not affected: it writes no body for a HEAD
   (`writeDocument`, `internal/s3/objectdocs.go`). rgw-go answers HEAD ?acl
   with the GET's headers, whose `Content-Length` counts the XML
   declaration as well (`docs/differences.md`, "HEAD ?acl").
-- **Upstream:** none. rgw-bug-reproduction's prior-art search found no
-  report or fix. The fix would guard `dump_body` on a HEAD, as
-  `rgw_flush_formatter` already is.
+- **Upstream:** none. A prior-art search found no report or fix. The
+  fix would guard `dump_body` on a HEAD, as `rgw_flush_formatter`
+  already is.
 - **Found:** phase 1 unit R, Task 7, 2026-10-05, porting
   `RGWGetACLs_ObjStore_S3::send_response`; derived from the source, not
   reproduced.
@@ -11833,9 +11823,9 @@ Every new entry adds its row to this table, in document order.
   (`docs/differences.md`, "A stored header value's CR and LF go out as
   spaces").
 - **Upstream:** reported to the Ceph security team (security@ceph.io) on
-  2026-10-07; awaiting response. rgw-bug-reproduction's prior-art search
-  found no report or fix. CVE-2020-1760 is the response-* parameter
-  variant, and its fix does not reach a stored value. We filed the sink as
+  2026-10-07; awaiting response. A prior-art search found no report or fix.
+  CVE-2020-1760 is the response-* parameter variant, and its fix does not
+  reach a stored value. We filed the sink as
   [#83782](https://tracker.ceph.com/issues/83782), whose fix,
   [ceph/ceph#74589](https://github.com/ceph/ceph/pull/74589), is open: `dump_header`
   replaces CR, LF and NUL in a header value with a space, so a stored value no
@@ -11845,8 +11835,8 @@ Every new entry adds its row to this table, in document order.
   and LF raw in GET's headers](#radosgw-sends-a-query-string-x-amz-meta-names-cr-and-lf-raw-in-gets-headers)".
 - **Found:** phase 1 unit R, Task 7 review, 2026-10-05, tracing a POST
   upload's metadata to the GET that sends it; confirmed by
-  rgw-bug-reproduction's triage against a model of the code. Not
-  reproduced on a running system.
+  triage against a model of the code. Not reproduced on a running
+  system.
 
 ## radosgw sends a query-string x-amz-meta name's CR and LF raw in GET's headers
 
@@ -12021,7 +12011,7 @@ Every new entry adds its row to this table, in document order.
   upload once and counts it once (`abortMultiparts`,
   `internal/driver/mp_abort.go`; `docs/differences.md`, "A bucket delete
   aborts its multipart uploads under their completion lock").
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 1 unit P, Task 7, 2026-10-05, reading
   `abort_multiparts` for the bucket delete; derived from the source, not
   reproduced.
@@ -12029,11 +12019,11 @@ Every new entry adds its row to this table, in document order.
 ## radosgw's retried bucket write can land in a bucket re-created under the same name
 
 - **Kind:** defect, a race, unfixed at v19.2.6 and v20.2.4; not
-  security-relevant: Low, triage estimate CVSS ≤3.1 (rgw-bug-reproduction).
-  The window cannot be widened or steered by a requester, and the race is of
-  the same by-name class as "radosgw's bucket delete unlinks a bucket
-  re-created under the same name from its owner", above. Unreproduced
-  upstream behaviour: derived from the source.
+  security-relevant: Low, triage estimate CVSS ≤3.1. The window cannot be
+  widened or steered by a requester, and the race is of the same by-name
+  class as "radosgw's bucket delete unlinks a bucket re-created under the
+  same name from its owner", above. Unreproduced upstream behaviour: derived
+  from the source.
 - **Evidence:** paths are under `src/`; each pair of lines is v19.2.6's,
   then v20.2.4's.
   - `retry_raced_bucket_write` runs its write and, while it fails with
@@ -12116,10 +12106,10 @@ Every new entry adds its row to this table, in document order.
   instance or to none, which also covers "[radosgw's retried
   PutObjectLockConfiguration can lock a bucket re-created under the same
   name](#radosgws-retried-putobjectlockconfiguration-can-lock-a-bucket-re-created-under-the-same-name)",
-  below. rgw-bug-reproduction's triage on 2026-10-07 found no earlier
-  report or fix; [#51572](https://tracker.ceph.com/issues/51572) reports a
-  distinct defect of the same retry ("radosgw's PutBucketPolicy retry
-  writes back the bucket attrs its request started with", below).
+  below. Triage on 2026-10-07 found no earlier report or fix;
+  [#51572](https://tracker.ceph.com/issues/51572) reports a distinct
+  defect of the same retry ("radosgw's PutBucketPolicy retry writes
+  back the bucket attrs its request started with", below).
 - **Found:** phase 1 unit M, Task 11, 2026-10-07, transcribing
   `retry_raced_bucket_write`; derived from the source, not reproduced.
 
@@ -12128,10 +12118,9 @@ Every new entry adds its row to this table, in document order.
 - **Kind:** defect, a race, unfixed at v19.2.7 and v20.2.4;
   security-relevant: it can silently revert a concurrent change of a
   security control, the bucket's ACL, public-access block or ownership
-  setting. Triage estimate CVSS ~5.0 (rgw-bug-reproduction). Reproduced for
-  PutBucketCors on v19.2.7 and v20.2.4; PutBucketPolicy's,
-  PutBucketPublicAccessBlock's and PutBucketVersioning's stale copies are
-  read in the source at both tags.
+  setting. Triage estimate CVSS ~5.0. Reproduced for PutBucketCors on
+  v19.2.7 and v20.2.4; PutBucketPolicy's, PutBucketPublicAccessBlock's and
+  PutBucketVersioning's stale copies are read in the source at both tags.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - `RGWPutBucketPolicy::execute` copies `s->bucket_attrs`, the attrs the
     request loaded, once, before its retried write
@@ -12218,9 +12207,9 @@ Every new entry adds its row to this table, in document order.
   since 2021-07-07, reports the same mechanism and the same fix, building
   the attrs from the refreshed bucket inside the retried write, and gives
   RGWPutCORS and RGWDeleteCORS as its examples; found as prior art by
-  rgw-bug-reproduction's triage. No fix PR but ours: a search on 2026-10-28
-  of ceph/ceph's pull requests for `retry_raced_bucket_write` and for #51572
-  found none that builds the attrs afresh, and
+  triage. No fix PR but ours: a search on 2026-10-28 of ceph/ceph's pull
+  requests for `retry_raced_bucket_write` and for #51572 found none that
+  builds the attrs afresh, and
   [ceph/ceph#74538](https://github.com/ceph/ceph/pull/74538), open, now does, attaching
   to that issue with a `Fixes:` trailer. The issue is its reporter's, not
   ours.
@@ -12232,8 +12221,7 @@ Every new entry adds its row to this table, in document order.
 ## radosgw's PutBucketAcl answers success when its write loses a race
 
 - **Kind:** quirk: intentional upstream behaviour. Single principal, triage
-  estimate CVSS ~2.7 (rgw-bug-reproduction). Unreproduced: derived from the
-  source.
+  estimate CVSS ~2.7. Unreproduced: derived from the source.
 - **Evidence:** paths are under `src/rgw/`; each pair of lines is v19.2.6's,
   then v20.2.4's.
   - `RGWPutACLs::execute` (`rgw_op.cc:5821-5928`, `:6467-6590`), which
@@ -12277,7 +12265,7 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** [#16930](https://tracker.ceph.com/issues/16930), fixed by
   6e9a915b565923081f609048072b8d75716a74ea, "rgw: don't fail if lost race
   when setting acls", which introduced this behaviour on purpose; found by
-  rgw-bug-reproduction's prior-art search. No fix PR, as upstream intends it.
+  a prior-art search. No fix PR, as upstream intends it.
 - **Found:** phase 1 unit M, Task 11, 2026-10-07, transcribing
   `RGWPutACLs::execute`; derived from the source, not reproduced; the
   behaviour is upstream's deliberate choice, so not a finding of ours.
@@ -12285,9 +12273,9 @@ Every new entry adds its row to this table, in document order.
 ## Tentacle never stores the confirmation of x-amz-confirm-remove-self-bucket-access
 
 - **Kind:** defect, unfixed at v20.2.4; v19.2.6 has no such header or attr.
-  Not security-relevant (triage estimate CVSS 0, rgw-bug-reproduction,
-  2026-10-07): it fails safe, leaving the root the pass it had before the
-  header existed. Unreproduced: derived from the source.
+  Not security-relevant (triage estimate CVSS 0, 2026-10-07): it fails
+  safe, leaving the root the pass it had before the header existed.
+  Unreproduced: derived from the source.
 - **Evidence:** paths are under `src/rgw/`, at v20.2.4.
   - Put, Get and DeleteBucketPolicy let the root of the bucket owner's
     account through before any policy is evaluated, unless the bucket's
@@ -12314,8 +12302,8 @@ Every new entry adds its row to this table, in document order.
   header (`docs/differences.md`, "The account root's pass on the bucket
   policy ops"). Its DeleteBucketPolicy removes the attr on Tentacle, as
   radosgw's does.
-- **Upstream:** none for this defect; rgw-bug-reproduction's triage found
-  no report or fix. The header and its attr came with
+- **Upstream:** none for this defect; triage found no report or fix. The
+  header and its attr came with
   [ceph/ceph#57629](https://github.com/ceph/ceph/pull/57629) (merged
   2025-03-18, first in v20.1.0), whose commit names
   [#66177](https://tracker.ceph.com/issues/66177) as the issue it fixes.
@@ -12326,8 +12314,8 @@ Every new entry adds its row to this table, in document order.
 
 - **Kind:** defect, low; unfixed at v19.2.6 and v20.2.4: the upstream fix
   for this refusal is dead code. Not security-relevant: it fails closed
-  (triage estimate CVSS 0, rgw-bug-reproduction, 2026-10-07). Unreproduced:
-  derived from the source.
+  (triage estimate CVSS 0, 2026-10-07). Unreproduced: derived from the
+  source.
 - **Evidence:** paths are under `src/rgw/`; each pair of lines is v19.2.6's,
   then v20.2.4's.
   - `RGWPutACLs_ObjStore_S3::get_params` returns 0 for
@@ -12359,8 +12347,8 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#31987](https://github.com/ceph/ceph/pull/31987) (merged
   2020-02-04), "rgw: s3: don't require a body in S3 put-object-acl", set
   out to fix; that PR is the inverted guard above, so the refusal stands.
-  Found by rgw-bug-reproduction's prior-art search; what is ours is that
-  the merged fix never runs.
+  Found by a prior-art search; what is ours is that the merged fix never
+  runs.
 - **Found:** phase 1 unit M, Task 11, 2026-10-07, transcribing
   `RGWPutACLs_ObjStore_S3::get_params`; derived from the source, not
   reproduced.
@@ -12369,8 +12357,8 @@ Every new entry adds its row to this table, in document order.
 
 - **Kind:** defect, security-relevant (triage estimate CVSS 4.2-7.1):
   authorization is decided for one key while the op acts on another key's
-  upload. Confirmed by rgw-bug-reproduction on 2026-10-07. Unreproduced:
-  derived from the source.
+  upload. Confirmed in triage on 2026-10-07. Unreproduced: derived from
+  the source.
 - **Evidence:** paths are under `src/rgw/`; each pair of lines is v19.2.6's,
   then v20.2.4's.
   - `RGWMPObj::init` names the meta object `<key>.<upload id>.meta` and the
@@ -12426,9 +12414,8 @@ Every new entry adds its row to this table, in document order.
 
 - **Kind:** defect, security-relevant: resource exhaustion (triage
   estimate CVSS 7.7, CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:N/I:N/A:H; 6.5 with
-  S:U). rgw-bug-reproduction's first triage called it a quirk; its
-  re-triage of radosgw's copy loop confirmed the defect. Unreproduced here:
-  derived from the source.
+  S:U). The first triage called it a quirk; its re-triage of radosgw's copy
+  loop confirmed the defect. Unreproduced here: derived from the source.
 - **Evidence:** paths are under `src/rgw/`; each pair of lines is v19.2.6's,
   then v20.2.4's.
   - RGWPutObj holds `x-amz-copy-source-range`'s bounds in `off_t`s
@@ -12452,19 +12439,19 @@ Every new entry adds its row to this table, in document order.
     copy's content length of 0 (`:4202`; `:4411`), and after it (`:4444`;
     `:4676`), which the loop does not reach, and no `rgw_max_put_size` or
     part size check applies.
-- **Impact:** resource exhaustion, as rgw-bug-reproduction's re-triage
-  confirms: one UploadPartCopy goes on reading the source and writing it
-  into the part for about 2^63 bytes, unchecked by any quota, tying up its
-  request and the cluster's capacity. The requester needs s3:PutObject on a
-  destination and s3:GetObject on a source.
+- **Impact:** resource exhaustion, as the re-triage confirms: one
+  UploadPartCopy goes on reading the source and writing it into the part
+  for about 2^63 bytes, unchecked by any quota, tying up its request and
+  the cluster's capacity. The requester needs s3:PutObject on a destination
+  and s3:GetObject on a source.
 - **Releases:** v19.2.6 and v20.2.4.
 - **rgw-go:** does not reproduce it: a first bound of 2^63 or more is 416
   InvalidRange before the op authorizes (`ParseCopySourceRange`,
   `internal/op/multipartxml.go`; `docs/differences.md`, "A copy-source range
   past 2^63 answers 416").
 - **Upstream:** reported to the Ceph security team (security@ceph.io) on
-  2026-10-07; awaiting response. rgw-bug-reproduction's prior-art search
-  names [ceph/ceph#32487](https://github.com/ceph/ceph/pull/32487), which
+  2026-10-07; awaiting response. A prior-art search names
+  [ceph/ceph#32487](https://github.com/ceph/ceph/pull/32487), which
   covers only the parse's digit check, and relates it to
   [#71458](https://tracker.ceph.com/issues/71458), CVE-2025-48052, an
   UploadPartCopy crash on a copy source's url escape: the same op, a
@@ -12478,9 +12465,8 @@ Every new entry adds its row to this table, in document order.
 ## RGWOp::read_all_input ignores its allow_chunked argument
 
 - **Kind:** defect, latent and benign (triage estimate CVSS 0): the
-  callers' argument has no effect, a conformance defect. Confirmed by
-  rgw-bug-reproduction on 2026-10-07. Unreproduced: derived from the
-  source.
+  callers' argument has no effect, a conformance defect. Confirmed in
+  triage on 2026-10-07. Unreproduced: derived from the source.
 - **Evidence:** paths are under `src/rgw/`.
   - `RGWOp::read_all_input(s, max_len, allow_chunked)` calls
     `rgw_rest_read_all_input(s, max_len)` without its third argument, whose
@@ -12524,9 +12510,9 @@ Every new entry adds its row to this table, in document order.
   radosgw does (`internal/op/parambody.go`), and the S3 handlers'
   `readParamBody` for the bodies they read, PutPublicAccessBlock's and
   PutBucketWebsite's among them (`internal/s3/bucket.go`).
-- **Upstream:** none. rgw-bug-reproduction's prior-art search found no
-  report or fix; [#81230](https://tracker.ceph.com/issues/81230), on the
-  same function's payload hash, is unrelated. The fix is a cleanup that
+- **Upstream:** none. A prior-art search found no report or fix;
+  [#81230](https://tracker.ceph.com/issues/81230), on the same
+  function's payload hash, is unrelated. The fix is a cleanup that
   forwards `allow_chunked`.
 - **Found:** phase 1 unit P, Task 8, 2026-10-07, transcribing
   CompleteMultipartUpload's body read; derived from the source, not
@@ -12535,8 +12521,8 @@ Every new entry adds its row to this table, in document order.
 ## Removing an account's root user leaves its name in the account's users index
 
 - **Kind:** defect, unfixed at v19.2.6 and v20.2.4: a leaked index entry.
-  Not security-relevant (triage estimate CVSS 0, rgw-bug-reproduction,
-  2026-10-07). Unreproduced: derived from the source.
+  Not security-relevant (triage estimate CVSS 0, 2026-10-07).
+  Unreproduced: derived from the source.
 - **Evidence:** paths are under `src/rgw/services/`; each pair of lines is
   v19.2.6's, then v20.2.4's.
   - `account_users_link` decides when a user write links the user into
@@ -12582,9 +12568,9 @@ Every new entry adds its row to this table, in document order.
   `docs/differences.md`, "The admin user routes answer store failures, and
   keep the account users index clean where radosgw leaves entries
   behind").
-- **Upstream:** none. rgw-bug-reproduction's prior-art search found no
-  report or fix; the three trackers above report distinct siblings. The
-  fix is to unlink the root user's name too.
+- **Upstream:** none. A prior-art search found no report or fix; the
+  three trackers above report distinct siblings. The fix is to unlink
+  the root user's name too.
 - **Found:** phase 1 unit N, Task 4, 2026-10-07, reading
   `remove_user_info` for the admin API's user removal; derived from the
   source, not reproduced.
@@ -12592,10 +12578,10 @@ Every new entry adds its row to this table, in document order.
 ## radosgw cannot remove an account user whose users index entry is gone
 
 - **Kind:** defect, unfixed at v19.2.6 and v20.2.4: a user that can no
-  longer be removed. Not security-relevant (rgw-bug-reproduction,
-  2026-10-07): it fails closed, the admin's removal answering an error.
-  The lost race taken as success, below, is upstream's intent, not this
-  defect. Unreproduced: derived from the source.
+  longer be removed. Not security-relevant (triage, 2026-10-07): it
+  fails closed, the admin's removal answering an error. The lost race
+  taken as success, below, is upstream's intent, not this defect.
+  Unreproduced: derived from the source.
 - **Evidence:** paths are under `src/rgw/`; each pair of lines is
   v19.2.6's, then v20.2.4's.
   - `remove_user_info` removes the key, Swift and email indexes and the
@@ -12630,9 +12616,9 @@ Every new entry adds its row to this table, in document order.
   the user (`RemoveUser`, `internal/op/adminuser.go`; `docs/differences.md`,
   "The admin user routes answer store failures, and keep the account
   users index clean where radosgw leaves entries behind").
-- **Upstream:** none. rgw-bug-reproduction's triage found no report or fix
-  of the unlink's missing ENOENT tolerance. The fix would tolerate ENOENT
-  there, as the group unlinks do.
+- **Upstream:** none. Triage found no report or fix of the unlink's
+  missing ENOENT tolerance. The fix would tolerate ENOENT there, as the
+  group unlinks do.
 - **Found:** review of phase 1 unit N, Task 4, 2026-10-07, reading
   `remove_user_info` for the user removal's retry; derived from the
   source, not reproduced.
@@ -12642,9 +12628,9 @@ Every new entry adds its row to this table, in document order.
 - **Kind:** defect, security-relevant (a cross-user secret disclosure),
   unfixed at v19.2.6 and v20.2.4 and on ceph main at 8aa24c51928
   (2026-10-30).
-  Confirmed by rgw-bug-reproduction on 2026-10-07; its triage estimate is
-  CVSS 8.1 (CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N), within a range
-  of 6.4 to 8.1.
+  Confirmed in triage on 2026-10-07; the triage estimate is CVSS 8.1
+  (CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N), within a range of 6.4
+  to 8.1.
 - **Evidence:** each pair of lines is v19.2.6's, then v20.2.4's.
   - `user-info-without-keys` is a cap of its own, grantable without
     `users` (`RGWUserCaps::is_valid_cap_type`, `rgw_common.cc:2099`;
@@ -12681,8 +12667,8 @@ Every new entry adds its row to this table, in document order.
   `docs/differences.md`, "The admin user document withholds the Swift
   TempURL keys with the other keys").
 - **Upstream:** reported to the Ceph security team (security@ceph.io) on
-  2026-10-07; awaiting response. rgw-bug-reproduction's prior-art search
-  found no report or fix.
+  2026-10-07; awaiting response. A prior-art search found no report or
+  fix.
 - **Found:** phase 1 unit N, Task 4, 2026-10-07, in a security review of
   the admin user document; derived from the source, not reproduced.
 
@@ -12690,8 +12676,7 @@ Every new entry adds its row to this table, in document order.
 
 - **Kind:** defect, unfixed at v19.2.6 and v20.2.4: a user that can no
   longer be removed. Not security-relevant (triage estimate CVSS 0,
-  rgw-bug-reproduction, 2026-10-07): it fails closed. Unreproduced: derived
-  from the source.
+  2026-10-07): it fails closed. Unreproduced: derived from the source.
 - **Evidence:** paths are under `src/rgw/driver/rados/`; each pair of lines
   is v19.2.6's, then v20.2.4's.
   - `RadosBucket::remove` deletes the bucket (`rgw_sal_rados.cc:445`;
@@ -12728,16 +12713,16 @@ Every new entry adds its row to this table, in document order.
   `execute_remove` skip a listed bucket whose name no longer holds the listed
   instance, so `user rm --purge-data` no longer answers NoSuchUser. A removal
   without purge-data still refuses with EEXIST while the entry is there.
-  rgw-bug-reproduction's triage found no earlier report or fix.
+  Triage found no earlier report or fix.
 - **Found:** re-review of phase 1 unit N, Task 4, 2026-10-07, reading the
   user removal's bucket loop; derived from the source, not reproduced.
 
 ## radosgw stores request credentials as object attrs
 
 - **Kind:** defect, informational: a defense-in-depth gap, not
-  security-relevant across principals. rgw-bug-reproduction's triage found
-  the attrs stored but readable by no principal through S3. Unreproduced:
-  derived from the source.
+  security-relevant across principals. Triage found the attrs stored but
+  readable by no principal through S3. Unreproduced: derived from the
+  source.
 - **Evidence:** paths are under `src/rgw/`; each pair of lines is v19.2.6's,
   then v20.2.4's.
   - `req_info::init_meta_info` files every header whose name starts with
@@ -12787,16 +12772,15 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#63794](https://github.com/ceph/ceph/pull/63794) on main (merge
   7e15bef2403; still excluded at 8aa24c51928, 2026-10-30) and its
   Tentacle backport [ceph/ceph#69277](https://github.com/ceph/ceph/pull/69277);
-  it has no Squid backport. Found by rgw-bug-reproduction's prior-art
-  search.
+  it has no Squid backport. Found by a prior-art search.
 - **Found:** phase 1 unit W, Task 11, 2026-10-07, transcribing
   `rgw_get_request_metadata` at both tags; derived from the source, not
   reproduced; already known upstream, so not a finding of ours.
 
 ## radosgw's CopyObject stores an object lock on a bucket without object lock
 
-- **Kind:** defect, not security-relevant (rgw-bug-reproduction's triage
-  estimate CVSS 0). Unreproduced: derived from the source.
+- **Kind:** defect, not security-relevant (triage estimate CVSS 0).
+  Unreproduced: derived from the source.
 - **Evidence:** paths are under `src/rgw/`; each pair of lines is v19.2.6's,
   then v20.2.4's.
   - PutObject and CreateMultipartUpload refuse a retention or a legal hold
@@ -12829,11 +12813,11 @@ Every new entry adds its row to this table, in document order.
   400 InvalidRequest, as PutObject does (`objectLock`,
   `internal/s3/putobject.go`; `docs/differences.md`, "CopyObject refuses an
   object lock on a bucket without object lock").
-- **Upstream:** rgw-bug-reproduction's triage on 2026-10-07 found no
-  report or fix. Since then [#82248](https://tracker.ceph.com/issues/82248),
-  filed 2026-10-28 for POST object's lock fields, reports this case beside
-  it, and [ceph/ceph#73214](https://github.com/ceph/ceph/pull/73214), open,
-  gates CopyObject's object-lock headers on `obj_lock_enabled()` in its
+- **Upstream:** triage on 2026-10-07 found no report or fix. Since then
+  [#82248](https://tracker.ceph.com/issues/82248), filed 2026-10-28 for
+  POST object's lock fields, reports this case beside it, and
+  [ceph/ceph#73214](https://github.com/ceph/ceph/pull/73214), open, gates
+  CopyObject's object-lock headers on `obj_lock_enabled()` in its
   `get_params`, as PutObject's are; both found 2026-11-11 by task L5b's
   prior-art search.
 - **Found:** phase 1 unit W, Task 11, 2026-10-07, comparing PutObject's and
@@ -12845,9 +12829,8 @@ Every new entry adds its row to this table, in document order.
   back, and a Swift key can be stored with an empty secret that an empty
   `X-Auth-Key` matches. Unfixed at v19.2.6 and v20.2.4 and on ceph main at
   8aa24c51928 (2026-10-30).
-  rgw-bug-reproduction confirmed it on 2026-10-07; its triage estimates
-  are CVSS 6.5 for the revival and about 6.5 (9.1 in theory) for the
-  empty secret.
+  Triage confirmed it on 2026-10-07; its estimates are CVSS 6.5 for the
+  revival and about 6.5 (9.1 in theory) for the empty secret.
 - **Evidence:** paths are under `src/rgw/`; each pair of lines is
   v19.2.6's, then v20.2.4's, and the code is the same at both.
   - `RGWAccessKeyPool::modify_key` copies an S3 key it modifies from the
@@ -12911,18 +12894,18 @@ Every new entry adds its row to this table, in document order.
   2026-10-12; awaiting response. We filed [#83778](https://tracker.ceph.com/issues/83778),
   whose fix, [ceph/ceph#74545](https://github.com/ceph/ceph/pull/74545), is open: the
   modify starts from the stored Swift key, and TempAuth refuses a key whose
-  stored secret is empty. rgw-bug-reproduction classified it on 2026-10-07.
+  stored secret is empty. Triage classified it on 2026-10-07.
 - **Found:** phase 1 unit N, Task 5, 2026-10-07, transcribing
   `RGWAccessKeyPool` for the admin key and subuser routes; derived from
-  the source, and confirmed by rgw-bug-reproduction.
+  the source, and confirmed in triage.
 
 ## radosgw's quota set stores garbage for an unparsable max-size-kb
 
 - **Kind:** defect, non-security and fail-open: input radosgw cannot
   read, or a size that overflows, sets an unintended or unlimited quota
-  and answers 200. Unfixed at v19.2.6 and v20.2.4. rgw-bug-reproduction
-  triaged it on 2026-10-07 (CVSS 0: reachable only through the
-  `users=write` admin quota route, crossing no privilege boundary).
+  and answers 200. Unfixed at v19.2.6 and v20.2.4. It was triaged on
+  2026-10-07 (CVSS 0: reachable only through the `users=write` admin
+  quota route, crossing no privilege boundary).
 - **Evidence:** paths are under `src/rgw/`; each pair of lines is
   v19.2.6's, then v20.2.4's.
   - `RGWOp_Quota_Set::execute`, setting one quota from the arguments,
@@ -12958,7 +12941,7 @@ Every new entry adds its row to this table, in document order.
   `internal/op/adminuser_sub.go`; `Quota.UnmarshalJSON`,
   `internal/meta/quota_json.go`; `docs/differences.md`, "The admin key,
   subuser, caps and quota routes differ from radosgw in seven ways").
-- **Upstream:** pending: rgw-bug-reproduction classified it on 2026-10-07
+- **Upstream:** pending: triage classified it on 2026-10-07
   (non-security, fail-open); no prior art.
 - **Found:** phase 1 unit N, Task 5, 2026-10-07, transcribing the quota
   set's argument handling; the overflow in the task's review; derived
@@ -13013,15 +12996,15 @@ Every new entry adds its row to this table, in document order.
   than read as true (`flags` and `runChecked`, `internal/admin/user.go`;
   `createKey`, `internal/admin/user_sub.go`; `docs/differences.md`, "The
   admin user routes refuse a boolean argument they cannot parse").
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** review of phase 1 unit N, Task 5, 2026-10-07, reading the key
   create's argument handling; derived from the source, not reproduced.
 
 ## radosgw lets another user take an inactive access key's id
 
-- **Kind:** defect, non-security (rgw-bug-reproduction: BENIGN), unfixed
-  at v19.2.6 and v20.2.4: a key id whose holder cannot reactivate it.
-  Unreproduced: derived from the source.
+- **Kind:** defect, non-security (triage: BENIGN), unfixed at v19.2.6
+  and v20.2.4: a key id whose holder cannot reactivate it. Unreproduced:
+  derived from the source.
 - **Evidence:** each pair of lines is v19.2.6's, then v20.2.4's.
   - An access key's `users.keys` index object exists only while the key
     is active: `PutOperation::complete` writes it for active keys
@@ -13058,8 +13041,8 @@ Every new entry adds its row to this table, in document order.
   second user at any time, as it does without rgw-go, and writes no entry
   for it (`docs/differences.md`, "The admin key, subuser, caps and quota
   routes differ from radosgw in seven ways").
-- **Upstream:** pending: rgw-bug-reproduction classified it on 2026-10-08
-  (benign, non-security); no prior art.
+- **Upstream:** pending: triage classified it on 2026-10-08 (benign,
+  non-security); no prior art.
 - **Found:** review of phase 1 unit N, Task 5, 2026-10-07; derived from
   the source, not reproduced.
 
@@ -13094,7 +13077,7 @@ Every new entry adds its row to this table, in document order.
   against the object's own ACL and then answers NoSuchUpload
   (`internal/op/listparts.go`), and the s3 handler reads `max-parts`
   without regard to the upload id (`listParts`, `internal/s3/multipart.go`).
-- **Upstream:** pending: rgw-bug-reproduction will classify it.
+- **Upstream:** pending: triage will classify it.
 - **Found:** review of phase 1 unit P, Task 9, 2026-10-08, transcribing
   `RGWListMultipart_ObjStore::get_params`; derived from the source, not
   reproduced.
@@ -13131,7 +13114,7 @@ Every new entry adds its row to this table, in document order.
   use the matched name rather than the raw `rgw_dns_name` list.
 - **rgw-go:** reproduces it, so both gateways write the same document
   (`completeLocation`, `internal/s3/multipart.go`).
-- **Upstream:** pending: rgw-bug-reproduction will classify it.
+- **Upstream:** pending: triage will classify it.
 - **Found:** review of phase 1 unit P, Task 9, 2026-10-08, transcribing
   `compute_domain_uri`; derived from the source, not reproduced.
 
@@ -13139,8 +13122,8 @@ Every new entry adds its row to this table, in document order.
 
 - **Kind:** defect, unfixed at v19.2.6 and v20.2.4: a retried write runs
   under the authorization its request was given before the write it lost
-  to. Classification pending: rgw-bug-reproduction will classify it.
-  Unreproduced: derived from the source.
+  to. Classification pending: triage will classify it. Unreproduced:
+  derived from the source.
 - **Evidence:** paths are under `src/rgw/`; each pair of lines is v19.2.6's,
   then v20.2.4's.
   - `rgw_process_authenticated` runs the op's `verify_permission` once,
@@ -13221,7 +13204,7 @@ Every new entry adds its row to this table, in document order.
   `internal/op/cors.go`) and Put and DeleteBucketOwnershipControls
   (`op.PutBucketOwnershipControls` and `op.DeleteBucketOwnershipControls`,
   `internal/op/ownership.go`).
-- **Upstream:** pending: rgw-bug-reproduction will classify it.
+- **Upstream:** pending: triage will classify it.
 - **Found:** review of phase 1 unit X, Task 5, 2026-10-07, re-authorizing
   rgw-go's retried bucket writes; derived from the source, not reproduced.
 
@@ -13272,7 +13255,7 @@ Every new entry adds its row to this table, in document order.
   link reads the target name's entry point first and refuses with EEXIST when
   it names a different bucket id, which also covers "[radosgw's bucket link by
   bucket id takes the name from the live bucket](#radosgws-bucket-link-by-bucket-id-takes-the-name-from-the-live-bucket)",
-  below. rgw-bug-reproduction classified it on 2026-10-08.
+  below. Triage classified it on 2026-10-08.
 - **Found:** phase 1 unit N, Task 6, 2026-10-08, reading the admin bucket
   routes; derived from the source, not reproduced.
 
@@ -13325,8 +13308,8 @@ Every new entry adds its row to this table, in document order.
   [#83780](https://tracker.ceph.com/issues/83780), whose pull request,
   [ceph/ceph#74586](https://github.com/ceph/ceph/pull/74586), is open: it removes the old
   instance first, checked against the version `link()` read, and rolls the new
-  name back when that fails. rgw-bug-reproduction classified it on 2026-10-08
-  (transient; heals on retry).
+  name back when that fails. Triage classified it on 2026-10-08 (transient;
+  heals on retry).
 - **Found:** phase 1 unit N, Task 6, 2026-10-08, reading the admin bucket
   routes; derived from the source, not reproduced.
 
@@ -13412,8 +13395,8 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#74586](https://github.com/ceph/ceph/pull/74586), is open: the old instance
   is removed first, checked against the version `link()` read, so a config
   write through the old name that lands in between is not lost. The retry-path
-  evidence above was found after that report and passed to
-  rgw-bug-reproduction as an addendum.
+  evidence above was found after that report and passed on for disclosure as
+  an addendum.
 - **Found:** phase 1 closing review, an unverified lead traced in
   follow-up X40, 2026-10-12, reading the admin bucket rename; the retry
   path in follow-up X42, 2026-10-12; derived from the source, not
@@ -13446,7 +13429,7 @@ Every new entry adds its row to this table, in document order.
   the account's tenant (`LinkBucket.Execute`, `internal/op/adminbucket.go`;
   `docs/differences.md`, "Bucket link and unlink write differently from
   radosgw").
-- **Upstream:** pending: rgw-bug-reproduction will classify it.
+- **Upstream:** pending: triage will classify it.
 - **Found:** phase 1 unit N, Task 6, 2026-10-08, reading the admin bucket
   routes; derived from the source, not reproduced.
 
@@ -13477,7 +13460,7 @@ Every new entry adds its row to this table, in document order.
   (`BucketInfo.Execute`, `internal/op/adminbucket.go`; `docs/differences.md`,
   "The admin bucket info reports a bucket named tenant/name whatever the
   uid's tenant").
-- **Upstream:** pending: rgw-bug-reproduction classified it on 2026-10-12
+- **Upstream:** pending: triage classified it on 2026-10-12
   (non-security).
 - **Found:** phase 1 unit N, Task 6, 2026-10-08, reading the admin bucket
   routes; derived from the source, not reproduced.
@@ -13506,7 +13489,7 @@ Every new entry adds its row to this table, in document order.
   (`RemoveBucketAdmin.Execute`, `internal/op/adminbucket.go`;
   `docs/differences.md`, "The other admin bucket routes differ from radosgw
   in three ways").
-- **Upstream:** pending: rgw-bug-reproduction will classify it.
+- **Upstream:** pending: triage will classify it.
 - **Found:** phase 1 unit N, Task 6, 2026-10-08, reading the admin bucket
   routes; derived from the source, not reproduced.
 
@@ -13555,15 +13538,15 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#74528](https://github.com/ceph/ceph/pull/74528), open, reads the target
   name's entry point first and refuses a link, one made with `--bucket-id`
   included, whose target name holds a different bucket id.
-  rgw-bug-reproduction will classify it.
+  Triage will classify it.
 - **Found:** review of phase 1 unit N, Task 6, 2026-10-08; derived from
   the source, not reproduced.
 
 ## radosgw's stale-instance cleanup purges a live bucket's index
 
-- **Kind:** defect, non-security (rgw-bug-reproduction's triage,
-  2026-10-12); unfixed at v19.2.6 and v20.2.4: data loss through an
-  operator command. Unreproduced: derived from the source.
+- **Kind:** defect, non-security (triage, 2026-10-12); unfixed at
+  v19.2.6 and v20.2.4: data loss through an operator command.
+  Unreproduced: derived from the source.
 - **Evidence:** paths are under `src/rgw/`; each pair of lines is
   v19.2.6's, then v20.2.4's.
   - `process_stale_instances` hands `get_stale_instances`
@@ -13611,7 +13594,7 @@ Every new entry adds its row to this table, in document order.
   is removed from the zone's domain root pool with `rados rm`
   (`docs/differences.md`, "Bucket link and unlink write differently from
   radosgw").
-- **Upstream:** pending: rgw-bug-reproduction classified it on 2026-10-12
+- **Upstream:** pending: triage classified it on 2026-10-12
   (non-security).
 - **Found:** review of phase 1 unit N, Task 6, 2026-10-08; derived from
   the source, not reproduced.
@@ -13619,9 +13602,9 @@ Every new entry adds its row to this table, in document order.
 ## radosgw's beast frontend passes Boost error codes off as errno
 
 - **Kind:** defect, unfixed at v19.2.6 and v20.2.4. Not security-relevant
-  (rgw-bug-reproduction's triage, 2026-10-12): an error mismapped for the
-  request whose connection failed, and no stored data is affected.
-  Unreproduced: derived from the source and the Boost headers.
+  (triage, 2026-10-12): an error mismapped for the request whose
+  connection failed, and no stored data is affected. Unreproduced:
+  derived from the source and the Boost headers.
 - **Evidence:** paths are under `src/rgw/` and hold at v19.2.6 and v20.2.4
   unless a second line number is given.
   - The beast frontend's `write_data` and `recv_body` throw
@@ -13663,7 +13646,7 @@ Every new entry adds its row to this table, in document order.
   `io.ErrUnexpectedEOF`, which rgw-go answers 400 RequestTimeout
   (`bodyErr`, `internal/driver/stripe.go`; `docs/differences.md`, "A body
   cut short is 400 RequestTimeout").
-- **Upstream:** pending: rgw-bug-reproduction classified it on 2026-10-12
+- **Upstream:** pending: triage classified it on 2026-10-12
   (non-security).
 - **Found:** phase 1 unit X, Task 3, 2026-10-08, reading what radosgw does
   for a client that disconnects; confirmed against the Boost headers in its
@@ -13672,8 +13655,8 @@ Every new entry adds its row to this table, in document order.
 ## radosgw's account removal never sees the account's topics
 
 - **Kind:** defect, unfixed at v19.2.6 and v20.2.4: an account removed
-  while it still owns topics. Classification pending: rgw-bug-reproduction
-  will classify it. Unreproduced: derived from the source.
+  while it still owns topics. Classification pending: triage will classify
+  it. Unreproduced: derived from the source.
 - **Evidence:** paths are under `src/rgw/`; a line stands at both tags
   unless a pair is given, v19.2.6's then v20.2.4's.
   - A topic an account owns is linked into the account's index object
@@ -13708,7 +13691,7 @@ Every new entry adds its row to this table, in document order.
   `docs/differences.md`, "The admin account routes and the RADOS account
   store differ from radosgw"). It is stricter than radosgw there: a
   removal radosgw lets through answers 409.
-- **Upstream:** pending: rgw-bug-reproduction will classify it.
+- **Upstream:** pending: triage will classify it.
 - **Found:** phase 1 unit N, Task 7, 2026-10-08, reading
   `rgw::account::remove` for the admin API's account removal; derived from
   the source, not reproduced.
@@ -13716,8 +13699,8 @@ Every new entry adds its row to this table, in document order.
 ## radosgw's account quota set wraps a size past 2 GiB and defaults what it cannot parse
 
 - **Kind:** defect, unfixed at v20.2.4: a quota stored other than the one
-  asked for, sometimes none. Classification pending: rgw-bug-reproduction
-  will classify it. Unreproduced: derived from the source.
+  asked for, sometimes none. Classification pending: triage will classify
+  it. Unreproduced: derived from the source.
 - **Evidence:** paths are under `src/rgw/` at v20.2.4; v19.2.6 has no
   account quota op (PUT `/admin/account?quota` runs the plain modify
   there).
@@ -13754,15 +13737,15 @@ Every new entry adds its row to this table, in document order.
   `internal/admin/account.go`; `ModifyAccount`,
   `internal/op/adminaccount.go`; `docs/differences.md`, "The admin account
   routes and the RADOS account store differ from radosgw").
-- **Upstream:** pending: rgw-bug-reproduction will classify it.
+- **Upstream:** pending: triage will classify it.
 - **Found:** phase 1 unit N, Task 7, 2026-10-08, writing the Tentacle
   account quota route; derived from the source, not reproduced.
 
 ## radosgw's account removal deletes a name redirect another account holds
 
 - **Kind:** defect, unfixed at v19.2.6 and v20.2.4: a removal that frees a
-  name a live account holds. Classification pending: rgw-bug-reproduction
-  will classify it. Unreproduced: derived from the source.
+  name a live account holds. Classification pending: triage will classify
+  it. Unreproduced: derived from the source.
 - **Evidence:** `src/rgw/driver/rados/account.cc` is the same at v19.2.6
   and v20.2.4 through these lines.
   - `account::write` checks a new name by reading its redirect object
@@ -13817,15 +13800,15 @@ Every new entry adds its row to this table, in document order.
   create never succeeds while it stands; one is left per lost race or
   stopped create, and the 409 names no id, so one with a generated id is
   found only by listing. The operator removes it by id.
-- **Upstream:** pending: rgw-bug-reproduction will classify it.
+- **Upstream:** pending: triage will classify it.
 - **Found:** phase 1 unit N, Task 7, 2026-10-08, writing the RADOS
   driver's account removal; derived from the source, not reproduced.
 
 ## A stopped account removal or rename blocks the name and email for good
 
 - **Kind:** defect, unfixed at v19.2.6 and v20.2.4: a name or email no
-  account can take again. Classification pending: rgw-bug-reproduction
-  will classify it. Unreproduced: derived from the source.
+  account can take again. Classification pending: triage will classify
+  it. Unreproduced: derived from the source.
 - **Evidence:** `src/rgw/driver/rados/account.cc` is the same at v19.2.6
   and v20.2.4 through these lines.
   - `account::remove` deletes the account object first, then the name and
@@ -13867,7 +13850,7 @@ Every new entry adds its row to this table, in document order.
   `GetAccountByEmail`, `internal/driver/account.go`; `docs/differences.md`,
   "The admin account routes and the RADOS account store differ from
   radosgw").
-- **Upstream:** pending: rgw-bug-reproduction will classify it.
+- **Upstream:** pending: triage will classify it.
 - **Found:** phase 1 unit N, Task 7, 2026-10-08, making the RADOS
   driver's account writes retry-safe; derived from the source, not
   reproduced.
@@ -13876,8 +13859,7 @@ Every new entry adds its row to this table, in document order.
 
 - **Kind:** defect, unfixed at v19.2.6 and v20.2.4: a user that names an
   account its removal no longer sees. Classification pending:
-  rgw-bug-reproduction will classify it. Unreproduced: derived from the
-  source.
+  triage will classify it. Unreproduced: derived from the source.
 - **Evidence:** paths are under `src/rgw/services/`; each pair of lines is
   v19.2.6's, then v20.2.4's.
   - `PutOperation::put` stores the user (`svc_user_rados.cc:295-307`;
@@ -13915,7 +13897,7 @@ Every new entry adds its row to this table, in document order.
   user that is gone, which every reader skips, or one naming a member
   under its old name, which holds off only the account's removal its
   membership holds off anyway.
-- **Upstream:** pending: rgw-bug-reproduction will classify it.
+- **Upstream:** pending: triage will classify it.
 - **Found:** review of phase 1 unit N, Task 7, 2026-10-08, reading the
   admin API's user writes for account membership; derived from the
   source, not reproduced.
@@ -13924,8 +13906,7 @@ Every new entry adds its row to this table, in document order.
 
 - **Kind:** defect, unfixed at v19.2.6 and v20.2.4: an admin's typo or an
   oversized value lifts an account limit. Classification pending:
-  rgw-bug-reproduction will classify it. Unreproduced: derived from the
-  source.
+  triage will classify it. Unreproduced: derived from the source.
 - **Evidence:** paths are under `src/rgw/`; a line stands at both tags
   unless a pair is given, v19.2.6's then v20.2.4's.
   - `RGWOp_Account_Create` and `RGWOp_Account_Modify` read `max-users`,
@@ -13957,7 +13938,7 @@ Every new entry adds its row to this table, in document order.
   (`accountParams`, `internal/admin/account.go`; `docs/differences.md`,
   "The admin account routes and the RADOS account store differ from
   radosgw").
-- **Upstream:** pending: rgw-bug-reproduction will classify it.
+- **Upstream:** pending: triage will classify it.
 - **Found:** review of phase 1 unit N, Task 7, 2026-10-08, reading the
   account routes' argument handling; derived from the source, not
   reproduced.
@@ -13968,15 +13949,14 @@ Every new entry adds its row to this table, in document order.
   whose versioning was never enabled, a write naming the null version
   links the key as a versioned object, and leaves the plain key's earlier
   entry out of step with the head it names. Possibly security-relevant:
-  rgw-bug-reproduction's triage (2026-10-27) rates it yes, low. A
-  public-write grant lets an anonymous requester add objects the owner
-  can delete; this defect lets one leave state no S3 request clears,
-  with recovery admin-only and the bucket's stats and quota inflated,
-  harm beyond what the grant allows. That recovery is admin-only was
-  observed at v20.2.4 by rgw-bug-reproduction's run of 2026-10-27,
-  version-named deletes included (below); at v19.2.7 it rests on the
-  source, the same lines holding there. It is low as it costs
-  availability alone, reads no data, and needs a bucket anyone may
+  triage (2026-10-27) rates it yes, low. A public-write grant lets an
+  anonymous requester add objects the owner can delete; this defect lets
+  one leave state no S3 request clears, with recovery admin-only and the
+  bucket's stats and quota inflated, harm beyond what the grant allows.
+  That recovery is admin-only was observed at v20.2.4 by the triage run
+  of 2026-10-27, version-named deletes included (below); at v19.2.7 it
+  rests on the source, the same lines holding there. It is low as it
+  costs availability alone, reads no data, and needs a bucket anyone may
   write. An anonymous PutObject reaches it: the request's key takes the
   query's `versionId` for every request
   ([rgw_rest_s3.cc:4976-4985](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L4976-L4985) at v19.2.7,
@@ -13998,16 +13978,16 @@ Every new entry adds its row to this table, in document order.
   bucket never versioned deletes each key a plain listing names by its
   name alone, then left the bucket not empty: its DeleteBucket answered
   BucketNotEmpty after the test's teardown and again after a later
-  test's. rgw-bug-reproduction's run on v20.2.4 (2026-10-27) went
-  further. Its versions listing named `k` twice, both
-  `VersionId=null`, of 39 and 20 bytes. A plain DELETE of `k`, then a
-  DELETE of `k?versionId=null` once per duplicate, each answered 204
-  and changed nothing, over two passes, and DeleteBucket still answered
-  409 BucketNotEmpty. `radosgw-admin bucket check --fix` changed
-  nothing, `bucket check olh` and `bucket check unlinked` refuse a
-  bucket that is not versioned, and only `bucket rm --purge-objects`
-  removed it. The mechanism, which rgw-bug-reproduction traced at ceph
-  main (its lines 7003 to 7005 of rgw_rados.cc; at 8aa24c51928, 2026-10-30,
+  test's. The triage run on v20.2.4 (2026-10-27) went further. Its
+  versions listing named `k` twice, both `VersionId=null`, of 39 and 20
+  bytes. A plain DELETE of `k`, then a DELETE of `k?versionId=null` once
+  per duplicate, each answered 204 and changed nothing, over two passes,
+  and DeleteBucket still answered 409 BucketNotEmpty. `radosgw-admin
+  bucket check --fix` changed nothing, `bucket check olh` and `bucket
+  check unlinked` refuse a bucket that is not versioned, and only `bucket
+  rm --purge-objects` removed it. The mechanism, which triage traced at
+  ceph main (its lines 7003 to 7005 of rgw_rados.cc; at 8aa24c51928,
+  2026-10-30,
   [rgw_rados.cc:7058-7060](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/driver/rados/rgw_rados.cc#L7058-L7060))
   and which holds at both floors: S3 names both the empty instance and the
   instance `null` as
@@ -14178,23 +14158,22 @@ Every new entry adds its row to this table, in document order.
   OLH, so the bucket matched neither radosgw's result nor an unversioned
   write's. One naming another version wrote that instance without
   radosgw's versioned op (F12's task review, 2026-10-14).
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 1 follow-up X13, 2026-10-08, reading what radosgw does
   with `versionId=null` on a bucket never versioned; confirmed in its
   review. The completion's path: F12's task review, 2026-10-14; the OLH
   link: F14's task review, 2026-10-14. Reproduced by phase 2 task V11,
   2026-10-27, through its s3-test on both releases; the version-named
-  deletes and the admin-only recovery by rgw-bug-reproduction on
-  v20.2.4 the same day.
+  deletes and the admin-only recovery in the triage run on v20.2.4 the
+  same day.
 
 ## radosgw's bucket instance metadata put overwrites unguarded on Tentacle
 
 - **Kind:** defect, unfixed at v20.2.4, a regression from v19.2.6: a
   metadata put of a bucket instance overwrites what another write stored
   after the put read the instance. Not security-relevant
-  (rgw-bug-reproduction's triage, 2026-10-12): a lost update that only an
-  admin's or sync's metadata put causes. Unreproduced: derived from the
-  source.
+  (triage, 2026-10-12): a lost update that only an admin's or sync's
+  metadata put causes. Unreproduced: derived from the source.
 - **Evidence:** paths are under `src/`.
   - `RGWMetadataManager::put` builds a fresh version tracker and sets only
     its write version, from the document's `ver` (`rgw/rgw_metadata.cc:316-325`
@@ -14226,7 +14205,7 @@ Every new entry adds its row to this table, in document order.
   (`putInstance`, `internal/driver/metadata_instance.go`;
   `docs/differences.md`, "The metadata sections write only what keeps a
   user or bucket whole").
-- **Upstream:** pending: rgw-bug-reproduction classified it on 2026-10-12
+- **Upstream:** pending: triage classified it on 2026-10-12
   (non-security).
 - **Found:** phase 1 unit N, Task 8, 2026-10-08, comparing the two
   releases' metadata handlers; derived from the source, not reproduced.
@@ -14321,9 +14300,8 @@ Every new entry adds its row to this table, in document order.
   decodes `obj_lock` only when the document's flags enable object lock,
   so a document without `BUCKET_OBJ_LOCK_ENABLED` still turns object lock
   off, and one with the flag but without `obj_lock` still resets the rule.
-  rgw-bug-reproduction's triage, 2026-10-12, found the prior art. The
-  residual, whose fix belongs on main: pending; sent to the project's
-  bug-reproduction triage.
+  Triage, 2026-10-12, found the prior art. The residual, whose fix belongs
+  on main: pending; sent for reproduction and disclosure.
 - **Found:** phase 1 unit N, Task 8, 2026-10-08, writing the bucket
   instance's JSON decoder; derived from the source, not reproduced. The
   residual: phase 2 planning, the Squid floor's move to v19.2.7,
@@ -14336,8 +14314,8 @@ Every new entry adds its row to this table, in document order.
   instance metadata put sets every attr its document names on the object,
   whatever its name, in the op that sets the object's version, so an attr
   named `ceph.objclass.version` replaces that version. Not
-  security-relevant (rgw-bug-reproduction's triage, 2026-10-12): only a
-  holder of `metadata=write`, or metadata sync, writes such a document.
+  security-relevant (triage, 2026-10-12): only a holder of
+  `metadata=write`, or metadata sync, writes such a document.
   Unreproduced: derived from the source.
 - **Evidence:** paths are under `src/`; a pair of line numbers is
   v19.2.6's then v20.2.4's.
@@ -14387,7 +14365,7 @@ Every new entry adds its row to this table, in document order.
   attr outside `user.rgw.` answers 400 InvalidArgument and writes nothing
   (`RefuseRawAttrs`, `internal/op/metadata.go`; `docs/differences.md`, "The
   metadata sections write only what keeps a user or bucket whole").
-- **Upstream:** pending: rgw-bug-reproduction classified it on 2026-10-12
+- **Upstream:** pending: triage classified it on 2026-10-12
   (non-security).
 - **Found:** review of phase 1 unit N, Task 8, 2026-10-08; derived from the
   source, not reproduced.
@@ -14396,8 +14374,8 @@ Every new entry adds its row to this table, in document order.
 
 - **Kind:** defect, security-relevant, low: an authorization decision on
   one name can govern an object named otherwise (triage estimate CVSS
-  about 2.7-4.3, rgw-bug-reproduction, 2026-10-12). Unreproduced end to
-  end: derived from the source.
+  about 2.7-4.3, 2026-10-12). Unreproduced end to end: derived from the
+  source.
 - **Evidence:** paths are under `src/`; lines are given as v19.2.6's then
   v20.2.4's.
   - radosgw keeps a NUL that a request decodes into a name.
@@ -14602,7 +14580,7 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** reproduces it: `SetObjectAttrs` writes the state's mtime
   plus one nanosecond (`internal/driver/attrs.go`), which the same spec
   measures on rgw-go's write.
-- **Upstream:** pending: rgw-bug-reproduction will classify it.
+- **Upstream:** pending: triage will classify it.
 - **Found:** phase 1 unit W's plan, transcribing `set_obj_attrs`;
   registered and reproduced in unit W, Task 12, 2026-10-08.
 
@@ -14630,7 +14608,7 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** reproduces it: the put window is
   `rgw_put_obj_min_window_size` alone, and the maximum is not read
   (`putWindow`, `internal/driver/writer.go`).
-- **Upstream:** pending: rgw-bug-reproduction will classify it.
+- **Upstream:** pending: triage will classify it.
 - **Found:** phase 1 unit W's plan, sizing the put window; registered in
   unit W, Task 12, 2026-10-08.
 
@@ -14675,7 +14653,7 @@ Every new entry adds its row to this table, in document order.
   the `x-amz-content-sha256` and `x-amz-date` attrs radosgw's carry. It
   stores no header under the six other meta prefixes (`docs/differences.md`,
   "The S3 API reads X-Amz- headers only").
-- **Upstream:** pending: rgw-bug-reproduction will classify it.
+- **Upstream:** pending: triage will classify it.
 - **Found:** phase 1 unit W, Task 11, writing `requestAttrs`; registered and
   reproduced in unit W, Task 12, 2026-10-08.
 
@@ -14819,7 +14797,7 @@ Every new entry adds its row to this table, in document order.
   radosgw left running from before the users existed, `make rgw-go-up`
   wrote `s3tests-root1.buckets` at rgw-go's start, and the same removal
   left it.
-- **Upstream:** pending: rgw-bug-reproduction classified it on 2026-10-12
+- **Upstream:** pending: triage classified it on 2026-10-12
   (non-security).
 - **Found:** a follow-up to phase 1's s3-tests runs, whose cleanup left
   `s3tests-root1.buckets` and `s3tests-root2.buckets` for `make gate` to
@@ -14878,7 +14856,7 @@ Every new entry adds its row to this table, in document order.
   (`removeOrphanParts`, `internal/op/adminbucket_index.go`;
   `docs/differences.md`, "The admin index check's fix keeps the entries of
   an object with an upload in flight").
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 1 unit P, Task 10, 2026-10-11, in the multipart oracle's
   run against a disposable Squid cluster; reproduced on Tentacle the same day.
 
@@ -14926,7 +14904,7 @@ Every new entry adds its row to this table, in document order.
   mtimes as Squid's `check_versions` does, on both releases (`PutMetadata`,
   `internal/op/adminmetadata.go`; `docs/differences.md`, "The admin metadata
   API serves four sections").
-- **Upstream:** pending: rgw-bug-reproduction classified it on 2026-10-12
+- **Upstream:** pending: triage classified it on 2026-10-12
   (non-security).
 - **Found:** phase 1 unit N, Task 9, 2026-10-11, implementing the metadata
   put; derived from the source, not reproduced.
@@ -14966,7 +14944,7 @@ Every new entry adds its row to this table, in document order.
   the default, 1000 (`listUser`, `internal/admin/user.go`;
   `docs/differences.md`, "`GET /admin/user?list` reads an unparsable
   max-entries as 1000").
-- **Upstream:** pending: rgw-bug-reproduction will classify it.
+- **Upstream:** pending: triage will classify it.
 - **Found:** phase 1 unit N, Task 9 review, 2026-10-11, reading the user
   listing's arguments; derived from the source, not reproduced.
 
@@ -15026,7 +15004,7 @@ Every new entry adds its row to this table, in document order.
   keeps the entry, as it keeps every entry of an object with an upload in
   flight (`removeOrphanParts`; `docs/differences.md`, "The admin index
   check's fix keeps the entries of an object with an upload in flight").
-- **Upstream:** pending: rgw-bug-reproduction will classify it.
+- **Upstream:** pending: triage will classify it.
 - **Found:** phase 1 unit N, Task 11, 2026-10-11, emulating Tentacle's
   multipart check; derived from the source, not reproduced.
 
@@ -15069,7 +15047,7 @@ Every new entry adds its row to this table, in document order.
   listing fails the request with its error (`listObjectNames`,
   `internal/op/adminbucket_index.go`; `docs/differences.md`, "Admin
   responses carry a Content-Type on every body").
-- **Upstream:** pending: rgw-bug-reproduction will classify it.
+- **Upstream:** pending: triage will classify it.
 - **Found:** phase 1 unit N, Task 11 review, 2026-10-12, reading the
   object check's loop; derived from the source, not reproduced.
 
@@ -15111,7 +15089,7 @@ Every new entry adds its row to this table, in document order.
   and trims nothing (`getUsage` and `trimUsage`,
   `internal/admin/usage.go`; `docs/differences.md`, "The admin usage
   routes give a date they cannot parse a value of their own").
-- **Upstream:** pending: rgw-bug-reproduction classified it on 2026-10-12
+- **Upstream:** pending: triage classified it on 2026-10-12
   (non-security).
 - **Found:** phase 1 unit N, Task 10, 2026-10-11, reading the usage ops'
   arguments; derived from the source, not reproduced.
@@ -15149,7 +15127,7 @@ Every new entry adds its row to this table, in document order.
 - **Releases:** v19.2.6 and v20.2.4.
 - **rgw-go:** reproduces it (`ReadUsage`, `internal/driver/usageadmin.go`),
   so that both gateways show the same usage.
-- **Upstream:** pending: rgw-bug-reproduction will classify it.
+- **Upstream:** pending: triage will classify it.
 - **Found:** phase 1 unit N, Task 10, 2026-10-11, transcribing
   `read_usage`; derived from the source, not reproduced.
 
@@ -15182,7 +15160,7 @@ Every new entry adds its row to this table, in document order.
 - **Releases:** v19.2.6 and v20.2.4.
 - **rgw-go:** answers the same 200 and limits; it has no op status to
   report the error under.
-- **Upstream:** pending: rgw-bug-reproduction will classify it.
+- **Upstream:** pending: triage will classify it.
 - **Found:** phase 1 unit N, Task 12, 2026-10-12, reading the ratelimit
   op; derived from the source, not reproduced.
 
@@ -15285,7 +15263,7 @@ Every new entry adds its row to this table, in document order.
   writes the period config unguarded (`SetRateLimit`,
   `internal/op/admininfo.go`; `PutPeriodConfig`, `internal/driver/realm.go`),
   so the same races lose the same changes.
-- **Upstream:** pending: rgw-bug-reproduction will classify it.
+- **Upstream:** pending: triage will classify it.
 - **Found:** phase 1 unit N, Task 12 review, 2026-10-12, reading the global
   ratelimit set; derived from the source, not reproduced.
 
@@ -15325,10 +15303,9 @@ Every new entry adds its row to this table, in document order.
   passwords and every endpoint's userinfo replaced, so it also covers "[radosgw
   hands a sync zone's endpoint credentials to any holder of
   zone=read](#radosgw-hands-a-sync-zones-endpoint-credentials-to-any-holder-of-zoneread)".
-  rgw-bug-reproduction's prior-art search found no earlier report or fix for
-  this endpoint and cap. Main is unfixed:
-  `RGWOp_ZoneConfig_Get` still checks `zone=read` alone and dumps the zone
-  parameters
+  A prior-art search found no earlier report or fix for this endpoint and cap.
+  Main is unfixed: `RGWOp_ZoneConfig_Get` still checks `zone=read` alone and
+  dumps the zone parameters
   ([rgw_rest_config.h:28](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_rest_config.h#L28)
   and [rgw_rest_config.cc:47](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_rest_config.cc#L47)
   on main at 8aa24c51928, 2026-10-30), whose dump writes the system key
@@ -15380,7 +15357,7 @@ Every new entry adds its row to this table, in document order.
   `ErrAccountAlreadyExists` through as `ErrBucketAlreadyExists`, radosgw's
   answer (`internal/op/adminaccount.go`), and the admin gate compares the
   two gateways' bodies byte for byte.
-- **Upstream:** pending: rgw-bug-reproduction will classify it.
+- **Upstream:** pending: triage will classify it.
 - **Found:** phase 1 unit N, Task 7, recorded by Task 13, 2026-10-12.
 
 ## radosgw's bucket delete and user purge orphan the objects of a bucket with no zonegroup id
@@ -15436,7 +15413,7 @@ Every new entry adds its row to this table, in document order.
   purge deletes its objects before it removes it (`PurgeBucket`,
   `internal/op/adminpurge.go`; `docs/differences.md`, "A bucket of another
   zonegroup is redirected as radosgw redirects it, and never removed").
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** the follow-up to the phase 1 closing review's finding on
   another zonegroup's bucket, 2026-10-12, reading radosgw's bucket delete;
   derived from the source, not reproduced.
@@ -15450,10 +15427,10 @@ Every new entry adds its row to this table, in document order.
   owns it, and the move points the bucket's name at what it adopts,
   unchecked. So a stale entry suspends another owner's bucket, hands it
   to the account, or takes its name from it. Below the bar for a security
-  report: rgw-bug-reproduction's triage, 2026-10-12, rated the suspension
-  and the adoption a NOTE. Unreproduced on a running cluster: derived
-  from the source; the adoption of a listed instance another owner holds
-  is reproduced only on rgw-go's fake RADOS.
+  report: triage, 2026-10-12, rated the suspension and the adoption a
+  NOTE. Unreproduced on a running cluster: derived from the source; the
+  adoption of a listed instance another owner holds is reproduced only on
+  rgw-go's fake RADOS.
 - **Evidence:** paths are under `src/rgw/`; each pair of lines is v19.2.6's,
   then v20.2.4's.
   - A list entry names a bucket by tenant, name and instance id
@@ -15807,10 +15784,11 @@ Every new entry adds its row to this table, in document order.
   jhoblitt/ceph's `rgw-go-s3tests` branch. It gives the helper the shape of
   `_has_bucket_logging_extension`, and rgw-go's s3-tests pin does not move
   for it.
-- **Upstream:** pending: not security-relevant, so not sent to
-  rgw-bug-reproduction. A first search on 2026-10-14 found nothing:
-  `gh search prs` on ceph/ceph for `_has_target_object_key_format` and
-  `TargetObjectKeyFormat`, the second of which finds the unrelated
+- **Upstream:** pending: not security-relevant, so not sent for
+  reproduction and disclosure. A first search on 2026-10-14 found
+  nothing: `gh search prs` on ceph/ceph for
+  `_has_target_object_key_format` and `TargetObjectKeyFormat`, the
+  second of which finds the unrelated
   [ceph/ceph#71101](https://github.com/ceph/ceph/pull/71101) outside its
   title, and pull requests and issues on the archived ceph/s3-tests for
   the helper's name, a method that finds
@@ -15947,8 +15925,8 @@ Every new entry adds its row to this table, in document order.
   ListBucket that sent one. radosgw's own answer was not asked.
 - **Upstream:** we filed [#83802](https://tracker.ceph.com/issues/83802), whose fix,
   [ceph/ceph#74609](https://github.com/ceph/ceph/pull/74609), is open: a Swift container
-  ACL's `.r:*` or `anonymous` grant counts as public. Sent to
-  rgw-bug-reproduction.
+  ACL's `.r:*` or `anonymous` grant counts as public. Sent
+  for reproduction and disclosure.
 - **Found:** phase 2 task S3, 2026-10-15, checking `acl.Policy.IsPublic`
   against Amazon S3's rule for ACLs. Its review traced the IgnorePublicAcls
   escape the same day. Derived from the source, not reproduced.
@@ -16003,8 +15981,9 @@ Every new entry adds its row to this table, in document order.
   issues: `NewInstance` draws 31 characters (`internal/meta/olh.go`), and
   the driver's lifecycle cookie is 15 (`lcCookieLen`,
   `internal/driver/lc_shards.go`).
-- **Upstream:** pending: sent to rgw-bug-reproduction, for the version
-  instances; the lifecycle cookies were not sent. Prior art not searched.
+- **Upstream:** pending: sent for reproduction and disclosure, for the
+  version instances; the lifecycle cookies were not sent. Prior art
+  not searched.
 - **Found:** phase 2 task V2, 2026-10-15, writing `meta.NewInstance`; its
   review classed it a defect. Derived from the source, not reproduced on a
   floor release. The lifecycle cookies: phase 2 task C5's review,
@@ -16127,7 +16106,7 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** we filed [#83787](https://tracker.ceph.com/issues/83787), whose fix,
   [ceph/ceph#74594](https://github.com/ceph/ceph/pull/74594), is open: `Cksum::decode`
   throws `buffer::malformed_input` for an unknown type id or a length other
-  than the type's digest size. Sent to rgw-bug-reproduction.
+  than the type's digest size. Sent for reproduction and disclosure.
 - **Found:** the phase 2 write-path research, 2026-10-13
   (`docs/superpowers/plans/2026-10-13-phase-2/research/research-writepath.md`,
   §6, defect 9); recorded by phase 2 task WP-1, 2026-10-15, which added the
@@ -16196,7 +16175,7 @@ Every new entry adds its row to this table, in document order.
   refuses (`droppedChecksum`, `internal/driver/copy.go`); a copy that shares
   the tails, and a lifecycle transition's raw copy, keep the attr as it is,
   as radosgw's copy and `transition_obj` do.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 task WP-1, 2026-10-15, tracing the readers of
   `Cksum::decode`. Its review set the class and listed the iterator
   readers the same day. Phase 2 task WP-8 added rgw-go's reader,
@@ -16320,9 +16299,10 @@ Every new entry adds its row to this table, in document order.
   `DecreasingStr`, `ListIndexKey` and `DecodeListIndexKey` in
   `internal/cls/rgw/indexkey.go` carry the class's bands and its refusal, and
   `internal/cls/rgw/indexkey_test.go` pins both.
-- **Upstream:** pending: sent to rgw-bug-reproduction. Fixed on main by
-  [ceph/ceph#62469](https://github.com/ceph/ceph/pull/62469), which merged
-  4195486c8ed; in v21.0.0 and later, and not backported to squid or tentacle.
+- **Upstream:** pending: sent for reproduction and disclosure. Fixed on
+  main by [ceph/ceph#62469](https://github.com/ceph/ceph/pull/62469),
+  which merged 4195486c8ed; in v21.0.0 and later, and not backported to
+  squid or tentacle.
 - **Found:** phase 2 Task V1, 2026-10-15, transcribing `decreasing_str`; its
   reviews found the wrong promotion and the key removal the same day. Derived
   from the source and the compiled helpers, not reproduced on a running
@@ -16363,7 +16343,7 @@ Every new entry adds its row to this table, in document order.
   check for a stranded OLH (`clearStrandedOLH`,
   `internal/driver/olh_stranded.go`) takes the log from the OLH entry it
   already reads and sends none.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 Task V1, 2026-10-15, reading the class's read handler;
   derived from the source, not reproduced.
 
@@ -16451,9 +16431,9 @@ Every new entry adds its row to this table, in document order.
   `internal/driver/olh.go`), so the defect, which is the OSD class's, is
   within its reach. Whether it meets it on a cluster as radosgw does was
   not run.
-- **Upstream:** pending: sent to rgw-bug-reproduction. Fixed on main by
-  [ceph/ceph#62469](https://github.com/ceph/ceph/pull/62469), which merged
-  4195486c8ed; in v21.0.0 and later. Reworked by
+- **Upstream:** pending: sent for reproduction and disclosure. Fixed on
+  main by [ceph/ceph#62469](https://github.com/ceph/ceph/pull/62469),
+  which merged 4195486c8ed; in v21.0.0 and later. Reworked by
   [ceph/ceph#67661](https://github.com/ceph/ceph/pull/67661), which merged
   75c7b8ece79; in v21.0.1 and later. Neither is backported to squid or
   tentacle.
@@ -16472,8 +16452,8 @@ Every new entry adds its row to this table, in document order.
   instance entries while the OLH still names the marker. Not
   security-relevant. Still on main at 8aa24c51928 (2026-10-30). The marker
   case is derived from the source and from fakerados's emulation of the
-  class; the rgw-bug-reproduction session reproduced the null-write case on
-  v21.1.2 and filed it as [#82572](https://tracker.ceph.com/issues/82572).
+  class; triage reproduced the null-write case on v21.1.2 and filed it as
+  [#82572](https://tracker.ceph.com/issues/82572).
 - **Evidence:** paths are under `src/` unless named.
   - For an empty instance the link reads the other null entry and, when one
     is the data and the other a marker, unlinks the other's list entry
@@ -16516,13 +16496,13 @@ Every new entry adds its row to this table, in document order.
     zone lists neither the marker nor any current version, only the write as
     noncurrent. GET answers 404, since the OLH names the marker, and
     `GET ?versionId=null` serves the older write. The other zone keeps the
-    marker, so the zones disagree. The rgw-bug-reproduction session saw this
-    on v21.1.2 for 8 of 8 keys written by a PUT on one zone and a DELETE on
-    the other 50 ms later, with the writing zone's sync paused to fix the
-    order, and for 18 and 17 of 24 keys in runs without a pause (#82572). In
-    its second case a numbered version written after the marker had made it
-    noncurrent, and the older null write still replaced the marker in the
-    index, the OLH keeping the numbered version.
+    marker, so the zones disagree. Triage saw this on v21.1.2 for 8 of 8
+    keys written by a PUT on one zone and a DELETE on the other 50 ms later,
+    with the writing zone's sync paused to fix the order, and for 18 and 17
+    of 24 keys in runs without a pause (#82572). In its second case a
+    numbered version written after the marker had made it noncurrent, and
+    the older null write still replaced the marker in the index, the OLH
+    keeping the numbered version.
   - From v21.0.0 the stale marker's logged removal of the null version also
     reaches `apply_olh_log`, which deletes the current null version's data:
     "[radosgw from v21.0.0 deletes the current null version's data for a
@@ -16539,17 +16519,17 @@ Every new entry adds its row to this table, in document order.
   within its reach. Whether it meets it on a cluster as radosgw does was
   not run.
 - **Upstream:** [#82572](https://tracker.ceph.com/issues/82572), filed
-  2026-11-02 by the rgw-bug-reproduction session with a patch that moves the
-  unlink after the epoch check; no pull request. Still on main at
-  8aa24c51928. [ceph/ceph#72762](https://github.com/ceph/ceph/pull/72762)
-  (open, for [#81812](https://tracker.ceph.com/issues/81812)) returns early
-  with a stale log entry when the op's key is the OLH's current key at an
-  older epoch, which stops the case where the OLH names the other null
-  entry and not the one where it names a numbered version.
+  2026-11-02 with a patch that moves the unlink after the epoch check; no
+  pull request. Still on main at 8aa24c51928.
+  [ceph/ceph#72762](https://github.com/ceph/ceph/pull/72762) (open, for
+  [#81812](https://tracker.ceph.com/issues/81812)) returns early with a
+  stale log entry when the op's key is the OLH's current key at an older
+  epoch, which stops the case where the OLH names the other null entry and
+  not the one where it names a numbered version.
 - **Found:** phase 2 Task V3b, 2026-10-15, emulating the class in fakerados;
   split from a joint entry in its review the same day, which also raised the
   main-side lead. Derived from the source; the null-write case reproduced on
-  v21.1.2 by the rgw-bug-reproduction session, 2026-11-02.
+  v21.1.2, 2026-11-02.
 
 ## cls_rgw's bucket_unlink_instance at an older epoch leaves a delete marker's instance entry
 
@@ -16597,7 +16577,7 @@ Every new entry adds its row to this table, in document order.
   missing version (`namedVersion`, `internal/driver/stat.go`, pinned by the
   spec "takes a delete marker whose list entry is gone for a missing
   version" in `internal/driver/stat_olh_test.go`).
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 Task V3b, 2026-10-15, emulating the class in fakerados;
   derived from the source, not reproduced.
 
@@ -16902,14 +16882,14 @@ Every new entry adds its row to this table, in document order.
 ## Main's radosgw reads an empty account when its rate limiter gives tokens back
 
 - **Kind:** defect, memory safety, on main only (8aa24c51928) and in no tag.
-  Possibly security-relevant: sent to rgw-bug-reproduction on 2026-10-30, rating
-  pending. The rate limiter's token giveback reads the account of an
-  identity that has none, `account->id` on an empty `std::optional`. Every
-  request whose identity belongs to no account and which a user, bucket or
-  anonymous limit refuses reaches it, unauthenticated requests included
-  when the anonymous limit is enabled. A build with `_GLIBCXX_ASSERTIONS`
-  aborts radosgw there, and any other build has undefined behaviour.
-  Unreproduced: derived from the source by code analysis alone.
+  Possibly security-relevant: sent for reproduction and disclosure on
+  2026-10-30, rating pending. The rate limiter's token giveback reads the
+  account of an identity that has none, `account->id` on an empty
+  `std::optional`. Every request whose identity belongs to no account and which
+  a user, bucket or anonymous limit refuses reaches it, unauthenticated requests
+  included when the anonymous limit is enabled. A build with
+  `_GLIBCXX_ASSERTIONS` aborts radosgw there, and any other build has undefined
+  behaviour. Unreproduced: derived from the source by code analysis alone.
 - **Evidence:** paths are under `src/`, at main 8aa24c51928 (2026-10-30).
   - The defect. `rate_limit` binds the identity's account as
     `const std::optional<RGWAccountInfo>& account`
@@ -17123,7 +17103,7 @@ Every new entry adds its row to this table, in document order.
   The write-path gate (`test/integration/phase2_writepath_test.go`) holds
   radosgw's half: it asserts the full-object CRC a Tentacle radosgw stores
   for a COMPOSITE upload, so a radosgw that stores the composite fails it.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** the phase 2 write-path research, 2026-10-13
   (`docs/superpowers/plans/2026-10-13-phase-2/research/research-writepath.md`,
   §6, defect 2); recorded by phase 2 task WP-2, 2026-10-15, which checked it
@@ -17203,7 +17183,7 @@ Every new entry adds its row to this table, in document order.
   radosgw's half: it asserts the bare CRC a Tentacle radosgw's completion
   answers and the `<crc>-1` its reads show, so a radosgw that answers
   FULL_OBJECT fails it.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** the phase 2 write-path research, 2026-10-13
   (`docs/superpowers/plans/2026-10-13-phase-2/research/research-writepath.md`,
   §6, defect 3); recorded by phase 2 task WP-2, 2026-10-15, which checked it
@@ -17976,7 +17956,8 @@ Every new entry adds its row to this table, in document order.
   enabled object lock" (`internal/op/bucketversioning_test.go`) pin it.
 - **Upstream:** we filed [#83806](https://tracker.ceph.com/issues/83806), whose fix,
   [ceph/ceph#74613](https://github.com/ceph/ceph/pull/74613), is open: both checks run
-  again inside the retried write's lambda. Sent to rgw-bug-reproduction.
+  again inside the retried write's lambda. Sent for reproduction and
+  disclosure.
 - **Found:** phase 2 Task V10, 2026-10-15, transcribing
   `RGWSetBucketVersioning::execute`; derived from the source, not
   reproduced.
@@ -18035,7 +18016,7 @@ Every new entry adds its row to this table, in document order.
   it writes for GetBucketPolicyStatus, `getBucketPolicyStatus`
   (`internal/s3/policystatus.go`), is radosgw's too: `PolicyStatus` in S3's
   namespace, holding `IsPublic` lower-case.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 planning, 2026-10-13, from the source; confirmed by
   task BC-17, 2026-10-15. Not reproduced.
 
@@ -18095,7 +18076,7 @@ Every new entry adds its row to this table, in document order.
   (`internal/acl/publicaccess.go`) answers each such document 400
   MalformedXML (docs/differences.md, "A PutPublicAccessBlock document is
   held to S3's schema").
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 task BC-17, 2026-10-15, reading `decode_xml` for
   rgw-go's parser of the block. Derived from the source, not reproduced.
 
@@ -18172,11 +18153,11 @@ Every new entry adds its row to this table, in document order.
     and only then its `verify_permission`
     ([rgw_process.cc:225](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_process.cc#L225),
     [rgw_process.cc:225](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_process.cc#L225)).
-    The rgw-bug-reproduction session measured that order on a cluster:
-    equal-length anonymous bodies drew 400 MalformedXML and 404 NoSuchKey,
-    not 403, because `init_processing` parses the body and reads RADOS
-    before any permission check.
-    Three ops parse the client's XML in `init_processing`:
+    Triage measured that order on a cluster: equal-length anonymous bodies
+    drew 400 MalformedXML and 404 NoSuchKey, not 403, because
+    `init_processing` parses the body and reads RADOS before any
+    permission check. Three ops parse the client's XML in
+    `init_processing`:
     - PutBucketNotificationConfiguration, at both tags:
       `RGWPSCreateNotifOp::init_processing` calls `get_params_from_body`
       ([rgw_rest_pubsub.cc:1205-1215](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_pubsub.cc#L1205-L1215),
@@ -18256,7 +18237,7 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** we filed [#83770](https://tracker.ceph.com/issues/83770), whose fix,
   [ceph/ceph#74534](https://github.com/ceph/ceph/pull/74534), is open: the parser
   installs doctype and entity-declaration handlers, so a body carrying a DTD
-  fails to parse. Sent to rgw-bug-reproduction.
+  fails to parse. Sent for reproduction and disclosure.
 - **Found:** phase 2 task BC-17, 2026-10-15, recording what radosgw does
   with a DTD in a PutPublicAccessBlock body; its bound and its
   pre-authorization reach corrected by the task's review the same day. The
@@ -18427,7 +18408,7 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** differs: `sse.ParseXML` (`internal/sse/xml.go`) answers each
   such document 400 MalformedXML (docs/differences.md, "A
   PutBucketEncryption document is held to S3's schema and AWS's values").
-- **Upstream:** pending: rgw-bug-reproduction recorded it as
+- **Upstream:** pending: triage recorded it as
   BC23-1-PUTBUCKETENCRYPTION-LENIENT-XML-200, open and security-relevant only
   conditionally. The tracker has not been searched. Related upstream work,
   which fixes neither the lenient lookup of the other elements nor the
@@ -19002,8 +18983,8 @@ Every new entry adds its row to this table, in document order.
   a `HostName` as InvalidArgument (`docs/differences.md`, "A website
   redirect is refused for a host holding a control byte or a protocol
   other than http or https").
-- **Upstream:** pending: sent to rgw-bug-reproduction
-  (BC10-1-WEBSITE-REDIRECT-LOCATION-CRLF).
+- **Upstream:** pending: sent for reproduction and
+  disclosure (BC10-1-WEBSITE-REDIRECT-LOCATION-CRLF).
 - **Found:** phase 2 unit B, Task BC-10, 2026-10-16, porting `apply_rule`;
   the owner's host and protocol by that task's review, 2026-10-16. Derived
   from the source, not reproduced.
@@ -19117,14 +19098,13 @@ Every new entry adds its row to this table, in document order.
 ## radosgw serves a request whose Origin no CORS rule allows
 
 - **Kind:** defect, S3-correctness, not security-relevant
-  (rgw-bug-reproduction's triage, 2026-10-27), not found by us: upstream has
-  fixed it on main (checked at 8aa24c51928, 2026-10-30), first tagged in the
-  development tag v22.0.0. A request other than a preflight that carries an
-  Origin which no rule of its bucket's CORS configuration allows for the
-  request's own method is served as one without an Origin is, and its response
-  usually lacks the CORS headers. The exception: the floors test the origin's
-  first rule against Access-Control-Request-Method before the request's own
-  method
+  (triage, 2026-10-27), not found by us: upstream has fixed it on main
+  (checked at 8aa24c51928, 2026-10-30), first tagged in the development tag
+  v22.0.0. A request other than a preflight that carries an Origin which no
+  rule of its bucket's CORS configuration allows for the request's own method
+  is served as one without an Origin is, and its response usually lacks the
+  CORS headers. The exception: the floors test the origin's first rule against
+  Access-Control-Request-Method before the request's own method
   ([rgw_op.cc:1579-1591](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L1579-L1591),
   [rgw_op.cc:1816-1828](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L1816-L1828)),
   so a PUT that asks GET is served with the GET rule's headers. s3-tests'
@@ -19216,9 +19196,8 @@ Every new entry adds its row to this table, in document order.
   page at an origin the owner did not allow read through a browser that
   holds that position. radosgw never sends Access-Control-Allow-Credentials,
   so such a page carries no cookies or HTTP authentication, but a browser's
-  network position is ambient authority all the same. The
-  rgw-bug-reproduction session's triage rates it conditional (low) on that
-  case. Reproduced on v19.2.7 and v20.2.4.
+  network position is ambient authority all the same. Triage rates it
+  conditional (low) on that case. Reproduced on v19.2.7 and v20.2.4.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - AllowedOrigin and AllowedHeader share one matcher: `is_origin_present`
     passes it the Origin, and `is_header_allowed` a lower-cased requested
@@ -19301,7 +19280,7 @@ Every new entry adds its row to this table, in document order.
   [#83769](https://tracker.ceph.com/issues/83769), whose fix,
   [ceph/ceph#74532](https://github.com/ceph/ceph/pull/74532), is open: the pattern is
   split on `*` alone and the value must be at least as long as prefix plus
-  suffix. Sent to rgw-bug-reproduction.
+  suffix. Sent for reproduction and disclosure.
 - **Found:** phase 2 task BC-2, 2026-10-15, transcribing
   `is_string_in_set`; its two-`*` behaviour corrected by the task review
   the same day; reproduced by task BC-8, 2026-10-28.
@@ -19316,9 +19295,9 @@ Every new entry adds its row to this table, in document order.
   forward-ported to main (checked at 8aa24c51928), so no release from v17.2.0 on
   carries it. Exploiting it needs a
   client or an intermediary that ends a header line at a bare carriage
-  return, which RFC 9112, section 2.2, forbids a recipient to do, so the
-  rgw-bug-reproduction session's triage rates it low and conditional on a
-  lenient parser or intermediary. Reproduced on v19.2.7 and v20.2.4.
+  return, which RFC 9112, section 2.2, forbids a recipient to do, so triage
+  rates it low and conditional on a lenient parser or intermediary. Reproduced
+  on v19.2.7 and v20.2.4.
 - **Evidence:**
   - The fix, "rgw: sanitize \r in s3 CORSConfiguration's ExposeHeader"
     (Casey Bodley, 2021-05-04, "Fixes: CVE-2021-3524"), exists only as
@@ -19410,8 +19389,8 @@ Every new entry adds its row to this table, in document order.
   the newline half's #35773 and its two backports alone. We filed the forward
   port as [#83768](https://tracker.ceph.com/issues/83768), whose fix,
   [ceph/ceph#74530](https://github.com/ceph/ceph/pull/74530), is open and ports the
-  pacific commit to main: escape `\n` and then `\r`. Sent to
-  rgw-bug-reproduction.
+  pacific commit to main: escape `\n` and then `\r`. Sent for reproduction
+  and disclosure.
 - **Found:** phase 2 task BC-2, 2026-10-15, reading `format_exp_headers`;
   the task review matched it to CVE-2021-3524 the same day; reproduced by
   task BC-8, 2026-10-28.
@@ -19576,7 +19555,7 @@ Every new entry adds its row to this table, in document order.
   anonymous GetObject, GetObjectAcl, ListBucket, PutObject and PutObjectAcl
   those ACLs open, where the build before the fix served every one.
   radosgw's own answer was not asked.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 task S5, 2026-10-15, reviewing every path by which an
   ACL grants an anonymous or cross-account requester under IgnorePublicAcls.
   Derived from the source, not reproduced.
@@ -19676,7 +19655,7 @@ Every new entry adds its row to this table, in document order.
   `internal/op/publicaccess.go`; `docs/differences.md`, "No ACL grant
   authorizes the public access block's ops"). The S3 routes add no check
   of their own (`internal/s3/publicaccess.go`).
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 task S5's review, 2026-10-15, tracing what the Swift
   write list's WRITE_ACP reaches; the other account's root by BC-18's
   review, 2026-10-19. Derived from the source, not reproduced.
@@ -19690,10 +19669,9 @@ Every new entry adds its row to this table, in document order.
   derives those versions' stored keys: it lists them again, in the old
   order, and leaves their keys behind when it rewrites or removes them. No
   object data is damaged. Not security-relevant. Derived from the source;
-  the rgw-bug-reproduction session reproduced it in a multisite upgrade of
-  a v20.2.4 zone to v21.1.2 and filed it as
-  [#82574](https://tracker.ceph.com/issues/82574) on 2026-11-02, after a
-  prior-art search that found no report.
+  triage reproduced it in a multisite upgrade of a v20.2.4 zone to v21.1.2
+  and filed it as [#82574](https://tracker.ceph.com/issues/82574) on
+  2026-11-02, after a prior-art search that found no report.
 - **Evidence:** paths are under `src/cls/rgw/` unless named.
   - Squid and Tentacle key an epoch from 2^32 up as `4` and the digits of
     `(long long)-num` ("cls_rgw mis-sorts and cannot list versions whose
@@ -19762,13 +19740,13 @@ Every new entry adds its row to this table, in document order.
     zone](#a-squid-or-tentacle-zone-lists-none-of-the-versions-it-syncs-from-a-v21-zone)"),
     so a rolling upgrade to v21 meets this for every key versioned during
     it.
-  - The rgw-bug-reproduction session's run (#82574): on the upgraded zone a
-    key with four versions listed its old entries oldest first, the newest
-    flagged latest; a delete of the current version answered 204 and left
-    that version listed as current, though a HEAD of it answered 404; the
-    oldest version became current, listed twice, and a GET served it; one
-    more PUT left two versions flagged latest. A bucket created after the
-    upgrade behaved correctly.
+  - The triage run (#82574): on the upgraded zone a key with four versions
+    listed its old entries oldest first, the newest flagged latest; a
+    delete of the current version answered 204 and left that version listed
+    as current, though a HEAD of it answered 404; the oldest version became
+    current, listed twice, and a GET served it; one more PUT left two
+    versions flagged latest. A bucket created after the upgrade behaved
+    correctly.
 - **Releases:** the keys are written by Squid and Tentacle, checked at
   v19.2.7 and v20.2.4, and read by v21.0.0 and later, checked at v21.0.0
   and v21.3.0.
@@ -19776,18 +19754,17 @@ Every new entry adds its row to this table, in document order.
   `internal/cls/rgw/indexkey.go`), so a bucket it wrote meets this once its
   cluster moves to v21. rgw-go serves Squid and Tentacle only.
 - **Upstream:** [#82574](https://tracker.ceph.com/issues/82574), filed
-  2026-11-02 by the rgw-bug-reproduction session
-  (V1-3-OLH-LEGACY-4DASH-KEYS-AFTER-UPGRADE) with a patch that teaches the
-  class the old keys where it removes or replaces list entries; no pull
-  request. The change that brought the new encoding,
+  2026-11-02 (V1-3-OLH-LEGACY-4DASH-KEYS-AFTER-UPGRADE) with a patch that
+  teaches the class the old keys where it removes or replaces list
+  entries; no pull request. The change that brought the new encoding,
   [ceph/ceph#62469](https://github.com/ceph/ceph/pull/62469), has a tentacle
   backport, [#73058](https://tracker.ceph.com/issues/73058), still New with
   no pull request; were it to land, an upgrade within Tentacle would meet
   such keys wherever they were written.
-- **Found:** phase 2 task V1's triage by rgw-bug-reproduction, 2026-10-15;
-  checked against v21.0.0 and v21.3.0, and widened to the list keys the
-  class cannot find, on 2026-10-19. Derived from the source; reproduced in
-  a multisite upgrade by the rgw-bug-reproduction session, 2026-11-02.
+- **Found:** phase 2 task V1's triage, 2026-10-15; checked against v21.0.0
+  and v21.3.0, and widened to the list keys the class cannot find, on
+  2026-10-19. Derived from the source; reproduced in a multisite upgrade,
+  2026-11-02.
 
 ## radosgw's otp metadata put keeps a dropped device's id in the otp header
 
@@ -19936,8 +19913,8 @@ Every new entry adds its row to this table, in document order.
   above still pins radosgw's own op. An object radosgw left listing a
   dropped id still fails rgw-go's metadata get and removal, as `get_all`
   fails on the OSD, and an rgw-go put of the entry mends it.
-- **Upstream:** pending: sent to rgw-bug-reproduction. Prior art not
-  searched.
+- **Upstream:** pending: sent for reproduction and disclosure. Prior
+  art not searched.
 - **Found:** phase 2 Task WP-17, 2026-10-19, while emulating `otp_set`'s
   reads at both tags. The `mfa list` and sync consequences come from WP-17's
   task review. Derived from the source; reproduced at v19.2.7 and v20.2.4 by
@@ -19950,10 +19927,10 @@ Every new entry adds its row to this table, in document order.
   once more at each other zone, inside its window.
   - A replay needs the user's credentials and a recently used `x-amz-mfa`
     value.
-  - The rgw-bug-reproduction session rates it security conditional, CVSS 3.1
-    2.6 (AV:N/AC:H/PR:L/UI:R/S:U/C:N/I:L/A:N): MFA's one use of a code
-    becomes one use per zone. Its later "not security-relevant" call, under
-    which it filed the issue publicly, it withdrew on 2026-11-02.
+  - Triage rates it security conditional, CVSS 3.1 2.6
+    (AV:N/AC:H/PR:L/UI:R/S:U/C:N/I:L/A:N): MFA's one use of a code becomes
+    one use per zone. Its later "not security-relevant" call, under which it
+    filed the issue publicly, it withdrew on 2026-11-02.
   - It reproduced the defect on v21.1.2 on a two-zone realm and filed it as
     [#82571](https://tracker.ceph.com/issues/82571) on 2026-11-02. One
     `x-amz-mfa` value sent four times to an MFA-delete bucket drew 204 and
@@ -20018,16 +19995,15 @@ Every new entry adds its row to this table, in document order.
   `internal/op/metadata_otp.go`), and its put keeps the local replay state
   of each device the document keeps.
 - **Upstream:** [#82571](https://tracker.ceph.com/issues/82571), filed
-  2026-11-02 by the rgw-bug-reproduction session after a search of the
-  tracker and of ceph/ceph pull requests found no report. Its suggested fix
-  changes only `doc/radosgw/mfa.rst`, whose multisite paragraph at v21.1.2
-  says the one-time password configuration resides in the local zone's
-  OSDs and advises different tokens for different zones; making the zones
-  agree is left to a design choice, and no pull request is open.
+  2026-11-02 after a search of the tracker and of ceph/ceph pull requests
+  found no report. Its suggested fix changes only `doc/radosgw/mfa.rst`,
+  whose multisite paragraph at v21.1.2 says the one-time password
+  configuration resides in the local zone's OSDs and advises different
+  tokens for different zones; making the zones agree is left to a design
+  choice, and no pull request is open.
 - **Found:** phase 2 Task WP-17's review, 2026-10-19, while tracing what the
   plan's otp put reset could mean; checked at both tags in its fix round.
-  Derived from the source; reproduced on v21.1.2 by the rgw-bug-reproduction
-  session, 2026-11-02.
+  Derived from the source; reproduced on v21.1.2, 2026-11-02.
 
 ## radosgw adds any header an aws-chunked trailer names to the request after its body
 
@@ -20187,7 +20163,8 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** we filed [#83795](https://tracker.ceph.com/issues/83795), whose fix,
   [ceph/ceph#74602](https://github.com/ceph/ceph/pull/74602), is open: only
   `x-amz-checksum-*` trailers, which the checksum filter reads, reach
-  `req_info.env`. Sent to rgw-bug-reproduction; prior art not searched.
+  `req_info.env`. Sent for reproduction and disclosure; prior art not
+  searched.
 - **Found:** phase 2 task WP-3, 2026-10-19, reading
   `extract_trailing_headers` to keep rgw-go's trailer values. The task's
   adversarial review the same day added the bucket log, the bare LF and
@@ -20271,8 +20248,8 @@ Every new entry adds its row to this table, in document order.
   value that does not split in two included, and a check that could not
   run by the verifier's error, which names the device and not the code
   (`verifyMFA`, `internal/s3/request.go`).
-- **Upstream:** pending: sent to rgw-bug-reproduction. Prior art not
-  searched.
+- **Upstream:** pending: sent for reproduction and disclosure. Prior
+  art not searched.
 - **Found:** phase 2 Task V13a's review, 2026-10-19, reading `verify_mfa`
   beside the otp check; derived from the source, not reproduced.
 
@@ -20650,12 +20627,12 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#74537](https://github.com/ceph/ceph/pull/74537), is open: the
   `x-amz-checksum-` literal must be a prefix, the algorithm is compared by
   length, a form-part name holding a control byte is refused, and
-  `ltstr_nocase` compares the strings' full lengths. Sent to
-  rgw-bug-reproduction.
+  `ltstr_nocase` compares the strings' full lengths. Sent for reproduction
+  and disclosure.
 - **Found:** phase 2 task BC-30, 2026-10-19, transcribing Tentacle's
   checksum exception; the acl, Content-Type, tagging and key sinks by the
   task's review the same day, and the Kind raised to security by
-  rgw-bug-reproduction's triage. Derived from the source, not reproduced.
+  triage. Derived from the source, not reproduced.
 
 ## radosgw's JSON parser recurses without limit on a POST policy's nesting
 
@@ -20732,7 +20709,7 @@ Every new entry adds its row to this table, in document order.
     the JSON nesting limit". This entry previously named it as the fix; after
     the Glaze migration that is no longer what it does.
 
-  Sent to rgw-bug-reproduction.
+  Sent for reproduction and disclosure.
 - **Found:** phase 2 task BC-30, 2026-10-19, reading how JSONParser reads
   a policy; the stack measured by the task's review and its fix round.
   Not reproduced on a running system.
@@ -20766,7 +20743,7 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** answers such a policy 403 AccessDenied, "Policy expired"
   (docs/differences.md, "A POST policy whose expiration is before 1970 has
   expired").
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 task BC-30, 2026-10-19, transcribing the expiry
   check. Not reproduced on a running system.
 
@@ -20937,10 +20914,10 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** we filed [#83771](https://tracker.ceph.com/issues/83771), whose fix,
   [ceph/ceph#74535](https://github.com/ceph/ceph/pull/74535), is open: it ports
   `RGWPutObj::execute`'s handling, so a missing checksum value is no checksum
-  supplied and the logged arguments are null-guarded. Sent to
-  rgw-bug-reproduction.
-- **Found:** rgw-bug-reproduction's triage of phase 2 task BC-30,
-  2026-10-20; reproduced on a disposable cluster.
+  supplied and the logged arguments are null-guarded. Sent for reproduction
+  and disclosure.
+- **Found:** triage of phase 2 task BC-30, 2026-10-20; reproduced
+  on a disposable cluster.
 
 ## radosgw's DeleteBucketCors refuses, and keeps, a CORS configuration that does not decode
 
@@ -20994,8 +20971,8 @@ Every new entry adds its row to this table, in document order.
   every request with an Origin on that bucket is (`docs/differences.md`, "A
   request whose Origin no CORS rule allows is refused"), so it cannot clear
   the configuration either.
-- **Upstream:** none. rgw-bug-reproduction logged it as non-security; it is
-  unfiled while filing is paused.
+- **Upstream:** none. Triage logged it as non-security; it is unfiled while
+  filing is paused.
 - **Found:** phase 2 task BC-3's review, 2026-10-19, reading
   `RGWDeleteCORS::execute`. Derived from the source, not reproduced.
 
@@ -21080,7 +21057,7 @@ Every new entry adds its row to this table, in document order.
     ([cls_rgw.cc:375-381](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L375-L381),
     [cls_rgw.cc:425-431](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L425-L431)),
     so dropping the other errors reads as an oversight
-    (rgw-bug-reproduction's triage).
+    (triage).
   - The listing's first `get_obj_vals` then reads after the empty key
     ([cls_rgw.cc:556-569](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L556-L569),
     [cls_rgw.cc:606-619](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L606-L619)):
@@ -21111,10 +21088,10 @@ Every new entry adds its row to this table, in document order.
   `ListVersions`, `internal/driver/list.go`), so the defect, which is the
   OSD class's, is within its reach. Whether it meets it on a cluster as
   radosgw does was not run.
-- **Upstream:** pending: sent to rgw-bug-reproduction, whose triage logged
-  it as V3A-1 and verified the discarded return at the three call sites
-  cited above, at v19.2.7, v20.2.4 and main, where they still stand at
-  8aa24c51928.
+- **Upstream:** pending: sent for reproduction and disclosure; triage
+  logged it as V3A-1 and verified the discarded return at the three call
+  sites cited above, at v19.2.7, v20.2.4 and main, where they still stand
+  at 8aa24c51928.
 - **Found:** phase 2 Task V3a, 2026-10-19, emulating the class's start key
   in fakerados; derived from the source, not reproduced.
 
@@ -21320,14 +21297,13 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** we filed [#83793](https://tracker.ceph.com/issues/83793), whose fix,
   [ceph/ceph#74600](https://github.com/ceph/ceph/pull/74600), is open: the op returns
   after the error header. That one tracker and pull request cover the three
-  framing entries here. Logged by rgw-bug-reproduction (BC19-1).
+  framing entries here. Logged in triage (BC19-1).
 - **Found:** phase 2 planning, 2026-10-13, reading
   `RGWGetBucketPublicAccessBlock_ObjStore_S3::send_response`; checked at
   v19.2.7 and v20.2.4 by task BC-19, 2026-10-20, and rated possibly
-  security-relevant, conditionally, by rgw-bug-reproduction's triage,
-  2026-10-20. Reproduced on running radosgw v19.2.7 and v20.2.4 by task
-  BC-22's gate, 2026-11-14, which showed the connection kept, the condition
-  of that rating.
+  security-relevant, conditionally, by triage, 2026-10-20. Reproduced on
+  running radosgw v19.2.7 and v20.2.4 by task BC-22's gate, 2026-11-14,
+  which showed the connection kept, the condition of that rating.
 
 ## radosgw's ?layout dereferences a null manifest
 
@@ -21394,8 +21370,8 @@ Every new entry adds its row to this table, in document order.
   for an object without a manifest (`driver.Store.ObjectLayout`,
   `internal/driver/layout.go`), and `?layout` answers that as an error
   (`docs/differences.md`, "`?layout` of an object without a manifest fails").
-- **Upstream:** pending: sent to rgw-bug-reproduction. Prior art not
-  searched.
+- **Upstream:** pending: sent for reproduction and disclosure. Prior
+  art not searched.
 - **Found:** phase 2 task WP-20, 2026-10-19, reading `dump_obj_layout` for
   the layout document. Derived from the source, not reproduced.
 
@@ -21506,8 +21482,8 @@ Every new entry adds its row to this table, in document order.
   manifest is unchanged. The spec "masks a cloud tier's S3 secret and keeps
   its access key" (`internal/driver/layout_test.go`) pins it, for cloud-s3
   on Squid and Tentacle and for cloud-s3-glacier on Tentacle.
-- **Upstream:** pending: logged by rgw-bug-reproduction (WP20-2). Related
-  prior art covers other paths only:
+- **Upstream:** pending: logged in triage (WP20-2). Related prior art
+  covers other paths only:
   - [#76359](https://tracker.ceph.com/issues/76359) reports the unmasked tier
     secret in the CLI and admin ops output. Its tracker status still reads
     Fix Under Review, last updated 2026-04-30, which is stale.
@@ -21520,9 +21496,8 @@ Every new entry adds its row to this table, in document order.
     untouched.
 - **Found:** phase 2 task WP-20's review, 2026-10-20; the chain was verified
   end to end at v20.2.4, and the `retain_head_object` precondition at both
-  tags, by rgw-bug-reproduction's triage. Derived from the source; the
-  `?layout` half reproduced at v19.2.7 and v20.2.4 by phase 2 task WP-24's
-  gate, 2026-11-14.
+  tags, by triage. Derived from the source; the `?layout` half reproduced at
+  v19.2.7 and v20.2.4 by phase 2 task WP-24's gate, 2026-11-14.
 
 ## cls_rgw's lc_get_entry and lc_get_next_entry refuse an lc entry stored in its old pair form, which stalls the shard
 
@@ -21616,8 +21591,8 @@ Every new entry adds its row to this table, in document order.
   `internal/driver/lc_worker.go`; docs/differences.md, "A lifecycle entry
   stored in its pair form is rewritten"), so radosgw's worker reads the
   shard afterwards.
-- **Upstream:** pending: sent to rgw-bug-reproduction. Prior art not
-  searched.
+- **Upstream:** pending: sent for reproduction and disclosure. Prior
+  art not searched.
 - **Found:** phase 2 Task C3, 2026-10-20, reading the lc class methods for
   the lc client. Derived from the source, not reproduced.
 
@@ -21752,7 +21727,7 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#74540](https://github.com/ceph/ceph/pull/74540), is open:
   `retention_period_valid()` bounds Days and Years, and
   `get_lock_until_date()` returns nullopt when the modification time plus the
-  period overflows. Sent to rgw-bug-reproduction (L1-1).
+  period overflows. Sent for reproduction and disclosure (L1-1).
 - **Found:** phase 2 Task L1, 2026-10-20, transcribing `from_iso_8601` and
   `get_lock_until_date`; derived from the source, and reproduced by phase 2
   Task C13 (a), 2026-11-28.
@@ -21806,7 +21781,7 @@ Every new entry adds its row to this table, in document order.
   `objectlock.RetentionChange`, which takes a retention whose retain-until
   second is not after now's for none (`docs/differences.md`, "A lapsed
   retention binds no retention change").
-- **Upstream:** pending: sent to rgw-bug-reproduction (L1-2).
+- **Upstream:** pending: sent for reproduction and disclosure (L1-2).
 - **Found:** phase 2 Task L1, 2026-10-20, transcribing
   `RGWPutObjRetention::execute`; derived from the source, and reproduced by
   phase 2 Task C13 (a), 2026-11-28.
@@ -21893,7 +21868,7 @@ Every new entry adds its row to this table, in document order.
   `objectlock.DecodeRetentionLenient` and `objectlock.DecodeLegalHoldLenient`
   read it as the two Get ops do (`docs/differences.md`, "An object-lock attr
   with bytes past its encoding does not decode").
-- **Upstream:** pending: sent to rgw-bug-reproduction (L1-3).
+- **Upstream:** pending: sent for reproduction and disclosure (L1-3).
 - **Found:** phase 2 Task L1, 2026-10-20, transcribing
   `verify_object_lock`; derived from the source, not reproduced.
 
@@ -22645,8 +22620,7 @@ Every new entry adds its row to this table, in document order.
   ordinary user, which is still weaker than "[radosgw's object-lock dates
   wrap past 2554](#radosgws-object-lock-dates-wrap-past-2554)", met on a
   bucket S3 made, with no race.
-- **Open questions:** rgw-bug-reproduction's, in order, recorded and not
-  scheduled:
+- **Open questions:** triage's, in order, recorded and not scheduled:
   1. Can the Suspended request win the race and leave object lock enabled
      with versioning suspended?
   2. Does a secondary zone's bucket creation, which copies the master's
@@ -22688,11 +22662,11 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** we filed [#83807](https://tracker.ceph.com/issues/83807), whose fix,
   [ceph/ceph#74614](https://github.com/ceph/ceph/pull/74614), is open: a current
   expiration that removes the version itself skips the removal when
-  `pass_object_lock_check()` refuses. Sent to rgw-bug-reproduction.
+  `pass_object_lock_check()` refuses. Sent for reproduction and
+  disclosure.
 - **Found:** phase 2 planning; confirmed by task C2, 2026-10-20, reading
   both tags; Kind and reachability corrected by C2's review and
-  rgw-bug-reproduction's triage, 2026-10-20. Not reproduced on a running
-  radosgw.
+  triage, 2026-10-20. Not reproduced on a running radosgw.
 
 ## radosgw's lifecycle never selects an action due at the epoch
 
@@ -22964,16 +22938,15 @@ Every new entry adds its row to this table, in document order.
   `dump_header` sends no header whose name holds CR, LF or NUL and replaces
   each of the three with a space in a value, and a rule ID with a control
   character is refused with InvalidArgument. It therefore covers all three
-  paths. Sent to rgw-bug-reproduction, which takes it to
+  paths. Sent for reproduction and disclosure; it goes to
   security@ceph.io as an addendum to the thread of "[radosgw stores a POST upload's x-amz-meta fields with their CR and LF and sends them raw on GET](#radosgw-stores-a-post-uploads-x-amz-meta-fields-with-their-cr-and-lf-and-sends-them-raw-on-get)" and "[radosgw sends a query-string x-amz-meta name's CR and LF raw in GET's headers](#radosgw-sends-a-query-string-x-amz-meta-names-cr-and-lf-raw-in-gets-headers)".
   Their filed fixes refuse the bad bytes where each input arrives, so
   neither covers this path. Prior art for the lifecycle path not searched.
 - **Found:** task C2, 2026-10-20, reading the header builders at both
   tags; the copy-source site, the character-reference note and the guard
-  added by C2's review and rgw-bug-reproduction's triage, 2026-10-20; the
-  copy-source site's op corrected from CopyObject to UploadPartCopy, and
-  UploadPart added, by task C8's review, 2026-11-14. Not reproduced on a
-  running radosgw.
+  added by C2's review and triage, 2026-10-20; the copy-source site's op
+  corrected from CopyObject to UploadPartCopy, and UploadPart added, by
+  task C8's review, 2026-11-14. Not reproduced on a running radosgw.
 
 ## radosgw's lifecycle transitions share their class check across work-pool threads
 
@@ -23440,14 +23413,13 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** we filed [#83762](https://tracker.ceph.com/issues/83762), whose fix,
   [ceph/ceph#74522](https://github.com/ceph/ceph/pull/74522), is open: a SigV2 header or
   query-string request, and a POST form request, carrying any `rgwx-` argument
-  is refused with AccessDenied. Sent to rgw-bug-reproduction, which sends it
+  is refused with AccessDenied. Sent for reproduction and disclosure; it goes
   upstream as an addendum with the preflight entry above.
 - **Found:** phase 2 task BC-31, 2026-10-20, tracing what of the request
   the browser-upload strategy's identity reads, and then which signatures
   cover the `rgwx-uid` it reads; the cross-tenant reach by the task's
   review, and the sink, the release split and the bounds by
-  rgw-bug-reproduction's triage, the same day. Derived from the source, not
-  reproduced.
+  triage, the same day. Derived from the source, not reproduced.
 
 ## radosgw takes a SigV4 browser upload's credential without a slash as both its key id and its scope
 
@@ -23476,7 +23448,7 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** differs: it refuses such a form with 403 AccessDenied
   (`docs/differences.md`, "A SigV4 browser upload's credential must hold a
   slash").
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 task BC-31, 2026-10-20, transcribing the browser-upload
   abstractor. Derived from the source, not reproduced.
 
@@ -23531,11 +23503,12 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** we filed [#83801](https://tracker.ceph.com/issues/83801), whose fix,
   [ceph/ceph#74608](https://github.com/ceph/ceph/pull/74608), is open: a new
   `rgw_signature_equal()`, a length check and `CRYPTO_memcmp()`, replaces the
-  lexicographic compare in both engines. Sent to rgw-bug-reproduction.
+  lexicographic compare in both engines. Sent for reproduction and
+  disclosure.
 - **Found:** phase 2 task BC-31's review, 2026-10-20, transcribing
   `LocalEngine::authenticate` for the browser-upload path; written as a
-  hardening finding by rgw-bug-reproduction's triage the same day. Derived
-  from the source, not reproduced.
+  hardening finding by triage the same day. Derived from the source, not
+  reproduced.
 
 ## radosgw logs the signature it expects for a request before it refuses it
 
@@ -23619,12 +23592,11 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#74607](https://github.com/ceph/ceph/pull/74607), is open: it removes these
   lines, and the signing-key lines of "[radosgw logs a SigV4 request's signing
   key at debug level 10](#radosgw-logs-a-sigv4-requests-signing-key-at-debug-level-10)",
-  below, which the same tracker covers. Sent to rgw-bug-reproduction.
+  below, which the same tracker covers. Sent for reproduction and disclosure.
 - **Found:** phase 2 task BC-31's review, 2026-10-20, transcribing
   `LocalEngine::authenticate` for the browser-upload path; the oracle, the
-  POST forgery and the gather-level check by rgw-bug-reproduction's triage
-  and the task's fix round, the same day. Derived from the source, not
-  reproduced.
+  POST forgery and the gather-level check by triage and the task's fix
+  round, the same day. Derived from the source, not reproduced.
 
 ## radosgw logs a SigV4 request's signing key at debug level 10
 
@@ -23739,7 +23711,7 @@ Every new entry adds its row to this table, in document order.
   logged signatures and signing keys together, covers this: its fix,
   [ceph/ceph#74607](https://github.com/ceph/ceph/pull/74607), open, removes the `date_k`
   through `signing_k` lines, the computed-signature lines and the aws-chunked
-  chunk and trailer signature lines. Sent to rgw-bug-reproduction.
+  chunk and trailer signature lines. Sent for reproduction and disclosure.
 - **Found:** phase 2 task BC-31's fix round, 2026-10-20, checking what else
   on the path to the signature compare logs key material. Derived from the
   source, not reproduced.
@@ -24354,8 +24326,7 @@ Every new entry adds its row to this table, in document order.
     marker](#radosgw-from-v2100-deletes-the-current-null-versions-data-for-a-stale-synced-null-delete-marker)"
     ends the same way from v21.0.0 on, and on main at 8aa24c51928, in an
     unintended removal of the null version by another route: a stale null
-    delete marker's removal, which the rgw-bug-reproduction session
-    reproduced on v21.1.2.
+    delete marker's removal, which triage reproduced on v21.1.2.
   - The test that settles it, not run: two zones, a versioned bucket with a
     null version, and a PUT racing DeleteObject(versionId=V), so that the
     delete's unlink lands before its replay; then check the peer's null
@@ -24387,9 +24358,8 @@ Every new entry adds its row to this table, in document order.
   null_verid explicitly in set_olh's update_olh calls", is open and under
   review (checked 2026-11-02).
 - **Found:** phase 2 Task V5b, 2026-10-20, transcribing the bilog flags of
-  `apply_olh_log`'s removals; rgw-bug-reproduction's triage the same day
-  rated it conditionally security-relevant. Derived from the source, not
-  reproduced.
+  `apply_olh_log`'s removals; triage the same day rated it conditionally
+  security-relevant. Derived from the source, not reproduced.
 
 ## radosgw's set_olh cancels the pending attr of a link that timed out, though it may have landed
 
@@ -24807,14 +24777,13 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** pending; prior art not searched.
 - **Found:** phase 2 task V3a's review, which left whether the class updates
   or removes the marker untraced; traced at v19.2.7 and v20.2.4 by phase 2
-  task V9, 2026-10-20, whose fix round took rgw-bug-reproduction's triage,
-  which confirmed the key collision. The null delete marker's trigger was
-  found by phase 2 task C10b's review, 2026-10-23, and re-triaged by
-  rgw-bug-reproduction at v20.2.4; that of a completion sent before the
-  bucket's versioning was set by the same review's round 2, the same day;
-  the one-gateway reshard trigger and the failed null write's cancel by
-  phase 2 task V12b's review, 2026-10-27. Derived from the source, not
-  reproduced.
+  task V9, 2026-10-20, whose fix round took triage, which confirmed the key
+  collision. The null delete marker's trigger was found by phase 2 task
+  C10b's review, 2026-10-23, and re-triaged at v20.2.4; that of a completion
+  sent before the bucket's versioning was set by the same review's round 2,
+  the same day; the one-gateway reshard trigger and the failed null write's
+  cancel by phase 2 task V12b's review, 2026-10-27. Derived from the source,
+  not reproduced.
 
 ## radosgw's listing never repairs a version's list entry
 
@@ -25373,9 +25342,9 @@ Every new entry adds its row to this table, in document order.
   Impact). Its harm is permanent, so "a narrow race, therefore low
   severity" does not apply: the window is paid once and the damage never
   heals, since object lock, once on a bucket, is one no S3 request turns
-  off. Unreproduced: derived from the source. rgw-bug-reproduction's triage
-  verified its claims at v20.2.4 and classified it CONDITIONAL. It is one
-  more input to the sink of
+  off. Unreproduced: derived from the source. Triage verified its claims at
+  v20.2.4 and classified it CONDITIONAL. It is one more input to the sink
+  of
   "[radosgw's retried bucket write can land in a bucket re-created under the same name](#radosgws-retried-bucket-write-can-land-in-a-bucket-re-created-under-the-same-name)": `retry_raced_bucket_write`'s refresh by name,
   which writes into whatever instance the name now names.
 - **Evidence:** at v19.2.7, then v20.2.4.
@@ -25445,8 +25414,8 @@ Every new entry adds its row to this table, in document order.
   - The harm is a rule placed by someone who does not control the bucket.
     It is not whether a bucket's own controller may replace its rule with a
     weaker one, which Amazon S3's PutObjectLockConfiguration allows, and it
-    stays apart from rgw-bug-reproduction's L1-4, a different question in
-    the same function.
+    stays apart from triage's L1-4, a different question in the same
+    function.
 - **Releases:** v19.2.7 and v20.2.4.
 - **rgw-go:** does not reproduce it. PutObjectLockConfiguration writes
   through `retryBucketWrite`, which stops with 409 ConcurrentModification,
@@ -25458,9 +25427,9 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#74615](https://github.com/ceph/ceph/pull/74615), open, fails the retried
   write with NoSuchBucket when the name no longer resolves to the instance the
   request was authorized against. The unauthorized retry it also composes is
-  untouched. Sent to rgw-bug-reproduction, whose triage on
-  2026-10-21 added no row of its own: the case composes the two it tracks,
-  the by-name refresh and the unauthorized retry.
+  untouched. Sent for reproduction and disclosure; triage on 2026-10-21 added
+  no row of its own: the case composes the two it tracks, the by-name refresh
+  and the unauthorized retry.
 - **Found:** phase 2 task L2, 2026-10-21, reading the retry of
   `RGWPutBucketObjectLock::execute`; derived from the source, not
   reproduced.
@@ -25469,10 +25438,9 @@ Every new entry adds its row to this table, in document order.
 
 - **Kind:** defect, unfixed at v19.2.7, v20.2.4, v21.1.2 and ceph main
   8aa24c51928 (2026-10-30). Possibly security-relevant, which
-  rgw-bug-reproduction's triage
-  rated yes: a governance-control bypass. The actor creates a bucket it
-  owns, so nothing of anyone else's is touched; it needs a deployment whose
-  policies deny s3:PutBucketObjectLockConfiguration or
+  triage rated yes: a governance-control bypass. The actor creates a bucket
+  it owns, so nothing of anyone else's is touched; it needs a deployment
+  whose policies deny s3:PutBucketObjectLockConfiguration or
   s3:PutBucketVersioning; and its result is permanent. Unreproduced:
   derived from the source.
 - **Evidence:**
@@ -25561,11 +25529,11 @@ Every new entry adds its row to this table, in document order.
   permissions CreateBucket's config headers require, covers this: its fix,
   [ceph/ceph#74529](https://github.com/ceph/ceph/pull/74529), open, tests
   s3:PutBucketObjectLockConfiguration and s3:PutBucketVersioning when the
-  object-lock header is sent. Sent to rgw-bug-reproduction.
+  object-lock header is sent. Sent for reproduction and disclosure.
 - **Found:** phase 2 task L2's review, 2026-10-21, against Amazon S3's
   CreateBucket reference. The ownership check this entry first took for a
   working sibling was found dead by the scoped re-review and verified here
-  and by rgw-bug-reproduction. Derived from the source, not reproduced.
+  and in triage. Derived from the source, not reproduced.
 
 ## radosgw's CreateBucket checks s3:PutBucketOwnershipControls before it reads x-amz-object-ownership
 
@@ -25574,8 +25542,7 @@ Every new entry adds its row to this table, in document order.
   the check and it still never refuses anything. It is at ceph main
   8aa24c51928 (2026-10-30) and v21.1.2; v19.2.7 and v20.2.4 have no ownership controls at
   all, so no ref carries a working check. Possibly security-relevant, which
-  rgw-bug-reproduction's triage rated yes. Unreproduced: derived from the
-  source.
+  triage rated yes. Unreproduced: derived from the source.
 - **Evidence:**
   - The same function holds a live header check parsed early and this dead
     one parsed late, within twenty lines.
@@ -25663,11 +25630,10 @@ Every new entry adds its row to this table, in document order.
   permissions CreateBucket's config headers require, covers this: its fix,
   [ceph/ceph#74529](https://github.com/ceph/ceph/pull/74529), open, parses the headers
   before `verify_permission`, so the ownership check reads a value that is
-  there. Sent to rgw-bug-reproduction.
+  there. Sent for reproduction and disclosure.
 - **Found:** phase 2 task L2's scoped re-review, 2026-10-21, checking the
   sibling the CreateBucket-with-object-lock entry led with; verified here
-  and independently by rgw-bug-reproduction. Derived from the source, not
-  reproduced.
+  and independently in triage. Derived from the source, not reproduced.
 
 ## radosgw's CreateBucket takes an ACL other than private without s3:PutBucketAcl
 
@@ -25731,8 +25697,8 @@ Every new entry adds its row to this table, in document order.
   config headers are parsed before `verify_permission`, which then tests
   s3:PutBucketAcl, s3:PutBucketObjectLockConfiguration, s3:PutBucketVersioning
   and s3:PutBucketOwnershipControls as each header requires. That one tracker
-  and pull request cover the four CreateBucket entries here. Sent to
-  rgw-bug-reproduction.
+  and pull request cover the four CreateBucket entries here. Sent for
+  reproduction and disclosure.
 - **Found:** phase 2 task L2's review, 2026-10-21, beside the object-lock
   permissions on the same Amazon S3 page; ceph main's BlockPublicAcls check
   found by the controller and verified here. Derived from the source, not
@@ -25972,8 +25938,8 @@ Every new entry adds its row to this table, in document order.
     `src/rgw` declares, `data_hash_res` is the only one either tag streams
     with `<<`, and no `src/rgw` line streams a byte array cast to `char*`
     (task C6's fix round, a script over each file's declarations and every
-    `<<` of them, across line breaks; rgw-bug-reproduction's sweep at
-    v20.2.4 found the same fifteen arrays and the same one site).
+    `<<` of them, across line breaks; triage's sweep at v20.2.4 found the
+    same fifteen arrays and the same one site).
 - **Impact:** stack contents escape into log custody: the bytes are
   readable by whoever reads the gateway's log or a crash dump, the
   operator, not by the requester, who receives the error document alone. A
@@ -25993,7 +25959,7 @@ Every new entry adds its row to this table, in document order.
   carries at most the decoded value's length (`lifecycleContentMD5`,
   `internal/op/lifecycle.go`), and a mismatch carries nothing of either
   digest.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** task C6's review, 2026-10-21, reading the block "[radosgw's
   PutBucketLifecycle compares 16 bytes of a Content-MD5 of any
   length](#radosgws-putbucketlifecycle-compares-16-bytes-of-a-content-md5-of-any-length)"
@@ -26124,8 +26090,8 @@ Every new entry adds its row to this table, in document order.
     then the op's `init_processing`
     ([rgw_process.cc:202](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_process.cc#L202),
     [rgw_process.cc:202](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_process.cc#L202)).
-    The rgw-bug-reproduction session measured that order on a cluster, as
-    "[radosgw's XML parser expands the entities a request body
+    Triage measured that order on a cluster, as "[radosgw's XML parser
+    expands the entities a request body
     declares](#radosgws-xml-parser-expands-the-entities-a-request-body-declares)"
     records: equal-length anonymous bodies drew 400 MalformedXML and 404
     NoSuchKey, not 403.
@@ -26249,13 +26215,13 @@ Every new entry adds its row to this table, in document order.
   `rgw_max_post_pre_data_length`, 20 KiB by default, bounds the form data kept
   before the file part, a form past it gets 400
   MaxPostPreDataLengthExceeded, and kept fields are copied out of the receive
-  buffer. Sent to rgw-bug-reproduction, which logged it as
+  buffer. Sent for reproduction and disclosure; triage logged it as
   BC29-1, security conditional, and confirmed the mechanism and the order
   from the source.
 - **Found:** phase 2 task BC-29, 2026-10-21, bounding the form reader's
-  memory; the ratios, the order and the siblings from rgw-bug-reproduction's
-  triage and its reply the same day, the header-line shape from the task's
-  re-review. Derived from the source, not reproduced.
+  memory; the ratios, the order and the siblings from triage and its reply
+  the same day, the header-line shape from the task's re-review. Derived
+  from the source, not reproduced.
 
 ## radosgw cuts a POST form's quoted parameter at a semicolon
 
@@ -26580,7 +26546,7 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** [#83793](https://tracker.ceph.com/issues/83793), which we filed for the
   three S3 paths that write past their declared framing, covers this: its fix,
   [ceph/ceph#74600](https://github.com/ceph/ceph/pull/74600), open, marks the redirect
-  sent. Sent to rgw-bug-reproduction.
+  sent. Sent for reproduction and disclosure.
 - **Found:** phase 2 unit B, Task BC-14, 2026-10-22, porting the website
   GetObject's redirect. Derived from the source, not reproduced.
 
@@ -26691,7 +26657,7 @@ Every new entry adds its row to this table, in document order.
   header value's CR and LF go out as spaces"). It writes no such attr until
   it serves POST object, whose write refuses or folds the field's CR and LF
   (task BC-32).
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 unit B, Task BC-14, 2026-10-22, tracing where the
   website GetObject's redirect location comes from. Derived from the
   source, not reproduced.
@@ -26980,9 +26946,9 @@ Every new entry adds its row to this table, in document order.
   "leaves the OLH attrs as they are on disk, so a link applied after the
   read survives the write" in `internal/driver/stat_olh_test.go`. Its S3
   attr writes refuse a bucket whose versioning was ever enabled.
-- **Upstream:** pending: sent to rgw-bug-reproduction. Main's change came
-  with e1ac09ec912, "rgw/multisite: reset RGW_ATTR_OBJ_REPLICATION_TRACE
-  during object attr changes.", through
+- **Upstream:** pending: sent for reproduction and disclosure. Main's
+  change came with e1ac09ec912, "rgw/multisite: reset
+  RGW_ATTR_OBJ_REPLICATION_TRACE during object attr changes.", through
   [ceph/ceph#65479](https://github.com/ceph/ceph/pull/65479) (merge
   c45212043a2, 2025-09-30), not as a fix for this defect.
 - **Found:** phase 2 Task V6's review, 2026-10-22, tracing `SetObjectAttrs`
@@ -27202,7 +27168,7 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** [#83793](https://tracker.ceph.com/issues/83793), which we filed for the
   three S3 paths that write past their declared framing, covers this: its fix,
   [ceph/ceph#74600](https://github.com/ceph/ceph/pull/74600), open, builds the HEAD
-  error-document op without data. Sent to rgw-bug-reproduction.
+  error-document op without data. Sent for reproduction and disclosure.
 - **Found:** phase 2 unit B, Task BC-15, 2026-10-22, porting
   `serve_errordoc`. Derived from the source, not reproduced.
 
@@ -27449,7 +27415,7 @@ Every new entry adds its row to this table, in document order.
   six digits, as the class takes the digit count from the code"
   (`internal/driver/mfa_test.go`). fakerados's otp class counts the digits
   as the class does (`internal/testutil/fakerados/cls_otp_check.go`).
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 Task V13c's review, 2026-10-22, reading `verify` beside
   liboath's walk; checked at both tags in V13c's fix round.
 
@@ -28042,12 +28008,12 @@ Every new entry adds its row to this table, in document order.
   version it matched was replaced. On main (at 8aa24c51928, 2026-10-30),
   the tentacle branch after v20.2.4 and the umbrella branch, a bucket whose versioning is suspended
   has it too. Not
-  security-relevant (rgw-bug-reproduction's triage, 2026-10-22): a write
-  condition is a compare-and-swap guarantee to its writer, not an access
-  boundary, and every version written is kept. Reproduced on v19.2.7 and
-  v20.2.4 for a bucket whose versioning is enabled: all eight of eight
-  concurrent `If-None-Match: *` PutObjects of a new key succeeded in the
-  s3-test `test_put_object_versioned_if_none_match_concurrent`
+  security-relevant (triage, 2026-10-22): a write condition is a
+  compare-and-swap guarantee to its writer, not an access boundary, and every
+  version written is kept. Reproduced on v19.2.7 and v20.2.4 for a bucket whose
+  versioning is enabled: all eight of eight concurrent `If-None-Match: *`
+  PutObjects of a new key succeeded in the s3-test
+  `test_put_object_versioned_if_none_match_concurrent`
   ([jhoblitt/ceph#27](https://github.com/jhoblitt/ceph/pull/27)).
   A conditional DeleteObject naming no version on such a bucket writes
   its delete marker the same way, so concurrent If-Match deletes of the
@@ -28178,10 +28144,10 @@ Every new entry adds its row to this table, in document order.
 - **Found:** the phase 2 versioning research, defect 4, 2026-10-13;
   recorded by phase 2 task V7a, 2026-10-22, from the source at v19.2.7 and
   v20.2.4, and extended to main and the tentacle branch by V7a's review;
-  rgw-bug-reproduction verified the extension at the source. Reproduced by
-  phase 2 task V11, 2026-10-27, through its s3-test on both releases. The
-  delete marker: reproduced by phase 2 task V15a's recording of the
-  versioning s3-tests, 2026-11-12, and added by its review.
+  triage verified the extension at the source. Reproduced by phase 2 task
+  V11, 2026-10-27, through its s3-test on both releases. The delete
+  marker: reproduced by phase 2 task V15a's recording of the versioning
+  s3-tests, 2026-11-12, and added by its review.
 
 ## radosgw checks a suspended bucket's write conditions against the OLH head
 
@@ -28458,19 +28424,18 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** we filed [#83761](https://tracker.ceph.com/issues/83761), whose fix,
   [ceph/ceph#74521](https://github.com/ceph/ceph/pull/74521), is open and takes the sink:
   a preflight skips the MFA check and gets a bare `LocalApplier`, so
-  `verify_mfa` has no device to check. Sent to rgw-bug-reproduction; prior art
-  not searched.
+  `verify_mfa` has no device to check. Sent for reproduction and disclosure;
+  prior art not searched.
 - **Found:** phase 2 Task V13d, 2026-10-22, reading what `postauth_init`
   does for a request its identity's grant did not verify. Derived from the
   source, not reproduced.
 
 ## radosgw's user removal leaves the user's MFA devices and their seeds in the otp pool
 
-- **Kind:** defect, security-relevant, conditional (rgw-bug-reproduction's
-  triage, 2026-10-22, at v20.2.4), found by us: secret material outlives
-  its account. A removed user's otp object, `user:<uid>`
-  in the zone's otp_pool, keeps every device's seed and replay state.
-  Unreproduced: derived from the source.
+- **Kind:** defect, security-relevant, conditional (triage, 2026-10-22, at
+  v20.2.4), found by us: secret material outlives its account. A removed
+  user's otp object, `user:<uid>` in the zone's otp_pool, keeps every
+  device's seed and replay state. Unreproduced: derived from the source.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - Every user removal ends in `RGWSI_User_RADOS::remove_user_info`, which
     removes the active keys' and swift names' indexes, the email index, the
@@ -28554,21 +28519,19 @@ Every new entry adds its row to this table, in document order.
   caller with the `metadata` read cap, and rgw-go's only path that removes
   them, `DELETE /admin/metadata/otp?key=user:<uid>`, radosgw-admin's
   `metadata rm otp:user:<uid>` (`internal/driver/metadata_otp.go`).
-- **Upstream:** pending: sent to rgw-bug-reproduction. Prior art not
-  searched.
+- **Upstream:** pending: sent for reproduction and disclosure. Prior
+  art not searched.
 - **Found:** phase 2 Task V13d's review, 2026-10-22, reasoning about the
   s3-tests harness's main user created again after a removal; every removal
   path traced in the task's first fix round; verified at v20.2.4 by
-  rgw-bug-reproduction's triage the same day, which filed it as security:
-  conditional and linked it to its WP17-2. Derived from the source, not
-  reproduced.
+  triage the same day, which filed it as security: conditional and linked
+  it to its WP17-2. Derived from the source, not reproduced.
 
 ## radosgw lets a requester's own MFA device satisfy another owner's MFA delete
 
-- **Kind:** defect, security-relevant, conditional (rgw-bug-reproduction's
-  triage, 2026-10-22, at v20.2.4), found by us: MFA delete answers to
-  whichever user sends the request, not to the bucket's owner. Two limits
-  bound it:
+- **Kind:** defect, security-relevant, conditional (triage, 2026-10-22, at
+  v20.2.4), found by us: MFA delete answers to whichever user sends the
+  request, not to the bucket's owner. Two limits bound it:
   - only an administrator gives a user a device, so the non-owner needs a
     device an administrator issued;
   - the case that matters, a non-owner turning the bucket's MFA delete off,
@@ -28653,12 +28616,12 @@ Every new entry adds its row to this table, in document order.
   neither unless the requester owns the bucket.
 - **Upstream:** we filed [#83798](https://tracker.ceph.com/issues/83798), whose fix,
   [ceph/ceph#74605](https://github.com/ceph/ceph/pull/74605), is open: a verified pin
-  counts only from the bucket owner's root identity or an admin. Sent to
-  rgw-bug-reproduction; prior art not searched.
+  counts only from the bucket owner's root identity or an admin. Sent
+  for reproduction and disclosure; prior art not searched.
 - **Found:** phase 2 Task V13d's automated security review, 2026-10-22;
   traced at both tags in the task's first fix round; verified at v20.2.4 by
-  rgw-bug-reproduction's triage the same day, which filed it as security:
-  conditional. Derived from the source, not reproduced.
+  triage the same day, which filed it as security: conditional. Derived
+  from the source, not reproduced.
 
 ## radosgw's lifecycle expiration guards its removal with the listed mtime's second alone
 
@@ -28919,10 +28882,9 @@ Every new entry adds its row to this table, in document order.
   "[radosgw lets an ACL grant change a bucket's public access
   block](#radosgw-lets-an-acl-grant-change-a-buckets-public-access-block)"
   is the same sink for the public access block. One fix, keeping ACL grants
-  from both sets of actions, covers both. rgw-bug-reproduction's triage at
-  v21.1.2 reports this entry with that one, as the same `op_to_perm`
-  WRITE_ACP and READ_ACP fallback that also gives the bucket policy ops to
-  ACL grantees.
+  from both sets of actions, covers both. Triage at v21.1.2 reports this
+  entry with that one, as the same `op_to_perm` WRITE_ACP and READ_ACP
+  fallback that also gives the bucket policy ops to ACL grantees.
 - **Impact:** under ObjectWriter or BucketOwnerPreferred, any WRITE_ACP
   grantee of the bucket can set BucketOwnerEnforced, after which every
   object ACL the owner gave out grants nothing, or move the bucket between
@@ -28942,7 +28904,7 @@ Every new entry adds its row to this table, in document order.
   `authz.Evaluator.VerifyBucketOwnerOrPolicy`, `internal/authz/evaluator.go`;
   `docs/differences.md`, "rgw-go stores and enforces ownership controls a
   floor radosgw ignores"). The S3 handler does not route the ops yet.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 task BC-28c, 2026-10-23, reading v21.1.2's ops beside
   the public access block's entry. Derived from the source, not reproduced.
 
@@ -29019,7 +28981,8 @@ Every new entry adds its row to this table, in document order.
   permissions CreateBucket's config headers require, covers this: its fix,
   [ceph/ceph#74529](https://github.com/ceph/ceph/pull/74529), open, refuses
   BucketOwnerEnforced together with an ACL other than private, with
-  InvalidBucketAclWithObjectOwnership. Sent to rgw-bug-reproduction.
+  InvalidBucketAclWithObjectOwnership. Sent for reproduction and
+  disclosure.
 - **Found:** phase 2 task BC-28c, 2026-10-23, comparing v21.1.2's
   CreateBucket with its PutBucketOwnershipControls against Amazon S3's
   reference. Derived from the source, not reproduced.
@@ -29202,7 +29165,7 @@ Every new entry adds its row to this table, in document order.
   without calling the class, so no rgw-go check walks a window over 1024
   steps (`uncheckedOTPDevice`, `internal/driver/mfa.go`;
   `docs/differences.md`, "A stored MFA device outside the otp put's bounds does not verify").
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 task WP-19's automated security review, 2026-10-23;
   checked at both tags in the task. Derived from the source, not
   reproduced.
@@ -29282,7 +29245,7 @@ Every new entry adds its row to this table, in document order.
   without calling the class, as its stored `seed_bin` is empty, so no code
   verifies through rgw-go (`uncheckedOTPDevice`, `internal/driver/mfa.go`;
   `docs/differences.md`, "A stored MFA device outside the otp put's bounds does not verify").
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 task WP-19, 2026-10-23, comparing the otp put's
   checks with `mfa create`'s at both tags. Derived from the source, not
   reproduced.
@@ -29563,7 +29526,7 @@ Every new entry adds its row to this table, in document order.
   version's data. A principal allowed s3:PutObject and s3:GetObject on the
   key reaches it, and so destroys the data of a version it may not delete,
   a removal S3 grants only with s3:DeleteObjectVersion and, on a bucket
-  with MFA delete, a code. rgw-bug-reproduction logged it as
+  with MFA delete, a code. Triage logged it as
   V7B-1-SUSPENDED-SELF-COPY-SHARES-VERSION-TAILS, security-relevant,
   verified at v20.2.4. **The limits:** the source needs tails, since
   `copy_data` forces a real copy when there is no tail, when the head is
@@ -29662,7 +29625,7 @@ Every new entry adds its row to this table, in document order.
   `internal/driver/copy.go`; `docs/differences.md`, "A copy onto its own
   key in a suspended bucket references the current version's tails").
   Pinned in `internal/driver/copy_versioned_test.go`.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 task V7b, 2026-10-23, comparing rgw-go's self-copy
   test with copy_obj's; derived from the source, not reproduced.
 
@@ -29880,7 +29843,7 @@ Every new entry adds its row to this table, in document order.
   object's retention and set or release its legal hold, where Amazon S3
   lets no ACL grant reach those actions. Unfixed at v19.2.7 and v20.2.4.
   Unreproduced on a running release: derived from the source, and
-  confirmed at v20.2.4 by rgw-bug-reproduction's triage of the source.
+  confirmed at v20.2.4 by triage of the source.
 - **Evidence:** paths are under `src/rgw/`.
   - `op_to_perm` gives RGW_PERM_WRITE to s3:PutObjectRetention,
     s3:PutObjectLegalHold and s3:BypassGovernanceRetention, and in the same
@@ -30011,8 +29974,8 @@ Every new entry adds its row to this table, in document order.
   decides s3:BypassGovernanceRetention, passes the bucket's owner alone and
   refuses an account's identity, in `verify_bucket_permission` and
   `verify_object_permission` both. The retention, the legal hold and the
-  tags keep their ACL fallback there; that half is pending, sent to
-  rgw-bug-reproduction.
+  tags keep their ACL fallback there; that half is pending, sent for
+  reproduction and disclosure.
 - **Found:** phase 2 task L3's review, 2026-10-23, at the object-lock ops'
   authorization boundary; derived from the source, not reproduced.
 
@@ -30748,7 +30711,7 @@ Every new entry adds its row to this table, in document order.
   its head is written"). "refuses a completion whose upload info does not
   decode, where radosgw completes it without the upload's lock"
   (`internal/driver/objectlock_test.go`) pins it.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 task L5a's review, 2026-10-27, at the completion's
   object lock fields. Derived from the source, not reproduced.
 
@@ -30758,9 +30721,9 @@ Every new entry adds its row to this table, in document order.
   v20.2.4: `GET /admin/config?type=zone` writes the zone's `tier_config` as
   it was stored, so the S3 secret of a cloud sync zone's endpoint, or the
   password of an elasticsearch zone's, reaches a caller holding only the
-  `zone=read` cap. rgw-bug-reproduction rated it security-relevant on
-  2026-10-27, as addendum material to the disclosed report of the zone's
-  system key ("[radosgw hands the zone's system key to any holder of
+  `zone=read` cap. Triage rated it security-relevant on 2026-10-27, as
+  addendum material to the disclosed report of the zone's system key
+  ("[radosgw hands the zone's system key to any holder of
   zone=read](#radosgw-hands-the-zones-system-key-to-any-holder-of-zoneread)").
   Unreproduced: derived from the source.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
@@ -30879,7 +30842,7 @@ Every new entry adds its row to this table, in document order.
   zone's system key, covers this too: its fix,
   [ceph/ceph#74526](https://github.com/ceph/ceph/pull/74526), open, replaces every
   `secret` and `password` in `tier_config` and the userinfo of every
-  `endpoint`. Sent to rgw-bug-reproduction.
+  `endpoint`. Sent for reproduction and disclosure.
 - **Found:** phase 2 task WP-20b, 2026-10-27, auditing the admin answers
   that render zone configuration for tier secrets. Derived from the source,
   not reproduced.
@@ -31208,13 +31171,13 @@ Every new entry adds its row to this table, in document order.
 
 ## radosgw's DeleteObjectTagging naming no version writes the key's OLH head, not its current version
 
-- **Kind:** defect, security: rgw-bug-reproduction's triage (2026-10-27)
-  rates it a security defect of low severity. It touches the integrity of a
-  noncurrent version's tags, which S3 lets a requester change only under
+- **Kind:** defect, security: triage (2026-10-27) rates it a security
+  defect of low severity. It touches the integrity of a noncurrent
+  version's tags, which S3 lets a requester change only under
   `s3:DeleteObjectVersionTagging`, and of the bucket index's accounting;
   and it is an S3-correctness defect, as the current version keeps the tags
-  the request removes. Reproduced at v20.2.4 by rgw-bug-reproduction on a
-  disposable cluster, 2026-10-27.
+  the request removes. Reproduced at v20.2.4 on a disposable cluster,
+  2026-10-27.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - `RGWDeleteObjTags` authorizes a request naming no version for
     `s3:DeleteObjectTagging` and calls `delete_obj_attrs` on `s->object`,
@@ -31263,7 +31226,7 @@ Every new entry adds its row to this table, in document order.
     ([cls_rgw.cc:563-568](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L563-L568),
     [cls_rgw.cc:614-619](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L614-L619)).
 - **Impact:** on a versioned key whose current version is not the null
-  version, as rgw-bug-reproduction's v20.2.4 run reproduced it:
+  version, as the v20.2.4 triage run reproduced it:
   - the request answers 204 and the current version keeps its tags: a HEAD
     still shows its `x-amz-tagging-count`, and the tags go on matching
     `s3:ExistingObjectTag` conditions;
@@ -31293,10 +31256,9 @@ Every new entry adds its row to this table, in document order.
   8aa24c51928), lifecycle tag filters, the Swift
   and admin callers of `delete_obj_attrs`, and what `bucket check --fix`
   makes of the phantom.
-- **Releases:** reproduced at v20.2.4 on a disposable cluster by
-  rgw-bug-reproduction, 2026-10-27; v19.2.7 from the source, not
-  reproduced. Main is unchanged in the source, by rgw-bug-reproduction's
-  check, and at 8aa24c51928 (2026-10-30).
+- **Releases:** reproduced at v20.2.4 on a disposable cluster,
+  2026-10-27; v19.2.7 from the source, not reproduced. Main is unchanged
+  in the source, by a triage check, and at 8aa24c51928 (2026-10-30).
 - **rgw-go:** differs: DeleteObjectTagging removes the tags of the version
   its read resolved, the current one when none is named, and touches
   neither the OLH head nor the null version's index entry
@@ -31312,11 +31274,11 @@ Every new entry adds its row to this table, in document order.
   as `modify_obj_attrs()` does, reading through `read_attrs()` so an empty
   instance follows the olh; it attaches with a `Fixes:` trailer to
   [#54214](https://tracker.ceph.com/issues/54214), an older issue of another
-  reporter's, not one we filed. Triaged by rgw-bug-reproduction, 2026-10-27;
-  prior art not searched beyond that issue.
+  reporter's, not one we filed. Triaged 2026-10-27; prior art not searched
+  beyond that issue.
 - **Found:** phase 2 task V14a, 2026-10-27, serving DeleteObjectTagging on
   versioned buckets, tracing a lead from task V6's review; reproduced at
-  v20.2.4 by rgw-bug-reproduction, 2026-10-27.
+  v20.2.4, 2026-10-27.
 
 ## radosgw answers a copy source naming a delete marker's version 404 NoSuchKey
 
@@ -31463,21 +31425,20 @@ Every new entry adds its row to this table, in document order.
 ## radosgw's lifecycle transition of a version writes its head unguarded
 
 - **Kind:** defect, data protection and integrity, and for a version a
-  regression. Possibly security-relevant: rgw-bug-reproduction's triage
-  (2026-10-27) rates it yes. A lifecycle transition rewrites its object in
-  place, and for a key with an instance its head write compares nothing it
-  read, so an attr write made during the copy, a legal hold or a retention
-  extension among them, is reverted, and a version removed during the copy
-  is written back. The rewrite of a noncurrent null version compares the
-  head as it stands after the copy, so a null write made during the copy
-  is overwritten. A guarded rewrite that loses its race is counted as a
-  transition done. Reproduced at v20.2.4 by rgw-bug-reproduction on a
-  disposable cluster with radosgw's own lifecycle thread: a retention
-  extension and a legal hold made during the copy were reverted, a tag
-  written during the copy on a versioned bucket without object lock was
-  lost, a version deleted during the copy came back, a null write made
-  during the copy of the noncurrent null version was overwritten, and the
-  unversioned control held.
+  regression. Possibly security-relevant: triage (2026-10-27) rates it
+  yes. A lifecycle transition rewrites its object in place, and for a key
+  with an instance its head write compares nothing it read, so an attr
+  write made during the copy, a legal hold or a retention extension among
+  them, is reverted, and a version removed during the copy is written
+  back. The rewrite of a noncurrent null version compares the head as it
+  stands after the copy, so a null write made during the copy is
+  overwritten. A guarded rewrite that loses its race is counted as a
+  transition done. Reproduced at v20.2.4 on a disposable cluster with
+  radosgw's own lifecycle thread: a retention extension and a legal hold
+  made during the copy were reverted, a tag written during the copy on a
+  versioned bucket without object lock was lost, a version deleted during
+  the copy came back, a null write made during the copy of the noncurrent
+  null version was overwritten, and the unversioned control held.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - The transition passes the version's key to `transition_obj`
     ([rgw_lc.cc:1515-1516](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L1515-L1516),
@@ -31590,8 +31551,8 @@ Every new entry adds its row to this table, in document order.
     [rgw_lc.cc:1582-1585](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L1582-L1585)),
     and on Tentacle commits the transition's notification
     ([rgw_lc.cc:1573-1580](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L1573-L1580)),
-    for an object that did not move. rgw-bug-reproduction's v20.2.4 cluster
-    logged TRANSITIONED for a transition whose head write was cancelled.
+    for an object that did not move. The v20.2.4 triage run logged
+    TRANSITIONED for a transition whose head write was cancelled.
 - **Impact:** a legal hold or a retention extension a client sets on a
   version while lifecycle copies it is silently undone, so the version can
   be deleted while the client believes it protected. A version a client
@@ -31600,10 +31561,10 @@ Every new entry adds its row to this table, in document order.
   replaced by the old bytes. A transition that lost its race is logged as
   done and, on Tentacle, notified, though the object stays in its class
   until a later pass. The window is the copy, minutes for a large object.
-- **Releases:** reproduced at v20.2.4 by rgw-bug-reproduction on a
-  disposable cluster (2026-10-27); v19.2.7 from the source, not
-  reproduced. Unfixed at v19.2.7 and v20.2.4; for a version, a
-  regression since v19.2.7 and v20.2.1. v19.2.6 guards: its
+- **Releases:** reproduced at v20.2.4 on a disposable cluster
+  (2026-10-27); v19.2.7 from the source, not reproduced. Unfixed
+  at v19.2.7 and v20.2.4; for a version, a regression since
+  v19.2.7 and v20.2.1. v19.2.6 guards: its
   `prepare_atomic_modification` compares the write tag for every atomic
   write whatever the key
   ([rgw_rados.cc:6493-6513](https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rados.cc#L6493-L6513) at v19.2.6).
@@ -31628,7 +31589,7 @@ Every new entry adds its row to this table, in document order.
   rewrite of a version is unguarded" (`internal/driver/lc_transition_test.go`)
   and "fails under the raw flag once the head the source was read from is
   written or removed" (`internal/driver/copy_test.go`) pin it.
-- **Upstream:** pending: sent to rgw-bug-reproduction; related:
+- **Upstream:** pending: sent for reproduction and disclosure; related:
   [ceph/ceph#72118](https://github.com/ceph/ceph/pull/72118), which guards
   conditional versioned writes only, and `transition_obj` sets no condition.
   The regression's origin is 55f5b762c67, "RGW | fix conditional Delete and
@@ -31645,13 +31606,12 @@ Every new entry adds its row to this table, in document order.
   names [#81669](https://tracker.ceph.com/issues/81669). The unguarded
   rewrite itself is still pending.
 - **Found:** phase 2 task C11, 2026-10-27, reading `transition_obj`'s
-  guard at both tags, which rgw-bug-reproduction's intake verified at both
-  tags and main the same day; the noncurrent null version's write, later
-  in C11 the same day. C11's review the same day traced the regression to
-  its origin, corrected the noncurrent null version's mechanism to the two
-  passes and found the lost race's success. rgw-bug-reproduction
-  reproduced it at v20.2.4 on a disposable cluster the same day; v19.2.7
-  is derived from the source.
+  guard at both tags, which a triage intake verified at both tags and main
+  the same day; the noncurrent null version's write, later in C11 the same
+  day. C11's review the same day traced the regression to its origin,
+  corrected the noncurrent null version's mechanism to the two passes and
+  found the lost race's success. Triage reproduced it at v20.2.4 on a
+  disposable cluster the same day; v19.2.7 is derived from the source.
 
 ## radosgw's lifecycle transition of a null version whose head is an OLH puts its OLH attrs back, reverting a link that lands during the copy
 
@@ -31666,11 +31626,11 @@ Every new entry adds its row to this table, in document order.
   write's second pass reads after the copy, as "[radosgw's lifecycle
   transition of a version writes its head
   unguarded](#radosgws-lifecycle-transition-of-a-version-writes-its-head-unguarded)"
-  traces. Reproduced at v20.2.4 by rgw-bug-reproduction on a disposable
-  cluster, only when the head already carried `olh.*` attrs: GET served
-  the old null version while the index listed the new version as latest.
-  When the current null version's head was not yet an OLH, the
-  transition's write was guarded and cancelled.
+  traces. Reproduced at v20.2.4 on a disposable cluster, only when the
+  head already carried `olh.*` attrs: GET served the old null version
+  while the index listed the new version as latest. When the current
+  null version's head was not yet an OLH, the transition's write was
+  guarded and cancelled.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - The head must already be an OLH, carrying `olh.*` attrs. A null
     version's head that is not yet one becomes one at the first link of
@@ -31700,11 +31660,10 @@ Every new entry adds its row to this table, in document order.
   null version, whose head is already an OLH, GET and HEAD of the key
   serve the version the OLH named before, while the index lists the new
   version current, until the key's next link. The window is the copy.
-- **Releases:** reproduced at v20.2.4 by rgw-bug-reproduction on a disposable
-  cluster (2026-10-27); v19.2.7 from the source, not reproduced. Main at
-  8aa24c51928 (2026-10-30) keeps it, where all four ranges cited above at
-  v20.2.4 are unchanged: `transition_obj` still erases no OLH attr from what
-  it rewrites
+- **Releases:** reproduced at v20.2.4 on a disposable cluster (2026-10-27);
+  v19.2.7 from the source, not reproduced. Main at 8aa24c51928 (2026-10-30)
+  keeps it, where all four ranges cited above at v20.2.4 are unchanged:
+  `transition_obj` still erases no OLH attr from what it rewrites
   ([rgw_rados.cc:5849-5890](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/driver/rados/rgw_rados.cc#L5849-L5890)),
   and the head write still sets every attr it was given
   ([rgw_rados.cc:3509-3565](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/driver/rados/rgw_rados.cc#L3509-L3565)).
@@ -31717,27 +31676,25 @@ Every new entry adds its row to this table, in document order.
   null version's data in its key's OLH head without writing back the OLH
   attrs it read, so a link landing during the rewrite stands"
   (`internal/driver/lc_transition_test.go`) pins.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 task C11, 2026-10-27, on fakerados: a mutation that
   kept the read's OLH attrs made the key serve the version its OLH named
   before a version put during the null version's transition.
-  rgw-bug-reproduction reproduced it at v20.2.4 on a disposable cluster
-  the same day, and found the precondition that the head already be an
-  OLH.
+  Triage reproduced it at v20.2.4 on a disposable cluster the same day,
+  and found the precondition that the head already be an OLH.
 
 ## radosgw's lifecycle transition hides the current version once another version of its key has been removed
 
 - **Kind:** defect, S3 correctness and data visibility. Not
-  security-relevant: rgw-bug-reproduction's triage (2026-10-27). The
-  transition of a key's current version links it at the version's own
-  `versioned_epoch`, and once a noncurrent version of the key has been
-  removed that epoch is below the OLH entry's, so the link writes the
-  version noncurrent while the OLH still names it. The same link hides a
-  version made current during its copy: the removal of the current version
-  by its id makes the version behind it, the one a
-  NoncurrentVersionTransition is moving, current at a new epoch, above the
-  one the transition links at. Reproduced at v20.2.4 by
-  rgw-bug-reproduction on a disposable cluster with radosgw's own
+  security-relevant: triage (2026-10-27). The transition of a key's
+  current version links it at the version's own `versioned_epoch`, and
+  once a noncurrent version of the key has been removed that epoch is
+  below the OLH entry's, so the link writes the version noncurrent while
+  the OLH still names it. The same link hides a version made current
+  during its copy: the removal of the current version by its id makes the
+  version behind it, the one a NoncurrentVersionTransition is moving,
+  current at a new epoch, above the one the transition links at.
+  Reproduced at v20.2.4 on a disposable cluster with radosgw's own
   lifecycle thread, for a noncurrent version's removal: the key dropped
   from ListObjects while GET served it, with the OLH entry's epoch at 4
   against the transition's `versioned_epoch` of 3. The version made
@@ -31830,13 +31787,13 @@ Every new entry adds its row to this table, in document order.
   ListObjectVersions, though GET serves it; lifecycle no longer expires or
   transitions it as current, and a NoncurrentVersionTransition can move it
   early. No data is lost. It lasts until the key's next link.
-- **Releases:** reproduced at v20.2.4 by rgw-bug-reproduction on a disposable
-  cluster (2026-10-27); v19.2.7 from the source, not reproduced. Main at
-  8aa24c51928 (2026-10-30) still reaches it for index state an older class
-  wrote, and is narrower for new state. Since 75c7b8ece79, first tagged in
-  v21.0.1, an unlink no longer raises the OLH entry's epoch, `start_modify`
-  being called with `replace` false, and the unlink of the version the OLH
-  names sets the entry's epoch to the next version's own
+- **Releases:** reproduced at v20.2.4 on a disposable cluster (2026-10-27);
+  v19.2.7 from the source, not reproduced. Main at 8aa24c51928 (2026-10-30)
+  still reaches it for index state an older class wrote, and is narrower for
+  new state. Since 75c7b8ece79, first tagged in v21.0.1, an unlink no longer
+  raises the OLH entry's epoch, `start_modify` being called with `replace`
+  false, and the unlink of the version the OLH names sets the entry's epoch
+  to the next version's own
   ([cls_rgw.cc:2178-2201](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/cls/rgw/cls_rgw.cc#L2178-L2201),
   [cls_rgw.cc:2225-2238](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/cls/rgw/cls_rgw.cc#L2225-L2238),
   [cls_rgw.cc:1656-1666](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/cls/rgw/cls_rgw.cc#L1656-L1666)),
@@ -31873,25 +31830,24 @@ Every new entry adds its row to this table, in document order.
 - **Found:** phase 2 task C11's review, 2026-10-27, from the source; the
   fix round's fail-first run showed rgw-go's earlier transition hiding the
   version the same way on fakerados, which emulates the class's steps.
-  rgw-bug-reproduction reproduced it at v20.2.4 on a disposable cluster
-  the same day. C11's re-review found the version made current during its
-  copy the same day, on fakerados.
+  Triage reproduced it at v20.2.4 on a disposable cluster the same day.
+  C11's re-review found the version made current during its copy the same
+  day, on fakerados.
 
 ## radosgw's lifecycle transition locks a version the bucket's default retention never covered
 
 - **Kind:** defect, S3 correctness and data protection.
-  rgw-bug-reproduction's triage (2026-10-27): not security-relevant on its
-  own; the delegated case is unscored unless reproduced. A lifecycle
-  transition rewrites a version as a create, and radosgw gives a create
-  without a retention the bucket's default one, so a version that had no
-  retention of its own is locked from the transition on. The delegated
-  case: a principal with `s3:PutBucketObjectLockConfiguration` but not
-  `s3:PutObjectRetention` can lock existing versions, in COMPLIANCE mode
-  too, by setting a default rule and letting a lifecycle transition reach
-  them. Reproduced at v20.2.4 by rgw-bug-reproduction on a disposable
-  cluster, in GOVERNANCE and in COMPLIANCE mode: the default retention, the
-  version's mtime plus the rule's period, was stamped on an existing
-  version, and a DELETE of that version then answered 403.
+  Triage (2026-10-27): not security-relevant on its own; the delegated case
+  is unscored unless reproduced. A lifecycle transition rewrites a version
+  as a create, and radosgw gives a create without a retention the bucket's
+  default one, so a version that had no retention of its own is locked from
+  the transition on. The delegated case: a principal with
+  `s3:PutBucketObjectLockConfiguration` but not `s3:PutObjectRetention` can
+  lock existing versions, in COMPLIANCE mode too, by setting a default rule
+  and letting a lifecycle transition reach them. Reproduced at v20.2.4 on a
+  disposable cluster, in GOVERNANCE and in COMPLIANCE mode: the default
+  retention, the version's mtime plus the rule's period, was stamped on an
+  existing version, and a DELETE of that version then answered 403.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - `_do_write_meta` adds the bucket's default retention to a
     `PUT_OBJ_CREATE` write whose attrs carry none
@@ -31917,10 +31873,10 @@ Every new entry adds its row to this table, in document order.
   mtime plus the default period: in COMPLIANCE mode by nobody, in
   GOVERNANCE mode only with a bypass. A version past that date carries a
   retention that has run out.
-- **Releases:** reproduced at v20.2.4 by rgw-bug-reproduction on a disposable
-  cluster (2026-10-27); v19.2.7 from the source, not reproduced. Main at
-  8aa24c51928 (2026-10-30) keeps it: the default retention block, its date and
-  `PUT_OBJ_CREATE` are unchanged
+- **Releases:** reproduced at v20.2.4 on a disposable cluster (2026-10-27);
+  v19.2.7 from the source, not reproduced. Main at 8aa24c51928 (2026-10-30)
+  keeps it: the default retention block, its date and `PUT_OBJ_CREATE` are
+  unchanged
   ([rgw_rados.cc:3497-3507](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/driver/rados/rgw_rados.cc#L3497-L3507),
   [rgw_object_lock.cc:105-113](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_object_lock.cc#L105-L113),
   [rgw_putobj_processor.cc:414](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/driver/rados/rgw_putobj_processor.cc#L414)),
@@ -31936,7 +31892,7 @@ Every new entry adds its row to this table, in document order.
   (`internal/driver/lc_transition_test.go`) pins it.
 - **Upstream:** pending; prior art not searched.
 - **Found:** phase 2 task C11's review, 2026-10-27, reading the task
-  brief's default retention against S3; rgw-bug-reproduction verified the
+  brief's default retention against S3; triage verified the
   default-retention block, `PUT_OBJ_CREATE` and the lock date from the
   source, and reproduced it at v20.2.4 on a disposable cluster, the same
   day.
@@ -32019,12 +31975,12 @@ Every new entry adds its row to this table, in document order.
 ## radosgw's Elasticsearch sync module deletes a document without the module's headers
 
 - **Kind:** defect, S3-correctness of the sync module, not security-relevant
-  (rgw-bug-reproduction's triage, 2026-10-27, row
-  N12-3B-ES-SYNC-DELETE-NO-AUTH-HEADERS). The module sends its
-  `default_headers` with every request it makes to Elasticsearch except
-  the removal of an object's document, which sends no headers. They are
-  Content-Type and, when the module's username and password are set, a
-  Basic Authorization header. Unreproduced: derived from the source.
+  (triage, 2026-10-27, row N12-3B-ES-SYNC-DELETE-NO-AUTH-HEADERS). The
+  module sends its `default_headers` with every request it makes to
+  Elasticsearch except the removal of an object's document, which sends no
+  headers. They are Content-Type and, when the module's username and
+  password are set, a Basic Authorization header. Unreproduced: derived from
+  the source.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - `default_headers` holds Content-Type
     ([rgw_sync_module_es.cc:175](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sync_module_es.cc#L175),
@@ -32060,26 +32016,25 @@ Every new entry adds its row to this table, in document order.
   whole ([rgw_http_client.cc:588](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_http_client.cc#L588),
   [rgw_http_client.cc:588](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_http_client.cc#L588)),
   so that way of configuring the endpoint is not affected.
-- **Releases:** v19.2.7 and v20.2.4; per rgw-bug-reproduction, main is
+- **Releases:** v19.2.7 and v20.2.4; per a triage check, main is
   identical, and so it is at 8aa24c51928 (2026-10-30), which deprecates
   the module (7e9802cc582) and leaves the removal unchanged.
 - **rgw-go:** unaffected: it runs no sync modules (`docs/exclusions.md`,
   "Multisite").
 - **Upstream:** pending; prior art not searched.
-- **Found:** rgw-bug-reproduction, 2026-10-27, packaging WP20B-1 (the zone
-  config's sync credentials). Derived from the source, not reproduced.
+- **Found:** triage, 2026-10-27, packaging WP20B-1 (the zone config's sync
+  credentials). Derived from the source, not reproduced.
 
 ## radosgw's JSON parser lexes `\x` and `\X` escapes by the CPU's char signedness, and drops octal and `\X` escapes
 
 - **Kind:** defect, S3-correctness. Not security-relevant:
-  rgw-bug-reproduction's triage (2026-10-27) rates it no. The escapes sit
-  in text the signer writes: the uploader cannot alter a signed POST
-  policy, a conforming signer never emits an octal or `\X` escape, and a
-  zone's tier config is the admin's, so no actor gains control over an
-  escape. A non-standard signer can still end up with a wider condition
-  than it meant, and gateways on mixed architectures can disagree.
-  Unreproduced on a running system: derived from the source and from a
-  C++ oracle built from it.
+  triage (2026-10-27) rates it no. The escapes sit in text the signer
+  writes: the uploader cannot alter a signed POST policy, a conforming
+  signer never emits an octal or `\X` escape, and a zone's tier config is
+  the admin's, so no actor gains control over an escape. A non-standard
+  signer can still end up with a wider condition than it meant, and
+  gateways on mixed architectures can disagree. Unreproduced on a running
+  system: derived from the source and from a C++ oracle built from it.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's;
   `src/json_spirit` is identical at the two tags.
   - json_spirit lexes a string with boost classic's `lex_escape_ch_p`
@@ -32143,9 +32098,9 @@ Every new entry adds its row to this table, in document order.
   gets another condition than it meant: a `starts-with` on "01" where it
   wrote "A".
 - **Releases:** v19.2.7 and v20.2.4. Main is unchanged, by
-  rgw-bug-reproduction's check (2026-10-27): the substitution switch and
-  the `lex_escape_ch_p` grammar are the same there, and still at
-  8aa24c51928 (2026-10-30).
+  a triage check (2026-10-27): the substitution switch and the
+  `lex_escape_ch_p` grammar are the same there, and still at 8aa24c51928
+  (2026-10-30).
 - **rgw-go:** differs. `internal/jsonspirit` refuses a `\x` or `\X`
   escape the lexer takes rather than read it as one architecture does: a
   POST policy
@@ -32166,8 +32121,7 @@ Every new entry adds its row to this table, in document order.
 ## radosgw's JSON parser reads a short `\u` escape through the next escape's backslash
 
 - **Kind:** defect, S3-correctness. Not security-relevant:
-  rgw-bug-reproduction's triage (2026-10-29) rates it no, as an addendum
-  to its triage of
+  triage (2026-10-29) rates it no, as an addendum to its triage of
   "[radosgw's JSON parser lexes `\x` and `\X` escapes by the CPU's char
   signedness, and drops octal and `\X`
   escapes](#radosgws-json-parser-lexes-x-and-x-escapes-by-the-cpus-char-signedness-and-drops-octal-and-x-escapes)",
@@ -32250,12 +32204,12 @@ Every new entry adds its row to this table, in document order.
 ## radosgw's permission override lets an admin delete a version under MFA delete without a code
 
 - **Kind:** defect, defence in depth and consistency between the releases.
-  Not security-relevant: rgw-bug-reproduction's triage (2026-10-29) rates it
-  no, since the override is radosgw's designed escape hatch for an admin,
-  and an admin or system key already holds full authority, purges through
-  the admin API included. A delete of a version on a bucket with MFA delete
-  passes without an MFA code for an admin or system user, and on Squid for
-  any system request. Unreproduced: derived from the source.
+  Not security-relevant: triage (2026-10-29) rates it no, since the override
+  is radosgw's designed escape hatch for an admin, and an admin or system
+  key already holds full authority, purges through the admin API included. A
+  delete of a version on a bucket with MFA delete passes without an MFA code
+  for an admin or system user, and on Squid for any system request.
+  Unreproduced: derived from the source.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - `RGWDeleteObj::verify_permission` returns -EACCES when the delete's
     permission is refused, and then, on a bucket with MFA delete, a delete
@@ -32319,10 +32273,10 @@ Every new entry adds its row to this table, in document order.
   metadata without checking that it is there, which for an entry without one
   is undefined behaviour in the active manager, and in practice its abort. A
   client the cluster authenticates, holding no manager caps, can register
-  such an entry. Reproduced on v20.2.4 and v21.1.2 by the rgw-bug-reproduction
-  session on 2026-11-02, which rates it security conditional, CVSS 3.1 3.5
-  (5.7 if the manager's loss of availability is rated High): a low-privilege
-  key plants the entry and an operator's routine command triggers it.
+  such an entry. Reproduced on v20.2.4 and v21.1.2 on 2026-11-02; triage rates
+  it security conditional, CVSS 3.1 3.5 (5.7 if the manager's loss of
+  availability is rated High): a low-privilege key plants the entry and an
+  operator's routine command triggers it.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - `config show` and `config show-with-defaults` split `who` at its first
     dot into a type and a name
@@ -32437,8 +32391,8 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#71039](https://github.com/ceph/ceph/pull/71039), which put the
   read under the daemon's lock on main (checked at 8aa24c51928).
 - **Found:** the service-map research for rgw-go, 2026-10-30, reading what
-  a registration must carry, derived from the source; reproduced by the
-  rgw-bug-reproduction session on 2026-11-02 on disposable clusters.
+  a registration must carry, derived from the source; reproduced on
+  2026-11-02 on disposable clusters.
 
 ## radosgw's first sync of a bucket from a peer zone never applies the peer's earlier removals
 
@@ -32447,9 +32401,9 @@ Every new entry adds its row to this table, in document order.
   and the full sync before that only copies what the peer still lists. So
   an object or version the zone holds, and the peer removed before that
   first sync, stays in the zone for good, with no sync error. Not
-  security-relevant as assessed by the rgw-bug-reproduction session.
-  Observed on v21.1.2 by that session, not reproduced as a dedicated
-  filing; the mechanism below is verified in the source.
+  security-relevant as assessed in triage. Observed on v21.1.2 in a
+  multisite run, not reproduced as a dedicated filing; the mechanism below
+  is verified in the source.
 - **Evidence:** links are v21.1.2's unless named, under
   `src/rgw/driver/rados/`.
   - Data sync syncs a bucket shard from a peer when it processes a datalog
@@ -32501,12 +32455,12 @@ Every new entry adds its row to this table, in document order.
   object or a version of a bucket when its sync of that bucket from a peer
   begins keeps it after the peer removed it, when the peer logged the
   removal before the zone's first datalog entry for the bucket from that
-  peer. The zones then disagree for good. The rgw-bug-reproduction session
-  met it in two runs with two zones in one zonegroup, traced with
-  `debug_rgw_sync` 20: a zone started its sync of a peer's newly created
-  bucket on the first datalog entry it processed from the peer, about one
-  poll after the bucket's creation, and a version the peer had deleted
-  before then stayed on the zone, with no sync error.
+  peer. The zones then disagree for good. Triage met it in two runs with
+  two zones in one zonegroup, traced with `debug_rgw_sync` 20: a zone
+  started its sync of a peer's newly created bucket on the first datalog
+  entry it processed from the peer, about one poll after the bucket's
+  creation, and a version the peer had deleted before then stayed on the
+  zone, with no sync error.
 - **Releases:** observed on v21.1.2; the same code at v19.2.7 and v20.2.4,
   and on ceph main at 8aa24c51928 (2026-10-30)
   ([rgw_data_sync.cc:3415-3421](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/driver/rados/rgw_data_sync.cc#L3415-L3421),
@@ -32537,10 +32491,9 @@ Every new entry adds its row to this table, in document order.
   checked against a known match: the tracker's "timestamp-based" returns
   #82574, and the pull request search "timestamp-based epochs" returns
   ceph/ceph#62469.
-- **Found:** the rgw-bug-reproduction session's multisite runs on disposable
-  rooket clusters (Rook v1.21.1), reported 2026-11-02; the mechanism checked
-  in the source by task MSREG the same day. Observed, not reproduced as a
-  dedicated filing.
+- **Found:** the multisite runs on disposable rooket clusters (Rook
+  v1.21.1), reported 2026-11-02; the mechanism checked in the source by task
+  MSREG the same day. Observed, not reproduced as a dedicated filing.
 
 ## radosgw's sync stores a peer's null delete marker as a numbered one once the destination sees versioning enabled
 
@@ -32551,9 +32504,9 @@ Every new entry adds its row to this table, in document order.
   under a new random version id, beside the null version it should have
   replaced. It is what remains of
   [#73540](https://tracker.ceph.com/issues/73540) after that issue's fix.
-  Not security-relevant as assessed by the rgw-bug-reproduction session.
-  Observed on v21.1.2 by that session, not reproduced as a dedicated
-  filing; the mechanism below is verified in the source.
+  Not security-relevant as assessed in triage. Observed on v21.1.2 in a
+  multisite run, not reproduced as a dedicated filing; the mechanism below
+  is verified in the source.
 - **Evidence:** links are v21.1.2's unless named.
   - The source's null delete marker has an empty instance: on a
     versioning-suspended bucket `Delete::delete_obj` clears the marker's
@@ -32611,10 +32564,9 @@ Every new entry adds its row to this table, in document order.
   the null version and adds a numbered delete marker over it. The zones
   then disagree for good: the peer lists one version more, under a version
   id the source never had, and serves `GET ?versionId=null` with data the
-  source removed. The rgw-bug-reproduction session saw a zone store a null
-  delete marker as a numbered one after it had seen versioning enabled
-  again, in the v21.1.2 runs behind
-  [#82572](https://tracker.ceph.com/issues/82572).
+  source removed. Triage saw a zone store a null delete marker as a
+  numbered one after it had seen versioning enabled again, in the v21.1.2
+  runs behind [#82572](https://tracker.ceph.com/issues/82572).
 - **Releases:** Tentacle from v20.2.2, checked at v20.2.4; v21.0.0 and
   later, observed on v21.1.2; and ceph main at 8aa24c51928 (2026-10-30),
   which keeps the same code
@@ -32649,10 +32601,9 @@ Every new entry adds its row to this table, in document order.
   "suspended delete marker", the last of which returns #73540; ceph/ceph
   pull requests for "delete marker" with suspended and multisite, which
   returns ceph/ceph#65948, and for `RGWAsyncRemoveObj`.
-- **Found:** the rgw-bug-reproduction session's multisite runs of 2026-11-02
-  on disposable rooket clusters (Rook v1.21.1), beside #82572; the mechanism
-  checked in the source by task MSREG the same day. Observed, not reproduced
-  as a dedicated filing.
+- **Found:** the multisite runs of 2026-11-02 on disposable rooket clusters
+  (Rook v1.21.1), beside #82572; the mechanism checked in the source by task
+  MSREG the same day. Observed, not reproduced as a dedicated filing.
 
 ## A Squid or Tentacle zone lists none of the versions it syncs from a v21 zone
 
@@ -32664,9 +32615,8 @@ Every new entry adds its row to this table, in document order.
   more](#cls_rgw-mis-sorts-and-cannot-list-versions-whose-epoch-is-232-or-more)").
   So that zone lists none of them, nor any version it later writes of the
   same keys, while a GET naming a version serves it. No object data is
-  damaged. Not security-relevant as assessed by the rgw-bug-reproduction
-  session. Observed with a v20.2.4 zone fed by a v21.1.2 zone by that
-  session, before the upgrade that
+  damaged. Not security-relevant as assessed in triage. Observed with a
+  v20.2.4 zone fed by a v21.1.2 zone, before the upgrade that
   [#82574](https://tracker.ceph.com/issues/82574) reports, not reproduced as
   a dedicated filing; the mechanism below is verified in the source.
 - **Evidence:**
@@ -32712,11 +32662,11 @@ Every new entry adds its row to this table, in document order.
     ([cls_rgw.cc:1636-1641](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1636-L1641),
     at v20.2.4), in the same range, so the zone's own later versions of
     those keys are unlisted too.
-  - The rgw-bug-reproduction session's run, a v21.1.2 master zone and a
-    v20.2.4 zone in a second cluster: the v20.2.4 zone's index held only
-    `x\0v4-<epoch>` list keys for the three synced versions and for its own
-    fourth, ListObjectVersions and ListObjectsV2 returned none of them, and
-    `GET ?versionId` served each.
+  - The triage run, a v21.1.2 master zone and a v20.2.4 zone in a second
+    cluster: the v20.2.4 zone's index held only `x\0v4-<epoch>` list keys
+    for the three synced versions and for its own fourth,
+    ListObjectVersions and ListObjectsV2 returned none of them, and `GET
+    ?versionId` served each.
 - **Impact:** during a rolling upgrade to v21, or in any zonegroup where a
   v21 zone feeds a Squid or Tentacle zone, the older zone's ListObjectVersions
   and ListObjectsV2 leave out every version it syncs from the v21 zone and
@@ -32748,10 +32698,9 @@ Every new entry adds its row to this table, in document order.
   `DecodeListIndexKey` (`internal/cls/rgw/indexkey.go`) carries the class's
   refusal.
 - **Upstream:** [#82574](https://tracker.ceph.com/issues/82574), filed
-  2026-11-02 by the rgw-bug-reproduction session, reports this as the state
-  of the zone before its upgrade; the fix it suggests is for the upgraded
-  zone. The backports of ceph/ceph#62469, of
-  [#68466](https://tracker.ceph.com/issues/68466), are
+  2026-11-02, reports this as the state of the zone before its upgrade; the
+  fix it suggests is for the upgraded zone. The backports of
+  ceph/ceph#62469, of [#68466](https://tracker.ceph.com/issues/68466), are
   [#73058](https://tracker.ceph.com/issues/73058) for tentacle, New with no
   pull request, and [#73059](https://tracker.ceph.com/issues/73059) for
   squid, In Progress after
@@ -32761,19 +32710,19 @@ Every new entry adds its row to this table, in document order.
   "failed to decode list index key", "rolling upgrade versioned" and "mixed
   version multisite", found no other report; a ceph/ceph pull request
   search for `decreasing_str` returns ceph/ceph#62469 alone.
-- **Found:** the rgw-bug-reproduction session's mixed-release run of
-  2026-11-02 on two disposable rooket clusters (Rook v1.21.1), at v21.1.2
-  and v20.2.4; the mechanism checked in the source by task MSREG the same
-  day. Observed, not reproduced as a dedicated filing.
+- **Found:** the mixed-release run of 2026-11-02 on two disposable rooket
+  clusters (Rook v1.21.1), at v21.1.2 and v20.2.4; the mechanism checked
+  in the source by task MSREG the same day. Observed, not reproduced as a
+  dedicated filing.
 
 ## radosgw from v21.0.0 deletes the current null version's data for a stale synced null delete marker
 
 - **Kind:** defect, data loss in a multisite zone: from v21.0.0, a null
   delete marker that sync applies at an older epoch than the key's current
   null version makes radosgw delete that version's data, while the OLH
-  still names it as current. Not security-relevant as assessed by the
-  rgw-bug-reproduction session, which reproduced it on v21.1.2 and filed it
-  as [#82573](https://tracker.ceph.com/issues/82573) on 2026-11-02; the
+  still names it as current. Not security-relevant as assessed in triage,
+  which reproduced it on v21.1.2 and filed it as
+  [#82573](https://tracker.ceph.com/issues/82573) on 2026-11-02; the
   mechanism below is verified in the source.
 - **Evidence:** links are v21.1.2's unless named.
   - For a null delete marker over null data, `rgw_bucket_link_olh` sets
@@ -32820,10 +32769,9 @@ Every new entry adds its row to this table, in document order.
   lose the null version's data in the zone that applies the marker. There
   ListObjectVersions shows the marker noncurrent and no current version,
   the head object keeps only its OLH attrs, and GET answers 200 with an
-  empty body and no ETag, while the other zone keeps the data. The
-  rgw-bug-reproduction session met it on v21.1.2, with sync running
-  normally, for 5 of 24 keys: those whose DELETE it sent 3 to 11 ms after
-  the other zone's CompleteMultipartUpload.
+  empty body and no ETag, while the other zone keeps the data. Triage met it
+  on v21.1.2, with sync running normally, for 5 of 24 keys: those whose
+  DELETE it sent 3 to 11 ms after the other zone's CompleteMultipartUpload.
 - **Releases:** v21.0.0 and later, reproduced on v21.1.2, and ceph main at
   8aa24c51928 (2026-10-30), whose refusing branch still logs and writes the
   removal
@@ -32836,8 +32784,8 @@ Every new entry adds its row to this table, in document order.
   writes this branch's log, and it has no multisite sync
   (`docs/exclusions.md`, "Multisite") to apply a marker at an older epoch.
 - **Upstream:** [#82573](https://tracker.ceph.com/issues/82573), filed
-  2026-11-02 by the rgw-bug-reproduction session with a patch that logs
-  `CLS_RGW_OLH_OP_STALE` instead for a null key; no pull request.
+  2026-11-02 with a patch that logs `CLS_RGW_OLH_OP_STALE` instead for a
+  null key; no pull request.
   [ceph/ceph#72762](https://github.com/ceph/ceph/pull/72762) (open, for
   [#81812](https://tracker.ceph.com/issues/81812)) returns early with a
   stale log entry when the op's key is the OLH's current key at an older
@@ -32847,8 +32795,8 @@ Every new entry adds its row to this table, in document order.
   "[cls_rgw's bucket_link_olh unlinks the null version's list entry before
   it checks the
   epoch](#cls_rgws-bucket_link_olh-unlinks-the-null-versions-list-entry-before-it-checks-the-epoch)";
-  reproduced on v21.1.2 by the rgw-bug-reproduction session, 2026-11-02;
-  the mechanism checked in the source by task MSREG the same day.
+  reproduced on v21.1.2, 2026-11-02; the mechanism checked in the source
+  by task MSREG the same day.
 
 ## radosgw holds about 8 KiB of librados memory for each metadata header a PUT sends
 
@@ -33016,7 +32964,7 @@ Every new entry adds its row to this table, in document order.
   `rgw_get_request_metadata` stop storing headers it need not, and
   [ceph/ceph#72837](https://github.com/ceph/ceph/pull/72837), open, which
   makes `ObjectOperation::setxattrs` pass `add_xattr` its encoded attributes
-  rather than their length. The rgw-bug-reproduction session has it.
+  rather than their length. Triage has it.
 - **Found:** the adversarial review of rgw-go's goceph limiter admission
   change, 2026-11-03, which measured librados's cost per step; the
   measurement run again and the source checked at both tags for this entry.
@@ -33435,7 +33383,7 @@ Every new entry adds its row to this table, in document order.
   without it (`op.DeleteObject`'s permitted, `internal/op/deleteobject.go`;
   `docs/differences.md`, "No ACL grant authorizes a delete's governance
   bypass"), pinned in `internal/op/objectlock_test.go`.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 task L4's review, 2026-11-05, reading `RGWDeleteObj`'s
   initialiser and `verify_permission` at both tags; registered by its first
   fix round. Derived from the source, not reproduced.
@@ -33494,8 +33442,8 @@ Every new entry adds its row to this table, in document order.
   `internal/op/objectlock_test.go`.
 - **Upstream:** we filed [#83805](https://tracker.ceph.com/issues/83805), whose fix,
   [ceph/ceph#74612](https://github.com/ceph/ceph/pull/74612), is open: DeleteObjects
-  evaluates the action per object, against the object's ARN. Sent to
-  rgw-bug-reproduction.
+  evaluates the action per object, against the object's ARN. Sent
+  for reproduction and disclosure.
 - **Found:** phase 2 planning of unit L (object lock), 2026-10-13, comparing
   the two deletes' `verify_permission`; registered by task L4, 2026-10-28.
   Derived from the source, and reproduced by phase 2 Task C13 (a),
@@ -33562,7 +33510,7 @@ Every new entry adds its row to this table, in document order.
   `internal/op/objectlock.go`; `docs/differences.md`, "A delete that
   removes a version for good on an object-lock bucket checks its lock"),
   pinned in `internal/op/objectlock_test.go`.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 task L4, 2026-10-28, lifting the deletes' object-lock
   501; derived from the source, not reproduced.
 
@@ -34000,8 +33948,8 @@ Every new entry adds its row to this table, in document order.
   adds both checks to `verify_permission` of the three writes, an
   UploadPart excepted, through `verify_bucket_permission`, which falls back
   to the bucket's ACL where no policy decides. It leaves the dedicated ops'
-  fallback to the object's ACL, and so the second route, as it is. The
-  rgw-bug-reproduction session has it.
+  fallback to the object's ACL, and so the second route, as it is. Triage
+  has it.
 - **Found:** phase 2 task L5b's security review, 2026-11-11, on rgw-go's
   first write path that stores the headers; upstream's report predates it.
   Derived from the source, not reproduced.
@@ -34330,10 +34278,10 @@ Every new entry adds its row to this table, in document order.
   delete makes no update, because it fails its conditions or names a
   version that is gone, the earlier deletes stay pending: the versions
   they reported deleted stay readable by their version ids. Not
-  security-relevant (rgw-bug-reproduction's triage, 2026-11-12): a version
-  left readable is readable only by a principal that could read it
-  already, and the trigger needs delete permission. Reproduced on v19.2.7
-  and v20.2.4, in both runs of each release's recording, by the s3-tests
+  security-relevant (triage, 2026-11-12): a version left readable is
+  readable only by a principal that could read it already, and the trigger
+  needs delete permission. Reproduced on v19.2.7 and v20.2.4, in both runs
+  of each release's recording, by the s3-tests
   `test_versioning_multi_object_delete_last_missing` and
   `test_versioning_multi_object_delete_last_precondition_failed`: a
   DeleteObjects removes a key's current version and then names a version
@@ -34600,7 +34548,7 @@ Every new entry adds its row to this table, in document order.
   response-header sink, covers the send: its fix,
   [ceph/ceph#74589](https://github.com/ceph/ceph/pull/74589), open, replaces a NUL in a
   header value with a space. It does not stop the attr being stored with the
-  NUL. Sent to rgw-bug-reproduction.
+  NUL. Sent for reproduction and disclosure.
 - **Found:** phase 2 task WP-28, 2026-11-14, tracing whether a client can
   store the NUL that GET sends; derived from the source, not reproduced.
 
@@ -34690,7 +34638,7 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** not affected: its admin API writes the header through
   `s3.SetHeader`, whose `fieldValue` writes each control byte but HTAB as
   a space (internal/admin/metadata.go, internal/s3/headers.go).
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 task WP-28's adversarial review, 2026-11-14; derived
   from the source, not reproduced.
 
@@ -34912,9 +34860,9 @@ Every new entry adds its row to this table, in document order.
   (`internal/authz/env.go`). A numbered plan task will decide by the op.
 - **Upstream:** [#24131](https://tracker.ceph.com/issues/24131), Fix Under
   Review since 2018, covers the tagging half; the ACL half: pending: sent
-  to rgw-bug-reproduction. Its triage of the sweep of 2026-11-21 names
-  [#82944](https://tracker.ceph.com/issues/82944) as overlapping; that
-  tracker's state is not checked here.
+  for reproduction and disclosure. Its triage of the sweep of 2026-11-21
+  names [#82944](https://tracker.ceph.com/issues/82944) as overlapping;
+  that tracker's state is not checked here.
 - **Found:** upstream first for the tagging half, by #24131's reporter;
   met by phase 2 Task S8's adversarial review, 2026-11-14, comparing the
   actions the PutObject ops evaluate with Amazon S3's. The gap in rgw-go's
@@ -35105,7 +35053,7 @@ Every new entry adds its row to this table, in document order.
   for a key a reshard has moved, a log naming more than sixteen versions or
   a version that still has an index entry, and an entry that does not
   decode.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 task V18, 2026-11-14, in an emulator run of a delete
   between a key's first versioned write and its link; its consequence
   traced in V18's review; derived from the source, not reproduced on
@@ -35209,7 +35157,8 @@ Every new entry adds its row to this table, in document order.
   "fifo-based bucket index log", and first tagged in v22.0.0. The commit
   names the `apply_olh_log` change only as an aside to the FIFO bilog
   work, "also fix the link_epoch value in apply_olh_log()", and neither it
-  nor the PR names a tracker issue. Pending: sent to rgw-bug-reproduction.
+  nor the PR names a tracker issue. Pending: sent for reproduction and
+  disclosure.
 - **Found:** phase 2 task V17, 2026-11-14, as the case a failed trim
   leaves; widened to the replay window by V17's adversarial review the same
   day, which reproduced it in rgw-go's emulator.
@@ -35603,7 +35552,7 @@ Every new entry adds its row to this table, in document order.
   canned ACL its upload was begun with, where radosgw completes it
   (`docs/differences.md`, "CopyObject and CreateMultipartUpload evaluate
   s3:PutObject with the keys of the ACL and the tags they set").
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 task L7's adversarial review, 2026-11-14, judging
   the object-lock condition keys a request can leave out; derived from the
   source. Reproduced by phase 2 task S9's s3-test
@@ -35650,7 +35599,7 @@ Every new entry adds its row to this table, in document order.
   those keys (`policy.Condition.EvalFor`, `internal/policy/condition.go`;
   `docs/differences.md`, "A Deny's condition key names match whatever their
   case").
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 task L7's adversarial review, 2026-11-14, judging
   how a policy can name an object-lock condition key; derived from the
   source, not reproduced.
@@ -35725,7 +35674,8 @@ Every new entry adds its row to this table, in document order.
   another ASCII case holds where Amazon S3's answer for the spelling it does
   not name holds (`docs/differences.md`, "A Deny's condition key names match
   whatever their case").
-- **Upstream:** pending: sent to rgw-bug-reproduction. The root, a tag set
+- **Upstream:** pending: sent for reproduction and disclosure. The root, a
+  tag set
   that keeps a repeated key, is reported as [#58373](https://tracker.ceph.com/issues/58373) and [#73329](https://tracker.ceph.com/issues/73329).
 - **Found:** phase 2 task S10's adversarial review, 2026-11-19, probing a
   request tag key repeated in another case; derived from the source, not
@@ -35787,7 +35737,7 @@ Every new entry adds its row to this table, in document order.
   gives one, matches with `*` and `?` alone
   (`amazonLike`, `internal/policy/condition.go`; `docs/differences.md`, "A
   Deny's condition key names match whatever their case").
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 task S10's adversarial review, its first re-run,
   2026-11-19, comparing radosgw's matcher with the IAM User Guide's
   wildcards; derived from the source, not reproduced on a cluster.
@@ -35858,7 +35808,7 @@ Every new entry adds its row to this table, in document order.
   condition's, reads a date and time with an offset as the instant it
   names (`internal/policy/condition.go`; `docs/differences.md`, "A Deny's
   condition key names match whatever their case").
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 task S10's adversarial review, its third re-run,
   2026-11-19, comparing the date forms radosgw converts with the W3C
   forms the IAM User Guide names; derived from the source, not reproduced
@@ -36067,7 +36017,7 @@ Every new entry adds its row to this table, in document order.
   and to tentacle by [ceph/ceph#71535](https://github.com/ceph/ceph/pull/71535)
   ([#80260](https://tracker.ceph.com/issues/80260), first in v20.2.5). No
   upstream issue or pull request for the SSE-C half is known. The SSE-C half
-  is pending: sent to rgw-bug-reproduction.
+  is pending: sent for reproduction and disclosure.
 - **Found:** phase 2 task WP-29, 2026-11-14; derived from the source, not
   reproduced.
 
@@ -36219,7 +36169,7 @@ Every new entry adds its row to this table, in document order.
   tag a copy stores, its header's or its source's, and requires
   s3:PutObjectTagging when it stores any. It adds no ACL or grant key to
   a copy, and changes nothing for CreateMultipartUpload. Neither v19.2.7
-  nor v20.2.4 has it. Sent to rgw-bug-reproduction.
+  nor v20.2.4 has it. Sent for reproduction and disclosure.
 - **Found:** phase 2 task S12's adversarial review, 2026-11-15, probing which
   condition keys the s3:PutObject check of each write carries; derived from
   the source and seen in rgw-go, not reproduced on a cluster.
@@ -36268,7 +36218,7 @@ Every new entry adds its row to this table, in document order.
   whose canned ACL is empty too, the same way. So it does not reproduce the
   Deny's failure; a CopyObject or a CreateMultipartUpload that sends no
   `x-amz-acl`, or sends it empty, has no such key, as on radosgw.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 task S13's review, 2026-11-20, checking which keys a
   write that sends no ACL header carries; derived from the source, then
   reproduced on a running radosgw at both releases.
@@ -36331,7 +36281,7 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#70051](https://github.com/ceph/ceph/pull/70051), at main e82ccd0873677ffd0cac1d081ecdea512dbc05bd, which then parses
   `x-amz-tagging` through `set_from_string` and refuses a header that does not
   parse; backported in [ceph/ceph#70681](https://github.com/ceph/ceph/pull/70681), which v21.1.2 carries. Neither v19.2.7
-  nor v20.2.4 has it. Sent to rgw-bug-reproduction.
+  nor v20.2.4 has it. Sent for reproduction and disclosure.
 - **Found:** phase 2 task S13's review and adversarial review, 2026-11-20,
   checking what a copy stores of its tag header; derived from the source,
   not reproduced on a cluster.
@@ -36411,7 +36361,8 @@ Every new entry adds its row to this table, in document order.
   (`docs/differences.md`, "A tag set that names a key twice is refused", "A
   Deny's typed condition on a repeated key holds where any of its values
   makes it hold, and so does its negated string or ARN condition").
-- **Upstream:** pending: sent to rgw-bug-reproduction. The root, a tag set
+- **Upstream:** pending: sent for reproduction and disclosure. The root, a
+  tag set
   that keeps a repeated key, is reported as [#58373](https://tracker.ceph.com/issues/58373) and [#73329](https://tracker.ceph.com/issues/73329).
 - **Found:** phase 2 task S13's adversarial review, 2026-11-20, probing a
   numeric Deny on a request tag; seen in rgw-go, which mirrors the source,
@@ -36623,13 +36574,13 @@ Every new entry adds its row to this table, in document order.
   entry's epoch after a delete's unlink, lists the version again without
   logging, and rgw-go's replay of that delete then keeps it, though the
   delete was answered.
-- **Upstream:** pending: sent to rgw-bug-reproduction. Partial fix:
+- **Upstream:** pending: sent for reproduction and disclosure.
+  Partial fix:
   [ceph/ceph#67661](https://github.com/ceph/ceph/pull/67661), 75c7b8ece79,
   first tagged in v21.0.1 (see Releases).
 - **Found:** phase 2 task V20, 2026-11-14, reading `apply_olh_log` beside the
   log a stranded OLH entry keeps; derived from the source, then reproduced on
-  a running radosgw v20.2.4 by the rgw-bug-reproduction session during task
-  V22, by 2026-11-20.
+  a running radosgw v20.2.4 during task V22, by 2026-11-20.
 
 ## radosgw never sets aws:SecureTransport to false
 
@@ -37117,7 +37068,7 @@ Every new entry adds its row to this table, in document order.
   request's bucket record (`lockTarget`, internal/op/objectlock.go:91-102),
   so a request holding a record read before object lock was enabled checks
   no lock. Tracked by plan task V28.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 task V24's adversarial review, re-run 1, 2026-11-20,
   reading both tags; derived from the source, not reproduced.
 
@@ -37190,7 +37141,7 @@ Every new entry adds its row to this table, in document order.
   radosgw does. On a mixed fleet
   radosgw's DeleteBucket still deletes such a bucket, and its lifecycle
   lists none of these versions.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** V21's task re-review 3 (N7), 2026-11-20, reading the bucket
   delete against the versions a refused removal's relist leaves unlisted;
   plan task V24. Derived from the source, not reproduced on radosgw.
@@ -37395,8 +37346,8 @@ Every new entry adds its row to this table, in document order.
   operation there. A numbered plan task will change it.
 - **Upstream:** [#23182](https://tracker.ceph.com/issues/23182) and
   [#82418](https://tracker.ceph.com/issues/82418), which
-  rgw-bug-reproduction's triage of the sweep names for it. Not found by us.
-  The trackers' own state is not checked here.
+  triage of the sweep names for it. Not found by us. The trackers' own
+  state is not checked here.
 - **Found:** upstream first; met by the adversarial sweep of
   authentication, 2026-11-21, comparing the keys the dispatch tests with
   the keys the canonical resource writes. Seen on rgw-go over its
@@ -37441,9 +37392,9 @@ Every new entry adds its row to this table, in document order.
   (`internal/admin/request.go`, `internal/admin/dispatch.go`). A numbered
   plan task will change it.
 - **Upstream:** [#23182](https://tracker.ceph.com/issues/23182), which
-  rgw-bug-reproduction's triage of the sweep names as exact for the admin
-  API, and [#82418](https://tracker.ceph.com/issues/82418). Not found by
-  us. The trackers' own state is not checked here.
+  triage of the sweep names as exact for the admin API, and
+  [#82418](https://tracker.ceph.com/issues/82418). Not found by us. The
+  trackers' own state is not checked here.
 - **Found:** upstream first; met by the adversarial sweep of
   authentication, 2026-11-21. Seen on rgw-go's admin handler over its
   in-memory store on both releases; derived from the source for radosgw,
@@ -37568,10 +37519,9 @@ Every new entry adds its row to this table, in document order.
   (`internal/op/parambody.go`) read no `Content-MD5`. A numbered plan task
   will change it.
 - **Upstream:** [#81230](https://tracker.ceph.com/issues/81230), which
-  rgw-bug-reproduction's triage of the sweep cites as public for the
-  consequence: a signed request's body replaced on the operations that
-  read it through `read_all_input`. The tracker's own state is not checked
-  here.
+  triage of the sweep cites as public for the consequence: a signed
+  request's body replaced on the operations that read it through
+  `read_all_input`. The tracker's own state is not checked here.
 - **Found:** the adversarial sweep of authentication, 2026-11-21, reading
   which operations compare `Content-MD5`; the payload-hash entry's
   evidence had already noted that none of its operations compares one.
@@ -37613,7 +37563,7 @@ Every new entry adds its row to this table, in document order.
   (`docs/differences.md`, "A write's ACL and tag headers need
   s3:PutObjectAcl and s3:PutObjectTagging"). A numbered plan task will
   change it.
-- **Upstream:** rgw-bug-reproduction's triage of the sweep names
+- **Upstream:** triage of the sweep names
   [#82944](https://tracker.ceph.com/issues/82944) as overlapping. The
   tracker's own state is not checked here.
 - **Found:** the adversarial sweep of authorization, 2026-11-21, probing
@@ -38292,7 +38242,7 @@ Every new entry adds its row to this table, in document order.
   levels, a fifth of the nesting measured to decode. What the cap does not
   state is the decoder's own limit: a second caller, or a larger
   `rootObjectMax`, would have to stay under about a million levels.
-- **Upstream:** pending: sent to rgw-bug-reproduction.
+- **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** the rados-formats fuzz run, 2026-11-21 to 2026-11-28, its O1,
   reading `RGWZoneParams::decode` while its differential pass was written;
   reproduced with ceph-dencoder in both release images.
@@ -38350,8 +38300,8 @@ Every new entry adds its row to this table, in document order.
   and must not, since the string form is what radosgw reads. `String`'s doc
   comment claimed to be the inverse of `ParseUserID`; that claim was false
   over this id set and is corrected in the same change as this entry.
-- **Upstream:** pending: sent to rgw-bug-reproduction, which holds the row
-  as possibly security-relevant with no reproduction scheduled.
+- **Upstream:** pending: sent for reproduction and disclosure; the row is
+  held as possibly security-relevant with no reproduction scheduled.
 - **Found:** the rados-formats fuzz run, 2026-11-21 to 2026-11-28, its F2;
   the create and external-identity paths traced from the source at both
   tags on 2026-11-30
@@ -38360,8 +38310,8 @@ Every new entry adds its row to this table, in document order.
 ## librados segfaults in the OSD op reply path under radosgw-admin bucket list
 
 - **Kind:** defect, possible security relevance (a segfault in the reply path
-  is a potential remote crash or memory-safety bug, so it is reportable to the
-  bug-reproduction session). **Observed at runtime, not yet reproducible on
+  is a potential remote crash or memory-safety bug, so it is sent for
+  reproduction and disclosure). **Observed at runtime, not yet reproducible on
   demand** -- one occurrence, no source-level cause identified.
 - **Evidence:** observed in rgw-go CI, run
   [47938969428](https://github.com/jhoblitt/rgw-go/actions/runs/47938969428),

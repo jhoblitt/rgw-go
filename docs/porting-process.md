@@ -26,7 +26,7 @@ Each fix below that is not this document lands on main before phase 2's tasks st
 | PP-1 | fixed | The owner's global CLAUDE.md rule, "Implementation plans — behaviour and seams, not code". Phase 2's plan is written to it. |
 | PP-2 | fixed | `hack/citecheck` (#280) resolves every `path:line@tag#symbol` citation and every ceph/ceph link at its tag. Phase 2's plan passes it before its review, and phase 2's research cites the source at both tags. The code-span form was never agreed; unit CL replaced it with links (PP-17). |
 | PP-3 | fixed | The design spec's compatibility rule (§8, the owner, 2026-10-13). Compatibility means RADOS state in both directions, not reproducing radosgw's defects. Where the RADOS state stays compatible, rgw-go does the correct thing for the S3 API. It prevents corruption of shared data even where radosgw allows it. Each difference is recorded as an exclusion, and a serious defect is reported upstream once it is reproduced. Each phase 2 unit lists the radosgw defects it meets and its choice for each. |
-| PP-4 | fixed | The design spec and the project CLAUDE.md state the owner's policy of 2026-10-12. A found defect is public by default and goes into the registry. Each possible security defect is also sent to the rgw-bug-reproduction session. The controller does not ask the owner about disclosure. The registry never links that session's private disclosure gists. Registry entries carry a security field and a reproduction status. |
+| PP-4 | fixed | The design spec and the project CLAUDE.md state the owner's policy of 2026-10-12. A found defect is public by default and goes into the registry. Each possible security defect is also sent for reproduction and disclosure. The controller does not ask the owner about disclosure. The registry never links the private disclosure gists. Registry entries carry a security field and a reproduction status. |
 | PP-5 | fixed | Phase 2's plan sets the file structure. fakerados gives each class method a file of its own, registered from a table, and the first phase 2 task makes that split. Any other file that two tasks touch has one owner task, or the tasks that touch it are ordered. The registries stay single files: tasks only append, and the controller's union rebase merges them. |
 | PP-6 | fixed | Phase 2's plan sizes tasks: one layer per task (op, driver, emulator, handler or admin), a brief under about 250 lines, and a split wherever one reviewer could not judge the task in one pass. |
 | PP-7 | fixed | The global CLAUDE.md's "Subagent budget" keeps the concurrency limit in one place, and its "Durable subagent work" has agents write skeletons and notes as they go. The missing usage view is Claude Code's to provide, and this registry drops it. |
@@ -537,7 +537,7 @@ Each fix below that is not this document lands on main before phase 2's tasks st
 - **Severity:** Minor. **Status:** open.
 - **Observed:**
   - The controller corrected the BC30-5 registry entry from what the log level settings imply about output: it said the line was gathered but not emitted. A cluster measurement showed the crash happens when the line is formatted, so the correction was withdrawn.
-  - The rgw-bug-reproduction session asked for BC-31's registry text to be reverted, working from the controller's summary of it rather than the branch.
+  - Triage asked for BC-31's registry text to be reverted, working from the controller's summary of it rather than the branch.
 - **Cost:** two rework rounds across two sessions.
 - **Improvement:**
   - A correction that depends on another artifact opens that artifact first.
@@ -549,7 +549,7 @@ Each fix below that is not this document lands on main before phase 2's tasks st
 
 - **Severity:** Minor. **Status:** open.
 - **Observed:**
-  - Three leads in a row sent to rgw-bug-reproduction opened with their impact sentence: C2-2 (object lock), V5b (sync and object lock) and V9 (a listing that writes). An impact sentence invites the reply that the behaviour is by design.
+  - Three leads in a row sent for reproduction and disclosure opened with their impact sentence: C2-2 (object lock), V5b (sync and object lock) and V9 (a listing that writes). An impact sentence invites the reply that the behaviour is by design.
   - The entries that get a fix merged lead with the narrow mechanical defect, such as an argument in the wrong slot or a key encoded with the wrong instance, and give reachability as the blast radius.
   - Each of the three entries was rewritten after triage.
 - **Cost:** a triage round and a registry rewrite per lead.
@@ -582,7 +582,7 @@ Each fix below that is not this document lands on main before phase 2's tasks st
 
 - **Severity:** Major. **Status:** open.
 - **Observed:**
-  - The controller told rgw-bug-reproduction that CreateBucket's x-amz-object-ownership permission was already checked on ceph main, citing the guard in `RGWCreateBucket::verify_permission`. The session advised leading a security report with that guard as upstream's own pattern.
+  - The controller told triage that CreateBucket's x-amz-object-ownership permission was already checked on ceph main, citing the guard in `RGWCreateBucket::verify_permission`. Triage advised leading a security report with that guard as upstream's own pattern.
   - Both had checked that the guard exists, and neither that it runs. Its input is set only in `get_params`, which runs after `verify_permission`, so the guard never refuses anything. L2's re-review caught it.
   - The same day, the same reading error appeared twice more in cross-session triage: a parameter map keyed by name, which overwrites repeats, and a build-flag condition missing from a crash claim.
 - **Cost:** a withdrawn framing on two security entries in two sessions, one new registry entry, and a plan citation that names a 403 its release never returns.
