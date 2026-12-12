@@ -1,0 +1,1 @@
+{"v":1,"task":"S27","kind":"registered","actor":"pitmaster-migrate","reason":"UploadPart and UploadPartCopy take no ACL header","parent":"25a6a5cdb5863f4dec2f142e873a79847b67ca3c"}
