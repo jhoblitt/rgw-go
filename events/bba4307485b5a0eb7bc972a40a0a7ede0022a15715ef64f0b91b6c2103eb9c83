@@ -1,0 +1,1 @@
+{"v":1,"task":"V41","kind":"registered","actor":"pitmaster-migrate","reason":"the pending-entry disk check reads its head through the purge's reference, so the entry stays listed and the purge still frees it","parent":"aeb6fa148c6b572369a3bbcc7dd8a24924c8f63e"}
