@@ -1,0 +1,1 @@
+{"v":1,"task":"F25","kind":"registered","actor":"pitmaster-migrate","reason":"auth, SigV2's canonical resource writes `policy` wherever the query names it","parent":"acf5bde6f4dde0363b140521a41fb45a968d09e5"}
