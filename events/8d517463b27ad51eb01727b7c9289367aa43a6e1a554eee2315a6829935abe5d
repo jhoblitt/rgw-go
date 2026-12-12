@@ -1,0 +1,1 @@
+{"v":1,"task":"F33","kind":"registered","actor":"pitmaster-migrate","reason":"s3, op and authz, a value radosgw compares in ASCII folds ASCII letters alone","parent":"62a682c28d19ba05a3cf03d0dea783bd2d8f7265"}
