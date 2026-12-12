@@ -20716,10 +20716,23 @@ Every new entry adds its row to this table, in document order.
   (docs/differences.md, "A POST policy with a `\x` or `\X` escape, a
   number json_spirit takes from the host's libm, or nesting past 10000 is
   refused").
-- **Upstream:** we filed [#83799](https://tracker.ceph.com/issues/83799), whose fix,
-  [ceph/ceph#74606](https://github.com/ceph/ceph/pull/74606), is open: every
-  `JSONParser::parse()` overload refuses input nested deeper than 200 levels,
-  before json_spirit reads it. Sent to rgw-bug-reproduction.
+- **Upstream:** we filed [#83799](https://tracker.ceph.com/issues/83799). The
+  fix landed in two parts, and `main` is no longer the branch that needs one:
+  - **`main` is fixed by removal.**
+    [ceph/ceph#61202](https://github.com/ceph/ceph/pull/61202), "common:
+    migrate ceph_json to Glaze", merged 2026-12-08 and takes json_spirit's
+    recursive descent out of the parser altogether, so the unbounded recursion
+    this entry describes is gone from `main` rather than bounded.
+  - **The stable branches still need the cap.**
+    [ceph/ceph#75050](https://github.com/ceph/ceph/pull/75050), "umbrella:
+    common/ceph_json: cap JSON nesting depth in JSONParser", is open and
+    carries it.
+  - [ceph/ceph#74606](https://github.com/ceph/ceph/pull/74606) is open and
+    **now carries only tests** — its title is "common/ceph_json, s3tests: test
+    the JSON nesting limit". This entry previously named it as the fix; after
+    the Glaze migration that is no longer what it does.
+
+  Sent to rgw-bug-reproduction.
 - **Found:** phase 2 task BC-30, 2026-10-19, reading how JSONParser reads
   a policy; the stack measured by the task's review and its fix round.
   Not reproduced on a running system.
