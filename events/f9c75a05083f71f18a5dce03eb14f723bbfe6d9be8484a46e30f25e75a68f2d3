@@ -1,0 +1,1 @@
+{"v":1,"task":"F41","kind":"closed_at_adoption","actor":"pitmaster-migrate","reason":"finished before the log existed: /home/jhoblitt/tmp-claude-personal/rgw-go-gate/hand.txt:89 marks it done, and no ledger line records a merged pull request for it","parent":"7d0b4d12013dc8680e0fd3ae02390d2b9f6fbfa5"}
