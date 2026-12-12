@@ -1,0 +1,1 @@
+{"v":1,"task":"C16","kind":"registered","actor":"pitmaster-migrate","reason":"the worker knows a version by what a write changes, not by its mtime","parent":"150f3fa3971596ca658f597a59c92c6552cd8b07"}
