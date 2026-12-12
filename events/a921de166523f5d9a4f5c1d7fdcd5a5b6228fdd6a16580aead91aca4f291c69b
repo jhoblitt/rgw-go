@@ -1,0 +1,1 @@
+{"v":1,"task":"S17","kind":"registered","actor":"pitmaster-migrate","reason":"a Deny reads s3:signatureAge, s3:TlsVersion and s3:LocationConstraint","parent":"aaadbc693e200a7a1f32cc082f4a78ae848c53cf"}
