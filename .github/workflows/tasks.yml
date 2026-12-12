@@ -1,0 +1,176 @@
+# The task check: does this pull request say which task it is work on, and has
+# that task been started? Its hygiene follows github-conventions'
+# references/workflows.md.
+name: tasks
+
+# This check is ADVISORY. Adding a workflow does not add it to the branch
+# ruleset's required contexts, and requiring it is a separate decision, taken
+# once the migration has run and the board is honest. Until then it reports
+# and nothing waits on it.
+#
+# What it catches is forgetting, not evasion, and the trigger is why. Under
+# pull_request the workflow definition comes from the head, so a pull request
+# that edits this file changes the check that judges it -- pull request #734
+# satisfied its own required context with its own copy of a workflow.
+# ledgers.yml, this repository's other check, was on pull_request_target for
+# exactly that reason and had to leave it: from 2026-12-05 every
+# pull_request_target run in this repository ended in startup_failure, which
+# creates no check run at all, and nothing merged for nine days behind a
+# required check that could never report. A check that cannot start is worth
+# less than one a branch could edit, so this follows ledgers.yml onto
+# pull_request and goes back with it.
+#
+# What a branch cannot edit is the judgment. The binary is built from a pinned
+# commit of another repository; the definitions and the config are read from
+# the base branch's commit; the task log is read from the remote's own branch.
+# Nothing is read from the pull request's head and nothing from it is run.
+#
+# The edited type is here because the trailer is prose a human writes: one
+# added after the pull request was opened has to re-run the check.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  # The branch pitmaster keeps its event log on.
+  #
+  # CI never writes it. The log is written on the desktop, where the claim is
+  # made and where `pitmaster sync` derives what has merged, and this job reads
+  # a copy fetched from the remote. Two writers with no sync was the lead
+  # review finding of the round that produced the tool: the claim would live
+  # where the check cannot see it, and the shipment where no gate reads it.
+  LOG_BRANCH: pitmaster-state
+
+jobs:
+  # One pull request is all this job judges: that its body names a task or
+  # records that it is not task work, that every task it names is one the
+  # board holds, and that each of those has been started -- claimed, or
+  # already shipped or accepted, since a follow-up naming a task that finished
+  # before the log existed has to pass or honesty fails a check that
+  # `Task: none` passes.
+  #
+  # It does NOT run the repository-wide reconciliation, which as a gate would
+  # make every merge wait on every unrelated finding; that runs on the desktop,
+  # on a timer and after a merge, where a branch cannot have edited what judges
+  # it. A Dependabot pull request passes without a trailer, because the forge
+  # composes those bodies and a check that fails 32 pull requests nobody can
+  # fix is a check that gets switched off.
+  tasks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the base branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Explicit, as in ledgers.yml: the default under pull_request is the
+          # pull request's merge commit, whose plans and config are the pull
+          # request's own.
+          ref: ${{ github.event.pull_request.base.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # pitmaster is its own repository's tool, pinned to a commit so that the
+      # judge cannot move under a pull request. Dependabot does not follow a
+      # pin like this one, so it is bumped by hand, as go.mod's go-ceph replace
+      # is. It must be bumped to a commit carrying the check verb before this
+      # job can judge anything; the step below says so rather than letting a
+      # job that checked nothing pass.
+      - name: Check out pitmaster at the pinned commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: jhoblitt/pitmaster
+          ref: f2e82717354e9ce5b959899635e8dc582d07f337 # main, 2026-12-12
+          path: .pitmaster
+          persist-credentials: false
+
+      # No cache: the binary builds from the pinned sources and the module
+      # proxy alone, with caches of its own under RUNNER_TEMP.
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: .pitmaster/go.mod
+          check-latest: true
+          cache: false
+
+      - name: Build pitmaster from the pinned sources
+        working-directory: .pitmaster
+        run: |
+          set -euo pipefail
+          export GOMODCACHE GOCACHE
+          GOMODCACHE=$(mktemp -d "$RUNNER_TEMP/gomodcache.XXXXXX")
+          GOCACHE=$(mktemp -d "$RUNNER_TEMP/gocache.XXXXXX")
+          make build
+          cp bin/pitmaster "$RUNNER_TEMP/pitmaster"
+
+      - name: Confirm the pinned pitmaster carries the check verb
+        run: |
+          set -euo pipefail
+          if ! "$RUNNER_TEMP/pitmaster" check --help >/dev/null 2>&1; then
+            echo "::error::the pinned pitmaster carries no check verb; bump the pin in this workflow to a commit that does"
+            exit 1
+          fi
+
+      # The base commit comes from the event as data and is checked before git
+      # sees it. The log branch is fetched into refs/heads/ because the tool
+      # reads the log there, and it is fetched rather than written: a remote
+      # branch with no log on it is an error here, not an empty board.
+      - name: Fetch the base commit and the task log as data
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::the event's base is not a full commit id"
+            exit 1
+          fi
+          git fetch -q --no-tags origin "$BASE_SHA"
+          if ! git fetch -q --no-tags origin "+refs/heads/${LOG_BRANCH}:refs/heads/${LOG_BRANCH}"; then
+            echo "::error::this remote holds no ${LOG_BRANCH} branch; the log is written and pushed from the desktop (pitmaster push) and this check only reads it"
+            exit 1
+          fi
+          echo "BASE_SHA=${BASE_SHA}" >>"$GITHUB_ENV"
+
+      # The body and the author are untrusted prose from the event: the body
+      # reaches the checker as a file and the author as one quoted argument,
+      # and neither is ever interpolated into a script.
+      - name: Check that this pull request records the task it is work on
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$PR_BODY" >"$RUNNER_TEMP/body.md"
+          status=0
+          "$RUNNER_TEMP/pitmaster" check \
+            --repo . \
+            --ref "$BASE_SHA" \
+            --branch "$LOG_BRANCH" \
+            --body "$RUNNER_TEMP/body.md" \
+            --author "$PR_AUTHOR" \
+            --log-level warn >"$RUNNER_TEMP/check.txt" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/check.txt"
+          {
+            echo '## tasks'
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/check.txt"
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+          # The exit codes are pitmaster's contract, and the distinction is the
+          # one this repository has been bitten by: a check that refused and a
+          # check that could not look must not report alike.
+          case "$status" in
+            0) ;;
+            1) echo "::error::this pull request does not record the task it is work on: add a Task: <id> trailer to its body, or Task: none (<category>) for work that is not task work" ;;
+            2) echo "::error::this workflow called pitmaster wrongly; the message above is the call it refused" ;;
+            3) echo "::error::pitmaster could not read the board: no ${LOG_BRANCH} log, no .pitmaster.yml on the base commit, or a ref it could not read" ;;
+            *) echo "::error::the check exited ${status}, which is not a status its contract gives" ;;
+          esac
+          exit "$status"
