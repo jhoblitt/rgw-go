@@ -1,0 +1,1 @@
+{"v":1,"task":"F22","kind":"registered","actor":"pitmaster-migrate","reason":"auth and s3, a SigV2 request's op is one its signature names","parent":"163ddc6dbbfcef21474673ef9f5457720c53dc42"}
