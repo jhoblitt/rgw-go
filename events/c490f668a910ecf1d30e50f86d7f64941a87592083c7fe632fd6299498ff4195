@@ -1,0 +1,1 @@
+{"v":1,"task":"WP-40","kind":"registered","actor":"pitmaster-migrate","reason":"s3 and authz, every path that can name a tag key twice is pinned","parent":"8b139ef2447afa21be9afb84c8358a9adb9c0200"}
