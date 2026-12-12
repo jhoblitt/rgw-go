@@ -1,0 +1,1 @@
+{"v":1,"task":"F39","kind":"registered","actor":"pitmaster-migrate","reason":"admin, a tag key's rendering is checked against radosgw's on a cluster","parent":"164e086cfe43d64be0cd41efa3e45140c93e7d89"}
