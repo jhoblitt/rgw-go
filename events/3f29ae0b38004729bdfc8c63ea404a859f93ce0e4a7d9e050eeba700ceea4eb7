@@ -1,0 +1,1 @@
+{"v":1,"task":"S19","kind":"registered","actor":"pitmaster-migrate","reason":"a write's s3:PutObjectTagging check carries its tags whatever its query holds","parent":"739f60d0e20654dd9a8817a6cec390a5c04978ba"}
