@@ -76,8 +76,9 @@ before writing Go here.
   (PP-12).
 - Unrelated changes never share a PR, and one task may ship as several PRs (PP-13).
 - Every defect found is public: it goes into `docs/ceph-upstream-bugs.md`, and each possible
-  security defect is also sent to the rgw-bug-reproduction session. Never ask the owner about
-  disclosure, and never link that session's private disclosure gists from the registry (PP-4).
+  security defect is also sent on for reproduction and disclosure, which the entry's Upstream
+  line records as "sent for reproduction and disclosure". Never ask the owner about disclosure,
+  and never link the private disclosure gists from the registry (PP-4).
 - The parity ledgers and their tooling are a regression test, not a security boundary: harden
   them against honest mistakes only. Adversarial review is for the security boundaries the spec
   names (PP-14), and every change to the request path the design spec's threat model lists is
