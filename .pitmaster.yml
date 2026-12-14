@@ -32,3 +32,6 @@ grammar:
   # parsed head does not name flags the line for a human, so those two produce
   # findings instead of silently narrowing an edge.
   id: '[A-Z]+(?:-?[0-9]+[a-z]?|-[a-z]+)'
+
+# The merges after the adoption boundary that were not task work.
+nontask: docs/tasks/nontask.yml

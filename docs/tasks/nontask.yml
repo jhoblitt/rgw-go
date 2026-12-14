@@ -1,0 +1,66 @@
+# The merges after the adoption boundary that were not task work.
+#
+# pitmaster's reconcile reports every pull request merged after the boundary
+# that names no task, and these twelve can never answer it in a trailer: they
+# merged during the conversion itself, before the pull-request check existed,
+# and sync refuses to read a trailer added to a body after its merge. So the
+# answer is here, in a file a reviewer checked: each row is one pull request,
+# the commit it merged as -- `git show` it -- the category a `Task: none`
+# trailer would have carried, and what the merge did instead.
+#
+# Format: pitmaster's docs/config.md, "The non-task record".
+
+- pr: jhoblitt/rgw-go#731
+  merge_commit: 3b4563d2f952501826d25583dea9dd18a80b0ea1
+  category: process
+  reason: timed the metrics deadline specs from before the dial; test(cli), internal/cli/metricsdeadlines_test.go only
+
+- pr: jhoblitt/rgw-go#732
+  merge_commit: c54bcef43482462a6945da120b9f182174b33387
+  category: registry
+  reason: linked the public fix pull requests and their trackers in docs/ceph-upstream-bugs.md
+
+- pr: jhoblitt/rgw-go#734
+  merge_commit: 0133a97470fc7d8c13bb1eb4d13bf46eda537487
+  category: process
+  reason: moved the ledger check to the pull_request trigger, so it reports a check run at all
+
+- pr: jhoblitt/rgw-go#735
+  merge_commit: ee0b2522604ed407b22aeef832eb3d74438bec54
+  category: process
+  reason: recorded the progress flood bar in the repository's own instructions
+
+- pr: jhoblitt/rgw-go#736
+  merge_commit: 281629c26ee05040fe37787eeeafa7014399a671
+  category: registry
+  reason: recorded the librados segfault in the OSD op reply path in docs/ceph-upstream-bugs.md
+
+- pr: jhoblitt/rgw-go#737
+  merge_commit: 20ca017f06e006eaa0aad89107e31bcfd8fde08b
+  category: process
+  reason: kept and symbolised a core from a crashing Ceph client in the integration job
+
+- pr: jhoblitt/rgw-go#738
+  merge_commit: b3db3b2c7fa2084d7a562bf36c88501f575260e1
+  category: registry
+  reason: corrected the ceph_json entry, which named a tests-only pull request as the fix
+
+- pr: jhoblitt/rgw-go#739
+  merge_commit: 746bc0edba9be651331f5b27e8f036b706f2b47d
+  category: dependency
+  reason: bumped golang.org/x/net to v0.64.0
+
+- pr: jhoblitt/rgw-go#740
+  merge_commit: 4330aa54a2c0ee01c4b08e02beda3d5b290b703d
+  category: dependency
+  reason: took Go 1.27.5 in the builder image, for the net/http advisories
+
+- pr: jhoblitt/rgw-go#741
+  merge_commit: 3cbbac52086d2553c06fd73fcc9d3ebdeed04ad9
+  category: process
+  reason: declared rgw-go's conventions for pitmaster and committed its migration inputs
+
+- pr: jhoblitt/rgw-go#743
+  merge_commit: 771f5e623c366ed6f5ce0c250bc7b477cb195426
+  category: process
+  reason: recorded what had finished before the log existed, as the migration's hand record
