@@ -1473,7 +1473,7 @@ first release line to carry it (b3733296c8e), cited at that tag.
      maps it (`internal/authz/errors.go:52-53`).
 - **Specs:** each route's status, headers and body, from the eight `object_ownership` s3-tests.
 - **Exclusions and registry:** none.
-- **Depends on:** S2, BC-28b, BC-28c. **PR:** one, after L2's PR (b) on `internal/s3/bucket.go`.
+- **Depends on:** S2, BC-28b, BC-28c, BC-28e. **PR:** one, after L2's PR (b) on `internal/s3/bucket.go`.
   **Brief:** about 80 lines.
 
 ### Task BC-28e: Ownership enforcement
