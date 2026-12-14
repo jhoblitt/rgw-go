@@ -993,7 +993,7 @@ the controller's ruling that splits C10 (C-D16).
   `objectlock`.
 - **Exclusions and registry:** the reproduction status of LL-1 to LL-12; a security entry that
   reproduces goes to the private channel (code-conventions `bug-reports.md`).
-- **Depends on:** L2 to L5b, C6, C7, C10a, C10b and C11, and T-2.
+- **Depends on:** L2, L3, L4, L5a, L5b, C6, C7, C10a, C10b, C11 and T-2.
   **PR split:** (a) the lock cases 2 to 4; (b) the configuration and side-effect cases 1 and
   8; (c) the worker cases 5 to 7 and 9. **Brief:** about 200 lines.
 

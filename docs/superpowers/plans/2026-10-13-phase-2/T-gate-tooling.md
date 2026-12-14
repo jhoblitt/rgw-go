@@ -295,8 +295,8 @@ and gate-only lines, an optional TESTS subset, and the set, `pr` or `gate`.
 - **Specs:** the profile plans as goldens, as phase 1's plan testdata are; a smoke run per
   gateway on Squid.
 - **Exclusions and registry:** none.
-- **Depends on:** V's versioned writes (V7a, V11), WP-7, WP-8, WP-10 (b); T-2 (a). **PR:** one.
-  **Brief:** about 150 lines.
+- **Depends on:** V7a, V11, WP-7, WP-8, WP-10 and T-2; V7a and V11 are V's versioned writes,
+  and of the last two it is WP-10 (b) and T-2 (a). **PR:** one. **Brief:** about 150 lines.
 
 ### Task T-gate: the phase 2 gate
 
@@ -350,8 +350,8 @@ and gate-only lines, an optional TESTS subset, and the set, `pr` or `gate`.
      workflow run or a log path).
 - **Specs:** the checks above.
 - **Exclusions and registry:** none of its own.
-- **Depends on:** every task of every unit. **PR split:** (a) the empty lists' removal and the
-  static website markers' deletion; (b) the gate record; (c) the benchmark results.
+- **Depends on:** * (every task of every unit). **PR split:** (a) the empty lists' removal and
+  the static website markers' deletion; (b) the gate record; (c) the benchmark results.
   **Brief:** about 120 lines.
 
 ### Task T-5: s3-tests, `_has_target_object_key_format` reports what it probes
@@ -570,8 +570,8 @@ coverage is true.
 - **Exclusions and registry:** nothing in `docs/differences.md`. `docs/porting-process.md` gains an
   entry: a measurement column that no verdict reads was cited as coverage by three reviews, which
   is a planning cost rather than a code defect.
-- **Depends on:** the schedule harness merged — it is on `origin/olhsched-harness` and not on main.
-  **PR:** one. **Brief:** about 30 lines.
+- **Depends on:** nothing. **Precondition:** the schedule harness merged — it is on
+  `origin/olhsched-harness` and not on main. **PR:** one. **Brief:** about 30 lines.
 
 ### Task T-10: a schedule family for the recorded-completion fence
 
@@ -641,8 +641,9 @@ provide (PP-12).
 - **Exclusions and registry:** nothing in `docs/differences.md`. `docs/porting-process.md` gains an
   entry: a finding's fix shipped with no schedule family reaching it, while an existing family was
   cited as its coverage.
-- **Depends on:** the schedule harness merged (`origin/olhsched-harness`), and V33's second fix
-  round, which the family measures across. **PR:** one. **Brief:** about 30 lines.
+- **Depends on:** V33; its second fix round, which the family measures across.
+  **Precondition:** the schedule harness merged (`origin/olhsched-harness`). **PR:** one.
+  **Brief:** about 30 lines.
 
 ## Order
 

@@ -1841,8 +1841,8 @@ Found by V18's task review (Important 1), and numbered here before V18 merged (P
     reads' worth of markers and noncurrent versions completes.
   - Defect 13: case B's `radosgw-admin olh get` on Squid is read knowing it decodes `olh.ver`.
 - **Exclusions:** none new; a case that finds a difference adds it with its task's owner.
-- **Depends on:** every task above. **PR split:** (1) cases A to G and the real-shard listing;
-  (2) cases H and I.
+- **Depends on:** V0 to V11, V12a, V12b, V13a, V13b, V13c, V13d, V14a, V14b and V15a; every task
+  above. **PR split:** (1) cases A to G and the real-shard listing; (2) cases H and I.
   **Brief:** about 200 lines.
 
 ### Task V15c: the registry after the gate
@@ -2833,14 +2833,15 @@ releases, at main and at that PR's head; the hold's 403 is by reading.
     at that PR's head, pass.
 
   No s3-tests test: no S3 client can make the precondition, as for V24 Behaviour 7.
-- **Depends on:** V24, its Behaviour 7 PR. Without that PR's keep, a delete that takes the marker
-  of a null-only key ends in the replay's clear, which removes the OLH head, and the null data in
-  it, with a plain remove (`clearOLHHead`, `internal/driver/olh_head.go:732-753`; V24's Behaviour
-  1, last path). V27 alone would then let a delete naming `null` destroy data a hold or a retention
-  locks, which today's misread check refuses. V27 shares no code file with V25 or V26, whose
-  changes lie in the replay, the links, the relists and the index ops, and it edits other entries
-  of `docs/differences.md`, so it is not ordered against them. **PR:** one. **Brief:** about 50
-  lines.
+- **Depends on:** V24; its Behaviour 7 PR. Without that PR's keep, a delete that takes the
+  marker of a null-only key ends in the replay's clear, which removes the OLH head, and the
+  null data in it, with a plain remove (`clearOLHHead`,
+  `internal/driver/olh_head.go:732-753`; V24's Behaviour 1, last path). This task alone would
+  then let a delete naming `null` destroy data a hold or a retention locks, which today's
+  misread check refuses. **Merge order:** V27 shares no code file with V25 or V26, whose
+  changes lie in the replay, the links, the relists and the index ops, and it edits other
+  entries of `docs/differences.md`, so it is not ordered against them. **PR:** one.
+  **Brief:** about 50 lines.
 
 ### Task V28: a delete decides object lock on current bucket state
 
@@ -3142,14 +3143,14 @@ Mechanism only:
   No s3-tests test: a request in flight across PutObjectLockConfiguration, a lost notify, or an
   object-lock bucket whose versioning is not enabled, which only a metadata put stores, is not
   something an S3 client can arrange.
-- **Depends on:** V24, its Behaviour 7 PR, which adds the registry entry, and V27. V27 changes
-  `deleteUnderLock` and lifecycle's `removeVersion`, the code this task changes, and this task's
-  read of a target named `null` is V27's. The store paths are shared with V25, whose links go
-  through `setOLH` in `internal/driver/olh.go`, and with V26, which changes the cancels in
-  `internal/driver/delete.go` and `internal/driver/delete_versioned.go`, so V28 goes after both,
-  as the Order has it. **PR split:** the delete side (Behaviours 1 to 6), then the write side
-  (Behaviour 7), which uses the first's read past the cache and its op error. **Brief:** about
-  50 lines for the delete side and about 35 for the write side.
+- **Depends on:** V24, V25, V26 and V27; V24's Behaviour 7 PR, which adds the registry entry.
+  V27 changes `deleteUnderLock` and lifecycle's `removeVersion`, the code this task changes,
+  and this task's read of a target named `null` is V27's. The store paths are shared with V25,
+  whose links go through `setOLH` in `internal/driver/olh.go`, and with V26, which changes the
+  cancels in `internal/driver/delete.go` and `internal/driver/delete_versioned.go`, so this
+  task goes after both, as the Order has it. **PR split:** the delete side (Behaviours 1 to 6),
+  then the write side (Behaviour 7), which uses the first's read past the cache and its op
+  error. **Brief:** about 50 lines for the delete side and about 35 for the write side.
 
 ### Task V29: a bucket delete leaves no OLH head behind
 
@@ -3314,14 +3315,15 @@ nothing.
 
   No s3-tests test: a backstop that parts a relist's writes, or a stalled call, is not something an
   S3 client can arrange, and the head is seen only through RADOS.
-- **Depends on:** V24, its lifecycle-and-listing PR. That PR adds the relists lifecycle's pass and
-  DeleteBucket run (`relistUnlisted`), each under the backstop a refused delete's relist has, and
-  lists again the version a cut relist leaves, so a bucket whose owner then empties it through S3
-  inside the hour reaches its delete, which #675's recount refused while that version stayed
-  unlisted. Its record object and consumer are the shape this task's record follows. V29 shares
-  `internal/driver/olh.go` with V25, whose links go through `setOLH` there, and with V28, whose
-  store paths change it, and edits other entries of `docs/differences.md`, so it goes after V28, as
-  the Order has it. V26 and V27 share no code file with it. **PR:** one. **Brief:** about 45 lines.
+- **Depends on:** V24 and V28. **Why:** V24's lifecycle-and-listing PR adds the relists
+  lifecycle's pass and DeleteBucket run (`relistUnlisted`), each under the backstop a refused
+  delete's relist has, and lists again the version a cut relist leaves, so a bucket whose owner
+  then empties it through S3 inside the hour reaches its delete, which #675's recount refused
+  while that version stayed unlisted. Its record object and consumer are the shape this task's
+  record follows. **Merge order:** V29 shares `internal/driver/olh.go` with V25, whose links go
+  through `setOLH` there, and with V28, whose store paths change it, and edits other entries of
+  `docs/differences.md`, so it goes after V28, as the Order has it. V26 and V27 share no code
+  file with it. **PR:** one. **Brief:** about 45 lines.
 
 ### Task V30: a failed versioned write whose removal fails leaves its version reachable
 
@@ -3424,11 +3426,11 @@ seam in the write path, which this task adds.
 
   No s3-tests test: a link the class refuses followed by a removal that fails is not something an
   S3 client can arrange.
-- **Depends on:** V24, its lifecycle-and-listing PR, whose record object and consumers this task
-  extends. V30 shares `internal/driver/put_versioned.go` with V25 and V26, which change
-  `linkVersion`, and `internal/driver/olh.go` with V25 and V28, whose changes reach `setOLH`, so it
-  goes after V28, as the Order has it. V27 shares no code file with it. **PR:** one. **Brief:**
-  about 40 lines.
+- **Depends on:** V24 and V28. **Why:** V24's lifecycle-and-listing PR, whose record object and
+  consumers this task extends. **Merge order:** V30 shares `internal/driver/put_versioned.go`
+  with V25 and V26, which change `linkVersion`, and `internal/driver/olh.go` with V25 and V28,
+  whose changes reach `setOLH`, so it goes after V28, as the Order has it. V27 shares no code
+  file with it. **PR:** one. **Brief:** about 40 lines.
 
 ### Task V31: a delete answers no success for a removal still open
 

@@ -1357,7 +1357,9 @@ byte-identical at the two tags.
      stay out under the `encryption` marker: both floors fail them, and rgw-go refuses their
      PutBucketEncryption with 400.
 - **Specs:** the gate cases above, labelled `integration, rgw-go, phase2, encryption`.
-- **Depends on:** (a) nothing; (b) BC-23 to BC-26 and WP-23 (the include list).
+- **Depends on:** BC-23, BC-24, BC-25, BC-26 and WP-23; the union of both PRs. PR (a) records
+  radosgw alone, needs none of them and still goes first in the Order, before BC-26 (a); PR
+  (b) needs the unit's four tasks and WP-23's include list.
   **PR split:** (a) the recording; (b) the include lines, the ledgers and the gate; each landed
   by the controller. **Brief:** about 90 lines.
 
@@ -1524,8 +1526,8 @@ first release line to carry it (b3733296c8e), cited at that tag.
      read back by rgw-go.
   3. Reproduce defect 11 on both floors (DELETE `?ownershipControls` on an empty bucket).
 - **Specs:** the gate case above, labelled `integration, rgw-go, phase2, ownership`.
-- **Depends on:** BC-28a to BC-28e. **PR:** one, landed by the controller. **Brief:** about 60
-  lines.
+- **Depends on:** BC-28a, BC-28b, BC-28c, BC-28d and BC-28e. **PR:** one, landed by the
+  controller. **Brief:** about 60 lines.
 
 **POST object: BC-29 to BC-34.** POST object has no Authorization header, so radosgw makes it
 anonymous and its suspended-user check passes it
