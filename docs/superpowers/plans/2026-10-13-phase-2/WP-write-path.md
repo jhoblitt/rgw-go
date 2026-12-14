@@ -482,8 +482,8 @@ client's `otp_check`.
   checksum sends neither header; SHA512's `x-amz-checksum-sha512`.
 - **Exclusions and registry:** WD-8's naming, which differs from a v20.2.4 radosgw's
   `x-rgw-checksum-sha512`.
-- **Depends on:** WP-6; V11 and V14a by the hot-file order. **PR:** one. **Brief:** about 140
-  lines.
+- **Depends on:** WP-6, V11 and V14a; the last two by the hot-file order. **PR:** one.
+  **Brief:** about 140 lines.
 
 ### Task WP-8: PUT and part checksums
 
@@ -656,8 +656,8 @@ client's `otp_check`.
   parts from both gateways cannot complete under a `compressor_zlib_winsize` narrower than 15
   (the default -15 is unaffected); WD-10's `random`. Phase 1's undocumented difference, a PUT
   into a compressing class stored raw, closes.
-- **Depends on:** nothing for PR (a); WP-4 and PR (a) for PR (b). **PR split:** (a) the stage
-  split and the hint plumbing; (b) compression. **Brief:** about 230 lines.
+- **Depends on:** WP-4; PR (a) needs nothing, PR (b) needs WP-4 and PR (a). **PR split:** (a)
+  the stage split and the hint plumbing; (b) compression. **Brief:** about 230 lines.
 
 ### Task WP-11: copies
 
@@ -734,8 +734,8 @@ client's `otp_check`.
   3. ListParts' elements ([rgw_rest_s3.cc:4695-4713](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L4695-L4713)), with WD-7's two.
 - **Specs:** bodies byte-compared with xmltext; each header set, per release.
 - **Exclusions and registry:** none beyond WP-12's.
-- **Depends on:** WP-12, WP-7; V14a by the hot-file order. **PR:** one. **Brief:** about 120
-  lines.
+- **Depends on:** WP-12, WP-7 and V14a; the last by the hot-file order. **PR:** one.
+  **Brief:** about 120 lines.
 
 ### Task WP-14: checksum parity
 
@@ -783,8 +783,8 @@ client's `otp_check`.
      unless the race is staged.
 - **Specs:** the ledger checks pass; `make s3tests-parity` on each release has no unexpected
   difference; WP-1's suite passes with the captured goldens.
-- **Depends on:** WP-6 to WP-13; WP-22 and T-1 (the lists and the sets); BC-34, or the POST
-  line deselected.
+- **Depends on:** WP-6 to WP-13, WP-22 and T-1; WP-22 and T-1 for the lists and the sets.
+  **BC-34:** it lands, or the POST line is deselected.
 - **PR split:** (a) the lists, ledgers and known differences, landed by the controller with
   the other recordings, one at a time; (b) the goldens into WP-1's suite; (c) the registry's
   reproductions. **Brief:** about 120 lines.
@@ -1649,7 +1649,7 @@ Found by the encryption and integrity sweep of 2026-11-21 (F1), on main, and num
   task moves the pin with the known-differences lines.
 - **Exclusions and registry:** a `docs/differences.md` entry; the rgw-go line of the registry
   entry.
-- **Depends on:** nothing: WP-9 and WP-12 are on main. **PR:** one. **Brief:** about 35 lines.
+- **Depends on:** WP-9 and WP-12, which are on main. **PR:** one. **Brief:** about 35 lines.
 
 ### Task WP-36: every checksum trailer x-amz-trailer lists is compared
 
@@ -1713,7 +1713,7 @@ Found by the encryption and integrity sweep of 2026-11-21 (F2), on main, and num
 - **Exclusions and registry:** `docs/differences.md`: "aws-chunked trailer sections are read
   line by line" says how the list is read, and a new line for the repeated header; the rgw-go
   line of the registry entry.
-- **Depends on:** nothing: WP-3 and WP-6 are on main. **PR:** one. **Brief:** about 30 lines.
+- **Depends on:** WP-3 and WP-6, which are on main. **PR:** one. **Brief:** about 30 lines.
 
 ### Task WP-37: ListParts over an ACL whose grants do not decode: the comment and a spec
 

@@ -284,8 +284,8 @@ their default.
   and marker entries; the four marker cases; eight reads of non-visible entries yield -EFBIG with
   the marker (through V0's `Reply`); a complete on an instance key leaves no list entry.
 - **Exclusions:** none.
-- **Depends on:** S1, V0 (the advance-and-retry spec), V1. **PR split:** one. **Brief:** about
-  180 lines.
+- **Depends on:** S1, V0 and V1 (V0 for the advance-and-retry spec). **PR split:** one.
+  **Brief:** about 180 lines.
 
 ### Task V3b: emulator, the OLH methods, `bi_get` and `obj_check_attrs_prefix`
 
@@ -2475,9 +2475,10 @@ from V21's adversarial harness, 2000 schedules a random family:
     traced and shown to lie outside the window. The radosgw families (D1 to D3) stay as V22 leaves
     them. No new acknowledged-and-kept outcome and no new lost delete;
   - V22's specs, and the interleavings V21's specs pin, stay as they are.
-- **Depends on:** V22 and V23. V23 also reworks the relists in `internal/driver/delete_versioned.go`,
-  so V25 goes after it. V24's lifecycle-and-listing PR too, whose record and consumer Behaviour 8
-  extends, so V25 goes after V24, as the Order has it. **PR:** one. **Brief:** about 70 lines.
+- **Depends on:** V22, V23 and V24. V23 also reworks the relists in
+  `internal/driver/delete_versioned.go`, so this task goes after it. V24's
+  lifecycle-and-listing PR too, whose record and consumer Behaviour 8 extends, so this task
+  goes after V24, as the Order has it. **PR:** one. **Brief:** about 70 lines.
 
 ### Task V26: a cancel never lowers an index entry below a landed write
 
@@ -2655,12 +2656,13 @@ object.
     Q3 gone for both late writers, the radosgw families as V25 leaves them, and no new dangling,
     lost-delete or acknowledged-and-kept outcome;
   - V22's and V25's specs, and the interleavings V21's specs pin, stay as they are.
-- **Depends on:** V22 and V25. V25 changes `linkVersion`, the CompleteMultipartUpload retry around
-  `completeRecordedEntry` and the relist around `resetCurrent`, and its linkers read the instance
-  entry these completions and cancels write, so V26 goes after it. V26 does not gate V24: V24's
-  DeleteBucket check refuses a bucket that a counted record with no data occupies (its Behaviour 6),
-  the entry this task closes is one, and the admin bucket removal with purge-objects is the
-  operator's way out until V26 lands. **PR:** one. **Brief:** about 45 lines.
+- **Depends on:** V22 and V25. V25 changes `linkVersion`, the CompleteMultipartUpload retry
+  around `completeRecordedEntry` and the relist around `resetCurrent`, and its linkers read the
+  instance entry these completions and cancels write, so this task goes after it.
+  **Does not gate:** V24. V24's DeleteBucket check refuses a bucket that a counted record with
+  no data occupies (its Behaviour 6), the entry this task closes is one, and the admin bucket
+  removal with purge-objects is the operator's way out until this task lands. **PR:** one.
+  **Brief:** about 45 lines.
 
 ### Task V27: a delete naming `null` takes the null marker over kept data on an object-lock bucket
 
@@ -3636,10 +3638,11 @@ V23's record of each removal a replay left undone, in `rgw-go.unlisted.<bucket i
   No s3-tests test: a replay overtaken on every pass, a removal deferred to its bound, a check
   stalled past 256 s and a pending entry a stopped gateway leaves are not things an S3 client can
   arrange.
-- **Depends on:** V23, whose R1, record and check this task changes, and V28, whose guard closes the
-  `skip` path. V31 shares `internal/driver/olh.go` with V25, V28, V29 and V30, and the record with
-  V30, whose kind of record it keeps, so it goes after V30, as the Order has it. **PR:** one.
-  **Brief:** about 45 lines.
+- **Depends on:** V23, V28 and V30. **Why:** V23's R1, record and check are what this task
+  changes; V28's guard closes the `skip` path; and the record is V30's kind, which it keeps.
+  **Merge order:** V31 shares `internal/driver/olh.go` with V25, V28, V29 and V30, and the
+  record with V30, so it goes after V30, as the Order has it. **PR:** one. **Brief:** about 45
+  lines.
 
 ### Task V32: a version id holding `_` names no version
 
@@ -3723,8 +3726,8 @@ key's multipart upload") and not for version ids.
   example, so it waits until the rgw-bug-reproduction session says the radosgw side is public.
 - **Exclusions and registry:** a `docs/differences.md` entry, mechanism only; the rgw-go line of
   the registry entry.
-- **Depends on:** nothing. It changes no OLH code, so it does not wait for V25 to V31. **PR:**
-  one. **Brief:** about 35 lines.
+- **Depends on:** nothing. **Why:** it changes no OLH code, so it does not wait for V25 to V31.
+  **PR:** one. **Brief:** about 35 lines.
 
 ### Task V33: a null write's first link waits for a removal of the null data, and gives way to it
 
@@ -4042,14 +4045,15 @@ only while another version keeps the key's OLH. By reading at both tags, not run
   on the link landing below the OLH entry's epoch is corrected to the case where another version
   keeps the OLH; its rgw-go line. The outcome, a deleted version served over a newer acknowledged
   write, is possibly security-relevant, so the entry goes to the rgw-bug-reproduction session too.
-- **Depends on:** V25, whose entry read, compare and give-way record the link carries, and its
-  ruling on its review's I2, a give-way's record tag, which Behaviour 6 builds on. Nothing else:
-  it shares `internal/driver/put_versioned.go` with V30 and V33, which change `linkVersion`'s
-  other branches, `internal/driver/lc_transition.go` with C16, which changes
-  `transitionListed`, and `internal/driver/delete_versioned.go` with V26 to V28. It calls the
-  relist's placement and may factor it out of `relistVersion` for the Seam; where an open task
-  changes that function's body too, the two merge one after the other, and otherwise the
-  hot-file rule fixes no order. **PR:** one. **Brief:** about 50 lines.
+- **Depends on:** V25. **Why:** V25's entry read, compare and give-way record are what the link
+  carries, and its ruling on its review's I2, a give-way's record tag, is what Behaviour 6
+  builds on. **Merge order:** nothing else: it shares `internal/driver/put_versioned.go` with
+  V30 and V33, which change `linkVersion`'s other branches, `internal/driver/lc_transition.go`
+  with C16, which changes `transitionListed`, and `internal/driver/delete_versioned.go` with
+  V26 to V28. It calls the relist's placement and may factor it out of `relistVersion` for the
+  Seam; where an open task changes that function's body too, the two merge one after the
+  other, and otherwise the hot-file rule fixes no order. **PR:** one. **Brief:** about 50
+  lines.
 
 ### Task V35: a relist places a version by the OLH generation it was unlinked from
 
@@ -4257,15 +4261,16 @@ to the rgw-bug-reproduction session (PP-4).
   must take the generation from a record of its own or place the version conservatively; radosgw
   writes no such field, so a version it wrote would carry none. No `docs/ceph-upstream-bugs.md`
   entry: radosgw lists no unlisted version again, as above.
-- **Depends on:** V25, which merges first: its ruling 2 keeps a record's OLH tag once written,
-  which is what makes that tag the generation the version was unlinked in, and the decision rests
-  on it. V8c, V23 and V24 are merged, and supply what the task builds on: V8c `remade` and the
-  unlink's tag, V23 the record's `olh_tag` and the rule that no relist lists its version current
-  over a newer version another refusal holds out of the listing, V24 the reader that relists a
-  settled record. It shares `internal/driver/delete_versioned.go` with V26 to V28, which change
-  other functions, and `internal/driver/unlisted.go` with V24's merged code alone, so the hot-file
-  rule fixes no order there; it must merge one after the other with V34, which changes the same
-  placement for its link. **PR:** one. **Brief:** about 45 lines.
+- **Depends on:** V25, V8c, V23 and V24. **Why:** V25 merges first: its ruling 2 keeps a
+  record's OLH tag once written, which is what makes that tag the generation the version was
+  unlinked in, and the decision rests on it. V8c, V23 and V24 are merged, and supply what the
+  task builds on: V8c `remade` and the unlink's tag, V23 the record's `olh_tag` and the rule
+  that no relist lists its version current over a newer version another refusal holds out of
+  the listing, V24 the reader that relists a settled record. **Merge order:** it shares
+  `internal/driver/delete_versioned.go` with V26 to V28, which change other functions, and
+  `internal/driver/unlisted.go` with V24's merged code alone, so the hot-file rule fixes no
+  order there; it must merge one after the other with V34, which changes the same placement for
+  its link. **PR:** one. **Brief:** about 45 lines.
 
 ### Task V36: driver, what a multipart abort answers when a modification is pending
 

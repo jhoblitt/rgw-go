@@ -1234,7 +1234,7 @@ Found by the authorization sweep of 2026-11-21 (F-D), on main, and numbered here
   nor set the gateway's `rgw_remote_addr_param`. The report says so.
 - **Exclusions and registry:** `docs/differences.md`, "A Deny reads the condition keys Amazon S3
   sets", takes `aws:SourceIp`'s value and Behaviour 2; the rgw-go line of the registry entry.
-- **Depends on:** nothing; S14 is on main. **PR:** one. **Brief:** about 35 lines.
+- **Depends on:** S14, which is on main. **PR:** one. **Brief:** about 35 lines.
 
 ### Task S24: PutObjectTagging's check carries the tags its body sets
 
@@ -1297,8 +1297,8 @@ from other checks.
   known-differences lines.
 - **Exclusions and registry:** a `docs/differences.md` entry; the rgw-go line of the registry
   entry.
-- **Depends on:** S16, which changes the same handler and decides the repeated key, and S19,
-  which changes the same case of `opKeys`. **PR:** one. **Brief:** about 40 lines.
+- **Depends on:** S16 and S19: S16 changes the same handler and decides the repeated key, and
+  S19 changes the same case of `opKeys`. **PR:** one. **Brief:** about 40 lines.
 
 ### Task S25: a statement matches an ARN's account by the comparison that grants less
 
@@ -1405,7 +1405,7 @@ it does not wait on Amazon's exact form.
   keys Amazon S3 sets"; a `docs/ceph-upstream-bugs.md` entry for radosgw's side, mechanism only,
   possibly security-relevant and sent to rgw-bug-reproduction (PP-4), unless the registry sweep
   has added it.
-- **Depends on:** nothing; S14 is on main. **PR:** one. **Brief:** about 35 lines.
+- **Depends on:** S14, which is on main. **PR:** one. **Brief:** about 35 lines.
 
 ### Task S27: UploadPart and UploadPartCopy take no ACL header
 
@@ -1538,9 +1538,9 @@ here (PP-12). Mechanism only.
   naming another user for an id whose string form does not parse back, mechanism only,
   reproduced with ceph-dencoder alone; its rgw-go line. It is possibly security-relevant, so it
   goes to the rgw-bug-reproduction session too.
-- **Depends on:** nothing. It changes two fields every ACL reader touches, so it merges apart from
-  any open task that changes `internal/acl` or authz's ACL checks, S5 among them, one after the
-  other. **PR:** one. **Brief:** about 40 lines.
+- **Depends on:** nothing. **Merge order:** it changes two fields every ACL reader touches, so
+  it merges apart from any open task that changes `internal/acl` or authz's ACL checks, S5
+  among them, one after the other. **PR:** one. **Brief:** about 40 lines.
 
 ## Order
 

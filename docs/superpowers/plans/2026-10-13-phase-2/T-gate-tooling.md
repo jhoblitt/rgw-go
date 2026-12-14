@@ -253,8 +253,8 @@ and gate-only lines, an optional TESTS subset, and the set, `pr` or `gate`.
 - **Specs:** the mode decisions on the harness package's fake execer; the proof runs above,
   written into the task's notes with their run ids.
 - **Exclusions and registry:** none; the README records the modes as harness configuration.
-- **Depends on:** WP-22 for (a) and (b); T-1 for (b). **PR split:** (a) the harness move; (b)
-  the options, modes, classes and conf. **Brief:** about 200 lines.
+- **Depends on:** WP-22 and T-1; WP-22 for (a) and (b), T-1 for (b). **PR split:** (a) the
+  harness move; (b) the options, modes, classes and conf. **Brief:** about 200 lines.
 
 ### Task T-3: storage-class copies on the include list
 

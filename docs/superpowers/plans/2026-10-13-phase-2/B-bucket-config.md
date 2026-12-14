@@ -432,8 +432,8 @@ relies on fakerados behaviour beyond what it serves today.
   present tense; and does the same in the registry entry "radosgw grants a signed CORS
   preflight without comparing its signature", whose rgw-go paragraph still says the preflight
   is answered 501.
-- **Depends on:** S2, BC-3, BC-5 (the presigned preflight specs), BC-7 (the preflight seam).
-  **PR:** one. **Brief:** about 170 lines.
+- **Depends on:** S2, BC-3, BC-5 and BC-7 (the presigned preflight specs from BC-3 and BC-5;
+  BC-7 is the preflight seam). **PR:** one. **Brief:** about 170 lines.
 
 ### Task BC-7: CORS headers on responses
 
@@ -868,8 +868,8 @@ byte-identical at the two tags, and `rgw_rest_s3website.h` differs only by a lat
   website Host's path as the router does; the startup log's ignored names.
 - **Exclusions and registry:** the four in behaviour 4.
 - **Review:** adversarial, since SigV2's canonical resource is an authentication seam (PP-14).
-- **Depends on:** BC-13; BC-15, so that no website request is ever served as S3. **PR:** one.
-  **Brief:** about 120 lines.
+- **Depends on:** BC-13 and BC-15. **Why:** so that no website request is ever served as S3.
+  **PR:** one. **Brief:** about 120 lines.
 
 ### Task BC-16: Website gate
 
@@ -988,8 +988,8 @@ removing `user.rgw.public-access`. `rgw_public_access.cc` is byte-identical at t
   rgw-go's Get answer to the registry entry for defect 7; new exclusion "No ACL grant authorizes the
   public access block's ops"; writes the rgw-go line of the registry entry "radosgw lets an ACL
   grant change a bucket's public access block", which S5's PR adds.
-- **Depends on:** BC-17, S3 (the enforcement specs), S5 (that registry entry). **PR:** one.
-  **Brief:** about 120 lines.
+- **Depends on:** BC-17, S3 and S5 (the enforcement specs, and S5's registry entry).
+  **PR:** one. **Brief:** about 120 lines.
 
 ### Task BC-19: Block routes
 
@@ -1313,9 +1313,12 @@ byte-identical at the two tags.
   PUT's encryption condition keys leave out the bucket's default encryption."; extends "PutObject
   and CopyObject authorize a request before they read what the store holds for it" with the
   undecodable default (B16).
-- **Depends on:** BC-23; BC-27 (a), whose recorded statuses the no-backend specs pin; the
-  write-path unit on the same files: PR (a) after WP-6, WP-7 and WP-32, PR (b) after WP-6,
-  WP-7 and WP-13 (index Order 3), never in parallel with V11, L5b or C8 on a file they share.
+- **Depends on:** BC-23, WP-6, WP-7, WP-13 and WP-32; the write-path unit is on the same
+  files, PR (a) after WP-6, WP-7 and WP-32, PR (b) after WP-6, WP-7 and WP-13 (index
+  Order 3).
+- **Merge order:** never in parallel with V11, L5b or C8 on a file they share. The no-backend
+  specs pin the statuses BC-27 (a) records, and the Order lands that recording first; the
+  wait is not declared above, because BC-27's own declaration waits for this task.
 - **PR split:** (a) the helper, `CryptAttrs` and `cryptKeys`, with PutObject and
   CreateMultipartUpload, and item 5's completion specs, since PR (a) is the one that changes
   the shared refusal; (b) CopyObject and UploadPart. **Brief:** about 240 lines.
@@ -1503,8 +1506,9 @@ first release line to carry it (b3733296c8e), cited at that tag.
   under ObjectWriter; each canned ACL under each setting; the object owner for each; a
   grant header under BucketOwnerEnforced per the quoted page.
 - **Exclusions and registry:** the exclusions of item 3, if any.
-- **Depends on:** BC-28a, S3 (on the same authz files), BC-32 (whose canned ACL it switches).
-  **PR split:** (a) evaluation; (b) the write ACLs. **Brief:** about 180 lines.
+- **Depends on:** BC-28a, S3 and BC-32 (S3 on the same authz files; BC-32's canned ACL is the
+  one it switches). **PR split:** (a) evaluation; (b) the write ACLs. **Brief:** about 180
+  lines.
 
 ### Task BC-28f: Ownership recording
 
@@ -1885,9 +1889,9 @@ BC-29's and BC-32's specs.
   refuses there; retires the last sentence of "PutObject and CopyObject authorize a request before
   they read what the store holds for it", which says rgw-go serves no POST object; an exclusion
   for B12 if AWS's page departs from radosgw.
-- **Depends on:** BC-26 (a), BC-30, BC-31, WP-5, WP-6. **PR split:** (a) Init and
-  VerifyPermission; (b) Execute. **Brief:** about 265 lines, past PP-6's 250 with BC-30's
-  review's carries, so one brief per PR if it runs long.
+- **Depends on:** BC-26, BC-30, BC-31, WP-5 and WP-6; of BC-26 it is PR (a) that it needs.
+  **PR split:** (a) Init and VerifyPermission; (b) Execute. **Brief:** about 265 lines, past
+  PP-6's 250 with BC-30's review's carries, so one brief per PR if it runs long.
 
 ### Task BC-33: POST object routes
 
