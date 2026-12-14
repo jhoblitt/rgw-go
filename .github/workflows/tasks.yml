@@ -49,12 +49,12 @@ env:
   LOG_BRANCH: pitmaster-state
 
 jobs:
-  # One pull request is all this job judges: that its body names a task or
-  # records that it is not task work, that every task it names is one the
-  # board holds, and that each of those has been started -- claimed, or
+  # One pull request is all this job judges, and only where it makes a claim:
+  # a body naming no task passes, because work in this repository need not be
+  # anybody's scheduled task. Where a trailer IS present, every task it names
+  # must be one the board holds and must have been started -- claimed, or
   # already shipped or accepted, since a follow-up naming a task that finished
-  # before the log existed has to pass or honesty fails a check that
-  # `Task: none` passes.
+  # before the log existed has to pass.
   #
   # It does NOT run the repository-wide reconciliation, which as a gate would
   # make every merge wait on every unrelated finding; that runs on the desktop,
@@ -86,7 +86,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: jhoblitt/pitmaster
-          ref: f2e82717354e9ce5b959899635e8dc582d07f337 # main, 2026-12-12
+          ref: 5aad043bfc5d10b8218292affd3852ad88abc45c # main, 2026-12-14
           path: .pitmaster
           persist-credentials: false
 
@@ -140,7 +140,7 @@ jobs:
       # The body and the author are untrusted prose from the event: the body
       # reaches the checker as a file and the author as one quoted argument,
       # and neither is ever interpolated into a script.
-      - name: Check that this pull request records the task it is work on
+      - name: Check the task trailer this pull request carries, where it carries one
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
@@ -168,7 +168,7 @@ jobs:
           # check that could not look must not report alike.
           case "$status" in
             0) ;;
-            1) echo "::error::this pull request does not record the task it is work on: add a Task: <id> trailer to its body, or Task: none (<category>) for work that is not task work" ;;
+            1) echo "::error::the task trailer this pull request carries does not read against the board: it names a task the board does not hold, names one nobody has started, or will not parse. A pull request that names no task needs no trailer" ;;
             2) echo "::error::this workflow called pitmaster wrongly; the message above is the call it refused" ;;
             3) echo "::error::pitmaster could not read the board: no ${LOG_BRANCH} log, no .pitmaster.yml on the base commit, or a ref it could not read" ;;
             *) echo "::error::the check exited ${status}, which is not a status its contract gives" ;;
