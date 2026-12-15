@@ -29,7 +29,7 @@ shared zone, s3-tests parity with radosgw for the phase's ops, and a benchmark r
 
 Not in this unit: each area's recording task, which deletes its own deselect and marker lines,
 adds its own include and gate-only lines and records the ledgers (V's, C12's, BC-8, BC-22,
-BC-27, BC-28f, BC-34, WP-14). C12 keeps its marker retirements, its lines, its recordings, the
+BC-27b, BC-28f, BC-34, WP-14). C12 keeps its marker retirements, its lines, its recordings, the
 admin subtest and the Rook patch. This unit gives them the machinery.
 
 ## Decisions
@@ -60,7 +60,7 @@ are TD-1 to TD-12.
 
 - Each unit's recording task edits only its own lines of the lists below, and the controller
   lands recordings one at a time, since the ledgers are append-only: V's recording, C12, BC-8,
-  BC-22, BC-27, BC-28f, BC-34, WP-14.
+  BC-22, BC-27b, BC-28f, BC-34, WP-14.
 - C12 fills `gate-only.txt` with the time-driven lifecycle tests and records them in the
   `radosgw` LC mode.
 - hack/parity's ledger semantics (record, diff, check), and hack/bench's gateway command (T-4).
@@ -70,7 +70,7 @@ are TD-1 to TD-12.
 | Seam | Task | Consumers |
 |---|---|---|
 | `hack/s3tests/excluded-markers.txt`, the deselect lists in the command's list of files | WP-22 | every recording task |
-| `hack/s3tests/include-phase2.txt` | WP-23 | BC-27, T-3 |
+| `hack/s3tests/include-phase2.txt` | WP-23 | BC-27b, T-3 |
 | `hack/s3tests/gate-only.txt`; `make s3tests* SET=pr\|gate`; `parity diff --selection FILE` | T-1 | C12, WP-14, T-gate, `.github/workflows/s3tests.yml` through the Makefile |
 | `make lc-mode LC=off\|radosgw\|rgw-go\|both`, and `LC=` on the s3-tests targets; the two plain classes; `storage_classes` in the conf | T-2 | C12, C13 (`both`), T-gate |
 | `hack/internal/harness` (hack/bench's toolbox and kubectl helpers, moved) | T-2 (a) | T-2 (b), hack/bench |
@@ -163,7 +163,7 @@ and gate-only lines, an optional TESTS subset, and the set, `pr` or `gate`.
   5. **The hash** covers the include lines (TD-5).
   6. **The file's header** gives the format the deselect lists use (a node id, then `#` and
      why), and the rule that each line sits under its area's comment and lands with that area's
-     recording task. BC-27's six encryption-configuration tests are the first lines.
+     recording task. BC-27b's six encryption-configuration tests are the first lines.
   7. **No setting from the environment.** The command also reads each flag from an `S3TESTS_`
      variable and from a config file, and run.sh shuts both out by giving every flag on every
      call ("Every call gives every flag, so that no such setting changes what a run runs", its
@@ -337,7 +337,7 @@ and gate-only lines, an optional TESTS subset, and the set, `pr` or `gate`.
   4. **The Rook suite:** `rook.yml`, on demand, green on each release at the gate's commit, with
      `bucket/lifecycle` back in it (C12 drops it from the patch).
   5. **The cross-gateway cases:** `make integration` with the `phase2` label on each release (V15b,
-     C13 in the `both` mode, BC-8, BC-16, BC-22, BC-27, BC-28f, BC-34, WP-15, WP-24); and phase 0's
+     C13 in the `both` mode, BC-8, BC-16, BC-22, BC-27b, BC-28f, BC-34, WP-15, WP-24); and phase 0's
      and phase 1's gates, `make gate`, `make read-gate` and `make admin-gate` (TD-12).
   6. **Zero open findings:** the controller's ledger lists none, and every finding a review raised
      is fixed in its PR or is a merged numbered task (PP-12).
@@ -668,7 +668,7 @@ The cluster tasks share the plan's one-at-a-time slot with every unit's.
 Cross-unit order this unit imposes:
 - Every recording task lands after WP-22, so that it edits the lists in their new home: V's
   recording, C12, BC-8, BC-22, BC-28f, BC-34 and WP-14.
-- BC-27 (b) and T-3 land after WP-23.
+- BC-27b and T-3 land after WP-23.
 - WP-14 and C12's lifecycle lines land after T-1; C12's worker recording after T-2 (b).
 - C13's mixed-worker cases use T-2 (b)'s `both` mode.
 
