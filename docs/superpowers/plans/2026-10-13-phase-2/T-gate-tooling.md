@@ -570,8 +570,8 @@ coverage is true.
 - **Exclusions and registry:** nothing in `docs/differences.md`. `docs/porting-process.md` gains an
   entry: a measurement column that no verdict reads was cited as coverage by three reviews, which
   is a planning cost rather than a code defect.
-- **Depends on:** nothing. **Precondition:** the schedule harness merged — it is on
-  `origin/olhsched-harness` and not on main. **PR:** one. **Brief:** about 30 lines.
+- **Depends on:** nothing; the schedule harness is on main, so the files above are there
+  to change. **PR:** one. **Brief:** about 30 lines.
 
 ### Task T-10: a schedule family for the recorded-completion fence
 
@@ -641,8 +641,8 @@ provide (PP-12).
 - **Exclusions and registry:** nothing in `docs/differences.md`. `docs/porting-process.md` gains an
   entry: a finding's fix shipped with no schedule family reaching it, while an existing family was
   cited as its coverage.
-- **Depends on:** V33; its second fix round, which the family measures across.
-  **Precondition:** the schedule harness merged (`origin/olhsched-harness`). **PR:** one.
+- **Depends on:** V33; its second fix round, which the family measures across. The schedule
+  harness is on main, so the new family has a harness to join. **PR:** one.
   **Brief:** about 30 lines.
 
 ## Order
@@ -660,7 +660,7 @@ The unit starts at once (index, Order 2).
 | after its inputs (a cluster slot) | T-6 | BC-8, WP-7, L4, V12a |
 | after its input | T-7 | T-6 |
 | after its input | T-8 | T-7 |
-| after the schedule harness merges | T-9, then T-10 | the harness on `origin/olhsched-harness`; T-10 also V33's second fix round |
+| any time; T-10 after its input | T-9, then T-10 | nothing for T-9, the harness being on main; T-10 also V33's second fix round |
 | last | T-gate (a), (b), (c) | every task of every unit |
 
 The cluster tasks share the plan's one-at-a-time slot with every unit's.
