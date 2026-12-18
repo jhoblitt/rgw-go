@@ -591,6 +591,7 @@ its checks against the source at a named tag.
 | [radosgw's lifecycle never transitions a version whose attrs were written after its link](#radosgws-lifecycle-never-transitions-a-version-whose-attrs-were-written-after-its-link) | pending | pending | ✓ |
 | [JSONFormattable's decode recurses once per nesting level, and faults at about 16,000](#jsonformattables-decode-recurses-once-per-nesting-level-and-faults-at-about-16000) | pending | pending | ✓ |
 | [radosgw's user id string form and its parse are not inverses when an id holds the tenant delimiter](#radosgws-user-id-string-form-and-its-parse-are-not-inverses-when-an-id-holds-the-tenant-delimiter) | pending | pending | ✓ |
+| [radosgw applies a subuser's access level only where an ACL is evaluated](#radosgw-applies-a-subusers-access-level-only-where-an-acl-is-evaluated) | [#63791](https://tracker.ceph.com/issues/63791) | [ceph/ceph#75532](https://github.com/ceph/ceph/pull/75532) |  |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -38382,7 +38383,7 @@ Every new entry adds its row to this table, in document order.
   described below. The report names further affected operations that are not
   public yet. The upstream fix opened on 2026-12-18 and its own text is public;
   this entry stays at the level of the public tracker and that pull request --
-  what the code checks and what was observed -- until the reports' public date,
+  what the code checks and what was observed -- until the report's public date,
   2027-01-09, when it is completed. rgw-go is a public repository, so writing
   an unpublished escalation path into this file would publish it ahead of the
   fix, which no registry rule asks for.
@@ -38404,8 +38405,12 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** [tracker 63791](https://tracker.ceph.com/issues/63791) covers
   the public part, bucket creation and listing. Its fix,
   [ceph/ceph#55661](https://github.com/ceph/ceph/pull/55661), merged in April
-  2024 and was **reverted** because it refused the topic actions to every
-  user. [ceph/ceph#70372](https://github.com/ceph/ceph/pull/70372) applies the
+  2024 and was **reverted** by
+  [ceph/ceph#56838](https://github.com/ceph/ceph/pull/56838): the mask it
+  applied comes from `rgw::IAM::op_to_perm()`, which maps the S3 actions
+  only, so every action it does not map yields `RGW_PERM_INVALID` and was
+  refused to every user. Those requests had succeeded before only through the
+  uninitialized `user_acl` case that the change moved. [ceph/ceph#70372](https://github.com/ceph/ceph/pull/70372) applies the
   mask for capped Keystone identities only.
   [ceph/ceph#75532](https://github.com/ceph/ceph/pull/75532), opened 2026-12-18
   against tracker 63791, is the fix for the rest: it maps the topic API and
