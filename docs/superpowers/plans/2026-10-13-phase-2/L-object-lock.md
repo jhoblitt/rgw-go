@@ -276,8 +276,9 @@ Versioning's ids are V-versioning.md's.
   - once V10 has landed: PutBucketVersioning Suspended on a bucket L2 just locked is 409.
 - **Exclusions and registry:** retires "CreateBucket with object lock answers 501 until phase
   2". L-D1's exclusion is L1's.
-- **Depends on:** L1 (b, c), S2, V2; the last spec on V10. **PR split:** (a) the
-  configuration ops; (b) CreateBucket with lock. **Brief:** about 170 lines.
+- **Depends on:** L1, S2, V2 and V10; L1's parts (b, c), and V10 for the last spec.
+  **PR split:** (a) the configuration ops; (b) CreateBucket with lock. **Brief:** about 170
+  lines.
 
 ### Task L3: object retention and legal hold
 
@@ -352,8 +353,8 @@ Versioning's ids are V-versioning.md's.
   GetObjectRetention and GetObjectLegalHold, which read it leniently; and the exclusion "A
   retain-until second is compared with the clock exactly", to name the site it wires,
   PutObjectRetention's check that the body's date is not before the clock.
-- **Depends on:** L1, L2 (the route-set file), S2, V6. **PR:** one. **Brief:** about 200
-  lines.
+- **Depends on:** L1, L2, S2 and V6 (L2 for the route-set file). **PR:** one. **Brief:** about
+  200 lines.
 
 ### Task L4: delete enforcement
 
@@ -426,7 +427,8 @@ Versioning's ids are V-versioning.md's.
   class security, unreproduced (reproduction in C13 (a); to the rgw-bug-reproduction
   session), with a sentence for L-D11's re-check; retires the delete half of VD-6's
   object-lock 501.
-- **Depends on:** L1 (c), L3, V8c, V12a. **PR:** one. **Brief:** about 190 lines.
+- **Depends on:** L1, L3, V8c and V12a; of L1 it is part (c). **PR:** one. **Brief:** about 190
+  lines.
 
 ### Task L5a: the lock on the write path, driver
 
@@ -480,7 +482,8 @@ Versioning's ids are V-versioning.md's.
     `Years` 600 clamps to `meta.MaxRealTime`;
   - `multipart_upload_info` bytes with and without the lock fields, against P's encoder.
 - **Exclusions and registry:** none of its own; L-D1's clamp is L1's exclusion.
-- **Depends on:** L1 (b, c), V7a, V7b, WP-5. **PR:** one. **Brief:** about 150 lines.
+- **Depends on:** L1, V7a, V7b and WP-5; of L1 it is parts (b) and (c). **PR:** one.
+  **Brief:** about 150 lines.
 
 ### Task L5b: the lock headers, op and S3
 
@@ -565,8 +568,8 @@ is what lets a writer create, through rgw-go alone, the version it then locks.
   refused; the two-request lock, the GOVERNANCE shortening and the lifted hold, each refused.
 - **Exclusions and registry:** a `docs/differences.md` entry, since rgw-go refuses where radosgw
   serves; the registry entry for radosgw's lock-header writes names the dedicated ops' fallback.
-- **Depends on:** L5a, as L5b does. **PR:** L5b (a)'s, as its own commit. **Brief:** L5b's
-  fix round.
+- **Depends on:** L5a. **PR:** L5b (a)'s, as its own commit, so it waits as L5b does.
+  **Brief:** L5b's fix round.
 
 ### Task L7: a policy's object-lock condition keys constrain the lock a request sets
 

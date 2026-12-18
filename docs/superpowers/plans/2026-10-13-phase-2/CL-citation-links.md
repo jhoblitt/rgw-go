@@ -120,8 +120,8 @@ Found in CL5's work (its report's second round), and numbered here before CL5 me
      - one whose ref is wrong moves to the ref its text names.
   4. Whether CI runs the content check is the task's call, and it states the reason: the check needs
      a ceph clone, which CI's form check does not have.
-- **PR:** the tool, then the fixes. **Depends on:** CL5, its sweep included, since the fixes edit the
-  Markdown the sweep rewrites.
+- **PR:** the tool, then the fixes. **Depends on:** CL5; its sweep included, since the fixes
+  edit the Markdown the sweep rewrites.
 
 ## Order
 

@@ -525,8 +525,9 @@ open: it is the owner's to rule, and F22's header route and F23 wait for it.
   and F7's tightened reshard spec; `make release-pins-check` (hack/image/release-pins-check.sh
   fails when the values file and .goreleaser.yaml disagree). Watch the PR's s3-tests check.
 - **Exclusions and registry:** none of its own; F2's conditional entry, if any, follows.
-- **Depends on:** F1, F3, F4, F10; after F5 to F7, so the integration run covers them. It is the
-  first ledger append after the floor moves, so it lands before every phase 2 recording task.
+- **Depends on:** F1, F3, F4, F10, and F5 to F7; the range so that the integration run covers
+  them. It is the first ledger append after the floor moves, so it lands before every phase 2
+  recording task.
 - **PR split:** one PR (FD-3), two commits: (1) the pin, the CI comment, the Makefile, the
   README and the fixture; (2) the two ledgers and known-differences-squid.txt. **Brief:** about
   150 lines.
@@ -645,6 +646,8 @@ Found by F13's adversarial review (Minor 5), and numbered here before F13 merged
 
 Superseded by F18 (the owner, 2026-10-14). rgw-go no longer reproduces the renamed map, so CreateBucket
 keeps reading the `X-Amz-` header alone, as it does today.
+
+- **Depends on:** nothing: the task is superseded and no work remains to order.
 
 ### Task F17: auth, a SigV2 presigned request means the same wherever its header/query split falls
 
@@ -1059,8 +1062,8 @@ defect is public upstream: tracker [#23182](https://tracker.ceph.com/issues/2318
   records the dashboard's panes that stop working, and where; rgw-rs is told. The rgw-go lines
   of the registry entries for #82418 and for "radosgw's SigV2 resource lists encryption and
   object-lock but never signs them".
-- **Depends on:** nothing; the header route waits for FD-10. **PR split:** the presigned route,
-  then the header route. **Brief:** about 60 lines.
+- **Depends on:** nothing. **PR split:** the presigned route, then the header route, which
+  waits for FD-10, the owner's ruling. **Brief:** about 60 lines.
 
 ### Task F23: auth and admin, SigV2 on the admin API
 
@@ -1134,7 +1137,8 @@ exactly this, and [#82418](https://tracker.ceph.com/issues/82418) is its class o
   `docs/exclusions.md` says what of the dashboard stops working, and where, in its scope
   sentence and its accepted costs; rgw-rs is told. The registry entry's rgw-go line says what
   rgw-go does, and under (c) that it reproduces the defect.
-- **Depends on:** F22, for the predicate, and FD-10. **PR:** one. **Brief:** about 40 lines.
+- **Depends on:** F22, for the predicate; the ruling the Decision field names too. **PR:** one.
+  **Brief:** about 40 lines.
 
 ### Task F24: admin, an admin request's op does not depend on the order of its query
 
