@@ -591,6 +591,7 @@ its checks against the source at a named tag.
 | [radosgw's lifecycle never transitions a version whose attrs were written after its link](#radosgws-lifecycle-never-transitions-a-version-whose-attrs-were-written-after-its-link) | pending | pending | ✓ |
 | [JSONFormattable's decode recurses once per nesting level, and faults at about 16,000](#jsonformattables-decode-recurses-once-per-nesting-level-and-faults-at-about-16000) | pending | pending | ✓ |
 | [radosgw's user id string form and its parse are not inverses when an id holds the tenant delimiter](#radosgws-user-id-string-form-and-its-parse-are-not-inverses-when-an-id-holds-the-tenant-delimiter) | pending | pending | ✓ |
+| [radosgw applies a subuser's access level only where an ACL is evaluated](#radosgw-applies-a-subusers-access-level-only-where-an-acl-is-evaluated) | [#63791](https://tracker.ceph.com/issues/63791) | [ceph/ceph#75532](https://github.com/ceph/ceph/pull/75532) |  |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -38372,3 +38373,53 @@ Every new entry adds its row to this table, in document order.
   `radosgw-admin` tool used by the integration gate's helpers, so its effect
   is a flaky gate, not a behaviour difference. No `docs/differences.md` entry
   follows from it.
+
+## radosgw applies a subuser's access level only where an ACL is evaluated
+
+- **Kind:** defect, security-relevant: privilege escalation from a subuser
+  below `full` to its user. Reported to the Ceph security team on 2026-12-10;
+  reproduced on v20.2.4 and on a build of `main`.
+- **Scope recorded here.** Only the surfaces that are **already public** are
+  described below. The report names further affected operations that are not
+  public yet. The upstream fix opened on 2026-12-18 and its own text is public;
+  this entry stays at the level of the public tracker and that pull request --
+  what the code checks and what was observed -- until the report's public date,
+  2027-01-09, when it is completed. rgw-go is a public repository, so writing
+  an unpublished escalation path into this file would publish it ahead of the
+  fix, which no registry rule asks for.
+- **Mechanism.** A subuser's access level (`read`, `write`, `readwrite`,
+  `full`, or none) is a permission mask radosgw consults **only where an ACL
+  is evaluated**. Where ownership decides instead, the subuser is indis-
+  tinguishable from its user, because the identity a subuser authenticates as
+  *is* its user: `is_owner_of` compares the owner id and no mask is consulted.
+  Verified in this session against the pinned release:
+  - Topic permission falls through to an owner grant with no mask:
+    [rgw_rest_pubsub.cc:210-212](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_pubsub.cc#L210-L212).
+  - Bucket metadata search configuration checks ownership and nothing else:
+    [rgw_op.cc:8852-8859](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L8852-L8859).
+  - `GetUsage` refuses only anonymous requests:
+    [rgw_op.cc:2734-2741](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L2734-L2741).
+- **Reach.** It needs a key, or a session token, of such a subuser of a
+  non-account user. Anonymous requests and other users are refused. Subusers
+  of users carrying the admin or system flag are a separate case.
+- **Upstream:** [tracker 63791](https://tracker.ceph.com/issues/63791) covers
+  the public part, bucket creation and listing. Its fix,
+  [ceph/ceph#55661](https://github.com/ceph/ceph/pull/55661), merged in April
+  2024 and was **reverted** by
+  [ceph/ceph#56838](https://github.com/ceph/ceph/pull/56838): the mask it
+  applied comes from `rgw::IAM::op_to_perm()`, which maps the S3 actions
+  only, so every action it does not map yields `RGW_PERM_INVALID` and was
+  refused to every user. Those requests had succeeded before only through the
+  uninitialized `user_acl` case that the change moved. [ceph/ceph#70372](https://github.com/ceph/ceph/pull/70372) applies the
+  mask for capped Keystone identities only.
+  [ceph/ceph#75532](https://github.com/ceph/ceph/pull/75532), opened 2026-12-18
+  against tracker 63791, is the fix for the rest: it maps the topic API and
+  bucket metadata search configuration to READ_ACP and WRITE_ACP, requires read
+  for GetUsage and write for bucket creation, and refuses AssumeRole through a
+  trust naming the user to a subuser below `full`.
+- **rgw-go impact.** rgw-go must decide whether to apply a subuser's mask
+  where ownership decides, which is what the proposed upstream fix does. Doing
+  so before upstream lands is a deliberate behaviour difference and gets a
+  `docs/differences.md` entry in the change that makes it; matching radosgw's
+  current behaviour instead carries the same escalation. **Not yet decided**,
+  and no rgw-go code implements either choice today.
