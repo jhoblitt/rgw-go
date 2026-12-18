@@ -38380,8 +38380,10 @@ Every new entry adds its row to this table, in document order.
   reproduced on v20.2.4 and on a build of `main`.
 - **Scope recorded here.** Only the surfaces that are **already public** are
   described below. The report names further affected operations that are not
-  public yet; an upstream public pull request is expected from 2026-12-18,
-  and this entry is completed then. rgw-go is a public repository, so writing
+  public yet. The upstream fix opened on 2026-12-18 and its own text is public;
+  this entry stays at the level of the public tracker and that pull request --
+  what the code checks and what was observed -- until the reports' public date,
+  2027-01-09, when it is completed. rgw-go is a public repository, so writing
   an unpublished escalation path into this file would publish it ahead of the
   fix, which no registry rule asks for.
 - **Mechanism.** A subuser's access level (`read`, `write`, `readwrite`,
@@ -38404,8 +38406,12 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#55661](https://github.com/ceph/ceph/pull/55661), merged in April
   2024 and was **reverted** because it refused the topic actions to every
   user. [ceph/ceph#70372](https://github.com/ceph/ceph/pull/70372) applies the
-  mask for capped Keystone identities only. The remaining pull request is not
-  open yet.
+  mask for capped Keystone identities only.
+  [ceph/ceph#75532](https://github.com/ceph/ceph/pull/75532), opened 2026-12-18
+  against tracker 63791, is the fix for the rest: it maps the topic API and
+  bucket metadata search configuration to READ_ACP and WRITE_ACP, requires read
+  for GetUsage and write for bucket creation, and refuses AssumeRole through a
+  trust naming the user to a subuser below `full`.
 - **rgw-go impact.** rgw-go must decide whether to apply a subuser's mask
   where ownership decides, which is what the proposed upstream fix does. Doing
   so before upstream lands is a deliberate behaviour difference and gets a
