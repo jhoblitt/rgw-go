@@ -61,11 +61,12 @@ before writing Go here.
   material change to either to the rgw-rs Claude session.
 - Design: docs/superpowers/specs/2026-09-25-rgw-go-design.md. Plans: docs/superpowers/plans/.
 - Progress is shown as a flood bar: `pitmaster status`, which renders the board beside it. The
-  owner asks for the bar by name, as "the task flood bar". pitmaster
-  (github.com/jhoblitt/pitmaster) reads every task definition from the phase 2 unit plans as
-  `origin/main` holds them, configured by `.pitmaster.yml`, and folds each task state from the
-  append-only event log on the `pitmaster-state` branch. Nothing is kept by hand: a state no
-  pitmaster event records is not a state, so record the work as it happens.
+  owner asks for the bar by name, as "the task flood bar". The board is pitmaster's
+  (github.com/jhoblitt/pitmaster): each task's title, unit tag, dependencies, criteria and state
+  live in its log on the `pitmaster-state` branch, and only the `pitmaster` command writes them.
+  The plans say how a task is done; editing one changes nothing on the board. A pull request
+  needs no task, and merging one finishes none. The tasks finished before the board began are
+  `done` and `!forced`: nobody accepted them against criteria.
 
 ## Working rules (end-of-phase-1 review, docs/porting-process.md)
 
