@@ -6,11 +6,6 @@
 # here: both gateways must fail those tests alike.
 # Format: one marker a line; "#" starts a comment.
 
-# phase 2: lifecycle
-lifecycle
-lifecycle_expiration
-lifecycle_transition
-
 # excluded: Cloud transition and restore
 cloud_transition
 cloud_restore
