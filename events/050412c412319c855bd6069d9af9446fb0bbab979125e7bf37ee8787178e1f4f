@@ -1,0 +1,1 @@
+{"v":2,"task":"S19","kind":"added","actor":"backfill","reason":"Restated from the phase 2 plans at cdff46be24441150ce1f692a5c5a1704c125cddf, when this board was started.","title":"a write's s3:PutObjectTagging check carries its tags whatever its query holds","tags":[{"key":"unit","value":"S"}],"dependencies":["WP-31"],"parent":"b2aad36741c683a29b08a25d5428ae2349a571de"}
