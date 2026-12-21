@@ -100,7 +100,7 @@ its checks against the source at a named tag.
 | [radosgw clamps a copy of rgw_override_bucket_index_max_shards that bucket creation never reads](#radosgw-clamps-a-copy-of-rgw_override_bucket_index_max_shards-that-bucket-creation-never-reads) | [#70980](https://tracker.ceph.com/issues/70980) | [ceph/ceph#72256](https://github.com/ceph/ceph/pull/72256) |  |
 | [radosgw wraps an rgw_cache_expiry_interval above 18446744073 seconds](#radosgw-wraps-an-rgw_cache_expiry_interval-above-18446744073-seconds) | [#81218](https://tracker.ceph.com/issues/81218) | [ceph/ceph#72255](https://github.com/ceph/ceph/pull/72255) | ✓ |
 | [radosgw spins or stops caching on a negative usage-log or quota interval](#radosgw-spins-or-stops-caching-on-a-negative-usage-log-or-quota-interval) | [#81226](https://tracker.ceph.com/issues/81226) | [ceph/ceph#72261](https://github.com/ceph/ceph/pull/72261) | ✓ |
-| [radosgw's ARN conditions compare each ARN component with the text after it](#radosgws-arn-conditions-compare-each-arn-component-with-the-text-after-it) | none | none | ✓ |
+| [radosgw's ARN conditions compare each ARN component with the text after it](#radosgws-arn-conditions-compare-each-arn-component-with-the-text-after-it) | [#84111](https://tracker.ceph.com/issues/84111) | [ceph/ceph#74912](https://github.com/ceph/ceph/pull/74912) | ✓ |
 | [radosgw takes any policy Action starting with a wildcard for every action](#radosgw-takes-any-policy-action-starting-with-a-wildcard-for-every-action) | [#81229](https://tracker.ceph.com/issues/81229) | [ceph/ceph#72262](https://github.com/ceph/ceph/pull/72262) | ✓ |
 | [radosgw reads a tagging body whose root is not Tagging as an empty tag set](#radosgw-reads-a-tagging-body-whose-root-is-not-tagging-as-an-empty-tag-set) | none | none | ✓ |
 | [compressor_zlib_winsize 8 writes zlib blocks radosgw cannot read back](#compressor_zlib_winsize-8-writes-zlib-blocks-radosgw-cannot-read-back) | none | none | ✓ |
@@ -325,7 +325,7 @@ its checks against the source at a named tag.
 | [radosgw's retried PutBucketVersioning skips its object-lock and MFA delete checks](#radosgws-retried-putbucketversioning-skips-its-object-lock-and-mfa-delete-checks) | [#83806](https://tracker.ceph.com/issues/83806) | [ceph/ceph#74613](https://github.com/ceph/ceph/pull/74613) | ✓ |
 | [radosgw's GetPublicAccessBlock document lacks the S3 namespace](#radosgws-getpublicaccessblock-document-lacks-the-s3-namespace) | pending | pending | ✓ |
 | [radosgw stores false for a public access block setting it cannot find](#radosgw-stores-false-for-a-public-access-block-setting-it-cannot-find) | pending | pending | ✓ |
-| [radosgw's XML parser expands the entities a request body declares](#radosgws-xml-parser-expands-the-entities-a-request-body-declares) | [#83770](https://tracker.ceph.com/issues/83770) | [ceph/ceph#74534](https://github.com/ceph/ceph/pull/74534) | ✓ |
+| [radosgw's XML parser expands the entities a request body declares](#radosgws-xml-parser-expands-the-entities-a-request-body-declares) | [#83770](https://tracker.ceph.com/issues/83770), [#84128](https://tracker.ceph.com/issues/84128) (the tree route) | [ceph/ceph#74534](https://github.com/ceph/ceph/pull/74534), [ceph/ceph#74924](https://github.com/ceph/ceph/pull/74924) (the tree route) | ✓ |
 | [radosgw's PutBucketEncryption stores any SSEAlgorithm, and a KMS key id with any algorithm](#radosgws-putbucketencryption-stores-any-ssealgorithm-and-a-kms-key-id-with-any-algorithm) | pending | pending | ✓ |
 | [radosgw's PutBucketEncryption stores a configuration without the elements it cannot find](#radosgws-putbucketencryption-stores-a-configuration-without-the-elements-it-cannot-find) | pending | [ceph/ceph#71247](https://github.com/ceph/ceph/pull/71247), [ceph/ceph#72634](https://github.com/ceph/ceph/pull/72634) |  |
 | [radosgw writes GetBucketEncryption's BucketKeyEnabled as True, which botocore reads as false](#radosgw-writes-getbucketencryptions-bucketkeyenabled-as-true-which-botocore-reads-as-false) | pending | pending | ✓ |
@@ -340,7 +340,7 @@ its checks against the source at a named tag.
 | [radosgw's CORS wildcard match allows origins and headers its pattern does not cover](#radosgws-cors-wildcard-match-allows-origins-and-headers-its-pattern-does-not-cover) | [#83769](https://tracker.ceph.com/issues/83769) | [ceph/ceph#74532](https://github.com/ceph/ceph/pull/74532) | ✓ |
 | [radosgw from Quincy on lacks CVE-2021-3524's fix for CORS expose headers](#radosgw-from-quincy-on-lacks-cve-2021-3524s-fix-for-cors-expose-headers) | [CVE-2021-3524](https://nvd.nist.gov/vuln/detail/CVE-2021-3524), [#83768](https://tracker.ceph.com/issues/83768) | [ceph/ceph#74530](https://github.com/ceph/ceph/pull/74530) |  |
 | [radosgw's IgnorePublicAcls and ACL is_public miss grants to the anonymous user](#radosgws-ignorepublicacls-and-acl-is_public-miss-grants-to-the-anonymous-user) | pending | pending | ✓ |
-| [radosgw lets an ACL grant change a bucket's public access block](#radosgw-lets-an-acl-grant-change-a-buckets-public-access-block) | pending | pending | ✓ |
+| [radosgw lets an ACL grant change a bucket's public access block](#radosgw-lets-an-acl-grant-change-a-buckets-public-access-block) | [#84124](https://tracker.ceph.com/issues/84124) | [ceph/ceph#74920](https://github.com/ceph/ceph/pull/74920) | ✓ |
 | [cls_rgw from v21.0.0 cannot find the list keys of versions that Squid and Tentacle wrote at epochs of 2^32 or more](#cls_rgw-from-v2100-cannot-find-the-list-keys-of-versions-that-squid-and-tentacle-wrote-at-epochs-of-232-or-more) | [#82574](https://tracker.ceph.com/issues/82574) | none | ✓ |
 | [radosgw's otp metadata put keeps a dropped device's id in the otp header](#radosgws-otp-metadata-put-keeps-a-dropped-devices-id-in-the-otp-header) | pending | pending | ✓ |
 | [radosgw's otp replay state stays in the zone that recorded it](#radosgws-otp-replay-state-stays-in-the-zone-that-recorded-it) | [#82571](https://tracker.ceph.com/issues/82571) | none | ✓ |
@@ -378,7 +378,7 @@ its checks against the source at a named tag.
 | [radosgw's lifecycle current expiration removes an object under object lock](#radosgws-lifecycle-current-expiration-removes-an-object-under-object-lock) | [#83807](https://tracker.ceph.com/issues/83807) | [ceph/ceph#74614](https://github.com/ceph/ceph/pull/74614) | ✓ |
 | [radosgw's lifecycle never selects an action due at the epoch](#radosgws-lifecycle-never-selects-an-action-due-at-the-epoch) | pending | pending | ✓ |
 | [radosgw's lifecycle size filter reads the wrong size](#radosgws-lifecycle-size-filter-reads-the-wrong-size) | pending | pending | ✓ |
-| [radosgw's lifecycle tag filter counts an object's repeated tag key toward the rule's other tags](#radosgws-lifecycle-tag-filter-counts-an-objects-repeated-tag-key-toward-the-rules-other-tags) | pending | pending | ✓ |
+| [radosgw's lifecycle tag filter counts an object's repeated tag key toward the rule's other tags](#radosgws-lifecycle-tag-filter-counts-an-objects-repeated-tag-key-toward-the-rules-other-tags) | [#58373](https://tracker.ceph.com/issues/58373), [#73329](https://tracker.ceph.com/issues/73329) (the root) | [ceph/ceph#74916](https://github.com/ceph/ceph/pull/74916) (the root) | ✓ |
 | [radosgw's lifecycle headers wrap a date past 24855 days or real_time](#radosgws-lifecycle-headers-wrap-a-date-past-24855-days-or-real_time) | pending | pending | ✓ |
 | [radosgw sends a lifecycle rule ID's CR and LF raw in x-amz-expiration and x-amz-abort-rule-id](#radosgw-sends-a-lifecycle-rule-ids-cr-and-lf-raw-in-x-amz-expiration-and-x-amz-abort-rule-id) | [#83782](https://tracker.ceph.com/issues/83782) | [ceph/ceph#74589](https://github.com/ceph/ceph/pull/74589) | ✓ |
 | [radosgw's lifecycle transitions share their class check across work-pool threads](#radosgws-lifecycle-transitions-share-their-class-check-across-work-pool-threads) | pending | pending | ✓ |
@@ -465,7 +465,7 @@ its checks against the source at a named tag.
 | [radosgw's lifecycle expiration guards its removal with the listed mtime's second alone](#radosgws-lifecycle-expiration-guards-its-removal-with-the-listed-mtimes-second-alone) | pending | pending | ✓ |
 | [radosgw's lifecycle pass acts on the bucket record it loaded at its start](#radosgws-lifecycle-pass-acts-on-the-bucket-record-it-loaded-at-its-start) | pending | pending | ✓ |
 | [radosgw's lifecycle aborts an expired multipart upload without its completion lock](#radosgws-lifecycle-aborts-an-expired-multipart-upload-without-its-completion-lock) | [#80895](https://tracker.ceph.com/issues/80895) | [ceph/ceph#72099](https://github.com/ceph/ceph/pull/72099) | ✓ |
-| [v21's ownership controls ops let an ACL grant change a bucket's object ownership](#v21s-ownership-controls-ops-let-an-acl-grant-change-a-buckets-object-ownership) | pending | pending | ✓ |
+| [v21's ownership controls ops let an ACL grant change a bucket's object ownership](#v21s-ownership-controls-ops-let-an-acl-grant-change-a-buckets-object-ownership) | [#84124](https://tracker.ceph.com/issues/84124) | [ceph/ceph#74920](https://github.com/ceph/ceph/pull/74920) | ✓ |
 | [v21's CreateBucket stores an ACL other than private on a bucket it makes BucketOwnerEnforced](#v21s-createbucket-stores-an-acl-other-than-private-on-a-bucket-it-makes-bucketownerenforced) | [#83767](https://tracker.ceph.com/issues/83767) | [ceph/ceph#74529](https://github.com/ceph/ceph/pull/74529) | ✓ |
 | [radosgw's null version removal takes the data of a null PutObject that links after it](#radosgws-null-version-removal-takes-the-data-of-a-null-putobject-that-links-after-it) | pending | pending | ✓ |
 | [cls_otp verifies any stored window, an OSD CPU cost per check](#cls_otp-verifies-any-stored-window-an-osd-cpu-cost-per-check) | pending | pending | ✓ |
@@ -478,7 +478,7 @@ its checks against the source at a named tag.
 | [radosgw's copy carries the source's pending OLH modifications to its destination](#radosgws-copy-carries-the-sources-pending-olh-modifications-to-its-destination) | pending | pending | ✓ |
 | [radosgw's copy of a null version leaves OLH attrs on the version it writes, and its delete keeps them](#radosgws-copy-of-a-null-version-leaves-olh-attrs-on-the-version-it-writes-and-its-delete-keeps-them) | pending | pending | ✓ |
 | [radosgw's PutObjectRetention reads no document for an admin its permission check refuses](#radosgws-putobjectretention-reads-no-document-for-an-admin-its-permission-check-refuses) | pending | pending | ✓ |
-| [radosgw lets an object ACL's WRITE grant set, shorten and bypass an object's retention and legal hold](#radosgw-lets-an-object-acls-write-grant-set-shorten-and-bypass-an-objects-retention-and-legal-hold) | [#82087](https://tracker.ceph.com/issues/82087) (the governance bypass) | [ceph/ceph#73078](https://github.com/ceph/ceph/pull/73078) (open, the governance bypass) | ✓ |
+| [radosgw lets an object ACL's WRITE grant set, shorten and bypass an object's retention and legal hold](#radosgw-lets-an-object-acls-write-grant-set-shorten-and-bypass-an-objects-retention-and-legal-hold) | [#82087](https://tracker.ceph.com/issues/82087) (the governance bypass), [#84124](https://tracker.ceph.com/issues/84124) (the retention and legal hold) | [ceph/ceph#73078](https://github.com/ceph/ceph/pull/73078) (open, the governance bypass), [ceph/ceph#74920](https://github.com/ceph/ceph/pull/74920) (open, the retention and legal hold) | ✓ |
 | [radosgw's null version removal loses its index completion to the OLH clear while the bucket reshards](#radosgws-null-version-removal-loses-its-index-completion-to-the-olh-clear-while-the-bucket-reshards) | pending | pending | ✓ |
 | [radosgw's bucket purge writes a delete marker in place of a versioned bucket's null version](#radosgws-bucket-purge-writes-a-delete-marker-in-place-of-a-versioned-buckets-null-version) | pending | pending | ✓ |
 | [radosgw's removal of an OLH head's pending attr moves the null version's mtime](#radosgws-removal-of-an-olh-heads-pending-attr-moves-the-null-versions-mtime) | [#81668](https://tracker.ceph.com/issues/81668) | [ceph/ceph#72605](https://github.com/ceph/ceph/pull/72605) | ✓ |
@@ -520,8 +520,8 @@ its checks against the source at a named tag.
 | [radosgw's DeleteObjects checks s3:BypassGovernanceRetention on the bucket's ARN, not each key's](#radosgws-deleteobjects-checks-s3bypassgovernanceretention-on-the-buckets-arn-not-each-keys) | [#83805](https://tracker.ceph.com/issues/83805) | [ceph/ceph#74612](https://github.com/ceph/ceph/pull/74612) | ✓ |
 | [radosgw's S3 deletes naming no version remove an object under object lock when the bucket's versioning is not enabled](#radosgws-s3-deletes-naming-no-version-remove-an-object-under-object-lock-when-the-buckets-versioning-is-not-enabled) | pending | pending | ✓ |
 | [radosgw's GetObjectAttributes needs s3:GetObject or s3:GetObjectAttributes, not both](#radosgws-getobjectattributes-needs-s3getobject-or-s3getobjectattributes-not-both) | [#72915](https://tracker.ceph.com/issues/72915) | [ceph/ceph#65441](https://github.com/ceph/ceph/pull/65441) |  |
-| [radosgw shows an encrypted upload's plaintext checksums to a requester without its key](#radosgw-shows-an-encrypted-uploads-plaintext-checksums-to-a-requester-without-its-key) | none | none | ✓ |
-| [A radosgw that predates the GCM crypt modes stores a GCM upload's parts in the clear and copies GCM ciphertext as data](#a-radosgw-that-predates-the-gcm-crypt-modes-stores-a-gcm-uploads-parts-in-the-clear-and-copies-gcm-ciphertext-as-data) | none | none | ✓ |
+| [radosgw shows an encrypted upload's plaintext checksums to a requester without its key](#radosgw-shows-an-encrypted-uploads-plaintext-checksums-to-a-requester-without-its-key) | [#84127](https://tracker.ceph.com/issues/84127) | [ceph/ceph#74923](https://github.com/ceph/ceph/pull/74923) | ✓ |
+| [A radosgw that predates the GCM crypt modes stores a GCM upload's parts in the clear and copies GCM ciphertext as data](#a-radosgw-that-predates-the-gcm-crypt-modes-stores-a-gcm-uploads-parts-in-the-clear-and-copies-gcm-ciphertext-as-data) | [#84125](https://tracker.ceph.com/issues/84125) | [ceph/ceph#74921](https://github.com/ceph/ceph/pull/74921) | ✓ |
 | [radosgw's writes set an object lock without s3:PutObjectRetention or s3:PutObjectLegalHold](#radosgws-writes-set-an-object-lock-without-s3putobjectretention-or-s3putobjectlegalhold) | [#82703](https://tracker.ceph.com/issues/82703) | [ceph/ceph#73508](https://github.com/ceph/ceph/pull/73508) (open) |  |
 | [radosgw sets none of the object-lock condition keys](#radosgw-sets-none-of-the-object-lock-condition-keys) | none | none | ✓ |
 | [radosgw's versioned write fails when another replay clears the key's OLH before its own replay writes the head](#radosgws-versioned-write-fails-when-another-replay-clears-the-keys-olh-before-its-own-replay-writes-the-head) | [#23579](https://tracker.ceph.com/issues/23579) | none |  |
@@ -545,21 +545,21 @@ its checks against the source at a named tag.
 | [radosgw's PutObject x-amz-expiration matches a tag rule against the bucket's tags](#radosgws-putobject-x-amz-expiration-matches-a-tag-rule-against-the-buckets-tags) | pending | pending | ✓ |
 | [radosgw's x-amz-expiration ignores a rule's object-size filter](#radosgws-x-amz-expiration-ignores-a-rules-object-size-filter) | pending | pending | ✓ |
 | [radosgw reads PutObjectRetention's document before it sends 100 Continue](#radosgw-reads-putobjectretentions-document-before-it-sends-100-continue) | pending | pending | ✓ |
-| [radosgw's negated condition operators are false on an absent key](#radosgws-negated-condition-operators-are-false-on-an-absent-key) | pending | pending | ✓ |
-| [radosgw matches condition key names case-sensitively](#radosgw-matches-condition-key-names-case-sensitively) | pending | pending | ✓ |
-| [radosgw evaluates a repeated x-amz-tagging key as one multivalued s3:RequestObjectTag condition key](#radosgw-evaluates-a-repeated-x-amz-tagging-key-as-one-multivalued-s3requestobjecttag-condition-key) | [#58373](https://tracker.ceph.com/issues/58373), [#73329](https://tracker.ceph.com/issues/73329) | pending | ✓ |
+| [radosgw's negated condition operators are false on an absent key](#radosgws-negated-condition-operators-are-false-on-an-absent-key) | [#84126](https://tracker.ceph.com/issues/84126) | [ceph/ceph#74922](https://github.com/ceph/ceph/pull/74922) | ✓ |
+| [radosgw matches condition key names case-sensitively](#radosgw-matches-condition-key-names-case-sensitively) | [#84126](https://tracker.ceph.com/issues/84126) | [ceph/ceph#74922](https://github.com/ceph/ceph/pull/74922) | ✓ |
+| [radosgw evaluates a repeated x-amz-tagging key as one multivalued s3:RequestObjectTag condition key](#radosgw-evaluates-a-repeated-x-amz-tagging-key-as-one-multivalued-s3requestobjecttag-condition-key) | [#58373](https://tracker.ceph.com/issues/58373), [#73329](https://tracker.ceph.com/issues/73329) | [ceph/ceph#74916](https://github.com/ceph/ceph/pull/74916) (the root) | ✓ |
 | [radosgw's policy patterns are fnmatch patterns](#radosgws-policy-patterns-are-fnmatch-patterns) | pending | pending | ✓ |
 | [radosgw's date conditions read no UTC offset](#radosgws-date-conditions-read-no-utc-offset) | pending | pending | ✓ |
 | [radosgw's base64 decoder takes the URL-safe alphabet and ignores what follows the padding](#radosgws-base64-decoder-takes-the-url-safe-alphabet-and-ignores-what-follows-the-padding) | none | none | ✓ |
 | [radosgw-admin mfa check names the serial number when --totp-pin is missing](#radosgw-admin-mfa-check-names-the-serial-number-when---totp-pin-is-missing) | pending | pending | ✓ |
 | [radosgw skips a bucket's default encryption for a write that sends an empty encryption header](#radosgw-skips-a-buckets-default-encryption-for-a-write-that-sends-an-empty-encryption-header) | [#79506](https://tracker.ceph.com/issues/79506), [#80258](https://tracker.ceph.com/issues/80258), [#80260](https://tracker.ceph.com/issues/80260) | [ceph/ceph#71073](https://github.com/ceph/ceph/pull/71073), [ceph/ceph#71534](https://github.com/ceph/ceph/pull/71534), [ceph/ceph#71535](https://github.com/ceph/ceph/pull/71535) | ✓ |
 | [radosgw's CopyObject ignores x-amz-tagging-directive](#radosgws-copyobject-ignores-x-amz-tagging-directive) | [#72646](https://tracker.ceph.com/issues/72646) | [ceph/ceph#70051](https://github.com/ceph/ceph/pull/70051), [ceph/ceph#70681](https://github.com/ceph/ceph/pull/70681) | ✓ |
-| [radosgw's CopyObject and CreateMultipartUpload evaluate s3:PutObject without the request's ACL and tag condition keys](#radosgws-copyobject-and-createmultipartupload-evaluate-s3putobject-without-the-requests-acl-and-tag-condition-keys) | [#72646](https://tracker.ceph.com/issues/72646) | [ceph/ceph#70051](https://github.com/ceph/ceph/pull/70051), [ceph/ceph#70681](https://github.com/ceph/ceph/pull/70681) | ✓ |
+| [radosgw's CopyObject and CreateMultipartUpload evaluate s3:PutObject without the request's ACL and tag condition keys](#radosgws-copyobject-and-createmultipartupload-evaluate-s3putobject-without-the-requests-acl-and-tag-condition-keys) | [#72646](https://tracker.ceph.com/issues/72646), [#82944](https://tracker.ceph.com/issues/82944) (the multipart tag keys), [#84123](https://tracker.ceph.com/issues/84123) (the ACL keys) | [ceph/ceph#70051](https://github.com/ceph/ceph/pull/70051), [ceph/ceph#70681](https://github.com/ceph/ceph/pull/70681), [ceph/ceph#73678](https://github.com/ceph/ceph/pull/73678) (the multipart tag keys), [ceph/ceph#74915](https://github.com/ceph/ceph/pull/74915) (the ACL keys) | ✓ |
 | [radosgw adds an empty s3:x-amz-acl key to a PutObject that sends no x-amz-acl](#radosgw-adds-an-empty-s3x-amz-acl-key-to-a-putobject-that-sends-no-x-amz-acl) | pending | pending | ✓ |
 | [radosgw's CopyObject stores an x-amz-tagging header it does not validate](#radosgws-copyobject-stores-an-x-amz-tagging-header-it-does-not-validate) | [#72646](https://tracker.ceph.com/issues/72646) | [ceph/ceph#70051](https://github.com/ceph/ceph/pull/70051), [ceph/ceph#70681](https://github.com/ceph/ceph/pull/70681) | ✓ |
-| [radosgw's typed condition operators read one value of a repeated tag key](#radosgws-typed-condition-operators-read-one-value-of-a-repeated-tag-key) | [#58373](https://tracker.ceph.com/issues/58373), [#73329](https://tracker.ceph.com/issues/73329) | pending | ✓ |
+| [radosgw's typed condition operators read one value of a repeated tag key](#radosgws-typed-condition-operators-read-one-value-of-a-repeated-tag-key) | [#58373](https://tracker.ceph.com/issues/58373), [#73329](https://tracker.ceph.com/issues/73329) | [ceph/ceph#74916](https://github.com/ceph/ceph/pull/74916) (the root) | ✓ |
 | [radosgw's replay of an OLH log removes a version that a later entry of the same log links](#radosgws-replay-of-an-olh-log-removes-a-version-that-a-later-entry-of-the-same-log-links) | pending | [ceph/ceph#67661](https://github.com/ceph/ceph/pull/67661) (partial) |  |
-| [radosgw never sets aws:SecureTransport to false](#radosgw-never-sets-awssecuretransport-to-false) | none; [#42521](https://tracker.ceph.com/issues/42521) is related | none |  |
+| [radosgw never sets aws:SecureTransport to false](#radosgw-never-sets-awssecuretransport-to-false) | [#84126](https://tracker.ceph.com/issues/84126); [#42521](https://tracker.ceph.com/issues/42521) is related | [ceph/ceph#74922](https://github.com/ceph/ceph/pull/74922) |  |
 | [radosgw sets few of the condition keys Amazon S3 sets on S3 requests](#radosgw-sets-few-of-the-condition-keys-amazon-s3-sets-on-s3-requests) | pending | pending | ✓ |
 | [radosgw refuses a condition value that starts with a policy variable and goes on after it](#radosgw-refuses-a-condition-value-that-starts-with-a-policy-variable-and-goes-on-after-it) | none | none | ✓ |
 | [radosgw-admin olh get decodes olh.ver on Squid](#radosgw-admin-olh-get-decodes-olhver-on-squid) | [#69536](https://tracker.ceph.com/issues/69536), [#69578](https://tracker.ceph.com/issues/69578) | [ceph/ceph#61370](https://github.com/ceph/ceph/pull/61370) |  |
@@ -4593,8 +4593,13 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** does not reproduce it. Its ARN conditions match each
   component on its own with `MatchWildcards` (`policy.MatchPolicy`), and
   `docs/differences.md` records the difference.
-- **Upstream:** reported to the Ceph security team (security@ceph.io) on
-  2026-10-05; awaiting response. No report or fix is known. Searched
+- **Upstream:** we filed [#84111](https://tracker.ceph.com/issues/84111), whose
+  fix, [ceph/ceph#74912](https://github.com/ceph/ceph/pull/74912), is open
+  ("rgw/iam: match_policy() compares one segment at a time"): it passes each
+  segment's own length to `substr()` in place of the next colon's position.
+  Action matching is unchanged, as every action name holds one colon.
+  Reported to the Ceph security team (security@ceph.io) on 2026-10-05,
+  before that. No earlier report was found. Searched
   2026-09-30; each search was first run on a known match:
   - tracker.ceph.com: every project's issues of every status through the
     issue filter "any searchable field contains", which finds the QA runs
@@ -18239,7 +18244,14 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** we filed [#83770](https://tracker.ceph.com/issues/83770), whose fix,
   [ceph/ceph#74534](https://github.com/ceph/ceph/pull/74534), is open: the parser
   installs doctype and entity-declaration handlers, so a body carrying a DTD
-  fails to parse. Sent for reproduction and disclosure.
+  fails to parse. The tree route, the third Evidence bullet, is
+  [#84128](https://tracker.ceph.com/issues/84128), whose fix,
+  [ceph/ceph#74924](https://github.com/ceph/ceph/pull/74924), is open ("rgw:
+  bound the elements, attributes and depth of an XML parse"): it stops the
+  parse at 65536 elements, 4096 attributes or 32 levels and answers as for
+  malformed XML, the bounds of CompleteMultipartUpload, DeleteObjects and
+  ACL bodies following their own configured limits. Sent for reproduction
+  and disclosure.
 - **Found:** phase 2 task BC-17, 2026-10-15, recording what radosgw does
   with a DTD in a PutPublicAccessBlock body; its bound and its
   pre-authorization reach corrected by the task's review the same day. The
@@ -19657,7 +19669,13 @@ Every new entry adds its row to this table, in document order.
   `internal/op/publicaccess.go`; `docs/differences.md`, "No ACL grant
   authorizes the public access block's ops"). The S3 routes add no check
   of their own (`internal/s3/publicaccess.go`).
-- **Upstream:** pending: sent for reproduction and disclosure.
+- **Upstream:** we filed [#84124](https://tracker.ceph.com/issues/84124), whose
+  fix, [ceph/ceph#74920](https://github.com/ceph/ceph/pull/74920), is open ("rgw:
+  ACL grants don't authorize bucket config, retention or legal hold"):
+  where no policy decides, it leaves a bucket's configuration actions, the
+  public access block's get and put among them (`op_is_owner_reserved`), to
+  the bucket owner instead of falling back through `op_to_perm` to the
+  bucket's ACL. Sent for reproduction and disclosure.
 - **Found:** phase 2 task S5's review, 2026-10-15, tracing what the Swift
   write list's WRITE_ACP reaches; the other account's root by BC-18's
   review, 2026-10-19. Derived from the source, not reproduced.
@@ -22806,7 +22824,14 @@ Every new entry adds its row to this table, in document order.
   first-value read refuses" (`internal/lifecycle/decide_test.go`,
   `internal/lifecycle/headers_test.go`) pin it (`docs/differences.md`, "The
   lifecycle tag filter needs each of a rule's tags among the object's").
-- **Upstream:** pending; prior art not searched.
+- **Upstream:** pending for the count itself, whose prior art was not
+  searched. The root its first Evidence bullet names, a tag set that keeps a
+  repeated key, is reported as [#58373](https://tracker.ceph.com/issues/58373)
+  and [#73329](https://tracker.ceph.com/issues/73329). Its fix, [ceph/ceph#74916](https://github.com/ceph/ceph/pull/74916),
+  is open ("rgw: refuse a tag set that repeats a key"): `check_and_add_tag`
+  refuses a key the set already holds, so no request stores one. Tag sets
+  already stored still decode and are returned,
+  and `has_all_tags` keeps its count.
 - **Found:** task C2, 2026-10-20, reading both tags. Not reproduced on a
   running radosgw.
 
@@ -28906,7 +28931,13 @@ Every new entry adds its row to this table, in document order.
   `authz.Evaluator.VerifyBucketOwnerOrPolicy`, `internal/authz/evaluator.go`;
   `docs/differences.md`, "rgw-go stores and enforces ownership controls a
   floor radosgw ignores"). The S3 handler does not route the ops yet.
-- **Upstream:** pending: sent for reproduction and disclosure.
+- **Upstream:** we filed [#84124](https://tracker.ceph.com/issues/84124), whose
+  fix, [ceph/ceph#74920](https://github.com/ceph/ceph/pull/74920), is open ("rgw:
+  ACL grants don't authorize bucket config, retention or legal hold"):
+  it is the one fix the Shared sink above calls for. Where no policy decides,
+  it leaves a bucket's configuration actions, the ownership controls' get and
+  put among them (`op_is_owner_reserved`), to the bucket owner instead of
+  falling back to its ACL. Sent for reproduction and disclosure.
 - **Found:** phase 2 task BC-28c, 2026-10-23, reading v21.1.2's ops beside
   the public access block's entry. Derived from the source, not reproduced.
 
@@ -29975,9 +30006,15 @@ Every new entry adds its row to this table, in document order.
   don't let ACL grants bypass governance retention"), which, where no policy
   decides s3:BypassGovernanceRetention, passes the bucket's owner alone and
   refuses an account's identity, in `verify_bucket_permission` and
-  `verify_object_permission` both. The retention, the legal hold and the
-  tags keep their ACL fallback there; that half is pending, sent for
-  reproduction and disclosure.
+  `verify_object_permission` both. The retention and the legal hold are
+  [#84124](https://tracker.ceph.com/issues/84124), whose fix,
+  [ceph/ceph#74920](https://github.com/ceph/ceph/pull/74920), is open ("rgw: ACL
+  grants don't authorize bucket config, retention or legal hold"): its
+  `op_is_owner_reserved` names s3:PutObjectRetention and
+  s3:PutObjectLegalHold, so where no policy decides one of them only the
+  bucket owner may perform it. The object tagging actions keep their ACL
+  fallback in both; that half is pending, sent for reproduction and
+  disclosure.
 - **Found:** phase 2 task L3's review, 2026-10-23, at the object-lock ops'
   authorization boundary; derived from the source, not reproduced.
 
@@ -33707,7 +33744,13 @@ Every new entry adds its row to this table, in document order.
   v20.2.5 do, and completes a key-server upload where Amazon S3 needs no
   key"). It answers an SSE-S3 object's to any requester allowed to complete
   it, as Amazon S3 does.
-- **Upstream:** none known for the disclosure; related:
+- **Upstream:** we filed [#84127](https://tracker.ceph.com/issues/84127), whose
+  fix, [ceph/ceph#74923](https://github.com/ceph/ceph/pull/74923), is open ("rgw:
+  check the SSE-C key before returning multipart upload checksums"): ListParts
+  requires the key where the upload was created with a checksum algorithm, as
+  the completion does, and omits the part checksums of any other SSE-C upload
+  from an answer to a request without it; a completion repeated after the
+  upload finished runs `verify_encryption` first. Related:
   [ceph/ceph#71241](https://github.com/ceph/ceph/pull/71241),
   [ceph/ceph#71842](https://github.com/ceph/ceph/pull/71842) and
   [ceph/ceph#71841](https://github.com/ceph/ceph/pull/71841), whose
@@ -33826,7 +33869,12 @@ Every new entry adds its row to this table, in document order.
   (`docs/differences.md`, "A completion of an upload of a crypt mode
   rgw-go does not know answers 501"). Data an older radosgw already copied
   as plaintext it cannot tell from any other.
-- **Upstream:** none known. A full-text search of tracker.ceph.com on
+- **Upstream:** we filed [#84125](https://tracker.ceph.com/issues/84125), whose
+  fix, [ceph/ceph#74921](https://github.com/ceph/ceph/pull/74921), is open ("rgw:
+  refuse an object whose stored encryption mode is unknown"): a stored crypt
+  mode the gateway does not know answers 501 NotImplemented instead of
+  success with no cipher. No earlier report is known. A
+  full-text search of tracker.ceph.com on
   2026-11-11 for GCM (18 issues, none on mixed releases), SSE-KMS-GCM,
   AES256-GCM, rgw_crypt_sse_algorithm, "GCM multipart", "GCM mixed",
   "GCM upgrade", "encryption mixed version", get_encrypt_filter and
@@ -35554,7 +35602,12 @@ Every new entry adds its row to this table, in document order.
   canned ACL its upload was begun with, where radosgw completes it
   (`docs/differences.md`, "CopyObject and CreateMultipartUpload evaluate
   s3:PutObject with the keys of the ACL and the tags they set").
-- **Upstream:** pending: sent for reproduction and disclosure.
+- **Upstream:** we filed [#84126](https://tracker.ceph.com/issues/84126), whose
+  fix, [ceph/ceph#74922](https://github.com/ceph/ceph/pull/74922), is open ("rgw: fix
+  aws:SecureTransport, negated conditions and condition key case"):
+  a negated operator holds on an absent key, as in AWS, so a negated
+  condition on a key radosgw never sets is then always true. Sent for
+  reproduction and disclosure.
 - **Found:** phase 2 task L7's adversarial review, 2026-11-14, judging
   the object-lock condition keys a request can leave out; derived from the
   source. Reproduced by phase 2 task S9's s3-test
@@ -35601,7 +35654,12 @@ Every new entry adds its row to this table, in document order.
   those keys (`policy.Condition.EvalFor`, `internal/policy/condition.go`;
   `docs/differences.md`, "A Deny's condition key names match whatever their
   case").
-- **Upstream:** pending: sent for reproduction and disclosure.
+- **Upstream:** we filed [#84126](https://tracker.ceph.com/issues/84126), whose
+  fix, [ceph/ceph#74922](https://github.com/ceph/ceph/pull/74922), is open ("rgw: fix
+  aws:SecureTransport, negated conditions and condition key case"):
+  a condition key's name matches without regard to case, as in AWS, and the
+  tag key after its `/` still matches exactly. Sent for reproduction and
+  disclosure.
 - **Found:** phase 2 task L7's adversarial review, 2026-11-14, judging
   how a policy can name an object-lock condition key; derived from the
   source, not reproduced.
@@ -35679,6 +35737,11 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** pending: sent for reproduction and disclosure. The root, a
   tag set
   that keeps a repeated key, is reported as [#58373](https://tracker.ceph.com/issues/58373) and [#73329](https://tracker.ceph.com/issues/73329).
+  Its fix, [ceph/ceph#74916](https://github.com/ceph/ceph/pull/74916),
+  is open ("rgw: refuse a tag set that repeats a key"): `check_and_add_tag`
+  refuses a key the set already holds, so no request stores one. Tag sets
+  already stored still decode and are returned, so
+  what this entry reads of them stands.
 - **Found:** phase 2 task S10's adversarial review, 2026-11-19, probing a
   request tag key repeated in another case; derived from the source, not
   reproduced on a cluster.
@@ -36171,7 +36234,16 @@ Every new entry adds its row to this table, in document order.
   tag a copy stores, its header's or its source's, and requires
   s3:PutObjectTagging when it stores any. It adds no ACL or grant key to
   a copy, and changes nothing for CreateMultipartUpload. Neither v19.2.7
-  nor v20.2.4 has it. Sent for reproduction and disclosure.
+  nor v20.2.4 has it. The ACL keys are [#84123](https://tracker.ceph.com/issues/84123),
+  whose fix, [ceph/ceph#74915](https://github.com/ceph/ceph/pull/74915), is open
+  ("rgw: add ACL condition keys to multipart, copy and POST"): it adds
+  `s3:x-amz-acl` and the `s3:x-amz-grant-*` keys to CreateMultipartUpload and
+  CopyObject, and `s3:x-amz-acl`, from the form's `acl` field, to POST object.
+  CreateMultipartUpload's request-tag keys are
+  [#82944](https://tracker.ceph.com/issues/82944), whose fix,
+  [ceph/ceph#73678](https://github.com/ceph/ceph/pull/73678), is open ("rgw:
+  evaluate request tags for multipart initiation and POST uploads"). Sent for
+  reproduction and disclosure.
 - **Found:** phase 2 task S12's adversarial review, 2026-11-15, probing which
   condition keys the s3:PutObject check of each write carries; derived from
   the source and seen in rgw-go, not reproduced on a cluster.
@@ -36366,6 +36438,11 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** pending: sent for reproduction and disclosure. The root, a
   tag set
   that keeps a repeated key, is reported as [#58373](https://tracker.ceph.com/issues/58373) and [#73329](https://tracker.ceph.com/issues/73329).
+  Its fix, [ceph/ceph#74916](https://github.com/ceph/ceph/pull/74916),
+  is open ("rgw: refuse a tag set that repeats a key"): `check_and_add_tag`
+  refuses a key the set already holds, so no request stores one. Tag sets
+  already stored still decode and are returned, so
+  what this entry reads of them stands.
 - **Found:** phase 2 task S13's adversarial review, 2026-11-20, probing a
   numeric Deny on a request tag; seen in rgw-go, which mirrors the source,
   not reproduced on a cluster.
@@ -36617,8 +36694,12 @@ Every new entry adds its row to this table, in document order.
   request context beside it, where the key is `false` for a request that is
   not secure (`amazonKeys`, `internal/authz/env.go`; `docs/differences.md`,
   "A Deny reads the condition keys Amazon S3 sets").
-- **Upstream:** none. A prior-art search on 2026-11-15 found no open report
-  or pull request. [tracker #42521](https://tracker.ceph.com/issues/42521) is
+- **Upstream:** we filed [#84126](https://tracker.ceph.com/issues/84126), whose
+  fix, [ceph/ceph#74922](https://github.com/ceph/ceph/pull/74922), is open ("rgw: fix
+  aws:SecureTransport, negated conditions and condition key case"):
+  the key is `false` on a request that did not arrive over TLS. A prior-art
+  search on 2026-11-15 found no earlier open report or pull
+  request. [tracker #42521](https://tracker.ceph.com/issues/42521) is
   related, not a fix: it was closed in 2021 with "I believe this is fixed in
   current Ceph" and no fix linked.
 - **Found:** phase 2 task S9's implementation, 2026-11-15, listing the keys a
