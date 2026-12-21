@@ -1,0 +1,1 @@
+{"v":2,"task":"V22","kind":"added","actor":"backfill","reason":"Restated from the phase 2 plans at cdff46be24441150ce1f692a5c5a1704c125cddf, when this board was started.","title":"a replay's removal keeps a version a link lands on after the replay read the log","tags":[{"key":"unit","value":"V"}],"dependencies":["V21"],"parent":"cdcfad45bb759537b63c2eae6e778968c2149c39"}
