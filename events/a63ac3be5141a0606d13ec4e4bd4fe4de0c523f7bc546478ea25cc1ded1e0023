@@ -1,0 +1,1 @@
+{"v":2,"task":"WP-32","kind":"forced","actor":"backfill","reason":"Finished before this board existed: merged in jhoblitt/rgw-go#663 (0c20952cc92f892dd8bcf6e983594d5fef4a073f); the hand-kept state list marked it done.","overrides":"incomplete","parent":"d1faefc359f5dc1a9b2ba2511ebb2a7842caeec1"}
