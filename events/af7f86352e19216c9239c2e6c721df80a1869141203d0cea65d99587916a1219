@@ -1,0 +1,1 @@
+{"v":2,"task":"V26","kind":"added","actor":"backfill","reason":"Restated from the phase 2 plans at cdff46be24441150ce1f692a5c5a1704c125cddf, when this board was started.","title":"a cancel never lowers an index entry below a landed write","tags":[{"key":"unit","value":"V"}],"dependencies":["V22","V25"],"parent":"7c73e3f64bfdd29a747df1c5866a980b292d78b7"}
