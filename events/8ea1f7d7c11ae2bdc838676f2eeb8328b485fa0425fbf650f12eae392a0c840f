@@ -1,0 +1,1 @@
+{"v":2,"task":"L3","kind":"forced","actor":"backfill","reason":"Finished before this board existed: merged in jhoblitt/rgw-go#491 (b0a77b5c3cbb259d872ada4214875f8f2843b937); the hand-kept state list marked it done.","overrides":"incomplete","parent":"6ef13ffc7b29a629c69de75ab571b222b1b159a4"}
