@@ -322,6 +322,120 @@ func (s *Store) recordedCompleted(ctx context.Context, up *op.Upload, ref mpRef,
 	return false, nil
 }
 
+// recordedCompletionHeld reports whether a completion of an upload of key
+// recorded st, key's head as its caller read it, the OLH head for the null
+// version. It answers for the null version alone, and false for a named one,
+// whose head no later write of the key replaces and whose abort reclaims it by
+// the version's index entries after a fence (recordedCompleted, fenceHead).
+// The answer is st's alone: a completion may land its head while the uploads
+// are walked, so the caller fences under st's tag (clearStaleRemovals).
+//
+// A reader of a record must not fence such a head (clearStaleRemovals): the
+// write tag a completion froze on its meta object is the only thing that says
+// the completion took effect for the null version, whose head is the key's
+// own, so a fresh write tag there leaves the upload with no retry, which
+// answers NoSuchUpload, and no abort, which refuses while a version of the
+// key names its parts (replayRecorded, uploadVersion). The fence is deferred
+// instead, until the upload's abort has removed the meta object or another
+// write of the null version has replaced the head's tag; a head another
+// completion wrote is judged by that completion's own record.
+//
+// It asks the head's own question rather than inferring which upload wrote it:
+// the key's uploads are listed and each meta object read, and a completion
+// record carrying st's write tag holds the fence. The head's manifest cannot
+// be inverted to the upload: a part sent again is written under
+// MultipartPrefix(key, a fresh 32-character random) rather than the
+// upload's id (streamPart), and for a one-part upload that prefix becomes the
+// completed head's whole prefix (meta.Manifest.Append), so an inversion reads
+// no meta object and the reader fences a head the abort will not reclaim. A
+// head that is gone, holds no data or carries no write tag, and an upload
+// with no completion record or one of another tag, hold nothing.
+//
+// The prefix a listing of the key's uploads needs, "<key>.", is the one the
+// multipart namespace gives them, "<key>.<id>.meta", and it over-matches:
+// every upload of a key named "<key>.<rest>" is listed under it too, and this
+// key's own rows may sort anywhere among them, as do its part heads. So the
+// listing carries a name filter of this key's own upload meta names, the
+// ".meta" suffix included, since ParseMultipartMeta parses a part head's name
+// as readily (MultipartPartName); the listing applies it before it counts a
+// row against the page and then reads ahead for another, as
+// access_list_filter does upstream
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L2297-L2303 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3023-L3029 at v20.2.4):
+// another key's uploads spend none of this key's page, however many of them
+// there are. Without that, a page filled with such rows and answered as a
+// page that does not end would hold the fence for as long as they were there
+// — repair starvation, which ordinary write permission could set up with a
+// thousand uploads of a sibling key, and which on a bucket with no lifecycle
+// configuration refuses every null write of the key (docs/differences.md, "A
+// versioned write whose version a delete removes before its link succeeds").
+// The pages this key's own uploads fill are then read to the end, so that a
+// head with no match among them answers false only once there are no more. There is no cap on that walk on purpose:
+// a cap would let whoever filled the pages choose when the fence went ahead,
+// and so land it on a recorded completion's head on demand, which is the
+// state this predicate exists to prevent. A listing that reports another page
+// without advancing its marker is a defect rather than an attack, and answers
+// UnknownError, which keeps the record for the next pass and says so in the
+// log.
+func (s *Store) recordedCompletionHeld(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, st *op.ObjectState) (bool, error) {
+	if key.Instance != "" {
+		return false, nil
+	}
+	tag := st.Attrs[meta.AttrIDTag]
+	if !holdsNullData(st) || len(tag) == 0 {
+		return false, nil
+	}
+	p := op.ListObjectsParams{
+		Prefix: key.Name + ".", NS: meta.NSMultipart, MaxKeys: recordedUploadsPage,
+		NameFilter: func(name string) bool {
+			k, _, ok := meta.ParseMultipartMeta(name)
+			return ok && k == key.Name && meta.IsMultipartMeta(name)
+		},
+	}
+	for {
+		res, lerr := s.ListObjects(ctx, rec, p)
+		if lerr != nil {
+			return false, fmt.Errorf("listing the uploads of %s to judge a completion's record of its head: %w", key.Name, lerr)
+		}
+		for i := range res.Entries {
+			_, id, ok := meta.ParseMultipartMeta(res.Entries[i].Key.Name)
+			if !ok || id == "" {
+				continue
+			}
+			ref, rerr := s.metaRef(ctx, rec, meta.ObjKey{Name: key.Name}, id)
+			if rerr != nil {
+				if errors.Is(rerr, op.ErrNoSuchUpload) || errors.Is(rerr, radosclient.ErrNotFound) {
+					continue
+				}
+				return false, rerr
+			}
+			ms, merr := s.readMeta(ctx, ref)
+			switch {
+			case errors.Is(merr, radosclient.ErrNotFound), errors.Is(merr, op.ErrNoSuchUpload):
+				continue
+			case merr != nil:
+				return false, fmt.Errorf("reading the meta object of upload %s of %s: %w", id, key.Name, merr)
+			case bytes.Equal(ms.attrs[attrMPCompletionTag], tag):
+				return true, nil
+			}
+		}
+		if !res.Truncated {
+			return false, nil
+		}
+		if res.NextMarker == p.Marker {
+			return false, fmt.Errorf("%w: the uploads of %s report another page at the marker %q they already gave",
+				op.ErrUnknown, key.Name, p.Marker)
+		}
+		p.Marker, p.MarkerInstance = res.NextMarker, res.NextMarkerInstance
+	}
+}
+
+// recordedUploadsPage is the page recordedCompletionHeld's listing of one
+// key's own uploads takes, the most a ListMultipartUploads request takes,
+// which it reads to the listing's end. A spec lowers it to walk more than one
+// page.
+var recordedUploadsPage = 1000
+
 // errNotRemovable marks an abort's refusal to remove a recorded version it
 // found unlinked, which a link of it or another op on it, landed since, makes
 // unsafe.
@@ -465,7 +579,7 @@ type staleCancel struct {
 	anyAge bool
 	// before runs once, before the first cancel and only when there is one to
 	// make, and stops the cancels, with nothing canceled, when it reports
-	// true. The reader fences the ops' senders there (fenceHead).
+	// true. The reader fences the ops' senders there (clearStaleRemovals).
 	before func(context.Context) (bool, error)
 	// logging logs the op about to be canceled, in place of the abort's own
 	// line, so that each caller's log says which rule canceled it.

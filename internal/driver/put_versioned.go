@@ -336,6 +336,11 @@ func (s *Store) linkCond(hw *headWrite) olhCondition {
 // whatever is answered. A link the class refuses because a delete took the
 // version after its head write succeeds, the delete owning the tails, as
 // setOLH says for a link with olhLink.WriteTag.
+//
+// The first link of the null version waits for a removal of the null data and
+// gives way to it (linkNull). A named version's first link needs no wait: its
+// instance oid is unique and no client knows its id before the link, so no
+// delete can name it.
 func (s *Store) linkVersion(ctx context.Context, hw *headWrite, x *indexOp, ver rgw.EntryVer, m rgw.DirEntryMeta, in *nullInit) error {
 	rewrite := hw.expect != nil
 	if err := x.completeSync(ctx, ver, m); err != nil {
@@ -360,7 +365,126 @@ func (s *Store) linkVersion(ctx context.Context, hw *headWrite, x *indexOp, ver 
 		return op.FromRADOS(s.linkTransition(ctx, x.rec, hw.key, hw.tag, hw.olhTag, l), op.ScopeObject)
 	}
 	l.WriteTag = []byte(hw.tag + "\x00")
+	if hw.key.Instance == "" {
+		return op.FromRADOS(s.linkNull(ctx, hw, l), op.ScopeObject)
+	}
 	return op.FromRADOS(s.setOLH(ctx, x.rec, hw.key, l), op.ScopeObject)
+}
+
+// errNullLinkGaveWay ends the first link of a write of the null version that
+// gave way to a removal of the null data: SlowDown, 503, as a delete whose
+// removal was deferred past its bound answers (removeKept), and the client
+// may send the write again. The write is not answered success: the version is
+// not gone yet, and a remover that stopped would leave an acknowledged write
+// stored and unlisted.
+var errNullLinkGaveWay = fmt.Errorf("%w: a removal of the null version's data is underway", op.ErrSlowDown)
+
+// linkNull is the first link of hw's write of the null version, whose data a
+// delete can name before that link: its head write lands on the key's OLH
+// head, over the null data a delete of the null version reads, so a delete
+// that read it can send its removal's prepare before the link. The class's
+// link refuses only a missing data entry, and a link landing between a
+// removal's prepare and its index completion lists a version the completion
+// then takes from under its list entry (link_removal.go).
+//
+// Each round reads the null data's entry, never the null delete marker's,
+// after the write's own index completion (linkEntry), and the link compares
+// it as read (olhLink.Entry), so a prepare landing after the read refuses the
+// link with nothing linked and the next round reads its DEL. A DEL pending on
+// the entry is waited out within V25's bound, 318-635 ms across the rounds;
+// a pending op of any other kind is no reason to wait. The wait ends in one
+// of three ways:
+//   - the DEL is gone and the entry and the head still hold the write: the
+//     removal was canceled, and the write links;
+//   - the version is gone, versionTaken's test: the write answers success
+//     with nothing linked and nothing removed. The OLH names what the delete
+//     made current, and the write's tails are the delete's (setOLH,
+//     docs/differences.md, "A versioned write whose version a delete removes
+//     before its link succeeds");
+//   - a DEL is still pending: the write links nothing, records the version as
+//     a stalled removal under the DEL's prepare tag (recordGaveWay) and
+//     answers errNullLinkGaveWay. Its data stays as the removal leaves it,
+//     and the record's consumer, which fences the DEL's remover before it
+//     cancels, lists it again once that DEL is stale (clearStaleRemovals,
+//     settleUnlisted).
+//
+// It cancels no DEL itself, whatever the DEL's age. A write cannot tell a
+// removal that its own head write has already refused from one that read the
+// head that write left, since the DEL's stamp is the OSD's clock and the
+// write's mtime the gateway's: under clock skew a live removal's DEL, whose
+// remover the head write does not refuse, falls before that mtime, and a
+// cancel would then let that remover take the data from under the version
+// this link went on to list. V25's consumer runs on an unlisted version with
+// no racing writer and still fences the remover before it cancels; this link
+// runs beside a live write and cannot fence, since a fresh write tag on the
+// head is what leaves a recorded completion of the key with no retry and no
+// abort (recordedCompletionHeld). So the give-way stands and the record's
+// consumer does the repair.
+//
+// Two other answers stand: an entry gone, at the first read or after the
+// wait, is given to setOLH with no compare, and the class's ENOENT then
+// answers success once versionTaken finds the version gone and NoSuchKey
+// while the head still holds the write; and an entry that does not exist
+// with no DEL pending on it, the placeholder a completed DEL leaves while
+// another writer's op is pending, answers errNullLinkGaveWay with nothing
+// recorded, there being no removal to name, and is cleared by a later write
+// or delete of the key. A conditional write of the null version follows the
+// same rule, its condition checked at its head write and its link carrying
+// none (linkCond). Rounds that keep losing their compare to other writers
+// end at olhAttempts with UnknownError, as a relink's rounds do.
+func (s *Store) linkNull(ctx context.Context, hw *headWrite, l olhLink) error {
+	rec, key := hw.rec, hw.key
+	what := versionName(rec, key)
+	idx := s.newOLHIndex(rec, key)
+	cancelInited := func() {
+		if l.Inited != nil {
+			s.olhCancelModification(context.WithoutCancel(ctx), l.Inited.head, l.Inited.opTag)
+		}
+	}
+	var w removalWait
+	for range olhAttempts {
+		entry, err := s.linkEntry(ctx, idx, key, &w)
+		var ru *removalUnderway
+		switch {
+		case errors.As(err, &ru):
+			if s.versionTaken(ctx, rec, key, l.WriteTag) {
+				slog.DebugContext(ctx, "a delete took the null version before its link; the write stands",
+					slog.String("bucket", rec.Info.Bucket.Name), slog.String("key", key.Name))
+				cancelInited()
+				return nil
+			}
+			if len(ru.dels) == 0 {
+				// The entry went while the wait ran, or it is a placeholder a
+				// prepare wrote while another removal held the entry. An entry
+				// gone while the head still holds the write is no removal of
+				// the write's own data, and keeps the answer the write has
+				// today: the link meets the class's ENOENT.
+				_, gerr := s.nullDataEntry(ctx, rec, key)
+				switch {
+				case errors.Is(gerr, radosclient.ErrNotFound):
+					l.Entry = nil
+					return s.setOLH(ctx, rec, key, l)
+				case gerr != nil:
+					cancelInited()
+					return fmt.Errorf("reading the index entry of %s again before its link: %w", what, gerr)
+				}
+			}
+			cancelInited()
+			s.recordGaveWay(ctx, rec, key, err, nil)
+			return fmt.Errorf("linking %s: %w: %w", what, errNullLinkGaveWay, err)
+		case errors.Is(err, radosclient.ErrNotFound):
+			entry = nil
+		case err != nil:
+			cancelInited()
+			return fmt.Errorf("reading the index entry of %s before its link: %w", what, err)
+		}
+		l.Entry = entry
+		if err = s.setOLH(ctx, rec, key, l); !errors.Is(err, errRelinkMoved) {
+			return err
+		}
+		l.Inited = nil
+	}
+	return fmt.Errorf("%w: linking %s: every one of %d rounds lost to another writer", op.ErrUnknown, what, olhAttempts)
 }
 
 // errTransitionGaveWay ends a lifecycle transition's link, or keepCurrent's,

@@ -187,51 +187,146 @@ func (s *Store) recordGaveWay(ctx context.Context, rec *op.BucketRecord, key met
 // gone answers gone, nothing canceled: the remover has finished, its
 // completion still to land, and the reader links nothing.
 //
-// young reports a DEL left for its age, a removal that may still be live: the
-// reader then links nothing and leaves the record for the next pass.
-// Otherwise every DEL on the entry is canceled or gone, those the record's
-// stalled removals name among them, and the reader takes those out of the
-// record once it has acted (takeListed, settleListed). A version with no data
-// entry has nothing to cancel.
+// It answers what it left (staleRemovals). At removalsCleared every DEL on the
+// entry is canceled or gone, those the record's stalled removals name among
+// them, and the reader takes those out of the record once it has acted
+// (takeListed, settleListed). A version with no data entry has nothing to
+// cancel. At versionGone the reader removes the record, and at removalsYoung
+// and removalsHeld it links nothing and leaves the record for the next pass.
 //
-// A fence that answers gone stops the cancels where they are, so young then
-// counts only the DELs examined before it: both callers test gone before young
-// and remove the record either way, so the narrower count changes no outcome
-// (settleUnlisted, settleListed).
-func (s *Store) clearStaleRemovals(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, anyAge bool) (young, gone bool, err error) {
+// A head a recorded multipart completion wrote is not fenced and nothing on
+// its entry is canceled (recordedCompletionHeld, removalsHeld): for the null
+// version, whose head is the key's own, the write tag that completion froze is
+// the only thing that says it took effect, and a fence there leaves the upload
+// with no retry and no abort; and a remover may have read that very tag, so a
+// cancel with no fence would not refuse it. The fence waits for a pass after
+// the upload's abort has removed the meta object, or after another write of
+// the null version has replaced the head and its tag. The upload's retry does
+// not release it while the DEL is pending: its link gives way to that DEL, and
+// it keeps the meta object. A purge fences anyway: it removes the bucket with
+// its uploads, and a version left stored would outlive it.
+//
+// That judgement holds for the head it was made of alone, and it walks the
+// key's uploads, so a completion can land its head meanwhile. The head is
+// therefore read once, judged, and fenced under the tag judged, compared in
+// the fence's own op. A null version's head that moved since is read again. One
+// that holds no null data any more was taken by a removal, perhaps that of a
+// DEL here, whose completion is still to land: a cancel would have the class
+// refuse that completion and leave the entry existing over no data, so the
+// answer is versionGone. One that holds null data goes on to the cancels
+// unfenced, its tag left to the write that set it, a completion's among them.
+// Nothing between that read and the cancel undoes this:
+//   - a remover of a DEL here read its tag before that DEL's prepare, and so
+//     before the entry and the judged head were read. Write tags are used
+//     once, so the head never carries that tag again, and the remover's
+//     compare refuses it from here on;
+//   - a remover that read a head with no write tag, which holds no null data
+//     (olhInitModification tags a plain head before a removal of it can be
+//     logged), passes its compare only once the head again has none, and then
+//     takes nothing;
+//   - a remover past its compare took what a later write has replaced: once
+//     its DEL is canceled the class refuses its completion, and the entry
+//     stays that write's;
+//   - a removal that begins after the entry was read has a DEL this pass has
+//     not seen and does not cancel. The reader's link gives way to it, or
+//     finds the version gone;
+//   - a write replaces the data with its own.
+//
+// A named version's head is removed whole, so one that moved is still stored,
+// and its cancels go on.
+func (s *Store) clearStaleRemovals(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, anyAge bool) (staleRemovals, error) {
 	en, _, err := s.newOLHIndex(rec, key).dataEntry(ctx, key)
 	switch {
 	case errors.Is(err, radosclient.ErrNotFound):
-		return false, false, nil
+		return removalsCleared, nil
 	case err != nil:
-		return false, false, fmt.Errorf("reading the index entry of %s before listing it again: %w", versionName(rec, key), err)
+		return removalsCleared, fmt.Errorf("reading the index entry of %s before listing it again: %w", versionName(rec, key), err)
 	}
 	x := s.newIndexOp(rec, key, "")
 	x.bilogFlags = rgw.BILogFlagVersionedOp
-	_, young, err = s.cancelStaleOps(ctx, rec, key, x, en, func(p rgw.PendingEntry) bool {
+	stopped := removalsCleared
+	fenced := false
+	_, young, err := s.cancelStaleOps(ctx, rec, key, x, en, func(p rgw.PendingEntry) bool {
 		return rgw.ModifyOp(p.Info.Op) == rgw.OpDel
 	}, staleCancel{
 		anyAge: anyAge,
 		before: func(ctx context.Context) (bool, error) {
-			gone, err = s.fenceHead(ctx, rec, key)
-			return gone, err
+			head, herr := s.readOLHHead(ctx, rec, key)
+			if herr != nil {
+				return false, fmt.Errorf("reading the head of %s to fence its remover: %w", versionName(rec, key), herr)
+			}
+			if !anyAge {
+				held, jerr := s.recordedCompletionHeld(ctx, rec, key, head)
+				switch {
+				case jerr != nil:
+					return false, jerr
+				case held:
+					stopped = removalsHeld
+					return true, nil
+				}
+			}
+			gone, moved, ferr := s.fenceHead(ctx, rec, key, head)
+			if ferr != nil {
+				return false, ferr
+			}
+			fenced = !moved
+			if moved && key.Instance == "" {
+				now, rerr := s.readOLHHead(ctx, rec, key)
+				if rerr != nil {
+					return false, fmt.Errorf("reading the head of %s again after its fence was refused: %w", versionName(rec, key), rerr)
+				}
+				gone = !holdsNullData(now)
+			}
+			if gone {
+				stopped = versionGone
+			}
+			return gone, nil
 		},
 		logging: func(ctx context.Context, p rgw.PendingEntry) {
-			slog.WarnContext(ctx, "canceling a removal pending on a recorded version's index entry, its remover fenced",
+			slog.WarnContext(ctx, "canceling a removal pending on a recorded version's index entry, its remover refused by the head's write tag",
 				slog.String("bucket", rec.Info.Bucket.Name), slog.String("key", key.Name), slog.String("instance", key.Instance),
-				slog.String("tag", p.Tag), slog.Time("since", p.Info.Timestamp), slog.Bool("any_age", anyAge))
+				slog.String("tag", p.Tag), slog.Time("since", p.Info.Timestamp), slog.Bool("any_age", anyAge), slog.Bool("fenced", fenced))
 		},
 	})
-	return young, gone, err
+	switch {
+	case err != nil:
+		return removalsCleared, err
+	case stopped != removalsCleared:
+		return stopped, nil
+	case young:
+		return removalsYoung, nil
+	}
+	return removalsCleared, nil
 }
+
+// staleRemovals is what clearStaleRemovals left of the DELs pending on a
+// recorded version's data entry.
+type staleRemovals uint8
+
+const (
+	// removalsCleared: no DEL is left; the reader goes on.
+	removalsCleared staleRemovals = iota
+	// removalsYoung: a DEL younger than the shard's tag timeout is left, a
+	// removal that may still be live.
+	removalsYoung
+	// removalsHeld: the DELs are left whatever their age, a recorded multipart
+	// completion's head standing unfenced (recordedCompletionHeld).
+	removalsHeld
+	// versionGone: the version's data is gone, a remover having finished but
+	// for its index completion, and nothing further is canceled.
+	versionGone
+)
 
 // fenceHead gives key's head, of rec's bucket, the OLH head for the null
 // version, a fresh write tag, as an attribute write does, in one op that
-// compares the tag as read, absent read as empty, and sets the head's mtime as
-// read: it writes no data, no attr but user.rgw.idtag, no mtime of its own and
-// no index op. It answers gone, nothing written, for a head that is
-// not there or, for the null version, holds no null data. A compare refused
-// means another write moved the tag since the read, which fences as well.
+// compares the tag st holds, absent read as empty, and sets the head's mtime
+// as st holds it: it writes no data, no attr but user.rgw.idtag, no mtime of
+// its own and no index op. st is the head as its caller read and judged it,
+// and it is not read again here, so no head but that one is fenced. It answers
+// gone, nothing written, for a head that is not there or, for the null
+// version, holds no null data, and moved, nothing written, when the compare is
+// refused: another write, or a removal, moved the tag since the read, and the
+// caller judges what that left (clearStaleRemovals).
 //
 // The tag it moves is every rgw-go request's guard on the head state it read,
 // a read of head bytes among them, so a fence refuses every request still
@@ -248,21 +343,17 @@ func (s *Store) clearStaleRemovals(ctx context.Context, rec *op.BucketRecord, ke
 // parts rather than leaving a head no listing names (recordedCompleted). What
 // a client reads of the version is otherwise unchanged: the data, the attrs,
 // the mtime and the index entry are as they were.
-func (s *Store) fenceHead(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (gone bool, err error) {
-	st, err := s.readOLHHead(ctx, rec, key)
-	if err != nil {
-		return false, fmt.Errorf("reading the head of %s to fence its remover: %w", versionName(rec, key), err)
-	}
+func (s *Store) fenceHead(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, st *op.ObjectState) (gone, moved bool, err error) {
 	stored := st.Exists
 	if key.Instance == "" {
 		stored = holdsNullData(st)
 	}
 	if !stored {
-		return true, nil
+		return true, false, nil
 	}
 	ref, err := s.headRef(ctx, rec, key)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	w := radosclient.NewWriteOp()
 	w.CmpXattr(meta.AttrIDTag, radosclient.CmpEQ, st.Attrs[meta.AttrIDTag])
@@ -270,10 +361,12 @@ func (s *Store) fenceHead(ctx context.Context, rec *op.BucketRecord, key meta.Ob
 	w.SetMtime(st.Mtime)
 	_, err = ref.pool.Write(ctx, ref.oid, w, radosclient.OpFlagNone)
 	switch {
-	case err == nil, errors.Is(err, radosclient.ErrCanceled):
-		return false, nil
+	case err == nil:
+		return false, false, nil
+	case errors.Is(err, radosclient.ErrCanceled):
+		return false, true, nil
 	case errors.Is(err, radosclient.ErrNotFound):
-		return true, nil
+		return true, false, nil
 	}
-	return false, fmt.Errorf("fencing the remover of %s: %w", versionName(rec, key), err)
+	return false, false, fmt.Errorf("fencing the remover of %s: %w", versionName(rec, key), err)
 }
