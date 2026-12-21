@@ -1,0 +1,1 @@
+{"v":2,"task":"F28","kind":"added","actor":"backfill","reason":"Restated from the phase 2 plans at cdff46be24441150ce1f692a5c5a1704c125cddf, when this board was started.","title":"driver, a bucket instance put bounds a new instance's shard count","tags":[{"key":"unit","value":"F"}],"parent":"22da5cab9257fd2debc2e1313b31b1ff888c6003"}
