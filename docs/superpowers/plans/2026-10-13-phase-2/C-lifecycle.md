@@ -579,8 +579,8 @@ the controller's ruling that splits C10 (C-D16).
   ([rgw_lc.cc:2854-2857](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L2854-L2857),
   [rgw_lc.cc:2918-2921](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L2918-L2921); `docs/ceph-upstream-bugs.md`,
   "radosgw's lifecycle Date wraps past 2554 and expires at once").
-- **Depends on:** C2, C6; after L5b and writepath's header tasks (hot files). **PR:** one.
-  **Brief:** about 140 lines.
+- **Depends on:** C2, C6 and L5b; L5b and writepath's header tasks are the hot files it goes
+  after. **PR:** one. **Brief:** about 140 lines.
 
 ### Task C9: the worker, the shard protocol
 
@@ -906,8 +906,8 @@ the controller's ruling that splits C10 (C-D16).
   acts at the wrapped instant (`docs/ceph-upstream-bugs.md`, "radosgw's lifecycle Date wraps
   past 2554 and expires at once"). Cloud transition stays under "Cloud transition and
   restore".
-- **Depends on:** C10a, V5b, V7a, V9, WP-11, L5a; versioned transitions also C10b. **PR:**
-  one.
+- **Depends on:** C10a, C10b, V5b, V7a, V9, WP-11 and L5a; C10b is what the versioned
+  transitions need. **PR:** one.
   **Brief:** about 190 lines.
 
 ### Task C12: the lifecycle and object-lock parity set
@@ -993,7 +993,7 @@ the controller's ruling that splits C10 (C-D16).
   `objectlock`.
 - **Exclusions and registry:** the reproduction status of LL-1 to LL-12; a security entry that
   reproduces goes to the private channel (code-conventions `bug-reports.md`).
-- **Depends on:** L2 to L5b, C6, C7, C10a, C10b and C11, and T-2.
+- **Depends on:** L2, L3, L4, L5a, L5b, C6, C7, C10a, C10b, C11 and T-2.
   **PR split:** (a) the lock cases 2 to 4; (b) the configuration and side-effect cases 1 and
   8; (c) the worker cases 5 to 7 and 9. **Brief:** about 200 lines.
 
@@ -1142,9 +1142,9 @@ both releases, and numbered here (PP-12).
   was listed" and "A lifecycle transition lands only on the version it read" say what "as
   listed" means on a bucket ever versioned, and that rgw-go transitions a version radosgw never
   does. The rgw-go line of the registry entry for radosgw's transition.
-- **Depends on:** nothing: C10b and C11 are on main. It shares `internal/driver/lc_actions.go`
-  with V27 and V28, which change `removeVersion` too, so the three merge one after the other,
-  never in parallel. **PR:** one. **Brief:** about 40 lines.
+- **Depends on:** C10b and C11, which are on main. **Merge order:** it shares
+  `internal/driver/lc_actions.go` with V27 and V28, which change `removeVersion` too, so the
+  three merge one after the other, never in parallel. **PR:** one. **Brief:** about 40 lines.
 
 ## Order
 

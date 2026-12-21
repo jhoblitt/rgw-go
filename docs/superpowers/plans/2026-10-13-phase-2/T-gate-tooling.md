@@ -29,7 +29,7 @@ shared zone, s3-tests parity with radosgw for the phase's ops, and a benchmark r
 
 Not in this unit: each area's recording task, which deletes its own deselect and marker lines,
 adds its own include and gate-only lines and records the ledgers (V's, C12's, BC-8, BC-22,
-BC-27, BC-28f, BC-34, WP-14). C12 keeps its marker retirements, its lines, its recordings, the
+BC-27b, BC-28f, BC-34, WP-14). C12 keeps its marker retirements, its lines, its recordings, the
 admin subtest and the Rook patch. This unit gives them the machinery.
 
 ## Decisions
@@ -60,7 +60,7 @@ are TD-1 to TD-12.
 
 - Each unit's recording task edits only its own lines of the lists below, and the controller
   lands recordings one at a time, since the ledgers are append-only: V's recording, C12, BC-8,
-  BC-22, BC-27, BC-28f, BC-34, WP-14.
+  BC-22, BC-27b, BC-28f, BC-34, WP-14.
 - C12 fills `gate-only.txt` with the time-driven lifecycle tests and records them in the
   `radosgw` LC mode.
 - hack/parity's ledger semantics (record, diff, check), and hack/bench's gateway command (T-4).
@@ -70,7 +70,7 @@ are TD-1 to TD-12.
 | Seam | Task | Consumers |
 |---|---|---|
 | `hack/s3tests/excluded-markers.txt`, the deselect lists in the command's list of files | WP-22 | every recording task |
-| `hack/s3tests/include-phase2.txt` | WP-23 | BC-27, T-3 |
+| `hack/s3tests/include-phase2.txt` | WP-23 | BC-27b, T-3 |
 | `hack/s3tests/gate-only.txt`; `make s3tests* SET=pr\|gate`; `parity diff --selection FILE` | T-1 | C12, WP-14, T-gate, `.github/workflows/s3tests.yml` through the Makefile |
 | `make lc-mode LC=off\|radosgw\|rgw-go\|both`, and `LC=` on the s3-tests targets; the two plain classes; `storage_classes` in the conf | T-2 | C12, C13 (`both`), T-gate |
 | `hack/internal/harness` (hack/bench's toolbox and kubectl helpers, moved) | T-2 (a) | T-2 (b), hack/bench |
@@ -163,7 +163,7 @@ and gate-only lines, an optional TESTS subset, and the set, `pr` or `gate`.
   5. **The hash** covers the include lines (TD-5).
   6. **The file's header** gives the format the deselect lists use (a node id, then `#` and
      why), and the rule that each line sits under its area's comment and lands with that area's
-     recording task. BC-27's six encryption-configuration tests are the first lines.
+     recording task. BC-27b's six encryption-configuration tests are the first lines.
   7. **No setting from the environment.** The command also reads each flag from an `S3TESTS_`
      variable and from a config file, and run.sh shuts both out by giving every flag on every
      call ("Every call gives every flag, so that no such setting changes what a run runs", its
@@ -253,8 +253,8 @@ and gate-only lines, an optional TESTS subset, and the set, `pr` or `gate`.
 - **Specs:** the mode decisions on the harness package's fake execer; the proof runs above,
   written into the task's notes with their run ids.
 - **Exclusions and registry:** none; the README records the modes as harness configuration.
-- **Depends on:** WP-22 for (a) and (b); T-1 for (b). **PR split:** (a) the harness move; (b)
-  the options, modes, classes and conf. **Brief:** about 200 lines.
+- **Depends on:** WP-22 and T-1; WP-22 for (a) and (b), T-1 for (b). **PR split:** (a) the
+  harness move; (b) the options, modes, classes and conf. **Brief:** about 200 lines.
 
 ### Task T-3: storage-class copies on the include list
 
@@ -295,8 +295,8 @@ and gate-only lines, an optional TESTS subset, and the set, `pr` or `gate`.
 - **Specs:** the profile plans as goldens, as phase 1's plan testdata are; a smoke run per
   gateway on Squid.
 - **Exclusions and registry:** none.
-- **Depends on:** V's versioned writes (V7a, V11), WP-7, WP-8, WP-10 (b); T-2 (a). **PR:** one.
-  **Brief:** about 150 lines.
+- **Depends on:** V7a, V11, WP-7, WP-8, WP-10 and T-2; V7a and V11 are V's versioned writes,
+  and of the last two it is WP-10 (b) and T-2 (a). **PR:** one. **Brief:** about 150 lines.
 
 ### Task T-gate: the phase 2 gate
 
@@ -337,7 +337,7 @@ and gate-only lines, an optional TESTS subset, and the set, `pr` or `gate`.
   4. **The Rook suite:** `rook.yml`, on demand, green on each release at the gate's commit, with
      `bucket/lifecycle` back in it (C12 drops it from the patch).
   5. **The cross-gateway cases:** `make integration` with the `phase2` label on each release (V15b,
-     C13 in the `both` mode, BC-8, BC-16, BC-22, BC-27, BC-28f, BC-34, WP-15, WP-24); and phase 0's
+     C13 in the `both` mode, BC-8, BC-16, BC-22, BC-27b, BC-28f, BC-34, WP-15, WP-24); and phase 0's
      and phase 1's gates, `make gate`, `make read-gate` and `make admin-gate` (TD-12).
   6. **Zero open findings:** the controller's ledger lists none, and every finding a review raised
      is fixed in its PR or is a merged numbered task (PP-12).
@@ -350,8 +350,8 @@ and gate-only lines, an optional TESTS subset, and the set, `pr` or `gate`.
      workflow run or a log path).
 - **Specs:** the checks above.
 - **Exclusions and registry:** none of its own.
-- **Depends on:** every task of every unit. **PR split:** (a) the empty lists' removal and the
-  static website markers' deletion; (b) the gate record; (c) the benchmark results.
+- **Depends on:** * (every task of every unit). **PR split:** (a) the empty lists' removal and
+  the static website markers' deletion; (b) the gate record; (c) the benchmark results.
   **Brief:** about 120 lines.
 
 ### Task T-5: s3-tests, `_has_target_object_key_format` reports what it probes
@@ -570,8 +570,8 @@ coverage is true.
 - **Exclusions and registry:** nothing in `docs/differences.md`. `docs/porting-process.md` gains an
   entry: a measurement column that no verdict reads was cited as coverage by three reviews, which
   is a planning cost rather than a code defect.
-- **Depends on:** the schedule harness merged — it is on `origin/olhsched-harness` and not on main.
-  **PR:** one. **Brief:** about 30 lines.
+- **Depends on:** nothing; the schedule harness is on main, so the files above are there
+  to change. **PR:** one. **Brief:** about 30 lines.
 
 ### Task T-10: a schedule family for the recorded-completion fence
 
@@ -641,8 +641,9 @@ provide (PP-12).
 - **Exclusions and registry:** nothing in `docs/differences.md`. `docs/porting-process.md` gains an
   entry: a finding's fix shipped with no schedule family reaching it, while an existing family was
   cited as its coverage.
-- **Depends on:** the schedule harness merged (`origin/olhsched-harness`), and V33's second fix
-  round, which the family measures across. **PR:** one. **Brief:** about 30 lines.
+- **Depends on:** V33; its second fix round, which the family measures across. The schedule
+  harness is on main, so the new family has a harness to join. **PR:** one.
+  **Brief:** about 30 lines.
 
 ## Order
 
@@ -659,7 +660,7 @@ The unit starts at once (index, Order 2).
 | after its inputs (a cluster slot) | T-6 | BC-8, WP-7, L4, V12a |
 | after its input | T-7 | T-6 |
 | after its input | T-8 | T-7 |
-| after the schedule harness merges | T-9, then T-10 | the harness on `origin/olhsched-harness`; T-10 also V33's second fix round |
+| any time; T-10 after its input | T-9, then T-10 | nothing for T-9, the harness being on main; T-10 also V33's second fix round |
 | last | T-gate (a), (b), (c) | every task of every unit |
 
 The cluster tasks share the plan's one-at-a-time slot with every unit's.
@@ -667,7 +668,7 @@ The cluster tasks share the plan's one-at-a-time slot with every unit's.
 Cross-unit order this unit imposes:
 - Every recording task lands after WP-22, so that it edits the lists in their new home: V's
   recording, C12, BC-8, BC-22, BC-28f, BC-34 and WP-14.
-- BC-27 (b) and T-3 land after WP-23.
+- BC-27b and T-3 land after WP-23.
 - WP-14 and C12's lifecycle lines land after T-1; C12's worker recording after T-2 (b).
 - C13's mixed-worker cases use T-2 (b)'s `both` mode.
 

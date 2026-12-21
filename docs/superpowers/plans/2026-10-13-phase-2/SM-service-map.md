@@ -196,7 +196,7 @@ type ServiceRegistrar interface {
   versions` lists the host's librados build (SM-D2), so the spec closes the connection in a
   `DeferCleanup`.
 - **Exclusions and registry:** none.
-- **Depends on:** SM1's bump. **PR:** one. **Brief:** about 60 lines.
+- **Depends on:** SM1, whose bump it needs. **PR:** one. **Brief:** about 60 lines.
 
 ### Task SM4: cli, the gateway registers and reports its status
 
