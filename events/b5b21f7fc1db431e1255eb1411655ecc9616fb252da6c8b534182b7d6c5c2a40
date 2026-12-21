@@ -1,0 +1,1 @@
+{"v":2,"task":"BC-6","kind":"added","actor":"backfill","reason":"Restated from the phase 2 plans at cdff46be24441150ce1f692a5c5a1704c125cddf, when this board was started.","title":"CORS routes","tags":[{"key":"unit","value":"B"}],"dependencies":["BC-3","BC-5","BC-7","S2"],"parent":"553f8f492b7fa345ae41dbe49c904d8db5f934be"}
