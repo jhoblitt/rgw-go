@@ -1,0 +1,1 @@
+{"v":2,"task":"WP-41","kind":"added","actor":"backfill","reason":"Restated from the phase 2 plans at cdff46be24441150ce1f692a5c5a1704c125cddf, when this board was started.","title":"the repeated `x-amz-trailer` refusal on every route, or the fail-open clause owned","tags":[{"key":"unit","value":"WP"}],"dependencies":["WP-36"],"parent":"c1216c75afd236fa105496861aa882ad6e57c8fa"}
