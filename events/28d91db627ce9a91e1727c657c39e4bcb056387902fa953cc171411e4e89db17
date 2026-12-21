@@ -1,0 +1,1 @@
+{"v":2,"task":"S26","kind":"added","actor":"backfill","reason":"Restated from the phase 2 plans at cdff46be24441150ce1f692a5c5a1704c125cddf, when this board was started.","title":"a Deny reads s3:x-amz-copy-source in the form the copy reads its source by","tags":[{"key":"unit","value":"S"}],"dependencies":["S14"],"parent":"bf6e91b687ae953565016f014c1aa70e575221c0"}
