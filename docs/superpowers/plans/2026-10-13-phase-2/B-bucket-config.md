@@ -882,7 +882,8 @@ byte-identical at the two tags, and `rgw_rest_s3website.h` differs only by a lat
   bucket.instance` equal to rgw-go's admin get. It also captures the RGWBucketInfo vectors BC-9's
   specs then pin. No s3-test at the pin carries the website markers.
 - **Specs:** the gate cases above, labelled `integration, rgw-go, phase2, website`.
-- **Depends on:** BC-9 to BC-15, BC-13c. **PR:** one. **Brief:** about 70 lines.
+- **Depends on:** BC-9, BC-10, BC-11, BC-12, BC-13, BC-13c, BC-14 and BC-15. **PR:** one.
+  **Brief:** about 70 lines.
 
 **Public access block and policy status: BC-17 to BC-22.** Enforcement of a stored block is
 phase 1's and unchanged: `authz.publicAccess` decodes the attr and refuses an undecodable one
@@ -1952,8 +1953,8 @@ BC-29's and BC-32's specs.
   3. Reproduce defects 8, 9, 10 and 18 on both releases, set their registry status, and run
      each entry's prior-art search.
 - **Specs:** the gate cases above, labelled `integration, rgw-go, phase2, postobject`.
-- **Depends on:** BC-29 to BC-33. **PR:** one, landed by the controller. **Brief:** about 70
-  lines.
+- **Depends on:** BC-29, BC-30, BC-30b, BC-31, BC-32 and BC-33. **PR:** one, landed by the
+  controller. **Brief:** about 70 lines.
 
 ### Task BC-35: Retitle the re-authorized-retries exclusion
 

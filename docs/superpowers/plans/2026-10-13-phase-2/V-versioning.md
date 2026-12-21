@@ -1841,8 +1841,9 @@ Found by V18's task review (Important 1), and numbered here before V18 merged (P
     reads' worth of markers and noncurrent versions completes.
   - Defect 13: case B's `radosgw-admin olh get` on Squid is read knowing it decodes `olh.ver`.
 - **Exclusions:** none new; a case that finds a difference adds it with its task's owner.
-- **Depends on:** V0 to V11, V12a, V12b, V13a, V13b, V13c, V13d, V14a, V14b and V15a; every task
-  above. **PR split:** (1) cases A to G and the real-shard listing; (2) cases H and I.
+- **Depends on:** V0, V1, V2, V3a, V3b, V4, V5a, V5b, V5c, V6, V7a, V7b, V8a, V8b, V8c, V9, V10,
+  V11, V12a, V12b, V13a, V13b, V13c, V13d, V14a, V14b, V15a, V16, V17, V18, V19 and V20; every
+  task above. **PR split:** (1) cases A to G and the real-shard listing; (2) cases H and I.
   **Brief:** about 200 lines.
 
 ### Task V15c: the registry after the gate
