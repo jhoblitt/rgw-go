@@ -1,0 +1,1 @@
+{"v":2,"task":"WP-33","kind":"added","actor":"backfill","reason":"Restated from the phase 2 plans at cdff46be24441150ce1f692a5c5a1704c125cddf, when this board was started.","title":"a part is numbered from 1, and every stored part is retired","tags":[{"key":"unit","value":"WP"}],"parent":"87f12538a74de60784f5fadb009fde85b466c514"}
