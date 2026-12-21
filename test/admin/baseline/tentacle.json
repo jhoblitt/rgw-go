@@ -33,6 +33,9 @@
     "TestRadosGWTestSuite/TestBucket/enable_bucket_object_lock": [
       {"outcome":"passed","source":"v0.39.0","ceph_version":"20.2.4","recorded":"2026-11-14T18:31:33Z","runs":2,"unstable":false,"meta":{"deselect":"8e76a2aaded7","gateway":"radosgw"}}
     ],
+    "TestRadosGWTestSuite/TestBucket/enable_versioning": [
+      {"outcome":"passed","source":"v0.39.0","ceph_version":"20.2.4","recorded":"2026-12-21T23:30:09Z","runs":2,"unstable":false,"meta":{"deselect":"e3b0c44298fc","gateway":"radosgw"}}
+    ],
     "TestRadosGWTestSuite/TestBucket/existing_bucket_has_valid_creation_date": [
       {"outcome":"passed","source":"v0.39.0","ceph_version":"20.2.4","recorded":"2026-10-12T08:41:48Z","runs":2,"unstable":false,"meta":{"deselect":"fc08dbada56c","gateway":"radosgw"}}
     ],
