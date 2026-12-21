@@ -45,7 +45,7 @@ The set's files:
 | `CL-citation-links.md` | Ceph citations as clickable links, in the docs and in Go comments | CL1-CL6 |
 | `SM-service-map.md` | rgw-go's registration in the manager's service map: the go-ceph binding, the harness's radosgw readers, the gateway's metadata and status | SM1-SM6 |
 
-The dependencies between the tasks are drawn in [dependencies.md](dependencies.md), one graph per unit.
+`pitmaster graph` draws the dependencies between the tasks.
 
 Task ids are the research reports' (`research/research-*.md` beside this index), so every task traces to its verified research. The research cites v19.2.6, where it was done; the plan's units cite v19.2.7.
 
