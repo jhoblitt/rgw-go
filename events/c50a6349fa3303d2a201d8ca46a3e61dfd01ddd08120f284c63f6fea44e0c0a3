@@ -1,0 +1,1 @@
+{"v":2,"task":"WP-35","kind":"added","actor":"backfill","reason":"Restated from the phase 2 plans at cdff46be24441150ce1f692a5c5a1704c125cddf, when this board was started.","title":"a completion's part checksums are compared with the parts stored","tags":[{"key":"unit","value":"WP"}],"dependencies":["WP-12","WP-9"],"parent":"e15419652b44f4a1b0bfb086c64e9c9ad8218f00"}
