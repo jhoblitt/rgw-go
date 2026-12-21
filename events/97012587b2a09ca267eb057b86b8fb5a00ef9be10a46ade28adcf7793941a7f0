@@ -1,0 +1,1 @@
+{"v":2,"task":"CL6","kind":"added","actor":"backfill","reason":"Restated from the phase 2 plans at cdff46be24441150ce1f692a5c5a1704c125cddf, when this board was started.","title":"hack/citecheck, an existing link's lines hold what its text names","tags":[{"key":"unit","value":"CL"}],"dependencies":["CL5"],"parent":"8f817e90cbccfcb52ca688831e08faa9e2839e5e"}
