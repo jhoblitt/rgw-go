@@ -1,0 +1,1 @@
+{"v":2,"task":"T-8","kind":"added","actor":"backfill","reason":"Restated from the phase 2 plans at cdff46be24441150ce1f692a5c5a1704c125cddf, when this board was started.","title":"the venv freeze compared on its packages and Python's minor version","tags":[{"key":"unit","value":"T"}],"dependencies":["T-7"],"parent":"1440b35fd34b6084f79ecdc99487cb9e7332d220"}
