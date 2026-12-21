@@ -1,0 +1,1 @@
+{"v":2,"task":"SM5","kind":"added","actor":"backfill","reason":"Restated from the phase 2 plans at cdff46be24441150ce1f692a5c5a1704c125cddf, when this board was started.","title":"integration, rgw-go's entry against radosgw's, on both releases","tags":[{"key":"unit","value":"SM"}],"dependencies":["SM4"],"parent":"5d3c176f0145454ddfb4e53b2f0ad9d3a33e57a5"}
