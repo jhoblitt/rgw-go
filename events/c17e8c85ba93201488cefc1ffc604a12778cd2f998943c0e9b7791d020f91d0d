@@ -1,0 +1,1 @@
+{"v":2,"task":"V12a","kind":"added","actor":"backfill","reason":"Restated from the phase 2 plans at cdff46be24441150ce1f692a5c5a1704c125cddf, when this board was started.","title":"op and s3, versioned DeleteObject and DeleteObjects","tags":[{"key":"unit","value":"V"}],"dependencies":["V10","V11","V13d","V8a"],"parent":"2f2175ab0103976e5ab043003601ff8573f0ce49"}
