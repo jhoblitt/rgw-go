@@ -1,0 +1,1 @@
+{"v":2,"task":"F19","kind":"added","actor":"backfill","reason":"Restated from the phase 2 plans at cdff46be24441150ce1f692a5c5a1704c125cddf, when this board was started.","title":"auth and s3, a header-signed SigV2 request takes no unsigned query metadata or encryption","tags":[{"key":"unit","value":"F"}],"dependencies":["F18"],"parent":"4921c5518702f8daf166c4dafca636bdaea29fea"}
