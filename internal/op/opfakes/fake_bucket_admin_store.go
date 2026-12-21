@@ -12,14 +12,8 @@ import (
 type FakeBucketAdminStore struct {
 	ChangeBucketOwnerStub        func(context.Context, *op.BucketRecord, meta.Owner, string, *meta.BucketID) error
 	changeBucketOwnerMutex       sync.RWMutex
-	changeBucketOwnerArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 meta.Owner
-		arg4 string
-		arg5 *meta.BucketID
-	}
-	changeBucketOwnerReturns struct {
+	changeBucketOwnerArgsForCall []FakeBucketAdminStoreChangeBucketOwnerArgs
+	changeBucketOwnerReturns     struct {
 		result1 error
 	}
 	changeBucketOwnerReturnsOnCall map[int]struct {
@@ -27,11 +21,8 @@ type FakeBucketAdminStore struct {
 	}
 	CheckIndexStub        func(context.Context, *op.BucketRecord) (map[string]op.CategoryStats, map[string]op.CategoryStats, error)
 	checkIndexMutex       sync.RWMutex
-	checkIndexArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-	}
-	checkIndexReturns struct {
+	checkIndexArgsForCall []FakeBucketAdminStoreCheckIndexArgs
+	checkIndexReturns     struct {
 		result1 map[string]op.CategoryStats
 		result2 map[string]op.CategoryStats
 		result3 error
@@ -43,13 +34,8 @@ type FakeBucketAdminStore struct {
 	}
 	ChownBucketStub        func(context.Context, *op.BucketRecord, meta.Owner, string) error
 	chownBucketMutex       sync.RWMutex
-	chownBucketArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 meta.Owner
-		arg4 string
-	}
-	chownBucketReturns struct {
+	chownBucketArgsForCall []FakeBucketAdminStoreChownBucketArgs
+	chownBucketReturns     struct {
 		result1 error
 	}
 	chownBucketReturnsOnCall map[int]struct {
@@ -57,11 +43,8 @@ type FakeBucketAdminStore struct {
 	}
 	IndexStatsStub        func(context.Context, *op.BucketRecord) (op.BucketIndexStats, error)
 	indexStatsMutex       sync.RWMutex
-	indexStatsArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-	}
-	indexStatsReturns struct {
+	indexStatsArgsForCall []FakeBucketAdminStoreIndexStatsArgs
+	indexStatsReturns     struct {
 		result1 op.BucketIndexStats
 		result2 error
 	}
@@ -71,11 +54,8 @@ type FakeBucketAdminStore struct {
 	}
 	PurgeBypassGCStub        func(context.Context, *op.BucketRecord) error
 	purgeBypassGCMutex       sync.RWMutex
-	purgeBypassGCArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-	}
-	purgeBypassGCReturns struct {
+	purgeBypassGCArgsForCall []FakeBucketAdminStorePurgeBypassGCArgs
+	purgeBypassGCReturns     struct {
 		result1 error
 	}
 	purgeBypassGCReturnsOnCall map[int]struct {
@@ -83,11 +63,8 @@ type FakeBucketAdminStore struct {
 	}
 	RebuildIndexStub        func(context.Context, *op.BucketRecord) error
 	rebuildIndexMutex       sync.RWMutex
-	rebuildIndexArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-	}
-	rebuildIndexReturns struct {
+	rebuildIndexArgsForCall []FakeBucketAdminStoreRebuildIndexArgs
+	rebuildIndexReturns     struct {
 		result1 error
 	}
 	rebuildIndexReturnsOnCall map[int]struct {
@@ -95,12 +72,8 @@ type FakeBucketAdminStore struct {
 	}
 	RemoveDanglingEntryPointStub        func(context.Context, string, string) error
 	removeDanglingEntryPointMutex       sync.RWMutex
-	removeDanglingEntryPointArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-	}
-	removeDanglingEntryPointReturns struct {
+	removeDanglingEntryPointArgsForCall []FakeBucketAdminStoreRemoveDanglingEntryPointArgs
+	removeDanglingEntryPointReturns     struct {
 		result1 error
 	}
 	removeDanglingEntryPointReturnsOnCall map[int]struct {
@@ -108,12 +81,8 @@ type FakeBucketAdminStore struct {
 	}
 	RemoveIndexEntriesStub        func(context.Context, *op.BucketRecord, []meta.ObjKey) error
 	removeIndexEntriesMutex       sync.RWMutex
-	removeIndexEntriesArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 []meta.ObjKey
-	}
-	removeIndexEntriesReturns struct {
+	removeIndexEntriesArgsForCall []FakeBucketAdminStoreRemoveIndexEntriesArgs
+	removeIndexEntriesReturns     struct {
 		result1 error
 	}
 	removeIndexEntriesReturnsOnCall map[int]struct {
@@ -121,11 +90,8 @@ type FakeBucketAdminStore struct {
 	}
 	SyncOwnerStatsStub        func(context.Context, meta.Owner) error
 	syncOwnerStatsMutex       sync.RWMutex
-	syncOwnerStatsArgsForCall []struct {
-		arg1 context.Context
-		arg2 meta.Owner
-	}
-	syncOwnerStatsReturns struct {
+	syncOwnerStatsArgsForCall []FakeBucketAdminStoreSyncOwnerStatsArgs
+	syncOwnerStatsReturns     struct {
 		result1 error
 	}
 	syncOwnerStatsReturnsOnCall map[int]struct {
@@ -133,31 +99,90 @@ type FakeBucketAdminStore struct {
 	}
 	UnlinkBucketOwnerStub        func(context.Context, *op.BucketRecord, meta.Owner) error
 	unlinkBucketOwnerMutex       sync.RWMutex
-	unlinkBucketOwnerArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 meta.Owner
-	}
-	unlinkBucketOwnerReturns struct {
+	unlinkBucketOwnerArgsForCall []FakeBucketAdminStoreUnlinkBucketOwnerArgs
+	unlinkBucketOwnerReturns     struct {
 		result1 error
 	}
 	unlinkBucketOwnerReturnsOnCall map[int]struct {
 		result1 error
 	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
+}
+
+// FakeBucketAdminStoreChangeBucketOwnerArgs holds the arguments of one call to ChangeBucketOwner.
+type FakeBucketAdminStoreChangeBucketOwnerArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
+	Arg3 meta.Owner
+	Arg4 string
+	Arg5 *meta.BucketID
+}
+
+// FakeBucketAdminStoreCheckIndexArgs holds the arguments of one call to CheckIndex.
+type FakeBucketAdminStoreCheckIndexArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
+}
+
+// FakeBucketAdminStoreChownBucketArgs holds the arguments of one call to ChownBucket.
+type FakeBucketAdminStoreChownBucketArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
+	Arg3 meta.Owner
+	Arg4 string
+}
+
+// FakeBucketAdminStoreIndexStatsArgs holds the arguments of one call to IndexStats.
+type FakeBucketAdminStoreIndexStatsArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
+}
+
+// FakeBucketAdminStorePurgeBypassGCArgs holds the arguments of one call to PurgeBypassGC.
+type FakeBucketAdminStorePurgeBypassGCArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
+}
+
+// FakeBucketAdminStoreRebuildIndexArgs holds the arguments of one call to RebuildIndex.
+type FakeBucketAdminStoreRebuildIndexArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
+}
+
+// FakeBucketAdminStoreRemoveDanglingEntryPointArgs holds the arguments of one call to RemoveDanglingEntryPoint.
+type FakeBucketAdminStoreRemoveDanglingEntryPointArgs struct {
+	Arg1 context.Context
+	Arg2 string
+	Arg3 string
+}
+
+// FakeBucketAdminStoreRemoveIndexEntriesArgs holds the arguments of one call to RemoveIndexEntries.
+type FakeBucketAdminStoreRemoveIndexEntriesArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
+	Arg3 []meta.ObjKey
+}
+
+// FakeBucketAdminStoreSyncOwnerStatsArgs holds the arguments of one call to SyncOwnerStats.
+type FakeBucketAdminStoreSyncOwnerStatsArgs struct {
+	Arg1 context.Context
+	Arg2 meta.Owner
+}
+
+// FakeBucketAdminStoreUnlinkBucketOwnerArgs holds the arguments of one call to UnlinkBucketOwner.
+type FakeBucketAdminStoreUnlinkBucketOwnerArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
+	Arg3 meta.Owner
 }
 
 func (fake *FakeBucketAdminStore) ChangeBucketOwner(arg1 context.Context, arg2 *op.BucketRecord, arg3 meta.Owner, arg4 string, arg5 *meta.BucketID) error {
 	fake.changeBucketOwnerMutex.Lock()
 	ret, specificReturn := fake.changeBucketOwnerReturnsOnCall[len(fake.changeBucketOwnerArgsForCall)]
-	fake.changeBucketOwnerArgsForCall = append(fake.changeBucketOwnerArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 meta.Owner
-		arg4 string
-		arg5 *meta.BucketID
-	}{arg1, arg2, arg3, arg4, arg5})
+	fake.changeBucketOwnerArgsForCall = append(fake.changeBucketOwnerArgsForCall, FakeBucketAdminStoreChangeBucketOwnerArgs{arg1, arg2, arg3, arg4, arg5})
 	stub := fake.ChangeBucketOwnerStub
 	fakeReturns := fake.changeBucketOwnerReturns
 	fake.recordInvocation("ChangeBucketOwner", []interface{}{arg1, arg2, arg3, arg4, arg5})
@@ -187,7 +212,15 @@ func (fake *FakeBucketAdminStore) ChangeBucketOwnerArgsForCall(i int) (context.C
 	fake.changeBucketOwnerMutex.RLock()
 	defer fake.changeBucketOwnerMutex.RUnlock()
 	argsForCall := fake.changeBucketOwnerArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4, argsForCall.arg5
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4, argsForCall.Arg5
+}
+
+func (fake *FakeBucketAdminStore) ChangeBucketOwnerArgs() []FakeBucketAdminStoreChangeBucketOwnerArgs {
+	fake.changeBucketOwnerMutex.RLock()
+	defer fake.changeBucketOwnerMutex.RUnlock()
+	args := make([]FakeBucketAdminStoreChangeBucketOwnerArgs, len(fake.changeBucketOwnerArgsForCall))
+	copy(args, fake.changeBucketOwnerArgsForCall)
+	return args
 }
 
 func (fake *FakeBucketAdminStore) ChangeBucketOwnerReturns(result1 error) {
@@ -216,10 +249,7 @@ func (fake *FakeBucketAdminStore) ChangeBucketOwnerReturnsOnCall(i int, result1 
 func (fake *FakeBucketAdminStore) CheckIndex(arg1 context.Context, arg2 *op.BucketRecord) (map[string]op.CategoryStats, map[string]op.CategoryStats, error) {
 	fake.checkIndexMutex.Lock()
 	ret, specificReturn := fake.checkIndexReturnsOnCall[len(fake.checkIndexArgsForCall)]
-	fake.checkIndexArgsForCall = append(fake.checkIndexArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-	}{arg1, arg2})
+	fake.checkIndexArgsForCall = append(fake.checkIndexArgsForCall, FakeBucketAdminStoreCheckIndexArgs{arg1, arg2})
 	stub := fake.CheckIndexStub
 	fakeReturns := fake.checkIndexReturns
 	fake.recordInvocation("CheckIndex", []interface{}{arg1, arg2})
@@ -249,7 +279,15 @@ func (fake *FakeBucketAdminStore) CheckIndexArgsForCall(i int) (context.Context,
 	fake.checkIndexMutex.RLock()
 	defer fake.checkIndexMutex.RUnlock()
 	argsForCall := fake.checkIndexArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeBucketAdminStore) CheckIndexArgs() []FakeBucketAdminStoreCheckIndexArgs {
+	fake.checkIndexMutex.RLock()
+	defer fake.checkIndexMutex.RUnlock()
+	args := make([]FakeBucketAdminStoreCheckIndexArgs, len(fake.checkIndexArgsForCall))
+	copy(args, fake.checkIndexArgsForCall)
+	return args
 }
 
 func (fake *FakeBucketAdminStore) CheckIndexReturns(result1 map[string]op.CategoryStats, result2 map[string]op.CategoryStats, result3 error) {
@@ -284,12 +322,7 @@ func (fake *FakeBucketAdminStore) CheckIndexReturnsOnCall(i int, result1 map[str
 func (fake *FakeBucketAdminStore) ChownBucket(arg1 context.Context, arg2 *op.BucketRecord, arg3 meta.Owner, arg4 string) error {
 	fake.chownBucketMutex.Lock()
 	ret, specificReturn := fake.chownBucketReturnsOnCall[len(fake.chownBucketArgsForCall)]
-	fake.chownBucketArgsForCall = append(fake.chownBucketArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 meta.Owner
-		arg4 string
-	}{arg1, arg2, arg3, arg4})
+	fake.chownBucketArgsForCall = append(fake.chownBucketArgsForCall, FakeBucketAdminStoreChownBucketArgs{arg1, arg2, arg3, arg4})
 	stub := fake.ChownBucketStub
 	fakeReturns := fake.chownBucketReturns
 	fake.recordInvocation("ChownBucket", []interface{}{arg1, arg2, arg3, arg4})
@@ -319,7 +352,15 @@ func (fake *FakeBucketAdminStore) ChownBucketArgsForCall(i int) (context.Context
 	fake.chownBucketMutex.RLock()
 	defer fake.chownBucketMutex.RUnlock()
 	argsForCall := fake.chownBucketArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4
+}
+
+func (fake *FakeBucketAdminStore) ChownBucketArgs() []FakeBucketAdminStoreChownBucketArgs {
+	fake.chownBucketMutex.RLock()
+	defer fake.chownBucketMutex.RUnlock()
+	args := make([]FakeBucketAdminStoreChownBucketArgs, len(fake.chownBucketArgsForCall))
+	copy(args, fake.chownBucketArgsForCall)
+	return args
 }
 
 func (fake *FakeBucketAdminStore) ChownBucketReturns(result1 error) {
@@ -348,10 +389,7 @@ func (fake *FakeBucketAdminStore) ChownBucketReturnsOnCall(i int, result1 error)
 func (fake *FakeBucketAdminStore) IndexStats(arg1 context.Context, arg2 *op.BucketRecord) (op.BucketIndexStats, error) {
 	fake.indexStatsMutex.Lock()
 	ret, specificReturn := fake.indexStatsReturnsOnCall[len(fake.indexStatsArgsForCall)]
-	fake.indexStatsArgsForCall = append(fake.indexStatsArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-	}{arg1, arg2})
+	fake.indexStatsArgsForCall = append(fake.indexStatsArgsForCall, FakeBucketAdminStoreIndexStatsArgs{arg1, arg2})
 	stub := fake.IndexStatsStub
 	fakeReturns := fake.indexStatsReturns
 	fake.recordInvocation("IndexStats", []interface{}{arg1, arg2})
@@ -381,7 +419,15 @@ func (fake *FakeBucketAdminStore) IndexStatsArgsForCall(i int) (context.Context,
 	fake.indexStatsMutex.RLock()
 	defer fake.indexStatsMutex.RUnlock()
 	argsForCall := fake.indexStatsArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeBucketAdminStore) IndexStatsArgs() []FakeBucketAdminStoreIndexStatsArgs {
+	fake.indexStatsMutex.RLock()
+	defer fake.indexStatsMutex.RUnlock()
+	args := make([]FakeBucketAdminStoreIndexStatsArgs, len(fake.indexStatsArgsForCall))
+	copy(args, fake.indexStatsArgsForCall)
+	return args
 }
 
 func (fake *FakeBucketAdminStore) IndexStatsReturns(result1 op.BucketIndexStats, result2 error) {
@@ -413,10 +459,7 @@ func (fake *FakeBucketAdminStore) IndexStatsReturnsOnCall(i int, result1 op.Buck
 func (fake *FakeBucketAdminStore) PurgeBypassGC(arg1 context.Context, arg2 *op.BucketRecord) error {
 	fake.purgeBypassGCMutex.Lock()
 	ret, specificReturn := fake.purgeBypassGCReturnsOnCall[len(fake.purgeBypassGCArgsForCall)]
-	fake.purgeBypassGCArgsForCall = append(fake.purgeBypassGCArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-	}{arg1, arg2})
+	fake.purgeBypassGCArgsForCall = append(fake.purgeBypassGCArgsForCall, FakeBucketAdminStorePurgeBypassGCArgs{arg1, arg2})
 	stub := fake.PurgeBypassGCStub
 	fakeReturns := fake.purgeBypassGCReturns
 	fake.recordInvocation("PurgeBypassGC", []interface{}{arg1, arg2})
@@ -446,7 +489,15 @@ func (fake *FakeBucketAdminStore) PurgeBypassGCArgsForCall(i int) (context.Conte
 	fake.purgeBypassGCMutex.RLock()
 	defer fake.purgeBypassGCMutex.RUnlock()
 	argsForCall := fake.purgeBypassGCArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeBucketAdminStore) PurgeBypassGCArgs() []FakeBucketAdminStorePurgeBypassGCArgs {
+	fake.purgeBypassGCMutex.RLock()
+	defer fake.purgeBypassGCMutex.RUnlock()
+	args := make([]FakeBucketAdminStorePurgeBypassGCArgs, len(fake.purgeBypassGCArgsForCall))
+	copy(args, fake.purgeBypassGCArgsForCall)
+	return args
 }
 
 func (fake *FakeBucketAdminStore) PurgeBypassGCReturns(result1 error) {
@@ -475,10 +526,7 @@ func (fake *FakeBucketAdminStore) PurgeBypassGCReturnsOnCall(i int, result1 erro
 func (fake *FakeBucketAdminStore) RebuildIndex(arg1 context.Context, arg2 *op.BucketRecord) error {
 	fake.rebuildIndexMutex.Lock()
 	ret, specificReturn := fake.rebuildIndexReturnsOnCall[len(fake.rebuildIndexArgsForCall)]
-	fake.rebuildIndexArgsForCall = append(fake.rebuildIndexArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-	}{arg1, arg2})
+	fake.rebuildIndexArgsForCall = append(fake.rebuildIndexArgsForCall, FakeBucketAdminStoreRebuildIndexArgs{arg1, arg2})
 	stub := fake.RebuildIndexStub
 	fakeReturns := fake.rebuildIndexReturns
 	fake.recordInvocation("RebuildIndex", []interface{}{arg1, arg2})
@@ -508,7 +556,15 @@ func (fake *FakeBucketAdminStore) RebuildIndexArgsForCall(i int) (context.Contex
 	fake.rebuildIndexMutex.RLock()
 	defer fake.rebuildIndexMutex.RUnlock()
 	argsForCall := fake.rebuildIndexArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeBucketAdminStore) RebuildIndexArgs() []FakeBucketAdminStoreRebuildIndexArgs {
+	fake.rebuildIndexMutex.RLock()
+	defer fake.rebuildIndexMutex.RUnlock()
+	args := make([]FakeBucketAdminStoreRebuildIndexArgs, len(fake.rebuildIndexArgsForCall))
+	copy(args, fake.rebuildIndexArgsForCall)
+	return args
 }
 
 func (fake *FakeBucketAdminStore) RebuildIndexReturns(result1 error) {
@@ -537,11 +593,7 @@ func (fake *FakeBucketAdminStore) RebuildIndexReturnsOnCall(i int, result1 error
 func (fake *FakeBucketAdminStore) RemoveDanglingEntryPoint(arg1 context.Context, arg2 string, arg3 string) error {
 	fake.removeDanglingEntryPointMutex.Lock()
 	ret, specificReturn := fake.removeDanglingEntryPointReturnsOnCall[len(fake.removeDanglingEntryPointArgsForCall)]
-	fake.removeDanglingEntryPointArgsForCall = append(fake.removeDanglingEntryPointArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-	}{arg1, arg2, arg3})
+	fake.removeDanglingEntryPointArgsForCall = append(fake.removeDanglingEntryPointArgsForCall, FakeBucketAdminStoreRemoveDanglingEntryPointArgs{arg1, arg2, arg3})
 	stub := fake.RemoveDanglingEntryPointStub
 	fakeReturns := fake.removeDanglingEntryPointReturns
 	fake.recordInvocation("RemoveDanglingEntryPoint", []interface{}{arg1, arg2, arg3})
@@ -571,7 +623,15 @@ func (fake *FakeBucketAdminStore) RemoveDanglingEntryPointArgsForCall(i int) (co
 	fake.removeDanglingEntryPointMutex.RLock()
 	defer fake.removeDanglingEntryPointMutex.RUnlock()
 	argsForCall := fake.removeDanglingEntryPointArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeBucketAdminStore) RemoveDanglingEntryPointArgs() []FakeBucketAdminStoreRemoveDanglingEntryPointArgs {
+	fake.removeDanglingEntryPointMutex.RLock()
+	defer fake.removeDanglingEntryPointMutex.RUnlock()
+	args := make([]FakeBucketAdminStoreRemoveDanglingEntryPointArgs, len(fake.removeDanglingEntryPointArgsForCall))
+	copy(args, fake.removeDanglingEntryPointArgsForCall)
+	return args
 }
 
 func (fake *FakeBucketAdminStore) RemoveDanglingEntryPointReturns(result1 error) {
@@ -605,11 +665,7 @@ func (fake *FakeBucketAdminStore) RemoveIndexEntries(arg1 context.Context, arg2 
 	}
 	fake.removeIndexEntriesMutex.Lock()
 	ret, specificReturn := fake.removeIndexEntriesReturnsOnCall[len(fake.removeIndexEntriesArgsForCall)]
-	fake.removeIndexEntriesArgsForCall = append(fake.removeIndexEntriesArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 []meta.ObjKey
-	}{arg1, arg2, arg3Copy})
+	fake.removeIndexEntriesArgsForCall = append(fake.removeIndexEntriesArgsForCall, FakeBucketAdminStoreRemoveIndexEntriesArgs{arg1, arg2, arg3Copy})
 	stub := fake.RemoveIndexEntriesStub
 	fakeReturns := fake.removeIndexEntriesReturns
 	fake.recordInvocation("RemoveIndexEntries", []interface{}{arg1, arg2, arg3Copy})
@@ -639,7 +695,15 @@ func (fake *FakeBucketAdminStore) RemoveIndexEntriesArgsForCall(i int) (context.
 	fake.removeIndexEntriesMutex.RLock()
 	defer fake.removeIndexEntriesMutex.RUnlock()
 	argsForCall := fake.removeIndexEntriesArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeBucketAdminStore) RemoveIndexEntriesArgs() []FakeBucketAdminStoreRemoveIndexEntriesArgs {
+	fake.removeIndexEntriesMutex.RLock()
+	defer fake.removeIndexEntriesMutex.RUnlock()
+	args := make([]FakeBucketAdminStoreRemoveIndexEntriesArgs, len(fake.removeIndexEntriesArgsForCall))
+	copy(args, fake.removeIndexEntriesArgsForCall)
+	return args
 }
 
 func (fake *FakeBucketAdminStore) RemoveIndexEntriesReturns(result1 error) {
@@ -668,10 +732,7 @@ func (fake *FakeBucketAdminStore) RemoveIndexEntriesReturnsOnCall(i int, result1
 func (fake *FakeBucketAdminStore) SyncOwnerStats(arg1 context.Context, arg2 meta.Owner) error {
 	fake.syncOwnerStatsMutex.Lock()
 	ret, specificReturn := fake.syncOwnerStatsReturnsOnCall[len(fake.syncOwnerStatsArgsForCall)]
-	fake.syncOwnerStatsArgsForCall = append(fake.syncOwnerStatsArgsForCall, struct {
-		arg1 context.Context
-		arg2 meta.Owner
-	}{arg1, arg2})
+	fake.syncOwnerStatsArgsForCall = append(fake.syncOwnerStatsArgsForCall, FakeBucketAdminStoreSyncOwnerStatsArgs{arg1, arg2})
 	stub := fake.SyncOwnerStatsStub
 	fakeReturns := fake.syncOwnerStatsReturns
 	fake.recordInvocation("SyncOwnerStats", []interface{}{arg1, arg2})
@@ -701,7 +762,15 @@ func (fake *FakeBucketAdminStore) SyncOwnerStatsArgsForCall(i int) (context.Cont
 	fake.syncOwnerStatsMutex.RLock()
 	defer fake.syncOwnerStatsMutex.RUnlock()
 	argsForCall := fake.syncOwnerStatsArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeBucketAdminStore) SyncOwnerStatsArgs() []FakeBucketAdminStoreSyncOwnerStatsArgs {
+	fake.syncOwnerStatsMutex.RLock()
+	defer fake.syncOwnerStatsMutex.RUnlock()
+	args := make([]FakeBucketAdminStoreSyncOwnerStatsArgs, len(fake.syncOwnerStatsArgsForCall))
+	copy(args, fake.syncOwnerStatsArgsForCall)
+	return args
 }
 
 func (fake *FakeBucketAdminStore) SyncOwnerStatsReturns(result1 error) {
@@ -730,11 +799,7 @@ func (fake *FakeBucketAdminStore) SyncOwnerStatsReturnsOnCall(i int, result1 err
 func (fake *FakeBucketAdminStore) UnlinkBucketOwner(arg1 context.Context, arg2 *op.BucketRecord, arg3 meta.Owner) error {
 	fake.unlinkBucketOwnerMutex.Lock()
 	ret, specificReturn := fake.unlinkBucketOwnerReturnsOnCall[len(fake.unlinkBucketOwnerArgsForCall)]
-	fake.unlinkBucketOwnerArgsForCall = append(fake.unlinkBucketOwnerArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 meta.Owner
-	}{arg1, arg2, arg3})
+	fake.unlinkBucketOwnerArgsForCall = append(fake.unlinkBucketOwnerArgsForCall, FakeBucketAdminStoreUnlinkBucketOwnerArgs{arg1, arg2, arg3})
 	stub := fake.UnlinkBucketOwnerStub
 	fakeReturns := fake.unlinkBucketOwnerReturns
 	fake.recordInvocation("UnlinkBucketOwner", []interface{}{arg1, arg2, arg3})
@@ -764,7 +829,15 @@ func (fake *FakeBucketAdminStore) UnlinkBucketOwnerArgsForCall(i int) (context.C
 	fake.unlinkBucketOwnerMutex.RLock()
 	defer fake.unlinkBucketOwnerMutex.RUnlock()
 	argsForCall := fake.unlinkBucketOwnerArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeBucketAdminStore) UnlinkBucketOwnerArgs() []FakeBucketAdminStoreUnlinkBucketOwnerArgs {
+	fake.unlinkBucketOwnerMutex.RLock()
+	defer fake.unlinkBucketOwnerMutex.RUnlock()
+	args := make([]FakeBucketAdminStoreUnlinkBucketOwnerArgs, len(fake.unlinkBucketOwnerArgsForCall))
+	copy(args, fake.unlinkBucketOwnerArgsForCall)
+	return args
 }
 
 func (fake *FakeBucketAdminStore) UnlinkBucketOwnerReturns(result1 error) {
@@ -800,9 +873,18 @@ func (fake *FakeBucketAdminStore) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeBucketAdminStore) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeBucketAdminStore) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}

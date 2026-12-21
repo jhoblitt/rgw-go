@@ -12,11 +12,8 @@ import (
 type FakeProbe struct {
 	SizeStub        func(context.Context, meta.ObjKey) (uint64, error)
 	sizeMutex       sync.RWMutex
-	sizeArgsForCall []struct {
-		arg1 context.Context
-		arg2 meta.ObjKey
-	}
-	sizeReturns struct {
+	sizeArgsForCall []FakeProbeSizeArgs
+	sizeReturns     struct {
 		result1 uint64
 		result2 error
 	}
@@ -26,11 +23,8 @@ type FakeProbe struct {
 	}
 	TagsStub        func(context.Context, meta.ObjKey) ([]byte, error)
 	tagsMutex       sync.RWMutex
-	tagsArgsForCall []struct {
-		arg1 context.Context
-		arg2 meta.ObjKey
-	}
-	tagsReturns struct {
+	tagsArgsForCall []FakeProbeTagsArgs
+	tagsReturns     struct {
 		result1 []byte
 		result2 error
 	}
@@ -40,27 +34,40 @@ type FakeProbe struct {
 	}
 	VerifyDeleteStub        func(context.Context, meta.ObjKey) error
 	verifyDeleteMutex       sync.RWMutex
-	verifyDeleteArgsForCall []struct {
-		arg1 context.Context
-		arg2 meta.ObjKey
-	}
-	verifyDeleteReturns struct {
+	verifyDeleteArgsForCall []FakeProbeVerifyDeleteArgs
+	verifyDeleteReturns     struct {
 		result1 error
 	}
 	verifyDeleteReturnsOnCall map[int]struct {
 		result1 error
 	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
+}
+
+// FakeProbeSizeArgs holds the arguments of one call to Size.
+type FakeProbeSizeArgs struct {
+	Arg1 context.Context
+	Arg2 meta.ObjKey
+}
+
+// FakeProbeTagsArgs holds the arguments of one call to Tags.
+type FakeProbeTagsArgs struct {
+	Arg1 context.Context
+	Arg2 meta.ObjKey
+}
+
+// FakeProbeVerifyDeleteArgs holds the arguments of one call to VerifyDelete.
+type FakeProbeVerifyDeleteArgs struct {
+	Arg1 context.Context
+	Arg2 meta.ObjKey
 }
 
 func (fake *FakeProbe) Size(arg1 context.Context, arg2 meta.ObjKey) (uint64, error) {
 	fake.sizeMutex.Lock()
 	ret, specificReturn := fake.sizeReturnsOnCall[len(fake.sizeArgsForCall)]
-	fake.sizeArgsForCall = append(fake.sizeArgsForCall, struct {
-		arg1 context.Context
-		arg2 meta.ObjKey
-	}{arg1, arg2})
+	fake.sizeArgsForCall = append(fake.sizeArgsForCall, FakeProbeSizeArgs{arg1, arg2})
 	stub := fake.SizeStub
 	fakeReturns := fake.sizeReturns
 	fake.recordInvocation("Size", []interface{}{arg1, arg2})
@@ -90,7 +97,15 @@ func (fake *FakeProbe) SizeArgsForCall(i int) (context.Context, meta.ObjKey) {
 	fake.sizeMutex.RLock()
 	defer fake.sizeMutex.RUnlock()
 	argsForCall := fake.sizeArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeProbe) SizeArgs() []FakeProbeSizeArgs {
+	fake.sizeMutex.RLock()
+	defer fake.sizeMutex.RUnlock()
+	args := make([]FakeProbeSizeArgs, len(fake.sizeArgsForCall))
+	copy(args, fake.sizeArgsForCall)
+	return args
 }
 
 func (fake *FakeProbe) SizeReturns(result1 uint64, result2 error) {
@@ -122,10 +137,7 @@ func (fake *FakeProbe) SizeReturnsOnCall(i int, result1 uint64, result2 error) {
 func (fake *FakeProbe) Tags(arg1 context.Context, arg2 meta.ObjKey) ([]byte, error) {
 	fake.tagsMutex.Lock()
 	ret, specificReturn := fake.tagsReturnsOnCall[len(fake.tagsArgsForCall)]
-	fake.tagsArgsForCall = append(fake.tagsArgsForCall, struct {
-		arg1 context.Context
-		arg2 meta.ObjKey
-	}{arg1, arg2})
+	fake.tagsArgsForCall = append(fake.tagsArgsForCall, FakeProbeTagsArgs{arg1, arg2})
 	stub := fake.TagsStub
 	fakeReturns := fake.tagsReturns
 	fake.recordInvocation("Tags", []interface{}{arg1, arg2})
@@ -155,7 +167,15 @@ func (fake *FakeProbe) TagsArgsForCall(i int) (context.Context, meta.ObjKey) {
 	fake.tagsMutex.RLock()
 	defer fake.tagsMutex.RUnlock()
 	argsForCall := fake.tagsArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeProbe) TagsArgs() []FakeProbeTagsArgs {
+	fake.tagsMutex.RLock()
+	defer fake.tagsMutex.RUnlock()
+	args := make([]FakeProbeTagsArgs, len(fake.tagsArgsForCall))
+	copy(args, fake.tagsArgsForCall)
+	return args
 }
 
 func (fake *FakeProbe) TagsReturns(result1 []byte, result2 error) {
@@ -187,10 +207,7 @@ func (fake *FakeProbe) TagsReturnsOnCall(i int, result1 []byte, result2 error) {
 func (fake *FakeProbe) VerifyDelete(arg1 context.Context, arg2 meta.ObjKey) error {
 	fake.verifyDeleteMutex.Lock()
 	ret, specificReturn := fake.verifyDeleteReturnsOnCall[len(fake.verifyDeleteArgsForCall)]
-	fake.verifyDeleteArgsForCall = append(fake.verifyDeleteArgsForCall, struct {
-		arg1 context.Context
-		arg2 meta.ObjKey
-	}{arg1, arg2})
+	fake.verifyDeleteArgsForCall = append(fake.verifyDeleteArgsForCall, FakeProbeVerifyDeleteArgs{arg1, arg2})
 	stub := fake.VerifyDeleteStub
 	fakeReturns := fake.verifyDeleteReturns
 	fake.recordInvocation("VerifyDelete", []interface{}{arg1, arg2})
@@ -220,7 +237,15 @@ func (fake *FakeProbe) VerifyDeleteArgsForCall(i int) (context.Context, meta.Obj
 	fake.verifyDeleteMutex.RLock()
 	defer fake.verifyDeleteMutex.RUnlock()
 	argsForCall := fake.verifyDeleteArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeProbe) VerifyDeleteArgs() []FakeProbeVerifyDeleteArgs {
+	fake.verifyDeleteMutex.RLock()
+	defer fake.verifyDeleteMutex.RUnlock()
+	args := make([]FakeProbeVerifyDeleteArgs, len(fake.verifyDeleteArgsForCall))
+	copy(args, fake.verifyDeleteArgsForCall)
+	return args
 }
 
 func (fake *FakeProbe) VerifyDeleteReturns(result1 error) {
@@ -256,9 +281,18 @@ func (fake *FakeProbe) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeProbe) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeProbe) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}

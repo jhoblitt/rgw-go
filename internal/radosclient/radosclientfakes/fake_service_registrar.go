@@ -10,12 +10,8 @@ import (
 type FakeServiceRegistrar struct {
 	ServiceRegisterStub        func(string, string, map[string]string) error
 	serviceRegisterMutex       sync.RWMutex
-	serviceRegisterArgsForCall []struct {
-		arg1 string
-		arg2 string
-		arg3 map[string]string
-	}
-	serviceRegisterReturns struct {
+	serviceRegisterArgsForCall []FakeServiceRegistrarServiceRegisterArgs
+	serviceRegisterReturns     struct {
 		result1 error
 	}
 	serviceRegisterReturnsOnCall map[int]struct {
@@ -23,27 +19,34 @@ type FakeServiceRegistrar struct {
 	}
 	ServiceUpdateStatusStub        func(map[string]string) error
 	serviceUpdateStatusMutex       sync.RWMutex
-	serviceUpdateStatusArgsForCall []struct {
-		arg1 map[string]string
-	}
-	serviceUpdateStatusReturns struct {
+	serviceUpdateStatusArgsForCall []FakeServiceRegistrarServiceUpdateStatusArgs
+	serviceUpdateStatusReturns     struct {
 		result1 error
 	}
 	serviceUpdateStatusReturnsOnCall map[int]struct {
 		result1 error
 	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
+}
+
+// FakeServiceRegistrarServiceRegisterArgs holds the arguments of one call to ServiceRegister.
+type FakeServiceRegistrarServiceRegisterArgs struct {
+	Arg1 string
+	Arg2 string
+	Arg3 map[string]string
+}
+
+// FakeServiceRegistrarServiceUpdateStatusArgs holds the arguments of one call to ServiceUpdateStatus.
+type FakeServiceRegistrarServiceUpdateStatusArgs struct {
+	Arg1 map[string]string
 }
 
 func (fake *FakeServiceRegistrar) ServiceRegister(arg1 string, arg2 string, arg3 map[string]string) error {
 	fake.serviceRegisterMutex.Lock()
 	ret, specificReturn := fake.serviceRegisterReturnsOnCall[len(fake.serviceRegisterArgsForCall)]
-	fake.serviceRegisterArgsForCall = append(fake.serviceRegisterArgsForCall, struct {
-		arg1 string
-		arg2 string
-		arg3 map[string]string
-	}{arg1, arg2, arg3})
+	fake.serviceRegisterArgsForCall = append(fake.serviceRegisterArgsForCall, FakeServiceRegistrarServiceRegisterArgs{arg1, arg2, arg3})
 	stub := fake.ServiceRegisterStub
 	fakeReturns := fake.serviceRegisterReturns
 	fake.recordInvocation("ServiceRegister", []interface{}{arg1, arg2, arg3})
@@ -73,7 +76,15 @@ func (fake *FakeServiceRegistrar) ServiceRegisterArgsForCall(i int) (string, str
 	fake.serviceRegisterMutex.RLock()
 	defer fake.serviceRegisterMutex.RUnlock()
 	argsForCall := fake.serviceRegisterArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeServiceRegistrar) ServiceRegisterArgs() []FakeServiceRegistrarServiceRegisterArgs {
+	fake.serviceRegisterMutex.RLock()
+	defer fake.serviceRegisterMutex.RUnlock()
+	args := make([]FakeServiceRegistrarServiceRegisterArgs, len(fake.serviceRegisterArgsForCall))
+	copy(args, fake.serviceRegisterArgsForCall)
+	return args
 }
 
 func (fake *FakeServiceRegistrar) ServiceRegisterReturns(result1 error) {
@@ -102,9 +113,7 @@ func (fake *FakeServiceRegistrar) ServiceRegisterReturnsOnCall(i int, result1 er
 func (fake *FakeServiceRegistrar) ServiceUpdateStatus(arg1 map[string]string) error {
 	fake.serviceUpdateStatusMutex.Lock()
 	ret, specificReturn := fake.serviceUpdateStatusReturnsOnCall[len(fake.serviceUpdateStatusArgsForCall)]
-	fake.serviceUpdateStatusArgsForCall = append(fake.serviceUpdateStatusArgsForCall, struct {
-		arg1 map[string]string
-	}{arg1})
+	fake.serviceUpdateStatusArgsForCall = append(fake.serviceUpdateStatusArgsForCall, FakeServiceRegistrarServiceUpdateStatusArgs{arg1})
 	stub := fake.ServiceUpdateStatusStub
 	fakeReturns := fake.serviceUpdateStatusReturns
 	fake.recordInvocation("ServiceUpdateStatus", []interface{}{arg1})
@@ -134,7 +143,15 @@ func (fake *FakeServiceRegistrar) ServiceUpdateStatusArgsForCall(i int) map[stri
 	fake.serviceUpdateStatusMutex.RLock()
 	defer fake.serviceUpdateStatusMutex.RUnlock()
 	argsForCall := fake.serviceUpdateStatusArgsForCall[i]
-	return argsForCall.arg1
+	return argsForCall.Arg1
+}
+
+func (fake *FakeServiceRegistrar) ServiceUpdateStatusArgs() []FakeServiceRegistrarServiceUpdateStatusArgs {
+	fake.serviceUpdateStatusMutex.RLock()
+	defer fake.serviceUpdateStatusMutex.RUnlock()
+	args := make([]FakeServiceRegistrarServiceUpdateStatusArgs, len(fake.serviceUpdateStatusArgsForCall))
+	copy(args, fake.serviceUpdateStatusArgsForCall)
+	return args
 }
 
 func (fake *FakeServiceRegistrar) ServiceUpdateStatusReturns(result1 error) {
@@ -170,9 +187,18 @@ func (fake *FakeServiceRegistrar) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeServiceRegistrar) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeServiceRegistrar) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}

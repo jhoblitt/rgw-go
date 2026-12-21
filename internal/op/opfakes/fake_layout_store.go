@@ -11,11 +11,8 @@ import (
 type FakeLayoutStore struct {
 	ObjectLayoutStub        func(context.Context, *op.ObjectState) (op.LayoutDocument, error)
 	objectLayoutMutex       sync.RWMutex
-	objectLayoutArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.ObjectState
-	}
-	objectLayoutReturns struct {
+	objectLayoutArgsForCall []FakeLayoutStoreObjectLayoutArgs
+	objectLayoutReturns     struct {
 		result1 op.LayoutDocument
 		result2 error
 	}
@@ -24,16 +21,20 @@ type FakeLayoutStore struct {
 		result2 error
 	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
+}
+
+// FakeLayoutStoreObjectLayoutArgs holds the arguments of one call to ObjectLayout.
+type FakeLayoutStoreObjectLayoutArgs struct {
+	Arg1 context.Context
+	Arg2 *op.ObjectState
 }
 
 func (fake *FakeLayoutStore) ObjectLayout(arg1 context.Context, arg2 *op.ObjectState) (op.LayoutDocument, error) {
 	fake.objectLayoutMutex.Lock()
 	ret, specificReturn := fake.objectLayoutReturnsOnCall[len(fake.objectLayoutArgsForCall)]
-	fake.objectLayoutArgsForCall = append(fake.objectLayoutArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.ObjectState
-	}{arg1, arg2})
+	fake.objectLayoutArgsForCall = append(fake.objectLayoutArgsForCall, FakeLayoutStoreObjectLayoutArgs{arg1, arg2})
 	stub := fake.ObjectLayoutStub
 	fakeReturns := fake.objectLayoutReturns
 	fake.recordInvocation("ObjectLayout", []interface{}{arg1, arg2})
@@ -63,7 +64,15 @@ func (fake *FakeLayoutStore) ObjectLayoutArgsForCall(i int) (context.Context, *o
 	fake.objectLayoutMutex.RLock()
 	defer fake.objectLayoutMutex.RUnlock()
 	argsForCall := fake.objectLayoutArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeLayoutStore) ObjectLayoutArgs() []FakeLayoutStoreObjectLayoutArgs {
+	fake.objectLayoutMutex.RLock()
+	defer fake.objectLayoutMutex.RUnlock()
+	args := make([]FakeLayoutStoreObjectLayoutArgs, len(fake.objectLayoutArgsForCall))
+	copy(args, fake.objectLayoutArgsForCall)
+	return args
 }
 
 func (fake *FakeLayoutStore) ObjectLayoutReturns(result1 op.LayoutDocument, result2 error) {
@@ -102,9 +111,18 @@ func (fake *FakeLayoutStore) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeLayoutStore) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeLayoutStore) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}

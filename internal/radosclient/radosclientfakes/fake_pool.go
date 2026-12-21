@@ -12,14 +12,8 @@ import (
 type FakePool struct {
 	BreakLockStub        func(context.Context, string, string, string, string) error
 	breakLockMutex       sync.RWMutex
-	breakLockArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-		arg4 string
-		arg5 string
-	}
-	breakLockReturns struct {
+	breakLockArgsForCall []FakePoolBreakLockArgs
+	breakLockReturns     struct {
 		result1 error
 	}
 	breakLockReturnsOnCall map[int]struct {
@@ -27,9 +21,8 @@ type FakePool struct {
 	}
 	CloseStub        func() error
 	closeMutex       sync.RWMutex
-	closeArgsForCall []struct {
-	}
-	closeReturns struct {
+	closeArgsForCall []struct{}
+	closeReturns     struct {
 		result1 error
 	}
 	closeReturnsOnCall map[int]struct {
@@ -37,9 +30,8 @@ type FakePool struct {
 	}
 	IDStub        func() int64
 	iDMutex       sync.RWMutex
-	iDArgsForCall []struct {
-	}
-	iDReturns struct {
+	iDArgsForCall []struct{}
+	iDReturns     struct {
 		result1 int64
 	}
 	iDReturnsOnCall map[int]struct {
@@ -47,12 +39,8 @@ type FakePool struct {
 	}
 	ListLockersStub        func(context.Context, string, string) ([]radosclient.Locker, error)
 	listLockersMutex       sync.RWMutex
-	listLockersArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-	}
-	listLockersReturns struct {
+	listLockersArgsForCall []FakePoolListLockersArgs
+	listLockersReturns     struct {
 		result1 []radosclient.Locker
 		result2 error
 	}
@@ -62,11 +50,8 @@ type FakePool struct {
 	}
 	ListObjectsStub        func(context.Context, func(oid string, locator string) error) error
 	listObjectsMutex       sync.RWMutex
-	listObjectsArgsForCall []struct {
-		arg1 context.Context
-		arg2 func(oid string, locator string) error
-	}
-	listObjectsReturns struct {
+	listObjectsArgsForCall []FakePoolListObjectsArgs
+	listObjectsReturns     struct {
 		result1 error
 	}
 	listObjectsReturnsOnCall map[int]struct {
@@ -74,13 +59,8 @@ type FakePool struct {
 	}
 	ListObjectsFromStub        func(context.Context, string, int, func(oid string, locator string) error) (string, bool, error)
 	listObjectsFromMutex       sync.RWMutex
-	listObjectsFromArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-		arg3 int
-		arg4 func(oid string, locator string) error
-	}
-	listObjectsFromReturns struct {
+	listObjectsFromArgsForCall []FakePoolListObjectsFromArgs
+	listObjectsFromReturns     struct {
 		result1 string
 		result2 bool
 		result3 error
@@ -92,16 +72,8 @@ type FakePool struct {
 	}
 	LockExclusiveStub        func(context.Context, string, string, string, string, time.Duration, radosclient.LockFlags) error
 	lockExclusiveMutex       sync.RWMutex
-	lockExclusiveArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-		arg4 string
-		arg5 string
-		arg6 time.Duration
-		arg7 radosclient.LockFlags
-	}
-	lockExclusiveReturns struct {
+	lockExclusiveArgsForCall []FakePoolLockExclusiveArgs
+	lockExclusiveReturns     struct {
 		result1 error
 	}
 	lockExclusiveReturnsOnCall map[int]struct {
@@ -109,17 +81,8 @@ type FakePool struct {
 	}
 	LockSharedStub        func(context.Context, string, string, string, string, string, time.Duration, radosclient.LockFlags) error
 	lockSharedMutex       sync.RWMutex
-	lockSharedArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-		arg4 string
-		arg5 string
-		arg6 string
-		arg7 time.Duration
-		arg8 radosclient.LockFlags
-	}
-	lockSharedReturns struct {
+	lockSharedArgsForCall []FakePoolLockSharedArgs
+	lockSharedReturns     struct {
 		result1 error
 	}
 	lockSharedReturnsOnCall map[int]struct {
@@ -127,9 +90,8 @@ type FakePool struct {
 	}
 	NameStub        func() string
 	nameMutex       sync.RWMutex
-	nameArgsForCall []struct {
-	}
-	nameReturns struct {
+	nameArgsForCall []struct{}
+	nameReturns     struct {
 		result1 string
 	}
 	nameReturnsOnCall map[int]struct {
@@ -137,9 +99,8 @@ type FakePool struct {
 	}
 	NamespaceStub        func() string
 	namespaceMutex       sync.RWMutex
-	namespaceArgsForCall []struct {
-	}
-	namespaceReturns struct {
+	namespaceArgsForCall []struct{}
+	namespaceReturns     struct {
 		result1 string
 	}
 	namespaceReturnsOnCall map[int]struct {
@@ -147,13 +108,8 @@ type FakePool struct {
 	}
 	NotifyStub        func(context.Context, string, []byte, time.Duration) ([]radosclient.NotifyAck, error)
 	notifyMutex       sync.RWMutex
-	notifyArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-		arg3 []byte
-		arg4 time.Duration
-	}
-	notifyReturns struct {
+	notifyArgsForCall []FakePoolNotifyArgs
+	notifyReturns     struct {
 		result1 []radosclient.NotifyAck
 		result2 error
 	}
@@ -163,13 +119,8 @@ type FakePool struct {
 	}
 	ReadStub        func(context.Context, string, *radosclient.ReadOp, radosclient.OpFlags) (uint64, error)
 	readMutex       sync.RWMutex
-	readArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-		arg3 *radosclient.ReadOp
-		arg4 radosclient.OpFlags
-	}
-	readReturns struct {
+	readArgsForCall []FakePoolReadArgs
+	readReturns     struct {
 		result1 uint64
 		result2 error
 	}
@@ -179,10 +130,8 @@ type FakePool struct {
 	}
 	RequiredAlignmentStub        func(context.Context) (uint64, error)
 	requiredAlignmentMutex       sync.RWMutex
-	requiredAlignmentArgsForCall []struct {
-		arg1 context.Context
-	}
-	requiredAlignmentReturns struct {
+	requiredAlignmentArgsForCall []FakePoolRequiredAlignmentArgs
+	requiredAlignmentReturns     struct {
 		result1 uint64
 		result2 error
 	}
@@ -192,13 +141,8 @@ type FakePool struct {
 	}
 	UnlockStub        func(context.Context, string, string, string) error
 	unlockMutex       sync.RWMutex
-	unlockArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-		arg4 string
-	}
-	unlockReturns struct {
+	unlockArgsForCall []FakePoolUnlockArgs
+	unlockReturns     struct {
 		result1 error
 	}
 	unlockReturnsOnCall map[int]struct {
@@ -206,12 +150,8 @@ type FakePool struct {
 	}
 	WatchStub        func(context.Context, string, func(notifyID uint64, notifierID uint64, payload []byte)) (radosclient.Watch, error)
 	watchMutex       sync.RWMutex
-	watchArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-		arg3 func(notifyID uint64, notifierID uint64, payload []byte)
-	}
-	watchReturns struct {
+	watchArgsForCall []FakePoolWatchArgs
+	watchReturns     struct {
 		result1 radosclient.Watch
 		result2 error
 	}
@@ -221,10 +161,8 @@ type FakePool struct {
 	}
 	WithLocatorStub        func(string) radosclient.Pool
 	withLocatorMutex       sync.RWMutex
-	withLocatorArgsForCall []struct {
-		arg1 string
-	}
-	withLocatorReturns struct {
+	withLocatorArgsForCall []FakePoolWithLocatorArgs
+	withLocatorReturns     struct {
 		result1 radosclient.Pool
 	}
 	withLocatorReturnsOnCall map[int]struct {
@@ -232,13 +170,8 @@ type FakePool struct {
 	}
 	WriteStub        func(context.Context, string, *radosclient.WriteOp, radosclient.OpFlags) (uint64, error)
 	writeMutex       sync.RWMutex
-	writeArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-		arg3 *radosclient.WriteOp
-		arg4 radosclient.OpFlags
-	}
-	writeReturns struct {
+	writeArgsForCall []FakePoolWriteArgs
+	writeReturns     struct {
 		result1 uint64
 		result2 error
 	}
@@ -247,19 +180,116 @@ type FakePool struct {
 		result2 error
 	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
+}
+
+// FakePoolBreakLockArgs holds the arguments of one call to BreakLock.
+type FakePoolBreakLockArgs struct {
+	Arg1 context.Context
+	Arg2 string
+	Arg3 string
+	Arg4 string
+	Arg5 string
+}
+
+// FakePoolListLockersArgs holds the arguments of one call to ListLockers.
+type FakePoolListLockersArgs struct {
+	Arg1 context.Context
+	Arg2 string
+	Arg3 string
+}
+
+// FakePoolListObjectsArgs holds the arguments of one call to ListObjects.
+type FakePoolListObjectsArgs struct {
+	Arg1 context.Context
+	Arg2 func(oid string, locator string) error
+}
+
+// FakePoolListObjectsFromArgs holds the arguments of one call to ListObjectsFrom.
+type FakePoolListObjectsFromArgs struct {
+	Arg1 context.Context
+	Arg2 string
+	Arg3 int
+	Arg4 func(oid string, locator string) error
+}
+
+// FakePoolLockExclusiveArgs holds the arguments of one call to LockExclusive.
+type FakePoolLockExclusiveArgs struct {
+	Arg1 context.Context
+	Arg2 string
+	Arg3 string
+	Arg4 string
+	Arg5 string
+	Arg6 time.Duration
+	Arg7 radosclient.LockFlags
+}
+
+// FakePoolLockSharedArgs holds the arguments of one call to LockShared.
+type FakePoolLockSharedArgs struct {
+	Arg1 context.Context
+	Arg2 string
+	Arg3 string
+	Arg4 string
+	Arg5 string
+	Arg6 string
+	Arg7 time.Duration
+	Arg8 radosclient.LockFlags
+}
+
+// FakePoolNotifyArgs holds the arguments of one call to Notify.
+type FakePoolNotifyArgs struct {
+	Arg1 context.Context
+	Arg2 string
+	Arg3 []byte
+	Arg4 time.Duration
+}
+
+// FakePoolReadArgs holds the arguments of one call to Read.
+type FakePoolReadArgs struct {
+	Arg1 context.Context
+	Arg2 string
+	Arg3 *radosclient.ReadOp
+	Arg4 radosclient.OpFlags
+}
+
+// FakePoolRequiredAlignmentArgs holds the arguments of one call to RequiredAlignment.
+type FakePoolRequiredAlignmentArgs struct {
+	Arg1 context.Context
+}
+
+// FakePoolUnlockArgs holds the arguments of one call to Unlock.
+type FakePoolUnlockArgs struct {
+	Arg1 context.Context
+	Arg2 string
+	Arg3 string
+	Arg4 string
+}
+
+// FakePoolWatchArgs holds the arguments of one call to Watch.
+type FakePoolWatchArgs struct {
+	Arg1 context.Context
+	Arg2 string
+	Arg3 func(notifyID uint64, notifierID uint64, payload []byte)
+}
+
+// FakePoolWithLocatorArgs holds the arguments of one call to WithLocator.
+type FakePoolWithLocatorArgs struct {
+	Arg1 string
+}
+
+// FakePoolWriteArgs holds the arguments of one call to Write.
+type FakePoolWriteArgs struct {
+	Arg1 context.Context
+	Arg2 string
+	Arg3 *radosclient.WriteOp
+	Arg4 radosclient.OpFlags
 }
 
 func (fake *FakePool) BreakLock(arg1 context.Context, arg2 string, arg3 string, arg4 string, arg5 string) error {
 	fake.breakLockMutex.Lock()
 	ret, specificReturn := fake.breakLockReturnsOnCall[len(fake.breakLockArgsForCall)]
-	fake.breakLockArgsForCall = append(fake.breakLockArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-		arg4 string
-		arg5 string
-	}{arg1, arg2, arg3, arg4, arg5})
+	fake.breakLockArgsForCall = append(fake.breakLockArgsForCall, FakePoolBreakLockArgs{arg1, arg2, arg3, arg4, arg5})
 	stub := fake.BreakLockStub
 	fakeReturns := fake.breakLockReturns
 	fake.recordInvocation("BreakLock", []interface{}{arg1, arg2, arg3, arg4, arg5})
@@ -289,7 +319,15 @@ func (fake *FakePool) BreakLockArgsForCall(i int) (context.Context, string, stri
 	fake.breakLockMutex.RLock()
 	defer fake.breakLockMutex.RUnlock()
 	argsForCall := fake.breakLockArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4, argsForCall.arg5
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4, argsForCall.Arg5
+}
+
+func (fake *FakePool) BreakLockArgs() []FakePoolBreakLockArgs {
+	fake.breakLockMutex.RLock()
+	defer fake.breakLockMutex.RUnlock()
+	args := make([]FakePoolBreakLockArgs, len(fake.breakLockArgsForCall))
+	copy(args, fake.breakLockArgsForCall)
+	return args
 }
 
 func (fake *FakePool) BreakLockReturns(result1 error) {
@@ -318,8 +356,7 @@ func (fake *FakePool) BreakLockReturnsOnCall(i int, result1 error) {
 func (fake *FakePool) Close() error {
 	fake.closeMutex.Lock()
 	ret, specificReturn := fake.closeReturnsOnCall[len(fake.closeArgsForCall)]
-	fake.closeArgsForCall = append(fake.closeArgsForCall, struct {
-	}{})
+	fake.closeArgsForCall = append(fake.closeArgsForCall, struct{}{})
 	stub := fake.CloseStub
 	fakeReturns := fake.closeReturns
 	fake.recordInvocation("Close", []interface{}{})
@@ -371,8 +408,7 @@ func (fake *FakePool) CloseReturnsOnCall(i int, result1 error) {
 func (fake *FakePool) ID() int64 {
 	fake.iDMutex.Lock()
 	ret, specificReturn := fake.iDReturnsOnCall[len(fake.iDArgsForCall)]
-	fake.iDArgsForCall = append(fake.iDArgsForCall, struct {
-	}{})
+	fake.iDArgsForCall = append(fake.iDArgsForCall, struct{}{})
 	stub := fake.IDStub
 	fakeReturns := fake.iDReturns
 	fake.recordInvocation("ID", []interface{}{})
@@ -424,11 +460,7 @@ func (fake *FakePool) IDReturnsOnCall(i int, result1 int64) {
 func (fake *FakePool) ListLockers(arg1 context.Context, arg2 string, arg3 string) ([]radosclient.Locker, error) {
 	fake.listLockersMutex.Lock()
 	ret, specificReturn := fake.listLockersReturnsOnCall[len(fake.listLockersArgsForCall)]
-	fake.listLockersArgsForCall = append(fake.listLockersArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-	}{arg1, arg2, arg3})
+	fake.listLockersArgsForCall = append(fake.listLockersArgsForCall, FakePoolListLockersArgs{arg1, arg2, arg3})
 	stub := fake.ListLockersStub
 	fakeReturns := fake.listLockersReturns
 	fake.recordInvocation("ListLockers", []interface{}{arg1, arg2, arg3})
@@ -458,7 +490,15 @@ func (fake *FakePool) ListLockersArgsForCall(i int) (context.Context, string, st
 	fake.listLockersMutex.RLock()
 	defer fake.listLockersMutex.RUnlock()
 	argsForCall := fake.listLockersArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakePool) ListLockersArgs() []FakePoolListLockersArgs {
+	fake.listLockersMutex.RLock()
+	defer fake.listLockersMutex.RUnlock()
+	args := make([]FakePoolListLockersArgs, len(fake.listLockersArgsForCall))
+	copy(args, fake.listLockersArgsForCall)
+	return args
 }
 
 func (fake *FakePool) ListLockersReturns(result1 []radosclient.Locker, result2 error) {
@@ -490,10 +530,7 @@ func (fake *FakePool) ListLockersReturnsOnCall(i int, result1 []radosclient.Lock
 func (fake *FakePool) ListObjects(arg1 context.Context, arg2 func(oid string, locator string) error) error {
 	fake.listObjectsMutex.Lock()
 	ret, specificReturn := fake.listObjectsReturnsOnCall[len(fake.listObjectsArgsForCall)]
-	fake.listObjectsArgsForCall = append(fake.listObjectsArgsForCall, struct {
-		arg1 context.Context
-		arg2 func(oid string, locator string) error
-	}{arg1, arg2})
+	fake.listObjectsArgsForCall = append(fake.listObjectsArgsForCall, FakePoolListObjectsArgs{arg1, arg2})
 	stub := fake.ListObjectsStub
 	fakeReturns := fake.listObjectsReturns
 	fake.recordInvocation("ListObjects", []interface{}{arg1, arg2})
@@ -523,7 +560,15 @@ func (fake *FakePool) ListObjectsArgsForCall(i int) (context.Context, func(oid s
 	fake.listObjectsMutex.RLock()
 	defer fake.listObjectsMutex.RUnlock()
 	argsForCall := fake.listObjectsArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakePool) ListObjectsArgs() []FakePoolListObjectsArgs {
+	fake.listObjectsMutex.RLock()
+	defer fake.listObjectsMutex.RUnlock()
+	args := make([]FakePoolListObjectsArgs, len(fake.listObjectsArgsForCall))
+	copy(args, fake.listObjectsArgsForCall)
+	return args
 }
 
 func (fake *FakePool) ListObjectsReturns(result1 error) {
@@ -552,12 +597,7 @@ func (fake *FakePool) ListObjectsReturnsOnCall(i int, result1 error) {
 func (fake *FakePool) ListObjectsFrom(arg1 context.Context, arg2 string, arg3 int, arg4 func(oid string, locator string) error) (string, bool, error) {
 	fake.listObjectsFromMutex.Lock()
 	ret, specificReturn := fake.listObjectsFromReturnsOnCall[len(fake.listObjectsFromArgsForCall)]
-	fake.listObjectsFromArgsForCall = append(fake.listObjectsFromArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-		arg3 int
-		arg4 func(oid string, locator string) error
-	}{arg1, arg2, arg3, arg4})
+	fake.listObjectsFromArgsForCall = append(fake.listObjectsFromArgsForCall, FakePoolListObjectsFromArgs{arg1, arg2, arg3, arg4})
 	stub := fake.ListObjectsFromStub
 	fakeReturns := fake.listObjectsFromReturns
 	fake.recordInvocation("ListObjectsFrom", []interface{}{arg1, arg2, arg3, arg4})
@@ -587,7 +627,15 @@ func (fake *FakePool) ListObjectsFromArgsForCall(i int) (context.Context, string
 	fake.listObjectsFromMutex.RLock()
 	defer fake.listObjectsFromMutex.RUnlock()
 	argsForCall := fake.listObjectsFromArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4
+}
+
+func (fake *FakePool) ListObjectsFromArgs() []FakePoolListObjectsFromArgs {
+	fake.listObjectsFromMutex.RLock()
+	defer fake.listObjectsFromMutex.RUnlock()
+	args := make([]FakePoolListObjectsFromArgs, len(fake.listObjectsFromArgsForCall))
+	copy(args, fake.listObjectsFromArgsForCall)
+	return args
 }
 
 func (fake *FakePool) ListObjectsFromReturns(result1 string, result2 bool, result3 error) {
@@ -622,15 +670,7 @@ func (fake *FakePool) ListObjectsFromReturnsOnCall(i int, result1 string, result
 func (fake *FakePool) LockExclusive(arg1 context.Context, arg2 string, arg3 string, arg4 string, arg5 string, arg6 time.Duration, arg7 radosclient.LockFlags) error {
 	fake.lockExclusiveMutex.Lock()
 	ret, specificReturn := fake.lockExclusiveReturnsOnCall[len(fake.lockExclusiveArgsForCall)]
-	fake.lockExclusiveArgsForCall = append(fake.lockExclusiveArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-		arg4 string
-		arg5 string
-		arg6 time.Duration
-		arg7 radosclient.LockFlags
-	}{arg1, arg2, arg3, arg4, arg5, arg6, arg7})
+	fake.lockExclusiveArgsForCall = append(fake.lockExclusiveArgsForCall, FakePoolLockExclusiveArgs{arg1, arg2, arg3, arg4, arg5, arg6, arg7})
 	stub := fake.LockExclusiveStub
 	fakeReturns := fake.lockExclusiveReturns
 	fake.recordInvocation("LockExclusive", []interface{}{arg1, arg2, arg3, arg4, arg5, arg6, arg7})
@@ -660,7 +700,15 @@ func (fake *FakePool) LockExclusiveArgsForCall(i int) (context.Context, string, 
 	fake.lockExclusiveMutex.RLock()
 	defer fake.lockExclusiveMutex.RUnlock()
 	argsForCall := fake.lockExclusiveArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4, argsForCall.arg5, argsForCall.arg6, argsForCall.arg7
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4, argsForCall.Arg5, argsForCall.Arg6, argsForCall.Arg7
+}
+
+func (fake *FakePool) LockExclusiveArgs() []FakePoolLockExclusiveArgs {
+	fake.lockExclusiveMutex.RLock()
+	defer fake.lockExclusiveMutex.RUnlock()
+	args := make([]FakePoolLockExclusiveArgs, len(fake.lockExclusiveArgsForCall))
+	copy(args, fake.lockExclusiveArgsForCall)
+	return args
 }
 
 func (fake *FakePool) LockExclusiveReturns(result1 error) {
@@ -689,16 +737,7 @@ func (fake *FakePool) LockExclusiveReturnsOnCall(i int, result1 error) {
 func (fake *FakePool) LockShared(arg1 context.Context, arg2 string, arg3 string, arg4 string, arg5 string, arg6 string, arg7 time.Duration, arg8 radosclient.LockFlags) error {
 	fake.lockSharedMutex.Lock()
 	ret, specificReturn := fake.lockSharedReturnsOnCall[len(fake.lockSharedArgsForCall)]
-	fake.lockSharedArgsForCall = append(fake.lockSharedArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-		arg4 string
-		arg5 string
-		arg6 string
-		arg7 time.Duration
-		arg8 radosclient.LockFlags
-	}{arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8})
+	fake.lockSharedArgsForCall = append(fake.lockSharedArgsForCall, FakePoolLockSharedArgs{arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8})
 	stub := fake.LockSharedStub
 	fakeReturns := fake.lockSharedReturns
 	fake.recordInvocation("LockShared", []interface{}{arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8})
@@ -728,7 +767,15 @@ func (fake *FakePool) LockSharedArgsForCall(i int) (context.Context, string, str
 	fake.lockSharedMutex.RLock()
 	defer fake.lockSharedMutex.RUnlock()
 	argsForCall := fake.lockSharedArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4, argsForCall.arg5, argsForCall.arg6, argsForCall.arg7, argsForCall.arg8
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4, argsForCall.Arg5, argsForCall.Arg6, argsForCall.Arg7, argsForCall.Arg8
+}
+
+func (fake *FakePool) LockSharedArgs() []FakePoolLockSharedArgs {
+	fake.lockSharedMutex.RLock()
+	defer fake.lockSharedMutex.RUnlock()
+	args := make([]FakePoolLockSharedArgs, len(fake.lockSharedArgsForCall))
+	copy(args, fake.lockSharedArgsForCall)
+	return args
 }
 
 func (fake *FakePool) LockSharedReturns(result1 error) {
@@ -757,8 +804,7 @@ func (fake *FakePool) LockSharedReturnsOnCall(i int, result1 error) {
 func (fake *FakePool) Name() string {
 	fake.nameMutex.Lock()
 	ret, specificReturn := fake.nameReturnsOnCall[len(fake.nameArgsForCall)]
-	fake.nameArgsForCall = append(fake.nameArgsForCall, struct {
-	}{})
+	fake.nameArgsForCall = append(fake.nameArgsForCall, struct{}{})
 	stub := fake.NameStub
 	fakeReturns := fake.nameReturns
 	fake.recordInvocation("Name", []interface{}{})
@@ -810,8 +856,7 @@ func (fake *FakePool) NameReturnsOnCall(i int, result1 string) {
 func (fake *FakePool) Namespace() string {
 	fake.namespaceMutex.Lock()
 	ret, specificReturn := fake.namespaceReturnsOnCall[len(fake.namespaceArgsForCall)]
-	fake.namespaceArgsForCall = append(fake.namespaceArgsForCall, struct {
-	}{})
+	fake.namespaceArgsForCall = append(fake.namespaceArgsForCall, struct{}{})
 	stub := fake.NamespaceStub
 	fakeReturns := fake.namespaceReturns
 	fake.recordInvocation("Namespace", []interface{}{})
@@ -868,12 +913,7 @@ func (fake *FakePool) Notify(arg1 context.Context, arg2 string, arg3 []byte, arg
 	}
 	fake.notifyMutex.Lock()
 	ret, specificReturn := fake.notifyReturnsOnCall[len(fake.notifyArgsForCall)]
-	fake.notifyArgsForCall = append(fake.notifyArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-		arg3 []byte
-		arg4 time.Duration
-	}{arg1, arg2, arg3Copy, arg4})
+	fake.notifyArgsForCall = append(fake.notifyArgsForCall, FakePoolNotifyArgs{arg1, arg2, arg3Copy, arg4})
 	stub := fake.NotifyStub
 	fakeReturns := fake.notifyReturns
 	fake.recordInvocation("Notify", []interface{}{arg1, arg2, arg3Copy, arg4})
@@ -903,7 +943,15 @@ func (fake *FakePool) NotifyArgsForCall(i int) (context.Context, string, []byte,
 	fake.notifyMutex.RLock()
 	defer fake.notifyMutex.RUnlock()
 	argsForCall := fake.notifyArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4
+}
+
+func (fake *FakePool) NotifyArgs() []FakePoolNotifyArgs {
+	fake.notifyMutex.RLock()
+	defer fake.notifyMutex.RUnlock()
+	args := make([]FakePoolNotifyArgs, len(fake.notifyArgsForCall))
+	copy(args, fake.notifyArgsForCall)
+	return args
 }
 
 func (fake *FakePool) NotifyReturns(result1 []radosclient.NotifyAck, result2 error) {
@@ -935,12 +983,7 @@ func (fake *FakePool) NotifyReturnsOnCall(i int, result1 []radosclient.NotifyAck
 func (fake *FakePool) Read(arg1 context.Context, arg2 string, arg3 *radosclient.ReadOp, arg4 radosclient.OpFlags) (uint64, error) {
 	fake.readMutex.Lock()
 	ret, specificReturn := fake.readReturnsOnCall[len(fake.readArgsForCall)]
-	fake.readArgsForCall = append(fake.readArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-		arg3 *radosclient.ReadOp
-		arg4 radosclient.OpFlags
-	}{arg1, arg2, arg3, arg4})
+	fake.readArgsForCall = append(fake.readArgsForCall, FakePoolReadArgs{arg1, arg2, arg3, arg4})
 	stub := fake.ReadStub
 	fakeReturns := fake.readReturns
 	fake.recordInvocation("Read", []interface{}{arg1, arg2, arg3, arg4})
@@ -970,7 +1013,15 @@ func (fake *FakePool) ReadArgsForCall(i int) (context.Context, string, *radoscli
 	fake.readMutex.RLock()
 	defer fake.readMutex.RUnlock()
 	argsForCall := fake.readArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4
+}
+
+func (fake *FakePool) ReadArgs() []FakePoolReadArgs {
+	fake.readMutex.RLock()
+	defer fake.readMutex.RUnlock()
+	args := make([]FakePoolReadArgs, len(fake.readArgsForCall))
+	copy(args, fake.readArgsForCall)
+	return args
 }
 
 func (fake *FakePool) ReadReturns(result1 uint64, result2 error) {
@@ -1002,9 +1053,7 @@ func (fake *FakePool) ReadReturnsOnCall(i int, result1 uint64, result2 error) {
 func (fake *FakePool) RequiredAlignment(arg1 context.Context) (uint64, error) {
 	fake.requiredAlignmentMutex.Lock()
 	ret, specificReturn := fake.requiredAlignmentReturnsOnCall[len(fake.requiredAlignmentArgsForCall)]
-	fake.requiredAlignmentArgsForCall = append(fake.requiredAlignmentArgsForCall, struct {
-		arg1 context.Context
-	}{arg1})
+	fake.requiredAlignmentArgsForCall = append(fake.requiredAlignmentArgsForCall, FakePoolRequiredAlignmentArgs{arg1})
 	stub := fake.RequiredAlignmentStub
 	fakeReturns := fake.requiredAlignmentReturns
 	fake.recordInvocation("RequiredAlignment", []interface{}{arg1})
@@ -1034,7 +1083,15 @@ func (fake *FakePool) RequiredAlignmentArgsForCall(i int) context.Context {
 	fake.requiredAlignmentMutex.RLock()
 	defer fake.requiredAlignmentMutex.RUnlock()
 	argsForCall := fake.requiredAlignmentArgsForCall[i]
-	return argsForCall.arg1
+	return argsForCall.Arg1
+}
+
+func (fake *FakePool) RequiredAlignmentArgs() []FakePoolRequiredAlignmentArgs {
+	fake.requiredAlignmentMutex.RLock()
+	defer fake.requiredAlignmentMutex.RUnlock()
+	args := make([]FakePoolRequiredAlignmentArgs, len(fake.requiredAlignmentArgsForCall))
+	copy(args, fake.requiredAlignmentArgsForCall)
+	return args
 }
 
 func (fake *FakePool) RequiredAlignmentReturns(result1 uint64, result2 error) {
@@ -1066,12 +1123,7 @@ func (fake *FakePool) RequiredAlignmentReturnsOnCall(i int, result1 uint64, resu
 func (fake *FakePool) Unlock(arg1 context.Context, arg2 string, arg3 string, arg4 string) error {
 	fake.unlockMutex.Lock()
 	ret, specificReturn := fake.unlockReturnsOnCall[len(fake.unlockArgsForCall)]
-	fake.unlockArgsForCall = append(fake.unlockArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-		arg4 string
-	}{arg1, arg2, arg3, arg4})
+	fake.unlockArgsForCall = append(fake.unlockArgsForCall, FakePoolUnlockArgs{arg1, arg2, arg3, arg4})
 	stub := fake.UnlockStub
 	fakeReturns := fake.unlockReturns
 	fake.recordInvocation("Unlock", []interface{}{arg1, arg2, arg3, arg4})
@@ -1101,7 +1153,15 @@ func (fake *FakePool) UnlockArgsForCall(i int) (context.Context, string, string,
 	fake.unlockMutex.RLock()
 	defer fake.unlockMutex.RUnlock()
 	argsForCall := fake.unlockArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4
+}
+
+func (fake *FakePool) UnlockArgs() []FakePoolUnlockArgs {
+	fake.unlockMutex.RLock()
+	defer fake.unlockMutex.RUnlock()
+	args := make([]FakePoolUnlockArgs, len(fake.unlockArgsForCall))
+	copy(args, fake.unlockArgsForCall)
+	return args
 }
 
 func (fake *FakePool) UnlockReturns(result1 error) {
@@ -1130,11 +1190,7 @@ func (fake *FakePool) UnlockReturnsOnCall(i int, result1 error) {
 func (fake *FakePool) Watch(arg1 context.Context, arg2 string, arg3 func(notifyID uint64, notifierID uint64, payload []byte)) (radosclient.Watch, error) {
 	fake.watchMutex.Lock()
 	ret, specificReturn := fake.watchReturnsOnCall[len(fake.watchArgsForCall)]
-	fake.watchArgsForCall = append(fake.watchArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-		arg3 func(notifyID uint64, notifierID uint64, payload []byte)
-	}{arg1, arg2, arg3})
+	fake.watchArgsForCall = append(fake.watchArgsForCall, FakePoolWatchArgs{arg1, arg2, arg3})
 	stub := fake.WatchStub
 	fakeReturns := fake.watchReturns
 	fake.recordInvocation("Watch", []interface{}{arg1, arg2, arg3})
@@ -1164,7 +1220,15 @@ func (fake *FakePool) WatchArgsForCall(i int) (context.Context, string, func(not
 	fake.watchMutex.RLock()
 	defer fake.watchMutex.RUnlock()
 	argsForCall := fake.watchArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakePool) WatchArgs() []FakePoolWatchArgs {
+	fake.watchMutex.RLock()
+	defer fake.watchMutex.RUnlock()
+	args := make([]FakePoolWatchArgs, len(fake.watchArgsForCall))
+	copy(args, fake.watchArgsForCall)
+	return args
 }
 
 func (fake *FakePool) WatchReturns(result1 radosclient.Watch, result2 error) {
@@ -1196,9 +1260,7 @@ func (fake *FakePool) WatchReturnsOnCall(i int, result1 radosclient.Watch, resul
 func (fake *FakePool) WithLocator(arg1 string) radosclient.Pool {
 	fake.withLocatorMutex.Lock()
 	ret, specificReturn := fake.withLocatorReturnsOnCall[len(fake.withLocatorArgsForCall)]
-	fake.withLocatorArgsForCall = append(fake.withLocatorArgsForCall, struct {
-		arg1 string
-	}{arg1})
+	fake.withLocatorArgsForCall = append(fake.withLocatorArgsForCall, FakePoolWithLocatorArgs{arg1})
 	stub := fake.WithLocatorStub
 	fakeReturns := fake.withLocatorReturns
 	fake.recordInvocation("WithLocator", []interface{}{arg1})
@@ -1228,7 +1290,15 @@ func (fake *FakePool) WithLocatorArgsForCall(i int) string {
 	fake.withLocatorMutex.RLock()
 	defer fake.withLocatorMutex.RUnlock()
 	argsForCall := fake.withLocatorArgsForCall[i]
-	return argsForCall.arg1
+	return argsForCall.Arg1
+}
+
+func (fake *FakePool) WithLocatorArgs() []FakePoolWithLocatorArgs {
+	fake.withLocatorMutex.RLock()
+	defer fake.withLocatorMutex.RUnlock()
+	args := make([]FakePoolWithLocatorArgs, len(fake.withLocatorArgsForCall))
+	copy(args, fake.withLocatorArgsForCall)
+	return args
 }
 
 func (fake *FakePool) WithLocatorReturns(result1 radosclient.Pool) {
@@ -1257,12 +1327,7 @@ func (fake *FakePool) WithLocatorReturnsOnCall(i int, result1 radosclient.Pool) 
 func (fake *FakePool) Write(arg1 context.Context, arg2 string, arg3 *radosclient.WriteOp, arg4 radosclient.OpFlags) (uint64, error) {
 	fake.writeMutex.Lock()
 	ret, specificReturn := fake.writeReturnsOnCall[len(fake.writeArgsForCall)]
-	fake.writeArgsForCall = append(fake.writeArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-		arg3 *radosclient.WriteOp
-		arg4 radosclient.OpFlags
-	}{arg1, arg2, arg3, arg4})
+	fake.writeArgsForCall = append(fake.writeArgsForCall, FakePoolWriteArgs{arg1, arg2, arg3, arg4})
 	stub := fake.WriteStub
 	fakeReturns := fake.writeReturns
 	fake.recordInvocation("Write", []interface{}{arg1, arg2, arg3, arg4})
@@ -1292,7 +1357,15 @@ func (fake *FakePool) WriteArgsForCall(i int) (context.Context, string, *radoscl
 	fake.writeMutex.RLock()
 	defer fake.writeMutex.RUnlock()
 	argsForCall := fake.writeArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4
+}
+
+func (fake *FakePool) WriteArgs() []FakePoolWriteArgs {
+	fake.writeMutex.RLock()
+	defer fake.writeMutex.RUnlock()
+	args := make([]FakePoolWriteArgs, len(fake.writeArgsForCall))
+	copy(args, fake.writeArgsForCall)
+	return args
 }
 
 func (fake *FakePool) WriteReturns(result1 uint64, result2 error) {
@@ -1331,9 +1404,18 @@ func (fake *FakePool) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakePool) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakePool) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}

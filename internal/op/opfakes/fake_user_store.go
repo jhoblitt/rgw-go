@@ -12,11 +12,8 @@ import (
 type FakeUserStore struct {
 	FindKeyHolderStub        func(context.Context, string) (meta.UserID, error)
 	findKeyHolderMutex       sync.RWMutex
-	findKeyHolderArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-	}
-	findKeyHolderReturns struct {
+	findKeyHolderArgsForCall []FakeUserStoreFindKeyHolderArgs
+	findKeyHolderReturns     struct {
 		result1 meta.UserID
 		result2 error
 	}
@@ -26,11 +23,8 @@ type FakeUserStore struct {
 	}
 	GetUserStub        func(context.Context, meta.UserID) (*op.UserRecord, error)
 	getUserMutex       sync.RWMutex
-	getUserArgsForCall []struct {
-		arg1 context.Context
-		arg2 meta.UserID
-	}
-	getUserReturns struct {
+	getUserArgsForCall []FakeUserStoreGetUserArgs
+	getUserReturns     struct {
 		result1 *op.UserRecord
 		result2 error
 	}
@@ -40,11 +34,8 @@ type FakeUserStore struct {
 	}
 	GetUserByAccessKeyStub        func(context.Context, string) (*op.UserRecord, error)
 	getUserByAccessKeyMutex       sync.RWMutex
-	getUserByAccessKeyArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-	}
-	getUserByAccessKeyReturns struct {
+	getUserByAccessKeyArgsForCall []FakeUserStoreGetUserByAccessKeyArgs
+	getUserByAccessKeyReturns     struct {
 		result1 *op.UserRecord
 		result2 error
 	}
@@ -54,11 +45,8 @@ type FakeUserStore struct {
 	}
 	GetUserByEmailStub        func(context.Context, string) (*op.UserRecord, error)
 	getUserByEmailMutex       sync.RWMutex
-	getUserByEmailArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-	}
-	getUserByEmailReturns struct {
+	getUserByEmailArgsForCall []FakeUserStoreGetUserByEmailArgs
+	getUserByEmailReturns     struct {
 		result1 *op.UserRecord
 		result2 error
 	}
@@ -68,13 +56,8 @@ type FakeUserStore struct {
 	}
 	ListUserBucketsStub        func(context.Context, meta.Owner, string, int) ([]meta.BucketEnt, string, bool, error)
 	listUserBucketsMutex       sync.RWMutex
-	listUserBucketsArgsForCall []struct {
-		arg1 context.Context
-		arg2 meta.Owner
-		arg3 string
-		arg4 int
-	}
-	listUserBucketsReturns struct {
+	listUserBucketsArgsForCall []FakeUserStoreListUserBucketsArgs
+	listUserBucketsReturns     struct {
 		result1 []meta.BucketEnt
 		result2 string
 		result3 bool
@@ -88,12 +71,8 @@ type FakeUserStore struct {
 	}
 	PutUserStub        func(context.Context, *op.UserRecord, op.PutUserOptions) error
 	putUserMutex       sync.RWMutex
-	putUserArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.UserRecord
-		arg3 op.PutUserOptions
-	}
-	putUserReturns struct {
+	putUserArgsForCall []FakeUserStorePutUserArgs
+	putUserReturns     struct {
 		result1 error
 	}
 	putUserReturnsOnCall map[int]struct {
@@ -101,27 +80,67 @@ type FakeUserStore struct {
 	}
 	RemoveUserStub        func(context.Context, *op.UserRecord) error
 	removeUserMutex       sync.RWMutex
-	removeUserArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.UserRecord
-	}
-	removeUserReturns struct {
+	removeUserArgsForCall []FakeUserStoreRemoveUserArgs
+	removeUserReturns     struct {
 		result1 error
 	}
 	removeUserReturnsOnCall map[int]struct {
 		result1 error
 	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
+}
+
+// FakeUserStoreFindKeyHolderArgs holds the arguments of one call to FindKeyHolder.
+type FakeUserStoreFindKeyHolderArgs struct {
+	Arg1 context.Context
+	Arg2 string
+}
+
+// FakeUserStoreGetUserArgs holds the arguments of one call to GetUser.
+type FakeUserStoreGetUserArgs struct {
+	Arg1 context.Context
+	Arg2 meta.UserID
+}
+
+// FakeUserStoreGetUserByAccessKeyArgs holds the arguments of one call to GetUserByAccessKey.
+type FakeUserStoreGetUserByAccessKeyArgs struct {
+	Arg1 context.Context
+	Arg2 string
+}
+
+// FakeUserStoreGetUserByEmailArgs holds the arguments of one call to GetUserByEmail.
+type FakeUserStoreGetUserByEmailArgs struct {
+	Arg1 context.Context
+	Arg2 string
+}
+
+// FakeUserStoreListUserBucketsArgs holds the arguments of one call to ListUserBuckets.
+type FakeUserStoreListUserBucketsArgs struct {
+	Arg1 context.Context
+	Arg2 meta.Owner
+	Arg3 string
+	Arg4 int
+}
+
+// FakeUserStorePutUserArgs holds the arguments of one call to PutUser.
+type FakeUserStorePutUserArgs struct {
+	Arg1 context.Context
+	Arg2 *op.UserRecord
+	Arg3 op.PutUserOptions
+}
+
+// FakeUserStoreRemoveUserArgs holds the arguments of one call to RemoveUser.
+type FakeUserStoreRemoveUserArgs struct {
+	Arg1 context.Context
+	Arg2 *op.UserRecord
 }
 
 func (fake *FakeUserStore) FindKeyHolder(arg1 context.Context, arg2 string) (meta.UserID, error) {
 	fake.findKeyHolderMutex.Lock()
 	ret, specificReturn := fake.findKeyHolderReturnsOnCall[len(fake.findKeyHolderArgsForCall)]
-	fake.findKeyHolderArgsForCall = append(fake.findKeyHolderArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-	}{arg1, arg2})
+	fake.findKeyHolderArgsForCall = append(fake.findKeyHolderArgsForCall, FakeUserStoreFindKeyHolderArgs{arg1, arg2})
 	stub := fake.FindKeyHolderStub
 	fakeReturns := fake.findKeyHolderReturns
 	fake.recordInvocation("FindKeyHolder", []interface{}{arg1, arg2})
@@ -151,7 +170,15 @@ func (fake *FakeUserStore) FindKeyHolderArgsForCall(i int) (context.Context, str
 	fake.findKeyHolderMutex.RLock()
 	defer fake.findKeyHolderMutex.RUnlock()
 	argsForCall := fake.findKeyHolderArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeUserStore) FindKeyHolderArgs() []FakeUserStoreFindKeyHolderArgs {
+	fake.findKeyHolderMutex.RLock()
+	defer fake.findKeyHolderMutex.RUnlock()
+	args := make([]FakeUserStoreFindKeyHolderArgs, len(fake.findKeyHolderArgsForCall))
+	copy(args, fake.findKeyHolderArgsForCall)
+	return args
 }
 
 func (fake *FakeUserStore) FindKeyHolderReturns(result1 meta.UserID, result2 error) {
@@ -183,10 +210,7 @@ func (fake *FakeUserStore) FindKeyHolderReturnsOnCall(i int, result1 meta.UserID
 func (fake *FakeUserStore) GetUser(arg1 context.Context, arg2 meta.UserID) (*op.UserRecord, error) {
 	fake.getUserMutex.Lock()
 	ret, specificReturn := fake.getUserReturnsOnCall[len(fake.getUserArgsForCall)]
-	fake.getUserArgsForCall = append(fake.getUserArgsForCall, struct {
-		arg1 context.Context
-		arg2 meta.UserID
-	}{arg1, arg2})
+	fake.getUserArgsForCall = append(fake.getUserArgsForCall, FakeUserStoreGetUserArgs{arg1, arg2})
 	stub := fake.GetUserStub
 	fakeReturns := fake.getUserReturns
 	fake.recordInvocation("GetUser", []interface{}{arg1, arg2})
@@ -216,7 +240,15 @@ func (fake *FakeUserStore) GetUserArgsForCall(i int) (context.Context, meta.User
 	fake.getUserMutex.RLock()
 	defer fake.getUserMutex.RUnlock()
 	argsForCall := fake.getUserArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeUserStore) GetUserArgs() []FakeUserStoreGetUserArgs {
+	fake.getUserMutex.RLock()
+	defer fake.getUserMutex.RUnlock()
+	args := make([]FakeUserStoreGetUserArgs, len(fake.getUserArgsForCall))
+	copy(args, fake.getUserArgsForCall)
+	return args
 }
 
 func (fake *FakeUserStore) GetUserReturns(result1 *op.UserRecord, result2 error) {
@@ -248,10 +280,7 @@ func (fake *FakeUserStore) GetUserReturnsOnCall(i int, result1 *op.UserRecord, r
 func (fake *FakeUserStore) GetUserByAccessKey(arg1 context.Context, arg2 string) (*op.UserRecord, error) {
 	fake.getUserByAccessKeyMutex.Lock()
 	ret, specificReturn := fake.getUserByAccessKeyReturnsOnCall[len(fake.getUserByAccessKeyArgsForCall)]
-	fake.getUserByAccessKeyArgsForCall = append(fake.getUserByAccessKeyArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-	}{arg1, arg2})
+	fake.getUserByAccessKeyArgsForCall = append(fake.getUserByAccessKeyArgsForCall, FakeUserStoreGetUserByAccessKeyArgs{arg1, arg2})
 	stub := fake.GetUserByAccessKeyStub
 	fakeReturns := fake.getUserByAccessKeyReturns
 	fake.recordInvocation("GetUserByAccessKey", []interface{}{arg1, arg2})
@@ -281,7 +310,15 @@ func (fake *FakeUserStore) GetUserByAccessKeyArgsForCall(i int) (context.Context
 	fake.getUserByAccessKeyMutex.RLock()
 	defer fake.getUserByAccessKeyMutex.RUnlock()
 	argsForCall := fake.getUserByAccessKeyArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeUserStore) GetUserByAccessKeyArgs() []FakeUserStoreGetUserByAccessKeyArgs {
+	fake.getUserByAccessKeyMutex.RLock()
+	defer fake.getUserByAccessKeyMutex.RUnlock()
+	args := make([]FakeUserStoreGetUserByAccessKeyArgs, len(fake.getUserByAccessKeyArgsForCall))
+	copy(args, fake.getUserByAccessKeyArgsForCall)
+	return args
 }
 
 func (fake *FakeUserStore) GetUserByAccessKeyReturns(result1 *op.UserRecord, result2 error) {
@@ -313,10 +350,7 @@ func (fake *FakeUserStore) GetUserByAccessKeyReturnsOnCall(i int, result1 *op.Us
 func (fake *FakeUserStore) GetUserByEmail(arg1 context.Context, arg2 string) (*op.UserRecord, error) {
 	fake.getUserByEmailMutex.Lock()
 	ret, specificReturn := fake.getUserByEmailReturnsOnCall[len(fake.getUserByEmailArgsForCall)]
-	fake.getUserByEmailArgsForCall = append(fake.getUserByEmailArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-	}{arg1, arg2})
+	fake.getUserByEmailArgsForCall = append(fake.getUserByEmailArgsForCall, FakeUserStoreGetUserByEmailArgs{arg1, arg2})
 	stub := fake.GetUserByEmailStub
 	fakeReturns := fake.getUserByEmailReturns
 	fake.recordInvocation("GetUserByEmail", []interface{}{arg1, arg2})
@@ -346,7 +380,15 @@ func (fake *FakeUserStore) GetUserByEmailArgsForCall(i int) (context.Context, st
 	fake.getUserByEmailMutex.RLock()
 	defer fake.getUserByEmailMutex.RUnlock()
 	argsForCall := fake.getUserByEmailArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeUserStore) GetUserByEmailArgs() []FakeUserStoreGetUserByEmailArgs {
+	fake.getUserByEmailMutex.RLock()
+	defer fake.getUserByEmailMutex.RUnlock()
+	args := make([]FakeUserStoreGetUserByEmailArgs, len(fake.getUserByEmailArgsForCall))
+	copy(args, fake.getUserByEmailArgsForCall)
+	return args
 }
 
 func (fake *FakeUserStore) GetUserByEmailReturns(result1 *op.UserRecord, result2 error) {
@@ -378,12 +420,7 @@ func (fake *FakeUserStore) GetUserByEmailReturnsOnCall(i int, result1 *op.UserRe
 func (fake *FakeUserStore) ListUserBuckets(arg1 context.Context, arg2 meta.Owner, arg3 string, arg4 int) ([]meta.BucketEnt, string, bool, error) {
 	fake.listUserBucketsMutex.Lock()
 	ret, specificReturn := fake.listUserBucketsReturnsOnCall[len(fake.listUserBucketsArgsForCall)]
-	fake.listUserBucketsArgsForCall = append(fake.listUserBucketsArgsForCall, struct {
-		arg1 context.Context
-		arg2 meta.Owner
-		arg3 string
-		arg4 int
-	}{arg1, arg2, arg3, arg4})
+	fake.listUserBucketsArgsForCall = append(fake.listUserBucketsArgsForCall, FakeUserStoreListUserBucketsArgs{arg1, arg2, arg3, arg4})
 	stub := fake.ListUserBucketsStub
 	fakeReturns := fake.listUserBucketsReturns
 	fake.recordInvocation("ListUserBuckets", []interface{}{arg1, arg2, arg3, arg4})
@@ -413,7 +450,15 @@ func (fake *FakeUserStore) ListUserBucketsArgsForCall(i int) (context.Context, m
 	fake.listUserBucketsMutex.RLock()
 	defer fake.listUserBucketsMutex.RUnlock()
 	argsForCall := fake.listUserBucketsArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4
+}
+
+func (fake *FakeUserStore) ListUserBucketsArgs() []FakeUserStoreListUserBucketsArgs {
+	fake.listUserBucketsMutex.RLock()
+	defer fake.listUserBucketsMutex.RUnlock()
+	args := make([]FakeUserStoreListUserBucketsArgs, len(fake.listUserBucketsArgsForCall))
+	copy(args, fake.listUserBucketsArgsForCall)
+	return args
 }
 
 func (fake *FakeUserStore) ListUserBucketsReturns(result1 []meta.BucketEnt, result2 string, result3 bool, result4 error) {
@@ -451,11 +496,7 @@ func (fake *FakeUserStore) ListUserBucketsReturnsOnCall(i int, result1 []meta.Bu
 func (fake *FakeUserStore) PutUser(arg1 context.Context, arg2 *op.UserRecord, arg3 op.PutUserOptions) error {
 	fake.putUserMutex.Lock()
 	ret, specificReturn := fake.putUserReturnsOnCall[len(fake.putUserArgsForCall)]
-	fake.putUserArgsForCall = append(fake.putUserArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.UserRecord
-		arg3 op.PutUserOptions
-	}{arg1, arg2, arg3})
+	fake.putUserArgsForCall = append(fake.putUserArgsForCall, FakeUserStorePutUserArgs{arg1, arg2, arg3})
 	stub := fake.PutUserStub
 	fakeReturns := fake.putUserReturns
 	fake.recordInvocation("PutUser", []interface{}{arg1, arg2, arg3})
@@ -485,7 +526,15 @@ func (fake *FakeUserStore) PutUserArgsForCall(i int) (context.Context, *op.UserR
 	fake.putUserMutex.RLock()
 	defer fake.putUserMutex.RUnlock()
 	argsForCall := fake.putUserArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeUserStore) PutUserArgs() []FakeUserStorePutUserArgs {
+	fake.putUserMutex.RLock()
+	defer fake.putUserMutex.RUnlock()
+	args := make([]FakeUserStorePutUserArgs, len(fake.putUserArgsForCall))
+	copy(args, fake.putUserArgsForCall)
+	return args
 }
 
 func (fake *FakeUserStore) PutUserReturns(result1 error) {
@@ -514,10 +563,7 @@ func (fake *FakeUserStore) PutUserReturnsOnCall(i int, result1 error) {
 func (fake *FakeUserStore) RemoveUser(arg1 context.Context, arg2 *op.UserRecord) error {
 	fake.removeUserMutex.Lock()
 	ret, specificReturn := fake.removeUserReturnsOnCall[len(fake.removeUserArgsForCall)]
-	fake.removeUserArgsForCall = append(fake.removeUserArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.UserRecord
-	}{arg1, arg2})
+	fake.removeUserArgsForCall = append(fake.removeUserArgsForCall, FakeUserStoreRemoveUserArgs{arg1, arg2})
 	stub := fake.RemoveUserStub
 	fakeReturns := fake.removeUserReturns
 	fake.recordInvocation("RemoveUser", []interface{}{arg1, arg2})
@@ -547,7 +593,15 @@ func (fake *FakeUserStore) RemoveUserArgsForCall(i int) (context.Context, *op.Us
 	fake.removeUserMutex.RLock()
 	defer fake.removeUserMutex.RUnlock()
 	argsForCall := fake.removeUserArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeUserStore) RemoveUserArgs() []FakeUserStoreRemoveUserArgs {
+	fake.removeUserMutex.RLock()
+	defer fake.removeUserMutex.RUnlock()
+	args := make([]FakeUserStoreRemoveUserArgs, len(fake.removeUserArgsForCall))
+	copy(args, fake.removeUserArgsForCall)
+	return args
 }
 
 func (fake *FakeUserStore) RemoveUserReturns(result1 error) {
@@ -583,9 +637,18 @@ func (fake *FakeUserStore) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeUserStore) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeUserStore) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}

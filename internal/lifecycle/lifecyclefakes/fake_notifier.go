@@ -11,25 +11,26 @@ import (
 type FakeNotifier struct {
 	NotifyStub        func(context.Context, lifecycle.Notification)
 	notifyMutex       sync.RWMutex
-	notifyArgsForCall []struct {
-		arg1 context.Context
-		arg2 lifecycle.Notification
-	}
-	invocations      map[string][][]interface{}
-	invocationsMutex sync.RWMutex
+	notifyArgsForCall []FakeNotifierNotifyArgs
+	invocations       map[string][][]interface{}
+	callOrder         []string
+	invocationsMutex  sync.RWMutex
+}
+
+// FakeNotifierNotifyArgs holds the arguments of one call to Notify.
+type FakeNotifierNotifyArgs struct {
+	Arg1 context.Context
+	Arg2 lifecycle.Notification
 }
 
 func (fake *FakeNotifier) Notify(arg1 context.Context, arg2 lifecycle.Notification) {
 	fake.notifyMutex.Lock()
-	fake.notifyArgsForCall = append(fake.notifyArgsForCall, struct {
-		arg1 context.Context
-		arg2 lifecycle.Notification
-	}{arg1, arg2})
+	fake.notifyArgsForCall = append(fake.notifyArgsForCall, FakeNotifierNotifyArgs{arg1, arg2})
 	stub := fake.NotifyStub
 	fake.recordInvocation("Notify", []interface{}{arg1, arg2})
 	fake.notifyMutex.Unlock()
 	if stub != nil {
-		fake.NotifyStub(arg1, arg2)
+		stub(arg1, arg2)
 	}
 }
 
@@ -49,7 +50,15 @@ func (fake *FakeNotifier) NotifyArgsForCall(i int) (context.Context, lifecycle.N
 	fake.notifyMutex.RLock()
 	defer fake.notifyMutex.RUnlock()
 	argsForCall := fake.notifyArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeNotifier) NotifyArgs() []FakeNotifierNotifyArgs {
+	fake.notifyMutex.RLock()
+	defer fake.notifyMutex.RUnlock()
+	args := make([]FakeNotifierNotifyArgs, len(fake.notifyArgsForCall))
+	copy(args, fake.notifyArgsForCall)
+	return args
 }
 
 func (fake *FakeNotifier) Invocations() map[string][][]interface{} {
@@ -62,9 +71,18 @@ func (fake *FakeNotifier) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeNotifier) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeNotifier) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}

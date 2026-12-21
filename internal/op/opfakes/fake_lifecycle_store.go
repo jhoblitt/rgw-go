@@ -11,11 +11,8 @@ import (
 type FakeLifecycleStore struct {
 	RemoveEntryStub        func(context.Context, *op.BucketRecord) error
 	removeEntryMutex       sync.RWMutex
-	removeEntryArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-	}
-	removeEntryReturns struct {
+	removeEntryArgsForCall []FakeLifecycleStoreRemoveEntryArgs
+	removeEntryReturns     struct {
 		result1 error
 	}
 	removeEntryReturnsOnCall map[int]struct {
@@ -23,27 +20,34 @@ type FakeLifecycleStore struct {
 	}
 	SetEntryStub        func(context.Context, *op.BucketRecord) error
 	setEntryMutex       sync.RWMutex
-	setEntryArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-	}
-	setEntryReturns struct {
+	setEntryArgsForCall []FakeLifecycleStoreSetEntryArgs
+	setEntryReturns     struct {
 		result1 error
 	}
 	setEntryReturnsOnCall map[int]struct {
 		result1 error
 	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
+}
+
+// FakeLifecycleStoreRemoveEntryArgs holds the arguments of one call to RemoveEntry.
+type FakeLifecycleStoreRemoveEntryArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
+}
+
+// FakeLifecycleStoreSetEntryArgs holds the arguments of one call to SetEntry.
+type FakeLifecycleStoreSetEntryArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
 }
 
 func (fake *FakeLifecycleStore) RemoveEntry(arg1 context.Context, arg2 *op.BucketRecord) error {
 	fake.removeEntryMutex.Lock()
 	ret, specificReturn := fake.removeEntryReturnsOnCall[len(fake.removeEntryArgsForCall)]
-	fake.removeEntryArgsForCall = append(fake.removeEntryArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-	}{arg1, arg2})
+	fake.removeEntryArgsForCall = append(fake.removeEntryArgsForCall, FakeLifecycleStoreRemoveEntryArgs{arg1, arg2})
 	stub := fake.RemoveEntryStub
 	fakeReturns := fake.removeEntryReturns
 	fake.recordInvocation("RemoveEntry", []interface{}{arg1, arg2})
@@ -73,7 +77,15 @@ func (fake *FakeLifecycleStore) RemoveEntryArgsForCall(i int) (context.Context, 
 	fake.removeEntryMutex.RLock()
 	defer fake.removeEntryMutex.RUnlock()
 	argsForCall := fake.removeEntryArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeLifecycleStore) RemoveEntryArgs() []FakeLifecycleStoreRemoveEntryArgs {
+	fake.removeEntryMutex.RLock()
+	defer fake.removeEntryMutex.RUnlock()
+	args := make([]FakeLifecycleStoreRemoveEntryArgs, len(fake.removeEntryArgsForCall))
+	copy(args, fake.removeEntryArgsForCall)
+	return args
 }
 
 func (fake *FakeLifecycleStore) RemoveEntryReturns(result1 error) {
@@ -102,10 +114,7 @@ func (fake *FakeLifecycleStore) RemoveEntryReturnsOnCall(i int, result1 error) {
 func (fake *FakeLifecycleStore) SetEntry(arg1 context.Context, arg2 *op.BucketRecord) error {
 	fake.setEntryMutex.Lock()
 	ret, specificReturn := fake.setEntryReturnsOnCall[len(fake.setEntryArgsForCall)]
-	fake.setEntryArgsForCall = append(fake.setEntryArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-	}{arg1, arg2})
+	fake.setEntryArgsForCall = append(fake.setEntryArgsForCall, FakeLifecycleStoreSetEntryArgs{arg1, arg2})
 	stub := fake.SetEntryStub
 	fakeReturns := fake.setEntryReturns
 	fake.recordInvocation("SetEntry", []interface{}{arg1, arg2})
@@ -135,7 +144,15 @@ func (fake *FakeLifecycleStore) SetEntryArgsForCall(i int) (context.Context, *op
 	fake.setEntryMutex.RLock()
 	defer fake.setEntryMutex.RUnlock()
 	argsForCall := fake.setEntryArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeLifecycleStore) SetEntryArgs() []FakeLifecycleStoreSetEntryArgs {
+	fake.setEntryMutex.RLock()
+	defer fake.setEntryMutex.RUnlock()
+	args := make([]FakeLifecycleStoreSetEntryArgs, len(fake.setEntryArgsForCall))
+	copy(args, fake.setEntryArgsForCall)
+	return args
 }
 
 func (fake *FakeLifecycleStore) SetEntryReturns(result1 error) {
@@ -171,9 +188,18 @@ func (fake *FakeLifecycleStore) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeLifecycleStore) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeLifecycleStore) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}

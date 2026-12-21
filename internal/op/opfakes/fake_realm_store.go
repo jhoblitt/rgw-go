@@ -12,13 +12,8 @@ import (
 type FakeRealmStore struct {
 	GetPeriodStub        func(context.Context, string, string, uint32) (meta.Period, error)
 	getPeriodMutex       sync.RWMutex
-	getPeriodArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-		arg4 uint32
-	}
-	getPeriodReturns struct {
+	getPeriodArgsForCall []FakeRealmStoreGetPeriodArgs
+	getPeriodReturns     struct {
 		result1 meta.Period
 		result2 error
 	}
@@ -28,11 +23,8 @@ type FakeRealmStore struct {
 	}
 	GetPeriodConfigStub        func(context.Context, string) (meta.PeriodConfig, error)
 	getPeriodConfigMutex       sync.RWMutex
-	getPeriodConfigArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-	}
-	getPeriodConfigReturns struct {
+	getPeriodConfigArgsForCall []FakeRealmStoreGetPeriodConfigArgs
+	getPeriodConfigReturns     struct {
 		result1 meta.PeriodConfig
 		result2 error
 	}
@@ -42,12 +34,8 @@ type FakeRealmStore struct {
 	}
 	GetRealmStub        func(context.Context, string, string) (meta.Realm, error)
 	getRealmMutex       sync.RWMutex
-	getRealmArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-	}
-	getRealmReturns struct {
+	getRealmArgsForCall []FakeRealmStoreGetRealmArgs
+	getRealmReturns     struct {
 		result1 meta.Realm
 		result2 error
 	}
@@ -57,10 +45,8 @@ type FakeRealmStore struct {
 	}
 	ListRealmsStub        func(context.Context) (string, []string, error)
 	listRealmsMutex       sync.RWMutex
-	listRealmsArgsForCall []struct {
-		arg1 context.Context
-	}
-	listRealmsReturns struct {
+	listRealmsArgsForCall []FakeRealmStoreListRealmsArgs
+	listRealmsReturns     struct {
 		result1 string
 		result2 []string
 		result3 error
@@ -72,30 +58,55 @@ type FakeRealmStore struct {
 	}
 	PutPeriodConfigStub        func(context.Context, string, meta.PeriodConfig) error
 	putPeriodConfigMutex       sync.RWMutex
-	putPeriodConfigArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-		arg3 meta.PeriodConfig
-	}
-	putPeriodConfigReturns struct {
+	putPeriodConfigArgsForCall []FakeRealmStorePutPeriodConfigArgs
+	putPeriodConfigReturns     struct {
 		result1 error
 	}
 	putPeriodConfigReturnsOnCall map[int]struct {
 		result1 error
 	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
+}
+
+// FakeRealmStoreGetPeriodArgs holds the arguments of one call to GetPeriod.
+type FakeRealmStoreGetPeriodArgs struct {
+	Arg1 context.Context
+	Arg2 string
+	Arg3 string
+	Arg4 uint32
+}
+
+// FakeRealmStoreGetPeriodConfigArgs holds the arguments of one call to GetPeriodConfig.
+type FakeRealmStoreGetPeriodConfigArgs struct {
+	Arg1 context.Context
+	Arg2 string
+}
+
+// FakeRealmStoreGetRealmArgs holds the arguments of one call to GetRealm.
+type FakeRealmStoreGetRealmArgs struct {
+	Arg1 context.Context
+	Arg2 string
+	Arg3 string
+}
+
+// FakeRealmStoreListRealmsArgs holds the arguments of one call to ListRealms.
+type FakeRealmStoreListRealmsArgs struct {
+	Arg1 context.Context
+}
+
+// FakeRealmStorePutPeriodConfigArgs holds the arguments of one call to PutPeriodConfig.
+type FakeRealmStorePutPeriodConfigArgs struct {
+	Arg1 context.Context
+	Arg2 string
+	Arg3 meta.PeriodConfig
 }
 
 func (fake *FakeRealmStore) GetPeriod(arg1 context.Context, arg2 string, arg3 string, arg4 uint32) (meta.Period, error) {
 	fake.getPeriodMutex.Lock()
 	ret, specificReturn := fake.getPeriodReturnsOnCall[len(fake.getPeriodArgsForCall)]
-	fake.getPeriodArgsForCall = append(fake.getPeriodArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-		arg4 uint32
-	}{arg1, arg2, arg3, arg4})
+	fake.getPeriodArgsForCall = append(fake.getPeriodArgsForCall, FakeRealmStoreGetPeriodArgs{arg1, arg2, arg3, arg4})
 	stub := fake.GetPeriodStub
 	fakeReturns := fake.getPeriodReturns
 	fake.recordInvocation("GetPeriod", []interface{}{arg1, arg2, arg3, arg4})
@@ -125,7 +136,15 @@ func (fake *FakeRealmStore) GetPeriodArgsForCall(i int) (context.Context, string
 	fake.getPeriodMutex.RLock()
 	defer fake.getPeriodMutex.RUnlock()
 	argsForCall := fake.getPeriodArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4
+}
+
+func (fake *FakeRealmStore) GetPeriodArgs() []FakeRealmStoreGetPeriodArgs {
+	fake.getPeriodMutex.RLock()
+	defer fake.getPeriodMutex.RUnlock()
+	args := make([]FakeRealmStoreGetPeriodArgs, len(fake.getPeriodArgsForCall))
+	copy(args, fake.getPeriodArgsForCall)
+	return args
 }
 
 func (fake *FakeRealmStore) GetPeriodReturns(result1 meta.Period, result2 error) {
@@ -157,10 +176,7 @@ func (fake *FakeRealmStore) GetPeriodReturnsOnCall(i int, result1 meta.Period, r
 func (fake *FakeRealmStore) GetPeriodConfig(arg1 context.Context, arg2 string) (meta.PeriodConfig, error) {
 	fake.getPeriodConfigMutex.Lock()
 	ret, specificReturn := fake.getPeriodConfigReturnsOnCall[len(fake.getPeriodConfigArgsForCall)]
-	fake.getPeriodConfigArgsForCall = append(fake.getPeriodConfigArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-	}{arg1, arg2})
+	fake.getPeriodConfigArgsForCall = append(fake.getPeriodConfigArgsForCall, FakeRealmStoreGetPeriodConfigArgs{arg1, arg2})
 	stub := fake.GetPeriodConfigStub
 	fakeReturns := fake.getPeriodConfigReturns
 	fake.recordInvocation("GetPeriodConfig", []interface{}{arg1, arg2})
@@ -190,7 +206,15 @@ func (fake *FakeRealmStore) GetPeriodConfigArgsForCall(i int) (context.Context, 
 	fake.getPeriodConfigMutex.RLock()
 	defer fake.getPeriodConfigMutex.RUnlock()
 	argsForCall := fake.getPeriodConfigArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeRealmStore) GetPeriodConfigArgs() []FakeRealmStoreGetPeriodConfigArgs {
+	fake.getPeriodConfigMutex.RLock()
+	defer fake.getPeriodConfigMutex.RUnlock()
+	args := make([]FakeRealmStoreGetPeriodConfigArgs, len(fake.getPeriodConfigArgsForCall))
+	copy(args, fake.getPeriodConfigArgsForCall)
+	return args
 }
 
 func (fake *FakeRealmStore) GetPeriodConfigReturns(result1 meta.PeriodConfig, result2 error) {
@@ -222,11 +246,7 @@ func (fake *FakeRealmStore) GetPeriodConfigReturnsOnCall(i int, result1 meta.Per
 func (fake *FakeRealmStore) GetRealm(arg1 context.Context, arg2 string, arg3 string) (meta.Realm, error) {
 	fake.getRealmMutex.Lock()
 	ret, specificReturn := fake.getRealmReturnsOnCall[len(fake.getRealmArgsForCall)]
-	fake.getRealmArgsForCall = append(fake.getRealmArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-	}{arg1, arg2, arg3})
+	fake.getRealmArgsForCall = append(fake.getRealmArgsForCall, FakeRealmStoreGetRealmArgs{arg1, arg2, arg3})
 	stub := fake.GetRealmStub
 	fakeReturns := fake.getRealmReturns
 	fake.recordInvocation("GetRealm", []interface{}{arg1, arg2, arg3})
@@ -256,7 +276,15 @@ func (fake *FakeRealmStore) GetRealmArgsForCall(i int) (context.Context, string,
 	fake.getRealmMutex.RLock()
 	defer fake.getRealmMutex.RUnlock()
 	argsForCall := fake.getRealmArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeRealmStore) GetRealmArgs() []FakeRealmStoreGetRealmArgs {
+	fake.getRealmMutex.RLock()
+	defer fake.getRealmMutex.RUnlock()
+	args := make([]FakeRealmStoreGetRealmArgs, len(fake.getRealmArgsForCall))
+	copy(args, fake.getRealmArgsForCall)
+	return args
 }
 
 func (fake *FakeRealmStore) GetRealmReturns(result1 meta.Realm, result2 error) {
@@ -288,9 +316,7 @@ func (fake *FakeRealmStore) GetRealmReturnsOnCall(i int, result1 meta.Realm, res
 func (fake *FakeRealmStore) ListRealms(arg1 context.Context) (string, []string, error) {
 	fake.listRealmsMutex.Lock()
 	ret, specificReturn := fake.listRealmsReturnsOnCall[len(fake.listRealmsArgsForCall)]
-	fake.listRealmsArgsForCall = append(fake.listRealmsArgsForCall, struct {
-		arg1 context.Context
-	}{arg1})
+	fake.listRealmsArgsForCall = append(fake.listRealmsArgsForCall, FakeRealmStoreListRealmsArgs{arg1})
 	stub := fake.ListRealmsStub
 	fakeReturns := fake.listRealmsReturns
 	fake.recordInvocation("ListRealms", []interface{}{arg1})
@@ -320,7 +346,15 @@ func (fake *FakeRealmStore) ListRealmsArgsForCall(i int) context.Context {
 	fake.listRealmsMutex.RLock()
 	defer fake.listRealmsMutex.RUnlock()
 	argsForCall := fake.listRealmsArgsForCall[i]
-	return argsForCall.arg1
+	return argsForCall.Arg1
+}
+
+func (fake *FakeRealmStore) ListRealmsArgs() []FakeRealmStoreListRealmsArgs {
+	fake.listRealmsMutex.RLock()
+	defer fake.listRealmsMutex.RUnlock()
+	args := make([]FakeRealmStoreListRealmsArgs, len(fake.listRealmsArgsForCall))
+	copy(args, fake.listRealmsArgsForCall)
+	return args
 }
 
 func (fake *FakeRealmStore) ListRealmsReturns(result1 string, result2 []string, result3 error) {
@@ -355,11 +389,7 @@ func (fake *FakeRealmStore) ListRealmsReturnsOnCall(i int, result1 string, resul
 func (fake *FakeRealmStore) PutPeriodConfig(arg1 context.Context, arg2 string, arg3 meta.PeriodConfig) error {
 	fake.putPeriodConfigMutex.Lock()
 	ret, specificReturn := fake.putPeriodConfigReturnsOnCall[len(fake.putPeriodConfigArgsForCall)]
-	fake.putPeriodConfigArgsForCall = append(fake.putPeriodConfigArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-		arg3 meta.PeriodConfig
-	}{arg1, arg2, arg3})
+	fake.putPeriodConfigArgsForCall = append(fake.putPeriodConfigArgsForCall, FakeRealmStorePutPeriodConfigArgs{arg1, arg2, arg3})
 	stub := fake.PutPeriodConfigStub
 	fakeReturns := fake.putPeriodConfigReturns
 	fake.recordInvocation("PutPeriodConfig", []interface{}{arg1, arg2, arg3})
@@ -389,7 +419,15 @@ func (fake *FakeRealmStore) PutPeriodConfigArgsForCall(i int) (context.Context, 
 	fake.putPeriodConfigMutex.RLock()
 	defer fake.putPeriodConfigMutex.RUnlock()
 	argsForCall := fake.putPeriodConfigArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeRealmStore) PutPeriodConfigArgs() []FakeRealmStorePutPeriodConfigArgs {
+	fake.putPeriodConfigMutex.RLock()
+	defer fake.putPeriodConfigMutex.RUnlock()
+	args := make([]FakeRealmStorePutPeriodConfigArgs, len(fake.putPeriodConfigArgsForCall))
+	copy(args, fake.putPeriodConfigArgsForCall)
+	return args
 }
 
 func (fake *FakeRealmStore) PutPeriodConfigReturns(result1 error) {
@@ -425,9 +463,18 @@ func (fake *FakeRealmStore) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeRealmStore) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeRealmStore) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}

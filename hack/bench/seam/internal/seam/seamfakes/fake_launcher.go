@@ -11,11 +11,8 @@ import (
 type FakeLauncher struct {
 	BenchStub        func(context.Context, seam.Process) (int, error)
 	benchMutex       sync.RWMutex
-	benchArgsForCall []struct {
-		arg1 context.Context
-		arg2 seam.Process
-	}
-	benchReturns struct {
+	benchArgsForCall []FakeLauncherBenchArgs
+	benchReturns     struct {
 		result1 int
 		result2 error
 	}
@@ -25,27 +22,34 @@ type FakeLauncher struct {
 	}
 	FloorStub        func(context.Context, seam.Container) error
 	floorMutex       sync.RWMutex
-	floorArgsForCall []struct {
-		arg1 context.Context
-		arg2 seam.Container
-	}
-	floorReturns struct {
+	floorArgsForCall []FakeLauncherFloorArgs
+	floorReturns     struct {
 		result1 error
 	}
 	floorReturnsOnCall map[int]struct {
 		result1 error
 	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
+}
+
+// FakeLauncherBenchArgs holds the arguments of one call to Bench.
+type FakeLauncherBenchArgs struct {
+	Arg1 context.Context
+	Arg2 seam.Process
+}
+
+// FakeLauncherFloorArgs holds the arguments of one call to Floor.
+type FakeLauncherFloorArgs struct {
+	Arg1 context.Context
+	Arg2 seam.Container
 }
 
 func (fake *FakeLauncher) Bench(arg1 context.Context, arg2 seam.Process) (int, error) {
 	fake.benchMutex.Lock()
 	ret, specificReturn := fake.benchReturnsOnCall[len(fake.benchArgsForCall)]
-	fake.benchArgsForCall = append(fake.benchArgsForCall, struct {
-		arg1 context.Context
-		arg2 seam.Process
-	}{arg1, arg2})
+	fake.benchArgsForCall = append(fake.benchArgsForCall, FakeLauncherBenchArgs{arg1, arg2})
 	stub := fake.BenchStub
 	fakeReturns := fake.benchReturns
 	fake.recordInvocation("Bench", []interface{}{arg1, arg2})
@@ -75,7 +79,15 @@ func (fake *FakeLauncher) BenchArgsForCall(i int) (context.Context, seam.Process
 	fake.benchMutex.RLock()
 	defer fake.benchMutex.RUnlock()
 	argsForCall := fake.benchArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeLauncher) BenchArgs() []FakeLauncherBenchArgs {
+	fake.benchMutex.RLock()
+	defer fake.benchMutex.RUnlock()
+	args := make([]FakeLauncherBenchArgs, len(fake.benchArgsForCall))
+	copy(args, fake.benchArgsForCall)
+	return args
 }
 
 func (fake *FakeLauncher) BenchReturns(result1 int, result2 error) {
@@ -107,10 +119,7 @@ func (fake *FakeLauncher) BenchReturnsOnCall(i int, result1 int, result2 error) 
 func (fake *FakeLauncher) Floor(arg1 context.Context, arg2 seam.Container) error {
 	fake.floorMutex.Lock()
 	ret, specificReturn := fake.floorReturnsOnCall[len(fake.floorArgsForCall)]
-	fake.floorArgsForCall = append(fake.floorArgsForCall, struct {
-		arg1 context.Context
-		arg2 seam.Container
-	}{arg1, arg2})
+	fake.floorArgsForCall = append(fake.floorArgsForCall, FakeLauncherFloorArgs{arg1, arg2})
 	stub := fake.FloorStub
 	fakeReturns := fake.floorReturns
 	fake.recordInvocation("Floor", []interface{}{arg1, arg2})
@@ -140,7 +149,15 @@ func (fake *FakeLauncher) FloorArgsForCall(i int) (context.Context, seam.Contain
 	fake.floorMutex.RLock()
 	defer fake.floorMutex.RUnlock()
 	argsForCall := fake.floorArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeLauncher) FloorArgs() []FakeLauncherFloorArgs {
+	fake.floorMutex.RLock()
+	defer fake.floorMutex.RUnlock()
+	args := make([]FakeLauncherFloorArgs, len(fake.floorArgsForCall))
+	copy(args, fake.floorArgsForCall)
+	return args
 }
 
 func (fake *FakeLauncher) FloorReturns(result1 error) {
@@ -176,9 +193,18 @@ func (fake *FakeLauncher) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeLauncher) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeLauncher) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}

@@ -12,13 +12,8 @@ import (
 type FakeMFAVerifier struct {
 	VerifyMFAStub        func(context.Context, *meta.UserInfo, string, string) (bool, error)
 	verifyMFAMutex       sync.RWMutex
-	verifyMFAArgsForCall []struct {
-		arg1 context.Context
-		arg2 *meta.UserInfo
-		arg3 string
-		arg4 string
-	}
-	verifyMFAReturns struct {
+	verifyMFAArgsForCall []FakeMFAVerifierVerifyMFAArgs
+	verifyMFAReturns     struct {
 		result1 bool
 		result2 error
 	}
@@ -27,18 +22,22 @@ type FakeMFAVerifier struct {
 		result2 error
 	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
+}
+
+// FakeMFAVerifierVerifyMFAArgs holds the arguments of one call to VerifyMFA.
+type FakeMFAVerifierVerifyMFAArgs struct {
+	Arg1 context.Context
+	Arg2 *meta.UserInfo
+	Arg3 string
+	Arg4 string
 }
 
 func (fake *FakeMFAVerifier) VerifyMFA(arg1 context.Context, arg2 *meta.UserInfo, arg3 string, arg4 string) (bool, error) {
 	fake.verifyMFAMutex.Lock()
 	ret, specificReturn := fake.verifyMFAReturnsOnCall[len(fake.verifyMFAArgsForCall)]
-	fake.verifyMFAArgsForCall = append(fake.verifyMFAArgsForCall, struct {
-		arg1 context.Context
-		arg2 *meta.UserInfo
-		arg3 string
-		arg4 string
-	}{arg1, arg2, arg3, arg4})
+	fake.verifyMFAArgsForCall = append(fake.verifyMFAArgsForCall, FakeMFAVerifierVerifyMFAArgs{arg1, arg2, arg3, arg4})
 	stub := fake.VerifyMFAStub
 	fakeReturns := fake.verifyMFAReturns
 	fake.recordInvocation("VerifyMFA", []interface{}{arg1, arg2, arg3, arg4})
@@ -68,7 +67,15 @@ func (fake *FakeMFAVerifier) VerifyMFAArgsForCall(i int) (context.Context, *meta
 	fake.verifyMFAMutex.RLock()
 	defer fake.verifyMFAMutex.RUnlock()
 	argsForCall := fake.verifyMFAArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4
+}
+
+func (fake *FakeMFAVerifier) VerifyMFAArgs() []FakeMFAVerifierVerifyMFAArgs {
+	fake.verifyMFAMutex.RLock()
+	defer fake.verifyMFAMutex.RUnlock()
+	args := make([]FakeMFAVerifierVerifyMFAArgs, len(fake.verifyMFAArgsForCall))
+	copy(args, fake.verifyMFAArgsForCall)
+	return args
 }
 
 func (fake *FakeMFAVerifier) VerifyMFAReturns(result1 bool, result2 error) {
@@ -107,9 +114,18 @@ func (fake *FakeMFAVerifier) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeMFAVerifier) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeMFAVerifier) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}
