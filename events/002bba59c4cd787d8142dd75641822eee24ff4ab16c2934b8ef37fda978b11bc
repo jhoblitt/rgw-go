@@ -1,0 +1,1 @@
+{"v":2,"task":"CL5b","kind":"added","actor":"backfill","reason":"Restated from the phase 2 plans at cdff46be24441150ce1f692a5c5a1704c125cddf, when this board was started.","title":"CL5's Markdown sweep, and the plain-citation check on by default","tags":[{"key":"unit","value":"CL"}],"dependencies":["CL5"],"parent":"0f874c22cdac1d20df54e81255b34638e2377eee"}
