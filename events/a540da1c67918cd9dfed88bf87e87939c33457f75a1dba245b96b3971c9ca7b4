@@ -1,0 +1,1 @@
+{"v":2,"task":"V17","kind":"added","actor":"backfill","reason":"Restated from the phase 2 plans at cdff46be24441150ce1f692a5c5a1704c125cddf, when this board was started.","title":"DeleteObjects runs a name's skipped OLH updates after its last delete fails","tags":[{"key":"unit","value":"V"}],"dependencies":["V15a","V16"],"parent":"d968bc2b1c3869ec67ed22ca9d9a75a6fc4065fb"}
