@@ -6,5 +6,3 @@
 # ledgers with make admin-record, which enters the subtests it frees.
 # Format: a go test id, as go test -json reports it, then "#" and the calls
 # that need the feature.
-
-TestRadosGWTestSuite/TestBucket/enable_versioning # PutBucketVersioning
