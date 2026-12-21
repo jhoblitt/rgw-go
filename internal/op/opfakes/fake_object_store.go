@@ -13,14 +13,8 @@ import (
 type FakeObjectStore struct {
 	CopyObjectStub        func(context.Context, *op.ObjectState, *op.BucketRecord, meta.ObjKey, op.CopyParams) (*op.PutResult, error)
 	copyObjectMutex       sync.RWMutex
-	copyObjectArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.ObjectState
-		arg3 *op.BucketRecord
-		arg4 meta.ObjKey
-		arg5 op.CopyParams
-	}
-	copyObjectReturns struct {
+	copyObjectArgsForCall []FakeObjectStoreCopyObjectArgs
+	copyObjectReturns     struct {
 		result1 *op.PutResult
 		result2 error
 	}
@@ -30,13 +24,8 @@ type FakeObjectStore struct {
 	}
 	DeleteObjectStub        func(context.Context, *op.BucketRecord, meta.ObjKey, op.DeleteParams) (*op.DeleteObjectResult, error)
 	deleteObjectMutex       sync.RWMutex
-	deleteObjectArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 meta.ObjKey
-		arg4 op.DeleteParams
-	}
-	deleteObjectReturns struct {
+	deleteObjectArgsForCall []FakeObjectStoreDeleteObjectArgs
+	deleteObjectReturns     struct {
 		result1 *op.DeleteObjectResult
 		result2 error
 	}
@@ -46,12 +35,8 @@ type FakeObjectStore struct {
 	}
 	PrefetchObjectStub        func(context.Context, *op.BucketRecord, meta.ObjKey) (*op.ObjectState, error)
 	prefetchObjectMutex       sync.RWMutex
-	prefetchObjectArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 meta.ObjKey
-	}
-	prefetchObjectReturns struct {
+	prefetchObjectArgsForCall []FakeObjectStorePrefetchObjectArgs
+	prefetchObjectReturns     struct {
 		result1 *op.ObjectState
 		result2 error
 	}
@@ -61,14 +46,8 @@ type FakeObjectStore struct {
 	}
 	PutObjectStub        func(context.Context, *op.BucketRecord, meta.ObjKey, io.Reader, op.PutParams) (*op.PutResult, error)
 	putObjectMutex       sync.RWMutex
-	putObjectArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 meta.ObjKey
-		arg4 io.Reader
-		arg5 op.PutParams
-	}
-	putObjectReturns struct {
+	putObjectArgsForCall []FakeObjectStorePutObjectArgs
+	putObjectReturns     struct {
 		result1 *op.PutResult
 		result2 error
 	}
@@ -78,13 +57,8 @@ type FakeObjectStore struct {
 	}
 	ReadObjectStub        func(context.Context, *op.ObjectState, op.ByteRange, io.Writer) error
 	readObjectMutex       sync.RWMutex
-	readObjectArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.ObjectState
-		arg3 op.ByteRange
-		arg4 io.Writer
-	}
-	readObjectReturns struct {
+	readObjectArgsForCall []FakeObjectStoreReadObjectArgs
+	readObjectReturns     struct {
 		result1 error
 	}
 	readObjectReturnsOnCall map[int]struct {
@@ -92,13 +66,8 @@ type FakeObjectStore struct {
 	}
 	SetObjectAttrsStub        func(context.Context, *op.ObjectState, map[string][]byte, []string) error
 	setObjectAttrsMutex       sync.RWMutex
-	setObjectAttrsArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.ObjectState
-		arg3 map[string][]byte
-		arg4 []string
-	}
-	setObjectAttrsReturns struct {
+	setObjectAttrsArgsForCall []FakeObjectStoreSetObjectAttrsArgs
+	setObjectAttrsReturns     struct {
 		result1 error
 	}
 	setObjectAttrsReturnsOnCall map[int]struct {
@@ -106,12 +75,8 @@ type FakeObjectStore struct {
 	}
 	StatForRemovalStub        func(context.Context, *op.BucketRecord, meta.ObjKey) (*op.ObjectState, error)
 	statForRemovalMutex       sync.RWMutex
-	statForRemovalArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 meta.ObjKey
-	}
-	statForRemovalReturns struct {
+	statForRemovalArgsForCall []FakeObjectStoreStatForRemovalArgs
+	statForRemovalReturns     struct {
 		result1 *op.ObjectState
 		result2 error
 	}
@@ -121,12 +86,8 @@ type FakeObjectStore struct {
 	}
 	StatObjectStub        func(context.Context, *op.BucketRecord, meta.ObjKey) (*op.ObjectState, error)
 	statObjectMutex       sync.RWMutex
-	statObjectArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 meta.ObjKey
-	}
-	statObjectReturns struct {
+	statObjectArgsForCall []FakeObjectStoreStatObjectArgs
+	statObjectReturns     struct {
 		result1 *op.ObjectState
 		result2 error
 	}
@@ -136,31 +97,92 @@ type FakeObjectStore struct {
 	}
 	UpdateOLHStub        func(context.Context, *op.BucketRecord, meta.ObjKey) error
 	updateOLHMutex       sync.RWMutex
-	updateOLHArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 meta.ObjKey
-	}
-	updateOLHReturns struct {
+	updateOLHArgsForCall []FakeObjectStoreUpdateOLHArgs
+	updateOLHReturns     struct {
 		result1 error
 	}
 	updateOLHReturnsOnCall map[int]struct {
 		result1 error
 	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
+}
+
+// FakeObjectStoreCopyObjectArgs holds the arguments of one call to CopyObject.
+type FakeObjectStoreCopyObjectArgs struct {
+	Arg1 context.Context
+	Arg2 *op.ObjectState
+	Arg3 *op.BucketRecord
+	Arg4 meta.ObjKey
+	Arg5 op.CopyParams
+}
+
+// FakeObjectStoreDeleteObjectArgs holds the arguments of one call to DeleteObject.
+type FakeObjectStoreDeleteObjectArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
+	Arg3 meta.ObjKey
+	Arg4 op.DeleteParams
+}
+
+// FakeObjectStorePrefetchObjectArgs holds the arguments of one call to PrefetchObject.
+type FakeObjectStorePrefetchObjectArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
+	Arg3 meta.ObjKey
+}
+
+// FakeObjectStorePutObjectArgs holds the arguments of one call to PutObject.
+type FakeObjectStorePutObjectArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
+	Arg3 meta.ObjKey
+	Arg4 io.Reader
+	Arg5 op.PutParams
+}
+
+// FakeObjectStoreReadObjectArgs holds the arguments of one call to ReadObject.
+type FakeObjectStoreReadObjectArgs struct {
+	Arg1 context.Context
+	Arg2 *op.ObjectState
+	Arg3 op.ByteRange
+	Arg4 io.Writer
+}
+
+// FakeObjectStoreSetObjectAttrsArgs holds the arguments of one call to SetObjectAttrs.
+type FakeObjectStoreSetObjectAttrsArgs struct {
+	Arg1 context.Context
+	Arg2 *op.ObjectState
+	Arg3 map[string][]byte
+	Arg4 []string
+}
+
+// FakeObjectStoreStatForRemovalArgs holds the arguments of one call to StatForRemoval.
+type FakeObjectStoreStatForRemovalArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
+	Arg3 meta.ObjKey
+}
+
+// FakeObjectStoreStatObjectArgs holds the arguments of one call to StatObject.
+type FakeObjectStoreStatObjectArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
+	Arg3 meta.ObjKey
+}
+
+// FakeObjectStoreUpdateOLHArgs holds the arguments of one call to UpdateOLH.
+type FakeObjectStoreUpdateOLHArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
+	Arg3 meta.ObjKey
 }
 
 func (fake *FakeObjectStore) CopyObject(arg1 context.Context, arg2 *op.ObjectState, arg3 *op.BucketRecord, arg4 meta.ObjKey, arg5 op.CopyParams) (*op.PutResult, error) {
 	fake.copyObjectMutex.Lock()
 	ret, specificReturn := fake.copyObjectReturnsOnCall[len(fake.copyObjectArgsForCall)]
-	fake.copyObjectArgsForCall = append(fake.copyObjectArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.ObjectState
-		arg3 *op.BucketRecord
-		arg4 meta.ObjKey
-		arg5 op.CopyParams
-	}{arg1, arg2, arg3, arg4, arg5})
+	fake.copyObjectArgsForCall = append(fake.copyObjectArgsForCall, FakeObjectStoreCopyObjectArgs{arg1, arg2, arg3, arg4, arg5})
 	stub := fake.CopyObjectStub
 	fakeReturns := fake.copyObjectReturns
 	fake.recordInvocation("CopyObject", []interface{}{arg1, arg2, arg3, arg4, arg5})
@@ -190,7 +212,15 @@ func (fake *FakeObjectStore) CopyObjectArgsForCall(i int) (context.Context, *op.
 	fake.copyObjectMutex.RLock()
 	defer fake.copyObjectMutex.RUnlock()
 	argsForCall := fake.copyObjectArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4, argsForCall.arg5
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4, argsForCall.Arg5
+}
+
+func (fake *FakeObjectStore) CopyObjectArgs() []FakeObjectStoreCopyObjectArgs {
+	fake.copyObjectMutex.RLock()
+	defer fake.copyObjectMutex.RUnlock()
+	args := make([]FakeObjectStoreCopyObjectArgs, len(fake.copyObjectArgsForCall))
+	copy(args, fake.copyObjectArgsForCall)
+	return args
 }
 
 func (fake *FakeObjectStore) CopyObjectReturns(result1 *op.PutResult, result2 error) {
@@ -222,12 +252,7 @@ func (fake *FakeObjectStore) CopyObjectReturnsOnCall(i int, result1 *op.PutResul
 func (fake *FakeObjectStore) DeleteObject(arg1 context.Context, arg2 *op.BucketRecord, arg3 meta.ObjKey, arg4 op.DeleteParams) (*op.DeleteObjectResult, error) {
 	fake.deleteObjectMutex.Lock()
 	ret, specificReturn := fake.deleteObjectReturnsOnCall[len(fake.deleteObjectArgsForCall)]
-	fake.deleteObjectArgsForCall = append(fake.deleteObjectArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 meta.ObjKey
-		arg4 op.DeleteParams
-	}{arg1, arg2, arg3, arg4})
+	fake.deleteObjectArgsForCall = append(fake.deleteObjectArgsForCall, FakeObjectStoreDeleteObjectArgs{arg1, arg2, arg3, arg4})
 	stub := fake.DeleteObjectStub
 	fakeReturns := fake.deleteObjectReturns
 	fake.recordInvocation("DeleteObject", []interface{}{arg1, arg2, arg3, arg4})
@@ -257,7 +282,15 @@ func (fake *FakeObjectStore) DeleteObjectArgsForCall(i int) (context.Context, *o
 	fake.deleteObjectMutex.RLock()
 	defer fake.deleteObjectMutex.RUnlock()
 	argsForCall := fake.deleteObjectArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4
+}
+
+func (fake *FakeObjectStore) DeleteObjectArgs() []FakeObjectStoreDeleteObjectArgs {
+	fake.deleteObjectMutex.RLock()
+	defer fake.deleteObjectMutex.RUnlock()
+	args := make([]FakeObjectStoreDeleteObjectArgs, len(fake.deleteObjectArgsForCall))
+	copy(args, fake.deleteObjectArgsForCall)
+	return args
 }
 
 func (fake *FakeObjectStore) DeleteObjectReturns(result1 *op.DeleteObjectResult, result2 error) {
@@ -289,11 +322,7 @@ func (fake *FakeObjectStore) DeleteObjectReturnsOnCall(i int, result1 *op.Delete
 func (fake *FakeObjectStore) PrefetchObject(arg1 context.Context, arg2 *op.BucketRecord, arg3 meta.ObjKey) (*op.ObjectState, error) {
 	fake.prefetchObjectMutex.Lock()
 	ret, specificReturn := fake.prefetchObjectReturnsOnCall[len(fake.prefetchObjectArgsForCall)]
-	fake.prefetchObjectArgsForCall = append(fake.prefetchObjectArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 meta.ObjKey
-	}{arg1, arg2, arg3})
+	fake.prefetchObjectArgsForCall = append(fake.prefetchObjectArgsForCall, FakeObjectStorePrefetchObjectArgs{arg1, arg2, arg3})
 	stub := fake.PrefetchObjectStub
 	fakeReturns := fake.prefetchObjectReturns
 	fake.recordInvocation("PrefetchObject", []interface{}{arg1, arg2, arg3})
@@ -323,7 +352,15 @@ func (fake *FakeObjectStore) PrefetchObjectArgsForCall(i int) (context.Context, 
 	fake.prefetchObjectMutex.RLock()
 	defer fake.prefetchObjectMutex.RUnlock()
 	argsForCall := fake.prefetchObjectArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeObjectStore) PrefetchObjectArgs() []FakeObjectStorePrefetchObjectArgs {
+	fake.prefetchObjectMutex.RLock()
+	defer fake.prefetchObjectMutex.RUnlock()
+	args := make([]FakeObjectStorePrefetchObjectArgs, len(fake.prefetchObjectArgsForCall))
+	copy(args, fake.prefetchObjectArgsForCall)
+	return args
 }
 
 func (fake *FakeObjectStore) PrefetchObjectReturns(result1 *op.ObjectState, result2 error) {
@@ -355,13 +392,7 @@ func (fake *FakeObjectStore) PrefetchObjectReturnsOnCall(i int, result1 *op.Obje
 func (fake *FakeObjectStore) PutObject(arg1 context.Context, arg2 *op.BucketRecord, arg3 meta.ObjKey, arg4 io.Reader, arg5 op.PutParams) (*op.PutResult, error) {
 	fake.putObjectMutex.Lock()
 	ret, specificReturn := fake.putObjectReturnsOnCall[len(fake.putObjectArgsForCall)]
-	fake.putObjectArgsForCall = append(fake.putObjectArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 meta.ObjKey
-		arg4 io.Reader
-		arg5 op.PutParams
-	}{arg1, arg2, arg3, arg4, arg5})
+	fake.putObjectArgsForCall = append(fake.putObjectArgsForCall, FakeObjectStorePutObjectArgs{arg1, arg2, arg3, arg4, arg5})
 	stub := fake.PutObjectStub
 	fakeReturns := fake.putObjectReturns
 	fake.recordInvocation("PutObject", []interface{}{arg1, arg2, arg3, arg4, arg5})
@@ -391,7 +422,15 @@ func (fake *FakeObjectStore) PutObjectArgsForCall(i int) (context.Context, *op.B
 	fake.putObjectMutex.RLock()
 	defer fake.putObjectMutex.RUnlock()
 	argsForCall := fake.putObjectArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4, argsForCall.arg5
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4, argsForCall.Arg5
+}
+
+func (fake *FakeObjectStore) PutObjectArgs() []FakeObjectStorePutObjectArgs {
+	fake.putObjectMutex.RLock()
+	defer fake.putObjectMutex.RUnlock()
+	args := make([]FakeObjectStorePutObjectArgs, len(fake.putObjectArgsForCall))
+	copy(args, fake.putObjectArgsForCall)
+	return args
 }
 
 func (fake *FakeObjectStore) PutObjectReturns(result1 *op.PutResult, result2 error) {
@@ -423,12 +462,7 @@ func (fake *FakeObjectStore) PutObjectReturnsOnCall(i int, result1 *op.PutResult
 func (fake *FakeObjectStore) ReadObject(arg1 context.Context, arg2 *op.ObjectState, arg3 op.ByteRange, arg4 io.Writer) error {
 	fake.readObjectMutex.Lock()
 	ret, specificReturn := fake.readObjectReturnsOnCall[len(fake.readObjectArgsForCall)]
-	fake.readObjectArgsForCall = append(fake.readObjectArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.ObjectState
-		arg3 op.ByteRange
-		arg4 io.Writer
-	}{arg1, arg2, arg3, arg4})
+	fake.readObjectArgsForCall = append(fake.readObjectArgsForCall, FakeObjectStoreReadObjectArgs{arg1, arg2, arg3, arg4})
 	stub := fake.ReadObjectStub
 	fakeReturns := fake.readObjectReturns
 	fake.recordInvocation("ReadObject", []interface{}{arg1, arg2, arg3, arg4})
@@ -458,7 +492,15 @@ func (fake *FakeObjectStore) ReadObjectArgsForCall(i int) (context.Context, *op.
 	fake.readObjectMutex.RLock()
 	defer fake.readObjectMutex.RUnlock()
 	argsForCall := fake.readObjectArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4
+}
+
+func (fake *FakeObjectStore) ReadObjectArgs() []FakeObjectStoreReadObjectArgs {
+	fake.readObjectMutex.RLock()
+	defer fake.readObjectMutex.RUnlock()
+	args := make([]FakeObjectStoreReadObjectArgs, len(fake.readObjectArgsForCall))
+	copy(args, fake.readObjectArgsForCall)
+	return args
 }
 
 func (fake *FakeObjectStore) ReadObjectReturns(result1 error) {
@@ -492,12 +534,7 @@ func (fake *FakeObjectStore) SetObjectAttrs(arg1 context.Context, arg2 *op.Objec
 	}
 	fake.setObjectAttrsMutex.Lock()
 	ret, specificReturn := fake.setObjectAttrsReturnsOnCall[len(fake.setObjectAttrsArgsForCall)]
-	fake.setObjectAttrsArgsForCall = append(fake.setObjectAttrsArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.ObjectState
-		arg3 map[string][]byte
-		arg4 []string
-	}{arg1, arg2, arg3, arg4Copy})
+	fake.setObjectAttrsArgsForCall = append(fake.setObjectAttrsArgsForCall, FakeObjectStoreSetObjectAttrsArgs{arg1, arg2, arg3, arg4Copy})
 	stub := fake.SetObjectAttrsStub
 	fakeReturns := fake.setObjectAttrsReturns
 	fake.recordInvocation("SetObjectAttrs", []interface{}{arg1, arg2, arg3, arg4Copy})
@@ -527,7 +564,15 @@ func (fake *FakeObjectStore) SetObjectAttrsArgsForCall(i int) (context.Context, 
 	fake.setObjectAttrsMutex.RLock()
 	defer fake.setObjectAttrsMutex.RUnlock()
 	argsForCall := fake.setObjectAttrsArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4
+}
+
+func (fake *FakeObjectStore) SetObjectAttrsArgs() []FakeObjectStoreSetObjectAttrsArgs {
+	fake.setObjectAttrsMutex.RLock()
+	defer fake.setObjectAttrsMutex.RUnlock()
+	args := make([]FakeObjectStoreSetObjectAttrsArgs, len(fake.setObjectAttrsArgsForCall))
+	copy(args, fake.setObjectAttrsArgsForCall)
+	return args
 }
 
 func (fake *FakeObjectStore) SetObjectAttrsReturns(result1 error) {
@@ -556,11 +601,7 @@ func (fake *FakeObjectStore) SetObjectAttrsReturnsOnCall(i int, result1 error) {
 func (fake *FakeObjectStore) StatForRemoval(arg1 context.Context, arg2 *op.BucketRecord, arg3 meta.ObjKey) (*op.ObjectState, error) {
 	fake.statForRemovalMutex.Lock()
 	ret, specificReturn := fake.statForRemovalReturnsOnCall[len(fake.statForRemovalArgsForCall)]
-	fake.statForRemovalArgsForCall = append(fake.statForRemovalArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 meta.ObjKey
-	}{arg1, arg2, arg3})
+	fake.statForRemovalArgsForCall = append(fake.statForRemovalArgsForCall, FakeObjectStoreStatForRemovalArgs{arg1, arg2, arg3})
 	stub := fake.StatForRemovalStub
 	fakeReturns := fake.statForRemovalReturns
 	fake.recordInvocation("StatForRemoval", []interface{}{arg1, arg2, arg3})
@@ -590,7 +631,15 @@ func (fake *FakeObjectStore) StatForRemovalArgsForCall(i int) (context.Context, 
 	fake.statForRemovalMutex.RLock()
 	defer fake.statForRemovalMutex.RUnlock()
 	argsForCall := fake.statForRemovalArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeObjectStore) StatForRemovalArgs() []FakeObjectStoreStatForRemovalArgs {
+	fake.statForRemovalMutex.RLock()
+	defer fake.statForRemovalMutex.RUnlock()
+	args := make([]FakeObjectStoreStatForRemovalArgs, len(fake.statForRemovalArgsForCall))
+	copy(args, fake.statForRemovalArgsForCall)
+	return args
 }
 
 func (fake *FakeObjectStore) StatForRemovalReturns(result1 *op.ObjectState, result2 error) {
@@ -622,11 +671,7 @@ func (fake *FakeObjectStore) StatForRemovalReturnsOnCall(i int, result1 *op.Obje
 func (fake *FakeObjectStore) StatObject(arg1 context.Context, arg2 *op.BucketRecord, arg3 meta.ObjKey) (*op.ObjectState, error) {
 	fake.statObjectMutex.Lock()
 	ret, specificReturn := fake.statObjectReturnsOnCall[len(fake.statObjectArgsForCall)]
-	fake.statObjectArgsForCall = append(fake.statObjectArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 meta.ObjKey
-	}{arg1, arg2, arg3})
+	fake.statObjectArgsForCall = append(fake.statObjectArgsForCall, FakeObjectStoreStatObjectArgs{arg1, arg2, arg3})
 	stub := fake.StatObjectStub
 	fakeReturns := fake.statObjectReturns
 	fake.recordInvocation("StatObject", []interface{}{arg1, arg2, arg3})
@@ -656,7 +701,15 @@ func (fake *FakeObjectStore) StatObjectArgsForCall(i int) (context.Context, *op.
 	fake.statObjectMutex.RLock()
 	defer fake.statObjectMutex.RUnlock()
 	argsForCall := fake.statObjectArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeObjectStore) StatObjectArgs() []FakeObjectStoreStatObjectArgs {
+	fake.statObjectMutex.RLock()
+	defer fake.statObjectMutex.RUnlock()
+	args := make([]FakeObjectStoreStatObjectArgs, len(fake.statObjectArgsForCall))
+	copy(args, fake.statObjectArgsForCall)
+	return args
 }
 
 func (fake *FakeObjectStore) StatObjectReturns(result1 *op.ObjectState, result2 error) {
@@ -688,11 +741,7 @@ func (fake *FakeObjectStore) StatObjectReturnsOnCall(i int, result1 *op.ObjectSt
 func (fake *FakeObjectStore) UpdateOLH(arg1 context.Context, arg2 *op.BucketRecord, arg3 meta.ObjKey) error {
 	fake.updateOLHMutex.Lock()
 	ret, specificReturn := fake.updateOLHReturnsOnCall[len(fake.updateOLHArgsForCall)]
-	fake.updateOLHArgsForCall = append(fake.updateOLHArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 meta.ObjKey
-	}{arg1, arg2, arg3})
+	fake.updateOLHArgsForCall = append(fake.updateOLHArgsForCall, FakeObjectStoreUpdateOLHArgs{arg1, arg2, arg3})
 	stub := fake.UpdateOLHStub
 	fakeReturns := fake.updateOLHReturns
 	fake.recordInvocation("UpdateOLH", []interface{}{arg1, arg2, arg3})
@@ -722,7 +771,15 @@ func (fake *FakeObjectStore) UpdateOLHArgsForCall(i int) (context.Context, *op.B
 	fake.updateOLHMutex.RLock()
 	defer fake.updateOLHMutex.RUnlock()
 	argsForCall := fake.updateOLHArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeObjectStore) UpdateOLHArgs() []FakeObjectStoreUpdateOLHArgs {
+	fake.updateOLHMutex.RLock()
+	defer fake.updateOLHMutex.RUnlock()
+	args := make([]FakeObjectStoreUpdateOLHArgs, len(fake.updateOLHArgsForCall))
+	copy(args, fake.updateOLHArgsForCall)
+	return args
 }
 
 func (fake *FakeObjectStore) UpdateOLHReturns(result1 error) {
@@ -758,9 +815,18 @@ func (fake *FakeObjectStore) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeObjectStore) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeObjectStore) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}

@@ -11,12 +11,8 @@ import (
 type FakeMetadataStore struct {
 	GetStub        func(context.Context, string, string) (op.MetadataEntry, error)
 	getMutex       sync.RWMutex
-	getArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-	}
-	getReturns struct {
+	getArgsForCall []FakeMetadataStoreGetArgs
+	getReturns     struct {
 		result1 op.MetadataEntry
 		result2 error
 	}
@@ -26,13 +22,8 @@ type FakeMetadataStore struct {
 	}
 	ListStub        func(context.Context, string, string, int) ([]string, string, bool, error)
 	listMutex       sync.RWMutex
-	listArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-		arg4 int
-	}
-	listReturns struct {
+	listArgsForCall []FakeMetadataStoreListArgs
+	listReturns     struct {
 		result1 []string
 		result2 string
 		result3 bool
@@ -46,14 +37,8 @@ type FakeMetadataStore struct {
 	}
 	PutStub        func(context.Context, string, string, op.MetadataEntry, op.PutMetadataOptions) error
 	putMutex       sync.RWMutex
-	putArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-		arg4 op.MetadataEntry
-		arg5 op.PutMetadataOptions
-	}
-	putReturns struct {
+	putArgsForCall []FakeMetadataStorePutArgs
+	putReturns     struct {
 		result1 error
 	}
 	putReturnsOnCall map[int]struct {
@@ -61,12 +46,8 @@ type FakeMetadataStore struct {
 	}
 	RemoveStub        func(context.Context, string, string) error
 	removeMutex       sync.RWMutex
-	removeArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-	}
-	removeReturns struct {
+	removeArgsForCall []FakeMetadataStoreRemoveArgs
+	removeReturns     struct {
 		result1 error
 	}
 	removeReturnsOnCall map[int]struct {
@@ -74,26 +55,53 @@ type FakeMetadataStore struct {
 	}
 	SectionsStub        func() []string
 	sectionsMutex       sync.RWMutex
-	sectionsArgsForCall []struct {
-	}
-	sectionsReturns struct {
+	sectionsArgsForCall []struct{}
+	sectionsReturns     struct {
 		result1 []string
 	}
 	sectionsReturnsOnCall map[int]struct {
 		result1 []string
 	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
+}
+
+// FakeMetadataStoreGetArgs holds the arguments of one call to Get.
+type FakeMetadataStoreGetArgs struct {
+	Arg1 context.Context
+	Arg2 string
+	Arg3 string
+}
+
+// FakeMetadataStoreListArgs holds the arguments of one call to List.
+type FakeMetadataStoreListArgs struct {
+	Arg1 context.Context
+	Arg2 string
+	Arg3 string
+	Arg4 int
+}
+
+// FakeMetadataStorePutArgs holds the arguments of one call to Put.
+type FakeMetadataStorePutArgs struct {
+	Arg1 context.Context
+	Arg2 string
+	Arg3 string
+	Arg4 op.MetadataEntry
+	Arg5 op.PutMetadataOptions
+}
+
+// FakeMetadataStoreRemoveArgs holds the arguments of one call to Remove.
+type FakeMetadataStoreRemoveArgs struct {
+	Arg1 context.Context
+	Arg2 string
+	Arg3 string
 }
 
 func (fake *FakeMetadataStore) Get(arg1 context.Context, arg2 string, arg3 string) (op.MetadataEntry, error) {
 	fake.getMutex.Lock()
 	ret, specificReturn := fake.getReturnsOnCall[len(fake.getArgsForCall)]
-	fake.getArgsForCall = append(fake.getArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-	}{arg1, arg2, arg3})
+	fake.getArgsForCall = append(fake.getArgsForCall, FakeMetadataStoreGetArgs{arg1, arg2, arg3})
 	stub := fake.GetStub
 	fakeReturns := fake.getReturns
 	fake.recordInvocation("Get", []interface{}{arg1, arg2, arg3})
@@ -123,7 +131,15 @@ func (fake *FakeMetadataStore) GetArgsForCall(i int) (context.Context, string, s
 	fake.getMutex.RLock()
 	defer fake.getMutex.RUnlock()
 	argsForCall := fake.getArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeMetadataStore) GetArgs() []FakeMetadataStoreGetArgs {
+	fake.getMutex.RLock()
+	defer fake.getMutex.RUnlock()
+	args := make([]FakeMetadataStoreGetArgs, len(fake.getArgsForCall))
+	copy(args, fake.getArgsForCall)
+	return args
 }
 
 func (fake *FakeMetadataStore) GetReturns(result1 op.MetadataEntry, result2 error) {
@@ -155,12 +171,7 @@ func (fake *FakeMetadataStore) GetReturnsOnCall(i int, result1 op.MetadataEntry,
 func (fake *FakeMetadataStore) List(arg1 context.Context, arg2 string, arg3 string, arg4 int) ([]string, string, bool, error) {
 	fake.listMutex.Lock()
 	ret, specificReturn := fake.listReturnsOnCall[len(fake.listArgsForCall)]
-	fake.listArgsForCall = append(fake.listArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-		arg4 int
-	}{arg1, arg2, arg3, arg4})
+	fake.listArgsForCall = append(fake.listArgsForCall, FakeMetadataStoreListArgs{arg1, arg2, arg3, arg4})
 	stub := fake.ListStub
 	fakeReturns := fake.listReturns
 	fake.recordInvocation("List", []interface{}{arg1, arg2, arg3, arg4})
@@ -190,7 +201,15 @@ func (fake *FakeMetadataStore) ListArgsForCall(i int) (context.Context, string, 
 	fake.listMutex.RLock()
 	defer fake.listMutex.RUnlock()
 	argsForCall := fake.listArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4
+}
+
+func (fake *FakeMetadataStore) ListArgs() []FakeMetadataStoreListArgs {
+	fake.listMutex.RLock()
+	defer fake.listMutex.RUnlock()
+	args := make([]FakeMetadataStoreListArgs, len(fake.listArgsForCall))
+	copy(args, fake.listArgsForCall)
+	return args
 }
 
 func (fake *FakeMetadataStore) ListReturns(result1 []string, result2 string, result3 bool, result4 error) {
@@ -228,13 +247,7 @@ func (fake *FakeMetadataStore) ListReturnsOnCall(i int, result1 []string, result
 func (fake *FakeMetadataStore) Put(arg1 context.Context, arg2 string, arg3 string, arg4 op.MetadataEntry, arg5 op.PutMetadataOptions) error {
 	fake.putMutex.Lock()
 	ret, specificReturn := fake.putReturnsOnCall[len(fake.putArgsForCall)]
-	fake.putArgsForCall = append(fake.putArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-		arg4 op.MetadataEntry
-		arg5 op.PutMetadataOptions
-	}{arg1, arg2, arg3, arg4, arg5})
+	fake.putArgsForCall = append(fake.putArgsForCall, FakeMetadataStorePutArgs{arg1, arg2, arg3, arg4, arg5})
 	stub := fake.PutStub
 	fakeReturns := fake.putReturns
 	fake.recordInvocation("Put", []interface{}{arg1, arg2, arg3, arg4, arg5})
@@ -264,7 +277,15 @@ func (fake *FakeMetadataStore) PutArgsForCall(i int) (context.Context, string, s
 	fake.putMutex.RLock()
 	defer fake.putMutex.RUnlock()
 	argsForCall := fake.putArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4, argsForCall.arg5
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4, argsForCall.Arg5
+}
+
+func (fake *FakeMetadataStore) PutArgs() []FakeMetadataStorePutArgs {
+	fake.putMutex.RLock()
+	defer fake.putMutex.RUnlock()
+	args := make([]FakeMetadataStorePutArgs, len(fake.putArgsForCall))
+	copy(args, fake.putArgsForCall)
+	return args
 }
 
 func (fake *FakeMetadataStore) PutReturns(result1 error) {
@@ -293,11 +314,7 @@ func (fake *FakeMetadataStore) PutReturnsOnCall(i int, result1 error) {
 func (fake *FakeMetadataStore) Remove(arg1 context.Context, arg2 string, arg3 string) error {
 	fake.removeMutex.Lock()
 	ret, specificReturn := fake.removeReturnsOnCall[len(fake.removeArgsForCall)]
-	fake.removeArgsForCall = append(fake.removeArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-	}{arg1, arg2, arg3})
+	fake.removeArgsForCall = append(fake.removeArgsForCall, FakeMetadataStoreRemoveArgs{arg1, arg2, arg3})
 	stub := fake.RemoveStub
 	fakeReturns := fake.removeReturns
 	fake.recordInvocation("Remove", []interface{}{arg1, arg2, arg3})
@@ -327,7 +344,15 @@ func (fake *FakeMetadataStore) RemoveArgsForCall(i int) (context.Context, string
 	fake.removeMutex.RLock()
 	defer fake.removeMutex.RUnlock()
 	argsForCall := fake.removeArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeMetadataStore) RemoveArgs() []FakeMetadataStoreRemoveArgs {
+	fake.removeMutex.RLock()
+	defer fake.removeMutex.RUnlock()
+	args := make([]FakeMetadataStoreRemoveArgs, len(fake.removeArgsForCall))
+	copy(args, fake.removeArgsForCall)
+	return args
 }
 
 func (fake *FakeMetadataStore) RemoveReturns(result1 error) {
@@ -356,8 +381,7 @@ func (fake *FakeMetadataStore) RemoveReturnsOnCall(i int, result1 error) {
 func (fake *FakeMetadataStore) Sections() []string {
 	fake.sectionsMutex.Lock()
 	ret, specificReturn := fake.sectionsReturnsOnCall[len(fake.sectionsArgsForCall)]
-	fake.sectionsArgsForCall = append(fake.sectionsArgsForCall, struct {
-	}{})
+	fake.sectionsArgsForCall = append(fake.sectionsArgsForCall, struct{}{})
 	stub := fake.SectionsStub
 	fakeReturns := fake.sectionsReturns
 	fake.recordInvocation("Sections", []interface{}{})
@@ -416,9 +440,18 @@ func (fake *FakeMetadataStore) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeMetadataStore) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeMetadataStore) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}

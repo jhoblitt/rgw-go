@@ -11,11 +11,8 @@ import (
 type FakeExecer struct {
 	OutputStub        func(context.Context, harness.Cmd) ([]byte, error)
 	outputMutex       sync.RWMutex
-	outputArgsForCall []struct {
-		arg1 context.Context
-		arg2 harness.Cmd
-	}
-	outputReturns struct {
+	outputArgsForCall []FakeExecerOutputArgs
+	outputReturns     struct {
 		result1 []byte
 		result2 error
 	}
@@ -24,16 +21,20 @@ type FakeExecer struct {
 		result2 error
 	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
+}
+
+// FakeExecerOutputArgs holds the arguments of one call to Output.
+type FakeExecerOutputArgs struct {
+	Arg1 context.Context
+	Arg2 harness.Cmd
 }
 
 func (fake *FakeExecer) Output(arg1 context.Context, arg2 harness.Cmd) ([]byte, error) {
 	fake.outputMutex.Lock()
 	ret, specificReturn := fake.outputReturnsOnCall[len(fake.outputArgsForCall)]
-	fake.outputArgsForCall = append(fake.outputArgsForCall, struct {
-		arg1 context.Context
-		arg2 harness.Cmd
-	}{arg1, arg2})
+	fake.outputArgsForCall = append(fake.outputArgsForCall, FakeExecerOutputArgs{arg1, arg2})
 	stub := fake.OutputStub
 	fakeReturns := fake.outputReturns
 	fake.recordInvocation("Output", []interface{}{arg1, arg2})
@@ -63,7 +64,15 @@ func (fake *FakeExecer) OutputArgsForCall(i int) (context.Context, harness.Cmd) 
 	fake.outputMutex.RLock()
 	defer fake.outputMutex.RUnlock()
 	argsForCall := fake.outputArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeExecer) OutputArgs() []FakeExecerOutputArgs {
+	fake.outputMutex.RLock()
+	defer fake.outputMutex.RUnlock()
+	args := make([]FakeExecerOutputArgs, len(fake.outputArgsForCall))
+	copy(args, fake.outputArgsForCall)
+	return args
 }
 
 func (fake *FakeExecer) OutputReturns(result1 []byte, result2 error) {
@@ -102,9 +111,18 @@ func (fake *FakeExecer) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeExecer) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeExecer) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}

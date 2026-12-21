@@ -177,20 +177,30 @@ type zstdEncoder struct{ pool *zstdPool }
 // one compression at a time. ZstdCompressor::compress creates and frees a
 // stream for each block, so radosgw holds zstd state only while a block
 // compresses; the pool keeps an encoder for each compression running at once
-// and lets the GC free the idle ones, which at level 10 and up hold 34 MiB of
-// match tables each. EncodeAll's frames do not depend on an encoder's
+// and lets the GC free the idle ones, which hold 34 MiB of match tables each
+// from level 10 and up to about 100 MB each from level 18. EncodeAll's frames do not depend on an encoder's
 // concurrency. WithZeroFrames writes a frame for an empty input too.
 type zstdPool struct {
 	level zstd.EncoderLevel
 	idle  sync.Pool
 }
 
-var zstdPools = map[zstd.EncoderLevel]*zstdPool{
-	zstd.SpeedFastest:           {level: zstd.SpeedFastest},
-	zstd.SpeedDefault:           {level: zstd.SpeedDefault},
-	zstd.SpeedBetterCompression: {level: zstd.SpeedBetterCompression},
-	zstd.SpeedBestCompression:   {level: zstd.SpeedBestCompression},
-}
+// zstdMaxLevel is ZSTD_MAX_CLEVEL.
+const zstdMaxLevel = 22
+
+// zstdPools has a pool for every level EncoderLevelFromZstd answers. It is
+// built from the answers because a klauspost release can add a level, as
+// v1.21.0 did for 18 and up.
+var zstdPools = func() map[zstd.EncoderLevel]*zstdPool {
+	pools := map[zstd.EncoderLevel]*zstdPool{}
+	for level := range zstdMaxLevel + 1 {
+		l := zstd.EncoderLevelFromZstd(level)
+		if pools[l] == nil {
+			pools[l] = &zstdPool{level: l}
+		}
+	}
+	return pools
+}()
 
 // zstdEncodersMade counts the encoders the pools have made.
 var zstdEncodersMade atomic.Int64

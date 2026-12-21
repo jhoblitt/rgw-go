@@ -13,12 +13,8 @@ import (
 type FakeHeadStater struct {
 	StatObjectStub        func(context.Context, *op.BucketRecord, meta.ObjKey) (*op.ObjectState, error)
 	statObjectMutex       sync.RWMutex
-	statObjectArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 meta.ObjKey
-	}
-	statObjectReturns struct {
+	statObjectArgsForCall []FakeHeadStaterStatObjectArgs
+	statObjectReturns     struct {
 		result1 *op.ObjectState
 		result2 error
 	}
@@ -27,17 +23,21 @@ type FakeHeadStater struct {
 		result2 error
 	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
+}
+
+// FakeHeadStaterStatObjectArgs holds the arguments of one call to StatObject.
+type FakeHeadStaterStatObjectArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
+	Arg3 meta.ObjKey
 }
 
 func (fake *FakeHeadStater) StatObject(arg1 context.Context, arg2 *op.BucketRecord, arg3 meta.ObjKey) (*op.ObjectState, error) {
 	fake.statObjectMutex.Lock()
 	ret, specificReturn := fake.statObjectReturnsOnCall[len(fake.statObjectArgsForCall)]
-	fake.statObjectArgsForCall = append(fake.statObjectArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 meta.ObjKey
-	}{arg1, arg2, arg3})
+	fake.statObjectArgsForCall = append(fake.statObjectArgsForCall, FakeHeadStaterStatObjectArgs{arg1, arg2, arg3})
 	stub := fake.StatObjectStub
 	fakeReturns := fake.statObjectReturns
 	fake.recordInvocation("StatObject", []interface{}{arg1, arg2, arg3})
@@ -67,7 +67,15 @@ func (fake *FakeHeadStater) StatObjectArgsForCall(i int) (context.Context, *op.B
 	fake.statObjectMutex.RLock()
 	defer fake.statObjectMutex.RUnlock()
 	argsForCall := fake.statObjectArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeHeadStater) StatObjectArgs() []FakeHeadStaterStatObjectArgs {
+	fake.statObjectMutex.RLock()
+	defer fake.statObjectMutex.RUnlock()
+	args := make([]FakeHeadStaterStatObjectArgs, len(fake.statObjectArgsForCall))
+	copy(args, fake.statObjectArgsForCall)
+	return args
 }
 
 func (fake *FakeHeadStater) StatObjectReturns(result1 *op.ObjectState, result2 error) {
@@ -106,9 +114,18 @@ func (fake *FakeHeadStater) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeHeadStater) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeHeadStater) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}

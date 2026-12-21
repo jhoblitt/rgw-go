@@ -12,15 +12,8 @@ import (
 type FakeStatsStore struct {
 	AdjustStatsStub        func(context.Context, *op.BucketRecord, meta.Owner, int64, int64, int64) error
 	adjustStatsMutex       sync.RWMutex
-	adjustStatsArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 meta.Owner
-		arg4 int64
-		arg5 int64
-		arg6 int64
-	}
-	adjustStatsReturns struct {
+	adjustStatsArgsForCall []FakeStatsStoreAdjustStatsArgs
+	adjustStatsReturns     struct {
 		result1 error
 	}
 	adjustStatsReturnsOnCall map[int]struct {
@@ -28,11 +21,8 @@ type FakeStatsStore struct {
 	}
 	BucketStatsStub        func(context.Context, *op.BucketRecord) (op.Stats, error)
 	bucketStatsMutex       sync.RWMutex
-	bucketStatsArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-	}
-	bucketStatsReturns struct {
+	bucketStatsArgsForCall []FakeStatsStoreBucketStatsArgs
+	bucketStatsReturns     struct {
 		result1 op.Stats
 		result2 error
 	}
@@ -42,14 +32,8 @@ type FakeStatsStore struct {
 	}
 	CheckQuotaStub        func(context.Context, *op.BucketRecord, meta.Owner, int64, int64) error
 	checkQuotaMutex       sync.RWMutex
-	checkQuotaArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 meta.Owner
-		arg4 int64
-		arg5 int64
-	}
-	checkQuotaReturns struct {
+	checkQuotaArgsForCall []FakeStatsStoreCheckQuotaArgs
+	checkQuotaReturns     struct {
 		result1 error
 	}
 	checkQuotaReturnsOnCall map[int]struct {
@@ -57,11 +41,8 @@ type FakeStatsStore struct {
 	}
 	UserStatsStub        func(context.Context, meta.Owner) (op.Stats, error)
 	userStatsMutex       sync.RWMutex
-	userStatsArgsForCall []struct {
-		arg1 context.Context
-		arg2 meta.Owner
-	}
-	userStatsReturns struct {
+	userStatsArgsForCall []FakeStatsStoreUserStatsArgs
+	userStatsReturns     struct {
 		result1 op.Stats
 		result2 error
 	}
@@ -70,20 +51,45 @@ type FakeStatsStore struct {
 		result2 error
 	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
+}
+
+// FakeStatsStoreAdjustStatsArgs holds the arguments of one call to AdjustStats.
+type FakeStatsStoreAdjustStatsArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
+	Arg3 meta.Owner
+	Arg4 int64
+	Arg5 int64
+	Arg6 int64
+}
+
+// FakeStatsStoreBucketStatsArgs holds the arguments of one call to BucketStats.
+type FakeStatsStoreBucketStatsArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
+}
+
+// FakeStatsStoreCheckQuotaArgs holds the arguments of one call to CheckQuota.
+type FakeStatsStoreCheckQuotaArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
+	Arg3 meta.Owner
+	Arg4 int64
+	Arg5 int64
+}
+
+// FakeStatsStoreUserStatsArgs holds the arguments of one call to UserStats.
+type FakeStatsStoreUserStatsArgs struct {
+	Arg1 context.Context
+	Arg2 meta.Owner
 }
 
 func (fake *FakeStatsStore) AdjustStats(arg1 context.Context, arg2 *op.BucketRecord, arg3 meta.Owner, arg4 int64, arg5 int64, arg6 int64) error {
 	fake.adjustStatsMutex.Lock()
 	ret, specificReturn := fake.adjustStatsReturnsOnCall[len(fake.adjustStatsArgsForCall)]
-	fake.adjustStatsArgsForCall = append(fake.adjustStatsArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 meta.Owner
-		arg4 int64
-		arg5 int64
-		arg6 int64
-	}{arg1, arg2, arg3, arg4, arg5, arg6})
+	fake.adjustStatsArgsForCall = append(fake.adjustStatsArgsForCall, FakeStatsStoreAdjustStatsArgs{arg1, arg2, arg3, arg4, arg5, arg6})
 	stub := fake.AdjustStatsStub
 	fakeReturns := fake.adjustStatsReturns
 	fake.recordInvocation("AdjustStats", []interface{}{arg1, arg2, arg3, arg4, arg5, arg6})
@@ -113,7 +119,15 @@ func (fake *FakeStatsStore) AdjustStatsArgsForCall(i int) (context.Context, *op.
 	fake.adjustStatsMutex.RLock()
 	defer fake.adjustStatsMutex.RUnlock()
 	argsForCall := fake.adjustStatsArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4, argsForCall.arg5, argsForCall.arg6
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4, argsForCall.Arg5, argsForCall.Arg6
+}
+
+func (fake *FakeStatsStore) AdjustStatsArgs() []FakeStatsStoreAdjustStatsArgs {
+	fake.adjustStatsMutex.RLock()
+	defer fake.adjustStatsMutex.RUnlock()
+	args := make([]FakeStatsStoreAdjustStatsArgs, len(fake.adjustStatsArgsForCall))
+	copy(args, fake.adjustStatsArgsForCall)
+	return args
 }
 
 func (fake *FakeStatsStore) AdjustStatsReturns(result1 error) {
@@ -142,10 +156,7 @@ func (fake *FakeStatsStore) AdjustStatsReturnsOnCall(i int, result1 error) {
 func (fake *FakeStatsStore) BucketStats(arg1 context.Context, arg2 *op.BucketRecord) (op.Stats, error) {
 	fake.bucketStatsMutex.Lock()
 	ret, specificReturn := fake.bucketStatsReturnsOnCall[len(fake.bucketStatsArgsForCall)]
-	fake.bucketStatsArgsForCall = append(fake.bucketStatsArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-	}{arg1, arg2})
+	fake.bucketStatsArgsForCall = append(fake.bucketStatsArgsForCall, FakeStatsStoreBucketStatsArgs{arg1, arg2})
 	stub := fake.BucketStatsStub
 	fakeReturns := fake.bucketStatsReturns
 	fake.recordInvocation("BucketStats", []interface{}{arg1, arg2})
@@ -175,7 +186,15 @@ func (fake *FakeStatsStore) BucketStatsArgsForCall(i int) (context.Context, *op.
 	fake.bucketStatsMutex.RLock()
 	defer fake.bucketStatsMutex.RUnlock()
 	argsForCall := fake.bucketStatsArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeStatsStore) BucketStatsArgs() []FakeStatsStoreBucketStatsArgs {
+	fake.bucketStatsMutex.RLock()
+	defer fake.bucketStatsMutex.RUnlock()
+	args := make([]FakeStatsStoreBucketStatsArgs, len(fake.bucketStatsArgsForCall))
+	copy(args, fake.bucketStatsArgsForCall)
+	return args
 }
 
 func (fake *FakeStatsStore) BucketStatsReturns(result1 op.Stats, result2 error) {
@@ -207,13 +226,7 @@ func (fake *FakeStatsStore) BucketStatsReturnsOnCall(i int, result1 op.Stats, re
 func (fake *FakeStatsStore) CheckQuota(arg1 context.Context, arg2 *op.BucketRecord, arg3 meta.Owner, arg4 int64, arg5 int64) error {
 	fake.checkQuotaMutex.Lock()
 	ret, specificReturn := fake.checkQuotaReturnsOnCall[len(fake.checkQuotaArgsForCall)]
-	fake.checkQuotaArgsForCall = append(fake.checkQuotaArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 meta.Owner
-		arg4 int64
-		arg5 int64
-	}{arg1, arg2, arg3, arg4, arg5})
+	fake.checkQuotaArgsForCall = append(fake.checkQuotaArgsForCall, FakeStatsStoreCheckQuotaArgs{arg1, arg2, arg3, arg4, arg5})
 	stub := fake.CheckQuotaStub
 	fakeReturns := fake.checkQuotaReturns
 	fake.recordInvocation("CheckQuota", []interface{}{arg1, arg2, arg3, arg4, arg5})
@@ -243,7 +256,15 @@ func (fake *FakeStatsStore) CheckQuotaArgsForCall(i int) (context.Context, *op.B
 	fake.checkQuotaMutex.RLock()
 	defer fake.checkQuotaMutex.RUnlock()
 	argsForCall := fake.checkQuotaArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4, argsForCall.arg5
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4, argsForCall.Arg5
+}
+
+func (fake *FakeStatsStore) CheckQuotaArgs() []FakeStatsStoreCheckQuotaArgs {
+	fake.checkQuotaMutex.RLock()
+	defer fake.checkQuotaMutex.RUnlock()
+	args := make([]FakeStatsStoreCheckQuotaArgs, len(fake.checkQuotaArgsForCall))
+	copy(args, fake.checkQuotaArgsForCall)
+	return args
 }
 
 func (fake *FakeStatsStore) CheckQuotaReturns(result1 error) {
@@ -272,10 +293,7 @@ func (fake *FakeStatsStore) CheckQuotaReturnsOnCall(i int, result1 error) {
 func (fake *FakeStatsStore) UserStats(arg1 context.Context, arg2 meta.Owner) (op.Stats, error) {
 	fake.userStatsMutex.Lock()
 	ret, specificReturn := fake.userStatsReturnsOnCall[len(fake.userStatsArgsForCall)]
-	fake.userStatsArgsForCall = append(fake.userStatsArgsForCall, struct {
-		arg1 context.Context
-		arg2 meta.Owner
-	}{arg1, arg2})
+	fake.userStatsArgsForCall = append(fake.userStatsArgsForCall, FakeStatsStoreUserStatsArgs{arg1, arg2})
 	stub := fake.UserStatsStub
 	fakeReturns := fake.userStatsReturns
 	fake.recordInvocation("UserStats", []interface{}{arg1, arg2})
@@ -305,7 +323,15 @@ func (fake *FakeStatsStore) UserStatsArgsForCall(i int) (context.Context, meta.O
 	fake.userStatsMutex.RLock()
 	defer fake.userStatsMutex.RUnlock()
 	argsForCall := fake.userStatsArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeStatsStore) UserStatsArgs() []FakeStatsStoreUserStatsArgs {
+	fake.userStatsMutex.RLock()
+	defer fake.userStatsMutex.RUnlock()
+	args := make([]FakeStatsStoreUserStatsArgs, len(fake.userStatsArgsForCall))
+	copy(args, fake.userStatsArgsForCall)
+	return args
 }
 
 func (fake *FakeStatsStore) UserStatsReturns(result1 op.Stats, result2 error) {
@@ -344,9 +370,18 @@ func (fake *FakeStatsStore) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeStatsStore) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeStatsStore) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}

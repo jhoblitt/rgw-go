@@ -9,27 +9,28 @@ import (
 )
 
 type FakeUsageLogger struct {
-	LogStub        func(context.Context, op.UsageEntry)
-	logMutex       sync.RWMutex
-	logArgsForCall []struct {
-		arg1 context.Context
-		arg2 op.UsageEntry
-	}
+	LogStub          func(context.Context, op.UsageEntry)
+	logMutex         sync.RWMutex
+	logArgsForCall   []FakeUsageLoggerLogArgs
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
+}
+
+// FakeUsageLoggerLogArgs holds the arguments of one call to Log.
+type FakeUsageLoggerLogArgs struct {
+	Arg1 context.Context
+	Arg2 op.UsageEntry
 }
 
 func (fake *FakeUsageLogger) Log(arg1 context.Context, arg2 op.UsageEntry) {
 	fake.logMutex.Lock()
-	fake.logArgsForCall = append(fake.logArgsForCall, struct {
-		arg1 context.Context
-		arg2 op.UsageEntry
-	}{arg1, arg2})
+	fake.logArgsForCall = append(fake.logArgsForCall, FakeUsageLoggerLogArgs{arg1, arg2})
 	stub := fake.LogStub
 	fake.recordInvocation("Log", []interface{}{arg1, arg2})
 	fake.logMutex.Unlock()
 	if stub != nil {
-		fake.LogStub(arg1, arg2)
+		stub(arg1, arg2)
 	}
 }
 
@@ -49,7 +50,15 @@ func (fake *FakeUsageLogger) LogArgsForCall(i int) (context.Context, op.UsageEnt
 	fake.logMutex.RLock()
 	defer fake.logMutex.RUnlock()
 	argsForCall := fake.logArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeUsageLogger) LogArgs() []FakeUsageLoggerLogArgs {
+	fake.logMutex.RLock()
+	defer fake.logMutex.RUnlock()
+	args := make([]FakeUsageLoggerLogArgs, len(fake.logArgsForCall))
+	copy(args, fake.logArgsForCall)
+	return args
 }
 
 func (fake *FakeUsageLogger) Invocations() map[string][][]interface{} {
@@ -62,9 +71,18 @@ func (fake *FakeUsageLogger) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeUsageLogger) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeUsageLogger) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}

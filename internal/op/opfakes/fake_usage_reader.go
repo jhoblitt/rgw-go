@@ -11,16 +11,8 @@ import (
 type FakeUsageReader struct {
 	ReadUsageStub        func(context.Context, string, string, uint64, uint64, uint32, *op.UsageIter) ([]op.UsageRecord, bool, error)
 	readUsageMutex       sync.RWMutex
-	readUsageArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-		arg4 uint64
-		arg5 uint64
-		arg6 uint32
-		arg7 *op.UsageIter
-	}
-	readUsageReturns struct {
+	readUsageArgsForCall []FakeUsageReaderReadUsageArgs
+	readUsageReturns     struct {
 		result1 []op.UsageRecord
 		result2 bool
 		result3 error
@@ -32,35 +24,42 @@ type FakeUsageReader struct {
 	}
 	TrimUsageStub        func(context.Context, string, string, uint64, uint64) error
 	trimUsageMutex       sync.RWMutex
-	trimUsageArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-		arg4 uint64
-		arg5 uint64
-	}
-	trimUsageReturns struct {
+	trimUsageArgsForCall []FakeUsageReaderTrimUsageArgs
+	trimUsageReturns     struct {
 		result1 error
 	}
 	trimUsageReturnsOnCall map[int]struct {
 		result1 error
 	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
+}
+
+// FakeUsageReaderReadUsageArgs holds the arguments of one call to ReadUsage.
+type FakeUsageReaderReadUsageArgs struct {
+	Arg1 context.Context
+	Arg2 string
+	Arg3 string
+	Arg4 uint64
+	Arg5 uint64
+	Arg6 uint32
+	Arg7 *op.UsageIter
+}
+
+// FakeUsageReaderTrimUsageArgs holds the arguments of one call to TrimUsage.
+type FakeUsageReaderTrimUsageArgs struct {
+	Arg1 context.Context
+	Arg2 string
+	Arg3 string
+	Arg4 uint64
+	Arg5 uint64
 }
 
 func (fake *FakeUsageReader) ReadUsage(arg1 context.Context, arg2 string, arg3 string, arg4 uint64, arg5 uint64, arg6 uint32, arg7 *op.UsageIter) ([]op.UsageRecord, bool, error) {
 	fake.readUsageMutex.Lock()
 	ret, specificReturn := fake.readUsageReturnsOnCall[len(fake.readUsageArgsForCall)]
-	fake.readUsageArgsForCall = append(fake.readUsageArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-		arg4 uint64
-		arg5 uint64
-		arg6 uint32
-		arg7 *op.UsageIter
-	}{arg1, arg2, arg3, arg4, arg5, arg6, arg7})
+	fake.readUsageArgsForCall = append(fake.readUsageArgsForCall, FakeUsageReaderReadUsageArgs{arg1, arg2, arg3, arg4, arg5, arg6, arg7})
 	stub := fake.ReadUsageStub
 	fakeReturns := fake.readUsageReturns
 	fake.recordInvocation("ReadUsage", []interface{}{arg1, arg2, arg3, arg4, arg5, arg6, arg7})
@@ -90,7 +89,15 @@ func (fake *FakeUsageReader) ReadUsageArgsForCall(i int) (context.Context, strin
 	fake.readUsageMutex.RLock()
 	defer fake.readUsageMutex.RUnlock()
 	argsForCall := fake.readUsageArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4, argsForCall.arg5, argsForCall.arg6, argsForCall.arg7
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4, argsForCall.Arg5, argsForCall.Arg6, argsForCall.Arg7
+}
+
+func (fake *FakeUsageReader) ReadUsageArgs() []FakeUsageReaderReadUsageArgs {
+	fake.readUsageMutex.RLock()
+	defer fake.readUsageMutex.RUnlock()
+	args := make([]FakeUsageReaderReadUsageArgs, len(fake.readUsageArgsForCall))
+	copy(args, fake.readUsageArgsForCall)
+	return args
 }
 
 func (fake *FakeUsageReader) ReadUsageReturns(result1 []op.UsageRecord, result2 bool, result3 error) {
@@ -125,13 +132,7 @@ func (fake *FakeUsageReader) ReadUsageReturnsOnCall(i int, result1 []op.UsageRec
 func (fake *FakeUsageReader) TrimUsage(arg1 context.Context, arg2 string, arg3 string, arg4 uint64, arg5 uint64) error {
 	fake.trimUsageMutex.Lock()
 	ret, specificReturn := fake.trimUsageReturnsOnCall[len(fake.trimUsageArgsForCall)]
-	fake.trimUsageArgsForCall = append(fake.trimUsageArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-		arg4 uint64
-		arg5 uint64
-	}{arg1, arg2, arg3, arg4, arg5})
+	fake.trimUsageArgsForCall = append(fake.trimUsageArgsForCall, FakeUsageReaderTrimUsageArgs{arg1, arg2, arg3, arg4, arg5})
 	stub := fake.TrimUsageStub
 	fakeReturns := fake.trimUsageReturns
 	fake.recordInvocation("TrimUsage", []interface{}{arg1, arg2, arg3, arg4, arg5})
@@ -161,7 +162,15 @@ func (fake *FakeUsageReader) TrimUsageArgsForCall(i int) (context.Context, strin
 	fake.trimUsageMutex.RLock()
 	defer fake.trimUsageMutex.RUnlock()
 	argsForCall := fake.trimUsageArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4, argsForCall.arg5
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4, argsForCall.Arg5
+}
+
+func (fake *FakeUsageReader) TrimUsageArgs() []FakeUsageReaderTrimUsageArgs {
+	fake.trimUsageMutex.RLock()
+	defer fake.trimUsageMutex.RUnlock()
+	args := make([]FakeUsageReaderTrimUsageArgs, len(fake.trimUsageArgsForCall))
+	copy(args, fake.trimUsageArgsForCall)
+	return args
 }
 
 func (fake *FakeUsageReader) TrimUsageReturns(result1 error) {
@@ -197,9 +206,18 @@ func (fake *FakeUsageReader) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeUsageReader) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeUsageReader) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}

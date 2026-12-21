@@ -14,13 +14,8 @@ import (
 type FakeAuthorizer struct {
 	VerifyBucketStub        func(context.Context, *op.Request, policy.Action, acl.Permission) error
 	verifyBucketMutex       sync.RWMutex
-	verifyBucketArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.Request
-		arg3 policy.Action
-		arg4 acl.Permission
-	}
-	verifyBucketReturns struct {
+	verifyBucketArgsForCall []FakeAuthorizerVerifyBucketArgs
+	verifyBucketReturns     struct {
 		result1 error
 	}
 	verifyBucketReturnsOnCall map[int]struct {
@@ -28,15 +23,8 @@ type FakeAuthorizer struct {
 	}
 	VerifyBucketInStub        func(context.Context, *op.Request, policy.Action, acl.Permission, *op.BucketRecord, meta.ObjKey) error
 	verifyBucketInMutex       sync.RWMutex
-	verifyBucketInArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.Request
-		arg3 policy.Action
-		arg4 acl.Permission
-		arg5 *op.BucketRecord
-		arg6 meta.ObjKey
-	}
-	verifyBucketInReturns struct {
+	verifyBucketInArgsForCall []FakeAuthorizerVerifyBucketInArgs
+	verifyBucketInReturns     struct {
 		result1 error
 	}
 	verifyBucketInReturnsOnCall map[int]struct {
@@ -44,13 +32,8 @@ type FakeAuthorizer struct {
 	}
 	VerifyBucketOwnerOrPolicyStub        func(context.Context, *op.Request, policy.Action, acl.Permission) error
 	verifyBucketOwnerOrPolicyMutex       sync.RWMutex
-	verifyBucketOwnerOrPolicyArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.Request
-		arg3 policy.Action
-		arg4 acl.Permission
-	}
-	verifyBucketOwnerOrPolicyReturns struct {
+	verifyBucketOwnerOrPolicyArgsForCall []FakeAuthorizerVerifyBucketOwnerOrPolicyArgs
+	verifyBucketOwnerOrPolicyReturns     struct {
 		result1 error
 	}
 	verifyBucketOwnerOrPolicyReturnsOnCall map[int]struct {
@@ -58,15 +41,8 @@ type FakeAuthorizer struct {
 	}
 	VerifyMarkerInStub        func(context.Context, *op.Request, policy.Action, acl.Permission, *op.BucketRecord, meta.ObjKey) error
 	verifyMarkerInMutex       sync.RWMutex
-	verifyMarkerInArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.Request
-		arg3 policy.Action
-		arg4 acl.Permission
-		arg5 *op.BucketRecord
-		arg6 meta.ObjKey
-	}
-	verifyMarkerInReturns struct {
+	verifyMarkerInArgsForCall []FakeAuthorizerVerifyMarkerInArgs
+	verifyMarkerInReturns     struct {
 		result1 error
 	}
 	verifyMarkerInReturnsOnCall map[int]struct {
@@ -74,13 +50,8 @@ type FakeAuthorizer struct {
 	}
 	VerifyObjectStub        func(context.Context, *op.Request, policy.Action, acl.Permission) error
 	verifyObjectMutex       sync.RWMutex
-	verifyObjectArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.Request
-		arg3 policy.Action
-		arg4 acl.Permission
-	}
-	verifyObjectReturns struct {
+	verifyObjectArgsForCall []FakeAuthorizerVerifyObjectArgs
+	verifyObjectReturns     struct {
 		result1 error
 	}
 	verifyObjectReturnsOnCall map[int]struct {
@@ -88,15 +59,8 @@ type FakeAuthorizer struct {
 	}
 	VerifyObjectInStub        func(context.Context, *op.Request, policy.Action, acl.Permission, *op.BucketRecord, *op.ObjectState) error
 	verifyObjectInMutex       sync.RWMutex
-	verifyObjectInArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.Request
-		arg3 policy.Action
-		arg4 acl.Permission
-		arg5 *op.BucketRecord
-		arg6 *op.ObjectState
-	}
-	verifyObjectInReturns struct {
+	verifyObjectInArgsForCall []FakeAuthorizerVerifyObjectInArgs
+	verifyObjectInReturns     struct {
 		result1 error
 	}
 	verifyObjectInReturnsOnCall map[int]struct {
@@ -104,11 +68,8 @@ type FakeAuthorizer struct {
 	}
 	VerifyObjectPreludeStub        func(context.Context, *op.Request) error
 	verifyObjectPreludeMutex       sync.RWMutex
-	verifyObjectPreludeArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.Request
-	}
-	verifyObjectPreludeReturns struct {
+	verifyObjectPreludeArgsForCall []FakeAuthorizerVerifyObjectPreludeArgs
+	verifyObjectPreludeReturns     struct {
 		result1 error
 	}
 	verifyObjectPreludeReturnsOnCall map[int]struct {
@@ -116,30 +77,89 @@ type FakeAuthorizer struct {
 	}
 	VerifyUserStub        func(context.Context, *op.Request, policy.Action) error
 	verifyUserMutex       sync.RWMutex
-	verifyUserArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.Request
-		arg3 policy.Action
-	}
-	verifyUserReturns struct {
+	verifyUserArgsForCall []FakeAuthorizerVerifyUserArgs
+	verifyUserReturns     struct {
 		result1 error
 	}
 	verifyUserReturnsOnCall map[int]struct {
 		result1 error
 	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
+}
+
+// FakeAuthorizerVerifyBucketArgs holds the arguments of one call to VerifyBucket.
+type FakeAuthorizerVerifyBucketArgs struct {
+	Arg1 context.Context
+	Arg2 *op.Request
+	Arg3 policy.Action
+	Arg4 acl.Permission
+}
+
+// FakeAuthorizerVerifyBucketInArgs holds the arguments of one call to VerifyBucketIn.
+type FakeAuthorizerVerifyBucketInArgs struct {
+	Arg1 context.Context
+	Arg2 *op.Request
+	Arg3 policy.Action
+	Arg4 acl.Permission
+	Arg5 *op.BucketRecord
+	Arg6 meta.ObjKey
+}
+
+// FakeAuthorizerVerifyBucketOwnerOrPolicyArgs holds the arguments of one call to VerifyBucketOwnerOrPolicy.
+type FakeAuthorizerVerifyBucketOwnerOrPolicyArgs struct {
+	Arg1 context.Context
+	Arg2 *op.Request
+	Arg3 policy.Action
+	Arg4 acl.Permission
+}
+
+// FakeAuthorizerVerifyMarkerInArgs holds the arguments of one call to VerifyMarkerIn.
+type FakeAuthorizerVerifyMarkerInArgs struct {
+	Arg1 context.Context
+	Arg2 *op.Request
+	Arg3 policy.Action
+	Arg4 acl.Permission
+	Arg5 *op.BucketRecord
+	Arg6 meta.ObjKey
+}
+
+// FakeAuthorizerVerifyObjectArgs holds the arguments of one call to VerifyObject.
+type FakeAuthorizerVerifyObjectArgs struct {
+	Arg1 context.Context
+	Arg2 *op.Request
+	Arg3 policy.Action
+	Arg4 acl.Permission
+}
+
+// FakeAuthorizerVerifyObjectInArgs holds the arguments of one call to VerifyObjectIn.
+type FakeAuthorizerVerifyObjectInArgs struct {
+	Arg1 context.Context
+	Arg2 *op.Request
+	Arg3 policy.Action
+	Arg4 acl.Permission
+	Arg5 *op.BucketRecord
+	Arg6 *op.ObjectState
+}
+
+// FakeAuthorizerVerifyObjectPreludeArgs holds the arguments of one call to VerifyObjectPrelude.
+type FakeAuthorizerVerifyObjectPreludeArgs struct {
+	Arg1 context.Context
+	Arg2 *op.Request
+}
+
+// FakeAuthorizerVerifyUserArgs holds the arguments of one call to VerifyUser.
+type FakeAuthorizerVerifyUserArgs struct {
+	Arg1 context.Context
+	Arg2 *op.Request
+	Arg3 policy.Action
 }
 
 func (fake *FakeAuthorizer) VerifyBucket(arg1 context.Context, arg2 *op.Request, arg3 policy.Action, arg4 acl.Permission) error {
 	fake.verifyBucketMutex.Lock()
 	ret, specificReturn := fake.verifyBucketReturnsOnCall[len(fake.verifyBucketArgsForCall)]
-	fake.verifyBucketArgsForCall = append(fake.verifyBucketArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.Request
-		arg3 policy.Action
-		arg4 acl.Permission
-	}{arg1, arg2, arg3, arg4})
+	fake.verifyBucketArgsForCall = append(fake.verifyBucketArgsForCall, FakeAuthorizerVerifyBucketArgs{arg1, arg2, arg3, arg4})
 	stub := fake.VerifyBucketStub
 	fakeReturns := fake.verifyBucketReturns
 	fake.recordInvocation("VerifyBucket", []interface{}{arg1, arg2, arg3, arg4})
@@ -169,7 +189,15 @@ func (fake *FakeAuthorizer) VerifyBucketArgsForCall(i int) (context.Context, *op
 	fake.verifyBucketMutex.RLock()
 	defer fake.verifyBucketMutex.RUnlock()
 	argsForCall := fake.verifyBucketArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4
+}
+
+func (fake *FakeAuthorizer) VerifyBucketArgs() []FakeAuthorizerVerifyBucketArgs {
+	fake.verifyBucketMutex.RLock()
+	defer fake.verifyBucketMutex.RUnlock()
+	args := make([]FakeAuthorizerVerifyBucketArgs, len(fake.verifyBucketArgsForCall))
+	copy(args, fake.verifyBucketArgsForCall)
+	return args
 }
 
 func (fake *FakeAuthorizer) VerifyBucketReturns(result1 error) {
@@ -198,14 +226,7 @@ func (fake *FakeAuthorizer) VerifyBucketReturnsOnCall(i int, result1 error) {
 func (fake *FakeAuthorizer) VerifyBucketIn(arg1 context.Context, arg2 *op.Request, arg3 policy.Action, arg4 acl.Permission, arg5 *op.BucketRecord, arg6 meta.ObjKey) error {
 	fake.verifyBucketInMutex.Lock()
 	ret, specificReturn := fake.verifyBucketInReturnsOnCall[len(fake.verifyBucketInArgsForCall)]
-	fake.verifyBucketInArgsForCall = append(fake.verifyBucketInArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.Request
-		arg3 policy.Action
-		arg4 acl.Permission
-		arg5 *op.BucketRecord
-		arg6 meta.ObjKey
-	}{arg1, arg2, arg3, arg4, arg5, arg6})
+	fake.verifyBucketInArgsForCall = append(fake.verifyBucketInArgsForCall, FakeAuthorizerVerifyBucketInArgs{arg1, arg2, arg3, arg4, arg5, arg6})
 	stub := fake.VerifyBucketInStub
 	fakeReturns := fake.verifyBucketInReturns
 	fake.recordInvocation("VerifyBucketIn", []interface{}{arg1, arg2, arg3, arg4, arg5, arg6})
@@ -235,7 +256,15 @@ func (fake *FakeAuthorizer) VerifyBucketInArgsForCall(i int) (context.Context, *
 	fake.verifyBucketInMutex.RLock()
 	defer fake.verifyBucketInMutex.RUnlock()
 	argsForCall := fake.verifyBucketInArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4, argsForCall.arg5, argsForCall.arg6
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4, argsForCall.Arg5, argsForCall.Arg6
+}
+
+func (fake *FakeAuthorizer) VerifyBucketInArgs() []FakeAuthorizerVerifyBucketInArgs {
+	fake.verifyBucketInMutex.RLock()
+	defer fake.verifyBucketInMutex.RUnlock()
+	args := make([]FakeAuthorizerVerifyBucketInArgs, len(fake.verifyBucketInArgsForCall))
+	copy(args, fake.verifyBucketInArgsForCall)
+	return args
 }
 
 func (fake *FakeAuthorizer) VerifyBucketInReturns(result1 error) {
@@ -264,12 +293,7 @@ func (fake *FakeAuthorizer) VerifyBucketInReturnsOnCall(i int, result1 error) {
 func (fake *FakeAuthorizer) VerifyBucketOwnerOrPolicy(arg1 context.Context, arg2 *op.Request, arg3 policy.Action, arg4 acl.Permission) error {
 	fake.verifyBucketOwnerOrPolicyMutex.Lock()
 	ret, specificReturn := fake.verifyBucketOwnerOrPolicyReturnsOnCall[len(fake.verifyBucketOwnerOrPolicyArgsForCall)]
-	fake.verifyBucketOwnerOrPolicyArgsForCall = append(fake.verifyBucketOwnerOrPolicyArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.Request
-		arg3 policy.Action
-		arg4 acl.Permission
-	}{arg1, arg2, arg3, arg4})
+	fake.verifyBucketOwnerOrPolicyArgsForCall = append(fake.verifyBucketOwnerOrPolicyArgsForCall, FakeAuthorizerVerifyBucketOwnerOrPolicyArgs{arg1, arg2, arg3, arg4})
 	stub := fake.VerifyBucketOwnerOrPolicyStub
 	fakeReturns := fake.verifyBucketOwnerOrPolicyReturns
 	fake.recordInvocation("VerifyBucketOwnerOrPolicy", []interface{}{arg1, arg2, arg3, arg4})
@@ -299,7 +323,15 @@ func (fake *FakeAuthorizer) VerifyBucketOwnerOrPolicyArgsForCall(i int) (context
 	fake.verifyBucketOwnerOrPolicyMutex.RLock()
 	defer fake.verifyBucketOwnerOrPolicyMutex.RUnlock()
 	argsForCall := fake.verifyBucketOwnerOrPolicyArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4
+}
+
+func (fake *FakeAuthorizer) VerifyBucketOwnerOrPolicyArgs() []FakeAuthorizerVerifyBucketOwnerOrPolicyArgs {
+	fake.verifyBucketOwnerOrPolicyMutex.RLock()
+	defer fake.verifyBucketOwnerOrPolicyMutex.RUnlock()
+	args := make([]FakeAuthorizerVerifyBucketOwnerOrPolicyArgs, len(fake.verifyBucketOwnerOrPolicyArgsForCall))
+	copy(args, fake.verifyBucketOwnerOrPolicyArgsForCall)
+	return args
 }
 
 func (fake *FakeAuthorizer) VerifyBucketOwnerOrPolicyReturns(result1 error) {
@@ -328,14 +360,7 @@ func (fake *FakeAuthorizer) VerifyBucketOwnerOrPolicyReturnsOnCall(i int, result
 func (fake *FakeAuthorizer) VerifyMarkerIn(arg1 context.Context, arg2 *op.Request, arg3 policy.Action, arg4 acl.Permission, arg5 *op.BucketRecord, arg6 meta.ObjKey) error {
 	fake.verifyMarkerInMutex.Lock()
 	ret, specificReturn := fake.verifyMarkerInReturnsOnCall[len(fake.verifyMarkerInArgsForCall)]
-	fake.verifyMarkerInArgsForCall = append(fake.verifyMarkerInArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.Request
-		arg3 policy.Action
-		arg4 acl.Permission
-		arg5 *op.BucketRecord
-		arg6 meta.ObjKey
-	}{arg1, arg2, arg3, arg4, arg5, arg6})
+	fake.verifyMarkerInArgsForCall = append(fake.verifyMarkerInArgsForCall, FakeAuthorizerVerifyMarkerInArgs{arg1, arg2, arg3, arg4, arg5, arg6})
 	stub := fake.VerifyMarkerInStub
 	fakeReturns := fake.verifyMarkerInReturns
 	fake.recordInvocation("VerifyMarkerIn", []interface{}{arg1, arg2, arg3, arg4, arg5, arg6})
@@ -365,7 +390,15 @@ func (fake *FakeAuthorizer) VerifyMarkerInArgsForCall(i int) (context.Context, *
 	fake.verifyMarkerInMutex.RLock()
 	defer fake.verifyMarkerInMutex.RUnlock()
 	argsForCall := fake.verifyMarkerInArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4, argsForCall.arg5, argsForCall.arg6
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4, argsForCall.Arg5, argsForCall.Arg6
+}
+
+func (fake *FakeAuthorizer) VerifyMarkerInArgs() []FakeAuthorizerVerifyMarkerInArgs {
+	fake.verifyMarkerInMutex.RLock()
+	defer fake.verifyMarkerInMutex.RUnlock()
+	args := make([]FakeAuthorizerVerifyMarkerInArgs, len(fake.verifyMarkerInArgsForCall))
+	copy(args, fake.verifyMarkerInArgsForCall)
+	return args
 }
 
 func (fake *FakeAuthorizer) VerifyMarkerInReturns(result1 error) {
@@ -394,12 +427,7 @@ func (fake *FakeAuthorizer) VerifyMarkerInReturnsOnCall(i int, result1 error) {
 func (fake *FakeAuthorizer) VerifyObject(arg1 context.Context, arg2 *op.Request, arg3 policy.Action, arg4 acl.Permission) error {
 	fake.verifyObjectMutex.Lock()
 	ret, specificReturn := fake.verifyObjectReturnsOnCall[len(fake.verifyObjectArgsForCall)]
-	fake.verifyObjectArgsForCall = append(fake.verifyObjectArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.Request
-		arg3 policy.Action
-		arg4 acl.Permission
-	}{arg1, arg2, arg3, arg4})
+	fake.verifyObjectArgsForCall = append(fake.verifyObjectArgsForCall, FakeAuthorizerVerifyObjectArgs{arg1, arg2, arg3, arg4})
 	stub := fake.VerifyObjectStub
 	fakeReturns := fake.verifyObjectReturns
 	fake.recordInvocation("VerifyObject", []interface{}{arg1, arg2, arg3, arg4})
@@ -429,7 +457,15 @@ func (fake *FakeAuthorizer) VerifyObjectArgsForCall(i int) (context.Context, *op
 	fake.verifyObjectMutex.RLock()
 	defer fake.verifyObjectMutex.RUnlock()
 	argsForCall := fake.verifyObjectArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4
+}
+
+func (fake *FakeAuthorizer) VerifyObjectArgs() []FakeAuthorizerVerifyObjectArgs {
+	fake.verifyObjectMutex.RLock()
+	defer fake.verifyObjectMutex.RUnlock()
+	args := make([]FakeAuthorizerVerifyObjectArgs, len(fake.verifyObjectArgsForCall))
+	copy(args, fake.verifyObjectArgsForCall)
+	return args
 }
 
 func (fake *FakeAuthorizer) VerifyObjectReturns(result1 error) {
@@ -458,14 +494,7 @@ func (fake *FakeAuthorizer) VerifyObjectReturnsOnCall(i int, result1 error) {
 func (fake *FakeAuthorizer) VerifyObjectIn(arg1 context.Context, arg2 *op.Request, arg3 policy.Action, arg4 acl.Permission, arg5 *op.BucketRecord, arg6 *op.ObjectState) error {
 	fake.verifyObjectInMutex.Lock()
 	ret, specificReturn := fake.verifyObjectInReturnsOnCall[len(fake.verifyObjectInArgsForCall)]
-	fake.verifyObjectInArgsForCall = append(fake.verifyObjectInArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.Request
-		arg3 policy.Action
-		arg4 acl.Permission
-		arg5 *op.BucketRecord
-		arg6 *op.ObjectState
-	}{arg1, arg2, arg3, arg4, arg5, arg6})
+	fake.verifyObjectInArgsForCall = append(fake.verifyObjectInArgsForCall, FakeAuthorizerVerifyObjectInArgs{arg1, arg2, arg3, arg4, arg5, arg6})
 	stub := fake.VerifyObjectInStub
 	fakeReturns := fake.verifyObjectInReturns
 	fake.recordInvocation("VerifyObjectIn", []interface{}{arg1, arg2, arg3, arg4, arg5, arg6})
@@ -495,7 +524,15 @@ func (fake *FakeAuthorizer) VerifyObjectInArgsForCall(i int) (context.Context, *
 	fake.verifyObjectInMutex.RLock()
 	defer fake.verifyObjectInMutex.RUnlock()
 	argsForCall := fake.verifyObjectInArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4, argsForCall.arg5, argsForCall.arg6
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4, argsForCall.Arg5, argsForCall.Arg6
+}
+
+func (fake *FakeAuthorizer) VerifyObjectInArgs() []FakeAuthorizerVerifyObjectInArgs {
+	fake.verifyObjectInMutex.RLock()
+	defer fake.verifyObjectInMutex.RUnlock()
+	args := make([]FakeAuthorizerVerifyObjectInArgs, len(fake.verifyObjectInArgsForCall))
+	copy(args, fake.verifyObjectInArgsForCall)
+	return args
 }
 
 func (fake *FakeAuthorizer) VerifyObjectInReturns(result1 error) {
@@ -524,10 +561,7 @@ func (fake *FakeAuthorizer) VerifyObjectInReturnsOnCall(i int, result1 error) {
 func (fake *FakeAuthorizer) VerifyObjectPrelude(arg1 context.Context, arg2 *op.Request) error {
 	fake.verifyObjectPreludeMutex.Lock()
 	ret, specificReturn := fake.verifyObjectPreludeReturnsOnCall[len(fake.verifyObjectPreludeArgsForCall)]
-	fake.verifyObjectPreludeArgsForCall = append(fake.verifyObjectPreludeArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.Request
-	}{arg1, arg2})
+	fake.verifyObjectPreludeArgsForCall = append(fake.verifyObjectPreludeArgsForCall, FakeAuthorizerVerifyObjectPreludeArgs{arg1, arg2})
 	stub := fake.VerifyObjectPreludeStub
 	fakeReturns := fake.verifyObjectPreludeReturns
 	fake.recordInvocation("VerifyObjectPrelude", []interface{}{arg1, arg2})
@@ -557,7 +591,15 @@ func (fake *FakeAuthorizer) VerifyObjectPreludeArgsForCall(i int) (context.Conte
 	fake.verifyObjectPreludeMutex.RLock()
 	defer fake.verifyObjectPreludeMutex.RUnlock()
 	argsForCall := fake.verifyObjectPreludeArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeAuthorizer) VerifyObjectPreludeArgs() []FakeAuthorizerVerifyObjectPreludeArgs {
+	fake.verifyObjectPreludeMutex.RLock()
+	defer fake.verifyObjectPreludeMutex.RUnlock()
+	args := make([]FakeAuthorizerVerifyObjectPreludeArgs, len(fake.verifyObjectPreludeArgsForCall))
+	copy(args, fake.verifyObjectPreludeArgsForCall)
+	return args
 }
 
 func (fake *FakeAuthorizer) VerifyObjectPreludeReturns(result1 error) {
@@ -586,11 +628,7 @@ func (fake *FakeAuthorizer) VerifyObjectPreludeReturnsOnCall(i int, result1 erro
 func (fake *FakeAuthorizer) VerifyUser(arg1 context.Context, arg2 *op.Request, arg3 policy.Action) error {
 	fake.verifyUserMutex.Lock()
 	ret, specificReturn := fake.verifyUserReturnsOnCall[len(fake.verifyUserArgsForCall)]
-	fake.verifyUserArgsForCall = append(fake.verifyUserArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.Request
-		arg3 policy.Action
-	}{arg1, arg2, arg3})
+	fake.verifyUserArgsForCall = append(fake.verifyUserArgsForCall, FakeAuthorizerVerifyUserArgs{arg1, arg2, arg3})
 	stub := fake.VerifyUserStub
 	fakeReturns := fake.verifyUserReturns
 	fake.recordInvocation("VerifyUser", []interface{}{arg1, arg2, arg3})
@@ -620,7 +658,15 @@ func (fake *FakeAuthorizer) VerifyUserArgsForCall(i int) (context.Context, *op.R
 	fake.verifyUserMutex.RLock()
 	defer fake.verifyUserMutex.RUnlock()
 	argsForCall := fake.verifyUserArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeAuthorizer) VerifyUserArgs() []FakeAuthorizerVerifyUserArgs {
+	fake.verifyUserMutex.RLock()
+	defer fake.verifyUserMutex.RUnlock()
+	args := make([]FakeAuthorizerVerifyUserArgs, len(fake.verifyUserArgsForCall))
+	copy(args, fake.verifyUserArgsForCall)
+	return args
 }
 
 func (fake *FakeAuthorizer) VerifyUserReturns(result1 error) {
@@ -656,9 +702,18 @@ func (fake *FakeAuthorizer) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeAuthorizer) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeAuthorizer) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}

@@ -11,9 +11,8 @@ import (
 type FakeLayoutDocument struct {
 	LenStub        func() int64
 	lenMutex       sync.RWMutex
-	lenArgsForCall []struct {
-	}
-	lenReturns struct {
+	lenArgsForCall []struct{}
+	lenReturns     struct {
 		result1 int64
 	}
 	lenReturnsOnCall map[int]struct {
@@ -21,10 +20,8 @@ type FakeLayoutDocument struct {
 	}
 	WriteToStub        func(io.Writer) (int64, error)
 	writeToMutex       sync.RWMutex
-	writeToArgsForCall []struct {
-		arg1 io.Writer
-	}
-	writeToReturns struct {
+	writeToArgsForCall []FakeLayoutDocumentWriteToArgs
+	writeToReturns     struct {
 		result1 int64
 		result2 error
 	}
@@ -33,14 +30,19 @@ type FakeLayoutDocument struct {
 		result2 error
 	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
+}
+
+// FakeLayoutDocumentWriteToArgs holds the arguments of one call to WriteTo.
+type FakeLayoutDocumentWriteToArgs struct {
+	Arg1 io.Writer
 }
 
 func (fake *FakeLayoutDocument) Len() int64 {
 	fake.lenMutex.Lock()
 	ret, specificReturn := fake.lenReturnsOnCall[len(fake.lenArgsForCall)]
-	fake.lenArgsForCall = append(fake.lenArgsForCall, struct {
-	}{})
+	fake.lenArgsForCall = append(fake.lenArgsForCall, struct{}{})
 	stub := fake.LenStub
 	fakeReturns := fake.lenReturns
 	fake.recordInvocation("Len", []interface{}{})
@@ -92,9 +94,7 @@ func (fake *FakeLayoutDocument) LenReturnsOnCall(i int, result1 int64) {
 func (fake *FakeLayoutDocument) WriteTo(arg1 io.Writer) (int64, error) {
 	fake.writeToMutex.Lock()
 	ret, specificReturn := fake.writeToReturnsOnCall[len(fake.writeToArgsForCall)]
-	fake.writeToArgsForCall = append(fake.writeToArgsForCall, struct {
-		arg1 io.Writer
-	}{arg1})
+	fake.writeToArgsForCall = append(fake.writeToArgsForCall, FakeLayoutDocumentWriteToArgs{arg1})
 	stub := fake.WriteToStub
 	fakeReturns := fake.writeToReturns
 	fake.recordInvocation("WriteTo", []interface{}{arg1})
@@ -124,7 +124,15 @@ func (fake *FakeLayoutDocument) WriteToArgsForCall(i int) io.Writer {
 	fake.writeToMutex.RLock()
 	defer fake.writeToMutex.RUnlock()
 	argsForCall := fake.writeToArgsForCall[i]
-	return argsForCall.arg1
+	return argsForCall.Arg1
+}
+
+func (fake *FakeLayoutDocument) WriteToArgs() []FakeLayoutDocumentWriteToArgs {
+	fake.writeToMutex.RLock()
+	defer fake.writeToMutex.RUnlock()
+	args := make([]FakeLayoutDocumentWriteToArgs, len(fake.writeToArgsForCall))
+	copy(args, fake.writeToArgsForCall)
+	return args
 }
 
 func (fake *FakeLayoutDocument) WriteToReturns(result1 int64, result2 error) {
@@ -163,9 +171,18 @@ func (fake *FakeLayoutDocument) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeLayoutDocument) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeLayoutDocument) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}

@@ -12,9 +12,8 @@ import (
 type FakeZoneInfo struct {
 	PeriodStub        func() meta.Period
 	periodMutex       sync.RWMutex
-	periodArgsForCall []struct {
-	}
-	periodReturns struct {
+	periodArgsForCall []struct{}
+	periodReturns     struct {
 		result1 meta.Period
 	}
 	periodReturnsOnCall map[int]struct {
@@ -22,10 +21,8 @@ type FakeZoneInfo struct {
 	}
 	PlacementStub        func(meta.PlacementRule) (op.Placement, error)
 	placementMutex       sync.RWMutex
-	placementArgsForCall []struct {
-		arg1 meta.PlacementRule
-	}
-	placementReturns struct {
+	placementArgsForCall []FakeZoneInfoPlacementArgs
+	placementReturns     struct {
 		result1 op.Placement
 		result2 error
 	}
@@ -35,9 +32,8 @@ type FakeZoneInfo struct {
 	}
 	RealmStub        func() meta.Realm
 	realmMutex       sync.RWMutex
-	realmArgsForCall []struct {
-	}
-	realmReturns struct {
+	realmArgsForCall []struct{}
+	realmReturns     struct {
 		result1 meta.Realm
 	}
 	realmReturnsOnCall map[int]struct {
@@ -45,9 +41,8 @@ type FakeZoneInfo struct {
 	}
 	ReleaseStub        func() denc.Release
 	releaseMutex       sync.RWMutex
-	releaseArgsForCall []struct {
-	}
-	releaseReturns struct {
+	releaseArgsForCall []struct{}
+	releaseReturns     struct {
 		result1 denc.Release
 	}
 	releaseReturnsOnCall map[int]struct {
@@ -55,9 +50,8 @@ type FakeZoneInfo struct {
 	}
 	ZoneStub        func() meta.Zone
 	zoneMutex       sync.RWMutex
-	zoneArgsForCall []struct {
-	}
-	zoneReturns struct {
+	zoneArgsForCall []struct{}
+	zoneReturns     struct {
 		result1 meta.Zone
 	}
 	zoneReturnsOnCall map[int]struct {
@@ -65,9 +59,8 @@ type FakeZoneInfo struct {
 	}
 	ZoneGroupStub        func() meta.ZoneGroup
 	zoneGroupMutex       sync.RWMutex
-	zoneGroupArgsForCall []struct {
-	}
-	zoneGroupReturns struct {
+	zoneGroupArgsForCall []struct{}
+	zoneGroupReturns     struct {
 		result1 meta.ZoneGroup
 	}
 	zoneGroupReturnsOnCall map[int]struct {
@@ -75,23 +68,27 @@ type FakeZoneInfo struct {
 	}
 	ZoneParamsStub        func() meta.ZoneParams
 	zoneParamsMutex       sync.RWMutex
-	zoneParamsArgsForCall []struct {
-	}
-	zoneParamsReturns struct {
+	zoneParamsArgsForCall []struct{}
+	zoneParamsReturns     struct {
 		result1 meta.ZoneParams
 	}
 	zoneParamsReturnsOnCall map[int]struct {
 		result1 meta.ZoneParams
 	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
+}
+
+// FakeZoneInfoPlacementArgs holds the arguments of one call to Placement.
+type FakeZoneInfoPlacementArgs struct {
+	Arg1 meta.PlacementRule
 }
 
 func (fake *FakeZoneInfo) Period() meta.Period {
 	fake.periodMutex.Lock()
 	ret, specificReturn := fake.periodReturnsOnCall[len(fake.periodArgsForCall)]
-	fake.periodArgsForCall = append(fake.periodArgsForCall, struct {
-	}{})
+	fake.periodArgsForCall = append(fake.periodArgsForCall, struct{}{})
 	stub := fake.PeriodStub
 	fakeReturns := fake.periodReturns
 	fake.recordInvocation("Period", []interface{}{})
@@ -143,9 +140,7 @@ func (fake *FakeZoneInfo) PeriodReturnsOnCall(i int, result1 meta.Period) {
 func (fake *FakeZoneInfo) Placement(arg1 meta.PlacementRule) (op.Placement, error) {
 	fake.placementMutex.Lock()
 	ret, specificReturn := fake.placementReturnsOnCall[len(fake.placementArgsForCall)]
-	fake.placementArgsForCall = append(fake.placementArgsForCall, struct {
-		arg1 meta.PlacementRule
-	}{arg1})
+	fake.placementArgsForCall = append(fake.placementArgsForCall, FakeZoneInfoPlacementArgs{arg1})
 	stub := fake.PlacementStub
 	fakeReturns := fake.placementReturns
 	fake.recordInvocation("Placement", []interface{}{arg1})
@@ -175,7 +170,15 @@ func (fake *FakeZoneInfo) PlacementArgsForCall(i int) meta.PlacementRule {
 	fake.placementMutex.RLock()
 	defer fake.placementMutex.RUnlock()
 	argsForCall := fake.placementArgsForCall[i]
-	return argsForCall.arg1
+	return argsForCall.Arg1
+}
+
+func (fake *FakeZoneInfo) PlacementArgs() []FakeZoneInfoPlacementArgs {
+	fake.placementMutex.RLock()
+	defer fake.placementMutex.RUnlock()
+	args := make([]FakeZoneInfoPlacementArgs, len(fake.placementArgsForCall))
+	copy(args, fake.placementArgsForCall)
+	return args
 }
 
 func (fake *FakeZoneInfo) PlacementReturns(result1 op.Placement, result2 error) {
@@ -207,8 +210,7 @@ func (fake *FakeZoneInfo) PlacementReturnsOnCall(i int, result1 op.Placement, re
 func (fake *FakeZoneInfo) Realm() meta.Realm {
 	fake.realmMutex.Lock()
 	ret, specificReturn := fake.realmReturnsOnCall[len(fake.realmArgsForCall)]
-	fake.realmArgsForCall = append(fake.realmArgsForCall, struct {
-	}{})
+	fake.realmArgsForCall = append(fake.realmArgsForCall, struct{}{})
 	stub := fake.RealmStub
 	fakeReturns := fake.realmReturns
 	fake.recordInvocation("Realm", []interface{}{})
@@ -260,8 +262,7 @@ func (fake *FakeZoneInfo) RealmReturnsOnCall(i int, result1 meta.Realm) {
 func (fake *FakeZoneInfo) Release() denc.Release {
 	fake.releaseMutex.Lock()
 	ret, specificReturn := fake.releaseReturnsOnCall[len(fake.releaseArgsForCall)]
-	fake.releaseArgsForCall = append(fake.releaseArgsForCall, struct {
-	}{})
+	fake.releaseArgsForCall = append(fake.releaseArgsForCall, struct{}{})
 	stub := fake.ReleaseStub
 	fakeReturns := fake.releaseReturns
 	fake.recordInvocation("Release", []interface{}{})
@@ -313,8 +314,7 @@ func (fake *FakeZoneInfo) ReleaseReturnsOnCall(i int, result1 denc.Release) {
 func (fake *FakeZoneInfo) Zone() meta.Zone {
 	fake.zoneMutex.Lock()
 	ret, specificReturn := fake.zoneReturnsOnCall[len(fake.zoneArgsForCall)]
-	fake.zoneArgsForCall = append(fake.zoneArgsForCall, struct {
-	}{})
+	fake.zoneArgsForCall = append(fake.zoneArgsForCall, struct{}{})
 	stub := fake.ZoneStub
 	fakeReturns := fake.zoneReturns
 	fake.recordInvocation("Zone", []interface{}{})
@@ -366,8 +366,7 @@ func (fake *FakeZoneInfo) ZoneReturnsOnCall(i int, result1 meta.Zone) {
 func (fake *FakeZoneInfo) ZoneGroup() meta.ZoneGroup {
 	fake.zoneGroupMutex.Lock()
 	ret, specificReturn := fake.zoneGroupReturnsOnCall[len(fake.zoneGroupArgsForCall)]
-	fake.zoneGroupArgsForCall = append(fake.zoneGroupArgsForCall, struct {
-	}{})
+	fake.zoneGroupArgsForCall = append(fake.zoneGroupArgsForCall, struct{}{})
 	stub := fake.ZoneGroupStub
 	fakeReturns := fake.zoneGroupReturns
 	fake.recordInvocation("ZoneGroup", []interface{}{})
@@ -419,8 +418,7 @@ func (fake *FakeZoneInfo) ZoneGroupReturnsOnCall(i int, result1 meta.ZoneGroup) 
 func (fake *FakeZoneInfo) ZoneParams() meta.ZoneParams {
 	fake.zoneParamsMutex.Lock()
 	ret, specificReturn := fake.zoneParamsReturnsOnCall[len(fake.zoneParamsArgsForCall)]
-	fake.zoneParamsArgsForCall = append(fake.zoneParamsArgsForCall, struct {
-	}{})
+	fake.zoneParamsArgsForCall = append(fake.zoneParamsArgsForCall, struct{}{})
 	stub := fake.ZoneParamsStub
 	fakeReturns := fake.zoneParamsReturns
 	fake.recordInvocation("ZoneParams", []interface{}{})
@@ -479,9 +477,18 @@ func (fake *FakeZoneInfo) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeZoneInfo) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeZoneInfo) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}

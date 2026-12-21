@@ -14,11 +14,8 @@ import (
 type FakeMultipartStore struct {
 	AbortStub        func(context.Context, *op.Upload) error
 	abortMutex       sync.RWMutex
-	abortArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.Upload
-	}
-	abortReturns struct {
+	abortArgsForCall []FakeMultipartStoreAbortArgs
+	abortReturns     struct {
 		result1 error
 	}
 	abortReturnsOnCall map[int]struct {
@@ -26,12 +23,8 @@ type FakeMultipartStore struct {
 	}
 	CompleteStub        func(context.Context, *op.Upload, []op.CompletePart) (*op.PutResult, error)
 	completeMutex       sync.RWMutex
-	completeArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.Upload
-		arg3 []op.CompletePart
-	}
-	completeReturns struct {
+	completeArgsForCall []FakeMultipartStoreCompleteArgs
+	completeReturns     struct {
 		result1 *op.PutResult
 		result2 error
 	}
@@ -41,14 +34,8 @@ type FakeMultipartStore struct {
 	}
 	CopyPartStub        func(context.Context, *op.Upload, int, *op.ObjectState, op.ByteRange) (*op.PartResult, error)
 	copyPartMutex       sync.RWMutex
-	copyPartArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.Upload
-		arg3 int
-		arg4 *op.ObjectState
-		arg5 op.ByteRange
-	}
-	copyPartReturns struct {
+	copyPartArgsForCall []FakeMultipartStoreCopyPartArgs
+	copyPartReturns     struct {
 		result1 *op.PartResult
 		result2 error
 	}
@@ -58,13 +45,8 @@ type FakeMultipartStore struct {
 	}
 	CreateUploadStub        func(context.Context, *op.BucketRecord, meta.ObjKey, op.UploadParams) (*op.Upload, error)
 	createUploadMutex       sync.RWMutex
-	createUploadArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 meta.ObjKey
-		arg4 op.UploadParams
-	}
-	createUploadReturns struct {
+	createUploadArgsForCall []FakeMultipartStoreCreateUploadArgs
+	createUploadReturns     struct {
 		result1 *op.Upload
 		result2 error
 	}
@@ -74,13 +56,8 @@ type FakeMultipartStore struct {
 	}
 	GetUploadStub        func(context.Context, *op.BucketRecord, meta.ObjKey, string) (*op.Upload, error)
 	getUploadMutex       sync.RWMutex
-	getUploadArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 meta.ObjKey
-		arg4 string
-	}
-	getUploadReturns struct {
+	getUploadArgsForCall []FakeMultipartStoreGetUploadArgs
+	getUploadReturns     struct {
 		result1 *op.Upload
 		result2 error
 	}
@@ -90,13 +67,8 @@ type FakeMultipartStore struct {
 	}
 	ListPartsStub        func(context.Context, *op.Upload, int, int) (op.ListPartsResult, error)
 	listPartsMutex       sync.RWMutex
-	listPartsArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.Upload
-		arg3 int
-		arg4 int
-	}
-	listPartsReturns struct {
+	listPartsArgsForCall []FakeMultipartStoreListPartsArgs
+	listPartsReturns     struct {
 		result1 op.ListPartsResult
 		result2 error
 	}
@@ -106,12 +78,8 @@ type FakeMultipartStore struct {
 	}
 	ListUploadsStub        func(context.Context, *op.BucketRecord, op.ListUploadsParams) (op.ListUploadsResult, error)
 	listUploadsMutex       sync.RWMutex
-	listUploadsArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 op.ListUploadsParams
-	}
-	listUploadsReturns struct {
+	listUploadsArgsForCall []FakeMultipartStoreListUploadsArgs
+	listUploadsReturns     struct {
 		result1 op.ListUploadsResult
 		result2 error
 	}
@@ -121,14 +89,8 @@ type FakeMultipartStore struct {
 	}
 	PutPartStub        func(context.Context, *op.Upload, int, io.Reader, op.PutParams) (*op.PartResult, error)
 	putPartMutex       sync.RWMutex
-	putPartArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.Upload
-		arg3 int
-		arg4 io.Reader
-		arg5 op.PutParams
-	}
-	putPartReturns struct {
+	putPartArgsForCall []FakeMultipartStorePutPartArgs
+	putPartReturns     struct {
 		result1 *op.PartResult
 		result2 error
 	}
@@ -138,11 +100,8 @@ type FakeMultipartStore struct {
 	}
 	UploadInitiatedStub        func(context.Context, *op.Upload) (time.Time, error)
 	uploadInitiatedMutex       sync.RWMutex
-	uploadInitiatedArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.Upload
-	}
-	uploadInitiatedReturns struct {
+	uploadInitiatedArgsForCall []FakeMultipartStoreUploadInitiatedArgs
+	uploadInitiatedReturns     struct {
 		result1 time.Time
 		result2 error
 	}
@@ -151,16 +110,82 @@ type FakeMultipartStore struct {
 		result2 error
 	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
+}
+
+// FakeMultipartStoreAbortArgs holds the arguments of one call to Abort.
+type FakeMultipartStoreAbortArgs struct {
+	Arg1 context.Context
+	Arg2 *op.Upload
+}
+
+// FakeMultipartStoreCompleteArgs holds the arguments of one call to Complete.
+type FakeMultipartStoreCompleteArgs struct {
+	Arg1 context.Context
+	Arg2 *op.Upload
+	Arg3 []op.CompletePart
+}
+
+// FakeMultipartStoreCopyPartArgs holds the arguments of one call to CopyPart.
+type FakeMultipartStoreCopyPartArgs struct {
+	Arg1 context.Context
+	Arg2 *op.Upload
+	Arg3 int
+	Arg4 *op.ObjectState
+	Arg5 op.ByteRange
+}
+
+// FakeMultipartStoreCreateUploadArgs holds the arguments of one call to CreateUpload.
+type FakeMultipartStoreCreateUploadArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
+	Arg3 meta.ObjKey
+	Arg4 op.UploadParams
+}
+
+// FakeMultipartStoreGetUploadArgs holds the arguments of one call to GetUpload.
+type FakeMultipartStoreGetUploadArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
+	Arg3 meta.ObjKey
+	Arg4 string
+}
+
+// FakeMultipartStoreListPartsArgs holds the arguments of one call to ListParts.
+type FakeMultipartStoreListPartsArgs struct {
+	Arg1 context.Context
+	Arg2 *op.Upload
+	Arg3 int
+	Arg4 int
+}
+
+// FakeMultipartStoreListUploadsArgs holds the arguments of one call to ListUploads.
+type FakeMultipartStoreListUploadsArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
+	Arg3 op.ListUploadsParams
+}
+
+// FakeMultipartStorePutPartArgs holds the arguments of one call to PutPart.
+type FakeMultipartStorePutPartArgs struct {
+	Arg1 context.Context
+	Arg2 *op.Upload
+	Arg3 int
+	Arg4 io.Reader
+	Arg5 op.PutParams
+}
+
+// FakeMultipartStoreUploadInitiatedArgs holds the arguments of one call to UploadInitiated.
+type FakeMultipartStoreUploadInitiatedArgs struct {
+	Arg1 context.Context
+	Arg2 *op.Upload
 }
 
 func (fake *FakeMultipartStore) Abort(arg1 context.Context, arg2 *op.Upload) error {
 	fake.abortMutex.Lock()
 	ret, specificReturn := fake.abortReturnsOnCall[len(fake.abortArgsForCall)]
-	fake.abortArgsForCall = append(fake.abortArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.Upload
-	}{arg1, arg2})
+	fake.abortArgsForCall = append(fake.abortArgsForCall, FakeMultipartStoreAbortArgs{arg1, arg2})
 	stub := fake.AbortStub
 	fakeReturns := fake.abortReturns
 	fake.recordInvocation("Abort", []interface{}{arg1, arg2})
@@ -190,7 +215,15 @@ func (fake *FakeMultipartStore) AbortArgsForCall(i int) (context.Context, *op.Up
 	fake.abortMutex.RLock()
 	defer fake.abortMutex.RUnlock()
 	argsForCall := fake.abortArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeMultipartStore) AbortArgs() []FakeMultipartStoreAbortArgs {
+	fake.abortMutex.RLock()
+	defer fake.abortMutex.RUnlock()
+	args := make([]FakeMultipartStoreAbortArgs, len(fake.abortArgsForCall))
+	copy(args, fake.abortArgsForCall)
+	return args
 }
 
 func (fake *FakeMultipartStore) AbortReturns(result1 error) {
@@ -224,11 +257,7 @@ func (fake *FakeMultipartStore) Complete(arg1 context.Context, arg2 *op.Upload, 
 	}
 	fake.completeMutex.Lock()
 	ret, specificReturn := fake.completeReturnsOnCall[len(fake.completeArgsForCall)]
-	fake.completeArgsForCall = append(fake.completeArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.Upload
-		arg3 []op.CompletePart
-	}{arg1, arg2, arg3Copy})
+	fake.completeArgsForCall = append(fake.completeArgsForCall, FakeMultipartStoreCompleteArgs{arg1, arg2, arg3Copy})
 	stub := fake.CompleteStub
 	fakeReturns := fake.completeReturns
 	fake.recordInvocation("Complete", []interface{}{arg1, arg2, arg3Copy})
@@ -258,7 +287,15 @@ func (fake *FakeMultipartStore) CompleteArgsForCall(i int) (context.Context, *op
 	fake.completeMutex.RLock()
 	defer fake.completeMutex.RUnlock()
 	argsForCall := fake.completeArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeMultipartStore) CompleteArgs() []FakeMultipartStoreCompleteArgs {
+	fake.completeMutex.RLock()
+	defer fake.completeMutex.RUnlock()
+	args := make([]FakeMultipartStoreCompleteArgs, len(fake.completeArgsForCall))
+	copy(args, fake.completeArgsForCall)
+	return args
 }
 
 func (fake *FakeMultipartStore) CompleteReturns(result1 *op.PutResult, result2 error) {
@@ -290,13 +327,7 @@ func (fake *FakeMultipartStore) CompleteReturnsOnCall(i int, result1 *op.PutResu
 func (fake *FakeMultipartStore) CopyPart(arg1 context.Context, arg2 *op.Upload, arg3 int, arg4 *op.ObjectState, arg5 op.ByteRange) (*op.PartResult, error) {
 	fake.copyPartMutex.Lock()
 	ret, specificReturn := fake.copyPartReturnsOnCall[len(fake.copyPartArgsForCall)]
-	fake.copyPartArgsForCall = append(fake.copyPartArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.Upload
-		arg3 int
-		arg4 *op.ObjectState
-		arg5 op.ByteRange
-	}{arg1, arg2, arg3, arg4, arg5})
+	fake.copyPartArgsForCall = append(fake.copyPartArgsForCall, FakeMultipartStoreCopyPartArgs{arg1, arg2, arg3, arg4, arg5})
 	stub := fake.CopyPartStub
 	fakeReturns := fake.copyPartReturns
 	fake.recordInvocation("CopyPart", []interface{}{arg1, arg2, arg3, arg4, arg5})
@@ -326,7 +357,15 @@ func (fake *FakeMultipartStore) CopyPartArgsForCall(i int) (context.Context, *op
 	fake.copyPartMutex.RLock()
 	defer fake.copyPartMutex.RUnlock()
 	argsForCall := fake.copyPartArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4, argsForCall.arg5
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4, argsForCall.Arg5
+}
+
+func (fake *FakeMultipartStore) CopyPartArgs() []FakeMultipartStoreCopyPartArgs {
+	fake.copyPartMutex.RLock()
+	defer fake.copyPartMutex.RUnlock()
+	args := make([]FakeMultipartStoreCopyPartArgs, len(fake.copyPartArgsForCall))
+	copy(args, fake.copyPartArgsForCall)
+	return args
 }
 
 func (fake *FakeMultipartStore) CopyPartReturns(result1 *op.PartResult, result2 error) {
@@ -358,12 +397,7 @@ func (fake *FakeMultipartStore) CopyPartReturnsOnCall(i int, result1 *op.PartRes
 func (fake *FakeMultipartStore) CreateUpload(arg1 context.Context, arg2 *op.BucketRecord, arg3 meta.ObjKey, arg4 op.UploadParams) (*op.Upload, error) {
 	fake.createUploadMutex.Lock()
 	ret, specificReturn := fake.createUploadReturnsOnCall[len(fake.createUploadArgsForCall)]
-	fake.createUploadArgsForCall = append(fake.createUploadArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 meta.ObjKey
-		arg4 op.UploadParams
-	}{arg1, arg2, arg3, arg4})
+	fake.createUploadArgsForCall = append(fake.createUploadArgsForCall, FakeMultipartStoreCreateUploadArgs{arg1, arg2, arg3, arg4})
 	stub := fake.CreateUploadStub
 	fakeReturns := fake.createUploadReturns
 	fake.recordInvocation("CreateUpload", []interface{}{arg1, arg2, arg3, arg4})
@@ -393,7 +427,15 @@ func (fake *FakeMultipartStore) CreateUploadArgsForCall(i int) (context.Context,
 	fake.createUploadMutex.RLock()
 	defer fake.createUploadMutex.RUnlock()
 	argsForCall := fake.createUploadArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4
+}
+
+func (fake *FakeMultipartStore) CreateUploadArgs() []FakeMultipartStoreCreateUploadArgs {
+	fake.createUploadMutex.RLock()
+	defer fake.createUploadMutex.RUnlock()
+	args := make([]FakeMultipartStoreCreateUploadArgs, len(fake.createUploadArgsForCall))
+	copy(args, fake.createUploadArgsForCall)
+	return args
 }
 
 func (fake *FakeMultipartStore) CreateUploadReturns(result1 *op.Upload, result2 error) {
@@ -425,12 +467,7 @@ func (fake *FakeMultipartStore) CreateUploadReturnsOnCall(i int, result1 *op.Upl
 func (fake *FakeMultipartStore) GetUpload(arg1 context.Context, arg2 *op.BucketRecord, arg3 meta.ObjKey, arg4 string) (*op.Upload, error) {
 	fake.getUploadMutex.Lock()
 	ret, specificReturn := fake.getUploadReturnsOnCall[len(fake.getUploadArgsForCall)]
-	fake.getUploadArgsForCall = append(fake.getUploadArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 meta.ObjKey
-		arg4 string
-	}{arg1, arg2, arg3, arg4})
+	fake.getUploadArgsForCall = append(fake.getUploadArgsForCall, FakeMultipartStoreGetUploadArgs{arg1, arg2, arg3, arg4})
 	stub := fake.GetUploadStub
 	fakeReturns := fake.getUploadReturns
 	fake.recordInvocation("GetUpload", []interface{}{arg1, arg2, arg3, arg4})
@@ -460,7 +497,15 @@ func (fake *FakeMultipartStore) GetUploadArgsForCall(i int) (context.Context, *o
 	fake.getUploadMutex.RLock()
 	defer fake.getUploadMutex.RUnlock()
 	argsForCall := fake.getUploadArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4
+}
+
+func (fake *FakeMultipartStore) GetUploadArgs() []FakeMultipartStoreGetUploadArgs {
+	fake.getUploadMutex.RLock()
+	defer fake.getUploadMutex.RUnlock()
+	args := make([]FakeMultipartStoreGetUploadArgs, len(fake.getUploadArgsForCall))
+	copy(args, fake.getUploadArgsForCall)
+	return args
 }
 
 func (fake *FakeMultipartStore) GetUploadReturns(result1 *op.Upload, result2 error) {
@@ -492,12 +537,7 @@ func (fake *FakeMultipartStore) GetUploadReturnsOnCall(i int, result1 *op.Upload
 func (fake *FakeMultipartStore) ListParts(arg1 context.Context, arg2 *op.Upload, arg3 int, arg4 int) (op.ListPartsResult, error) {
 	fake.listPartsMutex.Lock()
 	ret, specificReturn := fake.listPartsReturnsOnCall[len(fake.listPartsArgsForCall)]
-	fake.listPartsArgsForCall = append(fake.listPartsArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.Upload
-		arg3 int
-		arg4 int
-	}{arg1, arg2, arg3, arg4})
+	fake.listPartsArgsForCall = append(fake.listPartsArgsForCall, FakeMultipartStoreListPartsArgs{arg1, arg2, arg3, arg4})
 	stub := fake.ListPartsStub
 	fakeReturns := fake.listPartsReturns
 	fake.recordInvocation("ListParts", []interface{}{arg1, arg2, arg3, arg4})
@@ -527,7 +567,15 @@ func (fake *FakeMultipartStore) ListPartsArgsForCall(i int) (context.Context, *o
 	fake.listPartsMutex.RLock()
 	defer fake.listPartsMutex.RUnlock()
 	argsForCall := fake.listPartsArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4
+}
+
+func (fake *FakeMultipartStore) ListPartsArgs() []FakeMultipartStoreListPartsArgs {
+	fake.listPartsMutex.RLock()
+	defer fake.listPartsMutex.RUnlock()
+	args := make([]FakeMultipartStoreListPartsArgs, len(fake.listPartsArgsForCall))
+	copy(args, fake.listPartsArgsForCall)
+	return args
 }
 
 func (fake *FakeMultipartStore) ListPartsReturns(result1 op.ListPartsResult, result2 error) {
@@ -559,11 +607,7 @@ func (fake *FakeMultipartStore) ListPartsReturnsOnCall(i int, result1 op.ListPar
 func (fake *FakeMultipartStore) ListUploads(arg1 context.Context, arg2 *op.BucketRecord, arg3 op.ListUploadsParams) (op.ListUploadsResult, error) {
 	fake.listUploadsMutex.Lock()
 	ret, specificReturn := fake.listUploadsReturnsOnCall[len(fake.listUploadsArgsForCall)]
-	fake.listUploadsArgsForCall = append(fake.listUploadsArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 op.ListUploadsParams
-	}{arg1, arg2, arg3})
+	fake.listUploadsArgsForCall = append(fake.listUploadsArgsForCall, FakeMultipartStoreListUploadsArgs{arg1, arg2, arg3})
 	stub := fake.ListUploadsStub
 	fakeReturns := fake.listUploadsReturns
 	fake.recordInvocation("ListUploads", []interface{}{arg1, arg2, arg3})
@@ -593,7 +637,15 @@ func (fake *FakeMultipartStore) ListUploadsArgsForCall(i int) (context.Context, 
 	fake.listUploadsMutex.RLock()
 	defer fake.listUploadsMutex.RUnlock()
 	argsForCall := fake.listUploadsArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeMultipartStore) ListUploadsArgs() []FakeMultipartStoreListUploadsArgs {
+	fake.listUploadsMutex.RLock()
+	defer fake.listUploadsMutex.RUnlock()
+	args := make([]FakeMultipartStoreListUploadsArgs, len(fake.listUploadsArgsForCall))
+	copy(args, fake.listUploadsArgsForCall)
+	return args
 }
 
 func (fake *FakeMultipartStore) ListUploadsReturns(result1 op.ListUploadsResult, result2 error) {
@@ -625,13 +677,7 @@ func (fake *FakeMultipartStore) ListUploadsReturnsOnCall(i int, result1 op.ListU
 func (fake *FakeMultipartStore) PutPart(arg1 context.Context, arg2 *op.Upload, arg3 int, arg4 io.Reader, arg5 op.PutParams) (*op.PartResult, error) {
 	fake.putPartMutex.Lock()
 	ret, specificReturn := fake.putPartReturnsOnCall[len(fake.putPartArgsForCall)]
-	fake.putPartArgsForCall = append(fake.putPartArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.Upload
-		arg3 int
-		arg4 io.Reader
-		arg5 op.PutParams
-	}{arg1, arg2, arg3, arg4, arg5})
+	fake.putPartArgsForCall = append(fake.putPartArgsForCall, FakeMultipartStorePutPartArgs{arg1, arg2, arg3, arg4, arg5})
 	stub := fake.PutPartStub
 	fakeReturns := fake.putPartReturns
 	fake.recordInvocation("PutPart", []interface{}{arg1, arg2, arg3, arg4, arg5})
@@ -661,7 +707,15 @@ func (fake *FakeMultipartStore) PutPartArgsForCall(i int) (context.Context, *op.
 	fake.putPartMutex.RLock()
 	defer fake.putPartMutex.RUnlock()
 	argsForCall := fake.putPartArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4, argsForCall.arg5
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4, argsForCall.Arg5
+}
+
+func (fake *FakeMultipartStore) PutPartArgs() []FakeMultipartStorePutPartArgs {
+	fake.putPartMutex.RLock()
+	defer fake.putPartMutex.RUnlock()
+	args := make([]FakeMultipartStorePutPartArgs, len(fake.putPartArgsForCall))
+	copy(args, fake.putPartArgsForCall)
+	return args
 }
 
 func (fake *FakeMultipartStore) PutPartReturns(result1 *op.PartResult, result2 error) {
@@ -693,10 +747,7 @@ func (fake *FakeMultipartStore) PutPartReturnsOnCall(i int, result1 *op.PartResu
 func (fake *FakeMultipartStore) UploadInitiated(arg1 context.Context, arg2 *op.Upload) (time.Time, error) {
 	fake.uploadInitiatedMutex.Lock()
 	ret, specificReturn := fake.uploadInitiatedReturnsOnCall[len(fake.uploadInitiatedArgsForCall)]
-	fake.uploadInitiatedArgsForCall = append(fake.uploadInitiatedArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.Upload
-	}{arg1, arg2})
+	fake.uploadInitiatedArgsForCall = append(fake.uploadInitiatedArgsForCall, FakeMultipartStoreUploadInitiatedArgs{arg1, arg2})
 	stub := fake.UploadInitiatedStub
 	fakeReturns := fake.uploadInitiatedReturns
 	fake.recordInvocation("UploadInitiated", []interface{}{arg1, arg2})
@@ -726,7 +777,15 @@ func (fake *FakeMultipartStore) UploadInitiatedArgsForCall(i int) (context.Conte
 	fake.uploadInitiatedMutex.RLock()
 	defer fake.uploadInitiatedMutex.RUnlock()
 	argsForCall := fake.uploadInitiatedArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeMultipartStore) UploadInitiatedArgs() []FakeMultipartStoreUploadInitiatedArgs {
+	fake.uploadInitiatedMutex.RLock()
+	defer fake.uploadInitiatedMutex.RUnlock()
+	args := make([]FakeMultipartStoreUploadInitiatedArgs, len(fake.uploadInitiatedArgsForCall))
+	copy(args, fake.uploadInitiatedArgsForCall)
+	return args
 }
 
 func (fake *FakeMultipartStore) UploadInitiatedReturns(result1 time.Time, result2 error) {
@@ -765,9 +824,18 @@ func (fake *FakeMultipartStore) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeMultipartStore) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeMultipartStore) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}

@@ -12,11 +12,8 @@ import (
 type FakeBucketStore struct {
 	CreateBucketStub        func(context.Context, op.CreateBucketParams) (*op.BucketRecord, error)
 	createBucketMutex       sync.RWMutex
-	createBucketArgsForCall []struct {
-		arg1 context.Context
-		arg2 op.CreateBucketParams
-	}
-	createBucketReturns struct {
+	createBucketArgsForCall []FakeBucketStoreCreateBucketArgs
+	createBucketReturns     struct {
 		result1 *op.BucketRecord
 		result2 error
 	}
@@ -26,11 +23,8 @@ type FakeBucketStore struct {
 	}
 	DeleteBucketStub        func(context.Context, *op.BucketRecord) error
 	deleteBucketMutex       sync.RWMutex
-	deleteBucketArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-	}
-	deleteBucketReturns struct {
+	deleteBucketArgsForCall []FakeBucketStoreDeleteBucketArgs
+	deleteBucketReturns     struct {
 		result1 error
 	}
 	deleteBucketReturnsOnCall map[int]struct {
@@ -38,11 +32,8 @@ type FakeBucketStore struct {
 	}
 	DeleteBucketPurgedStub        func(context.Context, *op.BucketRecord) error
 	deleteBucketPurgedMutex       sync.RWMutex
-	deleteBucketPurgedArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-	}
-	deleteBucketPurgedReturns struct {
+	deleteBucketPurgedArgsForCall []FakeBucketStoreDeleteBucketPurgedArgs
+	deleteBucketPurgedReturns     struct {
 		result1 error
 	}
 	deleteBucketPurgedReturnsOnCall map[int]struct {
@@ -50,12 +41,8 @@ type FakeBucketStore struct {
 	}
 	GetBucketStub        func(context.Context, string, string) (*op.BucketRecord, error)
 	getBucketMutex       sync.RWMutex
-	getBucketArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-	}
-	getBucketReturns struct {
+	getBucketArgsForCall []FakeBucketStoreGetBucketArgs
+	getBucketReturns     struct {
 		result1 *op.BucketRecord
 		result2 error
 	}
@@ -65,11 +52,8 @@ type FakeBucketStore struct {
 	}
 	GetBucketInstanceStub        func(context.Context, meta.BucketID) (*op.BucketRecord, error)
 	getBucketInstanceMutex       sync.RWMutex
-	getBucketInstanceArgsForCall []struct {
-		arg1 context.Context
-		arg2 meta.BucketID
-	}
-	getBucketInstanceReturns struct {
+	getBucketInstanceArgsForCall []FakeBucketStoreGetBucketInstanceArgs
+	getBucketInstanceReturns     struct {
 		result1 *op.BucketRecord
 		result2 error
 	}
@@ -79,12 +63,8 @@ type FakeBucketStore struct {
 	}
 	ListObjectsStub        func(context.Context, *op.BucketRecord, op.ListObjectsParams) (op.ListObjectsResult, error)
 	listObjectsMutex       sync.RWMutex
-	listObjectsArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 op.ListObjectsParams
-	}
-	listObjectsReturns struct {
+	listObjectsArgsForCall []FakeBucketStoreListObjectsArgs
+	listObjectsReturns     struct {
 		result1 op.ListObjectsResult
 		result2 error
 	}
@@ -94,13 +74,8 @@ type FakeBucketStore struct {
 	}
 	PutBucketAttrsStub        func(context.Context, *op.BucketRecord, map[string][]byte, []string) error
 	putBucketAttrsMutex       sync.RWMutex
-	putBucketAttrsArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 map[string][]byte
-		arg4 []string
-	}
-	putBucketAttrsReturns struct {
+	putBucketAttrsArgsForCall []FakeBucketStorePutBucketAttrsArgs
+	putBucketAttrsReturns     struct {
 		result1 error
 	}
 	putBucketAttrsReturnsOnCall map[int]struct {
@@ -108,11 +83,8 @@ type FakeBucketStore struct {
 	}
 	PutBucketInfoStub        func(context.Context, *op.BucketRecord) error
 	putBucketInfoMutex       sync.RWMutex
-	putBucketInfoArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-	}
-	putBucketInfoReturns struct {
+	putBucketInfoArgsForCall []FakeBucketStorePutBucketInfoArgs
+	putBucketInfoReturns     struct {
 		result1 error
 	}
 	putBucketInfoReturnsOnCall map[int]struct {
@@ -120,11 +92,8 @@ type FakeBucketStore struct {
 	}
 	RelistUnlistedStub        func(context.Context, *op.BucketRecord) (int, error)
 	relistUnlistedMutex       sync.RWMutex
-	relistUnlistedArgsForCall []struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-	}
-	relistUnlistedReturns struct {
+	relistUnlistedArgsForCall []FakeBucketStoreRelistUnlistedArgs
+	relistUnlistedReturns     struct {
 		result1 int
 		result2 error
 	}
@@ -133,16 +102,72 @@ type FakeBucketStore struct {
 		result2 error
 	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
+}
+
+// FakeBucketStoreCreateBucketArgs holds the arguments of one call to CreateBucket.
+type FakeBucketStoreCreateBucketArgs struct {
+	Arg1 context.Context
+	Arg2 op.CreateBucketParams
+}
+
+// FakeBucketStoreDeleteBucketArgs holds the arguments of one call to DeleteBucket.
+type FakeBucketStoreDeleteBucketArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
+}
+
+// FakeBucketStoreDeleteBucketPurgedArgs holds the arguments of one call to DeleteBucketPurged.
+type FakeBucketStoreDeleteBucketPurgedArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
+}
+
+// FakeBucketStoreGetBucketArgs holds the arguments of one call to GetBucket.
+type FakeBucketStoreGetBucketArgs struct {
+	Arg1 context.Context
+	Arg2 string
+	Arg3 string
+}
+
+// FakeBucketStoreGetBucketInstanceArgs holds the arguments of one call to GetBucketInstance.
+type FakeBucketStoreGetBucketInstanceArgs struct {
+	Arg1 context.Context
+	Arg2 meta.BucketID
+}
+
+// FakeBucketStoreListObjectsArgs holds the arguments of one call to ListObjects.
+type FakeBucketStoreListObjectsArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
+	Arg3 op.ListObjectsParams
+}
+
+// FakeBucketStorePutBucketAttrsArgs holds the arguments of one call to PutBucketAttrs.
+type FakeBucketStorePutBucketAttrsArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
+	Arg3 map[string][]byte
+	Arg4 []string
+}
+
+// FakeBucketStorePutBucketInfoArgs holds the arguments of one call to PutBucketInfo.
+type FakeBucketStorePutBucketInfoArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
+}
+
+// FakeBucketStoreRelistUnlistedArgs holds the arguments of one call to RelistUnlisted.
+type FakeBucketStoreRelistUnlistedArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
 }
 
 func (fake *FakeBucketStore) CreateBucket(arg1 context.Context, arg2 op.CreateBucketParams) (*op.BucketRecord, error) {
 	fake.createBucketMutex.Lock()
 	ret, specificReturn := fake.createBucketReturnsOnCall[len(fake.createBucketArgsForCall)]
-	fake.createBucketArgsForCall = append(fake.createBucketArgsForCall, struct {
-		arg1 context.Context
-		arg2 op.CreateBucketParams
-	}{arg1, arg2})
+	fake.createBucketArgsForCall = append(fake.createBucketArgsForCall, FakeBucketStoreCreateBucketArgs{arg1, arg2})
 	stub := fake.CreateBucketStub
 	fakeReturns := fake.createBucketReturns
 	fake.recordInvocation("CreateBucket", []interface{}{arg1, arg2})
@@ -172,7 +197,15 @@ func (fake *FakeBucketStore) CreateBucketArgsForCall(i int) (context.Context, op
 	fake.createBucketMutex.RLock()
 	defer fake.createBucketMutex.RUnlock()
 	argsForCall := fake.createBucketArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeBucketStore) CreateBucketArgs() []FakeBucketStoreCreateBucketArgs {
+	fake.createBucketMutex.RLock()
+	defer fake.createBucketMutex.RUnlock()
+	args := make([]FakeBucketStoreCreateBucketArgs, len(fake.createBucketArgsForCall))
+	copy(args, fake.createBucketArgsForCall)
+	return args
 }
 
 func (fake *FakeBucketStore) CreateBucketReturns(result1 *op.BucketRecord, result2 error) {
@@ -204,10 +237,7 @@ func (fake *FakeBucketStore) CreateBucketReturnsOnCall(i int, result1 *op.Bucket
 func (fake *FakeBucketStore) DeleteBucket(arg1 context.Context, arg2 *op.BucketRecord) error {
 	fake.deleteBucketMutex.Lock()
 	ret, specificReturn := fake.deleteBucketReturnsOnCall[len(fake.deleteBucketArgsForCall)]
-	fake.deleteBucketArgsForCall = append(fake.deleteBucketArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-	}{arg1, arg2})
+	fake.deleteBucketArgsForCall = append(fake.deleteBucketArgsForCall, FakeBucketStoreDeleteBucketArgs{arg1, arg2})
 	stub := fake.DeleteBucketStub
 	fakeReturns := fake.deleteBucketReturns
 	fake.recordInvocation("DeleteBucket", []interface{}{arg1, arg2})
@@ -237,7 +267,15 @@ func (fake *FakeBucketStore) DeleteBucketArgsForCall(i int) (context.Context, *o
 	fake.deleteBucketMutex.RLock()
 	defer fake.deleteBucketMutex.RUnlock()
 	argsForCall := fake.deleteBucketArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeBucketStore) DeleteBucketArgs() []FakeBucketStoreDeleteBucketArgs {
+	fake.deleteBucketMutex.RLock()
+	defer fake.deleteBucketMutex.RUnlock()
+	args := make([]FakeBucketStoreDeleteBucketArgs, len(fake.deleteBucketArgsForCall))
+	copy(args, fake.deleteBucketArgsForCall)
+	return args
 }
 
 func (fake *FakeBucketStore) DeleteBucketReturns(result1 error) {
@@ -266,10 +304,7 @@ func (fake *FakeBucketStore) DeleteBucketReturnsOnCall(i int, result1 error) {
 func (fake *FakeBucketStore) DeleteBucketPurged(arg1 context.Context, arg2 *op.BucketRecord) error {
 	fake.deleteBucketPurgedMutex.Lock()
 	ret, specificReturn := fake.deleteBucketPurgedReturnsOnCall[len(fake.deleteBucketPurgedArgsForCall)]
-	fake.deleteBucketPurgedArgsForCall = append(fake.deleteBucketPurgedArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-	}{arg1, arg2})
+	fake.deleteBucketPurgedArgsForCall = append(fake.deleteBucketPurgedArgsForCall, FakeBucketStoreDeleteBucketPurgedArgs{arg1, arg2})
 	stub := fake.DeleteBucketPurgedStub
 	fakeReturns := fake.deleteBucketPurgedReturns
 	fake.recordInvocation("DeleteBucketPurged", []interface{}{arg1, arg2})
@@ -299,7 +334,15 @@ func (fake *FakeBucketStore) DeleteBucketPurgedArgsForCall(i int) (context.Conte
 	fake.deleteBucketPurgedMutex.RLock()
 	defer fake.deleteBucketPurgedMutex.RUnlock()
 	argsForCall := fake.deleteBucketPurgedArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeBucketStore) DeleteBucketPurgedArgs() []FakeBucketStoreDeleteBucketPurgedArgs {
+	fake.deleteBucketPurgedMutex.RLock()
+	defer fake.deleteBucketPurgedMutex.RUnlock()
+	args := make([]FakeBucketStoreDeleteBucketPurgedArgs, len(fake.deleteBucketPurgedArgsForCall))
+	copy(args, fake.deleteBucketPurgedArgsForCall)
+	return args
 }
 
 func (fake *FakeBucketStore) DeleteBucketPurgedReturns(result1 error) {
@@ -328,11 +371,7 @@ func (fake *FakeBucketStore) DeleteBucketPurgedReturnsOnCall(i int, result1 erro
 func (fake *FakeBucketStore) GetBucket(arg1 context.Context, arg2 string, arg3 string) (*op.BucketRecord, error) {
 	fake.getBucketMutex.Lock()
 	ret, specificReturn := fake.getBucketReturnsOnCall[len(fake.getBucketArgsForCall)]
-	fake.getBucketArgsForCall = append(fake.getBucketArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-	}{arg1, arg2, arg3})
+	fake.getBucketArgsForCall = append(fake.getBucketArgsForCall, FakeBucketStoreGetBucketArgs{arg1, arg2, arg3})
 	stub := fake.GetBucketStub
 	fakeReturns := fake.getBucketReturns
 	fake.recordInvocation("GetBucket", []interface{}{arg1, arg2, arg3})
@@ -362,7 +401,15 @@ func (fake *FakeBucketStore) GetBucketArgsForCall(i int) (context.Context, strin
 	fake.getBucketMutex.RLock()
 	defer fake.getBucketMutex.RUnlock()
 	argsForCall := fake.getBucketArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeBucketStore) GetBucketArgs() []FakeBucketStoreGetBucketArgs {
+	fake.getBucketMutex.RLock()
+	defer fake.getBucketMutex.RUnlock()
+	args := make([]FakeBucketStoreGetBucketArgs, len(fake.getBucketArgsForCall))
+	copy(args, fake.getBucketArgsForCall)
+	return args
 }
 
 func (fake *FakeBucketStore) GetBucketReturns(result1 *op.BucketRecord, result2 error) {
@@ -394,10 +441,7 @@ func (fake *FakeBucketStore) GetBucketReturnsOnCall(i int, result1 *op.BucketRec
 func (fake *FakeBucketStore) GetBucketInstance(arg1 context.Context, arg2 meta.BucketID) (*op.BucketRecord, error) {
 	fake.getBucketInstanceMutex.Lock()
 	ret, specificReturn := fake.getBucketInstanceReturnsOnCall[len(fake.getBucketInstanceArgsForCall)]
-	fake.getBucketInstanceArgsForCall = append(fake.getBucketInstanceArgsForCall, struct {
-		arg1 context.Context
-		arg2 meta.BucketID
-	}{arg1, arg2})
+	fake.getBucketInstanceArgsForCall = append(fake.getBucketInstanceArgsForCall, FakeBucketStoreGetBucketInstanceArgs{arg1, arg2})
 	stub := fake.GetBucketInstanceStub
 	fakeReturns := fake.getBucketInstanceReturns
 	fake.recordInvocation("GetBucketInstance", []interface{}{arg1, arg2})
@@ -427,7 +471,15 @@ func (fake *FakeBucketStore) GetBucketInstanceArgsForCall(i int) (context.Contex
 	fake.getBucketInstanceMutex.RLock()
 	defer fake.getBucketInstanceMutex.RUnlock()
 	argsForCall := fake.getBucketInstanceArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeBucketStore) GetBucketInstanceArgs() []FakeBucketStoreGetBucketInstanceArgs {
+	fake.getBucketInstanceMutex.RLock()
+	defer fake.getBucketInstanceMutex.RUnlock()
+	args := make([]FakeBucketStoreGetBucketInstanceArgs, len(fake.getBucketInstanceArgsForCall))
+	copy(args, fake.getBucketInstanceArgsForCall)
+	return args
 }
 
 func (fake *FakeBucketStore) GetBucketInstanceReturns(result1 *op.BucketRecord, result2 error) {
@@ -459,11 +511,7 @@ func (fake *FakeBucketStore) GetBucketInstanceReturnsOnCall(i int, result1 *op.B
 func (fake *FakeBucketStore) ListObjects(arg1 context.Context, arg2 *op.BucketRecord, arg3 op.ListObjectsParams) (op.ListObjectsResult, error) {
 	fake.listObjectsMutex.Lock()
 	ret, specificReturn := fake.listObjectsReturnsOnCall[len(fake.listObjectsArgsForCall)]
-	fake.listObjectsArgsForCall = append(fake.listObjectsArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 op.ListObjectsParams
-	}{arg1, arg2, arg3})
+	fake.listObjectsArgsForCall = append(fake.listObjectsArgsForCall, FakeBucketStoreListObjectsArgs{arg1, arg2, arg3})
 	stub := fake.ListObjectsStub
 	fakeReturns := fake.listObjectsReturns
 	fake.recordInvocation("ListObjects", []interface{}{arg1, arg2, arg3})
@@ -493,7 +541,15 @@ func (fake *FakeBucketStore) ListObjectsArgsForCall(i int) (context.Context, *op
 	fake.listObjectsMutex.RLock()
 	defer fake.listObjectsMutex.RUnlock()
 	argsForCall := fake.listObjectsArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeBucketStore) ListObjectsArgs() []FakeBucketStoreListObjectsArgs {
+	fake.listObjectsMutex.RLock()
+	defer fake.listObjectsMutex.RUnlock()
+	args := make([]FakeBucketStoreListObjectsArgs, len(fake.listObjectsArgsForCall))
+	copy(args, fake.listObjectsArgsForCall)
+	return args
 }
 
 func (fake *FakeBucketStore) ListObjectsReturns(result1 op.ListObjectsResult, result2 error) {
@@ -530,12 +586,7 @@ func (fake *FakeBucketStore) PutBucketAttrs(arg1 context.Context, arg2 *op.Bucke
 	}
 	fake.putBucketAttrsMutex.Lock()
 	ret, specificReturn := fake.putBucketAttrsReturnsOnCall[len(fake.putBucketAttrsArgsForCall)]
-	fake.putBucketAttrsArgsForCall = append(fake.putBucketAttrsArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-		arg3 map[string][]byte
-		arg4 []string
-	}{arg1, arg2, arg3, arg4Copy})
+	fake.putBucketAttrsArgsForCall = append(fake.putBucketAttrsArgsForCall, FakeBucketStorePutBucketAttrsArgs{arg1, arg2, arg3, arg4Copy})
 	stub := fake.PutBucketAttrsStub
 	fakeReturns := fake.putBucketAttrsReturns
 	fake.recordInvocation("PutBucketAttrs", []interface{}{arg1, arg2, arg3, arg4Copy})
@@ -565,7 +616,15 @@ func (fake *FakeBucketStore) PutBucketAttrsArgsForCall(i int) (context.Context, 
 	fake.putBucketAttrsMutex.RLock()
 	defer fake.putBucketAttrsMutex.RUnlock()
 	argsForCall := fake.putBucketAttrsArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4
+}
+
+func (fake *FakeBucketStore) PutBucketAttrsArgs() []FakeBucketStorePutBucketAttrsArgs {
+	fake.putBucketAttrsMutex.RLock()
+	defer fake.putBucketAttrsMutex.RUnlock()
+	args := make([]FakeBucketStorePutBucketAttrsArgs, len(fake.putBucketAttrsArgsForCall))
+	copy(args, fake.putBucketAttrsArgsForCall)
+	return args
 }
 
 func (fake *FakeBucketStore) PutBucketAttrsReturns(result1 error) {
@@ -594,10 +653,7 @@ func (fake *FakeBucketStore) PutBucketAttrsReturnsOnCall(i int, result1 error) {
 func (fake *FakeBucketStore) PutBucketInfo(arg1 context.Context, arg2 *op.BucketRecord) error {
 	fake.putBucketInfoMutex.Lock()
 	ret, specificReturn := fake.putBucketInfoReturnsOnCall[len(fake.putBucketInfoArgsForCall)]
-	fake.putBucketInfoArgsForCall = append(fake.putBucketInfoArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-	}{arg1, arg2})
+	fake.putBucketInfoArgsForCall = append(fake.putBucketInfoArgsForCall, FakeBucketStorePutBucketInfoArgs{arg1, arg2})
 	stub := fake.PutBucketInfoStub
 	fakeReturns := fake.putBucketInfoReturns
 	fake.recordInvocation("PutBucketInfo", []interface{}{arg1, arg2})
@@ -627,7 +683,15 @@ func (fake *FakeBucketStore) PutBucketInfoArgsForCall(i int) (context.Context, *
 	fake.putBucketInfoMutex.RLock()
 	defer fake.putBucketInfoMutex.RUnlock()
 	argsForCall := fake.putBucketInfoArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeBucketStore) PutBucketInfoArgs() []FakeBucketStorePutBucketInfoArgs {
+	fake.putBucketInfoMutex.RLock()
+	defer fake.putBucketInfoMutex.RUnlock()
+	args := make([]FakeBucketStorePutBucketInfoArgs, len(fake.putBucketInfoArgsForCall))
+	copy(args, fake.putBucketInfoArgsForCall)
+	return args
 }
 
 func (fake *FakeBucketStore) PutBucketInfoReturns(result1 error) {
@@ -656,10 +720,7 @@ func (fake *FakeBucketStore) PutBucketInfoReturnsOnCall(i int, result1 error) {
 func (fake *FakeBucketStore) RelistUnlisted(arg1 context.Context, arg2 *op.BucketRecord) (int, error) {
 	fake.relistUnlistedMutex.Lock()
 	ret, specificReturn := fake.relistUnlistedReturnsOnCall[len(fake.relistUnlistedArgsForCall)]
-	fake.relistUnlistedArgsForCall = append(fake.relistUnlistedArgsForCall, struct {
-		arg1 context.Context
-		arg2 *op.BucketRecord
-	}{arg1, arg2})
+	fake.relistUnlistedArgsForCall = append(fake.relistUnlistedArgsForCall, FakeBucketStoreRelistUnlistedArgs{arg1, arg2})
 	stub := fake.RelistUnlistedStub
 	fakeReturns := fake.relistUnlistedReturns
 	fake.recordInvocation("RelistUnlisted", []interface{}{arg1, arg2})
@@ -689,7 +750,15 @@ func (fake *FakeBucketStore) RelistUnlistedArgsForCall(i int) (context.Context, 
 	fake.relistUnlistedMutex.RLock()
 	defer fake.relistUnlistedMutex.RUnlock()
 	argsForCall := fake.relistUnlistedArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeBucketStore) RelistUnlistedArgs() []FakeBucketStoreRelistUnlistedArgs {
+	fake.relistUnlistedMutex.RLock()
+	defer fake.relistUnlistedMutex.RUnlock()
+	args := make([]FakeBucketStoreRelistUnlistedArgs, len(fake.relistUnlistedArgsForCall))
+	copy(args, fake.relistUnlistedArgsForCall)
+	return args
 }
 
 func (fake *FakeBucketStore) RelistUnlistedReturns(result1 int, result2 error) {
@@ -728,9 +797,18 @@ func (fake *FakeBucketStore) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeBucketStore) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeBucketStore) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}

@@ -11,9 +11,8 @@ import (
 type FakeCluster struct {
 	CloseStub        func() error
 	closeMutex       sync.RWMutex
-	closeArgsForCall []struct {
-	}
-	closeReturns struct {
+	closeArgsForCall []struct{}
+	closeReturns     struct {
 		result1 error
 	}
 	closeReturnsOnCall map[int]struct {
@@ -21,10 +20,8 @@ type FakeCluster struct {
 	}
 	ConfigGetStub        func(string) (string, error)
 	configGetMutex       sync.RWMutex
-	configGetArgsForCall []struct {
-		arg1 string
-	}
-	configGetReturns struct {
+	configGetArgsForCall []FakeClusterConfigGetArgs
+	configGetReturns     struct {
 		result1 string
 		result2 error
 	}
@@ -34,9 +31,8 @@ type FakeCluster struct {
 	}
 	FSIDStub        func() (string, error)
 	fSIDMutex       sync.RWMutex
-	fSIDArgsForCall []struct {
-	}
-	fSIDReturns struct {
+	fSIDArgsForCall []struct{}
+	fSIDReturns     struct {
 		result1 string
 		result2 error
 	}
@@ -46,9 +42,8 @@ type FakeCluster struct {
 	}
 	InstanceIDStub        func() uint64
 	instanceIDMutex       sync.RWMutex
-	instanceIDArgsForCall []struct {
-	}
-	instanceIDReturns struct {
+	instanceIDArgsForCall []struct{}
+	instanceIDReturns     struct {
 		result1 uint64
 	}
 	instanceIDReturnsOnCall map[int]struct {
@@ -56,11 +51,8 @@ type FakeCluster struct {
 	}
 	MonCommandStub        func(context.Context, []byte) ([]byte, string, error)
 	monCommandMutex       sync.RWMutex
-	monCommandArgsForCall []struct {
-		arg1 context.Context
-		arg2 []byte
-	}
-	monCommandReturns struct {
+	monCommandArgsForCall []FakeClusterMonCommandArgs
+	monCommandReturns     struct {
 		result1 []byte
 		result2 string
 		result3 error
@@ -72,12 +64,8 @@ type FakeCluster struct {
 	}
 	PoolStub        func(context.Context, string, string) (radosclient.Pool, error)
 	poolMutex       sync.RWMutex
-	poolArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-	}
-	poolReturns struct {
+	poolArgsForCall []FakeClusterPoolArgs
+	poolReturns     struct {
 		result1 radosclient.Pool
 		result2 error
 	}
@@ -87,10 +75,8 @@ type FakeCluster struct {
 	}
 	RequiredOSDReleaseStub        func(context.Context) (string, error)
 	requiredOSDReleaseMutex       sync.RWMutex
-	requiredOSDReleaseArgsForCall []struct {
-		arg1 context.Context
-	}
-	requiredOSDReleaseReturns struct {
+	requiredOSDReleaseArgsForCall []FakeClusterRequiredOSDReleaseArgs
+	requiredOSDReleaseReturns     struct {
 		result1 string
 		result2 error
 	}
@@ -99,14 +85,37 @@ type FakeCluster struct {
 		result2 error
 	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
+}
+
+// FakeClusterConfigGetArgs holds the arguments of one call to ConfigGet.
+type FakeClusterConfigGetArgs struct {
+	Arg1 string
+}
+
+// FakeClusterMonCommandArgs holds the arguments of one call to MonCommand.
+type FakeClusterMonCommandArgs struct {
+	Arg1 context.Context
+	Arg2 []byte
+}
+
+// FakeClusterPoolArgs holds the arguments of one call to Pool.
+type FakeClusterPoolArgs struct {
+	Arg1 context.Context
+	Arg2 string
+	Arg3 string
+}
+
+// FakeClusterRequiredOSDReleaseArgs holds the arguments of one call to RequiredOSDRelease.
+type FakeClusterRequiredOSDReleaseArgs struct {
+	Arg1 context.Context
 }
 
 func (fake *FakeCluster) Close() error {
 	fake.closeMutex.Lock()
 	ret, specificReturn := fake.closeReturnsOnCall[len(fake.closeArgsForCall)]
-	fake.closeArgsForCall = append(fake.closeArgsForCall, struct {
-	}{})
+	fake.closeArgsForCall = append(fake.closeArgsForCall, struct{}{})
 	stub := fake.CloseStub
 	fakeReturns := fake.closeReturns
 	fake.recordInvocation("Close", []interface{}{})
@@ -158,9 +167,7 @@ func (fake *FakeCluster) CloseReturnsOnCall(i int, result1 error) {
 func (fake *FakeCluster) ConfigGet(arg1 string) (string, error) {
 	fake.configGetMutex.Lock()
 	ret, specificReturn := fake.configGetReturnsOnCall[len(fake.configGetArgsForCall)]
-	fake.configGetArgsForCall = append(fake.configGetArgsForCall, struct {
-		arg1 string
-	}{arg1})
+	fake.configGetArgsForCall = append(fake.configGetArgsForCall, FakeClusterConfigGetArgs{arg1})
 	stub := fake.ConfigGetStub
 	fakeReturns := fake.configGetReturns
 	fake.recordInvocation("ConfigGet", []interface{}{arg1})
@@ -190,7 +197,15 @@ func (fake *FakeCluster) ConfigGetArgsForCall(i int) string {
 	fake.configGetMutex.RLock()
 	defer fake.configGetMutex.RUnlock()
 	argsForCall := fake.configGetArgsForCall[i]
-	return argsForCall.arg1
+	return argsForCall.Arg1
+}
+
+func (fake *FakeCluster) ConfigGetArgs() []FakeClusterConfigGetArgs {
+	fake.configGetMutex.RLock()
+	defer fake.configGetMutex.RUnlock()
+	args := make([]FakeClusterConfigGetArgs, len(fake.configGetArgsForCall))
+	copy(args, fake.configGetArgsForCall)
+	return args
 }
 
 func (fake *FakeCluster) ConfigGetReturns(result1 string, result2 error) {
@@ -222,8 +237,7 @@ func (fake *FakeCluster) ConfigGetReturnsOnCall(i int, result1 string, result2 e
 func (fake *FakeCluster) FSID() (string, error) {
 	fake.fSIDMutex.Lock()
 	ret, specificReturn := fake.fSIDReturnsOnCall[len(fake.fSIDArgsForCall)]
-	fake.fSIDArgsForCall = append(fake.fSIDArgsForCall, struct {
-	}{})
+	fake.fSIDArgsForCall = append(fake.fSIDArgsForCall, struct{}{})
 	stub := fake.FSIDStub
 	fakeReturns := fake.fSIDReturns
 	fake.recordInvocation("FSID", []interface{}{})
@@ -278,8 +292,7 @@ func (fake *FakeCluster) FSIDReturnsOnCall(i int, result1 string, result2 error)
 func (fake *FakeCluster) InstanceID() uint64 {
 	fake.instanceIDMutex.Lock()
 	ret, specificReturn := fake.instanceIDReturnsOnCall[len(fake.instanceIDArgsForCall)]
-	fake.instanceIDArgsForCall = append(fake.instanceIDArgsForCall, struct {
-	}{})
+	fake.instanceIDArgsForCall = append(fake.instanceIDArgsForCall, struct{}{})
 	stub := fake.InstanceIDStub
 	fakeReturns := fake.instanceIDReturns
 	fake.recordInvocation("InstanceID", []interface{}{})
@@ -336,10 +349,7 @@ func (fake *FakeCluster) MonCommand(arg1 context.Context, arg2 []byte) ([]byte, 
 	}
 	fake.monCommandMutex.Lock()
 	ret, specificReturn := fake.monCommandReturnsOnCall[len(fake.monCommandArgsForCall)]
-	fake.monCommandArgsForCall = append(fake.monCommandArgsForCall, struct {
-		arg1 context.Context
-		arg2 []byte
-	}{arg1, arg2Copy})
+	fake.monCommandArgsForCall = append(fake.monCommandArgsForCall, FakeClusterMonCommandArgs{arg1, arg2Copy})
 	stub := fake.MonCommandStub
 	fakeReturns := fake.monCommandReturns
 	fake.recordInvocation("MonCommand", []interface{}{arg1, arg2Copy})
@@ -369,7 +379,15 @@ func (fake *FakeCluster) MonCommandArgsForCall(i int) (context.Context, []byte) 
 	fake.monCommandMutex.RLock()
 	defer fake.monCommandMutex.RUnlock()
 	argsForCall := fake.monCommandArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeCluster) MonCommandArgs() []FakeClusterMonCommandArgs {
+	fake.monCommandMutex.RLock()
+	defer fake.monCommandMutex.RUnlock()
+	args := make([]FakeClusterMonCommandArgs, len(fake.monCommandArgsForCall))
+	copy(args, fake.monCommandArgsForCall)
+	return args
 }
 
 func (fake *FakeCluster) MonCommandReturns(result1 []byte, result2 string, result3 error) {
@@ -404,11 +422,7 @@ func (fake *FakeCluster) MonCommandReturnsOnCall(i int, result1 []byte, result2 
 func (fake *FakeCluster) Pool(arg1 context.Context, arg2 string, arg3 string) (radosclient.Pool, error) {
 	fake.poolMutex.Lock()
 	ret, specificReturn := fake.poolReturnsOnCall[len(fake.poolArgsForCall)]
-	fake.poolArgsForCall = append(fake.poolArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-	}{arg1, arg2, arg3})
+	fake.poolArgsForCall = append(fake.poolArgsForCall, FakeClusterPoolArgs{arg1, arg2, arg3})
 	stub := fake.PoolStub
 	fakeReturns := fake.poolReturns
 	fake.recordInvocation("Pool", []interface{}{arg1, arg2, arg3})
@@ -438,7 +452,15 @@ func (fake *FakeCluster) PoolArgsForCall(i int) (context.Context, string, string
 	fake.poolMutex.RLock()
 	defer fake.poolMutex.RUnlock()
 	argsForCall := fake.poolArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeCluster) PoolArgs() []FakeClusterPoolArgs {
+	fake.poolMutex.RLock()
+	defer fake.poolMutex.RUnlock()
+	args := make([]FakeClusterPoolArgs, len(fake.poolArgsForCall))
+	copy(args, fake.poolArgsForCall)
+	return args
 }
 
 func (fake *FakeCluster) PoolReturns(result1 radosclient.Pool, result2 error) {
@@ -470,9 +492,7 @@ func (fake *FakeCluster) PoolReturnsOnCall(i int, result1 radosclient.Pool, resu
 func (fake *FakeCluster) RequiredOSDRelease(arg1 context.Context) (string, error) {
 	fake.requiredOSDReleaseMutex.Lock()
 	ret, specificReturn := fake.requiredOSDReleaseReturnsOnCall[len(fake.requiredOSDReleaseArgsForCall)]
-	fake.requiredOSDReleaseArgsForCall = append(fake.requiredOSDReleaseArgsForCall, struct {
-		arg1 context.Context
-	}{arg1})
+	fake.requiredOSDReleaseArgsForCall = append(fake.requiredOSDReleaseArgsForCall, FakeClusterRequiredOSDReleaseArgs{arg1})
 	stub := fake.RequiredOSDReleaseStub
 	fakeReturns := fake.requiredOSDReleaseReturns
 	fake.recordInvocation("RequiredOSDRelease", []interface{}{arg1})
@@ -502,7 +522,15 @@ func (fake *FakeCluster) RequiredOSDReleaseArgsForCall(i int) context.Context {
 	fake.requiredOSDReleaseMutex.RLock()
 	defer fake.requiredOSDReleaseMutex.RUnlock()
 	argsForCall := fake.requiredOSDReleaseArgsForCall[i]
-	return argsForCall.arg1
+	return argsForCall.Arg1
+}
+
+func (fake *FakeCluster) RequiredOSDReleaseArgs() []FakeClusterRequiredOSDReleaseArgs {
+	fake.requiredOSDReleaseMutex.RLock()
+	defer fake.requiredOSDReleaseMutex.RUnlock()
+	args := make([]FakeClusterRequiredOSDReleaseArgs, len(fake.requiredOSDReleaseArgsForCall))
+	copy(args, fake.requiredOSDReleaseArgsForCall)
+	return args
 }
 
 func (fake *FakeCluster) RequiredOSDReleaseReturns(result1 string, result2 error) {
@@ -541,9 +569,18 @@ func (fake *FakeCluster) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeCluster) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeCluster) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}

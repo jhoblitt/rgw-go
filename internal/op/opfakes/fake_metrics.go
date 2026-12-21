@@ -11,32 +11,37 @@ import (
 type FakeMetrics struct {
 	InFlightStub        func(int)
 	inFlightMutex       sync.RWMutex
-	inFlightArgsForCall []struct {
-		arg1 int
-	}
-	ObserveStub        func(string, int, time.Duration, int64, int64)
-	observeMutex       sync.RWMutex
-	observeArgsForCall []struct {
-		arg1 string
-		arg2 int
-		arg3 time.Duration
-		arg4 int64
-		arg5 int64
-	}
-	invocations      map[string][][]interface{}
-	invocationsMutex sync.RWMutex
+	inFlightArgsForCall []FakeMetricsInFlightArgs
+	ObserveStub         func(string, int, time.Duration, int64, int64)
+	observeMutex        sync.RWMutex
+	observeArgsForCall  []FakeMetricsObserveArgs
+	invocations         map[string][][]interface{}
+	callOrder           []string
+	invocationsMutex    sync.RWMutex
+}
+
+// FakeMetricsInFlightArgs holds the arguments of one call to InFlight.
+type FakeMetricsInFlightArgs struct {
+	Arg1 int
+}
+
+// FakeMetricsObserveArgs holds the arguments of one call to Observe.
+type FakeMetricsObserveArgs struct {
+	Arg1 string
+	Arg2 int
+	Arg3 time.Duration
+	Arg4 int64
+	Arg5 int64
 }
 
 func (fake *FakeMetrics) InFlight(arg1 int) {
 	fake.inFlightMutex.Lock()
-	fake.inFlightArgsForCall = append(fake.inFlightArgsForCall, struct {
-		arg1 int
-	}{arg1})
+	fake.inFlightArgsForCall = append(fake.inFlightArgsForCall, FakeMetricsInFlightArgs{arg1})
 	stub := fake.InFlightStub
 	fake.recordInvocation("InFlight", []interface{}{arg1})
 	fake.inFlightMutex.Unlock()
 	if stub != nil {
-		fake.InFlightStub(arg1)
+		stub(arg1)
 	}
 }
 
@@ -56,23 +61,25 @@ func (fake *FakeMetrics) InFlightArgsForCall(i int) int {
 	fake.inFlightMutex.RLock()
 	defer fake.inFlightMutex.RUnlock()
 	argsForCall := fake.inFlightArgsForCall[i]
-	return argsForCall.arg1
+	return argsForCall.Arg1
+}
+
+func (fake *FakeMetrics) InFlightArgs() []FakeMetricsInFlightArgs {
+	fake.inFlightMutex.RLock()
+	defer fake.inFlightMutex.RUnlock()
+	args := make([]FakeMetricsInFlightArgs, len(fake.inFlightArgsForCall))
+	copy(args, fake.inFlightArgsForCall)
+	return args
 }
 
 func (fake *FakeMetrics) Observe(arg1 string, arg2 int, arg3 time.Duration, arg4 int64, arg5 int64) {
 	fake.observeMutex.Lock()
-	fake.observeArgsForCall = append(fake.observeArgsForCall, struct {
-		arg1 string
-		arg2 int
-		arg3 time.Duration
-		arg4 int64
-		arg5 int64
-	}{arg1, arg2, arg3, arg4, arg5})
+	fake.observeArgsForCall = append(fake.observeArgsForCall, FakeMetricsObserveArgs{arg1, arg2, arg3, arg4, arg5})
 	stub := fake.ObserveStub
 	fake.recordInvocation("Observe", []interface{}{arg1, arg2, arg3, arg4, arg5})
 	fake.observeMutex.Unlock()
 	if stub != nil {
-		fake.ObserveStub(arg1, arg2, arg3, arg4, arg5)
+		stub(arg1, arg2, arg3, arg4, arg5)
 	}
 }
 
@@ -92,7 +99,15 @@ func (fake *FakeMetrics) ObserveArgsForCall(i int) (string, int, time.Duration, 
 	fake.observeMutex.RLock()
 	defer fake.observeMutex.RUnlock()
 	argsForCall := fake.observeArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4, argsForCall.arg5
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4, argsForCall.Arg5
+}
+
+func (fake *FakeMetrics) ObserveArgs() []FakeMetricsObserveArgs {
+	fake.observeMutex.RLock()
+	defer fake.observeMutex.RUnlock()
+	args := make([]FakeMetricsObserveArgs, len(fake.observeArgsForCall))
+	copy(args, fake.observeArgsForCall)
+	return args
 }
 
 func (fake *FakeMetrics) Invocations() map[string][][]interface{} {
@@ -105,9 +120,18 @@ func (fake *FakeMetrics) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeMetrics) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeMetrics) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}
