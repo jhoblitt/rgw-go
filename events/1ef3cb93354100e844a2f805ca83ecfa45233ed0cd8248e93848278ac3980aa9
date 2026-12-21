@@ -1,0 +1,1 @@
+{"v":2,"task":"F45","kind":"added","actor":"backfill","reason":"Restated from the phase 2 plans at cdff46be24441150ce1f692a5c5a1704c125cddf, when this board was started.","title":"the COPY rule against radosgw's own fix","tags":[{"key":"unit","value":"F"}],"dependencies":["WP-31"],"parent":"ac9d893407f37aa93acb0d4a1f6d7769ee2dbd19"}
