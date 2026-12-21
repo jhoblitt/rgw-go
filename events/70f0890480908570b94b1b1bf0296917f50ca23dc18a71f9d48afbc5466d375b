@@ -1,0 +1,1 @@
+{"v":2,"task":"F47","kind":"added","actor":"backfill","reason":"Restated from the phase 2 plans at cdff46be24441150ce1f692a5c5a1704c125cddf, when this board was started.","title":"driver, bucket creation's shard count and upstream's draft clamp","tags":[{"key":"unit","value":"F"}],"dependencies":["F28"],"parent":"733d80478726c4b10060210c3e0ab3664a2fe819"}
