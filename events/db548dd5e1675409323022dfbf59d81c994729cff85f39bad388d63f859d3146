@@ -1,0 +1,1 @@
+{"v":2,"task":"F4","kind":"added","actor":"backfill","reason":"Restated from the phase 2 plans at cdff46be24441150ce1f692a5c5a1704c125cddf, when this board was started.","title":"auth, an unsigned Content-Type and x-amz-content-sha256, once shown safe","tags":[{"key":"unit","value":"F"}],"dependencies":["F2","F3"],"parent":"bef5607d7a6ef1f67175c154ef6974bdcaad77b2"}
