@@ -1,0 +1,1 @@
+{"v":2,"task":"SM6","kind":"added","actor":"backfill","reason":"Restated from the phase 2 plans at cdff46be24441150ce1f692a5c5a1704c125cddf, when this board was started.","title":"radosclient, goceph's service map spec survives librados's shutdown race","tags":[{"key":"unit","value":"SM"}],"dependencies":["SM5"],"parent":"c7b10444513b2f71a08a01f33bf3559d4c81a399"}
