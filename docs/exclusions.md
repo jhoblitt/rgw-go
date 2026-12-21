@@ -182,6 +182,19 @@ answers 501 NotImplemented on GET and HEAD rather than serve the manifest
 object itself as the data. Such objects exist only where a client wrote
 them through Swift.
 
+Swift also writes ACLs that the S3 path reads back. radosgw stores the ACL of
+a container POST carrying `X-Container-Read` or `X-Container-Write` with the
+requester as its owner, and a Swift FormPost upload owned by, and granted
+FULL_CONTROL to, the user `anonymous` (`docs/ceph-upstream-bugs.md`,
+"radosgw's Swift container POST stores the container's new ACL with the
+requester as its owner" and "radosgw's Swift FormPost stores its upload owned
+by, and granted to, the anonymous user"). So the owner a bucket's stored ACL
+names can differ from the bucket's recorded owner. rgw-go evaluates such an
+ACL as any other: its authorization takes the bucket's owner from the ACL, as
+radosgw's does, and grants to `anonymous` count except where
+`docs/differences.md` says otherwise ("IgnorePublicAcls sets aside grants to
+the user anonymous and its ownership").
+
 ### Lua scripting
 
 What: request and background Lua scripts.
