@@ -1,0 +1,1 @@
+{"v":2,"task":"S12","kind":"added","actor":"backfill","reason":"Restated from the phase 2 plans at cdff46be24441150ce1f692a5c5a1704c125cddf, when this board was started.","title":"the object writes authorize the ACL and tags they set as Amazon S3 does","tags":[{"key":"unit","value":"S"}],"dependencies":["S8"],"parent":"21ec9d0e0a49be76d034d7c965f8357fb3b2cc6b"}
