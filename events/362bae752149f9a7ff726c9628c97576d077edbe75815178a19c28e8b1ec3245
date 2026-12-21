@@ -1,0 +1,1 @@
+{"v":2,"task":"F34","kind":"added","actor":"backfill","reason":"Restated from the phase 2 plans at cdff46be24441150ce1f692a5c5a1704c125cddf, when this board was started.","title":"meta, a FIFO log layout written as its type alone decodes","tags":[{"key":"unit","value":"F"}],"parent":"8733b0376e70903874d49a154114480912d8496c"}
