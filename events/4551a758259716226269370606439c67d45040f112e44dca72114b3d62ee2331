@@ -1,0 +1,1 @@
+{"v":2,"task":"WP-25","kind":"added","actor":"backfill","reason":"Restated from the phase 2 plans at cdff46be24441150ce1f692a5c5a1704c125cddf, when this board was started.","title":"GetObjectAttributes requires both of its permissions","tags":[{"key":"unit","value":"WP"}],"dependencies":["WP-13"],"parent":"7875d1f8fe9864576b8e9ec7b1198ff35fefa23a"}
