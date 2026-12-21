@@ -1,0 +1,1 @@
+{"v":2,"task":"F33","kind":"added","actor":"backfill","reason":"Restated from the phase 2 plans at cdff46be24441150ce1f692a5c5a1704c125cddf, when this board was started.","title":"s3, op and authz, a value radosgw compares in ASCII folds ASCII letters alone","tags":[{"key":"unit","value":"F"}],"parent":"6109943b1e1a6680a5843aa43b37cf9c85470f87"}
