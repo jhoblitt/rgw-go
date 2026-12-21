@@ -593,6 +593,13 @@ its checks against the source at a named tag.
 | [radosgw's user id string form and its parse are not inverses when an id holds the tenant delimiter](#radosgws-user-id-string-form-and-its-parse-are-not-inverses-when-an-id-holds-the-tenant-delimiter) | pending | pending | ✓ |
 | [librados segfaults in the OSD op reply path under radosgw-admin bucket list](#librados-segfaults-in-the-osd-op-reply-path-under-radosgw-admin-bucket-list) | pending | pending | ✓ |
 | [radosgw applies a subuser's access level only where an ACL is evaluated](#radosgw-applies-a-subusers-access-level-only-where-an-acl-is-evaluated) | [#63791](https://tracker.ceph.com/issues/63791) | [ceph/ceph#75532](https://github.com/ceph/ceph/pull/75532) |  |
+| [radosgw's Swift FormPost stores its upload owned by, and granted to, the anonymous user](#radosgws-swift-formpost-stores-its-upload-owned-by-and-granted-to-the-anonymous-user) | [#84282](https://tracker.ceph.com/issues/84282) | [ceph/ceph#75048](https://github.com/ceph/ceph/pull/75048) | ✓ |
+| [radosgw aborts when rgw_keystone_admin_password_path names an empty file](#radosgw-aborts-when-rgw_keystone_admin_password_path-names-an-empty-file) | [#83948](https://tracker.ceph.com/issues/83948) | [ceph/ceph#74765](https://github.com/ceph/ceph/pull/74765) | ✓ |
+| [radosgw dereferences a null bucket comparing x-amz-expected-bucket-owner on a request that names no bucket](#radosgw-dereferences-a-null-bucket-comparing-x-amz-expected-bucket-owner-on-a-request-that-names-no-bucket) | [#84339](https://tracker.ceph.com/issues/84339) | [ceph/ceph#75143](https://github.com/ceph/ceph/pull/75143) | ✓ |
+| [radosgw's Swift container POST stores the container's new ACL with the requester as its owner](#radosgws-swift-container-post-stores-the-containers-new-acl-with-the-requester-as-its-owner) | [#84344](https://tracker.ceph.com/issues/84344) | [ceph/ceph#75149](https://github.com/ceph/ceph/pull/75149) | ✓ |
+| [The monitor takes an osd blacklist command's operation from an argument its capability check does not read](#the-monitor-takes-an-osd-blacklist-commands-operation-from-an-argument-its-capability-check-does-not-read) | [#84384](https://tracker.ceph.com/issues/84384) | [ceph/ceph#75222](https://github.com/ceph/ceph/pull/75222) | ✓ |
+| [radosgw delivers a notification's events to whatever topic holds its name](#radosgw-delivers-a-notifications-events-to-whatever-topic-holds-its-name) | [#84383](https://tracker.ceph.com/issues/84383) | [ceph/ceph#75221](https://github.com/ceph/ceph/pull/75221) | ✓ |
+| [ceph-bluestore-tool prime-osd-dir opens its files by name in a directory the ceph user owns](#ceph-bluestore-tool-prime-osd-dir-opens-its-files-by-name-in-a-directory-the-ceph-user-owns) | [#84385](https://tracker.ceph.com/issues/84385) | [ceph/ceph#75223](https://github.com/ceph/ceph/pull/75223) | ✓ |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -38505,3 +38512,260 @@ Every new entry adds its row to this table, in document order.
   `docs/differences.md` entry in the change that makes it; matching radosgw's
   current behaviour instead carries the same escalation. **Not yet decided**,
   and no rgw-go code implements either choice today.
+
+## radosgw's Swift FormPost stores its upload owned by, and granted to, the anonymous user
+
+- **Kind:** defect: an upload's stored owner and ACL name the anonymous user
+  rather than the container's owner, whose own reads of it answer 403.
+  Reproduced on v20.2.4 and on a build of ceph main at
+  203e7c52025dc251989dca4802965692eec0ce61
+  ([#84282](https://tracker.ceph.com/issues/84282)).
+- **Evidence:**
+  - A FormPost request carries no token, so the Swift auth strategy
+    authenticates it as the anonymous user and sets `s->owner` from that
+    identity
+    ([rgw_auth.cc:549](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth.cc#L549)).
+  - `RGWFormPost::get_params` builds the upload's default ACL from
+    `s->owner` before it parses the form
+    ([rgw_rest_swift.cc:2260](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_swift.cc#L2260)),
+    and calls `is_integral` only at its end
+    ([rgw_rest_swift.cc:2332-2335](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_swift.cc#L2332-L2335)).
+  - `is_integral` replaces `s->user` and `s->auth.identity` with the bucket
+    owner's and then checks the form's signature
+    ([rgw_rest_swift.cc:2139-2145](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_swift.cc#L2139-L2145)).
+    It updates neither `s->owner` nor the ACL already built.
+  - `RGWPostObj::execute` writes the object with that owner
+    ([rgw_op.cc:4957-4959](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4957-L4959))
+    and stores that ACL
+    ([rgw_op.cc:5071-5072](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L5071-L5072)),
+    whose single grant is FULL_CONTROL to the user `anonymous`.
+- **Releases:** v19.2.7, v20.2.4, v20.2.5 and v21.2.0 by source.
+- **rgw-go:** writes no such object, since it serves no Swift API
+  (`docs/exclusions.md`, "Swift API and Swift authentication"). It reads the
+  ones radosgw stored on a shared zone, and evaluates their ACL as it does
+  any stored ACL that names the user `anonymous` (`docs/differences.md`,
+  "IgnorePublicAcls sets aside grants to the user anonymous and its
+  ownership"). `radosgw-admin bucket chown` re-owns every object in the
+  bucket, these included.
+- **Upstream:** we filed [#84282](https://tracker.ceph.com/issues/84282), New,
+  whose fix, [ceph/ceph#75048](https://github.com/ceph/ceph/pull/75048), is
+  open ("rgw: set the owner of Swift FormPost uploads to the bucket owner"):
+  it sets `s->owner` with the identity, and builds the default ACL from it
+  once the signature has verified. Objects already stored keep their owner
+  and ACL.
+- **Found:** by this project's triage, filed 2026-12-10; the source read again
+  at v20.2.4 for this entry.
+
+## radosgw aborts when rgw_keystone_admin_password_path names an empty file
+
+- **Kind:** defect. Reproduced on v20.2.5
+  ([#83948](https://tracker.ceph.com/issues/83948)).
+- **Evidence:**
+  - `read_secret` reads the named file, trims the result, and calls
+    `back()` on it without checking that anything is left
+    ([rgw_keystone.cc:73](https://github.com/ceph/ceph/blob/v20.2.5/src/rgw/rgw_keystone.cc#L73),
+    [rgw_keystone.cc:91-93](https://github.com/ceph/ceph/blob/v20.2.5/src/rgw/rgw_keystone.cc#L91-L93)).
+  - `CephCtxConfig::get_admin_password` reads
+    `rgw_keystone_admin_password_path` through it
+    ([rgw_keystone.cc:112-115](https://github.com/ceph/ceph/blob/v20.2.5/src/rgw/rgw_keystone.cc#L112-L115)),
+    and `get_admin_token` reads `rgw_keystone_admin_token_path` through it
+    ([rgw_keystone.cc:98-102](https://github.com/ceph/ceph/blob/v20.2.5/src/rgw/rgw_keystone.cc#L98-L102)).
+  - The release build defines `_GLIBCXX_ASSERTIONS`, as the tracker issue
+    records from the abort's own message, so `back()` on an empty string
+    ends the process the first time radosgw needs a Keystone admin token.
+  - A file that is missing rather than empty does not abort: the admin-token
+    request is sent with an empty password, and nothing is logged.
+- **Releases:** v14.1.0 (commit e636a56c502) and every later release.
+- **rgw-go:** not reached. Keystone authentication is excluded
+  (`docs/exclusions.md`, "Keystone and LDAP authentication"), so rgw-go
+  reads no Keystone secret file and sends no admin-token request.
+- **Upstream:** we filed [#83948](https://tracker.ceph.com/issues/83948), New,
+  whose fix, [ceph/ceph#74765](https://github.com/ceph/ceph/pull/74765), is
+  open ("rgw/keystone: don't abort on an empty admin password file"): it
+  drops the `back()` test, logs the option and the path when the file yields
+  no password, and fails the admin-token request before sending it, so S3
+  clients still get 403.
+- **Found:** by this project's triage, filed 2026-12-02; the source read again
+  at v20.2.5 for this entry.
+
+## radosgw dereferences a null bucket comparing x-amz-expected-bucket-owner on a request that names no bucket
+
+- **Kind:** defect: a request header is compared with the owner of a bucket
+  that was never loaded, which ends the process. Reproduced on v20.2.4 and on
+  a build of ceph main at 203e7c52025dc251989dca4802965692eec0ce61
+  ([#84339](https://tracker.ceph.com/issues/84339)).
+- **Evidence:**
+  - The `req_state` overloads of `verify_bucket_permission` and
+    `verify_object_permission` compare `HTTP_X_AMZ_EXPECTED_BUCKET_OWNER`
+    with `s->bucket->get_owner()` without checking that `s->bucket` is set
+    ([rgw_common.cc:1407-1412](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L1407-L1412),
+    [rgw_common.cc:1575-1580](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L1575-L1580)).
+  - `s->bucket` is loaded only when the request's URL names a bucket
+    ([rgw_op.cc:553-560](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L553-L560)).
+  - A Swift bulk delete or bulk upload at the account level names its
+    containers in the request body and checks each one with
+    `verify_bucket_permission`
+    ([rgw_op.cc:8039-8040](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L8039-L8040),
+    [rgw_op.cc:8376-8378](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L8376-L8378)),
+    where `s->bucket` is null.
+- **Releases:** v20.0.0 and later, since commit 5d590f5b203
+  ([ceph/ceph#61215](https://github.com/ceph/ceph/pull/61215)) added the
+  comparison; v18.2.8 and v19.2.7 have none.
+- **rgw-go:** not reached. It serves no Swift bulk operation
+  (`docs/exclusions.md`, "Swift API and Swift authentication"), and its own
+  comparison refuses the request where no bucket record is loaded rather than
+  reading one (`authz.Evaluator.permit`, `internal/authz/evaluator.go`).
+- **Upstream:** we filed [#84339](https://tracker.ceph.com/issues/84339), New,
+  whose fix, [ceph/ceph#75143](https://github.com/ceph/ceph/pull/75143), is
+  open ("rgw: ignore x-amz-expected-bucket-owner without a bucket"): both
+  overloads compare the header only when `s->bucket` is set, and ignore it
+  otherwise, as Amazon S3 does for a request that names no bucket.
+- **Found:** by this project's triage, filed 2026-12-11; the source read again
+  at v20.2.4 for this entry.
+
+## radosgw's Swift container POST stores the container's new ACL with the requester as its owner
+
+- **Kind:** defect, security-relevant: the check a container's ACL change
+  passes is the one for its metadata, and the stored ACL's owner stops
+  matching the bucket's recorded owner. Reproduced on v20.2.4 and on a build
+  of ceph main at 203e7c52025dc251989dca4802965692eec0ce61
+  ([#84344](https://tracker.ceph.com/issues/84344)).
+- **Evidence:**
+  - `RGWPutMetadataBucket::verify_permission` asks for bucket WRITE through
+    the ACL-only check, which evaluates no bucket or identity policy
+    ([rgw_op.cc:5269-5276](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L5269-L5276)),
+    whether the POST sets metadata or an ACL.
+  - For `X-Container-Read` or `X-Container-Write`,
+    `get_swift_container_settings` passes `s->owner`, the requester, to
+    `create_container_policy`
+    ([rgw_rest_swift.cc:704-721](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_swift.cc#L704-L721)),
+    whose first act is `create_default` for that owner
+    ([rgw_acl_swift.cc:180](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_acl_swift.cc#L180)).
+  - `execute` merges the result with the stored ACL
+    ([rgw_op.cc:5305-5312](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L5305-L5312)),
+    and `merge_policy` keeps only the stored grants of the list the request
+    did not set
+    ([rgw_acl_swift.cc:210-235](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_acl_swift.cc#L210-L235)),
+    so the recorded owner's own full-control grant is not carried over.
+- **Releases:** v19.2.7, v20.2.4, v20.2.5 and v21.2.0 by source.
+- **rgw-go:** writes no such ACL, since it serves no Swift API
+  (`docs/exclusions.md`, "Swift API and Swift authentication"). It reads the
+  ones radosgw stored on a shared zone, whose owner can differ from the
+  bucket's recorded owner. rgw-go's authorization takes the bucket's owner
+  from that ACL, as radosgw's does; only RestrictPublicBuckets, requester pays
+  and the `x-amz-expected-bucket-owner` comparison take it from the bucket's
+  record (`internal/authz/evaluator.go`).
+- **Upstream:** we filed [#84344](https://tracker.ceph.com/issues/84344), New,
+  whose fix, [ceph/ceph#75149](https://github.com/ceph/ceph/pull/75149), is
+  open ("rgw: allow only the owner to set Swift container ACLs on POST"): it
+  builds the ACL for the owner the bucket's info records, accepts either
+  header only from that owner or an `admin` grantee of its Swift account ACL,
+  and also makes the s3:PutBucketAcl check. Metadata still needs WRITE alone.
+- **Found:** by this project's triage, filed 2026-12-11; the source read again
+  at v20.2.4 for this entry.
+
+## The monitor takes an osd blacklist command's operation from an argument its capability check does not read
+
+- **Kind:** defect, security-relevant: a capability grant and the handler
+  read different arguments of the same command. Reproduced on v20.2.4 and on
+  a build of ceph main at 203e7c52025dc251989dca4802965692eec0ce61
+  ([#84384](https://tracker.ceph.com/issues/84384)).
+- **Evidence:**
+  - One handler serves `osd blocklist` and its older spelling
+    `osd blacklist`
+    ([OSDMonitor.cc:13316-13317](https://github.com/ceph/ceph/blob/v20.2.4/src/mon/OSDMonitor.cc#L13316-L13317)).
+    It takes the operation from `blocklistop` when that argument is present
+    and from `blacklistop` otherwise, whatever the command's prefix
+    ([OSDMonitor.cc:13364-13368](https://github.com/ceph/ceph/blob/v20.2.4/src/mon/OSDMonitor.cc#L13364-L13368)),
+    although `osd blacklist` declares only `blacklistop`
+    ([MonCommands.h:1126-1131](https://github.com/ceph/ceph/blob/v20.2.4/src/mon/MonCommands.h#L1126-L1131)).
+  - The mon capability profiles whose names start with `rbd` grant each
+    spelling with its own argument held to `add`
+    ([MonCap.cc:320-337](https://github.com/ceph/ceph/blob/v20.2.4/src/mon/MonCap.cc#L320-L337)).
+  - So where an `osd blacklist` request carries both arguments, the grant is
+    checked against `blacklistop` and the handler runs `blocklistop`.
+- **Releases:** v16.1.0 and later by source.
+- **rgw-go:** not involved: it sends neither command.
+- **Upstream:** we filed [#84384](https://tracker.ceph.com/issues/84384), Fix
+  Under Review, whose fix,
+  [ceph/ceph#75222](https://github.com/ceph/ceph/pull/75222), is open
+  ("mon/OSDMonitor: read each blocklist spelling's own op argument"): each
+  prefix reads only the argument it declares, and a missing or unknown
+  operation answers EINVAL.
+- **Found:** by this project's triage, filed 2026-12-12; the source read again
+  at v20.2.4 for this entry.
+
+## radosgw delivers a notification's events to whatever topic holds its name
+
+- **Kind:** defect, security-relevant: a stored reference to a topic is
+  resolved by name for each event with no owner check. Reproduced on v20.2.4
+  and on a build of ceph main at 203e7c52025dc251989dca4802965692eec0ce61
+  ([#84383](https://tracker.ceph.com/issues/84383)).
+- **Evidence:**
+  - A bucket notification stores a copy of the topic it was configured with.
+    For each event `publish_reserve` loads the topic again by name, in the
+    tenant or account of the stored copy's owner, and uses what it loaded
+    without comparing the two owners
+    ([rgw_notify.cc:1104-1126](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_notify.cc#L1104-L1126)).
+  - It skips the notification only when no topic of that name exists
+    ([rgw_notify.cc:1132-1136](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_notify.cc#L1132-L1136)).
+  - Deleting a topic leaves the notifications that name it in place, as
+    documented
+    ([notifications.rst:496-497](https://github.com/ceph/ceph/blob/v20.2.4/doc/radosgw/notifications.rst#L496-L497)),
+    and the users of a tenant share one topic namespace, so the name can
+    later belong to another user's topic.
+  - CreateTopic over an existing topic records the requester as its owner
+    ([rgw_rest_pubsub.cc:446-448](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_pubsub.cc#L446-L448)),
+    where SetTopicAttributes keeps the owner
+    ([rgw_rest_pubsub.cc:924-926](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_pubsub.cc#L924-L926)).
+- **Releases:** v19.1.0, v19.2.7, v20.2.4, v20.2.5, v21.3.0 and v22.0.0 by
+  source; v18.2.8 uses the stored copy without loading the topic again.
+- **rgw-go:** has no notification publisher yet. A stored topic's
+  name alone does not identify it, so one that loads the topic again has to
+  compare its owner with the stored copy's, a difference from both floors to
+  record in `docs/differences.md`.
+- **Upstream:** we filed [#84383](https://tracker.ceph.com/issues/84383), New,
+  whose fix, [ceph/ceph#75221](https://github.com/ceph/ceph/pull/75221), is
+  open ("rgw/notify: deliver only to a topic of the configured topic's
+  owner"): it skips the notification, as for a missing topic, when the owners
+  differ, and CreateTopic over an existing topic keeps its owner.
+  Notifications created without the `notification_v2` zone feature are not
+  checked.
+- **Found:** by this project's triage, filed 2026-12-12; the source read again
+  at v20.2.4 for this entry.
+
+## ceph-bluestore-tool prime-osd-dir opens its files by name in a directory the ceph user owns
+
+- **Kind:** defect, security-relevant: a root process opens paths by name,
+  following links, in a directory a less privileged user owns. Reproduced
+  with the v20.2.4 tool and a build of ceph main at
+  203e7c52025dc251989dca4802965692eec0ce61, in an unprivileged container; a
+  full ceph-volume activation was not run
+  ([#84385](https://tracker.ceph.com/issues/84385)).
+- **Evidence:**
+  - `prime-osd-dir` writes `whoami`, `keyring`, `ceph_fsid`, `fsid`, `type`
+    and `ready` under the directory it is given, opening each with
+    `O_CREAT|O_TRUNC|O_WRONLY` and no `O_NOFOLLOW`
+    ([bluestore_tool.cc:746-779](https://github.com/ceph/ceph/blob/v20.2.4/src/os/bluestore/bluestore_tool.cc#L746-L779)),
+    so the open follows a symbolic link at any of those names.
+  - ceph-volume chowns that directory to the ceph user and then runs the
+    tool over it as root
+    ([lvm.py:413-425](https://github.com/ceph/ceph/blob/v20.2.4/src/ceph-volume/ceph_volume/objectstore/lvm.py#L413-L425)).
+    The directory keeps the entries it already holds when the path is
+    already mounted or `--no-tmpfs` is given
+    ([lvm.py:370-374](https://github.com/ceph/ceph/blob/v20.2.4/src/ceph-volume/ceph_volume/objectstore/lvm.py#L370-L374)).
+  - ceph-volume's `system.chown` resolves a link and runs `chown -R` on what
+    it names
+    ([system.py:148-157](https://github.com/ceph/ceph/blob/v20.2.4/src/ceph-volume/ceph_volume/util/system.py#L148-L157)).
+- **Releases:** the tool's open, v12.2.2 and later; with ceph-volume,
+  v16.2.15, v17.2.9, v18.2.8, v19.2.7, v20.2.4, v20.2.5 and v21.3.0, as the
+  tracker issue lists them.
+- **rgw-go:** not involved: it runs neither tool.
+- **Upstream:** we filed [#84385](https://tracker.ceph.com/issues/84385), New,
+  whose fix, [ceph/ceph#75223](https://github.com/ceph/ceph/pull/75223), is
+  open ("os/bluestore,ceph-volume: do not follow links in the OSD
+  directory"): the tool writes each file to a temporary file and renames it
+  into place under an `O_NOFOLLOW` directory descriptor, and ceph-volume
+  writes its keyrings the same way and chowns without resolving links.
+- **Found:** by this project's triage, filed 2026-12-12; the tool and
+  ceph-volume's activation read again at v20.2.4 for this entry.
