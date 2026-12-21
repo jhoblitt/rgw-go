@@ -1,0 +1,1 @@
+{"v":2,"task":"T-7","kind":"added","actor":"backfill","reason":"Restated from the phase 2 plans at cdff46be24441150ce1f692a5c5a1704c125cddf, when this board was started.","title":"the s3-tests venv pinned and its freeze compared","tags":[{"key":"unit","value":"T"}],"dependencies":["T-6"],"parent":"851e60eea2cedc0c7a66ccbc8e3dce08ff42e0d1"}
