@@ -1,0 +1,1 @@
+{"v":2,"task":"SM1","kind":"added","actor":"backfill","reason":"Restated from the phase 2 plans at cdff46be24441150ce1f692a5c5a1704c125cddf, when this board was started.","title":"go-ceph fork, ServiceRegister and ServiceUpdateStatus","tags":[{"key":"unit","value":"SM"}],"parent":"7bf2780bd61e5887b7af1796ee51f1f9a1bea1f7"}
