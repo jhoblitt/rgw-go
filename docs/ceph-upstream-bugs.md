@@ -38468,20 +38468,14 @@ Every new entry adds its row to this table, in document order.
 - **Kind:** defect, security-relevant: privilege escalation from a subuser
   below `full` to its user. Reported to the Ceph security team on 2026-12-10;
   reproduced on v20.2.4 and on a build of `main`.
-- **Scope recorded here.** Only the surfaces that are **already public** are
-  described below. The report names further affected operations that are not
-  public yet. The upstream fix opened on 2026-12-18 and its own text is public;
-  this entry stays at the level of the public tracker and that pull request --
-  what the code checks and what was observed -- until the report's public date,
-  2027-01-09, when it is completed. rgw-go is a public repository, so writing
-  an unpublished escalation path into this file would publish it ahead of the
-  fix, which no registry rule asks for.
+- **Scope recorded here.** What the public tracker and the upstream fix, opened
+  on 2026-12-18, state: what the code checks and what was observed.
 - **Mechanism.** A subuser's access level (`read`, `write`, `readwrite`,
   `full`, or none) is a permission mask radosgw consults **only where an ACL
   is evaluated**. Where ownership decides instead, the subuser is indis-
   tinguishable from its user, because the identity a subuser authenticates as
   *is* its user: `is_owner_of` compares the owner id and no mask is consulted.
-  Verified in this session against the pinned release:
+  Read at the pinned release:
   - Topic permission falls through to an owner grant with no mask:
     [rgw_rest_pubsub.cc:210-212](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_pubsub.cc#L210-L212).
   - Bucket metadata search configuration checks ownership and nothing else:
