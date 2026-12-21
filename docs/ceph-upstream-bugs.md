@@ -36644,13 +36644,21 @@ Every new entry adds its row to this table, in document order.
   link has listed, they park a DEL alone, as only radosgw's removal, which
   compares nothing at its prepare, leaves one on a listed version: the
   version stays listed and not current until the reader cancels the DEL
-  and links it current while the OLH names it. radosgw's links and replay
-  still reach the state, and so does rgw-go's null write's own first link,
-  which compares no entry: a delete naming `versionId=null` whose removal
-  prepares between the write's index completion and its link leaves the
-  null version listed current over no data and the OLH naming it, which
-  task V33 changes (`docs/differences.md`, "A versioned write whose version
-  a delete removes before its link succeeds").
+  and links it current while the OLH names it. The first link of a write of
+  the null version reads and compares the null data's entry the same way,
+  and waits the same bound: it links where the removal was canceled,
+  answers success with nothing linked once the version is gone, and answers
+  SlowDown, 503, with the version recorded, where a DEL is still pending. It
+  cancels no DEL of its own, whatever its age, since a write cannot tell a
+  removal its own head write has refused from one that read the head that
+  write left, and cannot fence a remover without leaving a recorded
+  completion of the key unretryable, which the reader of its record tests by
+  listing the key's uploads rather than by reading the head's manifest, a
+  part sent again having replaced the prefix that named the upload; the
+  reader does both
+  (`linkNull`, `internal/driver/put_versioned.go`; `docs/differences.md`,
+  "A versioned write whose version a delete removes before its link
+  succeeds"). radosgw's links and replay still reach the state.
   radosgw's PutObject naming a version's id leaves the version listed
   current with no head and the OLH naming it, and its transition leaves
   the version listed with no head and notified.
