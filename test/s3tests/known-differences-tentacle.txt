@@ -243,3 +243,37 @@
 ^s3tests\.functional\.test_s3::test_put_obj_tagging_repeated_key$
 ^s3tests\.functional\.test_s3::test_put_obj_tagging_body_repeated_key$
 ^s3tests\.functional\.test_s3::test_put_bucket_tagging_repeated_key$
+
+# A negative ObjectSizeGreaterThan or ObjectSizeLessThan, or a NewerNoncurrentVersions outside 1 to 100, is refused 400 InvalidArgument with nothing stored; radosgw stores the rule and answers 200 (differences: "PutBucketLifecycleConfiguration holds a rule's numbers to S3's types")
+^s3tests\.functional\.test_s3::test_lifecycle_negative_object_size\[ObjectSizeGreaterThan\]$
+^s3tests\.functional\.test_s3::test_lifecycle_negative_object_size\[ObjectSizeLessThan\]$
+^s3tests\.functional\.test_s3::test_lifecycle_newer_noncurrent_versions_out_of_range\[0\]$
+^s3tests\.functional\.test_s3::test_lifecycle_newer_noncurrent_versions_out_of_range\[101\]$
+
+# An ExpiredObjectDeleteMarker of 1 is stored and read back as true, one of yes is refused MalformedXML, and so is an Expiration Date on no calendar date or without a time, with nothing stored; radosgw answers InvalidArgument to 1 and to yes, and stores both Dates (differences: "PutBucketLifecycleConfiguration holds a Date and ExpiredObjectDeleteMarker to S3's types")
+^s3tests\.functional\.test_s3::test_lifecycle_expired_object_delete_marker_one$
+^s3tests\.functional\.test_s3::test_lifecycle_expired_object_delete_marker_not_boolean$
+^s3tests\.functional\.test_s3::test_lifecycle_expiration_date_refused\[2026-04-31T00:00:00Z\]$
+^s3tests\.functional\.test_s3::test_lifecycle_expiration_date_refused\[2026-01-01\]$
+
+# A Content-MD5 that is not a 16-byte digest is refused 400 InvalidDigest with nothing stored; radosgw takes a longer value whose first 16 bytes are the body's MD5 (differences: "PutBucketLifecycleConfiguration answers a Content-MD5 that is not a 16-byte digest with InvalidDigest, before reading the body")
+^s3tests\.functional\.test_s3::test_lifecycle_content_md5_not_a_digest$
+
+# A part's response carries no x-amz-expiration; radosgw sends one computed from the part's mtime (differences: "UploadPart and UploadPartCopy send no x-amz-expiration")
+^s3tests\.functional\.test_s3::test_lifecycle_expiration_header_upload_part$
+
+# x-amz-expiration leaves out a rule whose size filter excludes the object; radosgw reads no size filter and names the rule's date (differences: "x-amz-expiration leaves out a rule whose size filter excludes the object")
+^s3tests\.functional\.test_s3::test_lifecycle_expiration_header_size_excluded$
+
+# The rule-id of x-amz-expiration is URL-encoded, so no byte of the ID ends its quoted value; radosgw sends the ID as it is stored (differences: "The rule-id of x-amz-expiration and x-amz-abort-rule-id is URL-encoded")
+^s3tests\.functional\.test_s3::test_lifecycle_expiration_header_rule_id_url_encoded$
+
+# CopyObject and CompleteMultipartUpload send x-amz-expiration when a rule covers the object they write; radosgw sends it on a GET, a HEAD and a PutObject alone (differences: "CopyObject and CompleteMultipartUpload send x-amz-expiration")
+^s3tests\.functional\.test_s3::test_lifecycle_expiration_header_copy_object$
+^s3tests\.functional\.test_s3::test_lifecycle_expiration_header_complete_multipart_upload$
+
+# x-amz-abort-date counts from the upload's initiation; radosgw counts it from 1970 (differences: "x-amz-abort-date counts from the upload's initiation")
+^s3tests\.functional\.test_s3::test_lifecycle_multipart_abort_date_header$
+
+# ListParts sends x-amz-abort-date and x-amz-abort-rule-id; radosgw sends them on CreateMultipartUpload alone (differences: "ListParts sends x-amz-abort-date and x-amz-abort-rule-id")
+^s3tests\.functional\.test_s3::test_lifecycle_multipart_abort_date_header_list_parts$
