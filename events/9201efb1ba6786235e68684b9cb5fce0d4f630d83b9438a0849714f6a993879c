@@ -1,0 +1,1 @@
+{"v":2,"task":"BC-22","kind":"added","actor":"backfill","reason":"Restated from the phase 2 plans at cdff46be24441150ce1f692a5c5a1704c125cddf, when this board was started.","title":"Block and policy-status recording and gate","tags":[{"key":"unit","value":"B"}],"dependencies":["BC-17","BC-18","BC-19","BC-20","BC-21"],"parent":"a7905453dcbd7a55e91b6897b7484e97fc02288d"}
