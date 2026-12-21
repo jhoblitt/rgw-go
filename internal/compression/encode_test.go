@@ -302,8 +302,20 @@ var _ = Describe("Encoder", func() {
 		Entry("a negative level: fastest", -5, zstd.SpeedFastest),
 		Entry("0, libzstd's default 3: default", 0, zstd.SpeedDefault),
 		Entry("6: better", 6, zstd.SpeedBetterCompression),
-		Entry("19: best", 19, zstd.SpeedBestCompression),
+		Entry("10: best", 10, zstd.SpeedBestCompression),
+		Entry("17: best", 17, zstd.SpeedBestCompression),
+		Entry("19: ultra", 19, zstd.SpeedUltraCompression),
 	)
+
+	It("compresses at every compressor_zstd_level, those past libzstd's range included", func() {
+		dec, err := zstd.NewReader(nil)
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(dec.Close)
+		for level := -7; level <= 30; level++ {
+			block, _ := mustEncode(compression.Zstd, zstdOptions(level), []byte("a short block"))
+			Expect(dec.DecodeAll(block[4:], nil)).To(Equal([]byte("a short block")), "level %d", level)
+		}
+	})
 
 	// LZ4Compressor::compress makes its input contiguous, so it writes one
 	// pair (https://github.com/ceph/ceph/blob/v19.2.7/src/compressor/lz4/LZ4Compressor.cc#L36-L85 at v19.2.7,
