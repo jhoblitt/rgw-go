@@ -1,0 +1,1 @@
+{"v":2,"task":"F18","kind":"added","actor":"backfill","reason":"Restated from the phase 2 plans at cdff46be24441150ce1f692a5c5a1704c125cddf, when this board was started.","title":"auth, authz and s3, the S3 API reads X-Amz- headers only","tags":[{"key":"unit","value":"F"}],"dependencies":["F17"],"parent":"aeb99828406cc1a7be4f01482f9ecdc6ccb80138"}
