@@ -7818,7 +7818,7 @@ rgw-go does the following.
   case-sensitively](ceph-upstream-bugs.md#radosgw-matches-condition-key-names-case-sensitively)");
   a Deny statement's finds it in any case ("A Deny's condition key names
   match whatever their case", below).
-  On Squid, `Null` ignores its value, as Squid's radosgw does: it is true
+  On Squid, radosgw's `Null` ignores its value: it is true
   when the key is absent and false when it is present, whether the
   condition gives `true` or `false` (docs/ceph-upstream-bugs.md, "[Squid's
   negated condition operators hold when any pair differs, and its Null
@@ -7826,9 +7826,11 @@ rgw-go does the following.
   values](ceph-upstream-bugs.md#squids-negated-condition-operators-hold-when-any-pair-differs-and-its-null-ignores-its-values)");
   on Tentacle it compares the condition's value with whether the key is
   absent, as Amazon S3 does.
-  A Deny statement's `Null` on Squid also holds as Amazon S3's does ("A
+  A Deny statement's `Null` on Squid holds as Squid's radosgw's does and
+  also as Amazon S3's does ("A
   Deny's condition holds where Amazon S3's evaluation or radosgw's holds",
-  below).
+  below), and an Allow statement's only for `true` ("On Squid an Allow's
+  Null holds only when its values ask for the key's absence", below).
 
   To evaluate a document's keys, PutObjectRetention and PutObjectLegalHold
   read and parse it before their permission check: in Init, once the bucket
@@ -7979,7 +7981,9 @@ rgw-go does the following.
   evaluations. A statement that names no Effect counts as a Deny, as
   radosgw's does, so it takes this rule.
 
-  A statement that allows keeps radosgw's evaluation of every condition:
+  A statement that allows keeps radosgw's evaluation of every condition, but
+  for `Null` on Squid ("On Squid an Allow's Null holds only when its values
+  ask for the key's absence", below):
   Amazon S3's answer would grant a request that a radosgw serving the same
   zone refuses, so an Allow guarded by a negated operator on an absent key
   grants nothing, as on radosgw. Where radosgw adds `s3:x-amz-acl` empty for
@@ -8011,6 +8015,56 @@ rgw-go does the following.
   found, and the Deny then holds where Amazon S3's answer over the key's
   values holds, and where the IAM User Guide gives Amazon S3 no answer ("A
   Deny's condition key names match whatever their case", below).
+- **On Squid an Allow's Null holds only when its values ask for the key's
+  absence.** Squid's `Null` holds exactly when the key is absent and ignores
+  its value
+  ([rgw_iam_policy.cc:857-859](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L857-L859);
+  docs/ceph-upstream-bugs.md, "[Squid's negated condition operators hold
+  when any pair differs, and its Null ignores its
+  values](ceph-upstream-bugs.md#squids-negated-condition-operators-hold-when-any-pair-differs-and-its-null-ignores-its-values)"),
+  where Amazon S3's takes "either `true` (the key doesn't exist — it is null)
+  or `false` (the key exists and its value is not null)"
+  ([reference_policies_elements_condition_operators.md:394](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_elements_condition_operators.md?plain=1#L394)),
+  as Tentacle's does. So Squid's radosgw grants under an Allow of
+  `"Null": {"s3:x-amz-acl": "false"}`, written to grant only a write that
+  names an ACL, exactly the writes whose check lacks the key: a
+  CreateMultipartUpload or a CopyObject that names none, and every
+  CompleteMultipartUpload. rgw-go refuses them, 403 AccessDenied, on both
+  releases: on Squid a `Null` of a statement that allows, whatever key it
+  names and in bucket and identity policies alike, holds only when the key is
+  absent and every value of the condition is `true`
+  (`policy.Condition.EvalFor`). The key keeps the spelling the policy gives it,
+  as in every condition of an Allow ("A Deny's condition key names match
+  whatever their case", below). On Squid such an Allow under `false` therefore
+  grants nothing, neither the requests that lack the key, which Amazon S3 and
+  Tentacle refuse, nor those that hold it, which Squid's radosgw refuses.
+
+  Where the readings of the values differ, the Allow does not hold:
+  - A value that is neither `true` nor `false`. Tentacle's `as_bool` takes any
+    for true but the empty string, `false` in any case and a number that is
+    zero or not a number
+    ([rgw_iam_policy.h:422-439](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.h#L422-L439)),
+    so `no` asks for the key's absence there, and the IAM User Guide takes
+    `true` and `false` alone
+    ([access-analyzer-reference-policy-checks.md:2174](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/access-analyzer-reference-policy-checks.md?plain=1#L2174)).
+    `True` and `1` are such values.
+  - Several values not all `true`. Tentacle's holds where any one does, as the
+    guide's logical `OR` does
+    ([reference_policies_multi-value-conditions.md:17](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_multi-value-conditions.md?plain=1#L17)),
+    while its policy checks call several Booleans an error whose match "might
+    not return the results that you expect"
+    ([access-analyzer-reference-policy-checks.md:316](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/access-analyzer-reference-policy-checks.md?plain=1#L316)).
+  - No value, which matches nothing on Tentacle.
+  - `NullIfExists`, whose suffix both radosgw's ignore and which Amazon S3 has
+    no form of: "The Null condition operator cannot be used with the IfExists
+    suffix"
+    ([access-analyzer-reference-policy-checks.md:869](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/access-analyzer-reference-policy-checks.md?plain=1#L869)).
+
+  Squid's radosgw grants under each of the four on an absent key. A Deny's
+  `Null` keeps the rule of the entry above, and on Tentacle an Allow's keeps
+  Tentacle's. Whether a policy is public does not change: a `Null` never
+  limits a grant (`policy.Policy.IsPublic`), so an Allow to everyone under one
+  is still public, also where it grants nothing.
 - **A Deny's condition key names match whatever their case.** radosgw keeps
   a condition's key as the policy writes it
   ([rgw_iam_policy.cc:477-483](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L477-L483),
@@ -8246,8 +8300,10 @@ rgw-go does the following.
   A statement that allows keeps radosgw's evaluation of the key as written,
   which the request lacks when it holds the key only in another case: an
   Allow's condition then holds as radosgw's does on an absent key: true for
-  an `IfExists` form, a `ForAllValues` operator, `Null` with `true`, and
-  on Squid `Null` with `false`, and false for every other condition. So
+  an `IfExists` form, a `ForAllValues` operator and `Null` with `true`, and
+  false for every other condition, `Null` with `false` on Squid included ("On
+  Squid an Allow's Null holds only when its values ask for the key's absence",
+  above). So
   such an Allow grants nothing where its condition needs the key, and grants
   where radosgw's does.
 

@@ -125,6 +125,8 @@ var _ = Describe("Policy.IsPublic", func() {
 		Entry("an empty Condition", `{}`, true),
 		Entry("an operator naming no key", `{"StringEquals": {}}`, true),
 		Entry("aws:SourceVpc tested by Null", `{"Null": {"aws:SourceVpc": "false"}}`, true),
+		Entry("aws:SourceVpc's absence tested by Null", `{"Null": {"aws:SourceVpc": "true"}}`, true),
+		Entry("a key Amazon S3 does not list tested by Null", `{"Null": {"s3:x-amz-acl": "false"}}`, true),
 		Entry("aws:SourceVpc spelled in another case", `{"StringEquals": {"AWS:SOURCEVPC": "vpc-91237329"}}`, false),
 		Entry("aws:SourceVpce", `{"StringEquals": {"aws:SourceVpce": "vpce-1a2b3c4d"}}`, false),
 		Entry("aws:SourceArn", `{"ArnEquals": {"aws:SourceArn": "arn:aws:s3:::source-bucket"}}`, false),

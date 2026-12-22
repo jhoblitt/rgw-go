@@ -64,8 +64,9 @@ func quoted(t *testing.T, s string) string {
 // the same every time, a Deny's only Deny or Pass and an Allow's only Allow
 // or Pass, and must leave the environment as it found it. Whatever the Allow
 // allows, the Deny must deny: a condition holds for a Deny wherever it holds
-// for an Allow, which gets radosgw's evaluation, as does Pass. A Deny never
-// makes a policy public.
+// for an Allow, which gets radosgw's evaluation, as does Pass, but for Null on
+// Squid, where it holds only for an absent key and values that are all "true".
+// A Deny never makes a policy public.
 func FuzzEval(f *testing.F) {
 	for _, s := range []struct {
 		op          policy.Operator
@@ -199,8 +200,17 @@ func FuzzEval(f *testing.F) {
 				if asAllow && !asDeny {
 					t.Fatalf("on %s: the condition %+v holds for an Allow and not for a Deny, for the request %v", rel, c, held)
 				}
-				if c.Eval(env, sem) != asAllow || c.EvalFor(env, sem, policy.Pass) != asAllow {
-					t.Fatalf("on %s: the condition %+v holds for an Allow as %t, and otherwise for Eval or Pass", rel, c, asAllow)
+				radosgw := c.Eval(env, sem)
+				if c.EvalFor(env, sem, policy.Pass) != radosgw {
+					t.Fatalf("on %s: the condition %+v holds for Eval as %t, and otherwise for Pass", rel, c, radosgw)
+				}
+				want := radosgw
+				if c.Op == policy.OpNull && rel == denc.Squid {
+					allTrue := len(c.Values) > 0 && len(slices.DeleteFunc(slices.Clone(c.Values), func(v string) bool { return v == "true" })) == 0
+					want = radosgw && allTrue && !c.IfExists
+				}
+				if asAllow != want {
+					t.Fatalf("on %s: the condition %+v holds for an Allow as %t, not %t", rel, c, asAllow, want)
 				}
 			}
 			deny.HasConditionKeyPrefix(strings.ToUpper(other))

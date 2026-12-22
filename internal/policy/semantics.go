@@ -12,6 +12,7 @@ type Semantics struct {
 	// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L876-L879 at v20.2.4),
 	// where v19.2.6 answers whether the key is absent and ignores them
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_iam_policy.cc#L857-L859).
+	// Without it an Allow's Null reads them too (Condition.EvalFor).
 	NullTestsValues bool
 	// NotMeansNone: the Not operators hold when no pair of an environment
 	// value and a condition value matches (multimap_none and typed_none, e.g.

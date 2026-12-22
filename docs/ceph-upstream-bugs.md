@@ -6284,6 +6284,10 @@ Every new entry adds its row to this table, in document order.
   Amazon S3's and Tentacle's do, and a string or ARN operator whose values
   name policy variables also holds where Amazon S3's answer over the values
   with their variables replaced does.
+  An Allow statement's `Null` holds on Squid only when the key is absent and
+  every value is `true`, so it does not grant the requests that lack the key
+  its `false` asks for, as Squid's radosgw does (`docs/differences.md`, "On
+  Squid an Allow's Null holds only when its values ask for the key's absence").
 - **Upstream:** fixed upstream and tracked; both first shipped in a stable
   release in v20.2.3, and main carries them, still at 8aa24c51928
   (2026-10-30), from the development tags v21.0.0 (NotEquals) and v21.0.1

@@ -1468,8 +1468,13 @@ Found by S15's work (its report's concern 2), and numbered here before S15 merge
   `fails_on_aws`. The task moves the pin with the known-differences lines.
 - **Exclusions and registry:** a `docs/differences.md` entry; a `docs/ceph-upstream-bugs.md`
   entry for radosgw taking an ACL header on a part, S3-correctness.
-- **Depends on:** S15, for its ruling and the record of an upload's keys. **PR:** one.
-  **Brief:** about 40 lines.
+- **Depends on:** S15, for its ruling and the record of an upload's keys.
+- **PRs:** two (PP-13). S27's review found that on Squid, whose `Null` ignores its value, an
+  Allow on `"Null": {"s3:x-amz-acl": "false"}` holds on the absent key a part's check now
+  has, and so grants a whole upload that names no ACL. The first PR, merged first, has an
+  Allow's `Null` on Squid hold only where radosgw's reading and the value's own meaning both
+  hold, for every key; the second is the task as above.
+- **Brief:** about 40 lines.
 
 ### Task S28: an ACL's owner and grantees are parsed once, as radosgw parses them
 
