@@ -277,3 +277,10 @@
 
 # ListParts sends x-amz-abort-date and x-amz-abort-rule-id; radosgw sends them on CreateMultipartUpload alone (differences: "ListParts sends x-amz-abort-date and x-amz-abort-rule-id")
 ^s3tests\.functional\.test_s3::test_lifecycle_multipart_abort_date_header_list_parts$
+
+# A checksum trailer x-amz-trailer lists beside a space, before or after the comma, is compared, so a wrong value is refused 400 BadDigest; radosgw splits the list on commas alone, finds no trailer whose name holds the space, and stores the object with the checksum it computed (differences: "aws-chunked trailer sections are read line by line")
+^s3tests\.functional\.test_headers::test_sigv4_trailer_list_whitespace_checksum$
+
+# A SigV4 request that repeats x-amz-trailer, a CORS preflight included, is refused 400 InvalidArgument; radosgw reads the last instance alone and serves it (differences: "aws-chunked trailer sections are read line by line")
+^s3tests\.functional\.test_headers::test_sigv4_trailer_list_repeated_header_refused$
+^s3tests\.functional\.test_headers::test_sigv4_preflight_repeated_trailer_header_refused$
