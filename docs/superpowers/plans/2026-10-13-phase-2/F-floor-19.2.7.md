@@ -2802,8 +2802,8 @@ well as on F52's branch.
 
 ### Task F54: op and driver, a purge leaves a bucket another name loads
 
-Found on 2026-12-22 while F52's second review was fixed, run on the emulator on both releases on
-F52's branch; main's purge reads the same records and has it too, by reading.
+Found on 2026-12-22 while F52's second review was fixed, and run on the emulator on both releases,
+on main as well as on F52's branch.
 
 - **Layer:** op and driver. **Cluster:** no.
 - **Files:** `removePurged` (`internal/op/adminpurge.go`); `refuseNamedElsewhere`
@@ -2820,16 +2820,26 @@ F52's branch; main's purge reads the same records and has it too, by reading.
 - **Behaviour:**
   1. A purge, and a removal of an empty bucket, whose id another entry point loads answers 409
      ConcurrentModification with nothing deleted, and so does one that cannot tell.
-  2. The check reads every entry point of the zone, as a link by id does, so its cost is measured
-     on a zone of many buckets before it is put on the S3 bucket delete. If it is too dear there,
-     the admin purges alone make it, and `docs/differences.md` says so.
+  2. After the claim, one read of the instance owner's bucket list and the instance's ACL tell
+     whether a rename may have begun, since radosgw's first removes the bucket from the list of the
+     ACL's owner
+     ([v19.2.7](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L1117-L1122),
+     [v20.2.4](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L1268-L1273)).
+     When the list names the bucket by this id and the ACL's owner is the instance's, none has, and
+     the removal goes on. Only when the list lacks it, or the two owners differ, does the check
+     read every entry point of the zone, as a link by id does. The S3 bucket delete can then
+     afford it too; the scan's cost is measured on a zone of many buckets.
+     It misses a rename whose removal of the list entry failed, by reading: `docs/differences.md`
+     states that.
   3. A rename that starts after the check still costs no more than the page in hand once it takes
      the old name; one that stops before that is the window left, which the docs state.
 - **Seams:** `refuseNamedElsewhere` serves the link and the purge.
 - **Specs:** on both releases, against the emulator: radosgw's rename stopped after each of its
   writes, then the purge by the old name, with `bypass-gc`, and by the old owner's removal: every
   object and the index left, and the new name listing them; a listing that fails: refused.
-  Deliberate break: the check skipped.
+  Also: no scan for a bucket its owner's list names under the ACL's owner, and one when the list
+  lacks it and when the ACL's owner differs. Deliberate breaks: the check skipped; each of the two
+  conditions for the scan dropped.
 - **s3-tests (PP-19):** none: the state needs a stopped radosgw-admin.
 - **Exclusions and registry:** the known gap in `docs/differences.md` goes; the registry's entry on
   radosgw's failed rename gets the purge by the old name.
