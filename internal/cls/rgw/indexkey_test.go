@@ -74,6 +74,34 @@ var _ = Describe("bucket index keys", func() {
 		Expect(rgw.OLHDataKey("obj")).To(Equal("\x801001_obj"))
 	})
 
+	DescribeTable("reads an instance or OLH entry's key back",
+		func(k string, typ rgw.BIIndexType, key rgw.ObjKey, marker bool) {
+			gotTyp, got, gotMarker, ok := rgw.ParseSpecialIndexKey(k)
+			Expect(ok).To(BeTrue())
+			Expect(gotTyp).To(Equal(typ))
+			Expect(got).To(Equal(key))
+			Expect(gotMarker).To(Equal(marker))
+			Expect(k >= rgw.SpecialIndexStart && k < rgw.SpecialIndexEnd).To(BeTrue())
+		},
+		Entry("a version", rgw.InstanceIndexKey(rgw.ObjKey{Name: "obj", Instance: "inst"}, false), rgw.BIIndexInstance, rgw.ObjKey{Name: "obj", Instance: "inst"}, false),
+		Entry("the null version", rgw.InstanceIndexKey(rgw.ObjKey{Name: "obj"}, false), rgw.BIIndexInstance, rgw.ObjKey{Name: "obj"}, false),
+		Entry("the null delete marker", rgw.InstanceIndexKey(rgw.ObjKey{Name: "obj"}, true), rgw.BIIndexInstance, rgw.ObjKey{Name: "obj"}, true),
+		Entry("a name holding a NUL i", rgw.InstanceIndexKey(rgw.ObjKey{Name: "a\x00ib", Instance: "inst"}, false), rgw.BIIndexInstance, rgw.ObjKey{Name: "a\x00ib", Instance: "inst"}, false),
+		Entry("an OLH entry", rgw.OLHDataKey("obj"), rgw.BIIndexOLH, rgw.ObjKey{Name: "obj"}, false),
+	)
+
+	DescribeTable("takes no other key for an instance or OLH entry's",
+		func(k string) {
+			_, _, _, ok := rgw.ParseSpecialIndexKey(k)
+			Expect(ok).To(BeFalse())
+		},
+		Entry("a plain entry", "obj"),
+		Entry("a listed version", "obj\x00v913\x00iinst"),
+		Entry("a bucket index log entry", "\x800_00000000001.1.1"),
+		Entry("a name in another script", "\xc3\xa9"),
+		Entry("an instance entry's with no instance", "\x801000_obj"),
+	)
+
 	It("keys a listed version by name, NUL v, the decreasing epoch, NUL i and the instance", func() {
 		Expect(rgw.ListIndexKey(rgw.ObjKey{Name: "obj", Instance: "inst"}, 2)).To(Equal("obj\x00v913\x00iinst"))
 	})

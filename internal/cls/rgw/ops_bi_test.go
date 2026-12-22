@@ -176,6 +176,16 @@ var _ = Describe("bi_list", func() {
 		}
 	})
 
+	It("starts from the key given and names no name, to list every entry", func() {
+		for _, r := range releases {
+			for _, after := range []string{"", "\x801000_obj\x00iinst"} {
+				op := radosclient.NewReadOp()
+				rgw.BIList(op, after, 7, r)
+				Expect(decodeWhole(soleExec(op.Steps(), "bi_list").In, rgw.DecodeBIListOp)).To(Equal(rgw.BIListOp{Max: 7, Marker: after}), "%v", r)
+			}
+		}
+	})
+
 	It("reads its request and its reply back at both releases", func() {
 		ret := rgw.BIListRet{IsTruncated: true, Entries: []rgw.BIEntry{{Type: rgw.BIIndexInstance, Idx: "\x801000_obj\x00iinst", Data: []byte("x")}, {Type: rgw.BIIndexOLH, Idx: "o"}}}
 		for _, r := range releases {

@@ -276,3 +276,17 @@ func BIListInstances(op *radosclient.ReadOp, name, after string, maxEntries uint
 	l := BIListOp{Max: maxEntries, NameFilter: name, Marker: cmp.Or(after, instanceIndexPrefix)}
 	return &BIListResult{res: op.Exec(Class, methodBIList, clsutil.Encode(l, r))}
 }
+
+// BIList adds bi_list with no name filter, a shard's index entries whatever
+// their name: up to maxEntries of them, 1000 at most, past after, or from the
+// first for an empty one. They come as the plain entries below the class's
+// prefix, the instance entries, the OLH entries and the plain entries past the
+// prefix, never the bucket index log's. An entry that does not decode is the
+// class's EIO for the whole page. A page that starts after a plain entry past
+// the prefix lists the instance and OLH entries again
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L86-L117 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L88-L119 at v20.2.4).
+func BIList(op *radosclient.ReadOp, after string, maxEntries uint32, r denc.Release) *BIListResult {
+	l := BIListOp{Max: maxEntries, Marker: after}
+	return &BIListResult{res: op.Exec(Class, methodBIList, clsutil.Encode(l, r))}
+}

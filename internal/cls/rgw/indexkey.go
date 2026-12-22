@@ -34,6 +34,33 @@ func InstanceIndexKey(key ObjKey, nullDeleteMarker bool) string {
 	return k
 }
 
+// SpecialIndexStart and SpecialIndexEnd enclose every instance and OLH entry's
+// omap key and no other: a plain entry whose name starts with an ASCII
+// character sorts before them, and the bucket index log's do too.
+const (
+	SpecialIndexStart = "\x801000"
+	SpecialIndexEnd   = "\x801002"
+)
+
+// ParseSpecialIndexKey is the inverse of InstanceIndexKey and OLHDataKey: the
+// namespace omap key k is in, and the version an instance entry's k names or
+// the name an OLH entry's does. marker is set for the null delete marker's. The
+// instance is what follows the last NUL "i", since a name may hold one and no
+// instance does. ok is false for a key in neither namespace, or an instance
+// entry's with no NUL "i".
+func ParseSpecialIndexKey(k string) (typ BIIndexType, key ObjKey, marker, ok bool) {
+	if name, found := strings.CutPrefix(k, olhDataIndexPrefix); found {
+		return BIIndexOLH, ObjKey{Name: name}, false, true
+	}
+	k, found := strings.CutPrefix(k, instanceIndexPrefix)
+	i := strings.LastIndex(k, "\x00i")
+	if !found || i < 0 {
+		return 0, ObjKey{}, false, false
+	}
+	instance, marker := strings.CutSuffix(k[i+2:], "\x00d")
+	return BIIndexInstance, ObjKey{Name: k[:i], Instance: instance}, marker, true
+}
+
 // OLHDataKey is encode_olh_data_key
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L348-L353 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L398-L403 at v20.2.4):
