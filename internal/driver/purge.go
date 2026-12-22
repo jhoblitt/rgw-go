@@ -29,6 +29,9 @@ const purgeListPage = 1000
 // tails for GC. The bucket read it starts with is the caller's, and the
 // bucket removal it ends with the ordinary purge the caller runs next
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_sal_rados.cc#L601).
+// hold answers the bucket, first and before each page of uploads and of
+// objects, and its error ends the pass. A bucket resharded since the last page is
+// listed again from the start of its new index.
 //
 // The deletes run with at most rgw_gc_max_concurrent_io in flight, where
 // the admin op's zero budget leaves the first object's tails in place and
@@ -40,7 +43,11 @@ const purgeListPage = 1000
 // object's head goes only once all its tails are released, so a failed
 // release leaves the object for a retry instead of orphaning its tails
 // (docs/differences.md, "The admin bucket removal with bypass-gc").
-func (s *Store) PurgeBypassGC(ctx context.Context, rec *op.BucketRecord) error {
+func (s *Store) PurgeBypassGC(ctx context.Context, hold op.BucketHold) error {
+	rec, err := hold(ctx)
+	if err != nil {
+		return err
+	}
 	// read_stats over the current index
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_sal_rados.cc#L487-L490).
 	// radosgw names the shard objects from num_shards whatever the layout,
@@ -52,10 +59,10 @@ func (s *Store) PurgeBypassGC(ctx context.Context, rec *op.BucketRecord) error {
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_sal_rados.cc#L492-L495):
 	// the ordinary abort, whose parts the garbage collector takes
 	// under the upload id.
-	if _, err := s.abortMultiparts(ctx, rec); err != nil {
+	if _, err := s.abortMultiparts(ctx, rec, hold); err != nil {
 		return err
 	}
-	p := &bypassPurge{s: s, rec: rec, sem: semaphore.NewWeighted(int64(max(s.w.opts.gcMaxConcurrentIO, 1)))}
+	p := &bypassPurge{s: s, sem: semaphore.NewWeighted(int64(max(s.w.opts.gcMaxConcurrentIO, 1)))}
 	// Every entry of the plain namespace, versions included, unordered
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_sal_rados.cc#L497-L509).
 	// Paging by the next marker skips nothing here, though the pass deletes:
@@ -63,14 +70,29 @@ func (s *Store) PurgeBypassGC(ctx context.Context, rec *op.BucketRecord) error {
 	// the removal's pending tag as delete_obj_aio leaves it, so a marker
 	// naming a version still resolves after that version, and one naming an
 	// unversioned object starts after its name either way (markerStart).
-	params := op.ListObjectsParams{ListVersions: true, AllowUnordered: true, MaxKeys: purgeListPage}
+	start := op.ListObjectsParams{ListVersions: true, AllowUnordered: true, MaxKeys: purgeListPage}
+	params := start
 	for {
+		// The last page's deletes are waited for first: hold judges the bucket
+		// for what is deleted after it, and a delete still queued then would go
+		// whatever it found.
+		if err := p.stop(nil); err != nil {
+			return err
+		}
+		cur, err := hold(ctx)
+		if err != nil {
+			return err
+		}
+		if cur.Info.Layout.Current.Gen != rec.Info.Layout.Current.Gen {
+			params = start
+		}
+		rec = cur
 		res, err := s.ListObjects(ctx, rec, params)
 		if err != nil {
 			return p.stop(err)
 		}
 		for i := range res.Entries {
-			if err := p.object(ctx, res.Entries[i].Key); err != nil {
+			if err := p.object(ctx, rec, res.Entries[i].Key); err != nil {
 				return p.stop(err)
 			}
 		}
@@ -108,7 +130,6 @@ func (s *Store) PurgeBypassGC(ctx context.Context, rec *op.BucketRecord) error {
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L107-L121 at v20.2.4).
 type bypassPurge struct {
 	s   *Store
-	rec *op.BucketRecord
 	sem *semaphore.Weighted
 	wg  sync.WaitGroup // every object's head goroutine, each of which outlives its object's tail deletes
 	mu  sync.Mutex
@@ -180,19 +201,19 @@ func (p *bypassPurge) stop(err error) error {
 // collector, where radosgw releases them and removes the OLH head object
 // whole (docs/differences.md, "The admin bucket removal with bypass-gc
 // leaves a versioned key's OLH head to the ordinary purge").
-func (p *bypassPurge) object(ctx context.Context, key meta.ObjKey) error {
+func (p *bypassPurge) object(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) error {
 	// readOLHHead through purgeRef, so that an entry another gateway left at
 	// an instance that names no version is read and freed here: no request
 	// can reach that head (headRef), and this pass is the only one that
 	// frees it. Without the exemption the read refuses and the purge stops at
 	// that entry, having already purged the ones before it in the page.
-	st, err := p.s.statHeadVia(ctx, p.s.purgeRef, p.rec, key, false)
+	st, err := p.s.statHeadVia(ctx, p.s.purgeRef, rec, key, false)
 	if err != nil {
 		return err
 	}
 	if !st.Exists {
 		slog.InfoContext(ctx, "bypass-gc purge cannot find the object's head; skipping it",
-			slog.String("bucket", p.rec.Info.Bucket.Name), slog.String("key", key.Name), slog.String("instance", key.Instance))
+			slog.String("bucket", rec.Info.Bucket.Name), slog.String("key", key.Name), slog.String("instance", key.Instance))
 		return nil
 	}
 	if isOLHHead(st) || st.Manifest == nil {
@@ -233,7 +254,7 @@ func (p *bypassPurge) object(ctx context.Context, key meta.ObjKey) error {
 	p.wg.Go(func() {
 		tails.Wait()
 		var heads sync.WaitGroup
-		if ierr := p.issue(ctx, &heads, func(ctx context.Context) error { return p.head(ctx, key, st) }); ierr != nil {
+		if ierr := p.issue(ctx, &heads, func(ctx context.Context) error { return p.head(ctx, rec, key, st) }); ierr != nil {
 			p.fail(ierr)
 		}
 		heads.Wait()
@@ -283,14 +304,14 @@ func (p *bypassPurge) tail(ctx context.Context, o rgw.GCObj, tag string) error {
 // a timeout cancels the prepare and keeps the entry, where radosgw completes
 // the delete without waiting for the removal; a timed-out one leaves the
 // pending entry for a listing's check, as an object delete does.
-func (p *bypassPurge) head(ctx context.Context, key meta.ObjKey, st *op.ObjectState) error {
+func (p *bypassPurge) head(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, st *op.ObjectState) error {
 	// purgeRef, as the read was: the removal reaches the head an entry at an
 	// instance naming no version spells, which nothing else can.
-	ref, err := p.s.purgeRef(ctx, p.rec, key)
+	ref, err := p.s.purgeRef(ctx, rec, key)
 	if err != nil {
 		return err
 	}
-	x := p.s.newIndexOp(p.rec, key, "")
+	x := p.s.newIndexOp(rec, key, "")
 	if perr := x.prepare(ctx, rgw.OpDel); perr != nil {
 		return perr
 	}
@@ -301,7 +322,7 @@ func (p *bypassPurge) head(ctx context.Context, key meta.ObjKey, st *op.ObjectSt
 	case errors.Is(err, radosclient.ErrTimedOut):
 		return err
 	case err == nil || errors.Is(err, radosclient.ErrNotFound):
-		p.s.deleteObjIndex(p.rec, key, st.Mtime)
+		p.s.deleteObjIndex(rec, key, st.Mtime)
 		return nil
 	default:
 		x.cancel()

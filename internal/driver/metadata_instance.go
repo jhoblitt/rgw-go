@@ -362,10 +362,9 @@ func (s *Store) keepInstance(ctx context.Context, info *meta.BucketInfo, attrs m
 	if info.ObjLock == nil {
 		info.ObjLock = old.info.ObjLock
 	}
-	for _, k := range []string{op.RenameIntentAttr, op.RemovingAttr} {
-		if v, ok := old.attrs[k]; ok {
-			attrs[k] = v
-		}
+	// A removal's claim that busyBucket let past is dead, and goes.
+	if v, ok := old.attrs[op.RenameIntentAttr]; ok {
+		attrs[op.RenameIntentAttr] = v
 	}
 	return nil
 }

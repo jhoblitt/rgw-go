@@ -171,6 +171,9 @@ func (s *Store) ChangeBucketOwner(_ context.Context, rec *op.BucketRecord, owner
 	if d.Err() != nil {
 		return op.ErrUnknown
 	}
+	if err := s.refuseClaimed(b); err != nil {
+		return err
+	}
 	oldKey := bucketKey(b.rec.Info.Bucket.Tenant, b.rec.Info.Bucket.Name)
 	newKey := oldKey
 	if newName != nil {
@@ -279,6 +282,9 @@ func (s *Store) ChownBucket(_ context.Context, rec *op.BucketRecord, owner meta.
 	if s.buckets[bucketKey(rec.Info.Bucket.Tenant, rec.Info.Bucket.Name)] != b || b.rec.Info.Owner.String() != rec.Info.Owner.String() {
 		return op.ErrNoSuchBucket
 	}
+	if err := s.refuseClaimed(b); err != nil {
+		return err
+	}
 	if raw, ok := b.rec.Attrs[meta.AttrACL]; ok {
 		d := denc.NewDecoder(raw)
 		pol := acl.DecodePolicy(d)
@@ -314,7 +320,11 @@ func (s *Store) SyncOwnerStats(context.Context, meta.Owner) error { return nil }
 // PurgeBypassGC implements op.BucketAdminStore as remove_bypass_gc's data
 // pass: every object of the bucket and every upload in flight goes, there
 // being no GC to bypass, and the bucket stays for the purge that follows.
-func (s *Store) PurgeBypassGC(_ context.Context, rec *op.BucketRecord) error {
+func (s *Store) PurgeBypassGC(ctx context.Context, hold op.BucketHold) error {
+	rec, err := hold(ctx)
+	if err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	b, err := s.instance(rec)

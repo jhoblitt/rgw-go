@@ -160,10 +160,10 @@ func writeVersion(read meta.ObjVersion, exists bool, e op.MetadataEntry) *objv {
 
 // busyBucket is ErrRenamePending for a bucket a live rename record marks,
 // and ErrConcurrentModification for one a removal has claimed, whose
-// other writes the bucket admin store refuses the same way.
+// other writes the bucket admin store refuses the same way (refuseClaimed).
 func (s *Store) busyBucket(ctx context.Context, info meta.BucketInfo, attrs map[string][]byte) error {
-	if _, removing := attrs[op.RemovingAttr]; removing {
-		return fmt.Errorf("bucket %s is being removed: %w", info.Bucket.Name, op.ErrConcurrentModification)
+	if err := s.refuseClaimed(info.Bucket, attrs); err != nil {
+		return err
 	}
 	_, live, err := s.liveRename(ctx, &op.BucketRecord{Info: info, Attrs: attrs})
 	if err != nil {

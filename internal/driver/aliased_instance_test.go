@@ -248,7 +248,7 @@ var _ = Describe("a version id holding an underscore", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(st.Exists).To(BeFalse(), "and no read serves it")
 
-				Expect(s.PurgeBypassGC(ctx, rec)).To(Succeed(),
+				Expect(s.PurgeBypassGC(ctx, heldAs(rec))).To(Succeed(),
 					"the purge runs at all: its head read builds the name past the refusal (purgeRef)")
 				settle(s)
 				Expect(c.Object(testDataPool, "", instanceHeadOID(aliasedKey))).To(BeNil(),
@@ -265,7 +265,7 @@ var _ = Describe("a version id holding an underscore", func() {
 				// Measured the same before this change
 				// (docs/differences.md, "A version id holding an underscore
 				// names no version").
-				Expect(s.DeleteBucketPurged(ctx, rec)).To(MatchError(op.ErrBucketNotEmpty))
+				Expect(deletePurged(ctx, s, rec)).To(MatchError(op.ErrBucketNotEmpty))
 			})
 
 			It("leaves a listing's check of a pending entry at it to reconcile the entry away", func(ctx SpecContext) {
@@ -296,9 +296,9 @@ var _ = Describe("a version id holding an underscore", func() {
 				Expect(ordered.Entries).To(BeEmpty(), "the check found no head, so the entry is not listed")
 				_, err = s.ListObjects(ctx, rec, op.ListObjectsParams{AllowUnordered: true, ListVersions: true, MaxKeys: 100})
 				Expect(err).NotTo(HaveOccurred(), "the unordered listing")
-				Expect(s.PurgeBypassGC(ctx, rec)).To(Succeed())
+				Expect(s.PurgeBypassGC(ctx, heldAs(rec))).To(Succeed())
 				settle(s)
-				Expect(s.DeleteBucketPurged(ctx, rec)).To(Succeed(),
+				Expect(deletePurged(ctx, s, rec)).To(Succeed(),
 					"the entry suggested away leaves the bucket empty, as it did before this change")
 			})
 
@@ -339,14 +339,14 @@ var _ = Describe("a version id holding an underscore", func() {
 				listed, err := s.ListObjects(ctx, rec, op.ListObjectsParams{MaxKeys: 100})
 				Expect(err).NotTo(HaveOccurred())
 				Expect(listed.Entries).To(BeEmpty(), "the entry is dropped although its head is there")
-				Expect(s.PurgeBypassGC(ctx, rec)).To(Succeed())
+				Expect(s.PurgeBypassGC(ctx, heldAs(rec))).To(Succeed())
 				settle(s)
 				Expect(c.Object(testDataPool, "", instanceHeadOID(aliasedKey))).NotTo(BeNil(),
 					"so the purge never reaches the head")
 				for _, oid := range tails {
 					Expect(c.Object(testDataPool, "", oid)).NotTo(BeNil(), "nor the tail %s", oid)
 				}
-				Expect(s.DeleteBucketPurged(ctx, rec)).To(Succeed(), "and the bucket goes over them")
+				Expect(deletePurged(ctx, s, rec)).To(Succeed(), "and the bucket goes over them")
 			})
 		})
 	}

@@ -76,7 +76,9 @@ type BucketAdminStore interface {
 	// unlink from the ACL owner, a default ACL for owner with displayName,
 	// Info.Owner rewritten, the entry point relinked; with newName the bucket
 	// is renamed (a new instance and entry point, the old ones removed). rec
-	// is updated in place.
+	// is updated in place. A bucket a removal has claimed
+	// (BucketStore.ClaimRemoval) is ErrConcurrentModification with nothing
+	// written.
 	ChangeBucketOwner(ctx context.Context, rec *BucketRecord, owner meta.Owner, displayName string, newName *meta.BucketID) error
 	// UnlinkBucketOwner is RGWBucketCtl::unlink_bucket with update_entrypoint
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_bucket.cc#L1023):
@@ -102,7 +104,8 @@ type BucketAdminStore interface {
 	// rec names the instance and the owner it is taken from; a round that finds
 	// the name loading another instance, or the instance under another owner,
 	// is ErrNoSuchBucket, but for one under owner already, whose chown stopped
-	// before it was done and is finished.
+	// before it was done and is finished. A bucket a removal has claimed is
+	// ErrConcurrentModification with nothing written.
 	ChownBucket(ctx context.Context, rec *BucketRecord, owner meta.Owner, displayName string) error
 	// RemoveDanglingEntryPoint removes the entry point of tenant/name when
 	// the instance it names does not exist and no live rename claims the
@@ -126,7 +129,9 @@ type BucketAdminStore interface {
 	// caller runs next, as remove_bypass_gc ends in
 	// remove(delete_children=true)
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_sal_rados.cc#L598-L605).
-	PurgeBypassGC(ctx context.Context, rec *BucketRecord) error
+	// The bucket is what hold answers, asked before the uploads are aborted
+	// and before each listing page.
+	PurgeBypassGC(ctx context.Context, hold BucketHold) error
 }
 
 //counterfeiter:generate . RealmStore

@@ -168,10 +168,34 @@ type BucketStore interface {
 	// ErrPermanentRedirect, before the store reads its index or removes
 	// anything: rgw-go has no zonegroup to leave its objects to.
 	DeleteBucket(ctx context.Context, rec *BucketRecord) error
-	// DeleteBucketPurged is DeleteBucket for a bucket a purge has emptied,
-	// which a store that checks the index for entries no listing shows
-	// removes without that check, as radosgw's removal does.
-	DeleteBucketPurged(ctx context.Context, rec *BucketRecord) error
+	// ClaimRemoval claims rec for a removal that deletes what the bucket
+	// holds first, and returns it carrying the claim, RemovingAttr, whose
+	// value is new to each. It writes the claim under rec.Version, so a
+	// bucket changed since rec was read is ErrConcurrentModification with
+	// nothing claimed, and one a live rename marks ErrRenamePending. While the
+	// bucket is claimed, ChangeBucketOwner and ChownBucket refuse it, until the
+	// claim is dead (RemovalClaimDead). A claim another removal left is taken
+	// over, and that removal, if it still runs, must find its own gone.
+	ClaimRemoval(ctx context.Context, rec *BucketRecord) (*BucketRecord, error)
+	// RenewRemoval writes the claim rec carries again at the time now, once it
+	// is RemovalClaimRenew old, under rec.Version, and returns the bucket as
+	// written, or rec while the claim is younger. A bucket changed since rec was
+	// read is ErrConcurrentModification.
+	RenewRemoval(ctx context.Context, rec *BucketRecord) (*BucketRecord, error)
+	// ReleaseRemoval clears the claim rec carries while it is still the
+	// bucket's, logging what it cannot clear.
+	ReleaseRemoval(ctx context.Context, rec *BucketRecord)
+	// DeleteBucketPurged is DeleteBucket for a bucket a purge has claimed and
+	// emptied, which hold answers before each page of uploads it aborts and
+	// before the bucket goes, its error ending the removal: a store that checks
+	// the index for entries no listing shows removes it without that check, as
+	// radosgw's removal does. A bucket whose claim is no longer the one hold
+	// answered, or, with owner, that another owner has been given since, is
+	// ErrRemovalRaced and stays.
+	DeleteBucketPurged(ctx context.Context, hold BucketHold, owner *meta.Owner) error
+	// UnlinkRemovedBucket removes owner's list entry for b, a bucket whose
+	// instance is gone. An entry naming another instance stays.
+	UnlinkRemovedBucket(ctx context.Context, owner meta.Owner, b meta.BucketID) error
 	// RelistUnlisted lists again, for a purge, every version the store
 	// recorded as left in no listing, however recent its record, so that
 	// the purge's listing deletes it, and returns how many it listed. A

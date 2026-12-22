@@ -246,6 +246,9 @@ func (s *Store) putEntryPoint(key string, e op.MetadataEntry, opts op.PutMetadat
 			}
 		}
 	}
+	if err := s.refuseClaimed(b); err != nil {
+		return err
+	}
 	ep.Owner = cloneOwner(ep.Owner)
 	ep.Bucket = b.rec.Info.Bucket
 	b.rec.EntryPoint = ep
@@ -300,6 +303,9 @@ func (s *Store) putInstance(key string, e op.MetadataEntry, opts op.PutMetadataO
 		return err
 	}
 	if exists {
+		if err := s.refuseClaimed(old); err != nil {
+			return err
+		}
 		if err := keepInstance(&info, attrs, old); err != nil {
 			return err
 		}
@@ -345,10 +351,8 @@ func keepInstance(info *meta.BucketInfo, attrs map[string][]byte, old *bucket) e
 	if info.ObjLock == nil {
 		info.ObjLock = keep.ObjLock
 	}
-	for _, k := range []string{op.RenameIntentAttr, op.RemovingAttr} {
-		if v, ok := old.rec.Attrs[k]; ok {
-			attrs[k] = v
-		}
+	if v, ok := old.rec.Attrs[op.RenameIntentAttr]; ok {
+		attrs[op.RenameIntentAttr] = v
 	}
 	return nil
 }

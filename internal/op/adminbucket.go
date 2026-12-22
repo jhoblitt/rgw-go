@@ -161,14 +161,6 @@ type RenameLeft struct {
 	New *meta.ObjVersion `json:"new,omitempty"`
 }
 
-// RemovingAttr is the bucket instance xattr rgw-go's RADOS driver writes,
-// under the version it read, when it starts removing a bucket, with a
-// value new to each removal: a rename that read the instance before fails
-// its guarded write of the record, and one that reads it after refuses the
-// bucket, so a removal and a rename of one bucket never both change it.
-// radosgw neither writes nor reads it.
-const RemovingAttr = meta.AttrPrefix + "rgw-go-removing"
-
 // ErrRenamePending is ConcurrentModification for a bucket an unfinished
 // rename marks. An S3 DeleteBucket answers it as the 409 it is, where it
 // takes a plain ConcurrentModification from the store as a lost race.
@@ -192,7 +184,7 @@ func refuseUnfinishedRename(ctx context.Context, env *Env, rec *BucketRecord) er
 	if !ok {
 		return nil
 	}
-	dst, err := env.Buckets.GetBucket(ctx, i.DstTenant, i.DstName)
+	dst, err := env.Buckets.GetBucketUncached(ctx, i.DstTenant, i.DstName)
 	switch {
 	case errors.Is(err, ErrNoSuchBucket):
 		return ErrRenamePending
@@ -671,8 +663,9 @@ func (o *RemoveBucketAdmin) VerifyPermission(_ context.Context, r *Request) erro
 }
 
 // Execute is remove_bucket: the bucket by its tenant argument and its name
-// unsplit; another zonegroup's bucket is PermanentRedirect; then the
-// bypass-gc removal or the ordinary one, purging when asked. radosgw skips
+// unsplit, read past the store's cache; another zonegroup's bucket is
+// PermanentRedirect; then the bypass-gc removal or the ordinary one, purging
+// when asked, whoever owns the bucket. radosgw skips
 // the zonegroup check for a forwarded request, which it recognizes by an
 // argument its parser never lets it see (docs/ceph-upstream-bugs.md), and
 // rgw-go, which forwards nothing, never skips it. The op answers every
@@ -682,18 +675,18 @@ func (o *RemoveBucketAdmin) VerifyPermission(_ context.Context, r *Request) erro
 // completes on retry.
 func (o *RemoveBucketAdmin) Execute(ctx context.Context, r *Request) error {
 	env := r.Env
-	rec, err := env.Buckets.GetBucket(ctx, o.Tenant, o.Bucket)
-	if errors.Is(err, ErrNoSuchBucket) {
+	rec, err := env.Buckets.GetBucketUncached(ctx, o.Tenant, o.Bucket)
+	switch {
+	case errors.Is(err, ErrNoSuchBucket):
 		return o.freeDanglingName(ctx, env)
-	}
-	if err == nil && rec.Info.Zonegroup != env.Zone.ZoneGroup().ID {
+	case err != nil:
+	case rec.Info.Zonegroup != env.Zone.ZoneGroup().ID:
 		return ErrPermanentRedirect
-	}
-	if err == nil {
-		if o.BypassGC {
-			err = RemoveBucketBypassGC(ctx, env, rec)
-		} else {
-			err = DeleteBucketWithChildren(ctx, env, rec, o.PurgeObjects)
+	case o.BypassGC || o.PurgeObjects:
+		err = removePurged(ctx, env, rec, nil, o.BypassGC)
+	default:
+		if err = refuseUnfinishedRename(ctx, env, rec); err == nil {
+			err = env.Buckets.DeleteBucket(ctx, rec)
 		}
 	}
 	if errors.Is(err, ErrNoSuchKey) {

@@ -1056,34 +1056,84 @@ func (o *RemoveUser) Execute(ctx context.Context, r *Request) error {
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_user.cc#L1968-L1981
 // and
 // https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_user.cc#L2488-L2492 at v19.2.6);
-// nothing of the user is removed yet, so a retry, listing again, goes on.
+// nothing of the user is removed yet, so a retry, listing again, goes on. Here
+// that is left for a bucket whose name does not load it, and a listed bucket
+// that is gone is taken off the list (removeListed).
+//
+// Each bucket is read past the store's cache, and is left when its instance or
+// its entry point names another owner, then or before any page of its purge
+// (removePurged): the list still names a bucket whose link to a new owner has
+// not removed the entry, or failed to.
 func (o *RemoveUser) removeBuckets(ctx context.Context, env *Env, uid meta.UserID) func([]meta.BucketEnt) error {
+	owner := meta.UserOwner(uid)
 	return func(ents []meta.BucketEnt) error {
 		if !o.PurgeData {
 			return ErrBucketAlreadyExists
 		}
 		for i := range ents {
 			ent := &ents[i]
-			b, err := env.Buckets.GetBucket(ctx, ent.Bucket.Tenant, ent.Bucket.Name)
-			if errors.Is(err, ErrNoSuchBucket) {
-				return ErrNoSuchUser
-			}
-			if err != nil {
-				return err
-			}
-			if b.Info.Owner.User == nil || *b.Info.Owner.User != uid {
+			err := removeListed(ctx, env, owner, ent.Bucket)
+			switch {
+			case errors.Is(err, errOtherOwner):
 				slog.WarnContext(ctx, "the user's bucket list names a bucket another owner holds, leaving it",
 					slog.String("bucket", ent.Bucket.Name))
-				continue
-			}
-			if err := DeleteBucketWithChildren(ctx, env, b, true); errors.Is(err, ErrNoSuchBucket) {
+			case errors.Is(err, ErrNoSuchBucket):
 				return ErrNoSuchUser
-			} else if err != nil {
+			case err != nil:
 				return err
 			}
 		}
 		return nil
 	}
+}
+
+// removeListed removes the bucket an entry b of owner's bucket list names, its
+// objects first, as its name loads it. An entry whose instance is gone, and
+// which the name no longer loads either, is taken off the list.
+//
+// An instance of owner's that the entry names by its id and the name does not
+// load is left, with ErrNoSuchBucket and a warning, whether a removal that died
+// after it took the name left it or not. Its index and objects may be another
+// bucket's: radosgw's rename writes the bucket, under its id, to the new name,
+// of any tenant and owner, before it removes the instance under the old one
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L1137-L1183 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L1288-L1334 at v20.2.4),
+// and only a read of every entry point of the zone tells whether one names the
+// id. The link of the bucket by its id, which gives it back its name, makes
+// that check (refuseNamedElsewhere).
+//
+// radosgw loads the instance by the entry's id alone, and one that is gone ends
+// the user's removal each time
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_user.cc#L1970-L1981 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L1976-L1987 at v20.2.4).
+func removeListed(ctx context.Context, env *Env, owner meta.Owner, b meta.BucketID) error {
+	named, err := env.Buckets.GetBucketUncached(ctx, b.Tenant, b.Name)
+	if err != nil && !errors.Is(err, ErrNoSuchBucket) {
+		return err
+	}
+	if b.ID != "" && (named == nil || named.Info.Bucket.ID != b.ID) {
+		left, lerr := env.Buckets.GetBucketInstanceUncached(ctx, b)
+		switch {
+		case errors.Is(lerr, ErrNoSuchBucket):
+			if uerr := env.Buckets.UnlinkRemovedBucket(ctx, owner, b); uerr != nil || named == nil {
+				return uerr
+			}
+		case lerr != nil:
+			return lerr
+		case left.Info.Owner.String() == owner.String():
+			slog.WarnContext(ctx, "the user's bucket list names a bucket its name does not load, leaving it and the user; "+
+				"link the bucket by its id first, 10 minutes after a removal of it stopped, with a new bucket name if another bucket has its name; "+
+				"if an unused new name is refused with BucketAlreadyExists too, another name loads the bucket: see docs/differences.md",
+				slog.String("bucket", b.Name), slog.String("instance", b.ID))
+			return ErrNoSuchBucket
+		case named == nil:
+			return errOtherOwner
+		}
+	}
+	if err != nil {
+		return err
+	}
+	return removePurged(ctx, env, named, &owner, false)
 }
 
 // maxListUsers is RGWUser::list's cap on max-entries.

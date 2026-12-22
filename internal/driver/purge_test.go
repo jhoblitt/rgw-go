@@ -196,7 +196,7 @@ var _ = Describe("PurgeBypassGC", func() {
 		up := initUpload(ctx, rec, "mp")
 		putPart(ctx, up, 1, 5<<20)
 
-		Expect(s.PurgeBypassGC(ctx, rec)).To(Succeed())
+		Expect(s.PurgeBypassGC(ctx, heldAs(rec))).To(Succeed())
 		settle(s)
 		Expect(gcTags()).To(ConsistOf(up.ID), "the aborted upload's parts go to GC under the upload id, as abort_multiparts sends them")
 		Expect(dataObjects(rec)).To(ConsistOf(append([]string{headOID(rec, "raw")}, gcOIDs()...)),
@@ -226,7 +226,7 @@ var _ = Describe("PurgeBypassGC", func() {
 				c.BeforeWrite(testDataPool, "", oid, hook)
 			}
 		}
-		Expect(s.PurgeBypassGC(ctx, rec)).To(Succeed())
+		Expect(s.PurgeBypassGC(ctx, heldAs(rec))).To(Succeed())
 		Expect(peak.Load()).To(BeNumerically("==", 2), "the bound is reached and never passed")
 		Expect(dataObjects(rec)).To(BeEmpty())
 	})
@@ -234,7 +234,7 @@ var _ = Describe("PurgeBypassGC", func() {
 	It("counts a tail stripe already gone as deleted, as the garbage collector counts it", func(ctx SpecContext) {
 		putObject(ctx, rec, "big", 9<<20)
 		c.Remove(testDataPool, "", tailOIDs(ctx, rec, "big")[0])
-		Expect(s.PurgeBypassGC(ctx, rec)).To(Succeed())
+		Expect(s.PurgeBypassGC(ctx, heldAs(rec))).To(Succeed())
 		Expect(dataObjects(rec)).To(BeEmpty())
 		Expect(indexKeys(rec)).To(BeEmpty())
 	})
@@ -243,11 +243,11 @@ var _ = Describe("PurgeBypassGC", func() {
 		putObject(ctx, rec, "big", 9<<20)
 		tails := tailOIDs(ctx, rec, "big")
 		c.FailNextWrite(testDataPool, "", tails[1], syscall.EPERM)
-		Expect(s.PurgeBypassGC(ctx, rec)).To(MatchError(op.ErrAccessDenied))
+		Expect(s.PurgeBypassGC(ctx, heldAs(rec))).To(MatchError(op.ErrAccessDenied))
 		Expect(c.Object(testDataPool, "", headOID(rec, "big"))).NotTo(BeNil(), "a retry walks the object again")
 		Expect(indexKeys(rec)).To(ConsistOf("big"))
 
-		Expect(s.PurgeBypassGC(ctx, rec)).To(Succeed(), "the retry counts the released stripe as gone")
+		Expect(s.PurgeBypassGC(ctx, heldAs(rec))).To(Succeed(), "the retry counts the released stripe as gone")
 		Expect(dataObjects(rec)).To(BeEmpty())
 		Expect(indexKeys(rec)).To(BeEmpty())
 		Expect(listedKeys(ctx, rec)).To(BeEmpty())
@@ -262,11 +262,11 @@ var _ = Describe("PurgeBypassGC", func() {
 			c.BeforeWrite(testDataPool, "", tails[0], nil)
 			cancel()
 		})
-		Expect(s.PurgeBypassGC(pctx, rec)).To(MatchError(context.Canceled))
+		Expect(s.PurgeBypassGC(pctx, heldAs(rec))).To(MatchError(context.Canceled))
 		Expect(c.Object(testDataPool, "", headOID(rec, "big"))).NotTo(BeNil(), "the head waits for every tail")
 		Expect(indexKeys(rec)).To(ConsistOf("big"))
 
-		Expect(s.PurgeBypassGC(ctx, rec)).To(Succeed())
+		Expect(s.PurgeBypassGC(ctx, heldAs(rec))).To(Succeed())
 		Expect(dataObjects(rec)).To(BeEmpty())
 	})
 
@@ -286,7 +286,7 @@ var _ = Describe("PurgeBypassGC", func() {
 		}
 		retried := func(ctx context.Context) {
 			GinkgoHelper()
-			Expect(s.PurgeBypassGC(ctx, rec)).To(Succeed(), "the retry")
+			Expect(s.PurgeBypassGC(ctx, heldAs(rec))).To(Succeed(), "the retry")
 			Expect(dataObjects(rec)).To(BeEmpty())
 			Expect(indexKeys(rec)).To(BeEmpty())
 			Expect(listedKeys(ctx, rec)).To(BeEmpty())
@@ -294,7 +294,7 @@ var _ = Describe("PurgeBypassGC", func() {
 
 		It("cancels its index change when it fails, so the object stays listed for a retry", func(ctx SpecContext) {
 			c.FailNextWrite(testDataPool, "", head, syscall.EPERM)
-			Expect(s.PurgeBypassGC(ctx, rec)).To(MatchError(op.ErrAccessDenied))
+			Expect(s.PurgeBypassGC(ctx, heldAs(rec))).To(MatchError(op.ErrAccessDenied))
 			Expect(c.Object(testDataPool, "", head)).NotTo(BeNil())
 			en := entry()
 			Expect(en.Exists).To(BeTrue(), "the entry is not completed as removed, as radosgw's delete_obj_aio completes it")
@@ -307,7 +307,7 @@ var _ = Describe("PurgeBypassGC", func() {
 				c.BeforeWrite(testDataPool, "", head, nil)
 				c.Remove(testDataPool, "", head)
 			})
-			Expect(s.PurgeBypassGC(ctx, rec)).To(Succeed(), "where radosgw's drain answers its ENOENT")
+			Expect(s.PurgeBypassGC(ctx, heldAs(rec))).To(Succeed(), "where radosgw's drain answers its ENOENT")
 			Expect(dataObjects(rec)).To(BeEmpty())
 			Expect(indexKeys(rec)).To(BeEmpty())
 			Expect(listedKeys(ctx, rec)).To(BeEmpty())
@@ -315,7 +315,7 @@ var _ = Describe("PurgeBypassGC", func() {
 		})
 		It("leaves its index change pending when it times out, for the listing to check", func(ctx SpecContext) {
 			c.FailNextWrite(testDataPool, "", head, syscall.ETIMEDOUT)
-			Expect(s.PurgeBypassGC(ctx, rec)).To(MatchError(op.ErrRequestTimedOut))
+			Expect(s.PurgeBypassGC(ctx, heldAs(rec))).To(MatchError(op.ErrRequestTimedOut))
 			Expect(c.Object(testDataPool, "", head)).NotTo(BeNil())
 			en := entry()
 			Expect(en.Exists).To(BeTrue())
@@ -370,7 +370,7 @@ var _ = Describe("PurgeBypassGC", func() {
 	It("fails on a bucket without index objects, as read_stats fails", func(ctx SpecContext) {
 		nx := testBucket("zone-ceph-objectstore.4156.99", 0)
 		nx.Info.Layout.Current.Layout.Type = meta.IndexIndexless
-		Expect(s.PurgeBypassGC(ctx, nx)).To(MatchError(op.ErrNoSuchBucket))
+		Expect(s.PurgeBypassGC(ctx, heldAs(nx))).To(MatchError(op.ErrNoSuchBucket))
 	})
 
 	DescribeTable("releases the tails under the tag radosgw's refcount holds them by, allowed into a full pool's reserve, and removes the head unguarded",
@@ -379,7 +379,7 @@ var _ = Describe("PurgeBypassGC", func() {
 			tails := tailOIDs(ctx, rec, "big")
 			want := edit(c.Object(testDataPool, "", headOID(rec, "big")), tails[0])
 			c.ResetCounters()
-			Expect(s.PurgeBypassGC(ctx, rec)).To(Succeed())
+			Expect(s.PurgeBypassGC(ctx, heldAs(rec))).To(Succeed())
 			for _, oid := range tails {
 				w := c.LastWrite(testDataPool, "", oid)
 				Expect(w.Flags()).To(Equal(radosclient.OpFlagFullTry), oid)
@@ -435,11 +435,11 @@ var _ = Describe("PurgeBypassGC", func() {
 			copyObject(ctx, rec, "big", other, "copy")
 			Expect(tailOIDs(ctx, other, "copy")).To(Equal(shared), "the copy shares the source's tails")
 
-			Expect(s.PurgeBypassGC(ctx, rec)).To(Succeed())
+			Expect(s.PurgeBypassGC(ctx, heldAs(rec))).To(Succeed())
 			Expect(dataObjects(rec)).To(ConsistOf(shared), "the source's head is gone, the shared tails stay")
 			Expect(readBack(ctx, other, "copy")).To(Equal(bodies["b/big"]))
 
-			Expect(s.PurgeBypassGC(ctx, other)).To(Succeed())
+			Expect(s.PurgeBypassGC(ctx, heldAs(other))).To(Succeed())
 			Expect(dataObjects(rec)).To(BeEmpty(), "the last holder's release removes the stripes")
 			Expect(dataObjects(other)).To(BeEmpty())
 			Expect(gcOIDs()).To(BeEmpty())
@@ -448,18 +448,18 @@ var _ = Describe("PurgeBypassGC", func() {
 			shared := tailOIDs(ctx, rec, "big")
 			copyObject(ctx, rec, "big", other, "copy")
 
-			Expect(s.PurgeBypassGC(ctx, other)).To(Succeed())
+			Expect(s.PurgeBypassGC(ctx, heldAs(other))).To(Succeed())
 			Expect(dataObjects(other)).To(BeEmpty())
 			Expect(readBack(ctx, rec, "big")).To(Equal(bodies["b/big"]))
 
-			Expect(s.PurgeBypassGC(ctx, rec)).To(Succeed())
+			Expect(s.PurgeBypassGC(ctx, heldAs(rec))).To(Succeed())
 			for _, oid := range shared {
 				Expect(c.Object(testDataPool, "", oid)).To(BeNil(), oid)
 			}
 		})
 		It("releases a tail two objects of the bucket share once for each", func(ctx SpecContext) {
 			copyObject(ctx, rec, "big", rec, "twin")
-			Expect(s.PurgeBypassGC(ctx, rec)).To(Succeed())
+			Expect(s.PurgeBypassGC(ctx, heldAs(rec))).To(Succeed())
 			Expect(dataObjects(rec)).To(BeEmpty())
 			Expect(gcOIDs()).To(BeEmpty())
 		})
@@ -472,7 +472,7 @@ var _ = Describe("PurgeBypassGC", func() {
 			bodies["b/mp"] = bytes.Repeat([]byte("p"), 5<<20)
 			copyObject(ctx, rec, "mp", other, "copy")
 
-			Expect(s.PurgeBypassGC(ctx, rec)).To(Succeed())
+			Expect(s.PurgeBypassGC(ctx, heldAs(rec))).To(Succeed())
 			Expect(readBack(ctx, other, "copy")).To(Equal(bodies["b/mp"]))
 		})
 	})
@@ -581,7 +581,7 @@ var _ = Describe("PurgeBypassGC", func() {
 			shard := indexShardOID(rec, "k")
 			c.ResetCounters()
 
-			Expect(s.PurgeBypassGC(ctx, rec)).To(Succeed(), "an OLH head is skipped, not refused")
+			Expect(s.PurgeBypassGC(ctx, heldAs(rec))).To(Succeed(), "an OLH head is skipped, not refused")
 			settle(s)
 			for _, oid := range append(slices.Clone(v1Tails), preTails...) {
 				Expect(c.Object(testDataPool, "", oid)).To(BeNil(), "%s released directly", oid)
@@ -598,7 +598,7 @@ var _ = Describe("PurgeBypassGC", func() {
 			}
 			Expect(gcOIDs()).To(BeEmpty())
 
-			Expect(op.PurgeObjects(ctx, s.Env(), rec)).To(Succeed())
+			Expect(op.PurgeObjects(ctx, s.Env(), heldAs(rec))).To(Succeed())
 			emptyIndex(ctx, logs)
 			Expect(dataObjects(rec)).To(ConsistOf(nullTails), "every head gone, the null version's tails left for the GC")
 			Expect(gcOIDs()).To(ConsistOf(nullTails), "the null version's tails queued, v1's released before and so not queued")
@@ -613,7 +613,7 @@ var _ = Describe("PurgeBypassGC", func() {
 			}
 			putVersion(ctx, "z", "z1", 1)
 
-			Expect(op.PurgeObjects(ctx, s.Env(), rec)).To(Succeed())
+			Expect(op.PurgeObjects(ctx, s.Env(), heldAs(rec))).To(Succeed())
 			emptyIndex(ctx, logs)
 			Expect(dataObjects(rec)).To(BeEmpty())
 			Expect(s.DeleteBucket(ctx, rec)).To(Succeed())
@@ -639,7 +639,7 @@ var _ = Describe("PurgeBypassGC", func() {
 				}
 			}
 
-			Expect(op.PurgeObjects(ctx, s.Env(), rec)).To(Succeed())
+			Expect(op.PurgeObjects(ctx, s.Env(), heldAs(rec))).To(Succeed())
 			settle(s)
 			for _, name := range later {
 				Expect(c.Object(testDataPool, "", versionHeadOID(name, "v1"))).To(BeNil(), "%s's version, past k", name)
@@ -659,7 +659,7 @@ var _ = Describe("PurgeBypassGC", func() {
 			copyObject(ctx, rec, "k", other, "copy")
 			Expect(tailOIDs(ctx, other, "copy")).To(Equal(shared), "the copy shares v1's tails")
 
-			Expect(s.PurgeBypassGC(ctx, rec)).To(Succeed())
+			Expect(s.PurgeBypassGC(ctx, heldAs(rec))).To(Succeed())
 			settle(s)
 			Expect(c.Object(testDataPool, "", versionHeadOID("k", "v1"))).To(BeNil(), "v1's head")
 			for _, oid := range shared {

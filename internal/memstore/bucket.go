@@ -103,11 +103,81 @@ func (s *Store) CreateBucket(_ context.Context, p op.CreateBucketParams) (*op.Bu
 	return copyBucket(&b.rec), nil
 }
 
-// DeleteBucketPurged implements op.BucketStore as DeleteBucket: the memory
-// store keeps no index to check.
-func (s *Store) DeleteBucketPurged(ctx context.Context, rec *op.BucketRecord) error {
+// ClaimRemoval implements op.BucketStore.
+func (s *Store) ClaimRemoval(_ context.Context, rec *op.BucketRecord) (*op.BucketRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, err := s.instance(rec)
+	if err != nil {
+		return nil, err
+	}
+	if b.rec.Version != rec.Version {
+		return nil, fmt.Errorf("bucket %s: %w", rec.Info.Bucket.Name, op.ErrConcurrentModification)
+	}
+	b.rec.Attrs = applyAttrs(b.rec.Attrs, map[string][]byte{op.RemovingAttr: op.NewRemovalClaim(s.newTag(), s.now())}, nil)
+	b.rec.Version.Ver++
+	return copyBucket(&b.rec), nil
+}
+
+// RenewRemoval implements op.BucketStore.
+func (s *Store) RenewRemoval(_ context.Context, rec *op.BucketRecord) (*op.BucketRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, err := s.guardInstance(rec)
+	if err != nil {
+		return nil, err
+	}
+	claim, due := op.RenewedRemovalClaim(rec.Attrs[op.RemovingAttr], s.now())
+	if !due {
+		return rec, nil
+	}
+	b.rec.Attrs = applyAttrs(b.rec.Attrs, map[string][]byte{op.RemovingAttr: claim}, nil)
+	b.rec.Version.Ver++
+	return copyBucket(&b.rec), nil
+}
+
+// ReleaseRemoval implements op.BucketStore.
+func (s *Store) ReleaseRemoval(_ context.Context, rec *op.BucketRecord) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, err := s.instance(rec)
+	if err != nil || !op.SameRemovalClaim(b.rec.Attrs[op.RemovingAttr], rec.Attrs[op.RemovingAttr]) {
+		return
+	}
+	b.rec.Attrs = applyAttrs(b.rec.Attrs, nil, []string{op.RemovingAttr})
+	b.rec.Version.Ver++
+}
+
+// refuseClaimed is ConcurrentModification for a bucket a removal has claimed,
+// until the claim is dead, when it is cleared for the caller to take the bucket.
+func (s *Store) refuseClaimed(b *bucket) error {
+	if claim, removing := b.rec.Attrs[op.RemovingAttr]; removing && !op.RemovalClaimDead(claim, s.now()) {
+		return fmt.Errorf("bucket %s is being removed: %w", b.rec.Info.Bucket.Name, op.ErrConcurrentModification)
+	}
+	b.rec.Attrs = applyAttrs(b.rec.Attrs, nil, []string{op.RemovingAttr})
+	return nil
+}
+
+// DeleteBucketPurged implements op.BucketStore as DeleteBucket under the
+// claim and the owner it is given: the memory store keeps no index to check.
+func (s *Store) DeleteBucketPurged(ctx context.Context, hold op.BucketHold, owner *meta.Owner) error {
+	rec, err := hold(ctx)
+	if err != nil {
+		return err
+	}
+	cur, err := s.GetBucketInstance(ctx, rec.Info.Bucket)
+	if err != nil {
+		return err
+	}
+	if !op.SameRemovalClaim(cur.Attrs[op.RemovingAttr], rec.Attrs[op.RemovingAttr]) || owner != nil && cur.Info.Owner.String() != owner.String() {
+		return op.ErrRemovalRaced
+	}
 	return s.DeleteBucket(ctx, rec)
 }
+
+// UnlinkRemovedBucket implements op.BucketStore: the owners' lists follow the
+// instances, so none names a bucket that is gone.
+func (*Store) UnlinkRemovedBucket(context.Context, meta.Owner, meta.BucketID) error { return nil }
 
 // RelistUnlisted implements op.BucketStore: the memory store leaves no
 // version unlisted.

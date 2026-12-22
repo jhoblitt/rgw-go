@@ -2,6 +2,7 @@ package driver_test
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"strconv"
 	"time"
@@ -274,6 +275,61 @@ func seedIndexEntry(c *fakerados.Cluster, indexPool, oid string, ent rgwcls.DirE
 		seedShardHeader(c, indexPool, oid, rgwcls.DirHeader{Stats: map[uint8]rgwcls.CategoryStats{}})
 	}
 	c.Object(indexPool, "", oid).Omap[ent.Key.Name] = encode(ent)
+}
+
+// heldAs is a purge's op.BucketHold that always answers rec.
+func heldAs(rec *op.BucketRecord) op.BucketHold {
+	return func(context.Context) (*op.BucketRecord, error) { return rec, nil }
+}
+
+// deletePurged is the end of a purge of rec, claimed as the purge claims it
+// first, and given an entry point when nothing names it.
+func deletePurged(ctx context.Context, s *driver.Store, rec *op.BucketRecord) error {
+	cur, err := s.GetBucketUncached(ctx, rec.Info.Bucket.Tenant, rec.Info.Bucket.Name)
+	if errors.Is(err, op.ErrNoSuchBucket) {
+		ep := meta.BucketEntryPoint{Bucket: rec.Info.Bucket, Owner: rec.Info.Owner, Linked: true}
+		if _, err = driver.WriteEntryPoint(s, ctx, ep, true, meta.ObjVersion{}, meta.ObjVersion{Ver: 1, Tag: "ep"}); err != nil {
+			return err
+		}
+		cur, err = s.GetBucketUncached(ctx, rec.Info.Bucket.Tenant, rec.Info.Bucket.Name)
+	}
+	if err != nil {
+		return err
+	}
+	if cur, err = s.ClaimRemoval(ctx, cur); err != nil {
+		return err
+	}
+	if err = s.DeleteBucketPurged(ctx, heldAs(cur), nil); err != nil {
+		s.ReleaseRemoval(ctx, cur)
+	}
+	return err
+}
+
+// purgeBucket is DELETE /admin/bucket of rec's bucket with purge-objects,
+// given first the entry point and the zonegroup it was seeded without.
+func purgeBucket(ctx context.Context, c *fakerados.Cluster, s *driver.Store, rec *op.BucketRecord) error {
+	b := rec.Info.Bucket
+	if c.Object(rookMetaPool, rookRoot, b.EntryPointOID()) == nil {
+		ep := meta.BucketEntryPoint{Bucket: b, Owner: rec.Info.Owner, CreationTime: rec.Info.CreationTime, Linked: true}
+		seedVersioned(c, b.EntryPointOID(), encode(ep), nil, meta.ObjVersion{Ver: 1, Tag: "ep"})
+	}
+	cur, err := s.GetBucketUncached(ctx, b.Tenant, b.Name)
+	if err != nil {
+		return err
+	}
+	if cur.Info.Zonegroup == "" {
+		cur.Info.Zonegroup = s.Env().Zone.ZoneGroup().ID
+		if err := s.PutBucketInfo(ctx, cur); err != nil {
+			return err
+		}
+	}
+	admin := meta.NewUserInfo()
+	admin.UserID = meta.UserID{ID: "admin"}
+	o := op.NewRemoveBucketAdmin()
+	o.Tenant, o.Bucket, o.PurgeObjects = b.Tenant, b.Name, true
+	return op.Run(ctx, o, &op.Request{Env: s.Env(), Identity: op.Identity{
+		User: &admin, Owner: meta.UserOwner(admin.UserID), OpMask: op.OpTypeAll, Caps: meta.Caps{"buckets": meta.CapAll},
+	}})
 }
 
 // linkAsRadosgw gives the bucket name to owner as radosgw's bucket link does,

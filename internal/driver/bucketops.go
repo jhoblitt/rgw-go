@@ -1,7 +1,6 @@
 package driver
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -600,17 +599,38 @@ const maxRemoveRetries = 20
 // shows"); rgw-go answers BucketNotEmpty (docs/differences.md, "A bucket
 // delete refuses a bucket whose index counts an entry no listing shows").
 func (s *Store) DeleteBucket(ctx context.Context, rec *op.BucketRecord) error {
-	return s.deleteBucket(ctx, rec, false)
+	return s.deleteBucket(ctx, rec, nil, nil)
 }
 
 // DeleteBucketPurged implements op.BucketStore as DeleteBucket for a bucket a
-// purge has emptied: the index check is skipped (checkIndexCount), so an
-// entry no listing shows goes with the index, as radosgw's removal leaves it
-// (docs/differences.md, "A bucket delete refuses a bucket whose index counts
-// an entry no listing shows").
-func (s *Store) DeleteBucketPurged(ctx context.Context, rec *op.BucketRecord) error {
-	return s.deleteBucket(ctx, rec, true)
+// purge has claimed (ClaimRemoval) and emptied, going on under that claim from
+// the bucket as hold reads it past the metadata cache, again before each page of
+// uploads and once they are aborted. The
+// index check is skipped (checkIndexCount), so an entry no listing shows goes
+// with the index, as radosgw's removal leaves it (docs/differences.md, "A
+// bucket delete refuses a bucket whose index counts an entry no listing
+// shows"). An entry point written or removed since that last read, and an
+// instance that no longer carries the claim or, with owner, names another, end
+// the removal with op.ErrRemovalRaced and the bucket as it was.
+func (s *Store) DeleteBucketPurged(ctx context.Context, hold op.BucketHold, owner *meta.Owner) error {
+	rec, err := hold(ctx)
+	if err != nil {
+		return err
+	}
+	if len(rec.Attrs[op.RemovingAttr]) == 0 {
+		return fmt.Errorf("%w: the purge of bucket %s holds no claim on it", op.ErrInternalError, rec.Info.Bucket.Name)
+	}
+	return s.deleteBucket(ctx, rec, hold, owner)
 }
+
+// UnlinkRemovedBucket implements op.BucketStore.
+func (s *Store) UnlinkRemovedBucket(ctx context.Context, owner meta.Owner, b meta.BucketID) error {
+	return op.FromRADOS(s.unlinkInstance(ctx, owner, b), op.ScopeBucket)
+}
+
+// errClaimLost marks a removal whose bucket changed hands: the instance no
+// longer carries its claim, or names another owner.
+var errClaimLost = errors.New("the bucket is no longer the removal's to remove")
 
 // errGenerationMoved marks a removal a reshard overtook: the bucket's index
 // moved past the generation checkIndexCount judged.
@@ -672,19 +692,55 @@ func (s *Store) restoreRemoval(ctx context.Context, cur, next *op.BucketRecord, 
 				slog.String("bucket", b.Name), slog.String("instance", b.ID), slog.Any("error", err))
 		}
 	}
-	if bytes.Equal(next.Attrs[op.RemovingAttr], cur.Attrs[op.RemovingAttr]) {
+	if sameClaim(next, cur) {
 		s.dropClaim(ctx, next)
 	}
 }
 
-// deleteBucket is DeleteBucket, with the index check unless purged.
-func (s *Store) deleteBucket(ctx context.Context, rec *op.BucketRecord, purged bool) error {
-	cur, lerr := s.GetBucketInstance(ctx, rec.Info.Bucket)
-	if errors.Is(lerr, op.ErrNoSuchBucket) {
-		return fmt.Errorf("%w: %w", op.ErrNoSuchKey, lerr)
+// removalStill is what a removal of claimed judges its instance by, read again
+// past another write to it (removeCurrentInstance). The purge's must carry its
+// claim and, with owner, name it.
+//
+// Any other removal's must be at the index generation it counted, name the
+// owner it did, and be claimed: a link or a chown that took a dead claim over
+// (op.RemovalClaimDead) leaves none, and the bucket is then its new owner's. A
+// second removal's claim does not stop the first, which would put back the name
+// under the second, while the index still counts nothing.
+func (s *Store) removalStill(ctx context.Context, claimed *op.BucketRecord, purged bool, owner *meta.Owner) func(*op.BucketRecord) error {
+	if purged {
+		return func(next *op.BucketRecord) error {
+			if !sameClaim(next, claimed) || owner != nil && next.Info.Owner.String() != owner.String() {
+				return errClaimLost
+			}
+			return nil
+		}
 	}
-	if lerr != nil {
-		return lerr
+	return func(next *op.BucketRecord) error {
+		switch counted := claimed.Info.Layout.Current; {
+		case next.Info.Layout.Current.Gen != counted.Gen:
+			return errGenerationMoved
+		case len(next.Attrs[op.RemovingAttr]) == 0 || next.Info.Owner.String() != claimed.Info.Owner.String():
+			return errClaimLost
+		case !sameClaim(next, claimed) && s.checkIndexCount(ctx, next, counted) != nil:
+			return errClaimLost
+		}
+		return nil
+	}
+}
+
+// deleteBucket is DeleteBucket, or with a purge's hold DeleteBucketPurged,
+// whose owner is then owner.
+func (s *Store) deleteBucket(ctx context.Context, rec *op.BucketRecord, hold op.BucketHold, owner *meta.Owner) error {
+	cur, purged := rec, hold != nil
+	if !purged {
+		var lerr error
+		cur, lerr = s.GetBucketInstance(ctx, rec.Info.Bucket)
+		if errors.Is(lerr, op.ErrNoSuchBucket) {
+			return fmt.Errorf("%w: %w", op.ErrNoSuchKey, lerr)
+		}
+		if lerr != nil {
+			return lerr
+		}
 	}
 	b := cur.Info.Bucket
 	if !s.zone.ZoneGroup.Equals(cur.Info.Zonegroup) {
@@ -701,7 +757,7 @@ func (s *Store) deleteBucket(ctx context.Context, rec *op.BucketRecord, purged b
 			return err
 		}
 	}
-	n, err := s.abortMultiparts(ctx, cur)
+	n, err := s.abortMultiparts(ctx, cur, hold)
 	if err != nil {
 		return err
 	}
@@ -709,15 +765,19 @@ func (s *Store) deleteBucket(ctx context.Context, rec *op.BucketRecord, purged b
 		slog.WarnContext(ctx, "aborted incomplete multipart uploads", slog.String("bucket", b.Name), slog.Int("count", n))
 	}
 	listed := cur.Info.Layout.Current
-	if !purged {
+	if purged {
+		var herr error
+		if cur, herr = hold(ctx); herr != nil {
+			return herr
+		}
+	} else {
 		if aerr := s.awaitIndexCompletions(ctx, b); aerr != nil {
 			return aerr
 		}
-	}
-	if cur, lerr = s.claimRemoval(ctx, cur); lerr != nil {
-		return lerr
-	}
-	if !purged {
+		var lerr error
+		if cur, lerr = s.claimRemoval(ctx, cur); lerr != nil {
+			return lerr
+		}
 		if cerr := s.checkIndexCount(ctx, cur, listed); cerr != nil {
 			s.dropClaim(context.WithoutCancel(ctx), cur)
 			return cerr
@@ -729,10 +789,9 @@ func (s *Store) deleteBucket(ctx context.Context, rec *op.BucketRecord, purged b
 	// failing for an ended request would leave the entry point while the
 	// instance went.
 	rctx := context.WithoutCancel(ctx)
-	var hold *meta.IndexLayoutGen
+	counted := cur.Info.Layout.Current
+	still := s.removalStill(rctx, cur, purged, owner)
 	if !purged {
-		counted := cur.Info.Layout.Current
-		hold = &counted
 		if next, herr := s.heldGeneration(rctx, b, counted); errors.Is(herr, errGenerationMoved) {
 			return s.refuseMoved(rctx, cur, next, nil, counted)
 		} else if herr != nil {
@@ -741,8 +800,11 @@ func (s *Store) deleteBucket(ctx context.Context, rec *op.BucketRecord, purged b
 		}
 	}
 	var taken *entryPoint
-	e, err := s.readEntryPoint(rctx, b.Tenant, b.Name)
+	e, err := s.readEntryPointFrom(rctx, b.Tenant, b.Name, purged)
 	switch {
+	case purged && (errors.Is(err, op.ErrNoSuchBucket) || err == nil && e.v.read != cur.EPVersion):
+		s.dropClaim(rctx, cur)
+		return op.ErrRemovalRaced
 	case err != nil:
 		if !errors.Is(err, op.ErrNoSuchBucket) {
 			slog.ErrorContext(rctx, "could not read the bucket entry point; leaving it", slog.String("bucket", b.Name), slog.Any("error", err))
@@ -755,9 +817,14 @@ func (s *Store) deleteBucket(ctx context.Context, rec *op.BucketRecord, purged b
 		taken = e
 	}
 	prev := cur
-	if cur, err = s.removeCurrentInstance(rctx, cur, hold); errors.Is(err, errGenerationMoved) {
-		return s.refuseMoved(rctx, prev, cur, taken, *hold)
-	} else if err != nil {
+	cur, err = s.removeCurrentInstance(rctx, cur, still)
+	switch {
+	case errors.Is(err, errGenerationMoved):
+		return s.refuseMoved(rctx, prev, cur, taken, counted)
+	case errors.Is(err, errClaimLost):
+		s.restoreRemoval(rctx, prev, cur, taken)
+		return op.ErrRemovalRaced
+	case err != nil:
 		s.restoreRemoval(rctx, prev, nil, taken)
 		return err
 	}
@@ -809,12 +876,12 @@ func (s *Store) removeLCEntry(ctx context.Context, rec *op.BucketRecord) {
 // read with and, when another write changed it since, reads it again from
 // RADOS and retries, returning the record it removed under. The read skips
 // the metadata cache, which keeps the version the removal lost to until the
-// writer's notify arrives. An instance already gone is no failure. With hold
-// set, an instance read again whose index is no longer that generation is
-// not removed: it is returned with errGenerationMoved. Every write of the
-// instance changes its version, a reshard's commit, which names the new
-// generation, included, so the removal's version check fails on it.
-func (s *Store) removeCurrentInstance(ctx context.Context, cur *op.BucketRecord, hold *meta.IndexLayoutGen) (*op.BucketRecord, error) {
+// writer's notify arrives. An instance already gone is no failure. An instance
+// read again that still refuses is not removed: it is returned with still's
+// error. Every write of the instance changes its version, a reshard's commit,
+// which names the new generation, included, so the removal's version check
+// fails on it.
+func (s *Store) removeCurrentInstance(ctx context.Context, cur *op.BucketRecord, still func(next *op.BucketRecord) error) (*op.BucketRecord, error) {
 	for range maxRemoveRetries {
 		err := s.removeInstance(ctx, cur.Info.Bucket, &objv{read: cur.Version})
 		if !errors.Is(err, op.ErrConcurrentModification) {
@@ -827,8 +894,8 @@ func (s *Store) removeCurrentInstance(ctx context.Context, cur *op.BucketRecord,
 		if rerr != nil {
 			return nil, rerr
 		}
-		if hold != nil && next.Info.Layout.Current.Gen != hold.Gen {
-			return next, errGenerationMoved
+		if serr := still(next); serr != nil {
+			return next, serr
 		}
 		cur = next
 	}

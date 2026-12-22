@@ -1106,10 +1106,8 @@ var _ = Describe("MetadataStore", func() {
 			got, err := s.GetBucketInstance(ctx, plain.Info.Bucket)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(got.Attrs).To(HaveKey(op.RenameIntentAttr), "the stored record stays")
-			rec = *got
-			rec.Attrs = maps.Clone(got.Attrs)
-			rec.Attrs[op.RemovingAttr] = []byte("claim")
-			Expect(s.PutBucketInfo(ctx, &rec)).To(Succeed())
+			_, err = s.ClaimRemoval(ctx, got)
+			Expect(err).NotTo(HaveOccurred())
 			data, _ = instDoc(ctx, key, func(bi *meta.BucketCompleteInfo) { bi.Info.RequesterPays = false })
 			Expect(s.Put(ctx, "bucket.instance", key, op.MetadataEntry{Data: data}, op.PutMetadataOptions{})).To(MatchError(op.ErrConcurrentModification))
 		})

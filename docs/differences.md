@@ -828,11 +828,39 @@ review and verified against the tree.
     the entry rewritten.
   - Removing a user with purge-data leaves a bucket the user's bucket list
     names when the bucket now belongs to another owner, where radosgw
-    removes the listed bucket whoever owns it. Known gap: the owner is read
-    through the metadata cache, so a gateway that has not handled the cache
-    notify of a link to a new owner removes the bucket and its objects, and
-    so does one whose read came just before the link. Plan task F52 closes
-    it.
+    removes the listed bucket whoever owns it. The owner is judged on the
+    instance and on the entry point, read past the metadata cache, before
+    the purge and again before each page of it, and the user's removal goes
+    on to the next bucket when either names another owner. rgw-go's own link
+    and chown of the bucket are refused while the purge holds it ("An admin
+    purge claims its bucket first"). radosgw's and radosgw-admin's know no
+    claim, so one that lands during the purge loses at most the page in
+    hand: 1000 listed objects, or 1000 of the uploads a purge aborts before
+    or after them.
+  - The same removal takes an entry whose bucket is gone, its name and its
+    instance, off the list, where radosgw answers NoSuchUser each time, so
+    the user stays (docs/ceph-upstream-bugs.md, "A stale bucket list entry
+    blocks a user's removal for good"). A bucket of the user's that the entry
+    names by its id and its name does not load is left, with the user, and
+    the removal answers NoSuchUser and logs a warning that names the bucket
+    and its id. A removal that died after it took the name leaves one, and so
+    does radosgw's rename until it is done, whose new name, in any owner's
+    list, loads the same index and objects. Telling the two apart takes a read
+    of every entry point, which a link of the bucket by its id makes. The way
+    out is that link, then the user's removal again:
+    - The link answers 409 ConcurrentModification until the dead removal's
+      claim is 10 minutes old ("An admin purge claims its bucket first").
+    - It answers 409 BucketAlreadyExists when another bucket has taken the
+      name. Link by the id with an unused `new-bucket-name` then.
+    - When that answers BucketAlreadyExists too, another name loads the bucket:
+      a radosgw rename stopped before it removed the old instance. The bucket
+      is the new name's, so remove only the old instance, never its index or
+      objects. On Squid, `DELETE /admin/metadata/bucket.instance?key=<old
+      name>:<bucket id>` does it. On Tentacle that request answers success and
+      removes nothing, which leaves `rados -p <pool> -N root rm
+      .bucket.meta.<old name>:<bucket id>`, in the zone's `domain_root` pool and
+      namespace, for a bucket without a tenant, and then a restart of the
+      gateways. Nobody has run the `rados rm`.
   - radosgw writes a user's email index after the user, over whatever it
     holds unless the write is exclusive, so two concurrent writes giving
     one email to two users both store it and the index names the last, and
@@ -1125,10 +1153,10 @@ review and verified against the tree.
     before fails its guarded write of the record, having changed nothing
     of the bucket, a rename that reads it after refuses the bucket with 409
     ConcurrentModification, and a rename record written first fails the
-    removal's write and is then found. A purge, by `purge-objects` or
-    `bypass-gc`, deletes the bucket's objects before that first write, so a
-    rename that records itself during the purge goes on with the objects
-    the purge deleted gone, and the removal then refuses. Each removal
+    removal's write and is then found. A link and a chown contend for the
+    same write, and refuse a bucket that carries the xattr with 409
+    ConcurrentModification. A purge writes it before it deletes anything
+    ("An admin purge claims its bucket first"). Each removal
     writes a value of its own into the xattr. A removal that loses the
     bucket's entry point to another write after its first write answers
     409 ConcurrentModification, an S3 DeleteBucket included, as the bucket
@@ -1381,6 +1409,71 @@ review and verified against the tree.
     cannot see it (docs/ceph-upstream-bugs.md, "radosgw's admin bucket
     removal never recognizes a forwarded request"); rgw-go forwards
     nothing (Multisite).
+- **An admin purge claims its bucket first, and decides on the record
+  RADOS holds.** `DELETE /admin/bucket` with `purge-objects` or
+  `bypass-gc`, and `DELETE /admin/user` with `purge-data`, read the bucket
+  past the metadata cache, and claim it before they delete anything, with
+  the xattr a removal of an empty bucket claims it with
+  (`user.rgw.rgw-go-removing`, "Bucket link and unlink write differently
+  from radosgw"), under the version they judged; a claim that loses to
+  another write judges the bucket again. Before each page of 1000, of objects
+  and of the uploads they abort, and with every delete of the page before done,
+  they read the entry point and the instance again and go on with what they
+  say, so a bucket versioned or resharded since is purged as it is now, and
+  stop when the name loads another bucket, when the claim is no longer theirs,
+  or, for a user's removal, when either names another owner. radosgw's removal
+  reads the bucket through its cache, once, and holds it by nothing
+  ([rgw_sal_rados.cc:350-393](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L350-L393),
+  [rgw_sal_rados.cc:367-410](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L367-L410)).
+  - A purge that stops answers its error, clears its claim and leaves what
+    it has not deleted.
+  - A purge that dies with its gateway leaves the claim. The bucket still
+    serves S3 requests, its configuration writes included, and a removal of
+    it, by any gateway, takes the claim over at once. A link, a rename, an
+    adoption and a metadata put of it answer 409 ConcurrentModification until
+    the claim has gone 10 minutes without being renewed, and then take the
+    bucket, clearing the claim. The metadata puts are those of the bucket's
+    instance and of its entry point. The claim carries the time, and a purge that
+    runs renews it between pages once it is a minute old. A gateway's clock
+    decides only how long the bucket waits: a purge that was alive but slower
+    than that finds its claim gone before its next page, and before it removes
+    the instance, and stops with 409 ConcurrentModification, so it too deletes
+    no more than the page in hand. radosgw and radosgw-admin do not read the
+    claim.
+  - A removal that dies after it took the name leaves an instance no name
+    loads. A link by its bucket id gives it back its name, or a new one when
+    another bucket has taken it, once the claim is that old, and the bucket can
+    then be removed ("The admin user routes answer store failures, and keep the
+    account users index clean").
+  - A radosgw rename that stopped after it wrote the new name's entry point
+    leaves two names that load one index and its objects (docs/ceph-upstream-bugs.md,
+    "radosgw's failed bucket rename leaves the old name to the old owner").
+    Known gap: a purge by the old name, or of the old owner while the list it
+    read names the bucket, removes the objects and the index of both, as
+    radosgw's does. Plan task F54 closes it. A retry of the same
+    rename with radosgw-admin finishes it; make it before a purge.
+  - A claim without a time was left by an rgw-go from before claims carried
+    one, and does not age: a removal of that version does not look for its
+    claim before it removes the instance, so taking the bucket from one that
+    still runs would lose it. A removal takes such a claim over. To keep the
+    bucket instead, once no gateway of that version runs, remove the xattr from
+    the instance's object in the zone's `domain_root` pool and namespace, for a
+    bucket without a tenant `rados -p <pool> -N root rmxattr
+    .bucket.meta.<name>:<bucket id> user.rgw.rgw-go-removing`, then restart the
+    gateways or wait out `rgw_cache_expiry_interval`. The rmxattr moves no
+    version of the instance, so a radosgw that still caches the record writes
+    the claim back with a configuration change of the bucket; look for the
+    xattr again after the restart. An rgw-go gateway's write compares the claim
+    its record carries with the stored one, and is made again on a fresh record
+    when they differ. Not run on a cluster.
+  - Of two purges of one bucket the later takes the claim over, and the
+    earlier stops at its next page, answering 409 ConcurrentModification, or
+    404 NoSuchBucket or NoSuchKey once the bucket is gone.
+  - A link or a chown of radosgw's during a removal by bucket name does not
+    stop it: the request names the bucket, not its owner. An entry point
+    written between the last read and the bucket's own removal answers 409
+    ConcurrentModification, with the bucket, empty by then, kept, as does an
+    owner changed by then for a user's removal.
 - **The admin bucket removal with bypass-gc deletes every tail, and with a
   bound.** `DELETE /admin/bucket?bypass-gc=true` deletes the bucket's
   object data directly instead of queueing it for garbage collection, as
@@ -1722,7 +1815,9 @@ review and verified against the tree.
     which would leave that bucket without its name, and for a new entry
     point whose instance another name loads, which would give one bucket's
     index and data two names; and 409 ConcurrentModification while a live
-    rename or a removal holds the bucket. radosgw writes the entry point
+    rename or a removal holds the bucket. A put over a removal's dead claim
+    clears it from the instance before it writes the entry point ("An admin
+    purge claims its bucket first"). radosgw writes the entry point
     the document gives. The owner's list follows the entry point written: a
     linked one is in its owner's list and an unlinked one is not, and a
     retry of a put that stopped after the write completes the list, where
@@ -1740,9 +1835,11 @@ review and verified against the tree.
     A stored instance keeps its marker, its index layout, its explicit
     placement and placement rule, as radosgw keeps the last two, and the
     attrs rgw-go keeps for itself, `user.rgw.rgw-go-rename` and
-    `user.rgw.rgw-go-removing`, which a document cannot write; a document
-    changing the marker, the shard count, the hash type or the index type,
-    or turning object lock off, answers 400 InvalidArgument, where radosgw
+    `user.rgw.rgw-go-removing`, which a document cannot write, but for a dead
+    removal's claim, which the put clears ("An admin purge claims its bucket
+    first"); a document changing the marker, the shard count, the hash type or
+    the index type, or turning object lock off, answers 400 InvalidArgument,
+    where radosgw
     writes it, re-sharding the index under its entries. A new instance whose
     shard count is above 65521 answers 400 InvalidArgument too, where
     radosgw stores it and then names that many index shards ("A new bucket
@@ -8763,7 +8860,7 @@ differ, rgw-go does the following.
   - The admin removal with `purge-objects`, and the user removal with
     `purge-data`, list again every recorded version before they list the
     bucket, whatever the age of its record, since they remove everything,
-    and so remove it with its head and tails (`PurgeBucket`,
+    and so remove it with its head and tails (`removePurged`,
     `internal/op/adminpurge.go`). Their reader fences and cancels each DEL
     pending on a recorded version's data entry whatever its age, since the
     purge removes the version: the rule that leaves a removal that may still
