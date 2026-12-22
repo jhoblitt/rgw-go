@@ -1579,16 +1579,28 @@ var _ = Describe("the OLH head operations", func() {
 			Entry("the OLH tag changed", func() { head().Xattrs[meta.AttrOLHIDTag] = []byte("another") }),
 		)
 
-		DescribeTable("clears the index after a removal that fails otherwise, as clear_olh does",
-			func(ctx SpecContext, stage func()) {
+		It("clears the index of a head already gone", func(ctx SpecContext) {
+			olhHead("10", info("v1", false), nil)
+			st := state()
+			c.Remove(testDataPool, "", oid)
+			Expect(s.ClearOLHHeadForTest(ctx, idx, st, 10)).To(Succeed())
+			Expect(idx.Methods()).To(Equal([]string{"clear"}))
+		})
+
+		DescribeTable("is ECANCELED, leaving the index, after a removal that failed or may have landed",
+			func(ctx SpecContext, errno syscall.Errno) {
 				olhHead("10", info("v1", false), nil)
 				st := state()
-				stage()
-				Expect(s.ClearOLHHeadForTest(ctx, idx, st, 10)).To(Succeed())
-				Expect(idx.Methods()).To(Equal([]string{"clear"}))
+				c.FailNextWrite(testDataPool, "", oid, errno)
+				err := s.ClearOLHHeadForTest(ctx, idx, st, 10)
+				Expect(err).To(MatchError(radosclient.ErrCanceled))
+				var re *radosclient.Error
+				Expect(errors.As(err, &re)).To(BeTrue(), "the removal's own failure")
+				Expect(re.Errno).To(BeEquivalentTo(errno))
+				Expect(idx.Calls).To(BeEmpty())
 			},
-			Entry("a head already gone", func() { c.Remove(testDataPool, "", oid) }),
-			Entry("an I/O error", func() { c.FailNextWrite(testDataPool, "", oid, syscall.EIO) }),
+			Entry("an I/O error", syscall.EIO),
+			Entry("an op past its deadline", syscall.ETIMEDOUT),
 		)
 
 		It("returns the index clear's failure", func(ctx SpecContext) {

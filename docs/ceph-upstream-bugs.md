@@ -17787,9 +17787,9 @@ Every new entry adds its row to this table, in document order.
     The write answers success while the head still names the version
     whose unlink led to the clear.
 - **Releases:** Squid and Tentacle, checked at v19.2.7 and v20.2.4.
-- **rgw-go:** reproduces it: `clearOLHHead` (`internal/driver/olh_head.go`)
-  clears the index after any removal failure but ECANCELED, logging one
-  other than not found, pinned in `internal/driver/olh_head_test.go`.
+- **rgw-go:** does not have it since phase 2 Task C18: `clearOLHHead`
+  (`internal/driver/olh_head.go`) clears the index only after a head removal
+  that landed or found no head.
 - **Upstream:** pending; prior art not searched.
 - **Found:** phase 2 Task V4, 2026-10-15, implementing `clear_olh`;
   derived from the source, not reproduced.

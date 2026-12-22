@@ -14371,6 +14371,19 @@ does the following.
   A read of a versioned key runs this replay, retry included, when it
   meets a pending modification, and so do the versioned writes and
   deletes.
+- **A clear whose head removal fails leaves the index alone.** `clear_olh`
+  clears the key's OLH entry from the index after any failure of the head's
+  removal but ECANCELED ([rgw_rados.cc:8614-8633](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8614-L8633),
+  [rgw_rados.cc:9360-9379](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9360-L9379)),
+  and with it the link of a write that landed on that head meanwhile
+  (docs/ceph-upstream-bugs.md, "[radosgw's clear_olh clears the
+  index's OLH entry after a failed head
+  removal](ceph-upstream-bugs.md#radosgws-clear_olh-clears-the-indexs-olh-entry-after-a-failed-head-removal)").
+  rgw-go clears the index only after a removal that landed or found no head
+  (`clearOLHHead`, `internal/driver/olh_head.go`). After one that failed, or
+  whose outcome is unknown, it answers as after a refused one: the delete
+  succeeds, and the head and the entry stay, with the log that names the
+  clear, until a later write or delete of the key replays it.
 - **A replay compares each link with the epoch of the last link it took.**
   At both floors `apply_olh_log` compares every LINK_OLH it replays with
   the epoch it decoded once from the head's `olh.ver`, and takes one whose

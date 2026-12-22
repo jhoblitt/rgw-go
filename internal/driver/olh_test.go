@@ -680,10 +680,34 @@ var _ = Describe("the versioned link and unlink", func() {
 			settled(shard, "v2", "v1", "v2")
 		})
 
-		It("lands the links after an OLH cleared despite a failed head removal, whose log starts again below olh.ver", func(ctx SpecContext) {
+		It("keeps the index's OLH entry after a failed head removal, and the next replay finishes the clear", func(ctx SpecContext) {
+			for _, writer := range []bool{false, true} {
+				put(ctx, "v1")
+				fc.fail("obj_check_attrs_prefix", 1, syscall.EIO)
+				Expect(unlink(ctx, "v1", driver.OLHUnlink{})).To(Succeed())
+				Expect(olhHead()).NotTo(BeNil(), "the head stays")
+				_, ok := c.OLHEntry(rookIndexPool, "", shard, "k")
+				Expect(ok).To(BeTrue(), "and the entry with it, whose log holds the clear")
+				if writer {
+					put(ctx, "v2")
+					settled(shard, "v2", "v2")
+					Expect(unlink(ctx, "v2", driver.OLHUnlink{})).To(Succeed())
+				} else {
+					Expect(update(ctx)).To(Succeed())
+				}
+				Expect(olhHead()).To(BeNil())
+				_, ok = c.OLHEntry(rookIndexPool, "", shard, "k")
+				Expect(ok).To(BeFalse())
+			}
+		})
+
+		It("lands the links after radosgw cleared an OLH despite a failed head removal, whose log starts again below olh.ver", func(ctx SpecContext) {
 			put(ctx, "v1")
 			fc.fail("obj_check_attrs_prefix", 1, syscall.EIO)
-			Expect(unlink(ctx, "v1", driver.OLHUnlink{})).To(Succeed(), "clear_olh clears the index after the head removal's failure")
+			Expect(unlink(ctx, "v1", driver.OLHUnlink{})).To(Succeed())
+			rgw := newRGWWriter(c, s, rec, denc.Tentacle, "v1")
+			rgw.ReadHead(ctx)
+			Expect(rgw.ClearIndex(ctx)).To(Succeed())
 			Expect(olhHead()).NotTo(BeNil(), "the head stays")
 			Expect(olhVer()).To(Equal("3"))
 			_, ok := c.OLHEntry(rookIndexPool, "", shard, "k")

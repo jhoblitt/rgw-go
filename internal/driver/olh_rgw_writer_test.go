@@ -246,6 +246,14 @@ func (w *rgwWriter) Run(ctx context.Context) {
 	}
 }
 
+// ClearIndex is bucket_index_clear_olh, which clear_olh also sends after a
+// head removal that failed with anything but ECANCELED
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8382-L8396 at v19.2.7).
+func (w *rgwWriter) ClearIndex(ctx context.Context) error {
+	c := rgwcls.ClearOLHOp{Key: rgwcls.ObjKey{Name: w.key.Name}, OLHTag: string(w.head.Attrs[meta.AttrOLHIDTag])}
+	return w.shardWrite(ctx, func(op *radosclient.WriteOp) { rgwcls.ClearOLH(op, c, w.rel) })
+}
+
 // parseVer is olh.ver as the OSD's u64 compare and apply_olh_log's
 // strict_strtoll read it: the number, 0 when absent or not a number.
 func parseVer(b []byte) uint64 {

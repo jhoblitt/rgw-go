@@ -815,9 +815,13 @@ func (s *Store) settleOLHRefusal(ctx context.Context, idx olhIndex, head *op.Obj
 // which removes an OLH left with no version: it expires head's old pending
 // attrs, removes the head under its OLH tag, olh.ver equal to ver and no
 // pending attr, then clears the name's OLH entry from the index. A removal
-// those guards refuse is ECANCELED, the index left alone; a removal that
-// fails otherwise, the head gone included, still clears the index, as
-// clear_olh does (docs/ceph-upstream-bugs.md). The decimal ver is the bytes
+// those guards refuse is ECANCELED, the index left alone, and so is one that
+// fails otherwise or whose outcome is unknown: the head may still be there,
+// and a writer's link that landed on it since would go with the entry. The
+// log stays, and the next replay carries out the clear. clear_olh clears the
+// index after any failure but ECANCELED (docs/ceph-upstream-bugs.md,
+// "radosgw's clear_olh clears the index's OLH entry after a failed head
+// removal"). A head already gone still clears it. The decimal ver is the bytes
 // radosgw's u64 compare matches, as an apply writes olh.ver.
 //
 // data is that head, as read, holds null data the caller leaves to the
@@ -848,8 +852,9 @@ func (s *Store) clearOLHHead(ctx context.Context, idx olhIndex, head *op.ObjectS
 		return err
 	}
 	if err != nil && !errors.Is(err, radosclient.ErrNotFound) {
-		slog.WarnContext(ctx, "olh head removal failed; clearing its index entry regardless, as radosgw does",
+		slog.WarnContext(ctx, "olh head removal failed; leaving its index entry to the next replay",
 			slog.String("bucket", head.Bucket.Info.Bucket.Name), slog.String("key", head.Key.Name), slog.Any("error", err))
+		return fmt.Errorf("removing the olh head of %s/%s: %w: %w", head.Bucket.Info.Bucket.Name, head.Key.Name, radosclient.ErrCanceled, err)
 	}
 	if err = idx.clear(ctx, head); err != nil {
 		return fmt.Errorf("clearing the olh index entry of %s/%s: %w", head.Bucket.Info.Bucket.Name, head.Key.Name, err)
