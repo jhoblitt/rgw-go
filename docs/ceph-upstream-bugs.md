@@ -433,6 +433,7 @@ its checks against the source at a named tag.
 | [radosgw parses a POST form's preamble as its first part's header lines](#radosgw-parses-a-post-forms-preamble-as-its-first-parts-header-lines) | pending | pending | ✓ |
 | [radosgw cuts a POST form header line longer than its read window and reads the rest as another header line](#radosgw-cuts-a-post-form-header-line-longer-than-its-read-window-and-reads-the-rest-as-another-header-line) | pending | pending | ✓ |
 | [radosgw reads the part after a padded POST form delimiter without its headers](#radosgw-reads-the-part-after-a-padded-post-form-delimiter-without-its-headers) | pending | pending | ✓ |
+| [radosgw appends CRLF, or the closing boundary, to a POST upload just short of rgw_max_chunk_size](#radosgw-appends-crlf-or-the-closing-boundary-to-a-post-upload-just-short-of-rgw_max_chunk_size) | [#85478](https://tracker.ceph.com/issues/85478) | [ceph/ceph#75772](https://github.com/ceph/ceph/pull/75772) | ✓ |
 | [radosgw answers a website GET of an object with a redirect location twice](#radosgw-answers-a-website-get-of-an-object-with-a-redirect-location-twice) | [#83793](https://tracker.ceph.com/issues/83793) | [ceph/ceph#74600](https://github.com/ceph/ceph/pull/74600) | ✓ |
 | [radosgw's website file test decodes the key a second time](#radosgws-website-file-test-decodes-the-key-a-second-time) | pending | pending | ✓ |
 | [radosgw stores a POST upload's x-amz-website-redirect-location with its CR and LF and sends it raw](#radosgw-stores-a-post-uploads-x-amz-website-redirect-location-with-its-cr-and-lf-and-sends-it-raw) | pending | pending | ✓ |
@@ -26607,6 +26608,69 @@ Every new entry adds its row to this table, in document order.
 - **Found:** phase 2 task BC-29's fix round, 2026-10-21, taking RFC 2046's
   transport padding after the task's review. Derived from the source, not
   reproduced.
+
+## radosgw appends CRLF, or the closing boundary, to a POST upload just short of rgw_max_chunk_size
+
+- **Kind:** defect, data corruption, not security-relevant: it changes only
+  the sender's own upload. Reproduced on v20.2.6, on a disposable cluster;
+  derived from the source at v19.2.7 and v20.2.4.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's; the reader
+  is identical at the two tags.
+  - `read_with_boundary` receives only when it holds fewer than `max` bytes
+    ([rgw_rest.cc:1228-1240](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L1228-L1240),
+    [rgw_rest.cc:1228-1240](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L1228-L1240)),
+    but `index_of` finds a boundary only when it lies whole in the bytes
+    held, and looks for it past `max`, up to `max`, 2 and the boundary's
+    length
+    ([rgw_rest.cc:1192-1219](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L1192-L1219),
+    [rgw_rest.cc:1192-1219](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L1192-L1219)).
+  - So when at least `max` bytes are held, and a boundary runs past their
+    end, it is not found and nothing more is received. The read returns
+    `max` bytes, whatever part of the CRLF and the delimiter they end with
+    ([rgw_rest.cc:1242-1254](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L1242-L1254),
+    [rgw_rest.cc:1242-1254](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L1242-L1254)),
+    and the next read returns the rest as data. When they end inside the
+    boundary, the next read holds only its rest, which never matches, so what
+    follows is stored too, to the next part's delimiter or the body's end.
+  - How many bytes are held when the file's data starts decides which files
+    are hit. Call `rgw_max_chunk_size` M, and the length of `--` and the
+    boundary B. A header line's read fills the buffer to M+2+B bytes, and
+    only when it holds fewer than M. When the blank line's read filled it,
+    M+B bytes are left after it, so a delimiter that starts at M-1 or later
+    does not lie whole in them. A file of M bytes is still read right, as the
+    next read finds the delimiter at its start. When the last header line's
+    read filled it, and that line is at most B bytes long, the blank line's
+    read does not, and fewer are left.
+- **Trigger:** an S3 POST object whose file is just short of
+  `rgw_max_chunk_size`, 4194304 by default.
+  - Run on v20.2.6, with `Content-Type: application/octet-stream` as the file
+    part's last header line and a B of 46: files of 4194263, 4194300 and
+    4194301 bytes answer 204 and are stored with 52 bytes more, CRLF, the
+    close delimiter and its CRLF; files of 4194302 and 4194303 with CRLF.
+    Files of 4194262 and 4194304 are stored as sent. curl 8.18.0's own form,
+    a B of 48, gave the same there: 54 bytes more for files of 4194263 and
+    4194300, CRLF for 4194303, and 4194262 and 4194304 as sent.
+  - Derived, by running `index_of`, `is_crlf` and `read_with_boundary` as
+    they stand at v19.2.7 and v20.2.4 outside radosgw, with the same header
+    line: every length from 4194263 to 4194303 is hit at both tags for a B of
+    40, WebKit's, 42, 46 and 48, curl's; none for a B of 38 or 39; and only
+    4194303 for a B of 24, 32 or 70. With no `Content-Type` line and a B of
+    46 or 48, only 4194303 is hit.
+  - By reading, a form field of such a length ends without its boundary, and
+    the form is refused.
+- **Impact:** the object is stored with bytes the client did not put in its
+  file, and the client is told it succeeded.
+- **Releases:** v19.2.7, v20.2.4 and v20.2.6, whose reader differs from
+  v20.2.4's only in calls that count its reads.
+- **rgw-go:** differs: its form reader (`formReader`,
+  `internal/s3/postform.go`) is its own, and gives such a file as sent; a
+  spec reads files of every length beside its own buffer's.
+- **Upstream:** we filed [#85478](https://tracker.ceph.com/issues/85478),
+  which asks for backports to squid, tentacle and umbrella. The fix,
+  [ceph/ceph#75772](https://github.com/ceph/ceph/pull/75772), is an open
+  draft on top of [ceph/ceph#74603](https://github.com/ceph/ceph/pull/74603).
+- **Found:** 2026-12-22, by running POST uploads of lengths beside
+  `rgw_max_chunk_size` against radosgw.
 
 ## radosgw answers a website GET of an object with a redirect location twice
 

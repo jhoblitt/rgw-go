@@ -322,6 +322,35 @@ var _ = Describe("formReader delimiters", func() {
 		Entry("a run of CRs and LFs", "\r\r\n\r\n\n\r"),
 	)
 
+	// radosgw stores a file just short of rgw_max_chunk_size with the
+	// delimiter's CRLF, or all of it, at its end (docs/ceph-upstream-bugs.md,
+	// "radosgw appends CRLF, or the closing boundary, to a POST upload just
+	// short of rgw_max_chunk_size").
+	DescribeTable("reads a file back byte-identical whatever its length is beside a window's",
+		func(window int) {
+			const maxLine = 1024
+			for n := window - 2*formMaxPadding; n <= window+8; n++ {
+				data := strings.Repeat("d", n)
+				for _, parts := range [][]string{
+					{formFieldPart("key", "k"), formFilePart("f", data)},
+					{formFieldPart("key", "k"), formFilePart("f", data), formFieldPart("after", "x")},
+				} {
+					body := formOf(parts...)
+					for name, r := range map[string]io.Reader{
+						"whole": strings.NewReader(body), "half of each read": iotest.HalfReader(strings.NewReader(body)),
+					} {
+						got, err := readWholeForm(r, formCT, maxLine)
+						Expect(err).NotTo(HaveOccurred(), "%d bytes, %s", n, name)
+						Expect(got.file).To(Equal(data), "%d bytes, %s: read %d", n, name, len(got.file))
+					}
+				}
+			}
+		},
+		Entry("rgw_max_chunk_size", 1024),
+		Entry("the reader's buffer", formBufSize),
+		Entry("the buffer read twice", 2*formBufSize),
+	)
+
 	DescribeTable("ends a part at a delimiter followed by RFC 2046's transport padding",
 		func(body string, want formRead) {
 			for name, r := range splitReaders(body) {
