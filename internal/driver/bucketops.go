@@ -931,22 +931,9 @@ func (s *Store) unlinkEntry(ctx context.Context, owner meta.Owner, b meta.Bucket
 		return err
 	}
 	for range maxUnlinkRetries {
-		rop := radosclient.NewReadOp()
-		res := rop.OmapGetValsByKeys([]string{b.Name})
-		if _, err := pool.Read(ctx, oid, rop, radosclient.OpFlagNone); err != nil {
-			if errors.Is(err, radosclient.ErrNotFound) {
-				return nil
-			}
+		ent, val, err := s.ownerEntry(ctx, owner, b)
+		if err != nil || ent == nil {
 			return err
-		}
-		val, ok := res.Values[b.Name]
-		if !ok {
-			return nil
-		}
-		d := denc.NewDecoder(val)
-		ent := user.DecodeBucketEntry(d)
-		if err := d.Err(); err != nil {
-			return fmt.Errorf("%w: the entry of bucket %s in %s: %w", op.ErrUnknown, b.Name, oid, err)
 		}
 		if ent.Bucket.BucketID != b.ID && (!byName || ent.Bucket.BucketID != "") {
 			slog.InfoContext(ctx, "leaving the owner's entry of another instance of the bucket",
@@ -956,7 +943,7 @@ func (s *Store) unlinkEntry(ctx context.Context, owner meta.Owner, b meta.Bucket
 		wop := radosclient.NewWriteOp()
 		wop.OmapCmp(b.Name, radosclient.CmpEQ, val)
 		user.RemoveBucket(wop, clsBucket(b), s.release)
-		_, err := pool.Write(ctx, oid, wop, radosclient.OpFlagNone)
+		_, err = pool.Write(ctx, oid, wop, radosclient.OpFlagNone)
 		switch {
 		case errors.Is(err, radosclient.ErrNotFound):
 			// The owner's object went since the read, and its entries with it.

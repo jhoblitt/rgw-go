@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jhoblitt/rgw-go/internal/cls/user"
+	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
@@ -40,6 +41,33 @@ func (s *Store) ownerBucketsPool(ctx context.Context, owner meta.Owner) (radoscl
 	o := s.ownerBucketsObj(owner)
 	p, err := s.pools.get(ctx, o.pool)
 	return p, o.oid, err
+}
+
+// ownerEntry is owner's list entry for b's name and its stored bytes, nil when
+// the list has none.
+func (s *Store) ownerEntry(ctx context.Context, owner meta.Owner, b meta.BucketID) (ent *user.BucketEntry, val []byte, err error) {
+	pool, oid, err := s.ownerBucketsPool(ctx, owner)
+	if err != nil {
+		return nil, nil, err
+	}
+	rop := radosclient.NewReadOp()
+	res := rop.OmapGetValsByKeys([]string{b.Name})
+	if _, err := pool.Read(ctx, oid, rop, radosclient.OpFlagNone); err != nil {
+		if errors.Is(err, radosclient.ErrNotFound) {
+			return nil, nil, nil
+		}
+		return nil, nil, err
+	}
+	val, ok := res.Values[b.Name]
+	if !ok {
+		return nil, nil, nil
+	}
+	d := denc.NewDecoder(val)
+	e := user.DecodeBucketEntry(d)
+	if err := d.Err(); err != nil {
+		return nil, nil, fmt.Errorf("%w: the entry of bucket %s in %s: %w", op.ErrUnknown, b.Name, oid, err)
+	}
+	return &e, val, nil
 }
 
 // setOwnerBucket is buckets.cc's set
