@@ -222,35 +222,31 @@ func (in *nullInit) inited() *olhInited {
 // The op lands whole or not at all. One the init's guards refuse, another
 // writer having applied or recorded a modification since the check, or the
 // head gone, writes nothing and leaves the index's prepared entry for the
-// next attempt, which reads the head again and checks the condition anew.
-// One the write tag's guard refuses, the head replaced, is judged as radosgw
-// judges a lost race (cancelWrite). One whose outcome is unknown may have
-// landed, its pending attr left to expire. A completion that fails cancels
-// the modification (linkVersion). A head that is no OLH head when the
-// attempt has followed it takes the unversioned write's path. What the
-// guards leave unheld is in docs/differences.md, "A conditional write to a
-// versioned bucket commits only if its condition held when it linked".
+// next attempt, which reads the head again and checks the condition anew. A
+// read that fails then, or finds the write's own head, leaves its outcome
+// unknown (inDoubt).
+// One the write tag's guard refuses is writeMeta's to judge, which runs the
+// pass again unless another write's data is there (headRefused). One whose
+// outcome is unknown may have landed, its pending attr left to expire. A
+// completion that fails cancels the modification (linkVersion). A head that
+// is no OLH head when the attempt has followed it takes the unversioned
+// write's path. What the guards leave unheld is in docs/differences.md, "A
+// conditional write to a versioned bucket commits only if its condition held
+// when it linked".
 func (s *Store) writeNullVersion(ctx context.Context, hw *headWrite, x *indexOp, head *op.ObjectState, mtime time.Time) (headResult, error) {
 	ctx = withRemovalDeadline(ctx)
 	idx := s.newOLHIndex(hw.rec, hw.key)
 	cond := s.writeCond(hw)
-	fail := func(err error) (headResult, error) {
-		if x.prepared {
-			x.cancel()
-		}
-		return headResult{}, err
-	}
-	var wait olhCondWait
 	for range olhAttempts {
 		if err := s.followOLHHead(ctx, idx, head); err != nil {
-			return fail(err)
+			return x.abandon(err)
 		}
 		if !isOLHHead(head) {
 			return s.doWriteMeta(ctx, hw, x, head, head, mtime, false, nil)
 		}
-		e, err := s.evalOLHCond(ctx, idx, head, cond, &wait)
+		e, err := s.evalOLHCond(ctx, idx, head, cond, &x.wait)
 		if err != nil {
-			return fail(err)
+			return x.abandon(err)
 		}
 		if !e.wait {
 			res, werr := s.doWriteMeta(ctx, hw, x, head, e.cur, mtime, false, s.newNullInit(head, e.guard))
@@ -258,11 +254,17 @@ func (s *Store) writeNullVersion(ctx context.Context, hw *headWrite, x *indexOp,
 				return res, werr
 			}
 		}
-		if head, err = s.readOLHHead(ctx, hw.rec, hw.key); err != nil {
-			return fail(err)
+		head, err = s.readOLHHead(ctx, hw.rec, hw.key)
+		switch {
+		case err != nil && e.wait:
+			return x.abandon(err)
+		case err != nil:
+			return headResult{}, inDoubt(hw, err)
+		case s.holdsWrite(head, hw):
+			return headResult{}, inDoubt(hw, errOwnHead)
 		}
 	}
-	return fail(fmt.Errorf("%w: writing the null version of %s/%s: every one of %d attempts lost to another writer",
+	return x.abandon(fmt.Errorf("%w: writing the null version of %s/%s: every one of %d attempts lost to another writer",
 		op.ErrUnknown, hw.rec.Info.Bucket.Name, hw.key.Name, olhAttempts))
 }
 

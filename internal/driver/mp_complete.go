@@ -402,10 +402,9 @@ func (s *Store) completeLocked(ctx context.Context, up *op.Upload, ref mpRef, co
 		// Read for its replay of the key's OLH alone. A delete that logged a
 		// removal and stopped leaves it in the OLH log, for a lifecycle pass
 		// to carry out (settleLogged). Replayed here, it has emptied the head
-		// before writeMeta reads it. Otherwise the pass's fence or its removal
-		// could move the head's write tag between that read and the head
-		// write, whose refused compare answers success (cancelWrite): the
-		// upload would be retired with its data stored nowhere.
+		// before writeMeta reads it, so neither the pass's fence nor its
+		// removal moves the head's write tag between that read and the head
+		// write, which writeMeta would have to send again.
 		_, err = s.currentVersion(ctx, rec, key)
 	} else {
 		cur, err = s.uploadVersion(ctx, up, stored)

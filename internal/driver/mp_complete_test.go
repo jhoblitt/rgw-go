@@ -823,7 +823,10 @@ var _ = Describe("Complete", func() {
 		c.BeforeWrite(testDataPool, "", headOID, func(o *fakerados.Object) {
 			writes++
 			if writes == 2 { // the guarded pass, after the exclusive create met the head
-				o.Xattrs[meta.AttrIDTag] = []byte("racer\x00")
+				o.Mtime = o.Mtime.Add(time.Second)
+				for _, name := range []string{meta.AttrIDTag, meta.AttrTailTag, meta.AttrETag} {
+					o.Xattrs[name] = []byte("racer\x00")
+				}
 			}
 		})
 		res, err := s.Complete(ctx, up, completeParts(etags))

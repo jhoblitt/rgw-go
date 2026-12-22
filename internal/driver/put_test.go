@@ -2,6 +2,7 @@ package driver_test
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/md5"
 	"crypto/sha1"
@@ -395,7 +396,10 @@ var _ = Describe("PutObject", func() {
 		c.BeforeWrite(testDataPool, "", headOID, func(o *fakerados.Object) {
 			writes++
 			if writes == 2 && o != nil {
-				o.Xattrs["user.rgw.idtag"] = []byte("tx-racer\x00")
+				o.Mtime = o.Mtime.Add(time.Second)
+				for _, name := range []string{meta.AttrIDTag, meta.AttrTailTag, meta.AttrETag} {
+					o.Xattrs[name] = []byte("tx-racer\x00")
+				}
 			}
 		})
 		body := bytes.Repeat([]byte("b"), 5<<20)
@@ -839,7 +843,7 @@ var _ = Describe("PutObject into a compressing class", func() {
 		shard = indexShardOID(rec, "k")
 	})
 	put := func(ctx context.Context, body []byte, class string, p op.PutParams) (*op.PutResult, error) {
-		p.Attrs, p.StorageClass, p.Tag = attrs, class, "t"
+		p.Attrs, p.StorageClass, p.Tag = attrs, class, cmp.Or(p.Tag, "t")
 		if p.Size == 0 {
 			p.Size = int64(len(body))
 		}
@@ -989,8 +993,8 @@ var _ = Describe("PutObject into a compressing class", func() {
 			logs := &bytes.Buffer{}
 			DeferCleanup(driver.CaptureLog(logs))
 			body := hexNoise(6 << 20)
-			for range 2 {
-				_, err := put(ctx, body, compClass(typ), op.PutParams{})
+			for _, tag := range []string{"tx-1", "tx-2"} {
+				_, err := put(ctx, body, compClass(typ), op.PutParams{Tag: tag})
 				Expect(err).NotTo(HaveOccurred())
 			}
 			_, ok := compressionInfo()

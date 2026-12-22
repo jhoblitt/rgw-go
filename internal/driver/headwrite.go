@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/md5" //nolint:gosec // generate_fake_tag's digest, not a security boundary
@@ -16,6 +17,7 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/cls/rgw"
 	"github.com/jhoblitt/rgw-go/internal/meta"
+	"github.com/jhoblitt/rgw-go/internal/objectlock"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 )
@@ -28,6 +30,18 @@ import (
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rados.cc#L3305-L3308):
 // the caller reads the head and runs the guarded pass.
 var errRetryGuarded = errors.New("driver: object exists; retry guarded")
+
+// headRefused is a head write over st, the head as its pass read it, that the
+// OSD refused with err: nothing was written, and the write's index entry is
+// still prepared. writeMeta judges what refused it.
+type headRefused struct {
+	st  *op.ObjectState
+	err error
+}
+
+func (e *headRefused) Error() string { return "driver: head write refused: " + e.err.Error() }
+
+func (e *headRefused) Unwrap() error { return e.err }
 
 // headWrite is RGWRados::Object::Write::meta for one write_meta call.
 type headWrite struct {
@@ -203,9 +217,22 @@ func (s *Store) checkPreconditions(st *op.ObjectState, ifMatch, ifNoneMatch stri
 // without conditions an assume-no-entry pass, which reads nothing and
 // creates the head exclusively; when the head exists, one read of it and the
 // guarded pass. With conditions, the read and the guarded pass alone, its
-// conditions checked on condState's state. Both passes share x, which
-// prepares once. The mtime is taken once, as meta.set_mtime is, and the
+// conditions checked on condState's state. Every pass shares x, which
+// prepares once, but for renew. The mtime is taken once, as meta.set_mtime is, and the
 // attrs are finalized once with it (finalizeHeadAttrs).
+//
+// A guarded pass whose head write is refused because the head changed
+// (judgedRefusal) reads the head again. While no other write's data is there
+// (replacedData), nothing took the place of this write, and the guarded pass
+// runs again on the head just read, its conditions checked anew, up to
+// olhAttempts times, then SlowDown; radosgw answers success with the write's
+// data dropped whatever moved the head (docs/differences.md, "An overwrite is
+// not lost to a change that leaves the old object's data"). Another write's
+// data there is the race radosgw judges (cancelWrite), a success but under a
+// condition naming an ETag. A head that is this write's own (holdsWrite) was
+// written by a head write the OSD ran twice, its first reply lost. The write
+// then answers as one that timed out, since a pass over its own head would
+// queue the tails the head names.
 func (s *Store) writeMeta(ctx context.Context, hw *headWrite, x *indexOp) (headResult, error) {
 	if hw.key.Name == "" {
 		// _do_write_meta's "cannot write object with empty name", -EIO
@@ -254,17 +281,223 @@ func (s *Store) writeMeta(ctx context.Context, hw *headWrite, x *indexOp) (headR
 		}
 	}
 	st, err := s.readWriteHead(ctx, hw)
-	if err != nil {
-		return headResult{}, err
+	if err != nil && !assumeNoent {
+		return x.abandon(err)
 	}
+	if err == nil {
+		x.readTag = new(rawTag(st, meta.AttrIDTag))
+	}
+	for attempt := 0; ; attempt++ {
+		switch {
+		case err != nil:
+			return headResult{}, inDoubt(hw, err)
+		case s.holdsWrite(st, hw):
+			return headResult{}, inDoubt(hw, errOwnHead)
+		case attempt == olhAttempts:
+			return x.abandon(fmt.Errorf("%w: writing %s: the head changed under every one of %d attempts",
+				op.ErrSlowDown, versionName(hw.rec, hw.key), olhAttempts))
+		}
+		res, werr := s.guardedWrite(ctx, hw, x, st, mtime)
+		refused, ok := errors.AsType[*headRefused](werr)
+		if !ok {
+			return res, werr
+		}
+		st, err = s.readWriteHead(ctx, hw)
+		if err == nil && !s.holdsWrite(st, hw) && (replacedData(refused.st, st, hw.attrs[meta.AttrETag]) || s.completedUpload(st, hw)) {
+			return s.cancelWrite(hw, x, refused.err)
+		}
+	}
+}
+
+// guardedWrite is one guarded pass of writeMeta over st, the head as read.
+func (s *Store) guardedWrite(ctx context.Context, hw *headWrite, x *indexOp, st *op.ObjectState, mtime time.Time) (headResult, error) {
 	if nullCondWrite(hw, st) {
 		return s.writeNullVersion(ctx, hw, x, st, mtime)
 	}
 	cur, err := s.condState(ctx, hw, st)
 	if err != nil {
-		return headResult{}, err
+		return x.abandon(err)
 	}
 	return s.doWriteMeta(ctx, hw, x, st, cur, mtime, false, s.unguardedNullInit(hw, st))
+}
+
+// errOwnHead is inDoubt's cause for a head that is the write's own.
+var errOwnHead = errors.New("the head is the write's own, refused as its own successor")
+
+// inDoubt is the answer of hw once a head write of it was refused and cause
+// keeps writeMeta from telling what refused it. An OSD that lost the reply of
+// a write it ran can run it again and have the first run refuse the second,
+// so the head may be this write's: the answer says radosclient.ErrTimedOut,
+// on which the callers keep the tails, whatever cause is, and the prepared
+// entry stays for a listing to judge, as a head write that timed out leaves
+// both.
+func inDoubt(hw *headWrite, cause error) error {
+	return op.FromRADOS(fmt.Errorf("a head write of %s was refused and may have landed before: %w: %s",
+		versionName(hw.rec, hw.key), radosclient.ErrTimedOut, cause.Error()), op.ScopeObject)
+}
+
+// verifyLockSince refuses hw's pass over st when st, the head as read, is not
+// the one the write first read and carries an object lock: a write in place
+// takes the lock with the data, and one put there since the write's own read
+// was refused by the head write's compare until writeMeta sent it again. The
+// write names no governance bypass, so a GOVERNANCE retention refuses it too.
+// The bucket's record decides the answer: one with object lock answers as a
+// delete the lock refuses does; one without it was read before the lock could
+// be written, so the write answers SlowDown, and the client's next attempt
+// has the current record.
+func (s *Store) verifyLockSince(hw *headWrite, x *indexOp, st *op.ObjectState) error {
+	if x.readTag == nil || !st.Exists || rawTag(st, meta.AttrIDTag) == *x.readTag {
+		return nil
+	}
+	err := objectlock.VerifyDelete(st.Attrs, s.now(), false, false)
+	if err == nil {
+		return nil
+	}
+	answer := op.ErrSlowDown
+	if hw.rec.Info.ObjLockEnabled() {
+		answer = op.ErrAccessDenied.WithMessage("forbidden by object lock")
+	}
+	return fmt.Errorf("%w: writing %s: locked since the write began: %w", answer, versionName(hw.rec, hw.key), err)
+}
+
+// abandon ends a head write no attempt of which landed or may yet land with
+// err, canceling its index entry when a pass prepared it. A read or an index
+// op of the write that timed out leaves no head write in doubt, so its answer
+// is a timeout that does not say radosclient.ErrTimedOut, on which the
+// callers keep the tails a head may yet name.
+func (x *indexOp) abandon(err error) (headResult, error) {
+	if x.prepared {
+		x.cancel()
+	}
+	if errors.Is(err, radosclient.ErrTimedOut) {
+		err = fmt.Errorf("%w: before the head write: %v", op.ErrRequestTimedOut, err) //nolint:errorlint // the cause must not be wrapped
+	}
+	return headResult{}, err
+}
+
+// renew drops the entry x prepared when hw's pass over st, the head as read,
+// can no longer complete it, so that the pass prepares another. On a bucket
+// whose versioning was set, a delete of the null version turns the plain
+// entry, with what is pending on it, into the null version's own, and once the
+// key's OLH is cleared nothing names that entry: the class refuses the
+// completion, and the object the pass stores is never listed
+// (convert_plain_entry_to_versioned and rgw_bucket_complete_op,
+// https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1587-L1625
+// and
+// https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1067-L1073 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1715-L1753
+// and
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1202-L1208 at v20.2.4).
+// Such a delete may have run when the head is gone, or when the pass before,
+// which was guarded, was refused. An unrefused write renews nothing. The
+// cancel is awaited, as the class would count both prepares under one tag.
+func (x *indexOp) renew(ctx context.Context, hw *headWrite, st *op.ObjectState, versioned bool) error {
+	if !x.prepared || versioned || st.Exists && !x.guarded || !hw.rec.Info.Versioned() || hw.key.NS != "" {
+		return nil
+	}
+	x.cancel()
+	x.prepared = false
+	return x.s.w.completions.awaitSent(ctx, x.waitKey())
+}
+
+// judgedRefusal reports whether err, the failure of hw's head write, says that
+// the head is no longer the one the pass read, so that writeMeta must see what
+// changed it: a refused compare, and, for a write without conditions, a head
+// removed or created. radosgw answers those as success, another writer taken
+// to have won, but for a condition naming an ETag, whose refused compare it
+// answers as an error though the ETag may stand. If-None-Match: * compares no
+// tag, so its only refusal says the key exists. A write whose outcome is unknown,
+// one that rewrites the head it names (headWrite.expect) and a non-atomic one
+// are never sent again.
+func judgedRefusal(hw *headWrite, err error) bool {
+	if hw.nonAtomic || hw.expect != nil {
+		return false
+	}
+	if errors.Is(err, radosclient.ErrCanceled) {
+		return true
+	}
+	return hw.ifMatch == "" && hw.ifNoneMatch == "" &&
+		(errors.Is(err, radosclient.ErrNotFound) || errors.Is(err, radosclient.ErrExists))
+}
+
+// replacedData reports whether now, a key's head, holds data another write
+// put there since was, the same head, was read. etag is the ETag of the write
+// that asks. The write tag does not say: an attribute write, a reader's fence
+// (fenceHead) and the first OLH modification of a plain object
+// (olhInitModification) give the head a fresh one and leave its data.
+//
+//   - The mtime of a head tells two writes of data apart, each stamped with
+//     its own time in nanoseconds. What stores the old data anew keeps it: a
+//     lifecycle transition, a rewrite by radosgw-admin, and a Tentacle cloud
+//     restore, which changes the ETag, to the remote's header as received
+//     (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_lc_tier.cc#L252 and
+//     https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L5604 at v20.2.4).
+//     So do the attribute writes. A multisite fetch, the one writer handed
+//     another object's mtime, stores that very object.
+//   - A head with another mtime and the old ETag still holds the old bytes:
+//     v19.2.7's cloud transition stamps them anew, as does a copy of a short
+//     object onto itself. So does another client's write of the same bytes,
+//     and the write that asks then lands after it, as it would had it read the
+//     head a moment later.
+//   - But when those bytes are also its own, nothing is lost by taking the
+//     other write for the winner, and writers of one content would refuse
+//     each other a round at a time. The tail tag tells that write from an
+//     attribute write, the manifest's tier type from a cloud transition.
+//   - A head without an ETag is told by its manifest, whose prefix every write
+//     draws at random, a short object's too
+//     (RGWObjManifest::generator::create_begin,
+//     https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_obj_manifest.cc#L239-L248 at v19.2.7,
+//     https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_obj_manifest.cc#L239-L248 at v20.2.4).
+//
+// A head that holds no data, its object removed, was replaced by nothing,
+// and a removal is not always a later request's: it may be lifecycle's, of
+// the object now overwritten, or the replay of one answered long before.
+//
+// What it cannot tell is a radosgw AppendObject, which keeps the old bytes
+// under a new tail tag, ETag and mtime; rgw-go serves none (appendUnserved).
+func replacedData(was, now *op.ObjectState, etag []byte) bool {
+	switch {
+	case !holdsData(now):
+		return false
+	case !holdsData(was):
+		return true
+	case now.Mtime.Equal(was.Mtime):
+		return false
+	}
+	old := was.Attrs[meta.AttrETag]
+	if len(old) == 0 {
+		return !bytes.Equal(was.Attrs[meta.AttrManifest], now.Attrs[meta.AttrManifest])
+	}
+	if !bytes.Equal(old, now.Attrs[meta.AttrETag]) {
+		return true
+	}
+	tiered := now.Manifest != nil && now.Manifest.TierType != ""
+	return bytes.Equal(old, etag) && !tiered && !bytes.Equal(was.Attrs[meta.AttrTailTag], now.Attrs[meta.AttrTailTag])
+}
+
+// holdsWrite reports whether st, a key's head as read, is the one hw wrote:
+// it carries its tail tag and names its data.
+func (s *Store) holdsWrite(st *op.ObjectState, hw *headWrite) bool {
+	return bytes.Equal(st.Attrs[meta.AttrTailTag], []byte(hw.tag+"\x00")) && s.namesData(st, hw)
+}
+
+// completedUpload reports whether hw is a multipart completion and st, a key's
+// head as read, the head another completion of the same upload wrote: it
+// names the parts hw names, and a pass over it would queue them for the GC.
+// The ETag does not tell it from an older object of the same parts' bytes.
+func (s *Store) completedUpload(st *op.ObjectState, hw *headWrite) bool {
+	return hw.completeMultipart && s.namesData(st, hw)
+}
+
+// namesData reports whether st's manifest is the one hw writes.
+func (s *Store) namesData(st *op.ObjectState, hw *headWrite) bool {
+	return hw.manifest != nil && bytes.Equal(st.Attrs[meta.AttrManifest], encodeAt(*hw.manifest, s.release))
+}
+
+// holdsData reports whether st, a key's head as read, holds an object's
+// data, and not an OLH's attrs alone.
+func holdsData(st *op.ObjectState) bool {
+	return st.Exists && (!isOLHHead(st) || holdsNullData(st))
 }
 
 // unguardedNullInit is the init an unconditional write of the null
@@ -294,7 +527,8 @@ func (s *Store) unguardedNullInit(hw *headWrite, st *op.ObjectState) *nullInit {
 // init of a null write's modification on st, which the head write's op
 // carries (nullInit): its guards come first, its sets after the reset, a
 // refusal of a conditional write's init's guards answers errOLHGuardRefused
-// with nothing written, and the link is made under its op tag.
+// with nothing written, and the link is made under its op tag. A refusal
+// because the head changed is a headRefused, for writeMeta to judge.
 func (s *Store) doWriteMeta(ctx context.Context, hw *headWrite, x *indexOp, st, cur *op.ObjectState, mtime time.Time, assumeNoent bool, in *nullInit) (headResult, error) {
 	ref, err := s.headWriteRef(ctx, hw)
 	if err != nil {
@@ -308,7 +542,10 @@ func (s *Store) doWriteMeta(ctx context.Context, hw *headWrite, x *indexOp, st, 
 		}
 	} else {
 		if gerr := s.guardHead(w, hw, st, cur, in); gerr != nil {
-			return headResult{}, gerr
+			return x.abandon(gerr)
+		}
+		if lerr := s.verifyLockSince(hw, x, st); lerr != nil {
+			return x.abandon(lerr)
 		}
 		if hw.create {
 			if st.Exists {
@@ -386,7 +623,13 @@ func (s *Store) doWriteMeta(ctx context.Context, hw *headWrite, x *indexOp, st, 
 	versioned := versionedOp(hw, st)
 	if versioned {
 		x.bilogFlags |= rgw.BILogFlagVersionedOp
+	} else {
+		x.bilogFlags &^= rgw.BILogFlagVersionedOp
 	}
+	if err = x.renew(ctx, hw, st, versioned); err != nil {
+		return x.abandon(op.FromRADOS(err, op.ScopeObject))
+	}
+	x.guarded = !assumeNoent
 	if !x.prepared {
 		if meetsStrandedOLH(hw, st, x) {
 			// Before the prepare, which the class would write behind a version
@@ -394,11 +637,11 @@ func (s *Store) doWriteMeta(ctx context.Context, hw *headWrite, x *indexOp, st, 
 			// retry clears again, where a write that went on would leave an
 			// entry behind the marker that blocks every later clear.
 			if err = s.clearStrandedOLH(ctx, hw.rec, hw.key); err != nil {
-				return headResult{}, op.FromRADOS(err, op.ScopeObject)
+				return x.abandon(op.FromRADOS(err, op.ScopeObject))
 			}
 		}
 		if err = x.prepare(ctx, rgw.OpAdd); err != nil {
-			return headResult{}, op.FromRADOS(err, op.ScopeObject)
+			return x.abandon(op.FromRADOS(err, op.ScopeObject))
 		}
 	}
 	epoch, err := ref.pool.Write(ctx, ref.oid, w, radosclient.OpFlagNone)
@@ -408,6 +651,9 @@ func (s *Store) doWriteMeta(ctx context.Context, hw *headWrite, x *indexOp, st, 
 		}
 		if in != nil && in.guard != nil && s.olhGuardRefused(ctx, hw, st, err) {
 			return headResult{}, errOLHGuardRefused
+		}
+		if judgedRefusal(hw, err) {
+			return headResult{}, &headRefused{st: st, err: err}
 		}
 		return s.cancelWrite(hw, x, err)
 	}
@@ -595,7 +841,8 @@ func (s *Store) completePlain(ctx context.Context, rec *op.BucketRecord, key met
 // land, then the race is judged. Without conditions a replaced, removed or
 // created head is success; If-Match: * fails on a removed head and succeeds
 // on a replaced one; If-None-Match: * fails on a created head and succeeds
-// on a removed one. The cancel is not awaited.
+// on a removed one. The cancel is not awaited. A refused compare reaches it
+// only for a head that holds another write's data (writeMeta).
 func (s *Store) cancelWrite(hw *headWrite, x *indexOp, err error) (headResult, error) {
 	canceled := false
 	if !errors.Is(err, radosclient.ErrTimedOut) {

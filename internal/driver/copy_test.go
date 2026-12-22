@@ -629,7 +629,10 @@ var _ = Describe("CopyObject", func() {
 		c.BeforeWrite(testDataPool, "", dstOID, func(o *fakerados.Object) {
 			writes++
 			if writes == 2 && o != nil {
-				o.Xattrs["user.rgw.idtag"] = []byte("tx-racer\x00")
+				o.Mtime = o.Mtime.Add(time.Second)
+				for _, name := range []string{meta.AttrIDTag, meta.AttrTailTag, meta.AttrETag} {
+					o.Xattrs[name] = []byte("tx-racer\x00")
+				}
 			}
 		})
 		res, err := s.CopyObject(ctx, srcSt, rec, dstKey, op.CopyParams{Attrs: reqAttrs(), Tag: "tx-copy"})

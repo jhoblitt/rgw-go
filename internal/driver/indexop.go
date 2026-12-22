@@ -80,6 +80,16 @@ type indexOp struct {
 	// second write pass does not send another (_do_write_meta,
 	// https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rados.cc#L3289-L3294).
 	prepared bool
+	// guarded marks that a guarded pass of the head write ran under this op,
+	// so that a further one follows a refusal (renew).
+	guarded bool
+	// readTag is the write tag of the head as writeMeta first read it, which
+	// tells its later passes a head that moved since (verifyLockSince), nil
+	// until that read.
+	readTag *string
+	// wait is the write's one wait on other writers' pending OLH
+	// modifications, whatever the passes of writeNullVersion.
+	wait olhCondWait
 	// hashName replaces the key's name as the shard's hash source,
 	// rgw_obj::index_hash_source
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_obj_types.h#L540-L541):

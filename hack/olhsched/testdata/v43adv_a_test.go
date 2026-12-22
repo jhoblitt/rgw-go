@@ -27,8 +27,7 @@ package driver_test
 // ACKED-DELETE-UNDONE is an N or M that answered success with the write S made
 // still stored. ACKED-WRITE-NEVER-LANDED is a W answered 200 whose data never
 // reached the head: the pass's fence moved the write tag between W's read and
-// its head write, whose refused compare answers success as a lost race
-// (cancelWrite).
+// its head write, and W took the refused compare for a lost race.
 
 import (
 	"context"
