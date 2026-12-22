@@ -175,6 +175,19 @@ var ErrRenamePending = fmt.Errorf("an unfinished bucket rename holds the bucket:
 // success when its instance removal loses a race").
 var ErrRemovalRaced = fmt.Errorf("the bucket changed during its removal: %w", ErrConcurrentModification)
 
+// ErrNamedElsewhere is ConcurrentModification for a bucket a removal, a link
+// or a chown leaves as it is because another name may load it, as after a
+// rename of radosgw's that stopped midway: the two names share the index and
+// the objects. An S3 DeleteBucket answers it as the 409 it is.
+var ErrNamedElsewhere = fmt.Errorf("another name may load the bucket: %w", ErrConcurrentModification)
+
+// lostRace reports whether err is a plain ConcurrentModification, a write that
+// lost to another, and none of the refusals that wrap it.
+func lostRace(err error) bool {
+	return errors.Is(err, ErrConcurrentModification) &&
+		!errors.Is(err, ErrRenamePending) && !errors.Is(err, ErrRemovalRaced) && !errors.Is(err, ErrNamedElsewhere)
+}
+
 // refuseUnfinishedRename is ErrRenamePending for a bucket a live rename
 // record marks, by either of its names: removing it would remove the index
 // the rename's other instance shares. A record is live while its new name

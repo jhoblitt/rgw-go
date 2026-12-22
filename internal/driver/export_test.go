@@ -151,6 +151,13 @@ func RemoveInstance(s *Store, ctx context.Context, b meta.BucketID) error {
 	return s.removeInstance(ctx, b, nil)
 }
 
+// DropCachedEntryPoint drops the entry point of b's name from s's metadata
+// cache.
+func DropCachedEntryPoint(s *Store, b meta.BucketID) {
+	o := s.epObj(b.Tenant, b.Name)
+	s.sysobj.cache.invalidateRemove(normalName(o.pool, o.oid))
+}
+
 // DropCachedInstance drops b's instance from s's metadata cache, as an eviction
 // does.
 func DropCachedInstance(s *Store, b meta.BucketID) {
@@ -938,6 +945,17 @@ func SetHolderWalkPageForTest(n int) (restore func()) {
 // LinkBucketForTest is linkBucket at the clock's time.
 func (s *Store) LinkBucketForTest(ctx context.Context, owner meta.Owner, b meta.BucketID) error {
 	return s.linkBucket(ctx, owner, b, time.Time{})
+}
+
+// UnlinkIfRemoved is unlinkIfRemoved for the external specs.
+func UnlinkIfRemoved(s *Store, ctx context.Context, owner meta.Owner, b meta.BucketID) {
+	s.unlinkIfRemoved(ctx, owner, b)
+}
+
+// SyncOneBucketStats is syncOwnerStats for the external specs.
+func SyncOneBucketStats(s *Store, ctx context.Context, owner meta.Owner, rec *op.BucketRecord) error {
+	_, err := s.syncOwnerStats(ctx, owner, &rec.Info)
+	return err
 }
 
 // WriteInstanceAttrs creates the instance object of info with attrs, under

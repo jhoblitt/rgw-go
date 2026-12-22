@@ -45,11 +45,13 @@ type purge struct {
 // whose failure ends the removal before anything else runs. rec is the bucket
 // read past the store's cache.
 //
-// The bucket is claimed before anything is deleted (claimPurge), so that no
+// The bucket is claimed before anything is deleted (claim), so that no
 // link or chown of rgw-go's gives it away while it is purged, and read again
 // before each page (hold), which bounds what goes after a link or a chown of
 // radosgw's, which knows no claim, to the page in hand. A purge that stops
-// releases its claim and leaves what it has not deleted. One that dies leaves
+// releases its claim and leaves what it has not deleted. The claim refuses a
+// bucket another name loads (ErrNamedElsewhere), whose owner would lose what the
+// purge deletes. One that dies leaves
 // the claim, which the next removal of the bucket takes over, and which holds
 // off nothing else once it is dead (RemovalClaimDead).
 //
@@ -104,7 +106,7 @@ func (p *purge) claim(ctx context.Context, rec *BucketRecord) error {
 		if p.rec, err = p.env.Buckets.ClaimRemoval(ctx, rec); err == nil {
 			return nil
 		}
-		if !errors.Is(err, ErrConcurrentModification) || errors.Is(err, ErrRenamePending) {
+		if !lostRace(err) {
 			return err
 		}
 		if rec, err = p.load(ctx, b); err != nil {

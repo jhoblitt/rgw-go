@@ -456,12 +456,15 @@ var _ = Describe("PurgeObjects", func() {
 			buckets.ClaimRemovalReturnsOnCall(0, nil, op.ErrRenamePending)
 			Expect(op.Run(ctx, rm, req)).To(MatchError(op.ErrRenamePending))
 			Expect(buckets.ClaimRemovalCallCount()).To(Equal(1))
+			buckets.ClaimRemovalReturnsOnCall(1, nil, op.ErrNamedElsewhere)
+			Expect(op.Run(ctx, rm, req)).To(MatchError(op.ErrNamedElsewhere))
+			Expect(buckets.ClaimRemovalCallCount()).To(Equal(2), "not taken for a lost race")
 			buckets.ClaimRemovalCalls(func(context.Context, *op.BucketRecord) (*op.BucketRecord, error) {
 				rec.Info.Bucket.ID = "b.2"
 				return nil, op.ErrConcurrentModification
 			})
 			Expect(op.Run(ctx, rm, req)).To(MatchError(op.ErrRemovalRaced))
-			Expect(buckets.ClaimRemovalCallCount()).To(Equal(2), "the new bucket is not claimed")
+			Expect(buckets.ClaimRemovalCallCount()).To(Equal(3), "the new bucket is not claimed")
 			Expect(x.entries).To(HaveLen(1))
 		})
 	})

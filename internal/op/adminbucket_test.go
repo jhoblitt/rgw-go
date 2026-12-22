@@ -434,6 +434,16 @@ var _ = Describe("admin bucket ops", func() {
 		Expect((&op.DeleteBucket{}).Execute(ctx, r)).To(MatchError(op.ErrConcurrentModification), "not the lost race taken as success")
 	})
 
+	It("answers an S3 DeleteBucket of a bucket another name loads with 409", func(ctx SpecContext) {
+		rec, err := store.GetBucket(ctx, "", "test")
+		Expect(err).NotTo(HaveOccurred())
+		buckets := new(opfakes.FakeBucketStore)
+		buckets.DeleteBucketReturns(op.ErrNamedElsewhere)
+		env.Buckets = buckets
+		r := &op.Request{Env: env, BucketRec: rec}
+		Expect((&op.DeleteBucket{}).Execute(ctx, r)).To(MatchError(op.ErrConcurrentModification), "not the lost race taken as success")
+	})
+
 	Describe("link to a tenanted account", func() {
 		It("keeps the bucket in the account's tenant", func(ctx SpecContext) {
 			const tacct = "RGW00000000000000002"

@@ -32,6 +32,7 @@ type removalFixture struct {
 	s, other *driver.Store
 	logs     *syncBuffer
 	ahead    atomic.Int64 // how far both gateways' clocks have moved
+	ops      *opTap       // what both gateways send
 }
 
 const removalControl = "ceph-objectstore.rgw.control"
@@ -45,9 +46,10 @@ func newRemovalFixture(ctx context.Context, rel denc.Release) *removalFixture {
 		u.UserID, u.DisplayName = meta.UserID{ID: name}, name
 		seedUser(f.c, u, nil, meta.ObjVersion{Ver: 1, Tag: name})
 	}
+	f.ops = &opTap{Cluster: f.c}
 	for _, st := range []**driver.Store{&f.s, &f.other} {
 		var err error
-		*st, err = driver.Open(ctx, f.c, conf(nil), driver.Options{Release: &rel})
+		*st, err = driver.Open(ctx, f.ops, conf(nil), driver.Options{Release: &rel})
 		Expect(err).NotTo(HaveOccurred())
 		DeferCleanup((*st).Close)
 		driver.SetClock(*st, func() time.Time { return time.Now().Add(time.Duration(f.ahead.Load())) })
