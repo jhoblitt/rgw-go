@@ -828,7 +828,11 @@ review and verified against the tree.
     the entry rewritten.
   - Removing a user with purge-data leaves a bucket the user's bucket list
     names when the bucket now belongs to another owner, where radosgw
-    removes the listed bucket whoever owns it.
+    removes the listed bucket whoever owns it. Known gap: the owner is read
+    through the metadata cache, so a gateway that has not handled the cache
+    notify of a link to a new owner removes the bucket and its objects, and
+    so does one whose read came just before the link. Plan task F52 closes
+    it.
   - radosgw writes a user's email index after the user, over whatever it
     holds unless the write is exclusive, so two concurrent writes giving
     one email to two users both store it and the index names the last, and
@@ -17934,7 +17938,19 @@ the correct S3 result, in RADOS state radosgw reads as its own.
     ("A refused versioned removal re-links the version, unless a newer null
     write owns the null key"), and the next pass decides it afresh. The
     window that stays is radosgw's own: another reader's replay of the
-    unlink's log entry still removes the version.
+    unlink's log entry still removes the version. Known gap: that the
+    version is noncurrent, and how many newer versions its key has, is
+    taken from the listing and not read again, as on radosgw. So when a
+    client deletes the current version by its id after the listing, to go
+    back to the older one, a NoncurrentVersionExpiration rule still removes
+    the older one, now current, and the key may be left with no version;
+    and with NewerNoncurrentVersions a version is removed that the rule
+    would keep, once a newer one is deleted after the listing. It can meet
+    each entry left of the listing's page, up to 1000, and needs no fault
+    (docs/ceph-upstream-bugs.md, "[radosgw's lifecycle removes a noncurrent
+    version that a delete made current after its
+    listing](ceph-upstream-bugs.md#radosgws-lifecycle-removes-a-noncurrent-version-that-a-delete-made-current-after-its-listing)").
+    Plan task C17 closes it.
 - **Lifecycle stops a bucket's pass when the bucket changes under it.**
   radosgw's `bucket_lc_process` loads the bucket once and acts on that
   record until its pass ends, up to a lifecycle day later
@@ -17945,35 +17961,30 @@ the correct S3 result, in RADOS state radosgw reads as its own.
   marker would keep each as a noncurrent version (docs/ceph-upstream-bugs.md,
   "[radosgw's lifecycle pass acts on the bucket record it loaded at its
   start](ceph-upstream-bugs.md#radosgws-lifecycle-pass-acts-on-the-bucket-record-it-loaded-at-its-start)").
-  rgw-go reads the bucket's record again before each listing page, and
-  again just before each removal or transition, and acts with that record
-  (`lcBucket.atPage` and `lcBucket.current`, `internal/driver/lc_bucket.go`):
-  a bucket the claim predicate now refuses, its rules transitioning to a
-  cloud tier, one whose versioning was enabled or suspended since the pass
-  began, or whose lifecycle configuration is no longer the one the pass
-  began with, ends the pass, recorded failed, so either worker takes it
-  again at its next pass, and the action that found it so is not taken; a
-  bucket that no longer loads under the entry's marker ends it and the
-  entry is removed. The window that remains is one action's: from that last
-  read to the removal's own op, which holds the removal's head read and its
-  index prepare, or to a transition's head write, past its copy, and with
-  the metadata cache on, also a change whose cache notify has not yet
-  reached the gateway. A
-  notify that never arrives, which the writing gateway logs and goes on
-  from
-  ([svc_sys_obj_cache.cc:346-348](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_sys_obj_cache.cc#L346-L348),
-  [svc_sys_obj_cache.cc:346-348](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_sys_obj_cache.cc#L346-L348)),
-  leaves the cached record stale until its entry expires,
-  `rgw_cache_expiry_interval` after it was cached, 900 s by default
-  ([rgw.yaml.in:3330-3342](https://github.com/ceph/ceph/blob/v19.2.7/src/common/options/rgw.yaml.in#L3330-L3342),
-  [rgw.yaml.in:3509-3521](https://github.com/ceph/ceph/blob/v20.2.4/src/common/options/rgw.yaml.in#L3509-L3521)),
-  or until a control watch breaks, which flushes the cache; rgw-go's cache
-  takes that option with that default (`objectCache`,
-  `internal/driver/cache.go`). An object whose bucket's versioning is
-  enabled in the window is still removed outright, as on radosgw. The read
-  before a removal goes through the metadata cache, so with
-  `rgw_cache_enabled` off each removal costs a RADOS read of the bucket's
-  entry point and one of its instance.
+  rgw-go reads the bucket's entry point and instance again before each listing
+  page, and again just before each removal, transition or upload abort, from
+  RADOS past the metadata cache, and acts with that record (`lcBucket.atPage`
+  and `lcBucket.current`, `internal/driver/lc_bucket.go`): a bucket the claim
+  predicate now refuses, its rules transitioning to a cloud tier, one whose
+  versioning was enabled or suspended since the pass began, or whose lifecycle
+  configuration is no longer the one the pass began with, ends the pass,
+  recorded failed, so either worker takes it again at its next pass, and the
+  action that found it so is not taken; a bucket that no longer loads under the
+  entry's marker ends it and the entry is removed. A bucket whose object lock
+  was enabled since has the lock checked. The metadata cache is not trusted
+  because a worker that was stopped, or that missed another gateway's cache
+  notify, still holds the record from before the change, and what the pass does
+  on it cannot be undone. The reads leave the cache as it was. The window that
+  remains is one action's: from that last read to the removal's own op, which
+  holds the removal's head read and its index prepare, to a transition's head
+  write, past its copy, or to the end of an upload's abort. RADOS has no
+  condition across the bucket's record and the object, so an action past its
+  read completes however long its gateway is stopped there, at most
+  `rgw_lc_max_wp_worker` of them for each bucket a worker is on, 3 by default,
+  as if each had come just before the change. An object whose bucket's
+  versioning is enabled in the window is still removed outright, as on radosgw.
+  Each action costs a RADOS read of the bucket's entry point and one of its
+  instance, whatever `rgw_cache_enabled` says, where radosgw reads neither.
 - **Lifecycle aborts an expired multipart upload under its completion
   lock.** radosgw's worker aborts an upload whose meta object is
   DaysAfterInitiation old with the upload's abort alone

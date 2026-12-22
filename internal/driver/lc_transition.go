@@ -121,7 +121,7 @@ func (b *lcBucket) transition(ctx context.Context, rec *op.BucketRecord, probe *
 		return
 	}
 	b.p.at(ctx, lcStepReread, key)
-	cur := b.recheck(ctx, attrs, true)
+	cur := b.recheck(ctx, key, attrs, lcRecheckTransition)
 	if cur == nil {
 		return
 	}

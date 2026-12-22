@@ -878,12 +878,16 @@ func (sh *lcShard) logFailure(ctx context.Context, step string, err error) {
 // than three parts names no bucket either; radosgw indexes past it
 // (docs/ceph-upstream-bugs.md, "radosgw's bucket_lc_process indexes past a
 // lifecycle entry key of fewer than three parts").
+//
+// It reads past the metadata cache: in a gateway that was stopped, or that
+// missed a notify, the cache still holds a policy since withdrawn, and nothing
+// undoes what a pass removes under one.
 func (s *Store) lcLoadBucket(ctx context.Context, key string) (*op.BucketRecord, error) {
 	parts := strings.Split(key, ":")
 	if len(parts) < 3 {
 		return nil, fmt.Errorf("%w: key %q", errLCStaleEntry, key)
 	}
-	rec, err := s.GetBucket(ctx, parts[0], parts[1])
+	rec, err := s.getBucketFrom(ctx, parts[0], parts[1], true)
 	if errors.Is(err, op.ErrNoSuchBucket) {
 		return nil, fmt.Errorf("%w: %s does not load: %w", errLCStaleEntry, key, err)
 	}

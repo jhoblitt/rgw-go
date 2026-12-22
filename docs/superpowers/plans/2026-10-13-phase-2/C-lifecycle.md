@@ -1149,6 +1149,84 @@ both releases, and numbered here (PP-12).
   `internal/driver/lc_actions.go` with V27 and V28, which change `removeVersion` too, so the
   three merge one after the other, never in parallel. **PR:** one. **Brief:** about 40 lines.
 
+### Task C17: lifecycle removes a noncurrent version only while it is still noncurrent
+
+Found by the review of C13's uncached recheck on 2026-12-21 (I1), reproduced on the emulator, and
+numbered before that recheck merged (PP-12). It is on main since C10b, and it goes ahead of every
+other lifecycle task: it loses acknowledged data with no fault and no stall.
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `internal/driver/lc_actions.go` (`removeVersion`), `internal/driver/lc_transition.go`,
+  `internal/driver/delete_versioned.go`, `internal/driver/olh.go` and
+  `internal/driver/olh_index.go` (the unlink and what its op compares), `internal/op/object.go`
+  (`DeleteParams`), `internal/driver/lc_policy_test.go`; `docs/differences.md`;
+  `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** no new input is parsed, but the change decides whether stored data is
+  removed, on state a client's delete and write reach. Adversarial review applies (PP-14).
+- **Why:**
+  - **The schedule.** A bucket with versioning enabled and a NoncurrentVersionExpiration rule. Key
+    `k` has `v1`, noncurrent and due, and `v2`, current. The worker lists the page. A client
+    deletes `v2` by its id, to go back to `v1`, and reads `v1` as the current version. The worker
+    comes to `v1`'s entry and removes it: `k` has no version left.
+  - **The cause.** `noncurrentExpiration` (`internal/lifecycle/decide.go`) decides on the listed
+    entry's current flag, on the count of the entries of its name listed before it and on the
+    mtime of the entry before it. `lcBucket.removeVersion` reads again the version, by its instance,
+    mtime, ETag and RADOS version, and the bucket's record, but not whether the version is still
+    noncurrent. `DeleteParams.Expect` holds the unlink to the version's write tag, which the delete
+    of another version does not change.
+  - **The same cause, in the count.** With NewerNoncurrentVersions 1 over `v1`, `v2` and `v3`, a
+    client deletes `v2` after the listing: `v1`, which the rule now keeps, is removed.
+  - **How far it reaches.** Every entry left of the listing's page, up to 1000, at whatever point
+    of the action the client's delete lands: before the decision, before the read again and after
+    it all end with no version. The recheck of the bucket's record neither causes nor narrows it.
+  - radosgw does the same, by source (`docs/ceph-upstream-bugs.md`, "radosgw's lifecycle removes a
+    noncurrent version that a delete made current after its listing").
+- **Decision:** the action reads the version's place among its key's versions again, and the
+  removal's own index op is held to that answer. Reason: a read followed by a delete leaves the
+  window open, only shorter, and what is lost in it cannot be restored. The class's unlink
+  compares nothing of the key's order: its epoch does not refuse the removal, and it does not
+  compare its OLH tag ([cls_rgw.cc:1917-1929](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1917-L1929),
+  [cls_rgw.cc:2064-2076](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2064-L2076)). So the guard is a compare in the unlink's write op, as the null delete
+  marker's is (`olhMarkerCmp`). rgw-go keeps radosgw's formats and adds no class method.
+- **Behaviour:**
+  1. A version that is its key's current version when the unlink takes effect is never removed by
+     the noncurrent expiration, wherever in the action the change landed. A client's delete that
+     lands after the unlink finds `v1` already gone, which is the order the two took effect in.
+  2. NewerNoncurrentVersions counts the versions the key has when the unlink takes effect.
+  3. A version that was made current after the listing, and noncurrent again by a later write, is
+     kept: its NoncurrentDays run from that write.
+  4. A removal refused because the key's versions changed reads them and decides again, a bounded
+     number of times, and is then left for the next pass. So the removals of several versions of one
+     key by one pass, in parallel slots, still all complete in that pass.
+  5. The null version is held to the same, by its index entry.
+  6. A delete marker that expired because no version followed it is removed only while none does,
+     since its removal would make an older version current.
+  7. A noncurrent transition reads the same answer before its copy, and skips a version that is
+     current. Its window may stay: it moves a version to another class and loses none.
+  8. An answer that cannot be read keeps the version, and is logged as that read's failure.
+- **Seams:** `op.DeleteParams` gains the condition; `olhUnlink` gains the compare beside
+  `MarkerCmp`. The rules' decision stays in `internal/lifecycle`.
+- **Specs:** on both releases, against the emulator:
+  - the schedule, with the delete before the decision, before the read again, after it, and between
+    the last read and the unlink; NewerNoncurrentVersions with the same four points. The first
+    three of each fail on main;
+  - `v2` deleted and `v3` written after the listing (Behaviour 3);
+  - ten due versions of one key with three slots, all removed in one pass (Behaviour 4);
+  - the null version noncurrent under `v2` on a suspended bucket, and the delete marker of
+    Behaviour 6 with an older version linked under it after the listing;
+  - a key whose versions change at every try: a bounded number of tries, the version kept, and the
+    pass goes on;
+  - a failed read of the order (Behaviour 8);
+  - the RADOS ops one removal costs, asserted, with and without NewerNoncurrentVersions.
+- **s3-tests (PP-19):** none: the schedule needs a delete between the worker's listing and its
+  removal, which no client can time.
+- **Exclusions and registry:** `docs/differences.md`: the known gap in "Lifecycle removes an object
+  only as it was listed" is replaced by what this task does, its cost, and any window left; the
+  rgw-go line of the registry entry.
+- **Depends on:** C10b, on main, and C13's uncached recheck, merged, whose record read it follows.
+  **Merge order:** it shares `internal/driver/lc_actions.go` with C16, V27 and V28, and goes before
+  any of them still open. **PR:** one. **Brief:** about 45 lines.
+
 ## Order
 
 The owner asked for lifecycle early, so C6, C9 and C10a sit in the earliest waves their
@@ -1165,7 +1243,8 @@ dependencies allow; none of them waits on versioning.
 | 7 | C11; C8 | C10a, V7a, V9, WP-11 and L5a for C11, and C10b for versioned transitions; C2, C6, L5b and WP-13 for C8 (L's wave 6) |
 | 8, one at a time | C12 (a), (b), (c); C13 (a), (b), (c) | each PR's own dependencies; T-2 |
 | after C8 | C14, C15 | C8 |
-| sweep | C16 | nothing: C10b and C11 are on main. It merges apart from V27 and V28, which change the same file |
+| next, ahead of every other lifecycle task | C17 | C13's uncached recheck merged. It loses acknowledged data with no fault and no stall |
+| sweep | C16 | C17, which changes the same file; C10b and C11 are on main. It merges apart from V27 and V28, which change it too |
 
 - C12 and C13 are this unit's cluster tasks. They run one at a time with every other unit's
   cluster tasks, and C12's recordings land one at a time through the controller. C12 (b) can

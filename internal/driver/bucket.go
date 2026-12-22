@@ -65,9 +65,14 @@ func mapBucketErr(err error) error { return op.FromRADOS(err, op.ScopeBucket) }
 // An entry point that does not decode is radosgw's -EIO, which no row of the
 // S3 error table names.
 func (s *Store) readEntryPoint(ctx context.Context, tenant, name string) (*entryPoint, error) {
+	return s.readEntryPointFrom(ctx, tenant, name, false)
+}
+
+// readEntryPointFrom is readEntryPoint, past the metadata cache with past.
+func (s *Store) readEntryPointFrom(ctx context.Context, tenant, name string, past bool) (*entryPoint, error) {
 	e := &entryPoint{}
 	o := s.epObj(tenant, name)
-	res, err := s.sysobj.read(ctx, o, readParams{data: true, attrs: true, meta: true, objv: &e.v})
+	res, err := s.sysobj.read(ctx, o, readParams{data: true, attrs: true, meta: true, objv: &e.v, past: past})
 	if err != nil {
 		return nil, mapBucketErr(err)
 	}
@@ -104,9 +109,14 @@ func (s *Store) removeEntryPoint(ctx context.Context, tenant, name string, v *ob
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_bucket_sobj.cc#L293-L321).
 // An instance that does not decode is radosgw's -EIO.
 func (s *Store) readInstance(ctx context.Context, b meta.BucketID) (*instance, error) {
+	return s.readInstanceFrom(ctx, b, false)
+}
+
+// readInstanceFrom is readInstance, past the metadata cache with past.
+func (s *Store) readInstanceFrom(ctx context.Context, b meta.BucketID, past bool) (*instance, error) {
 	in := &instance{}
 	o := s.instanceObj(b)
-	res, err := s.sysobj.read(ctx, o, readParams{data: true, attrs: true, meta: true, objv: &in.v})
+	res, err := s.sysobj.read(ctx, o, readParams{data: true, attrs: true, meta: true, objv: &in.v, past: past})
 	if err != nil {
 		return nil, mapBucketErr(err)
 	}
@@ -162,11 +172,16 @@ func (s *Store) removeInstance(ctx context.Context, b meta.BucketID, v *objv) er
 // exist, and so does GetBucket (docs/ceph-upstream-bugs.md, "radosgw
 // cannot load a bucket whose entry point is from before version 8").
 func (s *Store) GetBucket(ctx context.Context, tenant, name string) (*op.BucketRecord, error) {
-	e, err := s.readEntryPoint(ctx, tenant, name)
+	return s.getBucketFrom(ctx, tenant, name, false)
+}
+
+// getBucketFrom is GetBucket, past the metadata cache with past.
+func (s *Store) getBucketFrom(ctx context.Context, tenant, name string, past bool) (*op.BucketRecord, error) {
+	e, err := s.readEntryPointFrom(ctx, tenant, name, past)
 	if err != nil {
 		return nil, err
 	}
-	in, err := s.readInstance(ctx, e.ep.Bucket)
+	in, err := s.readInstanceFrom(ctx, e.ep.Bucket, past)
 	if err != nil {
 		return nil, err
 	}

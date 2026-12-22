@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"syscall"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -427,6 +428,35 @@ var _ = Describe("sysobjs", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(got.data).To(Equal([]byte("late")), "served from the entry")
 		Expect(ops.reads("plain")).To(HaveLen(2), "the first miss and the read that filled the entry")
+	})
+
+	It("reads past the cache what RADOS holds, leaving the cache's entry, or its lack of one, as it was", func(ctx SpecContext) {
+		past := readParams{data: true, past: true}
+		_, err := s.read(ctx, obj, past)
+		Expect(err).To(MatchError(radosclient.ErrNotFound))
+		_, err = cache.get(name, 0)
+		Expect(err).To(And(MatchError(errCacheMiss), Not(MatchError(errNegativeEntry))), "no negative entry cached")
+
+		c.Put("zone.rgw.meta", "root", "plain", []byte("stored"))
+		res, err := s.read(ctx, obj, past)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.data).To(Equal([]byte("stored")))
+		_, err = cache.get(name, 0)
+		Expect(err).To(MatchError(errCacheMiss), "nothing cached")
+
+		for _, status := range []int32{0, -int32(syscall.ENOENT)} {
+			cache.put(name, cacheInfo{status: status, flags: meta.CacheFlagData, data: []byte("other")})
+			res, err = s.read(ctx, obj, past)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.data).To(Equal([]byte("stored")), "whatever the cache holds")
+			got, err := cache.get(name, meta.CacheFlagData)
+			if status != 0 {
+				Expect(err).To(MatchError(errNegativeEntry))
+				continue
+			}
+			Expect(err).NotTo(HaveOccurred())
+			Expect(got.data).To(Equal([]byte("other")), "the entry a later write may have put")
+		}
 	})
 
 	It("reads the version with a tracker, checking one already known on a miss", func(ctx SpecContext) {

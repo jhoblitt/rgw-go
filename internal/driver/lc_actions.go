@@ -25,6 +25,9 @@ const (
 	// lcStepReread follows the re-read and its checks of the object, before
 	// the bucket's record is read again and the object removed or marked.
 	lcStepReread
+	// lcStepRechecked follows the read of the bucket's record again, which
+	// found it the pass's still: the action goes on whatever changes next.
+	lcStepRechecked
 	// lcStepUpload precedes the abort of an expired multipart upload.
 	lcStepUpload
 	// lcStepListed precedes the decision of each entry a rule's walk hands
@@ -125,7 +128,7 @@ func (b *lcBucket) expireCurrent(ctx context.Context, rec *op.BucketRecord, prob
 		return
 	}
 	b.p.at(ctx, lcStepReread, key)
-	cur := b.recheck(ctx, attrs, false)
+	cur := b.recheck(ctx, key, attrs, lcRecheckRemoval)
 	if cur == nil {
 		return
 	}
@@ -154,23 +157,39 @@ func (b *lcBucket) expireCurrent(ctx context.Context, rec *op.BucketRecord, prob
 	})
 }
 
+// lcRecheck is the kind of action a recheck precedes, which its logs name.
+type lcRecheck int
+
+const (
+	lcRecheckRemoval lcRecheck = iota
+	lcRecheckTransition
+	lcRecheckAbort
+)
+
 // recheck is an action's read of the bucket's record again (current), just
-// before its delete or, with transition, its rewrite, returning the record to
-// act with. A bucket changed since the page's record, or gone, skips the
-// action and ends the pass once the rule's pool drains (noteChange), as does
-// one whose record could not be read, which is logged as that read's failure;
-// recheck then returns nil.
-func (b *lcBucket) recheck(ctx context.Context, attrs []any, transition bool) *op.BucketRecord {
+// before its delete, rewrite or abort, the action of kind a on key, returning
+// the record to act with. A bucket changed since the page's record, or gone,
+// skips the action and ends the pass once the rule's pool drains (noteChange),
+// as does one whose record could not be read, which is logged as that read's
+// failure; recheck then returns nil. An action past it completes whatever
+// changes then, at most one a pool slot: RADOS has no condition across the
+// record and the object.
+func (b *lcBucket) recheck(ctx context.Context, key meta.ObjKey, attrs []any, a lcRecheck) *op.BucketRecord {
 	cur, err := b.current(ctx)
 	changed := errors.Is(err, errLCChanged) || errors.Is(err, errLCStaleEntry)
 	switch {
 	case err == nil:
+		b.p.at(ctx, lcStepRechecked, key)
 		return cur
-	case changed && transition:
+	case changed && a == lcRecheckAbort:
+		slog.WarnContext(ctx, "lifecycle skips an expired multipart upload of a bucket changed during its pass", append(attrs, slog.Any("error", err))...)
+	case changed && a == lcRecheckTransition:
 		slog.WarnContext(ctx, "lifecycle skips an object due for transition of a bucket changed during its pass", append(attrs, slog.Any("error", err))...)
 	case changed:
 		slog.WarnContext(ctx, "lifecycle skips an expired object of a bucket changed during its pass", append(attrs, slog.Any("error", err))...)
-	case transition:
+	case a == lcRecheckAbort:
+		slog.WarnContext(ctx, "lifecycle could not read the bucket's record again; the expired multipart upload stays", append(attrs, slog.Any("error", err))...)
+	case a == lcRecheckTransition:
 		slog.WarnContext(ctx, "lifecycle could not read the bucket's record again; the object due for transition stays", append(attrs, slog.Any("error", err))...)
 	default:
 		slog.WarnContext(ctx, "lifecycle could not read the bucket's record again; the expired object stays", append(attrs, slog.Any("error", err))...)
@@ -281,7 +300,7 @@ func (b *lcBucket) markCurrent(ctx context.Context, rec *op.BucketRecord, probe 
 		}
 	}
 	b.p.at(ctx, lcStepReread, key)
-	cur := b.recheck(ctx, attrs, false)
+	cur := b.recheck(ctx, key, attrs, lcRecheckRemoval)
 	if cur == nil {
 		return
 	}
@@ -421,7 +440,7 @@ func (b *lcBucket) removeVersion(ctx context.Context, rec *op.BucketRecord, prob
 		return
 	}
 	b.p.at(ctx, lcStepReread, key)
-	cur := b.recheck(ctx, attrs, false)
+	cur := b.recheck(ctx, key, attrs, lcRecheckRemoval)
 	if cur == nil {
 		return
 	}
@@ -482,10 +501,15 @@ func (b *lcBucket) removalEvents(a lifecycle.Action) []lifecycle.Event {
 // its completion lock"). An upload already gone is NoSuchUpload, logged as
 // radosgw logs ERR_NO_SUCH_UPLOAD, and so is one whose parts back its
 // object, which Abort leaves (docs/differences.md, "AbortMultipartUpload
-// leaves a completed upload's parts alone"). Then the notification of
-// radosgw's ObjectExpirationAbortMPU.
+// leaves a completed upload's parts alone"). It aborts once the bucket's
+// record, read again (recheck), is still the pass's, acting with that
+// record, and drops an upload queued before another action found it changed.
+// Then the notification of radosgw's ObjectExpirationAbortMPU.
 func (b *lcBucket) abortUpload(ctx context.Context, rec *op.BucketRecord, rule *lifecycle.Op, e op.ObjectEntry) {
 	s := b.p.s
+	if b.change() != nil {
+		return
+	}
 	if !lifecycle.Expired(e.Mtime, rule.MPExpiration, b.w.now(), s.opts.lcDebugInterval, b.w.loc) {
 		return
 	}
@@ -499,6 +523,11 @@ func (b *lcBucket) abortUpload(ctx context.Context, rec *op.BucketRecord, rule *
 	b.p.at(ctx, lcStepUpload, key)
 	up, err := s.GetUpload(ctx, rec, key, id)
 	if err == nil {
+		cur := b.recheck(ctx, key, attrs, lcRecheckAbort)
+		if cur == nil {
+			return
+		}
+		up.Bucket = cur
 		err = s.Abort(ctx, up)
 	}
 	switch {
@@ -511,7 +540,7 @@ func (b *lcBucket) abortUpload(ctx context.Context, rec *op.BucketRecord, rule *
 	}
 	slog.InfoContext(ctx, "lifecycle aborted an expired multipart upload", attrs...)
 	b.p.notifier.Notify(ctx, lifecycle.Notification{
-		Bucket: rec.Info.Bucket, Key: e.Key, ETag: e.ETag, Size: e.Size, VersionID: e.Key.Instance,
+		Bucket: up.Bucket.Info.Bucket, Key: e.Key, ETag: e.ETag, Size: e.Size, VersionID: e.Key.Instance,
 		Events: []lifecycle.Event{lifecycle.EventExpirationAbortMPU},
 	})
 }

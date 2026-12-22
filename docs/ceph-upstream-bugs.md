@@ -484,6 +484,7 @@ its checks against the source at a named tag.
 | [radosgw's bucket purge writes a delete marker in place of a versioned bucket's null version](#radosgws-bucket-purge-writes-a-delete-marker-in-place-of-a-versioned-buckets-null-version) | pending | pending | ✓ |
 | [radosgw's removal of an OLH head's pending attr moves the null version's mtime](#radosgws-removal-of-an-olh-heads-pending-attr-moves-the-null-versions-mtime) | [#81668](https://tracker.ceph.com/issues/81668) | [ceph/ceph#72605](https://github.com/ceph/ceph/pull/72605) | ✓ |
 | [radosgw's lifecycle writes a delete marker over a version put after its listing](#radosgws-lifecycle-writes-a-delete-marker-over-a-version-put-after-its-listing) | pending | pending | ✓ |
+| [radosgw's lifecycle removes a noncurrent version that a delete made current after its listing](#radosgws-lifecycle-removes-a-noncurrent-version-that-a-delete-made-current-after-its-listing) | none | none | ✓ |
 | [radosgw's lifecycle lister lists a key's versions again after a page that ends on its null version](#radosgws-lifecycle-lister-lists-a-keys-versions-again-after-a-page-that-ends-on-its-null-version) | pending | pending | ✓ |
 | [radosgw's lifecycle lister skips the rest of a key whose version ending a page it removed](#radosgws-lifecycle-lister-skips-the-rest-of-a-key-whose-version-ending-a-page-it-removed) | pending | pending | ✓ |
 | [radosgw's ?layout answers 200 with an empty document when its layout fails](#radosgws-layout-answers-200-with-an-empty-document-when-its-layout-fails) | pending | pending | ✓ |
@@ -28898,26 +28899,23 @@ Every new entry adds its row to this table, in document order.
   ([rgw_lc.cc:1366](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_lc.cc#L1366),
   [rgw_lc.cc:821-822](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_lc.cc#L821-L822)).
 - **rgw-go:** differs: its pass reads the bucket's record again before each
-  listing page and just before each removal, through the metadata cache,
-  and stops the bucket, failed, when its versioning was enabled or
-  suspended since the pass began, the claim predicate now refuses it or its
-  lifecycle configuration changed, making no removal or marker that found
-  it so (`lcBucket.atPage` and `lcBucket.current`,
-  `internal/driver/lc_bucket.go`). The specs "stops at the next page,
-  leaving its objects", "leaves the rest of a page unremoved once the
-  bucket's versioning is enabled between two of its entries, and fails the
-  entry" and "fails, writing no marker, once the bucket's versioning is
-  suspended during the pass" (`internal/driver/lc_bucket_test.go`) pin
-  it. The window that remains is one removal's, from that last read to the
-  removal's own op, and with the metadata cache on also the enable's cache
-  notify. A lost notify stretches it until the cached record expires,
-  `rgw_cache_expiry_interval` after it was cached, 900 s by default
-  ([rgw.yaml.in:3330-3342](https://github.com/ceph/ceph/blob/v19.2.7/src/common/options/rgw.yaml.in#L3330-L3342),
-  [rgw.yaml.in:3509-3521](https://github.com/ceph/ceph/blob/v20.2.4/src/common/options/rgw.yaml.in#L3509-L3521)),
-  an option rgw-go's cache takes with that default. An object removed in
-  the window after versioning is enabled is removed outright, as on
-  radosgw (`docs/differences.md`, "Lifecycle stops a bucket's pass when the
-  bucket changes under it").
+  listing page and just before each removal, transition and upload abort, from
+  RADOS past the metadata cache, and stops the bucket, failed, when its
+  versioning was enabled or suspended since the pass began, the claim predicate
+  now refuses it or its lifecycle configuration changed, making no removal or
+  marker that found it so (`lcBucket.atPage` and `lcBucket.current`,
+  `internal/driver/lc_bucket.go`). The specs "stops at the next page, leaving
+  its objects", "leaves the rest of a page unremoved once the bucket's
+  versioning is enabled between two of its entries, and fails the entry" and
+  "fails, writing no marker, once the bucket's versioning is suspended during
+  the pass" (`internal/driver/lc_bucket_test.go`) pin it, and those of "the
+  lifecycle pass on a bucket another gateway changes"
+  (`internal/driver/lc_policy_test.go`) a change whose cache notify the worker
+  has not handled. The window that remains is one action's, from that last read
+  to the action's own op, so at most one action a pool slot completes after the
+  change. An object removed in the window after versioning is enabled is
+  removed outright, as on radosgw (`docs/differences.md`, "Lifecycle stops a
+  bucket's pass when the bucket changes under it").
 - **Upstream:** pending; prior art not searched.
 - **Found:** phase 2 task C10a's security review, 2026-10-22, reading both
   tags. Not reproduced on a running radosgw.
@@ -30505,6 +30503,82 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** pending; prior art not searched.
 - **Found:** phase 2 planning (defect LL-11), recorded by task C10b,
   2026-10-23, reading both tags. Not reproduced on a running radosgw.
+
+## radosgw's lifecycle removes a noncurrent version that a delete made current after its listing
+
+- **Kind:** defect, data loss: the noncurrent expiration removes a version
+  that is current, or that NewerNoncurrentVersions keeps, when a client
+  deletes a newer version of the key after the worker listed it. Not
+  security-relevant: whoever deletes the newer version may delete versions
+  of the key. Unreproduced on radosgw: derived from the source.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - The lister fetches up to 1000 entries at once and counts, as listed,
+    the entries of a name before each one
+    ([rgw_lc.cc:379-388](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L379-L388) and
+    [rgw_lc.cc:414-418](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L414-L418),
+    [rgw_lc.cc:379-388](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L379-L388) and
+    [rgw_lc.cc:414-418](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L414-L418)),
+    and the rule takes that count with the entry
+    ([rgw_lc.cc:1610-1615](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L1610-L1615),
+    [rgw_lc.cc:1666-1671](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L1666-L1671)).
+  - `LCOpAction_NonCurrentExpiration::check` decides on the listed entry's
+    `is_current()` and that count alone; its size and lock checks read the
+    version, not its place among the key's versions
+    ([rgw_lc.cc:1215-1240](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L1215-L1240),
+    [rgw_lc.cc:1235-1260](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L1235-L1260)).
+  - `remove_expired_obj` then deletes the listed instance, with the listed
+    mtime as `unmod_since`, its only condition
+    ([rgw_lc.cc:617-622](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L617-L622) and
+    [rgw_lc.cc:636-647](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L636-L647),
+    [rgw_lc.cc:624-631](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L624-L631) and
+    [rgw_lc.cc:655-666](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L655-L666)),
+    which the delete of a named version does not read ("[radosgw's versioned
+    delete of a named version ignores unmod_since, which its lifecycle
+    relies
+    on](#radosgws-versioned-delete-of-a-named-version-ignores-unmod_since-which-its-lifecycle-relies-on)"),
+    and which would hold here, since the version itself has not changed.
+  - The delete of a named version does not ask whether it is current
+    ([rgw_rados.cc:5905-5953](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5905-L5953),
+    [rgw_rados.cc:6517-6565](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6517-L6565)),
+    and the class's unlink of the current version moves the OLH to the next
+    one, or to none when the key has no other
+    ([cls_rgw.cc:1936-1968](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1936-L1968),
+    [cls_rgw.cc:2083-2115](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2083-L2115)).
+- **Trigger:** a NoncurrentVersionExpiration rule, a key whose noncurrent
+  version `v1` is due, and a DeleteObject naming its current version `v2`
+  between the worker's listing of the page and its removal of `v1`. With
+  NewerNoncurrentVersions, a delete of any version newer than `v1`.
+- **Impact:** a client that deletes `v2` to go back to `v1`, and reads `v1`
+  as the current version, then loses it: with no other version the key is
+  gone, and nothing can restore it. With NewerNoncurrentVersions the key
+  keeps fewer noncurrent versions than the rule names. No fault or stall is
+  needed, and every entry left of the page is open to it.
+- **Releases:** v19.2.7 and v20.2.4, and main at 8aa24c51928 (2026-10-30),
+  whose check still decides on the listed entry and its count
+  ([rgw_lc.cc:1397-1420](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_lc.cc#L1397-L1420),
+  [rgw_lc.cc:1843-1848](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_lc.cc#L1843-L1848)),
+  whose `remove_expired_obj` still sends only `unmod_since`
+  ([rgw_lc.cc:819-833](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_lc.cc#L819-L833)),
+  and whose class still moves the OLH on when it unlinks the current version
+  ([cls_rgw.cc:2207-2251](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/cls/rgw/cls_rgw.cc#L2207-L2251)).
+- **rgw-go:** reproduces it, as a known gap: its worker reads the version
+  again, not whether it is still noncurrent (`lcBucket.removeVersion`,
+  `internal/driver/lc_actions.go`; `docs/differences.md`, "Lifecycle removes
+  an object only as it was listed"). Both the version made current and the
+  NewerNoncurrentVersions count were reproduced on rgw-go's emulator. Plan
+  task C17 closes it.
+- **Upstream:** none found on 2026-12-21, in the tracker or in ceph/ceph's
+  pull requests, by "noncurrent lifecycle", "noncurrent expiration",
+  "NewerNoncurrentVersions", "NoncurrentVersionExpiration", "num_noncurrent",
+  "newer_noncurrent" and "remove_expired_obj"; the first finds the feature's
+  [#64190](https://tracker.ceph.com/issues/64190) and
+  [ceph/ceph#54152](https://github.com/ceph/ceph/pull/54152).
+  [#82181](https://tracker.ceph.com/issues/82181), which also expires
+  versions NewerNoncurrentVersions keeps, is a listing's repeated entry
+  and not this one.
+- **Found:** the review of rgw-go's uncached lifecycle recheck, 2026-12-21,
+  on rgw-go's emulator, then read at both tags. Not reproduced on a running
+  radosgw.
 
 ## radosgw's lifecycle lister lists a key's versions again after a page that ends on its null version
 

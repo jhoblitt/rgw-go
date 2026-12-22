@@ -17,11 +17,12 @@ type LCStep = lcStep
 
 // The points of an action.
 const (
-	LCStepDecided = lcStepDecided
-	LCStepReread  = lcStepReread
-	LCStepUpload  = lcStepUpload
-	LCStepListed  = lcStepListed
-	LCStepPaged   = lcStepPaged
+	LCStepDecided   = lcStepDecided
+	LCStepReread    = lcStepReread
+	LCStepRechecked = lcStepRechecked
+	LCStepUpload    = lcStepUpload
+	LCStepListed    = lcStepListed
+	LCStepPaged     = lcStepPaged
 )
 
 // LCHarness runs the bucket pass Open gives a Store's lifecycle workers in
@@ -83,6 +84,10 @@ func LCClientForTest(c *fakerados.Cluster, name string) radosclient.Cluster {
 // EnableCacheForTest turns the metadata cache of s on, as its control
 // watches registering would once s runs.
 func EnableCacheForTest(s *Store) { s.sysobj.cache.setEnabled(true) }
+
+// WatchControlForTest keeps s's control watches registered until ctx ends, as
+// Run does, and with them its metadata cache on, but runs no worker.
+func WatchControlForTest(ctx context.Context, s *Store) error { return s.sysobj.notify.run(ctx) }
 
 // LCStatesForTest is lcStates of a rule's first page for the external specs:
 // the states of kept, page's entries at at, over a new Lister.
