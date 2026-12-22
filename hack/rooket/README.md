@@ -1577,10 +1577,12 @@ variable names another rgw-go.
 
 `make admin-gate` runs the specs of `test/integration` labelled `rgw-go`,
 which `make integration` leaves out: the admin gate, `admin_test.go`, the
-CORS gate, `phase2_cors_test.go`, and the `?layout` and otp gate,
-`phase2_layout_otp_test.go`, which need the rgw-go `make rgw-go-up`
-started, and the website gate, `phase2_website_test.go`, below. The admin
-gate's specs sign as the user `rgwgo-admin`, which holds Rook's admin-ops
+CORS gate, `phase2_cors_test.go`, the `?layout` and otp gate,
+`phase2_layout_otp_test.go`, and the lifecycle gate, `lc_test.go`, which
+need the rgw-go `make rgw-go-up` started, and the website gate,
+`phase2_website_test.go`, below. The lifecycle gate also needs the LC mode
+`off`, so that no worker changes an entry under it. The admin gate's specs
+sign as the user `rgwgo-admin`, which holds Rook's admin-ops
 caps and `info`, `ratelimit` and the write caps the trim, index check and
 metadata requests need, and they:
 
