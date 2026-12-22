@@ -644,6 +644,10 @@ provide (PP-12).
        removal left pending by every pass is the fault.
      - **M5**, a completion moves the head and gives way, the remover resuming or not, then the upload
        retried or aborted. No upload is left, and no version is listed without its data.
+     - **Epoch reset**, a cancel resets the index entry's epoch, whether or not the pass fenced the
+       head, so a removal the pass never saw can complete late and take a null write off the listing.
+       The write had answered 503, so no client was told it landed; the fault is a head left with no
+       entry. The task says whether a later pass repairs it, and numbers a fix if none does.
   8. Each of those is shown red by a mutation under `hack/olhsched/mutations/`, since the trees that
      held the wrong rules are not commits of the branch as it merges:
      - the fence compares a head it read itself, not the one judged: G1, and M5 is expected to follow;
