@@ -422,10 +422,12 @@ var _ = Describe("s3send", func() {
 
 		It("counts a refused connection as an error", func(ctx SpecContext) {
 			f := newFakeS3()
-			a := args(f, "-threads", "1", "-objects", "2", "-size", "10", "-out", out)
-			f.srv.Close()
+			// Port 1 is outside the ephemeral range. A closed test server's port
+			// is not: another package's server can take it and receive this load.
+			a := args(f, "-endpoint", "http://127.0.0.1:1", "-threads", "1", "-objects", "2", "-size", "10", "-out", out)
 			Expect(load(ctx, a...)).To(Equal(1))
 			Expect(result().Errors).To(Equal(int64(2)))
+			Expect(f.requests).To(BeEmpty())
 		})
 
 		It("aborts a multipart upload it could not finish, and counts the object as an error", func(ctx SpecContext) {
