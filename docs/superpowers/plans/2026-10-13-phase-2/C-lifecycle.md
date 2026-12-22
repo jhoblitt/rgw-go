@@ -1155,11 +1155,13 @@ Found by the review of C13's uncached recheck on 2026-12-21 (I1), reproduced on 
 numbered before that recheck merged (PP-12). It is on main since C10b, and it goes ahead of every
 other lifecycle task: it loses acknowledged data with no fault and no stall.
 
-- **Layer:** driver. **Cluster:** no.
+- **Layer:** driver. **Cluster:** one driver integration spec, on both releases.
 - **Files:** `internal/driver/lc_actions.go` (`removeVersion`), `internal/driver/lc_transition.go`,
   `internal/driver/delete_versioned.go`, `internal/driver/olh.go` and
-  `internal/driver/olh_index.go` (the unlink and what its op compares), `internal/op/object.go`
-  (`DeleteParams`), `internal/driver/lc_policy_test.go`; `docs/differences.md`;
+  `internal/driver/olh_index.go` (the unlink and what its op compares), `internal/driver/lc_order.go`
+  (new: the reads of the key's order), `internal/lifecycle/decide.go` (`State.First`),
+  `internal/driver/lc_policy_test.go`, `internal/driver/lc_order_integration_test.go` (new);
+  `docs/differences.md`;
   `docs/ceph-upstream-bugs.md`.
 - **Security boundary:** no new input is parsed, but the change decides whether stored data is
   removed, on state a client's delete and write reach. Adversarial review applies (PP-14).
@@ -1194,18 +1196,39 @@ other lifecycle task: it loses acknowledged data with no fault and no stall.
      lands after the unlink finds `v1` already gone, which is the order the two took effect in.
   2. NewerNoncurrentVersions counts the versions the key has when the unlink takes effect.
   3. A version that was made current after the listing, and noncurrent again by a later write, is
-     kept: its NoncurrentDays run from that write.
+     kept: its NoncurrentDays run from that write. The test is that the version listed first of
+     its name, current at the listing, is still listed above it. The versioned_epoch of its own
+     entry does not say it: the class promotes a version at the epoch it has
+     (`docs/ceph-upstream-bugs.md`, "cls_rgw's bucket_unlink_instance promotes the next version at
+     its own epoch, discarding the epoch it passes"). When it became noncurrent is not read again: a
+     version noncurrent throughout became so when the version listed before it was written, whether or not
+     that one is still there, and reading it again would stop one pass removing a chain of due
+     versions, each the successor the next is dated by.
   4. A removal refused because the key's versions changed reads them and decides again, a bounded
-     number of times, and is then left for the next pass. So the removals of several versions of one
+     number of times, and is then left for the next pass. Each try runs the rule's decision on the
+     version as that try reads it, not only a compare with the first decision's read: the null
+     version's head is the key's OLH head, which the removal of every other version of the key writes,
+     so such a compare leaves a due null version behind. A transition and a delete marker's write
+     decide again the same way. So the removals of several versions of one
      key by one pass, in parallel slots, still all complete in that pass.
   5. The null version is held to the same, by its index entry.
   6. A delete marker that expired because no version followed it is removed only while none does,
-     since its removal would make an older version current.
+     since its removal would make an older version current. rgw-go itself can list one there without
+     moving the OLH entry: the relist of a version whose removal was refused links it at its own
+     epoch. So a version of the key still in the OLH's log or in the bucket's record of unlisted
+     versions, stored and unlisted, keeps the marker too. Multisite sync's links and unlinks below
+     the entry's epoch are the one case left, recorded in `docs/differences.md`.
   7. A noncurrent transition reads the same answer before its copy, and skips a version that is
-     current. Its window may stay: it moves a version to another class and loses none.
+     current. That window may stay: it moves a version to another class and loses none. No
+     transition makes its version current over another: a current one goes on only while the key's
+     OLH entry names its version, and the link compares the entry and links below it when it names
+     another. A key with no entry, or with one behind its versions, is left with a warning.
   8. An answer that cannot be read keeps the version, and is logged as that read's failure.
-- **Seams:** `op.DeleteParams` gains the condition; `olhUnlink` gains the compare beside
-  `MarkerCmp`. The rules' decision stays in `internal/lifecycle`.
+  9. A key with versions and no OLH entry keeps them, with one warning for the key at each pass: the
+     class's unlink would take any version there for the current one. Its repair is C18.
+- **Seams:** `olhUnlink` gains the compare (`OLH`) beside `MarkerCmp`, given through the driver's
+  own `deleteObject`, so `op.DeleteParams`, which other callers fill, does not carry index bytes;
+  `lifecycle.State` gains the first listed entry of the name. The rules' decision stays in `internal/lifecycle`.
 - **Specs:** on both releases, against the emulator:
   - the schedule, with the delete before the decision, before the read again, after it, and between
     the last read and the unlink; NewerNoncurrentVersions with the same four points. The first
@@ -1227,6 +1250,141 @@ other lifecycle task: it loses acknowledged data with no fault and no stall.
   **Merge order:** it shares `internal/driver/lc_actions.go` with C16, V27 and V28, and goes before
   any of them still open. **PR:** one. **Brief:** about 45 lines.
 
+### Task C18: a key whose OLH entry a failed clear took is repaired
+
+Found by the second review of C17 on 2026-12-21 (I3), built on the emulator, and numbered before C17
+merged (PP-12). C17 tried a repair, which did not work on this state, and took it out.
+
+- **Layer:** driver. **Cluster:** one driver integration spec, on both releases, if a repair is
+  written.
+- **Files:** `internal/driver/lc_order.go` (`leaveKey`) and `internal/driver/olh.go`
+  (`olhRelink`), or wherever the repair is found to belong; a driver spec; `docs/differences.md`;
+  `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** the repair writes a key's index on state that clients' writes reach.
+  Adversarial review applies (PP-14).
+- **Why:**
+  - **The state.** A delete takes a key's last version, and its removal of the OLH head fails with
+    neither ECANCELED nor success. `clear_olh` clears the key's OLH entry and version marker from
+    the index all the same (`docs/ceph-upstream-bugs.md`, "radosgw's clear_olh clears the index's
+    OLH entry after a failed head removal"). A writer that inited on that head and linked before the
+    clear loses its link. Its replay finds no entry, which reads as ECANCELED, taken for success, so
+    the write answers success and its `user.rgw.olh.pending.*` attr stays on the head.
+  - **What is left.** The version is stored and listed, flagged current; the index has no OLH entry
+    and no version marker; the head never followed the link, so a GET of the key finds nothing.
+    rgw-go's `clearOLHHead` reproduces it. Lifecycle removes and transitions none of the
+    key's versions, with a warning at each pass.
+  - **What a refused transition leaves.** Where the entry goes, or is made again behind the version,
+    between a transition's read and its link, C17 refuses the link after the head write has landed.
+    The version is then readable in the new class and listed in the old one, and no later pass
+    finishes it: each warns about the key and leaves it. The repair ends that too.
+  - **The probe** (C17's review, round 2, "honest"): on the emulator, `v1`, then a PUT of `v2` whose
+    entry and marker are taken between its link and its replay's read of the log. After four daily
+    passes on either release the attr was still there, the entry still missing, both versions still
+    listed, and the key read as absent. C17's specs keep that state ("the last writer's link
+    taken").
+- **Known and not known of how often:** it takes an OSD failure of one op, which no client can
+  cause, and a writer of the same key inside that one delete. It has not been seen on a real
+  cluster, and the failure and the race together have not been run. By reading, the race leaves the
+  key the versions linked before the clear, normally one, and any later link or unlink of the key
+  makes an entry again, so an entry missing over several versions would need another cause, and none
+  is known. Such an entry starts again at epoch 2, below the older version's. The older version is
+  then still listed first and flagged current though the client's newer one is what the key reads
+  as. C17 keeps lifecycle's transition from making the older one current there, after which the
+  newer one was expired; the older one stays, with a warning. Its review also saw a delete marker
+  expire there while a version was listed above it, which left the key with no entry again; that was
+  not traced, and belongs to this task.
+- **Why the obvious repair fails:** C17 linked the version listed current again at its own epoch, on
+  the condition that the entry was still missing. `olhRelink` refuses a head that carries any
+  pending attr, of any age, and nothing on that path expires one, so the writer's own stale attr
+  refused the repair every time. Letting it past any pending attr is no answer: the refusal protects
+  a writer between its init and its link.
+- **What a repair has to settle:**
+  1. The stale pending attr: when it counts as abandoned, by a rule of its own or
+     `rgw_olh_pending_timeout_sec`, and who removes it.
+  2. The replay behind it: the log went with the entry, and a replay reads only the log past the
+     head's olh.ver, so a link at an epoch the head has already passed is never applied.
+  3. radosgw at work on the same key: its writers and its own `clear_olh` compare nothing the repair
+     could set, so the repair must be safe against each landing before, between and after its ops.
+  4. Null data as the current version, without the version marker, which the class cannot find to
+     link; and a delete marker, which the class writes again when a client has just removed it.
+  5. Where it runs: the lifecycle pass, a read or write that meets the state, or an operator's
+     command. Lifecycle sees only buckets with a rule, and the unreadable write matters more than
+     the version that stays.
+- **First step:** check whether `radosgw-admin bucket check olh --fix` already repairs it, by
+  running it on the built state on both releases. By reading it does not: it walks the OLH entries
+  the index holds and acts on those pending removal
+  ([rgw_bucket.cc:480-564](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L480-L564),
+  [rgw_bucket.cc:617-701](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L617-L701)),
+  and here there is none. If it does, the task is a sentence in `docs/differences.md` and in the
+  warning.
+- **Specs:** on both releases:
+  - the state built through the calls that cause it, with nothing taken from the index by hand: a
+    delete of the key's last version whose head removal fails with EIO, and a PUT that inits before
+    that removal and links before the clear;
+  - after the repair the key reads as the version whose write answered success, the pending attr is
+    gone, and lifecycle acts on the key again;
+  - a version whose transition was refused after its head write is listed in the class it is in;
+  - a live writer between its init and its link is not disturbed, and a write or a delete landing at
+    each step of the repair keeps its effect.
+- **s3-tests (PP-19):** none: no client can cause the state.
+- **Exclusions and registry:** the line of `docs/differences.md`, "Lifecycle removes an object only
+  as it was listed", that says such versions stay; the registry entry's impact and rgw-go lines.
+- **Depends on:** C17, merged. **PR:** one. **Brief:** about 45 lines.
+
+### Task C19: a null version deleted during its transition's replay leaves no empty object
+
+Found by the fourth review of C17 on 2026-12-22 (M7), reproduced on the emulator on both releases,
+and numbered before C17 merged (PP-12). C17 did not cause it: main's code does the same.
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `internal/driver/olh.go` and `internal/driver/olh_head.go` (the replay and the clear),
+  `internal/driver/put_versioned.go` (`linkTransition`) and `internal/driver/lc_transition.go`, or
+  wherever the cause is found to be; `internal/driver/lc_transition_test.go`; `docs/differences.md`;
+  `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** no new input is parsed, but a client's delete reaches the change, which
+  decides when a key's OLH head is removed. Adversarial review applies (PP-14).
+- **Why:**
+  - **The schedule.** A client PUTs `k` on a bucket never versioned, versioning is enabled, and a
+    current transition of `k` comes due. The transition rewrites the head and links it. After the
+    second write to the key's head, a client deletes `k` with `versionId=null`, and the delete
+    succeeds.
+  - **What is left.** No version is listed and the data is gone, but the OLH head stays, its
+    `olh.info` naming the null version. The OLH entry stays too, its removal pending and its log
+    untrimmed. A stat of the key answers an existing object of size 0 with no ETag. By reading, a
+    GET then answers 200 with an empty body; nobody has sent one. It lasted through the next pass,
+    and the next PUT of the key clears it.
+  - **The probe** is C17's review, round 4, "bare head". It tried the same delete at two points of
+    a null PUT on a suspended bucket, which left nothing.
+  - **How far it reaches.** The window is one replay, and it takes no fault. Nothing the client
+    wanted is lost: the key it deleted reads as an empty object in place of absent. It has been run
+    on the emulator alone.
+- **To settle first:**
+  1. The cause: which of the two replays leaves the entry's log and the head, and why the other does
+     not finish it.
+  2. Whether radosgw does the same, by reading at v19.2.7 and v20.2.4. If it does, it gets an entry
+     in `docs/ceph-upstream-bugs.md`, unreproduced, and rgw-go's fix a line in `docs/differences.md`.
+  3. Whether a null PUT's own replay can do it too, at every one of its ops and not only the two
+     tried, and any other link of the null version: a completion, a copy, a relist.
+- **Behaviour:** after the delete has succeeded and both have finished, whichever finishes last:
+  1. the key reads as absent, by GET, HEAD and both listings;
+  2. the OLH entry is settled: gone with the head when the key has no version left, or naming the
+     version that is current, its log trimmed and no pending attr of either left on the head;
+  3. nothing a client wrote is lost: a version put before, during or after the two stays, and is
+     current when it is the newest.
+- **Specs:** on both releases, against the emulator:
+  - the schedule, with the delete before and after each op of the transition's replay, on a bucket
+    never versioned before versioning was enabled, and on a suspended one. The point the review
+    found fails on main;
+  - a GET of the key after each, answering NoSuchKey;
+  - the same with another version under the null one, which is then current, and with a client's PUT
+    after the delete;
+  - the null PUT, if the third point above finds that it can.
+- **s3-tests (PP-19):** none: the schedule needs a delete inside the worker's replay, which no
+  client can time.
+- **Exclusions and registry:** as the second point above settles.
+- **Depends on:** C17, merged, whose `linkTransition` it follows. **Merge order:** apart from C18,
+  which may change the same replay. **PR:** one. **Brief:** about 40 lines.
+
 ## Order
 
 The owner asked for lifecycle early, so C6, C9 and C10a sit in the earliest waves their
@@ -1244,6 +1402,8 @@ dependencies allow; none of them waits on versioning.
 | 8, one at a time | C12 (a), (b), (c); C13 (a), (b), (c) | each PR's own dependencies; T-2 |
 | after C8 | C14, C15 | C8 |
 | next, ahead of every other lifecycle task | C17 | C13's uncached recheck merged. It loses acknowledged data with no fault and no stall |
+| sweep | C18 | C17, whose warning names the state |
+| sweep | C19 | C17; it merges apart from C18, which may change the same replay |
 | sweep | C16 | C17, which changes the same file; C10b and C11 are on main. It merges apart from V27 and V28, which change it too |
 
 - C12 and C13 are this unit's cluster tasks. They run one at a time with every other unit's
