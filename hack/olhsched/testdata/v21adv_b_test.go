@@ -247,6 +247,11 @@ type advCluster struct {
 	stall        func(ctx context.Context, g *advGate) bool
 	stallUnended int
 	stallEnded   int
+	// ungated, when set, is asked of each read before its actor parks: true
+	// sends it at once. A request reads some objects from several goroutines
+	// together, a quota check's index headers among them, where the scheduler
+	// takes one op of an actor at a time (V43).
+	ungated func(oid string) bool
 }
 
 // advStallMax is how long a stalled call waits for its context to end
@@ -315,7 +320,7 @@ func (p *advPool) WithLocator(l string) radosclient.Pool {
 }
 
 func (p *advPool) Read(ctx context.Context, oid string, o *radosclient.ReadOp, flags radosclient.OpFlags) (uint64, error) {
-	if sc := p.c.sc.Load(); sc != nil {
+	if sc := p.c.sc.Load(); sc != nil && (p.c.ungated == nil || !p.c.ungated(oid)) {
 		g := &advGate{kind: "r", pool: p.name, oid: oid, steps: o.Steps()}
 		sc.announce(ctx, g)
 		if st := p.c.stall; st != nil && st(ctx, g) {
@@ -716,14 +721,18 @@ func (e *advEnv) rgwShardWrite(ctx context.Context, call func(w *radosclient.Wri
 	return err
 }
 
-// rgwDeleteObj is apply_olh_log's delete_obj of a version with an instance:
-// the DEL prepare, the head's removal under the write tag as read, and the
-// DEL completion; ENOENT for a version with no head.
+// rgwDeleteObj is apply_olh_log's delete_obj of a version: the DEL prepare,
+// the head's removal under the write tag as read, and the DEL completion;
+// ENOENT for a version with no head. The null version's data is on the key's
+// OLH head, whose removal keeps the OLH attrs and compares nothing, as
+// delete_obj's compares nothing at v19.2.7 and v20.2.4
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6049-L6057).
 func (e *advEnv) rgwDeleteObj(ctx context.Context, key rgwcls.ObjKey) error {
-	if key.Instance == "" {
-		panic("the radosgw model removes named versions alone")
+	null := key.Instance == ""
+	oid := e.olhOID
+	if !null {
+		oid = instanceHeadOID(meta.ObjKey{Name: key.Name, Instance: key.Instance})
 	}
-	oid := instanceHeadOID(meta.ObjKey{Name: key.Name, Instance: key.Instance})
 	data, err := e.c.Pool(ctx, testDataPool, "")
 	if err != nil {
 		return err
@@ -741,10 +750,15 @@ func (e *advEnv) rgwDeleteObj(ctx context.Context, key rgwcls.ObjKey) error {
 		return err
 	}
 	w := radosclient.NewWriteOp()
-	if hadTag {
+	switch {
+	case null:
+		rgwcls.ObjRemove(w, []string{meta.AttrOLHPrefix}, e.rel)
+	case hadTag:
 		w.CmpXattr(meta.AttrIDTag, radosclient.CmpEQ, tagAsRead)
+		w.Remove()
+	default:
+		w.Remove()
 	}
-	w.Remove()
 	e.gate(ctx, "w", testDataPool, oid, w.Steps())
 	ver, err := data.Write(ctx, oid, w, radosclient.OpFlagNone)
 	if err != nil && errors.Is(err, radosclient.ErrNotFound) && v22RgwENOENTCompletes.Load() {
