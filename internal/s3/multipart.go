@@ -166,8 +166,8 @@ type copyPartResult struct {
 
 // uploadPart serves put_obj requests carrying uploadId: UploadPart and
 // UploadPartCopy. putObject calls it before anything else. The storage class
-// and the canned ACL are their headers'; the copy source is
-// x-amz-copy-source as RGWPutObj::init_processing reads it (partCopySource)
+// is its header's; the copy source is x-amz-copy-source as
+// RGWPutObj::init_processing reads it (partCopySource)
 // and x-amz-copy-source-range as sent; the four x-amz-copy-source-if-*
 // conditions are their headers' last values, nil when absent. The part of
 // get_params that reads the request alone runs through uploadPartParams
@@ -197,7 +197,7 @@ type copyPartResult struct {
 func (wr *objectWrites) uploadPart(ctx context.Context, w http.ResponseWriter, r *op.Request) error {
 	o := &op.UploadPart{
 		UploadID: r.Query.Get("uploadId"), Body: r.Body, Size: r.ContentLength,
-		StorageClass: header(r, "X-Amz-Storage-Class"), CannedACL: header(r, "X-Amz-Acl"), ChecksumField: checksumField(r),
+		StorageClass: header(r, "X-Amz-Storage-Class"), ChecksumField: checksumField(r),
 		SSECAlgorithm: headerPtr(r, "x-amz-server-side-encryption-customer-algorithm"),
 		SSECKey:       header(r, "x-amz-server-side-encryption-customer-key"),
 		SSECKeyMD5:    header(r, "x-amz-server-side-encryption-customer-key-MD5"),
@@ -260,7 +260,8 @@ func (wr *objectWrites) uploadPart(ctx context.Context, w http.ResponseWriter, r
 // by a header or by the query, is refused, and names that do not go together
 // are (readEncryption); an encryption header sent with no value is the
 // op's to refuse (op.UploadPart.EmptyEncryption), as only an upload without
-// a crypt mode is refused for it; x-amz-tagging, refused as requestTags
+// a crypt mode is refused for it; an ACL header is refused, whatever its
+// value (refuseACLHeaders); x-amz-tagging, refused as requestTags
 // refuses it, whose tags it returns; the object-lock headers'
 // retention and legal hold (objectLockHeaders), which it returns; and
 // partNumber (partNumberArg), which refuses an empty or absent one beside an
@@ -278,6 +279,9 @@ func uploadPartParams(r *op.Request, o *op.UploadPart) (*tags.Set, requestLock, 
 		return nil, requestLock{}, cerr
 	}
 	o.EmptyEncryption = c.emptyRefusal()
+	if err := refuseACLHeaders(r.Header); err != nil {
+		return nil, requestLock{}, err
+	}
 	var set *tags.Set
 	if v, ok := op.HeaderValue(r.Header, "X-Amz-Tagging"); ok {
 		s, err := requestTags(v)
@@ -301,12 +305,31 @@ func uploadPartParams(r *op.Request, o *op.UploadPart) (*tags.Set, requestLock, 
 	return set, lock, nil
 }
 
+// errHeaderNotValidHere is Amazon S3's answer to a header an operation does
+// not take, as it answered an UploadPart that sent x-amz-acl
+// (https://github.com/aws/aws-cli/issues/1674#issuecomment-163717329).
+var errHeaderNotValidHere = op.ErrInvalidArgument.WithMessage("The specified header is not valid in this context")
+
+// refuseACLHeaders refuses a part that sends x-amz-acl or a header whose name
+// starts with x-amz-grant, whatever its value, an empty one included. Amazon
+// S3's UploadPart and UploadPartCopy take neither, where radosgw stores the
+// ACL they name on the part's head and judges the part's s3:PutObject check
+// by them (docs/differences.md, "UploadPart and UploadPartCopy take no ACL
+// header").
+func refuseACLHeaders(h http.Header) error {
+	if _, sent := op.HeaderValue(h, "X-Amz-Acl"); sent || op.HasGrantHeader(h) {
+		return errHeaderNotValidHere
+	}
+	return nil
+}
+
 // uploadPartChecks is the rest of get_params and what RGWPutObj::execute
 // makes of a part's request
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L4142-L4531 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4351-L4799 at v20.2.4),
-// once the requester is authorized: the ACL, create_s3_policy's, whose
-// grantees are looked up; a retention or a legal hold on a bucket without
+// once the requester is authorized: the ACL, the one create_s3_policy builds
+// for a request without an ACL header, which uploadPartParams has refused; a
+// retention or a legal hold on a bucket without
 // object lock, refused (objectLock); a Content-MD5 that ceph_unarmor does
 // not decode to 16 bytes, InvalidDigest
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L4184-L4198,

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -108,21 +109,35 @@ func abbreviated(names []string) []string {
 	return append(names[:6:6], fmt.Sprintf("... %d more", len(names)-6))
 }
 
-// putHeaders are the header sets a PutObject or UploadPart is sent with.
-var putHeaders = map[string][]string{
-	"none":       nil,
-	"class":      {"X-Amz-Storage-Class", "NOPE"},
+// partHeaders are the header sets an UploadPart is sent with, none an ACL's,
+// which a part refuses.
+var partHeaders = map[string][]string{
+	"none":      nil,
+	"class":     {"X-Amz-Storage-Class", "NOPE"},
+	"hold":      {"X-Amz-Object-Lock-Legal-Hold", "ON"},
+	"retention": {"X-Amz-Object-Lock-Mode", "GOVERNANCE", "X-Amz-Object-Lock-Retain-Until-Date", "2030-01-01T00:00:00Z"},
+	"md5":       {"Content-MD5", md5B64("x")},
+	"tagging":   {"X-Amz-Tagging", "a=b"},
+	"ifnone":    {"If-None-Match", "*"},
+	"ifmatch":   {"If-Match", `"nope"`},
+	"stored":    partStateHeaders(),
+}
+
+// putHeaders are the header sets a PutObject is sent with: partHeaders and
+// the ACL headers.
+var putHeaders = withSets(partHeaders, map[string][]string{
 	"canned":     {"X-Amz-Acl", "public-read"},
 	"grant-nob":  {"X-Amz-Grant-Read", `id="nobody"`},
 	"grant-mail": {"X-Amz-Grant-Read", `emailAddress="nobody@example.com"`},
 	"grant-all":  {"X-Amz-Grant-Read", allUsersURI},
-	"hold":       {"X-Amz-Object-Lock-Legal-Hold", "ON"},
-	"retention":  {"X-Amz-Object-Lock-Mode", "GOVERNANCE", "X-Amz-Object-Lock-Retain-Until-Date", "2030-01-01T00:00:00Z"},
-	"md5":        {"Content-MD5", md5B64("x")},
-	"tagging":    {"X-Amz-Tagging", "a=b"},
-	"ifnone":     {"If-None-Match", "*"},
-	"ifmatch":    {"If-Match", `"nope"`},
-	"stored":     storedStateHeaders(),
+	"stored-acl": storedStateHeaders(),
+})
+
+// withSets is base and more as one map.
+func withSets(base, more map[string][]string) map[string][]string {
+	sets := maps.Clone(base)
+	maps.Copy(sets, more)
+	return sets
 }
 
 // copySources are the sources a copy names: present and missing keys of the
@@ -133,17 +148,24 @@ var copySources = []string{
 	"/plain/src?versionId=v1", "/bobs/src?versionId=v1",
 }
 
-// copyHeaders are the header sets a copy is sent with.
-var copyHeaders = map[string][]string{
+// partCopyHeaders are the header sets an UploadPartCopy is sent with, none an
+// ACL's, which a part refuses.
+var partCopyHeaders = map[string][]string{
 	"none":    nil,
 	"class":   {"X-Amz-Storage-Class", "NOPE"},
-	"canned":  {"X-Amz-Acl", "public-read"},
-	"grant":   {"X-Amz-Grant-Read", `id="nobody"`},
 	"hold":    {"X-Amz-Object-Lock-Legal-Hold", "ON"},
 	"replace": {"X-Amz-Metadata-Directive", "REPLACE"},
 	"ifmatch": {"X-Amz-Copy-Source-If-Match", `"nope"`},
-	"stored":  storedStateHeaders(),
+	"stored":  partStateHeaders(),
 }
+
+// copyHeaders are the header sets a copy is sent with: partCopyHeaders and
+// the ACL headers.
+var copyHeaders = withSets(partCopyHeaders, map[string][]string{
+	"canned":     {"X-Amz-Acl", "public-read"},
+	"grant":      {"X-Amz-Grant-Read", `id="nobody"`},
+	"stored-acl": storedStateHeaders(),
+})
 
 var _ = Describe("what the answer to a write the destination refuses reveals of its stored state", func() {
 	var (
@@ -205,14 +227,14 @@ var _ = Describe("what the answer to a write the destination refuses reveals of 
 				request{"onto itself, missing", http.MethodPut, "/plain/nope", "", []string{"X-Amz-Copy-Source", "/plain/nope"}})
 		case "UploadPart":
 			for _, up := range []string{id, "2~nope", "a.b"} {
-				for hn, h := range putHeaders {
+				for hn, h := range partHeaders {
 					rs = append(rs, request{up + "/" + hn, http.MethodPut, "/plain/k?uploadId=" + up + "&partNumber=2", "x", h})
 				}
 			}
 		case "UploadPartCopy":
 			for _, up := range []string{id, "2~nope"} {
 				for _, src := range copySources {
-					for hn, h := range copyHeaders {
+					for hn, h := range partCopyHeaders {
 						rs = append(rs, request{
 							up + src + "/" + hn, http.MethodPut, "/plain/k?uploadId=" + up + "&partNumber=2", "",
 							append([]string{"Content-Length", "0", "X-Amz-Copy-Source", src}, h...),

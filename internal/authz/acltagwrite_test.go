@@ -535,33 +535,10 @@ var _ = Describe("an object write's ACL and tags behind the S3 handler", func() 
 					rec := serveRec(ctx, h, method, target, body, hdr...)
 					return rec.Code, rec.Body.String()
 				}
-				// startUpload begins an upload of bucket's k with hdr, and returns its id.
-				startUpload := func(ctx context.Context, bucket string, hdr ...string) string {
-					GinkgoHelper()
-					code, body := sendBody(ctx, http.MethodPost, "/"+bucket+"/k?uploads", "", hdr...)
-					Expect(code).To(Equal(200))
-					_, after, ok := strings.Cut(body, "<UploadId>")
-					Expect(ok).To(BeTrue(), body)
-					id, _, _ := strings.Cut(after, "</UploadId>")
-					return id
-				}
-				// parts send an UploadPart and an UploadPartCopy from bucket's o
-				// into the upload id, each with hdr, and return their statuses.
-				parts := func(ctx context.Context, bucket, id string, hdr ...string) (int, int) {
-					part, _ := sendBody(ctx, http.MethodPut, "/"+bucket+"/k?partNumber=1&uploadId="+id, "x", hdr...)
-					partCopy, _ := sendBody(ctx, http.MethodPut, "/"+bucket+"/k?partNumber=2&uploadId="+id, "",
-						append(hdr, "X-Amz-Copy-Source", "/"+bucket+"/o")...)
-					return part, partCopy
-				}
-
 				It("judges an Allow on the canned ACL key as radosgw does, with its empty key", func(ctx SpecContext) {
 					who = bob()
 					f.setPolicy("polbkt", doc(readPolbkt, condition("Allow", "StringNotEquals", "s3:x-amz-acl", "public-read")))
 					Expect(serve(ctx, h, http.MethodPut, "/polbkt/k", "x")).To(Equal(200), "PutObject without the header")
-					id := startUpload(ctx, "polbkt", setACL, "private")
-					part, partCopy := parts(ctx, "polbkt", id)
-					Expect(part).To(Equal(200), "UploadPart without the header")
-					Expect(partCopy).To(Equal(200), "UploadPartCopy without the header")
 					Expect(serve(ctx, h, http.MethodPut, "/polbkt/k", "x", setACL, "public-read")).To(Equal(403), "PutObject naming it")
 
 					// Squid's Null holds exactly when the key is absent, and
@@ -572,23 +549,6 @@ var _ = Describe("an object write's ACL and tags behind the S3 handler", func() 
 						want = 403
 					}
 					Expect(serve(ctx, h, http.MethodPut, "/polbkt/k", "x")).To(Equal(want), "PutObject without the header under an Allow on Null false")
-				})
-
-				It("refuses parts sent without the canned ACL under a Deny for its absence", func(ctx SpecContext) {
-					who = withUserPolicy(accountIdentity(ownAcct, "u1", meta.IdentityRGW), doc(policyStmt("Allow", "Action", "*", "s3:*")))
-					for _, deny := range []string{
-						condition("Deny", "Null", "s3:x-amz-acl", "true"),
-						condition("Deny", "StringEqualsIfExists", "s3:x-amz-acl", "public-read"),
-					} {
-						f.setPolicy("acctbkt", doc(deny))
-						id := startUpload(ctx, "acctbkt", setACL, "private")
-						part, partCopy := parts(ctx, "acctbkt", id)
-						Expect(part).To(Equal(403), "UploadPart without the header, %s", deny)
-						Expect(partCopy).To(Equal(403), "UploadPartCopy without the header, %s", deny)
-						part, partCopy = parts(ctx, "acctbkt", id, setACL, "private")
-						Expect(part).To(Equal(200), "UploadPart with it, %s", deny)
-						Expect(partCopy).To(Equal(200), "UploadPartCopy with it, %s", deny)
-					}
 				})
 
 				It("refuses an ACL operation that sets its ACL by its body under a Deny for the header's absence", func(ctx SpecContext) {
@@ -643,15 +603,6 @@ var _ = Describe("an object write's ACL and tags behind the S3 handler", func() 
 							Expect(write(ctx, "acctbkt", "o", c.header, "")).To(Equal(403), "%s with %s empty, %s", name, c.header, c.deny)
 							Expect(write(ctx, "acctbkt", "o", c.header, c.value)).To(Equal(200), "%s with %s set, %s", name, c.header, c.deny)
 						})
-						id := startUpload(ctx, "acctbkt", c.header, c.value)
-						for _, hdr := range [][]string{nil, {c.header, ""}} {
-							part, partCopy := parts(ctx, "acctbkt", id, hdr...)
-							Expect(part).To(Equal(403), "UploadPart with %v, %s", hdr, c.deny)
-							Expect(partCopy).To(Equal(403), "UploadPartCopy with %v, %s", hdr, c.deny)
-						}
-						part, partCopy := parts(ctx, "acctbkt", id, c.header, c.value)
-						Expect(part).To(Equal(200), "UploadPart with %s set, %s", c.header, c.deny)
-						Expect(partCopy).To(Equal(200), "UploadPartCopy with %s set, %s", c.header, c.deny)
 					}
 
 					// A write makes the s3:PutObjectAcl check for any grant

@@ -444,14 +444,12 @@ var _ = Describe("multipart handlers", func() {
 		Expect(p.ACL.Grants).To(ContainElement(HaveField("Grant.ID", "alice")), "create_s3_policy's bucket owner is s->bucket_owner")
 	})
 
-	It("refuses a public ACL under a block of public ACLs, on CreateMultipartUpload and UploadPart", func(ctx SpecContext) {
+	It("refuses a CreateMultipartUpload's public ACL under a block of public ACLs, and serves a part", func(ctx SpecContext) {
 		id := w.initUpload(w.alice, "/plain/k")
 		w.setBucketAttrs(ctx, map[string][]byte{op.AttrPublicAccess: encodePublicAccess(acl.PublicAccessBlock{BlockPublicACLs: true})})
 		expectError(w.send(w.alice, http.MethodPost, "/plain/j?uploads", "", "X-Amz-Grant-Read", `uri="http://acs.amazonaws.com/groups/global/AllUsers"`), 403, "AccessDenied")
-		expectError(w.send(w.alice, http.MethodPut, "/plain/k?uploadId="+id+"&partNumber=1", "x", "X-Amz-Acl", "public-read"), 403, "AccessDenied")
 		Expect(w.uploads(ctx)).To(HaveLen(1))
-		Expect(w.parts(ctx, "k", id)).To(BeEmpty())
-		Expect(w.send(w.alice, http.MethodPut, "/plain/k?uploadId="+id+"&partNumber=1", "x", "X-Amz-Acl", "private").Code).To(Equal(200))
+		Expect(w.send(w.alice, http.MethodPut, "/plain/k?uploadId="+id+"&partNumber=1", "x").Code).To(Equal(200))
 	})
 
 	It("refuses an upload's tags and object-lock headers as get_params does", func(ctx SpecContext) {
@@ -926,23 +924,11 @@ var _ = Describe("multipart handlers", func() {
 			func() *op.UserRecord { return w.alice }, nil, func(id string) (string, string, string, []string) {
 				return http.MethodPut, "/plain/k?uploadId=" + id + "&partNumber=1", "x", []string{"X-Amz-Storage-Class", "NOPE"}
 			}, 400, "InvalidArgument"),
-		Entry("an UploadPart's SSE header, a refusal of the request alone, ahead of a public canned ACL under a block, which waits for authorization",
-			func() *op.UserRecord { return w.alice }, func(ctx context.Context) {
-				w.setBucketAttrs(ctx, map[string][]byte{op.AttrPublicAccess: encodePublicAccess(acl.PublicAccessBlock{BlockPublicACLs: true})})
-			}, func(id string) (string, string, string, []string) {
+		Entry("an UploadPart's SSE header ahead of its ACL header, as get_params reads them",
+			func() *op.UserRecord { return w.bob }, nil, func(id string) (string, string, string, []string) {
 				return http.MethodPut, "/plain/k?uploadId=" + id + "&partNumber=1", "x",
 					[]string{"X-Amz-Acl", "public-read", "X-Amz-Server-Side-Encryption", "AES256"}
 			}, 501, "NotImplemented"),
-		Entry("an UploadPart's public canned ACL under a block of public ACLs, refused once authorized",
-			func() *op.UserRecord { return w.alice }, func(ctx context.Context) {
-				w.setBucketAttrs(ctx, map[string][]byte{op.AttrPublicAccess: encodePublicAccess(acl.PublicAccessBlock{BlockPublicACLs: true})})
-			}, func(id string) (string, string, string, []string) {
-				return http.MethodPut, "/plain/k?uploadId=" + id + "&partNumber=1", "x", []string{"X-Amz-Acl", "public-read"}
-			}, 403, "AccessDenied"),
-		Entry("an UploadPart's grant naming no user, looked up only once authorized",
-			func() *op.UserRecord { return w.bob }, nil, func(id string) (string, string, string, []string) {
-				return http.MethodPut, "/plain/k?uploadId=" + id + "&partNumber=1", "x", []string{"X-Amz-Grant-Read", `id="nobody"`}
-			}, 403, "AccessDenied"),
 		Entry("an UploadPart's legal hold on a bucket without object lock, refused only once authorized",
 			func() *op.UserRecord { return w.bob }, nil, func(id string) (string, string, string, []string) {
 				return http.MethodPut, "/plain/k?uploadId=" + id + "&partNumber=1", "x", []string{"X-Amz-Object-Lock-Legal-Hold", "ON"}
@@ -956,12 +942,10 @@ var _ = Describe("multipart handlers", func() {
 				return http.MethodPut, "/plain/k?uploadId=" + id + "&partNumber=1", "",
 					[]string{"Content-Length", "0", "X-Amz-Copy-Source", "/nope/src", "X-Amz-Storage-Class", "NOPE"}
 			}, 400, "InvalidArgument"),
-		Entry("an UploadPartCopy source init_processing cannot parse, refused before a public canned ACL",
-			func() *op.UserRecord { return w.alice }, func(ctx context.Context) {
-				w.setBucketAttrs(ctx, map[string][]byte{op.AttrPublicAccess: encodePublicAccess(acl.PublicAccessBlock{BlockPublicACLs: true})})
-			}, func(id string) (string, string, string, []string) {
+		Entry("an UploadPartCopy source init_processing cannot parse, refused before authorization",
+			func() *op.UserRecord { return w.bob }, nil, func(id string) (string, string, string, []string) {
 				return http.MethodPut, "/plain/k?uploadId=" + id + "&partNumber=1", "",
-					[]string{"Content-Length", "0", "X-Amz-Copy-Source", "nope", "X-Amz-Acl", "public-read"}
+					[]string{"Content-Length", "0", "X-Amz-Copy-Source", "nope"}
 			}, 400, "InvalidArgument"),
 	)
 
@@ -1068,11 +1052,9 @@ var _ = Describe("multipart handlers", func() {
 			Entry("CreateMultipartUpload", http.MethodPost, func(string) string { return "/plain/j?uploads" }, "", storedStateHeaders()),
 			Entry("CreateMultipartUpload with a grant naming no user", http.MethodPost, func(string) string { return "/plain/j?uploads" }, "",
 				[]string{"X-Amz-Grant-Read", `id="nobody"`}),
-			Entry("UploadPart", http.MethodPut, func(u string) string { return "/plain/k?uploadId=" + u + "&partNumber=2" }, "x", storedStateHeaders()),
-			Entry("UploadPart with a grant naming no user", http.MethodPut, func(u string) string { return "/plain/k?uploadId=" + u + "&partNumber=2" }, "x",
-				[]string{"X-Amz-Grant-Read", `id="nobody"`}),
+			Entry("UploadPart", http.MethodPut, func(u string) string { return "/plain/k?uploadId=" + u + "&partNumber=2" }, "x", partStateHeaders()),
 			Entry("UploadPartCopy from a source that exists", http.MethodPut, func(u string) string { return "/plain/k?uploadId=" + u + "&partNumber=2" }, "",
-				append([]string{"Content-Length", "0", "X-Amz-Copy-Source", "/plain/src"}, storedStateHeaders()...)),
+				append([]string{"Content-Length", "0", "X-Amz-Copy-Source", "/plain/src"}, partStateHeaders()...)),
 			Entry("UploadPartCopy from a source key that does not exist", http.MethodPut, func(u string) string { return "/plain/k?uploadId=" + u + "&partNumber=2" }, "",
 				[]string{"Content-Length", "0", "X-Amz-Copy-Source", "/plain/nope"}),
 			Entry("UploadPartCopy from a source bucket that does not exist", http.MethodPut, func(u string) string { return "/plain/k?uploadId=" + u + "&partNumber=2" }, "",
@@ -1097,12 +1079,15 @@ var _ = Describe("multipart handlers", func() {
 	})
 })
 
-// storedStateHeaders are headers that make an object write, a multipart one,
-// PutObject or CopyObject, consult the bucket, the grantees or the source,
+// storedStateHeaders are headers that make a CreateMultipartUpload, a
+// PutObject or a CopyObject consult the bucket, the grantees or the source,
 // none of them refused by the request alone.
 func storedStateHeaders() []string {
-	return []string{
-		"X-Amz-Object-Lock-Legal-Hold", "ON", "X-Amz-Storage-Class", "NOPE", "X-Amz-Acl", "public-read",
-		"Content-MD5", md5B64("x"),
-	}
+	return append(partStateHeaders(), "X-Amz-Acl", "public-read")
+}
+
+// partStateHeaders are storedStateHeaders for a part, which takes no ACL
+// header.
+func partStateHeaders() []string {
+	return []string{"X-Amz-Object-Lock-Legal-Hold", "ON", "X-Amz-Storage-Class", "NOPE", "Content-MD5", md5B64("x")}
 }

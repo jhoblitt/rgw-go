@@ -613,6 +613,7 @@ its checks against the source at a named tag.
 | [cls_rgw's bi_list goes back to the instance entries from a non-ASCII marker](#cls_rgws-bi_list-goes-back-to-the-instance-entries-from-a-non-ascii-marker) | [#74207](https://tracker.ceph.com/issues/74207), [#74538](https://tracker.ceph.com/issues/74538), [#74539](https://tracker.ceph.com/issues/74539) | [ceph/ceph#66623](https://github.com/ceph/ceph/pull/66623), [ceph/ceph#73217](https://github.com/ceph/ceph/pull/73217) |  |
 | [radosgw's bucket purge on a record from before versioning leaves the OLH heads behind](#radosgws-bucket-purge-on-a-record-from-before-versioning-leaves-the-olh-heads-behind) | none | none | ✓ |
 | [radosgw answers 200 to an overwrite it dropped for an attribute write of the old object](#radosgw-answers-200-to-an-overwrite-it-dropped-for-an-attribute-write-of-the-old-object) | [#83523](https://tracker.ceph.com/issues/83523) | [ceph/ceph#74317](https://github.com/ceph/ceph/pull/74317) |  |
+| [radosgw's UploadPart and UploadPartCopy take an ACL header](#radosgws-uploadpart-and-uploadpartcopy-take-an-acl-header) | none | none | ✓ |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -37011,7 +37012,7 @@ Every new entry adds its row to this table, in document order.
     that sends no header is not verified here.
 - **Releases:** v19.2.7 and v20.2.4; older releases not checked.
 - **rgw-go:** adds the empty key where radosgw does, the s3:PutObject check
-  of PutObject, UploadPart and UploadPartCopy and the s3:PutObjectAcl,
+  of PutObject and the s3:PutObjectAcl,
   s3:PutObjectVersionAcl and s3:PutBucketAcl checks, and judges an Allow
   with it, as radosgw does, but a Deny both with it and without it,
   refusing if it holds either way (`policy.Env.MarkUnsent`,
@@ -37020,7 +37021,10 @@ Every new entry adds its row to this table, in document order.
   the tags they set"). It judges a request that sends `x-amz-acl` empty,
   whose canned ACL is empty too, the same way. So it does not reproduce the
   Deny's failure; a CopyObject or a CreateMultipartUpload that sends no
-  `x-amz-acl`, or sends it empty, has no such key, as on radosgw.
+  `x-amz-acl`, or sends it empty, has no such key, as on radosgw, and an
+  UploadPart or an UploadPartCopy, which refuses the header, has none
+  (`docs/differences.md`, "UploadPart and UploadPartCopy take no ACL
+  header").
 - **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 task S13's review, 2026-11-20, checking which keys a
   write that sends no ACL header carries; derived from the source, then
@@ -40117,3 +40121,49 @@ Every new entry adds its row to this table, in document order.
   replaced by one with an older mtime is sent again, up to three times, then
   answers 503. We have filed nothing.
 - **Found:** plan task V44, from the review of rgw-go's own fence, 2026-12-22.
+
+## radosgw's UploadPart and UploadPartCopy take an ACL header
+
+- **Kind:** defect, S3-correctness. Reproduced on v19.2.7 and v20.2.4 on
+  2026-12-22 by an s3-test, `test_multipart_upload_part_acl_header`: radosgw
+  serves an UploadPart that sends `x-amz-acl: private`. The grant headers and
+  UploadPartCopy are derived from the source.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - `RGWPutObj` serves UploadPart and UploadPartCopy, and its get_params
+    calls `create_s3_policy` before it reads `uploadId`, so it builds the ACL
+    a part's `x-amz-acl` or `x-amz-grant-*` headers name as a PutObject's
+    ([rgw_rest_s3.cc:2626](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L2626),
+    [rgw_rest_s3.cc:2779](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2779)).
+  - `verify_permission` adds the grant headers and the canned ACL to the
+    environment of the part's s3:PutObject check
+    ([rgw_op.cc:3966-3968](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3966-L3968),
+    [rgw_op.cc:4175-4177](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4175-L4177)),
+    and `execute` writes the ACL to the part's head
+    ([rgw_op.cc:4488-4489](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4488-L4489),
+    [rgw_op.cc:4720-4721](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4720-L4721)).
+    The completed object takes the ACL its CreateMultipartUpload stored.
+  - Amazon S3's API reference lists neither header in the request of
+    [UploadPart](https://docs.aws.amazon.com/AmazonS3/latest/API/API_UploadPart.html)
+    or
+    [UploadPartCopy](https://docs.aws.amazon.com/AmazonS3/latest/API/API_UploadPartCopy.html)
+    (read 2026-12-22), and in
+    [aws/aws-cli#1674](https://github.com/aws/aws-cli/issues/1674) (2015) it
+    answered an UploadPart that sent `x-amz-acl` 400 InvalidArgument, "The
+    specified header is not valid in this context". Not run on Amazon S3
+    since.
+- **Impact:** a part's ACL header is accepted and has no effect on the
+  object. A policy that conditions s3:PutObject on `s3:x-amz-acl` judges each
+  part by the header it sends, while the completion, which sets the object's
+  ACL from its upload, carries no such key ("[radosgw's CopyObject and
+  CreateMultipartUpload evaluate s3:PutObject without the request's ACL and
+  tag condition
+  keys](#radosgws-copyobject-and-createmultipartupload-evaluate-s3putobject-without-the-requests-acl-and-tag-condition-keys)").
+- **Releases:** v19.2.7 and v20.2.4; older releases not checked.
+- **rgw-go:** does not reproduce it: a part that sends either header is
+  answered 400 InvalidArgument, and a part's check carries no ACL key
+  (`docs/differences.md`, "UploadPart and UploadPartCopy take no ACL
+  header").
+- **Upstream:** none; we have filed nothing. A search of the
+  tracker and of ceph/ceph's pull requests on 2026-12-22 found no report.
+- **Found:** phase 2 tasks S15 and S27, 2026-12-22, establishing which
+  operations of an upload Amazon S3 lets name an ACL.

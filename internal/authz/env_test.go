@@ -400,13 +400,32 @@ var _ = Describe("BuildEnv", func() {
 			}
 		})
 
-		It("adds RGWPutObj's keys for UploadPart and UploadPartCopy", func() {
+		It("adds RGWPutObj's keys for UploadPart and UploadPartCopy in its order, then removes the empty canned ACL's", func() {
 			r := envRequest(http.MethodPut, "b", "o", "partNumber=1&uploadId=u")
 			Expect(pairsOf(cfg, r, policy.S3PutObject)).To(Equal(with(baseFor(""), "s3:x-amz-acl", "")), "UploadPart")
 			r = envRequest(http.MethodPut, "b", "o", "partNumber=1&uploadId=u", "X-Amz-Copy-Source", "/src/k")
 			Expect(pairsOf(cfg, r, policy.S3PutObject)).To(Equal(with(baseFor(""), "s3:x-amz-acl", "")), "UploadPartCopy")
 			r = envRequest(http.MethodPut, "b", "o", "", "X-Amz-Copy-Source", "/src/k", "X-Amz-Copy-Source-Range", "bytes=0-1")
 			Expect(pairsOf(cfg, r, policy.S3PutObject)).To(Equal(with(baseFor(""), "s3:x-amz-acl", "")), "a ranged copy source")
+
+			// absent is whether the environment lacks the key, which Lookup's
+			// nil says and an empty value does not.
+			absent := func(r *op.Request, key string) bool {
+				env := authz.BuildEnv(cfg, r, policy.S3PutObject)
+				return env.Lookup(key) == nil
+			}
+			for _, hdr := range [][]string{nil, {"X-Amz-Copy-Source", "/src/k"}} {
+				r = envRequest(http.MethodPut, "b", "o", "partNumber=1&uploadId=u", append([]string{"X-Amz-Tagging", "k=v"}, hdr...)...)
+				Expect(absent(r, "s3:x-amz-acl")).To(BeTrue(), "a part's canned ACL key, %v", hdr)
+				Expect(absent(r, "s3:RequestObjectTag/k")).To(BeFalse(), "a part's tag key, %v", hdr)
+				// The handler refuses these before the check is made.
+				r = envRequest(http.MethodPut, "b", "o", "partNumber=1&uploadId=u", append(aclAndTags(), hdr...)...)
+				Expect(absent(r, "s3:x-amz-acl")).To(BeTrue(), "the key of a canned ACL a part names, %v", hdr)
+				Expect(absent(r, "s3:x-amz-grant-read")).To(BeTrue(), "the key of a grant a part names, %v", hdr)
+			}
+			for _, q := range []string{"", "uploadId=", "partNumber=1"} {
+				Expect(absent(envRequest(http.MethodPut, "b", "o", q), "s3:x-amz-acl")).To(BeFalse(), "a PutObject with the query %q", q)
+			}
 		})
 
 		It("adds the copy source and the metadata directive for CopyObject, after the tags, then the ACL's keys", func() {

@@ -171,11 +171,10 @@ var _ = Describe("the permissions a write's ACL and tag headers need", func() {
 		Expect(checks(0)).To(BeEmpty())
 		Expect(f.stat(ctx, "k").Exists).To(BeTrue())
 	})
-	It("leave UploadPart's headers, which only its part's head stores, to s3:PutObject", func(ctx SpecContext) {
+	It("leave UploadPart's tag header, which only its part's head stores, to s3:PutObject", func(ctx SpecContext) {
 		id := f.initUpload(ctx, "k")
-		denied[policy.S3PutObjectAcl], denied[policy.S3PutObjectTagging] = true, true
+		denied[policy.S3PutObjectTagging] = true
 		r := f.bodyReq(http.MethodPut, "k", "x")
-		r.Header.Set("X-Amz-Acl", "public-read")
 		r.Header.Set("X-Amz-Tagging", "a=b")
 		Expect(op.Run(ctx, &op.UploadPart{UploadID: id, PartNumber: 1, Body: r.Body, Size: 1}, r)).To(Succeed())
 		Expect(checks(0)).To(BeEmpty())

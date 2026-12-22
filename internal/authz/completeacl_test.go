@@ -46,15 +46,15 @@ var _ = Describe("a CompleteMultipartUpload under a bucket policy on the canned 
 			// upload is one begun of a key, and the document that completes it.
 			type upload struct{ key, id, parts string }
 			// start begins an upload of bucket's key with hdr and sends its one
-			// part with partHdr.
-			start := func(ctx context.Context, bucket, key string, hdr []string, partHdr ...string) upload {
+			// part.
+			start := func(ctx context.Context, bucket, key string, hdr []string) upload {
 				GinkgoHelper()
 				rec := serveRec(ctx, h, http.MethodPost, "/"+bucket+"/"+key+"?uploads", "", hdr...)
 				Expect(rec.Code).To(Equal(200), rec.Body.String())
 				_, after, ok := strings.Cut(rec.Body.String(), "<UploadId>")
 				Expect(ok).To(BeTrue(), rec.Body.String())
 				id, _, _ := strings.Cut(after, "</UploadId>")
-				rec = serveRec(ctx, h, http.MethodPut, "/"+bucket+"/"+key+"?partNumber=1&uploadId="+id, "x", partHdr...)
+				rec = serveRec(ctx, h, http.MethodPut, "/"+bucket+"/"+key+"?partNumber=1&uploadId="+id, "x")
 				Expect(rec.Code).To(Equal(200), rec.Body.String())
 				// The handler sends the header as radosgw spells it, which
 				// Header.Get does not find.
@@ -108,14 +108,11 @@ var _ = Describe("a CompleteMultipartUpload under a bucket policy on the canned 
 					condition("Deny", "StringEquals", "s3:x-amz-acl", "public-read"), []int{200, 200, 200}),
 			)
 
-			It("refuses only the completion under a Deny unless the canned ACL is bucket-owner-full-control, and leaves its upload to complete later", func(ctx SpecContext) {
+			It("refuses a completion under a Deny unless the canned ACL is bucket-owner-full-control, and leaves its upload to complete later", func(ctx SpecContext) {
 				ups := startThree(ctx)
 				f.setPolicy("acctbkt", doc(condition("Deny", "StringNotEquals", "s3:x-amz-acl", "bucket-owner-full-control")))
 				Expect(serveRec(ctx, h, http.MethodPut, "/acctbkt/put", "x", naming("bucket-owner-full-control")...).Code).
 					To(Equal(200), "a PutObject naming it")
-				// Its part repeats the header, which an UploadPart is judged by.
-				ups = append(ups, start(ctx, "acctbkt", "begun-under-the-deny",
-					naming("bucket-owner-full-control"), naming("bucket-owner-full-control")...))
 				for _, u := range ups {
 					Expect(complete(ctx, "acctbkt", u)).To(Equal(403), u.key)
 					Expect(head(ctx, "acctbkt", u.key)).To(Equal(404), "%s, refused", u.key)
@@ -162,8 +159,6 @@ var _ = Describe("a CompleteMultipartUpload under a bucket policy on the canned 
 				f.setPolicy("polbkt", doc(readPolbkt, condition("Allow", "StringEquals", "s3:x-amz-acl", "bucket-owner-full-control")))
 				Expect(serveRec(ctx, h, http.MethodPut, "/polbkt/put", "x", naming("bucket-owner-full-control")...).Code).
 					To(Equal(200), "a PutObject naming it")
-				ups = append(ups, start(ctx, "polbkt", "begun-under-the-allow",
-					naming("bucket-owner-full-control"), naming("bucket-owner-full-control")...))
 				for _, u := range ups {
 					Expect(complete(ctx, "polbkt", u)).To(Equal(403), u.key)
 					Expect(complete(ctx, "polbkt", u, naming("bucket-owner-full-control")...)).To(Equal(403), "%s, naming it", u.key)

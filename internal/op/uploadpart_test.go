@@ -237,21 +237,6 @@ var _ = Describe("UploadPart", func() {
 			Expect(stats.CheckQuotaCallCount()).To(BeZero())
 		})
 	})
-	Describe("a public ACL under a block of public ACLs", func() {
-		BeforeEach(func(ctx SpecContext) {
-			f.setBucketAttrs(ctx, map[string][]byte{op.AttrPublicAccess: publicAccessAttr(acl.PublicAccessBlock{BlockPublicACLs: true})})
-		})
-
-		It("is refused once the requester is authorized, before the body is read", func(ctx SpecContext) {
-			o := f.partOf(id, 1, "")
-			o.Body, o.ACL = failingReader{}, publicReadOf(f.alice.Owner)
-			Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrAccessDenied))
-			Expect(f.parts(ctx, "k", id)).To(BeEmpty())
-		})
-		It("lets a private ACL through", func(ctx SpecContext) {
-			Expect(op.Run(ctx, f.partOf(id, 1, "x"), f.req(http.MethodPut, "plain", "k"))).To(Succeed())
-		})
-	})
 
 	Describe("with a copy source", func() {
 		var src []byte
@@ -651,28 +636,6 @@ var _ = Describe("UploadPart", func() {
 			o.Params = func(context.Context, *op.UploadPart) error { return op.ErrMissingContentLength }
 			Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrMissingContentLength))
 			Expect(authz.Invocations()).To(BeEmpty())
-		})
-		It("refuses a public canned ACL under the block once authorized, before Authorized", func(ctx SpecContext) {
-			f.setBucketAttrs(ctx, map[string][]byte{op.AttrPublicAccess: publicAccessAttr(acl.PublicAccessBlock{BlockPublicACLs: true})})
-			calls := 0
-			o := f.partOf(id, 1, "")
-			o.Body, o.CannedACL = failingReader{}, "public-read"
-			o.Authorized = func(context.Context, *op.UploadPart) error { calls++; return nil }
-			Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrAccessDenied))
-			Expect(calls).To(BeZero())
-			r := f.req(http.MethodPut, "plain", "k")
-			r.Identity = f.bob
-			o = f.partOf(id, 1, "")
-			o.Body, o.CannedACL = failingReader{}, "public-read"
-			Expect(op.Run(ctx, o, r)).To(MatchError(op.ErrAccessDenied))
-		})
-		It("refuses the public ACL Authorized builds under the block, storing nothing", func(ctx SpecContext) {
-			f.setBucketAttrs(ctx, map[string][]byte{op.AttrPublicAccess: publicAccessAttr(acl.PublicAccessBlock{BlockPublicACLs: true})})
-			o := f.partOf(id, 1, "")
-			o.Body = failingReader{}
-			o.Authorized = func(_ context.Context, o *op.UploadPart) error { o.ACL = publicReadOf(f.alice.Owner); return nil }
-			Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrAccessDenied))
-			Expect(f.parts(ctx, "k", id)).To(BeEmpty())
 		})
 		It("refuses a bucket with a default encryption once the requester is authorized, before Authorized, storing nothing", func(ctx SpecContext) {
 			f.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: {1}})
