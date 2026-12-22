@@ -33,7 +33,8 @@
     {"source":"95ca6c5379a7082a0799dab00f5f1581d921e0d3","admitted":"additive"},
     {"source":"a76dcf247b5ae7df7f23a1463e060224a65d731f","admitted":"additive"},
     {"source":"a6ae28c2e7b44f8d047b2ea09378c87a7c6740e1","admitted":"additive"},
-    {"source":"a60ea4ea5cdcc874076d45a72a82c5302791ccf3","admitted":"additive"}
+    {"source":"a60ea4ea5cdcc874076d45a72a82c5302791ccf3","admitted":"additive"},
+    {"source":"b53c52bdb9f94910f32ddce57f32315d80551c03","admitted":"additive"}
   ],
   "tests": {
     "s3tests.functional.test_headers::test_bucket_create_bad_authorization_empty": [

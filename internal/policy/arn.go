@@ -328,12 +328,36 @@ func (a ARN) String() string {
 	return "arn:" + partition + ":" + service + ":" + a.Region + ":" + a.Account + ":" + a.Resource
 }
 
+// AccountMatch is how Match compares an account. A tenant's name is
+// case-sensitive, and radosgw's ARN::match compares it without regard to
+// case; neither comparison is always the narrower, since a class matches
+// more without folding when it is negated ("[!a]" against "A") or holds a
+// range ("[A-z]" against "_").
+type AccountMatch uint8
+
+// The account comparisons.
+const (
+	// AccountBothWays matches where the pattern matches both with its case
+	// and without.
+	AccountBothWays AccountMatch = iota
+	// AccountEitherWay matches where the pattern matches with its case or
+	// without.
+	AccountEitherWay
+)
+
+func (m AccountMatch) match(pattern, account string) bool {
+	if m == AccountEitherWay {
+		return MatchWildcards(pattern, account, false) || MatchWildcards(pattern, account, true)
+	}
+	return MatchWildcards(pattern, account, false) && MatchWildcards(pattern, account, true)
+}
+
 // Match is ARN::match
-// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_arn.cc#L319-L344)
-// with a as the pattern. A candidate whose partition or service is a
-// wildcard never matches; the region and the account match with
-// MatchWildcards folding case, the resource without.
-func (a ARN) Match(candidate ARN) bool {
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_arn.cc#L319-L344 at v19.2.7
+// and v20.2.4) with a as the pattern, but for the account, which m compares.
+// A candidate whose partition or service is a wildcard never matches; the
+// region matches with MatchWildcards folding case, the resource without.
+func (a ARN) Match(candidate ARN, m AccountMatch) bool {
 	if candidate.Partition == PartitionWildcard ||
 		a.Partition != candidate.Partition && a.Partition != PartitionWildcard {
 		return false
@@ -343,6 +367,6 @@ func (a ARN) Match(candidate ARN) bool {
 		return false
 	}
 	return MatchWildcards(a.Region, candidate.Region, true) &&
-		MatchWildcards(a.Account, candidate.Account, true) &&
+		m.match(a.Account, candidate.Account) &&
 		MatchWildcards(a.Resource, candidate.Resource, false)
 }
