@@ -1581,7 +1581,15 @@ CORS gate, `phase2_cors_test.go`, the `?layout` and otp gate,
 `phase2_layout_otp_test.go`, and the lifecycle gate, `lc_test.go`, which
 need the rgw-go `make rgw-go-up` started, and the website gate,
 `phase2_website_test.go`, below. The lifecycle gate also needs the LC mode
-`off`, so that no worker changes an entry under it. The admin gate's specs
+`off`, so that no worker changes an entry under it, as do the lifecycle
+workers' specs, `lc_workers_test.go`, which start workers of their own beside
+the two gateways: an rgw-go built from the tree, and the release's radosgw in
+the toolbox, each with its deployed gateway's options. `make lc-gate` runs the
+specs labelled `lc-gate`, `lc_mixed_test.go`, which take minutes: both
+gateways' workers at once for several lifecycle days, crashed and stalled. CI
+runs it for a change to lifecycle code. A worker dies with the specs that
+started it; `no-lc-worker.sh` fails `make admin-gate`, `make lc-gate` and
+`make lc-mode` when one has not. The admin gate's specs
 sign as the user `rgwgo-admin`, which holds Rook's admin-ops
 caps and `info`, `ratelimit` and the write caps the trim, index check and
 metadata requests need, and they:

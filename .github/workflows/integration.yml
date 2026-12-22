@@ -31,6 +31,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       run: ${{ steps.filter.outputs.run }}
+      lifecycle: ${{ steps.filter.outputs.lifecycle }}
     steps:
       - name: Check out repository
         if: github.event_name == 'pull_request'
@@ -48,7 +49,11 @@ jobs:
       # only; --no-renames counts a moved file by its old name too; -z lists a
       # name as it is, where git would quote one holding a non-ASCII or
       # control character; and %q keeps a name from writing a line of its own
-      # to the log, where a workflow command could start.
+      # to the log, where a workflow command could start. The lifecycle
+      # output adds make lc-gate, minutes of lifecycle days, for a change to
+      # a package whose code the lifecycle worker's removals run through, to
+      # the specs that run it, or to what starts them. It names whole
+      # packages, so that no list of what the worker calls has to be kept.
       - name: Decide whether the pull request needs the clusters
         id: filter
         env:
@@ -58,12 +63,13 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" != pull_request ]; then
-            echo "run=true" >>"$GITHUB_OUTPUT"
+            printf 'run=true\nlifecycle=true\n' >>"$GITHUB_OUTPUT"
             exit 0
           fi
           files="${RUNNER_TEMP}/changed-files"
           git diff -z --name-only --no-renames "$BASE_SHA...$HEAD_SHA" >"$files"
           run=false
+          lifecycle=false
           changed=0
           while IFS= read -r -d '' path; do
             changed=$((changed + 1))
@@ -79,13 +85,23 @@ jobs:
               printf 'needs the clusters: %q\n' "$path"
               run=true
             fi
+            case "$path" in
+              internal/*_test.go) ;;
+              internal/driver/* | internal/lifecycle/* | internal/objectlock/* | internal/tags/* | \
+                internal/cls/rgw/* | internal/cls/lock/* | internal/op/lifecycle* | internal/s3/lifecycle* | \
+                internal/testutil/cephtest/* | test/integration/lc_* | hack/rooket/no-lc-worker.sh | Makefile | \
+                .github/workflows/integration.yml | .github/workflows/integration-cluster.yml)
+                printf 'needs the mixed lifecycle gate: %q\n' "$path"
+                lifecycle=true
+                ;;
+            esac
           done <"$files"
           if [ "$changed" -eq 0 ]; then
             echo "the pull request changes no file"
             run=true
           fi
-          echo "run=${run}"
-          echo "run=${run}" >>"$GITHUB_OUTPUT"
+          echo "run=${run}, lifecycle=${lifecycle}"
+          printf 'run=%s\nlifecycle=%s\n' "$run" "$lifecycle" >>"$GITHUB_OUTPUT"
 
   # A fork's own pull requests must not spend a pair of cluster runs on the
   # upstream gate. There the integration job fails, as it does for any skip
@@ -96,6 +112,7 @@ jobs:
     uses: ./.github/workflows/integration-cluster.yml
     with:
       release: squid
+      lifecycle: ${{ needs.changes.outputs.lifecycle == 'true' }}
 
   tentacle:
     needs: changes
@@ -103,6 +120,7 @@ jobs:
     uses: ./.github/workflows/integration-cluster.yml
     with:
       release: tentacle
+      lifecycle: ${{ needs.changes.outputs.lifecycle == 'true' }}
 
   # The required check. It passes when the filter ran and either each
   # release's job passed or the pull request needs no cluster and each was

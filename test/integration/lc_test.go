@@ -45,7 +45,7 @@ const lcMaxShardEntries = 1000
 // "Tentacle's radosgw aborts on a metadata put over an existing bucket
 // instance"). A version is listed once its tag is known to lack the fix, so
 // a later release runs the case.
-var abortsOnInstancePut = []string{"20.2.0", "20.2.1", "20.2.2", "20.2.3", "20.2.4", "20.2.5"}
+var abortsOnInstancePut = []string{"20.2.0", "20.2.1", "20.2.2", "20.2.3", "20.2.4", "20.2.5", "20.2.6"}
 
 // lcGateRules is a configuration holding each element of the lifecycle
 // grammar: a Filter of an And of a prefix, tags and both sizes, of one tag,
@@ -142,15 +142,14 @@ type lcEntry struct {
 	value []byte
 }
 
-// lcEntries is every entry of bucket b in the zone's lifecycle shards, read
-// from the shards themselves, so that one on a shard no gateway would look
-// in is found too. A bucket has one or none.
-func lcEntries(ctx context.Context, b meta.BucketID) []lcEntry {
+// allLCEntries is every entry in the zone's lifecycle shards by its key,
+// read from the shards themselves, so that one on a shard no gateway would
+// look in is found too.
+func allLCEntries(ctx context.Context) map[string][]lcEntry {
 	GinkgoHelper()
 	lcPool := store.ZoneParams().LCPool
 	h := pool(ctx, lcPool)
-	key := b.Tenant + ":" + b.Name + ":" + b.Marker
-	found := []lcEntry{}
+	found := map[string][]lcEntry{}
 	for _, oid := range listOIDs(ctx, lcPool) {
 		if !strings.HasPrefix(oid, "lc.") {
 			continue
@@ -162,12 +161,17 @@ func lcEntries(ctx context.Context, b meta.BucketID) []lcEntry {
 		Expect(omap.Err).NotTo(HaveOccurred(), "reading the omap of %s", oid)
 		Expect(omap.More).To(BeFalse(), "%s holds more than %d entries", oid, lcMaxShardEntries)
 		for k, v := range omap.Values {
-			if k == key {
-				found = append(found, lcEntry{shard: oid, value: v})
-			}
+			found[k] = append(found[k], lcEntry{shard: oid, value: v})
 		}
 	}
 	return found
+}
+
+// lcEntries is every entry of bucket b in the zone's lifecycle shards. A
+// bucket has one or none.
+func lcEntries(ctx context.Context, b meta.BucketID) []lcEntry {
+	GinkgoHelper()
+	return allLCEntries(ctx)[b.Tenant+":"+b.Name+":"+b.Marker]
 }
 
 // lcListed is an entry of radosgw-admin lc list. Squid's names the entry's

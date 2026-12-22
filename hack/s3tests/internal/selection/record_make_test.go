@@ -20,6 +20,9 @@ if [ "$1" = build ] && [ "$2" = -o ]; then
 	mkdir -p "$(dirname "$3")" && cp fake/parity "$3" && chmod +x "$3"
 fi
 `
+	// fakeNoLCWorker finds no lifecycle worker a spec left running, which
+	// make lc-mode looks for.
+	fakeNoLCWorker = "#!/bin/sh\n"
 	// fakeJq prints the Ceph version for the manifest's ceph_version.
 	fakeJq = "#!/bin/sh\necho 19.2.7\n"
 	// fakeRunSh prints the pin and the digest, or makes a run: its report,
@@ -66,6 +69,7 @@ func recordFakes(gateOnly string) string {
 	files := map[string]string{
 		"Makefile":                              readFile(filepath.Join(repoRoot, "Makefile")),
 		"hack/s3tests/run.sh":                   fakeRunSh,
+		"hack/rooket/no-lc-worker.sh":           fakeNoLCWorker,
 		"fake/bin/go":                           fakeGo,
 		"fake/bin/jq":                           fakeJq,
 		"fake/parity":                           fakeParity,

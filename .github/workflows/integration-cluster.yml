@@ -19,6 +19,10 @@ on:
         description: The Ceph release, squid or tentacle
         required: true
         type: string
+      lifecycle:
+        description: Whether to run the mixed lifecycle gate too
+        required: true
+        type: boolean
     outputs:
       passed:
         description: true when every step of the release's job succeeded; empty when it failed or never ran
@@ -30,7 +34,7 @@ permissions:
 jobs:
   cluster:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 95
     outputs:
       passed: ${{ steps.passed.outputs.passed }}
     env:
@@ -138,13 +142,20 @@ jobs:
         if: ${{ !cancelled() && steps.rgw-go.outcome == 'success' }}
         run: make admin-parity "RELEASE=${RELEASE}"
 
-      # Its go test runs under a 45-minute timeout, which fires first; the
-      # steps before it take about 14 of the job's 90 minutes, and the
-      # diagnostics and the teardown need the rest.
+      # Its go test runs under a 33-minute timeout, which fires first. The
+      # steps before it take 13 to 18 of the job's 95 minutes, and this step
+      # and the next at most 65, which leaves the diagnostics and the teardown
+      # at least 12 when both gates hang.
       - name: Admin gate
         if: ${{ !cancelled() && steps.rgw-go.outcome == 'success' }}
-        timeout-minutes: 50
+        timeout-minutes: 38
         run: make admin-gate "RELEASE=${RELEASE}"
+
+      # Its go test runs under a 22-minute timeout, which fires first.
+      - name: Mixed lifecycle gate
+        if: ${{ !cancelled() && inputs.lifecycle && steps.rgw-go.outcome == 'success' }}
+        timeout-minutes: 27
+        run: make lc-gate "RELEASE=${RELEASE}"
 
       # Collected before teardown, which removes the cluster and out/. A
       # timeout cancels the job rather than failing it. diag.sh leaves out the

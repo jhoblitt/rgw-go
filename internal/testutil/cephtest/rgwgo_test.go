@@ -171,8 +171,9 @@ var _ = Describe("StartRGWGo", func() {
 				continue
 			}
 			Expect(fn.Type.Results.List).To(HaveLen(1), "%s's results", fn.Name.Name)
-			Expect(types.ExprString(fn.Type.Results.List[0].Type)).To(Equal("*gexec.Session"), "%s's result", fn.Name.Name)
+			want := map[string]string{"StartRGWGo": "*gexec.Session", "StartKeptRGWGo": "*Kept"}[fn.Name.Name]
+			Expect(types.ExprString(fn.Type.Results.List[0].Type)).To(Equal(want), "%s's result", fn.Name.Name)
 		}
-		Expect(exported).To(ConsistOf("StartRGWGo", "RemoveRGWGoBuilds"))
+		Expect(exported).To(ConsistOf("StartRGWGo", "StartKeptRGWGo", "RemoveRGWGoBuilds"))
 	})
 })
