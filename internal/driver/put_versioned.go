@@ -406,8 +406,8 @@ var errNullLinkGaveWay = fmt.Errorf("%w: a removal of the null version's data is
 //     a stalled removal under the DEL's prepare tag (recordGaveWay) and
 //     answers errNullLinkGaveWay. Its data stays as the removal leaves it,
 //     and the record's consumer, which fences the DEL's remover before it
-//     cancels, lists it again once that DEL is stale (clearStaleRemovals,
-//     settleUnlisted).
+//     cancels, lists it again once that DEL is stale, or carries out the
+//     removal its delete logged (clearStaleRemovals, settleLogged).
 //
 // It cancels no DEL itself, whatever the DEL's age. A write cannot tell a
 // removal that its own head write has already refused from one that read the

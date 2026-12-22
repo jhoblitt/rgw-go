@@ -4877,7 +4877,7 @@ own: the record, the pass that reads it and the answer it follows are all rgw-go
     answered. A client can read by id a version no listing has, which an unrelated write then takes away;
     the bucket is charged for it, and each pass logs a warning. Ordinary priority.
   - **To be confirmed:** whether a named version's relist (`relistVersion`), which reads the same log,
-    can be held the same way.
+    can be held the same way. Confirmed by a spec: it can, and one pass now settles it too.
 - **Decision:** a pass that has canceled the DEL also settles the removal logged for it, so that the
   version ends listed or gone. Which of the two is the task's to decide, from the measurements above:
   the write answered 503 and the delete never answered, so either order is a correct one. Reason: data
@@ -4897,13 +4897,15 @@ own: the record, the pass that reads it and the answer it follows are all rgw-go
 - **Seams:** none new. CompleteMultipartUpload reads the key's current version, for its replay of the
   log alone, when no completion ever locked its upload (`completeLocked`,
   `internal/driver/mp_complete.go`); V33's eight specs "leaves the upload of a completion that moved
-  the head an exit" fail without that read. The task may drop it once they pass without it.
+  the head an exit" fail without that read. The task may drop it once they pass without it. It did not:
+  they pass, but a pass that fences or empties the head between the completion's read of it and its head write then
+  has the completion answer 200 with its data and its upload gone. The read stays, and a spec holds it.
 - **Specs:** on both releases, against the emulator, in `put_null_link_test.go` beside those eight:
   - the schedule with one write, and with a second write landing before the pass's fence, asserting
     Behaviour 1 after one pass. Both fail on main, where four passes list nothing;
   - the remover resumed before the pass's cancel and after the pass;
   - a null write between the pass's fence and its relist (Behaviour 2);
-  - the eight specs with the completion's read removed, if the task drops it;
+  - a pass just before a first completion's head write, which answers 503 and keeps its upload;
   - a purge of the bucket in the state, which leaves nothing stored.
 - **s3-tests (PP-19):** none: the state needs a gateway that stops inside a delete.
 - **Exclusions and registry:** `docs/differences.md`: the known gap in "Lifecycle and a bucket delete

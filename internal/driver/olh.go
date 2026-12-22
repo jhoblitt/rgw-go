@@ -1240,6 +1240,9 @@ func (b *bucketOLHIndex) removeVersion(ctx context.Context, key meta.ObjKey, exp
 			if !bytes.Equal(st.Attrs[meta.AttrIDTag], expectTag) {
 				return errRemovalRefused
 			}
+			if keepLocked && s.lockHolds(st) {
+				return fmt.Errorf("%s: %w", versionName(rec, key), errRemovalLocked)
+			}
 			w.CmpXattr(meta.AttrIDTag, radosclient.CmpEQ, expectTag)
 		case keepLocked:
 			if s.lockHolds(st) {

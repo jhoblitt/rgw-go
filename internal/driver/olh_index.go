@@ -41,8 +41,18 @@ var errUndecodable = errors.New("the index entry does not decode")
 // sent: its request would land on a shard that name's listing never reads.
 // Like indexOp, it changes its shard and bucket record without a lock, so it
 // serves one request and is never shared between goroutines.
+//
+// nullGuard, when not nil, is the write tag every removal of the null
+// version's data in the log a replay reads through b must find on the key's
+// head, whoever logged it (settleLogged). nullGone says that data is gone
+// already: the replay then sends no removal of it. judged, read with nullGuard
+// alone, is the op tags of the null version's removals nullGuard was judged
+// for: at any other the replay stops (errRemovalUnjudged).
 type bucketOLHIndex struct {
-	x *indexOp
+	x         *indexOp
+	nullGuard []byte
+	nullGone  bool
+	judged    map[string]bool
 }
 
 // newOLHIndex returns the OLH index of key's name in rec's bucket. The shard

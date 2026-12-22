@@ -494,7 +494,10 @@ func (s *Store) unlistedAfter(ctx context.Context, pool radosclient.Pool, oid, a
 // found gone there has its record removed and nothing linked, and while a
 // younger DEL is pending, or a recorded multipart completion's head stands
 // unfenced, the reader gives its claim back, logged, and lists nothing, for
-// the next pass. It then goes through the relist a refused
+// the next pass. It then settles a removal of the version the key's OLH log
+// still holds, to which the relist would give way (settleLogged), which may
+// remove the version: its record is then removed and nothing linked. The
+// version then goes through the relist a refused
 // removal runs (runRelist): relistNull for the null version, relistVersion
 // for a named one, under the OLH tag its record carries. The record of a
 // version the relist listed loses the refused and the stalled removals it
@@ -574,19 +577,52 @@ func (s *Store) settleUnlisted(ctx context.Context, rec *op.BucketRecord, pool r
 	if !ok {
 		return false
 	}
-	left, cerr := s.clearStaleRemovals(context.WithoutCancel(ctx), rec, key, purge)
+	// The rest runs detached, so its outcome is read and the claim released
+	// or the record removed whatever ctx does: a reader whose client left
+	// must not hold its claim for the settle age.
+	dctx := context.WithoutCancel(ctx)
+	replayed := false
+	left, judged, cerr := s.clearStaleRemovals(dctx, rec, key, purge)
+	if cerr == nil && left == removalsCleared {
+		left, replayed, cerr = s.settleLogged(dctx, rec, key, judged, false, purge)
+		if left == versionGone {
+			// Another replay took the null data since the reader judged it.
+			var done bool
+			if done, replayed, cerr = s.finishNullRemoval(dctx, rec, key, purge); cerr == nil && !done {
+				left = removalsYoung
+			}
+		}
+	}
+	if replayed {
+		if e, note, claimed, ok = s.claimReplayed(dctx, rec, pool, oid, e, note, claimed); !ok {
+			return false
+		}
+	}
 	switch {
 	case cerr != nil:
-		slog.WarnContext(ctx, "could not cancel the stale removals pending on a version a replay left unlisted; the next pass tries again", append(attrs, slog.Any("error", cerr))...)
-		s.swapRecord(context.WithoutCancel(ctx), rec, pool, oid, e.k, claimed, e.v)
+		slog.WarnContext(ctx, "could not settle the removals pending on a version a replay left unlisted; the next pass tries again", append(attrs, slog.Any("error", cerr))...)
+		s.swapRecord(dctx, rec, pool, oid, e.k, claimed, e.v)
 		return false
 	case left == versionGone:
-		s.removeRecord(context.WithoutCancel(ctx), rec, pool, oid, e.k, claimed)
+		s.removeRecord(dctx, rec, pool, oid, e.k, claimed)
 		return false
 	case left != removalsCleared:
 		leftToRemoval(ctx, left, attrs)
-		s.swapRecord(context.WithoutCancel(ctx), rec, pool, oid, e.k, claimed, e.v)
+		s.swapRecord(dctx, rec, pool, oid, e.k, claimed, e.v)
 		return false
+	}
+	if replayed {
+		stored, serr := s.versionStored(dctx, rec, key)
+		switch {
+		case serr != nil:
+			slog.WarnContext(ctx, "could not read a version again after replaying its removal; the next pass reads it again", append(attrs, slog.Any("error", serr))...)
+			s.swapRecord(dctx, rec, pool, oid, e.k, claimed, e.v)
+			return false
+		case !stored:
+			slog.InfoContext(ctx, "carried out the logged removal of a version left unlisted", attrs...)
+			s.removeRecord(dctx, rec, pool, oid, e.k, claimed)
+			return false
+		}
 	}
 	relist := s.relistNull
 	if key.Instance != "" {
@@ -594,10 +630,6 @@ func (s *Store) settleUnlisted(ctx context.Context, rec *op.BucketRecord, pool r
 			return s.relistVersion(ctx, clock, rec, v, note.OLHTag)
 		}
 	}
-	// The relist runs detached, so its outcome is read and the claim released
-	// or the record removed whatever ctx does: a reader whose client left
-	// must not hold its claim for the settle age.
-	dctx := context.WithoutCancel(ctx)
 	rerr := s.runRelist(ctx, rec, key, relist)
 	kept, err = s.storedUnlisted(dctx, rec, key)
 	switch {
@@ -614,8 +646,9 @@ func (s *Store) settleUnlisted(ctx context.Context, rec *op.BucketRecord, pool r
 
 // settleListed acts on record e, note parsed, of key's version found not
 // stored and unlisted while the record holds a stalled removal: a linker gave
-// way to a DEL on it. A version gone has its record removed. One stored and
-// listed is keepCurrent's, whose link gave way: the transition's link landed
+// way to a DEL on it. A version gone has its record removed, once what its
+// removal left is finished where the null version's remover stopped half way
+// (finishNullRemoval). One stored and listed is keepCurrent's, whose link gave way: the transition's link landed
 // and left it listed, not current, under the OLH entry that names it, as it
 // would have stayed had no DEL been there for keepCurrent's link to give way
 // to. The reader claims the record, fences the DELs' removers and cancels
@@ -640,7 +673,7 @@ func (s *Store) settleListed(ctx context.Context, rec *op.BucketRecord, pool rad
 	case err != nil:
 		slog.WarnContext(ctx, "could not read a version a linker gave way to a removal of; the next pass reads it again", append(attrs, slog.Any("error", err))...)
 		return
-	case !stored:
+	case !stored && key.Instance != "":
 		s.removeRecord(ctx, rec, pool, oid, e.k, e.v)
 		return
 	}
@@ -649,7 +682,22 @@ func (s *Store) settleListed(ctx context.Context, rec *op.BucketRecord, pool rad
 		return
 	}
 	dctx := context.WithoutCancel(ctx)
-	left, err := s.clearStaleRemovals(dctx, rec, key, purge)
+	if !stored {
+		done, replayed, ferr := s.finishNullRemoval(dctx, rec, key, purge)
+		if replayed {
+			if e, _, claimed, ok = s.claimReplayed(dctx, rec, pool, oid, e, note, claimed); !ok {
+				return
+			}
+		}
+		if ferr != nil || !done {
+			slog.WarnContext(ctx, "could not finish the removal of a recorded null version; the next pass tries again", append(attrs, slog.Any("error", ferr))...)
+			s.swapRecord(dctx, rec, pool, oid, e.k, claimed, e.v)
+			return
+		}
+		s.removeRecord(dctx, rec, pool, oid, e.k, claimed)
+		return
+	}
+	left, _, err := s.clearStaleRemovals(dctx, rec, key, purge)
 	switch {
 	case err != nil:
 		slog.WarnContext(ctx, "could not cancel the stale removals pending on a version a linker gave way to; the next pass tries again", append(attrs, slog.Any("error", err))...)
@@ -692,11 +740,21 @@ func (s *Store) settleListed(ctx context.Context, rec *op.BucketRecord, pool rad
 // the head replaced. At removalsYoung a DEL on its data entry is younger than
 // the shard's tag timeout, a removal that may still be live: a purge then
 // leaves the version's head and tails with the bucket gone, and a lifecycle
-// pass or a bucket delete acts on it at a later one.
+// pass or a bucket delete acts on it at a later one. At removalsUnjudged and
+// removalsUnclear settleLogged could not tell what the version's logged removal
+// names, and a later pass asks again.
 func leftToRemoval(ctx context.Context, left staleRemovals, attrs []any) {
-	if left == removalsHeld {
+	switch left {
+	case removalsHeld:
 		slog.InfoContext(ctx, "a recorded multipart completion wrote the head of a recorded version; it leaves the version and the removals pending on it until the upload is aborted or the head replaced", attrs...)
 		return
+	case removalsUnjudged:
+		slog.InfoContext(ctx, "a removal of a recorded version was logged while the one before it was settled; it leaves the version", attrs...)
+		return
+	case removalsUnclear:
+		slog.InfoContext(ctx, "a modification of a recorded version's key is pending, and its data may be newer than its logged removal; it leaves the version", attrs...)
+		return
+	default:
 	}
 	slog.WarnContext(ctx, "a removal younger than the tag timeout is pending on a recorded version; it leaves it", attrs...)
 }
@@ -772,6 +830,33 @@ func (s *Store) claimUnlisted(ctx context.Context, rec *op.BucketRecord, pool ra
 		return nil, false
 	}
 	return claimed, s.swapRecord(ctx, rec, pool, oid, e.k, e.v, claimed)
+}
+
+// claimReplayed is record e, note its value parsed, as the replay settleLogged
+// ran under this reader's claim left it: as it was while it still holds
+// claimed, and otherwise, the replay having merged a removal it refused or
+// kept into it and so dropped the claim, read and claimed again. It reports
+// false, and the reader stops, when the record is gone or no longer parses, or
+// another writer holds it, and when the read fails, logged: the claim then
+// lapses as a dead reader's does.
+func (s *Store) claimReplayed(ctx context.Context, rec *op.BucketRecord, pool radosclient.Pool, oid string, e unlistedEntry, note unlistedNote, claimed []byte) (unlistedEntry, unlistedNote, []byte, bool) {
+	cur, err := readRecords(ctx, pool, oid, []string{e.k})
+	if err != nil {
+		slog.WarnContext(ctx, "could not read a version's record again after replaying its removal; a later pass reads it again",
+			slog.String("bucket", rec.Info.Bucket.Name), slog.String("record", e.k), slog.Any("error", err))
+		return e, note, nil, false
+	}
+	v, ok := cur[e.k]
+	if ok && bytes.Equal(v, claimed) {
+		return e, note, claimed, true
+	}
+	now, parsed := parseUnlistedNote(v)
+	if !ok || !parsed || now.Claim != nil {
+		return e, note, nil, false
+	}
+	e.v = v
+	claimed, ok = s.claimUnlisted(ctx, rec, pool, oid, e, now)
+	return e, now, claimed, ok
 }
 
 // swapRecord rewrites record k from from to to, comparing from, and reports

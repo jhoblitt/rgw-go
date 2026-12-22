@@ -234,13 +234,17 @@ func (s *Store) recordGaveWay(ctx context.Context, rec *op.BucketRecord, key met
 //
 // A named version's head is removed whole, so one that moved is still stored,
 // and its cancels go on.
-func (s *Store) clearStaleRemovals(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, anyAge bool) (staleRemovals, error) {
+//
+// judged is the write tag the head it judged then carries, its fence's, or
+// the one the head was judged under when a write refused the fence, which that
+// head carries no more; nil when it judged none.
+func (s *Store) clearStaleRemovals(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, anyAge bool) (left staleRemovals, judged []byte, err error) {
 	en, _, err := s.newOLHIndex(rec, key).dataEntry(ctx, key)
 	switch {
 	case errors.Is(err, radosclient.ErrNotFound):
-		return removalsCleared, nil
+		return removalsCleared, nil, nil
 	case err != nil:
-		return removalsCleared, fmt.Errorf("reading the index entry of %s before listing it again: %w", versionName(rec, key), err)
+		return removalsCleared, nil, fmt.Errorf("reading the index entry of %s before listing it again: %w", versionName(rec, key), err)
 	}
 	x := s.newIndexOp(rec, key, "")
 	x.bilogFlags = rgw.BILogFlagVersionedOp
@@ -265,11 +269,11 @@ func (s *Store) clearStaleRemovals(ctx context.Context, rec *op.BucketRecord, ke
 					return true, nil
 				}
 			}
-			gone, moved, ferr := s.fenceHead(ctx, rec, key, head)
+			tag, gone, moved, ferr := s.fenceHead(ctx, rec, key, head)
 			if ferr != nil {
 				return false, ferr
 			}
-			fenced = !moved
+			fenced, judged = !moved, tag
 			if moved && key.Instance == "" {
 				now, rerr := s.readOLHHead(ctx, rec, key)
 				if rerr != nil {
@@ -290,13 +294,13 @@ func (s *Store) clearStaleRemovals(ctx context.Context, rec *op.BucketRecord, ke
 	})
 	switch {
 	case err != nil:
-		return removalsCleared, err
+		return removalsCleared, nil, err
 	case stopped != removalsCleared:
-		return stopped, nil
+		return stopped, nil, nil
 	case young:
-		return removalsYoung, nil
+		return removalsYoung, nil, nil
 	}
-	return removalsCleared, nil
+	return removalsCleared, judged, nil
 }
 
 // staleRemovals is what clearStaleRemovals left of the DELs pending on a
@@ -315,6 +319,13 @@ const (
 	// versionGone: the version's data is gone, a remover having finished but
 	// for its index completion, and nothing further is canceled.
 	versionGone
+	// removalsUnjudged: a removal of the null version was logged while the
+	// reader settled those it had judged (settleLogged).
+	removalsUnjudged
+	// removalsUnclear: a modification of the key is in flight, or was left by
+	// a gateway that stopped, and the null data may be its write rather than
+	// what a logged removal names (modifiedSince).
+	removalsUnclear
 )
 
 // fenceHead gives key's head, of rec's bucket, the OLH head for the null
@@ -326,7 +337,8 @@ const (
 // gone, nothing written, for a head that is not there or, for the null
 // version, holds no null data, and moved, nothing written, when the compare is
 // refused: another write, or a removal, moved the tag since the read, and the
-// caller judges what that left (clearStaleRemovals).
+// caller judges what that left (clearStaleRemovals). tag is the fresh tag, or
+// the one st holds where it wrote nothing.
 //
 // The tag it moves is every rgw-go request's guard on the head state it read,
 // a read of head bytes among them, so a fence refuses every request still
@@ -343,30 +355,32 @@ const (
 // parts rather than leaving a head no listing names (recordedCompleted). What
 // a client reads of the version is otherwise unchanged: the data, the attrs,
 // the mtime and the index entry are as they were.
-func (s *Store) fenceHead(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, st *op.ObjectState) (gone, moved bool, err error) {
+func (s *Store) fenceHead(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, st *op.ObjectState) (tag []byte, gone, moved bool, err error) {
+	tag = expectTag(st)
 	stored := st.Exists
 	if key.Instance == "" {
 		stored = holdsNullData(st)
 	}
 	if !stored {
-		return true, false, nil
+		return tag, true, false, nil
 	}
 	ref, err := s.headRef(ctx, rec, key)
 	if err != nil {
-		return false, false, err
+		return nil, false, false, err
 	}
+	fence := []byte(s.w.randTag() + "\x00")
 	w := radosclient.NewWriteOp()
 	w.CmpXattr(meta.AttrIDTag, radosclient.CmpEQ, st.Attrs[meta.AttrIDTag])
-	w.SetXattr(meta.AttrIDTag, []byte(s.w.randTag()+"\x00"))
+	w.SetXattr(meta.AttrIDTag, fence)
 	w.SetMtime(st.Mtime)
 	_, err = ref.pool.Write(ctx, ref.oid, w, radosclient.OpFlagNone)
 	switch {
 	case err == nil:
-		return false, false, nil
+		return fence, false, false, nil
 	case errors.Is(err, radosclient.ErrCanceled):
-		return false, true, nil
+		return tag, false, true, nil
 	case errors.Is(err, radosclient.ErrNotFound):
-		return true, false, nil
+		return tag, true, false, nil
 	}
-	return false, false, fmt.Errorf("fencing the remover of %s: %w", versionName(rec, key), err)
+	return nil, false, false, fmt.Errorf("fencing the remover of %s: %w", versionName(rec, key), err)
 }
