@@ -34,7 +34,7 @@ The set's files:
 
 | File | Unit | Tasks |
 |---|---|---|
-| `00-index.md` | this index, and the shared tasks S1 to S28 | 28 |
+| `00-index.md` | this index, and the shared tasks S1 to S29 | 29 |
 | `V-versioning.md` | the OLH protocol, versioned ops, ListObjectVersions, MFA delete | V0-V35 |
 | `L-object-lock.md` | object lock: configuration, retention, legal hold, enforcement | L1-L5b |
 | `C-lifecycle.md` | lifecycle configuration and the worker | C1-C19 |
@@ -1542,6 +1542,48 @@ here (PP-12). Mechanism only.
   it merges apart from any open task that changes `internal/acl` or authz's ACL checks, S5
   among them, one after the other. **PR:** one. **Brief:** about 40 lines.
 
+### Task S29: a delete on a suspended bucket reads the tags of the null version it removes
+
+Found by S20's review on 2026-12-22, on main, and numbered here (PP-12).
+
+- **Layer:** op and authz. **Files:** the tag read of DeleteObject's and DeleteObjects' checks
+  (`internal/op`, `internal/authz/evaluator.go`), beside `lockTarget`
+  (`internal/op/objectlock.go`), which already names the version; their specs;
+  `docs/differences.md`; `docs/ceph-upstream-bugs.md`. **Cluster:** for the s3-tests run.
+- **Security boundary:** authorization; adversarial review applies (PP-14).
+- **Why.** A delete that names no version, on a versioning-suspended bucket, removes the key's
+  null version for good. Its permission check reads the tags of the current version, which may be
+  another. So a Deny on `s3:ExistingObjectTag` that covers the null version does not stop the
+  delete when a later version without the tag is current; the review ran it on the emulator, in
+  the Tentacle format, for both ops. radosgw's check reads the current version too, by reading
+  ([rgw_op.cc:5138-5151](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L5138-L5151) and
+  [rgw_op.cc:727-738](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L727-L738),
+  [rgw_op.cc:5528-5541](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L5528-L5541) and
+  [rgw_op.cc:757-768](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L757-L768)).
+- **Decision:** such a delete does two things, removes the null version and hides the current one,
+  so a policy that reads a tag must allow it with the tags of each. Reading the null version's
+  alone would let a delete past a Deny that covers the current one, which refuses it today.
+- **Behaviour:**
+  1. On a suspended bucket, a delete naming no version is refused when the policies refuse it with
+     the current version's tags or with the null version's. DeleteObjects decides so per key.
+  2. A key with no null version, or whose null version is current, is checked as today. A null
+     version whose tags cannot be read refuses, as S20 has it for the current one.
+  3. The second read happens only on a suspended bucket whose policies name an object tag.
+  4. The version removed is the one whose tags were checked, or the check runs again, as
+     `deleteUnderLock` does for the lock.
+  5. Every other delete is unchanged, one naming `null` included.
+- **Specs:** each op, on both releases: tags on the null version alone, on the current one alone,
+  on both and on neither, under a Deny, an Allow and a negated operator; the null version
+  replaced between check and removal; the count of reads for each bucket state. Deliberate
+  breaks: either of the two checks skipped.
+- **s3-tests (PP-19):** a tagged null version under an untagged current one, on a suspended bucket
+  with the Deny: DeleteObject and DeleteObjects are refused and `null` still reads. radosgw's
+  answer, from the run, decides its known-differences line.
+- **Exclusions and registry:** a `docs/differences.md` entry, and a `docs/ceph-upstream-bugs.md`
+  entry, its evidence what the radosgw run shows.
+- **Depends on:** S20 merged, V42 merged, which changes the same delete. **PR:** one.
+  **Brief:** about 25 lines.
+
 ## Order
 
 1. **Before any phase 2 task:** unit F, the floor bump, then the deferred benchmark run on v19.2.7 and v20.2.4 (spec §9), then S1, S2 and S3 in parallel, S4 once S1 lands, S5 at once, S6 once V2 lands, S7 once V10, BC-17, BC-23, BC-10 and BC-28a land, S8 and S11 at once, S9 and S10 once L7 lands, S12 once S8 lands, S13 once S12 lands, S14 once S9 lands, S15 and S16 once S13 lands, S17 and S18 once S14 lands, S19 once WP-31 lands, S20, S21, S22, S23, S25 and S26 at once, S24 once S16 and S19 land, S27 once S15 lands, and S28 at once, apart from any open task that changes `internal/acl`.
@@ -1551,6 +1593,7 @@ here (PP-12). Mechanism only.
    - The tasks numbered on 2026-11-28 from the sweeps of 2026-11-21 and 2026-11-28 wait for no wave. F21, F24, F26, F27, F28, F29, F30, F32, V32, C16, WP-33, WP-35, WP-36 and WP-37 start at once, and so does the presigned route of F22. F22's header route waits for the owner's ruling on FD-10 (unit F), F23 for that ruling and F22, F25 for F22, F31 for F30, and WP-34 for WP-33. The write side added to V28 follows V28's delete side. C16 merges apart from V27 and V28, which change the same file.
    - V33, V34 and V35, numbered on 2026-11-28 from V25's task review and its adversarial review, start once V25 lands. V34 and V35 change the relist's placement, so they merge one after the other.
    - F33, F34, F35, S28 and WP-38, numbered on 2026-11-28 from the fuzz runs of 2026-11-21 to 2026-11-28, wait for no wave and start at once; S28 merges apart from any open task that changes `internal/acl`. The same runs added three forms to F21 and a measurement to S22.
+   - S29, numbered on 2026-12-22 from S20's review, waits for S20 and V42.
    - F36, F37 and F38, numbered on 2026-11-29 from the rados-formats fuzz run's remaining findings, wait for no wave either; F38 is an audit of the class F37 belongs to and follows F37's fix.
 3. **The hot-file rule** (PP-5, settled after the whole-plan review). Where two tasks only add a field, a helper or one call line to a shared file, no order is fixed: whichever lands first, the later rebases. A fixed order stays only where two tasks change the same function body: WP-6, V11 and BC-26 on the write-path op files, and V7b and WP-9 on `mp_complete.go`.
 4. **The cross-unit dependencies,** stated in each unit's Seams:
