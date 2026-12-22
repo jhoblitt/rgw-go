@@ -28898,26 +28898,23 @@ Every new entry adds its row to this table, in document order.
   ([rgw_lc.cc:1366](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_lc.cc#L1366),
   [rgw_lc.cc:821-822](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_lc.cc#L821-L822)).
 - **rgw-go:** differs: its pass reads the bucket's record again before each
-  listing page and just before each removal, through the metadata cache,
-  and stops the bucket, failed, when its versioning was enabled or
-  suspended since the pass began, the claim predicate now refuses it or its
-  lifecycle configuration changed, making no removal or marker that found
-  it so (`lcBucket.atPage` and `lcBucket.current`,
-  `internal/driver/lc_bucket.go`). The specs "stops at the next page,
-  leaving its objects", "leaves the rest of a page unremoved once the
-  bucket's versioning is enabled between two of its entries, and fails the
-  entry" and "fails, writing no marker, once the bucket's versioning is
-  suspended during the pass" (`internal/driver/lc_bucket_test.go`) pin
-  it. The window that remains is one removal's, from that last read to the
-  removal's own op, and with the metadata cache on also the enable's cache
-  notify. A lost notify stretches it until the cached record expires,
-  `rgw_cache_expiry_interval` after it was cached, 900 s by default
-  ([rgw.yaml.in:3330-3342](https://github.com/ceph/ceph/blob/v19.2.7/src/common/options/rgw.yaml.in#L3330-L3342),
-  [rgw.yaml.in:3509-3521](https://github.com/ceph/ceph/blob/v20.2.4/src/common/options/rgw.yaml.in#L3509-L3521)),
-  an option rgw-go's cache takes with that default. An object removed in
-  the window after versioning is enabled is removed outright, as on
-  radosgw (`docs/differences.md`, "Lifecycle stops a bucket's pass when the
-  bucket changes under it").
+  listing page and just before each removal, transition and upload abort, from
+  RADOS past the metadata cache, and stops the bucket, failed, when its
+  versioning was enabled or suspended since the pass began, the claim predicate
+  now refuses it or its lifecycle configuration changed, making no removal or
+  marker that found it so (`lcBucket.atPage` and `lcBucket.current`,
+  `internal/driver/lc_bucket.go`). The specs "stops at the next page, leaving
+  its objects", "leaves the rest of a page unremoved once the bucket's
+  versioning is enabled between two of its entries, and fails the entry" and
+  "fails, writing no marker, once the bucket's versioning is suspended during
+  the pass" (`internal/driver/lc_bucket_test.go`) pin it, and those of "the
+  lifecycle pass on a bucket another gateway changes"
+  (`internal/driver/lc_policy_test.go`) a change whose cache notify the worker
+  has not handled. The window that remains is one action's, from that last read
+  to the action's own op, so at most one action a pool slot completes after the
+  change. An object removed in the window after versioning is enabled is
+  removed outright, as on radosgw (`docs/differences.md`, "Lifecycle stops a
+  bucket's pass when the bucket changes under it").
 - **Upstream:** pending; prior art not searched.
 - **Found:** phase 2 task C10a's security review, 2026-10-22, reading both
   tags. Not reproduced on a running radosgw.

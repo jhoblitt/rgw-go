@@ -779,7 +779,7 @@ var _ = Describe("the lifecycle bucket pass", func() {
 			Expect(lcEntries(c)).To(HaveKeyWithValue(key, completed(key)))
 		})
 
-		DescribeTable("reads the bucket's record again once a page and once a removal, through the metadata cache",
+		DescribeTable("reads the bucket's record again once a page and once a removal, past the metadata cache",
 			func(ctx SpecContext, cache string, want int) {
 				open(ctx, map[string]string{"rgw_cache_enabled": cache})
 				if cache == "true" {
@@ -795,9 +795,10 @@ var _ = Describe("the lifecycle bucket pass", func() {
 				pass(ctx)
 				Expect(listed(ctx, rec)).To(BeEmpty())
 				Expect(c.Reads(rookMetaPool, rookRoot, rec.Info.Bucket.InstanceOID())).To(Equal(want))
+				Expect(c.Reads(rookMetaPool, rookRoot, rec.Info.Bucket.EntryPointOID())).To(Equal(want))
 			},
 			Entry("with the cache off: the claim's, the pass's, one for each of two pages and one for each removal", "false", 4+1001),
-			Entry("with the cache on: none, each served from the record the bucket's writes left in it", "true", 0),
+			Entry("with the cache on: as many, since the record in it can be one another gateway replaced", "true", 4+1001),
 		)
 	})
 

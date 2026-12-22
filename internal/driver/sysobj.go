@@ -79,11 +79,12 @@ func openSysObj(ctx context.Context, pools *poolCache, params meta.ZoneParams, o
 // readParams says what a read returns. attrs are the user.rgw. xattrs
 // unless rawAttrs asks for every one, as radosgw's raw_attrs does. With objv
 // the read checks the version objv read before, when it reads RADOS, and
-// leaves objv holding the version read.
+// leaves objv holding the version read. past reads RADOS past the cache.
 type readParams struct {
 	data, attrs, meta bool
 	rawAttrs          bool
 	objv              *objv
+	past              bool
 }
 
 // readResult is what a read returns: each part only when readParams asked
@@ -102,7 +103,9 @@ type readResult struct {
 // a hit serves the entry, a cached negative is ENOENT, and a miss reads
 // RADOS and caches what it read, ENOENT as a negative entry. A miss asks
 // RADOS for the stat and every xattr whatever p asks for, so the entry
-// serves a later read of them too.
+// serves a later read of them too. With past the read takes nothing from the
+// cache and leaves it as it is, so it neither trusts an entry a missed
+// notify left stale nor replaces one a later write put.
 func (s *sysobjs) read(ctx context.Context, o sysObj, p readParams) (readResult, error) {
 	name := normalName(o.pool, o.oid)
 	var mask uint32
@@ -118,7 +121,10 @@ func (s *sysobjs) read(ctx context.Context, o sysObj, p readParams) (readResult,
 	if p.objv != nil {
 		mask |= meta.CacheFlagObjVersion
 	}
-	info, err := s.cache.get(name, mask)
+	info, err := cacheInfo{}, errCacheMiss
+	if !p.past {
+		info, err = s.cache.get(name, mask)
+	}
 	switch {
 	case errors.Is(err, errNegativeEntry):
 		return readResult{}, fmt.Errorf("reading %s: %w", s.hidden.name(o.pool, o.oid), err)
@@ -147,8 +153,8 @@ func (s *sysobjs) read(ctx context.Context, o sysObj, p readParams) (readResult,
 	return res, nil
 }
 
-// readMiss reads o from RADOS and caches what it read, a missing object as
-// a negative entry; radosgw caches no other failure
+// readMiss reads o from RADOS and, but for a read past the cache, caches what
+// it read, a missing object as a negative entry; radosgw caches no other failure
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/services/svc_sys_obj_cache.cc#L200-L205).
 func (s *sysobjs) readMiss(ctx context.Context, o sysObj, name string, p readParams) (cacheInfo, error) {
 	pool, err := s.pools.get(ctx, o.pool)
@@ -157,12 +163,14 @@ func (s *sysobjs) readMiss(ctx context.Context, o sysObj, name string, p readPar
 	}
 	info, err := s.readRADOS(ctx, pool, o.oid, p)
 	if err != nil {
-		if errors.Is(err, radosclient.ErrNotFound) {
+		if errors.Is(err, radosclient.ErrNotFound) && !p.past {
 			s.cache.put(name, cacheInfo{status: -int32(syscall.ENOENT)})
 		}
 		return cacheInfo{}, fmt.Errorf("reading %s: %w", s.hidden.name(o.pool, o.oid), s.hidden.hide(o.pool, err))
 	}
-	s.cache.put(name, info)
+	if !p.past {
+		s.cache.put(name, info)
+	}
 	return info, nil
 }
 

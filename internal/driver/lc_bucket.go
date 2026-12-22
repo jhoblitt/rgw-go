@@ -222,7 +222,7 @@ func (b *lcBucket) atPage(ctx context.Context) (*op.BucketRecord, bool, error) {
 // pass.
 var errLCChanged = errors.New("bucket changed during its lifecycle pass")
 
-// current reads the bucket's record again, through the metadata cache, before
+// current reads the bucket's record again, past the metadata cache, before
 // each page and each action. A bucket that no longer loads under the entry's
 // marker is errLCStaleEntry, as run's own load is. A bucket whose user.rgw.lc
 // is no longer the pass's, whose versioning was enabled or suspended since
@@ -612,12 +612,22 @@ func (b *lcBucket) resumesAfter(ctx context.Context, rec *op.BucketRecord, e *op
 // under the prefix of each enabled rule that has DaysAfterInitiation, in
 // the prefix map's order, the bucket's multipart meta objects, unordered
 // and without versions, each page's uploads handed to the work pool
-// (abortUpload), which drains once every rule is walked. No other filter
+// (abortUpload), which drains once every rule is walked. A change an abort
+// found ends the bucket with it, as in rule. No other filter
 // applies, nor the zone's ArchiveZone check, as radosgw applies neither
 // here, and a failed page fails the bucket.
 func (b *lcBucket) multipart(ctx context.Context, ops []lifecycle.PrefixOp) error {
 	pool := lcWorkPool(b.p.s.opts.lcMaxWPWorker)
-	defer lcDrain(pool)
+	err := b.multipartRules(ctx, ops, pool)
+	lcDrain(pool)
+	if err != nil {
+		return err
+	}
+	return b.change()
+}
+
+// multipartRules is multipart's walk of each rule, its aborts handed to pool.
+func (b *lcBucket) multipartRules(ctx context.Context, ops []lifecycle.PrefixOp, pool *errgroup.Group) error {
 	for i := range ops {
 		o := &ops[i].Op
 		if !o.Enabled || o.MPExpiration <= 0 {
