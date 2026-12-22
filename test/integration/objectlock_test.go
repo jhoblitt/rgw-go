@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	. "github.com/onsi/ginkgo/v2"
@@ -24,6 +23,7 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/objectlock"
+	"github.com/jhoblitt/rgw-go/internal/testutil/signtest"
 )
 
 // objectLockUser owns the object-lock gate's buckets. Its name and keys are
@@ -126,7 +126,7 @@ func lockSend(ctx context.Context, g vGateway, method, pathQuery string) (int, h
 	req, err := http.NewRequestWithContext(ctx, method, g.url+pathQuery, http.NoBody)
 	Expect(err).NotTo(HaveOccurred())
 	req.Header.Set("X-Amz-Content-Sha256", unsignedPayloadHash)
-	Expect(v4.NewSigner().SignHTTP(ctx, g.key.creds(), req, unsignedPayloadHash, "s3", "us-east-1", time.Now())).To(Succeed())
+	Expect(signtest.Sign(ctx, req, g.key.creds(), unsignedPayloadHash, "us-east-1")).To(Succeed())
 	resp, err := rawClient.Do(req)
 	Expect(err).NotTo(HaveOccurred(), "%s %s on %s", method, pathQuery, g.name)
 	b, err := io.ReadAll(resp.Body)

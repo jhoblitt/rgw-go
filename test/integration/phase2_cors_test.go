@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	. "github.com/onsi/ginkgo/v2"
@@ -23,6 +22,7 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
+	"github.com/jhoblitt/rgw-go/internal/testutil/signtest"
 )
 
 // corsUser owns the CORS gate's buckets. Its name and keys are fixed, so a
@@ -217,7 +217,7 @@ func corsGateCases() []corsCase {
 // corsSign signs req as corsUser with SigV4 over an unsigned payload.
 func corsSign(ctx context.Context, req *http.Request) error {
 	req.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
-	return v4.NewSigner().SignHTTP(ctx, corsKey.creds(), req, "UNSIGNED-PAYLOAD", "s3", "us-east-1", time.Now())
+	return signtest.Sign(ctx, req, corsKey.creds(), "UNSIGNED-PAYLOAD", "us-east-1")
 }
 
 // corsPutBody is what g's signed PUT writes, so that the object read back

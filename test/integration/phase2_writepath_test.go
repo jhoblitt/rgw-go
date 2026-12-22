@@ -13,10 +13,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	. "github.com/onsi/ginkgo/v2"
@@ -25,6 +23,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
+	"github.com/jhoblitt/rgw-go/internal/testutil/signtest"
 )
 
 // writepathUser owns the write-path gate's buckets. Its name and keys are
@@ -94,7 +93,7 @@ func wpSend(ctx context.Context, g wpGateway, method, path string, h http.Header
 		}
 	}
 	req.Header.Set("X-Amz-Content-Sha256", payloadHash)
-	Expect(v4.NewSigner().SignHTTP(ctx, writepathKey.creds(), req, payloadHash, "s3", "us-east-1", time.Now())).To(Succeed())
+	Expect(signtest.Sign(ctx, req, writepathKey.creds(), payloadHash, "us-east-1")).To(Succeed())
 	resp, err := rawClient.Do(req)
 	Expect(err).NotTo(HaveOccurred(), "%s %s on %s", method, path, g.name)
 	b, err := io.ReadAll(resp.Body)

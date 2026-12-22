@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	. "github.com/onsi/ginkgo/v2"
@@ -27,6 +26,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
+	"github.com/jhoblitt/rgw-go/internal/testutil/signtest"
 )
 
 // lcGateUser owns the lifecycle gate's buckets and holds the metadata cap
@@ -242,7 +242,7 @@ func lcPutRaw(ctx context.Context, g vGateway, bucket string, body, sum []byte) 
 	Expect(err).NotTo(HaveOccurred())
 	req.Header.Set("Content-MD5", base64.StdEncoding.EncodeToString(sum))
 	req.Header.Set("X-Amz-Content-Sha256", unsignedPayloadHash)
-	Expect(v4.NewSigner().SignHTTP(ctx, g.key.creds(), req, unsignedPayloadHash, "s3", "us-east-1", time.Now())).To(Succeed())
+	Expect(signtest.Sign(ctx, req, g.key.creds(), unsignedPayloadHash, "us-east-1")).To(Succeed())
 	resp, err := rawClient.Do(req)
 	Expect(err).NotTo(HaveOccurred(), "PutBucketLifecycleConfiguration of %s through %s", bucket, g.name)
 	defer func() { Expect(resp.Body.Close()).To(Succeed()) }()
