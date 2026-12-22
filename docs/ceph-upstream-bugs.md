@@ -13358,7 +13358,9 @@ Every new entry adds its row to this table, in document order.
   name, answer 409 ConcurrentModification with nothing deleted
   (`refuseOtherNames`, `internal/driver/othername.go`; `docs/differences.md`,
   "An admin purge claims its bucket first, and decides on the record RADOS
-  holds").
+  holds"). It does not write the bucket back into the old owner's list either
+  (`restoreEntry` and `refuseSecondName`, there), but cannot tell an entry
+  radosgw left or wrote from a sound one.
 - **Upstream:** reported to the Ceph security team (security@ceph.io) on
   2026-10-12 together with "[radosgw's bucket rename loses a bucket config
   write made through the old name](#radosgws-bucket-rename-loses-a-bucket-config-write-made-through-the-old-name)",

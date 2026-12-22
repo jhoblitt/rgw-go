@@ -1466,18 +1466,38 @@ review and verified against the tree.
       cannot be read. radosgw's rename removes the entry first
       ([rgw_bucket.cc:1117-1122](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L1117-L1122),
       [rgw_bucket.cc:1268-1273](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L1268-L1273)).
-    - Known gap: the list can name a bucket of two names all the same. radosgw
-      logs a failure to remove the entry and goes on
-      ([rgw_bucket.cc:3424-3432](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L3424-L3432),
-      [rgw_bucket.cc:3510-3518](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L3510-L3518));
-      the old owner's CreateBucket of the name writes it again, in radosgw
-      ([rgw_sal_rados.cc:173-190](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L173-L190),
-      [rgw_sal_rados.cc:183-207](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L183-L207))
-      and in rgw-go, and so do a link and a chown of the old name; and a move
-      between tenants under one owner keeps the name the list holds. The new
-      owner's list names the new name from the start. The removal of an empty
-      bucket then takes the index the other name loads. It deletes no object, as it refuses a bucket that has one. A purge does not go by the
-      list.
+    - rgw-go does not put the entry back while another name has the bucket.
+      - CreateBucket of a name the requester owns writes the entry only when the
+        list lacks it or names another bucket id, where radosgw always writes
+        it, and first makes that listing. With an instance of the bucket under
+        another name, or a listing that fails, it leaves the list as it is and
+        logs a warning; the client's answer is the same.
+      - `PUT /admin/bucket` makes the listing before its first write and answers
+        409 ConcurrentModification, with nothing changed, when a name that is
+        neither the bucket's old nor its new one loads it, or when that cannot
+        be told. So does a metadata put over an existing entry point, and a
+        user's move into an account for a bucket the user's list and the ACL do
+        not vouch for.
+    - Known gap: radosgw can leave or write the entry all the same, and the
+      removal of an empty bucket by the old name then goes on. It aborts the
+      uploads in progress under the new name and removes the bucket index the
+      new name loads. It deletes no object, as it refuses a bucket that has one,
+      and a purge does not go by the list. The ways are:
+      - radosgw's rename failed to remove the entry, which it logs and goes past
+        ([rgw_bucket.cc:3424-3432](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L3424-L3432),
+        [rgw_bucket.cc:3510-3518](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L3510-L3518));
+      - the old owner's CreateBucket of the name reached a radosgw, which writes
+        the entry again
+        ([rgw_sal_rados.cc:173-190](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L173-L190),
+        [rgw_sal_rados.cc:183-207](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L183-L207)),
+        as a link of the old name made with radosgw does;
+      - radosgw's rename moved the bucket to another tenant under the same owner
+        and name, whose list entry holds no tenant and so names both;
+      - the rename wrote its new instance after rgw-go's listing for one of the
+        writes above, and then stopped.
+    - The new owner's list names the new name from the start, so the new owner's
+      removal of the empty bucket goes on, and takes the index the old name
+      loads.
     - A rename that stopped before the new name's entry point has written only an
       instance there, and is refused the same way while the old owner's list does
       not name the bucket. When the list names it the removal goes on: a rename

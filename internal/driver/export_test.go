@@ -940,6 +940,17 @@ func (s *Store) LinkBucketForTest(ctx context.Context, owner meta.Owner, b meta.
 	return s.linkBucket(ctx, owner, b, time.Time{})
 }
 
+// UnlinkIfRemoved is unlinkIfRemoved for the external specs.
+func UnlinkIfRemoved(s *Store, ctx context.Context, owner meta.Owner, b meta.BucketID) {
+	s.unlinkIfRemoved(ctx, owner, b)
+}
+
+// SyncOneBucketStats is syncOwnerStats for the external specs.
+func SyncOneBucketStats(s *Store, ctx context.Context, owner meta.Owner, rec *op.BucketRecord) error {
+	_, err := s.syncOwnerStats(ctx, owner, &rec.Info)
+	return err
+}
+
 // WriteInstanceAttrs creates the instance object of info with attrs, under
 // a fresh version.
 func WriteInstanceAttrs(s *Store, ctx context.Context, info meta.BucketInfo, attrs map[string][]byte) error {

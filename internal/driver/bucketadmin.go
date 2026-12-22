@@ -270,7 +270,9 @@ func ownerOf(id string) (meta.Owner, bool) {
 //
 // A rename runs renameBucket. A bucket an unfinished rename marks
 // (op.RenameIntentAttr) is refused with ConcurrentModification unless the
-// link is that rename's retry, which completes it.
+// link is that rename's retry, which completes it. So is one a name that is
+// neither the link's old nor its new one loads (refuseSecondName), as after a
+// rename of radosgw's that stopped midway, whose retry takes both names.
 func (s *Store) ChangeBucketOwner(ctx context.Context, rec *op.BucketRecord, owner meta.Owner, displayName string, newName *meta.BucketID) error {
 	raw, ok := rec.Attrs[meta.AttrACL]
 	if !ok {
@@ -298,6 +300,13 @@ func (s *Store) ChangeBucketOwner(ctx context.Context, rec *op.BucketRecord, own
 	}
 	if cerr := s.refuseClaimed(rec.Info.Bucket, rec.Attrs); cerr != nil {
 		return cerr
+	}
+	other := dst
+	if rec.Info.Bucket.Tenant == dst.Tenant && rec.Info.Bucket.Name == dst.Name {
+		other = src
+	}
+	if nerr := s.refuseSecondName(ctx, rec.Info.Bucket, other); nerr != nil {
+		return nerr
 	}
 	if src.Tenant != dst.Tenant || src.Name != dst.Name {
 		from := intent.From
@@ -1139,7 +1148,10 @@ const maxChownRounds = 10
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L1687-L1748 at v20.2.4).
 // The entry point is written under the version the round read, where
 // radosgw writes it unchecked, and a bucket an unfinished rename marks is
-// ConcurrentModification, without another round.
+// ConcurrentModification, without another round. So is one its owner's list does
+// not vouch for and another name loads (refuseSecondName); one the list names
+// pays no listing, as the chown gives the new owner's list no more than the old
+// one's said.
 func (s *Store) ChownBucket(ctx context.Context, rec *op.BucketRecord, owner meta.Owner, displayName string) error {
 	id, from := rec.Info.Bucket, rec.Info.Owner
 	for range maxChownRounds {
@@ -1155,6 +1167,11 @@ func (s *Store) ChownBucket(ctx context.Context, rec *op.BucketRecord, owner met
 		}
 		if cerr := s.refuseClaimed(cur.Info.Bucket, cur.Attrs); cerr != nil {
 			return cerr
+		}
+		if !s.listedUnderACL(ctx, cur) {
+			if nerr := s.refuseSecondName(ctx, cur.Info.Bucket, cur.Info.Bucket); nerr != nil {
+				return nerr
+			}
 		}
 		err = s.chownRound(ctx, cur, from, owner, displayName)
 		if errors.Is(err, op.ErrConcurrentModification) {

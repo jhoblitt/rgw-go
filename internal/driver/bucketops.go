@@ -225,8 +225,9 @@ func (s *Store) discardInstance(ctx context.Context, info *meta.BucketInfo) {
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L2563-L2565 at v20.2.4);
 // otherwise this try's instance and index are removed and the existing record
 // is returned with ErrBucketAlreadyExists. That existing bucket is linked to
-// p.Owner when it is p.Owner's, repairing a creation that died before its
-// link, and never when it is another owner's. A new bucket is linked to its
+// p.Owner when it is p.Owner's and its list lacks it, repairing a creation that
+// died before its link, but not while another name has the bucket
+// (restoreEntry), and never when it is another owner's. A new bucket is linked to its
 // owner, and a link that fails unlinks it again and is returned. After a link
 // the entry point is read again, and when a concurrent delete has removed it,
 // or it names another instance, the bucket is unlinked once more. Every
@@ -294,9 +295,10 @@ func (s *Store) CreateBucket(ctx context.Context, p op.CreateBucketParams) (*op.
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_sal_rados.cc#L173-L228;
 // v20.2.4
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L183-L245):
-// another owner's bucket as it is; p.Owner's own linked to it, which a link
-// the class refuses as existing leaves alone, then unlinked again when its
-// entry point has since gone. Either way the record comes back with
+// another owner's bucket as it is; p.Owner's own linked to it when its list
+// lacks it and no other name has the bucket (restoreEntry), where radosgw always
+// links it, which a link the class refuses as existing leaves alone, then
+// unlinked again when its entry point has since gone. Either way the record comes back with
 // ErrBucketAlreadyExists, which the op decides on by owner.
 func (s *Store) existingBucket(ctx context.Context, p op.CreateBucketParams, existing *op.BucketRecord) (*op.BucketRecord, error) {
 	exists := fmt.Errorf("bucket %s: %w", p.Name, op.ErrBucketAlreadyExists)
@@ -304,13 +306,16 @@ func (s *Store) existingBucket(ctx context.Context, p op.CreateBucketParams, exi
 		return existing, exists
 	}
 	b := existing.Info.Bucket
-	if err := s.linkBucket(ctx, p.Owner, b, existing.Info.CreationTime.Time); err != nil {
+	linked, err := s.restoreEntry(ctx, p.Owner, b, existing.Info.CreationTime.Time)
+	if err != nil {
 		if errors.Is(err, radosclient.ErrExists) {
 			return existing, exists
 		}
 		return nil, fmt.Errorf("linking bucket %s to %s: %w", p.Name, p.Owner, op.FromRADOS(err, op.ScopeBucket))
 	}
-	s.unlinkIfRemoved(ctx, p.Owner, b)
+	if linked {
+		s.unlinkIfRemoved(ctx, p.Owner, b)
+	}
 	return existing, exists
 }
 
@@ -326,8 +331,8 @@ func (s *Store) existingBucket(ctx context.Context, p op.CreateBucketParams, exi
 // owner's bucket leaves b's entry stale, so b is unlinked, where radosgw
 // keeps the entry. The same owner's bucket shares b's entry, which this
 // link may have pointed back at b after that bucket's own link, so the
-// entry point's instance is linked again and the owner's list names the
-// live bucket.
+// entry point's instance is linked again, unless another name has it too
+// (restoreEntry), and the owner's list names the live bucket.
 func (s *Store) unlinkIfRemoved(ctx context.Context, owner meta.Owner, b meta.BucketID) {
 	e, err := s.readEntryPoint(ctx, b.Tenant, b.Name)
 	switch {
@@ -338,7 +343,7 @@ func (s *Store) unlinkIfRemoved(ctx context.Context, owner meta.Owner, b meta.Bu
 	case e.ep.Owner.String() == owner.String():
 		slog.WarnContext(ctx, "the bucket entry point names the owner's newer instance; linking it again", slog.String("bucket", b.Name),
 			slog.String("instance", b.ID), slog.String("entry_point", e.ep.Bucket.ID))
-		if lerr := s.linkBucket(ctx, owner, e.ep.Bucket, e.ep.CreationTime.Time); lerr != nil {
+		if _, lerr := s.restoreEntry(ctx, owner, e.ep.Bucket, e.ep.CreationTime.Time); lerr != nil {
 			slog.WarnContext(ctx, "failed to link bucket", slog.String("bucket", b.Name), slog.Any("error", lerr))
 		}
 		return

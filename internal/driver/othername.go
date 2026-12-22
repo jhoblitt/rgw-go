@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/denc"
@@ -28,10 +29,11 @@ import (
 // only when the owner's list does not vouch for the bucket (listedUnderACL),
 // which costs one read. The list can vouch for a bucket with two names: the
 // rename goes on when its removal of the entry fails, and the old owner's
-// CreateBucket of the name writes the entry again, in radosgw
+// CreateBucket of the name writes the entry again in radosgw
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L173-L190 at v19.2.7,
-// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L183-L207 at v20.2.4)
-// and here (existingBucket).
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L183-L207 at v20.2.4).
+// rgw-go itself puts no entry back for such a bucket (restoreEntry,
+// refuseSecondName).
 //
 // An instance under another name whose entry point does not load the id is a
 // rename's too: one that has not written the entry point yet, or one that
@@ -52,8 +54,7 @@ func (s *Store) refuseOtherNames(ctx context.Context, cur *op.BucketRecord, purg
 	for i := range others {
 		o := &others[i]
 		if listed {
-			e, err := s.readEntryPointFrom(ctx, o.Tenant, o.Name, true)
-			if errors.Is(err, op.ErrNoSuchBucket) || err == nil && e.ep.Bucket.ID != b.ID {
+			if loads, err := s.nameLoads(ctx, o, b.ID); err == nil && !loads {
 				continue
 			}
 		}
@@ -63,6 +64,68 @@ func (s *Store) refuseOtherNames(ctx context.Context, cur *op.BucketRecord, purg
 		return fmt.Errorf("bucket %s has an instance under another name, %s: %w", b.Key(), o.Key(), op.ErrNamedElsewhere)
 	}
 	return nil
+}
+
+// nameLoads reports whether the entry point of o's name loads the bucket id,
+// read past the metadata cache.
+func (s *Store) nameLoads(ctx context.Context, o *meta.BucketID, id string) (bool, error) {
+	e, err := s.readEntryPointFrom(ctx, o.Tenant, o.Name, true)
+	if errors.Is(err, op.ErrNoSuchBucket) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return e.ep.Bucket.ID == id, nil
+}
+
+// refuseSecondName ends a change that would write b into an owner's list, and
+// so vouch for it to the removal of an empty bucket (refuseOtherNames), with
+// op.ErrNamedElsewhere when a name other than b's own and dst loads its id, or
+// when that cannot be told. An instance no entry point loads does not refuse
+// it, so that a link gives up a rename that stopped before its entry point.
+func (s *Store) refuseSecondName(ctx context.Context, b, dst meta.BucketID) error {
+	others, err := s.otherNames(ctx, b)
+	if err != nil {
+		return fmt.Errorf("%w: %w", op.ErrNamedElsewhere, err)
+	}
+	for i := range others {
+		o := &others[i]
+		if o.Tenant == dst.Tenant && o.Name == dst.Name {
+			continue
+		}
+		loads, err := s.nameLoads(ctx, o, b.ID)
+		if err != nil {
+			return fmt.Errorf("%w: reading the entry point of %s: %w", op.ErrNamedElsewhere, o.Key(), err)
+		}
+		if loads {
+			return fmt.Errorf("bucket %s is also loaded by %s: %w", b.Key(), o.Key(), op.ErrNamedElsewhere)
+		}
+	}
+	return nil
+}
+
+// restoreEntry links b to owner unless owner's list names it already, and
+// reports whether it did. It leaves out, with a warning, a bucket another name
+// has an instance of, or may have: radosgw's rename takes the entry away first,
+// and putting it back would vouch for the bucket to its removal by this name
+// (refuseOtherNames).
+func (s *Store) restoreEntry(ctx context.Context, owner meta.Owner, b meta.BucketID, created time.Time) (bool, error) {
+	ent, _, err := s.ownerEntry(ctx, owner, b)
+	if err != nil || ent != nil && ent.Bucket.BucketID == b.ID {
+		return false, err
+	}
+	others, err := s.otherNames(ctx, b)
+	if err != nil || len(others) > 0 {
+		names := make([]string, len(others))
+		for i := range others {
+			names[i] = others[i].Key()
+		}
+		slog.WarnContext(ctx, "the owner's list lacks a bucket another name has or may have, so it is not put back",
+			slog.String("bucket", b.Key()), slog.String("owner", owner.String()), slog.Any("others", names), slog.Any("error", err))
+		return false, nil
+	}
+	return true, s.linkBucket(ctx, owner, b, created)
 }
 
 // listedUnderACL reports whether the bucket list of cur's owner names it by

@@ -78,7 +78,8 @@ type BucketAdminStore interface {
 	// is renamed (a new instance and entry point, the old ones removed). rec
 	// is updated in place. A bucket a removal has claimed
 	// (BucketStore.ClaimRemoval) is ErrConcurrentModification with nothing
-	// written.
+	// written, and one a name other than its old and new ones loads, or may
+	// load, ErrNamedElsewhere.
 	ChangeBucketOwner(ctx context.Context, rec *BucketRecord, owner meta.Owner, displayName string, newName *meta.BucketID) error
 	// UnlinkBucketOwner is RGWBucketCtl::unlink_bucket with update_entrypoint
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_bucket.cc#L1023):

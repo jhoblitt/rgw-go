@@ -127,6 +127,23 @@ func (f *removalFixture) deleteBucket(ctx context.Context) error {
 	return o.Execute(ctx, r)
 }
 
+// createAgain is the old owner's CreateBucket of b, through the gateway that
+// made it, as the emulator's two gateways would give two buckets one id.
+func (f *removalFixture) createAgain(ctx context.Context) error {
+	_, err := f.s.CreateBucket(ctx, op.CreateBucketParams{
+		Name: "b", Owner: aliceOwner, Zonegroup: "zg-ceph-objectstore", Placement: meta.PlacementRule{Name: "default-placement"},
+		Attrs: attrsWithACL(aliceOwner), Exclusive: true,
+	})
+	return err
+}
+
+// link is PUT /admin/bucket of name for uid, renamed when to is not empty.
+func (f *removalFixture) link(ctx context.Context, uid, name, to string) error {
+	l := op.NewLinkBucket()
+	l.UID, l.Bucket, l.NewBucketName = meta.UserID{ID: uid}, name, to
+	return f.run(ctx, f.other.Env(), l)
+}
+
 // renamedTo is the new name the specs' rename gives b.
 var renamedTo = meta.BucketID{Name: "c"}
 
@@ -181,29 +198,16 @@ var _ = Describe("a removal of a bucket radosgw's rename left two names", func()
 					})
 				}
 
-				for vouch, again := range map[string]func(ctx context.Context){
-					"the rename's removal of the entry failed": func(ctx context.Context) {
-						Expect(f.other.LinkBucketForTest(ctx, aliceOwner, rec.Info.Bucket)).To(Succeed())
-					},
-					"the old owner created the bucket again": func(ctx context.Context) {
-						_, err := f.other.CreateBucket(ctx, op.CreateBucketParams{
-							Name: "b", Owner: aliceOwner, Zonegroup: "zg-ceph-objectstore", Placement: meta.PlacementRule{Name: "default-placement"},
-							Attrs: attrsWithACL(aliceOwner), Exclusive: true,
-						})
-						Expect(err).To(MatchError(op.ErrBucketAlreadyExists))
-					},
-				} {
-					It("leaves it to "+how+" when the old owner's list names it, as "+vouch, func(ctx SpecContext) {
-						f.fill(ctx, 3)
-						stopAfter(f.radosgwRename(ctx, rec, renamedTo, bobOwner), newNameWritten)
-						again(ctx)
-						Expect(f.lists()).To(ContainElement("alice"))
-						Expect(purge(ctx, f)).To(MatchError(op.ErrConcurrentModification))
-						f.whole(ctx, renamedTo, bobOwner, 3)
-						f.whole(ctx, rec.Info.Bucket, aliceOwner, 3)
-						Expect(f.logs.String()).To(ContainSubstring("left the bucket's index and objects to two names"))
-					})
-				}
+				It("leaves it to "+how+" when the old owner's list names it, as radosgw's CreateBucket or failed unlink leaves it", func(ctx SpecContext) {
+					f.fill(ctx, 3)
+					stopAfter(f.radosgwRename(ctx, rec, renamedTo, bobOwner), newNameWritten)
+					Expect(f.other.LinkBucketForTest(ctx, aliceOwner, rec.Info.Bucket)).To(Succeed())
+					Expect(f.lists()).To(ContainElement("alice"))
+					Expect(purge(ctx, f)).To(MatchError(op.ErrConcurrentModification))
+					f.whole(ctx, renamedTo, bobOwner, 3)
+					f.whole(ctx, rec.Info.Bucket, aliceOwner, 3)
+					Expect(f.logs.String()).To(ContainSubstring("left the bucket's index and objects to two names"))
+				})
 
 				It("leaves it to "+how+" while the zone's buckets cannot be listed, and removes one of one name once they can", func(ctx SpecContext) {
 					f.fill(ctx, 3)
@@ -358,6 +362,141 @@ var _ = Describe("a removal of a bucket radosgw's rename left two names", func()
 					}
 				})
 			}
+
+			for n := 1; n <= 6; n++ {
+				It(fmt.Sprintf("keeps them from the old owner's CreateBucket and DeleteBucket after write %d of the rename", n), func(ctx SpecContext) {
+					f.uploads(ctx, 2)
+					stopAfter(f.radosgwRename(ctx, rec, renamedTo, bobOwner), n)
+					err := f.createAgain(ctx)
+					switch {
+					case n < newInstanceWritten:
+						// No other name has the bucket yet: it is alice's alone.
+						Expect(err).To(MatchError(op.ErrBucketAlreadyExists))
+						Expect(f.lists()).To(Equal([]string{"alice"}))
+						Expect(f.deleteBucket(ctx)).To(Succeed())
+						f.gone(ctx, rec)
+						return
+					case n < oldNameRemoved:
+						Expect(err).To(MatchError(op.ErrBucketAlreadyExists))
+						Expect(f.lists()).To(BeEmpty())
+						Expect(f.logs.String()).To(ContainSubstring("so it is not put back"))
+						Expect(f.deleteBucket(ctx)).To(MatchError(op.ErrConcurrentModification))
+						f.whole(ctx, rec.Info.Bucket, aliceOwner, 0)
+					default:
+						Expect(err).NotTo(HaveOccurred())
+						Expect(f.deleteBucket(ctx)).To(Succeed(), "a bucket of its own")
+					}
+					if n >= newNameWritten {
+						f.whole(ctx, renamedTo, bobOwner, 0)
+					}
+					Expect(f.indexObjects(rec)).NotTo(BeEmpty())
+					res, err := f.other.ListObjects(ctx, rec, op.ListObjectsParams{NS: meta.NSMultipart, MaxKeys: 1000})
+					Expect(err).NotTo(HaveOccurred())
+					Expect(res.Entries).To(HaveLen(2), "the uploads")
+				})
+			}
+
+			It("has the old owner's CreateBucket put back a lost entry of a bucket of one name, at one listing, and read no more for one listed", func(ctx SpecContext) {
+				Expect(f.createAgain(ctx)).To(MatchError(op.ErrBucketAlreadyExists))
+				Expect(f.ops.listings.Load()).To(BeZero())
+				pool, oid := driver.OwnerBucketsObj(f.s, aliceOwner)
+				stale := rec.Info.Bucket
+				stale.ID += "0"
+				for _, lose := range []func(){
+					func() { delete(f.c.Object(pool.Name, pool.NS, oid).Omap, "b") },
+					func() { Expect(f.other.LinkBucketForTest(ctx, aliceOwner, stale)).To(Succeed()) },
+				} {
+					lose()
+					f.ops.listings.Store(0)
+					Expect(f.createAgain(ctx)).To(MatchError(op.ErrBucketAlreadyExists))
+					Expect(f.ops.listings.Load()).To(BeEquivalentTo(1))
+					f.ops.listings.Store(0)
+					Expect(f.createAgain(ctx)).To(MatchError(op.ErrBucketAlreadyExists))
+					Expect(f.ops.listings.Load()).To(BeZero(), "the list names the bucket by its id again")
+				}
+			})
+
+			It("has the old owner's CreateBucket leave the list while the zone's buckets cannot be listed", func(ctx SpecContext) {
+				pool, oid := driver.OwnerBucketsObj(f.s, aliceOwner)
+				delete(f.c.Object(pool.Name, pool.NS, oid).Omap, "b")
+				failed := error(syscall.EIO)
+				f.ops.failList.Store(&failed)
+				Expect(f.createAgain(ctx)).To(MatchError(op.ErrBucketAlreadyExists))
+				Expect(f.lists()).To(BeEmpty())
+				Expect(f.logs.String()).To(ContainSubstring("so it is not put back"))
+			})
+
+			It("does not put an entry back for the bucket a name was given meanwhile, when a rename has left that two names", func(ctx SpecContext) {
+				Expect(f.s.DeleteBucket(ctx, rec)).To(Succeed())
+				Expect(f.createAgain(ctx)).NotTo(HaveOccurred())
+				live, err := f.other.GetBucketUncached(ctx, "", "b")
+				Expect(err).NotTo(HaveOccurred())
+				stopAfter(f.radosgwRename(ctx, live, renamedTo, bobOwner), newNameWritten)
+				Expect(live.Info.Bucket.ID).NotTo(Equal(rec.Info.Bucket.ID))
+				driver.UnlinkIfRemoved(f.s, ctx, aliceOwner, rec.Info.Bucket)
+				Expect(f.lists()).To(BeEmpty())
+				Expect(driver.RemoveEntryPoint(f.other, ctx, "", "c", meta.ObjVersion{})).To(Succeed())
+				f.c.Remove(rookMetaPool, rookRoot, meta.BucketID{Name: "c", ID: live.Info.Bucket.ID}.InstanceOID())
+				driver.UnlinkIfRemoved(f.s, ctx, aliceOwner, rec.Info.Bucket)
+				Expect(f.lists()).To(Equal([]string{"alice"}), "one name is left")
+			})
+
+			for how, change := range map[string]func(ctx context.Context) error{
+				"a link of the old name to its owner": func(ctx context.Context) error {
+					return f.link(ctx, "alice", "b", "")
+				},
+				"a link of the old name to a third user": func(ctx context.Context) error {
+					return f.link(ctx, "carol", "b", "")
+				},
+				"a link of the new name": func(ctx context.Context) error {
+					return f.link(ctx, "bob", "c", "")
+				},
+				"a rename of the old name to a third name": func(ctx context.Context) error {
+					return f.link(ctx, "alice", "b", "d")
+				},
+				"a chown": func(ctx context.Context) error {
+					return f.other.ChownBucket(ctx, f.record(ctx, f.other), carolOwner, "carol")
+				},
+				"a metadata put of the old name's entry point": func(ctx context.Context) error {
+					e, err := f.other.Get(ctx, "bucket", "b")
+					if err != nil {
+						return err
+					}
+					return f.other.Put(ctx, "bucket", "b", e, op.PutMetadataOptions{})
+				},
+			} {
+				It("refuses "+how+", which would write the bucket into a list, and allows it once one name is left", func(ctx SpecContext) {
+					stopAfter(f.radosgwRename(ctx, rec, renamedTo, bobOwner), newNameWritten)
+					Expect(change(ctx)).To(MatchError(op.ErrNamedElsewhere))
+					Expect(f.lists()).To(BeEmpty())
+					f.whole(ctx, rec.Info.Bucket, aliceOwner, 0)
+					f.whole(ctx, renamedTo, bobOwner, 0)
+					f.c.FailNextRead(rookMetaPool, rookRoot, "c", syscall.EIO)
+					Expect(change(ctx)).To(HaveOccurred())
+					failed := error(syscall.EIO)
+					f.ops.failList.Store(&failed)
+					Expect(change(ctx)).To(MatchError(op.ErrNamedElsewhere))
+					f.ops.failList.Store(nil)
+					Expect(f.lists()).To(BeEmpty())
+					if how == "a link of the new name" {
+						Expect(driver.RemoveEntryPoint(f.other, ctx, "", "b", meta.ObjVersion{})).To(Succeed())
+					} else {
+						Expect(driver.RemoveEntryPoint(f.other, ctx, "", "c", meta.ObjVersion{})).To(Succeed())
+					}
+					Expect(change(ctx)).To(Succeed())
+				})
+			}
+
+			It("does not write an entry back with the owner's stats", func(ctx SpecContext) {
+				stopAfter(f.radosgwRename(ctx, rec, renamedTo, bobOwner), newNameWritten)
+				Expect(driver.SyncOneBucketStats(f.other, ctx, aliceOwner, rec)).To(Succeed())
+				Expect(f.lists()).To(BeEmpty())
+			})
+
+			It("lists nothing for a chown of a bucket its owner's list names", func(ctx SpecContext) {
+				Expect(f.other.ChownBucket(ctx, rec, carolOwner, "carol")).To(Succeed())
+				Expect(f.ops.listings.Load()).To(BeZero())
+			})
 
 			It("takes an account's list and a tenant's bucket as it takes a user's", func(ctx SpecContext) {
 				acct := meta.AccountOwner("RGW00000000000000001")

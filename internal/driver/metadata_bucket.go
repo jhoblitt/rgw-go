@@ -173,6 +173,12 @@ func (s *Store) putEntryPoint(ctx context.Context, key string, e op.MetadataEntr
 		if err != nil {
 			return err
 		}
+	} else if ep.Linked {
+		// The owner's list is to name the bucket, which vouches for it to a removal.
+		err = s.refuseSecondName(ctx, ep.Bucket, ep.Bucket)
+		if err != nil {
+			return err
+		}
 	}
 	if _, claimed := in.attrs[op.RemovingAttr]; claimed {
 		// busyBucket let it past, so it is dead.
