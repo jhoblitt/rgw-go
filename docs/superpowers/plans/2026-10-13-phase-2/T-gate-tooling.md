@@ -72,7 +72,7 @@ are TD-1 to TD-12.
 | `hack/s3tests/excluded-markers.txt`, the deselect lists in the command's list of files | WP-22 | every recording task |
 | `hack/s3tests/include-phase2.txt` | WP-23 | BC-27b, T-3 |
 | `hack/s3tests/gate-only.txt`; `make s3tests* SET=pr\|gate`; `parity diff --selection FILE` | T-1 | C12, WP-14, T-gate, `.github/workflows/s3tests.yml` through the Makefile |
-| `make lc-mode LC=off\|radosgw\|rgw-go\|both`, and `LC=` on the s3-tests targets; the two plain classes; `storage_classes` in the conf | T-2 | C12, C13 (`both`), T-gate |
+| `make lc-mode LC=off\|radosgw\|rgw-go\|both`, and `LC=` on the s3-tests targets; the two plain classes; `storage_classes` in the conf | T-2 | C12, T-gate |
 | `hack/internal/harness` (hack/bench's toolbox and kubectl helpers, moved) | T-2 (a) | T-2 (b), hack/bench |
 | the phase 2 benchmark profiles | T-4 | T-gate |
 

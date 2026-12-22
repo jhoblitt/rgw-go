@@ -951,8 +951,14 @@ the controller's ruling that splits C10 (C-D16).
 
 - **Layer:** integration (`//go:build integration`). **Cluster:** yes.
 - **Files:** create `test/integration/objectlock_test.go` and `test/integration/lc_test.go`.
-- **Consumes:** the disposable rooket cluster per release, with both gateways' LC threads on
-  and `rgw_lc_debug_interval` set, a configuration separate from the parity options (T-2).
+- **Consumes:** the disposable rooket cluster per release, both gateways' own LC threads off
+  (`make lc-mode LC=off`), and lifecycle workers the specs start themselves with
+  `rgw_enable_lc_threads` and `rgw_lc_debug_interval` set: an rgw-go built from the tree on the
+  host, and the release's own radosgw in the Rook toolbox. Each takes the deployed gateway's
+  options and arguments. The cases stop, resume and kill a worker, and a deployed gateway cannot
+  be held in either state: the kubelet restarts a radosgw container whose radosgw is killed, and
+  a stopped one serves no request. (This plan first said both gateways' LC threads on, T-2's
+  `LC=both`.)
 - **Behaviour:** each case runs one way and then the other, on one zone, on both releases:
   1. a lifecycle configuration with Filter, And of tags, sizes, Noncurrent and Newer, Abort
      and Transition, PUT through one gateway: GET through the other is byte-identical XML,
@@ -998,7 +1004,8 @@ the controller's ruling that splits C10 (C-D16).
   reproduces goes to the private channel (code-conventions `bug-reports.md`).
 - **Depends on:** L2, L3, L4, L5a, L5b, C6, C7, C10a, C10b, C11 and T-2.
   **PR split:** (a) the lock cases 2 to 4; (b) the configuration and side-effect cases 1 and
-  8; (c) the worker cases 5 to 7 and 9. **Brief:** about 200 lines.
+  8; (c) the worker cases 5 to 7 and 9, of which 5 and 7 run in `make admin-gate` and 6 and 9 in
+  `make lc-gate`, which CI runs for a change to lifecycle code. **Brief:** about 200 lines.
 
 ### Task C14: x-amz-expiration's rule-id URL-encoded
 
