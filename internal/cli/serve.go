@@ -35,6 +35,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/radosclient/goceph"
 	"github.com/jhoblitt/rgw-go/internal/s3"
 	"github.com/jhoblitt/rgw-go/internal/version"
+	"github.com/jhoblitt/rgw-go/internal/vhost"
 )
 
 func newServeCmd(v *viper.Viper) *cobra.Command {
@@ -759,7 +760,8 @@ func resourcePaths(entry string) []string {
 // manager, or to unserved when S3 is off. A request whose decoded URI,
 // Host-named bucket included, would come from a malformed percent-escape
 // (s3.MalformedPath) is answered as net/http answers one in an origin-form
-// path, before any handler.
+// path, before any handler, and so is one whose query a signature and the
+// argument parsers can read differently (s3.AmbiguousQuery).
 type router struct {
 	s3, admin, unserved http.Handler
 	cfg                 s3.Config
@@ -774,7 +776,8 @@ func newRouter(s3h, adminH http.Handler, adminPath string, unserved http.Handler
 }
 
 func (rt router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
-	if s3.MalformedPath(req, rt.cfg.HostNames()) {
+	_, query := vhost.RequestTarget(req)
+	if s3.MalformedPath(req, rt.cfg.HostNames()) || s3.AmbiguousQuery(query) {
 		badRequest(w)
 		return
 	}

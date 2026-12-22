@@ -117,10 +117,8 @@ var _ = Describe("admin handler behind the auth verifier", func() {
 		Expect(ran).To(HaveEach("get_quota_info"))
 		// Order is all that may change under one signature only while the
 		// canonical query and ParseArgs read the query alike, as they do
-		// here. A malformed percent-escape or a leading '?' can part them
-		// (docs/ceph-upstream-bugs.md, "radosgw's SigV4 canonical query and
-		// its argument parser split and decode a query token in opposite
-		// orders"), until task F21 refuses such a query ahead of both.
+		// here. The router refuses a query that can part them before it
+		// reaches this handler (s3.AmbiguousQuery).
 		rec := sendReordered(ctx, "sys", "/admin/user", "key&quota&uid=sys", "key&quota&uid=other")
 		Expect(rec.Code).To(Equal(http.StatusForbidden), rec.Body.String())
 		Expect(rec.Body.String()).To(HavePrefix(`{"Code":"SignatureDoesNotMatch",`),
