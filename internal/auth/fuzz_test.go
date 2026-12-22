@@ -393,7 +393,7 @@ func pick(from []string, sel uint8) []string {
 // authentication.
 func served(req *http.Request, names []string) (string, bool) {
 	cfg := s3.Config{DNSNames: fuzzNames().S3}
-	if s3.MalformedPath(req, cfg.HostNames()) {
+	if _, query := vhost.RequestTarget(req); s3.MalformedPath(req, cfg.HostNames()) || s3.AmbiguousQuery(query) {
 		return "", false
 	}
 	p, err := s3.ParseRequest(req, cfg, signingTime)
@@ -509,9 +509,8 @@ func sdkSigned(ctx context.Context, method, host, target string, hdrs http.Heade
 // its signature covers the change, so the handler must serve it as it serves
 // the signed one: the same route at each release, tenant, bucket, object,
 // version and query arguments, and the same value of every signed or x-amz-
-// header (served). A changed query of a kind already found to break that
-// (knownQueryGap) is left out. go test runs the seeds; go test
-// -fuzz=FuzzSigV4Agreement explores from them.
+// header (served). go test runs the seeds; go test -fuzz=FuzzSigV4Agreement
+// explores from them.
 func FuzzSigV4Agreement(f *testing.F) {
 	f.Add(uint8(0), "bucket", "key", uint8(0xf0), "v1", "", "", []byte(nil), uint8(0), uint16(0), uint8(0), []byte(nil))
 	f.Add(uint8(1), "bucket", "a b/c+d%e?f#g\x00\xff", uint8(0x21), "upload id", "7", "meta  value", []byte("hello"), uint8(0x0c), uint16(14), uint8(1), []byte("K"))
@@ -573,9 +572,6 @@ func FuzzSigV4Agreement(f *testing.F) {
 		if !ok {
 			return
 		}
-		if _, query := vhost.RequestTarget(changed); knownQueryGap(query) {
-			return
-		}
 		res, err = fuzzVerifier().Authenticate(ctx, changed, anyForms)
 		if err != nil || res.Identity.Anonymous || res.Identity.Unverified {
 			return
@@ -622,7 +618,7 @@ func v2StringToSign(method, contentType, date string, amz map[string]string, res
 // string to sign holds of it.
 func servedV2(req *http.Request, names []string) (string, bool) {
 	cfg := s3.Config{DNSNames: fuzzNames().S3}
-	if s3.MalformedPath(req, cfg.HostNames()) {
+	if _, query := vhost.RequestTarget(req); s3.MalformedPath(req, cfg.HostNames()) || s3.AmbiguousQuery(query) {
 		return "", false
 	}
 	p, err := s3.ParseRequest(req, cfg, signingTime)

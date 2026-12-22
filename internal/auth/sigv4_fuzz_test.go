@@ -12,6 +12,7 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/rgwtext"
+	"github.com/jhoblitt/rgw-go/internal/s3"
 )
 
 // FuzzParseV4Credentials reads arbitrary Authorization and X-Amz-Date
@@ -118,69 +119,15 @@ func withoutSignature(query string) string {
 	return strings.Join(kept, "&")
 }
 
-// knownQueryGap reports whether query is one whose canonical form is known
-// not to name the arguments it is served on. FuzzCanonicalQueryV4 and
-// FuzzSigV4Agreement leave these forms out until each is fixed:
-//
-//   - a malformed percent-escape, which the canonical query decodes in
-//     the key or the value alone and RGWHTTPArgs::parse in the whole pair;
-//   - two names that differ as sent and that RGWHTTPArgs::parse folds
-//     into one, as it lower-cases a name holding "X-Amz-", so the canonical
-//     query's order is not the order the last value is taken in;
-//   - a query that begins with '?', which RGWHTTPArgs::parse drops and
-//     the canonical query takes into its first key;
-//   - a pair with an escaped '=' and no '=' as sent, which
-//     RGWHTTPArgs::parse splits at the escaped one and the canonical query
-//     takes whole as a key, with the '=' it then adds.
-func knownQueryGap(query string) bool {
-	if malformedEscape(query) || strings.HasPrefix(query, "?") {
-		return true
-	}
-	spelt := map[string]string{}
-	for pair := range strings.SplitSeq(query, "&") {
-		name, _, split := strings.Cut(rgwtext.URLDecode(pair, true), "=")
-		if split && !strings.Contains(pair, "=") {
-			return true
-		}
-		folded := name
-		if strings.Contains(name, "X-Amz-") {
-			folded = asciiLower(name)
-		}
-		if first, seen := spelt[folded]; seen && first != name {
-			return true
-		}
-		spelt[folded] = name
-	}
-	return false
-}
-
-// malformedEscape reports whether s holds a '%' without two hex digits
-// after it.
-func malformedEscape(s string) bool {
-	for i := range len(s) {
-		if s[i] != '%' {
-			continue
-		}
-		if i+2 >= len(s) {
-			return true
-		}
-		for _, c := range []byte{s[i+1], s[i+2]} {
-			if !isDigit(c) && (lowerASCII(c) < 'a' || lowerASCII(c) > 'f') {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // FuzzCanonicalQueryV4 canonicalizes arbitrary query strings a request
 // target can carry, which holds no control byte and no space. The canonical
 // query must be made of unreserved bytes, upper-case escapes, '=' and '&',
 // with its pairs in key order, and must canonicalize to itself. It is what a
 // signature covers of the query, so the arguments RGWHTTPArgs::parse reads
 // from it must be the ones it reads from the query itself (argsOf): a
-// signature then covers every argument the request is served on. It also
-// holds the encoder to its decoder: url_decode gives any string back from
+// signature then covers every argument the request is served on. A query the
+// router refuses (s3.AmbiguousQuery) is left out of that. It also holds the
+// encoder to its decoder: url_decode gives any string back from
 // aws4_uri_encode. go test runs the seeds; go test
 // -fuzz=FuzzCanonicalQueryV4 explores from them.
 func FuzzCanonicalQueryV4(f *testing.F) {
@@ -188,9 +135,9 @@ func FuzzCanonicalQueryV4(f *testing.F) {
 		"", "list-type=2&prefix=a%2Fb&max-keys=10", "acl", "a=1&a=2&A=0", "b=2&a=1&&", "a+b=c+d", "a%3Db=c",
 		"X-Amz-Signature=00&x-amz-signature=11&X-AMZ-SIGNATURE=22&X-Amz-Signatur%65=33", "rgwx-uid=u&uploads",
 		"k=%e4%bd%a0%E5%A5%BD&~=_.-", "=v&k=", "?a=1", "a=b=c&d=%26%3d%2B%25", "x=%00&%00=y",
-		// One query for each kind knownQueryGap leaves out, for the day its
-		// fix takes it out of there.
-		"versionId%=v1&acl=%zz", "X-Amz-Meta-A=1&x-amz-meta-a=2", "?acl=", "versionId%3Dv1",
+		// One query of each form s3.AmbiguousQuery refuses, for a change to
+		// what it refuses.
+		"versionId%=v1&acl=%zz", "X-Amz-Meta-A=1&x-amz-meta-a=2", "?acl=", "versionId%3Dv1", "=v&",
 	} {
 		f.Add(seed, false)
 		f.Add(seed, true)
@@ -233,7 +180,9 @@ func FuzzCanonicalQueryV4(f *testing.F) {
 				t.Fatalf("%q canonicalizes as %q, with the byte %q at %d", query, canonical, c, i)
 			}
 		}
-		if knownQueryGap(covered) {
+		// covered is a query of its own here: a '?' the signature pair stood
+		// before now begins it.
+		if s3.AmbiguousQuery(query) || s3.AmbiguousQuery(covered) {
 			return
 		}
 		if got, want := argsOf(canonical), argsOf(covered); !maps.Equal(got, want) {

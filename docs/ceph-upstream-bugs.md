@@ -37347,7 +37347,8 @@ Every new entry adds its row to this table, in document order.
 - **Kind:** defect, possibly security-relevant (signature verification):
   the query SigV4 signs and the arguments the handlers read are made from
   one query string by two readers that disagree about a token holding a
-  malformed percent-escape. Unreproduced: derived from the source.
+  malformed percent-escape, and about five more forms that hold none.
+  Unreproduced: derived from the source.
 - **Evidence:** paths are under `src/rgw/`; each pair of links is
   v19.2.7's, then v20.2.4's.
   - `get_v4_canonical_qs` splits each `&` token at its `=` with
@@ -37374,19 +37375,54 @@ Every new entry adds its row to this table, in document order.
     the first reader and the whole token in the second, and the name and
     value SigV4 signs for such a token are not the name and value the
     argument map holds for it.
+  - An escaped `=` in a token's name splits the token for the second reader
+    alone, since it decodes first. The first reader keeps it in the key, and
+    a token with no raw `=` canonicalizes as the same token with an empty
+    value after one
+    ([rgw_auth_s3.cc:626-631](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L626-L631),
+    [rgw_auth_s3.cc:632-637](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L632-L637)).
+  - A `?` that begins the query is dropped by `RGWHTTPArgs::parse`
+    ([rgw_common.cc:856-857](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L856-L857),
+    [rgw_common.cc:869-870](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L869-L870))
+    and recoded into the first key by `get_v4_canonical_qs`, where it is the
+    same as an escaped `?` that begins the first key.
+  - `RGWHTTPArgs::parse` lowers the letters of a name holding `X-Amz-`
+    ([rgw_common.cc:870-878](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L870-L878),
+    [rgw_common.cc:883-891](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L883-L891)),
+    and `append` keeps the last value of a name
+    ([rgw_common.cc:918-924](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L918-L924),
+    [rgw_common.cc:931-937](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L931-L937)).
+    The canonical query orders the keys by their spelling
+    ([rgw_auth_s3.cc:620](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L620),
+    [rgw_auth_s3.cc:626](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L626)),
+    so the order of two spellings of one such name decides the argument's
+    value and is not in what is signed.
+  - A presigned request's canonical query leaves out each key that is
+    `X-Amz-Signature` in any case
+    ([rgw_auth_s3.cc:633-636](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L633-L636),
+    [rgw_auth_s3.cc:639-642](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L639-L642)).
+    The parser folds a name only if it holds `X-Amz-` in that case, so it
+    files another case of the name as an argument of its own.
+  - `get_v4_canonical_qs` skips an empty token, which `get_str_vec` does not
+    yield
+    ([rgw_auth_s3.cc:621](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L621),
+    [rgw_auth_s3.cc:627](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L627)),
+    and the parser files it as the empty name with an empty value, in place
+    of the value a token with no name gave it before.
 - **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** reproduces it. Its canonical query splits a token before it
-  decodes each side (`canonicalQueryV4`, `internal/auth/sigv4.go`;
-  `aws4Recode`, `internal/auth/encoding.go`), and each of its argument
-  parsers decodes a token before it splits it (`parseQuery`,
-  `internal/auth/request.go`, and the handlers' own), all through
-  radosgw's `url_decode` results (`rgwtext.URLDecode`,
-  `internal/rgwtext/urldecode.go`). A numbered plan task will change it.
+- **rgw-go:** does not reproduce it. Its canonical query and its argument
+  parsers read a query as radosgw's do, and its router refuses with 400 each
+  of these forms before either reads it, whatever signs the request
+  (`s3.AmbiguousQuery`, `internal/s3/request.go`; `docs/differences.md`, "A
+  query a signature and the arguments read differently").
 - **Upstream:** pending.
 - **Found:** the adversarial sweep of authentication, 2026-11-21, reading
   the two readers of the query against each other; seen on rgw-go over its
   in-memory store on both releases, and derived from the source for
-  radosgw, not reproduced.
+  radosgw, not reproduced. The escaped `=`, the leading `?` and the folded
+  name were found by the authentication fuzz run of 2026-11-21 to 2026-11-28,
+  and the last two forms on 2026-12-21, reading the two readers again to
+  prove that rgw-go refuses every form.
 
 ## radosgw's SigV2 signature does not cover query keys that choose the operation
 
@@ -37541,12 +37577,10 @@ Every new entry adds its row to this table, in document order.
   is in the signed list, so the signature constrains one bit about the
   nine — whether `policy` stands first — while the dispatch reads the set.
   What that leaves true meanwhile: under SigV4 the operation follows the
-  set the signature covers for a query the canonical query and the argument
-  parser read alike, and a malformed percent-escape or a leading `?` can
-  part the two, so that the operation follows a set the signature does not
-  name
+  set the signature covers, since rgw-go's router refuses with 400 every
+  query the canonical query and the argument parser can read differently
   ("[radosgw's SigV4 canonical query and its argument parser split and decode a query token in opposite orders](#radosgws-sigv4-canonical-query-and-its-argument-parser-split-and-decode-a-query-token-in-opposite-orders)"),
-  until task F21 refuses such a query ahead of both; under SigV2 it follows
+  ahead of both; under SigV2 it follows
   a set the signature does not cover, in the two windows
   "[radosgw's SigV2 canonical resource leaves out policy when another admin
   sub-resource precedes it](#radosgws-sigv2-canonical-resource-leaves-out-policy-when-another-admin-sub-resource-precedes-it)"

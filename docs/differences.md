@@ -645,16 +645,16 @@ review and verified against the tree.
   first admin sub-resource of a query whose order SigV4 does not sign").
   rgw-go keeps the whole set the query holds (`internal/admin/request.go`)
   and chooses from it (`internal/admin/dispatch.go`). The reason is that
-  **under SigV4 the set is what the signature covers, for a query the
-  canonical query and the argument parser read alike**: the canonical query
+  **under SigV4 the set is what the signature covers**: the canonical query
   holds every name and value it reads, sorted, so one signature covers
-  every order of one set. The two readers do not read every query alike: a
-  malformed percent-escape or a leading `?` can make the canonical query
-  name a sub-resource the parser does not hold, or the parser hold one it
-  does not name, and the op then follows the parser's set
+  every order of one set. The canonical query and the argument parser do not
+  read every query alike: a malformed percent-escape or a leading `?` can
+  make the canonical query name a sub-resource the parser does not hold, or
+  the parser hold one it does not name
   ("[radosgw's SigV4 canonical query and its argument parser split and decode a query token in opposite orders](ceph-upstream-bugs.md#radosgws-sigv4-canonical-query-and-its-argument-parser-split-and-decode-a-query-token-in-opposite-orders)").
-  Task F21 closes that gap by refusing, ahead of both readers, the queries
-  on which they can differ. **Under SigV2 the set is not what the signature
+  rgw-go's router refuses every such query with 400 ahead of both readers
+  ("A query a signature and the arguments read differently" below), so none
+  reaches the choice of an op. **Under SigV2 the set is not what the signature
   covers**, and that gap is rgw-go's own for now; the end of this entry
   describes it. rgw-go differs from radosgw in four ways:
   - **A name the method's handler does not test no longer hides one it
@@ -3946,6 +3946,52 @@ crypto/tls and net/url ones go1.27.1's.
     v19.2.6, `:2171-2178` and `:2204` at v20.2.4). radosgw serves
     `GET /k` on the first as a ListBuckets, and `GET /` on the second as a
     ListObjects on bucket `my`, another bucket than the Host names.
+- **A query a signature and the arguments read differently.** rgw-go's
+  router answers `400 Bad Request`, in net/http's text form and before it
+  authenticates or dispatches anything, to a query that SigV4's canonical
+  query and the argument parser can read as different arguments. It does so
+  on both releases, on every route, for every signature version and for an
+  anonymous request. radosgw serves such a request on the arguments its
+  parser reads, which are not the ones the signature covers
+  (`docs/ceph-upstream-bugs.md`, "radosgw's SigV4 canonical query and its
+  argument parser split and decode a query token in opposite orders").
+  - The forms refused are these:
+    - a token with a `%` that two hex digits do not follow, in its name or
+      its value, as in `x=%zz`, `x=%4` or `x%`;
+    - a token with an escaped `=` in its name, the part before its first raw
+      `=`, or anywhere in a token without a raw `=`, as in `x%3Dy=1` or
+      `x%3Dy`;
+    - a query whose first byte is `?`, as in `/b/k??acl`;
+    - two spellings of one name the parser folds: it lowers the letters of a
+      name holding `X-Amz-`, so `X-Amz-A=1&x-amz-a=2` is one argument whose
+      value the order of the two decides;
+    - `X-Amz-Signature` in a case the parser does not fold, as in
+      `X-AMZ-SIGNATURE=1`: a presigned request's canonical query leaves it
+      out in any case, and the parser files it as another argument;
+    - a value with no name beside an empty token, as in `=v&`: the canonical
+      query skips the empty token, and the parser takes it for the same empty
+      name;
+    - raw white space, which the canonical query alone trims. Neither
+      net/http nor beast reads a request line that holds it, so no request is
+      refused for it alone.
+  - Every other query is parsed and signed as radosgw does it, among them a
+    well-formed escape, an escaped `=` after a token's first raw one, an empty
+    token, a name with no `=`, a first name that begins with an escaped `?`,
+    and an `X-Amz-` name repeated in one spelling. The AWS SDKs for Python and
+    Go, minio-go and s3cmd escape every name and value they do not fix, and
+    send none of the forms refused.
+  - The AWS SDK for JavaScript v3 can send one, if its caller adds an
+    `x-amz-content-sha256` header, spelled in lower case, to a request it
+    presigns. The presigner always sets that header itself as
+    `X-Amz-Content-Sha256`, and it moves both to the query as spelled, so the
+    URL holds two spellings of one name the parser folds and is refused. The
+    refusal is by form: neither radosgw nor rgw-go reads the payload hash from
+    that argument, but the order of the two still decides its value, and the
+    signature does not cover it. A URL presigned without the added header is
+    served.
+  - The browser-upload form's fields, which are no query, and the metrics
+    listener, which authenticates nothing and has no arguments a signature
+    covers, are not checked.
 - **Expectations other than 100-continue.** net/http answers `417
   Expectation Failed`, with `Connection: close`, no body and before any
   handler runs, a request whose `Expect` holds anything but a

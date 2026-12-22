@@ -169,6 +169,69 @@ func MalformedPath(req *http.Request, names vhost.Names) bool {
 	return err != nil
 }
 
+// AmbiguousQuery reports whether SigV4's canonical query and the argument
+// parsers can read raw, a query as vhost.RequestTarget splits it, as different
+// arguments. The canonical query splits a token at its first '=' and decodes
+// the name and the value apart; the parsers decode the token whole and split
+// what that gives. A signature would then cover other arguments than the ones
+// served, so the router refuses such a query before either reads it
+// (docs/differences.md). The forms are:
+//
+//   - a '%' without two hex digits after it, which cuts or empties the name
+//     or the value for the one reader and the whole token for the other;
+//   - an escaped '=' in a token's name, where the parsers alone split;
+//   - a '?' that begins the query, which the parsers alone drop;
+//   - two spellings of one name the parsers fold (argName), whose order picks
+//     the value and is not in the canonical query, sorted by spelling;
+//   - an X-Amz-Signature in a case the parsers keep as another name, which a
+//     presigned request's canonical query leaves out in every case;
+//   - a value with no name beside an empty token, which the canonical query
+//     skips and the parsers file as the empty name's empty value;
+//   - raw white space, which the canonical query alone trims. No request line
+//     carries it, so it is refused for a caller net/http does not stand
+//     before.
+func AmbiguousQuery(raw string) bool {
+	if strings.HasPrefix(raw, "?") || strings.ContainsAny(raw, " \t\n\v\f\r") {
+		return true
+	}
+	if _, err := url.PathUnescape(raw); err != nil {
+		return true
+	}
+	emptyToken, unnamedValue := false, false
+	var spelt map[string]string
+	for token := range strings.SplitSeq(raw, "&") {
+		key, val, _ := strings.Cut(token, "=")
+		if key == "" {
+			emptyToken = emptyToken || token == ""
+			unnamedValue = unnamedValue || val != ""
+			continue
+		}
+		name := rgwtext.URLDecode(key, true)
+		if strings.Contains(name, "=") {
+			return true
+		}
+		if !strings.Contains(lowerASCIIString(name), "x-amz-") {
+			continue // argName keeps it, and folds no other name into it
+		}
+		arg := argName(name)
+		if lowerASCIIString(key) == signatureArg && arg != signatureArg {
+			return true
+		}
+		if first, seen := spelt[arg]; seen && first != name {
+			return true
+		}
+		if spelt == nil {
+			spelt = map[string]string{}
+		}
+		spelt[arg] = name
+	}
+	return emptyToken && unnamedValue
+}
+
+// signatureArg is the argument that holds a presigned SigV4 request's
+// signature.
+const signatureArg = "x-amz-signature"
+
 // requestURI is hostedURI under cfg's hostnames.
 func requestURI(req *http.Request, cfg Config) string {
 	return hostedURI(req, cfg.HostNames())
@@ -460,14 +523,20 @@ func argPairs(raw string) iter.Seq2[string, string] {
 		}
 		for pair := range strings.SplitSeq(strings.TrimPrefix(raw, "?"), "&") {
 			name, val, _ := strings.Cut(rgwtext.URLDecode(pair, true), "=")
-			if strings.Contains(name, "X-Amz-") {
-				name = lowerASCIIString(name)
-			}
-			if !yield(name, val) {
+			if !yield(argName(name), val) {
 				return
 			}
 		}
 	}
+}
+
+// argName is the name RGWHTTPArgs::parse files the decoded name under: one
+// holding "X-Amz-", in that case, has its ASCII letters lowered.
+func argName(name string) string {
+	if strings.Contains(name, "X-Amz-") {
+		return lowerASCIIString(name)
+	}
+	return name
 }
 
 func lowerASCIIString(s string) string {
