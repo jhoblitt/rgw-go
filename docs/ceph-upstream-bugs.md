@@ -38301,8 +38301,8 @@ Every new entry adds its row to this table, in document order.
 ## radosgw matches an ARN's account without regard to case
 
 - **Kind:** defect, possibly security-relevant (authorization).
-  Unreproduced on a cluster: derived from the source, and seen in rgw-go,
-  which mirrors it.
+  Unreproduced on a cluster: derived from the source, and seen in rgw-go
+  while it mirrored it.
 - **Evidence:** paths are under `src/rgw/`; each pair of links is
   v19.2.7's, then v20.2.4's.
   - `ARN::match` compares the account component with
@@ -38321,9 +38321,19 @@ Every new entry adds its row to this table, in document order.
   - So an ARN pattern's account matches a candidate's without regard to
     case, though the tenant names an account stands for may be written in
     either.
+  - The pattern's account is the policy owner's tenant, or any pattern the
+    document names when the policy is parsed with no tenant, as the policies
+    of an account's user are
+    ([rgw_iam_policy.cc:691-695](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L691-L695),
+    [rgw_iam_policy.cc:704-708](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L704-L708);
+    [rgw_auth.cc:157-159](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth.cc#L157-L159),
+    [rgw_auth.cc:157-159](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth.cc#L157-L159)).
 - **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** reproduces it (`ARN.Match`, `internal/policy/arn.go`). A
-  numbered plan task will change it.
+- **rgw-go:** does not reproduce it. Each statement takes, of the
+  comparisons of the account with and without regard to case, the one that
+  grants less (`ARN.Match`, `internal/policy/arn.go`; docs/differences.md,
+  "A statement matches an ARN's account by the comparison that grants
+  less").
 - **Upstream:** pending.
 - **Found:** the adversarial sweep of authorization, 2026-11-21, reading
   `ARN::match`; seen on rgw-go's evaluator on both releases, and derived

@@ -1316,16 +1316,21 @@ Found by the authorization sweep of 2026-11-21 (R-3), on main, and numbered here
   - An ARN's account is a tenant here, and a tenant's name is case-sensitive: letters, digits
     and underscores in either case (`validTenantName`, `internal/s3/request.go:420-428`).
   - A resource pattern with no account, or `*`, takes the tenant of the policy's owner at
-    parse (`internal/policy/parse.go:410-417`).
+    parse (`internal/policy/parse.go:410-417`), where the policy is parsed with a tenant. The
+    policies of an account's user are parsed with none (`PolicyTenant`,
+    `internal/authz/identity.go:168`): their patterns keep the account as written, and may name
+    any, wildcards and classes included.
   - So a statement's resource pattern matches a resource whose account differs from the
     pattern's only in case.
 - **Decision:** each statement takes, of the exact and the case-insensitive comparison of the
-  account, the one that grants less. Reason: tenant names are case-sensitive, so the exact
-  comparison is the correct one, and where the wider match only refuses more it is kept, as
-  S9 and S10 keep radosgw's reading in a Deny.
+  account, the one that grants less, for each ARN by itself. Reason: tenant names are
+  case-sensitive, so the exact comparison is the correct one, and where the wider match only
+  refuses more it is kept, as S9 and S10 keep radosgw's reading in a Deny. Neither comparison
+  is always the narrower: `[!a]cme` matches `Acme` exactly and not folded, so both are made.
 - **Behaviour:**
-  1. An Allow's `Resource` and a Deny's `NotResource` compare the account exactly.
-  2. A Deny's `Resource` and an Allow's `NotResource` keep the case-insensitive comparison.
+  1. An Allow's `Resource` and a Deny's `NotResource` match an account where both comparisons
+     match.
+  2. A Deny's `Resource` and an Allow's `NotResource` match an account where either matches.
   3. The region, the resource and the wildcards compare as today.
   4. Accounts that are equal, or that differ in more than case, give today's answers.
 - **Seams:** `ARN.Match` takes the comparison, and `Statement.Eval`

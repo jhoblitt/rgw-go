@@ -109,7 +109,7 @@ var _ = Describe("ARN", func() {
 
 	DescribeTable("Match is ARN::match",
 		func(pattern string, candidate policy.ARN, want bool) {
-			Expect(parsed(pattern, true).Match(candidate)).To(Equal(want), "%q against %q", pattern, candidate.String())
+			Expect(parsed(pattern, true).Match(candidate, policy.AccountEitherWay)).To(Equal(want), "%q against %q", pattern, candidate.String())
 		},
 		Entry("a resource wildcard", "arn:aws:s3:::b/*", policy.ObjectARN("", "b", "k/l"), true),
 		Entry("the exact bucket", "arn:aws:s3:::b", policy.BucketARN("", "b"), true),
@@ -127,5 +127,29 @@ var _ = Describe("ARN", func() {
 		Entry("another service", "arn:aws:s3:::b", policy.ARN{Partition: policy.PartitionAWS, Service: policy.ServiceIAM, Resource: "b"}, false),
 		Entry("a candidate with a wildcard partition", "*", policy.ARN{Partition: policy.PartitionWildcard, Service: policy.ServiceS3, Resource: "b"}, false),
 		Entry("a candidate with a wildcard service", "*", policy.ARN{Partition: policy.PartitionAWS, Service: policy.ServiceWildcard, Resource: "b"}, false),
+	)
+
+	DescribeTable("Match compares the account both ways or either way",
+		func(account, candidate string, both, either bool) {
+			pattern := policy.BucketARN(account, "b")
+			Expect(pattern.Match(policy.BucketARN(candidate, "b"), policy.AccountBothWays)).To(Equal(both), "both ways")
+			Expect(pattern.Match(policy.BucketARN(candidate, "b"), policy.AccountEitherWay)).To(Equal(either), "either way")
+		},
+		Entry("equal accounts", "Acme", "Acme", true, true),
+		Entry("accounts differing in case", "Acme", "acme", false, true),
+		Entry("different accounts", "Acme", "other", false, false),
+		Entry("two empty accounts", "", "", true, true),
+		Entry("* against an empty account", "*", "", true, true),
+		Entry("a class that matches only without folding", "[!a]cme", "Acme", false, true),
+	)
+
+	DescribeTable("Match compares the region and the resource alike under either account comparison",
+		func(m policy.AccountMatch) {
+			res := policy.ARN{Partition: policy.PartitionAWS, Service: policy.ServiceS3, Region: "us-east-1", Account: "t", Resource: "b"}
+			Expect(parsed("arn:aws:s3:US-*:t:b", true).Match(res, m)).To(BeTrue(), "a region in another case")
+			Expect(parsed("arn:aws:s3:*:t:B", true).Match(res, m)).To(BeFalse(), "a resource in another case")
+		},
+		Entry("both ways", policy.AccountBothWays),
+		Entry("either way", policy.AccountEitherWay),
 	)
 })

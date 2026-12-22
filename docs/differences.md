@@ -7731,6 +7731,32 @@ rgw-go does the following.
   docs/ceph-upstream-bugs.md records the defect ("[radosgw applies a
   policy statement that names NotAction and no Action to no
   action](ceph-upstream-bugs.md#radosgw-applies-a-policy-statement-that-names-notaction-and-no-action-to-no-action)").
+- **A statement matches an ARN's account by the comparison that grants
+  less.** The account of a bucket's or an object's ARN is the bucket's tenant,
+  whose name is case-sensitive, and radosgw's `ARN::match` compares it with
+  a pattern's without regard to case
+  ([rgw_arn.cc:319-344](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_arn.cc#L319-L344),
+  [rgw_arn.cc:319-344](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_arn.cc#L319-L344)).
+  rgw-go makes the comparison both with and without regard to case
+  (`policy.ARN.Match`), in bucket and identity policies alike, on both
+  releases. An Allow's Resource and a Deny's NotResource match only where
+  both comparisons do, and a Deny's Resource and an Allow's NotResource
+  where either does. So where only one of them matches, an Allow does not
+  apply and a Deny does: a pattern that names the tenant `Acme`, or that
+  names no account in a policy of that tenant's user, grants nothing on a
+  bucket of the tenant `acme` as an Allow's Resource, and refuses it as a
+  Deny's. The folded comparison is not always the wider: a negated class
+  such as `[!a]`, or a range such as `[A-z]`, can match with regard to case
+  alone, and then too rgw-go takes the answer that grants less. Each ARN of
+  a list is decided by itself: a Deny's NotResource excepts a resource only
+  where one of its ARNs matches both ways, not where one matches with
+  regard to case and another without. Accounts
+  that are equal, or that differ in more than case, get radosgw's answer,
+  and the region, the resource and a principal's tenant are compared as
+  radosgw compares them. A statement with no Effect counts as a Deny, as
+  radosgw's does. docs/ceph-upstream-bugs.md records the defect
+  ("[radosgw matches an ARN's account without regard to
+  case](ceph-upstream-bugs.md#radosgw-matches-an-arns-account-without-regard-to-case)").
 - **A lock a request sets is evaluated with Amazon S3's object-lock
   condition keys.** radosgw adds none of `s3:object-lock-mode`,
   `s3:object-lock-retain-until-date`,

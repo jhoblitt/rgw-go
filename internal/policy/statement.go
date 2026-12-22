@@ -88,22 +88,24 @@ type Statement struct {
 // only when it names Resource or NotResource, and to a request without a
 // resource only when it names neither. When it names Resource, NotResource is
 // not consulted. A Deny that names only NotAction covers actions as
-// coversAction says, not as Statement::eval does.
+// coversAction says, and an ARN's account is compared as accountMatches says,
+// not as Statement::eval does.
 func (s *Statement) Eval(env Env, id Identity, a Action, res *ARN, sem Semantics) Effect {
 	if s.EvalPrincipal(id) == Deny {
 		return Pass
 	}
+	named, excepted := s.accountMatches()
 	switch {
 	case res == nil:
 		if len(s.Resources) > 0 || len(s.NotResources) > 0 {
 			return Pass
 		}
 	case len(s.Resources) > 0:
-		if !matchesAny(s.Resources, *res) {
+		if !matchesAny(s.Resources, *res, named) {
 			return Pass
 		}
 	case len(s.NotResources) > 0:
-		if matchesAny(s.NotResources, *res) {
+		if matchesAny(s.NotResources, *res, excepted) {
 			return Pass
 		}
 	default:
@@ -116,6 +118,21 @@ func (s *Statement) Eval(env Env, id Identity, a Action, res *ARN, sem Semantics
 		return s.Effect
 	}
 	return Pass
+}
+
+// accountMatches is how the statement compares an ARN's account in Resource
+// and in NotResource: each takes, of the comparisons with and without regard
+// to case, the answer that grants less, for each ARN of a list by itself. An
+// Allow applies to a resource only
+// where both apply it, and a Deny where either does; a match in NotResource
+// keeps a statement from applying, so it takes the opposite
+// (docs/differences.md, "A statement matches an ARN's account by the
+// comparison that grants less").
+func (s *Statement) accountMatches() (resource, notResource AccountMatch) {
+	if s.Effect == Deny {
+		return AccountEitherWay, AccountBothWays
+	}
+	return AccountBothWays, AccountEitherWay
 }
 
 // coversAction is whether the statement applies to action a. radosgw's
@@ -242,8 +259,8 @@ func (c Condition) onAmazon(sem Semantics) Semantics {
 	return sem
 }
 
-func matchesAny(patterns []ARN, res ARN) bool {
-	return slices.ContainsFunc(patterns, func(p ARN) bool { return p.Match(res) })
+func matchesAny(patterns []ARN, res ARN, m AccountMatch) bool {
+	return slices.ContainsFunc(patterns, func(p ARN) bool { return p.Match(res, m) })
 }
 
 // namesIdentity is is_identity
