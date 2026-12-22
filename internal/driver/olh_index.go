@@ -59,7 +59,7 @@ func (s *Store) newOLHIndex(rec *op.BucketRecord, key meta.ObjKey) *bucketOLHInd
 // zero meta of a null pointer otherwise, the epoch, 0 letting the class take
 // the OLH entry's next, and unmod_since, compared in whole seconds unless
 // highPrecision. cmps are the index entries the link's op requires
-// unchanged, as an unlink's cmp (olhUnlinkFields), a missing entry given as
+// unchanged, as an unlink's cmps (olhUnlinkFields), a missing entry given as
 // its key with no value.
 type olhLinkFields struct {
 	deleteMarker  bool
@@ -72,11 +72,12 @@ type olhLinkFields struct {
 
 // olhUnlinkFields are the fields of an unlink its caller chooses: the epoch,
 // as for a link, nullVersion for a request that named the null version, and
-// cmp, when not nil, an index entry the unlink's op requires unchanged.
+// cmps, the index entries the unlink's op requires unchanged, a missing entry
+// given as its key with no value.
 type olhUnlinkFields struct {
 	epoch       uint64
 	nullVersion bool
-	cmp         *rgw.BIEntry
+	cmps        []rgw.BIEntry
 }
 
 // headOLHTag is head's olh.idtag as the index calls send it: its bytes whole,
@@ -133,7 +134,7 @@ func (b *bucketOLHIndex) linkOLH(ctx context.Context, head *op.ObjectState, key 
 // NULL_VERSION for a request that named the null version
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8814-L8818 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9560-L9564 at v20.2.4).
-// With f.cmp the op compares that omap entry with the bytes given before the
+// The op compares each of f.cmps, an omap entry, with the bytes given before the
 // class's call, in the same op as the reshard guard and the call, so a
 // changed entry answers ECANCELED with nothing unlinked: the OSD runs an
 // OMAP_CMP in a write op, a missing key reading as empty, and applies the op
@@ -153,8 +154,8 @@ func (b *bucketOLHIndex) unlinkInstance(ctx context.Context, head *op.ObjectStat
 		OLHTag: headOLHTag(head), ZonesTrace: b.x.zonesTrace(),
 	}
 	return b.x.guardedWrite(ctx, func(w *radosclient.WriteOp) {
-		if f.cmp != nil {
-			w.OmapCmp(f.cmp.Idx, radosclient.CmpEQ, f.cmp.Data)
+		for _, c := range f.cmps {
+			w.OmapCmp(c.Idx, radosclient.CmpEQ, c.Data)
 		}
 		rgw.UnlinkInstance(w, u, b.x.s.release)
 	})

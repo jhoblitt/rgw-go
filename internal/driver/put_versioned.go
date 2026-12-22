@@ -527,8 +527,10 @@ var errTransitionGaveWay = fmt.Errorf("%w: a delete's removal of the version is 
 // https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1892-L1901 at v20.2.4),
 // and the delete's replay would then find the version listed and keep it
 // (removeInstance), losing a delete it may already have acknowledged. A
-// round refused for any other writer's change of the entry links again at
-// the same epoch, up to olhAttempts rounds, as setOLH links again after a
+// round refused for any other writer's change of the entry links again, at
+// the epoch transitionLinkEpoch chooses on the entry that round read, so that
+// no link makes a version current over the one the entry names, up to
+// olhAttempts rounds, as setOLH links again after a
 // repair. The modification l.Inited names is the first round's, and a
 // transition that gives way before any link cancels it. radosgw's transition
 // links with neither guard (docs/differences.md, "A replay keeps a version a
@@ -568,6 +570,7 @@ func (s *Store) linkTransition(ctx context.Context, rec *op.BucketRecord, key me
 	var w removalWait
 	for range olhAttempts {
 		e, bi, err := idx.getOLHBI(ctx, &op.ObjectState{Bucket: rec, Key: olhHeadKey(key)})
+		found := err == nil
 		switch {
 		case errors.Is(err, radosclient.ErrNotFound):
 			bi = rgw.BIEntry{Type: rgw.BIIndexOLH, Idx: rgw.OLHDataKey(idx.olhKey().Name)}
@@ -591,8 +594,13 @@ func (s *Store) linkTransition(ctx context.Context, rec *op.BucketRecord, key me
 			cancelInited()
 			return fmt.Errorf("reading the index entry of %s before its transition's link: %w", versionName(rec, key), err)
 		}
-		l.Relink, l.Entry = &olhRelink{olh: &bi}, entry
-		if err = s.setOLH(ctx, rec, key, l); !errors.Is(err, errRelinkMoved) {
+		at := l
+		if at.Epoch, err = idx.transitionLinkEpoch(ctx, key, found, e, l.Epoch); err != nil {
+			cancelInited()
+			return fmt.Errorf("linking %s: %w", versionName(rec, key), err)
+		}
+		at.Relink, at.Entry = &olhRelink{olh: &bi}, entry
+		if err = s.setOLH(ctx, rec, key, at); !errors.Is(err, errRelinkMoved) {
 			return err
 		}
 		l.Inited = nil

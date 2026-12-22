@@ -71,11 +71,11 @@ func (b *lcBucket) entry(ctx context.Context, rec *op.BucketRecord, rule *lifecy
 	case !b.versioned && d.Action == lifecycle.ActionExpiration && d.Effect == lifecycle.EffectRemove && !e.DeleteMarker:
 		b.expireCurrent(ctx, rec, probe, d.Key, e)
 	case b.versioned && (d.Effect == lifecycle.EffectMarker || d.Effect == lifecycle.EffectNullMarker):
-		b.markCurrent(ctx, rec, probe, e, d.Effect == lifecycle.EffectNullMarker)
+		b.markCurrent(ctx, rec, rule, probe, d, e, st)
 	case b.versioned && d.Effect == lifecycle.EffectRemove:
-		b.removeVersion(ctx, rec, probe, d, e)
+		b.removeVersion(ctx, rec, rule, probe, d, e, st)
 	case d.Effect == lifecycle.EffectTransition:
-		b.transition(ctx, rec, probe, d, e)
+		b.transition(ctx, rec, rule, probe, d, e, st)
 	default:
 		slog.WarnContext(ctx, "lifecycle takes no such action", slog.String("bucket", b.c.entry.Bucket),
 			slog.String("key", e.Key.Name), slog.String("instance", e.Key.Instance), slog.Bool("versioned", b.versioned),
@@ -268,8 +268,8 @@ const (
 // LifecycleExpirationDelete (docs/differences.md, "Lifecycle removes an object
 // only as it was listed" and "Lifecycle expiration on a versioning-suspended
 // bucket writes the null delete marker").
-func (b *lcBucket) markCurrent(ctx context.Context, rec *op.BucketRecord, probe *lcProbe, e op.ObjectEntry, null bool) {
-	s := b.p.s
+func (b *lcBucket) markCurrent(ctx context.Context, rec *op.BucketRecord, rule *lifecycle.Op, probe *lcProbe, d lifecycle.Decision, e op.ObjectEntry, listed lifecycle.State) {
+	s, null := b.p.s, d.Effect == lifecycle.EffectNullMarker
 	key := meta.ObjKey{Name: e.Key.Name}
 	attrs := []any{slog.String("bucket", b.c.entry.Bucket), slog.String("key", key.Name), slog.String("instance", e.Key.Instance)}
 	b.p.at(ctx, lcStepDecided, key)
@@ -287,8 +287,8 @@ func (b *lcBucket) markCurrent(ctx context.Context, rec *op.BucketRecord, probe 
 		slog.DebugContext(ctx, "lifecycle skips an object changed since its listing", attrs...)
 		return
 	}
-	if epoch, read := probe.epoch(); read && epoch != st.Epoch {
-		slog.DebugContext(ctx, "lifecycle skips an object written since its decision", attrs...)
+	if !b.decidesAgain(ctx, rec, rule, probe, d, &e, st, listed) {
+		slog.DebugContext(ctx, "lifecycle skips an object its rule no longer expires", attrs...)
 		return
 	}
 	head := st
@@ -394,6 +394,18 @@ func (b *lcBucket) listedAs(ctx context.Context, rec *op.BucketRecord, e *op.Obj
 //     alone, so such a marker would never match its listing
 //     (docs/ceph-upstream-bugs.md, "radosgw's listing repair of a null
 //     version's list entry overwrites or removes the key's version marker");
+//   - what the listing's order said of it is read again (orderHolds): a
+//     version the noncurrent expiration removes is still noncurrent, has been
+//     since its listing, and has more newer versions than
+//     NewerNoncurrentVersions; an expired delete marker has no version below
+//     it. The unlink's own op compares the key's OLH entry as read before
+//     that answer, so a write or a delete of the key that lands after it, up
+//     to the unlink, refuses the removal, which is then decided again from
+//     this list's first read, up to lcOrderTries times. The removals of one
+//     key wait for each other (lcKeyLocks). When the version became
+//     noncurrent is not read again: that was the write of the version listed
+//     before it, whether or not that version is still there. Each try
+//     decides on the version as that try reads it (decidesAgain);
 //   - the bucket's record is read again (recheck);
 //   - on a bucket with object lock as that record has it, a retention or
 //     legal hold on a version that is no marker keeps it (lcLockCheck); a
@@ -414,7 +426,20 @@ func (b *lcBucket) listedAs(ctx context.Context, rec *op.BucketRecord, e *op.Obj
 //     pass. A failed condition or Expect, or a version gone, is a skip.
 //
 // Then the notification of the removal's events (removalEvents).
-func (b *lcBucket) removeVersion(ctx context.Context, rec *op.BucketRecord, probe *lcProbe, d lifecycle.Decision, e op.ObjectEntry) {
+func (b *lcBucket) removeVersion(ctx context.Context, rec *op.BucketRecord, rule *lifecycle.Op, probe *lcProbe, d lifecycle.Decision, e op.ObjectEntry, listed lifecycle.State) {
+	defer b.keys.lock(e.Key)()
+	for range lcOrderTries {
+		if b.change() != nil || !b.tryRemoveVersion(ctx, rec, rule, probe, d, e, listed) {
+			return
+		}
+	}
+	slog.InfoContext(ctx, "lifecycle leaves an expired version whose key other writers keep changing to a later pass",
+		slog.String("bucket", b.c.entry.Bucket), slog.String("key", d.Key.Name), slog.String("instance", d.Key.Instance))
+}
+
+// tryRemoveVersion is one try of removeVersion, reporting whether the key's
+// versions changed under it, so that it has to decide again.
+func (b *lcBucket) tryRemoveVersion(ctx context.Context, rec *op.BucketRecord, rule *lifecycle.Op, probe *lcProbe, d lifecycle.Decision, e op.ObjectEntry, listed lifecycle.State) (again bool) {
 	s := b.p.s
 	key := d.Key
 	attrs := []any{slog.String("bucket", b.c.entry.Bucket), slog.String("key", key.Name), slog.String("instance", key.Instance)}
@@ -422,27 +447,41 @@ func (b *lcBucket) removeVersion(ctx context.Context, rec *op.BucketRecord, prob
 	st, err := s.StatForRemoval(ctx, rec, key)
 	if err != nil {
 		slog.WarnContext(ctx, "lifecycle could not read an expired version again; it stays", append(attrs, slog.Any("error", err))...)
-		return
+		return false
 	}
 	same := st.DeleteMarker && st.VersionedEpoch == e.VersionedEpoch
 	if !e.DeleteMarker {
 		if same, err = b.listedAs(ctx, rec, &e, st); err != nil {
 			slog.WarnContext(ctx, "lifecycle could not read an expired version again; it stays", append(attrs, slog.Any("error", err))...)
-			return
+			return false
 		}
 	}
 	if !same {
 		slog.DebugContext(ctx, "lifecycle skips a version changed since its listing", attrs...)
-		return
+		return false
 	}
-	if epoch, read := probe.epoch(); !e.DeleteMarker && read && epoch != st.Epoch {
-		slog.DebugContext(ctx, "lifecycle skips a version written since its decision", attrs...)
-		return
+	if !e.DeleteMarker && !b.decidesAgain(ctx, rec, rule, probe, d, &e, st, listed) {
+		slog.DebugContext(ctx, "lifecycle skips a version its rule no longer removes", attrs...)
+		return false
+	}
+	holds, olh, err := b.orderHolds(ctx, rec, rule, d, &e, listed)
+	switch {
+	case errors.Is(err, errOLHEntryMoved):
+		return true
+	case errors.Is(err, errNoOLHEntry):
+		b.leaveKey(ctx, key, err)
+		return false
+	case err != nil:
+		slog.WarnContext(ctx, "lifecycle could not read an expired version's place among its key's versions again; it stays", append(attrs, slog.Any("error", err))...)
+		return false
+	case !holds:
+		slog.DebugContext(ctx, "lifecycle skips a version whose key's versions changed since its listing", attrs...)
+		return false
 	}
 	b.p.at(ctx, lcStepReread, key)
 	cur := b.recheck(ctx, key, attrs, lcRecheckRemoval)
 	if cur == nil {
-		return
+		return false
 	}
 	locked := st
 	if e.DeleteMarker {
@@ -451,7 +490,7 @@ func (b *lcBucket) removeVersion(ctx context.Context, rec *op.BucketRecord, prob
 	if locked != nil && cur.Info.ObjLockEnabled() {
 		if lerr := lcLockCheck(ctx, locked, b.w.now()); lerr != nil {
 			slog.DebugContext(ctx, "lifecycle keeps a locked version, or a null delete marker over locked null data", append(attrs, slog.Any("error", lerr))...)
-			return
+			return false
 		}
 	}
 	p := op.DeleteParams{UnmodifiedSince: e.Mtime, IfMatchLastModified: e.Mtime, Expect: st}
@@ -460,20 +499,23 @@ func (b *lcBucket) removeVersion(ctx context.Context, rec *op.BucketRecord, prob
 	} else {
 		p.IfMatch = e.ETag
 	}
-	_, err = s.DeleteObject(ctx, cur, key, p)
+	_, err = s.deleteObject(ctx, cur, key, p, olh)
 	switch {
+	case errors.Is(err, errOLHEntryMoved):
+		return true
 	case errors.Is(err, op.ErrPreconditionFailed), errors.Is(err, op.ErrConcurrentModification), errors.Is(err, op.ErrNoSuchKey):
 		slog.DebugContext(ctx, "lifecycle skips a version changed since its read", append(attrs, slog.Any("error", err))...)
-		return
+		return false
 	case err != nil:
 		slog.WarnContext(ctx, "lifecycle could not remove an expired version", append(attrs, slog.Any("error", err))...)
-		return
+		return false
 	}
 	slog.InfoContext(ctx, "lifecycle removed an expired version", attrs...)
 	b.p.notifier.Notify(ctx, lifecycle.Notification{
 		Bucket: cur.Info.Bucket, Key: key, ETag: st.ETag, Size: st.Size, VersionID: e.Key.Instance,
 		Events: b.removalEvents(d.Action),
 	})
+	return false
 }
 
 // removalEvents is the events radosgw publishes for a removal by action: a
@@ -556,6 +598,28 @@ func lcLockCheck(ctx context.Context, st *op.ObjectState, now time.Time) error {
 			slog.String("key", st.Key.Name), slog.String("instance", st.Key.Instance), slog.Any("error", err))
 	}
 	return err
+}
+
+// decidesAgain reports whether rule still decides d of e, listed as listed
+// says, on st, the version as read again. What Decide read of it through
+// probe may be older than a wait for the key's other removals (lcKeyLocks) or
+// a refused try, and a head that has moved since says little by itself: the
+// null version's is the key's OLH head, which every link and unlink of the
+// key writes. So a head at another RADOS version than the one probe read is
+// decided on afresh, at the time of the first decision and with no read more.
+// A decision that read nothing of the version stands.
+func (b *lcBucket) decidesAgain(ctx context.Context, rec *op.BucketRecord, rule *lifecycle.Op, probe *lcProbe, d lifecycle.Decision, e *op.ObjectEntry, st *op.ObjectState, listed lifecycle.State) bool {
+	if epoch, read := probe.epoch(); !read || epoch == st.Epoch {
+		return true
+	}
+	fresh := &lcProbe{s: b.p.s, rec: rec, now: probe.now, read: true, key: d.Key, st: st}
+	clock := lifecycle.Clock{Now: probe.now, Debug: b.p.s.opts.lcDebugInterval, Loc: b.w.loc}
+	again, err := lifecycle.Decide(ctx, rule, &rec.Info, lcEntry(e), listed, clock, fresh)
+	if err != nil {
+		slog.WarnContext(ctx, "lifecycle could not decide again on a version written since its decision; it stays", slog.String("bucket", b.c.entry.Bucket),
+			slog.String("key", d.Key.Name), slog.String("instance", d.Key.Instance), slog.String("rule", rule.ID), slog.Any("error", err))
+	}
+	return err == nil && again == d
 }
 
 // lcProbe is Decide's Probe for one listed entry of rec: one StatObject of

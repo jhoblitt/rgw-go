@@ -25,12 +25,13 @@ import (
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5853 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6465 at v20.2.4):
 // a key without an instance gets a delete marker, and one with an instance,
-// "null" included, loses that version and never gets a marker.
-func (s *Store) deleteVersioned(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, p op.DeleteParams) (*op.DeleteObjectResult, error) {
+// "null" included, loses that version, olh being removeVersion's, and never
+// gets a marker.
+func (s *Store) deleteVersioned(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, p op.DeleteParams, olh *rgw.BIEntry) (*op.DeleteObjectResult, error) {
 	if key.Instance == "" {
 		return s.writeDeleteMarker(ctx, rec, key, p)
 	}
-	return s.removeVersion(ctx, rec, key, p)
+	return s.removeVersion(ctx, rec, key, p, olh)
 }
 
 // writeDeleteMarker is the versioned branch for a key named without an
@@ -359,9 +360,14 @@ func headNullData(head *op.ObjectState, p op.DeleteParams) bool {
 // then the null version and takes it, up to olhAttempts times; one given
 // p.Expect, which a replaced version no longer matches, answers the refusal,
 // ConcurrentModification.
-func (s *Store) removeVersion(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, p op.DeleteParams) (*op.DeleteObjectResult, error) {
+//
+// olh, when not nil, is the name's OLH entry as the caller read it before it
+// chose to remove the version for its place among the name's versions, which
+// the unlink's op compares (olhUnlink.OLH): one that moved is
+// errOLHEntryMoved, with nothing removed.
+func (s *Store) removeVersion(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, p op.DeleteParams, olh *rgw.BIEntry) (*op.DeleteObjectResult, error) {
 	for tries := 1; ; tries++ {
-		res, err := s.removeVersionOnce(ctx, rec, key, p)
+		res, err := s.removeVersionOnce(ctx, rec, key, p, olh)
 		restart := errors.Is(err, errMarkerLinked) || p.Expect == nil && errors.Is(err, errMarkerGone)
 		if !restart || tries >= olhAttempts {
 			return res, err
@@ -371,7 +377,7 @@ func (s *Store) removeVersion(ctx context.Context, rec *op.BucketRecord, key met
 
 // removeVersionOnce is one try of removeVersion, from its read of the
 // version's index entry.
-func (s *Store) removeVersionOnce(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, p op.DeleteParams) (*op.DeleteObjectResult, error) {
+func (s *Store) removeVersionOnce(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, p op.DeleteParams, olh *rgw.BIEntry) (*op.DeleteObjectResult, error) {
 	v := key
 	null := key.Instance == meta.NullInstance
 	if null {
@@ -387,7 +393,7 @@ func (s *Store) removeVersionOnce(ctx context.Context, rec *op.BucketRecord, key
 	if cerr := versionConditions(en.Meta, p); cerr != nil {
 		return nil, fmt.Errorf("deleting %s: %w", versionName(rec, key), cerr)
 	}
-	u := olhUnlink{NullVersion: null, SkipUpdate: p.SkipOLHUpdate, Marker: en.Flags&rgw.FlagDeleteMarker != 0}
+	u := olhUnlink{NullVersion: null, SkipUpdate: p.SkipOLHUpdate, Marker: en.Flags&rgw.FlagDeleteMarker != 0, OLH: olh}
 	if u.Marker && v.Instance == "" {
 		u.MarkerCmp = &olhMarkerCmp{bi: bi, en: en}
 	}

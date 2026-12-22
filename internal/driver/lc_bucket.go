@@ -183,11 +183,14 @@ type lcBucket struct {
 	conf               lifecycle.Configuration
 	stopAt             time.Time
 	versioned, enabled bool
+	keys               lcKeyLocks
 
 	// mu guards changed, the first change to the bucket an action's record
-	// check found, which ends the pass once the rule's pool drains.
+	// check found, which ends the pass once the rule's pool drains, and
+	// noOLH, the keys leaveKey has logged.
 	mu      sync.Mutex
 	changed error
+	noOLH   map[meta.ObjKey]bool
 }
 
 // atPage is the check before each listing page: ctx's end and the claim
@@ -652,7 +655,7 @@ func (b *lcBucket) multipartRules(ctx context.Context, ops []lifecycle.PrefixOp,
 
 // lcEntry is e as Decide reads a listed entry.
 func lcEntry(e *op.ObjectEntry) lifecycle.Entry {
-	return lifecycle.Entry{Key: e.Key, Current: e.IsLatest, DeleteMarker: e.DeleteMarker, Mtime: e.Mtime, StorageClass: e.StorageClass}
+	return lifecycle.Entry{Key: e.Key, Current: e.IsLatest, DeleteMarker: e.DeleteMarker, Mtime: e.Mtime, StorageClass: e.StorageClass, VersionedEpoch: e.VersionedEpoch}
 }
 
 // lcWorkPool is a worker's WorkPool

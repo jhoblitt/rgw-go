@@ -149,20 +149,20 @@ func transition(a lifecycle.Action, k meta.ObjKey, class string) lifecycle.Decis
 }
 
 var _ = Describe("Lister", func() {
-	It("hands each entry the next name, the earlier entries of its name and the previous mtime, across pages", func() {
+	It("hands each entry the next name, the first and the earlier entries of its name and the previous mtime, across pages", func() {
 		var l lifecycle.Lister
 		t1, t2, t3, t4 := daysAgo(1), daysAgo(2), daysAgo(3), daysAgo(4)
 		first := l.Page([]lifecycle.Entry{cur("a", "", t1), cur("k", "v3", t2), noncur("k", "v2", t3)}, true)
 		Expect(first).To(Equal([]lifecycle.State{
-			{Next: "k", HasNext: true},
-			{Next: "k", HasNext: true, PrevMtime: t1},
-			{Next: "k", HasNext: true, Earlier: 1, PrevMtime: t2},
+			{Next: "k", HasNext: true, First: cur("a", "", t1)},
+			{Next: "k", HasNext: true, First: cur("k", "v3", t2), PrevMtime: t1},
+			{Next: "k", HasNext: true, Earlier: 1, First: cur("k", "v3", t2), PrevMtime: t2},
 		}), "the last entry of a truncated page sees its own name")
 		second := l.Page([]lifecycle.Entry{noncur("k", "v1", t4), cur("z", "", t1)}, false)
 		Expect(second).To(Equal([]lifecycle.State{
-			{Next: "z", HasNext: true, Earlier: 2, PrevMtime: t3},
-			{PrevMtime: t4},
-		}), "the count and the mtime carry over the page boundary, and the listing's last entry has no next")
+			{Next: "z", HasNext: true, Earlier: 2, First: cur("k", "v3", t2), PrevMtime: t3},
+			{First: cur("z", "", t1), PrevMtime: t4},
+		}), "the count, the first entry and the mtime carry over the page boundary, and the listing's last entry has no next")
 	})
 
 	It("hands nothing for an empty page, and carries the last entry past it", func() {
@@ -170,7 +170,7 @@ var _ = Describe("Lister", func() {
 		Expect(l.Page([]lifecycle.Entry{cur("k", "v2", daysAgo(1))}, true)).To(HaveLen(1))
 		Expect(l.Page(nil, true)).To(BeEmpty())
 		Expect(l.Page([]lifecycle.Entry{noncur("k", "v1", daysAgo(2))}, false)).To(Equal([]lifecycle.State{
-			{Earlier: 1, PrevMtime: daysAgo(1)},
+			{Earlier: 1, First: cur("k", "v2", daysAgo(1)), PrevMtime: daysAgo(1)},
 		}))
 	})
 })

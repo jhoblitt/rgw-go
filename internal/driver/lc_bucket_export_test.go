@@ -25,6 +25,9 @@ const (
 	LCStepPaged     = lcStepPaged
 )
 
+// LCOrderTries is lcOrderTries for the external specs.
+const LCOrderTries = lcOrderTries
+
 // LCHarness runs the bucket pass Open gives a Store's lifecycle workers in
 // worker 0, on a spec's clock, waits, notifier and hook.
 type LCHarness struct {
@@ -59,10 +62,11 @@ func (h *LCHarness) SetHook(hook func(ctx context.Context, at LCStep, key meta.O
 func (h *LCHarness) Pass(ctx context.Context) { h.ws.worker(0).process(ctx) }
 
 // RunForTest runs the bucket pass on the bucket of entry key in worker 0,
-// as after a claim, though none is made.
+// as after a claim, though none is made: its entry as SetEntry wrote it
+// stands for the claim.
 func (h *LCHarness) RunForTest(ctx context.Context, key string) error {
 	w := h.ws.worker(0)
-	return h.pass.run(ctx, w, lcClaim{entry: rgwcls.LCEntry{Bucket: key}}, w.stopAt())
+	return h.pass.run(ctx, w, lcClaim{shard: lcShardIndex(key, h.ws.s.opts.lcMaxObjs), entry: rgwcls.LCEntry{Bucket: key, Status: rgwcls.LCStatusUninitial}}, w.stopAt())
 }
 
 // RadosgwShardPassForTest runs shard idx of s as radosgw's RGWLC::process

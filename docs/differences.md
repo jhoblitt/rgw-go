@@ -17910,6 +17910,22 @@ the correct S3 result, in RADOS state radosgw reads as its own.
   listed as no key's current version, until the key's next link, and the
   transition logs "lifecycle could not list a transitioned version current
   again" as a warning.
+- **A lifecycle transition makes no version current over a newer one.**
+  radosgw's link at the listed epoch does, for an object written before
+  versioning when a client's first versioned PUT lands just before the link,
+  and for a version whose key lost its OLH entry
+  (docs/ceph-upstream-bugs.md, "[radosgw's lifecycle transition makes an
+  older version current over a client's newer
+  write](ceph-upstream-bugs.md#radosgws-lifecycle-transition-makes-an-older-version-current-over-a-clients-newer-write)").
+  rgw-go transitions a version listed current only while the key's OLH entry
+  names it, so one a client has replaced since the listing stays in its class
+  until a noncurrent rule moves it. The link compares the entry, and when it
+  names another version by then, links below it
+  (`bucketOLHIndex.transitionLinkEpoch`, `internal/driver/lc_order.go`). A
+  version later than the one the entry names, and one with an epoch whose key
+  has no OLH entry, are not transitioned, with one warning for the key at
+  each pass; where the entry goes between the read and the link, the version
+  has moved class and its listing still shows the old one.
 - **Lifecycle removes an object only as it was listed.** radosgw's
   `remove_expired_obj` guards a current expiration's removal with the
   listed mtime alone, as `unmod_since`
@@ -17926,7 +17942,10 @@ the correct S3 result, in RADOS state radosgw reads as its own.
   rgw-go reads the object again first and goes on only while it is the one
   listed, at the listed mtime to the nanosecond and with the listed ETag,
   and, when its decision read the object for a tag, size or lock check, at
-  the RADOS version that read returned. It checks object lock on what it
+  the RADOS version that read returned; on a bucket ever versioned, a head
+  at another RADOS version is decided on again as read, since the null
+  version's is the key's OLH head, which every write and delete of the key
+  writes (`lcBucket.decidesAgain`). It checks object lock on what it
   read again, and removes it with the listed mtime and ETag as conditions
   and the RADOS version its read again returned asserted in the removal's
   op (`lcBucket.expireCurrent`, `internal/driver/lc_actions.go`;
@@ -18033,19 +18052,73 @@ the correct S3 result, in RADOS state radosgw reads as its own.
     ("A refused versioned removal re-links the version, unless a newer null
     write owns the null key"), and the next pass decides it afresh. The
     window that stays is radosgw's own: another reader's replay of the
-    unlink's log entry still removes the version. Known gap: that the
-    version is noncurrent, and how many newer versions its key has, is
-    taken from the listing and not read again, as on radosgw. So when a
+    unlink's log entry still removes the version.
+  - A version's place among its key's versions is read again too, and the
+    removal's index op is held to the answer (`lcBucket.orderHolds`,
+    `internal/driver/lc_order.go`; `olhUnlink.OLH`,
+    `internal/driver/olh.go`). radosgw takes it from the listing: when a
     client deletes the current version by its id after the listing, to go
-    back to the older one, a NoncurrentVersionExpiration rule still removes
-    the older one, now current, and the key may be left with no version;
-    and with NewerNoncurrentVersions a version is removed that the rule
-    would keep, once a newer one is deleted after the listing. It can meet
-    each entry left of the listing's page, up to 1000, and needs no fault
-    (docs/ceph-upstream-bugs.md, "[radosgw's lifecycle removes a noncurrent
-    version that a delete made current after its
+    back to the older one, its noncurrent expiration still removes the older
+    one, now current, and the key may be left with no version; and with
+    NewerNoncurrentVersions it removes a version the rule would keep, once a
+    newer one is deleted after the listing (docs/ceph-upstream-bugs.md,
+    "[radosgw's lifecycle removes a noncurrent version that a delete made
+    current after its
     listing](ceph-upstream-bugs.md#radosgws-lifecycle-removes-a-noncurrent-version-that-a-delete-made-current-after-its-listing)").
-    Plan task C17 closes it.
+    rgw-go removes a noncurrent version only while the key's OLH entry names
+    another, the version that was current at the listing is still there above
+    it, so that it was never current in between, and more versions than
+    NewerNoncurrentVersions are above it. A null version that was current at
+    the listing and replaced under its own key since counts as still there
+    only when its versioned_epoch shows the replacement as the key's very
+    next write or delete; after any other, the key's versions wait for the
+    next pass. A version that was current in between counts its
+    NoncurrentDays from the write that ended that, so it is kept. The unlink's
+    op compares the OLH entry as read before those answers, which every write
+    and delete of the key changes, so one that lands up to the unlink refuses
+    it; the removal is then decided again from fresh reads, up to ten times,
+    and left for the next pass, logged. A refusal can also come of a change
+    that alters nothing, a replay's trim of the key's log. The removals of one
+    key in one pass run one at a time.
+  - The same reads and the same compare hold the removal of a delete marker
+    that no version follows: it is removed only while no version of the key
+    is listed below it, or is stored and unlisted, its removal refused and
+    its relist still to come ("A refused versioned removal re-links the
+    version, unless a newer null write owns the null key"), since the older
+    version would be the key's current one again. radosgw removes it as
+    listed.
+  - A noncurrent transition makes the noncurrent version's check before its
+    copy and holds nothing to it: a version made current after that is moved
+    to the other class, and none is lost.
+  - The noncurrent versions and expired delete markers of a key whose OLH
+    entry is missing from the index stay, with one warning for the key at
+    each pass (`lcBucket.leaveKey`, `internal/driver/lc_order.go`), until
+    plan task C18 repairs such a key. radosgw's unlink of any version there
+    takes it for the current one and promotes the version below it, or ends
+    the key
+    ([cls_rgw.cc:1903-1914](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1903-L1914),
+    [cls_rgw.cc:2050-2061](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2050-L2061)).
+    A failed removal of the key's OLH head can lose the entry
+    (docs/ceph-upstream-bugs.md, "[radosgw's clear_olh clears the index's
+    OLH entry after a failed head
+    removal](ceph-upstream-bugs.md#radosgws-clear_olh-clears-the-indexs-olh-entry-after-a-failed-head-removal)").
+  - The cost is one read of the index for each noncurrent version removed,
+    and one more for each 16 versions above it with
+    NewerNoncurrentVersions, or when the key's current version is the null
+    version or changed since the listing; for a delete marker, two reads of
+    the index and one of the bucket's record of unlisted versions.
+  - What stays open is multisite sync alone. A peer's older version arrives
+    through a radosgw at its own versioned epoch, and a link or an unlink
+    below the OLH entry's epoch leaves that entry as it was
+    ([cls_rgw.cc:1751-1760](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1751-L1760),
+    [cls_rgw.cc:1892-1901](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1892-L1901)),
+    so one that lands between the last read and the unlink is not seen. A
+    user would see an older version, synced at that moment under a delete
+    marker lifecycle was removing, become the key's current version; and,
+    when a synced delete removes a newer noncurrent version at that moment,
+    the key keep one version fewer than NewerNoncurrentVersions names. A
+    version that is current is not removed: whatever makes one current
+    changes the entry.
 - **Lifecycle stops a bucket's pass when the bucket changes under it.**
   radosgw's `bucket_lc_process` loads the bucket once and acts on that
   record until its pass ends, up to a lifecycle day later

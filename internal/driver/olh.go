@@ -172,7 +172,12 @@ type olhInited struct {
 // delete marker's instance entry as absent, as a missing omap key reads
 // empty, so a marker linked since its caller read the data refuses it,
 // answering errMarkerLinked: the class would unlink that marker in the
-// data's place.
+// data's place. OLH, when not nil, is the name's OLH entry as the caller read
+// it, which the unlink's op compares unchanged: every link at epoch 0 and
+// every unlink of the name rewrites it, and so does a replay's trim of its
+// log, so what the caller read of the name's versions after it still holds
+// when the unlink lands. A refusal of an unlink that carries it is
+// errOLHEntryMoved, never tried again on the same reads.
 type olhUnlink struct {
 	Epoch       uint64
 	NullVersion bool
@@ -181,7 +186,12 @@ type olhUnlink struct {
 	Marker      bool
 	MarkerCmp   *olhMarkerCmp
 	NoMarker    bool
+	OLH         *rgw.BIEntry
 }
+
+// errOLHEntryMoved ends an unlink whose name's OLH entry is no longer the one
+// its caller decided on (olhUnlink.OLH): the caller reads and decides again.
+var errOLHEntryMoved = fmt.Errorf("%w: the key's olh entry changed since the unlink was decided on", op.ErrConcurrentModification)
 
 // olhMarkerCmp is the null delete marker an unlink must find, as its caller
 // read it: bi, its instance entry's omap key and value as the read's bi_get
@@ -507,9 +517,11 @@ func takeInitedTag(head *op.ObjectState, inited **olhInited) string {
 // is tried again, within the attempts, with the bytes read now. With
 // p.NoMarker the op compares that entry as absent, and a refusal reads the
 // null version again: a marker is errMarkerLinked with nothing unlinked, and
-// anything else is tried again. An unlink that carries either compare and
-// runs out of attempts answers ConcurrentModification, nothing unlinked,
-// where one without them answers EIO, as unlink_obj_instance does.
+// anything else is tried again. With p.OLH any refusal of the op is
+// errOLHEntryMoved at once, with nothing unlinked. An unlink that carries
+// one of these compares and runs out of attempts answers
+// ConcurrentModification, nothing unlinked, where one without them answers
+// EIO, as unlink_obj_instance does.
 func (s *Store) unlinkObjInstance(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, p olhUnlink) error {
 	_, _, err := s.unlinkVersion(ctx, rec, key, p)
 	return err
@@ -539,13 +551,18 @@ func (s *Store) unlinkVersion(ctx context.Context, rec *op.BucketRecord, key met
 	what := versionName(rec, key)
 	idx := s.newOLHIndex(rec, key)
 	f := olhUnlinkFields{epoch: p.Epoch, nullVersion: p.NullVersion}
+	var held []rgw.BIEntry
+	if p.OLH != nil {
+		held = append(held, *p.OLH)
+	}
 	if p.NoMarker {
-		f.cmp = &rgw.BIEntry{Type: rgw.BIIndexInstance, Idx: rgw.InstanceIndexKey(versionKey(olhHeadKey(key)), true)}
+		held = append(held, rgw.BIEntry{Type: rgw.BIIndexInstance, Idx: rgw.InstanceIndexKey(versionKey(olhHeadKey(key)), true)})
 	}
 	cmp := p.MarkerCmp
 	for range olhAttempts {
+		f.cmps = held
 		if cmp != nil {
-			f.cmp = &cmp.bi
+			f.cmps = append(slices.Clone(held), cmp.bi)
 		}
 		head, err := s.readOLHHead(ctx, rec, olhHeadKey(key))
 		if err != nil {
@@ -583,6 +600,9 @@ func (s *Store) unlinkVersion(ctx context.Context, rec *op.BucketRecord, key met
 			s.olhCancelModification(ctx, head, opTag)
 		}
 		if errors.Is(err, radosclient.ErrCanceled) {
+			if p.OLH != nil {
+				return unlinkNotSent, nil, fmt.Errorf("unlinking %s: %w", what, errOLHEntryMoved)
+			}
 			if cmp != nil {
 				if cmp, err = cmp.recheck(ctx, s, rec, key); err != nil {
 					return unlinkNotSent, nil, fmt.Errorf("unlinking %s: %w", what, err)
