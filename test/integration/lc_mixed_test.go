@@ -164,9 +164,10 @@ var _ = Describe("the mixed lifecycle gate", Ordered, ContinueOnFailure, Label("
 		gateways = newVGateways(lcWorkersKey)
 	})
 
-	// Registered first, it runs once the spec's workers are killed.
+	// Registered first, it runs once the spec's workers are killed. A spec
+	// can leave some 9000 versions, whose removal has passed 3 minutes in CI.
 	BeforeEach(func(ctx SpecContext) {
-		DeferCleanup(endLCSpec, gateways["rgw-go"], lcWatchers(ctx), NodeTimeout(3*time.Minute))
+		DeferCleanup(endLCSpec, gateways["rgw-go"], lcWatchers(ctx), NodeTimeout(8*time.Minute))
 	})
 
 	It("shares the zone's buckets between both gateways' workers, each bucket once a day", func(ctx SpecContext) {
