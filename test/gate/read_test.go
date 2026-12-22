@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	. "github.com/onsi/ginkgo/v2"
@@ -26,6 +25,7 @@ import (
 	"github.com/prometheus/common/model"
 
 	"github.com/jhoblitt/rgw-go/internal/denc"
+	"github.com/jhoblitt/rgw-go/internal/testutil/signtest"
 	"github.com/jhoblitt/rgw-go/test/gate"
 )
 
@@ -57,18 +57,16 @@ type response struct {
 // conditional headers in any combination, and subresources without the
 // parameters and headers an SDK adds to its operations.
 type rawClient struct {
-	http   *http.Client
-	signer *v4.Signer
-	creds  aws.Credentials
+	http  *http.Client
+	creds aws.Credentials
 }
 
 func newRawClient(u gate.User) *rawClient {
 	return &rawClient{
 		// Without DisableCompression the transport asks for gzip and
 		// decodes it, so the body compared would not be the one sent.
-		http:   &http.Client{Timeout: 2 * time.Minute, Transport: &http.Transport{DisableCompression: true}},
-		signer: v4.NewSigner(func(o *v4.SignerOptions) { o.DisableURIPathEscaping = true }),
-		creds:  aws.Credentials{AccessKeyID: u.AccessKey, SecretAccessKey: u.SecretKey},
+		http:  &http.Client{Timeout: 2 * time.Minute, Transport: &http.Transport{DisableCompression: true}},
+		creds: aws.Credentials{AccessKeyID: u.AccessKey, SecretAccessKey: u.SecretKey},
 	}
 }
 
@@ -82,7 +80,7 @@ func (c *rawClient) do(ctx context.Context, endpoint, method, path string, hdr m
 		req.Header.Set(k, v)
 	}
 	req.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
-	Expect(c.signer.SignHTTP(ctx, c.creds, req, "UNSIGNED-PAYLOAD", "s3", "us-east-1", time.Now())).To(Succeed())
+	Expect(signtest.Sign(ctx, req, c.creds, "UNSIGNED-PAYLOAD", "us-east-1")).To(Succeed())
 	resp, err := c.http.Do(req)
 	Expect(err).NotTo(HaveOccurred(), "%s %s%s", method, endpoint, path)
 	body, err := io.ReadAll(resp.Body)

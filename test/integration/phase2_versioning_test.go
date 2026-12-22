@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	. "github.com/onsi/ginkgo/v2"
@@ -31,6 +30,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
+	"github.com/jhoblitt/rgw-go/internal/testutil/signtest"
 )
 
 // versioningUser owns the versioning gate's buckets. Its name and keys are
@@ -89,7 +89,7 @@ func vRequest(ctx context.Context, g vGateway, method, pathQuery string) (int, [
 		return 0, nil, err
 	}
 	req.Header.Set("X-Amz-Content-Sha256", unsignedPayloadHash)
-	if err = v4.NewSigner().SignHTTP(ctx, g.key.creds(), req, unsignedPayloadHash, "s3", "us-east-1", time.Now()); err != nil {
+	if err = signtest.Sign(ctx, req, g.key.creds(), unsignedPayloadHash, "us-east-1"); err != nil {
 		return 0, nil, err
 	}
 	resp, err := rawClient.Do(req)

@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	goadmin "github.com/ceph/go-ceph/rgw/admin"
@@ -24,6 +23,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
+	"github.com/jhoblitt/rgw-go/internal/testutil/signtest"
 )
 
 // adminGateway is one gateway's admin API: the cluster's radosgw, the
@@ -68,12 +68,7 @@ func adminCall(ctx context.Context, g adminGateway, k keyPair, method, pathQuery
 	GinkgoHelper()
 	req, err := http.NewRequestWithContext(ctx, method, g.url+pathQuery, http.NoBody)
 	Expect(err).NotTo(HaveOccurred())
-	// The signer writes the query back in the canonical order, which would send
-	// every request with its names sorted. The signature covers the sorted query,
-	// so the one asked for can be sent under it.
-	query := req.URL.RawQuery
-	Expect(v4.NewSigner().SignHTTP(ctx, k.creds(), req, "UNSIGNED-PAYLOAD", "s3", "default", time.Now())).To(Succeed())
-	req.URL.RawQuery = query
+	Expect(signtest.Sign(ctx, req, k.creds(), "UNSIGNED-PAYLOAD", "default")).To(Succeed())
 	resp, err := rawClient.Do(req)
 	Expect(err).NotTo(HaveOccurred(), "%s %s on %s", method, pathQuery, g.name)
 	defer func() { Expect(resp.Body.Close()).To(Succeed()) }()

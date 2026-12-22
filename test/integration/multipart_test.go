@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -40,6 +39,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/radosclient/goceph"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
+	"github.com/jhoblitt/rgw-go/internal/testutil/signtest"
 )
 
 const (
@@ -511,8 +511,8 @@ func rawRequest(ctx context.Context, url, method, path string) (int, []byte) {
 	Expect(err).NotTo(HaveOccurred())
 	req.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
 	u := alice()
-	Expect(v4.NewSigner().SignHTTP(ctx, aws.Credentials{AccessKeyID: u.AccessKey, SecretAccessKey: u.SecretKey},
-		req, "UNSIGNED-PAYLOAD", "s3", "us-east-1", time.Now())).To(Succeed())
+	Expect(signtest.Sign(ctx, req, aws.Credentials{AccessKeyID: u.AccessKey, SecretAccessKey: u.SecretKey},
+		"UNSIGNED-PAYLOAD", "us-east-1")).To(Succeed())
 	resp, err := http.DefaultClient.Do(req)
 	Expect(err).NotTo(HaveOccurred(), "%s %s", method, path)
 	body, err := io.ReadAll(resp.Body)

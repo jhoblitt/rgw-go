@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
@@ -28,6 +27,7 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/testutil/signtest"
 )
 
 // blockUser owns the public access block gate's buckets. Its name and keys
@@ -71,7 +71,7 @@ type blockGateway struct {
 // blockSign signs req as blockUser with SigV4 over an unsigned payload.
 func blockSign(ctx context.Context, req *http.Request) error {
 	req.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
-	return v4.NewSigner().SignHTTP(ctx, blockKey.creds(), req, "UNSIGNED-PAYLOAD", "s3", "us-east-1", time.Now())
+	return signtest.Sign(ctx, req, blockKey.creds(), "UNSIGNED-PAYLOAD", "us-east-1")
 }
 
 // blockAnswer is what the gate compares a response by: its status, and the

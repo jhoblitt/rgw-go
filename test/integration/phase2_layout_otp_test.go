@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	. "github.com/onsi/ginkgo/v2"
@@ -29,6 +28,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/testutil/otptest"
+	"github.com/jhoblitt/rgw-go/internal/testutil/signtest"
 )
 
 // layoutGateUser signs every request of the ?layout and otp gate. radosgw
@@ -80,7 +80,7 @@ func adminSend(ctx context.Context, g adminGateway, k keyPair, method, pathQuery
 	sum := sha256.Sum256(body)
 	hash := hex.EncodeToString(sum[:])
 	req.Header.Set("X-Amz-Content-Sha256", hash)
-	Expect(v4.NewSigner().SignHTTP(ctx, k.creds(), req, hash, "s3", "default", time.Now())).To(Succeed())
+	Expect(signtest.Sign(ctx, req, k.creds(), hash, "default")).To(Succeed())
 	resp, err := rawClient.Do(req)
 	Expect(err).NotTo(HaveOccurred(), "%s %s on %s", method, pathQuery, g.name)
 	defer func() { Expect(resp.Body.Close()).To(Succeed()) }()

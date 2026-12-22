@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -35,6 +34,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/signtest"
 )
 
 const (
@@ -668,8 +668,8 @@ var _ = Describe("the write path against radosgw-admin and the coexisting radosg
 				Expect(err).NotTo(HaveOccurred())
 				req.ContentLength = int64(len(c.body))
 				req.Header.Set("X-Amz-Content-Sha256", hash)
-				Expect(v4.NewSigner().SignHTTP(ctx, aws.Credentials{AccessKeyID: u.AccessKey, SecretAccessKey: u.SecretKey},
-					req, hash, "s3", "us-east-1", time.Now())).To(Succeed())
+				Expect(signtest.Sign(ctx, req, aws.Credentials{AccessKeyID: u.AccessKey, SecretAccessKey: u.SecretKey},
+					hash, "us-east-1")).To(Succeed())
 				resp, err := http.DefaultClient.Do(req)
 				Expect(err).NotTo(HaveOccurred(), c.what)
 				got, err := io.ReadAll(resp.Body)
