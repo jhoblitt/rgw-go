@@ -603,6 +603,7 @@ its checks against the source at a named tag.
 | [radosgw delivers a notification's events to whatever topic holds its name](#radosgw-delivers-a-notifications-events-to-whatever-topic-holds-its-name) | [#84383](https://tracker.ceph.com/issues/84383) | [ceph/ceph#75221](https://github.com/ceph/ceph/pull/75221) | ✓ |
 | [ceph-bluestore-tool prime-osd-dir opens its files by name in a directory the ceph user owns](#ceph-bluestore-tool-prime-osd-dir-opens-its-files-by-name-in-a-directory-the-ceph-user-owns) | [#84385](https://tracker.ceph.com/issues/84385) | [ceph/ceph#75223](https://github.com/ceph/ceph/pull/75223) | ✓ |
 | [radosgw's SigV4 canonical headers fold runs of spaces the handlers read as sent](#radosgws-sigv4-canonical-headers-fold-runs-of-spaces-the-handlers-read-as-sent) | pending | pending | ✓ |
+| [cls_rgw's bi_list for one name can end before the name's instance entries](#cls_rgws-bi_list-for-one-name-can-end-before-the-names-instance-entries) | pending | pending | ✓ |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -39118,3 +39119,33 @@ Every new entry adds its row to this table, in document order.
 - **Found:** the review of rgw-go's query check, 2026-12-21, comparing what
   the verifier and the handlers read. Seen on rgw-go's canonical headers and
   copy-source parser; derived from the source for radosgw, not reproduced.
+
+## cls_rgw's bi_list for one name can end before the name's instance entries
+
+- **Kind:** defect, minor. Unreproduced: derived from the source.
+- **Evidence:** paths are under `src/cls/rgw/`; each pair of links is
+  v19.2.7's, then v20.2.4's.
+  - `rgw_bi_list_op` lists a name's plain entries first, then its instance
+    entries, its OLH entry and the plain entries past the special prefix,
+    each range given what is left of the page, `max - count`
+    ([cls_rgw.cc:3192-3236](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L3192-L3236),
+    [cls_rgw.cc:3540-3584](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L3540-L3584)).
+  - The plain range is read with the name as the omap filter prefix, and
+    reports more keys only when more keys have that prefix
+    ([cls_rgw.cc:2722-2723](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L2722-L2723)),
+    which an instance entry, keyed under 0x80, has not.
+  - So when the last page of plain entries is filled exactly, the ranges
+    after it are asked for 0 entries. `list_instance_entries` then reads
+    nothing and reports no more keys, unless the null version's data entry
+    exists
+    ([cls_rgw.cc:2873-2895](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L2873-L2895)),
+    and the reply says it is not truncated.
+- **Effect:** `radosgw-admin bi list --object` of a key whose plain entries
+  are a multiple of the page can omit its instance and OLH entries. A listing
+  without a name filter reads every plain key's successor, the special
+  entries included, and is not affected.
+- **Releases:** v19.2.7 and v20.2.4.
+- **rgw-go:** not affected: it starts the call past the plain entries
+  (`BIListInstances`, `internal/cls/rgw/ops_bi.go`).
+- **Upstream:** pending.
+- **Found:** reading the class for V32's acceptance fix, 2026-12-21.
