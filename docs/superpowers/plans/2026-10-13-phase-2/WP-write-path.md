@@ -1988,6 +1988,49 @@ numbered here because PP-12 forbids a ledger line being a finding's only record.
   radosgw's last-instance reading is its frontend's documented behaviour, not a defect.
 - **Depends on:** WP-36 merged. **PR:** one. **Brief:** about 25 lines.
 
+### Task WP-42: a part sent again smaller leaves nothing of its earlier uploads
+
+Found on 2026-12-22 while WP-33 was written, and seen on the emulator on both releases.
+
+- **Layer:** driver. **Cluster:** for the s3-tests run only.
+- **Files:** `retirePart`, `stripesOf` and `retireCurrentPart` (`internal/driver/mp_cleanup.go`);
+  their specs; `docs/differences.md`; the two registry entries WP-33 adds.
+- **Security boundary:** yes: any user who may upload can store data that no quota counts and no
+  request frees.
+- **Why,** mechanism only:
+  - A part sent again keeps its earlier uploads as prefixes alone. The cleanup lays the last
+    upload's manifest over each
+    ([rgw_sal_rados.cc:3107-3152](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L3107-L3152),
+    [rgw_sal_rados.cc:3947-3992](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L3947-L3992)),
+    so an earlier upload with more stripes keeps the rest of them after a complete, an abort and a
+    bucket delete. They have no index entry.
+  - A completed object's manifest names no stripe of an empty part, so that part's head outlives
+    the object.
+- **Behaviour:**
+  1. A complete, an abort and a bucket delete queue every stripe of every earlier upload of a part,
+     whatever the size of the last. The stored formats stay as they are, so nothing records the
+     earlier size, and an upload radosgw took part in is freed too.
+  2. A part that was sent once costs no further RADOS operation. One sent again costs a bounded
+     number, which the task measures. **Sketch, not run:** an upload's stripes are numbered without
+     a gap, so past the last manifest's end the cleanup looks for the next one until one is
+     missing. The task proves that no order of an upload's writes and of the GC's removals leaves a
+     gap the search stops at, or finds the stripes another way.
+  3. No live data is queued: not a stripe of the completed object, nor of an upload of the same
+     part still being written.
+  4. A completion retires the head of an empty part it assembles, once no reader needs it. If a
+     radosgw reading the object does need it, it stays and the registry says why.
+- **Specs:** on both releases, against the emulator: large then small, large then empty, three
+  uploads of falling size, and rising; then a complete, an abort and a bucket delete, each leaving
+  no object in the data pool once the GC has run; the retry of each after a stop at every write; an
+  UploadPart of the same number in flight; compressed and encrypted parts; the reads counted for an
+  upload with no part sent again. Deliberate breaks: the search skipped, stopped one early, and run
+  over the current upload.
+- **s3-tests (PP-19):** none: no S3 request shows what is left.
+- **Exclusions and registry:** a `docs/differences.md` line; the registry entries on a part's
+  earlier uploads and on an empty part's head get rgw-go's new behaviour.
+- **Depends on:** WP-33 merged; before WP-34, which changes how the same parts are read.
+  **PR:** one. **Brief:** about 30 lines.
+
 ## Order
 
 Everything starts after the index's deferred benchmark run and the shared tasks it names.
@@ -2008,10 +2051,11 @@ Everything starts after the index's deferred benchmark run and the shared tasks 
 | after S12 | WP-31 | S12 |
 | after WP-29 | WP-32 | WP-29 |
 | any time | WP-33, WP-35, WP-36, WP-37, WP-38 | nothing |
-| after WP-33 | WP-34 | WP-33 |
+| after WP-33 | WP-34 | WP-33 and WP-42 |
 | cluster, one at a time | WP-24, WP-15, WP-14 | WP-19 and WP-21; WP-8 to WP-11 and WP-13; WP-6 to WP-13, WP-22, T-1, and BC-34 or the POST line deselected |
 | late | WP-39, WP-40 | WP-37 and WP-38 merged; WP-31 merged |
 | late | WP-41 | WP-36 merged |
+| late | WP-42 | WP-33 merged |
 
 - Wave 1 is wider than the subagent budget allows at once; the controller starts WP-10 (a),
   WP-1 and WP-16, which unblock the most.
