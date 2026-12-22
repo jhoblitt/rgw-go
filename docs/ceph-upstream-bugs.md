@@ -269,6 +269,7 @@ its checks against the source at a named tag.
 | [radosgw's user write can leave an account member out of the account's users index](#radosgws-user-write-can-leave-an-account-member-out-of-the-accounts-users-index) | pending | pending | ✓ |
 | [radosgw's account create and modify store an unparsable or wrapped limit, which can mean no limit](#radosgws-account-create-and-modify-store-an-unparsable-or-wrapped-limit-which-can-mean-no-limit) | pending | pending | ✓ |
 | [radosgw indexes a PutObject naming versionId=null on an unversioned bucket under the null instance](#radosgw-indexes-a-putobject-naming-versionidnull-on-an-unversioned-bucket-under-the-null-instance) | pending | pending | ✓ |
+| [Tentacle's radosgw aborts on a metadata put over an existing bucket instance](#tentacles-radosgw-aborts-on-a-metadata-put-over-an-existing-bucket-instance) | [#81993](https://tracker.ceph.com/issues/81993), [#82468](https://tracker.ceph.com/issues/82468), [#82469](https://tracker.ceph.com/issues/82469), [#82470](https://tracker.ceph.com/issues/82470) | [ceph/ceph#72994](https://github.com/ceph/ceph/pull/72994), [ceph/ceph#73349](https://github.com/ceph/ceph/pull/73349), [ceph/ceph#73509](https://github.com/ceph/ceph/pull/73509), [ceph/ceph#73549](https://github.com/ceph/ceph/pull/73549) |  |
 | [radosgw's bucket instance metadata put overwrites unguarded on Tentacle](#radosgws-bucket-instance-metadata-put-overwrites-unguarded-on-tentacle) | pending | pending | ✓ |
 | [radosgw's bucket instance metadata put drops the bucket's object lock rule](#radosgws-bucket-instance-metadata-put-drops-the-buckets-object-lock-rule) | [#71157](https://tracker.ceph.com/issues/71157), [#73067](https://tracker.ceph.com/issues/73067), [#73069](https://tracker.ceph.com/issues/73069) | [ceph/ceph#63089](https://github.com/ceph/ceph/pull/63089), [ceph/ceph#70501](https://github.com/ceph/ceph/pull/70501), [ceph/ceph#70500](https://github.com/ceph/ceph/pull/70500) |  |
 | [radosgw's metadata put writes a document's attrs raw, the object's version among them](#radosgws-metadata-put-writes-a-documents-attrs-raw-the-objects-version-among-them) | pending | pending | ✓ |
@@ -14181,6 +14182,82 @@ Every new entry adds its row to this table, in document order.
   2026-10-27, through its s3-test on both releases; the version-named
   deletes and the admin-only recovery in the triage run on v20.2.4 the
   same day.
+
+## Tentacle's radosgw aborts on a metadata put over an existing bucket instance
+
+- **Kind:** defect; it ends the process. Unfixed through v20.2.5 and on the
+  tentacle branch; fixed in umbrella's v21.2.1 for a bucket with an index,
+  not for an indexless one, and on main (9ab3b6e7ee1, 2026-12-18) for both
+  but an indexless instance marked deleted. Squid never had it. A put needs the `metadata`
+  write capability
+  ([rgw_rest_metadata.h:61-63](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_metadata.h#L61-L63)),
+  or `radosgw-admin`. Prior art: upstream fixed it before we met it.
+  Reproduced on v20.2.4 on 2026-12-21, on a disposable cluster: a `PUT
+  /admin/metadata/bucket.instance` over an existing instance aborted the
+  radosgw, and `radosgw-admin metadata put` of the document
+  `radosgw-admin metadata get` had just written, for a bucket radosgw made,
+  aborted `radosgw-admin`, both in `put_prepare`.
+- **Evidence:**
+  - `RGWBucketInfo::decode_json` reads no layout logs, so a decoded
+    document's `layout.logs` is empty whatever the document holds
+    ([rgw_common.cc:2606-2647](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L2606-L2647)).
+  - `RGWBucketInstanceMetadataHandler::put_prepare`, for an existing
+    instance with the document's bucket id, takes `layout.logs.back()`
+    without checking that there is one
+    ([rgw_bucket.cc:2962-2970](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L2962-L2970)).
+    The Ceph image's build asserts on `back()` of an empty vector.
+  - A put from another zone takes the stored layout first, its logs with it
+    ([rgw_bucket.cc:2928-2932](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L2928-L2932)),
+    and one that makes a new instance does not reach the call.
+  - Squid's `put_check` reads no layout logs
+    ([rgw_bucket.cc:2803-2864](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L2803-L2864)),
+    and the same put succeeded on v19.2.7.
+  - The fix keeps the stored instance's logs, then refuses empty ones with
+    -EINVAL, but not for an indexless bucket, which is created without logs.
+    v21.2.1 still takes `back()` after that
+    ([rgw_bucket.cc:3061-3079](https://github.com/ceph/ceph/blob/v21.2.1/src/rgw/driver/rados/rgw_bucket.cc#L3061-L3079)),
+    so by the source a put over an existing indexless bucket's instance
+    still aborts there. Main tests `bucket_deleted()` before `back()`
+    ([rgw_bucket.cc:3471-3473](https://github.com/ceph/ceph/blob/9ab3b6e7ee1d7120a9ef4e0473a571240624001d/src/rgw/driver/rados/rgw_bucket.cc#L3471-L3473)),
+    so there only a put of an indexless instance marked deleted reaches it.
+    This residual is read from the source and not reproduced.
+- **Impact:** a metadata put over an existing bucket instance ends the
+  radosgw or `radosgw-admin` that runs it, and writes nothing. So the two
+  entries below are reached on v20.2.4 only by a put from another zone.
+- **Releases:** v20.2.0 to v20.2.5
+  ([rgw_bucket.cc:2970](https://github.com/ceph/ceph/blob/v20.2.5/src/rgw/driver/rados/rgw_bucket.cc#L2970)),
+  the tentacle branch at 015bceee89e (2026-12-17), and umbrella's v21.2.0
+  ([rgw_bucket.cc:3063](https://github.com/ceph/ceph/blob/v21.2.0/src/rgw/driver/rados/rgw_bucket.cc#L3063));
+  v21.2.1 keeps it for an indexless bucket. v19.2.7 does not have it.
+- **rgw-go:** does not reproduce it: a put over a stored instance keeps the
+  stored layout, its logs with it (`keepInstance`,
+  `internal/driver/metadata_instance.go`). The lifecycle gate
+  (`test/integration/lc_test.go`) puts an instance through rgw-go on both
+  releases, and through radosgw on the versions that do not abort.
+- **Upstream:** [#81993](https://tracker.ceph.com/issues/81993)
+  (Backporting). Its fix, on main at 9ab3b6e7ee1, is two pull requests:
+  [ceph/ceph#72994](https://github.com/ceph/ceph/pull/72994), merged
+  2026-10-31, answers -EINVAL when the logs are empty, which alone refuses
+  every such put, and
+  [ceph/ceph#73349](https://github.com/ceph/ceph/pull/73349), merged
+  2026-11-05, first keeps the stored instance's logs. A tentacle backport of those two
+  alone would keep the indexless residual, for which no upstream report was
+  found (tracker.ceph.com and the ceph/ceph pull requests searched
+  2026-12-22 for "indexless", "layout logs empty", "put_prepare" and
+  "metadata put bucket.instance"; the nearest,
+  [#63170](https://tracker.ceph.com/issues/63170), is a crash of the sync
+  threads). The squid backport,
+  [#82469](https://tracker.ceph.com/issues/82469) (Resolved),
+  [ceph/ceph#73509](https://github.com/ceph/ceph/pull/73509), merged
+  2026-11-16, and the umbrella backport,
+  [#82470](https://tracker.ceph.com/issues/82470) (Resolved),
+  [ceph/ceph#73549](https://github.com/ceph/ceph/pull/73549), merged
+  2026-11-19, carry both; on Squid, which never took the last log, they only
+  harden the put. The tentacle backport,
+  [#82468](https://tracker.ceph.com/issues/82468), is New, with no
+  pull request. States read on 2026-12-21.
+- **Found:** phase 2 task C13 (b), 2026-12-21, by the lifecycle gate's
+  first run on v20.2.4.
 
 ## radosgw's bucket instance metadata put overwrites unguarded on Tentacle
 
