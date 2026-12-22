@@ -604,6 +604,7 @@ its checks against the source at a named tag.
 | [ceph-bluestore-tool prime-osd-dir opens its files by name in a directory the ceph user owns](#ceph-bluestore-tool-prime-osd-dir-opens-its-files-by-name-in-a-directory-the-ceph-user-owns) | [#84385](https://tracker.ceph.com/issues/84385) | [ceph/ceph#75223](https://github.com/ceph/ceph/pull/75223) | ✓ |
 | [radosgw's SigV4 canonical headers fold runs of spaces the handlers read as sent](#radosgws-sigv4-canonical-headers-fold-runs-of-spaces-the-handlers-read-as-sent) | pending | pending | ✓ |
 | [cls_rgw's bi_list for one name can end before the name's instance entries](#cls_rgws-bi_list-for-one-name-can-end-before-the-names-instance-entries) | pending | pending | ✓ |
+| [cls_rgw's bi_list goes back to the instance entries from a non-ASCII marker](#cls_rgws-bi_list-goes-back-to-the-instance-entries-from-a-non-ascii-marker) | [#74207](https://tracker.ceph.com/issues/74207), [#74538](https://tracker.ceph.com/issues/74538), [#74539](https://tracker.ceph.com/issues/74539) | [ceph/ceph#66623](https://github.com/ceph/ceph/pull/66623), [ceph/ceph#73217](https://github.com/ceph/ceph/pull/73217) |  |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -39122,7 +39123,8 @@ Every new entry adds its row to this table, in document order.
 
 ## cls_rgw's bi_list for one name can end before the name's instance entries
 
-- **Kind:** defect, minor. Unreproduced: derived from the source.
+- **Kind:** defect, minor. Reproduced on an OSD of v19.2.7 and of v20.2.4 by
+  `internal/cls/rgw/bi_integration_test.go`.
 - **Evidence:** paths are under `src/cls/rgw/`; each pair of links is
   v19.2.7's, then v20.2.4's.
   - `rgw_bi_list_op` lists a name's plain entries first, then its instance
@@ -39136,12 +39138,15 @@ Every new entry adds its row to this table, in document order.
     which an instance entry, keyed under 0x80, has not.
   - So when the last page of plain entries is filled exactly, the ranges
     after it are asked for 0 entries. `list_instance_entries` then reads
-    nothing and reports no more keys, unless the null version's data entry
-    exists
-    ([cls_rgw.cc:2873-2895](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L2873-L2895)),
-    and the reply says it is not truncated.
-- **Effect:** `radosgw-admin bi list --object` of a key whose plain entries
-  are a multiple of the page can omit its instance and OLH entries. A listing
+    nothing and reports no more keys, and the reply says it is not
+    truncated.
+  - A name with an OLH entry, or a data entry of its null version, is
+    spared: the range takes that one key from the 0 entries left, the
+    unsigned count wraps, and the entry it then returns past the page makes
+    the reply truncated
+    ([cls_rgw.cc:2873-2895](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L2873-L2895)).
+- **Effect:** `radosgw-admin bi list --object` of a key with neither, whose
+  plain entries are a multiple of the page, omits its instance entries. A listing
   without a name filter reads every plain key's successor, the special
   entries included, and is not affected.
 - **Releases:** v19.2.7 and v20.2.4.
@@ -39149,3 +39154,62 @@ Every new entry adds its row to this table, in document order.
   (`BIListInstances`, `internal/cls/rgw/ops_bi.go`).
 - **Upstream:** pending.
 - **Found:** reading the class for V32's acceptance fix, 2026-12-21.
+
+## cls_rgw's bi_list goes back to the instance entries from a non-ASCII marker
+
+- **Kind:** defect. Reproduced on an OSD of v19.2.7 and of v20.2.4 by
+  `internal/cls/rgw/bi_integration_test.go`, and through `radosgw-admin` on
+  both.
+- **Evidence:** paths are under `src/`; each pair of links is v19.2.7's, then
+  v20.2.4's.
+  - A shard lists its plain entries below 0x80, then the instance and OLH
+    entries, keyed under 0x80, then the plain entries past them, whose names
+    begin with a non-ASCII character. The instance and OLH ranges resume from
+    the marker only when `bi_entry_gt` says it is past their start
+    ([cls/rgw/cls_rgw.cc:2870-2872](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L2870-L2872),
+    [cls/rgw/cls_rgw.cc:3145-3147](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L3145-L3147)).
+  - It compares the entries' types first, and every plain entry has the
+    lowest, one past the special entries included
+    ([cls/rgw/cls_rgw.cc:86-117](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L86-L117),
+    [cls/rgw/cls_rgw.cc:88-119](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L88-L119)).
+    So a listing resumed from a non-ASCII plain key lists the instance and
+    OLH entries again from their first.
+  - A page is 1000 entries at most. When the shard holds fewer special
+    entries than that, they are repeated and the listing goes on. When they
+    fill the page, the marker returns to an instance entry and the listing
+    never ends.
+  - A reshard pages each source shard so, and adds every entry it is given to
+    the target
+    ([rgw/driver/rados/rgw_reshard.cc:837-895](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_reshard.cc#L837-L895),
+    [rgw/driver/rados/rgw_reshard.cc:1107-1159](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_reshard.cc#L1107-L1159)).
+- **Effect:** `radosgw-admin bi list` and a reshard need not end when a shard
+  holds 1000 instance and OLH entries or more and a page ends in a non-ASCII
+  plain key. Measured on a bucket of one shard with 600 keys of two versions
+  each, 3600 index entries. With ASCII names both ended within a second or so
+  at 3600 entries, and a PUT after the reshard took about 20 ms.
+  With names that begin with U+4E00:
+
+  | | v19.2.7 | v20.2.4 |
+  | --- | --- | --- |
+  | `bi list`, stopped at 200 MB of output | 243,480 entries, 2,001 distinct | 243,499 entries, 2,000 distinct |
+  | reshard to 11 shards, killed after 180 s | 24.9 million entries counted | 40.8 million entries counted |
+  | the first PUT after the kill | waited 180 s, then 200 | waited 25 s, then 200 |
+
+  The bucket kept its one shard on both.
+- **Releases:** v19.2.7, v19.2.8, v20.2.4 and v20.2.6. v21.2.1 has the fix.
+  The fixes of
+  [#58213](https://tracker.ceph.com/issues/58213) and of the empty listings
+  with non-ASCII entries (e714f0dbaf2) are in v19.2.7 and v20.2.4,
+  and left it.
+- **rgw-go:** not affected: it filters `bi_list` by name and stops at the
+  first entry that is not an instance entry (`versionInstances`,
+  `internal/driver/mp_cleanup.go`), and it does not reshard.
+- **Upstream:** [#74207](https://tracker.ceph.com/issues/74207), fixed on main
+  by [ceph/ceph#66623](https://github.com/ceph/ceph/pull/66623), merged
+  2026-01-23 (`bi_entry_gt` is gone at main 9ab3b6e7ee1). Squid: [#74538](https://tracker.ceph.com/issues/74538),
+  [ceph/ceph#73217](https://github.com/ceph/ceph/pull/73217), merged
+  2026-11-10, in no Squid release yet. Tentacle:
+  [#74539](https://tracker.ceph.com/issues/74539), with no PR as of
+  2026-12-21.
+- **Found:** porting the class's paging to the emulator for V32's integration
+  specs, 2026-12-21; the prior-art search then found #74207.
