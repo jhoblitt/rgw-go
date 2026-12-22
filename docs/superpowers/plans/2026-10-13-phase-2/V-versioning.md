@@ -4838,6 +4838,80 @@ request.
   served.
 - **Depends on:** V32. **PR:** one. **Brief:** about 25 lines.
 
+### Task V43: a null write that gave way to a logged removal is never listed again
+
+V32's acceptance fix found it, when a change to CompleteMultipartUpload failed eight of V33's specs,
+and it is numbered here before that fix merged (PP-12). It is on main since V33, and it is rgw-go's
+own: the record, the pass that reads it and the answer it follows are all rgw-go's.
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `internal/driver/delete_versioned.go` (`relistNull`, `relistBelow`, `relinkOLHEntry`),
+  `internal/driver/unlisted.go` (`settleUnlisted`), `internal/driver/put_null_link_test.go`;
+  `docs/differences.md`.
+- **Security boundary:** yes: a client's delete and write reach the state, and the change decides
+  whether stored data is listed or removed. Adversarial review applies (PP-14).
+- **Why:**
+  - **The schedule.** The bucket is suspended and the key has a named version, `v1`. A null PutObject
+    lands its head write and its index completion. Before its link, a delete naming `null` unlinks the
+    null version, which logs the removal in the key's OLH log, and its replay prepares the removal and
+    stops there, its gateway gone. The write's link gives way to that pending DEL, records the version
+    and answers 503 (V33).
+  - **What the passes do.** Once the record has settled, a pass fences the head, cancels the DEL and
+    relists. `relistBelow` reads the OLH entry, finds the removal still in its log and gives way to it
+    without an error (`relinkOLHEntry`), so the version is not listed, and the record goes back for the
+    next pass, which does the same. Nothing in the pass replays the log.
+  - **The end state**, on main and on both releases, after four passes each past the settle age:
+    `v1` alone is listed and the OLH names it; the null write's data is stored on the OLH head, in no
+    listing; no DEL is pending; the record remains, and the OLH's pending attr until it expires. A
+    second null write that moves the head before the pass's fence, and answers 503 as well, ends the
+    same way.
+  - **What ends it**, as V32's review measured on main, on both releases:
+    - until the pending attr expires, a GET of the key replays the logged removal and takes the data; a
+      listing does not, nor does a GET naming `versionId=null`, which answers 404;
+    - once it has expired, a GET of the key serves `v1` and changes nothing, and a GET naming
+      `versionId=null` serves the data, 200, though no listing shows it;
+    - at any time, a new null PutObject succeeds, is listed and keeps its own data. A PutObject of a new
+      version, a DELETE of the key, of `null` or of `v1`, and the remover resuming, each replay the
+      removal and take the data.
+  - **What it costs.** No acknowledged write is lost: the write answered 503 and the delete never
+    answered. A client can read by id a version no listing has, which an unrelated write then takes away;
+    the bucket is charged for it, and each pass logs a warning. Ordinary priority.
+  - **To be confirmed:** whether a named version's relist (`relistVersion`), which reads the same log,
+    can be held the same way.
+- **Decision:** a pass that has canceled the DEL also settles the removal logged for it, so that the
+  version ends listed or gone. Which of the two is the task's to decide, from the measurements above:
+  the write answered 503 and the delete never answered, so either order is a correct one. Reason: data
+  stored in no listing is charged to the bucket, and served by id until an unrelated write takes it. Rejected: linking over the
+  logged removal, since every replay would then drop it, undoing a delete that may have answered,
+  which is why `relinkOLHEntry` gives way.
+- **Behaviour:**
+  1. After one pass past the settle age, the null version is either listed, with its data, or gone,
+     with its tails queued for the GC. No DEL, logged removal or record of it is left.
+  2. A later write of the null version, which the logged removal does not name, is never removed by the
+     pass.
+  3. A head a recorded multipart completion wrote keeps V33's rule: it is left alone while the upload's
+     record names it, and the upload keeps its retry or its abort.
+  4. A removal younger than the shard's tag timeout, whose remover may be live, is still given way to.
+  5. A remover that resumes after the pass removes nothing the pass listed.
+  6. A pass that cannot list the version says why in its log line, which today carries no error.
+- **Seams:** none new. CompleteMultipartUpload reads the key's current version, for its replay of the
+  log alone, when no completion ever locked its upload (`completeLocked`,
+  `internal/driver/mp_complete.go`); V33's eight specs "leaves the upload of a completion that moved
+  the head an exit" fail without that read. The task may drop it once they pass without it.
+- **Specs:** on both releases, against the emulator, in `put_null_link_test.go` beside those eight:
+  - the schedule with one write, and with a second write landing before the pass's fence, asserting
+    Behaviour 1 after one pass. Both fail on main, where four passes list nothing;
+  - the remover resumed before the pass's cancel and after the pass;
+  - a null write between the pass's fence and its relist (Behaviour 2);
+  - the eight specs with the completion's read removed, if the task drops it;
+  - a purge of the bucket in the state, which leaves nothing stored.
+- **s3-tests (PP-19):** none: the state needs a gateway that stops inside a delete.
+- **Exclusions and registry:** `docs/differences.md`: the known gap in "Lifecycle and a bucket delete
+  list again a version a replay left unlisted", and the two entries that point to it, are replaced by
+  what this task settles.
+- **Depends on:** V33, merged, whose record and pass it completes; V32, for the read under **Seams**.
+  **PR:** one. **Brief:** about 25 lines.
+
 ## Order
 
 At most three implementers at once. A wave starts when the tasks it depends on have merged;
@@ -4862,7 +4936,7 @@ recordings land one at a time through the controller.
 | after V25 | V33, V34, V35 | V25, whose read, wait, compare list and record V33 uses, whose entry read, compare and give-way record V34's link carries, and whose rule that a record keeps its OLH tag V35's placement rests on |
 | late | V36 | V25 merged |
 | after V32 | V41, then V38, then V37, then V39; V42 beside them | V32 merged, whose refusal, purge-scoped reference and differences entry the four change |
-| after V33 | V40 | V33 merged |
+| after V33 | V40, V43 | V33 merged; V43 also V32, whose completion reads the current version for the replay V43 may make needless |
 
 - V41, V38 and V37 all change the purge (`internal/driver/purge.go`) and the reference form V32
   leaves, so they merge one after the other in that order: V41 settles where the reference may be

@@ -8525,6 +8525,20 @@ differ, rgw-go does the following.
     the relist did not list gets its unclaimed record back for the next
     reader. A pass starts no relist past its stop time, and a bucket delete
     none more than 32 s after it began.
+  - A known gap, which plan task V43 closes: no pass lists the null version
+    while the key's OLH log holds a removal of it. A delete naming `null`
+    logs one before its replay prepares the DEL, so a gateway that stops
+    after that prepare leaves both. A pass cancels the DEL, but its relist
+    gives way to the logged removal (`relinkOLHEntry`,
+    `internal/driver/delete_versioned.go`) and does not replay it, and every
+    later pass does the same: the data stays stored and in no listing, and
+    the record stays. A GET of the key replays the removal, which takes the
+    data, but only until the OLH's pending modification expires
+    (`rgw_olh_pending_timeout_sec`); from then on a GET naming
+    `versionId=null` serves the data, though no listing shows it. A new null
+    PutObject is listed and keeps its own data, and any other write or
+    delete of the key takes the old. The write had answered 503, so no
+    acknowledged write is lost.
   - Before it cancels a DEL the reader fences its remover: it gives the
     version's head, the OLH head for the null version, a fresh write tag,
     as an attribute write does, in one op that compares the tag it read and
@@ -14307,7 +14321,8 @@ does the following.
   completes, unlisted, or for `keepCurrent` listed and not current. The
   relist and the transition record such a version for lifecycle and a
   bucket delete, which fence its remover, cancel that DEL once it is past
-  the tag timeout and list the version again; `keepCurrent` records its
+  the tag timeout and list the version again, but for the null version in
+  the known gap the entry named below describes; `keepCurrent` records its
   version, which they link current by `keepCurrent`'s own link while the
   OLH entry names it under the record's tag (entry "Lifecycle and a bucket
   delete list again a version a replay left unlisted"). A give-way on a
@@ -14545,7 +14560,8 @@ does the following.
     under that DEL's prepare tag, so a write answered 503 may be listed
     later, once the record's consumer lists its version again (entry
     "Lifecycle and a bucket delete list again a version a replay left
-    unlisted").
+    unlisted"), but not by a pass while the delete's removal is still in the
+    key's OLH log, the known gap that entry names.
 
   The link cancels no DEL itself, whatever its age, so a removal whose
   remover stopped after its prepare holds the key's null writes until the
@@ -14560,7 +14576,8 @@ does the following.
   retry does not end that: it answers 500 for as long as the DEL is pending.
   Its abort does, and so does a null PutObject or CopyObject, which answers
   503 itself but replaces the head's tag: the next pass then cancels the DEL
-  and lists the version, and the null write after it links. radosgw answers
+  and lists the version, and the null write after it links. In the known gap
+  that entry names, the pass cancels the DEL and lists nothing. radosgw answers
   the write 200 in all of these and leaves the state described below. A
   write cannot judge the DEL itself. Its stamp is the OSD's clock and the
   write's mtime the gateway's, so under skew a live removal's DEL, whose
