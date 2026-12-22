@@ -4912,6 +4912,107 @@ own: the record, the pass that reads it and the answer it follows are all rgw-go
 - **Depends on:** V33, merged, whose record and pass it completes; V32, for the read under **Seams**.
   **PR:** one. **Brief:** about 25 lines.
 
+### Task V44: a write that loses only the write tag answers success and is lost
+
+V43's review ran the fence's form on main (411e4910a9d) on both releases; the ordinary form is older than
+the fence and is by reading.
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `internal/driver/headwrite.go` (`writeMeta`, `cancelWrite`), `internal/driver/mp_complete.go`,
+  `internal/driver/put_null_link_test.go`; `docs/differences.md`.
+- **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
+- **Why:**
+  - **The ordinary form,** by reading, on any bucket. A PutObject over a stored object reads its head
+    and sends its head write comparing the write tag. A PutObjectTagging, PutObjectAcl or other
+    attribute write of the old object lands in between and changes that tag (`SetObjectAttrs`,
+    `internal/driver/attrs.go`). The compare is refused, `cancelWrite` takes the race for lost to
+    another write, and the PutObject answers 200 with its data dropped and the old object in place.
+    radosgw does the same with no rgw-go near: its `set_attrs` writes a fresh `user.rgw.idtag` too
+    ([v19.2.7](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6850-L6862),
+    [v20.2.4](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7464-L7476)).
+  - **The fence's form,** which the review ran. The bucket is suspended, and a null write gave way to a stopped removal and was recorded.
+    A second null write W finds the head there, reads its write tag and sends its head write comparing it. In
+    between, a pass gives the head a fresh tag (`fenceHead`). W's compare is refused, `cancelWrite` judges it
+    a race lost to another write, and W answers 200. Its data is nowhere. The head still holds the earlier
+    write, which answered 503, and the pass then lists or removes that one.
+  - **Who fences:** `clearStaleRemovals` alone, once a recorded version has a DEL past the tag timeout: a
+    lifecycle pass, a bucket delete once its listing reads empty, a purge (whatever the DEL's age), and a relist
+    that lists a held version first (`listHeld`).
+  - **Who loses:** an unconditional PutObject or CopyObject of the null version, so on a suspended bucket.
+    A CompleteMultipartUpload shares the path and then retires its upload, so the client cannot send it again.
+    `If-Match: *` takes ECANCELED for success as well. A named version's rewrites carry `expect` and fail.
+  - **The window** is one head read to the head write after it, about one round trip. It is met at most once per
+    fence, but every null write of the key answers 503 until that fence, so clients are retrying then.
+  - **radosgw as the writer** loses its write the same way: its guard compares the same attr and its
+    `done_cancel` answers 0, at both tags.
+- **Decision:** the writer tries again. A refused compare is judged by a fresh read of the head: while it holds
+  the data the write read, by `user.rgw.tail_tag`, or the manifest and ETag where it has none, only its write tag
+  moved, no write won, and the guarded pass runs again on the fresh state, up to `olhAttempts`. Reason: the fence
+  leaves the tail tag, so no mark and no format change is needed, and an attribute write's race is mended too.
+  Rejected: a mark in the fence's tag, which says no more than the tail tag does. Not mended: radosgw's own
+  write, which only a fence that leaves `user.rgw.idtag` alone could spare; recorded, not done here.
+- **Behaviour:**
+  1. An unconditional PutObject, CopyObject or CompleteMultipartUpload answered 200 has its data on the head
+     unless a later write or delete took it, whichever fence or attribute write ran
+     at any step, on a bucket of any versioning state.
+  2. A head another write replaced keeps radosgw's answer, 200 with the write's data dropped.
+  3. The retry keeps the prepared index op; no attempt leaves an ADD pending or a second entry.
+  4. Writes that run out of attempts answer SlowDown, never 200, and a completion then keeps its upload.
+  5. Conditions are checked again on the fresh state; `If-Match: *` follows Behaviour 1.
+- **Seams:** none new.
+- **Specs:** on both releases, a fence just before the guarded head write, for each of the three writes and
+  `If-Match: *`, by a pass and by a purge; an attribute write there; another write there; a fence before every
+  attempt. All but the "another write" spec fail on main.
+- **s3-tests (PP-19):** none: the window is one round trip, so a test would pass by luck.
+- **Exclusions and registry:** `docs/differences.md`: the fence bullet's 200 with data dropped goes, and radosgw's
+  own writer losing to the fence stays, stated; the attribute-write race becomes a difference, and radosgw's form of it a
+  registry entry, unreproduced until it is run.
+- **Depends on:** V25, merged. It does not wait for V43. **PR:** one. **Brief:** about 25 lines.
+
+### Task V45: two replays of one logged removal can leave a null write in no listing
+
+V43's review confirmed it on main (411e4910a9d) on both releases, against the class as modelled.
+
+- **Layer:** driver. **Cluster:** no; a confirmation on a disposable cluster is worth one run.
+- **Files:** `internal/driver/delete.go` (`removeHeadFlagged`), `internal/driver/olh.go` (`removeVersion`),
+  `internal/driver/logged_removal.go` (`completeStopped`), specs; `docs/differences.md`,
+  `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
+- **Why:**
+  - **The schedule.** A null version's removal is logged and two requests replay it, a delete and a GET, say.
+    B removes the head, then A removes it again, nothing there, at a higher head version; neither has completed
+    its DEL. A null write W prepares, writes and completes its ADD. B's completion is behind W's, so the class
+    makes it a cancel, but writes B's older epoch to the entry (#80894). A's completion is now ahead of the
+    entry, applies, and deletes the entry W made.
+  - **The end state:** W answers NoSuchKey, or 503. Its data is on the OLH head with no index entry and no
+    record, so no listing and no pass finds it, and a bucket delete leaves it behind.
+  - A completion compares nothing, so one of a removal that ended before W can take W's entry. V43 stopped the
+    pass from sending a removal of null data that is gone; requests, and a pass over a named version's record
+    whose log also names the null version, still do.
+  - No acknowledged write is lost: W answered an error.
+- **Decision:** the index completion of a removal of the null version's data compares the entry, as V43's
+  `completeStopped` does. A refused compare reads the entry and then the head: null data there is a later
+  write's, whose entry the completion must not take, so the DEL is canceled; none there, the completion goes
+  again on the entry as read. Reason: it closes the race whichever way the epoch went back. Rejected: only
+  refusing to send a removal of data that is gone: by the class's code a refused replay's cancel, at -1 and 0,
+  also resets the entry's version under another's late DEL. That second way is read, not reproduced: the task
+  confirms it first, and takes the simpler fix if it cannot happen.
+- **Behaviour:**
+  1. After any schedule of rgw-go replays, null writes and deletes of one key, stored null data has its entry, and
+     is listed or recorded.
+  2. A replay that finds the null data gone and another's DEL pending sends no removal of its own.
+  3. A null write in the schedule links, or answers 503 and is recorded; it never answers NoSuchKey.
+  4. The write counts of a DELETE of `null` and of a key are unchanged when nothing races.
+- **Seams:** none new. The key's shard may be resharded between the read and the completion: the guarded write
+  reads the entry again there.
+- **Specs:** on both releases: the schedule above; the one where both replays read the data first and the second
+  is refused and cancels, if it is confirmed; a named version's record with the null removal logged beside its own. V43's schedule
+  family, W+D+Q+G, 6000 seeds, with no STORED-NOT-LISTED.
+- **s3-tests (PP-19):** none: the race needs steps held apart.
+- **Exclusions and registry:** the #80894 entry's rgw-go line; a radosgw replay's completion compares nothing and
+  can still take the entry, stated in `docs/differences.md`.
+- **Depends on:** V43, merged. **PR:** one. **Brief:** about 25 lines.
+
 ## Order
 
 At most three implementers at once. A wave starts when the tasks it depends on have merged;
@@ -4937,6 +5038,7 @@ recordings land one at a time through the controller.
 | late | V36 | V25 merged |
 | after V32 | V41, then V38, then V37, then V39; V42 beside them | V32 merged, whose refusal, purge-scoped reference and differences entry the four change |
 | after V33 | V40, V43 | V33 merged; V43 also V32, whose completion reads the current version for the replay V43 may make needless |
+| after V43 | V45; V44 at once, waiting on nothing | V43 merged, whose guarded completion V45 extends; V44 mends a write lost on main |
 
 - V41, V38 and V37 all change the purge (`internal/driver/purge.go`) and the reference form V32
   leaves, so they merge one after the other in that order: V41 settles where the reference may be
