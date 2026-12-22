@@ -2941,6 +2941,75 @@ Found on 2026-12-22 by F51's second review, and run against rgw-go; older than F
 - **Depends on:** F51 merged; F31 merged, which changes the same frontend. **PR:** one.
   **Brief:** about 20 lines.
 
+### Task F57: driver, a retry of rgw-go's own rename settles a reshard made since
+
+Found on 2026-12-22 by F55's author, and run by its adversarial review on the emulator on both
+releases, on main as well as on F55's branch.
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `retryable`, `reconcile`, `keepCopy` and `whyLayouts`
+  (`internal/driver/bucketadmin.go`); their specs; `docs/differences.md`.
+- **Security boundary:** yes, for the ACL of Behaviour 7, though only an admin's link reaches it. The
+  review also rereads which index is taken, since a wrong choice leaves the bucket listing nothing.
+- **Why.** A rename of rgw-go's that stops once both instances carry its record, and before the old
+  one is removed, is refused for good when either name is resharded before the retry. The versions no
+  longer match the record, and `sameConfig` compares the layouts, which nothing an administrator
+  writes makes equal. One name lists nothing meanwhile, and the bucket cannot be unlinked, given
+  away or removed. Reshards start on their own.
+  - After a reshard through the new name, radosgw's retry and then `bucket=<new name>` through
+    rgw-go finish it. After one through the old name nothing does, and radosgw's retry leaves the
+    bucket on an index that is gone.
+  - The same refusal meets a rename that finishes one of radosgw's for another user than the new
+    name's, stops after it marked the old instance, and then finds any setting written through the
+    new name. The two instances have different owners, which no setting changes.
+  - And it meets one that finishes radosgw's for the same user after a reshard through the old name,
+    stopped after that mark, once an ACL is set through the new name.
+  - A link that finishes a rename keeps the ACL it finds. When radosgw linked the new name to another
+    user in between, the bucket becomes the intended user's and the other keeps the owner's grant,
+    until a second link of the new name writes the default ACL. F55's author ran it on the emulator.
+- **Behaviour:**
+  1. A retry whose record does not match both instances compares them as F55's link does. The index
+     layout may differ, and is settled by the index objects (`spentLayout`): the later one is taken,
+     whichever name was resharded. Neither or both answers 409 with nothing written.
+  2. The owner may differ only when the instance under the new name is not yet the rename's owner's.
+     The ACL of the instance under the old name, which the rename wrote, then stands. When both are
+     that owner's, two different ACLs are two acknowledged writes and answer 409, as now.
+  3. Any other difference answers 409 with nothing written, as now.
+  4. When the instance under the new name is taken, the old one is only removed, under the version
+     compared, and is never written with the new layout. A retry that stops there and meets another
+     reshard still goes on.
+  5. The 409 tells the administrator in its message and in one warning in the log whether the
+     settings or the layouts differ, which settings by name, and the way out (`refuseLink`), as F55
+     does for its own refusals. Every refusal of the link that comes before F55's comparison answers
+     an empty message today, and each gets one: `retryable`'s, `refuseSecondName`'s (a third name),
+     `refuseClaimed`'s for the bucket the request loaded (a removal under way), and the one of a link
+     that is not the live rename's own retry (`ChangeBucketOwner`).
+  6. A retry whose record matches, and an ordinary rename, cost no read more.
+  7. A link that finishes a rename never leaves an ACL whose owner is not the link's user: it writes
+     that user's default ACL in the same link, as an ordinary change of owner does. An ACL that names
+     the link's user as its owner stands.
+- **Seams:** none new; `spentLayout`, `sameSettings` and `refuseLink` serve both paths. A retry's old
+  instance carries the rename's record and owner, where the one `keepCopy` removes is untouched.
+- **Specs:** on both releases, against the emulator:
+  - rgw-go's rename stopped after each of its writes, then a reshard through each name that loads,
+    then the retry by the old name and by the new: every object listed, one name left;
+  - the same with the retry stopped after each of its writes, a second reshard, and a retry;
+  - F55's link that kept the new instance, stopped, run by the new name and stopped, then a reshard;
+  - radosgw's rename for another user, the link stopped after its mark, a policy through the new
+    name: refused, then done once the policy is set through both;
+  - radosgw's rename, a reshard through the old name, the link for the same user stopped after its
+    mark, an ACL through the new name: refused, saying why, with a way out run to its end;
+  - radosgw's link of the new name to another user before the retry: after one link the ACL is the
+    intended user's default, and the other user's GET answers 403;
+  - a reshard under way, an old shard left, and a later shard missing: refused, nothing written.
+  Deliberate breaks: the layouts compared as settings; the older layout taken; the old instance
+  written with the new layout; the owners compared; the ACL found kept.
+- **s3-tests (PP-19):** none: the state needs a gateway that dies between two RADOS writes.
+- **Exclusions and registry:** `docs/differences.md`: the retry's paragraphs under "Bucket link and
+  unlink write differently from radosgw", which say the same configuration through both names always
+  settles a refusal; and what is left to refuse, with its way out.
+- **Depends on:** F55 merged, whose comparison it reuses. **PR:** one. **Brief:** about 25 lines.
+
 ## Order
 
 | Wave | Tasks | Waits for |
@@ -2960,6 +3029,7 @@ Found on 2026-12-22 by F51's second review, and run against rgw-go; older than F
 | late sweep | F54 | F52 merged; not beside F53, which changes the same removal |
 | late sweep | F55 | F54 merged, which changes the same link |
 | late sweep | F56 | F51 and F31 merged |
+| late sweep | F57 | F55 merged, which changes the same link |
 
 F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
 controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so
@@ -2979,7 +3049,8 @@ F30's own boundary, F44, whose target a client chooses, and F45, which is an aut
 F36 to F38 and F40 do not, since no request writes the records they decode or chooses what the
 listing holds. F52 was numbered on 2026-12-21 from C13's sweep of the decisions that rest on a
 cached bucket record, and gets adversarial review. F53 and F54 were numbered on
-2026-12-22 from F52's adversarial review.
+2026-12-22 from F52's adversarial review. F57 was numbered on 2026-12-22 from F55's,
+and gets adversarial review.
 
 ## Defects
 
