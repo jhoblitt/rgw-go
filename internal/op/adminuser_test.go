@@ -651,8 +651,7 @@ var _ = Describe("admin user ops", func() {
 				rec := bucket(ctx, "b1", user("leseb"))
 				rec.Info.Flags |= flags
 				x = &purgeIndex{versioned: true, entries: listed()}
-				buckets = new(opfakes.FakeBucketStore)
-				buckets.GetBucketReturns(rec, nil)
+				buckets = purgedBucket(rec)
 				buckets.ListObjectsCalls(x.list)
 				objects = new(opfakes.FakeObjectStore)
 				objects.DeleteObjectCalls(x.del)
@@ -885,11 +884,11 @@ type goneBucket struct {
 	name string
 }
 
-func (g goneBucket) GetBucket(ctx context.Context, tenant, name string) (*op.BucketRecord, error) {
+func (g goneBucket) GetBucketUncached(ctx context.Context, tenant, name string) (*op.BucketRecord, error) {
 	if name == g.name {
 		return nil, op.ErrNoSuchBucket
 	}
-	return g.Store.GetBucket(ctx, tenant, name)
+	return g.Store.GetBucketUncached(ctx, tenant, name)
 }
 
 // editedBucketList is a user store whose listing of owner's buckets is what
@@ -923,7 +922,7 @@ type deleteGone struct{ *memstore.Store }
 
 func (deleteGone) DeleteBucket(context.Context, *op.BucketRecord) error { return op.ErrNoSuchBucket }
 
-func (deleteGone) DeleteBucketPurged(context.Context, *op.BucketRecord) error {
+func (deleteGone) DeleteBucketPurged(context.Context, op.BucketHold, *meta.Owner) error {
 	return op.ErrNoSuchBucket
 }
 

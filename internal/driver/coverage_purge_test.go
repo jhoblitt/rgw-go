@@ -32,7 +32,7 @@ var _ = Describe("the removal a purge ends with", func() {
 		shard := ".dir." + rec.Info.Bucket.ID + "." + strconv.FormatUint(uint64(shardOf(rec, "late")), 10)
 		seedIndexEntry(c, indexPool, shard, entry("late", 1))
 
-		Expect(s.DeleteBucketPurged(ctx, rec)).To(MatchError(op.ErrBucketNotEmpty))
+		Expect(deletePurged(ctx, s, rec)).To(MatchError(op.ErrBucketNotEmpty))
 		Expect(c.Object(rookMetaPool, rookRoot, "plain")).NotTo(BeNil(), "the entry point stays")
 		_, err = s.GetBucket(ctx, "", "plain")
 		Expect(err).NotTo(HaveOccurred(), "the bucket stays for a retry to purge")

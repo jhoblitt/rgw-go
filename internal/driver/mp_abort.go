@@ -895,10 +895,18 @@ const abortMultipartsPage = 1000
 // "radosgw's bucket delete aborts each page of multipart uploads again on
 // every later page"), and under the RGWCompleteMultipart lock, which
 // abort_multiparts does not take (docs/differences.md, "A bucket delete aborts
-// its multipart uploads under their completion lock").
-func (s *Store) abortMultiparts(ctx context.Context, rec *op.BucketRecord) (aborted int, err error) {
+// its multipart uploads under their completion lock"). A purge's hold, nil for
+// any other caller, answers the bucket before each page, and its error ends the
+// pass with nothing more aborted.
+func (s *Store) abortMultiparts(ctx context.Context, rec *op.BucketRecord, hold op.BucketHold) (aborted int, err error) {
 	var marker string
 	for {
+		if hold != nil {
+			var herr error
+			if rec, herr = hold(ctx); herr != nil {
+				return aborted, herr
+			}
+		}
 		res, err := s.ListObjects(ctx, rec, op.ListObjectsParams{NS: meta.NSMultipart, NameFilter: meta.IsMultipartMeta, Marker: marker, MaxKeys: abortMultipartsPage})
 		if err != nil {
 			return aborted, err

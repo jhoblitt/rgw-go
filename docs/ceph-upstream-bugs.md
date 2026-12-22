@@ -12721,10 +12721,12 @@ Every new entry adds its row to this table, in document order.
   id to the unlink (`src/rgw/rgw_admin.cc:7426-7432` at v19.2.6,
   `src/rgw/radosgw-admin/radosgw-admin.cc:7673-7679` at v20.2.4).
 - **Releases:** v19.2.6 and v20.2.4.
-- **rgw-go:** reproduces it. Its bucket delete unlinks the list entry last
-  too (`DeleteBucket`, `internal/driver/bucketops.go`), and its user
-  removal answers a listed bucket that is gone with NoSuchUser
-  (`RemoveUser`, `internal/op/adminuser.go`).
+- **rgw-go:** does not reproduce it with purge-data. Its bucket delete
+  unlinks the list entry last too (`DeleteBucket`,
+  `internal/driver/bucketops.go`), and its user removal takes an entry whose
+  instance is gone off the list (`removeListed`, `internal/op/adminuser.go`;
+  `docs/differences.md`, "The admin user routes answer store failures, and
+  keep the account users index clean").
 - **Upstream:** [#83804](https://tracker.ceph.com/issues/83804), which we filed for the
   walks that act on a bucket the list's owner no longer holds, takes the
   second of those courses for the purge path: its fix,
@@ -15505,7 +15507,7 @@ Every new entry adds its row to this table, in document order.
   master zonegroup the removal syncs the owner's stats, refuses a bucket
   with objects with 409 BucketNotEmpty and aborts its uploads
   (`Store.DeleteBucket`, `internal/driver/bucketops.go`), and the user
-  purge deletes its objects before it removes it (`PurgeBucket`,
+  purge deletes its objects before it removes it (`removePurged`,
   `internal/op/adminpurge.go`; `docs/differences.md`, "A bucket of another
   zonegroup is redirected as radosgw redirects it, and never removed").
 - **Upstream:** pending: sent for reproduction and disclosure.

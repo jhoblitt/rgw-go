@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 
 	"github.com/jhoblitt/rgw-go/internal/meta"
 )
@@ -12,35 +13,195 @@ import (
 // purgePage is the page RadosBucket::remove lists the bucket in.
 const purgePage = 1000
 
-// PurgeBucket is RadosBucket::remove with delete_children
+// claimTries bounds how often a purge judges a bucket again whose claim it
+// lost to another write.
+const claimTries = 10
+
+// errOtherOwner ends a purge of one owner's bucket that another owner's name
+// is on.
+var errOtherOwner = errors.New("another owner holds the bucket")
+
+// BucketHold is what a purge calls before each page it deletes, objects or
+// uploads, with every delete of the last page done: the bucket as the store
+// holds it now, read past its metadata cache, or the error that must end the
+// purge with nothing more deleted.
+type BucketHold func(ctx context.Context) (*BucketRecord, error)
+
+// purge is one admin removal that deletes what a bucket holds. rec is the
+// bucket as the purge claimed it (BucketStore.ClaimRemoval). owner, when not
+// nil, is whose bucket it must be, as for the removal of a user.
+type purge struct {
+	env   *Env
+	rec   *BucketRecord
+	owner *meta.Owner
+}
+
+// removePurged is RadosBucket::remove with delete_children
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_sal_rados.cc#L350-L468 at v19.2.6,
-// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L367-L489 at v20.2.4):
-// PurgeObjects, then DeleteBucket, which aborts the in-flight uploads as
-// remove's abort_multiparts does, so the multipart namespace is never
-// deleted entry by entry. DeleteBucket refuses a bucket an object reached
-// after the listing, where radosgw's delete_bucket does not check. The
-// removal is DeleteBucketPurged, which skips the store's index check, so a
-// version no listing shows goes with the index as radosgw's purge leaves it:
-// the operator's way to remove a bucket whose index holds an entry no
-// request reaches. Before PurgeObjects, the versions the store recorded as
-// left in no listing are listed again (BucketStore.RelistUnlisted), however
-// recent their records, so that the purge removes them too, where radosgw's
-// purge leaves their objects; a failure there is logged and the purge goes
-// on, leaving such a version as radosgw's does.
-func PurgeBucket(ctx context.Context, env *Env, rec *BucketRecord) error {
-	if err := refuseUnfinishedRename(ctx, env, rec); err != nil {
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L367-L489 at v20.2.4),
+// after the driver's data pass with bypass, RadosBucket::remove_bypass_gc
+// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_sal_rados.cc#L470-L608 at v19.2.6,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L491-L629 at v20.2.4),
+// whose failure ends the removal before anything else runs. rec is the bucket
+// read past the store's cache.
+//
+// The bucket is claimed before anything is deleted (claimPurge), so that no
+// link or chown of rgw-go's gives it away while it is purged, and read again
+// before each page (hold), which bounds what goes after a link or a chown of
+// radosgw's, which knows no claim, to the page in hand. A purge that stops
+// releases its claim and leaves what it has not deleted. One that dies leaves
+// the claim, which the next removal of the bucket takes over, and which holds
+// off nothing else once it is dead (RemovalClaimDead).
+//
+// The purge ends in DeleteBucketPurged, which aborts the in-flight uploads as
+// remove's abort_multiparts does, so the multipart namespace is never deleted
+// entry by entry, and refuses a bucket an object reached after the listing,
+// where radosgw's delete_bucket does not check. It skips the store's index
+// check, so a version no listing shows goes with the index as radosgw's purge
+// leaves it: the operator's way to remove a bucket whose index holds an entry
+// no request reaches.
+func removePurged(ctx context.Context, env *Env, rec *BucketRecord, owner *meta.Owner, bypass bool) error {
+	p := &purge{env: env, owner: owner}
+	return p.remove(ctx, rec, bypass)
+}
+
+func (p *purge) remove(ctx context.Context, rec *BucketRecord, bypass bool) error {
+	if err := p.claim(ctx, rec); err != nil {
 		return err
 	}
-	if err := refuseForeignPurge(env, rec); err != nil {
+	if err := p.run(ctx, bypass); err != nil {
+		p.env.Buckets.ReleaseRemoval(context.WithoutCancel(ctx), p.rec)
 		return err
 	}
-	if _, err := env.Buckets.RelistUnlisted(ctx, rec); err != nil {
-		slog.WarnContext(ctx, "could not list again the versions left unlisted before a purge; it leaves them", slog.String("bucket", rec.Info.Bucket.Name), slog.Any("error", err))
+	return nil
+}
+
+// load reads the bucket b again past the store's cache, by its name. A name
+// that now loads another bucket is ErrRemovalRaced.
+func (p *purge) load(ctx context.Context, b meta.BucketID) (*BucketRecord, error) {
+	rec, err := p.env.Buckets.GetBucketUncached(ctx, b.Tenant, b.Name)
+	if err == nil && rec.Info.Bucket.ID != b.ID {
+		return nil, ErrRemovalRaced
 	}
-	if err := PurgeObjects(ctx, env, rec); err != nil {
+	return rec, err
+}
+
+// claim judges rec and claims it on the version judged. A claim another write
+// beat judges the bucket again as it is then.
+func (p *purge) claim(ctx context.Context, rec *BucketRecord) error {
+	b := rec.Info.Bucket
+	for range claimTries {
+		if err := p.judgeOwner(rec); err != nil {
+			return err
+		}
+		if err := refuseUnfinishedRename(ctx, p.env, rec); err != nil {
+			return err
+		}
+		if err := refuseForeignPurge(p.env, rec); err != nil {
+			return err
+		}
+		var err error
+		if p.rec, err = p.env.Buckets.ClaimRemoval(ctx, rec); err == nil {
+			return nil
+		}
+		if !errors.Is(err, ErrConcurrentModification) || errors.Is(err, ErrRenamePending) {
+			return err
+		}
+		if rec, err = p.load(ctx, b); err != nil {
+			return err
+		}
+	}
+	return ErrRemovalRaced
+}
+
+// judgeOwner is errOtherOwner when rec's instance or its entry point names an
+// owner other than the one the purge is of. Both are judged because a change of owner writes the
+// two one after the other, radosgw's chown the entry point first and its link
+// the instance first
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L704-L750
+// and
+// https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L1137-L1159 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L722-L768
+// and
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L1288-L1310 at v20.2.4).
+func (p *purge) judgeOwner(rec *BucketRecord) error {
+	if p.owner == nil {
+		return nil
+	}
+	want := p.owner.String()
+	if rec.Info.Owner.String() != want || rec.EntryPoint.Owner.String() != want {
+		return errOtherOwner
+	}
+	return nil
+}
+
+// hold is the purge's BucketHold: the bucket as the store holds it, while its
+// name loads it, the claim on it is this purge's and its owner is the one
+// judged. A claim that is another removal's means that removal took the bucket
+// over, and one that is gone that nothing holds the bucket for this purge: a
+// link, a chown, a rename or a metadata put took it once the claim looked dead
+// (RemovalClaimDead). So that none does while the purge runs, hold renews the
+// claim as it grows old, and judges the bucket again when that write loses to
+// another.
+func (p *purge) hold(ctx context.Context) (*BucketRecord, error) {
+	for range claimTries {
+		cur, lerr := p.load(ctx, p.rec.Info.Bucket)
+		if lerr != nil {
+			return nil, lerr
+		}
+		if !SameRemovalClaim(cur.Attrs[RemovingAttr], p.rec.Attrs[RemovingAttr]) {
+			return nil, ErrRemovalRaced
+		}
+		if err := p.judgeOwner(cur); err != nil {
+			return nil, err
+		}
+		renewed, err := p.env.Buckets.RenewRemoval(ctx, cur)
+		if !errors.Is(err, ErrConcurrentModification) {
+			return renewed, err
+		}
+	}
+	return nil, ErrRemovalRaced
+}
+
+// run deletes what the claimed bucket holds and then the bucket. Before
+// PurgeObjects, the versions the store recorded as left in no listing are
+// listed again (BucketStore.RelistUnlisted), however recent their records, so
+// that the purge removes them too, where radosgw's purge leaves their objects;
+// a failure there is logged and the purge goes on, leaving such a version as
+// radosgw's does.
+func (p *purge) run(ctx context.Context, bypass bool) error {
+	env := p.env
+	if bypass {
+		if err := env.BucketAdmin.PurgeBypassGC(ctx, p.hold); err != nil {
+			return err
+		}
+	}
+	if _, err := env.Buckets.RelistUnlisted(ctx, p.rec); err != nil {
+		slog.WarnContext(ctx, "could not list again the versions left unlisted before a purge; it leaves them", slog.String("bucket", p.rec.Info.Bucket.Name), slog.Any("error", err))
+	}
+	if err := PurgeObjects(ctx, env, p.hold); err != nil {
 		return err
 	}
-	return env.Buckets.DeleteBucketPurged(ctx, rec)
+	return env.Buckets.DeleteBucketPurged(ctx, p.hold, p.owner)
+}
+
+// purgeEntries deletes a page's entries from rec's bucket, naming the null
+// version of a versioned one, and returns how many were still there.
+func purgeEntries(ctx context.Context, env *Env, rec *BucketRecord, entries []ObjectEntry) (deleted int, err error) {
+	for i := range entries {
+		key := entries[i].Key
+		if rec.Info.Versioned() && key.Instance == "" {
+			key.Instance = meta.NullInstance
+		}
+		_, err := env.Objects.DeleteObject(ctx, rec, key, DeleteParams{})
+		switch {
+		case err == nil:
+			deleted++
+		case !errors.Is(err, ErrNoSuchKey):
+			return deleted, err
+		}
+	}
+	return deleted, nil
 }
 
 // PurgeObjects is RadosBucket::remove's delete_children pass
@@ -48,7 +209,7 @@ func PurgeBucket(ctx context.Context, env *Env, rec *BucketRecord) error {
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L379-L410 at v20.2.4):
 // every entry of the plain namespace, versions included, listed unordered a
 // page at a time and deleted, an entry already gone skipped as -ENOENT is.
-// It checks nothing about rec, which PurgeBucket's refusals check first, and
+// It checks nothing about the bucket but what hold does before each page, and
 // reads no object's retention or legal hold, as rgw_remove_object passes the
 // delete no object-lock check
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L148-L161 at v19.2.7,
@@ -78,31 +239,54 @@ func PurgeBucket(ctx context.Context, env *Env, rec *BucketRecord) error {
 // DeleteBucket to refuse. Any other bucket is paged by the next marker, as
 // radosgw pages it: a marker without an instance starts after its name
 // whether or not the entry is still there.
-func PurgeObjects(ctx context.Context, env *Env, rec *BucketRecord) error {
-	versioned := rec.Info.Versioned()
-	p := ListObjectsParams{ListVersions: true, AllowUnordered: true, MaxKeys: purgePage}
+//
+// Each page is listed and deleted under the record hold answers for it. A
+// bucket whose versioning was enabled or whose index was resharded since the
+// last page is listed again from its start, which pages it as the record now
+// says. So is one whose record says versioning was never enabled, once hold
+// answers that it was, when a page of it lists a version, before any of the
+// page is deleted, or a delete is refused: deleted under the old record, a
+// version would lose its data and keep its OLH and its list entry, and a key
+// written as a version since refuses the delete.
+func PurgeObjects(ctx context.Context, env *Env, hold BucketHold) error {
+	start := ListObjectsParams{ListVersions: true, AllowUnordered: true, MaxKeys: purgePage}
+	p := start
 	var (
+		last      *BucketRecord
 		idle      bool // the last page deleted nothing
 		idleFirst meta.ObjKey
 	)
 	for {
+		rec, err := hold(ctx)
+		if err != nil {
+			return err
+		}
+		versioned := rec.Info.Versioned()
+		if last != nil && (versioned != last.Info.Versioned() || rec.Info.Layout.Current.Gen != last.Info.Layout.Current.Gen) {
+			p, idle = start, false
+		}
+		last = rec
 		res, err := env.Buckets.ListObjects(ctx, rec, p)
 		if err != nil {
 			return err
 		}
-		deleted := 0
-		for i := range res.Entries {
-			key := res.Entries[i].Key
-			if versioned && key.Instance == "" {
-				key.Instance = meta.NullInstance
+		if !versioned && slices.ContainsFunc(res.Entries, func(e ObjectEntry) bool { return e.Key.Instance != "" }) {
+			now, herr := hold(ctx)
+			if herr != nil {
+				return herr
 			}
-			_, delErr := env.Objects.DeleteObject(ctx, rec, key, DeleteParams{})
-			switch {
-			case delErr == nil:
-				deleted++
-			case !errors.Is(delErr, ErrNoSuchKey):
-				return delErr
+			if now.Info.Versioned() {
+				continue
 			}
+		}
+		deleted, err := purgeEntries(ctx, env, rec, res.Entries)
+		if err != nil && !versioned {
+			if now, herr := hold(ctx); herr == nil && now.Info.Versioned() {
+				continue
+			}
+		}
+		if err != nil {
+			return err
 		}
 		if !res.Truncated {
 			return nil
@@ -123,39 +307,6 @@ func PurgeObjects(ctx context.Context, env *Env, rec *BucketRecord) error {
 		idle, idleFirst = deleted == 0, first
 		p.Marker, p.MarkerInstance, p.RelistMarker = res.NextMarker, "", true
 	}
-}
-
-// DeleteBucketWithChildren deletes rec, purging it first when purge is set.
-// Each removal path refuses a bucket an unfinished rename marks
-// (refuseUnfinishedRename) before it deletes anything.
-func DeleteBucketWithChildren(ctx context.Context, env *Env, rec *BucketRecord, purge bool) error {
-	if purge {
-		return PurgeBucket(ctx, env, rec)
-	}
-	if err := refuseUnfinishedRename(ctx, env, rec); err != nil {
-		return err
-	}
-	return env.Buckets.DeleteBucket(ctx, rec)
-}
-
-// RemoveBucketBypassGC is RadosBucket::remove_bypass_gc
-// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_sal_rados.cc#L470-L608 at v19.2.6,
-// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L491-L629 at v20.2.4):
-// the driver's data pass, whose failure ends the removal before anything
-// else runs, then the ordinary purge, remove with delete_children, whose
-// result is returned
-// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_sal_rados.cc#L598-L607 at v19.2.6).
-func RemoveBucketBypassGC(ctx context.Context, env *Env, rec *BucketRecord) error {
-	if err := refuseUnfinishedRename(ctx, env, rec); err != nil {
-		return err
-	}
-	if err := refuseForeignPurge(env, rec); err != nil {
-		return err
-	}
-	if err := env.BucketAdmin.PurgeBypassGC(ctx, rec); err != nil {
-		return err
-	}
-	return PurgeBucket(ctx, env, rec)
 }
 
 // refuseForeignPurge answers PermanentRedirect for a bucket of another

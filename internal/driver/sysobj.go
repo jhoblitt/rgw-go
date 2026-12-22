@@ -254,6 +254,11 @@ func (s *sysobjs) write(ctx context.Context, o sysObj, data []byte, attrs map[st
 		mtime = s.now()
 	}
 	wop := radosclient.NewWriteOp()
+	if v != nil {
+		for _, k := range slices.Sorted(maps.Keys(v.holds)) {
+			wop.CmpXattr(k, radosclient.CmpEQ, v.holds[k])
+		}
+	}
 	if exclusive {
 		wop.Create(true)
 	} else {

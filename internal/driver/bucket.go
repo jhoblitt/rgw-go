@@ -232,8 +232,22 @@ func (s *Store) getInstanceFrom(ctx context.Context, id meta.BucketID, past bool
 // time now. handle_overwrite and handle_bi_update, which keep multisite's
 // bucket index log and sync hints, are not run (docs/exclusions.md,
 // "Multisite").
+//
+// A removal's claim among rec.Attrs must be the one the instance holds too, or
+// the write is ErrConcurrentModification: an operator's rmxattr of a claim
+// moves no version, so a record cached before it would write the claim back. A
+// claim another write cleared or replaced has moved the version.
 func (s *Store) PutBucketInfo(ctx context.Context, rec *op.BucketRecord) error {
+	return s.putInfoOver(ctx, rec, rec.Attrs[op.RemovingAttr])
+}
+
+// putInfoOver is PutBucketInfo of rec over an instance that must hold claim,
+// or, with claim nil, whatever claim it holds.
+func (s *Store) putInfoOver(ctx context.Context, rec *op.BucketRecord, claim []byte) error {
 	v := &objv{read: rec.Version}
+	if claim != nil {
+		v.holds = map[string][]byte{op.RemovingAttr: claim}
+	}
 	mtime := s.sysobj.now()
 	if err := s.writeInstance(ctx, &rec.Info, rec.Attrs, false, mtime, v); err != nil {
 		return err

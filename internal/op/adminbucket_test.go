@@ -589,8 +589,10 @@ var _ = Describe("admin bucket ops", func() {
 			Expect(store.PutBucketInfo(ctx, rec)).To(Succeed())
 			fake := new(opfakes.FakeBucketAdminStore)
 			env.BucketAdmin = fake
-			Expect(op.RemoveBucketBypassGC(ctx, env, rec)).To(MatchError(op.ErrPermanentRedirect))
-			Expect(fake.PurgeBypassGCCallCount()).To(BeZero(), "PurgeBypassGC deletes the tails before PurgeBucket's own refusal")
+			d := op.NewRemoveBucketAdmin()
+			d.Bucket, d.BypassGC = "test", true
+			Expect(run(ctx, d)).To(MatchError(op.ErrPermanentRedirect))
+			Expect(fake.PurgeBypassGCCallCount()).To(BeZero(), "the data pass deletes the tails")
 			st, err := store.StatObject(ctx, rec, meta.ObjKey{Name: "k1"})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(st.Exists).To(BeTrue(), "k1 was deleted")
@@ -653,8 +655,7 @@ var _ = Describe("admin bucket ops", func() {
 				Expect(err).NotTo(HaveOccurred())
 				rec.Info.Flags |= flags
 				x = &purgeIndex{versioned: flags&meta.BucketVersioned != 0, entries: listed()}
-				buckets = new(opfakes.FakeBucketStore)
-				buckets.GetBucketReturns(rec, nil)
+				buckets = purgedBucket(rec)
 				buckets.ListObjectsCalls(x.list)
 				objects = new(opfakes.FakeObjectStore)
 				objects.DeleteObjectCalls(x.del)
@@ -681,8 +682,12 @@ var _ = Describe("admin bucket ops", func() {
 					Expect(objects.Invocations()).To(HaveLen(1), "the deletes alone, no read of an object's attrs")
 					Expect(buckets.DeleteBucketPurgedCallCount()).To(Equal(1), "the purge's removal, which skips the store's index check")
 					Expect(buckets.DeleteBucketCallCount()).To(BeZero())
-					_, gone := buckets.DeleteBucketPurgedArgsForCall(0)
-					Expect(gone).To(BeIdenticalTo(rec))
+					_, hold, owner := buckets.DeleteBucketPurgedArgsForCall(0)
+					gone, err := hold(ctx)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(gone).To(Equal(rec))
+					Expect(gone.Attrs).To(HaveKey(op.RemovingAttr))
+					Expect(owner).To(BeNil(), "a removal by name judges no owner")
 					if bypass {
 						Expect(admin.PurgeBypassGCCallCount()).To(Equal(1), "the bypass-gc data pass first")
 						return
@@ -744,7 +749,7 @@ var _ = Describe("admin bucket ops", func() {
 				Expect(buckets.DeleteBucketCallCount()).To(Equal(1))
 				Expect(buckets.DeleteBucketPurgedCallCount()).To(BeZero())
 				_, gone := buckets.DeleteBucketArgsForCall(0)
-				Expect(gone).To(BeIdenticalTo(rec))
+				Expect(gone).To(Equal(rec))
 			})
 		})
 	})

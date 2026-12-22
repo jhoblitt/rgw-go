@@ -52,7 +52,7 @@ type FakeBucketAdminStore struct {
 		result1 op.BucketIndexStats
 		result2 error
 	}
-	PurgeBypassGCStub        func(context.Context, *op.BucketRecord) error
+	PurgeBypassGCStub        func(context.Context, op.BucketHold) error
 	purgeBypassGCMutex       sync.RWMutex
 	purgeBypassGCArgsForCall []FakeBucketAdminStorePurgeBypassGCArgs
 	purgeBypassGCReturns     struct {
@@ -143,7 +143,7 @@ type FakeBucketAdminStoreIndexStatsArgs struct {
 // FakeBucketAdminStorePurgeBypassGCArgs holds the arguments of one call to PurgeBypassGC.
 type FakeBucketAdminStorePurgeBypassGCArgs struct {
 	Arg1 context.Context
-	Arg2 *op.BucketRecord
+	Arg2 op.BucketHold
 }
 
 // FakeBucketAdminStoreRebuildIndexArgs holds the arguments of one call to RebuildIndex.
@@ -456,7 +456,7 @@ func (fake *FakeBucketAdminStore) IndexStatsReturnsOnCall(i int, result1 op.Buck
 	}{result1, result2}
 }
 
-func (fake *FakeBucketAdminStore) PurgeBypassGC(arg1 context.Context, arg2 *op.BucketRecord) error {
+func (fake *FakeBucketAdminStore) PurgeBypassGC(arg1 context.Context, arg2 op.BucketHold) error {
 	fake.purgeBypassGCMutex.Lock()
 	ret, specificReturn := fake.purgeBypassGCReturnsOnCall[len(fake.purgeBypassGCArgsForCall)]
 	fake.purgeBypassGCArgsForCall = append(fake.purgeBypassGCArgsForCall, FakeBucketAdminStorePurgeBypassGCArgs{arg1, arg2})
@@ -479,13 +479,13 @@ func (fake *FakeBucketAdminStore) PurgeBypassGCCallCount() int {
 	return len(fake.purgeBypassGCArgsForCall)
 }
 
-func (fake *FakeBucketAdminStore) PurgeBypassGCCalls(stub func(context.Context, *op.BucketRecord) error) {
+func (fake *FakeBucketAdminStore) PurgeBypassGCCalls(stub func(context.Context, op.BucketHold) error) {
 	fake.purgeBypassGCMutex.Lock()
 	defer fake.purgeBypassGCMutex.Unlock()
 	fake.PurgeBypassGCStub = stub
 }
 
-func (fake *FakeBucketAdminStore) PurgeBypassGCArgsForCall(i int) (context.Context, *op.BucketRecord) {
+func (fake *FakeBucketAdminStore) PurgeBypassGCArgsForCall(i int) (context.Context, op.BucketHold) {
 	fake.purgeBypassGCMutex.RLock()
 	defer fake.purgeBypassGCMutex.RUnlock()
 	argsForCall := fake.purgeBypassGCArgsForCall[i]

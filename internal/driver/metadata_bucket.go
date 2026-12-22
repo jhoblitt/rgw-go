@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 
 	"github.com/jhoblitt/rgw-go/internal/meta"
@@ -111,7 +112,11 @@ func (s *Store) getEntryPoint(ctx context.Context, key string) (op.MetadataEntry
 //     loads: ErrBucketAlreadyExists, as two names would reach one bucket's
 //     index and data;
 //   - a bucket a live rename or a removal holds, as the bucket admin store
-//     refuses its other writes.
+//     refuses its other writes. A removal's claim that is dead is cleared from
+//     the instance, under the version read, before the entry point is written,
+//     so that a removal that was only slow finds it gone and stops. The
+//     instance is read past the metadata cache, as nothing of the entry point's
+//     write is guarded by it.
 func (s *Store) putEntryPoint(ctx context.Context, key string, e op.MetadataEntry, opts op.PutMetadataOptions) error {
 	var ep meta.BucketEntryPoint
 	if err := decodeDoc(e.Data, &ep); err != nil {
@@ -149,7 +154,7 @@ func (s *Store) putEntryPoint(ctx context.Context, key string, e op.MetadataEntr
 	if err != nil {
 		return err
 	}
-	in, err := s.readInstance(ctx, ep.Bucket)
+	in, err := s.readInstanceFrom(ctx, ep.Bucket, true)
 	if errors.Is(err, op.ErrNoSuchBucket) {
 		return fmt.Errorf("%w: bucket %s: the instance %s does not exist", op.ErrInvalidArgument, key, ep.Bucket.ID)
 	}
@@ -165,6 +170,13 @@ func (s *Store) putEntryPoint(ctx context.Context, key string, e op.MetadataEntr
 	}
 	if old == nil {
 		err = s.refuseNamedElsewhere(ctx, ep.Bucket)
+		if err != nil {
+			return err
+		}
+	}
+	if _, claimed := in.attrs[op.RemovingAttr]; claimed {
+		// busyBucket let it past, so it is dead.
+		err = s.takeClaimed(ctx, in)
 		if err != nil {
 			return err
 		}
@@ -209,6 +221,14 @@ func (s *Store) putEntryPoint(ctx context.Context, key string, e op.MetadataEntr
 		err = s.unlinkInstance(ctx, ep.Owner, ep.Bucket)
 	}
 	return op.FromRADOS(err, op.ScopeBucket)
+}
+
+// takeClaimed clears the removal's claim in carries, which must be dead, from
+// its instance, under the version in was read at.
+func (s *Store) takeClaimed(ctx context.Context, in *instance) error {
+	attrs := maps.Clone(in.attrs)
+	delete(attrs, op.RemovingAttr)
+	return s.writeInstance(ctx, &in.info, attrs, false, s.sysobj.now(), &objv{read: in.v.read})
 }
 
 // refuseNamedElsewhere is ErrBucketAlreadyExists when an entry point under

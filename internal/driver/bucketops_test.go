@@ -378,7 +378,7 @@ var _ = Describe("CreateBucket and DeleteBucket", func() {
 			err = s.DeleteBucket(ctx, rec)
 			Expect(err).To(MatchError(op.ErrBucketNotEmpty))
 			Expect(err).To(MatchError(ContainSubstring("no listing shows")), "the listing check passes it, rgw_rados.cc:5220-5227 checking the empty namespace only; the index check, which the abort of an upload whose meta object is gone leaves it to, refuses it")
-			Expect(s.DeleteBucketPurged(ctx, rec)).To(Succeed())
+			Expect(deletePurged(ctx, s, rec)).To(Succeed())
 		})
 		It("counts an escaped name beginning with an underscore as content", func(ctx SpecContext) {
 			rec, err := s.CreateBucket(ctx, params("plain"))

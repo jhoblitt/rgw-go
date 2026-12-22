@@ -260,9 +260,11 @@ func ownerOf(id string) (meta.Owner, bool) {
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L1268-L1310 at v20.2.4).
 // The instance's write is what a link and a removal's claim contend for
 // (claimRemoval), each under the version it read, so a link the claim beat has
-// written nothing. The entry point names the old owner until the last write,
-// and the retry of a link that stopped before it takes that owner from it, to
-// remove the list entry the link may have left. A failed entry point write unlinks the owner's list
+// written nothing, and a bucket already claimed is refused with
+// ConcurrentModification until the claim is dead (refuseClaimed). The entry
+// point names the old owner until the last write, and the retry of a link that
+// stopped before it takes that owner from it, to remove the list entry the
+// link may have left. A failed entry point write unlinks the owner's list
 // again, as do_link_bucket's done_err does
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_bucket.cc#L3397-L3401).
 //
@@ -294,10 +296,10 @@ func (s *Store) ChangeBucketOwner(ctx context.Context, rec *op.BucketRecord, own
 		}
 		src.Tenant, src.Name = intent.SrcTenant, intent.SrcName
 	}
+	if cerr := s.refuseClaimed(rec.Info.Bucket, rec.Attrs); cerr != nil {
+		return cerr
+	}
 	if src.Tenant != dst.Tenant || src.Name != dst.Name {
-		if _, removing := rec.Attrs[op.RemovingAttr]; removing {
-			return op.ErrConcurrentModification
-		}
 		from := intent.From
 		if !live {
 			from = previousOwners(rec, pol)
@@ -351,6 +353,17 @@ func (s *Store) liveRename(ctx context.Context, rec *op.BucketRecord) (op.Rename
 	return i, e.ep.Bucket.ID == rec.Info.Bucket.ID, nil
 }
 
+// refuseClaimed is ConcurrentModification for b, whose instance carries attrs,
+// while a removal's claim on it is not dead (op.RemovalClaimDead). A caller it
+// lets past a dead claim takes the bucket over: its first write of the instance
+// is guarded by the version read and carries no claim.
+func (s *Store) refuseClaimed(b meta.BucketID, attrs map[string][]byte) error {
+	if claim, removing := attrs[op.RemovingAttr]; removing && !op.RemovalClaimDead(claim, s.sysobj.now()) {
+		return fmt.Errorf("bucket %s is being removed: %w", b.Name, op.ErrConcurrentModification)
+	}
+	return nil
+}
+
 // claimName reads the entry point of b's name, past the metadata cache, as
 // its write comes after others: one naming another bucket is
 // BucketAlreadyExists; one naming b, which it answers, is written under the
@@ -397,7 +410,8 @@ func (s *Store) unlinkFrom(ctx context.Context, from []string, rec *op.BucketRec
 	return nil
 }
 
-// withOwner is rec with owner in its instance and a default ACL for owner.
+// withOwner is rec with owner in its instance, a default ACL for owner and no
+// removal's claim, the caller having found it dead (refuseClaimed).
 func withOwner(rec *op.BucketRecord, owner meta.Owner, displayName string, rel denc.Release) op.BucketRecord {
 	e := denc.NewEncoder()
 	acl.DefaultPolicy(owner, displayName).Encode(e, rel)
@@ -407,6 +421,7 @@ func withOwner(rec *op.BucketRecord, owner meta.Owner, displayName string, rel d
 		cur.Attrs = map[string][]byte{}
 	}
 	cur.Attrs[meta.AttrACL] = e.Bytes()
+	delete(cur.Attrs, op.RemovingAttr)
 	cur.Info.Owner = owner
 	return cur
 }
@@ -895,33 +910,73 @@ func (s *Store) RemoveDanglingEntryPoint(ctx context.Context, tenant, name strin
 	return s.removeEntryPoint(ctx, tenant, name, &objv{read: e.v.read})
 }
 
-// claimRemoval is a removal's first write: the bucket's instance, which
-// must carry no live rename record, rewritten with op.RemovingAttr under
-// the version read, read again past another writer's change. A rename that
-// read the instance before fails its guarded write of the record, and one
-// that reads it after refuses the bucket, so a removal and a rename never
-// both change it; a rename's record written first fails this write and is
-// then found. The attr's value is new to each removal, so releaseRemoval
-// tells its own claim from a later removal's. It returns cur at the
-// version written.
+// ClaimRemoval implements op.BucketStore: the bucket's instance, which must
+// carry no live rename record, rewritten with op.RemovingAttr under the
+// version rec holds. A rename, a link or a chown that read the instance before
+// fails its guarded write of it, the first each makes to the bucket, and one
+// that reads it after refuses the bucket, so a removal and another owner's
+// taking it never both change it; one that wrote the instance first fails this
+// write. The attr's value is new to each removal, so ReleaseRemoval tells its
+// own claim from a later removal's, which takes the bucket over by writing
+// its own.
+func (s *Store) ClaimRemoval(ctx context.Context, rec *op.BucketRecord) (*op.BucketRecord, error) {
+	if _, live, err := s.liveRename(ctx, rec); err != nil || live {
+		return nil, cmp.Or(err, op.ErrRenamePending)
+	}
+	marked := *rec
+	marked.Attrs = maps.Clone(rec.Attrs)
+	if marked.Attrs == nil {
+		marked.Attrs = map[string][]byte{}
+	}
+	marked.Attrs[op.RemovingAttr] = op.NewRemovalClaim(randAlnum(writeTagLen), s.sysobj.now())
+	if err := s.putInfoOver(ctx, &marked, nil); err != nil {
+		return nil, err
+	}
+	return &marked, nil
+}
+
+// RenewRemoval implements op.BucketStore.
+func (s *Store) RenewRemoval(ctx context.Context, rec *op.BucketRecord) (*op.BucketRecord, error) {
+	claim, due := op.RenewedRemovalClaim(rec.Attrs[op.RemovingAttr], s.sysobj.now())
+	if !due {
+		return rec, nil
+	}
+	renewed := *rec
+	renewed.Attrs = maps.Clone(rec.Attrs)
+	renewed.Attrs[op.RemovingAttr] = claim
+	if err := s.putInfoOver(ctx, &renewed, rec.Attrs[op.RemovingAttr]); err != nil {
+		return nil, err
+	}
+	return &renewed, nil
+}
+
+// ReleaseRemoval implements op.BucketStore over dropClaim, from the instance
+// as RADOS holds it: a removal that stopped after it took the instance has no
+// claim left to clear.
+func (s *Store) ReleaseRemoval(ctx context.Context, rec *op.BucketRecord) {
+	cur, err := s.rereadInstance(ctx, rec.Info.Bucket)
+	switch {
+	case errors.Is(err, op.ErrNoSuchBucket):
+	case err != nil:
+		slog.WarnContext(ctx, "could not read a removal's claim", slog.String("bucket", rec.Info.Bucket.Name), slog.Any("error", err))
+	case sameClaim(cur, rec):
+		s.dropClaim(ctx, cur)
+	}
+}
+
+// sameClaim reports whether a and b carry the claim of the same removal.
+func sameClaim(a, b *op.BucketRecord) bool {
+	return op.SameRemovalClaim(a.Attrs[op.RemovingAttr], b.Attrs[op.RemovingAttr])
+}
+
+// claimRemoval is a removal's first write, the claim of an empty bucket
+// (ClaimRemoval), read again past another writer's change. It returns cur at
+// the version written.
 func (s *Store) claimRemoval(ctx context.Context, cur *op.BucketRecord) (*op.BucketRecord, error) {
-	claim := []byte(randAlnum(writeTagLen))
 	for range maxRemoveRetries {
-		if _, live, err := s.liveRename(ctx, cur); err != nil || live {
-			return nil, cmp.Or(err, op.ErrRenamePending)
-		}
-		marked := *cur
-		marked.Attrs = maps.Clone(cur.Attrs)
-		if marked.Attrs == nil {
-			marked.Attrs = map[string][]byte{}
-		}
-		marked.Attrs[op.RemovingAttr] = claim
-		err := s.PutBucketInfo(ctx, &marked)
-		if err == nil {
-			return &marked, nil
-		}
-		if !errors.Is(err, op.ErrConcurrentModification) {
-			return nil, err
+		marked, err := s.ClaimRemoval(ctx, cur)
+		if !errors.Is(err, op.ErrConcurrentModification) || errors.Is(err, op.ErrRenamePending) {
+			return marked, err
 		}
 		next, err := s.rereadInstance(ctx, cur.Info.Bucket)
 		if errors.Is(err, op.ErrNoSuchBucket) {
@@ -964,7 +1019,7 @@ func (s *Store) releaseRemoval(ctx context.Context, cur *op.BucketRecord, err er
 // releaseRemoval describes, logging what it cannot clear: a claim left on
 // the instance fences the bucket's metadata writes (busyBucket).
 func (s *Store) dropClaim(ctx context.Context, cur *op.BucketRecord) {
-	claim := cur.Attrs[op.RemovingAttr]
+	claimed := cur
 	for range maxRemoveRetries {
 		released := *cur
 		released.Attrs = maps.Clone(cur.Attrs)
@@ -984,7 +1039,7 @@ func (s *Store) dropClaim(ctx context.Context, cur *op.BucketRecord) {
 			}
 			return
 		}
-		if !bytes.Equal(next.Attrs[op.RemovingAttr], claim) {
+		if !sameClaim(next, claimed) {
 			return
 		}
 		cur = next
@@ -1045,8 +1100,9 @@ const maxChownRounds = 10
 //
 // radosgw writes the instance last. Here it is the first write, under the
 // version the round read, so that a chown and a removal's claim contend for
-// one write (claimRemoval), and a round the claim beat has written nothing. A
-// chown that stopped between its writes left the
+// one write (ClaimRemoval): a round the claim beat has written nothing, and a
+// round that finds the bucket claimed ends the chown with
+// ConcurrentModification. A chown that stopped between its writes left the
 // instance to owner and the entry point to the old owner, and the bucket in one
 // owner's list at least, where a retry finds it: a round that finds the
 // instance owner's already does what is left. The old owner's entry goes before
@@ -1082,6 +1138,9 @@ func (s *Store) ChownBucket(ctx context.Context, rec *op.BucketRecord, owner met
 		if _, live, lerr := s.liveRename(ctx, cur); lerr != nil || live {
 			return cmp.Or(lerr, op.ErrRenamePending)
 		}
+		if cerr := s.refuseClaimed(cur.Info.Bucket, cur.Attrs); cerr != nil {
+			return cerr
+		}
 		err = s.chownRound(ctx, cur, from, owner, displayName)
 		if errors.Is(err, op.ErrConcurrentModification) {
 			continue
@@ -1111,9 +1170,14 @@ func chownable(cur *op.BucketRecord, from, owner meta.Owner) bool {
 // its name, so the old owner's entry without an id names it too.
 func (s *Store) chownRound(ctx context.Context, cur *op.BucketRecord, from, owner meta.Owner, displayName string) error {
 	b := cur.Info.Bucket
-	if cur.Info.Owner.String() != owner.String() {
-		cur.Info.Owner = owner
-		cur.Attrs = s.chownACL(cur.Attrs, owner, displayName)
+	_, claimed := cur.Attrs[op.RemovingAttr]
+	if owned := cur.Info.Owner.String() == owner.String(); !owned || claimed {
+		if !owned {
+			cur.Info.Owner = owner
+			cur.Attrs = s.chownACL(cur.Attrs, owner, displayName)
+		}
+		cur.Attrs = maps.Clone(cur.Attrs)
+		delete(cur.Attrs, op.RemovingAttr)
 		if err := s.PutBucketInfo(ctx, cur); err != nil {
 			return err
 		}

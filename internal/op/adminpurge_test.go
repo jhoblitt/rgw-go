@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
@@ -140,6 +142,29 @@ func namesOf(prefix string, n int) []meta.ObjKey {
 	return out
 }
 
+// purgedBucket is a bucket store that holds rec alone, as claimed and read
+// again by a purge.
+func purgedBucket(rec *op.BucketRecord) *opfakes.FakeBucketStore {
+	buckets := new(opfakes.FakeBucketStore)
+	buckets.GetBucketUncachedStub = func(context.Context, string, string) (*op.BucketRecord, error) {
+		cur := *rec
+		cur.Attrs = maps.Clone(rec.Attrs)
+		return &cur, nil
+	}
+	buckets.ClaimRemovalCalls(func(_ context.Context, cur *op.BucketRecord) (*op.BucketRecord, error) {
+		rec.Attrs = maps.Clone(cur.Attrs)
+		if rec.Attrs == nil {
+			rec.Attrs = map[string][]byte{}
+		}
+		rec.Attrs[op.RemovingAttr] = []byte("claim")
+		claimed := *rec
+		return &claimed, nil
+	})
+	buckets.RenewRemovalCalls(func(_ context.Context, cur *op.BucketRecord) (*op.BucketRecord, error) { return cur, nil })
+	buckets.ReleaseRemovalCalls(func(context.Context, *op.BucketRecord) { delete(rec.Attrs, op.RemovingAttr) })
+	return buckets
+}
+
 var _ = Describe("PurgeObjects", func() {
 	var (
 		buckets *opfakes.FakeBucketStore
@@ -151,6 +176,9 @@ var _ = Describe("PurgeObjects", func() {
 		rec := &op.BucketRecord{}
 		rec.Info.Flags = flags
 		return rec
+	}
+	held := func(rec *op.BucketRecord) op.BucketHold {
+		return func(context.Context) (*op.BucketRecord, error) { return rec, nil }
 	}
 	BeforeEach(func() {
 		x = &purgeIndex{}
@@ -194,7 +222,7 @@ var _ = Describe("PurgeObjects", func() {
 		It("removes every version of a key whose versions span pages, resuming at the key's versions left", func(ctx SpecContext) {
 			x.entries = append(versionsOf("a", 3), versionsOf("k", 1500)...)
 			x.entries = append(x.entries, meta.ObjKey{Name: "k"}, meta.ObjKey{Name: "z"})
-			Expect(op.PurgeObjects(ctx, env, bucket(meta.BucketVersioned))).To(Succeed())
+			Expect(op.PurgeObjects(ctx, env, held(bucket(meta.BucketVersioned)))).To(Succeed())
 			Expect(x.entries).To(BeEmpty(), "a page ending on a version of k it deleted leaves no version of k behind")
 			Expect(markers()).To(Equal([]string{"@", "k@"}), "the second page at k's first version left")
 			relisted()
@@ -204,7 +232,7 @@ var _ = Describe("PurgeObjects", func() {
 			for i := range 30 {
 				x.entries = append(x.entries, versionsOf(fmt.Sprintf("k%02d", i), 70)...)
 			}
-			Expect(op.PurgeObjects(ctx, env, bucket(meta.BucketVersioned))).To(Succeed())
+			Expect(op.PurgeObjects(ctx, env, held(bucket(meta.BucketVersioned)))).To(Succeed())
 			Expect(x.entries).To(BeEmpty())
 			Expect(buckets.ListObjectsCallCount()).To(Equal(3), "2100 versions, 1000 a page")
 			relisted()
@@ -213,7 +241,7 @@ var _ = Describe("PurgeObjects", func() {
 		DescribeTable("names an entry listed without an instance null, so no delete writes a delete marker",
 			func(ctx SpecContext, flags uint32) {
 				x.entries = []meta.ObjKey{{Name: "k", Instance: "v2"}, {Name: "k", Instance: "dm"}, {Name: "k"}, {Name: "pre"}}
-				Expect(op.PurgeObjects(ctx, env, bucket(flags))).To(Succeed())
+				Expect(op.PurgeObjects(ctx, env, held(bucket(flags)))).To(Succeed())
 				Expect(x.deleted).To(Equal([]meta.ObjKey{
 					{Name: "k", Instance: "v2"},
 					{Name: "k", Instance: "dm"},
@@ -234,7 +262,7 @@ var _ = Describe("PurgeObjects", func() {
 		It("goes on over a page that mixes entries it cannot remove with ones it removes", func(ctx SpecContext) {
 			x.entries = namesOf("m", 1500)
 			x.stuck = func(k meta.ObjKey) bool { return k.Name[len(k.Name)-1]%3 == 0 }
-			Expect(op.PurgeObjects(ctx, env, bucket(meta.BucketVersioned))).To(Succeed())
+			Expect(op.PurgeObjects(ctx, env, held(bucket(meta.BucketVersioned)))).To(Succeed())
 			Expect(x.entries).To(HaveEach(Satisfy(x.stuck)), "every entry it could remove is gone")
 			Expect(x.entries).To(HaveLen(600))
 		})
@@ -250,14 +278,14 @@ var _ = Describe("PurgeObjects", func() {
 					}
 				}
 			}
-			Expect(op.PurgeObjects(ctx, env, bucket(meta.BucketVersioned))).To(Succeed())
+			Expect(op.PurgeObjects(ctx, env, held(bucket(meta.BucketVersioned)))).To(Succeed())
 			Expect(x.entries).To(BeEmpty(), "the 500 the other purge had not reached")
 		})
 
 		It("goes on past pages of entries it cannot remove, spread over many names, at the head of the listing", func(ctx SpecContext) {
 			x.entries = append(namesOf("a", 2000), versionsOf("b", 500)...)
 			x.stuck = func(k meta.ObjKey) bool { return k.Name != "b" }
-			Expect(op.PurgeObjects(ctx, env, bucket(meta.BucketVersioned))).To(Succeed())
+			Expect(op.PurgeObjects(ctx, env, held(bucket(meta.BucketVersioned)))).To(Succeed())
 			Expect(x.entries).To(Equal(namesOf("a", 2000)), "every version of b gone, the entries it cannot remove left")
 			Expect(markers()).To(Equal([]string{"@", "a0999@", "a1998@"}), "two pages that delete nothing, each starting further on")
 		})
@@ -266,7 +294,7 @@ var _ = Describe("PurgeObjects", func() {
 			func(ctx SpecContext, before int, want []string) {
 				x.entries = append(append(namesOf("a", before), versionsOf("k", 1500)...), namesOf("m", 500)...)
 				x.stuck = func(k meta.ObjKey) bool { return k.Name == "k" }
-				Expect(op.PurgeObjects(ctx, env, bucket(meta.BucketVersioned))).To(Succeed())
+				Expect(op.PurgeObjects(ctx, env, held(bucket(meta.BucketVersioned)))).To(Succeed())
 				Expect(x.entries).To(Equal(versionsOf("k", 1500)), "only k's versions left, for the bucket delete to refuse")
 				Expect(markers()).To(Equal(want))
 				_, _, last := buckets.ListObjectsArgsForCall(buckets.ListObjectsCallCount() - 1)
@@ -280,7 +308,7 @@ var _ = Describe("PurgeObjects", func() {
 		It("returns a delete's failure other than NoSuchKey, deleting nothing after it", func(ctx SpecContext) {
 			x.fail = errors.New("delete failed")
 			x.entries = versionsOf("k", 3)
-			Expect(op.PurgeObjects(ctx, env, bucket(meta.BucketVersioned))).To(MatchError(x.fail))
+			Expect(op.PurgeObjects(ctx, env, held(bucket(meta.BucketVersioned)))).To(MatchError(x.fail))
 			Expect(x.deleted).To(HaveLen(1))
 		})
 	})
@@ -289,9 +317,152 @@ var _ = Describe("PurgeObjects", func() {
 		for i := range 1500 {
 			x.entries = append(x.entries, meta.ObjKey{Name: fmt.Sprintf("o%04d", i)})
 		}
-		Expect(op.PurgeObjects(ctx, env, bucket(0))).To(Succeed())
+		Expect(op.PurgeObjects(ctx, env, held(bucket(0)))).To(Succeed())
 		Expect(x.entries).To(BeEmpty())
 		Expect(markers()).To(Equal([]string{"@", "o0999@"}), "radosgw's paging, which skips nothing for a key without versions")
 		Expect(x.deleted).To(HaveEach(HaveField("Instance", "")), "each key as listed")
+	})
+
+	Describe("on a bucket versioned or resharded since the page before", func() {
+		var records []*op.BucketRecord
+		// next answers records in order, then the last again.
+		next := func(context.Context) (*op.BucketRecord, error) {
+			rec := records[0]
+			if len(records) > 1 {
+				records = records[1:]
+			}
+			return rec, nil
+		}
+		recordsDeletedUnder := func() []uint32 {
+			var flags []uint32
+			for i := range objects.DeleteObjectCallCount() {
+				_, rec, _, _ := objects.DeleteObjectArgsForCall(i)
+				flags = append(flags, rec.Info.Flags)
+			}
+			return flags
+		}
+
+		It("deletes no version under the record that says versioning was never enabled", func(ctx SpecContext) {
+			x.versioned = true
+			x.entries = append(versionsOf("k", 2), meta.ObjKey{Name: "z"})
+			records = []*op.BucketRecord{bucket(0), bucket(meta.BucketVersioned)}
+			Expect(op.PurgeObjects(ctx, env, next)).To(Succeed())
+			Expect(x.entries).To(BeEmpty())
+			Expect(recordsDeletedUnder()).To(HaveEach(uint32(meta.BucketVersioned)))
+			Expect(x.deleted).To(ContainElement(meta.ObjKey{Name: "z", Instance: meta.NullInstance}))
+			Expect(markers()).To(Equal([]string{"@", "@"}))
+		})
+
+		It("deletes a version an unversioned bucket lists as listed, asking for the record once more", func(ctx SpecContext) {
+			x.entries = versionsOf("k", 2)
+			records = []*op.BucketRecord{bucket(0)}
+			Expect(op.PurgeObjects(ctx, env, next)).To(Succeed())
+			Expect(x.deleted).To(Equal(versionsOf("k", 2)))
+		})
+
+		It("starts again when a delete is refused for a key written as a version since", func(ctx SpecContext) {
+			x.versioned = true
+			x.entries = []meta.ObjKey{{Name: "a"}, {Name: "k"}}
+			records = []*op.BucketRecord{bucket(0), bucket(meta.BucketVersioned)}
+			objects.DeleteObjectCalls(func(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, p op.DeleteParams) (*op.DeleteObjectResult, error) {
+				if !rec.Info.Versioned() {
+					return nil, op.ErrNotImplemented
+				}
+				return x.del(ctx, rec, key, p)
+			})
+			Expect(op.PurgeObjects(ctx, env, next)).To(Succeed())
+			Expect(x.entries).To(BeEmpty())
+		})
+
+		It("lists again from the start when the versioning or the index generation changes between pages", func(ctx SpecContext) {
+			for i := range 1500 {
+				x.entries = append(x.entries, meta.ObjKey{Name: fmt.Sprintf("o%04d", i)})
+			}
+			resharded := bucket(0)
+			resharded.Info.Layout.Current.Gen = 1
+			records = []*op.BucketRecord{bucket(0), resharded}
+			Expect(op.PurgeObjects(ctx, env, next)).To(Succeed())
+			Expect(markers()).To(Equal([]string{"@", "@"}), "resharded")
+			x.versioned = true
+			for i := range 1500 {
+				x.entries = append(x.entries, meta.ObjKey{Name: fmt.Sprintf("o%04d", i)})
+			}
+			records = []*op.BucketRecord{bucket(0), bucket(meta.BucketVersioned)}
+			Expect(op.PurgeObjects(ctx, env, next)).To(Succeed())
+			Expect(markers()[2:4]).To(Equal([]string{"@", "@"}), "versioned")
+			Expect(x.entries).To(BeEmpty())
+		})
+	})
+
+	Describe("the claim before it", func() {
+		var (
+			rec *op.BucketRecord
+			rm  *op.RemoveBucketAdmin
+			req *op.Request
+		)
+		BeforeEach(func(ctx SpecContext) {
+			mem := memstore.New(memstore.Config{})
+			admin := meta.NewUserInfo()
+			admin.UserID = meta.UserID{ID: "admin"}
+			rec = bucket(0)
+			rec.Info.Bucket = meta.BucketID{Name: "b", ID: "b.1", Marker: "b.1"}
+			rec.Info.Zonegroup = mem.ZoneGroup().ID
+			buckets = purgedBucket(rec)
+			buckets.ListObjectsCalls(x.list)
+			env = &op.Env{Buckets: buckets, Objects: objects, Zone: mem}
+			req = &op.Request{Env: env, Identity: op.Identity{User: &admin, Owner: meta.UserOwner(admin.UserID), OpMask: op.OpTypeAll, Caps: meta.Caps{"buckets": meta.CapAll}}}
+			rm = op.NewRemoveBucketAdmin()
+			rm.Bucket, rm.PurgeObjects = "b", true
+			x.entries = []meta.ObjKey{{Name: "k"}}
+		})
+		It("judges the bucket again after each write that beats it, and gives up with nothing deleted", func(ctx SpecContext) {
+			buckets.ClaimRemovalCalls(nil)
+			buckets.ClaimRemovalReturns(nil, op.ErrConcurrentModification)
+			Expect(op.Run(ctx, rm, req)).To(MatchError(op.ErrRemovalRaced))
+			Expect(buckets.ClaimRemovalCallCount()).To(Equal(10))
+			Expect(x.entries).To(HaveLen(1))
+			Expect(buckets.ReleaseRemovalCallCount()).To(BeZero(), "it holds no claim to release")
+		})
+		It("asks past the cache whether the rename a bucket records still holds its name", func(ctx SpecContext) {
+			rec.Attrs = map[string][]byte{op.RenameIntentAttr: op.RenameIntent{SrcName: "b", DstName: "c", Owner: "alice"}.Encode()}
+			buckets.GetBucketStub = func(context.Context, string, string) (*op.BucketRecord, error) {
+				return &op.BucketRecord{}, nil // the bucket that had the name before
+			}
+			Expect(op.Run(ctx, rm, req)).To(MatchError(op.ErrRenamePending))
+			Expect(buckets.ClaimRemovalCallCount()).To(BeZero())
+		})
+		It("judges a page's bucket again when another write beats the claim's renewal", func(ctx SpecContext) {
+			lost := false
+			buckets.RenewRemovalCalls(func(_ context.Context, cur *op.BucketRecord) (*op.BucketRecord, error) {
+				if !lost {
+					lost = true
+					return nil, op.ErrConcurrentModification
+				}
+				return cur, nil
+			})
+			Expect(op.Run(ctx, rm, req)).To(Succeed())
+			Expect(x.entries).To(BeEmpty())
+
+			x.entries = []meta.ObjKey{{Name: "k"}}
+			buckets.RenewRemovalCalls(func(context.Context, *op.BucketRecord) (*op.BucketRecord, error) {
+				delete(rec.Attrs, op.RemovingAttr) // the link that beat it
+				return nil, op.ErrConcurrentModification
+			})
+			Expect(op.Run(ctx, rm, req)).To(MatchError(op.ErrRemovalRaced))
+			Expect(x.entries).To(HaveLen(1))
+		})
+		It("deletes nothing of a bucket a rename claims first, or of one re-created under the name", func(ctx SpecContext) {
+			buckets.ClaimRemovalCalls(nil)
+			buckets.ClaimRemovalReturnsOnCall(0, nil, op.ErrRenamePending)
+			Expect(op.Run(ctx, rm, req)).To(MatchError(op.ErrRenamePending))
+			Expect(buckets.ClaimRemovalCallCount()).To(Equal(1))
+			buckets.ClaimRemovalCalls(func(context.Context, *op.BucketRecord) (*op.BucketRecord, error) {
+				rec.Info.Bucket.ID = "b.2"
+				return nil, op.ErrConcurrentModification
+			})
+			Expect(op.Run(ctx, rm, req)).To(MatchError(op.ErrRemovalRaced))
+			Expect(buckets.ClaimRemovalCallCount()).To(Equal(2), "the new bucket is not claimed")
+			Expect(x.entries).To(HaveLen(1))
+		})
 	})
 })

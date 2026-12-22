@@ -898,7 +898,7 @@ var _ = Describe("DeleteBucket aborts in-flight uploads", func() {
 		Expect(c.Object(extraPoolName, "", mOID)).To(BeNil())
 		Expect(allGCEntries(c)).To(HaveLen(1))
 		Expect(c.Object(rookMetaPool, rookRoot, "plain")).NotTo(BeNil(), "the index check keeps the bucket")
-		Expect(s.DeleteBucketPurged(ctx, rec)).To(Succeed(), "the purge's delete removes it")
+		Expect(deletePurged(ctx, s, rec)).To(Succeed(), "the purge's delete removes it")
 		Expect(c.Object(rookMetaPool, rookRoot, "plain")).To(BeNil())
 	})
 	It("skips, with a warning, an upload whose parts back an object, and counts it as radosgw's num_deleted does", func(ctx SpecContext) {

@@ -3,6 +3,7 @@ package memstore_test
 import (
 	"context"
 	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -13,6 +14,11 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 )
+
+// held is a purge's op.BucketHold that always answers rec.
+func held(rec *op.BucketRecord) op.BucketHold {
+	return func(context.Context) (*op.BucketRecord, error) { return rec, nil }
+}
 
 var _ = Describe("memstore admin stores", func() {
 	const (
@@ -498,7 +504,7 @@ var _ = Describe("memstore admin stores", func() {
 			Expect(err).NotTo(HaveOccurred())
 			other := mustCreate(ctx, store, "", "other", owner("alice"))
 			mustPut(ctx, store, other, "keep", "x")
-			Expect(store.PurgeBypassGC(ctx, rec)).To(Succeed())
+			Expect(store.PurgeBypassGC(ctx, held(rec))).To(Succeed())
 			res, err := store.ListObjects(ctx, rec, op.ListObjectsParams{MaxKeys: 10})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(res.Entries).To(BeEmpty())
@@ -509,6 +515,50 @@ var _ = Describe("memstore admin stores", func() {
 			res, err = store.ListObjects(ctx, other, op.ListObjectsParams{MaxKeys: 10})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(res.Entries).To(HaveLen(1))
+		})
+		It("holds a bucket for the removal that claimed it", func(ctx SpecContext) {
+			rec := mustCreate(ctx, store, "", "b", owner("alice"))
+			alice, bob := owner("alice"), owner("bob")
+			claimed, err := store.ClaimRemoval(ctx, rec)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(claimed.Attrs).To(HaveKey(op.RemovingAttr))
+			_, err = store.ClaimRemoval(ctx, rec)
+			Expect(err).To(MatchError(op.ErrConcurrentModification), "the version before the claim")
+			Expect(store.ChownBucket(ctx, claimed, bob, "Bob")).To(MatchError(op.ErrConcurrentModification))
+			later, err := store.ClaimRemoval(ctx, claimed)
+			Expect(err).NotTo(HaveOccurred())
+			store.ReleaseRemoval(ctx, claimed)
+			Expect(store.DeleteBucketPurged(ctx, held(claimed), nil)).To(MatchError(op.ErrRemovalRaced), "the claim taken over")
+			Expect(store.DeleteBucketPurged(ctx, held(later), &bob)).To(MatchError(op.ErrRemovalRaced), "not bob's")
+			store.ReleaseRemoval(ctx, later)
+			got, err := store.GetBucketUncached(ctx, "", "b")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(got.Attrs).NotTo(HaveKey(op.RemovingAttr))
+			claimed, err = store.ClaimRemoval(ctx, got)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(store.DeleteBucketPurged(ctx, held(claimed), &alice)).To(Succeed())
+		})
+		It("lets a link take a bucket whose removal has not renewed its claim", func(ctx SpecContext) {
+			now := time.Date(2026, 12, 22, 9, 0, 0, 0, time.UTC)
+			store = memstore.New(memstore.Config{Now: func() time.Time { return now }})
+			rec, err := store.ClaimRemoval(ctx, mustCreate(ctx, store, "", "b", owner("alice")))
+			Expect(err).NotTo(HaveOccurred())
+			same, err := store.RenewRemoval(ctx, rec)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(same.Version).To(Equal(rec.Version), "too young to renew")
+			now = now.Add(op.RemovalClaimLife - time.Second)
+			renewed, err := store.RenewRemoval(ctx, rec)
+			Expect(err).NotTo(HaveOccurred())
+			_, err = store.RenewRemoval(ctx, rec)
+			Expect(err).To(MatchError(op.ErrConcurrentModification))
+			now = now.Add(time.Minute)
+			Expect(store.ChownBucket(ctx, renewed, owner("bob"), "Bob")).To(MatchError(op.ErrConcurrentModification))
+			doc, err := store.Get(ctx, "bucket", "b")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(store.Put(ctx, "bucket", "b", doc, op.PutMetadataOptions{})).To(MatchError(op.ErrConcurrentModification))
+			now = now.Add(op.RemovalClaimLife)
+			Expect(store.ChownBucket(ctx, renewed, owner("bob"), "Bob")).To(Succeed())
+			Expect(renewed.Attrs).NotTo(HaveKey(op.RemovingAttr))
 		})
 		It("syncs owner stats as a no-op, its stats being always current", func(ctx SpecContext) {
 			Expect(store.SyncOwnerStats(ctx, owner("alice"))).To(Succeed())

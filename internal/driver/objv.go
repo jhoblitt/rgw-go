@@ -34,7 +34,12 @@ func newWriteVersion() meta.ObjVersion {
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L166-L232 at v20.2.4):
 // read is the version last read or written, which a later op checks when it is set,
 // and write the version the next write sets, which it otherwise increments.
-type objv struct{ read, write meta.ObjVersion }
+// holds is rgw-go's own: the xattrs, by name, that the object must hold with
+// these values for the write to go through, checked with the version.
+type objv struct {
+	read, write meta.ObjVersion
+	holds       map[string][]byte
+}
 
 func toCls(v meta.ObjVersion) version.ObjVersion   { return version.ObjVersion(v) }
 func fromCls(v version.ObjVersion) meta.ObjVersion { return meta.ObjVersion(v) }

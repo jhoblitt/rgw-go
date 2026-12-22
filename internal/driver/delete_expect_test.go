@@ -1309,7 +1309,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 		It("removes the record object with a purged bucket", func(ctx SpecContext) {
 			Expect(s.RecordUnlistedForTest(ctx, rec, []meta.ObjKey{version("v1")}, nil)).To(Succeed())
 			Expect(recordObject()).NotTo(BeNil())
-			Expect(s.DeleteBucketPurged(ctx, rec)).To(Succeed())
+			Expect(deletePurged(ctx, s, rec)).To(Succeed())
 			Expect(recordObject()).To(BeNil())
 			Expect(c.Object(rookIndexPool, "", shard)).To(BeNil())
 		})
@@ -1595,7 +1595,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(tails()).To(HaveLen(2), "v2's tails")
 				keptForHold(ctx)
 
-				Expect(op.PurgeBucket(ctx, s.Env(), rec)).To(Succeed())
+				Expect(purgeBucket(ctx, c, s, rec)).To(Succeed())
 				settle(s)
 				Expect(versionHead("v1")).To(BeNil())
 				Expect(versionHead("v2")).To(BeNil(), "v2's head")
@@ -6323,7 +6323,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				if how == "a live remover, its head removal before the purge's" {
 					Expect(rm.finished()).To(Succeed())
 				}
-				Expect(op.PurgeBucket(ctx, s.Env(), rec)).To(Succeed())
+				Expect(purgeBucket(ctx, c, s, rec)).To(Succeed())
 				if how == "a live remover, its head removal after the purge's" {
 					Expect(rm.finished()).To(Succeed(), "the resumed remover finds the head gone, as a removal that finds it gone answers")
 				}

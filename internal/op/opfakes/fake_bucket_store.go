@@ -10,6 +10,17 @@ import (
 )
 
 type FakeBucketStore struct {
+	ClaimRemovalStub        func(context.Context, *op.BucketRecord) (*op.BucketRecord, error)
+	claimRemovalMutex       sync.RWMutex
+	claimRemovalArgsForCall []FakeBucketStoreClaimRemovalArgs
+	claimRemovalReturns     struct {
+		result1 *op.BucketRecord
+		result2 error
+	}
+	claimRemovalReturnsOnCall map[int]struct {
+		result1 *op.BucketRecord
+		result2 error
+	}
 	CreateBucketStub        func(context.Context, op.CreateBucketParams) (*op.BucketRecord, error)
 	createBucketMutex       sync.RWMutex
 	createBucketArgsForCall []FakeBucketStoreCreateBucketArgs
@@ -30,7 +41,7 @@ type FakeBucketStore struct {
 	deleteBucketReturnsOnCall map[int]struct {
 		result1 error
 	}
-	DeleteBucketPurgedStub        func(context.Context, *op.BucketRecord) error
+	DeleteBucketPurgedStub        func(context.Context, op.BucketHold, *meta.Owner) error
 	deleteBucketPurgedMutex       sync.RWMutex
 	deleteBucketPurgedArgsForCall []FakeBucketStoreDeleteBucketPurgedArgs
 	deleteBucketPurgedReturns     struct {
@@ -112,6 +123,9 @@ type FakeBucketStore struct {
 	putBucketInfoReturnsOnCall map[int]struct {
 		result1 error
 	}
+	ReleaseRemovalStub        func(context.Context, *op.BucketRecord)
+	releaseRemovalMutex       sync.RWMutex
+	releaseRemovalArgsForCall []FakeBucketStoreReleaseRemovalArgs
 	RelistUnlistedStub        func(context.Context, *op.BucketRecord) (int, error)
 	relistUnlistedMutex       sync.RWMutex
 	relistUnlistedArgsForCall []FakeBucketStoreRelistUnlistedArgs
@@ -123,9 +137,35 @@ type FakeBucketStore struct {
 		result1 int
 		result2 error
 	}
+	RenewRemovalStub        func(context.Context, *op.BucketRecord) (*op.BucketRecord, error)
+	renewRemovalMutex       sync.RWMutex
+	renewRemovalArgsForCall []FakeBucketStoreRenewRemovalArgs
+	renewRemovalReturns     struct {
+		result1 *op.BucketRecord
+		result2 error
+	}
+	renewRemovalReturnsOnCall map[int]struct {
+		result1 *op.BucketRecord
+		result2 error
+	}
+	UnlinkRemovedBucketStub        func(context.Context, meta.Owner, meta.BucketID) error
+	unlinkRemovedBucketMutex       sync.RWMutex
+	unlinkRemovedBucketArgsForCall []FakeBucketStoreUnlinkRemovedBucketArgs
+	unlinkRemovedBucketReturns     struct {
+		result1 error
+	}
+	unlinkRemovedBucketReturnsOnCall map[int]struct {
+		result1 error
+	}
 	invocations      map[string][][]interface{}
 	callOrder        []string
 	invocationsMutex sync.RWMutex
+}
+
+// FakeBucketStoreClaimRemovalArgs holds the arguments of one call to ClaimRemoval.
+type FakeBucketStoreClaimRemovalArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
 }
 
 // FakeBucketStoreCreateBucketArgs holds the arguments of one call to CreateBucket.
@@ -143,7 +183,8 @@ type FakeBucketStoreDeleteBucketArgs struct {
 // FakeBucketStoreDeleteBucketPurgedArgs holds the arguments of one call to DeleteBucketPurged.
 type FakeBucketStoreDeleteBucketPurgedArgs struct {
 	Arg1 context.Context
-	Arg2 *op.BucketRecord
+	Arg2 op.BucketHold
+	Arg3 *meta.Owner
 }
 
 // FakeBucketStoreGetBucketArgs holds the arguments of one call to GetBucket.
@@ -193,10 +234,99 @@ type FakeBucketStorePutBucketInfoArgs struct {
 	Arg2 *op.BucketRecord
 }
 
+// FakeBucketStoreReleaseRemovalArgs holds the arguments of one call to ReleaseRemoval.
+type FakeBucketStoreReleaseRemovalArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
+}
+
 // FakeBucketStoreRelistUnlistedArgs holds the arguments of one call to RelistUnlisted.
 type FakeBucketStoreRelistUnlistedArgs struct {
 	Arg1 context.Context
 	Arg2 *op.BucketRecord
+}
+
+// FakeBucketStoreRenewRemovalArgs holds the arguments of one call to RenewRemoval.
+type FakeBucketStoreRenewRemovalArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
+}
+
+// FakeBucketStoreUnlinkRemovedBucketArgs holds the arguments of one call to UnlinkRemovedBucket.
+type FakeBucketStoreUnlinkRemovedBucketArgs struct {
+	Arg1 context.Context
+	Arg2 meta.Owner
+	Arg3 meta.BucketID
+}
+
+func (fake *FakeBucketStore) ClaimRemoval(arg1 context.Context, arg2 *op.BucketRecord) (*op.BucketRecord, error) {
+	fake.claimRemovalMutex.Lock()
+	ret, specificReturn := fake.claimRemovalReturnsOnCall[len(fake.claimRemovalArgsForCall)]
+	fake.claimRemovalArgsForCall = append(fake.claimRemovalArgsForCall, FakeBucketStoreClaimRemovalArgs{arg1, arg2})
+	stub := fake.ClaimRemovalStub
+	fakeReturns := fake.claimRemovalReturns
+	fake.recordInvocation("ClaimRemoval", []interface{}{arg1, arg2})
+	fake.claimRemovalMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2)
+	}
+	if specificReturn {
+		return ret.result1, ret.result2
+	}
+	return fakeReturns.result1, fakeReturns.result2
+}
+
+func (fake *FakeBucketStore) ClaimRemovalCallCount() int {
+	fake.claimRemovalMutex.RLock()
+	defer fake.claimRemovalMutex.RUnlock()
+	return len(fake.claimRemovalArgsForCall)
+}
+
+func (fake *FakeBucketStore) ClaimRemovalCalls(stub func(context.Context, *op.BucketRecord) (*op.BucketRecord, error)) {
+	fake.claimRemovalMutex.Lock()
+	defer fake.claimRemovalMutex.Unlock()
+	fake.ClaimRemovalStub = stub
+}
+
+func (fake *FakeBucketStore) ClaimRemovalArgsForCall(i int) (context.Context, *op.BucketRecord) {
+	fake.claimRemovalMutex.RLock()
+	defer fake.claimRemovalMutex.RUnlock()
+	argsForCall := fake.claimRemovalArgsForCall[i]
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeBucketStore) ClaimRemovalArgs() []FakeBucketStoreClaimRemovalArgs {
+	fake.claimRemovalMutex.RLock()
+	defer fake.claimRemovalMutex.RUnlock()
+	args := make([]FakeBucketStoreClaimRemovalArgs, len(fake.claimRemovalArgsForCall))
+	copy(args, fake.claimRemovalArgsForCall)
+	return args
+}
+
+func (fake *FakeBucketStore) ClaimRemovalReturns(result1 *op.BucketRecord, result2 error) {
+	fake.claimRemovalMutex.Lock()
+	defer fake.claimRemovalMutex.Unlock()
+	fake.ClaimRemovalStub = nil
+	fake.claimRemovalReturns = struct {
+		result1 *op.BucketRecord
+		result2 error
+	}{result1, result2}
+}
+
+func (fake *FakeBucketStore) ClaimRemovalReturnsOnCall(i int, result1 *op.BucketRecord, result2 error) {
+	fake.claimRemovalMutex.Lock()
+	defer fake.claimRemovalMutex.Unlock()
+	fake.ClaimRemovalStub = nil
+	if fake.claimRemovalReturnsOnCall == nil {
+		fake.claimRemovalReturnsOnCall = make(map[int]struct {
+			result1 *op.BucketRecord
+			result2 error
+		})
+	}
+	fake.claimRemovalReturnsOnCall[i] = struct {
+		result1 *op.BucketRecord
+		result2 error
+	}{result1, result2}
 }
 
 func (fake *FakeBucketStore) CreateBucket(arg1 context.Context, arg2 op.CreateBucketParams) (*op.BucketRecord, error) {
@@ -336,16 +466,16 @@ func (fake *FakeBucketStore) DeleteBucketReturnsOnCall(i int, result1 error) {
 	}{result1}
 }
 
-func (fake *FakeBucketStore) DeleteBucketPurged(arg1 context.Context, arg2 *op.BucketRecord) error {
+func (fake *FakeBucketStore) DeleteBucketPurged(arg1 context.Context, arg2 op.BucketHold, arg3 *meta.Owner) error {
 	fake.deleteBucketPurgedMutex.Lock()
 	ret, specificReturn := fake.deleteBucketPurgedReturnsOnCall[len(fake.deleteBucketPurgedArgsForCall)]
-	fake.deleteBucketPurgedArgsForCall = append(fake.deleteBucketPurgedArgsForCall, FakeBucketStoreDeleteBucketPurgedArgs{arg1, arg2})
+	fake.deleteBucketPurgedArgsForCall = append(fake.deleteBucketPurgedArgsForCall, FakeBucketStoreDeleteBucketPurgedArgs{arg1, arg2, arg3})
 	stub := fake.DeleteBucketPurgedStub
 	fakeReturns := fake.deleteBucketPurgedReturns
-	fake.recordInvocation("DeleteBucketPurged", []interface{}{arg1, arg2})
+	fake.recordInvocation("DeleteBucketPurged", []interface{}{arg1, arg2, arg3})
 	fake.deleteBucketPurgedMutex.Unlock()
 	if stub != nil {
-		return stub(arg1, arg2)
+		return stub(arg1, arg2, arg3)
 	}
 	if specificReturn {
 		return ret.result1
@@ -359,17 +489,17 @@ func (fake *FakeBucketStore) DeleteBucketPurgedCallCount() int {
 	return len(fake.deleteBucketPurgedArgsForCall)
 }
 
-func (fake *FakeBucketStore) DeleteBucketPurgedCalls(stub func(context.Context, *op.BucketRecord) error) {
+func (fake *FakeBucketStore) DeleteBucketPurgedCalls(stub func(context.Context, op.BucketHold, *meta.Owner) error) {
 	fake.deleteBucketPurgedMutex.Lock()
 	defer fake.deleteBucketPurgedMutex.Unlock()
 	fake.DeleteBucketPurgedStub = stub
 }
 
-func (fake *FakeBucketStore) DeleteBucketPurgedArgsForCall(i int) (context.Context, *op.BucketRecord) {
+func (fake *FakeBucketStore) DeleteBucketPurgedArgsForCall(i int) (context.Context, op.BucketHold, *meta.Owner) {
 	fake.deleteBucketPurgedMutex.RLock()
 	defer fake.deleteBucketPurgedMutex.RUnlock()
 	argsForCall := fake.deleteBucketPurgedArgsForCall[i]
-	return argsForCall.Arg1, argsForCall.Arg2
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
 }
 
 func (fake *FakeBucketStore) DeleteBucketPurgedArgs() []FakeBucketStoreDeleteBucketPurgedArgs {
@@ -892,6 +1022,44 @@ func (fake *FakeBucketStore) PutBucketInfoReturnsOnCall(i int, result1 error) {
 	}{result1}
 }
 
+func (fake *FakeBucketStore) ReleaseRemoval(arg1 context.Context, arg2 *op.BucketRecord) {
+	fake.releaseRemovalMutex.Lock()
+	fake.releaseRemovalArgsForCall = append(fake.releaseRemovalArgsForCall, FakeBucketStoreReleaseRemovalArgs{arg1, arg2})
+	stub := fake.ReleaseRemovalStub
+	fake.recordInvocation("ReleaseRemoval", []interface{}{arg1, arg2})
+	fake.releaseRemovalMutex.Unlock()
+	if stub != nil {
+		stub(arg1, arg2)
+	}
+}
+
+func (fake *FakeBucketStore) ReleaseRemovalCallCount() int {
+	fake.releaseRemovalMutex.RLock()
+	defer fake.releaseRemovalMutex.RUnlock()
+	return len(fake.releaseRemovalArgsForCall)
+}
+
+func (fake *FakeBucketStore) ReleaseRemovalCalls(stub func(context.Context, *op.BucketRecord)) {
+	fake.releaseRemovalMutex.Lock()
+	defer fake.releaseRemovalMutex.Unlock()
+	fake.ReleaseRemovalStub = stub
+}
+
+func (fake *FakeBucketStore) ReleaseRemovalArgsForCall(i int) (context.Context, *op.BucketRecord) {
+	fake.releaseRemovalMutex.RLock()
+	defer fake.releaseRemovalMutex.RUnlock()
+	argsForCall := fake.releaseRemovalArgsForCall[i]
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeBucketStore) ReleaseRemovalArgs() []FakeBucketStoreReleaseRemovalArgs {
+	fake.releaseRemovalMutex.RLock()
+	defer fake.releaseRemovalMutex.RUnlock()
+	args := make([]FakeBucketStoreReleaseRemovalArgs, len(fake.releaseRemovalArgsForCall))
+	copy(args, fake.releaseRemovalArgsForCall)
+	return args
+}
+
 func (fake *FakeBucketStore) RelistUnlisted(arg1 context.Context, arg2 *op.BucketRecord) (int, error) {
 	fake.relistUnlistedMutex.Lock()
 	ret, specificReturn := fake.relistUnlistedReturnsOnCall[len(fake.relistUnlistedArgsForCall)]
@@ -960,6 +1128,143 @@ func (fake *FakeBucketStore) RelistUnlistedReturnsOnCall(i int, result1 int, res
 		result1 int
 		result2 error
 	}{result1, result2}
+}
+
+func (fake *FakeBucketStore) RenewRemoval(arg1 context.Context, arg2 *op.BucketRecord) (*op.BucketRecord, error) {
+	fake.renewRemovalMutex.Lock()
+	ret, specificReturn := fake.renewRemovalReturnsOnCall[len(fake.renewRemovalArgsForCall)]
+	fake.renewRemovalArgsForCall = append(fake.renewRemovalArgsForCall, FakeBucketStoreRenewRemovalArgs{arg1, arg2})
+	stub := fake.RenewRemovalStub
+	fakeReturns := fake.renewRemovalReturns
+	fake.recordInvocation("RenewRemoval", []interface{}{arg1, arg2})
+	fake.renewRemovalMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2)
+	}
+	if specificReturn {
+		return ret.result1, ret.result2
+	}
+	return fakeReturns.result1, fakeReturns.result2
+}
+
+func (fake *FakeBucketStore) RenewRemovalCallCount() int {
+	fake.renewRemovalMutex.RLock()
+	defer fake.renewRemovalMutex.RUnlock()
+	return len(fake.renewRemovalArgsForCall)
+}
+
+func (fake *FakeBucketStore) RenewRemovalCalls(stub func(context.Context, *op.BucketRecord) (*op.BucketRecord, error)) {
+	fake.renewRemovalMutex.Lock()
+	defer fake.renewRemovalMutex.Unlock()
+	fake.RenewRemovalStub = stub
+}
+
+func (fake *FakeBucketStore) RenewRemovalArgsForCall(i int) (context.Context, *op.BucketRecord) {
+	fake.renewRemovalMutex.RLock()
+	defer fake.renewRemovalMutex.RUnlock()
+	argsForCall := fake.renewRemovalArgsForCall[i]
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeBucketStore) RenewRemovalArgs() []FakeBucketStoreRenewRemovalArgs {
+	fake.renewRemovalMutex.RLock()
+	defer fake.renewRemovalMutex.RUnlock()
+	args := make([]FakeBucketStoreRenewRemovalArgs, len(fake.renewRemovalArgsForCall))
+	copy(args, fake.renewRemovalArgsForCall)
+	return args
+}
+
+func (fake *FakeBucketStore) RenewRemovalReturns(result1 *op.BucketRecord, result2 error) {
+	fake.renewRemovalMutex.Lock()
+	defer fake.renewRemovalMutex.Unlock()
+	fake.RenewRemovalStub = nil
+	fake.renewRemovalReturns = struct {
+		result1 *op.BucketRecord
+		result2 error
+	}{result1, result2}
+}
+
+func (fake *FakeBucketStore) RenewRemovalReturnsOnCall(i int, result1 *op.BucketRecord, result2 error) {
+	fake.renewRemovalMutex.Lock()
+	defer fake.renewRemovalMutex.Unlock()
+	fake.RenewRemovalStub = nil
+	if fake.renewRemovalReturnsOnCall == nil {
+		fake.renewRemovalReturnsOnCall = make(map[int]struct {
+			result1 *op.BucketRecord
+			result2 error
+		})
+	}
+	fake.renewRemovalReturnsOnCall[i] = struct {
+		result1 *op.BucketRecord
+		result2 error
+	}{result1, result2}
+}
+
+func (fake *FakeBucketStore) UnlinkRemovedBucket(arg1 context.Context, arg2 meta.Owner, arg3 meta.BucketID) error {
+	fake.unlinkRemovedBucketMutex.Lock()
+	ret, specificReturn := fake.unlinkRemovedBucketReturnsOnCall[len(fake.unlinkRemovedBucketArgsForCall)]
+	fake.unlinkRemovedBucketArgsForCall = append(fake.unlinkRemovedBucketArgsForCall, FakeBucketStoreUnlinkRemovedBucketArgs{arg1, arg2, arg3})
+	stub := fake.UnlinkRemovedBucketStub
+	fakeReturns := fake.unlinkRemovedBucketReturns
+	fake.recordInvocation("UnlinkRemovedBucket", []interface{}{arg1, arg2, arg3})
+	fake.unlinkRemovedBucketMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2, arg3)
+	}
+	if specificReturn {
+		return ret.result1
+	}
+	return fakeReturns.result1
+}
+
+func (fake *FakeBucketStore) UnlinkRemovedBucketCallCount() int {
+	fake.unlinkRemovedBucketMutex.RLock()
+	defer fake.unlinkRemovedBucketMutex.RUnlock()
+	return len(fake.unlinkRemovedBucketArgsForCall)
+}
+
+func (fake *FakeBucketStore) UnlinkRemovedBucketCalls(stub func(context.Context, meta.Owner, meta.BucketID) error) {
+	fake.unlinkRemovedBucketMutex.Lock()
+	defer fake.unlinkRemovedBucketMutex.Unlock()
+	fake.UnlinkRemovedBucketStub = stub
+}
+
+func (fake *FakeBucketStore) UnlinkRemovedBucketArgsForCall(i int) (context.Context, meta.Owner, meta.BucketID) {
+	fake.unlinkRemovedBucketMutex.RLock()
+	defer fake.unlinkRemovedBucketMutex.RUnlock()
+	argsForCall := fake.unlinkRemovedBucketArgsForCall[i]
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeBucketStore) UnlinkRemovedBucketArgs() []FakeBucketStoreUnlinkRemovedBucketArgs {
+	fake.unlinkRemovedBucketMutex.RLock()
+	defer fake.unlinkRemovedBucketMutex.RUnlock()
+	args := make([]FakeBucketStoreUnlinkRemovedBucketArgs, len(fake.unlinkRemovedBucketArgsForCall))
+	copy(args, fake.unlinkRemovedBucketArgsForCall)
+	return args
+}
+
+func (fake *FakeBucketStore) UnlinkRemovedBucketReturns(result1 error) {
+	fake.unlinkRemovedBucketMutex.Lock()
+	defer fake.unlinkRemovedBucketMutex.Unlock()
+	fake.UnlinkRemovedBucketStub = nil
+	fake.unlinkRemovedBucketReturns = struct {
+		result1 error
+	}{result1}
+}
+
+func (fake *FakeBucketStore) UnlinkRemovedBucketReturnsOnCall(i int, result1 error) {
+	fake.unlinkRemovedBucketMutex.Lock()
+	defer fake.unlinkRemovedBucketMutex.Unlock()
+	fake.UnlinkRemovedBucketStub = nil
+	if fake.unlinkRemovedBucketReturnsOnCall == nil {
+		fake.unlinkRemovedBucketReturnsOnCall = make(map[int]struct {
+			result1 error
+		})
+	}
+	fake.unlinkRemovedBucketReturnsOnCall[i] = struct {
+		result1 error
+	}{result1}
 }
 
 func (fake *FakeBucketStore) Invocations() map[string][][]interface{} {
