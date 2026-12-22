@@ -1315,3 +1315,25 @@ for something it did not cause.
   self-matching `pgrep`.
 - **Candidate home:** the implementer brief, and the controller's own check
   before any claim that an agent is waiting on something.
+
+## PP-72: A gate case never sent the request it was written to send
+
+- **Severity:** Major. **Status:** open. `internal/testutil/signtest` and the depguard rule on
+  `test/integration` and `test/gate` stop a signer from reordering a query again. Nothing enforces
+  the first improvement below, so a case can still compare two answers to a request it did not mean.
+- **Observed:**
+  - The admin gate's "object policy" case puts `policy` first in its query. Until #759 it went out
+    with `object` first, because aws-sdk-go-v2's signer writes the query it signed back into the
+    request, sorted. Both gateways answered with the bucket's info, the answers matched, and the
+    case passed without either gateway having served an object's policy.
+  - #759 fixed `adminCall`, one of eleven places that signed a request. The other ten kept sending
+    a sorted query, one of them the lifecycle gate's raw PUT, which reached main after the task to
+    fix the others had listed them.
+- **Cost:** a parity case that had tested nothing since it was written, and a follow-up task to
+  visit every other helper.
+- **Improvement:** a case that compares two gateways also asserts something of the answer that only
+  the request it meant to send can produce, since two gateways given the same wrong request agree. A
+  fix to one copy of a repeated helper removes the copies, or adds the check that refuses the next
+  one, in the same change.
+- **Candidate home:** the implementer brief's section on specs; the review brief's questions about a
+  parity case.
