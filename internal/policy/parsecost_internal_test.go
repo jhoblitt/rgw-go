@@ -1,0 +1,264 @@
+package policy
+
+import (
+	"fmt"
+	"log"
+	"log/slog"
+	"math/rand/v2"
+	"slices"
+	"strings"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	"github.com/jhoblitt/rgw-go/internal/denc"
+)
+
+// scanPrincipal and scanResource are the reference the statement's sets are
+// held to: each compares an entry with every entry its list holds.
+func scanPrincipal(ps []Principal, pr Principal) []Principal {
+	same := func(q Principal) bool {
+		return q.Kind == pr.Kind && q.Account == pr.Account && (q.Kind == PrincipalService || q.ID == pr.ID)
+	}
+	if slices.ContainsFunc(ps, same) {
+		return ps
+	}
+	return append(ps, pr)
+}
+
+func scanResource(as []ARN, a ARN) []ARN {
+	if slices.Contains(as, a) {
+		return as
+	}
+	return append(as, a)
+}
+
+// parsed is the policy p reads, which must parse.
+func parsed(p *parser) *Policy {
+	GinkgoHelper()
+	pol, err := p.parse()
+	Expect(err).NotTo(HaveOccurred())
+	return pol
+}
+
+func quoted(values []string) string {
+	return `["` + strings.Join(values, `","`) + `"]`
+}
+
+// numbered is n values, format's with the numbers from 0 modulo distinct.
+func numbered(format string, n, distinct int) []string {
+	vs := make([]string, n)
+	for i := range vs {
+		vs[i] = fmt.Sprintf(format, i%distinct)
+	}
+	return vs
+}
+
+// counted is how many keys the sets of a statement take to parse text: one
+// for each entry added and one for each entry it is compared with.
+func counted(text string, r denc.Release) int {
+	GinkgoHelper()
+	p := newParser(text, ParseOptions{Tenant: new("t"), Release: r})
+	n := 0
+	for _, d := range []*distinct[Principal]{&p.principals, &p.notPrincipals} {
+		key := d.key
+		d.key = func(pr Principal) Principal { n++; return key(pr) }
+	}
+	for _, d := range []*distinct[ARN]{&p.resources, &p.notResources} {
+		key := d.key
+		d.key = func(a ARN) ARN { n++; return key(a) }
+	}
+	parsed(p)
+	return n
+}
+
+var _ = Describe("Parse's sets of a statement's principals and resources", func() {
+	const (
+		account  = "%05x"
+		resource = "arn:aws:s3:::%05x"
+	)
+	inStatement := func(members string) string {
+		return `{"Statement":[{"Effect":"Deny",` + members + `}]}`
+	}
+	DescribeTable("compare an entry with a bounded number of others, however many there are",
+		func(format string, distinct int, document func(values []string) string) {
+			const n = 2000
+			for _, r := range []denc.Release{denc.Squid, denc.Tentacle} {
+				small := counted(document(numbered(format, n, distinct)), r)
+				large := counted(document(numbered(format, 2*n, distinct)), r)
+				Expect(small).To(BeNumerically(">=", n), "on %s: the count covers every entry", r)
+				Expect(large-small).To(BeNumerically("<=", (scannedList+1)*n),
+					"on %s: %d entries take %d keys and %d take %d", r, n, small, 2*n, large)
+			}
+		},
+		Entry("distinct principals", account, 1<<20, func(vs []string) string {
+			return inStatement(`"Principal":{"AWS":` + quoted(vs) + `}`)
+		}),
+		Entry("distinct principals excepted", account, 1<<20, func(vs []string) string {
+			return inStatement(`"NotPrincipal":{"AWS":` + quoted(vs) + `}`)
+		}),
+		Entry("distinct principals excepted in an object each", account, 1<<20, func(vs []string) string {
+			return inStatement(`"NotPrincipal":[{"AWS":"` + strings.Join(vs, `"},{"AWS":"`) + `"}]`)
+		}),
+		Entry("distinct resources", resource, 1<<20, func(vs []string) string {
+			return inStatement(`"Resource":` + quoted(vs))
+		}),
+		Entry("distinct resources excepted", resource, 1<<20, func(vs []string) string {
+			return inStatement(`"NotResource":` + quoted(vs))
+		}),
+		Entry("as many repeats as a list scanned holds", resource, scannedList, func(vs []string) string {
+			return inStatement(`"Resource":` + quoted(vs))
+		}),
+		Entry("repeats past the list scanned", account, scannedList+1, func(vs []string) string {
+			return inStatement(`"Principal":{"AWS":` + quoted(vs) + `}`)
+		}),
+	)
+
+	// Clearing a set costs its capacity, so one long statement would make
+	// each statement after it as costly.
+	It("keep nothing of a long statement for the next", func() {
+		principals, resources := quoted(numbered(account, 100, 100)), quoted(numbered(resource, 100, 100))
+		// A statement names a principal type once, until an object in an
+		// array closes: hence NotPrincipal's array.
+		long := `"NotPrincipal":[{"AWS":` + principals + `}],"Principal":{"AWS":` + principals +
+			`},"Resource":` + resources + `,"NotResource":` + resources
+		p := newParser(`{"Statement":[{`+long+`}]}`, ParseOptions{Release: denc.Tentacle})
+		parsed(p)
+		Expect(p.principals.held).To(HaveLen(100))
+
+		p = newParser(`{"Statement":[{`+long+`},{}]}`, ParseOptions{Release: denc.Tentacle})
+		parsed(p)
+		Expect(p.principals.held).To(BeNil())
+		Expect(p.notPrincipals.held).To(BeNil())
+		Expect(p.resources.held).To(BeNil())
+		Expect(p.notResources.held).To(BeNil())
+	})
+
+	DescribeTable("hold what a scan of the list holds", func(ctx SpecContext, r denc.Release, tenant *string) {
+		// Dropped principals log a warning each; keep them out of the output.
+		oldLogger, oldWriter, oldFlags := slog.Default(), log.Writer(), log.Flags()
+		slog.SetDefault(slog.New(slog.DiscardHandler))
+		DeferCleanup(func() {
+			slog.SetDefault(oldLogger)
+			log.SetOutput(oldWriter)
+			log.SetFlags(oldFlags)
+		})
+		rng := rand.New(rand.NewPCG(uint64(GinkgoRandomSeed()), 22)) //nolint:gosec // generated documents, not secrets
+		// name is one or two of three letters, so names differ in case alone,
+		// and two fields run together may read as two others do.
+		name := func() string {
+			const letters = "abA"
+			b := make([]byte, 1+rng.IntN(2))
+			for i := range b {
+				b[i] = letters[rng.IntN(len(letters))]
+			}
+			return string(b)
+		}
+		type entry struct{ typ, value string }
+		// pick is up to 40 entries, each under one of formats with a name for
+		// each "#", so a list falls on either side of scannedList and holds
+		// repeats.
+		pick := func(formats []entry) []entry {
+			es := make([]entry, rng.IntN(40))
+			for i := range es {
+				f := formats[rng.IntN(len(formats))]
+				for strings.Contains(f.value, "#") {
+					f.value = strings.Replace(f.value, "#", name(), 1)
+				}
+				es[i] = f
+			}
+			return es
+		}
+		types := []entry{
+			{"AWS", "#"},
+			{"AWS", "*"},
+			{"AWS", "arn:aws:iam::#:root"},
+			{"AWS", "arn:aws:iam::#:user/#"},
+			{"AWS", "arn:aws:iam::#:role/#"},
+			{"AWS", "arn:aws:sts::#:assumed-role/#/#"},
+			{"AWS", "a/b"},
+			{"Federated", "arn:aws:iam::a:oidc-provider/#"},
+			{"Federated", "arn:aws:iam::a:oidc-provider/*"},
+			{"Service", "#"},
+			{"Service", "?"},
+			{"CanonicalUser", "#"},
+		}
+		arns := []entry{
+			{"", "arn:aws:s3:::#"},
+			{"", "arn:aws:s3::*:#"},
+			{"", "arn:aws:s3:#::#"},
+			{"", "arn:aws:sns:::#"},
+			{"", "arn:*:s3:::#"},
+			{"", "*"},
+		}
+		if tenant == nil {
+			// A policy with a tenant may name no other account.
+			arns = append(arns, entry{"", "arn:aws:s3::#:#"}, entry{"", "arn:aws:s3:#:#:#"})
+		} else {
+			arns = append(arns, entry{"", "arn:aws:s3::" + *tenant + ":#"})
+		}
+		opts := ParseOptions{Tenant: tenant, Release: r, Context: ctx}
+		// alone is the statement a document of these members parses to.
+		alone := func(members string) *Statement {
+			return &parsed(newParser(inStatement(members), opts)).Statements[0]
+		}
+		for range 200 {
+			var text strings.Builder
+			var want []Statement
+			for range 3 {
+				w := Statement{Effect: Deny}
+				// Principal takes a type once, so its entries are grouped.
+				named := pick(types)
+				slices.SortStableFunc(named, func(a, b entry) int { return strings.Compare(a.typ, b.typ) })
+				var principal []string
+				for _, typ := range []string{"AWS", "CanonicalUser", "Federated", "Service"} {
+					var vs []string
+					for _, e := range named {
+						if e.typ != typ {
+							continue
+						}
+						vs = append(vs, e.value)
+						for _, pr := range alone(`"Principal":{"` + typ + `":"` + e.value + `"}`).Principals {
+							held := len(w.Principals)
+							w.Principals = scanPrincipal(w.Principals, pr)
+							w.droppedOpenPrincipal = w.droppedOpenPrincipal || len(w.Principals) == held && countsAsEveryone(pr)
+						}
+					}
+					if len(vs) > 0 {
+						principal = append(principal, `"`+typ+`":`+quoted(vs))
+					}
+				}
+				var excepted []string
+				for _, e := range pick(types) {
+					object := `{"` + e.typ + `":"` + e.value + `"}`
+					excepted = append(excepted, object)
+					for _, pr := range alone(`"NotPrincipal":` + object).NotPrincipals {
+						w.NotPrincipals = scanPrincipal(w.NotPrincipals, pr)
+					}
+				}
+				var resources, notResources []string
+				for _, e := range pick(arns) {
+					resources = append(resources, `"`+e.value+`"`)
+					w.Resources = scanResource(w.Resources, alone(`"Resource":"` + e.value + `"`).Resources[0])
+				}
+				for _, e := range pick(arns) {
+					notResources = append(notResources, `"`+e.value+`"`)
+					w.NotResources = scanResource(w.NotResources, alone(`"Resource":"` + e.value + `"`).Resources[0])
+				}
+				if len(want) > 0 {
+					text.WriteByte(',')
+				}
+				fmt.Fprintf(&text, `{"Effect":"Deny","NotPrincipal":[%s],"Principal":{%s},"Resource":[%s],"NotResource":[%s]}`,
+					strings.Join(excepted, ","), strings.Join(principal, ","), strings.Join(resources, ","), strings.Join(notResources, ","))
+				want = append(want, w)
+			}
+			doc := `{"Statement":[` + text.String() + `]}`
+			Expect(parsed(newParser(doc, opts)).Statements).To(Equal(want), "on %s, of %s", r, doc)
+		}
+	},
+		Entry("on Squid, for a tenant", denc.Squid, new("t")),
+		Entry("on Squid, for no tenant", denc.Squid, nil),
+		Entry("on Tentacle, for a tenant", denc.Tentacle, new("t")),
+		Entry("on Tentacle, for no tenant", denc.Tentacle, nil),
+	)
+})

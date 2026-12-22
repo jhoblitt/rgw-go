@@ -34,7 +34,7 @@ The set's files:
 
 | File | Unit | Tasks |
 |---|---|---|
-| `00-index.md` | this index, and the shared tasks S1 to S29 | 29 |
+| `00-index.md` | this index, and the shared tasks S1 to S30 | 30 |
 | `V-versioning.md` | the OLH protocol, versioned ops, ListObjectVersions, MFA delete | V0-V35 |
 | `L-object-lock.md` | object lock: configuration, retention, legal hold, enforcement | L1-L5b |
 | `C-lifecycle.md` | lifecycle configuration and the worker | C1-C19 |
@@ -1598,6 +1598,46 @@ Found by S20's review on 2026-12-22, on main, and numbered here (PP-12).
 - **Depends on:** S20 merged, V42 merged, which changes the same delete. **PR:** one.
   **Brief:** about 25 lines.
 
+### Task S30: a policy parse costs little for each byte of its document
+
+Found by S22's measurements on 2026-12-22, on main, and numbered here (PP-12).
+
+- **Layer:** policy. **Files:** `MatchAction` (`internal/policy/match.go`), the statement stack
+  and the dropped principal's log line (`internal/policy/parse.go`), and their specs.
+  **Cluster:** no.
+- **Security boundary:** the request path, as S22; adversarial review applies (PP-14).
+- **Why:** S22 makes a parse linear in its document. Three costs stay linear and are large for
+  each byte of the document:
+  - each action pattern is matched against the name of every action the release knows. One
+    1 MiB Action, `s3:*[xxx...t]*`, takes 0.9 s to parse, and 1 MiB of `"s3:Ge*"` entries
+    0.7 s; PutBucketPolicy takes both, and later requests parse them again. The worst
+    measured, `s3:*[` and then `[.` repeated to 1 MiB, takes 1.7 s; it is refused, so only
+    the PUT pays;
+  - 1 MiB of `{},` statements allocates 374 MB and takes 0.15 s;
+  - each principal that is dropped logs a warning on each parse, and an entry can be 3 bytes
+    of the document, so one request can write many times its document's size to the log. PutBucketPolicy
+    refuses such a document unless `rgw_policy_reject_invalid_principals` is false, and its
+    default is true; a stored policy is parsed with such principals dropped whatever the
+    option says.
+- **Behaviour:**
+  1. What a document parses to, and which documents are refused with which text, is unchanged.
+  2. A pattern a statement repeats is matched once. A pattern longer than any action name is
+     decided without a walk of the pattern for each name, where the matcher's rules allow it;
+     the task says which patterns that leaves.
+  3. An empty statement holds no more than the parsed policy needs of it.
+  4. A parse logs a bounded number of dropped principals and then how many more there were.
+- **Seams:** none.
+- **Specs:**
+  - S22's comparison of generated documents, extended to actions: the parsed policy, the error
+    text and its offset are the ones main gives, on both releases;
+  - counted, not timed: the matches a repeated pattern makes, and the log lines of a document
+    of dropped principals;
+  - the task measures each of the three before and after, and records it.
+- **s3-tests (PP-19):** none: a cost.
+- **Exclusions and registry:** a `docs/differences.md` line if the bounded log differs from what
+  radosgw logs.
+- **Depends on:** S22. **PR:** one. **Brief:** about 25 lines.
+
 ## Order
 
 1. **Before any phase 2 task:** unit F, the floor bump, then the deferred benchmark run on v19.2.7 and v20.2.4 (spec §9), then S1, S2 and S3 in parallel, S4 once S1 lands, S5 at once, S6 once V2 lands, S7 once V10, BC-17, BC-23, BC-10 and BC-28a land, S8 and S11 at once, S9 and S10 once L7 lands, S12 once S8 lands, S13 once S12 lands, S14 once S9 lands, S15 and S16 once S13 lands, S17 and S18 once S14 lands, S19 once WP-31 lands, S20, S21, S22, S23, S25 and S26 at once, S24 once S16 and S19 land, S27 once S15 lands, and S28 at once, apart from any open task that changes `internal/acl`.
@@ -1608,6 +1648,7 @@ Found by S20's review on 2026-12-22, on main, and numbered here (PP-12).
    - V33, V34 and V35, numbered on 2026-11-28 from V25's task review and its adversarial review, start once V25 lands. V34 and V35 change the relist's placement, so they merge one after the other.
    - F33, F34, F35, S28 and WP-38, numbered on 2026-11-28 from the fuzz runs of 2026-11-21 to 2026-11-28, wait for no wave and start at once; S28 merges apart from any open task that changes `internal/acl`. The same runs added three forms to F21 and a measurement to S22.
    - S29, numbered on 2026-12-22 from S20's review, waits for S20 and V42.
+   - S30, numbered on 2026-12-22 from S22's measurements, waits for S22.
    - F36, F37 and F38, numbered on 2026-11-29 from the rados-formats fuzz run's remaining findings, wait for no wave either; F38 is an audit of the class F37 belongs to and follows F37's fix.
 3. **The hot-file rule** (PP-5, settled after the whole-plan review). Where two tasks only add a field, a helper or one call line to a shared file, no order is fixed: whichever lands first, the later rebases. A fixed order stays only where two tasks change the same function body: WP-6, V11 and BC-26 on the write-path op files, and V7b and WP-9 on `mp_complete.go`.
 4. **The cross-unit dependencies,** stated in each unit's Seams:

@@ -57,18 +57,7 @@ func (e *ParseError) Error() string {
 // Principals and resources keep document order, which evaluation does not
 // depend on; the principals radosgw's set takes for equal are kept once.
 func Parse(text string, opts ParseOptions) (*Policy, error) {
-	pol := &Policy{Text: text}
-	h := &parser{
-		opts:       opts,
-		sem:        SemanticsFor(opts.Release),
-		policy:     pol,
-		annotation: "No error?",
-	}
-	r := &jsonReader{src: rgwtext.CString(text), h: h}
-	if err := r.parse(); err != nil {
-		return nil, err
-	}
-	return pol, nil
+	return newParser(text, opts).parse()
 }
 
 // tokenKind is rgw::IAM::TokenKind
@@ -212,6 +201,30 @@ type parser struct {
 	// array clears from seen.
 	seen, v    uint32
 	annotation string
+	// The sets of the current statement's lists.
+	principals, notPrincipals distinct[Principal]
+	resources, notResources   distinct[ARN]
+}
+
+func newParser(text string, opts ParseOptions) *parser {
+	return &parser{
+		opts:          opts,
+		sem:           SemanticsFor(opts.Release),
+		policy:        &Policy{Text: text},
+		annotation:    "No error?",
+		principals:    distinct[Principal]{key: principalKey},
+		notPrincipals: distinct[Principal]{key: principalKey},
+		resources:     distinct[ARN]{key: resourceKey},
+		notResources:  distinct[ARN]{key: resourceKey},
+	}
+}
+
+func (p *parser) parse() (*Policy, error) {
+	r := &jsonReader{src: rgwtext.CString(p.policy.Text), h: p}
+	if err := r.parse(); err != nil {
+		return nil, err
+	}
+	return p.policy, nil
 }
 
 func (p *parser) top() *parseState { return &p.s[len(p.s)-1] }
@@ -273,6 +286,10 @@ func (p *parser) startObject() bool {
 	st.objecting = true
 	if st.w.id == tokStatement {
 		p.policy.Statements = append(p.policy.Statements, Statement{})
+		p.principals.reset()
+		p.notPrincipals.reset()
+		p.resources.reset()
+		p.notResources.reset()
 	}
 	return true
 }
@@ -387,9 +404,9 @@ func (p *parser) str(s string) bool {
 	// byte for "*" (docs/ceph-upstream-bugs.md, "radosgw takes any policy
 	// Action starting with a wildcard for every action").
 	case st.w.id == tokPrincipal && wildcard:
-		t.Principals = addPrincipal(t.Principals, WildcardPrincipal())
+		t.Principals = p.principals.add(t.Principals, WildcardPrincipal())
 	case st.w.id == tokNotPrincipal && wildcard:
-		t.NotPrincipals = addPrincipal(t.NotPrincipals, WildcardPrincipal())
+		t.NotPrincipals = p.notPrincipals.add(t.NotPrincipals, WildcardPrincipal())
 	case st.w.id == tokAction || st.w.id == tokNotAction:
 		isAction = true
 		dst := &t.Actions
@@ -416,9 +433,9 @@ func (p *parser) str(s string) bool {
 			a.Account = *tenant
 		}
 		if st.w.id == tokResource {
-			t.Resources = addResource(t.Resources, a)
+			t.Resources = p.resources.add(t.Resources, a)
 		} else {
-			t.NotResources = addResource(t.NotResources, a)
+			t.NotResources = p.notResources.add(t.NotResources, a)
 		}
 	case st.w.kind == kindCondKey:
 		c := &t.Conditions[len(t.Conditions)-1]
@@ -437,12 +454,12 @@ func (p *parser) str(s string) bool {
 		switch {
 		case ok && p.s[len(p.s)-2].w.id == tokPrincipal:
 			held := len(t.Principals)
-			t.Principals = addPrincipal(t.Principals, pr)
+			t.Principals = p.principals.add(t.Principals, pr)
 			if len(t.Principals) == held && countsAsEveryone(pr) {
 				t.droppedOpenPrincipal = true
 			}
 		case ok:
-			t.NotPrincipals = addPrincipal(t.NotPrincipals, pr)
+			t.NotPrincipals = p.notPrincipals.add(t.NotPrincipals, pr)
 		case p.opts.RejectInvalidPrincipals:
 			return p.refuse(errmsg)
 		default:
@@ -535,37 +552,63 @@ func (p *parser) principal(w *keyword, s string) (pr Principal, errmsg string, o
 	return Principal{}, "RGW does not support principals of type `" + w.name + "`.", false
 }
 
-// addPrincipal adds pr to ps unless radosgw's principal set holds an equal
-// one already. Principal's == and < compare only the kind and the rgw_user,
-// tenant and id
+// principalKey is what radosgw's principal set compares of pr. Principal's ==
+// and < compare only the kind and the rgw_user, tenant and id
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_basic_types.h#L228-L234 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_basic_types.h#L245-L251 at v20.2.4),
 // which an OIDC provider and a service leave empty, so the set keeps the
 // first of them and drops the rest (docs/ceph-upstream-bugs.md, "radosgw
 // drops all but the first OIDC provider or Service principal in a
 // statement").
-func addPrincipal(ps []Principal, pr Principal) []Principal {
-	key := func(q Principal) Principal {
-		if q.Kind == PrincipalService {
-			q.ID = ""
-		}
-		q.IDPURL = ""
-		return q
+func principalKey(pr Principal) Principal {
+	if pr.Kind == PrincipalService {
+		pr.ID = ""
 	}
-	k := key(pr)
-	if slices.ContainsFunc(ps, func(q Principal) bool { return key(q) == k }) {
-		return ps
-	}
-	return append(ps, pr)
+	pr.IDPURL = ""
+	return pr
 }
 
-// addResource adds a to as unless it is there already. radosgw's flat_set
-// orders ARNs inconsistently and may keep a repeat (docs/ceph-upstream-bugs.md,
-// "radosgw's ARN ordering is not a strict weak ordering"), which evaluation
-// cannot tell from one entry.
-func addResource(as []ARN, a ARN) []ARN {
-	if slices.Contains(as, a) {
-		return as
+// resourceKey is the whole ARN: a repeated one is held once. radosgw's
+// flat_set orders ARNs inconsistently and may keep a repeat
+// (docs/ceph-upstream-bugs.md, "radosgw's ARN ordering is not a strict weak
+// ordering"), which evaluation cannot tell from one entry.
+func resourceKey(a ARN) ARN { return a }
+
+// scannedList is the longest list distinct searches entry by entry, which
+// spares a policy of ordinary size the set's allocation.
+const scannedList = 8
+
+// distinct is the set beside one of a statement's lists, which holds the
+// keys of a list longer than scannedList. An entry then costs the same to add
+// however many the list holds.
+type distinct[T comparable] struct {
+	key  func(T) T
+	held map[T]struct{}
+}
+
+// reset forgets the list for the next statement's. The map is dropped, not
+// cleared: clearing costs what its largest list did, for each statement.
+func (d *distinct[T]) reset() { d.held = nil }
+
+// add appends v to list, the list d has followed since its reset, unless an
+// entry with v's key is there already.
+func (d *distinct[T]) add(list []T, v T) []T {
+	k := d.key(v)
+	switch {
+	case d.held != nil:
+		if _, ok := d.held[k]; ok {
+			return list
+		}
+	case slices.ContainsFunc(list, func(e T) bool { return d.key(e) == k }):
+		return list
+	case len(list) < scannedList:
+		return append(list, v)
+	default:
+		d.held = make(map[T]struct{}, 2*scannedList)
+		for _, e := range list {
+			d.held[d.key(e)] = struct{}{}
+		}
 	}
-	return append(as, a)
+	d.held[k] = struct{}{}
+	return append(list, v)
 }

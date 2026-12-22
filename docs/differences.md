@@ -6717,6 +6717,21 @@ rgw-go does the following.
   included, such as a statement that names both Resource and NotResource,
   whose NotResource evaluation then ignores (`docs/ceph-upstream-bugs.md`,
   "radosgw ignores NotResource in a statement that also names Resource").
+- **A policy parse takes time linear in the document, whatever the order of
+  its lists.** radosgw keeps a statement's principals and resources sorted,
+  and shifts them for each entry that sorts before others
+  (`docs/ceph-upstream-bugs.md`, "radosgw's policy parse shifts a statement's
+  sorted list for each entry it adds"). `policy.Parse` finds an entry through
+  a hash set and keeps document order, so a list that fills
+  `rgw_max_put_param_size`'s default, 1 MiB, parses in about a tenth of a
+  second, where radosgw v20.2.6 took 94 s for one in descending order. What
+  the statement holds is the same.
+- **A policy ARN of any length is read.** radosgw's ARN expression uses stack
+  for each character, and one that is long enough ends the process: 874
+  characters in a Resource do on v20.2.6 (`docs/ceph-upstream-bugs.md`,
+  "radosgw's ARN regular expression uses stack for each character it
+  matches"). Go's regular expressions do not recurse, so `policy.ParseARN`
+  answers for an ARN of any length as it does for a short one.
 - **A stored IAM policy attr with bytes past its encoding fails the
   request.** radosgw decodes a user's or group's inline and managed policy
   attrs with the full-bufferlist decode, which aborts the process unless the
