@@ -8070,6 +8070,47 @@ Every new entry adds its row to this table, in document order.
 - **Found:** phase 1 unit Z, Task 5, 2026-10-04, transcribing `do_string`;
   derived from the source, not reproduced.
 
+## radosgw's policy parse shifts a statement's sorted list for each entry it adds
+
+- **Kind:** defect, security-relevant, unfixed through main at 8aa24c51928
+  (2026-10-30). Reproduced on a running radosgw v20.2.6 and on both
+  releases' own `rgw-policy-check`.
+- **Evidence:** the same at v19.2.7 and v20.2.4.
+  - A statement holds its principals and its resources in
+    `boost::container::flat_set`, a sorted array
+    ([rgw_iam_policy.h:536-547](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.h#L536-L547),
+    [rgw_iam_policy.h:589-600](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.h#L589-L600)), and the parser emplaces each
+    entry as it reads it
+    ([rgw_iam_policy.cc:696](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L696),
+    [rgw_iam_policy.cc:734](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L734),
+    [rgw_iam_policy.cc:709](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L709),
+    [rgw_iam_policy.cc:746](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L746)). The place is found by binary
+    search, but every entry that sorts after the new one is moved along, so n
+    entries in descending order cost n²/2 moves. In ascending order they cost
+    none.
+  - CPU seconds of `rgw-policy-check` from the quay.io/ceph/ceph images, one
+    statement of five-digit names:
+
+    | entries | v19.2.7 principals | v20.2.4 principals | v19.2.7 resources | v20.2.4 resources |
+    |---|---|---|---|---|
+    | 16,000, descending | 0.95 | 0.94 | 0.90 | 0.65 |
+    | 32,000, descending | 3.8 | 3.8 | 3.6 | 2.6 |
+    | 64,000, descending | 14.7 | 15.4 | 14.7 | 10.5 |
+    | 64,000, ascending | 0.03 | 0.02 | 0.05 | 0.06 |
+
+  - On a running radosgw v20.2.6 the largest policy PutBucketPolicy accepts
+    is 1 MiB, `rgw_max_put_param_size`'s default; one byte more answers 416.
+    It holds 149,773 bare principals. In descending order the request cost
+    94.4 s of CPU, and in ascending order 0.06 s.
+- **Releases:** v19.2.7, v20.2.4 and main (8aa24c51928, 2026-10-30,
+  [rgw_iam_policy.h:726-737](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_iam_policy.h#L726-L737)).
+- **rgw-go:** differs in cost only: `policy.Parse` finds an entry through a
+  hash set and appends it, whatever the order (`docs/differences.md`).
+- **Upstream:** none. A search of the tracker and of ceph/ceph's issues and
+  PRs on 2026-12-22 found no report and no fix.
+- **Found:** phase 2 task S22, 2026-12-22, checking the cost of radosgw's
+  sets against rgw-go's own scan.
+
 ## radosgw aborts on a stored IAM policy attr with bytes past its encoding
 
 - **Kind:** defect, unfixed through main at 8aa24c51928 (2026-10-30).
