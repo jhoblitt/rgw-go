@@ -2859,8 +2859,9 @@ Found on 2026-12-22 while F54 was written, and run on the emulator on main.
   [v20.2.4](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L1288-L1334)).
   A link through rgw-go that finishes it takes the instance under the old name as the content and
   writes it over the one under the new name. Versioning enabled through the new name since is lost.
-  By reading, so is every other setting, and a reshard's new index layout with it, which would
-  leave the bucket on an index that is gone. A retry of rgw-go's own rename compares the two
+  After a reshard through the new name, so is the new index layout: F54's review ran it on both
+  releases, and the bucket was left on an index that is gone, listing none of its objects. By
+  reading, every other setting goes the same way. A retry of rgw-go's own rename compares the two
   instances first (`retryable`, `sameConfig`); this path does not.
 - **Behaviour:**
   1. A rename that is no retry and finds an instance under both names compares them before anything
@@ -2870,15 +2871,50 @@ Found on 2026-12-22 while F54 was written, and run on the emulator on main.
   2. When they agree, the rename goes on. The bucket keeps the ACL of the instance under the new
      name when that name's entry point already loads it for the new owner; it gets the default ACL
      otherwise.
-  3. `docs/differences.md` states the refusal and the way out: the same configuration set through
-     both names, then the link again. A layout that differs has no such way out, and the text says
-     so and names what an operator does.
+  3. A bucket whose layouts differ is common, as a reshard needs no operator, so a refusal alone
+     would leave the rename unfinished for good. When the new name's entry point already loads its
+     instance for the new owner, and the old instance holds no change since the rename copied it,
+     the link keeps the new instance and only removes the old name. The task shows how it tells
+     that; where it cannot, it refuses.
+  4. `docs/differences.md` states the refusal and the way out: the same configuration set through
+     both names, then the link again.
 - **Specs:** on both releases, against the emulator: radosgw's rename stopped after each of its
   writes, then the link by rgw-go. With versioning, a policy, or the ACL changed through the new
   name; versioning changed through the old; a reshard through the new name; nothing changed.
   Deliberate breaks: the comparison skipped; the layout left out of it; the default ACL always.
 - **s3-tests (PP-19):** none: the state needs a stopped radosgw-admin.
 - **Depends on:** F54 merged, which changes the same link. **PR:** one. **Brief:** about 25 lines.
+
+### Task F56: frontend, a header value ends where its last character does
+
+Found on 2026-12-22 by F51's second review, and run against rgw-go; older than F51.
+
+- **Layer:** frontend. **Cluster:** for the s3-tests run and one probe.
+- **Files:** `internal/frontend`, where a request reaches the handlers; its specs;
+  `docs/differences.md`.
+- **Security boundary:** the frontend; adversarial review applies (PP-14).
+- **Why.** net/http joins a continuation line to its value with a space, a blank one included, so a
+  value followed by a blank continuation line reaches the handlers with a space at its end. A PUT
+  with `If-None-Match: *` sent so answers 200 and replaces the object, where `*` alone answers 412.
+  radosgw at v19.2.7 and v20.2.4 answered 412 to the SigV4 form on a cluster. The SigV2 and unsigned
+  forms were not run there. F51 refuses the form when the header is signed.
+- **Behaviour:**
+  1. A handler sees every header value without spaces or tabs at either end, however the request
+     spelled it. White space inside a value stays as it is.
+  2. The trim comes before the signature is checked. A signed value that differs from its canonical
+     form at its ends alone is then served by its trimmed value, as radosgw serves it, and F51's
+     refusal is left for the runs inside a value. F51's specs, its `docs/differences.md` entry and
+     the registry text change with it.
+  3. A request without a continuation line costs no allocation more.
+  4. Trailers of an aws-chunked body are not this task's: F51's specs pin them.
+- **Specs:** through the frontend on a loopback port: `If-None-Match: *`, `If-Match`, `Range` and a
+  copy source, each with a blank continuation line of spaces and of tabs, under SigV4, SigV2 and
+  no signature; a repeated header; a value of white space alone. Deliberate breaks: the trim
+  skipped, limited to spaces, and moved behind the signature check.
+- **s3-tests (PP-19):** a raw PUT over an object with `If-None-Match: *` and a blank continuation
+  line answers 412 and leaves the object. The probe on radosgw decides whether it needs a marker.
+- **Depends on:** F51 merged; F31 merged, which changes the same frontend. **PR:** one.
+  **Brief:** about 20 lines.
 
 ## Order
 
@@ -2898,6 +2934,7 @@ Found on 2026-12-22 while F54 was written, and run on the emulator on main.
 | late sweep | F53 | F52 merged; not beside a V task that changes the OLH steps |
 | late sweep | F54 | F52 merged; not beside F53, which changes the same removal |
 | late sweep | F55 | F54 merged, which changes the same link |
+| late sweep | F56 | F51 and F31 merged |
 
 F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
 controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so
