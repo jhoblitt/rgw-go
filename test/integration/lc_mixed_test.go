@@ -338,6 +338,9 @@ var _ = Describe("the mixed lifecycle gate", Ordered, ContinueOnFailure, Label("
 			By(fmt.Sprintf("%s: interrupting %s's worker with %s", stage, name, sig))
 			prefix := "exp/" + stage + "/"
 			putKeys(ctx, radosgw, bucket, lcKeys(prefix, stageKeys), "x")
+			// Every key is due before the worker starts: one it came to a
+			// moment too early would pass for one it had yet to reach.
+			time.Sleep(day)
 			at := run
 			at.stops = []lcStop{{sig: sig, acts: 1, under: prefix}, {sig: syscall.SIGSTOP}}
 			victim = startLCWorker(ctx, name, at, id)
