@@ -4564,14 +4564,28 @@ V32 merged (PP-12).
      than through an error.
   2. A request naming that version explicitly answers as it does after V32: a version that does
      not exist, with no RADOS op for the key.
-  3. A DeleteObject naming no version answers what it answers for a key that does not exist, by
-     the mapping `internal/op/deleteobject.go` already holds, and writes nothing to the index.
+  3. A DeleteObject naming no version, on a bucket ever versioned, writes the delete marker it
+     writes over any current version, as radosgw does, and its conditions are checked on the
+     version's index entry; V32 settled both, and this task changes neither. An earlier text of
+     this item had it write nothing to the index, which the code never did.
   4. No op serves a byte of the aliased version's head, on any path. A mutation that lets one
      through must fail a spec.
   5. `ListObjectVersions` still lists the version, as it does after V32 and as it does at base.
      The listing is not what this task changes.
   6. An OLH log replay whose target is such a version finishes rather than leaving its entry
-     pending, and the task's fixture is what shows which of those it did before.
+     pending, and the task's fixture is what shows which of those it did before. A replay of a
+     logged removal of such a version already finishes, but `applyOLHLog` takes the refusal for a
+     version already gone and trims the entry, which leaves the version's head, tails and instance
+     entry stored, unlisted, and freed only by a second radosgw delete of the version. The replay
+     removes the version when the head is the key's own: when the head's write tag is the one the
+     key's own instance entry of that version carries, compared again in the removal's op. A head
+     under any other tag, or a version with no instance entry, may be another key's and is kept,
+     with its instance entry, and logged. A spec covers each, and one where the pair the head's
+     name also spells owns the head.
+  7. CompleteMultipartUpload, AbortMultipartUpload and the conditions of a write or a delete go on
+     reading such a current version (`uploadHead` and `aliasedEntry`, `internal/driver/aliased.go`):
+     a state that does not exist, answered to them too, would let an abort queue a stored version's
+     parts for the garbage collector and an `If-None-Match: *` write over it.
 - **Seams:** the refusal V32 already is, answered where the target is resolved. No new seam if the
   resolution site can answer a state; a named one, with its signature in the task's report, if it
   cannot.
@@ -4580,7 +4594,7 @@ V32 merged (PP-12).
   - a stat of the key with no instance: a non-existent state, no error;
   - GET, HEAD, GetObjectAttributes, and the ACL, tagging, retention and legal-hold reads of the
     key with no instance: each op's own missing-version answer;
-  - DeleteObject with no instance: the key-does-not-exist answer, index unchanged;
+  - DeleteObject with no instance: a delete marker, the version's own entries and head unchanged;
   - the same key named at its own instance: V32's answer, unchanged;
   - a key whose current version is at an ordinary instance: served, unchanged;
   - a pending OLH log naming such a version, replayed: the log entry is not left pending, with the
@@ -4717,9 +4731,10 @@ the skip, written down — lands in V32's own PR.
 - **Decision:** the disk check reads its head through the purge's reference rather than answering
   no version, under two constraints. The refusal must still not reach the check on any shape, since
   that is the failure V32's fix round closed. And the widening must stay narrow enough to stay
-  auditable: V32's review established that the purge's reference has exactly two callers and that
+  auditable: V32's review established that the purge's reference has exactly two callers, to which
+  V32's acceptance fix added `uploadHead` (`internal/driver/aliased.go`), which only reads, and that
   nothing stores the reference-form function value, which is what makes the exemption reviewable,
-  so a third caller is added by name rather than by threading a flag through the read. Reason: of
+  so another caller is added by name rather than by threading a flag through the read. Reason: of
   the three outcomes — refuse the listing, hide the entry, or read the head and list it — only the
   third leaves no data unnamed and no bucket unremovable, and the mechanism for it already exists.
   Rejected: having the purge enumerate the index itself rather than going through the listing — it
@@ -4741,7 +4756,7 @@ the skip, written down — lands in V32's own PR.
   6. The task records, at a named release, whether a prepare can leave a pending plain-range entry
      carrying its head. If it cannot, the behaviour above still ships where it is cheap, and the
      task says which parts it dropped and why.
-- **Seams:** the reference-form seam V32 introduces at its stat path, which gains a third named
+- **Seams:** the reference-form seam V32 introduces at its stat path, which gains another named
   caller. The task's report lists the callers after the change, as V32's review enumerated them
   before it.
 - **Specs:** on both releases, against the emulator, with the entry seeded both ways:
@@ -4766,6 +4781,63 @@ the skip, written down — lands in V32's own PR.
 - **Depends on:** V32 merged, whose check, whose reference form and whose recorded cost this
   changes. **PR:** one. **Brief:** about 25 lines.
 
+### Task V42: a DELETE naming no version of a key with an OLH head, on a bucket never versioned, answers NotImplemented
+
+The review of V32's acceptance fix found it (F3, its probe P6), on main and on that branch alike, and
+it is numbered here before that fix merged (PP-12). It is rgw-go's own gap: radosgw serves the
+request.
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `internal/driver/delete.go` (the unversioned path), `internal/driver/stat.go`
+  (`readHead`, whose refusal is the answer), their specs; `docs/differences.md`.
+- **Security boundary:** yes: DeleteObject and DeleteObjects are on the request path, and the head the
+  request would write holds the key's OLH. Adversarial review applies (PP-14).
+- **Why:**
+  - **The state.** One PutObject or CompleteMultipartUpload naming a `versionId`, sent to a radosgw on
+    a bucket whose versioning was never enabled, links the version and gives the key an OLH head
+    ([rgw_op.cc:4278-4285](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4278-L4285),
+    [rgw_op.cc:4491-4498](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4491-L4498)).
+    The version's id need not hold an underscore.
+  - **What the state answers.** `DeleteObject` takes its unversioned path, whose head read refuses
+    any OLH head, so the client gets 501 and the key can be deleted only by naming its versions.
+    radosgw takes the unversioned path too, reads the head without following the OLH, removes its
+    data keeping its `user.rgw.olh.` attrs, and answers 204
+    ([rgw_rados.cc:5798-5803](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5798-L5803),
+    [rgw_rados.cc:6410-6415](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6410-L6415)).
+  - **What radosgw leaves is not established.** Its index completion names the plain key, which on
+    such a key is the version marker, and its delete does not change the OLH, so the version may stay
+    current and a GET after the 204 may still serve it. Reading that at both tags, and writing down
+    the state the emulator reaches from the same ops, is the task's first step.
+- **Decision:** the request succeeds, and no stored version is lost by it. Where radosgw's result
+  leaves the key as S3 would show a deleted one, rgw-go does the same; where it does not, the task
+  decides between radosgw's result and a removal of the null version alone, and records the difference.
+  Reason: a client cannot tell this bucket from any other unversioned one, and 501 is final to it.
+  Rejected: writing a delete marker, which gives a bucket never versioned a listing its clients do not
+  expect.
+- **Behaviour:**
+  1. DeleteObject and a DeleteObjects entry naming no version of such a key answer 204, and
+     DeleteObject reports neither a version id nor a delete marker.
+  2. The null version's data, when the OLH head holds it, is removed and its tails go to the GC; the
+     head keeps its OLH attrs, and every named version keeps its head, tails and entries.
+  3. A request's conditions are checked on the state the removal acts on, and one that fails removes
+     nothing.
+  4. A version whose id holds an underscore changes none of this, and its head is not read.
+  5. The admin object removal and a lifecycle expiration of the current object, which reach the same
+     path, do the same.
+  6. A key without an OLH head, and any bucket ever versioned, are unchanged.
+- **Seams:** none new.
+- **Specs:** on both releases, against the emulator, over the state a write at an instance leaves on a
+  bucket never versioned: the named version current and no null version; a null version over it; the
+  same two with an aliased id; each with and without conditions; the lifecycle expiration; a GET, a
+  listing and an abort of an upload of the key after each.
+- **s3-tests (PP-19):** none through rgw-go alone, which ignores a write's `versionId`; the
+  cross-gateway gate is where the case belongs, beside V39's.
+- **Exclusions and registry:** `docs/differences.md`: the entry "A DELETE of a key with versions on a
+  bucket never versioned is not implemented" is replaced by what this task settles.
+  `docs/ceph-upstream-bugs.md` gains an entry if the first step finds radosgw's 204 leaves the key
+  served.
+- **Depends on:** V32. **PR:** one. **Brief:** about 25 lines.
+
 ## Order
 
 At most three implementers at once. A wave starts when the tasks it depends on have merged;
@@ -4789,7 +4861,7 @@ recordings land one at a time through the controller.
 | sweep | V32 | nothing: it changes no OLH code and can start at once |
 | after V25 | V33, V34, V35 | V25, whose read, wait, compare list and record V33 uses, whose entry read, compare and give-way record V34's link carries, and whose rule that a record keeps its OLH tag V35's placement rests on |
 | late | V36 | V25 merged |
-| after V32 | V41, then V38, then V37, then V39 | V32 merged, whose refusal, purge-scoped reference and differences entry all four change |
+| after V32 | V41, then V38, then V37, then V39; V42 beside them | V32 merged, whose refusal, purge-scoped reference and differences entry the four change |
 | after V33 | V40 | V33 merged |
 
 - V41, V38 and V37 all change the purge (`internal/driver/purge.go`) and the reference form V32
