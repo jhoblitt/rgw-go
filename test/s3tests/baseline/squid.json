@@ -4693,6 +4693,9 @@
     "s3tests.functional.test_s3::test_versioning_upload_part_copy_source_delete_marker_version": [
       {"outcome":"failed","source":"358477718367e91a9959ebdf33edfe527ab1f107","ceph_version":"19.2.7","recorded":"2026-11-12T18:03:33Z","runs":2,"unstable":false,"meta":{"deselect":"797e37178457","gateway":"radosgw","lc":"off","pytest_freeze":"86173d117f56"}}
     ],
+    "s3tests.functional.test_s3::test_versioning_version_id_with_underscore_missing": [
+      {"outcome":"passed","source":"e9eeb26f6c52f29bfe3dc67229c851b090c4b75d","ceph_version":"19.2.7","recorded":"2026-12-22T00:28:44Z","runs":2,"unstable":false,"meta":{"deselect":"aa8bcc4603b2","gateway":"radosgw","lc":"off","pytest_freeze":"20202734bd43"}}
+    ],
     "s3tests.functional.test_s3::test_versioning_write_version_id_ignored": [
       {"outcome":"error","source":"358477718367e91a9959ebdf33edfe527ab1f107","ceph_version":"19.2.7","recorded":"2026-11-12T18:03:33Z","runs":2,"unstable":false,"meta":{"deselect":"797e37178457","gateway":"radosgw","lc":"off","pytest_freeze":"86173d117f56"}}
     ]
