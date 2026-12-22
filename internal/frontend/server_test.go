@@ -196,7 +196,7 @@ func hijackNoDelay(got chan<- int) http.HandlerFunc {
 		conn, _, err := http.NewResponseController(w).Hijack()
 		Expect(err).NotTo(HaveOccurred())
 		defer func() { Expect(conn.Close()).To(Succeed()) }()
-		tc, ok := conn.(*net.TCPConn)
+		tc, ok := frontend.AcceptedConn(conn).(*net.TCPConn)
 		Expect(ok).To(BeTrue(), "the server's connection is %T", conn)
 		raw, err := tc.SyscallConn()
 		Expect(err).NotTo(HaveOccurred())

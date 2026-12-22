@@ -33,6 +33,7 @@ type Server struct {
 	tlsConfig *tls.Config
 	listeners []net.Listener
 	drain     time.Duration
+	linger    linger
 }
 
 // New builds the server for spec around h, which it wraps in spec's
@@ -48,7 +49,9 @@ type Server struct {
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_appmain.cc#L470-L472 at v20.2.4).
 // It logs once each key it does not apply.
 func New(spec Spec, h http.Handler) (*Server, error) {
-	s := &Server{spec: spec, handler: withDeadlines(h, spec.RequestTimeout), drain: DrainTimeout}
+	s := &Server{
+		spec: spec, handler: withDeadlines(h, spec.RequestTimeout), drain: DrainTimeout, linger: linger{time: lingerTime},
+	}
 	if hasTLSListener(spec) {
 		cfg, err := TLSConfig(spec)
 		if err != nil {
@@ -226,7 +229,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	g, gctx := errgroup.WithContext(ctx)
 	for _, l := range s.listeners {
 		g.Go(func() error {
-			if err := srv.Serve(l); !errors.Is(err, http.ErrServerClosed) {
+			if err := srv.Serve(framingListener{l, &s.linger}); !errors.Is(err, http.ErrServerClosed) {
 				return fmt.Errorf("serving on %s: %w", l.Addr(), err)
 			}
 			return nil
@@ -240,6 +243,7 @@ func (s *Server) Serve(ctx context.Context) error {
 		if shutdownErr := srv.Shutdown(drainCtx); shutdownErr != nil {
 			err = fmt.Errorf("draining: %w", shutdownErr)
 		}
+		s.linger.stopped.Store(true)
 		err = errors.Join(err, srv.Close())
 		stop()
 		return err
@@ -321,6 +325,7 @@ func (s *Server) httpServer(base context.Context, conns *sync.WaitGroup) *http.S
 		MaxHeaderValueCount: math.MaxInt,
 		Protocols:           &protocols,
 		BaseContext:         func(net.Listener) context.Context { return base },
+		ConnContext:         withFraming,
 		ConnState: func(_ net.Conn, state http.ConnState) {
 			switch state {
 			case http.StateNew:
