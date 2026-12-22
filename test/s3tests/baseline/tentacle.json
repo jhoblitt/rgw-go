@@ -29,7 +29,9 @@
     {"source":"7b27a2968cd94ca025e6886055b468b9961143f3","admitted":"additive"},
     {"source":"819cd62fea8c2f4825d02ad87a745547c324fd0b","admitted":"additive"},
     {"source":"e9eeb26f6c52f29bfe3dc67229c851b090c4b75d","admitted":"additive"},
-    {"source":"1d5ca0d1c9b9a7dbb47ddf5dd9d0c07a04fe1fbb","admitted":"additive"}
+    {"source":"1d5ca0d1c9b9a7dbb47ddf5dd9d0c07a04fe1fbb","admitted":"additive"},
+    {"source":"95ca6c5379a7082a0799dab00f5f1581d921e0d3","admitted":"additive"},
+    {"source":"a76dcf247b5ae7df7f23a1463e060224a65d731f","admitted":"additive"}
   ],
   "tests": {
     "s3tests.functional.test_headers::test_bucket_create_bad_authorization_empty": [
@@ -367,6 +369,9 @@
       {"outcome":"failed","source":"7cfa64a52af0070f454b0709cf76f3db03604c98","ceph_version":"20.2.4","recorded":"2026-10-19T22:10:25Z","runs":2,"unstable":false,"meta":{"deselect":"499666025fc3","gateway":"radosgw","pytest_freeze":"1a635f54c5a2"}},
       {"outcome":"failed","source":"4f4a1b6719e216485fd385f6b81170080f23f30b","ceph_version":"20.2.4","recorded":"2026-10-27T23:18:29Z","runs":2,"unstable":false,"meta":{"deselect":"94d276f54f1c","gateway":"radosgw","lc":"off","pytest_freeze":"83c73bf65850"}},
       {"outcome":"failed","source":"5018895083e1b46905afe412bfa91bd2f0f4f6e9","ceph_version":"20.2.4","recorded":"2026-11-11T00:03:52Z","runs":2,"unstable":false,"meta":{"deselect":"81d0d5265464","gateway":"radosgw","lc":"off","pytest_freeze":"f1f5b2da6f99"}}
+    ],
+    "s3tests.functional.test_headers::test_query_signature_and_arguments_disagree": [
+      {"outcome":"failed","source":"95ca6c5379a7082a0799dab00f5f1581d921e0d3","ceph_version":"20.2.4","recorded":"2026-12-22T01:28:08Z","runs":2,"unstable":false,"meta":{"deselect":"cfd2854f6ee4","gateway":"radosgw","lc":"off","pytest_freeze":"20202734bd43"}}
     ],
     "s3tests.functional.test_headers::test_sigv2_header_put_unsigned_meta_in_query": [
       {"outcome":"failed","source":"ab228b1b9f0dc8cbc52f6dcbc649519212421c8d","ceph_version":"20.2.4","recorded":"2026-10-15T15:48:33Z","runs":2,"unstable":false,"meta":{"deselect":"999e22cc41a0","gateway":"radosgw","pytest_freeze":"4b86ad0fbb95"}},
