@@ -89,7 +89,7 @@ var _ = BeforeSuite(func(ctx SpecContext) {
 	cephtest.ReadManifest(conf, &manifest)
 	// hack/rooket names each release's cluster; any other name is not one
 	// the harness brought up.
-	Expect(manifest.RooketName).To(Equal("rgw-go-"+manifest.Release), "the manifest's rooket cluster")
+	Expect(manifest.RooketName).To(Equal(cephtest.ClusterName(manifest.Release)), "the manifest's rooket cluster")
 	Expect(manifest.Users).NotTo(BeEmpty(), "the manifest lists no users")
 	Expect(manifest.Buckets).NotTo(BeEmpty(), "the manifest lists no buckets")
 

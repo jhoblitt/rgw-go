@@ -27,7 +27,7 @@ func libRun(ctx context.Context, body string, args ...string) (stdout, stderr st
 	Expect(err).NotTo(HaveOccurred())
 	cmd := exec.CommandContext(ctx, "bash", append([]string{
 		"-c",
-		`set -euo pipefail; script=spec; source "$0"; ` + body, lib,
+		`set -euo pipefail; script=spec; here=$(dirname "$0"); source "$0"; ` + body, lib,
 	}, args...)...)
 	var errOut strings.Builder
 	cmd.Stderr = &errOut
@@ -43,6 +43,23 @@ func libLines(ctx context.Context, body string, args ...string) []string {
 	Expect(err).NotTo(HaveOccurred(), "%s: %s", body, stderr)
 	return strings.Split(strings.TrimSuffix(out, "\n"), "\n")
 }
+
+var _ = Describe("use_release", func() {
+	DescribeTable("names the release's cluster", func(ctx SpecContext, suffix, want string) {
+		Expect(libLines(ctx, `export RGW_GO_CLUSTER=$1; use_release squid; echo "$ROOKET_NAME"`, suffix)).To(Equal([]string{want}))
+	},
+		Entry("by the release alone", "", "rgw-go-squid"),
+		Entry("ended by RGW_GO_CLUSTER", "c16", "rgw-go-squid-c16"),
+	)
+
+	DescribeTable("refuses an RGW_GO_CLUSTER that is no name", func(ctx SpecContext, suffix string) {
+		_, stderr, err := libRun(ctx, `export RGW_GO_CLUSTER=$1; use_release squid`, suffix)
+		Expect(err).To(HaveOccurred())
+		Expect(stderr).To(ContainSubstring("RGW_GO_CLUSTER is up to 16 lower-case letters and digits"))
+	},
+		Entry("a path", "../x"), Entry("an upper-case letter", "C16"), Entry("too long", strings.Repeat("a", 17)),
+	)
+})
 
 var _ = Describe("entity_options, the parity options rgw-go-up.sh sets on each gateway's entity", func() {
 	var parity []string

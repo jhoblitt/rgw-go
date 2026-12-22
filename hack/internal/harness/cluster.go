@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"time"
 )
 
@@ -18,11 +19,21 @@ type Cluster struct {
 	CallTimeout time.Duration
 }
 
+// Name is the cluster's rooket name, as hack/rooket/lib.sh gives it:
+// RGW_GO_CLUSTER, when set, ends it.
+func (c Cluster) Name() string {
+	name := "rgw-go-" + c.Release
+	if suffix := os.Getenv("RGW_GO_CLUSTER"); suffix != "" {
+		name += "-" + suffix
+	}
+	return name
+}
+
 // Env is the environment every rooket call takes: ROOKET_NAME names its
 // cluster, without which rooket falls back to a name derived from the working
 // directory.
 func (c Cluster) Env() []string {
-	return []string{"ROOKET_NAME=rgw-go-" + c.Release}
+	return []string{"ROOKET_NAME=" + c.Name()}
 }
 
 // Kubectl runs rooket's kubectl with args against the cluster, within

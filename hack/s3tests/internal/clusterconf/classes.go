@@ -195,8 +195,8 @@ func (c *Configurer) waitReload(ctx context.Context, rgw *radosgw) error {
 				"ceph service dump failed, so the service map could not be read: %w", seconds(c.SiteWait), last)
 		}
 		return fmt.Errorf("the radosgw did not finish reloading the committed period in %ds; restart it with "+
-			"'ROOKET_NAME=rgw-go-%s %s kubectl -n %s delete pod -l %s' and rerun once the service map lists it alone",
-			seconds(c.SiteWait), c.Cluster.Release, c.Cluster.Rooket, namespace, rgwSelector)
+			"'ROOKET_NAME=%s %s kubectl -n %s delete pod -l %s' and rerun once the service map lists it alone",
+			seconds(c.SiteWait), c.Cluster.Name(), c.Cluster.Rooket, namespace, rgwSelector)
 	})
 	if err != nil {
 		return err

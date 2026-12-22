@@ -400,7 +400,7 @@ func loadManifest() gate.Manifest {
 	expectPopulated(m)
 	// hack/rooket names each release's cluster; any other name is not one
 	// the harness brought up for this release.
-	Expect(m.RooketName).To(Equal("rgw-go-"+m.Release), "the manifest's rooket cluster")
+	Expect(m.RooketName).To(Equal(cephtest.ClusterName(m.Release)), "the manifest's rooket cluster")
 	for what, name := range map[string]string{
 		"Ceph version": m.CephVersion, "realm": m.Realm, "zonegroup": m.ZoneGroup, "zone": m.Zone,
 	} {

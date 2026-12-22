@@ -34,5 +34,6 @@ if [[ "${rooket}" == /* && "${rooket}" != /usr/local/bin/rooket ]]; then
 	mounts+=(-v "${here}/builder-rooket.sh:${rooket}:ro")
 fi
 env=(-e ROOKET_NAME)
+[[ -z "${RGW_GO_CLUSTER:-}" ]] || env+=(-e RGW_GO_CLUSTER)
 [[ -z "${RGW_GO_SERVICE_MAP+set}" ]] || env+=(-e RGW_GO_SERVICE_MAP)
 exec "${here}/../image/run.sh" --network=host "${mounts[@]}" "${env[@]}" -- "${release}" "$@"
