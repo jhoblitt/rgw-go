@@ -312,3 +312,6 @@
 # A SigV4 request that repeats x-amz-trailer, a CORS preflight included, is refused 400 InvalidArgument; radosgw reads the last instance alone and serves it (differences: "aws-chunked trailer sections are read line by line")
 ^s3tests\.functional\.test_headers::test_sigv4_trailer_list_repeated_header_refused$
 ^s3tests\.functional\.test_headers::test_sigv4_preflight_repeated_trailer_header_refused$
+
+# A query a SigV4 signature and the argument parser read differently is refused 400, on every signing route and unsigned; radosgw serves it (differences: "A query a signature and the arguments read differently")
+^s3tests\.functional\.test_headers::test_query_signature_and_arguments_disagree$
