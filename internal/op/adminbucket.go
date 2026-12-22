@@ -914,9 +914,18 @@ func (o *RemoveObjectAdmin) VerifyPermission(_ context.Context, r *Request) erro
 // read gives it on an unversioned bucket, though radosgw hands a name of
 // over about 2000 bytes to RADOS, which refuses it as too long; on a
 // versioned bucket radosgw writes a delete marker under any name RADOS
-// takes (docs/differences.md).
+// takes (docs/differences.md). The bucket is read past the store's cache: a
+// record from before versioning was enabled would destroy the object where the
+// bucket keeps it under a delete marker.
 func (o *RemoveObjectAdmin) Execute(ctx context.Context, r *Request) error {
-	rec, err := loadAdminBucket(ctx, r.Env, meta.UserID{}, o.Bucket)
+	if o.Bucket == "" {
+		return ErrInvalidArgument
+	}
+	tenant, name := splitBucket(o.Bucket, "")
+	rec, err := r.Env.Buckets.GetBucketUncached(ctx, tenant, name)
+	if errors.Is(err, ErrNoSuchBucket) {
+		return ErrNoSuchKey
+	}
 	if err != nil {
 		return err
 	}

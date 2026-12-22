@@ -30,6 +30,12 @@ func (s *Store) GetBucket(_ context.Context, tenant, name string) (*op.BucketRec
 	return copyBucket(&b.rec), nil
 }
 
+// GetBucketUncached implements op.BucketStore as GetBucket: the memory store
+// has no cache.
+func (s *Store) GetBucketUncached(ctx context.Context, tenant, name string) (*op.BucketRecord, error) {
+	return s.GetBucket(ctx, tenant, name)
+}
+
 // GetBucketInstance implements op.BucketStore.
 func (s *Store) GetBucketInstance(_ context.Context, id meta.BucketID) (*op.BucketRecord, error) {
 	s.mu.RLock()
@@ -39,6 +45,11 @@ func (s *Store) GetBucketInstance(_ context.Context, id meta.BucketID) (*op.Buck
 		return nil, fmt.Errorf("bucket instance %s: %w", id.ID, op.ErrNoSuchBucket)
 	}
 	return copyBucket(&b.rec), nil
+}
+
+// GetBucketInstanceUncached implements op.BucketStore as GetBucketInstance.
+func (s *Store) GetBucketInstanceUncached(ctx context.Context, id meta.BucketID) (*op.BucketRecord, error) {
+	return s.GetBucketInstance(ctx, id)
 }
 
 // CreateBucket implements op.BucketStore. The instance id has radosgw's

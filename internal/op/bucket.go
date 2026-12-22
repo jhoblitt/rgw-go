@@ -145,7 +145,14 @@ type ListObjectsResult struct {
 // the bucket index.
 type BucketStore interface {
 	GetBucket(ctx context.Context, tenant, name string) (*BucketRecord, error)
+	// GetBucketUncached is GetBucket read past the store's metadata cache, for
+	// a decision nothing undoes: a gateway that missed another's change keeps
+	// the old record cached until the entry expires.
+	GetBucketUncached(ctx context.Context, tenant, name string) (*BucketRecord, error)
 	GetBucketInstance(ctx context.Context, id meta.BucketID) (*BucketRecord, error)
+	// GetBucketInstanceUncached is GetBucketInstance as GetBucketUncached is
+	// GetBucket.
+	GetBucketInstanceUncached(ctx context.Context, id meta.BucketID) (*BucketRecord, error)
 	// CreateBucket writes the instance and the entry point exclusively, as
 	// RGWRados::create_bucket always does. When the name exists, Exclusive or
 	// not, it returns the EXISTING record together with ErrBucketAlreadyExists,

@@ -256,17 +256,18 @@ func (s *Store) refuseNamedElsewhere(ctx context.Context, b meta.BucketID) error
 // owner's list entry naming the instance goes first, so a removal that
 // stops between is completed by its retry, then the entry point, through
 // RemoveDanglingEntryPoint, under the version read; each failure is
-// returned.
+// returned. Both are read past the metadata cache, which can hold a miss of
+// an instance stored since, as by a metadata put that restores it.
 func (s *Store) removeEntryPointEntry(ctx context.Context, key string) error {
 	tenant, name, ok := entryPointKey(key)
 	if !ok {
 		return fmt.Errorf("bucket %q: %w", key, op.ErrNoSuchKey)
 	}
-	e, err := s.readEntryPoint(ctx, tenant, name)
+	e, err := s.readEntryPointFrom(ctx, tenant, name, true)
 	if err != nil {
 		return noSuchKey(err)
 	}
-	_, err = s.readInstance(ctx, e.ep.Bucket)
+	_, err = s.readInstanceFrom(ctx, e.ep.Bucket, true)
 	switch {
 	case err == nil:
 		return fmt.Errorf("bucket %s: its instance exists, so it is removed with the bucket: %w", key, op.ErrConcurrentModification)

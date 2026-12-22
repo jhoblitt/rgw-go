@@ -859,16 +859,19 @@ func sameConfig(a, b *op.BucketRecord) bool {
 // mark, and one that marks it first fails this rewrite. Then the instance
 // the entry point names must not exist, and the entry point is removed
 // under the version read, which a rename claiming the name after the read
-// fails. radosgw frees no such name (docs/differences.md, "Bucket link and
-// unlink write differently from radosgw").
+// fails. Each is read past the metadata cache, which can hold a miss of an
+// instance stored since: the entry point's version, which guards the removal,
+// does not move when an instance is stored. radosgw frees no such name
+// (docs/differences.md, "Bucket link and unlink write differently from
+// radosgw").
 func (s *Store) RemoveDanglingEntryPoint(ctx context.Context, tenant, name string) error {
-	e, err := s.readEntryPoint(ctx, tenant, name)
+	e, err := s.readEntryPointFrom(ctx, tenant, name, true)
 	if err != nil {
 		return err
 	}
 	if i, ok := op.DecodeRenameIntent(e.attrs); ok {
 		src := meta.BucketID{Tenant: i.SrcTenant, Name: i.SrcName, ID: e.ep.Bucket.ID}
-		old, gerr := s.GetBucketInstance(ctx, src)
+		old, gerr := s.rereadInstance(ctx, src)
 		switch {
 		case gerr == nil:
 			if _, live, lerr := s.liveRename(ctx, old); lerr != nil || live {
@@ -881,7 +884,7 @@ func (s *Store) RemoveDanglingEntryPoint(ctx context.Context, tenant, name strin
 			return gerr
 		}
 	}
-	_, err = s.GetBucketInstance(ctx, e.ep.Bucket)
+	_, err = s.readInstanceFrom(ctx, e.ep.Bucket, true)
 	switch {
 	case err == nil:
 		return op.ErrConcurrentModification

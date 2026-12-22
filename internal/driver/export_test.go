@@ -151,6 +151,13 @@ func RemoveInstance(s *Store, ctx context.Context, b meta.BucketID) error {
 	return s.removeInstance(ctx, b, nil)
 }
 
+// DropCachedInstance drops b's instance from s's metadata cache, as an eviction
+// does.
+func DropCachedInstance(s *Store, b meta.BucketID) {
+	o := s.instanceObj(b)
+	s.sysobj.cache.invalidateRemove(normalName(o.pool, o.oid))
+}
+
 // ReadEntryPoint is readEntryPoint for the external specs: the entry point
 // with the attrs and the version it was read with.
 func ReadEntryPoint(s *Store, ctx context.Context, tenant, name string) (meta.BucketEntryPoint, map[string][]byte, meta.ObjVersion, error) {

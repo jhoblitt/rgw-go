@@ -1177,8 +1177,9 @@ review and verified against the tree.
     way. A retry of the rename completes either. Without one, `DELETE
     /admin/bucket?bucket=<name>` frees such a name: it removes an entry
     point naming an instance that does not exist, under the version read,
-    and nothing else, unless the rename that reserved it, which the claim
-    records in the new name's entry point, is live, which answers 409
+    and nothing else, both read past the metadata cache, which can hold a miss
+    of an instance stored since, unless the rename that reserved it, which the
+    claim records in the new name's entry point, is live, which answers 409
     ConcurrentModification. It first rewrites that rename's old instance,
     when one is left, under the version read, so a retry of the rename that
     read it before fails, having changed nothing of the bucket. The old
@@ -1324,7 +1325,13 @@ review and verified against the tree.
   `max-size-kb=-1` among them, answer 400 and store nothing, with or
   without a body. The read-only `stats` of `GET /admin/bucket`, and the
   index check's `check-objects`, keep radosgw's reading.
-- **The other admin bucket routes differ from radosgw in three ways.**
+- **The other admin bucket routes differ from radosgw in four ways.**
+  - `DELETE /admin/bucket?object` reads the bucket past the metadata cache.
+    radosgw reads it through its cache
+    ([rgw_bucket.cc:170-209](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L170-L209),
+    [rgw_bucket.cc:171-210](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L171-L210)),
+    so a gateway holding the record from before versioning was enabled deletes
+    the object for good, where the bucket keeps it under a delete marker.
   - `DELETE /admin/bucket?object` and `GET /admin/bucket?policy&object=`
     answer 404 NoSuchKey for an object name no object can carry, empty,
     longer than 1024 bytes or not UTF-8, without reading RADOS. radosgw
@@ -1805,9 +1812,10 @@ review and verified against the tree.
     name that loads nothing, and an instance only while no entry point
     names it; either otherwise answers 409 ConcurrentModification, as
     removing it would leave a live bucket without its name or a name
-    without its bucket. A bucket a removal or a live rename holds answers
-    409 too. The entry point's removal unlinks the owner's list entry
-    first and returns each failure, where radosgw logs them and answers
+    without its bucket. Each removal reads both past the metadata cache. A
+    bucket a removal or a live rename holds answers 409 too. The entry point's
+    removal unlinks the owner's list entry first and returns each failure,
+    where radosgw logs them and answers
     200. On Tentacle an instance removal reads the instance and removes
     nothing, as radosgw's does (`driver/rados/rgw_bucket.cc:3062-3080` at
     v20.2.4).
