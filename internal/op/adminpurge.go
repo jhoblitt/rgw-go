@@ -59,9 +59,9 @@ type purge struct {
 // remove's abort_multiparts does, so the multipart namespace is never deleted
 // entry by entry, and refuses a bucket an object reached after the listing,
 // where radosgw's delete_bucket does not check. It skips the store's index
-// check, so a version no listing shows goes with the index as radosgw's purge
-// leaves it: the operator's way to remove a bucket whose index holds an entry
-// no request reaches.
+// check and removes the objects of a version no listing shows before its index
+// entry goes with the index, where radosgw's purge leaves them: the operator's
+// way to remove a bucket whose index holds an entry no request reaches.
 func removePurged(ctx context.Context, env *Env, rec *BucketRecord, owner *meta.Owner, bypass bool) error {
 	p := &purge{env: env, owner: owner}
 	return p.remove(ctx, rec, bypass)
@@ -169,8 +169,8 @@ func (p *purge) hold(ctx context.Context) (*BucketRecord, error) {
 // PurgeObjects, the versions the store recorded as left in no listing are
 // listed again (BucketStore.RelistUnlisted), however recent their records, so
 // that the purge removes them too, where radosgw's purge leaves their objects;
-// a failure there is logged and the purge goes on, leaving such a version as
-// radosgw's does.
+// a failure there is logged and the purge goes on, leaving such a version to
+// DeleteBucketPurged.
 func (p *purge) run(ctx context.Context, bypass bool) error {
 	env := p.env
 	if bypass {
