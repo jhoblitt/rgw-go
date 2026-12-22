@@ -6726,6 +6726,12 @@ rgw-go does the following.
   `rgw_max_put_param_size`'s default, 1 MiB, parses in about a tenth of a
   second, where radosgw v20.2.6 took 94 s for one in descending order. What
   the statement holds is the same.
+- **A policy ARN of any length is read.** radosgw's ARN expression uses stack
+  for each character, and one that is long enough ends the process: 874
+  characters in a Resource do on v20.2.6 (`docs/ceph-upstream-bugs.md`,
+  "radosgw's ARN regular expression uses stack for each character it
+  matches"). Go's regular expressions do not recurse, so `policy.ParseARN`
+  answers for an ARN of any length as it does for a short one.
 - **A stored IAM policy attr with bytes past its encoding fails the
   request.** radosgw decodes a user's or group's inline and managed policy
   attrs with the full-bufferlist decode, which aborts the process unless the

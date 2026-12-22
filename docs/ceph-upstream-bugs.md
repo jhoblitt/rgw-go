@@ -8111,6 +8111,55 @@ Every new entry adds its row to this table, in document order.
 - **Found:** phase 2 task S22, 2026-12-22, checking the cost of radosgw's
   sets against rgw-go's own scan.
 
+## radosgw's ARN regular expression uses stack for each character it matches
+
+- **Kind:** defect, security-relevant, in the release images' builds; the
+  code is unchanged through main at 8aa24c51928 (2026-10-30). Reproduced on a
+  running radosgw v20.2.6 and on v19.2.7's and v20.2.4's own
+  `rgw-policy-check`.
+- **Evidence:** the same at v19.2.7 and v20.2.4 unless marked.
+  - `ARN::parse` matches the whole text with `std::regex_match`
+    ([rgw_arn.cc:165-187](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_arn.cc#L165-L187)).
+    The matcher of the libstdc++ the release images are built with calls
+    itself for each character that `[^:]*` or `.*` takes, so the stack it
+    uses grows with the ARN's length. Not every libstdc++ does: GCC 11.5,
+    13.5 and 14.4 builds of the expression overrun a 512 KiB stack within
+    2,500 characters, and GCC 16.2.1's, which keeps its states on the heap,
+    matches 1 MiB on one.
+  - A policy's Resource and NotResource, and each AWS or Federated principal,
+    go through it, and nothing bounds their length before it does
+    ([rgw_iam_policy.cc:680-696](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L680-L696),
+    [rgw_iam_policy.cc:693-709](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L693-L709)). `parse_principal` matches an
+    ARN's resource a second time the same way
+    ([rgw_iam_policy.cc:538-543](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L538-L543),
+    [rgw_iam_policy.cc:548-553](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L548-L553)).
+  - The Beast frontend runs a request on a coroutine stack of 512 KiB
+    ([rgw_asio_frontend.cc:67](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_asio_frontend.cc#L67),
+    [rgw_asio_frontend.cc:68](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_asio_frontend.cc#L68)).
+  - Reproduced on a running radosgw v20.2.6: a PutBucketPolicy whose one
+    Resource is an ARN of 874 characters ends the process with SIGSEGV, and
+    one of 873 is accepted. Nothing is written to the log.
+  - Reproduced with `rgw-policy-check` from the quay.io/ceph/ceph images of
+    v19.2.7 and v20.2.4, on a policy of one resource `arn:aws:s3:::xxx...`:
+    with a 1 MiB stack it reads 1,000 characters and ends in SIGSEGV on
+    2,000; with 2 MiB, 3,000 and 4,000; with 8 MiB, 14,000 and 16,000. That
+    is about 530 bytes of stack a character. A principal
+    `arn:aws:iam::t:user/xxx...` of 16,000 ends it at 8 MiB too.
+- **Releases:** v19.2.7, v20.2.4 and v20.2.6. v19.2.8 and v21.2.2 have the
+  same `ARN::parse` and coroutine stack and were not run, and main has the
+  same expressions (8aa24c51928, 2026-10-30,
+  [rgw_arn.cc:179](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_arn.cc#L179)).
+- **rgw-go:** differs: Go's regular expressions do not recurse, so
+  `policy.Parse` reads an ARN of any length (`docs/differences.md`).
+- **Upstream:** [ceph/ceph#75600](https://github.com/ceph/ceph/pull/75600)
+  (open), for [#84810](https://tracker.ceph.com/issues/84810), moves these
+  expressions to `boost::regex`, whose matcher does not recurse: with Boost
+  1.90 they match 1 MiB on a 64 KiB stack. The PR adds a test of 1 MiB
+  fields. Neither it nor the issue mentions the stack, and a search on
+  2026-12-22 found no other report.
+- **Found:** phase 2 task S22, 2026-12-22, measuring the policy parser's cost
+  in long strings.
+
 ## radosgw aborts on a stored IAM policy attr with bytes past its encoding
 
 - **Kind:** defect, unfixed through main at 8aa24c51928 (2026-10-30).
