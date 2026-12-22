@@ -151,6 +151,13 @@ func RemoveInstance(s *Store, ctx context.Context, b meta.BucketID) error {
 	return s.removeInstance(ctx, b, nil)
 }
 
+// DropCachedEntryPoint drops the entry point of b's name from s's metadata
+// cache.
+func DropCachedEntryPoint(s *Store, b meta.BucketID) {
+	o := s.epObj(b.Tenant, b.Name)
+	s.sysobj.cache.invalidateRemove(normalName(o.pool, o.oid))
+}
+
 // DropCachedInstance drops b's instance from s's metadata cache, as an eviction
 // does.
 func DropCachedInstance(s *Store, b meta.BucketID) {

@@ -27,7 +27,9 @@ import (
 // listing of the zone's bucket metadata. A purge, which destroys what the other
 // name's owner holds, always pays it. The removal of an empty bucket pays it
 // only when the owner's list does not vouch for the bucket (listedUnderACL),
-// which costs one read. The list can vouch for a bucket with two names: the
+// which costs one read, and is checked twice: before the removal aborts an
+// upload, and once it has its claim, as a rename may have run in between. The
+// list can vouch for a bucket with two names: the
 // rename goes on when its removal of the entry fails, and the old owner's
 // CreateBucket of the name writes the entry again in radosgw
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L173-L190 at v19.2.7,
@@ -59,7 +61,7 @@ func (s *Store) refuseOtherNames(ctx context.Context, cur *op.BucketRecord, purg
 			}
 		}
 		slog.WarnContext(ctx, "a bucket rename that did not finish left the bucket's index and objects to two names, so it is not removed; "+
-			"retry the rename with radosgw-admin first: see docs/differences.md",
+			"see docs/differences.md for the ways out",
 			slog.String("bucket", b.Key()), slog.String("other", o.Key()))
 		return fmt.Errorf("bucket %s has an instance under another name, %s: %w", b.Key(), o.Key(), op.ErrNamedElsewhere)
 	}
@@ -151,8 +153,10 @@ func (s *Store) listedUnderACL(ctx context.Context, cur *op.BucketRecord) bool {
 // from one pass over the names of the zone's bucket metadata objects, which
 // hold the id: the entry point a rename writes names such an instance. One that
 // names b's own instance from another key, which only a metadata put of
-// radosgw's writes (putEntryPoint refuses it), is not found. A listing without b's own instance, which the caller has just read, is an
-// error, as it cannot be trusted for the others.
+// radosgw's writes (putEntryPoint refuses it), is not found. A name that does
+// not parse is no instance of b's and is passed over. A listing without b's own
+// instance, which the caller has just read, is an error, as it cannot be
+// trusted for the others.
 func (s *Store) otherNames(ctx context.Context, b meta.BucketID) (others []meta.BucketID, err error) {
 	sec := instanceSection{}
 	pool, err := s.pools.get(ctx, sec.pool(s))

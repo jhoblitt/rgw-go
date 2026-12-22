@@ -116,7 +116,8 @@ func (s *Store) getEntryPoint(ctx context.Context, key string) (op.MetadataEntry
 //     the instance, under the version read, before the entry point is written,
 //     so that a removal that was only slow finds it gone and stops. The
 //     instance is read past the metadata cache, as nothing of the entry point's
-//     write is guarded by it.
+//     write is guarded by it, and so are the entry point and the others that may
+//     load the bucket, which decide on what is refused.
 func (s *Store) putEntryPoint(ctx context.Context, key string, e op.MetadataEntry, opts op.PutMetadataOptions) error {
 	var ep meta.BucketEntryPoint
 	if err := decodeDoc(e.Data, &ep); err != nil {
@@ -132,7 +133,7 @@ func (s *Store) putEntryPoint(ctx context.Context, key string, e op.MetadataEntr
 	if err := op.RefuseNUL("the entry point", ep.Bucket.ID, ep.Bucket.Marker, ep.Owner.String()); err != nil {
 		return err
 	}
-	old, err := s.readEntryPoint(ctx, tenant, name)
+	old, err := s.readEntryPointFrom(ctx, tenant, name, true)
 	switch {
 	case errors.Is(err, op.ErrNoSuchBucket):
 		old = nil
@@ -240,7 +241,8 @@ func (s *Store) takeClaimed(ctx context.Context, in *instance) error {
 // refuseNamedElsewhere is ErrBucketAlreadyExists when an entry point under
 // another name than b's loads b's id, read from every page of the bucket
 // section's listing. One that cannot be read refuses too, as what it names
-// cannot be told; one gone since the listing is skipped.
+// cannot be told; one gone since the listing is skipped. Each is read past the
+// metadata cache, which can hold a miss of a name a rename has given since.
 func (s *Store) refuseNamedElsewhere(ctx context.Context, b meta.BucketID) error {
 	marker := ""
 	for {
@@ -253,7 +255,7 @@ func (s *Store) refuseNamedElsewhere(ctx context.Context, b meta.BucketID) error
 			if tenant == b.Tenant && name == b.Name {
 				continue
 			}
-			e, err := s.readEntryPoint(ctx, tenant, name)
+			e, err := s.readEntryPointFrom(ctx, tenant, name, true)
 			switch {
 			case errors.Is(err, op.ErrNoSuchBucket):
 				continue

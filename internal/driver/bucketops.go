@@ -788,6 +788,12 @@ func (s *Store) deleteBucket(ctx context.Context, rec *op.BucketRecord, hold op.
 		if cur, lerr = s.claimRemoval(ctx, cur); lerr != nil {
 			return lerr
 		}
+		// Again, as a rename of radosgw's heeds no claim and may have run since
+		// the first check. Before the count, which is to be the later of the two.
+		if oerr := s.refuseOtherNames(ctx, cur, false); oerr != nil {
+			s.dropClaim(context.WithoutCancel(ctx), cur)
+			return oerr
+		}
 		if cerr := s.checkIndexCount(ctx, cur, listed); cerr != nil {
 			s.dropClaim(context.WithoutCancel(ctx), cur)
 			return cerr
