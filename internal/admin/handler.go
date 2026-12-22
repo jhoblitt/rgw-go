@@ -232,7 +232,7 @@ func (h *Handler) serve(ctx context.Context, w *responseWriter, req *http.Reques
 		return
 	}
 	q, err := ParseRequest(uri, h.cfg.Prefix, r.RawQuery)
-	r.Query = q.Args.values()
+	r.Query = q.Args.Values()
 	if err != nil {
 		WriteError(ctx, w, r, st.q, err)
 		return
@@ -301,9 +301,9 @@ func (h *Handler) serve(ctx context.Context, w *responseWriter, req *http.Reques
 	}
 }
 
-// values is the arguments as op.Request's Query holds them, the "rgwx-"
+// Values is the arguments as op.Request's Query holds them, the "rgwx-"
 // names included.
-func (a Args) values() url.Values {
+func (a Args) Values() url.Values {
 	v := make(url.Values, len(a.vals)+len(a.sys))
 	for _, m := range []map[string]string{a.vals, a.sys} {
 		for name, val := range m {
