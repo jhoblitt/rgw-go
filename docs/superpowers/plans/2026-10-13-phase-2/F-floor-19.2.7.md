@@ -2702,8 +2702,8 @@ holds"). The first by reading, not run; the second run on the emulator; the thir
     the instance again past the cache before each listing page and stops when either names another
     owner, so at most one page of objects, `purgePage`, goes after the link. The instance alone does
     not bound radosgw's chown, which writes the entry point first and the instance last, under the
-    version it loaded ([v19.2.7](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L709-L750),
-    [v20.2.4](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L727-L768)):
+    version it loaded ([v19.2.7](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L704-L750),
+    [v20.2.4](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L722-L768)):
     the claim can defeat the second write, and the instance then names the old owner to the end.
 - **Behaviour:**
   1. Every admin removal that purges, by user or by bucket, with `purge-objects` or `bypass-gc`,
@@ -2758,6 +2758,83 @@ holds"). The first by reading, not run; the second run on the emulator; the thir
 - **Depends on:** "decide lifecycle's actions on the bucket record RADOS holds" merged, for the
   uncached read. **PR:** one, or two with Behaviour 6 apart. **Brief:** about 40 lines.
 
+### Task F53: driver, a purge retried after a death mid-removal leaves no object
+
+Found by F52's adversarial review on 2026-12-22, run on the emulator on both releases, on main as
+well as on F52's branch.
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `deleteBucket` (`internal/driver/bucketops.go`); the version removal and its replay
+  (`internal/driver/olh.go`, `internal/driver/delete_versioned.go`); `PurgeObjects` and
+  `purgeEntries` (`internal/op/adminpurge.go`); `RemoveDamagedVersions`
+  (`internal/driver/damaged_version.go`); their specs; `docs/differences.md`.
+- **Security boundary:** no: it leaks the space of data the admin asked to destroy. A review
+  rereads the OLH steps.
+- **Why,** mechanism only. Removing a version takes several writes across the index and the data
+  pool. A purge that dies between two of them leaves a version's head, or the key's OLH head, that
+  no listing shows any more. The retry lists nothing for it, `DeleteBucketPurged` skips the index
+  check by design, and the index that still knew of it goes with the bucket. One or two objects
+  stay in the data pool, which no request reaches.
+  - Two versions of one key, the purge ended at each of its writes: three of them leave objects, the
+    6th to the 8th of the writes F52's review counted (the 5th to the 7th on main).
+  - `RemoveDamagedVersions` ended after its first write leaves the same.
+- **Behaviour:**
+  1. A purge retried after a death at any write of a version's removal leaves no data object of the
+     bucket, or answers an error that keeps the bucket.
+  2. What finds the leftovers is the index the purge is about to drop: a pending OLH log, a
+     pending removal, an instance entry no listing shows. No pass over the data pool.
+  3. An entry no request can finish still does not keep the bucket from being removed ("A bucket
+     delete refuses a bucket whose index counts an entry no listing shows"); it is logged with the
+     object it names.
+  4. A purge of a bucket without leftovers pays at most one index read a shard more.
+- **Seams:** none new; the finish belongs before `DeleteBucketPurged` drops the index, under the
+  purge's hold.
+- **Specs:** on both releases, against the emulator:
+  - a purge of a key with two versions ended at each write to the index and to the data pool, then
+    retried by name and by user: no data, index or bucket left;
+  - the same for a delete marker, for a null version under an OLH head, and with `bypass-gc`;
+  - `RemoveDamagedVersions` ended at each index write, then a purge: the same.
+  Deliberate breaks: the finish skipped; the finish run after the index goes. Each fails its spec.
+- **s3-tests (PP-19):** none: the defect needs a gateway that dies between two RADOS writes.
+- **Exclusions and registry:** `docs/differences.md`, the admin purge entries. Look for radosgw's
+  own form of it and register it if its purge has it.
+- **Depends on:** F52 merged, all three of its parts. **PR:** one. **Brief:** about 25 lines.
+
+### Task F54: op and driver, a purge leaves a bucket another name loads
+
+Found on 2026-12-22 while F52's second review was fixed, run on the emulator on both releases on
+F52's branch; main's purge reads the same records and has it too, by reading.
+
+- **Layer:** op and driver. **Cluster:** no.
+- **Files:** `removePurged` (`internal/op/adminpurge.go`); `refuseNamedElsewhere`
+  (`internal/op/adminbucket.go`); `deleteBucket` (`internal/driver/bucketops.go`); their specs;
+  `docs/differences.md`.
+- **Security boundary:** yes: it destroys another owner's bucket.
+- **Why,** mechanism only. radosgw's rename writes the bucket's instance and entry point under the
+  new name before it removes the old ones, all with one bucket id
+  ([v19.2.7](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L1137-L1183),
+  [v20.2.4](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L1288-L1334)).
+  One that stops between leaves both names loading one index. Neither old record changed, so a
+  purge by the old name judges them its own and removes the objects and the index that the new
+  name's owner holds. A removal of an empty bucket by the old name takes the new name's index.
+- **Behaviour:**
+  1. A purge, and a removal of an empty bucket, whose id another entry point loads answers 409
+     ConcurrentModification with nothing deleted, and so does one that cannot tell.
+  2. The check reads every entry point of the zone, as a link by id does, so its cost is measured
+     on a zone of many buckets before it is put on the S3 bucket delete. If it is too dear there,
+     the admin purges alone make it, and `docs/differences.md` says so.
+  3. A rename that starts after the check still costs no more than the page in hand once it takes
+     the old name; one that stops before that is the window left, which the docs state.
+- **Seams:** `refuseNamedElsewhere` serves the link and the purge.
+- **Specs:** on both releases, against the emulator: radosgw's rename stopped after each of its
+  writes, then the purge by the old name, with `bypass-gc`, and by the old owner's removal: every
+  object and the index left, and the new name listing them; a listing that fails: refused.
+  Deliberate break: the check skipped.
+- **s3-tests (PP-19):** none: the state needs a stopped radosgw-admin.
+- **Exclusions and registry:** the known gap in `docs/differences.md` goes; the registry's entry on
+  radosgw's failed rename gets the purge by the old name.
+- **Depends on:** F52 merged, all three of its parts. **PR:** one. **Brief:** about 25 lines.
+
 ## Order
 
 | Wave | Tasks | Waits for |
@@ -2773,6 +2850,8 @@ holds"). The first by reading, not run; the second run on the emulator; the thir
 | late sweep | F49, F50 | F41 merged |
 | late sweep | F51 | F21 merged |
 | late sweep | F52 | C13's uncached recheck merged; not beside V28, which adds to the same store interface |
+| late sweep | F53 | F52 merged; not beside a V task that changes the OLH steps |
+| late sweep | F54 | F52 merged; not beside F53, which changes the same removal |
 
 F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
 controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so
@@ -2791,7 +2870,8 @@ to F27, F30, F31 and F33 get adversarial review, and so do F39, whose value a cl
 F30's own boundary, F44, whose target a client chooses, and F45, which is an authorization rule;
 F36 to F38 and F40 do not, since no request writes the records they decode or chooses what the
 listing holds. F52 was numbered on 2026-12-21 from C13's sweep of the decisions that rest on a
-cached bucket record, and gets adversarial review.
+cached bucket record, and gets adversarial review. F53 and F54 were numbered on
+2026-12-22 from F52's adversarial review.
 
 ## Defects
 
