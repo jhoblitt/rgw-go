@@ -491,7 +491,7 @@ var _ = Describe("DeleteObject and DeleteObjects over the RADOS store on a bucke
 				ac.set(func(w *radosclient.WriteOp, send sendFunc) (uint64, error) {
 					compared := false
 					for _, st := range w.Steps() {
-						if _, ok := st.(*radosclient.OmapCmpStep); ok {
+						if comparesEntry(st) {
 							compared = true
 						}
 					}

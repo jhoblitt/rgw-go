@@ -1159,8 +1159,7 @@ var _ = Describe("the versioned link and unlink", func() {
 					compared := 0
 					for _, w := range c.WritesTo(rookIndexPool, "", shard) {
 						if callsMethod(w.Steps(), "bucket_prepare_op") && slices.ContainsFunc(w.Steps(), func(st radosclient.Step) bool {
-							_, ok := st.(*radosclient.OmapCmpStep)
-							return ok
+							return comparesEntry(st)
 						}) {
 							compared++
 						}
@@ -1339,7 +1338,7 @@ var _ = Describe("the versioned link and unlink", func() {
 			c.ResetCounters()
 			Expect(unlink(ctx, "v1", driver.OLHUnlink{})).To(Succeed())
 			Expect(c.Reads(testDataPool, "", olhHeadOID(version("")))).To(Equal(2), "one head read an attempt")
-			Expect(c.Reads(rookIndexPool, "", shard)).To(Equal(2), "the replay's log read and its removal's read of v1's instance entry: unlink_obj_instance reads no OLH entry to repair")
+			Expect(c.Reads(rookIndexPool, "", shard)).To(Equal(3), "the refused attempt's look for the OLH entry its unlink requires, the replay's log read and its removal's read of v1's instance entry")
 			settled(shard, "v2", "v2")
 		})
 
@@ -1522,7 +1521,7 @@ var _ = Describe("the versioned link and unlink", func() {
 				Expect(unfinished).To(BeFalse(), "no tail is left to run")
 				trims := 0
 				for _, w := range c.WritesTo(rookIndexPool, "", shard) {
-					if execStep(w.Steps()[2]).Method == "bucket_trim_olh_log" {
+					if callsMethod(w.Steps(), "bucket_trim_olh_log") {
 						trims++
 					}
 				}

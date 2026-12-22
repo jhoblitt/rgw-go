@@ -100,8 +100,7 @@ func (h *writeHooks) around(op *radosclient.WriteOp, send sendFunc) (uint64, err
 func removalPrepareKey(w *radosclient.WriteOp) (string, bool) {
 	steps := w.Steps()
 	if !slices.ContainsFunc(steps, func(st radosclient.Step) bool {
-		_, ok := st.(*radosclient.OmapCmpStep)
-		return ok
+		return comparesEntry(st)
 	}) {
 		return "", false
 	}
@@ -273,8 +272,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 	// it read.
 	relinks := func(w *radosclient.WriteOp) bool {
 		return callsMethod(w.Steps(), "bucket_link_olh") && slices.ContainsFunc(w.Steps(), func(st radosclient.Step) bool {
-			_, ok := st.(*radosclient.OmapCmpStep)
-			return ok
+			return comparesEntry(st)
 		})
 	}
 	// resetPrepare takes the prepare ADD of version instance, the one a
@@ -2456,8 +2454,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 			})
 			ac.set(func(w *radosclient.WriteOp, send sendFunc) (uint64, error) {
 				if callsMethod(w.Steps(), "bucket_prepare_op") && slices.ContainsFunc(w.Steps(), func(st radosclient.Step) bool {
-					_, ok := st.(*radosclient.OmapCmpStep)
-					return ok
+					return comparesEntry(st)
 				}) {
 					x := s.NewIndexOpForTest(rec, version("v2"), fmt.Sprintf("changer-%d", len(changers)))
 					changers = append(changers, x)

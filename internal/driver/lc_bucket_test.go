@@ -1538,8 +1538,7 @@ var _ = Describe("the lifecycle bucket pass", func() {
 					defer GinkgoRecover()
 					steps := w.Steps()
 					relink := callsMethod(steps, "bucket_link_olh") && slices.ContainsFunc(steps, func(st radosclient.Step) bool {
-						_, ok := st.(*radosclient.OmapCmpStep)
-						return ok
+						return comparesEntry(st)
 					})
 					mu.Lock()
 					unlink := !refused && callsMethod(steps, "bucket_unlink_instance")
@@ -1595,8 +1594,7 @@ var _ = Describe("the lifecycle bucket pass", func() {
 				defer GinkgoRecover()
 				steps := w.Steps()
 				relink := callsMethod(steps, "bucket_link_olh") && slices.ContainsFunc(steps, func(st radosclient.Step) bool {
-					_, ok := st.(*radosclient.OmapCmpStep)
-					return ok
+					return comparesEntry(st)
 				})
 				mu.Lock()
 				unlink := !refused && callsMethod(steps, "bucket_unlink_instance")

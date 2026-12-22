@@ -14384,6 +14384,97 @@ does the following.
   whose outcome is unknown, it answers as after a refused one: the delete
   succeeds, and the head and the entry stay, with the log that names the
   clear, until a later write or delete of the key replays it.
+- **A key whose OLH entry a failed clear took is repaired where that is
+  provably safe.** The clear above leaves a version whose write answered
+  success stored and listed, and the key without an OLH entry: a GET answers
+  404, and the next write is listed behind the older version. radosgw leaves
+  it so, and `radosgw-admin bucket check olh --fix` passes over it. rgw-go
+  links the version again (`healOLH`, `internal/driver/olh_heal.go`), but
+  only where what it reads proves that the version is current and that nobody
+  deleted it. An unlink on such a key changes neither index entry of the
+  version, and another clear can take the log that names it, so the index
+  alone does not prove that.
+  - It repairs a key that lists one version, a named one or a delete marker,
+    flagged current, with no OLH entry, no plain entry and no index op
+    pending, while the version is younger than a quarter of
+    `rgw_olh_pending_timeout_sec`, fifteen minutes by default. Until then the
+    OLH head still carries the pending attr of any op that followed the
+    version's link. A head that names the version must carry none. One that
+    does not must carry one, its writer's own, which is told by its time: at
+    most two seconds after the version's mtime, where radosgw and rgw-go
+    both begin the link three or four RADOS ops after they take the mtime. A
+    version of data must have its head.
+  - That rests on two assumptions. The gateways' clocks are less than three
+    eighths of the timeout apart, twenty-two and a half minutes by default.
+    And every gateway of the zone has about the same
+    `rgw_olh_pending_timeout_sec`: one set shorter expires the attr of a
+    delete sooner than the others allow for. Where either fails, and
+    radosgw's clear has failed on the key a second time after a radosgw
+    deleted the version, a repair can bring the deleted version back. A
+    delete begun within the two seconds, after its version's writer had
+    canceled its own attr, can be taken for that writer in the same way.
+  - The repair is the class's own link, sent once, under the op tag of that
+    attr, in an op that asserts the version the shard was read at. Any write
+    of the shard since refuses it, a reshard's included, and it then leaves
+    the key to the next request.
+  - Every other key is left as it is and answers as it would with no repair:
+    a null version or null delete marker; a key listing two versions, such as
+    one radosgw wrote after the loss; one a null PUT or null DELETE has
+    reached since, whose version is then listed twice; one with an OLH entry;
+    one where another op has begun and not finished; and an older one.
+  - A DELETE by version id of the one version the key lists needs no such
+    proof, since the version goes either way. It links the version again,
+    whatever its age and the head's attrs, and then unlinks it, so that
+    nothing stays listed. radosgw removes the version and leaves its list
+    entry, which makes a later version undeletable (docs/ceph-upstream-bugs.md,
+    "[cls_rgw's unlink of a version fails when the next one listed has no
+    instance entry](ceph-upstream-bugs.md#cls_rgws-unlink-of-a-version-fails-when-the-next-one-listed-has-no-instance-entry)").
+    A gateway that stops between the two leaves the version current, its
+    delete unanswered, until the client deletes it again. Where the index
+    cannot be read or the link fails, the DELETE answers that error and
+    removes nothing.
+  - It runs in a PUT, a delete marker's DELETE or a DELETE by version id that
+    finds the OLH entry gone, and in a read that finds nothing behind a head
+    with exactly one pending attr. A read repairs before the request's
+    policy is evaluated, as the replay of a pending modification does, so a
+    request refused afterwards may cause it.
+  - A key that is whole costs nothing more: a link and an unlink compare the
+    OLH entry in the op they already send, and a read of a key whose head has
+    no pending attr sends nothing. On a key that cannot be repaired, a GET costs up
+    to four reads more and no write, and a PUT up to four reads and one
+    refused op (`internal/driver/olh_heal_test.go` pins each state): two
+    reads of the index shard, one of the OLH head, and one of the version's
+    head. The listing is read for two entries, however many versions the key
+    has. A DELETE by version id costs up to five reads and one refused op
+    where it does not link the version again, the fifth being its last look
+    for the version, and otherwise a link and its replay beside the delete.
+  - Where a DELETE by version id does not link the version again, on a key
+    that lists two versions, or whose version has an index op pending or is
+    not in the index as the list has it, it removes the version as radosgw
+    does. The list entry then stays with nothing stored behind it, and with
+    radosgw's effect on the version listed above it, until an operator
+    removes it: no Squid or Tentacle command does, and `radosgw-admin
+    bucket check orphan`, at main 88a4e9aae9b
+    ([ceph/ceph#67864](https://github.com/ceph/ceph/pull/67864)), does. When
+    another writer links the version again before the delete's replay, the
+    version stays stored and the driver reports a lost race. DeleteObject
+    answers that 204, as any delete that lost one, and DeleteObjects names
+    the key among its errors.
+  - `DELETE versionId=null` of a lost null version answers 204 and the
+    version stays: the class finds no null version without the version marker
+    the clear took, and S3 answers 204 for a version that is not there.
+    radosgw answers the same.
+  - A head whose writer died, or whose link was taken, keeps that writer's
+    pending attr, and a delete of the key's last version then leaves the head
+    until a later request finds the attr expired. Its bucket can be deleted
+    before that, and the head then outlives it, as it does with radosgw. A
+    repair leaves no such head: its replay takes the attr.
+- **A replay carries out a removal over a stale listing.** Where a delete by
+  version id found the OLH entry gone, the version stays listed: at an epoch
+  above the entry the class made for the delete, or beside an entry that
+  names no version, neither of which a version linked since can be. rgw-go's replay otherwise keeps a version it finds listed
+  again; there it removes it (`staleListing`, `internal/driver/olh.go`), as
+  radosgw's does.
 - **A replay compares each link with the epoch of the last link it took.**
   At both floors `apply_olh_log` compares every LINK_OLH it replays with
   the epoch it decoded once from the head's `olh.ver`, and takes one whose
@@ -18717,7 +18808,9 @@ the correct S3 result, in RADOS state radosgw reads as its own.
   - The noncurrent versions and expired delete markers of a key whose OLH
     entry is missing from the index stay, with one warning for the key at
     each pass (`lcBucket.leaveKey`, `internal/driver/lc_order.go`), until
-    plan task C18 repairs such a key. radosgw's unlink of any version there
+    a request repairs the key, which only a key with one version allows ("A
+    key whose OLH entry a failed clear took is repaired where that is
+    provably safe"). radosgw's unlink of any version there
     takes it for the current one and promotes the version below it, or ends
     the key
     ([cls_rgw.cc:1903-1914](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1903-L1914),

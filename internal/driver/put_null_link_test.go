@@ -255,7 +255,7 @@ var _ = Describe("the first link of a write of the null version", func() {
 		Expect(len(ws)).To(BeNumerically(">", i), "link op %d", i)
 		n := 0
 		for _, st := range ws[i].Steps() {
-			if _, ok := st.(*radosclient.OmapCmpStep); ok {
+			if comparesEntry(st) {
 				n++
 			}
 		}
