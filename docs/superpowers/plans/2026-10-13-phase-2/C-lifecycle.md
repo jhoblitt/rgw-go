@@ -956,8 +956,11 @@ the controller's ruling that splits C10 (C-D16).
 - **Behaviour:** each case runs one way and then the other, on one zone, on both releases:
   1. a lifecycle configuration with Filter, And of tags, sizes, Noncurrent and Newer, Abort
      and Transition, PUT through one gateway: GET through the other is byte-identical XML,
-     `user.rgw.lc` is byte-identical, and `radosgw-admin lc list` shows the entry on the
-     same shard; DELETE through the other removes both;
+     `user.rgw.lc` is byte-identical, `radosgw-admin lc list` shows the entry, and the entry
+     is on the same shard, read from the `lc.N` index objects: v19.2.7's `lc list` names the
+     shard ([rgw_admin.cc:8853-8868](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_admin.cc#L8853-L8868)),
+     v20.2.4's does not ([radosgw-admin.cc:9372-9385](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/radosgw-admin/radosgw-admin.cc#L9372-L9385));
+     DELETE through the other removes both;
   2. PutObjectLockConfiguration through one and GetObjectLockConfiguration through the other,
      with identical `obj_lock` bytes; a CreateBucket with lock through either reads as
      versioned with lock through the other;
