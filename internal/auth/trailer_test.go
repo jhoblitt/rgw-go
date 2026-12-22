@@ -177,6 +177,23 @@ var _ = Describe("chunkedReader, trailers", func() {
 		Entry("not from a nameless line, for which a trailing comma lists nothing", "x-amz-checksum-crc32c,", ":sOO8/Q==\r\n"),
 	)
 
+	// The canonical trailers hold a value as sent, where the canonical headers
+	// fold it.
+	It("covers a trailer's value with its white space unfolded", func(ctx SpecContext) {
+		stream, final := signedHello(ctx)
+		for line, want := range map[string]error{"x-amz-meta-a: b  c": nil, "x-amz-meta-a: b c": op.ErrSignatureDoesNotMatch, "x-amz-meta-a:b  c": op.ErrSignatureDoesNotMatch} {
+			signed := withTrailer(stream, line+"\r\nx-amz-trailer-signature:"+trailerSig(final, "x-amz-meta-a: b  c\n")+"\r\n\r\n")
+			r := chunkedFor(bytes.NewReader(signed), trailerSignedClass, 5, "x-amz-meta-a")
+			_, err := io.ReadAll(r)
+			if want != nil {
+				Expect(err).To(MatchError(want), line)
+				continue
+			}
+			Expect(err).NotTo(HaveOccurred(), line)
+			Expect(ask(r, "x-amz-meta-a")).To(Equal(trailerAnswer{" b  c", true}))
+		}
+	})
+
 	It("does not validate the checksum value and ignores a trailer on the plain streaming form", func(ctx SpecContext) {
 		stream, final := signedHello(ctx)
 		const wrongCRC = "x-amz-checksum-crc32c:AAAAAA==\r\n"

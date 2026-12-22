@@ -96,6 +96,59 @@ func collapseSpace(s string) string {
 	return b.String()
 }
 
+// decidingHeaders are the headers outside x-amz- held to foldedInSignature's
+// rule: a run of white space, or a space at the end, has a handler or the
+// authorizer decide otherwise.
+var decidingHeaders = map[string]bool{
+	// "*" with a space after it is no wildcard, and a date's fraction is
+	// scaled by the white space in it.
+	"if-match": true, "if-none-match": true, "if-modified-since": true, "if-unmodified-since": true,
+	// An open range's end, once a space follows it, is byte 0.
+	"range": true,
+	// A CORS rule compares each whole.
+	"origin": true, "access-control-request-method": true,
+	// aws:SecureTransport is a comparison with "https", and aws:SourceIp
+	// takes no address with a space after it.
+	"x-forwarded-proto": true, "x-forwarded-for": true,
+	// A StringEquals on aws:Referer, a Deny's included, matches one value and
+	// not the other, and a URI holds no raw space.
+	"referer": true,
+}
+
+// foldedInSignature reports whether a signature over the header name, in
+// lower case, covers another value of it than v, the one its reader is given:
+// collapseSpace writes v otherwise in the canonical headers, and name is an
+// x-amz- header that is not exempt or one of decidingHeaders. SigV4 leaves
+// every other header to the client to sign or not, and one a client did sign
+// is served as sent; docs/differences.md lists what that leaves open.
+func foldedInSignature(name, v string) bool {
+	return (strings.HasPrefix(name, "x-amz-") || decidingHeaders[name]) && collapseSpace(v) != v && !foldExempt(name, v)
+}
+
+// foldExempt lists the headers of foldedInSignature's rule served with white
+// space their signature folds. A header is exempt only where no answer
+// depends on the fold; an x-amz- header added to rgw-go later is held to the
+// rule until it is listed here.
+func foldExempt(name, v string) bool {
+	switch name {
+	case "if-modified-since", "if-unmodified-since",
+		"x-amz-copy-source-if-modified-since", "x-amz-copy-source-if-unmodified-since", "x-amz-if-match-last-modified-time":
+		// asctime's form puts two spaces before a one-digit day, and
+		// op.ParseHTTPTime takes any run for one in each form that begins
+		// with a day's name. Its ISO 8601 form scales a fraction by its
+		// length, white space included, so a value in it is not exempt.
+		return v != "" && isAlnum(v[0]) && !isDigit(v[0])
+	case trailerListHeader:
+		// op.TrailerNames gives one list of names for a value and its fold,
+		// but for a run inside a name, which is then no checksum's.
+		return true
+	}
+	// User metadata is stored and returned, and chooses nothing. A run in it
+	// is text its client means to keep, so its length is left unsigned, as
+	// radosgw leaves it (docs/differences.md).
+	return strings.HasPrefix(name, "x-amz-meta-")
+}
+
 // isBase64Charset is is_base64_for_content_md5 over every byte: an
 // alphanumeric, whitespace, '+', '/' or '='.
 func isBase64Charset(s string) bool {

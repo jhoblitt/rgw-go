@@ -4144,6 +4144,94 @@ crypto/tls and net/url ones go1.27.1's.
   - The browser-upload form's fields, which are no query, and the metrics
     listener, which authenticates nothing and has no arguments a signature
     covers, are not checked.
+- **A signed header whose signature covers another value of it.** SigV4's
+  canonical headers hold a value with the white space at its ends trimmed and
+  each run inside it shortened to the run's first character, while a handler
+  reads the header as sent, so one signature covers `/b/a b` and `/b/a  b` in
+  `x-amz-copy-source`. rgw-go answers `400 InvalidArgument`, naming the header
+  and not its value, to a SigV4 request, by header, presigned or aws-chunked,
+  that signs an `x-amz-` header whose value the canonical headers write
+  otherwise, or one of the headers named below. It does so on both releases, for the S3 and the Admin Ops API, in
+  the verifier, before any op runs. radosgw serves the value as sent
+  (`docs/ceph-upstream-bugs.md`, "radosgw's SigV4 canonical headers fold runs
+  of spaces the handlers read as sent").
+  - A copy source and a tag set have another spelling: a space
+    percent-encoded, as Amazon S3 documents both headers, is no white space to
+    the canonical headers, so every key and tag stays reachable. A grant
+    header is not decoded; a grantee whose id holds a run can be named in an
+    ACL document in the body.
+  - The value judged is a repeated header's last, the one both the signature
+    and the handlers take. Its end counts as well as its inside: net/http
+    strips the white space around a value, but a blank continuation line after
+    it leaves the value ending in a space. radosgw's frontend drops that space
+    too, so it serves such a value trimmed where rgw-go refuses it.
+  - These headers are served with such a value:
+    - `x-amz-meta-*`, which is stored and returned as sent, as on radosgw. A
+      run there is text its client means to keep, and it chooses nothing. The
+      length of a run in stored metadata therefore stays unsigned.
+    - `x-amz-copy-source-if-modified-since`,
+      `x-amz-copy-source-if-unmodified-since` and
+      `x-amz-if-match-last-modified-time` in a form that begins with a day's
+      name. asctime's puts two spaces before a one-digit day, and the parser
+      takes any run for one. An ISO 8601 value there is refused like any
+      other, since its parser scales a fraction of a second by the fraction's
+      length, white space included.
+    - `x-amz-trailer`, whose reader gives one list of names for both values.
+
+    An attr a write keeps from one of them holds it as sent, as on radosgw.
+  - A request that leaves an `x-amz-` header unsigned is still refused 403
+    AccessDenied, and a copy source that does not parse keeps the 400 it gets
+    before authentication.
+  - SigV2 signs each value as sent, an anonymous request signs nothing, and a
+    browser upload's policy signs no header, so none of them is refused.
+  - Outside `x-amz-` a SigV4 signature need not cover a header, and an
+    unsigned one is served whatever it holds. One the request does sign is
+    refused alike where its value decides something. In rgw-go a signed
+    `If-None-Match: *` that ends in a space would be no wildcard and would
+    replace an existing object; radosgw answers it 412, its frontend having
+    dropped the space:
+    - `If-Match`, `If-None-Match`, `If-Modified-Since` and
+      `If-Unmodified-Since`, the last two but in a form that begins with a
+      day's name;
+    - `Range`, where a space after an open range's `-` is read as the end 0;
+    - `Origin` and `Access-Control-Request-Method`, which a CORS rule
+      compares whole;
+    - `X-Forwarded-Proto` and `X-Forwarded-For`, which a policy's
+      `aws:SecureTransport` and `aws:SourceIp` may be read from;
+    - `Referer`, since a run would take a request past a `StringEquals` Deny
+      on `aws:Referer`. A URI holds no raw space, so no correct client is
+      refused.
+  - A value that ends in a blank continuation line keeps its space in rgw-go,
+    so an `If-None-Match: *` sent that way unsigned, or under SigV2, which
+    does not sign it, does not match `*` and an existing object is replaced;
+    plan task F56 changes that. radosgw answered 412 to the signed SigV4
+    form, the only one run there.
+  - These are served as sent though signed, so white space in them stays
+    unsigned, a run inside the value as on radosgw:
+    - `Content-Type`, `Cache-Control`, `Content-Disposition`,
+      `Content-Encoding`, `Content-Language`, `Expires`, `X-Robots-Tag` and
+      the headers `rgw_extended_http_attrs` names, which are stored and
+      returned and choose nothing.
+    - `User-Agent`. **A run can change a policy's answer:** a `StringEquals`
+      on `aws:UserAgent`, in an Allow or a Deny, matches one value and not the
+      other. It is not refused because it is free text its client may space as
+      it likes, and the AWS SDK for Java v1 signs it. aws-sdk-go-v2 and
+      botocore do not. A client can send any value of it in any case.
+    - `Accept`, which chooses the format of an Admin Ops answer that has no
+      `format` argument.
+    - A header other than `X-Forwarded-For` that `rgw_remote_addr_param`
+      names, whose value is `aws:SourceIp`. The proxy that sets it does so
+      after the client signs.
+    - `Content-MD5`, in which a space never gives another digest: the value
+      reads as it did, or is 400 InvalidDigest.
+  - An aws-chunked upload's trailer signature covers each value as sent, so
+    no white space is folded there. Only CRLF ends a line of the section,
+    though, so a value holding a bare LF can spell the next line of the signed
+    text: one signature then covers the checksum trailer followed by another
+    trailer, the checksum with that trailer's line in its value, and, where
+    the other sorts first, no checksum at all. The last two are answered `400
+    BadDigest` and nothing is stored, since no checksum equals such a value
+    and a listed one that is absent is refused.
 - **Expectations other than 100-continue.** net/http answers `417
   Expectation Failed`, with `Connection: close`, no body and before any
   handler runs, a request whose `Expect` holds anything but a
