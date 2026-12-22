@@ -2552,6 +2552,105 @@ finding's only record.
 - **Depends on:** F41 merged. **PR:** one, or two if the pprof gate and the default are separable
   (PP-13). **Brief:** about 20 lines.
 
+### Task F51: auth, a signed header has one value for the signature and the handlers
+
+F21's review found it, reading every pair of readers that a signature joins. Outside F21's change,
+which is about the query, and numbered here because PP-12 forbids a ledger line being a finding's
+only record.
+
+- **Layer:** auth. **Cluster:** for the s3-tests run only.
+- **Files:** `canonicalHeadersV4` (`internal/auth/sigv4.go`) and its specs; the property spec that
+  holds one signature to one reading (`internal/auth/queryagreement_test.go`, F21's);
+  `docs/differences.md`; the rgw-go line of the registry entry.
+- **Security boundary:** yes, authentication: what a signature covers of the request that is
+  served. Adversarial review applies (PP-14).
+- **Why,** mechanism only:
+  - `canonicalHeadersV4` writes a signed value through `collapseSpace`
+    (`internal/auth/encoding.go:81-97`), which shortens each inner run of white space to its first
+    character, as SigV4 asks and as radosgw does. The handlers read the header as sent
+    (`op.HeaderValue`, `internal/op/request.go:190`). Two values that differ only in the length of
+    a run have one signature and are two values to the handler. The registry has radosgw's side:
+    "radosgw's SigV4 canonical headers fold runs of spaces the handlers read as sent".
+  - A client cannot notice. aws-sdk-go-v2 and botocore shorten the runs in the text they sign and
+    send the header as the caller wrote it.
+  - **Headers whose answer the run can change,** from the code:
+    - `x-amz-copy-source` chooses the object a copy reads (`parseCopySource`,
+      `internal/s3/copyobject.go:207`; `partCopySource`, `internal/s3/multipart.go:358`) and is the
+      policy key `s3:x-amz-copy-source`, as sent (`copyKeys`, `internal/authz/env.go`).
+    - `x-amz-tagging` is the tag set stored, and the `s3:RequestObjectTag/` keys a policy judges
+      (`requestTagKeys`, `internal/authz/env.go`).
+    - `x-amz-grant-*` name grantees by id or email address (`parseGrantee`,
+      `internal/acl/s3xml.go`), and each is a policy key as sent.
+    - `x-amz-expected-bucket-owner` and `x-amz-storage-class` are compared whole with a stored name.
+    - `x-amz-server-side-encryption-aws-kms-key-id` is a policy key as sent. rgw-go refuses the
+      write today, so it matters from the day encryption is served.
+    - `x-amz-meta-*`, and any other `x-amz-` header rgw-go stores without reading it, is stored as
+      sent (`requestAttrs`, `internal/s3/requestattrs.go`). It chooses nothing.
+  - **Headers whose answer it cannot change:** those compared with a fixed word (`x-amz-acl`, the
+    directives, the object-lock mode and hold, the SSE-C algorithm), since no such word holds a
+    space; `x-amz-copy-source-range`, digits only; the SSE-C keys, whose base64 reader skips white
+    space; the copy source's ETag conditions, compared with a stored ETag, which holds no space; its
+    date conditions, whose parser takes any run for one; and `x-amz-trailer`, whose reader proves the
+    point in its comment (`internal/op/checksumreq.go:109-138`).
+- **Decision:** refuse, which is recommended here for the review to confirm. A SigV4 request, by
+  header or presigned, that signs an `x-amz-` header whose value holds two or more white space
+  characters together inside it answers 400 InvalidArgument, naming the header and not its value. Every signed `x-amz-` header is held to
+  it except a short list, each with its reason beside it: `x-amz-meta-*`, the date-valued headers and
+  `x-amz-trailer`. Reasons:
+  - It fails loudly. A copy source and a tag set have a correct spelling, the space percent-encoded.
+    A grantee id does not, since the header is not decoded, but an ACL document in the body can name
+    it.
+  - A list of exemptions covers a header added later without anyone remembering to add it. A list of
+    guarded headers would not.
+  - The dates are exempt because asctime's form puts two spaces before a one-digit day.
+  - `x-amz-meta-*` is exempt because a run there is ordinary text a client means to keep. What stays
+    open is the length of a run in a stored value, as on radosgw, and `docs/differences.md` says so.
+- **What each choice costs:**
+
+  | | Refuse (recommended) | Use the collapsed value |
+  |---|---|---|
+  | A copy source with its spaces percent-encoded, as Amazon documents and botocore always sends | served, runs and all | served, runs and all |
+  | A copy source sent raw whose key has a double space; aws-sdk-go-v2 sends what its caller wrote | 400; radosgw copies it | reads the key with one space: 404, or, where that key exists, a copy of the wrong object answered 200 |
+  | A raw source with single spaces | served | served |
+  | Tags and grants with an unencoded run | 400 | stored, or granted, under another name than the one sent |
+  | `x-amz-meta-*` with a run | stored as sent, as radosgw does (exempt) | stored altered, unlike radosgw on the same zone, unless exempt too |
+
+  An object whose name holds a double space stays reachable under both by every other request, since
+  its name is then in the path, and by a copy that encodes it. Rejected: the collapsed value, because
+  its failure is silent and can be a wrong object. Rejected: refusing at the router, as F21 does for
+  the query, because SigV2 signs the raw value and an anonymous request signs nothing, so neither has
+  the defect.
+- **Behaviour:**
+  1. The check is in the verifier, where the header is known to be signed and both of its forms are
+     at hand, so the S3 and admin handlers get it from one place, on both releases.
+  2. White space is `isSpace`'s set, as `collapseSpace` has it, so a run of a space and a tab counts
+     and a lone tab does not. The value judged is the header's last, the one both readers take.
+  3. A request the check refuses reaches no op. A malformed copy source keeps the 400 it gets before
+     authentication.
+  4. SigV2 requests, anonymous requests, browser uploads and headers outside `x-amz-` answer as today.
+     A signature need not cover the last, so a run in one adds nothing to what may already differ.
+- **Seams:** none new; one predicate beside `collapseSpace`, and the exemption list beside it.
+- **Specs:** on both releases:
+  - for each header the first list names, two spaces signed by header and presigned: 400, no op run;
+    the same value with one space: served; a copy source and a tag set with their spaces
+    percent-encoded: served, and the key and the tags read are the ones encoded;
+  - each exempt header with a run: served, a metadata value stored with its run, and an asctime date
+    condition honoured;
+  - a property spec: for two header sets with one canonical text that the verifier both admits, the
+    copy source, tags, grants and policy keys read are equal. It fails with the check removed, and
+    with any of those headers added to the exemptions;
+  - for each exempt header but `x-amz-meta-*`, its reader gives one answer for a value and its
+    collapsed form, over generated values;
+  - SigV2 and anonymous requests with a run: served as before.
+- **s3-tests (PP-19):** one test: a CopyObject whose source is rewritten, before it is signed, to hold
+  a raw double space answers 400, and the percent-encoded source copies the object with the
+  double-spaced name. radosgw is expected to serve the first, unless its frontend shortens the run,
+  so it takes a known-differences line, and that run settles the registry entry's open question.
+- **Exclusions and registry:** `docs/differences.md` records the refusal, its exemptions and what
+  `x-amz-meta-*` leaves open; the registry entry's rgw-go line changes, and its status with it if the
+  s3-tests run shows radosgw's behaviour.
+- **Depends on:** F21. **PR:** one. **Brief:** about 35 lines.
+
 ## Order
 
 | Wave | Tasks | Waits for |
@@ -2565,6 +2664,7 @@ finding's only record.
 | sweep, in parallel | F21, F22, F23, F24, F25, F26, F27, F28, F29, F30, F31, F32, F33, F34, F35, F36, F37, F38, F39, F40, F41, F42, F43, F44, F45, F46 | no wave above and no phase 2 task (F23 after F22; F25 after F22; the header route of F22, and F23, after FD-10's ruling; F31 after F30; F38 after F37; F39 after F27; F40 after F29; F41 after F30; F42 after WP-37; F43 and F44 after F30; F45 and F46 after WP-31) |
 | late sweep | F47, F48 | F28 merged; F27 merged |
 | late sweep | F49, F50 | F41 merged |
+| late sweep | F51 | F21 merged |
 
 F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
 controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so

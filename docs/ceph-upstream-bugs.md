@@ -600,6 +600,7 @@ its checks against the source at a named tag.
 | [The monitor takes an osd blacklist command's operation from an argument its capability check does not read](#the-monitor-takes-an-osd-blacklist-commands-operation-from-an-argument-its-capability-check-does-not-read) | [#84384](https://tracker.ceph.com/issues/84384) | [ceph/ceph#75222](https://github.com/ceph/ceph/pull/75222) | ✓ |
 | [radosgw delivers a notification's events to whatever topic holds its name](#radosgw-delivers-a-notifications-events-to-whatever-topic-holds-its-name) | [#84383](https://tracker.ceph.com/issues/84383) | [ceph/ceph#75221](https://github.com/ceph/ceph/pull/75221) | ✓ |
 | [ceph-bluestore-tool prime-osd-dir opens its files by name in a directory the ceph user owns](#ceph-bluestore-tool-prime-osd-dir-opens-its-files-by-name-in-a-directory-the-ceph-user-owns) | [#84385](https://tracker.ceph.com/issues/84385) | [ceph/ceph#75223](https://github.com/ceph/ceph/pull/75223) | ✓ |
+| [radosgw's SigV4 canonical headers fold runs of spaces the handlers read as sent](#radosgws-sigv4-canonical-headers-fold-runs-of-spaces-the-handlers-read-as-sent) | pending | pending | ✓ |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -38832,3 +38833,64 @@ Every new entry adds its row to this table, in document order.
   writes its keyrings the same way and chowns without resolving links.
 - **Found:** by this project's triage, filed 2026-12-12; the tool and
   ceph-volume's activation read again at v20.2.4 for this entry.
+
+## radosgw's SigV4 canonical headers fold runs of spaces the handlers read as sent
+
+- **Kind:** defect, possibly security-relevant (what a signature covers).
+  Found by reading, **not reproduced** on a running radosgw.
+- **Evidence:** paths are under `src/rgw/`; each pair of links is
+  v19.2.7's, then v20.2.4's.
+  - `get_v4_canonical_headers` writes each signed header's value through
+    `boost::trim_all`, which trims it and shortens each inner run of white
+    space to one character
+    ([rgw_auth_s3.cc:844-856](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L844-L856),
+    [rgw_auth_s3.cc:799-811](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L799-L811)).
+    The SigV4 specification asks for it: the canonical headers hold a value
+    trimmed, with sequential spaces converted to one.
+  - The shortened value is a local copy. The handlers read the header from
+    the request's environment, where the frontend's `init_env` put the value
+    its parser gave it
+    ([rgw_asio_client.cc:34-66](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_asio_client.cc#L34-L66),
+    [rgw_asio_client.cc:34-66](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_asio_client.cc#L34-L66)).
+  - For `X-Amz-Copy-Source`, `init` parses that value into the source of a
+    copy
+    ([rgw_rest_s3.cc:5056-5071](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L5056-L5071),
+    [rgw_rest_s3.cc:5586-5601](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L5586-L5601)),
+    and a part copy's `init_processing` decodes the same value
+    ([rgw_op.cc:3807](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3807),
+    [rgw_op.cc:4016](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4016)).
+    `parse_copy_location` keeps every space of the key
+    ([rgw_op.cc:5332-5377](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L5332-L5377),
+    [rgw_op.cc:5895-5940](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L5895-L5940)).
+    So two values that differ only in the length of a run of spaces have one
+    canonical form, and one signature, and name two keys.
+  - The other handlers read their headers the same way, `x-amz-tagging`
+    ([rgw_rest_s3.cc:2634](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L2634),
+    [rgw_rest_s3.cc:2787](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2787))
+    and the `x-amz-grant-*` headers
+    ([rgw_acl_s3.cc:385-397](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_acl_s3.cc#L385-L397),
+    [rgw_acl_s3.cc:385-397](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_acl_s3.cc#L385-L397))
+    among them, and `init_meta_info` files the `x-amz-meta-*` values as they
+    stand
+    ([rgw_common.cc:422-464](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L422-L464),
+    [rgw_common.cc:435-477](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L435-L477)).
+  - A percent-encoded space is no white space to `trim_all`, so a value that
+    encodes its spaces has a canonical form of its own.
+  - Not known: what the HTTP frontend's parser does to white space inside a
+    value before `init_env` reads it. If it shortened a run itself, the
+    handlers and the signature would read one value.
+- **Releases:** v19.2.7 and v20.2.4.
+- **rgw-go:** reproduces it. `canonicalHeadersV4` (`internal/auth/sigv4.go`)
+  folds each signed value as `trim_all` does (`collapseSpace`,
+  `internal/auth/encoding.go`), and the handlers read the header as sent
+  (`op.HeaderValue`, `internal/op/request.go`): the sources `/b/a b` and
+  `/b/a  b` give one canonical text, and `parseCopySource`
+  (`internal/s3/copyobject.go`) reads the keys `a b` and `a  b` from them. A
+  numbered plan task will change it. Its reader of `x-amz-trailer`
+  (`TrailerNames`, `internal/op/checksumreq.go`) gives one list of names for
+  both forms already. SigV2 is not affected: its string to sign holds each
+  `x-amz-` value unfolded (`writeCanonAmz`, `internal/auth/sigv2.go`).
+- **Upstream:** pending.
+- **Found:** the review of rgw-go's query check, 2026-12-21, comparing what
+  the verifier and the handlers read. Seen on rgw-go's canonical headers and
+  copy-source parser; derived from the source for radosgw, not reproduced.
