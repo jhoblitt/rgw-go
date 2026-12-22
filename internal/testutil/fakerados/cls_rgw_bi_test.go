@@ -87,3 +87,59 @@ var _ = Describe("RGWClass's bi_get", func() {
 		}
 	})
 })
+
+// bi_list from the instance entries of a name on, as BIListInstances asks it
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L3165-L3248 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L3503-L3595 at v20.2.4).
+var _ = Describe("RGWClass's bi_list", func() {
+	var s *olhShard
+	BeforeEach(func(ctx SpecContext) {
+		s = newOLHShard(ctx)
+		for _, id := range []string{"A", "B", "C"} {
+			s.stage(s.version(id))
+			s.mustLink(ctx, linkOp(id))
+		}
+		other := s.version("A")
+		other.Key.Name = "ka"
+		s.omap()[rgwcls.InstanceIndexKey(other.Key, false)] = encodeV(other)
+		s.omap()["ka"] = encodeV(other)
+	})
+	list := func(ctx context.Context, after string, limit uint32) (rgwcls.BIListRet, error) {
+		r := radosclient.NewReadOp()
+		res := rgwcls.BIListInstances(r, "k", after, limit, denc.Squid)
+		if _, err := s.p.Read(ctx, olhOID, r, radosclient.OpFlagNone); err != nil {
+			return rgwcls.BIListRet{}, err
+		}
+		return res.Result()
+	}
+	idx := func(ret rgwcls.BIListRet) []string {
+		var out []string
+		for _, e := range ret.Entries {
+			out = append(out, e.Idx)
+		}
+		return out
+	}
+
+	It("lists the name's instance entries, then its OLH entry, and no other name's", func(ctx SpecContext) {
+		ret, err := list(ctx, "", 1000)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(idx(ret)).To(Equal([]string{verInstKey("A"), verInstKey("B"), verInstKey("C"), rgwcls.OLHDataKey("k")}))
+		Expect(ret.IsTruncated).To(BeFalse())
+	})
+
+	It("pages after the last key", func(ctx SpecContext) {
+		ret, err := list(ctx, "", 2)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(idx(ret)).To(Equal([]string{verInstKey("A"), verInstKey("B")}))
+		Expect(ret.IsTruncated).To(BeTrue())
+		ret, err = list(ctx, verInstKey("B"), 2)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(idx(ret)).To(Equal([]string{verInstKey("C"), rgwcls.OLHDataKey("k")}))
+	})
+
+	It("answers EIO for an entry that does not decode", func(ctx SpecContext) {
+		s.omap()[verInstKey("B")] = []byte{1}
+		_, err := list(ctx, "", 1000)
+		Expect(err).To(HaveOccurred())
+	})
+})

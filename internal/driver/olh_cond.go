@@ -340,7 +340,9 @@ func olhReplayTag(expectTag []byte, head *op.ObjectState, tagged bool) []byte {
 // Otherwise it is olh.info's target, read without following, the null
 // version's being head itself, and a state that does not exist when the
 // head is missing, has no olh.info or names a delete marker, for which
-// follow_olh answers ENOENT (followOLH); a marker's state is flagged so.
+// follow_olh answers ENOENT (followOLH); a marker's state is flagged so. A
+// target whose instance names no version is read from its index entry
+// (aliasedEntry).
 func (s *Store) olhCurrent(ctx context.Context, rec *op.BucketRecord, head *op.ObjectState) (*op.ObjectState, error) {
 	if _, ok := head.Attrs[meta.AttrOLHVer]; !ok || !head.Exists {
 		return head, nil
@@ -357,6 +359,8 @@ func (s *Store) olhCurrent(ctx context.Context, rec *op.BucketRecord, head *op.O
 		return &op.ObjectState{Bucket: rec, Key: info.Target.Key, DeleteMarker: true}, nil
 	case info.Target.Key.Instance == "":
 		return head, nil
+	case meta.AliasedInstance(info.Target.Key.Instance):
+		return s.aliasedEntry(ctx, rec, info.Target.Key)
 	}
 	return s.readOLHHead(ctx, rec, info.Target.Key)
 }

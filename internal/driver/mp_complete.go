@@ -219,10 +219,18 @@ func (s *Store) checkPartHeads(ctx context.Context, parts []meta.UploadPartInfo)
 // or one that does not decode, as Tentacle's check decodes it and answers 200
 // either way
 // (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7474-L7501 at v20.2.4).
-func (s *Store) checkPreviouslyCompleted(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, parts []op.CompletePart) (*op.ObjectState, bool) {
+// A version whose instance names no version, whose head may be another key's,
+// is that head only when its manifest names objects of upload uploadID, and
+// otherwise its index entry, which holds no checksum and no crypt attr.
+func (s *Store) checkPreviouslyCompleted(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, uploadID string, parts []op.CompletePart) (*op.ObjectState, bool) {
 	st, err := s.currentVersion(ctx, rec, key)
 	if err != nil || !st.Exists {
 		return nil, false
+	}
+	if meta.AliasedInstance(st.Key.Instance) && !namesUploadObjects(st.Manifest, uploadPrefixes(key.Name, uploadID, nil)) {
+		if st, err = s.aliasedEntry(ctx, rec, st.Key); err != nil {
+			return nil, false
+		}
 	}
 	want, err := op.CompleteETag(parts)
 	return st, err == nil && st.ETag == want
@@ -230,7 +238,8 @@ func (s *Store) checkPreviouslyCompleted(ctx context.Context, rec *op.BucketReco
 
 // currentVersion is the state of the version current on key's name, its OLH
 // followed as a read follows it, a delete marker's state one that does not
-// exist. The check for an earlier completion reads it so, as radosgw's
+// exist, and a version whose instance names no version read by uploadHead,
+// whose callers match its manifest to the upload. The check for an earlier completion reads it so, as radosgw's
 // check_previously_completed reads the object before the completion gives it
 // an instance
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6438-L6445
@@ -240,7 +249,7 @@ func (s *Store) checkPreviouslyCompleted(ctx context.Context, rec *op.BucketReco
 // and
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7284-L7291 at v20.2.4).
 func (s *Store) currentVersion(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error) {
-	return s.objectState(ctx, rec, olhHeadKey(key), false)
+	return s.currentVia(ctx, rec, key, s.uploadHead)
 }
 
 // versionID is the version id a completion's result reports for the version
@@ -283,17 +292,13 @@ func sameCompletion(st *op.ObjectState, a *assembly) bool {
 //     there is an earlier completion's whose meta object outlived its head
 //     write (replayRecorded);
 //   - its parts (listAllParts), validated and assembled (assemble);
-//   - the head of every part (checkPartHeads), and the key's versions, the
-//     current one and every noncurrent one (uploadVersion): one whose manifest
-//     names this upload's objects, with no record, is an earlier completion a
-//     gateway without the record left behind, which is finished when it is
-//     this completion's object, with the checksum and the version id of that
-//     version, and otherwise refused with NoSuchUpload (tracker #80896). A
-//     version with an instance is linked already, as the current version's
-//     read finds only the OLH's target and the listing only list entries; the
-//     null version, however it was found, is first linked as a replay links
-//     it (linkRecorded) when its list entry is another null version's
-//     (byData);
+//   - the head of every part (checkPartHeads), and, unless no completion ever
+//     locked the upload, the key's stored versions (uploadVersion): one whose
+//     manifest names this upload's objects, with no record, is an earlier
+//     completion a gateway without the record left behind, which is finished
+//     when it is this completion's object, with the checksum and the version
+//     id of that version, and otherwise refused with NoSuchUpload (tracker
+//     #80896). One no link lists is linked first (linkFound);
 //   - the checksum of the matched parts, compared with up.SuppliedChecksum,
 //     or NotImplemented for an upload type rgw-go does not compute
 //     (combineChecksums), so a completion that has both a part fault and a
@@ -337,9 +342,9 @@ func (s *Store) Complete(ctx context.Context, up *op.Upload, parts []op.Complete
 	rec, key := up.Bucket, up.Key
 	parts = op.SortCompleteParts(parts)
 	ref, err := s.metaRef(ctx, rec, key, up.ID)
-	cookie := newLockCookie()
+	cookie, first := newLockCookie(), false
 	if err == nil {
-		err = s.lockMeta(ctx, ref, cookie)
+		first, err = s.lockMeta(ctx, ref, cookie)
 	} else if !errors.Is(err, radosclient.ErrNotFound) {
 		return nil, err
 	}
@@ -347,7 +352,7 @@ func (s *Store) Complete(ctx context.Context, up *op.Upload, parts []op.Complete
 		// radosgw opens a missing pool, creating it, and its lock then
 		// meets no object, so a missing pool reads as ENOENT here.
 		if errors.Is(err, radosclient.ErrNotFound) {
-			if st, ok := s.checkPreviouslyCompleted(ctx, rec, key, parts); ok {
+			if st, ok := s.checkPreviouslyCompleted(ctx, rec, key, up.ID, parts); ok {
 				slog.InfoContext(ctx, "multipart completion already completed", slog.String("upload", up.ID))
 				return &op.PutResult{
 					ETag: st.ETag, Size: st.Size, Mtime: st.Mtime, Epoch: st.Epoch, Version: versionID(st.Key),
@@ -358,7 +363,7 @@ func (s *Store) Complete(ctx context.Context, up *op.Upload, parts []op.Complete
 		return nil, fmt.Errorf("%w: locking upload %s: %w", op.ErrCompletionInProgress, up.ID, err)
 	}
 	ctx = context.WithoutCancel(ctx)
-	res, released, err := s.completeLocked(ctx, up, ref, cookie, parts)
+	res, released, err := s.completeLocked(ctx, up, ref, cookie, first, parts)
 	if !released {
 		s.unlockMeta(ctx, ref, cookie)
 	}
@@ -366,8 +371,8 @@ func (s *Store) Complete(ctx context.Context, up *op.Upload, parts []op.Complete
 }
 
 // completeLocked is Complete under the lock; the bool reports that the lock
-// went with the meta object.
-func (s *Store) completeLocked(ctx context.Context, up *op.Upload, ref mpRef, cookie string, parts []op.CompletePart) (*op.PutResult, bool, error) {
+// went with the meta object. first is lockMeta's.
+func (s *Store) completeLocked(ctx context.Context, up *op.Upload, ref mpRef, cookie string, first bool, parts []op.CompletePart) (*op.PutResult, bool, error) {
 	rec, key := up.Bucket, up.Key
 	ms, err := s.readMeta(ctx, ref)
 	if errors.Is(err, radosclient.ErrNotFound) {
@@ -392,7 +397,16 @@ func (s *Store) completeLocked(ctx context.Context, up *op.Upload, ref mpRef, co
 	if herr := s.checkPartHeads(ctx, stored); herr != nil {
 		return nil, false, herr
 	}
-	cur, err := s.uploadVersion(ctx, up, ref, stored)
+	var cur *op.ObjectState
+	if first {
+		// Read for its replay of the key's OLH alone. A delete that logged a
+		// removal and stopped leaves it in the OLH log, and a relist gives way
+		// to a logged removal (relistBelow): if this completion's link then
+		// gives way too, no later pass lists the version it wrote.
+		_, err = s.currentVersion(ctx, rec, key)
+	} else {
+		cur, err = s.uploadVersion(ctx, up, stored)
+	}
 	if err != nil {
 		return nil, false, err
 	}
@@ -400,10 +414,8 @@ func (s *Store) completeLocked(ctx context.Context, up *op.Upload, ref mpRef, co
 		if !sameCompletion(cur, a) {
 			return nil, false, fmt.Errorf("%w: upload %s already completed %s with other parts", op.ErrNoSuchUpload, up.ID, key.Name)
 		}
-		if isOLHHead(cur) {
-			if lerr := s.linkRecorded(ctx, up, cur, cur.Attrs[meta.AttrIDTag], byData); lerr != nil {
-				return nil, false, lerr
-			}
+		if lerr := s.linkFound(ctx, up, cur); lerr != nil {
+			return nil, false, lerr
 		}
 		slog.InfoContext(ctx, "finishing a multipart completion whose meta object outlived its head write", slog.String("upload", up.ID))
 		released := s.retireUpload(ctx, up, ref, ms, &a.cleanup)
@@ -693,6 +705,41 @@ func (s *Store) linkRecorded(ctx context.Context, up *op.Upload, cur *op.ObjectS
 			return unsafe("its link", berr)
 		}
 	}
+}
+
+// linkFound links cur, a version an earlier completion of up wrote and left no
+// record of, when no list entry is its own, before a retry answers for it.
+// The null version is judged by the data of its list entry, which may be an
+// earlier null version's, and linked as a replay links one (linkRecorded). A
+// version with an instance is linked the same way only when nothing lists it:
+// a list entry of its instance stays as it is, though it may show what an
+// earlier write of the instance held, since a link would make a version a
+// later write made noncurrent the current one again. An unlisted version whose
+// link or removal may still be underway (linkSettled) is InternalError with
+// the upload kept, as is one whose link fails.
+func (s *Store) linkFound(ctx context.Context, up *op.Upload, cur *op.ObjectState) error {
+	if !isNullVersion(cur.Key) {
+		en, err := s.getInstanceEntry(ctx, up.Bucket, cur.Key)
+		switch {
+		case errors.Is(err, radosclient.ErrNotFound):
+			return nil
+		case err != nil:
+			return op.FromRADOS(fmt.Errorf("reading the index entry of %s: %w", versionName(up.Bucket, cur.Key), err), op.ScopeObject)
+		}
+		if listed, lerr := s.listed(ctx, up.Bucket, cur.Key, en); lerr != nil || listed {
+			return op.FromRADOS(lerr, op.ScopeObject)
+		}
+		settled, err := s.linkSettled(ctx, up.Bucket, cur.Key)
+		switch {
+		case err != nil:
+			return err
+		case !settled:
+			return fmt.Errorf("%w: finishing upload %s: a link or a removal of its %s may still land", op.ErrInternalError, up.ID, versionName(up.Bucket, cur.Key))
+		}
+	} else if !isOLHHead(cur) {
+		return nil
+	}
+	return s.linkRecorded(ctx, up, cur, cur.Attrs[meta.AttrIDTag], byData)
 }
 
 // completeRecordedEntry completes the instance entry of rl's version, which

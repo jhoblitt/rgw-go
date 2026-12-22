@@ -125,3 +125,23 @@ func SetRelistBackstopForTest(s *Store, d time.Duration) { s.relistBackstopTimeo
 func PairContextForTest(ctx context.Context) (context.Context, context.CancelFunc) {
 	return pairContext(ctx)
 }
+
+// RelistHeldForTest is the look a relist of key takes, before its link, for a
+// newer version held out of the listing (heldNewer).
+func (s *Store) RelistHeldForTest(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) error {
+	en, err := s.getInstanceEntry(ctx, rec, key)
+	if err != nil {
+		return err
+	}
+	_, _, err = s.heldNewer(ctx, s.newOLHIndex(rec, key), rec, en)
+	return err
+}
+
+// SetVersionInstancesPageForTest sets the page of instance entries
+// versionInstances reads, so that a spec reaches the pages past the first with
+// a handful of versions, and returns the page it replaced. The specs that set
+// it are serial, as every spec of the driver suite is.
+func SetVersionInstancesPageForTest(n uint32) (restore uint32) {
+	restore, versionInstancesPage = versionInstancesPage, n
+	return restore
+}

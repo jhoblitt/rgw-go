@@ -142,3 +142,63 @@ var _ = Describe("bi_get", func() {
 		Expect(err).To(MatchError(ContainSubstring("rgw: decoding bi_get reply")))
 	})
 })
+
+var _ = Describe("bi_list", func() {
+	encoded := func(ret rgw.BIListRet, r denc.Release) []byte {
+		return build(func(e *denc.Encoder) { ret.Encode(e, r) })
+	}
+	request := func(name, after string, r denc.Release) []byte {
+		op := radosclient.NewReadOp()
+		rgw.BIListInstances(op, name, after, 1000, r)
+		return soleExec(op.Steps(), "bi_list").In
+	}
+	want := func(marker string, r denc.Release) []byte {
+		return build(func(e *denc.Encoder) {
+			v := uint8(1)
+			if r >= denc.Tentacle {
+				v = 2
+			}
+			f := e.BeginStruct(v, 1)
+			e.U32(1000)
+			e.String("obj")
+			e.String(marker)
+			if v == 2 {
+				e.Bool(false)
+			}
+			e.EndStruct(f)
+		})
+	}
+
+	It("starts past the name's plain entries, or after the key given, reshardlog from Tentacle on", func() {
+		for _, r := range releases {
+			Expect(request("obj", "", r)).To(Equal(want("\x801000_", r)), "%v", r)
+			Expect(request("obj", "\x801000_obj\x00iinst", r)).To(Equal(want("\x801000_obj\x00iinst", r)), "%v", r)
+		}
+	})
+
+	It("reads its request and its reply back at both releases", func() {
+		ret := rgw.BIListRet{IsTruncated: true, Entries: []rgw.BIEntry{{Type: rgw.BIIndexInstance, Idx: "\x801000_obj\x00iinst", Data: []byte("x")}, {Type: rgw.BIIndexOLH, Idx: "o"}}}
+		for _, r := range releases {
+			Expect(decodeWhole(want("m", r), rgw.DecodeBIListOp)).To(Equal(rgw.BIListOp{Max: 1000, NameFilter: "obj", Marker: "m"}))
+			got := decodeWhole(encoded(ret, r), rgw.DecodeBIListRet)
+			Expect(got.IsTruncated).To(BeTrue())
+			Expect(got.Entries).To(HaveLen(2))
+			Expect(got.Entries[0]).To(Equal(ret.Entries[0]))
+		}
+	})
+
+	It("answers the reply once the op has run, and its error", func() {
+		op := radosclient.NewReadOp()
+		res := rgw.BIListInstances(op, "obj", "", 1000, denc.Squid)
+		execResult(op).Set(encoded(rgw.BIListRet{IsTruncated: true}, denc.Squid), 0)
+		got, err := res.Result()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got.IsTruncated).To(BeTrue())
+
+		op = radosclient.NewReadOp()
+		res = rgw.BIListInstances(op, "obj", "", 1000, denc.Squid)
+		execResult(op).Set(nil, -5)
+		_, err = res.Result()
+		Expect(err).To(HaveOccurred())
+	})
+})

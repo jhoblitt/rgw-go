@@ -248,7 +248,6 @@ func (s *Store) deleteObjIndex(rec *op.BucketRecord, key meta.ObjKey, mtime time
 		s:       s,
 		rec:     rec,
 		obj:     meta.Obj{Bucket: rec.Info.Bucket, Key: key},
-		blind:   rec.Info.Layout.Current.Layout.Type == meta.IndexIndexless,
 		unraced: key.NS == meta.NSMultipart,
 	}
 	x.completeDel(rgw.EntryVer{Pool: -1, Epoch: 0}, mtime)

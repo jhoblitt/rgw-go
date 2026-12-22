@@ -77,6 +77,8 @@ var decoders = []fuzztest.Target{
 	fuzztest.Of("rgw_usage_log_entry", rgw.DecodeUsageLogEntry),
 	fuzztest.Of("rgw_usage_log_info", rgw.DecodeUsageLogInfo),
 	fuzztest.Of("rgw_user_bucket", rgw.DecodeUserBucket),
+	fuzztest.Of("rgw_cls_bi_list_op", rgw.DecodeBIListOp),
+	fuzztest.Of("rgw_cls_bi_list_ret", rgw.DecodeBIListRet),
 }
 
 // packedTruncates reports a packed value encode_packed_val truncates to 0

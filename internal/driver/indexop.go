@@ -75,7 +75,6 @@ type indexOp struct {
 	rec   *op.BucketRecord // the instance the shard was found from, replaced when a reshard ends
 	obj   meta.Obj
 	tag   string
-	blind bool // an indexless bucket: every method does nothing
 	shard *indexShard
 	// prepared is UpdateIndex::is_prepared: the prepare succeeded, so a
 	// second write pass does not send another (_do_write_meta,
@@ -123,12 +122,18 @@ func (s *Store) newIndexOp(rec *op.BucketRecord, key meta.ObjKey, tag string) *i
 		tag = s.w.randTag()
 	}
 	return &indexOp{
-		s:     s,
-		rec:   rec,
-		obj:   meta.Obj{Bucket: rec.Info.Bucket, Key: key},
-		tag:   tag,
-		blind: rec.Info.Layout.Current.Layout.Type == meta.IndexIndexless,
+		s:   s,
+		rec: rec,
+		obj: meta.Obj{Bucket: rec.Info.Bucket, Key: key},
+		tag: tag,
 	}
+}
+
+// blind is UpdateIndex::blind: an indexless bucket, on which prepare and
+// every completion and cancel do nothing. It is read from the bucket record,
+// so it holds for an op however it was made.
+func (x *indexOp) blind() bool {
+	return x.rec.Info.Layout.Current.Layout.Type == meta.IndexIndexless
 }
 
 // currentShard is UpdateIndex::get_bucket_shard: the shard found from the
@@ -244,7 +249,7 @@ func (x *indexOp) guardedWrite(ctx context.Context, call func(w *radosclient.Wri
 // shard can land out of order"; docs/differences.md, "A versioned write
 // awaits its index completion").
 func (x *indexOp) completeSync(ctx context.Context, ver rgw.EntryVer, m rgw.DirEntryMeta) error {
-	if x.blind {
+	if x.blind() {
 		return nil
 	}
 	c := x.completion(rgw.OpAdd, ver, m)
@@ -263,7 +268,7 @@ func (x *indexOp) completeSync(ctx context.Context, ver rgw.EntryVer, m rgw.DirE
 // docs/differences.md, "An OLH replay awaits the index completion of each
 // version it removes").
 func (x *indexOp) completeDelSync(ctx context.Context, ver rgw.EntryVer, removedMtime time.Time) error {
-	if x.blind {
+	if x.blind() {
 		return nil
 	}
 	c := x.completion(rgw.OpDel, ver, rgw.DirEntryMeta{Category: rgw.CategoryNone, Mtime: removedMtime})
@@ -343,7 +348,7 @@ func (x *indexOp) logOp() bool { return x.s.w.logData && !x.noLog }
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7955);
 // an indexless bucket's never is.
 func (x *indexOp) prepare(ctx context.Context, mod rgw.ModifyOp) error {
-	if x.blind {
+	if x.blind() {
 		return nil
 	}
 	err := x.guardReshard(ctx, func(sh indexShard) error {
@@ -362,7 +367,7 @@ func (x *indexOp) prepare(ctx context.Context, mod rgw.ModifyOp) error {
 // the entry m describes, under the category m names, sent without
 // waiting for it.
 func (x *indexOp) complete(ver rgw.EntryVer, m rgw.DirEntryMeta) {
-	if x.blind {
+	if x.blind() {
 		return
 	}
 	x.s.w.completions.submit(x, x.completion(rgw.OpAdd, ver, m))
@@ -375,7 +380,7 @@ func (x *indexOp) complete(ver rgw.EntryVer, m rgw.DirEntryMeta) {
 // a removal stamped with the removed object's mtime under category
 // None, sent without waiting for it.
 func (x *indexOp) completeDel(ver rgw.EntryVer, removedMtime time.Time) {
-	if x.blind {
+	if x.blind() {
 		return
 	}
 	x.s.w.completions.submit(x, x.completion(rgw.OpDel, ver, rgw.DirEntryMeta{Category: rgw.CategoryNone, Mtime: removedMtime}))
@@ -391,7 +396,7 @@ func (x *indexOp) completeDel(ver rgw.EntryVer, removedMtime time.Time) {
 // entry before it writes the cancel back, so the next completion applies
 // at any epoch (tracker #80894), as it does behind radosgw.
 func (x *indexOp) cancel() {
-	if x.blind {
+	if x.blind() {
 		return
 	}
 	x.s.w.completions.submit(x, x.completion(rgw.OpCancel, rgw.EntryVer{Pool: -1, Epoch: 0}, rgw.DirEntryMeta{Category: rgw.CategoryNone}))

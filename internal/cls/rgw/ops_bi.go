@@ -1,6 +1,7 @@
 package rgw
 
 import (
+	"cmp"
 	"fmt"
 
 	"github.com/jhoblitt/rgw-go/internal/cls/internal/clsutil"
@@ -169,4 +170,109 @@ func decodeBIData[T any](r *BIGetResult, dec func(*denc.Decoder) T) (T, error) {
 // read op of its own.
 func BIGet(op *radosclient.ReadOp, key ObjKey, typ BIIndexType, r denc.Release) *BIGetResult {
 	return &BIGetResult{res: op.Exec(Class, methodBIGet, clsutil.Encode(BIGetOp{Key: key, Type: typ}, r))}
+}
+
+// methodBIList is RGW_BI_LIST
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw_const.h#L37 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw_const.h#L38 at v20.2.4),
+// which both releases register RD.
+const methodBIList = "bi_list"
+
+// BIListOp is rgw_cls_bi_list_op
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw_ops.h#L759-L796 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw_ops.h#L790-L834 at v20.2.4),
+// the input of bi_list. ReshardLog, which lists a Tentacle shard's reshard
+// log instead of its entries, travels from Tentacle on.
+type BIListOp struct {
+	Max        uint32
+	NameFilter string
+	Marker     string
+	ReshardLog bool
+}
+
+// Encode mirrors rgw_cls_bi_list_op::encode, ENCODE_START(1, 1) at Squid and
+// ENCODE_START(2, 1) from Tentacle on.
+func (b BIListOp) Encode(e *denc.Encoder, r denc.Release) {
+	v := uint8(1)
+	if r >= denc.Tentacle {
+		v = 2
+	}
+	f := e.BeginStruct(v, 1)
+	e.U32(b.Max)
+	e.String(b.NameFilter)
+	e.String(b.Marker)
+	if v >= 2 {
+		e.Bool(b.ReshardLog)
+	}
+	e.EndStruct(f)
+}
+
+// DecodeBIListOp mirrors rgw_cls_bi_list_op::decode, DECODE_START(2).
+func DecodeBIListOp(d *denc.Decoder) BIListOp {
+	h := d.BeginStruct(2)
+	b := BIListOp{Max: d.U32(), NameFilter: d.String(), Marker: d.String()}
+	if h.Version >= 2 {
+		b.ReshardLog = d.Bool()
+	}
+	d.EndStruct(h)
+	return b
+}
+
+// BIListRet is rgw_cls_bi_list_ret
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw_ops.h#L798-L832 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw_ops.h#L836-L870 at v20.2.4),
+// bi_list's output.
+type BIListRet struct {
+	Entries     []BIEntry
+	IsTruncated bool
+}
+
+// Encode mirrors rgw_cls_bi_list_ret::encode, ENCODE_START(1, 1).
+func (b BIListRet) Encode(e *denc.Encoder, r denc.Release) {
+	f := e.BeginStruct(1, 1)
+	e.U32(uint32(len(b.Entries))) //nolint:gosec // a list count is a u32
+	for _, en := range b.Entries {
+		en.Encode(e, r)
+	}
+	e.Bool(b.IsTruncated)
+	e.EndStruct(f)
+}
+
+// DecodeBIListRet mirrors rgw_cls_bi_list_ret::decode, DECODE_START(1).
+func DecodeBIListRet(d *denc.Decoder) BIListRet {
+	h := d.BeginStruct(1)
+	var b BIListRet
+	for n := d.U32(); n > 0 && d.Err() == nil; n-- {
+		b.Entries = append(b.Entries, DecodeBIEntry(d))
+	}
+	b.IsTruncated = d.Bool()
+	d.EndStruct(h)
+	return b
+}
+
+// BIListResult is the pending output of a bi_list call.
+type BIListResult struct {
+	res *radosclient.ExecResult
+}
+
+// Result returns the reply once the op has run.
+func (r *BIListResult) Result() (BIListRet, error) {
+	return clsutil.DecodeReply(r.res, Class, methodBIList, DecodeBIListRet)
+}
+
+// BIListInstances adds bi_list, from the instance entries of name on: up to
+// maxEntries of them, 1000 at most, whose keys (InstanceIndexKey) follow
+// after, or from the first for an empty one
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L2851-L2940 and
+// https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L3165-L3248 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L3126-L3215 and
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L3503-L3595 at v20.2.4).
+// The name's OLH entry, and the plain entries of a name that sorts past the
+// class's prefix, follow them in the reply, each under its own Type. The
+// class starts a listing without a marker at the name's plain entries, and
+// one whose last page they fill exactly ends there, IsTruncated unset, with
+// no instance entry listed; starting past the plain entries avoids that.
+func BIListInstances(op *radosclient.ReadOp, name, after string, maxEntries uint32, r denc.Release) *BIListResult {
+	l := BIListOp{Max: maxEntries, NameFilter: name, Marker: cmp.Or(after, instanceIndexPrefix)}
+	return &BIListResult{res: op.Exec(Class, methodBIList, clsutil.Encode(l, r))}
 }

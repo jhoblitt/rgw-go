@@ -12,10 +12,13 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
 	"github.com/jhoblitt/rgw-go/internal/cls/lock"
 	"github.com/jhoblitt/rgw-go/internal/cls/rgw"
 	"github.com/jhoblitt/rgw-go/internal/cls/version"
+	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
@@ -35,6 +38,11 @@ import (
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L6434 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7248 at v20.2.4).
 const completeLockName = "RGWCompleteMultipart"
+
+// lockXattrPrefix is LOCK_PREFIX, which cls_lock names a lock's xattr with
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/lock/cls_lock.cc#L103-L117 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/lock/cls_lock.cc#L103-L117 at v20.2.4).
+const lockXattrPrefix = "lock."
 
 // mpOptions are the multipart tunables, read once at Open. The defaults in
 // the comments are rgw.yaml.in's, identical at v19.2.6 and v20.2.4.
@@ -110,17 +118,41 @@ func newLockCookie() string {
 // same cookie (unlockMeta), which, being the attempt's own, releases nothing
 // another request of this gateway holds; its ENOENT, for a lock that did
 // not land, is ignored. A context already ended sends neither.
-func (s *Store) lockMeta(ctx context.Context, ref mpRef, cookie string) error {
-	if err := ctx.Err(); err != nil {
-		return err
+//
+// first reports that no completion or abort ever held the lock before this
+// one, so that no head can name the upload's parts and none has to be read
+// (uploadVersion): every completion at both floors locks the meta object
+// before it writes a head
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6437-L6449 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7248-L7260 at v20.2.4),
+// and the lock's xattr outlives it, since an unlock, a break and an expiry
+// rewrite the xattr without the locker and none removes it
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/lock/cls_lock.cc#L282-L315 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/lock/cls_lock.cc#L282-L315 at v20.2.4).
+// The op that takes the lock compares the xattr as absent, so no completion
+// comes between the two; a compare that fails, ECANCELED, takes the lock in a
+// second op without it.
+func (s *Store) lockMeta(ctx context.Context, ref mpRef, cookie string) (first bool, err error) {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return false, ctxErr
 	}
-	w := radosclient.NewWriteOp()
-	lock.LockExisting(w, completeLockName, cookie, "", s.mp.lockMaxTime, s.release)
-	_, err := ref.pool.Write(ctx, ref.oid, w, radosclient.OpFlagNone)
-	if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
-		s.unlockMeta(ctx, ref, cookie)
+	for _, first = range []bool{true, false} {
+		w := radosclient.NewWriteOp()
+		w.AssertExists()
+		if first {
+			w.CmpXattr(lockXattrPrefix+completeLockName, radosclient.CmpEQ, nil)
+		}
+		lock.Lock(w, lock.LockOp{Name: completeLockName, Type: lock.TypeExclusive, Cookie: cookie, Duration: s.mp.lockMaxTime}, s.release)
+		_, err = ref.pool.Write(ctx, ref.oid, w, radosclient.OpFlagNone)
+		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+			s.unlockMeta(ctx, ref, cookie)
+			return false, err
+		}
+		if !errors.Is(err, radosclient.ErrCanceled) {
+			break
+		}
 	}
-	return err
+	return first && err == nil, err
 }
 
 // The completion record, the attrs ceph/ceph#72103 (tracker #80896, in
@@ -381,73 +413,129 @@ func manifestPrefixes(m *meta.Manifest) map[string]bool {
 	return out
 }
 
-// versionScanSkew is how long before its upload's initiation uploadVersion
-// still looks for a version that names the upload's parts: the request clock
-// skew S3 allows, 15 minutes, as a version that names them was written by a
-// completion of the upload, after its initiation, on a gateway whose clock
-// may run behind.
-const versionScanSkew = 15 * time.Minute
-
-// uploadVersion is the version of up's key that names an object written
-// under one of prefixes, an earlier completion's of up, or nil when none
-// does: the key's current version, its OLH followed, and, on a bucket whose
-// versioning was ever enabled, the listed versions with a multipart ETag,
-// each head read without following the OLH, in the listing's epoch order,
-// newest first, until the first entry older than up's initiation
-// (scanStart) less versionScanSkew, and then the null version on its
-// own (nullUploadVersion), whose list entry a null version written over an
-// earlier one and never linked leaves at the earlier one's epoch and with
-// its metadata. A version a later write made noncurrent still names its
-// parts, which an abort must not queue for the GC and a completion must not
-// write a second version over; one written before the bound is not found
-// (docs/differences.md, "CompleteMultipartUpload finishes an earlier
-// completion of its upload instead of writing it again").
-func (s *Store) uploadVersion(ctx context.Context, up *op.Upload, ref mpRef, parts []meta.UploadPartInfo) (*op.ObjectState, error) {
+// uploadVersion is a stored version of up's key whose manifest names an object
+// written under one of prefixes, an earlier completion's of up, or nil when
+// none does. Its parts are that version's: an abort must not queue them for
+// the GC and a completion must not write a second version over them.
+//
+// Only a version's own head says what it names. A completion that stops after
+// its head write leaves the version's list entry, when it has one, as an
+// earlier write of the same instance made it, with that write's ETag and
+// mtime, so nothing is taken from an entry but the instance it names. Every
+// version is read, partHeadStats at a time: the key's current version, its OLH
+// followed, the key's own head, which holds the null version's data, and each
+// instance the key's index shard holds a list entry or an instance entry of
+// (versionInstances), listed or not. A head that cannot be read or decoded is
+// an error, which leaves the parts where they are.
+//
+// That is a head read for each version, so a caller asks only when a
+// completion may have written one (lockMeta's first). A version with neither
+// index entry nor the OLH naming it, whose index entries were lost, is not
+// found (docs/differences.md, "AbortMultipartUpload leaves a completed
+// upload's parts alone").
+func (s *Store) uploadVersion(ctx context.Context, up *op.Upload, parts []meta.UploadPartInfo) (*op.ObjectState, error) {
 	prefixes := uploadPrefixes(up.Key.Name, up.ID, parts)
-	rec, key := up.Bucket, up.Key
-	cur, err := s.currentVersion(ctx, rec, key)
+	rec, key := up.Bucket, olhHeadKey(up.Key)
+	cur, err := s.currentVia(ctx, rec, key, s.uploadHead)
 	if err != nil {
 		return nil, err
 	}
 	if cur.Exists && namesUploadObjects(cur.Manifest, prefixes) {
 		return cur, nil
 	}
-	if !rec.Info.Versioned() {
-		return nil, nil
-	}
-	initiated, err := s.scanStart(ctx, up, ref, parts)
+	instances, err := s.versionInstances(ctx, rec, key)
 	if err != nil {
 		return nil, err
 	}
-	since := initiated.Add(-versionScanSkew)
-	var (
-		found    *op.ObjectState
-		readErr  error
-		nullRead = cur.Exists && isNullVersion(cur.Key)
-	)
-	lerr := s.newOLHIndex(rec, key).listVersions(ctx, func(en rgw.DirEntry) bool {
-		switch {
-		case en.Meta.Mtime.Before(since):
-			return false
-		case en.Flags&rgw.FlagDeleteMarker != 0 || !strings.Contains(en.Meta.ETag, "-") || cur.Exists && en.Key.Instance == cur.Key.Instance:
-			return true
+	keys := []meta.ObjKey{key}
+	for _, instance := range instances {
+		if v := (meta.ObjKey{Name: key.Name, NS: key.NS, Instance: instance}); !isNullVersion(v) {
+			keys = append(keys, v)
 		}
-		nullRead = nullRead || en.Key.Instance == ""
-		st, rerr := s.readOLHHead(ctx, rec, meta.ObjKey{Name: key.Name, NS: key.NS, Instance: en.Key.Instance})
-		switch {
-		case rerr != nil:
-			readErr = rerr
-			return false
-		case st.Exists && namesUploadObjects(st.Manifest, prefixes):
-			found = st
-			return false
-		}
-		return true
-	})
-	if err := errors.Join(lerr, readErr); err != nil || found != nil || nullRead {
-		return found, err
 	}
-	return s.nullUploadVersion(ctx, rec, key, prefixes)
+	named := make([]*op.ObjectState, len(keys))
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(partHeadStats)
+	for i, v := range keys {
+		g.Go(func() error {
+			st, err := s.uploadHead(gctx, rec, v)
+			if err == nil && st.Exists && namesUploadObjects(st.Manifest, prefixes) {
+				named[i] = st
+			}
+			return err
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	for _, st := range named {
+		if st != nil {
+			return st, nil
+		}
+	}
+	return nil, nil
+}
+
+// versionInstancesPage is the instance entries versionInstances reads at once,
+// the most the class answers. A spec lowers it to read more than one page.
+var versionInstancesPage uint32 = 1000
+
+// versionInstances is the instance of every version of key's name its index
+// shard holds an entry of: the list entries' in the listing's order, newest
+// first, then those only an instance entry names, a version whose link never
+// landed or whose unlink did (rgw.BIListInstances). An entry that does not
+// decode is the class's error. An indexless bucket has none, and is not read:
+// the one Tentacle creates has no shard object.
+func (s *Store) versionInstances(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) ([]string, error) {
+	idx := s.newOLHIndex(rec, key)
+	if idx.x.blind() {
+		return nil, nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	add := func(instance string) {
+		if !seen[instance] {
+			seen[instance] = true
+			out = append(out, instance)
+		}
+	}
+	if err := idx.listVersions(ctx, func(en rgw.DirEntry) bool {
+		add(en.Key.Instance)
+		return true
+	}); err != nil {
+		return nil, err
+	}
+	for after, more := "", true; more; {
+		var ret rgw.BIListRet
+		err := idx.x.readShard(ctx, func(sh indexShard) error {
+			rop := radosclient.NewReadOp()
+			res := rgw.BIListInstances(rop, key.IndexKeyName(), after, versionInstancesPage, s.release)
+			if _, err := sh.pool.Read(ctx, sh.oid, rop, radosclient.OpFlagNone); err != nil {
+				return err
+			}
+			var err error
+			ret, err = res.Result()
+			return err
+		})
+		if err != nil {
+			return nil, op.FromRADOS(fmt.Errorf("listing the instance entries of %s: %w", versionName(rec, key), err), op.ScopeObject)
+		}
+		more = ret.IsTruncated && len(ret.Entries) > 0
+		for _, e := range ret.Entries {
+			if e.Type != rgw.BIIndexInstance {
+				more = false
+				break
+			}
+			d := denc.NewDecoder(e.Data)
+			en := rgw.DecodeDirEntry(d)
+			if err := d.Err(); err != nil {
+				return nil, fmt.Errorf("%w: decoding the index entry %q of %s: %w", op.ErrUnknown, e.Idx, versionName(rec, key), err)
+			}
+			add(en.Key.Instance)
+			after = e.Idx
+		}
+	}
+	return out, nil
 }
 
 // isNullVersion reports whether key names its name's null version.
@@ -455,81 +543,12 @@ func isNullVersion(key meta.ObjKey) bool {
 	return key.Instance == "" || key.Instance == meta.NullInstance
 }
 
-// nullUploadVersion is uploadVersion's own check of key's null version: one
-// lookup of its instance entry (getInstanceEntry) and, when that entry is a
-// version whose ETag is a multipart one, a read of its head, the key's OLH
-// head, without following the OLH. complete_op rewrites the null instance
-// entry a null version written over an earlier one names, while that
-// version's list entry stays at the earlier one's epoch with its metadata
-// until a link writes a new one (recordedLinkState), so the listing can
-// order it among older versions, or show it with another ETag.
-func (s *Store) nullUploadVersion(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, prefixes map[string]bool) (*op.ObjectState, error) {
-	null := meta.ObjKey{Name: key.Name, NS: key.NS}
-	en, err := s.getInstanceEntry(ctx, rec, null)
-	switch {
-	case errors.Is(err, radosclient.ErrNotFound):
-		return nil, nil
-	case err != nil:
-		return nil, op.FromRADOS(fmt.Errorf("reading the index entry of %s: %w", versionName(rec, null), err), op.ScopeObject)
-	case !en.Exists || en.Flags&rgw.FlagDeleteMarker != 0 || !strings.Contains(en.Meta.ETag, "-"):
-		return nil, nil
-	}
-	st, err := s.readOLHHead(ctx, rec, null)
-	if err != nil || !st.Exists || !namesUploadObjects(st.Manifest, prefixes) {
-		return nil, err
-	}
-	return st, nil
-}
-
-// scanStart is the time uploadVersion's scan starts from: the earlier of
-// up's initiation (uploadInitiated) and the earliest Modified among parts,
-// the upload's part infos in its meta object's omap, which no lock and no
-// listing repair rewrites. radosgw's check_disk_state writes the meta
-// object's RADOS mtime, which every lock moves, into a meta entry with a
-// pending op
-// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L10583 and
-// https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L10638 at v19.2.7,
-// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L11311 and
-// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L11366 at v20.2.4).
-// An upload without parts starts from its initiation alone; a part without a
-// Modified, or an initiation the index does not give, starts from the zero
-// time, which bounds nothing.
-func (s *Store) scanStart(ctx context.Context, up *op.Upload, ref mpRef, parts []meta.UploadPartInfo) (time.Time, error) {
-	start, err := s.uploadInitiated(ctx, up, ref)
-	if err != nil {
-		return time.Time{}, err
-	}
-	for i := range parts {
-		if parts[i].Modified.Before(start) {
-			start = parts[i].Modified
-		}
-	}
-	return start, nil
-}
-
-// uploadInitiated is when up was initiated: the mtime of its meta object's
-// index entry, written by CreateUpload, which ListMultipartUploads reports
-// as the upload's Initiated. The meta object's own mtime, which GetUpload
-// reports, moves with every part, lock and record written on it, and
-// radosgw's listing repair copies it into the entry (scanStart).
-// It is one bucket_list of the entry's shard, filtered to the entry's name.
-// An entry the listing does not find answers the zero time, which bounds
-// nothing: the scan is never narrowed on a guess.
-func (s *Store) uploadInitiated(ctx context.Context, up *op.Upload, ref mpRef) (time.Time, error) {
-	t, ok, err := s.entryMtime(ctx, up, ref)
-	if err == nil && !ok {
-		slog.WarnContext(ctx, "the index entry of a multipart upload is missing; its key's versions are read without a bound",
-			slog.String("upload", up.ID), slog.String("key", up.Key.Name))
-	}
-	return t, err
-}
-
 // entryMtime is the mtime of the index entry of up's meta object, and
 // whether the entry's shard lists one. An indexless bucket has no entry and
 // no shard, and is not read.
 func (s *Store) entryMtime(ctx context.Context, up *op.Upload, ref mpRef) (time.Time, bool, error) {
 	x := s.newIndexOp(up.Bucket, ref.key, "")
-	if x.blind {
+	if x.blind() {
 		return time.Time{}, false, nil
 	}
 	x.hashName = up.Key.Name

@@ -8525,6 +8525,20 @@ differ, rgw-go does the following.
     the relist did not list gets its unclaimed record back for the next
     reader. A pass starts no relist past its stop time, and a bucket delete
     none more than 32 s after it began.
+  - A known gap, which plan task V43 closes: no pass lists the null version
+    while the key's OLH log holds a removal of it. A delete naming `null`
+    logs one before its replay prepares the DEL, so a gateway that stops
+    after that prepare leaves both. A pass cancels the DEL, but its relist
+    gives way to the logged removal (`relinkOLHEntry`,
+    `internal/driver/delete_versioned.go`) and does not replay it, and every
+    later pass does the same: the data stays stored and in no listing, and
+    the record stays. A GET of the key replays the removal, which takes the
+    data, but only until the OLH's pending modification expires
+    (`rgw_olh_pending_timeout_sec`); from then on a GET naming
+    `versionId=null` serves the data, though no listing shows it. A new null
+    PutObject is listed and keeps its own data, and any other write or
+    delete of the key takes the old. The write had answered 503, so no
+    acknowledged write is lost.
   - Before it cancels a DEL the reader fences its remover: it gives the
     version's head, the OLH head for the null version, a fresh write tag,
     as an attribute write does, in one op that compares the tag it read and
@@ -11070,8 +11084,8 @@ does the following.
   DeleteObjects entry alike, with nothing read from or written to the data
   pool or the index for it (`noVersion`, `internal/driver/stat.go`;
   `DeleteObject`, `internal/driver/delete.go`), and the head's name is
-  refused whoever asks, so an attr write writes neither attr nor index
-  entry (`headRef`, `internal/driver/readpool.go`), as an upload id holding
+  refused to every caller but the two named below, so an attr write writes
+  neither attr nor index entry (`headRef`, `internal/driver/readpool.go`), as an upload id holding
   a `.` is refused in the op and again in the driver (`aliasedUpload`,
   `internal/op/uploadpart.go`; `metaRef`, `internal/driver/mp_layout.go`).
   radosgw serves every one of those requests against the head the name
@@ -11102,8 +11116,8 @@ does the following.
 
   An entry at such an instance that is **listed** — the completed shape —
   has its head and tails freed by the admin bucket removal with
-  `--purge-objects --bypass-gc`: that purge is the one caller that builds
-  such a head's name past the refusal (`purgeRef`,
+  `--purge-objects --bypass-gc`: that purge is the one caller that writes
+  to such a head past the refusal (`purgeRef`,
   `internal/driver/readpool.go`), without which it stops at that entry,
   having purged the ones before it in the page. **No path removes a bucket
   whose entry stays listed**, before or after this: the entry stays because
@@ -11128,7 +11142,52 @@ does the following.
   since it links the instance it keeps — answers 404 for a request that
   names no version at all, where radosgw serves that version. Its OLH
   resolves to an instance whose head's name is refused, and the refusal is
-  the answer.
+  the answer. A lifecycle expiration of that current version logs the same
+  refusal and leaves the object, each pass.
+
+  A request that neither names such a version nor asks for its data is
+  answered as for any other key:
+
+  - The conditions of a PutObject or CompleteMultipartUpload (If-Match,
+    If-None-Match) and, on a bucket whose versioning was ever enabled, of a
+    DeleteObject naming no version (If-Match, `x-amz-if-match-size`,
+    `x-amz-if-match-last-modified-time`) are checked on the version while it
+    is current. On a bucket never versioned such a DeleteObject answers 501
+    whatever it carries ("A DELETE of a key with versions on a bucket never
+    versioned is not implemented"). radosgw checks a delete's, and a
+    write's where the write makes a version with an instance, on the state
+    its follow of the OLH reads
+    ([rgw_rados.cc:6624-6715](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6624-L6715) at v19.2.7,
+    [rgw_rados.cc:7238-7329](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7238-L7329) at v20.2.4),
+    and a null version's write on the OLH head unfollowed
+    ([rgw_rados.cc:3185-3200](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L3185-L3200) at v19.2.7,
+    [rgw_rados.cc:3282-3297](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3282-L3297) at v20.2.4),
+    which answers the same for `*`. So If-None-Match: * answers 412 for a
+    key whose GET answers 404.
+    rgw-go reads the ETag, size and mtime from the version's index entry,
+    which is the key's own, and not from the head, which may be another
+    key's (`aliasedEntry`, `internal/driver/aliased.go`).
+  - CompleteMultipartUpload and AbortMultipartUpload of an upload of the key
+    finish. radosgw's read no version of the key: its abort reads the
+    upload's meta object and parts alone
+    ([rgw_sal_rados.cc:3155-3267](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L3155-L3267) at v19.2.7,
+    [rgw_sal_rados.cc:3995-4107](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L3995-L4107) at v20.2.4).
+    rgw-go's check for an earlier completion ("CompleteMultipartUpload
+    finishes an earlier completion of its upload instead of writing it
+    again") reads the head of such a version past the refusal (`uploadHead`),
+    and uses it only when its manifest names the upload's own objects. The
+    version is then that upload's object: an abort leaves its parts, and a
+    retried completion answers 200 with its version id, which
+    ListObjectVersions shows and no request reaches. A completion sent again
+    once its upload is gone is judged, when the head does not name the
+    upload, by the ETag of the version's index entry, and its 200 carries no
+    checksum and no encryption header, which the entry does not hold.
+  - Listing again another version of the key passes such a version over, and
+    so does a replay of the key's OLH log that holds its removal. That
+    replay trims the removal with the version's head and instance entry left
+    in place, where radosgw's removes them, since the head may be another
+    key's. A radosgw's second delete of the version finds its instance entry
+    and removes it.
 
   A request's `versionId` still reaches a RADOS name outside a version's
   head: `UploadPart` keeps it on the upload's key, so a part's stripes are
@@ -11138,6 +11197,19 @@ does the following.
   `internal/driver/headwrite.go`). radosgw builds the same names from the
   same input, so the names match; nothing reads a namespaced object by key
   and instance.
+- **A DELETE of a key with versions on a bucket never versioned is not
+  implemented.** A radosgw's write naming a `versionId` on a bucket whose
+  versioning was never enabled gives the key an OLH head. A DeleteObject or
+  DeleteObjects entry naming no version of such a key answers 501
+  NotImplemented (`readHead`, `internal/driver/stat.go`), whatever the
+  version's id holds, and so does the admin object removal. radosgw takes
+  its unversioned path, which does not follow the OLH, removes the head's
+  data keeping its OLH attrs, and answers 204
+  ([rgw_rados.cc:5798-5803](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5798-L5803) and
+  [rgw_rados.cc:5850](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5850) at v19.2.7,
+  [rgw_rados.cc:6410-6415](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6410-L6415) and
+  [rgw_rados.cc:6462](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6462) at v20.2.4).
+  A known gap, which plan task V42 closes.
 - **Writes name the null version's id and a copy's two versions.**
   PutObject and CompleteMultipartUpload send `x-amz-version-id` with the
   id of the version written: its instance on a bucket whose versioning is
@@ -13019,41 +13091,61 @@ does the following.
   rgw-go's own completions leave a record on the meta object, which decides
   a retry ("A CompleteMultipartUpload records itself on the meta object
   before its head write"). For a meta object without one, as a floor
-  radosgw leaves it, rgw-go reads the key's current version, its OLH
-  followed as a read follows it, and, in a bucket whose versioning was ever
-  enabled, each other version of the key whose ETag is a multipart one,
-  listed from the key's index shard newest first, before writing. The
-  listing stops at the first entry written more than 15 minutes, the
-  request clock skew S3 allows, before the earlier of two times: the mtime
-  of the meta object's index entry, which ListMultipartUploads reports as
-  the upload's Initiated, and the earliest Modified among the upload's part
-  records in the meta object's omap. The meta object's own mtime moves with
-  every part, lock and record written on it, and radosgw's listing repair,
-  `check_disk_state`, copies it into a meta entry that has a pending op
-  (`driver/rados/rgw_rados.cc:10583` and `:10638` at v19.2.7, `:11311` and
-  `:11366` at v20.2.4), as a meta removal that timed out leaves one; no
-  lock and no repair rewrites a part record. A version that names the
-  upload's parts was written by a completion of the upload, after its
-  initiation and its parts, so a version of a floor radosgw written more
-  than 15 minutes before that time is not found, which no correct clock
-  produces, and neither is one behind an entry that old, a version linked
-  after this upload's completion whose own write came more than 15 minutes
-  before the upload began. Nor is one whose parts were all uploaded again
-  after it was written once a listing repair moved the meta entry's mtime,
-  as the part records then carry the later uploads' times. The key's null
-  version is then read on its own, its instance entry and, when its ETag
-  is a multipart one, its head: a null version written over an earlier one
-  and never linked keeps that one's list entry, at its epoch and with its
-  metadata, which the listing orders and shows as the earlier version's.
-  When the meta object's index entry is missing, nothing bounds the
-  listing. The first version that names an object of the upload decides:
+  radosgw leaves it, rgw-go looks for a stored version of the key that names
+  the upload's parts, before writing, and so does its abort
+  ("AbortMultipartUpload leaves a completed upload's parts alone"):
+  - Whether to look is the meta object's to say. A completion at either
+    floor locks the meta object before it writes a head
+    ([rgw_op.cc:6437-6449](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6437-L6449) at v19.2.7,
+    [rgw_op.cc:7248-7260](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7248-L7260) at v20.2.4),
+    and the lock's xattr, `lock.RGWCompleteMultipart`, stays once the lock
+    is released, broken or expired
+    ([cls_lock.cc:282-315](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/lock/cls_lock.cc#L282-L315) at v19.2.7,
+    [cls_lock.cc:282-315](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/lock/cls_lock.cc#L282-L315) at v20.2.4).
+    rgw-go takes the lock in an op that compares that xattr as absent. When
+    it holds, no completion was ever begun, no head can name the parts, and
+    no version is searched: an abort reads none, and a completion reads the
+    key's current version alone, which replays what its OLH has pending.
+    When it does not, one more op takes the lock, and every version is
+    looked at.
+  - What a version names is its own head's to say, never an index entry's. A
+    completion that names a `versionId` again and stops between its head
+    write and its link leaves that version's list entry with the ETag and
+    mtime of the write before it, and its instance entry too when it stops
+    before its index completion. rgw-go takes only the instances from the
+    index: those of the key's list entries, and those of its instance
+    entries (`bi_list`), a version no listing shows among them. It reads
+    each version's head, 16 at a time, with the key's own head, the null
+    version's, and the version its OLH names. No time bounds the search.
+  - A head that cannot be read or decoded, or an index that cannot be
+    listed, fails the request with the upload kept.
+  - The cost is one head read a version and one index call for each 16 list
+    entries and each 1000 instance entries, paid only by an upload some
+    completion or abort has locked before: a retry, or the abort that
+    follows a completion that failed. An abort of a key whose versions
+    cannot all be read within the lock's term answers 503 and keeps the
+    upload, and the next one starts again from the first version, so a key
+    with too many for one term needs a longer one, `rgw_mp_lock_max_time`,
+    600 s by default.
+  - The search misses a version in two cases, and an abort then queues that
+    version's parts for deletion, as radosgw's does: its list entry and its
+    instance entry are both gone and it is not the key's current version, or
+    the bucket is indexless and it is neither the current version nor the
+    null version. An indexless bucket's index is not read, since the one
+    Tentacle creates has no shard objects.
+
+  The version that names an object of the upload decides, the current one
+  first, then the null version, then the others newest first:
   - when it is the object this completion would write, with the same
     ETag, size and part objects, rgw-go writes no head, removes the meta
     object with the parts' entries, and answers 200 with the ETag and that
     version's id, without checking the request's If-Match or If-None-Match
-    again. A version with an instance is linked already, since the current
-    version's read finds only its key's OLH target and the listing only list
-    entries, and it is not linked again. The null version, however it was
+    again. A version with an instance that has a list entry is not linked
+    again, whatever that entry holds, since a link would make a noncurrent
+    version current; after an in-place rewrite that stopped before its link
+    the listing keeps showing the earlier ETag. One that has none is first
+    linked, or answers 500 InternalError with the upload kept while a link
+    or a removal of it may still land. The null version, however it was
     found, is first linked when no link of it landed, as a replay links a
     recorded one ("A CompleteMultipartUpload records itself on the meta
     object before its head write"), and one that cannot be linked answers
@@ -13289,9 +13381,9 @@ does the following.
       head no index entry names, which the next abort finds through the
       record and removes the same way. A head whose tag another write
       changed in between, as an attr change by version id does, is kept and
-      the abort answers 500; the next abort takes that head for replaced,
-      as any recorded head that no longer carries the tag, and queues the
-      parts, which only the unlisted head names.
+      the abort answers 500; the next abort finds it through the record, with
+      no index entry to judge it by, and removes it under the tag it then
+      carries.
 
     So no link of the version, from either gateway and at any moment,
     leaves it listed without its head: a radosgw link in flight or a
@@ -13306,15 +13398,15 @@ does the following.
     index naming a version without its head. An unlinked null
     version keeps its parts and the abort removes the meta object alone: its
     head is the key's OLH head, which a failed null write also leaves;
-  - otherwise the key's versions, as a completion without a record reads
-    them ("CompleteMultipartUpload finishes an earlier completion of its
-    upload instead of writing it again"), the current one and, in a bucket
-    whose versioning was ever enabled, each noncurrent one written since
-    15 minutes before the upload's initiation or its earliest part, and its
-    null version: when one names an object of the upload, as a floor
-    radosgw's completion leaves it,
-    rgw-go answers 404 NoSuchUpload and changes nothing, where v19.2.6 and
-    v20.2.4 queue the object's parts. The upload stays listed until that
+  - otherwise, when any completion or abort has locked the upload before,
+    the head of every stored version of the key, on a bucket of any
+    versioning, listed or not, as a completion without a record reads them
+    ("CompleteMultipartUpload finishes an earlier completion of its upload
+    instead of writing it again", which says what that costs and what it
+    does not find): when one names an object of the upload, as a floor
+    radosgw's completion leaves it, rgw-go answers 404 NoSuchUpload and
+    changes nothing, where v19.2.6 and v20.2.4 queue the object's parts. The
+    upload stays listed until that
     version is overwritten or deleted, which queues its tails, the parts,
     after which an abort succeeds.
 - **A copy keeps its tail references when its head write timed out.** A
@@ -14229,7 +14321,8 @@ does the following.
   completes, unlisted, or for `keepCurrent` listed and not current. The
   relist and the transition record such a version for lifecycle and a
   bucket delete, which fence its remover, cancel that DEL once it is past
-  the tag timeout and list the version again; `keepCurrent` records its
+  the tag timeout and list the version again, but for the null version in
+  the known gap the entry named below describes; `keepCurrent` records its
   version, which they link current by `keepCurrent`'s own link while the
   OLH entry names it under the record's tag (entry "Lifecycle and a bucket
   delete list again a version a replay left unlisted"). A give-way on a
@@ -14467,7 +14560,8 @@ does the following.
     under that DEL's prepare tag, so a write answered 503 may be listed
     later, once the record's consumer lists its version again (entry
     "Lifecycle and a bucket delete list again a version a replay left
-    unlisted").
+    unlisted"), but not by a pass while the delete's removal is still in the
+    key's OLH log, the known gap that entry names.
 
   The link cancels no DEL itself, whatever its age, so a removal whose
   remover stopped after its prepare holds the key's null writes until the
@@ -14482,7 +14576,8 @@ does the following.
   retry does not end that: it answers 500 for as long as the DEL is pending.
   Its abort does, and so does a null PutObject or CopyObject, which answers
   503 itself but replaces the head's tag: the next pass then cancels the DEL
-  and lists the version, and the null write after it links. radosgw answers
+  and lists the version, and the null write after it links. In the known gap
+  that entry names, the pass cancels the DEL and lists nothing. radosgw answers
   the write 200 in all of these and leaves the state described below. A
   write cannot judge the DEL itself. Its stamp is the OSD's clock and the
   write's mtime the gateway's, so under skew a live removal's DEL, whose

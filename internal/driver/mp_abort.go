@@ -51,12 +51,13 @@ func (s *Store) Abort(ctx context.Context, up *op.Upload) error {
 	// earlier than this.
 	lockedAt := s.now()
 	cookie := newLockCookie()
-	if err := s.lockMeta(ctx, ref, cookie); err != nil {
+	first, err := s.lockMeta(ctx, ref, cookie)
+	if err != nil {
 		return fmt.Errorf("locking upload %s: %w", up.ID, op.FromRADOS(err, op.ScopeUpload))
 	}
 	ctx = context.WithoutCancel(ctx)
 	defer s.unlockMeta(ctx, ref, cookie)
-	a := abortState{lockedAt: lockedAt, cookie: cookie}
+	a := abortState{lockedAt: lockedAt, cookie: cookie, first: first}
 	for attempt := range maxMetaDeleteRetries {
 		err := s.abortRound(ctx, up, ref, &a)
 		if !errors.Is(err, radosclient.ErrCanceled) {
@@ -76,8 +77,11 @@ func (s *Store) Abort(ctx context.Context, up *op.Upload) error {
 // `continue` skips it
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_sal_rados.cc#L3195-L3201,
 // https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_sal_rados.cc#L3218).
+//
+// first is lockMeta's: no completion of the upload was ever begun.
 type abortState struct {
 	lockedAt  time.Time
+	first     bool
 	cookie    string
 	counted   partCleanup
 	accounted uint64
@@ -140,11 +144,11 @@ func (a *abortState) count(p meta.UploadPartInfo) {
 //     instance entry with nothing to reclaim them. A version with no instance
 //     entry left has no tag evidence of any kind, and its removal rests on
 //     the record naming an instance only that completion chose;
-//   - otherwise, when a version of the key, current or not (uploadVersion),
-//     names an object of the upload, an earlier completion left its meta
-//     object behind without a record (tracker #80896): NoSuchUpload, with
-//     nothing changed, where v19.2.6 and v20.2.4 queue the object's parts for
-//     the GC;
+//   - otherwise, unless no completion ever locked the upload, when a stored
+//     version of the key, listed or not (uploadVersion), names an object of
+//     the upload, an earlier completion left its meta object behind without a
+//     record (tracker #80896): NoSuchUpload, with nothing changed, where
+//     v19.2.6 and v20.2.4 queue the object's parts for the GC;
 //   - otherwise every part's current and past uploads are retired: their
 //     index entries with the meta object's removal, under the version read,
 //     and once the meta object is gone their stripes, heads included, to the
@@ -191,9 +195,11 @@ func (s *Store) abortRound(ctx context.Context, up *op.Upload, ref mpRef, a *abo
 	if err != nil {
 		return err
 	}
-	named, err := s.uploadVersion(ctx, up, ref, parts)
-	if err != nil {
-		return err
+	var named *op.ObjectState
+	if !a.first {
+		if named, err = s.uploadVersion(ctx, up, parts); err != nil {
+			return err
+		}
 	}
 	if named != nil {
 		slog.WarnContext(ctx, "not aborting an upload whose parts a version of the key names",

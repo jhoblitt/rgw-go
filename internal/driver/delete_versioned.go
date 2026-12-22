@@ -1552,8 +1552,12 @@ func (s *Store) heldNewer(ctx context.Context, idx *bucketOLHIndex, rec *op.Buck
 // instance record, the null data's for the null version (nullDataEntry), and,
 // when it lists before en, is no delete marker, names no list entry, and has
 // its head, the OLH head holding the null version's data, that head as read;
-// otherwise a nil head.
+// otherwise a nil head. A version whose instance names no version is none to
+// list again, and its head is neither read nor written.
 func (s *Store) unlistedNewer(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, en rgw.DirEntry) (rgw.DirEntry, *op.ObjectState, error) {
+	if meta.AliasedInstance(key.Instance) {
+		return rgw.DirEntry{}, nil, nil
+	}
 	read := s.getInstanceEntry
 	if key.Instance == "" {
 		read = s.nullDataEntry

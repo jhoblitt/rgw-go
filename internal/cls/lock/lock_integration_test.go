@@ -17,6 +17,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/radosclient/goceph"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
+	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
 )
 
 // haveErrno matches a *radosclient.Error carrying errno n, for the errnos
@@ -131,6 +132,55 @@ var _ = Describe("lock against a cluster", Label("integration"), func() {
 			To(MatchError(radosclient.ErrNotFound), "nothing left to unlock")
 		Expect(lockExisting("")).To(Succeed(), "a broken lock can be taken again")
 		Expect(write(ctx, oid, func(w *radosclient.WriteOp) { lock.Unlock(w, name, "", rel) })).To(Succeed())
+	})
+
+	// The driver takes the lock in an op that compares its xattr as absent, and
+	// frees an upload's parts unsearched when that holds. The emulator answers
+	// each step beside the OSD.
+	It("tells a lock never taken from one released, broken or lapsed, by its xattr compared as absent", func(ctx SpecContext) {
+		fake := fakerados.New()
+		fake.RegisterClass(lock.Class, fakerados.LockClass(), fakerados.LockWriteMethods...)
+		emulated, err := fake.Pool(ctx, cephtest.TestPool, "")
+		Expect(err).NotTo(HaveOccurred())
+		for who, p := range map[string]struct {
+			pool radosclient.Pool
+			id   uint64
+		}{"the OSD": {pool, cluster.InstanceID()}, "the emulator": {emulated, fake.InstanceID()}} {
+			send := func(oid string, build func(*radosclient.WriteOp)) error {
+				w := radosclient.NewWriteOp()
+				build(w)
+				_, err := p.pool.Write(ctx, oid, w, radosclient.OpFlagNone)
+				return err
+			}
+			first := func(oid string, d time.Duration) error {
+				return send(oid, func(w *radosclient.WriteOp) {
+					w.AssertExists()
+					w.CmpXattr("lock."+name, radosclient.CmpEQ, nil)
+					lock.Lock(w, lock.LockOp{Name: name, Type: lock.TypeExclusive, Cookie: "c", Duration: d}, rel)
+				})
+			}
+			Expect(first(scratch("absent"), time.Minute)).To(MatchError(radosclient.ErrNotFound), "%s: a missing object", who)
+			for what, end := range map[string]func(oid string){
+				"released": func(oid string) {
+					Expect(send(oid, func(w *radosclient.WriteOp) { lock.Unlock(w, name, "c", rel) })).To(Succeed(), who)
+				},
+				"broken": func(oid string) {
+					holder := lock.EntityName{Type: lock.EntityTypeClient, Num: int64(p.id)} //nolint:gosec // a global id fits an i64
+					Expect(send(oid, func(w *radosclient.WriteOp) { lock.BreakLock(w, name, holder, "c", rel) })).To(Succeed(), who)
+				},
+				"lapsed": func(string) { time.Sleep(1500 * time.Millisecond) },
+			} {
+				oid := scratch(what)
+				Expect(send(oid, func(w *radosclient.WriteOp) { w.WriteFull([]byte("x")) })).To(Succeed(), who)
+				Expect(first(oid, time.Second)).To(Succeed(), "%s: an object never locked", who)
+				Expect(first(oid, time.Second)).To(MatchError(radosclient.ErrCanceled), "%s: while it is held", who)
+				end(oid)
+				Expect(first(oid, time.Second)).To(MatchError(radosclient.ErrCanceled), "%s: once %s", who, what)
+				Expect(send(oid, func(w *radosclient.WriteOp) {
+					lock.Lock(w, lock.LockOp{Name: name, Type: lock.TypeExclusive, Cookie: "c", Duration: time.Minute}, rel)
+				})).To(Succeed(), "%s: the same lock without the compare, once %s", who, what)
+			}
+		}
 	})
 
 	It("creates a missing object when the lock is sent without assert_exists", func(ctx SpecContext) {

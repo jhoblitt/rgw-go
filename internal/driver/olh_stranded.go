@@ -42,7 +42,7 @@ const strandedRemovals = 16
 // https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1909-L1918 at v20.2.4).
 // A write over a head that exists is none, a rewrite of one included.
 func meetsStrandedOLH(hw *headWrite, st *op.ObjectState, x *indexOp) bool {
-	return hw.olhEpoch != nil && !st.Exists && !x.blind && hw.key.NS == "" &&
+	return hw.olhEpoch != nil && !st.Exists && !x.blind() && hw.key.NS == "" &&
 		hw.rec.Info.Versioned() && !versionedOp(hw, st)
 }
 
