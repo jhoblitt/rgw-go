@@ -388,7 +388,9 @@ func pick(from []string, sel uint8) []string {
 // served is how the S3 handler reads req, as text: the route Dispatch picks
 // at each release, the tenant, bucket, object and version ParseRequest
 // names, each query argument, and the value of each header of names as
-// op.HeaderValue reads it, less the white space a signature does not cover.
+// op.HeaderValue reads it, less the white space a signature need not cover:
+// all of it for an exempt header (foldExempt) and for one outside x-amz- but
+// decidingHeaders.
 // It is false for a request the router or the parse refuses before
 // authentication.
 func served(req *http.Request, names []string) (string, bool) {
@@ -422,7 +424,10 @@ func served(req *http.Request, names []string) (string, bool) {
 			// one that sends UNSIGNED-PAYLOAD (expectedPayloadHash).
 			v, ok = unsignedPayload, true
 		}
-		if ok {
+		switch {
+		case ok && (strings.HasPrefix(name, "x-amz-") || decidingHeaders[name]) && !foldExempt(name, v):
+			fmt.Fprintf(&b, "%s: %q\n", name, v)
+		case ok:
 			fmt.Fprintf(&b, "%s: %q\n", name, strings.Fields(v))
 		}
 	}

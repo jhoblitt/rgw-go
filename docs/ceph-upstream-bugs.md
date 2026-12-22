@@ -39175,7 +39175,9 @@ Every new entry adds its row to this table, in document order.
 ## radosgw's SigV4 canonical headers fold runs of spaces the handlers read as sent
 
 - **Kind:** defect, possibly security-relevant (what a signature covers).
-  Found by reading, **not reproduced** on a running radosgw.
+  Reproduced on running radosgw at v19.2.7 and v20.2.4, 2026-12-22, for
+  `X-Amz-Copy-Source` (s3-tests,
+  `test_sigv4_signed_copy_source_with_double_space`).
 - **Evidence:** paths are under `src/rgw/`; each pair of links is
   v19.2.7's, then v20.2.4's.
   - `get_v4_canonical_headers` writes each signed header's value through
@@ -39212,26 +39214,40 @@ Every new entry adds its row to this table, in document order.
     stand
     ([rgw_common.cc:422-464](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L422-L464),
     [rgw_common.cc:435-477](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L435-L477)).
+  - `trim_all` is applied to every signed header, not to `x-amz-` alone, and
+    the conditions and `Range` are read as the frontend gives them
+    ([rgw_rest.cc:843-847](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L843-L847),
+    [rgw_rest.cc:843-847](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L843-L847)).
+    By reading, not run, a run inside such a value differs in the same way.
+  - White space at a value's end is no such gap: it does not reach the
+    handlers. A signed `If-None-Match: *` followed by a blank continuation
+    line, which is one space or a space and a tab, or by spaces on its own
+    line, over an existing object, is answered 412 on both releases, and the
+    object is unchanged (raw-socket probe, 2026-12-22).
   - A percent-encoded space is no white space to `trim_all`, so a value that
     encodes its spaces has a canonical form of its own.
-  - Not known: what the HTTP frontend's parser does to white space inside a
-    value before `init_env` reads it. If it shortened a run itself, the
-    handlers and the signature would read one value.
+  - The HTTP frontend's parser leaves a run inside a value as sent. With the
+    keys `a b` and `a  b` in a bucket, a copy signed for the source `/b/a b`
+    and sent with `/b/a  b` is answered 200 and writes the content of `a  b`,
+    as is one signed and sent with `/b/a  b`. The other headers were not run.
 - **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** reproduces it. `canonicalHeadersV4` (`internal/auth/sigv4.go`)
-  folds each signed value as `trim_all` does (`collapseSpace`,
-  `internal/auth/encoding.go`), and the handlers read the header as sent
-  (`op.HeaderValue`, `internal/op/request.go`): the sources `/b/a b` and
-  `/b/a  b` give one canonical text, and `parseCopySource`
-  (`internal/s3/copyobject.go`) reads the keys `a b` and `a  b` from them. A
-  numbered plan task will change it. Its reader of `x-amz-trailer`
-  (`TrailerNames`, `internal/op/checksumreq.go`) gives one list of names for
-  both forms already. SigV2 is not affected: its string to sign holds each
-  `x-amz-` value unfolded (`writeCanonAmz`, `internal/auth/sigv2.go`).
+- **rgw-go:** not affected. Its verifier refuses 400 a SigV4 request that signs
+  an `x-amz-` header, a condition, `Range`, `Origin`,
+  `Access-Control-Request-Method`, `X-Forwarded-Proto`, `X-Forwarded-For` or
+  `Referer` whose value the canonical headers write otherwise
+  (`foldedInSignature`, `internal/auth/encoding.go`). `User-Agent`,
+  which it serves, stays open to a run, as in radosgw. It exempts
+  `x-amz-meta-*`, whose run it stores as sent as radosgw does, and headers
+  whose reader gives one answer for both values (docs/differences.md, "A
+  signed header whose signature covers another value of it"). SigV2 is not
+  affected in either gateway: its string to sign holds each `x-amz-` value
+  unfolded
+  ([rgw_auth_s3.cc:66-86](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L66-L86),
+  [rgw_auth_s3.cc:67-87](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L67-L87)).
 - **Upstream:** pending.
 - **Found:** the review of rgw-go's query check, 2026-12-21, comparing what
   the verifier and the handlers read. Seen on rgw-go's canonical headers and
-  copy-source parser; derived from the source for radosgw, not reproduced.
+  copy-source parser, then reproduced on radosgw by F51's s3-tests run.
 
 ## cls_rgw's bi_list for one name can end before the name's instance entries
 

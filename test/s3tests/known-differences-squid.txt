@@ -315,3 +315,6 @@
 
 # A query a SigV4 signature and the argument parser read differently is refused 400, on every signing route and unsigned; radosgw serves it (differences: "A query a signature and the arguments read differently")
 ^s3tests\.functional\.test_headers::test_query_signature_and_arguments_disagree$
+
+# A signed x-amz-copy-source holding a raw double space, whose signature covers the single-spaced key too, is refused 400; radosgw copies the double-spaced key (differences: "A signed header whose signature covers another value of it")
+^s3tests\.functional\.test_headers::test_sigv4_signed_copy_source_with_double_space$

@@ -328,7 +328,11 @@ func canonicalQueryV4(rawQuery string, presigned bool) string {
 // Content-Type or payloadHashHeader
 // (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L765-L797);
 // rgw-go takes v19.2.7's rule on Tentacle too (docs/differences.md). Every
-// refusal is EPERM.
+// refusal is EPERM but the last: a signed header whose value the
+// canonical headers fold (foldedInSignature) is EINVAL, which radosgw does not
+// refuse, since its handler would read a value the signature does not fix
+// (docs/differences.md). The value judged is the one header answers, the last,
+// which every handler reads.
 func canonicalHeadersV4(rv *requestView, signedHeaders string, insecure bool, hostPort string) (string, error) {
 	m := map[string]string{}
 	for tok := range strings.SplitSeq(signedHeaders, ";") {
@@ -361,6 +365,10 @@ func canonicalHeadersV4(rv *requestView, signedHeaders string, insecure bool, ho
 	}
 	var b strings.Builder
 	for _, k := range slices.Sorted(maps.Keys(m)) {
+		if v, _ := rv.header(k); foldedInSignature(asciiLower(k), v) {
+			return "", op.ErrInvalidArgument.WithMessage(asciiLower(k) +
+				" is signed and holds a run of white space, or ends in white space, which its signature does not cover")
+		}
 		b.WriteString(k)
 		b.WriteByte(':')
 		b.WriteString(collapseSpace(m[k]))

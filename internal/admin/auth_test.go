@@ -94,6 +94,41 @@ var _ = Describe("admin handler behind the auth verifier", func() {
 		return rec
 	}
 
+	// The verifier is the one the S3 handler uses, so a signed x-amz- header
+	// whose signature folds its white space is refused here too, before an op.
+	It("refuses a signed header holding a run of white space, by header and presigned", func(ctx SpecContext) {
+		ran := 0
+		h.Register("get_info", func(_ context.Context, w http.ResponseWriter, _ *op.Request, _ admin.Request) error {
+			ran++
+			w.WriteHeader(http.StatusNoContent)
+			return nil
+		})
+		creds := aws.Credentials{AccessKeyID: "AKsys", SecretAccessKey: "SKsys"}
+		signer := v4.NewSigner(func(o *v4.SignerOptions) { o.DisableHeaderHoisting = true })
+		for _, presigned := range []bool{false, true} {
+			for sent, want := range map[string]int{"a b": http.StatusNoContent, "a  b": http.StatusBadRequest, "a b ": http.StatusBadRequest} {
+				req := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1/admin/info?X-Amz-Expires=300", nil)
+				req.Header.Set("X-Amz-Expected-Bucket-Owner", "a b")
+				if presigned {
+					signed, _, err := signer.PresignHTTP(ctx, creds, req, "UNSIGNED-PAYLOAD", "s3", "us-east-1", now)
+					Expect(err).NotTo(HaveOccurred())
+					req = httptest.NewRequestWithContext(ctx, http.MethodGet, signed, nil)
+				} else {
+					req.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
+					Expect(signer.SignHTTP(ctx, creds, req, "UNSIGNED-PAYLOAD", "s3", "us-east-1", now)).To(Succeed())
+				}
+				req.Header.Set("X-Amz-Expected-Bucket-Owner", sent)
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				Expect(rec.Code).To(Equal(want), "%q, presigned %t: %s", sent, presigned, rec.Body.String())
+				if want == http.StatusBadRequest {
+					Expect(rec.Body.String()).To(HavePrefix(`{"Code":"InvalidArgument",`))
+				}
+			}
+		}
+		Expect(ran).To(Equal(2))
+	})
+
 	It("runs one op for a request signed in one query order and sent in another", func(ctx SpecContext) {
 		var ran []string
 		for _, name := range admin.RouteNamesForTest {

@@ -2592,17 +2592,30 @@ only record.
     space; the copy source's ETag conditions, compared with a stored ETag, which holds no space; its
     date conditions, whose parser takes any run for one; and `x-amz-trailer`, whose reader proves the
     point in its comment (`internal/op/checksumreq.go:109-138`).
-- **Decision:** refuse, which is recommended here for the review to confirm. A SigV4 request, by
-  header or presigned, that signs an `x-amz-` header whose value holds two or more white space
-  characters together inside it answers 400 InvalidArgument, naming the header and not its value. Every signed `x-amz-` header is held to
-  it except a short list, each with its reason beside it: `x-amz-meta-*`, the date-valued headers and
-  `x-amz-trailer`. Reasons:
+- **Decision:** refuse, confirmed by the review. A SigV4 request, by header or presigned, that signs
+  an `x-amz-` header whose canonical form is another value, for a run of white space inside it or
+  white space at its end, answers 400 InvalidArgument, naming the header and not its value. Every
+  signed `x-amz-` header is held to it except a short list, each with its reason beside it:
+  `x-amz-meta-*`, `x-amz-trailer`, and the dates that begin with a day's name. Outside `x-amz-` a
+  list of headers is held to it, those whose value decides something: the four conditionals (the same
+  dates exempt), `Range`, `Origin`, `Access-Control-Request-Method`, `X-Forwarded-Proto`,
+  `X-Forwarded-For` and `Referer`. This was first drawn at `x-amz-`; the review's follow-up showed a signed
+  `If-None-Match: *` that one added space turned into an overwrite (2026-12-22). That was rgw-go's
+  alone: radosgw's frontend drops a space at a value's end, and a probe of both releases was
+  answered 412. Reasons:
   - It fails loudly. A copy source and a tag set have a correct spelling, the space percent-encoded.
     A grantee id does not, since the header is not decoded, but an ACL document in the body can name
     it.
   - A list of exemptions covers a header added later without anyone remembering to add it. A list of
     guarded headers would not.
-  - The dates are exempt because asctime's form puts two spaces before a one-digit day.
+  - The dates are exempt because asctime's form puts two spaces before a one-digit day. One in
+    ISO 8601 form is not: its parser scales a fraction by its length, white space included.
+  - Outside `x-amz-` the guarded headers are listed instead, since a client may sign any header and a
+    run in one that decides nothing is no reason to refuse it. A spec fails when the code reads a
+    header by name that neither list holds.
+  - `Referer` and `User-Agent` are policy keys whose answer a run can change. `Referer` is held: a URI
+    holds no raw space. `User-Agent` is served and documented: it is free text, and the AWS SDK for
+    Java v1 signs it.
   - `x-amz-meta-*` is exempt because a run there is ordinary text a client means to keep. What stays
     open is the length of a run in a stored value, as on radosgw, and `docs/differences.md` says so.
 - **What each choice costs:**
@@ -2627,8 +2640,11 @@ only record.
      and a lone tab does not. The value judged is the header's last, the one both readers take.
   3. A request the check refuses reaches no op. A malformed copy source keeps the 400 it gets before
      authentication.
-  4. SigV2 requests, anonymous requests, browser uploads and headers outside `x-amz-` answer as today.
-     A signature need not cover the last, so a run in one adds nothing to what may already differ.
+  4. SigV2 requests, anonymous requests, browser uploads and unsigned headers outside `x-amz-` answer
+     as today. A signed header outside `x-amz-` is held to the check where its value decides
+     something, as the Decision lists. One that is only stored and returned (`Content-Type`,
+     `Cache-Control`, `Content-Disposition`, `Content-Encoding`, `Content-Language`, `Expires`) is
+     served as sent, as `x-amz-meta-*` is.
 - **Seams:** none new; one predicate beside `collapseSpace`, and the exemption list beside it.
 - **Specs:** on both releases:
   - for each header the first list names, two spaces signed by header and presigned: 400, no op run;
