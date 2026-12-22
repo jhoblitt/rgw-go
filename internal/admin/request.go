@@ -2,6 +2,7 @@ package admin
 
 import (
 	"fmt"
+	"math/bits"
 	"slices"
 	"strings"
 
@@ -26,15 +27,26 @@ type Args struct {
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_common.cc#L918-L924 at v19.2.6,
 	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L931-L937 at v20.2.4).
 	sys map[string]string
-	// sub is the first admin sub-resource in query order: append records
-	// only the first
-	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_common.cc#L962-L975 at v19.2.6).
-	sub string
+	// subs is the set of adminSubResources the query holds, a bit per index
+	// in that list. append records only the first in query order
+	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_common.cc#L962-L975 at v19.2.6),
+	// so the op it chooses rests on an order no signature covers; rgw-go
+	// keeps the set and chooses from that (docs/differences.md).
+	subs uint
 }
 
 // adminSubResources are the names RGWHTTPArgs::append takes as admin
-// sub-resources.
-var adminSubResources = []string{"subuser", "key", "caps", "index", "policy", "quota", "list", "object", "sync"}
+// sub-resources. It is an array so that len is a constant and the guard
+// below is the compiler's.
+var adminSubResources = [...]string{"subuser", "key", "caps", "index", "policy", "quota", "list", "object", "sync"}
+
+// Args.subs holds one bit per index in adminSubResources, so the list must
+// fit in a uint. Go makes a shift at or past the operand's width 0, so a
+// name past it would set no bit, SubResources would never report it, and
+// the method's default op would run for a query naming it: create_user on a
+// user PUT, remove_user on a user DELETE. This declaration's length is
+// negative, and so will not compile, if the list ever outgrows uint.
+var _ [bits.UintSize - len(adminSubResources)]struct{}
 
 // ParseArgs is RGWHTTPArgs::parse
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_common.cc#L848-L898 at v19.2.6):
@@ -56,8 +68,8 @@ func ParseArgs(rawQuery string) Args {
 		} else {
 			a.vals[name] = val
 		}
-		if a.sub == "" && slices.Contains(adminSubResources, name) {
-			a.sub = name
+		if i := slices.Index(adminSubResources[:], name); i >= 0 {
+			a.subs |= 1 << i
 		}
 	}
 	return a
@@ -185,8 +197,17 @@ func (a Args) RefuseNUL() error {
 	return nil
 }
 
-// SubResource is the first admin sub-resource in the query, "" when none.
-func (a Args) SubResource() string { return a.sub }
+// SubResources are the admin sub-resource names the query holds, in
+// adminSubResources' order and never in the query's, nil when none.
+func (a Args) SubResources() []string {
+	var names []string
+	for i, name := range adminSubResources {
+		if a.subs&(1<<i) != 0 {
+			names = append(names, name)
+		}
+	}
+	return names
+}
 
 // lowerASCII is tolower over every byte in the C locale.
 func lowerASCII(s string) string {

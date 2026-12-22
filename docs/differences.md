@@ -625,6 +625,154 @@ review and verified against the tree.
   checking, so an object written between its listing and the removal is
   left without a bucket; rgw-go answers 409 BucketNotEmpty instead, and a
   retry purges it.
+- **An admin request's op is chosen from the set of admin sub-resource
+  names its query holds, never from their order.** `RGWHTTPArgs::append`
+  files only the first of the nine names it takes as admin sub-resources —
+  `subuser`, `key`, `caps`, `index`, `policy`, `quota`, `list`, `object`
+  and `sync` — and the admin handlers choose their op by
+  `sub_resource_exists`
+  ([rgw_common.cc:962-975](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L962-L975),
+  [rgw_common.cc:975-988](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L975-L988);
+  [rgw_rest_user.cc:1129-1177](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rest_user.cc#L1129-L1177),
+  [rgw_rest_user.cc:1139-1187](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rest_user.cc#L1139-L1187)),
+  so radosgw's op rests on the query's order, which SigV4's canonical query
+  does not hold: `get_v4_canonical_qs` collects the pairs in a
+  `std::multimap` keyed by the encoded name and writes them in the map's
+  order
+  ([rgw_auth_s3.cc:604-660](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L604-L660),
+  [rgw_auth_s3.cc:610-666](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L610-L666);
+  docs/ceph-upstream-bugs.md, "radosgw chooses an admin operation by the
+  first admin sub-resource of a query whose order SigV4 does not sign").
+  rgw-go keeps the whole set the query holds (`internal/admin/request.go`)
+  and chooses from it (`internal/admin/dispatch.go`). The reason is that
+  **under SigV4 the set is what the signature covers, for a query the
+  canonical query and the argument parser read alike**: the canonical query
+  holds every name and value it reads, sorted, so one signature covers
+  every order of one set. The two readers do not read every query alike: a
+  malformed percent-escape or a leading `?` can make the canonical query
+  name a sub-resource the parser does not hold, or the parser hold one it
+  does not name, and the op then follows the parser's set
+  ("[radosgw's SigV4 canonical query and its argument parser split and decode a query token in opposite orders](ceph-upstream-bugs.md#radosgws-sigv4-canonical-query-and-its-argument-parser-split-and-decode-a-query-token-in-opposite-orders)").
+  Task F21 closes that gap by refusing, ahead of both readers, the queries
+  on which they can differ. **Under SigV2 the set is not what the signature
+  covers**, and that gap is rgw-go's own for now; the end of this entry
+  describes it. rgw-go differs from radosgw in four ways:
+  - **A name the method's handler does not test no longer hides one it
+    does.** A user GET tests `quota` and `list`, so radosgw answers `GET
+    /admin/user?key&quota` with the user info, having filed `key` and
+    found neither; rgw-go answers the quota get, as it does for
+    `?quota&key`. The same holds for one documented request, `GET
+    /admin/bucket?policy` with an `object`
+    ([adminops.rst:1775-1794](https://github.com/ceph/ceph/blob/v19.2.7/doc/radosgw/adminops.rst#L1775-L1794),
+    [adminops.rst:2496-2515](https://github.com/ceph/ceph/blob/v20.2.4/doc/radosgw/adminops.rst#L2496-L2515)):
+    rgw-go reads the object's policy whichever name comes first, where
+    radosgw answers the bucket info when `object` does.
+  - **`key` beside `subuser` on a user PUT or DELETE is the key op in
+    either order.** It is the one request the Admin Ops API documents that
+    names two names the method tests, the key create and remove taking a
+    subuser
+    ([adminops.rst:1118-1137](https://github.com/ceph/ceph/blob/v19.2.7/doc/radosgw/adminops.rst#L1118-L1137),
+    [adminops.rst:1242-1268](https://github.com/ceph/ceph/blob/v19.2.7/doc/radosgw/adminops.rst#L1242-L1268);
+    [adminops.rst:1839-1858](https://github.com/ceph/ceph/blob/v20.2.4/doc/radosgw/adminops.rst#L1839-L1858),
+    [adminops.rst:1963-1989](https://github.com/ceph/ceph/blob/v20.2.4/doc/radosgw/adminops.rst#L1963-L1989)),
+    and radosgw serves it as the subuser create or remove when the query
+    names `subuser` first.
+  - **The excluded bucket sync wins over the bucket link.** `sync` is one
+    of the two names a bucket PUT tests, and rgw-go excludes the op it
+    selects with multisite (docs/exclusions.md), so `PUT
+    /admin/bucket?object=o&sync&bucket=b&uid=u` — and `?index&sync`, and
+    `?policy&sync` — is 405 on both releases, where radosgw files the
+    first name, tests neither `quota` nor `sync`, and serves the bucket
+    link
+    ([rgw_rest_bucket.cc:405-414](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rest_bucket.cc#L405-L414),
+    [rgw_rest_bucket.cc:405-414](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rest_bucket.cc#L405-L414)).
+    Availability only; no documented request names two of the nine on a
+    bucket PUT.
+  - **Every other query naming more than one of a method's own names is
+    400 InvalidArgument.** "Other" is every such query but `key` with
+    `subuser`, which the bullet above serves. The refusal is at dispatch,
+    so before authentication and before any op runs, where an unknown
+    method is also refused. It reaches `quota` with `list` on a user GET;
+    any two of `subuser`, `key`, `caps` and `quota` on a user PUT except
+    `key` with `subuser`; any two of `subuser`, `key` and `caps` on a user
+    DELETE except `key` with `subuser`; `policy` with `index` on a bucket
+    GET; `quota` with `sync` on a bucket PUT; and any three or more of a
+    method's names. No documented request names such a set. radosgw serves
+    whichever of them its query names first. Refusing every query that
+    names two of the nine was rejected, because it refuses the documented
+    key ops.
+
+  The metadata routes are unchanged. They test the arguments themselves,
+  not the sub-resource
+  ([rgw_rest_metadata.cc:302-309](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_metadata.cc#L302-L309),
+  [rgw_rest_metadata.cc:302-309](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_metadata.cc#L302-L309)),
+  so none of the nine selects there and no pair of them is refused.
+
+  **Under SigV2 the set is not what the signature covers, so the op can be
+  one the signature does not name.** SigV2's canonical resource writes
+  only the sub-resources of a fixed list
+  ([rgw_auth_s3.cc:31-60](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L31-L60),
+  [rgw_auth_s3.cc:32-61](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L32-L61))
+  that the request filed
+  ([rgw_auth_s3.cc:91-124](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L91-L124),
+  [rgw_auth_s3.cc:92-125](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L92-L125)),
+  and of the nine only `policy` is on that list. rgw-go's verifier files
+  the first of the nine alone, as `append` does (`parseQuery`,
+  `internal/auth/request.go`), and writes what it filed
+  (`canonicalResourceV2`, `internal/auth/sigv2.go`). So a SigV2 signature
+  constrains exactly one bit about the nine — whether `policy` stands
+  first among them — and nothing else, which splits the gap in two:
+  - **A signature naming no admin sub-resource.** The set may be anything
+    but the bare `{policy}`, and over every resource and method exactly
+    one op becomes newly reachable: `GET /admin/bucket?key&policy` serves
+    the policy get under a canonical resource of `/admin/bucket` alone,
+    while `?policy` under that same signature is refused. Every other op
+    the signature reaches was already reachable under it, or the query is
+    refused.
+    `get_policy` and `get_bucket_info` check the same cap pair, `buckets`
+    read (`routeCaps`, `internal/admin/dispatch.go`), and neither writes.
+  - **A signature naming `?policy`.** `policy` stays first and the other
+    eight, unsigned, decide the op. Before this change the op was forced
+    to the method's default, because `policy` selects for nothing but a
+    bucket GET; now one signature reaches every selecting name of the
+    method, and most of those ops write: `PUT /admin/user?policy` reaches
+    the subuser create, the key create, the caps add and the quota set
+    instead of the user create; `DELETE /admin/user?policy` reaches the
+    subuser, key and caps removals instead of the user removal; `POST
+    /admin/user?policy` the subuser modify; `GET /admin/user?policy` the
+    quota get and the user list; `PUT /admin/bucket?policy` the bucket
+    quota set; `DELETE /admin/bucket?policy` the object removal instead
+    of the bucket removal; `PUT /admin/account?policy` the account quota
+    set at Tentacle; and `GET /admin/realm?policy` the realm list.
+
+  Two things bound the second half. **No cap pair is crossed:** every op a
+  given signature reaches shares that route's cap pair in `routeCaps`, and
+  the one route whose default offers two pairs fails closed — the user
+  info get also accepts `user-info-without-keys` read, which the quota get
+  and the user list do not, so an identity holding only that cap is
+  refused rather than carried further. **No documented request produces
+  such a signature:** the only request the Admin Ops API documents that
+  names `policy` at all is `GET /{admin}/bucket?policy&format=json`
+  ([adminops.rst:1775](https://github.com/ceph/ceph/blob/v19.2.7/doc/radosgw/adminops.rst#L1775),
+  [adminops.rst:2496](https://github.com/ceph/ceph/blob/v20.2.4/doc/radosgw/adminops.rst#L2496)),
+  on the one route where `policy` selects something, so a signature of the
+  second kind has to be signed for a route where `policy` selects nothing.
+  Beneath both halves, SigV2 covers no ordinary query argument at all, so
+  changing `bucket=` or `uid=` under one signature is radosgw's own
+  behaviour (docs/ceph-upstream-bugs.md, "radosgw's SigV2 signature covers
+  none of an admin API request's arguments").
+
+  **Task F25 closes the first half and not the second.** It makes the
+  verifier's parser file `policy` wherever the query names it, which gives
+  `?key&policy` a canonical resource of `?policy`, so it stops sharing a
+  signature with plain `/admin/bucket`. It cannot close the second: of the
+  nine only `policy` is in the signed list, so `?policy` and `?policy&key`
+  keep one canonical resource. The second half closes only by refusing
+  SigV2 for admin requests, or by making the admin op depend on nothing
+  SigV2 leaves free; whether to refuse it is task F23, which waits on the
+  owner's ruling FD-10
+  (docs/ceph-upstream-bugs.md, "radosgw's SigV2 canonical resource leaves
+  out policy when another admin sub-resource precedes it").
 - **The admin user routes answer store failures, and keep the account
   users index clean where radosgw leaves entries behind.** On
   `/admin/user` create, info, modify and remove, rgw-go differs from
