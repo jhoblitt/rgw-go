@@ -3,7 +3,7 @@
 # release's cluster still runs, on this host or in the cluster's toolbox, and
 # names it. The specs' worker dies with them (internal/testutil/cephtest,
 # StartKept); one that did not would act on the next suite's buckets. It is
-# found by its cephx entity, client.rgw.lc-worker.<release>.<gateway>
+# found by its cephx entity, client.rgw.lc-worker.<cluster>.<gateway>
 # (test/integration/lc_worker_helpers_test.go), in its command line, or its
 # keeper's.
 #
@@ -22,7 +22,7 @@ use_release "${1:-}"
 # under it.
 # shellcheck disable=SC2016 # the scanning shell expands them
 readonly scan='grep -laEs -e "$0" /proc/[0-9]*/cmdline || [ "$?" -le 2 ]'
-readonly pattern="--name=[c]lient[.]rgw[.]lc-worker[.]${release}[.]"
+readonly pattern="--name=[c]lient[.]rgw[.]lc-worker[.]${ROOKET_NAME}[.]"
 
 on_host=$(sh -c "${scan}" "${pattern}")
 in_toolbox=$(toolbox sh -c "${scan}" "${pattern}")

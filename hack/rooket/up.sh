@@ -15,9 +15,14 @@ readonly script=up.sh
 # shellcheck source=hack/rooket/lib.sh
 source "${here}/lib.sh"
 use_release "${1:-}"
+refuse_other_cluster
 
 want_tag=$(pinned_tag)
 want_version=$(pinned_version)
+
+# Named before the cluster exists, so down.sh cannot take a failed up's
+# cluster for another.
+record_cluster
 
 "${rooket}" up --rook-version "${rook_version}" --workers 1 --config-dir "${here}/${release}" \
 	--wait --wait-timeout "${RGW_GO_WAIT_TIMEOUT:-30m}"
@@ -52,7 +57,7 @@ fi
 ceph_cmd osd pool application enable rgw-go-test rados >/dev/null
 
 rm -rf "${out}"
-mkdir -p "${out}"
+record_cluster
 echo "${image}" >"${out}/image"
 "${rooket}" ceph-config --out "${out}"
 

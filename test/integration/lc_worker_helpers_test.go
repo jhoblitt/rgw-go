@@ -36,9 +36,9 @@ import (
 
 // lcWorkerEntity is the cephx entity gateway's lifecycle worker runs as.
 // hack/rooket/no-lc-worker.sh finds a worker a run left behind by it, so the
-// release is in it: two clusters can run their workers on one host.
+// cluster's name is in it: two clusters can run their workers on one host.
 func lcWorkerEntity(gateway string) string {
-	return "client.rgw.lc-worker." + manifest.Release + "." + gateway
+	return "client.rgw.lc-worker." + manifest.RooketName + "." + gateway
 }
 
 // lcWorker is a gateway a spec runs for its lifecycle workers alone, beside
