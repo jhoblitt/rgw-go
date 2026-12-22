@@ -670,7 +670,7 @@ func (b *bucketOLHIndex) dropHeadless(ctx context.Context, key meta.ObjKey, tag 
 			}
 			cmps = append(cmps, rgw.BIEntry{Type: rgw.BIIndexPlain, Idx: rgw.ListIndexKey(en.Key, en.VersionedEpoch)})
 		}
-		x := &indexOp{s: s, rec: rec, obj: meta.Obj{Bucket: rec.Info.Bucket, Key: key}, blind: rec.Info.Layout.Current.Layout.Type == meta.IndexIndexless}
+		x := &indexOp{s: s, rec: rec, obj: meta.Obj{Bucket: rec.Info.Bucket, Key: key}}
 		c := x.completion(rgw.OpDel, rgw.EntryVer{Pool: -1}, rgw.DirEntryMeta{Category: rgw.CategoryNone, Mtime: en.Meta.Mtime})
 		err = x.guardedWrite(ctx, func(w *radosclient.WriteOp) {
 			for _, e := range cmps {

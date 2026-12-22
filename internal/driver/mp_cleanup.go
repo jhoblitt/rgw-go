@@ -529,7 +529,7 @@ func (s *Store) uploadInitiated(ctx context.Context, up *op.Upload, ref mpRef) (
 // no shard, and is not read.
 func (s *Store) entryMtime(ctx context.Context, up *op.Upload, ref mpRef) (time.Time, bool, error) {
 	x := s.newIndexOp(up.Bucket, ref.key, "")
-	if x.blind {
+	if x.blind() {
 		return time.Time{}, false, nil
 	}
 	x.hashName = up.Key.Name
