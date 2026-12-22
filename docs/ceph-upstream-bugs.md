@@ -580,6 +580,7 @@ its checks against the source at a named tag.
 | [radosgw holds no body read by read_all_input to a signed Content-MD5](#radosgw-holds-no-body-read-by-read_all_input-to-a-signed-content-md5) | [#81230](https://tracker.ceph.com/issues/81230) | pending |  |
 | [radosgw's PutObjectTagging evaluates s3:PutObjectTagging without the tags it sets](#radosgws-putobjecttagging-evaluates-s3putobjecttagging-without-the-tags-it-sets) | [#82944](https://tracker.ceph.com/issues/82944) (overlaps) | pending |  |
 | [radosgw's DeleteObjects evaluates each key's delete permission without the key's tags](#radosgws-deleteobjects-evaluates-each-keys-delete-permission-without-the-keys-tags) | pending | pending | ✓ |
+| [radosgw's permission override lets an admin's DeleteObject past a policy that holds its DeleteObjects](#radosgws-permission-override-lets-an-admins-deleteobject-past-a-policy-that-holds-its-deleteobjects) | pending | pending | ✓ |
 | [radosgw takes a peer address as aws:SourceIp unparsed, and NotIpAddress is false for one that does not parse](#radosgw-takes-a-peer-address-as-awssourceip-unparsed-and-notipaddress-is-false-for-one-that-does-not-parse) | pending | pending | ✓ |
 | [radosgw matches an ARN's account without regard to case](#radosgw-matches-an-arns-account-without-regard-to-case) | pending | pending | ✓ |
 | [radosgw holds a request's versionId to no rule, though its head names rely on version ids without an underscore](#radosgw-holds-a-requests-versionid-to-no-rule-though-its-head-names-rely-on-version-ids-without-an-underscore) | pending | pending | ✓ |
@@ -38218,6 +38219,36 @@ Every new entry adds its row to this table, in document order.
   under a Deny of s3:DeleteObject on `s3:ExistingObjectTag/protected` `true`,
   radosgw at both releases refuses a DeleteObject of the tagged key and
   answers it Deleted in a DeleteObjects; rgw-go refuses both.
+
+## radosgw's permission override lets an admin's DeleteObject past a policy that holds its DeleteObjects
+
+- **Kind:** defect, minor (S3 correctness): one policy gives an admin two
+  answers for one key. Reproduced on v19.2.7 and on v20.2.4, on disposable
+  clusters.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - `rgw_process_authenticated` overrides a refusal of `verify_permission`
+    for an admin
+    ([rgw_process.cc:228-236](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_process.cc#L228-L236),
+    [rgw_process.cc:228-235](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_process.cc#L228-L235)),
+    so an admin's DeleteObject deletes a key under a Deny of
+    s3:DeleteObject.
+  - DeleteObjects judges each key in `handle_individual_object`, inside
+    `execute`, which no override follows
+    ([rgw_op.cc:6837-6847](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6837-L6847),
+    [rgw_op.cc:7765-7775](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7765-L7775)),
+    so the key is answered AccessDenied.
+  - A user made with `radosgw-admin user create --admin`, under a Deny of
+    s3:DeleteObject on its own bucket, was answered AccessDenied for a key
+    in a DeleteObjects, which left the key, and 204 for a DeleteObject of
+    it, which removed the key, on both releases on 2026-12-22.
+- **Releases:** v19.2.7 and v20.2.4.
+- **rgw-go:** has the same difference, kept on purpose: the wider refusal
+  grants nothing, and an admin can change the policy. It covers a Deny on a
+  tag too, which holds an admin's DeleteObjects in rgw-go alone
+  (`docs/differences.md`, "[DeleteObjects judges each key with the key's
+  tags](differences.md#object-write-differences)").
+- **Upstream:** pending.
+- **Found:** the review of the per-key tags above, 2026-12-22.
 
 ## radosgw takes a peer address as aws:SourceIp unparsed, and NotIpAddress is false for one that does not parse
 
