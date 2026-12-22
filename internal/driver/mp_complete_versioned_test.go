@@ -366,7 +366,7 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 			Expect(target()).To(Equal(version("v1")))
 		})
 
-		It("reads no head of the multipart versions written before its upload's initiation less 15 minutes", func(ctx SpecContext) {
+		It("reads no version when no completion or abort ever locked its upload", func(ctx SpecContext) {
 			rec.Info.Quota = meta.Quota{MaxSize: -1, MaxObjects: -1, Enabled: true}
 			for i := range 40 {
 				up, etags := upload(ctx, fmt.Sprintf("HISTORY%02dHISTORYHISTORYHISTORYHISTORY", i), 1)
@@ -384,7 +384,6 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 			for i := range 39 {
 				Expect(c.Reads(testDataPool, "", instanceHeadOID(version(fmt.Sprintf("h%02d", i))))).To(BeZero(), "noncurrent version h%02d", i)
 			}
-			Expect(c.Reads(rookIndexPool, "", shard)).To(BeNumerically("<", 8), "one page of versions, not the three the 40 fill, beside the null version's lookup")
 		})
 
 		// leaveNullUnlinked completes up into the null version of a key whose
@@ -482,7 +481,7 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 			Expect(readBack(ctx, meta.ObjKey{Name: "k", Instance: meta.NullInstance})).To(Equal(bytes.Repeat([]byte("a"), 5<<20)))
 		})
 
-		It("reads every version when its upload's index entry is missing, rather than narrow the scan on a guess", func(ctx SpecContext) {
+		It("finds an earlier completion though its upload's index entry is missing", func(ctx SpecContext) {
 			up, etags := upload(ctx, reprefix, 5<<20)
 			up.WriteTag = "tx-first"
 			clock.Add(-int64(time.Hour))
@@ -497,12 +496,12 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 			delete(c.Object(rookIndexPool, "", shard).Omap, metaEntry)
 			res, err := complete(ctx, up, "c2", etags)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(res.Version).To(Equal("c1"), "c1, written an hour before up's initiation, is found unbounded")
+			Expect(res.Version).To(Equal("c1"), "c1, written an hour before up's initiation")
 			Expect(head("c2")).To(BeNil())
 		})
 
-		DescribeTable("bounds its search for an earlier completion at its upload's initiation less 15 minutes",
-			func(ctx SpecContext, skew time.Duration, found bool) {
+		DescribeTable("finds an earlier completion whatever its version's time",
+			func(ctx SpecContext, skew time.Duration) {
 				up, etags := upload(ctx, reprefix, 5<<20)
 				up.WriteTag = "tx-first"
 				clock.Add(-int64(skew))
@@ -514,15 +513,11 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 				mustPut(ctx, "v2", "two")
 				res, err := complete(ctx, up, "c2", etags)
 				Expect(err).NotTo(HaveOccurred())
-				if found {
-					Expect(res.Version).To(Equal("c1"), "the version that names the parts")
-					Expect(head("c2")).To(BeNil())
-					return
-				}
-				Expect(res.Version).To(Equal("c2"), "a second version over the parts c1 names")
+				Expect(res.Version).To(Equal("c1"), "the version that names the parts")
+				Expect(head("c2")).To(BeNil())
 			},
-			Entry("finding a version written under a clock 14 minutes behind", 14*time.Minute, true),
-			Entry("missing one written under a clock 16 minutes behind, which no correct clock writes", 16*time.Minute, false),
+			Entry("written under a clock 14 minutes behind", 14*time.Minute),
+			Entry("written under a clock 16 minutes behind", 16*time.Minute),
 		)
 
 		It("finishes an earlier completion a floor radosgw left without a record, when a later version made it noncurrent", func(ctx SpecContext) {

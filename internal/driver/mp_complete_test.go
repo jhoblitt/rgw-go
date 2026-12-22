@@ -244,7 +244,8 @@ var _ = Describe("Complete", func() {
 		writes := c.WritesTo(extraPoolName, "", mOID)
 		lockOp := writes[0].Steps()
 		Expect(lockOp[0]).To(BeAssignableToTypeOf(&radosclient.AssertExistsStep{}))
-		taken := lock.DecodeLockOp(denc.NewDecoder(execStep(lockOp[1]).In))
+		Expect(lockOp[1]).To(Equal(&radosclient.CmpXattrStep{Name: "lock.RGWCompleteMultipart", Op: radosclient.CmpEQ}))
+		taken := lock.DecodeLockOp(denc.NewDecoder(execStep(lockOp[2]).In))
 		Expect(taken.Cookie).To(MatchRegexp(`^[0-9a-f]{32}$`), "the completion's own cookie")
 		Expect(taken).To(Equal(lock.LockOp{Name: "RGWCompleteMultipart", Type: lock.TypeExclusive, Cookie: taken.Cookie, Duration: 600 * time.Second}))
 		renew := writes[1].Steps()
@@ -440,6 +441,7 @@ var _ = Describe("Complete", func() {
 
 	It("fails closed when the lock lapsed before the head write", func(ctx SpecContext) {
 		up, etags := uploadWithParts(ctx, 5<<20, 5<<20)
+		lockedOnce(c, metaOID(rec, "k", up.ID))
 		lapsed := false
 		k := clock
 		c.BeforeRead(testDataPool, "", headOID, func() {

@@ -153,8 +153,8 @@ func (s *Store) openRef(ctx context.Context, p resolvedPool, obj meta.Obj, scope
 // (noVersion, DeleteObject); this is the refusal its other callers meet —
 // headwrite.go, link_removal.go, olh_head.go, delete.go, attrs.go,
 // mp_abort.go, mp_complete.go and stat.go — as the upload id's is repeated
-// in metaRef. The admin bypass-gc purge is the one caller past it, through
-// purgeRef.
+// in metaRef. Two callers go past it, through purgeRef: the admin bypass-gc
+// purge, and uploadHead, which reads the head and writes nothing.
 func (s *Store) headRef(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (objRef, error) {
 	if meta.AliasedInstance(key.Instance) {
 		return objRef{}, fmt.Errorf("%w: %s names no version: its id holds an underscore", op.ErrNoSuchKey, versionName(rec, key))
@@ -164,8 +164,9 @@ func (s *Store) headRef(ctx context.Context, rec *op.BucketRecord, key meta.ObjK
 
 // purgeRef is headRef without its refusal of an instance that names no
 // version: the reference headRef builds once the instance has passed, and
-// the one the admin bypass-gc purge builds without the refusal
-// (bypassPurge), which is its only caller that skips it. The purge needs it:
+// the one two callers build without the refusal: the admin bypass-gc purge
+// (bypassPurge), the only one that writes through it, and uploadHead, which
+// reads whether a version names an upload's parts. The purge needs it:
 // its first act on each listed entry is a head read, so without the
 // exemption `radosgw-admin bucket rm --purge-objects --bypass-gc` stops at
 // such an entry with ErrNoSuchKey, having purged the entries before it in

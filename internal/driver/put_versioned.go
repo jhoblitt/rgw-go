@@ -65,14 +65,15 @@ func (s *Store) readWriteHead(ctx context.Context, hw *headWrite) (*op.ObjectSta
 // exist: radosgw's get_current_version_state
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L3187-L3197 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3284-L3294 at v20.2.4),
-// but on the version current after any replay the follow runs. Otherwise it
-// is st: a write over an OLH head without an instance is
+// but on the version current after any replay the follow runs, and on the
+// index entry of one whose instance names no version (aliasedEntry).
+// Otherwise it is st: a write over an OLH head without an instance is
 // writeNullVersion's.
 func (s *Store) condState(ctx context.Context, hw *headWrite, st *op.ObjectState) (*op.ObjectState, error) {
 	if hw.ifMatch == "" && hw.ifNoneMatch == "" || !versionedOp(hw, st) || hw.key.Instance == "" {
 		return st, nil
 	}
-	return s.objectState(ctx, hw.rec, olhHeadKey(hw.key), false)
+	return s.currentVia(ctx, hw.rec, hw.key, s.aliasedEntry)
 }
 
 // errOLHGuardRefused ends a pass of writeNullVersion whose head write the

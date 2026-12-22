@@ -150,7 +150,7 @@ func (s *Store) objectState(ctx context.Context, rec *op.BucketRecord, key meta.
 		return nil, err
 	}
 	if _, olh := st.Attrs[meta.AttrOLHVer]; olh && key.Instance == "" {
-		return s.followHead(ctx, rec, st, prefetch)
+		return s.followHead(ctx, rec, st, prefetch, nil)
 	}
 	if !st.Exists && key.Instance != "" {
 		return s.namedVersion(ctx, st)
@@ -192,7 +192,10 @@ func (s *Store) headState(ctx context.Context, rec *op.BucketRecord, key meta.Ob
 // read before the update (docs/differences.md, "A read that replays a
 // pending modification answers the version current after it"). A head that
 // read finds gone, or no longer an OLH head, is the key's state as found.
-func (s *Store) followHead(ctx context.Context, rec *op.BucketRecord, head *op.ObjectState, prefetch bool) (*op.ObjectState, error) {
+//
+// A version whose instance names no version is read through aliased, or, when
+// that is nil, answers headRef's refusal.
+func (s *Store) followHead(ctx context.Context, rec *op.BucketRecord, head *op.ObjectState, prefetch bool, aliased aliasedRead) (*op.ObjectState, error) {
 	var found *op.ObjectState
 	update := func(ctx context.Context, h *op.ObjectState) error {
 		if err := s.updateOLH(ctx, rec, h); err != nil {
@@ -226,6 +229,9 @@ func (s *Store) followHead(ctx context.Context, rec *op.BucketRecord, head *op.O
 		return head, nil
 	}
 	head.ReleaseHead()
+	if aliased != nil && meta.AliasedInstance(target.Instance) {
+		return aliased(ctx, rec, target)
+	}
 	return s.headState(ctx, rec, target, prefetch)
 }
 
@@ -400,8 +406,9 @@ func (s *Store) statHead(ctx context.Context, rec *op.BucketRecord, key meta.Obj
 type headRefOf func(context.Context, *op.BucketRecord, meta.ObjKey) (objRef, error)
 
 // statHeadVia is statHead reading the head ref names: s.headRef for every
-// caller but the admin bypass-gc purge, which reads the head an instance
-// naming no version spells to free it (s.purgeRef).
+// caller but two, which read the head an instance naming no version spells
+// (s.purgeRef): the admin bypass-gc purge, to free it, and uploadHead, to
+// learn whether it names an upload's parts.
 func (s *Store) statHeadVia(ctx context.Context, refOf headRefOf, rec *op.BucketRecord, key meta.ObjKey, prefetch bool) (*op.ObjectState, error) {
 	ref, err := refOf(ctx, rec, key)
 	if errors.Is(err, radosclient.ErrNotFound) {

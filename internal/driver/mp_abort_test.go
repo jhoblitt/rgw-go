@@ -51,6 +51,13 @@ func releaseLock(c *fakerados.Cluster, oid string) {
 	delete(c.Object(extraPoolName, "", oid).Xattrs, "lock.RGWCompleteMultipart")
 }
 
+// lockedOnce leaves the meta object oid as a completion or an abort that
+// ended leaves it, its RGWCompleteMultipart lock taken and released: the
+// lock's xattr, with no holder.
+func lockedOnce(c *fakerados.Cluster, oid string) {
+	c.Object(extraPoolName, "", oid).Xattrs["lock.RGWCompleteMultipart"] = encode(lock.Info{Type: lock.TypeExclusive})
+}
+
 // bumpVersion increments the cls_version of o, as a part registration
 // racing a removal does.
 func bumpVersion(o *fakerados.Object) {
@@ -196,12 +203,13 @@ var _ = Describe("Abort", func() {
 		writes := c.WritesTo(extraPoolName, "", mOID)
 		Expect(writes).To(HaveLen(3), "the lock, the removal, the unlock")
 		Expect(writes[0].Steps()[0]).To(BeAssignableToTypeOf(&radosclient.AssertExistsStep{}), "the lock first")
-		Expect(execStep(writes[0].Steps()[1]).Method).To(Equal("lock"))
+		Expect(writes[0].Steps()[1]).To(Equal(&radosclient.CmpXattrStep{Name: "lock.RGWCompleteMultipart", Op: radosclient.CmpEQ}), "taken as the first, or not at all")
+		Expect(execStep(writes[0].Steps()[2]).Method).To(Equal("lock"))
 		del := writes[1]
 		Expect(del.Flags()).To(Equal(radosclient.OpFlagFullTry))
 		Expect(execMethods(writes[1:2])).To(Equal([]string{"assert_locked", "obj_remove", "check_conds"}),
 			"the removal asserts the lock this abort took, so it fails rather than remove an upload a completion took over")
-		cookie := lock.DecodeLockOp(denc.NewDecoder(execStep(writes[0].Steps()[1]).In)).Cookie
+		cookie := lock.DecodeLockOp(denc.NewDecoder(execStep(writes[0].Steps()[2]).In)).Cookie
 		assert := lock.DecodeAssertOp(denc.NewDecoder(execStep(del.Steps()[0]).In))
 		Expect(assert).To(Equal(lock.AssertOp{Name: "RGWCompleteMultipart", Type: lock.TypeExclusive, Cookie: cookie}))
 		Expect(execMethods(writes[2:])).To(Equal([]string{"unlock"}), "RGWAbortMultipart::execute unlocks afterwards; ENOENT is ignored")
@@ -262,7 +270,7 @@ var _ = Describe("Abort", func() {
 			mOID := metaOID(rec, name, up.ID)
 			Expect(s.Abort(ctx, up)).To(Succeed())
 			writes := c.WritesTo(extraPoolName, "", mOID)
-			lockOp := lock.DecodeLockOp(denc.NewDecoder(execStep(writes[len(writes)-3].Steps()[1]).In))
+			lockOp := lock.DecodeLockOp(denc.NewDecoder(execStep(writes[len(writes)-3].Steps()[2]).In))
 			assertOp := lock.DecodeAssertOp(denc.NewDecoder(execStep(writes[len(writes)-2].Steps()[0]).In))
 			unlockOp := lock.DecodeUnlockOp(denc.NewDecoder(execStep(writes[len(writes)-1].Steps()[0]).In))
 			Expect(lockOp.Cookie).To(MatchRegexp(`^[0-9a-f]{32}$`), "128 random bits, never radosgw's \"\"")
@@ -349,7 +357,7 @@ var _ = Describe("Abort", func() {
 			Expect(s.Abort(ctx, up)).To(Succeed(), "the upload is gone, and the object it completed stays")
 			settle(s)
 			Expect(c.Object(extraPoolName, "", mOID)).To(BeNil())
-			Expect(execMethods(c.WritesTo(extraPoolName, "", mOID))).To(Equal([]string{"lock", "assert_locked", "obj_remove", "check_conds", "unlock"}))
+			Expect(execMethods(c.WritesTo(extraPoolName, "", mOID))).To(Equal([]string{"lock", "lock", "assert_locked", "obj_remove", "check_conds", "unlock"}), "the first lock op finds the completion's")
 			Expect(c.Reads(extraPoolName, "", mOID)).To(Equal(1), "the meta object's attrs; no part listing")
 			Expect(allGCEntries(c)).To(BeEmpty(), "no part goes to the GC")
 			dels := indexCompletions(c, shard, rgwcls.OpDel)
@@ -510,7 +518,7 @@ var _ = Describe("Abort", func() {
 			c.ResetCounters()
 			Expect(s.Abort(ctx, up)).To(MatchError(op.ErrNoSuchUpload), "a floor radosgw's completion left the meta object; v19.2.7 and v20.2.4 would queue the object's parts")
 			settle(s)
-			Expect(execMethods(c.WritesTo(extraPoolName, "", mOID))).To(Equal([]string{"lock", "unlock"}))
+			Expect(execMethods(c.WritesTo(extraPoolName, "", mOID))).To(Equal([]string{"lock", "lock", "unlock"}))
 			Expect(c.WriteOrder(rookIndexPool, "")).To(BeEmpty(), "no index change")
 			for n := 1; n <= 2; n++ {
 				Expect(c.Object(extraPoolName, "", mOID).Omap).To(HaveKey(meta.MultipartPartKey(uint32(n))), "part %d's info", n) //nolint:gosec // a small part number
@@ -678,6 +686,7 @@ var _ = Describe("Abort", func() {
 		})
 		It("fails closed when its lock lapsed before the removal", func(ctx SpecContext) {
 			up, _ := uploadWithParts(ctx, 5<<20)
+			lockedOnce(c, metaOID(rec, "k", up.ID))
 			lapsed := false
 			k := clock
 			c.BeforeRead(testDataPool, "", headOID, func() {
@@ -754,6 +763,7 @@ var _ = Describe("Abort", func() {
 		DescribeTable("sends the removal only while the margin of the lock's term remains",
 			func(ctx SpecContext, elapsed time.Duration, want error) {
 				up, _ := uploadWithParts(ctx, 5<<20)
+				lockedOnce(c, metaOID(rec, "k", up.ID))
 				moved := false
 				k := clock
 				c.BeforeRead(testDataPool, "", headOID, func() {
@@ -777,6 +787,7 @@ var _ = Describe("Abort", func() {
 		It("fails closed when another client broke its lock and took it", func(ctx SpecContext) {
 			up, _ := uploadWithParts(ctx, 5<<20)
 			mOID := metaOID(rec, "k", up.ID)
+			lockedOnce(c, mOID)
 			taken := false
 			cl := c
 			cl.BeforeRead(testDataPool, "", headOID, func() {
