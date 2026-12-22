@@ -94,10 +94,9 @@ var _ = Describe("httpload", func() {
 	})
 
 	It("counts a refused connection as an error", func(ctx SpecContext) {
-		srv := server(http.StatusOK, emptyListing)
-		url := srv.URL + "/"
-		srv.Close()
-		Expect(load(ctx, "-url", url, "-threads", "1", "-duration", "1s", "-out", out)).To(Equal(1))
+		// Port 1 is outside the ephemeral range. A closed test server's port is
+		// not: another package's server can take it and receive this load.
+		Expect(load(ctx, "-url", "http://127.0.0.1:1/", "-threads", "1", "-duration", "1s", "-out", out)).To(Equal(1))
 		Expect(result().Errors).To(BeNumerically(">", 0))
 	})
 
