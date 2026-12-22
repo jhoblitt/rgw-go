@@ -233,7 +233,7 @@ CGO_RUN_RELEASE = $(if $(CGO_RUN),$(CGO_RUN) $(RELEASE))
 # librados reports the Ceph build the process links there, so a host rgw-go
 # linking another build than the cluster's would add a second one to `ceph
 # versions`. A target added later that runs one joins the list.
-SERVICE_MAP_OFF_TARGETS = integration admin-gate gate read-gate rgw-go-up lc-mode s3tests admin-suite \
+SERVICE_MAP_OFF_TARGETS = integration admin-gate lc-gate gate read-gate rgw-go-up lc-mode s3tests admin-suite \
   s3tests-parity admin-parity admin-record s3tests-record s3tests-record-tests bench-gateway
 $(SERVICE_MAP_OFF_TARGETS): export RGW_GO_SERVICE_MAP = false
 
@@ -276,7 +276,7 @@ integration: need-release ## Run the integration specs against the RELEASE clust
 	$(CGO_RUN_RELEASE) env RGW_GO_TEST_CEPH_CONF=$(CLUSTER_OUT)/ceph.conf \
 	  go test "-tags=$$tags" -race -count=1 $$pkgs -ginkgo.label-filter=integration -ginkgo.fail-on-empty || status=1; \
 	$(CGO_RUN_RELEASE) env RGW_GO_TEST_CEPH_CONF=$(CLUSTER_OUT)/ceph.conf \
-	  go test "-tags=$$tags" -race -count=1 ./test/integration '-ginkgo.label-filter=integration && !rgw-go' -ginkgo.fail-on-empty || status=1; \
+	  go test "-tags=$$tags" -race -count=1 ./test/integration '-ginkgo.label-filter=integration && !rgw-go && !lc-gate' -ginkgo.fail-on-empty || status=1; \
 	exit $$status
 
 # The admin gate signs as rgwgo-admin, which holds every admin cap with keys
@@ -284,13 +284,23 @@ integration: need-release ## Run the integration specs against the RELEASE clust
 # it, with the garbage its removal leaves, when go test ends some other way.
 # Its go test timeout is explicit and below the workflow step's, so that a
 # run that hangs ends in go test's goroutine dump rather than a cancelled
-# step.
+# step. The lifecycle workers' specs run workers of their own beside the two
+# gateways, whose own must be off (make lc-mode LC=off).
 
 .PHONY: admin-gate
-admin-gate: need-release ## Run the admin, website, CORS, ?layout and otp, and versioning gates against the RELEASE cluster's radosgw and the rgw-go rgw-go-up started (the website gate builds its own)
+admin-gate: need-release ## Run the admin, website, CORS, ?layout and otp, versioning and lifecycle gates against the RELEASE cluster's radosgw and the rgw-go rgw-go-up started (the website and lifecycle gates build their own)
+	ROOKET=$(ROOKET_BIN) hack/rooket/no-lc-worker.sh $(RELEASE)
 	trap 'ROOKET=$(ROOKET_BIN) hack/admin/remove-user.sh $(RELEASE) rgwgo-admin || echo "could not remove the user rgwgo-admin" >&2' EXIT; \
 	$(CGO_RUN_RELEASE) env RGW_GO_TEST_CEPH_CONF=$(CLUSTER_OUT)/ceph.conf RGW_GO_TEST_ROOKET=$(ROOKET_BIN) \
-	  go test "-tags=$(GO_TAGS),integration" -race -count=1 -timeout=45m ./test/integration -ginkgo.label-filter=rgw-go -ginkgo.fail-on-empty
+	  go test "-tags=$(GO_TAGS),integration" -race -count=1 -timeout=33m ./test/integration -ginkgo.label-filter=rgw-go -ginkgo.fail-on-empty
+
+# The lifecycle specs that take several lifecycle days, or a stalled worker's
+# session, which CI runs only for a change to lifecycle code.
+.PHONY: lc-gate
+lc-gate: need-release ## Run both gateways' lifecycle workers together, crashed and stalled, against the RELEASE cluster and the rgw-go rgw-go-up started
+	ROOKET=$(ROOKET_BIN) hack/rooket/no-lc-worker.sh $(RELEASE)
+	$(CGO_RUN_RELEASE) env RGW_GO_TEST_CEPH_CONF=$(CLUSTER_OUT)/ceph.conf RGW_GO_TEST_ROOKET=$(ROOKET_BIN) \
+	  go test "-tags=$(GO_TAGS),integration" -race -count=1 -timeout=22m ./test/integration -ginkgo.label-filter=lc-gate -ginkgo.fail-on-empty
 
 # The gate's read specs need an rgw-go beside the radosgw, which make
 # read-gate starts; make gate leaves them out.
@@ -331,6 +341,7 @@ LC_MODE_MAKE = $(MAKE)
 
 .PHONY: lc-mode
 lc-mode: need-release ## Run the lifecycle workers LC (off|radosgw|rgw-go|both) names on the RELEASE cluster
+	ROOKET=$(ROOKET_BIN) hack/rooket/no-lc-worker.sh $(RELEASE)
 	go run ./hack/s3tests lc-mode --config "" --log-level info --log-format json --release $(RELEASE) --mode $(LC) \
 	  --rooket $(ROOKET_BIN) --root $(CURDIR) --make $(LC_MODE_MAKE)
 

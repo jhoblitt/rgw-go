@@ -19,7 +19,7 @@ import (
 // host against a cluster, themselves, through a script or through a
 // recursive make.
 var serviceMapOffTargets = []string{
-	"integration", "admin-gate", "gate", "read-gate", "rgw-go-up", "lc-mode", "s3tests", "admin-suite",
+	"integration", "admin-gate", "lc-gate", "gate", "read-gate", "rgw-go-up", "lc-mode", "s3tests", "admin-suite",
 	"s3tests-parity", "admin-parity", "admin-record", "s3tests-record", "s3tests-record-tests", "bench-gateway",
 }
 
