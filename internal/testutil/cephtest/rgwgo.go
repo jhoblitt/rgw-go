@@ -105,21 +105,12 @@ func RemoveRGWGoBuilds() {
 // exited a minute past the frontend's drain.
 func StartRGWGo(form Form, args []string, env ...string) *gexec.Session {
 	GinkgoHelper()
-	argv := slices.Concat([]string{"serve"}, args)
-	if form == Radosgw {
-		argv = args
-	}
-	buildsMu.Lock()
-	binary := builds[form]
-	buildsMu.Unlock()
-	bin, err := binary()
-	Expect(err).NotTo(HaveOccurred())
-
-	// bin is the binary built for form. Not exec.CommandContext: a process a
-	// BeforeAll starts outlives that node's context, and DeferCleanup ends
-	// it.
-	cmd := exec.Command(bin, argv...) //nolint:noctx,gosec // see above
-	cmd.Env = slices.Concat(os.Environ(), []string{ServiceMapOff}, env)
+	argv := rgwGoArgv(form, args)
+	// argv[0] is the binary built for form. Not exec.CommandContext: a
+	// process a BeforeAll starts outlives that node's context, and
+	// DeferCleanup ends it.
+	cmd := exec.Command(argv[0], argv[1:]...) //nolint:noctx,gosec // see above
+	cmd.Env = rgwGoEnv(env)
 	s, err := gexec.Start(cmd, GinkgoWriter, GinkgoWriter)
 	Expect(err).NotTo(HaveOccurred())
 	DeferCleanup(func() {
@@ -129,4 +120,33 @@ func StartRGWGo(form Form, args []string, env ...string) *gexec.Session {
 			Should(gexec.Exit(), "rgw-go outlived SIGTERM and is killed")
 	})
 	return s
+}
+
+// StartKeptRGWGo is StartRGWGo through StartKept: the rgw-go dies with
+// SIGKILL when the node that started it ends, and with the spec process,
+// stopped or not, and stops at each of stops.
+func StartKeptRGWGo(ctx context.Context, form Form, stops []Stop, args []string, env ...string) *Kept {
+	GinkgoHelper()
+	return StartKept(ctx, nil, rgwGoEnv(env), stops, rgwGoArgv(form, args))
+}
+
+// rgwGoArgv is the command line of rgw-go in form with args, built if this
+// test process has not built it yet.
+func rgwGoArgv(form Form, args []string) []string {
+	GinkgoHelper()
+	buildsMu.Lock()
+	binary := builds[form]
+	buildsMu.Unlock()
+	bin, err := binary()
+	Expect(err).NotTo(HaveOccurred())
+	if form == Radosgw {
+		return append([]string{bin}, args...)
+	}
+	return append([]string{bin, "serve"}, args...)
+}
+
+// rgwGoEnv is the environment of an rgw-go a spec starts: the spec
+// process's, then ServiceMapOff, then env.
+func rgwGoEnv(env []string) []string {
+	return slices.Concat(os.Environ(), []string{ServiceMapOff}, env)
 }

@@ -14,3 +14,6 @@ func (d ServiceDeparture) AwaitWithin(ctx context.Context, read func(gomega.Gome
 ) *ServiceRegistration {
 	return d.await(ctx, read, departureBounds{close: closeBound, again: againBound, settle: settle, poll: poll})
 }
+
+// KeptScript is keptScript, for the specs that hold its stdin themselves.
+const KeptScript = keptScript
