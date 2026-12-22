@@ -71,7 +71,7 @@ type Statement struct {
 
 	// droppedOpenPrincipal is set when Principal listed a principal that
 	// counts as every principal for IsPublic, and radosgw's principal set
-	// dropped it as equal to one already held (addPrincipal). Evaluation
+	// dropped it as equal to one already held (principalKey). Evaluation
 	// never sees it, as radosgw's does not.
 	droppedOpenPrincipal bool
 }
