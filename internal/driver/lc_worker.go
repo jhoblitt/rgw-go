@@ -887,7 +887,7 @@ func (s *Store) lcLoadBucket(ctx context.Context, key string) (*op.BucketRecord,
 	if len(parts) < 3 {
 		return nil, fmt.Errorf("%w: key %q", errLCStaleEntry, key)
 	}
-	rec, err := s.getBucketFrom(ctx, parts[0], parts[1], true)
+	rec, err := s.GetBucketUncached(ctx, parts[0], parts[1])
 	if errors.Is(err, op.ErrNoSuchBucket) {
 		return nil, fmt.Errorf("%w: %s does not load: %w", errLCStaleEntry, key, err)
 	}

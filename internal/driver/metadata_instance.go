@@ -447,7 +447,9 @@ func (s *Store) instanceOwner(ctx context.Context, info *meta.BucketInfo) error 
 // stale one, as removing the instance a bucket's name loads leaves that
 // name loading nothing and the bucket's index and objects reachable by no
 // request: ErrConcurrentModification. A bucket a live rename or a removal
-// holds is refused too. The index is left, as radosgw leaves it.
+// holds is refused too. The index is left, as radosgw leaves it. Both are read
+// past the metadata cache, which can hold a miss of an entry point a link by
+// the bucket's id has written since.
 // Tentacle's handler reads the instance and removes nothing, leaving
 // instances to each zone's trimming
 // (RGWBucketInstanceMetadataHandler::remove, v20.2.4
@@ -458,7 +460,7 @@ func (s *Store) removeInstanceEntry(ctx context.Context, key string) error {
 	if err != nil {
 		return fmt.Errorf("%w: %w", op.ErrNoSuchKey, err)
 	}
-	in, err := s.readInstance(ctx, b)
+	in, err := s.readInstanceFrom(ctx, b, true)
 	if err != nil {
 		return noSuchKey(err)
 	}
@@ -469,7 +471,7 @@ func (s *Store) removeInstanceEntry(ctx context.Context, key string) error {
 	if err != nil {
 		return err
 	}
-	e, err := s.readEntryPoint(ctx, b.Tenant, b.Name)
+	e, err := s.readEntryPointFrom(ctx, b.Tenant, b.Name, true)
 	switch {
 	case err == nil && e.ep.Bucket.ID == b.ID:
 		return fmt.Errorf("bucket instance %s: its bucket's entry point names it: %w", key, op.ErrConcurrentModification)

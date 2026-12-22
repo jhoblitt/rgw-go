@@ -175,6 +175,11 @@ func (s *Store) GetBucket(ctx context.Context, tenant, name string) (*op.BucketR
 	return s.getBucketFrom(ctx, tenant, name, false)
 }
 
+// GetBucketUncached implements op.BucketStore.
+func (s *Store) GetBucketUncached(ctx context.Context, tenant, name string) (*op.BucketRecord, error) {
+	return s.getBucketFrom(ctx, tenant, name, true)
+}
+
 // getBucketFrom is GetBucket, past the metadata cache with past.
 func (s *Store) getBucketFrom(ctx context.Context, tenant, name string, past bool) (*op.BucketRecord, error) {
 	e, err := s.readEntryPointFrom(ctx, tenant, name, past)
@@ -196,7 +201,17 @@ func (s *Store) getBucketFrom(ctx context.Context, tenant, name string, past boo
 // which reads the instance alone; the record's entry point holds only the
 // bucket.
 func (s *Store) GetBucketInstance(ctx context.Context, id meta.BucketID) (*op.BucketRecord, error) {
-	in, err := s.readInstance(ctx, id)
+	return s.getInstanceFrom(ctx, id, false)
+}
+
+// GetBucketInstanceUncached implements op.BucketStore.
+func (s *Store) GetBucketInstanceUncached(ctx context.Context, id meta.BucketID) (*op.BucketRecord, error) {
+	return s.getInstanceFrom(ctx, id, true)
+}
+
+// getInstanceFrom is GetBucketInstance, past the metadata cache with past.
+func (s *Store) getInstanceFrom(ctx context.Context, id meta.BucketID, past bool) (*op.BucketRecord, error) {
+	in, err := s.readInstanceFrom(ctx, id, past)
 	if err != nil {
 		return nil, err
 	}

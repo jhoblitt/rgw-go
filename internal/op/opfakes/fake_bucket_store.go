@@ -61,6 +61,28 @@ type FakeBucketStore struct {
 		result1 *op.BucketRecord
 		result2 error
 	}
+	GetBucketInstanceUncachedStub        func(context.Context, meta.BucketID) (*op.BucketRecord, error)
+	getBucketInstanceUncachedMutex       sync.RWMutex
+	getBucketInstanceUncachedArgsForCall []FakeBucketStoreGetBucketInstanceUncachedArgs
+	getBucketInstanceUncachedReturns     struct {
+		result1 *op.BucketRecord
+		result2 error
+	}
+	getBucketInstanceUncachedReturnsOnCall map[int]struct {
+		result1 *op.BucketRecord
+		result2 error
+	}
+	GetBucketUncachedStub        func(context.Context, string, string) (*op.BucketRecord, error)
+	getBucketUncachedMutex       sync.RWMutex
+	getBucketUncachedArgsForCall []FakeBucketStoreGetBucketUncachedArgs
+	getBucketUncachedReturns     struct {
+		result1 *op.BucketRecord
+		result2 error
+	}
+	getBucketUncachedReturnsOnCall map[int]struct {
+		result1 *op.BucketRecord
+		result2 error
+	}
 	ListObjectsStub        func(context.Context, *op.BucketRecord, op.ListObjectsParams) (op.ListObjectsResult, error)
 	listObjectsMutex       sync.RWMutex
 	listObjectsArgsForCall []FakeBucketStoreListObjectsArgs
@@ -135,6 +157,19 @@ type FakeBucketStoreGetBucketArgs struct {
 type FakeBucketStoreGetBucketInstanceArgs struct {
 	Arg1 context.Context
 	Arg2 meta.BucketID
+}
+
+// FakeBucketStoreGetBucketInstanceUncachedArgs holds the arguments of one call to GetBucketInstanceUncached.
+type FakeBucketStoreGetBucketInstanceUncachedArgs struct {
+	Arg1 context.Context
+	Arg2 meta.BucketID
+}
+
+// FakeBucketStoreGetBucketUncachedArgs holds the arguments of one call to GetBucketUncached.
+type FakeBucketStoreGetBucketUncachedArgs struct {
+	Arg1 context.Context
+	Arg2 string
+	Arg3 string
 }
 
 // FakeBucketStoreListObjectsArgs holds the arguments of one call to ListObjects.
@@ -503,6 +538,146 @@ func (fake *FakeBucketStore) GetBucketInstanceReturnsOnCall(i int, result1 *op.B
 		})
 	}
 	fake.getBucketInstanceReturnsOnCall[i] = struct {
+		result1 *op.BucketRecord
+		result2 error
+	}{result1, result2}
+}
+
+func (fake *FakeBucketStore) GetBucketInstanceUncached(arg1 context.Context, arg2 meta.BucketID) (*op.BucketRecord, error) {
+	fake.getBucketInstanceUncachedMutex.Lock()
+	ret, specificReturn := fake.getBucketInstanceUncachedReturnsOnCall[len(fake.getBucketInstanceUncachedArgsForCall)]
+	fake.getBucketInstanceUncachedArgsForCall = append(fake.getBucketInstanceUncachedArgsForCall, FakeBucketStoreGetBucketInstanceUncachedArgs{arg1, arg2})
+	stub := fake.GetBucketInstanceUncachedStub
+	fakeReturns := fake.getBucketInstanceUncachedReturns
+	fake.recordInvocation("GetBucketInstanceUncached", []interface{}{arg1, arg2})
+	fake.getBucketInstanceUncachedMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2)
+	}
+	if specificReturn {
+		return ret.result1, ret.result2
+	}
+	return fakeReturns.result1, fakeReturns.result2
+}
+
+func (fake *FakeBucketStore) GetBucketInstanceUncachedCallCount() int {
+	fake.getBucketInstanceUncachedMutex.RLock()
+	defer fake.getBucketInstanceUncachedMutex.RUnlock()
+	return len(fake.getBucketInstanceUncachedArgsForCall)
+}
+
+func (fake *FakeBucketStore) GetBucketInstanceUncachedCalls(stub func(context.Context, meta.BucketID) (*op.BucketRecord, error)) {
+	fake.getBucketInstanceUncachedMutex.Lock()
+	defer fake.getBucketInstanceUncachedMutex.Unlock()
+	fake.GetBucketInstanceUncachedStub = stub
+}
+
+func (fake *FakeBucketStore) GetBucketInstanceUncachedArgsForCall(i int) (context.Context, meta.BucketID) {
+	fake.getBucketInstanceUncachedMutex.RLock()
+	defer fake.getBucketInstanceUncachedMutex.RUnlock()
+	argsForCall := fake.getBucketInstanceUncachedArgsForCall[i]
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeBucketStore) GetBucketInstanceUncachedArgs() []FakeBucketStoreGetBucketInstanceUncachedArgs {
+	fake.getBucketInstanceUncachedMutex.RLock()
+	defer fake.getBucketInstanceUncachedMutex.RUnlock()
+	args := make([]FakeBucketStoreGetBucketInstanceUncachedArgs, len(fake.getBucketInstanceUncachedArgsForCall))
+	copy(args, fake.getBucketInstanceUncachedArgsForCall)
+	return args
+}
+
+func (fake *FakeBucketStore) GetBucketInstanceUncachedReturns(result1 *op.BucketRecord, result2 error) {
+	fake.getBucketInstanceUncachedMutex.Lock()
+	defer fake.getBucketInstanceUncachedMutex.Unlock()
+	fake.GetBucketInstanceUncachedStub = nil
+	fake.getBucketInstanceUncachedReturns = struct {
+		result1 *op.BucketRecord
+		result2 error
+	}{result1, result2}
+}
+
+func (fake *FakeBucketStore) GetBucketInstanceUncachedReturnsOnCall(i int, result1 *op.BucketRecord, result2 error) {
+	fake.getBucketInstanceUncachedMutex.Lock()
+	defer fake.getBucketInstanceUncachedMutex.Unlock()
+	fake.GetBucketInstanceUncachedStub = nil
+	if fake.getBucketInstanceUncachedReturnsOnCall == nil {
+		fake.getBucketInstanceUncachedReturnsOnCall = make(map[int]struct {
+			result1 *op.BucketRecord
+			result2 error
+		})
+	}
+	fake.getBucketInstanceUncachedReturnsOnCall[i] = struct {
+		result1 *op.BucketRecord
+		result2 error
+	}{result1, result2}
+}
+
+func (fake *FakeBucketStore) GetBucketUncached(arg1 context.Context, arg2 string, arg3 string) (*op.BucketRecord, error) {
+	fake.getBucketUncachedMutex.Lock()
+	ret, specificReturn := fake.getBucketUncachedReturnsOnCall[len(fake.getBucketUncachedArgsForCall)]
+	fake.getBucketUncachedArgsForCall = append(fake.getBucketUncachedArgsForCall, FakeBucketStoreGetBucketUncachedArgs{arg1, arg2, arg3})
+	stub := fake.GetBucketUncachedStub
+	fakeReturns := fake.getBucketUncachedReturns
+	fake.recordInvocation("GetBucketUncached", []interface{}{arg1, arg2, arg3})
+	fake.getBucketUncachedMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2, arg3)
+	}
+	if specificReturn {
+		return ret.result1, ret.result2
+	}
+	return fakeReturns.result1, fakeReturns.result2
+}
+
+func (fake *FakeBucketStore) GetBucketUncachedCallCount() int {
+	fake.getBucketUncachedMutex.RLock()
+	defer fake.getBucketUncachedMutex.RUnlock()
+	return len(fake.getBucketUncachedArgsForCall)
+}
+
+func (fake *FakeBucketStore) GetBucketUncachedCalls(stub func(context.Context, string, string) (*op.BucketRecord, error)) {
+	fake.getBucketUncachedMutex.Lock()
+	defer fake.getBucketUncachedMutex.Unlock()
+	fake.GetBucketUncachedStub = stub
+}
+
+func (fake *FakeBucketStore) GetBucketUncachedArgsForCall(i int) (context.Context, string, string) {
+	fake.getBucketUncachedMutex.RLock()
+	defer fake.getBucketUncachedMutex.RUnlock()
+	argsForCall := fake.getBucketUncachedArgsForCall[i]
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeBucketStore) GetBucketUncachedArgs() []FakeBucketStoreGetBucketUncachedArgs {
+	fake.getBucketUncachedMutex.RLock()
+	defer fake.getBucketUncachedMutex.RUnlock()
+	args := make([]FakeBucketStoreGetBucketUncachedArgs, len(fake.getBucketUncachedArgsForCall))
+	copy(args, fake.getBucketUncachedArgsForCall)
+	return args
+}
+
+func (fake *FakeBucketStore) GetBucketUncachedReturns(result1 *op.BucketRecord, result2 error) {
+	fake.getBucketUncachedMutex.Lock()
+	defer fake.getBucketUncachedMutex.Unlock()
+	fake.GetBucketUncachedStub = nil
+	fake.getBucketUncachedReturns = struct {
+		result1 *op.BucketRecord
+		result2 error
+	}{result1, result2}
+}
+
+func (fake *FakeBucketStore) GetBucketUncachedReturnsOnCall(i int, result1 *op.BucketRecord, result2 error) {
+	fake.getBucketUncachedMutex.Lock()
+	defer fake.getBucketUncachedMutex.Unlock()
+	fake.GetBucketUncachedStub = nil
+	if fake.getBucketUncachedReturnsOnCall == nil {
+		fake.getBucketUncachedReturnsOnCall = make(map[int]struct {
+			result1 *op.BucketRecord
+			result2 error
+		})
+	}
+	fake.getBucketUncachedReturnsOnCall[i] = struct {
 		result1 *op.BucketRecord
 		result2 error
 	}{result1, result2}
