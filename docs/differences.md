@@ -1446,12 +1446,59 @@ review and verified against the tree.
     then be removed ("The admin user routes answer store failures, and keep the
     account users index clean").
   - A radosgw rename that stopped after it wrote the new name's entry point
-    leaves two names that load one index and its objects (docs/ceph-upstream-bugs.md,
-    "radosgw's failed bucket rename leaves the old name to the old owner").
-    Known gap: a purge by the old name, or of the old owner while the list it
-    read names the bucket, removes the objects and the index of both, as
-    radosgw's does. Plan task F54 closes it. A retry of the same
-    rename with radosgw-admin finishes it; make it before a purge.
+    leaves two names that load one index and its objects. A radosgw removal by
+    the old name destroys what the new name's owner holds
+    (docs/ceph-upstream-bugs.md, "radosgw's failed bucket rename leaves the old
+    name to the old owner"). rgw-go answers a purge by either name, and the
+    removal of an empty bucket by the old one, 409 ConcurrentModification, with
+    no object, upload or index entry deleted, and logs a warning that gives both
+    names; a user's removal then leaves the user too.
+    - A purge, once it has its claim, lists the names of the zone's bucket
+      metadata objects, two a bucket, for an instance that carries the bucket's
+      id under another name, and reads the entry point of one it finds. It reads
+      no other bucket's objects. A user's removal lists them once for each
+      bucket it purges.
+    - The removal of an empty bucket, S3's DeleteBucket or `DELETE
+      /admin/bucket` without a purge, reads the bucket's entry in its owner's
+      list, one RADOS read more, before it aborts an upload. It makes that
+      listing only when the entry is missing or names another bucket id, when
+      the bucket's ACL names another owner than its instance, or when either
+      cannot be read. radosgw's rename removes the entry first
+      ([rgw_bucket.cc:1117-1122](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L1117-L1122),
+      [rgw_bucket.cc:1268-1273](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L1268-L1273)).
+    - Known gap: the list can name a bucket of two names all the same. radosgw
+      logs a failure to remove the entry and goes on
+      ([rgw_bucket.cc:3424-3432](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L3424-L3432),
+      [rgw_bucket.cc:3510-3518](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L3510-L3518));
+      the old owner's CreateBucket of the name writes it again, in radosgw
+      ([rgw_sal_rados.cc:173-190](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L173-L190),
+      [rgw_sal_rados.cc:183-207](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L183-L207))
+      and in rgw-go, and so do a link and a chown of the old name; and a move
+      between tenants under one owner keeps the name the list holds. The new
+      owner's list names the new name from the start. The removal of an empty
+      bucket then takes the index the other name loads. It deletes no object, as it refuses a bucket that has one. A purge does not go by the
+      list.
+    - A rename that stopped before the new name's entry point has written only an
+      instance there, and is refused the same way while the old owner's list does
+      not name the bucket. When the list names it the removal goes on: a rename
+      that stopped before its last write leaves such an instance under the old
+      name, and must not keep the renamed bucket.
+    - A listing that fails, or that lacks the bucket's own instance, refuses the
+      removal too. Retry once the `domain_root` pool can be listed.
+    - The way out is a retry of the same rename, `radosgw-admin bucket link
+      --bucket=<old name> --uid=<new owner> --bucket-new-name=<new name>`, which
+      removes the old name and keeps the instance the new name has. Remove the
+      bucket by its new name then. rgw-go's `PUT /admin/bucket` with the same
+      `bucket`, `uid` and `new-bucket-name` finishes the rename too, but writes
+      the old name's configuration over the new one's. To give up a rename that
+      stopped before the new name's entry point, link the bucket by its old name
+      to its owner, which puts it back in the list, and remove it.
+    - An entry point under another key that names the bucket's own instance,
+      which radosgw's metadata put accepts and rgw-go's refuses, is not looked
+      for.
+    - What is left is a rename whose new entry point is written after that
+      listing. One that goes on to remove the old name costs a purge no more than
+      the page in hand; one that stops before that loses the bucket.
   - A claim without a time was left by an rgw-go from before claims carried
     one, and does not age: a removal of that version does not look for its
     claim before it removes the instance, so taking the bucket from one that

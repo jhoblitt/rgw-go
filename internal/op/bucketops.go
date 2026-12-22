@@ -549,7 +549,8 @@ func (o *DeleteBucket) VerifyPermission(ctx context.Context, r *Request) error {
 // v20.2.4
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4001-L4006);
 // ErrRemovalRaced, a removal that lost the entry point after claiming the
-// bucket, which stays, and ErrRenamePending are the 409s they are. A
+// bucket, which stays, ErrRenamePending and ErrNamedElsewhere are the 409s
+// they are. A
 // bucket an unfinished admin rename marks is refused with
 // ConcurrentModification first, as its other name shares the index
 // (docs/differences.md, "Bucket link and unlink write differently from
@@ -559,7 +560,7 @@ func (*DeleteBucket) Execute(ctx context.Context, r *Request) error {
 		return err
 	}
 	err := r.Env.Buckets.DeleteBucket(ctx, r.BucketRec)
-	if errors.Is(err, ErrConcurrentModification) && !errors.Is(err, ErrRenamePending) && !errors.Is(err, ErrRemovalRaced) {
+	if lostRace(err) {
 		return nil
 	}
 	return err

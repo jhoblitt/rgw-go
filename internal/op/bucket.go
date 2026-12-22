@@ -166,7 +166,9 @@ type BucketStore interface {
 	// entry; a bucket with objects fails with ErrBucketNotEmpty, and one
 	// whose zonegroup meta.ZoneGroup.Equals does not take for this one with
 	// ErrPermanentRedirect, before the store reads its index or removes
-	// anything: rgw-go has no zonegroup to leave its objects to.
+	// anything: rgw-go has no zonegroup to leave its objects to. A bucket the
+	// store finds another name of is ErrNamedElsewhere, with nothing deleted; it
+	// may look only where the bucket's own records give it cause.
 	DeleteBucket(ctx context.Context, rec *BucketRecord) error
 	// ClaimRemoval claims rec for a removal that deletes what the bucket
 	// holds first, and returns it carrying the claim, RemovingAttr, whose
@@ -175,7 +177,8 @@ type BucketStore interface {
 	// nothing claimed, and one a live rename marks ErrRenamePending. While the
 	// bucket is claimed, ChangeBucketOwner and ChownBucket refuse it, until the
 	// claim is dead (RemovalClaimDead). A claim another removal left is taken
-	// over, and that removal, if it still runs, must find its own gone.
+	// over, and that removal, if it still runs, must find its own gone. A bucket
+	// whose id another name loads, or may, is ErrNamedElsewhere and unclaimed.
 	ClaimRemoval(ctx context.Context, rec *BucketRecord) (*BucketRecord, error)
 	// RenewRemoval writes the claim rec carries again at the time now, once it
 	// is RemovalClaimRenew old, under rec.Version, and returns the bucket as

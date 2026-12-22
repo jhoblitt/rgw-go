@@ -918,8 +918,23 @@ func (s *Store) RemoveDanglingEntryPoint(ctx context.Context, tenant, name strin
 // taking it never both change it; one that wrote the instance first fails this
 // write. The attr's value is new to each removal, so ReleaseRemoval tells its
 // own claim from a later removal's, which takes the bucket over by writing
-// its own.
+// its own. Once claimed, the bucket is looked for under other names
+// (refuseOtherNames), after every write of rgw-go's that could give it one, and
+// the claim cleared when it has one.
 func (s *Store) ClaimRemoval(ctx context.Context, rec *op.BucketRecord) (*op.BucketRecord, error) {
+	marked, err := s.markRemoval(ctx, rec)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.refuseOtherNames(ctx, marked, true); err != nil {
+		s.dropClaim(context.WithoutCancel(ctx), marked)
+		return nil, err
+	}
+	return marked, nil
+}
+
+// markRemoval is ClaimRemoval's write.
+func (s *Store) markRemoval(ctx context.Context, rec *op.BucketRecord) (*op.BucketRecord, error) {
 	if _, live, err := s.liveRename(ctx, rec); err != nil || live {
 		return nil, cmp.Or(err, op.ErrRenamePending)
 	}
@@ -970,11 +985,11 @@ func sameClaim(a, b *op.BucketRecord) bool {
 }
 
 // claimRemoval is a removal's first write, the claim of an empty bucket
-// (ClaimRemoval), read again past another writer's change. It returns cur at
+// (markRemoval), read again past another writer's change. It returns cur at
 // the version written.
 func (s *Store) claimRemoval(ctx context.Context, cur *op.BucketRecord) (*op.BucketRecord, error) {
 	for range maxRemoveRetries {
-		marked, err := s.ClaimRemoval(ctx, cur)
+		marked, err := s.markRemoval(ctx, cur)
 		if !errors.Is(err, op.ErrConcurrentModification) || errors.Is(err, op.ErrRenamePending) {
 			return marked, err
 		}

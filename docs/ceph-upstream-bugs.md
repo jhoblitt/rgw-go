@@ -13307,6 +13307,36 @@ Every new entry adds its row to this table, in document order.
     `store_bucket_instance_info` turns that -EEXIST into 0
     (`src/rgw/services/svc_bucket_sobj.cc:548`; `:488`); the rest of the
     retry is unchecked and succeeds.
+  - A removal by the old name in that state destroys the bucket the new name
+    loads. `radosgw-admin bucket rm --purge-objects`, `--bypass-gc` and `DELETE
+    /admin/bucket` load the bucket by its name
+    ([rgw_bucket.cc:1289-1306](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L1289-L1306),
+    [rgw_bucket.cc:1451-1468](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L1451-L1468)),
+    list the shared index and delete every object
+    ([rgw_sal_rados.cc:350-393](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L350-L393),
+    [rgw_sal_rados.cc:367-410](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L367-L410)),
+    and then, in a zone that does not sync bucket metadata, remove the index
+    ([rgw_rados.cc:5352-5372](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5352-L5372),
+    [rgw_rados.cc:5993-6009](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L5993-L6009)).
+    Nothing on that path looks for another entry point that names the bucket's
+    id. The new name keeps its entry point and instance, over an index that is
+    gone.
+  - A user's removal with `purge-data` does the same to a bucket the user's list
+    names
+    ([rgw_user.cc:1969-1981](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_user.cc#L1969-L1981),
+    [rgw_user.cc:1975-1987](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L1975-L1987)).
+    The rename takes the bucket off that list first, but logs a failure to and
+    goes on
+    ([rgw_bucket.cc:3424-3432](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L3424-L3432),
+    [rgw_bucket.cc:3510-3518](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L3510-L3518)),
+    and the old owner's CreateBucket of the name puts it back
+    ([rgw_sal_rados.cc:173-190](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L173-L190),
+    [rgw_sal_rados.cc:183-207](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L183-L207)).
+  - The removal of an empty bucket by the old name, S3's DeleteBucket included,
+    takes the index alone.
+  - The removals are read from the source, not reproduced on radosgw. rgw-go's
+    own purge did the same before it looked for the other name, on the emulator,
+    with the rename's writes staged in radosgw's order.
 - **Impact:** a cross-user data-access window, which can cross tenants,
   after a failed rename. It is transient: a retry of the same rename heals
   it, because the exclusive -EEXIST is turned into 0
@@ -13323,6 +13353,12 @@ Every new entry adds its row to this table, in document order.
   name, so every name that loads the bucket names one owner at every step
   (`renameBucket`, `internal/driver/bucketadmin.go`; `docs/differences.md`,
   "Bucket link and unlink write differently from radosgw").
+  What a stopped radosgw rename leaves, rgw-go does not remove: a purge by
+  either name, and the removal of an empty bucket the old owner's list does not
+  name, answer 409 ConcurrentModification with nothing deleted
+  (`refuseOtherNames`, `internal/driver/othername.go`; `docs/differences.md`,
+  "An admin purge claims its bucket first, and decides on the record RADOS
+  holds").
 - **Upstream:** reported to the Ceph security team (security@ceph.io) on
   2026-10-12 together with "[radosgw's bucket rename loses a bucket config
   write made through the old name](#radosgws-bucket-rename-loses-a-bucket-config-write-made-through-the-old-name)",

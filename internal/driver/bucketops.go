@@ -556,9 +556,10 @@ const maxRemoveRetries = 20
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L161-L169).
 // rgw-go forwards nothing (docs/differences.md). For a bucket of this
 // zonegroup it syncs the owner's stats, logging a failure, refuses a bucket
-// with objects, lists again the versions a replay left unlisted, refusing a
-// bucket where it listed any (relistBeforeDelete), and aborts the bucket's
-// multipart uploads (abortMultiparts,
+// with objects or one another name may load (refuseOtherNames), lists again
+// the versions a replay left unlisted, refusing a bucket where it listed any
+// (relistBeforeDelete), and aborts the bucket's multipart uploads
+// (abortMultiparts,
 // https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_sal_rados.cc#L395-L400;
 // v20.2.4
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L412-L417),
@@ -753,6 +754,10 @@ func (s *Store) deleteBucket(ctx context.Context, rec *op.BucketRecord, hold op.
 		return err
 	}
 	if !purged {
+		// Before the abort, whose uploads may be another name's too.
+		if err := s.refuseOtherNames(ctx, cur, false); err != nil {
+			return err
+		}
 		if err := s.relistBeforeDelete(ctx, cur); err != nil {
 			return err
 		}
