@@ -1555,7 +1555,8 @@ Found by S20's review on 2026-12-22, on main, and numbered here (PP-12).
   null version for good. Its permission check reads the tags of the current version, which may be
   another. So a Deny on `s3:ExistingObjectTag` that covers the null version does not stop the
   delete when a later version without the tag is current; the review ran it on the emulator, in
-  the Tentacle format, for both ops. radosgw's check reads the current version too, by reading
+  the Tentacle format, for both ops. radosgw's check reads the current version too, and v20.2.6
+  was seen on 2026-12-22 to refuse the delete of `null` and to serve the plain one
   ([rgw_op.cc:5138-5151](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L5138-L5151) and
   [rgw_op.cc:727-738](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L727-L738),
   [rgw_op.cc:5528-5541](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L5528-L5541) and
@@ -1570,12 +1571,20 @@ Found by S20's review on 2026-12-22, on main, and numbered here (PP-12).
      version whose tags cannot be read refuses, as S20 has it for the current one.
   3. The second read happens only on a suspended bucket whose policies name an object tag.
   4. The version removed is the one whose tags were checked, or the check runs again, as
-     `deleteUnderLock` does for the lock.
-  5. Every other delete is unchanged, one naming `null` included.
+     `deleteUnderLock` does for the lock. This holds for every DeleteObject and DeleteObjects key
+     whose policies name an object tag, on any bucket: S20's second review replaced an object, or
+     a version under its own id, by a tagged one between the check and the delete, on the
+     emulator, and both ops removed it. A change of the tags alone in that window counts too.
+     Severity low: who may replace a plain object can already destroy it.
+  5. Every other delete is unchanged, one naming `null` included, and one whose policies name no
+     tag sends the ops it sends today.
 - **Specs:** each op, on both releases: tags on the null version alone, on the current one alone,
   on both and on neither, under a Deny, an Allow and a negated operator; the null version
-  replaced between check and removal; the count of reads for each bucket state. Deliberate
-  breaks: either of the two checks skipped.
+  replaced between check and removal; a plain object and a version replaced, or tagged, between
+  them; the count of reads for each bucket state. On an enabled bucket, a plain delete under a
+  policy that names a tag writes a delete marker and keeps the version, which later radosgw
+  releases get wrong ([#83175](https://tracker.ceph.com/issues/83175)). Deliberate breaks: either
+  of the two checks skipped, and the compare of Behaviour 4.
 - **s3-tests (PP-19):** a tagged null version under an untagged current one, on a suspended bucket
   with the Deny: DeleteObject and DeleteObjects are refused and `null` still reads. radosgw's
   answer, from the run, decides its known-differences line.
