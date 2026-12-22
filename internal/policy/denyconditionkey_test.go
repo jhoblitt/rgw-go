@@ -22,7 +22,7 @@ import (
 // A Deny statement's condition holds where radosgw's finding holds, where
 // Amazon S3's answer for the key found in another case does, or where the IAM
 // User Guide gives Amazon S3 no answer for it; an Allow statement's keeps
-// radosgw's.
+// radosgw's, with Squid's Null read by its values.
 var _ = Describe("a condition key spelled in another case than the request's", func() {
 	var (
 		squid, tentacle policy.Semantics
@@ -152,7 +152,7 @@ var _ = Describe("a condition key spelled in another case than the request's", f
 			cond(policy.OpNull, "AWS:Referer", "true"), []string{"aws:Referer", "x"}, same(true)),
 		Entry("Null false, the key in another case",
 			cond(policy.OpNull, "AWS:Referer", "false"), []string{"aws:Referer", "x"},
-			verdict{allowSquid: true, allowTentacle: false, denySquid: true, denyTentacle: true}),
+			verdict{denySquid: true, denyTentacle: true}),
 
 		// A request may hold keys whose names differ only in case, as an
 		// object's tags may. AWS says a condition on such a name "matches a
@@ -202,7 +202,7 @@ var _ = Describe("a condition key spelled in another case than the request's", f
 		Entry("two keys that differ only in case under Null false",
 			cond(policy.OpNull, "s3:ExistingObjectTag/ENV", "false"),
 			[]string{"s3:ExistingObjectTag/Env", "prod", "s3:ExistingObjectTag/env", "dev"},
-			verdict{allowSquid: true, allowTentacle: false, denySquid: true, denyTentacle: true}),
+			verdict{denySquid: true, denyTentacle: true}),
 		Entry("two keys that differ only in case under IfExists, the one spelled as the condition not matching",
 			ifExists(cond(policy.OpStringEquals, "s3:ExistingObjectTag/env", "prod")),
 			[]string{"s3:ExistingObjectTag/Env", "prod", "s3:ExistingObjectTag/env", "dev"},

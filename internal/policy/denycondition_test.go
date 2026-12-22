@@ -25,8 +25,8 @@ import (
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L857-L859).
 // A Deny statement's condition holds where either answer does, and an Allow
 // statement's keeps radosgw's, so that rgw-go never grants what a radosgw
-// serving the same zone refuses. The specs name each effect's answer on each
-// release, so that the one difference, a Deny's, is the only one they show.
+// serving the same zone refuses, but for Squid's Null, which there holds only
+// when its values ask for the key's absence. The specs name each effect's answer on each release.
 
 // negatedOperator is a negated condition operator, with a key it can test and
 // the values to test it against.
@@ -485,35 +485,45 @@ var _ = Describe("a condition under its statement's effect", func() {
 		// "false" when it is present, as v20.2.4's does
 		// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L876-L879),
 		// so Squid's, which holds exactly when the key is absent whatever
-		// the values say, differs from it in a statement that refuses.
-		DescribeTable("holds in a Deny where Amazon S3's or Squid's does, and in an Allow as radosgw's does",
+		// the values say, differs from it. An Allow's holds on Squid only
+		// where every reading of the values asks for the key's absence.
+		DescribeTable("holds in a Deny where Amazon S3's or Squid's does, and in an Allow on Squid only for true",
 			func(c policy.Condition, kv []string, want verdict) {
 				expectVerdict(c, kv, want)
 			},
 			Entry("true, on an absent key", null("true"), nil, same(true)),
 			Entry("true, on a present key", null("true"), []string{"k", "v"}, same(false)),
-			Entry("false, on an absent key", null("false"), nil, radosgwWhere(true, false)),
+			Entry("false, on an absent key", null("false"), nil, verdict{denySquid: true}),
 			Entry("false, on a present key", null("false"), []string{"k", "v"},
 				verdict{allowSquid: false, allowTentacle: true, denySquid: true, denyTentacle: true}),
-			Entry("true and false, on an absent key", null("true", "false"), nil, same(true)),
+			Entry("true and false, on an absent key", null("true", "false"), nil,
+				verdict{allowSquid: false, allowTentacle: true, denySquid: true, denyTentacle: true}),
+			Entry("false and true, on an absent key", null("false", "true"), nil,
+				verdict{allowSquid: false, allowTentacle: true, denySquid: true, denyTentacle: true}),
+			Entry("true twice, on an absent key", null("true", "true"), nil, same(true)),
 			Entry("true and false, on a present key", null("true", "false"), []string{"k", "v"},
 				verdict{allowSquid: false, allowTentacle: true, denySquid: true, denyTentacle: true}),
-			Entry("a number as_bool takes for true, on an absent key", null("1"), nil, same(true)),
+			Entry("a number as_bool takes for true, on an absent key", null("1"), nil,
+				verdict{allowSquid: false, allowTentacle: true, denySquid: true, denyTentacle: true}),
+			Entry("true in another case, on an absent key", null("True"), nil,
+				verdict{allowSquid: false, allowTentacle: true, denySquid: true, denyTentacle: true}),
+			Entry("a word that is no Boolean, on an absent key", null("no"), nil,
+				verdict{allowSquid: false, allowTentacle: true, denySquid: true, denyTentacle: true}),
+			Entry("an empty value, on an absent key", null(""), nil, verdict{denySquid: true}),
 			Entry("a number as_bool takes for true, on a present key", null("1"), []string{"k", "v"}, same(false)),
-			Entry("no value, on an absent key", null(), nil, radosgwWhere(true, false)),
+			Entry("no value, on an absent key", null(), nil, verdict{denySquid: true}),
 			Entry("no value, on a present key", null(), []string{"k", "v"}, same(false)),
 			Entry("false, on a key holding two values", null("false"), []string{"k", "a", "k", "b"},
 				verdict{allowSquid: false, allowTentacle: true, denySquid: true, denyTentacle: true}),
-			Entry("IfExists is no part of it: false, on an absent key", func() policy.Condition {
-				c := null("false")
-				c.IfExists = true
-				return c
-			}(), nil, radosgwWhere(true, false)),
+			Entry("false with IfExists, on an absent key", ifExists(null("false")), nil, verdict{denySquid: true}),
+			Entry("true with IfExists, which Amazon S3's Null cannot take, on an absent key", ifExists(null("true")), nil,
+				verdict{allowSquid: false, allowTentacle: true, denySquid: true, denyTentacle: true}),
+			Entry("true with IfExists, on a present key", ifExists(null("true")), []string{"k", "v"}, same(false)),
 		)
 	})
 
 	Describe("EvalFor", func() {
-		It("is Eval, radosgw's evaluation, for an Allow and for Pass, and widens a Deny alone", func() {
+		It("is Eval, radosgw's evaluation, for an Allow and for Pass, and widens a Deny alone, but narrows an Allow's Null on Squid", func() {
 			c := cond(policy.OpStringNotEquals, "k", "x")
 			for _, sem := range []policy.Semantics{squid, tentacle} {
 				Expect(c.Eval(policy.Env{}, sem)).To(BeFalse())
@@ -521,6 +531,11 @@ var _ = Describe("a condition under its statement's effect", func() {
 				Expect(c.EvalFor(policy.Env{}, sem, policy.Pass)).To(BeFalse())
 				Expect(c.EvalFor(policy.Env{}, sem, policy.Deny)).To(BeTrue())
 			}
+			null := cond(policy.OpNull, "k", "false")
+			Expect(null.Eval(policy.Env{}, squid)).To(BeTrue(), "Squid's radosgw")
+			Expect(null.EvalFor(policy.Env{}, squid, policy.Pass)).To(BeTrue(), "Pass")
+			Expect(null.EvalFor(policy.Env{}, squid, policy.Allow)).To(BeFalse(), "an Allow")
+			Expect(null.EvalFor(policy.Env{}, squid, policy.Deny)).To(BeTrue(), "a Deny")
 		})
 
 		It("takes an Effect no statement names as radosgw's evaluation, a Deny's alone being wider", func() {

@@ -192,8 +192,9 @@ func (s *Statement) EvalPrincipal(id Identity) Effect {
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_iam_policy.cc#L1278-L1285 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L1282-L1289 at v20.2.4):
 // Allow when every condition holds in env under sem, Deny otherwise. A
-// statement that allows judges each condition as radosgw does, on env as
-// built, which is radosgw's environment. One that denies judges each as
+// statement that allows judges each condition as radosgw does, but for Null on
+// Squid (Condition.EvalFor), on env as built, which is radosgw's environment.
+// One that denies judges each as
 // Condition.EvalFor judges a Deny's, where Amazon S3's evaluation or
 // radosgw's holds, on Amazon S3's request context, env with the values
 // env.SetForDeny sets, and with Amazon S3's reading of a negated operator

@@ -169,10 +169,11 @@ type Condition struct {
 // absence, "true" when absent and "false" when present, with Values through
 // as_bool.
 //
-// Eval stays as radosgw's evaluation, the one an Allow gets, which the specs
-// pin on both releases; requests reach conditions through EvalFor.
+// Eval stays as radosgw's evaluation, which the specs pin on both releases;
+// requests reach conditions through EvalFor, but for a Deny's reading of
+// radosgw's environment (Statement.EvalConditions).
 func (c Condition) Eval(env Env, sem Semantics) bool {
-	return c.EvalFor(env, sem, Allow)
+	return c.eval(env, sem, false)
 }
 
 // EvalFor is Eval for a condition of a statement whose effect is effect. A
@@ -180,7 +181,9 @@ func (c Condition) Eval(env Env, sem Semantics) bool {
 // does, so that it refuses what either refuses; an Allow statement's keeps
 // radosgw's, so that rgw-go never grants what a radosgw serving the same zone
 // refuses (docs/differences.md, "A Deny's condition holds where Amazon S3's
-// evaluation or radosgw's holds"). The two differ in five places:
+// evaluation or radosgw's holds"), but for Null on Squid, which there holds
+// only where its values ask for the key's absence too (nullAllows). The two
+// evaluations differ in five places:
 //
 //   - The case of the key's name. Amazon S3 finds the key whatever its case:
 //     "Condition key names are not case-sensitive. For example, including the
@@ -262,9 +265,12 @@ func (c Condition) Eval(env Env, sem Semantics) bool {
 // A key the request holds as written is evaluated as radosgw evaluates it, in
 // either effect, except where a condition value names a policy variable or,
 // in a Deny, the request holds the key in another case too or holds several
-// values under a typed or negated operator. An effect other than Deny, Pass
-// included, gets radosgw's evaluation.
+// values under a typed or negated operator. An effect other than Allow and
+// Deny, Pass included, gets radosgw's evaluation.
 func (c Condition) EvalFor(env Env, sem Semantics, effect Effect) bool {
+	if effect == Allow && c.Op == OpNull && !sem.NullTestsValues && !c.nullAllows() {
+		return false
+	}
 	if effect != Deny {
 		return c.eval(env, sem, false)
 	}
@@ -286,6 +292,31 @@ func (c Condition) EvalFor(env Env, sem Semantics, effect Effect) bool {
 		}
 	}
 	return false
+}
+
+// nullAllows is whether c, a Null, asks for its key's absence in every reading
+// of it. Squid's Null holds on an absent key whatever its values say, so there
+// an Allow that asks for the key's presence, "false", would grant exactly the
+// requests its author left out. Amazon S3's takes "either true (the key
+// doesn't exist — it is null) or false (the key exists and its value is not
+// null)"
+// (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_elements_condition_operators.md?plain=1#L394).
+// Where the readings differ the Allow does not hold:
+//   - any other value, which radosgw's as_bool takes for true unless it is
+//     empty, "false" in any case, or a number that is zero or NaN, and the
+//     guide calls no valid Boolean
+//     (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/access-analyzer-reference-policy-checks.md?plain=1#L2174);
+//   - values that are not all "true", which as_bool's typed_any and the
+//     guide's logical OR
+//     (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_multi-value-conditions.md?plain=1#L17)
+//     hold for any one, and the guide's policy checks call an error whose
+//     match "might not return the results that you expect"
+//     (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/access-analyzer-reference-policy-checks.md?plain=1#L316);
+//   - no value, which matches nothing; and
+//   - IfExists, which radosgw's Null ignores and Amazon S3's cannot take
+//     (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/access-analyzer-reference-policy-checks.md?plain=1#L869).
+func (c Condition) nullAllows() bool {
+	return !c.IfExists && len(c.Values) > 0 && !slices.ContainsFunc(c.Values, func(v string) bool { return v != "true" })
 }
 
 // eval is radosgw's evaluation of c over the key it names as written, and with
