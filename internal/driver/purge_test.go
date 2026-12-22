@@ -619,9 +619,10 @@ var _ = Describe("PurgeBypassGC", func() {
 			Expect(s.DeleteBucket(ctx, rec)).To(Succeed())
 		})
 
-		// k's list entries name instance entries that are gone, so its
-		// versions list but each removal answers NoSuchKey; m's names sort
-		// after k's on k's shard, so the listing reaches them past k.
+		// k's list entries name instance entries that are gone and its data
+		// is not, so its versions list but each removal answers NoSuchKey;
+		// m's names sort after k's on k's shard, so the listing reaches them
+		// past k.
 		It("is followed by an ordinary purge that steps past a key holding more than a page of versions it cannot remove", func(ctx SpecContext) {
 			setFlags(ctx, meta.BucketVersioned)
 			shard := indexShardOID(rec, "k")
@@ -630,6 +631,7 @@ var _ = Describe("PurgeBypassGC", func() {
 				en.Key = rgwcls.ObjKey{Name: "k", Instance: fmt.Sprintf("orphan%04d", i)}
 				en.Flags, en.VersionedEpoch, en.Exists = rgwcls.FlagVer, uint64(2+i), true
 				c.Object(rookIndexPool, "", shard).Omap[rgwcls.ListIndexKey(en.Key, en.VersionedEpoch)] = encode(en)
+				c.Put(testDataPool, "", versionHeadOID("k", en.Key.Instance), nil)
 			}
 			var later []string
 			for i := 0; len(later) < 3; i++ {

@@ -426,6 +426,152 @@ var _ = Describe("the admin removals on a gateway that missed another's change",
 				})
 			}
 
+			// damage deletes b's versions as a purge does that takes b for a
+			// bucket never versioned.
+			damage := func(ctx context.Context, keys ...meta.ObjKey) {
+				GinkgoHelper()
+				rec := f.record(ctx, f.s)
+				rec.Info.Flags &^= meta.BucketVersioned
+				for _, k := range keys {
+					_, err := f.s.DeleteObject(ctx, rec, k, op.DeleteParams{})
+					Expect(err).NotTo(HaveOccurred())
+				}
+				settle(f.s)
+			}
+			for how, which := range map[string][]int{
+				"every version of a key": {0, 1, 2}, "a key's newest version": {2}, "a key's middle version": {1}, "a key's oldest version": {0}, "all but a key's newest version": {0, 1},
+			} {
+				for _, bypass := range []bool{false, true} {
+					It(fmt.Sprintf("removes a bucket whose earlier purge took %s for a plain object, bypass-gc %t", how, bypass), func(ctx SpecContext) {
+						rec := f.create(ctx, meta.BucketVersioned)
+						var keys, lost []meta.ObjKey
+						for range 3 {
+							keys = append(keys, f.put(ctx, f.s, "k"))
+						}
+						f.put(ctx, f.s, "whole")
+						for _, i := range which {
+							lost = append(lost, keys[i])
+						}
+						damage(ctx, lost...)
+						Expect(f.listed(ctx)).To(HaveLen(4), "the lost versions listed still")
+						_, err := f.s.DeleteObject(ctx, rec, lost[0], op.DeleteParams{})
+						Expect(err).To(MatchError(op.ErrNoSuchKey))
+
+						Expect(f.removeBucket(ctx, bypass)).To(Succeed())
+						f.gone(ctx, rec)
+					})
+				}
+			}
+			It("removes a key's damaged versions with its OLH, leaving its whole ones and the stats of what is left", func(ctx SpecContext) {
+				rec := f.create(ctx, meta.BucketVersioned)
+				old, lost, whole := f.put(ctx, f.s, "k"), f.put(ctx, f.s, "k"), f.put(ctx, f.s, "other")
+				damage(ctx, lost)
+				Expect(f.s.RemoveDamagedVersions(ctx, rec, lost)).To(Equal(1))
+				Expect(f.listed(ctx)).To(ConsistOf(old, whole))
+				st, err := f.s.StatObject(ctx, rec, meta.ObjKey{Name: "k"})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(st.Key.Instance).To(Equal(old.Instance), "the version below is current")
+				Expect(f.s.RemoveDamagedVersions(ctx, rec, lost)).To(BeZero())
+				stats, err := f.s.BucketStats(ctx, rec)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(stats.NumObjects).To(BeEquivalentTo(2))
+				damage(ctx, old)
+				Expect(f.s.RemoveDamagedVersions(ctx, rec, old)).To(Equal(1))
+				Expect(f.data(rec)).To(HaveLen(2), "other's OLH head and its version")
+				first, second := f.put(ctx, f.s, "k"), f.put(ctx, f.s, "k")
+				damage(ctx, first, second)
+				Expect(f.s.RemoveDamagedVersions(ctx, rec, second)).To(Equal(2))
+				Expect(f.listed(ctx)).To(ConsistOf(whole))
+				Expect(f.data(rec)).To(HaveLen(2))
+				for _, oid := range f.indexObjects(rec) {
+					for k := range f.c.Object(rookIndexPool, "", oid).Omap {
+						Expect(k).To(ContainSubstring("other"), "every index entry of k gone")
+					}
+				}
+				stats, err = f.s.BucketStats(ctx, rec)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(stats.NumObjects).To(BeEquivalentTo(1))
+			})
+			It("removes a listed version of a key with no OLH entry, and leaves one whose data is there", func(ctx SpecContext) {
+				rec := f.create(ctx, meta.BucketVersioned)
+				lost, stored := f.put(ctx, f.s, "k"), f.put(ctx, f.s, "kept")
+				damage(ctx, lost)
+				for _, oid := range f.indexObjects(rec) {
+					omap := f.c.Object(rookIndexPool, "", oid).Omap
+					maps.DeleteFunc(omap, func(k string, _ []byte) bool {
+						return strings.HasPrefix(k, "\x801001_k") && !strings.HasPrefix(k, "\x801001_kept") || strings.HasPrefix(k, "\x801000_kept\x00")
+					})
+				}
+				Expect(f.s.RemoveDamagedVersions(ctx, rec, lost)).To(Equal(1))
+				Expect(f.s.RemoveDamagedVersions(ctx, rec, stored)).To(BeZero())
+				Expect(f.listed(ctx)).To(ConsistOf(stored))
+			})
+
+			It("leaves a damaged version another writer changed since it was read", func(ctx SpecContext) {
+				rec := f.create(ctx, meta.BucketVersioned)
+				lost := f.put(ctx, f.s, "k")
+				damage(ctx, lost)
+				for _, change := range []string{"the instance entry back", "the list entry changed"} {
+					var shard, listKey string
+					for _, oid := range f.indexObjects(rec) {
+						for k := range f.c.Object(rookIndexPool, "", oid).Omap {
+							if strings.HasPrefix(k, "k\x00v") {
+								shard, listKey = oid, k
+							}
+						}
+					}
+					instKey := "\x801000_k\x00i" + lost.Instance
+					var after []byte
+					f.c.BeforeWrite(rookIndexPool, "", shard, func(o *fakerados.Object) {
+						f.c.BeforeWrite(rookIndexPool, "", shard, nil)
+						if change == "the instance entry back" {
+							o.Omap[instKey] = o.Omap[listKey]
+						} else {
+							o.Omap[listKey] = append(slices.Clone(o.Omap[listKey]), 0)
+						}
+						after = o.Omap[instKey]
+					})
+					Expect(f.s.RemoveDamagedVersions(ctx, rec, lost)).To(BeZero(), change)
+					o := f.c.Object(rookIndexPool, "", shard)
+					Expect(o.Omap).To(HaveKey(listKey), change)
+					Expect(o.Omap[instKey]).To(Equal(after), change)
+					delete(o.Omap, instKey)
+				}
+			})
+
+			for _, change := range []string{"rewritten", "listed again"} {
+				It("keeps the instance entry of a damaged version "+change+" as its removal ends", func(ctx SpecContext) {
+					rec := f.create(ctx, meta.BucketVersioned)
+					lost := f.put(ctx, f.s, "k")
+					damage(ctx, lost)
+					var shard, listKey string
+					for _, oid := range f.indexObjects(rec) {
+						for k := range f.c.Object(rookIndexPool, "", oid).Omap {
+							if strings.HasPrefix(k, "k\x00v") {
+								shard, listKey = oid, k
+							}
+						}
+					}
+					instKey := "\x801000_k\x00i" + lost.Instance
+					listed := f.c.Object(rookIndexPool, "", shard).Omap[listKey]
+					var changed atomic.Bool
+					f.c.BeforeWrite(rookIndexPool, "", shard, func(o *fakerados.Object) {
+						if len(o.Omap[listKey]) > 0 || len(o.Omap[instKey]) == 0 || changed.Swap(true) {
+							return
+						}
+						if change == "rewritten" {
+							o.Omap[instKey] = append(slices.Clone(listed), 0)
+						} else {
+							o.Omap[listKey] = listed
+						}
+					})
+					_, err := f.s.RemoveDamagedVersions(ctx, rec, lost)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(changed.Load()).To(BeTrue())
+					Expect(f.c.Object(rookIndexPool, "", shard).Omap).To(HaveKey(instKey))
+				})
+			}
+
 			It("leaves a bucket whose link stopped between its instance and its entry point, writing nothing to it", func(ctx SpecContext) {
 				rec := f.create(ctx, 0)
 				f.fill(ctx, 3)

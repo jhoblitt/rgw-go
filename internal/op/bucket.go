@@ -185,6 +185,12 @@ type BucketStore interface {
 	// ReleaseRemoval clears the claim rec carries while it is still the
 	// bucket's, logging what it cannot clear.
 	ReleaseRemoval(ctx context.Context, rec *BucketRecord)
+	// RemoveDamagedVersions removes the versions of key's name that rec's
+	// index lists and holds no other entry of, whose data is gone, as a purge
+	// that took the versioned bucket for an unversioned one leaves them, and
+	// returns how many it removed. DeleteObject finds no such version, nor,
+	// while one is next below it, a version that is whole.
+	RemoveDamagedVersions(ctx context.Context, rec *BucketRecord, key meta.ObjKey) (int, error)
 	// DeleteBucketPurged is DeleteBucket for a bucket a purge has claimed and
 	// emptied, which hold answers before each page of uploads it aborts and
 	// before the bucket goes, its error ending the removal: a store that checks

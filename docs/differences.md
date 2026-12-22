@@ -1474,6 +1474,24 @@ review and verified against the tree.
     written between the last read and the bucket's own removal answers 409
     ConcurrentModification, with the bucket, empty by then, kept, as does an
     owner changed by then for a user's removal.
+- **An admin purge removes the versions an earlier purge took for plain
+  objects.** A purge that takes a versioned bucket for one that was never
+  versioned, as an rgw-go or radosgw gateway holding an old bucket record
+  could, removes each version's head and instance entry and leaves its list
+  entry and the key's OLH (docs/ceph-upstream-bugs.md, "radosgw's bucket purge
+  on a record from before versioning leaves the OLH heads behind"). radosgw's
+  next purge finds no instance entry, skips the version, and removes the bucket
+  over it, leaving each OLH head in the data pool
+  ([rgw_sal_rados.cc:385-392](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L385-L392),
+  [rgw_sal_rados.cc:402-409](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L402-L409)).
+  rgw-go's `DELETE /admin/bucket` with `purge-objects` or `bypass-gc`, and
+  `DELETE /admin/user` with `purge-data`, remove each such version, oldest
+  first, with a raw write of the index: its instance entry written back from
+  the list entry, an ordinary removal of the version, the last one with the
+  key's OLH, and the instance entry removed again; or its list entry removed,
+  under a key without an OLH entry. A listed version with no instance entry
+  whose head is still stored is left, and the bucket's removal then answers 409
+  BucketNotEmpty.
 - **The admin bucket removal with bypass-gc deletes every tail, and with a
   bound.** `DELETE /admin/bucket?bypass-gc=true` deletes the bucket's
   object data directly instead of queueing it for garbage collection, as

@@ -137,6 +137,17 @@ type FakeBucketStore struct {
 		result1 int
 		result2 error
 	}
+	RemoveDamagedVersionsStub        func(context.Context, *op.BucketRecord, meta.ObjKey) (int, error)
+	removeDamagedVersionsMutex       sync.RWMutex
+	removeDamagedVersionsArgsForCall []FakeBucketStoreRemoveDamagedVersionsArgs
+	removeDamagedVersionsReturns     struct {
+		result1 int
+		result2 error
+	}
+	removeDamagedVersionsReturnsOnCall map[int]struct {
+		result1 int
+		result2 error
+	}
 	RenewRemovalStub        func(context.Context, *op.BucketRecord) (*op.BucketRecord, error)
 	renewRemovalMutex       sync.RWMutex
 	renewRemovalArgsForCall []FakeBucketStoreRenewRemovalArgs
@@ -244,6 +255,13 @@ type FakeBucketStoreReleaseRemovalArgs struct {
 type FakeBucketStoreRelistUnlistedArgs struct {
 	Arg1 context.Context
 	Arg2 *op.BucketRecord
+}
+
+// FakeBucketStoreRemoveDamagedVersionsArgs holds the arguments of one call to RemoveDamagedVersions.
+type FakeBucketStoreRemoveDamagedVersionsArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
+	Arg3 meta.ObjKey
 }
 
 // FakeBucketStoreRenewRemovalArgs holds the arguments of one call to RenewRemoval.
@@ -1125,6 +1143,76 @@ func (fake *FakeBucketStore) RelistUnlistedReturnsOnCall(i int, result1 int, res
 		})
 	}
 	fake.relistUnlistedReturnsOnCall[i] = struct {
+		result1 int
+		result2 error
+	}{result1, result2}
+}
+
+func (fake *FakeBucketStore) RemoveDamagedVersions(arg1 context.Context, arg2 *op.BucketRecord, arg3 meta.ObjKey) (int, error) {
+	fake.removeDamagedVersionsMutex.Lock()
+	ret, specificReturn := fake.removeDamagedVersionsReturnsOnCall[len(fake.removeDamagedVersionsArgsForCall)]
+	fake.removeDamagedVersionsArgsForCall = append(fake.removeDamagedVersionsArgsForCall, FakeBucketStoreRemoveDamagedVersionsArgs{arg1, arg2, arg3})
+	stub := fake.RemoveDamagedVersionsStub
+	fakeReturns := fake.removeDamagedVersionsReturns
+	fake.recordInvocation("RemoveDamagedVersions", []interface{}{arg1, arg2, arg3})
+	fake.removeDamagedVersionsMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2, arg3)
+	}
+	if specificReturn {
+		return ret.result1, ret.result2
+	}
+	return fakeReturns.result1, fakeReturns.result2
+}
+
+func (fake *FakeBucketStore) RemoveDamagedVersionsCallCount() int {
+	fake.removeDamagedVersionsMutex.RLock()
+	defer fake.removeDamagedVersionsMutex.RUnlock()
+	return len(fake.removeDamagedVersionsArgsForCall)
+}
+
+func (fake *FakeBucketStore) RemoveDamagedVersionsCalls(stub func(context.Context, *op.BucketRecord, meta.ObjKey) (int, error)) {
+	fake.removeDamagedVersionsMutex.Lock()
+	defer fake.removeDamagedVersionsMutex.Unlock()
+	fake.RemoveDamagedVersionsStub = stub
+}
+
+func (fake *FakeBucketStore) RemoveDamagedVersionsArgsForCall(i int) (context.Context, *op.BucketRecord, meta.ObjKey) {
+	fake.removeDamagedVersionsMutex.RLock()
+	defer fake.removeDamagedVersionsMutex.RUnlock()
+	argsForCall := fake.removeDamagedVersionsArgsForCall[i]
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeBucketStore) RemoveDamagedVersionsArgs() []FakeBucketStoreRemoveDamagedVersionsArgs {
+	fake.removeDamagedVersionsMutex.RLock()
+	defer fake.removeDamagedVersionsMutex.RUnlock()
+	args := make([]FakeBucketStoreRemoveDamagedVersionsArgs, len(fake.removeDamagedVersionsArgsForCall))
+	copy(args, fake.removeDamagedVersionsArgsForCall)
+	return args
+}
+
+func (fake *FakeBucketStore) RemoveDamagedVersionsReturns(result1 int, result2 error) {
+	fake.removeDamagedVersionsMutex.Lock()
+	defer fake.removeDamagedVersionsMutex.Unlock()
+	fake.RemoveDamagedVersionsStub = nil
+	fake.removeDamagedVersionsReturns = struct {
+		result1 int
+		result2 error
+	}{result1, result2}
+}
+
+func (fake *FakeBucketStore) RemoveDamagedVersionsReturnsOnCall(i int, result1 int, result2 error) {
+	fake.removeDamagedVersionsMutex.Lock()
+	defer fake.removeDamagedVersionsMutex.Unlock()
+	fake.RemoveDamagedVersionsStub = nil
+	if fake.removeDamagedVersionsReturnsOnCall == nil {
+		fake.removeDamagedVersionsReturnsOnCall = make(map[int]struct {
+			result1 int
+			result2 error
+		})
+	}
+	fake.removeDamagedVersionsReturnsOnCall[i] = struct {
 		result1 int
 		result2 error
 	}{result1, result2}

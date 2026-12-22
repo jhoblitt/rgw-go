@@ -605,6 +605,7 @@ its checks against the source at a named tag.
 | [radosgw's SigV4 canonical headers fold runs of spaces the handlers read as sent](#radosgws-sigv4-canonical-headers-fold-runs-of-spaces-the-handlers-read-as-sent) | pending | pending | ✓ |
 | [cls_rgw's bi_list for one name can end before the name's instance entries](#cls_rgws-bi_list-for-one-name-can-end-before-the-names-instance-entries) | pending | pending | ✓ |
 | [cls_rgw's bi_list goes back to the instance entries from a non-ASCII marker](#cls_rgws-bi_list-goes-back-to-the-instance-entries-from-a-non-ascii-marker) | [#74207](https://tracker.ceph.com/issues/74207), [#74538](https://tracker.ceph.com/issues/74538), [#74539](https://tracker.ceph.com/issues/74539) | [ceph/ceph#66623](https://github.com/ceph/ceph/pull/66623), [ceph/ceph#73217](https://github.com/ceph/ceph/pull/73217) |  |
+| [radosgw's bucket purge on a record from before versioning leaves the OLH heads behind](#radosgws-bucket-purge-on-a-record-from-before-versioning-leaves-the-olh-heads-behind) | none | none | ✓ |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -39273,3 +39274,68 @@ Every new entry adds its row to this table, in document order.
   2026-12-21.
 - **Found:** porting the class's paging to the emulator for V32's integration
   specs, 2026-12-21; the prior-art search then found #74207.
+
+## radosgw's bucket purge on a record from before versioning leaves the OLH heads behind
+
+- **Kind:** defect, a storage leak: a bucket removal with purge, or a user
+  removal with purge-data, by a radosgw whose cached bucket record is from
+  before versioning was enabled, deletes each version as a plain object and
+  the bucket over what is left, so each OLH head of its keys stays in the data
+  pool with nothing that names it. Not security-relevant: only an
+  admin request reaches it, and the data it was asked to delete is gone.
+  Unreproduced: derived from the source. rgw-go's own form was reproduced on
+  its fake RADOS.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - `RadosBucket::remove` loads the bucket again before it lists it
+    ([rgw_sal_rados.cc:356-360](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L356-L360),
+    [rgw_sal_rados.cc:373-377](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L373-L377)),
+    and that load reads the instance through the bucket info cache
+    ([svc_bucket_sobj.cc:284-303](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_bucket_sobj.cc#L284-L303),
+    [svc_bucket_sobj.cc:235-254](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_bucket_sobj.cc#L235-L254)).
+    A gateway that missed the notify of another's PutBucketVersioning holds
+    the old record there until it expires, after
+    `rgw_cache_expiry_interval`, 900 s by default.
+  - It lists with versions whatever the record says, and passes each entry's
+    key on
+    ([rgw_sal_rados.cc:362-392](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L362-L392),
+    [rgw_sal_rados.cc:379-409](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L379-L409)).
+    `RadosObject::delete_object` takes the versioning state from the bucket's
+    record
+    ([rgw_sal_rados.cc:2937-2941](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L2937-L2941),
+    [rgw_sal_rados.cc:3775-3779](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L3775-L3779)).
+  - `Delete::delete_obj` enters its versioned branch only when that state says
+    `BUCKET_VERSIONED`
+    ([rgw_rados.cc:5850](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5850),
+    [rgw_rados.cc:6462](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6462)).
+    Otherwise it prepares a plain delete of the version's own key, removes its
+    head and completes the index entry
+    ([rgw_rados.cc:5970-6101](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5970-L6101),
+    [rgw_rados.cc:6584-6715](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6584-L6715)).
+    That takes the version's instance entry and calls neither
+    `unlink_obj_instance` nor the OLH, so the key's list entries, its OLH entry
+    and its OLH head, an object of its own, stay. A null version's removal
+    leaves the head too: it creates the object again with its OLH attrs
+    ([rgw_rados.cc:5798-5803](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5798-L5803),
+    [rgw_rados.cc:6410-6415](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6410-L6415);
+    [cls_rgw.cc:2451-2481](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L2451-L2481),
+    [cls_rgw.cc:2619-2649](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2619-L2649)).
+  - The bucket is then deleted with its emptiness check off, as children were
+    deleted
+    ([rgw_sal_rados.cc:443-445](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L443-L445),
+    [rgw_sal_rados.cc:460-462](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L460-L462)),
+    so the listed versions do not stop it, and its index goes.
+- **Impact:** one empty RADOS object in the data pool for each key written
+  since versioning was enabled, for good: no listing, garbage
+  collection or purge finds it. A removal that fails partway leaves a bucket
+  whose lost versions still list; another with a current record skips each,
+  as `bi_get_instance` finds no instance entry, and removes the bucket the same
+  way.
+- **Releases:** v19.2.7 and v20.2.4.
+- **rgw-go:** does not reproduce it. A purge reads the bucket past the cache
+  before each page, and removes the versions an earlier one lost this way with
+  their OLH (`Store.RemoveDamagedVersions`,
+  `internal/driver/damaged_version.go`; `docs/differences.md`, "An admin purge
+  removes the versions an earlier purge took for plain objects").
+- **Upstream:** none: unreproduced on a running release.
+- **Found:** plan task F52, looking for radosgw's form of rgw-go's own defect,
+  2026-12-22.
