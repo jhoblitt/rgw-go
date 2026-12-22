@@ -261,6 +261,21 @@ var _ = Describe("the admin removals on a gateway that missed another's change",
 				Expect([]string{instance, ep}).To(Equal([]string{"alice", "alice"}))
 				Expect(lists).To(Equal([]string{"alice"}))
 			})
+
+			It("links by its id a bucket a removal that died took the name of", func(ctx SpecContext) {
+				rec := f.create(ctx, 0)
+				f.fill(ctx, 2)
+				inst := rec.Info.Bucket.InstanceOID()
+				claimed := f.c.Object(rookMetaPool, rookRoot, inst)
+				claimed.Xattrs[op.RemovingAttr] = []byte("a removal's")
+				driver.DropCachedInstance(f.other, rec.Info.Bucket)
+				Expect(driver.RemoveEntryPoint(f.other, ctx, "", "b", rec.EPVersion)).To(Succeed())
+				Expect(f.linkByID(ctx, rec, "bob")).To(Succeed())
+				instance, ep, lists := f.owners(ctx)
+				Expect([]string{instance, ep}).To(Equal([]string{"bob", "bob"}))
+				Expect(lists).To(Equal([]string{"bob"}))
+				Expect(f.listed(ctx)).To(HaveLen(2))
+			})
 		})
 	}
 })

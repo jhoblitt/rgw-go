@@ -1,6 +1,7 @@
 package driver_test
 
 import (
+	"context"
 	"maps"
 	"strconv"
 	"time"
@@ -13,6 +14,7 @@ import (
 	rgwcls "github.com/jhoblitt/rgw-go/internal/cls/rgw"
 	"github.com/jhoblitt/rgw-go/internal/cls/version"
 	"github.com/jhoblitt/rgw-go/internal/denc"
+	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
@@ -272,4 +274,33 @@ func seedIndexEntry(c *fakerados.Cluster, indexPool, oid string, ent rgwcls.DirE
 		seedShardHeader(c, indexPool, oid, rgwcls.DirHeader{Stats: map[uint8]rgwcls.CategoryStats{}})
 	}
 	c.Object(indexPool, "", oid).Omap[ent.Key.Name] = encode(ent)
+}
+
+// linkAsRadosgw gives the bucket name to owner as radosgw's bucket link does,
+// which reads no removal's claim: the instance under its version, keeping
+// every attr but the ACL, then the lists and the entry point.
+func linkAsRadosgw(ctx context.Context, s *driver.Store, name string, owner meta.Owner) {
+	GinkgoHelper()
+	cur, err := s.GetBucketUncached(ctx, "", name)
+	Expect(err).NotTo(HaveOccurred())
+	from := cur.Info.Owner
+	cur.Attrs = maps.Clone(cur.Attrs)
+	maps.Copy(cur.Attrs, attrsWithACL(owner))
+	cur.Info.Owner = owner
+	Expect(s.PutBucketInfo(ctx, cur)).To(Succeed())
+	Expect(s.UnlinkBucketOwner(ctx, cur, from)).To(Succeed())
+	Expect(s.LinkBucketForTest(ctx, owner, cur.Info.Bucket)).To(Succeed())
+	epAsRadosgw(ctx, s, cur, owner)
+}
+
+// epAsRadosgw points cur's entry point at owner as radosgw writes it, under
+// the version it reads just before.
+func epAsRadosgw(ctx context.Context, s *driver.Store, cur *op.BucketRecord, owner meta.Owner) {
+	GinkgoHelper()
+	now, err := s.GetBucketUncached(ctx, "", cur.Info.Bucket.Name)
+	Expect(err).NotTo(HaveOccurred())
+	ep := meta.NewBucketEntryPoint()
+	ep.Bucket, ep.Owner, ep.CreationTime, ep.Linked = cur.Info.Bucket, owner, cur.Info.CreationTime, true
+	_, err = driver.WriteEntryPoint(s, ctx, ep, false, now.EPVersion, meta.ObjVersion{})
+	Expect(err).NotTo(HaveOccurred())
 }

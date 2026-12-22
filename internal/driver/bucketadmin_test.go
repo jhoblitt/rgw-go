@@ -1029,13 +1029,11 @@ var _ = Describe("BucketAdminStore", func() {
 				_, err := s.GetBucket(ctx, "", "live")
 				Expect(err).NotTo(HaveOccurred())
 			})
-			It("keeps a link that rewrote the instance after a removal's claim, and clears the claim", func(ctx SpecContext) {
+			It("keeps a link of radosgw's that rewrote the instance after a removal's claim, and clears the claim", func(ctx SpecContext) {
 				rec := createBucket(ctx, "src", aliceOwner)
 				c.BeforeWrite(rookMetaPool, rookRoot, "src", func(*fakerados.Object) {
 					c.BeforeWrite(rookMetaPool, rookRoot, "src", nil)
-					cur, err := s.GetBucket(ctx, "", "src")
-					Expect(err).NotTo(HaveOccurred())
-					Expect(s.ChangeBucketOwner(ctx, cur, carolOwner, "Carol", nil)).To(Succeed())
+					linkAsRadosgw(ctx, s, "src", carolOwner)
 				})
 				Expect(s.DeleteBucket(ctx, rec)).To(MatchError(op.ErrRemovalRaced))
 				cur, err := s.GetBucket(ctx, "", "src")
@@ -1054,10 +1052,8 @@ var _ = Describe("BucketAdminStore", func() {
 				var later []byte
 				c.BeforeWrite(rookMetaPool, rookRoot, "src", func(*fakerados.Object) {
 					c.BeforeWrite(rookMetaPool, rookRoot, "src", nil)
+					linkAsRadosgw(ctx, s, "src", carolOwner)
 					cur, err := s.GetBucket(ctx, "", "src")
-					Expect(err).NotTo(HaveOccurred())
-					Expect(s.ChangeBucketOwner(ctx, cur, carolOwner, "Carol", nil)).To(Succeed())
-					cur, err = s.GetBucket(ctx, "", "src")
 					Expect(err).NotTo(HaveOccurred())
 					c.FailNextWrite(rookMetaPool, rookRoot, "src", syscall.ETIMEDOUT)
 					Expect(s.DeleteBucket(ctx, cur)).NotTo(Succeed(), "the later removal fails after its claim")
@@ -1070,7 +1066,7 @@ var _ = Describe("BucketAdminStore", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(cur.Info.Owner).To(Equal(carolOwner))
 			})
-			It("leaves a plain link that fails at its instance write the old owner's, in no list, until a retry", func(ctx SpecContext) {
+			It("leaves a bucket as it was after a plain link that fails at its instance write", func(ctx SpecContext) {
 				rec := createBucket(ctx, "src", aliceOwner)
 				c.FailNextWrite(rookMetaPool, rookRoot, rec.Info.Bucket.InstanceOID(), syscall.ETIMEDOUT)
 				Expect(s.ChangeBucketOwner(ctx, rec, carolOwner, "Carol", nil)).NotTo(Succeed())
@@ -1079,7 +1075,7 @@ var _ = Describe("BucketAdminStore", func() {
 				Expect(got.Info.Owner).To(Equal(aliceOwner))
 				_, recorded := op.DecodeRenameIntent(got.Attrs)
 				Expect(recorded).To(BeFalse(), "a link without a rename records nothing")
-				Expect(listOwnerBuckets(ctx, aliceOwner)).To(BeEmpty())
+				Expect(listOwnerBuckets(ctx, aliceOwner)).To(ConsistOf("src"))
 				Expect(listOwnerBuckets(ctx, carolOwner)).To(BeEmpty())
 				Expect(s.ChangeBucketOwner(ctx, got, carolOwner, "Carol", nil)).To(Succeed(), "nothing refuses the retry")
 				got, err = s.GetBucket(ctx, "", "src")
@@ -2151,12 +2147,10 @@ var _ = Describe("BucketAdminStore", func() {
 		})
 		It("starts a round over when another writer changes the instance mid-round", func(ctx SpecContext) {
 			rec := createBucket(ctx, "plain", aliceOwner)
-			pool, bobOID := driver.OwnerBucketsObj(s, bobOwner)
+			inst := rec.Info.Bucket.InstanceOID()
 			raced := 0
-			c.AfterWrite(pool.Name, pool.NS, bobOID, func() {
-				if raced > 0 {
-					return
-				}
+			c.BeforeWrite(rookMetaPool, rookRoot, inst, func(*fakerados.Object) {
+				c.BeforeWrite(rookMetaPool, rookRoot, inst, nil)
 				raced++
 				cur, err := s.GetBucket(ctx, "", "plain")
 				Expect(err).NotTo(HaveOccurred())
@@ -2164,6 +2158,7 @@ var _ = Describe("BucketAdminStore", func() {
 			})
 			Expect(s.ChownBucket(ctx, rec, bobOwner, "Bob")).To(Succeed())
 			Expect(raced).To(Equal(1))
+			Expect(c.Writes(rookMetaPool, rookRoot, "plain")).To(Equal(2), "the lost round wrote no entry point")
 			got, err := s.GetBucket(ctx, "", "plain")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(got.Info.Owner).To(Equal(bobOwner))
@@ -2200,11 +2195,11 @@ var _ = Describe("BucketAdminStore", func() {
 			Expect(listOwnerBuckets(ctx, bobOwner)).To(ConsistOf("plain"))
 			Expect(listOwnerBuckets(ctx, carolOwner)).To(BeEmpty())
 		})
-		It("refuses a round that finds the instance given to another owner since the round before", func(ctx SpecContext) {
+		It("refuses a round that finds the instance given to another owner since it was read, with nothing written", func(ctx SpecContext) {
 			rec := createBucket(ctx, "plain", aliceOwner)
-			pool, bobOID := driver.OwnerBucketsObj(s, bobOwner)
-			c.AfterWrite(pool.Name, pool.NS, bobOID, func() {
-				c.AfterWrite(pool.Name, pool.NS, bobOID, nil)
+			inst := rec.Info.Bucket.InstanceOID()
+			c.BeforeWrite(rookMetaPool, rookRoot, inst, func(*fakerados.Object) {
+				c.BeforeWrite(rookMetaPool, rookRoot, inst, nil)
 				cur, err := s.GetBucket(ctx, "", "plain")
 				Expect(err).NotTo(HaveOccurred())
 				cur.Info.Owner = carolOwner
@@ -2214,9 +2209,69 @@ var _ = Describe("BucketAdminStore", func() {
 			got, err := s.GetBucket(ctx, "", "plain")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(got.Info.Owner).To(Equal(carolOwner), "the instance the other writer gave carol stays hers")
-			Expect(listOwnerBuckets(ctx, aliceOwner)).To(BeEmpty(), "the lost round's unlink stays")
-			Expect(listOwnerBuckets(ctx, bobOwner)).To(ConsistOf("plain"), "and its link")
-			Expect(readEP(ctx, "", "plain").Owner).To(Equal(bobOwner), "and its entry point")
+			Expect(listOwnerBuckets(ctx, aliceOwner)).To(ConsistOf("plain"))
+			Expect(listOwnerBuckets(ctx, bobOwner)).To(BeEmpty())
+			Expect(readEP(ctx, "", "plain").Owner).To(Equal(aliceOwner))
+		})
+		DescribeTable("finishes a chown that stopped at one of its writes on a retry",
+			func(ctx SpecContext, at string) {
+				rec := createBucket(ctx, "plain", aliceOwner)
+				first := *rec
+				pool, ns, oid := rookMetaPool, rookRoot, "plain"
+				switch at {
+				case "the instance":
+					oid = rec.Info.Bucket.InstanceOID()
+				case "the new owner's list", "the old owner's list":
+					owner := bobOwner
+					if at == "the old owner's list" {
+						owner = aliceOwner
+					}
+					p, o := driver.OwnerBucketsObj(s, owner)
+					pool, ns, oid = p.Name, p.NS, o
+				}
+				c.FailNextWrite(pool, ns, oid, syscall.ETIMEDOUT)
+				Expect(s.ChownBucket(ctx, &first, bobOwner, "Bob")).NotTo(Succeed())
+				if at != "the entry point" {
+					Expect(listOwnerBuckets(ctx, aliceOwner)).To(ConsistOf("plain"), "where a retry finds it")
+				} else {
+					Expect(listOwnerBuckets(ctx, aliceOwner)).To(BeEmpty(), "and radosgw's purge of alice does not")
+					Expect(listOwnerBuckets(ctx, bobOwner)).To(ConsistOf("plain"))
+				}
+				Expect(s.ChownBucket(ctx, rec, bobOwner, "Bob")).To(Succeed())
+				got, err := s.GetBucket(ctx, "", "plain")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(got.Info.Owner).To(Equal(bobOwner))
+				Expect(got.EntryPoint.Owner).To(Equal(bobOwner))
+				Expect(listOwnerBuckets(ctx, aliceOwner)).To(BeEmpty())
+				Expect(listOwnerBuckets(ctx, bobOwner)).To(ConsistOf("plain"))
+			},
+			Entry(nil, "the instance"),
+			Entry(nil, "the new owner's list"),
+			Entry(nil, "the entry point"),
+			Entry(nil, "the old owner's list"),
+		)
+		It("refuses a bucket the new owner holds whose entry point names a third", func(ctx SpecContext) {
+			rec := createBucket(ctx, "plain", aliceOwner)
+			first := *rec
+			cur := *rec
+			cur.Info.Owner = bobOwner
+			Expect(s.PutBucketInfo(ctx, &cur)).To(Succeed())
+			ep := readEP(ctx, "", "plain")
+			ep.Owner = carolOwner
+			_, err := driver.WriteEntryPoint(s, ctx, ep, false, rec.EPVersion, meta.ObjVersion{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(s.ChownBucket(ctx, &first, bobOwner, "Bob")).To(MatchError(op.ErrNoSuchBucket))
+			Expect(readEP(ctx, "", "plain").Owner).To(Equal(carolOwner))
+			Expect(listOwnerBuckets(ctx, aliceOwner)).To(ConsistOf("plain"))
+		})
+		It("takes the bucket off the new owner's list when its name goes before the entry point's write", func(ctx SpecContext) {
+			rec := createBucket(ctx, "plain", aliceOwner)
+			c.BeforeWrite(rookMetaPool, rookRoot, "plain", func(*fakerados.Object) {
+				c.BeforeWrite(rookMetaPool, rookRoot, "plain", nil)
+				Expect(driver.RemoveEntryPoint(s, ctx, "", "plain", meta.ObjVersion{})).To(Succeed())
+			})
+			Expect(s.ChownBucket(ctx, rec, bobOwner, "Bob")).To(MatchError(op.ErrNoSuchBucket))
+			Expect(listOwnerBuckets(ctx, bobOwner)).To(BeEmpty())
 		})
 	})
 
@@ -2270,6 +2325,43 @@ var _ = Describe("BucketAdminStore", func() {
 			Expect(p.ACL.Grants).To(ConsistOf(HaveField("Key", acctID)), "alice's grant became the account's")
 			Expect(listOwnerBuckets(ctx, acctOwner)).To(ConsistOf("live"))
 			Expect(listOwnerBuckets(ctx, aliceOwner)).To(BeEmpty())
+		})
+		DescribeTable("finishes an adoption that stopped once the instance was the account's",
+			func(ctx SpecContext, at func() (pool, ns, oid string)) {
+				createBucket(ctx, "live", aliceOwner)
+				pool, ns, oid := at()
+				c.FailNextWrite(pool, ns, oid, syscall.ETIMEDOUT)
+				Expect(moveAlice(ctx)).NotTo(Succeed())
+				Expect(moveAlice(ctx)).To(Succeed())
+				got, err := s.GetBucket(ctx, "", "live")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(got.Info.Owner).To(Equal(acctOwner))
+				Expect(got.EntryPoint.Owner).To(Equal(acctOwner))
+				Expect(listOwnerBuckets(ctx, acctOwner)).To(ConsistOf("live"))
+				Expect(listOwnerBuckets(ctx, aliceOwner)).To(BeEmpty())
+			},
+			Entry("the account's list", func() (string, string, string) {
+				pool, oid := driver.OwnerBucketsObj(s, acctOwner)
+				return pool.Name, pool.NS, oid
+			}),
+			Entry("alice's list", func() (string, string, string) {
+				pool, oid := driver.OwnerBucketsObj(s, aliceOwner)
+				return pool.Name, pool.NS, oid
+			}),
+			Entry("the entry point", func() (string, string, string) { return rookMetaPool, rookRoot, "live" }),
+		)
+		It("finishes a link that stopped once the instance was the new owner's", func(ctx SpecContext) {
+			rec := createBucket(ctx, "live", aliceOwner)
+			pool, oid := driver.OwnerBucketsObj(s, aliceOwner)
+			c.FailNextWrite(pool.Name, pool.NS, oid, syscall.ETIMEDOUT)
+			Expect(s.ChangeBucketOwner(ctx, rec, bobOwner, "Bob", nil)).NotTo(Succeed())
+			Expect(listOwnerBuckets(ctx, aliceOwner)).To(ConsistOf("live"))
+			got, err := s.GetBucket(ctx, "", "live")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(s.ChangeBucketOwner(ctx, got, bobOwner, "Bob", nil)).To(Succeed())
+			Expect(readEP(ctx, "", "live").Owner).To(Equal(bobOwner))
+			Expect(listOwnerBuckets(ctx, aliceOwner)).To(BeEmpty(), "the owner the entry point still named")
+			Expect(listOwnerBuckets(ctx, bobOwner)).To(ConsistOf("live"))
 		})
 		It("leaves the bucket another owner re-created under a stale entry's name, and adopts the live ones", func(ctx SpecContext) {
 			createBucket(ctx, "live", aliceOwner)

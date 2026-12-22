@@ -738,9 +738,13 @@ func boolU8(b bool) uint8 {
 // rgw_list_buckets_max_chunk at a time, and calls fn with each page, as the
 // user ops' list_buckets loops do.
 func eachUserBucket(ctx context.Context, env *Env, uid meta.UserID, fn func([]meta.BucketEnt) error) error {
+	return eachOwnerBucket(ctx, env, meta.UserOwner(uid), fn)
+}
+
+func eachOwnerBucket(ctx context.Context, env *Env, owner meta.Owner, fn func([]meta.BucketEnt) error) error {
 	marker := ""
 	for {
-		ents, next, more, err := env.Users.ListUserBuckets(ctx, meta.UserOwner(uid), marker, listChunk(env))
+		ents, next, more, err := env.Users.ListUserBuckets(ctx, owner, marker, listChunk(env))
 		if err != nil {
 			return err
 		}
@@ -799,15 +803,21 @@ func suspendBuckets(ctx context.Context, env *Env, uid meta.UserID, suspended bo
 // this skips, a round that finds the name loading another instance or the
 // instance under another owner: a stale entry never hands the account
 // another owner's bucket.
+//
+// A chown an earlier adoption stopped in has the bucket in the account's list
+// alone once it took it off uid's, with the entry point still naming uid. So
+// the account's list is read too, each of its buckets through the store's cache
+// as nothing rests on a record the cache kept, and a bucket whose entry point
+// names uid is chowned again, which finishes it.
 func adoptBuckets(ctx context.Context, env *Env, uid meta.UserID, accountID string) error {
 	acct, err := env.Accounts.GetAccount(ctx, accountID)
 	if err != nil {
 		return err
 	}
 	owner := meta.AccountOwner(accountID)
-	return eachUserBucket(ctx, env, uid, func(ents []meta.BucketEnt) error {
+	if err := eachUserBucket(ctx, env, uid, func(ents []meta.BucketEnt) error {
 		for i := range ents {
-			rec, err := loadListedBucket(ctx, env, uid, ents[i].Bucket)
+			rec, err := loadListedBucket(ctx, env, uid, ents[i].Bucket, owner)
 			if err == nil {
 				err = env.BucketAdmin.ChownBucket(ctx, rec, owner, acct.Info.Name)
 				// radosgw logs a failed chown at level 1
@@ -820,6 +830,22 @@ func adoptBuckets(ctx context.Context, env *Env, uid meta.UserID, accountID stri
 						slog.String("bucket", rec.Info.Bucket.Name), slog.String("instance", rec.Info.Bucket.ID),
 						slog.Any("error", err))
 				}
+			}
+			if err != nil && !errors.Is(err, ErrNoSuchBucket) {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	user := meta.UserOwner(uid)
+	return eachOwnerBucket(ctx, env, owner, func(ents []meta.BucketEnt) error {
+		for i := range ents {
+			rec, err := env.Buckets.GetBucket(ctx, ents[i].Bucket.Tenant, ents[i].Bucket.Name)
+			if err == nil && rec.EntryPoint.Owner.String() == user.String() {
+				rec.Info.Owner = user
+				err = env.BucketAdmin.ChownBucket(ctx, rec, owner, acct.Info.Name)
 			}
 			if err != nil && !errors.Is(err, ErrNoSuchBucket) {
 				return err
@@ -845,7 +871,11 @@ func adoptBuckets(ctx context.Context, env *Env, uid meta.UserID, accountID stri
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L3510-L3518 at v20.2.4),
 // leaves an entry naming the instance its new owner holds. ChownBucket
 // checks the owner again in each of its rounds.
-func loadListedBucket(ctx context.Context, env *Env, uid meta.UserID, b meta.BucketID) (*BucketRecord, error) {
+//
+// A bucket to already holds, to being the owner uid's buckets go to, is one an
+// adoption gave it and stopped before it removed the entry: it is answered as
+// uid's, for ChownBucket to finish.
+func loadListedBucket(ctx context.Context, env *Env, uid meta.UserID, b meta.BucketID, to meta.Owner) (*BucketRecord, error) {
 	var rec *BucketRecord
 	var err error
 	if b.ID != "" {
@@ -855,6 +885,9 @@ func loadListedBucket(ctx context.Context, env *Env, uid meta.UserID, b meta.Buc
 	}
 	if err != nil {
 		return nil, err
+	}
+	if rec.Info.Owner.String() == to.String() {
+		rec.Info.Owner = meta.UserOwner(uid)
 	}
 	if rec.Info.Owner.User == nil || *rec.Info.Owner.User != uid {
 		slog.WarnContext(ctx, "the user's bucket list names a bucket another owner holds, leaving it",

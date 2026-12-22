@@ -101,7 +101,8 @@ type BucketAdminStore interface {
 	// https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_user.cc#L1681-L1712).
 	// rec names the instance and the owner it is taken from; a round that finds
 	// the name loading another instance, or the instance under another owner,
-	// is ErrNoSuchBucket.
+	// is ErrNoSuchBucket, but for one under owner already, whose chown stopped
+	// before it was done and is finished.
 	ChownBucket(ctx context.Context, rec *BucketRecord, owner meta.Owner, displayName string) error
 	// RemoveDanglingEntryPoint removes the entry point of tenant/name when
 	// the instance it names does not exist and no live rename claims the
