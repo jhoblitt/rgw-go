@@ -627,6 +627,32 @@ provide (PP-12).
   6. It is red at the commit before V33's second fix round and green after it, and the task's report
      carries both runs. A family green at both commits has not reached the defect and is not
      finished.
+  7. It draws the schedules of a head that moved. V33's final review found that a consumer's pass can
+     judge one head and meet another at its fence, and V33 settled a rule: fence only the tag judged;
+     if the head has moved, read it again, cancel nothing when it holds no null data, and otherwise
+     cancel without a fence. V33's own specs script one placement of each schedule below. The family
+     draws where the other actor lands, over every step of the pass, on both releases:
+     - **G1**, a completion of an upload of the key lands its head write while the pass walks the
+       key's uploads, and answers 503. The retry or the abort must still end the upload.
+     - **M1**, the stalled remover itself moves the head: it resumes after the pass judged the head,
+       takes the data, and is parked before its index completion until the pass is over. It runs with
+       and without a null write landing over it before the pass goes on. The fault is an index entry
+       that exists over no data.
+     - **M3**, a null write moves the head and a second removal prepares against it before the fence.
+       The second removal finishes, and the next null write succeeds.
+     - **M4**, a null write lands inside each of several passes. The first pass repairs the key; a
+       removal left pending by every pass is the fault.
+     - **M5**, a completion moves the head and gives way, the remover resuming or not, then the upload
+       retried or aborted. No upload is left, and no version is listed without its data.
+  8. Each of those is shown red by a mutation under `hack/olhsched/mutations/`, since the trees that
+     held the wrong rules are not commits of the branch as it merges:
+     - the fence compares a head it read itself, not the one judged: G1, and M5 is expected to follow;
+     - a moved head is canceled at once, without the second read: M1 without the null write, the one
+       schedule that catches it;
+     - a moved head is neither fenced nor canceled: M3 and M4.
+
+     M5 was only ever run on the final rule. If no mutation reddens it, the report says so and the
+     README lists it as a control.
 - **Seams:** the harness's step scheduler and its actor spawning, as the existing families use them.
   No new harness seam if a multipart actor can be spawned the way a write and a delete are, and a
   named one, with its signature in the task's report, if it cannot.
@@ -634,6 +660,8 @@ provide (PP-12).
   - the family at the commit before the fix: F2's end state reported, on the part-resend arm;
   - the same at the fix's head: no fault;
   - the three extra shapes of Behaviour 5, each at both commits;
+  - the moved-head schedules of Behaviour 7 at V33's head: no fault; and under each mutation of
+    Behaviour 8: the faults it names, on the schedules it names;
   - the verdict diff across the two trees, showing this family's faults and no change to any other
     family.
 - **s3-tests (PP-19):** none: the window lies between two RADOS ops of one request, and no S3 client
@@ -641,9 +669,72 @@ provide (PP-12).
 - **Exclusions and registry:** nothing in `docs/differences.md`. `docs/porting-process.md` gains an
   entry: a finding's fix shipped with no schedule family reaching it, while an existing family was
   cited as its coverage.
-- **Depends on:** V33; its second fix round, which the family measures across. The schedule
-  harness is on main, so the new family has a harness to join. **PR:** one.
-  **Brief:** about 30 lines.
+- **Depends on:** V33. **PR:** one. **Brief:** about 45 lines. The family measures across V33's
+  second fix round, and the schedule harness is on main, so it has a harness to join.
+
+### Task T-11: the integration helpers send a query in the order the case writes it
+
+F24's work found it on 2026-12-21: `adminCall` had sent every query with its names sorted, so a case
+about order had tested nothing. That helper is fixed in PR #759. The others are not, and are numbered
+here (PP-12).
+
+- **Layer:** test tooling. **Cluster:** no, but for one run of the suites it changes, which can share
+  the next gate's cluster slot.
+- **Files:** a signing helper in `test/integration/` and its spec, the helpers listed below, and
+  `test/gate/read_test.go`; `docs/porting-process.md`.
+- **Why:**
+  - aws-sdk-go-v2's signer writes the query it signed back into the request
+    (`req.URL.RawQuery = rawQuery.String()` in `httpSigner.Build`, `aws/signer/v4/v4.go` at v1.51.0).
+    That query is sorted by name and then by value, every name has an `=`, every value is encoded
+    afresh, and a pair `url.ParseQuery` cannot read is gone. So `?versions&max-keys=1` goes out as
+    `?max-keys=1&versions=`.
+  - The cost was real. On main before #759 the admin gate's "object policy" case, written with
+    `policy` first, went out with `object` first, and compared two bucket info answers.
+  - The helpers that call `SignHTTP` and send what it leaves:
+
+    | Helper | File | Reached through |
+    |---|---|---|
+    | `adminSend` | `test/integration/phase2_layout_otp_test.go` | itself |
+    | `lockSend` | `test/integration/objectlock_test.go` | `expectSameDocument` |
+    | `vRequest` | `test/integration/phase2_versioning_test.go` | `vCall`, `tryListVersions` |
+    | `wpSend` | `test/integration/phase2_writepath_test.go` | the write-path helpers |
+    | `rawRequest` | `test/integration/multipart_test.go` | `expectSameListing` |
+    | `blockSign` | `test/integration/phase2_publicaccess_test.go` | `blockGet`, `exchangeBlock` |
+    | `corsSign` | `test/integration/phase2_cors_test.go` | `corsSend`, `corsDocument` |
+    | a call inside a spec | `test/integration/write_test.go` | the DeleteObjects failures |
+    | `rawClient.do` | `test/gate/read_test.go`, outside `test/integration/` | `compare` and the specs |
+
+  - **No existing case of theirs means something by its order.** Those that send more than one
+    parameter are the versions listing (`versions`, `max-keys` and the two markers), the retention and
+    legal-hold reads (`versionId` and the sub-resource), the part writes (`partNumber` and `uploadId`,
+    already in sorted order) and the gate's `response-*` overrides, and no reader of those rests on
+    order. The cases that do are the admin gate's two object policy cases, which go through
+    `adminCall`. So nothing here is a hidden failure today. The task keeps the next such case from
+    testing nothing, and sends `?versions` as clients do rather than `?versions=`.
+- **Decision:** one signing helper, which signs and then restores the query as written, used by
+  `adminCall` and every call above. Reason: the fix in place is two lines that each new helper must
+  remember, and nine did not. A query the signer would read differently, one `url.ParseQuery` refuses,
+  fails the spec at the helper, since the signature would not cover what is sent; a case that wants
+  such a query signs it itself. Rejected: writing the queries sorted, which hides the question.
+- **Behaviour:**
+  1. The request line on the wire holds the query byte for byte as the case wrote it.
+  2. The signature verifies on both gateways, since the canonical query is the same for either order.
+  3. Calling `SignHTTP` anywhere else in `test/integration/` or `test/gate/` fails `make check`, by a
+     lint rule or a spec; the task says which.
+- **Seams:** the helper takes the request, the credentials, the payload hash and the region, which are
+  all that the calls above differ in. Whether both directories share one or hold one each is the
+  task's choice.
+- **Specs:** without a cluster, against an `httptest` server:
+  - a query out of order, with a bare name, an escaped value and a repeated name arrives as written;
+  - rgw-go's own verifier accepts that request;
+  - a query `url.ParseQuery` refuses fails at the helper;
+  - the first of these fails with the restoring line removed;
+  - then the integration and gate suites run once on both releases, with no case's result changed. A
+    case that changes was testing something else, and is reported by name.
+- **s3-tests (PP-19):** none: this is test tooling and reaches no gateway behaviour.
+- **Exclusions and registry:** nothing in `docs/differences.md`. `docs/porting-process.md` gains an
+  entry if #759 left none: a gate case that never sent what it was written to send.
+- **Depends on:** F24. **PR:** one. **Brief:** about 25 lines.
 
 ## Order
 
@@ -661,6 +752,7 @@ The unit starts at once (index, Order 2).
 | after its input | T-7 | T-6 |
 | after its input | T-8 | T-7 |
 | any time; T-10 after its input | T-9, then T-10 | nothing for T-9, the harness being on main; T-10 also V33's second fix round |
+| after its input | T-11 | F24, merged as #759 |
 | last | T-gate (a), (b), (c) | every task of every unit |
 
 The cluster tasks share the plan's one-at-a-time slot with every unit's.
