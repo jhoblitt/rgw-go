@@ -11,7 +11,8 @@
 # holds its kubeconfig, under the container's HOME, both read-only. A set
 # RGW_GO_SERVICE_MAP, which the Makefile exports to every target that runs a
 # host rgw-go, goes in too, so that an rgw-go a command in the builder starts
-# stays out of the manager's service map as well.
+# stays out of the manager's service map as well. RGW_GO_CLUSTER, which
+# ends the cluster's name, goes in with it.
 #
 # Usage: in-builder.sh squid|tentacle command [arguments...]
 set -euo pipefail
@@ -34,5 +35,6 @@ if [[ "${rooket}" == /* && "${rooket}" != /usr/local/bin/rooket ]]; then
 	mounts+=(-v "${here}/builder-rooket.sh:${rooket}:ro")
 fi
 env=(-e ROOKET_NAME)
+[[ -z "${RGW_GO_CLUSTER:-}" ]] || env+=(-e RGW_GO_CLUSTER)
 [[ -z "${RGW_GO_SERVICE_MAP+set}" ]] || env+=(-e RGW_GO_SERVICE_MAP)
 exec "${here}/../image/run.sh" --network=host "${mounts[@]}" "${env[@]}" -- "${release}" "$@"

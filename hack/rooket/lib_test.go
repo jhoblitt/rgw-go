@@ -27,7 +27,7 @@ func libRun(ctx context.Context, body string, args ...string) (stdout, stderr st
 	Expect(err).NotTo(HaveOccurred())
 	cmd := exec.CommandContext(ctx, "bash", append([]string{
 		"-c",
-		`set -euo pipefail; script=spec; source "$0"; ` + body, lib,
+		`set -euo pipefail; script=spec; here=$(dirname "$0"); source "$0"; ` + body, lib,
 	}, args...)...)
 	var errOut strings.Builder
 	cmd.Stderr = &errOut
@@ -43,6 +43,89 @@ func libLines(ctx context.Context, body string, args ...string) []string {
 	Expect(err).NotTo(HaveOccurred(), "%s: %s", body, stderr)
 	return strings.Split(strings.TrimSuffix(out, "\n"), "\n")
 }
+
+var _ = Describe("use_release", func() {
+	DescribeTable("names the release's cluster", func(ctx SpecContext, suffix, want string) {
+		Expect(libLines(ctx, `export RGW_GO_CLUSTER=$1; use_release squid; echo "$ROOKET_NAME"`, suffix)).To(Equal([]string{want}))
+	},
+		Entry("by the release alone", "", "rgw-go-squid"),
+		Entry("ended by RGW_GO_CLUSTER", "c16", "rgw-go-squid-c16"),
+	)
+
+	DescribeTable("refuses an RGW_GO_CLUSTER that is no name", func(ctx SpecContext, suffix string) {
+		_, stderr, err := libRun(ctx, `export RGW_GO_CLUSTER=$1; use_release squid`, suffix)
+		Expect(err).To(HaveOccurred())
+		Expect(stderr).To(ContainSubstring("RGW_GO_CLUSTER is up to 16 lower-case letters and digits"))
+	},
+		Entry("a path", "../x"), Entry("an upper-case letter", "C16"), Entry("too long", strings.Repeat("a", 17)),
+	)
+})
+
+var _ = Describe("refuse_other_cluster", func() {
+	const body = `out=$1; ROOKET_NAME=rgw-go-squid-c16; refuse_other_cluster`
+
+	DescribeTable("passes", func(ctx SpecContext, held string) {
+		out := GinkgoT().TempDir()
+		if held != "" {
+			Expect(os.WriteFile(filepath.Join(out, "cluster"), []byte(held), 0o600)).To(Succeed())
+		}
+		_, stderr, err := libRun(ctx, body, out)
+		Expect(err).NotTo(HaveOccurred(), stderr)
+	},
+		Entry("over the cluster's own config", "rgw-go-squid-c16\n"),
+		Entry("when none is recorded", ""),
+	)
+
+	It("names the cluster whose config it is", func(ctx SpecContext) {
+		out := GinkgoT().TempDir()
+		Expect(os.WriteFile(filepath.Join(out, "cluster"), []byte("rgw-go-squid\n"), 0o600)).To(Succeed())
+		_, stderr, err := libRun(ctx, body, out)
+		Expect(err).To(HaveOccurred())
+		Expect(stderr).To(ContainSubstring("belongs to the cluster rgw-go-squid, not rgw-go-squid-c16"))
+	})
+
+	DescribeTable("stops a script before it acts", func(ctx SpecContext, script string) {
+		dir := GinkgoT().TempDir()
+		for _, f := range []string{"lib.sh", script} {
+			b, err := os.ReadFile(f)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(os.WriteFile(filepath.Join(dir, f), b, 0o700)).To(Succeed()) //nolint:gosec // it must run
+		}
+		held := filepath.Join(dir, "out", "squid", "cluster")
+		Expect(os.MkdirAll(filepath.Dir(held), 0o700)).To(Succeed())
+		Expect(os.WriteFile(held, []byte("rgw-go-squid-c16\n"), 0o600)).To(Succeed())
+		cmd := exec.CommandContext(ctx, filepath.Join(dir, script), "squid") //nolint:gosec // the copied script
+		cmd.Env = append(os.Environ(), "ROOKET=/bin/false")
+		out, err := cmd.CombinedOutput()
+		Expect(err).To(HaveOccurred())
+		Expect(string(out)).To(ContainSubstring("belongs to the cluster rgw-go-squid-c16"))
+		Expect(held).To(BeAnExistingFile())
+	},
+		Entry("up.sh", "up.sh"), Entry("down.sh", "down.sh"),
+	)
+
+	It("knows the cluster of an up.sh that failed, and keeps what out/ held", func(ctx SpecContext) {
+		dir := GinkgoT().TempDir()
+		values := filepath.Join("squid", "values", "rook-ceph-cluster.yaml")
+		Expect(os.MkdirAll(filepath.Join(dir, filepath.Dir(values)), 0o700)).To(Succeed())
+		for _, f := range []string{"lib.sh", "up.sh", values} {
+			b, err := os.ReadFile(f)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(os.WriteFile(filepath.Join(dir, f), b, 0o700)).To(Succeed()) //nolint:gosec // it must run
+		}
+		pid := filepath.Join(dir, "out", "squid", "rgw-go.pid")
+		Expect(os.MkdirAll(filepath.Dir(pid), 0o700)).To(Succeed())
+		Expect(os.WriteFile(pid, []byte("1\n"), 0o600)).To(Succeed())
+		cmd := exec.CommandContext(ctx, filepath.Join(dir, "up.sh"), "squid") //nolint:gosec // the copied script
+		cmd.Env = append(os.Environ(), "ROOKET=/bin/false", "RGW_GO_CLUSTER=c16")
+		out, err := cmd.CombinedOutput()
+		Expect(err).To(HaveOccurred())
+		held, err := os.ReadFile(filepath.Join(dir, "out", "squid", "cluster")) //nolint:gosec // in the spec's directory
+		Expect(err).NotTo(HaveOccurred(), string(out))
+		Expect(string(held)).To(Equal("rgw-go-squid-c16\n"))
+		Expect(pid).To(BeAnExistingFile(), "the rgw-go of a cluster already up is still known")
+	})
+})
 
 var _ = Describe("entity_options, the parity options rgw-go-up.sh sets on each gateway's entity", func() {
 	var parity []string

@@ -42,12 +42,33 @@ die() {
 
 # use_release validates $1 and sets release, out and ROOKET_NAME for it. Every
 # rooket call names the cluster through ROOKET_NAME: without it rooket falls
-# back to a name derived from the working directory.
+# back to a name derived from the working directory. RGW_GO_CLUSTER, when set,
+# ends the cluster's name, so that several clusters of a release run at once,
+# one to a checkout, as out/ holds one cluster of a release.
 use_release() {
 	release=${1:-}
 	[[ "${release}" == squid || "${release}" == tentacle ]] || die "usage: ${script} squid|tentacle"
 	out=${here}/out/${release}
-	export ROOKET_NAME=rgw-go-${release}
+	[[ "${RGW_GO_CLUSTER:-}" =~ ^[a-z0-9]{0,16}$ ]] ||
+		die "RGW_GO_CLUSTER is up to 16 lower-case letters and digits, not '${RGW_GO_CLUSTER}'"
+	export ROOKET_NAME=rgw-go-${release}${RGW_GO_CLUSTER:+-${RGW_GO_CLUSTER}}
+}
+
+# record_cluster names in out/ the cluster whose client config it holds.
+record_cluster() {
+	mkdir -p "${out}"
+	echo "${ROOKET_NAME}" >"${out}/cluster"
+}
+
+# refuse_other_cluster fails when out/ holds the client config of a cluster
+# of another name, as when RGW_GO_CLUSTER is not what the cluster was brought
+# up with: the caller would act on one cluster and remove the other's config.
+refuse_other_cluster() {
+	local held
+	[[ -f "${out}/cluster" ]] || return 0
+	held=$(<"${out}/cluster")
+	[[ "${held}" == "${ROOKET_NAME}" ]] ||
+		die "${out} belongs to the cluster ${held}, not ${ROOKET_NAME}: set RGW_GO_CLUSTER to match, or remove ${out} if that cluster is gone"
 }
 
 # pinned_field prints the field $1 of cephImage in the release's chart values,

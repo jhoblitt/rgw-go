@@ -43,6 +43,14 @@ with `ROOKET_NAME=rgw-go-<release> rooket k ...`, never with the ambient
 `kubectl`; `ROOKET=<path>` makes the targets run a rooket other than the one
 on `PATH`.
 
+To run several clusters of one release at once, give each its own checkout,
+since `hack/rooket/out/` holds one cluster of a release, and set
+`RGW_GO_CLUSTER=<suffix>`, up to 16 lower-case letters and digits, for every
+target: the cluster is then `rgw-go-<release>-<suffix>`. `make cluster-up` and
+`make cluster-down` refuse a checkout that holds another cluster's `out/`. An
+rgw-go beside another one needs its own `RGW_GO_PORT` and
+`RGW_GO_METRICS_PORT` too.
+
 `make integration` runs the write path's oracle, `test/integration/write_test.go`,
 which removes the buckets it writes and the garbage they leave, so `make gate`
 still passes after it.

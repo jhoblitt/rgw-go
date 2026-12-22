@@ -13,6 +13,7 @@ readonly script=down.sh
 # shellcheck source=hack/rooket/lib.sh
 source "${here}/lib.sh"
 use_release "${1:-}"
+refuse_other_cluster
 
 # An rgw-go left running would outlive the cluster and the pid file that
 # names it. Having none running is fine, and a failed stop does not keep the

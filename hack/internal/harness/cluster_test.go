@@ -71,4 +71,9 @@ var _ = Describe("Cluster", func() {
 	It("names the cluster of every rooket call through ROOKET_NAME", func() {
 		Expect(cl.Env()).To(Equal([]string{"ROOKET_NAME=rgw-go-squid"}))
 	})
+
+	It("ends the cluster's name with RGW_GO_CLUSTER, as hack/rooket/lib.sh does", func() {
+		GinkgoT().Setenv("RGW_GO_CLUSTER", "c16")
+		Expect(cl.Env()).To(Equal([]string{"ROOKET_NAME=rgw-go-squid-c16"}))
+	})
 })

@@ -67,13 +67,27 @@ var _ = Describe("ReadManifest", func() {
 
 var _ = Describe("RadosgwAdmin", func() {
 	DescribeTable("refuses a manifest that names no cluster of the harness's, running nothing",
-		func(ctx context.Context, manifest string) {
+		func(ctx context.Context, suffix, manifest string) {
+			GinkgoT().Setenv("RGW_GO_CLUSTER", suffix)
 			dir := GinkgoT().TempDir()
 			Expect(os.WriteFile(filepath.Join(dir, "manifest.json"), []byte(manifest), 0o600)).To(Succeed())
 			_, err := cephtest.RadosgwAdmin(ctx, filepath.Join(dir, "ceph.conf"), "user", "list")
 			Expect(err).To(MatchError(ContainSubstring("not a hack/rooket cluster")))
 		},
-		Entry("another rooket cluster", `{"release":"squid","rooket_name":"prod"}`),
-		Entry("a release the harness has no cluster for", `{"release":"reef","rooket_name":"rgw-go-reef"}`),
+		Entry("another rooket cluster", "", `{"release":"squid","rooket_name":"prod"}`),
+		Entry("a release the harness has no cluster for", "", `{"release":"reef","rooket_name":"rgw-go-reef"}`),
+		Entry("a cluster RGW_GO_CLUSTER does not name", "", `{"release":"squid","rooket_name":"rgw-go-squid-c16"}`),
+		Entry("the release's cluster, RGW_GO_CLUSTER naming another", "c16", `{"release":"squid","rooket_name":"rgw-go-squid"}`),
+		Entry("a cluster of another RGW_GO_CLUSTER", "c16", `{"release":"squid","rooket_name":"rgw-go-squid-c160"}`),
+	)
+})
+
+var _ = Describe("ClusterName", func() {
+	DescribeTable("names the cluster hack/rooket/lib.sh does", func(suffix, want string) {
+		GinkgoT().Setenv("RGW_GO_CLUSTER", suffix)
+		Expect(cephtest.ClusterName("squid")).To(Equal(want))
+	},
+		Entry("by the release alone", "", "rgw-go-squid"),
+		Entry("ended by RGW_GO_CLUSTER", "c16", "rgw-go-squid-c16"),
 	)
 })

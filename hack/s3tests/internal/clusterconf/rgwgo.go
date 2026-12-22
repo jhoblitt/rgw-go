@@ -110,7 +110,7 @@ func (c *Configurer) setRgwGo(ctx context.Context, p rgwGoPlan) (pid, lc string,
 		return "", "", fmt.Errorf("make rgw-go-up: %w", err)
 	}
 	if pid = c.rgwGoPID(); pid == "" {
-		return "", "", fmt.Errorf("make rgw-go-up left no rgw-go running against rgw-go-%s", c.Cluster.Release)
+		return "", "", fmt.Errorf("make rgw-go-up left no rgw-go running against %s", c.Cluster.Name())
 	}
 	if lc, err = c.cephValue(ctx, "config", "get", rgwGoEntity, lcOption); err != nil {
 		return "", "", fmt.Errorf("reading %s's %s: %w", rgwGoEntity, lcOption, err)

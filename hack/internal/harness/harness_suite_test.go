@@ -11,6 +11,7 @@ import (
 // spec order is randomized within the suite and a committed Pending or
 // focused spec fails the run under plain go test.
 func TestHarness(t *testing.T) {
+	t.Setenv("RGW_GO_CLUSTER", "") // the specs name the clusters it leaves alone
 	RegisterFailHandler(Fail)
 	suiteCfg, reporterCfg := GinkgoConfiguration()
 	suiteCfg.RandomizeAllSpecs = true

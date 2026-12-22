@@ -53,6 +53,16 @@ func runHarness(ctx context.Context, conf, script string, args ...string) ([]byt
 	return out, nil
 }
 
+// ClusterName is the rooket name hack/rooket/lib.sh gives release's cluster:
+// RGW_GO_CLUSTER, when set, ends it.
+func ClusterName(release string) string {
+	name := "rgw-go-" + release
+	if suffix := os.Getenv("RGW_GO_CLUSTER"); suffix != "" {
+		name += "-" + suffix
+	}
+	return name
+}
+
 // harnessRelease is the release of the manifest beside conf, which must
 // name the rooket cluster hack/rooket/lib.sh names for it.
 func harnessRelease(conf string) (string, error) {
@@ -67,7 +77,7 @@ func harnessRelease(conf string) (string, error) {
 	if err := json.Unmarshal(b, &m); err != nil {
 		return "", fmt.Errorf("decoding the manifest: %w", err)
 	}
-	if (m.Release != "squid" && m.Release != "tentacle") || m.RooketName != "rgw-go-"+m.Release {
+	if (m.Release != "squid" && m.Release != "tentacle") || m.RooketName != ClusterName(m.Release) {
 		return "", fmt.Errorf("manifest release %q, cluster %q: %w", m.Release, m.RooketName, errNotHarness)
 	}
 	return m.Release, nil

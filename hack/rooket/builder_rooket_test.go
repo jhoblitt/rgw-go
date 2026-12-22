@@ -83,7 +83,13 @@ var _ = Describe("builder-rooket.sh, which stands in for rooket in a builder", f
 // builderHome made.
 func inBuilder(ctx context.Context, env ...string) (run []string, here, home, bin string) {
 	GinkgoHelper()
-	home, bin = builderHome("rgw-go-squid")
+	name := "rgw-go-squid"
+	for _, e := range env {
+		if suffix, ok := strings.CutPrefix(e, "RGW_GO_CLUSTER="); ok {
+			name = "rgw-go-squid-" + suffix
+		}
+	}
+	home, bin = builderHome(name)
 	dir := GinkgoT().TempDir()
 	engine, log := filepath.Join(dir, "engine"), filepath.Join(dir, "log")
 	Expect(os.WriteFile(engine, []byte(startEngine), 0o700)).To(Succeed())
@@ -133,13 +139,14 @@ var _ = Describe("in-builder.sh", func() {
 			Expect(slices.Index(run, "make")).To(Equal(len(run)-2), "the command after the image")
 		})
 
-	DescribeTable("passes the Makefile's RGW_GO_SERVICE_MAP into the builder by name when it is set",
+	DescribeTable("passes the Makefile's RGW_GO_SERVICE_MAP and RGW_GO_CLUSTER into the builder by name when set",
 		func(ctx SpecContext, env, want []string) {
 			run, _, _, _ := inBuilder(ctx, env...)
 			Expect(passed(run)).To(Equal(want))
 		},
 		Entry("set false, as the Makefile exports it", []string{"RGW_GO_SERVICE_MAP=false"},
 			[]string{"ROOKET_NAME", "RGW_GO_SERVICE_MAP"}),
+		Entry("a cluster's suffix", []string{"RGW_GO_CLUSTER=c16"}, []string{"ROOKET_NAME", "RGW_GO_CLUSTER"}),
 		Entry("unset, as outside the Makefile's targets", []string(nil), []string{"ROOKET_NAME"}),
 	)
 })
