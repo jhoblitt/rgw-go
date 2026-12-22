@@ -54,16 +54,21 @@ func rgwBIGet(call *ClassCall) (out []byte, rval int32) {
 	return encodeSquid(rgwcls.BIGetRet{Entry: rgwcls.BIEntry{Type: op.Type, Idx: idx, Data: b}}), 0
 }
 
+// biListEnd is BI_PREFIX_END, past every special entry and below every plain
+// one that does not begin with an ASCII character.
+const biListEnd = "\x809999_"
+
 // rgwBIList is rgw_bi_list_op for a request without reshardlog
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L3165-L3248 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L3503-L3595 at v20.2.4):
 // the entries after the marker, of name_filter's name alone when it is set,
 // from the plain keys below the class's prefix, the instance entries, the OLH
 // entries and the plain keys past the prefix, in that order, until max of
-// them, 1000 at most. A value that does not decode is EIO. As in the class,
-// each range reads on only while the one before it reports no more keys, and
-// the filtered plain range reports that by its own prefix, so a page those
-// entries fill exactly ends the listing.
+// them, 1000 at most. A value that does not decode is EIO.
+//
+// Each range runs only while the one before it reports no more keys, and is
+// given what is left of the page, 0 included, in the class's own uint32
+// arithmetic, so that the answers at a page's exact end are the class's.
 func rgwBIList(call *ClassCall) (out []byte, rval int32) {
 	req, rval := decodeRequest(call.In, rgwcls.DecodeBIListOp)
 	if rval < 0 {
@@ -75,66 +80,135 @@ func rgwBIList(call *ClassCall) (out []byte, rval int32) {
 	if call.Stored == nil {
 		return nil, -int32(syscall.ENOENT)
 	}
-	const prefix = "\x80"
-	limit := int(min(req.Max, 1000))
-	keys := slices.Sorted(maps.Keys(call.Stored.Omap))
-	var ret rgwcls.BIListRet
-	more := false
-	// scan lists the keys in takes past the marker, until one stop reports.
-	scan := func(typ rgwcls.BIIndexType, in func(k string) bool, name func(*denc.Decoder) string) bool {
-		for _, k := range keys {
-			if k <= req.Marker || !in(k) {
-				continue
-			}
-			if len(ret.Entries) == limit {
-				more = true
-				return true
-			}
-			d := denc.NewDecoder(call.Stored.Omap[k])
-			n := name(d)
-			switch {
-			case d.Err() != nil:
-				return false
-			case req.NameFilter != "" && n != req.NameFilter:
-				if n > req.NameFilter {
-					return true
-				}
-				continue
-			}
-			ret.Entries = append(ret.Entries, rgwcls.BIEntry{Type: typ, Idx: k, Data: call.Stored.Omap[k]})
-		}
-		return true
+	l := biLister{omap: call.Stored.Omap, keys: slices.Sorted(maps.Keys(call.Stored.Omap)), name: req.NameFilter, marker: req.Marker}
+	instances, olhs := "\x801000_", "\x801001_"
+	if l.name != "" {
+		instances, olhs = rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: l.name}, false), rgwcls.OLHDataKey(l.name)
 	}
-	dirName := func(d *denc.Decoder) string { return rgwcls.DecodeDirEntry(d).Key.Name }
-	olhName := func(d *denc.Decoder) string { return rgwcls.DecodeOLHEntry(d).Key.Name }
-	plain := func(k string) bool { return strings.HasPrefix(k, req.NameFilter) }
-	low := func(k string) bool { return k < prefix && plain(k) }
-	high := func(k string) bool { return k > prefix+"9999_" && plain(k) }
-	instance := func(k string) bool {
-		return strings.HasPrefix(k, rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: req.NameFilter}, false))
-	}
-	olh := func(k string) bool { return strings.HasPrefix(k, rgwcls.OLHDataKey(req.NameFilter)) }
-	if req.NameFilter == "" {
-		instance = func(k string) bool { return strings.HasPrefix(k, "\x801000_") }
-	}
-	full := func() bool { return more || req.NameFilter != "" && len(ret.Entries) == limit }
-	for _, r := range []struct {
-		typ  rgwcls.BIIndexType
-		in   func(string) bool
-		name func(*denc.Decoder) string
-	}{
-		{rgwcls.BIIndexPlain, low, dirName},
-		{rgwcls.BIIndexInstance, instance, dirName},
-		{rgwcls.BIIndexOLH, olh, olhName},
-		{rgwcls.BIIndexPlain, high, dirName},
+	limit := min(req.Max, 1000)
+	for _, list := range []func(uint32) bool{
+		func(n uint32) bool { return req.Marker >= "\x80" || l.plain(req.Marker, "\x80", n) },
+		func(n uint32) bool {
+			return l.special(rgwcls.BIIndexInstance, instances, n, func(d *denc.Decoder) string { return rgwcls.DecodeDirEntry(d).Key.Name })
+		},
+		func(n uint32) bool {
+			return l.special(rgwcls.BIIndexOLH, olhs, n, func(d *denc.Decoder) string { return rgwcls.DecodeOLHEntry(d).Key.Name })
+		},
+		func(n uint32) bool { return l.plain(max(req.Marker, biListEnd), "", n) },
 	} {
-		if full() {
+		if l.more {
 			break
 		}
-		if !scan(r.typ, r.in, r.name) {
+		if !list(limit - uint32(len(l.entries))) { //nolint:gosec // at most two reads' keys
 			return nil, -int32(syscall.EIO)
 		}
 	}
-	ret.IsTruncated = more
+	ret := rgwcls.BIListRet{Entries: l.entries, IsTruncated: l.more}
+	if len(ret.Entries) > int(limit) {
+		ret.Entries, ret.IsTruncated = ret.Entries[:limit], true
+	}
 	return encodeSquid(ret), 0
+}
+
+// biLister is one bi_list: the shard it reads, and the entries and the
+// "more keys" its ranges have reported so far.
+type biLister struct {
+	omap         map[string][]byte
+	keys         []string
+	name, marker string
+	entries      []rgwcls.BIEntry
+	more         bool
+}
+
+// vals is cls_cxx_map_get_vals, and l.more what it reports: up to n keys past
+// after that begin with prefix, osd_max_omap_entries_per_request's default of
+// 1024 at most, and whether the next key begins with it too, which it
+// answers for an n of 0 as well
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/osd/PrimaryLogPG.cc#L7718-L7752 at v19.2.7).
+func (l *biLister) vals(after, prefix string, n uint32) []string {
+	var out []string
+	l.more = false
+	for _, k := range l.keys {
+		if k <= after || !strings.HasPrefix(k, prefix) {
+			continue
+		}
+		if len(out) == int(min(n, 1024)) {
+			l.more = true
+			break
+		}
+		out = append(out, k)
+	}
+	return out
+}
+
+func (l *biLister) add(typ rgwcls.BIIndexType, k string) {
+	l.entries = append(l.entries, rgwcls.BIEntry{Type: typ, Idx: k, Data: l.omap[k]})
+}
+
+// plain is list_plain_entries_help, the plain entries past after and below
+// end, none for "". It reports whether each decoded.
+func (l *biLister) plain(after, end string, n uint32) bool {
+	for _, k := range l.vals(after, l.name, n) {
+		if end != "" && k >= end {
+			l.more = false
+			break
+		}
+		d := denc.NewDecoder(l.omap[k])
+		name := rgwcls.DecodeDirEntry(d).Key.Name
+		if d.Err() != nil {
+			return false
+		}
+		if l.name != "" && name > l.name {
+			l.more = false
+			break
+		}
+		l.add(rgwcls.BIIndexPlain, k)
+	}
+	return true
+}
+
+// special is list_instance_entries and list_olh_entries, which differ in
+// what they decode: the entries whose keys begin with first, first itself
+// among them until the marker is past it. It takes that one from n unchecked,
+// so an n of 0 wraps and reads a page the caller then drops, which makes the
+// reply truncated. It reports whether each decoded.
+func (l *biLister) special(typ rgwcls.BIIndexType, first string, n uint32, nameOf func(*denc.Decoder) string) bool {
+	start := first
+	if biEntryAfter(l.marker, start) {
+		start = l.marker
+	}
+	var keys []string
+	if _, ok := l.omap[start]; ok && start != l.marker {
+		keys = append(keys, start)
+		n--
+	}
+	if n > 0 {
+		keys = append(keys, l.vals(start, "", n)...)
+	}
+	for _, k := range keys {
+		if !strings.HasPrefix(k, first) {
+			l.more = false
+			break
+		}
+		d := denc.NewDecoder(l.omap[k])
+		name := nameOf(d)
+		if d.Err() != nil {
+			return false
+		}
+		if l.name != "" && name != l.name {
+			l.more = false
+			break
+		}
+		l.add(typ, k)
+	}
+	return true
+}
+
+// biEntryAfter is bi_entry_gt with first a special key: a plain marker is
+// after none, one past every special key included, so a listing resumed from
+// such a marker lists the instance and OLH entries again
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L86-L117 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L88-L119 at v20.2.4).
+func biEntryAfter(marker, first string) bool {
+	return strings.HasPrefix(marker, "\x80") && marker > first
 }
