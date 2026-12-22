@@ -1624,10 +1624,19 @@ product's own `frontend.Server`, and numbered here (PP-12).
   3. The task proves 2 before it relies on it, by the property spec below. If the property
      cannot be made to hold without reading framing, the task stops, and the owner rules
      between closing after every chunked request and recording the difference.
-  4. Every other request is served, and its connection kept, as today.
-  5. The scan reads every byte of every request, so the task measures it on the PutObject
-     benchmark and records the cost, and records how often a body of text that holds such lines
-     costs its client a connection. A cost the owner would not take is his to rule on.
+  4. Every other request is served, and its connection kept, as today, but for those that 2
+     says the rule closes needlessly, and but for pipelining. net/http reads ahead up to its
+     4 KiB buffer, so the header of a request pipelined behind the one being served may have
+     been counted. If it names either field, the request being served is answered with
+     `Connection: close`, and the one behind it is not served: its client sends it again on
+     another connection, as RFC 9112 section 9.3.2 has a pipelining client do. Requests
+     pipelined without either field are all served. A connection the rule ends delivers its
+     last response whole while the client still sends, within a bound in bytes and in time.
+  5. The scan reads every byte that can be a header's, and leaves out a read into a slice longer
+     than net/http's header buffer, which holds bytes of a body alone. The task measures it on
+     the PutObject benchmark and records the cost, and records how often a body of text that
+     holds such lines costs its client a connection. A cost the owner would not take is his to
+     rule on.
 - **Seams:** the count sits where the frontend sees the bytes net/http reads: a wrapper of each
   accepted connection, above TLS, which passes on what net/http asks of a connection, the TLS
   handshake and state among them. The handler's half sits with the deadlines. F30 changes the

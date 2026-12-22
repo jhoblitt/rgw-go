@@ -5741,6 +5741,70 @@ does the following.
   signs the values the client sent. A request that signs
   `Transfer-Encoding: chunked` in lower case over HTTP/1.1, and signs no
   Trailer header, is authenticated alike.
+- **A request that names two framings is served, and ends its connection.**
+  A request with both a Content-Length and `Transfer-Encoding: chunked` may
+  end at one byte for one reader of its connection and at another for the
+  next. radosgw refuses it with 400 and closes the connection, whichever
+  field comes first, as run on v19.2.7 and v20.2.4: beast reports a Content-Length
+  behind a chunked Transfer-Encoding
+  ([basic_parser.ipp:819-821](https://github.com/boostorg/beast/blob/boost-1.82.0/include/boost/beast/http/impl/basic_parser.ipp#L819-L821),
+  [basic_parser.ipp:725-727](https://github.com/boostorg/beast/blob/boost-1.87.0/include/boost/beast/http/impl/basic_parser.ipp#L725-L727))
+  and a Transfer-Encoding behind a Content-Length
+  ([basic_parser.ipp:870-875](https://github.com/boostorg/beast/blob/boost-1.82.0/include/boost/beast/http/impl/basic_parser.ipp#L870-L875),
+  [basic_parser.ipp:776-781](https://github.com/boostorg/beast/blob/boost-1.87.0/include/boost/beast/http/impl/basic_parser.ipp#L776-L781)),
+  at the Boost each release builds
+  ([BuildBoost.cmake:162](https://github.com/ceph/ceph/blob/v19.2.7/cmake/modules/BuildBoost.cmake#L162),
+  [BuildBoost.cmake:166](https://github.com/ceph/ceph/blob/v20.2.4/cmake/modules/BuildBoost.cmake#L166)),
+  and radosgw answers a header beast cannot parse and returns
+  ([rgw_asio_frontend.cc:274-288](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_asio_frontend.cc#L274-L288),
+  [rgw_asio_frontend.cc:275-289](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_asio_frontend.cc#L275-L289)).
+  net/http deletes the Content-Length and reads the body by its chunks
+  ([transfer.go:713-729](https://github.com/golang/go/blob/go1.27.3/src/net/http/transfer.go#L713-L729)),
+  and rgw-go serves the request so, answers it with `Connection: close` and
+  reads no request behind it. An HTTP/1.0 request that carries a
+  Transfer-Encoding is answered the same way: net/http deletes that field and
+  reads the body by its Content-Length, or none
+  ([transfer.go:644-649](https://github.com/golang/go/blob/go1.27.3/src/net/http/transfer.go#L644-L649)),
+  where radosgw, run on both releases, refuses it with 400 beside a
+  Content-Length, and otherwise reads it by its chunks and keeps the
+  connection.
+  rgw-go does not answer 400 since no handler sees the deleted field, and
+  only a second HTTP parser in front of net/http's could, as "Expectations
+  other than 100-continue" says.
+  - rgw-go finds such a request without parsing any: on each connection it
+    compares the lines that begin with either field's name and a colon, in
+    any case, in all it has read with the requests that still report the
+    field (`internal/frontend/framing.go`). So it also closes a connection
+    radosgw keeps, after answering the request at hand, when a line that
+    begins `Content-Length:` or `Transfer-Encoding:` stands in a header that
+    sends Content-Length twice, in a chunked body's trailer, or in some parts
+    of a body, as a stored HTTP log, a web archive or a form's part headers
+    may hold it. Those parts are the ones net/http reads through its 4 KiB
+    header buffer: what arrives along with the header, the last 4 KiB of a
+    body or of a chunk, and all of a body its handler reads in pieces of 4 KiB
+    or less. An object's data is otherwise read past that buffer, and not
+    compared, but for what arrives with each chunk's header under aws-chunked.
+    One such line or many cost the client one connection: the request's own
+    when the line is read along with its header, otherwise the next one's.
+  - It closes one, too, when a client pipelines. net/http reads up to 4 KiB
+    ahead, so while one request is served the header of the next may have
+    been read, and its Content-Length or Transfer-Encoding counts. The first
+    is answered with `Connection: close` and the second is not served, which
+    the client must send again on another connection, as RFC 9112 section
+    9.3.2 has a pipelining client do. Pipelined requests that name neither
+    field are served as before.
+  - The last response is delivered whole to a client that goes on sending:
+    rgw-go ends its own side of the connection, under TLS with a close_notify
+    first, then takes and discards what still arrives, and closes when the
+    client has closed, or after about 5 seconds in all or 16 MiB: under TLS a
+    client that takes no close_notify uses up the 5 seconds, and rgw-go
+    discards for half a second more. A client that by then has neither received
+    the response nor stopped sending may lose the end of it to a reset. A
+    graceful drain waits for such a connection as for a request in flight, so
+    by up to that time, and a drain that expires closes it at once, but for one
+    net/http is sending a close_notify on, which has up to 5 seconds as on any
+    TLS connection. A write of the response that fails or times out closes it
+    at once too.
 - **A chunked body is read whatever the case of its Transfer-Encoding.**
   radosgw reads a body sent without a Content-Length only when
   `HTTP_TRANSFER_ENCODING` is exactly `chunked` (`strcmp`,

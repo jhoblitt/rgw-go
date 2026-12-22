@@ -39,6 +39,7 @@ type deadlines struct {
 }
 
 func (d deadlines) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	endUnsafeReuse(w, r)
 	rc := http.NewResponseController(w)
 	// Without full duplex net/http reads the rest of the body before it sends
 	// the response header (chunkWriter.writeHeader); with it, finishRequest
