@@ -177,6 +177,7 @@ func (o *DeleteObjects) Execute(ctx context.Context, r *Request) error {
 	// of the request, taken before the first of them starts, and never the
 	// request itself.
 	kr := *r
+	kr.TagWarnings = NewWarnLimit(maxKeyErrorLogs)
 	var (
 		mu     sync.Mutex
 		failed keyFailures
@@ -194,7 +195,13 @@ func (o *DeleteObjects) Execute(ctx context.Context, r *Request) error {
 		defer mu.Unlock()
 		failed.logUpdate(ctx, &kr, key, err)
 	}
-	defer failed.summarize(ctx, &kr)
+	defer func() {
+		failed.summarize(ctx, &kr)
+		if n := kr.TagWarnings.Refused(); n > 0 {
+			slog.WarnContext(ctx, "multi-object delete refused more keys whose tags cannot be read",
+				slog.String("bucket", kr.BucketRec.Info.Bucket.Name), slog.Int("unreported", n))
+		}
+	}()
 	if !kr.BucketRec.Info.Versioned() {
 		return o.deleteAll(&kr, objects, func(e DeleteObjectsEntry) {
 			res, _ := o.deleteOne(ctx, &kr, e, false)
@@ -461,11 +468,12 @@ const (
 )
 
 // maxKeyErrorLogs bounds the per-key lines one DeleteObjects logs at error
-// level, and maxLoggedLen the bytes of a key, a version or a cause any of its
-// lines carries: the keys come from the request's body, which may run to
-// rgw_max_put_param_size bytes, 1 MiB by default, and so hold a thousand keys
-// or a single key of nearly that size, and a key over the OSD's object-name
-// limit reaches the store and fails as UnknownError.
+// level, and the authorizer's warnings of keys whose tags it cannot read
+// (Request.TagWarnings), and maxLoggedLen the bytes of a key, a version or a
+// cause any of its lines carries: the keys come from the request's body,
+// which may run to rgw_max_put_param_size bytes, 1 MiB by default, and so
+// hold a thousand keys or a single key of nearly that size, and a key over
+// the OSD's object-name limit reaches the store and fails as UnknownError.
 const (
 	maxKeyErrorLogs = 10
 	maxLoggedLen    = 256

@@ -1,9 +1,14 @@
 package s3_test
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,6 +32,20 @@ type countedStats struct {
 func (c countedStats) StatObject(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error) {
 	c.n.Add(1)
 	return c.ObjectStore.StatObject(ctx, rec, key)
+}
+
+// unreadable is a store none of whose heads can be read: each read calls
+// onRead, when set, and fails with ctx's error once ctx is over.
+type unreadable struct {
+	op.ObjectStore
+	onRead func()
+}
+
+func (u unreadable) StatObject(ctx context.Context, _ *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error) {
+	if u.onRead != nil {
+		u.onRead()
+	}
+	return nil, fmt.Errorf("reading the head of %s: %w", key.Name, cmp.Or[error](ctx.Err(), op.ErrServiceUnavailable))
 }
 
 // deletedVersions is a store of versions whose DeleteObject records the key
@@ -196,6 +215,41 @@ var _ = Describe("multi_object_delete under a policy naming an object's tag", fu
 				Expect(w.stat(ctx, "prot").Exists).To(BeTrue())
 				Expect(w.stat(ctx, "bad").Exists).To(BeTrue())
 			})
+			DescribeTable("warns of a bounded number of a request's keys whose tags cannot be read, and counts the rest",
+				func(ctx SpecContext, canceled bool, want []string) {
+					const keys = 1000
+					setPolicy("Deny", "alice", isProtected)
+					names := make([]string, keys)
+					for i := range names {
+						names[i] = fmt.Sprintf("<Key>key%04d</Key>", i)
+					}
+					rctx, cancel := context.WithCancel(ctx)
+					defer cancel()
+					u := unreadable{ObjectStore: w.store}
+					if canceled {
+						u.onRead = cancel
+					}
+					w.env.Objects = u
+					logs := captureLogAt(slog.LevelWarn)
+					req := httptest.NewRequestWithContext(rctx, http.MethodPost, "/plain?delete", strings.NewReader(deleteDoc(names...)))
+					rec := httptest.NewRecorder()
+					w.handler(w.alice).ServeHTTP(rec, req)
+					Expect(strings.Count(rec.Body.String(), "<Code>AccessDenied</Code>")).To(Equal(keys))
+					var got []string
+					for line := range strings.Lines(logs.String()) {
+						var l struct {
+							Msg        string `json:"msg"`
+							Unreported int    `json:"unreported"`
+						}
+						Expect(json.Unmarshal([]byte(line), &l)).To(Succeed(), line)
+						got = append(got, fmt.Sprint(l.Msg, " ", l.Unreported))
+					}
+					Expect(got).To(Equal(want))
+				},
+				Entry("reads that fail", false, append(slices.Repeat([]string{"refusing a request whose policies need tags that cannot be read 0"}, 10),
+					"multi-object delete refused more keys whose tags cannot be read 990")),
+				Entry("a client that went away at the first read", true, nil),
+			)
 			It("answers a missing key Deleted", func() {
 				setPolicy("Deny", "alice", isProtected)
 				Expect(deleteKeys(w.alice, "missing")).To(BeEmpty())

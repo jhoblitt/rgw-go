@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/onsi/gomega/gbytes"
 	"github.com/onsi/gomega/types"
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
@@ -184,6 +187,41 @@ var _ = Describe("a DeleteObjects key judged with its tags", func() {
 				Entry("a tag set that does not decode, under a Deny", "bad", "Deny", isProtected),
 				Entry("a tag set that does not decode, under an Allow a key without the tag meets", "bad", "Allow", notApproved),
 			)
+			DescribeTable("warns of tags it cannot read once the request's deadline has passed, and not once its client has gone",
+				func(newCtx func(context.Context) (context.Context, context.CancelFunc), warned types.GomegaMatcher) {
+					logs := gbytes.NewBuffer()
+					old := slog.Default()
+					slog.SetDefault(slog.New(slog.NewJSONHandler(logs, nil)))
+					DeferCleanup(slog.SetDefault, old)
+					f.setPolicy("priv", doc(stmt("Deny", `"*"`, "s3:DeleteObject", objects, isProtected)))
+					r := f.req(alice(), "priv", "")
+					ctx, cancel := newCtx(f.ctx)
+					defer cancel()
+					Expect(f.eval.VerifyBucketIn(ctx, r, policy.S3DeleteObject, acl.PermWrite, r.BucketRec, meta.ObjKey{Name: "unread"})).
+						To(MatchError(op.ErrInternalError))
+					Expect(string(logs.Contents())).To(warned)
+				},
+				Entry("a deadline", func(ctx context.Context) (context.Context, context.CancelFunc) {
+					return context.WithDeadline(ctx, time.Unix(0, 0))
+				}, ContainSubstring(`"level":"WARN"`)),
+				Entry("a client gone", func(ctx context.Context) (context.Context, context.CancelFunc) {
+					ctx, cancel := context.WithCancel(ctx)
+					cancel()
+					return ctx, cancel
+				}, BeEmpty()),
+			)
+			It("logs a cut cause for a key whose tags cannot be read, however long its name", func() {
+				logs := gbytes.NewBuffer()
+				old := slog.Default()
+				slog.SetDefault(slog.New(slog.NewJSONHandler(logs, nil)))
+				DeferCleanup(slog.SetDefault, old)
+				f.setPolicy("priv", doc(stmt("Deny", `"*"`, "s3:DeleteObject", objects, isProtected)))
+				name := strings.Repeat("k", 1<<20)
+				store.StatObjectReturns(nil, fmt.Errorf("reading the head of %s: too long", name))
+				Expect(perKey(alice(), meta.ObjKey{Name: name})).To(MatchError(op.ErrInternalError))
+				Expect(string(logs.Contents())).To(And(ContainSubstring("reading the tags of kkk"), ContainSubstring("reading the head of")))
+				Expect(len(logs.Contents())).To(BeNumerically("<", 2048))
+			})
 			It("reads the key once under a policy that names a tag, and not at all under one that names none", func() {
 				key := meta.ObjKey{Name: "prot"}
 				Expect(perKey(alice(), key)).To(Succeed(), "no policy")

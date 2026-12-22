@@ -242,7 +242,7 @@ func (e *Evaluator) tagAdder(ctx context.Context, r *op.Request, a policy.Action
 			objSet, err = tagSet(st.Attrs)
 		}
 		if err != nil && needed {
-			return nil, fmt.Errorf("reading the tags of %s: %w", key.Name, err)
+			return nil, fmt.Errorf("reading the tags of %.256s: %w", key.Name, err)
 		}
 	}
 	if withBucket {

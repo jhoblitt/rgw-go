@@ -482,7 +482,7 @@ func (e *Evaluator) verifyBucket(ctx context.Context, r *op.Request, a policy.Ac
 	}
 	add, err := e.tagAdder(ctx, r, a, b, key, nil, ids, f)
 	if err != nil {
-		return e.decided(ctx, a, "tags unreadable", tagReadError(ctx, err))
+		return e.decided(ctx, a, "tags unreadable", tagReadError(ctx, r, err))
 	}
 	v := requestVersion(r)
 	if f == formBucketIn {
@@ -502,7 +502,7 @@ func (e *Evaluator) verifyObject(ctx context.Context, r *op.Request, a policy.Ac
 ) error {
 	add, err := e.tagAdder(ctx, r, a, b, r.Object, obj, ids, f)
 	if err != nil {
-		return e.decided(ctx, a, "tags unreadable", tagReadError(ctx, err))
+		return e.decided(ctx, a, "tags unreadable", tagReadError(ctx, r, err))
 	}
 	bid := b.rec.Info.Bucket
 	v := requestVersion(r)
@@ -518,14 +518,29 @@ func (e *Evaluator) verifyObject(ctx context.Context, r *op.Request, a policy.Ac
 	return e.decided(ctx, a, rule, denial(ok))
 }
 
+// maxTagErrorLog bounds the cause tagReadError logs, in characters.
+const maxTagErrorLog = 1024
+
 // tagReadError is the refusal of a check whose policies name tags it could
 // not read: InternalError, a fault the client sees as one and may retry, and
 // which op.Run never overrides, so that no requester, an admin included, is
 // served past a tag-conditioned Deny that could not be evaluated. The cause
 // is logged and described, never wrapped, so that a stat that failed with an
-// S3 error, AccessDenied among them, is not taken for that error.
-func tagReadError(ctx context.Context, err error) error {
-	slog.WarnContext(ctx, "refusing a request whose policies need tags that cannot be read", slog.Any("error", err))
+// S3 error, AccessDenied among them, is not taken for that error. The line
+// logged is cut to maxTagErrorLog characters, and the key in it to 256
+// (tagAdder), since a DeleteObjects names its keys in its body, where one may
+// run to nearly rgw_max_put_param_size bytes, 1 MiB by default.
+//
+// The line is a warning within r.TagWarnings, and otherwise at debug, as it
+// is once ctx is canceled, when the client is gone and every read of what is
+// left of its request fails.
+func tagReadError(ctx context.Context, r *op.Request, err error) error {
+	level := slog.LevelWarn
+	if errors.Is(ctx.Err(), context.Canceled) || !r.TagWarnings.Allow() {
+		level = slog.LevelDebug
+	}
+	slog.Log(ctx, level, "refusing a request whose policies need tags that cannot be read",
+		slog.String("error", fmt.Sprintf("%.*s", maxTagErrorLog, err)))
 	return fmt.Errorf("%w: %v", op.ErrInternalError, err) //nolint:errorlint // the cause stays out of the chain
 }
 
