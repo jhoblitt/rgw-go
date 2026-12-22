@@ -44,9 +44,12 @@ const attrCryptParts = meta.AttrCryptPrefix + "part-lengths"
 //   - The target is the bucket's placement rule with d's class, which the
 //     zone must have, as valid_placement asks, or the action fails.
 //   - The version is read again by its key and goes on only while it is the
-//     one listed (transitionListed) and at the RADOS version probe read for
-//     Decide, so a write since the listing is decided again at the next pass.
-//   - The epoch the version is linked at is chosen (transitionEpoch).
+//     one listed (transitionListed), and one written since Decide read it only
+//     while its rule still decides the same of it (decidesAgain).
+//   - The epoch the version is linked at is chosen (transitionEpoch), and a
+//     version listed current goes on only while the key's OLH entry names it.
+//     The link compares the entry, and makes no version current over another
+//     the entry names (transitionLinkEpoch).
 //   - The bucket's record is read again (recheck).
 //   - The head's attrs as read are rewritten (transitionAttrs), with its
 //     stored bytes, into d's class through copyData with raw set: a new
@@ -67,7 +70,7 @@ const attrCryptParts = meta.AttrCryptPrefix + "part-lengths"
 // Then, on Tentacle, the notification of its LifecycleTransition and
 // ObjectTransitionCurrent or ObjectTransitionNoncurrent; Squid's in-cluster
 // transition publishes none.
-func (b *lcBucket) transition(ctx context.Context, rec *op.BucketRecord, probe *lcProbe, d lifecycle.Decision, e op.ObjectEntry) {
+func (b *lcBucket) transition(ctx context.Context, rec *op.BucketRecord, rule *lifecycle.Op, probe *lcProbe, d lifecycle.Decision, e op.ObjectEntry, listed lifecycle.State) {
 	s := b.p.s
 	key := d.Key
 	attrs := []any{
@@ -105,8 +108,8 @@ func (b *lcBucket) transition(ctx context.Context, rec *op.BucketRecord, probe *
 		slog.DebugContext(ctx, "lifecycle skips an object changed since its listing", attrs...)
 		return
 	}
-	if epoch, read := probe.epoch(); read && epoch != st.Epoch {
-		slog.DebugContext(ctx, "lifecycle skips an object written since its decision", attrs...)
+	if !b.decidesAgain(ctx, rec, rule, probe, d, &e, st, listed) {
+		slog.DebugContext(ctx, "lifecycle skips an object its rule no longer transitions", attrs...)
 		return
 	}
 	dst := key
@@ -115,10 +118,37 @@ func (b *lcBucket) transition(ctx context.Context, rec *op.BucketRecord, probe *
 		// versioning is not enabled or suspended."
 		dst.Instance = ""
 	}
-	epoch, olhTag, err := b.transitionEpoch(ctx, rec, dst, st, &e)
+	epoch, olh, err := b.transitionEpoch(ctx, rec, dst, st, &e)
 	if err != nil {
 		slog.WarnContext(ctx, "lifecycle could not read the OLH of an object due for transition; it stays", append(attrs, slog.Any("error", err))...)
 		return
+	}
+	noncurrent := d.Action == lifecycle.ActionNoncurrentTransition
+	switch {
+	case olh == nil && b.versioned && (noncurrent || epoch > 0):
+		b.leaveKey(ctx, dst, errNoOLHEntry)
+		return
+	case olh != nil && !olhNames(*olh, dst) && epoch > 0 && linkPromotes(*olh, dst, epoch):
+		b.leaveKey(ctx, dst, errOLHEntryBehind)
+		return
+	case olh != nil && !noncurrent && !olhNames(*olh, dst):
+		slog.DebugContext(ctx, "lifecycle skips a version no longer current as it was listed", attrs...)
+		return
+	}
+	var olhTag []byte
+	if olh != nil {
+		olhTag = []byte(olh.Tag)
+		if noncurrent {
+			still, serr := s.newOLHIndex(rec, dst).stillNoncurrent(ctx, *olh, dst, listed, 0)
+			if serr != nil {
+				slog.WarnContext(ctx, "lifecycle could not read the place of an object due for transition among its key's versions; it stays", append(attrs, slog.Any("error", serr))...)
+				return
+			}
+			if !still {
+				slog.DebugContext(ctx, "lifecycle skips a version no longer noncurrent as it was listed", attrs...)
+				return
+			}
+		}
 	}
 	b.p.at(ctx, lcStepReread, key)
 	cur := b.recheck(ctx, key, attrs, lcRecheckTransition)
@@ -132,6 +162,9 @@ func (b *lcBucket) transition(ctx context.Context, rec *op.BucketRecord, probe *
 	}
 	_, err = s.copyData(ctx, st, cur, dst, d.StorageClass, wattrs, e.Mtime, epoch, olhTag, true)
 	switch {
+	case errors.Is(err, errNoOLHEntry), errors.Is(err, errOLHEntryBehind):
+		b.leaveKey(ctx, dst, err)
+		return
 	case errors.Is(err, op.ErrConcurrentModification), errors.Is(err, op.ErrNoSuchKey):
 		slog.DebugContext(ctx, "lifecycle leaves an object written since its read for a later pass", append(attrs, slog.Any("error", err))...)
 		return
@@ -197,11 +230,12 @@ func (b *lcBucket) transitionListed(ctx context.Context, rec *op.BucketRecord, e
 // docs/ceph-upstream-bugs.md, "radosgw's lifecycle transition hides the
 // current version once another version of its key has been removed"). A
 // bucket never versioned has no OLH, and a name without an OLH entry, an
-// object written before versioning, links at its own epoch. olhTag is the
-// entry's OLH tag as read here, before the rewrite's head write: the tag the
-// transition decided to link under, which a give-way of its link records
-// (linkTransition), nil with no entry.
-func (b *lcBucket) transitionEpoch(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, st *op.ObjectState, e *op.ObjectEntry) (epoch uint64, olhTag []byte, err error) {
+// object written before versioning, links at its own epoch. entry is the OLH
+// entry as read here, before the rewrite's head write, nil with none: its tag
+// is the one the transition decided to link under, which a give-way of its
+// link records (linkTransition), and it says whether a version listed
+// noncurrent is noncurrent still (stillNoncurrent).
+func (b *lcBucket) transitionEpoch(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, st *op.ObjectState, e *op.ObjectEntry) (epoch uint64, entry *rgw.OLHEntry, err error) {
 	if !b.versioned {
 		return e.VersionedEpoch, nil, nil
 	}
@@ -212,9 +246,9 @@ func (b *lcBucket) transitionEpoch(ctx context.Context, rec *op.BucketRecord, ke
 	case err != nil:
 		return 0, nil, err
 	case !olhNames(olh, key):
-		return e.VersionedEpoch, []byte(olh.Tag), nil
+		return e.VersionedEpoch, &olh, nil
 	}
-	return olh.Epoch, []byte(olh.Tag), nil
+	return olh.Epoch, &olh, nil
 }
 
 // olhNames reports whether olh, a name's OLH entry, names key's version as

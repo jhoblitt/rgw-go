@@ -47,6 +47,12 @@ import (
 // delete makes, its own replay's, a relist's and its check's, shares one
 // backoff deadline (removalDeadline).
 func (s *Store) DeleteObject(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, p op.DeleteParams) (*op.DeleteObjectResult, error) {
+	return s.deleteObject(ctx, rec, key, p, nil)
+}
+
+// deleteObject is DeleteObject; olh, when not nil, is what the removal of a
+// version compares (removeVersion).
+func (s *Store) deleteObject(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, p op.DeleteParams, olh *rgw.BIEntry) (*op.DeleteObjectResult, error) {
 	// An instance that names no version (meta.AliasedInstance) is answered
 	// before the versioned branch reads the version's index entry and before
 	// the unversioned branch reads a head, so nothing of the key is read or
@@ -62,7 +68,7 @@ func (s *Store) DeleteObject(ctx context.Context, rec *op.BucketRecord, key meta
 		if p.AssertEpoch != 0 {
 			return nil, fmt.Errorf("%w: a versioned delete's asserted version", op.ErrNotImplemented)
 		}
-		return s.deleteVersioned(withRemovalDeadline(ctx), rec, key, p)
+		return s.deleteVersioned(withRemovalDeadline(ctx), rec, key, p, olh)
 	}
 	if key.Instance == meta.NullInstance {
 		key.Instance = "" // https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5844-L5846

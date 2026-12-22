@@ -30563,12 +30563,13 @@ Every new entry adds its row to this table, in document order.
   ([rgw_lc.cc:819-833](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_lc.cc#L819-L833)),
   and whose class still moves the OLH on when it unlinks the current version
   ([cls_rgw.cc:2207-2251](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/cls/rgw/cls_rgw.cc#L2207-L2251)).
-- **rgw-go:** reproduces it, as a known gap: its worker reads the version
-  again, not whether it is still noncurrent (`lcBucket.removeVersion`,
-  `internal/driver/lc_actions.go`; `docs/differences.md`, "Lifecycle removes
-  an object only as it was listed"). Both the version made current and the
-  NewerNoncurrentVersions count were reproduced on rgw-go's emulator. Plan
-  task C17 closes it.
+- **rgw-go:** does not have it since plan task C17: its worker reads the
+  version's place among its key's versions again, and its unlink compares the
+  key's OLH entry as read before that, so a delete that lands up to the unlink
+  refuses it (`lcBucket.orderHolds`, `internal/driver/lc_order.go`;
+  `docs/differences.md`, "Lifecycle removes an object only as it was listed").
+  Both the version made current and the NewerNoncurrentVersions count were
+  reproduced on rgw-go's emulator before that.
 - **Upstream:** none found on 2026-12-21, in the tracker or in ceph/ceph's
   pull requests, by "noncurrent lifecycle", "noncurrent expiration",
   "NewerNoncurrentVersions", "NoncurrentVersionExpiration", "num_noncurrent",
@@ -32064,6 +32065,63 @@ Every new entry adds its row to this table, in document order.
   Triage reproduced it at v20.2.4 on a disposable cluster the same day.
   C11's re-review found the version made current during its copy the same
   day, on fakerados.
+
+## radosgw's lifecycle transition makes an older version current over a client's newer write
+
+- **Kind:** defect, S3 correctness that can end in data loss. A current
+  transition links the version it rewrote at the epoch the listing gave
+  it, without asking whether the version is still current. Where that
+  epoch is 0, or above the key's OLH entry's, the link makes the version
+  current over a newer one, and a NoncurrentVersionExpiration can then
+  remove the newer one. No fault is needed for the first form: an
+  ordinary PUT of an object written before versioning, in a window of the
+  transition. Not security-relevant: no client gains anything from it.
+  Unreproduced: derived from the source at both tags.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - The transition passes the listed entry's `versioned_epoch`
+    ([rgw_lc.cc:1515-1516](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L1515-L1516),
+    [rgw_lc.cc:1561-1562](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L1561-L1562)),
+    and the head write's end links the version at it whenever the bucket is
+    versioned, 0 included
+    ([rgw_rados.cc:3369-3375](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L3369-L3375),
+    [rgw_rados.cc:3490-3496](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3490-L3496)).
+  - The class takes epoch 0 as the entry's next, and an epoch above the
+    entry's as the new one
+    ([cls_rgw.cc:1503-1517](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1503-L1517),
+    [cls_rgw.cc:1630-1644](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1630-L1644)),
+    and makes the linked version current in both cases
+    ([cls_rgw.cc:1751-1767](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1751-L1767),
+    [cls_rgw.cc:1892-1908](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1892-L1908)).
+  - **An object written before versioning** is listed with
+    `versioned_epoch` 0 until the key's first versioned write. A PUT that
+    lands before the transition's head write changes the head's
+    `user.rgw.idtag`, which that write compares
+    ([rgw_rados.cc:7842-7851](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L7842-L7851),
+    [rgw_rados.cc:8505-8514](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L8505-L8514)),
+    and stops it. One that lands between the head write and the link does
+    not: the link at epoch 0 is then the key's latest, and the null version
+    is current over the client's.
+  - **A key whose OLH entry was lost** ("[radosgw's clear_olh clears the
+    index's OLH entry after a failed head
+    removal](#radosgws-clear_olh-clears-the-indexs-olh-entry-after-a-failed-head-removal)")
+    has the entry made again at epoch 2 by the client's next PUT, below the
+    older version's epoch. The older version is still listed current, so the
+    next pass transitions it, and its link is above the entry. This form
+    needs that entry's OSD failure and race first.
+- **Impact:** GET of the key serves the older version although the PUT of
+  the newer one was acknowledged. The newer one is listed noncurrent, and a
+  NoncurrentVersionExpiration removes it once its days have passed.
+- **Releases:** Squid and Tentacle, by reading at v19.2.7 and v20.2.4.
+- **rgw-go:** does not have it since plan task C17: a transition goes on
+  only while the key's OLH entry names its version, and its link compares
+  that entry and makes no version current over another
+  (`bucketOLHIndex.transitionLinkEpoch`, `internal/driver/lc_order.go`),
+  pinned in `internal/driver/lc_policy_test.go`. Before that it
+  made the older version current in both forms on the emulator, and in the
+  second its next pass expired the client's.
+- **Upstream:** pending; prior art not searched.
+- **Found:** phase 2 task C17's third review, 2026-12-21, on the emulator,
+  for a key whose OLH entry was lost; the first form while fixing it.
 
 ## radosgw's lifecycle transition locks a version the bucket's default retention never covered
 

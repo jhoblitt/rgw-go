@@ -27,6 +27,9 @@ type Entry struct {
 	Mtime        time.Time
 	// StorageClass is the class the entry holds, empty for STANDARD.
 	StorageClass string
+	// VersionedEpoch is the entry's versioned_epoch, which tells two writes
+	// of the null version apart.
+	VersionedEpoch uint64
 }
 
 // State is what LCObjsLister knows of an entry when it hands it to the rule,
@@ -41,6 +44,9 @@ type State struct {
 	// Earlier is num_noncurrent: the entries of this one's name the listing
 	// gave before it, which are the versions newer than it.
 	Earlier uint64
+	// First is the first entry of this one's name the listing gave, its
+	// current version then, which is this one when Earlier is 0.
+	First Entry
 	// PrevMtime is the mtime of the entry before this one, whatever its
 	// name, which radosgw takes for a noncurrent version's effective mtime,
 	// the time it became noncurrent; the zero time for a rule's first entry.
@@ -56,6 +62,7 @@ func (s State) nextIs(name string) bool { return s.HasNext && s.Next == name }
 // new Lister, as radosgw builds one per rule.
 type Lister struct {
 	prevName  string
+	first     Entry
 	prevMtime time.Time
 	earlier   uint64
 }
@@ -83,9 +90,9 @@ func (l *Lister) Page(page []Entry, truncated bool) []State {
 		if e.Key.Name == l.prevName {
 			l.earlier++
 		} else {
-			l.earlier = 0
+			l.earlier, l.first = 0, e
 		}
-		s.Earlier, s.PrevMtime = l.earlier, l.prevMtime
+		s.Earlier, s.First, s.PrevMtime = l.earlier, l.first, l.prevMtime
 		l.prevName, l.prevMtime = e.Key.Name, e.Mtime
 	}
 	return states
