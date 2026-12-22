@@ -614,6 +614,7 @@ its checks against the source at a named tag.
 | [radosgw's bucket purge on a record from before versioning leaves the OLH heads behind](#radosgws-bucket-purge-on-a-record-from-before-versioning-leaves-the-olh-heads-behind) | none | none | ✓ |
 | [radosgw answers 200 to an overwrite it dropped for an attribute write of the old object](#radosgw-answers-200-to-an-overwrite-it-dropped-for-an-attribute-write-of-the-old-object) | [#83523](https://tracker.ceph.com/issues/83523) | [ceph/ceph#74317](https://github.com/ceph/ceph/pull/74317) |  |
 | [radosgw's UploadPart and UploadPartCopy take an ACL header](#radosgws-uploadpart-and-uploadpartcopy-take-an-acl-header) | none | none | ✓ |
+| [radosgw's bucket purge leaves the objects of a version whose removal a gateway did not finish](#radosgws-bucket-purge-leaves-the-objects-of-a-version-whose-removal-a-gateway-did-not-finish) | none | none | ✓ |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -37962,8 +37963,9 @@ Every new entry adds its row to this table, in document order.
   "Lifecycle and a bucket delete list again a version a replay left
   unlisted"). The admin removal with `purge-objects` lists those recorded
   versions again first, whatever the age of their records, and removes
-  them; it skips the check and leaves any other such version's objects as
-  radosgw does. On a mixed fleet
+  them; it skips the check, and removes any other such version's objects by its
+  instance entry before the index goes ("An admin purge finishes the
+  removals an earlier gateway left"). On a mixed fleet
   radosgw's DeleteBucket still deletes such a bucket, and its lifecycle
   lists none of these versions.
 - **Upstream:** pending: sent for reproduction and disclosure.
@@ -40174,3 +40176,54 @@ Every new entry adds its row to this table, in document order.
   tracker and of ceph/ceph's pull requests on 2026-12-22 found no report.
 - **Found:** phase 2 tasks S15 and S27, 2026-12-22, establishing which
   operations of an upload Amazon S3 lets name an ACL.
+
+## radosgw's bucket purge leaves the objects of a version whose removal a gateway did not finish
+
+- **Kind:** defect, a storage leak: a gateway that dies in the middle of a
+  version's removal leaves the version's head, the key's OLH head or both with
+  no list entry, and a bucket removal with purge that follows deletes the
+  bucket over them. Not security-relevant: only an admin request drops the
+  index, and what it leaves no request reaches. Unreproduced: derived from the
+  source. rgw-go's own form was reproduced on its fake RADOS.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - `unlink_obj_instance` marks the OLH head with a pending attr and unlinks the
+    version in the index, which takes its list entry and logs its removal
+    ([rgw_rados.cc:8788-8824](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8788-L8824),
+    [rgw_rados.cc:9534-9570](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9534-L9570)),
+    and only then replays the log through `update_olh`
+    ([rgw_rados.cc:8852-8864](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8852-L8864),
+    [rgw_rados.cc:9598-9610](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9598-L9610)).
+  - The replay removes the version's head first
+    ([rgw_rados.cc:8529-8541](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8529-L8541),
+    [rgw_rados.cc:9275-9287](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9275-L9287)),
+    and for the key's last version the OLH head, then its index entries
+    ([rgw_rados.cc:8617-8632](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8617-L8632),
+    [rgw_rados.cc:9363-9378](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9363-L9378)).
+    So a gateway that dies between two of these writes leaves the objects with
+    an instance entry or an OLH entry, and no list entry, for a later access of
+    the key to finish.
+  - A purge makes no such access: `RadosBucket::remove` deletes what its listing
+    shows
+    ([rgw_sal_rados.cc:362-392](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L362-L392),
+    [rgw_sal_rados.cc:379-409](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L379-L409)),
+    which holds neither kind of entry (evidence in "[radosgw's bucket delete
+    leaves the objects of a version no listing
+    shows](#radosgws-bucket-delete-leaves-the-objects-of-a-version-no-listing-shows)"),
+    and then deletes the bucket with its emptiness check off
+    ([rgw_sal_rados.cc:443-445](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L443-L445),
+    [rgw_sal_rados.cc:460-462](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L460-L462))
+    and its index shards
+    ([rgw_rados.cc:5368-5371](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5368-L5371),
+    [rgw_rados.cc:6008-6009](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6008-L6009)).
+- **Impact:** the head of a version, with up to its first 4 MiB of data, its
+  tails, which only its manifest names, and one empty OLH head, in the data pool
+  for good, for each key whose removal was cut short. A purge retried after its
+  gateway died meets it on the keys that gateway had in hand.
+- **Releases:** v19.2.7 and v20.2.4.
+- **rgw-go:** does not reproduce it. A purge reads the whole index before it
+  drops it and removes the objects its entries name (`Store.finishRemovals`,
+  `internal/driver/purge_finish.go`; `docs/differences.md`, "An admin purge
+  finishes the removals an earlier gateway left").
+- **Upstream:** none: unreproduced on a running release.
+- **Found:** plan task F53, looking for radosgw's form of rgw-go's own defect,
+  2026-12-22.
