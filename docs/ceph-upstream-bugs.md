@@ -375,7 +375,7 @@ its checks against the source at a named tag.
 | [radosgw does not verify a CRC64NVME or xxh3 upload's part sent without an algorithm header](#radosgw-does-not-verify-a-crc64nvme-or-xxh3-uploads-part-sent-without-an-algorithm-header) | pending | pending | ✓ |
 | [radosgw's lifecycle removes a current delete marker that ends a listing page](#radosgws-lifecycle-removes-a-current-delete-marker-that-ends-a-listing-page) | [#73539](https://tracker.ceph.com/issues/73539) | [ceph/ceph#65947](https://github.com/ceph/ceph/pull/65947), [ceph/ceph#67573](https://github.com/ceph/ceph/pull/67573) |  |
 | [radosgw's lifecycle never removes a null delete marker on Squid](#radosgws-lifecycle-never-removes-a-null-delete-marker-on-squid) | [#70853](https://tracker.ceph.com/issues/70853), [#72177](https://tracker.ceph.com/issues/72177) | [ceph/ceph#64272](https://github.com/ceph/ceph/pull/64272), [ceph/ceph#69543](https://github.com/ceph/ceph/pull/69543) |  |
-| [radosgw's lifecycle expiration deletes the current version of a versioning-suspended bucket](#radosgws-lifecycle-expiration-deletes-the-current-version-of-a-versioning-suspended-bucket) | pending | pending | ✓ |
+| [radosgw's lifecycle expiration deletes the current version of a versioning-suspended bucket](#radosgws-lifecycle-expiration-deletes-the-current-version-of-a-versioning-suspended-bucket) | [#82461](https://tracker.ceph.com/issues/82461) | [ceph/ceph#73588](https://github.com/ceph/ceph/pull/73588) closed unmerged | ✓ |
 | [radosgw's lifecycle current expiration removes an object under object lock](#radosgws-lifecycle-current-expiration-removes-an-object-under-object-lock) | [#83807](https://tracker.ceph.com/issues/83807) | [ceph/ceph#74614](https://github.com/ceph/ceph/pull/74614) | ✓ |
 | [radosgw's lifecycle never selects an action due at the epoch](#radosgws-lifecycle-never-selects-an-action-due-at-the-epoch) | pending | pending | ✓ |
 | [radosgw's lifecycle size filter reads the wrong size](#radosgws-lifecycle-size-filter-reads-the-wrong-size) | pending | pending | ✓ |
@@ -455,7 +455,7 @@ its checks against the source at a named tag.
 | [radosgw's lifecycle worker hangs shutdown in WorkPool::drain and claims a bucket after it is told to stop](#radosgws-lifecycle-worker-hangs-shutdown-in-workpooldrain-and-claims-a-bucket-after-it-is-told-to-stop) | pending | pending | ✓ |
 | [radosgw's bucket_lc_process indexes past a lifecycle entry key of fewer than three parts](#radosgws-bucket_lc_process-indexes-past-a-lifecycle-entry-key-of-fewer-than-three-parts) | pending | pending | ✓ |
 | [radosgw's versioned delete of versionId=null checks the version marker, not the null version](#radosgws-versioned-delete-of-versionidnull-checks-the-version-marker-not-the-null-version) | pending | pending | ✓ |
-| [radosgw's versioned delete of a named version ignores unmod_since, which its lifecycle relies on](#radosgws-versioned-delete-of-a-named-version-ignores-unmod_since-which-its-lifecycle-relies-on) | pending | pending | ✓ |
+| [radosgw's versioned delete of a named version ignores unmod_since, which its lifecycle relies on](#radosgws-versioned-delete-of-a-named-version-ignores-unmod_since-which-its-lifecycle-relies-on) | [#82462](https://tracker.ceph.com/issues/82462) | none | ✓ |
 | [radosgw before v19.2.7 and v20.2.1 checked a versioned write's conditions against the new instance](#radosgw-before-v1927-and-v2021-checked-a-versioned-writes-conditions-against-the-new-instance) | pending | [ceph/ceph#63348](https://github.com/ceph/ceph/pull/63348), [ceph/ceph#65949](https://github.com/ceph/ceph/pull/65949), [ceph/ceph#65932](https://github.com/ceph/ceph/pull/65932) | |
 | [radosgw's conditional versioned write checks its condition once and links unguarded](#radosgws-conditional-versioned-write-checks-its-condition-once-and-links-unguarded) | pending | pending | ✓ |
 | [radosgw checks a suspended bucket's write conditions against the OLH head](#radosgw-checks-a-suspended-buckets-write-conditions-against-the-olh-head) | pending | [ceph/ceph#71584](https://github.com/ceph/ceph/pull/71584), [ceph/ceph#72050](https://github.com/ceph/ceph/pull/72050) | |
@@ -483,7 +483,7 @@ its checks against the source at a named tag.
 | [radosgw's null version removal loses its index completion to the OLH clear while the bucket reshards](#radosgws-null-version-removal-loses-its-index-completion-to-the-olh-clear-while-the-bucket-reshards) | pending | pending | ✓ |
 | [radosgw's bucket purge writes a delete marker in place of a versioned bucket's null version](#radosgws-bucket-purge-writes-a-delete-marker-in-place-of-a-versioned-buckets-null-version) | pending | pending | ✓ |
 | [radosgw's removal of an OLH head's pending attr moves the null version's mtime](#radosgws-removal-of-an-olh-heads-pending-attr-moves-the-null-versions-mtime) | [#81668](https://tracker.ceph.com/issues/81668) | [ceph/ceph#72605](https://github.com/ceph/ceph/pull/72605) | ✓ |
-| [radosgw's lifecycle writes a delete marker over a version put after its listing](#radosgws-lifecycle-writes-a-delete-marker-over-a-version-put-after-its-listing) | pending | pending | ✓ |
+| [radosgw's lifecycle writes a delete marker over a version put after its listing](#radosgws-lifecycle-writes-a-delete-marker-over-a-version-put-after-its-listing) | [#82462](https://tracker.ceph.com/issues/82462) | none | ✓ |
 | [radosgw's lifecycle removes a noncurrent version that a delete made current after its listing](#radosgws-lifecycle-removes-a-noncurrent-version-that-a-delete-made-current-after-its-listing) | none | none | ✓ |
 | [radosgw's lifecycle lister lists a key's versions again after a page that ends on its null version](#radosgws-lifecycle-lister-lists-a-keys-versions-again-after-a-page-that-ends-on-its-null-version) | pending | pending | ✓ |
 | [radosgw's lifecycle lister skips the rest of a key whose version ending a page it removed](#radosgws-lifecycle-lister-skips-the-rest-of-a-key-whose-version-ending-a-page-it-removed) | pending | pending | ✓ |
@@ -22517,7 +22517,11 @@ Every new entry adds its row to this table, in document order.
 - **Kind:** defect, data corruption: a deleted object comes back as its
   newest older version. Fixed in v20.2.2, unfixed at v19.2.7. Prior art:
   upstream reported and fixed it before we met it; nothing to file.
-  Unreproduced: derived from the source.
+  Reproduced on v19.2.7 on 2026-12-21, on a disposable cluster, by "keeps
+  a delete marker that ends a listing page while its key has versions"
+  (`test/integration/lc_mixed_test.go`): one pass of its worker removed the
+  marker that was a page's 1000th entry, and the older version was current.
+  v20.2.4's kept it.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - The lister fetches its entries in pages of 1000
     ([rgw_lc.cc:379-388](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L379-L388),
@@ -22559,7 +22563,7 @@ Every new entry adds its row to this table, in document order.
   sits only on ceph-ci testing branches and in no squid tag. The tracker's
   own state is not checked.
 - **Found:** phase 2 planning; confirmed by task C2, 2026-10-20, reading
-  both tags. Not reproduced on a running radosgw.
+  both tags; reproduced by task C13 (c), 2026-12-21.
 
 ## radosgw's lifecycle never removes a null delete marker on Squid
 
@@ -22631,7 +22635,13 @@ Every new entry adds its row to this table, in document order.
 ## radosgw's lifecycle expiration deletes the current version of a versioning-suspended bucket
 
 - **Kind:** defect, data corruption: an expired object comes back as an
-  older version. Unreproduced: derived from the source.
+  older version. Reproduced on v19.2.7 and v20.2.4 on 2026-12-22, on
+  disposable clusters, by "applies every kind of rule to what the other
+  gateway wrote" (`test/integration/lc_workers_test.go`): of a suspended
+  bucket's key with two versions, the worker removed the current one, wrote
+  no null delete marker, and left the older one current. Where a second pass
+  came before the spec looked, in some runs on each release, it had
+  removed the older one too.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - The current expiration removes a version outright unless versioning is
     enabled, `remove_indeed` being `!versioning_enabled()`
@@ -22675,17 +22685,26 @@ Every new entry adds its row to this table, in document order.
   (`lcBucket.markCurrent`, `internal/driver/lc_actions.go`), which "writes
   the null delete marker, which replaces the null version and keeps any
   other as noncurrent" (`internal/driver/lc_bucket_test.go`) pins.
-- **Upstream:** pending; prior art not searched.
+- **Upstream:** we filed [#82461](https://tracker.ceph.com/issues/82461)
+  on 2026-10-31, reproduced on v20.2.4 for a current null version and for one
+  with a version id, each later pass removing the next version. Its fix,
+  [ceph/ceph#73588](https://github.com/ceph/ceph/pull/73588) by mheler, writes
+  the null delete marker; the author closed it unmerged on 2026-11-10, for
+  fixes to races to go in first. Status New on 2026-12-22.
 - **Found:** phase 2 planning; confirmed by task C2, 2026-10-20, reading
-  both tags. Not reproduced on a running radosgw.
+  both tags; reproduced by task C13 (c), 2026-12-22.
 
 ## radosgw's lifecycle current expiration removes an object under object lock
 
 - **Kind:** defect, data corruption; security-relevant only conditionally:
   a WORM fail-open when chained with "[radosgw's retried PutBucketVersioning skips its object-lock and MFA delete checks](#radosgws-retried-putbucketversioning-skips-its-object-lock-and-mfa-delete-checks)", whose race manufactures the
   lock-enabled, suspended state. In that state lifecycle deletes a version
-  that a retention or legal hold protects. Unreproduced: derived from the
-  source.
+  that a retention or legal hold protects. The removal is reproduced on
+  v19.2.7 and v20.2.4 on 2026-12-22, on disposable clusters, by "keeps a
+  held version on a suspended bucket with object lock"
+  (`test/integration/lc_mixed_test.go`): the worker removed a version under
+  a legal hold. The spec suspends the lock bucket in its stored record; the
+  race is not part of it.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - `pass_object_lock_check`
     ([rgw_lc.cc:304-349](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L304-L349),
@@ -22743,7 +22762,9 @@ Every new entry adds its row to this table, in document order.
      leave the master's versioning state behind? That would be a second
      route, with no race.
   3. In that state, does the current expiration remove outright rather
-     than write a delete marker?
+     than write a delete marker? Yes, on v19.2.7 and v20.2.4: the held
+     version itself was gone ("keeps a held version on a suspended bucket
+     with object lock", `test/integration/lc_mixed_test.go`, 2026-12-22).
 - **Releases:** v19.2.7 and v20.2.4, and main at 8aa24c51928 (2026-10-30),
   whose `pass_object_lock_check` has the same two callers
   ([rgw_lc.cc:1419](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_lc.cc#L1419),
@@ -22779,7 +22800,7 @@ Every new entry adds its row to this table, in document order.
   disclosure.
 - **Found:** phase 2 planning; confirmed by task C2, 2026-10-20, reading
   both tags; Kind and reachability corrected by C2's review and
-  triage, 2026-10-20. Not reproduced on a running radosgw.
+  triage, 2026-10-20; reproduced by task C13 (c), 2026-12-22.
 
 ## radosgw's lifecycle never selects an action due at the epoch
 
@@ -25835,7 +25856,11 @@ Every new entry adds its row to this table, in document order.
   answered 200 and stored `user.rgw.lc` and the bucket's lc entry, where
   v20.2.4 answered 405 and stored neither. The spec gives a bucket the
   index type in its stored layout, not through a placement target. The
-  worker's failure to list the bucket is derived from the source.
+  worker's half is reproduced on v19.2.7 the same day by "removes nothing
+  from an indexless bucket Squid's radosgw gave a configuration"
+  (`test/integration/lc_mixed_test.go`): its pass left an object that was due
+  and recorded the entry complete, so nothing shows that the rules did not
+  run.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - v19.2.7's `RGWPutLC::execute` checks nothing of the bucket's index
     before it parses the body and calls `set_bucket_config`
@@ -25875,8 +25900,8 @@ Every new entry adds its row to this table, in document order.
   history on 2026-10-30; it names no tracker issue. A Squid backport is not
   checked.
 - **Found:** phase 2 planning (defect LL-7), recorded by task C6,
-  2026-10-21. Derived from the source; the put reproduced by task C13 (b),
-  2026-12-21.
+  2026-10-21. Derived from the source; the put reproduced by task C13 (b)
+  and the worker's pass by C13 (c), 2026-12-21.
 
 ## radosgw's lifecycle configuration put and delete fail on a lost bucket race instead of retrying
 
@@ -28015,7 +28040,12 @@ Every new entry adds its row to this table, in document order.
   version, a suspended bucket's current object or a noncurrent null version,
   can remove a null version a PUT wrote after the lifecycle listed the key.
   Not security-relevant: no request chooses what the lifecycle removes.
-  Unreproduced: derived from the source.
+  Reproduced on v19.2.7 and v20.2.4 on 2026-12-22, on disposable clusters,
+  by "leaves alone a version written after the worker listed its key"
+  (`test/integration/lc_mixed_test.go`): with the worker stopped between its
+  listing and its removals, null versions a PUT rewrote meanwhile were
+  removed once it went on. How many varies: all 20 in most runs, and between
+  1 and 18 of them in others.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - The versioned delete of a named version never reads
     `params.unmod_since`
@@ -28086,10 +28116,15 @@ Every new entry adds its row to this table, in document order.
   listed"). "keeps a null version written after the listing, where
   radosgw's removal of a named version takes no condition"
   (`internal/driver/lc_bucket_test.go`) pins it.
-- **Upstream:** pending; prior art not searched.
+- **Upstream:** we filed [#82462](https://tracker.ceph.com/issues/82462)
+  on 2026-10-31, whose second case is the noncurrent expiration's removal of
+  a null version rewritten after the listing, reproduced on v20.2.4. It does
+  not report the current expiration's, on a suspended bucket. It offers a
+  patch and names no pull request. Its tracker and pull request searches
+  found no earlier report. Status New on 2026-12-22.
 - **Found:** phase 2 Task V8a's review, 2026-10-22; also the phase 2
   lifecycle plan's defect LL-12, whose noncurrent case task C10b closes in
-  rgw-go. Derived from the source, not reproduced.
+  rgw-go. Derived from the source; reproduced by task C13 (c), 2026-12-22.
 
 ## radosgw before v19.2.7 and v20.2.1 checked a versioned write's conditions against the new instance
 
@@ -28856,7 +28891,14 @@ Every new entry adds its row to this table, in document order.
   whose versioning is enabled while its lifecycle pass runs has its expired
   current objects removed outright, where on the bucket as it now stands
   the expiration writes a delete marker and keeps the object as a
-  noncurrent version. Unreproduced: derived from the source.
+  noncurrent version. One whose lifecycle configuration is deleted while
+  the pass runs goes on losing objects under it. That form is reproduced on
+  v19.2.7 and v20.2.4 on 2026-12-22, on disposable clusters, by "records
+  what radosgw's worker does under a policy withdrawn while it is stopped"
+  (`test/integration/lc_mixed_test.go`). A worker stopped in a page, within
+  the watch timeout or past it, removed every object it had still to reach,
+  281 to 569 of them, once DeleteBucketLifecycle had taken the configuration
+  off the bucket, and wrote the entry the delete removes back as complete. The versioning form is derived from the source.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - `bucket_lc_process` loads the bucket once
     ([rgw_lc.cc:1697-1703](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L1697-L1703),
@@ -28920,7 +28962,7 @@ Every new entry adds its row to this table, in document order.
   bucket's pass when the bucket changes under it").
 - **Upstream:** pending; prior art not searched.
 - **Found:** phase 2 task C10a's security review, 2026-10-22, reading both
-  tags. Not reproduced on a running radosgw.
+  tags; the withdrawn configuration reproduced by task C13 (c), 2026-12-22.
 
 ## radosgw's lifecycle aborts an expired multipart upload without its completion lock
 
@@ -30447,8 +30489,11 @@ Every new entry adds its row to this table, in document order.
   chooses what the lifecycle marks. The current expiration on a bucket
   whose versioning is enabled writes its delete marker over whatever
   version is current when the delete runs, a version a client put after
-  the worker listed the key included. Unreproduced: derived from the
-  source.
+  the worker listed the key included. Reproduced on v19.2.7 and v20.2.4 on
+  2026-12-22, on disposable clusters, by "leaves alone a version written
+  after the worker listed its key" (`test/integration/lc_mixed_test.go`):
+  with the worker stopped between its listing and its removals, all 20
+  versions put meanwhile were under a delete marker once it went on.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - `remove_expired_obj` makes the marker with the listed instance cleared
     and the listed entry's mtime as `unmod_since`, its only guard
@@ -30502,9 +30547,12 @@ Every new entry adds its row to this table, in document order.
   unmod_since" and "writes no delete marker over a null current version
   written over after the read again, which the marker's Expect refuses"
   (`internal/driver/lc_bucket_test.go`) pin it.
-- **Upstream:** pending; prior art not searched.
+- **Upstream:** we filed [#82462](https://tracker.ceph.com/issues/82462)
+  on 2026-10-31, whose first case is this one, reproduced on v20.2.4. It
+  offers a patch and names no pull request. Its tracker and pull request
+  searches found no earlier report. Status New on 2026-12-22.
 - **Found:** phase 2 planning (defect LL-11), recorded by task C10b,
-  2026-10-23, reading both tags. Not reproduced on a running radosgw.
+  2026-10-23, reading both tags; reproduced by task C13 (c), 2026-12-22.
 
 ## radosgw's lifecycle removes a noncurrent version that a delete made current after its listing
 
@@ -30578,7 +30626,10 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#54152](https://github.com/ceph/ceph/pull/54152).
   [#82181](https://tracker.ceph.com/issues/82181), which also expires
   versions NewerNoncurrentVersions keeps, is a listing's repeated entry
-  and not this one.
+  and not this one. Related, and not a report of this one:
+  [#82462](https://tracker.ceph.com/issues/82462), whose suspended-bucket
+  case has the noncurrent expiration remove a null version that a write,
+  not a delete, made current after the listing.
 - **Found:** the review of rgw-go's uncached lifecycle recheck, 2026-12-21,
   on rgw-go's emulator, then read at both tags. Not reproduced on a running
   radosgw.
