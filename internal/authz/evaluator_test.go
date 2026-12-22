@@ -1705,14 +1705,6 @@ var _ = Describe("Evaluator", func() {
 				Expect(loaded(meta.ObjKey{Name: "other", Instance: "v1"})).To(MatchError(op.ErrAccessDenied))
 				Expect(objects.StatObjectCallCount()).To(Equal(1), "a state of another name is not the key's")
 			})
-
-			It("adds no tags in DeleteObjects' per-key check", func() {
-				f.setPolicy("priv", doc(stmt("Deny", `"*"`, "s3:DeleteObject", "arn:aws:s3:::priv/*",
-					`{"StringEquals": {"s3:ExistingObjectTag/protected": "true"}}`)))
-				Expect(f.eval.VerifyBucketIn(f.ctx, f.req(alice(), "priv", ""), policy.S3DeleteObject, acl.PermWrite,
-					f.record("", "priv"), meta.ObjKey{Name: "prot"})).To(Succeed())
-				Expect(objects.StatObjectCallCount()).To(BeZero())
-			})
 		})
 
 		It("give PutObject the bucket's tags and never the object's", func() {
@@ -1750,6 +1742,26 @@ var _ = Describe("Evaluator", func() {
 			}
 			Expect(copyKey("tagged")).To(Succeed(), "tagged")
 			Expect(copyKey("o")).To(MatchError(op.ErrAccessDenied), "untagged")
+			copyPart := func(key string) error {
+				src := f.record("", "priv")
+				return f.eval.VerifyObjectIn(f.ctx, f.req(bob(), "bobbkt", "c"), policy.S3GetObject, acl.PermRead, src, f.state(src, key))
+			}
+			Expect(copyPart("tagged")).To(Succeed(), "UploadPartCopy, tagged")
+			Expect(copyPart("o")).To(MatchError(op.ErrAccessDenied), "UploadPartCopy, untagged")
+		})
+
+		It("decide ListParts by the tags of the object under the upload's key, not by the upload's head it loaded", func() {
+			f.setPolicy("priv", doc(stmt("Deny", `"*"`, "s3:ListMultipartUploadParts", "arn:aws:s3:::priv/*",
+				`{"StringEquals": {"s3:ExistingObjectTag/env": "prod"}}`)))
+			listParts := func(key string, uploadTags []byte) error {
+				r := f.req(alice(), "priv", key)
+				r.ObjState = &op.ObjectState{Bucket: r.BucketRec, Key: r.Object, Exists: true, Attrs: map[string][]byte{
+					meta.AttrACL: aclAttr(ownerACL(userOwner("", "alice"))), tags.Attr: uploadTags,
+				}}
+				return f.eval.VerifyObject(f.ctx, r, policy.S3ListMultipartUploadParts, acl.PermRead)
+			}
+			Expect(listParts("tagged", encodeTags("env", "dev"))).To(MatchError(op.ErrAccessDenied), "a tagged object")
+			Expect(listParts("o", encodeTags("env", "prod"))).To(Succeed(), "an untagged one, whatever the upload carries")
 		})
 
 		Describe("that cannot be read", func() {

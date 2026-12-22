@@ -38174,8 +38174,9 @@ Every new entry adds its row to this table, in document order.
 ## radosgw's DeleteObjects evaluates each key's delete permission without the key's tags
 
 - **Kind:** defect, possibly security-relevant (authorization).
-  Unreproduced on a cluster: derived from the source, and seen in rgw-go,
-  which mirrors it for the positive operators.
+  Reproduced on v19.2.7 and on v20.2.4, on disposable clusters, under a
+  positive operator, and on v20.2.4 on 2026-11-28 under a negated one,
+  `StringNotEquals`; the negated case on v19.2.7 is derived from the source.
 - **Evidence:** paths are under `src/rgw/`; each pair of links is
   v19.2.7's, then v20.2.4's.
   - `RGWDeleteObj::verify_permission` adds the object's tags to the
@@ -38204,17 +38205,19 @@ Every new entry adds its row to this table, in document order.
     and
     "[radosgw's DeleteObjects checks s3:BypassGovernanceRetention on the bucket's ARN, not each key's](#radosgws-deleteobjects-checks-s3bypassgovernanceretention-on-the-buckets-arn-not-each-keys)".
 - **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** reproduces it under a positive operator: its per-key check
-  adds no object tags (`tagRule`, `internal/authz/tagrule.go`;
-  `internal/op/deleteobjects.go`), where its single delete adds them. Under
-  a negated operator in a Deny it differs from radosgw the other way: the
-  sweep's probe saw every key refused, the tag being absent, where radosgw
-  deletes every key. A numbered plan task will change both.
+- **rgw-go:** does not reproduce it: it judges each key with the tags of
+  the version the key names, or of the current one, as its DeleteObject
+  does, and refuses a key whose tags a policy needs and that cannot be read
+  (`tagRule`, `internal/authz/tagrule.go`; `docs/differences.md`,
+  "[DeleteObjects judges each key with the key's
+  tags](differences.md#object-write-differences)").
 - **Upstream:** pending.
 - **Found:** the adversarial sweep of authorization, 2026-11-21, setting
-  the single delete's tag rule against the multi-object delete's; seen on
-  rgw-go on both releases, and derived from the source for radosgw, not
-  reproduced.
+  the single delete's tag rule against the multi-object delete's. Reproduced
+  2026-12-22 by an s3-test, `test_bucket_policy_deny_multi_delete_existing_tag`:
+  under a Deny of s3:DeleteObject on `s3:ExistingObjectTag/protected` `true`,
+  radosgw at both releases refuses a DeleteObject of the tagged key and
+  answers it Deleted in a DeleteObjects; rgw-go refuses both.
 
 ## radosgw takes a peer address as aws:SourceIp unparsed, and NotIpAddress is false for one that does not parse
 

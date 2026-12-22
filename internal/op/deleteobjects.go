@@ -399,7 +399,10 @@ func (o *DeleteObjects) maxAIO(r *Request) int {
 // version, the null one included
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6837-L6847,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7765-L7775),
-// checked in the request's bucket with the request's public-access block,
+// checked in the request's bucket with the request's public-access block and,
+// where a policy names one, the key's own tags, as a DeleteObject of the key
+// is, a key whose tags cannot be read being refused (docs/differences.md,
+// "DeleteObjects judges each key with the key's tags"),
 // and the delete with the entry's conditions and the requester as a delete
 // marker's owner, del_op->params.obj_owner being s->owner, where a missing
 // key is success. radosgw reads the key's state ahead of the delete, failing
