@@ -80,3 +80,16 @@ var _ = Describe("CopyTaggingDirective", func() {
 		Entry("REPLACE after a NUL", []string{"\x00REPLACE"}, false, false),
 	)
 })
+
+var _ = Describe("WarnLimit", func() {
+	It("lets its limit through and counts the rest", func() {
+		l := op.NewWarnLimit(2)
+		Expect([]bool{l.Allow(), l.Allow(), l.Allow()}).To(Equal([]bool{true, true, false}))
+		Expect(l.Refused()).To(Equal(1))
+	})
+	It("lets every warning through, and so refuses none, when nil", func() {
+		var l *op.WarnLimit
+		Expect(l.Allow()).To(BeTrue())
+		Expect(l.Refused()).To(BeZero())
+	})
+})

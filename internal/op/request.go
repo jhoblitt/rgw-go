@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jhoblitt/rgw-go/internal/meta"
@@ -145,6 +146,10 @@ type Request struct {
 	Redirect string
 	// cors is BucketCORS's last decode.
 	cors corsDecode
+	// TagWarnings bounds the warnings the authorizer logs for this request's
+	// checks whose tags cannot be read; nil bounds none. DeleteObjects, which
+	// makes a check for each key of its body, sets it.
+	TagWarnings *WarnLimit
 	// heads are the states the op read with PrefetchObject, whose Head Run
 	// gives back once the op is over (prefetchObject).
 	heads []*ObjectState
@@ -154,6 +159,27 @@ type Request struct {
 	Status   int
 	BytesIn  int64
 	BytesOut int64
+}
+
+// WarnLimit lets a request's first few warnings of one kind through and
+// counts the rest. It is safe for concurrent use.
+type WarnLimit struct {
+	limit int64
+	seen  atomic.Int64
+}
+
+// NewWarnLimit returns a WarnLimit that lets limit warnings through.
+func NewWarnLimit(limit int) *WarnLimit { return &WarnLimit{limit: int64(limit)} }
+
+// Allow counts a warning and reports whether to log it; a nil l always does.
+func (l *WarnLimit) Allow() bool { return l == nil || l.seen.Add(1) <= l.limit }
+
+// Refused is how many warnings Allow has not let through, none for a nil l.
+func (l *WarnLimit) Refused() int {
+	if l == nil {
+		return 0
+	}
+	return int(max(l.seen.Load()-l.limit, 0))
 }
 
 // ListConditions are the listing parameters RGWListBucket::verify_permission

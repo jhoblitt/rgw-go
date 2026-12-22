@@ -177,6 +177,7 @@ func (o *DeleteObjects) Execute(ctx context.Context, r *Request) error {
 	// of the request, taken before the first of them starts, and never the
 	// request itself.
 	kr := *r
+	kr.TagWarnings = NewWarnLimit(maxKeyErrorLogs)
 	var (
 		mu     sync.Mutex
 		failed keyFailures
@@ -194,7 +195,13 @@ func (o *DeleteObjects) Execute(ctx context.Context, r *Request) error {
 		defer mu.Unlock()
 		failed.logUpdate(ctx, &kr, key, err)
 	}
-	defer failed.summarize(ctx, &kr)
+	defer func() {
+		failed.summarize(ctx, &kr)
+		if n := kr.TagWarnings.Refused(); n > 0 {
+			slog.WarnContext(ctx, "multi-object delete refused more keys whose tags cannot be read",
+				slog.String("bucket", kr.BucketRec.Info.Bucket.Name), slog.Int("unreported", n))
+		}
+	}()
 	if !kr.BucketRec.Info.Versioned() {
 		return o.deleteAll(&kr, objects, func(e DeleteObjectsEntry) {
 			res, _ := o.deleteOne(ctx, &kr, e, false)
@@ -399,7 +406,10 @@ func (o *DeleteObjects) maxAIO(r *Request) int {
 // version, the null one included
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6837-L6847,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7765-L7775),
-// checked in the request's bucket with the request's public-access block,
+// checked in the request's bucket with the request's public-access block and,
+// where a policy names one, the key's own tags, as a DeleteObject of the key
+// is, a key whose tags cannot be read being refused (docs/differences.md,
+// "DeleteObjects judges each key with the key's tags"),
 // and the delete with the entry's conditions and the requester as a delete
 // marker's owner, del_op->params.obj_owner being s->owner, where a missing
 // key is success. radosgw reads the key's state ahead of the delete, failing
@@ -458,11 +468,12 @@ const (
 )
 
 // maxKeyErrorLogs bounds the per-key lines one DeleteObjects logs at error
-// level, and maxLoggedLen the bytes of a key, a version or a cause any of its
-// lines carries: the keys come from the request's body, which may run to
-// rgw_max_put_param_size bytes, 1 MiB by default, and so hold a thousand keys
-// or a single key of nearly that size, and a key over the OSD's object-name
-// limit reaches the store and fails as UnknownError.
+// level, and the authorizer's warnings of keys whose tags it cannot read
+// (Request.TagWarnings), and maxLoggedLen the bytes of a key, a version or a
+// cause any of its lines carries: the keys come from the request's body,
+// which may run to rgw_max_put_param_size bytes, 1 MiB by default, and so
+// hold a thousand keys or a single key of nearly that size, and a key over
+// the OSD's object-name limit reaches the store and fails as UnknownError.
 const (
 	maxKeyErrorLogs = 10
 	maxLoggedLen    = 256

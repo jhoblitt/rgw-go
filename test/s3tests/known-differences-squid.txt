@@ -318,3 +318,6 @@
 
 # A signed x-amz-copy-source holding a raw double space, whose signature covers the single-spaced key too, is refused 400; radosgw copies the double-spaced key (differences: "A signed header whose signature covers another value of it")
 ^s3tests\.functional\.test_headers::test_sigv4_signed_copy_source_with_double_space$
+
+# A DeleteObjects under a bucket policy Deny of s3:DeleteObject on an existing tag answers AccessDenied for the tagged key and leaves it, as a DeleteObject of it does; radosgw evaluates each key without its tags and deletes it (differences: "DeleteObjects judges each key with the key's tags")
+^s3tests\.functional\.test_s3::test_bucket_policy_deny_multi_delete_existing_tag$

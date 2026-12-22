@@ -46,9 +46,16 @@ func tagRule(f form, r *op.Request, a policy.Action) (objectTags, bucketTags) {
 		// The copy sources of RGWCopyObj
 		// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L5446-L5448)
 		// and RGWPutObj
-		// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L3948-L3950);
-		// DeleteObjects' per-key check adds none.
-		if a == policy.S3GetObject || a == policy.S3GetObjectVersion {
+		// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L3948-L3950),
+		// and a DeleteObjects key, judged as a DeleteObject of it is.
+		// radosgw's check of each key has no object's tags, as its request
+		// names no object
+		// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6774-L6786 at v19.2.7,
+		// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7707-L7719 at v20.2.4;
+		// docs/differences.md, "DeleteObjects judges each key with the key's
+		// tags").
+		switch a {
+		case policy.S3GetObject, policy.S3GetObjectVersion, policy.S3DeleteObject, policy.S3DeleteObjectVersion:
 			return objectTagsAsNeeded, noBucketTags
 		}
 		return noObjectTags, noBucketTags
@@ -235,7 +242,7 @@ func (e *Evaluator) tagAdder(ctx context.Context, r *op.Request, a policy.Action
 			objSet, err = tagSet(st.Attrs)
 		}
 		if err != nil && needed {
-			return nil, fmt.Errorf("reading the tags of %s: %w", key.Name, err)
+			return nil, fmt.Errorf("reading the tags of %.256s: %w", key.Name, err)
 		}
 	}
 	if withBucket {

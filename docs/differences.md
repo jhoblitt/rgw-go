@@ -7527,9 +7527,11 @@ rgw-go does the following.
   `docs/ceph-upstream-bugs.md`, "radosgw evaluates a tag-conditioned policy
   without the tags it fails to read"), so a Deny conditioned on a tag is
   skipped. rgw-go answers such a request with 500 InternalError instead,
-  which op.Run's admin override does not pass. An object that does not
-  exist still adds no tags, as in radosgw, and the ACL ops, which add tags
-  whatever the policies name, refuse nothing when no policy needs them.
+  which op.Run's admin override does not pass, and a DeleteObjects refuses
+  the key alone ("DeleteObjects judges each key with the key's tags"). An
+  object that does not exist still adds no tags, as in radosgw, and the ACL
+  ops, which add tags whatever the policies name, refuse nothing when no
+  policy needs them.
   Only a failed read of the object's head, or a tag attr that neither
   radosgw's binary form nor its text form decodes, differs, and the
   refusal lasts while the attr stays undecodable:
@@ -11083,6 +11085,34 @@ does the following.
   does (`rgw_rest_s3.cc:3541-3548` at v19.2.6, `:3821-3828` at v20.2.4).
   An UploadPartCopy whose source names it copies the plain object, as
   radosgw's does.
+- **DeleteObjects judges each key with the key's tags.** When a bucket
+  policy or an identity policy names an `s3:ExistingObjectTag` or
+  `s3:ResourceTag` key, radosgw's DeleteObject reads the object's tags into
+  the policy environment before it evaluates s3:DeleteObject or
+  s3:DeleteObjectVersion
+  ([rgw_op.cc:5138-5151](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L5138-L5151),
+  [rgw_op.cc:5528-5541](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L5528-L5541)).
+  Its DeleteObjects makes the same call for the request's object, which it
+  does not name
+  ([rgw_op.cc:6774-6786](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6774-L6786),
+  [rgw_op.cc:7707-7719](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7707-L7719)),
+  and evaluates each key without that key's tags
+  ([rgw_op.cc:6837-6847](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6837-L6847),
+  [rgw_op.cc:7765-7775](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7765-L7775);
+  `docs/ceph-upstream-bugs.md`,
+  "[radosgw's DeleteObjects evaluates each key's delete permission without
+  the key's
+  tags](ceph-upstream-bugs.md#radosgws-deleteobjects-evaluates-each-keys-delete-permission-without-the-keys-tags)").
+  rgw-go judges each key as a DeleteObject of it is judged, with the tags of
+  the version the key names, or of the current version when it names none
+  (`tagRule`, `internal/authz/tagrule.go`), so one policy gives one answer
+  whichever op deletes. An admin is the exception: its DeleteObjects is held
+  to this check of each key, as radosgw's is to its own, where op.Run's
+  override lets its DeleteObject past a policy's refusal. A key whose tags
+  cannot be read is refused and kept, AccessDenied in its Error element as
+  any refused key is, where a DeleteObject of it is 500 InternalError. A
+  missing key adds no tag. The check reads the key's head, one read more for
+  each key, only when such a policy names a tag.
 - **DeleteObjects checks s3:BypassGovernanceRetention for each key, on the
   key's ARN.** On a bucket with object lock, radosgw's DeleteObject and
   DeleteObjects read the version a delete names, `null` included, and
