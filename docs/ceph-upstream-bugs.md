@@ -14188,7 +14188,7 @@ Every new entry adds its row to this table, in document order.
 
 ## Tentacle's radosgw aborts on a metadata put over an existing bucket instance
 
-- **Kind:** defect; it ends the process. Unfixed through v20.2.5 and on the
+- **Kind:** defect; it ends the process. Unfixed through v20.2.6 and on the
   tentacle branch; fixed in umbrella's v21.2.1 for a bucket with an index,
   not for an indexless one, and on main (9ab3b6e7ee1, 2026-12-18) for both
   but an indexless instance marked deleted. Squid never had it. A put needs the `metadata`
@@ -14227,8 +14227,8 @@ Every new entry adds its row to this table, in document order.
 - **Impact:** a metadata put over an existing bucket instance ends the
   radosgw or `radosgw-admin` that runs it, and writes nothing. So the two
   entries below are reached on v20.2.4 only by a put from another zone.
-- **Releases:** v20.2.0 to v20.2.5
-  ([rgw_bucket.cc:2970](https://github.com/ceph/ceph/blob/v20.2.5/src/rgw/driver/rados/rgw_bucket.cc#L2970)),
+- **Releases:** v20.2.0 to v20.2.6
+  ([rgw_bucket.cc:2970](https://github.com/ceph/ceph/blob/v20.2.6/src/rgw/driver/rados/rgw_bucket.cc#L2970)),
   the tentacle branch at 015bceee89e (2026-12-17), and umbrella's v21.2.0
   ([rgw_bucket.cc:3063](https://github.com/ceph/ceph/blob/v21.2.0/src/rgw/driver/rados/rgw_bucket.cc#L3063));
   v21.2.1 keeps it for an indexless bucket. v19.2.7 does not have it.

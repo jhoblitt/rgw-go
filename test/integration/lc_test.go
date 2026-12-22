@@ -45,7 +45,7 @@ const lcMaxShardEntries = 1000
 // "Tentacle's radosgw aborts on a metadata put over an existing bucket
 // instance"). A version is listed once its tag is known to lack the fix, so
 // a later release runs the case.
-var abortsOnInstancePut = []string{"20.2.0", "20.2.1", "20.2.2", "20.2.3", "20.2.4", "20.2.5"}
+var abortsOnInstancePut = []string{"20.2.0", "20.2.1", "20.2.2", "20.2.3", "20.2.4", "20.2.5", "20.2.6"}
 
 // lcGateRules is a configuration holding each element of the lifecycle
 // grammar: a Filter of an And of a prefix, tags and both sizes, of one tag,
