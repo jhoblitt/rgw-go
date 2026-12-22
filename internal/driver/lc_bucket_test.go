@@ -1012,7 +1012,7 @@ var _ = Describe("the lifecycle bucket pass", func() {
 			Entry("before the read again", driver.LCStepDecided, "v2", false),
 			Entry("before the read again, with the same body and mtime, which the read again tells by its instance", driver.LCStepDecided, "v1", true),
 			Entry("after the read again, at the same mtime, which the marker's If-Match refuses", driver.LCStepReread, "v2", true),
-			Entry("after the read again, with the same body, which the marker's If-Match-Last-Modified refuses", driver.LCStepReread, "v1", false),
+			Entry("after the read again, with the same body, which the marker's Expect refuses", driver.LCStepReread, "v1", false),
 		)
 
 		DescribeTable("writes no delete marker over a null current version written over after the read again, which the marker's Expect refuses",

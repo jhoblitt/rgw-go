@@ -112,6 +112,25 @@ type ObjectEntry struct {
 	VersionedEpoch uint64
 	// Category is the entry's RGWObjCategory, as cls/rgw names them.
 	Category uint8
+	// WriteTag is the write tag of the object's head where the listing read it
+	// for the other fields, and the index entry's otherwise.
+	WriteTag string
+	// Indexed is the write the bucket index holds for the entry, also where
+	// the listing answered the other fields from the object's head.
+	Indexed IndexedWrite
+}
+
+// IndexedWrite is what a bucket index entry says of the write it indexes: the
+// write tag the object's head carries as user.rgw.idtag until its attrs or
+// its data are written again, the ETag and the mtime. An entry whose first
+// write has prepared and not completed does not exist, and has none of them.
+type IndexedWrite struct {
+	Exists bool
+	Tag    string
+	ETag   string
+	Mtime  time.Time
+	// Pending is the write tags of the ops pending on the entry.
+	Pending []string
 }
 
 // ListObjectsResult is one page of a listing.

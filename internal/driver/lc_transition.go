@@ -105,6 +105,7 @@ func (b *lcBucket) transition(ctx context.Context, rec *op.BucketRecord, rule *l
 		return
 	}
 	if !same {
+		b.leave(&b.unproven, key)
 		slog.DebugContext(ctx, "lifecycle skips an object changed since its listing", attrs...)
 		return
 	}
@@ -160,7 +161,12 @@ func (b *lcBucket) transition(ctx context.Context, rec *op.BucketRecord, rule *l
 		slog.WarnContext(ctx, "lifecycle could not transition an object", append(attrs, slog.Any("error", err))...)
 		return
 	}
-	_, err = s.copyData(ctx, st, cur, dst, d.StorageClass, wattrs, e.Mtime, epoch, olhTag, true)
+	mtime := e.Mtime
+	if b.versioned {
+		// e.Mtime is what the rules age the version by (age).
+		mtime = e.Indexed.Mtime
+	}
+	_, err = s.copyData(ctx, st, cur, dst, d.StorageClass, wattrs, mtime, epoch, olhTag, true)
 	switch {
 	case errors.Is(err, errNoOLHEntry), errors.Is(err, errOLHEntryBehind):
 		b.leaveKey(ctx, dst, err)
@@ -203,10 +209,12 @@ func (b *lcBucket) transition(ctx context.Context, rec *op.BucketRecord, rule *l
 // and fails the transition with ECANCELED when it differs
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5216-L5220 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L5449-L5453 at v20.2.4),
-// so a null version whose head's mtime a pending attr's removal moved is
-// never transitioned there (docs/ceph-upstream-bugs.md, "radosgw's removal of
-// an OLH head's pending attr moves the null version's mtime"); rgw-go
-// rewrites it at its listed mtime.
+// so a null version whose head's mtime a pending attr's removal moved, and a
+// version whose attrs were written after its link, are never transitioned
+// there (docs/ceph-upstream-bugs.md, "radosgw's removal of an OLH head's
+// pending attr moves the null version's mtime" and "radosgw's lifecycle never
+// transitions a version whose attrs were written after its link"); rgw-go
+// rewrites either at its listed mtime.
 func (b *lcBucket) transitionListed(ctx context.Context, rec *op.BucketRecord, e *op.ObjectEntry, st *op.ObjectState) (bool, error) {
 	if b.versioned {
 		return b.listedAs(ctx, rec, e, st)

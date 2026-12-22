@@ -28483,8 +28483,8 @@ Every new entry adds its row to this table, in document order.
   checks `unmod_since` and asserts the version the worker read
   (`lcBucket.expireCurrent`, `internal/driver/lc_actions.go`), and removes a
   delete marker or a noncurrent version, the null version included, only
-  while it is the one listed, the null version judged by its index entry,
-  with the listed ETag and mtime as conditions on that entry and the state
+  while it is the one listed, judged by the write tag, ETag and mtime the
+  index held for it, with that ETag and mtime as conditions and the state
   its read again returned as `Expect` (`lcBucket.removeVersion`;
   `docs/differences.md`, "Lifecycle removes an object only as it was
   listed"). "keeps a null version written after the listing, where
@@ -28493,9 +28493,15 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** we filed [#82462](https://tracker.ceph.com/issues/82462)
   on 2026-10-31, whose second case is the noncurrent expiration's removal of
   a null version rewritten after the listing, reproduced on v20.2.4. It does
-  not report the current expiration's, on a suspended bucket. It offers a
-  patch and names no pull request. Its tracker and pull request searches
-  found no earlier report. Status New on 2026-12-22.
+  not report the current expiration's, on a suspended bucket, nor a write whose
+  link is still to come ("[radosgw's null version removal takes the data of a
+  null PutObject that links after
+  it](#radosgws-null-version-removal-takes-the-data-of-a-null-putobject-that-links-after-it)").
+  [#82461](https://tracker.ceph.com/issues/82461) reports
+  that expiration's permanent removal, of the version it listed, and not that
+  the version may be a newer write. #82462 offers a patch and names no pull
+  request, and its tracker and pull request searches found no earlier report.
+  Both are New on 2026-12-22.
 - **Found:** phase 2 Task V8a's review, 2026-10-22; also the phase 2
   lifecycle plan's defect LL-12, whose noncurrent case task C10b closes in
   rgw-go. Derived from the source; reproduced by task C13 (c), 2026-12-22.
@@ -29561,8 +29567,10 @@ Every new entry adds its row to this table, in document order.
   PUT linked last and is listed current. Two requests log such a removal: a
   DeleteObject naming no version on a bucket whose versioning is
   suspended, whose null delete marker replaces the null version, and a
-  DeleteObject of `versionId=null`. Not security-relevant: both requests
-  need write access to the key, and nothing outside it is touched.
+  DeleteObject of `versionId=null`, which the lifecycle's expiration of a
+  null version makes too. Not security-relevant: both requests
+  need write access to the key, no request chooses what the lifecycle
+  expires, and nothing outside the key is touched.
   Unreproduced: derived from the source.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - A null PutObject writes the key's head, which is its OLH head, and
@@ -29608,6 +29616,20 @@ Every new entry adds its row to this table, in document order.
     Its head op then writes the PUT's link, the last, to `olh.info`
     ([rgw_rados.cc:8519-8527](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8519-L8527),
     [rgw_rados.cc:9265-9273](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9265-L9273)).
+  - The lifecycle removes a null version as a DeleteObject of
+    `versionId=null` does: `remove_expired_obj` names an empty instance
+    `null` for a noncurrent version, and for the current one of a bucket
+    whose versioning is suspended, on which the current expiration removes
+    and never marks, so that the lifecycle writes no null delete marker
+    ([rgw_lc.cc:617-621](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L617-L621),
+    [rgw_lc.cc:1189](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L1189) and
+    [rgw_lc.cc:1244](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L1244),
+    [rgw_lc.cc:624-628](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L624-L628),
+    [rgw_lc.cc:1209](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L1209) and
+    [rgw_lc.cc:1264](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L1264)).
+    Its `unmod_since` is not read there ("[radosgw's versioned delete of a
+    named version ignores unmod_since, which its lifecycle relies
+    on](#radosgws-versioned-delete-of-a-named-version-ignores-unmod_since-which-its-lifecycle-relies-on)").
 - **Trigger:** a null PutObject and one of the two deletes on one key, the
   PUT's head write landing before the delete's link or unlink and the
   PUT's link after it, and a replay reading the log after the PUT's link;
@@ -29649,8 +29671,22 @@ Every new entry adds its row to this table, in document order.
   after the PUT's head write but before its link is in the log removes
   it in rgw-go too, after which the PUT's link fails. Pinned in
   `internal/driver/olh_head_test.go` and
-  `internal/driver/delete_versioned_test.go`.
-- **Upstream:** pending; prior art not searched.
+  `internal/driver/delete_versioned_test.go`. Its lifecycle removes no null
+  version, and writes no null delete marker over one, that is not proven to
+  be linked (`lcBucket.listedAs` and `lcBucket.nullLinked`,
+  `internal/driver/lc_actions.go`; `docs/differences.md`, "Lifecycle removes
+  an object only as it was listed").
+- **Upstream:** not filed; prior art for the two requests not searched. Of
+  the lifecycle's removal, read on 2026-12-22:
+  [#82462](https://tracker.ceph.com/issues/82462) reports, in its second
+  case, the noncurrent expiration's removal of a null version a PUT rewrote
+  after the listing. Its PUT was answered, and so had linked, before the
+  removal, which then removed the version it unlinked; here the removal
+  comes first and takes the data of a PUT that links after it.
+  [#82461](https://tracker.ceph.com/issues/82461) reports that the current
+  expiration on a suspended bucket removes the version instead of writing the
+  null delete marker, with no write racing it. With the marker it asks for,
+  the lifecycle would log the removal a DeleteObject naming no version logs.
 - **Found:** phase 2 task V8c, 2026-10-23, checking a candidate the
   versioning plan recorded, widened to `versionId=null` by the task's
   review; derived from the source, not reproduced.
@@ -30825,8 +30861,9 @@ Every new entry adds its row to this table, in document order.
   its attr at once (`finishOLHModification`, `internal/driver/olh.go`), where
   radosgw leaves the attr to expire and its expiry moves the mtime. A null
   version's mtime a radosgw gateway moved stays moved, so rgw-go's lifecycle
-  judges a null version it reads again by its index entry and sends no
-  `x-amz-if-match-last-modified-time` for one (`lcBucket.listedAs` and
+  judges a null version it reads again by its index entry, whose write tag the
+  removal of a pending attr leaves on the head, and never holds its head to
+  an `x-amz-if-match-last-modified-time` (`lcBucket.listedAs` and
   `lcBucket.markCurrent`, `internal/driver/lc_actions.go`), which "writes a
   delete marker over a null current version, though a radosgw gateway's
   removal of a pending attr moved its head's mtime" and its suspended twin
@@ -32055,6 +32092,20 @@ Every new entry adds its row to this table, in document order.
     [cls_rgw.cc:2486-2536](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2486-L2536)).
     The list entry is never that key, so it keeps its pending tag, `exists`
     false and the prepare's meta until the version's unlink removes it.
+  - A completion the reshard guard refuses is sent again by the completion
+    manager's own thread, unordered against the request's link
+    ([rgw_rados.cc:1011-1020](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L1011-L1020) and
+    [rgw_rados.cc:905-929](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L905-L929),
+    [rgw_rados.cc:1052-1061](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L1052-L1061) and
+    [rgw_rados.cc:943-967](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L943-L967)),
+    so one that lands after the link leaves the list entry the same, though
+    the instance entry is completed. The list entry of a null version
+    written again keeps the values of the write before.
+  - A later link of the key lists the version that was current again from
+    its instance entry (`demote_current`,
+    [cls_rgw.cc:1429-1431](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1429-L1431),
+    [cls_rgw.cc:1556-1558](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1556-L1558)),
+    which repairs the list entry of one completed by then.
 - **Impact:** listings stay correct, at one head stat per listing of the
   key for as long as the version exists. The list entry is never
   repaired, and the bucket's header stats count the version only after a
@@ -32073,7 +32124,10 @@ Every new entry adds its row to this table, in document order.
   version"), which "cancels its index prepare
   when its completion fails with a definite answer, so the version's
   removal leaves no index entry" (`internal/driver/put_versioned_test.go`)
-  pins.
+  pins. Its lifecycle ages and acts on the versions radosgw leaves so where
+  it can prove them (`docs/differences.md`, "Lifecycle removes an object only
+  as it was listed"; `internal/driver/lc_same_write_test.go`, "a version
+  linked before its index completion").
 - **Upstream:** pending; prior art not searched.
 - **Found:** phase 2 task C11's second re-review, 2026-10-27, tracing what
   radosgw leaves after a completion the class refuses; registered in C11's
@@ -39237,9 +39291,8 @@ Every new entry adds its row to this table, in document order.
 
 ## radosgw's lifecycle never transitions a version whose attrs were written after its link
 
-- **Kind:** defect, S3-correctness, not security-relevant. Unreproduced
-  on radosgw: derived from the source, and seen on rgw-go, which mirrors
-  it, over its RADOS emulator.
+- **Kind:** defect, S3-correctness, not security-relevant. Reproduced on a
+  running v19.2.7 and v20.2.4.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - An attr write stamps the head one nanosecond past the mtime it read
     (`set_obj_attrs`,
@@ -39275,20 +39328,23 @@ Every new entry adds its row to this table, in document order.
     expiration compares no exact mtime
     ("[radosgw's lifecycle expiration guards its removal with the listed mtime's second alone](#radosgws-lifecycle-expiration-guards-its-removal-with-the-listed-mtimes-second-alone)"),
     so it still expires such a version.
+  - On a rooket cluster of each release, with a lifecycle day of 3 s, two
+    passes after three versions were put, one then given a tag set and one
+    a canned ACL, radosgw's worker had moved the untouched one alone to the
+    rule's storage class, for a Transition of current versions and for a
+    NoncurrentVersionTransition, over versions either gateway wrote. An
+    Expiration and a NoncurrentVersionExpiration acted on all three. The
+    s3-tests test `test_lifecycle_transition_version_tagged_later` shows it.
 - **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** reproduces the transition, and goes further. On a bucket
-  ever versioned each of its lifecycle actions goes on only while the
-  version is the one listed, by its exact mtime (`lcBucket.listedAs`,
+- **rgw-go:** not affected: it transitions such a version, and expires it
+  as radosgw does. It takes a version for the one listed while it is the
+  same write of its data, and an attr write is none (`lcBucket.listedAs`,
   `internal/driver/lc_actions.go`; `transitionListed`,
-  `internal/driver/lc_transition.go`), so after an attr write it neither
-  transitions nor expires the version, where radosgw still expires it.
-  `docs/differences.md`, "Lifecycle removes an object only as it was
-  listed", says the skip is decided afresh at the next pass, which holds
-  only on a bucket never versioned. A numbered plan task will change it.
+  `internal/driver/lc_transition.go`; `docs/differences.md`, "A lifecycle
+  transition moves a version whose attrs were written after its link").
 - **Upstream:** pending.
 - **Found:** the adversarial sweep of versioning and lifecycle,
-  2026-11-21; seen on rgw-go over its emulator on both releases, and
-  derived from the source for radosgw, not reproduced.
+  2026-11-21, by the source; reproduced on a cluster, 2026-12-22.
 
 ## JSONFormattable's decode recurses once per nesting level, and faults at about 16,000
 

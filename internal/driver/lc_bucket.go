@@ -157,6 +157,7 @@ func (p *lcPass) run(ctx context.Context, w *lcWorker, c lcClaim, stopAt time.Ti
 	}
 	if b.versioned {
 		b.relistUnlisted(ctx, rec)
+		defer b.logUnproven(ctx)
 	}
 	archive := s.zone.Zone.TierType == lcTierArchive
 	ops := conf.PrefixMap()
@@ -187,10 +188,57 @@ type lcBucket struct {
 
 	// mu guards changed, the first change to the bucket an action's record
 	// check found, which ends the pass once the rule's pool drains, and
-	// noOLH, the keys leaveKey has logged.
-	mu      sync.Mutex
-	changed error
-	noOLH   map[meta.ObjKey]bool
+	// noOLH, the keys leaveKey has logged, and unproven, withheld and unaged,
+	// what logUnproven logs.
+	mu                         sync.Mutex
+	changed                    error
+	noOLH                      map[meta.ObjKey]bool
+	unproven, withheld, unaged lcLeft
+}
+
+// lcLeft counts what a bucket's pass left, and names the first.
+type lcLeft struct {
+	n     int
+	first meta.ObjKey
+}
+
+// leave counts key in l, one of b's.
+func (b *lcBucket) leave(l *lcLeft, key meta.ObjKey) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if l.n == 0 {
+		l.first = key
+	}
+	l.n++
+}
+
+// logUnproven logs, in one line for the pass however many there are, the
+// versions due that were not proven to be the ones listed (listedAs), the
+// null delete markers withheld (nullLinked) and the versions listed whose
+// mtime nothing told (age), each once a rule. A version the last names is
+// counted again where a page lists it again, which the pager drops only once
+// its age is read. A write during the pass makes one, and the next pass acts
+// on it, but some stay so until a link lists the version again
+// (docs/differences.md, "Lifecycle removes an object only as it was listed"),
+// so a bucket that logs the same at every pass has versions that do not
+// expire.
+func (b *lcBucket) logUnproven(ctx context.Context) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var first meta.ObjKey
+	switch {
+	case b.unproven.n > 0:
+		first = b.unproven.first
+	case b.withheld.n > 0:
+		first = b.withheld.first
+	case b.unaged.n > 0:
+		first = b.unaged.first
+	default:
+		return
+	}
+	slog.InfoContext(ctx, "lifecycle left versions it cannot prove unchanged since their listing", slog.String("bucket", b.c.entry.Bucket),
+		slog.Int("versions", b.unproven.n), slog.Int("null_markers", b.withheld.n), slog.Int("unaged", b.unaged.n),
+		slog.String("key", first.Name), slog.String("instance", first.Instance))
 }
 
 // atPage is the check before each listing page: ctx's end and the claim
@@ -312,6 +360,11 @@ func (b *lcBucket) rule(ctx context.Context, po *lifecycle.PrefixOp) (bool, erro
 		fresh, next = vp.fresh, vp.next
 	}
 	stop, err := b.walk(ctx, p, false, func(rec *op.BucketRecord, res *op.ListObjectsResult) {
+		if b.versioned {
+			for i := range res.Entries {
+				res.Entries[i].Mtime = b.age(ctx, rec, &res.Entries[i])
+			}
+		}
 		listed, at := fresh(res.Entries)
 		entries, states := lcStates(&lister, res.Entries, listed, at, res.Truncated)
 		for i := range listed {
@@ -327,6 +380,69 @@ func (b *lcBucket) rule(ctx context.Context, po *lifecycle.PrefixOp) (bool, erro
 		return true, cerr
 	}
 	return stop, err
+}
+
+// age is the mtime the rules age e by, an entry of a versions listing, and by
+// which they age the version below it, noncurrent since e was written. A
+// version removed too early is lost, so it is not earlier than the mtime of
+// the write e lists, but for one case at the end:
+//   - The index entry holds that mtime where the write completed the entry
+//     before it linked, and a delete marker's holds its own, which its link
+//     gives it.
+//   - An entry with an op pending, or that does not exist, may have linked
+//     before its write completed it. It then has no mtime for good, or the
+//     null version's has the mtime of the write before
+//     (docs/ceph-upstream-bugs.md, "radosgw links a versioned write whose
+//     index completion the class refused, leaving its list entry pending until
+//     the version is removed"), and the mtime of the head, which the listing
+//     answers, is that write's or a later one's. So it is the later of the
+//     two.
+//   - But for the null version, the head's mtime may have been set back to
+//     that of the write before (docs/ceph-upstream-bugs.md, "radosgw's OLH
+//     init, replay and repair set back the mtime of a null write landing after
+//     their read"). So its instance entry is read too, which has the mtime of
+//     the last write that completed it. That is the head's where the entry has
+//     the head's tag or no op pending, and otherwise nothing tells.
+//
+// A version none of them gives an mtime is as young as can be: nothing is
+// removed or moved for its age, nor is the version below it.
+//
+// It is earlier where an attr write followed a set-back of the null version's
+// head: the attr write completes the instance entry from the head's mtime, so
+// both have that of the write before. The write's own is then in the list
+// entry at most, which the link of a newer version overwrites, and the version
+// below goes early, as on radosgw.
+func (b *lcBucket) age(ctx context.Context, rec *op.BucketRecord, e *op.ObjectEntry) time.Time {
+	was := &e.Indexed
+	t := was.Mtime
+	if !e.DeleteMarker && (!was.Exists || len(was.Pending) > 0) {
+		t = later(t, e.Mtime)
+		if e.Key.Instance == "" {
+			en, err := b.p.s.nullDataEntry(ctx, rec, meta.ObjKey{Name: e.Key.Name})
+			switch {
+			case err != nil && !errors.Is(err, radosclient.ErrNotFound):
+				slog.WarnContext(ctx, "lifecycle could not read when a null version was written; nothing is removed for its age", slog.String("bucket", b.c.entry.Bucket),
+					slog.String("key", e.Key.Name), slog.Any("error", err))
+				fallthrough
+			case err != nil, len(en.PendingMap) > 0 && (en.Tag == "" || en.Tag != e.WriteTag):
+				b.leave(&b.unaged, e.Key)
+				return b.w.now()
+			}
+			t = later(t, en.Meta.Mtime)
+		}
+	}
+	if t.Unix() <= 0 {
+		b.leave(&b.unaged, e.Key)
+		return b.w.now()
+	}
+	return t
+}
+
+func later(t, u time.Time) time.Time {
+	if u.After(t) {
+		return u
+	}
+	return t
 }
 
 // lcAll is every entry of es, each at its own index, as a listing without

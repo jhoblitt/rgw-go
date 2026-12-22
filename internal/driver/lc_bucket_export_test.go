@@ -100,3 +100,6 @@ func LCStatesForTest(page, kept []op.ObjectEntry, at []int, truncated bool) []li
 	_, states := lcStates(&l, page, kept, at, truncated)
 	return states
 }
+
+// LCAttrDrift is lcAttrDrift for the external specs.
+const LCAttrDrift = lcAttrDrift
