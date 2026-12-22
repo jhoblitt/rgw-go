@@ -134,6 +134,15 @@ linters:
               desc: "logging is log/slog"
             - pkg: "github.com/rs/zerolog"
               desc: "logging is log/slog"
+        # The signer leaves the query sorted in the request it signed.
+        wire-suites:
+          list-mode: lax
+          files:
+            - "**/test/integration/**"
+            - "**/test/gate/**"
+          deny:
+            - pkg: "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
+              desc: "sign with internal/testutil/signtest, which sends the query as written"
     gomoddirectives:
       # go-ceph comes from the jhoblitt/go-ceph fork until its async
       # completions and op steps land upstream.
