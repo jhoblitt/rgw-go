@@ -2859,8 +2859,9 @@ Found on 2026-12-22 while F54 was written, and run on the emulator on main.
   [v20.2.4](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L1288-L1334)).
   A link through rgw-go that finishes it takes the instance under the old name as the content and
   writes it over the one under the new name. Versioning enabled through the new name since is lost.
-  By reading, so is every other setting, and a reshard's new index layout with it, which would
-  leave the bucket on an index that is gone. A retry of rgw-go's own rename compares the two
+  After a reshard through the new name, so is the new index layout: F54's review ran it on both
+  releases, and the bucket was left on an index that is gone, listing none of its objects. By
+  reading, every other setting goes the same way. A retry of rgw-go's own rename compares the two
   instances first (`retryable`, `sameConfig`); this path does not.
 - **Behaviour:**
   1. A rename that is no retry and finds an instance under both names compares them before anything
@@ -2870,9 +2871,13 @@ Found on 2026-12-22 while F54 was written, and run on the emulator on main.
   2. When they agree, the rename goes on. The bucket keeps the ACL of the instance under the new
      name when that name's entry point already loads it for the new owner; it gets the default ACL
      otherwise.
-  3. `docs/differences.md` states the refusal and the way out: the same configuration set through
-     both names, then the link again. A layout that differs has no such way out, and the text says
-     so and names what an operator does.
+  3. A bucket whose layouts differ is common, as a reshard needs no operator, so a refusal alone
+     would leave the rename unfinished for good. When the new name's entry point already loads its
+     instance for the new owner, and the old instance holds no change since the rename copied it,
+     the link keeps the new instance and only removes the old name. The task shows how it tells
+     that; where it cannot, it refuses.
+  4. `docs/differences.md` states the refusal and the way out: the same configuration set through
+     both names, then the link again.
 - **Specs:** on both releases, against the emulator: radosgw's rename stopped after each of its
   writes, then the link by rgw-go. With versioning, a policy, or the ACL changed through the new
   name; versioning changed through the old; a reshard through the new name; nothing changed.
