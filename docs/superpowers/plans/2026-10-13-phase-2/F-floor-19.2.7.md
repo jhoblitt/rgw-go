@@ -2880,6 +2880,37 @@ Found on 2026-12-22 while F54 was written, and run on the emulator on main.
 - **s3-tests (PP-19):** none: the state needs a stopped radosgw-admin.
 - **Depends on:** F54 merged, which changes the same link. **PR:** one. **Brief:** about 25 lines.
 
+### Task F56: frontend, a header value ends where its last character does
+
+Found on 2026-12-22 by F51's second review, and run against rgw-go; older than F51.
+
+- **Layer:** frontend. **Cluster:** for the s3-tests run and one probe.
+- **Files:** `internal/frontend`, where a request reaches the handlers; its specs;
+  `docs/differences.md`.
+- **Security boundary:** the frontend; adversarial review applies (PP-14).
+- **Why.** net/http joins a continuation line to its value with a space, a blank one included, so a
+  value followed by a blank continuation line reaches the handlers with a space at its end. A PUT
+  with `If-None-Match: *` sent so answers 200 and replaces the object, where `*` alone answers 412.
+  radosgw at v19.2.7 and v20.2.4 answered 412 to the SigV4 form on a cluster. The SigV2 and unsigned
+  forms were not run there. F51 refuses the form when the header is signed.
+- **Behaviour:**
+  1. A handler sees every header value without spaces or tabs at either end, however the request
+     spelled it. White space inside a value stays as it is.
+  2. The trim comes before the signature is checked. A signed value that differs from its canonical
+     form at its ends alone is then served by its trimmed value, as radosgw serves it, and F51's
+     refusal is left for the runs inside a value. F51's specs, its `docs/differences.md` entry and
+     the registry text change with it.
+  3. A request without a continuation line costs no allocation more.
+  4. Trailers of an aws-chunked body are not this task's: F51's specs pin them.
+- **Specs:** through the frontend on a loopback port: `If-None-Match: *`, `If-Match`, `Range` and a
+  copy source, each with a blank continuation line of spaces and of tabs, under SigV4, SigV2 and
+  no signature; a repeated header; a value of white space alone. Deliberate breaks: the trim
+  skipped, limited to spaces, and moved behind the signature check.
+- **s3-tests (PP-19):** a raw PUT over an object with `If-None-Match: *` and a blank continuation
+  line answers 412 and leaves the object. The probe on radosgw decides whether it needs a marker.
+- **Depends on:** F51 merged; F31 merged, which changes the same frontend. **PR:** one.
+  **Brief:** about 20 lines.
+
 ## Order
 
 | Wave | Tasks | Waits for |
@@ -2898,6 +2929,7 @@ Found on 2026-12-22 while F54 was written, and run on the emulator on main.
 | late sweep | F53 | F52 merged; not beside a V task that changes the OLH steps |
 | late sweep | F54 | F52 merged; not beside F53, which changes the same removal |
 | late sweep | F55 | F54 merged, which changes the same link |
+| late sweep | F56 | F51 and F31 merged |
 
 F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
 controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so
