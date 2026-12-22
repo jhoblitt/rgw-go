@@ -608,6 +608,7 @@ its checks against the source at a named tag.
 | [cls_rgw's bi_list for one name can end before the name's instance entries](#cls_rgws-bi_list-for-one-name-can-end-before-the-names-instance-entries) | pending | pending | ✓ |
 | [cls_rgw's bi_list goes back to the instance entries from a non-ASCII marker](#cls_rgws-bi_list-goes-back-to-the-instance-entries-from-a-non-ascii-marker) | [#74207](https://tracker.ceph.com/issues/74207), [#74538](https://tracker.ceph.com/issues/74538), [#74539](https://tracker.ceph.com/issues/74539) | [ceph/ceph#66623](https://github.com/ceph/ceph/pull/66623), [ceph/ceph#73217](https://github.com/ceph/ceph/pull/73217) |  |
 | [radosgw's bucket purge on a record from before versioning leaves the OLH heads behind](#radosgws-bucket-purge-on-a-record-from-before-versioning-leaves-the-olh-heads-behind) | none | none | ✓ |
+| [radosgw answers 200 to an overwrite it dropped for an attribute write of the old object](#radosgw-answers-200-to-an-overwrite-it-dropped-for-an-attribute-write-of-the-old-object) | [#83523](https://tracker.ceph.com/issues/83523) | [ceph/ceph#74317](https://github.com/ceph/ceph/pull/74317) |  |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -39668,3 +39669,72 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** none: unreproduced on a running release.
 - **Found:** plan task F52, looking for radosgw's form of rgw-go's own defect,
   2026-12-22.
+
+## radosgw answers 200 to an overwrite it dropped for an attribute write of the old object
+
+- **Kind:** defect; lost write. Reproduced on a stock v20.2.6. Prior art: an
+  open upstream fix names the case.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - A write of a key that exists reads its head, and
+    `prepare_atomic_modification` compares the `user.rgw.idtag` it read in
+    the head write's op
+    ([rgw_rados.cc:6731-6735](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6731-L6735),
+    [rgw_rados.cc:7345-7349](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7345-L7349)).
+  - `set_attrs`, which stores tags, an ACL, a retention and a legal hold,
+    gives the head a fresh `user.rgw.idtag` and leaves its data
+    ([rgw_rados.cc:6850-6862](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6850-L6862),
+    [rgw_rados.cc:7464-7476](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7464-L7476)).
+    One that lands between the read and the head write so fails the compare
+    with ECANCELED. An OLH's first modification of a plain object changes the
+    tag too (`olh_init_modification_impl`).
+  - `_do_write_meta` goes to `done_cancel` on that: it cancels the index
+    entry, sets `meta.canceled` and, for a write without conditions or with
+    `If-Match: *`, returns 0
+    ([rgw_rados.cc:3401-3435](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L3401-L3435),
+    [rgw_rados.cc:3522-3556](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3522-L3556)).
+    The comment there reasons that another writer replaced the object, which
+    here none did.
+  - A write without conditions reads no head at first: it tries an exclusive
+    create, which a key that exists refuses, and only its second pass reads
+    the head and compares its tag. The window is that pass's index prepare,
+    one round trip, whatever the object's size.
+  - A write whose `If-Match` names an ETag returns the ECANCELED as an error,
+    though the attribute write left the ETag as it was
+    ([#80906](https://tracker.ceph.com/issues/80906)).
+  - Reproduced on a disposable cluster with a stock v20.2.6 radosgw and no
+    delay injected, one client overwriting a key and reading it back after
+    each 200, another changing its attributes in a loop. Every overwrite was
+    answered 200.
+
+    | Overwrite | Attribute write | Bucket | Overwrites | Lost |
+    | --- | --- | --- | --- | --- |
+    | PutObject | PutObjectTagging | unversioned | 2167 | 211 |
+    | PutObject | PutObjectTagging, by a user allowed only to tag | unversioned | 1445 | 158 |
+    | PutObject | PutObjectAcl | unversioned | 1002 | 31 |
+    | CopyObject | PutObjectTagging | unversioned | 816 | 54 |
+    | CompleteMultipartUpload | PutObjectTagging | unversioned | 430 | 3 |
+    | PutObject | PutObjectTagging | suspended | 1206 | 124 |
+    | PutObject | none | unversioned | 1875 | 0 |
+    | PutObject | PutObjectTagging | enabled | 503 | 0 |
+- **Trigger:** a PutObject, CopyObject or CompleteMultipartUpload over an
+  existing object, and an attribute write of that object, by any user allowed
+  to make one, whose head op lands between the overwrite's head read and its
+  head write. The bucket is unversioned, or suspended with the null version
+  overwritten.
+- **Impact:** the overwrite is answered 200, with the new ETag, and its data
+  is discarded. The key keeps the old object. A completed upload is gone, its
+  parts left in the data pool under no name ("A CompleteMultipartUpload that
+  loses its head write's race leaks its parts").
+- **Releases:** reproduced on v20.2.6; v19.2.7 and v20.2.4 from the source.
+- **rgw-go:** had the same defect, shown on its RADOS emulator, and does not
+  reproduce it: a refused head write is sent again unless another write's data
+  or a new object lock is there (`writeMeta`, `internal/driver/headwrite.go`;
+  `docs/differences.md`, "An overwrite is not lost to a change that leaves the
+  old object's data").
+- **Upstream:** [#83523](https://tracker.ceph.com/issues/83523) (Fix Under
+  Review) reports it for a lifecycle transition and `radosgw-admin object
+  rewrite`. Its fix, [ceph/ceph#74317](https://github.com/ceph/ceph/pull/74317),
+  open on 2026-12-22, names an attribute write too: a write whose head was
+  replaced by one with an older mtime is sent again, up to three times, then
+  answers 503. We have filed nothing.
+- **Found:** plan task V44, from the review of rgw-go's own fence, 2026-12-22.
