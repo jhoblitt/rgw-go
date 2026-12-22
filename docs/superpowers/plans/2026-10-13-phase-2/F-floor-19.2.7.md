@@ -2845,6 +2845,41 @@ on main as well as on F52's branch.
   radosgw's failed rename gets the purge by the old name.
 - **Depends on:** F52 merged, all three of its parts. **PR:** one. **Brief:** about 25 lines.
 
+### Task F55: driver, a link that finishes radosgw's rename keeps the new name's configuration
+
+Found on 2026-12-22 while F54 was written, and run on the emulator on main.
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `moveBucket` and `retryable` (`internal/driver/bucketadmin.go`); their specs;
+  `docs/differences.md`.
+- **Security boundary:** no: only an admin's link reaches it.
+- **Why.** radosgw's rename that stops after it wrote the new entry point leaves an instance under
+  each name, and clients of both names go on writing
+  ([v19.2.7](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L1137-L1183),
+  [v20.2.4](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L1288-L1334)).
+  A link through rgw-go that finishes it takes the instance under the old name as the content and
+  writes it over the one under the new name. Versioning enabled through the new name since is lost.
+  By reading, so is every other setting, and a reshard's new index layout with it, which would
+  leave the bucket on an index that is gone. A retry of rgw-go's own rename compares the two
+  instances first (`retryable`, `sameConfig`); this path does not.
+- **Behaviour:**
+  1. A rename that is no retry and finds an instance under both names compares them before anything
+     is written. The owner, the ACL, the bucket's own name and the versions may differ, as radosgw's
+     rename changes those. Any other difference, the index layout included, answers 409
+     ConcurrentModification with nothing written, as a retry's does.
+  2. When they agree, the rename goes on. The bucket keeps the ACL of the instance under the new
+     name when that name's entry point already loads it for the new owner; it gets the default ACL
+     otherwise.
+  3. `docs/differences.md` states the refusal and the way out: the same configuration set through
+     both names, then the link again. A layout that differs has no such way out, and the text says
+     so and names what an operator does.
+- **Specs:** on both releases, against the emulator: radosgw's rename stopped after each of its
+  writes, then the link by rgw-go. With versioning, a policy, or the ACL changed through the new
+  name; versioning changed through the old; a reshard through the new name; nothing changed.
+  Deliberate breaks: the comparison skipped; the layout left out of it; the default ACL always.
+- **s3-tests (PP-19):** none: the state needs a stopped radosgw-admin.
+- **Depends on:** F54 merged, which changes the same link. **PR:** one. **Brief:** about 25 lines.
+
 ## Order
 
 | Wave | Tasks | Waits for |
@@ -2862,6 +2897,7 @@ on main as well as on F52's branch.
 | late sweep | F52 | C13's uncached recheck merged; not beside V28, which adds to the same store interface |
 | late sweep | F53 | F52 merged; not beside a V task that changes the OLH steps |
 | late sweep | F54 | F52 merged; not beside F53, which changes the same removal |
+| late sweep | F55 | F54 merged, which changes the same link |
 
 F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
 controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so
