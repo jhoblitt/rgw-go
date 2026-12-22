@@ -8537,7 +8537,49 @@ differ, rgw-go does the following.
     half-applied. A fence that finds the head gone means that remover's head
     removal landed first: the reader cancels nothing, links nothing and
     drops the record, and the remover's completion removes the instance
-    entry. A fence that loses its compare to another write fences as well.
+    entry. A fence that loses its compare wrote nothing, as something moved
+    the tag since the reader read the head. A named version's head is
+    removed whole, so a write moved it, which refuses the remover as the
+    fence would, and the reader goes on to the cancel. The null version's
+    head, the OLH head, outlives its data, so the reader reads it again: a
+    head that holds no null data was taken by a removal whose completion is
+    still to land, and the reader cancels nothing and drops the record as
+    for a head gone; one that holds null data carries a tag no remover of a
+    DEL the reader read can hold, and the reader goes on to the cancel, with
+    no fence of its own.
+  - A head a recorded multipart completion wrote is not fenced, and nothing
+    pending on its entry is canceled: the reader logs that it leaves the
+    version, leaves its record unclaimed and lists nothing, for a later
+    pass (`recordedCompletionHeld`,
+    `internal/driver/mp_abort.go`). For the null version, whose head is the
+    key's own, the write tag a completion froze on its meta object is the
+    only thing that says the completion took effect, and the exit the next
+    bullet names is not open: the abort judges the null version by the head's
+    tag too, and then refuses while a version of the key names the upload's
+    parts, so a fence would leave the upload with neither a retry nor an
+    abort. The reader asks that of the head rather than of the head's
+    manifest: it lists the key's uploads and reads each meta object, since a
+    part sent again, which is what a client's retry of it sends, is written
+    under a fresh random prefix rather than the upload's id and, for a
+    one-part upload, that prefix becomes the completed head's whole one, so
+    the upload cannot be read back out of the manifest. The listing is read
+    to its end, however many pages the key's own uploads fill, and the head
+    is fenced once no record among them carries its tag. That walk judges
+    the head as the reader read it before the walk, and a completion can
+    land its own head meanwhile, so the fence compares the tag judged, in
+    its own op, and never lands on that completion's head. The reader then
+    cancels with no fence, as above, and lists the version, so the
+    completion's retry links and its abort is still open, and a null write
+    landing inside every pass does not hold the repair off. The fence on a
+    head a completion wrote waits for a pass after the upload's abort has
+    removed the meta object, or after another write of the null version has
+    replaced the head's tag. The upload's retry does not release it while
+    the DEL is pending: its link gives way to that DEL, so it answers 500
+    and keeps the meta object. Where the bucket carries an
+    `AbortIncompleteMultipartUpload` rule, lifecycle's expiration of
+    incomplete uploads aborts the upload, which bounds the wait. A purge
+    fences whatever wrote the head: it removes the bucket with its uploads,
+    and a version left stored would outlive it.
   - What the fence costs is every other rgw-go request that still holds the
     version's pre-fence write tag, which it refuses as an attribute write of
     that version refuses them: a read of the version's head bytes answers
@@ -14159,13 +14201,18 @@ does the following.
     head's null data for the null version, and links nothing once it is
     gone.
 
-  A write's own first link is not among them. A named version's needs
-  neither the wait nor the compare, as no client knows its id before the
-  link. A null write's, a PutObject's, a CopyObject's of the null version
-  onto itself and a CompleteMultipartUpload's first link, links with no
-  entry to compare, and a delete naming `versionId=null` can land in its
-  window on rgw-go alone (entry "A versioned write whose version a delete
-  removes before its link succeeds").
+  A write's own first link is among them for the null version alone. A
+  named version's needs neither the wait nor the compare, as no client
+  knows its id before the link. The first link of a write of the null
+  version, a PutObject's, a CopyObject's of the null version onto itself
+  and a CompleteMultipartUpload's own, reads the null data's entry after
+  its index completion and compares it in its link, and waits the same
+  bound: its head write replaces the data on the key's OLH head, so a
+  delete naming `versionId=null`, a null delete marker and lifecycle's
+  expiration of the current version can each be removing what it replaced.
+  Its answers are its own, and like every other linker it cancels no DEL,
+  whatever its age (entry "A versioned write whose version a delete removes
+  before its link succeeds").
 
   A linker that gives way answers as its give-way to a logged removal does:
   the relist links nothing and its delete answers ConcurrentModification;
@@ -14190,11 +14237,10 @@ does the following.
   written that radosgw does not write: the compares are steps in the link's
   own op, the waits only read, and the records go to rgw-go's own object.
   radosgw's links carry neither the wait nor the compare, and its replay
-  compares nothing, so on a mixed fleet the window stays for its links as
-  for an rgw-go null write's first link: its PutObject naming a version's
-  id leaves the version listed, current, with no head,
-  and the OLH naming it once the next replay runs; its transition leaves the
-  version listed with no head, and notified.
+  compares nothing, so on a mixed fleet the window stays for its links: its
+  PutObject naming a version's id leaves the version listed, current, with
+  no head, and the OLH naming it once the next replay runs; its transition
+  leaves the version listed with no head, and notified.
 
   On a mixed fleet, rgw-go cannot change radosgw's side:
   - radosgw's replay removes the version whenever it has read the removal,
@@ -14389,23 +14435,83 @@ does the following.
   records itself on the meta object before its head write").
 
   The delete can also land inside the null write's window, its removal's
-  prepare after the write's index completion and its index completion
-  after the write's link. The write's link is `setOLH` with no entry to
-  compare (`internal/driver/put_versioned.go`), unlike the linkers of a
-  version written before (entry "A replay keeps a version a link lists
-  again after it read the log"), and the class's link takes the entry the
-  prepare left in place, as it never reads its `exists`. The write answers
-  success, its replay dropping the removal as one a later link follows;
-  the removal, past its compare, takes the OLH head's null data and the
-  entry; the delete answers success. That leaves the key listed with the
-  null version current over no data, the OLH naming it, and a stat of the
-  key answers that it exists, with size 0 and no ETag. With versioning
-  enabled again a PutObject of the key fails NoSuchKey and leaves the key
-  as it was; a null PutObject under suspension succeeds and leaves two list
-  entries for the null version, both flagged current. A delete naming
-  `versionId=null` reaches it on rgw-go alone; the null delete marker and
-  lifecycle's expiration remove the null data through the same removal.
-  Task V33 changes it.
+  prepare after the write's index completion and its index completion after
+  the write's link. The class's link takes the entry the prepare left in
+  place, as it never reads its `exists`, so a link there lists a version
+  the completion then takes from under its list entry. The first link of a
+  write of the null version therefore waits for a removal of the null data
+  and gives way to it (`linkNull`,
+  `internal/driver/put_versioned.go`), as the linkers of a version written
+  before do (entry "A replay keeps a version a link lists again after it
+  read the log"): each round reads the null data's entry after the write's
+  own index completion and compares it in the link's op, so a prepare
+  landing after the read refuses the link with nothing linked and the next
+  round reads its DEL, and a DEL pending on the entry is waited out within
+  the same bound, 318-635 ms across the rounds. A pending op of any other
+  kind is no reason to wait. The wait ends in one of three ways:
+  - the DEL is gone and the entry and the head still hold the write, the
+    removal canceled: the write links, as it would have without it;
+  - the version is gone, `versionTaken`'s test above: success with nothing
+    linked and nothing removed, the OLH naming what the delete made current
+    and the write's tails the delete's;
+  - a DEL is still pending: 503 SlowDown with nothing linked, as a delete
+    whose removal was deferred past its bound answers (`removeKept`), and
+    the client may send the write again. The write is not answered success
+    there: the version is not gone, and a remover that stopped would leave
+    an acknowledged write stored and unlisted. Its data stays as the
+    removal leaves it, and the version is recorded as a stalled removal
+    under that DEL's prepare tag, so a write answered 503 may be listed
+    later, once the record's consumer lists its version again (entry
+    "Lifecycle and a bucket delete list again a version a replay left
+    unlisted").
+
+  The link cancels no DEL itself, whatever its age, so a removal whose
+  remover stopped after its prepare holds the key's null writes until the
+  record's consumer clears it: a write sent again answers 503 again, and the
+  pass that cancels the DEL and lists the version is what lets a write link
+  (entry "Lifecycle and a bucket delete list again a version a replay left
+  unlisted"). What drives that pass bounds the refusal, and on a bucket with
+  no lifecycle configuration that is a bucket delete, which runs it once the
+  bucket's listing reads empty, as that entry says. Where the head was
+  written by a null CompleteMultipartUpload answered 503, the pass cancels
+  nothing while that upload's record names the head it reads. The upload's
+  retry does not end that: it answers 500 for as long as the DEL is pending.
+  Its abort does, and so does a null PutObject or CopyObject, which answers
+  503 itself but replaces the head's tag: the next pass then cancels the DEL
+  and lists the version, and the null write after it links. radosgw answers
+  the write 200 in all of these and leaves the state described below. A
+  write cannot judge the DEL itself. Its stamp is the OSD's clock and the
+  write's mtime the gateway's, so under skew a live removal's DEL, whose
+  remover its own head write does not refuse, is the one it would cancel,
+  and the remover would then take the data from under the version this link
+  went on to list; and it cannot fence that remover first, as the record's
+  consumer does, because a fresh write tag on the key's OLH head is what
+  leaves a recorded multipart completion of the key with no retry and no
+  abort.
+
+  Two other states keep the answer the write has today. An entry gone, at
+  the first read or after the wait, while the head still holds the write is
+  still 404 NoSuchKey. An entry that exists and does not exist, with no DEL
+  pending on it, the placeholder a completed DEL leaves while another
+  writer's op is pending, answers 503 SlowDown with nothing recorded, there
+  being no removal to name: the write's data stays on the head unlisted, a
+  stat of the key answers the previous write's entry and a read its bytes,
+  and a later write or delete of the key clears it. Rounds that keep losing
+  their compare to other writers of the entry end at 100 with UnknownError,
+  500, as a relink's rounds do. A conditional write of the null version
+  follows the same rule, its link carrying no condition (above). A named
+  version's first link is unchanged.
+
+  radosgw's write links with neither the wait nor the compare, and so
+  reaches what this closes: the key listed with the null version current
+  over no data, the OLH naming it, and a stat of the key answering that it
+  exists, with size 0 and no ETag; with versioning enabled again a
+  PutObject of the key fails NoSuchKey and leaves the key as it was, and a
+  null PutObject under suspension succeeds and leaves two list entries for
+  the null version, both flagged current. A delete naming `versionId=null`
+  reaches the window on rgw-go as on radosgw; the null delete marker and
+  lifecycle's expiration of the current version remove the null data
+  through the same removal.
 
   A delete that carries conditions on the version it replaces has no
   write-first order: If-Match, `x-amz-if-match-size` or

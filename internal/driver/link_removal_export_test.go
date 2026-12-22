@@ -21,10 +21,16 @@ func (s *Store) KeepCurrentForTest(ctx context.Context, rec *op.BucketRecord, ke
 	return (&lcBucket{p: newLCPass(s), versioned: true}).keepCurrent(ctx, rec, key)
 }
 
-// FenceHeadForTest is fenceHead, the fence a reader gives the remover of
-// key's version before it cancels its DEL, for the external specs.
+// FenceHeadForTest is fenceHead of key's head as it reads it, the fence a
+// reader gives the remover of key's version before it cancels its DEL, for the
+// external specs.
 func (s *Store) FenceHeadForTest(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (bool, error) {
-	return s.fenceHead(ctx, rec, key)
+	st, err := s.readOLHHead(ctx, rec, key)
+	if err != nil {
+		return false, err
+	}
+	gone, _, err := s.fenceHead(ctx, rec, key, st)
+	return gone, err
 }
 
 // WriteRecordForTest sets key's record to one naming removals, by the tag

@@ -490,17 +490,18 @@ func (s *Store) unlistedAfter(ctx context.Context, pool radosclient.Pool, oid, a
 // reader's claim is younger than settle. The reader then fences the remover
 // of each DEL pending on its data entry past the shard's tag timeout and
 // cancels the DEL, a removal whose remover stopped after its prepare, to
-// which the relist would give way (clearStaleRemovals, linkEntry); a fence
-// that finds the head gone has the record removed and nothing linked, and
-// while a younger DEL is pending the reader gives its claim back, logged, and
-// lists nothing, for the next pass. It then goes through the relist a refused
+// which the relist would give way (clearStaleRemovals, linkEntry); a version
+// found gone there has its record removed and nothing linked, and while a
+// younger DEL is pending, or a recorded multipart completion's head stands
+// unfenced, the reader gives its claim back, logged, and lists nothing, for
+// the next pass. It then goes through the relist a refused
 // removal runs (runRelist): relistNull for the null version, relistVersion
 // for a named one, under the OLH tag its record carries. The record of a
 // version the relist listed loses the refused and the stalled removals it
 // named when claimed, the latter's DELs canceled or gone by then, and is
 // removed once it names no other (takeListed); one whose relist did not list
-// it, or that a young DEL held, gets its unclaimed record back for the next
-// reader, logged; both run, with the read before them, whatever ctx does, as
+// it, or that a young DEL or a completion's head held, gets its unclaimed
+// record back for the next reader, logged; both run, with the read before them, whatever ctx does, as
 // the relist does. Each removal or rewrite compares the record as last read
 // or written, so one a later replay wrote in between stays. A record that
 // does not parse is removed, logged. No relist starts once stop reports true
@@ -573,17 +574,17 @@ func (s *Store) settleUnlisted(ctx context.Context, rec *op.BucketRecord, pool r
 	if !ok {
 		return false
 	}
-	young, gone, cerr := s.clearStaleRemovals(context.WithoutCancel(ctx), rec, key, purge)
+	left, cerr := s.clearStaleRemovals(context.WithoutCancel(ctx), rec, key, purge)
 	switch {
 	case cerr != nil:
 		slog.WarnContext(ctx, "could not cancel the stale removals pending on a version a replay left unlisted; the next pass tries again", append(attrs, slog.Any("error", cerr))...)
 		s.swapRecord(context.WithoutCancel(ctx), rec, pool, oid, e.k, claimed, e.v)
 		return false
-	case gone:
+	case left == versionGone:
 		s.removeRecord(context.WithoutCancel(ctx), rec, pool, oid, e.k, claimed)
 		return false
-	case young:
-		leftToRemoval(ctx, attrs)
+	case left != removalsCleared:
+		leftToRemoval(ctx, left, attrs)
 		s.swapRecord(context.WithoutCancel(ctx), rec, pool, oid, e.k, claimed, e.v)
 		return false
 	}
@@ -619,9 +620,10 @@ func (s *Store) settleUnlisted(ctx context.Context, rec *op.BucketRecord, pool r
 // would have stayed had no DEL been there for keepCurrent's link to give way
 // to. The reader claims the record, fences the DELs' removers and cancels
 // each DEL past the shard's tag timeout, or any with purge
-// (clearStaleRemovals), dropping the record with nothing linked when the
-// fence finds the head gone, and, while a younger DEL is pending, gives its
-// claim back, logged, linking nothing. Otherwise, when the OLH entry read
+// (clearStaleRemovals), dropping the record with nothing linked when that
+// finds the version gone, and, while a younger DEL is pending or a recorded
+// multipart completion's head stands unfenced, gives its claim back, logged,
+// linking nothing. Otherwise, when the OLH entry read
 // under the claim still names the version under the OLH tag the record holds,
 // it runs keepCurrent's own link under that tag, which lists the version
 // current again unless the entry names another since or the version is
@@ -647,17 +649,17 @@ func (s *Store) settleListed(ctx context.Context, rec *op.BucketRecord, pool rad
 		return
 	}
 	dctx := context.WithoutCancel(ctx)
-	young, gone, err := s.clearStaleRemovals(dctx, rec, key, purge)
+	left, err := s.clearStaleRemovals(dctx, rec, key, purge)
 	switch {
 	case err != nil:
 		slog.WarnContext(ctx, "could not cancel the stale removals pending on a version a linker gave way to; the next pass tries again", append(attrs, slog.Any("error", err))...)
 		s.swapRecord(dctx, rec, pool, oid, e.k, claimed, e.v)
 		return
-	case gone:
+	case left == versionGone:
 		s.removeRecord(dctx, rec, pool, oid, e.k, claimed)
 		return
-	case young:
-		leftToRemoval(ctx, attrs)
+	case left != removalsCleared:
+		leftToRemoval(ctx, left, attrs)
 		s.swapRecord(dctx, rec, pool, oid, e.k, claimed, e.v)
 		return
 	}
@@ -685,11 +687,17 @@ func (s *Store) settleListed(ctx context.Context, rec *op.BucketRecord, pool rad
 }
 
 // leftToRemoval logs a reader that leaves a recorded version, linking nothing,
-// to a DEL on its data entry younger than the shard's tag timeout, a removal
-// that may still be live: a purge then leaves the version's head and tails
-// with the bucket gone, and a lifecycle pass or a bucket delete acts on it at
-// a later one.
-func leftToRemoval(ctx context.Context, attrs []any) {
+// and why. At removalsHeld a recorded multipart completion wrote the version's
+// head, and its DELs stay whatever their age until the upload is aborted or
+// the head replaced. At removalsYoung a DEL on its data entry is younger than
+// the shard's tag timeout, a removal that may still be live: a purge then
+// leaves the version's head and tails with the bucket gone, and a lifecycle
+// pass or a bucket delete acts on it at a later one.
+func leftToRemoval(ctx context.Context, left staleRemovals, attrs []any) {
+	if left == removalsHeld {
+		slog.InfoContext(ctx, "a recorded multipart completion wrote the head of a recorded version; it leaves the version and the removals pending on it until the upload is aborted or the head replaced", attrs...)
+		return
+	}
 	slog.WarnContext(ctx, "a removal younger than the tag timeout is pending on a recorded version; it leaves it", attrs...)
 }
 
