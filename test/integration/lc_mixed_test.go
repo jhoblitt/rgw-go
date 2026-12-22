@@ -244,8 +244,15 @@ var _ = Describe("the mixed lifecycle gate", Ordered, ContinueOnFailure, Label("
 		claims := map[string]int{}
 		for _, b := range buckets {
 			for i, s := range b.starts {
+				// radosgw stamps a claim with a clock reading it took before
+				// it read the entry, and judges the day with a later one, so
+				// a stamp can fall a second short of the day
+				// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L2290,
+				// https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L2153,
+				// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L2355,
+				// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L2217).
 				if i > 0 {
-					Expect(s-b.starts[i-1]).To(BeNumerically(">=", uint64(day/time.Second)), "%s claimed twice in a day: %v", b.name, b.starts)
+					Expect(s-b.starts[i-1]).To(BeNumerically(">=", uint64(day/time.Second)-1), "%s claimed twice in a day: %v", b.name, b.starts)
 				}
 				if i < len(b.starts)-1 {
 					Expect(b.done).To(HaveKey(s), "%s's pass of %d, which never completed: %v", b.name, s, b.starts)
