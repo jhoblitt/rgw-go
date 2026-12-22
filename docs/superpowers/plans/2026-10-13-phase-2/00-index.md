@@ -34,7 +34,7 @@ The set's files:
 
 | File | Unit | Tasks |
 |---|---|---|
-| `00-index.md` | this index, and the shared tasks S1 to S30 | 30 |
+| `00-index.md` | this index, and the shared tasks S1 to S31 | 31 |
 | `V-versioning.md` | the OLH protocol, versioned ops, ListObjectVersions, MFA delete | V0-V35 |
 | `L-object-lock.md` | object lock: configuration, retention, legal hold, enforcement | L1-L5b |
 | `C-lifecycle.md` | lifecycle configuration and the worker | C1-C19 |
@@ -1643,6 +1643,50 @@ Found by S22's measurements on 2026-12-22, on main, and numbered here (PP-12).
   radosgw logs.
 - **Depends on:** S22. **PR:** one. **Brief:** about 25 lines.
 
+### Task S31: an Allow reads a key's presence and its spelling as Amazon S3 does too
+
+Found by S27's review on 2026-12-22, on main, and numbered here (PP-12). Mechanism only.
+
+- **Layer:** policy and authz. **Files:** an Allow's evaluation (`internal/policy/condition.go`,
+  `internal/policy/statement.go`), the mark of a key radosgw adds empty (`internal/policy/env.go`,
+  `internal/authz/env.go`); their specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+  **Cluster:** for the s3-tests run.
+- **Security boundary:** authorization; adversarial review applies (PP-14).
+- **Why.** An Allow keeps radosgw's evaluation, which grants two kinds of request its condition
+  leaves out. A Deny already reads both kinds as Amazon S3 does; S27 did so for an Allow's `Null`
+  value on Squid alone.
+  - The empty key. radosgw adds `s3:x-amz-acl` empty to the check of a PutObject that sends no ACL.
+    An Allow on the key's presence then holds: `Null` `false` on Tentacle, run on memstore, and by
+    the same reading `StringLike` `*` on both releases. The object gets the private ACL.
+  - The key's case. An Allow finds a key only as the policy spells it, so on both releases one on
+    `S3:X-Amz-Acl` under `Null` `true`, `StringEqualsIfExists` or `ForAllValues:StringEquals`
+    `private` holds for a PutObject and a CreateMultipartUpload that send `x-amz-acl: public-read`.
+    On memstore, with that Allow as the only grant, the object is stored public. The same holds for
+    any key a request carries.
+- **Decision:** both are refused, though a radosgw in the same zone serves them. Reason: where the two
+  readings of a policy differ, rgw-go takes the one that grants less, as in S25 and S27. The two parts
+  are separate PRs (PP-13).
+- **Behaviour:**
+  1. An Allow's conditions hold only where they hold on radosgw's environment and also with each
+     key `MarkUnsent` names absent, read as Amazon S3 reads an absent key: a negated operator holds
+     there. Reading it as radosgw does would refuse the plain PutObject under `StringNotEquals`
+     `public-read`, which both serve.
+  2. An Allow's condition on a key the request holds only in another case holds only where Amazon
+     S3's answer over that key's values holds too; where the IAM User Guide gives none, it does not.
+     Several spellings must each hold.
+  3. No request radosgw refuses is granted, and a Deny, `Pass` and `IsPublic` do not change.
+- **Specs:** per release, through the handler: each operator family on the empty key and on the key in
+  another case, for PutObject, CopyObject, CreateMultipartUpload, UploadPart, CompleteMultipartUpload
+  and the ACL operations; bucket and identity policies; a PutObject with no ACL under `StringNotEquals`
+  `public-read`, still served; a comparison of generated policies with main in which no answer grants
+  more. Deliberate breaks: either reading skipped, and radosgw's absent-key rule used in Behaviour 1.
+- **s3-tests (PP-19):** an Allow under `Null` `s3:x-amz-acl` `false` refuses a PutObject that sends no
+  ACL (Tentacle's radosgw serves it), and one under `S3:X-Amz-Acl` `Null` `true` refuses one that sends
+  `public-read` (both serve it). The runs decide the known-differences lines.
+- **Exclusions and registry:** `docs/differences.md`, the entries on a Deny's condition and on key
+  case; `docs/ceph-upstream-bugs.md`, the Allow's side of the empty-key and case entries.
+- **Depends on:** S27. **PRs:** two. **Brief:** about 45 lines.
+
 ## Order
 
 1. **Before any phase 2 task:** unit F, the floor bump, then the deferred benchmark run on v19.2.7 and v20.2.4 (spec §9), then S1, S2 and S3 in parallel, S4 once S1 lands, S5 at once, S6 once V2 lands, S7 once V10, BC-17, BC-23, BC-10 and BC-28a land, S8 and S11 at once, S9 and S10 once L7 lands, S12 once S8 lands, S13 once S12 lands, S14 once S9 lands, S15 and S16 once S13 lands, S17 and S18 once S14 lands, S19 once WP-31 lands, S20, S21, S22, S23, S25 and S26 at once, S24 once S16 and S19 land, S27 once S15 lands, and S28 at once, apart from any open task that changes `internal/acl`.
@@ -1654,6 +1698,7 @@ Found by S22's measurements on 2026-12-22, on main, and numbered here (PP-12).
    - F33, F34, F35, S28 and WP-38, numbered on 2026-11-28 from the fuzz runs of 2026-11-21 to 2026-11-28, wait for no wave and start at once; S28 merges apart from any open task that changes `internal/acl`. The same runs added three forms to F21 and a measurement to S22.
    - S29, numbered on 2026-12-22 from S20's review, waits for S20 and V42.
    - S30, numbered on 2026-12-22 from S22's measurements, waits for S22.
+   - S31, numbered on 2026-12-22 from S27's review, waits for S27.
    - F36, F37 and F38, numbered on 2026-11-29 from the rados-formats fuzz run's remaining findings, wait for no wave either; F38 is an audit of the class F37 belongs to and follows F37's fix.
 3. **The hot-file rule** (PP-5, settled after the whole-plan review). Where two tasks only add a field, a helper or one call line to a shared file, no order is fixed: whichever lands first, the later rebases. A fixed order stays only where two tasks change the same function body: WP-6, V11 and BC-26 on the write-path op files, and V7b and WP-9 on `mp_complete.go`.
 4. **The cross-unit dependencies,** stated in each unit's Seams:
