@@ -828,7 +828,11 @@ review and verified against the tree.
     the entry rewritten.
   - Removing a user with purge-data leaves a bucket the user's bucket list
     names when the bucket now belongs to another owner, where radosgw
-    removes the listed bucket whoever owns it.
+    removes the listed bucket whoever owns it. Known gap: the owner is read
+    through the metadata cache, so a gateway that has not handled the cache
+    notify of a link to a new owner removes the bucket and its objects, and
+    so does one whose read came just before the link. Plan task F52 closes
+    it.
   - radosgw writes a user's email index after the user, over whatever it
     holds unless the write is exclusive, so two concurrent writes giving
     one email to two users both store it and the index names the last, and
@@ -17934,7 +17938,19 @@ the correct S3 result, in RADOS state radosgw reads as its own.
     ("A refused versioned removal re-links the version, unless a newer null
     write owns the null key"), and the next pass decides it afresh. The
     window that stays is radosgw's own: another reader's replay of the
-    unlink's log entry still removes the version.
+    unlink's log entry still removes the version. Known gap: that the
+    version is noncurrent, and how many newer versions its key has, is
+    taken from the listing and not read again, as on radosgw. So when a
+    client deletes the current version by its id after the listing, to go
+    back to the older one, a NoncurrentVersionExpiration rule still removes
+    the older one, now current, and the key may be left with no version;
+    and with NewerNoncurrentVersions a version is removed that the rule
+    would keep, once a newer one is deleted after the listing. It can meet
+    each entry left of the listing's page, up to 1000, and needs no fault
+    (docs/ceph-upstream-bugs.md, "[radosgw's lifecycle removes a noncurrent
+    version that a delete made current after its
+    listing](ceph-upstream-bugs.md#radosgws-lifecycle-removes-a-noncurrent-version-that-a-delete-made-current-after-its-listing)").
+    Plan task C17 closes it.
 - **Lifecycle stops a bucket's pass when the bucket changes under it.**
   radosgw's `bucket_lc_process` loads the bucket once and acts on that
   record until its pass ends, up to a lifecycle day later

@@ -2651,6 +2651,113 @@ only record.
   s3-tests run shows radosgw's behaviour.
 - **Depends on:** F21. **PR:** one. **Brief:** about 35 lines.
 
+### Task F52: op and driver, admin removals decide on the record RADOS holds
+
+Found by C13 on 2026-12-21, while answering which irreversible decisions rest on a cached bucket
+record once lifecycle's no longer did ("decide lifecycle's actions on the bucket record RADOS
+holds"). The first by reading, not run; the second run on the emulator; the third by reading.
+
+- **Layer:** op and driver. **Cluster:** no.
+- **Files:** `removeBuckets` (`internal/op/adminuser.go`); `RemoveBucketAdmin`
+  (`internal/op/adminbucket.go`); `PurgeBucket`, `PurgeObjects` and `RemoveBucketBypassGC`
+  (`internal/op/adminpurge.go`); a bucket read past the metadata cache, and the purge's claim, on
+  the stores of `internal/op/bucket.go`, with opfakes and memstore; `deleteBucket`
+  (`internal/driver/bucketops.go`); `PurgeBypassGC` (`internal/driver/purge.go`);
+  `ChangeBucketOwner`, `ChownBucket`, `claimRemoval` and `RemoveDanglingEntryPoint`
+  (`internal/driver/bucketadmin.go`); `removeEntryPointEntry`
+  (`internal/driver/metadata_bucket.go`); their specs; `docs/differences.md`.
+- **Security boundary:** yes: whose data an admin request destroys. Adversarial review applies
+  (PP-14).
+- **Why,** mechanism only. A gateway that was stopped, or that missed a cache notify, holds the old
+  record for up to `rgw_cache_expiry_interval`, 900 s by default:
+  1. **It destroys another owner's data.** `DELETE /admin/user` with `purge-data` reads each bucket
+     in the user's list through the cache, compares the record's owner with the user, and purges
+     the bucket. The list still names the bucket when a link to its new owner has not removed the
+     entry yet, or failed to. With the old owner in the cached record, the new owner's objects and
+     bucket go. `docs/differences.md` promises the bucket is left. The listing is read from RADOS;
+     only the owner check is not.
+  2. **It destroys data and leaves a bucket nothing removes.** `PurgeObjects` chooses how to delete
+     from the record's versioning flag. With a record from before versioning was enabled it removes
+     each version's head as a plain object and never touches the key's OLH. On the emulator:
+     - every version's data is gone, and the OLH heads and the list entries stay;
+     - the removal does not report success: it answers 501 NotImplemented where a key was written
+       before versioning was enabled, whose head is now an OLH head, and 409 BucketNotEmpty where
+       every key is newer;
+     - the bucket stays, and a second purge, on a current record, answers 409 BucketNotEmpty too. No
+       request is known to finish it.
+  3. **It takes a live bucket's name.** `RemoveDanglingEntryPoint` and `removeEntryPointEntry`
+     remove an entry point whose instance the cache says is missing. That takes a cached miss from
+     before the instance was stored, as by a metadata put that restores it. The removal is guarded
+     by the entry point's version, which the instance's return does not change. The data stays, and
+     an admin link restores the name.
+- **What closes a link landing after the read:** a read past the cache closes the lost notify, not a
+  link between that read and the purge.
+  - rgw-go's own links are closed by the removal's claim. `claimRemoval` writes
+    `op.RemovingAttr` to the instance under the version read, but only after the purge. Taken before
+    it, on the record the owner was judged on, the claim fails when an owner change landed first,
+    and every later owner change finds it. `ChangeBucketOwner` without a rename and `ChownBucket` do
+    not look at it today; both must refuse it.
+  - radosgw's and radosgw-admin's links know no claim and go on. RADOS has no condition across the
+    instance and an object, so this is bounded, not closed: the purge reads the entry point and
+    the instance again past the cache before each listing page and stops when either names another
+    owner, so at most one page of objects, `purgePage`, goes after the link. The instance alone does
+    not bound radosgw's chown, which writes the entry point first and the instance last, under the
+    version it loaded ([v19.2.7](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L709-L750),
+    [v20.2.4](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L727-L768)):
+    the claim can defeat the second write, and the instance then names the old owner to the end.
+- **Behaviour:**
+  1. Every admin removal that purges, by user or by bucket, with `purge-objects` or `bypass-gc`,
+     loads its bucket past the cache and decides on that record: owner, versioning, zonegroup and
+     index layout.
+  2. The user removal judges the owner on the entry point and on the instance, and leaves the bucket
+     when either names another owner: `chownRound` writes the entry point first and the instance
+     last.
+  3. A purge claims the bucket before it deletes anything. A lost claim judges the bucket again on
+     the record as it is now. The entry point is read again after the claim, for a chown between its
+     two writes. A purge that stops clears its claim and leaves what it has not deleted; one that
+     dies leaves the claim, and the removal's retry takes it over, as today's does.
+  4. `ChangeBucketOwner` and each round of `ChownBucket` answer ConcurrentModification on a claimed
+     bucket before they write anything. Neither may leave an entry point or an owner's list naming
+     an owner the instance does not have.
+  5. Before each listing page the purge reads the entry point and the instance again past the cache.
+     Another owner in either stops a user removal's purge, which leaves the bucket, warns, and goes on to the next one. A changed
+     versioning state goes on with the record as read, so no version is deleted as a plain object.
+     A removal by bucket name does not judge the owner.
+  6. A bucket that an earlier purge damaged as in Why 2 can be removed: a purge on a current record
+     removes a listed version whose data is gone, its index entries and its OLH included.
+  7. The two entry point removals read the entry point and the instance past the cache.
+  8. The common path pays two reads a bucket, one write moved earlier, and two reads a
+     page.
+- **Seams:** a method on `op.BucketStore` that loads a bucket by name past the metadata cache, over
+  the driver's `getBucketFrom`; memstore answers it as `GetBucket`. V28 needs the instance read past
+  the cache on the same store: whichever lands second uses the first's. The claim becomes a step the
+  op layer takes before `PurgeObjects`, which `DeleteBucketPurged` then continues.
+- **Specs:** on both releases, against the emulator, with two stores on one cluster and the change's
+  notify failed (`FailNotify`), the first store's cache shown to hold the old record:
+  - a bucket linked to another owner, its entry left in the old owner's list: the user removal
+    leaves the bucket and every object;
+  - a chown stopped between its entry point and its instance: the same;
+  - versioning enabled, with keys from before and after it: both purges leave no data, index or
+    bucket;
+  - the damage of Why 2, made with the old code's calls: a purge removes the bucket;
+  - a link and a chown at each step from the owner's read to the removal, through a hook: rgw-go's
+    either lands first, and the bucket stays whole, or is refused having written nothing;
+  - a radosgw-style link, a guarded write of the instance that keeps the claim, between two pages:
+    no more than the page in hand is deleted;
+  - a radosgw-style chown between two pages, which writes the entry point and loses its instance
+    write to the claim: the same;
+  - a purge that fails partway: its claim is gone, and a link succeeds;
+  - an instance stored again after its miss was cached: both entry point removals refuse.
+  Deliberate breaks: the cached read put back, the claim taken after the purge, the owner not judged
+  again at a page. Each fails its spec.
+- **s3-tests (PP-19):** none: the defect needs a second gateway and a lost notify, which s3-tests
+  cannot make.
+- **Exclusions and registry:** `docs/differences.md`: "Removing a user with purge-data leaves a
+  bucket...", whose known gap this closes, stating the one-page bound; the two purge entries and the
+  dangling entry point's. Look for radosgw's own form of Why 2 and register it if its purge has it.
+- **Depends on:** "decide lifecycle's actions on the bucket record RADOS holds" merged, for the
+  uncached read. **PR:** one, or two with Behaviour 6 apart. **Brief:** about 40 lines.
+
 ## Order
 
 | Wave | Tasks | Waits for |
@@ -2665,6 +2772,7 @@ only record.
 | late sweep | F47, F48 | F28 merged; F27 merged |
 | late sweep | F49, F50 | F41 merged |
 | late sweep | F51 | F21 merged |
+| late sweep | F52 | C13's uncached recheck merged; not beside V28, which adds to the same store interface |
 
 F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
 controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so
@@ -2682,7 +2790,8 @@ unit, but nothing waits for them except the phase 2 gate, which requires zero op
 to F27, F30, F31 and F33 get adversarial review, and so do F39, whose value a client chooses, F41, whose listener serves pprof, F43, which is
 F30's own boundary, F44, whose target a client chooses, and F45, which is an authorization rule;
 F36 to F38 and F40 do not, since no request writes the records they decode or chooses what the
-listing holds.
+listing holds. F52 was numbered on 2026-12-21 from C13's sweep of the decisions that rest on a
+cached bucket record, and gets adversarial review.
 
 ## Defects
 

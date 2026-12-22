@@ -2867,12 +2867,15 @@ delete without `Expect` is an unguarded writer, which removes the version whatev
 (`olhRemoval`, `internal/driver/olh.go:1339-1345`): its own replay removes it, and when another
 replay applies its unlink first and keeps the version for its lock, `checkRemoval` removes it after
 (`internal/driver/olh.go:1432-1435`). The adversarial row R1L removes a version under a legal hold
-both ways, at main and at V24 Behaviour 7's head. Lifecycle's actions decide the lock on a record
+both ways, at main and at V24 Behaviour 7's head. Lifecycle's actions decided the lock on a record
 read again before each action, but through the same cache (`lcBucket.current`,
 `internal/driver/lc_bucket.go:232-247`; `cur.Info.ObjLockEnabled()` at
 `internal/driver/lc_actions.go:132`, `internal/driver/lc_actions.go:288` and
 `internal/driver/lc_actions.go:418`), so a gateway that missed the notify expires a locked version
-until its cache entry expires. That lifecycle case is by reading, not run.
+until its cache entry expires. **That lifecycle half is closed** by C13's "decide lifecycle's
+actions on the bucket record RADOS holds": `recheck` reads the entry point and the instance past the
+cache, after the action's read of the target, and `internal/driver/lc_policy_test.go` runs the lost
+notify on a current object and a noncurrent version. What is left of lifecycle here is Behaviour 4.
 
 radosgw has the same gap (`docs/ceph-upstream-bugs.md`, "radosgw decides a delete's object-lock
 check on bucket info loaded before object lock was enabled", which V24 Behaviour 7's PR adds). Its
@@ -2949,7 +2952,7 @@ Mechanism only:
   (`expireCurrent`, `markCurrent` and `removeVersion` in `internal/driver/lc_actions.go`, and
   `lcBucket.current` in `internal/driver/lc_bucket.go`); their specs, the op layer's over the RADOS
   store in `internal/driver/delete_lock_op_test.go` and lifecycle's in
-  `internal/driver/lc_bucket_test.go`; `docs/differences.md`, the entries "A delete that removes a
+  `internal/driver/lc_bucket_test.go` and `internal/driver/lc_policy_test.go`; `docs/differences.md`, the entries "A delete that removes a
   version for good on an object-lock bucket checks its lock", "Every permanent removal by lifecycle
   runs the object-lock check" and "Admin removals ignore object lock"; the rgw-go line of the
   registry entry above. For the write side (Behaviour 7): the head write (`writeMeta` and
@@ -3023,15 +3026,13 @@ Mechanism only:
      removed unchecked. With object lock it runs the check and the guarded removal; without, it
      sends the delete again with the field set. The permission checks, the governance bypass's
      among them, stay on the request's record. A delete is refused at most once.
-  4. Lifecycle. Each removal (`internal/driver/lc_actions.go:138`,
-     `internal/driver/lc_actions.go:303` and `internal/driver/lc_actions.go:430`) is a store delete
-     on the record `recheck` returned, and meets the refusal when that record is stale. The action
-     then reads the instance past the cache, runs `current`'s checks on it, so a bucket whose
-     versioning changed since the pass began skips the action and ends the pass as `recheck` does,
-     and decides the lock again on it: `lcLockCheck` with object lock, and the removal with the
-     field set without. Decide's gate (`removable`, `internal/lifecycle/decide.go:478-484`) reads
-     the page's record and only chooses the effect; a removal the action then keeps is decided
-     again at the next pass.
+  4. Lifecycle. Its removals already meet Behaviour 1: `recheck` reads the bucket past the cache
+     after the action read the target, and each removal is held to that read, so a lock written
+     later refuses it. Each removal therefore sets the field, having decided the lock itself.
+     Without it the store would refuse a target whose lock attr sits on a bucket that has no object
+     lock (Behaviour 1's two exceptions), which no check protects. No second round is needed.
+     Decide's gate (`removable`, `internal/lifecycle/decide.go:478-484`) reads the page's record and
+     only chooses the effect; a removal the action then keeps is decided again at the next pass.
   5. The mechanism, and why:
      - No read is added to the common path. An unversioned bucket's DeleteObject, a suspended
        bucket's null delete marker and a delete naming `null` refuse on a head the store already
