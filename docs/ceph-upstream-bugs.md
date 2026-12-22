@@ -13512,6 +13512,14 @@ Every new entry adds its row to this table, in document order.
     keeps what the failed attempt copied, and the retry then removes the
     old instance unchecked as above, so a write made through the old name
     between the attempts is lost as well.
+  - A reshard is such a write. It moves the index to a new generation, writes
+    the instance of the name it ran by and, in a zone that keeps no log of the
+    old generation, removes the old index
+    ([rgw_reshard.cc:667-677](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_reshard.cc#L667-L677),
+    [rgw_reshard.cc:894-904](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_reshard.cc#L894-L904)).
+    After one by the old name between the attempts, the retry keeps the new
+    instance, whose index is gone, and removes the only one that names the
+    bucket's index: the renamed bucket lists none of its objects.
 - **Impact:** a write acknowledged through the old name between `init`
   and the old instance's removal, or between a failed rename and its
   retry, is lost silently. The renamed bucket
@@ -13540,7 +13548,9 @@ Every new entry adds its row to this table, in document order.
   same, or when only one instance is there. It writes both instances under
   the versions it read, so a write made through either name during the
   retry fails it rather than being overwritten (`retryable`, `markSource`,
-  `writeCopy` and `dropSource`, `internal/driver/bucketadmin.go`;
+  `writeCopy` and `dropSource`, `internal/driver/bucketadmin.go`). A link that
+  finishes a rename radosgw left half done compares the two instances first,
+  and takes the index that is still there (`reconcile`, there;
   `docs/differences.md`, "Bucket link and unlink write differently from
   radosgw").
 - **Upstream:** reported to the Ceph security team (security@ceph.io) on
