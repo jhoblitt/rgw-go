@@ -1432,7 +1432,7 @@ which appends a base pin at the new tag, carrying it, to each.
 `go test` skips, on both gateways, the subtests
 `hack/admin/deselect-phase2.txt` names: subtests that set up what they read
 through the admin API with a phase 2 S3 feature, at present
-`PutBucketVersioning`. Each line is a test id as `go test -json` reports it;
+none. Each line is a test id as `go test -json` reports it;
 `run.sh` turns the lines into one `-skip` pattern, stops before the run when a
 line names no method or subtest of the checkout, and after it when the run
 still reports one. `run.sh --print-deselect` prints a digest of the listed
@@ -1521,8 +1521,7 @@ refuses a run at another go-ceph tag than the ledger's head or for another
 release, and names each subtest stale under another Ceph version, so bumping
 `GO_CEPH_TAG` or a Ceph pin records both releases' ledgers in the same change.
 
-Each baseline holds the suite's 82 subtests less the two the deselect list
-skips. On both releases radosgw fails
+Each baseline holds the suite's 82 subtests. On both releases radosgw fails
 four of them, each because it lists the whole zone and expects only the
 suite's own buckets and users, while the populated zone also holds `plain`,
 `t1/tenanted`, `alice` and `t1$bob`:
