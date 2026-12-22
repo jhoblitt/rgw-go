@@ -186,14 +186,30 @@ func (p *purge) run(ctx context.Context, bypass bool) error {
 }
 
 // purgeEntries deletes a page's entries from rec's bucket, naming the null
-// version of a versioned one, and returns how many were still there.
+// version of a versioned one, and returns how many were still there. A version
+// the page lists and the delete does not find has its name's damaged versions
+// removed (BucketStore.RemoveDamagedVersions), once a name's run of entries,
+// and is then deleted again, as one of them may have hidden it.
 func purgeEntries(ctx context.Context, env *Env, rec *BucketRecord, entries []ObjectEntry) (deleted int, err error) {
+	versioned := rec.Info.Versioned()
+	var repaired *meta.ObjKey // the entry whose name was last searched
 	for i := range entries {
 		key := entries[i].Key
-		if rec.Info.Versioned() && key.Instance == "" {
+		if versioned && key.Instance == "" {
 			key.Instance = meta.NullInstance
 		}
 		_, err := env.Objects.DeleteObject(ctx, rec, key, DeleteParams{})
+		if versioned && errors.Is(err, ErrNoSuchKey) && (repaired == nil || repaired.Name != key.Name || repaired.NS != key.NS) {
+			repaired = &key
+			n, rerr := env.Buckets.RemoveDamagedVersions(ctx, rec, key)
+			deleted += n
+			if rerr != nil {
+				return deleted, rerr
+			}
+			if n > 0 {
+				_, err = env.Objects.DeleteObject(ctx, rec, key, DeleteParams{})
+			}
+		}
 		switch {
 		case err == nil:
 			deleted++

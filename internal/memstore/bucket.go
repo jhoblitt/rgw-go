@@ -158,6 +158,12 @@ func (s *Store) refuseClaimed(b *bucket) error {
 	return nil
 }
 
+// RemoveDamagedVersions implements op.BucketStore: the memory store keeps no
+// index a version's data can outlive.
+func (*Store) RemoveDamagedVersions(context.Context, *op.BucketRecord, meta.ObjKey) (int, error) {
+	return 0, nil
+}
+
 // DeleteBucketPurged implements op.BucketStore as DeleteBucket under the
 // claim and the owner it is given: the memory store keeps no index to check.
 func (s *Store) DeleteBucketPurged(ctx context.Context, hold op.BucketHold, owner *meta.Owner) error {
