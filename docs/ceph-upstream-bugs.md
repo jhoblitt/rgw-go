@@ -39396,7 +39396,7 @@ Every new entry adds its row to this table, in document order.
 - **Kind:** defect, possible security relevance (a segfault in the reply path
   is a potential remote crash or memory-safety bug, so it is sent for
   reproduction and disclosure). **Observed at runtime, not yet reproducible on
-  demand** -- one occurrence, no source-level cause identified.
+  demand** -- two occurrences, no source-level cause identified.
 - **Evidence:** observed in rgw-go CI, run
   [47938969428](https://github.com/jhoblitt/rgw-go/actions/runs/47938969428),
   job `tentacle / cluster`, 2026-12-07T23:10:57Z, against a rooket cluster at
@@ -39437,6 +39437,12 @@ Every new entry adds its row to this table, in document order.
     fits a completion that wakes its waiter and then keeps using memory the
     woken thread may already have released — **that is inferred from the
     instruction shape, not established**, and no source line is claimed.
+  - **Second occurrence:** run
+    [51237926526](https://github.com/jhoblitt/rgw-go/actions/runs/51237926526),
+    job `tentacle / cluster`, 2026-12-23T03:53:43Z, the same release and build,
+    thread and offsets, under `radosgw-admin bucket check --bucket <bucket>` on
+    a versioned bucket of a few objects. So it is not particular to
+    `bucket list`.
   - **It is intermittent.** The same branch at the same commit ran the same
     suite green 21 minutes earlier and crashed at 22:54, and the other 11
     integration runs between 2026-11-30 and 2026-12-07 all passed. Those 11
