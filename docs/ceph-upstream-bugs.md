@@ -650,6 +650,7 @@ its checks against the source at a named tag.
 | [radosgw since 19.2.3 aborts an upload without comparing its version](#radosgw-since-1923-aborts-an-upload-without-comparing-its-version) | none | none | ✓ |
 | [radosgw lists an empty null version when a failed null write overlaps a key's first named version](#radosgw-lists-an-empty-null-version-when-a-failed-null-write-overlaps-a-keys-first-named-version) | none | none | ✓ |
 | [A deeply nested encryption context overflows radosgw's stack](#a-deeply-nested-encryption-context-overflows-radosgws-stack) | [#84027](https://tracker.ceph.com/issues/84027) | [ceph/ceph#74870](https://github.com/ceph/ceph/pull/74870) |  |
+| [radosgw judges a delete that names no version without the tags of the null version it removes](#radosgw-judges-a-delete-that-names-no-version-without-the-tags-of-the-null-version-it-removes) | none | none | ✓ |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -39495,7 +39496,7 @@ Every new entry adds its row to this table, in document order.
 - **Releases:** v19.2.7 and v20.2.4.
 - **rgw-go:** the same exposure. A delete's lock check, and the `Expect`
   that holds its removal to the state checked, are decided on the
-  request's bucket record (`lockTarget`, internal/op/objectlock.go:91-102),
+  request's bucket record (`lockTarget`, internal/op/objectlock.go:147-157),
   so a request holding a record read before object lock was enabled checks
   no lock. Tracked by plan task V28.
 - **Upstream:** pending: sent for reproduction and disclosure.
@@ -42590,3 +42591,53 @@ Every new entry adds its row to this table, in document order.
   umbrella, and none to squid. We have filed nothing.
 - **Found:** phase 2 task BC-26's review, 2026-12-23, which found the report
   upstream.
+
+## radosgw judges a delete that names no version without the tags of the null version it removes
+
+- **Kind:** defect, possibly security-relevant (authorization). Reproduced on
+  v19.2.7, v20.2.4 and v20.2.6, on disposable clusters.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - `RGWDeleteObj::verify_permission` adds the object's tags to the
+    environment when a policy names `s3:ExistingObjectTag` or
+    `s3:ResourceTag`
+    ([rgw_op.cc:5138-5151](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L5138-L5151),
+    [rgw_op.cc:5528-5541](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L5528-L5541)).
+    `rgw_iam_add_objtags` reads them from the version the request names, the
+    current one when it names none
+    ([rgw_op.cc:727-738](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L727-L738),
+    [rgw_op.cc:757-768](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L757-L768)).
+  - On a bucket whose versioning is suspended, a delete that names no version
+    links a delete marker under the null version's key, and the class unlinks
+    the null version that is there, wherever it sits in the key's versions
+    ([cls_rgw.cc:1712-1731](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1712-L1731),
+    [cls_rgw.cc:1853-1872](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1853-L1872)).
+  - So when another version is current, the version removed is not the one whose
+    tags were read.
+- **Trigger:** a key with a tagged null version below a version without the tag,
+  on a bucket whose versioning is suspended, and a Deny of s3:DeleteObject and
+  s3:DeleteObjectVersion on that tag. A DeleteObject naming `null` is answered
+  403. One naming no version is answered 204, and the null version is gone; so
+  is a key of a DeleteObjects naming none, which radosgw judges without any tag
+  ("[radosgw's DeleteObjects evaluates each key's delete permission without the
+  key's
+  tags](#radosgws-deleteobjects-evaluates-each-keys-delete-permission-without-the-keys-tags)").
+- **Releases:** v19.2.7, v20.2.4 and v20.2.6.
+- **rgw-go:** does not reproduce it: it judges such a delete with the tags of
+  the current version and with the null version's, and holds the removal to the
+  version it judged (`deleteCheck`, `internal/op/deletetags.go`;
+  `docs/differences.md`, "[A delete is checked with the tags of the version it
+  removes](differences.md#object-write-differences)").
+- **Upstream:** none known. On 2026-12-23 a search of the tracker's full text
+  and of ceph/ceph's pull requests for `ExistingObjectTag` and
+  `rgw_iam_add_objtags` found no report of it.
+  [#83175](https://tracker.ceph.com/issues/83175) and its fix,
+  [ceph/ceph#73895](https://github.com/ceph/ceph/pull/73895), open, are of
+  another defect of the same check on later releases: the tag read leaves the
+  delete naming the current version, which it then removes for good on an
+  enabled bucket.
+- **Found:** plan task S20's review, 2026-12-22, on rgw-go, which then removed
+  the null version too. Reproduced on v20.2.6 that day, and on v19.2.7 and
+  v20.2.4 on 2026-12-23 by an s3-test,
+  `test_bucket_policy_deny_delete_existing_tag_suspended_null_version`: radosgw
+  refuses the delete naming `null`, answers the plain one 204 and the key of a
+  DeleteObjects as deleted; rgw-go refuses all three.
