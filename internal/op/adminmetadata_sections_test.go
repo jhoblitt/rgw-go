@@ -14,6 +14,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 var _ = Describe("the admin metadata section tables", func() {
@@ -28,6 +29,10 @@ var _ = Describe("the admin metadata section tables", func() {
 	// her bucket test, the instance's key inst, and env over it.
 	open := func(rel denc.Release) {
 		GinkgoHelper()
+		if storeless.Current() {
+			store, env = nil, &op.Env{Metrics: op.NopMetrics{}}
+			return
+		}
 		store = memstore.New(memstore.Config{
 			Release: rel,
 			Now:     func() time.Time { return clock },
@@ -75,7 +80,7 @@ var _ = Describe("the admin metadata section tables", func() {
 	}
 
 	Describe("the top-level listing", func() {
-		It("lists the sections the store names, in std::set order and each once", func(sctx SpecContext) {
+		It("lists the sections the store names, in std::set order and each once", storeless.Spec, func(sctx SpecContext) {
 			fake := new(opfakes.FakeMetadataStore)
 			fake.SectionsReturns([]string{"user", "otp", "bucket.instance", "bucket", "user"})
 			env.Metadata = fake
@@ -85,7 +90,7 @@ var _ = Describe("the admin metadata section tables", func() {
 			Expect(o.Truncated).To(BeFalse())
 			Expect(fake.ListCallCount()).To(BeZero(), "the top level asks no section for its keys")
 		}, SpecTimeout(listTimeout))
-		It("pages from the first section not below the marker, over the store's sections", func(sctx SpecContext) {
+		It("pages from the first section not below the marker, over the store's sections", storeless.Spec, func(sctx SpecContext) {
 			fake := new(opfakes.FakeMetadataStore)
 			fake.SectionsReturns([]string{"user", "otp", "bucket"})
 			env.Metadata = fake
@@ -110,7 +115,7 @@ var _ = Describe("the admin metadata section tables", func() {
 				Expect(err).To(MatchError(op.ErrInvalidArgument), "section %s", section)
 			}
 		})
-		It("refuses a put to a section the store serves that no put rule names, before it reads the body", func() {
+		It("refuses a put to a section the store serves that no put rule names, before it reads the body", storeless.Spec, func() {
 			fake := new(opfakes.FakeMetadataStore)
 			fake.SectionsReturns([]string{"kittens"})
 			env.Metadata = fake
@@ -165,7 +170,7 @@ var _ = Describe("the admin metadata section tables", func() {
 		Entry("a put check_versions skips on Tentacle", denc.Tentacle, op.SyncByVersion, meta.ObjVersion{Ver: 4, Tag: "t"}, false, "skipped"),
 	)
 
-	Describe("a section's put rule", func() {
+	Describe("a section's put rule", storeless.Spec, func() {
 		const section = "rule-test"
 		var (
 			fake   *opfakes.FakeMetadataStore

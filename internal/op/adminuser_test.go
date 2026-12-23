@@ -16,6 +16,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 var _ = Describe("admin user ops", func() {
@@ -29,6 +30,10 @@ var _ = Describe("admin user ops", func() {
 		env   *op.Env
 	)
 	BeforeEach(func() {
+		if storeless.Current() {
+			store, env = nil, &op.Env{Metrics: op.NopMetrics{}}
+			return
+		}
 		pools := meta.NewZonePlacementInfo()
 		pools.StorageClasses = meta.ZoneStorageClasses{meta.StorageClassStandard: {}, "FOO": {}}
 		store = memstore.New(memstore.Config{Params: meta.ZoneParams{
@@ -822,7 +827,7 @@ var _ = Describe("admin user ops", func() {
 	})
 
 	Describe("security", func() {
-		It("checks the caps before any user lookup, so a refused caller learns nothing", func(ctx SpecContext) {
+		It("checks the caps before any user lookup, so a refused caller learns nothing", storeless.Spec, func(ctx SpecContext) {
 			users := new(opfakes.FakeUserStore)
 			env.Users = users
 			noUsersCap := meta.Caps{"buckets": meta.CapAll, "user-info-without-keys": meta.CapWrite}

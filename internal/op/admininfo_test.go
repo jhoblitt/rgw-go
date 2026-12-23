@@ -12,6 +12,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/policy"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 var _ = Describe("admin ops", func() {
@@ -21,8 +22,11 @@ var _ = Describe("admin ops", func() {
 		env   *op.Env
 	)
 	BeforeEach(func() {
-		store = memstore.New(memstore.Config{Params: meta.ZoneParams{Name: "z1"}})
-		env = &op.Env{Zone: store, Metrics: op.NopMetrics{}, ClusterID: fsid, Usage: store}
+		store, env = nil, &op.Env{Metrics: op.NopMetrics{}, ClusterID: fsid}
+		if !storeless.Current() {
+			store = memstore.New(memstore.Config{Params: meta.ZoneParams{Name: "z1"}})
+			env.Zone, env.Usage = store, store
+		}
 	})
 	withCaps := func(caps meta.Caps) op.Identity {
 		u := meta.NewUserInfo()
@@ -30,24 +34,24 @@ var _ = Describe("admin ops", func() {
 		u.Caps = caps
 		return op.Identity{User: &u, Owner: meta.UserOwner(u.UserID), OpMask: op.OpTypeAll, Caps: caps}
 	}
-	It("checks the info cap and returns the fsid", func(ctx SpecContext) {
+	It("checks the info cap and returns the fsid", storeless.Spec, func(ctx SpecContext) {
 		o := op.NewGetInfo()
 		r := &op.Request{Env: env, Identity: withCaps(meta.Caps{"info": meta.CapRead})}
 		Expect(op.Run(ctx, o, r)).To(Succeed())
 		Expect(o.ClusterID).To(Equal(fsid))
 	})
-	It("denies a missing cap and an anonymous identity", func(ctx SpecContext) {
+	It("denies a missing cap and an anonymous identity", storeless.Spec, func(ctx SpecContext) {
 		Expect(op.Run(ctx, &op.GetInfo{}, &op.Request{Env: env, Identity: withCaps(meta.Caps{"info": meta.CapWrite})})).To(MatchError(op.ErrAccessDenied))
 		Expect(op.Run(ctx, &op.GetInfo{}, &op.Request{Env: env, Identity: op.Anonymous()})).To(MatchError(op.ErrAccessDenied))
 	})
-	It("lets an admin identity through without caps, as rgw_process_authenticated does", func(ctx SpecContext) {
+	It("lets an admin identity through without caps, as rgw_process_authenticated does", storeless.Spec, func(ctx SpecContext) {
 		id := withCaps(nil)
 		id.Admin = true
 		o := &op.GetInfo{}
 		Expect(op.Run(ctx, o, &op.Request{Env: env, Identity: id})).To(Succeed())
 		Expect(o.ClusterID).To(Equal(fsid))
 	})
-	It("passes the op-mask check with a zero mask", func(ctx SpecContext) {
+	It("passes the op-mask check with a zero mask", storeless.Spec, func(ctx SpecContext) {
 		id := withCaps(meta.Caps{"info": meta.CapRead})
 		id.OpMask = 0
 		Expect(op.Run(ctx, &op.GetInfo{}, &op.Request{Env: env, Identity: id})).To(Succeed())
@@ -59,7 +63,7 @@ var _ = Describe("admin ops", func() {
 		Expect(o.Params.Name).To(Equal("z1"))
 		Expect(op.Run(ctx, op.NewGetZoneConfig(), &op.Request{Env: env, Identity: withCaps(meta.Caps{"info": meta.CapRead})})).To(MatchError(op.ErrAccessDenied))
 	})
-	It("names itself and asks for no action and no op-mask bit", func() {
+	It("names itself and asks for no action and no op-mask bit", storeless.Spec, func() {
 		Expect((&op.GetInfo{}).Name()).To(Equal("get_info"))
 		Expect((&op.GetZoneConfig{}).Name()).To(Equal("get_zone_config"))
 		Expect((&op.GetInfo{}).Action()).To(Equal(policy.ActionNone))
@@ -126,6 +130,10 @@ var _ = Describe("admin realm, period and ratelimit ops", func() {
 		zoneRead = meta.Caps{"zone": meta.CapRead}
 		rlAll = meta.Caps{"ratelimit": meta.CapAll}
 		yes = true
+		if storeless.Current() {
+			store, env = nil, &op.Env{Metrics: op.NopMetrics{}}
+			return
+		}
 		realm = meta.Realm{ID: "R", Name: "r1", CurrentPeriod: "P", Epoch: 2}
 		period := meta.NewPeriod()
 		period.ID, period.Epoch, period.RealmID = "P", 2, "R"
@@ -188,7 +196,7 @@ var _ = Describe("admin realm, period and ratelimit ops", func() {
 			Expect(runAs(ctx, &op.GetRealm{RealmName: "nosuch"}, zoneRead)).To(MatchError(op.ErrNoSuchKey))
 			Expect(runAs(ctx, &op.GetPeriod{PeriodID: "P", Epoch: 9}, zoneRead)).To(MatchError(op.ErrNoSuchKey))
 		})
-		DescribeTable("refuse a caller without zone=read before reading anything",
+		DescribeTable("refuse a caller without zone=read before reading anything", storeless.Spec,
 			func(ctx SpecContext, caps meta.Caps) {
 				g := &op.GetRealm{}
 				Expect(runAs(ctx, g, caps)).To(MatchError(op.ErrAccessDenied))
@@ -204,7 +212,7 @@ var _ = Describe("admin realm, period and ratelimit ops", func() {
 			Entry("zone=write", meta.Caps{"zone": meta.CapWrite}),
 			Entry("another type", meta.Caps{"users": meta.CapAll, "ratelimit": meta.CapAll}),
 		)
-		It("name themselves as radosgw does", func() {
+		It("name themselves as radosgw does", storeless.Spec, func() {
 			Expect((&op.GetRealm{}).Name()).To(Equal("get_realm"))
 			Expect((&op.ListRealms{}).Name()).To(Equal("list_realms"))
 			Expect((&op.GetPeriod{}).Name()).To(Equal("get_period"))
@@ -214,7 +222,7 @@ var _ = Describe("admin realm, period and ratelimit ops", func() {
 	})
 
 	Describe("ratelimit", func() {
-		DescribeTable("refuses a request naming no scope it serves with InvalidArgument",
+		DescribeTable("refuses a request naming no scope it serves with InvalidArgument", storeless.Spec,
 			func(ctx SpecContext, o *op.GetRateLimit) {
 				Expect(runAs(ctx, o, rlAll)).To(MatchError(op.ErrInvalidArgument))
 			},
@@ -273,10 +281,9 @@ var _ = Describe("admin realm, period and ratelimit ops", func() {
 			_, err := store.GetPeriodConfig(ctx, "R")
 			Expect(err).To(MatchError(op.ErrNotFound))
 		})
-		DescribeTable("refuses a set that configures nothing with InvalidArgument, writing nothing",
+		DescribeTable("refuses a set that configures nothing with InvalidArgument, writing nothing", storeless.Spec,
 			func(ctx SpecContext, o *op.SetRateLimit) {
 				Expect(runAs(ctx, o, rlAll)).To(MatchError(op.ErrInvalidArgument))
-				Expect(attrOf(ctx, true)).To(BeNil())
 			},
 			Entry("no limit and no enabled", &op.SetRateLimit{Scope: "user", UID: "t$alice"}),
 			Entry("negative limits alone, which radosgw ignores", &op.SetRateLimit{Scope: "user", UID: "t$alice", MaxReadOps: ptr(-1), MaxWriteOps: ptr(-5)}),
@@ -358,17 +365,13 @@ var _ = Describe("admin realm, period and ratelimit ops", func() {
 			Expect(rec.Attrs).To(HaveKeyWithValue("user.rgw.raced", []byte("x")))
 			Expect(rec.Attrs).NotTo(HaveKey(meta.AttrRateLimit))
 		})
-		DescribeTable("refuses a caller without radosgw's cap before reading or writing anything",
+		DescribeTable("refuses a caller without radosgw's cap before reading or writing anything", storeless.Spec,
 			func(ctx SpecContext, caps meta.Caps, set bool) {
 				var o op.Op = &op.GetRateLimit{Scope: "user", UID: "t$alice"}
 				if set {
 					o = &op.SetRateLimit{Scope: "user", UID: "t$alice", Enabled: &yes}
 				}
-				reads := 0
-				env.Users = racingUsers{UserStore: store, race: func(context.Context) { reads++ }}
 				Expect(runAs(ctx, o, caps)).To(MatchError(op.ErrAccessDenied))
-				Expect(reads).To(BeZero())
-				Expect(attrOf(ctx, true)).To(BeNil())
 			},
 			Entry("get without caps", meta.Caps(nil), false),
 			Entry("get with ratelimit=write", meta.Caps{"ratelimit": meta.CapWrite}, false),

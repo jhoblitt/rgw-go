@@ -10,6 +10,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 var _ = Describe("LogUsage", func() {
@@ -34,18 +35,27 @@ var _ = Describe("LogUsage", func() {
 	// went out with status. It began a minute before t0: log_usage stamps the
 	// entry when the request is done, not when it began.
 	request := func(id op.Identity, bucket string, rec *op.BucketRecord, status int) *op.Request {
+		env := &op.Env{Now: func() time.Time { return t0 }}
+		if store != nil {
+			env.Buckets, env.Usage = store, store
+		}
 		return &op.Request{
 			Time:      t0.Add(-time.Minute),
 			Bucket:    bucket,
 			Identity:  id,
 			BucketRec: rec,
 			Status:    status,
-			Env:       &op.Env{Buckets: store, Usage: store, Now: func() time.Time { return t0 }},
+			Env:       env,
 		}
 	}
 	BeforeEach(func(ctx SpecContext) {
 		t0 = time.Date(2026, 9, 29, 12, 34, 56, 0, time.UTC)
 		alice = meta.UserOwner(meta.UserID{ID: "alice"})
+		bob, carol = identity("bob", ""), identity("carol", accountID)
+		if storeless.Current() {
+			store, plain, rp = nil, &op.BucketRecord{Info: meta.BucketInfo{Bucket: meta.BucketID{Name: "plain"}, Owner: alice}}, nil
+			return
+		}
 		store = memstore.New(memstore.Config{})
 		load := func(name string) *op.BucketRecord {
 			rec, err := store.GetBucket(ctx, "", name)
@@ -60,7 +70,6 @@ var _ = Describe("LogUsage", func() {
 		rp.Info.RequesterPays = true
 		Expect(store.PutBucketInfo(ctx, rp)).To(Succeed())
 		plain, rp = load("plain"), load("rp")
-		bob, carol = identity("bob", ""), identity("carol", accountID)
 	})
 
 	It("logs nothing for a request on a bucket that does not exist", func(ctx SpecContext) {
@@ -126,12 +135,12 @@ var _ = Describe("LogUsage", func() {
 		op.LogUsage(ctx, r, "get_obj")
 		Expect(store.Usage()).To(BeEmpty())
 	})
-	It("does nothing without an Env", func(ctx SpecContext) {
+	It("does nothing without an Env", storeless.Spec, func(ctx SpecContext) {
 		r := request(bob, "plain", plain, http.StatusOK)
 		r.Env = nil
 		Expect(func() { op.LogUsage(ctx, r, "get_obj") }).NotTo(Panic())
 	})
-	It("does nothing without a usage logger", func(ctx SpecContext) {
+	It("does nothing without a usage logger", storeless.Spec, func(ctx SpecContext) {
 		r := request(bob, "plain", plain, http.StatusOK)
 		r.Env.Usage = nil
 		Expect(func() { op.LogUsage(ctx, r, "get_obj") }).NotTo(Panic())

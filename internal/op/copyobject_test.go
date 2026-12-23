@@ -20,6 +20,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // copyMsg is check_storage_class's message for a copy onto itself.
@@ -84,10 +85,12 @@ var _ = Describe("CopyObject", func() {
 	var f *writeFixture
 	BeforeEach(func(ctx SpecContext) {
 		f = newWriteFixture(ctx, denc.Squid)
-		f.putAttrs(ctx, "src", "hello", map[string][]byte{meta.AttrMetaPrefix + "k": []byte("v\x00")})
+		if !storeless.Current() {
+			f.putAttrs(ctx, "src", "hello", map[string][]byte{meta.AttrMetaPrefix + "k": []byte("v\x00")})
+		}
 	})
 
-	It("is radosgw's copy_obj, a write of s3:PutObject", func() {
+	It("is radosgw's copy_obj, a write of s3:PutObject", storeless.Spec, func() {
 		o := &op.CopyObject{}
 		Expect(o.Name()).To(Equal("copy_obj"))
 		Expect(o.Action()).To(Equal(policy.S3PutObject))

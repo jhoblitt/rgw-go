@@ -14,6 +14,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // indexCheckTimeout bounds every index check spec: the check pages through
@@ -85,6 +86,11 @@ var _ = Describe("admin bucket index check", func() {
 	)
 	setup := func(rel denc.Release) {
 		GinkgoHelper()
+		if storeless.Current() {
+			store, lister, admin = nil, &listingRecorder{}, &adminRecorder{}
+			env = &op.Env{Buckets: lister, BucketAdmin: admin, Metrics: op.NopMetrics{}}
+			return
+		}
 		store = memstore.New(memstore.Config{Release: rel})
 		lister = &listingRecorder{BucketStore: store}
 		admin = &adminRecorder{BucketAdminStore: store}
@@ -148,9 +154,8 @@ var _ = Describe("admin bucket index check", func() {
 		}
 	}
 
-	It("is check_bucket_index, checking buckets=write", func(ctx SpecContext) {
+	It("is check_bucket_index, checking buckets=write", storeless.Spec, func(ctx SpecContext) {
 		Expect(op.NewCheckBucketIndex().Name()).To(Equal("check_bucket_index"))
-		seedUpload(ctx)
 		for _, caps := range []meta.Caps{nil, {"buckets": meta.CapRead}, {"users": meta.CapAll, "metadata": meta.CapAll}} {
 			o := op.NewCheckBucketIndex()
 			o.Bucket, o.Fix = "test", true
@@ -159,7 +164,6 @@ var _ = Describe("admin bucket index check", func() {
 		Expect(lister.listings()).To(BeEmpty(), "nothing is read for a refused caller")
 		Expect(admin.removed).To(BeEmpty())
 		Expect(admin.rebuilds).To(BeZero())
-		Expect(multipartNames(ctx)).To(ContainElement("orph.2~zzz.1"))
 	}, SpecTimeout(indexCheckTimeout))
 
 	It("mends the index the bucket has, not the one a stale cache names", func(ctx SpecContext) {

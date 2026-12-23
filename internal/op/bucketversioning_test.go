@@ -15,6 +15,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // The bucket flags a versioning change reads and writes.
@@ -46,7 +47,7 @@ var _ = Describe("bucket versioning ops", func() {
 		return &op.PutBucketVersioning{Status: status, MFADelete: mfaDelete}
 	}
 
-	DescribeTable("is radosgw's op, authorized as its action under its op mask",
+	DescribeTable("is radosgw's op, authorized as its action under its op mask", storeless.Spec,
 		func(o op.Op, name string, a policy.Action, mask uint32) {
 			Expect(o.Name()).To(Equal(name))
 			Expect(o.Action()).To(Equal(a))

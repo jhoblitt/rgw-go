@@ -18,6 +18,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 const allowAll = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::plain/*"}]}`
@@ -50,7 +51,7 @@ var _ = Describe("bucket subresource ops", func() {
 		return s
 	}
 
-	DescribeTable("is radosgw's op, authorized as its action under its op mask",
+	DescribeTable("is radosgw's op, authorized as its action under its op mask", storeless.Spec,
 		func(o op.Op, name string, a policy.Action, mask uint32) {
 			Expect(o.Name()).To(Equal(name))
 			Expect(o.Action()).To(Equal(a))
@@ -336,30 +337,33 @@ var _ = Describe("bucket subresource ops", func() {
 
 	Describe("RetryRacedBucketWrite", func() {
 		var buckets *opfakes.FakeBucketStore
-		BeforeEach(func(ctx SpecContext) {
+		// plain is the bucket as a request loads it.
+		plain := func() *op.BucketRecord {
+			return &op.BucketRecord{Info: meta.BucketInfo{Bucket: meta.BucketID{Name: "plain", Marker: "m1", ID: "m1"}, Owner: f.alice.Owner}}
+		}
+		BeforeEach(func() {
 			buckets = &opfakes.FakeBucketStore{}
-			buckets.GetBucketReturns(bucket(ctx), nil)
+			buckets.GetBucketReturns(plain(), nil)
 			f.env.Buckets = buckets
 		})
-		request := func(ctx context.Context) *op.Request {
-			GinkgoHelper()
+		request := func() *op.Request {
 			r := f.req(http.MethodPut, "plain", "")
-			r.BucketRec = bucket(ctx)
+			r.BucketRec = plain()
 			return r
 		}
 
-		It("retries a raced write fifteen times, reading the bucket again before each, then gives up", func(ctx SpecContext) {
+		It("retries a raced write fifteen times, reading the bucket again before each, then gives up", storeless.Spec, func(ctx SpecContext) {
 			calls := 0
-			err := op.RetryRacedBucketWrite(ctx, request(ctx), func() error { calls++; return op.ErrConcurrentModification })
+			err := op.RetryRacedBucketWrite(ctx, request(), func() error { calls++; return op.ErrConcurrentModification })
 			Expect(err).To(MatchError(op.ErrConcurrentModification))
 			Expect(calls).To(Equal(16), "rgw_op.h:188-195 at v19.2.6")
 			Expect(buckets.GetBucketCallCount()).To(Equal(15))
 			_, tenant, name := buckets.GetBucketArgsForCall(0)
 			Expect([]string{tenant, name}).To(Equal([]string{"", "plain"}), "try_refresh_info reads by name, rgw_rados.cc:9016-9017 at v19.2.6")
 		})
-		It("writes into the bucket it read again", func(ctx SpecContext) {
-			r := request(ctx)
-			fresh := bucket(ctx)
+		It("writes into the bucket it read again", storeless.Spec, func(ctx SpecContext) {
+			r := request()
+			fresh := plain()
 			fresh.Version.Ver++
 			buckets.GetBucketReturns(fresh, nil)
 			var seen []*op.BucketRecord
@@ -374,31 +378,31 @@ var _ = Describe("bucket subresource ops", func() {
 			Expect(seen).To(HaveLen(2))
 			Expect(seen[1]).To(BeIdenticalTo(fresh))
 		})
-		It("passes on any other error without a retry", func(ctx SpecContext) {
+		It("passes on any other error without a retry", storeless.Spec, func(ctx SpecContext) {
 			calls := 0
-			err := op.RetryRacedBucketWrite(ctx, request(ctx), func() error { calls++; return op.ErrInternalError })
+			err := op.RetryRacedBucketWrite(ctx, request(), func() error { calls++; return op.ErrInternalError })
 			Expect(err).To(MatchError(op.ErrInternalError))
 			Expect(calls).To(Equal(1))
 			Expect(buckets.GetBucketCallCount()).To(BeZero())
 		})
-		It("answers a bucket removed during the write with radosgw's -ENOENT, NoSuchKey", func(ctx SpecContext) {
+		It("answers a bucket removed during the write with radosgw's -ENOENT, NoSuchKey", storeless.Spec, func(ctx SpecContext) {
 			buckets.GetBucketReturns(nil, op.ErrNoSuchBucket)
 			calls := 0
-			err := op.RetryRacedBucketWrite(ctx, request(ctx), func() error { calls++; return op.ErrConcurrentModification })
+			err := op.RetryRacedBucketWrite(ctx, request(), func() error { calls++; return op.ErrConcurrentModification })
 			Expect(err).To(MatchError(op.ErrNoSuchKey), "try_refresh_info's -ENOENT, rgw_common.cc:97 at v19.2.6, :98 at v20.2.4")
 			Expect(err).NotTo(MatchError(op.ErrNoSuchBucket))
 			Expect(calls).To(Equal(1))
 		})
-		It("returns the error of a read that fails otherwise", func(ctx SpecContext) {
+		It("returns the error of a read that fails otherwise", storeless.Spec, func(ctx SpecContext) {
 			buckets.GetBucketReturns(nil, op.ErrInternalError)
-			err := op.RetryRacedBucketWrite(ctx, request(ctx), func() error { return op.ErrConcurrentModification })
+			err := op.RetryRacedBucketWrite(ctx, request(), func() error { return op.ErrConcurrentModification })
 			Expect(err).To(MatchError(op.ErrInternalError))
 		})
-		It("stops without writing when the name now names another bucket", func(ctx SpecContext) {
-			other := bucket(ctx)
+		It("stops without writing when the name now names another bucket", storeless.Spec, func(ctx SpecContext) {
+			other := plain()
 			other.Info.Bucket.ID = "another-instance"
 			buckets.GetBucketReturns(other, nil)
-			r := request(ctx)
+			r := request()
 			calls := 0
 			err := op.RetryRacedBucketWrite(ctx, r, func() error { calls++; return op.ErrConcurrentModification })
 			Expect(err).To(MatchError(op.ErrConcurrentModification))
@@ -406,6 +410,7 @@ var _ = Describe("bucket subresource ops", func() {
 			Expect(r.BucketRec.Info.Bucket.ID).NotTo(Equal("another-instance"))
 		})
 		It("retries the ACL, tagging and policy writes", func(ctx SpecContext) {
+			buckets.GetBucketReturns(bucket(ctx), nil)
 			buckets.PutBucketAttrsReturns(op.ErrConcurrentModification)
 			ops := []op.Op{
 				&op.PutBucketACL{Build: func(acl.Policy) (acl.Policy, error) { return publicReadOf(f.alice.Owner), nil }},

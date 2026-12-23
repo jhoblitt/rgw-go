@@ -26,6 +26,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // lcBody is a PutBucketLifecycleConfiguration body holding rules.
@@ -109,7 +110,7 @@ var _ = Describe("bucket lifecycle ops", func() {
 		Expect(f.store.PutBucketInfo(ctx, rec)).To(Succeed())
 	}
 
-	DescribeTable("is radosgw's op, authorized as its action under its op mask",
+	DescribeTable("is radosgw's op, authorized as its action under its op mask", storeless.Spec,
 		func(o op.Op, name string, a policy.Action, mask uint32) {
 			Expect(o.Name()).To(Equal(name))
 			Expect(o.Action()).To(Equal(a))

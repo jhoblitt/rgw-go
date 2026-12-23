@@ -22,6 +22,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // appCORS is three rules: https://app.example may GET and PUT with x-amz-*
@@ -142,11 +143,11 @@ var _ = Describe("bucket CORS ops", func() {
 		return encodeTags(s)
 	}
 
-	It("stores the configuration under radosgw's RGW_ATTR_CORS", func() {
+	It("stores the configuration under radosgw's RGW_ATTR_CORS", storeless.Spec, func() {
 		Expect(op.AttrCORS).To(Equal("user.rgw.cors"), "rgw_common.h:83 at v19.2.7, :88 at v20.2.4")
 	})
 
-	DescribeTable("is radosgw's op, authorized as its action under its op mask",
+	DescribeTable("is radosgw's op, authorized as its action under its op mask", storeless.Spec,
 		func(o op.Op, name string, a policy.Action, mask uint32) {
 			Expect(o.Name()).To(Equal(name))
 			Expect(o.Action()).To(Equal(a))
@@ -236,7 +237,9 @@ var _ = Describe("bucket CORS ops", func() {
 			}
 		}
 		unverified := func(ctx context.Context, r *op.Request) {
-			configured(ctx, r)
+			if !storeless.Current() {
+				configured(ctx, r)
+			}
 			r.Identity.Unverified = true
 		}
 		// asks is the preflight's own headers on a configured bucket, kv as
@@ -269,7 +272,7 @@ var _ = Describe("bucket CORS ops", func() {
 				}
 				Expect(seen).To(Equal(steps))
 			},
-			Entry("GetBucketCORS refuses an identity granted without a signature compare before it loads anything",
+			Entry("GetBucketCORS refuses an identity granted without a signature compare before it loads anything", storeless.Spec,
 				get, unverified, op.ErrInternalError, []string(nil)),
 			Entry("GetBucketCORS on a missing bucket, before any permission check", get, missing, op.ErrNoSuchBucket, []string{"load"}),
 			Entry("GetBucketCORS for a refused requester, before it decodes the configuration",
@@ -278,14 +281,14 @@ var _ = Describe("bucket CORS ops", func() {
 				get, unconfigured, op.ErrNoCORSFound, []string{"load", "verify"}),
 			Entry("GetBucketCORS on a configuration that does not decode, read_bucket_cors's -EIO, rgw_op.cc:1498-1504 at v19.2.7",
 				get, undecodable, op.ErrUnknown, []string{"load", "verify"}),
-			Entry("PutBucketCORS refuses an identity granted without a signature compare", put, unverified, op.ErrInternalError, []string(nil)),
+			Entry("PutBucketCORS refuses an identity granted without a signature compare", storeless.Spec, put, unverified, op.ErrInternalError, []string(nil)),
 			Entry("PutBucketCORS on a missing bucket", put, missing, op.ErrNoSuchBucket, []string{"load"}),
 			Entry("PutBucketCORS for a refused requester, before it reads the body", put, refused, op.ErrAccessDenied, []string{"load", "verify"}),
 			Entry("PutBucketCORS whose Params refuses the body, writing nothing",
 				putRefusedParams, configured, op.ErrMalformedXML, []string{"load", "verify", "params"}),
 			Entry("PutBucketCORS whose write fails otherwise than by a race, retrying nothing",
 				put, writeFails, op.ErrInternalError, []string{"load", "verify", "params", "write"}),
-			Entry("DeleteBucketCORS refuses an identity granted without a signature compare", del, unverified, op.ErrInternalError, []string(nil)),
+			Entry("DeleteBucketCORS refuses an identity granted without a signature compare", storeless.Spec, del, unverified, op.ErrInternalError, []string(nil)),
 			Entry("DeleteBucketCORS on a missing bucket", del, missing, op.ErrNoSuchBucket, []string{"load"}),
 			Entry("DeleteBucketCORS for a refused requester", del, refusedUndecodable, op.ErrAccessDenied, []string{"load", "verify"}),
 			Entry("DeleteBucketCORS on a bucket without a configuration, which succeeds without a write, rgw_op.cc:6138-6142 at v19.2.7",

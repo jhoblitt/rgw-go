@@ -22,6 +22,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // multiDelete records what a DeleteObjects hands its handler.
@@ -102,11 +103,13 @@ var _ = Describe("DeleteObjects", func() {
 	)
 	BeforeEach(func(ctx SpecContext) {
 		f = newWriteFixture(ctx, denc.Squid)
-		f.put(ctx, "a", []byte("a"))
+		if !storeless.Current() {
+			f.put(ctx, "a", []byte("a"))
+		}
 		m = &multiDelete{}
 	})
 
-	It("is radosgw's multi_object_delete, a delete", func() {
+	It("is radosgw's multi_object_delete, a delete", storeless.Spec, func() {
 		o := &op.DeleteObjects{}
 		Expect(o.Name()).To(Equal("multi_object_delete"))
 		Expect(o.Action()).To(Equal(policy.S3DeleteObject))
@@ -664,7 +667,9 @@ var _ = Describe("DeleteObjects", func() {
 			calls []call
 		)
 		BeforeEach(func(ctx SpecContext) {
-			f.setBucketFlags(ctx, meta.BucketVersioned)
+			if !storeless.Current() {
+				f.setBucketFlags(ctx, meta.BucketVersioned)
+			}
 			calls = nil
 			stub = &opfakes.FakeObjectStore{}
 			stub.DeleteObjectStub = func(_ context.Context, _ *op.BucketRecord, key meta.ObjKey, p op.DeleteParams) (*op.DeleteObjectResult, error) {
@@ -882,7 +887,7 @@ var _ = Describe("DeleteObjects", func() {
 				Expect(op.Run(rctx, o, f.multiReq("x"))).To(Succeed())
 				Expect(updateErr).To(MatchError(context.Canceled), "a stuck update, the client gone, ends with the grace")
 			})
-			It("bounds the update by 30 seconds once the request's context is over", func() {
+			It("bounds the update by 30 seconds once the request's context is over", storeless.Spec, func() {
 				Expect(op.SkippedUpdateGraceForTest).To(Equal(30 * time.Second))
 			})
 			// Ceph main logs a failed update_olh at level 0

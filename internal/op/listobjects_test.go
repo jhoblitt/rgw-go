@@ -17,6 +17,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 var _ = Describe("ListObjects", func() {
@@ -36,7 +37,13 @@ var _ = Describe("ListObjects", func() {
 			Expect(err).NotTo(HaveOccurred())
 		}
 	}
-	BeforeEach(func(ctx SpecContext) { newStore(ctx, denc.Squid) })
+	BeforeEach(func(ctx SpecContext) {
+		if storeless.Current() {
+			store, env, alice = nil, nil, nil
+			return
+		}
+		newStore(ctx, denc.Squid)
+	})
 	request := func() *op.Request {
 		return &op.Request{
 			Env: env, Bucket: "plain",
@@ -51,7 +58,7 @@ var _ = Describe("ListObjects", func() {
 		Expect(store.PutBucketInfo(ctx, rec)).To(Succeed())
 	}
 
-	It("is radosgw's list_bucket for both versions, a read authorized as s3:ListBucket", func() {
+	It("is radosgw's list_bucket for both versions, a read authorized as s3:ListBucket", storeless.Spec, func() {
 		o := &op.ListObjects{V2: true}
 		Expect(o.Name()).To(Equal("list_bucket"), "RGWListBucket::name, rgw_op.h:970 at v19.2.6, which the v2 handler inherits")
 		Expect(o.Action()).To(Equal(policy.S3ListBucket))

@@ -12,6 +12,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // instanceForm is gen_rand_obj_instance_name's: 31 characters of
@@ -24,28 +25,22 @@ const (
 	flagsLocked    = uint32(meta.BucketVersioned | meta.BucketObjLockEnabled)
 )
 
-var _ = Describe("VersionForWrite", func() {
+var _ = Describe("VersionForWrite", storeless.Spec, func() {
 	var f *writeFixture
 	BeforeEach(func(ctx SpecContext) { f = newWriteFixture(ctx, denc.Squid) })
 
 	// loaded is alice's request for k in plain, its flags set, naming
-	// instance, with the bucket loaded as Init loads it.
-	loaded := func(ctx context.Context, flags uint32, instance string) *op.Request {
-		GinkgoHelper()
-		if flags != 0 {
-			f.setBucketFlags(ctx, flags)
-		}
+	// instance, with the bucket as Init loads it.
+	loaded := func(flags uint32, instance string) *op.Request {
 		r := f.req(http.MethodPut, "plain", "k")
 		r.Object.Instance = instance
-		rec, err := f.store.GetBucket(ctx, "", "plain")
-		Expect(err).NotTo(HaveOccurred())
-		r.BucketRec = rec
+		r.BucketRec = &op.BucketRecord{Info: meta.BucketInfo{Bucket: meta.BucketID{Name: "plain"}, Flags: flags}}
 		return r
 	}
 
 	DescribeTable("is empty on a bucket whose versioning is not enabled, whatever versionId the request names",
-		func(ctx SpecContext, flags uint32, instance string) {
-			Expect(op.VersionForWrite(loaded(ctx, flags, instance))).To(BeEmpty())
+		func(flags uint32, instance string) {
+			Expect(op.VersionForWrite(loaded(flags, instance))).To(BeEmpty())
 		},
 		Entry("never versioned", uint32(0), ""),
 		Entry("never versioned, naming the null version", uint32(0), "null"),
@@ -56,8 +51,8 @@ var _ = Describe("VersionForWrite", func() {
 		Entry("the suspended flag alone, which radosgw never writes", uint32(meta.BucketVersionsSuspended), ""),
 	)
 	DescribeTable("is a new instance on each call on a bucket whose versioning is enabled, whatever versionId the request names",
-		func(ctx SpecContext, instance string) {
-			r := loaded(ctx, flagsEnabled, instance)
+		func(instance string) {
+			r := loaded(flagsEnabled, instance)
 			first, second := op.VersionForWrite(r), op.VersionForWrite(r)
 			Expect(first).To(MatchRegexp(instanceForm))
 			Expect(second).To(MatchRegexp(instanceForm))
