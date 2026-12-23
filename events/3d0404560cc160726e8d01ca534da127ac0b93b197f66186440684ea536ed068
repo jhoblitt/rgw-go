@@ -1,0 +1,1 @@
+{"v":2,"task":"V40","kind":"depended","actor":"phase2-controller","reason":"the owner, 2026-12-23: V40 stays in phase 2 and is tested on real Ceph once the stand-in is gone","dependencies":["T-12"],"parent":"deeac3976ff449f67e3be338ce5676734438500c"}
