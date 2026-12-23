@@ -28,9 +28,18 @@ env:
   RGW_GO_ENGINE: docker
 
 jobs:
+  # internal/driver's suite takes about as long as all the others together, so
+  # it has a runner to itself. "others" is every package but that one, listed
+  # as the job runs, so no package is in neither part.
   test:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [driver, others]
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      PART: ${{ matrix.part }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -41,18 +50,26 @@ jobs:
         uses: ./.github/actions/builder
         with:
           release: tentacle
-          gocache: test
+          gocache: test-${{ matrix.part }}
 
       # The Makefile is the one home of the build tags.
       - name: Test with race detector and coverage, in Tentacle's builder
         run: |
-          hack/image/run.sh -- tentacle go test "-tags=$(make -s print-go-tags)" -race -count=1 -timeout=25m \
-            -covermode=atomic -coverprofile=coverage.out ./...
+          tags=$(make -s print-go-tags)
+          driver=github.com/jhoblitt/rgw-go/internal/driver
+          packages=("${driver}")
+          if [[ "${PART}" == others ]]; then
+            all=$(hack/image/run.sh -- tentacle go list "-tags=${tags}" ./...)
+            others=$(grep -vxF "${driver}" <<<"${all}")
+            mapfile -t packages <<<"${others}"
+          fi
+          hack/image/run.sh -- tentacle go test "-tags=${tags}" -race -count=1 -timeout=25m \
+            -covermode=atomic -coverprofile=coverage.out "${packages[@]}"
 
       - name: Upload coverage profile
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: coverage
+          name: coverage-${{ matrix.part }}
           path: coverage.out
           retention-days: 14
 
