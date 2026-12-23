@@ -132,8 +132,8 @@ func FuzzMatch(f *testing.F) {
 		if MatchWildcards(pattern, input, fold) != got {
 			t.Fatalf("MatchWildcards(%q, %q, %t) answers both ways", pattern, input, fold)
 		}
-		like, units := amazonLike(input, pattern), amazonLikeUnits(input, pattern)
-		if amazonLike(input, pattern) != like || amazonLikeUnits(input, pattern) != units {
+		like, units := amazonLike(input, new(plainText(pattern))), amazonLikeUnits(input, new(plainText(pattern)))
+		if amazonLike(input, new(plainText(pattern))) != like || amazonLikeUnits(input, new(plainText(pattern))) != units {
 			t.Fatalf("amazonLike(%q, %q) answers both ways", input, pattern)
 		}
 		small := len(pattern)*len(input) <= 1<<16
@@ -168,7 +168,7 @@ func FuzzMatch(f *testing.F) {
 			escaped.WriteByte('\\')
 			escaped.WriteByte(cInput[i])
 		}
-		if !MatchWildcards(escaped.String(), input, fold) || !MatchWildcards("*", input, fold) || !amazonLike(input, "*") {
+		if !MatchWildcards(escaped.String(), input, fold) || !MatchWildcards("*", input, fold) || !amazonLike(input, new(plainText("*"))) {
 			t.Fatalf("%q does not match itself escaped, or a lone *", input)
 		}
 

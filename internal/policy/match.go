@@ -21,6 +21,14 @@ func MatchWildcards(pattern, input string, caseInsensitive bool) bool {
 	return ok
 }
 
+// matchText is MatchWildcards for a pattern held in parts, which the matcher
+// never reads past the first NUL of.
+func matchText(pattern *text, input string, caseInsensitive bool) bool {
+	m := fnmatcher{parts: pattern, input: rgwtext.CString(input), fold: caseInsensitive}
+	ok, _, _ := m.match(pattern.lo, 0, false)
+	return ok
+}
+
 // fnmatcher is the single-byte internal_fnmatch of glibc 2.34
 // (posix/fnmatch_loop.c), the fnmatch in radosgw's el9 container images, as
 // it runs in radosgw: in the C locale, which radosgw never leaves, so a byte
@@ -30,20 +38,41 @@ func MatchWildcards(pattern, input string, caseInsensitive bool) bool {
 type fnmatcher struct {
 	pattern, input string
 	fold           bool
+	// parts, when set, is the pattern, and pattern the part of it last read,
+	// whose first byte is at base.
+	parts *text
+	base  int
 	// walks, when set, is where the walks of pattern are remembered from
-	// one input to the next.
+	// one input to the next. It takes no parts.
 	walks *patternWalks
 }
 
 // charClassMaxLength is glibc's CHARCLASS_NAME_MAX, which bounds a [:name:].
 const charClassMaxLength = 2048
 
-// at is the pattern byte at i, NUL at and past the end as in a C string.
+// ctypeName is the name of a [:name:], cut one byte past "xdigit", the longest
+// isCType knows.
+type ctypeName struct {
+	b [len("xdigit") + 1]byte
+	n int
+}
+
+// at is the pattern byte at i, NUL past the end as in a C string.
 func (m *fnmatcher) at(i int) byte {
-	if i < len(m.pattern) {
-		return m.pattern[i]
+	if j := i - m.base; uint(j) < uint(len(m.pattern)) {
+		return m.pattern[j]
 	}
-	return 0
+	return m.past(i)
+}
+
+// past is at for a byte outside pattern, which it moves to the byte's part.
+func (m *fnmatcher) past(i int) byte {
+	if m.parts == nil {
+		return 0
+	}
+	c := m.parts.at(i)
+	m.pattern, m.base = m.parts.cur, m.parts.base
+	return c
 }
 
 // lower is fnmatch's FOLD.
@@ -188,7 +217,7 @@ func (m *fnmatcher) bracket(p, n int) (int, bool) {
 				c = '['
 				normal = true
 			case classClosed:
-				member, known := isCType(name, raw)
+				member, known := isCType(string(name.b[:name.n]), raw)
 				if !known {
 					return 0, false
 				}
@@ -288,19 +317,22 @@ const (
 // className scans the name of a [:name:], p at its ':'. A name glibc can
 // close holds only 'a' to 'y'; on any other byte the '[' is an ordinary
 // member, classUnclosed. next is past the closing ":]".
-func (m *fnmatcher) className(p int) (name string, next, state int) {
-	start := p + 1
+func (m *fnmatcher) className(p int) (name ctypeName, next, state int) {
 	for c1 := 0; ; c1++ {
 		if c1 == charClassMaxLength {
-			return "", 0, classTooLong
+			return ctypeName{}, 0, classTooLong
 		}
 		p++
 		c := m.at(p)
 		if c == ':' && m.at(p+1) == ']' {
-			return m.pattern[start:p], p + 2, classClosed
+			return name, p + 2, classClosed
 		}
 		if c < 'a' || c >= 'z' {
-			return "", 0, classUnclosed
+			return ctypeName{}, 0, classUnclosed
+		}
+		if name.n < len(name.b) {
+			name.b[name.n] = c
+			name.n++
 		}
 	}
 }

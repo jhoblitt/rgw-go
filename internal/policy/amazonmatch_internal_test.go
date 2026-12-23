@@ -8,7 +8,7 @@ import (
 var _ = Describe("Amazon S3's wildcard matching", func() {
 	DescribeTable("amazonLike reads * and ? alone, and every other character as itself",
 		func(v, pattern string, want bool) {
-			Expect(amazonLike(v, pattern)).To(Equal(want))
+			Expect(amazonLike(v, new(plainText(pattern)))).To(Equal(want))
 		},
 		Entry("an opening bracket, matched by itself", "[a]", "[a]", true),
 		Entry("a bracket expression, which matches no letter", "a", "[a]", false),
@@ -33,8 +33,8 @@ var _ = Describe("Amazon S3's wildcard matching", func() {
 
 	DescribeTable("amazonLikeUnits reads a ? as one UTF-16 unit, and agrees with amazonLike within the Basic Multilingual Plane",
 		func(v, pattern string, units, points bool) {
-			Expect(amazonLikeUnits(v, pattern)).To(Equal(units))
-			Expect(amazonLike(v, pattern)).To(Equal(points))
+			Expect(amazonLikeUnits(v, new(plainText(pattern)))).To(Equal(units))
+			Expect(amazonLike(v, new(plainText(pattern)))).To(Equal(points))
 		},
 		Entry("a question mark over a character of two units", "\U0001F600", "?", false, true),
 		Entry("two question marks over a character of two units", "\U0001F600", "??", true, false),
@@ -56,7 +56,7 @@ var _ = Describe("Amazon S3's wildcard matching", func() {
 
 	DescribeTable("amazonARNLike matches each of the six colon-delimited components alone",
 		func(v, pattern string, want bool) {
-			Expect(amazonARNLike(v, pattern)).To(Equal(want))
+			Expect(amazonARNLike(v, new(plainText(pattern)))).To(Equal(want))
 		},
 		Entry("a wildcard in the resource", "arn:aws:s3:::b/k", "arn:aws:s3:::b/*", true),
 		Entry("a resource holding colons", "arn:aws:s3:::b/k:x", "arn:aws:s3:::b/*", true),
