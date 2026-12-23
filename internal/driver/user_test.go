@@ -28,7 +28,7 @@ var _ = Describe("UserStore", func() {
 		s *driver.Store
 	)
 	BeforeEach(func(ctx SpecContext) {
-		c = fakerados.New()
+		c = driver.NewCluster()
 		c.SetRequiredOSDRelease("squid")
 		c.RegisterClass("version", fakerados.VersionClass(), fakerados.VersionWriteMethods...)
 		seedRookZone(c, "ceph-objectstore", true)

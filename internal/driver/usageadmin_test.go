@@ -37,7 +37,7 @@ var _ = Describe("the usage log's read and trim", func() {
 		p     radosclient.Pool
 	)
 	BeforeEach(func(ctx SpecContext) {
-		c = fakerados.New()
+		c = driver.NewCluster()
 		c.SetRequiredOSDRelease("squid")
 		c.RegisterClassMethods("rgw", fakerados.RGWClass(), fakerados.RGWMethods, fakerados.RGWWriteMethods)
 		seedRookZone(c, "ceph-objectstore", true)

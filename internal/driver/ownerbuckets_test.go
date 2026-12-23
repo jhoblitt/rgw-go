@@ -103,7 +103,7 @@ var _ = Describe("the owner's bucket list", func() {
 		return st
 	}
 	BeforeEach(func(ctx SpecContext) {
-		c = fakerados.New()
+		c = driver.NewCluster()
 		c.SetRequiredOSDRelease("squid")
 		c.RegisterClass("version", fakerados.VersionClass(), fakerados.VersionWriteMethods...)
 		c.RegisterClass("user", fakerados.UserClass(), fakerados.UserWriteMethods...)
@@ -559,7 +559,7 @@ var _ = Describe("the owner's bucket list", func() {
 		})
 
 		It("opens the default placement's index for a bucket without a rule though the default names a class the zone lacks", func(ctx SpecContext) {
-			c2 := fakerados.New()
+			c2 := driver.NewCluster()
 			c2.SetRequiredOSDRelease("squid")
 			c2.RegisterClass("version", fakerados.VersionClass(), fakerados.VersionWriteMethods...)
 			c2.RegisterClassMethods("rgw", fakerados.RGWClass(), fakerados.RGWMethods, fakerados.RGWWriteMethods)

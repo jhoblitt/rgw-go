@@ -122,7 +122,7 @@ func execIn[T any](w fakerados.RecordedWrite, i int, method string, dec func(*de
 // newIndexCluster is a cluster with the classes the index specs need and
 // the zone seedRookZone seeds.
 func newIndexCluster() *fakerados.Cluster {
-	c := fakerados.New()
+	c := driver.NewCluster()
 	c.RegisterClass("version", fakerados.VersionClass(), fakerados.VersionWriteMethods...)
 	c.RegisterClass("user", fakerados.UserClass(), fakerados.UserWriteMethods...)
 	c.RegisterClassMethods("rgw", fakerados.RGWClass(), fakerados.RGWMethods, fakerados.RGWWriteMethods)

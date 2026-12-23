@@ -29,7 +29,7 @@ var _ = Describe("realm and period reads", func() {
 		ids rookZone
 	)
 	BeforeEach(func() {
-		c = fakerados.New()
+		c = driver.NewCluster()
 		c.SetRequiredOSDRelease("squid")
 		ids = seedRookZone(c, store, true)
 		// The realm's period at a second epoch, its latest.

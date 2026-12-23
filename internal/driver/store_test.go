@@ -86,7 +86,7 @@ var _ = Describe("the driver", func() {
 		opts    *cephconf.Options
 	)
 	BeforeEach(func() {
-		c := fakerados.New()
+		c := driver.NewCluster()
 		c.SetRequiredOSDRelease("squid")
 		// Open's gc shard initialization and the passes of the gc worker Run
 		// starts call cls_version and cls_rgw too, which every OSD loads.

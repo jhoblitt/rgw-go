@@ -64,10 +64,17 @@ func nameSet(names []string) map[string]bool {
 	return set
 }
 
-// store is one namespace of one pool: its objects, the watches on them and
-// the failures a spec injected.
+// store is one namespace of one pool. A Pool reads the id without the
+// cluster's lock, so nothing writes it once the store is made; the lock guards
+// the rest, which Discard replaces.
 type store struct {
-	id      int64
+	id int64
+	storeState
+}
+
+// storeState is what a store holds: its objects, the watches on them, the ops
+// it ran, and the hooks and failures a spec injected.
+type storeState struct {
 	objects map[string]*Object
 	// lastVer is the last version handed to each object name, so an object
 	// removed and created again gets a later one, as RADOS's per-PG versions
@@ -254,8 +261,13 @@ func (c *Cluster) store(pool, ns string) *store {
 		id = int64(len(c.poolIDs)) + 1
 		c.poolIDs[pool] = id
 	}
-	s = &store{
-		id:         id,
+	s = &store{id: id, storeState: newStoreState()}
+	c.stores[k] = s
+	return s
+}
+
+func newStoreState() storeState {
+	return storeState{
 		objects:    map[string]*Object{},
 		lastVer:    map[string]uint64{},
 		watches:    map[string][]*watch{},
@@ -272,8 +284,6 @@ func (c *Cluster) store(pool, ns string) *store {
 		failRead:    map[string]*failure{},
 		failWrite:   map[string]*failure{},
 	}
-	c.stores[k] = s
-	return s
 }
 
 // Object returns the stored object, nil when it does not exist. It is the
@@ -553,6 +563,12 @@ func (c *Cluster) FSID() (string, error) {
 func (c *Cluster) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.closeLocked()
+	return nil
+}
+
+// closeLocked is Close with the cluster's lock held.
+func (c *Cluster) closeLocked() {
 	c.closed = true
 	for _, s := range c.stores {
 		for _, oid := range slices.Collect(maps.Keys(s.watches)) {
@@ -561,7 +577,19 @@ func (c *Cluster) Close() error {
 			}
 		}
 	}
-	return nil
+}
+
+// Discard closes the cluster and forgets its objects and the ops it recorded,
+// so that a finished spec's variables, which its spec tree keeps for the whole
+// run, do not keep them too. A goroutine the spec left may still be using the
+// cluster: its later ops are refused, as after Close.
+func (c *Cluster) Discard() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closeLocked()
+	for _, s := range c.stores {
+		s.storeState = newStoreState()
+	}
 }
 
 // closedError is what a call on a closed Pool or Cluster returns.

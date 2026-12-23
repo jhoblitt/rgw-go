@@ -36,8 +36,10 @@ record of an unlisted removal, V33 for the first link of a write of the null
 version (`testdata/v33adv_a_test.go`), V43 for a pass over a removal a stopped
 delete left logged (`testdata/v43adv_a_test.go`), and V45 for several replays
 of one logged removal of the null version (`testdata/v45adv_a_test.go`). V43
-and V45 draw `V33ADV_SEEDS` schedules an arm and keep about 0.35 MB of each
-until their `go test` ends, so focus a long run on one arm and release. An op
+and V45 draw `V33ADV_SEEDS` schedules an arm. Some of their schedules leave an
+actor parked, which would hold the schedule's cluster, about 0.35 MB, until the
+run ends, so they let it run to its end once the schedule's line is made
+(`v33Env.release`); a family that leaves one parked must do the same. An op
 the subject sends from several
 goroutines at once, as a quota check reads the index shards, cannot be
 scheduled: `advCluster.ungated` lets it through. Nor can the read of an index

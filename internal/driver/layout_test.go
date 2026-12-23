@@ -126,7 +126,7 @@ var _ = Describe("ObjectLayout", func() {
 	}
 
 	BeforeEach(func() {
-		c = fakerados.New()
+		c = driver.NewCluster()
 		c.RegisterClass("version", fakerados.VersionClass(), fakerados.VersionWriteMethods...)
 		seedRookZone(c, "ceph-objectstore", true)
 		plain = &op.BucketRecord{Info: meta.BucketInfo{

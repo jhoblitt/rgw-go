@@ -82,7 +82,7 @@ var _ = Describe("notifier", func() {
 		sleeps  *recorder[time.Duration]
 	)
 	BeforeEach(func(ctx SpecContext) {
-		c = fakerados.New()
+		c = NewCluster()
 		p, err := c.Pool(ctx, control, "")
 		Expect(err).NotTo(HaveOccurred())
 		pool = &notifyLog{Pool: p}

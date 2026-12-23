@@ -116,6 +116,7 @@ func (e *v33Env) v43Logged() int {
 
 func v43Run(ctx context.Context, arm string, rel denc.Release, seed uint64) (string, []string) {
 	e := newV33Env(ctx, rel, 0, 0)
+	defer e.release()
 	rng := rand.New(rand.NewPCG(seed, 4301))
 	e.ac.ungated = func(oid string) bool {
 		return oid != e.shard && (strings.HasPrefix(oid, ".dir.") || strings.HasPrefix(oid, ".bucket.meta."))

@@ -76,7 +76,7 @@ var _ = Describe("VerifyMFA", func() {
 		user  *meta.UserInfo
 	)
 	BeforeEach(func(ctx SpecContext) {
-		c = fakerados.New()
+		c = driver.NewCluster()
 		c.SetRequiredOSDRelease("squid")
 		seedRookZone(c, storeName, true)
 		clock = stepTime(rfcStep, 5)

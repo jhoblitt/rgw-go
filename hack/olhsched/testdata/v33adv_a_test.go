@@ -163,6 +163,15 @@ func newV33Env(ctx context.Context, rel denc.Release, skew, stall time.Duration)
 	return e
 }
 
+// release lets the actors a recorded schedule left parked run to their ends,
+// with no scheduler in the way: one that stayed parked would hold the
+// schedule's store and cluster until the run ends.
+func (e *v33Env) release() {
+	e.ac.sc.Store(nil)
+	e.sc.onStep = nil
+	e.sc.finish(e.sc.actors...)
+}
+
 // put writes version instance through PutObject, as a client does, and fails
 // the spec when it does not land: it is the fixture, not the schedule.
 func (e *v33Env) put(ctx context.Context, instance, body string) {

@@ -293,7 +293,7 @@ var _ = Describe("ReadObject", func() {
 	}
 
 	BeforeEach(func(ctx SpecContext) {
-		c = fakerados.New()
+		c = driver.NewCluster()
 		c.RegisterClass("version", fakerados.VersionClass(), fakerados.VersionWriteMethods...)
 		ids = seedRookZone(c, "ceph-objectstore", true)
 		s = openFake(ctx, c)
