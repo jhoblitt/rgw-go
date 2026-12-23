@@ -229,6 +229,13 @@ func isCryptName(name string) bool {
 	return strings.HasPrefix(name, cryptPrefix) || strings.HasPrefix(name, copySourceCryptPrefix)
 }
 
+// isUnknownCryptName reports whether an x_meta_map name is one init_meta_info
+// files in crypt_attribute_map that neither Amazon S3 nor radosgw gives a
+// meaning: it asks for nothing.
+func isUnknownCryptName(name string) bool {
+	return strings.HasPrefix(name, cryptPrefix) && name != sseName && !isKMSSetting(name) && !strings.HasPrefix(name, sseCNamePrefix)
+}
+
 // requestAttrs is populate_with_generic_attrs
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L3307-L3316 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L3535-L3544 at v20.2.4)
@@ -249,11 +256,11 @@ func isCryptName(name string) bool {
 //     with a comma;
 //   - each such name metaBlocklist does not list is the attr user.rgw. and
 //     the name, its value through formatXattr; an encryption name with a
-//     value is never stored, as refuseEncryption refuses every write
-//     carrying one, and one sent empty is, as radosgw stores it (only the
-//     SSE-C names are blocklisted), though a write that sends a name
-//     emptyMessage covers empty is refused (emptyRefusal) and does not
-//     reach it.
+//     value is never stored, as every write carrying one is refused, but for
+//     one that asks for nothing (isUnknownCryptName), and one sent empty is,
+//     as radosgw stores it (only the SSE-C names are blocklisted), though a
+//     write that sends a name emptyMessage covers empty is refused and does
+//     not store it.
 //
 // Every value gets a trailing NUL. In the names' order, an attr name longer
 // than rgw_max_attr_name_len is ErrMetadataNameTooLong (-ENAMETOOLONG), a
@@ -282,7 +289,7 @@ func requestAttrs(r *op.Request, generic []genericAttr, query bool) (map[string]
 	maxNum := confUint(r, "rgw_max_attrs_num_in_req", (*cephconf.Options).Uint64)
 	var count uint64
 	for _, name := range slices.Sorted(maps.Keys(xmeta)) {
-		if metaBlocklist[name] || isCryptName(name) && xmeta[name] != "" {
+		if metaBlocklist[name] || isCryptName(name) && xmeta[name] != "" && !isUnknownCryptName(name) {
 			continue
 		}
 		v := formatXattr(xmeta[name])

@@ -275,18 +275,20 @@ Still required, and these three hold the exclusion together:
 2. A write that asks for `aws:kms` or `AES256`, itself or through its
    bucket's default, is refused with the error the same release's radosgw
    gives a PutObject ("What radosgw answers without a key server",
-   below). Until Task BC-26 lands the refusal is a 501. radosgw does not
-   refuse every such write. It answers these 2xx and stores them in the
-   clear, and rgw-go refuses them too once Task BC-26, or for a POST
-   object Task BC-32, lands:
+   below). A PutObject and a CreateMultipartUpload are; a CopyObject and a
+   part are answered 501 until Task BC-26 reaches them, and a POST object
+   until Task BC-32. radosgw does not refuse every such write. It answers
+   some 2xx and stores them in the clear, and rgw-go refuses those too
+   (docs/differences.md):
+   - "A default with a KMS key id and no algorithm is taken for aws:kms";
+   - "Encryption named in the query of a write whose query radosgw ignores
+     is refused", for a CreateMultipartUpload; for a CopyObject once Task
+     BC-26 reaches it and a POST object with Task BC-32;
    - a CopyObject into a bucket with a default, and on v19.2.7 one that
-     names an algorithm itself;
-   - a part that names an algorithm when its upload is not encrypted;
-   - a write into a bucket whose default holds a KMS key id and no
-     algorithm;
-   - a CreateMultipartUpload, CopyObject or POST object that names the
-     encryption in its query;
-   - a POST object whose form names it in upper or mixed case.
+     names an algorithm itself, and a part that names an algorithm when its
+     upload is not encrypted, by the 501 until Task BC-26 reaches them;
+   - a POST object whose form names it in upper or mixed case, with Task
+     BC-32.
 
    A CompleteMultipartUpload that names an encryption is answered 501,
    where radosgw completes it (docs/differences.md, "Writes that ask for

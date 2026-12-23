@@ -2319,10 +2319,11 @@ Every new entry adds its row to this table, in document order.
   (`internal/authz/env.go`) takes no condition key from its
   `x-amz-server-side-encryption*` (`op.AuthRoute.ReadsQueryMeta` and
   `ReadsQueryEncryption`). Both name the routes that read, so a result that
-  names no route reads neither. A PutObject or UploadPart naming encryption
-  in the query is still answered 501, as every write that asks for
-  encryption is in phase 1, so nothing is stored in the clear; Task BC-26
-  refuses it as if the header had it. A presigned SigV2 request's signed
+  names no route reads neither. A PutObject naming encryption in the query
+  with a value is refused as if a header had named it, but that a header's
+  own value stands before it and no setting is taken from it
+  (`askedEncryption`, `internal/s3/askedencryption.go`), and an UploadPart
+  is answered 501, so nothing is stored in the clear. A presigned SigV2 request's signed
   query meta is read as before, and SigV4 and anonymous requests are
   unchanged.
   Specs in `internal/auth/headerquery_test.go` store none of a
@@ -19849,11 +19850,14 @@ Every new entry adds its row to this table, in document order.
   and it reads what an older radosgw stored.
 - **rgw-go:** `sse.BucketEncryptionConfig.Validate` (`internal/sse/xml.go`)
   refuses the key id without an algorithm and stores `BucketKeyEnabled`
-  alone, as radosgw does. Every write into a bucket with a stored default,
-  these included, is answered 501 (`bucketEncryptionUnserved`,
-  `internal/op/putobject.go`) until Task BC-26, which takes the key id for
-  `aws:kms` and refuses, and stores the write under `BucketKeyEnabled`
-  alone.
+  alone, as radosgw does. A PutObject and a CreateMultipartUpload into a
+  bucket whose default holds the key id take it for `aws:kms` and are refused
+  400 (`op.EncryptionDefaults`, `internal/op/encryption.go`;
+  `docs/differences.md`, "A default with a KMS key id and no algorithm is
+  taken for aws:kms"), and are stored under `BucketKeyEnabled` alone. A
+  CopyObject and a part into a bucket with any stored default are answered
+  501 (`bucketEncryptionUnserved`, `internal/op/putobject.go`) until Task
+  BC-26 reaches them.
 - **Upstream:** pending for the write: no issue the tracker's search finds
   for `get_encryption_defaults`, `BucketKeyEnabled` or `KMSMasterKeyID` on
   2026-12-23 names it. Three pull requests bear on the rules that reach it.
@@ -38382,8 +38386,8 @@ Every new entry adds its row to this table, in document order.
   CompleteMultipartUpload that sends `x-amz-server-side-encryption`, its KMS
   key id or an SSE-C header empty is refused 400 InvalidArgument, before it
   is stored and whatever the policy says of the key, and a write into a
-  bucket with a default encryption without the header is refused 501 once
-  the requester is authorized
+  bucket with a default encryption without the header is refused once the
+  requester is authorized
   (`docs/differences.md`, "A write that sends
   `x-amz-server-side-encryption`, its KMS key id or an SSE-C header with no
   value is refused 400").

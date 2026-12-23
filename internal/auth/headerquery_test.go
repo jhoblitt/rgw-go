@@ -141,7 +141,7 @@ var _ = Describe("The query parameters a SigV2 signature does not cover", func()
 	It("still refuses a PutObject whose query asks for encryption, which it must not store in the clear", func(ctx SpecContext) {
 		rec := serve(headerV2(ctx, http.MethodPut, "/b/k?x-amz-server-side-encryption=AES256", "hello", nil,
 			"PUT\n\n\n"+v2Date+"\n/b/k"))
-		Expect(rec.Code).To(Equal(http.StatusNotImplemented), rec.Body.String())
+		Expect(rec.Code).To(Equal(http.StatusBadRequest), rec.Body.String())
 		b, err := store.GetBucket(ctx, "", "b")
 		Expect(err).NotTo(HaveOccurred())
 		st, err := store.StatObject(ctx, b, meta.ObjKey{Name: "k"})
@@ -192,9 +192,9 @@ var _ = Describe("The query parameters a SigV2 signature does not cover", func()
 		}),
 	)
 
-	// PutObject answers any request for encryption 501 before it
-	// authorizes, so the condition keys are read here in the handler's own
-	// order: parse, authenticate, apply, then the authorizer's environment.
+	// A PutObject that asks for encryption is refused whatever its condition
+	// keys hold, so they are read here in the handler's own order: parse,
+	// authenticate, apply, then the authorizer's environment.
 	DescribeTable("takes no encryption condition key from the query on either SigV2 route, neither of which signs it",
 		func(ctx SpecContext, build func(context.Context) *http.Request, want OmegaMatcher) {
 			req := build(ctx)

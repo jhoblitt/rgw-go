@@ -197,6 +197,15 @@ var _ = Describe("PutObject", func() {
 		o := &op.PutObject{Body: strings.NewReader("x"), Size: 1, StorageClass: meta.StorageClassStandard}
 		Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))).To(Succeed())
 	})
+	It("refuses a write its bucket's default would encrypt when the caller read no encryption", func(ctx SpecContext) {
+		for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
+			f = newWriteFixture(ctx, rel)
+			f.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: encryptionAttr(aesEncryption())})
+			o := &op.PutObject{Body: strings.NewReader("x"), Size: 1, Secure: secureTransport}
+			Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrInvalidArgument))
+			Expect(f.stat(ctx, "k").Exists).To(BeFalse())
+		}
+	})
 	Describe("a Content-Length over rgw_max_put_size", func() {
 		BeforeEach(func() { f.conf["rgw_max_put_size"] = "10" })
 
@@ -351,11 +360,13 @@ var _ = Describe("PutObject", func() {
 			Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrInvalidArgument))
 			Expect(calls).To(BeZero())
 		})
-		It("runs ahead of the refusals of a versioned bucket and a default encryption, which execute makes", func(ctx SpecContext) {
-			f.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: {1}})
+		It("runs ahead of the refusal of a default encryption, which execute makes, and after that of one that does not decode, which get_params does", func(ctx SpecContext) {
+			f.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: encryptionAttr(aesEncryption())})
 			f.setBucketFlags(ctx, meta.BucketObjLockEnabled|meta.BucketVersioned)
 			o := &op.PutObject{Body: failingReader{}, Size: 1, Authorized: func(context.Context, *op.PutObject) error { return op.ErrInvalidRequest }}
 			Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrInvalidRequest))
+			f.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: {1}})
+			Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))).To(MatchError(ContainSubstring("can't decode bucket_encryption_conf")))
 		})
 		It("builds the ACL that the block of public ACLs then refuses, writing nothing", func(ctx SpecContext) {
 			f.setBucketAttrs(ctx, map[string][]byte{op.AttrPublicAccess: publicAccessAttr(acl.PublicAccessBlock{BlockPublicACLs: true})})
