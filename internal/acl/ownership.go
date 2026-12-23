@@ -62,30 +62,34 @@ func (o Ownership) Encode(e *denc.Encoder, _ denc.Release) {
 // (https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_object_ownership.cc#L84-L89 at v21.1.2).
 // The byte is kept as stored, as the enum's denc copies it unchecked
 // (https://github.com/ceph/ceph/blob/v21.1.2/src/include/denc.h#L306-L333 at v21.1.2).
-// When d records a failure it is ObjectWriter, OwnershipControls' default,
-// so a caller that misses the failure reads what a bucket without the
-// setting has, never BucketOwnerEnforced.
+// When d records a failure it is BucketOwnerEnforced, so a caller that misses
+// the failure lets no ACL decide.
 func DecodeOwnership(d *denc.Decoder) Ownership {
 	h := d.BeginStruct(1)
 	o := Ownership(d.U8())
 	d.EndStruct(h)
 	if d.Err() != nil {
-		return ObjectWriter
+		return BucketOwnerEnforced
 	}
 	return o
 }
 
 // OwnershipOf is get_object_ownership
 // (https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_object_ownership.cc#L91-L106 at v21.1.2):
-// the Ownership a bucket's attrs hold, and ObjectWriter when they hold none or
-// one that does not decode. Bytes after the encoding are not looked at, as
-// decode does not look at them. A byte outside the three is ObjectWriter too:
-// v21 returns it as stored, and each of its readers tests only for
-// BucketOwnerEnforced or BucketOwnerPreferred, so it acts as ObjectWriter
+// the Ownership a bucket's attrs hold, and ObjectWriter when they hold none.
+// Bytes after the encoding are not looked at, as decode does not look at them.
+// One that cannot be read, because it does not decode or its byte is outside
+// the three, is BucketOwnerEnforced, so that no ACL grants what the bucket's
+// owner may have disabled, as a public-access block that does not decode
+// refuses. v21 lets the ACLs decide: it takes one that does not decode for
+// ObjectWriter, and returns a byte outside the three as stored, which each of
+// its readers tests only for BucketOwnerEnforced or BucketOwnerPreferred
 // (https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_acl_s3.cc#L678-L706,
 // https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_common.cc#L1631,
 // https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L6868 and
-// https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_bucket.cc#L148-L149 at v21.1.2).
+// https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_bucket.cc#L148-L149 at v21.1.2;
+// docs/differences.md, "rgw-go stores and enforces ownership controls a floor
+// radosgw ignores").
 func OwnershipOf(attrs map[string][]byte) Ownership {
 	b, ok := attrs[AttrOwnershipControls]
 	if !ok {
@@ -93,7 +97,7 @@ func OwnershipOf(attrs map[string][]byte) Ownership {
 	}
 	o := DecodeOwnership(denc.NewDecoder(b))
 	if o > ObjectWriter {
-		return ObjectWriter
+		return BucketOwnerEnforced
 	}
 	return o
 }

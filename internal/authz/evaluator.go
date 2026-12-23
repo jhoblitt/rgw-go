@@ -241,13 +241,13 @@ func (e *Evaluator) objectPrelude(ctx context.Context, r *op.Request, a policy.A
 // and DeleteObjects' per-key check
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L6818-L6838 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7743-L7775 at v20.2.4).
-// The resource's inputs are bucket's: its ACL and owner, its policy parsed
-// with its own tenant, and its public-access block, which applies with the
-// request's bucket's. The request's bucket supplies requester pays and the
-// x-amz-expected-bucket-owner comparison. A copy source's suspended bucket
-// and undecodable ACL or block are refused unmarked, as radosgw reads a
-// source inside verify_permission; a source policy that does not parse is
-// refused marked, and for every requester.
+// The resource's inputs are bucket's: its ACL, its object ownership, its
+// owner, its policy parsed with its own tenant, and its public-access block,
+// which applies with the request's bucket's. The request's bucket supplies
+// requester pays and the x-amz-expected-bucket-owner comparison. A copy
+// source's suspended bucket and undecodable ACL or block are refused
+// unmarked, as radosgw reads a source inside verify_permission; a source
+// policy that does not parse is refused marked, and for every requester.
 func (e *Evaluator) VerifyBucketIn(ctx context.Context, r *op.Request, a policy.Action, perm acl.Permission, bucket *op.BucketRecord, key meta.ObjKey) error {
 	ids, b, reqBlock, rule, err := e.explicitPrelude(ctx, r, bucket)
 	if err != nil {
@@ -388,6 +388,16 @@ type bucketInputs struct {
 	acl    acl.Policy
 	policy *policy.Policy
 	block  *acl.PublicAccessBlock
+}
+
+// enforced is whether the bucket's object ownership is BucketOwnerEnforced, as
+// one that cannot be read counts: neither its ACL nor any of its objects'
+// grants anything, and its owner owns every object in it, whoever the object's
+// ACL names (op.ObjectACLFor). The setting is the bucket's that holds the
+// resource, a copy source's own for its source, and comes with the bucket's
+// record.
+func (b *bucketInputs) enforced() bool {
+	return acl.OwnershipOf(b.rec.Attrs) == acl.BucketOwnerEnforced
 }
 
 func suspended(rec *op.BucketRecord) bool { return rec.Info.Flags&meta.BucketSuspended != 0 }
@@ -596,7 +606,8 @@ type check struct {
 	reqBlock *acl.PublicAccessBlock
 	// object is the object's ACL for an object check, nil for a bucket check.
 	object *acl.Policy
-	// ownerOnly puts the bucket owner in place of the ACL fallback.
+	// ownerOnly puts the bucket owner in place of the ACL fallback, as
+	// BucketOwnerEnforced does for every check.
 	ownerOnly bool
 }
 
@@ -613,7 +624,12 @@ type check struct {
 // against the owner of the object's ACL, or the bucket's, needing an Allow
 // from its identity policies and, separately, an Allow or a grant from the
 // resource; within its account a policy must allow, and the ACLs are not
-// consulted.
+// consulted. Under BucketOwnerEnforced op.ObjectACLFor names the bucket's owner
+// for an object too, where v21, the release with the setting, still takes the
+// object's ACL's
+// (https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_common.cc#L1582-L1609 at v21.1.2;
+// docs/differences.md, "rgw-go stores and enforces ownership controls a floor
+// radosgw ignores").
 func (e *Evaluator) permit(r *op.Request, c *check) (ok bool, rule string) {
 	id := identity{id: &r.Identity}
 	if v, present := op.HeaderValue(r.Header, "X-Amz-Expected-Bucket-Owner"); present {
@@ -659,7 +675,13 @@ func expectedOwner(o meta.Owner) string {
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L1528-L1562 at v20.2.4):
 // requester pays, RestrictPublicBuckets when a resource policy is given,
 // the policies, and when they pass and withACL, the ACLs, or for an
-// ownerOnly check the bucket's owner.
+// ownerOnly check, and for every check under BucketOwnerEnforced, the bucket's
+// owner. v21 skips only the object's ACL under that setting, and passes no
+// owner in its place
+// (https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_common.cc#L1630-L1640 at v21.1.2;
+// docs/differences.md, as for permit). A check that asks for acl.PermNone, as
+// a write's for its ACL and tag headers (op's verifyACLAndTags), asks only
+// whether a policy denies, so the setting does not change its answer.
 func (e *Evaluator) permitOne(r *op.Request, id identity, c *check, accountRoot, withACL bool,
 	resource *policy.Policy, ids []*policy.Policy,
 ) (ok bool, rule string) {
@@ -679,7 +701,7 @@ func (e *Evaluator) permitOne(r *op.Request, id identity, c *check, accountRoot,
 	if !withACL {
 		return false, "no policy allows"
 	}
-	if c.ownerOnly {
+	if c.ownerOnly || c.perm != acl.PermNone && c.bucket.enforced() {
 		return bucketOwner(id, c)
 	}
 	if c.object != nil {
@@ -805,15 +827,16 @@ func bucketACL(r *op.Request, id identity, c *check) (ok bool, rule string) {
 // within the permission mask, as the ACL passes its owner
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_acl.cc#L171-L173 at v19.2.7 and v20.2.4),
 // and no one else. IgnorePublicAcls sets an anonymous owner aside, as
-// acl.Policy.Perm does.
+// acl.Policy.Perm does, and so does BucketOwnerEnforced: an unauthenticated
+// request never owns what others write to the bucket.
 func bucketOwner(id identity, c *check) (ok bool, rule string) {
 	switch {
 	case c.perm&id.PermMask() != c.perm:
 		return false, "permission mask"
 	case !id.IsOwnerOf(c.bucket.acl.Owner.ID):
 		return false, "not the bucket owner"
-	case id.IsAnonymous() && c.ignorePublicACLs():
-		return false, "anonymous bucket owner under IgnorePublicAcls"
+	case id.IsAnonymous() && (c.bucket.enforced() || c.ignorePublicACLs()):
+		return false, "anonymous bucket owner"
 	}
 	return true, "bucket owner"
 }

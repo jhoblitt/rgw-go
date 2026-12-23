@@ -94,17 +94,17 @@ var _ = Describe("Ownership", func() {
 		Entry("3, the first byte past the three", uint8(3)),
 		Entry("255", uint8(255)),
 	)
-	DescribeTable("reads a failed decode as ObjectWriter, OwnershipControls' default, never BucketOwnerEnforced",
+	DescribeTable("reads a failed decode as BucketOwnerEnforced, under which no ACL decides",
 		func(b []byte, want error) {
 			d := denc.NewDecoder(b)
-			Expect(acl.DecodeOwnership(d)).To(Equal(acl.ObjectWriter))
+			Expect(acl.DecodeOwnership(d)).To(Equal(acl.BucketOwnerEnforced))
 			Expect(d.Err()).To(MatchError(want))
 		},
-		Entry("a compat version above 1", ownershipBytes(2, 2, 0), denc.ErrIncompatible),
+		Entry("a compat version above 1", ownershipBytes(2, 2, 2), denc.ErrIncompatible),
 		Entry("no bytes", []byte{}, denc.ErrShortBuffer),
 		Entry("a header whose struct_len runs past the end", []byte{1, 1, 1, 0, 0, 0}, denc.ErrShortBuffer),
-		Entry("a struct_len of 0 before a 0 byte, which the read takes past the struct end",
-			[]byte{1, 1, 0, 0, 0, 0, 0}, denc.ErrOverread),
+		Entry("a struct_len of 0 before an ObjectWriter byte, which the read takes past the struct end",
+			[]byte{1, 1, 0, 0, 0, 0, 2}, denc.ErrOverread),
 	)
 })
 
@@ -128,19 +128,19 @@ var _ = Describe("OwnershipOf", func() {
 		Entry("no attrs", map[string][]byte(nil)),
 		Entry("other attrs only", map[string][]byte{"user.rgw.acl": {9}, "user.rgw.public-access": {1}}),
 	)
-	DescribeTable("reads an attr that does not decode as ObjectWriter, as get_object_ownership catches the throw",
+	DescribeTable("reads an attr that does not decode as BucketOwnerEnforced, where get_object_ownership defaults it",
 		func(b []byte) {
-			Expect(acl.OwnershipOf(map[string][]byte{acl.AttrOwnershipControls: b})).To(Equal(acl.ObjectWriter), "attr %x", b)
+			Expect(acl.OwnershipOf(map[string][]byte{acl.AttrOwnershipControls: b})).To(Equal(acl.BucketOwnerEnforced), "attr %x", b)
 		},
 		Entry("an empty attr", []byte{}),
 		Entry("a header cut short", []byte{1, 1, 1, 0}),
 		Entry("an attr truncated before its setting", []byte{1, 1, 1, 0, 0, 0}),
-		Entry("a compat version above 1 around BucketOwnerEnforced", ownershipBytes(2, 2, 0)),
-		Entry("a struct_len of 0 before a BucketOwnerEnforced byte", []byte{1, 1, 0, 0, 0, 0, 0}),
+		Entry("a compat version above 1 around ObjectWriter", ownershipBytes(2, 2, 2)),
+		Entry("a struct_len of 0 before an ObjectWriter byte", []byte{1, 1, 0, 0, 0, 0, 2}),
 	)
-	DescribeTable("reads a byte outside the three as ObjectWriter, as each of v21's readers treats it",
+	DescribeTable("reads a byte outside the three as BucketOwnerEnforced, where each of v21's readers lets the ACLs decide",
 		func(v uint8) {
-			Expect(acl.OwnershipOf(map[string][]byte{acl.AttrOwnershipControls: ownershipBytes(1, 1, v)})).To(Equal(acl.ObjectWriter))
+			Expect(acl.OwnershipOf(map[string][]byte{acl.AttrOwnershipControls: ownershipBytes(1, 1, v)})).To(Equal(acl.BucketOwnerEnforced))
 		},
 		Entry("3", uint8(3)),
 		Entry("255", uint8(255)),

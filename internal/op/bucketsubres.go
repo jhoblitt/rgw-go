@@ -100,7 +100,8 @@ func retryBucketWrite(ctx context.Context, r *Request, o Op, f func() error) err
 // GetBucketACL is RGWGetACLs at bucket scope
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L5695-L5734 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6275-L6314 at v20.2.4):
-// s->bucket_acl, as BucketACLFor reads it.
+// s->bucket_acl, as BucketACLFor reads it, or under BucketOwnerEnforced the
+// bucket owner's (bucketOwnerACL).
 type GetBucketACL struct {
 	// Policy is the bucket's ACL.
 	Policy acl.Policy
@@ -129,7 +130,11 @@ func (o *GetBucketACL) VerifyPermission(ctx context.Context, r *Request) error {
 
 // Execute takes the bucket's ACL.
 func (o *GetBucketACL) Execute(ctx context.Context, r *Request) error {
-	p, err := BucketACLFor(ctx, r.BucketRec)
+	read := BucketACLFor
+	if ownerEnforced(r.BucketRec) {
+		read = bucketOwnerACL
+	}
+	p, err := read(ctx, r.BucketRec)
 	if err != nil {
 		return err
 	}

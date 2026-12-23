@@ -36,10 +36,11 @@ type Authorizer interface {
 	// VerifyBucketIn is VerifyBucket against an explicit bucket and key:
 	// CopyObject's source and DeleteObjects' per-key check. key.Name "" is the
 	// bucket ARN. Every input that describes the resource comes from bucket:
-	// the ARN, the ACL, the bucket policy, parsed with bucket's own tenant, and
-	// the owner. bucket's public-access block applies as well as the request's
-	// bucket's: IgnorePublicACLs holds when either block sets it, and each
-	// block's RestrictPublicBuckets is judged against its own bucket's owner.
+	// the ARN, the ACL, the object ownership, the bucket policy, parsed with
+	// bucket's own tenant, and the owner. bucket's public-access block applies
+	// as well as the request's bucket's: IgnorePublicACLs holds when either
+	// block sets it, and each block's RestrictPublicBuckets is judged against
+	// its own bucket's owner.
 	// Beyond its block, the request's bucket supplies only the requester-pays
 	// check and the x-amz-expected-bucket-owner comparison, whose header names
 	// the request's bucket.

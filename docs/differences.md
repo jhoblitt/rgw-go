@@ -8165,6 +8165,116 @@ rgw-go does the following.
   ([api.go:8036-8041](https://github.com/aws/aws-sdk-go/blob/v1.55.8/service/s3/api.go#L8036-L8041),
   [api.go:10562-10567](https://github.com/aws/aws-sdk-go/blob/v1.55.8/service/s3/api.go#L10562-L10567)).
 
+  Under BucketOwnerEnforced no ACL grants anything
+  (`internal/authz/evaluator.go`). A request that no policy decides is
+  allowed to the bucket's owner alone, within its permission mask, on the
+  bucket and on every object in it, whoever wrote the object and whatever
+  its ACL says; everyone else needs a policy. The two permissions a write's
+  ACL and tag headers need stay with the policies ("A write's ACL and tag
+  headers need s3:PutObjectAcl and s3:PutObjectTagging", below). Amazon S3:
+  "the object and bucket ACLs are no longer part of an access evaluation", and
+  "the bucket owner automatically owns and has full control over every object
+  in the bucket" (https://docs.aws.amazon.com/AmazonS3/latest/userguide/about-object-ownership.html, read in
+  [AWS's copy of the guide](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/about-object-ownership.md)).
+  v21.1.2 stops at skipping an object's ACL
+  ([rgw_common.cc:1630-1640](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_common.cc#L1630-L1640)).
+  rgw-go differs from it where Amazon S3 does:
+  - the bucket's own ACL grants nothing, on the bucket or, through the Swift
+    read and write flags it can carry, on its objects. v21.1.2 consults it
+    for both
+    ([rgw_common.cc:1452-1457](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_common.cc#L1452-L1457),
+    [rgw_common.cc:1657-1660](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_common.cc#L1657-L1660)).
+    PutBucketOwnershipControls takes BucketOwnerEnforced only over a private
+    ACL, but a floor's PutBucketAcl stores any ACL afterwards;
+  - the bucket's owner passes on every object. v21.1.2 puts nothing in the
+    skipped ACL's place, so an owner outside any account is refused every
+    object, those it wrote included, unless a policy allows it;
+  - an identity of an account is compared with the bucket's owner to tell a
+    request within the account from one across accounts, for an object too.
+    v21.1.2 compares it with the owner the object's ACL names
+    ([rgw_common.cc:1589-1591](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_common.cc#L1589-L1591));
+  - a copy's source is judged by its own bucket's setting. v21.1.2 judges
+    UploadPartCopy's by the destination's
+    ([rgw_op.cc:4520-4525](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L4520-L4525),
+    [rgw_common.cc:1115-1124](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_common.cc#L1115-L1124))
+    and CopyObject's by the source bucket's ACL, whatever the setting
+    ([rgw_op.cc:6326-6331](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L6326-L6331));
+  - GetBucketAcl and GetObjectAcl answer FULL_CONTROL to the bucket's owner
+    and nothing else, as Amazon S3 returns "the bucket-owner-full-control
+    ACL" ([api_op_GetObjectAcl.go:28-31](https://github.com/aws/aws-sdk-go-v2/blob/service/s3/v1.99.0/service/s3/api_op_GetObjectAcl.go#L28-L31)),
+    and GetBucketPolicyStatus does not count the bucket's ACL. v21.1.2
+    answers the stored ACL and counts it
+    ([rgw_op.cc:6707-6717](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L6707-L6717),
+    [rgw_op.cc:9985-9989](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L9985-L9989)).
+
+  rgw-go differs from v21.1.2 in two more cases, on which Amazon S3 says
+  nothing:
+  - an object's ACL that does not decode is not read: the bucket's owner is
+    served, and anyone else needs a policy, or has 403. radosgw answers every
+    request that reads such an ACL 500 UnknownError, -EIO, the owner's and an
+    admin's included, before it checks any permission. v21.1.2 does so under
+    this setting too
+    ([rgw_op.cc:356-360](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L356-L360)),
+    and rgw-go under every other;
+  - an unauthenticated request is never the owner's, even in a bucket that
+    the user `anonymous` owns, and needs a policy. radosgw runs it as that
+    user, so v21.1.2 passes it on the bucket, which it judges by the bucket's
+    ACL: that gives any owner READ_ACP and WRITE_ACP, and whatever it grants
+    the owner by name
+    ([rgw_acl.cc:171-173](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_acl.cc#L171-L173)).
+    It refuses the request the objects, as it does any owner outside an
+    account.
+
+  `docs/ceph-upstream-bugs.md` has the first three as "[v21's
+  BucketOwnerEnforced leaves the bucket's ACL
+  granting](ceph-upstream-bugs.md#v21s-bucketownerenforced-leaves-the-buckets-acl-granting)"
+  and "[v21's BucketOwnerEnforced leaves each object to the owner its ACL
+  names](ceph-upstream-bugs.md#v21s-bucketownerenforced-leaves-each-object-to-the-owner-its-acl-names)",
+  and the fourth with radosgw's other copy source inputs.
+
+  An upload's initiator who is not the bucket's owner therefore needs
+  s3:ListMultipartUploadParts on the key from a policy to list its parts, and
+  s3:AbortMultipartUpload to abort it. Amazon S3 allows it both by default
+  ([mpuoverview.md:126-127](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/mpuoverview.md?plain=1#L126-L127)).
+  v21.1.2 refuses both to an initiator outside any account: its ListParts asks
+  the upload's ACL, which it skips
+  ([rgw_op.cc:8017-8027](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L8017-L8027)), and its
+  abort asks for WRITE on the bucket
+  ([rgw_op.cc:7960-7972](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L7960-L7972)), as
+  the floors' and rgw-go's do under any setting.
+
+  The stored ACLs stay as they are, and grant again once the setting is
+  changed, as in Amazon S3. That includes the ACL of an object written, or an
+  upload begun, while the setting held. It is still its writer's, who owns the
+  object again from then on. In Amazon S3 "objects written to the bucket while
+  the Bucket owner enforced setting was applied are still owned by the bucket
+  owner"
+  ([about-object-ownership.md:64](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/about-object-ownership.md?plain=1#L64)).
+  ListObjects, ListMultipartUploads and ListParts still name that writer as
+  the owner, as v21.1.2's do
+  ([rgw_rest_s3.cc:2062](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_rest_s3.cc#L2062),
+  [rgw_rest_s3.cc:5001-5003](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_rest_s3.cc#L5001-L5003),
+  [rgw_rest_s3.cc:4931-4932](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_rest_s3.cc#L4931-L4932)).
+  BucketOwnerPreferred and ObjectWriter leave every ACL deciding,
+  as does a bucket without the setting.
+
+  A setting that cannot be read, because it does not decode or its byte is
+  none of the three, counts as BucketOwnerEnforced (`acl.OwnershipOf`,
+  `internal/acl/ownership.go`), so that no ACL grants what the bucket's owner
+  may have disabled, as a public-access block that does not decode refuses
+  ("A public-access block that does not decode refuses the request", above).
+  No ACL write is taken either, until PutBucketOwnershipControls or
+  DeleteBucketOwnershipControls replaces it. v21.1.2 lets the ACLs decide
+  ([rgw_object_ownership.cc:91-106](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_object_ownership.cc#L91-L106);
+  `docs/ceph-upstream-bugs.md`, "[v21 lets a bucket's ACLs grant under an
+  ownership setting it cannot
+  read](ceph-upstream-bugs.md#v21-lets-a-buckets-acls-grant-under-an-ownership-setting-it-cannot-read)").
+
+  A floor radosgw serving the same bucket enforces none of this: it reads no
+  setting, so through it every stored ACL still grants, and the bucket's
+  owner is refused an object whose ACL does not grant to it.
+  BucketOwnerEnforced holds only for requests that rgw-go serves.
+
   Its three ops differ from v21.1.2's in two ways. No ACL grant authorizes the
   three. v21.1.2 falls back to the bucket's ACL with the READ_ACP and
   WRITE_ACP its `op_to_perm` maps the two actions to
@@ -8194,10 +8304,10 @@ rgw-go does the following.
   request's load and the retry. The S3 handler does not route the three ops
   yet, so each still answers 501 NotImplemented ("ownershipControls
   requests are served as v21 serves them", above). Nor does this tree
-  enforce the setting in full: under BucketOwnerEnforced an object's ACL
-  still grants, and PutObject, CopyObject and CreateMultipartUpload still
-  take any canned ACL or grant header. Enforcement is complete only once
-  both are enforced, and the three ops stay unrouted until then.
+  enforce the setting in full: under it PutObject, CopyObject and
+  CreateMultipartUpload still store any canned ACL or grant header, which
+  grants nothing until the setting is changed. The three ops stay unrouted
+  until those are refused.
 - **DeleteObjects asks for MFA for the keys that name a version.** On a
   bucket with MFA delete, rgw-go refuses a DeleteObjects any of whose keys
   names a version, `null` included, with 403 AccessDenied through its
@@ -14017,8 +14127,8 @@ does the following.
   policy denies it, while another account's root needs none, as it passes
   the identity side as a root; the account's own root passes, as it passes
   every action. Where no policy decides, no ACL permission is asked of anyone
-  outside an account: a user, a role and the anonymous user are refused only
-  by a Deny. This is how CreateBucket's s3:PutBucketAcl is judged for a user
+  outside an account, under BucketOwnerEnforced too: a user, a role and the
+  anonymous user are refused only by a Deny. This is how CreateBucket's s3:PutBucketAcl is judged for a user
   outside an account, and how s3:PutObject itself judges a role outside an
   account, whom radosgw refuses only in its user-ACL check
   ([rgw_common.cc:1286](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L1286),

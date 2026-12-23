@@ -207,7 +207,9 @@ func BucketACLFor(ctx context.Context, rec *BucketRecord) (acl.Policy, error) {
 // only then is the bucket's ACL read. An ACL that does not decode is
 // decode_policy's -EIO, an UnknownError, and a missing object is the head
 // read's -ENOENT, NoSuchKey. The warning about a head without an ACL is
-// logged once per state, so once per request.
+// logged once per state, so once per request. Under BucketOwnerEnforced it is
+// the bucket owner's policy (bucketOwnerACL), whatever the head holds, even an
+// ACL that does not decode.
 func ObjectACLFor(ctx context.Context, st *ObjectState, bucket *BucketRecord) (acl.Policy, error) {
 	if st == nil || !st.Exists {
 		var key string
@@ -215,6 +217,9 @@ func ObjectACLFor(ctx context.Context, st *ObjectState, bucket *BucketRecord) (a
 			key = st.Key.Name
 		}
 		return acl.Policy{}, fmt.Errorf("%w: %s", ErrNoSuchKey, key)
+	}
+	if ownerEnforced(bucket) {
+		return bucketOwnerACL(ctx, bucket)
 	}
 	if b, ok := st.Attrs[meta.AttrACL]; ok {
 		return decodeACL(b, "object "+st.Key.Name)
@@ -224,11 +229,24 @@ func ObjectACLFor(ctx context.Context, st *ObjectState, bucket *BucketRecord) (a
 		slog.WarnContext(ctx, "couldn't find acl header for object, generating default",
 			slog.String("bucket", bucket.Info.Bucket.Name), slog.String("key", st.Key.Name))
 	}
-	bucketACL, err := BucketACLFor(ctx, bucket)
+	return bucketOwnerACL(ctx, bucket)
+}
+
+// bucketOwnerACL gives FULL_CONTROL to the owner bucket's ACL names, and
+// nothing to anyone else. Under BucketOwnerEnforced it is the ACL ?acl shows
+// for the bucket and its objects, whatever is stored: Amazon S3 answers "the
+// bucket-owner-full-control ACL with the owner being the account that created
+// the bucket" (aws-sdk-go-v2's GetBucketAcl and GetObjectAcl, service/s3
+// v1.99.0), where v21 shows the stored one
+// (https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L6707-L6717 at v21.1.2;
+// docs/differences.md, "rgw-go stores and enforces ownership controls a floor
+// radosgw ignores").
+func bucketOwnerACL(ctx context.Context, bucket *BucketRecord) (acl.Policy, error) {
+	p, err := BucketACLFor(ctx, bucket)
 	if err != nil {
 		return acl.Policy{}, err
 	}
-	return acl.DefaultPolicy(meta.ParseOwner(bucketACL.Owner.ID), bucketACL.Owner.DisplayName), nil
+	return acl.DefaultPolicy(meta.ParseOwner(p.Owner.ID), p.Owner.DisplayName), nil
 }
 
 // decodeACL is decode_policy

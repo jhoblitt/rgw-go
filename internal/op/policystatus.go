@@ -48,14 +48,16 @@ func (o *GetBucketPolicyStatus) VerifyPermission(ctx context.Context, r *Request
 // public-access block sets. The policy is judged as Amazon S3 judges one, the
 // same on both releases, where radosgw's is_public differs from that and
 // between the releases (docs/differences.md, "A bucket policy is public as
-// Amazon S3 judges it").
+// Amazon S3 judges it"). Under BucketOwnerEnforced the ACL grants nothing, so
+// it does not make the bucket public, where v21 still counts it
+// (https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L9985-L9989 at v21.1.2).
 func (o *GetBucketPolicyStatus) Execute(ctx context.Context, r *Request) error {
 	bacl, err := BucketACLFor(ctx, r.BucketRec)
 	if err != nil {
 		return err
 	}
 	p := storedBucketPolicy(ctx, r)
-	o.IsPublic = (p != nil && p.IsPublic()) || bacl.IsPublic()
+	o.IsPublic = (p != nil && p.IsPublic()) || bacl.IsPublic() && !ownerEnforced(r.BucketRec)
 	return nil
 }
 
