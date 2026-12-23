@@ -4,6 +4,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/jhoblitt/rgw-go/internal/rgwtext"
 )
@@ -33,6 +34,13 @@ type Env struct {
 	keys map[string]*envValues
 	// unsent are the keys MarkUnsent names.
 	unsent []string
+	// sentKeys are keys without those unsent names, where forAllow has built
+	// them for every condition to read.
+	sentKeys map[string]*envValues
+	// absent are the keys MarkAbsent names.
+	absent []string
+	// also are the keys and values SetAlso sets.
+	also map[string]string
 	// deny are the keys and values SetForDeny sets.
 	deny map[string]string
 	// denyOr are the second readings SetForDenyOr and SetForDenyOrAbsent
@@ -160,6 +168,8 @@ func (e *Env) Clone() Env {
 	c := Env{
 		keys:   make(map[string]*envValues, len(e.keys)),
 		unsent: slices.Clone(e.unsent),
+		absent: slices.Clone(e.absent),
+		also:   maps.Clone(e.also),
 		deny:   maps.Clone(e.deny),
 		denyOr: make(map[string][]reading, len(e.denyOr)),
 	}
@@ -182,6 +192,45 @@ func (e *Env) MarkUnsent(key string) {
 	if !slices.Contains(e.unsent, key) {
 		e.unsent = append(e.unsent, key)
 	}
+}
+
+// MarkAbsent records that Amazon S3's request context holds no key where
+// radosgw's holds one, as radosgw names the user of an anonymous request. Each
+// condition of a statement is judged on both: one that allows needs each to
+// hold on both, and one that denies takes each to hold where it holds on either
+// (Statement.EvalConditions). MarkUnsent's keys are kept apart, since a Deny
+// judges its conditions on those all together.
+func (e *Env) MarkAbsent(key string) { e.absent = append(e.absent, key) }
+
+// SetAlso records that Amazon S3's request context holds key with other alone,
+// where radosgw's holds another value. Each condition of a statement is judged
+// on both, as MarkAbsent describes.
+func (e *Env) SetAlso(key, other string) {
+	if e.also == nil {
+		e.also = make(map[string]string)
+	}
+	e.also[key] = other
+}
+
+// withAlso is a copy of e's keys, with each key SetAlso names holding the value
+// it was set to, alone. It shares the other keys' values with e, which no
+// evaluation changes.
+func (e *Env) withAlso() map[string]*envValues {
+	keys := make(map[string]*envValues, len(e.keys)+len(e.also))
+	maps.Copy(keys, e.keys)
+	for key, value := range e.also {
+		keys[key] = &envValues{added: []string{value}, linked: []string{value}}
+	}
+	return keys
+}
+
+// forAllow is the request context an Allow's conditions also need to hold on
+// where MarkAbsent or SetAlso names a key: e with SetAlso's values, and with
+// MarkAbsent's keys as MarkUnsent's.
+func (e *Env) forAllow() Env {
+	c := Env{keys: e.withAlso(), unsent: slices.Concat(e.unsent, e.absent)}
+	c.sentKeys = c.sent().keys
+	return c
 }
 
 // withoutUnsent is a copy of e with the keys MarkUnsent names absent, and
@@ -233,6 +282,9 @@ func (e *Env) otherSpellings(name string) (keys []string, settled bool) {
 func (e *Env) sent() Env {
 	if len(e.unsent) == 0 {
 		return *e
+	}
+	if e.sentKeys != nil {
+		return Env{keys: e.sentKeys}
 	}
 	keys := maps.Clone(e.keys)
 	for _, key := range e.unsent {
@@ -291,28 +343,115 @@ func (e *Env) addDenyOr(key string, r reading) {
 	e.denyOr[key] = append(e.denyOr[key], r)
 }
 
-// forDenyOr is one request context for each second reading SetForDenyOr and
-// SetForDenyOrAbsent record: forDeny with that reading's key holding its
-// value alone, or absent. Each differs from forDeny in that one key.
-func (e *Env) forDenyOr() []Env {
-	if len(e.denyOr) == 0 {
-		return nil
+// setApart are the keys MarkAbsent and SetAlso name, whose readings go
+// together: radosgw's values of them all, or Amazon S3's.
+func (e *Env) setApart() []string {
+	return slices.AppendSeq(slices.Clone(e.absent), maps.Keys(e.also))
+}
+
+// denyReading is a request context a Deny reads beside forDeny. differs are
+// the sets of keys it holds otherwise than forDeny does.
+type denyReading struct {
+	env     Env
+	differs [][]string
+}
+
+// forDenyOr is the request contexts a Deny reads beside forDeny: every
+// combination of Amazon S3's reading of the keys set apart with the second
+// readings SetForDenyOr and SetForDenyOrAbsent record, but the one forDeny is.
+func (e *Env) forDenyOr() []denyReading {
+	all := []denyReading{{env: e.forDeny()}}
+	if apart := e.setApart(); len(apart) > 0 {
+		amazon := all[0].env
+		amazon.also = e.also
+		keys := amazon.withAlso()
+		for _, key := range e.absent {
+			delete(keys, key)
+		}
+		all = append(all, denyReading{env: Env{keys: keys}, differs: [][]string{apart}})
 	}
-	amazon := e.forDeny()
-	var ctxs []Env
 	for key, rs := range e.denyOr {
-		for _, r := range rs {
-			keys := maps.Clone(amazon.keys)
-			if keys == nil {
-				keys = make(map[string]*envValues)
+		for _, from := range slices.Clone(all) {
+			for _, r := range rs {
+				keys := maps.Clone(from.env.keys)
+				if keys == nil {
+					keys = make(map[string]*envValues)
+				}
+				if r.absent {
+					delete(keys, key)
+				} else {
+					keys[key] = &envValues{added: []string{r.value}, linked: []string{r.value}}
+				}
+				all = append(all, denyReading{env: Env{keys: keys}, differs: slices.Concat(from.differs, [][]string{{key}})})
 			}
-			if r.absent {
-				delete(keys, key)
-			} else {
-				keys[key] = &envValues{added: []string{r.value}, linked: []string{r.value}}
-			}
-			ctxs = append(ctxs, Env{keys: keys})
 		}
 	}
-	return ctxs
+	return all[1:]
+}
+
+// answers is whether c is to be judged on r: it reads some key of each set r
+// holds otherwise. Where it reads none of one, it answers as on the reading
+// that leaves that set as forDeny has it.
+func (r denyReading) answers(c Condition) bool {
+	return !slices.ContainsFunc(r.differs, func(keys []string) bool { return !c.readsAny(keys) })
+}
+
+// readsAny is whether c reads one of keys, as its own key or as a variable, in
+// any case of ASCII's letters. A value names a variable's key somewhere in its
+// text, and radosgw takes the key from the last value of a condition that names
+// a variable, whatever that value is (runtimeKey).
+func (c Condition) readsAny(keys []string) bool {
+	if len(keys) == 0 {
+		return false
+	}
+	return slices.ContainsFunc(keys, func(key string) bool { return rgwtext.EqualFold(c.Key, key) }) ||
+		slices.ContainsFunc(c.Values, func(v string) bool {
+			return (c.IsRuntime || strings.Contains(v, "$")) &&
+				slices.ContainsFunc(keys, func(key string) bool { return containsFold(v, key) })
+		})
+}
+
+// containsFold is whether s holds key, a condition key's name, once ASCII
+// letters are folded. It looks for the name's colon, which few texts repeat.
+func containsFold(s, key string) bool {
+	colon := strings.IndexByte(key, ':')
+	for at := 0; ; at++ {
+		i := strings.IndexByte(s[at:], ':')
+		if i < 0 {
+			return false
+		}
+		at += i
+		if from := at - colon; from >= 0 && from+len(key) <= len(s) && rgwtext.EqualFold(s[from:from+len(key)], key) {
+			return true
+		}
+	}
+}
+
+// readings are the request contexts an evaluation judges conditions on, each
+// built when first asked for and then kept for every statement.
+type readings struct {
+	env Env
+	// setApart are the keys env.setApart returns.
+	setApart []string
+	forDeny  func() Env
+	others   func() []denyReading
+	forAllow func() Env
+	// bare is the readings of env without the keys MarkUnsent names, nil when
+	// it names none.
+	bare func() *readings
+}
+
+func newReadings(env Env) *readings {
+	r := &readings{env: env, setApart: env.setApart()}
+	r.forDeny = sync.OnceValue(r.env.forDeny)
+	r.others = sync.OnceValue(r.env.forDenyOr)
+	r.forAllow = sync.OnceValue(r.env.forAllow)
+	r.bare = sync.OnceValue(func() *readings {
+		bare, ok := r.env.withoutUnsent()
+		if !ok {
+			return nil
+		}
+		return newReadings(bare)
+	})
+	return r
 }

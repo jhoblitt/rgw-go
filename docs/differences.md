@@ -9192,6 +9192,61 @@ rgw-go does the following.
   condition on an ACL header the request does not send holds only where it holds
   without the key", above), so `StringEqualsIfExists` `S3:X-Amz-Acl` still
   grants it. No Deny's answer changes, nor whether a policy is public.
+- **An anonymous request has no aws:username.** radosgw gives a request without
+  credentials the user `anonymous`, and so the `aws:username` `anonymous` and the
+  `aws:PrincipalType` `User` (docs/ceph-upstream-bugs.md, "[radosgw gives an
+  anonymous request the aws:username anonymous and the aws:PrincipalType
+  User](ceph-upstream-bugs.md#radosgw-gives-an-anonymous-request-the-awsusername-anonymous-and-the-awsprincipaltype-user)").
+  Amazon S3's anonymous caller has no `aws:username`, and its
+  `aws:PrincipalType` is `Anonymous`
+  ([reference_policies_variables.html](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_variables.html#principaltable),
+  read on 2026-12-23). rgw-go judges each condition of a bucket policy on an
+  anonymous request with radosgw's values and with Amazon S3's
+  (`markAnonymous`, `internal/authz/env.go`; `policy.Env.MarkAbsent`,
+  `policy.Env.SetAlso`):
+
+  - A condition of a statement that denies holds where it holds on either. So a
+    Deny on `Null` `aws:username` `true`, on `StringNotLike` `aws:username`
+    `*` or on `StringEquals` `aws:PrincipalType` `Anonymous` refuses anonymous
+    requests, 403 AccessDenied, which radosgw serves. A Deny on `StringEquals`
+    `aws:username` `anonymous` or `aws:PrincipalType` `User` still refuses them,
+    as on radosgw. So does a Deny under an `IfExists` operator on one user's
+    name, such as `StringEqualsIfExists` `aws:username` `bob`: it holds for a
+    request without the name, so it refuses every anonymous request, as Amazon
+    S3 does and radosgw does not. Under plain `StringEquals` it refuses bob
+    alone. Two conditions of one Deny may hold on different readings, and then
+    refuse together.
+  - A condition of a statement that allows holds where it holds on both. So an
+    Allow to everyone on `StringLike` `aws:username` `*`, on `StringEquals`
+    `aws:PrincipalType` `User` or on `StringNotEquals` `aws:username` `anonymous`
+    grants signed requests alone, and one on `StringEquals` `aws:username`
+    `anonymous` grants no anonymous request, as on Amazon S3. A negated operator
+    on another name, `StringNotEquals` `aws:username` `bob`, still grants an
+    anonymous request, as on both.
+
+  A bucket that serves the public on radosgw through an Allow whose condition
+  names `anonymous`, or the type `User`, stops serving it on rgw-go: anonymous
+  requests get 403 AccessDenied. Write instead:
+
+  - for anonymous requests alone, where the Allow named `anonymous`:
+    `StringEqualsIfExists` `aws:username` `anonymous`, which holds on both
+    readings and refuses signed requests as before;
+  - for everyone, signed or not, where it named the type `User`: the statement
+    with `"Principal": "*"` and without that condition, or with `StringEquals`
+    `aws:PrincipalType` `["User", "Anonymous"]`.
+
+  The variable `${aws:username}` is read the same way: with radosgw's value, and
+  as one without a value. An Allow on the key in another case, such as `Null`
+  `AWS:UserName` `true`, still does not hold for an anonymous request, though
+  radosgw's and Amazon S3's both do ("An Allow's condition on a key the request
+  sends in another case holds only where Amazon S3's answer for that key does",
+  above): the rule only refuses, so no request radosgw refuses is granted.
+
+  A signed request's answers do not change, nor does whether a policy is public.
+  Amazon's table gives an account's root user no `aws:username` either, and the
+  `aws:PrincipalType` `Account`; rgw-go keeps radosgw's values for one, its user
+  id and `User`. It also gives an anonymous caller the `aws:userid` `anonymous`,
+  a key that radosgw sets for no request and rgw-go does not either.
 - **A Deny reads the condition keys Amazon S3 sets.** radosgw's request
   environment holds few of the condition keys Amazon S3's request context
   holds for an S3 request, and holds some of them with other values
@@ -9227,9 +9282,11 @@ rgw-go does the following.
   radosgw's environment. Amazon S3's request context is radosgw's environment
   with each key below holding the value Amazon S3 gives it, alone
   (`amazonKeys`, `internal/authz/env.go`). A
-  statement that allows reads radosgw's environment alone, so that rgw-go never
+  statement that allows reads none of these values, so that rgw-go never
   grants what a radosgw serving the same zone refuses: an Allow conditioned on
-  one of these keys answers as radosgw's does.
+  one of these keys answers as radosgw's does. The keys of an anonymous
+  request's user are read by both effects ("An anonymous request has no
+  aws:username", above).
 
   The keys, each with the value Amazon's documentation of it gives:
 

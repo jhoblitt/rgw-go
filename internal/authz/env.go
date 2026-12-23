@@ -31,9 +31,10 @@ type envPair struct{ key, value string }
 // among them; the evaluator adds those where the op does. Last come keys
 // radosgw does not add: those of the ACL and the tags a CopyObject or a
 // CreateMultipartUpload sets (writeKeys), then the object-lock keys of the
-// lock the request sets (lockKeys). Beside them, and read by a Deny alone, it
+// lock the request sets (lockKeys). Beside them, and read by a Deny, it
 // holds the values Amazon S3's request context gives the keys radosgw leaves
-// out or sets otherwise (amazonKeys).
+// out or sets otherwise (amazonKeys); an Allow reads the ones for who asks too,
+// on an anonymous request (markAnonymous).
 //
 // radosgw's environment is an unordered_multimap, and on Tentacle which of a
 // key's values a typed condition reads depends on how many pairs the
@@ -217,7 +218,25 @@ func baseEnvFor(cfg Config, r *op.Request, a policy.Action, v objectVersion) pol
 			env.SetForDenyOr(o.key, o.value)
 		}
 	}
+	markAnonymous(&env, r)
 	return env
+}
+
+// markAnonymous adds Amazon S3's reading of the keys radosgw sets from the user
+// it gives an anonymous request. Such a request has no aws:username, and its
+// aws:PrincipalType is Anonymous
+// (https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_variables.html#principaltable,
+// read on 2026-12-23), where radosgw's are anonymous and User
+// (docs/ceph-upstream-bugs.md, "radosgw gives an anonymous request the
+// aws:username anonymous and the aws:PrincipalType User"). A signed request's
+// keys stay radosgw's, an account's root user's among them
+// (docs/differences.md, "An anonymous request has no aws:username").
+func markAnonymous(env *policy.Env, r *op.Request) {
+	if !(identity{&r.Identity}).IsAnonymous() {
+		return
+	}
+	env.MarkAbsent("aws:username")
+	env.SetAlso("aws:PrincipalType", "Anonymous")
 }
 
 // objectVersion is the version of the object a check is on, which
