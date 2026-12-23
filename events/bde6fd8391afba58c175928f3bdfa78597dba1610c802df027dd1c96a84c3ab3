@@ -1,0 +1,1 @@
+{"v":2,"task":"T-gate","kind":"depended","actor":"phase2-controller","reason":"phase 2 defect found by WP-42's review","dependencies":["WP-54"],"parent":"f9078aff087c8ab485b7ad8afdbf98e21b60dfb5"}
