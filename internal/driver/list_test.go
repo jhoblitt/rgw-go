@@ -198,7 +198,7 @@ var _ = Describe("ListObjects", func() {
 	})
 	It("renders an index entry as the listing's object entry", func(ctx SpecContext) {
 		e := entry("k", 9)
-		e.Meta.AccountedSize, e.Meta.StorageClass, e.Meta.AppendableValue = 7, "", true
+		e.Tag, e.Meta.AccountedSize, e.Meta.StorageClass, e.Meta.AppendableValue = "tx0", 7, "", true
 		seedEntry(e)
 		res, err := s.ListObjects(ctx, rec, op.ListObjectsParams{MaxKeys: 10})
 		Expect(err).NotTo(HaveOccurred())
@@ -206,11 +206,14 @@ var _ = Describe("ListObjects", func() {
 			Key: meta.ObjKey{Name: "k"}, Size: 7, Mtime: indexMtime, ETag: "e-k",
 			Owner: meta.UserOwner(meta.UserID{ID: "alice"}), OwnerDisplayName: "Alice",
 			StorageClass: meta.StorageClassStandard, IsLatest: true, Exists: true, Appendable: true, Category: rgwcls.CategoryMain,
+			WriteTag: "tx0", Indexed: op.IndexedWrite{Exists: true, Tag: "tx0", ETag: "e-k", Mtime: indexMtime},
 		}}), "accounted_size is the listed Size, an empty class is STANDARD, an unversioned entry is current, at epoch 0")
 	})
 	It("reconciles a pending entry against its head and drops one whose head is gone", func(ctx SpecContext) {
 		seedEntry(pending(entry("gone", 1), "tx1"))
-		seedEntry(pending(entry("stale", 1), "tx1"))
+		indexed := entry("stale", 1)
+		indexed.Tag = "tx0"
+		seedEntry(pending(indexed, "tx1"))
 		stater.StatObjectStub = func(_ context.Context, _ *op.BucketRecord, k meta.ObjKey) (*op.ObjectState, error) {
 			if k.Name == "gone" {
 				return &op.ObjectState{Key: k, Exists: false}, nil
@@ -231,6 +234,8 @@ var _ = Describe("ListObjects", func() {
 		Expect(keys(res.Entries)).To(Equal([]string{"stale"}), "rgw_rados.cc:10361-10377 drops the missing head")
 		Expect(res.Entries[0].Size).To(BeEquivalentTo(100), "a compressed head's accounted size is its original size, :10385-10386")
 		Expect(res.Entries[0].ETag).To(Equal("fresh"))
+		Expect(res.Entries[0].Indexed).To(Equal(op.IndexedWrite{Exists: true, Tag: "tx0", ETag: "e-stale", Mtime: indexMtime, Pending: []string{"tx1"}}), "the write the index held")
+		Expect(res.Entries[0].WriteTag).To(Equal("tx2"), "the head's")
 		Expect(res.Entries[0].StorageClass).To(Equal("COLD"))
 		Expect(res.Entries[0].Owner).To(Equal(meta.UserOwner(meta.UserID{ID: "bob"})), "the owner comes from the head's ACL, :10401-10407")
 

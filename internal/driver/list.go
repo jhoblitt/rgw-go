@@ -171,7 +171,7 @@ rounds:
 				continue
 			}
 			key.Instance = e.Key.Instance
-			if !p.ListVersions && !visible(e) {
+			if !p.ListVersions && !visible(&e.DirEntry) {
 				continue
 			}
 			if key.NS != p.NS {
@@ -195,7 +195,7 @@ rounds:
 				continue
 			}
 			if count < maxN {
-				res.NextMarker, res.NextMarkerInstance = key.Name, nextInstance(e)
+				res.NextMarker, res.NextMarkerInstance = key.Name, nextInstance(&e.DirEntry)
 			}
 			if !strings.HasPrefix(key.Name, p.Prefix) {
 				continue
@@ -414,13 +414,29 @@ func visible(e *rgwcls.DirEntry) bool {
 	return current(e) && e.Flags&rgwcls.FlagDeleteMarker == 0
 }
 
+// listedEntry is an index entry a listing keeps, and the write the index held
+// for it before checkDiskState put the head's values in its place.
+type listedEntry struct {
+	rgwcls.DirEntry
+	indexed op.IndexedWrite
+}
+
+// indexedWrite is the write e, as read from the index, says it indexes.
+func indexedWrite(e *rgwcls.DirEntry) op.IndexedWrite {
+	w := op.IndexedWrite{Exists: e.Exists, Tag: e.Tag, ETag: e.Meta.ETag, Mtime: e.Meta.Mtime}
+	for i := range e.PendingMap {
+		w.Pending = append(w.Pending, e.PendingMap[i].Tag)
+	}
+	return w
+}
+
 // objectEntry is the listing's rendering of index entry e under key, the
 // name parsed from it with its instance: the accounted size as the Size
 // radosgw lists, the owner as stored, none for an empty one, an empty
 // storage class as STANDARD
 // (get_canonical_storage_class), the version flags, the versioned epoch and
 // the category.
-func objectEntry(key meta.ObjKey, e *rgwcls.DirEntry) op.ObjectEntry {
+func objectEntry(key meta.ObjKey, e *listedEntry) op.ObjectEntry {
 	var owner meta.Owner
 	if e.Meta.Owner != "" {
 		owner = meta.ParseOwner(e.Meta.Owner)
@@ -433,12 +449,14 @@ func objectEntry(key meta.ObjKey, e *rgwcls.DirEntry) op.ObjectEntry {
 		Owner:            owner,
 		OwnerDisplayName: e.Meta.OwnerDisplayName,
 		StorageClass:     cmp.Or(e.Meta.StorageClass, meta.StorageClassStandard),
-		IsLatest:         current(e),
+		IsLatest:         current(&e.DirEntry),
 		DeleteMarker:     e.Flags&rgwcls.FlagDeleteMarker != 0,
 		Exists:           e.Exists,
 		Appendable:       e.Meta.AppendableValue,
 		VersionedEpoch:   e.VersionedEpoch,
 		Category:         e.Meta.Category,
+		WriteTag:         e.Tag,
+		Indexed:          e.indexed,
 	}
 }
 
@@ -474,7 +492,7 @@ func (t *shardTracker) atEnd() bool { return t.pos >= len(t.names) }
 // dropped, by its own key and the index key it was listed under, which
 // visited says there was.
 type orderedRound struct {
-	entries   []rgwcls.DirEntry
+	entries   []listedEntry
 	truncated bool
 	last      rgwcls.ObjKey
 	lastIndex string
@@ -548,6 +566,7 @@ func (s *Store) listOrdered(ctx context.Context, rec *op.BucketRecord, startAfte
 		t := &trackers[best]
 		name := t.names[t.pos]
 		ent := t.ret.Dir.Entries[name]
+		indexed := indexedWrite(&ent)
 		keep := true
 		if needsDiskCheck(&ent, true) {
 			if keep, err = s.checkDiskState(ctx, rec, indexVer, &ent, updates, t.oid); err != nil {
@@ -558,10 +577,10 @@ func (s *Store) listOrdered(ctx context.Context, rec *op.BucketRecord, startAfte
 		if keep {
 			if i, ok := listed[name]; ok {
 				slog.WarnContext(ctx, "reassigned a listed entry, which should not happen", slog.String("key", name))
-				round.entries[i] = ent
+				round.entries[i] = listedEntry{ent, indexed}
 			} else {
 				listed[name] = len(round.entries)
-				round.entries = append(round.entries, ent)
+				round.entries = append(round.entries, listedEntry{ent, indexed})
 				count++
 			}
 		}
@@ -956,7 +975,7 @@ rounds:
 				// instance before it sets the entry's.
 				res.NextMarkerInstance = ""
 				if ok {
-					res.NextMarker, res.NextMarkerInstance = key.Name, nextInstance(e)
+					res.NextMarker, res.NextMarkerInstance = key.Name, nextInstance(&e.DirEntry)
 				}
 			}
 			if !ok {
@@ -964,7 +983,7 @@ rounds:
 				continue
 			}
 			key.Instance = e.Key.Instance
-			if (!p.ListVersions && !visible(e)) || key.NS != p.NS || (p.NameFilter != nil && !p.NameFilter(key.Name)) ||
+			if (!p.ListVersions && !visible(&e.DirEntry)) || key.NS != p.NS || (p.NameFilter != nil && !p.NameFilter(key.Name)) ||
 				!strings.HasPrefix(key.Name, p.Prefix) {
 				continue
 			}
@@ -998,7 +1017,7 @@ rounds:
 // does not parse is radosgw's -EINVAL.
 func (s *Store) listUnordered(ctx context.Context, rec *op.BucketRecord, start listPos, prefix string,
 	numEntries uint32, listVersions bool,
-) (entries []rgwcls.DirEntry, truncated bool, last listPos, err error) {
+) (entries []listedEntry, truncated bool, last listPos, err error) {
 	pool, oids, err := s.indexShards(ctx, rec)
 	if err != nil {
 		return nil, false, listPos{}, err
@@ -1034,6 +1053,7 @@ shards:
 		indexVer.Epoch = ver
 		for _, name := range slices.Sorted(maps.Keys(ret.Dir.Entries)) {
 			ent := ret.Dir.Entries[name]
+			indexed := indexedWrite(&ent)
 			keep := true
 			if needsDiskCheck(&ent, false) {
 				if keep, err = s.checkDiskState(ctx, rec, indexVer, &ent, updates, oid); err != nil {
@@ -1050,7 +1070,7 @@ shards:
 			}
 			marker = resumeAfter(name, ent.Key, listVersions)
 			last = marker
-			entries = append(entries, ent)
+			entries = append(entries, listedEntry{ent, indexed})
 			count++
 		}
 		if !ret.IsTruncated {

@@ -1534,6 +1534,61 @@ Found by C18's reviews on 2026-12-22 (P4, R5), on the emulator, and numbered bef
 - **Depends on:** C18, and V42 and V43, which change these paths. **PR:** one, or one for each
   behaviour. **Brief:** about 35 lines.
 
+### Task C23: lifecycle acts on a version linked before its index completion that C16 skips
+
+Found by C16's second and third reviews (R2-2, R3-2) on 2026-12-22, and numbered before C16
+merged (PP-12).
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `internal/driver/lc_actions.go`, `internal/driver/lc_same_write_test.go`,
+  `docs/differences.md`.
+- **Security boundary:** the pass that removes data. A wrong removal is final, so adversarial
+  review applies (PP-14).
+- **Why:** a radosgw gateway's versioned write whose completion a reshard refuses links first. The
+  version's list entry then holds nothing of the write, or for a null version the values of the
+  write before, under one pending op, until another link of the key lists the version again. C16
+  acts on a named version in this state while its head carries that op's tag, since only the
+  version's own link lists it. Two others it skips at every pass and logs, where radosgw expires
+  them:
+  - **a null version**, the key's first or one written again;
+  - **a named version whose attrs were written since**, by PutObjectTagging for one. The attr write
+    gave the head and the instance entry its own tag, so nothing carries the listed op's.
+- **What stands in the way:**
+  - For a null version, two states of a null write T in flight leave the same list entry, instance
+    entry and head as one that linked, once T's completion has landed and its link has not:
+    1. the first link of a key put before it had versions copies the plain entry, T's op on it, to
+       the list at epoch 1 (`convert_plain_entry_to_versioned`);
+    2. the link of a newer version copies the current null version's entry, T's op on it, to the
+       list (`demote_current`), at the epoch the instance entry keeps until T links.
+  - For the named version, the listed op's tag was the only proof that the head holds the write
+    linked. An attr write and a later write of the version's data, as a system request naming its
+    version id makes, both replace it.
+- **Decisions to make first**, each with its proof or its counterexample:
+  1. A null version's list entry that does not exist, at an epoch above 1, under one op the head
+     carries, which state 1 cannot make: whether any relist of rgw-go's (`relistNull`) lists T
+     early either.
+  2. For a rewritten null version nothing on the index tells state 2 apart, so only a repair does:
+     a pass writes the version's list entry again from its instance entry, by a link that is
+     harmless to a write in flight, and acts at the next pass. What T's own link then does.
+  3. For the named version, whether that repair serves it too, or whether its instance entry,
+     completed by the head's tag at the listed epoch with no op pending, is proof enough: what a
+     later write of the same version id leaves there before its own link.
+
+  Early removal is worse than late: without a proof the version stays skipped.
+- **Behaviour:** each of the two versions is acted on at the next pass, or at the one after a
+  repair, by its own age. A write in flight, T in state 1 or 2 or a later write of a named version,
+  is never removed, marked over or transitioned.
+- **Specs, on both releases:**
+  - the null shapes that "a version linked before its index completion" leaves turn to acted on;
+  - its entry "its attrs written since" for the named version turns to acted on, for a removal and
+    a transition, and "its instance entry of another write" stays as it is;
+  - states 1 and 2, with T by radosgw's steps and by rgw-go, stopped before its link, keep T's data;
+  - every spec of "keeps a write the listing did not show" passes unchanged.
+- **s3-tests (PP-19):** none: the state needs a reshard that refuses a gateway's completion, which
+  no client can time.
+- **Depends on:** C16; V43, which lists null versions again; V44. **PR:** one. **Brief:** about 40
+  lines.
+
 ## Order
 
 The owner asked for lifecycle early, so C6, C9 and C10a sit in the earliest waves their
@@ -1557,6 +1612,7 @@ dependencies allow; none of them waits on versioning.
 | sweep | C21 | C18 |
 | sweep | C22 | C18, V42 and V43; it takes C21's answer on Tentacle's reshard log |
 | sweep | C16 | C17, which changes the same file; C10b and C11 are on main. It merges apart from V27 and V28, which change it too |
+| sweep | C23 | C16, V43 and V44 |
 
 - C12 and C13 are this unit's cluster tasks. They run one at a time with every other unit's
   cluster tasks, and C12's recordings land one at a time through the controller. C12 (b) can

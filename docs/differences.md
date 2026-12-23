@@ -18753,8 +18753,10 @@ the correct S3 result, in RADOS state radosgw reads as its own.
   "[radosgw's lifecycle transition of a version writes its head
   unguarded](ceph-upstream-bugs.md#radosgws-lifecycle-transition-of-a-version-writes-its-head-unguarded)").
   rgw-go's transition reads the version again and goes on only while it is
-  the one listed, at the listed mtime and ETag and at the RADOS version its
-  decision read, and its rewrite lands only on the head that read returned,
+  the one listed, at the listed mtime and ETag on a bucket never versioned
+  and the same write of its data on any other ("Lifecycle removes an object
+  only as it was listed"), and at the RADOS version its decision read, and
+  its rewrite lands only on the head that read returned,
   compared by its write tag, or by its manifest for a head without one,
   whatever the key (`lcBucket.transition`, `internal/driver/lc_transition.go`;
   `copyData` with raw set, `internal/driver/copy.go`). A write or a removal
@@ -18764,6 +18766,20 @@ the correct S3 result, in RADOS state radosgw reads as its own.
   completion or link fails keeps the version"). Where radosgw's guarded rewrite
   loses a race it counts the transition as done, logging and, on Tentacle,
   notifying it, though nothing moved.
+- **A lifecycle transition moves a version whose attrs were written after
+  its link.** An attr write, a PutObjectTagging among them, stamps the
+  version's head a nanosecond past its mtime, and the entry a versions
+  listing reads keeps the mtime the version was linked with. radosgw's
+  `transition_obj` fails with ECANCELED unless the head is at the listed
+  mtime
+  ([rgw_rados.cc:5216-5220](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5216-L5220),
+  [rgw_rados.cc:5449-5453](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L5449-L5453)),
+  so it cancels the transition of such a version at every pass
+  (docs/ceph-upstream-bugs.md, "[radosgw's lifecycle never transitions a
+  version whose attrs were written after its
+  link](ceph-upstream-bugs.md#radosgws-lifecycle-never-transitions-a-version-whose-attrs-were-written-after-its-link)").
+  rgw-go moves it and rewrites its head at the listed mtime
+  (`lcBucket.transitionListed`, `internal/driver/lc_transition.go`).
 - **A lifecycle transition writes none of the OLH attrs it read.** A null
   version's head is its key's OLH head, and radosgw's transition reads it
   without following the OLH, so the attrs it rewrites carry `olh.info`,
@@ -18788,9 +18804,10 @@ the correct S3 result, in RADOS state radosgw reads as its own.
   removes a pending attr (docs/ceph-upstream-bugs.md, "[radosgw's removal
   of an OLH head's pending attr moves the null version's
   mtime](ceph-upstream-bugs.md#radosgws-removal-of-an-olh-heads-pending-attr-moves-the-null-versions-mtime)"),
-  so radosgw never moves such a null version. rgw-go compares the null
-  version's instance entry, read again, with the listing, as its
-  expirations do (`lcBucket.listedAs`), and rewrites the head at the listed
+  so radosgw never moves such a null version. rgw-go tells it by the write
+  tags of its head and its index entries, which that removal leaves, as its
+  expirations do (`lcBucket.listedAs`; "Lifecycle removes an object only as
+  it was listed"), and rewrites the head at the listed
   mtime, which puts the head's mtime back to the index entry's.
 - **A lifecycle transition never acts on a stored Date past real_time.**
   radosgw's worker reads a stored Transition Date past
@@ -18936,14 +18953,109 @@ the correct S3 result, in RADOS state radosgw reads as its own.
 
   On a bucket that was ever versioned the worker acts on the version listed
   in the same way (`lcBucket.markCurrent` and `lcBucket.removeVersion`,
-  `internal/driver/lc_actions.go`):
+  `internal/driver/lc_actions.go`), but a version is the one listed while it
+  is the same write of its data, whatever has written its attrs since: the
+  entry a versions listing reads keeps the mtime the version was linked
+  with, where an attr write moves the head's a nanosecond on, so an exact
+  compare would skip the version at every pass. radosgw expires such a
+  version, as rgw-go does. The same write is told so
+  (`lcBucket.listedAs`):
+  - It is judged by the write the bucket index held for the entry listed,
+    its write tag, ETag and mtime (`op.ObjectEntry.Indexed`), and not by the
+    values the listing answers, which it takes from the version's head where
+    the entry has a pending op, as radosgw's listing does. A stopped gateway,
+    or an attr write in flight as a newer version links, leaves such an op on
+    the list entry for good, and the head may hold a write that has not
+    linked.
+  - The head is at that ETag, and carries that write tag, which every write
+    of the version's data or attrs replaces and radosgw's removal of a
+    pending attr, which moves the head's mtime, leaves.
+  - A version whose attrs were written since carries another tag. A named one
+    then has to be at the entry's mtime, or up to a millisecond past it,
+    which no run of attr writes a nanosecond each passes in practice.
+  - The null version's head also takes another tag, one no index entry
+    carries, from the key's first OLH init, and radosgw may set its mtime
+    back to that of the write before (docs/ceph-upstream-bugs.md,
+    "[radosgw's OLH init, replay and repair set back the mtime of a null
+    write landing after their
+    read](ceph-upstream-bugs.md#radosgws-olh-init-replay-and-repair-set-back-the-mtime-of-a-null-write-landing-after-their-read)").
+    So where its head's tag is not the listed one, its instance entry, read
+    after the head and at the listed versioned_epoch, says it
+    (`nullListedAs`): it has the listed tag and no op pending, so that no
+    write of the version has begun since, or it has the head's tag and the
+    listed mtime but for attr writes.
+  - A named version may have linked before its write completed its index
+    entry, as a radosgw gateway's can while the bucket reshards. Its list
+    entry then has no tag, ETag or mtime for good (docs/ceph-upstream-bugs.md,
+    "[radosgw links a versioned write whose index completion the class
+    refused, leaving its list entry pending until the version is
+    removed](ceph-upstream-bugs.md#radosgw-links-a-versioned-write-whose-index-completion-the-class-refused-leaving-its-list-entry-pending-until-the-version-is-removed)").
+    It is the one listed while its head carries the tag of the one op on that
+    entry, and its instance entry was completed by that write at the listed
+    versioned_epoch, with no op pending (`linkedEarly`).
+  - The cost is nothing for a version whose head has the listed tag. For a
+    null version whose head has another, the check reads the version marker's
+    entry and the one behind it; for a named version linked before its
+    completion, its instance entry; and for a null delete marker over a named
+    version, the null version's instance and list entries. Reading the ages
+    below costs a null version with an op pending on its list entry the first
+    two of these again, for each rule.
+
+  The ages the rules count, a version's own and the time it became
+  noncurrent, which is the mtime of the version above it, come from the list
+  entry, and where that may have been linked before its write completed it,
+  from the later of its mtime and the head's (`lcBucket.age`,
+  `internal/driver/lc_bucket.go`). radosgw takes the head's wherever an op is
+  pending. The null version's head may have been set back, so there its
+  instance entry is read too. A version
+  that none of them gives an mtime, as while its write's index completion is
+  still to come, is as young as can be, and it and the version below it stay.
+
+  One case is left in which the version below a null version goes early, as it
+  does on radosgw. A radosgw replay sets the null version's head back to the
+  mtime of the null write before, and an attr write of the version then
+  completes its instance entry with that mtime. The mtime of the write itself
+  is then in the list entry at most, which the link of a newer version
+  overwrites, so nothing the pass can read has it, and the version below counts
+  as noncurrent since the null write before.
+
+  A version not proven to be the one listed is skipped, whatever the clocks
+  of the gateways say, since no removal can be undone. Most are decided on
+  afresh at the next pass. These wait until a link lists the version again,
+  as the removal of a newer version that makes it current does, while radosgw
+  expires them:
+  - a null version whose attrs were written after a radosgw gateway's removal
+    of a pending attr moved its head's mtime, which reads as a write of its
+    data whose link is still to come;
+  - a null version put before its key had an OLH, its attrs not written
+    since, on whose instance entry a stopped gateway left an op;
+  - a null version, the key's first or one written again, that linked before
+    its write completed its index entry: its list entry has nothing of the
+    write, or the values of the write before, as it does while a null write
+    is in flight that the key's conversion to versions, or a newer version's
+    link, listed early;
+  - a named version that linked so and whose attrs were written since;
+  - a version whose head a gateway wrote and never linked, having stopped.
+
+  Each bucket's pass logs in one line at Info how many versions it left so,
+  how many null delete markers it withheld and how many versions it could not
+  age, with the first one's key
+  (`lcBucket.logUnproven`); a bucket that logs the same at every pass has
+  versions that wait.
+
+  What stays is a write of the same bytes that gives its version the listed
+  mtime, or up to a millisecond past it, which only a system request's
+  `rgwx-mtime` or a chance of the clocks does: on a named version, or on the
+  null version once the write has completed its index entry, it reads as an
+  attr write of the version listed.
+
+  Each action is then held to the head it read:
   - The current expiration writes its delete marker only while the key's
-    current version, read again through its OLH, is the instance listed, at
-    the listed mtime and ETag, and the marker carries that ETag and mtime as
-    If-Match and `x-amz-if-match-last-modified-time`, which the delete
-    checks on the version current when the marker links, atomically on an
-    enabled bucket ("A conditional delete marker is checked against the
-    version current when it links"). radosgw's marker carries `unmod_since`
+    current version, read again through its OLH, is the instance listed, and
+    the marker carries the listed ETag as If-Match, which the delete checks
+    on the version current when the marker links, atomically on an enabled
+    bucket ("A conditional delete marker is checked against the version
+    current when it links"). radosgw's marker carries `unmod_since`
     alone, which the class compares only with an instance entry that exists,
     and an enabled bucket's marker has a fresh instance, so it can hide a
     version a PUT wrote after the listing (docs/ceph-upstream-bugs.md,
@@ -18960,15 +19072,27 @@ the correct S3 result, in RADOS state radosgw reads as its own.
     an attr write landing between the condition's read and the link goes
     unseen; the marker over it removes nothing on an enabled bucket, and the
     one effect is a marker over a version whose attrs, its tags among them,
-    changed in that window. The null version is judged by its
-    index entry, read again, and its marker carries no
-    `x-amz-if-match-last-modified-time`, which the delete would check on the
-    key's OLH head: that head holds the null version's data, and a write to
-    it that sets no mtime, as radosgw's removal of a modification's pending
-    attr, moves its mtime (docs/ceph-upstream-bugs.md, "[radosgw's removal of
+    changed in that window. A marker over a
+    named version carries that version's mtime, as read again, as
+    `x-amz-if-match-last-modified-time`, which tells the same bytes written
+    under the version's id since, to the second. A marker over the null
+    version carries none, which the delete would check on the key's OLH
+    head: that head holds the null version's data, and a write to it that
+    sets no mtime, as radosgw's removal of a modification's pending attr,
+    moves its mtime (docs/ceph-upstream-bugs.md, "[radosgw's removal of
     an OLH head's pending attr moves the null version's
     mtime](ceph-upstream-bugs.md#radosgws-removal-of-an-olh-heads-pending-attr-moves-the-null-versions-mtime)");
     its `Expect`, the OLH head's write tag, guards it instead.
+  - The null delete marker over a named version replaces the null version the
+    key's OLH head holds, and is written only while the list entry of that
+    null version is proven, as above, to be of the write the head holds, or
+    the head holds none (`lcBucket.nullLinked`), which reads those entries.
+    A radosgw gateway's null write whose link is still to come
+    carries nothing on the head that says so, and the marker would remove its
+    data. A client's DeleteObject without a versionId still does, as
+    radosgw's does (docs/ceph-upstream-bugs.md, "[radosgw's null version
+    removal takes the data of a null PutObject that links after
+    it](ceph-upstream-bugs.md#radosgws-null-version-removal-takes-the-data-of-a-null-putobject-that-links-after-it)").
   - On a suspended bucket the null delete marker carries the key's OLH head
     as read again as `DeleteParams.Expect`, whose write tag is the null
     version's, or, on a key with no null data, the one the key's first OLH
@@ -18990,7 +19114,7 @@ the correct S3 result, in RADOS state radosgw reads as its own.
   - A delete marker is removed by its version only while its index entry is
     a marker at the listed versioned_epoch, which tells one marker from
     another, and its removal carries the marker as read again, its
-    versioned_epoch and mtime, as `Expect` and that mtime as
+    versioned_epoch and mtime, as `Expect`, and that mtime as
     `x-amz-if-match-last-modified-time`. The listed mtime is not compared: a
     null delete marker takes the pending op of the null entry it replaces,
     which a slow index completion leaves there, and a listing reports a
@@ -19017,11 +19141,12 @@ the correct S3 result, in RADOS state radosgw reads as its own.
     Squid](ceph-upstream-bugs.md#radosgws-lifecycle-never-removes-a-null-delete-marker-on-squid)").
     rgw-go removes it on both releases, as Tentacle does.
   - A noncurrent version is removed by its instance, `null` for an empty
-    one, only while it is still the version listed, the null version judged
-    by its index entry. The removal carries the listed ETag and mtime as
-    If-Match and `x-amz-if-match-last-modified-time`, which the delete
-    checks on the version's index entry, and the version as read again as
-    `Expect`, which the delete checks before its unlink and again in the
+    one, only while it is still the version listed. The removal carries the
+    listed ETag as If-Match, and for a named version the mtime read again as
+    `x-amz-if-match-last-modified-time`, which the delete
+    checks on the version's index entry, and the
+    version as read again as `Expect`, by its write tag, which the delete
+    checks before its unlink and again in the
     replay that removes the version's head. So a null version that a
     suspended bucket's PUT rewrote since is kept, where radosgw's removal of
     a named version takes no condition (docs/ceph-upstream-bugs.md,

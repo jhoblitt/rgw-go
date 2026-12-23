@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"time"
 
+	"github.com/jhoblitt/rgw-go/internal/cls/rgw"
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/lifecycle"
 	"github.com/jhoblitt/rgw-go/internal/meta"
@@ -226,32 +228,34 @@ const (
 //     since the listing is never hidden;
 //   - for the null delete marker the key's OLH head is read too, which holds
 //     the null version's data when there is one, and is e when e is the null
-//     version;
+//     version; data no list entry of the key is proven to be (nullLinked) may
+//     be that of a null write whose link is still to come, and is skipped;
 //   - the bucket's record is read again (recheck);
 //   - on a bucket with object lock as that record has it, a retention or
 //     legal hold on that null version keeps it, and no marker is written
 //     (lcLockCheck); a marker over any other version removes nothing and is
 //     written;
-//   - the marker carries e's ETag as IfMatch, and for a version that is not
-//     the null version e's mtime as IfMatchLastModified, which DeleteObject
-//     checks on the version current when it links, atomically on an enabled
-//     bucket; it reads the null version's mtime from the key's OLH head, which
-//     drifts from it (listedAs). On an enabled bucket the marker carries e's
-//     mtime as UnmodifiedSince too, as remove_expired_obj sends it, which the
-//     class compares with no new marker's entry
+//   - the marker carries e's ETag as IfMatch, which DeleteObject checks on
+//     the version current when it links, atomically on an enabled bucket, and
+//     for a version that is not the null version its mtime as read again,
+//     which an attr write moves from e's, as IfMatchLastModified, which tells
+//     the same bytes written under a versionId since, by a radosgw gateway,
+//     to the second. The null version's it would read from the OLH head,
+//     which drifts from it.
+//     On an enabled bucket it carries the version as read again as Expect,
+//     which the marker's condition requires current, by its instance and write
+//     tag, when the marker links: a version a PUT wrote since with e's body
+//     keeps the marker off, as does an attr write since. It carries no
+//     UnmodifiedSince, which remove_expired_obj sends and the class compares
+//     with no new marker's entry
 //     (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1690-L1701 at v19.2.7,
-//     https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1831-L1842 at v20.2.4),
-//     and the version as read again as Expect, which the marker's condition
-//     requires current, by its instance and write tag, when the marker links:
-//     a version a PUT wrote since, with e's body and an mtime IfMatch and
-//     IfMatchLastModified would pass, or none for the null version, keeps the
-//     marker off, as does an attr write since.
+//     https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1831-L1842 at v20.2.4).
 //     The null delete marker carries the OLH head as read as Expect, whose
 //     write tag, the null version's, or the one its OLH's first init gave a
 //     key without one, its init checks on the OLH head and its replay before
 //     it removes the null version's data, so a null write whose head write
-//     lands after that read refuses it. A null write whose head write landed
-//     before it, its link still to come, carries its modification from that
+//     lands after that read refuses it. An rgw-go null write whose head write
+//     landed before it, its link still to come, carries its modification from that
 //     head write (nullInit), so the marker's condition waits on it and is
 //     evaluated on the write once it links, or the marker answers
 //     ConcurrentModification once its wait has passed (nullWriteInFlight):
@@ -259,9 +263,9 @@ const (
 //     olhCondStale when the marker first reads it is not waited on, and
 //     another request's replay of the marker's log applies its removal of the
 //     null data without the marker's guard (docs/differences.md, "A versioned
-//     write whose version a delete removes before its link succeeds"). The
-//     marker carries no UnmodifiedSince: the class compares that with the
-//     null version's own entry and, finding it no older, would write nothing.
+//     write whose version a delete removes before its link succeeds"). An
+//     UnmodifiedSince the class would compare with the null version's own
+//     entry and, finding it no older, write nothing.
 //     A failed condition or Expect, or a version gone, is a skip.
 //
 // Then the notification of radosgw's ObjectExpirationCurrent and
@@ -284,6 +288,7 @@ func (b *lcBucket) markCurrent(ctx context.Context, rec *op.BucketRecord, rule *
 		return
 	}
 	if st.Key.Instance != e.Key.Instance || !same {
+		b.leave(&b.unproven, e.Key)
 		slog.DebugContext(ctx, "lifecycle skips an object changed since its listing", attrs...)
 		return
 	}
@@ -298,6 +303,17 @@ func (b *lcBucket) markCurrent(ctx context.Context, rec *op.BucketRecord, rule *
 				append(attrs, slog.Any("error", err))...)
 			return
 		}
+		linked, lerr := b.nullLinked(ctx, rec, key.Name, head)
+		if lerr != nil {
+			slog.WarnContext(ctx, "lifecycle could not read the index entries of the null version the null delete marker replaces; the object stays",
+				append(attrs, slog.Any("error", lerr))...)
+			return
+		}
+		if !linked {
+			b.leave(&b.withheld, key)
+			slog.DebugContext(ctx, "lifecycle writes no null delete marker over a null version a write may still be linking", attrs...)
+			return
+		}
 	}
 	b.p.at(ctx, lcStepReread, key)
 	cur := b.recheck(ctx, key, attrs, lcRecheckRemoval)
@@ -310,14 +326,12 @@ func (b *lcBucket) markCurrent(ctx context.Context, rec *op.BucketRecord, rule *
 			return
 		}
 	}
-	p := op.DeleteParams{IfMatch: e.ETag, MarkerOwner: e.Owner, MarkerOwnerDisplayName: e.OwnerDisplayName, Expect: st}
+	p := op.DeleteParams{IfMatch: e.Indexed.ETag, MarkerOwner: e.Owner, MarkerOwnerDisplayName: e.OwnerDisplayName, Expect: st}
 	if e.Key.Instance != "" {
-		p.IfMatchLastModified = e.Mtime
+		p.IfMatchLastModified = st.Mtime
 	}
 	if null {
 		p.Expect = head
-	} else {
-		p.UnmodifiedSince = e.Mtime
 	}
 	_, err = s.DeleteObject(ctx, cur, key, p)
 	switch {
@@ -335,23 +349,69 @@ func (b *lcBucket) markCurrent(ctx context.Context, rec *op.BucketRecord, rule *
 	})
 }
 
+// lcAttrDrift bounds how far attr writes move a version's mtime: each stamps
+// the head a nanosecond past the mtime it read and completes the instance
+// entry with that (SetObjectAttrs), while the list entry keeps the mtime the
+// version was linked with.
+const lcAttrDrift = time.Millisecond
+
+// attrsMoved reports whether t, a version's mtime, is was but for the attr
+// writes made since, which only move it forward.
+func attrsMoved(was, t time.Time) bool {
+	d := t.Sub(was)
+	return d >= 0 && d < lcAttrDrift
+}
+
 // listedAs reports whether st, a version that is no delete marker read again
-// by its key or through its OLH, is still e, the version a listing gave, at
-// e's mtime and ETag. The null version's data is the key's OLH head, whose
-// RADOS mtime moves with any write to it that sets none, as the removal of a
-// modification's pending attr does
-// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L7754-L7797 at v19.2.7,
-// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L8417-L8460 at v20.2.4;
-// docs/ceph-upstream-bugs.md, "radosgw's removal of an OLH head's pending
-// attr moves the null version's mtime"), so the null version is judged by
-// its instance entry, read again, at e's mtime, ETag and versioned_epoch,
-// and its head by the ETag.
+// by its key or through its OLH, is proven to be still e, the version a
+// listing gave: the same write of its data, whatever has written its attrs
+// since. A version not proven to be is skipped, since a wrong removal is
+// final. The proof is of the write the bucket index held for e
+// (op.ObjectEntry.Indexed), not of e's own values, which the listing takes
+// from the head where the entry has a pending op, so that they may be those
+// of a write that has not linked. It asks no clock, since a gateway's may be
+// hours off:
+//   - The ETag tells other data, and not the same bytes written again, which
+//     any gateway does to the null version, and a radosgw gateway to a named
+//     one, by a PUT, copy or completion naming its versionId on a suspended
+//     bucket (docs/differences.md, "A write's versionId is ignored").
+//   - A head that carries the entry's write tag holds the write the entry
+//     indexes, wherever its mtime is: every write of the data or the attrs
+//     sets a fresh tag, and the removal of a modification's pending attr,
+//     which moves the mtime of the OLH head that holds the null version's
+//     data, leaves the tag
+//     (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L7754-L7797 at v19.2.7,
+//     https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L8417-L8460 at v20.2.4;
+//     docs/ceph-upstream-bugs.md, "radosgw's removal of an OLH head's pending
+//     attr moves the null version's mtime").
+//   - An attr write changes the tag and leaves the list entry as it was. A
+//     named version is then told by its head's mtime (attrsMoved), which a
+//     write of its data sets to the time it is made.
+//   - The null version's head is not: its mtime moves as above, and radosgw's
+//     OLH init, replay and repair may set it back to the mtime of the write
+//     before (docs/ceph-upstream-bugs.md, "radosgw's OLH init, replay and
+//     repair set back the mtime of a null write landing after their read").
+//     Its instance entry, read after st, tells it (nullListedAs).
+//   - A named version whose entry never held a write linked before that write
+//     completed the entry, and is told by the op it linked under
+//     (linkedEarly), whose write its instance entry then has, in place of
+//     e.Indexed.
+//
+// So the index is read only for such a version, and for the null version, and
+// only where its head's tag is not the listed entry's.
 func (b *lcBucket) listedAs(ctx context.Context, rec *op.BucketRecord, e *op.ObjectEntry, st *op.ObjectState) (bool, error) {
-	if !st.Exists || st.ETag != e.ETag {
+	was := &e.Indexed
+	if e.Key.Instance != "" && !was.Exists {
+		return b.linkedEarly(ctx, rec, e, st)
+	}
+	if !st.Exists || st.ETag != was.ETag {
 		return false, nil
 	}
+	if carriesTag(st, was.Tag) {
+		return true, nil
+	}
 	if e.Key.Instance != "" {
-		return st.Mtime.Equal(e.Mtime), nil
+		return attrsMoved(was.Mtime, st.Mtime), nil
 	}
 	en, err := b.p.s.nullDataEntry(ctx, rec, meta.ObjKey{Name: e.Key.Name})
 	switch {
@@ -360,7 +420,124 @@ func (b *lcBucket) listedAs(ctx context.Context, rec *op.BucketRecord, e *op.Obj
 	case err != nil:
 		return false, err
 	}
-	return en.Meta.Mtime.Equal(e.Mtime) && en.Meta.ETag == e.ETag && en.VersionedEpoch == e.VersionedEpoch, nil
+	return en.VersionedEpoch == e.VersionedEpoch && nullListedAs(was, &en, st), nil
+}
+
+// linkedEarly is listedAs for a named version whose list entry never held a
+// write: its link copied the instance entry to the list before the write
+// completed it, and no completion writes the list entry
+// (docs/ceph-upstream-bugs.md, "radosgw links a versioned write whose index
+// completion the class refused, leaving its list entry pending until the
+// version is removed"). It is still that write where the entry has one op,
+// whose tag the head carries, and its instance entry, read after st, at the
+// listed versioned_epoch, was completed by it with no op pending since;
+// e.Indexed is then that entry's.
+//
+// No write still in progress passes. Only its own link lists a version first,
+// and a later link lists it again, each from the instance entry as it then
+// is. An op leaves that entry with the completion that makes it exist, or
+// with a cancel, which a write that links does not send, so the one op on an
+// entry that does not exist is that of the write that linked
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1066-L1198 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1201-L1329 at v20.2.4).
+// The null version has no such proof: the first link of a key put before it
+// had versions lists the plain entry too, under the op of a null write whose
+// own link is still to come (convert_plain_entry_to_versioned,
+// https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1587-L1634 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1715-L1763 at v20.2.4).
+func (b *lcBucket) linkedEarly(ctx context.Context, rec *op.BucketRecord, e *op.ObjectEntry, st *op.ObjectState) (bool, error) {
+	if !st.Exists || len(e.Indexed.Pending) != 1 || !carriesTag(st, e.Indexed.Pending[0]) {
+		return false, nil
+	}
+	en, err := b.p.s.getInstanceEntry(ctx, rec, e.Key)
+	switch {
+	case errors.Is(err, radosclient.ErrNotFound):
+		return false, nil
+	case err != nil:
+		return false, err
+	}
+	if len(en.PendingMap) > 0 || !carriesTag(st, en.Tag) || en.VersionedEpoch != e.VersionedEpoch || en.Meta.ETag != st.ETag {
+		return false, nil
+	}
+	e.Indexed = indexedWrite(&en)
+	return true, nil
+}
+
+// nullListedAs reports whether en, the null version's instance entry read
+// after its head st, whose write tag is not that of was, the write listed,
+// proves st to hold was still. A write of the version's data or attrs puts an
+// op on the entry under its tag before it writes the head, and its completion
+// takes the op off and leaves the entry that tag and the mtime the write gave
+// the head:
+//   - An entry with was's tag and no op pending has had no such write since.
+//     The head's tag is then one no index op carries: the key's first OLH init
+//     gives the head of a plain object a fresh one
+//     (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L7843-L7851 at v19.2.7,
+//     https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L8506-L8514 at v20.2.4),
+//     as fenceHead does.
+//   - An entry with the head's tag was completed by the head's last write, an
+//     attr write if it left the mtime was but for attrsMoved.
+//
+// Any other entry has a write in flight, or one a stopped gateway left, and
+// proves nothing.
+//
+// This rests on every writer of a null version. A write that left its head
+// and its instance entry under two tags, or that moved the head's tag with an
+// op on the entry it does not complete, would keep the version from lifecycle
+// until a link lists it again; one that wrote the head before its op was on
+// the entry would have a write in progress pass for the one listed.
+func nullListedAs(was *op.IndexedWrite, en *rgw.DirEntry, st *op.ObjectState) bool {
+	if en.Tag == was.Tag && len(en.PendingMap) == 0 {
+		return true
+	}
+	return carriesTag(st, en.Tag) && attrsMoved(was.Mtime, en.Meta.Mtime)
+}
+
+// carriesTag reports whether st's head carries tag, an index entry's, which
+// has no NUL where the head's attr ends in one. No tag tells nothing.
+func carriesTag(st *op.ObjectState, tag string) bool {
+	return tag != "" && blStr(expectTag(st)) == tag
+}
+
+// olhAttrsAlone reports whether head, a key's OLH head, has only the attrs the
+// key's OLH init and links set, and so holds no null version's data. It finds
+// the data of one without an ETag, which holdsNullData does not. A removal of
+// the null version that left another attr on the head would keep the null
+// delete marker off the key for good.
+func olhAttrsAlone(head *op.ObjectState) bool {
+	for name := range head.Attrs {
+		if name != meta.AttrIDTag && !strings.HasPrefix(name, meta.AttrOLHPrefix) {
+			return false
+		}
+	}
+	return true
+}
+
+// nullLinked reports whether head, the OLH head of name read again, is proven
+// to hold a null version its key lists, or no null version's data at all: a
+// null write whose link is still to come is acknowledged once it has linked,
+// and the null delete marker would remove its data. The list entry at the
+// epoch of the null version's instance entry says which write is linked, so a
+// null version that is stored and unlisted, one a refused removal left
+// (relistUnlisted), or that no index entry records, keeps the marker off until
+// it is listed.
+func (b *lcBucket) nullLinked(ctx context.Context, rec *op.BucketRecord, name string, head *op.ObjectState) (bool, error) {
+	if !head.Exists || olhAttrsAlone(head) {
+		return true, nil
+	}
+	key := meta.ObjKey{Name: name}
+	en, err := b.p.s.nullDataEntry(ctx, rec, key)
+	switch {
+	case errors.Is(err, radosclient.ErrNotFound):
+		return false, nil
+	case err != nil:
+		return false, err
+	}
+	le, ok, err := b.p.s.listEntry(ctx, rec, key, en)
+	if err != nil || !ok {
+		return false, err
+	}
+	return b.listedAs(ctx, rec, &op.ObjectEntry{Key: key, VersionedEpoch: le.VersionedEpoch, Indexed: indexedWrite(&le)}, head)
 }
 
 // removeVersion removes d.Key, the version e lists of rec, a bucket that was
@@ -413,17 +590,21 @@ func (b *lcBucket) listedAs(ctx context.Context, rec *op.BucketRecord, e *op.Obj
 //     the key's OLH head holds, no record of which is marked as existing,
 //     is kept by that data's lock, as the marker's removal would clear the
 //     data with the head (op.ObjectState.NullData);
-//   - the removal carries as IfMatchLastModified e's mtime, or a marker's as
-//     read again, and for a version that is no marker e's ETag as IfMatch,
-//     which DeleteObject checks on the version's index entry; e's mtime as
-//     UnmodifiedSince, as remove_expired_obj sends it, which the removal of a
-//     named version does not read (docs/ceph-upstream-bugs.md, "radosgw's
-//     versioned delete of a named version ignores unmod_since, which its
-//     lifecycle relies on"); and the version as read again as Expect, which
-//     the delete checks before its unlink and, for a version with a head, in
-//     the replay that removes the head, so a version written since is
+//   - the removal carries the version as read again as Expect, which the
+//     delete checks before its unlink, a marker's by its versioned_epoch and
+//     mtime and any other's by its write tag, and for a version with a head
+//     in the replay that removes the head, so a version written since is
 //     refused and listed again as it was, to be decided afresh at the next
-//     pass. A failed condition or Expect, or a version gone, is a skip.
+//     pass. It carries too, for DeleteObject to check on the version's index
+//     entry, the ETag the index listed for a version that is no marker as
+//     IfMatch, and but for the null version's data the mtime read again,
+//     which an attr write completes the entry with, as IfMatchLastModified.
+//     The null version's entry and head have each their own, and its write
+//     tag tells what an mtime would. It carries no UnmodifiedSince, which
+//     remove_expired_obj sends and the removal of a named version does not read
+//     (docs/ceph-upstream-bugs.md, "radosgw's versioned delete of a named
+//     version ignores unmod_since, which its lifecycle relies on"). A failed
+//     condition or Expect, or a version gone, is a skip.
 //
 // Then the notification of the removal's events (removalEvents).
 func (b *lcBucket) removeVersion(ctx context.Context, rec *op.BucketRecord, rule *lifecycle.Op, probe *lcProbe, d lifecycle.Decision, e op.ObjectEntry, listed lifecycle.State) {
@@ -457,6 +638,7 @@ func (b *lcBucket) tryRemoveVersion(ctx context.Context, rec *op.BucketRecord, r
 		}
 	}
 	if !same {
+		b.leave(&b.unproven, e.Key)
 		slog.DebugContext(ctx, "lifecycle skips a version changed since its listing", attrs...)
 		return false
 	}
@@ -493,11 +675,14 @@ func (b *lcBucket) tryRemoveVersion(ctx context.Context, rec *op.BucketRecord, r
 			return false
 		}
 	}
-	p := op.DeleteParams{UnmodifiedSince: e.Mtime, IfMatchLastModified: e.Mtime, Expect: st}
-	if e.DeleteMarker {
-		p.IfMatchLastModified = st.Mtime
-	} else {
-		p.IfMatch = e.ETag
+	p := op.DeleteParams{IfMatchLastModified: st.Mtime, Expect: st}
+	if !e.DeleteMarker {
+		p.IfMatch = e.Indexed.ETag
+		if e.Key.Instance == "" {
+			// The head's mtime drifts from the entry's, and attr writes move
+			// the entry's from the listed one.
+			p.IfMatchLastModified = time.Time{}
+		}
 	}
 	_, err = s.deleteObject(ctx, cur, key, p, olh)
 	switch {
