@@ -157,6 +157,7 @@ var _ = Describe("V25ADV", func() {
 				}
 				advOut("V25Q2", fmt.Sprintf("Q2\t%s\tk=%d\tR-stopped-before=%s\tD=%s\tv2:%s\t%s\t%s\t%s\tconsumer=%d,%v\tafter:v2:%s\t%s",
 					rel, k, at, advAck(d.err), class, e.record("v2"), inv, get, n, lerr, e.classify("v2"), inv2))
+				e.release()
 				if at == "R-done" {
 					break
 				}
@@ -237,6 +238,7 @@ var _ = Describe("V25ADV", func() {
 			n++
 			advOut("V25Q", fmt.Sprintf("Q1\tseed=%d\tstopAt=%d\t%s\tconsumer=%d,%v\tafter:v2[head=%t,inst=%t,list=%t]\t%s\t%s",
 				seed, stopAt, before, listedN, lerr, v2.head, v2.inst, v2.list, inv2, strings.Join(verdicts, ",")))
+			e.release()
 		}
 		advOut("V25Q", fmt.Sprintf("Q1-total\ttree=%s\tseeds=%d\tdangling=%d\tdangling-after-consumer=%d\tacked-delete-kept=%d\tstored-unlisted-after-consumer=%d\tat=%s",
 			advTree(), n, dangling, danglingAfter, acked, unlistedAfter, strings.Join(seeds, ",")))

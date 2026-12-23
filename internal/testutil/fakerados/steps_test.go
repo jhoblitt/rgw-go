@@ -148,9 +148,14 @@ var _ = Describe("the stored object an op's steps and class calls share", func()
 			c.Put(poolName, ns, "obj", nil)
 			old := c.Object(poolName, ns, "obj")
 			// The stored bytes have spare capacity, as an append leaves them.
-			backing := []byte("0123456789spare")
-			old.Data = backing[:10]
-			old.Xattrs["x"], old.Omap["k"], old.OmapHdr = []byte("v"), []byte("v"), []byte("h")
+			backing, hdrBacking := []byte("0123456789spare"), []byte("hspare")
+			old.Data, old.OmapHdr = backing[:10], hdrBacking[:1]
+			old.Xattrs["x"], old.Omap["k"] = []byte("v"), []byte("v")
+			c.RegisterClass("probe", func(call *fakerados.ClassCall) ([]byte, int32) {
+				o := call.Update()
+				o.Data, o.OmapHdr = append(o.Data, "CD"...), append(o.OmapHdr, "H"...)
+				return nil, 0
+			}, "append")
 			c.SetClock(func() time.Time { return time.Unix(2, 0) })
 			Expect(writeErr(ctx, p, "obj", step)).To(Succeed())
 			Expect(*old).To(Equal(fakerados.Object{
@@ -158,12 +163,14 @@ var _ = Describe("the stored object an op's steps and class calls share", func()
 				Omap: map[string][]byte{"k": []byte("v")}, OmapHdr: []byte("h"), Version: 1, Mtime: time.Unix(1, 0),
 			}))
 			Expect(string(backing)).To(Equal("0123456789spare"))
+			Expect(string(hdrBacking)).To(Equal("hspare"))
 			now := c.Object(poolName, ns, "obj")
 			Expect(now).NotTo(BeIdenticalTo(old))
 			Expect(now.Version).To(BeEquivalentTo(2))
 		},
 		Entry("a write", func(op *radosclient.WriteOp) { op.Write([]byte("AB"), 2) }),
 		Entry("an append", func(op *radosclient.WriteOp) { op.Append([]byte("CD")) }),
+		Entry("a class's append, as a gc queue's enqueue sends", func(op *radosclient.WriteOp) { op.Exec("probe", "append", nil) }),
 		Entry("a zero", func(op *radosclient.WriteOp) { op.Zero(0, 2) }),
 		Entry("a zero past the end", func(op *radosclient.WriteOp) { op.Zero(10, 2) }),
 		Entry("a truncate", func(op *radosclient.WriteOp) { op.Truncate(4) }),

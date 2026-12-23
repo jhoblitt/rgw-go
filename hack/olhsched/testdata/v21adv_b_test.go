@@ -474,6 +474,14 @@ func (e *advEnv) settle() {
 	}
 }
 
+// release lets the actors a recorded schedule left parked run to their ends,
+// as v33Env.release does.
+func (e *advEnv) release() {
+	e.ac.sc.Store(nil)
+	e.sc.onStep = nil
+	e.sc.finish(e.sc.actors...)
+}
+
 func (e *advEnv) head(ctx context.Context, instance string) (*op.ObjectState, error) {
 	return e.s.ReadOLHHeadForTest(ctx, e.rec, e.v(instance))
 }
