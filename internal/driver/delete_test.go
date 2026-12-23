@@ -357,12 +357,21 @@ var _ = Describe("DeleteObject", func() {
 		Entry("BUCKET_OBJ_LOCK_ENABLED", uint32(meta.BucketObjLockEnabled)),
 	)
 
-	It("refuses an expected state before it reads the head", func(ctx SpecContext) {
+	It("refuses the expected state of an object that exists before it reads the head", func(ctx SpecContext) {
 		setup(ctx, denc.Squid)
-		Expect(s.DeleteObject(ctx, rec, key, op.DeleteParams{Expect: &op.ObjectState{}})).Error().To(MatchError(op.ErrNotImplemented))
+		Expect(s.DeleteObject(ctx, rec, key, op.DeleteParams{Expect: &op.ObjectState{Exists: true}})).Error().To(MatchError(op.ErrNotImplemented))
 		Expect(c.Reads(testDataPool, "", headOID)).To(BeZero())
 		Expect(c.Object(testDataPool, "", headOID)).NotTo(BeNil())
 		Expect(indexWrites()).To(BeEmpty())
+	})
+
+	It("refuses an object where none was expected, with nothing written, and answers a missing one NoSuchKey", func(ctx SpecContext) {
+		setup(ctx, denc.Squid)
+		none := op.DeleteParams{Expect: &op.ObjectState{}}
+		Expect(s.DeleteObject(ctx, rec, key, none)).Error().To(MatchError(op.ErrConcurrentModification))
+		Expect(c.Object(testDataPool, "", headOID)).NotTo(BeNil())
+		Expect(indexWrites()).To(BeEmpty())
+		Expect(s.DeleteObject(ctx, rec, meta.ObjKey{Name: "missing"}, none)).Error().To(MatchError(op.ErrNoSuchKey))
 	})
 
 	Describe("with AssertEpoch", func() {
