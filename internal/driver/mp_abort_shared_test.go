@@ -667,6 +667,108 @@ var _ = Describe("an abort of an upload whose recorded version was never linked"
 				Expect(w.send(ctx, http.MethodGet, "/plain?versions", "").Body.String()).NotTo(ContainSubstring("v2"))
 			})
 
+			// v1 is the key's first version, its link timed out: no link of the key
+			// landed, so its index has no OLH entry.
+			firstVersion := func(ctx context.Context, link func(send sendFunc) (uint64, error)) *unlinkedWorld {
+				GinkgoHelper()
+				w := &unlinkedWorld{partWorld: newPartWorld(ctx, rel, nil), rel: rel}
+				w.rec.Info.Flags |= meta.BucketVersioned
+				Expect(w.s.PutBucketInfo(ctx, w.rec)).To(Succeed())
+				w.start(ctx)
+				s, ac := w.gateway(ctx)
+				ac.set(onFirst("bucket_link_olh", link))
+				u := *w.up
+				u.Key.Instance = "v1"
+				Expect(s.Complete(ctx, &u, w.parts)).Error().To(MatchError(op.ErrRequestTimedOut))
+				settle(s)
+				driver.WaitQuotaRefreshesForTest(s)
+				Expect(w.head("v1")).NotTo(BeNil())
+				return w
+			}
+			It("frees everything when v1 is the first version of its key, once its link's modification expired", func(ctx SpecContext) {
+				w := firstVersion(ctx, failWith(syscall.ETIMEDOUT))
+				w.later(59 * time.Minute)
+				Expect(w.s.Abort(ctx, w.up)).To(MatchError(op.ErrInternalError), "the link may still land")
+				Expect(w.head("v1")).NotTo(BeNil())
+				w.later(2 * time.Minute)
+				Expect(w.s.Abort(ctx, w.up)).To(Succeed())
+				w.unlinkedGone()
+				Expect(w.c.Object(extraPoolName, "", w.mOID)).To(BeNil())
+				Expect(w.dataLeft(ctx)).To(BeEmpty())
+				Expect(w.send(ctx, http.MethodDelete, "/plain", "").Code).To(Equal(http.StatusNoContent))
+			})
+			It("changes nothing while the key's OLH entry is not its head's", func(ctx SpecContext) {
+				w := newUnlinkedWorld(ctx, rel, "bucket_link_olh")
+				w.c.Object(testDataPool, "", w.headOID("")).Xattrs[meta.AttrOLHIDTag] = []byte("another")
+				Expect(w.s.Abort(ctx, w.up)).To(MatchError(op.ErrInternalError))
+				Expect(w.head("v1")).NotTo(BeNil())
+				Expect(w.c.Object(extraPoolName, "", w.mOID)).NotTo(BeNil())
+			})
+			It("keeps an upload whose first version's OLH entry cannot be read", func(ctx SpecContext) {
+				w := firstVersion(ctx, failWith(syscall.ETIMEDOUT))
+				w.later(2 * time.Hour)
+				s, ac := w.gateway(ctx)
+				log := false
+				ac.setBeforeRead(func(o *radosclient.ReadOp) {
+					if log {
+						ac.setBeforeRead(nil)
+						w.c.FailNextRead(rookIndexPool, "", indexShardOID(w.rec, "k"), syscall.EIO)
+					}
+					log = callsMethod(o.Steps(), "bucket_read_olh_log")
+				})
+				Expect(s.Abort(ctx, w.up)).NotTo(Succeed())
+				Expect(w.head("v1")).NotTo(BeNil())
+				Expect(w.c.Object(extraPoolName, "", w.mOID)).NotTo(BeNil())
+			})
+			// The timed out link lands before each op of the abort in turn.
+			It("links or removes the first version of a key whose link lands late", func(ctx SpecContext) {
+				ends := map[bool]int{}
+				for k := int64(1); ; k++ {
+					var late sendFunc
+					w := firstVersion(ctx, func(send sendFunc) (uint64, error) {
+						late = send
+						return failWith(syscall.ETIMEDOUT)(send)
+					})
+					w.later(2 * time.Hour)
+					s, ac := w.gateway(ctx)
+					var (
+						ops  atomic.Int64
+						once sync.Once
+						lerr error
+					)
+					land := func() { once.Do(func() { _, lerr = late() }) }
+					ac.setBeforeRead(func(*radosclient.ReadOp) {
+						if ops.Add(1) == k {
+							land()
+						}
+					})
+					ac.set(func(_ *radosclient.WriteOp, send sendFunc) (uint64, error) {
+						if ops.Add(1) == k {
+							land()
+						}
+						return send()
+					})
+					_ = s.Abort(ctx, w.up) //nolint:errcheck // whatever it answers, the version is whole or gone
+					settle(s)
+					driver.WaitQuotaRefreshesForTest(s)
+					tried := ops.Load()
+					land()
+					ends[lerr == nil]++
+					if lerr == nil {
+						w.whole(ctx, "v1")
+					} else {
+						Expect(lerr).To(MatchError(radosclient.ErrNotFound), "op %d", k)
+						w.unlinkedGone()
+					}
+					Expect(strings.Contains(w.send(ctx, http.MethodGet, "/plain?versions", "").Body.String(), "<VersionId>v1<")).To(Equal(lerr == nil), "op %d", k)
+					if tried < k {
+						break
+					}
+				}
+				Expect(ends[true]).To(BeNumerically(">", 5))
+				Expect(ends[false]).To(BeNumerically(">", 2))
+			})
+
 			// A write of the key that pauses between its index prepare and its head
 			// write until an abort of the upload has ended its op.
 			Describe("beside a live write whose op it ended", func() {

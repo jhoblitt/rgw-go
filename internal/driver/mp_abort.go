@@ -912,8 +912,17 @@ func (s *Store) assertAbortLock(ctx context.Context, up *op.Upload, ref mpRef, c
 // failed link, a timeout included (set_olh above), so a radosgw link still
 // in flight after a timeout is not seen here; the removal refuses one that
 // lands before the version's instance entry is gone, and one after it fails
-// with ENOENT (removeUnlinkedRecorded). An OLH log whose tag is not the
-// head's is not decided.
+// with ENOENT (removeUnlinkedRecorded).
+//
+// The class answers ECANCELED for a log whose tag is not the head's, which is
+// not decided, and for a name without an OLH entry
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L2039-L2050 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2180-L2191 at v20.2.4),
+// as one no version of which was ever linked. The second is settled, since
+// every link writes that entry in the call that writes the version's: a link
+// in flight still shows its pending attr above, and one that landed before
+// the entry was cleared shows in the version's own entries, which the caller
+// reads after this.
 func (s *Store) linkSettled(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (bool, error) {
 	olh, err := s.readOLHHead(ctx, rec, olhHeadKey(key))
 	switch {
@@ -932,7 +941,11 @@ func (s *Store) linkSettled(ctx context.Context, rec *op.BucketRecord, key meta.
 		case errors.Is(err, radosclient.ErrNotFound):
 			return true, nil
 		case errors.Is(err, radosclient.ErrCanceled):
-			return false, nil
+			_, err = idx.getOLH(ctx, olh)
+			if errors.Is(err, radosclient.ErrNotFound) {
+				return true, nil
+			}
+			return false, err
 		case err != nil:
 			return false, err
 		}

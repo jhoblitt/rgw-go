@@ -14507,10 +14507,11 @@ does the following.
     the key's OLH
     head carries no pending
     modification younger than `rgw_olh_pending_timeout_sec`, an hour by
-    default, and the name's OLH log names no op on the version, both read
-    before the version's index entries are. A versioned write inits its
-    pending modification before it sends its link, and rgw-go's keeps it
-    after a link whose outcome is unknown until the link's log entry is
+    default, and the name's OLH log names no op on the version, or the name has
+    no OLH entry, which every link writes, both read before the version's index
+    entries are. A versioned write inits its pending modification before it
+    sends its link, and rgw-go's keeps it after a link whose outcome is unknown
+    until the link's log entry is
     replayed or the modification expires, which `check_pending_olh_entries`
     takes for its failure; a link that landed wrote the version's list
     entry and its log entry in one class call. Until then the abort answers
