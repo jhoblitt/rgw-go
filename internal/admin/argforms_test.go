@@ -272,6 +272,85 @@ var _ = Describe("a value that starts with a NUL", func() {
 	})
 })
 
+var _ = Describe("a key or subuser request whose uid is not the user it finds", func() {
+	It("answers 400 and changes no user", func(ctx SpecContext) {
+		const (
+			byKey     = "the argument uid is not the user the access key belongs to"
+			bySubuser = "the argument uid is not the user the argument subuser names"
+			noUser    = "the argument uid names no user"
+			byName    = "the argument subuser does not name the user the access key belongs to"
+		)
+		for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
+			fx := formsStore(ctx, rel)
+			before := formsState(ctx, fx)
+			for _, r := range []struct{ method, query, message string }{
+				{http.MethodDelete, "key&uid=nobody&access-key=AKT", byKey},
+				{http.MethodDelete, "key&uid=acme$target&access-key=AKT", byKey},
+				{http.MethodDelete, "key&uid=anonymous&access-key=AKT", byKey},
+				{http.MethodPut, "key&uid=nobody&access-key=AKT&secret-key=zz", byKey},
+				{http.MethodPut, "key&uid=nobody&access-key=AKT", byKey},
+				{http.MethodPut, "subuser&uid=nobody&subuser=new&key-type=s3&access-key=AKT", byKey},
+				{http.MethodDelete, "key&uid=acme$&access-key=AKT", noUser},
+				{http.MethodDelete, "key&uid=alice&subuser=target:sub&key-type=swift", bySubuser},
+				{http.MethodDelete, "key&uid=nobody&subuser=target:sub&key-type=swift", bySubuser},
+				{http.MethodPut, "key&uid=alice&subuser=target:sub&key-type=swift&secret-key=zz", bySubuser},
+				{http.MethodDelete, "subuser&uid=alice&subuser=target:sub", bySubuser},
+				{http.MethodDelete, "subuser&uid=acme$alice&subuser=target:sub", bySubuser},
+				{http.MethodDelete, "subuser&uid=acme$&subuser=target:sub", noUser},
+				{http.MethodDelete, "subuser&uid=target&subuser=acme$target:sub", bySubuser},
+				{http.MethodDelete, "subuser&uid=target&subuser=:sub", bySubuser},
+				{http.MethodPut, "subuser&uid=alice&subuser=target:new&access=full", bySubuser},
+				{http.MethodPost, "subuser&uid=alice&subuser=target:sub&access=read", bySubuser},
+				{http.MethodPost, "subuser&uid=alice&subuser=target:sub&secret-key=zz", bySubuser},
+				{http.MethodPut, "key&subuser=nobody:sub&access-key=AKT&key-type=s3", byName},
+				{http.MethodDelete, "key&subuser=nobody:sub&access-key=AKT&key-type=s3", byName},
+				{http.MethodPut, "subuser&subuser=nobody:new&access-key=AKT&key-type=s3&access=full", byName},
+				{http.MethodPut, "key&uid=&subuser=nobody:sub&access-key=AKT&key-type=s3", byName},
+				{http.MethodDelete, "key&subuser=acme$target:sub&access-key=AKT&key-type=s3", byName},
+				{http.MethodDelete, "key&subuser=anonymous:sub&access-key=AKT&key-type=s3", byName},
+				{http.MethodDelete, "key&subuser=:sub&access-key=AKT&key-type=s3", byName},
+			} {
+				path := "/admin/user?" + r.query
+				res := fx.request(r.method, path, "root")
+				Expect(body(res)).To(And(ContainSubstring(`"Code":"InvalidArgument"`), ContainSubstring(r.message)), "%s %s", r.method, path)
+				Expect(res.StatusCode).To(Equal(http.StatusBadRequest), "%s %s", r.method, path)
+				res = fx.request(r.method, path, "nocaps")
+				Expect(res.StatusCode).To(Equal(http.StatusForbidden), "%s %s: %s", r.method, path, body(res))
+			}
+			Expect(formsState(ctx, fx)).To(Equal(before))
+		}
+	})
+
+	It("keeps the forms the clients send", func(ctx SpecContext) {
+		for _, r := range [][2]string{
+			{http.MethodDelete, "key&uid=target&access-key=AKT"},
+			{http.MethodDelete, "key&access-key=AKT"},
+			{http.MethodPut, "key&uid=target&access-key=AKT&secret-key=zz"},
+			{http.MethodPut, "key&access-key=AKT&secret-key=zz"},
+			{http.MethodPut, "key&uid=target&subuser=sub&key-type=swift&secret-key=zz"},
+			{http.MethodPut, "key&subuser=target:sub&key-type=swift&secret-key=zz"},
+			{http.MethodDelete, "key&uid=target&subuser=target:sub&key-type=swift"},
+			{http.MethodDelete, "key&subuser=target:sub&key-type=swift"},
+			{http.MethodPut, "subuser&uid=target&subuser=new&access=full"},
+			{http.MethodPut, "subuser&subuser=target:new&access=full"},
+			{http.MethodPost, "subuser&uid=target&subuser=sub&access=read"},
+			{http.MethodDelete, "subuser&uid=target&subuser=sub"},
+			{http.MethodDelete, "subuser&uid=target&subuser=target:sub"},
+			{http.MethodDelete, "subuser&subuser=target:sub"},
+			{http.MethodPut, "key&subuser=sub&access-key=AKT&key-type=s3"},
+			{http.MethodDelete, "key&subuser=sub&access-key=AKT&key-type=s3"},
+			{http.MethodPut, "subuser&subuser=new&access-key=AKT&key-type=s3&access=full"},
+			{http.MethodDelete, "key&subuser=target:sub&access-key=AKT&key-type=s3"},
+		} {
+			fx := formsStore(ctx, denc.Squid)
+			before := formsState(ctx, fx)
+			res := fx.request(r[0], "/admin/user?"+r[1], "root")
+			Expect(res.StatusCode).To(Equal(http.StatusOK), "%s %s: %s", r[0], r[1], body(res))
+			Expect(formsState(ctx, fx)).NotTo(Equal(before), r[1])
+		}
+	})
+})
+
 var _ = Describe("a usage request that names a user and a bucket", func() {
 	It("answers 400 and touches nothing unless the user owns the bucket", func(ctx SpecContext) {
 		for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {

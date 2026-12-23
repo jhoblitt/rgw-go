@@ -28,7 +28,7 @@ func (refusingPuts) PutUser(context.Context, *op.UserRecord, op.PutUserOptions) 
 // These specs pin docs/differences.md, "The admin user routes answer store
 // failures, and keep the account users index clean where radosgw leaves
 // entries behind" and "The admin key, subuser, caps and quota routes differ
-// from radosgw in seven ways".
+// from radosgw in eight ways".
 var _ = Describe("admin user ops where they differ from radosgw", func() {
 	const acct = "RGW00000000000000002"
 	var (

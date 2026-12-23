@@ -973,7 +973,7 @@ review and verified against the tree.
     place, as any failed write does. The memstore refuses the same emails
     under its lock.
 - **The admin key, subuser, caps and quota routes differ from radosgw in
-  seven ways.** On `/admin/user?key`, `?subuser`, `?caps` and `?quota`
+  eight ways.** On `/admin/user?key`, `?subuser`, `?caps` and `?quota`
   (`driver/rados/rgw_rest_user.cc` and `driver/rados/rgw_user.cc` at
   v19.2.6 and v20.2.4), and, for the key checks, on `/admin/user` create
   and modify, which add keys through the same code:
@@ -982,6 +982,18 @@ review and verified against the tree.
     no other user holds an access key the request names, which radosgw
     passes on any failure (`rgw_user.cc:572-575` at v19.2.6, `:577-580` at
     v20.2.4).
+  - A `uid` that is not the user the request finds is refused, with 400
+    InvalidArgument and no user changed, on every key and subuser op. radosgw
+    looks up the access key when no user has the `uid`, and takes the user a
+    `subuser` of `<uid>:<name>` names over the `uid`, so `DELETE
+    /admin/user?key&uid=nobody&access-key=AK` removes the key from whoever
+    holds it ([The admin key and subuser routes act on a user the uid does not
+    name](ceph-upstream-bugs.md#the-admin-key-and-subuser-routes-act-on-a-user-the-uid-does-not-name)).
+    With no `uid`, or an empty one, the user is the one a `<uid>:<name>` names,
+    who must exist: `subuser=nobody:name` beside an access key is refused, where
+    radosgw again acts on the key's holder. The access key finds the user where
+    neither argument names one, as beside a bare `subuser=name`. `uid=t$u` with
+    `subuser=u:name` still names `t$u`.
   - No user is found and no key checked through the Swift key index, which
     rgw-go's user store does not read. radosgw's `RGWUser::init` finds the
     user by a Swift key when the request names `key-type=swift`, an access
@@ -2236,7 +2248,7 @@ review and verified against the tree.
     admin user routes answer store failures, and keep the account users
     index clean"), and 409 KeyExists for an access key the put
     gains whose id another user holds, active or not ("The admin key,
-    subuser, caps and quota routes differ from radosgw in seven ways");
+    subuser, caps and quota routes differ from radosgw in eight ways");
     radosgw's metadata put checks none of them but an active key's.
     It keeps the account users index as the user routes do, the entry
     added before the user and the old one removed after ("The admin user
