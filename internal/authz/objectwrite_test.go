@@ -30,7 +30,7 @@ var aliceOwner = userOwner("", "alice")
 
 var _ = Describe("an object ACL's WRITE grant", func() {
 	var f *fixture
-	BeforeEach(func() { f = newFixture(denc.Squid) })
+	BeforeEach(func() { f = newLoadedFixture(denc.Squid) })
 
 	// verify checks every object WRITE action for id on priv's key, each
 	// with WRITE as op_to_perm gives it, and returns the actions refused.

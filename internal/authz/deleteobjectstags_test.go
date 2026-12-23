@@ -48,7 +48,7 @@ var _ = Describe("a DeleteObjects key judged with its tags", func() {
 			// with NoSuchKey. The state of a key it does not hold, a marker's
 			// included, carries a protected tag, which no check may read.
 			BeforeEach(func() {
-				f = newFixture(rel)
+				f = newLoadedFixture(rel)
 				refused, allowed = MatchError(op.ErrAccessDenied), Succeed()
 				states := map[meta.ObjKey][]byte{
 					{Name: "prot"}:                encodeTags("protected", "true", "status", "draft"),

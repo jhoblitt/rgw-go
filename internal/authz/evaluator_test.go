@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"strings"
@@ -146,24 +147,46 @@ func evalConfig(r denc.Release) authz.Config {
 	}
 }
 
-// fixture is a store seeded with buckets and objects, and an evaluator for
-// its release.
+// fixture is buckets and objects, and an evaluator for their release.
 type fixture struct {
-	ctx   context.Context
-	store *memstore.Store
-	env   *op.Env
-	eval  *authz.Evaluator
+	ctx context.Context
+	// store holds the buckets and objects; it is nil where loaded does.
+	store  *memstore.Store
+	loaded map[string]*loadedBucket // by "tenant:name"
+	env    *op.Env
+	eval   *authz.Evaluator
 }
 
+// loadedBucket is a bucket's record and the attrs of its objects, by key:
+// what the requests of a fixture without a store carry.
+type loadedBucket struct {
+	rec     op.BucketRecord
+	objects map[string]map[string][]byte
+}
+
+// newFixture is the fixture in a store, for a spec whose op or check reads
+// one.
 func newFixture(r denc.Release) *fixture {
 	store := memstore.New(memstore.Config{Release: r})
-	eval := authz.New(evalConfig(r))
-	f := &fixture{
-		ctx:   context.Background(),
-		store: store,
-		eval:  eval,
-		env:   &op.Env{Zone: store, Buckets: store, Objects: store, Authz: eval},
-	}
+	f := &fixture{store: store, env: &op.Env{Zone: store, Buckets: store, Objects: store}}
+	f.seed(r)
+	return f
+}
+
+// newLoadedFixture is the fixture without a store: its requests carry the
+// records the evaluator judges, and env's stores are nil. The evaluator reads
+// only the object store, for an object's tags, and takes a nil one for a
+// failed read, which it reports only when the policy needs the tags.
+func newLoadedFixture(r denc.Release) *fixture {
+	f := &fixture{loaded: map[string]*loadedBucket{}, env: &op.Env{}}
+	f.seed(r)
+	return f
+}
+
+func (f *fixture) seed(r denc.Release) {
+	f.ctx = context.Background()
+	f.eval = authz.New(evalConfig(r))
+	f.env.Authz = f.eval
 	alice := userOwner("", "alice")
 	f.bucket("pub", alice, aclAttr(publicRead(alice)))
 	f.object("pub", "x", aclAttr(publicRead(alice)), nil)
@@ -190,7 +213,6 @@ func newFixture(r denc.Release) *fixture {
 	carol := userOwner("t2", "carol")
 	f.tenantBucket("t2", "cb", carol, aclAttr(ownerACL(carol)))
 	f.tenantObject("t2", "cb", "o", aclAttr(withGrant(ownerACL(carol), userGrant("bob", acl.PermRead))), nil)
-	return f
 }
 
 func (f *fixture) bucket(name string, owner meta.Owner, aclBytes []byte) {
@@ -202,6 +224,12 @@ func (f *fixture) tenantBucket(tenant, name string, owner meta.Owner, aclBytes [
 	attrs := map[string][]byte{}
 	if aclBytes != nil {
 		attrs[meta.AttrACL] = aclBytes
+	}
+	if f.store == nil {
+		b := &loadedBucket{rec: op.BucketRecord{Info: meta.NewBucketInfo(), Attrs: attrs}, objects: map[string]map[string][]byte{}}
+		b.rec.Info.Bucket, b.rec.Info.Owner = meta.BucketID{Tenant: tenant, Name: name}, owner
+		f.loaded[tenant+":"+name] = b
+		return
 	}
 	_, err := f.store.CreateBucket(f.ctx, op.CreateBucketParams{Tenant: tenant, Name: name, Owner: owner, Attrs: attrs})
 	Expect(err).NotTo(HaveOccurred())
@@ -220,17 +248,21 @@ func (f *fixture) tenantObject(tenant, bucket, key string, aclBytes, tagBytes []
 	if tagBytes != nil {
 		attrs[tags.Attr] = tagBytes
 	}
-	rec, err := f.store.GetBucket(f.ctx, tenant, bucket)
-	Expect(err).NotTo(HaveOccurred())
-	_, err = f.store.PutObject(f.ctx, rec, meta.ObjKey{Name: key}, strings.NewReader("x"), op.PutParams{Attrs: attrs, Size: 1})
+	if f.store == nil {
+		f.loaded[tenant+":"+bucket].objects[key] = attrs
+		return
+	}
+	_, err := f.store.PutObject(f.ctx, f.record(tenant, bucket), meta.ObjKey{Name: key}, strings.NewReader("x"), op.PutParams{Attrs: attrs, Size: 1})
 	Expect(err).NotTo(HaveOccurred())
 }
 
 func (f *fixture) setAttr(tenant, bucket, name string, value []byte) {
 	GinkgoHelper()
-	rec, err := f.store.GetBucket(f.ctx, tenant, bucket)
-	Expect(err).NotTo(HaveOccurred())
-	Expect(f.store.PutBucketAttrs(f.ctx, rec, map[string][]byte{name: value}, nil)).To(Succeed())
+	if f.store == nil {
+		f.loaded[tenant+":"+bucket].rec.Attrs[name] = value
+		return
+	}
+	Expect(f.store.PutBucketAttrs(f.ctx, f.record(tenant, bucket), map[string][]byte{name: value}, nil)).To(Succeed())
 }
 
 func (f *fixture) setPolicy(bucket, text string) {
@@ -239,21 +271,46 @@ func (f *fixture) setPolicy(bucket, text string) {
 
 func (f *fixture) update(tenant, bucket string, change func(*meta.BucketInfo)) {
 	GinkgoHelper()
-	rec, err := f.store.GetBucket(f.ctx, tenant, bucket)
-	Expect(err).NotTo(HaveOccurred())
+	if f.store == nil {
+		change(&f.loaded[tenant+":"+bucket].rec.Info)
+		return
+	}
+	rec := f.record(tenant, bucket)
 	change(&rec.Info)
 	Expect(f.store.PutBucketInfo(f.ctx, rec)).To(Succeed())
 }
 
+// lookup returns a copy of the bucket's record, or nil when there is none.
+func (f *fixture) lookup(tenant, bucket string) *op.BucketRecord {
+	if f.store == nil {
+		b, ok := f.loaded[tenant+":"+bucket]
+		if !ok {
+			return nil
+		}
+		rec := b.rec
+		rec.Attrs = maps.Clone(rec.Attrs)
+		return &rec
+	}
+	rec, err := f.store.GetBucket(f.ctx, tenant, bucket)
+	if err != nil {
+		return nil
+	}
+	return rec
+}
+
 func (f *fixture) record(tenant, bucket string) *op.BucketRecord {
 	GinkgoHelper()
-	rec, err := f.store.GetBucket(f.ctx, tenant, bucket)
-	Expect(err).NotTo(HaveOccurred())
+	rec := f.lookup(tenant, bucket)
+	Expect(rec).NotTo(BeNil(), "bucket %s:%s", tenant, bucket)
 	return rec
 }
 
 func (f *fixture) state(rec *op.BucketRecord, key string) *op.ObjectState {
 	GinkgoHelper()
+	if f.store == nil {
+		attrs, ok := f.loaded[rec.Info.Bucket.Tenant+":"+rec.Info.Bucket.Name].objects[key]
+		return &op.ObjectState{Bucket: rec, Key: meta.ObjKey{Name: key}, Exists: ok, Attrs: maps.Clone(attrs)}
+	}
 	st, err := f.store.StatObject(f.ctx, rec, meta.ObjKey{Name: key})
 	Expect(err).NotTo(HaveOccurred())
 	return st
@@ -281,13 +338,9 @@ func (f *fixture) req(id op.Identity, bucket, key string, hdr ...string) *op.Req
 	if name == "" {
 		return r
 	}
-	rec, err := f.store.GetBucket(f.ctx, tenant, name)
-	if err != nil {
-		return r
-	}
-	r.BucketRec = rec
-	if key != "" {
-		r.ObjState = f.state(rec, key)
+	r.BucketRec = f.lookup(tenant, name)
+	if r.BucketRec != nil && key != "" {
+		r.ObjState = f.state(r.BucketRec, key)
 	}
 	return r
 }
@@ -386,7 +439,7 @@ var _ = Describe("Evaluator", func() {
 	var f *fixture
 
 	BeforeEach(func() {
-		f = newFixture(denc.Squid)
+		f = newLoadedFixture(denc.Squid)
 	})
 
 	Describe("ACLs alone", func() {
@@ -788,7 +841,7 @@ var _ = Describe("Evaluator", func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
 		Describe("on "+rel.String(), func() {
 			BeforeEach(func() {
-				f = newFixture(rel)
+				f = newLoadedFixture(rel)
 			})
 
 			Describe("a suspended bucket", func() {
@@ -1665,12 +1718,16 @@ var _ = Describe("Evaluator", func() {
 		Describe("DeleteObject", func() {
 			var objects *opfakes.FakeObjectStore
 
-			BeforeEach(func() {
+			// use has f's store, which panics where f has none, answer the
+			// evaluator's stats.
+			use := func(fx *fixture) {
+				f = fx
 				objects = &opfakes.FakeObjectStore{}
 				objects.StatObjectStub = f.store.StatObject
 				f.env.Objects = objects
 				f.object("priv", "prot", aclAttr(ownerACL(userOwner("", "alice"))), encodeTags("protected", "true"))
-			})
+			}
+			BeforeEach(func() { use(f) })
 
 			del := func(key string) error {
 				r := f.req(alice(), "priv", key)
@@ -1679,6 +1736,7 @@ var _ = Describe("Evaluator", func() {
 			}
 
 			It("reads the tags of the object it deletes", func() {
+				use(newFixture(denc.Squid))
 				f.setPolicy("priv", doc(stmt("Deny", `"*"`, "s3:DeleteObject", "arn:aws:s3:::priv/*",
 					`{"StringEquals": {"s3:ExistingObjectTag/protected": "true"}}`)))
 				Expect(del("prot")).To(MatchError(op.ErrAccessDenied), "a protected object")
@@ -1692,6 +1750,7 @@ var _ = Describe("Evaluator", func() {
 			})
 
 			It("reuses the state its op loaded for the key when a follow resolved it to a version, but not another name's", func() {
+				use(newFixture(denc.Squid))
 				f.setPolicy("priv", doc(stmt("Deny", `"*"`, "s3:DeleteObject", "arn:aws:s3:::priv/*",
 					`{"StringEquals": {"s3:ExistingObjectTag/protected": "true"}}`)))
 				loaded := func(key meta.ObjKey) error {
@@ -1734,6 +1793,7 @@ var _ = Describe("Evaluator", func() {
 		})
 
 		It("decide a copy source by the source object's tags", func() {
+			f = newFixture(denc.Squid)
 			f.setPolicy("priv", bobOn("s3:GetObject", "arn:aws:s3:::priv/*", `{"StringEquals": {"s3:ExistingObjectTag/env": "prod"}}`))
 			copyKey := func(key string) error {
 				r := f.req(bob(), "bobbkt", "c", "X-Amz-Copy-Source", "priv/"+key)
@@ -1751,6 +1811,7 @@ var _ = Describe("Evaluator", func() {
 		})
 
 		It("decide ListParts by the tags of the object under the upload's key, not by the upload's head it loaded", func() {
+			f = newFixture(denc.Squid)
 			f.setPolicy("priv", doc(stmt("Deny", `"*"`, "s3:ListMultipartUploadParts", "arn:aws:s3:::priv/*",
 				`{"StringEquals": {"s3:ExistingObjectTag/env": "prod"}}`)))
 			listParts := func(key string, uploadTags []byte) error {
@@ -1767,14 +1828,17 @@ var _ = Describe("Evaluator", func() {
 		Describe("that cannot be read", func() {
 			var objects *opfakes.FakeObjectStore
 
-			BeforeEach(func() {
+			// use is DeleteObject's.
+			use := func(fx *fixture) {
+				f = fx
 				objects = &opfakes.FakeObjectStore{}
 				objects.StatObjectStub = f.store.StatObject
 				f.env.Objects = objects
 				f.object("priv", "badtags", aclAttr(ownerACL(userOwner("", "alice"))), []byte{0xff, '&'})
 				f.setPolicy("priv", doc(stmt("Deny", `"*"`, "s3:DeleteObject", "arn:aws:s3:::priv/*",
 					`{"StringEquals": {"s3:ExistingObjectTag/protected": "true"}}`)))
-			})
+			}
+			BeforeEach(func() { use(f) })
 
 			del := func(key string) error {
 				r := f.req(alice(), "priv", key)
@@ -1790,6 +1854,7 @@ var _ = Describe("Evaluator", func() {
 			})
 
 			It("refuse the request when a policy names a tag and the tag set does not decode", func() {
+				use(newFixture(denc.Squid))
 				Expect(del("badtags")).To(MatchError(op.ErrInternalError), "a delete")
 				Expect(f.getObject(alice(), "priv", "badtags")).To(MatchError(op.ErrInternalError),
 					"a GET: rgw_check_policy_condition judges the need over every statement")
@@ -1823,6 +1888,7 @@ var _ = Describe("Evaluator", func() {
 			})
 
 			It("add no keys for a missing object, whether the stat reports it or fails with NoSuchKey", func() {
+				use(newFixture(denc.Squid))
 				Expect(del("nope")).To(Succeed(), "a state that does not exist")
 				objects.StatObjectReturns(nil, fmt.Errorf("head: %w", op.ErrNoSuchKey))
 				Expect(del("nope")).To(Succeed(), "NoSuchKey")
@@ -1863,7 +1929,7 @@ var _ = Describe("Evaluator", func() {
 
 	Describe("tag conditions on Tentacle", func() {
 		BeforeEach(func() {
-			f = newFixture(denc.Tentacle)
+			f = newLoadedFixture(denc.Tentacle)
 			alice := userOwner("", "alice")
 			f.bucket("tagbkt", alice, aclAttr(ownerACL(alice)))
 			f.setAttr("", "tagbkt", tags.Attr, encodeTags("team", "a"))
@@ -1939,6 +2005,7 @@ var _ = Describe("Evaluator", func() {
 		})
 
 		It("lets an admin past an ACL's denial", func() {
+			f = newFixture(denc.Squid)
 			r := f.req(adminOf(bob()), "priv", "x")
 			r.Method = http.MethodPut
 			Expect(run(r, op.OpTypeWrite)).To(Succeed())
@@ -2001,6 +2068,7 @@ var _ = Describe("Evaluator", func() {
 		})
 
 		It("refuses on Squid under a Deny of s3:*, whatever the object ACL grants", func() {
+			f = newFixture(denc.Squid)
 			f.setPolicy("priv", doc(stmt("Deny", `"*"`, "s3:*", "arn:aws:s3:::priv/*", "")))
 			Expect(attrs(bob(), "shared")).To(MatchError(op.ErrAccessDenied))
 		})
