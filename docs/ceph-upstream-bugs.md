@@ -160,6 +160,8 @@ its checks against the source at a named tag.
 | [radosgw's princ_type after Policy::eval reflects the last statement evaluated, not the one that matched](#radosgws-princ_type-after-policyeval-reflects-the-last-statement-evaluated-not-the-one-that-matched) | none | none | ✓ |
 | [radosgw accepts a policy statement with no Effect and evaluates it as Deny](#radosgw-accepts-a-policy-statement-with-no-effect-and-evaluates-it-as-deny) | none | none | ✓ |
 | [Tentacle's radosgw aborts on a policy whose Statement is a string](#tentacles-radosgw-aborts-on-a-policy-whose-statement-is-a-string) | [#83759](https://tracker.ceph.com/issues/83759) | [ceph/ceph#74519](https://github.com/ceph/ceph/pull/74519) | ✓ |
+| [radosgw's policy parse shifts a statement's sorted list for each entry it adds](#radosgws-policy-parse-shifts-a-statements-sorted-list-for-each-entry-it-adds) | none | none | ✓ |
+| [radosgw's ARN regular expression uses stack for each character it matches](#radosgws-arn-regular-expression-uses-stack-for-each-character-it-matches) | [#84810](https://tracker.ceph.com/issues/84810) | [ceph/ceph#75600](https://github.com/ceph/ceph/pull/75600) | ✓ |
 | [radosgw logs each policy principal it drops at every parse, unescaped](#radosgw-logs-each-policy-principal-it-drops-at-every-parse-unescaped) | none | none | ✓ |
 | [radosgw aborts on a stored IAM policy attr with bytes past its encoding](#radosgw-aborts-on-a-stored-iam-policy-attr-with-bytes-past-its-encoding) | pending | pending | ✓ |
 | [radosgw's ARN ordering is not a strict weak ordering](#radosgws-arn-ordering-is-not-a-strict-weak-ordering) | pending | pending | ✓ |
