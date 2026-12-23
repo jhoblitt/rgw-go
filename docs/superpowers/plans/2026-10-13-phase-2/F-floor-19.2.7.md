@@ -61,8 +61,7 @@ Not in this unit:
 
 ## Decisions
 
-The unit carries the owner's decision P5. The unit's own decisions are FD-1 to FD-9. FD-10 is
-open: it is the owner's to rule, and F22's header route and F23 wait for it.
+The unit carries the owner's decisions P5 and FD-10. The unit's own decisions are FD-1 to FD-9.
 
 | Id | Decision | Reason | Tasks |
 |---|---|---|---|
@@ -76,7 +75,7 @@ open: it is the owner's to rule, and F22's header route and F23 wait for it.
 | FD-7 | F8 builds the typed RGWObjectLock in `internal/meta/objectlock.go` under the names L1 gives it (L-D5), so L1 consumes it instead of creating it. `BucketInfo.ObjLock` stays a RawStruct. | One owner for one type; L-D5 keeps the lock out of the hot `bucket_info.go`, which F8 edits only for the dump. | F8, L1 |
 | FD-8 | A bucket instance put without `obj_lock` keeps the stored configuration, where v19.2.7 resets it to RGWObjectLock(). | The compatibility rule: prevent corruption of shared data even where radosgw allows it. The reset drops a WORM bucket's default retention. Exclusion. | F9 |
 | FD-9 | F5 adds an s3-test for a re-sent completion's ETag to jhoblitt/ceph's `rgw-go-s3tests` branch; the pin bump is its own change. F7, F8 and F9 add none. | The index's s3-tests rule. No s3-test can make a reshard land between a request's read and its prepare, and the metadata API is not S3. | F5 |
-| FD-10 (open: the owner's ruling) | A header-signed SigV2 request whose signature leaves out the query key that chooses its op (F22) or the arguments of an admin request (F23) is: (a) refused; (b) refused unless it arrived over TLS at rgw-go's own listener; or (c) served as now, with the registry's rgw-go lines saying rgw-go reproduces the defect. A presigned SigV2 request of either kind is refused under (a) and (b), since its holder is not its signer. Recommended: (b). | The Ceph dashboard signs its S3 and admin calls with SigV2 and names such keys ([awsauth.py:43-82](https://github.com/ceph/ceph/blob/v19.2.7/src/pybind/mgr/dashboard/awsauth.py#L43-L82), [awsauth.py:43-82](https://github.com/ceph/ceph/blob/v20.2.4/src/pybind/mgr/dashboard/awsauth.py#L43-L82); F22 and F23 cite its requests), and the spec keeps "every admin endpoint the Rook operator and the Ceph dashboard call" (`docs/exclusions.md:509-510`). No fix makes SigV2 cover what it leaves out without refusing a client that signs as the dashboard does. (a) ends the dashboard's management of rgw-go until its signer changes. (b) ends it on a plain-HTTP gateway alone, and leaves no third party holding a request it can alter: an observer cannot read TLS, and a presigned URL is refused. (c) leaves tracker [#23182](https://tracker.ceph.com/issues/23182) open on rgw-go. go-ceph's admin client, which Rook uses, signs SigV4 and is unaffected by any outcome. | F22, F23 |
+| FD-10 (the owner's, 2026-12-23) | SigV2 requests are served as radosgw serves them, on both routes: one whose signature leaves out the query key that chooses its op (F22), or the arguments of an admin request (F23), is not refused. The registry and `docs/differences.md` say that rgw-go reproduces the weakness. | The Ceph dashboard signs its S3 and admin calls with SigV2 and names such keys ([awsauth.py:43-82](https://github.com/ceph/ceph/blob/v19.2.7/src/pybind/mgr/dashboard/awsauth.py#L43-L82), [awsauth.py:43-82](https://github.com/ceph/ceph/blob/v20.2.4/src/pybind/mgr/dashboard/awsauth.py#L43-L82)). No fix makes SigV2 cover what it leaves out without refusing a client that signs as the dashboard does. Trackers [#23182](https://tracker.ceph.com/issues/23182) and [#82418](https://tracker.ceph.com/issues/82418) stay open on rgw-go. | F22, F23 |
 
 ## Seams
 
@@ -958,18 +957,15 @@ more forms of the same split (its F2 to F4), each on main, added here on 2026-11
   forms to it, mechanism only, and writes its rgw-go line.
 - **Depends on:** nothing. **PR:** one. **Brief:** about 60 lines.
 
-### Task F22: auth and s3, a SigV2 request's op is one its signature names
+### Task F22: docs, what a SigV2 signature leaves out of an S3 request
 
 Found by the authentication sweep of 2026-11-21 (F2), on main, and numbered here (PP-12). The
 defect is public upstream: tracker [#23182](https://tracker.ceph.com/issues/23182) and
 [#82418](https://tracker.ceph.com/issues/82418).
 
-- **Layer:** auth, op and s3. **Cluster:** for the s3-tests run only.
-- **Files:** the verifier's result (`internal/auth/verifier.go`, `internal/auth/sigv2.go`);
-  `op.AuthResult` and `op.AuthRoute` (`internal/op/identity.go`); `s3.ApplyAuth` and the handler
-  (`internal/s3/handler.go`); the route (`internal/s3/dispatch.go`); their specs;
-  `docs/differences.md`; the rgw-go lines of the registry entries.
-- **Security boundary:** authentication; adversarial review applies (PP-14).
+- **Layer:** docs, and one spec in s3. **Cluster:** no.
+- **Files:** `docs/ceph-upstream-bugs.md`; `docs/differences.md`; a spec of `internal/s3/`.
+- **Security boundary:** authentication. No answer changes, so the standard review applies.
 - **Why:**
   - SigV2's string to sign names the query only through the canonical resource, which writes
     the sub-resources that are both in `signedSubresourcesV2` and filed by the verifier's parser
@@ -997,85 +993,30 @@ defect is public upstream: tracker [#23182](https://tracker.ceph.com/issues/2318
     encryption settings (F19; `op.AuthRoute.ReadsQueryMeta` and `ReadsQueryEncryption`,
     `internal/op/identity.go:203-224`) and a system request's `rgwx-` parameters
     (`internal/auth/verifier.go:132-137`).
-  - The constraint FD-10 weighs: the Ceph dashboard signs SigV2 and requests `?encryption`,
-    `?object-lock` and `?replication` under it
-    ([rgw_client.py:725-748](https://github.com/ceph/ceph/blob/v19.2.7/src/pybind/mgr/dashboard/services/rgw_client.py#L725-L748),
-    [rgw_client.py:882-919](https://github.com/ceph/ceph/blob/v19.2.7/src/pybind/mgr/dashboard/services/rgw_client.py#L882-L919),
-    [rgw_client.py:1126-1158](https://github.com/ceph/ceph/blob/v19.2.7/src/pybind/mgr/dashboard/services/rgw_client.py#L1126-L1158);
-    [rgw_client.py:674-697](https://github.com/ceph/ceph/blob/v20.2.4/src/pybind/mgr/dashboard/services/rgw_client.py#L674-L697),
-    [rgw_client.py:868-905](https://github.com/ceph/ceph/blob/v20.2.4/src/pybind/mgr/dashboard/services/rgw_client.py#L868-L905),
-    [rgw_client.py:1143-1188](https://github.com/ceph/ceph/blob/v20.2.4/src/pybind/mgr/dashboard/services/rgw_client.py#L1143-L1188)), keys its signer
-    does not sign either ([awsauth.py:49-56](https://github.com/ceph/ceph/blob/v19.2.7/src/pybind/mgr/dashboard/awsauth.py#L49-L56),
-    [awsauth.py:49-56](https://github.com/ceph/ceph/blob/v20.2.4/src/pybind/mgr/dashboard/awsauth.py#L49-L56)). Those requests verify today because
-    neither side signs the key.
-- **Decision:** a SigV2 request is not served as an op its signature does not name. The
-  canonical resource stays radosgw's, so which signatures verify is unchanged, and the request
-  is refused once its signature has verified. The presigned route is refused outright: a
-  presigned URL is made to be handed on, so its holder is not its signer. The header route
-  follows FD-10, the owner's ruling, since every outcome that closes the defect refuses requests
-  the Ceph dashboard makes. Rejected:
-  - routing as if the key were absent, which serves an op the request does not name;
-  - writing the keys into the canonical resource, which changes the string a SigV2 client must
-    sign. A client that signs as radosgw computes, the dashboard's among them, would fail its
-    signature, so it refuses the same requests as this decision and breaks the floors' string
-    besides. It is the fix #82418 asks of radosgw, and rgw-go takes it when a floor does.
+- **Decision:** FD-10, the owner's: rgw-go serves such a request, on the header route and on the
+  presigned one, as radosgw does.
 - **Behaviour:**
-  1. On the presigned SigV2 route, a request whose route was selected by a query key the
-     canonical resource did not write is refused 403 AccessDenied, as the packed sub-resource
-     refusals are (`internal/auth/verifier.go:144-165`), on both releases.
-  2. On the header route the same request is, by FD-10: (a) refused the same way; (b) refused
-     unless it arrived over TLS at rgw-go's own listener (`op.Request.TLS`,
-     `internal/op/request.go:81`), where no third party held it, a proxy's `Forwarded` or
-     `X-Forwarded-Proto` not counting, since it says nothing of the hop to rgw-go; (c) served as
-     now, the registry's rgw-go lines saying rgw-go reproduces the defect. The task stops for
-     the ruling before it implements the header route. Behaviour 1 does not wait for it.
-  3. The key is the one that selected the route: the row `method.walk` matched, and a key
-     `hasObjectSubresource` tests (`internal/s3/dispatch.go:310-317`). A key the query holds
-     that selected nothing refuses nothing, since it chose no op.
-  4. `list-type` is not such a key: it picks the listing's form, and both listings are one
-     action on one bucket. A spec pins that the two routes make the same permission check, so
-     that the exemption cannot outlive it.
-  5. SigV4 and anonymous requests are unchanged: SigV4 signs the whole query, and an anonymous
-     request signs nothing and may name any key.
-- **Seams:** the verifier's result says which of the query's keys its signature covers (every
-  key on a SigV4 route, the canonical resource's on a SigV2 one), beside `Route` and `QueryMeta`
-  (`internal/op/identity.go:94-129`), and `s3.ApplyAuth` carries it to the request as it carries
-  `Route` (`internal/s3/handler.go:541-564`). The route names the query key that selected it.
-  The handler refuses after `ApplyAuth`, where it refuses an unverified identity
-  (`internal/s3/handler.go:405`). `op.AuthRoute` gains the predicate F23 reads too.
-- **Specs:** per release:
-  - a table over every row of the dispatch table: a SigV2 request of each route signed without
-    the row's key and sent with it, refused 403 or served as FD-10 rules, and nothing changed in
-    the store; the rows whose key the canonical resource writes fail their signature as today;
-  - the table is walked from `table` itself, so a row added later is covered or the spec fails;
-  - a key that selects nothing beside one that does; `list-type` under each route, with the
-    pin of Behaviour 4;
-  - under (b), each header-route row over TLS, over plain HTTP, and over plain HTTP from a
-    trusted proxy that says https;
-  - SigV4 of both routes and anonymous requests, unchanged.
-- **s3-tests (PP-19):** a presigned SigV2 PutObject URL sent with an unsigned key that selects
-  another op answers 403, where radosgw serves that op, so `fails_on_rgw`; F15's test shows how
-  the suite signs SigV2. The header route's test follows the ruling. Each PR moves the pin with
-  its known-differences lines.
-- **Exclusions and registry:** a `docs/differences.md` entry beside "A SigV2 request's unsigned
-  query meta and encryption settings are not read"; under (a) or (b), `docs/exclusions.md`
-  records the dashboard's panes that stop working, and where; rgw-rs is told. The rgw-go lines
-  of the registry entries for #82418 and for "radosgw's SigV2 resource lists encryption and
-  object-lock but never signs them".
-- **Depends on:** nothing. **PR split:** the presigned route, then the header route, which
-  waits for FD-10, the owner's ruling. **Brief:** about 60 lines.
+  1. No answer changes.
+  2. The registry entries for #82418 and #23182 say that rgw-go reproduces the defect by decision, and
+     no longer that a numbered task will change it.
+  3. `docs/differences.md` says what a holder of a SigV2 presigned URL can turn it into, so that an
+     operator can choose SigV4.
+- **Specs:** a table over the dispatch table's rows, per release: which rows a SigV2 signature made
+  without the row's key reaches. A row added later is then recorded or fails the spec.
+- **s3-tests (PP-19):** none: rgw-go answers as radosgw.
+- **Exclusions and registry:** as above; rgw-rs is told.
+- **Depends on:** nothing. **PR:** one, with F23. **Brief:** about 15 lines.
 
-### Task F23: auth and admin, SigV2 on the admin API
+### Task F23: docs, what a SigV2 signature leaves out of an admin request
 
 Found by the authentication sweep of 2026-11-21 (F3), on main, and numbered here (PP-12). The
 defect is public upstream: tracker [#23182](https://tracker.ceph.com/issues/23182) reports
 exactly this, and [#82418](https://tracker.ceph.com/issues/82418) is its class on the S3 API.
 
-- **Layer:** auth and admin. **Cluster:** no.
-- **Files:** the admin handler (`internal/admin/handler.go`); `op.AuthRoute`
-  (`internal/op/identity.go`); their specs; `docs/differences.md`; `docs/exclusions.md` under
-  outcomes (a) and (b); the rgw-go line of the registry entry.
-- **Security boundary:** authentication of the admin API; adversarial review applies (PP-14).
+- **Layer:** docs. **Cluster:** no.
+- **Files:** `docs/ceph-upstream-bugs.md`; `docs/differences.md`.
+- **Security boundary:** authentication of the admin API. No answer changes, so the standard review
+  applies.
 - **Why:**
   - The admin handler authenticates with the S3 verifier (`internal/admin/handler.go:265`),
     which takes SigV2 on both routes.
@@ -1104,41 +1045,13 @@ exactly this, and [#82418](https://tracker.ceph.com/issues/82418) is its class o
     [rgw_client.py:404](https://github.com/ceph/ceph/blob/v20.2.4/src/pybind/mgr/dashboard/services/rgw_client.py#L404)). go-ceph's admin client,
     which Rook uses, signs SigV4 (`rgw/admin/radosgw.go:88-95` in the fork go.mod pins), so it
     is not affected.
-- **Decision:** FD-10, the owner's ruling. SigV2 cannot cover an admin request's arguments, so
-  the choice is between refusing it, refusing it where a third party can hold the request, and
-  keeping the defect. The spec keeps "every admin endpoint the Rook operator and the Ceph
-  dashboard call" (`docs/exclusions.md:509-510`), and outcomes (a) and (b) give part of that up,
-  so the task does not decide it.
-- **Behaviour:**
-  1. A presigned SigV2 admin request is refused 403 AccessDenied once its signature has
-     verified, under (a) and (b): its holder is not its signer.
-  2. A header-signed SigV2 admin request is, by FD-10: (a) refused the same way; (b) refused
-     unless it arrived over TLS at rgw-go's own listener, as F22's Behaviour 2 defines it;
-     (c) served as now.
-  3. The refusal's message says the admin API takes Signature Version 4 and nothing else. A
-     signature that does not verify still answers SignatureDoesNotMatch first, so the refusal
-     tells nothing to a requester without the key.
-  4. SigV4 admin requests are unchanged.
-- **Seams:** the admin handler refuses after `s3.ApplyAuth` (`internal/admin/handler.go:274`),
-  beside its refusal of an unverified identity (`:278`), by `r.AuthRoute`
-  (`internal/op/request.go:112-114`) and the `op.AuthRoute` predicate F22 adds: whether the
-  route's signature covers the whole query.
-- **Specs:** per release, for the outcome ruled:
-  - a header-signed and a presigned SigV2 request on a route of each admin resource, with and
-    without a sub-resource: the ruled answer, and no op run;
-  - under (b), each over TLS, over plain HTTP, and over plain HTTP from a trusted proxy that
-    says https;
-  - a SigV2 request whose signature does not verify: SignatureDoesNotMatch, as today;
-  - SigV4 of both routes: unchanged.
-- **s3-tests (PP-19):** none: the admin API is not S3's (FD-9's reason). The go-ceph admin
-  suite, which signs SigV4, passes unchanged, and an integration spec asserts a SigV2 admin
-  request's answer on both releases.
-- **Exclusions and registry:** a `docs/differences.md` entry. Under (a) or (b),
-  `docs/exclusions.md` says what of the dashboard stops working, and where, in its scope
-  sentence and its accepted costs; rgw-rs is told. The registry entry's rgw-go line says what
-  rgw-go does, and under (c) that it reproduces the defect.
-- **Depends on:** F22, for the predicate; the ruling the Decision field names too. **PR:** one.
-  **Brief:** about 40 lines.
+- **Decision:** FD-10, the owner's: the admin API takes SigV2 as radosgw's does.
+- **Behaviour:** no answer changes. The registry entry says that rgw-go reproduces the defect by
+  decision, and `docs/differences.md`, which says that the ruling is awaited, says what was ruled.
+- **Specs:** none.
+- **s3-tests (PP-19):** none: the admin API is not S3's (FD-9's reason).
+- **Exclusions and registry:** as above; rgw-rs is told.
+- **Depends on:** nothing. **PR:** F22's. **Brief:** about 5 lines.
 
 ### Task F24: admin, an admin request's op does not depend on the order of its query
 
@@ -1232,7 +1145,8 @@ Found by the authentication sweep of 2026-11-21 (F5), on main, and numbered here
 - **Decision:** the canonical resource and dispatch read the same query: the verifier's parser
   files `policy` whenever the query names it, so the canonical resource always writes it and the
   signature compare decides. Reason: `policy` is a name SigV2 does sign, so the fix is to sign
-  it everywhere, not to refuse after the compare as F22 must for the names SigV2 never signs.
+  it everywhere. It refuses a signature radosgw takes, which the owner agreed to on 2026-12-23 as the
+  one exception to FD-10.
   No client of the S3 API or of the Admin Ops API sends `policy` behind another of the nine
   names, so the string a documented request signs is unchanged.
 - **Behaviour:**
@@ -1254,8 +1168,7 @@ Found by the authentication sweep of 2026-11-21 (F5), on main, and numbered here
   known-differences lines.
 - **Exclusions and registry:** a `docs/differences.md` entry; the rgw-go line of the registry
   entry.
-- **Depends on:** F22, which changes the same verifier path. **PR:** one. **Brief:** about 30
-  lines.
+- **Depends on:** nothing. **PR:** one. **Brief:** about 30 lines.
 
 ### Task F26: op and s3, a Content-MD5 binds the body of a parameter document
 
@@ -2194,41 +2107,10 @@ the frontend, one listener over. Numbered here before F30's PR merges (PP-12).
 - **Depends on:** F30 merged, since it is the same mechanism and F30's specs are the pattern.
   **PR:** one. **Brief:** about 20 lines.
 
-### Task F42: op, whether an upload's owner is decoded at all
+### Task F42: dropped
 
-WP-37's task review found that `uploadFromMeta`'s owner has no consumer outside tests, so WP-37's
-own driver table pins a value nothing reads. Raised independently by the implementer and the
-reviewer, and numbered here (PP-12).
-
-- **Layer:** op and driver. **Cluster:** no.
-- **Files:** `uploadFromMeta` and `GetUpload` (`internal/driver/mp_upload.go`), `op.Upload`
-  (`internal/op/object.go`), and the specs of whichever side changes.
-- **Security boundary:** none: the owner is decoded from a record rgw-go wrote, and nothing renders
-  it. The standard review applies.
-- **Why:**
-  - The only render of `Upload.Owner` is ListMultipartUploads (`internal/s3/multipart.go:779`), and
-    it takes the owner from the index entry through `UploadsFromListing`
-    (`internal/driver/mp_list.go:195`), not from `GetUpload`. ListParts answers `o.Owner` from its
-    own decode (`internal/op/listparts.go:164`).
-  - So `uploadFromMeta`'s decode of the owner feeds nothing, and WP-37 added a spec that pins it.
-    A spec over an unread value is how a decode ossifies: the next reader cannot tell whether the
-    field is required or merely decoded.
-- **Decision:** decide, with the answer written down either way — either the decode goes and its
-  spec with it, or the decode stays and a comment says what reads it and why it is kept (a future
-  renderer, parity with radosgw's own read, or the cost of leaving the attr unparsed). Reason: both
-  answers are defensible and the defect is that neither is recorded. Rejected: leaving it as is,
-  which is the state this task exists to end.
-- **Behaviour:**
-  1. Whatever is decided, ListParts and ListMultipartUploads answer exactly the owners they answer
-     today, pinned per release.
-  2. If the decode goes, no spec asserts a value nothing reads.
-  3. If it stays, a comment names what justifies it.
-- **Seams:** none.
-- **Specs:** the two listing answers unchanged, per release; plus whichever of 2 or 3 the decision
-  takes.
-- **s3-tests (PP-19):** none: both listings' owners are already covered.
-- **Exclusions and registry:** none unless the decode's removal changes a byte, which it should not.
-- **Depends on:** WP-37 merged. **PR:** one. **Brief:** about 15 lines.
+Whether an upload's owner is decoded at all. Dropped by the owner on 2026-12-23: the value is right and
+nothing reads it, so no answer depends on it.
 
 ### Task F43: frontend, the timeouts F30 left
 
@@ -2349,40 +2231,10 @@ points at this task by description, so this number lands with it. Numbered here 
 - **Depends on:** WP-31 merged. **PR:** one per difference if they diverge; one otherwise.
   **Brief:** about 30 lines.
 
-### Task F46: memstore applies every request attr over the source's under metadata COPY
+### Task F46: dropped
 
-WP-31's adversarial review found it (its M5). Pre-existing in the in-memory store, outside WP-31's
-change, and numbered here because PP-12 forbids a ledger line being a finding's only record.
-
-- **Layer:** memstore. **Cluster:** no.
-- **Files:** `internal/memstore/object.go` and the conformance suite that covers both stores.
-- **Security boundary:** none: the in-memory store serves tests and the emulator, not a request from
-  a client. The standard review applies.
-- **Why:**
-  - Under the metadata COPY directive, the in-memory store merges every attr the request carries
-    over the source's, where the RADOS store takes the source's set and applies only what
-    `CopyParams` names. `CopyParams.Attrs`' own doc states the rule
-    (`internal/op/object.go:296-297`), so nothing written is false — but the two stores differ, and
-    the conformance suite is what is supposed to stop that.
-  - A store difference that the conformance suite does not catch is a hole in the suite as much as
-    in the store: a task that relies on memstore for a copy's attrs gets an answer the RADOS store
-    would not give.
-- **Decision:** the in-memory store follows `CopyParams`' documented rule, and the conformance suite
-  gains the case that would have caught it. Reason: the suite exists so a test's store answers as
-  the real one does. Rejected: documenting the difference, which leaves every future copy test on
-  memstore quietly wrong.
-- **Behaviour:**
-  1. Under metadata COPY, the in-memory store applies exactly what `CopyParams` names over the
-     source's attrs, as the RADOS store does.
-  2. The conformance suite fails against the old behaviour.
-  3. Every existing copy spec on memstore still passes, or its expectation was wrong and is
-     corrected with a note saying so.
-- **Seams:** the conformance suite's copy section, shared by both stores.
-- **Specs:** the conformance case, run against both stores, per release.
-- **s3-tests (PP-19):** none: no S3 request reaches the in-memory store.
-- **Exclusions and registry:** none.
-- **Depends on:** WP-31 merged, since it changed the same function. **PR:** one.
-  **Brief:** about 15 lines.
+memstore applies every request attr over the source's under metadata COPY. Dropped by the owner on
+2026-12-23: task T-12 removes memstore.
 
 ### Task F47: driver, bucket creation's shard count and upstream's draft clamp
 
@@ -3516,7 +3368,7 @@ key whose last version, the null one, a DELETE removed on a bucket never version
 | 4 | F9 | F8 |
 | cluster, one at a time | F11 | F1, F3, F4, F10; after F5 to F7 |
 | then | the deferred benchmark run (spec §9), then phase 2's S1 to S3 | every task of the waves above merged |
-| sweep, in parallel | F21, F22, F23, F24, F25, F26, F27, F28, F29, F30, F31, F32, F33, F34, F35, F36, F37, F38, F39, F40, F41, F42, F43, F44, F45, F46 | no wave above and no phase 2 task (F23 after F22; F25 after F22; the header route of F22, and F23, after FD-10's ruling; F31 after F30; F38 after F37; F39 after F27; F40 after F29; F41 after F30; F42 after WP-37; F43 and F44 after F30; F45 and F46 after WP-31) |
+| sweep, in parallel | F21, F22, F23, F24, F25, F26, F27, F28, F29, F30, F31, F32, F33, F34, F35, F36, F37, F38, F39, F40, F41, F43, F44, F45 | no wave above and no phase 2 task (F22 with F23; F31 after F30; F38 after F37; F39 after F27; F40 after F29; F41 after F30; F43 and F44 after F30; F45 after WP-31) |
 | late sweep | F47, F48 | F28 merged; F27 merged |
 | late sweep | F49, F50 | F41 merged |
 | late sweep | F51 | F21 merged |

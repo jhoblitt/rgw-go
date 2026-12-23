@@ -1814,92 +1814,54 @@ its allocation bound was written), on main, and numbered here (PP-12).
   defect.
 - **Depends on:** nothing. **PR:** one. **Brief:** about 20 lines.
 
-### Task WP-39: compression, whether a later stream is held to the first stream's zlib window
+### Task WP-39: compression, a later stream is held to the first stream's zlib window
 
-WP-38's review raised it as its I3. Outside WP-38's change, and numbered here because PP-12 forbids
-a ledger line being a finding's only record.
+WP-38's review raised it as its I3. Decided by the owner on 2026-12-23: match Ceph.
 
 - **Layer:** compression. **Cluster:** no.
-- **Files:** `internal/compression/` — the zlib decode path and its specs; `docs/differences.md`.
-- **Security boundary:** yes. A stored block's bytes decide what the decompressor does, and an object
-  can be written by one party and read by another, so the window a header claims is untrusted input.
-  Adversarial review applies.
-- **Why:**
-  - rgw-go reads a compressed object as a sequence of blocks. The question is whether a block after
-    the first may declare a different zlib window than the first did, and what rgw-go does when one
-    does.
-  - It matters because it changes **what rgw-go accepts**: holding every later stream to the first
-    stream's window refuses objects radosgw would serve, and accepting any window per block serves
-    objects whose block map and window disagree.
-  - `docs/differences.md` already records the neighbouring case — where zlib widens 8 bits to 9, the
-    stream's header says 9, and both gateways refuse it (`docs/ceph-upstream-bugs.md`,
-    "compressor_zlib_winsize 8 writes zlib blocks radosgw cannot read").
-- **Decision:** rgw-go accepts what radosgw accepts, per block, and the task's first job is to
-  establish from the Ceph source at both floors what radosgw actually does — whether its
-  decompressor is reinitialised per block or carries the first block's window. Reason: parity is the
-  contract, and this is a read path where refusing a readable object loses a user's data access.
-  Rejected: picking the stricter rule for safety, which would make rgw-go unable to read objects
-  radosgw wrote.
+- **Files:** the zlib decode path of `internal/compression/` and its specs; `docs/differences.md`.
+- **Security boundary:** yes: a stored block's bytes decide what the decompressor does, and one party
+  can write an object another reads. Adversarial review applies (PP-14).
+- **Why:** a zlib block holds one stream or several. Under a `compressor_message` of 0 radosgw's
+  inflate takes the window from the first stream's header and holds every later stream of the block to
+  it, and refuses one that declares a larger window. rgw-go checks a header against the message's window
+  alone, so with a message of 0 it holds no stream to any. A block whose first stream declares an 8-bit
+  window and whose second declares 32 KiB decodes in rgw-go and fails in radosgw, measured against
+  radosgw on 2026-11-29 (`docs/differences.md`, the entry on what each inflater accepts). Neither
+  gateway's compressor writes such a block, so only a damaged or hand-made object shows it.
 - **Behaviour:**
-  1. A multi-block object whose later blocks declare the same window reads as it does today.
-  2. A multi-block object whose later blocks declare a different window reads exactly as radosgw
-     reads it, with the source citation that establishes what that is.
-  3. A block whose declared window is one neither gateway supports still fails the read, as the
-     recorded difference says.
-- **Seams:** the per-block decode entry in `internal/compression/`.
-- **Specs:** a multi-block fixture with a differing window, asserting rgw-go's answer matches the
-  cited radosgw behaviour; the existing single-window specs still green, per release.
-- **s3-tests (PP-19):** a test only if the fixture can be produced through S3; a window is chosen by
-  the writer's configuration, so the task may have to state that it cannot and why.
-- **Exclusions and registry:** `docs/differences.md` gains or extends the zlib entry;
-  `docs/ceph-upstream-bugs.md` gains an entry if radosgw's own behaviour here is incoherent.
-- **Depends on:** WP-37 and WP-38 merged. **PR:** one. **Brief:** about 20 lines.
+  1. With a `compressor_message` of 0, a later stream of a block that declares a larger window than the
+     block's first fails the read, as radosgw's does. One that declares the same or a smaller reads.
+  2. The next block starts again with its own first header.
+  3. With a message that names a window, the answers are today's.
+- **Specs:** per release: blocks of two and three streams with an equal, a smaller and a larger window,
+  with a message of 0 and of a window; a second block with a larger window than the first block's.
+  Deliberate breaks: the window kept across blocks, and taken from the last stream instead of the first.
+- **s3-tests (PP-19):** none: no S3 request writes such a block.
+- **Exclusions and registry:** the sentence of `docs/differences.md` that says rgw-go holds no stream to
+  a declared window goes.
+- **Depends on:** WP-37 and WP-38 merged. **PR:** one. **Brief:** about 15 lines.
 
-### Task WP-40: s3 and authz, every path that can name a tag key twice is pinned
+### Task WP-40: s3 and authz, a part's repeated tag key is refused before the permission check
 
-WP-31's review found it. Outside WP-31's change, and numbered here because PP-12 forbids a ledger
-line being a finding's only record.
+WP-31's review found it. Cut to this one spec by the owner on 2026-12-23: the other paths that can name
+a tag key twice have been pinned since, in `internal/authz/repeatedtagkey_test.go`.
 
-- **Layer:** s3 and authz. **Cluster:** no.
-- **Files:** the tag-carrying request paths in `internal/s3/` and their specs; `internal/authz/env.go`
-  only if the enumeration finds a gap it must close.
-- **Security boundary:** yes. This is an authorization invariant: which value a policy condition sees
-  for a key the request names twice. Adversarial review applies.
-- **Why:**
-  - The invariant is that no check of a request ever reads one value of a key the request names
-    twice, so a policy that allows on `s3:RequestObjectTag` cannot be satisfied by a second value the
-    rest of the request ignores.
-  - It used to rest on both sides performing the same parse. It no longer does: `requestTagKeys`
-    (`internal/authz/env.go:708`) does not call `CheckUniqueKeys`, so the invariant now rests
-    entirely on a repeated key being refused **before** `VerifyPermission` — and the comment beside
-    it says so instead of the old claim.
-  - That refusal exists in exactly one place: `repeatedTagKey` (`internal/s3/multipart.go:143`),
-    whose only caller is the multipart-initiate precheck (`internal/s3/multipart.go:74`). Every
-    other path that can introduce a tag key into the authorization environment rests on an
-    assumption nobody has pinned.
-- **Decision:** enumerate every request that can put a tag key into the authorization environment —
-  the tagging header, the tagging sub-resource, a copy's tagging directive, the attributes path, a
-  part upload — and for each, pin the answer with a spec; close any that is not already refused
-  before authorization. Reason: an authorization invariant resting on an unpinned assumption is one
-  refactor away from silently inverting, and this one already changed shape once. Rejected: adding
-  the check at the authz seam instead, which fixes the symptom at the cost of answering a different
-  status than radosgw for every one of these paths.
-- **Behaviour:**
-  1. For every enumerated path, a request naming a tag key twice is refused before any policy
-     condition reads a value of that key, and the task's report lists the paths and their answers.
-  2. The status each path answers is radosgw's, cited per path. `repeatedTagKey`'s existing answer,
-     InvalidArgument, is the precedent, not automatically the right answer elsewhere.
-  3. A request whose tagging does not parse adds no tag key, and is refused once the requester is
-     authorized, as radosgw does — today's behaviour, which must not change.
-- **Seams:** the per-op precheck hook the multipart path already uses, and `requestTagKeys`.
-- **Specs:** one per enumerated path, asserting the refusal happens before authorization — a spec
-  that merely asserts the status would pass on a build where the order inverted. Per release.
-- **s3-tests (PP-19):** a test for each path whose repeated key is expressible through S3; the header
-  form is, so at least one is.
-- **Exclusions and registry:** `docs/differences.md` gains a line per path whose answer differs from
-  radosgw's, extending WP-31's existing entry rather than duplicating it.
-- **Depends on:** WP-31 merged. **PR:** one, or one per path group if the enumeration is large
-  (PP-13). **Brief:** about 20 lines.
+- **Layer:** authz's specs. **Files:** `internal/authz/repeatedtagkey_test.go`. **Cluster:** no.
+- **Security boundary:** yes: which value a policy condition sees for a key the request names twice.
+  Adversarial review applies (PP-14).
+- **Why:** no check of a request may read one value of a key the request names twice, and since WP-31
+  that rests on the request being refused before it is authorized. The spec of an UploadPart whose tag
+  header names a key twice asserts the answer, not that it comes first, so a build that turned the order
+  round would pass it.
+- **Behaviour:** none changes, unless the spec shows that the order is wrong; then the order is fixed
+  here.
+- **Specs:** per release: an UploadPart whose tag header names a key twice, by a requester whom the
+  policy refuses whichever value is read, answers the refusal of the header. A deliberate break that
+  moves the check behind the permission check fails it.
+- **s3-tests (PP-19):** none beside WP-31's.
+- **Exclusions and registry:** none.
+- **Depends on:** WP-31 merged. **PR:** one. **Brief:** about 10 lines.
 
 ### Task WP-41: the repeated `x-amz-trailer` refusal on every route, or the fail-open clause owned
 
@@ -2419,6 +2381,101 @@ the version, where WP-48's is gone. If WP-48's design ends up marking the record
   write made".
 - **Depends on:** WP-45 and WP-46 merged; after WP-48's design. **PR:** one. **Brief:** about 15 lines.
 
+### Task WP-52: a CRC32 or CRC32C upload's completion accepts the composite of its parts too
+
+Proposed by WP-14, and added to phase 2 by the owner on 2026-12-23. WP-51 is numbered on another branch.
+
+- **Layer:** driver; integration. **Cluster:** yes, the write-path gate.
+- **Files:** `internal/driver/mp_cksum.go` (`combineChecksums`, `compareSupplied`) and its specs;
+  `test/integration/phase2_writepath_test.go`; `docs/differences.md`; the registry entry's
+  **rgw-go** line.
+- **Security boundary:** yes: an untrusted value decides whether a completion passes.
+- **Why:** Amazon S3 makes an upload created with CRC32 or CRC32C and no type COMPOSITE, and
+  completes it with its composite. rgw-go, as a v20.2.4 radosgw, makes it FULL_OBJECT and answers
+  the composite 400 BadDigest (registry, "radosgw refuses the composite of a CRC32 or CRC32C upload
+  created without a checksum type", #79572, with Amazon's guide). WP-14 saw both gateways do so.
+- **Decided:** the upload stays FULL_OBJECT, as today, and its completion takes either value. Both
+  are computed from the same parts' CRCs, so either one checks them all. What is stored and served
+  stays the full-object checksum, so nothing that works today changes. COMPOSITE by default, as on
+  Amazon S3, was turned down for what it breaks:
+  - A v20.2.4 radosgw's streamed CopyObject and its lifecycle transition keep the record on an
+    object without parts, and that radosgw then serves the composite, bare, as FULL_OBJECT
+    (registry, "radosgw carries a composite checksum to a copy without parts, which Tentacle
+    reports as its FULL_OBJECT checksum"). botocore 1.45.7 asks for a GET's checksum by default and
+    raises an error when the body does not match a value without a "-"
+    ([httpchecksum.py:564-582](https://github.com/boto/botocore/blob/1.45.7/botocore/httpchecksum.py#L564-L582),
+    [httpchecksum.py:311-319](https://github.com/boto/botocore/blob/1.45.7/botocore/httpchecksum.py#L311-L319)).
+    So an AWS client's default upload through rgw-go, once a radosgw on the zone copied or
+    transitioned it, would fail a whole GET though its data is intact. rgw-go's own copy and
+    transition would drop the checksum, which today they keep.
+  - The Go manager and lib-storage send a caller's value without a type. A caller that gives either
+    a full-object CRC completes today, and would get 400.
+  - botocore skips a value with a "-", so the check that its default makes of a whole GET today
+    would be lost.
+- **Who sends it,** read at these releases. "Bare" is the composite without its `-<parts>`:
+
+  | Client | Creation, by default | Value on the completion, by default |
+  |---|---|---|
+  | AWS CLI 2.44.7; boto3's s3transfer 0.19.5 | CRC32, no type ([manager.py:519-524](https://github.com/aws/aws-cli/blob/2.44.7/awscli/s3transfer/manager.py#L519-L524), [manager.py:557-562](https://github.com/boto/s3transfer/blob/0.19.5/s3transfer/manager.py#L557-L562)) | none. A caller's value makes both requests FULL_OBJECT ([upload.py:674-682](https://github.com/aws/aws-cli/blob/2.44.7/awscli/s3transfer/upload.py#L674-L682), [upload.py:670-677](https://github.com/boto/s3transfer/blob/0.19.5/s3transfer/upload.py#L670-L677)) |
+  | AWS SDK for Go v2, `manager` 1.23.42 and `transfermanager` 0.6.10 | CRC32, no type ([upload.go:834-855](https://github.com/aws/aws-sdk-go-v2/blob/release-2026-12-22/feature/s3/manager/upload.go#L834-L855), [options.go:108-120](https://github.com/aws/aws-sdk-go-v2/blob/release-2026-12-22/feature/s3/transfermanager/options.go#L108-L120)) | none. A caller's value is sent as it is, and `manager` documents it as the composite ([upload.go:195-200](https://github.com/aws/aws-sdk-go-v2/blob/release-2026-12-22/feature/s3/manager/upload.go#L195-L200), [upload.go:902-905](https://github.com/aws/aws-sdk-go-v2/blob/release-2026-12-22/feature/s3/manager/upload.go#L902-L905)) |
+  | AWS SDK for JavaScript, lib-storage 3.1196.0 | CRC32, no type ([Upload.ts:261-269](https://github.com/aws/aws-sdk-js-v3/blob/v3.1196.0/lib/lib-storage/src/Upload.ts#L261-L269)) | none. A caller's value is sent as it is ([Upload.ts:442-449](https://github.com/aws/aws-sdk-js-v3/blob/v3.1196.0/lib/lib-storage/src/Upload.ts#L442-L449)) |
+  | AWS SDK for Java 2.61.6, multipart client; aws-c-s3 v1.5.3 as that SDK and s3transfer set it up | CRC32, no type ([MultipartS3AsyncClient.java:80-86](https://github.com/aws/aws-sdk-java-v2/blob/2.61.6/services/s3/src/main/java/software/amazon/awssdk/services/s3/internal/multipart/MultipartS3AsyncClient.java#L80-L86), [s3_request_messages.c:347-366](https://github.com/awslabs/aws-c-s3/blob/v1.5.3/source/s3_request_messages.c#L347-L366)) | none. A caller's value makes both requests FULL_OBJECT ([SdkPojoConversionUtils.java:189-205](https://github.com/aws/aws-sdk-java-v2/blob/2.61.6/services/s3/src/main/java/software/amazon/awssdk/services/s3/internal/multipart/SdkPojoConversionUtils.java#L189-L205), [s3_request_messages.c:816-829](https://github.com/awslabs/aws-c-s3/blob/v1.5.3/source/s3_request_messages.c#L816-L829)) |
+  | minio-go v7.4.1 | no algorithm. With `TrailingHeaders`, CRC32C and no type ([api-put-object.go:365-368](https://github.com/minio/minio-go/blob/v7.4.1/api-put-object.go#L365-L368), [checksum.go:625-643](https://github.com/minio/minio-go/blob/v7.4.1/checksum.go#L625-L643)) | with `TrailingHeaders`, always the composite, bare, typed COMPOSITE ([checksum.go:645-658](https://github.com/minio/minio-go/blob/v7.4.1/checksum.go#L645-L658)) |
+  | mc RELEASE.2025-08-13T08-35-41Z, on minio-go v7.0.90 | no algorithm. With `--checksum CRC32` or `CRC32C`, that one and no type ([flags.go:135-160](https://github.com/minio/mc/blob/RELEASE.2025-08-13T08-35-41Z/cmd/flags.go#L135-L160)) | with the flag, always the composite, bare, untyped ([checksum.go:442-450](https://github.com/minio/minio-go/blob/v7.0.90/checksum.go#L442-L450)) |
+  | rclone v1.76.1; restic v0.20.0, on minio-go v7.4.1 | no algorithm ([s3.go:1581-1584](https://github.com/rclone/rclone/blob/v1.76.1/backend/s3/s3.go#L1581-L1584), [s3.go:69-87](https://github.com/restic/restic/blob/v0.20.0/internal/backend/s3/s3.go#L69-L87)) | none |
+
+  So minio-go with `TrailingHeaders`, `mc --checksum` and a caller that computes the composite fail
+  today. No AWS client fails by its defaults, and this task changes nothing for one.
+- **Behaviour:**
+  1. On Tentacle, the completion of a CRC32 or CRC32C upload whose creation named no checksum type takes
+     a value that is the full-object CRC, or the composite of its parts, with its `-<parts>` or bare. The composite is
+     the CRC of the parts' stored CRCs, big-endian, concatenated in number order. Any other value,
+     a composite with another count and the full-object CRC with a count included, is 400
+     BadDigest, as is a value of another algorithm.
+  2. Whichever value is sent, the object stores the full-object CRC under the flags it has today,
+     and the completion's answer and every read show it as FULL_OBJECT.
+  3. An upload whose creation named FULL_OBJECT takes the full-object CRC alone, as on Amazon S3. The
+     stored flags are the same for both, but both gateways keep the creation's `x-amz-checksum-type`
+     header as an attr of the upload (v20.2.4 blocklists it nowhere,
+     [rgw_op.h:2344-2357](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.h#L2344-L2357)), so the
+     composite is taken only where the upload has no such attr. An upload that a radosgw or an earlier
+     rgw-go created is completed by the same rule, which the cluster check shows.
+  4. A COMPOSITE upload takes only its composite, and a CRC64NVME one, which has no composite, only
+     its full-object CRC. SHA1 and SHA256, which have no full-object form, stay as they are.
+  5. A completion's `x-amz-checksum-type` stays unread, as on a radosgw. minio-go v7.4.1 types its
+     composite COMPOSITE, and refusing that against a FULL_OBJECT upload would refuse the client
+     this task is for.
+  6. Squid is as it is: a creation's algorithm is ignored (D22), and a completion compares nothing.
+- **What stays different:** a read, ListParts and the creation's answer say FULL_OBJECT where
+  Amazon S3 says COMPOSITE, and a read shows the full-object CRC where Amazon S3 shows the
+  composite. A v20.2.4 radosgw's reads do the same, and one that completes an upload rgw-go created
+  still answers its composite 400 BadDigest.
+- **Specs:** on a cluster (nothing is added to memstore, by the owner's rule), a table over CRC32 and CRC32C: the full-object CRC, the composite with
+  its count, bare and absent, another count, the full-object CRC with a count, the other
+  algorithm's composite and the empty value, over one part, over two and over parts numbered with a
+  gap. Each accepted row checks that the stored record and the answer are the full-object CRC. A
+  COMPOSITE upload refuses the full-object CRC, and a CRC64NVME upload a CRC of its parts' CRCs.
+  An upload that named FULL_OBJECT refuses the composite, both forms.
+  Expected composites are WP-14's, computed without rgw-go (`internal/cksum/golden_test.go`).
+  Deliberate breaks: the composite stored; its count not compared; the composite taken over the
+  parts' stored records rather than their CRCs; the full-object CRC taken for a COMPOSITE upload;
+  the composite taken for CRC64NVME.
+- **Cluster check:** the write-path gate gains an upload created without a type, for CRC32 and
+  CRC32C, on each gateway. rgw-go completes it with the composite, both forms, and both gateways
+  read it back FULL_OBJECT with the same CRC. radosgw's completion with the composite is held to
+  its 400, so a radosgw that starts to take it fails the gate, which is the signal to look at the
+  difference again. An upload a radosgw created with FULL_OBJECT named carries the attr.
+- **s3-tests (PP-19):** a test, merged into `jhoblitt/ceph`'s `rgw-go-s3tests`, that creates with
+  CRC32 and with CRC32C and no type, completes with the composite and reads the body back,
+  asserting no checksum type, with the pin's move and a known-differences line on Tentacle, whose
+  radosgw answers 400. On Squid neither gateway compares the value.
+- **Exclusions and registry:** `docs/differences.md`: a new entry that says a completion takes
+  either value where no type was named, and that a read's type and value still differ from Amazon
+  S3's; and "CompleteMultipartUpload combines the parts it completes and compares the whole
+  supplied checksum", which says what a value is compared with. The registry entry's **rgw-go**
+  line becomes "differs". Announce the difference to the rgw-rs session.
+- **Depends on:** WP-14. **PR:** one. **Brief:** about 30 lines.
+
 ## Order
 
 Everything starts after the index's deferred benchmark run and the shared tasks it names.
@@ -2447,6 +2504,7 @@ Everything starts after the index's deferred benchmark run and the shared tasks 
 | next, before other new work | WP-45, WP-46 | WP-44 merged |
 | late | WP-47 | WP-44 merged |
 | after WP-46 | WP-48 | WP-45 and WP-46 merged |
+| after WP-14 (a) | WP-52 | WP-14 merged |
 | late | WP-49, WP-50 | WP-46 merged; WP-45 merged and WP-48's design |
 
 - Wave 1 is wider than the subagent budget allows at once; the controller starts WP-10 (a),

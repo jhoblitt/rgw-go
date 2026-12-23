@@ -34,13 +34,13 @@ The set's files:
 
 | File | Unit | Tasks |
 |---|---|---|
-| `00-index.md` | this index, and the shared tasks S1 to S36 | 36 |
+| `00-index.md` | this index, and the shared tasks S1 to S36 and S38 | 37 |
 | `V-versioning.md` | the OLH protocol, versioned ops, ListObjectVersions, MFA delete | V0-V35 |
 | `L-object-lock.md` | object lock: configuration, retention, legal hold, enforcement | L1-L5b |
 | `C-lifecycle.md` | lifecycle configuration and the worker | C1-C24 |
 | `B-bucket-config.md` | CORS, website, encryption configuration, ownership controls, public access block, policy status, POST object | BC-2 to BC-35 |
-| `WP-write-path.md` | checksums, compression and placement on writes, `?layout`, admin otp | WP-1 to WP-21, WP-24 to WP-50 |
-| `T-gate-tooling.md` | the s3-tests selection in Go, the include list, the harness, the phase 2 gate | T-tasks, with WP-22 and WP-23 |
+| `WP-write-path.md` | checksums, compression and placement on writes, `?layout`, admin otp | WP-1 to WP-21, WP-24 to WP-50, WP-52 |
+| `T-gate-tooling.md` | the s3-tests selection in Go, the include list, the harness, the removal of the in-memory stand-ins, the phase 2 gate | T-tasks, with WP-22 and WP-23 |
 | `F-floor-19.2.7.md` | the floor bump to Squid v19.2.7: phase 1 maintenance that lands before phase 2, and F21 to F38, phase 1 maintenance numbered from the sweeps of 2026-11-21 and 2026-11-28 and the fuzz runs of 2026-11-28 and 2026-11-29 | F1-F38 |
 | `CL-citation-links.md` | Ceph citations as clickable links, in the docs and in Go comments | CL1-CL6 |
 | `SM-service-map.md` | rgw-go's registration in the manager's service map: the go-ceph binding, the harness's radosgw readers, the gateway's metadata and status | SM1-SM6 |
@@ -116,6 +116,13 @@ These are the five input classes the spec implies, no single task's own specs wo
   - **P4:** ownership controls are built to v21's stored form (BC-28a to BC-28f). A floor radosgw ignores the attr, so the mixed-fleet ACL difference is an exclusion.
   - **P5:** all four v19.2.7 fixes that v20.2.4 lacks apply on both releases, each a Tentacle exclusion. They are the reshard retry, obj_lock in the bucket instance JSON, lifecycle's current-version `x-amz-expiration` and the SigV4 relaxation. For SigV4, the F task first shows that the relaxation does not reopen CVE-2026-54330 and quotes AWS's signed-header rule; if either fails, Tentacle keeps the stricter check and the owner sees that before the merge.
   - **D1 accepted:** atomic conditional writes on versioned buckets. A pending entry that no writer will remove delays that key's conditional writes by a bounded backoff and never refuses them. Such an entry is left by a crashed writer, or by radosgw's own noncurrent-version transition, until `rgw_olh_pending_timeout_sec` ages it out. Two racing conditional writers may both answer 412. This is recorded as an exclusion. (The owner accepted a one-hour refusal; the whole-plan review's N2 removed the refusal, and this line records the result.)
+- **2026-12-23, the owner's review of the tasks added since the plan:**
+  - A task joins a phase only after the owner has agreed to it, unless it fixes a defect. No work is done that no task covers, unless the owner directs it.
+  - No mock, fake or stand-in without the owner's explicit yes. The in-memory stand-ins are removed and their specs run on real clusters (T-12), which T-9 and T-10 fold into. Running specs side by side is encouraged.
+  - FD-10 is ruled: SigV2 requests are served as radosgw serves them (F22, F23). F25 is the one exception.
+  - F42 and F46 are dropped, WP-40 is cut to one spec, and WP-39 matches Ceph. F32, F38, F39 and F61 stay as they are, and V40 waits for T-12.
+  - Added: WP-52, and S38, a subuser's level applied where ownership decides. S37 is deferred past phase 2.
+  - Phase 2 ends when every task is done. The end-of-phase review and phase 3's planning wait for that.
 
 ## Decisions
 
@@ -1953,13 +1960,49 @@ Found by S34's review on 2026-12-23, on main, and numbered here (PP-12). Mechani
   `docs/ceph-upstream-bugs.md`, "radosgw gives an anonymous request no aws:userid".
 - **Depends on:** S34. **PR:** one. **Brief:** about 35 lines.
 
+### Task S38: a subuser's access level limits what ownership decides
+
+Added to phase 2 by the owner on 2026-12-23. The weakness is radosgw's and public: tracker
+[#63791](https://tracker.ceph.com/issues/63791), registry "radosgw applies a subuser's access level only
+where an ACL is evaluated".
+
+- **Layer:** authz and op. **Files:** where `internal/authz` allows a request with no bucket's ACL to
+  read, and the usage route; their specs. **Cluster:** for the s3-tests run and one integration spec.
+- **Security boundary:** authorization; adversarial review applies (PP-14).
+- **Why.** A subuser's level (`read`, `write`, `readwrite`, `full` or none) is a permission mask that
+  radosgw reads only where it evaluates an ACL. Where ownership decides, a key of a read-only subuser is
+  its user's: on v20.2.4 it creates buckets. rgw-go reads the mask in the same places.
+- **Decision** (the owner's): rgw-go applies the level there too, before radosgw does, by the rules of
+  [ceph/ceph#75532](https://github.com/ceph/ceph/pull/75532), open when this was written, so that the two
+  agree once it merges. Rejected: waiting for it, which leaves a limit an operator set without effect.
+- **Behaviour,** on both releases, for a subuser below `full` of a user outside any account, and for a
+  session token that carries its mask:
+  1. CreateBucket needs `write`. ListBuckets and the usage log's read need `read`.
+  2. What phase 2 does not serve takes the same rule when it is: the topic API and the metadata search
+     configuration need `full`, and AssumeRole is refused. The task records them where phase 3 finds them.
+  3. A policy that allows the request still grants it, one that names the subuser's user included.
+  4. An account's users and root, roles, the admin and system flags, and a user's own keys answer as
+     today. An action with no mapping to a permission refuses a subuser below `full` alone: a fix of
+     radosgw's was reverted for refusing everyone there
+     ([ceph/ceph#56838](https://github.com/ceph/ceph/pull/56838)).
+  5. The admin API's caps are not this mask, and do not change.
+- **Specs:** per release, each level and none, crossed with each op above and with each kind of requester;
+  with and without a policy's Allow and Deny; a token. Deliberate breaks: the mask read for an account's
+  user, for a user's own key, after the policy's Allow, and left out for each op.
+- **s3-tests (PP-19):** a read-only subuser's key is refused CreateBucket and still lists its buckets,
+  where radosgw creates the bucket, so `fails_on_rgw`.
+- **Exclusions and registry:** a `docs/differences.md` entry, with what an operator does about a key it
+  refuses; the registry entry's **rgw-go impact** line, which says "Not yet decided". If the pull request
+  changes before it merges, a numbered task follows it. rgw-rs is told.
+- **Depends on:** nothing. **PR:** one. **Brief:** about 35 lines.
+
 ## Order
 
 1. **Before any phase 2 task:** unit F, the floor bump, then the deferred benchmark run on v19.2.7 and v20.2.4 (spec §9), then S1, S2 and S3 in parallel, S4 once S1 lands, S5 at once, S6 once V2 lands, S7 once V10, BC-17, BC-23, BC-10 and BC-28a land, S8 and S11 at once, S9 and S10 once L7 lands, S12 once S8 lands, S13 once S12 lands, S14 once S9 lands, S15 and S16 once S13 lands, S17 and S18 once S14 lands, S19 once WP-31 lands, S20, S21, S22, S23, S25 and S26 at once, S24 once S16 and S19 land, S27 once S15 lands, and S28 at once, apart from any open task that changes `internal/acl`.
 2. **Then the units in parallel**, each in its own file's waves. V's foundation (V0 to V3b) comes first among the units, because L and C consume its OLH seams. B and WP start with S2, and the T and SM units start at once. Within the waves:
    - The cluster tasks of every unit run one at a time.
    - The recording tasks, which append to the parity ledgers, land one at a time through the controller.
-   - The tasks numbered on 2026-11-28 from the sweeps of 2026-11-21 and 2026-11-28 wait for no wave. F21, F24, F26, F27, F28, F29, F30, F32, V32, C16, WP-33, WP-35, WP-36 and WP-37 start at once, and so does the presigned route of F22. F22's header route waits for the owner's ruling on FD-10 (unit F), F23 for that ruling and F22, F25 for F22, F31 for F30, and WP-34 for WP-33. The write side added to V28 follows V28's delete side. C16 merges apart from V27 and V28, which change the same file.
+   - The tasks numbered on 2026-11-28 from the sweeps of 2026-11-21 and 2026-11-28 wait for no wave. F21, F24, F26, F27, F28, F29, F30, F32, V32, C16, WP-33, WP-35, WP-36 and WP-37 start at once, and so does F22. F22 ships with F23, F25 waits for nothing, F31 for F30, and WP-34 for WP-33. The write side added to V28 follows V28's delete side. C16 merges apart from V27 and V28, which change the same file.
    - V33, V34 and V35, numbered on 2026-11-28 from V25's task review and its adversarial review, start once V25 lands. V34 and V35 change the relist's placement, so they merge one after the other.
    - F33, F34, F35, S28 and WP-38, numbered on 2026-11-28 from the fuzz runs of 2026-11-21 to 2026-11-28, wait for no wave and start at once; S28 merges apart from any open task that changes `internal/acl`. The same runs added three forms to F21 and a measurement to S22.
    - F61, numbered on 2026-12-22 from F33's adversarial review, waits for F33.
@@ -1969,6 +2012,7 @@ Found by S34's review on 2026-12-23, on main, and numbered here (PP-12). Mechani
    - S32, numbered on 2026-12-23 from S30's and S31's reviews, ships as two PRs: the first waits for S30, the second for S31 too.
    - S33, S34 and S35, numbered on 2026-12-23 from S31's review, wait for S31. S35 waits for S34 too.
    - S36, numbered on 2026-12-23 from S34's review, waits for S34.
+   - S38, WP-52 and T-12, added by the owner on 2026-12-23. S38 waits for nothing, WP-52 for WP-14, and T-12's moves for the owner's look at its plan. V40 waits for T-12.
    - WP-45, WP-46 and WP-47, numbered on 2026-12-22 from WP-44's review, wait for WP-44. WP-45 and WP-46 lose acknowledged data, so they go before other new work.
    - WP-48, WP-49 and WP-50, numbered on 2026-12-23 from WP-46 and its review, wait for WP-46. WP-48 and WP-50 wait for WP-45 too, and WP-50 for WP-48's design. An operator's command can lose acknowledged data until WP-48, so it goes before the other two.
    - F36, F37 and F38, numbered on 2026-11-29 from the rados-formats fuzz run's remaining findings, wait for no wave either; F38 is an audit of the class F37 belongs to and follows F37's fix.
@@ -1989,6 +2033,19 @@ Spec §9: "Every phase gate includes writing with one gateway and reading with t
 - each unit's cross-gateway cases;
 - zero open findings;
 - a benchmark run of the phase 2 paths.
+
+## Deferred past phase 2
+
+By the owner on 2026-12-23: a task for the first phase that works on performance. That phase's planning
+reads this list.
+
+- **S37, an ordinary policy's evaluation costs what it did before S34.** S34 prepares its second readings
+  at the start of every evaluation, asked for or not. One `Policy.Eval` of a Deny with one `StringLike`
+  and an Allow, on an environment of two keys, went from about 560 to 1,320 ns and from 3 to 17
+  allocations; 13 of the 14 are `newReadings`' (`internal/policy/env.go`), in 36% of the time. No answer
+  is wrong. A reading would be built only once a condition asks for it, and still at most once for an
+  evaluation. Target: 3 allocations and within 5% of the earlier time, with no answer changed. It touches
+  what a Deny refuses, so it gets adversarial review (PP-14).
 
 ## Deferred to phase 4
 

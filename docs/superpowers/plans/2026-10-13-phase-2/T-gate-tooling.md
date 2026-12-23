@@ -497,6 +497,10 @@ Found by T-7's task review (Concern 1), and numbered here before T-7 merged (PP-
 
 ### Task T-9: the schedule harness's parts-retired check, made real or withdrawn
 
+**Folded into T-12 by the owner on 2026-12-23.** The harness runs on the in-memory Ceph that T-12
+removes, so T-12 gives the check to whatever replaces the harness, and withdraws the claim until then.
+What follows says what the check must do.
+
 Found by the controller reading the newly committed schedule harness against the reviews that cite
 its coverage, and numbered here rather than carried as a ledger line (PP-12). It is a gate defect
 rather than a behaviour: nothing about the gateway changes, and what changes is whether a claim of
@@ -574,6 +578,9 @@ coverage is true.
   to change. **PR:** one. **Brief:** about 30 lines.
 
 ### Task T-10: a schedule family for the recorded-completion fence
+
+**Folded into T-12 by the owner on 2026-12-23,** for the same reason as T-9. What follows says which
+schedules the replacement must draw.
 
 V33's second finding (F2) is the record's consumer fencing a head a recorded completion froze; a
 re-review of its fix found that no schedule in the newly committed family reaches either the defect
@@ -740,6 +747,54 @@ here (PP-12).
   entry if #759 left none: a gate case that never sent what it was written to send.
 - **Depends on:** F24. **PR:** one. **Brief:** about 25 lines.
 
+### Task T-12: the in-memory stand-ins for Ceph are removed
+
+The owner's task, 2026-12-23. No mock, fake or stand-in is added to rgw-go without the owner's explicit
+yes, and the two it has go.
+
+- **Layer:** every layer's specs. **Cluster:** yes, throughout.
+- **Files:** `internal/testutil/fakerados` and what builds on it: the specs of `internal/driver`,
+  `internal/cls/rgw` and `internal/cls/lock`, and `hack/olhsched`; `internal/memstore` and the specs of
+  `internal/op`, `internal/s3`, `internal/auth`, `internal/authz`, `internal/admin` and `internal/cli`
+  that use it; the Makefile, CI, `hack/image/check.sh` and `hack/rooket/`; the design spec's section 10.
+- **Security boundary:** none of its own. A spec of a security boundary keeps its adversarial review when
+  it moves (PP-14).
+- **Why.** A spec that passes on an imitation shows what the imitation does. fakerados re-implements
+  RADOS and the RGW object classes, and has had defects of its own; memstore re-implements the driver.
+  The design approved neither: its section 10 gives the driver's behaviour to integration specs.
+- **Decision** (the owner's, 2026-12-23): both are removed, and every spec that uses either runs on a
+  disposable rooket cluster. Stubs with fixed answers were offered for the specs that do not depend on
+  storage and turned down. The time is accepted. Some 7,500 specs use memstore, 5,900 of them on one
+  release, and take under a minute in all today. A spec shared by both stores took 0.42 s on a cluster,
+  and four processes ran 2.6 times as fast as one, so they are estimated at 16 to 25 minutes a release
+  in four processes.
+- **First, a plan the owner sees before any spec moves.** It says:
+  1. every spec file that uses a stand-in, what it takes from it beyond plain storage (a failed or held
+     operation, a set clock, a count of operations, a state no gateway writes), and how it runs on a
+     cluster;
+  2. how a spec fails, holds or counts an operation of the real client at a chosen point, if a spec must.
+     A wrapper round librados that does so needs the owner's yes, as does anything else that answers for
+     Ceph. A spec that nothing else can carry is listed with what is lost without it;
+  3. how specs run side by side: a namespace, a pool or a bucket each, and how many processes one
+     cluster carries, measured;
+  4. what `make check` runs without a cluster, what CI runs and for how long, and how a developer gets a
+     cluster;
+  5. what replaces `hack/olhsched`, which draws the order of two requests' operations: T-9's check and
+     T-10's schedules are requirements on it, and until it runs no document cites the harness for the
+     invariant T-9 names;
+  6. the order of the pull requests, each of which moves a group of specs and leaves both suites green.
+- **Behaviour:**
+  1. No package outside a spec's own file imitates Ceph, RADOS, an object class or the store, and a
+     check fails a change that adds one of the two back.
+  2. Every behaviour pinned today stays pinned, or the owner has agreed to lose it, by name. A moved spec
+     fails under the break that its original caught.
+  3. A disagreement between a stand-in and a cluster met on the way is a finding against rgw-go until it
+     is shown to be the stand-in's.
+- **s3-tests (PP-19):** none: no answer changes.
+- **Exclusions and registry:** `docs/porting-process.md`: the stand-ins were built without the owner's
+  yes. Registry entries that rest on a run on a stand-in alone are run on a radosgw, or say so.
+- **Depends on:** nothing to plan it. **PRs:** several, by the plan. **Brief:** about 60 lines.
+
 ## Order
 
 The unit starts at once (index, Order 2).
@@ -755,7 +810,7 @@ The unit starts at once (index, Order 2).
 | after its inputs (a cluster slot) | T-6 | BC-8, WP-7, L4, V12a |
 | after its input | T-7 | T-6 |
 | after its input | T-8 | T-7 |
-| any time; T-10 after its input | T-9, then T-10 | nothing for T-9, the harness being on main; T-10 also V33's second fix round |
+| its plan at once, its moves once the owner has seen the plan | T-12, which T-9 and T-10 are folded into | nothing |
 | after its input | T-11 | F24, merged as #759 |
 | last | T-gate (a), (b), (c) | every task of every unit |
 
