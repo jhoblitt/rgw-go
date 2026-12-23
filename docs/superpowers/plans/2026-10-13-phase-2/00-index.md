@@ -2028,3 +2028,20 @@ into a task.
      `encryption` marker until then, among them test_encryption_sse_c_multipart_upload,
      test_encryption_sse_c_unaligned_multipart_upload and
      test_encryption_sse_c_multipart_bad_download.
+2. **A write that names encryption in a query its signature does not cover, or that radosgw does
+   not read, is still refused (BC-26, BC-32).** Phase 4, which encrypts SSE-C, keeps two refusals:
+   - on SigV2, on the header route and presigned, a write whose query names encryption with a
+     value. The signature does not cover it, so no setting and no condition key is taken from it,
+     and ignoring it would store in the clear what it asked for. Phase 4 decides what SSE-C's
+     names there answer in place of phase 2's 501;
+   - on every route, a CreateMultipartUpload, CopyObject or POST object whose query names it, which
+     radosgw ignores. BC-27a recorded that but for an anonymous CopyObject, which it has from
+     radosgw's source.
+
+   On SigV4 and for an anonymous requester, PutObject and UploadPart take SSE-C's settings from
+   the query, as radosgw does.
+3. **A CopyObject that sends SSE-C's names beside another encryption name (BC-26 item 4).** Phase 2
+   answers it 501, as it does SSE-C on any write, and phase 4 decides what it gets. Over TLS a
+   v20.2.4 radosgw answers 200 and encrypts the copy with the customer's key, though it refuses a
+   PutObject of the same names 400. A v19.2.7 one stores the copy in the clear
+   (`docs/exclusions.md`, "What radosgw answers without a key server").
