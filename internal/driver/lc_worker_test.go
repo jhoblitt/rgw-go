@@ -305,7 +305,7 @@ func (p lcHookPool) Unlock(ctx context.Context, oid, name, cookie string) error 
 
 // newLCCluster is a cluster with the rgw and lock classes.
 func newLCCluster() *fakerados.Cluster {
-	c := fakerados.New()
+	c := NewCluster()
 	c.RegisterClassMethods("rgw", fakerados.RGWClass(), fakerados.RGWMethods, fakerados.RGWWriteMethods)
 	c.RegisterClass("lock", fakerados.LockClass(), fakerados.LockWriteMethods...)
 	return c

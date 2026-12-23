@@ -35,17 +35,34 @@ func newObject(mtime time.Time) *Object {
 	return &Object{Xattrs: map[string][]byte{}, Omap: map[string][]byte{}, Mtime: mtime}
 }
 
-// clone returns a deep copy of o, nil for nil.
+// clone returns a copy of o with maps of its own, nil for nil. It shares o's
+// bytes, which no op writes in place: each stores new ones for what it changes,
+// and an append to the copy's data or header moves it.
 func (o *Object) clone() *Object {
 	if o == nil {
 		return nil
 	}
 	c := *o
-	c.Data = slices.Clone(o.Data)
-	c.Xattrs = cloneMap(o.Xattrs)
-	c.Omap = cloneMap(o.Omap)
-	c.OmapHdr = slices.Clone(o.OmapHdr)
+	c.Data, c.OmapHdr = slices.Clip(o.Data), slices.Clip(o.OmapHdr)
+	c.Xattrs = maps.Clone(o.Xattrs)
+	c.Omap = maps.Clone(o.Omap)
 	return &c
+}
+
+// checkStored makes every op check that it left the stored object, which its
+// steps and class calls share, as it was. This package's suite sets it; it
+// costs the deep copy sharing saves.
+var checkStored bool
+
+// deepClone is clone with bytes of its own.
+func (o *Object) deepClone() *Object {
+	c := o.clone()
+	if c == nil {
+		return nil
+	}
+	c.Data, c.OmapHdr = slices.Clone(o.Data), slices.Clone(o.OmapHdr)
+	c.Xattrs, c.Omap = cloneMap(o.Xattrs), cloneMap(o.Omap)
+	return c
 }
 
 func cloneMap(m map[string][]byte) map[string][]byte {
@@ -58,7 +75,7 @@ func cloneMap(m map[string][]byte) map[string][]byte {
 
 // sameContent reports whether a and b hold the same data, xattrs and omap.
 func sameContent(a, b *Object) bool {
-	if a == nil || b == nil {
+	if a == b || a == nil || b == nil {
 		return a == b
 	}
 	return bytes.Equal(a.Data, b.Data) && bytes.Equal(a.OmapHdr, b.OmapHdr) &&
@@ -77,7 +94,9 @@ type ClassCall struct {
 	Method string
 	In     []byte
 	// Stored is the object as stored before the op, nil when it did not
-	// exist, as the call's own copy. The OSD serves a class's reads
+	// exist. It is for reading: the call shares it with the cluster, since a
+	// copy for each call made a spec that fills an index shard quadratic in
+	// the shard's entries. The OSD serves a class's reads
 	// (cls_cxx_getxattr, cls_cxx_read, cls_cxx_map_get_val) from the store
 	// rather than from the op's earlier steps, so an emulator reads here.
 	// After an OmapClear earlier in the op, and no omap write since, Stored
@@ -89,11 +108,6 @@ type ClassCall struct {
 	// start is the op's object as the call began, against which
 	// StoredOmap tells the call's own map writes.
 	start *Object
-	// omap and hdr are the call's own copy of the stored omap and omap
-	// header, made when StoredOmap first serves them.
-	omap   map[string][]byte
-	hdr    []byte
-	copied bool
 	// wrote is whether the call sent a write through Create, Update or
 	// Remove, which the OSD counts in num_write before the write looks for
 	// the object; staged is whether one of those writes went into the op's
@@ -107,22 +121,19 @@ type ClassCall struct {
 // while an OmapClear earlier in the op keeps them out of reach. Any omap
 // write since brings them back, the call's own setting of a key or of
 // the header included, as each such write sets the object's FLAG_OMAP
-// again. They are the call's own copy.
+// again. They are for reading, as Stored is.
 func (c *ClassCall) StoredOmap() (omap map[string][]byte, hdr []byte) {
 	if c.x.stored == nil || (c.x.omapCleared && !omapWritten(c.start, c.x.obj)) {
 		return nil, nil
 	}
-	if !c.copied {
-		c.omap, c.hdr, c.copied = cloneMap(c.x.stored.Omap), slices.Clone(c.x.stored.OmapHdr), true
-	}
-	return c.omap, c.hdr
+	return c.x.stored.Omap, c.x.stored.OmapHdr
 }
 
 // Object returns the object as the op has left it so far, nil when it does
 // not exist now. Its existence is what a class's cls_cxx_stat sees. It is
 // for reading: an emulator writes through Create, Update or Remove, which
 // count a write that leaves the object as it was.
-func (c *ClassCall) Object() *Object { return c.x.obj }
+func (c *ClassCall) Object() *Object { return c.x.own() }
 
 // Update returns the op's object for a write that does not create it, as
 // cls_cxx_map_remove_key's and cls_cxx_map_clear's, nil when it does not
@@ -139,7 +150,7 @@ func (c *ClassCall) Update() *Object {
 	if c.x.obj != nil {
 		c.staged = true
 	}
-	return c.x.obj
+	return c.x.own()
 }
 
 // Create returns the op's object, creating an empty one when it does not
@@ -251,8 +262,8 @@ type execution struct {
 	cluster *Cluster
 	name    string
 	// stored is the object as stored before the op, nil when it did not
-	// exist; nothing changes it. obj is the op's own object, nil when it
-	// does not exist now.
+	// exist; nothing changes it. obj is the op's object, nil when it does
+	// not exist now, and is stored itself until own copies it.
 	stored *Object
 	obj    *Object
 	// writeOp is the op's kind, mayWrite whether the OSD serves it as a
@@ -283,8 +294,16 @@ type execution struct {
 // version after the op; the cluster's lock is held. writeOp is the op's
 // kind. mtime stamps what the op changes; a read op carries none.
 func (p *Pool) run(name, oid string, steps []radosclient.Step, writeOp bool, flags radosclient.OpFlags, mtime time.Time) (uint64, error) {
-	x := &execution{cluster: p.cluster, name: name, stored: p.store.objects[oid], writeOp: writeOp}
-	x.obj = x.stored.clone()
+	stored := p.store.objects[oid]
+	x := &execution{cluster: p.cluster, name: name, stored: stored, obj: stored, writeOp: writeOp}
+	if checkStored {
+		was := stored.deepClone()
+		defer func() {
+			if !sameContent(was, stored) || was != nil && (was.Version != stored.Version || !was.Mtime.Equal(stored.Mtime)) {
+				panic(fmt.Sprintf("fakerados: %s changed the stored object in place", name))
+			}
+		}()
+	}
 	fills, err := x.runSteps(steps)
 	// The OSD bounds or drops the outputs of a successful op it serves as a
 	// write that changed the object (PrimaryLogPG::execute_ctx).
@@ -507,14 +526,23 @@ func (x *execution) errno(n syscall.Errno) error {
 	return &radosclient.Error{Errno: int32(n), Op: x.name} //nolint:gosec // an errno is a small positive number
 }
 
-// create returns the op's object, creating an empty one when it does not
-// exist.
+// own returns the op's object for a change, nil when it does not exist now,
+// making the op's copy of it while it is still the stored one.
+func (x *execution) own() *Object {
+	if x.obj == x.stored {
+		x.obj = x.stored.clone()
+	}
+	return x.obj
+}
+
+// create returns the op's object for a change, creating an empty one when it
+// does not exist.
 func (x *execution) create() *Object {
 	if x.obj == nil {
 		x.obj = newObject(time.Time{})
 		x.modified = true
 	}
-	return x.obj
+	return x.own()
 }
 
 func (x *execution) remove() {
@@ -578,7 +606,7 @@ func (x *execution) step(st radosclient.Step, flags radosclient.StepFlags) (func
 		if x.obj == nil {
 			return nil, x.errno(syscall.ENOENT)
 		}
-		delete(x.obj.Xattrs, s.Name)
+		delete(x.own().Xattrs, s.Name)
 		x.modified = true
 	case *radosclient.OmapSetStep:
 		o := x.create()
@@ -591,8 +619,9 @@ func (x *execution) step(st radosclient.Step, flags radosclient.StepFlags) (func
 		if x.obj == nil {
 			return nil, x.errno(syscall.ENOENT)
 		}
+		o := x.own()
 		for _, k := range s.Keys {
-			delete(x.obj.Omap, k)
+			delete(o.Omap, k)
 		}
 		x.modified = true
 	case *radosclient.OmapClearStep:
@@ -600,8 +629,9 @@ func (x *execution) step(st radosclient.Step, flags radosclient.StepFlags) (func
 			return nil, x.errno(syscall.ENOENT)
 		}
 		if len(x.obj.Omap) > 0 || len(x.obj.OmapHdr) > 0 {
-			clear(x.obj.Omap)
-			x.obj.OmapHdr = nil
+			o := x.own()
+			clear(o.Omap)
+			o.OmapHdr = nil
 			x.modified = true
 		}
 		x.omapCleared = true
@@ -744,10 +774,10 @@ func (x *execution) writeAt(off uint64, data []byte) error {
 		return x.errno(syscall.EFBIG)
 	}
 	o := x.create()
-	if end := off + n; end > uint64(len(o.Data)) {
-		o.Data = append(o.Data, make([]byte, end-uint64(len(o.Data)))...)
-	}
-	copy(o.Data[off:], data)
+	written := make([]byte, max(off+n, uint64(len(o.Data))))
+	copy(written, o.Data)
+	copy(written[off:], data)
+	o.Data = written
 	x.modified = true
 	return nil
 }
@@ -761,8 +791,10 @@ func (x *execution) zero(off, length uint64) error {
 	if length == 0 || x.obj == nil {
 		return nil
 	}
-	if size := uint64(len(x.obj.Data)); off < size {
-		clear(x.obj.Data[off:min(off+length, size)])
+	o := x.own()
+	if size := uint64(len(o.Data)); off < size {
+		o.Data = slices.Clone(o.Data)
+		clear(o.Data[off:min(off+length, size)])
 	}
 	x.modified = true
 	return nil
@@ -777,13 +809,10 @@ func (x *execution) truncate(size uint64) error {
 	if tooBig(size, 0) {
 		return x.errno(syscall.EFBIG)
 	}
-	cur := uint64(len(x.obj.Data))
-	switch {
-	case size < cur:
-		x.obj.Data = x.obj.Data[:size]
-	case size > cur:
-		x.obj.Data = append(x.obj.Data, make([]byte, size-cur)...)
-	}
+	o := x.own()
+	resized := make([]byte, size)
+	copy(resized, o.Data)
+	o.Data = resized
 	x.modified = true
 	return nil
 }
@@ -801,7 +830,7 @@ func (x *execution) read(o *Object, s *radosclient.ReadStep) func() {
 		err := x.errno(syscall.ERANGE)
 		return func() { s.Result.Err = err }
 	}
-	chunk := slices.Clone(o.Data[start : start+min(s.Length, size-start)])
+	chunk := o.Data[start : start+min(s.Length, size-start)]
 	x.reply(len(chunk))
 	return func() {
 		if s.Buf != nil {
@@ -809,7 +838,7 @@ func (x *execution) read(o *Object, s *radosclient.ReadStep) func() {
 			s.Result.Data, s.Result.N = s.Buf[:n], n
 			return
 		}
-		s.Result.Data, s.Result.N = chunk, len(chunk)
+		s.Result.Data, s.Result.N = slices.Clone(chunk), len(chunk)
 	}
 }
 
@@ -857,16 +886,15 @@ func omapKeys(omap map[string][]byte, startAfter string, maxKeys uint64) ([]stri
 	return keys, false
 }
 
-// classStored is the stored object a class call reads, its own copy:
-// without its omap and omap header while an OmapClear keeps them out of
-// the op's reach.
+// classStored is the stored object a class call reads, without its omap and
+// omap header while an OmapClear keeps them out of the op's reach.
 func (x *execution) classStored() *Object {
-	o := x.stored.clone()
-	if o != nil && x.omapCleared {
-		o.Omap = map[string][]byte{}
-		o.OmapHdr = nil
+	if x.stored == nil || !x.omapCleared {
+		return x.stored
 	}
-	return o
+	o := *x.stored
+	o.Omap, o.OmapHdr = map[string][]byte{}, nil
+	return &o
 }
 
 // omapWritten reports whether now holds an omap key, or an omap header,
@@ -905,13 +933,18 @@ func omapWritten(start, now *Object) bool {
 func (x *execution) exec(s *radosclient.ExecStep) (func(), error) {
 	cls := x.cluster.classes[s.Class]
 	call := &ClassCall{Method: s.Method, In: slices.Clone(s.In), Stored: x.classStored(), x: x}
-	before := x.obj.clone()
+	// A call copies the stored object before it changes it, and changes an
+	// object the op already owns in place.
+	before := x.obj
+	if before != x.stored {
+		before = before.clone()
+	}
 	call.start = before
 	out, rval := cls.fn(call)
 	if x.omapCleared && omapWritten(before, x.obj) {
 		x.omapCleared = false
 	}
-	changed := !sameContent(before, x.obj)
+	changed := !call.staged && !sameContent(before, x.obj)
 	if call.staged || changed {
 		x.modified = true
 	}

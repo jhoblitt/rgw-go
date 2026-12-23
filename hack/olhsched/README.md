@@ -36,8 +36,11 @@ record of an unlisted removal, V33 for the first link of a write of the null
 version (`testdata/v33adv_a_test.go`), V43 for a pass over a removal a stopped
 delete left logged (`testdata/v43adv_a_test.go`), and V45 for several replays
 of one logged removal of the null version (`testdata/v45adv_a_test.go`). V43
-and V45 draw `V33ADV_SEEDS` schedules an arm and keep about 0.35 MB of each
-until their `go test` ends, so focus a long run on one arm and release. An op
+and V45 draw `V33ADV_SEEDS` schedules an arm. Some of their schedules, and of
+V25's, leave an actor parked, which would hold the schedule's cluster, about
+0.35 MB, until the run ends, so they let it run to its end once the schedule's
+line is made (`v33Env.release`, `advEnv.release`); a family that leaves one
+parked must do the same. An op
 the subject sends from several
 goroutines at once, as a quota check reads the index shards, cannot be
 scheduled: `advCluster.ungated` lets it through. Nor can the read of an index
@@ -113,6 +116,15 @@ A family asserts almost nothing: it records. So read it in this order.
    seed the total names. It carries the answers, the state at rest and the
    verdicts, which is enough to write the schedule up or to turn it into a
    spec.
+
+A rerun of one tree can end a schedule differently under the same seed. The
+driver sends its bucket index completions off the request path, and the harness
+does not schedule them, so one lands before or after the next step as the host
+has it: about 2.5 % of V45's lines change between two runs of one tree. A line
+`cmp.sh` prints is therefore not yet a difference between the trees. Export one
+commit under two or more names, run those too, and compare them with each other:
+an ending that one tree's reruns also give, about as often, is the harness's,
+and a rare one may take a dozen reruns to show.
 
 Verdict names are the family's own; the shared ones come from
 `advEnv.invariants` (`LISTED-NOT-STORED`, `OLH-NAMES-MISSING`,

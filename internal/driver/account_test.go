@@ -37,7 +37,7 @@ var _ = Describe("AccountStore", func() {
 	BeforeEach(func(ctx SpecContext) {
 		logs = &bytes.Buffer{}
 		DeferCleanup(driver.CaptureLog(logs))
-		c = fakerados.New()
+		c = driver.NewCluster()
 		c.SetRequiredOSDRelease("squid")
 		c.RegisterClass("version", fakerados.VersionClass(), fakerados.VersionWriteMethods...)
 		c.RegisterClass("user", fakerados.UserClass(), fakerados.UserWriteMethods...)

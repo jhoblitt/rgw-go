@@ -77,6 +77,18 @@ func (p limitedPool) Write(ctx context.Context, oid string, w *radosclient.Write
 	return p.Pool.Write(ctx, oid, w, flags)
 }
 
+// matchWriter is the bytes still to be written to it, and refuses any other,
+// so that many large GETs at once are compared without a buffer for each.
+type matchWriter []byte
+
+func (w *matchWriter) Write(p []byte) (int, error) {
+	if !bytes.HasPrefix(*w, p) {
+		return 0, errors.New("the GET read other bytes")
+	}
+	*w = (*w)[len(p):]
+	return len(p), nil
+}
+
 var _ = Describe("the memory budget", func() {
 	var (
 		c   *fakerados.Cluster
@@ -124,17 +136,20 @@ var _ = Describe("the memory budget", func() {
 		}
 		return st.Size
 	}
-	// read is a whole GET of k, as one request: what its prefetch holds goes
-	// back when the request ends.
-	read := func(ctx context.Context, k meta.ObjKey) ([]byte, error) {
+	// readTo is a whole GET of k to w, as one request: what its prefetch holds
+	// goes back when the request ends.
+	readTo := func(ctx context.Context, k meta.ObjKey, w io.Writer) error {
 		reqCtx, end := context.WithCancel(ctx)
 		defer end()
 		st, err := s.PrefetchObject(reqCtx, rec, k)
 		if err != nil {
-			return nil, err
+			return err
 		}
+		return s.ReadObject(reqCtx, st, op.ByteRange{Length: length(st)}, w)
+	}
+	read := func(ctx context.Context, k meta.ObjKey) ([]byte, error) {
 		var buf bytes.Buffer
-		err = s.ReadObject(reqCtx, st, op.ByteRange{Length: length(st)}, &buf)
+		err := readTo(ctx, k, &buf)
 		return buf.Bytes(), err
 	}
 	// drained waits for every share to come back, a request's prefetch
@@ -280,9 +295,10 @@ var _ = Describe("the memory budget", func() {
 			fns := make([]func() error, 8)
 			for i := range fns {
 				fns[i] = func() error {
-					got, err := read(ctx, meta.ObjKey{Name: "big"})
-					if err == nil && !bytes.Equal(got, data) {
-						return fmt.Errorf("GET %d read other bytes", i)
+					rest := matchWriter(data)
+					err := readTo(ctx, meta.ObjKey{Name: "big"}, &rest)
+					if err == nil && len(rest) > 0 {
+						return fmt.Errorf("GET %d ended %d bytes short", i, len(rest))
 					}
 					return err
 				}
@@ -336,8 +352,8 @@ var _ = Describe("the memory budget", func() {
 				},
 			}
 			for range 3 {
-				fns = append(fns, func() error { _, err := read(ctx, meta.ObjKey{Name: "big"}); return err })
-				fns = append(fns, func() error { _, err := read(ctx, meta.ObjKey{Name: "comp"}); return err })
+				fns = append(fns, func() error { return readTo(ctx, meta.ObjKey{Name: "big"}, io.Discard) })
+				fns = append(fns, func() error { return readTo(ctx, meta.ObjKey{Name: "comp"}, io.Discard) })
 			}
 			noErrors(all(fns...))
 			settle(s)
@@ -360,7 +376,7 @@ var _ = Describe("the memory budget", func() {
 				},
 			}
 			for range 4 {
-				fns = append(fns, func() error { _, err := read(ctx, meta.ObjKey{Name: "big"}); return err })
+				fns = append(fns, func() error { return readTo(ctx, meta.ObjKey{Name: "big"}, io.Discard) })
 			}
 			noErrors(all(fns...))
 			settle(s)

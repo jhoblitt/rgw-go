@@ -83,9 +83,55 @@ tidy: ## go mod tidy
 tidy-check: ## Fail when go mod tidy would change go.mod or go.sum
 	@for m in $(MODULES); do (cd "$$m" && go mod tidy -diff) || { echo "go mod tidy needed in $$m"; exit 1; }; done
 
+# internal/driver's suite, the longest, runs in parallel processes, which only
+# the ginkgo command starts; go.mod pins its version. CI's test job runs the
+# two halves on a runner each, and sets COVERPROFILE for a coverage profile.
+DRIVER_PKG = github.com/jhoblitt/rgw-go/internal/driver
+COVERPROFILE ?=
+
+# Both halves run when the first fails too, as go test ./... runs every
+# package, and each writes a coverage profile of its own.
 .PHONY: test
-test: ## Run every suite with the race detector
-	@for m in $(MODULES); do (cd "$$m" && go test "-tags=$(GO_TAGS)" -race -count=1 -timeout=25m ./...) || exit 1; done
+test: ## Run every suite with the race detector (COVERPROFILE=x writes x.others and x.driver)
+	@status=0; \
+	$(MAKE) --no-print-directory test-others $(if $(COVERPROFILE),"COVERPROFILE=$(COVERPROFILE).others") || status=1; \
+	$(MAKE) --no-print-directory test-driver $(if $(COVERPROFILE),"COVERPROFILE=$(COVERPROFILE).driver") || status=1; \
+	exit $$status
+
+.PHONY: test-others
+test-others: ## Run every suite but internal/driver's with the race detector
+	@for m in $(MODULES); do (cd "$$m" || exit 1; \
+	  all=$$(go list "-tags=$(GO_TAGS)" ./...) || exit 1; \
+	  others=$$(printf '%s\n' "$$all" | grep -vxF "$(DRIVER_PKG)"); \
+	  [ -n "$$others" ] || { echo "no package to test in $$m" >&2; exit 1; }; \
+	  go test "-tags=$(GO_TAGS)" -race -count=1 -timeout=25m \
+	    $(if $(COVERPROFILE),-covermode=atomic "-coverprofile=$(COVERPROFILE)") $$others) || exit 1; done
+
+# As go test does, the target prints one line for a suite that passes, and the
+# suite's output only when it fails. The output goes to DRIVER_LOG as it comes,
+# so a run killed from outside leaves it there. ginkgo starts the processes
+# with no time limit and its own --timeout bounds the specs alone, so
+# --test.timeout, a little longer, bounds a plain test or a fuzz seed. A suite
+# that never says how many specs it ran has not passed, whatever its status.
+DRIVER_PROCS ?= 4
+DRIVER_LOG ?= test-driver.log
+
+.PHONY: test-driver
+test-driver: ## Run internal/driver's suite in DRIVER_PROCS processes with the race detector, its output in DRIVER_LOG
+	@start=$$(date +%s); status=0; \
+	go run github.com/onsi/ginkgo/v2/ginkgo run \
+	  "--tags=$(GO_TAGS)" --race --procs=$(DRIVER_PROCS) --timeout=25m --fail-on-empty --no-color \
+	  $(if $(COVERPROFILE),--covermode=atomic "--coverprofile=$(COVERPROFILE)") \
+	  ./internal/driver -- --test.timeout=26m >"$(DRIVER_LOG)" 2>&1 || status=1; \
+	took=$$(($$(date +%s) - start)); \
+	ran=$$(grep -a '^Ran [0-9]* of [0-9]* Specs' "$(DRIVER_LOG)") || status=1; \
+	if [ "$$status" -eq 0 ]; then \
+	  printf 'ok  \t%s\t%ds\t%s\n' "$(DRIVER_PKG)" "$$took" "$$ran"; \
+	else \
+	  cat "$(DRIVER_LOG)"; \
+	  [ -n "$$ran" ] || echo "the suite did not report the specs it ran"; \
+	  printf 'FAIL\t%s\t%ds\n' "$(DRIVER_PKG)" "$$took"; exit 1; \
+	fi
 
 # Neither vet nor test builds the integration tag's spec tree, so an error
 # Ginkgo finds only while building it, such as a decorator on a node that

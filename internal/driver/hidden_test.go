@@ -32,7 +32,7 @@ var _ = Describe("Credential index objects", func() {
 	BeforeEach(func(ctx SpecContext) {
 		logs = &syncBuffer{}
 		DeferCleanup(driver.CaptureLog(logs))
-		c = fakerados.New()
+		c = driver.NewCluster()
 		c.SetRequiredOSDRelease("squid")
 		c.RegisterClass("version", fakerados.VersionClass(), fakerados.VersionWriteMethods...)
 		seedRookZone(c, "ceph-objectstore", true)

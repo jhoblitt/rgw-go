@@ -1,6 +1,8 @@
 package fakerados_test
 
 import (
+	"time"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -124,4 +126,60 @@ var _ = Describe("the stored omap an op's steps read after an OmapClear", func()
 		Expect(cmp(true, "v")).To(MatchError(radosclient.ErrCanceled))
 		Expect(cmp(true, "")).To(Succeed(), "a missing key compares as empty")
 	})
+})
+
+var _ = Describe("the stored object an op's steps and class calls share", func() {
+	It("makes this suite's ops panic when a class writes the stored bytes in place", func(ctx SpecContext) {
+		c, p := newCluster(ctx)
+		c.Put(poolName, ns, "obj", []byte("data"))
+		c.RegisterClass("probe", func(call *fakerados.ClassCall) ([]byte, int32) {
+			call.Stored.Data[0] = 'D'
+			return nil, 0
+		})
+		Expect(func() {
+			Expect(writeErr(ctx, p, "obj", func(op *radosclient.WriteOp) { op.Exec("probe", "scribble", nil) })).To(Succeed())
+		}).To(PanicWith(ContainSubstring("changed the stored object in place")))
+	})
+
+	DescribeTable("leaves the object an op replaced as it was",
+		func(ctx SpecContext, step func(op *radosclient.WriteOp)) {
+			c, p := newCluster(ctx)
+			c.SetClock(func() time.Time { return time.Unix(1, 0) })
+			c.Put(poolName, ns, "obj", nil)
+			old := c.Object(poolName, ns, "obj")
+			// The stored bytes have spare capacity, as an append leaves them.
+			backing, hdrBacking := []byte("0123456789spare"), []byte("hspare")
+			old.Data, old.OmapHdr = backing[:10], hdrBacking[:1]
+			old.Xattrs["x"], old.Omap["k"] = []byte("v"), []byte("v")
+			c.RegisterClass("probe", func(call *fakerados.ClassCall) ([]byte, int32) {
+				o := call.Update()
+				o.Data, o.OmapHdr = append(o.Data, "CD"...), append(o.OmapHdr, "H"...)
+				return nil, 0
+			}, "append")
+			c.SetClock(func() time.Time { return time.Unix(2, 0) })
+			Expect(writeErr(ctx, p, "obj", step)).To(Succeed())
+			Expect(*old).To(Equal(fakerados.Object{
+				Data: []byte("0123456789"), Xattrs: map[string][]byte{"x": []byte("v")},
+				Omap: map[string][]byte{"k": []byte("v")}, OmapHdr: []byte("h"), Version: 1, Mtime: time.Unix(1, 0),
+			}))
+			Expect(string(backing)).To(Equal("0123456789spare"))
+			Expect(string(hdrBacking)).To(Equal("hspare"))
+			now := c.Object(poolName, ns, "obj")
+			Expect(now).NotTo(BeIdenticalTo(old))
+			Expect(now.Version).To(BeEquivalentTo(2))
+		},
+		Entry("a write", func(op *radosclient.WriteOp) { op.Write([]byte("AB"), 2) }),
+		Entry("an append", func(op *radosclient.WriteOp) { op.Append([]byte("CD")) }),
+		Entry("a class's append, as a gc queue's enqueue sends", func(op *radosclient.WriteOp) { op.Exec("probe", "append", nil) }),
+		Entry("a zero", func(op *radosclient.WriteOp) { op.Zero(0, 2) }),
+		Entry("a zero past the end", func(op *radosclient.WriteOp) { op.Zero(10, 2) }),
+		Entry("a truncate", func(op *radosclient.WriteOp) { op.Truncate(4) }),
+		Entry("an xattr set", func(op *radosclient.WriteOp) { op.SetXattr("x", []byte("w")) }),
+		Entry("an xattr removal", func(op *radosclient.WriteOp) { op.RmXattr("x") }),
+		Entry("an omap set", func(op *radosclient.WriteOp) { op.OmapSet(map[string][]byte{"k": []byte("w")}) }),
+		Entry("an omap key removal", func(op *radosclient.WriteOp) { op.OmapRmKeys([]string{"k"}) }),
+		Entry("an omap clear", func(op *radosclient.WriteOp) { op.OmapClear() }),
+		Entry("a create of the existing object", func(op *radosclient.WriteOp) { op.Create(false) }),
+		Entry("an allocation hint", func(op *radosclient.WriteOp) { op.SetAllocHint(1, 1, 0) }),
+	)
 })

@@ -107,7 +107,7 @@ var _ = Describe("StatObject and PrefetchObject", func() {
 	}
 	BeforeEach(func(ctx SpecContext) {
 		mtime = time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
-		c = fakerados.New()
+		c = driver.NewCluster()
 		c.SetClock(func() time.Time { return mtime })
 		c.RegisterClass("version", fakerados.VersionClass(), fakerados.VersionWriteMethods...)
 		ids = seedRookZone(c, store, true)
@@ -673,7 +673,7 @@ var _ = Describe("StatObject and PrefetchObject", func() {
 var _ = Describe("the read options", func() {
 	var c *fakerados.Cluster
 	BeforeEach(func() {
-		c = fakerados.New()
+		c = driver.NewCluster()
 		seedRookZone(c, "ceph-objectstore", true)
 	})
 

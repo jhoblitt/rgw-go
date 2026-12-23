@@ -197,7 +197,7 @@ var _ = Describe("the usage log", func() {
 	}
 	BeforeEach(func(ctx SpecContext) {
 		t0 = time.Date(2026, 9, 28, 12, 34, 56, 0, time.UTC)
-		c = fakerados.New()
+		c = driver.NewCluster()
 		c.SetRequiredOSDRelease("squid")
 		c.RegisterClassMethods("rgw", fakerados.RGWClass(), fakerados.RGWMethods, fakerados.RGWWriteMethods)
 		seedRookZone(c, "ceph-objectstore", true)

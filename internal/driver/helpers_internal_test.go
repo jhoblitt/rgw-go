@@ -7,6 +7,7 @@ import (
 	"log"
 	"log/slog"
 	"maps"
+	"runtime/debug"
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -21,7 +22,13 @@ import (
 // them back here.
 var _ = BeforeSuite(func() {
 	DeferCleanup(captureLog(GinkgoWriter))
+	debug.SetMemoryLimit(suiteMemoryLimit)
 })
+
+// suiteMemoryLimit keeps the suite's heap near what its specs hold live. The
+// race detector multiplies the heap's memory by five or more, and make test
+// runs the suite in four processes at once.
+const suiteMemoryLimit = 512 << 20
 
 // captureLog sends slog's default logger to w as JSON until restore runs,
 // which puts back the logger in place when captureLog was called: the

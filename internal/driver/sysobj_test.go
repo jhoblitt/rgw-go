@@ -214,7 +214,7 @@ var _ = Describe("sysobjs", func() {
 		obj = sysObj{pool: root, oid: "plain"}
 		name = normalName(root, "plain")
 		now = time.Date(2026, 9, 28, 12, 0, 0, 0, time.UTC)
-		c = fakerados.New()
+		c = NewCluster()
 		c.RegisterClass("version", fakerados.VersionClass(), fakerados.VersionWriteMethods...)
 		ops = newOpLogCluster(c)
 		pools := newPoolCache(ops)
@@ -668,7 +668,7 @@ var _ = Describe("openSysObj", func() {
 		o      options
 	)
 	BeforeEach(func() {
-		c = fakerados.New()
+		c = NewCluster()
 		c.RegisterClass("version", fakerados.VersionClass(), fakerados.VersionWriteMethods...)
 		pools = newPoolCache(c)
 		DeferCleanup(pools.closeAll)

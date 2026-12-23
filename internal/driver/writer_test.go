@@ -15,7 +15,7 @@ import (
 var _ = Describe("the write options", func() {
 	var c *fakerados.Cluster
 	BeforeEach(func() {
-		c = fakerados.New()
+		c = driver.NewCluster()
 		seedRookZone(c, "ceph-objectstore", true)
 	})
 

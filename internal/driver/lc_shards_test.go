@@ -89,7 +89,7 @@ var _ = Describe("the lifecycle index", func() {
 		now   time.Time
 	)
 	BeforeEach(func() {
-		c = fakerados.New()
+		c = NewCluster()
 		c.RegisterClassMethods("rgw", fakerados.RGWClass(), fakerados.RGWMethods, fakerados.RGWWriteMethods)
 		c.RegisterClass("lock", fakerados.LockClass(), fakerados.LockWriteMethods...)
 		now = time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC)

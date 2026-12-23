@@ -54,7 +54,7 @@ func rootData(c *fakerados.Cluster, oid string) []byte {
 var _ = Describe("zone resolution", func() {
 	var c *fakerados.Cluster
 	BeforeEach(func() {
-		c = fakerados.New()
+		c = driver.NewCluster()
 		c.SetRequiredOSDRelease("squid")
 	})
 
@@ -364,7 +364,7 @@ var _ = Describe("Placement", func() {
 		ids rookZone
 	)
 	BeforeEach(func() {
-		c = fakerados.New()
+		c = driver.NewCluster()
 		c.SetRequiredOSDRelease("squid")
 		ids = seedRookZone(c, "ceph-objectstore", true)
 	})

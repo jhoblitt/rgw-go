@@ -13,7 +13,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
+	. "github.com/onsi/ginkgo/v2"
 	"golang.org/x/sync/semaphore"
 
 	"github.com/jhoblitt/rgw-go/internal/cls/rgw"
@@ -23,7 +25,32 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
+	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
 )
+
+// specClusters are the clusters the running spec made. They are held weakly, so
+// that a spec that makes one after another, as hack/olhsched's families do for
+// each schedule, keeps only those it still uses.
+var specClusters []weak.Pointer[fakerados.Cluster]
+
+// NewCluster returns an empty fake cluster, which it discards once the spec
+// ends. One cleanup serves all of a spec's clusters: ginkgo's report keeps a
+// record of each cleanup until the run ends.
+func NewCluster() *fakerados.Cluster {
+	c := fakerados.New()
+	if len(specClusters) == 0 {
+		DeferCleanup(func() {
+			for _, wp := range specClusters {
+				if made := wp.Value(); made != nil {
+					made.Discard()
+				}
+			}
+			specClusters = nil
+		})
+	}
+	specClusters = append(specClusters, weak.Make(c))
+	return c
+}
 
 // CaptureLog is captureLog for the external specs.
 var CaptureLog = captureLog
