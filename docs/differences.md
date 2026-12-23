@@ -7071,7 +7071,26 @@ rgw-go does the following.
   a hash set and keeps document order, so a list that fills
   `rgw_max_put_param_size`'s default, 1 MiB, parses in about a tenth of a
   second, where radosgw v20.2.6 took 94 s for one in descending order. What
-  the statement holds is the same.
+  the statement holds is the same. Action patterns cost more, though no more
+  than linearly. An action pattern is still matched against each name in
+  turn: a parse only matches a repeated one once, and walks a long bracket
+  expression or run of stars in it once for each letter, not for each name.
+  1 MiB of one pattern takes up to a tenth of a second, and 1 MiB of short
+  patterns that all differ, such as `?*:*[^aaab]*[^_]`, up to 1.5 s.
+- **A policy parse logs ten of the principals it drops, and then how many
+  more there were.** A principal radosgw does not support is dropped from a
+  stored policy, and from one PutBucketPolicy sets when
+  `rgw_policy_reject_invalid_principals` is false. radosgw writes a line for
+  each, whole and unescaped
+  ([rgw_iam_policy.cc:739-740](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L739-L740),
+  [rgw_iam_policy.cc:751-752](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L751-L752);
+  `docs/ceph-upstream-bugs.md`, "radosgw logs each policy principal it drops
+  at every parse, unescaped"). `policy.Parse` writes `ignored policy
+  principal` for the first ten, with at most the first 256 bytes of each and,
+  for a longer one, its length as `principal_bytes`. If there are more, one
+  last line, `ignored more policy principals`, holds their number as `more`.
+  A principal is only ever a quoted value in its line. What the policy holds
+  is the same.
 - **A policy ARN of any length is read.** radosgw's ARN expression uses stack
   for each character, and one that is long enough ends the process: 874
   characters in a Resource do on v20.2.6 (`docs/ceph-upstream-bugs.md`,

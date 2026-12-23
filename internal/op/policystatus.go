@@ -7,6 +7,7 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/policy"
+	"github.com/jhoblitt/rgw-go/internal/rgwtext"
 )
 
 // GetBucketPolicyStatus is RGWGetBucketPolicyStatus
@@ -61,6 +62,10 @@ func (o *GetBucketPolicyStatus) Execute(ctx context.Context, r *Request) error {
 // Complete does nothing: the handler logs usage once the response is written.
 func (*GetBucketPolicyStatus) Complete(context.Context, *Request) {}
 
+// maxPolicyErrorLogged is how many bytes of a stored policy's parse error are
+// logged: the error may quote a string as long as the policy.
+const maxPolicyErrorLogged = 1024
+
 // storedBucketPolicy is the request's bucket's policy as the authorizer reads
 // it: BucketPolicyFor with the bucket's tenant under the cluster's release,
 // nil for a bucket without one. One that does not parse is nil too: the
@@ -73,7 +78,7 @@ func storedBucketPolicy(ctx context.Context, r *Request) *policy.Policy {
 	p, err := BucketPolicyFor(ctx, r.BucketRec, r.BucketRec.Info.Bucket.Tenant, r.Env.Zone.Release())
 	if err != nil {
 		slog.WarnContext(ctx, "the bucket's stored policy does not parse, judging the bucket without it",
-			slog.String("bucket", r.BucketRec.Info.Bucket.Name), slog.Any("error", err))
+			slog.String("bucket", r.BucketRec.Info.Bucket.Name), slog.String("error", rgwtext.Clip(err.Error(), maxPolicyErrorLogged)))
 		return nil
 	}
 	return p

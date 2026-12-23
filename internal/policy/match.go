@@ -30,6 +30,9 @@ func MatchWildcards(pattern, input string, caseInsensitive bool) bool {
 type fnmatcher struct {
 	pattern, input string
 	fold           bool
+	// walks, when set, is where the walks of pattern are remembered from
+	// one input to the next.
+	walks *patternWalks
 }
 
 // charClassMaxLength is glibc's CHARCLASS_NAME_MAX, which bounds a [:name:].
@@ -91,6 +94,8 @@ next:
 						return false, -1, 0
 					}
 					n++
+				} else if m.walks != nil {
+					p = m.walks.starsEnd(m.pattern, p)
 				}
 				c = m.at(p)
 				p++
@@ -123,7 +128,7 @@ next:
 			return false, -1, 0
 		case '[':
 			var ok bool
-			if p, ok = m.bracket(p, n); !ok {
+			if p, ok = m.class(p, n); !ok {
 				return false, -1, 0
 			}
 		default:
@@ -136,9 +141,18 @@ next:
 	return n == end, -1, 0
 }
 
+// class is bracket, through the walks remembered when there are any.
+func (m *fnmatcher) class(p, n int) (int, bool) {
+	if m.walks == nil || n == len(m.input) {
+		return m.bracket(p, n)
+	}
+	return m.walks.class(m.pattern, p, m.input[n])
+}
+
 // bracket is the '[' case of internal_fnmatch, with p just past the '['. It
 // returns where the pattern goes on and whether input[n] matched; false is
-// FNM_NOMATCH for the whole match.
+// FNM_NOMATCH for the whole match. The answer depends on no other byte of the
+// input, which patternWalks relies on.
 func (m *fnmatcher) bracket(p, n int) (int, bool) {
 	if n == len(m.input) {
 		return 0, false
@@ -427,10 +441,6 @@ func MatchPolicy(pattern, input string, action bool) bool {
 	}
 }
 
-// serviceAlls are the services' All wildcards in action_t order. A service's
-// actions run from the previous service's All to its own.
-var serviceAlls = [...]Action{S3All, S3ObjectLambdaAll, IAMAll, STSAll, SNSAll, OrganizationsAll}
-
 // MatchAction sets in dst every action of release r whose name matches
 // pattern, as the parser's actpairs loop does for an Action or NotAction
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_iam_policy.cc#L637-L641 at v19.2.6,
@@ -450,24 +460,5 @@ var serviceAlls = [...]Action{S3All, S3ObjectLambdaAll, IAMAll, STSAll, SNSAll, 
 // v20.2.4
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L645-L648).
 func MatchAction(dst *ActionSet, pattern string, r denc.Release) bool {
-	matched := false
-	first := Action(0)
-	for _, all := range serviceAlls {
-		covered := true
-		for a := first; a < all; a++ {
-			if !Known(a, r) {
-				continue
-			}
-			if MatchPolicy(pattern, actionNames[a], true) {
-				dst.Set(a)
-				matched = true
-			}
-			covered = covered && dst.Has(a)
-		}
-		if covered {
-			dst.Set(all)
-		}
-		first = all + 1
-	}
-	return matched
+	return addActions(dst, newActionMatcher().match(pattern), r)
 }

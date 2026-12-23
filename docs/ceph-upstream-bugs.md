@@ -160,6 +160,9 @@ its checks against the source at a named tag.
 | [radosgw's princ_type after Policy::eval reflects the last statement evaluated, not the one that matched](#radosgws-princ_type-after-policyeval-reflects-the-last-statement-evaluated-not-the-one-that-matched) | none | none | ✓ |
 | [radosgw accepts a policy statement with no Effect and evaluates it as Deny](#radosgw-accepts-a-policy-statement-with-no-effect-and-evaluates-it-as-deny) | none | none | ✓ |
 | [Tentacle's radosgw aborts on a policy whose Statement is a string](#tentacles-radosgw-aborts-on-a-policy-whose-statement-is-a-string) | [#83759](https://tracker.ceph.com/issues/83759) | [ceph/ceph#74519](https://github.com/ceph/ceph/pull/74519) | ✓ |
+| [radosgw's policy parse shifts a statement's sorted list for each entry it adds](#radosgws-policy-parse-shifts-a-statements-sorted-list-for-each-entry-it-adds) | none | none | ✓ |
+| [radosgw's ARN regular expression uses stack for each character it matches](#radosgws-arn-regular-expression-uses-stack-for-each-character-it-matches) | [#84810](https://tracker.ceph.com/issues/84810) | [ceph/ceph#75600](https://github.com/ceph/ceph/pull/75600) | ✓ |
+| [radosgw logs each policy principal it drops at every parse, unescaped](#radosgw-logs-each-policy-principal-it-drops-at-every-parse-unescaped) | none | none | ✓ |
 | [radosgw aborts on a stored IAM policy attr with bytes past its encoding](#radosgw-aborts-on-a-stored-iam-policy-attr-with-bytes-past-its-encoding) | pending | pending | ✓ |
 | [radosgw's ARN ordering is not a strict weak ordering](#radosgws-arn-ordering-is-not-a-strict-weak-ordering) | pending | pending | ✓ |
 | [radosgw's policy parser forgets a statement's keys when an object in an array closes](#radosgws-policy-parser-forgets-a-statements-keys-when-an-object-in-an-array-closes) | pending | pending | ✓ |
@@ -8209,6 +8212,32 @@ Every new entry adds its row to this table, in document order.
   2026-12-22 found no other report.
 - **Found:** phase 2 task S22, 2026-12-22, measuring the policy parser's cost
   in long strings.
+
+## radosgw logs each policy principal it drops at every parse, unescaped
+
+- **Kind:** defect, possibly security-relevant, unfixed through main at
+  8aa24c51928 (2026-10-30). Unreproduced: derived from the source.
+- **Evidence:** the same at v19.2.7 and v20.2.4.
+  - A policy's principal that `parse_principal` does not support is refused
+    when the parse is given `rgw_policy_reject_invalid_principals` as true.
+    Otherwise the parser drops it and writes a line at level 0 that holds the
+    principal and the message, and the message about an AWS or Federated
+    principal holds it again
+    ([rgw_iam_policy.cc:735-741](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L735-L741),
+    [rgw_iam_policy.cc:747-753](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L747-L753)).
+    Nothing there bounds the number of lines or the length of one.
+  - The principal is the JSON string with its escapes read, so it may hold a
+    line break, and the log writes an entry's bytes as they are
+    ([Log.cc:413](https://github.com/ceph/ceph/blob/v19.2.7/src/log/Log.cc#L413),
+    [Log.cc:413](https://github.com/ceph/ceph/blob/v20.2.4/src/log/Log.cc#L413)).
+- **Releases:** v19.2.7, v20.2.4 and main (8aa24c51928, 2026-10-30,
+  [rgw_iam_policy.cc:900-906](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_iam_policy.cc#L900-L906)).
+- **rgw-go:** differs: a parse logs ten dropped principals, 256 bytes of
+  each, and then how many more there were, and the log quotes them
+  (`docs/differences.md`).
+- **Upstream:** none. A search of the tracker and of ceph/ceph's issues and
+  PRs on 2026-12-22 found no report and no fix.
+- **Found:** phase 2 task S30, 2026-12-22, bounding rgw-go's own line.
 
 ## radosgw aborts on a stored IAM policy attr with bytes past its encoding
 
@@ -37782,9 +37811,17 @@ Every new entry adds its row to this table, in document order.
   tracker's full-text search for "Invalid interpolation", checked against a
   known issue ("NotEquals multiple values", #73146), returned nothing about
   the refusal. The one related pull request,
-  [ceph/ceph#44434](https://github.com/ceph/ceph/pull/44434), open, adds
-  the substitution of a variable inside a value and of defaults at
-  evaluation, and leaves the parser's check as it is.
+  [ceph/ceph#44434](https://github.com/ceph/ceph/pull/44434), adds the
+  substitution of a variable inside a value and of defaults at evaluation,
+  and leaves the parser's check as it is. It was closed for inactivity on
+  2026-12-14, unmerged. At its last commit, d7480c96ab3, it builds each
+  value whole and holds all of a condition's at once, so a policy that names
+  one variable many times would cost radosgw the policy's length times the
+  request value's, in memory, for each evaluation (read, not run). v19.2.7
+  and v20.2.4 do not: they read a variable only where it is the whole value,
+  and copy the request's values for its key once for each condition
+  ([rgw_iam_policy.cc:871-879](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L871-L879),
+  [rgw_iam_policy.cc:891-899](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L891-L899)).
 - **Found:** phase 2 task S9's adversarial review, 2026-11-15, probing a
   Deny's policy variables through the parser; derived from the source, not
   reproduced on radosgw.

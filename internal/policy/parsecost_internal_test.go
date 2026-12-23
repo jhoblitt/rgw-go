@@ -1,6 +1,8 @@
 package policy
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"log"
 	"log/slog"
@@ -200,13 +202,13 @@ var _ = Describe("Parse's sets of a statement's principals and resources", func(
 		opts := ParseOptions{Tenant: tenant, Release: r, Context: ctx}
 		// alone is the statement a document of these members parses to.
 		alone := func(members string) *Statement {
-			return &parsed(newParser(inStatement(members), opts)).Statements[0]
+			return parsed(newParser(inStatement(members), opts)).Statements[0]
 		}
 		for range 200 {
 			var text strings.Builder
-			var want []Statement
+			var want []*Statement
 			for range 3 {
-				w := Statement{Effect: Deny}
+				w := &Statement{Effect: Deny}
 				// Principal takes a type once, so its entries are grouped.
 				named := pick(types)
 				slices.SortStableFunc(named, func(a, b entry) int { return strings.Compare(a.typ, b.typ) })
@@ -260,5 +262,227 @@ var _ = Describe("Parse's sets of a statement's principals and resources", func(
 		Entry("on Squid, for no tenant", denc.Squid, nil),
 		Entry("on Tentacle, for a tenant", denc.Tentacle, new("t")),
 		Entry("on Tentacle, for no tenant", denc.Tentacle, nil),
+	)
+})
+
+// logged is the default logger's lines of level WARN and up while the spec
+// runs, through a JSON handler as rgw-go logs, or a text one.
+func logged(text bool) *bytes.Buffer {
+	var buf bytes.Buffer
+	oldLogger, oldWriter, oldFlags := slog.Default(), log.Writer(), log.Flags()
+	var h slog.Handler = slog.NewJSONHandler(&buf, nil)
+	if text {
+		h = slog.NewTextHandler(&buf, nil)
+	}
+	slog.SetDefault(slog.New(h))
+	DeferCleanup(func() {
+		slog.SetDefault(oldLogger)
+		log.SetOutput(oldWriter)
+		log.SetFlags(oldFlags)
+	})
+	return &buf
+}
+
+var _ = Describe("Parse's cost for each byte of a document", func() {
+	It("matches an action pattern once, however often the document repeats it", func(ctx SpecContext) {
+		patterns := []string{"s3:Ge*", "s3:Put*", "S3:Ge*", "iam:*"}
+		repeated := quoted(slices.Repeat(patterns, 500))
+		doc := `{"Statement":[{"Action":` + repeated + `,"NotAction":` + repeated + `},{"Action":` + repeated + `}]}`
+		for _, r := range bothReleases {
+			p := newParser(doc, ParseOptions{Release: r, Context: ctx})
+			var matched []string
+			match := p.actions.match
+			p.actions.match = func(pattern string) ActionSet {
+				matched = append(matched, pattern)
+				return match(pattern)
+			}
+			var want ActionSet
+			for _, pattern := range patterns {
+				Expect(matchEachName(&want, pattern, r)).To(BeTrue())
+			}
+			Expect(parsed(p).Statements).To(Equal([]*Statement{{Actions: want, NotActions: want}, {Actions: want}}), "on %s", r)
+			Expect(matched).To(Equal(patterns), "on %s", r)
+		}
+	})
+
+	It("holds an action list as a match of each name does, and refuses the first pattern that names none", func(ctx SpecContext) {
+		g := patternGen{rand.New(rand.NewPCG(uint64(GinkgoRandomSeed()), 31))} //nolint:gosec // generated documents, not secrets
+		accepted, refused := 0, 0
+		for range 3000 {
+			r := bothReleases[g.IntN(2)]
+			// A few patterns, repeated; those that name nothing are rarer.
+			pool := make([]string, 1+g.IntN(6))
+			for i := range pool {
+				for range 1 + g.IntN(20) {
+					pool[i] = strings.Map(func(c rune) rune {
+						if c == 0xfffd || c < ' ' || c == '"' {
+							return 'x'
+						}
+						return c
+					}, g.pattern())
+					var s ActionSet
+					if pool[i] != "" && (pool[i][0] == '*' || matchEachName(&s, pool[i], r)) {
+						break
+					}
+				}
+			}
+			var doc strings.Builder
+			var want []*Statement
+			wantErr, wantAt := "", 0
+			doc.WriteString(`{"Statement":[`)
+			for i := range 1 + g.IntN(3) {
+				if i > 0 {
+					doc.WriteByte(',')
+				}
+				st := &Statement{}
+				want = append(want, st)
+				doc.WriteByte('{')
+				for j, dst := range []*ActionSet{&st.Actions, &st.NotActions} {
+					doc.WriteString([]string{`"Action":[`, `,"NotAction":[`}[j])
+					for k := range g.IntN(8) {
+						if k > 0 {
+							doc.WriteByte(',')
+						}
+						pattern := pool[g.IntN(len(pool))]
+						doc.WriteString(`"` + strings.ReplaceAll(pattern, `\`, `\\`) + `"`)
+						switch {
+						case wantErr != "":
+						case strings.HasPrefix(pattern, "*"):
+							*dst = AllValue()
+						case !matchEachName(dst, pattern, r):
+							wantErr, wantAt = "`"+pattern+"` is not a valid action.", doc.Len()
+						}
+					}
+					doc.WriteByte(']')
+				}
+				doc.WriteByte('}')
+			}
+			doc.WriteString(`]}`)
+			pol, err := Parse(doc.String(), ParseOptions{Release: r, Context: ctx})
+			if wantErr != "" {
+				refused++
+				Expect(err).To(Equal(&ParseError{Offset: int64(wantAt), Annotation: wantErr}), "on %s, of %s", r, doc.String())
+				continue
+			}
+			accepted++
+			Expect(err).NotTo(HaveOccurred(), "on %s, of %s", r, doc.String())
+			Expect(pol.Statements).To(Equal(want), "on %s, of %s", r, doc.String())
+		}
+		Expect(accepted).To(BeNumerically(">", 300))
+		Expect(refused).To(BeNumerically(">", 300))
+	})
+
+	It("holds nothing for a statement that sets nothing but its place", func(ctx SpecContext) {
+		for _, r := range bothReleases {
+			pol := parsed(newParser(`{"Statement":[`+strings.Repeat(`{},`, 1000)+`{"Condition":{}},{"Principal":{}}]}`,
+				ParseOptions{Release: r, Context: ctx}))
+			Expect(pol.Statements).To(HaveLen(1002))
+			for _, st := range pol.Statements {
+				Expect(st).To(BeIdenticalTo(emptyStatement))
+			}
+		}
+	})
+
+	It("never writes to the statement the empty ones share", func(ctx SpecContext) {
+		for _, member := range []string{
+			`"Sid":"a"`, `"Effect":"Allow"`, `"Principal":"*"`, `"NotPrincipal":"*"`, `"Principal":{"AWS":"a"}`,
+			`"NotPrincipal":{"AWS":"a"}`, `"Principal":{"CanonicalUser":"a"}`, `"Action":"s3:*"`, `"NotAction":["*"]`,
+			`"Resource":"*"`, `"NotResource":"*"`, `"Condition":{"Bool":{"k":[]}}`, `"Condition":{"NumericEquals":{"k":1}}`,
+			`"Condition":{"Null":{"k":["${a}","b"]}}`,
+		} {
+			for _, r := range bothReleases {
+				logged(false)
+				alone := parsed(newParser(`{"Statement":{`+member+`}}`, ParseOptions{Release: r, Context: ctx})).Statements[0]
+				Expect(alone).NotTo(BeIdenticalTo(emptyStatement), member)
+				pol := parsed(newParser(`{"Statement":[{},{`+member+`},{}]}`, ParseOptions{Release: r, Context: ctx}))
+				Expect(pol.Statements).To(Equal([]*Statement{{}, alone, {}}), "%s on %s", member, r)
+				Expect(*emptyStatement).To(Equal(Statement{}), member)
+			}
+		}
+	})
+
+	DescribeTable("logs a bounded number of the principals it drops, and how many more there were",
+		func(ctx SpecContext, dropped, lines int, last, end string, refused bool) {
+			for _, r := range bothReleases {
+				buf := logged(false)
+				_, err := Parse(`{"Statement":[{"Principal":{"CanonicalUser":`+quoted(numbered("%d", dropped, 1<<20))+end,
+					ParseOptions{Release: r, Context: ctx})
+				Expect(err != nil).To(Equal(refused))
+				got := strings.Split(strings.TrimSuffix(buf.String(), "\n"), "\n")
+				Expect(got).To(HaveLen(lines), "on %s", r)
+				for i, line := range got[:min(lines, maxDroppedLogged)] {
+					Expect(line).To(ContainSubstring(fmt.Sprintf(
+						`"msg":"ignored policy principal","principal":"%d","reason":"RGW does not support canonical users."}`, i)))
+				}
+				Expect(got[lines-1]).To(ContainSubstring(last))
+			}
+		},
+		Entry("one", 1, 1, `"principal":"0"`, `}}]}`, false),
+		Entry("as many as are logged one by one", 10, 10, `"principal":"9"`, `}}]}`, false),
+		Entry("one more", 11, 11, `"msg":"ignored more policy principals","more":1}`, `}}]}`, false),
+		Entry("many", 5000, 11, `"msg":"ignored more policy principals","more":4990}`, `}}]}`, false),
+		Entry("many, in a document refused after them", 5000, 11, `"msg":"ignored more policy principals","more":4990}`, `},"x"`, true),
+	)
+
+	DescribeTable("logs a bounded part of a principal it drops",
+		func(ctx SpecContext, principal, shown string, clipped bool) {
+			buf := logged(false)
+			pol := parsed(newParser(`{"Statement":{"Principal":{"AWS":"`+principal+`"}}}`, ParseOptions{Release: denc.Squid, Context: ctx}))
+			Expect(pol.Statements[0].Principals).To(BeEmpty())
+			var line struct {
+				Principal, Reason string
+				Bytes             int `json:"principal_bytes"`
+			}
+			Expect(json.Unmarshal(buf.Bytes(), &line)).To(Succeed())
+			Expect(line.Principal).To(Equal(shown))
+			Expect(line.Reason).To(Equal("`" + shown + "`" + unsupportedARN))
+			if clipped {
+				Expect(line.Bytes).To(Equal(len(principal)))
+			} else {
+				Expect(buf.String()).NotTo(ContainSubstring("principal_bytes"))
+			}
+		},
+		Entry("whole at the bound", strings.Repeat("/", 256), strings.Repeat("/", 256), false),
+		Entry("its start past the bound", strings.Repeat("/", 1<<20), strings.Repeat("/", 256), true),
+		Entry("its start, less a character the bound would cut", strings.Repeat("/", 254)+"\U0001F600", strings.Repeat("/", 254), true),
+	)
+
+	It("refuses a long principal with a message that holds all of it", func(ctx SpecContext) {
+		const before = `{"Statement":{"Principal":{"AWS":`
+		long := strings.Repeat("/", 2*maxPrincipalLogged)
+		for _, r := range bothReleases {
+			_, err := Parse(before+`"`+long+`"}}}`,
+				ParseOptions{RejectInvalidPrincipals: true, Release: r, Context: ctx})
+			Expect(err).To(Equal(&ParseError{Offset: int64(len(before + long + `""`)), Annotation: "`" + long + "`" + unsupportedARN}), "on %s", r)
+		}
+	})
+
+	// A line is one record: what a document holds is only ever a value in it.
+	DescribeTable("keeps a dropped principal within its own log line", func(ctx SpecContext, text bool) {
+		buf := logged(text)
+		forged := `{"level":"ERROR","msg":"forged"}`
+		p := newParser("", ParseOptions{Release: denc.Squid, Context: ctx})
+		for _, s := range []string{
+			"/\n" + forged + "\n", "/\r\n" + forged, "/\" msg=forged x=\"", "/\u2028" + forged, "/\x1b[2K\x00\xff\\", strings.Repeat("\n", 1000) + "/",
+		} {
+			_, why, ok := p.principal(keywords["AWS"], s)
+			Expect(ok).To(BeFalse())
+			p.dropped.add(s, why)
+		}
+		lines := strings.Split(strings.TrimSuffix(buf.String(), "\n"), "\n")
+		Expect(lines).To(HaveLen(6))
+		for _, line := range lines {
+			Expect(strings.IndexFunc(line, func(r rune) bool { return r < ' ' || r == 0x2028 })).To(BeNumerically("<", 0), "%q", line)
+			if text {
+				Expect(line).To(MatchRegexp(`^time=\S+ level=WARN msg="ignored policy principal" principal="(?:[^"\\]|\\.)*" reason="(?:[^"\\]|\\.)*"(?: principal_bytes=\d+)?$`))
+				continue
+			}
+			var record map[string]any
+			Expect(json.Unmarshal([]byte(line), &record)).To(Succeed())
+			Expect(record).To(And(HaveKeyWithValue("level", "WARN"), HaveKeyWithValue("msg", "ignored policy principal")))
+		}
+	},
+		Entry("as JSON", false),
+		Entry("as text", true),
 	)
 })

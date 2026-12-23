@@ -3,6 +3,7 @@ package op_test
 import (
 	"context"
 	"net/http"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -235,6 +236,19 @@ var _ = Describe("GetBucketPolicyStatus", func() {
 				err := op.Run(ctx, &op.GetBucketPolicyStatus{}, f.req(http.MethodGet, "plain", ""))
 				Expect(err).To(MatchError(op.ErrAccessDenied), "%v: the owner", rel)
 				Expect(op.IsBeforeVerify(err)).To(BeTrue(), "%v: %v is refused before verify_permission", rel, err)
+			}
+		})
+
+		It("logs a bounded part of the parse error, which quotes the policy", func(ctx SpecContext) {
+			for _, rel := range policyStatusReleases {
+				f := plainWith(ctx, rel, "private", `{"Statement": [{"Effect": "`+strings.Repeat("x", 1<<20)+`"}]}`)
+				f.env.Authz = authz.New(authz.DefaultConfig(rel))
+				r := f.req(http.MethodGet, "plain", "")
+				r.Identity.Admin = true
+				logs := captureLogs()
+				Expect(isPublic(ctx, r)).To(BeFalse(), "%v", rel)
+				Expect(logs.String()).To(And(ContainSubstring("At character offset"), ContainSubstring("`xxx")), "%v", rel)
+				Expect(logs.Len()).To(BeNumerically("<", 2048), "%v", rel)
 			}
 		})
 

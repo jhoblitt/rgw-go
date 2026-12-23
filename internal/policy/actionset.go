@@ -44,6 +44,14 @@ func (s *ActionSet) Union(o ActionSet) {
 	}
 }
 
+// Intersect returns the actions in both s and o.
+func (s ActionSet) Intersect(o ActionSet) ActionSet {
+	for i := range s {
+		s[i] &= o[i]
+	}
+	return s
+}
+
 // contBits is set_cont_bits
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_iam_policy.h#L219-L223 at v19.2.6):
 // the actions from start up to, not including, end.

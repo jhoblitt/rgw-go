@@ -115,7 +115,7 @@ func example1() *policy.Policy {
 	return &policy.Policy{
 		Text:    testdata("example1.json"),
 		Version: policy.V2012_10_17,
-		Statements: []policy.Statement{{
+		Statements: []*policy.Statement{{
 			Effect:    policy.Allow,
 			Actions:   actionSet(policy.S3ListBucket),
 			Resources: []policy.ARN{s3ARN("example_bucket")},
@@ -129,7 +129,7 @@ func example2() *policy.Policy {
 		Text:    testdata("example2.json"),
 		Version: policy.V2012_10_17,
 		ID:      new("S3-Account-Permissions"),
-		Statements: []policy.Statement{{
+		Statements: []*policy.Statement{{
 			Sid:        new("1"),
 			Principals: []policy.Principal{policy.AccountPrincipal(accountID)},
 			Effect:     policy.Allow,
@@ -143,7 +143,7 @@ func example3(r denc.Release) *policy.Policy {
 	return &policy.Policy{
 		Text:    testdata("example3.json"),
 		Version: policy.V2012_10_17,
-		Statements: []policy.Statement{
+		Statements: []*policy.Statement{
 			{
 				Sid:       new("FirstStatement"),
 				Effect:    policy.Allow,
@@ -171,7 +171,7 @@ func example4() *policy.Policy {
 	return &policy.Policy{
 		Text:    testdata("example4.json"),
 		Version: policy.V2012_10_17,
-		Statements: []policy.Statement{{
+		Statements: []*policy.Statement{{
 			Effect:    policy.Allow,
 			Actions:   actionSet(policy.IAMCreateRole),
 			Resources: []policy.ARN{anyResource()},
@@ -186,7 +186,7 @@ func example5() *policy.Policy {
 	return &policy.Policy{
 		Text:    testdata("example5.json"),
 		Version: policy.V2012_10_17,
-		Statements: []policy.Statement{{
+		Statements: []*policy.Statement{{
 			Effect:    policy.Allow,
 			Actions:   actions,
 			Resources: []policy.ARN{iamARN(arbitraryTenant, "role/example_role")},
@@ -198,7 +198,7 @@ func example6() *policy.Policy {
 	return &policy.Policy{
 		Text:    testdata("example6.json"),
 		Version: policy.V2012_10_17,
-		Statements: []policy.Statement{{
+		Statements: []*policy.Statement{{
 			Effect:    policy.Allow,
 			Actions:   policy.AllValue(),
 			Resources: []policy.ARN{iamARN(arbitraryTenant, "user/A")},
@@ -213,7 +213,7 @@ func example7() *policy.Policy {
 	return &policy.Policy{
 		Text:    testdata("example7.json"),
 		Version: policy.V2012_10_17,
-		Statements: []policy.Statement{{
+		Statements: []*policy.Statement{{
 			Principals: []policy.Principal{policy.UserPrincipal("", "A:subA")},
 			Effect:     policy.Allow,
 			Actions:    actionSet(policy.S3ListBucket),
@@ -234,7 +234,7 @@ func ipAllow() *policy.Policy {
 		Text:    testdata("ip_allow.json"),
 		Version: policy.V2012_10_17,
 		ID:      new("S3SimpleIPPolicyTest"),
-		Statements: []policy.Statement{{
+		Statements: []*policy.Statement{{
 			Sid:        new("1"),
 			Principals: []policy.Principal{policy.AccountPrincipal(accountID)},
 			Effect:     policy.Allow,
@@ -250,7 +250,7 @@ func ipDeny() *policy.Policy {
 		Text:    testdata("ip_deny.json"),
 		Version: policy.V2012_10_17,
 		ID:      new("S3IPPolicyTest"),
-		Statements: []policy.Statement{{
+		Statements: []*policy.Statement{{
 			Sid:        new("IPDeny"),
 			Principals: []policy.Principal{policy.AccountPrincipal(accountID)},
 			Effect:     policy.Deny,
@@ -266,7 +266,7 @@ func ipFull() *policy.Policy {
 		Text:    testdata("ip_full.json"),
 		Version: policy.V2012_10_17,
 		ID:      new("S3IPPolicyTest"),
-		Statements: []policy.Statement{{
+		Statements: []*policy.Statement{{
 			Sid:        new("IPAllow"),
 			Principals: []policy.Principal{policy.WildcardPrincipal()},
 			Effect:     policy.Allow,
@@ -738,7 +738,7 @@ var _ = Describe("Statement", func() {
 
 		It("denies when it names no Effect", func() {
 			s := policy.Statement{Actions: actionSet(policy.S3ListBucket), Resources: []policy.ARN{s3ARN("b")}}
-			p := policy.Policy{Statements: []policy.Statement{s}}
+			p := policy.Policy{Statements: []*policy.Statement{&s}}
 			for name, sem := range map[string]policy.Semantics{"squid": squid, "tentacle": tentacle} {
 				Expect(s.Eval(env, nil, policy.S3ListBucket, &bucket, sem)).To(Equal(policy.Deny), "%s: the statement", name)
 				Expect(p.Eval(env, nil, policy.S3ListBucket, &bucket, sem)).To(Equal(policy.Deny), "%s: its policy", name)
@@ -789,13 +789,13 @@ var _ = Describe("Policy", func() {
 		env = policy.Env{}
 	})
 
-	statement := func(effect policy.Effect, a policy.Action) policy.Statement {
-		return policy.Statement{Effect: effect, Actions: actionSet(a), Resources: []policy.ARN{s3ARN("b")}}
+	statement := func(effect policy.Effect, a policy.Action) *policy.Statement {
+		return &policy.Statement{Effect: effect, Actions: actionSet(a), Resources: []policy.ARN{s3ARN("b")}}
 	}
 
 	Describe("Eval", func() {
 		DescribeTable("gives Deny precedence, then Allow, then Pass",
-			func(want policy.Effect, statements ...policy.Statement) {
+			func(want policy.Effect, statements ...*policy.Statement) {
 				p := policy.Policy{Statements: statements}
 				Expect(p.Eval(env, nil, policy.S3ListBucket, &bucket, squid)).To(Equal(want))
 			},
@@ -815,7 +815,7 @@ var _ = Describe("Policy", func() {
 		var p policy.Policy
 
 		BeforeEach(func() {
-			p = policy.Policy{Statements: []policy.Statement{
+			p = policy.Policy{Statements: []*policy.Statement{
 				{Conditions: []policy.Condition{cond(policy.OpStringEquals, "s3:ExistingObjectTag/env", "${aws:username}")}},
 				{},
 				{Conditions: []policy.Condition{cond(policy.OpStringLike, "aws:Referer", "https://example.com/*", "ké")}},
@@ -849,7 +849,7 @@ var _ = Describe("Policy", func() {
 		)
 
 		It("finds nothing in a policy without conditions", func() {
-			p = policy.Policy{Statements: []policy.Statement{{}}}
+			p = policy.Policy{Statements: []*policy.Statement{{}}}
 			Expect(p.HasConditionKeyPrefix("")).To(BeFalse(), "key")
 			Expect(p.HasConditionValuePrefix("")).To(BeFalse(), "value")
 		})

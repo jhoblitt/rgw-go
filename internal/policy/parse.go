@@ -204,6 +204,8 @@ type parser struct {
 	// The sets of the current statement's lists.
 	principals, notPrincipals distinct[Principal]
 	resources, notResources   distinct[ARN]
+	actions                   actionPatterns
+	dropped                   droppedPrincipals
 }
 
 func newParser(text string, opts ParseOptions) *parser {
@@ -216,12 +218,16 @@ func newParser(text string, opts ParseOptions) *parser {
 		notPrincipals: distinct[Principal]{key: principalKey},
 		resources:     distinct[ARN]{key: resourceKey},
 		notResources:  distinct[ARN]{key: resourceKey},
+		actions:       actionPatterns{match: newActionMatcher().match},
+		dropped:       droppedPrincipals{ctx: opts.Context},
 	}
 }
 
 func (p *parser) parse() (*Policy, error) {
 	r := &jsonReader{src: rgwtext.CString(p.policy.Text), h: p}
-	if err := r.parse(); err != nil {
+	err := r.parse()
+	p.dropped.finish()
+	if err != nil {
 		return nil, err
 	}
 	return p.policy, nil
@@ -249,11 +255,26 @@ func (p *parser) refusal() string { return p.annotation }
 // (docs/ceph-upstream-bugs.md, the entry on JSON true, false and null).
 func (p *parser) literal() bool { return false }
 
+// emptyStatement is what every statement that sets nothing points at, so that
+// one costs a policy a pointer. Nothing may write to it: the parser takes a
+// statement to change from change.
+var emptyStatement = new(Statement)
+
+// statement is the current statement, to read, or nil before the first.
 func (p *parser) statement() *Statement {
 	if n := len(p.policy.Statements); n > 0 {
-		return &p.policy.Statements[n-1]
+		return p.policy.Statements[n-1]
 	}
 	return nil
+}
+
+// change is the current statement, to write to.
+func (p *parser) change() *Statement {
+	last := &p.policy.Statements[len(p.policy.Statements)-1]
+	if *last == emptyStatement {
+		*last = new(Statement)
+	}
+	return *last
 }
 
 func (p *parser) set(id tokenID) {
@@ -285,7 +306,7 @@ func (p *parser) startObject() bool {
 	}
 	st.objecting = true
 	if st.w.id == tokStatement {
-		p.policy.Statements = append(p.policy.Statements, Statement{})
+		p.policy.Statements = append(p.policy.Statements, emptyStatement)
 		p.principals.reset()
 		p.notPrincipals.reset()
 		p.resources.reset()
@@ -354,7 +375,7 @@ func (p *parser) key(s string) bool {
 		}
 		c := Condition{Op: Operator(st.w.specific), Key: s, IfExists: st.condIfExists}
 		p.push(kwCondKey)
-		t := p.statement()
+		t := p.change()
 		t.Conditions = append(t.Conditions, c)
 		return true
 	}
@@ -381,6 +402,9 @@ func (p *parser) str(s string) bool {
 	}
 	st := p.top()
 	t := p.statement()
+	if st.w.kind != kindPseudo && st.w.kind != kindTop {
+		t = p.change()
+	}
 	wildcard := s != "" && s[0] == '*'
 	isAction, validAction := false, false
 	switch {
@@ -416,7 +440,7 @@ func (p *parser) str(s string) bool {
 		if wildcard {
 			*dst, validAction = AllValue(), true
 		} else {
-			validAction = MatchAction(dst, s, p.opts.Release)
+			validAction = p.actions.add(dst, s, p.opts.Release)
 		}
 	case st.w.id == tokResource || st.w.id == tokNotResource:
 		a, ok := ParseARN(s, true)
@@ -450,7 +474,7 @@ func (p *parser) str(s string) bool {
 		if len(p.s) <= 1 {
 			return p.refuse("Principle isn't allowed at top level.")
 		}
-		pr, errmsg, ok := p.principal(st.w, s)
+		pr, why, ok := p.principal(st.w, s)
 		switch {
 		case ok && p.s[len(p.s)-2].w.id == tokPrincipal:
 			held := len(t.Principals)
@@ -461,9 +485,9 @@ func (p *parser) str(s string) bool {
 		case ok:
 			t.NotPrincipals = p.notPrincipals.add(t.NotPrincipals, pr)
 		case p.opts.RejectInvalidPrincipals:
-			return p.refuse(errmsg)
+			return p.refuse(why.about(s))
 		default:
-			slog.WarnContext(p.opts.Context, "ignored policy principal", slog.String("principal", s), slog.String("reason", errmsg))
+			p.dropped.add(s, why)
 		}
 	default:
 		// v20.2.4 asserts a statement exists before this branch and aborts
@@ -504,52 +528,104 @@ func (p *parser) rawNumber(s string) bool {
 
 // unsupportedARN is parse_principal's message for an AWS or Federated
 // principal it cannot read.
-const unsupportedARN = "` is not a supported AWS or Federated ARN. Supported ARNs are forms like: " +
+const unsupportedARN = " is not a supported AWS or Federated ARN. Supported ARNs are forms like: " +
 	"`arn:aws:iam::tenant:root` or a bare tenant name for a tenant, " +
 	"`arn:aws:iam::tenant:role/role-name` for a role, " +
 	"`arn:aws:sts::tenant:assumed-role/role-name/role-session-name` for an assumed role, " +
 	"`arn:aws:iam::tenant:user/user-name` for a user, " +
 	"`arn:aws:iam::tenant:oidc-provider/idp-url` for OIDC."
 
+// unsupported is why parse_principal refuses a principal: its message, which
+// starts with the principal itself, quoted, when quotes is set.
+type unsupported struct {
+	quotes bool
+	text   string
+}
+
+// about is the message for the principal s.
+func (u unsupported) about(s string) string {
+	if u.quotes {
+		return "`" + s + "`" + u.text
+	}
+	return u.text
+}
+
 // principal is ParseState::parse_principal
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_iam_policy.cc#L521-L587 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L531-L599 at v20.2.4)
-// for a value under principal type w; errmsg says why it is not one
-// radosgw supports.
-func (p *parser) principal(w *keyword, s string) (pr Principal, errmsg string, ok bool) {
+// for a value under principal type w; why says why it is not one radosgw
+// supports.
+func (p *parser) principal(w *keyword, s string) (pr Principal, why unsupported, ok bool) {
 	switch w.id {
 	case tokAWS, tokFederated:
 		if w.id == tokAWS && s == "*" {
-			return WildcardPrincipal(), "", true
+			return WildcardPrincipal(), unsupported{}, true
 		}
 		if a, ok := ParseARN(s, false); ok {
 			if a.Resource == "root" {
-				return AccountPrincipal(a.Account), "", true
+				return AccountPrincipal(a.Account), unsupported{}, true
 			}
 			if typ, name, found := strings.Cut(a.Resource, "/"); found {
 				switch typ {
 				case "user":
-					return UserPrincipal(a.Account, name), "", true
+					return UserPrincipal(a.Account, name), unsupported{}, true
 				case "role":
-					return RolePrincipal(a.Account, name), "", true
+					return RolePrincipal(a.Account, name), unsupported{}, true
 				case "oidc-provider":
-					return OIDCProviderPrincipal(name), "", true
+					return OIDCProviderPrincipal(name), unsupported{}, true
 				case "assumed-role":
-					return AssumedRolePrincipal(a.Account, name), "", true
+					return AssumedRolePrincipal(a.Account, name), unsupported{}, true
 				}
 			}
 		} else if !strings.ContainsAny(s, ":/") {
-			return AccountPrincipal(s), "", true
+			return AccountPrincipal(s), unsupported{}, true
 		}
-		return Principal{}, "`" + s + unsupportedARN, false
+		return Principal{}, unsupported{quotes: true, text: unsupportedARN}, false
 	case tokCanonicalUser:
-		return Principal{}, "RGW does not support canonical users.", false
+		return Principal{}, unsupported{text: "RGW does not support canonical users."}, false
 	case tokService:
 		if p.sem.ServicePrincipals {
-			return ServicePrincipal(s), "", true
+			return ServicePrincipal(s), unsupported{}, true
 		}
 	}
-	return Principal{}, "RGW does not support principals of type `" + w.name + "`.", false
+	return Principal{}, unsupported{text: "RGW does not support principals of type `" + w.name + "`."}, false
+}
+
+// maxDroppedLogged is how many of the principals a parse drops it logs one by
+// one, and maxPrincipalLogged how many bytes of each. A stored policy is
+// parsed for every request on its bucket, and may be a megabyte of principals
+// or one principal of a megabyte.
+const (
+	maxDroppedLogged   = 10
+	maxPrincipalLogged = 256
+)
+
+// droppedPrincipals logs the principals a parse drops, under ctx. The message
+// and the keys are fixed, and a principal is only ever an attribute's value,
+// which slog's handlers quote and escape, so none can end its line.
+type droppedPrincipals struct {
+	ctx   context.Context //nolint:containedctx // it lives as long as the parse, which ParseOptions gives its context
+	count int
+}
+
+func (d *droppedPrincipals) add(s string, why unsupported) {
+	d.count++
+	if d.count > maxDroppedLogged {
+		return
+	}
+	shown := rgwtext.Clip(s, maxPrincipalLogged)
+	attrs := []slog.Attr{slog.String("principal", shown), slog.String("reason", why.about(shown))}
+	if len(shown) < len(s) {
+		attrs = append(attrs, slog.Int("principal_bytes", len(s)))
+	}
+	slog.LogAttrs(d.ctx, slog.LevelWarn, "ignored policy principal", attrs...)
+}
+
+// finish logs how many principals add left out.
+func (d *droppedPrincipals) finish() {
+	if more := d.count - maxDroppedLogged; more > 0 {
+		slog.WarnContext(d.ctx, "ignored more policy principals", slog.Int("more", more))
+	}
 }
 
 // principalKey is what radosgw's principal set compares of pr. Principal's ==

@@ -307,7 +307,7 @@ var _ = Describe("Policy.IsPublic", func() {
 	)
 
 	It("lets no operator outside the policy language limit a grant", func() {
-		p := policy.Policy{Statements: []policy.Statement{{
+		p := policy.Policy{Statements: []*policy.Statement{{
 			Effect:     policy.Allow,
 			Principals: []policy.Principal{policy.WildcardPrincipal()},
 			Conditions: []policy.Condition{{Op: policy.Operator(255), Key: "aws:SourceVpc", Values: []string{"vpc-91237329"}}},
