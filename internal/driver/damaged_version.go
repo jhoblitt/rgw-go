@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 
 	"github.com/jhoblitt/rgw-go/internal/cls/rgw"
@@ -135,15 +134,10 @@ func (b *bucketOLHIndex) rawEntry(ctx context.Context, key string) ([]byte, erro
 // rawEntries are the values stored at keys on b's shard, as one read finds
 // them. A key with none is absent.
 func (b *bucketOLHIndex) rawEntries(ctx context.Context, keys []string) (map[string][]byte, error) {
-	vals := map[string][]byte{}
-	err := b.x.readShard(ctx, func(sh indexShard) error {
-		rop := radosclient.NewReadOp()
-		res := rop.OmapGetValsByKeys(keys)
-		if _, err := sh.pool.Read(ctx, sh.oid, rop, radosclient.OpFlagNone); err != nil {
-			return err
-		}
-		vals = maps.Clone(res.Values)
-		return nil
+	var vals map[string][]byte
+	err := b.x.readShard(ctx, func(sh indexShard) (err error) {
+		vals, err = storedValues(ctx, sh.pool, sh.oid, keys)
+		return err
 	})
 	return vals, err
 }

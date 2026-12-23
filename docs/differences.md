@@ -20548,6 +20548,26 @@ following.
   version's list entry"). rgw-go's own versioned writes leave no list entry
   pending, since each awaits its index completion before its link ("A
   versioned write awaits its index completion").
+- **A listing's repair of a plain entry lands only on the entry it was made
+  from.** radosgw sends the repair in the background and `dir_suggest_changes`
+  tests the stored entry's index version and pending ops alone
+  ([cls_rgw.cc:2309-2316](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L2309-L2316),
+  [cls_rgw.cc:2479-2486](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2479-L2486)),
+  so one that lands after a delete overwrites or removes the version marker the
+  delete left (`docs/ceph-upstream-bugs.md`, "radosgw's listing repair of a key's
+  plain entry lands after a delete and overwrites the version marker"). On a
+  bucket whose versioning was ever set, rgw-go reads the entry's stored value
+  before it reads the head, and the write that carries the repair compares that
+  value. An entry that is no longer the listed one gets no repair. On a bucket
+  never versioned, where only a radosgw's write naming a `versionId` gives a key a
+  version marker, the write compares that the key has no OLH entry, which the
+  class writes and clears with the marker, and needs no read for it. That holds
+  too when versioning was set on the bucket since the listing read it. A refused
+  write is sent once more without the entries that failed their compare, and a
+  second refusal drops the shard's repairs, which the next listing makes again. The
+  repair on a versioned bucket costs one more read of the shard. A listing with
+  nothing to repair, and any listing of a bucket never versioned, sends the ops it
+  sent before. A suggestion of radosgw's still lists the key.
 - **An ordered listing reads the shards the bucket names after a reshard
   removes its own.** radosgw lists through the bucket instance its request
   read, so a shard a reshard removed under the listing answers ENOENT and

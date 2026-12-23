@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -550,7 +551,7 @@ func (s *Store) listOrdered(ctx context.Context, rec *op.BucketRecord, startAfte
 	// check_disk_state's removals carry the index pool and epoch 0: the
 	// listing's reads are asynchronous, so get_last_version has nothing.
 	indexVer := rgwcls.EntryVer{Pool: pool.ID()}
-	updates := map[string][]rgwcls.Suggestion{}
+	updates := map[string][]suggestion{}
 	listed := map[string]int{}
 	var count uint32
 	for count < numEntries {
@@ -569,7 +570,7 @@ func (s *Store) listOrdered(ctx context.Context, rec *op.BucketRecord, startAfte
 		indexed := indexedWrite(&ent)
 		keep := true
 		if needsDiskCheck(&ent, true) {
-			if keep, err = s.checkDiskState(ctx, rec, indexVer, &ent, updates, t.oid); err != nil {
+			if keep, err = s.checkDiskState(ctx, rec, pool, indexVer, &ent, updates, t.oid); err != nil {
 				return orderedRound{}, err
 			}
 		}
@@ -733,14 +734,43 @@ func retryAfter(m rgwcls.ObjKey) rgwcls.ObjKey {
 // null version's list entry overwrites or removes the key's version
 // marker"): for it rgw-go sends nothing (docs/differences.md, "A listing sends
 // no repair for the null version's list entry").
-func (s *Store) checkDiskState(ctx context.Context, rec *op.BucketRecord, indexVer rgwcls.EntryVer, ent *rgwcls.DirEntry,
-	updates map[string][]rgwcls.Suggestion, oid string,
+//
+// A plain entry's change can land after a delete of the key has put its version
+// marker there, which the class's own tests let through
+// (docs/ceph-upstream-bugs.md, "radosgw's listing repair of a key's plain entry
+// lands after a delete and overwrites the version marker"). So the suggestion
+// carries what the shard must still hold, for suggest to compare
+// (docs/differences.md, "A listing's repair of a plain entry lands only on the
+// entry it was made from"). Once versioning was set on the bucket that is the
+// entry's stored value, read from pool before the head, and there is no
+// suggestion when that is no longer ent. On a bucket never versioned it is that
+// the key has no OLH entry, which costs no read: only a radosgw's write naming a
+// versionId gives a key there a version marker, and the class writes the marker
+// and the OLH entry in one op, and clears them in one
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1793-L1817 and
+// https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L2159-L2183 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1934-L1958 and
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2324-L2348 at v20.2.4).
+func (s *Store) checkDiskState(ctx context.Context, rec *op.BucketRecord, pool radosclient.Pool, indexVer rgwcls.EntryVer, ent *rgwcls.DirEntry,
+	updates map[string][]suggestion, oid string,
 ) (keep bool, err error) {
 	name, ns := parseIndexKey(ent.Key.Name)
 	if ns == meta.NSMultipart && meta.IsMultipartMeta(name) {
 		return true, nil
 	}
 	key := meta.ObjKey{Name: name, NS: ns, Instance: ent.Key.Instance}
+	var held rgwcls.BIEntry
+	unsent := false
+	switch {
+	case ent.Key.Instance != "":
+	case ent.Flags&rgwcls.FlagVer != 0:
+		unsent = true
+	case rec.Info.Versioned():
+		held = rgwcls.BIEntry{Idx: ent.Key.Name, Data: s.storedAs(ctx, pool, oid, ent)}
+		unsent = held.Data == nil
+	default:
+		held = rgwcls.BIEntry{Idx: rgwcls.OLHDataKey(ent.Key.Name)}
+	}
 	st, err := s.heads.StatObject(ctx, rec, key)
 	if errors.Is(err, op.ErrNotImplemented) {
 		return true, nil
@@ -750,10 +780,9 @@ func (s *Store) checkDiskState(ctx context.Context, rec *op.BucketRecord, indexV
 	}
 	logOp := s.zone.Zone.LogData
 	record := func(change byte) {
-		if ent.Key.Instance == "" && ent.Flags&rgwcls.FlagVer != 0 {
-			return
+		if !unsent {
+			updates[oid] = append(updates[oid], suggestion{change: rgwcls.Suggestion{Op: change, Log: logOp, Entry: *ent}, held: held})
 		}
-		updates[oid] = append(updates[oid], rgwcls.Suggestion{Op: change, Log: logOp, Entry: *ent})
 	}
 	ent.PendingMap = nil
 	if ent.Flags&rgwcls.FlagDeleteMarker == 0 && !st.Exists {
@@ -796,6 +825,41 @@ func (s *Store) checkDiskState(ctx context.Context, rec *op.BucketRecord, indexV
 	ent.Exists = true
 	record(rgwcls.SuggestUpdate)
 	return true, nil
+}
+
+// suggestion is a change a listing suggests to an index shard. held, unless its
+// key is empty, is what the shard must hold when the change lands, no value being
+// no entry.
+type suggestion struct {
+	change rgwcls.Suggestion
+	held   rgwcls.BIEntry
+}
+
+// storedAs is the value the shard oid holds for the plain entry ent, nil when
+// that is another entry by now or cannot be read.
+func (s *Store) storedAs(ctx context.Context, pool radosclient.Pool, oid string, ent *rgwcls.DirEntry) []byte {
+	vals, err := storedValues(ctx, pool, oid, []string{ent.Key.Name})
+	if err != nil {
+		slog.DebugContext(ctx, "could not read an index entry again to repair it", slog.String("oid", oid), slog.String("key", ent.Key.Name), slog.Any("error", err))
+		return nil
+	}
+	stored := vals[ent.Key.Name]
+	d := denc.NewDecoder(stored)
+	if en := rgwcls.DecodeDirEntry(d); d.Err() != nil || !bytes.Equal(encodeAt(en, s.release), encodeAt(*ent, s.release)) {
+		return nil
+	}
+	return stored
+}
+
+// storedValues are the values the shard oid holds at keys. A key with none is
+// absent.
+func storedValues(ctx context.Context, pool radosclient.Pool, oid string, keys []string) (map[string][]byte, error) {
+	rop := radosclient.NewReadOp()
+	res := rop.OmapGetValsByKeys(keys)
+	if _, err := pool.Read(ctx, oid, rop, radosclient.OpFlagNone); err != nil {
+		return nil, err
+	}
+	return res.Values, nil
 }
 
 // sweepParts is check_disk_state's walk of an existing head's manifest
@@ -901,7 +965,11 @@ func parseIndexKey(k string) (name, ns string) {
 // suggestion ("we don't care if we lose suggested updates"), so neither does
 // the listing: a shard's suggestions are dropped when no slot is free, and a
 // failed write is logged at debug level.
-func (s *Store) suggest(ctx context.Context, pool radosclient.Pool, updates map[string][]rgwcls.Suggestion) {
+//
+// A write compares what each change needs the shard to hold. One that is not so
+// refuses the whole write, so the write is sent once more without the changes it
+// is not so for, and those are dropped.
+func (s *Store) suggest(ctx context.Context, pool radosclient.Pool, updates map[string][]suggestion) {
 	for _, oid := range slices.Sorted(maps.Keys(updates)) {
 		changes := updates[oid]
 		if len(changes) == 0 {
@@ -911,21 +979,56 @@ func (s *Store) suggest(ctx context.Context, pool radosclient.Pool, updates map[
 			slog.DebugContext(ctx, "dropping index suggestions: every slot is busy", slog.String("oid", oid))
 			continue
 		}
-		w := radosclient.NewWriteOp()
-		if s.release >= denc.Tentacle {
-			w.AssertExists()
-			rgwcls.GuardBucketResharding(w, s.release)
-		}
-		rgwcls.SuggestChanges(w, changes, s.release)
 		go func() {
 			defer s.bgAIO.Release(1)
 			bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), suggestTimeout)
 			defer cancel()
-			if _, err := pool.Write(bg, oid, w, radosclient.OpFlagNone); err != nil {
+			err := s.sendSuggestions(bg, pool, oid, changes)
+			if errors.Is(err, radosclient.ErrCanceled) {
+				if changes, err = unchangedSince(bg, pool, oid, changes); err == nil && len(changes) > 0 {
+					err = s.sendSuggestions(bg, pool, oid, changes)
+				}
+			}
+			if err != nil {
 				slog.DebugContext(bg, "dir suggest failed", slog.String("oid", oid), slog.Any("error", err))
 			}
 		}()
 	}
+}
+
+func (s *Store) sendSuggestions(ctx context.Context, pool radosclient.Pool, oid string, changes []suggestion) error {
+	w := radosclient.NewWriteOp()
+	if s.release >= denc.Tentacle {
+		w.AssertExists()
+		rgwcls.GuardBucketResharding(w, s.release)
+	}
+	sent := make([]rgwcls.Suggestion, len(changes))
+	for i := range changes {
+		sent[i] = changes[i].change
+		if held := changes[i].held; held.Idx != "" {
+			w.OmapCmp(held.Idx, radosclient.CmpEQ, held.Data)
+		}
+	}
+	rgwcls.SuggestChanges(w, sent, s.release)
+	_, err := pool.Write(ctx, oid, w, radosclient.OpFlagNone)
+	return err
+}
+
+// unchangedSince are the changes for which the shard oid holds what they need.
+func unchangedSince(ctx context.Context, pool radosclient.Pool, oid string, changes []suggestion) ([]suggestion, error) {
+	var keys []string
+	for i := range changes {
+		if changes[i].held.Idx != "" {
+			keys = append(keys, changes[i].held.Idx)
+		}
+	}
+	vals, err := storedValues(ctx, pool, oid, keys)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(changes, func(c suggestion) bool {
+		return c.held.Idx != "" && !bytes.Equal(vals[c.held.Idx], c.held.Data)
+	}), nil
 }
 
 // listObjectsUnordered is list_objects_unordered
@@ -1040,7 +1143,7 @@ func (s *Store) listUnordered(ctx context.Context, rec *op.BucketRecord, start l
 		}
 	}
 	indexVer := rgwcls.EntryVer{Pool: pool.ID()}
-	updates := map[string][]rgwcls.Suggestion{}
+	updates := map[string][]suggestion{}
 	marker := start
 	var count uint32
 shards:
@@ -1056,7 +1159,7 @@ shards:
 			indexed := indexedWrite(&ent)
 			keep := true
 			if needsDiskCheck(&ent, false) {
-				if keep, err = s.checkDiskState(ctx, rec, indexVer, &ent, updates, oid); err != nil {
+				if keep, err = s.checkDiskState(ctx, rec, pool, indexVer, &ent, updates, oid); err != nil {
 					return nil, false, listPos{}, err
 				}
 			}

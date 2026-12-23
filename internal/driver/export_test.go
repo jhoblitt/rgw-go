@@ -149,6 +149,17 @@ func HoldSuggestSlotsForTest(s *Store) (release func()) {
 	return func() { s.bgAIO.Release(n) }
 }
 
+// SuggestionsDoneForTest reports whether no listing suggestion of s is under
+// way.
+func SuggestionsDoneForTest(s *Store) bool {
+	n := int64(max(s.opts.bucketIndexMaxAIO, 1))
+	if !s.bgAIO.TryAcquire(n) {
+		return false
+	}
+	s.bgAIO.Release(n)
+	return true
+}
+
 // DataPoolForTest is dataPool for the external specs.
 func (s *Store) DataPoolForTest(rule meta.PlacementRule, bucket meta.BucketID) (meta.Pool, bool) {
 	return s.dataPool(rule, bucket)
