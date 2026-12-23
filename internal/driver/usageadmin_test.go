@@ -257,7 +257,7 @@ var _ = Describe("the usage log's read and trim", func() {
 			Expect(readAll(ctx, "eve", "")).To(ConsistOf(And(HaveField("Bucket", "rp"), HaveField("Total.Ops", uint64(900)))),
 				"every record eve owns trimmed, every payer-keyed one left")
 			Expect(bytes.Count(logs.Bytes(), []byte("a round removed nothing"))).To(Equal(1))
-			Expect(logs.String()).To(ContainSubstring("72593"))
+			Expect(loggedValues(&logs)).To(ContainSubstring("72593"))
 		}, SpecTimeout(usageTimeout))
 
 		It("gives up on payer-keyed records once a round removes nothing, with one warning (tracker #72593)", func(ctx SpecContext) {
@@ -266,7 +266,7 @@ var _ = Describe("the usage log's read and trim", func() {
 			logUsagePayer(ctx, "alice", "bob", "plain", hour(1), "get_obj", 1)
 			Expect(store.TrimUsage(ctx, "bob", "", 0, math.MaxUint64)).To(Succeed())
 			Expect(trims("bob", 0)).To(Equal(1))
-			Expect(logs.String()).To(ContainSubstring("72593"))
+			Expect(loggedValues(&logs)).To(ContainSubstring("72593"))
 			Expect(logs.String()).To(ContainSubstring(driver.UsageOIDForTest(store, "bob", 0)))
 			Expect(bytes.Count(logs.Bytes(), []byte("usage trim stopped"))).To(Equal(1))
 			Expect(readAll(ctx, "bob", "")).To(HaveLen(1), "still there, as on Squid and Tentacle")
@@ -280,7 +280,7 @@ var _ = Describe("the usage log's read and trim", func() {
 			Expect(store.TrimUsage(ctx, "dan", "zzz", 0, math.MaxUint64)).To(Succeed())
 			Expect(readAll(ctx, "dan", "zzz")).To(HaveLen(1), "not trimmed by the class on Squid and Tentacle")
 			Expect(trims("dan", 0)).To(Equal(1), "the first round removed nothing")
-			Expect(logs.String()).To(ContainSubstring("58136"))
+			Expect(loggedValues(&logs)).To(ContainSubstring("58136"))
 		}, SpecTimeout(usageTimeout))
 
 		It("stops at its round cap while rounds still remove records", func(ctx SpecContext) {
@@ -292,7 +292,7 @@ var _ = Describe("the usage log's read and trim", func() {
 			Expect(trims("eve", 0)).To(Equal(driver.UsageTrimRoundsForTest(1001)), "the first read counts 1001")
 			Expect(readAll(ctx, "eve", "b")).To(ConsistOf(HaveField("Total.Ops", uint64(25))), "500, 250 and 125 trimmed")
 			Expect(bytes.Count(logs.Bytes(), []byte("usage trim stopped at its round cap"))).To(Equal(1))
-			Expect(logs.String()).NotTo(ContainSubstring("72593"))
+			Expect(loggedValues(&logs)).NotTo(ContainSubstring("72593"))
 		}, SpecTimeout(usageTimeout))
 
 		It("trims a bucket's records and every shard's without a user", func(ctx SpecContext) {

@@ -565,7 +565,7 @@ var _ = Describe("VerifyMFA", func() {
 			Expect(got[2]["msg"]).NotTo(Equal(got[0]["msg"]), "the used code's refusal says so")
 			Expect(tokens()).To(HaveLen(3))
 			for _, secret := range append(tokens(), totp(rfcStep), "3132333435363738393031323334353637383930") {
-				Expect(logs.String()).NotTo(ContainSubstring(secret))
+				Expect(loggedValues(logs)).NotTo(ContainSubstring(secret))
 			}
 		})
 	})

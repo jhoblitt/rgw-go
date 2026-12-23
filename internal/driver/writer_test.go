@@ -70,7 +70,7 @@ var _ = Describe("the write options", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(s.WriteOptionsForTest().GCMaxObjs).To(BeEquivalentTo(1))
 			Expect(buf.String()).To(ContainSubstring("rgw_gc_max_objs"))
-			Expect(buf.String()).To(ContainSubstring("80991"))
+			Expect(loggedValues(&buf)).To(ContainSubstring("80991"))
 		},
 		Entry("zero", "0"),
 		Entry("negative", "-3"),
