@@ -828,6 +828,18 @@ Every new entry adds its row to this table, in document order.
     head again before its link and, the head gone, links nothing and removes
     the entry its completion made (`linkTransition` and `dropHeadless`,
     `internal/driver/put_versioned.go`).
+  - Between two replays of one logged removal of the null version it can take
+    a later null write's entry. A replay that finds the data gone still
+    prepares and completes a DEL; that completion, stale behind the write's
+    ADD, leaves its older epoch on the entry, so the other replay's late DEL
+    applies and deletes the entry the write made, whose data is then in no
+    listing. Met on 2026-12-22 in a schedule of
+    `hack/olhsched/testdata/v43adv_a_test.go`, against the class as modelled
+    there and not on a cluster. A lifecycle pass therefore sends no removal of
+    null data that its read of the head found gone, whichever version's record
+    it acts on (`settleLogged` and `finishNullRemoval`,
+    `internal/driver/logged_removal.go`); a request's own replay still does,
+    as radosgw's does.
 - **Upstream:** [#80894](https://tracker.ceph.com/issues/80894), filed
   2026-09-26 with the same analysis, both triggers and the regression from
   8b27472bbd8; its backports are tentacle and umbrella. Our

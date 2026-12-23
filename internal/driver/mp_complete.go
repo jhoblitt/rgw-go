@@ -406,9 +406,12 @@ func (s *Store) completeLocked(ctx context.Context, up *op.Upload, ref mpRef, co
 	var cur *op.ObjectState
 	if first {
 		// Read for its replay of the key's OLH alone. A delete that logged a
-		// removal and stopped leaves it in the OLH log, and a relist gives way
-		// to a logged removal (relistBelow): if this completion's link then
-		// gives way too, no later pass lists the version it wrote.
+		// removal and stopped leaves it in the OLH log, for a lifecycle pass
+		// to carry out (settleLogged). Replayed here, it has emptied the head
+		// before writeMeta reads it. Otherwise the pass's fence or its removal
+		// could move the head's write tag between that read and the head
+		// write, whose refused compare answers success (cancelWrite): the
+		// upload would be retired with its data stored nowhere.
 		_, err = s.currentVersion(ctx, rec, key)
 	} else {
 		cur, err = s.uploadVersion(ctx, up, reg.all())

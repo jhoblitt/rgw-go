@@ -29,7 +29,7 @@ func (s *Store) FenceHeadForTest(ctx context.Context, rec *op.BucketRecord, key 
 	if err != nil {
 		return false, err
 	}
-	gone, _, err := s.fenceHead(ctx, rec, key, st)
+	_, gone, _, err := s.fenceHead(ctx, rec, key, st)
 	return gone, err
 }
 

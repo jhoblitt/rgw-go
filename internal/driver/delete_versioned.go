@@ -198,7 +198,7 @@ func (s *Store) refusedRemoval(ctx context.Context, rec *op.BucketRecord, key me
 	}
 	err := s.runRelist(ctx, rec, v, relist)
 	switch {
-	case err == nil:
+	case err == nil, errors.Is(err, errRelistGaveWay), errors.Is(err, errNullOwned):
 	case errors.Is(err, radosclient.ErrNotFound), errors.Is(err, op.ErrNoSuchKey):
 		slog.DebugContext(ctx, "a version whose removal its write tag refused was removed since; nothing to list again",
 			slog.String("version", what), slog.Any("error", err))
@@ -781,6 +781,7 @@ func (s *Store) relistBackoff(ctx context.Context, clock *relistClock, n *int) e
 // which may have left the log, waiting for it first, and compares v's data
 // entry in its link (linkEntry), and it links nothing once v's head is gone;
 // a give-way to a DEL still pending past the wait records v (recordGaveWay).
+// Every give-way answers errRelistGaveWay, for a record's reader to log.
 // ctx is the relist's context and clock the cap on its retries
 // (refusedRemoval).
 func (s *Store) relistVersion(ctx context.Context, clock *relistClock, rec *op.BucketRecord, v meta.ObjKey, olhTag []byte) error {
@@ -859,10 +860,7 @@ func (s *Store) relistVersion(ctx context.Context, clock *relistClock, rec *op.B
 		} else {
 			round++
 			err = s.relinkOrMove(ctx, idx, rec, v, olhLink{Relink: &olhRelink{head: head, pendingOK: !refuse}}, newest, next, rc)
-			switch {
-			case errors.Is(err, errRelistGaveWay):
-				return nil
-			case !errors.Is(err, errRelinkMoved):
+			if !errors.Is(err, errRelinkMoved) {
 				return err
 			}
 		}
@@ -878,10 +876,12 @@ func (s *Store) relistVersion(ctx context.Context, clock *relistClock, rec *op.B
 // a removal of that version: another delete's unlink of it has landed, its
 // replay not yet run, and a link logged after it would make every replay
 // drop the removal (applyOLHLog), undoing a delete that may have answered
-// already. The relist then links nothing and that replay removes the
-// version. The refused removal the relist answers was trimmed from the log
-// before the relist ran (finalRefusal), so any removal of the version there
-// is another writer's. Otherwise it returns the entry as read, a missing one
+// already. The relist then links nothing, answers errRelistGaveWay, and that
+// replay removes the version; where the delete stopped before its replay, a
+// reader of the version's record settles the removal before its relist
+// (settleLogged). The refused removal the relist answers was trimmed from
+// the log before the relist ran (finalRefusal), so any removal of the version
+// there is another writer's. Otherwise it returns the entry as read, a missing one
 // as its key with no value, for the link to compare unchanged
 // (olhRelink.olh), so that an unlink landing after this read refuses the link
 // and the relist's next round finds its removal.
@@ -946,8 +946,9 @@ func (s *Store) relinkOLHEntry(ctx context.Context, rec *op.BucketRecord, key me
 // version it would link, reads the listing again after the OLH entry, and
 // compares that entry (relinkOrMove): a round whose demoted version another
 // delete is removing goes on to the next, which no longer lists it, and one
-// whose null data another delete is removing ends the relist. The same holds
-// for a removal between its prepare and its index completion, which each
+// whose null data another delete is removing ends the relist with
+// errRelistGaveWay, as errNullOwned ends one a null write's link overtook. The
+// same holds for a removal between its prepare and its index completion, which each
 // link waits for and then gives way to, comparing the data entry of the
 // version it links (linkEntry); the null data's give-way to a DEL still
 // pending past the wait records the null version, and a link of the null
@@ -1024,8 +1025,8 @@ func (s *Store) relistNull(ctx context.Context, clock *relistClock, rec *op.Buck
 		case marker, newest == nil, listsBefore(dn, *newest):
 		default:
 			err = s.relistBelow(ctx, clock, rec, key, guard, first, newest, relinkCheck{own: true, w: rw})
-			if err == nil || errors.Is(err, errNullOwned) {
-				return nil
+			if err == nil || errors.Is(err, errNullOwned) || errors.Is(err, errRelistGaveWay) {
+				return err
 			}
 		}
 		if err == nil {
@@ -1034,7 +1035,7 @@ func (s *Store) relistNull(ctx context.Context, clock *relistClock, rec *op.Buck
 			case err == nil && demoted:
 				continue
 			case err == nil, errors.Is(err, errRelistGaveWay) && !demoted:
-				return nil
+				return err
 			case errors.Is(err, errRelistGaveWay):
 				// Another delete's removal of the version the marker demoted is
 				// pending: the next round, which no longer lists it, looks past it.
@@ -1255,7 +1256,7 @@ func (s *Store) relistBelow(ctx context.Context, clock *relistClock, rec *op.Buc
 		case err != nil:
 			return err
 		case removed:
-			return nil
+			return fmt.Errorf("%s: %w", versionName(rec, key), errRelistGaveWay)
 		}
 		if above != nil {
 			_, still, lerr := s.listEntry(ctx, rec, indexToObjKey(above.Key), *above)
@@ -1302,9 +1303,9 @@ var errBelowGone = fmt.Errorf("%w: the newer version it would go below is no lon
 // belowEntry is relistBelow's read, after its reset, of key's data entry
 // (linkEntry) and then its head (versionStored), returning the entry for the
 // link to compare, or nil with what the relist answers: nil for a version
-// gone or headless, or whose removal it gave way to, recorded as
-// recordGaveWay says under rc's OLH tag or, for the null version, the one
-// of the head guard's round read; any read's failure otherwise.
+// gone or headless; errRelistGaveWay for one whose removal it gave way to,
+// recorded as recordGaveWay says under rc's OLH tag or, for the null version,
+// the one of the head guard's round read; any read's failure otherwise.
 func (s *Store) belowEntry(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, guard *olhRelink, rc relinkCheck) (*rgw.BIEntry, error) {
 	entry, err := s.linkEntry(ctx, s.newOLHIndex(rec, key), key, rc.w)
 	switch {
@@ -1312,7 +1313,7 @@ func (s *Store) belowEntry(ctx context.Context, rec *op.BucketRecord, key meta.O
 		return nil, nil
 	case errors.Is(err, errRemovalUnderway):
 		s.recordGaveWay(ctx, rec, key, err, rc.recordTag(guard))
-		return nil, nil
+		return nil, fmt.Errorf("linking %s: %w: %w", versionName(rec, key), errRelistGaveWay, err)
 	case err != nil:
 		return nil, fmt.Errorf("reading the index entry of %s before listing it again: %w", versionName(rec, key), err)
 	}

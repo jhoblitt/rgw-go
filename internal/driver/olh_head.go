@@ -474,7 +474,8 @@ func (s *Store) followOLH(ctx context.Context, head *op.ObjectState, update func
 // landed, and 0 when the replay wrote nothing; a tail that did not finish
 // comes with the last epoch and an olhTailError naming the step left.
 //
-// A removal expectTag refuses (errRemovalRefused, olhIndex) does not stop the
+// A removal expectTag refuses, or the tag a record's reader holds null
+// removals to (bucketOLHIndex.nullGuard; errRemovalRefused), does not stop the
 // replay: it is passed over, and once the head op and the clear or trim have
 // landed the refusal is returned, with the last epoch. A head op that fails
 // returns its own error alone: another writer's guard refused it, and the
@@ -580,6 +581,11 @@ func (s *Store) applyOLHLog(ctx context.Context, idx olhIndex, head *op.ObjectSt
 		}
 	}
 	removals = slices.DeleteFunc(removals, func(r rgw.OLHLogEntry) bool { return linkedLater[r.Key.Instance] })
+	if b, ok := idx.(*bucketOLHIndex); ok && b.nullGuard != nil && slices.ContainsFunc(removals, func(r rgw.OLHLogEntry) bool {
+		return r.Key.Instance == "" && !b.judged[r.OpTag]
+	}) {
+		return 0, nil, fmt.Errorf("replaying the olh log of %s: %w", what, errRemovalUnjudged)
+	}
 	if link {
 		target := meta.OLHInfo{Target: meta.Obj{Bucket: head.Bucket.Info.Bucket, Key: indexToObjKey(cur)}, Removed: deleteMarker}
 		w.SetXattr(meta.AttrOLHInfo, encodeAt(target, s.release))
@@ -595,7 +601,14 @@ func (s *Store) applyOLHLog(ctx context.Context, idx olhIndex, head *op.ObjectSt
 			guard = expectTag
 		}
 		key := indexToObjKey(e.Key)
-		err := idx.removeInstance(ctx, key, guard, !own)
+		gone := false
+		if b, ok := idx.(*bucketOLHIndex); ok && b.nullGuard != nil && key.Instance == "" {
+			guard, gone = b.nullGuard, b.nullGone
+		}
+		var err error
+		if !gone {
+			err = idx.removeInstance(ctx, key, guard, !own)
+		}
 		switch {
 		case err == nil, errors.Is(err, radosclient.ErrNotFound), errors.Is(err, op.ErrNoSuchKey):
 			nullTaken = nullTaken || key.Instance == ""
