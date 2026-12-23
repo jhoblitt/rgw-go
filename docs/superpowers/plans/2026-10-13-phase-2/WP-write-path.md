@@ -2136,6 +2136,155 @@ branch.
 - **s3-tests (PP-19):** none: no S3 request stops a gateway between a head and its link.
 - **Depends on:** WP-33 merged. **PR:** one. **Brief:** about 20 lines.
 
+### Task WP-45: a completion that lost its lock does not answer 200
+
+Found on 2026-12-22 by WP-44 and its review, on the emulator at both releases, on main too. It
+loses acknowledged data, so it goes before other new work.
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `completeLocked` and `replayRecorded` (`internal/driver/mp_complete.go`), `doWriteMeta`
+  (`internal/driver/headwrite.go`), `linkVersion` (`internal/driver/put_versioned.go`), `setOLH`'s
+  use of `versionTaken` (`internal/driver/olh.go`); their specs; `docs/differences.md`;
+  `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: an acknowledged object without its data.
+- **Why,** mechanism only:
+  - A completion holds its lock for `rgw_mp_lock_max_time` from `renewAndRecord` and never looks
+    again. One that stalls past it before its index prepare or its head write lands a head over
+    parts an abort freed, and answers 200, in a versioned bucket or not. The abort reads the record
+    and finds no head, and does not count the recorded completion's own pending op.
+  - One that stalls between its index completion and its link has its version removed by the abort.
+    Its link meets ENOENT, `versionTaken` takes the missing entry and head for a delete's work, and
+    the completion answers 200 for a version that does not exist.
+  - An outage is enough: the data pool's PG blocks past the lock's term, the client gives up and
+    aborts, and the head write lands when the PG recovers. In an unversioned bucket that head
+    replaces a good object.
+- **Check first:** a null write that pauses after its index prepare while its key loses its last
+  other version. By source its op then sits on an entry behind no version marker, where no abort
+  sees it, so an abort would free parts that the write may name. Reproduce it on the emulator at
+  both releases. If it holds, it is part of this task, as another completion that stalled unseen.
+- **Behaviour:**
+  1. After its head write lands, and before the replaced object's tails are queued or its index
+     entry is completed, a completion asserts its own hold of the lock on the meta object. Reason
+     for the order: an abort that takes the lock later finds the head. It keeps the parts of an
+     unversioned or null one, and removes a version no link of which landed, whose link
+     behaviour 4 then fails.
+  2. A hold that is gone (ENOENT, EBUSY) answers a retryable error. The completion removes its own
+     head and cancels its prepare, unless another completion has taken the head over: one that took
+     the lapsed lock finds the head through the record, and answers 200 for it with the write tag
+     unchanged. So the tag alone does not guard the undo: in the review's prototype it removed an
+     object the second completion had acknowledged. The undo also asserts the object version its
+     head write returned, and a replay (`replayRecorded`) moves that version before it links or
+     answers, in an op that compares the tag. An undo that is refused leaves the head, the entry and
+     the parts. It queues no part in any case: whoever holds the upload now owns them.
+  3. An assertion with an unknown outcome removes nothing and links nothing. The record lets a retry
+     finish.
+  4. A completion's link refused with ENOENT is a failure, never `versionTaken`'s success, for a
+     named version: no client knows its id yet, so no delete can have named it.
+  5. In an unversioned bucket the replaced object is already gone once the head lands. The same
+     assertion just before the head write narrows that; the task says what is left.
+  6. An ordinary completion costs at most one RADOS operation more, and a replay one more, the op
+     that moves the version. The task may skip it while little of the term has passed, if a clock
+     that steps or a suspended host cannot fool it.
+- **Specs:** both releases, versioned, null and unversioned: a completion paused before each of its
+  writes, an abort whole in the pause, then a second completion in the pause; a completion paused
+  before its assertion, a second one resumed against it at each op, with every 200 read back; a
+  write of a null version paused while its key loses its last other version; the assertion failing
+  each way; the operations counted. Deliberate breaks: the assertion dropped, placed before the head
+  write only, the undo queueing the parts, the undo without its tag compare; the undo without its
+  version compare; a replay that does not move the version.
+- **s3-tests (PP-19):** none: no S3 request stalls a gateway.
+- **Exclusions and registry:** in `docs/differences.md`, what "AbortMultipartUpload leaves a
+  completed upload's parts alone" says holds until this task; in the registry, "radosgw's
+  CompleteMultipartUpload does not keep its lock past rgw_mp_lock_max_time" gains the abort that
+  takes the lapsed lock.
+- **Depends on:** WP-44 merged. **PR:** one. **Brief:** about 25 lines.
+
+### Task WP-46: a completion whose link is refused keeps the parts of its upload
+
+Found on 2026-12-22 by WP-44's review, on main too. It loses acknowledged data in a fleet that
+mixes gateways, so it goes before other new work.
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `removeFailedVersion`, `removeUnlinkedVersion` (`internal/driver/olh.go`), `linkVersion`
+  (`internal/driver/put_versioned.go`), `internal/driver/mp_complete.go`; their specs;
+  `docs/differences.md`.
+- **Security boundary:** yes: an acknowledged object without its data.
+- **Why,** mechanism only:
+  - A completion writes its version's head and its link is refused: by an If-None-Match or If-Match
+    that another write voided (412), or because an abort of another upload ended its op (WP-44,
+    503). rgw-go removes the version and queues its tails, which are the parts of an upload that
+    still stands, and leaves the completion's record on it.
+  - The client may complete that upload again, as S3 allows after a 412 and a 503 asks for. rgw-go
+    then finds a record without a head and answers 500 until the upload is aborted.
+  - A radosgw reads no record and checks no part's object. A retry of its shape answered 200 and
+    listed the object, over a part the GC then removed, on the emulator at both releases, after the
+    503 of an ended op.
+- **Behaviour:**
+  1. Removing a version whose own completion's link was refused queues none of its parts. They stay
+     the upload's.
+  2. Once the version's entry and head are gone and no link of it can land, the record goes too, so
+     a retry on either gateway completes the upload. The record is removed only while it is the
+     completion's own, in an op that compares its tag: the completion's lock may have lapsed, and
+     the record may be a later completion's.
+  3. A stop at any write leaves an upload that a retry or an abort ends, with nothing lost.
+  4. An abort of that upload still frees every part.
+  5. A plain PutObject or CopyObject still queues its own tails.
+- **Specs:** both releases: the 412 race, then a retry with and without the condition; the same
+  after an op ended by another upload's abort; a stop at each write; a radosgw-shaped retry; a later
+  completion's record in place before the removal; an abort instead of a retry. Deliberate breaks:
+  the tails queued; the record kept; the record removed before the head; the record removed without
+  its compare.
+- **s3-tests (PP-19):** none: the race needs a write between a head and its link.
+- **Exclusions and registry:** `docs/differences.md`, "rgw-go removes the instance a failed versioned
+  write made", and the abort entry's sentence on a completion whose op it ended.
+- **Depends on:** WP-44 merged; before or after WP-45, whose undo follows the same rule. **PR:** one.
+  **Brief:** about 25 lines.
+
+### Task WP-47: an abort that cannot tell what a write names keeps the upload
+
+Found on 2026-12-22 by WP-44's review.
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `otherVersions` (`internal/driver/mp_abort.go`), `standingCleanup`, `readKeyVersions`
+  (`internal/driver/mp_cleanup.go`); their specs; `docs/differences.md`.
+- **Security boundary:** yes: what an abort frees.
+- **Why,** mechanism only:
+  - An abort of an upload with a completion record keeps the parts while a write of the key is
+    prepared: one ordinary PutObject in flight, or any op on the null version. It then removes the
+    meta object and the parts' entries and answers 204, so the parts leak for good, with nothing
+    left for lifecycle or a bucket delete to find. Keeping the data is right. Giving up the only
+    record of it is not needed.
+  - An op of a null write that stopped is dropped by a listing only while the key has no other
+    version. Once it has one, the op is on an instance entry that no listing reads, and every such
+    abort of the key leaks, whatever the op's age.
+  - Three other dead ops keep the parts whatever their age: a write's and a removal's on a version
+    that stands, as an attribute write that stopped leaves, and a write's beside a removal's on one
+    entry. At 30 days old, with a listing between, the abort answered 204 and all the upload's
+    objects stayed, on the emulator at both releases.
+- **Behaviour:**
+  1. Where a pending op is the only reason to keep the parts, the abort answers 503, and the meta
+     object, the parts' entries and the record stay. The unlinked version may already be gone.
+  2. A later abort, a client's or lifecycle's, frees them once the op ended or is past the tag
+     timeout, or, for the ops of behaviour 3, once what the task states there holds.
+  3. Some dead ops no abort can end: any on the null version, whose head needs no link; one on a
+     version that has a head or an entry that exists; and a write's beside a removal's on one entry.
+     For each the task says what drops it, or why an op past the tag timeout there can name no part,
+     or keeps today's leak past a stated age. The 503 is never for ever.
+  4. An indexless bucket keeps today's behaviour. A completion's retry still answers its 200.
+  5. A bucket delete aborts the bucket's uploads (`abortMultiparts`) and fails with the first error
+     but a missing or standing upload's. So it answers the abort's 503, the bucket stays, and the
+     uploads listed after that one are not aborted. It succeeds once the abort does, so the same
+     bound holds for it. The admin bucket removal with purge and lifecycle's abort meet the 503 too:
+     the task says what each does.
+- **Specs:** both releases: a young op, then the abort repeated after it ended and after the
+  timeout; a null op, live and dead, on a key with a version and without; each other op of behaviour
+  3, live and dead; the bucket deleted while the op is young, which answers 503, and afterwards.
+  Deliberate breaks: the meta object removed; the 503 for a dead op.
+- **s3-tests (PP-19):** none: no S3 request holds a write between its prepare and its head.
+- **Exclusions and registry:** `docs/differences.md`, "AbortMultipartUpload leaves a completed
+  upload's parts alone".
+- **Depends on:** WP-44 merged. **PR:** one. **Brief:** about 15 lines.
+
 ## Order
 
 Everything starts after the index's deferred benchmark run and the shared tasks it names.
@@ -2161,6 +2310,8 @@ Everything starts after the index's deferred benchmark run and the shared tasks 
 | late | WP-39, WP-40 | WP-37 and WP-38 merged; WP-31 merged |
 | late | WP-41 | WP-36 merged |
 | late | WP-42, WP-43, WP-44 | WP-33 merged |
+| next, before other new work | WP-45, WP-46 | WP-44 merged |
+| late | WP-47 | WP-44 merged |
 
 - Wave 1 is wider than the subagent budget allows at once; the controller starts WP-10 (a),
   WP-1 and WP-16, which unblock the most.
