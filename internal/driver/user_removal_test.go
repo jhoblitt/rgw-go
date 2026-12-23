@@ -11,12 +11,14 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/onsi/gomega/types"
 
 	"github.com/jhoblitt/rgw-go/internal/cls/version"
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
 )
 
@@ -510,6 +512,32 @@ var _ = Describe("taking a user's keys away", func() {
 			}
 			rename := func(u *meta.UserInfo) { u.DisplayName = "Alice" }
 
+			It("takes no more of the user's indexes once the client has gone", func(ctx SpecContext) {
+				create(ctx, s)
+				client, leave := context.WithCancel(ctx)
+				defer leave()
+				step("after a write", keysNS, "AKONE", leave)
+				err := s.RemoveUser(client, get(ctx, s, alice))
+				Expect(err).To(MatchError(context.Canceled))
+				Expect(strings.Count(err.Error(), context.Canceled.Error())).To(Equal(1), "%v", err)
+				Expect(names(keysNS, "AKTWO")).To(Equal("alice"))
+				Expect(s.RemoveUser(ctx, get(ctx, s, alice))).To(Succeed())
+				gone()
+			})
+
+			It("puts back no index of a key the user gained since the removal's read and drops while a refused removal puts them back", func(ctx SpecContext) {
+				create(ctx, s)
+				var dropped *bool
+				step("write", uidNS, "alice", func() {
+					change(ctx, other, alice, give("AKNEW", true))
+					dropped = step("write", holdersNS, "AKNEW", func() { change(ctx, other, alice, drop("AKNEW")) })
+				})
+				Expect(s.RemoveUser(ctx, get(ctx, s, alice))).To(MatchError(op.ErrConcurrentModification))
+				Expect(dropped).To(HaveValue(BeTrue()))
+				Expect(disagree()).To(BeEmpty())
+				works()
+			})
+
 			DescribeTable("leaves every index and holder entry with the user who holds the key, whatever comes in at whatever step of a removal",
 				func(ctx SpecContext, comes func(ctx context.Context) error) {
 					ran := 0
@@ -657,6 +685,7 @@ var _ = Describe("taking a user's keys away", func() {
 					Expect(ran).To(BeTrue())
 					gone()
 					Expect(names(ns, oid)).To(BeEmpty())
+					Expect(f.logs.String()).NotTo(ContainSubstring("does not name the user written"))
 				},
 				Entry("an access key's", keysNS, "AKNEW", give("AKNEW", true), false),
 				Entry("a Swift key's", swiftNS, "alice:new", func(u *meta.UserInfo) {
@@ -676,10 +705,187 @@ var _ = Describe("taking a user's keys away", func() {
 					Expect(s.RemoveUser(ctx, &op.UserRecord{Info: meta.UserInfo{UserID: alice}})).To(Succeed())
 				})
 				step("after a write", keysNS, "AKNEW", leave)
-				Expect(other.PutUser(client, rec, op.PutUserOptions{IfVersion: &rec.Version})).To(MatchError(context.Canceled))
+				Expect(other.PutUser(client, rec, op.PutUserOptions{IfVersion: &rec.Version})).To(Succeed())
 				Expect(*removed).To(BeTrue())
 				gone()
 				Expect(names(keysNS, "AKNEW")).To(BeEmpty())
+			})
+
+			// removedAt has other remove alice whole at the first op of kind on
+			// ns/oid, then runs then.
+			removedAt := func(ctx context.Context, kind, ns, oid string, then func()) *bool {
+				return step(kind, ns, oid, func() {
+					Expect(other.RemoveUser(ctx, &op.UserRecord{Info: meta.UserInfo{UserID: alice}})).To(Succeed())
+					then()
+				})
+			}
+			newEmail := func(u *meta.UserInfo) { u.Email = "new@example.com" }
+
+			DescribeTable("leaves nothing claimed for a user removed while a write of the user claims, however the write ends",
+				func(ctx SpecContext, kind, ns, oid string, edit func(*meta.UserInfo), then func(ctx context.Context, leave func()), ends types.GomegaMatcher) {
+					create(ctx, other)
+					client, leave := context.WithCancel(ctx)
+					defer leave()
+					ran := removedAt(ctx, kind, ns, oid, func() { then(ctx, leave) })
+					err := try(client, s, alice, edit)
+					Expect(*ran).To(BeTrue())
+					Expect(err).To(ends)
+					Expect(disagree()).To(BeEmpty())
+					gone()
+					for _, key := range []string{"AKONE", "AKNEW"} {
+						Expect(try(ctx, other, bob, give(key, true))).To(Succeed(), key)
+					}
+				},
+				Entry("refused as the user has changed", "write", holdersNS, "AKOFF", rename,
+					func(context.Context, func()) {}, MatchError(op.ErrConcurrentModification)),
+				Entry("refused an email another user takes meanwhile", "write", holdersNS, "AKOFF", newEmail,
+					func(ctx context.Context, _ func()) { Expect(try(ctx, other, bob, newEmail)).To(Succeed()) }, MatchError(op.ErrEmailExists)),
+				Entry("its client gone during the claims", "write", holdersNS, "AKOFF", rename,
+					func(_ context.Context, leave func()) { step("write", holdersNS, "AKTWO", leave) }, MatchError(context.Canceled)),
+				Entry("its client gone before the user's write", "write", holdersNS, "AKOFF", rename,
+					func(_ context.Context, leave func()) { step("write", uidNS, "alice", leave) }, MatchError(op.ErrConcurrentModification)),
+				Entry("its client gone after the email's claim", "write", emailNS, "new@example.com", newEmail,
+					func(_ context.Context, leave func()) { step("after a write", emailNS, "new@example.com", leave) }, MatchError(context.Canceled)),
+				Entry("the user's write failing", "write", holdersNS, "AKOFF", rename,
+					func(context.Context, func()) { c.FailNextWrite(rookMetaPool, uidNS, "alice", syscall.EIO) }, MatchError(op.ErrUnknown)),
+				Entry("its client gone once it has made an inactive key's entry again", "after a write", uidNS, "alice", give("AKNEW", false),
+					func(_ context.Context, leave func()) { step("after a write", holdersNS, "AKNEW", leave) }, Succeed()),
+				Entry("its client gone once it has made the email's index again", "after a write", uidNS, "alice", newEmail,
+					func(_ context.Context, leave func()) { step("after a write", emailNS, "new@example.com", leave) }, Succeed()),
+			)
+
+			DescribeTable("leaves nothing claimed for a removed user by a write refused an email, whatever it knew of the user",
+				func(ctx SpecContext, stored bool) {
+					create(ctx, other)
+					change(ctx, other, bob, newEmail)
+					var ran *bool
+					if stored {
+						c.Object(rookMetaPool, uidNS, "alice").Xattrs = nil
+						ran = removedAt(ctx, "write", holdersNS, "AKOFF", func() {})
+					}
+					rec := get(ctx, other, alice)
+					newEmail(&rec.Info)
+					if !stored {
+						Expect(other.RemoveUser(ctx, get(ctx, other, alice))).To(Succeed())
+					}
+					Expect(other.PutUser(ctx, rec, op.PutUserOptions{IfVersion: &rec.Version})).To(MatchError(op.ErrEmailExists))
+					Expect(ran).To(Or(BeNil(), HaveValue(BeTrue())))
+					gone()
+					Expect(disagree()).To(BeEmpty())
+				},
+				Entry("a user stored without a version", true),
+				Entry("a user already gone when it reads the user", false),
+			)
+
+			DescribeTable("finishes a write of a user whose client leaves once the user is written",
+				func(ctx SpecContext, kind, ns, oid string) {
+					create(ctx, other)
+					client, leave := context.WithCancel(ctx)
+					defer leave()
+					Expect(client.Err()).NotTo(HaveOccurred())
+					step(kind, ns, oid, leave)
+					Expect(try(client, s, alice, func(u *meta.UserInfo) {
+						newEmail(u)
+						give("AKNEW", true)(u)
+						drop("AKONE")(u)
+						u.SwiftKeys = map[string]meta.AccessKey{"alice:new": {ID: "alice:new", Secret: "s", Active: true}}
+					})).To(Succeed())
+					Expect(client.Err()).To(HaveOccurred())
+					Expect(disagree()).To(BeEmpty())
+				},
+				Entry("before the user's write", "write", uidNS, "alice"),
+				Entry("after the user's write", "after a write", uidNS, "alice"),
+				Entry("at a gained key's index", "write", keysNS, "AKNEW"),
+				Entry("at a dropped key's index", "write", keysNS, "AKONE"),
+				Entry("at a dropped key's holder entry", "write", holdersNS, "AKONE"),
+			)
+
+			It("keeps the entry of a key of a user made again while a write looks at a claim once more", func(ctx SpecContext) {
+				create(ctx, other)
+				var again *bool
+				ran := removedAt(ctx, "after a write", uidNS, "alice", func() {
+					step("after a write", holdersNS, "AKNEW", func() {
+						again = step("read", holdersNS, "AKNEW", func() {
+							create(ctx, other)
+							change(ctx, other, alice, give("AKNEW", true))
+						})
+					})
+				})
+				Expect(try(ctx, s, alice, give("AKNEW", true))).To(Succeed())
+				Expect(*ran).To(BeTrue())
+				Expect(again).To(HaveValue(BeTrue()))
+				works()
+				Expect(disagree()).To(BeEmpty())
+			})
+
+			It("leaves the claims of a write that failed to make a user to the next one that makes the user", func(ctx SpecContext) {
+				u := meta.NewUserInfo()
+				u.UserID, u.Email = alice, "alice@example.com"
+				give("AKONE", true)(&u)
+				c.FailNextWrite(rookMetaPool, uidNS, "alice", syscall.EIO)
+				Expect(s.PutUser(ctx, &op.UserRecord{Info: u}, op.PutUserOptions{Exclusive: true})).To(MatchError(op.ErrUnknown))
+				Expect([]string{names(holdersNS, "AKONE"), names(emailNS, "alice@example.com")}).To(HaveEach("alice"))
+				Expect(try(ctx, other, bob, give("AKONE", true))).To(MatchError(op.ErrKeyExists))
+				create(ctx, other)
+				works()
+			})
+
+			It("keeps the email of a user made again whose claim a removal's last look takes before the user is written", func(ctx SpecContext) {
+				create(ctx, s)
+				claimed, removed, made := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				step("after a write", uidNS, "alice", func() {
+					step("write", uidNS, "alice", func() {
+						close(claimed)
+						<-removed
+					})
+					go func() {
+						defer GinkgoRecover()
+						defer close(made)
+						create(ctx, other)
+					}()
+					Eventually(claimed).WithTimeout(longest).Should(BeClosed())
+				})
+				err := s.RemoveUser(ctx, get(ctx, s, alice))
+				Expect(names(emailNS, "alice@example.com")).To(BeEmpty(), "the removal took the claim")
+				close(removed)
+				Expect(err).NotTo(HaveOccurred())
+				Eventually(made).WithTimeout(longest).Should(BeClosed())
+				works()
+				Expect(disagree()).To(BeEmpty())
+			})
+
+			It("makes no index of an email a later write of the user has dropped, or another user has taken, since the claim", func(ctx SpecContext) {
+				create(ctx, other)
+				for _, taken := range []bool{false, true} {
+					rec := get(ctx, s, alice)
+					rec.Info.Email = "new@example.com"
+					ran := step("after a write", uidNS, "alice", func() {
+						Expect(try(ctx, other, alice, func(u *meta.UserInfo) { u.Email = fmt.Sprintf("%v@example.com", taken) })).To(Succeed())
+						Expect(names(emailNS, "new@example.com")).To(BeEmpty())
+						if taken {
+							Expect(try(ctx, other, bob, newEmail)).To(Succeed())
+						}
+					})
+					Expect(s.PutUser(ctx, rec, op.PutUserOptions{IfVersion: &rec.Version})).To(Succeed())
+					Expect(*ran).To(BeTrue())
+					Expect(disagree()).To(BeEmpty())
+				}
+				Expect(names(emailNS, "new@example.com")).To(Equal("bob"))
+				Expect(f.logs.String()).To(ContainSubstring("email's index does not name the user written"))
+			})
+
+			It("leaves nothing claimed for a removed user by a write whose Swift key's index is written and not answered for", func(ctx SpecContext) {
+				create(ctx, other)
+				ran := removedAt(ctx, "write", swiftNS, "alice:new", func() {
+					c.Put(rookMetaPool, swiftNS, "alice:new", encode(meta.UID("alice")))
+					c.FailNextWrite(rookMetaPool, swiftNS, "alice:new", syscall.ETIMEDOUT)
+				})
+				Expect(try(ctx, s, alice, func(u *meta.UserInfo) {
+					u.SwiftKeys["alice:new"] = meta.AccessKey{ID: "alice:new", Secret: "s", Active: true}
+				})).To(MatchError(radosclient.ErrTimedOut))
+				Expect(*ran).To(BeTrue())
+				gone()
+				Expect(names(swiftNS, "alice:new")).To(BeEmpty())
 			})
 
 			It("leaves nothing claimed when a second removal finishes while a refused one puts the keys back", func(ctx SpecContext) {

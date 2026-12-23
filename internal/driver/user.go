@@ -214,18 +214,22 @@ func activeKeys(m map[string]meta.AccessKey) map[string]bool {
 // the uid object, each of the record's access keys is claimed in rgw-go's
 // key holder index (claimKey), a key the write gains being refused where
 // another user holds it, and a new email's index object is claimed
-// (claimEmail); after the indexes, each key the stored record held that the
+// (claimEmail); after the uid object, each is looked at again (recheckClaim,
+// recheckEmail); after the indexes, each key the stored record held that the
 // new one drops is released (releaseIndex). A write that fails after a claim
-// leaves the claim, which names the user and is its own to a retry, unless
-// the user is gone (releaseRemoved). What the write gains and drops is told
-// from the stored record, read again past the cache unless the cached one is at
-// opts.IfVersion, which the write checks.
+// leaves the claim, which names the user and is its own to a retry; one of a
+// user that was stored releases what it claimed when the user is gone
+// (releaseRemoved). What the write gains and drops is told from the stored
+// record, read again past the cache unless the cached one is at opts.IfVersion,
+// which the write checks. From the uid object's write on, a client that leaves
+// does not stop the write, as it does not stop radosgw's.
 func (s *Store) PutUser(ctx context.Context, rec *op.UserRecord, opts op.PutUserOptions) error {
 	id := rec.Info.UserID
 	var old *meta.UserInfo
+	checked := opts.IfVersion != nil && opts.IfVersion.Ver != 0
 	if !opts.Exclusive {
 		cur, err := s.GetUser(ctx, id)
-		if checked := opts.IfVersion != nil && opts.IfVersion.Ver != 0; !checked || err != nil || cur.Version != *opts.IfVersion {
+		if !checked || err != nil || cur.Version != *opts.IfVersion {
 			cur, err = s.getUserUncached(ctx, id)
 		}
 		switch {
@@ -245,6 +249,15 @@ func (s *Store) PutUser(ctx context.Context, rec *op.UserRecord, opts op.PutUser
 	if err := s.checkKeys(ctx, id, rec.Info.AccessKeys, oldKeys, s.keyIndexObj); err != nil {
 		return err
 	}
+	// The claims of a write that makes the user stay when it fails: no removal
+	// took the user from it, and another write that makes the same user may
+	// have found them its own.
+	release := old != nil || checked
+	defer func() {
+		if release {
+			s.releaseRemoved(ctx, rec.Info)
+		}
+	}()
 	var gained []string
 	for _, key := range slices.Sorted(maps.Keys(rec.Info.AccessKeys)) {
 		if !gainsKey(old, key, rec.Info.AccessKeys[key]) {
@@ -285,17 +298,25 @@ func (s *Store) PutUser(ctx context.Context, rec *op.UserRecord, opts op.PutUser
 	if opts.WriteVersion.Tag != "" {
 		v.write = opts.WriteVersion
 	}
+	// A user's write abandoned to a client that leaves may land all the same,
+	// and what follows it has to follow: a gained key without its index does not
+	// work, and nothing later releases the index of one dropped.
+	if err := ctx.Err(); err != nil {
+		return mapUserErr(err)
+	}
+	ctx = context.WithoutCancel(ctx)
 	data := encodeAt(meta.UserObject{UID: meta.UID(id.String()), Info: rec.Info}, s.release)
 	mtime, err := s.sysobj.write(ctx, s.userObj(id), data, rec.Attrs, opts.Exclusive, opts.Mtime, v)
 	if err != nil {
-		if errors.Is(err, radosclient.ErrCanceled) {
-			s.releaseRemoved(ctx, rec.Info)
-		}
 		return mapUserErr(err)
 	}
 	rec.Version, rec.Mtime = v.read, mtime
+	release = overwriteEmail != nil
 	for _, key := range gained {
 		s.recheckClaim(ctx, id, key)
+	}
+	if newEmail && overwriteEmail == nil {
+		s.recheckEmail(ctx, id, rec.Info.Email)
 	}
 
 	// complete
@@ -307,14 +328,8 @@ func (s *Store) PutUser(ctx context.Context, rec *op.UserRecord, opts op.PutUser
 	// claimed before the uid object, and is written here only over another
 	// user's, as opts.SharedEmail lets.
 	link := encodeAt(meta.UID(id.String()), s.release)
-	indexed := overwriteEmail != nil
-	defer func() {
-		if indexed {
-			s.releaseRemoved(ctx, rec.Info)
-		}
-	}()
 	putIndex := func(o sysObj) error {
-		indexed = true
+		release = true
 		if _, err := s.sysobj.write(ctx, o, link, nil, opts.Exclusive, time.Time{}, nil); err != nil {
 			return mapUserErr(err)
 		}
@@ -576,7 +591,10 @@ func (s *Store) recheckClaim(ctx context.Context, id meta.UserID, key string) {
 		}
 	}
 	if created {
-		err = s.releaseDropped(ctx, id, key)
+		err = s.releaseDropped(ctx, o, id, func(u meta.UserInfo) bool {
+			_, held := u.AccessKeys[key]
+			return held
+		})
 	}
 	if err == nil && holder != (meta.UserID{}) && holder != id {
 		err = fmt.Errorf("the entry names user %s", holder)
@@ -588,20 +606,42 @@ func (s *Store) recheckClaim(ctx context.Context, id meta.UserID, key string) {
 	}
 }
 
-// releaseDropped releases key's entry, which recheckClaim created for
-// user id, when the user, read past the cache, no longer holds the key.
-func (s *Store) releaseDropped(ctx context.Context, id meta.UserID, key string) error {
+// recheckEmail is recheckClaim for the index of email, which the write of user
+// id claimed. A release that found the user gone takes a claim it meets, and
+// the claim of a write that makes the user again may be one: nothing tells it
+// from what the removed user left until the user is written.
+func (s *Store) recheckEmail(ctx context.Context, id meta.UserID, email string) {
+	o := s.emailIndexObj(email)
+	holder, _, err := s.readIndexOwner(ctx, o)
+	switch {
+	case errors.Is(err, op.ErrNoSuchUser):
+		err = s.createEmailIndex(ctx, o, id)
+		if err == nil {
+			err = s.releaseDropped(ctx, o, id, func(u meta.UserInfo) bool { return lowerASCII(u.Email) == lowerASCII(email) })
+		}
+	case err == nil && (holder.User == nil || *holder.User != id):
+		err = fmt.Errorf("the index names %s", holder)
+	}
+	if err != nil {
+		slog.WarnContext(ctx, "a new email's index does not name the user written",
+			slog.String("pool", o.pool.String()), s.sysobj.hidden.attr(o.pool, o.oid),
+			slog.String("user", id.String()), slog.Any("error", err))
+	}
+}
+
+// releaseDropped releases o, an index object recheckClaim or recheckEmail
+// created for user id, when the user, read past the cache, no longer holds what
+// it is the index of.
+func (s *Store) releaseDropped(ctx context.Context, o sysObj, id meta.UserID, held func(meta.UserInfo) bool) error {
 	rec, err := s.getUserUncached(ctx, id)
 	gone := errors.Is(err, op.ErrNoSuchUser)
 	if err != nil && !gone {
 		return err
 	}
-	if !gone {
-		if _, held := rec.Info.AccessKeys[key]; held {
-			return nil
-		}
+	if !gone && held(rec.Info) {
+		return nil
 	}
-	return s.releaseIndex(ctx, s.keyHolderObj(key), id, gone)
+	return s.releaseIndex(ctx, o, id, gone)
 }
 
 // releaseIndex removes o, the index object of an access key, a Swift key or an

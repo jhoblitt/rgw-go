@@ -967,10 +967,14 @@ review and verified against the tree.
 
     Once the user is gone, the removal looks at each index and holder entry
     again, since a write of the user may have made one after the removal took
-    it. So does a write that finds the user gone, when it is refused or once
-    it has written an index. Each is released only when the user, read past the
-    cache after it, is still gone, so a user made again keeps its keys. radosgw
-    leaves such an index behind.
+    it. So does a write of the user that finds the user gone, however it ends.
+    Each is released only when the user, read past the cache after it, is still
+    gone, so a user made again keeps its keys. radosgw leaves such an index
+    behind. One release does not look: a write that gives up an email or a key
+    removes its index, and the key's holder entry, while they name the user. When
+    another write of the user has taken them back by then, or a user made again
+    has them, the user holds an email another user can take, or a key that does
+    not authenticate (plan task F67).
 
     The user goes last. A removal that stops or fails between two steps leaves
     the user, and a second one finishes. Until then the keys whose index it
@@ -1065,8 +1069,10 @@ review and verified against the tree.
     index naming the user is its own, left by a write that stopped before
     the user, and one naming another user or an account answers 409
     EmailExists and stores nothing, whether or not that user still holds
-    the email. With `rgw_user_unique_email` false, which lets users share
-    an email, a user create or modify leaves another user's index to be
+    the email. Once the user is written it looks at the index again, since the
+    end of a removal of that uid may have taken the claim. With
+    `rgw_user_unique_email` false, which lets users share an email, a user
+    create or modify leaves another user's index to be
     written over after the user, as radosgw writes it, under the version
     its claim read: an index changed since is claimed again, and one an
     account took meanwhile is left, which answers 409 EmailExists once the
@@ -1201,9 +1207,10 @@ review and verified against the tree.
     the write stops or answers an error, a lost race's 409 UserAlreadyExists or
     ConcurrentModification and a failed index write among them, since a
     release could not tell a failed write from one about to be retried. A
-    write refused with ConcurrentModification that finds the user gone releases
-    its claims. A write that fails otherwise, and one that stops after the user
-    and before its releases, leave entries naming a user that does not hold the key, and that key's id stays
+    write of a stored user that finds the user gone releases its claims, however
+    it ends. A write that fails while the user is there, one that fails to make
+    a user, and one whose gateway dies after the user and before its releases
+    leave entries naming a user that does not hold the key, and that key's id stays
     refused to every other user. A retry of a write that stopped before the
     user completes it; an entry a failed write or a release left
     stays until a write of that user holding the key and a later one

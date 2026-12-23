@@ -77,7 +77,8 @@ type UserStore interface {
 	// and so is any access key FindKeyHolder gives another user; each of the
 	// record's access keys is claimed for the user before the user is
 	// written, so of two writes giving one key id to two users one fails, and
-	// a key the record drops is released after.
+	// a key the record drops is released after. Once the user is written, the
+	// rest is done though ctx ends.
 	PutUser(ctx context.Context, rec *UserRecord, opts PutUserOptions) error
 	// RemoveUser removes the user's active access keys' and Swift keys' index
 	// objects, its email index, its claims of its access keys and, for a user
