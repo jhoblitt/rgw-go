@@ -83,6 +83,9 @@ func ChecksumBatchForTest(req *op.ChecksumRequest, size int64, p []byte) (int, e
 	return c.batch.Size(), nil
 }
 
+// CombineChecksums is combineChecksums for the external specs.
+var CombineChecksums = combineChecksums
+
 // ReadAccount is readAccount for the external specs.
 var ReadAccount = (*Store).readAccount
 

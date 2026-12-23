@@ -18267,7 +18267,19 @@ Every new entry adds its row to this table, in document order.
     | CRC32C | none | 200, `<ChecksumCRC32C>CmWF0A==`, FULL_OBJECT |
 
     The bare forms are minio-go v7.4.1's, typed, and v7.0.90's, untyped, sent
-    by hand-made requests and not by minio-go itself.
+    by hand-made requests.
+  - minio-go v7.4.1 itself, with `TrailingHeaders` and a three-part object, on
+    a v20.2.4 cluster, task WP-52, 2026-12-23, for CRC32C and CRC32 alike:
+    - from a stream it sends a part's checksum in a header. radosgw takes the
+      parts and answers the completion 400 BadDigest; rgw-go completes the
+      same upload.
+    - from a reader with `ReadAt`, as a file's, it sends the checksum in a
+      trailer whose line it ends with `\n` before the CRLF
+      ([request-signature-streaming-unsigned-trailer.go:116-120](https://github.com/minio/minio-go/blob/v7.4.1/pkg/signer/request-signature-streaming-unsigned-trailer.go#L116-L120)),
+      and radosgw and rgw-go both refuse each part, 400 BadDigest in the form
+      it uses over HTTPS and 403 SignatureDoesNotMatch over HTTP. With that
+      `\n` removed and nothing else changed, each takes the parts and answers
+      the completion as it does from a stream.
   - Amazon's default is its user guide's: the table of checksum types for a
     multipart upload asks for `x-amz-checksum-algorithm` alone to have CRC32
     or CRC32C COMPOSITE, and for `x-amz-checksum-type` as well to have it
@@ -18312,9 +18324,15 @@ Every new entry adds its row to this table, in document order.
   FULL_OBJECT checksum where Amazon S3 has a composite.
 - **Releases:** v20.2.4 and main at 8274733cec9 (2026-12-23). Squid's
   radosgw ignores CreateMultipartUpload's algorithm and compares no value.
-- **rgw-go:** the same: `cksum.FlagsOf` (`internal/cksum/type.go`) is
-  `cksum_flags_of`, and rgw-go answered each request above as the radosgw
-  did.
+- **rgw-go:** differs: a completion of such an upload takes the composite, with
+  its part count or bare, as well as the full-object CRC (`takesComposite`,
+  `internal/driver/mp_cksum.go`; `docs/differences.md`, "A CRC32 or CRC32C
+  upload created without a checksum type completes with its composite too").
+  The upload is FULL_OBJECT all the same: `cksum.FlagsOf`
+  (`internal/cksum/type.go`) is `cksum_flags_of`.
+  The write-path gate (`test/integration/phase2_writepath_test.go`) holds
+  radosgw's half, its 400 to both forms, so a radosgw that takes the composite
+  fails it.
 - **Upstream:** another reporter's [#79572](https://tracker.ceph.com/issues/79572)
   (2026-08-18, before we met it), whose fix,
   [ceph/ceph#71127](https://github.com/ceph/ceph/pull/71127), is open and not in

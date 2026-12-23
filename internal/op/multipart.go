@@ -49,10 +49,14 @@ type Upload struct {
 	// request supplies, request-scoped as WriteTag is; nil supplies none.
 	// Complete compares the value Expected returns with the combination's
 	// armored form, which for a composite of N parts ends in "-N", or with
-	// a composite's without the "-N". Any other value, or one whose Type is
-	// not the upload's, is ErrBadDigest before anything is written. An
-	// upload without a checksum type combines nothing and ignores it, as
-	// radosgw compares only a checksum it combined
+	// a composite's without the "-N"; the RADOS driver's also takes the
+	// composite, in either form, of a CRC32 or CRC32C upload created without
+	// a checksum type, which is FULL_OBJECT (docs/differences.md, "A CRC32 or
+	// CRC32C upload created without a checksum type completes with its
+	// composite too"). Any other value, or one whose Type is not the
+	// upload's, is ErrBadDigest before anything is written. An upload
+	// without a checksum type combines nothing and ignores it, as radosgw
+	// compares only a checksum it combined
 	// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7295-L7341 at v20.2.4).
 	SuppliedChecksum *ChecksumRequest
 	// HeadACL is the encoded ACL Complete stores on the object in place of the
