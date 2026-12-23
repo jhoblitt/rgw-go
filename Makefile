@@ -75,11 +75,14 @@ lint: ## golangci-lint run
 fix: ## Apply the go fix modernizers
 	@for m in $(MODULES); do (cd "$$m" && go fix "-tags=$(SPEC_TAGS)" ./...) || exit 1; done
 
+# go fix -diff exits 1 when it has a diff and when it cannot load a package, so
+# only its output tells the two apart.
 .PHONY: fix-check
 fix-check: ## Fail when go fix would change a file
 	@for m in $(MODULES); do \
-	  out=$$(cd "$$m" && go fix "-tags=$(SPEC_TAGS)" -diff ./...) || exit 1; \
+	  out=$$(cd "$$m" && go fix "-tags=$(SPEC_TAGS)" -diff ./...); rc=$$?; \
 	  if [ -n "$$out" ]; then printf '%s\n' "$$out"; echo "go fix needed in $$m"; exit 1; fi; \
+	  [ "$$rc" -eq 0 ] || exit "$$rc"; \
 	done
 
 .PHONY: tidy
