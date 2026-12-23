@@ -1760,25 +1760,34 @@ Found by the reviews of S30 and S31 on 2026-12-22, on main, and numbered here (P
   `*aaa...b`, on a request that holds the key in ten spellings of 250 `a` each: 4.3 s for a Deny on
   main, and with S31 1.9 s for an Allow, 110 ns on main. That is `amazonLike` and `stringLike`, for
   each value and each spelling, and not the folded values, which are built about once a spelling there.
-- **Left by the matching's first PR**, measured on 2026-12-23. That PR bounds one long pattern, with
-  repeated variables in one bracket expression or in many: such a document of 1 MiB takes 0.1 to 0.4 s
-  against one value of the key, and an evaluation holds about 10 MB at once. A list of many short
-  patterns that hold a `?` or a bracket expression between two stars still costs each pattern a pass
-  over the request's value. One condition of a Deny of 1 MiB, evaluated once for a request without
-  credentials and with 16,000 bytes of headers, about the frontend's default limit, in processor time on
-  a busy host:
+- **Left by the matching's first PR**, measured on 2026-12-23. That PR bounds one long pattern against a
+  value the headers or the URL hold, with repeated variables in one bracket expression or in many: such a
+  document of 1 MiB takes 0.1 to 0.4 s against one value of the key, and an evaluation holds about 10 MB at
+  once. It does not bound one against a key of a DeleteObjects, which the request's body holds and nothing
+  limits to 1024 bytes. One check of one `Resource` pattern, `*`, then `a?` or `[a]` repeated, then `N*`, on
+  a key of `a`, in processor time:
+
+  | Pattern | Key | `a?` | `[a]` |
+  |---|---|---|---|
+  | 128 KiB | 250 KB | 1.7 s | 1.0 s |
+  | 500 KB | 1 MB | 26 s | 17 s |
+  | 1 MB | 1.04 MB | 57 s | 31 s |
+
+  The next PR bounds it. A list of many short patterns that hold a `?` or a bracket expression between two
+  stars still costs each pattern a pass over the request's value. One condition of a Deny of 1 MiB,
+  evaluated once for a request without credentials and with 16,000 bytes of headers, about the frontend's
+  default limit, in processor time on a busy host:
 
   | Each value of the list | Headers | Time |
   |---|---|---|
-  | `*${aws:Referer}?N*`, the key in another case | Referer 5333, key 10,667 bytes | about 360 s (22.8 s at 64 KiB, extrapolated) |
+  | `*${aws:Referer}?N*`, the key as the policy spells it or in another case | Referer 5333, key 10,667 bytes | about 370 s (23 s at 64 KiB, extrapolated) |
   | `*a?N*`, the key in another case, with an emoji in the value | key 16,000 bytes | about 105 s (6.6 s at 64 KiB, extrapolated) |
-  | `*[a]N*` | key 16,000 bytes | 29.0 s |
-  | `*a?N*`, the key in another case | key 16,000 bytes | 25.5 s |
-  | `*a?N*` | key 16,000 bytes | 24.5 s |
-  | `*[${aws:Referer}` | 8000 bytes each | 9.7 s |
-  | `*[${aws:Referer}]N*` | 8000 bytes each | 8.7 s |
-  | `*${aws:Referer}?N*` | 8000 bytes each | 4.7 s |
-  | seven `*[${aws:Referer}]`, then `N*` | 8000 bytes each | 3.6 s |
+  | `*[a]N*` | key 16,000 bytes | 46 s |
+  | `*a?N*`, the key in another case | key 16,000 bytes | 25 s |
+  | `*a?N*` | key 16,000 bytes | 44 s |
+  | `*[${aws:Referer}` | 8000 bytes each | 11 s |
+  | `*[${aws:Referer}]N*` | 8000 bytes each | 19 s |
+  | seven `*[${aws:Referer}]`, then `N*` | 8000 bytes each | 5.6 s |
 
   One long bracket expression that repeats a variable takes 16.6 s and allocates 400 MB in all against
   100 values of the key, since each value reads the expression again. One request can cost several times
@@ -1788,8 +1797,7 @@ Found by the reviews of S30 and S31 on 2026-12-22, on main, and numbered here (P
   from 8.0 s for the whole request to 15.0 s. The long documents stay under 0.4 s with it.
 
   At 64 KiB each of these lists costs about what it did before that PR, or less. The PR tries a pattern
-  at each place for longer than it needs to, so that no document costs much more than before; matching
-  every place at once from the start would take a half to a quarter of the time on most of these lists.
+  at each place for longer than it needs to, so that no document costs much more than before.
   An index of the request's value by position, the set of the places that hold each byte or character,
   is to bound them: a segment of fixed width is then a few word operations for each 64 places of the
   value, and a repeated variable counts as one element.
