@@ -1,0 +1,87 @@
+# The user.rgw.cksum attrs a Ceph v20.2.4 radosgw (7f793731f1b) wrote, as
+# RADOS holds them, one a line: the algorithm; the x-amz-checksum-type its
+# upload was created with, "-" when none was sent; the object; and the attr's
+# bytes in hex. golden_test.go reads them.
+#
+# Captured on 2026-12-23 from the cluster make cluster-up RELEASE=tentacle and
+# make populate RELEASE=tentacle bring up, through its radosgw alone, by these
+# requests, where pattern(n) is n bytes, byte i being i mod 251, the input of
+# BLAKE3's published test vectors:
+#
+#   whole             PutObject of pattern(102400).
+#   part-1-of-2,      CreateMultipartUpload; UploadPart 1 of pattern(5242880)
+#   part-2-of-2,      and 2 of pattern(100000); CompleteMultipartUpload naming
+#   combined-from-2   both, with no checksum.
+#   part-1-of-1,      The same with the one part pattern(102400).
+#   combined-from-1
+#
+# Every PutObject and UploadPart sent x-amz-checksum-algorithm: <algorithm>
+# and the body's checksum, computed by the client, in
+# x-amz-checksum-<algorithm>, which radosgw compares with its own; every
+# CreateMultipartUpload sent x-amz-checksum-algorithm, and x-amz-checksum-type
+# where the second column names one. Each part's attr was read before the
+# completion and each other one after its write, in the cluster's toolbox:
+#
+#   rados -p ceph-objectstore.rgw.buckets.data getxattr <oid> user.rgw.cksum
+#
+# where <oid> is <bucket marker>_<key> for an object, combined ones included,
+# and <bucket marker>__multipart_<key>.<upload id>.<part number> for a part.
+#
+CRC32     -         whole           02010a000000010004005cc1ce130000
+CRC32     -         part-1-of-2     02010a00000001000400c88bfcac0400
+CRC32     -         part-2-of-2     02010a00000001000400b353b8fa0400
+CRC32     -         combined-from-2 02010a00000001000400a1b274a80d00
+CRC32     -         part-1-of-1     02010a000000010004005cc1ce130400
+CRC32     -         combined-from-1 02010a000000010004005cc1ce130c00
+CRC32     COMPOSITE part-1-of-2     02010a00000001000400c88bfcac0200
+CRC32     COMPOSITE part-2-of-2     02010a00000001000400b353b8fa0200
+CRC32     COMPOSITE combined-from-2 02010a00000001000400a1b274a80d00
+CRC32     COMPOSITE part-1-of-1     02010a000000010004005cc1ce130200
+CRC32     COMPOSITE combined-from-1 02010a000000010004005cc1ce130e00
+CRC32C    -         whole           02010a000000020004007957da170000
+CRC32C    -         part-1-of-2     02010a0000000200040009ab50e20400
+CRC32C    -         part-2-of-2     02010a000000020004007247f66b0400
+CRC32C    -         combined-from-2 02010a000000020004000a6585d00d00
+CRC32C    -         part-1-of-1     02010a000000020004007957da170400
+CRC32C    -         combined-from-1 02010a000000020004007957da170c00
+CRC32C    COMPOSITE part-1-of-2     02010a0000000200040009ab50e20200
+CRC32C    COMPOSITE part-2-of-2     02010a000000020004007247f66b0200
+CRC32C    COMPOSITE combined-from-2 02010a000000020004000a6585d00d00
+CRC32C    COMPOSITE part-1-of-1     02010a000000020004007957da170200
+CRC32C    COMPOSITE combined-from-1 02010a000000020004007957da170e00
+XXH3      -         whole           02010e000000030008001428e17f1cac28370000
+XXH3      -         part-1-of-2     02010e000000030008007fb94ce967030de00200
+XXH3      -         part-2-of-2     02010e0000000300080042c23aeead96750d0200
+XXH3      -         combined-from-2 02010e00000003000800001adbcd91b4e6640b00
+XXH3      -         part-1-of-1     02010e000000030008001428e17f1cac28370200
+XXH3      -         combined-from-1 02010e00000003000800b6a5c707304e63b40b00
+SHA1      -         whole           02011a00000004001400f18b928d893ae172a000efa19b80e1c04fb364140000
+SHA1      -         part-1-of-2     02011a000000040014004419108489f30c94a14b667ce4e51fcc62ad8b190200
+SHA1      -         part-2-of-2     02011a0000000400140023a1065a0f6a485119049bf2799179dd0154efbb0200
+SHA1      -         combined-from-2 02011a0000000400140088809ed814337bd64e9903584fe0348450b778940b00
+SHA1      -         part-1-of-1     02011a00000004001400f18b928d893ae172a000efa19b80e1c04fb364140200
+SHA1      -         combined-from-1 02011a000000040014009d9498a0bdcf7614697f58b2068823fa82defd660b00
+SHA256    -         whole           0201260000000500200074588b7f0bcc354ac14d9cf199fa3a20c05f0c7293b9075b2f2e146e718de8000000
+SHA256    -         part-1-of-2     0201260000000500200016b632f11cf950dda67dc4c184a3f9e0aa1ffa4c18927bb8977e7da97ca25bca0200
+SHA256    -         part-2-of-2     02012600000005002000cd2df694e424bc7968cc37f47751019e5ca0cd1bdf2e479ea537c3a1c32ee1aa0200
+SHA256    -         combined-from-2 02012600000005002000b1b379ba559d71ab71e280685e7fe7d2e8c6c659100d804cd791137624df35590b00
+SHA256    -         part-1-of-1     0201260000000500200074588b7f0bcc354ac14d9cf199fa3a20c05f0c7293b9075b2f2e146e718de8000200
+SHA256    -         combined-from-1 02012600000005002000872043e8e9c49b9fa6e6d152053b3d9b92c1c2a8220ad590f1c35e57da7905cd0b00
+SHA512    -         whole           020146000000060040002acda2d1386c8cd9ef01c797cfd154b073e7ea26e4c5741e9f2aee089dc8106cb887526d5bbb04920c2b742b2dab945e2a8db4cd31f58ac945aec9df89b1f18d0000
+SHA512    -         part-1-of-2     02014600000006004000514723e5a19539f1b81fa4a8bd878fc35b053fdae84b1a3ac3a7adc099569278bb33bd9983978aa8002042ff85dd207561eb7cfa324463c8f666d2afdb65533f0200
+SHA512    -         part-2-of-2     020146000000060040009a63314a71907982aa89ca2dfd6e22b5c5a436df3a7b55f93785d7f7971324a3fd500ae72e066a5367b1f2d407a820503c6e2f13df5885f83a49aedb0706db840200
+SHA512    -         combined-from-2 02014600000006004000c5ec75f81470e0f33deacc882418f8f5419620f1d40d497077820ad7d28371e0c2904869f59d93546d96f827ed264856682230dbd82232ec083a9347d5eed5620b00
+SHA512    -         part-1-of-1     020146000000060040002acda2d1386c8cd9ef01c797cfd154b073e7ea26e4c5741e9f2aee089dc8106cb887526d5bbb04920c2b742b2dab945e2a8db4cd31f58ac945aec9df89b1f18d0200
+SHA512    -         combined-from-1 02014600000006004000c42045b5b049e4605aa71cebcacb77347d35f622af642e160aa54440f09eedb6c8237696c3a128f42b87abb88704eed65e8acf1fffbfa10e44d664420b9080250b00
+BLAKE3    -         whole           02012600000007002000bc3e3d41a1146b069abffad3c0d44860cf664390afce4d9661f7902e7943e0850000
+BLAKE3    -         part-1-of-2     0201260000000700200054c35c1e2f19bca26898eb1d23bbee04deff9b67f1f0544a3e38423961eb6bd50200
+BLAKE3    -         part-2-of-2     02012600000007002000d93c23eedaf165a7e0be908ba86f1a7a520d568d2d13cde787c8580c5c72cc540200
+BLAKE3    -         combined-from-2 0201260000000700200084243a5a693dfb2cfd3b5a3ac05e8f0073e664c09e28f7357de13f6e662a074e0b00
+BLAKE3    -         part-1-of-1     02012600000007002000bc3e3d41a1146b069abffad3c0d44860cf664390afce4d9661f7902e7943e0850200
+BLAKE3    -         combined-from-1 0201260000000700200087786a06a2885941faa03df4886d2a953d9d60890ac379d1b074f523add63a7f0b00
+CRC64NVME -         whole           02010e00000008000800741e1f9c969a9d670000
+CRC64NVME -         part-1-of-2     02010e000000080008006e0a75212d5549980400
+CRC64NVME -         part-2-of-2     02010e00000008000800addb6e3c5189733f0400
+CRC64NVME -         combined-from-2 02010e00000008000800eb87f0dcdec87d610d00
+CRC64NVME -         part-1-of-1     02010e00000008000800741e1f9c969a9d670400
+CRC64NVME -         combined-from-1 02010e00000008000800741e1f9c969a9d670c00
