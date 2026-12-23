@@ -409,8 +409,23 @@ var _ = Describe("create_bucket, delete_bucket, stat_bucket and get_bucket_locat
 				Entry("NumShards not a number", "<BucketIndex><Type>Normal</Type><NumShards>x</NumShards></BucketIndex>", 400, "Failed to parse integer NumShards in BucketIndex"),
 				Entry("NumShards of zero", "<BucketIndex><Type>Normal</Type><NumShards>0</NumShards></BucketIndex>", 400, "NumShards must be greater than 0"),
 				Entry("NumShards past rgw_max_dynamic_shards", "<BucketIndex><Type>Normal</Type><NumShards>2000</NumShards></BucketIndex>", 400, "NumShards cannot exceed 1999"),
+				Entry("a Type of Indexless with long s's", "<BucketIndex><Type>Indexle\u017f\u017f</Type></BucketIndex>", 400, "Unknown Type in BucketIndex"),
+				Entry("a Type of INDEXLESS ending in a long s", "<BucketIndex><Type>INDEXLES\u017f</Type></BucketIndex>", 400, "Unknown Type in BucketIndex"),
+				Entry("a Type of Indexless with long s's, before its NumShards", "<BucketIndex><Type>Indexle\u017f\u017f</Type><NumShards>3</NumShards></BucketIndex>", 400, "Unknown Type in BucketIndex"),
+				Entry("a Type of INDEXLESS ending in a long s, before its NumShards", "<BucketIndex><Type>INDEXLES\u017f</Type><NumShards>x</NumShards></BucketIndex>", 400, "Unknown Type in BucketIndex"),
+				Entry("normal", "<BucketIndex><Type>normal</Type></BucketIndex>", 501, ""),
+				Entry("NORMAL with NumShards", "<BucketIndex><Type>NORMAL</Type><NumShards>7</NumShards></BucketIndex>", 501, ""),
+				Entry("INDEXLESS", "<BucketIndex><Type>INDEXLESS</Type></BucketIndex>", 501, ""),
+				Entry("iNDEXlESS with NumShards", "<BucketIndex><Type>iNDEXlESS</Type><NumShards>7</NumShards></BucketIndex>", 400, "NumShards requires Type to be Normal"),
 				Entry("a valid one, which rgw-go does not serve yet", "<BucketIndex><Type>Normal</Type><NumShards>7</NumShards></BucketIndex>", 501, ""),
 			)
+			It("refuses a Type of Indexless with a long s for a bucket the requester owns", func() {
+				Expect(put("/plain", config("")).Code).To(Equal(200))
+				Expect(put("/plain", config("<BucketIndex><Type>Indexless</Type></BucketIndex>")).Code).To(Equal(200))
+				rec := put("/plain", config("<BucketIndex><Type>Indexles\u017f</Type></BucketIndex>"))
+				Expect(rec.Code).To(Equal(400), rec.Body.String())
+				Expect(rec.Body.String()).To(ContainSubstring("<Message>Unknown Type in BucketIndex</Message>"))
+			})
 			It("checks the object-lock header before it refuses a valid one", func() {
 				rec := put("/plain", config("<BucketIndex><Type>Normal</Type></BucketIndex>"), "x-amz-bucket-object-lock-enabled", "maybe")
 				Expect(rec.Code).To(Equal(400))

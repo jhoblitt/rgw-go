@@ -15,6 +15,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/rgwtext"
 	"github.com/jhoblitt/rgw-go/internal/xmltext"
 )
 
@@ -276,8 +277,8 @@ func checkBucketIndex(r *op.Request, index *xmltext.Element) error {
 	if typ == nil {
 		return op.ErrInvalidArgument.WithMessage("Missing required element Type in BucketIndex")
 	}
-	normal := strings.EqualFold(typ.Text, "Normal")
-	if !normal && !strings.EqualFold(typ.Text, "Indexless") {
+	normal := rgwtext.EqualFold(typ.Text, "Normal")
+	if !normal && !rgwtext.EqualFold(typ.Text, "Indexless") {
 		return op.ErrInvalidArgument.WithMessage("Unknown Type in BucketIndex")
 	}
 	shards := index.FindFirst("NumShards")
