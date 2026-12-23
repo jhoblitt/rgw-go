@@ -32,6 +32,9 @@ type refusal struct {
 	// other is whether another upload of the key, whose version was never
 	// linked, stands when the completion begins.
 	other bool
+	// lost is whether the key lists a delete marker and the version base over
+	// it when the completion begins, and a radosgw's clear took its OLH entry.
+	lost bool
 	// at is the write op of the completion during which another request runs.
 	at     func(*radosclient.WriteOp) bool
 	during func(context.Context, *refusedWorld, sendFunc) (uint64, error)
@@ -45,6 +48,24 @@ func writesHead(o *radosclient.WriteOp) bool {
 }
 
 func linksVersion(o *radosclient.WriteOp) bool { return callsMethod(o.Steps(), "bucket_link_olh") }
+
+// linksAbove matches the link sent over a key whose OLH entry is gone, which
+// alone does not require that there is one.
+func linksAbove(o *radosclient.WriteOp) bool {
+	return linksVersion(o) && !slices.ContainsFunc(o.Steps(), func(st radosclient.Step) bool {
+		x, ok := st.(*radosclient.OmapCmpStep)
+		return ok && x.Op == radosclient.CmpGT
+	})
+}
+
+// looksBelow matches the read of a name's first versions that a link above a
+// lost OLH entry rests on.
+func looksBelow(o *radosclient.ReadOp) bool {
+	return slices.ContainsFunc(o.Steps(), func(st radosclient.Step) bool {
+		x, ok := st.(*radosclient.OmapGetValsStep)
+		return ok && x.StartAfter == "k" && x.Max > 2
+	})
+}
 
 // takesRecord matches the write op that takes the completion record off a
 // meta object.
@@ -93,6 +114,10 @@ func refusals() []refusal {
 				return failWith(syscall.EIO)(send)
 			},
 		},
+		{
+			name: "an If-Match that another write voided under the link above a lost OLH entry", ifMatch: md5hex("x"), answer: op.ErrPreconditionFailed,
+			lost: true, at: linksAbove, during: putsAnother,
+		},
 	}
 }
 
@@ -115,12 +140,37 @@ func newRefusedWorld(ctx context.Context, rel denc.Release, r refusal) *refusedW
 		w.unlinkedWorld = &unlinkedWorld{partWorld: newPartWorld(ctx, rel, nil), rel: rel}
 		w.rec.Info.Flags |= meta.BucketVersioned
 		Expect(w.s.PutBucketInfo(ctx, w.rec)).To(Succeed())
+		if r.lost {
+			_, err := w.s.DeleteObject(ctx, w.rec, meta.ObjKey{Name: "k"}, op.DeleteParams{})
+			Expect(err).NotTo(HaveOccurred())
+			settle(w.s)
+		}
 		if !r.first {
 			w.putOver(ctx, "base")
+		}
+		if r.lost {
+			w.clearAsRadosgw(ctx)
 		}
 	}
 	w.start(ctx)
 	return w
+}
+
+// clearAsRadosgw clears the key's OLH entry as a radosgw does whose removal of
+// the key's OLH head failed.
+func (w *refusedWorld) clearAsRadosgw(ctx context.Context) {
+	GinkgoHelper()
+	rw := newRGWWriter(w.c, w.s, w.rec, w.rel, "")
+	rw.ReadHead(ctx)
+	Expect(rw.ClearIndex(ctx)).To(Succeed())
+	_, ok := w.c.OLHEntry(rookIndexPool, "", indexShardOID(w.rec, "k"), "k")
+	Expect(ok).To(BeFalse())
+}
+
+// lostEntry is the refusal by a write under a link above a lost OLH entry.
+func lostEntry() refusal {
+	rs := refusals()
+	return rs[slices.IndexFunc(rs, func(r refusal) bool { return r.lost })]
 }
 
 // another puts a version of the key with an ETag of its own.
@@ -311,7 +361,7 @@ var _ = Describe("a completion whose link is refused", func() {
 					Expect(ok).To(BeFalse())
 					Expect(w.record()).To(BeEmpty())
 					Expect(w.queued()).To(BeEmpty())
-					Expect(w.send(ctx, http.MethodGet, "/plain?versions", "").Body.String()).NotTo(ContainSubstring("c1"))
+					Expect(w.send(ctx, http.MethodGet, "/plain?versions", "").Body.String()).NotTo(ContainSubstring("<VersionId>c1<"))
 				})
 				It("is completed by a retry", func(ctx SpecContext) {
 					Expect(w.refused(ctx, nil)).To(MatchError(r.answer))
@@ -716,6 +766,70 @@ var _ = Describe("a completion whose link is refused", func() {
 				driver.WaitQuotaRefreshesForTest(s)
 				driver.WaitQuotaRefreshesForTest(deleter)
 				w.only(ctx, "c1", "")
+			})
+			It("links under its condition above a lost OLH entry, whatever a radosgw links there meanwhile", func(ctx SpecContext) {
+				for _, meanwhile := range []bool{false, true} {
+					w := newRefusedWorld(ctx, rel, lostEntry())
+					s, ac := w.gateway(ctx)
+					ac.set(onFirstMatching(linksAbove, func(send sendFunc) (uint64, error) {
+						if meanwhile { // its entry starts at epoch 2, which no replay takes, so base stays current
+							rw := newRGWWriter(w.c, w.s, w.rec, rel, "r")
+							for _, step := range []func(context.Context){rw.Prepare, rw.Complete, rw.ReadHead, rw.InitRetrying, rw.Link} {
+								step(ctx)
+							}
+						}
+						return send()
+					}))
+					Expect(w.completes(ctx, s, "c1", true)).To(Succeed(), "%t", meanwhile)
+					driver.WaitQuotaRefreshesForTest(s)
+					st, err := w.s.StatObject(ctx, w.rec, meta.ObjKey{Name: "k"})
+					Expect(err).NotTo(HaveOccurred())
+					Expect(st.Key.Instance).To(Equal("c1"), "%t", meanwhile)
+					list := w.c.ListEntries(rookIndexPool, "", indexShardOID(w.rec, "k"), "k")
+					Expect(list[0].Key.Instance).To(Equal("c1"), "%t", meanwhile)
+					Expect(list).To(HaveLen(map[bool]int{false: 3, true: 4}[meanwhile]))
+					w.whole(ctx, "c1")
+				}
+			})
+			It("is refused when another write lands between its condition's check and its look below a lost OLH entry", func(ctx SpecContext) {
+				w := newRefusedWorld(ctx, rel, lostEntry())
+				s, ac := w.gateway(ctx)
+				var looks atomic.Int64
+				ac.setReadCtx(func(_ context.Context, o *radosclient.ReadOp) error {
+					if looksBelow(o) && looks.Add(1) == 1 {
+						w.another(ctx)
+					}
+					return nil
+				})
+				Expect(w.completes(ctx, s, "c1", true)).To(MatchError(op.ErrPreconditionFailed))
+				ac.setReadCtx(nil)
+				driver.WaitQuotaRefreshesForTest(s)
+				Expect(looks.Load()).To(BeEquivalentTo(1))
+				Expect(w.head("c1")).To(BeNil())
+				st, err := w.s.StatObject(ctx, w.rec, meta.ObjKey{Name: "k"})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(st.Key.Instance).To(Equal("other"))
+			})
+			It("is completed by a retry when its look at the versions below a lost OLH entry failed", func(ctx SpecContext) {
+				w := newRefusedWorld(ctx, rel, lostEntry())
+				s, ac := w.gateway(ctx)
+				var looks atomic.Int64
+				ac.setReadCtx(func(_ context.Context, o *radosclient.ReadOp) error {
+					if looksBelow(o) {
+						looks.Add(1)
+						return &radosclient.Error{Errno: int32(syscall.EIO)}
+					}
+					return nil
+				})
+				Expect(w.completes(ctx, s, "c1", true)).NotTo(Succeed())
+				ac.setReadCtx(nil)
+				driver.WaitQuotaRefreshesForTest(s)
+				Expect(looks.Load()).To(BeEquivalentTo(1))
+				Expect(w.head("c1")).To(BeNil())
+				Expect(w.record()).To(BeEmpty())
+				Expect(w.queued()).To(BeEmpty())
+				Expect(w.completes(ctx, w.s, "c2", true)).To(Succeed())
+				w.only(ctx, "c2", "")
 			})
 			It("keeps its record when another request removed its version's head, whose parts may be queued", func(ctx SpecContext) {
 				w := newRefusedWorld(ctx, rel, refusals()[5])

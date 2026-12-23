@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -251,6 +253,319 @@ func (s *Store) relinkLost(ctx context.Context, idx *bucketOLHIndex, head *op.Ob
 		return true, fmt.Errorf("replaying the link of version %q: %w", key.Instance, err)
 	}
 	return true, nil
+}
+
+// deadLooks is the listed versions one write looks for the data of, before it
+// calls one dead (versionDead): the most aboveLost removes in its link's op.
+const deadLooks = 16
+
+// aboveLost is f, a link of a version of b's name that names no epoch, as it
+// is sent once the name was found without an OLH entry. The class starts an
+// entry it makes at epoch 2, while head, the name's OLH head, keeps the olh.ver
+// its old entry had brought it to, and a replay passes over a link at or below
+// olh.ver. So while the name has no entry, or one that a writer that chose no
+// epoch started since, below olh.ver or below a version the name lists, the
+// link names the epoch above all of them, never 1, which is a converted plain
+// entry's, and its op compares the entry as read, an absent one as empty: a
+// link or an unlink landing after the read refuses it. The class takes a named
+// epoch at or above its entry's, and counts on from there for the next link
+// that names none
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1503-L1517 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1630-L1644 at v20.2.4).
+// Over any other entry the class's next epoch is high enough, and the link
+// only requires that there is one.
+//
+// The class cannot unlink a version while the one listed right below it has no
+// instance entry, so the link's op leaves none such below the new version:
+//   - It takes the dead versions listed first (versionDead) off the list, up to
+//     deadLooks of them, each list entry compared as read and each instance
+//     entry as absent. A data write prepares its version's instance entry before
+//     it writes the head, so data that lands after the look refuses the op,
+//     unless a listing has expired the prepared entry in between.
+//   - The first version that stays, stored, not looked for or its look failed,
+//     has its instance entry required as read. An absent one is written again
+//     from the list entry: the class writes the two alike (write_obj_entries,
+//     https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1296-L1315 at v19.2.7,
+//     https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1421-L1441 at v20.2.4).
+//     A radosgw's delete of that version that begins and ends after the read,
+//     its clear included, refuses the op too, where the name's OLH entry alone
+//     would again be as read.
+//
+// Of a null version listed twice, as a null write under way or ended since the
+// loss leaves it, the op leaves one list entry (nullConversion).
+func (b *bucketOLHIndex) aboveLost(ctx context.Context, head *op.ObjectState, f olhLinkFields) (olhLinkFields, error) {
+	k := rgw.OLHDataKey(b.olhKey().Name)
+	floor := max(olhVer(head), 1)
+	top, err := b.readTop(ctx, k)
+	if err == nil && !top.ranked {
+		err = b.instanceEntries(ctx, func(e instanceEntry) { floor = max(floor, e.en.VersionedEpoch) })
+	}
+	if err != nil {
+		return f, fmt.Errorf("reading the epochs of %s, whose olh entry is gone: %w", b.olhKey().Name, err)
+	}
+	floor = max(floor, top.epoch)
+	f.cmps = slices.Concat(f.cmps, top.cmps)
+	f.unlist, f.restore, f.null = top.dead, top.restore, top.null
+	if top.olh != nil {
+		d := denc.NewDecoder(top.olh)
+		e := rgw.DecodeOLHEntry(d)
+		if err := d.Err(); err != nil {
+			return f, fmt.Errorf("%w: %w: the olh entry of %s: %w", op.ErrUnknown, errUndecodable, b.olhKey().Name, err)
+		}
+		if e.Epoch >= floor {
+			f.hasOLH = true
+			return f, nil
+		}
+	}
+	if floor == math.MaxUint64 {
+		return f, fmt.Errorf("%w: no epoch is left above those of %s, whose olh entry is gone", op.ErrUnknown, b.olhKey().Name)
+	}
+	f.epoch, f.hasOLH = floor+1, false
+	f.cmps = append(f.cmps, rgw.BIEntry{Type: rgw.BIIndexOLH, Idx: k, Data: top.olh})
+	return f, nil
+}
+
+// olhTop is what readTop read of a name: olh, its OLH entry as stored, nil for
+// none; dead, the keys of the list entries of the dead versions listed first,
+// and of the null version's where its instance entry has it listed elsewhere;
+// epoch, that of the first version after them, 0 for none; restore, that
+// version's instance entry where it has none, by its key; null, as
+// nullConversion has it; cmps, the entries all of this rests on, as read; and
+// ranked, unset where epoch may not be the highest of the name's, as the list's
+// order shows it only below 2^32 (rgw.DecreasingStr), and not past an entry that
+// does not decode.
+type olhTop struct {
+	olh     []byte
+	dead    []string
+	epoch   uint64
+	restore map[string][]byte
+	null    map[string][]byte
+	cmps    []rgw.BIEntry
+	ranked  bool
+}
+
+// readTop reads the OLH entry of b's name, under k, and the versions it lists
+// first, down to the first that is not dead, as olhTop says.
+func (b *bucketOLHIndex) readTop(ctx context.Context, k string) (olhTop, error) {
+	name := b.olhKey().Name
+	var (
+		top    olhTop
+		keys   []string
+		ents   []rgw.DirEntry
+		list   map[string][]byte
+		stored map[string][]byte
+		// The name's plain entry, and the null version's instance and list entries.
+		plain, null, listed rgw.BIEntry
+	)
+	err := b.x.readShard(ctx, func(sh indexShard) error {
+		top, keys, ents = olhTop{ranked: true}, nil, nil
+		rop := radosclient.NewReadOp()
+		plain = rgw.BIEntry{Type: rgw.BIIndexPlain, Idx: name}
+		null = rgw.BIEntry{Type: rgw.BIIndexInstance, Idx: rgw.InstanceIndexKey(b.olhKey(), false)}
+		olh := rop.OmapGetValsByKeys([]string{k, plain.Idx, null.Idx})
+		vals := rop.OmapGetVals(name, name, deadLooks+1)
+		if _, err := sh.pool.Read(ctx, sh.oid, rop, radosclient.OpFlagNone); err != nil {
+			return err
+		}
+		top.olh, plain.Data, null.Data, list = olh.Values[k], olh.Values[plain.Idx], olh.Values[null.Idx], vals.Values
+		for _, lk := range slices.Sorted(maps.Keys(list)) {
+			if !strings.HasPrefix(lk, name+"\x00v") {
+				break
+			}
+			en, err := decodeDirEntry(list[lk])
+			if err != nil {
+				top.ranked = false
+				break
+			}
+			keys, ents = append(keys, lk), append(ents, en)
+		}
+		listed = rgw.BIEntry{Type: rgw.BIIndexPlain}
+		var more []string
+		if en, err := decodeDirEntry(null.Data); err == nil {
+			listed.Idx = rgw.ListIndexKey(b.olhKey(), en.VersionedEpoch)
+			more = []string{listed.Idx}
+		}
+		var err error
+		stored, err = storedInstances(ctx, sh, ents, more...)
+		listed.Data = stored[listed.Idx]
+		return err
+	})
+	if err != nil {
+		return top, err
+	}
+	for i := range ents {
+		ik := instanceKey(&ents[i])
+		data, ok := stored[ik]
+		if ok && ik == null.Idx && listed.Data != nil && listed.Idx != keys[i] {
+			// A null write linked since the loss, and left this one (nullConversion).
+			top.dead = append(top.dead, keys[i])
+			top.cmps = append(top.cmps, rgw.BIEntry{Type: rgw.BIIndexPlain, Idx: keys[i], Data: list[keys[i]]}, null, listed)
+			continue
+		}
+		top.cmps = append(top.cmps, rgw.BIEntry{Type: rgw.BIIndexInstance, Idx: ik, Data: data})
+		if !ok {
+			top.cmps = append(top.cmps, rgw.BIEntry{Type: rgw.BIIndexPlain, Idx: keys[i], Data: list[keys[i]]})
+			dead, lookErr := i < deadLooks, error(nil)
+			if dead {
+				dead, lookErr = b.versionDead(ctx, &ents[i])
+			}
+			switch {
+			case ctx.Err() != nil:
+				return top, ctx.Err()
+			case lookErr != nil:
+				slog.WarnContext(ctx, "could not look for the data of a version listed without its instance entry; it stays listed",
+					slog.String("bucket", b.x.obj.Bucket.Name), slog.String("key", name), slog.String("instance", ents[i].Key.Instance), slog.Any("error", lookErr))
+			case dead:
+				top.dead = append(top.dead, keys[i])
+				continue
+			}
+			top.restore = map[string][]byte{ik: list[keys[i]]}
+			if ik == null.Idx {
+				listed.Idx, listed.Data = keys[i], list[keys[i]]
+			}
+		}
+		top.epoch, top.ranked = ents[i].VersionedEpoch, ents[i].VersionedEpoch < 1<<32
+		break
+	}
+	if top.olh == nil && listed.Data != nil {
+		top.cmps = append(top.cmps, plain)
+		if top.null, err = b.nullConversion(plain, null, listed); err != nil {
+			return top, err
+		}
+		if top.null != nil {
+			top.cmps = append(top.cmps, null, listed)
+		}
+	}
+	return top, nil
+}
+
+// nullConversion is the null version's instance and list entries, by key, as a
+// link that finds no OLH entry is to leave them, given plain, the name's plain
+// entry, and null and listed, the null version's instance entry, which may be
+// gone, and its list entry; nil where the class leaves them right. A clear takes
+// the name's version marker with its OLH entry, so a null write prepared since is
+// on a plain entry, which the class converts to the null version's entries at
+// epoch 1
+// (convert_plain_entry_to_versioned,
+// https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1587-L1634 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1715-L1763 at v20.2.4).
+// It leaves listed where it was, and a later link or unlink of the null version
+// takes only the new one off the list. Once the null version is deleted, nothing
+// is behind listed, and the version linked above it cannot be unlinked. So the
+// null version is converted at the epoch it is listed at, and keeps its place.
+// Where a null write's own link came first, listed is stale already, and readTop
+// has it taken off.
+//
+// A plain entry only prepared does not exist, and the class removes such an entry
+// once its last op cancels
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1095-L1109 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1230-L1244 at v20.2.4),
+// with the null version still stored and listed. So the null version keeps its
+// own entry until a null write completes. The ops pending on either entry go to
+// its instance entry, where each completes or cancels, and not to its list entry,
+// which none would clear: a radosgw's listing repairs a pending one over the
+// name's version marker (docs/ceph-upstream-bugs.md, "radosgw's listing repair of
+// a null version's list entry overwrites or removes the key's version marker").
+func (b *bucketOLHIndex) nullConversion(plain, null, listed rgw.BIEntry) (map[string][]byte, error) {
+	if plain.Data == nil {
+		return nil, nil
+	}
+	en, err := decodeDirEntry(plain.Data)
+	if err != nil {
+		return nil, err
+	}
+	was, err := decodeDirEntry(listed.Data)
+	if err != nil {
+		return nil, err
+	}
+	if (en.Flags|was.Flags)&(rgw.FlagVerMarker|rgw.FlagDeleteMarker) != 0 || was.VersionedEpoch <= 1 {
+		return nil, nil
+	}
+	own := was
+	if null.Data != nil {
+		if own, err = decodeDirEntry(null.Data); err != nil {
+			return nil, err
+		}
+	}
+	pending := slices.Concat(own.PendingMap, en.PendingMap)
+	if !en.Exists {
+		en = own
+	}
+	en.PendingMap = pending
+	en.VersionedEpoch, en.Flags = was.VersionedEpoch, en.Flags&^rgw.FlagCurrent|rgw.FlagVer
+	inst := encodeAt(en, b.x.s.release)
+	en.PendingMap = nil
+	return map[string][]byte{rgw.InstanceIndexKey(b.olhKey(), false): inst, listed.Idx: encodeAt(en, b.x.s.release)}, nil
+}
+
+// instanceKey is the omap key of the instance entry behind en, a version's list
+// entry: a null delete marker's is not the null version's.
+func instanceKey(en *rgw.DirEntry) string {
+	return rgw.InstanceIndexKey(en.Key, en.Key.Instance == "" && en.Flags&rgw.FlagDeleteMarker != 0)
+}
+
+// storedInstances is the instance entries sh holds behind ents, and its entry
+// under each of more, by omap key; none without ents.
+func storedInstances(ctx context.Context, sh indexShard, ents []rgw.DirEntry, more ...string) (map[string][]byte, error) {
+	if len(ents) == 0 {
+		return nil, nil
+	}
+	keys := make([]string, len(ents))
+	for i := range ents {
+		keys[i] = instanceKey(&ents[i])
+	}
+	keys = append(keys, more...)
+	rop := radosclient.NewReadOp()
+	res := rop.OmapGetValsByKeys(keys)
+	_, err := sh.pool.Read(ctx, sh.oid, rop, radosclient.OpFlagNone)
+	return res.Values, err
+}
+
+// versionDead reports whether nothing is stored of the version en lists, a list
+// entry of b's name found with no instance entry: a named delete marker, which
+// is its index entries alone, or a named version whose head is absent. Such an
+// entry is what an unlink that found no OLH entry leaves of a version deleted
+// (docs/ceph-upstream-bugs.md, "cls_rgw's unlink of a version fails when the
+// next one listed has no instance entry"). An index can also lose the instance
+// entry of a version still stored. A null version is never called dead: a
+// write of one may be prepared on the plain entry, and leave no instance entry.
+// Nor is a version whose id names no head of its own (meta.AliasedInstance),
+// whose look fails.
+func (b *bucketOLHIndex) versionDead(ctx context.Context, en *rgw.DirEntry) (bool, error) {
+	switch {
+	case en.Key.Instance == "":
+		return false, nil
+	case en.Flags&rgw.FlagDeleteMarker != 0:
+		return true, nil
+	}
+	key := b.x.obj.Key
+	key.Instance = en.Key.Instance
+	stored, err := b.x.s.versionStored(ctx, b.x.rec, key)
+	return err == nil && !stored, err
+}
+
+// anyLive reports whether any of ents, list entries of b's name, is not dead:
+// one has an instance entry, or is not found dead (versionDead), or is past the
+// deadLooks it looks at. A look that fails is returned.
+func (b *bucketOLHIndex) anyLive(ctx context.Context, ents []rgw.DirEntry) (bool, error) {
+	indexed := false
+	err := b.x.readShard(ctx, func(sh indexShard) error {
+		stored, err := storedInstances(ctx, sh, ents)
+		indexed = len(stored) > 0
+		return err
+	})
+	if err != nil {
+		return false, fmt.Errorf("reading the instance entries behind the versions of %s listed: %w", b.olhKey().Name, err)
+	}
+	if indexed || len(ents) > deadLooks {
+		return true, nil
+	}
+	for i := range ents {
+		if dead, err := b.versionDead(ctx, &ents[i]); err != nil || !dead {
+			return true, err
+		}
+	}
+	return false, nil
 }
 
 // lostOpTag is the op tag to link en again under, that of a pending attr on

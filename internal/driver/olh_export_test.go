@@ -11,6 +11,9 @@ import (
 // OLHLink is olhLink for the external specs.
 type OLHLink = olhLink
 
+// ErrRelinkMoved is errRelinkMoved for the external specs.
+var ErrRelinkMoved = errRelinkMoved
+
 // OLHPass is olhPass for the external specs.
 type OLHPass = olhPass
 

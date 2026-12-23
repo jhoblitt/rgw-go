@@ -113,6 +113,17 @@ func (w *rgwWriter) Complete(ctx context.Context) {
 	Expect(w.shardWrite(ctx, func(op *radosclient.WriteOp) { rgwcls.BucketCompleteOp(op, c, w.rel) })).To(Succeed())
 }
 
+// Cancel is UpdateIndex::cancel of the ADD, which radosgw sends in place of
+// Complete when its head write failed other than by a timeout.
+func (w *rgwWriter) Cancel(ctx context.Context) {
+	GinkgoHelper()
+	c := rgwcls.CompleteOp{
+		Op: rgwcls.OpCancel, Key: rgwcls.ObjKey{Name: w.key.Name, Instance: w.key.Instance}, Ver: rgwcls.EntryVer{Pool: -1},
+		Tag: w.tag, BILogFlags: rgwcls.BILogFlagVersionedOp, ZonesTrace: w.zonesTrace(),
+	}
+	Expect(w.shardWrite(ctx, func(op *radosclient.WriteOp) { rgwcls.BucketCompleteOp(op, c, w.rel) })).To(Succeed())
+}
+
 // ReadHead is set_olh's get_obj_state of the OLH head, not following it.
 func (w *rgwWriter) ReadHead(ctx context.Context) {
 	GinkgoHelper()

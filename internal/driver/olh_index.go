@@ -73,8 +73,11 @@ func (s *Store) newOLHIndex(rec *op.BucketRecord, key meta.ObjKey) *bucketOLHInd
 // the OLH entry's next, and unmod_since, compared in whole seconds unless
 // highPrecision. cmps are the index entries the link's op requires
 // unchanged, as an unlink's cmps (olhUnlinkFields), a missing entry given as
-// its key with no value. hasOLH has the op require that the name has an OLH
-// entry.
+// its key with no value. unlist are the keys of list entries the op removes, and
+// restore instance entries it writes, both before the link, each named in cmps
+// too. null, set after the link, are the null version's entries, written over
+// the ones the class converts it to (nullConversion). hasOLH has the op require
+// that the name has an OLH entry.
 type olhLinkFields struct {
 	deleteMarker  bool
 	meta          rgw.DirEntryMeta
@@ -82,6 +85,9 @@ type olhLinkFields struct {
 	unmodSince    time.Time
 	highPrecision bool
 	cmps          []rgw.BIEntry
+	unlist        []string
+	restore       map[string][]byte
+	null          map[string][]byte
 	hasOLH        bool
 }
 
@@ -141,7 +147,14 @@ func (b *bucketOLHIndex) linkOLH(ctx context.Context, head *op.ObjectState, key 
 	return b.x.guardedWrite(ctx, func(w *radosclient.WriteOp) { b.addLink(w, head, key, opTag, f) })
 }
 
-// addLink adds linkOLH's compares and call to w.
+// addLink adds linkOLH's compares and call to w, f's removals and restored
+// entries ahead of the call, and f.null after it, with the removal of the list
+// entry the class made at epoch 1. An op's writes land in its order, so an entry
+// the class writes under one of those keys stands over the first and not over
+// the last. The class reads the omap as
+// it was before the op, and sees none of them
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/osd/PrimaryLogPG.cc#L7779-L7800 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/osd/PrimaryLogPG.cc#L7856-L7877 at v20.2.4).
 func (b *bucketOLHIndex) addLink(w *radosclient.WriteOp, head *op.ObjectState, key meta.ObjKey, opTag string, f olhLinkFields) {
 	for _, c := range f.cmps {
 		w.OmapCmp(c.Idx, radosclient.CmpEQ, c.Data)
@@ -149,11 +162,21 @@ func (b *bucketOLHIndex) addLink(w *radosclient.WriteOp, head *op.ObjectState, k
 	if f.hasOLH {
 		b.requireOLH(w)
 	}
+	if len(f.unlist) > 0 {
+		w.OmapRmKeys(f.unlist)
+	}
+	if len(f.restore) > 0 {
+		w.OmapSet(f.restore)
+	}
 	rgw.LinkOLH(w, rgw.LinkOLHOp{
 		Key: versionKey(key), OLHTag: headOLHTag(head), DeleteMarker: f.deleteMarker, OpTag: opTag,
 		Meta: f.meta, OLHEpoch: f.epoch, LogOp: b.x.logOp(), UnmodSince: f.unmodSince,
 		HighPrecisionTime: f.highPrecision, ZonesTrace: b.x.zonesTrace(),
 	}, b.x.s.release)
+	if len(f.null) > 0 {
+		w.OmapRmKeys([]string{rgw.ListIndexKey(b.olhKey(), 1)})
+		w.OmapSet(f.null)
+	}
 }
 
 // unlinkInstance is bucket_index_unlink_instance

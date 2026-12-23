@@ -39,6 +39,7 @@ type aroundCluster struct {
 	around     func(op *radosclient.WriteOp, send sendFunc) (uint64, error)
 	beforeRead func(op *radosclient.ReadOp)
 	readCtx    func(ctx context.Context, op *radosclient.ReadOp) error
+	readOID    func(oid string) error
 	writeCtx   func(ctx context.Context, op *radosclient.WriteOp, send sendFunc) (uint64, error)
 }
 
@@ -58,6 +59,13 @@ func (c *aroundCluster) setReadCtx(fn func(ctx context.Context, op *radosclient.
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.readCtx = fn
+}
+
+// setReadOID has fn answer for each read of an object, by its name.
+func (c *aroundCluster) setReadOID(fn func(oid string) error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.readOID = fn
 }
 
 func (c *aroundCluster) setWriteCtx(fn func(ctx context.Context, op *radosclient.WriteOp, send sendFunc) (uint64, error)) {
@@ -96,13 +104,18 @@ func (p *aroundPool) Write(ctx context.Context, oid string, op *radosclient.Writ
 
 func (p *aroundPool) Read(ctx context.Context, oid string, op *radosclient.ReadOp, flags radosclient.OpFlags) (uint64, error) {
 	p.c.mu.Lock()
-	before, withCtx := p.c.beforeRead, p.c.readCtx
+	before, withCtx, byOID := p.c.beforeRead, p.c.readCtx, p.c.readOID
 	p.c.mu.Unlock()
 	if before != nil {
 		before(op)
 	}
 	if withCtx != nil {
 		if err := withCtx(ctx, op); err != nil {
+			return 0, err
+		}
+	}
+	if byOID != nil {
+		if err := byOID(oid); err != nil {
 			return 0, err
 		}
 	}

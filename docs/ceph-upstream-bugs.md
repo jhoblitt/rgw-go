@@ -18598,9 +18598,11 @@ Every new entry adds its row to this table, in document order.
 - **Kind:** defect, S3-correctness of versioning: a DELETE by version id of a
   key's current version answers success and removes nothing, every time, when
   the version listed next below it has a list entry and no instance entry.
-  Not security-relevant: only an OSD failure, which no client can cause,
-  leaves such an entry by the way below. Unreproduced on a radosgw: run on
-  the emulator's class alone, with radosgw's delete sent step by step.
+  Not security-relevant: of the two ways below that leave such an entry, one
+  takes an OSD failure, which no client can cause, and the other a change of
+  the bucket's versioning by someone allowed it, and both stay within the
+  bucket. Unreproduced on a radosgw: run on the emulator's class alone, with
+  radosgw's delete and its null write sent step by step.
 - **Evidence:** paths are under `src/`.
   - `rgw_bucket_unlink_instance` of the version the OLH entry names takes the
     next list entry of the key (`find_next_key`) and makes it current. That
@@ -18620,6 +18622,17 @@ Every new entry adds its row to this table, in document order.
     head
     removal](#radosgws-clear_olh-clears-the-indexs-olh-entry-after-a-failed-head-removal)"
     is how a key loses its OLH entry.
+  - A null write that cancels leaves one too, with no OSD failure. It prepares
+    on the plain entry of a key never versioned, a versioned PUT's link turns
+    that entry into the null version's instance and list entries, neither
+    marked as existing
+    ([cls_rgw.cc:1606-1619](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1606-L1619),
+    [cls_rgw.cc:1735-1748](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1735-L1748)),
+    and the cancel removes the instance entry alone
+    ([cls_rgw.cc:1095-1109](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1095-L1109),
+    [cls_rgw.cc:1230-1244](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1230-L1244)).
+    The key's oldest version is then the one that cannot be deleted. It takes
+    a change of the bucket's versioning between the two writes.
 - **Impact:** the client is told the version is gone, and it stays stored,
   billed and current. By reading, the leftover also keeps the bucket: `check_bucket_empty`
   counts any listed entry
@@ -18631,7 +18644,11 @@ Every new entry adds its row to this table, in document order.
   the key lists that one version (docs/differences.md, "A key whose OLH entry
   a failed clear took is repaired where that is provably safe"). Over an entry
   a radosgw left, or one of a key that listed two versions, it answers as
-  radosgw does; phase 2 Task C21 is to remove the entry.
+  radosgw does; phase 2 Task C21 is to remove the entry. A versioned write
+  that finds the key's OLH entry gone takes up to 16 such entries off the
+  list where they come first and nothing is stored of them
+  (docs/differences.md, "A versioned write whose key's OLH entry is gone reads
+  as written").
 - **Upstream:** none found for the failed unlink. Searches of
   tracker.ceph.com's full text for `unlink_instance`, `unlink_instance
   ENOENT`, `rgw_bucket_unlink_instance`, `find_next_key`, `olh versioned
@@ -18692,9 +18709,15 @@ Every new entry adds its row to this table, in document order.
 - **Releases:** Squid and Tentacle, checked at v19.2.7 and v20.2.4.
 - **rgw-go:** its own clear no longer leaves such a head without its entry
   (docs/differences.md, "A clear whose head removal fails leaves the index
-  alone"). On a head a radosgw left, its replay takes the link when the new
-  version id sorts before the old one, and otherwise the PUT reads 404 until
-  the next write; phase 2 Task C20 is to end that.
+  alone"). On a head a radosgw left, its link of a named version or delete
+  marker carries an epoch above `olh.ver` and above every version the key
+  lists, so the key reads as written (docs/differences.md, "A versioned write
+  whose key's OLH entry is gone reads as written"). Two cases stay open. Where
+  a radosgw wrote the key first after the loss, the entry is there again,
+  behind `olh.ver`, and rgw-go's next PUT can still answer success and read
+  404 or an older version (phase 2 Task C25). A null version's link carries no
+  such epoch: the key reads as written, but the older version is listed above
+  it (phase 2 Task C26).
 - **Upstream:** none found. Searches of tracker.ceph.com's full text for
   `clear_olh`, `apply_olh_log`, `OLH_VER`, `update_olh ECANCELED`, `olh epoch
   2 ECANCELED` and `olh 404 put versioned`, and of ceph/ceph's issues and pull
