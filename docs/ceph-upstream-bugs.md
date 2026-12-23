@@ -817,7 +817,14 @@ Every new entry adds its row to this table, in document order.
     too, a third that overlapped the second loses and cancels, and the first's
     completion lands last. The listing then shows the first's ETag, size and
     mtime, and quota counts its size, until the next change of the key; no
-    listing repairs it, as nothing is pending. A read follows the head.
+    listing repairs it, as nothing is pending, but
+    `radosgw-admin bucket check --check-objects --fix`, whose listing checks
+    every head, rewrites the entry
+    ([rgw_bucket.cc:448](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L448),
+    [rgw_bucket.cc:585](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L585)).
+    A read follows the head. Lifecycle, by reading, takes no wrong action but
+    skips the object until then: rgw-go requires the entry's mtime and ETag of
+    the head, and radosgw the mtime.
     Through radosgw the first two must be on different gateways, or overlap,
     as librados keeps one gateway's completions in the order sent; through
     rgw-go they may be on one, as its completions keep no order
