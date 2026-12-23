@@ -30,8 +30,23 @@ const (
 // authentication left in r.Body to its final Read, whose error is returned,
 // the payload's verdict among them: radosgw drops that verdict
 // (docs/differences.md, "A body read whole is checked against its signed
-// hash"). A body that ends short of its length is RequestTimeout.
+// hash"). A body that ends short of its length is RequestTimeout. The body
+// read is then held to the request's Content-MD5 (CheckContentMD5), which
+// radosgw does not read here.
 func ReadParamBody(r *Request, maxLen uint64) ([]byte, error) {
+	body, err := readWholeParam(r, maxLen)
+	if err != nil {
+		return nil, err
+	}
+	if err := CheckContentMD5(r, body); err != nil {
+		return nil, err
+	}
+	return body, nil
+}
+
+// readWholeParam is ReadParamBody without the Content-MD5, for the op that
+// compares it itself.
+func readWholeParam(r *Request, maxLen uint64) ([]byte, error) {
 	src := r.Body
 	if src == nil {
 		src = http.NoBody

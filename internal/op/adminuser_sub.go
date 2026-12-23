@@ -793,7 +793,8 @@ func (o *SetUserQuota) VerifyPermission(_ context.Context, r *Request) error {
 // is 0 and that is not chunked, are EINVAL before RGWUser::init by uid. Then
 // the body, read only once the user is found: UserQuotas for both quotas,
 // one RGWQuotaInfo otherwise, each at most 1024 bytes. For one quota an
-// empty chunked body falls back to the arguments, which start from
+// empty chunked body, or none under a Content-MD5 that is an empty body's
+// (CheckContentMD5), falls back to the arguments, which start from
 // RGWQuotaInfo's defaults, so check_on_raw is false, and default to the
 // current values. A maximum size below 0 other than -1 is refused with
 // ErrInvalidArgument, which radosgw stores. RGWUser::modify writes the
@@ -821,6 +822,8 @@ func (o *SetUserQuota) Execute(ctx context.Context, r *Request) error {
 			return err
 		}
 		useParams = len(body) == 0 && o.QuotaType != ""
+	} else if digestErr := CheckContentMD5(r, nil); digestErr != nil {
+		return digestErr
 	}
 	switch {
 	case o.QuotaType == "":

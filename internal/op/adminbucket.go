@@ -761,7 +761,8 @@ func (o *SetBucketQuota) VerifyPermission(_ context.Context, r *Request) error {
 // must exist; a request with a body, a Content-Length above 0 or chunked,
 // gives one RGWQuotaInfo of at most 1024 bytes, and one without, or with an
 // empty chunked body, the arguments over the bucket's current quota, the
-// bucket read under the uid's tenant by its unsplit name. A size that would
+// bucket read under the uid's tenant by its unsplit name, once a Content-MD5
+// is an empty body's (CheckContentMD5). A size that would
 // lift the limit is refused as the user quota set refuses it
 // (QuotaParams.apply, validSizeLimit). Then
 // RGWBucketAdminOp::set_quota: RGWBucket::init, and the instance written
@@ -783,6 +784,8 @@ func (o *SetBucketQuota) Execute(ctx context.Context, r *Request) error {
 			}
 		}
 		useParams = len(body) == 0
+	} else if err := CheckContentMD5(r, nil); err != nil {
+		return err
 	}
 	if useParams {
 		cur, err := env.Buckets.GetBucket(ctx, o.UID.Tenant, o.Bucket)

@@ -2,7 +2,6 @@ package s3
 
 import (
 	"context"
-	"crypto/md5" //nolint:gosec // Content-MD5 is an MD5
 	"encoding/xml"
 	"fmt"
 	"net/http"
@@ -354,13 +353,11 @@ func (wr *objectWrites) uploadPartChecks(ctx context.Context, r *op.Request, o *
 	if err := objectLock(r); err != nil {
 		return err
 	}
-	if v, ok := op.HeaderValue(r.Header, "Content-MD5"); ok {
-		sum, ok := cephUnarmor(rgwtext.CString(v))
-		if !ok || len(sum) != md5.Size {
-			return op.ErrInvalidDigest
-		}
-		o.ContentMD5 = sum
+	sum, err := op.ContentMD5(r)
+	if err != nil {
+		return err
 	}
+	o.ContentMD5 = sum
 	attrs, err := requestAttrs(r, wr.generic, true)
 	if err != nil {
 		return err

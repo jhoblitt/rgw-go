@@ -2,7 +2,6 @@ package s3
 
 import (
 	"context"
-	"crypto/md5" //nolint:gosec // Content-MD5 is an MD5
 	"fmt"
 	"net/http"
 	"strings"
@@ -120,13 +119,11 @@ func (wr *objectWrites) putObjectParams(r *op.Request, o *op.PutObject) error {
 			return err
 		}
 	}
-	if v, ok := op.HeaderValue(r.Header, "Content-MD5"); ok {
-		sum, ok := cephUnarmor(rgwtext.CString(v))
-		if !ok || len(sum) != md5.Size {
-			return op.ErrInvalidDigest
-		}
-		o.ContentMD5 = sum
+	sum, err := op.ContentMD5(r)
+	if err != nil {
+		return err
 	}
+	o.ContentMD5 = sum
 	attrs, err := requestAttrs(r, wr.generic, true)
 	if err != nil {
 		return err
@@ -520,75 +517,6 @@ func objectLock(r *op.Request) error {
 // legal hold, which get_params keeps as obj_retention or obj_legal_hold.
 func namesObjectLock(r *op.Request) bool {
 	return hasHeader(r, "X-Amz-Object-Lock-Mode") || hasHeader(r, "X-Amz-Object-Lock-Legal-Hold")
-}
-
-// cephUnarmor is ceph_unarmor
-// (https://github.com/ceph/ceph/blob/v19.2.6/src/common/armor.c#L99-L131 at v19.2.6
-// and v20.2.4) into the 17-byte buffer RGWPutObj::execute passes: groups of
-// four base64 digits, "-" and "_" read as "+" and "/" and "=" as a zero
-// digit, line feeds between groups skipped; an "=" in a group's third or
-// fourth place ends the decode there, whatever follows. A group cut short, a
-// byte that is no digit and output past the buffer fail.
-func cephUnarmor(src string) ([]byte, bool) {
-	const capacity = md5.Size + 1
-	dst := make([]byte, 0, capacity)
-	put := func(c int) bool {
-		if len(dst) == capacity {
-			return false
-		}
-		dst = append(dst, byte(c)) //nolint:gosec // the low byte, as SET_DST stores a char
-		return true
-	}
-	for i := 0; i < len(src); {
-		if src[i] == '\n' {
-			i++
-			continue
-		}
-		if i+4 > len(src) {
-			return nil, false
-		}
-		a, b, c, d := armorBits(src[i]), armorBits(src[i+1]), armorBits(src[i+2]), armorBits(src[i+3])
-		if a < 0 || b < 0 || c < 0 || d < 0 {
-			return nil, false
-		}
-		if !put(a<<2 | b>>4) {
-			return nil, false
-		}
-		if src[i+2] == '=' {
-			return dst, true
-		}
-		if !put((b&15)<<4 | c>>2) {
-			return nil, false
-		}
-		if src[i+3] == '=' {
-			return dst, true
-		}
-		if !put((c&3)<<6 | d) {
-			return nil, false
-		}
-		i += 4
-	}
-	return dst, true
-}
-
-// armorBits is armor.c's decode_bits: a base64 digit's value, -1 for a byte
-// that is none.
-func armorBits(c byte) int {
-	switch {
-	case 'A' <= c && c <= 'Z':
-		return int(c - 'A')
-	case 'a' <= c && c <= 'z':
-		return int(c-'a') + 26
-	case '0' <= c && c <= '9':
-		return int(c-'0') + 52
-	case c == '+' || c == '-':
-		return 62
-	case c == '/' || c == '_':
-		return 63
-	case c == '=':
-		return 0
-	}
-	return -1
 }
 
 // successStatus is get_success_retcode over rgw_s3_success_create_obj_status
