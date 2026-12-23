@@ -34,11 +34,16 @@ The families are named for the task whose review built them: V21 and V22 for
 the replay and the lifecycle transition, V23 for the removals, V25 for the
 record of an unlisted removal, V33 for the first link of a write of the null
 version (`testdata/v33adv_a_test.go`), V43 for a pass over a removal a stopped
-delete left logged (`testdata/v43adv_a_test.go`), which draws `V33ADV_SEEDS`
-schedules an arm and keeps about 0.35 MB of each until its `go test` ends, so
-focus a long run on one arm and release. An op the subject sends from several
+delete left logged (`testdata/v43adv_a_test.go`), and V45 for several replays
+of one logged removal of the null version (`testdata/v45adv_a_test.go`). V43
+and V45 draw `V33ADV_SEEDS` schedules an arm and keep about 0.35 MB of each
+until their `go test` ends, so focus a long run on one arm and release. An op
+the subject sends from several
 goroutines at once, as a quota check reads the index shards, cannot be
-scheduled: `advCluster.ungated` lets it through.
+scheduled: `advCluster.ungated` lets it through. Nor can the read of an index
+entry a removal sends beside its head op: `advReadsBeside` lets it through, so
+a schedule never has it end after the head op, and a tree that sends it before
+the head op is measured without that step.
 
 ## How to run it
 
@@ -56,7 +61,8 @@ hack/olhsched/cmp.sh try base head               # what the two answered differe
 
 `run.sh TAG SEEDS FOCUS TREE...` runs the specs `FOCUS` matches, as a Ginkgo
 focus, on each tree in turn. The whole set is
-`'V21ADV|V22ADV|V23ADV|V23R|V23SC|V25ADV|V33ADV|V43ADV'`. Results:
+`'V21ADV|V22ADV|V23ADV|V23R|V23SC|V25ADV|V33ADV|V43ADV|V45ADV'`.
+Results:
 
 - `out/TAG/<tree>-<part>.tsv` — one line per schedule, plus a `-total` line per
   family. A family names its own part.

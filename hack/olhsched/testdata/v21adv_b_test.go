@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"maps"
 	"math/rand/v2"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -319,8 +320,25 @@ func (p *advPool) WithLocator(l string) radosclient.Pool {
 	return &advPool{Pool: p.Pool.WithLocator(l), c: p.c, name: p.name}
 }
 
+// advReadsBeside reports whether the read under way is the one a removal of the
+// null version sends beside its head op (indexOp.readBack): an actor has one
+// gate at a time, and the head op's is the one scheduled.
+func advReadsBeside() bool {
+	var pcs [32]uintptr
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs[:])])
+	for {
+		f, more := frames.Next()
+		if strings.HasSuffix(f.Function, ".(*indexOp).readBack") {
+			return true
+		}
+		if !more {
+			return false
+		}
+	}
+}
+
 func (p *advPool) Read(ctx context.Context, oid string, o *radosclient.ReadOp, flags radosclient.OpFlags) (uint64, error) {
-	if sc := p.c.sc.Load(); sc != nil && (p.c.ungated == nil || !p.c.ungated(oid)) {
+	if sc := p.c.sc.Load(); sc != nil && (p.c.ungated == nil || !p.c.ungated(oid)) && !advReadsBeside() {
 		g := &advGate{kind: "r", pool: p.name, oid: oid, steps: o.Steps()}
 		sc.announce(ctx, g)
 		if st := p.c.stall; st != nil && st(ctx, g) {
