@@ -514,28 +514,8 @@ review and verified against the tree.
   bucket route, so a name any caller computes is covered:
   - In JSON a name is escaped as `json_stream_escaper` escapes a value, so
     one holding no `"`, `\`, byte below 0x20 or 0x7f keeps radosgw's bytes.
-    A name that is not valid UTF-8 is percent-encoded whole instead, as the
-    XML fallback encodes one: `json_stream_escaper` copies every byte from
-    0x80 up, so radosgw's document carries those bytes raw, no compliant
-    reader accepts them, Go's `encoding/json` maps each to U+FFFD, and two
-    names that differ only there become one member. The one collision this
-    leaves is a name that literally spells another's encoding, since a name
-    that is valid UTF-8 keeps radosgw's bytes and its percent sign is
-    written as it stands: the two are then a repeated member of the same
-    name, and a reader that keeps the last of a repeated name, as Go's
-    `encoding/json` does, discards the earlier one's value. That is
-    narrower than what it replaces, where every pair of names differing
-    only in bytes no reader accepts collided, and both names are the same
-    client's own.
-  - **A value that is not valid UTF-8 still goes out raw in JSON, so a
-    strict reader refuses the document.** `json_stream_escaper` copies
-    every byte from 0x80 up, and rgw-go copies them too, so the admin
-    JSON document of a bucket whose tag value holds such a byte raises
-    `UnicodeDecodeError` in Python's `json.loads`, where the same bucket's
-    XML document parses (the value bullet below). The key half of the same
-    hole is closed, above; the value half is a numbered plan task, because
-    the escaping it needs is the admin-only one the value bullet
-    introduces.
+    A byte of a name that is not valid UTF-8 is marked in an admin
+    document ("An admin JSON document is always UTF-8" below).
   - In XML every element, and in HTML a section and a `dump_null`, is named
     only by a name that is an
     [NCName](https://www.w3.org/TR/xml-names/#NT-NCName) built from the
@@ -617,6 +597,105 @@ review and verified against the tree.
     `<_escaped name="k%00z">v</_escaped>` and `<li>k\ufffdz: v</li>`, so two
     keys that radosgw's document cannot tell apart stay distinct in
     rgw-go's.
+- **An admin JSON document is always UTF-8.** `json_stream_escaper` copies
+  every byte from 0x80 up
+  ([escape.cc:254-286](https://github.com/ceph/ceph/blob/v19.2.7/src/common/escape.cc#L254-L286),
+  [escape.cc:254-286](https://github.com/ceph/ceph/blob/v20.2.4/src/common/escape.cc#L254-L286)),
+  so a stored name or value that is not UTF-8 makes radosgw's document one
+  that a strict JSON reader refuses, and Go's `encoding/json` reads each
+  such byte as U+FFFD, so two names that differ there become one
+  ([radosgw's admin JSON copies a string that is not
+  UTF-8](ceph-upstream-bugs.md#radosgws-admin-json-copies-a-string-that-is-not-utf-8)).
+  In every JSON document the admin API answers with, metadata get and list
+  included, rgw-go writes each byte that is not part of valid UTF-8 as U+FFFD,
+  the replacement character, followed by the byte's two hex digits, upper
+  case, in a member's value and in its name alike. The bytes `a`, 0xff, `b`
+  are written `a`, U+FFFD, `FFb`.
+  - **Everything else keeps radosgw's bytes**, and a string that is valid
+    UTF-8 is written whole as radosgw writes it: a noncharacter such as
+    U+FFFF, a U+FFFD the string holds, and a string that spells a
+    percent-encoding, such as `caf%E9`, included.
+  - **Such a name is sent back as its bytes.** For each mark a client sends
+    `%` and the two digits, as in `uid=a%FFb`, and encodes the rest of the
+    name as it encodes any argument. That reaches a user and a bucket. It
+    does not reach an object, since rgw-go answers NoSuchKey for an object
+    name that is not UTF-8 without asking the store.
+  - **The text itself reaches no name that exists**, but for one that holds
+    U+FFFD and those digits. The mark is not percent-encoding, which would
+    reach another name: the admin API's `get_string` arguments, `uid`,
+    `bucket` and `object` among them, are decoded once more than the query is
+    ([rgw_rest.cc:859-876](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L859-L876),
+    [rgw_rest.cc:859-876](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L859-L876)),
+    and the metadata API's `key` is not, so a text `a%FF` would reach the
+    bytes `a`, 0xff on the first and the string `a%FF` on the second.
+  - **A request that creates, creates under the text sent back.** It leaves
+    the name listed alone and answers success:
+    - `PUT /admin/user?uid=` creates a second user, and so does a metadata
+      put of a `user` document that names no access key, email or, within
+      an account, display name the listed user holds;
+    - a subuser create and an access key create make one of the marked name;
+    - a bucket link gives the bucket that name when it is sent as
+      `new-bucket-name`;
+    - on a versioned bucket an object removal writes a delete marker under
+      the marked name, as it does for any key with no object.
+  - **A listed name that also holds a stray `%`**, one that two hex digits do
+    not follow, is emptied by the second decoding when it is sent encoded
+    once, or cut short where the `%` is one of its last two bytes, as on
+    radosgw and with no mark in it too. An empty `uid` is every
+    user to the usage trim and names no tenant to the bucket quota ([An admin
+    argument the second decoding empties counts as
+    absent](ceph-upstream-bugs.md#an-admin-argument-the-second-decoding-empties-counts-as-absent)).
+  - **A valid name that holds a percent-encoding still meets that second
+    decoding**, as on radosgw: the user `a%FF`, listed so and sent as a
+    client encodes it (`uid=a%25FF`), names the user of the bytes `a`, 0xff
+    there, and a removal removes that one. Encoded twice (`uid=a%2525FF`) it
+    names its own.
+  - **One collision is left.** A valid string that holds U+FFFD and two such
+    digits is written as the string whose byte they mark is. Two different
+    strings are otherwise never written alike.
+  - **Two members of one name** come of such a pair of names in one object,
+    and a parser that keeps one of them drops the other's value. Two
+    documents have names that are not fixed: the bucket stats, whose `tagset`
+    has a member for each tag key, and the zone, whose `tier_config` has one
+    for each key an operator set. No PutBucketTagging stores a key that is
+    not UTF-8, so the pair takes a tag set another writer, such as a
+    `bucket.instance` metadata put, stored. A fixed name repeats too: the
+    index check's `objects` has one member `object` for each key, as
+    radosgw's has, so such a parser keeps only the last.
+  - **The `marker` of a user's bucket listing is percent-encoded whole** when
+    the bucket's name it holds, which no S3 request creates, is not UTF-8:
+    `b%FF` where the listing says `b`, U+FFFD, `FF`. A client that sends the
+    marker back encoded once, as it sends any argument, gets the page after
+    that bucket, since the second decoding gives the name's own bytes; the
+    marked text would start the page before the bucket or past the ones that
+    follow it. The XML and HTML documents write the same form, where radosgw
+    writes the bytes. A marker that is UTF-8 is radosgw's: the name `b%41`
+    is decoded to `bA`, so the next page skips the names between the two and
+    `bA` itself. After a marker with a stray `%` the next page repeats buckets
+    already listed, and at one bucket a page the listing never ends.
+  - **A metadata document put back as it was read stores the marked text**
+    for such a value, where radosgw's own document put back to radosgw stores
+    the bytes again. A display name changes, and so does a secret key, which
+    then signs nothing the old one did, with no error for either. A user
+    whose id is not UTF-8 cannot be restored from its own document: put under
+    the id's bytes it answers 400, since the id in the document is another,
+    and put under the listed text it answers 409 where the listed user holds
+    an access key, an email or, within an account, the display name the
+    document names, as most users do, and otherwise creates a second user,
+    listed under the same text.
+  - **A bare value that a parser refuses is written as a string.** A zone's
+    tier configuration keeps a number as the text it was given, which radosgw
+    writes bare whatever it is
+    ([ceph_json.cc:29-36](https://github.com/ceph/ceph/blob/v19.2.7/src/common/ceph_json.cc#L29-L36),
+    [ceph_json.cc:29-36](https://github.com/ceph/ceph/blob/v20.2.4/src/common/ceph_json.cc#L29-L36)).
+    rgw-go writes between quotes one that is not JSON, such as `inf` and
+    `+5`, and a number whose size rounds past the largest 64-bit float, about
+    1.8e308, such as `1e999`, which Go's `encoding/json` refuses to read into
+    an `any`. A whole number of more than 4300 digits, which Python refuses,
+    is always one of those. Every other number stays bare, `1e-999`, which
+    reads as 0, included.
+  - Only a formatter the admin handler built does this. An object's `?layout`,
+    the JSON document the S3 API writes through one, keeps radosgw's bytes.
 - **A purging bucket removal checks the index is empty at the end.**
   Removing a bucket with purge-objects, or a user or account with
   purge-data, deletes every listed object and then removes the bucket

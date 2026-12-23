@@ -591,6 +591,7 @@ its checks against the source at a named tag.
 | [radosgw's abort leaves an empty part's head and its index entry](#radosgws-abort-leaves-an-empty-parts-head-and-its-index-entry) | [#85486](https://tracker.ceph.com/issues/85486) | [ceph/ceph#75779](https://github.com/ceph/ceph/pull/75779) | ✓ |
 | [radosgw retires a part's earlier uploads by the stripes of its last one](#radosgw-retires-a-parts-earlier-uploads-by-the-stripes-of-its-last-one) | [#85486](https://tracker.ceph.com/issues/85486) | [ceph/ceph#75779](https://github.com/ceph/ceph/pull/75779) | ✓ |
 | [radosgw writes a bucket tag's key as a member name, unescaped, in the admin bucket stats](#radosgw-writes-a-bucket-tags-key-as-a-member-name-unescaped-in-the-admin-bucket-stats) | pending | pending | ✓ |
+| [radosgw's admin JSON copies a string that is not UTF-8](#radosgws-admin-json-copies-a-string-that-is-not-utf-8) | none | none | ✓ |
 | [radosgw's list_parts reads an upload's whole part omap for every page once its part numbers have a gap](#radosgws-list_parts-reads-an-uploads-whole-part-omap-for-every-page-once-its-part-numbers-have-a-gap) | pending | pending | ✓ |
 | [radosgw's bucket instance metadata put names every index shard a document's num_shards counts](#radosgws-bucket-instance-metadata-put-names-every-index-shard-a-documents-num_shards-counts) | pending | pending | ✓ |
 | [radosgw's CompleteMultipartUpload reads no part checksum from its document](#radosgws-completemultipartupload-reads-no-part-checksum-from-its-document) | pending | pending | ✓ |
@@ -39066,10 +39067,11 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** no longer writes a name as markup. `dumpBucketStats` renders
   the tag set with each key as its member's name, as radosgw does
   (`internal/admin/bucket.go`), but the formatters escape a name: JSON
-  escapes it as a string value and percent-encodes one that is not valid
-  UTF-8 (`printName`, `escapeJSONName`, `internal/formatter/json.go`,
-  `name.go`), XML and HTML name an element only with a fourth-edition
-  NCName and write any other name's bytes percent-encoded in an attribute
+  escapes it as a string value and, in an admin document, marks each byte
+  that is not valid UTF-8 (`printName`, `internal/formatter/json.go`;
+  `adminJSONText`, `internal/formatter/name.go`), XML and HTML name an
+  element only with a fourth-edition NCName and write any other name's bytes
+  percent-encoded in an attribute
   (`xmlTags`, `isXMLName`, `internal/formatter/name.go`, `xmlname.go`), and
   HTML escapes a list item's name as its text (`item`,
   `internal/formatter/html.go`). A name that needs no escaping keeps
@@ -39080,12 +39082,61 @@ Every new entry adds its row to this table, in document order.
   `k\0z` radosgw writes the member `k`; and in the admin document every rune
   XML 1.0's `Char` production excludes is written as U+FFFD, where radosgw
   writes the `&#x00;` no reader accepts for a C0 control and copies U+FFFE and
-  U+FFFF. The JSON document still carries such a value's bytes raw, as radosgw
-  does, which a numbered plan task closes.
+  U+FFFF. A value that is not UTF-8 is the next entry's.
 - **Upstream:** pending.
 - **Found:** the adversarial sweep of multipart and the admin API,
   2026-11-21; seen on rgw-go's admin handler on both releases, and derived
   from the source for radosgw, not reproduced.
+
+## radosgw's admin JSON copies a string that is not UTF-8
+
+- **Kind:** defect, low: the document an admin tool parses. Unreproduced on
+  radosgw: derived from the source, and seen on rgw-go, which mirrored it.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - `json_stream_escaper` escapes `"`, `\`, every byte below 0x20 and 0x7f,
+    and copies every other byte, valid UTF-8 or not
+    ([escape.cc:254-286](https://github.com/ceph/ceph/blob/v19.2.7/src/common/escape.cc#L254-L286),
+    [escape.cc:254-286](https://github.com/ceph/ceph/blob/v20.2.4/src/common/escape.cc#L254-L286)),
+    and `JSONFormatter` writes every string value through it alone
+    (`print_quoted_string`,
+    [Formatter.cc:193-197](https://github.com/ceph/ceph/blob/v19.2.7/src/common/Formatter.cc#L193-L197),
+    [Formatter.cc:201-205](https://github.com/ceph/ceph/blob/v20.2.4/src/common/Formatter.cc#L201-L205)).
+    JSON text is UTF-8
+    ([RFC 8259, section 8.1](https://www.rfc-editor.org/rfc/rfc8259#section-8.1)),
+    so a document holding such a string is not JSON.
+  - Not every string is checked before it is stored. The admin user create
+    takes `uid` and `display-name` through `get_string`, which only decodes
+    them
+    ([rgw_rest_user.cc:173-176](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rest_user.cc#L173-L176),
+    [rgw_rest_user.cc:174-177](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rest_user.cc#L174-L177)),
+    and checks the display name of an account's user alone, where an
+    account's name must pass `check_utf8`
+    ([rgw_account.cc:95-101](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_account.cc#L95-L101),
+    [rgw_account.cc:95-101](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_account.cc#L95-L101)).
+  - One such user id makes the whole of the user section's metadata listing
+    unreadable to a strict reader
+    ([rgw_rest_metadata.cc:151-155](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_metadata.cc#L151-L155),
+    [rgw_rest_metadata.cc:151-155](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_metadata.cc#L151-L155)).
+    A reader that replaces each such byte by U+FFFD, as Go's `encoding/json`
+    does, reads two ids that differ only there as one.
+- **Releases:** v19.2.7 and v20.2.4.
+- **rgw-go:** writes each byte that is not UTF-8 as U+FFFD and its two hex
+  digits in the admin API's JSON (`adminJSONText`, `internal/formatter/name.go`; docs/differences.md, "An
+  admin JSON document is always UTF-8").
+- **Upstream:** none for the formatter. A prior-art search on 2026-12-22 of
+  the tracker's full text and of ceph/ceph's pull requests, for
+  `json_stream_escaper`, `print_quoted_string`, `JSONFormatter`, `check_utf8`,
+  "invalid utf-8 json" and "UnicodeDecodeError", found the same fault met one
+  value at a time, each fixed where the value is dumped or left out:
+  [#1698](https://tracker.ceph.com/issues/1698) (Resolved, bucket names in the
+  op log), [#61588](https://tracker.ceph.com/issues/61588) (Resolved, two
+  attrs of `radosgw-admin object stat`),
+  [#7387](https://tracker.ceph.com/issues/7387) (Resolved, a pool's name) and
+  [#83960](https://tracker.ceph.com/issues/83960) (New, the caps of `ceph auth
+  dump-keys`, with [ceph/ceph#74856](https://github.com/ceph/ceph/pull/74856)).
+  None names the admin API.
+- **Found:** the review of phase-2 task F27, 2026-11-29; fixed in rgw-go by
+  task F48, 2026-12-22.
 
 ## radosgw's list_parts reads an upload's whole part omap for every page once its part numbers have a gap
 

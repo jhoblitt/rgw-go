@@ -35,20 +35,37 @@ func xmlTags(e, name string) (start, end string) {
 	return escapedElement + ` name="` + percentEncode(name) + `"`, escapedElement
 }
 
-// escapeJSONName is EscapeJSON for a member's name, with a name that is not
-// valid UTF-8 percent-encoded whole. json_stream_escaper copies every byte
-// from 0x80 up, so radosgw's document carries such a name's bytes raw; no
-// compliant reader can read them, Go's maps each to U+FFFD, and two names that
-// differ only in those bytes become one member (docs/differences.md). A name
-// that is valid UTF-8 keeps radosgw's bytes, so a name holding a percent sign
-// is written as it stands and can spell another name's encoding; that is the
-// one collision this leaves, in place of one between every pair of names that
-// differ only in bytes no reader accepts.
-func escapeJSONName(name string) string {
-	if utf8.ValidString(name) {
-		return EscapeJSON(name)
+const hexDigits = "0123456789ABCDEF"
+
+// adminJSONText is EscapeJSON over text a JSON document can carry: each byte
+// that is not part of valid UTF-8, which JSON text must be (RFC 8259, section
+// 8.1) and json_stream_escaper copies, is written as U+FFFD and the byte's two
+// upper-case hex digits, so "a\xffb" is written "a", U+FFFD, "FFb". Everything
+// else keeps radosgw's bytes.
+//
+// The mark is not percent-encoding, which the admin API's arguments decode,
+// some of them twice: a text sent back would name another string's user or
+// bucket. U+FFFD decodes to itself, so the text names nothing but a string
+// that holds U+FFFD and those digits (docs/differences.md, "An admin JSON
+// document is always UTF-8").
+func adminJSONText(s string) string {
+	if utf8.ValidString(s) {
+		return EscapeJSON(s)
 	}
-	return percentEncode(name)
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		r, n := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && n == 1 {
+			b.WriteRune(utf8.RuneError)
+			b.WriteByte(hexDigits[s[i]>>4])
+			b.WriteByte(hexDigits[s[i]&0x0f])
+		} else {
+			b.WriteString(s[i : i+n])
+		}
+		i += n
+	}
+	return EscapeJSON(b.String())
 }
 
 // xmlCharData is text an XML 1.0 document can carry: xmltext.Escape, with
@@ -114,7 +131,6 @@ func isXMLChar(r rune) bool {
 // and an invalid UTF-8 byte included, has a form an attribute value carries
 // without escaping.
 func percentEncode(s string) string {
-	const hexDigits = "0123456789ABCDEF"
 	var b strings.Builder
 	b.Grow(len(s))
 	for i := range len(s) {

@@ -2,7 +2,9 @@ package formatter
 
 import (
 	"bytes"
+	"encoding/json"
 	"strconv"
+	"unicode/utf8"
 
 	"github.com/jhoblitt/rgw-go/internal/rgwtext"
 )
@@ -16,13 +18,33 @@ type jsonSection struct {
 type jsonFormatter struct {
 	failure
 	pretty bool
-	buf    bytes.Buffer
-	stack  []jsonSection
+	// admin says this formatter writes the admin API's documents, whose names
+	// and values are always UTF-8 (text, adminJSONText). The S3 responses keep
+	// radosgw's bytes, so any other formatter leaves this false
+	// (docs/differences.md, "An admin JSON document is always UTF-8").
+	admin bool
+	buf   bytes.Buffer
+	stack []jsonSection
 }
 
 // NewJSON is JSONFormatter(pretty)
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/common/Formatter.cc#L153-L375 at v19.2.6).
 func NewJSON(pretty bool) Formatter { return &jsonFormatter{pretty: pretty} }
+
+// NewAdminJSON is NewJSON for a document the admin API serves, which parses
+// whatever bytes its names and values hold. Only internal/admin may call it,
+// for the reason NewAdminXML gives.
+func NewAdminJSON(pretty bool) Formatter { return &jsonFormatter{pretty: pretty, admin: true} }
+
+// text is what this formatter writes between the quotes of a name or a
+// string: radosgw's json_stream_escaper, and for an admin document
+// adminJSONText.
+func (j *jsonFormatter) text(s string) string {
+	if j.admin {
+		return adminJSONText(s)
+	}
+	return EscapeJSON(s)
+}
 
 // indent writes four spaces for each open section after the first.
 func (j *jsonFormatter) indent() {
@@ -53,9 +75,8 @@ func (j *jsonFormatter) printComma(s *jsonSection) {
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/common/Formatter.cc#L198-L217):
 // nothing at the top level, and no name inside an array. radosgw writes the
 // name between the quotes as it stands, where rgw-go escapes it as it escapes
-// a string value, a name that is not valid UTF-8 percent-encoded whole
-// (escapeJSONName; docs/differences.md, "A member's name is escaped in JSON
-// and an element's is an XML name").
+// a string value (docs/differences.md, "A member's name is escaped in JSON and
+// an element's is an XML name").
 func (j *jsonFormatter) printName(name string) {
 	if len(j.stack) == 0 {
 		return
@@ -67,7 +88,7 @@ func (j *jsonFormatter) printName(name string) {
 			j.buf.WriteString("    ")
 		}
 		j.buf.WriteByte('"')
-		j.buf.WriteString(escapeJSONName(name))
+		j.buf.WriteString(j.text(name))
 		j.buf.WriteByte('"')
 		if j.pretty {
 			j.buf.WriteString(": ")
@@ -124,13 +145,34 @@ func (j *jsonFormatter) value(name, v string) {
 func (j *jsonFormatter) quoted(name, v string) {
 	j.printName(name)
 	j.buf.WriteByte('"')
-	j.buf.WriteString(EscapeJSON(v))
+	j.buf.WriteString(j.text(v))
 	j.buf.WriteByte('"')
 }
 
-func (j *jsonFormatter) DumpString(name, s string)    { j.quoted(name, s) }
-func (j *jsonFormatter) DumpStream(name, s string)    { j.quoted(name, s) }
-func (j *jsonFormatter) DumpUnquoted(name, s string)  { j.value(name, rgwtext.CString(s)) }
+func (j *jsonFormatter) DumpString(name, s string) { j.quoted(name, s) }
+func (j *jsonFormatter) DumpStream(name, s string) { j.quoted(name, s) }
+
+// DumpUnquoted writes s bare, as radosgw does, but in an admin document only
+// where s is JSON a reader takes: any other text is written as a string, a
+// number past a float64's range included (bareJSON).
+func (j *jsonFormatter) DumpUnquoted(name, s string) {
+	s = rgwtext.CString(s)
+	if j.admin && !bareJSON(s) {
+		j.quoted(name, s)
+		return
+	}
+	j.value(name, s)
+}
+
+// bareJSON says whether s may stand bare in an admin document: it is UTF-8 and
+// JSON, and encoding/json reads it into an any, which it does with no number
+// whose size rounds past the largest float64. Every whole number Python
+// refuses, one of more than 4300 digits, is such a number too.
+func bareJSON(s string) bool {
+	var v any
+	return utf8.ValidString(s) && json.Unmarshal([]byte(s), &v) == nil
+}
+
 func (j *jsonFormatter) DumpInt(name string, v int64) { j.value(name, strconv.FormatInt(v, 10)) }
 
 func (j *jsonFormatter) DumpUnsigned(name string, v uint64) { j.value(name, strconv.FormatUint(v, 10)) }

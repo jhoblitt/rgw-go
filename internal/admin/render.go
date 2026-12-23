@@ -31,7 +31,8 @@ func (f Format) mimeType() string {
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest.cc#L1766-L1804 at v19.2.6):
 // XML lowercases names for a bulk-delete or multipart-manifest=delete query;
 // HTML is pretty only for the website endpoint, which an admin request never
-// is.
+// is. Each is the admin form, which parses whatever bytes a stored name or
+// value holds.
 func (q Request) newFormatter() formatter.Formatter {
 	switch q.Format {
 	case FormatXML:
@@ -40,7 +41,7 @@ func (q Request) newFormatter() formatter.Formatter {
 	case FormatHTML:
 		return formatter.NewAdminHTML(false)
 	default:
-		return formatter.NewJSON(false)
+		return formatter.NewAdminJSON(false)
 	}
 }
 

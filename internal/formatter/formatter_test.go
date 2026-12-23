@@ -382,18 +382,81 @@ var _ = Describe("formatter", func() {
 		Expect(doc).To(ContainSubstring("<F>\U0010ffff</F>"))
 		Expect(xmlParses(doc)).To(Succeed(), doc)
 	})
-	It("percent-encodes a JSON member name that is not valid UTF-8, where radosgw copies it", func() {
-		j := formatter.NewJSON(false)
+	It("marks each byte of an admin JSON member's name that is not UTF-8, where radosgw copies it", func() {
+		j := formatter.NewAdminJSON(false)
 		j.OpenObjectSection("tagset")
 		for i, name := range []string{"k\xc0\xaf", "k\xed\xa0\x80", "k\xfe", "k\xff", "k\x7f"} {
 			j.DumpString(name, strconv.Itoa(i))
 		}
 		j.CloseSection()
 		doc := string(j.Bytes())
-		Expect(doc).To(Equal(`{"k%C0%AF":"0","k%ED%A0%80":"1","k%FE":"2","k%FF":"3","k\u007f":"4"}`))
+		Expect(doc).To(Equal("{\"k\ufffdC0\ufffdAF\":\"0\",\"k\ufffdED\ufffdA0\ufffd80\":\"1\",\"k\ufffdFE\":\"2\",\"k\ufffdFF\":\"3\",\"k\\u007f\":\"4\"}"))
 		Expect(utf8.ValidString(doc)).To(BeTrue(), "radosgw's document carries the bytes raw")
 		var m map[string]string
 		Expect(json.Unmarshal([]byte(doc), &m)).To(Succeed())
 		Expect(m).To(HaveLen(5), "five keys, five members: %v", m)
 	})
+	DescribeTable("marks in an admin JSON value the bytes that are not UTF-8 and changes no other",
+		func(in, want string) {
+			for _, dump := range []func(f formatter.Formatter){
+				func(f formatter.Formatter) { f.DumpString("k", in) },
+				func(f formatter.Formatter) { f.DumpStream("k", in) },
+			} {
+				j := formatter.NewAdminJSON(false)
+				j.OpenObjectSection("s")
+				dump(j)
+				j.CloseSection()
+				Expect(string(j.Bytes())).To(Equal(`{"k":"` + want + `"}`))
+			}
+		},
+		Entry("a lone byte", "a\xffb", "a\ufffdFFb"),
+		Entry("a surrogate", "\xed\xa0\x80", "\ufffdED\ufffdA0\ufffd80"),
+		Entry("an overlong encoding", "\xc0\xaf", "\ufffdC0\ufffdAF"),
+		Entry("a truncated final rune after a whole one", "é\xc3", "é\ufffdC3"),
+		Entry("a rune past U+10FFFF", "\xf4\x90\x80\x80", "\ufffdF4\ufffd90\ufffd80\ufffd80"),
+		Entry("the rest of such a value", "a /%\"\x00\xff\ufffd%", "a /%\\\"\\u0000\ufffdFF\ufffd%"),
+		Entry("a percent-encoding", "caf%E9", "caf%E9"),
+		Entry("the text of a mark", "a\ufffdFFb", "a\ufffdFFb"),
+		Entry("a percent sign", "100%", "100%"),
+		Entry("two bytes of UTF-8", "é", "é"),
+		Entry("four", "\U0010ffff", "\U0010ffff"),
+		Entry("a noncharacter", "\ufffe\uffff", "\ufffe\uffff"),
+		Entry("a U+FFFD the value held", "\ufffd", "\ufffd"),
+		Entry("a NUL, which JSON escapes", "a\x00b", `a\u0000b`),
+		Entry("nothing", "", ""),
+	)
+	It("keeps every byte of an S3 document's names and values, as radosgw's own formatter does", func() {
+		// The S3 responses are radosgw's byte for byte, one that is not UTF-8
+		// included: only an admin formatter encodes (NewAdminJSON).
+		j := formatter.NewJSON(false)
+		j.OpenObjectSection("s")
+		j.DumpString("a\xffb", "c\xffd")
+		j.DumpStream("a%FFb", "c%FFd")
+		j.DumpUnquoted("u", "\xff")
+		j.CloseSection()
+		Expect(string(j.Bytes())).To(Equal("{\"a\xffb\":\"c\xffd\",\"a%FFb\":\"c%FFd\",\"u\":\xff}"))
+	})
+	DescribeTable("writes an admin value radosgw leaves bare as a string where it is not JSON",
+		func(in, want string) {
+			j := formatter.NewAdminJSON(false)
+			j.OpenObjectSection("s")
+			j.DumpUnquoted("k", in)
+			j.CloseSection()
+			Expect(string(j.Bytes())).To(Equal(`{"k":` + want + `}`))
+		},
+		Entry("a number", "1.50", "1.50"),
+		Entry("a literal", "true", "true"),
+		Entry("text cut at its NUL", "7\x00x", "7"),
+		Entry("a number JSON has no form for", "inf", `"inf"`),
+		Entry("the largest number a float64 rounds to", "1.7976931348623158e308", "1.7976931348623158e308"),
+		Entry("a number past it, which Go refuses", "1e999", `"1e999"`),
+		Entry("one below zero", "-1e999", `"-1e999"`),
+		Entry("the longest whole number that fits", strings.Repeat("9", 308), strings.Repeat("9", 308)),
+		Entry("more digits than Python reads", strings.Repeat("9", 5000), `"`+strings.Repeat("9", 5000)+`"`),
+		Entry("a number too small for a float64, which reads as 0", "1e-999", "1e-999"),
+		Entry("nothing", "", `""`),
+		Entry("bytes that are not UTF-8", "\xff", "\"\ufffdFF\""),
+		Entry("such bytes within quotes", "\"\xff\"", "\"\\\"\ufffdFF\\\"\""),
+		Entry("structure", `1,"x":2`, `"1,\"x\":2"`),
+	)
 })
