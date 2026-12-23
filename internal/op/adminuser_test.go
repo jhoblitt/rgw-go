@@ -891,6 +891,21 @@ func (g goneBucket) GetBucketUncached(ctx context.Context, tenant, name string) 
 	return g.Store.GetBucketUncached(ctx, tenant, name)
 }
 
+// staleBucket is a bucket store whose cache still holds stale, the record of a
+// bucket another gateway has changed since.
+type staleBucket struct {
+	op.BucketStore
+	stale op.BucketRecord
+}
+
+func (s staleBucket) GetBucket(ctx context.Context, tenant, name string) (*op.BucketRecord, error) {
+	if name == s.stale.Info.Bucket.Name {
+		rec := s.stale
+		return &rec, nil
+	}
+	return s.BucketStore.GetBucket(ctx, tenant, name)
+}
+
 // editedBucketList is a user store whose listing of owner's buckets is what
 // edit makes of the stored one: with the entry a delete that failed at its
 // unlink leaves, or with entries that carry no bucket id.

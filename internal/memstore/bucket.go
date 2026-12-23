@@ -193,12 +193,22 @@ func (s *Store) RelistUnlisted(context.Context, *op.BucketRecord) (int, error) {
 // objects goes, and its in-flight uploads with it, as RadosBucket::remove
 // aborts them; one of another zonegroup is refused as the RADOS store
 // refuses it.
-func (s *Store) DeleteBucket(_ context.Context, rec *op.BucketRecord) error {
+func (s *Store) DeleteBucket(ctx context.Context, rec *op.BucketRecord) error {
+	return s.DeleteBucketAuthorized(ctx, rec, nil)
+}
+
+// DeleteBucketAuthorized implements op.BucketStore.
+func (s *Store) DeleteBucketAuthorized(_ context.Context, rec *op.BucketRecord, allowed func(*op.BucketRecord) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	b, err := s.instance(rec)
 	if err != nil {
 		return err
+	}
+	if allowed != nil && b.rec.Version != rec.Version {
+		if err := allowed(copyBucket(&b.rec)); err != nil {
+			return err
+		}
 	}
 	if zg := b.rec.Info.Zonegroup; !s.cfg.ZoneGroup.Equals(zg) {
 		return fmt.Errorf("%w: bucket %s belongs to zonegroup %q", op.ErrPermanentRedirect, rec.Info.Bucket.Name, zg)

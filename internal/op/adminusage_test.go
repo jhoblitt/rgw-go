@@ -364,6 +364,22 @@ var _ = Describe("admin usage ops", func() {
 			}
 		})
 
+		It("trims the usage of the bucket's owner, not of the one a stale cache names", func() {
+			rec, err := store.GetBucket(ctx, "", "plain")
+			Expect(err).NotTo(HaveOccurred())
+			stale := staleBucket{store, *rec}
+			stale.stale.Info.Owner = meta.UserOwner(meta.UserID{ID: "bob"})
+			env.Buckets = stale
+			put("bob", "plain", h1, "put_obj", 1)
+			Expect(trim(&op.TrimUsage{UID: "bob", Bucket: "plain", End: math.MaxUint64})).To(MatchError(op.ErrInvalidArgument))
+			Expect(left()).To(ContainElements("alice/plain", "bob/plain"))
+			Expect(trim(&op.TrimUsage{UID: "alice", Bucket: "plain", End: math.MaxUint64})).To(Succeed())
+			Expect(left()).To(Equal([]string{"alice/other", "bob/b", "bob/plain"}))
+			put("alice", "plain", h1, "put_obj", 1)
+			Expect(trim(&op.TrimUsage{Bucket: "plain", End: math.MaxUint64})).To(Succeed())
+			Expect(left()).To(Equal([]string{"alice/other", "bob/b", "bob/plain"}))
+		})
+
 		It("answers NoSuchKey for a missing bucket and UnknownError for an account's, trimming nothing", func() {
 			Expect(trim(&op.TrimUsage{Bucket: "missing", End: math.MaxUint64})).To(MatchError(op.ErrNoSuchKey))
 			err := trim(&op.TrimUsage{Bucket: "acctb", End: math.MaxUint64})

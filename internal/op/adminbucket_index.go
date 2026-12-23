@@ -62,11 +62,19 @@ func (o *CheckBucketIndex) VerifyPermission(_ context.Context, r *Request) error
 // (docs/differences.md, "Admin responses carry a Content-Type on every
 // body"). check-objects without fix is check_object_index's EINVAL, which
 // radosgw reaches after a multipart check that, without fix, removes
-// nothing.
+// nothing. A fix reads the bucket past the store's cache: on a record from
+// before a reshard it would mend the index the bucket no longer uses and answer
+// success.
 func (o *CheckBucketIndex) Execute(ctx context.Context, r *Request) error {
 	env := r.Env
 	o.InvalidMultipart, o.Objects, o.Existing, o.Calculated = []string{}, nil, nil, nil
 	rec, err := loadAdminBucket(ctx, env, meta.UserID{}, o.Bucket)
+	if err == nil && o.Fix {
+		b := rec.Info.Bucket
+		if rec, err = env.Buckets.GetBucketUncached(ctx, b.Tenant, b.Name); errors.Is(err, ErrNoSuchBucket) {
+			return ErrNoSuchKey
+		}
+	}
 	if err != nil {
 		return err
 	}

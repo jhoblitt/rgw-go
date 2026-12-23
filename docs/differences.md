@@ -1571,6 +1571,26 @@ review and verified against the tree.
     owner's entry by name and logs a failure. An unlink removes the named
     owner's entry by name, as radosgw does, and returns a failure that
     radosgw logs and skips.
+  - An unlink reads the bucket's entry point and instance past the metadata
+    cache before it writes anything. radosgw takes the user's list entry and
+    then judges the entry point through its cache
+    ([rgw_bucket.cc:3424-3453](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L3424-L3453),
+    [rgw_bucket.cc:3510-3539](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L3510-L3539)).
+    A gateway that missed another's link then leaves the bucket linked to a
+    user whose list lacks it, and answers an invalid argument or success
+    (docs/ceph-upstream-bugs.md, "[radosgw's bucket unlink judges the bucket's
+    owner on a cached entry
+    point](ceph-upstream-bugs.md#radosgws-bucket-unlink-judges-the-buckets-owner-on-a-cached-entry-point)").
+    An unlink that finds nothing to change in the entry point reads both again
+    after it has written the list. When a link has given the bucket to its user in
+    between, it answers 409 ConcurrentModification, and the unlink sent again
+    completes. radosgw answers as if the link had not run.
+  - A link loads its bucket past the metadata cache, so that one through a gateway
+    whose cache lacks the bucket, or holds an earlier bucket of the name, goes
+    through. radosgw loads it through its cache and refuses such a link until the
+    entry expires
+    ([rgw_bucket.cc:1044](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L1044),
+    [rgw_bucket.cc:1195](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L1195)).
   - Linking a bucket to an account gives it the account's tenant; radosgw
     gives it the empty tenant, moving it out of the account's
     (docs/ceph-upstream-bugs.md, "radosgw's bucket link to an account
@@ -1579,7 +1599,10 @@ review and verified against the tree.
     instance the owner's list entry names by its id, or, for an entry that
     carries no id, the bucket its name loads, as radosgw's `load_bucket`
     loads them (`rgw_sal_rados.cc:616-629` at v19.2.6, `:636-647` at
-    v20.2.4), and skips one that is gone or that another owner holds. Each
+    v20.2.4), and skips one that is gone or that another owner holds. It reads
+    them, and the account's own, past the metadata cache, which can still name
+    another owner of a bucket just linked to the user: no later request adopts
+    a bucket the move skipped. Each
     chown round then reads the bucket by its name and skips it when the
     name now loads another instance than the one loaded, or that instance
     under another owner than at the load; it writes the entry point under
@@ -2315,10 +2338,10 @@ review and verified against the tree.
     would drop a WORM bucket's default retention whenever a document lacks
     `obj_lock`, as one a v19.2.6 or v20.2.4 gateway dumped does. An owner
     other than that of the entry point
-    naming the instance answers 400. A new instance's marker must be its
-    id (400), and another instance carrying its id as its id or its marker
-    answers 409 BucketAlreadyExists, as either would share another bucket's
-    index or objects; the check lists the instances' keys, which carry
+    naming the instance, read past the metadata cache, answers 400. A new
+    instance's marker must be its id (400), and another instance carrying
+    its id as its id or its marker answers 409 BucketAlreadyExists, as
+    either would share another bucket's index or objects; the check lists the instances' keys, which carry
     their ids, and reads each instance for its marker, one read per
     instance. After the write and the index, the bucket's lifecycle
     entry is set when the document's attrs carry `user.rgw.lc` and removed
@@ -2603,7 +2626,9 @@ review and verified against the tree.
   that way too, but Tentacle's reads the raw entries (`bi_list`,
   rgw_bucket.cc:381-382 at v20.2.4) and reports such a part, so on
   Tentacle rgw-go leaves out a part radosgw reports, and removes its entry
-  even without `fix`.
+  even without `fix`. With `fix`, rgw-go reads the bucket past the metadata
+  cache, where radosgw's cached record can name the index a reshard has
+  replaced.
 - **The admin usage trim is bounded.** `DELETE /admin/usage` repeats
   `user_usage_log_trim` on each usage shard object until the class answers
   ENODATA, as radosgw does, but after each round that answers 0 it reads
@@ -2626,7 +2651,12 @@ review and verified against the tree.
   own, after 10 times ceil(n/1000)+1 rounds that each removed something, n
   being what the first read of the shard counts, 1000 for each full page of
   keys and the records of its last; there it can leave records radosgw
-  would go on to remove.
+  would go on to remove. A trim that names a bucket reads its owner past the
+  metadata cache. radosgw reads it through its cache
+  ([rgw_rest_usage.cc:97-103](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_usage.cc#L97-L103),
+  [rgw_rest_usage.cc:97-103](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_usage.cc#L97-L103)),
+  so a gateway that missed a link deletes the former owner's usage of the
+  bucket and keeps the owner's.
 - **An admin argument that does not decode, or that names no one user or
   bucket, is refused.** The answer is 400 InvalidArgument. It comes after the
   cap check, and the request does nothing. Its message names the argument,
@@ -9404,6 +9434,42 @@ differ, rgw-go does the following.
   earlier generation a reshard left behind. A delete that loses the race
   for the entry point itself leaves everything in place on both, answered
   204.
+- **A bucket delete is authorized again when the bucket has changed.**
+  DeleteBucket is let through on the record the gateway has. When RADOS holds
+  another, rgw-go checks the requester's permission against that one before it
+  claims it, and before it aborts any upload, by the rule for a retried write ("A
+  PutBucketAcl that loses a race is retried, and every retried bucket write is
+  authorized again"). So a former owner cannot delete a bucket a link has just
+  given to another user: the delete answers 403 AccessDenied with the bucket and
+  its uploads as they were. Only when the link lands while a page of uploads is
+  being aborted are uploads lost, up to 1000, all of them started before the link.
+  The check costs a bucket with uploads one read more for each thousand. radosgw
+  reads the bucket again
+  as the delete begins and removes what it finds
+  ([rgw_sal_rados.cc:356-360](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L356-L360),
+  [rgw_sal_rados.cc:373-377](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L373-L377);
+  docs/ceph-upstream-bugs.md, "[radosgw's bucket delete removes a bucket that
+  changed hands since its permission
+  check](ceph-upstream-bugs.md#radosgws-bucket-delete-removes-a-bucket-that-changed-hands-since-its-permission-check)").
+  rgw-go reads the entry point past its metadata cache too, one read for each
+  delete: one cached from before a link failed every try until it expired.
+- **An object is written and deleted as the gateway's record of the bucket says,
+  as in radosgw.** A gateway that has missed another's PutBucketVersioning deletes the
+  object itself where the bucket would keep it under a delete marker, until the
+  record arrives or expires. rgw-go decides this on its cached record, as radosgw
+  does ([rgw_sal_rados.cc:2938-2941](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L2938-L2941),
+  [rgw_sal_rados.cc:3776-3779](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L3776-L3779)): reading the
+  bucket from RADOS would cost every DELETE a read or two. An admin's object
+  removal does read it ("The other admin bucket routes differ from radosgw in
+  four ways").
+
+  A PUT is authorized once, on that record, in both gateways
+  ([rgw_op.cc:528](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L528) and
+  [rgw_op.cc:3982](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3982),
+  [rgw_op.cc:558](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L558) and
+  [rgw_op.cc:4191](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4191)). So through a gateway that
+  missed a link, or in a PUT under way as the link runs, a former owner still
+  stores objects in the bucket, under the settings it had.
 - **An owner's entry naming another instance stays.** radosgw unlinks a
   bucket from its owner's list by the bucket's name, whatever instance the
   entry names: a delete that found its entry point re-pointed at a bucket
@@ -9423,9 +9489,13 @@ differ, rgw-go does the following.
   does not remove it, as it skips a bucket it cannot load
   (`rgw_sync_all_stats`, `rgw_user.cc:32-38` at both tags); only the
   owner's re-create of the name, whose link points the entry at the new
-  bucket, or an admin unlink repairs it. A create whose entry point names another instance once its link is
-  written found a bucket created under the name after its own was deleted.
-  radosgw unlinks only for an entry point that is gone
+  bucket, repairs it, or an admin unlink once the name loads a bucket. A create
+  that meets the creator's
+  former bucket reads it again past the metadata cache when the cached
+  instance still names the creator and the entry point another owner, so it
+  puts no entry back in the creator's list. A create whose entry point names
+  another instance once its link is written found a bucket created under
+  the name after its own was deleted. radosgw unlinks only for an entry point that is gone
   (`rgw_sal_rados.cc:210-227` at v19.2.6, `:227-244` at v20.2.4). When the
   newer bucket is another owner's, rgw-go unlinks its own, now stale,
   entry, which radosgw keeps. When it is the same owner's, its link may

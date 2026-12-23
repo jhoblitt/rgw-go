@@ -189,6 +189,11 @@ type BucketStore interface {
 	// store finds another name of is ErrNamedElsewhere, with nothing deleted; it
 	// may look only where the bucket's own records give it cause.
 	DeleteBucket(ctx context.Context, rec *BucketRecord) error
+	// DeleteBucketAuthorized is DeleteBucket for a request that was let through
+	// on rec: a bucket found changed since is deleted only once allowed lets the
+	// record read again through, and allowed's error is the answer otherwise,
+	// with nothing deleted. The bucket may be another owner's by then.
+	DeleteBucketAuthorized(ctx context.Context, rec *BucketRecord, allowed func(now *BucketRecord) error) error
 	// ClaimRemoval claims rec for a removal that deletes what the bucket
 	// holds first, and returns it carrying the claim, RemovingAttr, whose
 	// value is new to each. It writes the claim under rec.Version, so a

@@ -58,6 +58,7 @@ type adminRecorder struct {
 	mu       sync.Mutex
 	removed  [][]meta.ObjKey
 	rebuilds int
+	rebuilt  op.BucketRecord
 }
 
 func (a *adminRecorder) RemoveIndexEntries(ctx context.Context, rec *op.BucketRecord, keys []meta.ObjKey) error {
@@ -70,6 +71,7 @@ func (a *adminRecorder) RemoveIndexEntries(ctx context.Context, rec *op.BucketRe
 func (a *adminRecorder) RebuildIndex(ctx context.Context, rec *op.BucketRecord) error {
 	a.mu.Lock()
 	a.rebuilds++
+	a.rebuilt = *rec
 	a.mu.Unlock()
 	return a.BucketAdminStore.RebuildIndex(ctx, rec)
 }
@@ -158,6 +160,22 @@ var _ = Describe("admin bucket index check", func() {
 		Expect(admin.removed).To(BeEmpty())
 		Expect(admin.rebuilds).To(BeZero())
 		Expect(multipartNames(ctx)).To(ContainElement("orph.2~zzz.1"))
+	}, SpecTimeout(indexCheckTimeout))
+
+	It("mends the index the bucket has, not the one a stale cache names", func(ctx SpecContext) {
+		stale := bucket(ctx)
+		rec := bucket(ctx)
+		rec.Info.Layout.Current.Gen++
+		Expect(store.PutBucketInfo(ctx, rec)).To(Succeed())
+		env.Buckets = staleBucket{lister, *stale}
+		_, err := check(ctx, true, false)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(admin.rebuilt.Info.Layout.Current.Gen).To(Equal(rec.Info.Layout.Current.Gen))
+
+		env.Buckets = goneBucket{store, "test"}
+		_, err = check(ctx, true, false)
+		Expect(err).To(MatchError(op.ErrNoSuchKey))
+		Expect(admin.rebuilds).To(Equal(1))
 	}, SpecTimeout(indexCheckTimeout))
 
 	It("reports a part whose upload has no meta entry by its index key, removing it only with fix", func(ctx SpecContext) {

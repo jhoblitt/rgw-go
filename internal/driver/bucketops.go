@@ -260,7 +260,7 @@ func (s *Store) CreateBucket(ctx context.Context, p op.CreateBucketParams) (*op.
 		epv := &objv{write: newWriteVersion()}
 		err := s.writeEntryPoint(ctx, ep, nil, true, mtime, epv)
 		if errors.Is(err, op.ErrBucketAlreadyExists) || errors.Is(err, op.ErrConcurrentModification) {
-			existing, rerr := s.GetBucket(ctx, p.Tenant, p.Name)
+			existing, rerr := s.existingRecord(ctx, p.Tenant, p.Name)
 			if errors.Is(rerr, op.ErrNoSuchBucket) {
 				s.discardInstance(ctx, &info)
 				continue
@@ -289,6 +289,20 @@ func (s *Store) CreateBucket(ctx context.Context, p op.CreateBucketParams) (*op.
 	}
 	slog.ErrorContext(ctx, "could not create bucket, continuously raced with bucket creation and removal", slog.String("bucket", p.Name))
 	return nil, fmt.Errorf("%w: bucket %s: every try lost to a creation and removal", op.ErrNoSuchKey, p.Name)
+}
+
+// existingRecord is the bucket whose entry point refused a create's. That
+// refusal dropped the entry point from the metadata cache, so it is read from
+// RADOS, but the instance may still be cached from before another gateway gave
+// the bucket away. The two then name different owners, and only then is the
+// bucket read past the cache, so that the creator is not told it is still its
+// own, nor linked to it.
+func (s *Store) existingRecord(ctx context.Context, tenant, name string) (*op.BucketRecord, error) {
+	rec, err := s.GetBucket(ctx, tenant, name)
+	if err != nil || rec.Info.Owner.String() == rec.EntryPoint.Owner.String() {
+		return rec, err
+	}
+	return s.GetBucketUncached(ctx, tenant, name)
 }
 
 // existingBucket is RadosBucket::create's answer for a name that exists
@@ -605,7 +619,24 @@ const maxRemoveRetries = 20
 // shows"); rgw-go answers BucketNotEmpty (docs/differences.md, "A bucket
 // delete refuses a bucket whose index counts an entry no listing shows").
 func (s *Store) DeleteBucket(ctx context.Context, rec *op.BucketRecord) error {
-	return s.deleteBucket(ctx, rec, nil, nil)
+	return s.deleteBucket(ctx, rec, nil, nil, nil)
+}
+
+// DeleteBucketAuthorized implements op.BucketStore. A record other than rec that
+// the delete goes on from is judged by allowed first: the instance as first
+// read, and as read again when the claim loses to another write (claimRemoval).
+// Under the claim no rgw-go gateway gives the bucket away, and removalStill
+// judges a link of radosgw's.
+func (s *Store) DeleteBucketAuthorized(ctx context.Context, rec *op.BucketRecord, allowed func(now *op.BucketRecord) error) error {
+	return s.deleteBucket(ctx, rec, nil, nil, func(now *op.BucketRecord) error {
+		if now.Version == rec.Version {
+			return nil
+		}
+		judged := *now
+		judged.EntryPoint = rec.EntryPoint
+		judged.EPVersion = rec.EPVersion
+		return allowed(&judged)
+	})
 }
 
 // DeleteBucketPurged implements op.BucketStore as DeleteBucket for a bucket a
@@ -627,7 +658,7 @@ func (s *Store) DeleteBucketPurged(ctx context.Context, hold op.BucketHold, owne
 	if len(rec.Attrs[op.RemovingAttr]) == 0 {
 		return fmt.Errorf("%w: the purge of bucket %s holds no claim on it", op.ErrInternalError, rec.Info.Bucket.Name)
 	}
-	return s.deleteBucket(ctx, rec, hold, owner)
+	return s.deleteBucket(ctx, rec, hold, owner, nil)
 }
 
 // UnlinkRemovedBucket implements op.BucketStore.
@@ -736,8 +767,9 @@ func (s *Store) removalStill(ctx context.Context, claimed *op.BucketRecord, purg
 }
 
 // deleteBucket is DeleteBucket, or with a purge's hold DeleteBucketPurged,
-// whose owner is then owner.
-func (s *Store) deleteBucket(ctx context.Context, rec *op.BucketRecord, hold op.BucketHold, owner *meta.Owner) error {
+// whose owner is then owner. allowed, when not nil, judges each record of the
+// bucket the removal would claim, or whose uploads it would abort.
+func (s *Store) deleteBucket(ctx context.Context, rec *op.BucketRecord, hold op.BucketHold, owner *meta.Owner, allowed func(*op.BucketRecord) error) error {
 	cur, purged := rec, hold != nil
 	if !purged {
 		var lerr error
@@ -747,6 +779,11 @@ func (s *Store) deleteBucket(ctx context.Context, rec *op.BucketRecord, hold op.
 		}
 		if lerr != nil {
 			return lerr
+		}
+		if allowed != nil {
+			if aerr := allowed(cur); aerr != nil {
+				return aerr
+			}
 		}
 	}
 	b := cur.Info.Bucket
@@ -768,7 +805,7 @@ func (s *Store) deleteBucket(ctx context.Context, rec *op.BucketRecord, hold op.
 			return err
 		}
 	}
-	n, err := s.abortMultiparts(ctx, cur, hold)
+	n, err := s.abortMultiparts(ctx, cur, hold, allowed)
 	if err != nil {
 		return err
 	}
@@ -787,7 +824,7 @@ func (s *Store) deleteBucket(ctx context.Context, rec *op.BucketRecord, hold op.
 			return aerr
 		}
 		var lerr error
-		if cur, lerr = s.claimRemoval(ctx, cur); lerr != nil {
+		if cur, lerr = s.claimRemoval(ctx, cur, allowed); lerr != nil {
 			return lerr
 		}
 		// Again, as a rename of radosgw's heeds no claim and may have run since
@@ -818,7 +855,10 @@ func (s *Store) deleteBucket(ctx context.Context, rec *op.BucketRecord, hold op.
 		}
 	}
 	var taken *entryPoint
-	e, err := s.readEntryPointFrom(rctx, b.Tenant, b.Name, purged)
+	// Past the cache: an entry point cached from before the bucket would leave its
+	// own behind, the name taken by a bucket that is gone, and one cached from
+	// before a link would lose the removal, on every retry until it expired.
+	e, err := s.readEntryPointFrom(rctx, b.Tenant, b.Name, true)
 	switch {
 	case purged && (errors.Is(err, op.ErrNoSuchBucket) || err == nil && e.v.read != cur.EPVersion):
 		s.dropClaim(rctx, cur)

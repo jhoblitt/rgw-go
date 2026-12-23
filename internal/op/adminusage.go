@@ -51,12 +51,14 @@ type UsageSummary struct {
 // user the uid parses to, which is every user when its string is empty. A uid
 // beside a bucket, which RGWUsage drops, must be the bucket's owner's
 // (docs/differences.md, "An admin argument that does not decode, or that names
-// no one user or bucket, is refused").
-func usageScope(ctx context.Context, env *Env, uid, tenant, bucket string) (user, name string, err error) {
+// no one user or bucket, is refused"). load is the bucket's load: a trim's goes
+// past the store's cache, as what a trim of a former owner's usage deletes is not
+// to be had back.
+func usageScope(ctx context.Context, load func(ctx context.Context, tenant, name string) (*BucketRecord, error), uid, tenant, bucket string) (user, name string, err error) {
 	if bucket == "" {
 		return meta.ParseUserID(uid).String(), "", nil
 	}
-	rec, err := env.Buckets.GetBucket(ctx, tenant, bucket)
+	rec, err := load(ctx, tenant, bucket)
 	if errors.Is(err, ErrNoSuchBucket) {
 		return "", "", ErrNoSuchKey
 	}
@@ -111,7 +113,7 @@ func (o *ShowUsage) VerifyPermission(_ context.Context, r *Request) error {
 // through Page as it is read and summing each user's summary, as
 // RGWUsage::show does. Only the summary outlives a page.
 func (o *ShowUsage) Execute(ctx context.Context, r *Request) error {
-	user, bucket, err := usageScope(ctx, r.Env, o.UID, o.Tenant, o.Bucket)
+	user, bucket, err := usageScope(ctx, r.Env.Buckets.GetBucket, o.UID, o.Tenant, o.Bucket)
 	if err != nil {
 		return err
 	}
@@ -214,7 +216,7 @@ func (o *TrimUsage) VerifyPermission(_ context.Context, r *Request) error {
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_usage.cc#L108-L120 at v19.2.7
 // and v20.2.4).
 func (o *TrimUsage) Execute(ctx context.Context, r *Request) error {
-	user, bucket, err := usageScope(ctx, r.Env, o.UID, o.Tenant, o.Bucket)
+	user, bucket, err := usageScope(ctx, r.Env.Buckets.GetBucketUncached, o.UID, o.Tenant, o.Bucket)
 	if err != nil {
 		return err
 	}

@@ -126,7 +126,7 @@ func (s *Store) getInstance(ctx context.Context, key string) (op.MetadataEntry, 
 // marker prefixes. The listing's keys carry each instance's id; its marker
 // takes a read of the instance, one per instance. An instance that cannot
 // be read refuses too, as its marker cannot be told; one gone since the
-// listing is skipped.
+// listing, by a read past the metadata cache, is skipped.
 func (s *Store) refuseIDElsewhere(ctx context.Context, b meta.BucketID) error {
 	marker := ""
 	for {
@@ -143,6 +143,9 @@ func (s *Store) refuseIDElsewhere(ctx context.Context, b meta.BucketID) error {
 				return fmt.Errorf("bucket instance %s carries the id or marker of %s: %w", k, b.Key(), op.ErrBucketAlreadyExists)
 			}
 			in, err := s.readInstance(ctx, other)
+			if errors.Is(err, op.ErrNoSuchBucket) {
+				in, err = s.readInstanceFrom(ctx, other, true)
+			}
 			switch {
 			case errors.Is(err, op.ErrNoSuchBucket):
 				continue
@@ -425,9 +428,10 @@ func (s *Store) newInstance(ctx context.Context, info *meta.BucketInfo) error {
 }
 
 // instanceOwner refuses an owner for info other than that of the entry
-// point naming its instance, when one does.
+// point naming its instance, when one does. It is read past the metadata
+// cache, as no version of it guards the instance's write.
 func (s *Store) instanceOwner(ctx context.Context, info *meta.BucketInfo) error {
-	e, err := s.readEntryPoint(ctx, info.Bucket.Tenant, info.Bucket.Name)
+	e, err := s.readEntryPointFrom(ctx, info.Bucket.Tenant, info.Bucket.Name, true)
 	switch {
 	case errors.Is(err, op.ErrNoSuchBucket):
 		return nil

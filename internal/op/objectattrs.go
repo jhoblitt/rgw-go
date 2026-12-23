@@ -148,13 +148,22 @@ func RetryRacedWriteReauthorized(ctx context.Context, r *Request, reread, verify
 					return err
 				}
 			}
-			if err := verify(); err != nil && (IsBeforeVerify(err) || !r.Identity.Admin || !isAccessDenial(err)) {
+			if err := reauthorize(r, verify); err != nil {
 				return err
 			}
 		}
 		retry = true
 		return f()
 	})
+}
+
+// reauthorize is verify, an op's permission check run again, as Run would answer
+// it.
+func reauthorize(r *Request, verify func() error) error {
+	if err := verify(); err != nil && (IsBeforeVerify(err) || !r.Identity.Admin || !isAccessDenial(err)) {
+		return err
+	}
+	return nil
 }
 
 // Complete does nothing: the handler logs usage once the response is written.

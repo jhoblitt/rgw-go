@@ -928,7 +928,7 @@ func (s *Store) PartLayoutForTest(ctx context.Context, rec *op.BucketRecord, des
 
 // AbortMultipartsForTest is abortMultiparts for the external specs.
 func AbortMultipartsForTest(s *Store, ctx context.Context, rec *op.BucketRecord) (int, error) {
-	return s.abortMultiparts(ctx, rec, nil)
+	return s.abortMultiparts(ctx, rec, nil, nil)
 }
 
 // CategoryName is categoryName for the external specs.
