@@ -42147,6 +42147,9 @@ Every new entry adds its row to this table, in document order.
   "clears what radosgw's own deletes leave listed"
   (`test/integration/unversioned_olh_test.go`): the emptied key served, and
   the version listed, then listed twice after a PUT and a second DELETE.
+  A DELETE naming another version by its id leaves that one listed too, at
+  v21.1.2 as well. That part is read from the source, not run on a radosgw,
+  and is possibly security-relevant, low ("A version named by its id" below).
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - A write naming a `versionId` on such a bucket keeps it as its instance
     ([rgw_op.cc:4278-4285](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4278-L4285),
@@ -42190,11 +42193,84 @@ Every new entry adds its row to this table, in document order.
   [cls_rgw.cc:1537-1545](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1537-L1545)),
   which the DELETE removed, so ListObjectVersions then shows the null version
   twice, and the next DELETE leaves both entries.
-- **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** does not reproduce it, and its DELETE of the key clears what
-  radosgw's left (`nullRemoval`, `internal/driver/delete_null.go`;
-  `docs/differences.md`, "A DELETE of a key with versions on a bucket never
-  versioned removes the null version").
+- **A version named by its id** (read from the source, not run on a radosgw).
+  Take `v3`, a version that a PutObject naming `versionId=v3` made on such a
+  bucket, and a DELETE naming `v3`.
+  - The DELETE takes the same unversioned path. It removes `v3`'s head, an
+    object of its own, and the completion removes `v3`'s instance entry alone.
+    `v3`'s list entry stays, and so do the key's version marker, OLH entry and
+    OLH head, which go on naming `v3` if it was current.
+  - **Who can bring it about.** The request's key takes the query's
+    `versionId`
+    ([rgw_rest_s3.cc:4976-4985](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L4976-L4985),
+    [rgw_rest_s3.cc:5506-5515](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L5506-L5515)),
+    and the write checks `s3:PutObject` alone
+    ([rgw_op.cc:3920-3989](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3920-L3989),
+    [rgw_op.cc:4129-4198](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4129-L4198)).
+    So a requester who may only write in somebody else's bucket, an anonymous
+    one under a public-write grant included, can make such versions, under ids
+    and keys of its choice. The DELETE that leaves them listed is then the
+    owner's own clean-up, or lifecycle's expiration of a current version, which
+    names it by its id
+    ([rgw_lc.cc:617-621](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L617-L621) and
+    [rgw_lc.cc:638-639](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L638-L639),
+    [rgw_lc.cc:624-628](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L624-L628) and
+    [rgw_lc.cc:657-658](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L657-L658)).
+    An ACL's WRITE grant covers `s3:DeleteObjectVersion` too
+    ([rgw_iam_policy.h:258-268](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.h#L258-L268),
+    [rgw_iam_policy.h:271-284](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.h#L271-L284)),
+    so its holder needs no help from the owner.
+  - **The bucket can then not be removed through S3.** ListObjectVersions
+    shows `v3` at its old size, and a DeleteBucket answers 409
+    ([rgw_rados.cc:5259-5304](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5259-L5304),
+    [rgw_rados.cc:5723-5768](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L5723-L5768)).
+    A second DELETE of `v3` finds no head
+    ([rgw_rados.cc:5983-5992](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5983-L5992),
+    [rgw_rados.cc:6597-6606](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6597-L6606)),
+    answers 204
+    ([rgw_rest_s3.cc:3485-3491](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L3485-L3491),
+    [rgw_rest_s3.cc:3735-3741](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3735-L3741))
+    and changes nothing. Once versioning is enabled it does the same, as it
+    then reads the lost instance entry first
+    ([rgw_rados.cc:5905-5911](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5905-L5911),
+    [rgw_rados.cc:6517-6523](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6517-L6523)).
+    A new write naming `v3` lists it a second time, at another epoch.
+    Versioning enabled before the first DELETE avoids all of it.
+  - **If `v3` was current,** ListObjects shows the key and a GET of it answers
+    404. A PUT naming no version stores its data and then answers 404
+    NoSuchKey, as the class demotes `v3` through the instance entry it has lost
+    ([cls_rgw.cc:1778-1790](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1778-L1790),
+    [cls_rgw.cc:1919-1931](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1919-L1931)).
+    What the owner had stored at the key before `v3` is served by
+    `versionId=null` alone.
+  - The way out is an admin's, for the whole bucket: `radosgw-admin bucket rm
+    --purge-objects` passes over a version it does not find and removes the
+    bucket without the emptiness check
+    ([rgw_sal_rados.cc:350-391](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L350-L391) and
+    [rgw_sal_rados.cc:443-445](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L443-L445),
+    [rgw_sal_rados.cc:367-410](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L367-L410) and
+    [rgw_sal_rados.cc:460-462](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L460-L462)).
+  - v21.1.2 reads the same: the request's key
+    ([rgw_rest_s3.cc:5753-5767](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_rest_s3.cc#L5753-L5767)),
+    the write that keeps it
+    ([rgw_op.cc:4865-4872](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L4865-L4872)),
+    the branch and the completion
+    ([rgw_rados.cc:6846](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/driver/rados/rgw_rados.cc#L6846) and
+    [rgw_rados.cc:7101](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/driver/rados/rgw_rados.cc#L7101)),
+    the class's removal of one entry
+    ([cls_rgw.cc:1272-1311](https://github.com/ceph/ceph/blob/v21.1.2/src/cls/rgw/cls_rgw.cc#L1272-L1311))
+    and lifecycle's key
+    ([rgw_lc.cc:745-749](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_lc.cc#L745-L749)).
+- **Releases:** v19.2.7 and v20.2.4. The version named by its id: v21.1.2 too.
+- **rgw-go:** does not reproduce the null version's part, and its DELETE of
+  the key clears what radosgw's left (`nullRemoval`,
+  `internal/driver/delete_null.go`; `docs/differences.md`, "A DELETE of a key
+  with versions on a bucket never versioned removes the null version"). It
+  does reproduce the part of a version named by its id, on its emulator on both
+  releases, 2026-12-23, though it makes no such version itself, as it ignores a
+  write's `versionId`. Its admin purge then answers BucketNotEmpty, where
+  radosgw's removes the bucket. Plan task V62 ends both and clears what either
+  gateway left.
 - **Upstream:** no report of the DELETE was found on 2026-12-22. How a key
   comes to have versions on such a bucket is
   [#83184](https://tracker.ceph.com/issues/83184), whose fix,
@@ -42206,8 +42282,23 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#72554](https://github.com/ceph/ceph/pull/72554), open, give for
   suspended buckets. [#82573](https://tracker.ceph.com/issues/82573) reaches
   the same end state by multisite sync.
+  The version named by its id: pending, sent for reproduction and disclosure.
+  Searches on 2026-12-23 found no report and no fix: the tracker's full text for `Delete::delete_obj`,
+  `versioning_status`, `BUCKET_VERSIONED`, `unlink_obj_instance`,
+  `BucketNotEmpty`, `unversioned versionId` and `delete version still listed`,
+  ceph/ceph's pull requests for `versioning_status`, `BUCKET_VERSIONED`,
+  `unlink_obj_instance` and `versionId unversioned bucket`, and the titles of
+  the rgw project's 100 last updated issues. Both searches were tested on a
+  known match: they find #83184 and ceph/ceph#73901. #83184 makes such a
+  version in its reproducer and does not delete it.
+  [#85466](https://tracker.ceph.com/issues/85466) reaches the same end state on
+  a suspended bucket, by a race.
+  [#82247](https://tracker.ceph.com/issues/82247) with
+  [ceph/ceph#73216](https://github.com/ceph/ceph/pull/73216), open, proposes an
+  admin command that writes a current version's lost instance entry back.
 - **Found:** plan task V42, 2026-12-22, reading what radosgw's 204 leaves
-  behind.
+  behind. The version named by its id: plan task V53's adversarial review,
+  2026-12-23, on rgw-go's emulator, then read in radosgw.
 
 ## radosgw answers 404 to a write naming versionId=null over a key with no null version
 

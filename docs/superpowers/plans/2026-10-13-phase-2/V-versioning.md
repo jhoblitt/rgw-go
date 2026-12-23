@@ -4447,8 +4447,11 @@ nor can close it.
   name the gate each state meets, and the sentence V32's own entry carries — that no path removes
   such a bucket — goes with the fix. `docs/ceph-upstream-bugs.md` gains nothing: this is rgw-go's
   defect, not radosgw's.
+- **After V62** (2026-12-23): V62's DELETE clears the entry of every id that names a version, and
+  both purges delete by id, so what is left here is the aliased ids, the clause in
+  `docs/differences.md` and the specs.
 - **Depends on:** V32 merged, whose differences entry this makes false and whose predicate the
-  aliased arm of the specs needs. **PR:** one. **Brief:** about 30 lines.
+  aliased arm of the specs needs; V62 merged. **PR:** one. **Brief:** about 30 lines.
 
 ### Task V38: a head with no manifest is freed by no purge
 
@@ -5543,6 +5546,90 @@ on branches not merged yet.
 - **Depends on:** C20, whose rule for the null version's list entry it extends, and V53, which changes how
   rgw-go's listing repairs an entry. **PR:** one. **Brief:** about 25 lines.
 
+### Task V62: a DELETE of a version on a bucket never versioned takes its list entry and its OLH too
+
+V53's adversarial review found it on 2026-12-23, on the emulator, on both releases, on main and on V53's
+branch alike, and it is numbered here (PP-12). V37 had named the state for the purges, not the DELETE that
+makes it.
+
+- **Layer:** driver. **Cluster:** yes, both releases.
+- **Files:** `internal/driver/delete.go` (`deleteObject`), `internal/driver/delete_versioned.go`
+  (`removeVersion`), `internal/driver/damaged_version.go`; `test/integration/unversioned_olh_test.go`; the
+  two comments in `internal/driver/delete_null_test.go` that cite V37; `docs/differences.md`,
+  `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
+- **Why:** a radosgw's write naming `versionId=v3` gives a key a version and an OLH on a bucket whose
+  versioning was never enabled. A DELETE naming `v3`, through either gateway, then takes the path of a plain
+  object: `v3`'s head and instance entry go, and its list entry and the key's OLH stay and name it. Both
+  gateways list `v3` for good, and every later DELETE of it answers 204 and changes nothing. If `v3` was
+  current, the key reads 404 and a PUT of it is refused. DeleteBucket answers 409, and so does rgw-go's
+  admin purge, which radosgw's does not. A requester who may only write in the bucket can make `v3`, and
+  the owner's clean-up does the rest (registry, "radosgw's delete of a null version on a bucket never
+  versioned leaves it listed and served empty", its part on a version named by its id).
+- **Decision:** the DELETE removes `v3` as a DELETE on a suspended bucket does, where the same radosgw write
+  makes the same entries: unlinked by the class, removed by the replay, and the OLH cleared with the last
+  version. A DELETE by id also clears what an earlier one left, whichever gateway sent it. The review's
+  prototype of both cleared every state below on the emulator, on both releases; none of it has run on a
+  cluster.
+- **Behaviour:**
+  1. On a bucket never versioned, a DeleteObject or a DeleteObjects entry naming a version removes its head,
+     its tails and its entries. The version below becomes current. With the last version, the key's OLH
+     entry, version marker and OLH head go too. The answer stays 204 with no version headers.
+  2. The bucket's record is read again past the cache first, as for a null version under an OLH
+     (`deleteUnderOLH`). One with versioning set answers `ErrVersioningSet`, with nothing written.
+  3. A condition, and the head version lifecycle asserts, are judged on the version's head as now, and the
+     removal is held to the head judged: a version written again at that id meanwhile stays. A DELETE with
+     neither may take it, as on a suspended bucket.
+  4. **What was left behind.** A DELETE naming a version that is listed and has no instance entry and no head
+     takes its list entry and moves the OLH to the version below, or clears it with the last. It does so
+     whatever the bucket's versioning is by then, since the entry outlives a change of it. It answers 204.
+  5. A whole version whose removal the class refuses because the next version has lost its instance entry is
+     removed too, once that next one is cleared.
+  6. A version listed twice, which a radosgw's write at the id of one left behind makes, loses one entry to
+     each DELETE, the whole version first.
+  7. The search for a version left behind runs only after a DELETE that found nothing or was refused as in 5.
+     It pages the key's list entries and reads the instance entry and the head of that one version, where
+     `RemoveDamagedVersions` reads both for every version of the key: the id is the requester's to choose.
+  8. Both admin purges remove such a bucket, as each ends by deleting every listed version by its id.
+     Lifecycle's expiration removes a whole version as in 1 and 3. It passes over one left behind, which has no head to
+     judge.
+  9. Unchanged: a DELETE naming no version or `null` takes the null version alone, and an aliased id names no
+     version (V32, V37).
+- **What stays open:** a radosgw beside rgw-go goes on leaving such entries, and a radosgw's write of `v3`
+  racing its DELETE may still end so ([#85466](https://tracker.ceph.com/issues/85466)). The next DELETE of
+  `v3` through rgw-go clears either.
+- **Rejected:** radosgw's behaviour, as no S3 request undoes it; V42's removal without a log, which exists
+  because the null version's head is the OLH head, while `v3`'s is an object of its own; a DeleteBucket that
+  passes over such entries, as it would remove a bucket whose listing shows objects.
+- **Seams:** none new. The clear is V49's and the removal V53's, as merged.
+- **Specs:** integration specs against a radosgw, on both releases, beside those in
+  `test/integration/unversioned_olh_test.go`. None is added to fakerados or memstore (T-12).
+  - `v3` alone, above and below another named version, above and below null data, and between two: after
+    rgw-go's DELETE of `v3`, radosgw lists the others and serves the one below, and a PUT through radosgw
+    naming no version reads back. With every version deleted by id, radosgw's DeleteBucket succeeds and the
+    data pool holds nothing of the key.
+  - The same states with radosgw's own DELETE of `v3` first, which reproduces the registry's part: `v3`
+    listed, GET 404, PUT 404, DeleteBucket 409. Then rgw-go's DELETE of `v3`, with versioning left alone,
+    enabled and suspended since; of a newer whole version; and of a `v3` that radosgw wrote again.
+  - Each admin purge over a whole `v3` and over one left behind: the bucket goes.
+  - A failed If-Match, and a version written again after the judgment: it stays. A record from before
+    versioning was enabled: refused, nothing written.
+  - The reads of a DELETE naming an unknown id do not grow with each version of the key, counted at the
+    client of the real pool.
+  - Breaks: the plain path kept for a named version; the record not read again; no search after a DELETE
+    that found nothing; the search on a bucket never versioned alone; no second removal in 5; every version
+    read in 7; the removal not held to the head judged.
+- **s3-tests (PP-19):** none: rgw-go ignores a write's `versionId`, so no client makes such a version
+  through it. The purges' cases go to the admin parity ledger.
+- **Exclusions and registry:** a `docs/differences.md` entry, since radosgw keeps the version listed, told to
+  rgw-rs. The registry part's "not run" gives way to what the specs saw, and its **rgw-go** line follows.
+- **Depends on:** V49 merged, whose guard on the OLH's clear a DELETE on such a bucket now reaches, and V53
+  merged, which changes `removeVersion` and `RemoveDamagedVersions`. Not on C25, C26 or C27: they change a
+  link and its replay (`olh.go`, `olh_heal.go`), and V62 changes neither file. C27's replay ends an unlink
+  too, so whichever of the two merges second runs the other's specs. V58 also builds on
+  `RemoveDamagedVersions`: either order, the later rebases. V37 follows V62. **PR:** one. **Brief:** about
+  50 lines.
+
 ## Order
 
 At most three implementers at once. A wave starts when the tasks it depends on have merged;
@@ -5566,7 +5653,7 @@ recordings land one at a time through the controller.
 | sweep | V32 | nothing: it changes no OLH code and can start at once |
 | after V25 | V33, V34, V35 | V25, whose read, wait, compare list and record V33 uses, whose entry read, compare and give-way record V34's link carries, and whose rule that a record keeps its OLH tag V35's placement rests on |
 | late | V36 | V25 merged |
-| after V32 | V41, then V38, then V37, then V39; V42 beside them | V32 merged, whose refusal, purge-scoped reference and differences entry the four change |
+| after V32 | V41, then V38, then V37 (once V62 has merged), then V39; V42 beside them | V32 merged, whose refusal, purge-scoped reference and differences entry the four change |
 | after V33 | V43 | V33 and V32 merged; V32's completion reads the current version for a replay V43 found it still needs |
 | after T-12 | V40 | V33 merged; T-12 |
 | after V43 | V44 at once, right behind V43; then V45, then V46 | V43 merged, whose guarded completion V45 extends and whose schedules V46 uses; V46 changes `internal/driver/olh.go` as V45 does; V44 mends a write lost on main |
@@ -5578,6 +5665,7 @@ recordings land one at a time through the controller.
 | after the 50 writers' spec | V54 | branch `stale-entry-spec` merged, whose forced schedule V54 turns round for one gateway |
 | after V42 | V58 | V42 and V45 merged: V42's marker is what the write meets, and V45 changes `internal/driver/olh.go` |
 | after C20 and V53 | V61 | C20 and V53 merged: it extends C20's rule for the null version's list entry, and V53 changes the listing's repair |
+| after V49 and V53 | V62, then V37 | V49 and V53 merged: V62 makes a DELETE reach the clear V49 guards, and V53 changes the removal V62 uses; V37 keeps what V62 leaves of its state |
 
 - V41, V38 and V37 all change the purge (`internal/driver/purge.go`) and the reference form V32
   leaves, so they merge one after the other in that order: V41 settles where the reference may be
