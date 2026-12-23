@@ -492,6 +492,7 @@ its checks against the source at a named tag.
 | [cls_otp never verifies a device whose step is longer than the clock's seconds](#cls_otp-never-verifies-a-device-whose-step-is-longer-than-the-clocks-seconds) | pending | pending | ✓ |
 | [radosgw's versioned copy drops its tail references when its link fails](#radosgws-versioned-copy-drops-its-tail-references-when-its-link-fails) | pending | pending | ✓ |
 | [radosgw's CompleteMultipartUpload leaves its upload whole when its head lands and write_meta fails](#radosgws-completemultipartupload-leaves-its-upload-whole-when-its-head-lands-and-write_meta-fails) | pending | pending | ✓ |
+| [radosgw-admin bucket check unlinked --fix can remove a completed multipart object's data](#radosgw-admin-bucket-check-unlinked---fix-can-remove-a-completed-multipart-objects-data) | none | none | ✓ |
 | [radosgw's copy onto its own key in a suspended bucket shares the current version's tails without references](#radosgws-copy-onto-its-own-key-in-a-suspended-bucket-shares-the-current-versions-tails-without-references) | pending | pending | ✓ |
 | [radosgw's copy carries the source's pending OLH modifications to its destination](#radosgws-copy-carries-the-sources-pending-olh-modifications-to-its-destination) | pending | pending | ✓ |
 | [radosgw's copy of a null version leaves OLH attrs on the version it writes, and its delete keeps them](#radosgws-copy-of-a-null-version-leaves-olh-attrs-on-the-version-it-writes-and-its-delete-keeps-them) | pending | pending | ✓ |
@@ -30780,6 +30781,87 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** pending; prior art not searched.
 - **Found:** phase 2 task V7b, 2026-10-23, tracing what a failed link
   leaves of an upload; derived from the source, not reproduced.
+
+## radosgw-admin bucket check unlinked --fix can remove a completed multipart object's data
+
+- **Kind:** defect, data loss, possibly security-relevant: the repair of a
+  version that a CompleteMultipartUpload left unlinked removes the parts of
+  the version that the client's retry is acknowledged for, whether that retry
+  came before the repair or comes after it. Its input is a stopped gateway or
+  a failed index op, then an operator's command.
+  Unreproduced: derived from the source.
+- **Evidence:** paths are under `src/rgw/`.
+  - A completion on a versioned bucket writes its version's head, then
+    completes the version's instance entry, then links the version
+    ([driver/rados/rgw_rados.cc:3352-3375](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L3352-L3375) at v19.2.7,
+    [driver/rados/rgw_rados.cc:3473-3496](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3473-L3496) at v20.2.4).
+    One that stops before the link, or whose link fails, leaves the head and
+    an instance entry at versioned epoch 0, and the upload whole.
+  - A retry completes the upload into a second version over the same parts,
+    and answers 200 ("[radosgw's CompleteMultipartUpload leaves its upload
+    whole when its head lands and write_meta
+    fails](#radosgws-completemultipartupload-leaves-its-upload-whole-when-its-head-lands-and-write_meta-fails)").
+  - `check_index_unlinked` takes every instance entry at versioned epoch 0
+    older than `--min-age-hours`, an hour by default, that no listing shows,
+    and with `--fix` deletes its object
+    ([driver/rados/rgw_bucket.cc:741-762](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L741-L762) and
+    [rgw_admin.cc:3520](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_admin.cc#L3520) at v19.2.7,
+    [driver/rados/rgw_bucket.cc:892-913](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L892-L913) and
+    [radosgw-admin.cc:3726](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/radosgw-admin/radosgw-admin.cc#L3726) at v20.2.4).
+    It does not look for another version whose manifest names the same
+    objects.
+  - The delete unlinks the instance, whose replay deletes the version's
+    object
+    ([driver/rados/rgw_rados.cc:8530-8542](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8530-L8542) at v19.2.7,
+    [driver/rados/rgw_rados.cc:9276-9288](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9276-L9288) at v20.2.4)
+    and queues its manifest's tails for the GC
+    ([driver/rados/rgw_rados.cc:5455-5484](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5455-L5484) at v19.2.7,
+    [driver/rados/rgw_rados.cc:6102-6131](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6102-L6131) at v20.2.4).
+    They are the parts that the second version names.
+  - Run before any retry, the tool queues the parts of an upload that still
+    stands. The retry then answers 200 over them: `complete` assembles the
+    manifest from the part records on the meta object and reads no part's
+    object
+    ([driver/rados/rgw_sal_rados.cc:3466-3582](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L3466-L3582) at v19.2.7,
+    [driver/rados/rgw_sal_rados.cc:4310-4426](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L4310-L4426) at v20.2.4).
+- **Impact:** once the GC runs, the acknowledged version's head stands
+  without its data, in either order. The first version stays until something
+  removes it, so the repair is as dangerous long after the upload ended.
+  Until the repair, the bucket's stats count both versions.
+- **Releases:** v19.2.7 and v20.2.4, and main at 8aa24c51928 (2026-10-30),
+  whose `check_index_unlinked` tests and deletes the same way
+  ([rgw_bucket.cc:947-968](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/driver/rados/rgw_bucket.cc#L947-L968)).
+- **rgw-go:** has no such command. It leaves the same first version when a
+  completion stops between its head write and its link, or before the removal
+  of a refused version's entry. A retry through rgw-go links that version
+  instead of writing a second one; a radosgw's retry writes the second, and
+  the tool then does the same damage (`docs/differences.md`, "rgw-go removes
+  the instance a failed versioned write made"). With the tool first, an
+  rgw-go retry answers 500 while the first completion's record stands. A
+  radosgw's completion leaves no record, and the rgw-go retry then answers 200
+  over the queued parts as a radosgw's does, until the GC has taken them, when
+  it answers 400 InvalidPart. On the emulator, at both releases, a versioned
+  delete of the first version stood in for the tool's: in either order the GC
+  removed every object of the second. Plan task WP-48 is to close it.
+- **Upstream:** none for the tool. A prior-art search on 2026-12-23 of the
+  tracker and of ceph/ceph's issues and pull requests, for
+  `check_index_unlinked`, "bucket check unlinked", "unlinked instance
+  multipart" and "complete multipart retry versioned", found no report of it.
+  Related: [#81092](https://tracker.ceph.com/issues/81092), two linked
+  versions over one upload's parts after its lock lapsed;
+  [#80896](https://tracker.ceph.com/issues/80896), with
+  [ceph/ceph#72103](https://github.com/ceph/ceph/pull/72103) and
+  [ceph/ceph#73111](https://github.com/ceph/ceph/pull/73111), on the retry;
+  and [ceph/ceph#73998](https://github.com/ceph/ceph/pull/73998), which
+  changes the names that the tool looks up. Related too, and not a fix:
+  [ceph/ceph#75465](https://github.com/ceph/ceph/pull/75465), open and read at
+  4799d522737, which guards completions behind an option that is off by
+  default. With it on, a retry that finds the recorded head writes no second
+  version, but it marks the upload completed and answers 200 without linking
+  the first. After a stop between the head and the link, the acknowledged
+  version is then itself an entry that the tool removes. That is from the
+  patch, not run.
+- **Found:** phase 2 task WP-46's review, 2026-12-23.
 
 ## radosgw's copy onto its own key in a suspended bucket shares the current version's tails without references
 
