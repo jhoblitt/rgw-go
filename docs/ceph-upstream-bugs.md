@@ -645,6 +645,7 @@ its checks against the source at a named tag.
 | [radosgw answers 404 to a write naming versionId=null over a key with no null version](#radosgw-answers-404-to-a-write-naming-versionidnull-over-a-key-with-no-null-version) | [#83184](https://tracker.ceph.com/issues/83184) | [ceph/ceph#73901](https://github.com/ceph/ceph/pull/73901) | ✓ |
 | [radosgw gives an anonymous request no aws:userid](#radosgw-gives-an-anonymous-request-no-awsuserid) | none | [ceph/ceph#63672](https://github.com/ceph/ceph/pull/63672) |  |
 | [radosgw since 19.2.3 aborts an upload without comparing its version](#radosgw-since-1923-aborts-an-upload-without-comparing-its-version) | none | none | ✓ |
+| [radosgw lists an empty null version when a failed null write overlaps a key's first named version](#radosgw-lists-an-empty-null-version-when-a-failed-null-write-overlaps-a-keys-first-named-version) | none | none | ✓ |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -42205,3 +42206,62 @@ Every new entry adds its row to this table, in document order.
   nothing.
 - **Found:** plan task WP-45, 2026-12-23, asking what a radosgw's abort does
   when its removal is refused by the version.
+
+## radosgw lists an empty null version when a failed null write overlaps a key's first named version
+
+- **Kind:** defect, unfixed at v19.2.7 and v20.2.4: a version that was never
+  written is listed and served empty. Derived from the source for radosgw;
+  rgw-go, which sends the same class calls, reaches the state on its emulator
+  at both releases.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - A write of a key without versions prepares its index entry before its head
+    write, and cancels it when that write fails
+    ([rgw_rados.cc:3322-3324](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L3322-L3324),
+    [rgw_rados.cc:3401-3410](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L3401-L3410);
+    [rgw_rados.cc:3443-3445](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3443-L3445),
+    [rgw_rados.cc:3522-3531](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3522-L3531)).
+    The prepare makes an entry that does not exist, with the op pending
+    ([cls_rgw.cc:851-867](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L851-L867),
+    [cls_rgw.cc:983-999](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L983-L999)).
+  - The first link of a named version of the key converts the plain entry it
+    finds to the null version's instance entry and list entry, whether or not
+    the entry exists
+    ([cls_rgw.cc:1587-1634](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1587-L1634),
+    [cls_rgw.cc:1715-1763](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1715-L1763)).
+  - The removal of that named version links the next version in the list, which
+    it finds by the key's name alone, again without a look at `exists`
+    ([cls_rgw.cc:1437-1473](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1437-L1473),
+    [cls_rgw.cc:1940-1958](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1940-L1958);
+    [cls_rgw.cc:1564-1600](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1564-L1600),
+    [cls_rgw.cc:2087-2105](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2087-L2105)).
+    The key's OLH now names the null version.
+  - The failed write's cancel resolves the key to the null version's instance
+    entry and removes that entry alone
+    ([cls_rgw.cc:1095-1110](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1095-L1110),
+    [cls_rgw.cc:1230-1245](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1230-L1245)).
+    The list entry and the OLH entry stay.
+  - A listing asks for the state of an entry that does not exist, finds the OLH
+    head and lists the version
+    ([rgw_rados.cc:10019-10031](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L10019-L10031),
+    [rgw_rados.cc:10557-10583](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L10557-L10583);
+    [rgw_rados.cc:10743-10755](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L10743-L10755),
+    [rgw_rados.cc:11285-11311](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L11285-L11311)).
+- **Trigger:** a null write, on a bucket whose versioning is suspended or not
+  yet enabled, whose head write fails; and between its prepare and its cancel,
+  the PUT of the key's first named version, through a gateway that sees
+  versioning enabled. That alone lists the empty null version. A DELETE of the
+  named version, before the cancel or at any time after it, makes the null
+  version the current one.
+- **Impact:** ListObjectVersions shows a null version of size 0 that the
+  bucket's stats do not count. Once the named version is deleted, ListObjects
+  shows it too, and a GET of the key answers 200 with no bytes where 404 is
+  right. That end state is that of "[radosgw's delete of a
+  null version on a bucket never versioned leaves it listed and served
+  empty](#radosgws-delete-of-a-null-version-on-a-bucket-never-versioned-leaves-it-listed-and-served-empty)".
+- **Releases:** v19.2.7 and v20.2.4.
+- **rgw-go:** reproduces it. Plan task V59 ends it.
+- **Upstream:** none found on 2026-12-23, searching the tracker's full text for
+  `convert_plain_entry_to_versioned` and for an empty pending null version. We
+  have filed nothing.
+- **Found:** plan task WP-45's review, 2026-12-23, with an index cancel held
+  between two requests.
