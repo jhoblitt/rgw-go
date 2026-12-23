@@ -502,7 +502,8 @@ func (s *Store) linkEntryPoint(ctx context.Context, cur *op.BucketRecord, owner 
 //     under dst, which step 6 writes again;
 //  5. the instance under dst is written the same, under the version read,
 //     or created when there was none (writeCopy);
-//  6. owner's list gains dst;
+//  6. owner's list gains dst, and the lists of those who had dst lose it
+//     (unlinkHolders);
 //  7. the entry point of src is read, and the instance under src removed
 //     under the version step 3 wrote, step 5 done again from it while
 //     another write has changed it since (dropSource);
@@ -564,6 +565,50 @@ func (r rename) from(old *op.BucketRecord) []string {
 	return append(slices.Clone(r.intent.From), old.Info.Owner.String())
 }
 
+// holders are the owners other than r's whose lists may name the bucket under
+// dst: those dst's entry point, and prev, the instance under it, name, prev's ACL
+// among them, and those an earlier attempt found there, whose record is on dst's
+// entry point or on an instance. Each has dst no more once r has run.
+func (r rename) holders(old, prev *op.BucketRecord) []string {
+	var held []string
+	recorded := func(attrs map[string][]byte) {
+		if i, ok := op.DecodeRenameIntent(attrs); ok {
+			held = append(held, i.Held...)
+		}
+	}
+	if r.named != nil {
+		held = append(held, r.named.ep.Owner.String())
+		recorded(r.named.attrs)
+	}
+	if old != nil {
+		recorded(old.Attrs)
+	}
+	if prev != nil {
+		recorded(prev.Attrs)
+		d := denc.NewDecoder(prev.Attrs[meta.AttrACL])
+		pol := acl.DecodePolicy(d)
+		if d.Err() != nil {
+			pol = acl.Policy{}
+		}
+		held = append(held, previousOwners(prev, pol)...)
+	}
+	slices.Sort(held)
+	return slices.DeleteFunc(slices.Compact(held), func(o string) bool { return o == r.owner.String() })
+}
+
+// unlinkHolders takes the bucket under dst off the lists of the owners r's
+// record holds (holders). It runs once dst's instance and entry point are r's
+// owner's, so a rename refused or stopped before then leaves dst in the list of
+// the user who has it, and one stopped after finds them in its record.
+func (s *Store) unlinkHolders(ctx context.Context, r rename) error {
+	for _, o := range r.intent.Held {
+		if err := s.unlinkInstance(ctx, meta.ParseOwner(o), r.dst); err != nil {
+			return op.FromRADOS(err, op.ScopeBucket)
+		}
+	}
+	return nil
+}
+
 // moveBucket is renameBucket past the entry point read of step 1, which
 // read dst's entry point version into epv, or found none, exclusive.
 func (s *Store) moveBucket(ctx context.Context, rec *op.BucketRecord, pol acl.Policy, r rename, epv *objv, exclusive bool) error {
@@ -575,6 +620,7 @@ func (s *Store) moveBucket(ctx context.Context, rec *op.BucketRecord, pol acl.Po
 	if rerr != nil {
 		return rerr
 	}
+	r.intent.Held = r.holders(old, prev)
 	cur := withOwner(c.content, r.owner, r.displayName, c.acl, s.release)
 	cur.Attrs[op.RenameIntentAttr] = r.intent.Encode()
 
@@ -630,6 +676,9 @@ func (s *Store) moveCopies(ctx context.Context, cur, rec, old, prev *op.BucketRe
 	if err := s.linkBucket(ctx, r.owner, r.dst, cur.Info.CreationTime.Time); err != nil {
 		return op.FromRADOS(err, op.ScopeBucket)
 	}
+	if err := s.unlinkHolders(ctx, r); err != nil {
+		return err
+	}
 	return s.removeSource(ctx, cur, r, srcv, false)
 }
 
@@ -643,7 +692,8 @@ func (s *Store) moveCopies(ctx context.Context, cur, rec, old, prev *op.BucketRe
 //  2. the record goes onto prev, with the owner and the ACL of cur, and then
 //     dst's entry point is written, naming the owner, under the version step 1 of
 //     renameBucket read. The record refuses an unlink, a chown and a removal that
-//     begin after it, and the entry point's write fails one that read it before;
+//     begin after it, and the entry point's write fails one that read it before.
+//     The lists of those who had dst lose it then (unlinkHolders);
 //  3. old is removed under the version compared, and src's entry point then: a
 //     write made through src that beats this fails the rename. Until then old is
 //     as it was found, never written with dst's index layout, so a link that
@@ -680,6 +730,9 @@ func (s *Store) keepCopy(ctx context.Context, cur, rec, old, prev *op.BucketReco
 		return err
 	}
 	cur.EntryPoint, cur.EPVersion = ep, epv.read
+	if err := s.unlinkHolders(ctx, r); err != nil {
+		return err
+	}
 	if err := s.removeSource(ctx, cur, r, old.Version, true); err != nil {
 		return err
 	}
@@ -705,15 +758,25 @@ func (s *Store) moveLCEntry(ctx context.Context, cur *op.BucketRecord, src meta.
 	}
 }
 
-// removeSource is renameBucket's steps 7 and 8: src's entry point read,
-// the instance under src removed by dropSource, then that entry point
-// removed while it named the bucket, under the version read. With keep the
-// instance under src is only removed, never copied onto cur.
+// removeSource is renameBucket's steps 7 and 8: src's entry point read, past the
+// metadata cache, which can lack it or name an owner it no longer has, src
+// taken off the list of the owner it names, whom a link that stopped before it
+// wrote the entry point leaves named there alone, the instance under src removed
+// by dropSource, then that entry point removed while it named the bucket, under
+// the version read. With keep the instance under src is only removed, never
+// copied onto cur.
 func (s *Store) removeSource(ctx context.Context, cur *op.BucketRecord, r rename, srcv meta.ObjVersion, keep bool) error {
 	src := r.src
-	oldEP, err := s.readEntryPoint(ctx, src.Tenant, src.Name)
+	oldEP, err := s.readEntryPointFrom(ctx, src.Tenant, src.Name, true)
 	if err != nil && !errors.Is(err, op.ErrNoSuchBucket) {
 		return err
+	}
+	if oldEP != nil && !slices.Contains(r.intent.From, oldEP.ep.Owner.String()) &&
+		// A list has one entry of a name, whichever tenant it is in.
+		(src.Name != r.dst.Name || oldEP.ep.Owner.String() != r.owner.String()) {
+		if uerr := s.unlinkInstance(ctx, oldEP.ep.Owner, src); uerr != nil {
+			return op.FromRADOS(uerr, op.ScopeBucket)
+		}
 	}
 	if keep {
 		err = s.removeInstance(ctx, src, &objv{read: srcv})

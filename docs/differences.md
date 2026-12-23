@@ -1173,7 +1173,8 @@ review and verified against the tree.
   a bucket is unfinished can its owner's list lack it. An unfinished
   rename can also leave its old owner's list naming it, which grants no
   access; the rename's retry, the one change the bucket then admits, puts
-  both lists right. And no rgw-go link names an instance whose id another
+  the lists right for every user that the bucket's names or the rename's
+  record still name (below, "A user's list can keep a bucket"). And no rgw-go link names an instance whose id another
   entry point already loads, so what radosgw's own failed rename leaves is
   not turned into a second owner either.
   - A link whose bucket ends under a name another bucket's entry point
@@ -1464,6 +1465,46 @@ review and verified against the tree.
       the owner that: both servers let one past a permission check
       ([rgw_process.cc:227-235](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_process.cc#L227-L235),
       [rgw_process.cc:227-238](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_process.cc#L227-L238)).
+  - A user's list can keep a bucket that another user has. A rename takes the
+    bucket off, under the new name, the lists of the users whom that name's entry
+    point, instance and ACL name when the link begins, which the rename's record
+    keeps for a retry, and, under the old name, those of the users its instance,
+    ACL and entry point name. It does so for the new name once the instance and
+    the entry point there are the link's user's, so a link that is refused, or
+    stops before that, leaves the list of the user who has the bucket as it was.
+    radosgw's rename takes only the entry of the old name's ACL owner.
+    - When radosgw links the new name to one of those users between the rename's
+      last write of the bucket and the unlinking, that user loses the entry of a
+      bucket just given to them. The rename then answers 409. Run it again to finish
+      it, or link the bucket to that user again.
+    - Nothing names the user in two cases, and the entry then stays. In the first,
+      radosgw's rename onto a name whose instance another user has already, which it
+      leaves as it is, stopped after it wrote its own user's list. In the second, a
+      link without a rename stopped before it wrote the entry point, and the link
+      after it, for a third user, went through in radosgw, or stopped right after
+      the instance's write in rgw-go and was run again.
+    - The entry gives no access. radosgw suspends the bucket with that user and
+      gives it to the account the user moves into, and `radosgw-admin user rm
+      --purge-data` of that user destroys it. rgw-go neither gives it to the account nor
+      destroys it.
+    - To find one, compare each bucket of `radosgw-admin bucket list --uid=<user>`
+      with the `owner` that `radosgw-admin bucket stats --bucket=<bucket>` prints.
+      To clear it, unlink the bucket from that user: `radosgw-admin bucket unlink
+      --bucket=<bucket> --uid=<user>`, or `POST /admin/bucket` with the same two.
+      Both take the entry off the list first and then answer an invalid argument,
+      as the entry point names another owner, which they leave as it is
+      ([rgw_bucket.cc:3424-3450](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L3424-L3450),
+      [rgw_bucket.cc:3510-3536](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L3510-L3536)).
+      Do not unlink it from the user who has it.
+    - A list can also name a bucket whose name loads nothing. radosgw's rename that
+      stopped after it wrote its user's list, before the new name's entry point,
+      leaves one, and a link of the old name without a new one, which gives up that
+      rename, keeps it. Until it is cleared, suspending or enabling that user answers
+      404 NoSuchBucket and leaves the user as they were, though the user's other
+      buckets may be changed by then; radosgw answers NoSuchUser there. An unlink
+      cannot clear it, as it loads the bucket first. Run the rename to that name
+      again through rgw-go, for any user, which takes the entry off the list, and
+      then rename the bucket back if the old name is the one to keep.
   - A bucket rename moves the lifecycle entry to the new name. An entry is
     keyed by the bucket's tenant, name and marker, and radosgw's rename
     moves none, so the renamed bucket's rules stop running
