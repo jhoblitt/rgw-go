@@ -225,14 +225,16 @@ func linkBucket(ctx context.Context, w http.ResponseWriter, r *op.Request, q Req
 
 // unlinkBucket is RGWOp_Bucket_Unlink::execute
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rest_bucket.cc#L186-L209),
-// which sends no body.
+// which sends no body. gone-only is rgw-go's own argument (UnlinkBucket.GoneOnly).
 func unlinkBucket(ctx context.Context, w http.ResponseWriter, r *op.Request, q Request) error {
 	a := q.Args
 	o := op.NewUnlinkBucket()
 	o.UID = uidArg(a)
 	o.AccountID, _ = a.String("account-id", "")
 	o.Bucket, _ = a.String("bucket", "")
-	if err := runChecked(ctx, o, r, q.Args, nil); err != nil {
+	fl := &flags{a: a}
+	o.GoneOnly = fl.destructive("gone-only")
+	if err := runChecked(ctx, o, r, q.Args, fl.err); err != nil {
 		return err
 	}
 	WriteEmpty(w, r, http.StatusOK)

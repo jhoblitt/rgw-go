@@ -86,6 +86,11 @@ type BucketAdminStore interface {
 	// the cls_user entry removed and the entry point written with
 	// linked=false.
 	UnlinkBucketOwner(ctx context.Context, rec *BucketRecord, owner meta.Owner) error
+	// UnlinkGoneBucket removes owner's list entry for tenant/name, a name that
+	// loads no bucket, and writes nothing else. No such entry is
+	// ErrNoSuchBucket, a name that loads a bucket ErrBucketAlreadyExists, and an
+	// entry that keeps changing ErrConcurrentModification.
+	UnlinkGoneBucket(ctx context.Context, owner meta.Owner, tenant, name string) error
 	// CheckIndex is RGWRados::bucket_check_index
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rados.cc#L5481-L5514);
 	// RebuildIndex is bucket_rebuild_index

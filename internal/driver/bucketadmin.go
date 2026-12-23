@@ -18,6 +18,7 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	rgwcls "github.com/jhoblitt/rgw-go/internal/cls/rgw"
+	"github.com/jhoblitt/rgw-go/internal/cls/user"
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
@@ -1695,6 +1696,74 @@ func (s *Store) UnlinkBucketOwner(ctx context.Context, rec *op.BucketRecord, own
 	ep := e.ep
 	ep.Linked = false
 	return s.writeEntryPoint(ctx, ep, e.attrs, false, s.sysobj.now(), &objv{read: e.v.read})
+}
+
+// UnlinkGoneBucket implements op.BucketAdminStore. The name is read past the
+// cache after the entry, and the entry removed in an op that compares it with what
+// was read, so the entry of a bucket created under the name in between stays. A
+// link, a rename or a delete of the bucket that runs meanwhile can still lose a live
+// bucket its entry: radosgw's link and rename write the list before the entry point,
+// a rename here can leave the bytes compared as they were, and a delete that fails
+// puts back the entry point it took.
+func (s *Store) UnlinkGoneBucket(ctx context.Context, owner meta.Owner, tenant, name string) error {
+	gone := fmt.Errorf("bucket %s in the list of %s: %w", name, owner, op.ErrNoSuchBucket)
+	listed, err := s.ownerTenant(ctx, owner)
+	if err != nil {
+		return err
+	}
+	if listed != tenant {
+		return gone
+	}
+	pool, oid, err := s.ownerBucketsPool(ctx, owner)
+	if err != nil {
+		return op.FromRADOS(err, op.ScopeBucket)
+	}
+	b := meta.BucketID{Tenant: tenant, Name: name}
+	for range maxUnlinkRetries {
+		ent, val, err := s.ownerEntry(ctx, owner, b)
+		if err != nil {
+			return op.FromRADOS(err, op.ScopeBucket)
+		}
+		if ent == nil {
+			return gone
+		}
+		switch _, err = s.GetBucketUncached(ctx, tenant, name); {
+		case err == nil:
+			return fmt.Errorf("unlinking only a bucket that is gone: bucket %s exists: %w", name, op.ErrBucketAlreadyExists)
+		case !errors.Is(err, op.ErrNoSuchBucket):
+			return err
+		}
+		wop := radosclient.NewWriteOp()
+		wop.OmapCmp(name, radosclient.CmpEQ, val)
+		user.RemoveBucket(wop, clsBucket(b), s.release)
+		_, err = pool.Write(ctx, oid, wop, radosclient.OpFlagNone)
+		switch {
+		case errors.Is(err, radosclient.ErrCanceled):
+			continue
+		case errors.Is(err, radosclient.ErrNotFound):
+			return gone
+		case err != nil:
+			return op.FromRADOS(err, op.ScopeBucket)
+		}
+		s.logInstanceLeft(ctx, meta.BucketID{Tenant: tenant, Name: name, ID: ent.Bucket.BucketID, Marker: ent.Bucket.Marker})
+		return nil
+	}
+	return fmt.Errorf("the entry of bucket %s in the list of %s kept changing: %w", name, owner, op.ErrConcurrentModification)
+}
+
+// logInstanceLeft logs b's instance when it exists: the list entry just removed
+// was the last record that led to it.
+func (s *Store) logInstanceLeft(ctx context.Context, b meta.BucketID) {
+	if b.ID == "" {
+		return
+	}
+	at := []any{slog.String("bucket", b.Name), slog.String("instance", b.ID)}
+	switch _, err := s.GetBucketInstanceUncached(ctx, b); {
+	case err == nil:
+		slog.WarnContext(ctx, "took a bucket that has no entry point off its owner's list; its instance is left", at...)
+	case !errors.Is(err, op.ErrNoSuchBucket):
+		slog.WarnContext(ctx, "took a bucket that is gone off its owner's list; its instance may be left", append(at, slog.Any("error", err))...)
+	}
 }
 
 // refuseLinkedSince refuses an unlink whose owner a link has given b's name to

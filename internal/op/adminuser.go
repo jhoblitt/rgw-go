@@ -112,7 +112,7 @@ func lookupUser(ctx context.Context, env *Env, uid meta.UserID, email, accessKey
 			return l, storeErr(err)
 		}
 	}
-	if email != "" && confFlag(env, "rgw_user_unique_email", true) {
+	if email != "" && uniqueEmails(env) {
 		rec, err := env.Users.GetUserByEmail(ctx, email)
 		switch {
 		case err == nil:
@@ -140,16 +140,14 @@ func lookupUser(ctx context.Context, env *Env, uid meta.UserID, email, accessKey
 // before it can reach WriteError's log.
 func storeErr(err error) error { return AsError(err) }
 
-// confFlag reads a boolean option, def when it cannot be read.
-func confFlag(env *Env, name string, def bool) bool {
+// uniqueEmails is rgw_user_unique_email, its default, true, when it cannot be
+// read.
+func uniqueEmails(env *Env) bool {
 	if env.Conf == nil {
-		return def
+		return true
 	}
-	v, err := env.Conf.Bool(name)
-	if err != nil {
-		return def
-	}
-	return v
+	unique, err := env.Conf.Bool("rgw_user_unique_email")
+	return err != nil || unique
 }
 
 // confInt reads an integer option, def when it cannot be read.
@@ -331,7 +329,7 @@ func accountNameTaken(ctx context.Context, env *Env, info *meta.UserInfo) (bool,
 // once the user is gone. Nothing is undone on a failure. Every error is
 // storeErr's.
 func writeUser(ctx context.Context, env *Env, rec *UserRecord, old *meta.UserInfo, exists *Error) error {
-	opts := PutUserOptions{SharedEmail: !confFlag(env, "rgw_user_unique_email", true)}
+	opts := PutUserOptions{SharedEmail: !uniqueEmails(env)}
 	if old != nil {
 		opts.IfVersion = &rec.Version
 	}
@@ -637,6 +635,20 @@ func (o *ModifyUser) Execute(ctx context.Context, r *Request) error {
 	}
 	if o.Suspended != nil {
 		info.Suspended = boolU8(*o.Suspended)
+		// radosgw writes the user after its buckets. Writing the suspension first
+		// stops the user's requests whatever the user's own bucket list holds, and
+		// whatever fails after it. Enabling a user keeps radosgw's order, so that a
+		// failure leaves the user suspended.
+		if *o.Suspended && old.Suspended == 0 {
+			first := *rec
+			first.Info.Suspended = 1
+			if err := env.Users.PutUser(ctx, &first, PutUserOptions{
+				IfVersion: &rec.Version, SharedEmail: !uniqueEmails(env),
+			}); err != nil {
+				return storeErr(err)
+			}
+			rec.Version = first.Version
+		}
 		if err := suspendBuckets(ctx, env, info.UserID, *o.Suspended); err != nil {
 			return err
 		}
@@ -751,28 +763,35 @@ func eachOwnerBucket(ctx context.Context, env *Env, owner meta.Owner, fn func([]
 // suspendBuckets is the suspension step of execute_modify over
 // RGWRados::set_buckets_enabled
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rados.cc#L5332-L5368 at v19.2.6):
-// every bucket of the page gets BUCKET_SUSPENDED set or cleared, a bucket
-// that fails is logged and skipped, and a page with a failure ends the
-// listing with the last failure.
+// every bucket gets BUCKET_SUSPENDED set or cleared, a bucket that fails is
+// logged and skipped, and the last failure is the answer. radosgw ends the listing
+// at a page with a failure, and leaves the later pages' buckets as they were.
 //
 // A bucket whose instance and entry point both name another owner is left as it
 // is, where radosgw judges no owner: a rename or a link of radosgw's that stopped
 // can leave the entry in the list of a user who no longer has the bucket. One
 // that either names uid for is changed, as radosgw leaves the two apart as well.
 // The store's cache can still name the old owner of a bucket just given to uid, so
-// a bucket is left only on a record read past it.
+// a bucket is left only on a record read past it. So is a listed name that loads
+// no bucket, which has nothing to suspend: radosgw answers NoSuchBucket, and such
+// an entry would keep its user from being suspended, or enabled, for good.
 func suspendBuckets(ctx context.Context, env *Env, uid meta.UserID, suspended bool) error {
 	user := meta.UserOwner(uid).String()
 	foreign := func(rec *BucketRecord) bool {
 		return rec.Info.Owner.String() != user && rec.EntryPoint.Owner.String() != user
 	}
-	return eachUserBucket(ctx, env, uid, func(ents []meta.BucketEnt) error {
-		var last error
+	var last error
+	if err := eachUserBucket(ctx, env, uid, func(ents []meta.BucketEnt) error {
 		for i := range ents {
 			ent := &ents[i]
 			rec, err := env.Buckets.GetBucket(ctx, ent.Bucket.Tenant, ent.Bucket.Name)
-			if err == nil && foreign(rec) {
+			if errors.Is(err, ErrNoSuchBucket) || err == nil && foreign(rec) {
 				rec, err = env.Buckets.GetBucketUncached(ctx, ent.Bucket.Tenant, ent.Bucket.Name)
+			}
+			if errors.Is(err, ErrNoSuchBucket) {
+				slog.WarnContext(ctx, "the user's bucket list names a bucket that does not exist, skipping it",
+					slog.String("bucket", ent.Bucket.Name))
+				continue
 			}
 			if err == nil && foreign(rec) {
 				slog.WarnContext(ctx, "the user's bucket list names a bucket another owner holds, leaving its suspension",
@@ -793,8 +812,11 @@ func suspendBuckets(ctx context.Context, env *Env, uid meta.UserID, suspended bo
 				last = err
 			}
 		}
-		return last
-	})
+		return nil
+	}); err != nil {
+		return err
+	}
+	return last
 }
 
 // adoptBuckets is adopt_user_buckets

@@ -168,10 +168,12 @@ var _ = Describe("an unlink through a gateway whose cache is stale", func() {
 				Expect(f.writesNothing(func() error { return f.unlinkBy(ctx, f.s, "alice") })).To(MatchError(op.ErrConcurrentModification))
 			})
 
-			It("answers NoSuchKey, with nothing written, for a name whose instance is gone", func(ctx SpecContext) {
+			It("takes a name whose instance is gone off the list, and leaves its entry point", func(ctx SpecContext) {
 				rec := f.create(ctx, 0)
 				f.missed(ctx, func() { Expect(driver.RemoveInstance(f.other, ctx, rec.Info.Bucket)).To(Succeed()) })
-				Expect(f.writesNothing(func() error { return f.unlinkBy(ctx, f.s, "alice") })).To(MatchError(op.ErrNoSuchKey))
+				Expect(f.unlinkBy(ctx, f.s, "alice")).To(Succeed())
+				Expect(f.lists()).To(BeEmpty())
+				Expect(f.entryPoint(ctx).Linked).To(BeTrue())
 			})
 
 			It("fails, with nothing written, when a read past the cache fails", func(ctx SpecContext) {

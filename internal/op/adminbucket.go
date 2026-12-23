@@ -644,6 +644,10 @@ type UnlinkBucket struct {
 	UID       meta.UserID
 	AccountID string
 	Bucket    string
+	// GoneOnly refuses, as BucketAlreadyExists, a name that loads a bucket. It
+	// is rgw-go's own, for taking a stale entry off a list without the risk of
+	// unlinking a bucket that is there.
+	GoneOnly bool
 }
 
 // NewUnlinkBucket returns an UnlinkBucket.
@@ -659,20 +663,35 @@ func (o *UnlinkBucket) VerifyPermission(_ context.Context, r *Request) error {
 
 // Execute is RGWBucketAdminOp::unlink: the owner, RGWBucket::init, then the
 // driver's unlink with the entry point updated, which reads the bucket past the
-// store's cache itself. One the cache lacks is looked for past it here.
+// store's cache itself. One the cache lacks is looked for past it here. A name that
+// loads no bucket is taken off the owner's list, where radosgw answers NoSuchKey
+// and leaves it.
 func (o *UnlinkBucket) Execute(ctx context.Context, r *Request) error {
 	owner, err := bucketOwner(o.UID, o.AccountID)
 	if err != nil {
 		return err
 	}
+	tenant, name := splitBucket(o.Bucket, o.UID.Tenant)
+	if o.GoneOnly {
+		err = r.Env.BucketAdmin.UnlinkGoneBucket(ctx, owner, tenant, name)
+		if errors.Is(err, ErrNoSuchBucket) {
+			return ErrNoSuchKey
+		}
+		return err
+	}
 	rec, err := loadInitBucket(ctx, r.Env, o.UID, o.Bucket, "")
 	if errors.Is(err, ErrNoSuchKey) {
-		tenant, name := splitBucket(o.Bucket, o.UID.Tenant)
 		rec, err = r.Env.Buckets.GetBucketUncached(ctx, tenant, name)
 	}
 	if err == nil {
 		if _, err = loadInitUser(ctx, r.Env, o.UID); err == nil {
 			err = r.Env.BucketAdmin.UnlinkBucketOwner(ctx, rec, owner)
+		}
+	}
+	if errors.Is(err, ErrNoSuchBucket) {
+		err = r.Env.BucketAdmin.UnlinkGoneBucket(ctx, owner, tenant, name)
+		if errors.Is(err, ErrBucketAlreadyExists) {
+			return ErrConcurrentModification
 		}
 	}
 	if errors.Is(err, ErrNoSuchBucket) {

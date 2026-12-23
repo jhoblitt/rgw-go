@@ -1508,12 +1508,34 @@ review and verified against the tree.
     - A list can also name a bucket whose name loads nothing. radosgw's rename that
       stopped after it wrote its user's list, before the new name's entry point,
       leaves one, and a link of the old name without a new one, which gives up that
-      rename, keeps it. Until it is cleared, suspending or enabling that user answers
-      404 NoSuchBucket and leaves the user as they were, though the user's other
-      buckets may be changed by then; radosgw answers NoSuchUser there. An unlink
-      cannot clear it, as it loads the bucket first. Run the rename to that name
-      again through rgw-go, for any user, which takes the entry off the list, and
-      then rename the bucket back if the old name is the one to keep.
+      rename, keeps it. So does a bucket delete that stopped before its last write.
+      rgw-go suspends or enables the user all the same ("A user is suspended
+      whatever the user's bucket list names", below). ListBuckets shows the name
+      until an unlink through rgw-go clears it. `radosgw-admin bucket unlink`
+      cannot, as it loads the bucket first. With the key of an administrator, or of
+      a user with the `buckets=write` cap:
+
+          curl -X POST --aws-sigv4 aws:amz:us-east-1:s3 --user "$KEY:$SECRET" \
+              "http://$RGW_GO/admin/bucket?gone-only=true&bucket=$BUCKET&uid=$OWNER"
+
+      `OWNER` is the user the entry is listed for; that of a tenant's user is written
+      `tenant%24user`.
+      `gone-only` is rgw-go's own argument. With it the unlink reads the name past
+      the metadata cache, takes the entry off the list and writes nothing else. A
+      name that loads a bucket answers 409 BucketAlreadyExists, one the list does not
+      have 404 NoSuchKey, and one whose record does not decode 500, each with nothing
+      changed.
+      Without `gone-only`, with its name misspelt, and through radosgw, which
+      ignores it, the unlink takes a bucket that is there off its owner's list and
+      marks it unlinked, and answers 200. A later suspension of the owner does not
+      reach such a bucket. A link of the bucket to its owner, `PUT /admin/bucket`
+      with the same `bucket` and `uid`, puts it back. An entry may name an instance
+      that is left, as after that rename, and the log then gives the instance's id,
+      as nothing else leads to it.
+      Do not send the unlink while a link, a rename or a delete of the bucket runs,
+      through either gateway or `radosgw-admin`: even with `gone-only` it can then
+      take a live bucket off the list. The same link of the bucket to its owner puts
+      it back.
   - A bucket rename moves the lifecycle entry to the new name. An entry is
     keyed by the bucket's tenant, name and marker, and radosgw's rename
     moves none, so the renamed bucket's rules stop running
@@ -1629,6 +1651,63 @@ review and verified against the tree.
     between rounds is skipped, where radosgw loads the name again and
     adopts the new bucket. The chown's unlink removes the user's entry
     without an id with the rest, as radosgw unlinks by name.
+- **A user is suspended whatever the user's bucket list names.** `POST
+  /admin/user` with `suspended=true` writes the user first, then the suspension of
+  each bucket in the user's list. radosgw takes the buckets first and stores the
+  user only when all of them went through
+  ([rgw_user.cc:2098-2133](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_user.cc#L2098-L2133),
+  [rgw_user.cc:2104-2139](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L2104-L2139)),
+  so a bucket whose record does not decode, one that keeps changing, or a list too
+  long to walk before the request ends keeps the user served
+  (docs/ceph-upstream-bugs.md, "[radosgw cannot suspend a user whose bucket list
+  names a bucket that is
+  gone](ceph-upstream-bugs.md#radosgw-cannot-suspend-a-user-whose-bucket-list-names-a-bucket-that-is-gone)").
+  Suspending a user who is not suspended costs one more write of the user.
+
+  A bucket that fails is logged with its name. rgw-go goes on with the rest of the
+  list and answers the last failure, where radosgw ends at the listing page that
+  holds it and leaves the buckets of the later pages as they were. The user is
+  suspended by then, and the request's other changes are not made. After a 409 the
+  request sent again finishes it. A bucket whose record does not decode answers 500
+  each time. For the suspension nothing is left to do, as a bucket that does not
+  load is not served, but by a gateway that has the older record cached, until that
+  expires. Send other changes of the user without `suspended`. For a 200, or to
+  enable the user, put back the RADOS object the log names, in the zone's
+  `domain_root`, or remove it when the bucket is to be given up; rgw-go reads it
+  again once its cached copy has expired (`rgw_cache_expiry_interval`, 900 s) or the
+  gateway has been restarted. Neither an unlink nor a metadata put or remove gets
+  past such a record. With the instance's object removed, the bucket's name stays
+  taken until `DELETE /admin/bucket`, and the bucket's index and objects are left in
+  their pools.
+
+  Enabling a user keeps radosgw's order. One that fails leaves the user suspended and
+  the buckets it reached enabled, open to whomever their policies let in. Send the
+  enable again to finish it, or the suspension to go back.
+
+  In rgw-go, a suspension and an enable skip, with a warning that names it, a
+  listed name that loads no bucket when read past the metadata cache. radosgw
+  answers NoSuchUser there and changes nothing of the user.
+
+  Two things a suspension does not stop at once, in either gateway:
+  - A gateway that missed the notify of the user's write serves the user until its
+    cached record expires, 900 s by default.
+  - A request is checked when it is authenticated, before its body is read. One whose
+    body is still on its way goes on: a PUT of an object or its tags and a
+    DeleteObjects in any bucket, and a change of the settings of a bucket another
+    owner holds. A change of a suspended bucket's settings is refused. A CreateBucket
+    makes a bucket that is not suspended, which others can use as its ACL allows,
+    until the suspension is sent again. The next paragraph has one that this does not
+    reach (docs/ceph-upstream-bugs.md, "[radosgw lets a CreateBucket under way outlive its user's
+    suspension](ceph-upstream-bugs.md#radosgw-lets-a-createbucket-under-way-outlive-its-users-suspension)").
+    Plan task F68 has rgw-go suspend it.
+
+  In rgw-go, no suspension reaches a bucket whose CreateBucket lost its client
+  between the write of the entry point and that of the owner's list, whenever it was
+  made. The bucket is there and in no list: ListBuckets does not show it, and others
+  use it as its ACL allows, with every suspension answered 200. `radosgw-admin
+  metadata list bucket` names it. Link it to its owner, `PUT /admin/bucket` with
+  `bucket` and `uid`, and send the suspension again. Plan task F68 has the create
+  finish without its client.
 - **Suspending a user leaves another user's bucket alone.** `POST /admin/user`
   with `suspended` sets or clears the suspension of the buckets in the user's
   list. rgw-go skips, with a warning, one whose instance and entry point both name
@@ -1638,8 +1717,7 @@ review and verified against the tree.
   ([rgw_rados.cc:5405-5441](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5405-L5441),
   [rgw_rados.cc:6052-6088](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6052-L6088)).
   A bucket that either of the two names the user for is suspended with the user, as
-  in radosgw. A listed name that loads nothing fails the change in both, and the user
-  stays as they were; the entry above gives the way out. A bucket radosgw suspended that way stays suspended when the listed
+  in radosgw. A bucket radosgw suspended that way stays suspended when the listed
   user is enabled through rgw-go; suspend and enable its owner to clear that.
 - **The admin bucket routes refuse a boolean argument they cannot parse.**
   On `DELETE /admin/bucket`, a `purge-objects` or `bypass-gc` that is
@@ -9489,9 +9567,8 @@ differ, rgw-go does the following.
   does not remove it, as it skips a bucket it cannot load
   (`rgw_sync_all_stats`, `rgw_user.cc:32-38` at both tags); only the
   owner's re-create of the name, whose link points the entry at the new
-  bucket, repairs it, or an admin unlink once the name loads a bucket. A create
-  that meets the creator's
-  former bucket reads it again past the metadata cache when the cached
+  bucket, repairs it, or an admin unlink through rgw-go. A create that meets the
+  creator's former bucket reads it again past the metadata cache when the cached
   instance still names the creator and the entry point another owner, so it
   puts no entry back in the creator's list. A create whose entry point names
   another instance once its link is written found a bucket created under
