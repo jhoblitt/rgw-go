@@ -2,6 +2,7 @@ package driver_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"syscall"
 
@@ -273,6 +274,79 @@ var _ = Describe("a user's move into an account through a gateway whose cache is
 				Expect(f.other.LinkBucketForTest(ctx, bobOwner, meta.BucketID{Name: "b"})).To(Succeed())
 				Expect(f.moveBob(ctx)).To(Succeed())
 				adopted(ctx)
+			})
+		})
+	}
+})
+
+var _ = Describe("what else rests on the bucket's record in a stale cache", func() {
+	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
+		Context(fmt.Sprintf("on %v", rel), func() {
+			var f *removalFixture
+			BeforeEach(func(ctx SpecContext) { f = newRemovalFixture(ctx, rel) })
+
+			putOwner := func(ctx context.Context, rec *op.BucketRecord, owner meta.Owner) error {
+				GinkgoHelper()
+				info := rec.Info
+				info.Owner = owner
+				data, err := json.Marshal(meta.BucketCompleteInfo{Info: info, Attrs: attrsWithACL(owner)})
+				Expect(err).NotTo(HaveOccurred())
+				return f.s.Put(ctx, "bucket.instance", "b:"+info.Bucket.ID, op.MetadataEntry{Data: data}, op.PutMetadataOptions{})
+			}
+
+			It("a metadata put of the instance does not give it an owner its entry point does not name", func(ctx SpecContext) {
+				rec := f.create(ctx, 0)
+				f.missed(ctx, func() { Expect(f.link(ctx, "bob", "b", "")).To(Succeed()) })
+				driver.DropCachedInstance(f.s, rec.Info.Bucket)
+				Expect(putOwner(ctx, rec, aliceOwner)).To(MatchError(op.ErrInvalidArgument))
+				instance, ep, _ := f.owners(ctx)
+				Expect([]string{instance, ep}).To(Equal([]string{"bob", "bob"}))
+
+				f.c.FailNextRead(rookMetaPool, rookRoot, "b", syscall.EIO)
+				Expect(putOwner(ctx, rec, bobOwner)).NotTo(Succeed(), "the entry point cannot be read")
+				Expect(putOwner(ctx, rec, bobOwner)).To(Succeed())
+			})
+
+			It("a metadata put makes no instance whose id another carries as its marker, cached as missing", func(ctx SpecContext) {
+				rec := f.create(ctx, 0)
+				// What a reshard of an old release leaves: a new id, the old marker.
+				other := rec.Info
+				other.Bucket = meta.BucketID{Name: "other", ID: "new.1", Marker: "old.1"}
+				_, err := f.s.GetBucketInstance(ctx, other.Bucket)
+				Expect(err).To(MatchError(op.ErrNoSuchBucket))
+				f.loseNotifies()
+				Expect(driver.WriteInstanceAttrs(f.other, ctx, other, nil)).To(Succeed())
+				info := rec.Info
+				info.Bucket = meta.BucketID{Name: "third", ID: "old.1", Marker: "old.1"}
+				data, err := json.Marshal(meta.BucketCompleteInfo{Info: info, Attrs: attrsWithACL(aliceOwner)})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(f.s.Put(ctx, "bucket.instance", "third:old.1", op.MetadataEntry{Data: data}, op.PutMetadataOptions{})).
+					To(MatchError(op.ErrBucketAlreadyExists))
+			})
+
+			for what, stage := range map[string]func(ctx context.Context) *op.BucketRecord{
+				"holds no such bucket":                func(ctx context.Context) *op.BucketRecord { return f.missedCreate(ctx, aliceOwner) },
+				"holds an earlier bucket of the name": func(ctx context.Context) *op.BucketRecord { return f.missedReplace(ctx, aliceOwner) },
+			} {
+				It("an admin removal of an empty bucket takes its name too, when the cache "+what, func(ctx SpecContext) {
+					rec := stage(ctx)
+					o := op.NewRemoveBucketAdmin()
+					o.Bucket = "b"
+					Expect(f.run(ctx, f.s.Env(), o)).To(Succeed())
+					f.gone(ctx, rec)
+				})
+			}
+
+			It("a create of a bucket the creator no longer has is refused and leaves the lists as they are", func(ctx SpecContext) {
+				f.create(ctx, 0)
+				f.missed(ctx, func() { Expect(f.link(ctx, "bob", "b", "")).To(Succeed()) })
+				got, err := f.s.CreateBucket(ctx, op.CreateBucketParams{
+					Name: "b", Owner: aliceOwner, Zonegroup: "zg-ceph-objectstore", Placement: meta.PlacementRule{Name: "default-placement"},
+					Attrs: attrsWithACL(aliceOwner), Exclusive: true,
+				})
+				Expect(err).To(MatchError(op.ErrBucketAlreadyExists))
+				Expect(f.lists()).To(ConsistOf("bob"))
+				Expect(got.Info.Owner).To(Equal(bobOwner), "whose bucket the op answers for")
 			})
 		})
 	}

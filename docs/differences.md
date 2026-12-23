@@ -2338,10 +2338,10 @@ review and verified against the tree.
     would drop a WORM bucket's default retention whenever a document lacks
     `obj_lock`, as one a v19.2.6 or v20.2.4 gateway dumped does. An owner
     other than that of the entry point
-    naming the instance answers 400. A new instance's marker must be its
-    id (400), and another instance carrying its id as its id or its marker
-    answers 409 BucketAlreadyExists, as either would share another bucket's
-    index or objects; the check lists the instances' keys, which carry
+    naming the instance, read past the metadata cache, answers 400. A new
+    instance's marker must be its id (400), and another instance carrying
+    its id as its id or its marker answers 409 BucketAlreadyExists, as
+    either would share another bucket's index or objects; the check lists the instances' keys, which carry
     their ids, and reads each instance for its marker, one read per
     instance. After the write and the index, the bucket's lifecycle
     entry is set when the document's attrs carry `user.rgw.lc` and removed
@@ -2626,7 +2626,9 @@ review and verified against the tree.
   that way too, but Tentacle's reads the raw entries (`bi_list`,
   rgw_bucket.cc:381-382 at v20.2.4) and reports such a part, so on
   Tentacle rgw-go leaves out a part radosgw reports, and removes its entry
-  even without `fix`.
+  even without `fix`. With `fix`, rgw-go reads the bucket past the metadata
+  cache, where radosgw's cached record can name the index a reshard has
+  replaced.
 - **The admin usage trim is bounded.** `DELETE /admin/usage` repeats
   `user_usage_log_trim` on each usage shard object until the class answers
   ENODATA, as radosgw does, but after each round that answers 0 it reads
@@ -2649,7 +2651,12 @@ review and verified against the tree.
   own, after 10 times ceil(n/1000)+1 rounds that each removed something, n
   being what the first read of the shard counts, 1000 for each full page of
   keys and the records of its last; there it can leave records radosgw
-  would go on to remove.
+  would go on to remove. A trim that names a bucket reads its owner past the
+  metadata cache. radosgw reads it through its cache
+  ([rgw_rest_usage.cc:97-103](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_usage.cc#L97-L103),
+  [rgw_rest_usage.cc:97-103](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_usage.cc#L97-L103)),
+  so a gateway that missed a link deletes the former owner's usage of the
+  bucket and keeps the owner's.
 - **An admin argument that does not decode, or that names no one user or
   bucket, is refused.** The answer is 400 InvalidArgument. It comes after the
   cap check, and the request does nothing. Its message names the argument,
@@ -9446,9 +9453,13 @@ differ, rgw-go does the following.
   does not remove it, as it skips a bucket it cannot load
   (`rgw_sync_all_stats`, `rgw_user.cc:32-38` at both tags); only the
   owner's re-create of the name, whose link points the entry at the new
-  bucket, or an admin unlink repairs it. A create whose entry point names another instance once its link is
-  written found a bucket created under the name after its own was deleted.
-  radosgw unlinks only for an entry point that is gone
+  bucket, repairs it, or an admin unlink once the name loads a bucket. A create
+  that meets the creator's
+  former bucket reads it again past the metadata cache when the cached
+  instance still names the creator and the entry point another owner, so it
+  puts no entry back in the creator's list. A create whose entry point names
+  another instance once its link is written found a bucket created under
+  the name after its own was deleted. radosgw unlinks only for an entry point that is gone
   (`rgw_sal_rados.cc:210-227` at v19.2.6, `:227-244` at v20.2.4). When the
   newer bucket is another owner's, rgw-go unlinks its own, now stale,
   entry, which radosgw keeps. When it is the same owner's, its link may

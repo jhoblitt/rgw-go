@@ -260,7 +260,7 @@ func (s *Store) CreateBucket(ctx context.Context, p op.CreateBucketParams) (*op.
 		epv := &objv{write: newWriteVersion()}
 		err := s.writeEntryPoint(ctx, ep, nil, true, mtime, epv)
 		if errors.Is(err, op.ErrBucketAlreadyExists) || errors.Is(err, op.ErrConcurrentModification) {
-			existing, rerr := s.GetBucket(ctx, p.Tenant, p.Name)
+			existing, rerr := s.existingRecord(ctx, p.Tenant, p.Name)
 			if errors.Is(rerr, op.ErrNoSuchBucket) {
 				s.discardInstance(ctx, &info)
 				continue
@@ -289,6 +289,20 @@ func (s *Store) CreateBucket(ctx context.Context, p op.CreateBucketParams) (*op.
 	}
 	slog.ErrorContext(ctx, "could not create bucket, continuously raced with bucket creation and removal", slog.String("bucket", p.Name))
 	return nil, fmt.Errorf("%w: bucket %s: every try lost to a creation and removal", op.ErrNoSuchKey, p.Name)
+}
+
+// existingRecord is the bucket whose entry point refused a create's. That
+// refusal dropped the entry point from the metadata cache, so it is read from
+// RADOS, but the instance may still be cached from before another gateway gave
+// the bucket away. The two then name different owners, and only then is the
+// bucket read past the cache, so that the creator is not told it is still its
+// own, nor linked to it.
+func (s *Store) existingRecord(ctx context.Context, tenant, name string) (*op.BucketRecord, error) {
+	rec, err := s.GetBucket(ctx, tenant, name)
+	if err != nil || rec.Info.Owner.String() == rec.EntryPoint.Owner.String() {
+		return rec, err
+	}
+	return s.GetBucketUncached(ctx, tenant, name)
 }
 
 // existingBucket is RadosBucket::create's answer for a name that exists
@@ -818,7 +832,10 @@ func (s *Store) deleteBucket(ctx context.Context, rec *op.BucketRecord, hold op.
 		}
 	}
 	var taken *entryPoint
-	e, err := s.readEntryPointFrom(rctx, b.Tenant, b.Name, purged)
+	// Past the cache: an entry point cached from before the bucket would leave its
+	// own behind, the name taken by a bucket that is gone, and one cached from
+	// before a link would lose the removal, on every retry until it expired.
+	e, err := s.readEntryPointFrom(rctx, b.Tenant, b.Name, true)
 	switch {
 	case purged && (errors.Is(err, op.ErrNoSuchBucket) || err == nil && e.v.read != cur.EPVersion):
 		s.dropClaim(rctx, cur)
