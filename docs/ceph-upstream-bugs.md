@@ -343,12 +343,13 @@ its checks against the source at a named tag.
 | [radosgw stores false for a public access block setting it cannot find](#radosgw-stores-false-for-a-public-access-block-setting-it-cannot-find) | pending | pending | ✓ |
 | [radosgw's XML parser expands the entities a request body declares](#radosgws-xml-parser-expands-the-entities-a-request-body-declares) | [#83770](https://tracker.ceph.com/issues/83770), [#84128](https://tracker.ceph.com/issues/84128) (the tree route) | [ceph/ceph#74534](https://github.com/ceph/ceph/pull/74534), [ceph/ceph#74924](https://github.com/ceph/ceph/pull/74924) (the tree route) | ✓ |
 | [radosgw's PutBucketEncryption stores any SSEAlgorithm, and a KMS key id with any algorithm](#radosgws-putbucketencryption-stores-any-ssealgorithm-and-a-kms-key-id-with-any-algorithm) | [#82406](https://tracker.ceph.com/issues/82406) | [ceph/ceph#73555](https://github.com/ceph/ceph/pull/73555) | ✓ |
-| [radosgw's PutBucketEncryption stores a configuration without the elements it cannot find](#radosgws-putbucketencryption-stores-a-configuration-without-the-elements-it-cannot-find) | pending | [ceph/ceph#71247](https://github.com/ceph/ceph/pull/71247), [ceph/ceph#72634](https://github.com/ceph/ceph/pull/72634) |  |
+| [radosgw's PutBucketEncryption stores a configuration without the elements it cannot find](#radosgws-putbucketencryption-stores-a-configuration-without-the-elements-it-cannot-find) | [#82455](https://tracker.ceph.com/issues/82455), [#83114](https://tracker.ceph.com/issues/83114), [#83115](https://tracker.ceph.com/issues/83115), [#79738](https://tracker.ceph.com/issues/79738) (`BlockedEncryptionTypes`) | [ceph/ceph#73538](https://github.com/ceph/ceph/pull/73538), [ceph/ceph#71247](https://github.com/ceph/ceph/pull/71247), [ceph/ceph#72633](https://github.com/ceph/ceph/pull/72633), [ceph/ceph#72634](https://github.com/ceph/ceph/pull/72634), [ceph/ceph#72635](https://github.com/ceph/ceph/pull/72635) |  |
 | [radosgw writes GetBucketEncryption's BucketKeyEnabled as True, which botocore reads as false](#radosgw-writes-getbucketencryptions-bucketkeyenabled-as-true-which-botocore-reads-as-false) | pending | pending | ✓ |
 | [radosgw stores an AES256 default with a bucket key that fails every write it applies to](#radosgw-stores-an-aes256-default-with-a-bucket-key-that-fails-every-write-it-applies-to) | [#83751](https://tracker.ceph.com/issues/83751) | [ceph/ceph#75291](https://github.com/ceph/ceph/pull/75291) | ✓ |
-| [radosgw stores a write in the clear under a default that names a key id or a bucket key but no algorithm](#radosgw-stores-a-write-in-the-clear-under-a-default-that-names-a-key-id-or-a-bucket-key-but-no-algorithm) | pending; [#82406](https://tracker.ceph.com/issues/82406), [#82455](https://tracker.ceph.com/issues/82455), [#83751](https://tracker.ceph.com/issues/83751) (the rules that reach it) | [ceph/ceph#73538](https://github.com/ceph/ceph/pull/73538), [ceph/ceph#73555](https://github.com/ceph/ceph/pull/73555), [ceph/ceph#75291](https://github.com/ceph/ceph/pull/75291) (the rules that reach it) | ✓ |
+| [radosgw stores a write in the clear under a default that names a key id or a bucket key but no algorithm](#radosgw-stores-a-write-in-the-clear-under-a-default-that-names-a-key-id-or-a-bucket-key-but-no-algorithm) | pending; [#82406](https://tracker.ceph.com/issues/82406), [#82455](https://tracker.ceph.com/issues/82455), [#83114](https://tracker.ceph.com/issues/83114), [#83115](https://tracker.ceph.com/issues/83115), [#83751](https://tracker.ceph.com/issues/83751) (the rules that reach it) | [ceph/ceph#73538](https://github.com/ceph/ceph/pull/73538), [ceph/ceph#73555](https://github.com/ceph/ceph/pull/73555), [ceph/ceph#75291](https://github.com/ceph/ceph/pull/75291) (the rules that reach it) | ✓ |
 | [radosgw's CopyObject ignores the destination's default encryption, and Squid's every encryption header](#radosgws-copyobject-ignores-the-destinations-default-encryption-and-squids-every-encryption-header) | [#23264](https://tracker.ceph.com/issues/23264), [#74034](https://tracker.ceph.com/issues/74034), [#74739](https://tracker.ceph.com/issues/74739), [#78731](https://tracker.ceph.com/issues/78731), [#81284](https://tracker.ceph.com/issues/81284), [#82706](https://tracker.ceph.com/issues/82706), [#82707](https://tracker.ceph.com/issues/82707), [#83312](https://tracker.ceph.com/issues/83312), [#83461](https://tracker.ceph.com/issues/83461) | [ceph/ceph#63794](https://github.com/ceph/ceph/pull/63794), [ceph/ceph#69277](https://github.com/ceph/ceph/pull/69277), [ceph/ceph#72291](https://github.com/ceph/ceph/pull/72291), [ceph/ceph#73686](https://github.com/ceph/ceph/pull/73686), [ceph/ceph#74053](https://github.com/ceph/ceph/pull/74053) |  |
 | [radosgw stores a POST object in the clear when its form names the encryption in upper or mixed case](#radosgw-stores-a-post-object-in-the-clear-when-its-form-names-the-encryption-in-upper-or-mixed-case) | pending | pending | ✓ |
+| [radosgw stores a part in the clear when it names an encryption its upload does not have](#radosgw-stores-a-part-in-the-clear-when-it-names-an-encryption-its-upload-does-not-have) | pending | pending | ✓ |
 | [radosgw's PutBucketEncryption and DeleteBucketEncryption answer without CORS headers](#radosgws-putbucketencryption-and-deletebucketencryption-answer-without-cors-headers) | pending | pending | ✓ |
 | [radosgw answers fifteen more S3 operations without CORS headers](#radosgw-answers-fifteen-more-s3-operations-without-cors-headers) | pending | pending | ✓ |
 | [radosgw sends no document to a request with an Origin when the bucket's CORS configuration does not decode](#radosgw-sends-no-document-to-a-request-with-an-origin-when-the-buckets-cors-configuration-does-not-decode) | pending | pending | ✓ |
@@ -19448,15 +19449,22 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** differs: `sse.ParseXML` (`internal/sse/xml.go`) answers each
   such document 400 MalformedXML (docs/differences.md, "A
   PutBucketEncryption document is held to S3's schema and AWS's values").
-- **Upstream:** pending: triage recorded it as
-  BC23-1-PUTBUCKETENCRYPTION-LENIENT-XML-200, open and security-relevant only
-  conditionally. The tracker has not been searched. Related upstream work,
-  which fixes neither the lenient lookup of the other elements nor the
-  first-of-several read:
+- **Upstream:** [#82455](https://tracker.ceph.com/issues/82455), Backporting,
+  fixed at main c0062c6c267 by
+  [ceph/ceph#73538](https://github.com/ceph/ceph/pull/73538), whose commits
+  refuse an unknown or missing element and more than one `Rule`. Its
+  backports, [#83115](https://tracker.ceph.com/issues/83115) to tentacle and
+  [#83114](https://tracker.ceph.com/issues/83114) to umbrella, are New, and
+  its Backport field names no squid.
+  `BlockedEncryptionTypes` is
+  [#79738](https://tracker.ceph.com/issues/79738), read since
   [ceph/ceph#71247](https://github.com/ceph/ceph/pull/71247), merged on main
-  as 98b8a9c48c3 with 96ed8b8c780 and first tagged in the development tag
-  v22.0.0, reads `BlockedEncryptionTypes`, and its squid backport,
-  [ceph/ceph#72634](https://github.com/ceph/ceph/pull/72634), is open.
+  as 98b8a9c48c3 with 96ed8b8c780. Its backports are merged:
+  [ceph/ceph#72634](https://github.com/ceph/ceph/pull/72634) to squid, after
+  v19.2.8, [ceph/ceph#72633](https://github.com/ceph/ceph/pull/72633) to
+  tentacle, after v20.2.6, and
+  [ceph/ceph#72635](https://github.com/ceph/ceph/pull/72635) to umbrella, in
+  v21.2.1. States read on 2026-12-23.
 - **Found:** phase 2 Task BC-23, 2026-10-16, reading `decode_xml` for
   rgw-go's parser. Derived from the source; a misspelled `SSEAlgorithm`
   reproduced on running v19.2.7 and v20.2.4 by Task BC-25's s3-tests,
@@ -19631,8 +19639,14 @@ Every new entry adds its row to this table, in document order.
     [rgw_op.cc:790-810](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L790-L810)).
 - **Impact:** a write that relies on such a default is stored unencrypted
   with no error. GetBucketEncryption shows the empty algorithm.
-- **Releases:** v19.2.7 and v20.2.4. Main at 8274733cec9 still sets the
-  local variable alone
+- **Releases:** v19.2.7, v20.2.4 and v20.2.6 on running clusters. v20.2.6
+  stores the same rules
+  ([rgw_bucket_encryption.cc:8-23](https://github.com/ceph/ceph/blob/v20.2.6/src/rgw/rgw_bucket_encryption.cc#L8-L23))
+  and writes under them the same way
+  ([rgw_rest_s3.cc:218-220](https://github.com/ceph/ceph/blob/v20.2.6/src/rgw/rgw_rest_s3.cc#L218-L220),
+  [rgw_rest_s3.cc:263-274](https://github.com/ceph/ceph/blob/v20.2.6/src/rgw/rgw_rest_s3.cc#L263-L274),
+  [rgw_crypt.cc:2181-2184](https://github.com/ceph/ceph/blob/v20.2.6/src/rgw/rgw_crypt.cc#L2181-L2184)).
+  Main at 8274733cec9 still sets the local variable alone
   ([rgw_rest_s3.cc:275-278](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_rest_s3.cc#L275-L278)).
   Since b1b15ac819b it refuses a rule whose
   `ApplyServerSideEncryptionByDefault` has no `SSEAlgorithm` element, but
@@ -19650,13 +19664,16 @@ Every new entry adds its row to this table, in document order.
   alone.
 - **Upstream:** pending for the write: no issue the tracker's search finds
   for `get_encryption_defaults`, `BucketKeyEnabled` or `KMSMasterKeyID` on
-  2026-12-23 names it. Three pull requests bear on the rules that reach it,
-  and none on a rule already stored:
+  2026-12-23 names it. Three pull requests bear on the rules that reach it.
+  None changes the write path, so a rule stored before an upgrade to a
+  release that has them keeps writing in the clear:
   - [ceph/ceph#73538](https://github.com/ceph/ceph/pull/73538)
     ([#82455](https://tracker.ceph.com/issues/82455), Backporting), merged
     at main c0062c6c267, holds b1b15ac819b, which refuses an absent
     `SSEAlgorithm`. Its message says that a rule with only
-    `BucketKeyEnabled` is still accepted;
+    `BucketKeyEnabled` is still accepted. Its backports,
+    [#83115](https://tracker.ceph.com/issues/83115) to tentacle and
+    [#83114](https://tracker.ceph.com/issues/83114) to umbrella, are New;
   - [ceph/ceph#73555](https://github.com/ceph/ceph/pull/73555)
     ([#82406](https://tracker.ceph.com/issues/82406)), open, refuses an
     empty `SSEAlgorithm`, and so a key id beside one;
@@ -19741,10 +19758,11 @@ Every new entry adds its row to this table, in document order.
 ## radosgw stores a POST object in the clear when its form names the encryption in upper or mixed case
 
 - **Kind:** defect, possibly security-relevant. A browser upload whose form
-  spells an `x-amz-server-side-encryption*` field other than in lower case,
-  SSE-C's three fields included, is answered 2xx and stored unencrypted,
-  even when its signed policy requires the field. Reproduced on running
-  radosgw v19.2.7 and v20.2.4 on 2026-12-23 by Task BC-27a.
+  spells its `x-amz-server-side-encryption*` fields other than in lower case
+  is answered 2xx and stored unencrypted, even when its signed policy
+  requires them. SSE-C needs all three of its names spelled so: with one in
+  lower case the upload is 400. Reproduced on running radosgw v19.2.7 and
+  v20.2.4 on 2026-12-23 by Task BC-27a, and on v20.2.6.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - POST object's `get_params` finds the encryption fields in any case, with
     `boost::istarts_with`, and sets each in `crypt_attribute_map` under its
@@ -19777,24 +19795,51 @@ Every new entry adds its row to this table, in document order.
     So did an upload whose policy requires `AES256` of the field, or of
     SSE-C's algorithm. In lower case, `AES256` was 400 for want of a key
     server, and SSE-C over TLS was encrypted, a GET without the key 400.
+  - SSE-C's three names fail closed once one is in lower case. With the
+    algorithm's in lower case and another not, `rgw_s3_prepare_encrypt`
+    refuses the plain HTTP, or over TLS the key or digest it does not find
+    ([rgw_crypt.cc:1042-1096](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_crypt.cc#L1042-L1096),
+    [rgw_crypt.cc:1057-1111](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_crypt.cc#L1057-L1111));
+    with the algorithm's not and another in lower case, it refuses the
+    missing algorithm
+    ([rgw_crypt.cc:1123-1145](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_crypt.cc#L1123-L1145),
+    [rgw_crypt.cc:1138-1160](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_crypt.cc#L1138-L1160)).
+    On v19.2.7 and v20.2.4 a form with the algorithm's name alone in lower
+    case, and one with it alone in mixed case, were 400. So a form that
+    spells the digest's name as Amazon does,
+    `x-amz-server-side-encryption-customer-key-MD5`
+    ([ServerSideEncryptionCustomerKeysSSEUsingRESTAPI.md:10](https://github.com/awsdocs/amazon-s3-developer-guide/blob/e5e6bbd2771d39e8ce3736849548a94b98d5094b/doc_source/ServerSideEncryptionCustomerKeysSSEUsingRESTAPI.md?plain=1#L10),
+    and [:28](https://github.com/awsdocs/amazon-s3-developer-guide/blob/e5e6bbd2771d39e8ce3736849548a94b98d5094b/doc_source/ServerSideEncryptionCustomerKeysSSEUsingRESTAPI.md?plain=1#L28) for the form fields),
+    beside the other two in lower case is refused: it was 400 on v20.2.6.
+  - Amazon S3 takes the names in any case: "The post parameters are case
+    insensitive"
+    ([sigv4-post-example.html](https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-post-example.html),
+    read in a mirror's copy,
+    [sigv4-post-example.md:138](https://github.com/groovy-sky/aws-docs/blob/2ef144870dfe7c0adf323acafeed96fc6623f139/docs/services/s3/latest/api/sigv4-post-example.md?plain=1#L138)).
   - v16.2.15 and v17.2.3 look the names up in the form's own map, which
     finds them in any case
     ([rgw_crypt.cc:878-884](https://github.com/ceph/ceph/blob/v16.2.15/src/rgw/rgw_crypt.cc#L878-L884),
     [rgw_rest.h:284-286](https://github.com/ceph/ceph/blob/v16.2.15/src/rgw/rgw_rest.h#L284-L286);
     [rgw_crypt.cc:886-893](https://github.com/ceph/ceph/blob/v17.2.3/src/rgw/rgw_crypt.cc#L886-L893)).
-    0dea74f5e6d, in v18.2.0, and its backport ecd2042a886, in v17.2.4,
-    removed that path and left them `crypt_attribute_map`, which
-    464fda8bcd2 and its backport 508f60539de, in the same releases, had
-    begun to fill from the form. Neither older release was run.
+    [ceph/ceph#44494](https://github.com/ceph/ceph/pull/44494), first tagged
+    in the development tag v18.0.0, and its quincy backport,
+    [ceph/ceph#46467](https://github.com/ceph/ceph/pull/46467), first in
+    v17.2.4, ended that. 464fda8bcd2 there, and 508f60539de in the backport,
+    began to fill `crypt_attribute_map` from the form, and 0dea74f5e6d and
+    ecd2042a886 removed the lookup in the form's own map. Neither older
+    release was run.
 - **Impact:** a client that asks for encryption in such a form is told that
   the upload succeeded, and the object is stored in the clear, so the signer
   of an upload policy cannot require encryption: whoever fills in the form
-  chooses the names' case. A bucket policy can. Its
-  `s3:x-amz-server-side-encryption` key comes from `crypt_attribute_map`
-  too, and under a Deny on its `Null` the same uploads were 403. A bucket's
-  default applies to them as to an upload that names nothing.
-- **Releases:** v19.2.7 and v20.2.4 on running clusters, and by the source
-  v17.2.4, v18.2.8 and v21.2.1. Main at 8274733cec9 is the same
+  chooses the names' case. A bucket policy can, with a Deny on the `Null` of
+  `s3:x-amz-server-side-encryption`: the key comes from
+  `crypt_attribute_map` too, and the same uploads were 403 under one. A Deny
+  on the key's `StringNotEquals` cannot, since radosgw takes that for false
+  on an absent key ("[radosgw's negated condition operators are false on an absent key](#radosgws-negated-condition-operators-are-false-on-an-absent-key)"):
+  on v20.2.6 the upload was stored in the clear under one. A bucket's
+  default applies to these uploads as to one that names nothing.
+- **Releases:** v19.2.7, v20.2.4 and v20.2.6 on running clusters, and by the
+  source v17.2.4, v18.2.8 and v21.2.1. Main at 8274733cec9 is the same
   ([rgw_rest_s3.cc:3406-3410](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_rest_s3.cc#L3406-L3410)).
 - **rgw-go:** serves no POST object yet. Task BC-32 reads the encryption
   fields in any case, as its policy check does, and refuses the upload.
@@ -19808,6 +19853,99 @@ Every new entry adds its row to this table, in document order.
   the map, so it reads more than titles.
 - **Found:** the review of phase 2 Task BC-27a, 2026-12-23, from the source;
   reproduced by that task the same day.
+
+## radosgw stores a part in the clear when it names an encryption its upload does not have
+
+- **Kind:** defect, possibly security-relevant. An UploadPart that asks for
+  SSE-C, `aws:kms` or `AES256`, into an upload created without encryption,
+  is answered 200, and its part is stored unencrypted. Reproduced on running
+  radosgw v19.2.7 and v20.2.4 on 2026-12-23 by Task BC-27a, and on v20.2.6.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - `get_encrypt_filter` decides how a part is written. For a request with
+    an upload id it runs `rgw_s3_prepare_decrypt` over the attrs of the
+    upload's meta object, and never `rgw_s3_prepare_encrypt`, which reads
+    what the request asks for
+    ([rgw_rest_s3.cc:2859-2876](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L2859-L2876),
+    [rgw_rest_s3.cc:2984-3002](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2984-L3002)).
+  - `rgw_s3_prepare_decrypt` goes by the stored crypt mode. For an upload
+    without one it returns 0 and no cipher
+    ([rgw_crypt.cc:1503-1504](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_crypt.cc#L1503-L1504),
+    [rgw_crypt.cc:1525-1526](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_crypt.cc#L1525-L1526)),
+    and compares the request's names with nothing. It tests
+    `rgw_crypt_require_ssl` only under a stored mode
+    ([rgw_crypt.cc:1317-1322](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_crypt.cc#L1317-L1322),
+    [rgw_crypt.cc:1333-1338](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_crypt.cc#L1333-L1338)),
+    so an SSE-C key sent over plain HTTP is accepted too.
+  - What else reads the names does not stop the part. `get_params` refuses
+    only names that do not go together
+    ([rgw_rest_s3.cc:2620](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L2620),
+    [rgw_rest_s3.cc:2773](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2773)),
+    and `verify_permission` puts them in the policy environment
+    ([rgw_op.cc:3975](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3975),
+    [rgw_op.cc:4184](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4184)),
+    where they satisfy a policy that requires encryption.
+  - Reproduced on disposable rooket clusters without a key server, over TLS
+    and over plain HTTP, with `rgw_crypt_require_ssl` on. On both releases a
+    part that sent SSE-C's three headers, `AES256`, or `aws:kms` with a key
+    id was answered 200, and so was one that named them in its query. Each
+    part in RADOS held the bytes that were sent, and neither it nor its
+    upload had a `user.rgw.crypt` attr. A PutObject was 400 for `AES256` and
+    `aws:kms`, for want of a key server, and for SSE-C over plain HTTP.
+    Under a bucket policy's Deny on the `Null` of
+    `s3:x-amz-server-side-encryption`, put after the upload began, a part
+    that named nothing was 403, and one whose query named `AES256` was 200
+    and stored in the clear.
+  - Reproduced on v20.2.6 with SSE-C, `aws:kms` and `AES256` headers, the
+    SSE-C key over plain HTTP included.
+  - Amazon documents that a part needs no encryption parameters unless its
+    upload uses SSE-C, whose three headers each part then repeats
+    ([api_op_UploadPart.go:110-130](https://github.com/aws/aws-sdk-go-v2/blob/service/s3/v1.119.1/service/s3/api_op_UploadPart.go#L110-L130)),
+    and that they "must match the headers you used in the
+    CreateMultipartUpload request"
+    ([api_op_CreateMultipartUpload.go:110-113](https://github.com/aws/aws-sdk-go-v2/blob/service/s3/v1.119.1/service/s3/api_op_CreateMultipartUpload.go#L110-L113)).
+    Neither text says what a part that does not match is answered, and
+    Amazon S3 was not tried.
+- **Impact:** a client that names its encryption on the parts and not on the
+  CreateMultipartUpload is told that each part succeeded, and the parts are
+  stored unencrypted. The only sign is that the answer carries no encryption
+  header, since the cipher's setup is what fills them
+  ([rgw_rest_s3.cc:2758-2759](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L2758-L2759),
+  [rgw_rest_s3.cc:2905-2906](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2905-L2906)).
+  An SSE-C client may also have sent its key over plain HTTP. A client that
+  names the encryption when it creates the upload is unaffected.
+- **Releases:** v19.2.7, v20.2.4 and v20.2.6 on running clusters
+  ([rgw_rest_s3.cc:3004-3042](https://github.com/ceph/ceph/blob/v20.2.6/src/rgw/rgw_rest_s3.cc#L3004-L3042),
+  [rgw_crypt.cc:2976-2977](https://github.com/ceph/ceph/blob/v20.2.6/src/rgw/rgw_crypt.cc#L2976-L2977)).
+  By the source v16.2.15, v17.2.3, v18.2.8 and v21.2.1 are the same, and so
+  is main at 8274733cec9
+  ([rgw_rest_s3.cc:3268-3307](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_rest_s3.cc#L3268-L3307),
+  [rgw_crypt.cc:3008-3009](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_crypt.cc#L3008-L3009)).
+- **rgw-go:** does not reproduce it. `uploadPartParams`
+  (`internal/s3/multipart.go`) refuses a part that names an encryption with
+  a value, in a header or the query, with 501 before it authorizes the
+  request or reads the upload (`askedRefusal`, `internal/s3/putobject.go`;
+  docs/differences.md, "Writes that ask for encryption answer 501, SSE-S3
+  and SSE-KMS until phase 2 and SSE-C until phase 4"). Task BC-26 gives a
+  part that names an algorithm a PutObject's refusal instead, and SSE-C
+  keeps the 501 until phase 4. `UploadPart.refuseEncrypted`
+  (`internal/op/uploadpart.go`) answers the opposite case, a part of an
+  upload that has a crypt mode.
+- **Upstream:** pending: sent for reproduction and disclosure. No report was
+  found on 2026-12-23. The tracker was searched for `get_encrypt_filter`,
+  `rgw_s3_prepare_decrypt`, `rgw_crypt_require_ssl`, "UploadPart
+  encryption", "UploadPart server-side-encryption", "upload part SSE-C",
+  "multipart SSE-C", "multipart unencrypted", "multipart encryption
+  mismatch" and "part stored unencrypted", and the ceph/ceph pull requests
+  for `get_encrypt_filter`, `rgw_s3_prepare_decrypt`, "UploadPart
+  encryption", "UploadPart SSE-C", "rgw multipart unencrypted" and "rgw
+  upload part encryption mismatch". The first search finds
+  [#73222](https://tracker.ceph.com/issues/73222), whose text alone names
+  the function, so it reads more than titles. The nearest is
+  [#84125](https://tracker.ceph.com/issues/84125), an upload whose stored
+  mode the gateway does not know: its fix,
+  [ceph/ceph#74921](https://github.com/ceph/ceph/pull/74921), open, refuses
+  one that has a mode, and changes nothing for one that has none.
+- **Found:** phase 2 Task BC-27a, 2026-12-23, recording radosgw's answers.
 
 ## radosgw's PutBucketEncryption and DeleteBucketEncryption answer without CORS headers
 
