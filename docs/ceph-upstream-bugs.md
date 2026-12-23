@@ -38448,14 +38448,12 @@ Every new entry adds its row to this table, in document order.
   - So such an operation acts on whatever body arrives under a signed
     `Content-MD5`.
 - **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** reproduces it for `Content-MD5`. It holds such a body to a
-  signed `x-amz-content-sha256` (`docs/differences.md`, "A body read whole
-  is checked against its signed hash"), but compares `Content-MD5` only on
-  PutObject, UploadPart and PutBucketLifecycle (`internal/s3/putobject.go`,
-  `internal/s3/multipart.go`, `internal/op/lifecycle.go`); `readParamBody`
-  (`internal/s3/bucket.go`) and `op.ReadParamBody`
-  (`internal/op/parambody.go`) read no `Content-MD5`. A numbered plan task
-  will change it.
+- **rgw-go:** not affected. Every reader of a parameter document compares
+  the body with the request's `Content-MD5` once it has read it
+  (`op.CheckContentMD5`, `internal/op/contentmd5.go`), and answers another
+  body's 400 BadDigest, changing nothing (`docs/differences.md`, "[A body
+  read whole is held to its Content-MD5](differences.md#coexistence-obligations)"). It reproduced
+  the defect until 2026-12-22.
 - **Upstream:** [#81230](https://tracker.ceph.com/issues/81230), which
   triage of the sweep cites as public for the consequence: a signed
   request's body replaced on the operations that read it through

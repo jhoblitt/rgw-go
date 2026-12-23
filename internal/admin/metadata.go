@@ -202,7 +202,8 @@ func (o *metadataPut) Execute(ctx context.Context, r *op.Request) error {
 // read to its end, so the authenticator's verdict on a signed payload,
 // which comes with the final read, fails the put. A body over
 // maxMetadataBody is InvalidArgument, and one that ends short of its
-// length RequestTimeout.
+// length RequestTimeout. The body read is then held to the request's
+// Content-MD5 (op.CheckContentMD5), which radosgw does not read here.
 func readMetadataBody(r *op.Request) ([]byte, error) {
 	switch {
 	case r.ContentLength == 0:
@@ -222,6 +223,9 @@ func readMetadataBody(r *op.Request) ([]byte, error) {
 		return nil, err
 	case len(b) > maxMetadataBody:
 		return nil, fmt.Errorf("%w: a metadata document over %d bytes", op.ErrInvalidArgument, maxMetadataBody)
+	}
+	if err := op.CheckContentMD5(r, b); err != nil {
+		return nil, err
 	}
 	return b, nil
 }

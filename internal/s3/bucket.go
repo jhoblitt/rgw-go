@@ -108,7 +108,10 @@ func createBucketParams(ctx context.Context, r *op.Request, o *op.CreateBucket) 
 	o.CannedACL = canned
 	o.NonPrivateACL = op.NamesNonPrivateACL(r.Header)
 	body, err := readParamBody(r, invalidRange)
-	if err != nil && !errors.Is(err, op.ErrMissingContentLength) {
+	if errors.Is(err, op.ErrMissingContentLength) {
+		err = op.CheckContentMD5(r, nil)
+	}
+	if err != nil {
 		return err
 	}
 	lc := ""
@@ -146,7 +149,9 @@ func createBucketParams(ctx context.Context, r *op.Request, o *op.CreateBucket) 
 // The body is read through what authentication left in r.Body to its final
 // Read, past its length, so that a payload whose check fails at its end fails
 // the request with that check's error before the body is used; a body that
-// ends short of its length is RequestTimeout.
+// ends short of its length is RequestTimeout. The body read is then held to
+// the request's Content-MD5 (op.CheckContentMD5), which radosgw does not read
+// here.
 func readParamBody(r *op.Request, tooLarge func(limit uint64) error) ([]byte, error) {
 	limit := maxPutParamSize(r)
 	n := r.ContentLength
@@ -160,7 +165,7 @@ func readParamBody(r *op.Request, tooLarge func(limit uint64) error) ([]byte, er
 		if int64(len(body)) > most {
 			return nil, tooLarge(limit)
 		}
-		return body, nil
+		return holdToContentMD5(r, body)
 	case n == 0 && r.Header.Get("Content-Length") == "":
 		return nil, op.ErrMissingContentLength
 	case uint64(n) > limit:
@@ -171,7 +176,15 @@ func readParamBody(r *op.Request, tooLarge func(limit uint64) error) ([]byte, er
 		return nil, err
 	}
 	// recv_body reads the length and no more.
-	return body[:min(int64(len(body)), n)], nil
+	return holdToContentMD5(r, body[:min(int64(len(body)), n)])
+}
+
+// holdToContentMD5 is body, or nil and op.CheckContentMD5's refusal of it.
+func holdToContentMD5(r *op.Request, body []byte) ([]byte, error) {
+	if err := op.CheckContentMD5(r, body); err != nil {
+		return nil, err
+	}
+	return body, nil
 }
 
 // readBodyUpTo reads r.Body until it ends or n bytes are read.

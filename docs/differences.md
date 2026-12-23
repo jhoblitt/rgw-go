@@ -6249,6 +6249,52 @@ does the following.
   authenticator's verifying reader before it parses or acts on it, and
   refuses one whose hash does not match with 400 XAmzContentSHA256Mismatch,
   changing nothing.
+- **A body read whole is held to its Content-MD5.** A SigV2 string to sign
+  names the body only through the `Content-MD5` header, and a SigV4 request
+  over `UNSIGNED-PAYLOAD` only through a `content-md5` it signs. radosgw
+  compares the header with the body on PutObject, UploadPart, the POST object
+  and PutBucketLifecycleConfiguration alone
+  ([rgw_rest.cc:1066-1071](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L1066-L1071),
+  [rgw_rest.cc:1426](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L1426),
+  [rgw_op.cc:5945-5988](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L5945-L5988);
+  [rgw_rest.cc:1066-1071](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L1066-L1071),
+  [rgw_rest.cc:1426](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L1426),
+  [rgw_op.cc:6611-6654](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6611-L6654);
+  `docs/ceph-upstream-bugs.md`, "[radosgw holds no body read by
+  read_all_input to a signed
+  Content-MD5](ceph-upstream-bugs.md#radosgw-holds-no-body-read-by-read_all_input-to-a-signed-content-md5)"),
+  and acts on any other body whatever its `Content-MD5` says. rgw-go
+  compares it on every op that reads a parameter document (CreateBucket, the
+  ACL, policy, tagging, CORS, website, versioning, encryption, public access
+  block, object lock, retention, legal hold and lifecycle PUTs, DeleteObjects,
+  CompleteMultipartUpload, and the admin API's quota and metadata PUTs;
+  `op.CheckContentMD5`, and `internal/op/lifecycle.go` for the lifecycle
+  PUT):
+  - A `Content-MD5` that does not decode to 16 bytes, decoded as PutObject's
+    is, an empty one included, is 400 InvalidDigest, and one that is not the
+    body's MD5 400 BadDigest. Both are answered once the body has been read
+    to its end and before the document is parsed, and nothing is changed. A
+    refusal of the read itself comes first: 411 MissingContentLength; 400
+    RequestTimeout for a body that ends short; 400 XAmzContentSHA256Mismatch;
+    and for a body over the op's limit 416 InvalidRange, or 400 MalformedXML
+    from the ACL PUTs and 400 InvalidArgument from the metadata PUT. The
+    lifecycle PUT alone decodes the header before it reads the body, as
+    radosgw does, so its InvalidDigest comes ahead of all of these
+    ("PutBucketLifecycleConfiguration answers a Content-MD5 that is not a
+    16-byte digest with InvalidDigest, before reading the body").
+  - Of a repeated header the last value counts, the one the signature covers.
+  - The digest is of the document, not of the framing of a chunked transfer.
+    Only PutObject and UploadPart take an aws-chunked body, whose digest is
+    of the decoded data.
+  - CreateBucket and the admin API's quota PUTs also serve a request without
+    a body. One that carries a `Content-MD5` must then carry an empty body's,
+    so a request that lost its document on the way is refused rather than
+    served its defaults or its arguments.
+  - The header is never required, as radosgw never requires it, where Amazon
+    S3 requires it of DeleteObjects
+    ([service-2.json:374](https://github.com/boto/botocore/blob/4c688659d4a2ccc0edcdc3357107a534a52e478d/botocore/data/s3/2006-03-01/service-2.json#L374)).
+    A SigV4 request that carries one without signing it is held to it too,
+    but its signature then fixes neither the header nor the body.
 - **SigV4 accepts an unsigned Content-Type and x-amz-content-sha256 on
   Tentacle too.** Unless `rgw_sigv4_insecure` is set, v20.2.4 refuses with
   403 AccessDenied a request that carries a Content-Type or an

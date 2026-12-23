@@ -143,7 +143,8 @@ func (o *PutBucketLifecycle) VerifyPermission(ctx context.Context, r *Request) e
 //     where radosgw's PutBucketLifecycle answers BadDigest and compares 16
 //     bytes of whatever length it decodes to (docs/differences.md);
 //   - the body, as ReadParamBody reads it, then BadDigest for a body whose
-//     MD5 is not the Content-MD5;
+//     MD5 is not the Content-MD5, with radosgw's message, which
+//     ReadParamBody's own comparison does not give;
 //   - lifecycle.Parse under rgw_lc_max_rules, its refusals 400
 //     MalformedXML, InvalidArgument or InvalidRequest, with no message, as
 //     RGWPutLC::execute sets none;
@@ -162,7 +163,7 @@ func (o *PutBucketLifecycle) Execute(ctx context.Context, r *Request) error {
 	if err != nil {
 		return err
 	}
-	body, err := ReadParamBody(r, confSize(r, "rgw_max_put_param_size", defaultMaxPutParamSize))
+	body, err := readWholeParam(r, confSize(r, "rgw_max_put_param_size", defaultMaxPutParamSize))
 	if err != nil {
 		return err
 	}
