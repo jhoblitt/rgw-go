@@ -129,6 +129,9 @@ type headResult struct {
 	// written reports a head write that landed: the head names the write's
 	// tails whatever its completion or its link then answered.
 	written bool
+	// removed reports that the head of a completion whose link was refused is
+	// gone again, with its index entry (removeRefused).
+	removed bool
 }
 
 // now is the gateway's clock, which stamps a write without an mtime.
@@ -712,7 +715,9 @@ func (s *Store) doWriteMeta(ctx context.Context, hw *headWrite, x *indexOp, st, 
 		// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3490-L3519 at v20.2.4),
 		// so that the removal of a version the link could not make, or
 		// voided, takes back what the write added.
-		return res, s.linkVersion(ctx, hw, x, ver, m, in)
+		removed, lerr := s.linkVersion(ctx, hw, x, ver, m, in)
+		res.removed = removed
+		return res, lerr
 	}
 	return res, nil
 }

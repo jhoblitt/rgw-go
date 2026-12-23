@@ -318,11 +318,13 @@ func sameCompletion(st *op.ObjectState, a *assembly) bool {
 //     https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L4480 at v20.2.4),
 //     so the head is a version wherever a PUT's would be one, its condition
 //     held through its link (put_versioned.go). A head write that certainly
-//     wrote nothing takes the record back (clearRecord). Once a head is
-//     written the record stays, whatever its completion or its link
-//     answered: that head names the parts, and a removal of its version
-//     queues them for the GC, so a retry must find the record rather than
-//     complete the upload again (docs/ceph-upstream-bugs.md, "radosgw's
+//     wrote nothing takes the record back (clearRecord), and so does one
+//     whose version's link was refused, once that version is removed with its
+//     parts kept (removeRefused). Otherwise a written head keeps the record,
+//     whatever its completion or its link answered: that head names the
+//     parts, and a removal of its version queues them for the GC, so a retry
+//     must find the record rather than complete the upload again
+//     (docs/ceph-upstream-bugs.md, "radosgw's
 //     CompleteMultipartUpload leaves its upload whole when its head lands and
 //     write_meta fails"). A lost race without conditions is success, as
 //     radosgw answers it, and the parts' current objects then leak
@@ -465,11 +467,11 @@ func (s *Store) completeLocked(ctx context.Context, up *op.Upload, ref mpRef, co
 	}
 	hr, err := s.writeMeta(ctx, hw, s.newIndexOp(rec, key, tag))
 	if err != nil {
-		if !hr.written && !errors.Is(err, radosclient.ErrTimedOut) {
-			// The head was not written, so a retry may still complete the
-			// upload; after a timeout it may yet land, and once it landed it
-			// names the parts, so the record stays.
-			s.clearRecord(ctx, ref)
+		if hr.removed || !hr.written && !errors.Is(err, radosclient.ErrTimedOut) {
+			// The head was not written, or is gone again, so a retry may
+			// still complete the upload; after a timeout it may yet land, and
+			// while it stands it names the parts, so the record stays.
+			s.clearRecord(ctx, ref, tag)
 		}
 		return nil, false, err
 	}
@@ -580,7 +582,8 @@ const (
 )
 
 // recordedLinkState reads the index entries of cur, the head of a version a
-// recorded completion wrote under tag: its instance entry (getInstanceEntry)
+// recorded completion wrote under tag: its instance entry (getInstanceEntry),
+// not found when it is a removal's placeholder (removalPlaceholder),
 // and, once that entry is the completion's, completed and carrying a
 // versioned epoch, the list entry at that epoch (listEntry). The version is
 // linked only when that list entry is its own, as by tells. Only a link
@@ -605,6 +608,9 @@ func (s *Store) recordedLinkState(ctx context.Context, rec *op.BucketRecord, cur
 	case err != nil:
 		return rl, op.FromRADOS(fmt.Errorf("reading the index entry of %s: %w", versionName(rec, rl.key), err), op.ScopeObject)
 	}
+	if removalPlaceholder(en) {
+		return rl, nil
+	}
 	rl.entry, rl.found = en, true
 	rl.completed = en.Exists && en.Tag == rl.writeTag
 	rl.ours = rl.completed || slices.ContainsFunc(en.PendingMap, func(p rgw.PendingEntry) bool { return p.Tag == rl.writeTag })
@@ -622,6 +628,14 @@ func (s *Store) recordedLinkState(ctx context.Context, rec *op.BucketRecord, cur
 		rl.linked = ok && le.Tag == rl.writeTag
 	}
 	return rl, nil
+}
+
+// removalPlaceholder reports whether en is only what the prepare of a removal
+// makes of an entry that is gone: it names no data and holds removals' ops
+// alone. A removal of an unindexed version that stops after its prepare leaves
+// one (removeUnlinkedRecorded), which is no other write's entry.
+func removalPlaceholder(en rgw.DirEntry) bool {
+	return !en.Exists && en.VersionedEpoch == 0 && en.Flags&rgw.FlagDeleteMarker == 0 && len(en.PendingMap) > 0 && len(pendingDels(en)) == len(en.PendingMap)
 }
 
 // linkRecorded makes sure cur, the version's head a recorded completion of up
@@ -691,7 +705,7 @@ func (s *Store) linkRecorded(ctx context.Context, up *op.Upload, cur *op.ObjectS
 		case eerr != nil:
 			return unsafe("reading its index entry", eerr)
 		}
-		lerr := s.setOLH(ctx, rec, key, olhLink{Cond: s.linkCond(hw), KeepVersion: true, Entry: entry})
+		lerr := s.setOLH(ctx, rec, key, olhLink{Cond: s.linkCond(hw), CondInLink: true, KeepVersion: true, Entry: entry})
 		switch {
 		case lerr == nil:
 			return nil

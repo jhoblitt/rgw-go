@@ -213,14 +213,15 @@ func (s *Store) renewAndRecord(ctx context.Context, ref mpRef, cookie, tag, inst
 	return err
 }
 
-// clearRecord removes the completion record after a head write that
-// certainly did not land, so a retry may still complete the upload. A
-// failure is logged: the record then stays, and a retry is refused rather
-// than completed.
-func (s *Store) clearRecord(ctx context.Context, ref mpRef) {
+// clearRecord removes the completion record of tag after a head write that
+// certainly did not land, or whose head was removed again (removeRefused), so
+// a retry may still complete the upload. It compares the tag, since the lock
+// may have lapsed and the record be a later completion's. A failure is logged:
+// the record then stays, and a retry is refused rather than completed.
+func (s *Store) clearRecord(ctx context.Context, ref mpRef, tag string) {
 	ctx = context.WithoutCancel(ctx)
 	w := radosclient.NewWriteOp()
-	w.AssertExists()
+	w.CmpXattr(attrMPCompletionTag, radosclient.CmpEQ, []byte(tag+"\x00"))
 	w.RmXattr(attrMPCompletionTag)
 	w.RmXattr(attrMPCompletionInstance)
 	if _, err := ref.pool.Write(ctx, ref.oid, w, radosclient.OpFlagNone); err != nil {

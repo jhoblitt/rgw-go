@@ -265,7 +265,7 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 		Expect(target()).To(Equal(version("c1")))
 	})
 
-	It("answers 412 when the version its If-Match matched goes between its init and its link, its record kept so the retry is refused", func(ctx SpecContext) {
+	It("answers 404, as it would on a key without a version, when the version its If-Match matched goes between its init and its link, and a retry completes the upload", func(ctx SpecContext) {
 		mustPut(ctx, "v1", "one")
 		up, etags := upload(ctx, reprefix, 5<<20)
 		up.WriteTag = "tx-first"
@@ -276,18 +276,16 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 			Expect(s.UnlinkObjInstanceForTest(ctx, rec, version("v1"), driver.OLHUnlink{})).To(Succeed())
 		})
 		_, err := complete(ctx, up, "c1", etags)
-		Expect(err).To(MatchError(op.ErrPreconditionFailed), "the check after the link voids it")
+		Expect(err).To(MatchError(op.ErrNoSuchKey), "the condition is checked again on what the key then holds")
 		settle(s)
-		Expect(head("c1")).To(BeNil(), "the void version is removed")
+		Expect(head("c1")).To(BeNil())
 		Expect(listed()).To(BeEmpty())
-		Expect(record(up)).To(Equal([]string{"tx-first\x00", "c1"}), "its head was written, so the record stays")
-		Expect(chainOIDs(c.GCEntries(gcPoolName, gcNS, fmt.Sprintf("gc.%d", driver.GCShardForTest(s, "tx-first\x00"))))).
-			To(ContainElement(partHeadOID("k."+up.ID, 1)), "the removal queued the parts")
+		Expect(record(up)).To(Equal([]string{"", ""}))
+		Expect(chainOIDs(allGCEntries(c))).NotTo(ContainElement(ContainSubstring(up.ID)))
 		up.IfMatch = ""
 		_, err = complete(ctx, up, "c2", etags)
-		Expect(err).To(MatchError(op.ErrInternalError), "no completion over parts the GC will remove")
-		Expect(head("c2")).To(BeNil())
-		Expect(c.Object(extraPoolName, "", mOID(up))).NotTo(BeNil(), "the meta object stays for an abort")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(target()).To(Equal(version("c2")))
 	})
 
 	It("answers a re-sent completion with the version it completed, current on the key", func(ctx SpecContext) {
@@ -671,7 +669,7 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 		})
 	})
 
-	It("keeps its record after a refused link removed its version, and answers the retry 500, writing no second version over the queued parts", func(ctx SpecContext) {
+	It("takes its record back after a refused link, its version removed and its parts kept, and a retry completes the upload", func(ctx SpecContext) {
 		up, etags := upload(ctx, reprefix, 5<<20)
 		up.WriteTag = "tx-first"
 		ac.set(onFirst("bucket_link_olh", failWith(syscall.EIO)))
@@ -679,14 +677,13 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 		Expect(err).To(MatchError(op.ErrUnknown))
 		settle(s)
 		ac.set(nil)
-		Expect(record(up)).To(Equal([]string{"tx-first\x00", "c1"}))
-		Expect(chainOIDs(c.GCEntries(gcPoolName, gcNS, fmt.Sprintf("gc.%d", driver.GCShardForTest(s, "tx-first\x00"))))).
-			To(ContainElement(partHeadOID("k."+up.ID, 1)), "the refused link's version was removed, its parts queued")
+		Expect(head("c1")).To(BeNil())
+		Expect(record(up)).To(Equal([]string{"", ""}))
+		Expect(chainOIDs(allGCEntries(c))).NotTo(ContainElement(ContainSubstring(up.ID)))
 		up.WriteTag = "tx-retry"
 		_, err = complete(ctx, up, "c2", etags)
-		Expect(err).To(MatchError(op.ErrInternalError))
-		Expect(head("c2")).To(BeNil(), "no second version")
-		Expect(c.Object(extraPoolName, "", mOID(up))).NotTo(BeNil(), "the meta object stays for an abort")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(target()).To(Equal(version("c2")))
 	})
 
 	Describe("a retry of a completion whose version never linked", func() {

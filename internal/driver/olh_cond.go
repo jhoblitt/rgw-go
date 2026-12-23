@@ -85,12 +85,14 @@ type olhPass struct {
 
 // olhAttempt is what an attempt of setOLH decides before its init, on the
 // OLH head it read and, with a condition, followed: the guard its init
-// carries, nil for none; check, the check its link needs, nil for none; and
-// wait, set once it has backed off, after which the next attempt reads the
+// carries, nil for none; check, the check its link needs, nil for none;
+// entry, the name's OLH entry its link compares in place of that check, nil
+// for none (olhLink.CondInLink); and wait, set once it has backed off, after which the next attempt reads the
 // head again.
 type olhAttempt struct {
 	guard *olhCondGuard
 	check *olhLinkCheck
+	entry *rgw.BIEntry
 	wait  bool
 }
 
@@ -186,6 +188,10 @@ func (s *Store) prepareOLHAttempt(ctx context.Context, idx *bucketOLHIndex, head
 		return olhAttempt{}, errNullWriteInFlight
 	}
 	a := olhAttempt{guard: e.guard}
+	if key.Instance != "" && p.CondInLink {
+		a.entry, a.wait, err = s.condEntry(ctx, idx, head, e, w)
+		return a, err
+	}
 	if key.Instance != "" {
 		a.check = &olhLinkCheck{v0: olhVerEpoch(head), null: e.pass.Null}
 		if (e.pass.Current && e.cur.Exists) || e.cur.DeleteMarker {
@@ -194,6 +200,79 @@ func (s *Store) prepareOLHAttempt(ctx context.Context, idx *bucketOLHIndex, head
 	}
 	return a, nil
 }
+
+// condEntry reads the name's OLH entry for a link that holds its condition by
+// comparing that entry (olhLink.CondInLink), the condition having passed on
+// cur, the version current on head. Every link and unlink that changes what
+// is current rewrites the entry in the call that does it, so a link whose
+// compare passes lands on the version its condition held on. A missing entry
+// is its key with no value, and so is one on a shard a reshard removed, whose
+// link then compares it on the shard the bucket now names.
+//
+// An entry above head's olh.ver may tell of a change the head does not show
+// yet. It tells of none when both say that nothing is current, as after a
+// clear that stopped between the head and the entry, nor when the raise was
+// a noncurrent delete marker's removal, the one class call that raises the
+// epoch and logs nothing (rgw_bucket_unlink_instance,
+// https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1917-L1986 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2064-L2133 at v20.2.4),
+// so that no replay ever brings the head level (unloggedRaise). The names
+// alone do not tell: a null version is rewritten under the same name, so the
+// attempt's init is then guarded on head's olh.ver as well, which every
+// replay that applied and trimmed a logged change has moved. Otherwise the
+// log is replayed and the attempt waits, up to the bound of its waits for
+// pending modifications, past which the condition is taken not to hold, as
+// linkVoid takes it.
+func (s *Store) condEntry(ctx context.Context, idx *bucketOLHIndex, head *op.ObjectState, ev olhCondEval, w *olhCondWait) (entry *rgw.BIEntry, wait bool, err error) {
+	cur := ev.cur
+	missing := rgw.BIEntry{Type: rgw.BIIndexOLH, Idx: rgw.OLHDataKey(idx.olhKey().Name)}
+	var (
+		e  rgw.OLHEntry
+		bi rgw.BIEntry
+	)
+	err = idx.x.readShard(ctx, func(sh indexShard) (rerr error) {
+		if e, bi, rerr = idx.olhOn(ctx, sh); errors.Is(rerr, radosclient.ErrNotFound) {
+			bi = missing
+			return nil
+		}
+		return rerr
+	})
+	switch {
+	case err != nil:
+		return nil, false, fmt.Errorf("reading the olh entry a conditional link compares: %w", err)
+	case e.Epoch <= olhVerEpoch(head), !e.Exists && !cur.Exists && !cur.DeleteMarker:
+		return &bi, false, nil
+	case unloggedRaise(e, head, cur):
+		ev.guard.ver, ev.guard.checkVer = head.Attrs[meta.AttrOLHVer], true
+		return &bi, false, nil
+	case w.backoffs >= olhCondBackoffs:
+		return nil, false, errCondVoid
+	}
+	s.updateOLHAfterFailure(ctx, idx, head)
+	d := olhCondBackoff(w.backoffs)
+	w.backoffs++
+	return nil, true, s.condBackoff(ctx, d)
+}
+
+// unloggedRaise reports whether e, a name's OLH entry above the olh.ver of
+// head, names cur, the version current on head, and logs no change above that
+// olh.ver.
+func unloggedRaise(e rgw.OLHEntry, head, cur *op.ObjectState) bool {
+	if !e.Exists || !cur.Exists && !cur.DeleteMarker || e.Key.Instance != cur.Key.Instance || e.DeleteMarker != cur.DeleteMarker {
+		return false
+	}
+	shown := olhVerEpoch(head)
+	for epoch := range e.PendingLog {
+		if epoch > shown {
+			return false
+		}
+	}
+	return true
+}
+
+// errCondVoid answers a conditional link whose condition another writer
+// voided after it was checked.
+var errCondVoid = fmt.Errorf("%w: another writer changed the key between the condition's check and the link", op.ErrPreconditionFailed)
 
 // errNullWriteInFlight ends a conditional null delete marker that would
 // remove a null write in flight (nullWriteInFlight).
@@ -451,7 +530,8 @@ func (w *olhCondWait) young(ctx context.Context, head *op.ObjectState, pending [
 // the floor takes a live writer's attr for stale, and the wait is skipped, or
 // a dead writer's for young, and every conditional link of the name waits
 // the bound until the attr expires. A named version's condition does not rest
-// on the wait: the check after its link holds it.
+// on the wait: the check after its link holds it, or for a completion's the
+// compare in its link's op (condEntry).
 func olhCondStale() time.Duration {
 	var t time.Duration
 	for n := range olhCondBackoffs {
@@ -517,15 +597,14 @@ func (s *Store) condBackoff(ctx context.Context, d time.Duration) error {
 // that fails leaves the version linked and answers InternalError with it.
 func (s *Store) checkOLHLink(ctx context.Context, idx *bucketOLHIndex, key meta.ObjKey, c *olhLinkCheck, skip bool) error {
 	what := versionName(idx.x.rec, key)
-	errVoid := fmt.Errorf("%w: another writer changed the key between the condition's check and the link", op.ErrPreconditionFailed)
 	void, listed, cause := idx.linkVoid(ctx, key, c)
 	switch {
 	case cause == nil && !void:
 		return nil
 	case cause == nil && !listed:
-		return fmt.Errorf("linking %s: %w", what, errVoid)
+		return fmt.Errorf("linking %s: %w", what, errCondVoid)
 	case cause == nil:
-		cause = errVoid
+		cause = errCondVoid
 	}
 	out, _, err := s.unlinkVersion(ctx, idx.x.rec, key, olhUnlink{SkipUpdate: skip})
 	switch out {
