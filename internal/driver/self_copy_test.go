@@ -499,6 +499,55 @@ var _ = Describe("a copy of a key onto itself", func() {
 			e, _ := entry()
 			Expect(e.PendingMap).To(HaveLen(1), "the prepared op is left for a listing to judge")
 		})
+
+		// A transition streams the object into another class.
+		transitioned := func(ctx context.Context, src source, k meta.ObjKey) {
+			GinkgoHelper()
+			move := func() error {
+				st, err := s.StatObject(ctx, rec, k)
+				Expect(err).NotTo(HaveOccurred())
+				own, err := driver.TransitionAttrsForTest(st)
+				Expect(err).NotTo(HaveOccurred())
+				_, err = s.CopyDataForTest(ctx, st, rec, k, "COLD", own, true)
+				return err
+			}
+			landed := func() *op.ObjectState {
+				GinkgoHelper()
+				st, err := s.StatObject(ctx, rec, k)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(st.StorageClass).To(Equal("COLD"))
+				var b bytes.Buffer
+				Expect(s.ReadStoredForTest(ctx, st, 0, st.Size, &b)).To(Succeed(), "every tail the head names")
+				Expect(abbreviated(b.String())).To(Equal(abbreviated(src.body)))
+				return st
+			}
+			twice(func() { between(ctx) }, move)
+			st := landed()
+			Expect(manifestOIDs(st)).NotTo(BeEmpty(), "a head in the default class keeps its data in tails")
+			if tagged {
+				Expect(st.Attrs).To(HaveKeyWithValue(tags.Attr, []byte("new-tags")))
+			}
+			Expect(move()).To(Succeed(), "the next pass's")
+			settle(s)
+			Expect(manifestOIDs(landed())).To(HaveLen(len(manifestOIDs(st))))
+		}
+		moved := []source{
+			{"a short object", "old", 0, put("old", "")},
+			{"an object with tails", oldBody, 3, put(oldBody, "")},
+		}
+		each(moved, "has a transition keep the tails of the head it wrote itself"+what, func(ctx SpecContext, _ bucketKind, src source) {
+			transitioned(ctx, src, key)
+		})
+		for _, r := range releases() {
+			It(fmt.Sprintf("has a transition of a named version keep the tails of the head it wrote itself%s, on %s", what, r), func(ctx SpecContext) {
+				open(ctx, r, overwriteStripe)
+				s.SetRandForTest(uniqueRand())
+				rec.Info.Flags |= meta.BucketVersioned
+				v1 := meta.ObjKey{Name: "k", Instance: "v1"}
+				mustPut(ctx, v1, "tag-v1", oldBody, "")
+				transitioned(ctx, source{body: oldBody}, v1)
+			})
+		}
 	}
 	each(streamed(), "keeps its tails when it cannot read what refused it", func(ctx SpecContext, _ bucketKind, src source) {
 		from, before := prefetch(ctx), len(dataObjects(ctx))

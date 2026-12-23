@@ -14487,7 +14487,9 @@ does the following.
     more before it frees its tails. When the head is its own, as an OSD that
     ran its op twice leaves it, or cannot be read, it answers 408
     RequestTimeout and keeps them, as it does when its head write times out. A
-    copy that shares its tails has none to free, and answers 409.
+    lifecycle transition does the same, and the object is decided again at a
+    later pass. A copy that shares its tails has none to free, and answers
+    409.
   - The copy is onto itself when the version its source's OLH was followed to
     is its destination (the next entry). One whose source names
     `versionId=null` is not, as in radosgw, though it reads the same head: it
@@ -18932,12 +18934,13 @@ the correct S3 result, in RADOS state radosgw reads as its own.
   the one listed, at the listed mtime and ETag on a bucket never versioned
   and the same write of its data on any other ("Lifecycle removes an object
   only as it was listed"), and at the RADOS version its decision read, and
-  its rewrite lands only on the head that read returned,
-  compared by its write tag, or by its manifest for a head without one,
+  its rewrite lands only on the head that read returned, compared by its
+  write tag, or by the tag's absence and its manifest for a head without one,
   whatever the key (`lcBucket.transition`, `internal/driver/lc_transition.go`;
   `copyData` with raw set, `internal/driver/copy.go`). A write or a removal
-  since the read fails the rewrite, the tails it wrote are deleted, and the
-  object is decided again at a later pass; a failure once the head write
+  since the read fails the rewrite, the tails it wrote are deleted unless the
+  head is the rewrite's own or cannot be read, and the object is decided
+  again at a later pass; a failure once the head write
   has landed keeps the version ("A lifecycle transition whose index
   completion or link fails keeps the version"). Where radosgw's guarded rewrite
   loses a race it counts the transition as done, logging and, on Tentacle,

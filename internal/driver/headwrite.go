@@ -236,9 +236,10 @@ func (s *Store) checkPreconditions(st *op.ObjectState, ifMatch, ifNoneMatch stri
 // queue the tails the head names.
 //
 // A write held to one head (headWrite.expect) has one pass, and what refuses
-// it is final. A copy onto itself that streamed its data still reads the head
-// that refused it, since its caller frees the tails it stored: they stay when
-// that head is its own or cannot be read.
+// it is final. A copy onto itself that streamed its data and a lifecycle
+// transition still read the head that refused them, since their caller frees
+// the tails they stored: they stay when that head is the write's own or cannot
+// be read.
 func (s *Store) writeMeta(ctx context.Context, hw *headWrite, x *indexOp) (headResult, error) {
 	if hw.key.Name == "" {
 		// _do_write_meta's "cannot write object with empty name", -EIO
@@ -425,15 +426,16 @@ func (x *indexOp) renew(ctx context.Context, hw *headWrite, st *op.ObjectState, 
 // answers as an error though the ETag may stand. If-None-Match: * compares no
 // tag, so its only refusal says the key exists. A write whose outcome is unknown,
 // one that rewrites the head it names (headWrite.expect) and a non-atomic one
-// are never sent again. Of the writes with expect only a request's copy that
-// stored tails of its own is judged, on a refused compare: one that shares its
-// tails frees none, and a head that is gone names none.
+// are never sent again. Of the writes with expect only one that stored tails of
+// its own, a copy that streamed or a lifecycle transition, is judged, on a
+// refused compare: a copy that shares its tails frees none, and a head that is
+// gone names none.
 func judgedRefusal(hw *headWrite, err error) bool {
 	switch {
 	case hw.nonAtomic:
 		return false
 	case hw.expect != nil:
-		return hw.modifyTail && !hw.keepLock && errors.Is(err, radosclient.ErrCanceled)
+		return hw.modifyTail && errors.Is(err, radosclient.ErrCanceled)
 	}
 	if errors.Is(err, radosclient.ErrCanceled) {
 		return true
