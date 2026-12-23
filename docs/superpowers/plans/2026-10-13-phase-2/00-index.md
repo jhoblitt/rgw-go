@@ -34,7 +34,7 @@ The set's files:
 
 | File | Unit | Tasks |
 |---|---|---|
-| `00-index.md` | this index, and the shared tasks S1 to S31 | 31 |
+| `00-index.md` | this index, and the shared tasks S1 to S31 and S33 to S35 | 34 |
 | `V-versioning.md` | the OLH protocol, versioned ops, ListObjectVersions, MFA delete | V0-V35 |
 | `L-object-lock.md` | object lock: configuration, retention, legal hold, enforcement | L1-L5b |
 | `C-lifecycle.md` | lifecycle configuration and the worker | C1-C24 |
@@ -1687,6 +1687,136 @@ Found by S27's review on 2026-12-22, on main, and numbered here (PP-12). Mechani
   case; `docs/ceph-upstream-bugs.md`, the Allow's side of the empty-key and case entries.
 - **Depends on:** S27. **PRs:** two. **Brief:** about 45 lines.
 
+### Task S33: a Deny reads the object tags its policy variables name
+
+Found by S31's review on 2026-12-23, on main, and numbered here (PP-12). Mechanism only.
+
+- **Layer:** authz. **Files:** the test for tags (`needsTags`, `internal/authz/load.go`), the tags'
+  way into the environment (`internal/authz/tagrule.go`, `internal/authz/env.go`), the environment a
+  Deny reads (`internal/policy/env.go`); their specs. **Cluster:** for the s3-tests run.
+- **Security boundary:** authorization; adversarial review applies (PP-14).
+- **Why.** An object's tags are read only when a condition's key starts with `s3:ExistingObjectTag`.
+  A condition's value is searched for `${s3:ResourceTag` alone. So under a Deny of s3:GetObject on
+  `StringEquals` `aws:username` `${s3:ExistingObjectTag/owner}`, bob's GET of an object tagged
+  `owner=bob` answers 200 on both releases, on the emulator. With a condition on any
+  `s3:ExistingObjectTag/` key beside it, it answers 403. radosgw does the same by its source
+  (`docs/ceph-upstream-bugs.md`, "radosgw does not load an object's tags for a policy variable that
+  names one").
+- **Decision:** the tags are loaded, for a Deny alone. In an Allow they would let `StringEquals` grant
+  what a radosgw in the same zone refuses.
+- **Behaviour:**
+  1. Where a Deny of the bucket policy or of an identity policy names a variable
+     `${s3:ExistingObjectTag/<key>}` in a condition's value, its name in any case and at any place of
+     the value a Deny reads variables at, that Deny is judged with the object's tags.
+  2. An Allow's environment does not change: the tags reach it only where radosgw loads them.
+  3. Every operation whose Deny reads `s3:ExistingObjectTag` as a condition's key today reads it as a
+     variable too, each key of a DeleteObjects by its own tags, and the version the request reaches.
+     An operation that does not check existing tags still does not.
+  4. Tags that cannot be read or decoded refuse the request, as they do for a condition's key.
+  5. A Deny that holds for an absent variable today, a negated operator, is judged by the tag's value
+     where the object has one. It still refuses where radosgw's own evaluation holds.
+  6. A policy that names no such variable costs no read more.
+- **Specs:** per release, through the handler: the Deny above with bob and with alice; the variable in
+  another case and in the middle of a value; a negated operator; bucket and identity policies; each
+  operation's row of the tag rules; a DeleteObjects of keys tagged differently; an undecodable tag set;
+  an Allow on the same variable, answered as on main; a comparison of generated policies with main in
+  which no answer grants more. Deliberate breaks: the tags given to an Allow, and the search made with
+  regard to case.
+- **s3-tests (PP-19):** the Deny above refuses the tagged object to the user its tag names and serves
+  it to another. The runs decide the known-differences lines.
+- **Exclusions and registry:** `docs/differences.md`, the entry on an Allow's key in another case,
+  whose exception for this variable stays, and a new entry for the Deny; `docs/ceph-upstream-bugs.md`,
+  the entry named above.
+- **Depends on:** S31. **PR:** one. **Brief:** about 40 lines.
+
+### Task S34: an anonymous request holds no aws:username
+
+Found by S31's review on 2026-12-23, on main, and numbered here (PP-12). Mechanism only.
+
+- **Layer:** authz. **Files:** `baseKeys` and `amazonKeys` (`internal/authz/env.go`); their specs.
+  **Cluster:** for the s3-tests run.
+- **Security boundary:** authorization; adversarial review applies (PP-14).
+- **Why.** An anonymous request's environment holds `aws:username` `anonymous` and `aws:PrincipalType`
+  `User`, as radosgw's does by its source. Amazon's
+  [principal key values](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_variables.html#principaltable),
+  read on 2026-12-23, give an anonymous caller of Amazon S3 no `aws:username`, and the
+  `aws:PrincipalType` `Anonymous`. On the emulator, on both releases:
+  - a Deny on `Null` `aws:username` `true`, or on `StringNotLike` `aws:username` `*`, does not refuse
+    an anonymous GET; one on `Null` `aws:PrincipalArn` `true` does;
+  - a Deny on `StringEquals` `aws:PrincipalType` `Anonymous` does not refuse one either;
+  - an Allow on `StringLike` `aws:username` `*`, written for signed requests, grants an anonymous
+    PutObject.
+- **Decision:** an anonymous request does not send the key, and each effect takes the reading that
+  grants less, as in S25, S27 and S31.
+  - A Deny refuses where it holds with the key absent or with radosgw's `anonymous`.
+  - An Allow grants only where it holds both ways. That is never more than radosgw grants.
+  - So a policy that names `anonymous` on purpose keeps its Deny: `StringEquals` `aws:username`
+    `anonymous` still refuses the anonymous requests. Its Allow on the same condition no longer
+    grants. Amazon S3 grants nobody but an IAM user of that name by it, and a policy that means
+    everyone says so with `"Principal": "*"` and without the condition.
+- **Behaviour:**
+  1. On an anonymous request, `aws:username` is read as the decision says, as a condition's key and as
+     the variable `${aws:username}`, in bucket policies. An Allow under a negated operator, such as
+     `StringNotEquals` `aws:username` `bob`, still grants it, since that holds both ways.
+  2. A Deny also reads the `aws:PrincipalType` of an anonymous request as `Anonymous`, and still
+     refuses where it holds on radosgw's `User`. An Allow grants only where it holds on both.
+  3. No request radosgw refuses is granted. A signed request's answers, `Pass` and `IsPublic` do not
+     change. The task states what an account's root user keeps, for which Amazon's table gives no
+     `aws:username` either.
+- **Specs:** per release, through the handler, anonymous and signed: `Null` with each value, each
+  string operator family with its `IfExists` form, and the variable, under a Deny and under an Allow;
+  `anonymous` named on purpose under each effect; both keys in another case; a comparison of generated
+  policies with main in which no answer grants more. Deliberate breaks: radosgw's value dropped from a
+  Deny, the absent key dropped from an Allow, and the rule applied to a signed request.
+- **s3-tests (PP-19):** an anonymous GetObject is refused under a Deny on `Null` `aws:username` `true`
+  that serves a signed one, and an Allow on `StringLike` `aws:username` `*` grants a signed GetObject
+  and not an anonymous one. The runs decide the known-differences lines.
+- **Exclusions and registry:** `docs/differences.md`, a new entry, and the one on the condition keys
+  Amazon S3 sets; `docs/ceph-upstream-bugs.md`, "radosgw gives an anonymous request the aws:username
+  anonymous and the aws:PrincipalType User".
+- **Depends on:** S31. **PR:** one. **Brief:** about 45 lines.
+
+### Task S35: an Allow does not take a key the request did not send for one it sent
+
+Found by S31's review on 2026-12-23, on main, and numbered here (PP-12). Mechanism only. Lower priority
+than S33 and S34.
+
+- **Layer:** authz and policy. **Files:** the marks of keys not sent (`internal/authz/env.go`), an
+  Allow's second reading (`internal/policy/condition.go`); their specs. **Cluster:** for the s3-tests
+  run.
+- **Security boundary:** authorization; adversarial review applies (PP-14).
+- **Why.** S31 reads the ACL keys of a request that sends no ACL as absent. The environment holds
+  others for something not sent, which an Allow on their presence still accepts:
+  - `rgw:subuser`, empty for a request no subuser makes;
+  - `s3:max-keys`, 1000 for a listing that names no `max-keys`;
+  - `aws:Referer`, empty for a `Referer` header sent empty.
+
+  The reverse also grants. A request over plain HTTP holds no `aws:SecureTransport` in an Allow's
+  environment, so `BoolIfExists` `aws:SecureTransport` `true` grants it. Amazon S3 always sets that key,
+  to `false` there.
+- **Decision:** as in S31, an Allow holds only where radosgw's reading and Amazon S3's both do, and
+  where Amazon's texts give no reading of a key, the task states its choice. `s3:max-keys` is settled
+  first: an Allow on `NumericLessThanEquals` `s3:max-keys` `1000` grants a listing that names no
+  `max-keys` today, and the
+  [S3 User Guide](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/amazon-s3-policy-keys.md?plain=1#L518)
+  says "By default, the API returns up to 1,000 keys" and not whether the key is then set. Unless the
+  task finds a text that says, that key keeps its answer.
+- **Behaviour:**
+  1. An Allow on the presence of `rgw:subuser`, or of a `Referer`, does not hold for a request that has
+     no subuser, or sends the header empty. A negated operator still holds.
+  2. An Allow under an `IfExists` form or `Null` on `aws:SecureTransport` holds over plain HTTP only
+     where it holds on `false` too.
+  3. No request radosgw refuses is granted, and a Deny, `Pass` and `IsPublic` do not change.
+- **Specs:** per release, through the handler: each key under each operator family, sent, sent empty and
+  not sent; HTTP, TLS and a trusted proxy's `Forwarded`; a table of common policies with main's answer
+  and the new one; the comparison with main. Deliberate breaks: each reading skipped.
+- **s3-tests (PP-19):** an Allow on `BoolIfExists` `aws:SecureTransport` `true` refuses a GetObject over
+  plain HTTP. The runs decide the known-differences lines.
+- **Exclusions and registry:** `docs/differences.md`, the entries on an Allow's condition;
+  `docs/ceph-upstream-bugs.md`, an entry for each key the task shows radosgw to grant by.
+- **Depends on:** S31 and S34, which changes the same marks. **PRs:** two, the keys not sent and
+  `aws:SecureTransport` (PP-13). **Brief:** about 45 lines.
+
 ## Order
 
 1. **Before any phase 2 task:** unit F, the floor bump, then the deferred benchmark run on v19.2.7 and v20.2.4 (spec §9), then S1, S2 and S3 in parallel, S4 once S1 lands, S5 at once, S6 once V2 lands, S7 once V10, BC-17, BC-23, BC-10 and BC-28a land, S8 and S11 at once, S9 and S10 once L7 lands, S12 once S8 lands, S13 once S12 lands, S14 once S9 lands, S15 and S16 once S13 lands, S17 and S18 once S14 lands, S19 once WP-31 lands, S20, S21, S22, S23, S25 and S26 at once, S24 once S16 and S19 land, S27 once S15 lands, and S28 at once, apart from any open task that changes `internal/acl`.
@@ -1700,6 +1830,7 @@ Found by S27's review on 2026-12-22, on main, and numbered here (PP-12). Mechani
    - S29, numbered on 2026-12-22 from S20's review, waits for S20 and V42.
    - S30, numbered on 2026-12-22 from S22's measurements, waits for S22.
    - S31, numbered on 2026-12-22 from S27's review, waits for S27.
+   - S33, S34 and S35, numbered on 2026-12-23 from S31's review, wait for S31. S35 waits for S34 too.
    - F36, F37 and F38, numbered on 2026-11-29 from the rados-formats fuzz run's remaining findings, wait for no wave either; F38 is an audit of the class F37 belongs to and follows F37's fix.
 3. **The hot-file rule** (PP-5, settled after the whole-plan review). Where two tasks only add a field, a helper or one call line to a shared file, no order is fixed: whichever lands first, the later rebases. A fixed order stays only where two tasks change the same function body: WP-6, V11 and BC-26 on the write-path op files, and V7b and WP-9 on `mp_complete.go`.
 4. **The cross-unit dependencies,** stated in each unit's Seams:
