@@ -123,16 +123,17 @@ func deleteChecked(ctx context.Context, r *Request, key meta.ObjKey, p DeletePar
 // a delete naming no version, which writes a delete marker. A delete naming a
 // version, null included, removes it, as radosgw checks it
 // (check_obj_lock = have_instance() && obj_lock_enabled()). A delete naming no
-// version removes the plain object outright on a bucket whose versioning was
-// never enabled, and the null version, which the null delete marker
-// replaces, on one whose versioning is suspended; radosgw checks neither
+// version removes the null version: on a bucket whose versioning was never
+// enabled outright, a plain object being one, whatever version of the key a
+// radosgw's write left current above it, and on one whose versioning is
+// suspended by the null delete marker that replaces it; radosgw checks neither
 // (docs/differences.md, "A delete that removes a version for good on an
 // object-lock bucket checks its lock").
 func lockTarget(rec *BucketRecord, key meta.ObjKey) (meta.ObjKey, bool) {
 	switch {
 	case !rec.Info.ObjLockEnabled():
 		return key, false
-	case key.Instance != "", !rec.Info.Versioned():
+	case key.Instance != "":
 		return key, true
 	case !rec.Info.VersioningEnabled():
 		key.Instance = meta.NullInstance

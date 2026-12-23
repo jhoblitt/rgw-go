@@ -223,6 +223,21 @@ var _ = Describe("the object-lock check of DeleteObject and DeleteObjects", func
 				Expect(p.Expect).To(BeNil())
 			}
 		})
+		It("reads the null version, not the version current, for a delete naming none", func(ctx SpecContext) {
+			stub := &opfakes.FakeObjectStore{}
+			stub.StatObjectCalls(func(_ context.Context, _ *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error) {
+				st := &op.ObjectState{Bucket: f.rec, Key: key, Exists: true, Epoch: 7}
+				if key.Instance == meta.NullInstance {
+					st.Attrs = map[string][]byte{meta.AttrObjectLegalHold: legalHoldBytes("ON")}
+				}
+				return st, nil
+			})
+			f.env.Objects = stub
+			_, err := del(ctx, f.alice, small(""), false)
+			expectForbidden(err)
+			Expect(multi(ctx, f.alice, false, small(""))["small"]).To(MatchError(op.ErrAccessDenied))
+			Expect(stub.DeleteObjectCallCount()).To(BeZero())
+		})
 		It("re-checks a removal its RADOS version refused, against a retention written since", func(ctx SpecContext) {
 			f.env.Objects = &lockOnFirstDelete{ObjectStore: f.store, lock: func(ctx context.Context) {
 				lock(ctx, "small", "COMPLIANCE", day(3), "")
