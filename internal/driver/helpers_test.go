@@ -1,9 +1,13 @@
 package driver_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
 	"maps"
+	"regexp"
 	"strconv"
 	"time"
 
@@ -360,3 +364,29 @@ func epAsRadosgw(ctx context.Context, s *driver.Store, cur *op.BucketRecord, own
 	_, err = driver.WriteEntryPoint(s, ctx, ep, false, now.EPVersion, meta.ObjVersion{})
 	Expect(err).NotTo(HaveOccurred())
 }
+
+// logTime is the time slog's JSON handler begins each line with.
+var logTime = regexp.MustCompile(`(?m)^\{"time":"[^"]*",`)
+
+// loggedValues is logs less the time of each line, whose digits can hold any
+// short number by chance. A spec that searches a log for one searches this.
+func loggedValues(logs fmt.Stringer) string {
+	return logTime.ReplaceAllString(logs.String(), "{")
+}
+
+var _ = Describe("loggedValues", func() {
+	It("leaves out the time a line begins with, whose digits can hold a value, and nothing else", func() {
+		logs := bytes.NewBufferString(`{"time":"2026-12-23T13:55:05.471146273-07:00","level":"INFO","msg":"one"}
+{"time":"2026-12-23T13:55:05.471146273-07:00","level":"WARN","msg":"two","time":"4711"}
+`)
+		Expect(loggedValues(logs)).To(Equal(`{"level":"INFO","msg":"one"}
+{"level":"WARN","msg":"two","time":"4711"}
+`))
+	})
+	It("keeps a value CaptureLog's line holds", func(ctx SpecContext) {
+		var logs bytes.Buffer
+		DeferCleanup(driver.CaptureLog(&logs))
+		slog.WarnContext(ctx, "refused", slog.Int("max_objects", 4711))
+		Expect(loggedValues(&logs)).To(Equal(`{"level":"WARN","msg":"refused","max_objects":4711}` + "\n"))
+	})
+})

@@ -664,7 +664,7 @@ var _ = Describe("a link that finishes a rename radosgw left half done", func() 
 				told := f.refusedLink(ctx)
 				Expect(told).To(ContainSubstring("(bucket metadata, iam-policy, quota, request-payment, versioning)"))
 				for _, value := range []string{"open", "secret-plan", "whale", "4711"} {
-					Expect(f.logs.String()).NotTo(ContainSubstring(value))
+					Expect(loggedValues(f.logs)).NotTo(ContainSubstring(value))
 				}
 			})
 
