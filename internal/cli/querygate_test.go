@@ -26,6 +26,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // countingAuth counts the requests handed to an authenticator.
@@ -71,14 +72,14 @@ var _ = Describe("the router's query gate", func() {
 		query    url.Values
 	}
 	newGate := func(rel denc.Release) *gate {
-		store := memstore.New(memstore.Config{Params: meta.ZoneParams{Name: "z1"}, Release: rel})
-		info := meta.NewUserInfo()
-		info.UserID, info.System = meta.UserID{ID: "root"}, 1
-		info.AccessKeys = map[string]meta.AccessKey{accessKey: {ID: accessKey, Secret: secret, Active: true}}
-		store.AddUser(info)
-		env := &op.Env{
-			Zone: store, Users: store, Accounts: store, Buckets: store, Objects: store, Multipart: store,
-			Stats: store, Usage: store, Metadata: store, Authz: op.OwnerOnly{}, Metrics: op.NopMetrics{},
+		env := &op.Env{Authz: op.OwnerOnly{}, Metrics: op.NopMetrics{}}
+		if !storeless.Current() {
+			store := memstore.New(memstore.Config{Params: meta.ZoneParams{Name: "z1"}, Release: rel})
+			info := meta.NewUserInfo()
+			info.UserID, info.System = meta.UserID{ID: "root"}, 1
+			info.AccessKeys = map[string]meta.AccessKey{accessKey: {ID: accessKey, Secret: secret, Active: true}}
+			store.AddUser(info)
+			addStore(env, store)
 		}
 		cfg := s3.Config{
 			DNSNames: []string{"s3.example.com"}, WebsiteNames: []string{"web.example.com"}, Website: true,
@@ -86,7 +87,7 @@ var _ = Describe("the router's query gate", func() {
 		acfg := auth.DefaultConfig()
 		acfg.HostNames = cfg.HostNames()
 		acfg.Now = func() time.Time { return now }
-		g := &gate{auth: &countingAuth{Authenticator: auth.New(acfg, store, store)}}
+		g := &gate{auth: &countingAuth{Authenticator: auth.New(acfg, env.Users, env.Accounts)}}
 		s3h := s3.NewHandler(env, g.auth, cfg)
 		for _, name := range []string{"get_obj", "get_acls", "get_obj_tags", "list_bucket", "list_buckets", "post_obj"} {
 			s3h.Register(name, func(_ context.Context, w http.ResponseWriter, r *op.Request) error {
@@ -179,7 +180,7 @@ var _ = Describe("the router's query gate", func() {
 		Expect(g.ran).To(BeEmpty(), "%s: ops dispatched", what)
 	}
 
-	DescribeTable("refuses, unauthenticated, on every signing route and to both handlers,",
+	DescribeTable("refuses, unauthenticated, on every signing route and to both handlers,", storeless.Spec,
 		func(ctx SpecContext, query string) {
 			for _, rel := range releases {
 				for _, path := range []string{"/bucket/key", "/admin/info"} {
@@ -259,7 +260,7 @@ var _ = Describe("the router's query gate", func() {
 		Entry("a bucket DELETE of an object", http.MethodDelete, "/admin/bucket", "object&bucket=b", "object=%zz&bucket=b", "remove_object", "remove_bucket"),
 	)
 
-	DescribeTable("stands before",
+	DescribeTable("stands before", storeless.Spec,
 		func(method, host, target string) {
 			for _, rel := range releases {
 				g := newGate(rel)
