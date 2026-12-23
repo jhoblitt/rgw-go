@@ -728,7 +728,7 @@ var _ = Describe("admin bucket ops", func() {
 					Expect(buckets.DeleteBucketPurgedCallCount()).To(Equal(1))
 				},
 				Entry("a relist that succeeds", nil),
-				Entry("a relist that fails, which leaves its versions as radosgw's purge does", errors.New("the index pool refused the read")),
+				Entry("a relist that fails, which leaves its versions to DeleteBucketPurged", errors.New("the index pool refused the read")),
 			)
 			DescribeTable("answers a removal that fails part way with its failure, removing nothing after it and keeping the bucket",
 				func(ctx context.Context, bypass bool) {

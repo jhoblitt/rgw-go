@@ -216,8 +216,9 @@ type BucketStore interface {
 	// DeleteBucketPurged is DeleteBucket for a bucket a purge has claimed and
 	// emptied, which hold answers before each page of uploads it aborts and
 	// before the bucket goes, its error ending the removal: a store that checks
-	// the index for entries no listing shows removes it without that check, as
-	// radosgw's removal does. A bucket whose claim is no longer the one hold
+	// the index for entries no listing shows removes it without that check, once
+	// it has removed the objects those entries name, which radosgw's removal
+	// leaves. A bucket whose claim is no longer the one hold
 	// answered, or, with owner, that another owner has been given since, is
 	// ErrRemovalRaced and stays.
 	DeleteBucketPurged(ctx context.Context, hold BucketHold, owner *meta.Owner) error

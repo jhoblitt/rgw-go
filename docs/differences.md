@@ -1676,6 +1676,67 @@ review and verified against the tree.
   under a key without an OLH entry. A listed version with no instance entry
   whose head is still stored is left, and the bucket's removal then answers 409
   BucketNotEmpty.
+- **An admin purge finishes the removals an earlier gateway left.** The removal
+  of a version is several writes, the first of which takes it out of every
+  listing. A gateway that dies after it leaves the version's head, the key's
+  OLH head or both, which the purge's listing does not show, and radosgw's
+  purge drops the index, the last record of them, and leaves them in the data
+  pool (docs/ceph-upstream-bugs.md, "radosgw's bucket purge leaves the objects
+  of a version whose removal a gateway did not finish"). rgw-go's `DELETE
+  /admin/bucket` with `purge-objects` or `bypass-gc`, and `DELETE /admin/user`
+  with `purge-data`, read every entry of the index, whatever its name, once the
+  listing is empty and the uploads are aborted, and remove the head of each
+  version an instance entry or an OLH log names and the OLH head of each such
+  key, with their tails queued for garbage collection, under `bypass-gc` too,
+  before the index goes. An OLH head goes last, once the bucket is gone: until
+  then it stays, without data, so that the key takes writes if the bucket is
+  kept. So they also remove a version no listing
+  shows for another reason, such as one whose link never landed, and one under a
+  legal hold or a retention, whose head stayed in the data pool before: a purge
+  checks no lock ("Admin removals ignore object lock"). The cost is one read of
+  each index shard for a bucket with no such entry, and one more for a bucket
+  with one.
+  - A head that cannot be read or removed for now, on a RADOS failure, ends the
+    purge with an error and the bucket kept, for a retry.
+  - A head no retry could remove, one whose attrs do not decode or whose name
+    RADOS refuses, is logged by its object's name and stays in the data pool,
+    and the bucket goes. An index entry that does not decode is logged, and the
+    object its key names is removed. Where a damaged entry follows more
+    unlisted versions of one key than one read of the omap answers, 1000 at
+    most, no read starts past it: any later version of that key keeps its head,
+    and the log names the key and how many of its versions were reached.
+  - Stop the bucket's writers before a purge. A write of a leftover key that is
+    under way, or that a listing shows by the time the purge reaches the key,
+    keeps the bucket, and the purge answers 409; it does so again for as long as
+    clients write such keys. A write counts as under way while its entry in the
+    index is pending, or complete and not linked, and began within the index's
+    tag timeout, 120 s by default. So a purge retried sooner than that after a
+    gateway died in a write can answer 409 too, once.
+  - That rule compares the times two gateways wrote. Where the clocks of the
+    writing and the purging gateway are more than the tag timeout apart, a purge
+    can take a write under way for one that died: the PUT answers 200, and when
+    the bucket stays its version is listed without data.
+  - The finish does not look for a key first written once it has read the key's
+    index shard, nor for one without a leftover on a bucket whose versioning is
+    suspended. The write is acknowledged, and when the purge succeeds its data
+    stays in the data pool with nothing that names it, as under radosgw's purge.
+  - One write can still leave its key broken in a bucket that stays: the key's
+    OLH head and its index entry were of two different OLHs, and the write made
+    its version's index entry after the purge had read the shard and linked it
+    once the head was gone. The write and the version's data are kept and
+    listed, but a GET that names no version answers 404, and so does every later
+    PUT of the key. Deleting the versions the key lists, each by its id, makes
+    the key take writes again and keeps the bucket; a purge that succeeds ends
+    it with the bucket. In a few orders of the same steps the write is whole, but
+    its link lists the old version again, whose data the purge has removed.
+  - A gateway that dies once the bucket's instance is gone leaves the emptied OLH
+    heads it had not reached in the data pool, as it leaves the index shards.
+    The owner's list still names the bucket then, until the user's next removal.
+  - Not found: the tails of an object of more than one stripe whose head went
+    before they were queued for garbage collection, as the gateway died in
+    between, or as the head's removal landed and answered a timeout. Nothing in
+    the index names them. Any delete leaves them so, radosgw's too; plan task
+    F58 is to have a purge find them.
 - **The admin bucket removal with bypass-gc deletes every tail, and with a
   bound.** `DELETE /admin/bucket?bypass-gc=true` deletes the bucket's
   object data directly instead of queueing it for garbage collection, as
@@ -8998,9 +9059,9 @@ differ, rgw-go does the following.
     with `purge-data`, which purge each bucket the same way, skip the check
     (`DeleteBucketPurged`), as radosgw's removal does. They first list again
     each version a replay recorded as unlisted and so remove it ("Lifecycle
-    and a bucket delete list again a version a replay left unlisted"); any
-    other entry no listing shows goes with the index, and its version's
-    objects stay in the data pool, as radosgw leaves them. It is the
+    and a bucket delete list again a version a replay left unlisted"), and
+    before the index goes they remove the objects of any other version it
+    names, where radosgw leaves them ("An admin purge finishes the removals an earlier gateway left"). It is the
     operator's way to remove a bucket whose index holds an entry no request
     reaches.
   - An entry still counted whose data is gone is in the index too, so the
@@ -9470,8 +9531,8 @@ differ, rgw-go does the following.
     be live protects a version that stays. A remover that resumes then finds
     the head gone or fenced, or, its head removal landing first, leaves the
     reader nothing to list, and either way nothing of the version is left.
-    A failure to read the object is logged and the purge goes on, leaving
-    such a version as radosgw's purge does. A bucket delete and the purge
+    A failure to read the object is logged and the purge goes on, removing
+    such a version by its instance entry ("An admin purge finishes the removals an earlier gateway left"). A bucket delete and the purge
     remove the object with the bucket.
   - Not recorded, so found by no listing, lifecycle pass or bucket delete:
     a versioned write's version whose link's outcome is unknown, or whose
@@ -9481,7 +9542,7 @@ differ, rgw-go does the following.
     radosgw's own failed link leaves on a mixed fleet, and a version left
     unlisted before rgw-go wrote records. The bucket delete refuses a bucket
     whose index counts one, and the admin removal with `purge-objects`
-    removes the bucket and leaves its objects, as radosgw's does. A
+    removes the bucket and its objects, where radosgw's leaves them. A
     completed multipart upload's version whose link never landed is removed
     by the upload's abort ("AbortMultipartUpload leaves a completed
     upload's parts alone"), and a write that went on behind a stranded
@@ -16860,8 +16921,8 @@ does the following.
     [cls_rgw.cc:194-244](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L194-L244),
     [cls_rgw.cc:244-294](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L244-L294)),
     so radosgw's purge of a bucket whose last versions these are removes it
-    with their heads left in the data pool, and so does rgw-go's, which
-    skips the index check; an S3 DeleteBucket and an admin removal without
+    with their heads left in the data pool, where rgw-go's removes the heads
+    first ("An admin purge finishes the removals an earlier gateway left"); an S3 DeleteBucket and an admin removal without
     `purge-objects` refuse it while the index counts them ("A bucket delete
     refuses a bucket whose index counts an entry no listing shows"). The
     version stays readable by its id.

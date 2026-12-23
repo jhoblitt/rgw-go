@@ -190,7 +190,7 @@ var _ = Describe("DeleteBucket's index check", func() {
 				Expect(deletePurged(ctx, s, rec)).To(Succeed())
 				Expect(c.Object(rookMetaPool, rookRoot, instanceOID())).To(BeNil())
 				Expect(c.Objects(rookIndexPool, "")).To(BeEmpty(), "the purge's delete removes the index, as radosgw's does")
-				Expect(headLeft()).To(BeTrue(), "and leaves the version's head, as radosgw's does")
+				Expect(headLeft()).To(BeFalse(), "and the version's head before it, which radosgw's leaves")
 			},
 			Entry("on Squid", denc.Squid),
 			Entry("on Tentacle", denc.Tentacle),

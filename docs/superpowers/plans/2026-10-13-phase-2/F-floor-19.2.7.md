@@ -3010,6 +3010,57 @@ releases, on main as well as on F55's branch.
   settles a refusal; and what is left to refuse, with its way out.
 - **Depends on:** F55 merged, whose comparison it reuses. **PR:** one. **Brief:** about 25 lines.
 
+### Task F58: driver, a purge that dies between a head and its tails leaves no tails
+
+Found on 2026-12-22 by F53's author and its adversarial review, and run on the emulator on both
+releases, on F53's branch.
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `removeHeadFlagged` (`internal/driver/delete.go`); the finish of a purge
+  (`internal/driver/purge_finish.go`); `completeAtomicModification`
+  (`internal/driver/headwrite.go`); the bucket's unlisted-version object
+  (`internal/driver/unlisted.go`), whose shape the record may take; their specs;
+  `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** no: it leaks the space of data the admin asked to destroy. Adversarial review
+  applies all the same, since a wrong record would queue live data.
+- **Why,** mechanism only. Only the head's manifest names an object's tails. A removal takes the head and
+  then queues the tails, so a gateway that dies in between leaves tails that nothing names, and a
+  purge asked for again cannot find them.
+  - One version of 9 MiB, the purge ended at each write to the index, the data pool and the GC's:
+    two deaths leave its two tails, at the index completion and at the GC enqueue after the head's
+    removal. F53's finish has one such death, at the enqueue.
+  - A head removal that lands and answers a timeout does the same with no death: the purge answers an
+    error, and the retry finds no head.
+  - radosgw's removal has the same order, by source
+    ([v19.2.7](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6085-L6103),
+    [v20.2.4](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6699-L6717)).
+- **Behaviour:**
+  1. A purge retried after a death at any write or after a removal whose outcome was unknown
+     leaves no tail that is neither removed nor queued. The data pass of `bypass-gc`
+     (`internal/driver/purge.go`) releases an object's tails before its head goes, so it needs no
+     record. The ordinary `PurgeObjects` that follows it takes what the pass skips, such as a null
+     version on an OLH head, head first, and needs the record under `bypass-gc` too; so does the finish.
+  2. What finds them is a record in rgw-go's own object of the bucket, written before the heads go: the
+     tails' chain, the GC tag, and the head's name and write tag. The formats radosgw reads stay as they are.
+  3. A record is acted on only when its head is gone or carries another write tag. A head still there
+     with that tag keeps its tails: the bucket may have been given to another owner since.
+  4. Queueing a chain twice under one tag is harmless, a copy's shared tails included. The task shows it.
+  5. An object without tails costs no RADOS operation more. For the rest the records of a page go in one
+     write, and the task measures it.
+  6. The records go with the bucket, after its index. A bucket that is kept drops those it has settled.
+  7. A DELETE or an overwrite outside a purge keeps radosgw's order, since a record for each would cost
+     every such request a write. `docs/differences.md` says so.
+- **Specs:** on both releases, against the emulator, counting the GC pool's writes too: a version, a null
+  version, a multipart and a compressed object over 4 MiB, and a copy sharing its tails, purged with and
+  without `bypass-gc` and by user, ended at each write, then retried; the same in F53's finish; the
+  removal that lands and times out; a purge that dies, then a link to another owner, whose objects all
+  stay readable once the GC has run. Deliberate breaks: the record skipped; written after the head's
+  removal; acted on while the head stands.
+- **s3-tests (PP-19):** none: the defect needs a gateway that dies between two RADOS writes.
+- **Exclusions and registry:** the "Not found" line of "An admin purge finishes the removals an earlier
+  gateway left" goes. Register radosgw's own form, unreproduced.
+- **Depends on:** F53 merged. **PR:** one. **Brief:** about 30 lines.
+
 ## Order
 
 | Wave | Tasks | Waits for |
@@ -3030,6 +3081,7 @@ releases, on main as well as on F55's branch.
 | late sweep | F55 | F54 merged, which changes the same link |
 | late sweep | F56 | F51 and F31 merged |
 | late sweep | F57 | F55 merged, which changes the same link |
+| late sweep | F58 | F53 merged |
 
 F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
 controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so
@@ -3050,7 +3102,8 @@ F36 to F38 and F40 do not, since no request writes the records they decode or ch
 listing holds. F52 was numbered on 2026-12-21 from C13's sweep of the decisions that rest on a
 cached bucket record, and gets adversarial review. F53 and F54 were numbered on
 2026-12-22 from F52's adversarial review. F57 was numbered on 2026-12-22 from F55's,
-and gets adversarial review.
+and gets adversarial review. F58 was numbered on 2026-12-22 from F53's, and gets
+adversarial review.
 
 ## Defects
 

@@ -611,12 +611,13 @@ func (s *Store) DeleteBucket(ctx context.Context, rec *op.BucketRecord) error {
 // DeleteBucketPurged implements op.BucketStore as DeleteBucket for a bucket a
 // purge has claimed (ClaimRemoval) and emptied, going on under that claim from
 // the bucket as hold reads it past the metadata cache, again before each page of
-// uploads and once they are aborted. The
-// index check is skipped (checkIndexCount), so an entry no listing shows goes
-// with the index, as radosgw's removal leaves it (docs/differences.md, "A
-// bucket delete refuses a bucket whose index counts an entry no listing
-// shows"). An entry point written or removed since that last read, and an
-// instance that no longer carries the claim or, with owner, names another, end
+// uploads and, last, once they are aborted and what the index alone still
+// knows is removed (finishPurge). The index check is skipped
+// (checkIndexCount), so an entry no listing shows goes with the index
+// (docs/differences.md, "A bucket delete refuses a bucket whose index counts an
+// entry no listing shows"), once the OLH heads finishPurge kept are removed
+// (removeKeptHeads). An entry point written or removed since that last read, and
+// an instance that no longer carries the claim or, with owner, names another, end
 // the removal with op.ErrRemovalRaced and the bucket as it was.
 func (s *Store) DeleteBucketPurged(ctx context.Context, hold op.BucketHold, owner *meta.Owner) error {
 	rec, err := hold(ctx)
@@ -775,10 +776,11 @@ func (s *Store) deleteBucket(ctx context.Context, rec *op.BucketRecord, hold op.
 		slog.WarnContext(ctx, "aborted incomplete multipart uploads", slog.String("bucket", b.Name), slog.Int("count", n))
 	}
 	listed := cur.Info.Layout.Current
+	var kept bool
 	if purged {
-		var herr error
-		if cur, herr = hold(ctx); herr != nil {
-			return herr
+		var ferr error
+		if cur, kept, ferr = s.finishPurge(ctx, cur, hold); ferr != nil {
+			return ferr
 		}
 	} else {
 		if aerr := s.awaitIndexCompletions(ctx, b); aerr != nil {
@@ -844,10 +846,18 @@ func (s *Store) deleteBucket(ctx context.Context, rec *op.BucketRecord, hold op.
 		s.restoreRemoval(rctx, prev, nil, taken)
 		return err
 	}
+	if kept {
+		s.removeKeptHeads(rctx, cur)
+	}
 	if err := s.cleanIndex(rctx, &cur.Info); err != nil {
 		slog.WarnContext(rctx, "could not remove bucket index", slog.String("bucket", b.Name), slog.Any("error", err))
 	}
 	s.removeUnlistedRecords(rctx, &cur.Info)
+	// Last, as in radosgw: a gateway that dies here leaves only the owner's list
+	// naming a bucket that is gone, and the user's next removal takes that entry
+	// off (UnlinkRemovedBucket). After an unlink made first, the same death would
+	// leave the kept heads and the index as well. The order does nothing for a
+	// death before them: no removal goes back for either.
 	if err := s.unlinkInstance(rctx, cur.Info.Owner, b); err != nil {
 		return fmt.Errorf("unlinking bucket %s from %s: %w", b.Name, cur.Info.Owner, op.FromRADOS(err, op.ScopeBucket))
 	}

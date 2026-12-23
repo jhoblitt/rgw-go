@@ -505,7 +505,7 @@ func (s *Store) statHeadVia(ctx context.Context, refOf headRefOf, rec *op.Bucket
 	}
 	if err := decodeState(ctx, st); err != nil {
 		st.ReleaseHead()
-		return nil, err
+		return nil, &undecodableHead{err: err}
 	}
 	handedOff = true
 	return st, nil
@@ -549,6 +549,14 @@ func filterAttrs(in map[string][]byte) map[string][]byte {
 	}
 	return out
 }
+
+// undecodableHead is statHead's failure on a head it read and could not
+// decode, which reading it again answers the same way, unlike a failed read.
+type undecodableHead struct{ err error }
+
+func (e *undecodableHead) Error() string { return e.err.Error() }
+
+func (e *undecodableHead) Unwrap() error { return e.err }
 
 // decodeState fills st's typed fields from its attrs in get_obj_state_impl's
 // order, so a head that fails two ways fails as radosgw's does. An attr that

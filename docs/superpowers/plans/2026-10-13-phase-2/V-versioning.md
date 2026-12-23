@@ -5198,6 +5198,69 @@ listed over no data).
 - **Depends on:** V44 and V45, merged: V45 changes the removal's completion just before this clear. **PR:** one.
   **Brief:** about 25 lines.
 
+### Task V53: a listing's late repair lists a key a delete has removed
+
+F53's spec of a purge that meets a PUT found it, in 3 of 64 runs on the emulator. The defect is radosgw's too
+(`docs/ceph-upstream-bugs.md`, "radosgw's listing repair of a key's plain entry lands after a delete and overwrites the
+version marker").
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `internal/driver/list.go` (`checkDiskState`, `suggest`), `internal/driver/list_versions_test.go`,
+  `internal/driver/purge_finish_test.go`, the removal of a null version whose head is gone (step 1 finds where);
+  `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
+- **Why:** on a suspended bucket, a listing that meets a new key's PUT sends an update of the key's plain entry in the
+  background, for up to 30 seconds. A delete of the null version puts the version marker in that entry's place, and the
+  class writes the late update over it. The key is listed with no data, and the bucket does not count as empty. A purge
+  does both itself: it deletes what it has just listed.
+- **The class:** [ceph/ceph#72554](https://github.com/ceph/ceph/pull/72554), open on 2026-12-22, refuses a suggestion
+  over a marker. It mends both sides on an OSD that has it. This task is for the OSDs that do not: both floors, and
+  every release until the fix is in it.
+- **Decision, the side that sends:** on a bucket whose flags carry `BUCKET_VERSIONED`, the write that carries a plain
+  entry's suggestion also compares the entry's stored value (`WriteOp.OmapCmp`), so one that comes late is refused. The
+  value is read before the head is, and must decode to the entry the listing got; otherwise nothing is sent. A compare
+  that fails refuses the shard's whole write, so the values are read again and the write is sent once more without the
+  entries that changed. Those are dropped, as a failed write is now, and the next listing makes its own. Rejected:
+  - sending none for such an entry: a dead gateway's pending op would then stay, and each listing read the head again;
+  - waiting for the suggestions before the listing answers, or before a purge deletes: the first makes every listing
+    pay, and the second leaves a client's listing and delete as they are.
+- **Decision, the side that deletes:** no check after the delete. radosgw's gateways send the same update without a
+  compare, it can land after any check, and the check costs each delete a read. Instead the entry goes when it is next
+  met: a DELETE of the null version and a purge that find a plain entry which exists, has no pending op and has no head
+  remove it and its count in the stats.
+- **Known already:** F53's review put such an entry by hand over the marker that a DELETE without a version leaves on a
+  suspended bucket. Every purge then answers ConcurrentModification and the bucket stays, three purges of three, on both
+  releases, on main (e86b8d21eb0) and on F53 alike: the unlink of the null version is refused in each of its 100
+  attempts. So the second decision needs code. The probe is
+  `/home/jhoblitt/tmp-claude-personal/rgw-go-gate/f53-review/zz_m4_test.go.txt`.
+- **Step 1, before any code:** the rest of it: what a GET, a PUT and a DELETE with and without a version make of the
+  entry over that marker, and all four and a purge over the marker a DELETE of `null` leaves, held between its unlink and
+  its clear of the key's OLH, and once the OLH is cleared.
+- **Behaviour:**
+  1. No suggestion of rgw-go's changes a plain entry that is not the one it was made from, on such a bucket.
+  2. An entry a dead gateway left pending is still repaired by a listing once the tag timeout is over.
+  3. A key listed without data, whoever's suggestion listed it, is gone after one DELETE of its null version or one
+     purge, and the bucket's stats are then what they were before the suggestion. A PUT under way is not taken for one.
+  4. One entry that changed does not hold back the repair of the others on its shard.
+  5. The op counts of a listing with nothing to repair, of every listing of a bucket never versioned, and of a delete
+     whose head is there are unchanged.
+- **What stays open, for `docs/differences.md`:** a suggestion of radosgw's still lists the key until behaviour 3 meets
+  it, and so does one of rgw-go's whose listing read the bucket before its versioning was set.
+- **Seams:** none new.
+- **Specs:** on both releases:
+  - a suggestion held until the null version's delete has answered, then let go: nothing is listed and the marker is
+    whole. The same with a DELETE without a version, and with a removal suggested before the head was written;
+  - the same with a plain `dir_suggest_changes` as radosgw sends it, then a DELETE, and then a purge. The purge over the
+    marker of a DELETE without a version is the review's case, and removes the bucket;
+  - F53's case, which its PR took out: `"a new key on a suspended bucket": {suspended: true}` in the table of
+    `purge_finish_test.go`, in place of the comment that says why it is not there. Its two specs count no refused purge
+    for this case, since a purge deletes a key it lists. A loop of 100 runs of each passes.
+  - **Breaks that must fail a spec:** no compare; the value read after the head; the refused shard not sent again without
+    the changed entry; an entry with a pending op taken for one without data.
+- **s3-tests (PP-19):** none: the race needs steps held apart.
+- **Exclusions and registry:** a difference for the compare and one for the removal; the registry entry's rgw-go line.
+- **Depends on:** F53, merged: its purge and its specs are the ones changed. **PR:** one. **Brief:** about 30 lines.
+
 ## Order
 
 At most three implementers at once. A wave starts when the tasks it depends on have merged;
@@ -5226,6 +5289,7 @@ recordings land one at a time through the controller.
 | after V43 | V44 at once, right behind V43; then V45, then V46 | V43 merged, whose guarded completion V45 extends and whose schedules V46 uses; V46 changes `internal/driver/olh.go` as V45 does; V44 mends a write lost on main |
 | after V44 | V47; V48 | V44 merged, whose judged refusals both use; V48 also V43, whose `completeLocked` it changes |
 | after V45 | V49 | V44 and V45 merged: V45 changes the removal's completion just before the clear V49 guards |
+| after F53 | V53 | F53 merged, whose purge meets the race and whose spec table takes the case back |
 
 - V41, V38 and V37 all change the purge (`internal/driver/purge.go`) and the reference form V32
   leaves, so they merge one after the other in that order: V41 settles where the reference may be
