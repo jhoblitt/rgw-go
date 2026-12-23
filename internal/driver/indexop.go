@@ -122,6 +122,9 @@ type indexOp struct {
 	// empty: a changed entry answers ECANCELED with nothing prepared, as
 	// bucketOLHIndex.unlinkInstance's compare does.
 	prepareCmps []rgw.BIEntry
+	// readback is the null version's data entry as the prepare left it, when
+	// readBack has read it.
+	readback *rgw.BIEntry
 }
 
 // newIndexOp starts the index change of key in rec's bucket under tag, or,
@@ -276,10 +279,13 @@ func (x *indexOp) completeSync(ctx context.Context, ver rgw.EntryVer, m rgw.DirE
 // keeps one client's ops to one object in order (docs/cgo-limitations.md,
 // "Bucket index completions to one shard can land out of order";
 // docs/differences.md, "An OLH replay awaits the index completion of each
-// version it removes").
+// version it removes"). The null version's goes as completeNullDel says.
 func (x *indexOp) completeDelSync(ctx context.Context, ver rgw.EntryVer, removedMtime time.Time) error {
 	if x.blind() {
 		return nil
+	}
+	if x.obj.Key.Instance == "" {
+		return x.completeNullDel(ctx, ver, removedMtime)
 	}
 	c := x.completion(rgw.OpDel, ver, rgw.DirEntryMeta{Category: rgw.CategoryNone, Mtime: removedMtime})
 	return x.guardedWrite(ctx, func(w *radosclient.WriteOp) { rgw.BucketCompleteOp(w, c, x.s.release) })

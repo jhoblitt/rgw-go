@@ -16305,16 +16305,20 @@ does the following.
   follows the same rule, its link carrying no condition (above). A named
   version's first link is unchanged.
 
-  One schedule of rgw-go's own still ends listed over no data. A write that
-  reads its entry as gone links with no compare, expecting the class's
-  ENOENT; a replay that read the log before the removal was trimmed can
-  prepare its own DEL between the two, though the data is gone already, and
-  the link then lands on the placeholder that prepare wrote, which the
-  replay's completion removes. It takes a null write and two replays of one
-  logged removal, or a second delete naming `null` over a stopped one. The
+  One schedule can still end listed over no data. A write that reads its
+  entry as gone links with no compare, expecting the class's ENOENT; a replay
+  that read the head before another took its data can prepare its own DEL
+  between the two, and the link then lands on the placeholder that prepare
+  wrote, which the replay's end removes. It takes a null write and two
+  replays of one logged removal. A replay of rgw-go's that finds the data gone
+  sends no such prepare, and one that finds the entry alone gone waits for the
+  removal to leave the log first (entry "A replay's removal of the null
+  version ends on the index entry it read"), so of rgw-go's requests alone
+  only one whose waits have run out sends it. The
   write answers 200, as it does where a delete took its version, and the
   null version stays listed, current, with size 0. Met in schedules of
-  `hack/olhsched/testdata/v43adv_a_test.go` (W+D+Q+G and W+N) against the
+  `hack/olhsched/testdata/v45adv_a_test.go` (GRW and GGRW with
+  radosgw's replay; oGNW, in one schedule of 5,000, without) against the
   emulator.
 
   radosgw's write links with neither the wait nor the compare, and so
@@ -18451,6 +18455,47 @@ rgw-go does the following.
   itself can still lose the race while the bucket reshards
   (`docs/ceph-upstream-bugs.md`, "radosgw's null version removal loses its
   index completion to the OLH clear while the bucket reshards").
+- **A replay's removal of the null version ends on the index entry it read.**
+  Any number of requests can replay one logged removal at once, and every
+  write of the null version shares one index entry. radosgw's DEL completion
+  compares nothing. The class refuses one whose epoch is not above the
+  entry's, but a completion or cancel it refuses puts the entry's epoch back
+  (`docs/ceph-upstream-bugs.md`, "cls_rgw complete_op writes a stale epoch
+  back when it cancels"), so the late completion of a second replay can take
+  the entry a null write has made since. That write's data then stays on the
+  key's OLH head with no index entry: no listing shows it, and the write
+  answers an error. rgw-go's replay differs in four ways, for the null
+  version alone:
+  - Its completion compares the entry with the bytes it read (`completeNullDel`,
+    `internal/driver/null_completion.go`). A refused compare reads the entry
+    again. When a write has completed on the entry since the removal's prepare
+    and the head holds null data, that data is the write's: the DEL is
+    canceled, at the entry's own version and not at a cancel's usual -1:0, so
+    that no older completion applies behind it.
+  - It sends no removal for null data that another replay has taken already,
+    where radosgw's prepares and completes a DEL over nothing. An entry that
+    still exists is made one that does not, so that the bucket is not charged
+    for the data should the other replay never finish.
+  - It may meet null data on the head while the entry carries another
+    removal's DEL, does not exist, is gone, or was never linked. The logged
+    removal may then have been carried out already, on the data it named, with
+    a later write's now in its place, and the log names the version and not its
+    data.
+    The replay backs off up to three times, 17-35 ms in all, and reads the log
+    again: a removal gone from it is left, and one still there is carried out,
+    as radosgw's is at once (`perhapsTaken`).
+  - It never removes null data that replaced data it saw on the head once it
+    had read the removal in the log (`nullSeen`): the removal was logged before
+    that data was written. radosgw's replay removes whatever data it finds. A
+    delete naming `null` that a null write overtakes so answers 204 and leaves
+    the write, as if the write had come after it.
+
+  Of an ordinary delete these cost one index read, of the entry as the
+  removal's prepare left it, and no write. The read is sent beside the
+  removal's head op, and the completion waits for both, so a read slower than
+  the head op delays the completion by the difference. radosgw's own replays
+  compare nothing beside rgw-go's: on a cluster that runs both, one's late
+  completion can still take the entry of a null write.
 - **An index read of a versioned key that finds its shard gone reads the
   shard the bucket now names.** radosgw reads a name's pending OLH log from
   the shard its cached bucket instance names, and `bi_get` of the name's OLH

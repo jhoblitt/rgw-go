@@ -62,16 +62,14 @@ func aliasVersions(c *fakerados.Cluster) {
 // operation took any of it: its data pool objects and its key's shard.
 type keptVersion struct {
 	oids     []string
+	written  []string // oids as they were written, at writableInstance
 	shard    string
 	instance string
 }
 
 // ordinary is v as it is without aliasVersions, at writableInstance.
 func (v keptVersion) ordinary() keptVersion {
-	v.oids, v.instance = slices.Clone(v.oids), writableInstance
-	for i := range v.oids {
-		v.oids[i] = strings.ReplaceAll(v.oids[i], aliasedKey.Instance, writableInstance)
-	}
+	v.oids, v.instance = v.written, writableInstance
 	return v
 }
 
@@ -85,12 +83,17 @@ func keep(ctx context.Context, s *driver.Store, rec *op.BucketRecord) keptVersio
 	Expect(st.Manifest).NotTo(BeNil())
 	stripes, err := st.Manifest.Stripes()
 	Expect(err).NotTo(HaveOccurred())
-	oids := []string{rec.Info.Bucket.Marker + "_" + aliasedKey.OID()}
+	written := []string{rec.Info.Bucket.Marker + "_" + meta.ObjKey{Name: "k", Instance: writableInstance}.OID()}
 	for i := range stripes {
-		oids = append(oids, strings.ReplaceAll(stripes[i].OID(), writableInstance, aliasedKey.Instance))
+		written = append(written, stripes[i].OID())
 	}
-	slices.Sort(oids)
-	return keptVersion{oids: slices.Compact(oids), shard: indexShardOID(rec, "k"), instance: aliasedKey.Instance}
+	slices.Sort(written)
+	written = slices.Compact(written)
+	oids := make([]string, len(written))
+	for i, oid := range written {
+		oids[i] = strings.ReplaceAll(oid, writableInstance, aliasedKey.Instance)
+	}
+	return keptVersion{oids: oids, written: written, shard: indexShardOID(rec, "k"), instance: aliasedKey.Instance}
 }
 
 // expectWhole checks that v is stored and indexed, and that no GC entry names

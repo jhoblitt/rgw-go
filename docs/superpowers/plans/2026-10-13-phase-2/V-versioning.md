@@ -5014,6 +5014,26 @@ V43's review confirmed it on main (411e4910a9d) on both releases, against the cl
 - **Specs:** on both releases: the schedule above; the one where both replays read the data first and the second
   is refused and cancels, if it is confirmed. V43's schedule
   family, W+D+Q+G, 6000 seeds, with no STORED-NOT-LISTED.
+- **Settled in the build** (docs/differences.md, "A replay's removal of the null version ends on the
+  index entry it read"):
+  1. The second way happens: with the second replay refused and canceling, the first one's late DEL takes the
+     write's entry, on both releases on the emulator and on a v20.2.4 cluster. So the compare stands, and the
+     simpler fix does not.
+  2. The compare costs one index read, sent beside the removal's head op, once its prepare has landed; the
+     completion waits for both. Every step added between the prepare and the log's trim lets another replay
+     carry the same removal out on a null write that landed since. Read after the head op, the entry cost such
+     writes three times as often as main; read before it, a radosgw replay beside a delete still took 668 of
+     4,000 against main's 557.
+  3. That second taking is on main too, from a replay that read the log before the first one trimmed it. A replay
+     that sees the signs of it now waits up to three backoffs for the removal to leave the log.
+  4. Behaviour 2 holds as well where no DEL is pending and the entry is gone or does not exist: a prepare
+     there is the placeholder that made the write answer NoSuchKey (Behaviour 3). What is left of that is V46's:
+     a radosgw replay sends one at once, and one of rgw-go's once its backoffs have run out over data whose entry
+     is gone.
+  5. A replay keeps null data that replaced data it saw after it had read the removal in the log, in whichever
+     round or pass it meets it: the removal was logged before that data was written.
+  6. Behaviours 1 and 3 hold for a key that has a named version. For one whose only version is the null one the
+     replays go on to clear the key's OLH, and a write can end unlisted, or answer NoSuchKey, by that clear: V49's.
 - **s3-tests (PP-19):** none: the race needs steps held apart.
 - **Exclusions and registry:** the #80894 entry's rgw-go line; a radosgw replay's completion compares nothing and
   can still take the entry, stated in `docs/differences.md`.
@@ -5034,9 +5054,13 @@ releases, against the emulator.
     ENOENT, which `versionTaken` turns into success. Before that link lands, a replay that still holds the
     removal in the log it read prepares a DEL over the head without data, and the class writes a placeholder
     entry for it. W's link lands on the placeholder, and the DEL's completion removes it.
-  - **Who sends the late DEL:** a second reader's replay of the same removal, a lifecycle pass's among them
-    when its read of the head found the data (arm W+D+Q+G, seed 960), or one DELETE of `null` whose log holds
-    two null removals, an earlier stopped delete's and its own (arm W+N, about 2 schedules in 100).
+  - **Who sends the late DEL:** before V45, a second reader's replay of the same removal, a lifecycle pass's
+    among them when its read of the head found the data (arm W+D+Q+G, seed 960), or one DELETE of `null` whose
+    log holds two null removals, an earlier stopped delete's and its own (arm W+N, about 2 schedules in 100).
+    Since V45 a replay of rgw-go's sends no prepare over data it finds gone, and over an entry that is gone only
+    once its backoffs have run out. What still reaches the state is a radosgw replay (arms GRW and GGRW of
+    `v45adv_a_test.go`), and in one schedule of 5,000 a DELETE of `null` that read the head before a GET's
+    replay took the data and the entry (arm oGNW, seed 91003962).
   - **The end state:** W answers 200. The null version is listed, current, and a GET of the key answers 200
     with size 0. Later passes leave it: it is listed, so nothing records it. The next null write or delete of
     the key replaces it.
@@ -5057,24 +5081,25 @@ releases, against the emulator.
     pending leaves a placeholder over its own; those keep the 503. A null delete marker's entry, which the
     class writes as not existing too, is told apart by its flag, as `linkEntry` does. A head that cannot be
     read proves nothing.
-  - Rejected: relying on V45, whose replays send no removal when the data is gone and another's DEL is
-    pending: here none is pending. Rejected: 503 for W, which has the client send again a write that a later
-    delete had removed.
+  - Rejected: relying on V45, whose replays send no removal once they find the data gone, whether or not a DEL is
+    pending: radosgw's replay beside them still sends it, and so does one of rgw-go's that read the head before
+    the data went. Rejected: 503 for W, which has the client send again a write that a later delete had removed.
 - **Behaviour:**
-  1. No schedule of rgw-go's null writes, deletes and replays leaves the null version listed over a head
-     without null data.
+  1. No schedule of rgw-go's null writes, deletes and replays, a radosgw's replay among them, leaves the null
+     version listed over a head without null data.
   2. W, its version taken, answers 200 with nothing linked and nothing recorded, whether its entry is gone or a
      placeholder, and its pending attr is canceled.
   3. An entry gone while the head still holds the write keeps its answer, 404 NoSuchKey. A placeholder over a
      head with null data keeps its 503.
   4. A null write that nothing races sends the same reads and writes as before.
 - **Seams:** the olhLink given to `setOLH` can name an entry compared as absent, by its key.
-- **Specs:** on both releases: a replay's prepare over the dataless head just before W's link, from a second
-  reader and from a DELETE whose log holds two null removals, on a plain key and on one with a version marker;
-  all fail on main. A placeholder over a head whose tag a fence moved, and over a later null write's data: 503.
-  V43's schedule family, arms W+N, X+N and W+D+Q+G, 6000 seeds, with no LISTED-NO-DATA.
+- **Specs:** on both releases: a radosgw replay's prepare over the dataless head just before W's link, its ops
+  sent by hand, on a plain key and on one with a version marker, and the same from a DELETE of `null` whose
+  backoffs have run out; all fail on main. A placeholder over a head whose tag a fence moved, and over a later null write's data: 503.
+  V43's schedule family, arm W+D+R, and V45's, arms GRW, GGRW and oGNW, 6000 seeds, with no LISTED-NO-DATA; V43's
+  W+N, X+N and W+D+Q+G stay at none.
 - **s3-tests (PP-19):** none: the race needs steps held apart.
-- **Exclusions and registry:** `docs/differences.md`: the paragraph "One schedule of rgw-go's own still ends
+- **Exclusions and registry:** `docs/differences.md`: the paragraph "One schedule can still end
   listed over no data" goes. radosgw's own link and removal still reach the state, as that entry says.
 - **Depends on:** V43, merged; after V45, which changes `olh.go` and the same specs. **PR:** one.
   **Brief:** about 25 lines.
@@ -5174,6 +5199,18 @@ listed over no data).
     (`bucket_clear_olh`), and nothing names the entry any more.
   - **The end state:** the PutObject answered 200 and a GET serves its data, but no listing shows the key, so
     lifecycle, a bucket delete's emptiness check and a client that lists all miss it.
+  - **The same clear reaches a key whose only version is the null one,** with an OLH from the start. A stopped
+    delete's logged removal is replayed by two GETs beside a PutObject: a replay finds the null data gone, unlinks
+    the OLH and clears it (`bucket_clear_olh`) while the PutObject's ADD is pending. The write is acknowledged and
+    its data stored, in no listing. V45's review found it on main and V45's schedules measure it (arms oGGW, oGGGW
+    and oGNW of `v45adv_a_test.go`).
+  - **Two more results of that clear,** both on main too. A PutObject whose prepared entry the clear took is
+    refused by its own index completion, at times with its data stored and unlisted (arm oGNW, before WP-44: 22 of
+    5,000 schedules on main, 12 on V45). It answered 400 InvalidArgument, and 503 SlowDown since WP-44.
+    And a DELETE of `null` answers 204 and removes nothing: a GET's replay removes the OLH head, a PutObject
+    completes as a plain write, the DELETE logs its unlink, and the replay's `bucket_clear_olh` then drops that
+    log, so the DELETE finds nothing to replay (V45's review: 1 of 5,000 with one GET on V45, 1 of 5,000 with two
+    on main).
   - **How often:** in random schedules of two to five requests, 21 of 4,000 on main and 8 of 4,000 on V44, all of
     this kind of key. V44 mends the form in which the write's own attempt is refused (`indexOp.renew`); here nothing
     is refused.
@@ -5189,9 +5226,12 @@ listed over no data).
   2. A PutObject that lands during the delete is listed once both have answered, and the delete answers 204.
   3. An OLH entry a delete leaves standing is cleared by the key's next delete, and blocks no bucket delete.
   4. The op counts of a write and of a delete that nothing races are unchanged.
+  5. A PutObject beside the clear that is refused leaves no data unlisted, and a DELETE of `null` begun after the
+     PutObject answered leaves neither its data nor its listing.
 - **Seams:** none new.
 - **Specs:** on both releases: the schedule above for PutObject, CopyObject and CompleteMultipartUpload, the clear held
-  back; the same with a GET doing the clear. V44's random schedule, whose oracle skips the index of a versioned key
+  back; the same with a GET doing the clear; the same on a key whose only version is the null one, with V45's arms
+  oGGW, oGGGW and oGNW at 6000 seeds with nothing unlisted. V44's random schedule, whose oracle skips the index of a versioned key
   that was deleted (`cleared`), judges it from then on: 6000 seeds with nothing unlisted.
 - **s3-tests (PP-19):** none: the race needs steps held apart.
 - **Exclusions and registry:** a registry entry for radosgw's form; `docs/differences.md` says what rgw-go does.

@@ -48,11 +48,14 @@ var errUndecodable = errors.New("the index entry does not decode")
 // already: the replay then sends no removal of it. judged, read with nullGuard
 // alone, is the op tags of the null version's removals nullGuard was judged
 // for: at any other the replay stops (errRemovalUnjudged).
+//
+// nullSeen is the null data the replays through b have met on the key's head.
 type bucketOLHIndex struct {
 	x         *indexOp
 	nullGuard []byte
 	nullGone  bool
 	judged    map[string]bool
+	nullSeen  nullSeen
 }
 
 // newOLHIndex returns the OLH index of key's name in rec's bucket. The shard

@@ -24,8 +24,13 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/objectlock"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
+	"github.com/jhoblitt/rgw-go/internal/tags"
 	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
 )
+
+// opCounts is the RADOS ops a request sent to its key's index shard and to the
+// key's head.
+type opCounts struct{ indexReads, indexWrites, headReads, headWrites int }
 
 // The first link of a write of the null version lands on an entry a delete of
 // the null data can be removing: the write's head write replaces the data on
@@ -703,15 +708,13 @@ var _ = Describe("the first link of a write of the null version", func() {
 		Entry("on Tentacle", denc.Tentacle),
 	)
 
-	// The trace the task settles: the write sent again after a 503 replaces,
-	// with its own head write, the data the held removal read. An unguarded removal's
-	// replay reads its pass again from a fresh head once a writer's guard has
-	// refused it (applyOLHLog), and so takes the retry's data: the retry then
-	// stands as any write whose version a delete removed before its link does
-	// (versionTaken), with nothing linked and no entry left behind it. A
-	// guarded removal, lifecycle's, cannot take it: its head op compares the
-	// tag it read, and the retry's data is listed instead.
-	DescribeTable("answers the write sent again after a 503 as a write whose data the removal took, leaving no entry without data",
+	// The write sent again after a 503 replaces, with its own head write, the
+	// data the held removal read, and refuses that removal. Its replay reads the
+	// pass again from a fresh head (applyOLHLog) and finds the removal still in
+	// the log, over data that replaced what it had seen there: it keeps that data
+	// (nullSeen), as a guarded removal, lifecycle's, does, whose head op compares
+	// the tag it read.
+	DescribeTable("lists the write sent again after a 503, whose data the held removal does not name",
 		func(ctx SpecContext, r denc.Release) {
 			open(ctx, r)
 			namedPut(ctx, "v1", "one")
@@ -725,18 +728,15 @@ var _ = Describe("the first link of a write of the null version", func() {
 
 			By("the write sent again, which lets the removal go on while it waits")
 			finishOnWait(rm)
-			base := len(shardLinks())
 			res, err := nullPut(ctx, "tag-second", "second", op.PutParams{})
-			Expect(err).NotTo(HaveOccurred(), "the write stands: the removal took its data")
+			Expect(err).NotTo(HaveOccurred())
 			Expect(res.Version).To(BeEmpty())
-			Expect(rm.finished()).To(Succeed(), "the delete, whose replay read the head again and removed the retry's data")
+			Expect(rm.finished()).To(Succeed(), "the delete, whose replay read the head again")
 			settle(s)
-			Expect(len(shardLinks())-base).To(BeZero(), "the retry links nothing")
-			Expect(nullDataListed()).To(BeEmpty(), "no list entry names the null version")
-			_, ok := instanceEntry()
-			Expect(ok).To(BeFalse(), "no entry is left without data")
-			Expect(nullData()).To(BeNil(), "the OLH head holds no data")
-			Expect(olhInfo().Target.Key.Instance).To(Equal("v1"), "the OLH names the version the delete made current")
+			Expect(nullDataListed()).To(HaveLen(1), "the write's data is listed, once")
+			Expect(currents()).To(Equal([]string{""}))
+			Expect(readNull(ctx)).To(Equal("second"))
+			Expect(olhInfo().Target.Key.Instance).To(BeEmpty(), "the OLH names the null version")
 			Expect(pendingDels()).To(BeEmpty())
 			Expect(olhLog()).To(BeEmpty(), "no removal of the null version is left in the log")
 		},
@@ -1263,7 +1263,8 @@ var _ = Describe("the first link of a write of the null version", func() {
 		// data's removal leaves. A remover that read the head so prepares a
 		// DEL and compares an absent tag: no head holding null data passes it,
 		// and once a delete has taken that data again it passes and takes
-		// nothing.
+		// nothing. rgw-go's own replay sends no such removal (nullDataTaken),
+		// so the spec sends its ops.
 		DescribeTable("is not undone by a remover whose tag the head carries again",
 			func(ctx SpecContext, r denc.Release, late bool) {
 				open(ctx, r)
@@ -1276,24 +1277,21 @@ var _ = Describe("the first link of a write of the null version", func() {
 				Expect(headTag()).To(BeEmpty(), "a head with no data has no write tag")
 				s.SetRandForTest(uniqueRand())
 
-				parked, goOn, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
-				release := sync.OnceFunc(func() { close(goOn) })
-				DeferCleanup(release)
-				// Its prepare finds no entry and so compares none, which
-				// removalPrepare would look for.
-				at(func(w *radosclient.WriteOp) bool { return callsMethod(w.Steps(), "bucket_prepare_op") }, 1, func() {
-					close(parked)
-					<-goOn
-				})
-				go func() {
-					defer GinkgoRecover()
-					done <- s.NewOLHIndexForTest(rec, version("")).RemoveInstance(ctx, version(""), nil)
-				}()
-				Eventually(parked).WithTimeout(10*time.Second).Should(BeClosed(), "the remover, parked after its prepare")
+				remover := stoppedRemoval(ctx, "go-tagless")
 				Expect(pendingDels()).To(HaveLen(1))
 				finish := func() {
-					release()
-					Eventually(done).WithTimeout(10 * time.Second).Should(Receive())
+					p, perr := c.Pool(ctx, testDataPool, "")
+					Expect(perr).NotTo(HaveOccurred())
+					w := radosclient.NewWriteOp()
+					w.CmpXattr(meta.AttrIDTag, radosclient.CmpEQ, nil)
+					rgwcls.ObjRemove(w, []string{meta.AttrOLHPrefix}, r)
+					ver, werr := p.Write(ctx, olhOID, w, radosclient.OpFlagFullTry)
+					if werr != nil {
+						Expect(werr).To(MatchError(radosclient.ErrCanceled))
+						remover.Cancel()
+						return
+					}
+					remover.CompleteDel(rgwcls.EntryVer{Pool: p.ID(), Epoch: ver}, now())
 				}
 				overPut(ctx, "tag-judged")
 				aged()
@@ -1461,8 +1459,9 @@ var _ = Describe("the first link of a write of the null version", func() {
 		)
 
 		// The delete's gateway was frozen and not gone. Resumed before the
-		// fence it takes the data itself; resumed later its compare is refused
-		// and its replay finds the log settled.
+		// fence it takes the data itself, but not a second write's, which its
+		// removal does not name; resumed later its compare is refused and its
+		// replay finds the log settled.
 		DescribeTable("removes nothing the pass listed when it resumes",
 			func(ctx SpecContext, r denc.Release, late, second bool) {
 				open(ctx, r)
@@ -1472,7 +1471,7 @@ var _ = Describe("the first link of a write of the null version", func() {
 				}
 				aged()
 				want := ""
-				if late && second {
+				if second {
 					want = "data-tag-second"
 				}
 				if !late {
@@ -2544,6 +2543,1029 @@ var _ = Describe("the first link of a write of the null version", func() {
 				Expect(pendingDels()).To(BeEmpty(), "the stale DEL is canceled")
 				Expect(records(ctx)).To(BeEmpty(), "the record is dropped")
 				Expect(broken()).To(BeFalse(), "the null version listed with no data on the OLH head")
+			},
+			Entry("on Squid", denc.Squid),
+			Entry("on Tentacle", denc.Tentacle),
+		)
+
+		// replayer starts a reader's replay of the key's OLH log beside the
+		// spec. It parks before the first write match takes, if it sends one,
+		// and the call it returns lets it finish.
+		replayer := func(ctx context.Context, match func(*radosclient.WriteOp) bool) func() {
+			GinkgoHelper()
+			parked, goOn, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+			release := sync.OnceFunc(func() { close(goOn) })
+			DeferCleanup(release)
+			before(match, 1, func() {
+				close(parked)
+				<-goOn
+			})
+			h := head(ctx, "")
+			go func() {
+				defer GinkgoRecover()
+				done <- s.UpdateOLHForTest(ctx, rec, h)
+			}()
+			stopped := func() bool {
+				select {
+				case <-parked:
+					return true
+				default:
+					return len(done) > 0
+				}
+			}
+			Eventually(stopped).WithTimeout(10*time.Second).Should(BeTrue(), "the replay, parked or done")
+			return sync.OnceFunc(func() {
+				release()
+				var err error
+				Eventually(done).WithTimeout(10 * time.Second).Should(Receive(&err))
+				Expect(err).NotTo(HaveOccurred(), "the replay")
+			})
+		}
+		// removesHead takes a removal's op on the key's head.
+		removesHead := func(w *radosclient.WriteOp) bool { return callsMethod(w.Steps(), "obj_remove") }
+		// trims takes a replay's trim of the OLH log.
+		trims := func(w *radosclient.WriteOp) bool { return callsMethod(w.Steps(), "bucket_trim_olh_log") }
+		// onFirstWait runs fn in the first backoff any request waits; those fn
+		// waits itself run nothing.
+		onFirstWait := func(fn func()) {
+			var ran atomic.Bool
+			driver.SetCondSleepForTest(s, func(context.Context, time.Duration) error {
+				if ran.CompareAndSwap(false, true) {
+					fn()
+				}
+				return nil
+			})
+		}
+		// stands checks that the null version is listed, current, with body and
+		// an entry of its own, and that nothing of a removal is left.
+		stands := func(ctx context.Context, body string) {
+			GinkgoHelper()
+			en, ok := instanceEntry()
+			Expect(ok).To(BeTrue(), "stored null data has its entry")
+			Expect(en.Exists).To(BeTrue(), "an entry that exists")
+			settledKey(ctx, body)
+			Expect(readNull(ctx)).To(Equal(body))
+			sound(ctx)
+		}
+
+		// Two readers replay one logged removal of the null data. The first has
+		// removed it and not completed its DEL when the second finds it gone,
+		// and a null write lands behind both. A completion of the class's that
+		// is stale behind the write leaves its older epoch on the entry
+		// (docs/ceph-upstream-bugs.md, "cls_rgw complete_op writes a stale epoch
+		// back when it cancels"), and the other one then applied, taking the
+		// entry the write had made.
+		DescribeTable("replayed twice never costs a null write its entry",
+			func(ctx SpecContext, r denc.Release, late, secondFirst bool) {
+				open(ctx, r)
+				namedPut(ctx, "v1", "one")
+				suspend()
+				mustNullPut(ctx, "tag-old", "old")
+				s.SetRandForTest(uniqueRand())
+				logRemoval(ctx)
+				first := replayer(ctx, nullDelCompletion)
+				Expect(headHoldsNullData()).To(BeFalse(), "the first replay took the data")
+				second := replayer(ctx, nullDelCompletion)
+				finish := func() {
+					if secondFirst {
+						second()
+						first()
+					} else {
+						first()
+						second()
+					}
+				}
+				if !late {
+					onFirstWait(finish)
+				}
+				_, err := nullPut(ctx, "tag-w", "written", op.PutParams{})
+				settle(s)
+				if late {
+					Expect(err).To(MatchError(op.ErrSlowDown))
+					Expect(records(ctx)).NotTo(BeEmpty(), "the write that gave way is recorded")
+					written, ok := instanceEntry()
+					Expect(ok).To(BeTrue())
+					finish()
+					settle(s)
+					en, ok := instanceEntry()
+					Expect(ok).To(BeTrue(), "the write's entry")
+					Expect(en.PendingMap).To(BeEmpty(), "the removals are ended")
+					Expect(en.Ver).To(Equal(written.Ver), "no older completion can land over the write's entry")
+					aged()
+					n, perr := pass(ctx)
+					Expect(perr).NotTo(HaveOccurred())
+					Expect(n).To(Equal(1), "the pass lists the write")
+				} else {
+					Expect(err).NotTo(HaveOccurred(), "the write links once the removals are done")
+				}
+				stands(ctx, "written")
+			},
+			Entry("finishing while the write waits, on Squid", denc.Squid, false, false),
+			Entry("finishing while the write waits, on Tentacle", denc.Tentacle, false, false),
+			Entry("the second finishing first, on Squid", denc.Squid, false, true),
+			Entry("the second finishing first, on Tentacle", denc.Tentacle, false, true),
+			Entry("finishing after the write gave way, on Squid", denc.Squid, true, false),
+			Entry("finishing after the write gave way, on Tentacle", denc.Tentacle, true, false),
+		)
+
+		// Both replays read the data. The write's head write refuses the second
+		// one's removal, and the cancel that follows leaves the entry at pool -1
+		// and epoch 0, over which any completion applies.
+		DescribeTable("replayed twice never costs a null write its entry when the second replay cancels",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				namedPut(ctx, "v1", "one")
+				suspend()
+				mustNullPut(ctx, "tag-old", "old")
+				s.SetRandForTest(uniqueRand())
+				logRemoval(ctx)
+				refused := stoppedRemoval(ctx, "go-refused")
+				first := replayer(ctx, nullDelCompletion)
+				Expect(headHoldsNullData()).To(BeFalse(), "the first replay took the data")
+				onFirstWait(func() {
+					refused.Cancel()
+					settle(s)
+					en, ok := instanceEntry()
+					Expect(ok).To(BeTrue())
+					Expect(en.Ver).To(Equal(rgwcls.EntryVer{Pool: -1}), "the cancel reset the entry's version")
+					first()
+				})
+				_, err := nullPut(ctx, "tag-w", "written", op.PutParams{})
+				Expect(err).NotTo(HaveOccurred())
+				stands(ctx, "written")
+			},
+			Entry("on Squid", denc.Squid),
+			Entry("on Tentacle", denc.Tentacle),
+		)
+
+		// A replay that finds the data gone under another's DEL has nothing to
+		// remove. It makes the entry one that does not exist, so that the bucket
+		// is not charged for it should that other replay never finish, and
+		// leaves the DEL to it.
+		DescribeTable("sends no removal of its own for data another replay took",
+			func(ctx SpecContext, r denc.Release, finishes bool) {
+				open(ctx, r)
+				namedPut(ctx, "v1", "one")
+				charged := c.Header(rookIndexPool, "", shard).Stats
+				suspend()
+				mustNullPut(ctx, "tag-old", "old")
+				s.SetRandForTest(uniqueRand())
+				logRemoval(ctx)
+				first := replayer(ctx, nullDelCompletion)
+				dels := pendingDels()
+				Expect(dels).To(HaveLen(1))
+				emptied := head(ctx, "").Epoch
+				var prepares, removals int
+				ac.set(func(w *radosclient.WriteOp, send sendFunc) (uint64, error) {
+					if callsMethod(w.Steps(), "bucket_prepare_op") {
+						prepares++
+					}
+					if callsMethod(w.Steps(), "obj_remove") {
+						removals++
+					}
+					return hooks.around(w, send)
+				})
+				Expect(s.UpdateOLHForTest(ctx, rec, head(ctx, ""))).To(Succeed())
+				settle(s)
+				Expect(prepares).To(BeZero(), "no prepare")
+				Expect(removals).To(BeZero(), "no removal of the head's data")
+				Expect(loggedNullRemovals()).To(BeZero(), "the log is trimmed")
+				Expect(currents()).To(Equal([]string{"v1"}))
+				Expect(pendingDels()).To(Equal(dels), "the other replay's DEL is left to it")
+				en, ok := instanceEntry()
+				Expect(ok).To(BeTrue())
+				Expect(en.Exists).To(BeFalse())
+				Expect(en.Ver.Epoch).To(BeNumerically(">=", emptied), "no completion of a write whose data is gone lands over it")
+				Expect(c.Header(rookIndexPool, "", shard).Stats).To(Equal(charged), "the bucket is charged for v1 alone")
+				if finishes {
+					first()
+					settledKey(ctx, "")
+					sound(ctx)
+				}
+			},
+			Entry("which then finishes, on Squid", denc.Squid, true),
+			Entry("which then finishes, on Tentacle", denc.Tentacle, true),
+			Entry("which never finishes, on Squid", denc.Squid, false),
+			Entry("which never finishes, on Tentacle", denc.Tentacle, false),
+		)
+
+		// The op that makes the entry one that does not exist is as old as the
+		// read of the head it was decided on: a write can land behind that read,
+		// and a refused replay's cancel put the entry's epoch back.
+		DescribeTable("leaves the entry of a write that lands as it finds the data taken",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				namedPut(ctx, "v1", "one")
+				suspend()
+				mustNullPut(ctx, "tag-old", "old")
+				s.SetRandForTest(uniqueRand())
+				logRemoval(ctx)
+				refused := stoppedRemoval(ctx, "go-refused")
+				first := replayer(ctx, nullDelCompletion)
+				ran := false
+				before(nullDelCompletion, 1, func() {
+					ran = true
+					_, err := nullPut(ctx, "tag-w", "written", op.PutParams{})
+					Expect(err).To(MatchError(op.ErrSlowDown))
+					refused.Cancel()
+					settle(s)
+				})
+				Expect(s.UpdateOLHForTest(ctx, rec, head(ctx, ""))).To(Succeed())
+				Expect(ran).To(BeTrue(), "the second replay's op on the entry")
+				en, ok := instanceEntry()
+				Expect(ok).To(BeTrue())
+				Expect(en.Exists).To(BeTrue(), "the write's entry")
+				first()
+				aged()
+				_, err := pass(ctx)
+				Expect(err).NotTo(HaveOccurred())
+				stands(ctx, "written")
+			},
+			Entry("on Squid", denc.Squid),
+			Entry("on Tentacle", denc.Tentacle),
+		)
+
+		// Once the first replay's DEL has completed, its entry is gone with the
+		// data, and a prepare of the second's would make a placeholder entry for
+		// a write's link to land on.
+		DescribeTable("sends no removal of its own for data and an entry another replay took",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				namedPut(ctx, "v1", "one")
+				suspend()
+				mustNullPut(ctx, "tag-old", "old")
+				s.SetRandForTest(uniqueRand())
+				logRemoval(ctx)
+				first := replayer(ctx, trims)
+				_, ok := instanceEntry()
+				Expect(ok).To(BeFalse(), "the first replay's DEL completed")
+				Expect(loggedNullRemovals()).To(Equal(1), "the log still holds the removal")
+				prepares := 0
+				before(func(w *radosclient.WriteOp) bool {
+					if callsMethod(w.Steps(), "bucket_prepare_op") {
+						prepares++
+					}
+					return false
+				}, 1, func() {})
+				Expect(s.UpdateOLHForTest(ctx, rec, head(ctx, ""))).To(Succeed())
+				first()
+				Expect(prepares).To(BeZero(), "no prepare")
+				settledKey(ctx, "")
+				sound(ctx)
+			},
+			Entry("on Squid", denc.Squid),
+			Entry("on Tentacle", denc.Tentacle),
+		)
+
+		// The log names the null version, not its data, so a replay that reads
+		// the removal before the first one trims it could carry it out again, on
+		// a null write that landed since. The first's DEL on the entry says to
+		// wait for the log.
+		DescribeTable("waits for a removal under way before it takes null data",
+			func(ctx SpecContext, r denc.Release, finishes bool) {
+				open(ctx, r)
+				namedPut(ctx, "v1", "one")
+				suspend()
+				mustNullPut(ctx, "tag-old", "old")
+				s.SetRandForTest(uniqueRand())
+				logRemoval(ctx)
+				first := replayer(ctx, nullDelCompletion)
+				_, err := nullPut(ctx, "tag-w", "written", op.PutParams{})
+				Expect(err).To(MatchError(op.ErrSlowDown))
+				waits := 0
+				driver.SetCondSleepForTest(s, func(context.Context, time.Duration) error {
+					if waits++; waits == 1 && finishes {
+						first()
+					}
+					return nil
+				})
+				Expect(s.UpdateOLHForTest(ctx, rec, head(ctx, ""))).To(Succeed())
+				settle(s)
+				Expect(headHoldsNullData()).To(Equal(finishes), "the later write's data")
+				if !finishes {
+					Expect(waits).To(Equal(3), "a remover that stopped holds the removal up for this long")
+					Expect(loggedNullRemovals()).To(BeZero(), "the removal is carried out")
+					return
+				}
+				Expect(waits).To(Equal(1), "the log no longer holds the removal")
+				aged()
+				_, err = pass(ctx)
+				Expect(err).NotTo(HaveOccurred())
+				stands(ctx, "written")
+			},
+			Entry("and leaves a later write once it is done, on Squid", denc.Squid, true),
+			Entry("and leaves a later write once it is done, on Tentacle", denc.Tentacle, true),
+			Entry("and carries the removal out when its remover stopped, on Squid", denc.Squid, false),
+			Entry("and carries the removal out when its remover stopped, on Tentacle", denc.Tentacle, false),
+		)
+
+		// A replay reads the log before it reads the head, so the removal it read
+		// names no data that came after. A remover that died leaves its DEL and
+		// its log entry for good, and the replay's wait would otherwise end in
+		// taking a write that landed meanwhile. An attribute write is not one.
+		DescribeTable("keeps a write that lands while it waits for a remover that never finishes",
+			func(ctx SpecContext, r denc.Release, body string, elapsed time.Duration, kept bool) {
+				open(ctx, r)
+				namedPut(ctx, "v1", "one")
+				suspend()
+				mustNullPut(ctx, "tag-old", "old")
+				s.SetRandForTest(uniqueRand())
+				logRemoval(ctx)
+				stoppedRemoval(ctx, "go-stopped")
+				clock.Add(int64(elapsed))
+				onFirstWait(func() {
+					if !kept {
+						Expect(s.SetObjectAttrs(ctx, head(ctx, ""), map[string][]byte{tags.Attr: []byte("tags")}, nil)).To(Succeed())
+						return
+					}
+					_, err := nullPut(ctx, "tag-w", body, op.PutParams{})
+					Expect(err).To(MatchError(op.ErrSlowDown))
+				})
+				Expect(s.UpdateOLHForTest(ctx, rec, head(ctx, ""))).To(Succeed())
+				settle(s)
+				Expect(loggedNullRemovals()).To(BeZero(), "the log is trimmed")
+				Expect(headHoldsNullData()).To(Equal(kept))
+				if kept {
+					aged()
+					_, err := pass(ctx)
+					Expect(err).NotTo(HaveOccurred())
+					stands(ctx, body)
+				}
+			},
+			Entry("other bytes, on Squid", denc.Squid, "written", time.Second, true),
+			Entry("other bytes, on Tentacle", denc.Tentacle, "written", time.Second, true),
+			Entry("other bytes at the old data's mtime, on Squid", denc.Squid, "written", time.Duration(0), true),
+			Entry("the same bytes, on Squid", denc.Squid, "old", time.Second, true),
+			Entry("the same bytes, on Tentacle", denc.Tentacle, "old", time.Second, true),
+			Entry("an attribute write, on Squid", denc.Squid, "", time.Second, false),
+			Entry("an attribute write, on Tentacle", denc.Tentacle, "", time.Second, false),
+		)
+
+		// A write that replaces the data refuses the replay's removal, and its
+		// next pass reads the same removal in the log.
+		DescribeTable("keeps the write that refused its removal",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				namedPut(ctx, "v1", "one")
+				suspend()
+				mustNullPut(ctx, "tag-old", "old")
+				s.SetRandForTest(uniqueRand())
+				logRemoval(ctx)
+				ran := false
+				before(removesHead, 1, func() {
+					ran = true
+					_, err := nullPut(ctx, "tag-w", "written", op.PutParams{})
+					Expect(err).To(MatchError(op.ErrSlowDown))
+				})
+				Expect(s.UpdateOLHForTest(ctx, rec, head(ctx, ""))).To(Succeed())
+				settle(s)
+				Expect(ran).To(BeTrue())
+				Expect(loggedNullRemovals()).To(BeZero(), "the log is trimmed")
+				aged()
+				_, err := pass(ctx)
+				Expect(err).NotTo(HaveOccurred())
+				stands(ctx, "written")
+			},
+			Entry("on Squid", denc.Squid),
+			Entry("on Tentacle", denc.Tentacle),
+		)
+
+		// Two deletes logged the null version's removal before the replay read
+		// the log. The first removal takes the data both name.
+		DescribeTable("keeps a write that lands between two logged removals of the data before it",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				namedPut(ctx, "v1", "one")
+				suspend()
+				mustNullPut(ctx, "tag-old", "old")
+				s.SetRandForTest(uniqueRand())
+				logRemoval(ctx)
+				logRemoval(ctx)
+				Expect(loggedNullRemovals()).To(Equal(2))
+				before(nullDelCompletion, 1, func() {
+					_, err := nullPut(ctx, "tag-w", "written", op.PutParams{})
+					Expect(err).To(MatchError(op.ErrSlowDown))
+				})
+				Expect(s.UpdateOLHForTest(ctx, rec, head(ctx, ""))).To(Succeed())
+				settle(s)
+				Expect(loggedNullRemovals()).To(BeZero(), "the log is trimmed")
+				aged()
+				_, err := pass(ctx)
+				Expect(err).NotTo(HaveOccurred())
+				stands(ctx, "written")
+			},
+			Entry("on Squid", denc.Squid),
+			Entry("on Tentacle", denc.Tentacle),
+		)
+
+		// A delete of the later write logs a removal of its own, which the
+		// replay carries out, and leaves nothing of a key it was the only
+		// version of.
+		DescribeTable("carries out the later write's own delete beside the removal it passes over",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				suspend()
+				mustNullPut(ctx, "tag-old", "old")
+				s.SetRandForTest(uniqueRand())
+				logRemoval(ctx)
+				before(removesHead, 1, func() {
+					_, err := nullPut(ctx, "tag-w", "written", op.PutParams{})
+					Expect(err).To(MatchError(op.ErrSlowDown))
+					logRemoval(ctx)
+				})
+				Expect(s.UpdateOLHForTest(ctx, rec, head(ctx, ""))).To(Succeed())
+				settle(s)
+				Expect(olhHead()).To(BeNil(), "the OLH is cleared, its data removed")
+				_, ok := c.OLHEntry(rookIndexPool, "", shard, "k")
+				Expect(ok).To(BeFalse())
+				_, ok = instanceEntry()
+				Expect(ok).To(BeFalse())
+			},
+			Entry("on Squid", denc.Squid),
+			Entry("on Tentacle", denc.Tentacle),
+		)
+
+		// afterEntryRead runs fn once, just before the first read that is not of
+		// an index entry and follows one: a replay's second read of the head.
+		afterEntryRead := func(fn func()) {
+			var entry, ran atomic.Bool
+			ac.setBeforeRead(func(o *radosclient.ReadOp) {
+				switch {
+				case callsMethod(o.Steps(), "bi_get"):
+					entry.Store(true)
+				case entry.Load() && ran.CompareAndSwap(false, true):
+					ac.setBeforeRead(nil)
+					fn()
+				}
+			})
+			DeferCleanup(func() { ac.setBeforeRead(nil) })
+		}
+
+		// Another replay can take the data and the entry between a replay's read
+		// of the head and its read of the entry. A prepare then would write a
+		// placeholder, which a null write's link lands on.
+		DescribeTable("sends no prepare over an entry that went after it read the data",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				namedPut(ctx, "v1", "one")
+				suspend()
+				mustNullPut(ctx, "tag-old", "old")
+				s.SetRandForTest(uniqueRand())
+				logRemoval(ctx)
+				var first func()
+				ran := false
+				ac.setBeforeRead(func(o *radosclient.ReadOp) {
+					if callsMethod(o.Steps(), "bi_get") {
+						ac.setBeforeRead(nil)
+						ran = true
+						first = replayer(ctx, trims)
+						_, ok := instanceEntry()
+						Expect(ok).To(BeFalse(), "the first replay's DEL completed")
+					}
+				})
+				prepares := 0
+				h := head(ctx, "")
+				hooks.add(&writeHook{match: func(w *radosclient.WriteOp) bool {
+					if ran && first != nil && callsMethod(w.Steps(), "bucket_prepare_op") {
+						prepares++
+					}
+					return false
+				}, n: 1, fn: func() {}})
+				Expect(s.UpdateOLHForTest(ctx, rec, h)).To(Succeed())
+				Expect(ran).To(BeTrue())
+				first()
+				Expect(prepares).To(BeZero(), "no prepare")
+				settledKey(ctx, "")
+				sound(ctx)
+			},
+			Entry("on Squid", denc.Squid),
+			Entry("on Tentacle", denc.Tentacle),
+		)
+
+		// With no named version, a replay that took the data itself, or answers
+		// that it is gone, goes on to clear the OLH, whose head a write made
+		// since shares.
+		DescribeTable("leaves the head of a write that lands as it finds the only version's data taken",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				suspend()
+				mustNullPut(ctx, "tag-old", "old")
+				s.SetRandForTest(uniqueRand())
+				logRemoval(ctx)
+				first := replayer(ctx, nullDelCompletion)
+				ran := false
+				afterEntryRead(func() {
+					ran = true
+					_, err := nullPut(ctx, "tag-w", "written", op.PutParams{})
+					Expect(err).To(MatchError(op.ErrSlowDown))
+				})
+				Expect(s.UpdateOLHForTest(ctx, rec, head(ctx, ""))).To(Succeed())
+				settle(s)
+				Expect(ran).To(BeTrue())
+				Expect(headHoldsNullData()).To(BeTrue(), "the later write's data")
+				first()
+				aged()
+				_, err := pass(ctx)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(readNull(ctx)).To(Equal("written"))
+				Expect(currents()).To(Equal([]string{""}))
+			},
+			Entry("on Squid", denc.Squid),
+			Entry("on Tentacle", denc.Tentacle),
+		)
+
+		// A link at the epoch the entry already carries lists the version and
+		// can leave the entry as it was, so the list entry is compared too.
+		DescribeTable("leaves an entry a link lists again as it finds the data taken",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				namedPut(ctx, "v1", "one")
+				suspend()
+				mustNullPut(ctx, "tag-old", "old")
+				s.SetRandForTest(uniqueRand())
+				listing := maps.Clone(c.Object(rookIndexPool, "", shard).Omap)
+				logRemoval(ctx)
+				replayer(ctx, nullDelCompletion)
+				ran := false
+				before(nullDelCompletion, 1, func() {
+					ran = true
+					rows := c.Object(rookIndexPool, "", shard).Omap
+					for key, row := range listing {
+						if _, there := rows[key]; !there && strings.HasPrefix(key, "k\x00") {
+							rows[key] = row
+						}
+					}
+					Expect(nullDataListed()).To(HaveLen(1))
+				})
+				Expect(s.UpdateOLHForTest(ctx, rec, head(ctx, ""))).To(Succeed())
+				Expect(ran).To(BeTrue())
+				en, ok := instanceEntry()
+				Expect(ok).To(BeTrue())
+				Expect(en.Exists).To(BeTrue(), "the entry the listing names")
+			},
+			Entry("on Squid", denc.Squid),
+			Entry("on Tentacle", denc.Tentacle),
+		)
+
+		// Null data is told by its manifest where another writer left no ETag.
+		DescribeTable("carries the removal of data without an ETag out",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				namedPut(ctx, "v1", "one")
+				suspend()
+				mustNullPut(ctx, "tag-old", "old")
+				s.SetRandForTest(uniqueRand())
+				logRemoval(ctx)
+				stoppedRemoval(ctx, "go-stopped")
+				delete(olhHead().Xattrs, meta.AttrETag)
+				Expect(s.UpdateOLHForTest(ctx, rec, head(ctx, ""))).To(Succeed())
+				settle(s)
+				Expect(olhHead().Xattrs).NotTo(HaveKey(meta.AttrManifest))
+			},
+			Entry("on Squid", denc.Squid),
+			Entry("on Tentacle", denc.Tentacle),
+		)
+
+		// Behind a removal whose DEL has completed and whose log entry is not
+		// trimmed yet, a write's entry shows no DEL: it does not exist until the
+		// write's own completion, and then was never linked.
+		DescribeTable("waits for the log behind a removal whose DEL has completed",
+			func(ctx SpecContext, r denc.Release, linking bool) {
+				open(ctx, r)
+				namedPut(ctx, "v1", "one")
+				suspend()
+				mustNullPut(ctx, "tag-old", "old")
+				s.SetRandForTest(uniqueRand())
+				logRemoval(ctx)
+				first := replayer(ctx, trims)
+				step := addCompletion
+				if linking {
+					step = links
+				}
+				ran := false
+				before(step, 1, func() {
+					ran = true
+					onFirstWait(first)
+					Expect(s.UpdateOLHForTest(ctx, rec, head(ctx, ""))).To(Succeed())
+					Expect(headHoldsNullData()).To(BeTrue(), "the later write's data stands")
+				})
+				_, err := nullPut(ctx, "tag-w", "written", op.PutParams{})
+				Expect(err).NotTo(HaveOccurred())
+				settle(s)
+				Expect(ran).To(BeTrue())
+				stands(ctx, "written")
+			},
+			Entry("before the write's completion, on Squid", denc.Squid, false),
+			Entry("before the write's completion, on Tentacle", denc.Tentacle, false),
+			Entry("before the write's link, on Squid", denc.Squid, true),
+			Entry("before the write's link, on Tentacle", denc.Tentacle, true),
+		)
+
+		// A DEL that completes while a write's op is pending leaves the entry as
+		// it was linked, but not existing, and the write's completion makes that
+		// exist: nothing is left on it to wait for, and the log still holds the
+		// removal. The second replay begins before the DEL completes, or after.
+		DescribeTable("goes on waiting once the DEL it waited for is gone",
+			func(ctx SpecContext, r denc.Release, after bool) {
+				open(ctx, r)
+				namedPut(ctx, "v1", "one")
+				suspend()
+				mustNullPut(ctx, "tag-old", "old")
+				s.SetRandForTest(uniqueRand())
+				logRemoval(ctx)
+				park := func(match func(*radosclient.WriteOp) bool) (at chan struct{}, release func()) {
+					at, goOn := make(chan struct{}), make(chan struct{})
+					release = sync.OnceFunc(func() { close(goOn) })
+					DeferCleanup(release)
+					before(match, 1, func() {
+						close(at)
+						select {
+						case <-goOn:
+						case <-time.After(10 * time.Second): // a replay that does not wait takes this step itself
+						}
+					})
+					return at, release
+				}
+				reached := func(at chan struct{}, what string) {
+					GinkgoHelper()
+					Eventually(at).WithTimeout(10*time.Second).Should(BeClosed(), what)
+				}
+				atTrim, trim := park(trims)
+				first := replayer(ctx, nullDelCompletion)
+				atAdd, add := park(addCompletion)
+				atLink, link := park(links)
+				wrote, finished := make(chan error, 1), make(chan struct{})
+				var wg sync.WaitGroup
+				DeferCleanup(func() {
+					trim()
+					add()
+					link()
+					wg.Wait()
+				})
+				wg.Go(func() {
+					defer GinkgoRecover()
+					_, err := nullPut(ctx, "tag-w", "written", op.PutParams{})
+					wrote <- err
+				})
+				reached(atAdd, "the write at its index completion")
+				complete := sync.OnceFunc(func() {
+					wg.Go(func() {
+						defer GinkgoRecover()
+						defer close(finished)
+						first()
+					})
+					reached(atTrim, "the first replay at its trim")
+				})
+				if after {
+					complete()
+					en, ok := instanceEntry()
+					Expect(ok).To(BeTrue())
+					Expect(en.Exists).To(BeFalse())
+				}
+				waits := 0
+				driver.SetCondSleepForTest(s, func(context.Context, time.Duration) error {
+					switch waits++; waits {
+					case 1:
+						complete()
+						add()
+						reached(atLink, "the write at its link")
+						en, ok := instanceEntry()
+						Expect(ok).To(BeTrue())
+						Expect(en.PendingMap).To(BeEmpty())
+						Expect(en.Flags&rgwcls.FlagVer).NotTo(BeZero(), "the entry reads as linked")
+					case 2:
+						trim()
+						reached(finished, "the first replay done")
+					}
+					return nil
+				})
+				Expect(s.UpdateOLHForTest(ctx, rec, head(ctx, ""))).To(Succeed())
+				Expect(waits).To(Equal(2))
+				Expect(headHoldsNullData()).To(BeTrue(), "the later write's data stands")
+				link()
+				var err error
+				Eventually(wrote).WithTimeout(10 * time.Second).Should(Receive(&err))
+				Expect(err).NotTo(HaveOccurred())
+				settle(s)
+				stands(ctx, "written")
+			},
+			Entry("its DEL pending as the wait begins, on Squid", denc.Squid, false),
+			Entry("its DEL pending as the wait begins, on Tentacle", denc.Tentacle, false),
+			Entry("its DEL just completed as the wait begins, on Squid", denc.Squid, true),
+			Entry("its DEL just completed as the wait begins, on Tentacle", denc.Tentacle, true),
+		)
+
+		// The write a removal's completion found over the data it removed can
+		// itself be deleted before that completion lands.
+		DescribeTable("leaves no entry when the null write behind it is deleted too",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				namedPut(ctx, "v1", "one")
+				suspend()
+				mustNullPut(ctx, "tag-old", "old")
+				s.SetRandForTest(uniqueRand())
+				logRemoval(ctx)
+				first := replayer(ctx, nullDelCompletion)
+				_, err := nullPut(ctx, "tag-w", "written", op.PutParams{})
+				Expect(err).To(MatchError(op.ErrSlowDown))
+				_, err = del(ctx, "null", op.DeleteParams{})
+				Expect(err).NotTo(HaveOccurred())
+				first()
+				settle(s)
+				Expect(headHoldsNullData()).To(BeFalse())
+				_, ok := instanceEntry()
+				Expect(ok).To(BeFalse(), "no entry over no data")
+				sound(ctx)
+			},
+			Entry("on Squid", denc.Squid),
+			Entry("on Tentacle", denc.Tentacle),
+		)
+
+		// A pass that finds the DEL stale cancels it and lists the write. The
+		// remover's completion is then refused, and nothing is left to send.
+		DescribeTable("sends nothing more once a pass has settled its DEL",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				namedPut(ctx, "v1", "one")
+				suspend()
+				mustNullPut(ctx, "tag-old", "old")
+				s.SetRandForTest(uniqueRand())
+				logRemoval(ctx)
+				first := replayer(ctx, nullDelCompletion)
+				Expect(s.UpdateOLHForTest(ctx, rec, head(ctx, ""))).To(Succeed(), "another replay trims the log")
+				_, err := nullPut(ctx, "tag-w", "written", op.PutParams{})
+				Expect(err).To(MatchError(op.ErrSlowDown))
+				settle(s)
+				aged()
+				_, err = pass(ctx)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(pendingDels()).To(BeEmpty(), "the pass canceled the DEL")
+				Expect(currents()).To(Equal([]string{""}), "and listed the write")
+				completions := 0
+				before(func(w *radosclient.WriteOp) bool {
+					if callsMethod(w.Steps(), "bucket_complete_op") {
+						completions++
+					}
+					return false
+				}, 1, func() {})
+				first()
+				settle(s)
+				Expect(completions).To(BeZero(), "none after the refused one")
+				stands(ctx, "written")
+			},
+			Entry("on Squid", denc.Squid),
+			Entry("on Tentacle", denc.Tentacle),
+		)
+
+		// The compares of a completion a reshard sends to the bucket's new shard
+		// are the old shard's entry, which the new one holds as it was.
+		DescribeTable("keeps a null write's entry when the bucket reshards before a replay's completion",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				namedPut(ctx, "v1", "one")
+				suspend()
+				mustNullPut(ctx, "tag-old", "old")
+				s.SetRandForTest(uniqueRand())
+				logRemoval(ctx)
+				first := replayer(ctx, nullDelCompletion)
+				_, err := nullPut(ctx, "tag-w", "written", op.PutParams{})
+				Expect(err).To(MatchError(op.ErrSlowDown))
+				settle(s)
+				next := commitReshardBefore(c, rec, "k")
+				first()
+				settle(s)
+				rec, shard = next, indexShardOID(next, "k")
+				en, ok := instanceEntry()
+				Expect(ok).To(BeTrue(), "the write's entry, on the new shard")
+				Expect(en.Exists).To(BeTrue())
+				Expect(en.PendingMap).To(BeEmpty(), "the removal is ended there")
+				aged()
+				n, err := pass(ctx)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(n).To(Equal(1), "the pass lists the write")
+				settledKey(ctx, "written")
+			},
+			Entry("on Squid", denc.Squid),
+			Entry("on Tentacle", denc.Tentacle),
+		)
+	})
+
+	// A replay's removal of the null version ends on the entry it read: one
+	// index read, and no write.
+	DescribeTable("costs an ordinary delete of the null data one index read more, and no write",
+		func(ctx SpecContext, r denc.Release, instance string, want opCounts) {
+			open(ctx, r)
+			namedPut(ctx, "v1", "one")
+			suspend()
+			mustNullPut(ctx, "tag-old", "old")
+			counts := func() opCounts {
+				return opCounts{
+					indexReads: c.Reads(rookIndexPool, "", shard), indexWrites: c.Writes(rookIndexPool, "", shard),
+					headReads: c.Reads(testDataPool, "", olhOID), headWrites: c.Writes(testDataPool, "", olhOID),
+				}
+			}
+			waits := 0
+			driver.SetCondSleepForTest(s, func(context.Context, time.Duration) error {
+				waits++
+				return nil
+			})
+			was := counts()
+			_, err := del(ctx, instance, op.DeleteParams{})
+			Expect(err).NotTo(HaveOccurred())
+			settle(s)
+			now := counts()
+			Expect(opCounts{
+				indexReads: now.indexReads - was.indexReads, indexWrites: now.indexWrites - was.indexWrites,
+				headReads: now.headReads - was.headReads, headWrites: now.headWrites - was.headWrites,
+			}).To(Equal(want))
+			Expect(waits).To(BeZero())
+		},
+		Entry("a delete naming it, on Squid", denc.Squid, "null", opCounts{indexReads: 7, indexWrites: 4, headReads: 2, headWrites: 3}),
+		Entry("a delete naming it, on Tentacle", denc.Tentacle, "null", opCounts{indexReads: 7, indexWrites: 4, headReads: 2, headWrites: 3}),
+		Entry("a delete of the key, on Squid", denc.Squid, "", opCounts{indexReads: 4, indexWrites: 4, headReads: 2, headWrites: 3}),
+		Entry("a delete of the key, on Tentacle", denc.Tentacle, "", opCounts{indexReads: 4, indexWrites: 4, headReads: 2, headWrites: 3}),
+	)
+
+	// The entry a removal's completion compares is read beside the removal's
+	// head op. Either op may be the slower one, and the read may fail or the
+	// request end meanwhile.
+	Describe("the read of the entry beside the data's removal", func() {
+		const patience = 10 * time.Second
+		removesHead := func(w *radosclient.WriteOp) bool { return callsMethod(w.Steps(), "obj_remove") }
+		// setUp stores the null version over v1.
+		setUp := func(ctx context.Context, r denc.Release) {
+			GinkgoHelper()
+			open(ctx, r)
+			namedPut(ctx, "v1", "one")
+			suspend()
+			mustNullPut(ctx, "tag-old", "old")
+		}
+		// onReadBack runs fn before the first index entry read the delete sends
+		// once its removal's prepare has landed.
+		onReadBack := func(fn func()) {
+			var armed atomic.Bool
+			at(removalPrepare, 1, func() { armed.Store(true) })
+			ac.setBeforeRead(func(o *radosclient.ReadOp) {
+				if callsMethod(o.Steps(), "bi_get") && armed.CompareAndSwap(true, false) {
+					fn()
+				}
+			})
+		}
+		// heldRead holds that read until release is called.
+		heldRead := func() (reading chan struct{}, release func()) {
+			reading, goOn := make(chan struct{}), make(chan struct{})
+			release = sync.OnceFunc(func() { close(goOn) })
+			DeferCleanup(release)
+			onReadBack(func() {
+				close(reading)
+				<-goOn
+			})
+			return reading, release
+		}
+		// deleting sends the delete of the null version.
+		deleting := func(ctx context.Context) chan error {
+			done := make(chan error, 1)
+			go func() {
+				defer GinkgoRecover()
+				_, err := del(ctx, "null", op.DeleteParams{})
+				done <- err
+			}()
+			return done
+		}
+		gone := func() {
+			GinkgoHelper()
+			settle(s)
+			Expect(nullData()).To(BeNil())
+			_, ok := instanceEntry()
+			Expect(ok).To(BeFalse(), "its entry is gone")
+			Expect(listed()).To(Equal([]string{"v1"}))
+			Expect(olhLog()).To(BeEmpty())
+		}
+
+		DescribeTable("does not wait for the removal",
+			func(ctx SpecContext, r denc.Release) {
+				setUp(ctx, r)
+				var prepared atomic.Int64
+				at(removalPrepare, 1, func() { prepared.Store(int64(c.Reads(rookIndexPool, "", shard))) })
+				before(removesHead, 1, func() {
+					defer GinkgoRecover()
+					Eventually(func() int { return c.Reads(rookIndexPool, "", shard) }).WithTimeout(patience).
+						Should(Equal(int(prepared.Load())+1), "the entry is read with the removal held")
+				})
+				_, err := del(ctx, "null", op.DeleteParams{})
+				Expect(err).NotTo(HaveOccurred())
+				gone()
+			},
+			Entry("on Squid", denc.Squid),
+			Entry("on Tentacle", denc.Tentacle),
+		)
+
+		DescribeTable("does not hold the removal up, and the completion waits for it",
+			func(ctx SpecContext, r denc.Release) {
+				setUp(ctx, r)
+				removed := make(chan struct{})
+				at(removesHead, 1, func() { close(removed) })
+				var completed atomic.Bool
+				before(nullDelCompletion, 1, func() { completed.Store(true) })
+				reading, release := heldRead()
+				done := deleting(ctx)
+				Eventually(reading).WithTimeout(patience).Should(BeClosed())
+				Eventually(removed).WithTimeout(patience).Should(BeClosed(), "the data is removed with the read under way")
+				Consistently(completed.Load).WithTimeout(50 * time.Millisecond).Should(BeFalse())
+				release()
+				Eventually(done).WithTimeout(patience).Should(Receive(BeNil()))
+				Expect(completed.Load()).To(BeTrue())
+				gone()
+			},
+			Entry("on Squid", denc.Squid),
+			Entry("on Tentacle", denc.Tentacle),
+		)
+
+		// A write that lands between the removal and the read is in the entry
+		// the read answers, which is then judged by the head.
+		DescribeTable("keeps the entry of a write that lands before the read ends",
+			func(ctx SpecContext, r denc.Release) {
+				setUp(ctx, r)
+				removed := make(chan struct{})
+				at(removesHead, 1, func() { close(removed) })
+				_, release := heldRead()
+				done := deleting(ctx)
+				Eventually(removed).WithTimeout(patience).Should(BeClosed())
+				_, err := nullPut(ctx, "tag-w", "written", op.PutParams{})
+				Expect(err).To(MatchError(op.ErrSlowDown), "the removal's DEL is pending")
+				release()
+				Eventually(done).WithTimeout(patience).Should(Receive(BeNil()))
+				settle(s)
+				en, ok := instanceEntry()
+				Expect(ok).To(BeTrue(), "the write's entry")
+				Expect(en.Exists).To(BeTrue())
+				Expect(en.PendingMap).To(BeEmpty())
+				Expect(string(nullData())).To(Equal("written"))
+				Expect(records(ctx)).NotTo(BeEmpty(), "the version is recorded for the pass")
+			},
+			Entry("on Squid", denc.Squid),
+			Entry("on Tentacle", denc.Tentacle),
+		)
+
+		DescribeTable("ends before a removal that failed is answered",
+			func(ctx SpecContext, r denc.Release) {
+				setUp(ctx, r)
+				failed := make(chan struct{})
+				var canceled atomic.Bool
+				before(removesHead, 1, func() {
+					c.FailNextWrite(testDataPool, "", olhOID, syscall.EIO)
+					close(failed)
+				})
+				before(func(w *radosclient.WriteOp) bool { return callsMethod(w.Steps(), "bucket_complete_op") }, 1, func() { canceled.Store(true) })
+				_, release := heldRead()
+				done := deleting(ctx)
+				Eventually(failed).WithTimeout(patience).Should(BeClosed())
+				Consistently(func() bool { return canceled.Load() || len(done) > 0 }).WithTimeout(50*time.Millisecond).Should(BeFalse(),
+					"no cancel and no answer while the read is under way")
+				release()
+				Eventually(done).WithTimeout(patience).Should(Receive())
+				settle(s)
+				Expect(canceled.Load()).To(BeTrue())
+				Expect(pendingDels()).To(BeEmpty())
+			},
+			Entry("on Squid", denc.Squid),
+			Entry("on Tentacle", denc.Tentacle),
+		)
+
+		DescribeTable("leaves the read to the completion when it fails",
+			func(ctx SpecContext, r denc.Release) {
+				setUp(ctx, r)
+				failed := false
+				onReadBack(func() {
+					failed = true
+					c.FailNextRead(rookIndexPool, "", shard, syscall.EIO)
+				})
+				_, err := del(ctx, "null", op.DeleteParams{})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(failed).To(BeTrue())
+				gone()
+			},
+			Entry("on Squid", denc.Squid),
+			Entry("on Tentacle", denc.Tentacle),
+		)
+
+		DescribeTable("finishes the removal of a request that ended",
+			func(ctx SpecContext, r denc.Release) {
+				setUp(ctx, r)
+				rctx, cancel := context.WithCancel(ctx)
+				DeferCleanup(cancel)
+				reading, release := heldRead()
+				done := deleting(rctx)
+				Eventually(reading).WithTimeout(patience).Should(BeClosed())
+				cancel()
+				Consistently(done).WithTimeout(50*time.Millisecond).ShouldNot(Receive(), "no answer while the read is under way")
+				release()
+				Eventually(done).WithTimeout(patience).Should(Receive())
+				settle(s)
+				Expect(nullData()).To(BeNil())
+				Expect(pendingDels()).To(BeEmpty())
+				_, ok := instanceEntry()
+				Expect(ok).To(BeFalse(), "the completion went out after the request ended")
 			},
 			Entry("on Squid", denc.Squid),
 			Entry("on Tentacle", denc.Tentacle),

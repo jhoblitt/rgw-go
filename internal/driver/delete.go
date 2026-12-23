@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"sync"
 	"syscall"
 	"time"
 
@@ -170,7 +171,14 @@ func (s *Store) removeHeadFlagged(ctx context.Context, rec *op.BucketRecord, key
 		return op.FromRADOS(err, op.ScopeObject)
 	}
 	rgw.ObjRemove(w, headKeptAttrs(key), s.release)
+	// Every way on from the head op waits for the read: x is the read's until
+	// it ends, and no op outlives the removal.
+	var read sync.WaitGroup
+	if how.await && key.Instance == "" {
+		read.Go(func() { x.readBack(ctx) })
+	}
 	epoch, err := ref.pool.Write(ctx, ref.oid, w, radosclient.OpFlagFullTry)
+	read.Wait()
 	switch {
 	case errors.Is(err, radosclient.ErrTimedOut):
 		// "rgw can't determine whether or not the delete succeeded": the

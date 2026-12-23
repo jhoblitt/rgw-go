@@ -869,17 +869,22 @@ Every new entry adds its row to this table, in document order.
     the entry its completion made (`linkTransition` and `dropHeadless`,
     `internal/driver/put_versioned.go`).
   - Between two replays of one logged removal of the null version it can take
-    a later null write's entry. A replay that finds the data gone still
-    prepares and completes a DEL; that completion, stale behind the write's
-    ADD, leaves its older epoch on the entry, so the other replay's late DEL
-    applies and deletes the entry the write made, whose data is then in no
-    listing. Met on 2026-12-22 in a schedule of
-    `hack/olhsched/testdata/v43adv_a_test.go`, against the class as modelled
-    there and not on a cluster. A lifecycle pass therefore sends no removal of
-    null data that its read of the head found gone, whichever version's record
-    it acts on (`settleLogged` and `finishNullRemoval`,
-    `internal/driver/logged_removal.go`); a request's own replay still does,
-    as radosgw's does.
+    a later null write's entry, whose data is then in no listing. There are
+    two ways. A replay that finds the data gone still prepares and completes a
+    DEL; that completion, stale behind the write's ADD, leaves its older epoch
+    on the entry, and the other replay's late DEL applies. Or both replays
+    read the data, the write's head write refuses the second one's removal,
+    and its cancel leaves the entry at -1:0, over which the first one's late
+    DEL applies. Both were run on 2026-12-22 against the class as modelled in
+    rgw-go's emulator, on both releases, and the second on a v20.2.4 cluster
+    (`internal/driver/null_completion_integration_test.go`), with rgw-go's ops
+    in place of radosgw's; no radosgw was seen to lose a write so. rgw-go's
+    replays no longer meet either: the null version's DEL completion compares
+    the entry it was decided on, and a replay that finds the data gone sends
+    no removal (`internal/driver/null_completion.go`; `docs/differences.md`,
+    "A replay's removal of the null version ends on the index entry it
+    read"). radosgw's completions compare nothing, so its replays meet both,
+    against rgw-go's writes too.
 - **Upstream:** [#80894](https://tracker.ceph.com/issues/80894), filed
   2026-09-26 with the same analysis, both triggers and the regression from
   8b27472bbd8; its backports are tentacle and umbrella. Our

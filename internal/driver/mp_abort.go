@@ -799,10 +799,7 @@ func (x *indexOp) completeDelAsRead(ctx context.Context, bi rgw.BIEntry, mtime t
 // the class answered it, unchanged. An entry that changed since that read, or
 // an op no longer pending, wraps errNotRemovable.
 func (x *indexOp) completeAsRead(ctx context.Context, bi rgw.BIEntry, c rgw.CompleteOp) error {
-	err := x.guardedWrite(ctx, func(w *radosclient.WriteOp) {
-		w.OmapCmp(bi.Idx, radosclient.CmpEQ, bi.Data)
-		rgw.BucketCompleteOp(w, c, x.s.release)
-	})
+	err := x.completeComparing(ctx, []rgw.BIEntry{bi}, c)
 	switch {
 	case err == nil:
 		return nil
