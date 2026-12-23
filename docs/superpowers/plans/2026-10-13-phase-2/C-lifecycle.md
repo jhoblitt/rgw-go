@@ -1469,7 +1469,26 @@ Found by C18's second review on 2026-12-22 (F1), on the emulator, and numbered b
   no instance entry"), and DeleteBucket answers BucketNotEmpty (`checkBucketEmpty`). C18's delete
   leaves none where the key lists one version. What is left: radosgw's deletes, before C18 and
   after it, and C18's own on a key that lists two versions or whose version has an index op pending.
-- **Behaviour:** one op on the shard, behind the reshard guard, removes the list entry. It compares
+  C20's review found on 2026-12-23 what it does to a new version (F1): a PUT linked above such an
+  entry succeeds, and the delete of that version then answers 204 and leaves it stored, readable and
+  listed. C20's link takes the dead entries listed first off the list when it finds no OLH entry, 16
+  at most. It keeps the 17th as one stored and writes its instance entry again. If that one is dead
+  too, it is the key's latest version once the new one is deleted, and the key reads 404. Deleting
+  the 17th then takes it off the list, but its instance entry stays for good, marked as existing,
+  with no list entry and no data (C20's third review, R3-2). The header's count is right; by
+  reading, a reshard or a recount would count the entry. C20 does not remove a dead entry where the
+  OLH entry is there, as after a radosgw's first write, or where a reshard brings an entry back.
+  There a conditional write that another writer's version refuses cannot be unlinked either, and
+  answers 500.
+  A null write that cancels leaves such an entry too, where the key stores no null version: it
+  prepared on the plain entry, the first versioned link listed the null version, and the cancel took
+  its instance entry. The key's oldest version cannot be deleted then. It needs no lost OLH entry,
+  only a bucket whose versioning was set between the two writes (C20's fourth round, on the emulator,
+  both releases). C20's link leaves none where a null version is stored.
+- **Behaviour:** one op on the shard, behind the reshard guard, removes the list entry. No op takes
+  a version off the list whose data is still stored, or whose data could not be looked for: the
+  version's own object is read first, and only ENOENT lets the entry go. A version found stored has
+  its instance entry written again instead, as C20's link does. The op compares
   the list entry's bytes as read, the version's instance entry as absent, and the OLH entry as read,
   absent or not naming the version, and asserts the version the shard was read at. It runs:
   1. after a delete by version id whose replay removed a version over a stale listing;
@@ -1482,14 +1501,35 @@ Found by C18's second review on 2026-12-22 (F1), on the emulator, and numbered b
   2. No index op is pending on the version, which the instance entry's absence should show.
   3. The bucket's stats do not count list entries.
   4. On Tentacle a raw omap removal is not in the reshard log, so a reshard under way can bring the
-     entry back: that must be harmless, and the entry removable again.
-  5. The null version and the null delete marker, whose instance keys differ from a named one's.
+     entry back: that must be harmless, and the entry removable again. By reading, it is not harmless
+     after C20's link: the entry is back below the new version, whose delete then answers 204 and
+     removes nothing, where a first link at epoch 2 can go below it. The restored entry is lost the
+     same way.
+  5. The null version and the null delete marker, whose instance keys differ from a named one's. C20
+     removes a null version's list entry only where the null version is listed elsewhere, and never
+     calls a null dead: a write of one may be prepared on the plain entry, which a compare of the
+     instance entry does not see. C20's link now compares the plain entry too, so a null could be
+     judged as a named version is. Without that, a null write and the null's delete that both overlap
+     the first write after the loss leave the new version undeletable in 18 of 1,200 random
+     schedules, against 9 on main, where another version at the top is so in 380 (239 with C20).
+  6. A write whose prepared entry a listing has expired and whose object lands after the look. No
+     compare in the op sees it. Only a write that names an existing version id does it, and one that
+     then links is listed again. By reading, only one that dies between its object and its link stays
+     stored and unlisted, and before C20 that one stayed listed.
+  7. The instance entry C20's link wrote for a dead 17th entry goes with its list entry.
 - **Prior art:** `radosgw-admin bucket check orphan`, on Ceph's main since 2026-12-03
   ([ceph/ceph#67864](https://github.com/ceph/ceph/pull/67864)), removes such entries for an
   operator, and [ceph/ceph#73216](https://github.com/ceph/ceph/pull/73216), open, does it in the
   class. Read how each proves an entry orphaned.
+- **Reuse:** C20's `versionDead`, `readTop` and `anyLive` (`internal/driver/olh_heal.go`), which tell
+  a dead entry, with their limit of 16 objects looked for (`deadLooks`): one not looked for is not
+  dead. Its link removes and restores entries in this op's way, before the class's call, whose own
+  writes must stand.
 - **Specs:** on both releases: C18's spec "deletes a version it cannot repair, off the list too, and
   every later version after it", after radosgw's delete and on a key that listed two versions;
+  the delete of a version a PUT linked above a dead entry, the OLH entry there; C20's spec "never
+  answers a conditional write refused while its version stays listed", which then answers 412 with
+  nothing left;
   DeleteBucket after it; a PUT, a delete and a reshard at every step; an entry whose version is
   being linked is never removed.
 - **s3-tests (PP-19):** none: no client can cause the state.
@@ -1613,6 +1653,130 @@ before that fix merged (PP-12).
 - **Specs, on both releases:** for each lock, one that lands and answers ETIMEDOUT leaves the shard
   free for the next try; EBUSY and EEXIST send no unlock; two gc passes of one gateway on a shard.
 
+### Task C25: a write after a radosgw's first write to a key whose OLH entry was lost reads as written
+
+Found by C20's build and its review on 2026-12-23, on the emulator and on main's code, and
+numbered before C20 merged (PP-12). It loses the read of an acknowledged write, so it goes before
+C26 and other new work.
+
+- **Layer:** driver. **Cluster:** one driver integration spec, on both releases.
+- **Files:** `internal/driver/olh.go` (`setOLH`), `internal/driver/olh_heal.go` (`aboveLost`) and
+  their specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** the link of every versioned write. Adversarial review applies (PP-14).
+- **Why:** after a radosgw's failed clear the key has its OLH head, with its `olh.ver`, and no OLH
+  entry. When a radosgw writes the key first, the class makes the entry again at epoch 2, below
+  `olh.ver`. rgw-go's next link requires only that an entry is there, so it takes the class's next
+  epoch, 3, and the replay passes it over: the PUT answers success and the key reads 404, or an
+  older version. It took no race. On the emulator every state C20 covers but a delete marker's
+  write did it, on both releases, and the write after it read as written.
+- **Behaviour:** a named version's or named delete marker's link that leaves the entry at or below
+  the `olh.ver` the attempt read, or behind a version the key lists, still leaves the key reading as
+  the last write that answered success. A link whose epoch the caller gave is unchanged. A write to
+  a key whose entry is not behind sends the ops it sends today.
+- **To settle first:**
+  1. How a link learns that the entry is behind without a read on every PUT. The replay already
+     reads the entry's log, whose last epoch against the head's `olh.ver` shows it: the usual case is
+     3 against 3. The log does not show an entry behind only a version the key lists.
+  2. What is safe once the first link has landed: a second link of the same version above the
+     others, as `aboveLost` picks it, or a compare in the first link's op, which then lands once.
+  3. A radosgw whose first write is under way: its own replay, before and after rgw-go's link.
+  4. A conditional write, whose check compares its own epoch with the others listed.
+- **Prototype:** the review's, a second link at `aboveLost`'s epoch after one that landed, read as
+  written in every state on the emulator, but failed six specs on each release, the op count of a
+  whole key's PUT and four of lifecycle's among them; it is a direction, not the fix.
+- **Specs:** on both releases: a radosgw's first write, then rgw-go's, ids sorting before and
+  after, a data version and a delete marker; the radosgw's write stopped at every step; two rgw-go
+  writers at once; the ops of a whole key's PUT, unchanged.
+- **s3-tests (PP-19):** none: no client can cause the state.
+- **Exclusions and registry:** the differences entry of C20 and the rgw-go line of the registry
+  entry.
+- **Depends on:** C20. **PR:** one. **Brief:** about 35 lines.
+
+### Task C26: a key whose OLH entry was lost lists one latest version
+
+Found by C20's build and its review on 2026-12-23, on the emulator and on main's code, and
+numbered before C20 merged (PP-12).
+
+- **Layer:** driver. **Cluster:** one driver integration spec, on both releases.
+- **Files:** `internal/driver/olh_heal.go`, `internal/driver/olh.go` (`setOLH`) and their specs;
+  `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** the link of every versioned write. Adversarial review applies (PP-14).
+- **Why:** the class demotes the old current version only through the OLH entry. Once a clear has
+  taken the entry, the next link leaves the old version flagged current beside the new one, and
+  later writes do not correct it.
+  - **A named version.** ListObjects lists the key twice, and ListObjectVersions shows two latest
+    versions. After a delete marker the old version keeps its flag, so by reading the key still
+    lists as an object.
+  - **A null version or null delete marker** on a suspended bucket. Its link starts at epoch 2,
+    which C20 left as it was. The key reads as written, but the older version, at epoch 3 or 4, is
+    listed above it, and both are flagged current.
+  - **A key that lost its OLH head as well**, which C20 does not reach (its third review, R3-3; the
+    same on main). A key lists v2 and v1, its entry is gone, and either gateway deletes v2: the head
+    goes too, and the key reads 404 with v1 stored. The next PUT reads as written, but is listed at
+    epoch 2, below what is left of v2 at 3, and its delete returns the key to 404.
+- **Behaviour:** after a write that finds no OLH entry, whether the key has its OLH head or not, and
+  after the next write to a key already left so, one version is flagged current, it is listed first,
+  and it is the one the key reads as. No version is lost, and none that was deleted comes back. The
+  delete of the latest version leaves the key reading as the next one stored.
+- **To settle first:**
+  1. How the flag is cleared. The class has no call for it, and a link of the old version at its own
+     epoch resets no flag at either release, so what is left is a raw write of its instance and list
+     entries in the link's op, each compared as read. What Tentacle's reshard log misses of a raw
+     write (C21's question).
+  2. The null version's epoch. A null version linked above a lost null version makes the lost one
+     current again once it is deleted: C18's prototype failed the spec "deletes the null
+     version for good though a null write followed the loss", which stays as it is.
+  3. Whether a key left so by an earlier write is corrected at the next write, or only listed right.
+- **Specs:** on both releases: ListObjects and ListObjectVersions after a named version, a named
+  delete marker, a null version and a null delete marker, over one and over two versions listed,
+  then after the next write and after the delete of each; the same after the delete of the latest
+  version took the OLH head; a radosgw writing at every step.
+- **s3-tests (PP-19):** none: no client can cause the state.
+- **Exclusions and registry:** the differences entry of C20 and the rgw-go line of the registry
+  entry.
+- **Depends on:** C20; after C25, which changes the same link. **PR:** one, or one for the named
+  versions and one for the null ones. **Brief:** about 35 lines.
+
+### Task C27: a write whose OLH entry a radosgw's clear takes before its replay reads as written
+
+Found by C20's third review on 2026-12-23, on the emulator and on main's code, and numbered before
+C20 merged (PP-12). It loses the read of an acknowledged write, so it goes before C26, as C25 does.
+
+- **Layer:** driver. **Cluster:** one driver integration spec, on both releases.
+- **Files:** `internal/driver/olh.go` (`finishOLHModification`), `internal/driver/olh_heal.go`
+  (`healOLH`, `aboveLost`) and their specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** the link of every versioned write. Adversarial review applies (PP-14).
+- **Why:** a radosgw whose removal of the key's OLH head failed clears the key's OLH entry whatever
+  was linked since. When that clear lands between a write's link and its replay, the link's log is
+  gone with the entry, so the replay finds nothing and the write answers success. The OLH head still
+  names what it named before, and the key reads 404 or an older version.
+  - C18 repairs this only where the key lists the new version alone. With any other version listed,
+    the null one included, nothing is repaired. The key lists others when a second write landed
+    before the clear, or when an earlier clear left them.
+  - In 4,000 random schedules of a PUT beside a second such clear, on the emulator, the key read 404
+    after 267 PUTs that answered success before C20 and after 16 with it. With a null write beside
+    them it was 16 and 10. In 24 of the 26 left the new version could not be deleted by its id either.
+  - V49's guard does not reach it: it guards rgw-go's own clear, and this one is a radosgw's. With
+    V49 merged as it stood on 2026-12-23 every schedule ended as it did without.
+- **Behaviour:** a named version's or named delete marker's write that answers success after its
+  replay found the log gone leaves the key reading as that write, or as one that was linked after it.
+  A version a delete removed in between is not linked again.
+- **To settle first:**
+  1. What proves that the writer's own version is still the one to link. `healOLH` decides for any
+     request, from the index and the head alone. The writer knows more: its version, its op tag,
+     whose attr is still on the head, and that its link landed.
+  2. Whether C25's second link above a link that landed is the same op. If it is, the two are one task.
+  3. A third clear, after the second link.
+- **Specs:** on both releases, the clear held between the link and the replay: over one version, over
+  two, over a null version, after an earlier loss, for a delete marker and for a completion under a
+  condition; a delete of the new version, and another write, between the clear and the replay; the ops
+  of a write nothing races, unchanged.
+- **s3-tests (PP-19):** none: no client can cause the state.
+- **Exclusions and registry:** the differences entries of C18 and C20, and the rgw-go line of the
+  registry entry of radosgw's clear.
+- **Depends on:** C20, V49. It changes the same code as C25, so the two are never in work at once.
+  **PR:** one. **Brief:** about 35 lines.
+
 ## Order
 
 The owner asked for lifecycle early, so C6, C9 and C10a sit in the earliest waves their
@@ -1638,6 +1802,9 @@ dependencies allow; none of them waits on versioning.
 | sweep | C16 | C17, which changes the same file; C10b and C11 are on main. It merges apart from V27 and V28, which change it too |
 | sweep | C23 | C16, V43 and V44 |
 | sweep | C24 | nothing open |
+| sweep, ahead of C26 and other new work | C25 | C20. It loses the read of an acknowledged write |
+| sweep, beside C25 but not at once | C27 | C20 and V49. It loses the read of an acknowledged write too |
+| sweep | C26 | C20 and C25, which changes the same link |
 
 - C12 and C13 are this unit's cluster tasks. They run one at a time with every other unit's
   cluster tasks, and C12's recordings land one at a time through the controller. C12 (b) can
