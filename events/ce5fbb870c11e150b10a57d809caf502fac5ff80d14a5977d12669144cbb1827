@@ -1,0 +1,1 @@
+{"v":2,"task":"T-gate","kind":"depended","actor":"phase2-controller","reason":"phase 2 defect found by C20's review","dependencies":["C26"],"parent":"c1926d8118d14cf1ee409390043ee6fea2e07aa9"}
