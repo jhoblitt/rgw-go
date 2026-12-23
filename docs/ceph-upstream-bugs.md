@@ -39963,7 +39963,8 @@ Every new entry adds its row to this table, in document order.
     handlers. A signed `If-None-Match: *` followed by a blank continuation
     line, which is one space or a space and a tab, or by spaces on its own
     line, over an existing object, is answered 412 on both releases, and the
-    object is unchanged (raw-socket probe, 2026-12-22).
+    object is unchanged (raw-socket probe, 2026-12-22). It is answered so too
+    where the header is not signed, under SigV2 and without a signature.
   - A percent-encoded space is no white space to `trim_all`, so a value that
     encodes its spaces has a canonical form of its own.
   - The HTTP frontend's parser leaves a run inside a value as sent. With the

@@ -1,17 +1,14 @@
 package auth_test
 
 import (
-	"bufio"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -30,6 +27,20 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/tags"
 )
 
+// presignedURL is the URL that presigns req for the user id over every header
+// it carries, none of them moved into the query.
+func presignedURL(ctx context.Context, req *http.Request, id string) string {
+	GinkgoHelper()
+	q := req.URL.Query()
+	q.Set("X-Amz-Expires", "300")
+	req.URL.RawQuery = q.Encode()
+	creds := aws.Credentials{AccessKeyID: accessKeyOf(id), SecretAccessKey: secretOf(id)}
+	signer := v4.NewSigner(func(o *v4.SignerOptions) { o.DisableURIPathEscaping, o.DisableHeaderHoisting = true, true })
+	u, _, err := signer.PresignHTTP(ctx, creds, req, "UNSIGNED-PAYLOAD", "s3", "us-east-1", fixedNow())
+	Expect(err).NotTo(HaveOccurred())
+	return u
+}
+
 // sentPut is a PUT of target as alice whose signature, by header or
 // presigned, is over name: signed, and which carries the values sent under
 // name instead, in order.
@@ -37,14 +48,7 @@ func sentPut(ctx context.Context, presigned bool, target, body, name, signed str
 	req := newBodyRequest(ctx, http.MethodPut, "http://s3.example.com"+target, body)
 	req.Header.Set(name, signed)
 	if presigned {
-		q := req.URL.Query()
-		q.Set("X-Amz-Expires", "300")
-		req.URL.RawQuery = q.Encode()
-		creds := aws.Credentials{AccessKeyID: accessKeyOf("alice"), SecretAccessKey: secretOf("alice")}
-		signer := v4.NewSigner(func(o *v4.SignerOptions) { o.DisableURIPathEscaping, o.DisableHeaderHoisting = true, true })
-		u, _, err := signer.PresignHTTP(ctx, creds, req, "UNSIGNED-PAYLOAD", "s3", "us-east-1", fixedNow())
-		Expect(err).NotTo(HaveOccurred())
-		req = newBodyRequest(ctx, http.MethodPut, u, body)
+		req = newBodyRequest(ctx, http.MethodPut, presignedURL(ctx, req, "alice"), body)
 	} else {
 		signedAs(ctx, req, "alice")
 	}
@@ -364,7 +368,9 @@ var _ = Describe("a signed header whose signature folds its white space", func()
 		Entry("a date that begins with a day's name", "If-Modified-Since", "Sun Nov 6 08:49:37 1994", "Sun Nov  6 08:49:37 1994"),
 	)
 
-	It("replaces no object where a signed If-None-Match of * is sent with a space after it", func(ctx SpecContext) {
+	// The frontend trims the space before the verifier has the value, so this
+	// one refusal stands behind that trim.
+	It("replaces no object where a signed If-None-Match of * reaches the verifier with a space after it", func(ctx SpecContext) {
 		for _, g := range gateways {
 			for _, c := range []struct {
 				sent string
@@ -384,7 +390,7 @@ var _ = Describe("a signed header whose signature folds its white space", func()
 
 	It("is served as sent in a condition the request does not sign", func(ctx SpecContext) {
 		for _, g := range gateways {
-			for name, sent := range map[string]string{"If-None-Match": "* ", "Range": "bytes=0- ", "Origin": "a  b"} {
+			for name, sent := range map[string]string{"If-None-Match": `"a",  "b"`, "Range": "bytes=0-1,  3-4", "Origin": "a  b"} {
 				stub(g, name)
 				g.ran = nil
 				req := signedAs(ctx, newBodyRequest(ctx, http.MethodPut, "http://s3.example.com/b/k", "x"), "alice")
@@ -432,52 +438,35 @@ var _ = Describe("a signed header whose signature folds its white space", func()
 		}
 	})
 
-	// net/http strips the white space around a value, but joins a
-	// continuation line with a space after it, so one that is blank leaves a
-	// value ending in a space, which the canonical headers trim.
-	It("is refused where continuation lines give it a trailing space or a run", func(ctx SpecContext) {
+	// The frontend trims a value's ends, whatever lines it was sent on, and
+	// net/http joins two lines with one space, a blank line between them with
+	// one more.
+	It("is refused where continuation lines give it a run, and served trimmed where they end it in white space", func(ctx SpecContext) {
 		for _, g := range gateways {
 			stub(g, "X-Amz-Copy-Source")
-			srv := httptest.NewServer(g.h)
-			DeferCleanup(srv.Close)
-			for lines, served := range map[string]bool{
-				"/b/a b":               true,
-				" \t/b/a b \t":         true,
-				"/b/a\r\n b":           true,
-				"/b/a b\r\n \r\n":      false,
-				"/b/a b\r\n\t\r\n":     false,
-				"/b/a\r\n \r\n b\r\n ": false,
+			c := throughFrontend(ctx, g.h)
+			served := 0
+			for lines, want := range map[string]int{
+				"/b/a b":                http.StatusNoContent,
+				" \t/b/a b \t":          http.StatusNoContent,
+				"/b/a\r\n b":            http.StatusNoContent,
+				"/b/a b\r\n ":           http.StatusNoContent,
+				"/b/a b\r\n\t\r\n ":     http.StatusNoContent,
+				"/b/a\r\n b\r\n \t":     http.StatusNoContent,
+				"/b/a\r\n \r\n b":       http.StatusBadRequest,
+				"/b/a\r\n \r\n b\r\n ":  http.StatusBadRequest,
+				"/b/a  b\r\n ":          http.StatusBadRequest,
+				"/b/a \t\r\n b\r\n\t c": http.StatusForbidden,
 			} {
 				req := sentPut(ctx, false, "/b/k", "", "X-Amz-Copy-Source", "/b/a b", "/b/a b")
-				var head strings.Builder
-				fmt.Fprintf(&head, "PUT /b/k HTTP/1.1\r\nHost: s3.example.com\r\nConnection: close\r\nX-Amz-Copy-Source:%s\r\n", strings.TrimSuffix(lines, "\r\n"))
-				for _, name := range slices.Sorted(func(yield func(string) bool) {
-					for name := range req.Header {
-						if name != "X-Amz-Copy-Source" && !yield(name) {
-							return
-						}
-					}
-				}) {
-					fmt.Fprintf(&head, "%s: %s\r\n", name, req.Header.Get(name))
+				code, body := c.send(ctx, req, map[string]string{"X-Amz-Copy-Source": lines})
+				Expect(code).To(Equal(want), "%s %q: %s", g.rel, lines, body)
+				if want == http.StatusNoContent {
+					served++
 				}
-				conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
-				Expect(err).NotTo(HaveOccurred())
-				_, err = io.WriteString(conn, head.String()+"\r\n")
-				Expect(err).NotTo(HaveOccurred())
-				res, err := http.ReadResponse(bufio.NewReader(conn), nil)
-				Expect(err).NotTo(HaveOccurred())
-				body, err := io.ReadAll(res.Body)
-				Expect(err).NotTo(HaveOccurred())
-				Expect(res.Body.Close()).To(Succeed())
-				Expect(conn.Close()).To(Succeed())
-				want := http.StatusBadRequest
-				if served {
-					want = http.StatusNoContent
-				}
-				Expect(res.StatusCode).To(Equal(want), "%s %q: %s", g.rel, lines, body)
 			}
 			Expect(g.ran).To(HaveEach("/b/a b"))
-			Expect(g.ran).To(HaveLen(3))
+			Expect(g.ran).To(HaveLen(served))
 		}
 	})
 

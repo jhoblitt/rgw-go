@@ -4406,10 +4406,9 @@ crypto/tls and net/url ones go1.27.1's.
     header is not decoded; a grantee whose id holds a run can be named in an
     ACL document in the body.
   - The value judged is a repeated header's last, the one both the signature
-    and the handlers take. Its end counts as well as its inside: net/http
-    strips the white space around a value, but a blank continuation line after
-    it leaves the value ending in a space. radosgw's frontend drops that space
-    too, so it serves such a value trimmed where rgw-go refuses it.
+    and the handlers take. White space at its ends is never the reason: the
+    frontend trims it before the signature is checked, as radosgw's does (the
+    next entry), so a value signed without it is served.
   - These headers are served with such a value:
     - `x-amz-meta-*`, which is stored and returned as sent, as on radosgw. A
       run there is text its client means to keep, and it chooses nothing. The
@@ -4431,14 +4430,11 @@ crypto/tls and net/url ones go1.27.1's.
     browser upload's policy signs no header, so none of them is refused.
   - Outside `x-amz-` a SigV4 signature need not cover a header, and an
     unsigned one is served whatever it holds. One the request does sign is
-    refused alike where its value decides something. In rgw-go a signed
-    `If-None-Match: *` that ends in a space would be no wildcard and would
-    replace an existing object; radosgw answers it 412, its frontend having
-    dropped the space:
+    refused alike where its value decides something:
     - `If-Match`, `If-None-Match`, `If-Modified-Since` and
       `If-Unmodified-Since`, the last two but in a form that begins with a
       day's name;
-    - `Range`, where a space after an open range's `-` is read as the end 0;
+    - `Range`;
     - `Origin` and `Access-Control-Request-Method`, which a CORS rule
       compares whole;
     - `X-Forwarded-Proto` and `X-Forwarded-For`, which a policy's
@@ -4446,11 +4442,6 @@ crypto/tls and net/url ones go1.27.1's.
     - `Referer`, since a run would take a request past a `StringEquals` Deny
       on `aws:Referer`. A URI holds no raw space, so no correct client is
       refused.
-  - A value that ends in a blank continuation line keeps its space in rgw-go,
-    so an `If-None-Match: *` sent that way unsigned, or under SigV2, which
-    does not sign it, does not match `*` and an existing object is replaced;
-    plan task F56 changes that. radosgw answered 412 to the signed SigV4
-    form, the only one run there.
   - These are served as sent though signed, so white space in them stays
     unsigned, a run inside the value as on radosgw:
     - `Content-Type`, `Cache-Control`, `Content-Disposition`,
@@ -4477,6 +4468,41 @@ crypto/tls and net/url ones go1.27.1's.
     the other sorts first, no checksum at all. The last two are answered `400
     BadDigest` and nothing is stored, since no checksum equals such a value
     and a listed one that is absent is refused.
+- **A header value sent on more than one line.** A line that begins with a
+  space or a tab continues the value of the line before it (RFC 9112 §5.2).
+  Both gateways join the lines with a space and trim the spaces and tabs at
+  the value's ends, so a value that a blank continuation line follows, such as
+  the `*` of an `If-None-Match: *`, reads as it does without the line. radosgw's
+  parser trims so
+  ([basic_parser.ipp:21-47](https://github.com/boostorg/beast/blob/boost-1.82.0/include/boost/beast/http/detail/basic_parser.ipp#L21-L47),
+  [basic_parser.ipp:21-47](https://github.com/boostorg/beast/blob/boost-1.87.0/include/boost/beast/http/detail/basic_parser.ipp#L21-L47)),
+  and rgw-go's frontend trims what net/http leaves, before the signature is
+  checked (`internal/frontend/headerend.go`). A SigV2 signature over a value
+  that ends in a space is therefore refused 403 by both. RFC 9112
+  forbids a sender to fold a value so. The two differ in these requests,
+  radosgw's answers being from runs on v19.2.7 and v20.2.4:
+  - A blank line between two others adds nothing in radosgw, which reads `a`,
+    a blank line and `b` as `a b`
+    ([basic_parser.ipp:652-660](https://github.com/boostorg/beast/blob/boost-1.82.0/include/boost/beast/http/detail/basic_parser.ipp#L652-L660),
+    [basic_parser.ipp:618-626](https://github.com/boostorg/beast/blob/boost-1.87.0/include/boost/beast/http/detail/basic_parser.ipp#L618-L626)).
+    In rgw-go it adds a space, since net/http joins it as any other
+    ([reader.go:175-186](https://github.com/golang/go/blob/go1.27.4/src/net/textproto/reader.go#L175-L186)),
+    so the value reads `a  b`: a SigV2 signature over `a b` is refused 403,
+    and a SigV4 one 400 where the entry above holds the header to one value.
+  - A value of more than one line that is longer than 4096 bytes once joined is
+    400 in radosgw
+    ([basic_parser.ipp:653-660](https://github.com/boostorg/beast/blob/boost-1.82.0/include/boost/beast/http/detail/basic_parser.ipp#L653-L660),
+    [basic_parser.ipp:619-626](https://github.com/boostorg/beast/blob/boost-1.87.0/include/boost/beast/http/detail/basic_parser.ipp#L619-L626)),
+    and served by rgw-go up to the size of the whole header.
+  - net/http reads some headers itself, before the trim. A `Content-Length`
+    and an `Expect: 100-continue` that a blank line follows are taken alike by
+    both gateways. A `Host` is answered 400, and a `Transfer-Encoding: chunked`
+    501, by rgw-go, where radosgw serves both requests. An HTTP/1.0 request's
+    Transfer-Encoding is ignored with a blank line or without, as "A request
+    that names two framings is served, and ends its connection" says. A
+    `Pragma: no-cache` without a `Cache-Control` has net/http add
+    `Cache-Control: no-cache`, which radosgw does not do and plan task F32
+    records; with a blank line behind it, it adds none, as radosgw.
 - **Expectations other than 100-continue.** net/http answers `417
   Expectation Failed`, with `Connection: close`, no body and before any
   handler runs, a request whose `Expect` holds anything but a

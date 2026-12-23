@@ -97,8 +97,9 @@ func collapseSpace(s string) string {
 }
 
 // decidingHeaders are the headers outside x-amz- held to foldedInSignature's
-// rule: a run of white space, or a space at the end, has a handler or the
-// authorizer decide otherwise.
+// rule: a run of white space has a handler or the authorizer decide otherwise,
+// or a space at the end would, had the frontend not trimmed it
+// (internal/frontend/headerend.go).
 var decidingHeaders = map[string]bool{
 	// "*" with a space after it is no wildcard, and a date's fraction is
 	// scaled by the white space in it.
