@@ -1,0 +1,1 @@
+{"v":2,"task":"T-gate","kind":"depended","actor":"phase2-controller","reason":"every phase 2 task comes before the gate","dependencies":["WP-52","S38"],"parent":"54cab8731c00d4a5bf65d4ee7f2366bc932c25a8"}
