@@ -615,6 +615,7 @@ its checks against the source at a named tag.
 | [radosgw answers 200 to an overwrite it dropped for an attribute write of the old object](#radosgw-answers-200-to-an-overwrite-it-dropped-for-an-attribute-write-of-the-old-object) | [#83523](https://tracker.ceph.com/issues/83523) | [ceph/ceph#74317](https://github.com/ceph/ceph/pull/74317) |  |
 | [radosgw's UploadPart and UploadPartCopy take an ACL header](#radosgws-uploadpart-and-uploadpartcopy-take-an-acl-header) | none | none | ✓ |
 | [radosgw's bucket purge leaves the objects of a version whose removal a gateway did not finish](#radosgws-bucket-purge-leaves-the-objects-of-a-version-whose-removal-a-gateway-did-not-finish) | none | none | ✓ |
+| [radosgw's listing repair of a key's plain entry lands after a delete and overwrites the version marker](#radosgws-listing-repair-of-a-keys-plain-entry-lands-after-a-delete-and-overwrites-the-version-marker) | [#81603](https://tracker.ceph.com/issues/81603) | [ceph/ceph#72554](https://github.com/ceph/ceph/pull/72554) |  |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -40234,3 +40235,80 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** none: unreproduced on a running release.
 - **Found:** plan task F53, looking for radosgw's form of rgw-go's own defect,
   2026-12-22.
+
+## radosgw's listing repair of a key's plain entry lands after a delete and overwrites the version marker
+
+- **Kind:** defect, data corruption (the bucket index): a deleted key is listed
+  again, with no data. Not security-relevant: the bucket is suspended, which one
+  with object lock cannot be, only the key's own entry is changed, and the stats
+  gain phantom usage alone. Seen on rgw-go's emulator, whose class follows the
+  source, not on a cluster.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - A listing that finds a plain entry with a pending op reads the key's head
+    and, when it is there, encodes an update that lists the key
+    ([rgw_rados.cc:10663-10667](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L10663-L10667),
+    [rgw_rados.cc:11391-11395](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L11391-L11395)).
+    The ordered and the unordered listing send it in the background and never
+    learn when it lands
+    ([rgw_rados.cc:10098](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L10098),
+    [rgw_rados.cc:10824](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L10824);
+    [rgw_rados.cc:10334](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L10334),
+    [rgw_rados.cc:11062](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L11062)).
+  - The first link of a key that has no OLH, or the unlink of its null version,
+    moves the plain entry to the null version's own keys and writes a version
+    marker in its place
+    ([cls_rgw.cc:1587-1635](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1587-L1635),
+    [cls_rgw.cc:1715-1763](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1715-L1763)).
+    The marker is a new entry with only its key and flag set
+    ([cls_rgw.cc:1568-1579](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1568-L1579),
+    [cls_rgw.cc:1695-1707](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1695-L1707)),
+    so its index version is 0 and it has no pending op.
+  - `dir_suggest_changes` refuses a change whose index version is below the
+    stored entry's, and one whose stored entry has a pending op
+    ([cls_rgw.cc:2309-2316](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L2309-L2316),
+    [cls_rgw.cc:2479-2486](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2479-L2486)).
+    Neither test refuses a change over the marker, and nothing tests its flag, so
+    the update is counted in the bucket's stats and written over it
+    ([cls_rgw.cc:2356-2374](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L2356-L2374),
+    [cls_rgw.cc:2526-2542](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2526-L2542)).
+    The guard on the index version stops a suggestion that a completion
+    overtook; a marker has lost the version the plain entry had.
+  - The clear of the key's OLH then leaves the entry, since it removes only a
+    marker ([cls_rgw.cc:2178-2181](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L2178-L2181),
+    [cls_rgw.cc:2343-2346](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2343-L2346)).
+  - "[radosgw's listing repair of a null version's list entry overwrites or removes the key's version marker](#radosgws-listing-repair-of-a-null-versions-list-entry-overwrites-or-removes-the-keys-version-marker)"
+    is the same overwrite by a suggestion made from the wrong entry. Here the
+    entry is the right one when the listing reads it, and the change is late.
+- **Trigger:** on a suspended bucket, a key with no OLH: a new one, or one from
+  before versioning.
+  1. A PUT prepares the plain entry and writes the head.
+  2. A listing finds the pending op and the head, and sends the update.
+  3. A DELETE of the version `null` unlinks it, which writes the marker, and
+     removes the head. The purge of a bucket deletes what it has just listed, so
+     it is both the listing and the delete.
+  4. The update lands.
+
+  A suspended bucket's DELETE without a version writes the marker too, and a
+  removal suggested before the PUT wrote its head removes it: both by reading.
+- **Impact:** ListObjects and ListObjectVersions show the key, its version
+  `null`, with the size and ETag of the object that was deleted, and a GET
+  answers 404. The bucket's stats count it, and a bucket delete that checks for
+  emptiness refuses the bucket. The run stops at the listed key, so what a later
+  PUT or DELETE makes of the entry is not shown.
+- **Releases:** v19.2.7 and v20.2.4.
+- **rgw-go:** reproduces it as the sender of the late update, and by reading its
+  delete is as open to another gateway's. On its emulator a purge run at each write of a new
+  key's PUT left the key listed in 3 of 64 runs of the test. Plan task V53
+  carries what rgw-go can do.
+- **Upstream:** [#81603](https://tracker.ceph.com/issues/81603) (Fix Under
+  Review) reports the overwrite for the list entries that racing PUTs and
+  DELETEs orphan, not for a late suggestion. Its fix,
+  [ceph/ceph#72554](https://github.com/ceph/ceph/pull/72554), approved and open
+  on 2026-12-22, has the class skip a suggestion whose stored entry is a version
+  marker, which by reading covers this trigger too. The late suggestion's older
+  form, a removal that lands after the write's completion, is
+  [#24744](https://tracker.ceph.com/issues/24744) and
+  [#54528](https://tracker.ceph.com/issues/54528), which the test of the index
+  version closed ([ceph/ceph#45345](https://github.com/ceph/ceph/pull/45345)).
+  We have filed nothing.
+- **Found:** plan task F53, by its spec of a purge that meets a PUT, 2026-12-22.
