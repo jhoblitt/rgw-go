@@ -2476,6 +2476,173 @@ Proposed by WP-14, and added to phase 2 by the owner on 2026-12-23. WP-51 is num
   line becomes "differs". Announce the difference to the rgw-rs session.
 - **Depends on:** WP-14. **PR:** one. **Brief:** about 30 lines.
 
+### Task WP-54: a completed object names every part it was completed with
+
+Numbered on 2026-12-23 from WP-42's review. WP-51 and WP-53 are numbered on other branches.
+
+- **Layer:** meta, driver; integration. **Cluster:** yes, both releases.
+- **Files:** `Manifest.Append` (`internal/meta/manifest_multipart.go`) and, beside it, the corrected
+  view of a stored manifest; `decodeState` (`internal/driver/stat.go`); `sameCompletion`
+  (`internal/driver/mp_complete.go`); `namesData` (`internal/driver/headwrite.go`);
+  `internal/driver/mp_cleanup.go` as far as behaviour 5 needs; their specs; `test/integration/`; the
+  s3-tests pin; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: what a completion acknowledges, and which objects a delete frees.
+- **Why:** CompleteMultipartUpload answers 200 for an object that cannot be read. rgw-go mirrors
+  radosgw here (registry, "radosgw's CompleteMultipartUpload loses a part after a gap in the part
+  numbers when the first part was sent again").
+  - **The names.** The first upload of any part is written under the upload's own prefix,
+    `<key>.<upload id>`. A part whose first object is already there, as after a client's retry, is
+    written under a random prefix of its own. The object's prefix is its lowest part's, and a part
+    under another prefix needs that prefix as its rule's override.
+  - **The fault.** A part that has the size, the stripe size and the prefix of the part before it,
+    but not the next number, starts a rule without an override
+    ([rgw_obj_manifest.cc:106-114](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_obj_manifest.cc#L106-L114),
+    [rgw_obj_manifest.cc:106-114](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_obj_manifest.cc#L106-L114)).
+    That is wrong when the prefix both share is itself an override.
+  - **The trigger, run on the emulator at both releases:** parts of 5 MiB, part 1 sent twice, then
+    parts 2 and 4 once. The object names part 4 under part 1's random prefix, where nothing is
+    stored. The completion answers 200, and a GET breaks off at part 4.
+- **Which uploads lose a part.** All of these must hold: the lowest part's current upload is not its
+  first; two parts that follow each other in the list were each sent once; their numbers leave a
+  gap; their stored sizes and their stripe sizes are equal; and the first of the two is itself named
+  right. The second is then lost. R marks a part sent again; parts are of 5 MiB unless it says
+  otherwise.
+
+  | Parts | Lost |
+  |---|---|
+  | 1R, 2, 4 | 4 |
+  | 1R, 2, 3, 5 | 5 |
+  | 3R, 5, 9 | 9: the lowest part need not be 1 |
+  | 1R, 2, 4, 5 | 4 alone |
+  | 1R, 2, 4, 6, 8 | 4 and 8: of a run of gaps, every second part |
+  | 1R, 2, 3: no gap | none |
+  | 1R, 3 | none: the prefixes differ |
+  | 1R, 2R, 4 and 1R, 2, 4R: a part beside the gap was sent again too | none |
+  | 1, 2, 4 and 1, 2R, 4: the lowest part was sent once | none |
+  | 1R, 2, 4 with part 4 of 6 MiB, of 3 MiB or empty | none: the sizes differ |
+  | 1R empty, 2, 4: only with `rgw_multipart_min_part_size` 0 | 4 |
+  | 1R, 2, 3 empty, 5: only with `rgw_multipart_min_part_size` 0 | none |
+
+  An empty part has no byte to lose. The size is the stored one, so parts that compress to different
+  sizes are safe, and parts of different sizes that compress to one are not. The rule was checked on
+  `Append` itself over all 230,800 uploads of up to four parts, sent once or again, of 0, 5, 6 or
+  8 MiB, numbered in steps of up to 3: 6,768 lose a part, each by this rule.
+- **Decision, a new object.** The rule that starts after a gap gets the part's prefix as its
+  override whenever that is not the object's prefix, as the rule after a change of size does already
+  ([rgw_obj_manifest.cc:85-104](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_obj_manifest.cc#L85-L104),
+  [rgw_obj_manifest.cc:85-104](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_obj_manifest.cc#L85-L104)).
+  Every radosgw at v19.2.7 and v20.2.4 reads that form right:
+  - Its iterator, which every reader of the data and the GC chain use, takes the override of the
+    rule it stands on, whatever the rules beside it hold
+    ([rgw_obj_manifest.cc:64-89](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_obj_manifest.cc#L64-L89),
+    [rgw_obj_manifest.cc:64-89](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_obj_manifest.cc#L64-L89);
+    [rgw_obj_manifest.cc:130-173](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_obj_manifest.cc#L130-L173),
+    [rgw_obj_manifest.cc:130-173](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_obj_manifest.cc#L130-L173);
+    [rgw_obj_manifest.cc:209-245](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_obj_manifest.cc#L209-L245),
+    [rgw_obj_manifest.cc:209-245](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_obj_manifest.cc#L209-L245)).
+  - It is a form radosgw writes itself: for 1R, 2, 4 with parts 2 and 4 of different sizes, its own
+    `append` writes two rules in a row with the same override and a gap between them.
+  - That is read from the source. The cluster specs below are what shows it.
+
+  Turned down:
+  - Refusing the completion: Amazon S3 allows gaps in an upload without checksums
+    ([mpuoverview.html](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html), read on
+    2026-12-23), and the parts are whole.
+  - One rule across the gap: a rule counts its parts up by one, so it cannot skip a number.
+  - The upload's own prefix as the object's, with the override on part 1: it changes the manifest of
+    every upload whose first part was sent again, which radosgw writes right today.
+  - An explicit manifest, radosgw's older form: it holds no part numbers, so `partNumber` reads and
+    GetObjectAttributes lose the parts.
+  - Writing the part again under the name the object gives: it doubles the I/O, for a name that is
+    wrong.
+- **Decision, an object already stored.** rgw-go reads it whole. The part's data is there, and the
+  manifest alone says where, with no extra operation:
+  - A random prefix belongs to one upload of one part, so when the object's prefix is random, only
+    the lowest part can be under it. Any later rule without an override is misnamed.
+  - The misnamed part shares the prefix of the rule before it, which is that rule's override. That
+    is the only way `append` makes such a rule, in every release since v0.81, the first with
+    overrides. Before v9.0.1 it did so without a gap too
+    ([#11622](https://tracker.ceph.com/issues/11622)), and the same rule reads those objects.
+  - The two kinds of prefix tell themselves apart. After its last dot, an upload id starts with
+    `2~`, or `2/` in the oldest, and the random part holds neither character
+    ([rgw_multi.h:15-16](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_multi.h#L15-L16),
+    [rgw_multi.h:15-16](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_multi.h#L15-L16);
+    [random_string.cc:45-51](https://github.com/ceph/ceph/blob/v19.2.7/src/common/random_string.cc#L45-L51),
+    [random_string.cc:45-51](https://github.com/ceph/ceph/blob/v20.2.4/src/common/random_string.cc#L45-L51)).
+  - The names matter: 1, 2R, 4 has the same rules and is right. A manifest that fits neither kind is
+    left as it is stored.
+
+  | On such an object | radosgw, by its source, and rgw-go today | rgw-go after this task |
+  |---|---|---|
+  | read | breaks off at the lost part | whole |
+  | copy that shares the tails | fails: a reference on an object that does not exist | the copy names every part, for a radosgw too |
+  | copy onto itself | succeeds and stores the wrong manifest again | stores the right one, which repairs the object for a radosgw |
+  | copy that streams, lifecycle transition | fails at the lost part | whole, stored anew |
+  | delete, overwrite, expiration | queues names that do not exist; the part's stripes stay, listed and counted nowhere | frees them |
+
+  Turned down: leaving it unreadable, when the gateway can tell where the data is; asking RADOS
+  which name exists, which costs every such read, copy and delete operations; storing the correction
+  from a read, which must not write. A radosgw still cannot read the object until rgw-go copies it.
+- **Behaviour:**
+  1. After a 200, the object's manifest names each part's own objects, in order, whatever was sent
+     again, skipped, empty or of another size.
+  2. Where radosgw's `append` names every part right, the stored manifest stays byte for byte
+     radosgw's. The one exception is an empty part after a gap, where the rule's override changes
+     and no byte moves.
+  3. An object stored with the wrong manifest, by a radosgw or an earlier rgw-go, is read whole, and
+     the table's last column holds.
+  4. Where the lost part's stripes are gone, as after an orphan clean-up, a read fails as today.
+  5. A completion, a retry or an abort that meets such an object knows the misnamed part as one the
+     object names, and keeps it. WP-42 matches the parts an object names by prefix and number, so it
+     has to handle a misnamed part by itself; once the view is corrected that handling goes.
+  6. No request costs an operation more.
+- **Seams:**
+  1. The correction is a pure function of a manifest, in `internal/meta`. The codec does not apply
+     it: what decodes must encode back to the same bytes.
+  2. It is applied where a head's attrs become its state, so every op sees one view. An op that
+     corrected its own copy of the manifest could free what another op still reads.
+  3. The stored attr stays as read, since a head write's compare is made against it. A head written
+     from a state encodes the corrected manifest, never the raw attr.
+  4. Whether two manifests are the same object is decided by the parts they name, not by their rules
+     or their bytes. A radosgw's completion of 1R, 2, 4, 5 stores four rules where rgw-go's now
+     stores three. With `sameCompletion` left as it is, rgw-go would refuse to finish that upload.
+     With `namesData` left as it is, a completion that lost its race to that head would write over
+     it and queue the parts its own head names.
+- **Specs** in `internal/meta`, which need no store: the table above, by name; every upload of up to
+  four parts, whose object must name the parts' own stripes in order; the manifest radosgw stores
+  for each, corrected; and every right one, among them 1, 2R, 4, an appended object's, an explicit
+  one and one that is not a multipart object's, returned unchanged.
+- **Specs on a cluster,** both releases, in `test/integration/`. Nothing is added to the emulator,
+  which T-12 removes:
+  1. rgw-go completes 1R, 2, 4 and 1R, 2, 4, 5, 7. rgw-go and radosgw each read the object whole, by
+     a range across each edge of each part, and by part number, and radosgw's `bucket radoslist`
+     names every object stored for it.
+  2. The parts of one upload are sent through both gateways in turn, each sending part 1 once.
+  3. A radosgw completes the same uploads. Its own GET fails, which moves the registry entry from
+     "by source" to reproduced; if it does not fail, the task stops and the entry is wrong. rgw-go
+     reads the object whole.
+  4. rgw-go copies the object of 3 to another key and onto itself, and a radosgw reads both.
+  5. rgw-go deletes and overwrites the object of 3, and a radosgw the object of 1. After the GC,
+     nothing of the upload is left in the pool.
+  6. rgw-go's retry and abort of a completion of each gateway that stopped before the meta object
+     went, then the GC and a read. T-12's plan says how a spec stops a gateway; only this one waits
+     for it.
+- **Deliberate breaks:** the override left out after a gap, and given to a part under the object's
+  own prefix too; the correction made whatever the object's prefix, and left out of the delete; the
+  two manifests compared by rules, and by bytes.
+- **s3-tests (PP-19):** a test merged into `jhoblitt/ceph`'s `rgw-go-s3tests`: part 1 sent twice,
+  parts 2, 4, 5 and 7 of the same size, a completion, and the body read back whole and by ranges;
+  and the same upload with no part sent again. `test_multipart_upload_resend_part` sends the first
+  part again without a gap, so it does not meet the fault. The client sends no checksum, since
+  Amazon S3 takes a gap only for an upload without one (the page above). The task moves the pin,
+  with a known-differences line on each release, whose radosgw should answer 200 and fail the read.
+- **Exclusions and registry:** `docs/differences.md`, two entries: a completed object names a part
+  after a gap under its own prefix; and an object whose manifest misnames a part is read, copied and
+  deleted whole, `?layout` showing the corrected names. rgw-rs gets both. The registry entry's
+  **rgw-go** line becomes "differs", and it gains what the cluster showed.
+- **Depends on:** WP-42 merged, which changes the same matching of parts. Before other new work.
+  **PR:** one. **Brief:** about 35 lines.
+
 ## Order
 
 Everything starts after the index's deferred benchmark run and the shared tasks it names.
@@ -2502,6 +2669,7 @@ Everything starts after the index's deferred benchmark run and the shared tasks 
 | late | WP-41 | WP-36 merged |
 | late | WP-42, WP-43, WP-44 | WP-33 merged |
 | next, before other new work | WP-45, WP-46 | WP-44 merged |
+| next, before other new work | WP-54 | WP-42 merged |
 | late | WP-47 | WP-44 merged |
 | after WP-46 | WP-48 | WP-45 and WP-46 merged |
 | after WP-14 (a) | WP-52 | WP-14 merged |
