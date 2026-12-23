@@ -348,6 +348,7 @@ its checks against the source at a named tag.
 | [radosgw stores an AES256 default with a bucket key that fails every write it applies to](#radosgw-stores-an-aes256-default-with-a-bucket-key-that-fails-every-write-it-applies-to) | [#83751](https://tracker.ceph.com/issues/83751) | [ceph/ceph#75291](https://github.com/ceph/ceph/pull/75291) | ✓ |
 | [radosgw stores a write in the clear under a default that names a key id or a bucket key but no algorithm](#radosgw-stores-a-write-in-the-clear-under-a-default-that-names-a-key-id-or-a-bucket-key-but-no-algorithm) | pending; [#82406](https://tracker.ceph.com/issues/82406), [#82455](https://tracker.ceph.com/issues/82455), [#83751](https://tracker.ceph.com/issues/83751) (the rules that reach it) | [ceph/ceph#73538](https://github.com/ceph/ceph/pull/73538), [ceph/ceph#73555](https://github.com/ceph/ceph/pull/73555), [ceph/ceph#75291](https://github.com/ceph/ceph/pull/75291) (the rules that reach it) | ✓ |
 | [radosgw's CopyObject ignores the destination's default encryption, and Squid's every encryption header](#radosgws-copyobject-ignores-the-destinations-default-encryption-and-squids-every-encryption-header) | [#23264](https://tracker.ceph.com/issues/23264), [#74034](https://tracker.ceph.com/issues/74034), [#74739](https://tracker.ceph.com/issues/74739), [#78731](https://tracker.ceph.com/issues/78731), [#81284](https://tracker.ceph.com/issues/81284), [#82706](https://tracker.ceph.com/issues/82706), [#82707](https://tracker.ceph.com/issues/82707), [#83312](https://tracker.ceph.com/issues/83312), [#83461](https://tracker.ceph.com/issues/83461) | [ceph/ceph#63794](https://github.com/ceph/ceph/pull/63794), [ceph/ceph#69277](https://github.com/ceph/ceph/pull/69277), [ceph/ceph#72291](https://github.com/ceph/ceph/pull/72291), [ceph/ceph#73686](https://github.com/ceph/ceph/pull/73686), [ceph/ceph#74053](https://github.com/ceph/ceph/pull/74053) |  |
+| [radosgw stores a POST object in the clear when its form names the encryption in upper or mixed case](#radosgw-stores-a-post-object-in-the-clear-when-its-form-names-the-encryption-in-upper-or-mixed-case) | pending | pending | ✓ |
 | [radosgw's PutBucketEncryption and DeleteBucketEncryption answer without CORS headers](#radosgws-putbucketencryption-and-deletebucketencryption-answer-without-cors-headers) | pending | pending | ✓ |
 | [radosgw answers fifteen more S3 operations without CORS headers](#radosgw-answers-fifteen-more-s3-operations-without-cors-headers) | pending | pending | ✓ |
 | [radosgw sends no document to a request with an Origin when the bucket's CORS configuration does not decode](#radosgw-sends-no-document-to-a-request-with-an-origin-when-the-buckets-cors-configuration-does-not-decode) | pending | pending | ✓ |
@@ -2217,9 +2218,10 @@ Every new entry adds its row to this table, in document order.
 ## radosgw takes query meta and encryption settings a SigV2 request does not sign
 
 - **Kind:** defect, possibly security-relevant, found by us. Unfixed at
-  v19.2.7 and v20.2.4. Reproduced for a header-signed PutObject's metadata
-  on running radosgw at both tags, 2026-10-14 (s3-tests, below); the
-  encryption half is derived from the source.
+  v19.2.7 and v20.2.4. Reproduced on running radosgw at both tags: for a
+  header-signed PutObject's metadata on 2026-10-14 (s3-tests, below), and
+  for a PutObject's encryption settings, on both SigV2 routes, on
+  2026-12-23 (Task BC-27a).
 - **Evidence:**
   - The SigV2 string to sign takes a query map only on the presigned route
     ([rgw_auth_s3.cc:215-216](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L215-L216),
@@ -2266,6 +2268,16 @@ Every new entry adds its row to this table, in document order.
     [rgw_op.cc:7028](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7028) and
     [rgw_op.cc:7171](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7171)),
     and it stores no `x_meta_map`, so no effect of its merge was found.
+  - A PutObject's encryption settings were sent in the query, outside the
+    signature, to both releases on disposable rooket clusters without a key
+    server, on the header route and presigned alike. With an empty
+    `x-amz-server-side-encryption` there, a write whose signed header asked
+    for `AES256` was answered 200 and stored in the clear. SSE-C's names
+    there encrypted a write that had signed none. Under a bucket policy's
+    Deny on the `Null` of `s3:x-amz-server-side-encryption`, a query
+    `AES256` got a write that signed no encryption past the Deny, to the
+    400 for want of a key server, and an empty one got it stored in the
+    clear.
   - A header-signed request is held only to the 15-minute skew window
     ([rgw_auth_s3.h:30](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.h#L30),
     [rgw_auth_s3.h:30](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.h#L30)),
@@ -2281,12 +2293,12 @@ Every new entry adds its row to this table, in document order.
   - On either SigV2 route, an `x-amz-server-side-encryption*` parameter
     replaces the signed header's value, or adds a setting the signer never
     asked for, so the write is encrypted as the holder chooses rather than
-    as signed, and the policy's `s3:x-amz-server-side-encryption*`
-    condition keys see the holder's value (triage note on the header
-    route, 2026-10-14).
+    as signed, or, when the parameter is empty, not at all, and the
+    policy's `s3:x-amz-server-side-encryption*` condition keys see the
+    holder's value (triage note on the header route, 2026-10-14).
 - **Releases:** v19.2.7 and v20.2.4, by source reading and, for the
-  header route's metadata, on running clusters; earlier releases were not
-  checked.
+  header route's metadata and a PutObject's encryption settings, on running
+  clusters; earlier releases were not checked.
 - **rgw-go:** works around it, on both releases (`docs/differences.md`, "A
   SigV2 request's unsigned query meta and encryption settings are not
   read"). The verifier names the route a request authenticated on,
@@ -2297,9 +2309,10 @@ Every new entry adds its row to this table, in document order.
   (`internal/authz/env.go`) takes no condition key from its
   `x-amz-server-side-encryption*` (`op.AuthRoute.ReadsQueryMeta` and
   `ReadsQueryEncryption`). Both name the routes that read, so a result that
-  names no route reads neither. A write naming encryption in the query is
-  still answered 501, as every write that asks for encryption is in phase
-  1, so nothing is stored in the clear. A presigned SigV2 request's signed
+  names no route reads neither. A PutObject or UploadPart naming encryption
+  in the query is still answered 501, as every write that asks for
+  encryption is in phase 1, so nothing is stored in the clear; Task BC-26
+  refuses it as if the header had it. A presigned SigV2 request's signed
   query meta is read as before, and SigV4 and anonymous requests are
   unchanged.
   Specs in `internal/auth/headerquery_test.go` store none of a
@@ -2317,9 +2330,9 @@ Every new entry adds its row to this table, in document order.
   radosgw's own SigV2 signer is unchanged. Triage confirmed it on 2026-10-14.
 - **Found:** phase 2 unit F, task F17, 2026-10-14, while checking which
   reads take the query's meta, and its presigned half in task F19's
-  review; derived from the source, and the header route's metadata
-  reproduced on running radosgw v19.2.7 and v20.2.4 on 2026-10-14 (task
-  F19).
+  review; derived from the source, and reproduced on running radosgw
+  v19.2.7 and v20.2.4, the header route's metadata on 2026-10-14 (task F19)
+  and a PutObject's encryption settings on 2026-12-23 (Task BC-27a).
 
 ## radosgw's SigV4 signing key is undefined for a secret byte above 0x7f
 
@@ -19722,6 +19735,77 @@ Every new entry adds its row to this table, in document order.
   - States read on 2026-12-23.
 - **Found:** upstream; met by phase 2 Task BC-27a, 2026-12-23, recording
   radosgw's answers.
+
+## radosgw stores a POST object in the clear when its form names the encryption in upper or mixed case
+
+- **Kind:** defect, possibly security-relevant. A browser upload whose form
+  spells an `x-amz-server-side-encryption*` field other than in lower case,
+  SSE-C's three fields included, is answered 2xx and stored unencrypted,
+  even when its signed policy requires the field. Reproduced on running
+  radosgw v19.2.7 and v20.2.4 on 2026-12-23 by Task BC-27a.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - POST object's `get_params` finds the encryption fields in any case, with
+    `boost::istarts_with`, and sets each in `crypt_attribute_map` under its
+    name as sent
+    ([rgw_rest_s3.cc:2973-2980](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L2973-L2980),
+    [rgw_rest_s3.cc:3099-3104](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3099-L3104)).
+    That map tells the cases apart, and what reads it looks only for
+    lower-case names: `get_encryption_defaults`
+    ([rgw_rest_s3.cc:165-170](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L165-L170),
+    [rgw_rest_s3.cc:208](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L208);
+    [rgw_rest_s3.cc:162-167](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L162-L167),
+    [rgw_rest_s3.cc:205](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L205))
+    and the encryption itself
+    ([rgw_crypt.cc:913-924](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_crypt.cc#L913-L924),
+    [rgw_crypt.cc:928-939](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_crypt.cc#L928-L939)).
+    A header's name and a query parameter's are lower-cased before they
+    reach the map.
+  - The upload's policy finds the field in any case
+    ([rgw_policy_s3.h:18](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_policy_s3.h#L18),
+    [rgw_policy_s3.h:18](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_policy_s3.h#L18)),
+    so its condition `["eq", "$x-amz-server-side-encryption", "AES256"]`
+    holds for a field that then encrypts nothing.
+  - Reproduced on disposable rooket clusters without a key server, over TLS
+    and plain HTTP. A form that sent `X-Amz-Server-Side-Encryption` as
+    `AES256`, or as `aws:kms` with a key id, one that sent it in upper
+    case, one that sent a KMS key id, bucket key or context alone, and one
+    that sent SSE-C's three fields, each name in mixed case, were all
+    answered 2xx. A GET without a key then answered 200 with the file, and
+    the object in RADOS held the file's bytes and no `user.rgw.crypt` attr.
+    So did an upload whose policy requires `AES256` of the field, or of
+    SSE-C's algorithm. In lower case, `AES256` was 400 for want of a key
+    server, and SSE-C over TLS was encrypted, a GET without the key 400.
+  - v16.2.15 and v17.2.3 look the names up in the form's own map, which
+    finds them in any case
+    ([rgw_crypt.cc:878-884](https://github.com/ceph/ceph/blob/v16.2.15/src/rgw/rgw_crypt.cc#L878-L884),
+    [rgw_rest.h:284-286](https://github.com/ceph/ceph/blob/v16.2.15/src/rgw/rgw_rest.h#L284-L286);
+    [rgw_crypt.cc:886-893](https://github.com/ceph/ceph/blob/v17.2.3/src/rgw/rgw_crypt.cc#L886-L893)).
+    0dea74f5e6d, in v18.2.0, and its backport ecd2042a886, in v17.2.4,
+    removed that path and left them `crypt_attribute_map`, which
+    464fda8bcd2 and its backport 508f60539de, in the same releases, had
+    begun to fill from the form. Neither older release was run.
+- **Impact:** a client that asks for encryption in such a form is told that
+  the upload succeeded, and the object is stored in the clear, so the signer
+  of an upload policy cannot require encryption: whoever fills in the form
+  chooses the names' case. A bucket policy can. Its
+  `s3:x-amz-server-side-encryption` key comes from `crypt_attribute_map`
+  too, and under a Deny on its `Null` the same uploads were 403. A bucket's
+  default applies to them as to an upload that names nothing.
+- **Releases:** v19.2.7 and v20.2.4 on running clusters, and by the source
+  v17.2.4, v18.2.8 and v21.2.1. Main at 8274733cec9 is the same
+  ([rgw_rest_s3.cc:3406-3410](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_rest_s3.cc#L3406-L3410)).
+- **rgw-go:** serves no POST object yet. Task BC-32 reads the encryption
+  fields in any case, as its policy check does, and refuses the upload.
+- **Upstream:** pending: sent for reproduction and disclosure. No report was
+  found on 2026-12-23. The tracker was searched for `crypt_attribute_map`,
+  "POST object x-amz-server-side-encryption", "post form case sensitive"
+  and "post object stored unencrypted", and the ceph/ceph pull requests for
+  "RGWPostObj encryption", "POST object form field case" and
+  `rgw_set_amz_meta_header`; the first search finds
+  [#83751](https://tracker.ceph.com/issues/83751), whose text alone names
+  the map, so it reads more than titles.
+- **Found:** the review of phase 2 Task BC-27a, 2026-12-23, from the source;
+  reproduced by that task the same day.
 
 ## radosgw's PutBucketEncryption and DeleteBucketEncryption answer without CORS headers
 
