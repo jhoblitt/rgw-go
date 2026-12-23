@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strconv"
 	"unicode/utf8"
+
+	"github.com/jhoblitt/rgw-go/internal/rgwtext"
 )
 
 // Schema is an S3 XML request body's table: the root's name and, for each
@@ -285,7 +287,7 @@ func Scan(body []byte, s *Schema, end func(Closed) error) error {
 				continue
 			}
 			why := "a misplaced or malformed XML declaration"
-			if !equalFoldASCII(t.Target, "xml") {
+			if !rgwtext.EqualFold(t.Target, "xml") {
 				why = "a processing-instruction target " + Quote(t.Target) + " followed by neither whitespace nor ?>"
 			}
 			if e := parseOnly(refuse(RefusedProcInst, off, why)); e != nil {

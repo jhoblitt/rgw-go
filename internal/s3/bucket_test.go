@@ -210,6 +210,27 @@ var _ = Describe("create_bucket, delete_bucket, stat_bucket and get_bucket_locat
 			Entry("true creates the bucket versioned with object lock enabled", "true", 200, "", uint32(meta.BucketVersioned|meta.BucketObjLockEnabled)),
 			Entry("false creates the bucket with neither", "false", 200, "", uint32(0)),
 		)
+		// U+017F, the long s, folds to s in Unicode and not in the C locale.
+		DescribeTable("folds only the ASCII letters of x-amz-bucket-object-lock-enabled",
+			func(ctx SpecContext, rel denc.Release, v string, code int) {
+				setup(rel, "ceph-objectstore")
+				rec := put("/plain", "", "x-amz-bucket-object-lock-enabled", v)
+				Expect(rec.Code).To(Equal(code), rec.Body.String())
+				_, err := store.GetBucket(ctx, "", "plain")
+				if code == 200 {
+					Expect(err).NotTo(HaveOccurred())
+					return
+				}
+				Expect(rec.Body.String()).To(ContainSubstring("<Code>InvalidArgument</Code>"))
+				Expect(err).To(MatchError(op.ErrNoSuchBucket))
+			},
+			Entry("a long s on Squid", denc.Squid, "fal\u017fe", 400),
+			Entry("a long s on Tentacle", denc.Tentacle, "fal\u017fe", 400),
+			Entry("a long s among capitals on Squid", denc.Squid, "FAL\u017fE", 400),
+			Entry("a long s among capitals on Tentacle", denc.Tentacle, "FAL\u017fE", 400),
+			Entry("ASCII capitals on Squid", denc.Squid, "FALSE", 200),
+			Entry("ASCII capitals on Tentacle", denc.Tentacle, "FALSE", 200),
+		)
 		It("creates a bucket with object lock that GetObjectLockConfiguration reads as enabled with no rule, and takes a rule", func(ctx SpecContext) {
 			Expect(put("/plain", "", "x-amz-bucket-object-lock-enabled", "true").Code).To(Equal(200))
 			rec := serveReq(h, http.MethodGet, "/plain?object-lock", nil)
@@ -388,8 +409,23 @@ var _ = Describe("create_bucket, delete_bucket, stat_bucket and get_bucket_locat
 				Entry("NumShards not a number", "<BucketIndex><Type>Normal</Type><NumShards>x</NumShards></BucketIndex>", 400, "Failed to parse integer NumShards in BucketIndex"),
 				Entry("NumShards of zero", "<BucketIndex><Type>Normal</Type><NumShards>0</NumShards></BucketIndex>", 400, "NumShards must be greater than 0"),
 				Entry("NumShards past rgw_max_dynamic_shards", "<BucketIndex><Type>Normal</Type><NumShards>2000</NumShards></BucketIndex>", 400, "NumShards cannot exceed 1999"),
+				Entry("a Type of Indexless with long s's", "<BucketIndex><Type>Indexle\u017f\u017f</Type></BucketIndex>", 400, "Unknown Type in BucketIndex"),
+				Entry("a Type of INDEXLESS ending in a long s", "<BucketIndex><Type>INDEXLES\u017f</Type></BucketIndex>", 400, "Unknown Type in BucketIndex"),
+				Entry("a Type of Indexless with long s's, before its NumShards", "<BucketIndex><Type>Indexle\u017f\u017f</Type><NumShards>3</NumShards></BucketIndex>", 400, "Unknown Type in BucketIndex"),
+				Entry("a Type of INDEXLESS ending in a long s, before its NumShards", "<BucketIndex><Type>INDEXLES\u017f</Type><NumShards>x</NumShards></BucketIndex>", 400, "Unknown Type in BucketIndex"),
+				Entry("normal", "<BucketIndex><Type>normal</Type></BucketIndex>", 501, ""),
+				Entry("NORMAL with NumShards", "<BucketIndex><Type>NORMAL</Type><NumShards>7</NumShards></BucketIndex>", 501, ""),
+				Entry("INDEXLESS", "<BucketIndex><Type>INDEXLESS</Type></BucketIndex>", 501, ""),
+				Entry("iNDEXlESS with NumShards", "<BucketIndex><Type>iNDEXlESS</Type><NumShards>7</NumShards></BucketIndex>", 400, "NumShards requires Type to be Normal"),
 				Entry("a valid one, which rgw-go does not serve yet", "<BucketIndex><Type>Normal</Type><NumShards>7</NumShards></BucketIndex>", 501, ""),
 			)
+			It("refuses a Type of Indexless with a long s for a bucket the requester owns", func() {
+				Expect(put("/plain", config("")).Code).To(Equal(200))
+				Expect(put("/plain", config("<BucketIndex><Type>Indexless</Type></BucketIndex>")).Code).To(Equal(200))
+				rec := put("/plain", config("<BucketIndex><Type>Indexles\u017f</Type></BucketIndex>"))
+				Expect(rec.Code).To(Equal(400), rec.Body.String())
+				Expect(rec.Body.String()).To(ContainSubstring("<Message>Unknown Type in BucketIndex</Message>"))
+			})
 			It("checks the object-lock header before it refuses a valid one", func() {
 				rec := put("/plain", config("<BucketIndex><Type>Normal</Type></BucketIndex>"), "x-amz-bucket-object-lock-enabled", "maybe")
 				Expect(rec.Code).To(Equal(400))

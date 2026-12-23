@@ -1696,6 +1696,7 @@ Found by S27's review on 2026-12-22, on main, and numbered here (PP-12). Mechani
    - The tasks numbered on 2026-11-28 from the sweeps of 2026-11-21 and 2026-11-28 wait for no wave. F21, F24, F26, F27, F28, F29, F30, F32, V32, C16, WP-33, WP-35, WP-36 and WP-37 start at once, and so does the presigned route of F22. F22's header route waits for the owner's ruling on FD-10 (unit F), F23 for that ruling and F22, F25 for F22, F31 for F30, and WP-34 for WP-33. The write side added to V28 follows V28's delete side. C16 merges apart from V27 and V28, which change the same file.
    - V33, V34 and V35, numbered on 2026-11-28 from V25's task review and its adversarial review, start once V25 lands. V34 and V35 change the relist's placement, so they merge one after the other.
    - F33, F34, F35, S28 and WP-38, numbered on 2026-11-28 from the fuzz runs of 2026-11-21 to 2026-11-28, wait for no wave and start at once; S28 merges apart from any open task that changes `internal/acl`. The same runs added three forms to F21 and a measurement to S22.
+   - F61, numbered on 2026-12-22 from F33's adversarial review, waits for F33.
    - S29, numbered on 2026-12-22 from S20's review, waits for S20 and V42.
    - S30, numbered on 2026-12-22 from S22's measurements, waits for S22.
    - S31, numbered on 2026-12-22 from S27's review, waits for S27.

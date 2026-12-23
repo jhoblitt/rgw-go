@@ -3,6 +3,8 @@ package cksum
 import (
 	"slices"
 	"strings"
+
+	"github.com/jhoblitt/rgw-go/internal/rgwtext"
 )
 
 // Type is rgw::cksum::Type, the u16 id a record stores
@@ -98,11 +100,11 @@ func (t Type) Writable() bool {
 // naming no algorithm, and an algorithm header naming it is EINVAL
 // (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_cksum_pipe.cc#L46-L61 at v20.2.4).
 func ParseName(name string) (Type, bool) {
-	if equalFoldASCII(name, "xxh3") {
+	if rgwtext.EqualFold(name, "xxh3") {
 		return XXH3, true
 	}
 	for t := range numTypes {
-		if t != None && equalFoldASCII(name, infos[t].Name) {
+		if t != None && rgwtext.EqualFold(name, infos[t].Name) {
 			return t, true
 		}
 	}
@@ -115,7 +117,7 @@ var foreignNames = []string{"md5", "xxhash64", "xxhash128"}
 // ForeignName reports whether name, matched as ParseName matches, is md5,
 // xxhash64 or xxhash128: a type main defines and Tentacle has no id for.
 func ForeignName(name string) bool {
-	return slices.ContainsFunc(foreignNames, func(n string) bool { return equalFoldASCII(name, n) })
+	return slices.ContainsFunc(foreignNames, func(n string) bool { return rgwtext.EqualFold(name, n) })
 }
 
 // The record's flags
@@ -157,23 +159,4 @@ func Permitted(t Type, flags uint16) bool {
 		return t != CRC64NVME
 	}
 	return t.Info().CRC
-}
-
-func equalFoldASCII(a, b string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range len(a) {
-		if lowerASCII(a[i]) != lowerASCII(b[i]) {
-			return false
-		}
-	}
-	return true
-}
-
-func lowerASCII(c byte) byte {
-	if 'A' <= c && c <= 'Z' {
-		return c + 'a' - 'A'
-	}
-	return c
 }

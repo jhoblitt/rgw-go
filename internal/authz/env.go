@@ -16,6 +16,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/policy"
+	"github.com/jhoblitt/rgw-go/internal/rgwtext"
 	"github.com/jhoblitt/rgw-go/internal/tags"
 )
 
@@ -529,7 +530,7 @@ func sourceIP(cfg Config, r *op.Request) (string, bool) {
 // one (net/http/server.go:1087, net/http/transfer.go:644, :727, :790 in Go
 // 1.27). For those it reports none.
 func cgiVar(r *op.Request, name string) (string, bool) {
-	switch upper := strings.ToUpper(name); upper {
+	switch upper := rgwtext.ToUpper(name); upper {
 	case "REMOTE_ADDR":
 		if r.RemoteAddr == "" {
 			return "", false

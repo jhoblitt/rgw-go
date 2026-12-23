@@ -8,12 +8,12 @@ import (
 	"maps"
 	"net/http"
 	"slices"
-	"strings"
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/policy"
+	"github.com/jhoblitt/rgw-go/internal/rgwtext"
 )
 
 // The bucket ops of this file are rgw_op.cc's RGWCreateBucket,
@@ -274,9 +274,9 @@ func (o *CreateBucket) Execute(ctx context.Context, r *Request) error {
 	lock := false
 	if o.HasObjectLock {
 		switch {
-		case strings.EqualFold(o.ObjectLock, "true"):
+		case rgwtext.EqualFold(o.ObjectLock, "true"):
 			lock = true
-		case !strings.EqualFold(o.ObjectLock, "false"):
+		case !rgwtext.EqualFold(o.ObjectLock, "false"):
 			return ErrInvalidArgument
 		}
 	}

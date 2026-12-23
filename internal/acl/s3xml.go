@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/jhoblitt/rgw-go/internal/meta"
+	"github.com/jhoblitt/rgw-go/internal/rgwtext"
 	"github.com/jhoblitt/rgw-go/internal/xmltext"
 )
 
@@ -322,11 +323,11 @@ var s3Permissions = []struct {
 // the flags a permission name gives, compared with strcasecmp and
 // untrimmed.
 func permissionFlags(s string) (Permission, bool) {
-	if equalFoldASCII(s, permissionFullControl) {
+	if rgwtext.EqualFold(s, permissionFullControl) {
 		return PermFullControl, true
 	}
 	for _, p := range s3Permissions {
-		if equalFoldASCII(s, p.name) {
+		if rgwtext.EqualFold(s, p.name) {
 			return p.flags, true
 		}
 	}
@@ -580,20 +581,20 @@ func parseGrantee(ctx context.Context, r Resolver, item string, perm Permission)
 	}
 	key, value = trimSpace(key), trimQuotes(value)
 	switch {
-	case equalFoldASCII(key, "emailAddress"):
+	case rgwtext.EqualFold(key, "emailAddress"):
 		o, err := r.OwnerByEmail(ctx, value)
 		if err != nil {
 			return Grant{}, lookupError(item, err)
 		}
 		return canonGrant(o.ID, o.DisplayName, perm), nil
-	case equalFoldASCII(key, "id"):
+	case rgwtext.EqualFold(key, "id"):
 		id := meta.ParseOwner(value)
 		name, err := r.DisplayName(ctx, id)
 		if err != nil {
 			return Grant{}, lookupError(item, err)
 		}
 		return canonGrant(id.String(), name, perm), nil
-	case equalFoldASCII(key, "uri"):
+	case rgwtext.EqualFold(key, "uri"):
 		if g := GroupForURI(value); g != GroupNone {
 			return groupGrant(g, perm), nil
 		}
@@ -626,25 +627,4 @@ func trimQuotes(s string) string {
 		return s[1 : len(s)-1]
 	}
 	return s
-}
-
-// equalFoldASCII is strcasecmp(a, b) == 0 in the C locale, where only ASCII
-// letters fold.
-func equalFoldASCII(a, b string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range len(a) {
-		if lowerASCII(a[i]) != lowerASCII(b[i]) {
-			return false
-		}
-	}
-	return true
-}
-
-func lowerASCII(c byte) byte {
-	if 'A' <= c && c <= 'Z' {
-		return c + 'a' - 'A'
-	}
-	return c
 }

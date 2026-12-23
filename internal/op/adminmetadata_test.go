@@ -386,6 +386,19 @@ var _ = Describe("admin metadata ops", func() {
 			Expect(err).To(MatchError(op.ErrEmailExists))
 			Expect(user("leseb").Info.Email).To(Equal("leseb@example.com"))
 		})
+		It("refuses another user's email in other ASCII capitals before it writes", func() {
+			users := new(opfakes.FakeUserStore)
+			users.GetUserCalls(store.GetUser)
+			users.GetUserByEmailCalls(store.GetUserByEmail)
+			doc := renamed("leseb", "Thief")
+			doc.Info.Email = "CAROL@example.com"
+			data, err := json.Marshal(doc)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(op.PutMetadataUser(ctx, users, store, "leseb", op.MetadataEntry{Data: data}, op.PutMetadataOptions{})).
+				To(MatchError(op.ErrEmailExists))
+			Expect(users.GetUserByEmailCallCount()).To(Equal(1))
+			Expect(users.PutUserCallCount()).To(BeZero(), "the stores refuse the email too, in PutUser")
+		})
 		It("puts under the version it read, with the body's version and mtime", func() {
 			fake := new(opfakes.FakeMetadataStore)
 			ondisk := meta.ObjVersion{Ver: 7, Tag: "_t"}

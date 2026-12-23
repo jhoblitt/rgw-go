@@ -3061,6 +3061,45 @@ releases, on F53's branch.
   gateway left" goes. Register radosgw's own form, unreproduced.
 - **Depends on:** F53 merged. **PR:** one. **Brief:** about 30 lines.
 
+### Task F61: lint, every case fold under internal/ is the ASCII one
+
+Found on 2026-12-22 by F33's adversarial review (its L2).
+
+- **Layer:** meta, op, s3 and the lint configuration. **Cluster:** no.
+- **Files:** `internal/meta/caps.go`, `internal/op/{objectretention,request,writeacltags}.go`,
+  `internal/s3/{auth,copyobject,deleteobjects,listobjects,multipart,requestattrs}.go`;
+  `.golangci.yml`; `CLAUDE.md`.
+- **Security boundary:** none moves: no request is answered differently. Standard review.
+- **Why.** F33 left the calls of `strings.EqualFold` whose literal holds neither `k` nor `s`, since a
+  Unicode fold and an ASCII one agree there: 16 on request and admin paths, and one in
+  `AnonymousOnly`, which serves the specs alone. Each is right only because of its literal. A new
+  one with either letter repeats F33's fault, and nothing would flag it.
+- **Behaviour:**
+  1. Each of those calls is `rgwtext.EqualFold`, with its operands, and any `rgwtext.CString` around
+     them, as they are. `AnonymousOnly` compares names that hold an `s`, so it stops refusing a name
+     spelled with U+017F; no production handler uses it.
+  2. The linter refuses `strings.EqualFold` and `bytes.EqualFold` in `internal/` outside tests, with
+     a message that names `rgwtext.EqualFold`. It matches the function, not its text, so a renamed
+     import and a function value are refused too.
+  3. `internal/policy/condition.go` is the one exception: it folds by Unicode on purpose, for
+     Amazon's reading of a Deny.
+- **How the rule lives beside the managed file.** go-conventions owns `.golangci.yml`, and a converge
+  writes its template over the file. golangci-lint reads one configuration and the template has no
+  place for a repository's own rules, so the rule goes in that file, as the `wire-suites` rule of
+  `depguard` and the `go-ceph` entry of `gomoddirectives` do: `forbidigo` enabled, its pattern and
+  its exclusions, each with a comment saying why, as go-conventions asks of a config-level change.
+  Every such addition is lost to a converge accepted without reading its diff, so `CLAUDE.md` gains
+  a line that names them all and says a converge keeps them. Rejected: a second configuration file,
+  which means a second lint run in `make check` and in CI; a change to the plugin's template, since
+  the rule is about radosgw and no other repository wants it.
+- **Seams:** none new.
+- **Specs:** the packages' own suites pass unchanged. Deliberate breaks, each refused by `make lint`:
+  a `strings.EqualFold` call in `internal/s3`, one under a renamed import, one passed as a value, and
+  a `bytes.EqualFold`; and one in a `_test.go` file and the one in `condition.go`, both let through.
+- **s3-tests (PP-19):** none: no answer changes.
+- **Exclusions and registry:** none.
+- **Depends on:** F33 merged. **PR:** one. **Brief:** about 15 lines.
+
 ## Order
 
 | Wave | Tasks | Waits for |
@@ -3082,6 +3121,7 @@ releases, on F53's branch.
 | late sweep | F56 | F51 and F31 merged |
 | late sweep | F57 | F55 merged, which changes the same link |
 | late sweep | F58 | F53 merged |
+| late sweep | F61 | F33 merged |
 
 F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
 controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so
@@ -3103,7 +3143,8 @@ listing holds. F52 was numbered on 2026-12-21 from C13's sweep of the decisions 
 cached bucket record, and gets adversarial review. F53 and F54 were numbered on
 2026-12-22 from F52's adversarial review. F57 was numbered on 2026-12-22 from F55's,
 and gets adversarial review. F58 was numbered on 2026-12-22 from F53's, and gets
-adversarial review.
+adversarial review. F61 was numbered on 2026-12-22 from F33's, and gets the standard review, since
+it changes no answer.
 
 ## Defects
 

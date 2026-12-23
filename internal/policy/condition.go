@@ -13,6 +13,8 @@ import (
 	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
+
+	"github.com/jhoblitt/rgw-go/internal/rgwtext"
 )
 
 // Operator is a condition operator: the cond_op subset of rgw::IAM::TokenID
@@ -371,9 +373,9 @@ func (c Condition) eval(env Env, sem Semantics, deny bool) bool {
 	case OpStringNotEquals:
 		return not(equal[string])
 	case OpStringEqualsIgnoreCase, OpForAnyValueStringEqualsIgnoreCase:
-		return anyPair(vs, ds, asciiEqualFold)
+		return anyPair(vs, ds, rgwtext.EqualFold)
 	case OpStringNotEqualsIgnoreCase:
-		return not(asciiEqualFold)
+		return not(rgwtext.EqualFold)
 	case OpStringLike, OpForAnyValueStringLike:
 		return anyPair(vs, ds, stringLike)
 	case OpStringNotLike:
@@ -383,7 +385,7 @@ func (c Condition) eval(env Env, sem Semantics, deny bool) bool {
 	case OpForAllValuesStringLike:
 		return allPairs(vs, ds, stringLike)
 	case OpForAllValuesStringEqualsIgnoreCase:
-		return allPairs(vs, ds, asciiEqualFold)
+		return allPairs(vs, ds, rgwtext.EqualFold)
 	case OpArnEquals, OpArnLike:
 		return anyPair(vs, ds, arnLike)
 	case OpArnNotEquals, OpArnNotLike:
@@ -1186,7 +1188,7 @@ func variableForm(op Operator) (match func(v, d string) bool, holds func(vs, ds 
 	case OpStringEquals, OpForAnyValueStringEquals:
 		return equal[string], anyPair, true
 	case OpStringEqualsIgnoreCase, OpForAnyValueStringEqualsIgnoreCase:
-		return asciiEqualFold, anyPair, true
+		return rgwtext.EqualFold, anyPair, true
 	case OpStringLike, OpForAnyValueStringLike:
 		return stringLike, anyPair, true
 	case OpArnEquals, OpArnLike:
@@ -1194,13 +1196,13 @@ func variableForm(op Operator) (match func(v, d string) bool, holds func(vs, ds 
 	case OpForAllValuesStringEquals:
 		return equal[string], allPairs, true
 	case OpForAllValuesStringEqualsIgnoreCase:
-		return asciiEqualFold, allPairs, true
+		return rgwtext.EqualFold, allPairs, true
 	case OpForAllValuesStringLike:
 		return stringLike, allPairs, true
 	case OpStringNotEquals:
 		return equal[string], nonePair, true
 	case OpStringNotEqualsIgnoreCase:
-		return asciiEqualFold, nonePair, true
+		return rgwtext.EqualFold, nonePair, true
 	case OpStringNotLike:
 		return stringLike, nonePair, true
 	case OpArnNotEquals, OpArnNotLike:
@@ -1419,20 +1421,6 @@ func stringLike(v, d string) bool { return MatchWildcards(d, v, false) }
 // value is the pattern, matched case-sensitively.
 func arnLike(v, d string) bool {
 	return strings.Count(v, ":") == 5 && MatchPolicy(d, v, false)
-}
-
-// asciiEqualFold is boost::iequals in the C locale radosgw runs in: equal
-// lengths, and bytes equal once ASCII letters are folded.
-func asciiEqualFold(a, b string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range len(a) {
-		if asciiLower(a[i]) != asciiLower(b[i]) {
-			return false
-		}
-	}
-	return true
 }
 
 func asciiLower(c byte) byte {

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"iter"
+
+	"github.com/jhoblitt/rgw-go/internal/rgwtext"
 )
 
 // The reader follows RGWXMLParser (rgw_xml.h, rgw_xml.cc), identical at
@@ -266,7 +268,7 @@ func checkProcInst(t xml.ProcInst, raw []byte, first bool) error {
 	if string(after) != "?>" && bytes.IndexByte([]byte(xmlSpace), after[0]) < 0 {
 		return notWellFormed("processing instruction target " + t.Target)
 	}
-	if !equalFoldASCII(t.Target, "xml") {
+	if !rgwtext.EqualFold(t.Target, "xml") {
 		return nil
 	}
 	if t.Target != "xml" || !first {
@@ -292,7 +294,7 @@ func xmlDecl(b []byte) bool {
 		return ok
 	}
 	if name == "encoding" {
-		if !equalFoldASCII(val, "UTF-8") {
+		if !rgwtext.EqualFold(val, "UTF-8") {
 			return false
 		}
 		if name, val, rest, ok = pseudoAttr(rest); !ok || name == "" {
@@ -347,24 +349,4 @@ func pseudoAttr(b []byte) (name, val string, rest []byte, ok bool) {
 
 func pseudoValueByte(c byte) bool {
 	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '.' || c == '_' || c == '-'
-}
-
-// equalFoldASCII reports whether a and b are equal with ASCII letters folded.
-func equalFoldASCII(a, b string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range len(a) {
-		if lowerASCII(a[i]) != lowerASCII(b[i]) {
-			return false
-		}
-	}
-	return true
-}
-
-func lowerASCII(c byte) byte {
-	if 'A' <= c && c <= 'Z' {
-		return c + 'a' - 'A'
-	}
-	return c
 }
