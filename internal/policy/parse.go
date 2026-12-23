@@ -204,6 +204,7 @@ type parser struct {
 	// The sets of the current statement's lists.
 	principals, notPrincipals distinct[Principal]
 	resources, notResources   distinct[ARN]
+	actions                   actionPatterns
 }
 
 func newParser(text string, opts ParseOptions) *parser {
@@ -216,6 +217,7 @@ func newParser(text string, opts ParseOptions) *parser {
 		notPrincipals: distinct[Principal]{key: principalKey},
 		resources:     distinct[ARN]{key: resourceKey},
 		notResources:  distinct[ARN]{key: resourceKey},
+		actions:       actionPatterns{match: newActionMatcher().match},
 	}
 }
 
@@ -434,7 +436,7 @@ func (p *parser) str(s string) bool {
 		if wildcard {
 			*dst, validAction = AllValue(), true
 		} else {
-			validAction = MatchAction(dst, s, p.opts.Release)
+			validAction = p.actions.add(dst, s, p.opts.Release)
 		}
 	case st.w.id == tokResource || st.w.id == tokNotResource:
 		a, ok := ParseARN(s, true)

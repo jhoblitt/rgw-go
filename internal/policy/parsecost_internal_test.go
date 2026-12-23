@@ -264,8 +264,6 @@ var _ = Describe("Parse's sets of a statement's principals and resources", func(
 	)
 })
 
-var bothReleases = []denc.Release{denc.Squid, denc.Tentacle}
-
 // logged is the default logger's lines of level WARN and up while the spec
 // runs, through a JSON handler as rgw-go logs, or a text one.
 func logged(text bool) *bytes.Buffer {
@@ -285,6 +283,94 @@ func logged(text bool) *bytes.Buffer {
 }
 
 var _ = Describe("Parse's cost for each byte of a document", func() {
+	It("matches an action pattern once, however often the document repeats it", func(ctx SpecContext) {
+		patterns := []string{"s3:Ge*", "s3:Put*", "S3:Ge*", "iam:*"}
+		repeated := quoted(slices.Repeat(patterns, 500))
+		doc := `{"Statement":[{"Action":` + repeated + `,"NotAction":` + repeated + `},{"Action":` + repeated + `}]}`
+		for _, r := range bothReleases {
+			p := newParser(doc, ParseOptions{Release: r, Context: ctx})
+			var matched []string
+			match := p.actions.match
+			p.actions.match = func(pattern string) ActionSet {
+				matched = append(matched, pattern)
+				return match(pattern)
+			}
+			var want ActionSet
+			for _, pattern := range patterns {
+				Expect(matchEachName(&want, pattern, r)).To(BeTrue())
+			}
+			Expect(parsed(p).Statements).To(Equal([]*Statement{{Actions: want, NotActions: want}, {Actions: want}}), "on %s", r)
+			Expect(matched).To(Equal(patterns), "on %s", r)
+		}
+	})
+
+	It("holds an action list as a match of each name does, and refuses the first pattern that names none", func(ctx SpecContext) {
+		g := patternGen{rand.New(rand.NewPCG(uint64(GinkgoRandomSeed()), 31))} //nolint:gosec // generated documents, not secrets
+		accepted, refused := 0, 0
+		for range 3000 {
+			r := bothReleases[g.IntN(2)]
+			// A few patterns, repeated; those that name nothing are rarer.
+			pool := make([]string, 1+g.IntN(6))
+			for i := range pool {
+				for range 1 + g.IntN(20) {
+					pool[i] = strings.Map(func(c rune) rune {
+						if c == 0xfffd || c < ' ' || c == '"' {
+							return 'x'
+						}
+						return c
+					}, g.pattern())
+					var s ActionSet
+					if pool[i] != "" && (pool[i][0] == '*' || matchEachName(&s, pool[i], r)) {
+						break
+					}
+				}
+			}
+			var doc strings.Builder
+			var want []*Statement
+			wantErr, wantAt := "", 0
+			doc.WriteString(`{"Statement":[`)
+			for i := range 1 + g.IntN(3) {
+				if i > 0 {
+					doc.WriteByte(',')
+				}
+				st := &Statement{}
+				want = append(want, st)
+				doc.WriteByte('{')
+				for j, dst := range []*ActionSet{&st.Actions, &st.NotActions} {
+					doc.WriteString([]string{`"Action":[`, `,"NotAction":[`}[j])
+					for k := range g.IntN(8) {
+						if k > 0 {
+							doc.WriteByte(',')
+						}
+						pattern := pool[g.IntN(len(pool))]
+						doc.WriteString(`"` + strings.ReplaceAll(pattern, `\`, `\\`) + `"`)
+						switch {
+						case wantErr != "":
+						case strings.HasPrefix(pattern, "*"):
+							*dst = AllValue()
+						case !matchEachName(dst, pattern, r):
+							wantErr, wantAt = "`"+pattern+"` is not a valid action.", doc.Len()
+						}
+					}
+					doc.WriteByte(']')
+				}
+				doc.WriteByte('}')
+			}
+			doc.WriteString(`]}`)
+			pol, err := Parse(doc.String(), ParseOptions{Release: r, Context: ctx})
+			if wantErr != "" {
+				refused++
+				Expect(err).To(Equal(&ParseError{Offset: int64(wantAt), Annotation: wantErr}), "on %s, of %s", r, doc.String())
+				continue
+			}
+			accepted++
+			Expect(err).NotTo(HaveOccurred(), "on %s, of %s", r, doc.String())
+			Expect(pol.Statements).To(Equal(want), "on %s, of %s", r, doc.String())
+		}
+		Expect(accepted).To(BeNumerically(">", 300))
+		Expect(refused).To(BeNumerically(">", 300))
+	})
+
 	It("holds nothing for a statement that sets nothing but its place", func(ctx SpecContext) {
 		for _, r := range bothReleases {
 			pol := parsed(newParser(`{"Statement":[`+strings.Repeat(`{},`, 1000)+`{"Condition":{}},{"Principal":{}}]}`,

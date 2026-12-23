@@ -6992,7 +6992,12 @@ rgw-go does the following.
   a hash set and keeps document order, so a list that fills
   `rgw_max_put_param_size`'s default, 1 MiB, parses in about a tenth of a
   second, where radosgw v20.2.6 took 94 s for one in descending order. What
-  the statement holds is the same.
+  the statement holds is the same. Action patterns cost more, though no more
+  than linearly. An action pattern is still matched against each name in
+  turn: a parse only matches a repeated one once, and walks a long bracket
+  expression or run of stars in it once for each letter, not for each name.
+  1 MiB of one pattern takes up to a tenth of a second, and 1 MiB of short
+  patterns that all differ, such as `?*:*[^aaab]*[^_]`, up to 1.5 s.
 - **A policy ARN of any length is read.** radosgw's ARN expression uses stack
   for each character, and one that is long enough ends the process: 874
   characters in a Resource do on v20.2.6 (`docs/ceph-upstream-bugs.md`,
