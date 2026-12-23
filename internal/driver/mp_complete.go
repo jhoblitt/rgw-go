@@ -580,7 +580,8 @@ const (
 )
 
 // recordedLinkState reads the index entries of cur, the head of a version a
-// recorded completion wrote under tag: its instance entry (getInstanceEntry)
+// recorded completion wrote under tag: its instance entry (getInstanceEntry),
+// not found when it is a removal's placeholder (removalPlaceholder),
 // and, once that entry is the completion's, completed and carrying a
 // versioned epoch, the list entry at that epoch (listEntry). The version is
 // linked only when that list entry is its own, as by tells. Only a link
@@ -605,6 +606,9 @@ func (s *Store) recordedLinkState(ctx context.Context, rec *op.BucketRecord, cur
 	case err != nil:
 		return rl, op.FromRADOS(fmt.Errorf("reading the index entry of %s: %w", versionName(rec, rl.key), err), op.ScopeObject)
 	}
+	if removalPlaceholder(en) {
+		return rl, nil
+	}
 	rl.entry, rl.found = en, true
 	rl.completed = en.Exists && en.Tag == rl.writeTag
 	rl.ours = rl.completed || slices.ContainsFunc(en.PendingMap, func(p rgw.PendingEntry) bool { return p.Tag == rl.writeTag })
@@ -622,6 +626,14 @@ func (s *Store) recordedLinkState(ctx context.Context, rec *op.BucketRecord, cur
 		rl.linked = ok && le.Tag == rl.writeTag
 	}
 	return rl, nil
+}
+
+// removalPlaceholder reports whether en is only what the prepare of a removal
+// makes of an entry that is gone: it names no data and holds removals' ops
+// alone. A removal of an unindexed version that stops after its prepare leaves
+// one (removeUnlinkedRecorded), which is no other write's entry.
+func removalPlaceholder(en rgw.DirEntry) bool {
+	return !en.Exists && en.VersionedEpoch == 0 && en.Flags&rgw.FlagDeleteMarker == 0 && len(en.PendingMap) > 0 && len(pendingDels(en)) == len(en.PendingMap)
 }
 
 // linkRecorded makes sure cur, the version's head a recorded completion of up

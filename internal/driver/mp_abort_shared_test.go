@@ -942,6 +942,34 @@ var _ = Describe("an abort of an upload whose recorded version was never linked"
 					}
 				}
 			})
+			It("ends an upload after one abort stopped before the head's removal and the next one after its prepare", func(ctx SpecContext) {
+				w := newUnlinkedWorld(ctx, rel, "bucket_link_olh")
+				stops := func(match func(*radosclient.WriteOp) bool, sent bool) {
+					s, ac := w.gateway(ctx)
+					stopped := false
+					ac.set(func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
+						if stopped {
+							return failWith(syscall.EIO)(send)
+						}
+						if stopped = match(o); stopped && !sent {
+							return failWith(syscall.EIO)(send)
+						}
+						return send()
+					})
+					Expect(s.Abort(ctx, w.up)).NotTo(Succeed())
+					settle(s)
+					Expect(stopped).To(BeTrue())
+					w.later(2 * time.Hour)
+				}
+				stops(func(o *radosclient.WriteOp) bool { return callsMethod(o.Steps(), "obj_remove") }, false)
+				Expect(w.head("v1")).NotTo(BeNil())
+				_, ok := w.entry("v1")
+				Expect(ok).To(BeFalse())
+				stops(func(o *radosclient.WriteOp) bool { return callsMethod(o.Steps(), "bucket_prepare_op") }, true)
+				Expect(w.s.Abort(ctx, w.up)).To(Succeed())
+				w.unlinkedGone()
+				Expect(w.dataLeft(ctx)).To(BeEmpty())
+			})
 			It("leaves an upload a radosgw can complete wherever it stops, and frees all when repeated", func(ctx SpecContext) {
 				for k := 1; ; k++ {
 					w := newUnlinkedWorld(ctx, rel, "bucket_link_olh")

@@ -15174,7 +15174,11 @@ does the following.
       InternalError with nothing removed. An abort refused by another op
       pending on the version, the prepare of an abort that stopped before
       its removal among them, succeeds once that op is older than the tag
-      timeout. An op's time is the OSD's clock at its prepare, which the abort
+      timeout. A prepare that finds no entry makes one, which names no data
+      and holds that DEL alone. An abort that stops after it, the version's
+      entry gone since an earlier one, leaves such an entry, which counts as
+      none and not as another write's (`removalPlaceholder`,
+      `internal/driver/mp_complete.go`). An op's time is the OSD's clock at its prepare, which the abort
       compares with the gateway's own, so clock skew between the two moves
       that bound, as skew between the OSD's clocks moves the class's own rule;
       an op still in flight that the abort canceled then meets complete_op's
