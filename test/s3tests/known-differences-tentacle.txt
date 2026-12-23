@@ -332,3 +332,6 @@
 ^s3tests\.functional\.test_s3::test_multipart_use_cksum_helper_crc32$
 ^s3tests\.functional\.test_s3::test_multipart_use_cksum_helper_crc32c$
 ^s3tests\.functional\.test_s3::test_multipart_use_cksum_helper_sha1$
+
+# A delete that names no version, on a bucket whose versioning is suspended, is refused when a bucket policy Deny covers the tags of the null version it removes, as is its key of a DeleteObjects; radosgw reads the current version's tags, or none for a DeleteObjects, and removes the null version (differences: "A delete is checked with the tags of the version it removes")
+^s3tests\.functional\.test_s3::test_bucket_policy_deny_delete_existing_tag_suspended_null_version$
