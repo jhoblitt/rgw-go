@@ -1,0 +1,1 @@
+{"v":2,"task":"BC-28e","kind":"undepended","actor":"phase2-controller","reason":"only one canned ACL call in postobject.go tied them; BC-32 makes that call instead","dependencies":["BC-32"],"parent":"e8793b427d2d07e31bb1eb89e011bb929bf70c95"}
