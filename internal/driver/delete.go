@@ -36,12 +36,10 @@ import (
 // is ErrNoSuchKey; a lost race is ErrConcurrentModification, which the op
 // answers 204 as radosgw does
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L5302-L5304).
-// That path refuses the OLH head of a versioned key (readHead), which a
-// bucket holds only once its versioning was enabled; suspending versioning
-// keeps BUCKET_VERSIONED set. A nonzero p.AssertEpoch goes first on its
-// removal's op, librados's assert_version, so the OSD refuses the removal
-// of a head written since the caller read it at that version
-// (removeHeadFlagged).
+// A head that is the key's OLH head goes to deleteUnderOLH. A nonzero
+// p.AssertEpoch goes first on the removal's op, librados's assert_version,
+// so the OSD refuses the removal of a head written since the caller read it
+// at that version (removeHeadFlagged).
 //
 // p.Expect is refused on that path before anything is read, and
 // p.AssertEpoch on the versioned branch. On that branch every removal the
@@ -74,9 +72,12 @@ func (s *Store) deleteObject(ctx context.Context, rec *op.BucketRecord, key meta
 	if key.Instance == meta.NullInstance {
 		key.Instance = "" // https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5844-L5846
 	}
-	st, err := s.readHead(ctx, rec, key)
+	st, err := s.readOLHHead(ctx, rec, key)
 	if err != nil {
 		return nil, err
+	}
+	if isOLHHead(st) {
+		return s.deleteUnderOLH(ctx, rec, key, st, p)
 	}
 	if !st.Exists {
 		return nil, fmt.Errorf("object %s: %w", key.Name, op.ErrNoSuchKey) // https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5983-L5992
@@ -102,6 +103,49 @@ func (s *Store) deleteObject(ctx context.Context, rec *op.BucketRecord, key meta
 	return &op.DeleteObjectResult{}, nil
 }
 
+// deleteUnderOLH is the unversioned path for key, named without a version or
+// as null, whose head as read, st, is an OLH head: what a radosgw's write
+// naming a versionId leaves on a bucket whose versioning was never enabled
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4278-L4285 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4491-L4498 at v20.2.4).
+// It removes the null version alone (nullRemoval): the version below becomes
+// current, and every named version stays. With no null version there is
+// nothing to remove and the delete succeeds, as radosgw's does. radosgw
+// removes the head's data and the null version's instance entry, and leaves
+// its list entry and the OLH naming it, so the key stays listed and is served
+// empty (docs/differences.md, "A DELETE of a key with versions on a bucket
+// never versioned removes the null version").
+//
+// The head may be an OLH head because the bucket's versioning was enabled
+// since rec was read, and then the delete must keep what it hides. So the
+// bucket's record is read again, past the cache, and one with versioning set
+// is op.ErrVersioningSet with nothing written: the caller's checks were made
+// for an unversioned delete.
+//
+// The conditions, p.AssertEpoch among them, are checked on st, as radosgw
+// checks them on the head it reads without following the OLH, and the data's
+// removal is held to st by its write tag. A null version another delete
+// removed meanwhile is a success.
+func (s *Store) deleteUnderOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, st *op.ObjectState, p op.DeleteParams) (*op.DeleteObjectResult, error) {
+	rec, err := s.GetBucketInstanceUncached(ctx, rec.Info.Bucket)
+	if err != nil {
+		return nil, fmt.Errorf("reading the bucket of %s again: %w", key.Name, err)
+	}
+	if rec.Info.Versioned() {
+		return nil, fmt.Errorf("deleting %s/%s: %w", rec.Info.Bucket.Name, key.Name, op.ErrVersioningSet)
+	}
+	if p.AssertEpoch != 0 && p.AssertEpoch != st.Epoch {
+		return nil, fmt.Errorf("%w: the head of %s is not at the version asserted", op.ErrConcurrentModification, key.Name)
+	}
+	if cerr := s.deleteConditions(radosclient.NewWriteOp(), st, p); cerr != nil {
+		return nil, cerr
+	}
+	if err := s.removeNull(ctx, rec, key, st, p.AssertEpoch); err != nil {
+		return nil, err
+	}
+	return &op.DeleteObjectResult{}, nil
+}
+
 // removeHead is what delete_obj's unversioned path does once its checks are
 // in w
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rados.cc#L5917-L5986;
@@ -121,11 +165,16 @@ func (s *Store) removeHead(ctx context.Context, rec *op.BucketRecord, key meta.O
 // the RGWBILogFlags delete_obj's caller gives it, with the removal's
 // completion awaited when await is set, or else sent without waiting, and
 // with cmps, the index entries its prepare compares (indexOp.prepareCmps),
-// whose refusal answers errRemovalEntryMoved with nothing removed.
+// whose refusal answers errRemovalEntryMoved with nothing removed. finish,
+// when set, closes the prepared index op at the removal's version in the
+// completion's place, and its error is the removal's. olhInfo, when set,
+// is the olh.info the head is left with.
 type headRemoval struct {
+	finish     func(ctx context.Context, x *indexOp, ver rgw.EntryVer) error
 	bilogFlags uint16
 	await      bool
 	cmps       []rgw.BIEntry
+	olhInfo    []byte
 }
 
 // headKeptAttrs is the attr prefixes a removal or a reset of key's head
@@ -171,6 +220,9 @@ func (s *Store) removeHeadFlagged(ctx context.Context, rec *op.BucketRecord, key
 		return op.FromRADOS(err, op.ScopeObject)
 	}
 	rgw.ObjRemove(w, headKeptAttrs(key), s.release)
+	if how.olhInfo != nil {
+		w.SetXattr(meta.AttrOLHInfo, how.olhInfo)
+	}
 	// Every way on from the head op waits for the read: x is the read's until
 	// it ends, and no op outlives the removal.
 	var read sync.WaitGroup
@@ -179,6 +231,7 @@ func (s *Store) removeHeadFlagged(ctx context.Context, rec *op.BucketRecord, key
 	}
 	epoch, err := ref.pool.Write(ctx, ref.oid, w, radosclient.OpFlagFullTry)
 	read.Wait()
+	var finishErr error
 	switch {
 	case errors.Is(err, radosclient.ErrTimedOut):
 		// "rgw can't determine whether or not the delete succeeded": the
@@ -195,15 +248,24 @@ func (s *Store) removeHeadFlagged(ctx context.Context, rec *op.BucketRecord, key
 		// the class would apply that completion and make the instance entry
 		// again with no head.
 		ver := rgw.EntryVer{Pool: ref.pool.ID(), Epoch: epoch}
-		if !how.await {
+		switch {
+		case how.finish != nil: // once the tails are gone, which a finish that fails must not leak
+		case !how.await:
 			x.completeDel(ver, st.Mtime)
-		} else if cerr := x.completeDelSync(ctx, ver, st.Mtime); cerr != nil {
+		default:
+			cerr := x.completeDelSync(ctx, ver, st.Mtime)
+			if cerr == nil {
+				break
+			}
 			slog.WarnContext(ctx, "bucket index completion failed for a removed version; its index entry stays, counted in the bucket's stats, and keeps the bucket from an S3 delete until the admin bucket removal with purge-objects removes it with the bucket",
 				slog.String("bucket", rec.Info.Bucket.Name), slog.String("key", key.Name), slog.String("instance", key.Instance),
 				slog.Int("op", int(rgw.OpDel)), slog.Any("error", cerr))
 		}
 		if st.Manifest != nil {
 			s.completeAtomicModification(ctx, rec, key, st)
+		}
+		if how.finish != nil {
+			finishErr = how.finish(ctx, x, ver)
 		}
 	default:
 		x.cancel() // https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rados.cc#L5968-L5972
@@ -213,7 +275,7 @@ func (s *Store) removeHeadFlagged(ctx context.Context, rec *op.BucketRecord, key
 		return op.FromRADOS(err, op.ScopeObject)
 	}
 	if !counted {
-		return nil
+		return finishErr
 	}
 	// radosgw adjusts only once complete_del has also succeeded (r is
 	// overwritten by it,
@@ -227,7 +289,7 @@ func (s *Store) removeHeadFlagged(ctx context.Context, rec *op.BucketRecord, key
 	if err := s.AdjustStats(ctx, rec, rec.Info.Owner, -1, 0, int64(accounted)); err != nil { //nolint:gosec // object sizes are far below 2^63
 		slog.WarnContext(ctx, "quota cache adjustment failed", slog.String("bucket", rec.Info.Bucket.Name), slog.Any("error", err))
 	}
-	return nil
+	return finishErr
 }
 
 // versionAsserted reports whether w asserts the head's version, whose

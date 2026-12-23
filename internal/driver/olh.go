@@ -176,8 +176,10 @@ type olhInited struct {
 // it, which the unlink's op compares unchanged: every link at epoch 0 and
 // every unlink of the name rewrites it, and so does a replay's trim of its
 // log, so what the caller read of the name's versions after it still holds
-// when the unlink lands. A refusal of an unlink that carries it is
-// errOLHEntryMoved, never tried again on the same reads.
+// when the unlink lands. Held is other index entries the caller read, which
+// the op compares unchanged with it, one without a value as absent. A refusal
+// of an unlink that carries OLH is errOLHEntryMoved, never tried again on the
+// same reads.
 type olhUnlink struct {
 	Epoch       uint64
 	NullVersion bool
@@ -187,6 +189,7 @@ type olhUnlink struct {
 	MarkerCmp   *olhMarkerCmp
 	NoMarker    bool
 	OLH         *rgw.BIEntry
+	Held        []rgw.BIEntry
 }
 
 // errOLHEntryMoved ends an unlink whose name's OLH entry is no longer the one
@@ -567,7 +570,7 @@ func (s *Store) unlinkVersion(ctx context.Context, rec *op.BucketRecord, key met
 	f := olhUnlinkFields{epoch: p.Epoch, nullVersion: p.NullVersion}
 	var held []rgw.BIEntry
 	if p.OLH != nil {
-		held = append(held, *p.OLH)
+		held = append(append(held, *p.OLH), p.Held...)
 	}
 	if p.NoMarker {
 		held = append(held, rgw.BIEntry{Type: rgw.BIIndexInstance, Idx: rgw.InstanceIndexKey(versionKey(olhHeadKey(key)), true)})

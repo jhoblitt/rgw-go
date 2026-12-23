@@ -753,6 +753,23 @@ func (s *Store) cancelPendingOp(ctx context.Context, rec *op.BucketRecord, key m
 // reads the option from the OSD's configuration, and rgw-go from its own, an
 // option of the rgw service as of the osd's.
 func (s *Store) indexTagTimeout(ctx context.Context, x *indexOp) (time.Duration, error) {
+	h, err := s.shardHeader(ctx, x)
+	if err != nil {
+		return 0, err
+	}
+	if h.TagTimeout != 0 {
+		return time.Duration(h.TagTimeout) * time.Second, nil //nolint:gosec // a tag timeout in seconds fits a Duration
+	}
+	if s.conf != nil {
+		if d, cerr := s.conf.Seconds("rgw_pending_bucket_index_op_expiration"); cerr == nil && d > 0 {
+			return d, nil
+		}
+	}
+	return pendingOpExpiryDefault, nil
+}
+
+// shardHeader is the header of x's shard, read by a bucket_list of no entries.
+func (s *Store) shardHeader(ctx context.Context, x *indexOp) (rgw.DirHeader, error) {
 	var h rgw.DirHeader
 	err := x.readShard(ctx, func(sh indexShard) error {
 		rop := radosclient.NewReadOp()
@@ -768,17 +785,9 @@ func (s *Store) indexTagTimeout(ctx context.Context, x *indexOp) (time.Duration,
 		return nil
 	})
 	if err != nil {
-		return 0, op.FromRADOS(fmt.Errorf("reading the header of the index shard of %s: %w", x.obj.Key.Name, err), op.ScopeObject)
+		return rgw.DirHeader{}, op.FromRADOS(fmt.Errorf("reading the header of the index shard of %s: %w", x.obj.Key.Name, err), op.ScopeObject)
 	}
-	if h.TagTimeout != 0 {
-		return time.Duration(h.TagTimeout) * time.Second, nil //nolint:gosec // a tag timeout in seconds fits a Duration
-	}
-	if s.conf != nil {
-		if d, cerr := s.conf.Seconds("rgw_pending_bucket_index_op_expiration"); cerr == nil && d > 0 {
-			return d, nil
-		}
-	}
-	return pendingOpExpiryDefault, nil
+	return h, nil
 }
 
 // completeDelAsRead completes x's prepared DEL, stamped with mtime, the
