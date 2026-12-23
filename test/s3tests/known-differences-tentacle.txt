@@ -299,3 +299,6 @@
 
 # An UploadPart or UploadPartCopy numbered below 1 or above 10,000 answers 400 InvalidArgument and stores nothing; radosgw stores a part under any 32-bit number (differences: "A part is numbered from 1 to rgw_multipart_part_upload_limit")
 ^s3tests\.functional\.test_s3::test_multipart_upload_part_number_out_of_range$
+
+# UploadPart and UploadPartCopy refuse x-amz-acl and the x-amz-grant-* headers with 400 InvalidArgument, storing no part; radosgw takes them, stores the ACL on the part's head and judges the part's s3:PutObject check by them (differences: "UploadPart and UploadPartCopy take no ACL header")
+^s3tests\.functional\.test_s3::test_multipart_upload_part_acl_header$

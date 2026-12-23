@@ -6324,7 +6324,8 @@ Every new entry adds its row to this table, in document order.
   `Condition::eval` at both tags; derived from the source. Its Null half
   reproduced by phase 2 task S9's s3-test
   `test_bucket_policy_deny_null_false_key_present`, 2026-11-16, on
-  v19.2.7.
+  v19.2.7, and for an Allow, which serves a GetObject that lacks the key, by
+  task S27's `test_bucket_policy_allow_null_false_key_absent`, 2026-12-22.
 
 ## radosgw's date conditions wrap past 2554 and before 1970
 
