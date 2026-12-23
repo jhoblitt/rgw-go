@@ -89,9 +89,10 @@ type headWrite struct {
 	// replaced or removed since fails the write with the guard's error
 	// instead of counting as success. A versioned write with expect rewrites
 	// an existing version, which no failure of its completion or link
-	// removes (linkVersion). A copy onto itself and a lifecycle transition's
-	// raw copy make such writes, where radosgw guards on a head it may read
-	// again (docs/differences.md, "Object write differences" and "A lifecycle
+	// removes (linkVersion). A copy onto itself, whether it shares its tails
+	// or streams, and a lifecycle transition's raw copy make such writes,
+	// where radosgw guards on a head it may read again (docs/differences.md,
+	// "A copy onto itself is guarded on the head it read" and "A lifecycle
 	// transition lands only on the version it read").
 	expect *op.ObjectState
 	// keepLock marks a write that keeps the version's lock state as it is,
@@ -233,6 +234,11 @@ func (s *Store) checkPreconditions(st *op.ObjectState, ifMatch, ifNoneMatch stri
 // written by a head write the OSD ran twice, its first reply lost. The write
 // then answers as one that timed out, since a pass over its own head would
 // queue the tails the head names.
+//
+// A write held to one head (headWrite.expect) has one pass, and what refuses
+// it is final. A copy onto itself that streamed its data still reads the head
+// that refused it, since its caller frees the tails it stored: they stay when
+// that head is its own or cannot be read.
 func (s *Store) writeMeta(ctx context.Context, hw *headWrite, x *indexOp) (headResult, error) {
 	if hw.key.Name == "" {
 		// _do_write_meta's "cannot write object with empty name", -EIO
@@ -271,7 +277,18 @@ func (s *Store) writeMeta(ctx context.Context, hw *headWrite, x *indexOp) (headR
 		return s.doWriteMeta(ctx, hw, x, missing, missing, mtime, true, nil)
 	}
 	if hw.expect != nil {
-		return s.doWriteMeta(ctx, hw, x, hw.expect, hw.expect, mtime, false, s.unguardedNullInit(hw, hw.expect))
+		res, err := s.doWriteMeta(ctx, hw, x, hw.expect, hw.expect, mtime, false, s.unguardedNullInit(hw, hw.expect))
+		refused, ok := errors.AsType[*headRefused](err)
+		if !ok {
+			return res, err
+		}
+		switch st, rerr := s.readWriteHead(ctx, hw); {
+		case rerr != nil:
+			return headResult{}, inDoubt(hw, rerr)
+		case s.holdsWrite(st, hw):
+			return headResult{}, inDoubt(hw, errOwnHead)
+		}
+		return s.cancelWrite(hw, x, refused.err)
 	}
 	assumeNoent := hw.ifMatch == "" && hw.ifNoneMatch == ""
 	if assumeNoent {
@@ -408,10 +425,15 @@ func (x *indexOp) renew(ctx context.Context, hw *headWrite, st *op.ObjectState, 
 // answers as an error though the ETag may stand. If-None-Match: * compares no
 // tag, so its only refusal says the key exists. A write whose outcome is unknown,
 // one that rewrites the head it names (headWrite.expect) and a non-atomic one
-// are never sent again.
+// are never sent again. Of the writes with expect only a request's copy that
+// stored tails of its own is judged, on a refused compare: one that shares its
+// tails frees none, and a head that is gone names none.
 func judgedRefusal(hw *headWrite, err error) bool {
-	if hw.nonAtomic || hw.expect != nil {
+	switch {
+	case hw.nonAtomic:
 		return false
+	case hw.expect != nil:
+		return hw.modifyTail && !hw.keepLock && errors.Is(err, radosclient.ErrCanceled)
 	}
 	if errors.Is(err, radosclient.ErrCanceled) {
 		return true
@@ -725,12 +747,19 @@ func (s *Store) guardHead(w *radosclient.WriteOp, hw *headWrite, st, cur *op.Obj
 	}
 	if hw.expect != nil {
 		// The expected head is always compared: on its write tag, or, for a
-		// head whose tag radosgw would fake, on its stored manifest, which
-		// names the tails the write keeps.
+		// head whose tag radosgw would fake, on the tag's absence, which every
+		// write since ends, an attribute write too, and on what an OLH head
+		// whose data a delete removed has not: its stored manifest, which names
+		// the tails the write keeps, or without one its ETag.
 		if tag := st.Attrs[meta.AttrIDTag]; len(tag) > 0 {
 			w.CmpXattr(meta.AttrIDTag, radosclient.CmpEQ, tag)
+			return nil
+		}
+		w.CmpXattr(meta.AttrIDTag, radosclient.CmpEQ, nil)
+		if m := st.Attrs[meta.AttrManifest]; len(m) > 0 {
+			w.CmpXattr(meta.AttrManifest, radosclient.CmpEQ, m)
 		} else {
-			w.CmpXattr(meta.AttrManifest, radosclient.CmpEQ, st.Attrs[meta.AttrManifest])
+			w.CmpXattr(meta.AttrETag, radosclient.CmpEQ, st.Attrs[meta.AttrETag])
 		}
 		return nil
 	}

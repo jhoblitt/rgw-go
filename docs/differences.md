@@ -14433,8 +14433,8 @@ does the following.
     and the one sent again succeeds, but it may free live tails, the first
     one's head having landed. A completion that finds the head another
     completion of its upload wrote leaves it, since both name the same parts. A
-    copy that shares its own tails and a lifecycle transition, which rewrite
-    the very head they read, stay refused.
+    copy onto itself and a lifecycle transition, which rewrite the very head
+    they read, stay refused.
   - The fix open upstream,
     [ceph/ceph#74317](https://github.com/ceph/ceph/pull/74317), orders the two
     by mtime instead, a head older than the write being no winner. rgw-go only
@@ -14447,8 +14447,15 @@ does the following.
   - On a mixed fleet a radosgw's own overwrite still loses to an attribute
     write or a fence made through rgw-go, and is answered 200.
 - **A copy onto itself is guarded on the head it read.** A copy of an
-  object onto itself keeps the object's tails and writes its manifest back
-  under a new head. radosgw writes that head as any other: an exclusive
+  object onto itself, which is how a client changes its metadata, keeps the
+  object's tails and writes its manifest back under a new head, or streams
+  the data into a new object. It streams an object without a tail, so any that
+  fits its head, 4 MiB by default; one whose tails lie under another storage
+  class or in another pool than the copy's; and one whose head is larger than
+  a chunk
+  ([rgw_rados.cc:4878-4911](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L4878-L4911),
+  [rgw_rados.cc:5103-5139](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L5103-L5139)).
+  radosgw writes either head as any other: an exclusive
   create, and on EEXIST a guarded write on the head as it reads it then
   (`write_meta`, `driver/rados/rgw_rados.cc:3419-3440` at v19.2.6), not on
   the head the copy was read from (`RGWCopyObj::execute`, `rgw_op.cc:5599`
@@ -14459,14 +14466,32 @@ does the following.
   (`docs/ceph-upstream-bugs.md`, "[radosgw's copy of an object onto itself
   can land its old manifest on tails queued for the
   GC](ceph-upstream-bugs.md#radosgws-copy-of-an-object-onto-itself-can-land-its-old-manifest-on-tails-queued-for-the-gc)").
-  rgw-go writes a copy onto itself in one guarded write, compared with the
-  write tag the copy read, or with its stored manifest when it has none,
-  and without the exclusive create. A head replaced since answers 409
+  A copy that streamed lands the old bytes the same way, whole: a PUT answered
+  200 while the copy ran is gone, and a deleted object is back.
+  rgw-go writes a copy onto itself, of either form, in one guarded write,
+  compared with the write tag the copy read, or, on a head without one, with
+  the tag's absence and the stored manifest, or the ETag where there is no
+  manifest either, and without the exclusive create. A head replaced since answers 409
   ConcurrentModification, as radosgw answers a read whose head guard fails
   (ECANCELED, `rgw_common.cc:141` at v19.2.6, `:143` at v20.2.4); a head
   removed since answers 404 NoSuchKey, as a copy of a missing source does.
   Either way the newer object, or the deletion, stands, where radosgw
-  answers 200.
+  answers 200, and the tails a copy streamed are freed.
+  - An attribute write of the object, a reader's fence and another copy onto
+    itself also replace the head, so the copy answers 409 over them too, and
+    the client sends it again. rgw-go does not read the source anew itself:
+    the request's copy-source conditions were judged on the object it read.
+  - A DELETE of the null version that leaves the key's OLH head for its other
+    versions answers 409, as the head is there.
+  - A copy that streamed and whose compare is refused reads the head once
+    more before it frees its tails. When the head is its own, as an OSD that
+    ran its op twice leaves it, or cannot be read, it answers 408
+    RequestTimeout and keeps them, as it does when its head write times out. A
+    copy that shares its tails has none to free, and answers 409.
+  - The copy is onto itself when the version its source's OLH was followed to
+    is its destination (the next entry). One whose source names
+    `versionId=null` is not, as in radosgw, though it reads the same head: it
+    is written as an overwrite, over whatever the key then holds.
 - **A copy onto its own key in a suspended bucket references the current
   version's tails.** On a bucket whose versioning is suspended, a copy of a
   key onto itself, which the S3 handler lets through with
