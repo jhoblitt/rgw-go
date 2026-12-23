@@ -5491,6 +5491,39 @@ V42's adversarial review found it (round 5), and V42 reproduced it step by step 
   delete can leave the same.
 - **Depends on:** V42 and V45, merged. **PR:** one. **Brief:** about 20 lines.
 
+### Task V61: a write begun before versioning leaves the null version's list entry pending
+
+C20's last check on a cluster met it, 2026-12-23, on Tentacle. V55, V56, V57, V59 and V60 are numbered
+on branches not merged yet.
+
+- **Layer:** driver. **Cluster:** yes, both releases.
+- **Files:** to be settled by the first step; likely `internal/driver/olh.go` and the write that completes
+  after versioning was switched on; specs; `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
+- **Why:** a write prepares its index entry with a bucket record read before versioning was enabled. A PUT
+  that makes a version of the same key then lands first, and the class turns the key's plain entry into the
+  null version's instance and list entries, the pending op in both. That much was seen. From the source, the
+  first write's completion or cancel then changes the instance entry alone, as in C20's case, so the list
+  entry stays pending. A radosgw's listing repairs such an entry over the key's version marker and counts
+  the null version twice (registry, "radosgw's listing repair of a null version's list entry overwrites or
+  removes the key's version marker"). The registry and `docs/differences.md` say that rgw-go's own versioned
+  writes leave no list entry pending, which this case makes untrue if it holds to the end.
+- **First step:** run the schedule to its end on a cluster of each release: the first write rgw-go's and then
+  a radosgw's, once completing and once cancelling, then a radosgw's listing. If no entry is left pending,
+  the task ends with the specs and no change of code.
+- **Behaviour:**
+  1. After rgw-go's first write has completed or cancelled, no list entry of the key is pending, the version
+     marker stands after a radosgw's listing, and the bucket's count is right.
+  2. A first write that is a radosgw's is mended by rgw-go's later write or its listing where that costs no
+     extra op on a whole key; otherwise it is recorded as a limit.
+- **Specs:** the schedule on a cluster of each release, with nothing added to an in-memory stand-in (T-12);
+  the op count of a write over a whole key, unchanged.
+- **s3-tests (PP-19):** none: it needs a write held while versioning is switched on.
+- **Exclusions and registry:** this trigger joins the registry entry above, with what a radosgw does; the two
+  sentences that say no list entry is left pending are made true or corrected.
+- **Depends on:** C20, whose rule for the null version's list entry it extends, and V53, which changes how
+  rgw-go's listing repairs an entry. **PR:** one. **Brief:** about 25 lines.
+
 ## Order
 
 At most three implementers at once. A wave starts when the tasks it depends on have merged;
@@ -5525,6 +5558,7 @@ recordings land one at a time through the controller.
 | after F53 | V53 | F53 merged, whose purge meets the race and whose spec table takes the case back |
 | after the 50 writers' spec | V54 | branch `stale-entry-spec` merged, whose forced schedule V54 turns round for one gateway |
 | after V42 | V58 | V42 and V45 merged: V42's marker is what the write meets, and V45 changes `internal/driver/olh.go` |
+| after C20 and V53 | V61 | C20 and V53 merged: it extends C20's rule for the null version's list entry, and V53 changes the listing's repair |
 
 - V41, V38 and V37 all change the purge (`internal/driver/purge.go`) and the reference form V32
   leaves, so they merge one after the other in that order: V41 settles where the reference may be
