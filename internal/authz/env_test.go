@@ -198,6 +198,22 @@ var _ = Describe("BuildEnv", func() {
 			}
 		})
 
+		DescribeTable("folds only the ASCII letters of the parameter, as RGWEnv's strcasecmp does",
+			func(param string, want []string) {
+				for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
+					cfg = envConfig(rel)
+					cfg.RemoteAddrParam = param
+					r := envRequest(http.MethodGet, "b", "o", "", "X-Client-Ip-Source", "1.2.3.4")
+					Expect(sourceIP(cfg, r)).To(Equal(want), "%s", rel)
+				}
+			},
+			Entry("in capitals", "HTTP_X_CLIENT_IP_SOURCE", []string{"1.2.3.4"}),
+			Entry("in lower case", "http_x_client_ip_source", []string{"1.2.3.4"}),
+			Entry("in mixed case", "Http_X_Client_Ip_Source", []string{"1.2.3.4"}),
+			Entry("with U+017F, which upper-cases to S", "HTTP_X_CLIENT_IP_\u017fOURCE", nil),
+			Entry("with U+0131, which upper-cases to I", "HTTP_X_CLIENT_\u0131P_SOURCE", nil),
+		)
+
 		It("reads the content type and length headers under their CGI names", func() {
 			r := envRequest(http.MethodPut, "b", "o", "", "Content-Type", "10.0.0.1", "Content-Length", "10.0.0.2")
 			cfg.RemoteAddrParam = "CONTENT_TYPE"

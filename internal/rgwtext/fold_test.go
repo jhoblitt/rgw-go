@@ -48,3 +48,14 @@ var _ = Describe("EqualFold", func() {
 		}
 	})
 })
+
+var _ = DescribeTable("ToUpper capitalizes ASCII letters alone",
+	func(in, want string) { Expect(rgwtext.ToUpper(in)).To(Equal(want), "%q", in) },
+	Entry("lower case", "http_x_real-ip", "HTTP_X_REAL-IP"),
+	Entry("mixed case", "Az@[`{aZ", "AZ@[`{AZ"),
+	Entry("capitals", "REMOTE_ADDR", "REMOTE_ADDR"),
+	Entry("empty", "", ""),
+	Entry("U+017F, which strings.ToUpper maps to S", "a\u017fa", "A\u017fA"),
+	Entry("U+0131, which strings.ToUpper maps to I", "\u0131p", "\u0131P"),
+	Entry("bytes that are not UTF-8", "a\xffz", "A\xffZ"),
+)
