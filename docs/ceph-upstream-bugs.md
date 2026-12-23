@@ -676,6 +676,7 @@ its checks against the source at a named tag.
 | [radosgw reads the line feed minio-go writes before a trailer's CRLF as part of its value](#radosgw-reads-the-line-feed-minio-go-writes-before-a-trailers-crlf-as-part-of-its-value) | none | none | ✓ |
 | [radosgw lets a suspended user upload through a browser form](#radosgw-lets-a-suspended-user-upload-through-a-browser-form) | [#83784](https://tracker.ceph.com/issues/83784) | [ceph/ceph#74591](https://github.com/ceph/ceph/pull/74591) | ✓ |
 | [radosgw judges a POST object without the bucket's tags](#radosgw-judges-a-post-object-without-the-buckets-tags) | [#82944](https://tracker.ceph.com/issues/82944), [#84123](https://tracker.ceph.com/issues/84123) and [#83411](https://tracker.ceph.com/issues/83411) are related | none | ✓ |
+| [radosgw matches a bucket policy's patterns however long that takes](#radosgw-matches-a-bucket-policys-patterns-however-long-that-takes) | none | none | ✓ |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -44345,3 +44346,56 @@ Every new entry adds its row to this table, in document order.
   two sets apart. The three pull requests are open.
 - **Found:** an automated security review of phase 2 task BC-32, 2026-12-23,
   setting the form's tag rule against PutObject's.
+
+## radosgw matches a bucket policy's patterns however long that takes
+
+- **Kind:** defect, possibly security-relevant, unfixed through v21.2.0. Reproduced
+  with the images' own fnmatch(3), called as radosgw calls it, not on a running
+  radosgw.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - `match_wildcards`, through which a policy's conditions and resources are
+    matched ("[radosgw's policy patterns are fnmatch
+    patterns](#radosgws-policy-patterns-are-fnmatch-patterns)"), hands each
+    pattern and the request's value to fnmatch(3)
+    ([rgw_string.cc:7-22](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_string.cc#L7-L22),
+    [rgw_string.cc:7-22](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_string.cc#L7-L22)).
+    After a `*`, glibc's starts again at each byte of the value, so a pattern
+    can cost its length times the value's.
+  - Processor time of glibc 2.34 in the quay.io/ceph/ceph images, for the
+    patterns that 1 MiB of a policy's condition holds, against one header of
+    16,000 bytes of `a`. A row of more than 5 s is extrapolated from the
+    patterns matched in 5 s:
+
+    | Patterns | v19.2.7 | v20.2.4 |
+    |---|---|---|
+    | `http://www.example.com/*` | 0.004 s | 0.004 s |
+    | `*aN*` | 12 s | 14 s |
+    | `*a?N*` | 13 s | 16 s |
+    | `*[a]N*` | 13 s | 14 s |
+    | `*`, 100 times `a`, then `N` | 16 s | 17 s |
+    | one, `*[`, then `x` repeated, then `]` | 18 s | 20 s |
+
+  - PutBucketPolicy takes a document of `rgw_max_put_param_size`, 1 MiB by
+    default; Amazon S3 takes one of 20 KB
+    ([add-bucket-policy.md:37](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/add-bucket-policy.md?plain=1#L37)).
+  - A DeleteObjects evaluates the policy again for each key
+    ([rgw_op.cc:6824-6847](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6824-L6847),
+    [rgw_op.cc:7743-7775](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7743-L7775)),
+    and takes a key of any length its body holds
+    ([rgw_multi_del.cc:17-32](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_multi_del.cc#L17-L32),
+    [rgw_multi_del.cc:17-32](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_multi_del.cc#L17-L32)).
+- **Trigger:** any request, one without credentials too, to a bucket whose policy
+  holds such patterns.
+- **Impact:** whoever may set a bucket's policy can have one cheap request keep a
+  processor busy for seconds, and a DeleteObjects for as many times that as it
+  has keys.
+- **Releases:** v19.2.7, v20.2.4 and v21.2.0
+  ([rgw_string.cc:7-22](https://github.com/ceph/ceph/blob/v21.2.0/src/rgw/rgw_string.cc#L7-L22)).
+- **rgw-go:** bounds what a request's matching may take, and refuses one that
+  needs more (`docs/differences.md`, "A request whose policies cost too much to
+  match is refused").
+- **Upstream:** none. A search of the tracker's full text and of ceph/ceph's pull
+  requests for `fnmatch` and `match_wildcards` on 2026-12-23 found the change to
+  fnmatch(3), [ceph/ceph#53156](https://github.com/ceph/ceph/pull/53156), and no
+  report of its cost. Sent for reproduction and disclosure.
+- **Found:** plan task S32, 2026-12-23.
