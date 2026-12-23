@@ -1553,7 +1553,8 @@ Found by C18's reviews on 2026-12-22 (P4, R5), on the emulator, and numbered bef
     just read the version still stored. DeleteObjects reports it as the key's error.
   - `DELETE versionId=null` of a null version whose version marker the clear took finds no entry
     (`getInstanceEntryBI`), so it answers NoSuchKey, which both ops answer as success, and the
-    version stays stored.
+    version stays stored. V55 keeps the marker where a PUT or a DELETE without a version meets a late listing repair, so
+    what is left to this task is the marker radosgw's own writers lose there, and the one the clear takes.
 - **Behaviour:**
   1. `errKeptStored` gets an answer of its own, one S3 clients retry, in DeleteObject and
      DeleteObjects. Every other ErrConcurrentModification answers as now.
@@ -1571,7 +1572,7 @@ Found by C18's reviews on 2026-12-22 (P4, R5), on the emulator, and numbered bef
   good or answered with the error; an absent null version still 204; an ordinary lost race still 204.
 - **s3-tests (PP-19):** none: no client can cause the state.
 - **Exclusions and registry:** `docs/differences.md`, as radosgw answers 204 to both.
-- **Depends on:** C18, and V42 and V43, which change these paths. **PR:** one, or one for each
+- **Depends on:** C18, and V42, V43 and V55, which change these paths. **PR:** one, or one for each
   behaviour. **Brief:** about 35 lines.
 
 ### Task C23: lifecycle acts on a version linked before its index completion that C16 skips

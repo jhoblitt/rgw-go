@@ -5418,7 +5418,7 @@ version marker").
 
 - **Layer:** driver. **Cluster:** no.
 - **Files:** `internal/driver/list.go` (`checkDiskState`, `suggest`), `internal/driver/list_versions_test.go`,
-  `internal/driver/purge_finish_test.go`, the removal of a null version whose head is gone (step 1 finds where);
+  `internal/driver/purge_finish_test.go`, `internal/driver/delete_versioned.go`, `internal/driver/delete_null.go`;
   `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
 - **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
 - **Why:** on a suspended bucket, a listing that meets a new key's PUT sends an update of the key's plain entry in the
@@ -5436,10 +5436,14 @@ version marker").
   - sending none for such an entry: a dead gateway's pending op would then stay, and each listing read the head again;
   - waiting for the suggestions before the listing answers, or before a purge deletes: the first makes every listing
     pay, and the second leaves a client's listing and delete as they are.
+  On a bucket never versioned it compares that the key has no OLH entry instead. Only a radosgw write naming a
+  `versionId` gives a key there a version marker, which the class writes and clears together with the OLH entry, so the
+  compare needs no read.
 - **Decision, the side that deletes:** no check after the delete. radosgw's gateways send the same update without a
   compare, it can land after any check, and the check costs each delete a read. Instead the entry goes when it is next
   met: a DELETE of the null version and a purge that find a plain entry which exists, has no pending op and has no head
-  remove it and its count in the stats.
+  remove it and its count in the stats. On a bucket never versioned V42's removal of the null version does it, and puts
+  the version marker back whenever it finds the key's OLH entry without one.
 - **Known already:** F53's review put such an entry by hand over the marker that a DELETE without a version leaves on a
   suspended bucket. Every purge then answers ConcurrentModification and the bucket stays, three purges of three, on both
   releases, on main (e86b8d21eb0) and on F53 alike: the unlink of the null version is refused in each of its 100
@@ -5449,21 +5453,29 @@ version marker").
   entry over that marker, and all four and a purge over the marker a DELETE of `null` leaves, held between its unlink and
   its clear of the key's OLH, and once the OLH is cleared.
 - **Behaviour:**
-  1. No suggestion of rgw-go's changes a plain entry that is not the one it was made from, on such a bucket.
+  1. No suggestion of rgw-go's changes a plain entry that is not the one it was made from, on such a bucket. On one never
+     versioned, none changes the entry of a key that has got versions since.
   2. An entry a dead gateway left pending is still repaired by a listing once the tag timeout is over.
   3. A key listed without data, whoever's suggestion listed it, is gone after one DELETE of its null version or one
-     purge, and the bucket's stats are then what they were before the suggestion. A PUT under way is not taken for one.
+     purge, and the bucket's stats are then what they were before the suggestion. A PUT under way is not taken for one,
+     and one that read the key before the DELETE is listed once it answers. This holds while no PUT and no DELETE
+     without a version has met the entry (V55), the key's head holds no newer null data (V56), and the update landed
+     after the delete's own removal of the entry (V57). On v20 a shard whose reshard logs its writes answers SlowDown,
+     with nothing changed.
   4. One entry that changed does not hold back the repair of the others on its shard.
   5. The op counts of a listing with nothing to repair, of every listing of a bucket never versioned, and of a delete
      whose head is there are unchanged.
 - **What stays open, for `docs/differences.md`:** a suggestion of radosgw's still lists the key until behaviour 3 meets
-  it, and so does one of rgw-go's whose listing read the bucket before its versioning was set.
+  it.
 - **Seams:** none new.
 - **Specs:** on both releases:
   - a suggestion held until the null version's delete has answered, then let go: nothing is listed and the marker is
     whole. The same with a DELETE without a version, and with a removal suggested before the head was written;
   - the same with a plain `dir_suggest_changes` as radosgw sends it, then a DELETE, and then a purge. The purge over the
     marker of a DELETE without a version is the review's case, and removes the bucket;
+  - on a bucket never versioned, both sides against V42's removal of the null version: a suggestion let go after a write
+    naming a `versionId` and after a DELETE; radosgw's update over the marker, then a DELETE stopped at any of its
+    writes, and one that a PUT meets at any of its own;
   - F53's case, which its PR took out: `"a new key on a suspended bucket": {suspended: true}` in the table of
     `purge_finish_test.go`, in place of the comment that says why it is not there. Its two specs count no refused purge
     for this case, since a purge deletes a key it lists. A loop of 100 runs of each passes.
@@ -5567,6 +5579,111 @@ by step on both releases, on the emulator, and with real requests on a Squid and
   `docs/differences.md` gains the rule.
 - **Depends on:** the change to V44's 50 writers' spec that forces the schedule (branch `stale-entry-spec`); not V47.
   **PR:** one. **Brief:** about 25 lines.
+
+### Task V55: a PUT or a DELETE without a version that meets an index entry without data keeps the key's version marker
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `internal/driver/headwrite.go`, `internal/driver/put_versioned.go` (`linkNull`), the null delete marker's
+  link, `internal/driver/delete_versioned.go` (`dropDataless`), their specs; `docs/differences.md`,
+  `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
+- **Why:** V53 takes such an entry only on a DELETE of `null` and a purge. On a suspended bucket, a PUT or a DELETE
+  without a version that meets it while the key has an OLH entry links over it: the class turns the plain entry into
+  the null version's own and writes no marker. The older null delete marker stays listed, a second entry marked
+  latest. A later DELETE of `null` answers NoSuchKey (204 to a client) with the PUT's data listed and served, and a
+  purge answers BucketNotEmpty. C22's behaviour 2 mends the DELETE that follows, not the lost marker or the older
+  delete marker's entries. On a bucket never versioned, a PUT without a version over a key that a radosgw write naming a
+  `versionId` gave versions does the same to an older null version. V53's DELETE takes both off the listing, and the
+  older one's count stays in the bucket's stats.
+
+  After a PUT of a version the late entry stands beside the null version's own, with the data in the head. A PUT
+  without a version then answers 200 and leaves no marker, and a DELETE of `null` answers 204 with that PUT's data
+  still listed and served. A null PUT under way answers 503 with its data stored. On an enabled bucket a DELETE without
+  a version leaves the late entry listed as the latest.
+- **To settle first:** where the entry is seen at no cost to an ordinary write. A compare in the link's own op, that
+  the plain entry is the version marker, sees every state above and costs no read. A read of the plain entry only when
+  the head is an OLH head without null data misses the state a PUT of a version leaves.
+- **Behaviour:**
+  1. A PUT and a DELETE without a version that find a settled plain entry, an OLH entry, and either no null data in the
+     head or a null data entry at the 0x80 key, where V56's rule says which goes, take the entry with V53's removal
+     before they link. The marker is then the class's, one null version or null
+     delete marker is listed, and the stats are what they are without the late update.
+  2. A write under way is never taken for one. A lost compare starts the write's index step again.
+  3. A shard whose v20 reshard is in its log state is refused as V53 refuses it.
+  4. The op counts of a PUT and a DELETE that meet no such entry are unchanged, or the one read is recorded.
+- **Specs:** on both releases, over the marker of a DELETE without a version, alone and with a version v1 under it:
+  late update, then PUT; then DELETE; each followed by DELETE of `null` and by a purge, which removes the bucket. The
+  entry changed between the read and the removal. The "held" case, a late update between a delete's unlink and its
+  clear: PUT, then DELETE of `null`, which today answers success and leaves the PUT's version. Breaks: no removal; no
+  marker put back; no compare.
+- **s3-tests (PP-19):** none: the race needs steps held apart.
+- **Exclusions and registry:** `docs/differences.md`; the registry entry "radosgw's listing repair of a key's plain
+  entry lands after a delete and overwrites the version marker".
+- **Depends on:** V53, and V56, whose rule it uses. Before C22, which then keeps only the states radosgw leaves.
+  **PR:** one. **Brief:** about 35 lines.
+
+### Task V56: a DELETE of the null version removes the version behind a late listing repair
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `internal/driver/olh.go` (`unlinkVersion`), `internal/driver/delete_versioned.go`,
+  `internal/driver/list_versions_test.go`; `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: a delete that removes data. Adversarial review applies (PP-14).
+- **Why:** a PUT, a DELETE without a version and a second PUT leave the second null version behind the version marker,
+  its data in the head. An update a listing made from the first PUT lands over the marker. The head has data, so V53
+  leaves the entry. A DELETE of `null` unlinks the late entry and removes the head: the second null version stays
+  listed and counted with no data, the next DELETE of `null` answers NoSuchKey, and a purge answers BucketNotEmpty. An
+  update made from the null version's list entry (flags 3) does the same, and leaves its data entry and one count
+  listed nowhere. V53 takes neither: `settledPlain` leaves an entry flagged a version, as main does.
+
+  A PUT of a version over a key that was a plain object leaves the same entry: the late entry and the null data entry
+  are then of one write, whose data the head holds. A DELETE of `null` answers 204 and a GET 404, and the null version
+  stays listed and counted; the next DELETE of `null` answers 204 and changes nothing.
+- **Behaviour:**
+  1. A DELETE of `null` that finds a settled plain entry, flagged a version or not, beside an OLH entry and a null
+     data entry at the 0x80 key, drops the plain entry and its count, puts the marker back, starts again, and removes
+     the null version the data entry names.
+  2. It does so when the late entry carries the null data entry's write tag, whatever the head holds, or when the
+     head's write is the data entry's and not the late entry's. Otherwise the delete fails with a retryable error and
+     changes nothing.
+  3. A purge removes the bucket. The stats are what they were before the update.
+  4. A delete that meets no such state sends the ops it sent before, or the one read is recorded.
+- **Specs:** on both releases: the schedule above with an update from the plain entry and one from the null version's
+  list entry, then DELETE of `null`, DELETE of `null` with If-Match of each ETag, GET, and a purge; a PUT under way
+  behind the marker; and a plain object's update landed after a PUT of a version, on a suspended and an enabled bucket,
+  alone and with a null PUT under way that completes and one that cancels. Breaks: the write not compared; the plain
+  entry taken when the head is its own; equal tags not taken.
+- **s3-tests (PP-19):** none.
+- **Exclusions and registry:** a difference; the two registry entries on radosgw's listing repair.
+- **Depends on:** V53. **PR:** one. **Brief:** about 35 lines.
+
+### Task V57: a late listing repair between a delete's unlink and its removal leaves no entry behind
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `internal/driver/olh.go`, `internal/driver/olh_index.go` (the replay's prepare, completion and clear),
+  `internal/driver/purge.go`, specs; `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
+- **Why:** a DELETE of `null` unlinks the version. An update of radosgw's lands over the marker before the replay's
+  index prepare. The prepare and the completion then take the plain entry, the clear drops the OLH, and the null
+  version's own data entry stays at the 0x80 key with one count. No listing shows it and DELETE of `null` answers
+  NoSuchKey. A purge answers BucketNotEmpty until the entry is older than the tag timeout.
+
+  A PUT that completed behind the marker before the update landed is listed twice, once with the older object's size. One
+  DELETE of `null` takes that entry and the PUT's data, and leaves the PUT's own entry listed. V49's clear does not
+  mend it, since it moves the null data entry only onto the marker.
+- **Behaviour:**
+  1. When the delete answers success, neither the null data entry nor its count is left, whenever the update landed
+     after the unlink.
+  2. The entry goes only when it is as the delete read it and the head has no null data. One with a pending op, or one
+     a newer PUT wrote, stays.
+  3. A purge over the entry an earlier delete left removes the bucket without waiting for the timeout only if no write
+     can be behind it; otherwise it answers as today.
+  4. A delete that meets no late update sends the ops it sent before.
+- **Specs:** on both releases: the update let go after the unlink, after the prepare, after the head's removal and
+  after the completion, each followed by a listing, the stats, a PUT and a purge; a PUT of the key at each of those
+  points, listed and counted once. Breaks: no compare; an entry with a pending op taken.
+- **s3-tests (PP-19):** none.
+- **Exclusions and registry:** a difference; the registry entry.
+- **Depends on:** V53; V45 and V49, merged. **PR:** one. **Brief:** about 30 lines.
 
 ### Task V58: a radosgw's refused write takes the entry of a null marker a failed delete left, and writes answer 404
 
@@ -6388,6 +6505,7 @@ recordings land one at a time through the controller.
 | after F53 | V53 | F53 merged, whose purge meets the race and whose spec table takes the case back |
 | after the 50 writers' spec | V54 | branch `stale-entry-spec` merged, whose forced schedule V54 turns round for one gateway |
 | after V42 | V58 | V42 and V45 merged: V42's marker is what the write meets, and V45 changes `internal/driver/olh.go` |
+| after V53 | V56, then V55, before C22; V57 | V53 merged, whose removal of an entry without data V55 and V56 use, and V49, whose clear V57 changes; V55 uses V56's rule for which entry goes, and both change `internal/driver/delete_versioned.go`. V56, V57 and V58 all change `internal/driver/olh.go`, so they run one after the other |
 | after WP-45 | V59, not beside V58 | WP-45 merged, whose undo leaves the same state; V58 changes `internal/driver/olh.go` too |
 | after V54 | V60, V64 | V54 merged: V60's awaited completions join its rule, and V64 keeps the order it judges them in. Both change `internal/driver/completion.go`: either order, the later rebases |
 | after C20 and V53 | V61 | C20 and V53 merged: it extends C20's rule for the null version's list entry, and V53 changes the listing's repair |
