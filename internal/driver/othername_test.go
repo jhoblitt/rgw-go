@@ -20,13 +20,16 @@ import (
 )
 
 // opTap counts the reads and the whole object listings sent to a cluster, and
-// can fail a listing or hide an object from it.
+// can fail a listing or hide an object from it, or every write past a number of
+// them, as those of a process that stopped there.
 type opTap struct {
 	*fakerados.Cluster
 	reads, listings atomic.Int64
 	failList        atomic.Pointer[error]
 	hide            atomic.Pointer[string]
 	onList          atomic.Pointer[func()]
+	stops           atomic.Bool
+	writesLeft      atomic.Int64
 }
 
 func (t *opTap) Pool(ctx context.Context, pool, namespace string) (radosclient.Pool, error) {
@@ -45,6 +48,13 @@ type tappedPool struct {
 func (p *tappedPool) Read(ctx context.Context, oid string, rop *radosclient.ReadOp, flags radosclient.OpFlags) (uint64, error) {
 	p.tap.reads.Add(1)
 	return p.Pool.Read(ctx, oid, rop, flags)
+}
+
+func (p *tappedPool) Write(ctx context.Context, oid string, w *radosclient.WriteOp, flags radosclient.OpFlags) (uint64, error) {
+	if p.tap.stops.Load() && p.tap.writesLeft.Add(-1) < 0 {
+		return 0, &radosclient.Error{Errno: int32(syscall.EIO), Op: "write " + oid}
+	}
+	return p.Pool.Write(ctx, oid, w, flags)
 }
 
 func (p *tappedPool) ListObjects(ctx context.Context, fn func(oid, locator string) error) error {

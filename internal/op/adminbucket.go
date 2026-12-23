@@ -148,7 +148,8 @@ type RenameIntent struct {
 	From []string `json:"from,omitempty"`
 	// Left is how the attempt that wrote this record onto an instance left
 	// the bucket's instances, which rgw-go's RADOS driver records and a
-	// retry compares; nil in the record the new name's entry point carries.
+	// retry compares. In the record the new name's entry point carries it is
+	// what a rename that finishes one of radosgw's found there, and else nil.
 	Left *RenameLeft `json:"left,omitempty"`
 }
 
