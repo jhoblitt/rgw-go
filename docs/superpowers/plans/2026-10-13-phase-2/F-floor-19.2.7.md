@@ -3141,7 +3141,8 @@ absent"). It loses other users' records, so it goes before every other F task no
 - **Layer:** admin and op. **Cluster:** no.
 - **Files:** `ParseArgs`, `Args.String` and the readers beside it (`internal/admin/request.go`); the
   handlers that read a name or a flag that deletes; `usageScope` and `TrimUsage` (`internal/op/adminusage.go`);
-  `SetBucketQuota` (`internal/op/adminbucket.go`); their specs; `docs/differences.md`.
+  `SetBucketQuota` (`internal/op/adminbucket.go`); the key and subuser ops
+  (`internal/op/adminuser_sub.go`); their specs; `docs/differences.md`.
 - **Security boundary:** yes, the admin API's arguments. Adversarial review.
 - **Why:** a `%` that two hex digits do not follow empties the text it stands in, and one at the end
   is cut off with what follows it. That happens in the query's decoding, which loses the argument's
@@ -3161,16 +3162,19 @@ absent"). It loses other users' records, so it goes before every other F task no
   2. An argument that is present and empty once decoded answers 400 wherever an absent one means every
      user, every bucket or no filter. It is never read as absent. For a `uid` the test is on the user it
      parses to, not on its text: one whose string form is empty, as for `uid=`, `uid=$` and `uid=$$`,
-     is refused.
-  3. The bucket quota refuses such a `uid` too, `uid=` included. An absent one is refused there
-     already. One that names a tenant and no id, `uid=acme$`, is read as today.
+     is refused. One that names a tenant or a namespace and no user, `uid=acme$`, is refused on the
+     usage show, the usage trim and the bucket info when no `bucket` is given.
+  3. The bucket quota refuses a `uid` whose string form is empty too, `uid=` included. An absent one is
+     refused there already. `uid=acme$` gives the bucket's tenant there, and on a bucket info that names
+     a bucket.
   4. `remove-all` and `purge-data`, empty or bare, answer 400, as `purge-objects`, `bypass-gc` and `fix`
      do now (`destructive`, `internal/admin/bucket.go`): radosgw reads such a flag as true, and a flag
      that deletes says true in words.
   5. An argument whose empty value has a meaning of its own keeps it. The task lists every argument of
      every admin route with what empty means for it, and the list goes to the review. It holds at least:
      - `marker=`, which starts a listing at its beginning, and `email=`, which clears a user's email;
-     - `tenant=`, which names no tenant;
+     - `tenant=`, which names no tenant, but for a bucket removal's and a usage request's, which are
+       refused;
      - `quota-type=` on a user's quota, which means both quotas; the account quota refuses it already;
      - `access=`, which gives a subuser no permission;
      - every other boolean, which reads as true when it is empty or bare, but for the rate limit's
@@ -3178,20 +3182,38 @@ absent"). It loses other users' records, so it goes before every other F task no
      - the names whose presence selects an operation, whatever their value: `subuser`, `key`, `caps`,
        `index`, `policy`, `quota`, `list`, `object` and `sync`, and the metadata API's `key` and
        `myself`.
+
+     An empty value is refused where radosgw reads it as 0, or as an argument that is not there, and so
+     acts on more than was asked: the rate limit's four limits, a user's `max-buckets`, the limits of a
+     user's and a bucket's quota, a bucket link's `bucket-id`, a bucket removal's and a usage request's
+     `tenant`, and a `categories` that parses to none. A value that starts with a NUL is empty. The
+     dashboard's own pages, go-ceph's `rgw/admin` and radosgw-admin send none of these empty at either tag.
   6. The order of the work is the usage trim, the bucket quota, the usage show, then every other admin
      route, the metadata API's `key` and the account and realm routes included.
   7. The cap check comes first, so a caller without the cap learns nothing new. The 400's message
      names the argument.
-  8. An absent `uid` means what it does today, the trim's need of a `remove-all` that is true
-     included, and every argument the rules above do not refuse is read as today, a second time where
-     `get_string` does.
+  8. A usage request acts on what it names and no more:
+     - a trim that names neither a `uid` nor a `bucket` needs a `remove-all` that is true, dated or not,
+       as Ceph's documentation of the trim says at both tags
+       ([adminops.rst:261-266](https://github.com/ceph/ceph/blob/v19.2.7/doc/radosgw/adminops.rst#L261-L266),
+       [adminops.rst:261-266](https://github.com/ceph/ceph/blob/v20.2.4/doc/radosgw/adminops.rst#L261-L266));
+       the 400 tells the operator to add it;
+     - a show or a trim that names both answers 400 unless the user owns the bucket, and touches
+       nothing;
+     - a `tenant` without a `bucket` is refused.
+  9. The key and subuser routes answer 400 and change nothing when a `uid` is given and is not the user
+     found, by the access key or by a `subuser` of `<uid>:<name>`. With no `uid` both still find the user,
+     but the access key does not where such a `subuser` names somebody who does not exist.
+  10. Elsewhere an absent `uid` means what it does today, and every argument the rules above do not refuse
+      is read as today, a second time where `get_string` does.
 - **Seams:** one reader that tells absent, empty and undecodable apart, which every admin route uses,
   so that no handler can drop the difference.
 - **Specs:** on both releases, over a table of every admin route and each argument it reads: the two
   undecodable forms in each decoding, `%` at the end, the empty value and the bare name; for each `uid`,
   `$` and `$$` as well; the store and the usage log
   compared before and after. The usage trim with a `start`, an `end`, both and neither. A fuzz target
-  over the query: a trim never removes a record of a user the query does not name.
+  over the query: a trim never removes a record of a user the query does not name, of a bucket whose
+  owner is not the `uid` it names, or of everyone without a `remove-all` that is true.
   Deliberate breaks: the undecodable value read as empty; the lost pair skipped; the empty `uid` read
   as absent; the `uid`'s text tested and not the user it parses to; `remove-all=` read as true; one
   route left on the old reader.
