@@ -1117,13 +1117,20 @@ review and verified against the tree.
     A user radosgw or radosgw-admin wrote, or rgw-go wrote before the
     index, has no entries, so a key a write gains that the index holds no
     entry for is looked for outside it: in radosgw's key index, then in
-    every stored user, one read per user, every page of the user listing.
+    every stored user, every page of the user listing, each user read from
+    RADOS past the metadata cache, which may hold one that has the key as gone.
     Another user found holding the key, active or not, refuses the write as
     an entry would, and any failure to read the listing or a listed user
     refuses it too; only a user gone between the listing and its read is
     skipped. So the first rgw-go write gaining a key id no entry records
-    reads every user, as the routes' check did before the index; a user's
-    own next write claims its keys, after which a lookup is one read. The
+    reads every user, one RADOS read each and one after another; a user's
+    own next write claims its keys, after which a lookup is one read. No entry
+    records a new id, so each user create with an access key, access key
+    create and subuser create with one, and each activation or metadata put of
+    a key no entry records, costs a zone of N users N reads, and 2N when the
+    request names the id, which is looked for before the write and again as it
+    is claimed. No other request looks: not one that keeps, deactivates or
+    removes a key, and no S3 or Swift request. The
     index fences rgw-go writers only: radosgw never reads it, so a radosgw
     gateway can give a held inactive id to a second user at any time, not
     only while an rgw-go write is between its lookup and its create, and

@@ -379,9 +379,11 @@ var holderWalkPage = listPage
 // key, active or not, read from every page of the user section. A user
 // radosgw or radosgw-admin wrote, or rgw-go wrote before the index, has no
 // entry, nor has one whose removal has not ended or failed, so a missing entry
-// is no proof that no user holds the key. A user gone between the listing and
-// its read, or a key index entry naming a user that is gone, is skipped; any
-// other failure is returned, which refuses the key. No holder is ErrNoSuchUser.
+// is no proof that no user holds the key. The walk reads each user from RADOS,
+// since a cache that missed a notify may hold one that has the key as gone. A
+// user gone between the listing and its read, or a key index entry naming a
+// user that is gone, is skipped; any other failure is returned, which refuses
+// the key. No holder is ErrNoSuchUser.
 func (s *Store) keyHolderOutsideIndex(ctx context.Context, key string, except meta.UserID) (meta.UserID, error) {
 	rec, err := s.userFromIndex(ctx, s.keyIndexObj(key))
 	switch {
@@ -401,7 +403,7 @@ func (s *Store) keyHolderOutsideIndex(ctx context.Context, key string, except me
 			if uid == except {
 				continue
 			}
-			rec, err := s.GetUser(ctx, uid)
+			rec, err := s.getUserUncached(ctx, uid)
 			switch {
 			case errors.Is(err, op.ErrNoSuchUser):
 				continue

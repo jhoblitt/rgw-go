@@ -725,6 +725,34 @@ var _ = Describe("taking a user's keys away", func() {
 				gone()
 			})
 
+			DescribeTable("refuses a user's key ids to another on a gateway that does not know the user, while a removal has let them go",
+				func(ctx SpecContext, refused bool) {
+					Expect(s.GetUser(ctx, alice)).Error().To(MatchError(op.ErrNoSuchUser))
+					f.loseNotifies()
+					create(ctx, other)
+					takes := func() {
+						GinkgoHelper()
+						for _, key := range []string{"AKONE", "AKOFF"} {
+							Expect(names(holdersNS, key)).To(BeEmpty())
+							Expect(s.FindKeyHolder(ctx, key)).To(Equal(alice))
+							Expect(try(ctx, s, bob, give(key, true))).To(MatchError(op.ErrKeyExists))
+						}
+					}
+					if refused {
+						step("write", uidNS, "alice", func() { takes(); change(ctx, other, alice, rename) })
+						Expect(other.RemoveUser(ctx, get(ctx, other, alice))).To(MatchError(op.ErrConcurrentModification))
+						works()
+					} else {
+						c.FailNextWrite(rookMetaPool, uidNS, "alice", syscall.EIO)
+						Expect(other.RemoveUser(ctx, get(ctx, other, alice))).NotTo(Succeed())
+						takes()
+					}
+					Expect(get(ctx, other, bob).Info.AccessKeys).To(BeEmpty())
+				},
+				Entry("one that failed", false),
+				Entry("one a write of the user refuses", true),
+			)
+
 			DescribeTable("takes the rest past an index that does not decode, which a second removal finds gone once it is deleted",
 				func(ctx SpecContext, ns, oid string) {
 					create(ctx, s)
