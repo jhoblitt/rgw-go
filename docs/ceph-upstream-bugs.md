@@ -325,6 +325,7 @@ its checks against the source at a named tag.
 | [radosgw v21 writes rate limits that Squid and Tentacle misread without error](#radosgw-v21-writes-rate-limits-that-squid-and-tentacle-misread-without-error) | pending | pending | ✓ |
 | [Main's radosgw reads an empty account when its rate limiter gives tokens back](#mains-radosgw-reads-an-empty-account-when-its-rate-limiter-gives-tokens-back) | [#83794](https://tracker.ceph.com/issues/83794) | [ceph/ceph#74601](https://github.com/ceph/ceph/pull/74601) | ✓ |
 | [radosgw stores a COMPOSITE CRC upload's checksum as a full-object CRC](#radosgw-stores-a-composite-crc-uploads-checksum-as-a-full-object-crc) | [#79572](https://tracker.ceph.com/issues/79572) | [ceph/ceph#71127](https://github.com/ceph/ceph/pull/71127) |  |
+| [radosgw refuses the composite of a CRC32 or CRC32C upload created without a checksum type](#radosgw-refuses-the-composite-of-a-crc32-or-crc32c-upload-created-without-a-checksum-type) | [#79572](https://tracker.ceph.com/issues/79572) | [ceph/ceph#71127](https://github.com/ceph/ceph/pull/71127) |  |
 | [radosgw reports a single-part CRC upload's full-object checksum as COMPOSITE](#radosgw-reports-a-single-part-crc-uploads-full-object-checksum-as-composite) | [#82336](https://tracker.ceph.com/issues/82336) | none | ✓ |
 | [radosgw's bucket instance JSON drops a Swift container's web listing settings](#radosgws-bucket-instance-json-drops-a-swift-containers-web-listing-settings) | pending | pending | ✓ |
 | [radosgw's Swift container metadata writes turn off a redirect-only S3 website](#radosgws-swift-container-metadata-writes-turn-off-a-redirect-only-s3-website) | pending | pending | ✓ |
@@ -390,8 +391,8 @@ its checks against the source at a named tag.
 | [radosgw's lifecycle grammar reads its numbers as text](#radosgws-lifecycle-grammar-reads-its-numbers-as-text) | pending | pending | ✓ |
 | [radosgw's lifecycle Date wraps past 2554 and expires at once](#radosgws-lifecycle-date-wraps-past-2554-and-expires-at-once) | pending | pending | ✓ |
 | [radosgw-admin lc list omits a shard's entries past its first 1024 when max-entries is above 1024](#radosgw-admin-lc-list-omits-a-shards-entries-past-its-first-1024-when-max-entries-is-above-1024) | pending | pending | ✓ |
-| [radosgw verifies no checksum value sent without an algorithm header](#radosgw-verifies-no-checksum-value-sent-without-an-algorithm-header) | [#71183](https://tracker.ceph.com/issues/71183), [#71350](https://tracker.ceph.com/issues/71350) | [ceph/ceph#63326](https://github.com/ceph/ceph/pull/63326) |  |
-| [radosgw does not verify a CRC64NVME or xxh3 upload's part sent without an algorithm header](#radosgw-does-not-verify-a-crc64nvme-or-xxh3-uploads-part-sent-without-an-algorithm-header) | [#71183](https://tracker.ceph.com/issues/71183) | [ceph/ceph#63326](https://github.com/ceph/ceph/pull/63326) |  |
+| [radosgw verifies no checksum value sent without an algorithm header](#radosgw-verifies-no-checksum-value-sent-without-an-algorithm-header) | [#71350](https://tracker.ceph.com/issues/71350), [#72748](https://tracker.ceph.com/issues/72748) | [ceph/ceph#63326](https://github.com/ceph/ceph/pull/63326) |  |
+| [radosgw does not verify a CRC64NVME or xxh3 upload's part sent without an algorithm header](#radosgw-does-not-verify-a-crc64nvme-or-xxh3-uploads-part-sent-without-an-algorithm-header) | [#71350](https://tracker.ceph.com/issues/71350) | [ceph/ceph#63326](https://github.com/ceph/ceph/pull/63326) |  |
 | [radosgw's lifecycle removes a current delete marker that ends a listing page](#radosgws-lifecycle-removes-a-current-delete-marker-that-ends-a-listing-page) | [#73539](https://tracker.ceph.com/issues/73539) | [ceph/ceph#65947](https://github.com/ceph/ceph/pull/65947), [ceph/ceph#67573](https://github.com/ceph/ceph/pull/67573) |  |
 | [radosgw's lifecycle never removes a null delete marker on Squid](#radosgws-lifecycle-never-removes-a-null-delete-marker-on-squid) | [#70853](https://tracker.ceph.com/issues/70853), [#72177](https://tracker.ceph.com/issues/72177) | [ceph/ceph#64272](https://github.com/ceph/ceph/pull/64272), [ceph/ceph#69543](https://github.com/ceph/ceph/pull/69543) |  |
 | [radosgw's lifecycle expiration deletes the current version of a versioning-suspended bucket](#radosgws-lifecycle-expiration-deletes-the-current-version-of-a-versioning-suspended-bucket) | [#82461](https://tracker.ceph.com/issues/82461) | [ceph/ceph#73588](https://github.com/ceph/ceph/pull/73588) closed unmerged | ✓ |
@@ -17981,14 +17982,8 @@ Every new entry adds its row to this table, in document order.
     the 100,000-byte part alone the composite, `MQ2RMw==-1`, is 400
     BadDigest, and the completion answers the part's own CRC32 as
     `s1O4+g==-1`, COMPOSITE. rgw-go completes both under the composite.
-  - The report upstream has a second half: an upload created with CRC32 or
-    CRC32C and no `x-amz-checksum-type` is COMPOSITE on Amazon S3 and
-    FULL_OBJECT here (`cksum_flags_of`,
-    [rgw_cksum.h:302-316](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_cksum.h#L302-L316)).
-    The v20.2.4 radosgw refused such an upload's composite with 400
-    BadDigest and completed it as FULL_OBJECT, for both. rgw-go does the
-    same (`cksum.FlagsOf`, `internal/cksum/type.go`). Amazon's default is
-    the report's word, not checked against Amazon S3.
+  - The report upstream has a second half, an upload created without a
+    checksum type: "[radosgw refuses the composite of a CRC32 or CRC32C upload created without a checksum type](#radosgw-refuses-the-composite-of-a-crc32-or-crc32c-upload-created-without-a-checksum-type)".
 - **Impact:** a client that asks for a COMPOSITE CRC32 or CRC32C checksum
   gets, for several parts, a full-object CRC reported as FULL_OBJECT, and
   for one part the part's own CRC reported as the composite. Either way the
@@ -18020,6 +18015,103 @@ Every new entry adds its row to this table, in document order.
   §6, defect 2); recorded by phase 2 task WP-2, 2026-10-15, which checked it
   at v20.2.4 and main 7ed73efc1be and added the one-part case. Derived from
   the source; reproduced by task WP-14, 2026-12-23, which found the report.
+
+## radosgw refuses the composite of a CRC32 or CRC32C upload created without a checksum type
+
+- **Kind:** defect, S3-correctness: a multipart upload created with
+  `x-amz-checksum-algorithm: CRC32` or `CRC32C` and no
+  `x-amz-checksum-type` is FULL_OBJECT, where on Amazon S3 it is COMPOSITE.
+  Its completion with the composite, which Amazon S3 takes, is 400
+  BadDigest. No stored data is damaged, and it is not security-relevant.
+  Unfixed through main at 8274733cec9 (2026-12-23), a fix in review. Not
+  found by us. Reproduced on v20.2.4.
+- **Evidence:** paths are under `src/rgw/`, at v20.2.4 unless a link names
+  main at 8274733cec9; v19.2.7 has no checksum code.
+  - Without a type header CreateMultipartUpload takes `cksum_flags_of` the
+    algorithm
+    ([rgw_cksum_pipe.h:138-154](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_cksum_pipe.h#L138-L154)),
+    FULL_OBJECT for CRC32 and CRC32C as for CRC64NVME
+    ([rgw_cksum.h:302-316](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_cksum.h#L302-L316)).
+    The completion combines the full-object CRC and answers a supplied value
+    that is not it with `ERR_BAD_DIGEST`
+    ([rgw_op.cc:7317-7336](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7317-L7336)).
+    The comment above that check says that a composite without its
+    `-<parts>`, the form minio's clients send, is accepted
+    ([rgw_op.cc:7304-7315](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7304-L7315)).
+    That holds only for an upload whose combination is a composite, so for
+    neither CRC here.
+  - main has the same two functions
+    ([rgw_cksum_pipe.h:166-181](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_cksum_pipe.h#L166-L181),
+    [rgw_cksum.h:318-332](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_cksum.h#L318-L332)).
+  - Reproduced on rooket clusters of v20.2.4, task WP-14, 2026-12-23. Each
+    upload was created with `x-amz-checksum-algorithm` alone and given parts
+    of 5 MiB and 100,000 bytes, each with its value:
+
+    | Algorithm | Value on the completion | Answer |
+    |---|---|---|
+    | CRC32 | the composite, `gb7YOQ==-2` | 400 BadDigest |
+    | CRC32 | the composite, bare, `gb7YOQ==`, with `x-amz-checksum-type: COMPOSITE` or without | 400 BadDigest |
+    | CRC32 | none | 200, `<ChecksumCRC32>obJ0qA==`, FULL_OBJECT |
+    | CRC32C | the composite, `CUwKaA==-2` | 400 BadDigest |
+    | CRC32C | the composite, bare, `CUwKaA==`, with `x-amz-checksum-type: COMPOSITE` or without | 400 BadDigest |
+    | CRC32C | none | 200, `<ChecksumCRC32C>CmWF0A==`, FULL_OBJECT |
+
+    The bare forms are minio-go v7.4.1's, typed, and v7.0.90's, untyped, sent
+    by hand-made requests and not by minio-go itself.
+  - Amazon's default is its user guide's: the table of checksum types for a
+    multipart upload asks for `x-amz-checksum-algorithm` alone to have CRC32
+    or CRC32C COMPOSITE, and for `x-amz-checksum-type` as well to have it
+    FULL_OBJECT
+    ([mpuoverview.html](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html),
+    read by task WP-14's review, 2026-12-23). The API reference states no
+    default. Two of Amazon's SDKs agree with the guide, though neither proves
+    it alone; Amazon S3 itself was not asked:
+    - AWS SDK for JavaScript v3.1196.0 keeps an answer of `server: AmazonS3`
+      of 2025-09-26: a creation answered `x-amz-checksum-algorithm: CRC32` and
+      `x-amz-checksum-type: COMPOSITE`, and its completion
+      `<ChecksumCRC32>53GakA==-2` and COMPOSITE
+      ([lib-storage.integ.spec.ts:33-46](https://github.com/aws/aws-sdk-js-v3/blob/v3.1196.0/lib/lib-storage/src/lib-storage.integ.spec.ts#L33-L46),
+      [lib-storage.integ.spec.ts:118-123](https://github.com/aws/aws-sdk-js-v3/blob/v3.1196.0/lib/lib-storage/src/lib-storage.integ.spec.ts#L118-L123)).
+      The spec mocks that answer and does not keep the request; its `Upload`
+      sends the algorithm alone
+      ([Upload.ts:261-269](https://github.com/aws/aws-sdk-js-v3/blob/v3.1196.0/lib/lib-storage/src/Upload.ts#L261-L269)).
+    - AWS SDK for Go v2's upload manager, which has no way to send a type,
+      documents the value of a multipart upload as the checksum of the parts'
+      checksums, `DUoRhQ==-3`
+      ([upload.go:195-200](https://github.com/aws/aws-sdk-go-v2/blob/release-2026-12-22/feature/s3/manager/upload.go#L195-L200)).
+- **Impact:** a client that computes the composite, as Amazon S3 does, cannot
+  complete the upload with it. minio-go sends it, bare, on every multipart
+  upload of a client with `TrailingHeaders` set, for CRC32C unless told
+  otherwise
+  ([api-put-object.go:365-368](https://github.com/minio/minio-go/blob/v7.4.1/api-put-object.go#L365-L368),
+  [checksum.go:625-658](https://github.com/minio/minio-go/blob/v7.4.1/checksum.go#L625-L658)),
+  and `mc --checksum CRC32` or `CRC32C` sets that
+  ([flags.go:135-160](https://github.com/minio/mc/blob/RELEASE.2025-08-13T08-35-41Z/cmd/flags.go#L135-L160)).
+  AWS SDK for Go v2's upload manager and the JavaScript SDK's lib-storage send
+  a caller's own value as it is, so a caller's composite is refused too
+  ([upload.go:902-905](https://github.com/aws/aws-sdk-go-v2/blob/release-2026-12-22/feature/s3/manager/upload.go#L902-L905),
+  [Upload.ts:442-449](https://github.com/aws/aws-sdk-js-v3/blob/v3.1196.0/lib/lib-storage/src/Upload.ts#L442-L449)).
+  By default those two, the AWS CLI, boto3's s3transfer and the Java SDK's
+  multipart client create CRC32 uploads this way
+  ([upload.go:834-855](https://github.com/aws/aws-sdk-go-v2/blob/release-2026-12-22/feature/s3/manager/upload.go#L834-L855),
+  [Upload.ts:261-269](https://github.com/aws/aws-sdk-js-v3/blob/v3.1196.0/lib/lib-storage/src/Upload.ts#L261-L269),
+  [manager.py:519-524](https://github.com/aws/aws-cli/blob/2.44.7/awscli/s3transfer/manager.py#L519-L524),
+  [manager.py:557-562](https://github.com/boto/s3transfer/blob/0.19.5/s3transfer/manager.py#L557-L562),
+  [MultipartS3AsyncClient.java:80-86](https://github.com/aws/aws-sdk-java-v2/blob/2.61.6/services/s3/src/main/java/software/amazon/awssdk/services/s3/internal/multipart/MultipartS3AsyncClient.java#L80-L86))
+  but send no value of their own on the completion, so they complete, with a
+  FULL_OBJECT checksum where Amazon S3 has a composite.
+- **Releases:** v20.2.4 and main at 8274733cec9 (2026-12-23). Squid's
+  radosgw ignores CreateMultipartUpload's algorithm and compares no value.
+- **rgw-go:** the same: `cksum.FlagsOf` (`internal/cksum/type.go`) is
+  `cksum_flags_of`, and rgw-go answered each request above as the radosgw
+  did.
+- **Upstream:** another reporter's [#79572](https://tracker.ceph.com/issues/79572)
+  (2026-08-18, before we met it), whose fix,
+  [ceph/ceph#71127](https://github.com/ceph/ceph/pull/71127), is open and not in
+  main at 8274733cec9 (2026-12-23): it makes `cksum_flags_of` COMPOSITE for
+  CRC32 and CRC32C, and `CombinerFactory` honour it.
+- **Found:** by the prior-art search of task WP-14, 2026-12-23, in the report
+  itself.
 
 ## radosgw reports a single-part CRC upload's full-object checksum as COMPOSITE
 
@@ -23732,14 +23824,16 @@ Every new entry adds its row to this table, in document order.
 
 ## radosgw verifies no checksum value sent without an algorithm header
 
-- **Kind:** defect, S3-correctness, not found by us: upstream has fixed it
-  on main (checked at 8aa24c51928, 2026-10-30) and from v21.0.0. A PutObject or UploadPart that supplies a
-  checksum value, as an `x-amz-checksum-<alg>` header or a trailer
-  `x-amz-trailer` lists, without naming its algorithm in
-  `x-amz-checksum-algorithm` or `x-amz-sdk-checksum-algorithm`, is stored
-  without the value being compared, and, unless it is a part of an upload
-  with a checksum type, without any checksum. No stored data is damaged,
-  and it is not security-relevant. Reproduced on v20.2.4.
+- **Kind:** defect, S3-correctness, possibly security-relevant (the
+  integrity of a signed request's body), and public. Not found by us:
+  upstream has fixed it on main (checked at 8aa24c51928, 2026-10-30) and
+  from v21.0.0. A PutObject or UploadPart that supplies a checksum value, as
+  an `x-amz-checksum-<alg>` header or a trailer `x-amz-trailer` lists,
+  without naming its algorithm in `x-amz-checksum-algorithm` or
+  `x-amz-sdk-checksum-algorithm`, is stored without the value being
+  compared, and, unless it is a part of an upload with a checksum type,
+  without any checksum. So a signed `x-amz-checksum-sha256` does not hold
+  the body to what its signer hashed. Reproduced on v20.2.4.
 - **Evidence:** paths are under `src/rgw/`, at v20.2.4 unless a link names
   main at 8aa24c51928; v19.2.7 has no checksum code.
   - `RGWPutObj_Cksum::Factory` builds the put's checksum filter from the
@@ -23776,11 +23870,24 @@ Every new entry adds its row to this table, in document order.
     wrong value, to an upload created without an algorithm, is 200 and
     completes. The same wrong values with `x-amz-checksum-algorithm` are 400
     BadDigest. rgw-go answers 400 BadDigest to each wrong value.
+  - A SigV4 request whose payload hash is `UNSIGNED-PAYLOAD` names its body
+    only through the headers it signs. The PutObject above for SHA256 was
+    such a request, with every header signed: it carried 100,000 bytes under
+    `x-amz-checksum-sha256: hnrYwQomsuknP3Phfk0ABcd7VMhf3r4WizVN7klHfX4=`,
+    another body's, and radosgw stored them with 200. So whoever can change
+    such a request's body on its way stores other bytes under its signature.
+  - The presigned form follows from the source and was not sent. A presigned
+    URL's payload hash is `UNSIGNED-PAYLOAD` unless the request names one
+    ([rgw_auth_s3.h:641-664](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.h#L641-L664)),
+    and the same operation reads its body. So the holder of a PUT URL that
+    signs `x-amz-checksum-sha256` can store a body the signer did not hash.
+    Only the SHA types matter here: a CRC holds no one who chooses the body.
 - **Impact:** a client that supplies only the value, or only a checksum
   trailer, gets no integrity check from a v20.2.4 radosgw: a body that
   differs from its checksum is stored, and for a PutObject the object
-  keeps no checksum for a GET with checksum mode to show. Amazon S3
-  verifies such a value.
+  keeps no checksum for a GET with checksum mode to show. A signer that
+  relies on the signed SHA256 to fix the body gets no such binding. Amazon
+  S3 verifies such a value.
 - **Releases:** v20.2.4. Fixed on main 8aa24c51928 and from v21.0.0.
   v19.2.7 has no checksum code: one took the same wrong values with 200,
   the algorithm named or not.
@@ -23790,18 +23897,24 @@ Every new entry adds its row to this table, in document order.
   before the body (`internal/op/checksumreq.go`; `docs/differences.md`, "A
   checksum value without an algorithm header names its algorithm and is
   verified").
-- **Upstream:** another reporter's [#71183](https://tracker.ceph.com/issues/71183)
-  (2025-05-03, before we met it; duplicate
-  [#71350](https://tracker.ceph.com/issues/71350)), fixed by
+- **Upstream:** another reporter's [#71350](https://tracker.ceph.com/issues/71350)
+  (2025-05-17, before we met it; closed as a duplicate), the issue main's
+  572289a2c7f names, fixed by
   [ceph/ceph#63326](https://github.com/ceph/ceph/pull/63326), merged
-  2025-06-16. Its backports, [#71683](https://tracker.ceph.com/issues/71683)
-  for tentacle and [#71682](https://tracker.ceph.com/issues/71682) for squid,
-  are new, without a PR (2026-12-23).
+  2025-06-16. The closest report is
+  [#72748](https://tracker.ceph.com/issues/72748) (2025-08-27), "No
+  validation of x-amz-checksum-sha256", closed as a duplicate of
+  [#71183](https://tracker.ceph.com/issues/71183), which is itself about the
+  Go SDK's uploads refused with 400 and which the same PR closes. #71183's
+  backports, [#71683](https://tracker.ceph.com/issues/71683) for tentacle and
+  [#71682](https://tracker.ceph.com/issues/71682) for squid, are new, without
+  a PR (2026-12-23). Neither report names the signed value; that was sent
+  for reproduction and disclosure.
 - **Found:** the phase 2 write-path research, 2026-10-13
   (`docs/superpowers/plans/2026-10-13-phase-2/research/research-writepath.md`,
   §6, defect 6); recorded by phase 2 task WP-6, 2026-10-20, which found
   main's fix. Derived from the source; reproduced by task WP-14,
-  2026-12-23.
+  2026-12-23, whose review rated it.
 
 ## radosgw does not verify a CRC64NVME or xxh3 upload's part sent without an algorithm header
 
@@ -23869,8 +23982,8 @@ Every new entry adds its row to this table, in document order.
   wrong lone value, so a radosgw that verifies it fails it.
 - **Upstream:** no report of its own found (2026-12-23). Fixed in effect by
   [ceph/ceph#63326](https://github.com/ceph/ceph/pull/63326), merged
-  2025-06-16 for [#71183](https://tracker.ceph.com/issues/71183), whose
-  tentacle backport is [#71683](https://tracker.ceph.com/issues/71683), new
+  2025-06-16 for [#71350](https://tracker.ceph.com/issues/71350); the
+  tentacle backport, [#71683](https://tracker.ceph.com/issues/71683), is new
   ("[radosgw verifies no checksum value sent without an algorithm
   header](#radosgw-verifies-no-checksum-value-sent-without-an-algorithm-header)").
 - **Found:** the phase 2 write-path research, 2026-10-13
@@ -25284,19 +25397,26 @@ Every new entry adds its row to this table, in document order.
     of parts 1 and 2: 400 BadDigest. With part 3's own CRC32 supplied, or
     none, or on an upload without a checksum type: 400 InvalidPart. rgw-go
     refuses the SHA256 part itself, and answers the others 400 InvalidPart.
-  - The race, on the same cluster: the client sends a completion naming
-    parts 1 to 3, part 3's ETag computed by itself, a few milliseconds after
-    part 3's last byte. The part is 200, and the completion is 200 with
-    `<ChecksumCRC32>h2F0ZA==`, the CRC32 of parts 1 and 2 alone, where the
-    object's is `9Hemzg==`. GET returns the whole object, intact, with
-    `x-amz-checksum-crc32: h2F0ZA==` and FULL_OBJECT, and `user.rgw.cksum`
-    holds it. What the completion does between its two listings decides how
-    often: `publish_reserve`
+  - The race, on the same cluster, in a bucket that notifies persistent
+    topics of `s3:ObjectCreated:*`, on CRC32 uploads of parts of 5,242,880,
+    5,242,881 and 100,000 bytes. The client holds back part 3's last byte,
+    sends it, and after a delay sends a completion naming parts 1 to 3, with
+    part 3's ETag computed by itself. The part is 200, and the completion is
+    200 with `<ChecksumCRC32>h2F0ZA==`, the CRC32 of parts 1 and 2 alone,
+    where the object's is `9Hemzg==`. GET returns the whole object, intact,
+    with `x-amz-checksum-crc32: h2F0ZA==` and FULL_OBJECT, and
+    `user.rgw.cksum` holds it. What the completion does between its two
+    listings decides how often: `publish_reserve`
     ([rgw_op.cc:7350](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7350))
     reserves a place in the queue of each persistent topic the bucket
-    notifies. With five such topics each of 3 tries hit, with one 3 of 36,
-    and with none 0 of 400, part 3 registering before both listings in 171
-    and after both in 229.
+    notifies. With five such topics each of 3 tries hit, 1.4 to 1.7 ms after
+    the last byte; with one 3 of 36, at 4.1, 8.9 and 9.3 ms; and with none 0
+    of 400, part 3 registering before both listings in 171 and after both in
+    229.
+  - Those tallies are not of one delay. It starts at 2 ms and follows the
+    outcomes: 0.25 ms less after a completion that combined all three parts,
+    0.25 ms more after a 400 InvalidPart, and up to 1 ms either way at random
+    in each try. With one topic a fixed delay mostly misses.
 - **Impact:** a client whose completion names fewer or other parts than it
   uploaded is told its checksums are at fault, 400 InvalidRequest or
   BadDigest, rather than its part list, 400 InvalidPart. Under the race, the
