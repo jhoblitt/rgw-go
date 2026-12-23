@@ -55,6 +55,9 @@ before writing Go here.
 - Never use the ambient kubectl or Ceph cluster. Cluster tests use disposable rooket clusters,
   `make cluster-up RELEASE=squid|tentacle` (hack/rooket/), reached only through `rooket k`
   with `ROOKET_NAME=rgw-go-<release>`.
+- Any test may write RADOS directly for its setup, and read RADOS directly for its results (owner,
+  2026-12-23): whole states, damaged ones, and those a dead or a running radosgw leaves half done,
+  before rgw-go acts or while it is held in the middle of a request.
 - Implementation tasks go to Opus 5.5 code-workers in worktrees; judgment stays on the
   session model.
 - `docs/exclusions.md` and `docs/differences.md` are canonical for rgw-rs too: announce every
