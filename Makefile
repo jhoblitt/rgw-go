@@ -300,9 +300,15 @@ $(SERVICE_MAP_OFF_TARGETS): export RGW_GO_SERVICE_MAP = false
 need-release:
 	@case "$(RELEASE)" in squid | tentacle) ;; *) echo "set RELEASE=squid or RELEASE=tentacle" >&2; exit 1 ;; esac
 
+# Where the OSD's disk is: memory, or a directory on disk. Unset, the shared
+# cluster's is in memory and any other's in rooket's state directory. It never
+# grows past CLUSTER_DISK_GB.
+CLUSTER_DISK ?=
+CLUSTER_DISK_GB ?= 6
+
 .PHONY: cluster-up
 cluster-up: need-release ## Start the RELEASE cluster and write its client config
-	ROOKET=$(ROOKET_BIN) hack/rooket/up.sh $(RELEASE)
+	ROOKET=$(ROOKET_BIN) RGW_GO_OSD_DISK=$(CLUSTER_DISK) RGW_GO_OSD_DISK_GB=$(CLUSTER_DISK_GB) hack/rooket/up.sh $(RELEASE)
 
 # After the data set, populate adds the storage classes the s3-tests conf
 # names, before any rgw-go starts: rgw-go reads the zone only when it starts.

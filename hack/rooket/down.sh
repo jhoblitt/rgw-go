@@ -23,4 +23,6 @@ refuse_other_cluster
 # out/ goes even when rooket fails, so a client config never outlives its
 # cluster; the script still exits with rooket's status.
 trap 'rm -rf "${out}"' EXIT
+image=$(osd_image)
 "${rooket}" down --delete-disks
+remove_disk "${image}"
