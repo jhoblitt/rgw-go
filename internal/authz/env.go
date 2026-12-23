@@ -835,8 +835,8 @@ func grantKeys(r *op.Request) []envPair {
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2742-L2756
 // and
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2772 at v20.2.4).
-// get_params also fills in the bucket's default encryption, which rgw-go does
-// not apply (docs/differences.md).
+// A write that set r.CryptAttrs has them there, the bucket's default that
+// get_params fills in included, and its headers and query are not read.
 func cryptKeys(cfg Config, r *op.Request, withQuery bool) []envPair {
 	names := []string{"server-side-encryption"}
 	if cfg.Release >= denc.Tentacle {
@@ -845,7 +845,11 @@ func cryptKeys(cfg Config, r *op.Request, withQuery bool) []envPair {
 	names = append(names, "server-side-encryption-aws-kms-key-id")
 	var ps []envPair
 	for _, n := range names {
-		if v, ok := cryptAttr(r, n, withQuery); ok {
+		v, ok := r.CryptAttrs["x-amz-"+n]
+		if r.CryptAttrs == nil {
+			v, ok = cryptAttr(r, n, withQuery)
+		}
+		if ok {
 			ps = append(ps, envPair{"s3:x-amz-" + n, v})
 		}
 	}
