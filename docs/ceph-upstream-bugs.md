@@ -132,7 +132,7 @@ its checks against the source at a named tag.
 | [radosgw never expires a presigned SigV4 URL dated before 1970](#radosgw-never-expires-a-presigned-sigv4-url-dated-before-1970) | none | none | ✓ |
 | [radosgw does not check aws-chunked framing against x-amz-decoded-content-length](#radosgw-does-not-check-aws-chunked-framing-against-x-amz-decoded-content-length) | none | none | ✓ |
 | [radosgw answers GetObjectTagging with 200 and no body when the tags do not decode](#radosgw-answers-getobjecttagging-with-200-and-no-body-when-the-tags-do-not-decode) | none | none | ✓ |
-| [radosgw counts and pages a multipart object's parts as if their numbers had no gaps](#radosgw-counts-and-pages-a-multipart-objects-parts-as-if-their-numbers-had-no-gaps) | none | none | ✓ |
+| [radosgw counts and pages a multipart object's parts as if their numbers had no gaps](#radosgw-counts-and-pages-a-multipart-objects-parts-as-if-their-numbers-had-no-gaps) | [#82424](https://tracker.ceph.com/issues/82424) | none | ✓ |
 | [Squid's account admin API checks a cap type that does not exist for get and delete](#squids-account-admin-api-checks-a-cap-type-that-does-not-exist-for-get-and-delete) | [#72527](https://tracker.ceph.com/issues/72527), [#69544](https://tracker.ceph.com/issues/69544) | [ceph/ceph#65480](https://github.com/ceph/ceph/pull/65480), [ceph/ceph#66905](https://github.com/ceph/ceph/pull/66905), [ceph/ceph#66919](https://github.com/ceph/ceph/pull/66919), [ceph/ceph#71186](https://github.com/ceph/ceph/pull/71186) |  |
 | [radosgw's eval_principal skips NotPrincipal for a role that Principal names, but not for a user](#radosgws-eval_principal-skips-notprincipal-for-a-role-that-principal-names-but-not-for-a-user) | none | none | ✓ |
 | [radosgw's is_public judges a wildcard-principal statement against a fixed three-key environment](#radosgws-is_public-judges-a-wildcard-principal-statement-against-a-fixed-three-key-environment) | [#83764](https://tracker.ceph.com/issues/83764) | [ceph/ceph#74525](https://github.com/ceph/ceph/pull/74525) | ✓ |
@@ -525,6 +525,7 @@ its checks against the source at a named tag.
 | [radosgw's lifecycle transition of a version writes its head unguarded](#radosgws-lifecycle-transition-of-a-version-writes-its-head-unguarded) | [#81669](https://tracker.ceph.com/issues/81669) (the lost race's success); pending | [ceph/ceph#72609](https://github.com/ceph/ceph/pull/72609) (the lost race's success); pending | ✓ |
 | [radosgw's lifecycle transition of a null version whose head is an OLH puts its OLH attrs back, reverting a link that lands during the copy](#radosgws-lifecycle-transition-of-a-null-version-whose-head-is-an-olh-puts-its-olh-attrs-back-reverting-a-link-that-lands-during-the-copy) | pending | pending | ✓ |
 | [radosgw's lifecycle transition hides the current version once another version of its key has been removed](#radosgws-lifecycle-transition-hides-the-current-version-once-another-version-of-its-key-has-been-removed) | pending | pending | ✓ |
+| [radosgw's lifecycle transition makes an older version current over a client's newer write](#radosgws-lifecycle-transition-makes-an-older-version-current-over-a-clients-newer-write) | pending | pending | ✓ |
 | [radosgw's lifecycle transition locks a version the bucket's default retention never covered](#radosgws-lifecycle-transition-locks-a-version-the-buckets-default-retention-never-covered) | pending | pending | ✓ |
 | [radosgw's website redirect-all writes its forced 301 into the bucket's configuration instead of the rule it returns](#radosgws-website-redirect-all-writes-its-forced-301-into-the-buckets-configuration-instead-of-the-rule-it-returns) | pending | pending | ✓ |
 | [radosgw's Elasticsearch sync module deletes a document without the module's headers](#radosgws-elasticsearch-sync-module-deletes-a-document-without-the-modules-headers) | pending | pending | ✓ |
@@ -612,6 +613,7 @@ its checks against the source at a named tag.
 | [radosgw writes a bucket tag's key as a member name, unescaped, in the admin bucket stats](#radosgw-writes-a-bucket-tags-key-as-a-member-name-unescaped-in-the-admin-bucket-stats) | pending | pending | ✓ |
 | [radosgw's admin JSON copies a string that is not UTF-8](#radosgws-admin-json-copies-a-string-that-is-not-utf-8) | none | none | ✓ |
 | [radosgw's list_parts reads an upload's whole part omap for every page once its part numbers have a gap](#radosgws-list_parts-reads-an-uploads-whole-part-omap-for-every-page-once-its-part-numbers-have-a-gap) | pending | pending | ✓ |
+| [radosgw's CompleteMultipartUpload loses a part after a gap in the part numbers when the first part was sent again](#radosgws-completemultipartupload-loses-a-part-after-a-gap-in-the-part-numbers-when-the-first-part-was-sent-again) | [#11622](https://tracker.ceph.com/issues/11622) (Resolved; this case remains) | none; [ceph/ceph#4675](https://github.com/ceph/ceph/pull/4675) fixed #11622 and leaves this case | ✓ |
 | [radosgw's bucket instance metadata put names every index shard a document's num_shards counts](#radosgws-bucket-instance-metadata-put-names-every-index-shard-a-documents-num_shards-counts) | pending | pending | ✓ |
 | [radosgw's CompleteMultipartUpload reads no part checksum from its document](#radosgws-completemultipartupload-reads-no-part-checksum-from-its-document) | pending | pending | ✓ |
 | [radosgw splits x-amz-trailer on commas alone, so a name listed after white space is never found](#radosgw-splits-x-amz-trailer-on-commas-alone-so-a-name-listed-after-white-space-is-never-found) | pending | pending | ✓ |
@@ -6743,16 +6745,16 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** reproduces both. `meta.Manifest.PartsCount` is radosgw's
   count, and `op.GetObjectAttributes` resumes and counts its pages as
   `list_parts` does, so rgw-go answers as radosgw does.
-- **Upstream:** none. A prior-art search on 2026-10-04 found no report or
-  fix PR. The nearest report,
+- **Upstream:** [#82424](https://tracker.ceph.com/issues/82424), filed by us
+  on 2026-10-31 and New on 2026-12-23, with no fix PR. A prior-art search on
+  2026-10-04 found no earlier report. The nearest,
   [#68427](https://tracker.ceph.com/issues/68427), is a different defect,
   and [ceph/ceph#66764](https://github.com/ceph/ceph/pull/66764), closed
   unmerged, is no fix: it changes only when `x-amz-mp-parts-count`
   appears. The count came with partNumber support,
   [ceph/ceph#50148](https://github.com/ceph/ceph/pull/50148), and the
   paging with GetObjectAttributes,
-  [ceph/ceph#55259](https://github.com/ceph/ceph/pull/55259). It is
-  unfiled while filing is paused.
+  [ceph/ceph#55259](https://github.com/ceph/ceph/pull/55259).
 - **Found:** phase 1 unit R, Task 6, 2026-10-02, implementing
   GetObjectAttributes's part listing; derived from the source, not
   reproduced.
@@ -40530,6 +40532,118 @@ Every new entry adds its row to this table, in document order.
 - **Found:** the adversarial sweep of multipart and the admin API,
   2026-11-21; measured on rgw-go over its emulator, and derived from the
   source for radosgw, not reproduced.
+
+## radosgw's CompleteMultipartUpload loses a part after a gap in the part numbers when the first part was sent again
+
+- **Kind:** defect: CompleteMultipartUpload answers 200 for an object that
+  cannot be read. Possibly security-relevant too: once such an object is
+  deleted, the lost part's data stays, and no quota counts it. Not run on a
+  radosgw: derived from the source, and seen on rgw-go, which mirrors it.
+- **Evidence:** links come in threes, v19.2.7's, v20.2.4's and v21.1.2's; a
+  file under `src/rgw/driver/rados/` and its namesake in `src/rgw/` are two
+  files.
+  - A part's objects are written under the upload's own prefix,
+    `<key>.<upload id>`
+    ([rgw_putobj_processor.cc:484-489](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_putobj_processor.cc#L484-L489),
+    [rgw_putobj_processor.cc:518-523](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_putobj_processor.cc#L518-L523),
+    [rgw_putobj_processor.cc:518-523](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/driver/rados/rgw_putobj_processor.cc#L518-L523)),
+    unless the part's head is already there. Then it was sent before, and this
+    upload of it gets a random prefix
+    ([rgw_putobj_processor.cc:417-433](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_putobj_processor.cc#L417-L433),
+    [rgw_putobj_processor.cc:451-467](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_putobj_processor.cc#L451-L467),
+    [rgw_putobj_processor.cc:451-467](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/driver/rados/rgw_putobj_processor.cc#L451-L467)).
+  - `RadosMultipartUpload::complete` builds the object's manifest by appending
+    the parts' manifests in number order
+    ([rgw_sal_rados.cc:3526](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L3526),
+    [rgw_sal_rados.cc:4370](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L4370),
+    [rgw_sal_rados.cc:4356](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/driver/rados/rgw_sal_rados.cc#L4356)).
+    The first part's prefix becomes the object's
+    ([rgw_obj_manifest.cc:51-54](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_obj_manifest.cc#L51-L54),
+    [rgw_obj_manifest.cc:51-54](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_obj_manifest.cc#L51-L54),
+    [rgw_obj_manifest.cc:51-54](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/driver/rados/rgw_obj_manifest.cc#L51-L54)).
+  - `RGWObjManifest::append` starts a new rule in two cases. Where the size,
+    the stripe size or the prefix changes, the rule gets the part's prefix as
+    its `override_prefix` when that is not the object's
+    ([rgw_obj_manifest.cc:85-104](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_obj_manifest.cc#L85-L104),
+    [rgw_obj_manifest.cc:85-104](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_obj_manifest.cc#L85-L104),
+    [rgw_obj_manifest.cc:85-104](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/driver/rados/rgw_obj_manifest.cc#L85-L104)).
+    Where all three are the same and only the part number is not the next one,
+    it calls `append_rules(m, miter, NULL)`, so the rule gets none, though the
+    prefix the two parts share may itself be an override
+    ([rgw_obj_manifest.cc:106-114](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_obj_manifest.cc#L106-L114),
+    [rgw_obj_manifest.cc:106-114](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_obj_manifest.cc#L106-L114),
+    [rgw_obj_manifest.cc:106-114](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/driver/rados/rgw_obj_manifest.cc#L106-L114)).
+  - A rule without an override names its objects under the object's prefix
+    ([rgw_obj_manifest.cc:217-221](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_obj_manifest.cc#L217-L221),
+    [rgw_obj_manifest.cc:217-221](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_obj_manifest.cc#L217-L221),
+    [rgw_obj_manifest.cc:217-221](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_obj_manifest.cc#L217-L221)),
+    here the random prefix of the first part, under which no other part was
+    ever written.
+- **Trigger:** an upload whose lowest part was sent again, a client's own
+  retry included, and in which two parts next to each other in the list were
+  sent once, have the same stored size and leave a gap in the numbers. The
+  second of the two is lost. The smallest case is part 1 twice, then parts 2
+  and 4, all of 5 MiB: part 4 is stored under the upload's prefix and named
+  under part 1's. A gap after a part that was itself lost does no harm, so of
+  parts 2, 4, 6 and 8 it is 4 and 8 that are lost. Without a gap, with sizes
+  that differ, or with the lowest part sent once, no part is lost.
+- **Impact:**
+  - The completion answers 200, and a read breaks off at the lost part, whose
+    name does not exist. No wrong byte is served.
+  - A copy that shares the tails fails, as its reference on the missing object
+    does: `read_refcount` takes no error but ENODATA
+    ([rgw_rados.cc:4951-4954](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L4951-L4954),
+    [rgw_rados.cc:5179-5182](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L5179-L5182),
+    [rgw_rados.cc:5372-5375](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/driver/rados/rgw_rados.cc#L5372-L5375);
+    [cls_refcount.cc:26-34](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/refcount/cls_refcount.cc#L26-L34),
+    [cls_refcount.cc:26-34](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/refcount/cls_refcount.cc#L26-L34),
+    [cls_refcount.cc:26-34](https://github.com/ceph/ceph/blob/v21.1.2/src/cls/refcount/cls_refcount.cc#L26-L34)).
+  - The data is whole, and nothing names it. `bucket radoslist` walks the same
+    manifest with the same `obj_iterator`
+    ([rgw_orphan.cc:1039-1045](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_orphan.cc#L1039-L1045),
+    [orphan.cc:1043-1049](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/radosgw-admin/orphan.cc#L1043-L1049),
+    [orphan.cc:1043-1049](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/radosgw-admin/orphan.cc#L1043-L1049)),
+    so `rgw-orphan-list` reports the lost part's objects as orphans. An
+    operator who removes them loses the data for good.
+  - A delete or an overwrite queues the names the manifest gives
+    ([rgw_rados.cc:5485-5497](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5485-L5497),
+    [rgw_rados.cc:6132-6144](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6132-L6144),
+    [rgw_rados.cc:6516-6528](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/driver/rados/rgw_rados.cc#L6516-L6528)),
+    so the lost part's objects stay in the pool. The completion removed the
+    part's index entry, so no listing shows them and no quota counts them.
+  - Only a client that numbers its own parts leaves gaps. The SDKs' uploaders
+    number from 1 without one.
+- **Releases:** v19.2.7, v20.2.4 and v21.1.2, and every release since v0.81,
+  whose 545d8ad1d2d brought the override and that call: read at v0.81, v0.94,
+  v9.0.1, v10.2.0, v12.2.0, v14.2.0, v15.2.0, v16.2.0, v17.2.0, v17.2.8,
+  v18.2.0, v19.2.0, v20.2.0, v20.2.6, v21.3.0, v22.0.0 and main as at
+  b2f7fff4efe (2026-12-23).
+- **rgw-go:** reproduces it (`Manifest.Append`,
+  `internal/meta/manifest_multipart.go`). Over its RADOS emulator, on both
+  releases, the smallest case completed with 200 and a GET broke off at part
+  4. Plan task WP-54 has rgw-go name every part, and read the objects already
+  stored.
+- **Upstream:** no report of this case and no fix was found on 2026-12-23.
+  [#11622](https://tracker.ceph.com/issues/11622), "broken manifest on
+  multipart upload retry", Resolved in 2015, is the same fault without a gap:
+  "Specifically if the retry happens on the first part, but there might be
+  other cases when this applies." Its fix,
+  [ceph/ceph#4675](https://github.com/ceph/ceph/pull/4675), gave the first of
+  the two cases its override and left the call after a gap. The tracker's full
+  text was searched for `append_rules`, `override_prefix`, `RGWObjManifest`,
+  `expected_part_num` and `start_part_num`, and for the symptom: a broken
+  manifest, part numbers with a gap, skipped or not consecutive, and a retried
+  or resent part that ends in NoSuchKey. ceph/ceph's pull requests were
+  searched likewise, and the titles and texts of the 500 rgw issues last
+  updated for manifest, multipart and part number. The search was first seen
+  to find [#85486](https://tracker.ceph.com/issues/85486) by a function that
+  only its text names. The nearest others have another cause:
+  [#63642](https://tracker.ceph.com/issues/63642), with its duplicate
+  [#63597](https://tracker.ceph.com/issues/63597), is two uploads of one part
+  at once, and [#82424](https://tracker.ceph.com/issues/82424) is the parts
+  count of an object whose numbers have gaps. We have filed nothing.
+- **Found:** the review of plan task WP-42, 2026-12-23, by sending parts again
+  and skipping numbers on rgw-go.
 
 ## radosgw's bucket instance metadata put names every index shard a document's num_shards counts
 
