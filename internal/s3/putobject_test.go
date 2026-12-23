@@ -389,14 +389,13 @@ var _ = Describe("put_obj", func() {
 			expectError(w.send(w.alice, http.MethodPut, "/plain/k?partNumber=x", "hello", "Content-MD5", "nope"), 400, "InvalidArgument")
 		})
 	})
-	DescribeTable("refuses a write that would be encrypted with NotImplemented, storing nothing",
+	DescribeTable("refuses a write that names a customer's key with NotImplemented, storing nothing",
 		func(ctx SpecContext, target string, hdr ...string) {
 			expectError(w.send(w.alice, http.MethodPut, target, "x", hdr...), 501, "NotImplemented")
 			Expect(w.stat(ctx, "k").Exists).To(BeFalse())
 		},
-		append(sseEntries("/plain/k"),
-			Entry("SSE in the query string, which map_qs_metadata reads", "/plain/k?x-amz-server-side-encryption=AES256"),
-			Entry("SSE in the query string in another case", "/plain/k?X-Amz-Server-Side-Encryption-Customer-Key=a2V5"),
+		append(customerKeyEntries("/plain/k"),
+			Entry("SSE-C in the query string, which map_qs_metadata reads in any case", "/plain/k?X-Amz-Server-Side-Encryption-Customer-Key=a2V5"),
 		),
 	)
 	DescribeTable("stores a write naming encryption under another meta prefix, an ordinary header, and stores no attr of it",
@@ -423,12 +422,6 @@ var _ = Describe("put_obj", func() {
 		},
 		otherPrefixEntries(),
 	)
-	It("refuses a write to a bucket with a default encryption with NotImplemented once the requester is authorized", func(ctx SpecContext) {
-		w.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: {1}})
-		expectError(w.send(w.alice, http.MethodPut, "/plain/k", "x"), 501, "NotImplemented")
-		expectError(w.send(w.bob, http.MethodPut, "/plain/k", "x"), 403, "AccessDenied")
-		Expect(w.stat(ctx, "k").Exists).To(BeFalse())
-	})
 	DescribeTable("does not serve a PUT naming a copy source that is no copy",
 		func(target string, hdr ...string) {
 			expectError(w.send(w.alice, http.MethodPut, target, "x", hdr...), 501, "NotImplemented")
@@ -498,9 +491,16 @@ var _ = Describe("put_obj", func() {
 // sseEntries is one entry each for SSE-S3, SSE-KMS, SSE-C and a copy
 // source's SSE-C key, each a request to target.
 func sseEntries(target string) []TableEntry {
-	return []TableEntry{
+	return append(customerKeyEntries(target),
 		Entry("SSE-S3", target, "X-Amz-Server-Side-Encryption", "AES256"),
 		Entry("SSE-KMS", target, "X-Amz-Server-Side-Encryption", "aws:kms", "X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id", "key"),
+	)
+}
+
+// customerKeyEntries is one entry each for SSE-C and a copy source's SSE-C
+// key, each a request to target.
+func customerKeyEntries(target string) []TableEntry {
+	return []TableEntry{
 		Entry("SSE-C", target, "X-Amz-Server-Side-Encryption-Customer-Algorithm", "AES256",
 			"X-Amz-Server-Side-Encryption-Customer-Key", "a2V5", "X-Amz-Server-Side-Encryption-Customer-Key-Md5", "bWQ1"),
 		Entry("a copy source's SSE-C key", target, "X-Amz-Copy-Source-Server-Side-Encryption-Customer-Key", "a2V5"),

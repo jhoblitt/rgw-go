@@ -226,34 +226,41 @@ var _ = Describe("InitMultipart", func() {
 			Expect(op.Run(ctx, &op.InitMultipart{Params: params}, f.req(http.MethodPost, "plain", "k"))).To(MatchError(op.ErrAccessDenied))
 			Expect(stub.CreateUploadCallCount()).To(BeZero())
 		})
-		It("refuses a storage class the zone lacks, then a bucket with a default encryption, before Params", func(ctx SpecContext) {
+		It("refuses a storage class the zone lacks, an SSE-C name beside another, a default that does not decode, then a KMS setting alone, before Params", func(ctx SpecContext) {
 			calls := 0
 			params := func(context.Context, *op.InitMultipart) error { calls++; return nil }
-			f.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: {1}})
-			o := &op.InitMultipart{StorageClass: "NOPE", Params: params}
-			Expect(op.Run(ctx, o, f.req(http.MethodPost, "plain", "k"))).To(MatchError(op.ErrInvalidArgument),
-				"init_permissions checks the placement before get_encryption_defaults runs")
-			Expect(op.Run(ctx, &op.InitMultipart{Params: params}, f.req(http.MethodPost, "plain", "k"))).To(MatchError(op.ErrNotImplemented))
+			alone := map[string]string{op.EncryptionKeyIDName: "k"}
+			pair := map[string]string{op.EncryptionKeyIDName: "k", op.EncryptionCustomerPrefix + "key": "a2V5"}
+			for _, c := range []struct {
+				stored []byte
+				o      *op.InitMultipart
+				msg    string
+			}{
+				{[]byte{1}, &op.InitMultipart{StorageClass: "NOPE", AskedEncryption: pair, Params: params}, "invalid dest placement"},
+				{[]byte{1}, &op.InitMultipart{AskedEncryption: pair, Params: params}, "can't do sse-c"},
+				{[]byte{1}, &op.InitMultipart{AskedEncryption: alone, Params: params}, "can't decode bucket_encryption_conf"},
+				{[]byte{1}, &op.InitMultipart{Params: params}, "can't decode bucket_encryption_conf"},
+				{encryptionAttr(aesEncryption()), &op.InitMultipart{AskedEncryption: alone, Params: params}, "incomplete rest sse parms"},
+			} {
+				f.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: c.stored})
+				err := op.Run(ctx, c.o, f.req(http.MethodPost, "plain", "k"))
+				Expect(err).To(MatchError(op.ErrInvalidArgument))
+				Expect(err).To(MatchError(ContainSubstring(c.msg)))
+			}
 			Expect(calls).To(BeZero())
 			Expect(stub.CreateUploadCallCount()).To(BeZero())
 		})
-		It("runs Defaults once the requester is authorized and the placement checked, ahead of a bucket's default encryption and of Params", func(ctx SpecContext) {
-			var order []string
-			defaults := func(context.Context, *op.InitMultipart) error {
-				order = append(order, "defaults")
-				return op.ErrInvalidRequest
+		It("refuses an upload that is to be encrypted once Params has run, whether the request or the bucket's default asks", func(ctx SpecContext) {
+			calls := 0
+			params := func(context.Context, *op.InitMultipart) error { calls++; return nil }
+			run := func(asked map[string]string) error {
+				return op.Run(ctx, &op.InitMultipart{AskedEncryption: asked, Secure: secureTransport, Params: params}, f.req(http.MethodPost, "plain", "k"))
 			}
-			params := func(context.Context, *op.InitMultipart) error { order = append(order, "params"); return nil }
-			f.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: {1}})
-			r := f.req(http.MethodPost, "plain", "k")
-			r.Identity = f.bob
-			Expect(op.Run(ctx, &op.InitMultipart{Defaults: defaults, Params: params}, r)).To(MatchError(op.ErrAccessDenied))
-			Expect(op.Run(ctx, &op.InitMultipart{StorageClass: "NOPE", Defaults: defaults, Params: params}, f.req(http.MethodPost, "plain", "k"))).
-				To(MatchError(op.ErrInvalidArgument), "the placement is checked first")
-			Expect(order).To(BeEmpty())
-			Expect(op.Run(ctx, &op.InitMultipart{Defaults: defaults, Params: params}, f.req(http.MethodPost, "plain", "k"))).
-				To(MatchError(op.ErrInvalidRequest), "not the bucket's NotImplemented")
-			Expect(order).To(Equal([]string{"defaults"}))
+			Expect(run(map[string]string{op.EncryptionName: "ROT13"})).To(MatchError(ContainSubstring("aws:kms or AES256")))
+			Expect(run(map[string]string{op.EncryptionCustomerPrefix + "algorithm": "AES256"})).To(MatchError(op.ErrNotImplemented))
+			f.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: encryptionAttr(aesEncryption())})
+			Expect(run(nil)).To(MatchError(op.ErrInvalidArgument))
+			Expect(calls).To(Equal(3))
 			Expect(stub.CreateUploadCallCount()).To(BeZero())
 		})
 		It("answers a refused requester 403 whatever the bucket holds", func(ctx SpecContext) {

@@ -54,11 +54,23 @@ var _ = Describe("requestAttrs", func() {
 	It("stores no name that asks for encryption", func() {
 		attrs, err := s3.RequestAttrsForTest(req(http.Header{
 			"X-Amz-Server-Side-Encryption": {"AES256"}, "X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id": {"k"},
-			"X-Amz-Server-Side-Encryption-Bucket-Key-Enabled": {"true"}, "X-Amz-Server-Side-Enx": {"v"},
+			"X-Amz-Server-Side-Encryption-Bucket-Key-Enabled": {"true"}, "X-Amz-Server-Side-Encryption-Context": {"e30="},
+			"X-Amz-Server-Side-Encryption-Customer-Foo":                   {"v"},
 			"X-Amz-Copy-Source-Server-Side-Encryption-Customer-Algorithm": {"AES256"},
 		}, nil), true)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(attrs).To(BeEmpty())
+	})
+	It("stores a name filed with the encryption names that asks for nothing", func() {
+		attrs, err := s3.RequestAttrsForTest(req(http.Header{
+			"X-Amz-Server-Side-Encryption-Other": {"v"}, "X-Amz-Server-Side-Enx": {"w"}, "X-Amz-Server-Side-Encryption-Contexts": {"x"},
+		}, nil), true)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(attrs).To(Equal(map[string][]byte{
+			"user.rgw.x-amz-server-side-encryption-other":    []byte("v\x00"),
+			"user.rgw.x-amz-server-side-enx":                 []byte("w\x00"),
+			"user.rgw.x-amz-server-side-encryption-contexts": []byte("x\x00"),
+		}))
 	})
 	It("stores a name that asks for encryption when it is sent empty, as radosgw does, and no SSE-C name", func() {
 		attrs, err := s3.RequestAttrsForTest(req(http.Header{

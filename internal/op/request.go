@@ -128,6 +128,14 @@ type Request struct {
 	// whose result it stores, before it authorizes; nil for every other
 	// request and for one whose lock did not parse.
 	Lock *LockConditions
+	// CryptAttrs is radosgw's crypt_attribute_map as it stands when
+	// verify_permission reads it, each x-amz-server-side-encryption name with
+	// its value: the settings the write takes from its request and, for a
+	// write whose get_params runs before the check, those its bucket's default
+	// fills (Encryption.CryptAttrs). The IAM environment's encryption keys are
+	// taken from it, and from the request's headers and query when it is nil,
+	// as it is for a write that names nothing and for those that do not set it.
+	CryptAttrs map[string]string
 	// Redirect is s->redirect
 	// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.h#L1291 at v19.2.7,
 	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.h#L1334 at v20.2.4):

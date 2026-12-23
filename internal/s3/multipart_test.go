@@ -471,14 +471,12 @@ var _ = Describe("multipart handlers", func() {
 	})
 
 	Describe("encryption", func() {
-		DescribeTable("refuses a CreateMultipartUpload that asks for encryption with NotImplemented, creating no upload",
+		DescribeTable("refuses a CreateMultipartUpload that names a customer's key with NotImplemented, creating no upload",
 			func(ctx SpecContext, target string, hdr ...string) {
 				expectError(w.send(w.alice, http.MethodPost, target, "", hdr...), 501, "NotImplemented")
 				Expect(w.uploads(ctx)).To(BeEmpty())
 			},
-			append(sseEntries("/plain/k?uploads"),
-				Entry("a name init_meta_info files under its 20-byte crypt prefix", "/plain/k?uploads", "X-Amz-Server-Side-Enx", "1"),
-			),
+			customerKeyEntries("/plain/k?uploads"),
 		)
 		DescribeTable("creates an upload whose request names encryption under another meta prefix, an ordinary header",
 			func(ctx SpecContext, target string, hdr ...string) {
@@ -488,10 +486,6 @@ var _ = Describe("multipart handlers", func() {
 			},
 			otherPrefixSSEEntries("/plain/k?uploads"),
 		)
-		It("does not read SSE from a CreateMultipartUpload's query, which no map_qs_metadata reads", func(ctx SpecContext) {
-			Expect(w.send(w.alice, http.MethodPost, "/plain/k?uploads&x-amz-server-side-encryption=AES256", "").Code).To(Equal(200))
-			Expect(w.uploads(ctx)).To(HaveLen(1))
-		})
 		DescribeTable("refuses an UploadPart that asks for encryption with NotImplemented, storing no part",
 			func(ctx SpecContext, target string, hdr ...string) {
 				id := w.initUpload(w.alice, "/plain/k")
@@ -529,11 +523,9 @@ var _ = Describe("multipart handlers", func() {
 			Entry("the source's SSE-C key", "X-Amz-Copy-Source-Server-Side-Encryption-Customer-Key", "a2V5"),
 			Entry("the source's SSE-C algorithm", "X-Amz-Copy-Source-Server-Side-Encryption-Customer-Algorithm", "AES256"),
 		)
-		It("refuses CreateMultipartUpload and UploadPart into a bucket with a default encryption once the requester is authorized", func(ctx SpecContext) {
+		It("refuses UploadPart into a bucket with a default encryption once the requester is authorized", func(ctx SpecContext) {
 			id := w.initUpload(w.alice, "/plain/k")
 			w.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: {1}})
-			expectError(w.send(w.alice, http.MethodPost, "/plain/j?uploads", ""), 501, "NotImplemented")
-			expectError(w.send(w.bob, http.MethodPost, "/plain/j?uploads", ""), 403, "AccessDenied")
 			expectError(w.send(w.alice, http.MethodPut, "/plain/k?uploadId="+id+"&partNumber=1", "x"), 501, "NotImplemented")
 			expectError(w.send(w.bob, http.MethodPut, "/plain/k?uploadId="+id+"&partNumber=1", "x"), 403, "AccessDenied")
 			expectError(w.send(w.alice, http.MethodPut, "/plain/k?uploadId="+id+"&partNumber=1", "",

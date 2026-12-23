@@ -21,15 +21,11 @@ import (
 // a bucket's default encryption.
 const AttrBucketEncryption = meta.AttrPrefix + "sse-s3.policy"
 
-// bucketEncryptionUnserved answers 501 NotImplemented for a write into a
-// bucket with a default encryption, which radosgw applies to the write
-// (get_encryption_defaults,
-// https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_s3.cc#L146-L264 at v19.2.6,
-// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L151-L269 at v20.2.4)
-// and which rgw-go cannot apply until phase 2 encrypts. It runs once the
-// requester is authorized, where radosgw's refusal for want of a key
-// server comes, so a refused requester learns nothing of the bucket's
-// configuration (docs/differences.md).
+// bucketEncryptionUnserved answers 501 NotImplemented for a CopyObject or a
+// part into a bucket with a default encryption, which rgw-go does not answer
+// as radosgw does yet (docs/differences.md). It runs once the requester is
+// authorized, so a refused requester learns nothing of the bucket's
+// configuration.
 func bucketEncryptionUnserved(rec *BucketRecord) error {
 	if _, ok := rec.Attrs[AttrBucketEncryption]; ok {
 		return fmt.Errorf("%w: the bucket's default encryption is not served yet", ErrNotImplemented)
@@ -88,6 +84,12 @@ type PutObject struct {
 	// requester is authorized, the placement checked and a public canned ACL
 	// refused. It fills the inputs it reads, the ACL among them.
 	Authorized func(ctx context.Context, o *PutObject) error
+	// Encryption is what a request that names an encryption asks for, which
+	// Params fills: EncryptionDefaults of its names, RequestRefusal answered.
+	// When it is nil the bucket's default alone decides.
+	Encryption *Encryption
+	// Secure is rgw_transport_is_secure, for Encryption.Refusal.
+	Secure func(*Request) bool
 	// ChecksumField is the request's checksum fields, which ChecksumForPut
 	// reads with the request's Trailers (ChecksumInput).
 	ChecksumField func(name string) (string, bool)
@@ -145,6 +147,15 @@ func (o *PutObject) VerifyPermission(ctx context.Context, r *Request) error {
 	return verifyWriteHeaders(ctx, r, namesTags(r.Header))
 }
 
+// encryption is what the write is to be encrypted with: Encryption, and
+// without one what the bucket's default asks for.
+func (o *PutObject) encryption(r *Request) (Encryption, error) {
+	if o.Encryption != nil {
+		return *o.Encryption, nil
+	}
+	return EncryptionDefaults(r, nil)
+}
+
 // Execute first makes, in radosgw's order, the checks of stored state that
 // radosgw makes before verify_permission: the request's storage class on the
 // bucket's placement must be one the zone has
@@ -153,27 +164,29 @@ func (o *PutObject) VerifyPermission(ctx context.Context, r *Request) error {
 // a public canned ACL under the bucket's block of public ACLs is refused
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L3903-L3909,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4112-L4118);
-// then Authorized runs, and a public policy it built from the grant headers
-// is refused too, which radosgw stores (docs/differences.md). Then come
+// a default encryption get_encryption_defaults refuses is
+// (Encryption.DefaultRefusal), for an append too, as get_params makes the
+// check for one; then Authorized runs, and a public policy it built from the
+// grant headers is refused too, which radosgw stores (docs/differences.md).
+// Then come
 // RGWPutObj_ObjStore::verify_params
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest.cc#L1049-L1059 at v19.2.6
 // and v20.2.4) and RGWPutObj::execute in its order
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L4142-L4574 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4351-L4867 at v20.2.4):
 // the key, the quota for a body of known length, an append's refusal
-// (appendUnserved), the checksum request, before the body as
+// (appendUnserved), which radosgw applies no encryption to
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4349 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4565 at v20.2.4),
+// the refusal of a write that is to be encrypted (Encryption.Refusal), where
+// get_encrypt_filter prepares it, the checksum request, before the body as
 // RGWPutObj_Cksum::Factory reads it (ChecksumForPut;
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4601-L4611 at v20.2.4),
 // and the write, at VersionForWrite's instance, whose attrs gain the policy
 // and, when the request tags the object with any tag, the tag set
 // (encode_obj_tags_attr,
 // https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.h#L2247-L2255 at v19.2.6).
-// The write tag is the request id. A bucket with a default encryption is
-// refused before rgw_max_put_size (bucketEncryptionUnserved), but not an
-// append, to which radosgw applies no encryption
-// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4349 at v19.2.7,
-// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4565 at v20.2.4)
-// and which appendUnserved refuses.
+// The write tag is the request id.
 func (o *PutObject) Execute(ctx context.Context, r *Request) error {
 	if err := checkDestPlacement(r, o.StorageClass); err != nil {
 		return err
@@ -182,6 +195,13 @@ func (o *PutObject) Execute(ctx context.Context, r *Request) error {
 	if block && isPublicCannedACL(o.CannedACL) {
 		return fmt.Errorf("%w: a public canned acl under a block of public acls", ErrAccessDenied)
 	}
+	encryption, namesErr := o.encryption(r)
+	if namesErr != nil {
+		return namesErr
+	}
+	if err := encryption.DefaultRefusal(); err != nil {
+		return err
+	}
 	if o.Authorized != nil {
 		if err := o.Authorized(ctx, o); err != nil {
 			return err
@@ -189,11 +209,6 @@ func (o *PutObject) Execute(ctx context.Context, r *Request) error {
 	}
 	if block && o.ACL.IsPublic() {
 		return fmt.Errorf("%w: a public acl under a block of public acls", ErrAccessDenied)
-	}
-	if !o.Append {
-		if err := bucketEncryptionUnserved(r.BucketRec); err != nil {
-			return err
-		}
 	}
 	if maxPut := confSize(r, "rgw_max_put_size", defaultMaxPutSize); o.Size > int64(maxPut) { //nolint:gosec // verify_params compares in off_t
 		return fmt.Errorf("%w: %d bytes over rgw_max_put_size %d", ErrEntityTooLarge, o.Size, maxPut)
@@ -208,6 +223,9 @@ func (o *PutObject) Execute(ctx context.Context, r *Request) error {
 	}
 	if o.Append {
 		return appendUnserved(r.BucketRec)
+	}
+	if err := encryption.Refusal(r, o.Secure); err != nil {
+		return err
 	}
 	release := r.Env.Zone.Release()
 	attrs := maps.Clone(o.Attrs)

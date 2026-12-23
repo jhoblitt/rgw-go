@@ -360,6 +360,17 @@ var _ = Describe("BuildEnv", func() {
 				"s3:x-amz-acl", "", "s3:x-amz-server-side-encryption", "aws:kms")), "query in capitals")
 		})
 
+		It("takes the encryption keys from the settings a write read, and then not from its headers or query", func() {
+			r := envRequest(http.MethodPut, "b", "o", "x-amz-server-side-encryption-aws-kms-key-id=q",
+				"X-Amz-Server-Side-Encryption", "aws:kms", "X-Amz-Server-Side-Encryption-Customer-Algorithm", "AES256")
+			r.AuthRoute = op.RouteSigV4Header
+			r.CryptAttrs = map[string]string{"x-amz-server-side-encryption": "AES256", "x-amz-server-side-encryption-bucket-key-enabled": "true"}
+			for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
+				Expect(pairsOf(envConfig(rel), r, policy.S3PutObject)).To(Equal(with(baseFor(""),
+					"s3:x-amz-acl", "", "s3:x-amz-server-side-encryption", "AES256")), "release %d", rel)
+			}
+		})
+
 		DescribeTable("takes no encryption key from the query where the route may not have signed it",
 			func(route op.AuthRoute) {
 				r := envRequest(http.MethodPut, "b", "o", "x-amz-server-side-encryption=aws:kms&x-amz-server-side-encryption-aws-kms-key-id=q",

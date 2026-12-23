@@ -157,10 +157,14 @@ var _ = Describe("the object writes' authorization order", func() {
 			func() *op.UserRecord { return w.alice }, nil, "/plain/dst", "", copyFrom("/plain/src", "X-Amz-Grant-Read", `id="nobody"`), 404, "NoSuchKey"),
 		Entry("a CopyObject's legal hold on a bucket without object lock, refused once authorized",
 			func() *op.UserRecord { return w.alice }, nil, "/plain/dst", "", copyFrom("/plain/src", "X-Amz-Object-Lock-Legal-Hold", "ON"), 400, "InvalidRequest"),
-		Entry("a PutObject's SSE header, a refusal of the request alone, ahead of a public canned ACL under a block",
+		Entry("a PutObject's public canned ACL under a block ahead of its SSE header, which execute reads",
 			func() *op.UserRecord { return w.alice }, func(ctx context.Context) {
 				w.setBucketAttrs(ctx, map[string][]byte{op.AttrPublicAccess: encodePublicAccess(acl.PublicAccessBlock{BlockPublicACLs: true})})
-			}, "/plain/k", "x", []string{"X-Amz-Acl", "public-read", "X-Amz-Server-Side-Encryption", "AES256"}, 501, "NotImplemented"),
+			}, "/plain/k", "x", []string{"X-Amz-Acl", "public-read", "X-Amz-Server-Side-Encryption", "AES256"}, 403, "AccessDenied"),
+		Entry("a PutObject's SSE-C header, a refusal of the request alone, ahead of a public canned ACL under a block",
+			func() *op.UserRecord { return w.alice }, func(ctx context.Context) {
+				w.setBucketAttrs(ctx, map[string][]byte{op.AttrPublicAccess: encodePublicAccess(acl.PublicAccessBlock{BlockPublicACLs: true})})
+			}, "/plain/k", "x", []string{"X-Amz-Acl", "public-read", "X-Amz-Server-Side-Encryption-Customer-Algorithm", "AES256"}, 501, "NotImplemented"),
 		Entry("a CopyObject's storage class the zone lacks, checked before the source is read, as init_permissions checks it (rgw_op.cc:576-583)",
 			func() *op.UserRecord { return w.alice }, nil, "/plain/dst", "", copyFrom("/plain/nope", "X-Amz-Storage-Class", "NOPE"), 400, "InvalidArgument"),
 		Entry("a CopyObject's storage class the zone lacks ahead of a source bucket that does not exist",

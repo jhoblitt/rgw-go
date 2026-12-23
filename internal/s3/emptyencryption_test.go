@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -63,7 +64,8 @@ func refused(msg string, hdr ...string) emptyEncryption {
 // get_encryption_defaults and rgw_s3_prepare_encrypt (PutObject and
 // CreateMultipartUpload) and the parts of an upload without a crypt mode
 // answer alike. Each header is sent with no value unless an entry says
-// otherwise.
+// otherwise. They differ on an empty x-amz-server-side-encryption beside a KMS
+// key id with a value, emptyBesideKeyID.
 func emptyEncryptionEntries() []TableEntry {
 	return []TableEntry{
 		Entry("the algorithm", refused(emptySSECMsg, sseCAlgorithmHeader, "")),
@@ -86,12 +88,14 @@ func emptyEncryptionEntries() []TableEntry {
 		Entry("the KMS key id and the context, the key id named first", refused(incompleteKMS, sseContextHeader, "", sseKMSKeyHeader, "")),
 		Entry("the algorithm and x-amz-server-side-encryption: both groups", refused(mixedGroups, sseCAlgorithmHeader, "", sseHeaderName, "")),
 		Entry("the key and the KMS key id: both groups", refused(mixedGroups, sseKeyHeader, "", sseKMSKeyHeader, "")),
-		Entry("x-amz-server-side-encryption beside a KMS key id that has a value: 501, as every request that asks for encryption",
-			emptyEncryption{hdr: []string{sseHeaderName, "", sseKMSKeyHeader, "k"}, status: 501, code: "NotImplemented"}),
 		Entry("the algorithm beside a key that has a value: 501",
 			emptyEncryption{hdr: []string{sseCAlgorithmHeader, "", sseKeyHeader, "a2V5"}, status: 501, code: "NotImplemented"}),
 	}
 }
+
+// emptyBesideKeyID is x-amz-server-side-encryption sent empty beside a KMS key
+// id with a value.
+var emptyBesideKeyID = []string{sseHeaderName, "", sseKMSKeyHeader, "k"}
 
 // expectUnencrypted checks that attrs, a stored object's or an upload's,
 // show nothing encrypted, hold no SSE-C name, and hold of the other
@@ -150,27 +154,40 @@ type writeAttempt struct {
 	// query is whether map_qs_metadata reads the query's encryption
 	// parameters for the write, as it does for PutObject and its parts.
 	query bool
-	send  func(w *writeWorld, id, query string, hdr ...string) *httptest.ResponseRecorder
+	// noKeyServer is whether the write answers x-amz-server-side-encryption as
+	// a radosgw without a key server does, where the others are 501.
+	noKeyServer bool
+	send        func(w *writeWorld, id, query string, hdr ...string) *httptest.ResponseRecorder
+}
+
+// answers is the answer of a to a request that names encryption in query or
+// hdr and that the writes that serve none answer status and code.
+func (a writeAttempt) answers(status int, code, query string, hdr []string) (int, string) {
+	named := strings.Contains(strings.ToLower(query), "x-amz-server-side-encryption=") || slices.Contains(hdr, sseHeaderName)
+	if a.noKeyServer && status == 501 && named {
+		return 400, "InvalidArgument"
+	}
+	return status, code
 }
 
 // writeAttempts are PutObject, CreateMultipartUpload, UploadPart,
 // UploadPartCopy and CopyObject, each sent as alice to a bucket whose upload
 // id names a plain upload of k.
 var writeAttempts = []writeAttempt{
-	{"PutObject", true, func(w *writeWorld, _, query string, hdr ...string) *httptest.ResponseRecorder {
+	{"PutObject", true, true, func(w *writeWorld, _, query string, hdr ...string) *httptest.ResponseRecorder {
 		return w.sendAll(w.alice, http.MethodPut, overTLS+withQuery("/plain/j", query), "x", hdr...)
 	}},
-	{"CreateMultipartUpload", false, func(w *writeWorld, _, query string, hdr ...string) *httptest.ResponseRecorder {
+	{"CreateMultipartUpload", false, true, func(w *writeWorld, _, query string, hdr ...string) *httptest.ResponseRecorder {
 		return w.sendAll(w.alice, http.MethodPost, overTLS+withQuery("/plain/m?uploads", query), "", hdr...)
 	}},
-	{"UploadPart", true, func(w *writeWorld, id, query string, hdr ...string) *httptest.ResponseRecorder {
+	{"UploadPart", true, false, func(w *writeWorld, id, query string, hdr ...string) *httptest.ResponseRecorder {
 		return w.sendAll(w.alice, http.MethodPut, overTLS+withQuery("/plain/k?uploadId="+id+"&partNumber=1", query), "x", hdr...)
 	}},
-	{"UploadPartCopy", true, func(w *writeWorld, id, query string, hdr ...string) *httptest.ResponseRecorder {
+	{"UploadPartCopy", true, false, func(w *writeWorld, id, query string, hdr ...string) *httptest.ResponseRecorder {
 		return w.sendAll(w.alice, http.MethodPut, overTLS+withQuery("/plain/k?uploadId="+id+"&partNumber=2", query), "",
 			append([]string{"Content-Length", "0", "X-Amz-Copy-Source", "/plain/src"}, hdr...)...)
 	}},
-	{"CopyObject", false, func(w *writeWorld, _, query string, hdr ...string) *httptest.ResponseRecorder {
+	{"CopyObject", false, false, func(w *writeWorld, _, query string, hdr ...string) *httptest.ResponseRecorder {
 		return w.sendAll(w.alice, http.MethodPut, overTLS+withQuery("/plain/dst", query), "",
 			append([]string{"X-Amz-Copy-Source", "/plain/src"}, hdr...)...)
 	}},
@@ -208,7 +225,7 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 				Expect(w.stat(ctx, "k").Exists).To(BeFalse(), "release %d: nothing is stored", rel)
 			}
 		},
-		emptyEncryptionEntries(),
+		append(emptyEncryptionEntries(), Entry("x-amz-server-side-encryption beside a KMS key id that has a value", refused(emptySSEMsg, emptyBesideKeyID...))),
 	)
 
 	// A CreateMultipartUpload runs both once the requester is authorized.
@@ -231,7 +248,7 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 				Expect(w.uploads(ctx)).To(BeEmpty(), "release %d: no upload", rel)
 			}
 		},
-		emptyEncryptionEntries(),
+		append(emptyEncryptionEntries(), Entry("x-amz-server-side-encryption beside a KMS key id that has a value", refused(emptySSEMsg, emptyBesideKeyID...))),
 	)
 
 	// A CopyObject runs neither function on Squid and rgw_s3_prepare_encrypt
@@ -276,18 +293,20 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 		expectError(w.send(w.bob, http.MethodPost, overTLS+"/plain/k?uploads", "", sseKMSKeyHeader, ""), 403, "AccessDenied")
 	})
 
-	// A request that asks for encryption is refused 501 before the
-	// permission check for PutObject and UploadPart, where radosgw's
-	// rgw_s3_prepare_encrypt runs in execute: it shows a requester only that
-	// no encryption is served, which docs/exclusions.md publishes. An empty
-	// header is PutObject's before it too, and the part's once its upload is
-	// read, which only an authorized requester reaches.
-	It("answers the refusal of a header before the permission check for PutObject, and after it for the rest", func(ctx SpecContext) {
+	// A PutObject that names an algorithm is refused where radosgw's
+	// rgw_s3_prepare_encrypt runs, in execute. One that sends an SSE-C name,
+	// and an UploadPart that asks for any encryption, is refused 501 before the
+	// permission check: it shows a requester only that no encryption is
+	// served, which docs/exclusions.md publishes. An empty header is
+	// PutObject's before it too, and the part's once its upload is read, which
+	// only an authorized requester reaches.
+	It("answers the refusal of an empty header before the permission check for PutObject, and after it for the rest", func(ctx SpecContext) {
 		for _, rel := range sseReleases {
 			w := newWriteWorld(ctx, rel)
 			id := w.initUpload(w.alice, "/plain/k")
 			part := overTLS + "/plain/k?uploadId=" + id + "&partNumber=1"
-			expectError(w.send(w.bob, http.MethodPut, overTLS+"/plain/j", "x", sseHeaderName, "AES256"), 501, "NotImplemented")
+			expectError(w.send(w.bob, http.MethodPut, overTLS+"/plain/j", "x", sseHeaderName, "AES256"), 403, "AccessDenied")
+			expectError(w.send(w.bob, http.MethodPut, overTLS+"/plain/j", "x", sseCAlgorithmHeader, "AES256"), 501, "NotImplemented")
 			expectError(w.send(w.bob, http.MethodPut, part, "x", sseHeaderName, "AES256"), 501, "NotImplemented")
 			expectError(w.send(w.bob, http.MethodPost, overTLS+"/plain/m?uploads", "", sseHeaderName, "AES256"), 403, "AccessDenied")
 			expectError(w.send(w.bob, http.MethodPut, overTLS+"/plain/j", "x", sseHeaderName, ""), 400, "InvalidArgument")
@@ -299,7 +318,7 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 
 	// get_encryption_defaults judges the names alone, before anything reads a
 	// value, so a request whose names do not go together is 400 whatever they
-	// hold; one whose names go together and hold a value is 501.
+	// hold.
 	DescribeTable("answers encryption names that do not go together 400 whatever their values, for PutObject, CreateMultipartUpload and UploadPart, per release",
 		func(ctx SpecContext, hdr []string, msg string) {
 			for _, rel := range sseReleases {
@@ -328,15 +347,16 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 		Entry("a context with a value, alone", []string{sseContextHeader, "{}"}, incompleteCtx),
 	)
 
-	DescribeTable("keeps 501 for a request whose names go together and that holds a value, for every write, per release",
+	DescribeTable("refuses a request whose names go together and that holds a value, for every write, per release: 501, but for an algorithm where a radosgw without a key server is followed",
 		func(ctx SpecContext, hdr []string) {
 			for _, rel := range sseReleases {
 				w := newWriteWorld(ctx, rel)
 				id := w.initUpload(w.alice, "/plain/k")
 				for _, a := range writeAttempts {
 					rec := a.send(w, id, "", hdr...)
-					Expect(rec.Code).To(Equal(501), "release %d, %s: %s", rel, a.name, rec.Body.String())
-					expectError(rec, 501, "NotImplemented")
+					status, code := a.answers(501, "NotImplemented", "", hdr)
+					Expect(rec.Code).To(Equal(status), "release %d, %s: %s", rel, a.name, rec.Body.String())
+					expectError(rec, status, code)
 				}
 				expectNothingWritten(ctx, w, id, rel)
 			}
@@ -348,26 +368,26 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 			[]string{sseCAlgorithmHeader, "", sseKeyHeader, "a2V5"}),
 	)
 
-	It("answers names that do not go together before a bucket's default encryption, for PutObject and CreateMultipartUpload, and the default's 501 once they do", func(ctx SpecContext) {
+	It("answers names that do not go together before a bucket's default encryption that does not decode, for PutObject and CreateMultipartUpload", func(ctx SpecContext) {
 		for _, rel := range sseReleases {
 			w := newWriteWorld(ctx, rel)
 			w.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: {1}})
 			conflict := []string{sseCAlgorithmHeader, "", sseHeaderName, ""}
-			expectError(w.send(w.alice, http.MethodPut, overTLS+"/plain/k", "x", conflict...), 400, "InvalidArgument")
-			expectError(w.send(w.alice, http.MethodPost, overTLS+"/plain/k?uploads", "", conflict...), 400, "InvalidArgument")
-			expectError(w.send(w.alice, http.MethodPut, overTLS+"/plain/k", "x"), 501, "NotImplemented")
-			expectError(w.send(w.alice, http.MethodPost, overTLS+"/plain/k?uploads", ""), 501, "NotImplemented")
+			Expect(answered(w.send(w.alice, http.MethodPut, overTLS+"/plain/k", "x", conflict...))).To(Equal(badArgument(msgPair)), "release %d", rel)
+			Expect(answered(w.send(w.alice, http.MethodPost, overTLS+"/plain/k?uploads", "", conflict...))).To(Equal(badArgument(msgPair)), "release %d", rel)
+			Expect(answered(w.send(w.alice, http.MethodPut, overTLS+"/plain/k", "x"))).To(Equal(badArgument(msgUndecodable)), "release %d", rel)
+			Expect(answered(w.send(w.alice, http.MethodPost, overTLS+"/plain/k?uploads", ""))).To(Equal(badArgument(msgUndecodable)), "release %d", rel)
 			Expect(w.stat(ctx, "k").Exists).To(BeFalse(), "release %d", rel)
 			Expect(w.uploads(ctx)).To(BeEmpty(), "release %d", rel)
 		}
 	})
 
-	It("answers an empty header 400 before a bucket's default encryption's 501, which radosgw skips for a request with an SSE-C name or x-amz-server-side-encryption", func(ctx SpecContext) {
+	It("answers an empty header for PutObject before a bucket's default encryption that does not decode", func(ctx SpecContext) {
 		for _, rel := range sseReleases {
 			w := newWriteWorld(ctx, rel)
 			w.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: {1}})
-			for _, h := range []string{sseCAlgorithmHeader, sseHeaderName} {
-				expectError(w.send(w.alice, http.MethodPut, overTLS+"/plain/k", "x", h, ""), 400, "InvalidArgument")
+			for h, msg := range map[string]string{sseCAlgorithmHeader: msgEmptySSEC, sseHeaderName: msgAlgorithm} {
+				Expect(answered(w.send(w.alice, http.MethodPut, overTLS+"/plain/k", "x", h, ""))).To(Equal(badArgument(msg)), "release %d, %s", rel, h)
 				Expect(w.stat(ctx, "k").Exists).To(BeFalse(), "release %d, %s", rel, h)
 			}
 		}
@@ -385,8 +405,9 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 				id := w.initUpload(w.alice, "/plain/k")
 				for _, a := range writeAttempts {
 					rec := a.send(w, id, "", hdr...)
-					Expect(rec.Code).To(Equal(status), "release %d, %s: %s", rel, a.name, rec.Body.String())
-					expectError(rec, status, code)
+					wantStatus, wantCode := a.answers(status, code, "", hdr)
+					Expect(rec.Code).To(Equal(wantStatus), "release %d, %s: %s", rel, a.name, rec.Body.String())
+					expectError(rec, wantStatus, wantCode)
 					Expect(rec.Body.String()).To(ContainSubstring(msg), "release %d, %s", rel, a.name)
 				}
 				expectNothingWritten(ctx, w, id, rel)
@@ -472,8 +493,9 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 						continue
 					}
 					rec := a.send(w, id, query, hdr...)
-					Expect(rec.Code).To(Equal(status), "release %d, %s: %s", rel, a.name, rec.Body.String())
-					expectError(rec, status, code)
+					wantStatus, wantCode := a.answers(status, code, query, hdr)
+					Expect(rec.Code).To(Equal(wantStatus), "release %d, %s: %s", rel, a.name, rec.Body.String())
+					expectError(rec, wantStatus, wantCode)
 					Expect(rec.Body.String()).To(ContainSubstring(msg), "release %d, %s", rel, a.name)
 				}
 				Expect(w.stat(ctx, "j").Exists).To(BeFalse(), "release %d", rel)
@@ -515,7 +537,7 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 			"x-amz-server-side-encryption-aws-kms-key-id=", []string{sseHeaderName, "aws:kms"}, 501, "NotImplemented", ""),
 	)
 
-	It("leaves the query alone for CreateMultipartUpload and CopyObject, as map_qs_metadata does not run for them", func(ctx SpecContext) {
+	It("leaves a query that asks for nothing alone for CreateMultipartUpload, and any query for CopyObject, as map_qs_metadata does not run for them", func(ctx SpecContext) {
 		for _, rel := range sseReleases {
 			w := newWriteWorld(ctx, rel)
 			id := w.initUpload(w.alice, "/plain/k")
@@ -523,10 +545,11 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 				if a.query {
 					continue
 				}
-				for _, q := range []string{
-					"x-amz-server-side-encryption-customer-algorithm=AES256", "x-amz-server-side-encryption-customer-algorithm=",
-					"x-amz-server-side-encryption=AES256&x-amz-server-side-encryption=", "x-amz-server-side-encryption-aws-kms-key-id=",
-				} {
+				queries := []string{"x-amz-server-side-encryption-customer-algorithm=", "x-amz-server-side-encryption=", "x-amz-server-side-encryption-aws-kms-key-id="}
+				if !a.noKeyServer {
+					queries = append(queries, "x-amz-server-side-encryption-customer-algorithm=AES256", "x-amz-server-side-encryption=AES256&x-amz-server-side-encryption=")
+				}
+				for _, q := range queries {
 					rec := a.send(w, id, q)
 					Expect(rec.Code).To(Equal(200), "release %d, %s, %s: %s", rel, a.name, q, rec.Body.String())
 				}
@@ -544,7 +567,7 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 				`"Action":["s3:PutObject"],"Resource":["arn:aws:s3:::plain/*"],"Condition":{"Null":{"` + key + `":"true"}}}]}`)
 		}
 
-		It("answers a write without the header 403, with it empty 400 and with AES256 501, for every write, per release", func(ctx SpecContext) {
+		It("answers a write without the header 403, with it empty 400 and with AES256 as without a policy, for every write, per release", func(ctx SpecContext) {
 			for _, rel := range sseReleases {
 				w := newWriteWorld(ctx, rel)
 				id := w.initUpload(w.alice, "/plain/k")
@@ -556,13 +579,14 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 					Expect(empty.Code).To(Equal(400), "release %d, %s, empty header: %s", rel, a.name, empty.Body.String())
 					Expect(empty.Body.String()).To(ContainSubstring("<Code>InvalidArgument</Code>"), "release %d, %s", rel, a.name)
 					valued := a.send(w, id, "", sseHeaderName, "AES256")
-					Expect(valued.Code).To(Equal(501), "release %d, %s, AES256: %s", rel, a.name, valued.Body.String())
+					status, code := a.answers(501, "NotImplemented", "", []string{sseHeaderName})
+					expectError(valued, status, code)
 				}
 				expectNothingWritten(ctx, w, id, rel)
 			}
 		})
 
-		It("answers a write that repeats the header, a value and an empty one, 501 whichever comes last", func(ctx SpecContext) {
+		It("refuses a write that repeats the header, a value and an empty one, for the value whichever comes last", func(ctx SpecContext) {
 			for _, rel := range sseReleases {
 				w := newWriteWorld(ctx, rel)
 				id := w.initUpload(w.alice, "/plain/k")
@@ -572,14 +596,16 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 						{sseHeaderName, "AES256", sseHeaderName, ""}, {sseHeaderName, "", sseHeaderName, "AES256"},
 					} {
 						rec := a.send(w, id, "", hdr...)
-						Expect(rec.Code).To(Equal(501), "release %d, %s, %v: %s", rel, a.name, hdr, rec.Body.String())
+						status, code := a.answers(501, "NotImplemented", "", hdr)
+						expectError(rec, status, code)
+						Expect(rec.Body.String()).NotTo(ContainSubstring(emptySSEMsg), "release %d, %s, %v", rel, a.name, hdr)
 					}
 				}
 				expectNothingWritten(ctx, w, id, rel)
 			}
 		})
 
-		It("answers a write without the KMS key id 403, with it empty 400 and with a value 501, for every write, per release", func(ctx SpecContext) {
+		It("answers a write without the KMS key id 403, with it empty 400 and with a value as without a policy, for every write, per release", func(ctx SpecContext) {
 			for _, rel := range sseReleases {
 				w := newWriteWorld(ctx, rel)
 				id := w.initUpload(w.alice, "/plain/k")
@@ -591,7 +617,8 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 					Expect(empty.Code).To(Equal(400), "release %d, %s, empty header: %s", rel, a.name, empty.Body.String())
 					Expect(empty.Body.String()).To(ContainSubstring("<Code>InvalidArgument</Code>"), "release %d, %s", rel, a.name)
 					valued := a.send(w, id, "", sseHeaderName, "aws:kms", sseKMSKeyHeader, "k")
-					Expect(valued.Code).To(Equal(501), "release %d, %s, aws:kms: %s", rel, a.name, valued.Body.String())
+					status, code := a.answers(501, "NotImplemented", "", []string{sseHeaderName})
+					expectError(valued, status, code)
 				}
 				expectNothingWritten(ctx, w, id, rel)
 			}
@@ -665,7 +692,8 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 					}
 				}
 			},
-			emptyEncryptionEntries(),
+			append(emptyEncryptionEntries(), Entry("x-amz-server-side-encryption beside a KMS key id that has a value: 501, as every part that asks for encryption",
+				emptyEncryption{hdr: emptyBesideKeyID, status: 501, code: "NotImplemented"})),
 		)
 
 		It("of an upload that does not exist is NoSuchUpload, not the refusal of an empty header, which needs the upload", func(ctx SpecContext) {

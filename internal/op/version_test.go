@@ -272,7 +272,7 @@ var _ = Describe("the writes that create a head on a versioned bucket", func() {
 			Entry("with object lock, which radosgw refuses so ahead of any lock", flagsLocked),
 		)
 		It("is 409 on a versioned bucket with a default encryption, which radosgw's append never applies", func(ctx SpecContext) {
-			f.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: {1}})
+			f.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: encryptionAttr(aesEncryption())})
 			f.setBucketFlags(ctx, flagsEnabled)
 			Expect(appendTo(ctx, f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrInvalidBucketState))
 		})

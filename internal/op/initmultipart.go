@@ -35,20 +35,27 @@ type InitMultipart struct {
 	// before the requester is authorized, where radosgw reads every parameter
 	// once authorized (Params): Init calls it once the bucket is loaded.
 	Precheck func(ctx context.Context, o *InitMultipart) error
-	// Defaults, when set, is the protocol's get_encryption_defaults, the first
-	// thing get_params does and so the first thing RGWInitMultipart::execute
-	// reads: Execute calls it once the placement is checked, ahead of the
-	// refusal of a bucket's default encryption, which radosgw reaches only
-	// when it prepares the encryption, after get_params.
-	Defaults func(ctx context.Context, o *InitMultipart) error
+	// AskedEncryption is each encryption name the request sends with its
+	// value, which Execute gives EncryptionDefaults once the placement is
+	// checked, as get_encryption_defaults is the first thing get_params does
+	// and so the first thing RGWInitMultipart::execute reads.
+	AskedEncryption map[string]string
+	// Secure is rgw_transport_is_secure, for Encryption.Refusal.
+	Secure func(*Request) bool
 	// Params, when set, is the protocol's get_params, which
 	// RGWInitMultipart::execute runs once the requester is authorized
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L6299 at v19.2.6,
 	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6968 at v20.2.4):
-	// Execute calls it once a bucket's default encryption is refused and the
-	// placement checked, ahead of the block of public ACLs. It fills the
-	// inputs it reads, the ACL among them.
+	// Execute calls it once the placement and what EncryptionDefaults refuses
+	// are checked, ahead of the block of public ACLs. It fills the inputs it
+	// reads, the ACL among them.
 	Params func(ctx context.Context, o *InitMultipart) error
+	// Metadata, when set, is the protocol's rgw_get_request_metadata, which
+	// RGWInitMultipart::execute runs once it has prepared the encryption
+	// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6318-L6328 at v19.2.7,
+	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6984-L6994 at v20.2.4).
+	// It fills Attrs.
+	Metadata func(ctx context.Context, o *InitMultipart) error
 	// ChecksumField is the request's checksum fields, which
 	// ChecksumForCreate reads (ChecksumInput).
 	ChecksumField func(name string) (string, bool)
@@ -105,10 +112,12 @@ func (o *InitMultipart) VerifyPermission(ctx context.Context, r *Request) error 
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L576-L583 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L606-L613 at v20.2.4),
 // which radosgw checks before verify_permission and so before anything
-// get_params reads; Defaults runs, as get_encryption_defaults comes first in
-// get_params; a bucket with a default encryption is refused, as radosgw fails
-// it only when it prepares the encryption; Params runs, then the
-// checksum fields get_params reads last (ChecksumForCreate), and a
+// get_params reads; get_encryption_defaults' refusals come first in
+// get_params, of the bucket's default (Encryption.DefaultRefusal) before that
+// of the request's names (EncryptionDefaults); Params runs, then the
+// checksum fields get_params reads last (ChecksumForCreate); an upload that
+// is to be encrypted is refused, as prepare_encryption comes next
+// (Encryption.Refusal); Metadata runs, and a
 // public ACL under the bucket's block of public ACLs is refused, as
 // PutObject refuses one, where radosgw checks no block for
 // CreateMultipartUpload, whose ACL the completed object takes
@@ -125,13 +134,12 @@ func (o *InitMultipart) Execute(ctx context.Context, r *Request) error {
 	if err := checkDestPlacement(r, o.StorageClass); err != nil {
 		return err
 	}
-	if o.Defaults != nil {
-		if err := o.Defaults(ctx, o); err != nil {
-			return err
-		}
-	}
-	if err := bucketEncryptionUnserved(r.BucketRec); err != nil {
+	enc, namesErr := EncryptionDefaults(r, o.AskedEncryption)
+	if err := enc.DefaultRefusal(); err != nil {
 		return err
+	}
+	if namesErr != nil {
+		return namesErr
 	}
 	o.dest = meta.PlacementRule{StorageClass: o.StorageClass}.InheritFrom(r.BucketRec.Info.PlacementRule)
 	if o.Params != nil {
@@ -142,6 +150,14 @@ func (o *InitMultipart) Execute(ctx context.Context, r *Request) error {
 	uc, err := ChecksumForCreate(ChecksumInput{Field: o.ChecksumField}, r.Env.Zone.Release())
 	if err != nil {
 		return err
+	}
+	if refusal := enc.Refusal(r, o.Secure); refusal != nil {
+		return refusal
+	}
+	if o.Metadata != nil {
+		if metaErr := o.Metadata(ctx, o); metaErr != nil {
+			return metaErr
+		}
 	}
 	if blockPublicACLs(r.BucketRec) && o.ACL.IsPublic() {
 		return fmt.Errorf("%w: a public acl under a block of public acls", ErrAccessDenied)

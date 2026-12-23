@@ -3,6 +3,7 @@ package s3
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"strings"
 	"time"
@@ -57,7 +58,7 @@ func (wr *objectWrites) putObject(ctx context.Context, w http.ResponseWriter, r 
 		Body: r.Body, Size: r.ContentLength,
 		StorageClass: header(r, "X-Amz-Storage-Class"), CannedACL: header(r, "X-Amz-Acl"),
 		IfMatch: headerPtr(r, "If-Match"), IfNoneMatch: headerPtr(r, "If-None-Match"),
-		Append: r.Query.Has("append"), ChecksumField: checksumField(r),
+		Append: r.Query.Has("append"), Secure: secure, ChecksumField: checksumField(r),
 	}
 	o.Params = func(_ context.Context, o *op.PutObject) error { return wr.putObjectParams(r, o) }
 	o.Authorized = func(ctx context.Context, o *op.PutObject) error { return putObjectChecks(ctx, r, o) }
@@ -79,9 +80,9 @@ func (wr *objectWrites) putObject(ctx context.Context, w http.ResponseWriter, r 
 // putObjectParams is the part of get_params that reads the request alone,
 // in its order, and then the two checks RGWPutObj::execute makes of the
 // request alone: a body without a Content-Length that is not chunked is
-// MissingContentLength; a request that asks for encryption is refused, as
-// are names that do not go together and an encryption header sent with no
-// value (checkEncryption); x-amz-tagging, refused as requestTags refuses it;
+// MissingContentLength; the encryption the request asks for is read, and
+// refused for what the request shows (putObjectEncryption); x-amz-tagging,
+// refused as requestTags refuses it;
 // the object-lock headers' retention and legal hold (objectLockHeaders),
 // which r.Lock gives the policies' object-lock keys before the op authorizes;
 // a partNumber is read as for a part (partNumberArg); an append's position
@@ -96,7 +97,7 @@ func (wr *objectWrites) putObjectParams(r *op.Request, o *op.PutObject) error {
 	if r.ContentLength == 0 && r.Header.Get("Content-Length") == "" {
 		return op.ErrMissingContentLength
 	}
-	if err := checkEncryption(r, true); err != nil {
+	if err := putObjectEncryption(r, o); err != nil {
 		return err
 	}
 	if v, ok := op.HeaderValue(r.Header, "X-Amz-Tagging"); ok {
@@ -131,6 +132,24 @@ func (wr *objectWrites) putObjectParams(r *op.Request, o *op.PutObject) error {
 	lock.addAttrs(attrs)
 	o.Attrs = attrs
 	return nil
+}
+
+// putObjectEncryption reads the encryption the request names into o, and what
+// it or the bucket's default asks for into r.CryptAttrs, for the policies'
+// encryption keys, and answers the refusals the request alone shows. The op
+// answers the rest once the requester is authorized.
+func putObjectEncryption(r *op.Request, o *op.PutObject) error {
+	asked, sent := askedEncryption(r, true)
+	enc, err := op.EncryptionDefaults(r, asked)
+	if err != nil {
+		return err
+	}
+	r.CryptAttrs = enc.CryptAttrs(sent)
+	if len(asked) > 0 {
+		named := enc
+		o.Encryption = &named
+	}
+	return enc.RequestRefusal()
 }
 
 // requestTags is the tag set of an x-amz-tagging header v that a write
@@ -319,7 +338,7 @@ func noteCrypt(c *cryptRequest, name string, values ...string) {
 	}
 }
 
-// refuseEncryption answers a write's encryption headers, for the writes
+// refuseEncryption answers a CopyObject's encryption headers, which
 // radosgw's get_encryption_defaults does not precede: askedRefusal's, then
 // emptyRefusal's. A bucket's default encryption is the op's to refuse, once
 // the requester is authorized.
@@ -335,7 +354,7 @@ func refuseEncryption(r *op.Request, query bool) error {
 // one carrying a value in an X-Amz- header that init_meta_info files in
 // crypt_attribute_map, X-Amz-Server-Side-Encryption among them; in one
 // naming a copy source's SSE-C key; and, when query is set, in a query
-// parameter map_qs_metadata files there for a PutObject or a
+// parameter map_qs_metadata files there for a part or a
 // CompleteMultipartUpload. radosgw encrypts SSE-C and fails SSE-S3 and
 // SSE-KMS without a key server; rgw-go encrypts nothing in phase 1, and must
 // not store in the clear what a client asked to have encrypted
@@ -358,9 +377,9 @@ func (c cryptRequest) askedRefusal() error {
 // sseCEmptyMessage is rgw-go's own, as v20.2.5 takes an empty SSE-C name for
 // none.
 const (
-	sseEmptyMessage  = "Server Side Encryption with KMS managed key requires HTTP header x-amz-server-side-encryption : aws:kms or AES256"
-	kmsEmptyMessage  = "Server Side Encryption with KMS managed key requires HTTP header x-amz-server-side-encryption-aws-kms-key-id"
-	sseCEmptyMessage = "Requests specifying Server Side Encryption with Customer provided keys must not send a server-side-encryption-customer header with no value."
+	sseEmptyMessage  = op.EncryptionAlgorithmMessage
+	kmsEmptyMessage  = op.EncryptionKeyIDMessage
+	sseCEmptyMessage = op.EncryptionEmptyCustomerMessage
 )
 
 // emptyMessage is the message emptyRefusal answers an empty value of the
@@ -420,54 +439,11 @@ func (c cryptRequest) emptyRefusal() error {
 // (cryptPrefix).
 const (
 	sseName          = cryptQueryPrefix
-	sseCNamePrefix   = sseName + "-customer-"
-	sseKMSKeyIDName  = sseName + "-aws-kms-key-id"
-	sseBucketKeyName = sseName + "-bucket-key-enabled"
-	sseContextName   = sseName + "-context"
+	sseCNamePrefix   = op.EncryptionCustomerPrefix
+	sseKMSKeyIDName  = op.EncryptionKeyIDName
+	sseBucketKeyName = op.EncryptionBucketKeyName
+	sseContextName   = op.EncryptionContextName
 )
-
-// encryptionDefaultsError is get_encryption_defaults' refusal of a request
-// whose encryption names cannot go together
-// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L154-L272 at v19.2.7,
-// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L151-L269 at v20.2.4),
-// which it makes by the names alone, whatever their values: an SSE-C name and
-// another is 400 InvalidArgument; without an SSE-C name,
-// x-amz-server-side-encryption-aws-kms-key-id, -bucket-key-enabled or
-// -context without x-amz-server-side-encryption is too, the first in that
-// order. It runs for PutObject, UploadPart and UploadPartCopy,
-// CreateMultipartUpload and POST, not for CopyObject, and before anything that
-// reads a value, so a request it refuses is never 501.
-func encryptionDefaultsError(r *op.Request, query bool) error {
-	return cryptRequestOf(r, query).defaultsError()
-}
-
-// defaultsError is encryptionDefaultsError's answer for c.
-func (c cryptRequest) defaultsError() error {
-	var sseC, kms bool
-	for name := range c.names {
-		switch {
-		case strings.HasPrefix(name, sseCNamePrefix):
-			sseC = true
-		case strings.HasPrefix(name, sseName):
-			kms = true
-		}
-	}
-	switch {
-	case sseC && kms:
-		return op.ErrInvalidArgument.WithMessage("Server side error - can't do sse-c & sse-kms|sse-s3")
-	case sseC:
-		return nil
-	}
-	if _, ok := c.names[sseName]; ok {
-		return nil
-	}
-	for _, name := range []string{sseKMSKeyIDName, sseBucketKeyName, sseContextName} {
-		if _, ok := c.names[name]; ok {
-			return op.ErrInvalidArgument.WithMessage("incomplete rest sse parms: " + name + " not valid without kms")
-		}
-	}
-	return nil
-}
 
 // readEncryption is what get_params makes of a write's encryption headers
 // and parameters up to the refusal of an empty one: get_encryption_defaults'
@@ -477,20 +453,10 @@ func (c cryptRequest) defaultsError() error {
 // must read its upload first) asks it for emptyRefusal.
 func readEncryption(r *op.Request, query bool) (cryptRequest, error) {
 	c := cryptRequestOf(r, query)
-	if err := c.defaultsError(); err != nil {
+	if err := op.RefuseEncryptionNames(maps.Keys(c.names)); err != nil {
 		return c, err
 	}
 	return c, c.askedRefusal()
-}
-
-// checkEncryption is readEncryption and then emptyRefusal, for the writes
-// that decide the request alone.
-func checkEncryption(r *op.Request, query bool) error {
-	c, err := readEncryption(r, query)
-	if err != nil {
-		return err
-	}
-	return c.emptyRefusal()
 }
 
 // objectLock is PutObject's get_params refusal of a retention or legal hold
