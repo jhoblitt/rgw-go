@@ -1589,6 +1589,30 @@ merged (PP-12).
 - **Depends on:** C16; V43, which lists null versions again; V44. **PR:** one. **Brief:** about 40
   lines.
 
+### Task C24: a lock that times out and lands is released by the lifecycle put and the gc pass
+
+Found by the review of the lifecycle worker's own shard lock fix on 2026-12-22, and numbered
+before that fix merged (PP-12).
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `internal/driver/lc_shards.go`, `internal/driver/gc.go`, their specs,
+  `docs/differences.md`.
+- **Why:** with `rados_osd_op_timeout` set, which it is not by default, a lock can answer ETIMEDOUT
+  and still land. The lifecycle worker now unlocks after a lock whose outcome it does not learn.
+  Two other locks still return the error and leave the shard locked, by reading:
+  - the lifecycle configuration put and delete (`guardLCModify`), for `rgw_lc_lock_max_time`, 90 s
+    by default, where radosgw's `guard_lc_modify` unlocks;
+  - the gc pass (`processShard`), for as long as the pass asked for, up to an hour by default.
+- **Decide first:** what radosgw's gc does with such a lock, by source at both tags, and whether a
+  difference is recorded or its defect registered.
+- **Behaviour:** each of the two unlocks under its own cookie when the lock's outcome is unknown
+  (`outcomeUnknown`), and not when the OSD refused the lock. The caller's error stays the lock's.
+  The unlock is bounded as the one that ends the work is.
+- **Take care:** the gc lock's cookie is empty, so the unlock must not release a lock that another
+  pass of the same gateway holds on that shard.
+- **Specs, on both releases:** for each lock, one that lands and answers ETIMEDOUT leaves the shard
+  free for the next try; EBUSY and EEXIST send no unlock; two gc passes of one gateway on a shard.
+
 ## Order
 
 The owner asked for lifecycle early, so C6, C9 and C10a sit in the earliest waves their
@@ -1613,6 +1637,7 @@ dependencies allow; none of them waits on versioning.
 | sweep | C22 | C18, V42 and V43; it takes C21's answer on Tentacle's reshard log |
 | sweep | C16 | C17, which changes the same file; C10b and C11 are on main. It merges apart from V27 and V28, which change it too |
 | sweep | C23 | C16, V43 and V44 |
+| sweep | C24 | nothing open |
 
 - C12 and C13 are this unit's cluster tasks. They run one at a time with every other unit's
   cluster tasks, and C12's recordings land one at a time through the controller. C12 (b) can

@@ -80,7 +80,9 @@ var _ = Describe("the lifecycle removal of a noncurrent version on a cluster", L
 			Expect(s.PutBucketAttrs(ctx, rec, map[string][]byte{op.AttrLC: lcAttr(rule)}, nil)).To(Succeed())
 			rec, err = s.GetBucket(ctx, "", name)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(s.SetEntry(ctx, rec)).To(Succeed(), "the pass gives up a bucket whose entry is gone")
+			h := s.LCHarnessForTest(func() time.Time { return time.Now().Add(72 * time.Hour) })
+			run, err := h.ClaimForTest(ctx, rec)
+			Expect(err).NotTo(HaveOccurred())
 			for _, v := range []string{"v1", "v2"} {
 				_, perr := s.PutObject(ctx, rec, meta.ObjKey{Name: "k", Instance: v}, strings.NewReader("v"),
 					op.PutParams{Attrs: map[string][]byte{meta.AttrACL: encode(acl.DefaultPolicy(owner, "lc"))}, Size: 1})
@@ -88,7 +90,6 @@ var _ = Describe("the lifecycle removal of a noncurrent version on a cluster", L
 				settle(s)
 			}
 
-			h := s.LCHarnessForTest(func() time.Time { return time.Now().Add(72 * time.Hour) })
 			tries := 0
 			h.SetHook(func(ctx context.Context, at driver.LCStep, _ meta.ObjKey) {
 				defer GinkgoRecover()
@@ -101,7 +102,7 @@ var _ = Describe("the lifecycle removal of a noncurrent version on a cluster", L
 					}
 				}
 			})
-			Expect(h.RunForTest(ctx, ":"+name+":"+rec.Info.Bucket.Marker)).To(Succeed())
+			Expect(run(ctx)).To(Succeed())
 			left := []string{}
 			for _, e := range versions(ctx) {
 				left = append(left, e.Key.Instance)

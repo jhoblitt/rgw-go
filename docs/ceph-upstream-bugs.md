@@ -403,6 +403,7 @@ its checks against the source at a named tag.
 | [radosgw's lifecycle work window reads numbers rgw_lifecycle_work_time does not give](#radosgws-lifecycle-work-window-reads-numbers-rgw_lifecycle_work_time-does-not-give) | none | [ceph/ceph#65585](https://github.com/ceph/ceph/pull/65585) | ✓ |
 | [radosgw aborts on a negative rgw_lc_max_worker and divides by zero on an rgw_lc_max_wp_worker of 0](#radosgw-aborts-on-a-negative-rgw_lc_max_worker-and-divides-by-zero-on-an-rgw_lc_max_wp_worker-of-0) | pending | pending | ✓ |
 | [radosgw's guard_lc_modify unlocks a lifecycle shard lock it did not take](#radosgws-guard_lc_modify-unlocks-a-lifecycle-shard-lock-it-did-not-take) | pending | pending | ✓ |
+| [radosgw's lifecycle worker leaves a shard locked when its lock times out but lands](#radosgws-lifecycle-worker-leaves-a-shard-locked-when-its-lock-times-out-but-lands) | pending | pending | ✓ |
 | [radosgw's set_olh passes log_data_change as its replay's null_verid](#radosgws-set_olh-passes-log_data_change-as-its-replays-null_verid) | [#81779](https://tracker.ceph.com/issues/81779) | [ceph/ceph#72708](https://github.com/ceph/ceph/pull/72708) | ✓ |
 | [radosgw's set_olh cancels the pending attr of a link that timed out, though it may have landed](#radosgws-set_olh-cancels-the-pending-attr-of-a-link-that-timed-out-though-it-may-have-landed) | pending | pending | ✓ |
 | [radosgw's ListObjectVersions skips a key's older versions after a null delete marker](#radosgws-listobjectversions-skips-a-keys-older-versions-after-a-null-delete-marker) | pending | pending | ✓ |
@@ -24672,6 +24673,59 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** pending; prior art not searched.
 - **Found:** phase 2 task C5, 2026-10-20, reading guard_lc_modify. Derived
   from the source, not reproduced.
+
+## radosgw's lifecycle worker leaves a shard locked when its lock times out but lands
+
+- **Kind:** defect, S3-correctness of lifecycle, only with
+  `rados_osd_op_timeout` set: a lifecycle worker whose shard lock times out
+  but lands gives the shard up without unlocking it, so the shard stays
+  locked until `rgw_lc_lock_max_time` lapses it. Not security-relevant: it
+  takes the operator's option and a slow OSD. Unreproduced: derived from the
+  source.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - The timeout ends the client's wait, not the op. Under
+    `rados_osd_op_timeout`, 0 and so off by default
+    ([global.yaml.in:6402-6406](https://github.com/ceph/ceph/blob/v19.2.7/src/common/options/global.yaml.in#L6402-L6406),
+    [global.yaml.in:6538-6542](https://github.com/ceph/ceph/blob/v20.2.4/src/common/options/global.yaml.in#L6538-L6542)),
+    the Objecter's timer completes the op with ETIMEDOUT through
+    `op_cancel`, which sends the OSD nothing
+    ([Objecter.cc:2317-2323](https://github.com/ceph/ceph/blob/v19.2.7/src/osdc/Objecter.cc#L2317-L2323) and
+    [Objecter.cc:2503-2536](https://github.com/ceph/ceph/blob/v19.2.7/src/osdc/Objecter.cc#L2503-L2536),
+    [Objecter.cc:2385-2391](https://github.com/ceph/ceph/blob/v20.2.4/src/osdc/Objecter.cc#L2385-L2391) and
+    [Objecter.cc:2603-2637](https://github.com/ceph/ceph/blob/v20.2.4/src/osdc/Objecter.cc#L2603-L2637)),
+    so a lock the OSD already holds may still apply.
+  - The shard pass's `lock_lambda` answers false for every error, and once
+    its five tries have failed the pass returns without an unlock, before the
+    first bucket
+    ([rgw_lc.cc:2268-2287](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L2268-L2287),
+    [rgw_lc.cc:2333-2352](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L2333-L2352))
+    and at the relock after one
+    ([rgw_lc.cc:2423-2428](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L2423-L2428),
+    [rgw_lc.cc:2490-2495](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L2490-L2495)).
+  - A try after the lock landed does not take it either: cls_lock answers
+    EEXIST to the holder's own client and cookie unless the lock may renew
+    ([cls_lock.cc:190-193](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/lock/cls_lock.cc#L190-L193),
+    [cls_lock.cc:190-193](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/lock/cls_lock.cc#L190-L193)),
+    which `try_lock` does not ask for.
+- **Impact:** for up to `rgw_lc_lock_max_time`, 90 s by default, every
+  gateway's worker finds the shard locked and skips it, and a lifecycle
+  configuration put or delete on it retries for about 50 s and may fail. A
+  relock lost this way also leaves its bucket's entry processing, which every
+  worker skips until its session expires two lifecycle days on.
+- **Releases:** v19.2.7 and v20.2.4. Main at 8aa24c51928 (2026-10-30) still
+  returns without an unlock, but tries 50 times, whose waits outlast the 90 s
+  ([rgw_lc.cc:2833-2853](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_lc.cc#L2833-L2853),
+  [rgw_lc.cc:2991-2996](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_lc.cc#L2991-L2996)),
+  so its worker takes the shard once the lock lapses, and the others wait
+  meanwhile.
+- **rgw-go:** differs: its worker unlocks after a lock whose outcome is
+  unknown, a timeout included (`lcShard.tryLock`,
+  `internal/driver/lc_worker.go`; `docs/differences.md`, "rgw-go's lifecycle
+  worker departs from radosgw's shard protocol in three places").
+- **Upstream:** pending; prior art not searched.
+- **Found:** the review of rgw-go's own late shard lock, 2026-12-23. Derived
+  from the source, not reproduced; the review reproduced rgw-go's form of it
+  on the emulator.
 
 ## radosgw's set_olh passes log_data_change as its replay's null_verid
 

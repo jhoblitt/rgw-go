@@ -400,12 +400,25 @@ func (sh *lcShard) lock(ctx context.Context) error {
 // (docs/cgo-limitations.md). Its sync mode, --rados-completions=sync, waits
 // for the OSD as rados_lock_exclusive does, and in every mode the client's
 // Close still waits for an op left in flight
-// ("Cancellation stops only the client"). A lock left in flight that lands
-// later holds the shard until rgw_lc_lock_max_time lapses it.
+// ("Cancellation stops only the client"). A lock whose outcome is unknown,
+// one ctx's end left in flight or one that timed out under
+// rados_osd_op_timeout, may still land, and would keep every gateway off the
+// shard until rgw_lc_lock_max_time lapses it, so it is released under the
+// worker's cookie, as lockMeta releases an upload's; the unlock's ENOENT,
+// for a lock that did not land, is only logged. The unlock has stopBound
+// even while the worker runs, since a relock's callers are bounded by it. A
+// lock the OSD refused, EBUSY and EEXIST among them, has nothing to release,
+// and a context already ended sends neither op.
 func (sh *lcShard) tryLock(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	w := radosclient.NewWriteOp()
 	lock.Lock(w, lock.LockOp{Name: lcLockName, Type: lock.TypeExclusive, Cookie: sh.w.cookie, Duration: sh.w.s.opts.lcLockMaxTime}, sh.w.s.release)
 	_, err := sh.pool.Write(ctx, sh.oid, w, radosclient.OpFlagNone)
+	if outcomeUnknown(err) {
+		sh.unlock(ctx, sh.w.stopBound)
+	}
 	return err
 }
 
@@ -674,9 +687,9 @@ func (sh *lcShard) logClaimNotRead(ctx context.Context, stopping bool, c lcClaim
 // cluster does; in its sync mode each waits for the OSD, and in every mode
 // the client's Close still waits for an op left in flight
 // (docs/cgo-limitations.md, "Cancellation stops only the client"), so a
-// lock or unlock on an unavailable PG still holds the gateway's exit. One
-// that lands later leaves the shard locked until rgw_lc_lock_max_time
-// lapses it.
+// lock or unlock on an unavailable PG still holds the gateway's exit. A
+// relock given up at its bound is released by tryLock; an unlock that never
+// lands leaves the shard locked until rgw_lc_lock_max_time lapses it.
 func (sh *lcShard) recordStop(ctx context.Context, c lcClaim, held bool) {
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sh.w.stopBound)
 	defer cancel()

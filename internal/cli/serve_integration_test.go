@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -41,6 +42,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/frontend"
+	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/radosclient/goceph"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
@@ -167,7 +169,8 @@ var _ = Describe("serve against a cluster", Label("integration"), Ordered, func(
 	// the spec, only when it has not exited a minute past the drain. A
 	// gateway killed during a gc pass leaves the shard it holds locked for
 	// rgw_gc_processor_max_time, an hour by default, and every gc processor
-	// skips that shard until then.
+	// skips that shard until then; one killed during a lifecycle pass leaves
+	// its shards locked for rgw_lc_lock_max_time.
 	stop := func(s *gexec.Session) {
 		GinkgoHelper()
 		defer s.Kill()
@@ -464,7 +467,10 @@ var _ = Describe("serve against a cluster", Label("integration"), Ordered, func(
 		Eventually(s).WithTimeout(frontend.DrainTimeout).WithPolling(100 * time.Millisecond).Should(gexec.Exit(0))
 	})
 
-	It("leaves no gc shard locked when SIGTERM stops its first gc pass", func(ctx SpecContext) {
+	// openStore opens the zone's store as a gateway does, for its pools and
+	// options.
+	openStore := func(ctx context.Context) (radosclient.Cluster, *cephconf.Options, *driver.Store) {
+		GinkgoHelper()
 		c, err := goceph.Connect(ctx, goceph.Config{ConfigFile: conf, Args: []string{
 			"--rgw-realm=" + m.Realm, "--rgw-zonegroup=" + m.Zonegroup, "--rgw-zone=" + m.Zone,
 		}})
@@ -474,37 +480,72 @@ var _ = Describe("serve against a cluster", Label("integration"), Ordered, func(
 		store, err := driver.Open(ctx, c, opts, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
 		DeferCleanup(func() { Expect(store.Close()).To(Succeed()) })
-		shards, err := opts.Int64("rgw_gc_max_objs")
+		return c, opts, store
+	}
+
+	// stopInPass starts rgw-go with extra, stops it once it logs pass, a
+	// background worker's first pass, and expects it to leave none of oids in
+	// at locked under lock.
+	stopInPass := func(ctx context.Context, c radosclient.Cluster, at meta.Pool, oids []string, lock, pass string, extra ...string) {
+		GinkgoHelper()
+		pool, err := c.Pool(ctx, at.Name, at.NS)
 		Expect(err).NotTo(HaveOccurred())
-		gp := store.ZoneParams().GCPool
-		pool, err := c.Pool(ctx, gp.Name, gp.NS)
-		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(func() { Expect(pool.Close()).To(Succeed()) })
+		defer func() { Expect(pool.Close()).To(Succeed()) }()
 		lockers := func(g Gomega) []string {
 			var held []string
-			for i := range int(shards) {
-				ls, err := pool.ListLockers(ctx, gc.ShardOID(i), "gc_process")
-				g.Expect(err).NotTo(HaveOccurred(), "listing %s's gc_process lockers", gc.ShardOID(i))
+			for _, oid := range oids {
+				ls, err := pool.ListLockers(ctx, oid, lock)
+				if errors.Is(err, radosclient.ErrNotFound) {
+					continue // a shard nothing has written yet
+				}
+				g.Expect(err).NotTo(HaveOccurred(), "listing %s's %s lockers", oid, lock)
 				for _, l := range ls {
-					held = append(held, gc.ShardOID(i)+" by "+l.Client)
+					held = append(held, oid+" by "+l.Client+" "+l.Cookie)
 				}
 			}
 			return held
 		}
 		before := lockers(Default)
 
-		s := start("beast endpoint="+freeAddr(ctx), "")
+		s := start("beast endpoint="+freeAddr(ctx), "", extra...)
 		// The worker's first pass starts with serve, so the stop lands in it.
 		Eventually(s.Err).WithTimeout(time.Minute).WithPolling(5 * time.Millisecond).
-			Should(gbytes.Say(`"msg":"garbage collection: start"`))
+			Should(gbytes.Say(regexp.QuoteMeta(`"msg":"` + pass + `"`)))
 		stop(s)
 
 		// Another processor holds a shard only for its pass.
 		Eventually(func(g Gomega) []string {
 			return slices.DeleteFunc(lockers(g), func(l string) bool { return slices.Contains(before, l) })
 		}).WithContext(ctx).WithTimeout(10*time.Second).WithPolling(time.Second).
-			Should(BeEmpty(), "gc shards locked after rgw-go stopped")
+			Should(BeEmpty(), "shards locked after rgw-go stopped")
 		Expect(s).To(gexec.Exit(0))
+	}
+
+	It("leaves no gc shard locked when SIGTERM stops its first gc pass", func(ctx SpecContext) {
+		c, opts, store := openStore(ctx)
+		n, err := opts.Int64("rgw_gc_max_objs")
+		Expect(err).NotTo(HaveOccurred())
+		oids := make([]string, n)
+		for i := range oids {
+			oids[i] = gc.ShardOID(i)
+		}
+		stopInPass(ctx, c, store.ZoneParams().GCPool, oids, "gc_process", "garbage collection: start")
+	})
+
+	It("leaves no lifecycle shard locked when SIGTERM stops its first lifecycle pass", func(ctx SpecContext) {
+		c, opts, store := openStore(ctx)
+		n, err := opts.Int64("rgw_lc_max_objs")
+		Expect(err).NotTo(HaveOccurred())
+		oids := make([]string, n)
+		for i := range oids {
+			oids[i] = "lc." + strconv.Itoa(i)
+		}
+		// The leak takes a stop that lands while a shard's lock is in
+		// flight, as about three in four do, so the spec stops five.
+		for range 5 {
+			stopInPass(ctx, c, store.ZoneParams().LCPool, oids, "lc_process", "lifecycle: start",
+				"--rgw-lifecycle-work-time=00:00-23:59")
+		}
 	})
 
 	It("answers 405 on / and serves the admin API when rgw_enable_apis leaves S3 out", func(ctx SpecContext) {
