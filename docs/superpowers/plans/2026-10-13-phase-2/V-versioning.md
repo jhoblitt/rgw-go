@@ -5059,9 +5059,10 @@ V43's review confirmed it on main (411e4910a9d) on both releases, against the cl
 ### Task V46: a null write whose version a delete took can be listed, current, over no data
 
 V43's schedules found it and V43's review confirmed it, on main (35cd8193531) and on V43 alike, on both
-releases, against the emulator.
+releases, against the emulator. Schedules run on a real Squid cluster on 2026-12-23 reached the same end state on main
+(8ec65314af8) by another order, below.
 
-- **Layer:** driver. **Cluster:** no.
+- **Layer:** driver. **Cluster:** both releases.
 - **Files:** `internal/driver/put_versioned.go` (`linkNull`), `internal/driver/olh.go` (`setOLH`'s compares,
   `versionTaken`), `internal/driver/put_null_link_test.go`; `docs/differences.md`.
 - **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
@@ -5078,11 +5079,17 @@ releases, against the emulator.
     once its backoffs have run out. What still reaches the state is a radosgw replay (arms GRW and GGRW of
     `v45adv_a_test.go`), and in one schedule of 5,000 a DELETE of `null` that read the head before a GET's
     replay took the data and the entry (arm oGNW, seed 91003962).
+  - **A second order, with no radosgw.** W lands its head. One replay of the logged removal takes that data and
+    completes. A second replay's completion of the same removal lands too, for data already gone. W's own ADD
+    completion lands last and makes the entry again. `linkNull` then finds an entry that exists and is W's, and
+    links it. Nine of 12,000 schedules on real Ceph ended so. Two of them held only three GETs and a PutObject,
+    and the other seven a DELETE of `null` as well. `linkTransition`'s comment names the same order for a
+    transition (`internal/driver/put_versioned.go:588-602`), which reads the head again before it links.
   - **The end state:** W answers 200. The null version is listed, current, and a GET of the key answers 200
     with size 0. Later passes leave it: it is listed, so nothing records it. The next null write or delete of
     the key replaces it.
   - No acknowledged write is lost to anything but a delete. What is wrong is the listing and the GET.
-- **Decision:** two changes, neither enough alone.
+- **Decision:** three changes, none enough alone.
   - The link of a write that read its entry as gone compares that entry as absent, in the link's own op: an
     empty value, which the OSD gives a missing key (`writeDamaged` compares one so). The key compared is the
     one the read ended at: the plain key, or, where that holds the version marker, the null data key behind
@@ -5091,6 +5098,11 @@ releases, against the emulator.
     answers false today because an entry is there: W would answer 503 for a version a delete took. W keeps
     its 200, since both were acknowledged and the delete came after. So `versionTaken` accepts the placeholder
     as it accepts no entry.
+  - A write whose entry exists and is its own links it only over a head that still holds null data, as a transition
+    does. Where the head holds none, it links nothing, removes the entry its completion made if it is still that one
+    (`dropHeadless`), and keeps its 200, the delete having come after it. The head has to be read after W's
+    completion has landed: a removal that takes the data later changes the entry too, and the link's compare
+    refuses that. Neither change above covers this order, since the entry is neither gone nor a placeholder.
   - **What that needs to be safe.** A placeholder says less than no entry does: a prepare writes one for any
     op, over data as well as over none. So behind a placeholder the head decides, read after the entry, and
     only a head that holds no null data counts as taken. A write tag that is not W's is not enough there: a
@@ -5104,17 +5116,21 @@ releases, against the emulator.
 - **Behaviour:**
   1. No schedule of rgw-go's null writes, deletes and replays, a radosgw's replay among them, leaves the null
      version listed over a head without null data.
-  2. W, its version taken, answers 200 with nothing linked and nothing recorded, whether its entry is gone or a
-     placeholder, and its pending attr is canceled.
+  2. W, its version taken, answers 200 with nothing linked and nothing recorded, whether its entry is gone, a
+     placeholder, or its own over a head without null data, and its pending attr is canceled.
   3. An entry gone while the head still holds the write keeps its answer, 404 NoSuchKey. A placeholder over a
      head with null data keeps its 503.
-  4. A null write that nothing races sends the same reads and writes as before.
+  4. A null write that nothing races sends the same writes as before, and at most one more read, of its head. Where
+     the entry as read can already tell that nothing took the data, that read is not sent; the implementer says
+     which it is, with the op counts.
 - **Seams:** the olhLink given to `setOLH` can name an entry compared as absent, by its key.
 - **Specs:** on both releases: a radosgw replay's prepare over the dataless head just before W's link, its ops
   sent by hand, on a plain key and on one with a version marker, and the same from a DELETE of `null` whose
-  backoffs have run out; all fail on main. A placeholder over a head whose tag a fence moved, and over a later null write's data: 503.
-  V43's schedule family, arm W+D+R, and V45's, arms GRW, GGRW and oGNW, 6000 seeds, with no LISTED-NO-DATA; V43's
-  W+N, X+N and W+D+Q+G stay at none.
+  backoffs have run out; the second order, two replays completing the removal before W's own completion lands, its
+  steps held on a real cluster; all fail on main. A placeholder over a head whose tag a fence moved, and over a
+  later null write's data: 503. V43's schedule family, arm W+D+R, and V45's, arms GRW, GGRW and oGNW, 6000 seeds,
+  with no LISTED-NO-DATA; three GETs beside a PutObject on a real cluster, 12,000 schedules, with none either;
+  V43's W+N, X+N and W+D+Q+G stay at none.
 - **s3-tests (PP-19):** none: the race needs steps held apart.
 - **Exclusions and registry:** `docs/differences.md`: the paragraph "One schedule can still end
   listed over no data" goes. radosgw's own link and removal still reach the state, as that entry says.
@@ -5258,8 +5274,11 @@ listed over no data).
 ### Task V50: a head write the OSD runs twice frees or loses tails once the key has moved on
 
 V47's review reproduced it on main (34370777bf1) and on V47, on both releases, on the emulator.
+On a real Squid OSD (main at 8ec65314af8, 2026-12-23), with the head write sent twice beside a DeleteObject, 34 of
+3,619 schedules left the head in place on tails queued for the GC, and in 21 of those both requests had answered
+success. With the write sent once, none of 4,133 did.
 
-- **Layer:** driver. **Cluster:** no.
+- **Layer:** driver. **Cluster:** both releases.
 - **Files:** `internal/driver/stripe.go` (`tailWriter.discard`), `internal/driver/headwrite.go` (`writeMeta`),
   specs; `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
 - **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
