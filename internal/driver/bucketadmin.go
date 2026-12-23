@@ -274,7 +274,8 @@ func ownerOf(id string) (meta.Owner, bool) {
 // (op.RenameIntentAttr) is refused with ConcurrentModification unless the
 // link is that rename's retry, which completes it. So is one a name that is
 // neither the link's old nor its new one loads (refuseSecondName), as after a
-// rename of radosgw's that stopped midway, whose retry takes both names.
+// rename of radosgw's that stopped midway, whose retry takes both names. Each
+// refusal says why and what to do (refuseLink).
 func (s *Store) ChangeBucketOwner(ctx context.Context, rec *op.BucketRecord, owner meta.Owner, displayName string, newName *meta.BucketID) error {
 	raw, ok := rec.Attrs[meta.AttrACL]
 	if !ok {
@@ -296,19 +297,23 @@ func (s *Store) ChangeBucketOwner(ctx context.Context, rec *op.BucketRecord, own
 	}
 	if live {
 		if intent.DstTenant != dst.Tenant || intent.DstName != dst.Name || intent.Owner != owner.String() {
-			return op.ErrConcurrentModification
+			return refuseBegun(ctx, rename{src: src, dst: dst}, intent)
 		}
 		src.Tenant, src.Name = intent.SrcTenant, intent.SrcName
 	}
-	if cerr := s.refuseClaimed(rec.Info.Bucket, rec.Attrs); cerr != nil {
+	if cerr := s.refuseRemoval(ctx, rename{src: src, dst: dst}, rec); cerr != nil {
 		return cerr
 	}
 	other := dst
 	if rec.Info.Bucket.Tenant == dst.Tenant && rec.Info.Bucket.Name == dst.Name {
 		other = src
 	}
-	if nerr := s.refuseSecondName(ctx, rec.Info.Bucket, other); nerr != nil {
-		return nerr
+	switch third, nerr := s.secondName(ctx, rec.Info.Bucket, other); {
+	case nerr != nil:
+		return refuseLink(ctx, rename{src: src, dst: dst}, "it cannot be told whether another name loads the bucket: link again once the zone's bucket metadata can be read", nerr)
+	case third != nil:
+		return refuseLink(ctx, rename{src: src, dst: dst}, fmt.Sprintf("the name %s loads the bucket too, as after a rename that stopped: "+
+			"finish that rename first, by a link of its old name with its new one as new-bucket-name, then link the name that is left", nameOf(*third)), op.ErrNamedElsewhere)
 	}
 	if src.Tenant != dst.Tenant || src.Name != dst.Name {
 		from := intent.From
@@ -564,7 +569,7 @@ func (r rename) from(old *op.BucketRecord) []string {
 // moveBucket is renameBucket past the entry point read of step 1, which
 // read dst's entry point version into epv, or found none, exclusive.
 func (s *Store) moveBucket(ctx context.Context, rec *op.BucketRecord, pol acl.Policy, r rename, epv *objv, exclusive bool) error {
-	old, prev, rerr := s.readCopies(ctx, rec, r.src, r.dst)
+	old, prev, rerr := s.readCopies(ctx, rec, r)
 	if rerr != nil {
 		return rerr
 	}
@@ -917,16 +922,15 @@ func (s *Store) reconcile(ctx context.Context, r rename, old, prev *op.BucketRec
 		return copies{content: old}, nil
 	}
 	src, dst := nameOf(r.src), nameOf(r.dst)
-	if err := s.refuseClaimed(prev.Info.Bucket, prev.Attrs); err != nil {
-		return copies{}, refuseLink(ctx, r, fmt.Sprintf("the bucket is being removed by the name %s: link again once that has ended, or %s after it stopped", dst, op.RemovalClaimLife), err)
+	if err := s.refuseRemoval(ctx, r, prev); err != nil {
+		return copies{}, err
 	}
 	i, live, err := s.liveRename(ctx, prev)
 	if err != nil {
 		return copies{}, err
 	}
 	if live && (i.SrcTenant != r.src.Tenant || i.SrcName != r.src.Name || i.Owner != r.intent.Owner) {
-		return copies{}, refuseLink(ctx, r, fmt.Sprintf("a rename of the bucket from %s to %s for %s has begun: run that one again",
-			nameOf(meta.BucketID{Tenant: i.SrcTenant, Name: i.SrcName}), dst, i.Owner), nil)
+		return copies{}, refuseBegun(ctx, r, i)
 	}
 
 	// A version of zero guards no write.
@@ -991,17 +995,38 @@ func (s *Store) reconcile(ctx context.Context, r rename, old, prev *op.BucketRec
 	return copies{}, refuseLink(ctx, r, why, nil)
 }
 
-// refuseLink answers a link that would finish a rename radosgw left half done
-// with ConcurrentModification, why in its message and in the log, as an
-// administrator learns from neither instance what stands in the way. why holds
-// the names of settings and no value. cause, which may be nil, is logged alone.
+// refuseLink answers a link with ConcurrentModification, why in its message and in
+// the log, as an administrator learns from neither instance what stands in the
+// way. why holds the names of settings and no value. cause, which may be nil, is
+// logged alone.
 func refuseLink(ctx context.Context, r rename, why string, cause error) error {
 	attrs := []any{slog.String("bucket", nameOf(r.src)), slog.String("new_name", nameOf(r.dst)), slog.String("reason", why)}
 	if cause != nil {
 		attrs = append(attrs, slog.Any("error", cause))
 	}
-	slog.WarnContext(ctx, "refused a link that would finish an unfinished bucket rename; see docs/differences.md for the ways out", attrs...)
-	return op.ErrConcurrentModification.WithMessage(why)
+	slog.WarnContext(ctx, "refused a bucket link; see docs/differences.md for the ways out", attrs...)
+	refused := op.ErrConcurrentModification.WithMessage(why)
+	if cause != nil {
+		return fmt.Errorf("%w: %w", refused, cause)
+	}
+	return refused
+}
+
+// refuseBegun refuses r, as the rename i of the bucket has begun and is not r.
+func refuseBegun(ctx context.Context, r rename, i op.RenameIntent) error {
+	return refuseLink(ctx, r, fmt.Sprintf("a rename of the bucket from %s to %s for %s has begun: run that one again",
+		nameOf(meta.BucketID{Tenant: i.SrcTenant, Name: i.SrcName}), nameOf(meta.BucketID{Tenant: i.DstTenant, Name: i.DstName}), i.Owner), nil)
+}
+
+// refuseRemoval refuses r while a removal's claim on rec, one of the bucket's
+// instances, is not dead (refuseClaimed).
+func (s *Store) refuseRemoval(ctx context.Context, r rename, rec *op.BucketRecord) error {
+	err := s.refuseClaimed(rec.Info.Bucket, rec.Attrs)
+	if err == nil {
+		return nil
+	}
+	return refuseLink(ctx, r, fmt.Sprintf("the bucket is being removed by the name %s: link again once that has ended, or %s after it stopped",
+		nameOf(rec.Info.Bucket), op.RemovalClaimLife), err)
 }
 
 // nameOf is b's name, with its tenant when it has one.
@@ -1217,7 +1242,7 @@ func (s *Store) shardsThere(ctx context.Context, rec *op.BucketRecord) (n, total
 }
 
 // readCopies are the bucket's instances under src, old, and under dst,
-// prev, each nil when there is none, read past the metadata cache, which
+// prev, each nil when there is none, for r, read past the metadata cache, which
 // keeps a copy another gateway has changed until that gateway's notify
 // arrives: rec where it is the one, else the one read, whose version
 // guards the rename's write of it. rec is what the request loaded, through
@@ -1231,27 +1256,27 @@ func (s *Store) shardsThere(ctx context.Context, rec *op.BucketRecord) (n, total
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L1195
 // and
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L1289-L1295 at v20.2.4).
-func (s *Store) readCopies(ctx context.Context, rec *op.BucketRecord, src, dst meta.BucketID) (old, prev *op.BucketRecord, err error) {
+func (s *Store) readCopies(ctx context.Context, rec *op.BucketRecord, r rename) (old, prev *op.BucketRecord, err error) {
 	read := func(b meta.BucketID) (*op.BucketRecord, error) {
-		r, rerr := s.rereadInstance(ctx, b)
+		now, rerr := s.rereadInstance(ctx, b)
 		if rec.Info.Bucket.Tenant != b.Tenant || rec.Info.Bucket.Name != b.Name {
 			if errors.Is(rerr, op.ErrNoSuchBucket) {
 				return nil, nil
 			}
-			return r, rerr
+			return now, rerr
 		}
 		switch {
-		case errors.Is(rerr, op.ErrNoSuchBucket), rerr == nil && r.Version != rec.Version:
-			return nil, fmt.Errorf("%w: bucket instance %s changed since the request loaded it", op.ErrConcurrentModification, b.InstanceOID())
+		case errors.Is(rerr, op.ErrNoSuchBucket), rerr == nil && now.Version != rec.Version:
+			return nil, refuseLink(ctx, r, fmt.Sprintf("bucket %s was changed or removed since this gateway last read it: link again", nameOf(b)), nil)
 		case rerr != nil:
 			return nil, rerr
 		}
 		return rec, nil
 	}
-	if old, err = read(src); err != nil {
+	if old, err = read(r.src); err != nil {
 		return nil, nil, err
 	}
-	if prev, err = read(dst); err != nil {
+	if prev, err = read(r.dst); err != nil {
 		return nil, nil, err
 	}
 	return old, prev, nil

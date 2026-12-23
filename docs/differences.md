@@ -1354,7 +1354,12 @@ review and verified against the tree.
     `new-bucket-name=c`.
     - A refusal is 409 ConcurrentModification. Its `Message`, which radosgw's
       errors of this kind leave empty, and one warning in the log say why and
-      what to do. They name the settings that differ and give no value.
+      what to do. They name the settings that differ and give no value. So do they
+      for a link, by either name, of a bucket whose rename to another name or
+      user has begun, that a third name loads, that is being removed, or that
+      changed since this gateway last read it. A link by `bucket-id` that finds
+      another name on the bucket answers an empty message, and so can a link that
+      loses a write to another writer once it runs; run that one again.
     - The owner, the ACL and the index layout may differ. Any other difference,
       such as versioning, a policy, tags, a public access block or Tentacle's
       `min_num_shards` set through one name, is refused with nothing written. The

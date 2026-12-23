@@ -85,7 +85,7 @@ func (f *removalFixture) told(ctx context.Context, err error, logged int) string
 	Expect(doc.Code).To(Equal("ConcurrentModification"))
 	Expect(doc.Message).NotTo(BeEmpty())
 	log := f.logs.String()[logged:]
-	Expect(strings.Count(log, "refused a link that would finish")).To(Equal(1), log)
+	Expect(strings.Count(log, "refused a bucket link")).To(Equal(1), log)
 	Expect(log).To(ContainSubstring(doc.Message))
 	return doc.Message
 }
@@ -785,7 +785,7 @@ var _ = Describe("a link that finishes a rename radosgw left half done", func() 
 					err := f.link(ctx, "bob", "b", "c")
 					Expect(err).To(MatchError(op.ErrConcurrentModification), run)
 					Expect(op.AsError(err).Message).To(BeEmpty(), run)
-					Expect(f.logs.String()).NotTo(ContainSubstring("refused a link that would finish"), run)
+					Expect(f.logs.String()).NotTo(ContainSubstring("refused a bucket link"), run)
 				}
 			})
 

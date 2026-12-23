@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"syscall"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -181,6 +183,69 @@ var _ = Describe("a link that finishes a rename once radosgw gave a name of the 
 				Expect(f.linkBy(ctx, "c")).To(Succeed())
 				hasACL(carolsGrant())(f.finished(ctx, rec, 3))
 				Expect(f.list(ctx, "carol")).To(Succeed())
+			})
+		})
+	}
+})
+
+// refusedBy is bob's link by the name answering ConcurrentModification with
+// nothing written, and what the administrator is told.
+func (f *removalFixture) refusedBy(ctx context.Context, name string) string {
+	GinkgoHelper()
+	return f.refuses(ctx, func() error { return f.linkBy(ctx, name) })
+}
+
+func (f *removalFixture) refuses(ctx context.Context, link func() error) string {
+	GinkgoHelper()
+	logged := len(f.logs.String())
+	var err error
+	Expect(f.stopped(0, func() { err = link() })).To(BeFalse(), "it wrote something: %v", err)
+	return f.told(ctx, err, logged)
+}
+
+var _ = Describe("the refusal of a bucket link", func() {
+	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
+		Context(fmt.Sprintf("on %v", rel), func() {
+			It("tells of a rename that has begun, which the link is not", func(ctx SpecContext) {
+				f, _ := stoppedRename(ctx, rel, newCopied)
+				for _, link := range [][3]string{{"carol", "b", "c"}, {"bob", "b", "d"}, {"carol", "c", ""}} {
+					Expect(f.refuses(ctx, func() error { return f.link(ctx, link[0], link[1], link[2]) })).
+						To(Equal("a rename of the bucket from b to c for bob has begun: run that one again"), "%v", link)
+				}
+			})
+
+			It("tells of a removal under way of the bucket it loaded, renamed or not", func(ctx SpecContext) {
+				f := newRemovalFixture(ctx, rel)
+				rec := f.create(ctx, 0)
+				f.c.Object(rookMetaPool, rookRoot, rec.Info.Bucket.InstanceOID()).Xattrs[op.RemovingAttr] = op.NewRemovalClaim("t", time.Now())
+				driver.DropCachedInstance(f.other, rec.Info.Bucket)
+				for _, to := range []string{"c", ""} {
+					Expect(f.refuses(ctx, func() error { return f.link(ctx, "bob", "b", to) })).
+						To(ContainSubstring("the bucket is being removed by the name b: link again once that has ended"))
+				}
+			})
+
+			It("tells of another name that loads the bucket, and of one it cannot tell of, and goes on by the way out", func(ctx SpecContext) {
+				f, _ := (&unfinished{stop: newNameWritten}).stage(ctx, rel)
+				Expect(f.refuses(ctx, func() error { return f.link(ctx, "carol", "b", "d") })).To(ContainSubstring("the name c loads the bucket too"))
+				Expect(f.refusedBy(ctx, "c")).To(HavePrefix("the name b loads the bucket too, as after a rename that stopped: finish that rename first"))
+				failed := error(syscall.EIO)
+				f.ops.failList.Store(&failed)
+				Expect(f.refusedBy(ctx, "b")).To(HavePrefix("it cannot be told whether another name loads the bucket"))
+				f.ops.failList.Store(nil)
+				Expect(f.linkBy(ctx, "b")).To(Succeed())
+				Expect(f.link(ctx, "carol", "c", "d")).To(Succeed())
+				f.whole(ctx, meta.BucketID{Name: "d"}, carolOwner, 3)
+			})
+
+			It("tells of a change this gateway's cache had not heard of", func(ctx SpecContext) {
+				f := newRemovalFixture(ctx, rel)
+				f.create(ctx, 0)
+				var stale *op.BucketRecord
+				f.missed(ctx, func() { f.via(ctx, "b", withPolicy) })
+				stale = f.record(ctx, f.s)
+				Expect(f.refuses(ctx, func() error { return f.s.ChangeBucketOwner(ctx, stale, bobOwner, "bob", &renamedTo) })).
+					To(Equal("bucket b was changed or removed since this gateway last read it: link again"))
 			})
 		})
 	}
