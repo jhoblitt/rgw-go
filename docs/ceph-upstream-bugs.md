@@ -629,6 +629,7 @@ its checks against the source at a named tag.
 | [radosgw's user id string form and its parse are not inverses when an id holds the tenant delimiter](#radosgws-user-id-string-form-and-its-parse-are-not-inverses-when-an-id-holds-the-tenant-delimiter) | pending | pending | ✓ |
 | [librados segfaults in the OSD op reply path under radosgw-admin bucket list](#librados-segfaults-in-the-osd-op-reply-path-under-radosgw-admin-bucket-list) | pending | pending | ✓ |
 | [radosgw applies a subuser's access level only where an ACL is evaluated](#radosgw-applies-a-subusers-access-level-only-where-an-acl-is-evaluated) | [#63791](https://tracker.ceph.com/issues/63791) | [ceph/ceph#75532](https://github.com/ceph/ceph/pull/75532) |  |
+| [radosgw's user policy API passes a subuser of any access level on its user's caps](#radosgws-user-policy-api-passes-a-subuser-of-any-access-level-on-its-users-caps) | none | none | ✓ |
 | [radosgw's Swift FormPost stores its upload owned by, and granted to, the anonymous user](#radosgws-swift-formpost-stores-its-upload-owned-by-and-granted-to-the-anonymous-user) | [#84282](https://tracker.ceph.com/issues/84282) | [ceph/ceph#75048](https://github.com/ceph/ceph/pull/75048) | ✓ |
 | [radosgw aborts when rgw_keystone_admin_password_path names an empty file](#radosgw-aborts-when-rgw_keystone_admin_password_path-names-an-empty-file) | [#83948](https://tracker.ceph.com/issues/83948) | [ceph/ceph#74765](https://github.com/ceph/ceph/pull/74765) | ✓ |
 | [radosgw dereferences a null bucket comparing x-amz-expected-bucket-owner on a request that names no bucket](#radosgw-dereferences-a-null-bucket-comparing-x-amz-expected-bucket-owner-on-a-request-that-names-no-bucket) | [#84339](https://tracker.ceph.com/issues/84339) | [ceph/ceph#75143](https://github.com/ceph/ceph/pull/75143) | ✓ |
@@ -41581,6 +41582,66 @@ Every new entry adds its row to this table, in document order.
   the metadata search configuration, AssumeRole and session tokens are not
   served yet; they take the rule with phase 3, whose list in the phase 2 plan
   names each.
+
+## radosgw's user policy API passes a subuser of any access level on its user's caps
+
+- **Kind:** possible defect, security-relevant: a subuser below `full` can lift
+  the access level of every subuser of its user, its own included. Unreproduced:
+  read from the source at v19.2.7 and v20.2.4, not run on a radosgw. It may be by
+  design, since caps belong to the user and not to a key.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - `RGWRestUserPolicy::verify_permission` passes any requester but the
+    anonymous one whose user holds the `user-policy` cap, before it evaluates a
+    policy, and reads no permission mask
+    ([rgw_rest_user_policy.cc:91-111](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_user_policy.cc#L91-L111),
+    [rgw_rest_user_policy.cc:91-111](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_user_policy.cc#L91-L111)).
+    PutUserPolicy asks for the cap's `write`
+    ([rgw_rest_user_policy.cc:114-118](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_user_policy.cc#L114-L118),
+    [rgw_rest_user_policy.cc:114-118](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_user_policy.cc#L114-L118)),
+    and AttachUserPolicy does too
+    ([rgw_rest_user_policy.cc:416-427](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_user_policy.cc#L416-L427),
+    [rgw_rest_user_policy.cc:416-427](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_user_policy.cc#L416-L427)).
+  - Outside an account UserName is a uid, and nothing refuses the requester's
+    own
+    ([rgw_rest_user_policy.cc:74-86](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_user_policy.cc#L74-L86),
+    [rgw_rest_user_policy.cc:74-86](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_user_policy.cc#L74-L86)).
+  - Each request loads the policies stored for the user, whichever of the user's
+    keys signed it
+    ([rgw_auth.cc:161-168](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth.cc#L161-L168),
+    [rgw_auth.cc:161-168](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth.cc#L161-L168)).
+  - A policy's Allow decides before the mask is read, for an action on no
+    bucket
+    ([rgw_common.cc:1259-1278](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L1259-L1278),
+    [rgw_common.cc:1272-1291](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L1272-L1291)),
+    on a bucket
+    ([rgw_common.cc:1360-1371](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L1360-L1371),
+    [rgw_common.cc:1382-1393](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L1382-L1393))
+    and on an object
+    ([rgw_common.cc:1503-1515](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L1503-L1515),
+    [rgw_common.cc:1549-1561](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L1549-L1561)).
+- **Trigger:** a user outside any account with the caps `user-policy=write` or
+  `user-policy=*`, and a subuser of it with an S3 key and any level, `none`
+  included. With that key, PutUserPolicy with the user's own uid as UserName and
+  an Allow of `s3:*` on `*`.
+- **Impact:** from then on every subuser of the user does what the policy allows,
+  whatever its level. The caps are an administrator's to give, and by themselves
+  they let their holder write the policies of any user outside an account.
+- **By design?** The admin API reads the user's caps in the same way, with no
+  regard to the subuser
+  ([rgw_rest.cc:1692-1695](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L1692-L1695),
+  [rgw_rest.cc:1691-1694](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L1691-L1694)).
+- **rgw-go:** cannot be used to store the policy: it serves no IAM API, and
+  answers the API's `POST /` with 405 MethodNotAllowed. It does honour a policy
+  stored through a radosgw of the same zone, and there an Allow comes before the
+  subuser's level, as in radosgw.
+- **Upstream:** none found on 2026-12-23, searching the tracker for `user-policy`,
+  `PutUserPolicy` and `subuser caps`, and the pull requests for
+  `RGWRestUserPolicy`. [ceph/ceph#75532](https://github.com/ceph/ceph/pull/75532),
+  which gives a subuser's level to other operations ("[radosgw applies a
+  subuser's access level only where an ACL is
+  evaluated](#radosgw-applies-a-subusers-access-level-only-where-an-acl-is-evaluated)"),
+  does not change this check. We have filed nothing.
+- **Found:** plan task S38's review, 2026-12-23.
 
 ## radosgw's Swift FormPost stores its upload owned by, and granted to, the anonymous user
 
