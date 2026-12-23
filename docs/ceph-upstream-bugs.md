@@ -408,7 +408,7 @@ its checks against the source at a named tag.
 | [radosgw's ListObjectVersions skips a key's older versions after a null delete marker](#radosgws-listobjectversions-skips-a-keys-older-versions-after-a-null-delete-marker) | pending | pending | ✓ |
 | [radosgw's versions listing repeats a key's newer versions when a round ends on its null version](#radosgws-versions-listing-repeats-a-keys-newer-versions-when-a-round-ends-on-its-null-version) | pending | pending | ✓ |
 | [radosgw's unordered listing fails on a shard that answers advance-and-retry](#radosgws-unordered-listing-fails-on-a-shard-that-answers-advance-and-retry) | pending | pending | ✓ |
-| [radosgw's listing repair of a null version's list entry overwrites or removes the key's version marker](#radosgws-listing-repair-of-a-null-versions-list-entry-overwrites-or-removes-the-keys-version-marker) | pending | pending | ✓ |
+| [radosgw's listing repair of a null version's list entry overwrites or removes the key's version marker](#radosgws-listing-repair-of-a-null-versions-list-entry-overwrites-or-removes-the-keys-version-marker) | [#81603](https://tracker.ceph.com/issues/81603) | [ceph/ceph#72554](https://github.com/ceph/ceph/pull/72554) |  |
 | [radosgw's listing never repairs a version's list entry](#radosgws-listing-never-repairs-a-versions-list-entry) | pending | pending | ✓ |
 | [cls_rgw's listing can skip an object whose name is another versioned name and 0x01](#cls_rgws-listing-can-skip-an-object-whose-name-is-another-versioned-name-and-0x01) | pending | pending | ✓ |
 | [radosgw's unordered listing skips and repeats entries across a reshard](#radosgws-unordered-listing-skips-and-repeats-entries-across-a-reshard) | pending | pending | ✓ |
@@ -25072,7 +25072,7 @@ Every new entry adds its row to this table, in document order.
   versions with an instance sit under their own keys, which the repair does
   not touch; and the update's double count in the bucket's stats is phantom
   usage, which a client allowed to put objects could make with real bytes
-  anyway, so it evades no limit. Unreproduced: derived from the source.
+  anyway, so it evades no limit. Reproduced on v20.2.4 (**Upstream**).
 - **Evidence:** paths are under `src/`.
   - The repair is encoded under the wrong key. The null version's list
     entry carries the key without an instance
@@ -25229,7 +25229,14 @@ Every new entry adds its row to this table, in document order.
   took a slow completion's pending op from the null entry it replaced,
   though its listing shows the OLH head's mtime"
   (`internal/driver/lc_bucket_test.go`) pins.
-- **Upstream:** pending; prior art not searched.
+- **Upstream:** [#81603](https://tracker.ceph.com/issues/81603) (Fix Under
+  Review), opened 2026-10-09, names the overwrite as its second root cause,
+  reached through list entries that racing PUTs and DELETEs orphan. A comment
+  of ours of 2026-10-31 adds the reshard trigger, reproduced on a disposable
+  cluster at v20.2.4. Its fix,
+  [ceph/ceph#72554](https://github.com/ceph/ceph/pull/72554), approved and open
+  on 2026-12-22, has the class skip a suggestion whose stored entry is a
+  version marker.
 - **Found:** phase 2 task V3a's review, which left whether the class updates
   or removes the marker untraced; traced at v19.2.7 and v20.2.4 by phase 2
   task V9, 2026-10-20, whose fix round took triage, which confirmed the key
@@ -25237,8 +25244,8 @@ Every new entry adds its row to this table, in document order.
   C10b's review, 2026-10-23, and re-triaged at v20.2.4; that of a completion
   sent before the bucket's versioning was set by the same review's round 2,
   the same day; the one-gateway reshard trigger and the failed null write's
-  cancel by phase 2 task V12b's review, 2026-10-27. Derived from the source,
-  not reproduced.
+  cancel by phase 2 task V12b's review, 2026-10-27. Each was derived from the
+  source.
 
 ## radosgw's listing never repairs a version's list entry
 
