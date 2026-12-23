@@ -307,3 +307,12 @@
 ^s3tests\.functional\.test_s3::test_bucket_policy_content_md5_mismatch$
 ^s3tests\.functional\.test_s3::test_bucket_tagging_content_md5_mismatch$
 ^s3tests\.functional\.test_s3::test_multi_object_delete_content_md5_mismatch$
+
+# An Allow under StringLike s3:x-amz-acl * does not grant a PutObject that sends no ACL header; radosgw adds the key empty and grants it (differences: "An Allow's condition on an ACL header the request does not send holds only where it holds without the key")
+^s3tests\.functional\.test_s3::test_bucket_policy_allow_stringlike_put_obj_no_acl$
+
+# An Allow under Null S3:X-Amz-Acl true does not grant a PutObject that sends public-read; radosgw finds no key under that spelling and grants it (differences: "An Allow's condition on a key the request sends in another case holds only where Amazon S3's answer for that key does")
+^s3tests\.functional\.test_s3::test_bucket_policy_allow_put_obj_acl_key_other_case$
+
+# An Allow under Null s3:x-amz-acl false does not grant a PutObject that sends no ACL header; Tentacle's radosgw adds the key empty and grants it (differences: "An Allow's condition on an ACL header the request does not send holds only where it holds without the key")
+^s3tests\.functional\.test_s3::test_bucket_policy_allow_null_false_put_obj_no_acl$
