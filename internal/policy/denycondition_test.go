@@ -361,7 +361,7 @@ var _ = Describe("a condition under its statement's effect", func() {
 			[]string{"home/${v}/*"}, nil, same(true)),
 		// A variable's key name is found in any case.
 		Entry("a variable written in upper case, the request's key in lower, and the key its value", "StringNotEquals", "k",
-			[]string{"${V}"}, []string{"k", "x", "v", "x"}, radosgwWhere(false, true)),
+			[]string{"${V}"}, []string{"k", "x", "v", "x"}, verdict{denyTentacle: true}),
 		Entry("a variable written in upper case, the request's key in lower, and the key another value", "StringNotEquals", "k",
 			[]string{"${V}"}, []string{"k", "x", "v", "y"}, verdict{allowSquid: false, allowTentacle: true, denySquid: true, denyTentacle: true}),
 		Entry("a default, the request's key in upper case and the default the key's value", "StringNotEquals", "k",

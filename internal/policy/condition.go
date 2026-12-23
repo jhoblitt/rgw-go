@@ -196,11 +196,14 @@ func (c Condition) Eval(env Env, sem Semantics) bool {
 // evaluation or radosgw's holds"), and holds only where two readings of it by
 // Amazon S3 hold as well, so that it grants no request its condition leaves out:
 // Null on Squid, only where its values ask for the key's absence too
-// (nullAllows), and a condition on a key radosgw adds empty for a header the
-// request does not send, only where it holds on the key's absence too
-// (amazonAllows; docs/differences.md, "An Allow's condition on an ACL header
-// the request does not send holds only where it holds without the key"). The
-// two evaluations differ in five places:
+// (nullAllows); a condition on a key radosgw adds empty for a header the
+// request does not send, only where it holds on the key's absence too; and one
+// on a key the request sends in another case, only where it holds on that key's
+// values too (amazonAllows; docs/differences.md, "An Allow's condition on an
+// ACL header the request does not send holds only where it holds without the
+// key" and "An Allow's condition on a key the request sends in another case
+// holds only where Amazon S3's answer for that key does"). The two evaluations
+// differ in five places:
 //
 //   - The case of the key's name. Amazon S3 finds the key whatever its case:
 //     "Condition key names are not case-sensitive. For example, including the
@@ -224,7 +227,8 @@ func (c Condition) Eval(env Env, sem Semantics) bool {
 //     case, does. radosgw finds no key under another spelling, so its reading
 //     of that key's values takes no part: where the IAM User Guide gives
 //     Amazon S3 no answer for one (amazonAnswer), the condition holds,
-//     whatever its operator, so that the Deny refuses.
+//     whatever its operator, so that the Deny refuses. An Allow's needs every
+//     spelling to hold, and does not hold where one has no answer.
 //
 //   - A negated operator on a key the request lacks in every case. Amazon S3
 //     holds it:
@@ -280,8 +284,8 @@ func (c Condition) Eval(env Env, sem Semantics) bool {
 //     where one value alone makes it hold, whichever value radosgw reads.
 //
 // A key the request holds as written is evaluated as radosgw evaluates it, in
-// either effect, except where a condition value names a policy variable or,
-// in a Deny, the request holds the key in another case too or holds several
+// either effect, except where the request holds the key in another case too, or
+// in a Deny a condition value names a policy variable or the key holds several
 // values under a typed or negated operator. An effect other than Allow and
 // Deny, Pass included, gets radosgw's evaluation.
 func (c Condition) EvalFor(env Env, sem Semantics, effect Effect) bool {
@@ -312,20 +316,51 @@ func (c Condition) EvalFor(env Env, sem Semantics, effect Effect) bool {
 }
 
 // amazonAllows is whether c, a condition of an Allow that radosgw's evaluation
-// holds, holds as Amazon S3 reads env too where the two find different keys:
-// env holds a key MarkUnsent names, which radosgw adds empty for a header the
-// request does not send, and Amazon S3 finds it absent. Such a key is c.Key
-// itself (absentAllows), or the key of the variable radosgw compares c.Key's
-// values with (runtimeKey), which then has no value and matches nothing. It is
+// holds, holds as Amazon S3 reads env too, where the two find different keys
+// or values:
+//   - env holds a key MarkUnsent names, which radosgw adds empty for a header
+//     the request does not send, and Amazon S3 finds it absent (absentAllows).
+//   - The request sends the key under another spelling, one that differs from
+//     c's in case alone, which Amazon S3 finds and radosgw does not. Each such
+//     spelling must hold by Amazon S3's answer over its own values
+//     (amazonAnswer), whether or not the request sends the key as written too:
+//     Amazon S3 evaluates one of them, and the guide does not say which. The
+//     guide does not say either how the case of a letter outside ASCII folds,
+//     so a key that is c's by some fold and not by ASCII's has no answer.
+//   - Either is true of the key of the variable radosgw compares c.Key's values
+//     with (runtimeKey). c.Key's own values then need Amazon S3's answer.
+//
+// Where the guide gives no answer the condition does not hold. amazonAllows is
 // true for a condition that reads no such key, and grants nothing by itself:
 // EvalFor needs radosgw's answer beside it.
 func (c Condition) amazonAllows(env Env) bool {
 	if env.onlyUnsent(c.Key) {
 		return c.absentAllows()
 	}
-	if _, _, ok := variableForm(c.Op); ok && c.IsRuntime && env.keys[c.Key] != nil && env.onlyUnsent(runtimeKey(c.Values)) {
-		holds, defined := c.amazonAnswer(env.sent())
-		return holds && defined
+	spellings, settled := env.otherSpellings(c.Key)
+	if _, _, ok := variableForm(c.Op); ok && c.IsRuntime {
+		variable := runtimeKey(c.Values)
+		others, variableSettled := env.otherSpellings(variable)
+		if len(others) > 0 || env.onlyUnsent(variable) {
+			settled = settled && variableSettled
+			if env.keys[c.Key] != nil {
+				spellings = append(spellings, c.Key)
+			}
+		}
+	}
+	if len(spellings) == 0 {
+		return true
+	}
+	if !settled {
+		return false
+	}
+	sent := env.sent()
+	for _, key := range spellings {
+		found := c
+		found.Key = key
+		if holds, defined := found.amazonAnswer(sent); !holds || !defined {
+			return false
+		}
 	}
 	return true
 }
