@@ -132,7 +132,7 @@ its checks against the source at a named tag.
 | [radosgw never expires a presigned SigV4 URL dated before 1970](#radosgw-never-expires-a-presigned-sigv4-url-dated-before-1970) | none | none | ✓ |
 | [radosgw does not check aws-chunked framing against x-amz-decoded-content-length](#radosgw-does-not-check-aws-chunked-framing-against-x-amz-decoded-content-length) | none | none | ✓ |
 | [radosgw answers GetObjectTagging with 200 and no body when the tags do not decode](#radosgw-answers-getobjecttagging-with-200-and-no-body-when-the-tags-do-not-decode) | none | none | ✓ |
-| [radosgw counts and pages a multipart object's parts as if their numbers had no gaps](#radosgw-counts-and-pages-a-multipart-objects-parts-as-if-their-numbers-had-no-gaps) | none | none | ✓ |
+| [radosgw counts and pages a multipart object's parts as if their numbers had no gaps](#radosgw-counts-and-pages-a-multipart-objects-parts-as-if-their-numbers-had-no-gaps) | [#82424](https://tracker.ceph.com/issues/82424) | none | ✓ |
 | [Squid's account admin API checks a cap type that does not exist for get and delete](#squids-account-admin-api-checks-a-cap-type-that-does-not-exist-for-get-and-delete) | [#72527](https://tracker.ceph.com/issues/72527), [#69544](https://tracker.ceph.com/issues/69544) | [ceph/ceph#65480](https://github.com/ceph/ceph/pull/65480), [ceph/ceph#66905](https://github.com/ceph/ceph/pull/66905), [ceph/ceph#66919](https://github.com/ceph/ceph/pull/66919), [ceph/ceph#71186](https://github.com/ceph/ceph/pull/71186) |  |
 | [radosgw's eval_principal skips NotPrincipal for a role that Principal names, but not for a user](#radosgws-eval_principal-skips-notprincipal-for-a-role-that-principal-names-but-not-for-a-user) | none | none | ✓ |
 | [radosgw's is_public judges a wildcard-principal statement against a fixed three-key environment](#radosgws-is_public-judges-a-wildcard-principal-statement-against-a-fixed-three-key-environment) | [#83764](https://tracker.ceph.com/issues/83764) | [ceph/ceph#74525](https://github.com/ceph/ceph/pull/74525) | ✓ |
@@ -525,6 +525,7 @@ its checks against the source at a named tag.
 | [radosgw's lifecycle transition of a version writes its head unguarded](#radosgws-lifecycle-transition-of-a-version-writes-its-head-unguarded) | [#81669](https://tracker.ceph.com/issues/81669) (the lost race's success); pending | [ceph/ceph#72609](https://github.com/ceph/ceph/pull/72609) (the lost race's success); pending | ✓ |
 | [radosgw's lifecycle transition of a null version whose head is an OLH puts its OLH attrs back, reverting a link that lands during the copy](#radosgws-lifecycle-transition-of-a-null-version-whose-head-is-an-olh-puts-its-olh-attrs-back-reverting-a-link-that-lands-during-the-copy) | pending | pending | ✓ |
 | [radosgw's lifecycle transition hides the current version once another version of its key has been removed](#radosgws-lifecycle-transition-hides-the-current-version-once-another-version-of-its-key-has-been-removed) | pending | pending | ✓ |
+| [radosgw's lifecycle transition makes an older version current over a client's newer write](#radosgws-lifecycle-transition-makes-an-older-version-current-over-a-clients-newer-write) | pending | pending | ✓ |
 | [radosgw's lifecycle transition locks a version the bucket's default retention never covered](#radosgws-lifecycle-transition-locks-a-version-the-buckets-default-retention-never-covered) | pending | pending | ✓ |
 | [radosgw's website redirect-all writes its forced 301 into the bucket's configuration instead of the rule it returns](#radosgws-website-redirect-all-writes-its-forced-301-into-the-buckets-configuration-instead-of-the-rule-it-returns) | pending | pending | ✓ |
 | [radosgw's Elasticsearch sync module deletes a document without the module's headers](#radosgws-elasticsearch-sync-module-deletes-a-document-without-the-modules-headers) | pending | pending | ✓ |
@@ -6744,16 +6745,16 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** reproduces both. `meta.Manifest.PartsCount` is radosgw's
   count, and `op.GetObjectAttributes` resumes and counts its pages as
   `list_parts` does, so rgw-go answers as radosgw does.
-- **Upstream:** none. A prior-art search on 2026-10-04 found no report or
-  fix PR. The nearest report,
+- **Upstream:** [#82424](https://tracker.ceph.com/issues/82424), filed by us
+  on 2026-10-31 and New on 2026-12-23, with no fix PR. A prior-art search on
+  2026-10-04 found no earlier report. The nearest,
   [#68427](https://tracker.ceph.com/issues/68427), is a different defect,
   and [ceph/ceph#66764](https://github.com/ceph/ceph/pull/66764), closed
   unmerged, is no fix: it changes only when `x-amz-mp-parts-count`
   appears. The count came with partNumber support,
   [ceph/ceph#50148](https://github.com/ceph/ceph/pull/50148), and the
   paging with GetObjectAttributes,
-  [ceph/ceph#55259](https://github.com/ceph/ceph/pull/55259). It is
-  unfiled while filing is paused.
+  [ceph/ceph#55259](https://github.com/ceph/ceph/pull/55259).
 - **Found:** phase 1 unit R, Task 6, 2026-10-02, implementing
   GetObjectAttributes's part listing; derived from the source, not
   reproduced.
