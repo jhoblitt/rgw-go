@@ -8317,6 +8317,18 @@ rgw-go does the following.
     [AWS's copy of the guide](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/object-ownership-error-responses.md)).
     A grant header beside a canned ACL is 400 InvalidRequest under every
     setting, as in v21.1.2;
+  - a completion under BucketOwnerEnforced stores the bucket owner's ACL,
+    whatever ACL its upload was begun with (`completedACL`,
+    `internal/op/completemultipart.go`). v21.1.2 stores the upload's
+    ([rgw_op.cc:7807-7810](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L7807-L7810)), so an
+    upload begun with `public-read` before the setting becomes an object that
+    is public once the setting is removed. Amazon S3: "objects written to the
+    bucket while the Bucket owner enforced setting was applied are still
+    owned by the bucket owner"
+    ([about-object-ownership.md:64](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/about-object-ownership.md?plain=1#L64)). It says nothing of an upload that was already
+    begun; rgw-go takes the object as written when it is completed. Under the
+    other two settings the object takes the upload's ACL, which the setting at
+    its beginning decided;
   - PutObjectAcl leaves an object its owner under every setting that takes it.
     v21.1.2 builds `bucket-owner-full-control` under BucketOwnerPreferred as an
     ACL the bucket's owner owns, and so refuses it on another writer's object

@@ -85,13 +85,21 @@ func startUpload(ctx context.Context, h *s3.Handler, hdr ...string) (string, *ht
 	return id, rec
 }
 
-// finishUpload gives the upload its one part and completes it.
-func finishUpload(ctx context.Context, h *s3.Handler, id string) {
+// finishUpload gives the upload its one part and completes it, and is the
+// completed object's version, empty in a bucket without versioning.
+func finishUpload(ctx context.Context, h *s3.Handler, id string) string {
 	GinkgoHelper()
 	rec := serveRec(ctx, h, http.MethodPut, "/shared/new?partNumber=1&uploadId="+id, "x")
 	Expect(rec.Code).To(Equal(http.StatusOK), rec.Body.String())
 	rec = serveRec(ctx, h, http.MethodPost, "/shared/new?uploadId="+id, completeOne)
 	Expect(rec.Code).To(Equal(http.StatusOK), rec.Body.String())
+	return headerAsSent(rec, "x-amz-version-id")
+}
+
+// headerAsSent is the header name spelled as radosgw spells it, which
+// Header.Get, looking for the canonical form, misses.
+func headerAsSent(rec *httptest.ResponseRecorder, name string) string {
+	return strings.Join(rec.Header()[name], ",")
 }
 
 // everyone is public-read's grant.
@@ -151,16 +159,21 @@ var _ = Describe("the ACL a write stores under a bucket's object ownership", fun
 				Expect(d.Err()).NotTo(HaveOccurred())
 				return p
 			}
-			// expectStored checks shared's object new carries want, and that a
-			// listing names want's owner.
-			expectStored := func(ctx context.Context, want acl.Policy, what string) {
+			// expectStoredAt checks the version of shared's object new, "" for
+			// its plain one, carries want, and that a listing names want's owner.
+			expectStoredAt := func(ctx context.Context, version string, want acl.Policy, what string) {
 				GinkgoHelper()
-				st := f.state(f.record("", "shared"), "new")
+				st, err := f.store.StatObject(ctx, f.record("", "shared"), meta.ObjKey{Name: "new", Instance: version})
+				Expect(err).NotTo(HaveOccurred(), what)
 				Expect(st.Exists).To(BeTrue(), what)
 				Expect(decode(st.Attrs[meta.AttrACL])).To(Equal(decode(aclAttr(want))), what)
 				id = admin()
 				Expect(serveRec(ctx, h, http.MethodGet, "/shared?prefix=new", "").Body.String()).
 					To(ContainSubstring("<Owner><ID>"+want.Owner.ID+"</ID><DisplayName>"+want.Owner.DisplayName+"</DisplayName></Owner>"), what)
+			}
+			expectStored := func(ctx context.Context, want acl.Policy, what string) {
+				GinkgoHelper()
+				expectStoredAt(ctx, "", want, what)
 			}
 			expectRefused := func(rec *httptest.ResponseRecorder, status int, code, what string) {
 				GinkgoHelper()
@@ -312,6 +325,39 @@ var _ = Describe("the ACL a write stores under a bucket's object ownership", fun
 				}
 			})
 
+			It("completes an upload begun before BucketOwnerEnforced into the bucket owner's object, and any other with the ACL it was begun with", func(ctx SpecContext) {
+				for _, by := range []func() op.Identity{bob, alice} {
+					for _, versioned := range []bool{false, true} {
+						for _, begun := range storedOwnerships {
+							for _, done := range storedOwnerships {
+								fresh(begun, "s3:*")
+								id = by()
+								what := id.User.UserID.ID + "'s begun under " + begun.name + ", completed under " + done.name
+								haveVersion := BeEmpty()
+								if versioned {
+									haveVersion = Not(BeEmpty())
+									f.update("", "shared", func(i *meta.BucketInfo) { i.Flags |= meta.BucketVersioned })
+									what += ", versioned"
+								}
+								hdr, want := []string{"X-Amz-Acl", "public-read"}, publicRead(id.Owner)
+								if begun.enforced {
+									hdr, want = nil, alices()
+								}
+								if done.enforced {
+									want = alices()
+								}
+								upload, rec := startUpload(ctx, h, hdr...)
+								Expect(rec.Code).To(Equal(http.StatusOK), what)
+								f.setOwnershipTo("shared", done)
+								version := finishUpload(ctx, h, upload)
+								Expect(version).To(haveVersion, what)
+								expectStoredAt(ctx, version, want, what)
+							}
+						}
+					}
+				}
+			})
+
 			It("names the upload's owner in ListParts, and in ListMultipartUploads its initiator as the owner too", func(ctx SpecContext) {
 				for _, o := range storedOwnerships {
 					for _, canned := range []string{"", ownerFull} {
@@ -395,3 +441,15 @@ var _ = Describe("the ACL a write stores under a bucket's object ownership", fun
 		})
 	}
 })
+
+// setOwnershipTo is setOwnership for a bucket that may hold another setting,
+// which a nil attr removes.
+func (f *fixture) setOwnershipTo(bucket string, o storedOwnership) {
+	GinkgoHelper()
+	if o.attr != nil {
+		f.setOwnership(bucket, o)
+		return
+	}
+	rec := f.record("", bucket)
+	Expect(f.store.PutBucketAttrs(f.ctx, rec, nil, []string{acl.AttrOwnershipControls})).To(Succeed())
+}

@@ -308,9 +308,9 @@ func sameCompletion(st *op.ObjectState, a *assembly) bool {
 //     naming up.Key's instance, or 500 as for a held lock;
 //   - the head written as write_meta writes it for complete
 //     (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_sal_rados.cc#L3588-L3637):
-//     the meta object's attrs with the ETag, the compression info, the
-//     combined checksum and the object lock settings, under up.WriteTag or
-//     a random tag, created,
+//     the meta object's attrs, its ACL replaced by up.HeadACL when that is
+//     set, with the ETag, the compression info, the combined checksum and
+//     the object lock settings, under up.WriteTag or a random tag, created,
 //     atomic, its tail modified, with no bytes added to the quota cache,
 //     with up's conditions, and at the OLH epoch RGWCompleteMultipart passes,
 //     0 for every S3 request
@@ -448,6 +448,9 @@ func (s *Store) completeLocked(ctx context.Context, up *op.Upload, ref mpRef, co
 		attrs = map[string][]byte{}
 	}
 	delete(attrs, attrMPCompletionInstance)
+	if up.HeadACL != nil {
+		attrs[meta.AttrACL] = up.HeadACL
+	}
 	attrs[meta.AttrETag] = []byte(a.etag)
 	if ms.info.Retention != nil {
 		attrs[meta.AttrObjectRetention] = encodeAt(*ms.info.Retention, s.release)

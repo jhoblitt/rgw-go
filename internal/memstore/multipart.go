@@ -269,7 +269,8 @@ func (s *Store) ListUploads(_ context.Context, rec *op.BucketRecord, p op.ListUp
 // "-" and the part count. up's If-Match and If-None-Match are checked as a
 // PUT's are, and a refused completion leaves the upload in place. The
 // object is written at up.Key, whose instance is the version the caller
-// chose, and takes the upload's attrs, its retention and legal hold, then
+// chose, and takes the upload's attrs, its ACL replaced by up.HeadACL when
+// that is set, its retention and legal hold, then
 // the bucket's default retention (withDefaultRetention), and up's write
 // tag; the upload is gone once it lands, and the result names that version
 // as the driver's does (completeResult). A missing upload is
@@ -340,6 +341,9 @@ func (s *Store) Complete(_ context.Context, up *op.Upload, parts []op.CompletePa
 		return nil, err
 	}
 	attrs := withUploadLock(withChecksum(cloneAttrs(u.up.Attrs), ck, s.cfg.Release), u)
+	if up.HeadACL != nil {
+		attrs[meta.AttrACL] = up.HeadACL
+	}
 	o := s.newObject(k, data.Bytes(), etag, attrs, time.Time{}, u.up.Placement.StorageClass)
 	if err := withDefaultRetention(up.Bucket, o); err != nil {
 		return nil, err
