@@ -41571,14 +41571,16 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#75532](https://github.com/ceph/ceph/pull/75532), opened 2026-12-18
   against tracker 63791, is the fix for the rest: it maps the topic API and
   bucket metadata search configuration to READ_ACP and WRITE_ACP, requires read
-  for GetUsage and write for bucket creation, and refuses AssumeRole through a
-  trust naming the user to a subuser below `full`.
-- **rgw-go impact.** rgw-go must decide whether to apply a subuser's mask
-  where ownership decides, which is what the proposed upstream fix does. Doing
-  so before upstream lands is a deliberate behaviour difference and gets a
-  `docs/differences.md` entry in the change that makes it; matching radosgw's
-  current behaviour instead carries the same escalation. **Not yet decided**,
-  and no rgw-go code implements either choice today.
+  for GetUsage and ListBuckets and write for bucket creation, and refuses
+  AssumeRole to a subuser below `full` whatever the role's trust policy allows.
+- **rgw-go impact:** rgw-go applies the level before upstream does, by the rules
+  of ceph/ceph#75532 as it stood on 2026-12-23: ListBuckets needs `read` and
+  CreateBucket needs `write` where no policy decides (docs/differences.md, "[A
+  subuser's access level limits creating and listing its user's
+  buckets](differences.md#authorization-differences)"). GetUsage, the topic API,
+  the metadata search configuration, AssumeRole and session tokens are not
+  served yet; they take the rule with phase 3, whose list in the phase 2 plan
+  names each.
 
 ## radosgw's Swift FormPost stores its upload owned by, and granted to, the anonymous user
 

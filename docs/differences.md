@@ -8079,6 +8079,51 @@ rgw-go does the following.
   is_public calls public, such as a grant to everyone from 1.1.1.1/32 alone,
   which radosgw refuses ("A bucket policy is public as Amazon S3 judges it",
   above).
+- **A subuser's access level limits creating and listing its user's
+  buckets.** A subuser holds an access level: `read`, `write`, `readwrite`,
+  `full`, or none. radosgw compares it only where it evaluates an ACL. An S3
+  user has no ACL, so where no policy decides, the check of an action on no
+  bucket passes before it reaches the level
+  ([rgw_common.cc:1289-1294](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L1289-L1294),
+  [rgw_common.cc:1302-1307](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L1302-L1307)),
+  and a subuser of any level lists its user's buckets and creates buckets
+  that its user owns (docs/ceph-upstream-bugs.md, "[radosgw applies a
+  subuser's access level only where an ACL is
+  evaluated](ceph-upstream-bugs.md#radosgw-applies-a-subusers-access-level-only-where-an-acl-is-evaluated)").
+  rgw-go compares the level first, as
+  [ceph/ceph#75532](https://github.com/ceph/ceph/pull/75532), open on
+  2026-12-23, does: ListBuckets needs `read` and CreateBucket needs `write`,
+  so `readwrite` and `full` do both. Any other level is refused with 403
+  AccessDenied.
+
+  A policy still decides first: one of the user's that allows the action
+  grants it to a subuser of any level, and one that denies it refuses `full`.
+  The level does not limit the user's own keys, an account's users, for whom a
+  policy must allow the action as before, an account's root, a role, or a user
+  with the admin or system flag. The admin API asks for the user's caps, not
+  for the level, as before. In a bucket whose object ownership is
+  BucketOwnerEnforced no ACL is evaluated, and the level still limits what the
+  bucket's owner may do there ("rgw-go stores and enforces ownership controls a
+  floor radosgw ignores", below).
+
+  Two corners the pull request leaves otherwise:
+  - The Amazon S3 permissions rgw-go asks for beside s3:CreateBucket, for an
+    ACL, object lock or ownership controls, are not radosgw's to ask for, so
+    they ask for no level: `write` creates the bucket with any of them. A
+    policy that denies one still refuses the request.
+  - A subuser of a user whose type is `web`, which the pull request does not
+    limit, is limited as any other is.
+
+  An operator whose client is refused finds the level in `radosgw-admin user
+  info`, under `subusers`, and either:
+  - raises it, `radosgw-admin subuser modify --uid=UID --subuser=UID:NAME
+    --access=readwrite` or `full`, which also widens what the subuser may do to
+    each of the user's buckets and objects;
+  - gives the client a key of a user of its own, with a bucket policy on the
+    buckets it is to reach, or
+  - keeps the level and allows the one action in a policy of the user's,
+    `s3:CreateBucket` on the buckets the client creates. A user's policy covers
+    every subuser of the user.
 - **An object ACL's WRITE grant authorizes nothing but its owner's own
   requests.** `op_to_perm` gives RGW_PERM_WRITE to the object-scope writes
   of an object's retention, legal hold and governance bypass, of its tags in

@@ -66,7 +66,8 @@ func (e *Evaluator) deniedAsGroupMember(ctx context.Context, id *op.Identity) er
 // s3:PutBucketObjectLockConfiguration and s3:PutBucketVersioning too",
 // "CreateBucket with an ACL other than private is authorized as
 // s3:PutBucketAcl too" and "CreateBucket with x-amz-object-ownership is
-// authorized as s3:PutBucketOwnershipControls too").
+// authorized as s3:PutBucketOwnershipControls too"), and so a subuser's
+// access level limits that action alone.
 var createBucketActions = map[policy.Action]bool{
 	policy.S3PutBucketAcl:                     true,
 	policy.S3PutBucketObjectLockConfiguration: true,
@@ -84,6 +85,10 @@ var createBucketActions = map[policy.Action]bool{
 // whose max-buckets check is the op's). s3:CreateBucket, and each action
 // of createBucketActions, is evaluated on the ARN of the bucket the
 // request creates, every other action on "*".
+//
+// Where no policy decides, a subuser's access level does, which radosgw reads
+// only where it evaluates an ACL (docs/differences.md, "A subuser's access
+// level limits creating and listing its user's buckets").
 func (e *Evaluator) VerifyUser(ctx context.Context, r *op.Request, a policy.Action) error {
 	ids, err := e.identityPolicies(r)
 	if err != nil {
@@ -122,6 +127,8 @@ func (e *Evaluator) VerifyUser(ctx context.Context, r *op.Request, a policy.Acti
 			return e.decided(ctx, a, "no policy allows an account user", op.ErrAccessDenied)
 		case id.IdentityType() == meta.IdentityRole:
 			return e.decided(ctx, a, "no policy allows a role", op.ErrAccessDenied)
+		case !createBucketActions[a] && id.levelLacks(acl.PermFor(a)):
+			return e.decided(ctx, a, "subuser access level", op.ErrAccessDenied)
 		}
 		rule = "no user acl"
 	}
