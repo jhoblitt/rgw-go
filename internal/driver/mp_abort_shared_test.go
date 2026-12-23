@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -54,14 +55,9 @@ func newUnlinkedWorldOf(ctx context.Context, rel denc.Release, stop string, befo
 	w.rec.Info.Flags |= meta.BucketVersioned
 	Expect(w.s.PutBucketInfo(ctx, w.rec)).To(Succeed())
 	if stop == "bucket_link_olh" {
-		// Until a version of the key is linked, its index holds no OLH log and
-		// an abort does not take a link that was begun for settled.
 		w.putOver(ctx, "base")
 	}
-	w.up = w.create(ctx)
-	w.mOID = metaOID(w.rec, "k", w.up.ID)
-	w.parts = []op.CompletePart{{Number: 1, ETag: w.put(ctx, w.up, 1, sharedPart)}, {Number: 2, ETag: w.put(ctx, w.up, 2, 100)}}
-	settle(w.s)
+	w.start(ctx)
 	before(w)
 
 	gateway, ac := w.gateway(ctx)
@@ -225,6 +221,25 @@ func (w *unlinkedWorld) gateway(ctx context.Context) (*driver.Store, *aroundClus
 	return s, ac
 }
 
+// cancels matches the write op that cancels the index op tag.
+func cancels(tag string) func(*radosclient.WriteOp) bool {
+	return func(o *radosclient.WriteOp) bool {
+		return slices.ContainsFunc(o.Steps(), func(st radosclient.Step) bool {
+			x, ok := st.(*radosclient.ExecStep)
+			return ok && x.Method == "bucket_complete_op" && rgwcls.DecodeCompleteOp(denc.NewDecoder(x.In)).Tag == tag
+		})
+	}
+}
+
+// start starts the upload and sends its two parts.
+func (w *unlinkedWorld) start(ctx context.Context) {
+	GinkgoHelper()
+	w.up = w.create(ctx)
+	w.mOID = metaOID(w.rec, "k", w.up.ID)
+	w.parts = []op.CompletePart{{Number: 1, ETag: w.put(ctx, w.up, 1, sharedPart)}, {Number: 2, ETag: w.put(ctx, w.up, 2, 100)}}
+	settle(w.s)
+}
+
 // abortStopped aborts the upload on a gateway that stops at its k-th write,
 // whatever it answers, and reports how many it tried. Two hours then pass.
 func (w *unlinkedWorld) abortStopped(ctx context.Context, k int) int {
@@ -245,6 +260,7 @@ func (w *unlinkedWorld) abortStopped(ctx context.Context, k int) int {
 }
 
 var _ = Describe("an abort of an upload whose recorded version was never linked", func() {
+	const old, young = 121 * time.Second, 120 * time.Second
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
 		Describe(fmt.Sprintf("on %v", rel), func() {
 			for _, stop := range []string{"bucket_link_olh", "bucket_complete_op"} {
@@ -439,6 +455,289 @@ var _ = Describe("an abort of an upload whose recorded version was never linked"
 					})
 				}
 			})
+
+			Describe("beside a write that stopped", func() {
+				var w *unlinkedWorld
+				BeforeEach(func(ctx SpecContext) { w = newUnlinkedWorld(ctx, rel, "bucket_link_olh") })
+				entries := func(instance string) bool { _, ok := w.entry(instance); return ok }
+				freed := func(ctx context.Context) {
+					GinkgoHelper()
+					Expect(w.s.Abort(ctx, w.up)).To(Succeed())
+					w.unlinkedGone()
+					Expect(w.dataLeft(ctx)).NotTo(ContainElement(ContainSubstring(w.up.ID)))
+				}
+				kept := func(ctx context.Context) {
+					GinkgoHelper()
+					Expect(w.s.Abort(ctx, w.up)).To(Succeed())
+					w.unlinkedGone()
+					Expect(w.dataLeft(ctx)).To(ContainElements(HaveSuffix(w.up.ID+".1"), HaveSuffix(w.up.ID+".1_1"), HaveSuffix(w.up.ID+".2")))
+					Expect(w.state().index).NotTo(ContainElement(ContainSubstring(w.up.ID)), "the parts' entries go")
+				}
+				It("frees the parts once its op on a version without a head is older than the tag timeout, ending it", func(ctx SpecContext) {
+					w.prepared(ctx, "crash", "tx-1", rgwcls.OpAdd)
+					w.later(old)
+					freed(ctx)
+					Expect(entries("crash")).To(BeFalse())
+					Expect(w.s.SetOLHForTest(ctx, w.rec, meta.ObjKey{Name: "k", Instance: "crash"}, driver.OLHLink{})).NotTo(Succeed(), "a link of it, which a radosgw sends whatever its index completion answered")
+				})
+				It("keeps a part sent again, which the write may name, while the op is no older", func(ctx SpecContext) {
+					had := w.state().data
+					w.resend(ctx, 1, 100)
+					again := slices.DeleteFunc(w.state().data, func(oid string) bool { return slices.Contains(had, oid) })
+					Expect(again).To(HaveLen(1))
+					Expect(again[0]).NotTo(ContainSubstring(w.up.ID), "not under the upload's own prefix")
+					w.prepared(ctx, "crash", "tx-1", rgwcls.OpAdd)
+					w.later(young)
+					Expect(w.s.Abort(ctx, w.up)).To(Succeed())
+					w.unlinkedGone()
+					Expect(w.dataLeft(ctx)).To(ContainElements(again))
+				})
+				It("keeps the parts while the op is no older", func(ctx SpecContext) {
+					w.prepared(ctx, "crash", "tx-1", rgwcls.OpAdd)
+					w.later(young)
+					kept(ctx)
+					Expect(entries("crash")).To(BeTrue())
+				})
+				It("ends every op on every such version", func(ctx SpecContext) {
+					w.prepared(ctx, "crash", "tx-1", rgwcls.OpAdd)
+					w.prepared(ctx, "crash", "tx-2", rgwcls.OpAdd)
+					w.prepared(ctx, "crash2", "tx-3", rgwcls.OpAdd)
+					w.later(old)
+					freed(ctx)
+					Expect(entries("crash") || entries("crash2")).To(BeFalse())
+				})
+				It("ends none when one is younger", func(ctx SpecContext) {
+					w.prepared(ctx, "crash", "tx-1", rgwcls.OpAdd)
+					w.later(old)
+					w.prepared(ctx, "crash2", "tx-2", rgwcls.OpAdd)
+					kept(ctx)
+					Expect(entries("crash") && entries("crash2")).To(BeTrue())
+				})
+				It("frees the parts beside a removal as old, and leaves its op", func(ctx SpecContext) {
+					w.prepared(ctx, "crash", "tx-1", rgwcls.OpDel)
+					w.later(old)
+					freed(ctx)
+					Expect(entries("crash")).To(BeTrue())
+				})
+				It("keeps the parts beside a younger removal", func(ctx SpecContext) {
+					w.prepared(ctx, "crash", "tx-1", rgwcls.OpDel)
+					w.later(young)
+					kept(ctx)
+				})
+				It("keeps the parts beside a write and a removal of one version, as the removal's op keeps the entry a link needs", func(ctx SpecContext) {
+					w.prepared(ctx, "crash", "tx-1", rgwcls.OpAdd)
+					w.prepared(ctx, "crash", "tx-2", rgwcls.OpDel)
+					w.later(old)
+					kept(ctx)
+				})
+				for what, change := range map[string]func(*rgwcls.DirEntry){
+					"exists":       func(en *rgwcls.DirEntry) { en.Exists = true },
+					"has an epoch": func(en *rgwcls.DirEntry) { en.VersionedEpoch = 2 },
+				} {
+					It("keeps the parts beside an old op on an entry without its head that "+what, func(ctx SpecContext) {
+						w.prepared(ctx, "crash", "tx-1", rgwcls.OpAdd)
+						en, ok := w.entry("crash")
+						Expect(ok).To(BeTrue())
+						change(&en)
+						w.c.Object(rookIndexPool, "", indexShardOID(w.rec, "k")).Omap[rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k", Instance: "crash"}, false)] = encodeAt(en, rel)
+						w.later(old)
+						kept(ctx)
+						Expect(entries("crash")).To(BeTrue())
+					})
+				}
+				It("keeps the parts beside an old op on a version with a head, its entry not completed", func(ctx SpecContext) {
+					w.putOver(ctx, "v0")
+					w.putOver(ctx, "v3")
+					delete(w.c.Object(rookIndexPool, "", indexShardOID(w.rec, "k")).Omap, rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k", Instance: "v0"}, false))
+					w.prepared(ctx, "v0", "tx-1", rgwcls.OpAdd)
+					w.later(old)
+					kept(ctx)
+					Expect(entries("v0")).To(BeTrue())
+				})
+				It("keeps the parts beside an old op on the null version, whose head needs no link", func(ctx SpecContext) {
+					w.prepared(ctx, "", "tx-1", rgwcls.OpAdd)
+					w.later(old)
+					for _, listing := range []string{"/plain", "/plain?versions"} {
+						Expect(w.send(ctx, http.MethodGet, listing, "").Code).To(Equal(http.StatusOK))
+					}
+					settle(w.s)
+					Expect(entries("")).To(BeTrue(), "no listing reads the entry it is on")
+					kept(ctx)
+				})
+				It("keeps the parts when the entry changes under the end of its op", func(ctx SpecContext) {
+					w.prepared(ctx, "crash", "tx-1", rgwcls.OpAdd)
+					w.later(old)
+					s, ac := w.gateway(ctx)
+					ac.set(onFirstMatching(cancels("tx-1"), func(send sendFunc) (uint64, error) {
+						w.prepared(ctx, "crash", "tx-2", rgwcls.OpAdd)
+						return send()
+					}))
+					Expect(s.Abort(ctx, w.up)).To(Succeed())
+					settle(s)
+					Expect(w.dataLeft(ctx)).To(ContainElement(HaveSuffix(w.up.ID + ".1")))
+				})
+				It("keeps the parts when another write of the version begins between the ends of two", func(ctx SpecContext) {
+					w.prepared(ctx, "crash", "tx-1", rgwcls.OpAdd)
+					w.prepared(ctx, "crash", "tx-2", rgwcls.OpAdd)
+					w.later(old)
+					s, ac := w.gateway(ctx)
+					ac.set(onFirstMatching(cancels("tx-1"), func(send sendFunc) (uint64, error) {
+						ver, err := send()
+						w.prepared(ctx, "crash", "tx-3", rgwcls.OpAdd)
+						return ver, err
+					}))
+					Expect(s.Abort(ctx, w.up)).To(Succeed())
+					settle(s)
+					Expect(w.dataLeft(ctx)).To(ContainElement(HaveSuffix(w.up.ID + ".1")))
+				})
+				It("takes the tag timeout of the shard's header", func(ctx SpecContext) {
+					w.prepared(ctx, "crash", "tx-1", rgwcls.OpAdd)
+					o := w.c.Object(rookIndexPool, "", indexShardOID(w.rec, "k"))
+					h := rgwcls.DecodeDirHeader(denc.NewDecoder(o.OmapHdr))
+					h.TagTimeout = 600
+					o.OmapHdr = encode(h)
+					w.later(10 * time.Minute)
+					kept(ctx)
+				})
+				for _, replay := range []bool{false, true} {
+					It(fmt.Sprintf("goes by the op's age for a part that v1, linked, does not name, in a replay: %v", replay), func(ctx SpecContext) {
+						for _, age := range []time.Duration{young, old} {
+							w = newUnlinkedWorld(ctx, rel, "bucket_link_olh")
+							Expect(w.s.SetOLHForTest(ctx, w.rec, meta.ObjKey{Name: "k", Instance: "v1"}, driver.OLHLink{})).To(Succeed())
+							w.put(ctx, w.up, 3, 100) // under the upload's own prefix, which v1 names
+							settle(w.s)
+							had := w.state().data
+							w.put(ctx, w.up, 3, 100)
+							settle(w.s)
+							third := slices.DeleteFunc(w.state().data, func(oid string) bool { return slices.Contains(had, oid) })
+							Expect(third).To(HaveLen(1))
+							w.later(2 * time.Hour)
+							w.prepared(ctx, "crash", "tx-1", rgwcls.OpAdd)
+							w.later(age)
+							if replay {
+								Expect(w.complete(ctx, w.up, w.parts...)).To(Succeed())
+							} else {
+								Expect(w.s.Abort(ctx, w.up)).To(Succeed())
+							}
+							w.whole(ctx, "v1")
+							Expect(slices.Contains(w.dataLeft(ctx), third[0])).To(Equal(age == young))
+						}
+					})
+				}
+				It("answers the error of a cancel that fails, with the upload whole", func(ctx SpecContext) {
+					w.prepared(ctx, "crash", "tx-1", rgwcls.OpAdd)
+					w.later(old)
+					s, ac := w.gateway(ctx)
+					ac.set(onFirstMatching(cancels("tx-1"), failWith(syscall.EIO)))
+					Expect(s.Abort(ctx, w.up)).NotTo(Succeed())
+					settle(s)
+					Expect(w.dataLeft(ctx)).To(ContainElement(HaveSuffix(w.up.ID + ".1")))
+					w.later(time.Hour)
+					freed(ctx)
+				})
+			})
+
+			// The completion's gateway pauses between its index prepare and its
+			// head write until its lock lapsed and its op is past the tag
+			// timeout, and goes on once the abort is done.
+			It("ends a completion that stalled past its lock, which then links no version over the freed parts", func(ctx SpecContext) {
+				w := newUnlinkedWorld(ctx, rel, "bucket_link_olh")
+				restore, aborted := w.asRadosgw(), false
+				w.c.BeforeWrite(testDataPool, "", w.headOID("v2"), func(*fakerados.Object) {
+					w.c.BeforeWrite(testDataPool, "", w.headOID("v2"), nil)
+					restore()
+					w.later(11 * time.Minute)
+					en, ok := w.entry("v2")
+					Expect(ok).To(BeTrue())
+					Expect(en.PendingMap).To(HaveLen(1))
+					Expect(w.s.Abort(ctx, w.up)).To(Succeed())
+					aborted = true
+				})
+				u := *w.up
+				u.Key.Instance = "v2"
+				err := w.complete(ctx, &u, w.parts...)
+				Expect(aborted).To(BeTrue())
+				Expect(err).To(HaveOccurred(), "it is not acknowledged")
+				_, ok := w.entry("v2")
+				Expect(ok).To(BeFalse())
+				Expect(w.dataLeft(ctx)).NotTo(ContainElement(ContainSubstring(w.up.ID)))
+				st, err := w.s.StatObject(ctx, w.rec, meta.ObjKey{Name: "k"})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(st.Key.Instance).To(Equal("base"))
+				Expect(w.send(ctx, http.MethodGet, "/plain?versions", "").Body.String()).NotTo(ContainSubstring("v2"))
+			})
+
+			// The same completion going on in the middle of the abort, before each
+			// of its reads and writes in turn: it is answered 200 only over parts
+			// that are kept.
+			for _, stalled := range []struct {
+				how   string
+				pause time.Duration
+			}{{"within the tag timeout", time.Minute}, {"past it", 11 * time.Minute}} {
+				It("keeps the parts or ends the completion that goes on at any point of the abort, its op "+stalled.how, func(ctx SpecContext) {
+					ends := map[bool]int{}
+					for k := int64(1); ; k++ {
+						w := newUnlinkedWorld(ctx, rel, "bucket_link_olh")
+						restore := w.asRadosgw()
+						paused, resume, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+						w.c.BeforeWrite(testDataPool, "", w.headOID("v2"), func(*fakerados.Object) {
+							w.c.BeforeWrite(testDataPool, "", w.headOID("v2"), nil)
+							close(paused)
+							<-resume
+						})
+						v2, parts := *w.up, w.parts
+						v2.Key.Instance = "v2"
+						go func() {
+							_, err := w.s.Complete(ctx, &v2, parts)
+							done <- err
+						}()
+						Eventually(ctx, paused).Should(BeClosed())
+						restore()
+						delete(w.c.Object(extraPoolName, "", w.mOID).Xattrs, "lock.RGWCompleteMultipart") // broken, or lapsed
+						driver.WaitQuotaRefreshesForTest(w.s)
+						w.clock.Advance(stalled.pause)
+
+						s, ac := w.gateway(ctx)
+						var (
+							ops  atomic.Int64
+							once sync.Once
+							err2 error
+						)
+						goOn := func() { once.Do(func() { close(resume); err2 = <-done }) }
+						ac.setBeforeRead(func(*radosclient.ReadOp) {
+							if ops.Add(1) == k {
+								goOn()
+							}
+						})
+						ac.set(func(_ *radosclient.WriteOp, send sendFunc) (uint64, error) {
+							if ops.Add(1) == k {
+								goOn()
+							}
+							return send()
+						})
+						_ = s.Abort(ctx, w.up) //nolint:errcheck // whatever it answers, the version is whole
+						settle(s)
+						tried := ops.Load()
+						goOn()
+						ends[err2 == nil]++
+						if err2 == nil {
+							w.whole(ctx, "v2")
+						} else {
+							settle(w.s)
+							Expect(w.send(ctx, http.MethodGet, "/plain?versions", "").Body.String()).NotTo(ContainSubstring("v2"), "op %d", k)
+						}
+						if tried < k {
+							break
+						}
+					}
+					Expect(ends[true]).To(BeNumerically(">", 5))
+					if stalled.pause > old {
+						Expect(ends[false]).To(BeNumerically(">", 5))
+					} else {
+						Expect(ends[false]).To(BeZero())
+					}
+				})
+			}
 
 			It("leaves every version and the upload whole wherever it stops, and an abort repeated then ends", func(ctx SpecContext) {
 				for k := 1; ; k++ {

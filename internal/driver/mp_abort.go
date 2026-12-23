@@ -782,10 +782,8 @@ func (s *Store) indexTagTimeout(ctx context.Context, x *indexOp) (time.Duration,
 }
 
 // completeDelAsRead completes x's prepared DEL, stamped with mtime, the
-// removed head's, in one op guarded as every index write is, with an
-// OMAP_CMP that requires bi, an index entry as bi_get answered it, unchanged.
-// An entry that changed since that read, or a prepare no longer pending,
-// wraps errNotRemovable.
+// removed head's, over bi, an index entry as bi_get answered it
+// (completeAsRead).
 func (x *indexOp) completeDelAsRead(ctx context.Context, bi rgw.BIEntry, mtime time.Time) error {
 	// complete_op cancels a completion at or below the entry's epoch on its
 	// pool
@@ -793,7 +791,14 @@ func (x *indexOp) completeDelAsRead(ctx context.Context, bi rgw.BIEntry, mtime t
 	// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1215-L1222 at v20.2.4),
 	// which the head's own epoch, the entry's, would be; pool -1 and epoch 0,
 	// a cancel's, never are.
-	c := x.completion(rgw.OpDel, rgw.EntryVer{Pool: -1}, rgw.DirEntryMeta{Category: rgw.CategoryNone, Mtime: mtime})
+	return x.completeAsRead(ctx, bi, x.completion(rgw.OpDel, rgw.EntryVer{Pool: -1}, rgw.DirEntryMeta{Category: rgw.CategoryNone, Mtime: mtime}))
+}
+
+// completeAsRead sends c, a completion or a cancel of x, in one op guarded as
+// every index write is, with an OMAP_CMP that requires bi, an index entry as
+// the class answered it, unchanged. An entry that changed since that read, or
+// an op no longer pending, wraps errNotRemovable.
+func (x *indexOp) completeAsRead(ctx context.Context, bi rgw.BIEntry, c rgw.CompleteOp) error {
 	err := x.guardedWrite(ctx, func(w *radosclient.WriteOp) {
 		w.OmapCmp(bi.Idx, radosclient.CmpEQ, bi.Data)
 		rgw.BucketCompleteOp(w, c, x.s.release)
