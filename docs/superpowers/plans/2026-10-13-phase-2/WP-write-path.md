@@ -2285,6 +2285,140 @@ Found on 2026-12-22 by WP-44's review.
   upload's parts alone".
 - **Depends on:** WP-44 merged. **PR:** one. **Brief:** about 15 lines.
 
+### Task WP-48: no version left unlinked holds the parts of an acknowledged one
+
+Found on 2026-12-23 by WP-46's review, on the emulator at both releases, on main too.
+
+- **Layer:** driver. **Cluster:** one check of the tool, below.
+- **Files:** `linkVersion`, `removeRefused` (`internal/driver/put_versioned.go`),
+  `internal/driver/mp_complete.go`, and rgw-go's own records of versions it left unlisted
+  (`internal/driver/unlisted.go`) if the design uses them; their specs; `docs/differences.md`;
+  `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: an acknowledged object without its data.
+- **Why,** mechanism only:
+  - A completion that stops between its head write and its link, or before the removal of a refused
+    version's entry, leaves a head and an instance entry at versioned epoch 0.
+  - A radosgw's retry reads no record. It completes the upload into a second version over the same
+    parts, answers 200 and removes the meta object, and the completion record with it.
+  - `radosgw-admin bucket check unlinked --fix` then removes the first version with its tails, the
+    second's data, however long ago the upload ended. The bucket's stats count the object twice until
+    then.
+  - The other order loses the same data. The tool, run while the upload still stands, queues its
+    parts, and a radosgw's retry answers 200 over them.
+  - An rgw-go retry links the first version, so it leaves no second one. After the tool it answers
+    500, by the record. A radosgw's completion leaves no record: after the tool, an rgw-go retry then
+    answers 200 over the queued parts too, until the GC has run.
+- **What rgw-go can do when the retry was a radosgw's:** it cannot stop that retry, and afterwards
+  nothing on the upload names the first version. So either rgw-go writes something that outlives the
+  meta object before its head lands, or the first version is harmless from the moment it lands. The
+  task chooses, and states the cost in operations. A design that only deals with what a retry leaves
+  misses the order with the tool first. Two leads:
+  - A record of rgw-go's own, resolved by lifecycle or a bucket delete. It must exist before the head
+    write to cover a stopped gateway, which costs every completion an operation. The tool may still
+    run before the record is resolved.
+  - An order or a form of the entry that `check_index_unlinked` passes over until the version is
+    linked, and that radosgw's listings, stats, reshard and link still read as they do today.
+    A reference of the first version's own on its parts is not enough by itself: an ordinary
+    removal of a version that is alone would then leak them.
+- **Behaviour:**
+  1. After a stop at any write of an rgw-go completion, the acknowledged version stays whole in
+     both orders: a radosgw's retry and then the tool, and the tool and then a radosgw's or an rgw-go
+     retry, before and after a run of the GC. A retry may be refused; it may not answer 200 over
+     queued parts.
+  2. The first version's removal, by whichever pass finds it, reads the key's other versions, as an
+     abort does (`otherVersions`). It queues no object that one of them names, and frees the rest.
+     Where the index cannot tell, it queues none.
+  3. It removes nothing that a link can still land on: the compares and the ages of
+     `removeUnlinkedRecorded` hold for it too.
+  4. Once it is gone the bucket's stats and the quota cache count the object once.
+  5. An rgw-go retry after the tool removed a version that a radosgw's completion left does not
+     answer 200 over the queued parts, where rgw-go can tell. The upload shows only that a completion
+     once locked it, as it also does after one that stopped before its head write, whose retry must
+     still succeed. The task says what it can tell apart, and records the rest.
+  6. If no design protects a stopped gateway's version at an acceptable cost, the task says which
+     stops and which order stay open and keeps the warning in `docs/differences.md`.
+- **Specs:** both releases: a stop at each write, then a radosgw-shaped retry and the tool's removal
+  by its own steps on the emulator, in both orders, with every 200 read back after the GC; the tool
+  first and then an rgw-go retry, the first completion an rgw-go's and a radosgw's, the GC run before
+  the retry and after it; the first order again with a part sent
+  again between the two completions; the pass racing the first completion's link; the stats; the
+  operations of an ordinary completion counted. Deliberate breaks: the tails queued unread; the pass
+  without the compare; the pass before a link can no longer land; the record or the form dropped; the
+  cure applied only once a retry has completed.
+- **Cluster check:** the tool itself against the state the task leaves, at both releases, and against
+  radosgw's own form, which moves the registry entry from "by source" to reproduced.
+- **s3-tests (PP-19):** none: no S3 request stops a gateway.
+- **Exclusions and registry:** `docs/differences.md`, "rgw-go removes the instance a failed versioned
+  write made"; the registry's "radosgw-admin bucket check unlinked --fix can remove a completed
+  multipart object's data".
+- **Depends on:** WP-45 and WP-46 merged. **PR:** one. **Brief:** about 25 lines.
+
+### Task WP-49: a PutObject's and a CopyObject's condition holds in its link
+
+Proposed by WP-46, 2026-12-23.
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `linkVersion` (`internal/driver/put_versioned.go`), `prepareOLHAttempt`, `condEntry`,
+  `checkOLHLink` (`internal/driver/olh_cond.go`), `setOLH` (`internal/driver/olh.go`); their specs;
+  `docs/differences.md`.
+- **Security boundary:** yes: the request path's conditional writes.
+- **Why:** a conditional PutObject or CopyObject of a named version links it, checks it, and unlinks
+  it when another writer voided the condition. Until then the version is current: a reader gets it, a
+  listing shows it, and a gateway that stops there leaves it committed. The check also answers 412
+  for some conditions that held. WP-46 gave a completion's link the compare that avoids all three.
+- **Behaviour:**
+  1. A conditional link of a named version lands only on the state its condition passed on. No
+     reader sees a version that is then answered 412, and a stop leaves none.
+  2. A refused link checks the condition again, and may succeed, as a completion's does.
+  3. A refused version is removed with its own tails, as today.
+  4. The null version's writes, and delete markers, keep their own checks. The task removes
+     `checkOLHLink` only if nothing else uses it.
+  5. No conditional write costs more operations than today; an unconditional one sends the same.
+- **Specs:** both releases, both ops: another write, a delete marker, a delete of the matched version
+  and an overwrite of a matched null version before each op, with a reader after each; a stop before
+  and after the link; the epoch raised by the removal of a delete marker; the OLH entry missing,
+  cleared, and on a shard a reshard removed; the tails freed; the operations counted. Deliberate
+  breaks: the compare dropped; the head's `olh.ver` unguarded; the tails kept.
+- **s3-tests (PP-19):** none beyond the conditional write tests that run today: the race needs a write
+  between a check and a link.
+- **Exclusions and registry:** `docs/differences.md`, "A conditional write to a versioned bucket
+  commits only if its condition held when it linked".
+- **Depends on:** WP-46 merged; one after the other with V42 and C20, which change `olh.go`.
+  **PR:** one. **Brief:** about 15 lines.
+
+### Task WP-50: a retry finishes a refused completion's stopped removal
+
+Proposed by WP-46, 2026-12-23. It is apart from WP-48: this upload still stands and its record names
+the version, where WP-48's is gone. If WP-48's design ends up marking the record, the two become one.
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `removeRefused` (`internal/driver/put_versioned.go`), `replayRecorded`
+  (`internal/driver/mp_complete.go`), `internal/driver/mp_cleanup.go`; their specs;
+  `docs/differences.md`.
+- **Security boundary:** yes: what a completion writes over.
+- **Why:** a completion that stops while it removes its refused version leaves a record whose
+  version's entry, or entry and head, are gone. An rgw-go retry answers 500 until the client aborts
+  and sends every part again, though the parts are whole. The retry cannot tell this from a removal
+  that queued the parts, so it is right to refuse today.
+- **Behaviour:**
+  1. Before it removes anything, the refused completion marks its record, in an op that compares the
+     tag: the version is being removed and its parts are kept.
+  2. An rgw-go retry that finds the mark finishes that removal, compared as `removeUnlinkedRecorded`
+     compares it, takes the record back and completes the upload. It links no marked version. One
+     whose link landed meanwhile is finished as it is today.
+  3. A record without the mark, or a version another request removed, answers as today.
+  4. A radosgw carrying ceph/ceph#72103 reads the marked record as it reads today's.
+  5. An abort frees every part of a marked upload. A completion that is not refused sends no op more.
+- **Specs:** both releases: a stop at each write of the removal, then a retry with and without the
+  condition, a radosgw-shaped retry, and an abort; two retries at once; a retry against the first
+  completion still running; the version removed by its id before the mark. Deliberate breaks: the
+  mark written after the entry's removal; the mark without its compare; the retry trusting a gone
+  head without the mark; the retry queueing the tails.
+- **s3-tests (PP-19):** none: no S3 request stops a gateway.
+- **Exclusions and registry:** `docs/differences.md`, "rgw-go removes the instance a failed versioned
+  write made".
+- **Depends on:** WP-45 and WP-46 merged; after WP-48's design. **PR:** one. **Brief:** about 15 lines.
+
 ## Order
 
 Everything starts after the index's deferred benchmark run and the shared tasks it names.
@@ -2312,6 +2446,8 @@ Everything starts after the index's deferred benchmark run and the shared tasks 
 | late | WP-42, WP-43, WP-44 | WP-33 merged |
 | next, before other new work | WP-45, WP-46 | WP-44 merged |
 | late | WP-47 | WP-44 merged |
+| after WP-46 | WP-48 | WP-45 and WP-46 merged |
+| late | WP-49, WP-50 | WP-46 merged; WP-45 merged and WP-48's design |
 
 - Wave 1 is wider than the subagent budget allows at once; the controller starts WP-10 (a),
   WP-1 and WP-16, which unblock the most.
