@@ -362,7 +362,7 @@ func (s *Store) linkVersion(ctx context.Context, hw *headWrite, x *indexOp, ver 
 		switch {
 		case outcomeUnknown(err):
 		case completion:
-			removed = s.removeRefused(ctx, x, hw, err)
+			removed = s.removeRefused(ctx, x, hw, ver.Epoch, err)
 		default:
 			x.cancel()
 			if !rewrite {
@@ -380,7 +380,13 @@ func (s *Store) linkVersion(ctx context.Context, hw *headWrite, x *indexOp, ver 
 		// that is gone (lcBucket.transition).
 		return false, op.FromRADOS(s.linkTransition(ctx, x.rec, hw.key, hw.tag, hw.olhTag, l), op.ScopeObject)
 	}
-	l.WriteTag = []byte(hw.tag + "\x00")
+	// A completion's named version whose entry and head are gone was removed by
+	// an abort that took the completion's lapsed lock (completionHold): no
+	// client knows its id yet, so no delete can have named it, and the link's
+	// ENOENT stands.
+	if !hw.completeMultipart || hw.key.Instance == "" {
+		l.WriteTag = []byte(hw.tag + "\x00")
+	}
 	if hw.key.Instance == "" {
 		return false, op.FromRADOS(s.linkNull(ctx, hw, l), op.ScopeObject)
 	}
@@ -388,7 +394,7 @@ func (s *Store) linkVersion(ctx context.Context, hw *headWrite, x *indexOp, ver 
 		var refused bool
 		l.CondInLink, l.Refused = true, &refused
 		if err = s.setOLH(ctx, x.rec, hw.key, l); refused {
-			removed = s.removeRefused(ctx, x, hw, err)
+			removed = s.removeRefused(ctx, x, hw, ver.Epoch, err)
 		}
 		return removed, op.FromRADOS(err, op.ScopeObject)
 	}
@@ -405,9 +411,14 @@ func (s *Store) linkVersion(ctx context.Context, hw *headWrite, x *indexOp, ver 
 // link of it can land afterwards, and one that another completion of the
 // upload landed meanwhile, having taken the lapsed lock, keeps it. A version
 // whose head is gone already was another request's to remove, and its parts may
-// be too. Whatever is not removed stays with the completion's record, for an
-// abort or a retry.
-func (s *Store) removeRefused(ctx context.Context, x *indexOp, hw *headWrite, cause error) bool {
+// be too. Nor, while the entry stands, does it remove a head whose object
+// version is not epoch, the head write's: a replay that took the lapsed lock
+// moves it (takeOverHead) before it ends the index op this completion then finds
+// gone, and is finishing the completion. Without the entry no link can land, so
+// no replay can finish it or has answered for it, and the head goes whoever
+// moved it, for a retry to complete the upload anew. Whatever is not removed
+// stays with the completion's record, for an abort or a retry.
+func (s *Store) removeRefused(ctx context.Context, x *indexOp, hw *headWrite, epoch uint64, cause error) bool {
 	err := func() error {
 		head, err := s.readOLHHead(ctx, x.rec, hw.key)
 		switch {
@@ -417,8 +428,11 @@ func (s *Store) removeRefused(ctx context.Context, x *indexOp, hw *headWrite, ca
 			return fmt.Errorf("%w: its head is gone", errNotRemovable)
 		}
 		rl, err := s.recordedLinkState(ctx, x.rec, head, []byte(hw.tag+"\x00"), byTag)
-		if err != nil {
+		switch {
+		case err != nil:
 			return err
+		case rl.found && head.Epoch != epoch:
+			return fmt.Errorf("%w: another completion of the upload took its head over", errNotRemovable)
 		}
 		return s.removeUnlinkedRecorded(ctx, x.rec, head, rl, 0)
 	}()

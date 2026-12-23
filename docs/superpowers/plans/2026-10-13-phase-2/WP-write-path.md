@@ -2120,28 +2120,33 @@ loses acknowledged data, so it goes before other new work.
   - An outage is enough: the data pool's PG blocks past the lock's term, the client gives up and
     aborts, and the head write lands when the PG recovers. In an unversioned bucket that head
     replaces a good object.
-- **Check first:** a null write that pauses after its index prepare while its key loses its last
-  other version. By source its op then sits on an entry behind no version marker, where no abort
-  sees it, so an abort would free parts that the write may name. Reproduce it on the emulator at
-  both releases. If it holds, it is part of this task, as another completion that stalled unseen.
+- **Checked first (2026-12-23), and it does not hold:** a null write that pauses after its index
+  prepare while its key loses its last other version. Its op does sit on an entry behind no version
+  marker, but the abort's scan of the instance entries (`versionInstances`) returns that entry, and
+  the parts are kept. It ran on the emulator at both releases, paused at each op. A spec pins it.
 - **Behaviour:**
   1. After its head write lands, and before the replaced object's tails are queued or its index
      entry is completed, a completion asserts its own hold of the lock on the meta object. Reason
      for the order: an abort that takes the lock later finds the head. It keeps the parts of an
      unversioned or null one, and removes a version no link of which landed, whose link
      behaviour 4 then fails.
-  2. A hold that is gone (ENOENT, EBUSY) answers a retryable error. The completion removes its own
-     head and cancels its prepare, unless another completion has taken the head over: one that took
-     the lapsed lock finds the head through the record, and answers 200 for it with the write tag
-     unchanged. So the tag alone does not guard the undo: in the review's prototype it removed an
-     object the second completion had acknowledged. The undo also asserts the object version its
-     head write returned, and a replay (`replayRecorded`) moves that version before it links or
-     answers, in an op that compares the tag. An undo that is refused leaves the head, the entry and
-     the parts. It queues no part in any case: whoever holds the upload now owns them.
-  3. An assertion with an unknown outcome removes nothing and links nothing. The record lets a retry
-     finish.
+  2. The completion removes its own head, and cancels its prepare, only on proof that the upload was
+     ended by another request: its meta object is gone and nobody has taken the head over. A
+     completion that took the lapsed lock finds the head through the record, and answers 200 for it
+     with the write tag unchanged, so the tag alone does not guard the undo. The undo also asserts the
+     object version its head write returned, and a replay (`replayRecorded`) moves that version before
+     it links or answers, in an op that compares the tag. An undo that is refused leaves the head, the
+     entry and the parts. It queues no part in any case.
+  3. A lock another request holds, and an assertion with an unknown outcome, are asked again a bounded
+     number of times: a retry holds the lock for a moment and frees nothing. A lock given back over
+     the completion's record is taken again. The first look that finds the lock held raises the meta
+     object's version, so that an rgw-go's abort that read no head is refused its removal and looks
+     again. What stays unsettled removes nothing and links nothing, and answers a retryable error. The
+     record lets a retry finish.
   4. A completion's link refused with ENOENT is a failure, never `versionTaken`'s success, for a
-     named version: no client knows its id yet, so no delete can have named it.
+     named version: no client knows its id yet, so no delete can have named it. One whose index
+     completion or link is refused leaves a version whose head a replay took over meanwhile, as long as
+     its index entry stands: without the entry no retry could finish it.
   5. In an unversioned bucket the replaced object is already gone once the head lands. The same
      assertion just before the head write narrows that; the task says what is left.
   6. An ordinary completion costs at most one RADOS operation more, and a replay one more, the op

@@ -478,15 +478,16 @@ var _ = Describe("a multipart upload's checksum", func() {
 			Expect(c.Object(extraPoolName, "", mOID)).NotTo(BeNil(), "the failed removal left the meta object")
 			c.BeforeWrite(extraPoolName, "", mOID, nil)
 		}
-		// retry completes up again, asserting that the head was not written
-		// again, and returns the result.
+		// retry completes up again, asserting that the head stays but for its
+		// version, and returns the result.
 		retry := func(ctx context.Context) *op.PutResult {
 			GinkgoHelper()
-			headWrites := c.Writes(testDataPool, "", headOID)
+			head := *c.Object(testDataPool, "", headOID)
 			up.WriteTag, up.SuppliedChecksum = "tx-retry", supplying(cksum.SHA1, "not compared")
 			res, err := s.Complete(ctx, up, completeParts(etags))
 			Expect(err).NotTo(HaveOccurred())
-			Expect(c.Writes(testDataPool, "", headOID)).To(Equal(headWrites), "no head written again")
+			head.Version = c.Object(testDataPool, "", headOID).Version
+			Expect(*c.Object(testDataPool, "", headOID)).To(Equal(head), "no head written again")
 			return res
 		}
 

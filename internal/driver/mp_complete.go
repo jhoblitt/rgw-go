@@ -439,6 +439,7 @@ func (s *Store) completeLocked(ctx context.Context, up *op.Upload, ref mpRef, co
 		return nil, false, fmt.Errorf("completing upload %s: %w", up.ID, err)
 	}
 	tag := cmp.Or(up.WriteTag, s.w.randTag())
+	hold := &completionHold{s: s, ref: ref, cookie: cookie, tag: tag, renewed: s.now()}
 	if lerr := s.renewAndRecord(ctx, ref, cookie, tag, recordedInstance(key)); lerr != nil {
 		return nil, false, fmt.Errorf("%w: renewing the lock of upload %s: %w", op.ErrCompletionInProgress, up.ID, lerr)
 	}
@@ -463,7 +464,7 @@ func (s *Store) completeLocked(ctx context.Context, up *op.Upload, ref mpRef, co
 	hw := &headWrite{
 		rec: rec, key: key, tag: tag, manifest: &a.manifest, attrs: attrs, mtime: s.now(), create: true, modifyTail: true,
 		completeMultipart: true, size: a.size, accountedSize: a.accounted, ifMatch: up.IfMatch, ifNoneMatch: up.IfNoneMatch,
-		olhEpoch: new(uint64(0)),
+		olhEpoch: new(uint64(0)), hold: hold,
 	}
 	hr, err := s.writeMeta(ctx, hw, s.newIndexOp(rec, key, tag))
 	if err != nil {
@@ -524,6 +525,9 @@ func (s *Store) replayRecorded(ctx context.Context, up *op.Upload, ref mpRef, co
 	}
 	if want, eerr := op.CompleteETag(parts); eerr != nil || cur.ETag != want {
 		return nil, false, fmt.Errorf("%w: upload %s already completed %s with other parts", op.ErrNoSuchUpload, up.ID, up.Key.Name)
+	}
+	if terr := s.takeOverHead(ctx, cur, tag); terr != nil {
+		return nil, false, fmt.Errorf("finishing upload %s: %w", up.ID, terr)
 	}
 	if versioned {
 		if lerr := s.linkRecorded(ctx, up, cur, tag, byTag); lerr != nil {

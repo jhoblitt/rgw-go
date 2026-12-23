@@ -201,6 +201,13 @@ func (s *Store) abortRound(ctx context.Context, up *op.Upload, ref mpRef, a *abo
 				if lerr := s.lockTermLeft(up, a); lerr != nil {
 					return lerr
 				}
+				if isNullVersion(head.Key) {
+					// The completion may have stalled before it looked at its lock
+					// again. A version was linked, which it does only after that.
+					if terr := s.takeOverHead(ctx, head, tag); terr != nil {
+						return fmt.Errorf("aborting upload %s: %w", up.ID, terr)
+					}
+				}
 				slog.InfoContext(ctx, "removing a completed upload; its parts stay the object's", slog.String("upload", up.ID))
 				d.removeObjs, d.accounted = cleanup.removeObjs, ms.size
 				return s.retireAborted(ctx, up, d, cleanup.chain)

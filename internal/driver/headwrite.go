@@ -118,6 +118,9 @@ type headWrite struct {
 	// was read under before the head write (transitionEpoch), which a
 	// give-way of its link records (linkTransition).
 	olhTag []byte
+	// hold is a completion's hold of its upload, checked again around its head
+	// write; nil for any other write.
+	hold *completionHold
 }
 
 // headResult is what write_meta leaves behind.
@@ -671,6 +674,15 @@ func (s *Store) doWriteMeta(ctx context.Context, hw *headWrite, x *indexOp, st, 
 			return x.abandon(op.FromRADOS(err, op.ScopeObject))
 		}
 	}
+	if hw.hold != nil {
+		if err = hw.hold.checkBefore(ctx); err != nil {
+			return x.abandon(err)
+		}
+		if s.completedUpload(st, hw) {
+			// Another completion of the upload wrote st before this pass read it.
+			return s.cancelWrite(hw, x, radosclient.ErrCanceled)
+		}
+	}
 	epoch, err := ref.pool.Write(ctx, ref.oid, w, radosclient.OpFlagNone)
 	if err != nil {
 		if assumeNoent && !hw.nonAtomic && errors.Is(err, radosclient.ErrExists) {
@@ -683,6 +695,11 @@ func (s *Store) doWriteMeta(ctx context.Context, hw *headWrite, x *indexOp, st, 
 			return headResult{}, &headRefused{st: st, err: err}
 		}
 		return s.cancelWrite(hw, x, err)
+	}
+	if hw.hold != nil {
+		if err = hw.hold.check(ctx); err != nil {
+			return s.loseHold(ctx, hw, x, st, in, ref, epoch, err)
+		}
 	}
 	if st.Manifest != nil && !hw.keepTail {
 		s.completeAtomicModification(ctx, hw.rec, hw.key, st)
