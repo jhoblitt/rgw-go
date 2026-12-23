@@ -1,0 +1,1 @@
+{"v":2,"task":"T-gate","kind":"undepended","actor":"phase2-controller","reason":"the owner dropped F42, 2026-12-23","dependencies":["F42"],"parent":"bad0e3dc3882ecea05d984cccda7b571e23aee58"}
