@@ -37092,27 +37092,36 @@ Every new entry adds its row to this table, in document order.
     and an `IfExists` operator compares the empty value rather than
     holding on an absent key. A Deny conditioned `Null` `s3:x-amz-acl`
     `true`, written to refuse a write that names no canned ACL, refuses
-    none of these requests. Whether Amazon S3 adds the key for a request
-    that sends no header is not verified here.
+    none of these requests. An Allow on the key's presence, `StringLike`
+    `s3:x-amz-acl` `*` on both releases and `Null` `s3:x-amz-acl` `false` on
+    Tentacle, holds for them, and a running radosgw serves the PutObject.
+    Whether Amazon S3 adds the key for a request that sends no header is not
+    verified here.
 - **Releases:** v19.2.7 and v20.2.4; older releases not checked.
 - **rgw-go:** adds the empty key where radosgw does, the s3:PutObject check
   of PutObject and the s3:PutObjectAcl,
-  s3:PutObjectVersionAcl and s3:PutBucketAcl checks, and judges an Allow
-  with it, as radosgw does, but a Deny both with it and without it,
-  refusing if it holds either way (`policy.Env.MarkUnsent`,
-  `policy.Statement.EvalConditions`; `docs/differences.md`, "CopyObject and
+  s3:PutObjectVersionAcl and s3:PutBucketAcl checks, and judges a statement
+  both with it and without it: a Deny refuses if it holds either way, and an
+  Allow grants only if each of its conditions holds both ways
+  (`policy.Env.MarkUnsent`, `policy.Statement.EvalConditions`,
+  `policy.Condition.EvalFor`; `docs/differences.md`, "CopyObject and
   CreateMultipartUpload evaluate s3:PutObject with the keys of the ACL and
-  the tags they set"). It judges a request that sends `x-amz-acl` empty,
-  whose canned ACL is empty too, the same way. So it does not reproduce the
-  Deny's failure; a CopyObject or a CreateMultipartUpload that sends no
-  `x-amz-acl`, or sends it empty, has no such key, as on radosgw, and an
+  the tags they set" and "An Allow's condition on an ACL header the request
+  does not send holds only where it holds without the key"). It judges a
+  request that sends `x-amz-acl` empty, whose canned ACL is empty too, the
+  same way. So it reproduces neither the Deny's failure nor the Allow's; a
+  CopyObject or a CreateMultipartUpload that sends no `x-amz-acl`, or sends it
+  empty, has no such key, as on radosgw, and an
   UploadPart or an UploadPartCopy, which refuses the header, has none
   (`docs/differences.md`, "UploadPart and UploadPartCopy take no ACL
   header").
 - **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 task S13's review, 2026-11-20, checking which keys a
   write that sends no ACL header carries; derived from the source, then
-  reproduced on a running radosgw at both releases.
+  reproduced on a running radosgw at both releases. The Allow's side: task
+  S31, 2026-12-22, reproduced by its s3-tests
+  `test_bucket_policy_allow_stringlike_put_obj_no_acl` on both releases and
+  `test_bucket_policy_allow_null_false_put_obj_no_acl` on v20.2.4.
 
 ## radosgw's CopyObject stores an x-amz-tagging header it does not validate
 

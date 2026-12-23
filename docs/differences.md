@@ -8332,11 +8332,13 @@ rgw-go does the following.
   Amazon S3's answer would grant a request that a radosgw serving the same
   zone refuses, so an Allow guarded by a negated operator on an absent key
   grants nothing, as on radosgw. Where radosgw adds `s3:x-amz-acl` empty for
-  a request that sends no `x-amz-acl`, a Deny is also judged without that
-  key, and an Allow only with it, but for a part, whose check holds no such key
-  for either ("UploadPart and UploadPartCopy take no ACL header"; "CopyObject and CreateMultipartUpload
-  evaluate s3:PutObject with the keys of the ACL and the tags they set",
-  below).
+  a request that sends no `x-amz-acl`, a statement is also judged without that
+  key: a Deny refuses where it holds either way, and an Allow grants only where
+  it holds both ways ("An Allow's condition on an ACL header the request does
+  not send holds only where it holds without the key", below). A part's check
+  holds no such key for either ("UploadPart and UploadPartCopy take no ACL
+  header"; "CopyObject and CreateMultipartUpload evaluate s3:PutObject with the
+  keys of the ACL and the tags they set", below).
 
   A Deny whose negated operator names a key rgw-go does not set refuses
   every request the statement covers, where radosgw serves them all: the key
@@ -8411,6 +8413,63 @@ rgw-go does the following.
   Tentacle's. Whether a policy is public does not change: a `Null` never
   limits a grant (`policy.Policy.IsPublic`), so an Allow to everyone under one
   is still public, also where it grants nothing.
+- **An Allow's condition on an ACL header the request does not send holds only
+  where it holds without the key.** radosgw adds `s3:x-amz-acl` empty to the
+  check of a PutObject, or of an operation that sets an ACL, that sends no
+  `x-amz-acl` (docs/ceph-upstream-bugs.md, "[radosgw adds an empty s3:x-amz-acl
+  key to a PutObject that sends no
+  x-amz-acl](ceph-upstream-bugs.md#radosgw-adds-an-empty-s3x-amz-acl-key-to-a-putobject-that-sends-no-x-amz-acl)"),
+  so an Allow written for writes that name an ACL grants the ones that name
+  none: under `StringLike` `s3:x-amz-acl` `*` on both releases, and under
+  `Null` `false` on Tentacle. rgw-go refuses them, 403 AccessDenied. A
+  condition of a statement that allows, in a bucket or an identity policy,
+  holds on such a key only where radosgw's evaluation of the empty value holds
+  and Amazon S3's of an absent key does too (`policy.Condition.EvalFor`). The
+  key is one the request does not send, or sends setting nothing: an empty
+  `x-amz-acl`, or a grant header that names no grantee, an empty one or one of
+  commas alone (`policy.Env.MarkUnsent`). A key the request sets is judged as
+  before.
+
+  The IAM User Guide says what each operator answers on an absent key:
+  - A negated operator holds: "If the policy condition requires that the key is
+    *not* matched, such as `StringNotLike` or `ArnNotLike`, and the right key is
+    not present, the condition is *true*"
+    ([reference_policies_elements_condition_operators.md:10](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_elements_condition_operators.md?plain=1#L10)).
+    So under an Allow on `StringNotEquals` `s3:x-amz-acl` `public-read` a
+    PutObject that sends no ACL is served, as on radosgw.
+  - An `IfExists` form holds: "If the key is not present, evaluate the condition
+    element as true"
+    ([:330](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_elements_condition_operators.md?plain=1#L330)).
+  - A `ForAllValues` operator holds: "It also returns true if there are no keys
+    in the request"
+    ([reference_policies_multi-value-conditions.md:49](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_multi-value-conditions.md?plain=1#L49)).
+  - `Null` holds for `true`, "the key doesn't exist"
+    ([reference_policies_elements_condition_operators.md:394](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_elements_condition_operators.md?plain=1#L394)).
+    radosgw's holds on the empty key only for a value that asks for the key's
+    presence, so an Allow's `Null` on such a key never holds.
+  - Every other operator does not: "the values do not match and the condition is
+    *false*" ([:10](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_elements_condition_operators.md?plain=1#L10)).
+    So one on the empty string itself, `StringEquals` `s3:x-amz-acl` `""`, no
+    longer grants the write that sends no ACL, which both radosgw's serve. A
+    policy that lists the empty string for that purpose grants it with
+    `StringEqualsIfExists`, or in a statement of its own under
+    `StringNotLike` `?*`.
+
+  The guide gives a condition with an empty list of values no meaning. rgw-go
+  chooses that one does not hold on such a key, whatever its operator. A policy
+  variable that names such a key, `${s3:x-amz-acl}`, has no value: "There is no
+  equal or like value"
+  ([reference_policies_variables.md:242](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_variables.md?plain=1#L242)),
+  so a positive operator that compares another key with it does not hold, where
+  radosgw's holds for an empty value, and a negated one still does.
+
+  The rule only refuses. Where radosgw's evaluation of the empty value refuses
+  a write Amazon S3's would grant, rgw-go refuses it as before: a PutObject that
+  sends no ACL under an Allow on `StringEqualsIfExists` or
+  `ForAllValues:StringEquals` `bucket-owner-full-control`, or on `Null` `true`.
+  A CopyObject, a CreateMultipartUpload, a part and a completion that send no
+  ACL have no such key on rgw-go, so their answers do not change. Neither does
+  any Deny's, nor whether a policy is public.
 - **A Deny's condition key names match whatever their case.** radosgw keeps
   a condition's key as the policy writes it
   ([rgw_iam_policy.cc:477-483](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L477-L483),
@@ -13456,22 +13515,23 @@ does the following.
   s3:PutObjectAcl check of an object
   write that sets its ACL by grant headers alone, and the s3:PutObjectAcl,
   s3:PutObjectVersionAcl and s3:PutBucketAcl checks of the ACL operations,
-  which may set their ACL by the body. On those checks an Allow is judged as
-  radosgw judges it, with the empty key, and a Deny is judged both with the
-  empty key and without it, and refuses if it holds either way
+  which may set their ACL by the body. On those checks a statement is judged
+  both with the empty key and without it: a Deny refuses if it holds either
+  way, and an Allow grants only if each of its conditions holds both ways ("An
+  Allow's condition on an ACL header the request does not send holds only where
+  it holds without the key", above)
   (`policy.Env.MarkUnsent`, `policy.Statement.EvalConditions`). So a Deny
   conditioned `Null` `s3:x-amz-acl` `true`, or `StringEqualsIfExists`
   `s3:x-amz-acl` `public-read`, refuses with 403 AccessDenied such a request
   that sends no `x-amz-acl`, an ACL operation that sets its ACL by its body
-  among them, where radosgw serves it; every Allow is judged on radosgw's keys
-  alone. A request that sends `x-amz-acl` empty is judged as one that sends
+  among them, where radosgw serves it. A request that sends `x-amz-acl` empty is judged as one that sends
   none, as its canned ACL is empty either way
   ([rgw_rest_s3.cc:5050-5052](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L5050-L5052),
   [rgw_rest_s3.cc:5580-5582](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L5580-L5582)),
   and so is a grant header that names no grantee as the write parses it, an
   empty one or one of commas alone such as `,`, which grants nothing, though
-  radosgw adds its key as sent (`acl.NamesNoGrantee`): an Allow is judged with
-  the key, a Deny with it and without it. So a Deny conditioned `Null`
+  radosgw adds its key as sent (`acl.NamesNoGrantee`): a statement is judged
+  with the key and without it. So a Deny conditioned `Null`
   `s3:x-amz-grant-read` `true` refuses a write that sends such an
   `x-amz-grant-read`, where radosgw serves it, as it refuses one that sends
   none; on the s3:PutObjectAcl check, which a write makes for any grant

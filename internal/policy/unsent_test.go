@@ -55,9 +55,12 @@ var _ = Describe("a key radosgw adds for a header the request does not send", fu
 				Expect(judge(statement("Deny", both), unsent())).To(Equal(policy.Pass))
 			})
 
-			It("judges an Allow with the key alone, as radosgw does", func() {
+			It("judges an Allow with the key and without it, and grants where both hold", func() {
 				Expect(judge(statement("Allow", `{"StringNotEquals": {"s3:x-amz-acl": "public-read"}}`), unsent())).
-					To(Equal(policy.Allow), "a negated operator over the empty value")
+					To(Equal(policy.Allow), "a negated operator, over the empty value and on an absent key")
+				Expect(judge(statement("Allow", `{"StringLike": {"s3:x-amz-acl": "*"}}`), unsent())).
+					To(Equal(policy.Pass), "a pattern the empty value matches and an absent key does not")
+				Expect(judge(statement("Allow", `{"StringLike": {"s3:x-amz-acl": "*"}}`), sent())).To(Equal(policy.Allow), "unmarked")
 				Expect(judge(statement("Allow", `{"Null": {"s3:x-amz-acl": "true"}}`), unsent())).
 					To(Equal(policy.Pass), "Null true over a present key")
 			})
