@@ -111,23 +111,36 @@ func lowerASCII(s string) string {
 // the anonymous user is NoSuchUser without a read, and a uid object
 // that does not decode or names another user is radosgw's -EIO.
 func (s *Store) GetUser(ctx context.Context, id meta.UserID) (*op.UserRecord, error) {
+	rec, _, err := s.readUser(ctx, id, false)
+	return rec, err
+}
+
+// getUserUncached is GetUser past the metadata cache, which it leaves alone.
+func (s *Store) getUserUncached(ctx context.Context, id meta.UserID) (*op.UserRecord, error) {
+	rec, _, err := s.readUser(ctx, id, true)
+	return rec, err
+}
+
+// readUser is GetUser, past the metadata cache when past is set, with the
+// version RADOS keeps for the uid object then.
+func (s *Store) readUser(ctx context.Context, id meta.UserID, past bool) (*op.UserRecord, uint64, error) {
 	if id.ID == op.AnonymousUserID {
-		return nil, fmt.Errorf("user %s: %w", id, op.ErrNoSuchUser)
+		return nil, 0, fmt.Errorf("user %s: %w", id, op.ErrNoSuchUser)
 	}
 	v := &objv{}
-	res, err := s.sysobj.read(ctx, s.userObj(id), readParams{data: true, attrs: true, meta: true, objv: v})
+	res, err := s.sysobj.read(ctx, s.userObj(id), readParams{data: true, attrs: true, meta: true, objv: v, past: past})
 	if err != nil {
-		return nil, mapUserErr(err)
+		return nil, 0, mapUserErr(err)
 	}
 	d := denc.NewDecoder(res.data)
 	uo := meta.DecodeUserObject(d)
 	if err := d.Err(); err != nil {
-		return nil, fmt.Errorf("%w: decoding user %s: %w", op.ErrInternalError, id, err)
+		return nil, 0, fmt.Errorf("%w: decoding user %s: %w", op.ErrInternalError, id, err)
 	}
 	if meta.ParseUserID(string(uo.UID)) != id {
-		return nil, fmt.Errorf("%w: the object of user %s names %q", op.ErrInternalError, id, uo.UID)
+		return nil, 0, fmt.Errorf("%w: the object of user %s names %q", op.ErrInternalError, id, uo.UID)
 	}
-	return &op.UserRecord{Info: uo.Info, Attrs: res.attrs, Version: v.read, Mtime: res.mtime}, nil
+	return &op.UserRecord{Info: uo.Info, Attrs: res.attrs, Version: v.read, Mtime: res.mtime}, res.rados, nil
 }
 
 // GetUserByAccessKey implements op.UserStore through the access key's index
@@ -201,8 +214,9 @@ func activeKeys(m map[string]meta.AccessKey) map[string]bool {
 // key holder index (claimKey), a key the write gains being refused where
 // another user holds it, and a new email's index object is claimed
 // (claimEmail); after the indexes, each key the stored record held that the
-// new one drops is released (releaseKey). A write that fails after a claim
-// leaves the claim, which names the user and is its own to a retry.
+// new one drops is released (releaseIndex). A write that fails after a claim
+// leaves the claim, which names the user and is its own to a retry, unless
+// the user is gone (releaseRemoved).
 func (s *Store) PutUser(ctx context.Context, rec *op.UserRecord, opts op.PutUserOptions) error {
 	id := rec.Info.UserID
 	var old *meta.UserInfo
@@ -268,6 +282,9 @@ func (s *Store) PutUser(ctx context.Context, rec *op.UserRecord, opts op.PutUser
 	data := encodeAt(meta.UserObject{UID: meta.UID(id.String()), Info: rec.Info}, s.release)
 	mtime, err := s.sysobj.write(ctx, s.userObj(id), data, rec.Attrs, opts.Exclusive, opts.Mtime, v)
 	if err != nil {
+		if errors.Is(err, radosclient.ErrCanceled) {
+			s.releaseRemoved(ctx, rec.Info)
+		}
 		return mapUserErr(err)
 	}
 	rec.Version, rec.Mtime = v.read, mtime
@@ -284,7 +301,14 @@ func (s *Store) PutUser(ctx context.Context, rec *op.UserRecord, opts op.PutUser
 	// claimed before the uid object, and is written here only over another
 	// user's, as opts.SharedEmail lets.
 	link := encodeAt(meta.UID(id.String()), s.release)
+	indexed := overwriteEmail != nil
+	defer func() {
+		if indexed {
+			s.releaseRemoved(ctx, rec.Info)
+		}
+	}()
 	putIndex := func(o sysObj) error {
+		indexed = true
 		if _, err := s.sysobj.write(ctx, o, link, nil, opts.Exclusive, time.Time{}, nil); err != nil {
 			return mapUserErr(err)
 		}
@@ -319,15 +343,8 @@ func (s *Store) PutUser(ctx context.Context, rec *op.UserRecord, opts op.PutUser
 		}
 	}
 	if old != nil {
-		if err := s.removeOldIndexes(ctx, *old, rec.Info); err != nil {
+		if err := s.releaseOld(ctx, *old, rec.Info, false); err != nil {
 			return fail(err)
-		}
-		for key := range old.AccessKeys {
-			if _, kept := rec.Info.AccessKeys[key]; !kept {
-				if err := s.releaseKey(ctx, id, key); err != nil {
-					return fail(err)
-				}
-			}
 		}
 	}
 	return emailErr
@@ -356,10 +373,10 @@ var holderWalkPage = listPage
 // holds the key active, else the first stored user whose record holds the
 // key, active or not, read from every page of the user section. A user
 // radosgw or radosgw-admin wrote, or rgw-go wrote before the index, has no
-// entry, so a missing entry is no proof that no user holds the key; the
-// walk is one read per user. A user gone between the listing and its read,
-// or a key index entry naming a user that is gone, is skipped; any other
-// failure is returned, which refuses the key. No holder is ErrNoSuchUser.
+// entry, nor has one whose removal has not ended or failed, so a missing entry
+// is no proof that no user holds the key. A user gone between the listing and
+// its read, or a key index entry naming a user that is gone, is skipped; any
+// other failure is returned, which refuses the key. No holder is ErrNoSuchUser.
 func (s *Store) keyHolderOutsideIndex(ctx context.Context, key string, except meta.UserID) (meta.UserID, error) {
 	rec, err := s.userFromIndex(ctx, s.keyIndexObj(key))
 	switch {
@@ -427,7 +444,7 @@ func (s *Store) readHolder(ctx context.Context, o sysObj) (meta.UserID, meta.Obj
 }
 
 // createHolder creates a key holder entry naming user id exclusively, with
-// a version of its own for touchHolder and releaseKey to check.
+// a version of its own for touchHolder to check.
 func (s *Store) createHolder(ctx context.Context, o sysObj, id meta.UserID) error {
 	_, err := s.sysobj.write(ctx, o, encodeAt(meta.UID(id.String()), s.release), nil, true, time.Time{}, &objv{write: newWriteVersion()})
 	return err
@@ -533,7 +550,7 @@ func (s *Store) keepClaim(ctx context.Context, id meta.UserID, key string) {
 // again once the user is written, and creates it exclusively when a
 // release removed it since the claim: a release that read the entry before
 // the claim's touch removes it all the same. A created entry is checked
-// against the user read again past the cache, and released as releaseKey
+// against the user read again past the cache, and released as releaseIndex
 // releases one when a later write of the user has dropped the key since,
 // whose release this create came after. An entry naming
 // another user, which claimed the id in between, is logged; the write
@@ -566,42 +583,58 @@ func (s *Store) recheckClaim(ctx context.Context, id meta.UserID, key string) {
 // releaseDropped releases key's entry, which recheckClaim created for
 // user id, when the user, read past the cache, no longer holds the key.
 func (s *Store) releaseDropped(ctx context.Context, id meta.UserID, key string) error {
-	uo := s.userObj(id)
-	s.sysobj.cache.invalidateRemove(normalName(uo.pool, uo.oid))
-	rec, err := s.GetUser(ctx, id)
-	switch {
-	case errors.Is(err, op.ErrNoSuchUser):
-		return s.releaseKey(ctx, id, key)
-	case err != nil:
+	rec, err := s.getUserUncached(ctx, id)
+	gone := errors.Is(err, op.ErrNoSuchUser)
+	if err != nil && !gone {
 		return err
 	}
-	if _, held := rec.Info.AccessKeys[key]; held {
-		return nil
+	if !gone {
+		if _, held := rec.Info.AccessKeys[key]; held {
+			return nil
+		}
 	}
-	return s.releaseKey(ctx, id, key)
+	return s.releaseIndex(ctx, s.keyHolderObj(key), id, gone)
 }
 
-// releaseKey removes key's holder entry while it names user id, under the
-// version read, so an entry a write of the user touched or created since
-// stays; an entry already gone, one naming another user, and one carrying
-// no version, which rgw-go never writes, stay as they are.
-func (s *Store) releaseKey(ctx context.Context, id meta.UserID, key string) error {
-	o := s.keyHolderObj(key)
-	holder, v, err := s.readHolder(ctx, o)
-	switch {
-	case errors.Is(err, op.ErrNoSuchUser):
-		return nil
-	case err != nil:
-		return err
-	case holder != id || v.Ver == 0:
-		return nil
+// releaseIndex removes o, the index object of an access key, a Swift key or an
+// email, or a key holder entry, while it names user id. Which user it names is
+// read past the cache and holds for the removal (removeIf), so one another
+// user or an account holds, or takes between the two, or one a write of the
+// user touched or created since, stays; a missing one is no failure, and one
+// that cannot be read or decoded is. With gone the user must be gone too, read
+// past the cache after o, so a user made again before that keeps it; one made
+// again between that read and the removal is what settleIndexes reads the user
+// once more for.
+// radosgw removes an index whoever it names (remove_old_indexes,
+// https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_user_rados.cc#L399-L443 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_user_rados.cc#L379-L423 at v20.2.4;
+// remove_user_info,
+// https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_user_rados.cc#L559-L590 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_user_rados.cc#L533-L564 at v20.2.4).
+func (s *Store) releaseIndex(ctx context.Context, o sysObj, id meta.UserID, gone bool) error {
+	err := s.sysobj.removeIf(ctx, o, func(data []byte) (bool, error) {
+		d := denc.NewDecoder(data)
+		uid := meta.DecodeUID(d)
+		if err := d.Err(); err != nil {
+			return false, fmt.Errorf("%w: decoding index %s: %w", op.ErrInternalError, s.sysobj.hidden.name(o.pool, o.oid), err)
+		}
+		owner := meta.ParseOwner(string(uid))
+		if owner.User == nil || *owner.User != id {
+			return false, nil
+		}
+		if gone {
+			_, err := s.getUserUncached(ctx, id)
+			if errors.Is(err, op.ErrNoSuchUser) {
+				return true, nil
+			}
+			return false, err
+		}
+		return true, nil
+	})
+	if err != nil {
+		return mapUserErr(err)
 	}
-	err = s.sysobj.remove(ctx, o, &objv{read: v})
-	switch {
-	case err == nil, errors.Is(err, radosclient.ErrNotFound), errors.Is(err, radosclient.ErrCanceled):
-		return nil
-	}
-	return mapUserErr(err)
+	return nil
 }
 
 // claimEmail creates a new email's index object for user id exclusively,
@@ -613,7 +646,7 @@ func (s *Store) releaseKey(ctx context.Context, id meta.UserID, key string) erro
 // dropped it from one about to hold it again. With shared, another user's
 // index is left for overwriteEmail to write over after the user, under the
 // version claimEmail returns. The index is written with a version of its
-// own, which releaseEmail removes it under. radosgw writes the index after
+// own, for overwriteEmail to check. radosgw writes the index after
 // the user, without a version, and exclusively only for an exclusive put.
 func (s *Store) claimEmail(ctx context.Context, id meta.UserID, email string, shared bool) (*meta.ObjVersion, error) {
 	o := s.emailIndexObj(email)
@@ -625,7 +658,7 @@ func (s *Store) claimEmail(ctx context.Context, id meta.UserID, email string, sh
 		if !errors.Is(err, radosclient.ErrExists) {
 			return nil, mapUserErr(err)
 		}
-		holder, v, err := s.readEmailIndex(ctx, o)
+		holder, v, err := s.readIndexOwner(ctx, o)
 		switch {
 		case errors.Is(err, op.ErrNoSuchUser):
 			continue
@@ -669,7 +702,7 @@ func (s *Store) overwriteEmail(ctx context.Context, id meta.UserID, email string
 		if !errors.Is(err, radosclient.ErrExists) {
 			return mapUserErr(err)
 		}
-		holder, hv, err := s.readEmailIndex(ctx, o)
+		holder, hv, err := s.readIndexOwner(ctx, o)
 		switch {
 		case errors.Is(err, op.ErrNoSuchUser):
 			continue
@@ -694,9 +727,9 @@ func (s *Store) createEmailIndex(ctx context.Context, o sysObj, id meta.UserID) 
 	return err
 }
 
-// readEmailIndex is the owner the index object o names, read past the
+// readIndexOwner is the owner the index object o names, read past the
 // cache, and the version it was read at. A missing index is ErrNoSuchUser.
-func (s *Store) readEmailIndex(ctx context.Context, o sysObj) (meta.Owner, meta.ObjVersion, error) {
+func (s *Store) readIndexOwner(ctx context.Context, o sysObj) (meta.Owner, meta.ObjVersion, error) {
 	s.sysobj.cache.invalidateRemove(normalName(o.pool, o.oid))
 	v := &objv{}
 	res, err := s.sysobj.read(ctx, o, readParams{data: true, objv: v})
@@ -730,146 +763,195 @@ func (s *Store) checkKeys(ctx context.Context, id meta.UserID, keys map[string]m
 	return nil
 }
 
-// removeIndex removes an index object; one already gone is no failure.
-func (s *Store) removeIndex(ctx context.Context, o sysObj) error {
-	if err := s.sysobj.remove(ctx, o, nil); err != nil && !errors.Is(err, radosclient.ErrNotFound) {
-		return mapUserErr(err)
-	}
-	return nil
-}
-
-// releaseEmail removes email's index object while it names user id, under
-// the version read, so an index another user sharing the email, or an
-// account, holds, or one written over since the read, stays. An index
-// without a version, which radosgw writes, is removed once it is read to
-// name the user, as radosgw removes it. A missing index is no failure.
-// radosgw removes the index whoever it names (remove_old_indexes,
-// https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/services/svc_user_rados.cc#L415-L417;
-// remove_user_info,
-// https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/services/svc_user_rados.cc#L584-L590).
-func (s *Store) releaseEmail(ctx context.Context, id meta.UserID, email string) error {
-	o := s.emailIndexObj(email)
-	v := &objv{}
-	res, err := s.sysobj.read(ctx, o, readParams{data: true, objv: v})
-	if err != nil {
-		if err = mapUserErr(err); errors.Is(err, op.ErrNoSuchUser) {
-			return nil
-		}
-		return err
-	}
-	d := denc.NewDecoder(res.data)
-	uid := meta.DecodeUID(d)
-	if d.Err() != nil {
-		return fmt.Errorf("%w: decoding index %s: %w", op.ErrInternalError, s.sysobj.hidden.name(o.pool, o.oid), d.Err())
-	}
-	if owner := meta.ParseOwner(string(uid)); owner.User == nil || *owner.User != id {
-		return nil
-	}
-	err = s.sysobj.remove(ctx, o, &objv{read: v.read})
-	switch {
-	case err == nil, errors.Is(err, radosclient.ErrNotFound), errors.Is(err, radosclient.ErrCanceled):
-		return nil
-	}
-	return mapUserErr(err)
-}
-
-// removeOldIndexes is PutOperation::remove_old_indexes
-// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/services/svc_user_rados.cc#L399-L443):
-// the indexes of the old record that the new one no longer has, the email's
-// through releaseEmail. radosgw names an access key's index by the key's own
-// id when it removes one (remove_key_index,
+// releaseOld releases what old holds and cur does not: the indexes
+// PutOperation::remove_old_indexes removes, the email's, each S3 key's and
+// each Swift key's no longer active
+// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/services/svc_user_rados.cc#L399-L443),
+// then the holder entry of each access key cur drops, each while it names the
+// user, and with gone only once the user is gone (releaseIndex). A failure
+// does not keep the rest, a key given up among it, and is returned once they
+// have been released; only the end of ctx stops it. radosgw names an access
+// key's index by the key's own id when it removes one (remove_key_index,
 // https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/services/svc_user_rados.cc#L513-L520),
 // and by its map key when it writes one.
-func (s *Store) removeOldIndexes(ctx context.Context, old, cur meta.UserInfo) error {
+func (s *Store) releaseOld(ctx context.Context, old, cur meta.UserInfo, gone bool) error {
+	var drop []sysObj
 	if old.Email != "" && lowerASCII(old.Email) != lowerASCII(cur.Email) {
-		if err := s.releaseEmail(ctx, old.UserID, old.Email); err != nil {
-			return err
-		}
+		drop = append(drop, s.emailIndexObj(old.Email))
 	}
 	curKeys, curSwift := activeKeys(cur.AccessKeys), activeKeys(cur.SwiftKeys)
-	for id, k := range old.AccessKeys {
-		if k.Active && !curKeys[id] {
-			if err := s.removeIndex(ctx, s.keyIndexObj(k.ID)); err != nil {
-				return err
-			}
+	for _, key := range slices.Sorted(maps.Keys(activeKeys(old.AccessKeys))) {
+		if !curKeys[key] {
+			drop = append(drop, s.keyIndexObj(old.AccessKeys[key].ID))
 		}
 	}
-	for name := range activeKeys(old.SwiftKeys) {
+	for _, name := range slices.Sorted(maps.Keys(activeKeys(old.SwiftKeys))) {
 		if !curSwift[name] {
-			if err := s.removeIndex(ctx, s.swiftIndexObj(name)); err != nil {
-				return err
-			}
+			drop = append(drop, s.swiftIndexObj(name))
 		}
 	}
-	return nil
+	for _, key := range slices.Sorted(maps.Keys(old.AccessKeys)) {
+		if _, kept := cur.AccessKeys[key]; !kept {
+			drop = append(drop, s.keyHolderObj(key))
+		}
+	}
+	var failed error
+	for _, o := range drop {
+		failed = errors.Join(failed, s.releaseIndex(ctx, o, old.UserID, gone))
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return failed
+}
+
+// releaseRemoved releases what a write of a user claimed or indexed, written
+// being its record, when the user is gone: a removal that ran meanwhile may
+// have ended before the claim or the index was there to release, which would
+// keep the key or the email from every other user for good. It is best effort,
+// and does not end with the client.
+func (s *Store) releaseRemoved(ctx context.Context, written meta.UserInfo) {
+	ctx = context.WithoutCancel(ctx)
+	if _, err := s.getUserUncached(ctx, written.UserID); errors.Is(err, op.ErrNoSuchUser) {
+		s.settleIndexes(ctx, written)
+	}
 }
 
 // RemoveUser implements op.UserStore as remove_user_info
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/services/svc_user_rados.cc#L551-L630;
 // v20.2.4
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_user_rados.cc#L526-L604):
-// the active keys' indexes, the email index and, for a user outside an
-// account, its bucket list go first, then the uid object, under rec's
-// version when its Ver is not 0, and last the user's entries in the key
-// holder index, which hold the keys until the user is gone. The account and
-// group unlinks it also makes
+// the indexes, the key holder entries and, for a user outside an account, its
+// bucket list go first, then the uid object. The account and group unlinks it
+// also makes
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/services/svc_user_rados.cc#L601-L622;
 // v20.2.4
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_user_rados.cc#L575-L596)
 // are the admin API's.
+//
+// The user is read past the cache before anything goes: one that is not at
+// rec's version, when its Ver is not 0, is refused with every key as it was,
+// and what goes is what that read holds, each index only while it names the
+// user. The uid object goes last, at the version read, since it is the one
+// list of what a removal that stopped between two steps left for the next.
+// Once it is gone, what a write of the user claimed or indexed meanwhile is
+// released (settleIndexes).
 //
 // radosgw takes a uid object that is gone, or whose version check fails,
 // for success (remove_uid_index,
 // https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/services/svc_user_rados.cc#L639;
 // v20.2.4
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_user_rados.cc#L614-L616);
-// RemoveUser reports the first as NoSuchUser and the second as
-// ConcurrentModification, by which time the indexes and the bucket list are
-// already gone, as they are in radosgw. A version check of a missing object
-// fails as one of a changed object does, so a failed check is told apart by
-// reading the object from RADOS.
+// RemoveUser reports the first as NoSuchUser and the second, a write of the
+// user since the read, as ConcurrentModification. That refuses the
+// removal once settleIndexes has put back the keys and the email of the user as
+// it now stands.
 func (s *Store) RemoveUser(ctx context.Context, rec *op.UserRecord) error {
-	info := rec.Info
-	for _, k := range info.AccessKeys {
-		if k.Active {
-			if err := s.removeIndex(ctx, s.keyIndexObj(k.ID)); err != nil {
-				return err
-			}
-		}
-	}
-	for name := range activeKeys(info.SwiftKeys) {
-		if err := s.removeIndex(ctx, s.swiftIndexObj(name)); err != nil {
-			return err
-		}
-	}
-	if info.Email != "" {
-		if err := s.releaseEmail(ctx, info.UserID, info.Email); err != nil {
-			return err
-		}
-	}
-	if info.AccountID == "" {
-		if err := s.removeIndex(ctx, s.ownerBucketsObj(meta.UserOwner(info.UserID))); err != nil {
-			return err
-		}
-	}
-	o := s.userObj(info.UserID)
-	var v *objv
-	if rec.Version.Ver != 0 {
-		v = &objv{read: rec.Version}
-	}
-	err := s.sysobj.remove(ctx, o, v)
-	if errors.Is(err, radosclient.ErrCanceled) && s.missing(ctx, o) {
-		return fmt.Errorf("removing user %s: %w", info.UserID, op.ErrNoSuchUser)
-	}
+	id := rec.Info.UserID
+	o := s.userObj(id)
+	cur, ver, err := s.readUser(ctx, id, true)
 	if err != nil {
+		return err
+	}
+	if rec.Version.Ver != 0 && cur.Version != rec.Version {
+		s.sysobj.cache.invalidateRemove(normalName(o.pool, o.oid))
+		return fmt.Errorf("removing user %s, written since it was read: %w", id, op.ErrConcurrentModification)
+	}
+	err = s.releaseOld(ctx, cur.Info, meta.UserInfo{}, false)
+	if err != nil {
+		return err
+	}
+	if cur.Info.AccountID == "" {
+		err = s.sysobj.remove(ctx, s.ownerBucketsObj(meta.UserOwner(id)), nil)
+		if err != nil && !errors.Is(err, radosclient.ErrNotFound) {
+			return mapUserErr(err)
+		}
+	}
+	err = s.sysobj.removeAt(ctx, o, ver)
+	refused := radosclient.ReplyVersion(err)
+	if err != nil && !refused {
 		return mapUserErr(err)
 	}
-	for _, key := range slices.Sorted(maps.Keys(info.AccessKeys)) {
-		if err := s.releaseKey(ctx, info.UserID, key); err != nil {
-			return err
+	gone := s.settleIndexes(ctx, cur.Info)
+	switch {
+	case !refused:
+		return nil
+	case gone:
+		return fmt.Errorf("removing user %s: %w", id, op.ErrNoSuchUser)
+	}
+	return fmt.Errorf("removing user %s, written meanwhile: %w", id, op.ErrConcurrentModification)
+}
+
+// settleRounds bounds the reads settleIndexes makes of a user that keeps
+// changing.
+const settleRounds = 4
+
+// settleIndexes makes the indexes and the key holder entries of a user agree
+// with the user as it now stands, whom a removal took those of taken from or a
+// write that found it gone left those of taken to, and reports whether the user
+// is gone. Those of a user that stands are created, each exclusively, so one
+// another holder took meanwhile stays, and is logged; those of one that is gone
+// are released (releaseOld). The user is read past the cache before each round,
+// and a round that finds it as the last did ends the work: a write or a removal
+// that lands while a round runs is settled by the next, and one that lands
+// after the last settles its own. It is best effort: a failure is logged, and
+// the user's next removal takes the rest. It does not end with the client.
+func (s *Store) settleIndexes(ctx context.Context, taken meta.UserInfo) (gone bool) {
+	ctx = context.WithoutCancel(ctx)
+	id := taken.UserID
+	failed := func(step string, err error) {
+		if err != nil {
+			slog.WarnContext(ctx, "settling a user's keys and email after a removal",
+				slog.String("user", id.String()), slog.String("step", step), slog.Any("error", err))
 		}
 	}
-	return nil
+	link := encodeAt(meta.UID(id.String()), s.release)
+	create := func(step string, o sysObj, v *objv) {
+		_, err := s.sysobj.write(ctx, o, link, nil, true, time.Time{}, v)
+		if errors.Is(err, radosclient.ErrExists) {
+			var holder meta.Owner
+			holder, _, err = s.readIndexOwner(ctx, o)
+			if err == nil && (holder.User == nil || *holder.User != id) {
+				err = fmt.Errorf("it names %s", holder)
+			}
+		}
+		failed(step, err)
+	}
+	var at uint64
+	for round := range settleRounds {
+		cur, ver, err := s.readUser(ctx, id, true)
+		gone = errors.Is(err, op.ErrNoSuchUser)
+		switch {
+		case err != nil && !gone:
+			failed("reading the user", err)
+			return false
+		case round > 0 && ver == at:
+			return gone
+		}
+		at = ver
+		if gone {
+			failed("releasing what a removed user held", s.releaseOld(ctx, taken, meta.UserInfo{}, true))
+			continue
+		}
+		for _, key := range slices.Sorted(maps.Keys(cur.Info.AccessKeys)) {
+			s.keepClaim(ctx, id, key)
+			if cur.Info.AccessKeys[key].Active {
+				create("an access key's index", s.keyIndexObj(key), nil)
+			}
+		}
+		for name := range activeKeys(cur.Info.SwiftKeys) {
+			create("a Swift key's index", s.swiftIndexObj(name), nil)
+		}
+		if cur.Info.Email != "" {
+			create("the email's index", s.emailIndexObj(cur.Info.Email), &objv{write: newWriteVersion()})
+		}
+		if round > 0 {
+			failed("releasing what the user dropped", s.releaseOld(ctx, taken, cur.Info, false))
+		}
+		taken = cur.Info
+	}
+	failed("reading the user", errors.New("it keeps changing"))
+	return gone
 }
 
 // missing reports whether a read of o from RADOS, past a cache entry that
@@ -878,7 +960,7 @@ func (s *Store) RemoveUser(ctx context.Context, rec *op.UserRecord) error {
 func (s *Store) missing(ctx context.Context, o sysObj) bool {
 	name := normalName(o.pool, o.oid)
 	s.sysobj.cache.invalidateRemove(name)
-	_, err := s.sysobj.readMiss(ctx, o, name, readParams{})
+	_, _, err := s.sysobj.readMiss(ctx, o, name, readParams{})
 	switch {
 	case errors.Is(err, radosclient.ErrNotFound):
 		return true

@@ -862,7 +862,7 @@ review and verified against the tree.
   users index clean where radosgw leaves entries behind.** On
   `/admin/user` create, info, modify and remove, rgw-go differs from
   radosgw's `RGWUser` paths (`driver/rados/rgw_user.cc` at v19.2.6 and
-  v20.2.4) in eight ways:
+  v20.2.4) in ten ways:
   - A failed read of a user, of the email index or of the access key
     index fails the request. radosgw's `RGWUser::init` and its duplicate
     checks count any failure as "no such user", so a RADOS error there
@@ -946,6 +946,54 @@ review and verified against the tree.
       .bucket.meta.<old name>:<bucket id>`, in the zone's `domain_root` pool and
       namespace, for a bucket without a tenant, and then a restart of the
       gateways. Nobody has run the `rados rm`.
+  - radosgw's user removal, and its write of a user that drops a key, delete
+    the index of each access key and Swift key of the record they were given,
+    a cached one it may be, whoever the index names
+    ([radosgw deletes an access key's index whoever it
+    names](ceph-upstream-bugs.md#radosgw-deletes-an-access-keys-index-whoever-it-names)).
+    rgw-go reads the user past the cache first and answers 409
+    ConcurrentModification, with every key as it was, when it is not the
+    version the removal began from. It deletes an index only while it names
+    the user, on the condition that it has not changed since that was read,
+    so a key id the user gave up and another user now holds keeps its index.
+
+    A write of the user that lands while its removal runs keeps the user and
+    answers the removal 409, where radosgw answers success and leaves the user
+    without its indexes. rgw-go then puts back the indexes and the key holder
+    entries of the user as that write left it. It logs an index it cannot
+    write, and one another user or an account has taken meanwhile, which stays
+    theirs. Between the two the user's keys do not authenticate.
+
+    Once the user is gone, the removal looks at each index and holder entry
+    again, since a write of the user may have made one after the removal took
+    it. So does a write that finds the user gone, when it is refused or once
+    it has written an index. Each is released only when the user, read past the
+    cache after it, is still gone, so a user made again keeps its keys. radosgw
+    leaves such an index behind.
+
+    The user goes last. A removal that stops or fails between two steps leaves
+    the user, and a second one finishes. Until then the keys whose index it
+    took do not authenticate, though the user still holds them and nobody else
+    can take their ids, and another user can take the email. A write of the user
+    does not bring them back; deactivating a key and activating it again does.
+
+    An index or a holder entry that cannot be read or decoded fails the
+    removal, 500 InternalError for one that does not decode, after it has taken
+    the rest, where radosgw deletes it unread. One that does not decode fails
+    every later removal too. The way out is to delete the object, then remove
+    the user again. In a default zone that is `rados -p default.rgw.meta -N
+    <namespace> rm <object>`:
+
+    - an access key's index: `users.keys`, the access key id;
+    - a key holder entry: `users.keys.rgw-go-key-holders`, the access key id;
+    - a Swift key's index: `users.swift`, `<uid>:<subuser>`;
+    - an email's index: `users.email`, the address in lower case.
+
+    The error names the first two by their kind and not by the key; `rados get`
+    of each of the user's finds the one that does not hold a user id. Without
+    `rados`, a request that takes the key or the email from the user answers 500
+    as well but is stored, and the user can then be removed. The object stays,
+    and refuses the key id or the email to every user until it is deleted.
   - radosgw writes a user's email index after the user, over whatever it
     holds unless the write is exclusive, so two concurrent writes giving
     one email to two users both store it and the index names the last, and
@@ -967,10 +1015,10 @@ review and verified against the tree.
     answers 409 whatever the option says, and a metadata put refuses
     another user's email whatever it says. The index is written with a
     version, and a user's removal or change of email removes it only while
-    it names that user, under the version read, where radosgw removes it
-    whoever it names; an index radosgw wrote, which has no version, is
-    removed once it is read to name the user. So a departing sharer never
-    removes another sharer's index or an account's, but it does leave the
+    it names that user and is as it was read, one radosgw wrote without a
+    version too, where radosgw removes it whoever it names. So a departing
+    sharer never removes another sharer's index or an account's, but it does
+    leave the
     other sharers unindexed when the index named it: they still hold the
     email, no lookup by email finds them, and an account created then may
     take the email, after which an account and a user hold it. The claim
@@ -1046,9 +1094,10 @@ review and verified against the tree.
     revocation, a suspension included, never fails or waits on the index,
     and a write that keeps a key, and a key removal, are never refused.
     Each key a write drops is released after the user is written, and a
-    removed user's keys once the user is gone; a release removes the entry
-    under the version it read, so a write of the user that moves or
-    creates the entry after the release read it keeps it. A write whose
+    removed user's keys just before the user goes, whose record refuses the
+    id to others until it has; a release reads the entry past the metadata
+    cache and removes it only as it read it, so a write of the user that moves
+    or creates the entry after the release read it keeps it. A write whose
     move lands before the release reads the entry does not: the release,
     of a write dropping the key, removes the entry the other write moved,
     and another user's claim, finding no entry and, before that write's
@@ -1079,15 +1128,16 @@ review and verified against the tree.
     gateway can give a held inactive id to a second user at any time, not
     only while an rgw-go write is between its lookup and its create, and
     writes no entry for it, after which both users hold the id. An entry is
-    never taken from the user it names, and never released on a failure: a
-    claim outlives a write that fails after it, whether the write stops or
-    answers an error, a lost race's 409 UserAlreadyExists or
+    never taken from the user it names, and never released on a failure while
+    that user is there: a claim outlives a write that fails after it, whether
+    the write stops or answers an error, a lost race's 409 UserAlreadyExists or
     ConcurrentModification and a failed index write among them, since a
-    release could not tell a failed write from one about to be retried. Such a write, a write that stops after the user and before its
-    releases, and a removal that stops before its releases, leave entries
-    naming a user that does not hold the key, and that key's id stays
+    release could not tell a failed write from one about to be retried. A
+    write refused with ConcurrentModification that finds the user gone releases
+    its claims. A write that fails otherwise, and one that stops after the user
+    and before its releases, leave entries naming a user that does not hold the key, and that key's id stays
     refused to every other user. A retry of a write that stopped before the
-    user completes it; an entry a failed write, a release or a removal left
+    user completes it; an entry a failed write or a release left
     stays until a write of that user holding the key and a later one
     dropping it, or a user created again under that id holding the key and
     then removed, frees it. radosgw and radosgw-admin never touch the

@@ -1,9 +1,7 @@
 package driver_test
 
 import (
-	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -31,6 +29,7 @@ var _ = Describe("UserStore", func() {
 		c = driver.NewCluster()
 		c.SetRequiredOSDRelease("squid")
 		c.RegisterClass("version", fakerados.VersionClass(), fakerados.VersionWriteMethods...)
+		c.RegisterClass("user", fakerados.UserClass(), fakerados.UserWriteMethods...)
 		seedRookZone(c, "ceph-objectstore", true)
 		var err error
 		s, err = driver.Open(ctx, c, conf(map[string]string{"rgw_zone": "ceph-objectstore"}), driver.Options{})
@@ -297,19 +296,19 @@ var _ = Describe("UserStore", func() {
 			Expect(object("users.uid", "alice")).To(BeNil())
 		})
 
-		It("refuses to remove a user changed since it was read, its indexes and bucket list already gone", func(ctx SpecContext) {
+		It("refuses to remove a user changed since it was read, its indexes and bucket list as they were", func(ctx SpecContext) {
 			rec := create(ctx, alice())
 			c.Put(rookMetaPool, "users.uid", "alice.buckets", nil)
 			stale := *rec
 			Expect(s.PutUser(ctx, rec, op.PutUserOptions{})).To(Succeed())
 			Expect(s.RemoveUser(ctx, &stale)).To(MatchError(op.ErrConcurrentModification))
-			Expect(object("users.uid", "alice")).NotTo(BeNil())
 			for _, o := range [][2]string{
+				{"users.uid", "alice"},
 				{"users.keys", "AKALICE"},
 				{"users.email", "alice@example.com"},
 				{"users.uid", "alice.buckets"},
 			} {
-				Expect(object(o[0], o[1])).To(BeNil(), "%s/%s goes first, svc_user_rados.cc:559-600", o[0], o[1])
+				Expect(object(o[0], o[1])).NotTo(BeNil(), "%s/%s", o[0], o[1])
 			}
 		})
 
@@ -347,23 +346,6 @@ var _ = Describe("UserStore", func() {
 			_, err = p.Write(ctx, "alice", wop, radosclient.OpFlagNone)
 			Expect(err).NotTo(HaveOccurred(), "removed without a notify, leaving the cache entry stale")
 			Expect(s.RemoveUser(ctx, rec)).To(MatchError(op.ErrNoSuchUser))
-		})
-
-		It("logs a read-back that fails and reports the change", func(ctx SpecContext) {
-			var logs bytes.Buffer
-			DeferCleanup(driver.CaptureLog(&logs))
-			rec := create(ctx, alice())
-			stale := *rec
-			Expect(s.PutUser(ctx, rec, op.PutUserOptions{})).To(Succeed())
-			rc := &recordingCluster{Cluster: c, readErrs: map[string]error{"alice": errors.New("read failed")}}
-			s2, err := driver.Open(ctx, rc, conf(map[string]string{"rgw_zone": "ceph-objectstore"}), driver.Options{})
-			Expect(err).NotTo(HaveOccurred())
-			DeferCleanup(s2.Close)
-			Expect(s2.RemoveUser(ctx, &stale)).To(MatchError(op.ErrConcurrentModification))
-			Expect(logs.String()).To(And(
-				ContainSubstring(`"msg":"reading back an object whose version check failed"`),
-				ContainSubstring("read failed"),
-			))
 		})
 	})
 

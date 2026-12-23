@@ -79,16 +79,17 @@ type UserStore interface {
 	// written, so of two writes giving one key id to two users one fails, and
 	// a key the record drops is released after.
 	PutUser(ctx context.Context, rec *UserRecord, opts PutUserOptions) error
-	// RemoveUser removes the active access keys' and Swift keys' index
-	// objects, the email index and, for a user outside an account, the
-	// user's bucket list, then the user, in remove_user_info's order
-	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/services/svc_user_rados.cc#L551-L630 at v19.2.6,
-	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_user_rados.cc#L526-L604 at v20.2.4).
-	// The user's removal checks rec.Version only when its Ver is not 0. A
-	// missing user is ErrNoSuchUser and a changed one
-	// ErrConcurrentModification; on either, the indexes and the bucket list
-	// may already be gone. The user's access keys are released once the user
-	// is gone.
+	// RemoveUser removes the user's active access keys' and Swift keys' index
+	// objects, its email index, its claims of its access keys and, for a user
+	// outside an account, its bucket list, then the user (remove_user_info,
+	// https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/services/svc_user_rados.cc#L551-L630 at v19.2.6,
+	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_user_rados.cc#L526-L604 at v20.2.4),
+	// each index only while it names the user. What the user holds is the
+	// store's own, not rec's or a cache's. A missing user is ErrNoSuchUser, and
+	// one not at rec.Version, when its Ver is not 0, or written while the
+	// removal runs, ErrConcurrentModification with the user's keys left
+	// working. On any other error the user is still there, without the keys
+	// already removed, and a second removal finishes.
 	RemoveUser(ctx context.Context, rec *UserRecord) error
 	// FindKeyHolder returns the user holding the access key id among its
 	// keys, active or not: the user PutUser claimed it for, else, a store

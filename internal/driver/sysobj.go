@@ -88,13 +88,15 @@ type readParams struct {
 }
 
 // readResult is what a read returns: each part only when readParams asked
-// for it, the size and mtime with meta and the version with objv.
+// for it, the size and mtime with meta and the version with objv. rados is
+// the version RADOS keeps for the object, 0 for a read the cache served.
 type readResult struct {
 	data    []byte
 	attrs   map[string][]byte
 	size    uint64
 	mtime   time.Time
 	version meta.ObjVersion
+	rados   uint64
 }
 
 // read is RGWSI_SysObj_Cache::read over RGWSI_SysObj_Core::read
@@ -121,7 +123,7 @@ func (s *sysobjs) read(ctx context.Context, o sysObj, p readParams) (readResult,
 	if p.objv != nil {
 		mask |= meta.CacheFlagObjVersion
 	}
-	info, err := cacheInfo{}, errCacheMiss
+	info, ver, err := cacheInfo{}, uint64(0), errCacheMiss
 	if !p.past {
 		info, err = s.cache.get(name, mask)
 	}
@@ -129,11 +131,11 @@ func (s *sysobjs) read(ctx context.Context, o sysObj, p readParams) (readResult,
 	case errors.Is(err, errNegativeEntry):
 		return readResult{}, fmt.Errorf("reading %s: %w", s.hidden.name(o.pool, o.oid), err)
 	case err != nil:
-		if info, err = s.readMiss(ctx, o, name, p); err != nil {
+		if info, ver, err = s.readMiss(ctx, o, name, p); err != nil {
 			return readResult{}, err
 		}
 	}
-	var res readResult
+	res := readResult{rados: ver}
 	if p.data {
 		res.data = info.data
 	}
@@ -154,36 +156,38 @@ func (s *sysobjs) read(ctx context.Context, o sysObj, p readParams) (readResult,
 }
 
 // readMiss reads o from RADOS and, but for a read past the cache, caches what
-// it read, a missing object as a negative entry; radosgw caches no other failure
+// it read, a missing object as a negative entry; it returns the version RADOS
+// keeps for the object too. radosgw caches no other failure
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/services/svc_sys_obj_cache.cc#L200-L205).
-func (s *sysobjs) readMiss(ctx context.Context, o sysObj, name string, p readParams) (cacheInfo, error) {
+func (s *sysobjs) readMiss(ctx context.Context, o sysObj, name string, p readParams) (cacheInfo, uint64, error) {
 	pool, err := s.pools.get(ctx, o.pool)
 	if err != nil {
-		return cacheInfo{}, err
+		return cacheInfo{}, 0, err
 	}
-	info, err := s.readRADOS(ctx, pool, o.oid, p)
+	info, ver, err := s.readRADOS(ctx, pool, o.oid, p)
 	if err != nil {
 		if errors.Is(err, radosclient.ErrNotFound) && !p.past {
 			s.cache.put(name, cacheInfo{status: -int32(syscall.ENOENT)})
 		}
-		return cacheInfo{}, fmt.Errorf("reading %s: %w", s.hidden.name(o.pool, o.oid), s.hidden.hide(o.pool, err))
+		return cacheInfo{}, 0, fmt.Errorf("reading %s: %w", s.hidden.name(o.pool, o.oid), s.hidden.hide(o.pool, err))
 	}
 	if !p.past {
 		s.cache.put(name, info)
 	}
-	return info, nil
+	return info, ver, nil
 }
 
 // readRADOS reads oid in one op: the tracker's check and read, the data
 // when p asks for it, the stat and every xattr. An object larger than the
-// read's buffer is read again whole at the size the stat reported.
-func (s *sysobjs) readRADOS(ctx context.Context, pool radosclient.Pool, oid string, p readParams) (cacheInfo, error) {
+// read's buffer is read again whole at the size the stat reported. It returns
+// the version RADOS keeps for the object too, which every write moves on.
+func (s *sysobjs) readRADOS(ctx context.Context, pool radosclient.Pool, oid string, p readParams) (cacheInfo, uint64, error) {
 	size := uint64(sysobjReadSize)
 	for range sysobjReadTries {
 		rop := radosclient.NewReadOp()
-		var ver *version.ReadResult
+		var objv *version.ReadResult
 		if p.objv != nil {
-			ver = p.objv.prepareRead(rop, s.release)
+			objv = p.objv.prepareRead(rop, s.release)
 		}
 		var data *radosclient.ReadResult
 		if p.data {
@@ -191,11 +195,12 @@ func (s *sysobjs) readRADOS(ctx context.Context, pool radosclient.Pool, oid stri
 		}
 		stat := rop.Stat()
 		xattrs := rop.GetXattrs()
-		if _, err := pool.Read(ctx, oid, rop, radosclient.OpFlagNone); err != nil {
-			return cacheInfo{}, err
+		ver, err := pool.Read(ctx, oid, rop, radosclient.OpFlagNone)
+		if err != nil {
+			return cacheInfo{}, 0, err
 		}
 		if err := errors.Join(stat.Err, xattrs.Err); err != nil {
-			return cacheInfo{}, err
+			return cacheInfo{}, 0, err
 		}
 		info := cacheInfo{
 			flags:  meta.CacheFlagXattrs | meta.CacheFlagMeta,
@@ -203,7 +208,7 @@ func (s *sysobjs) readRADOS(ctx context.Context, pool radosclient.Pool, oid stri
 		}
 		if data != nil {
 			if data.Err != nil {
-				return cacheInfo{}, data.Err
+				return cacheInfo{}, 0, data.Err
 			}
 			d := data.Data[:data.N]
 			if stat.Size > uint64(len(d)) {
@@ -213,17 +218,17 @@ func (s *sysobjs) readRADOS(ctx context.Context, pool radosclient.Pool, oid stri
 			info.flags |= meta.CacheFlagData
 			info.data = d
 		}
-		if ver != nil {
-			v, err := ver.Version()
+		if objv != nil {
+			v, err := objv.Version()
 			if err != nil {
-				return cacheInfo{}, err
+				return cacheInfo{}, 0, err
 			}
 			info.flags |= meta.CacheFlagObjVersion
 			info.version = fromCls(v)
 		}
-		return info, nil
+		return info, ver, nil
 	}
-	return cacheInfo{}, fmt.Errorf("object grew past each of %d reads", sysobjReadTries)
+	return cacheInfo{}, 0, fmt.Errorf("object grew past each of %d reads", sysobjReadTries)
 }
 
 // filterRGWAttrs is rgw_filter_attrset with RGW_ATTR_PREFIX
@@ -355,6 +360,47 @@ func (s *sysobjs) remove(ctx context.Context, o sysObj, v *objv) error {
 	}
 	s.invalidate(ctx, o, name)
 	return nil
+}
+
+// removeAt removes o, which a read found at version ver, in one op that
+// asserts it. That is the version RADOS keeps, which holds for an object that
+// carries no cls version too. One written or gone since fails with an error
+// radosclient.ReplyVersion takes. A failure drops the local entry.
+func (s *sysobjs) removeAt(ctx context.Context, o sysObj, ver uint64) error {
+	wop := radosclient.NewWriteOp()
+	wop.AssertVersion(ver)
+	wop.Remove()
+	name := normalName(o.pool, o.oid)
+	if err := s.run(ctx, o, wop); err != nil {
+		s.failed(ctx, o, name, err)
+		return fmt.Errorf("removing %s: %w", s.hidden.name(o.pool, o.oid), s.hidden.hide(o.pool, err))
+	}
+	s.invalidate(ctx, o, name)
+	return nil
+}
+
+// removeIf removes o, read past the cache, while mine, given its data, says
+// so. It is no failure when o is missing, not mine, or written since the read.
+// The local entry is dropped first, so a stale one does not outlive what the
+// read found.
+func (s *sysobjs) removeIf(ctx context.Context, o sysObj, mine func(data []byte) (bool, error)) error {
+	s.cache.invalidateRemove(normalName(o.pool, o.oid))
+	res, err := s.read(ctx, o, readParams{data: true, past: true})
+	switch {
+	case errors.Is(err, radosclient.ErrNotFound):
+		return nil
+	case err != nil:
+		return err
+	}
+	ok, err := mine(res.data)
+	if err != nil || !ok {
+		return err
+	}
+	err = s.removeAt(ctx, o, res.rados)
+	if radosclient.ReplyVersion(err) {
+		return nil
+	}
+	return err
 }
 
 // run runs wop on o.

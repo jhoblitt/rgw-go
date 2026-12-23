@@ -113,7 +113,7 @@ its checks against the source at a named tag.
 | [radosgw divides by zero writing with an rgw_obj_stripe_size of 0](#radosgw-divides-by-zero-writing-with-an-rgw_obj_stripe_size-of-0) | none | none | ✓ |
 | [cls_rgw's omap gc log loses an entry due in the same nanosecond as another](#cls_rgws-omap-gc-log-loses-an-entry-due-in-the-same-nanosecond-as-another) | none | none | ✓ |
 | [radosgw's tail stripe names go negative at stripe 2^31 and repeat at 2^32](#radosgws-tail-stripe-names-go-negative-at-stripe-231-and-repeat-at-232) | none | none | ✓ |
-| [radosgw's user removal reports success over a lost version race, leaving the user without its indexes](#radosgws-user-removal-reports-success-over-a-lost-version-race-leaving-the-user-without-its-indexes) | none | none | ✓ |
+| [radosgw's user removal reports success over a lost version race, leaving the user without its indexes](#radosgws-user-removal-reports-success-over-a-lost-version-race-leaving-the-user-without-its-indexes) | [#82447](https://tracker.ceph.com/issues/82447) | none | ✓ |
 | [radosgw's object stat ignores a data pool it cannot resolve](#radosgws-object-stat-ignores-a-data-pool-it-cannot-resolve) | none | none | ✓ |
 | [radosgw never finishes a GET on a zero rgw_get_obj_max_req_size](#radosgw-never-finishes-a-get-on-a-zero-rgw_get_obj_max_req_size) | none | none | ✓ |
 | [rados_nobjects_list_seek reports the position it was given, not the one it lands at](#rados_nobjects_list_seek-reports-the-position-it-was-given-not-the-one-it-lands-at) | none | none | ✓ |
@@ -251,7 +251,7 @@ its checks against the source at a named tag.
 | [radosgw holds a copy-source range's bounds in an off_t, so a bound past 2^63 reads as a suffix](#radosgw-holds-a-copy-source-ranges-bounds-in-an-off_t-so-a-bound-past-263-reads-as-a-suffix) | [#83776](https://tracker.ceph.com/issues/83776) | [ceph/ceph#74543](https://github.com/ceph/ceph/pull/74543) | ✓ |
 | [RGWOp::read_all_input ignores its allow_chunked argument](#rgwopread_all_input-ignores-its-allow_chunked-argument) | none | none | ✓ |
 | [Removing an account's root user leaves its name in the account's users index](#removing-an-accounts-root-user-leaves-its-name-in-the-accounts-users-index) | none | none | ✓ |
-| [radosgw cannot remove an account user whose users index entry is gone](#radosgw-cannot-remove-an-account-user-whose-users-index-entry-is-gone) | none | none | ✓ |
+| [radosgw cannot remove an account user whose users index entry is gone](#radosgw-cannot-remove-an-account-user-whose-users-index-entry-is-gone) | [#82447](https://tracker.ceph.com/issues/82447) | none | ✓ |
 | [radosgw's admin user info shows the Swift TempURL keys to a caller it withholds keys from](#radosgws-admin-user-info-shows-the-swift-tempurl-keys-to-a-caller-it-withholds-keys-from) | none | none | ✓ |
 | [A stale bucket list entry blocks a user's removal for good](#a-stale-bucket-list-entry-blocks-a-users-removal-for-good) | [#83804](https://tracker.ceph.com/issues/83804) | [ceph/ceph#74611](https://github.com/ceph/ceph/pull/74611) | ✓ |
 | [radosgw stores request credentials as object attrs](#radosgw-stores-request-credentials-as-object-attrs) | [#65460](https://tracker.ceph.com/issues/65460) | [ceph/ceph#63794](https://github.com/ceph/ceph/pull/63794), [ceph/ceph#69277](https://github.com/ceph/ceph/pull/69277) |  |
@@ -663,6 +663,7 @@ its checks against the source at a named tag.
 | [Tentacle's blocking bucket-index calls can hang or crash radosgw-admin and radosgw](#tentacles-blocking-bucket-index-calls-can-hang-or-crash-radosgw-admin-and-radosgw) | [#84497](https://tracker.ceph.com/issues/84497) | [ceph/ceph#75388](https://github.com/ceph/ceph/pull/75388) |  |
 | [radosgw removes a bucket's index when a metadata put fails to initialize one shard](#radosgw-removes-a-buckets-index-when-a-metadata-put-fails-to-initialize-one-shard) | none | none | ✓ |
 | [radosgw's key create answers success on a retry though the key was never indexed](#radosgws-key-create-answers-success-on-a-retry-though-the-key-was-never-indexed) | none | none | ✓ |
+| [radosgw deletes an access key's index whoever it names](#radosgw-deletes-an-access-keys-index-whoever-it-names) | none | none | ✓ |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -5202,7 +5203,7 @@ Every new entry adds its row to this table, in document order.
   409 EmailExists and writes nothing, whatever `rgw_user_unique_email`
   says, in the RADOS driver (`claimEmail`, `internal/driver/user.go`) and
   the memstore alike; a user's removal or change of email removes the
-  index only while it names that user (`releaseEmail`; `docs/differences.md`,
+  index only while it names that user (`releaseIndex`; `docs/differences.md`,
   "The admin user routes answer store failures, and keep the account users
   index clean where radosgw leaves entries behind"). The RADOS driver's
   account removal deletes the email entry only while it names the account,
@@ -5694,7 +5695,11 @@ Every new entry adds its row to this table, in document order.
 
 ## radosgw's user removal reports success over a lost version race, leaving the user without its indexes
 
-- **Kind:** defect. Unreproduced: derived from the source.
+- **Kind:** defect. Reproduced on radosgw v20.2.4 on a single-zone cluster: a
+  removal sent together with a modify of the user left the user without its key
+  index in 200 of 200 attempts
+  ([#82447](https://tracker.ceph.com/issues/82447)). The lost bucket list is
+  derived from the source.
 - **Evidence:** paths are under `src/rgw/`; each pair of lines below is
   v19.2.6's, then v20.2.4's.
   - `RGWSI_User_RADOS::remove_user_info` first removes the user's active
@@ -5741,16 +5746,16 @@ Every new entry adds its row to this table, in document order.
     (`driver/rados/rgw_user.cc:1956-1983`, `:1962-1989`). The bucket is left
     owned by a deleted user.
 - **Releases:** checked at v19.2.6 and v20.2.4; older releases not checked.
-- **rgw-go:** keeps radosgw's order, so a lost race leaves the same state.
-  `RemoveUser` (`internal/driver/user.go`) reports the race instead of
-  success: ConcurrentModification when the user changed, NoSuchUser when it
-  is gone. Whether the admin API's user removal passes either error on to
-  the client is decided with that op.
-- **Upstream:** none for this defect. A prior-art search on 2026-10-02 found
-  no issue or fix PR; it is unfiled while filing is paused.
+- **rgw-go:** does not reproduce it. `RemoveUser` (`internal/driver/user.go`)
+  reads the user from RADOS first and refuses one that changed,
+  ConcurrentModification, before it removes anything. When a write lands after
+  that read it answers the same and puts the indexes back, though not the bucket
+  list. A user that is gone is NoSuchUser.
+- **Upstream:** [#82447](https://tracker.ceph.com/issues/82447), ours, New on
+  2026-12-23. No fix PR.
 - **Found:** phase 1 metadata plane (unit M, Task 4), 2026-10-01,
-  implementing the RADOS driver's RemoveUser; derived from the source, not
-  reproduced.
+  implementing the RADOS driver's RemoveUser, from the source; reproduced for
+  #82447.
 
 ## radosgw's object stat ignores a data pool it cannot resolve
 
@@ -13332,7 +13337,8 @@ Every new entry adds its row to this table, in document order.
   longer be removed. Not security-relevant (triage, 2026-10-07): it
   fails closed, the admin's removal answering an error. The lost race
   taken as success, below, is upstream's intent, not this defect.
-  Unreproduced: derived from the source.
+  Reproduced on radosgw v20.2.4 on a single-zone cluster
+  ([#82447](https://tracker.ceph.com/issues/82447)).
 - **Evidence:** paths are under `src/rgw/`; each pair of lines is
   v19.2.6's, then v20.2.4's.
   - `remove_user_info` removes the key, Swift and email indexes and the
@@ -13367,12 +13373,11 @@ Every new entry adds its row to this table, in document order.
   the user (`RemoveUser`, `internal/op/adminuser.go`; `docs/differences.md`,
   "The admin user routes answer store failures, and keep the account
   users index clean where radosgw leaves entries behind").
-- **Upstream:** none. Triage found no report or fix of the unlink's
-  missing ENOENT tolerance. The fix would tolerate ENOENT there, as the
-  group unlinks do.
+- **Upstream:** [#82447](https://tracker.ceph.com/issues/82447), ours, which
+  covers this beside the lost race, New on 2026-12-23. No fix PR. The fix would
+  tolerate ENOENT there, as the group unlinks do.
 - **Found:** review of phase 1 unit N, Task 4, 2026-10-07, reading
-  `remove_user_info` for the user removal's retry; derived from the
-  source, not reproduced.
+  `remove_user_info` for the user removal's retry; reproduced for #82447.
 
 ## radosgw's admin user info shows the Swift TempURL keys to a caller it withholds keys from
 
@@ -30666,7 +30671,7 @@ Every new entry adds its row to this table, in document order.
 - **Releases:** checked at v19.2.7 and v20.2.4.
 - **rgw-go:** matches radosgw. Its `RemoveUser` removes what
   `remove_user_info` removes and leaves the otp object
-  (`internal/driver/user.go:831-873`), so a removal through either gateway
+  (`internal/driver/user.go:849-883`), so a removal through either gateway
   leaves the same state. Its otp metadata section is both a read path for
   the seeds left behind, `GET /admin/metadata/otp?key=user:<uid>` to a
   caller with the `metadata` read cap, and rgw-go's only path that removes
@@ -43320,3 +43325,47 @@ Every new entry adds its row to this table, in document order.
   key that is refused after a failed create, and ceph/ceph's pull requests for `s3_key_active` and the key index. We
   have filed nothing.
 - **Found:** plan task T-12, 2026-12-24, by a spec that moved to a real cluster.
+
+## radosgw deletes an access key's index whoever it names
+
+- **Kind:** defect, possibly security-relevant. Unreproduced: derived from the
+  source.
+- **Evidence:**
+  - `remove_user_info` deletes the index object of each active access key and
+    Swift key of the user record it is given, before it removes the user
+    ([svc_user_rados.cc:559-582](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_user_rados.cc#L559-L582),
+    [svc_user_rados.cc:533-556](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_user_rados.cc#L533-L556)).
+  - `remove_old_indexes` does the same, on a write of a user, for each key the
+    old record holds active and the new one does not
+    ([svc_user_rados.cc:424-442](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_user_rados.cc#L424-L442),
+    [svc_user_rados.cc:404-422](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_user_rados.cc#L404-L422)).
+  - `remove_key_index` and `remove_swift_name_index` delete the object without
+    reading it and without a condition
+    ([svc_user_rados.cc:513-520](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_user_rados.cc#L513-L520),
+    [svc_user_rados.cc:488-495](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_user_rados.cc#L488-L495)),
+    ([svc_user_rados.cc:536-543](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_user_rados.cc#L536-L543),
+    [svc_user_rados.cc:511-518](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_user_rados.cc#L511-L518)).
+  - The one check of the record's version is on the uid object, which goes last
+    under the caller's tracker, and a failed check returns success
+    ([svc_user_rados.cc:632-645](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_user_rados.cc#L632-L645),
+    [svc_user_rados.cc:606-616](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_user_rados.cc#L606-L616)).
+  - The record comes from the metadata cache, which a lost notify leaves stale
+    until the entry expires.
+- **Trigger:** a removal or a write of a user on a gateway whose cached record
+  still holds an access key id the user has given up and another user has taken.
+- **Impact:** the index of a key id that another user holds is deleted, and
+  requests signed with the key find no user until the index is written again.
+- **Releases:** v19.2.7 and v20.2.4, and ceph main at 8274733cec9 (2026-12-23)
+  deletes the same way; older releases not checked.
+- **rgw-go:** does not reproduce it: it reads the user past its cache, and
+  deletes an index only while it names the user (`releaseIndex`,
+  `internal/driver/user.go`; `docs/differences.md`, "The admin user routes
+  answer store failures, and keep the account users index clean where radosgw
+  leaves entries behind").
+- **Upstream:** none for this defect. On 2026-12-23 a search of the tracker's
+  full text and of ceph/ceph's pull requests for `remove_key_index`,
+  `remove_old_indexes` and `remove_user_info` found no report of it.
+  [#82447](https://tracker.ceph.com/issues/82447) is the lost version race of
+  "radosgw's user removal reports success over a lost version race, leaving the
+  user without its indexes". We have filed nothing.
+- **Found:** plan task F66, 2026-12-23, writing rgw-go's user removal.

@@ -735,6 +735,17 @@ var _ = Describe("AccountStore", func() {
 			Expect(exists(accountsNS, "account."+id1)).To(BeTrue())
 		})
 
+		It("answers a lost version check it cannot read the account back after as another write's, and logs the read", func(ctx SpecContext) {
+			stale := create(ctx, newAccount(id1, "", "acme", ""))
+			_, err := modify(ctx, id1, func(a *meta.AccountInfo) { a.MaxUsers = 5 })
+			Expect(err).NotTo(HaveOccurred())
+			c.BeforeWrite(rookMetaPool, accountsNS, "account."+id1, func(*fakerados.Object) {
+				c.FailNextRead(rookMetaPool, accountsNS, "account."+id1, syscall.EIO)
+			})
+			Expect(s.RemoveAccount(ctx, stale)).To(MatchError(op.ErrConcurrentModification))
+			Expect(logs.String()).To(ContainSubstring(`"msg":"reading back an object whose version check failed"`))
+		})
+
 		It("refuses a removal under a stale version and removes nothing", func(ctx SpecContext) {
 			stale := create(ctx, newAccount(id1, "", "acme", ""))
 			_, err := modify(ctx, id1, func(a *meta.AccountInfo) { a.MaxUsers = 5 })

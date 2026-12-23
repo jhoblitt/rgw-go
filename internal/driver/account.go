@@ -422,7 +422,7 @@ func (s *Store) fenceStaleHolder(ctx context.Context, holder string, holds func(
 // xattrs, its mtime and its version, caching what it read; found is false
 // for a missing object.
 func (s *Store) readFresh(ctx context.Context, o sysObj) (cacheInfo, bool, error) {
-	info, err := s.sysobj.readMiss(ctx, o, normalName(o.pool, o.oid), readParams{data: true, objv: &objv{}})
+	info, _, err := s.sysobj.readMiss(ctx, o, normalName(o.pool, o.oid), readParams{data: true, objv: &objv{}})
 	switch {
 	case errors.Is(err, radosclient.ErrNotFound):
 		return cacheInfo{}, false, nil
