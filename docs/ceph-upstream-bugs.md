@@ -19742,10 +19742,11 @@ Every new entry adds its row to this table, in document order.
 ## radosgw stores a POST object in the clear when its form names the encryption in upper or mixed case
 
 - **Kind:** defect, possibly security-relevant. A browser upload whose form
-  spells an `x-amz-server-side-encryption*` field other than in lower case,
-  SSE-C's three fields included, is answered 2xx and stored unencrypted,
-  even when its signed policy requires the field. Reproduced on running
-  radosgw v19.2.7 and v20.2.4 on 2026-12-23 by Task BC-27a.
+  spells its `x-amz-server-side-encryption*` fields other than in lower case
+  is answered 2xx and stored unencrypted, even when its signed policy
+  requires them. SSE-C needs all three of its names spelled so: with one in
+  lower case the upload is 400. Reproduced on running radosgw v19.2.7 and
+  v20.2.4 on 2026-12-23 by Task BC-27a, and on v20.2.6.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - POST object's `get_params` finds the encryption fields in any case, with
     `boost::istarts_with`, and sets each in `crypt_attribute_map` under its
@@ -19778,24 +19779,51 @@ Every new entry adds its row to this table, in document order.
     So did an upload whose policy requires `AES256` of the field, or of
     SSE-C's algorithm. In lower case, `AES256` was 400 for want of a key
     server, and SSE-C over TLS was encrypted, a GET without the key 400.
+  - SSE-C's three names fail closed once one is in lower case. With the
+    algorithm's in lower case and another not, `rgw_s3_prepare_encrypt`
+    refuses the plain HTTP, or over TLS the key or digest it does not find
+    ([rgw_crypt.cc:1042-1096](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_crypt.cc#L1042-L1096),
+    [rgw_crypt.cc:1057-1111](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_crypt.cc#L1057-L1111));
+    with the algorithm's not and another in lower case, it refuses the
+    missing algorithm
+    ([rgw_crypt.cc:1123-1145](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_crypt.cc#L1123-L1145),
+    [rgw_crypt.cc:1138-1160](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_crypt.cc#L1138-L1160)).
+    On v19.2.7 and v20.2.4 a form with the algorithm's name alone in lower
+    case, and one with it alone in mixed case, were 400. So a form that
+    spells the digest's name as Amazon does,
+    `x-amz-server-side-encryption-customer-key-MD5`
+    ([ServerSideEncryptionCustomerKeysSSEUsingRESTAPI.md:10](https://github.com/awsdocs/amazon-s3-developer-guide/blob/e5e6bbd2771d39e8ce3736849548a94b98d5094b/doc_source/ServerSideEncryptionCustomerKeysSSEUsingRESTAPI.md?plain=1#L10),
+    and [:28](https://github.com/awsdocs/amazon-s3-developer-guide/blob/e5e6bbd2771d39e8ce3736849548a94b98d5094b/doc_source/ServerSideEncryptionCustomerKeysSSEUsingRESTAPI.md?plain=1#L28) for the form fields),
+    beside the other two in lower case is refused: it was 400 on v20.2.6.
+  - Amazon S3 takes the names in any case: "The post parameters are case
+    insensitive"
+    ([sigv4-post-example.html](https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-post-example.html),
+    read in a mirror's copy,
+    [sigv4-post-example.md:138](https://github.com/groovy-sky/aws-docs/blob/2ef144870dfe7c0adf323acafeed96fc6623f139/docs/services/s3/latest/api/sigv4-post-example.md?plain=1#L138)).
   - v16.2.15 and v17.2.3 look the names up in the form's own map, which
     finds them in any case
     ([rgw_crypt.cc:878-884](https://github.com/ceph/ceph/blob/v16.2.15/src/rgw/rgw_crypt.cc#L878-L884),
     [rgw_rest.h:284-286](https://github.com/ceph/ceph/blob/v16.2.15/src/rgw/rgw_rest.h#L284-L286);
     [rgw_crypt.cc:886-893](https://github.com/ceph/ceph/blob/v17.2.3/src/rgw/rgw_crypt.cc#L886-L893)).
-    0dea74f5e6d, in v18.2.0, and its backport ecd2042a886, in v17.2.4,
-    removed that path and left them `crypt_attribute_map`, which
-    464fda8bcd2 and its backport 508f60539de, in the same releases, had
-    begun to fill from the form. Neither older release was run.
+    [ceph/ceph#44494](https://github.com/ceph/ceph/pull/44494), first tagged
+    in the development tag v18.0.0, and its quincy backport,
+    [ceph/ceph#46467](https://github.com/ceph/ceph/pull/46467), first in
+    v17.2.4, ended that. 464fda8bcd2 there, and 508f60539de in the backport,
+    began to fill `crypt_attribute_map` from the form, and 0dea74f5e6d and
+    ecd2042a886 removed the lookup in the form's own map. Neither older
+    release was run.
 - **Impact:** a client that asks for encryption in such a form is told that
   the upload succeeded, and the object is stored in the clear, so the signer
   of an upload policy cannot require encryption: whoever fills in the form
-  chooses the names' case. A bucket policy can. Its
-  `s3:x-amz-server-side-encryption` key comes from `crypt_attribute_map`
-  too, and under a Deny on its `Null` the same uploads were 403. A bucket's
-  default applies to them as to an upload that names nothing.
-- **Releases:** v19.2.7 and v20.2.4 on running clusters, and by the source
-  v17.2.4, v18.2.8 and v21.2.1. Main at 8274733cec9 is the same
+  chooses the names' case. A bucket policy can, with a Deny on the `Null` of
+  `s3:x-amz-server-side-encryption`: the key comes from
+  `crypt_attribute_map` too, and the same uploads were 403 under one. A Deny
+  on the key's `StringNotEquals` cannot, since radosgw takes that for false
+  on an absent key ("[radosgw's negated condition operators are false on an absent key](#radosgws-negated-condition-operators-are-false-on-an-absent-key)"):
+  on v20.2.6 the upload was stored in the clear under one. A bucket's
+  default applies to these uploads as to one that names nothing.
+- **Releases:** v19.2.7, v20.2.4 and v20.2.6 on running clusters, and by the
+  source v17.2.4, v18.2.8 and v21.2.1. Main at 8274733cec9 is the same
   ([rgw_rest_s3.cc:3406-3410](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_rest_s3.cc#L3406-L3410)).
 - **rgw-go:** serves no POST object yet. Task BC-32 reads the encryption
   fields in any case, as its policy check does, and refuses the upload.
