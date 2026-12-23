@@ -1,0 +1,1 @@
+{"v":2,"task":"F23","kind":"undepended","actor":"phase2-controller","reason":"FD-10 ruled: both are documentation and ship in one pull request","dependencies":["F22"],"parent":"46641f8ca53090154a110aebdb551011bd99d7eb"}
