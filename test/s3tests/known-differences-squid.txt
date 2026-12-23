@@ -333,3 +333,8 @@
 
 # An Allow under Null aws:Referer false does not grant a GetObject that sends no Referer; Squid's radosgw Null ignores its value and grants it (differences: "On Squid an Allow's Null holds only when its values ask for the key's absence")
 ^s3tests\.functional\.test_s3::test_bucket_policy_allow_null_false_key_absent$
+
+# A PutBucketPolicy, PutBucketTagging or DeleteObjects whose Content-MD5 is another body's answers 400 BadDigest and changes nothing; radosgw compares no digest of such a body and acts on it (differences: "A body read whole is held to its Content-MD5")
+^s3tests\.functional\.test_s3::test_bucket_policy_content_md5_mismatch$
+^s3tests\.functional\.test_s3::test_bucket_tagging_content_md5_mismatch$
+^s3tests\.functional\.test_s3::test_multi_object_delete_content_md5_mismatch$

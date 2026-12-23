@@ -302,3 +302,8 @@
 
 # UploadPart and UploadPartCopy refuse x-amz-acl and the x-amz-grant-* headers with 400 InvalidArgument, storing no part; radosgw takes them, stores the ACL on the part's head and judges the part's s3:PutObject check by them (differences: "UploadPart and UploadPartCopy take no ACL header")
 ^s3tests\.functional\.test_s3::test_multipart_upload_part_acl_header$
+
+# A PutBucketPolicy, PutBucketTagging or DeleteObjects whose Content-MD5 is another body's answers 400 BadDigest and changes nothing; radosgw compares no digest of such a body and acts on it (differences: "A body read whole is held to its Content-MD5")
+^s3tests\.functional\.test_s3::test_bucket_policy_content_md5_mismatch$
+^s3tests\.functional\.test_s3::test_bucket_tagging_content_md5_mismatch$
+^s3tests\.functional\.test_s3::test_multi_object_delete_content_md5_mismatch$

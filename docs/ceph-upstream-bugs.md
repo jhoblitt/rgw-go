@@ -38419,8 +38419,13 @@ Every new entry adds its row to this table, in document order.
 ## radosgw holds no body read by read_all_input to a signed Content-MD5
 
 - **Kind:** defect, possibly security-relevant (the integrity of a signed
-  request's body), and public for its consequence. Unreproduced by us for
-  Content-MD5: derived from the source.
+  request's body), and public for its consequence. Reproduced on
+  v19.2.7 and v20.2.4 by phase 2 task F26's s3-tests
+  `test_bucket_policy_content_md5_mismatch`,
+  `test_bucket_tagging_content_md5_mismatch` and
+  `test_multi_object_delete_content_md5_mismatch`, 2026-12-22, whose query
+  signature does not cover the header; that a signed one is read no more
+  than that is derived from the source.
 - **Evidence:** paths are under `src/rgw/`; each pair of links is
   v19.2.7's, then v20.2.4's.
   - A SigV2 string to sign names the body only through the `Content-MD5`
@@ -38461,8 +38466,8 @@ Every new entry adds its row to this table, in document order.
 - **Found:** the adversarial sweep of authentication, 2026-11-21, reading
   which operations compare `Content-MD5`; the payload-hash entry's
   evidence had already noted that none of its operations compares one.
-  Seen on rgw-go over its in-memory store on both releases; derived from
-  the source for radosgw, not reproduced.
+  Seen on rgw-go over its in-memory store on both releases, and on
+  radosgw by F26's s3-tests.
 
 ## radosgw's PutObjectTagging evaluates s3:PutObjectTagging without the tags it sets
 
