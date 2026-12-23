@@ -32,7 +32,7 @@ func checkBucketIndex(ctx context.Context, w http.ResponseWriter, r *op.Request,
 	if v, _, err := a.Bool("check-objects", false); err == nil {
 		o.CheckObjects = v
 	}
-	if err := runChecked(ctx, o, r, fl.err); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, fl.err); err != nil {
 		return err
 	}
 	return WriteBody(w, r, q, func(f formatter.Formatter) { dumpBucketCheck(f, o) })

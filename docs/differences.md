@@ -639,12 +639,8 @@ review and verified against the tree.
     - on a versioned bucket an object removal writes a delete marker under
       the marked name, as it does for any key with no object.
   - **A listed name that also holds a stray `%`**, one that two hex digits do
-    not follow, is emptied by the second decoding when it is sent encoded
-    once, or cut short where the `%` is one of its last two bytes, as on
-    radosgw and with no mark in it too. An empty `uid` is every
-    user to the usage trim and names no tenant to the bucket quota ([An admin
-    argument the second decoding empties counts as
-    absent](ceph-upstream-bugs.md#an-admin-argument-the-second-decoding-empties-counts-as-absent)).
+    not follow, is refused when it is sent encoded once ("An admin argument
+    that does not decode, or that names no one user or bucket, is refused").
   - **A valid name that holds a percent-encoding still meets that second
     decoding**, as on radosgw: the user `a%FF`, listed so and sent as a
     client encodes it (`uid=a%25FF`), names the user of the bytes `a`, 0xff
@@ -671,8 +667,9 @@ review and verified against the tree.
     follow it. The XML and HTML documents write the same form, where radosgw
     writes the bytes. A marker that is UTF-8 is radosgw's: the name `b%41`
     is decoded to `bA`, so the next page skips the names between the two and
-    `bA` itself. After a marker with a stray `%` the next page repeats buckets
-    already listed, and at one bucket a page the listing never ends.
+    `bA` itself. A marker with a stray `%` sent back encoded once is refused,
+    where radosgw repeats buckets already listed, and at one bucket a page
+    never ends the listing.
   - **A metadata document put back as it was read stores the marked text**
     for such a value, where radosgw's own document put back to radosgw stores
     the bytes again. A display name changes, and so does a secret key, which
@@ -976,7 +973,7 @@ review and verified against the tree.
     place, as any failed write does. The memstore refuses the same emails
     under its lock.
 - **The admin key, subuser, caps and quota routes differ from radosgw in
-  seven ways.** On `/admin/user?key`, `?subuser`, `?caps` and `?quota`
+  eight ways.** On `/admin/user?key`, `?subuser`, `?caps` and `?quota`
   (`driver/rados/rgw_rest_user.cc` and `driver/rados/rgw_user.cc` at
   v19.2.6 and v20.2.4), and, for the key checks, on `/admin/user` create
   and modify, which add keys through the same code:
@@ -985,6 +982,18 @@ review and verified against the tree.
     no other user holds an access key the request names, which radosgw
     passes on any failure (`rgw_user.cc:572-575` at v19.2.6, `:577-580` at
     v20.2.4).
+  - A `uid` that is not the user the request finds is refused, with 400
+    InvalidArgument and no user changed, on every key and subuser op. radosgw
+    looks up the access key when no user has the `uid`, and takes the user a
+    `subuser` of `<uid>:<name>` names over the `uid`, so `DELETE
+    /admin/user?key&uid=nobody&access-key=AK` removes the key from whoever
+    holds it ([The admin key and subuser routes act on a user the uid does not
+    name](ceph-upstream-bugs.md#the-admin-key-and-subuser-routes-act-on-a-user-the-uid-does-not-name)).
+    With no `uid`, or an empty one, the user is the one a `<uid>:<name>` names,
+    who must exist: `subuser=nobody:name` beside an access key is refused, where
+    radosgw again acts on the key's holder. The access key finds the user where
+    neither argument names one, as beside a bare `subuser=name`. `uid=t$u` with
+    `subuser=u:name` still names `t$u`.
   - No user is found and no key checked through the Swift key index, which
     rgw-go's user store does not read. radosgw's `RGWUser::init` finds the
     user by a Swift key when the request names `key-type=swift`, an access
@@ -1128,7 +1137,8 @@ review and verified against the tree.
   `system`, `account-root`, `exclusive`, `purge-data`, `generate-secret`,
   `gen-access-key`, `purge-keys` or `enabled` other than an empty value,
   `true` or `false` in any case, `1` or `0` answers 400 InvalidArgument
-  after the cap check, and nothing is stored; so does an empty `active=`.
+  after the cap check, and nothing is stored; so does an empty `active=` or
+  `purge-data=`.
   radosgw's `RESTArgs::get_bool` writes the caller's default for such a
   value and returns an error the bodies discard, and reads an empty
   value as true (`rgw_rest.cc:1002-1032` at v19.2.6, `:1007-1037` at
@@ -2238,7 +2248,7 @@ review and verified against the tree.
     admin user routes answer store failures, and keep the account users
     index clean"), and 409 KeyExists for an access key the put
     gains whose id another user holds, active or not ("The admin key,
-    subuser, caps and quota routes differ from radosgw in seven ways");
+    subuser, caps and quota routes differ from radosgw in eight ways");
     radosgw's metadata put checks none of them but an active key's.
     It keeps the account users index as the user routes do, the entry
     added before the user and the old one removed after ("The admin user
@@ -2617,6 +2627,102 @@ review and verified against the tree.
   being what the first read of the shard counts, 1000 for each full page of
   keys and the records of its last; there it can leave records radosgw
   would go on to remove.
+- **An admin argument that does not decode, or that names no one user or
+  bucket, is refused.** The answer is 400 InvalidArgument. It comes after the
+  cap check, and the request does nothing. Its message names the argument,
+  except for a name that does not decode, is longer than 64 bytes or holds
+  anything but letters, digits, `-` and `_`: the message then says only that an
+  argument's name does not decode.
+  - **An argument that does not decode** has a `%` that two hex digits do
+    not follow. radosgw reads it as empty, or cuts it at a `%` with fewer
+    than two bytes after it. That happens in the query's decoding, which
+    loses the argument's name too (`uid=%zz`,
+    [rgw_common.cc:865-867](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L865-L867),
+    [rgw_common.cc:878-880](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L878-L880)),
+    and in the second decoding `get_string` gives a text argument
+    (`uid=h%25zz`,
+    [rgw_rest.cc:859-876](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L859-L876),
+    [rgw_rest.cc:859-876](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L859-L876)).
+    rgw-go refuses both, on every admin route, and the first even for an
+    argument the route does not read. In an argument `get_string` reads, a
+    name that holds a `%` is sent with the `%` encoded twice (`a%2525b` for
+    `a%b`), as radosgw needs too. A query whose lost argument leaves it no
+    route, such as `/admin/config?type=%zz`, answers 405 as on radosgw.
+  - **A `uid`, a `bucket` or a filter that is there and empty** is refused
+    where an absent one means every user, every bucket or no filter. radosgw
+    reads it as absent, but for a date, which it leaves unset (the next
+    entry). These are:
+    - the `uid` and `bucket` of the usage show, the usage trim and the
+      bucket info;
+    - the usage show's `categories`, one of separators alone (`categories=,`)
+      included;
+    - the `start` and `end` of the usage show and trim;
+    - the bucket quota's `uid`, though an absent one is refused by both: it
+      gives the tenant the bucket is loaded from;
+    - a bucket removal's `tenant`, which radosgw reads as no tenant, so that
+      it removes the bucket of that name that has none;
+    - a bucket link's `bucket-id`, without which nothing checks which bucket
+      of that name is linked.
+
+    So a script whose variable is empty no longer trims every user's usage
+    with `uid=&start=2026-01-01`. A `uid` is empty when the user it parses
+    to is, as for `uid=$` and `uid=$$`.
+  - **A `uid` that names a tenant or a namespace and no user**, such as
+    `uid=acme$`, is refused on the usage show, the usage trim and the bucket
+    info when no `bucket` is given. radosgw's bucket info lists every bucket of
+    every tenant for it ([The admin bucket info reads a uid without an id as no
+    uid](ceph-upstream-bugs.md#the-admin-bucket-info-reads-a-uid-without-an-id-as-no-uid)),
+    and its usage routes look for a user of that name, who has no records.
+    On a bucket quota, and on a bucket info that names a bucket, it gives the
+    bucket's tenant. radosgw drops such a `uid` there: its bucket info reports,
+    and its bucket quota writes, the bucket of that name that has no tenant.
+  - **A usage show or trim that names both a `uid` and a `bucket`** is refused
+    unless the user owns the bucket. radosgw drops the `uid` and reads or trims
+    the records of the bucket's owner, whoever that is ([The admin usage show
+    and trim drop the uid beside a
+    bucket](ceph-upstream-bugs.md#the-admin-usage-show-and-trim-drop-the-uid-beside-a-bucket)).
+    No user owns an account's bucket, so one named with a `uid` is refused
+    here, and without one answers as the entry on such a bucket below says.
+  - **A usage trim that names neither a `uid` nor a `bucket` needs
+    `remove-all=true`**, whatever dates it gives. An operator who trims
+    everyone's usage by date, with `DELETE /admin/usage?end=2026-01-01`, gets a
+    400 from rgw-go where radosgw trims, and must add `remove-all=true` to the
+    request, as the message says. radosgw asks for it only when the trim gives
+    no date either, though its documentation asks for it whenever there is no
+    `uid` ([The admin usage trim asks for no remove-all when it is given a
+    date](ceph-upstream-bugs.md#the-admin-usage-trim-asks-for-no-remove-all-when-it-is-given-a-date)).
+    So a trim whose `uid` is misspelled (`UID=alice`) or sent in the body no
+    longer trims every user's usage.
+  - **A `tenant` on a usage request without a `bucket`** is refused. It is the
+    bucket's tenant, and radosgw ignores it there, so `tenant=acme` shows or
+    trims every tenant's usage and `tenant=acme&uid=bob` the usage of the `bob`
+    who has no tenant. An empty `tenant=` is refused with a `bucket` too: radosgw
+    reads it as no tenant, and shows or trims the usage of the bucket of that
+    name that has none.
+  - **An empty limit** is refused: `max-buckets` when a user is created or
+    modified, the rate limit's `max-read-ops`, `max-write-ops`,
+    `max-read-bytes` and `max-write-bytes`, and `max-objects`, `max-size` and
+    `max-size-kb` in a user's or a bucket's quota. radosgw reads each as 0,
+    which is no limit for a rate limit and for `max-buckets`. A limit, a date
+    or a flag that starts with a NUL (`max-buckets=%00`) is empty to both.
+  - **`remove-all` on the usage trim and `purge-data` on a user's removal**
+    must say `true` or `1` to delete. radosgw reads either as true when it
+    is empty or bare
+    ([rgw_rest.cc:1007-1037](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L1007-L1037),
+    [rgw_rest.cc:1007-1037](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L1007-L1037)),
+    and rgw-go refuses that, as it does for the bucket routes' removal flags
+    ("The admin bucket routes refuse a boolean argument they cannot parse").
+    A `remove-all` that is no boolean is refused too, where radosgw reads it
+    as false.
+  - **Every other empty argument is read as on radosgw**, but for those
+    other entries here refuse: for a new user or an account, and on a rate
+    limit, `tenant=` names no tenant, `marker=` starts a
+    listing at its beginning, `email=` clears a user's email, `access=`
+    gives a subuser no permission, and `quota-type=` on a user's quota means
+    both quotas.
+  - The defect in radosgw is in [An admin argument the second decoding
+    empties counts as
+    absent](ceph-upstream-bugs.md#an-admin-argument-the-second-decoding-empties-counts-as-absent).
 - **The admin usage routes give a date they cannot parse a value of their
   own.** radosgw reads `GET` and `DELETE /admin/usage`'s `start` and `end`
   with `RESTArgs::get_epoch` and drops its return, and
@@ -2624,7 +2730,9 @@ review and verified against the tree.
   both ops go on with what their uninitialized variables held
   ([radosgw's usage show and trim take an unparsable date from an uninitialized variable](ceph-upstream-bugs.md#radosgws-usage-show-and-trim-take-an-unparsable-date-from-an-uninitialized-variable)).
   rgw-go's `GET` reads such a date as the argument's default, 0 for
-  `start` and 2^64-1 for `end`. Its `DELETE` answers 400 InvalidArgument
+  `start` and 2^64-1 for `end`, but refuses an empty one ("An admin argument
+  that does not decode, or that names no one user or bucket, is refused").
+  Its `DELETE` answers 400 InvalidArgument
   after the cap check and trims nothing, since a default `start` would
   trim more than the range asked for. A date with a `%` conversion rgw-go
   does not run is such a date to both ("A date whose time names a

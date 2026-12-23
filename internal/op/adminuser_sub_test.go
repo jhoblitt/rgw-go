@@ -256,7 +256,7 @@ var _ = Describe("admin user key, subuser, caps and quota ops", func() {
 			Expect(run(ctx, k)).To(Succeed())
 			Expect(k.Result.AccessKeys["AK2"].Active).To(BeFalse(), "radosgw's generate_key makes it active")
 		})
-		It("finds the user by the access key when the uid names no user, and modifies that key", func(ctx SpecContext) {
+		It("finds the user by the access key when no uid is given, and modifies that key", func(ctx SpecContext) {
 			create("holder", "AKHELD", "s1")
 			k := newKey("")
 			k.Key.AccessKey, k.Key.GenerateKey = "AKHELD", true
@@ -268,6 +268,8 @@ var _ = Describe("admin user key, subuser, caps and quota ops", func() {
 			Expect(run(ctx, k)).To(MatchError(op.ErrInvalidArgument), "keys.init refuses the anonymous uid")
 			k = newKey("nosuch")
 			k.Key.GenerateKey = true
+			Expect(run(ctx, k)).To(MatchError(op.ErrNoSuchUser))
+			k.Key.AccessKey = "AKNOSUCH"
 			Expect(run(ctx, k)).To(MatchError(op.ErrNoSuchUser))
 		})
 		It("makes an undefined key type Swift with a subuser, keyed <uid>:<subuser>", func(ctx SpecContext) {
@@ -349,15 +351,26 @@ var _ = Describe("admin user key, subuser, caps and quota ops", func() {
 			k.Key.Subuser, k.Key.SecretKey = "sw", "now-set"
 			Expect(run(ctx, k)).To(Succeed(), "a change that supplies one is taken")
 		})
-		It("takes a subuser named <uid>:<name> as naming the user, as set_subuser does", func(ctx SpecContext) {
+		It("takes a subuser named <uid>:<name> as naming the user, and refuses a uid that names another", func(ctx SpecContext) {
 			create("u", "", "")
 			create("other", "", "")
+			create("t$u", "", "")
 			k := newKey("other")
 			k.Key.Subuser, k.Key.GenerateKey = "u:sw", true
-			Expect(run(ctx, k)).To(Succeed())
-			Expect(k.Result.UserID.ID).To(Equal("u"))
-			Expect(stored(ctx, "u").SwiftKeys).To(HaveKey("u:sw"))
-			Expect(stored(ctx, "other").SwiftKeys).To(BeEmpty())
+			Expect(run(ctx, k)).To(MatchError(op.ErrInvalidArgument), "set_subuser would take u")
+			for _, uid := range []string{"u", "other", "t$u"} {
+				Expect(stored(ctx, uid).SwiftKeys).To(BeEmpty(), uid)
+			}
+			for uid, subuser := range map[string]string{"u": "u:sw", "t$u": "t$u:sw"} {
+				k = newKey(uid)
+				k.Key.Subuser, k.Key.GenerateKey = subuser, true
+				Expect(run(ctx, k)).To(Succeed(), uid)
+				Expect(stored(ctx, uid).SwiftKeys).To(HaveKey(uid + ":sw"))
+			}
+			k = newKey("t$u")
+			k.Key.Subuser, k.Key.GenerateKey = "u:sw3", true
+			Expect(run(ctx, k)).To(Succeed(), "set_subuser keeps the uid's tenant")
+			Expect(stored(ctx, "t$u").SwiftKeys).To(HaveKey("t$u:sw3"))
 			k = newKey("")
 			k.Key.Subuser, k.Key.GenerateKey = "u:sw2", true
 			Expect(run(ctx, k)).To(Succeed(), "no uid at all")

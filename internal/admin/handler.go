@@ -87,8 +87,8 @@ func NewHandler(env *op.Env, auth s3.Authenticator, cfg Config) *Handler {
 // permission check for the op, so a caller radosgw refuses is refused, then
 // NotImplemented.
 func unregistered(name string) HandlerFunc {
-	return func(ctx context.Context, _ http.ResponseWriter, r *op.Request, _ Request) error {
-		return op.Run(ctx, &unregisteredOp{name: name}, r)
+	return func(ctx context.Context, _ http.ResponseWriter, r *op.Request, q Request) error {
+		return runChecked(ctx, &unregisteredOp{name: name}, r, q.Args, nil)
 	}
 }
 

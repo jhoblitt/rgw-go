@@ -174,7 +174,11 @@ func checkURLDecode(t *testing.T, s string, inQuery bool) {
 	if inQuery {
 		unescape = url.QueryUnescape
 	}
-	if want, err := unescape(s); err == nil && got != want {
+	want, err := unescape(s)
+	if err == nil && got != want {
 		t.Fatalf("URLDecode(%q, %t) is %q, net/url reads %q", s, inQuery, got, want)
+	}
+	if text, ok := rgwtext.URLDecodeOK(s, inQuery); text != got || ok != (err == nil) {
+		t.Fatalf("URLDecodeOK(%q, %t) is %q, %t; net/url says %v", s, inQuery, text, ok, err)
 	}
 }

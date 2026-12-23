@@ -303,22 +303,50 @@ func subuserOf(uid meta.UserID, s string) (_ meta.UserID, name string, set bool)
 	return uid, name, true
 }
 
-// subuserKey is the key part of a key or subuser op with its subuser, as
-// set_subuser leaves the op state: the uid it names and the parameters.
-func subuserKey(uid meta.UserID, subuser string, p UserKeyParams) (meta.UserID, UserKeyParams) {
-	uid, p.Subuser, p.subuserSet = subuserOf(opUserID(uid), subuser)
-	return uid, p
+// keyOwner is the user a key or subuser op acts on, with the op's key
+// parameters as set_subuser leaves them. given is the request's uid, zero when
+// it gives none. radosgw acts on the user a "<user>:<name>" subuser names, or,
+// where that user or the uid's does not exist, on the one that holds the access
+// key. Here a uid or a subuser that names another user than that is refused
+// (docs/differences.md, "The admin key, subuser, caps and quota routes differ
+// from radosgw in eight ways").
+func keyOwner(ctx context.Context, env *Env, given meta.UserID, subuser string, p UserKeyParams) (*UserRecord, UserKeyParams, error) {
+	var uid meta.UserID
+	uid, p.Subuser, p.subuserSet = subuserOf(opUserID(given), subuser)
+	named := given != meta.UserID{}
+	switch {
+	case named && given.ID == "":
+		return nil, p, ErrInvalidArgument.WithMessage("the argument uid names no user")
+	case named && uid != given:
+		return nil, p, ErrInvalidArgument.WithMessage("the argument uid is not the user the argument subuser names")
+	}
+	l, err := lookupUser(ctx, env, uid, "", p.AccessKey, p.Type == KeyTypeSwift)
+	if err == nil && l.foundByKey {
+		switch {
+		case named:
+			return nil, p, ErrInvalidArgument.WithMessage("the argument uid is not the user the access key belongs to")
+		case strings.Contains(subuser, ":"):
+			return nil, p, ErrInvalidArgument.WithMessage("the argument subuser does not name the user the access key belongs to")
+		}
+	}
+	rec, err := foundUser(uid, l, err)
+	return rec, p, err
 }
 
-// keyOpUser is RGWUser::init for the key, subuser, caps and quota ops,
-// then init_members and their has_existing_user check: the anonymous uid
-// with no user found is keys.init's EINVAL, which comes first
+// keyOpUser is RGWUser::init by uid for the caps and quota ops, and foundUser.
+func keyOpUser(ctx context.Context, env *Env, uid meta.UserID) (*UserRecord, error) {
+	l, err := lookupUser(ctx, env, uid, "", "", false)
+	return foundUser(uid, l, err)
+}
+
+// foundUser is init_members past RGWUser::init's search, and the
+// has_existing_user check of the key, subuser, caps and quota ops: the
+// anonymous uid with no user found is keys.init's EINVAL, which comes first
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_user.cc#L247-L264
 // and
 // https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_user.cc#L1461-L1478 at v19.2.6),
 // and any other uid with none found is ERR_NO_SUCH_USER.
-func keyOpUser(ctx context.Context, env *Env, uid meta.UserID, accessKey string, swift bool) (*UserRecord, error) {
-	l, err := lookupUser(ctx, env, uid, "", accessKey, swift)
+func foundUser(uid meta.UserID, l userLookup, err error) (*UserRecord, error) {
 	switch {
 	case err != nil:
 		return nil, err
@@ -368,11 +396,10 @@ func (o *CreateKey) VerifyPermission(_ context.Context, r *Request) error {
 	return CheckCaps(r, "users", meta.CapWrite)
 }
 
-// Execute is RGWUser::init, which with no user by uid finds one by the
-// access key, then keys.add and the user's write.
+// Execute is RGWUser::init, which without a uid finds the user by the access
+// key, then keys.add and the user's write.
 func (o *CreateKey) Execute(ctx context.Context, r *Request) error {
-	uid, key := subuserKey(o.UID, o.Key.Subuser, o.Key)
-	rec, err := keyOpUser(ctx, r.Env, uid, key.AccessKey, key.Type == KeyTypeSwift)
+	rec, key, err := keyOwner(ctx, r.Env, o.UID, o.Key.Subuser, o.Key)
 	if err != nil {
 		return err
 	}
@@ -411,8 +438,7 @@ func (o *RemoveKey) VerifyPermission(_ context.Context, r *Request) error {
 
 // Execute is RGWUser::init, keys.remove and the user's write.
 func (o *RemoveKey) Execute(ctx context.Context, r *Request) error {
-	uid, key := subuserKey(o.UID, o.Key.Subuser, o.Key)
-	rec, err := keyOpUser(ctx, r.Env, uid, key.AccessKey, key.Type == KeyTypeSwift)
+	rec, key, err := keyOwner(ctx, r.Env, o.UID, o.Key.Subuser, o.Key)
 	if err != nil {
 		return err
 	}
@@ -476,8 +502,7 @@ func (o *CreateSubuser) VerifyPermission(_ context.Context, r *Request) error {
 // always added or modified; then the subuser goes in as std::map::insert
 // puts it, so a subuser that exists keeps its permission; then the write.
 func (o *CreateSubuser) Execute(ctx context.Context, r *Request) error {
-	uid, key := subuserKey(o.UID, o.Subuser, o.Key)
-	rec, err := keyOpUser(ctx, r.Env, uid, key.AccessKey, key.Type == KeyTypeSwift)
+	rec, key, err := keyOwner(ctx, r.Env, o.UID, o.Subuser, o.Key)
 	if err != nil {
 		return err
 	}
@@ -543,8 +568,7 @@ func (o *ModifySubuser) VerifyPermission(_ context.Context, r *Request) error {
 // generate-secret is named; the permission is set when given; then the
 // write.
 func (o *ModifySubuser) Execute(ctx context.Context, r *Request) error {
-	uid, key := subuserKey(o.UID, o.Subuser, o.Key)
-	rec, err := keyOpUser(ctx, r.Env, uid, key.AccessKey, key.Type == KeyTypeSwift)
+	rec, key, err := keyOwner(ctx, r.Env, o.UID, o.Subuser, o.Key)
 	if err != nil {
 		return err
 	}
@@ -610,8 +634,7 @@ func (o *RemoveSubuser) VerifyPermission(_ context.Context, r *Request) error {
 // subuser, the user's own keys and other subusers' untouched; then the
 // subuser goes and the user is written.
 func (o *RemoveSubuser) Execute(ctx context.Context, r *Request) error {
-	uid, key := subuserKey(o.UID, o.Subuser, UserKeyParams{Type: KeyTypeUndefined})
-	rec, err := keyOpUser(ctx, r.Env, uid, "", false)
+	rec, key, err := keyOwner(ctx, r.Env, o.UID, o.Subuser, UserKeyParams{Type: KeyTypeUndefined})
 	if err != nil {
 		return err
 	}
@@ -669,7 +692,7 @@ func (o *AddCaps) Execute(ctx context.Context, r *Request) error {
 
 // change runs one caps change on the user o.UID names and writes it.
 func (o *AddCaps) change(ctx context.Context, r *Request, fn func(*meta.Caps) error) error {
-	rec, err := keyOpUser(ctx, r.Env, opUserID(o.UID), "", false)
+	rec, err := keyOpUser(ctx, r.Env, opUserID(o.UID))
 	if err != nil {
 		return err
 	}
@@ -738,7 +761,7 @@ func (o *GetUserQuota) Execute(ctx context.Context, r *Request) error {
 	if o.UID == (meta.UserID{}) || !validQuotaType(o.QuotaType) {
 		return ErrInvalidArgument
 	}
-	rec, err := keyOpUser(ctx, r.Env, opUserID(o.UID), "", false)
+	rec, err := keyOpUser(ctx, r.Env, opUserID(o.UID))
 	if err != nil {
 		return err
 	}
@@ -810,7 +833,7 @@ func (o *SetUserQuota) Execute(ctx context.Context, r *Request) error {
 		return ErrInvalidArgument
 	}
 	uid := opUserID(o.UID)
-	rec, err := keyOpUser(ctx, env, uid, "", false)
+	rec, err := keyOpUser(ctx, env, uid)
 	if err != nil {
 		return err
 	}

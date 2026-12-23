@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"maps"
-	"math"
 	"slices"
 	"syscall"
 
@@ -49,7 +48,10 @@ type UsageSummary struct {
 // usageScope is what RGWOp_Usage_Get and RGWOp_Usage_Delete hand RGWUsage:
 // with a bucket, the bucket loaded by tenant and name, whose usage is its
 // owner's under its name, load_bucket's ENOENT being NoSuchKey; else the
-// user the uid parses to, which is every user when its string is empty.
+// user the uid parses to, which is every user when its string is empty. A uid
+// beside a bucket, which RGWUsage drops, must be the bucket's owner's
+// (docs/differences.md, "An admin argument that does not decode, or that names
+// no one user or bucket, is refused").
 func usageScope(ctx context.Context, env *Env, uid, tenant, bucket string) (user, name string, err error) {
 	if bucket == "" {
 		return meta.ParseUserID(uid).String(), "", nil
@@ -61,7 +63,11 @@ func usageScope(ctx context.Context, env *Env, uid, tenant, bucket string) (user
 	if err != nil {
 		return "", "", err
 	}
-	if rec.Info.Owner.User == nil {
+	owner := rec.Info.Owner.User
+	if uid != "" && (owner == nil || *owner != meta.ParseUserID(uid)) {
+		return "", "", ErrInvalidArgument.WithMessage("the user uid names does not own the bucket")
+	}
+	if owner == nil {
 		return "", "", errAccountUsage
 	}
 	return rec.Info.Owner.User.String(), rec.Info.Bucket.Name, nil
@@ -188,8 +194,8 @@ type TrimUsage struct {
 	AdminOp
 	UID, Bucket, Tenant string
 	Start, End          uint64
-	// RemoveAll is remove-all, which a trim of every user's whole usage
-	// needs.
+	// RemoveAll is remove-all, which a trim that names neither a user nor a
+	// bucket needs.
 	RemoveAll bool
 }
 
@@ -201,16 +207,19 @@ func (o *TrimUsage) VerifyPermission(_ context.Context, r *Request) error {
 	return CheckCaps(r, "usage", meta.CapWrite)
 }
 
-// Execute loads the bucket when one is named, refuses a trim of every
-// user's whole usage without RemoveAll with InvalidArgument, a uid without
-// an id naming no user, then trims.
+// Execute loads the bucket when one is named, refuses a trim of every user
+// without RemoveAll with InvalidArgument, a uid without an id naming no user,
+// then trims. radosgw asks for remove-all only when the trim gives no range
+// either
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_usage.cc#L108-L120 at v19.2.7
+// and v20.2.4).
 func (o *TrimUsage) Execute(ctx context.Context, r *Request) error {
 	user, bucket, err := usageScope(ctx, r.Env, o.UID, o.Tenant, o.Bucket)
 	if err != nil {
 		return err
 	}
-	if meta.ParseUserID(o.UID).ID == "" && o.Bucket == "" && o.Start == 0 && o.End == math.MaxUint64 && !o.RemoveAll {
-		return ErrInvalidArgument
+	if meta.ParseUserID(o.UID).ID == "" && o.Bucket == "" && !o.RemoveAll {
+		return ErrInvalidArgument.WithMessage("the trim names neither a user nor a bucket: to trim every user's usage, add remove-all=true")
 	}
 	return r.Env.UsageReader.TrimUsage(ctx, user, bucket, o.Start, o.End)
 }

@@ -60,7 +60,7 @@ func createKey(ctx context.Context, w http.ResponseWriter, r *op.Request, q Requ
 	if v, ok := a.Get("active"); ok && v == "" && fl.err == nil {
 		fl.err = op.ErrInvalidArgument
 	}
-	if err := runChecked(ctx, o, r, fl.err); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, fl.err); err != nil {
 		return err
 	}
 	return WriteBody(w, r, q, func(f formatter.Formatter) {
@@ -86,7 +86,7 @@ func removeKey(ctx context.Context, w http.ResponseWriter, r *op.Request, q Requ
 	if t, _ := a.String("key-type", ""); t != "" {
 		o.Key.Type = op.ParseKeyType(t)
 	}
-	if err := op.Run(ctx, o, r); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, nil); err != nil {
 		return err
 	}
 	WriteEmpty(w, r, http.StatusOK)
@@ -119,7 +119,7 @@ func createSubuser(ctx context.Context, w http.ResponseWriter, r *op.Request, q 
 	fl := &flags{a: a}
 	o.Key.GenSecret = fl.get("generate-secret", false)
 	o.Key.GenAccess = fl.get("gen-access-key", false)
-	if err := runChecked(ctx, o, r, fl.err); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, fl.err); err != nil {
 		return err
 	}
 	return WriteBody(w, r, q, func(f formatter.Formatter) { dumpSubusers(f, o.Result) })
@@ -142,7 +142,7 @@ func modifySubuser(ctx context.Context, w http.ResponseWriter, r *op.Request, q 
 	o.Key.Type = subuserKeyType(a)
 	fl := &flags{a: a}
 	o.Key.GenSecret = fl.get("generate-secret", false)
-	if err := runChecked(ctx, o, r, fl.err); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, fl.err); err != nil {
 		return err
 	}
 	return WriteBody(w, r, q, func(f formatter.Formatter) { dumpSubusers(f, o.Result) })
@@ -159,7 +159,7 @@ func removeSubuser(ctx context.Context, w http.ResponseWriter, r *op.Request, q 
 	o.Subuser, _ = a.String("subuser", "")
 	fl := &flags{a: a}
 	o.PurgeKeys = fl.get("purge-keys", true)
-	if err := runChecked(ctx, o, r, fl.err); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, fl.err); err != nil {
 		return err
 	}
 	WriteEmpty(w, r, http.StatusOK)
@@ -175,7 +175,7 @@ func addCaps(ctx context.Context, w http.ResponseWriter, r *op.Request, q Reques
 	o := op.NewAddCaps()
 	o.UID = uidArg(q.Args)
 	o.Caps, _ = q.Args.String("user-caps", "")
-	if err := op.Run(ctx, o, r); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, nil); err != nil {
 		return err
 	}
 	return WriteBody(w, r, q, func(f formatter.Formatter) { o.Result.DumpAs(f, "caps") })
@@ -190,7 +190,7 @@ func removeCaps(ctx context.Context, w http.ResponseWriter, r *op.Request, q Req
 	o := op.NewRemoveCaps()
 	o.UID = uidArg(q.Args)
 	o.Caps, _ = q.Args.String("user-caps", "")
-	if err := op.Run(ctx, o, r); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, nil); err != nil {
 		return err
 	}
 	return WriteBody(w, r, q, func(f formatter.Formatter) { o.Result.DumpAs(f, "caps") })
@@ -203,7 +203,7 @@ func getQuotaInfo(ctx context.Context, w http.ResponseWriter, r *op.Request, q R
 	o := op.NewGetUserQuota()
 	o.UID = uidArg(q.Args)
 	o.QuotaType, _ = q.Args.String("quota-type", "")
-	if err := op.Run(ctx, o, r); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, nil); err != nil {
 		return err
 	}
 	rel := r.Env.Zone.Release()
@@ -257,7 +257,7 @@ func setQuotaInfo(ctx context.Context, w http.ResponseWriter, r *op.Request, q R
 	o.Params.MaxSize = quotaInt(a, fl, "max-size")
 	o.Params.MaxSizeKB = quotaInt(a, fl, "max-size-kb")
 	o.Params.Enabled = fl.ptr("enabled")
-	if err := runChecked(ctx, o, r, fl.err); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, fl.err); err != nil {
 		return err
 	}
 	WriteEmpty(w, r, http.StatusOK)
@@ -265,8 +265,10 @@ func setQuotaInfo(ctx context.Context, w http.ResponseWriter, r *op.Request, q R
 }
 
 // quotaInt is RESTArgs::get_int64 as RGWOp_Quota_Set calls it: nil when
-// absent; a value stringtoll refuses is recorded in fl.
+// absent; a value stringtoll refuses is recorded in fl, and an empty one,
+// which it reads as 0, is refused.
 func quotaInt(a Args, fl *flags, name string) *int64 {
+	a.refuseEmpty(name)
 	v, ok, err := a.Int64(name, 0)
 	switch {
 	case !ok:

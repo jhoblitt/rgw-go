@@ -12,8 +12,16 @@ import "strings"
 // radosgw looks it up outside its hex table (docs/differences.md, "A byte
 // above 0x7f in a percent-escape is a bad hex digit").
 func URLDecode(s string, inQuery bool) string {
+	text, _ := URLDecodeOK(s, inQuery)
+	return text
+}
+
+// URLDecodeOK is URLDecode, and whether every '%' was followed by two hex
+// digits. When one was not, the text URLDecode returns has lost something: all
+// of it, or the end from that '%' on.
+func URLDecodeOK(s string, inQuery bool) (text string, ok bool) {
 	if strings.IndexByte(s, '%') < 0 && strings.IndexByte(s, '+') < 0 {
-		return s
+		return s, true
 	}
 	var b strings.Builder
 	b.Grow(len(s))
@@ -21,12 +29,12 @@ func URLDecode(s string, inQuery bool) string {
 		switch c := s[i]; {
 		case c == '%':
 			if len(s)-i < 3 {
-				return b.String()
+				return b.String(), false
 			}
 			hi, okHi := unhex(s[i+1])
 			lo, okLo := unhex(s[i+2])
 			if !okHi || !okLo {
-				return ""
+				return "", false
 			}
 			b.WriteByte(hi<<4 | lo)
 			i += 2
@@ -39,7 +47,7 @@ func URLDecode(s string, inQuery bool) string {
 			b.WriteByte(c)
 		}
 	}
-	return b.String()
+	return b.String(), true
 }
 
 // unhex is HexTable::to_num for the bytes up to 0x7f.

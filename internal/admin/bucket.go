@@ -31,9 +31,7 @@ func newBucketHandlers() map[string]HandlerFunc {
 // destructive is flags.get for a flag that deletes: an empty value, which
 // RESTArgs::get_bool reads as true, is refused with the unparsable ones.
 func (f *flags) destructive(name string) bool {
-	if v, ok := f.a.Get(name); ok && v == "" && f.err == nil {
-		f.err = op.ErrInvalidArgument
-	}
+	f.a.refuseEmpty(name)
 	return f.get(name, false)
 }
 
@@ -46,15 +44,15 @@ func (f *flags) destructive(name string) bool {
 func getBucketInfo(ctx context.Context, w http.ResponseWriter, r *op.Request, q Request) error {
 	a := q.Args
 	o := op.NewBucketInfo()
-	o.UID = uidArg(a)
+	uid, bucket := a.userOrBucket()
+	o.UID, o.Bucket = meta.ParseUserID(uid), bucket
 	o.UIDGiven = o.UID.ID != ""
-	o.Bucket, _ = a.String("bucket", "")
 	o.Stats = boolArg(a, "stats", false)
 	if n, _, err := a.Uint32("max-entries", 0); err == nil {
 		o.MaxEntries = n
 	}
 	o.Marker, _ = a.String("marker", "")
-	if err := op.Run(ctx, o, r); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, nil); err != nil {
 		return err
 	}
 	rel := r.Env.Zone.Release()
@@ -216,9 +214,9 @@ func linkBucket(ctx context.Context, w http.ResponseWriter, r *op.Request, q Req
 	o.UID = uidArg(a)
 	o.AccountID, _ = a.String("account-id", "")
 	o.Bucket, _ = a.String("bucket", "")
-	o.BucketID, _ = a.String("bucket-id", "")
+	o.BucketID = a.Selector("bucket-id")
 	o.NewBucketName, _ = a.String("new-bucket-name", "")
-	if err := op.Run(ctx, o, r); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, nil); err != nil {
 		return err
 	}
 	WriteEmpty(w, r, http.StatusOK)
@@ -234,7 +232,7 @@ func unlinkBucket(ctx context.Context, w http.ResponseWriter, r *op.Request, q R
 	o.UID = uidArg(a)
 	o.AccountID, _ = a.String("account-id", "")
 	o.Bucket, _ = a.String("bucket", "")
-	if err := op.Run(ctx, o, r); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, nil); err != nil {
 		return err
 	}
 	WriteEmpty(w, r, http.StatusOK)
@@ -252,11 +250,11 @@ func removeBucket(ctx context.Context, w http.ResponseWriter, r *op.Request, q R
 	a := q.Args
 	o := op.NewRemoveBucketAdmin()
 	o.Bucket, _ = a.String("bucket", "")
-	o.Tenant, _ = a.String("tenant", "")
+	o.Tenant = a.Selector("tenant")
 	fl := &flags{a: a}
 	o.PurgeObjects = fl.destructive("purge-objects")
 	o.BypassGC = fl.destructive("bypass-gc")
-	if err := runChecked(ctx, o, r, fl.err); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, fl.err); err != nil {
 		return err
 	}
 	WriteEmpty(w, r, http.StatusOK)
@@ -271,16 +269,14 @@ func removeBucket(ctx context.Context, w http.ResponseWriter, r *op.Request, q R
 func setBucketQuota(ctx context.Context, w http.ResponseWriter, r *op.Request, q Request) error {
 	a := q.Args
 	o := op.NewSetBucketQuota()
-	var uid string
-	uid, o.UIDGiven = a.String("uid", "")
-	o.UID = meta.ParseUserID(uid)
+	o.UID, o.UIDGiven = meta.ParseUserID(a.UserSelector("uid")), a.Has("uid")
 	o.Bucket, o.BucketGiven = a.String("bucket", "")
 	fl := &flags{a: a}
 	o.Params.MaxObjects = quotaInt(a, fl, "max-objects")
 	o.Params.MaxSize = quotaInt(a, fl, "max-size")
 	o.Params.MaxSizeKB = quotaInt(a, fl, "max-size-kb")
 	o.Params.Enabled = fl.ptr("enabled")
-	if err := runChecked(ctx, o, r, fl.err); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, fl.err); err != nil {
 		return err
 	}
 	WriteEmpty(w, r, http.StatusOK)
@@ -295,7 +291,7 @@ func getBucketPolicy(ctx context.Context, w http.ResponseWriter, r *op.Request, 
 	o := op.NewGetBucketPolicyAdmin()
 	o.Bucket, _ = q.Args.String("bucket", "")
 	o.Object, _ = q.Args.String("object", "")
-	if err := op.Run(ctx, o, r); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, nil); err != nil {
 		return err
 	}
 	rel := r.Env.Zone.Release()
@@ -313,7 +309,7 @@ func removeObject(ctx context.Context, w http.ResponseWriter, r *op.Request, q R
 	o := op.NewRemoveObjectAdmin()
 	o.Bucket, _ = q.Args.String("bucket", "")
 	o.Object, _ = q.Args.String("object", "")
-	if err := op.Run(ctx, o, r); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, nil); err != nil {
 		return err
 	}
 	WriteEmpty(w, r, http.StatusOK)
