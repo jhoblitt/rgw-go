@@ -381,12 +381,18 @@ var _ = Describe("bucket ops", func() {
 					Expect(p.ObjectLock).To(Equal(want), "create %d", i)
 				}
 			})
-			It("refuses a value other than true or false", func(ctx SpecContext) {
-				_, _, err := create(ctx, bob, "plain", lock("maybe"))
-				Expect(err).To(MatchError(op.ErrInvalidArgument), "rgw_rest_s3.cc:2542-2548 at v19.2.7")
-				_, err = store.GetBucket(ctx, "", "plain")
-				Expect(err).To(MatchError(op.ErrNoSuchBucket))
-			})
+			DescribeTable("refuses a value other than true or false",
+				func(ctx SpecContext, v string) {
+					_, _, err := create(ctx, bob, "plain", lock(v))
+					Expect(err).To(MatchError(op.ErrInvalidArgument), "rgw_rest_s3.cc:2542-2548 at v19.2.7")
+					_, err = store.GetBucket(ctx, "", "plain")
+					Expect(err).To(MatchError(op.ErrNoSuchBucket))
+				},
+				Entry("another word", "maybe"),
+				Entry("an empty value", ""),
+				Entry("false with a long s, U+017F, which only Unicode folds to s", "fal\u017fe"),
+				Entry("false and a NUL, which iequals compares", "false\x00"),
+			)
 			DescribeTable("creates a bucket with neither flag for a header of false in any case, or none",
 				func(ctx SpecContext, edit []func(*op.CreateBucket)) {
 					_, _, err := create(ctx, bob, "plain", edit...)
@@ -396,6 +402,7 @@ var _ = Describe("bucket ops", func() {
 					Expect(rec.Info.Flags).To(BeZero())
 				},
 				Entry("False", []func(*op.CreateBucket){lock("False")}),
+				Entry("FALSE", []func(*op.CreateBucket){lock("FALSE")}),
 				Entry("no header", []func(*op.CreateBucket){}),
 			)
 			It("answers the owner's re-create of a bucket without object lock as having existed, changing nothing", func(ctx SpecContext) {

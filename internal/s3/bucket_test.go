@@ -210,6 +210,27 @@ var _ = Describe("create_bucket, delete_bucket, stat_bucket and get_bucket_locat
 			Entry("true creates the bucket versioned with object lock enabled", "true", 200, "", uint32(meta.BucketVersioned|meta.BucketObjLockEnabled)),
 			Entry("false creates the bucket with neither", "false", 200, "", uint32(0)),
 		)
+		// U+017F, the long s, folds to s in Unicode and not in the C locale.
+		DescribeTable("folds only the ASCII letters of x-amz-bucket-object-lock-enabled",
+			func(ctx SpecContext, rel denc.Release, v string, code int) {
+				setup(rel, "ceph-objectstore")
+				rec := put("/plain", "", "x-amz-bucket-object-lock-enabled", v)
+				Expect(rec.Code).To(Equal(code), rec.Body.String())
+				_, err := store.GetBucket(ctx, "", "plain")
+				if code == 200 {
+					Expect(err).NotTo(HaveOccurred())
+					return
+				}
+				Expect(rec.Body.String()).To(ContainSubstring("<Code>InvalidArgument</Code>"))
+				Expect(err).To(MatchError(op.ErrNoSuchBucket))
+			},
+			Entry("a long s on Squid", denc.Squid, "fal\u017fe", 400),
+			Entry("a long s on Tentacle", denc.Tentacle, "fal\u017fe", 400),
+			Entry("a long s among capitals on Squid", denc.Squid, "FAL\u017fE", 400),
+			Entry("a long s among capitals on Tentacle", denc.Tentacle, "FAL\u017fE", 400),
+			Entry("ASCII capitals on Squid", denc.Squid, "FALSE", 200),
+			Entry("ASCII capitals on Tentacle", denc.Tentacle, "FALSE", 200),
+		)
 		It("creates a bucket with object lock that GetObjectLockConfiguration reads as enabled with no rule, and takes a rule", func(ctx SpecContext) {
 			Expect(put("/plain", "", "x-amz-bucket-object-lock-enabled", "true").Code).To(Equal(200))
 			rec := serveReq(h, http.MethodGet, "/plain?object-lock", nil)
