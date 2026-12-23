@@ -19715,7 +19715,8 @@ Every new entry adds its row to this table, in document order.
     Tentacle backport, [#83312](https://tracker.ceph.com/issues/83312),
     [ceph/ceph#74053](https://github.com/ceph/ceph/pull/74053), merged on
     2026-12-17. [#82706](https://tracker.ceph.com/issues/82706) is the same
-    defect, closed as Won't Fix - EOL.
+    defect, closed as Won't Fix - EOL, its
+    [ceph/ceph#73435](https://github.com/ceph/ceph/pull/73435) unmerged.
   - Squid's ignored headers are
     [#23264](https://tracker.ceph.com/issues/23264), fixed at main
     7e15bef2403 by
@@ -19725,7 +19726,8 @@ Every new entry adds its row to this table, in document order.
     [ceph/ceph#69277](https://github.com/ceph/ceph/pull/69277). Its Squid
     backport, [#78731](https://tracker.ceph.com/issues/78731), was rejected
     on 2026-07-27. [#82707](https://tracker.ceph.com/issues/82707) is the
-    same on reef, closed as Won't Fix - EOL.
+    same on reef, closed as Won't Fix - EOL, its
+    [ceph/ceph#73513](https://github.com/ceph/ceph/pull/73513) unmerged.
   - The copy's empty policy environment is
     [#74739](https://tracker.ceph.com/issues/74739), fixed at main
     184224e1d2f by
