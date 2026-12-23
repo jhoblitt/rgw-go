@@ -9434,6 +9434,42 @@ differ, rgw-go does the following.
   earlier generation a reshard left behind. A delete that loses the race
   for the entry point itself leaves everything in place on both, answered
   204.
+- **A bucket delete is authorized again when the bucket has changed.**
+  DeleteBucket is let through on the record the gateway has. When RADOS holds
+  another, rgw-go checks the requester's permission against that one before it
+  claims it, and before it aborts any upload, by the rule for a retried write ("A
+  PutBucketAcl that loses a race is retried, and every retried bucket write is
+  authorized again"). So a former owner cannot delete a bucket a link has just
+  given to another user: the delete answers 403 AccessDenied with the bucket and
+  its uploads as they were. Only when the link lands while a page of uploads is
+  being aborted are uploads lost, up to 1000, all of them started before the link.
+  The check costs a bucket with uploads one read more for each thousand. radosgw
+  reads the bucket again
+  as the delete begins and removes what it finds
+  ([rgw_sal_rados.cc:356-360](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L356-L360),
+  [rgw_sal_rados.cc:373-377](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L373-L377);
+  docs/ceph-upstream-bugs.md, "[radosgw's bucket delete removes a bucket that
+  changed hands since its permission
+  check](ceph-upstream-bugs.md#radosgws-bucket-delete-removes-a-bucket-that-changed-hands-since-its-permission-check)").
+  rgw-go reads the entry point past its metadata cache too, one read for each
+  delete: one cached from before a link failed every try until it expired.
+- **An object is written and deleted as the gateway's record of the bucket says,
+  as in radosgw.** A gateway that has missed another's PutBucketVersioning deletes the
+  object itself where the bucket would keep it under a delete marker, until the
+  record arrives or expires. rgw-go decides this on its cached record, as radosgw
+  does ([rgw_sal_rados.cc:2938-2941](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L2938-L2941),
+  [rgw_sal_rados.cc:3776-3779](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L3776-L3779)): reading the
+  bucket from RADOS would cost every DELETE a read or two. An admin's object
+  removal does read it ("The other admin bucket routes differ from radosgw in
+  four ways").
+
+  A PUT is authorized once, on that record, in both gateways
+  ([rgw_op.cc:528](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L528) and
+  [rgw_op.cc:3982](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3982),
+  [rgw_op.cc:558](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L558) and
+  [rgw_op.cc:4191](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4191)). So through a gateway that
+  missed a link, or in a PUT under way as the link runs, a former owner still
+  stores objects in the bucket, under the settings it had.
 - **An owner's entry naming another instance stays.** radosgw unlinks a
   bucket from its owner's list by the bucket's name, whatever instance the
   entry names: a delete that found its entry point re-pointed at a bucket

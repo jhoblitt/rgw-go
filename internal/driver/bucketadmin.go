@@ -1548,9 +1548,10 @@ func sameClaim(a, b *op.BucketRecord) bool {
 }
 
 // claimRemoval is a removal's first write, the claim of an empty bucket
-// (markRemoval), read again past another writer's change. It returns cur at
-// the version written.
-func (s *Store) claimRemoval(ctx context.Context, cur *op.BucketRecord) (*op.BucketRecord, error) {
+// (markRemoval), read again past another writer's change, and judged again by
+// allowed when it is not nil: the change may have given the bucket to another
+// owner. It returns cur at the version written.
+func (s *Store) claimRemoval(ctx context.Context, cur *op.BucketRecord, allowed func(*op.BucketRecord) error) (*op.BucketRecord, error) {
 	for range maxRemoveRetries {
 		marked, err := s.markRemoval(ctx, cur)
 		if !errors.Is(err, op.ErrConcurrentModification) || errors.Is(err, op.ErrRenamePending) {
@@ -1562,6 +1563,11 @@ func (s *Store) claimRemoval(ctx context.Context, cur *op.BucketRecord) (*op.Buc
 		}
 		if err != nil {
 			return nil, err
+		}
+		if allowed != nil {
+			if err := allowed(next); err != nil {
+				return nil, err
+			}
 		}
 		cur = next
 	}

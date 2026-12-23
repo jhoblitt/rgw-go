@@ -29,6 +29,11 @@ func (c *countingBuckets) DeleteBucket(ctx context.Context, rec *op.BucketRecord
 	return c.BucketStore.DeleteBucket(ctx, rec)
 }
 
+func (c *countingBuckets) DeleteBucketAuthorized(ctx context.Context, rec *op.BucketRecord, allowed func(*op.BucketRecord) error) error {
+	c.deletes++
+	return c.BucketStore.DeleteBucketAuthorized(ctx, rec, allowed)
+}
+
 var _ = Describe("a bucket whose instance names another zonegroup", func() {
 	const (
 		localZG   = "zg-east"

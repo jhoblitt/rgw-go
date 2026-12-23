@@ -1004,8 +1004,10 @@ const abortMultipartsPage = 1000
 // abort_multiparts does not take (docs/differences.md, "A bucket delete aborts
 // its multipart uploads under their completion lock"). A purge's hold, nil for
 // any other caller, answers the bucket before each page, and its error ends the
-// pass with nothing more aborted.
-func (s *Store) abortMultiparts(ctx context.Context, rec *op.BucketRecord, hold op.BucketHold) (aborted int, err error) {
+// pass with nothing more aborted. allowed, when not nil, judges the bucket as read
+// past the cache once a page has uploads to abort, so that none started for an
+// owner the bucket went to is aborted for a request of the former one's.
+func (s *Store) abortMultiparts(ctx context.Context, rec *op.BucketRecord, hold op.BucketHold, allowed func(*op.BucketRecord) error) (aborted int, err error) {
 	var marker string
 	for {
 		if hold != nil {
@@ -1017,6 +1019,18 @@ func (s *Store) abortMultiparts(ctx context.Context, rec *op.BucketRecord, hold 
 		res, err := s.ListObjects(ctx, rec, op.ListObjectsParams{NS: meta.NSMultipart, NameFilter: meta.IsMultipartMeta, Marker: marker, MaxKeys: abortMultipartsPage})
 		if err != nil {
 			return aborted, err
+		}
+		if allowed != nil && len(res.Entries) > 0 {
+			rec, err = s.rereadInstance(ctx, rec.Info.Bucket)
+			if errors.Is(err, op.ErrNoSuchBucket) {
+				return aborted, fmt.Errorf("%w: %w", op.ErrNoSuchKey, err)
+			}
+			if err != nil {
+				return aborted, err
+			}
+			if aerr := allowed(rec); aerr != nil {
+				return aborted, aerr
+			}
 		}
 		for i := range res.Entries {
 			e := &res.Entries[i]

@@ -41,6 +41,15 @@ type FakeBucketStore struct {
 	deleteBucketReturnsOnCall map[int]struct {
 		result1 error
 	}
+	DeleteBucketAuthorizedStub        func(context.Context, *op.BucketRecord, func(now *op.BucketRecord) error) error
+	deleteBucketAuthorizedMutex       sync.RWMutex
+	deleteBucketAuthorizedArgsForCall []FakeBucketStoreDeleteBucketAuthorizedArgs
+	deleteBucketAuthorizedReturns     struct {
+		result1 error
+	}
+	deleteBucketAuthorizedReturnsOnCall map[int]struct {
+		result1 error
+	}
 	DeleteBucketPurgedStub        func(context.Context, op.BucketHold, *meta.Owner) error
 	deleteBucketPurgedMutex       sync.RWMutex
 	deleteBucketPurgedArgsForCall []FakeBucketStoreDeleteBucketPurgedArgs
@@ -189,6 +198,13 @@ type FakeBucketStoreCreateBucketArgs struct {
 type FakeBucketStoreDeleteBucketArgs struct {
 	Arg1 context.Context
 	Arg2 *op.BucketRecord
+}
+
+// FakeBucketStoreDeleteBucketAuthorizedArgs holds the arguments of one call to DeleteBucketAuthorized.
+type FakeBucketStoreDeleteBucketAuthorizedArgs struct {
+	Arg1 context.Context
+	Arg2 *op.BucketRecord
+	Arg3 func(now *op.BucketRecord) error
 }
 
 // FakeBucketStoreDeleteBucketPurgedArgs holds the arguments of one call to DeleteBucketPurged.
@@ -480,6 +496,73 @@ func (fake *FakeBucketStore) DeleteBucketReturnsOnCall(i int, result1 error) {
 		})
 	}
 	fake.deleteBucketReturnsOnCall[i] = struct {
+		result1 error
+	}{result1}
+}
+
+func (fake *FakeBucketStore) DeleteBucketAuthorized(arg1 context.Context, arg2 *op.BucketRecord, arg3 func(now *op.BucketRecord) error) error {
+	fake.deleteBucketAuthorizedMutex.Lock()
+	ret, specificReturn := fake.deleteBucketAuthorizedReturnsOnCall[len(fake.deleteBucketAuthorizedArgsForCall)]
+	fake.deleteBucketAuthorizedArgsForCall = append(fake.deleteBucketAuthorizedArgsForCall, FakeBucketStoreDeleteBucketAuthorizedArgs{arg1, arg2, arg3})
+	stub := fake.DeleteBucketAuthorizedStub
+	fakeReturns := fake.deleteBucketAuthorizedReturns
+	fake.recordInvocation("DeleteBucketAuthorized", []interface{}{arg1, arg2, arg3})
+	fake.deleteBucketAuthorizedMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2, arg3)
+	}
+	if specificReturn {
+		return ret.result1
+	}
+	return fakeReturns.result1
+}
+
+func (fake *FakeBucketStore) DeleteBucketAuthorizedCallCount() int {
+	fake.deleteBucketAuthorizedMutex.RLock()
+	defer fake.deleteBucketAuthorizedMutex.RUnlock()
+	return len(fake.deleteBucketAuthorizedArgsForCall)
+}
+
+func (fake *FakeBucketStore) DeleteBucketAuthorizedCalls(stub func(context.Context, *op.BucketRecord, func(now *op.BucketRecord) error) error) {
+	fake.deleteBucketAuthorizedMutex.Lock()
+	defer fake.deleteBucketAuthorizedMutex.Unlock()
+	fake.DeleteBucketAuthorizedStub = stub
+}
+
+func (fake *FakeBucketStore) DeleteBucketAuthorizedArgsForCall(i int) (context.Context, *op.BucketRecord, func(now *op.BucketRecord) error) {
+	fake.deleteBucketAuthorizedMutex.RLock()
+	defer fake.deleteBucketAuthorizedMutex.RUnlock()
+	argsForCall := fake.deleteBucketAuthorizedArgsForCall[i]
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeBucketStore) DeleteBucketAuthorizedArgs() []FakeBucketStoreDeleteBucketAuthorizedArgs {
+	fake.deleteBucketAuthorizedMutex.RLock()
+	defer fake.deleteBucketAuthorizedMutex.RUnlock()
+	args := make([]FakeBucketStoreDeleteBucketAuthorizedArgs, len(fake.deleteBucketAuthorizedArgsForCall))
+	copy(args, fake.deleteBucketAuthorizedArgsForCall)
+	return args
+}
+
+func (fake *FakeBucketStore) DeleteBucketAuthorizedReturns(result1 error) {
+	fake.deleteBucketAuthorizedMutex.Lock()
+	defer fake.deleteBucketAuthorizedMutex.Unlock()
+	fake.DeleteBucketAuthorizedStub = nil
+	fake.deleteBucketAuthorizedReturns = struct {
+		result1 error
+	}{result1}
+}
+
+func (fake *FakeBucketStore) DeleteBucketAuthorizedReturnsOnCall(i int, result1 error) {
+	fake.deleteBucketAuthorizedMutex.Lock()
+	defer fake.deleteBucketAuthorizedMutex.Unlock()
+	fake.DeleteBucketAuthorizedStub = nil
+	if fake.deleteBucketAuthorizedReturnsOnCall == nil {
+		fake.deleteBucketAuthorizedReturnsOnCall = make(map[int]struct {
+			result1 error
+		})
+	}
+	fake.deleteBucketAuthorizedReturnsOnCall[i] = struct {
 		result1 error
 	}{result1}
 }

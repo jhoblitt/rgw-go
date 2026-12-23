@@ -419,7 +419,7 @@ var _ = Describe("admin bucket ops", func() {
 		rec, err := store.GetBucket(ctx, "", "test")
 		Expect(err).NotTo(HaveOccurred())
 		buckets := new(opfakes.FakeBucketStore)
-		buckets.DeleteBucketReturns(op.ErrRemovalRaced)
+		buckets.DeleteBucketAuthorizedReturns(op.ErrRemovalRaced)
 		env.Buckets = buckets
 		r := &op.Request{Env: env, BucketRec: rec}
 		Expect((&op.DeleteBucket{}).Execute(ctx, r)).To(MatchError(op.ErrConcurrentModification), "the bucket stays, so not success")
@@ -428,7 +428,7 @@ var _ = Describe("admin bucket ops", func() {
 		rec, err := store.GetBucket(ctx, "", "test")
 		Expect(err).NotTo(HaveOccurred())
 		buckets := new(opfakes.FakeBucketStore)
-		buckets.DeleteBucketReturns(op.ErrRenamePending)
+		buckets.DeleteBucketAuthorizedReturns(op.ErrRenamePending)
 		env.Buckets = buckets
 		r := &op.Request{Env: env, BucketRec: rec}
 		Expect((&op.DeleteBucket{}).Execute(ctx, r)).To(MatchError(op.ErrConcurrentModification), "not the lost race taken as success")
@@ -438,7 +438,7 @@ var _ = Describe("admin bucket ops", func() {
 		rec, err := store.GetBucket(ctx, "", "test")
 		Expect(err).NotTo(HaveOccurred())
 		buckets := new(opfakes.FakeBucketStore)
-		buckets.DeleteBucketReturns(op.ErrNamedElsewhere)
+		buckets.DeleteBucketAuthorizedReturns(op.ErrNamedElsewhere)
 		env.Buckets = buckets
 		r := &op.Request{Env: env, BucketRec: rec}
 		Expect((&op.DeleteBucket{}).Execute(ctx, r)).To(MatchError(op.ErrConcurrentModification), "not the lost race taken as success")

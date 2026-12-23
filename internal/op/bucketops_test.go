@@ -869,12 +869,35 @@ var _ = Describe("bucket ops", func() {
 		It("refuses a requester the authorizer refuses", func(ctx SpecContext) {
 			Expect(op.Run(ctx, &op.DeleteBucket{}, request(alice, "plain"))).To(MatchError(op.ErrAccessDenied))
 		})
+		for name, admin := range map[string]bool{"refuses a requester": false, "lets an admin through": true} {
+			It(name+" whom the bucket, changed since it was loaded, no longer lets delete it", func(ctx SpecContext) {
+				rec, err := store.GetBucket(ctx, "", "plain")
+				Expect(err).NotTo(HaveOccurred())
+				now := *rec
+				now.Info.Owner = meta.UserOwner(alice.Info.UserID)
+				buckets := &opfakes.FakeBucketStore{}
+				buckets.GetBucketReturns(rec, nil)
+				buckets.DeleteBucketAuthorizedStub = func(_ context.Context, _ *op.BucketRecord, allowed func(*op.BucketRecord) error) error {
+					return allowed(&now)
+				}
+				env.Buckets = buckets
+				r := request(bob, "plain")
+				r.Identity.Admin = admin
+				err = op.Run(ctx, &op.DeleteBucket{}, r)
+				Expect(buckets.DeleteBucketAuthorizedCallCount()).To(Equal(1))
+				if admin {
+					Expect(err).NotTo(HaveOccurred())
+				} else {
+					Expect(err).To(MatchError(op.ErrAccessDenied))
+				}
+			})
+		}
 		It("answers success when the store lost an entry-point race", func(ctx SpecContext) {
 			rec, err := store.GetBucket(ctx, "", "plain")
 			Expect(err).NotTo(HaveOccurred())
 			buckets := &opfakes.FakeBucketStore{}
 			buckets.GetBucketReturns(rec, nil)
-			buckets.DeleteBucketReturns(op.ErrConcurrentModification)
+			buckets.DeleteBucketAuthorizedReturns(op.ErrConcurrentModification)
 			env.Buckets = buckets
 			Expect(op.Run(ctx, &op.DeleteBucket{}, request(bob, "plain"))).To(Succeed(), "rgw_op.cc:3792-3797")
 		})

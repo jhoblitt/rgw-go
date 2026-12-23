@@ -555,11 +555,18 @@ func (o *DeleteBucket) VerifyPermission(ctx context.Context, r *Request) error {
 // ConcurrentModification first, as its other name shares the index
 // (docs/differences.md, "Bucket link and unlink write differently from
 // radosgw").
-func (*DeleteBucket) Execute(ctx context.Context, r *Request) error {
+//
+// The requester is authorized again when the bucket has changed since it was
+// loaded, as for a retried bucket write (RetryRacedWriteReauthorized): it may
+// be another owner's by then.
+func (o *DeleteBucket) Execute(ctx context.Context, r *Request) error {
 	if err := refuseUnfinishedRename(ctx, r.Env, r.BucketRec); err != nil {
 		return err
 	}
-	err := r.Env.Buckets.DeleteBucket(ctx, r.BucketRec)
+	err := r.Env.Buckets.DeleteBucketAuthorized(ctx, r.BucketRec, func(now *BucketRecord) error {
+		r.BucketRec = now
+		return reauthorize(r, func() error { return o.VerifyPermission(ctx, r) })
+	})
 	if lostRace(err) {
 		return nil
 	}

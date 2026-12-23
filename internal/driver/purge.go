@@ -59,7 +59,7 @@ func (s *Store) PurgeBypassGC(ctx context.Context, hold op.BucketHold) error {
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_sal_rados.cc#L492-L495):
 	// the ordinary abort, whose parts the garbage collector takes
 	// under the upload id.
-	if _, err := s.abortMultiparts(ctx, rec, hold); err != nil {
+	if _, err := s.abortMultiparts(ctx, rec, hold, nil); err != nil {
 		return err
 	}
 	p := &bypassPurge{s: s, sem: semaphore.NewWeighted(int64(max(s.w.opts.gcMaxConcurrentIO, 1)))}

@@ -305,6 +305,7 @@ its checks against the source at a named tag.
 | [radosgw's user suspension and account adoption act on another owner's bucket through a stale list entry](#radosgws-user-suspension-and-account-adoption-act-on-another-owners-bucket-through-a-stale-list-entry) | [#83804](https://tracker.ceph.com/issues/83804) | [ceph/ceph#74611](https://github.com/ceph/ceph/pull/74611) | ✓ |
 | [radosgw cannot suspend a user whose bucket list names a bucket that is gone](#radosgw-cannot-suspend-a-user-whose-bucket-list-names-a-bucket-that-is-gone) | [#83804](https://tracker.ceph.com/issues/83804) | [ceph/ceph#74611](https://github.com/ceph/ceph/pull/74611) | ✓ |
 | [radosgw's bucket unlink judges the bucket's owner on a cached entry point](#radosgws-bucket-unlink-judges-the-buckets-owner-on-a-cached-entry-point) | none | none | ✓ |
+| [radosgw's bucket delete removes a bucket that changed hands since its permission check](#radosgws-bucket-delete-removes-a-bucket-that-changed-hands-since-its-permission-check) | none | none | ✓ |
 | [radosgw's x-amz-expiration reports a NoncurrentVersionExpiration rule](#radosgws-x-amz-expiration-reports-a-noncurrentversionexpiration-rule) | [#77564](https://tracker.ceph.com/issues/77564) | [ceph/ceph#69642](https://github.com/ceph/ceph/pull/69642), [ceph/ceph#70493](https://github.com/ceph/ceph/pull/70493), [ceph/ceph#70494](https://github.com/ceph/ceph/pull/70494) |  |
 | [radosgw's lifecycle transition of an encrypted multipart object drops its part lengths](#radosgws-lifecycle-transition-of-an-encrypted-multipart-object-drops-its-part-lengths) | [#23264](https://tracker.ceph.com/issues/23264) | [ceph/ceph#63794](https://github.com/ceph/ceph/pull/63794), [ceph/ceph#68807](https://github.com/ceph/ceph/pull/68807), [ceph/ceph#68826](https://github.com/ceph/ceph/pull/68826) |  |
 | [s3-tests' TargetObjectKeyFormat probe always answers True](#s3-tests-targetobjectkeyformat-probe-always-answers-true) | pending | pending | ✓ |
@@ -16358,6 +16359,38 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** no issue or pull request. A search of tracker.ceph.com and of
   ceph/ceph's pull requests on 2026-12-23, by the function names, the error message
   and the operation, found none.
+
+## radosgw's bucket delete removes a bucket that changed hands since its permission check
+
+- **Kind:** possible security defect, unfixed at v19.2.7 and v20.2.4: a former
+  owner's DeleteBucket can remove the new owner's empty bucket. Unreproduced on
+  radosgw: derived from the source. rgw-go's own form, fixed since, was run on the
+  emulator.
+- **Evidence:**
+  - `RGWDeleteBucket` checks the requester's permission on the record the request
+    loaded, and `execute` calls `RadosBucket::remove`
+    ([rgw_op.cc:3709-3725](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3709-L3725),
+    [rgw_op.cc:3937-3953](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L3937-L3953)).
+  - `RadosBucket::remove` loads the bucket again, and lists, deletes and unlinks
+    whatever bucket and owner that finds, comparing neither with the first record
+    ([rgw_sal_rados.cc:354-360](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L354-L360),
+    [rgw_sal_rados.cc:441-462](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L441-L462),
+    [rgw_sal_rados.cc:371-377](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L371-L377),
+    [rgw_sal_rados.cc:458-483](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L458-L483)).
+- **Trigger:** alice's DELETE of her empty bucket passes the permission check;
+  `radosgw-admin bucket link` gives the bucket to bob; the delete's second load
+  finds bob's record.
+- **Impact:** the bucket is gone and off bob's list, though alice had no right to
+  delete it any more. It must be empty, so no object is lost, but its name, policy,
+  configuration and unfinished uploads are. The window is short, and an administrator opens it.
+- **Releases:** v19.2.7 and v20.2.4.
+- **rgw-go:** checks the permission again on a record that has changed
+  (`DeleteBucketAuthorized`, `internal/driver/bucketops.go`);
+  `docs/differences.md`, "A bucket delete is authorized again when the bucket has
+  changed".
+- **Upstream:** no issue or pull request. A search of tracker.ceph.com and of ceph/ceph's
+  pull requests on 2026-12-23, by `RadosBucket::remove` and by the operation, found
+  other defects of the removal only.
 
 ## radosgw's x-amz-expiration reports a NoncurrentVersionExpiration rule
 
