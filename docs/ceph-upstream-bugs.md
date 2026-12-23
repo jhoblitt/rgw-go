@@ -11942,8 +11942,8 @@ Every new entry adds its row to this table, in document order.
   `user.rgw.mp_completion_instance`, the instance of the version the
   completion writes, `null` for the key's own head, in the op that renews
   the lock. It removes them after a head write that certainly wrote
-  nothing, and keeps them once a head landed, whatever its completion or
-  its link answered ("[radosgw's CompleteMultipartUpload leaves its upload
+  nothing, and after it removed the version of a refused link with the parts
+  kept; otherwise it keeps them once a head landed ("[radosgw's CompleteMultipartUpload leaves its upload
   whole when its head lands and write_meta
   fails](#radosgws-completemultipartupload-leaves-its-upload-whole-when-its-head-lands-and-write_meta-fails)").
   A completion that finds a record finishes the earlier one, writing no
@@ -30771,10 +30771,11 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** differs: an unversioned head write's index completion is not
   awaited and fails no write (`docs/differences.md`, "A versioned write
   awaits its index completion"), and a versioned completion whose head
-  landed keeps its completion record whatever its completion or its link
-  answers, so a retry reads the version the record names, finishing it
-  while it carries the recorded tag and refusing with 404 NoSuchUpload once
-  a removal took it (`completeLocked` and `replayRecorded`,
+  landed keeps its completion record while that head stands, so a retry reads
+  the version the record names, finishing it while it carries the recorded
+  tag and refusing once another removal took it. One whose link was refused
+  removes its version with the parts kept, then its record, and a retry
+  completes the upload (`completeLocked` and `replayRecorded`,
   `internal/driver/mp_complete.go`; `docs/differences.md`, "A
   CompleteMultipartUpload records itself on the meta object before its head
   write"). Pinned in `internal/driver/mp_complete_versioned_test.go`.

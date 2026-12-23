@@ -328,8 +328,11 @@ review and verified against the tree.
   whose versioning is enabled, and `null` for the key's own head. Both go
   on the meta object in the op that renews the completion lock, before the
   head write, and both are removed after a head write that certainly wrote
-  nothing. After one that timed out they stay, and so they do once a head
-  landed, whatever its completion or its link then answered, where the PR
+  nothing, and once a version whose link was refused is removed again with
+  its parts kept (below), each time in an op that compares the tag, since the
+  lock may have lapsed and the record be a later completion's. After a head
+  write that timed out they stay, and so they do while a head that landed
+  stands, whatever its completion or its link then answered, where the PR
   removes them after any failure but a timeout: that head names the parts,
   and a removal of its version queues them for the GC
   (`docs/ceph-upstream-bugs.md`, "[radosgw's CompleteMultipartUpload leaves
@@ -372,13 +375,12 @@ review and verified against the tree.
   with the recorded instance
   without reading its link (`driver/rados/rgw_sal_rados.cc:4632-4664` at
   2c1db8239cc), so a version whose link never landed is answered as
-  written though its key's OLH does not name it. A
-  retry of a completion into a version that its link's refusal, or the
-  check after its link that voided a conditional completion with 412,
-  removed with its parts therefore answers 500, and the upload has to be
-  aborted: S3 lets an upload whose completion its condition refused be
-  completed again, and rgw-go does when the condition refused it before its
-  head write. A floor radosgw coexists with the record without knowing it:
+  written though its key's OLH does not name it. S3 lets an upload whose
+  completion its condition refused be completed again, and rgw-go does,
+  whether the condition refused it before its head write or at its link: the
+  completion then removes its version, keeps the parts and takes its record
+  back, and a retry through either gateway completes the upload ("rgw-go
+  removes the instance a failed versioned write made"). A floor radosgw coexists with the record without knowing it:
   - it reads a meta object's `user.rgw.*` xattrs, the record's among them
     (`raw_obj_stat`'s `rgw_filter_attrset`, `driver/rados/rgw_rados.cc:8866`
     at v19.2.6, `:9810` at v20.2.4), and no code at either tag names them;
@@ -15048,12 +15050,10 @@ does the following.
     [rgw_rados.cc:3492-3495](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3492-L3495)).
     rgw-go sends no link: its awaited index completion meets complete_op's
     EINVAL for a tag no entry holds, and it removes the version with its tails,
-    a completion's its parts, as after any link the class refused. It answers
-    503 SlowDown, which a client retries. The retry of a PUT or a copy writes a
-    new version. Until WP-46 a completion's does not succeed: the removal
-    queued the parts and left the upload with its record, so rgw-go answers the
-    retry 500 until the upload is aborted, and a radosgw, which reads no
-    record, answers it 200 over parts the GC removes. Any write of a named
+    but for a completion's, which are its upload's parts and stay, as after any
+    link the class refused ("rgw-go removes the instance a failed versioned
+    write made"). It answers 503 SlowDown, which a client retries, and the
+    retry writes a new version, through either gateway. Any write of a named
     version that paused that long is failed so, a PUT, a copy or another
     upload's completion too, where radosgw's abort would let it finish. A
     multisite sync of radosgw's takes that ENOENT for an object gone at the
@@ -16449,6 +16449,53 @@ does the following.
   with `purge-objects` removes the bucket. The removal that fails is
   tracked by V30. A failed versioned delete makes
   no version and removes none.
+
+  The tails of a CompleteMultipartUpload's version are the parts of an upload
+  that still stands, and queuing them would have a retry through a radosgw,
+  which reads no completion record, answer 200 for an object whose data the GC
+  then removes. So the completion removes its version without queuing any
+  (`removeRefused`, `internal/driver/put_versioned.go`), as an abort removes a
+  version never linked: the index entry first, compared as read, so that no
+  link of the version can land after it, and then the head
+  ("AbortMultipartUpload leaves a completed upload's parts alone"). It then
+  removes its record, and a retry completes the upload. radosgw leaves the
+  head, the entry and the upload, which a retry completes into a second
+  version over the same parts. A conditional completion's link never lands on
+  a condition that no longer holds, since the removal of a version unlinked
+  again is in the key's OLH log, where the replay of any gateway would queue
+  the parts ("A conditional write to a versioned bucket commits only if its
+  condition held when it linked").
+
+  A completion that stops on the way, or whose removal fails, queues nothing
+  and leaves its record for as long as its version's head or entry may stand.
+  A retry through rgw-go then links the version, or answers 500 once the
+  version's entry is gone or under removal, until the upload is aborted, which
+  frees every part. A radosgw's retry completes the upload into a version of
+  its own over the same parts, and the upload is gone.
+
+  The first version then stays when the completion stopped before the removal
+  of its entry: a head, and an instance entry at versioned epoch 0. No S3
+  listing shows it, but the bucket's stats count it, so the object is counted
+  twice. `radosgw-admin bucket check unlinked` reports it, and with `--fix`
+  removes it with its tails, which are the acknowledged version's data
+  (`docs/ceph-upstream-bugs.md`, "[radosgw-admin bucket check unlinked --fix
+  can remove a completed multipart object's
+  data](ceph-upstream-bugs.md#radosgw-admin-bucket-check-unlinked---fix-can-remove-a-completed-multipart-objects-data)").
+  Do not run it with `--fix` on a versioned bucket where a completion, through
+  a gateway of either kind, may ever have stopped so. The version it removes
+  stays until something removes it, however long ago the upload ended, so
+  neither a longer `--min-age-hours` nor a bucket without uploads makes it
+  safe. Nor is it safe before the upload is completed again: it then queues
+  the parts of an upload that still stands, and a radosgw's retry answers 200
+  for an object whose data the GC removes. An rgw-go retry answers 500 when
+  the completion that stopped was rgw-go's, by its record; a radosgw's leaves
+  none, and until the GC has run the rgw-go retry then answers 200 too. The
+  report without `--fix` changes nothing. When only the head was left, the
+  tool finds nothing.
+
+  A completion that stopped between its head write and its link leaves the
+  same version, whether or not its link was refused, a link that timed out
+  included. WP-48 is to close it.
 - **A versioned write retries when the key's OLH head goes between its read
   and its init.** radosgw's `set_olh` reads the key's OLH head and then
   inits a pending modification on it, which asserts that a head it read
@@ -17970,17 +18017,43 @@ does the following.
     [cls_rgw.cc:1514-1554](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1514-L1554) and
     [cls_rgw.cc:2083-2114](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2083-L2114) at v20.2.4),
     so only the rule on the version the condition rested on sees one. A
-    void link is unlinked through the versioned unlink, whose replay removes
-    the version, promoting the other writer's when the void one was
-    current, and the write answers 412. When another writer removed the
-    writer's own version after its link, that version's epoch is unknown:
-    the write answers 412, with nothing to unlink, when the version its
-    condition rested on is gone or another version or marker holds any
-    epoch above the one it read but that version's, and success otherwise.
-    A listing that fails leaves the condition unknown, so the link is
-    unlinked too and the listing's error answered, a 5xx. An unlink whose
-    outcome is unknown answers its error, and one that fails leaves the
-    version linked and answers 500 InternalError.
+    void link, but a completion's, is unlinked through the versioned unlink,
+    whose replay removes the version, promoting the other writer's when the
+    void one was current, and the write answers 412. When another writer
+    removed the writer's own version after its link, that version's epoch is
+    unknown: the write answers 412, with nothing to unlink, when the version
+    its condition rested on is gone or another version or marker holds any
+    epoch above the one it read but that version's, and success otherwise. A
+    listing that fails leaves the condition unknown, so the link is unlinked
+    too and the listing's error answered, a 5xx. An unlink whose outcome is
+    unknown answers its error, and one that fails leaves the version linked
+    and answers 500 InternalError.
+  - A CompleteMultipartUpload's link is not checked after it but holds its
+    condition in its own op, since the unlink of a void one would queue the
+    parts of an upload that stands (entry "rgw-go removes the instance a
+    failed versioned write made"). Once its condition passed on the version
+    current on the head, the attempt reads the key's OLH entry from the index,
+    and the op that links compares that entry (`OMAP_CMP`) ahead of the class
+    call (`condEntry`, `internal/driver/olh_cond.go`). Every link and unlink
+    that changes the current version rewrites the entry in the same class
+    call, so the compare fails for any that came between. The attempt then
+    begins again and checks the condition anew, which answers 412 or 404, or
+    links when the condition holds on what is current now. An entry whose
+    epoch is above the head's `olh.ver` may tell of a change the head does
+    not show yet: the attempt replays the log and backs off within the bound
+    above, and answers 412 past it. One case tells of none. The class's unlink
+    of a delete marker that is not current raises the entry's epoch and logs
+    nothing, the one call that does
+    ([cls_rgw.cc:1917-1986](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1917-L1986),
+    [cls_rgw.cc:2064-2133](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2064-L2133)),
+    so no replay ever brings the head level. The attempt therefore goes on
+    when the entry names the version current on the head and logs no change
+    above its `olh.ver` (`unloggedRaise`), its init then guarded on that
+    `olh.ver` too, since a null version rewritten in between keeps its
+    name. The retry that links the version its
+    record names is held the same way. An ordinary completion sends as many
+    ops as with the check after the link, the read of the entry taking the
+    place of the listing.
   - Unconditional writes keep radosgw's guards exactly, but for the init
     of a write of the null version's data over the key's OLH head. That
     write sends its init in its head write's op too, guarded on the OLH tag
@@ -17997,7 +18070,8 @@ does the following.
     is answered as a lost race on the write tag is, success with nothing
     written, where radosgw writes its data over the new head.
 
-  The check after the link is conservative: a write whose condition held
+  The check after the link, which a completion does not make, is
+  conservative: a write whose condition held
   when it linked answers 412 when the version its condition rested on is
   deleted between its link and its check, or when `If-Match: *` rested on a
   version another writer deleted though an older one survives, and two
@@ -18164,9 +18238,11 @@ does the following.
     `internal/driver/copy.go`; `docs/ceph-upstream-bugs.md`, "[radosgw's
     versioned copy drops its tail references when its link
     fails](ceph-upstream-bugs.md#radosgws-versioned-copy-drops-its-tail-references-when-its-link-fails)");
-  - a CompleteMultipartUpload keeps its completion record once its head is
-    written, so its upload is never completed again over the parts that
-    head names: a retry links the version the record names when no link of
+  - a CompleteMultipartUpload whose link is refused removes its version and
+    keeps the parts, which are its upload's (entry "rgw-go removes the
+    instance a failed versioned write made"). While its head stands it keeps
+    its completion record, so its upload is never completed again over the
+    parts that head names: a retry links the version the record names when no link of
     it landed, keeping it whatever that link answers, and answers 500
     InternalError for a version it cannot link ("A CompleteMultipartUpload
     records itself on the meta object before its head write").
@@ -18181,7 +18257,9 @@ does the following.
   since every removal of the version takes them back: the removal after a
   completion or a link refused, and the unlink of a link its condition
   voided (entry "rgw-go removes the instance a failed versioned write
-  made"). radosgw's order would have such a removal take back what was never
+  made"). The removal of a completion's version takes back the object alone,
+  as a completion adds no bytes: its parts were counted when they were sent,
+  and stay. radosgw's order would have such a removal take back what was never
   added. A version that stays after its completion or its link failed, the
   outcome unknown, stays counted, as its index entry may land.
 - **zlib's compressor message states the window rgw-go deflates with.**

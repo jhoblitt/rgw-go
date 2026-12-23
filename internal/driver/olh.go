@@ -69,6 +69,11 @@ const (
 // (linkEntry), which the link's op compares unchanged beside any olhRelink
 // OLH entry: a removal's prepare landing after that read adds its DEL to
 // the entry, and the link is refused with nothing linked (errRelinkMoved).
+// CondInLink holds a named version's Cond in the link's op (condEntry), so
+// that no link of the version lands for the check after it to void: the
+// removal of a voided one is in the name's OLH log, and any gateway that
+// replays it queues the version's tails. Refused, when not nil, is set once
+// setOLH gives up on an answer that proves no link of its own landed or can.
 type olhLink struct {
 	DeleteMarker  bool
 	Meta          rgw.DirEntryMeta
@@ -84,6 +89,8 @@ type olhLink struct {
 	KeepVersion   bool
 	WriteTag      []byte
 	Entry         *rgw.BIEntry
+	CondInLink    bool
+	Refused       *bool
 }
 
 // olhRelink is a link that lists again a version a refused removal left
@@ -291,16 +298,19 @@ func (s *Store) stopsAfterLink() bool { return olhStopAfterLink != nil && olhSto
 //     is success with nothing removed (docs/differences.md, "A versioned
 //     write whose version a delete removes before its link succeeds"). A
 //     conditional link keeps the refusal, as its condition is known to hold
-//     only once its link lands (checkOLHLink).
+//     only once its link lands (checkOLHLink, condEntry).
 //   - The replay is finishOLHModification's, whose ECANCELED is success. A
 //     null delete marker linked over null data, whose removal the class logs
 //     with the link, has that removal checked after it (checkRemoval).
 //   - p.ExpectTag, p.Cond and p.Relink add their checks to each attempt
 //     before its init (prepareOLHAttempt), and a conditional link is
-//     checked after it lands, before the replay (checkOLHLink). The OLH
-//     entry p.Relink names and p.Entry are compared in the link's op, and a
-//     link so compared that the index refuses answers errRelinkMoved once
-//     the head is repaired, for its caller's next round. Each backoff
+//     checked after it lands, before the replay (checkOLHLink), or with
+//     p.CondInLink compares in its op the OLH entry its attempt read, and an
+//     attempt it refuses goes round again to check the condition anew. The
+//     OLH entry p.Relink names and p.Entry are compared in the link's op
+//     too, and a link so compared that the index refuses answers
+//     errRelinkMoved once the head is repaired, for its caller's next round.
+//     Each backoff
 //     of a conditional link waiting for other writers is one of the
 //     olhAttempts.
 //   - p.ExpectHead takes the write tag of the head an attempt followed, after
@@ -321,7 +331,8 @@ func (s *Store) stopsAfterLink() bool { return olhStopAfterLink != nil && olhSto
 // says, unless p.KeepVersion, and so it does whatever the answer when an
 // attempt ends before its init, in its head read or in prepareOLHAttempt;
 // once one landed it removes nothing, whatever it then returns, so its
-// caller never removes the version. A conditional link the check voids is
+// caller never removes the version but after an answer p.Refused marks. A
+// conditional link the check voids is
 // removed by that check's unlink. A link with p.Relink removes nothing on
 // any path, and with its finish set an attempt begun before a cap on ctx
 // sends its init, its link, and the cancel after a link that did not land,
@@ -338,7 +349,15 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 		f.cmps = append(f.cmps, *p.Entry)
 	}
 	removes := !p.DeleteMarker && p.Relink == nil && !p.KeepVersion
+	refused := func() {
+		if p.Refused != nil {
+			*p.Refused = true
+		}
+	}
 	unlinked := func(err error) error {
+		if !outcomeUnknown(err) {
+			refused()
+		}
 		if removes {
 			s.removeFailedVersion(ctx, idx.x.rec, key, err)
 		}
@@ -356,6 +375,7 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 		if inited != nil {
 			s.olhCancelModification(context.WithoutCancel(ctx), inited.head, inited.opTag)
 		}
+		refused()
 		if removes {
 			s.removeUnlinkedVersion(context.WithoutCancel(ctx), idx.x.rec, key, err)
 		}
@@ -372,6 +392,7 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 	}
 	defer done()
 	var wait olhCondWait
+	held := f.cmps
 	for range olhAttempts {
 		head, err := s.readOLHHead(ctx, rec, olhHeadKey(key))
 		if err != nil {
@@ -404,6 +425,10 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 				return unlinked(fmt.Errorf("linking %s: %w", what, err))
 			}
 		}
+		f.cmps = held
+		if a.entry != nil {
+			f.cmps = append(slices.Clone(held), *a.entry)
+		}
 		f.hasOLH = !lost && p.Relink == nil && olhApplied(head)
 		err = idx.linkOLH(after, head, key, opTag, f)
 		if f.hasOLH && errors.Is(err, radosclient.ErrCanceled) {
@@ -435,10 +460,12 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 			s.olhCancelModification(after, head, opTag)
 		}
 		if errors.Is(err, radosclient.ErrCanceled) {
-			if rerr := s.repairOLH(ctx, idx, head); rerr != nil && !errors.Is(rerr, radosclient.ErrCanceled) {
+			// An entry cleared since condEntry read it needs no repair.
+			cleared := func(err error) bool { return a.entry != nil && errors.Is(err, radosclient.ErrNotFound) }
+			if rerr := s.repairOLH(ctx, idx, head); rerr != nil && !errors.Is(rerr, radosclient.ErrCanceled) && !cleared(rerr) {
 				return unlinked(fmt.Errorf("linking %s: %w", what, rerr))
 			}
-			if len(f.cmps) > 0 {
+			if len(held) > 0 {
 				return fmt.Errorf("linking %s: %w", what, errRelinkMoved)
 			}
 			continue

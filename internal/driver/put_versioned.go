@@ -329,7 +329,12 @@ func (s *Store) linkCond(hw *headWrite) olhCondition {
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1141-L1166 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1275-L1299 at v20.2.4),
 // which no listing reaches. endedPrepare says what the write answers. setOLH
-// removes the version itself when it must.
+// removes the version itself when it must, but for a completion's named
+// version: its tails are the parts of an upload the client may complete
+// again, so removeRefused removes it instead, on the same answers, and its
+// link holds its condition in its op (olhLink.CondInLink), so that none lands
+// to be voided. removed reports that such a version is gone.
+//
 // A write that rewrites an existing version in place (headWrite.expect)
 // removes it on no path, as its head names the version's data; neither
 // done_cancel nor set_olh's failure removes a version
@@ -346,35 +351,83 @@ func (s *Store) linkCond(hw *headWrite) olhCondition {
 // gives way to it (linkNull). A named version's first link needs no wait: its
 // instance oid is unique and no client knows its id before the link, so no
 // delete can name it.
-func (s *Store) linkVersion(ctx context.Context, hw *headWrite, x *indexOp, ver rgw.EntryVer, m rgw.DirEntryMeta, in *nullInit) error {
+func (s *Store) linkVersion(ctx context.Context, hw *headWrite, x *indexOp, ver rgw.EntryVer, m rgw.DirEntryMeta, in *nullInit) (removed bool, err error) {
 	rewrite := hw.expect != nil
-	if err := x.completeSync(ctx, ver, m); err != nil {
+	completion := hw.completeMultipart && hw.key.Instance != ""
+	if err = x.completeSync(ctx, ver, m); err != nil {
 		answer := x.endedPrepare(ctx, hw.key, err)
 		if in != nil {
 			s.olhCancelModification(context.WithoutCancel(ctx), in.left, in.opTag)
 		}
-		if !outcomeUnknown(err) {
+		switch {
+		case outcomeUnknown(err):
+		case completion:
+			removed = s.removeRefused(ctx, x, hw, err)
+		default:
 			x.cancel()
+			if !rewrite {
+				s.removeFailedVersion(ctx, x.rec, hw.key, err)
+			}
 		}
-		if !rewrite {
-			s.removeFailedVersion(ctx, x.rec, hw.key, err)
-		}
-		return op.FromRADOS(fmt.Errorf("completing the index entry of %s: %w", versionName(x.rec, hw.key), answer), op.ScopeObject)
+		return removed, op.FromRADOS(fmt.Errorf("completing the index entry of %s: %w", versionName(x.rec, hw.key), answer), op.ScopeObject)
 	}
-	l := olhLink{Epoch: *hw.olhEpoch, Cond: s.linkCond(hw), Inited: in.inited(), KeepVersion: rewrite}
+	l := olhLink{Epoch: *hw.olhEpoch, Cond: s.linkCond(hw), Inited: in.inited(), KeepVersion: rewrite || completion}
 	if hw.keepLock {
 		// keepLock marks a lifecycle transition, whose raw copy alone sets
 		// it (headWrite.keepLock). A transition keeps the refusal of a link
 		// whose version a delete took first: its success would run
 		// keepCurrent and, on Tentacle, notify a transition of a version
 		// that is gone (lcBucket.transition).
-		return op.FromRADOS(s.linkTransition(ctx, x.rec, hw.key, hw.tag, hw.olhTag, l), op.ScopeObject)
+		return false, op.FromRADOS(s.linkTransition(ctx, x.rec, hw.key, hw.tag, hw.olhTag, l), op.ScopeObject)
 	}
 	l.WriteTag = []byte(hw.tag + "\x00")
 	if hw.key.Instance == "" {
-		return op.FromRADOS(s.linkNull(ctx, hw, l), op.ScopeObject)
+		return false, op.FromRADOS(s.linkNull(ctx, hw, l), op.ScopeObject)
 	}
-	return op.FromRADOS(s.setOLH(ctx, x.rec, hw.key, l), op.ScopeObject)
+	if completion {
+		var refused bool
+		l.CondInLink, l.Refused = true, &refused
+		if err = s.setOLH(ctx, x.rec, hw.key, l); refused {
+			removed = s.removeRefused(ctx, x, hw, err)
+		}
+		return removed, op.FromRADOS(err, op.ScopeObject)
+	}
+	return false, op.FromRADOS(s.setOLH(ctx, x.rec, hw.key, l), op.ScopeObject)
+}
+
+// removeRefused removes the version hw, a completion's head write, stored once
+// cause, the refusal of its index completion x or of its link, proves that no
+// link of it landed, and reports that its index entry and head are gone. It
+// queues none of the tails: they are the parts of an upload that stands, which
+// the client may complete again (docs/differences.md, "rgw-go removes the
+// instance a failed versioned write made"). The entry goes first, compared as
+// read, as an abort removes such a version (removeUnlinkedRecorded). So no
+// link of it can land afterwards, and one that another completion of the
+// upload landed meanwhile, having taken the lapsed lock, keeps it. A version
+// whose head is gone already was another request's to remove, and its parts may
+// be too. Whatever is not removed stays with the completion's record, for an
+// abort or a retry.
+func (s *Store) removeRefused(ctx context.Context, x *indexOp, hw *headWrite, cause error) bool {
+	err := func() error {
+		head, err := s.readOLHHead(ctx, x.rec, hw.key)
+		switch {
+		case err != nil:
+			return err
+		case !head.Exists:
+			return fmt.Errorf("%w: its head is gone", errNotRemovable)
+		}
+		rl, err := s.recordedLinkState(ctx, x.rec, head, []byte(hw.tag+"\x00"), byTag)
+		if err != nil {
+			return err
+		}
+		return s.removeUnlinkedRecorded(ctx, x.rec, head, rl, 0)
+	}()
+	if err != nil {
+		slog.WarnContext(ctx, "removing the version of a multipart completion whose link was refused failed; it stays for an abort of the upload",
+			slog.String("bucket", x.rec.Info.Bucket.Name), slog.String("key", hw.key.Name), slog.String("instance", hw.key.Instance),
+			slog.Any("cause", cause), slog.Any("error", err))
+	}
+	return err == nil
 }
 
 // errPrepareEnded answers a versioned write whose prepared index op was taken

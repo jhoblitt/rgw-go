@@ -409,7 +409,7 @@ func (s *Store) recordedCompleted(ctx context.Context, up *op.Upload, ref mpRef,
 	}
 	slog.InfoContext(ctx, "removing the version a recorded multipart completion wrote and never linked",
 		slog.String("upload", up.ID), slog.String("instance", rl.key.Instance))
-	if err := s.removeUnlinkedRecorded(ctx, rec, head, rl); err != nil {
+	if err := s.removeUnlinkedRecorded(ctx, rec, head, rl, storedSize(head)); err != nil {
 		if errors.Is(err, errNotRemovable) {
 			return false, fmt.Errorf("%w: aborting upload %s: removing its unlinked %s: %w",
 				op.ErrInternalError, up.ID, versionName(rec, rl.key), err)
@@ -582,7 +582,9 @@ var errNotRemovable = errors.New("the version cannot be removed safely")
 // with nothing removed. An abort that stops between the entry's removal and
 // the head's leaves the head unindexed and the record naming it, and the
 // next abort removes it this way, judging the entry its own prepare makes.
-func (s *Store) removeUnlinkedRecorded(ctx context.Context, rec *op.BucketRecord, head *op.ObjectState, rl recordedLink) error {
+// size is the bytes it takes off the quota cache with the version, none for a
+// version whose parts stay the upload's (removeRefused).
+func (s *Store) removeUnlinkedRecorded(ctx context.Context, rec *op.BucketRecord, head *op.ObjectState, rl recordedLink, size uint64) error {
 	key := rl.key
 	if rl.found && !rl.completed {
 		if err := s.completeRecordedEntry(ctx, rec, head, rl); err != nil {
@@ -602,7 +604,7 @@ func (s *Store) removeUnlinkedRecorded(ctx context.Context, rec *op.BucketRecord
 		x.cancel()
 		return err
 	}
-	return s.removeUnindexedHead(ctx, rec, key, head)
+	return s.removeUnindexedHead(ctx, rec, key, head, size)
 }
 
 // removableEntryRead reads key's instance entry after x's prepare
@@ -838,15 +840,23 @@ func removableEntry(en rgw.DirEntry, writeTag, prepTag string) error {
 	return nil
 }
 
+// storedSize is the size of head's object as its client stored it.
+func storedSize(head *op.ObjectState) uint64 {
+	if head.Compression != nil {
+		return head.Compression.OrigSize
+	}
+	return head.Size
+}
+
 // removeUnindexedHead removes head, the head of key's version, whose index
 // entry is gone, whole and guarded on the write tag head carries as this
-// abort read it, and then takes its size off the quota cache, as
+// abort read it, and then takes it off the quota cache with size bytes, as
 // removeHeadFlagged does after its removal, also for a head already gone. The
 // head's tails are the caller's to free (otherVersions). So a write that moved
 // that tag before the read, an attr write or a reader's fence, is the expected
 // value and no bar to the removal, where one that lands after it keeps the
 // head's data and wraps errNotRemovable.
-func (s *Store) removeUnindexedHead(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, head *op.ObjectState) error {
+func (s *Store) removeUnindexedHead(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, head *op.ObjectState, size uint64) error {
 	ref, err := s.headRef(ctx, rec, key)
 	if err != nil {
 		return err
@@ -862,11 +872,7 @@ func (s *Store) removeUnindexedHead(ctx context.Context, rec *op.BucketRecord, k
 	case err != nil && !errors.Is(err, radosclient.ErrNotFound):
 		return op.FromRADOS(err, op.ScopeObject)
 	}
-	accounted := head.Size
-	if head.Compression != nil {
-		accounted = head.Compression.OrigSize
-	}
-	if err := s.AdjustStats(ctx, rec, rec.Info.Owner, -1, 0, int64(accounted)); err != nil { //nolint:gosec // object sizes are far below 2^63
+	if err := s.AdjustStats(ctx, rec, rec.Info.Owner, -1, 0, int64(size)); err != nil { //nolint:gosec // object sizes are far below 2^63
 		slog.WarnContext(ctx, "quota cache adjustment failed", slog.String("bucket", rec.Info.Bucket.Name), slog.Any("error", err))
 	}
 	return nil

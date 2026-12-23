@@ -305,20 +305,31 @@ func (b *bucketOLHIndex) getOLHBI(ctx context.Context, head *op.ObjectState) (rg
 	}
 	var e rgw.OLHEntry
 	var bi rgw.BIEntry
-	err := b.x.readShard(ctx, func(sh indexShard) error {
-		res, err := b.x.biGet(ctx, sh, b.olhKey(), rgw.BIIndexOLH)
-		if err != nil {
-			return err
-		}
-		if bi, err = res.Result(); err != nil {
-			return fmt.Errorf("%w: %w: the olh entry of %s on index shard %s: %w", op.ErrUnknown, errUndecodable, b.x.obj.Key.Name, sh.oid, err)
-		}
-		if e, err = res.OLHEntry(); err != nil {
-			return fmt.Errorf("%w: %w: the olh entry of %s on index shard %s: %w", op.ErrUnknown, errUndecodable, b.x.obj.Key.Name, sh.oid, err)
-		}
-		return nil
+	err := b.x.readShard(ctx, func(sh indexShard) (err error) {
+		e, bi, err = b.olhOn(ctx, sh)
+		return err
 	})
 	return e, bi, err
+}
+
+// olhOn is getOLHBI's read of the shard sh.
+func (b *bucketOLHIndex) olhOn(ctx context.Context, sh indexShard) (rgw.OLHEntry, rgw.BIEntry, error) {
+	res, err := b.x.biGet(ctx, sh, b.olhKey(), rgw.BIIndexOLH)
+	if err != nil {
+		return rgw.OLHEntry{}, rgw.BIEntry{}, err
+	}
+	undecodable := func(err error) error {
+		return fmt.Errorf("%w: %w: the olh entry of %s on index shard %s: %w", op.ErrUnknown, errUndecodable, b.x.obj.Key.Name, sh.oid, err)
+	}
+	bi, err := res.Result()
+	if err != nil {
+		return rgw.OLHEntry{}, rgw.BIEntry{}, undecodable(err)
+	}
+	e, err := res.OLHEntry()
+	if err != nil {
+		return rgw.OLHEntry{}, rgw.BIEntry{}, undecodable(err)
+	}
+	return e, bi, nil
 }
 
 // getInstanceEntry is the index entry of key's version as the class's
