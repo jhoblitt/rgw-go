@@ -11,7 +11,6 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -186,11 +185,16 @@ func recordedInstance(key meta.ObjKey) string {
 // "null" and for a record without one, as 2c1db8239cc's recorded_head reads
 // it.
 func (s *Store) recordedHead(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, metaAttrs map[string][]byte) (*op.ObjectState, error) {
+	return s.readOLHHead(ctx, rec, recordedKey(key, metaAttrs))
+}
+
+// recordedKey is the key of recordedHead's head.
+func recordedKey(key meta.ObjKey, metaAttrs map[string][]byte) meta.ObjKey {
 	k := olhHeadKey(key)
 	if inst, ok := metaAttrs[attrMPCompletionInstance]; ok && string(inst) != meta.NullInstance {
 		k.Instance = string(inst)
 	}
-	return s.readOLHHead(ctx, rec, k)
+	return k
 }
 
 // renewAndRecord renews the completion's hold under cookie for another
@@ -440,10 +444,16 @@ func uploadPrefixes(key, uploadID string, parts []meta.UploadPartInfo) map[strin
 	return out
 }
 
+// partPrefix is the prefix name, a stripe of a part numbered from 1, was
+// written under: the name up to its last dot, as "<prefix>.<part>" and
+// "<prefix>.<part>_<stripe>" name a part's head and stripes, or empty.
+func partPrefix(name string) string {
+	return name[:max(strings.LastIndexByte(name, '.'), 0)]
+}
+
 // manifestPrefixes is every prefix the manifest m names objects under: each
-// rule's, or for an explicit manifest each piece's name up to its last dot,
-// as "<prefix>.<part>" and "<prefix>.<part>_<stripe>" name a part's head and
-// stripes. An object completed from an upload names its parts so.
+// rule's, or for an explicit manifest each piece's (partPrefix). An object
+// completed from an upload names its parts so.
 func manifestPrefixes(m *meta.Manifest) map[string]bool {
 	out := map[string]bool{}
 	if m == nil {
@@ -451,9 +461,8 @@ func manifestPrefixes(m *meta.Manifest) map[string]bool {
 	}
 	if m.ExplicitObjs {
 		for ofs := range m.Objs {
-			name := m.Objs[ofs].Loc.Key.Name
-			if i := strings.LastIndexByte(name, '.'); i > 0 {
-				out[name[:i]] = true
+			if p := partPrefix(m.Objs[ofs].Loc.Key.Name); p != "" {
+				out[p] = true
 			}
 		}
 		return out
@@ -545,45 +554,209 @@ func (s *Store) eachUploadHead(ctx context.Context, rec *op.BucketRecord, keys [
 	return g.Wait()
 }
 
-// addVersionPrefixes adds to named every prefix a stored version of up's key
-// names, and reports whether that is all a version may come to name. It is not
-// while a write other than tag's is prepared on an entry of the key, since its
-// head may be yet to land, over another or not. A completion prepares its
-// index op before it writes its head, and the entries are read before the
-// heads, so one that prepared is seen by either, unless a listing has since
-// dropped the pending op, which it does to one past the shard's tag timeout.
-// An indexless bucket shows neither its versions nor its writes.
-func (s *Store) addVersionPrefixes(ctx context.Context, up *op.Upload, tag string, named map[string]bool) (bool, error) {
-	rec, key := up.Bucket, olhHeadKey(up.Key)
-	if s.newOLHIndex(rec, key).x.blind() {
-		return false, nil
-	}
-	instances, writing, err := s.versionInstances(ctx, rec, key, tag)
+// freshUpload is up with its bucket read again, past the metadata cache. The
+// caller holds up's lock, so the record names the index that shows every
+// completion of up that ended: the one the request began with may name shards a
+// reshard has since replaced, which a zone that logs data keeps, and which
+// show no version written after it.
+func (s *Store) freshUpload(ctx context.Context, up *op.Upload) (*op.Upload, error) {
+	rec, err := s.GetBucketInstanceUncached(ctx, up.Bucket.Info.Bucket)
 	if err != nil {
-		return false, err
+		return nil, fmt.Errorf("reading the bucket of upload %s: %w", up.ID, err)
 	}
-	own, err := s.getInstanceEntry(ctx, rec, key)
-	if err != nil && !errors.Is(err, radosclient.ErrNotFound) {
-		return false, op.FromRADOS(fmt.Errorf("reading the index entry of %s: %w", versionName(rec, key), err), op.ScopeObject)
+	fresh := *up
+	fresh.Bucket = rec
+	return &fresh, nil
+}
+
+// keyVersions is what a key's stored versions name.
+type keyVersions struct {
+	// heads are the versions' heads, the current one's first, which may come
+	// twice, and a missing one among them.
+	heads []*op.ObjectState
+	// all reports that no version of the key can come to name anything else.
+	all bool
+}
+
+// prefixes is every prefix the versions name objects under.
+func (v keyVersions) prefixes() map[string]bool {
+	out := map[string]bool{}
+	for _, st := range v.heads {
+		maps.Copy(out, manifestPrefixes(st.Manifest))
+	}
+	return out
+}
+
+// naming is a version whose manifest names an object under one of prefixes, or
+// nil.
+func (v keyVersions) naming(prefixes map[string]bool) *op.ObjectState {
+	for _, st := range v.heads {
+		if st.Exists && namesUploadObjects(st.Manifest, prefixes) {
+			return st
+		}
+	}
+	return nil
+}
+
+// readKeyVersions reads the stored versions of up's key, up being freshUpload's.
+// They are not all while a write other than tag's is prepared on an entry of
+// the key, since its head may be yet to land, over another or not. A completion
+// prepares its index op before it writes its head, and the entries are read
+// before the heads, so one that prepared is seen by either, unless a listing
+// has since dropped the pending op, which it does to one past the shard's tag
+// timeout. No listing reads the entry of a named version that was never
+// linked, so an op on one without a head, past that timeout, is ended here
+// (endDeadWrites). Nor does one read the null version's once the key has
+// another version, whose op nothing ends. An indexless bucket shows neither
+// its versions nor its writes.
+func (s *Store) readKeyVersions(ctx context.Context, up *op.Upload, tag string) (keyVersions, error) {
+	rec, key := up.Bucket, olhHeadKey(up.Key)
+	blind := s.newOLHIndex(rec, key).x.blind()
+	instances, writes, err := s.versionInstances(ctx, rec, key, tag)
+	if err != nil {
+		return keyVersions{}, err
+	}
+	var own rgw.DirEntry
+	if !blind {
+		if own, err = s.getInstanceEntry(ctx, rec, key); err != nil && !errors.Is(err, radosclient.ErrNotFound) {
+			return keyVersions{}, op.FromRADOS(fmt.Errorf("reading the index entry of %s: %w", versionName(rec, key), err), op.ScopeObject)
+		}
 	}
 	cur, err := s.currentVia(ctx, rec, key, s.uploadHead)
 	if err != nil {
+		return keyVersions{}, err
+	}
+	keys := versionKeys(key, instances)
+	heads := make([]*op.ObjectState, len(keys))
+	err = s.eachUploadHead(ctx, rec, keys, func(i int, st *op.ObjectState) { heads[i] = st })
+	if err != nil {
+		return keyVersions{}, err
+	}
+	missing := map[string]bool{} // by named version
+	for i, st := range heads {
+		if keys[i].Instance != "" {
+			missing[keys[i].Instance] = !st.Exists
+		}
+	}
+	v := keyVersions{heads: append([]*op.ObjectState{cur}, heads...), all: !blind && !beingWritten(&own, tag)}
+	// Every write is judged before one is ended, as one that stays keeps the
+	// parts whatever the others do.
+	v.all = v.all && !slices.ContainsFunc(writes, func(w instanceEntry) bool {
+		return !missing[w.en.Key.Instance]
+	})
+	if !v.all || len(writes) == 0 {
+		return v, nil
+	}
+	v.all, err = s.endDeadWrites(ctx, rec, key, writes)
+	return v, err
+}
+
+// endDeadWrites reports whether no op pending on writes, the entries of
+// versions of key whose heads were found missing after the entries were read,
+// can still make a version, and sees to it for those older than the shard's tag
+// timeout (indexTagTimeout), which dir_suggest_changes takes for dead: a
+// removal writes no head, and a write's op is canceled, in an op that compares
+// the entry as it was read.
+//
+// Age alone does not end a write: its gateway may have stalled between its
+// prepare and its head write, a completion past the term of its lock, and go
+// on. The cancel does. It removes the entry, which does not exist and has no
+// other op pending
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1095-L1110 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1230-L1245 at v20.2.4),
+// a writer prepares it once
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L3321-L3327 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3442-L3448 at v20.2.4),
+// and it cannot link its version without it: bucket_link_olh answers a
+// radosgw's link ENOENT (removeUnlinkedRecorded), and an rgw-go sends none, as
+// complete_op answers its awaited index completion EINVAL (linkVersion). So a
+// head that lands afterwards is no version of the key: nothing lists it, no
+// OLH names it and no client was told its version id. A link needs the head,
+// which was missing once the entry had been read, so none came before the
+// compare without changing the entry. The null version has no such end, since
+// its head is the key's own object, which a GET reads without a link.
+//
+// The age is this gateway's clock against the OSD's stamp (indexTagTimeout),
+// so a clock that is ahead ends a live write, which fails and loses nothing it
+// was told is stored.
+//
+// An entry that is in any other state, or that changed since it was read,
+// answers false, which keeps the parts.
+func (s *Store) endDeadWrites(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, writes []instanceEntry) (bool, error) {
+	timeout, err := s.indexTagTimeout(ctx, s.newIndexOp(rec, key, ""))
+	if err != nil {
 		return false, err
 	}
-	maps.Copy(named, manifestPrefixes(cur.Manifest))
-	var mu sync.Mutex
-	err = s.eachUploadHead(ctx, rec, versionKeys(key, instances), func(_ int, st *op.ObjectState) {
-		mu.Lock()
-		defer mu.Unlock()
-		maps.Copy(named, manifestPrefixes(st.Manifest))
-	})
-	return !writing && !beingWritten(&own, tag), err
+	now := s.now()
+	isDel := func(p rgw.PendingEntry) bool { return p.Info.Op == uint8(rgw.OpDel) }
+	for i := range writes {
+		w, dels := &writes[i], 0
+		for _, p := range w.en.PendingMap {
+			if !now.After(p.Info.Timestamp.Add(timeout)) {
+				return false, nil
+			}
+			if isDel(p) {
+				dels++
+			}
+		}
+		if dels != len(w.en.PendingMap) && (dels > 0 || w.en.Exists || w.en.VersionedEpoch != 0) {
+			return false, nil
+		}
+	}
+	for i := range writes {
+		if slices.ContainsFunc(writes[i].en.PendingMap, isDel) {
+			continue
+		}
+		if ended, eerr := s.endDeadWrite(ctx, rec, key, writes[i]); eerr != nil || !ended {
+			return false, eerr
+		}
+	}
+	return true, nil
+}
+
+// endDeadWrite cancels the ops pending on w, the entry of a version of key,
+// which removes it, and reports whether it did. Each cancel but the last leaves
+// an entry of other bytes, which is read again and must hold no op but those w
+// held.
+func (s *Store) endDeadWrite(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, w instanceEntry) (bool, error) {
+	v := meta.ObjKey{Name: key.Name, NS: key.NS, Instance: w.en.Key.Instance}
+	left := slices.Clone(w.en.PendingMap)
+	for {
+		p := left[0]
+		slog.WarnContext(ctx, "canceling a write of a version that has no head past the tag timeout",
+			slog.String("bucket", rec.Info.Bucket.Name), slog.String("key", v.Name), slog.String("instance", v.Instance),
+			slog.String("tag", p.Tag), slog.Time("since", p.Info.Timestamp))
+		x := s.newIndexOp(rec, v, p.Tag)
+		x.bilogFlags = rgw.BILogFlagVersionedOp
+		err := x.completeAsRead(ctx, w.bi, x.completion(rgw.OpCancel, rgw.EntryVer{Pool: -1}, rgw.DirEntryMeta{Category: rgw.CategoryNone}))
+		switch {
+		case errors.Is(err, errNotRemovable):
+			return false, nil
+		case err != nil:
+			return false, err
+		}
+		if left = left[1:]; len(left) == 0 {
+			return true, nil
+		}
+		if w.en, w.bi, err = s.getInstanceEntryBI(ctx, rec, v); err != nil {
+			return false, op.FromRADOS(fmt.Errorf("reading the index entry of %s: %w", versionName(rec, v), err), op.ScopeObject)
+		}
+		if w.en.Exists || w.en.VersionedEpoch != 0 || !slices.EqualFunc(w.en.PendingMap, left, func(a, b rgw.PendingEntry) bool { return a.Tag == b.Tag }) {
+			return false, nil
+		}
+	}
 }
 
 // beingWritten reports whether an op of a write other than tag's is prepared on
 // en. A removal's counts too: it only keeps more.
 func beingWritten(en *rgw.DirEntry, tag string) bool {
 	return slices.ContainsFunc(en.PendingMap, func(p rgw.PendingEntry) bool { return p.Tag != tag })
+}
+
+// instanceEntry is a version's instance entry, decoded and as stored.
+type instanceEntry struct {
+	en rgw.DirEntry
+	bi rgw.BIEntry
 }
 
 // versionInstancesPage is the instance entries versionInstances reads at once,
@@ -595,12 +768,12 @@ var versionInstancesPage uint32 = 1000
 // first, then those only an instance entry names, a version whose link never
 // landed or whose unlink did (rgw.BIListInstances). An entry that does not
 // decode is the class's error. An indexless bucket has none, and is not read:
-// the one Tentacle creates has no shard object. writing reports that a
-// write other than tag's is prepared on one of the instance entries.
-func (s *Store) versionInstances(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, tag string) (instances []string, writing bool, err error) {
+// the one Tentacle creates has no shard object. writes are the instance entries
+// a write other than tag's is prepared on.
+func (s *Store) versionInstances(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, tag string) (instances []string, writes []instanceEntry, err error) {
 	idx := s.newOLHIndex(rec, key)
 	if idx.x.blind() {
-		return nil, false, nil
+		return nil, nil, nil
 	}
 	seen := map[string]bool{}
 	add := func(instance string) {
@@ -613,7 +786,7 @@ func (s *Store) versionInstances(ctx context.Context, rec *op.BucketRecord, key 
 		add(en.Key.Instance)
 		return true
 	}); err != nil {
-		return nil, false, err
+		return nil, nil, err
 	}
 	for after, more := "", true; more; {
 		var ret rgw.BIListRet
@@ -628,7 +801,7 @@ func (s *Store) versionInstances(ctx context.Context, rec *op.BucketRecord, key 
 			return err
 		})
 		if err != nil {
-			return nil, false, op.FromRADOS(fmt.Errorf("listing the instance entries of %s: %w", versionName(rec, key), err), op.ScopeObject)
+			return nil, nil, op.FromRADOS(fmt.Errorf("listing the instance entries of %s: %w", versionName(rec, key), err), op.ScopeObject)
 		}
 		more = ret.IsTruncated && len(ret.Entries) > 0
 		for _, e := range ret.Entries {
@@ -639,14 +812,16 @@ func (s *Store) versionInstances(ctx context.Context, rec *op.BucketRecord, key 
 			d := denc.NewDecoder(e.Data)
 			en := rgw.DecodeDirEntry(d)
 			if err := d.Err(); err != nil {
-				return nil, false, fmt.Errorf("%w: decoding the index entry %q of %s: %w", op.ErrUnknown, e.Idx, versionName(rec, key), err)
+				return nil, nil, fmt.Errorf("%w: decoding the index entry %q of %s: %w", op.ErrUnknown, e.Idx, versionName(rec, key), err)
 			}
 			add(en.Key.Instance)
-			writing = writing || beingWritten(&en, tag)
+			if beingWritten(&en, tag) {
+				writes = append(writes, instanceEntry{en: en, bi: e})
+			}
 			after = e.Idx
 		}
 	}
-	return instances, writing, nil
+	return instances, writes, nil
 }
 
 // isNullVersion reports whether key names its name's null version.
@@ -730,17 +905,18 @@ func (s *Store) retainedCleanup(parts []meta.UploadPartInfo, named map[string]bo
 // completes again, with the parts sent since, an upload whose meta object
 // outlived rgw-go's completion. The versions are read only when a part has an
 // upload head does not name, and where they do not tell all a version may name
-// (addVersionPrefixes), every part keeps its objects: a leak is recoverable
+// (readKeyVersions), every part keeps its objects: a leak is recoverable
 // and an object's data is not. The parts' entries go either way, since no
 // later request can retire them once the meta object is gone, and an entry no
 // listing shows keeps the bucket from being deleted (checkIndexCount).
 //
-// The caller holds the upload's lock, which every completion takes, and frees
-// the chain only once the meta object is gone by an op that asserts that hold,
-// so no completion starts between this read and the chain. One whose own hold
-// lapsed before it prepared its index op, or whose pending op a listing has
-// since dropped, is not seen (docs/differences.md,
-// "AbortMultipartUpload leaves a completed upload's parts alone").
+// up is freshUpload's. The caller holds the upload's lock, which every
+// completion takes, and frees the chain only once the meta object is gone by
+// an op that asserts that hold, so no completion starts between this read and
+// the chain. One whose own hold lapsed before it prepared its index op, or
+// whose pending op a listing has since dropped, is not seen
+// (docs/differences.md, "AbortMultipartUpload leaves a completed upload's
+// parts alone").
 func (s *Store) standingCleanup(ctx context.Context, up *op.Upload, ref mpRef, head *op.ObjectState, tag []byte) (partCleanup, error) {
 	reg, err := s.listAllParts(ctx, ref, up.ID)
 	if err != nil {
@@ -748,11 +924,12 @@ func (s *Store) standingCleanup(ctx context.Context, up *op.Upload, ref mpRef, h
 	}
 	parts, named := reg.all(), manifestPrefixes(head.Manifest)
 	if hasUnnamed(parts, named) {
-		known, err := s.addVersionPrefixes(ctx, up, strings.TrimSuffix(string(tag), "\x00"), named)
+		versions, err := s.readKeyVersions(ctx, up, strings.TrimSuffix(string(tag), "\x00"))
 		if err != nil {
 			return partCleanup{}, err
 		}
-		if !known {
+		maps.Copy(named, versions.prefixes())
+		if !versions.all {
 			slog.WarnContext(ctx, "keeping the parts of a completed upload that a write underway may name", slog.String("upload", up.ID))
 			maps.Copy(named, uploadPrefixes(up.Key.Name, up.ID, parts))
 		}
@@ -780,6 +957,9 @@ func hasUnnamed(parts []meta.UploadPartInfo, named map[string]bool) bool {
 // logs it, and leaves the upload to a later request. released reports that
 // the lock went with the meta object.
 func (s *Store) retireStanding(ctx context.Context, up *op.Upload, ref mpRef, cookie string, ms *metaState, head *op.ObjectState, tag []byte) (released bool, err error) {
+	if up, err = s.freshUpload(ctx, up); err != nil {
+		return false, err
+	}
 	for attempt := 1; ; attempt++ {
 		cleanup, err := s.standingCleanup(ctx, up, ref, head, tag)
 		if err != nil {

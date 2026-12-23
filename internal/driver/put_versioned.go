@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/jhoblitt/rgw-go/internal/cls/rgw"
@@ -327,7 +328,8 @@ func (s *Store) linkCond(hw *headWrite) olhCondition {
 // that does not exist
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1141-L1166 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1275-L1299 at v20.2.4),
-// which no listing reaches. setOLH removes the version itself when it must.
+// which no listing reaches. endedPrepare says what the write answers. setOLH
+// removes the version itself when it must.
 // A write that rewrites an existing version in place (headWrite.expect)
 // removes it on no path, as its head names the version's data; neither
 // done_cancel nor set_olh's failure removes a version
@@ -347,6 +349,7 @@ func (s *Store) linkCond(hw *headWrite) olhCondition {
 func (s *Store) linkVersion(ctx context.Context, hw *headWrite, x *indexOp, ver rgw.EntryVer, m rgw.DirEntryMeta, in *nullInit) error {
 	rewrite := hw.expect != nil
 	if err := x.completeSync(ctx, ver, m); err != nil {
+		answer := x.endedPrepare(ctx, hw.key, err)
 		if in != nil {
 			s.olhCancelModification(context.WithoutCancel(ctx), in.left, in.opTag)
 		}
@@ -356,7 +359,7 @@ func (s *Store) linkVersion(ctx context.Context, hw *headWrite, x *indexOp, ver 
 		if !rewrite {
 			s.removeFailedVersion(ctx, x.rec, hw.key, err)
 		}
-		return op.FromRADOS(fmt.Errorf("completing the index entry of %s: %w", versionName(x.rec, hw.key), err), op.ScopeObject)
+		return op.FromRADOS(fmt.Errorf("completing the index entry of %s: %w", versionName(x.rec, hw.key), answer), op.ScopeObject)
 	}
 	l := olhLink{Epoch: *hw.olhEpoch, Cond: s.linkCond(hw), Inited: in.inited(), KeepVersion: rewrite}
 	if hw.keepLock {
@@ -372,6 +375,36 @@ func (s *Store) linkVersion(ctx context.Context, hw *headWrite, x *indexOp, ver 
 		return op.FromRADOS(s.linkNull(ctx, hw, l), op.ScopeObject)
 	}
 	return op.FromRADOS(s.setOLH(ctx, x.rec, hw.key, l), op.ScopeObject)
+}
+
+// errPrepareEnded answers a versioned write whose prepared index op was taken
+// from its entry before the write completed it: SlowDown, 503, since the
+// request was a good one and the same one sent again prepares an op of its own.
+var errPrepareEnded = fmt.Errorf("%w: the write's pending index op was ended before the write completed it", op.ErrSlowDown)
+
+// endedPrepare is what a versioned write of key answers for err, the failure
+// of its awaited index completion. The class answers EINVAL for an op whose tag
+// the entry does not hold, the entry gone or not, and for a request or a shard
+// header it cannot decode, which no retry mends
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1035-L1073 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1165-L1208 at v20.2.4).
+// So the entry is read: without x's tag the answer is errPrepareEnded, and with
+// it err. An op past the shard's tag timeout is ended by an abort of an upload
+// of the key (endDeadWrites). A read that fails tells nothing, and is
+// InternalError. It answers for the caller's request alone: what the write
+// leaves is judged by err.
+func (x *indexOp) endedPrepare(ctx context.Context, key meta.ObjKey, err error) error {
+	if !errors.Is(err, radosclient.ErrInvalid) {
+		return err
+	}
+	en, rerr := x.s.getInstanceEntry(ctx, x.rec, key)
+	switch {
+	case rerr != nil && !errors.Is(rerr, radosclient.ErrNotFound):
+		return fmt.Errorf("%w: %v, and its entry could not be read: %v", op.ErrInternalError, err, rerr) //nolint:errorlint // a cause here would answer for the write
+	case rerr == nil && slices.ContainsFunc(en.PendingMap, func(p rgw.PendingEntry) bool { return p.Tag == x.tag }):
+		return err
+	}
+	return fmt.Errorf("%w: %v", errPrepareEnded, err) //nolint:errorlint // as above
 }
 
 // errNullLinkGaveWay ends the first link of a write of the null version that

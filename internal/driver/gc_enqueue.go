@@ -49,6 +49,11 @@ func (w *writer) gcShard(tag string) int {
 // failure
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rados.cc#L2460-L2465).
 func (s *Store) gcChain(m *meta.Manifest, headRule meta.PlacementRule) ([]rgw.GCObj, error) {
+	return s.gcChainWithout(m, headRule, func(*meta.Stripe) bool { return false })
+}
+
+// gcChainWithout is gcChain without the stripes spared takes.
+func (s *Store) gcChainWithout(m *meta.Manifest, headRule meta.PlacementRule, spared func(*meta.Stripe) bool) ([]rgw.GCObj, error) {
 	stripes, err := m.Stripes()
 	if err != nil {
 		return nil, err
@@ -60,7 +65,7 @@ func (s *Store) gcChain(m *meta.Manifest, headRule meta.PlacementRule) ([]rgw.GC
 		st := &stripes[i]
 		pool, _ := s.dataPool(st.Placement, st.Obj.Bucket)
 		oid, loc := st.OID(), st.Locator()
-		if pool == headPool && oid == head.OID() && loc == head.Locator() {
+		if pool == headPool && oid == head.OID() && loc == head.Locator() || spared(st) {
 			continue
 		}
 		chain = append(chain, rgw.GCObj{Pool: pool.String(), Key: rgw.ObjKey{Name: oid}, Loc: loc})

@@ -693,6 +693,7 @@ var _ = Describe("a part's number", func() {
 				)
 				start := func(ctx context.Context, flags uint32) {
 					w.rec.Info.Flags |= flags
+					Expect(w.s.PutBucketInfo(ctx, w.rec)).To(Succeed())
 					up = w.create(ctx)
 					mOID = metaOID(w.rec, "k", up.ID)
 					one = []op.CompletePart{{Number: 1, ETag: w.put(ctx, up, 1, first)}}

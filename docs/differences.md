@@ -14564,23 +14564,85 @@ does the following.
     with the parts sent since, into a version of its own. The other versions
     are read, as "CompleteMultipartUpload finishes an earlier completion of
     its upload instead of writing it again" reads them, only when a part has
-    an upload the recorded version does not name. Where the index cannot
-    tell what a version may come to name, every part keeps its objects, and
-    those no version names leak: while a write other than the recorded
+    an upload the recorded version does not name. They are read from the
+    index the bucket names once the upload is locked: with a record, an abort
+    or a completion's retry reads the bucket instance again, past the metadata
+    cache, since the shards the request's own copy names may have been replaced
+    by a reshard, which keeps them in a zone that logs data, and show no
+    version written after it. Where the index cannot tell what a version may
+    come to name, every part keeps its objects, and those no version names
+    leak: while a write other than the recorded
     completion's is prepared on an entry of the key, and in an indexless
-    bucket. A completion whose lock lapsed before it prepared its index op,
-    or whose pending op a listing has since dropped, shows nowhere, and may
-    still write a head over parts the abort freed; so may one over any
-    upload an abort retires, at both gateways.
+    bucket. A write that stopped would so keep them for good on a named
+    version, whose pending op no listing drops. Where such a version has no
+    head and every op pending on it is older than the tag timeout below,
+    rgw-go ends it instead (`endDeadWrites`, `internal/driver/mp_cleanup.go`).
+    Age alone would not do: a completion that stalled past its lock between
+    its index prepare and its head write goes on to link its version, over the
+    freed parts, and answers 200. So the op is canceled with complete_op
+    CANCEL, in an op that compares the entry's bytes as read before the head
+    was found missing. The cancel removes the entry
+    ([cls_rgw.cc:1095-1110](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1095-L1110)
+    at v19.2.7,
+    [cls_rgw.cc:1230-1245](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1230-L1245)
+    at v20.2.4), which a writer prepares once
+    ([rgw_rados.cc:3321-3327](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L3321-L3327),
+    [rgw_rados.cc:3442-3448](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3442-L3448)),
+    so the stalled write cannot link its version. Its head may still land, but
+    nothing lists it, no OLH names it and no client was given its version id.
+    On radosgw `bucket_link_olh` answers the link ENOENT, and the client 404
+    NoSuchKey, the head left behind
+    ([rgw_rados.cc:3371-3374](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L3371-L3374),
+    [rgw_rados.cc:3492-3495](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3492-L3495)).
+    rgw-go sends no link: its awaited index completion meets complete_op's
+    EINVAL for a tag no entry holds, and it removes the version with its tails,
+    a completion's its parts, as after any link the class refused. It answers
+    503 SlowDown, which a client retries. The retry of a PUT or a copy writes a
+    new version. Until WP-46 a completion's does not succeed: the removal
+    queued the parts and left the upload with its record, so rgw-go answers the
+    retry 500 until the upload is aborted, and a radosgw, which reads no
+    record, answers it 200 over parts the GC removes. Any write of a named
+    version that paused that long is failed so, a PUT, a copy or another
+    upload's completion too, where radosgw's abort would let it finish. A
+    multisite sync of radosgw's takes that ENOENT for an object gone at the
+    source and never sends the version again
+    ([rgw_data_sync.cc:4546-4564](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_data_sync.cc#L4546-L4564),
+    [rgw_data_sync.cc:4496-4514](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_data_sync.cc#L4496-L4514));
+    a second zone is unsupported (`docs/exclusions.md`). The age is the
+    gateway's clock against the OSD's stamp, as for the removal's op below, so
+    a gateway whose clock is ahead by the tag timeout ends the op of a write
+    just begun. That costs the write and no data. A removal's op as old writes
+    no head, and is left. The parts are still kept beside an op no older than
+    the tag timeout, one on a version that has a head or an entry that exists,
+    a write and a removal of one version, and any op on the null version, whose
+    head is the key's own object, which a GET reads without a link, so that no
+    cancel ends its write. A listing drops that op, once it is past the tag
+    timeout, from a key that has no other version. On a key that has one, the
+    op is on an entry no listing reads, so a null write that stopped there
+    keeps the parts of every such abort, which leak. A completion whose lock
+    lapsed before it prepared its index op, or whose pending op a listing has
+    since dropped, shows nowhere, and may still write a head over parts the
+    abort freed; so may one over any upload an abort retires, at both gateways.
     An earlier upload of a part under a
     prefix the object does name is kept, and leaks: part 1's first upload,
     when part 1 was sent twice and part 2 once, since both parts' first
     uploads take the upload's own prefix.
     A version whose link never landed, which a retry answered 500 or
-    412, is removed first, its instance entry and then its head, its parts
-    to the GC, and the abort goes on as for an upload never completed,
-    where the PR's abort leaves that version unlisted with the upload's
-    parts. An attribute write of the object — a PutObjectAcl,
+    412, is removed first, its instance entry and then its head,
+    where the PR's abort leaves that version unlisted with the upload's parts,
+    and the abort goes on. Its parts need not be its own, for the reason above,
+    so the other stored versions are then read (`otherVersions`,
+    `internal/driver/mp_abort.go`). When one names an object of the upload, the
+    abort answers 404 NoSuchUpload, as below, and queues only the objects of the
+    removed version that no other version names, that no part of the upload is
+    registered under now, and that are not under the upload's own prefix, since
+    the upload stands and may be completed again. When none does, the abort goes
+    on as for an upload never completed, and the removed version's objects are
+    queued with the parts once the meta object is gone, or none of either where
+    the index cannot tell. An abort that stops once that version is gone and
+    before the meta object is leaves the parts registered, for the next abort
+    or completion, and leaks only the stripes the removed version alone names,
+    of a part sent again since. An attribute write of the object — a PutObjectAcl,
     PutObjectTagging, PutObjectRetention or PutObjectLegalHold, or a
     lifecycle transition — completes the version's instance entry under a
     fresh tag and writes the head's `user.rgw.idtag` from that tag in one op,
@@ -14604,10 +14666,11 @@ does the following.
     the key's OLH
     head carries no pending
     modification younger than `rgw_olh_pending_timeout_sec`, an hour by
-    default, and the name's OLH log names no op on the version, both read
-    before the version's index entries are. A versioned write inits its
-    pending modification before it sends its link, and rgw-go's keeps it
-    after a link whose outcome is unknown until the link's log entry is
+    default, and the name's OLH log names no op on the version, or the name has
+    no OLH entry, which every link writes, both read before the version's index
+    entries are. A versioned write inits its pending modification before it
+    sends its link, and rgw-go's keeps it after a link whose outcome is unknown
+    until the link's log entry is
     replayed or the modification expires, which `check_pending_olh_entries`
     takes for its failure; a link that landed wrote the version's list
     entry and its log entry in one class call. Until then the abort answers
@@ -14616,9 +14679,13 @@ does the following.
     (`driver/rados/rgw_rados.cc:8715-8717` at v19.2.7, `:9461-9463` at
     v20.2.4), so a radosgw link still in flight then is not seen by those
     reads, and neither is a completion of the upload that stalled past its
-    lapsed lock and links its version later. The removal closes both. It
-    takes the version's index entry before its head, where radosgw's
-    `delete_obj` removes the head first, and guards the entry's removal:
+    lapsed lock and links its version later. The removal closes both as far as
+    the index goes: neither lists the version without its head. Until WP-45 a
+    completion of rgw-go's that stalled so still answers 200 for the version
+    the abort removed, since its link takes the missing entry and head for a
+    delete's work. The removal takes the version's index entry before its head,
+    where radosgw's `delete_obj` removes the head first, and guards the entry's
+    removal:
     - an index entry the completion prepared and never completed is first
       completed from the head under the completion's tag, as a replay
       completes it: complete_op's DEL keeps an entry while another op is
@@ -14670,18 +14737,18 @@ does the following.
       completion complete_op's EINVAL for a tag no entry holds
       ([cls_rgw.cc:1066-1073](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1066-L1073),
       [cls_rgw.cc:1201-1208](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1201-L1208));
-    - only then is the head removed, guarded on the recorded tag, and its
-      tails queued. An abort that stops between the two removals leaves a
-      head no index entry names, which the next abort finds through the
-      record and removes the same way. A head whose tag another write
-      changed in between, as an attr change by version id does, is kept and
-      the abort answers 500; the next abort finds it through the record, with
-      no index entry to judge it by, and removes it under the tag it then
-      carries.
+    - only then is the head removed, guarded on the recorded tag, its tails
+      kept until the other versions have been read. An abort that stops between
+      the two removals leaves a head no index entry names, which the next abort
+      finds through the record and removes the same way. A head whose tag
+      another write changed in between, as an attr change by version id does, is
+      kept and the abort answers 500; the next abort finds it through the
+      record, with no index entry to judge it by, and removes it under the tag
+      it then carries.
 
     So no link of the version, from either gateway and at any moment,
     leaves it listed without its head: a radosgw link in flight or a
-    stalled completion costs a 500 at worst. The removal also runs only
+    stalled completion costs the abort a 500 at worst. The removal also runs only
     while the abort's lock has its margin left, checked just before it,
     and once an `assert_locked` of the abort's hold on the meta object
     succeeds, sent just before it, so an abort whose lock lapsed or was
@@ -14693,9 +14760,10 @@ does the following.
     version keeps its parts and the abort removes the meta object and the
     parts' index entries alone: its
     head is the key's OLH head, which a failed null write also leaves;
-  - otherwise, when any completion or abort has locked the upload before,
-    the head of every stored version of the key, on a bucket of any
-    versioning, listed or not, as a completion without a record reads them
+  - otherwise, when any completion or abort has locked the upload before, or its
+    record names a version that is gone, the head of every stored version of
+    the key, on a bucket of any versioning, listed or not, as a completion
+    without a record reads them
     ("CompleteMultipartUpload finishes an earlier completion of its upload
     instead of writing it again", which says what that costs and what it
     does not find): when one names an object of the upload, as a floor
@@ -18194,9 +18262,13 @@ rgw-go does the following.
   resends a refused completion without its object locator, as radosgw's
   does; the awaited completion keeps it, which changes nothing stored once
   the prepare has made the entry. Any other failure, the class's or the
-  guard's, is the write's to answer. radosgw's unawaited completion leaves
-  the version's instance entry pending for a listing to repair, and the
-  list entry its link then writes pending until the version is removed
+  guard's, is the write's to answer. An EINVAL is 400 InvalidArgument only
+  while the entry still holds the write's op. When an abort of an upload of the
+  key ended that op, the request was a good one, and the answer is 503 SlowDown
+  (`endedPrepare`, `internal/driver/put_versioned.go`). radosgw's unawaited
+  completion leaves the version's instance entry pending for a listing to
+  repair, and the list entry its link then writes pending until the version is
+  removed
   (docs/ceph-upstream-bugs.md, "[radosgw links a versioned write whose index completion the class refused, leaving its list entry pending until the version is removed](ceph-upstream-bugs.md#radosgw-links-a-versioned-write-whose-index-completion-the-class-refused-leaving-its-list-entry-pending-until-the-version-is-removed)").
   An error does not prove the completion did not land, since one that a
   context end or a timeout interrupted can land later, so the write never
