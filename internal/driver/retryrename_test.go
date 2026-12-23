@@ -22,6 +22,7 @@ import (
 const (
 	oldMarked       = 3 // b's instance is bob's and carries the record
 	newCopied       = 5 // c's instance is there, a copy of it
+	newListed       = 6
 	oldInstanceGone = 7
 	oldNameGone     = 8
 )
@@ -81,6 +82,15 @@ func (f *removalFixture) linkBy(ctx context.Context, name string) error {
 	return f.link(ctx, "bob", "c", "")
 }
 
+// linkStopped is linkBy stopped after n writes, and whether it wanted more.
+func (f *removalFixture) linkStopped(ctx context.Context, name string, n int) bool {
+	return f.stopped(n, func() {
+		if err := f.linkBy(ctx, name); err != nil {
+			GinkgoWriter.Println("the link that was to stop answered", err)
+		}
+	})
+}
+
 // carolsGrant is bob's ACL that lets carol read, which bob set or a chown left.
 func carolsGrant() []byte {
 	pol := acl.DefaultPolicy(bobOwner, "Bob")
@@ -102,6 +112,8 @@ var _ = Describe("a link that finishes a rename once radosgw gave a name of the 
 				finishes string
 			}{
 				{"the old name, before the new one had an instance", oldMarked, "b", "b"},
+				{"the new name", newCopied, "c", "bc"},
+				{"the new name, in bob's list by then", newListed, "c", "bc"},
 				{"both names", newCopied, "bc", "bc"},
 				{"the new name, the old instance gone", oldInstanceGone, "c", "bc"},
 				{"the new name, the old one gone", oldNameGone, "c", "bc"},
@@ -146,6 +158,14 @@ var _ = Describe("a link that finishes a rename once radosgw gave a name of the 
 				}
 			})
 
+			It("takes the bucket from the lists of both users radosgw gave its names to", func(ctx SpecContext) {
+				f, rec := stoppedRename(ctx, rel, newCopied)
+				f.radosgwGives(ctx, "b", carolOwner)
+				f.radosgwGives(ctx, "c", aliceOwner)
+				Expect(f.linkBy(ctx, "c")).To(Succeed())
+				hasACL(bobsDefaultACL)(f.finished(ctx, rec, 3))
+			})
+
 			for what, raw := range map[string][]byte{"names another user": aclNamed(carolOwner, "Carol"), "does not decode": {1, 2, 3}} {
 				It("replaces an ACL of the new name's instance, its user's already, that "+what, func(ctx SpecContext) {
 					f, rec := (&unfinished{stop: newNameWritten}).stage(ctx, rel)
@@ -188,6 +208,36 @@ var _ = Describe("a link that finishes a rename once radosgw gave a name of the 
 	}
 })
 
+// loading are the names that load the bucket with its index there.
+func (f *removalFixture) loading(ctx context.Context) (names []string) {
+	GinkgoHelper()
+	for _, name := range []string{"b", "c"} {
+		rec, err := f.other.GetBucketUncached(ctx, "", name)
+		if err == nil && f.c.Object(rookIndexPool, "", rec.Info.IndexShardOID(rec.Info.Layout.Current, 0)) != nil {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// renaming reports whether the rename is not over: an instance carries its record
+// or both are there.
+func (f *removalFixture) renaming(rec *op.BucketRecord) bool {
+	b, c := f.c.Object(rookMetaPool, rookRoot, rec.Info.Bucket.InstanceOID()), f.c.Object(rookMetaPool, rookRoot, newInstance(rec))
+	return c != nil && (b != nil || c.Xattrs[op.RenameIntentAttr] != nil)
+}
+
+// oldGeneration is the index generation of b's instance, and whether b has one.
+func (f *removalFixture) oldGeneration(ctx context.Context, rec *op.BucketRecord) (uint64, bool) {
+	GinkgoHelper()
+	if f.c.Object(rookMetaPool, rookRoot, rec.Info.Bucket.InstanceOID()) == nil {
+		return 0, false
+	}
+	b, err := f.other.GetBucketInstance(ctx, rec.Info.Bucket)
+	Expect(err).NotTo(HaveOccurred())
+	return b.Info.Layout.Current.Gen, true
+}
+
 // refusedBy is bob's link by the name answering ConcurrentModification with
 // nothing written, and what the administrator is told.
 func (f *removalFixture) refusedBy(ctx context.Context, name string) string {
@@ -202,6 +252,388 @@ func (f *removalFixture) refuses(ctx context.Context, link func() error) string 
 	Expect(f.stopped(0, func() { err = link() })).To(BeFalse(), "it wrote something: %v", err)
 	return f.told(ctx, err, logged)
 }
+
+// stuck is what stops a retry of rgw-go's rename, which stopped with an instance
+// under each name, and the way out its refusal names.
+type stuck struct {
+	change func(ctx context.Context, f *removalFixture)
+	told   string
+	out    func(ctx context.Context, f *removalFixture)
+	kept   func(rec *op.BucketRecord)
+}
+
+func both(change func(rec *op.BucketRecord)) func(ctx context.Context, f *removalFixture) {
+	return func(ctx context.Context, f *removalFixture) {
+		GinkgoHelper()
+		f.via(ctx, "b", change)
+		f.via(ctx, "c", change)
+	}
+}
+
+var retryStuck = map[string]stuck{
+	"a policy through the new name after a reshard": {
+		change: func(ctx context.Context, f *removalFixture) { f.reshard(ctx, renamedTo); f.via(ctx, "c", withPolicy) },
+		told:   "b and c hold different settings (iam-policy): set them alike by both names, then link again",
+		out:    both(withPolicy),
+		kept:   atGeneration(1),
+	},
+	"an ACL and versioning through the old name": {
+		change: func(ctx context.Context, f *removalFixture) { f.via(ctx, "b", withACL); f.via(ctx, "b", versioned) },
+		told:   "(acl, versioning)",
+		out:    both(func(rec *op.BucketRecord) { withACL(rec); versioned(rec) }),
+		kept:   hasACL(bobsACL),
+	},
+	"radosgw's link of the old name to another user": {
+		change: func(ctx context.Context, f *removalFixture) { f.radosgwGives(ctx, "b", carolOwner) },
+		told:   "b was given to carol since the rename to c for bob began: link bucket b to bob with radosgw, without a new name, then link again",
+		out: func(ctx context.Context, f *removalFixture) {
+			GinkgoHelper()
+			f.radosgwGives(ctx, "b", bobOwner)
+			Expect(f.refusedBy(ctx, "b")).To(ContainSubstring("(acl)"), "radosgw's default names bob another way here")
+			both(withACL)(ctx, f)
+		},
+		kept: hasACL(bobsACL),
+	},
+	"a reshard begun through the old name": {
+		change: func(ctx context.Context, f *removalFixture) { f.via(ctx, "b", resharding) },
+		told:   "a reshard is under way by the name b: let it end or cancel it, then link again",
+		out: func(ctx context.Context, f *removalFixture) {
+			GinkgoHelper()
+			f.via(ctx, "b", reshardOver)
+			f.reshard(ctx, meta.BucketID{Name: "b"})
+		},
+		kept: atGeneration(1),
+	},
+	"a reshard through the new name, one begun through the old": {
+		change: func(ctx context.Context, f *removalFixture) {
+			f.reshard(ctx, renamedTo)
+			f.via(ctx, "b", resharding)
+		},
+		told: "a reshard is under way by the name b",
+		out:  func(ctx context.Context, f *removalFixture) { f.via(ctx, "b", reshardOver) },
+		kept: atGeneration(1),
+	},
+	"a reshard through the old name, one begun through the new": {
+		change: func(ctx context.Context, f *removalFixture) {
+			f.reshard(ctx, meta.BucketID{Name: "b"})
+			f.via(ctx, "c", resharding)
+		},
+		told: "a reshard is under way by the name c",
+		out:  func(ctx context.Context, f *removalFixture) { f.via(ctx, "c", reshardOver) },
+		kept: atGeneration(1),
+	},
+	"a reshard through the new name whose index lost a shard": {
+		change: refusable["a reshard through the new name whose index lost a shard"].change,
+		told:   "it cannot be told which index is the bucket's",
+	},
+	"a reshard through the old name whose index lost a shard": {
+		change: func(ctx context.Context, f *removalFixture) {
+			GinkgoHelper()
+			f.reshard(ctx, meta.BucketID{Name: "b"})
+			rec, err := f.other.GetBucketUncached(ctx, "", "b")
+			Expect(err).NotTo(HaveOccurred())
+			f.c.Remove(rookIndexPool, "", rec.Info.IndexShardOID(rec.Info.Layout.Current, 1))
+		},
+		told: "it cannot be told which index is the bucket's",
+	},
+	"a removal's claim on the new instance": {
+		change: func(ctx context.Context, f *removalFixture) {
+			f.claimBy(ctx, "c", time.Now())
+			f.via(ctx, "c", func(*op.BucketRecord) {})
+		},
+		told: "the bucket is being removed by the name c: link again once that has ended",
+		out: func(ctx context.Context, f *removalFixture) {
+			f.claimBy(ctx, "c", time.Now().Add(-2*op.RemovalClaimLife))
+		},
+		kept: atGeneration(0),
+	},
+	"a removal's claim on the old instance": {
+		change: func(ctx context.Context, f *removalFixture) {
+			f.claimBy(ctx, "b", time.Now())
+			f.via(ctx, "b", func(*op.BucketRecord) {})
+		},
+		told: "the bucket is being removed by the name b: link again once that has ended",
+		out: func(ctx context.Context, f *removalFixture) {
+			f.claimBy(ctx, "b", time.Now().Add(-2*op.RemovalClaimLife))
+		},
+		kept: atGeneration(0),
+	},
+	"an old instance without a version": {
+		change: func(ctx context.Context, f *removalFixture) {
+			GinkgoHelper()
+			b, err := f.other.GetBucketUncached(ctx, "", "b")
+			Expect(err).NotTo(HaveOccurred())
+			f.unversion(b.Info.Bucket)
+		},
+		told: "the bucket instance of b has no version",
+		out:  func(ctx context.Context, f *removalFixture) { f.via(ctx, "b", func(*op.BucketRecord) {}) },
+		kept: atGeneration(0),
+	},
+}
+
+var _ = Describe("a retry of rgw-go's own rename", func() {
+	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
+		Context(fmt.Sprintf("on %v", rel), func() {
+			resharded := func(ctx context.Context, f *removalFixture, rec *op.BucketRecord, gen uint64, by string) {
+				GinkgoHelper()
+				got := f.finished(ctx, rec, 3)
+				Expect(got.Info.Layout.Current.Gen).To(Equal(gen), by)
+				hasACL(bobsDefaultACL)(got)
+			}
+			// each runs body for each stop of the rename that leaves it to finish,
+			// each name then resharded, and each name of the retry.
+			each := func(ctx context.Context, body func(f *removalFixture, rec *op.BucketRecord, at, by string) bool) {
+				GinkgoHelper()
+				staged := 0
+				for n := oldMarked; n <= oldNameGone; n++ {
+					probe, _ := stoppedRename(ctx, rel, n)
+					names := probe.loading(ctx)
+					for _, at := range names {
+						for _, by := range names {
+							f, rec := stoppedRename(ctx, rel, n)
+							f.reshard(ctx, meta.BucketID{Name: at})
+							for more := true; more; {
+								more = body(f, rec, at, by)
+								if more {
+									f, rec = stoppedRename(ctx, rel, n)
+									f.reshard(ctx, meta.BucketID{Name: at})
+								}
+							}
+							staged++
+						}
+					}
+				}
+				Expect(staged).To(Equal(1+1+4+4+1+1), "stops with one name, and with two")
+			}
+
+			It("takes the index of a reshard made since it stopped, after any write, by either name, and by either name again", func(ctx SpecContext) {
+				each(ctx, func(f *removalFixture, rec *op.BucketRecord, at, by string) bool {
+					Expect(f.linkBy(ctx, by)).To(Succeed(), "reshard by %s, retry by %s", at, by)
+					resharded(ctx, f, rec, 1, "reshard by "+at+", retry by "+by)
+					return false
+				})
+			})
+
+			It("goes on when that retry stops after any of its writes and either name is resharded again", func(ctx SpecContext) {
+				stop, second, last, again := 0, 0, 0, 0
+				each(ctx, func(f *removalFixture, rec *op.BucketRecord, at, by string) bool {
+					wanted := f.linkStopped(ctx, by, stop)
+					desc := fmt.Sprintf("reshard by %s, retry by %s stopped after write %d", at, by, stop)
+					if gen, there := f.oldGeneration(ctx, rec); there && at == "c" {
+						Expect(gen).To(BeZero(), "%s: b was written with c's layout", desc)
+					}
+					names := f.loading(ctx)
+					if !wanted || !f.renaming(rec) {
+						stop, second, last = 0, 0, 0
+						return false
+					}
+					f.reshard(ctx, meta.BucketID{Name: names[second]})
+					desc += fmt.Sprintf(", reshard by %s, retry by %s", names[second], names[last])
+					Expect(f.linkBy(ctx, names[last])).To(Succeed(), desc)
+					resharded(ctx, f, rec, 2, desc)
+					again++
+					if last++; last == len(names) {
+						last = 0
+						second++
+					}
+					if second == len(names) {
+						second = 0
+						stop++
+					}
+					return true
+				})
+				Expect(again).To(BeNumerically(">", 80))
+			})
+
+			It("goes on where it finishes radosgw's, stopped, was run by the new name and stopped, and a name was resharded", func(ctx SpecContext) {
+				ran := 0
+				for first := range 12 {
+					for next := range 12 {
+						for _, by := range []string{"b", "c"} {
+							f, rec := finishableStage(ctx, "a reshard through the new name", rel)
+							f.linkStopped(ctx, "b", first)
+							c, err := f.other.GetBucketUncached(ctx, "", "c")
+							Expect(err).NotTo(HaveOccurred())
+							if _, begun := c.Attrs[op.RenameIntentAttr]; !begun {
+								continue
+							}
+							f.linkStopped(ctx, "c", next)
+							if gen, there := f.oldGeneration(ctx, rec); there {
+								Expect(gen).To(BeZero(), "stopped after %d and %d: b was written with c's layout", first, next)
+							}
+							if !f.renaming(rec) {
+								continue
+							}
+							f.reshard(ctx, renamedTo)
+							desc := fmt.Sprintf("stopped after %d and %d, then by %s", first, next, by)
+							Expect(f.linkBy(ctx, by)).To(Succeed(), desc)
+							got := f.finished(ctx, rec, 3)
+							atGeneration(2)(got)
+							hasACL(bobsACL)(got)
+							ran++
+						}
+					}
+				}
+				Expect(ran).To(BeNumerically(">", 20))
+			})
+
+			for what, s := range retryStuck {
+				It("refuses, writing nothing and saying why, by either name, after "+what, func(ctx SpecContext) {
+					for _, by := range []string{"b", "c"} {
+						f, rec := stoppedRename(ctx, rel, newCopied)
+						s.change(ctx, f)
+						for _, name := range []string{"b", "c"} {
+							Expect(f.refusedBy(ctx, name)).To(ContainSubstring(s.told))
+						}
+						if s.out == nil {
+							continue
+						}
+						s.out(ctx, f)
+						Expect(f.linkBy(ctx, by)).To(Succeed(), "the way out, by %s", by)
+						s.kept(f.finished(ctx, rec, 3))
+					}
+				})
+			}
+
+			It("waits for the older index of a zone that keeps its logs, whichever name was resharded", func(ctx SpecContext) {
+				for _, name := range []string{"b", "c"} {
+					f, rec := stoppedRename(ctx, rel, newListed)
+					trim := f.keepingLogs(ctx, name)
+					Expect(f.refusedBy(ctx, "b")).To(ContainSubstring("link again once they are trimmed"))
+					trim()
+					Expect(f.linkBy(ctx, "c")).To(Succeed())
+					resharded(ctx, f, rec, 1, name)
+				}
+			})
+
+			It("goes on from an entry point of the new name that another user got, was unlinked or lost", func(ctx SpecContext) {
+				for what, change := range map[string]func(f *removalFixture){
+					"given":    func(f *removalFixture) { f.giveName(ctx, carolOwner) },
+					"unlinked": func(f *removalFixture) { f.unlinked(ctx) },
+					"lost":     func(f *removalFixture) { f.c.Remove(rookMetaPool, rookRoot, "c") },
+				} {
+					f, rec := stoppedRename(ctx, rel, newListed)
+					f.reshard(ctx, renamedTo)
+					change(f)
+					driver.DropCachedInstance(f.other, renamedTo)
+					Expect(f.linkBy(ctx, "b")).To(Succeed(), what)
+					resharded(ctx, f, rec, 1, what)
+				}
+			})
+
+			It("gives its user a bucket radosgw gave another since, resharded by then, with that user's ACL dropped", func(ctx SpecContext) {
+				for _, by := range []string{"b", "c"} {
+					f, rec := stoppedRename(ctx, rel, newListed)
+					f.via(ctx, "b", withACL)
+					f.radosgwGives(ctx, "c", carolOwner)
+					f.reshard(ctx, renamedTo)
+					Expect(f.linkBy(ctx, by)).To(Succeed())
+					got := f.finished(ctx, rec, 3)
+					atGeneration(1)(got)
+					hasACL(bobsACL)(got)
+					Expect(f.list(ctx, "carol")).To(MatchError(op.ErrAccessDenied))
+				}
+			})
+
+			It("of radosgw's rename for another user refuses a policy set through one name after its mark, and goes on once both have it", func(ctx SpecContext) {
+				for _, moved := range []bool{false, true} {
+					f, rec := (&unfinished{stop: newNameWritten, to: carolOwner}).stage(ctx, rel)
+					f.stopAt(rec.Info.Bucket.InstanceOID())
+					Expect(f.link(ctx, "bob", "b", "c")).NotTo(Succeed())
+					f.ops.stops.Store(false)
+					if moved {
+						f.reshard(ctx, renamedTo)
+					}
+					f.via(ctx, "c", withPolicy)
+					Expect(f.refusedBy(ctx, "b")).To(ContainSubstring("(iam-policy)"))
+					Expect(f.refusedBy(ctx, "c")).To(ContainSubstring("the name b loads the bucket too"))
+					f.via(ctx, "b", withPolicy)
+					Expect(f.linkBy(ctx, "b")).To(Succeed())
+					got := f.finished(ctx, rec, 3)
+					Expect(got.Attrs).To(HaveKey(op.AttrIAMPolicy))
+					hasACL(bobsDefaultACL)(got)
+				}
+			})
+
+			It("of radosgw's rename, whose old name was resharded, refuses an ACL set through the new one after its mark, and goes on once both have it", func(ctx SpecContext) {
+				f, rec := (&unfinished{stop: newNameWritten, change: func(ctx context.Context, f *removalFixture) {
+					f.reshard(ctx, meta.BucketID{Name: "b"})
+				}}).stage(ctx, rel)
+				f.stopAt(rec.Info.Bucket.InstanceOID())
+				Expect(f.link(ctx, "bob", "b", "c")).NotTo(Succeed())
+				f.ops.stops.Store(false)
+				f.via(ctx, "c", withACL)
+				Expect(f.refusedBy(ctx, "b")).To(Equal("b and c hold different settings (acl): set them alike by both names, then link again"))
+				f.via(ctx, "b", withACL)
+				Expect(f.linkBy(ctx, "b")).To(Succeed())
+				got := f.finished(ctx, rec, 3)
+				atGeneration(1)(got)
+				hasACL(bobsACL)(got)
+			})
+
+			It("goes on while a reshard by the new name, which has the bucket's index, is under way", func(ctx SpecContext) {
+				f, rec := stoppedRename(ctx, rel, newCopied)
+				f.via(ctx, "c", resharding)
+				Expect(f.linkBy(ctx, "b")).To(Succeed())
+				Expect(f.finished(ctx, rec, 3).Info.Layout.Target).NotTo(BeNil())
+			})
+
+			It("answers the error of a shard it cannot read, writing nothing", func(ctx SpecContext) {
+				f, rec := stoppedRename(ctx, rel, newCopied)
+				f.reshard(ctx, renamedTo)
+				f.c.FailNextRead(rookIndexPool, "", rec.Info.IndexShardOID(rec.Info.Layout.Current, 0), 5)
+				var err error
+				Expect(f.stopped(0, func() { err = f.linkBy(ctx, "b") })).To(BeFalse())
+				Expect(err).To(HaveOccurred())
+				Expect(err).NotTo(MatchError(op.ErrConcurrentModification))
+			})
+
+			for _, at := range []string{"the new instance", "the new entry point", "the old instance"} {
+				It("keeps a policy set through each name just before it writes "+at, func(ctx SpecContext) {
+					for _, name := range []string{"b", "c"} {
+						f, rec := stoppedRename(ctx, rel, newCopied)
+						f.reshard(ctx, renamedTo)
+						oid := map[string]string{"the new instance": newInstance(rec), "the new entry point": "c", "the old instance": rec.Info.Bucket.InstanceOID()}[at]
+						f.before(oid, func() { f.via(ctx, name, withPolicy) })
+						Expect(f.linkBy(ctx, "b")).To(MatchError(op.ErrConcurrentModification), name)
+						for _, set := range []string{"b", "c"} {
+							if _, err := f.other.GetBucketUncached(ctx, "", set); err == nil {
+								f.via(ctx, set, withPolicy)
+							}
+						}
+						Expect(f.linkBy(ctx, "c")).To(Succeed(), name)
+						got := f.finished(ctx, rec, 3)
+						Expect(got.Attrs).To(HaveKey(op.AttrIAMPolicy))
+						atGeneration(1)(got)
+					}
+				})
+			}
+
+			It("reads no index, and no more than it did, when the record holds, as an ordinary rename does", func(ctx SpecContext) {
+				f := newRemovalFixture(ctx, rel)
+				rec := f.create(ctx, 0)
+				f.fill(ctx, 3)
+				shard := rec.Info.IndexShardOID(rec.Info.Layout.Current, 0)
+				cost := func(link func() error) [3]int64 {
+					GinkgoHelper()
+					f.c.BeforeRead(rookIndexPool, "", shard, func() { Fail("it read the index") })
+					defer f.c.BeforeRead(rookIndexPool, "", shard, nil)
+					driver.DropCachedInstance(f.other, rec.Info.Bucket)
+					reads, listings := f.ops.reads.Load(), f.ops.listings.Load()
+					const enough = 1000
+					f.ops.writesLeft.Store(enough)
+					f.ops.stops.Store(true)
+					Expect(link()).To(Succeed())
+					f.ops.stops.Store(false)
+					return [3]int64{f.ops.reads.Load() - reads, f.ops.listings.Load() - listings, enough - f.ops.writesLeft.Load()}
+				}
+				Expect(cost(func() error { return f.linkBy(ctx, "b") })).To(Equal([3]int64{10, 1, 10}), "the ordinary rename: reads, listings, writes")
+				f, rec = stoppedRename(ctx, rel, newCopied)
+				Expect(cost(func() error { return f.linkBy(ctx, "b") })).To(Equal([3]int64{12, 1, 8}), "the retry: reads, listings, writes")
+			})
+		})
+	}
+})
 
 var _ = Describe("the refusal of a bucket link", func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {

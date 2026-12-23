@@ -1318,18 +1318,35 @@ review and verified against the tree.
     - The retry then compares each instance's RADOS version with the
       versions the attempts' records hold. It goes on when one attempt's
       record names the versions both instances hold now, or when only one
-      instance is there, as nothing can be lost then. Any other change to
-      either instance since the last attempt left it answers 409
-      ConcurrentModification having written nothing, with both names
-      loading the bucket and each write where it was made. That covers a
-      config write, an ACL or an attr through either name, one written and
-      set back, and a concurrent retry's own write.
-    - After such a refusal the operator reconciles the two names by writing
-      the configuration the bucket should keep through both. A retry goes
-      on once both instances have been written since every record and hold
-      the same configuration (the info but for the name, and the attrs but
-      for the record), as copying the one onto the other then changes
-      nothing.
+      instance is there, as nothing can be lost then. Such a retry, and a rename
+      that runs through, read no index.
+    - After any other change to either instance, such as a client's write or a
+      reshard, which can start on its own, the retry compares what the two hold.
+      It goes on when they hold the same settings, also when a client changed one
+      and set it back, and settles what may differ:
+      - Two index layouts, by the index objects: the older layout is dropped when
+        every shard it names is gone and every shard of the later generation
+        exists, whichever name was resharded. When the new name has the index, its
+        instance is kept and the old one only removed, so a retry that stops and
+        meets another reshard still goes on.
+      - The owner, when radosgw gave the new name to another user since. The bucket
+        becomes the rename's user's, with the ACL of the old name's instance, which
+        the rename gave that user.
+    - Otherwise it answers 409 ConcurrentModification with nothing written, both
+      names loading the bucket and each write where it was made. Its message says
+      which of these it is:
+      - A setting or the ACL differs. Set the same through both names, then link
+        again. radosgw's rename that a link for another user than the new name's
+        was finishing ends the same way.
+      - radosgw gave the old name to another user, while the new one is the
+        rename's user's. Give it back with radosgw, `radosgw-admin bucket link
+        --bucket=<old name> --uid=<the rename's user>`, set the ACL alike if the
+        next refusal names it, and link again.
+      - The index cannot be told: a reshard is under way, a zone that logs its data
+        for others keeps the older shards, or a shard of the later index is
+        missing. The ways out are those given below for a rename of radosgw's.
+      - A removal by either name is under way. Link again once it has ended, or its
+        claim is dead.
     - The retry writes each instance under the version it read, so a write
       made through either name during it fails the retry rather than being
       overwritten. A new instance a concurrent retry created since the read
