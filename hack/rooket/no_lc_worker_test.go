@@ -6,6 +6,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -44,7 +46,12 @@ var _ = Describe("no-lc-worker.sh", func() {
 			Expect(stdin.Close()).To(Succeed())
 			_ = cmd.Wait() //nolint:errcheck // read exits 1 at the end of its input
 		})
-		return "/proc/" + strconv.Itoa(cmd.Process.Pid) + "/cmdline"
+		cmdline := "/proc/" + strconv.Itoa(cmd.Process.Pid) + "/cmdline"
+		// Straight after Start it can still be this process's own, or empty,
+		// and the scan would miss the worker.
+		Eventually(os.ReadFile).WithArguments(cmdline).WithTimeout(10 * time.Second).WithPolling(10 * time.Millisecond).
+			Should(Equal([]byte(strings.Join(cmd.Args, "\x00") + "\x00")))
+		return cmdline
 	}
 
 	DescribeTable("passes when none is left, another cluster's worker beside it", func(ctx SpecContext, other string) {
