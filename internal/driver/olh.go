@@ -1277,16 +1277,23 @@ func (b *bucketOLHIndex) pruneUnlisted(ctx context.Context, keys []meta.ObjKey) 
 // behind (staleListing) was unlinked and not listed again: its removal goes
 // on, the prepare comparing the entries that decision was made on, and the list
 // entry stays, as after radosgw's removal. A prepare refused decides again.
+//
+// Null data that another replay's removal has taken has no prepare and no
+// removal sent for it (nullDataTaken). Null data on the head that may be a
+// later write's, the logged removal carried out already on the data it named,
+// is removed only while the log still holds the removal after a few backoffs
+// (perhapsTaken), and never when it took the place of null data this replay
+// saw there once it had read the removal in the log (nullSeen).
 func (b *bucketOLHIndex) removeVersion(ctx context.Context, key meta.ObjKey, expectTag []byte, keepLocked, logged bool) error {
 	if err := b.ofName(key); err != nil {
 		return err
 	}
 	s, rec := b.x.s, b.x.rec
-	lost := 0
+	lost, waits := 0, 0
 	deadline := removalDeadlineOf(ctx)
 	var stale []rgw.BIEntry
 	for {
-		if lost > 0 && logged {
+		if (lost > 0 || waits > 0) && logged {
 			held, herr := b.logsRemoval(ctx, key)
 			switch {
 			case herr != nil:
@@ -1337,9 +1344,32 @@ func (b *bucketOLHIndex) removeVersion(ctx context.Context, key meta.ObjKey, exp
 			// refused as any other is.
 			w.CmpXattr(meta.AttrIDTag, radosclient.CmpEQ, st.Attrs[meta.AttrIDTag])
 		}
+		if logged && key.Instance == "" && storesNull(st) {
+			if b.nullSeen.replaced(st) {
+				return fmt.Errorf("%s: a write since its removal was read: %w", versionName(rec, key), errRemovalRelisted)
+			}
+		}
+		if nerr := b.nullDataTaken(ctx, key, st); nerr != nil {
+			return nerr
+		}
 		cmps, err := b.removalCmps(ctx, key, stale)
 		if err != nil {
 			return err
+		}
+		if logged && key.Instance == "" && waits < takenRounds {
+			taken, terr := perhapsTaken(cmps)
+			if terr != nil {
+				return fmt.Errorf("removing %s: %w", versionName(rec, key), terr)
+			}
+			// The other removal's completion takes the evidence with it, a step
+			// or two before its replay trims the log.
+			if taken || waits > 0 {
+				waits++
+				if berr := s.condBackoff(ctx, olhCondBackoff(waits-1)); berr != nil {
+					return fmt.Errorf("%w: removing %s: %w", errRemovalDeferred, versionName(rec, key), berr)
+				}
+				continue
+			}
 		}
 		flags := rgw.BILogFlagVersionedOp
 		if key.Instance == "" {
@@ -1543,11 +1573,18 @@ func (b *bucketOLHIndex) removalCmps(ctx context.Context, key meta.ObjKey, stale
 	case en.Flags&rgw.FlagDeleteMarker != 0:
 		return nil, nil
 	}
+	return entryCmps(en, bi), nil
+}
+
+// entryCmps is the compares that hold a version of data to en, its data entry
+// with bi its bytes, and to its staying unlisted: the entry unchanged and the
+// list entry it names, if any, absent.
+func entryCmps(en rgw.DirEntry, bi rgw.BIEntry) []rgw.BIEntry {
 	cmps := []rgw.BIEntry{bi}
 	if listsData(en) {
 		cmps = append(cmps, rgw.BIEntry{Type: rgw.BIIndexPlain, Idx: rgw.ListIndexKey(en.Key, en.VersionedEpoch)})
 	}
-	return cmps, nil
+	return cmps
 }
 
 // dataListed reports whether key's version of data is listed: its data entry

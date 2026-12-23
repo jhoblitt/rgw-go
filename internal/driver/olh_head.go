@@ -49,8 +49,9 @@ var errRefusalUnsettled = errors.New("the refused removal is still in an OLH log
 var errRemovalLocked = errors.New("the version's object lock holds; a removal logged by another writer is left to that writer")
 
 // errRemovalRelisted marks an olhIndex.removeInstance that kept a version a
-// link listed again after the unlink that logged its removal.
-var errRemovalRelisted = errors.New("a link listed the version again since its removal was logged; it is kept")
+// link listed again after the unlink that logged its removal, or null data a
+// write stored once that removal had been carried out (nullDataTaken).
+var errRemovalRelisted = errors.New("the version was written or listed again since its removal was logged; it is kept")
 
 // olhIndex is what the OLH head operations ask of the bucket index, on the
 // shard of the head's name and with the head's OLH tag: the pending log's
@@ -461,7 +462,9 @@ func (s *Store) followOLH(ctx context.Context, head *op.ObjectState, update func
 // marker that lands on a version's data. A link that lands after the replay
 // read the log is not in log: the removal then finds the version listed
 // again and keeps it (errRemovalRelisted, olhIndex), and the replay passes it
-// over as it passes over a dropped removal. A removal another replay has
+// over as it passes over a dropped removal. It does the same for null data
+// written since it read the removal (nullSeen), which keeps the head unless a
+// later removal in the log takes it. A removal another replay has
 // carried out and trimmed from the log since this one read it
 // (errRemovalLeftLog) shows the read overtaken: the apply ends there, with no
 // later removal sent and no head op, answering 0 and ECANCELED, and the
@@ -591,9 +594,12 @@ func (s *Store) applyOLHLog(ctx context.Context, idx olhIndex, head *op.ObjectSt
 		w.SetXattr(meta.AttrOLHInfo, encodeAt(target, s.release))
 	}
 	var refused error
-	var keepHead, nullTaken bool
+	var keepHead, keepNew, nullTaken bool
 	var unlisted, ownRefused []meta.ObjKey
 	var recorded []unlistedVersion
+	if b, ok := idx.(*bucketOLHIndex); ok {
+		b.nullSeen.page(removals)
+	}
 	for _, e := range removals {
 		own := opTag != "" && e.OpTag == opTag
 		var guard []byte
@@ -605,13 +611,18 @@ func (s *Store) applyOLHLog(ctx context.Context, idx olhIndex, head *op.ObjectSt
 		if b, ok := idx.(*bucketOLHIndex); ok && b.nullGuard != nil && key.Instance == "" {
 			guard, gone = b.nullGuard, b.nullGone
 		}
+		if b, ok := idx.(*bucketOLHIndex); ok {
+			b.nullSeen.removing = e.OpTag
+		}
 		var err error
 		if !gone {
 			err = idx.removeInstance(ctx, key, guard, !own)
 		}
 		switch {
 		case err == nil, errors.Is(err, radosclient.ErrNotFound), errors.Is(err, op.ErrNoSuchKey):
-			nullTaken = nullTaken || key.Instance == ""
+			if key.Instance == "" {
+				nullTaken, keepNew = true, false
+			}
 		case guard != nil && errors.Is(err, errRemovalRefused):
 			refused = errors.Join(refused, fmt.Errorf("replaying the olh log of %s: removing version %q: %w", what, key.Instance, err))
 			keepHead = keepHead || key.Instance == ""
@@ -622,7 +633,7 @@ func (s *Store) applyOLHLog(ctx context.Context, idx olhIndex, head *op.ObjectSt
 				slog.Any("error", err),
 				slog.String("bucket", head.Bucket.Info.Bucket.Name), slog.String("key", key.Name), slog.String("instance", key.Instance),
 				slog.String("op_tag", e.OpTag))
-			keepHead = keepHead || key.Instance == ""
+			keepNew = keepNew || key.Instance == ""
 		case errors.Is(err, errRemovalLeftLog):
 			// Another replay has trimmed the log this one read, so the rest
 			// of what it read may be gone too: the pass ends before its next
@@ -661,6 +672,7 @@ func (s *Store) applyOLHLog(ctx context.Context, idx olhIndex, head *op.ObjectSt
 		}
 		return 0, ownRefused, err
 	}
+	keepHead = keepHead || keepNew
 	t := olhLogTail{
 		last: last, clear: remove, keep: refused != nil, keepHead: keepHead,
 		heldNull: !keepHead && !nullTaken && (holdsNullData(head) || head.Manifest != nil), opTag: opTag,

@@ -296,11 +296,12 @@ func (s *Store) nullWrittenAfter(ctx context.Context, idx *bucketOLHIndex, head 
 // completion, or its ADD is pending on it and makes the entry anew.
 //
 // A replay's own removal of data that is not there is not sent. It would
-// prepare and complete a DEL of its own, and the class writes a stale
-// completion's epoch back to the entry (docs/ceph-upstream-bugs.md, "cls_rgw
-// complete_op writes a stale epoch back when it cancels"): behind it, another
-// replay's DEL older than a null write that has completed since would take
-// that write's entry and leave its data in no listing.
+// prepare and complete a DEL of its own, whose cancel can put the entry's
+// epoch back (docs/ceph-upstream-bugs.md, "cls_rgw complete_op writes a stale
+// epoch back when it cancels"): behind it, a radosgw replay's DEL older than a
+// null write that has completed since, whose completion compares nothing,
+// would take that write's entry and leave its data in no listing. rgw-go's
+// own would not (completeNullDel).
 //
 // done reports that nothing of the removal is left for a later pass. An entry
 // that is listed, or that exists with no DEL pending, is no stopped removal's
@@ -368,8 +369,5 @@ func (s *Store) completeStopped(ctx context.Context, rec *op.BucketRecord, key m
 	x := s.newIndexOp(rec, key, tag)
 	x.bilogFlags = rgw.BILogFlagVersionedOp | rgw.BILogNullVersion
 	c := x.completion(rgw.OpDel, rgw.EntryVer{Pool: -1}, rgw.DirEntryMeta{Category: rgw.CategoryNone})
-	return x.guardedWrite(ctx, func(w *radosclient.WriteOp) {
-		w.OmapCmp(entry.Idx, radosclient.CmpEQ, entry.Data)
-		rgw.BucketCompleteOp(w, c, s.release)
-	})
+	return x.completeComparing(ctx, []rgw.BIEntry{entry}, c)
 }

@@ -1,0 +1,297 @@
+package driver
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"reflect"
+	"slices"
+	"time"
+
+	"github.com/jhoblitt/rgw-go/internal/cls/rgw"
+	"github.com/jhoblitt/rgw-go/internal/meta"
+	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/radosclient"
+)
+
+// The null version's data entry is one entry for every write of that version,
+// and the class's DEL completion takes it whoever made it last: a completion
+// is refused only when its epoch is not above the entry's
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1080-L1094 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1215-L1229 at v20.2.4),
+// and any stale completion or cancel puts the entry's epoch back
+// (docs/ceph-upstream-bugs.md, "cls_rgw complete_op writes a stale epoch back
+// when it cancels"). So a removal that ended before a null write could take the
+// entry that write made, and leave its data in no listing. A replay's removal
+// therefore ends its index op on the entry as it read it (completeNullDel).
+
+// completeNullDel is completeDelSync for the null version's data: x's prepared
+// DEL ends in an op that compares the data entry with the entry it was decided
+// on, and a refused compare decides again.
+//
+// The entry decides alone while it is the one x's prepare compared but for its
+// pending ops: no write has completed on it since, and the DEL's completion
+// leaves a write still pending its op, whose completion makes the entry again.
+// Any other entry is judged by the head, read after it. A null write prepares
+// its entry before it writes the head, so a head without data means that every
+// later write changes the entry, which refuses the op, or has its op pending on
+// it. Data on the head is a write's that landed since the removal, or whose
+// entry may be this one, and the DEL is canceled. The cancel carries the
+// entry's own version, not a cancel's usual -1:0, behind which a late
+// completion of any epoch would apply, a radosgw's among them.
+//
+// An entry that x's op is no longer pending on was settled by a reader of the
+// version's record (finishNullRemoval, clearStaleRemovals), and nothing is
+// left to send.
+func (x *indexOp) completeNullDel(ctx context.Context, ver rgw.EntryVer, removedMtime time.Time) error {
+	var prepared *rgw.DirEntry
+	if len(x.prepareCmps) > 0 {
+		en, err := decodeDirEntry(x.prepareCmps[0].Data)
+		if err != nil {
+			return err
+		}
+		prepared = &en
+	}
+	b := &bucketOLHIndex{x: x}
+	for i := range olhAttempts {
+		var en rgw.DirEntry
+		var bi rgw.BIEntry
+		var err error
+		if i == 0 && x.readback != nil {
+			bi = *x.readback
+			en, err = decodeDirEntry(bi.Data)
+		} else {
+			en, bi, err = b.dataEntry(ctx, x.obj.Key)
+		}
+		switch {
+		case errors.Is(err, radosclient.ErrNotFound):
+			return nil
+		case err != nil:
+			return err
+		case !pendingUnder(en, x.tag):
+			return nil
+		}
+		c := x.completion(rgw.OpDel, ver, rgw.DirEntryMeta{Category: rgw.CategoryNone, Mtime: removedMtime})
+		if prepared == nil || !unchangedButPending(en, *prepared) {
+			head, herr := x.s.readOLHHead(ctx, x.rec, x.obj.Key)
+			if herr != nil {
+				return fmt.Errorf("reading the head over a changed index entry: %w", herr)
+			}
+			if storesNull(head) {
+				c = x.completion(rgw.OpCancel, en.Ver, rgw.DirEntryMeta{Category: rgw.CategoryNone})
+			}
+		}
+		if err = x.completeComparing(ctx, []rgw.BIEntry{bi}, c); !errors.Is(err, radosclient.ErrCanceled) {
+			return err
+		}
+	}
+	return fmt.Errorf("%w: the index entry changed under each of %d completions", radosclient.ErrCanceled, olhAttempts)
+}
+
+// readBack reads the null version's data entry as x's prepare left it, at the
+// key the prepare compared, one read where dataEntry takes two, for
+// completeNullDel to compare. It runs beside the removal's head op, so that it
+// adds no step to a replay nothing raced: until the replay has trimmed the log,
+// another replay that read the removal there can carry it out again, on a null
+// write that landed since. Whichever of the two ends first, an entry read after
+// a write completed on it is not the one the prepare compared, and is judged by
+// the head. A read that fails leaves the completion to read the entry itself.
+func (x *indexOp) readBack(ctx context.Context) {
+	if x.blind() || len(x.prepareCmps) == 0 {
+		return
+	}
+	err := x.readShard(ctx, func(sh indexShard) error {
+		en, bi, err := x.dirEntryBI(ctx, sh, rgw.ObjKey{Name: x.prepareCmps[0].Idx}, rgw.BIIndexPlain)
+		if err == nil && pendingUnder(en, x.tag) {
+			x.readback = &bi
+		}
+		return err
+	})
+	if err != nil {
+		slog.DebugContext(ctx, "reading an index entry back after its removal's prepare failed; the completion reads it",
+			slog.String("bucket", x.rec.Info.Bucket.Name), slog.String("key", x.obj.Key.Name), slog.Any("error", err))
+	}
+}
+
+// completeComparing sends c, a completion or cancel on x's shard, in an op that
+// compares cmps, index entries as read, one without a value as absent, and
+// answers ErrCanceled, nothing written, when one changed.
+func (x *indexOp) completeComparing(ctx context.Context, cmps []rgw.BIEntry, c rgw.CompleteOp) error {
+	return x.guardedWrite(ctx, func(w *radosclient.WriteOp) {
+		for _, e := range cmps {
+			w.OmapCmp(e.Idx, radosclient.CmpEQ, e.Data)
+		}
+		rgw.BucketCompleteOp(w, c, x.s.release)
+	})
+}
+
+// nullDataTaken answers a removal of key's null data that another replay's has
+// carried out already: st, the head as read since the removal was read from the
+// log, holds none. It answers nil when the caller's removal is to go on, as for
+// an entry that exists with no DEL pending on it, and otherwise the caller sends
+// none:
+//   - op.ErrNoSuchKey: the data is gone, and so is its entry, or the entry does
+//     not exist or has the other replay's DEL pending, whose completion takes it
+//     out. An entry that exists is first made one that does not, or a replay
+//     that stopped there would leave the bucket charged for the data once this
+//     one has trimmed the log. The entry is read before the head and compared,
+//     as completeNullDel's is.
+//   - errRemovalRelisted: the head holds null data again, a later write's, or
+//     the version is listed again. The logged removal names neither.
+func (b *bucketOLHIndex) nullDataTaken(ctx context.Context, key meta.ObjKey, st *op.ObjectState) error {
+	if key.Instance != "" || storesNull(st) {
+		return nil
+	}
+	s, rec := b.x.s, b.x.rec
+	what := versionName(rec, key)
+	gone := fmt.Errorf("%w: another replay has taken the data of %s", op.ErrNoSuchKey, what)
+	taken := false
+	for range olhAttempts {
+		en, bi, err := b.dataEntry(ctx, key)
+		switch {
+		case errors.Is(err, radosclient.ErrNotFound):
+			return gone
+		case err != nil:
+			return fmt.Errorf("reading the index entry of %s before its removal: %w", what, err)
+		case en.Exists && !taken && len(pendingDels(en)) == 0:
+			return nil
+		}
+		taken = true
+		head, err := s.readOLHHead(ctx, rec, key)
+		switch {
+		case err != nil:
+			return fmt.Errorf("reading the head of %s again before its removal: %w", what, err)
+		case storesNull(head):
+			return fmt.Errorf("%s: a write since its removal: %w", what, errRemovalRelisted)
+		case !en.Exists:
+			return gone
+		}
+		if err = b.dropNullEntry(ctx, key, head, entryCmps(en, bi)); err == nil {
+			return gone
+		}
+		if !errors.Is(err, radosclient.ErrCanceled) {
+			return fmt.Errorf("ending the index entry of %s, whose data another removal took: %w", what, err)
+		}
+		listed, err := b.dataListed(ctx, key)
+		switch {
+		case err != nil:
+			return fmt.Errorf("reading the index entries of %s again: %w", what, err)
+		case listed:
+			return fmt.Errorf("%s: %w", what, errRemovalRelisted)
+		}
+	}
+	return gone
+}
+
+// takenRounds is how many backoffs a replay spends before it removes null data
+// another replay's removal may have left there (perhapsTaken), 17-35 ms: a
+// live replay is two ops from trimming the log once its removal has landed.
+const takenRounds = 3
+
+// perhapsTaken reports whether the logged removal of null data still on the
+// head may have been carried out already, on older data, so that what the head
+// holds is a later write's: cmps, the data entry a prepare of the removal
+// compares, is gone, has another removal's DEL pending, does not exist, or was
+// never linked, as one a write made after the removal took the old one. The log
+// names the version and not its data, so only the removal's going from the log
+// tells, and the caller waits for that. It is no proof: a remover that stopped
+// before its head op leaves such a DEL, and a write that stopped before its
+// link such an entry. A prepare over an entry that is gone would also write a
+// placeholder a null write's link can land on.
+func perhapsTaken(cmps []rgw.BIEntry) (bool, error) {
+	if len(cmps) == 0 {
+		return true, nil
+	}
+	en, err := decodeDirEntry(cmps[0].Data)
+	if err != nil {
+		return false, err
+	}
+	return len(pendingDels(en)) > 0 || !en.Exists || en.Flags&rgw.FlagVer == 0 && en.VersionedEpoch == 0, nil
+}
+
+// nullSeen is the null data a replay has seen on its key's head, for each
+// logged removal of the null version it knew of by then, by op tag. The log
+// names the version and not its data, but a removal read before the data was
+// seen was logged before any data that replaced it since: that data is not
+// the removal's, in whichever round or pass of the replay it is met, and a
+// removal of it is logged under an op tag of its own.
+type nullSeen struct {
+	data     map[string]*op.ObjectState
+	read     []string // the null removals of the page being applied
+	removing string   // the op tag of the removal under way
+}
+
+// page starts the apply of a page of the log that holds removals.
+func (n *nullSeen) page(removals []rgw.OLHLogEntry) {
+	n.read, n.removing = nil, ""
+	for _, e := range removals {
+		if e.Key.Instance == "" {
+			n.read = append(n.read, e.OpTag)
+		}
+	}
+}
+
+// replaced reports whether the null data of now, the head as read, took the
+// place of data seen since the removal under way was read, and notes it for
+// each removal no data has been seen for.
+func (n *nullSeen) replaced(now *op.ObjectState) bool {
+	if n.data == nil {
+		n.data = map[string]*op.ObjectState{}
+	}
+	for _, tag := range n.read {
+		if n.data[tag] == nil {
+			n.data[tag] = now
+		}
+	}
+	was := n.data[n.removing]
+	return was != nil && otherNullData(was, now)
+}
+
+// otherNullData reports whether now, the null data on a key's head, is another
+// write's than was, that of an earlier read. An attribute write and a
+// transition keep the data (replacedData); a write that stamps the same mtime
+// is told by its ETag.
+func otherNullData(was, now *op.ObjectState) bool {
+	etag := was.Attrs[meta.AttrETag]
+	return replacedData(was, now, etag) || !bytes.Equal(etag, now.Attrs[meta.AttrETag])
+}
+
+// storesNull reports whether st, a key's OLH head as read, holds the null
+// version's data, by its ETag or by its manifest.
+func storesNull(st *op.ObjectState) bool { return holdsNullData(st) || st.Manifest != nil }
+
+// dropNullEntry makes the null version's data entry one that does not exist,
+// or removes one with no op pending, while the entries of cmps are as given:
+// head, read since, holds none of its data. The completion has no tag, as
+// radosgw's delete_obj_index sends one
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6173-L6190 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6787-L6804 at v20.2.4),
+// so it leaves every pending op as it is, and carries head's version, above
+// that of every write whose data is gone and below any later one's.
+func (b *bucketOLHIndex) dropNullEntry(ctx context.Context, key meta.ObjKey, head *op.ObjectState, cmps []rgw.BIEntry) error {
+	s, rec := b.x.s, b.x.rec
+	ref, err := s.headRef(ctx, rec, key)
+	if err != nil {
+		return err
+	}
+	x := s.newIndexOp(rec, key, "")
+	x.tag = ""
+	x.bilogFlags = rgw.BILogFlagVersionedOp | rgw.BILogNullVersion
+	c := x.completion(rgw.OpDel, rgw.EntryVer{Pool: ref.pool.ID(), Epoch: head.Epoch}, rgw.DirEntryMeta{Category: rgw.CategoryNone, Mtime: head.Mtime})
+	return x.completeComparing(ctx, cmps, c)
+}
+
+// pendingUnder reports whether an op under tag is pending on en.
+func pendingUnder(en rgw.DirEntry, tag string) bool {
+	return slices.ContainsFunc(en.PendingMap, func(p rgw.PendingEntry) bool { return p.Tag == tag })
+}
+
+// unchangedButPending reports whether a and b, one index entry read twice, are equal
+// but for their pending ops: no op completed on it, and no link rewrote it,
+// between the reads.
+func unchangedButPending(a, b rgw.DirEntry) bool {
+	a.PendingMap, b.PendingMap = nil, nil
+	return reflect.DeepEqual(a, b)
+}
