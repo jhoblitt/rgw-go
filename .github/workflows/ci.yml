@@ -28,9 +28,9 @@ env:
   RGW_GO_ENGINE: docker
 
 jobs:
-  # internal/driver's suite takes about as long as all the others together, so
-  # it has a runner to itself. "others" is every package but that one, listed
-  # as the job runs, so no package is in neither part.
+  # internal/driver's suite, the longest, has a runner to itself, whose CPUs its
+  # parallel processes fill. "others" is every package but that one, listed as
+  # the job runs, so no package is in neither part.
   test:
     strategy:
       fail-fast: false
@@ -52,19 +52,17 @@ jobs:
           release: tentacle
           gocache: test-${{ matrix.part }}
 
-      # The Makefile is the one home of the build tags.
+      # The Makefile is the one home of each part's packages and of how they
+      # run.
       - name: Test with race detector and coverage, in Tentacle's builder
-        run: |
-          tags=$(make -s print-go-tags)
-          driver=github.com/jhoblitt/rgw-go/internal/driver
-          packages=("${driver}")
-          if [[ "${PART}" == others ]]; then
-            all=$(hack/image/run.sh -- tentacle go list "-tags=${tags}" ./...)
-            others=$(grep -vxF "${driver}" <<<"${all}")
-            mapfile -t packages <<<"${others}"
-          fi
-          hack/image/run.sh -- tentacle go test "-tags=${tags}" -race -count=1 -timeout=25m \
-            -covermode=atomic -coverprofile=coverage.out "${packages[@]}"
+        id: test
+        run: hack/image/run.sh -- tentacle make "test-${PART}" COVERPROFILE=coverage.out
+
+      # The target prints the suite's output when it fails; one ended from
+      # outside, by a cancel or the job's time limit, leaves it in the log.
+      - name: Show the output of a driver suite that was cut short
+        if: ${{ !success() && steps.test.outcome == 'cancelled' && matrix.part == 'driver' }}
+        run: cat test-driver.log
 
       - name: Upload coverage profile
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

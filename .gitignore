@@ -1,6 +1,7 @@
 /bin/
 /dist/
-coverage.out
+coverage.out*
+/test-driver.log
 /hack/rooket/out/
 /hack/image/out/
 /hack/s3tests/out/
