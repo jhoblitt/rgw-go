@@ -1773,7 +1773,7 @@ Found by the reviews of S30 and S31 on 2026-12-22, on main, and numbered here (P
   | 500 KB | 1 MB | 26 s | 17 s |
   | 1 MB | 1.04 MB | 57 s | 31 s |
 
-  The next PR bounds it. A list of many short patterns that hold a `?` or a bracket expression between two
+  The limit below bounds it. A list of many short patterns that hold a `?` or a bracket expression between two
   stars still costs each pattern a pass over the request's value. One condition of a Deny of 1 MiB,
   evaluated once for a request without credentials and with 16,000 bytes of headers, about the frontend's
   default limit, in processor time on a busy host:
@@ -1798,9 +1798,43 @@ Found by the reviews of S30 and S31 on 2026-12-22, on main, and numbered here (P
 
   At 64 KiB each of these lists costs about what it did before that PR, or less. The PR tries a pattern
   at each place for longer than it needs to, so that no document costs much more than before.
-  An index of the request's value by position, the set of the places that hold each byte or character,
-  is to bound them: a segment of fixed width is then a few word operations for each 64 places of the
-  value, and a repeated variable counts as one element.
+- **The limit**, which bounds both. The matching for one request may take 2^27 steps of about one byte
+  compared, 1 to 9 ns each, and each evaluation 16 steps for each byte of its policy before it draws on
+  those, of which the evaluations have 3 × 2^30 between them. Every evaluation for the request shares both:
+  the identity policies', and those of a DeleteObjects's keys and of its governance bypass. An evaluation
+  that needs more is a Deny. Whatever reads bytes of the policy or of the request takes steps for them,
+  whether it matches, converts or only looks. What nothing stops once it runs, a pass that matches a
+  segment at every place of a value at once, is priced first and not made where it costs more than is left.
+  Measured on 2026-12-23, one evaluation, processor time:
+  - 1 MiB of each list above, with 16,000 bytes of headers: 0.4 to 1.0 s, refused, at most 9 MB
+    allocated. That is 0.6 s for the list that took about 370 s. Lists of `*aN*` take 0.7 s, refused,
+    and of `*`, a hundred `a` and `N*` 0.5 s, answered.
+  - One pattern of 1 MB against a DeleteObjects key of 1.04 MB: 0.5 s for `a?` and 0.9 s for `[a]`,
+    refused.
+  - Equality without regard to case that repeats a variable outside ASCII, 1 MiB: 0.7 s, refused; it took
+    8.5 s.
+
+  An ordinary policy is answered as before, but for 1 MiB of patterns that begin with a wildcard, on a
+  header of 16,000 bytes that holds many starts of what follows it. These are the least and the most that
+  eight ordinary lists take, such as `https://www.example.com/some/path/*`, `*.example.com/*`,
+  `home/${aws:username}/x` and resources `*/logs/00001/*.gz`, on values that repeat one URL and on one URL
+  with a long query. Most lists cost within a fifth of what they did, in either direction:
+
+  | Policy | Value | Before | With the limit |
+  |---|---|---|---|
+  | 20 KB | 1000 bytes | 0.04 to 0.99 ms | 0.04 to 0.97 ms |
+  | 20 KB | 16,000 bytes | 0.14 to 10 ms | 0.12 to 8.7 ms |
+  | 1 MiB | 1000 bytes | 2.1 to 52 ms | 2.2 to 53 ms |
+  | 1 MiB | 16,000 bytes | 6.2 to 440 ms | 6.5 to 410 ms |
+  | 1 MiB of `*.example.com/*` | 16,000 bytes, many dots | 510 ms | refused |
+
+  A DeleteObjects judges the policy again for each key. Its 1000 keys are all answered under 20 KB of any of
+  these lists with headers of 1000 bytes, and under 500 KB with headers of 200 bytes. Under 1 MiB its later
+  keys are refused: from about the 500th on with headers of 200 bytes, and from the 40th to the 800th on
+  with 1000 bytes, by the list. A request takes at most 2^27 + 3 × 2^30 steps in all, whatever its policies
+  and keys: 3 to 28 s of processor time for the slowest policies known at 1 MiB, on 1000 keys and 16,000
+  bytes of headers, on either release. Without a bound on the evaluations' own steps together it would be
+  five times that. Each key's check also parses the bucket's policy again, which the limit does not count.
 - **Why: the folded values.** `valuesByFoldedKey` is built again for each condition, and for each
   spelling of its key. S31's review measured a 1 MiB policy of 5500 statements on another spelling of a
   key, with a policy variable, and a request with ten tags: 205 ms for a Deny on main; with S31 an
@@ -1808,14 +1842,15 @@ Found by the reviews of S30 and S31 on 2026-12-22, on main, and numbered here (P
 - **Why: what S30 left.** S30 bounded the matching of a policy's actions alone, which are matched as the
   policy is parsed. It leaves 1 MiB of short action patterns that all differ at up to 1.5 s for each
   parse, since each is matched against each name by itself.
-- **Decision:** a stored policy that radosgw accepts is evaluated whole: a limit on the document, or on a
-  pattern, is not an answer.
-- **PRs:** four, in this order.
+- **Decision** (owner, 2026-12-23): a stored policy that radosgw accepts is evaluated whole, up to the
+  limit above on what the matching for one request may cost. A request that passes it is refused, never
+  allowed. A limit on the document, or on a pattern, is not an answer.
+- **PRs:** five, in this order.
   1. The memory of a variable's replacement: behaviour 1.
   2. The matching of one long pattern: behaviours 2, 3 and 8, and 4 but for the lists above.
-  3. The matching of many short patterns, the parse of action patterns, and the bounds: behaviours 4 to
-     6 and 8.
-  4. The folded values: behaviours 7 and 8. It needs S31, which changes the same conditions.
+  3. The limit: behaviours 4, 5 and 8.
+  4. The parse of action patterns: behaviours 6 and 8.
+  5. The folded values: behaviours 7 and 8. It needs S31, which changes the same conditions.
 - **Behaviour:**
   1. A condition value that names variables is compared without being built whole, or its memory is
      bounded some other way, with the answers main gives: for equality, for equality without regard to
@@ -1831,11 +1866,13 @@ Found by the reviews of S30 and S31 on 2026-12-22, on main, and numbered here (P
      character or as one UTF-16 unit.
   3. A bracket expression is decided once for each byte value, however long the value it is tested on.
   4. What stands between two stars, literals, `?` and brackets alike, does not cost its length at each
-     place of the value, in either matcher. The task chooses how, and says what many such patterns in
-     one policy still cost.
+     place of the value, in either matcher. What many such patterns in one policy cost, the limit
+     bounds.
   5. The time and the memory of evaluating the largest policy PutBucketPolicy accepts, on the longest
      key and headers the frontend takes, are bounded for a request made without credentials, and for
-     each key of a DeleteObjects. The task states both bounds and measures them.
+     each key of a DeleteObjects. The task states both bounds and measures them. The limit is one for
+     all that is evaluated for a request, never lets one through, and leaves every ordinary policy its
+     answer. The log says once for a request that it was refused for this.
   6. A parse of short action patterns that all differ costs less, or the task shows what stands in the
      way. Matching all the names at once is wrong where an expression goes on at a place that depends
      on the byte, and leaving those to a match of each name leaves their cost.
@@ -1850,9 +1887,9 @@ Found by the reviews of S30 and S31 on 2026-12-22, on main, and numbered here (P
   after the first one chosen, a match that spans the end of a variable's value lost, the value of one
   variable read for another, and the folded values built for each condition.
 - **s3-tests (PP-19):** none: a cost.
-- **Exclusions and registry:** the `docs/differences.md` entry on the cost of a parse;
-  `docs/ceph-upstream-bugs.md` if radosgw, which gives fnmatch(3) the same strings, is shown to cost as
-  much. The registry already says that radosgw does not replace a variable inside a value.
+- **Exclusions and registry:** the `docs/differences.md` entries on the cost of a parse and on the limit;
+  `docs/ceph-upstream-bugs.md`, "radosgw matches a bucket policy's patterns however long that takes". The
+  registry already says that radosgw does not replace a variable inside a value.
 - **Depends on:** S30, and S31 for the last PR. **Brief:** about 75 lines.
 
 ### Task S33: a Deny reads the object tags its policy variables name
@@ -2174,7 +2211,7 @@ Found by S32 on 2026-12-24, on main, and numbered here (PP-12). Mechanism only.
    - S29, numbered on 2026-12-22 from S20's review, waits for S20 and V42.
    - S30, numbered on 2026-12-22 from S22's measurements, waits for S22.
    - S31, numbered on 2026-12-22 from S27's review, waits for S27.
-   - S32, numbered on 2026-12-23 from S30's and S31's reviews, ships as four PRs: the first waits for S30, the last for S31 too.
+   - S32, numbered on 2026-12-23 from S30's and S31's reviews, ships as five PRs: the first waits for S30, the last for S31 too.
    - S33, S34 and S35, numbered on 2026-12-23 from S31's review, wait for S31. S35 waits for S34 too.
    - S36, numbered on 2026-12-23 from S34's review, waits for S34.
    - S38, WP-52 and T-12, added by the owner on 2026-12-23. S38 waits for nothing, WP-52 for WP-14, and T-12's moves for the owner's look at its plan. V40 waits for T-12.
