@@ -1988,9 +1988,10 @@ numbered here because PP-12 forbids a ledger line being a finding's only record.
   radosgw's last-instance reading is its frontend's documented behaviour, not a defect.
 - **Depends on:** WP-36 merged. **PR:** one. **Brief:** about 25 lines.
 
-### Task WP-42: a part sent again smaller leaves nothing of its earlier uploads
+### Task WP-42: a part sent again in fewer stripes leaves nothing of its earlier uploads
 
-Found on 2026-12-22 while WP-33 was written, and seen on the emulator on both releases.
+Found on 2026-12-22 while WP-33 was written, seen on the emulator on both releases, and
+reproduced on a running radosgw v20.2.6 the same day.
 
 - **Layer:** driver. **Cluster:** for the s3-tests run only.
 - **Files:** `retirePart`, `stripesOf` and `retireCurrentPart` (`internal/driver/mp_cleanup.go`);
@@ -2003,13 +2004,19 @@ Found on 2026-12-22 while WP-33 was written, and seen on the emulator on both re
     ([rgw_sal_rados.cc:3107-3152](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L3107-L3152),
     [rgw_sal_rados.cc:3947-3992](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L3947-L3992)),
     so an earlier upload with more stripes keeps the rest of them after a complete, an abort and a
-    bucket delete. They have no index entry.
+    bucket delete. They have no index entry. The count of stripes decides, ceil(stored size /
+    `rgw_obj_stripe_size`), not the bytes: 20 MiB then 17 MiB leaves nothing at 4 MiB a stripe.
   - A completed object's manifest names no stripe of an empty part, so that part's head outlives
     the object.
 - **Behaviour:**
   1. A complete, an abort and a bucket delete queue every stripe of every earlier upload of a part,
      whatever the size of the last. The stored formats stay as they are, so nothing records the
      earlier size, and an upload radosgw took part in is freed too.
+     That includes an earlier upload under a prefix the completed object names for another part,
+     which the retry or the abort of a completion that stopped between its head write and its GC
+     chain keeps today: part 1's first upload, when part 1 was sent twice and part 2 once.
+     `retainedCleanup` matches the prefix and not the part number. They have no index entry, so
+     DeleteBucket answers 204 over them.
   2. A part that was sent once costs no further RADOS operation. One sent again costs a bounded
      number, which the task measures. **Sketch, not run:** an upload's stripes are numbered without
      a gap, so past the last manifest's end the cleanup looks for the next one until one is
@@ -2019,8 +2026,9 @@ Found on 2026-12-22 while WP-33 was written, and seen on the emulator on both re
      part still being written.
   4. A completion retires the head of an empty part it assembles, once no reader needs it. If a
      radosgw reading the object does need it, it stays and the registry says why.
-- **Specs:** on both releases, against the emulator: large then small, large then empty, three
-  uploads of falling size, and rising; then a complete, an abort and a bucket delete, each leaving
+- **Specs:** on both releases, against the emulator: more stripes then fewer, more then
+  empty, three uploads of falling stripe count, and rising; fewer bytes in as many stripes, which
+  leaves nothing today; then a complete, an abort and a bucket delete, each leaving
   no object in the data pool once the GC has run; the retry of each after a stop at every write; an
   UploadPart of the same number in flight; compressed and encrypted parts; the reads counted for an
   upload with no part sent again. Deliberate breaks: the search skipped, stopped one early, and run
@@ -2030,6 +2038,103 @@ Found on 2026-12-22 while WP-33 was written, and seen on the emulator on both re
   earlier uploads and on an empty part's head get rgw-go's new behaviour.
 - **Depends on:** WP-33 merged; before WP-34, which changes how the same parts are read.
   **PR:** one. **Brief:** about 30 lines.
+
+### Task WP-43: a bucket delete clears the entries of uploads that ended
+
+Found on 2026-12-22 by WP-33's review, on the emulator at both releases, on main and on WP-33's
+branch.
+
+- **Layer:** driver. **Cluster:** for the s3-tests run only.
+- **Files:** `abortMultiparts` (`internal/driver/mp_abort.go`), `checkIndexCount` and its caller
+  (`internal/driver/bucketops.go`), `deleteMeta`, `retireAborted` and `retireStanding` only if
+  behaviour 4 needs them; their specs; `docs/differences.md`; the two registry entries WP-33 adds.
+- **Security boundary:** yes: what it removes is chosen by names an S3 key can shape, and a wrong
+  choice drops the entry, or frees the data, of an object that stands.
+- **Why,** mechanism only:
+  - A completion and an abort remove the meta object and then send the index op that drops the
+    parts' entries. A gateway that stops between the two, an index op that fails, or a removal that
+    timed out and landed, leaves every part's entry, and the meta object's own, with no upload to
+    abort. After an abort, or a retry of a completed upload, the objects it frees are not yet queued
+    either.
+  - The bucket's stats and quota go on counting those parts, and an S3 DeleteBucket answers 409
+    BucketNotEmpty over a bucket whose every listing is empty, until an admin removal with
+    `purge-objects`.
+  - The entries a radosgw's abort leaves of an empty part, and of a part numbered below 1, stand in
+    the same way.
+- **Behaviour:**
+  1. A bucket delete whose listing is empty and whose uploads have all been aborted removes each
+     entry left in the `multipart` and `shadow` namespaces, then runs the index check, which now
+     fails only for an entry of another kind. Reason: with no object and no upload left, no such
+     entry can belong to anything that stands.
+  2. It queues the objects those entries' heads name for the GC, or leaves them and says so. The
+     task decides after proving what a second put does to a tail a copy in another bucket shares,
+     whether the first put ran or not. Without that proof it removes the entries alone.
+  3. An upload that stands, including one skipped as completed (`errUploadStands`) or held under its
+     lock (503), stops the sweep: nothing is removed. So does an UploadPart whose index op is
+     pending on such an entry.
+  4. Outside a bucket delete, an abort of an upload whose meta object is gone answers NoSuchUpload
+     as today. The task states what the stats then still count, and whether sending the index op
+     first closes the window for a completion, whose replay repeats it, at what cost in operations.
+- **Specs:** on both releases, against the emulator: a complete and an abort stopped at each write
+  from the removal on, the index op failed, and the removal timed out but landed; then DeleteBucket
+  answers 204 and the index is empty. Entries as a radosgw's abort leaves them. An upload in
+  progress, one held under its lock and a part being written each keep every entry. An object key
+  named like a part's (`_multipart_...`) keeps its entry and refuses the delete. A copy in another
+  bucket reads back whole after the GC has run. More entries than one page. Deliberate breaks: the
+  sweep before the uploads' abort, without the empty listing, and over every namespace.
+- **s3-tests (PP-19):** none: no S3 request stops a gateway between two writes.
+- **Exclusions and registry:** the second of the "Four limits" under "Every part an upload registers
+  is retired with it", and the first as far as it reaches; "A bucket delete refuses a bucket whose
+  index counts an entry no listing shows"; rgw-go's behaviour in the two registry entries.
+- **Depends on:** WP-33 merged. **PR:** one. **Brief:** about 30 lines.
+
+### Task WP-44: an abort keeps the parts another version shares with an unlinked one
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `recordedCompleted`, `removeUnlinkedRecorded`, `removeUnindexedHead`
+  (`internal/driver/mp_abort.go`), `addVersionPrefixes` (`internal/driver/mp_cleanup.go`) as far as
+  it is reused; their specs; `docs/differences.md`.
+- **Security boundary:** yes: an abort frees the data of an object that stands.
+- **Why,** mechanism only:
+  - In a versioned bucket rgw-go writes a version's head and stops before its link. The client's
+    retry reaches a radosgw, which completes the same parts into a second version and answers 200,
+    its meta object's removal failing. The client, or lifecycle, then aborts.
+  - `recordedCompleted` finds the first version unlinked, and `removeUnindexedHead` queues every
+    object its manifest names. Only then does `uploadVersion` find the second, and the abort answers
+    NoSuchUpload over an object that has lost its data. No part has to be sent again. main did the
+    same before WP-33.
+  - `addVersionPrefixes` reads the versions from the bucket record the request began with, and
+    `readShard` reads the bucket again only on ENOENT. A zone that logs data keeps a resharded
+    bucket's old shards, so a stale record can miss a version written since. What prevents it today
+    is radosgw leaving the old shards' reshard status set, on which the abort's own index prepare is
+    refused.
+  - Where `addVersionPrefixes` cannot tell, every part of a completed upload that was sent again
+    keeps its objects, with no index entry, so that no quota, lifecycle, later abort or bucket
+    delete reaches them. An op pending on a named version's instance entry is dropped by no listing,
+    so one crashed PUT of the key is enough, for good.
+- **Behaviour:**
+  1. Removing the unlinked version queues only objects under a prefix no other stored version of the
+     key names. Where that cannot be told (`addVersionPrefixes` reports false), it queues none. The
+     version read is the other ones: the one being removed does not count.
+  2. The unlinked version's entry and head go as today, so no listing or later link meets them.
+  3. The abort's answer stays: NoSuchUpload while another version stands on the upload, success when
+     none does.
+  4. `addVersionPrefixes` reads the bucket instance once, uncached, under the upload's lock, before
+     the index, and reads the versions from that record.
+  5. A foreign op older than the shard's tag timeout, on an instance entry whose head does not
+     exist, no longer keeps the parts for good, or the task says why it must. The rule it needs is
+     the one `expireStaleOps` applies to a dead op. Reason to be careful: a completion stalled
+     past its lock can still write that head.
+  6. An upload whose only version is the unlinked one costs one read of the key's versions more, and
+     is freed whole.
+- **Specs:** both releases: the trigger; the same with one part sent again before v2; v2 noncurrent,
+  null, and prepared but unwritten; no v2, everything freed; a reshard between the request's bucket
+  read and the abort, the old shards kept with their status reset; a crashed PUT's op on a version
+  without a head, younger and older than the tag timeout; the abort stopped at each write, then
+  repeated. Deliberate breaks: the check after the removal, one that counts the removed version, and
+  the cached bucket record.
+- **s3-tests (PP-19):** none: no S3 request stops a gateway between a head and its link.
+- **Depends on:** WP-33 merged. **PR:** one. **Brief:** about 20 lines.
 
 ## Order
 
@@ -2055,7 +2160,7 @@ Everything starts after the index's deferred benchmark run and the shared tasks 
 | cluster, one at a time | WP-24, WP-15, WP-14 | WP-19 and WP-21; WP-8 to WP-11 and WP-13; WP-6 to WP-13, WP-22, T-1, and BC-34 or the POST line deselected |
 | late | WP-39, WP-40 | WP-37 and WP-38 merged; WP-31 merged |
 | late | WP-41 | WP-36 merged |
-| late | WP-42 | WP-33 merged |
+| late | WP-42, WP-43, WP-44 | WP-33 merged |
 
 - Wave 1 is wider than the subagent budget allows at once; the controller starts WP-10 (a),
   WP-1 and WP-16, which unblock the most.

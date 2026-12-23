@@ -130,10 +130,11 @@ func (a *abortState) count(p meta.UploadPartInfo) {
 //     (recordedHead), the version the record names, current or not, is a
 //     completed object (recordedCompleted), the upload was completed and its
 //     parts are that version's: the meta object
-//     alone is removed, as ceph/ceph#72103's abort does
+//     is removed, as ceph/ceph#72103's abort does
 //     (https://github.com/ceph/ceph/blob/2c1db8239cc/src/rgw/driver/rados/rgw_sal_rados.cc#L4236-L4263
-//     at its head 2c1db8239cc), and no part is listed or queued. A version
-//     no link of which landed is removed first, and the abort goes on. For a
+//     at its head 2c1db8239cc), with every part's index entry and the objects
+//     no stored version names, which the PR leaves (standingCleanup). A
+//     version no link of which landed is removed first, and the abort goes on. For a
 //     named version that judgement rests on its index entries, not on the
 //     head's write tag, which a reader's fence of the version (fenceHead) or
 //     an attribute write of it moves: a fence writes no index op at all, and
@@ -149,7 +150,8 @@ func (a *abortState) count(p meta.UploadPartInfo) {
 //     the upload, an earlier completion left its meta object behind without a
 //     record (tracker #80896): NoSuchUpload, with nothing changed, where
 //     v19.2.6 and v20.2.4 queue the object's parts for the GC;
-//   - otherwise every part's current and past uploads are retired: their
+//   - otherwise the current and past uploads of every part the meta object
+//     registers, whatever its number, are retired: their
 //     index entries with the meta object's removal, under the version read,
 //     and once the meta object is gone their stripes, heads included, to the
 //     GC under the upload id in one chain, synchronously. A part without a
@@ -182,19 +184,24 @@ func (s *Store) abortRound(ctx context.Context, up *op.Upload, ref mpRef, a *abo
 				return cerr
 			}
 			if completed {
+				cleanup, rerr := s.standingCleanup(ctx, up, ref, head, tag)
+				if rerr != nil {
+					return rerr
+				}
 				if lerr := s.lockTermLeft(up, a); lerr != nil {
 					return lerr
 				}
-				slog.InfoContext(ctx, "removing the meta object of a completed upload; its parts are the object's", slog.String("upload", up.ID))
-				d.accounted = ms.size
-				return abortErr(up, s.deleteMeta(ctx, d))
+				slog.InfoContext(ctx, "removing a completed upload; its parts stay the object's", slog.String("upload", up.ID))
+				d.removeObjs, d.accounted = cleanup.removeObjs, ms.size
+				return s.retireAborted(ctx, up, d, cleanup.chain)
 			}
 		}
 	}
-	parts, err := s.listAllParts(ctx, ref, up.ID)
+	reg, err := s.listAllParts(ctx, ref, up.ID)
 	if err != nil {
 		return err
 	}
+	parts := reg.all()
 	var named *op.ObjectState
 	if !a.first {
 		if named, err = s.uploadVersion(ctx, up, parts); err != nil {
@@ -228,11 +235,18 @@ func (s *Store) abortRound(ctx context.Context, up *op.Upload, ref mpRef, a *abo
 	if err := s.lockTermLeft(up, a); err != nil {
 		return err
 	}
+	return s.retireAborted(ctx, up, d, cleanup.chain)
+}
+
+// retireAborted is the end of an abort round: d, the meta object's removal
+// with the retired parts' entries, and, once it is gone, their objects, chain,
+// to the GC.
+func (s *Store) retireAborted(ctx context.Context, up *op.Upload, d metaDelete, chain []rgw.GCObj) error {
 	if err := s.deleteMeta(ctx, d); err != nil {
 		return abortErr(up, err)
 	}
-	if len(cleanup.chain) > 0 {
-		s.enqueueGC(ctx, cleanup.chain, up.ID)
+	if len(chain) > 0 {
+		s.enqueueGC(ctx, chain, up.ID)
 	}
 	return nil
 }
