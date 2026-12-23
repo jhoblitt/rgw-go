@@ -13536,6 +13536,16 @@ Every new entry adds its row to this table, in document order.
     `store_bucket_instance_info` turns that -EEXIST into 0
     (`src/rgw/services/svc_bucket_sobj.cc:548`; `:488`); the rest of the
     retry is unchecked and succeeds.
+  - A rename to the same new name for another user than the failed one's meets
+    that -EEXIST too. It keeps the instance the failed try wrote, with that try's
+    owner and default ACL, writes the new user into the entry point and their
+    bucket list alone, removes the old name and answers success
+    ([rgw_bucket.cc:1137-1184](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L1137-L1184),
+    [svc_bucket_sobj.cc:548-557](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_bucket_sobj.cc#L548-L557),
+    [rgw_bucket.cc:1288-1335](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L1288-L1335),
+    [svc_bucket_sobj.cc:488-497](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_bucket_sobj.cc#L488-L497)).
+    No later step repairs the instance; a link of the bucket by its new name, not
+    renaming it, does. Read from the source, not run.
   - A removal by the old name in that state destroys the bucket the new name
     loads. `radosgw-admin bucket rm --purge-objects`, `--bypass-gc` and `DELETE
     /admin/bucket` load the bucket by its name
