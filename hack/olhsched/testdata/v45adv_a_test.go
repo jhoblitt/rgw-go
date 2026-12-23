@@ -9,13 +9,17 @@ package driver_test
 // The arms are the requests, each run from its start: G, a GET of the key,
 // whose follow replays the log; W, a null write; w, a null write that starts
 // once every delete of the arm has answered; N, a delete naming the null
-// version; K, a delete of the key; and R, radosgw's update_olh. A letter may be
-// repeated. With "x" one of the G stops for good at a random op, as a gateway
-// that dies there. A leading "o" makes the null version the key's only one, so
-// that the replays clear the key's OLH: there a write can end unlisted by the
-// clear, with rgw-go's requests alone (plan task V49). After the schedule the
-// bucket's record gets three passes, each past the settle age, and the line
-// says what is left.
+// version; n, one that starts once every write of the arm has answered; K, a
+// delete of the key; and R, radosgw's update_olh. A letter may be repeated.
+// With "x" one of the G stops for good at a random op, as a gateway that dies
+// there. A leading "o" makes the null version the key's only one, so that the
+// replays clear the key's OLH: there a write can end unlisted by the clear,
+// which rgw-go's own no longer lets happen and radosgw's, R, still does (plan
+// task V49). A "u" before it runs the arm on a bucket never versioned, where
+// only a radosgw's write naming a version gives a key an OLH, and where a tree
+// without V42 answers N and n NotImplemented. After the schedule the bucket's
+// record gets three passes, each past the settle age, and the line says what is
+// left.
 //
 // Nothing here asserts, beyond the harness's own liveness. STORED-NO-ENTRY is
 // null data on the head with no index entry, which nothing finds again, and
@@ -23,7 +27,8 @@ package driver_test
 // so. ACKED-WRITE-GONE is a write answered 200, no other write and no delete in
 // the arm, whose data is gone: a replay took it for the removal's before its
 // link. LATER-WRITE-LOST is a w answered 200 whose data is gone, which no order
-// of the requests explains. REMOVED-TWICE is one logged removal carried out
+// of the requests explains. DELETE-UNDONE is an n answered 204 or 404 whose key
+// still holds data or is listed. REMOVED-TWICE is one logged removal carried out
 // over the data it named and again over a later write's. STATS is a header that
 // counts other than the entries that exist. The arms with "o" are not judged by
 // STORED-NO-ENTRY and STATS, whose entries a cleared OLH takes along.
@@ -58,8 +63,29 @@ func (e *v33Env) v45Counted() (header uint64, entries uint64) {
 	return e.c.Header(rookIndexPool, "", e.shard).Stats[rgwcls.CategoryMain].NumEntries, entries
 }
 
+// v45Entry is nullEntry, or the same of the plain entry, where a key whose OLH
+// was cleared has the null version's, when nothing is behind the version marker.
+func (e *v33Env) v45Entry() (there, exists bool, dels []string) {
+	if there, exists, dels = e.nullEntry(); there {
+		return there, exists, dels
+	}
+	en, ok := e.c.Entry(rookIndexPool, "", e.shard, "k")
+	if !ok || en.Flags&rgwcls.FlagVerMarker != 0 {
+		return false, false, nil
+	}
+	for _, p := range en.PendingMap {
+		if rgwcls.ModifyOp(p.Info.Op) == rgwcls.OpDel {
+			dels = append(dels, p.Tag)
+		}
+	}
+	return true, en.Exists, dels
+}
+
 // isDelete reports whether a is a delete that has not answered yet.
 func isDelete(a *advActor) bool { return !a.done && (a.name[0] == 'N' || a.name[0] == 'K') }
+
+// isWrite reports whether a is a null write that has not answered yet.
+func isWrite(a *advActor) bool { return !a.done && (a.name[0] == 'W' || a.name[0] == 'w') }
 
 // v45Data is the null data on the head, none where the head is gone.
 func (e *v33Env) v45Data() string {
@@ -95,11 +121,16 @@ func v45Run(ctx context.Context, arm string, rel denc.Release, seed uint64) (str
 		return oid != e.shard && (strings.HasPrefix(oid, ".dir.") || strings.HasPrefix(oid, ".bucket.meta."))
 	}
 	e.ac.sc.Store(nil)
-	letters, only := strings.CutPrefix(arm, "o")
+	letters, never := strings.CutPrefix(arm, "u")
+	letters, only := strings.CutPrefix(letters, "o")
 	if only {
 		_, err := e.s.DeleteObject(ctx, e.rec, e.v("v1"), op.DeleteParams{})
 		Expect(err).NotTo(HaveOccurred())
 		settle(e.s)
+	}
+	if never {
+		e.rec.Info.Flags &^= meta.BucketVersioned | meta.BucketVersionsSuspended
+		Expect(e.s.PutBucketInfo(ctx, e.rec)).To(Succeed())
 	}
 	Expect(e.s.UnlinkObjInstanceForTest(ctx, e.rec, e.v(""), driver.OLHUnlink{NullVersion: true, SkipUpdate: true})).To(Succeed())
 	settle(e.s)
@@ -109,7 +140,7 @@ func v45Run(ctx context.Context, arm string, rel denc.Release, seed uint64) (str
 	left := -1
 	bodies := map[string]*advActor{}
 	letters, stops := strings.CutSuffix(letters, "x")
-	deletes := strings.ContainsAny(letters, "NK")
+	deletes := strings.ContainsAny(letters, "NnK")
 	for i, c := range letters {
 		name := fmt.Sprintf("%c%d", c, i)
 		switch c {
@@ -128,9 +159,9 @@ func v45Run(ctx context.Context, arm string, rel denc.Release, seed uint64) (str
 					op.PutParams{Attrs: e.attrs, Size: int64(len(body)), Tag: "tag-" + name})
 				return err
 			})
-		case 'N', 'K':
+		case 'N', 'n', 'K':
 			instance := ""
-			if c == 'N' {
+			if c != 'K' {
 				instance = meta.NullInstance
 			}
 			e.sc.spawn(name, func(ctx context.Context) error {
@@ -165,6 +196,9 @@ func v45Run(ctx context.Context, arm string, rel denc.Release, seed uint64) (str
 		if slices.ContainsFunc(live, isDelete) {
 			live = slices.DeleteFunc(live, func(a *advActor) bool { return a.name[0] == 'w' })
 		}
+		if slices.ContainsFunc(live, isWrite) {
+			live = slices.DeleteFunc(live, func(a *advActor) bool { return a.name[0] == 'n' })
+		}
 		if len(live) == 0 {
 			break
 		}
@@ -185,7 +219,7 @@ func v45Run(ctx context.Context, arm string, rel denc.Release, seed uint64) (str
 		settle(e.s)
 	}
 	data, listed, current := e.v45Null(ctx)
-	there, exists, dels := e.nullEntry()
+	there, exists, dels := e.v45Entry()
 	header, entries := e.v45Counted()
 
 	var out []string
@@ -214,6 +248,9 @@ func v45Run(ctx context.Context, arm string, rel denc.Release, seed uint64) (str
 			add(a.err == nil && data == "", "LATER-WRITE-LOST")
 			add(errors.Is(a.err, op.ErrNoSuchKey), "PUT-NOSUCHKEY")
 		}
+		if a.name[0] == 'n' {
+			add((a.err == nil || errors.Is(a.err, op.ErrNoSuchKey)) && (data != "" || listed > 0), "DELETE-UNDONE")
+		}
 		if strings.HasPrefix(a.name, "W") {
 			add(errors.Is(a.err, op.ErrNoSuchKey), "PUT-NOSUCHKEY")
 			add(a.err == nil && len(bodies) == 1 && !deletes && data == "", "ACKED-WRITE-GONE")
@@ -228,7 +265,7 @@ func v45Run(ctx context.Context, arm string, rel denc.Release, seed uint64) (str
 
 var _ = Describe("V45ADV replays of one logged removal of the null version", func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		for _, arm := range []string{"GG", "GGx", "GGW", "GGWx", "GGGW", "GGGWx", "GGWW", "GGWN", "GGWNx", "GNW", "GNNW", "GGKW", "GGWWN", "GRW", "GGRW", "GNw", "GGNw", "GGKw", "GNNw", "RNw", "GRNw", "oGGW", "oGGGW", "oGNW", "oGGNw"} {
+		for _, arm := range []string{"GG", "GGx", "GGW", "GGWx", "GGGW", "GGGWx", "GGWW", "GGWN", "GGWNx", "GNW", "GNNW", "GGKW", "GGWWN", "GRW", "GGRW", "GNw", "GGNw", "GGKw", "GNNw", "RNw", "GRNw", "oGGW", "oGGGW", "oGNW", "oGGNw", "oGWn", "oGGWn", "oRW", "oRGW", "oRNW", "uoGW", "uoGw", "uoGGW", "uoGNW", "uoGNw", "uoGWn", "uoGGWn", "uoRW", "uoRNW"} {
 			It(fmt.Sprintf("%s on %s", arm, rel), func(ctx SpecContext) {
 				tally := map[string]int{}
 				for seed := range v33Seeds() {
