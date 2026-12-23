@@ -97,7 +97,7 @@ func queryEncryption(raw string, all bool) map[string]string {
 		if held, ok := names[name]; !ok || v != "" && (held == "" || k >= spelled[name]) {
 			names[name], spelled[name] = v, k
 		}
-		asks = asks || name == sseName || name == sseKMSKeyIDName || strings.HasPrefix(name, sseCNamePrefix)
+		asks = asks || asksEncryption(name)
 	}
 	if !asks {
 		return nil

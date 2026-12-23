@@ -161,7 +161,7 @@ func EncryptionDefaults(r *Request, asked map[string]string) (Encryption, error)
 			return e, incomplete
 		}
 		customer := false
-		if customer, e.request = customerKeyRefusal(asked); customer {
+		if customer, e.request = CustomerKeyRefusal(asked); customer {
 			return e, nil
 		}
 	}
@@ -191,12 +191,12 @@ func EncryptionDefaults(r *Request, asked map[string]string) (Encryption, error)
 	return e, nil
 }
 
-// customerKeyRefusal reports whether asked holds an SSE-C name, and refuses a
+// CustomerKeyRefusal reports whether asked holds an SSE-C name, and refuses a
 // value of one, or of a name of a copy source's key: rgw-go implements no
 // SSE-C yet, so NotImplemented. SSE-C names all sent empty are
 // InvalidArgument, where radosgw stores the write in the clear
-// (docs/differences.md).
-func customerKeyRefusal(asked map[string]string) (customer bool, refusal error) {
+// (docs/differences.md), so every write that names one is refused.
+func CustomerKeyRefusal(asked map[string]string) (customer bool, refusal error) {
 	for name, value := range asked {
 		isCustomer := strings.HasPrefix(name, EncryptionCustomerPrefix)
 		customer = customer || isCustomer

@@ -45,6 +45,7 @@ const (
 	msgContextBase64   = "bad context: attempt to decode a value not in base64 char set"
 	msgContextNotJSON  = "bad context: did not consume all of input: @ 1"
 	msgContextTrailing = "bad context: did not consume all of input: @ 3"
+	msgContextNUL      = "bad context: did not consume all of input: @ 2"
 	msgContextCut      = "bad context: parse error: @ 5 Invalid value."
 	msgContextArray    = "context: internal error adding defaults"
 	msgContextNumber   = "context: can't make canonical"
@@ -200,6 +201,7 @@ func contextCases() []cryptCase {
 		{"not JSON", b64("not json"), msgContextNotJSON},
 		{"cut short", b64(`{"a":`), msgContextCut},
 		{"with bytes after its JSON", b64(`{} x`), msgContextTrailing},
+		{"with a NUL after its JSON", b64("{}\x00"), msgContextNUL},
 		{"an array", b64(`[1]`), msgContextArray},
 		{"a string", b64(`"a"`), msgContextArray},
 		{"holding a number", b64(`{"a":1}`), msgContextNumber},
@@ -969,16 +971,15 @@ var _ = Describe("the encryption a PutObject or a CreateMultipartUpload asks for
 	})
 })
 
-// The three writes below take their encryption from elsewhere than a
-// PutObject, and rgw-go does not answer it as radosgw does yet, so nothing
-// that serves a PutObject's names may open them.
-var _ = Describe("a CopyObject, an UploadPart and an UploadPartCopy that ask for encryption", func() {
+// A part takes its encryption from its upload, and rgw-go does not answer it
+// as radosgw does yet, so nothing that serves a PutObject's names may open it.
+var _ = Describe("an UploadPart and an UploadPartCopy that ask for encryption", func() {
 	It("stay 501 for every name with a value and for a bucket's default, writing nothing, on both releases", func(ctx SpecContext) {
 		for _, rel := range sseReleases {
 			w := newWriteWorld(ctx, rel)
 			id := w.initUpload(w.alice, "/plain/k")
 			for _, a := range writeAttempts {
-				if a.name == "PutObject" || a.name == "CreateMultipartUpload" {
+				if !strings.HasPrefix(a.name, "UploadPart") {
 					continue
 				}
 				for _, hdr := range [][]string{
@@ -1001,7 +1002,7 @@ var _ = Describe("a CopyObject, an UploadPart and an UploadPartCopy that ask for
 			} {
 				w.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: stored})
 				for _, a := range writeAttempts {
-					if a.name == "PutObject" || a.name == "CreateMultipartUpload" {
+					if !strings.HasPrefix(a.name, "UploadPart") {
 						continue
 					}
 					Expect(answered(a.send(w, id, ""))).To(Equal(notServed), "release %d, %s, a default of %s", rel, a.name, name)

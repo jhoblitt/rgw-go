@@ -102,12 +102,12 @@ var _ = Describe("copy_obj", func() {
 		Expect(rec.Body.String()).To(ContainSubstring("<Message>need both x-amz-object-lock-mode and x-amz-object-lock-retain-until-date </Message>"))
 		expectError(w.send(w.alice, http.MethodPut, "/plain/dst", "", copyFrom("/plain/src", "X-Amz-Object-Lock-Legal-Hold", "ON")...), 400, "InvalidRequest")
 	})
-	DescribeTable("refuses a copy that would be encrypted with NotImplemented",
+	DescribeTable("refuses a copy that names a customer's key with NotImplemented",
 		func(ctx SpecContext, target string, hdr ...string) {
 			expectError(w.send(w.alice, http.MethodPut, target, "", copyFrom("/plain/src", hdr...)...), 501, "NotImplemented")
 			Expect(w.stat(ctx, "dst").Exists).To(BeFalse())
 		},
-		sseEntries("/plain/dst"),
+		customerKeyEntries("/plain/dst"),
 	)
 	DescribeTable("copies a request naming encryption under another meta prefix, an ordinary header, and stores no attr of it",
 		func(ctx SpecContext, target string, hdr ...string) {
@@ -120,9 +120,9 @@ var _ = Describe("copy_obj", func() {
 		},
 		otherPrefixSSEEntries("/plain/dst"),
 	)
-	It("refuses a copy into a bucket with a default encryption with NotImplemented once the requester is authorized", func(ctx SpecContext) {
+	It("refuses a copy into a bucket whose default encryption does not decode once the requester is authorized", func(ctx SpecContext) {
 		w.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: {1}})
-		expectError(w.send(w.alice, http.MethodPut, "/plain/dst", "", copyFrom("/plain/src")...), 501, "NotImplemented")
+		Expect(answered(w.send(w.alice, http.MethodPut, "/plain/dst", "", copyFrom("/plain/src")...))).To(Equal(badArgument(msgUndecodable)))
 		expectError(w.send(w.bob, http.MethodPut, "/plain/dst", "", copyFrom("/plain/src")...), 403, "AccessDenied")
 		Expect(w.stat(ctx, "dst").Exists).To(BeFalse())
 	})

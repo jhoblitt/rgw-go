@@ -338,18 +338,6 @@ func noteCrypt(c *cryptRequest, name string, values ...string) {
 	}
 }
 
-// refuseEncryption answers a CopyObject's encryption headers, which
-// radosgw's get_encryption_defaults does not precede: askedRefusal's, then
-// emptyRefusal's. A bucket's default encryption is the op's to refuse, once
-// the requester is authorized.
-func refuseEncryption(r *op.Request, query bool) error {
-	c := cryptRequestOf(r, query)
-	if err := c.askedRefusal(); err != nil {
-		return err
-	}
-	return c.emptyRefusal()
-}
-
 // askedRefusal answers NotImplemented for a write that asks for encryption:
 // one carrying a value in an X-Amz- header that init_meta_info files in
 // crypt_attribute_map, X-Amz-Server-Side-Encryption among them; in one

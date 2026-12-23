@@ -170,6 +170,16 @@ func (a writeAttempt) answers(status int, code, query string, hdr []string) (int
 	return status, code
 }
 
+// answersUnderPolicy is the answer of a to a request that names encryption in
+// hdr under a Deny on the Null of a name it sends, which a CopyObject meets:
+// RGWCopyObj adds no encryption name to the policy's environment.
+func (a writeAttempt) answersUnderPolicy(hdr []string) (int, string) {
+	if a.name == "CopyObject" {
+		return 403, "AccessDenied"
+	}
+	return a.answers(501, "NotImplemented", "", hdr)
+}
+
 // writeAttempts are PutObject, CreateMultipartUpload, UploadPart,
 // UploadPartCopy and CopyObject, each sent as alice to a bucket whose upload
 // id names a plain upload of k.
@@ -187,7 +197,7 @@ var writeAttempts = []writeAttempt{
 		return w.sendAll(w.alice, http.MethodPut, overTLS+withQuery("/plain/k?uploadId="+id+"&partNumber=2", query), "",
 			append([]string{"Content-Length", "0", "X-Amz-Copy-Source", "/plain/src"}, hdr...)...)
 	}},
-	{"CopyObject", false, false, func(w *writeWorld, _, query string, hdr ...string) *httptest.ResponseRecorder {
+	{"CopyObject", false, true, func(w *writeWorld, _, query string, hdr ...string) *httptest.ResponseRecorder {
 		return w.sendAll(w.alice, http.MethodPut, overTLS+withQuery("/plain/dst", query), "",
 			append([]string{"X-Amz-Copy-Source", "/plain/src"}, hdr...)...)
 	}},
@@ -252,10 +262,11 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 	)
 
 	// A CopyObject runs neither function on Squid and rgw_s3_prepare_encrypt
-	// alone on Tentacle, so names that do not go together are not refused, nor
-	// are the KMS names get_encryption_defaults reads, but for an empty KMS key
-	// id, which sets a policy condition key as the SSE name does, and the
-	// copy source's names, which no write reads, are not either.
+	// alone on Tentacle, so names that do not go together are not refused as
+	// such, nor are the KMS names get_encryption_defaults reads, but for an
+	// empty KMS key id, which a client sends to ask for a key as it sends the
+	// SSE name, and the copy source's names, which no write reads, are not
+	// either.
 	DescribeTable("is answered by CopyObject, per release",
 		func(ctx SpecContext, c emptyEncryption) {
 			for _, rel := range sseReleases {
@@ -274,17 +285,16 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 		Entry("the algorithm", refused(emptySSECMsg, sseCAlgorithmHeader, "")),
 		Entry("the key MD5", refused(emptySSECMsg, sseKeyMD5Header, "")),
 		Entry("x-amz-server-side-encryption", refused(emptySSEMsg, sseHeaderName, "")),
-		Entry("the algorithm and x-amz-server-side-encryption: the groups are not told apart for a copy",
-			refused(emptySSEMsg, sseCAlgorithmHeader, "", sseHeaderName, "")),
-		Entry("the KMS key id alone, which sets a policy condition key", refused(emptyKMSMsg, sseKMSKeyHeader, "")),
+		Entry("the algorithm and x-amz-server-side-encryption: an SSE-C name first, whatever is beside it",
+			refused(emptySSECMsg, sseCAlgorithmHeader, "", sseHeaderName, "")),
+		Entry("the KMS key id alone", refused(emptyKMSMsg, sseKMSKeyHeader, "")),
 		Entry("the KMS key id and the bucket key", refused(emptyKMSMsg, sseKMSKeyHeader, "", sseBucketKeyHdr, "")),
 		Entry("x-amz-server-side-encryption and the KMS key id: the SSE name first",
 			refused(emptySSEMsg, sseHeaderName, "", sseKMSKeyHeader, "")),
-		Entry("the bucket key alone, which sets no condition key", emptyEncryption{hdr: []string{sseBucketKeyHdr, ""}, status: 200}),
-		Entry("the context alone, which sets no condition key", emptyEncryption{hdr: []string{sseContextHeader, ""}, status: 200}),
+		Entry("the bucket key alone, which asks for nothing", emptyEncryption{hdr: []string{sseBucketKeyHdr, ""}, status: 200}),
+		Entry("the context alone, which asks for nothing", emptyEncryption{hdr: []string{sseContextHeader, ""}, status: 200}),
 		Entry("the copy source's algorithm", emptyEncryption{hdr: []string{sseCCopyAlgorithm, ""}, status: 200}),
-		Entry("x-amz-server-side-encryption beside a KMS key id that has a value: 501",
-			emptyEncryption{hdr: []string{sseHeaderName, "", sseKMSKeyHeader, "k"}, status: 501, code: "NotImplemented"}),
+		Entry("x-amz-server-side-encryption beside a KMS key id that has a value", refused(emptySSEMsg, sseHeaderName, "", sseKMSKeyHeader, "k")),
 	)
 
 	It("answers PutObject's refusal before the permission check and CreateMultipartUpload's after it", func(ctx SpecContext) {
@@ -537,7 +547,7 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 			"x-amz-server-side-encryption-aws-kms-key-id=", []string{sseHeaderName, "aws:kms"}, 501, "NotImplemented", ""),
 	)
 
-	It("leaves a query that asks for nothing alone for CreateMultipartUpload, and any query for CopyObject, as map_qs_metadata does not run for them", func(ctx SpecContext) {
+	It("leaves a query that asks for nothing alone for CreateMultipartUpload and CopyObject, as map_qs_metadata does not run for them", func(ctx SpecContext) {
 		for _, rel := range sseReleases {
 			w := newWriteWorld(ctx, rel)
 			id := w.initUpload(w.alice, "/plain/k")
@@ -545,11 +555,7 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 				if a.query {
 					continue
 				}
-				queries := []string{"x-amz-server-side-encryption-customer-algorithm=", "x-amz-server-side-encryption=", "x-amz-server-side-encryption-aws-kms-key-id="}
-				if !a.noKeyServer {
-					queries = append(queries, "x-amz-server-side-encryption-customer-algorithm=AES256", "x-amz-server-side-encryption=AES256&x-amz-server-side-encryption=")
-				}
-				for _, q := range queries {
+				for _, q := range []string{"x-amz-server-side-encryption-customer-algorithm=", "x-amz-server-side-encryption=", "x-amz-server-side-encryption-aws-kms-key-id="} {
 					rec := a.send(w, id, q)
 					Expect(rec.Code).To(Equal(200), "release %d, %s, %s: %s", rel, a.name, q, rec.Body.String())
 				}
@@ -579,7 +585,7 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 					Expect(empty.Code).To(Equal(400), "release %d, %s, empty header: %s", rel, a.name, empty.Body.String())
 					Expect(empty.Body.String()).To(ContainSubstring("<Code>InvalidArgument</Code>"), "release %d, %s", rel, a.name)
 					valued := a.send(w, id, "", sseHeaderName, "AES256")
-					status, code := a.answers(501, "NotImplemented", "", []string{sseHeaderName})
+					status, code := a.answersUnderPolicy([]string{sseHeaderName})
 					expectError(valued, status, code)
 				}
 				expectNothingWritten(ctx, w, id, rel)
@@ -596,7 +602,7 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 						{sseHeaderName, "AES256", sseHeaderName, ""}, {sseHeaderName, "", sseHeaderName, "AES256"},
 					} {
 						rec := a.send(w, id, "", hdr...)
-						status, code := a.answers(501, "NotImplemented", "", hdr)
+						status, code := a.answersUnderPolicy(hdr)
 						expectError(rec, status, code)
 						Expect(rec.Body.String()).NotTo(ContainSubstring(emptySSEMsg), "release %d, %s, %v", rel, a.name, hdr)
 					}
@@ -617,7 +623,7 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 					Expect(empty.Code).To(Equal(400), "release %d, %s, empty header: %s", rel, a.name, empty.Body.String())
 					Expect(empty.Body.String()).To(ContainSubstring("<Code>InvalidArgument</Code>"), "release %d, %s", rel, a.name)
 					valued := a.send(w, id, "", sseHeaderName, "aws:kms", sseKMSKeyHeader, "k")
-					status, code := a.answers(501, "NotImplemented", "", []string{sseHeaderName})
+					status, code := a.answersUnderPolicy([]string{sseHeaderName})
 					expectError(valued, status, code)
 				}
 				expectNothingWritten(ctx, w, id, rel)

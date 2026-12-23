@@ -145,12 +145,12 @@ var _ = Describe("the object writes' authorization order", func() {
 			func() *op.UserRecord { return w.alice }, func(ctx context.Context) {
 				w.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: {1}})
 			}, "/plain/k", "x", []string{"X-Amz-Storage-Class", "NOPE"}, 400, "InvalidArgument"),
-		Entry("a CopyObject's SSE header, a refusal of the request alone, ahead of a storage class the zone lacks",
+		Entry("a CopyObject's SSE-C header, a refusal of the request alone, ahead of a storage class the zone lacks",
 			func() *op.UserRecord { return w.alice }, nil, "/plain/dst", "",
-			copyFrom("/plain/src", "X-Amz-Storage-Class", "NOPE", "X-Amz-Server-Side-Encryption", "AES256"), 501, "NotImplemented"),
-		Entry("a CopyObject's SSE header ahead of a legal hold on a bucket without object lock",
+			copyFrom("/plain/src", "X-Amz-Storage-Class", "NOPE", "X-Amz-Server-Side-Encryption-Customer-Algorithm", "AES256"), 501, "NotImplemented"),
+		Entry("a CopyObject's legal hold on a bucket without object lock ahead of its SSE header, which execute reads",
 			func() *op.UserRecord { return w.alice }, nil, "/plain/dst", "",
-			copyFrom("/plain/src", "X-Amz-Object-Lock-Legal-Hold", "ON", "X-Amz-Server-Side-Encryption", "AES256"), 501, "NotImplemented"),
+			copyFrom("/plain/src", "X-Amz-Object-Lock-Legal-Hold", "ON", "X-Amz-Server-Side-Encryption", "AES256"), 400, "InvalidRequest"),
 		Entry("a CopyObject's storage class the zone lacks, InvalidArgument once authorized",
 			func() *op.UserRecord { return w.alice }, nil, "/plain/dst", "", copyFrom("/plain/src", "X-Amz-Storage-Class", "NOPE"), 400, "InvalidArgument"),
 		Entry("a CopyObject's grant naming no user, looked up once authorized",
