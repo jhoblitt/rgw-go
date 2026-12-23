@@ -166,6 +166,7 @@ type writer struct {
 	logData     bool   // need_to_log_data: the zone's log_data, as the default sync module exports data
 	gcShards    []string
 	reshardWait time.Duration
+	holdWait    time.Duration
 	completions *completionManager
 	rand        func(n int) string
 	newEncoder  func(codec string, o compression.EncoderOptions) (compression.Encoder, error)
@@ -184,6 +185,7 @@ func newWriter(ctx context.Context, s *Store, opts writeOptions) *writer {
 		shortZoneID: s.Period().PeriodMap.ShortZoneIDs[zone.ID],
 		logData:     zone.LogData,
 		reshardWait: reshardWait,
+		holdWait:    holdWait,
 		rand:        randAlnum,
 		newEncoder:  compression.NewEncoder,
 	}

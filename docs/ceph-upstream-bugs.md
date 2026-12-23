@@ -647,6 +647,8 @@ its checks against the source at a named tag.
 | [radosgw's delete of a null version on a bucket never versioned leaves it listed and served empty](#radosgws-delete-of-a-null-version-on-a-bucket-never-versioned-leaves-it-listed-and-served-empty) | [#83184](https://tracker.ceph.com/issues/83184) | [ceph/ceph#73901](https://github.com/ceph/ceph/pull/73901) | ✓ |
 | [radosgw answers 404 to a write naming versionId=null over a key with no null version](#radosgw-answers-404-to-a-write-naming-versionidnull-over-a-key-with-no-null-version) | [#83184](https://tracker.ceph.com/issues/83184) | [ceph/ceph#73901](https://github.com/ceph/ceph/pull/73901) | ✓ |
 | [radosgw gives an anonymous request no aws:userid](#radosgw-gives-an-anonymous-request-no-awsuserid) | none | [ceph/ceph#63672](https://github.com/ceph/ceph/pull/63672) |  |
+| [radosgw since 19.2.3 aborts an upload without comparing its version](#radosgw-since-1923-aborts-an-upload-without-comparing-its-version) | none | none | ✓ |
+| [radosgw lists an empty null version when a failed null write overlaps a key's first named version](#radosgw-lists-an-empty-null-version-when-a-failed-null-write-overlaps-a-keys-first-named-version) | none | none | ✓ |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -12037,7 +12039,13 @@ Every new entry adds its row to this table, in document order.
   replay returns before it fills the set of parts to keep, and the
   orphan cleanup that follows a lost meta-object removal then queues
   every part. rgw-go's replay builds that set from the head's manifest
-  (`replayRecorded` in `internal/driver/mp_complete.go`).
+  (`replayRecorded` in `internal/driver/mp_complete.go`). rgw-go needs one
+  thing more of the PR: its replay, and its abort that keeps an object's
+  parts, should write the head before they remove the meta object, for
+  instance its idtag again under a compare, so that its object version moves.
+  A completion of rgw-go's that stalled past its lock otherwise takes them
+  for an abort and removes the head (`docs/differences.md`,
+  "CompleteMultipartUpload checks its lock again once its head is written").
 - **Found:** phase 1 unit P, Task 6, 2026-10-05, reading the tracker as the
   task's notes asked; upstream reported it first.
 
@@ -12056,6 +12064,14 @@ Every new entry adds its row to this table, in document order.
     can meet a second completion of the same upload that took the lapsed
     lock; the later head write replaces the earlier one and queues its
     tails, the same parts, for the GC.
+  - An abort can take the lapsed lock too. It looks for no head, queues the
+    parts for the GC and removes the meta object
+    ([rgw_sal_rados.cc:3155-3267](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L3155-L3267),
+    [rgw_sal_rados.cc:3995-4107](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L3995-L4107)),
+    and the completion's head write, which nothing ties to the lock, then
+    lands over the freed parts and answers 200. A placement group of the data
+    pool that blocks past the lock's term is enough, when the client gives up
+    and aborts meanwhile.
   - Main renews the lock every half duration and refuses the head write with
     500 InternalError, "This multipart completion is already in progress",
     when a renewal failed (merge c1f7de9e4e6, not an ancestor of v20.2.4;
@@ -12069,7 +12085,11 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** renews the lock with `LOCK_FLAG_MUST_RENEW` just before the
   head write and answers the same 500 when it no longer holds it
   (`Store.renewAndRecord`, `internal/driver/mp_cleanup.go`; `docs/differences.md`,
-  "CompleteMultipartUpload renews its lock before the head write").
+  "CompleteMultipartUpload renews its lock before the head write"). It
+  checks the lock again after the head write, and removes the head when
+  another request ended the upload (`completionHold`,
+  `internal/driver/mp_hold.go`; "CompleteMultipartUpload checks its lock
+  again once its head is written").
 - **Upstream:** [#75375](https://tracker.ceph.com/issues/75375)
   (Backporting); fixed by
   [ceph/ceph#67696](https://github.com/ceph/ceph/pull/67696).
@@ -12533,7 +12553,10 @@ Every new entry adds its row to this table, in document order.
   - `RadosMultipartUpload::abort` sends every part's objects to the GC
     under the upload id (`driver/rados/rgw_sal_rados.cc:3222-3236`;
     `:4066-4080`), and only then removes the meta object, with the parts'
-    index entries, behind the version it read (`:3238-3250`; `:4082-4094`).
+    index entries, on v20.2.4 behind the version it read (`:3238-3250`;
+    `:4082-4094`). On v19.2.6 it compares no version ("[radosgw since 19.2.3
+    aborts an upload without comparing its
+    version](#radosgw-since-1923-aborts-an-upload-without-comparing-its-version)").
   - A completion cannot run beside the abort: both take the exclusive
     `RGWCompleteMultipart` lock (`rgw_op.cc:6434-6435` and `:6640-6641`;
     `:7248-7249` and `:7564-7565`), which `MPRadosSerializer::try_lock`
@@ -12542,9 +12565,9 @@ Every new entry adds its row to this table, in document order.
     is in the windows where the parts are queued and the upload still
     stands once the abort is over:
     - a removal that fails other than with ECANCELED ends the abort with
-      its error (`:3251-3256`; `:4095-4100`), and so does the fifteenth
-      ECANCELED from parts that keep racing it, which falls out of the loop
-      (`:3257-3262`; `:4101-4106`); the removal's cancel also drops the
+      its error (`:3251-3256`; `:4095-4100`), and so does, on v20.2.4, the
+      fifteenth ECANCELED from parts that keep racing it, which falls out of
+      the loop (`:3257-3262`; `:4101-4106`); the removal's cancel also drops the
       parts' index entries (`driver/rados/rgw_rados.cc:5969`; `:6723`);
     - a gateway that stops between the GC send and the removal;
     - an abort that runs longer than `rgw_mp_lock_max_time`: neither it nor
@@ -42396,3 +42419,106 @@ Every new entry adds its row to this table, in document order.
   `aws:userid` found no report and no backport on 2026-12-23. We have filed
   nothing.
 - **Found:** plan task S34's adversarial review, 2026-12-23.
+
+## radosgw since 19.2.3 aborts an upload without comparing its version
+
+- **Kind:** defect, a regression of a backport: data left behind.
+  Unreproduced: derived from the source.
+- **Evidence:** at v19.2.7 unless a line says otherwise.
+  - An UploadPart registers its part in an op that asserts the meta object
+    exists and raises its version
+    ([rgw_putobj_processor.cc:572-576](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_putobj_processor.cc#L572-L576)).
+  - `RadosMultipartUpload::abort` reads that version, lists the parts, queues
+    them, and hands the version to the removal of the meta object as
+    `params.objv_tracker`, to go round again on ECANCELED
+    ([rgw_sal_rados.cc:3170-3264](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L3170-L3264)).
+  - `RadosDeleteOp::delete_obj` copies every parameter but that one
+    ([rgw_sal_rados.cc:2896-2926](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L2896-L2926)),
+    and the removal compares a version only when `check_objv` is set
+    ([rgw_rados.cc:6078-6080](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6078-L6080)).
+    So the removal is never refused, and the loop never runs twice. v20.2.4
+    passes the tracker on
+    ([rgw_sal_rados.cc:3751-3753](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L3751-L3753)).
+  - Squid had the lines from v19.2.1, with
+    [ceph/ceph#59678](https://github.com/ceph/ceph/pull/59678). The backport of
+    another change, [ceph/ceph#62309](https://github.com/ceph/ceph/pull/62309),
+    removed them (commit c860a396697): v19.2.2 has them and v19.2.3 does not.
+    The squid branch lacked them at e00766e80da, 2026-12-21.
+- **Trigger:** an UploadPart that registers its part between an abort's
+  listing of the parts and its removal of the meta object.
+- **Impact:** the UploadPart answers 200 and the abort 204. The part's objects
+  and its index entry stay, no upload names them, and a second abort finds no
+  upload. A completion that looks at its lock again cannot make a radosgw's
+  abort look again either: an object it wrote beside such an abort stays
+  listed and loses its data, and a client that completes the upload again is
+  answered 200 for it (`docs/differences.md`, "CompleteMultipartUpload checks
+  its lock again once its head is written").
+- **Releases:** v19.2.3 to v19.2.7. v20.2.4 is unaffected.
+- **rgw-go:** does not reproduce it: its removal compares the version on both
+  releases (`Store.deleteMeta`, `internal/driver/mp_cleanup.go`).
+- **Upstream:** none found on 2026-12-23, searching the tracker's full text and
+  ceph/ceph's pull requests for `check_objv` and for a multipart abort with
+  `cls_version`; the second search finds the change itself,
+  [ceph/ceph#58082](https://github.com/ceph/ceph/pull/58082). We have filed
+  nothing.
+- **Found:** plan task WP-45, 2026-12-23, asking what a radosgw's abort does
+  when its removal is refused by the version.
+
+## radosgw lists an empty null version when a failed null write overlaps a key's first named version
+
+- **Kind:** defect, unfixed at v19.2.7 and v20.2.4: a version that was never
+  written is listed and served empty. Derived from the source for radosgw;
+  rgw-go, which sends the same class calls, reaches the state on its emulator
+  at both releases.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - A write of a key without versions prepares its index entry before its head
+    write, and cancels it when that write fails
+    ([rgw_rados.cc:3322-3324](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L3322-L3324),
+    [rgw_rados.cc:3401-3410](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L3401-L3410);
+    [rgw_rados.cc:3443-3445](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3443-L3445),
+    [rgw_rados.cc:3522-3531](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3522-L3531)).
+    The prepare makes an entry that does not exist, with the op pending
+    ([cls_rgw.cc:851-867](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L851-L867),
+    [cls_rgw.cc:983-999](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L983-L999)).
+  - The first link of a named version of the key converts the plain entry it
+    finds to the null version's instance entry and list entry, whether or not
+    the entry exists
+    ([cls_rgw.cc:1587-1634](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1587-L1634),
+    [cls_rgw.cc:1715-1763](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1715-L1763)).
+  - The removal of that named version links the next version in the list, which
+    it finds by the key's name alone, again without a look at `exists`
+    ([cls_rgw.cc:1437-1473](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1437-L1473),
+    [cls_rgw.cc:1940-1958](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1940-L1958);
+    [cls_rgw.cc:1564-1600](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1564-L1600),
+    [cls_rgw.cc:2087-2105](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2087-L2105)).
+    The key's OLH now names the null version.
+  - The failed write's cancel resolves the key to the null version's instance
+    entry and removes that entry alone
+    ([cls_rgw.cc:1095-1110](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1095-L1110),
+    [cls_rgw.cc:1230-1245](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1230-L1245)).
+    The list entry and the OLH entry stay.
+  - A listing asks for the state of an entry that does not exist, finds the OLH
+    head and lists the version
+    ([rgw_rados.cc:10019-10031](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L10019-L10031),
+    [rgw_rados.cc:10557-10583](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L10557-L10583);
+    [rgw_rados.cc:10743-10755](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L10743-L10755),
+    [rgw_rados.cc:11285-11311](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L11285-L11311)).
+- **Trigger:** a null write, on a bucket whose versioning is suspended or not
+  yet enabled, whose head write fails; and between its prepare and its cancel,
+  the PUT of the key's first named version, through a gateway that sees
+  versioning enabled. That alone lists the empty null version. A DELETE of the
+  named version, before the cancel or at any time after it, makes the null
+  version the current one.
+- **Impact:** ListObjectVersions shows a null version of size 0 that the
+  bucket's stats do not count. Once the named version is deleted, ListObjects
+  shows it too, and a GET of the key answers 200 with no bytes where 404 is
+  right. That end state is that of "[radosgw's delete of a
+  null version on a bucket never versioned leaves it listed and served
+  empty](#radosgws-delete-of-a-null-version-on-a-bucket-never-versioned-leaves-it-listed-and-served-empty)".
+- **Releases:** v19.2.7 and v20.2.4.
+- **rgw-go:** reproduces it. Plan task V59 ends it.
+- **Upstream:** none found on 2026-12-23, searching the tracker's full text for
+  `convert_plain_entry_to_versioned` and for an empty pending null version. We
+  have filed nothing.
+- **Found:** plan task WP-45's review, 2026-12-23, with an index cancel held
+  between two requests.

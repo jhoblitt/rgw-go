@@ -217,6 +217,7 @@ func (w *unlinkedWorld) gateway(ctx context.Context) (*driver.Store, *aroundClus
 	s, err := driver.Open(ctx, ac, conf(nil), driver.Options{Release: &w.rel})
 	Expect(err).NotTo(HaveOccurred())
 	driver.SetClock(s, w.clock.Now)
+	s.SetHoldWaitForTest(time.Microsecond)
 	DeferCleanup(func() { settle(s); driver.WaitQuotaRefreshesForTest(s) })
 	return s, ac
 }
@@ -303,7 +304,7 @@ var _ = Describe("an abort of an upload whose recorded version was never linked"
 			for _, repeated := range []bool{false, true} {
 				It(fmt.Sprintf("keeps the parts of a version prepared and not written, v1 already removed: %v", repeated), func(ctx SpecContext) {
 					w := newUnlinkedWorld(ctx, rel, "bucket_link_olh")
-					restore, aborted := w.asRadosgw(), false
+					named, restore, aborted := w.stripes(ctx, "v1"), w.asRadosgw(), false
 					w.c.BeforeWrite(testDataPool, "", w.headOID("v2"), func(*fakerados.Object) {
 						w.c.BeforeWrite(testDataPool, "", w.headOID("v2"), nil)
 						restore()
@@ -326,9 +327,10 @@ var _ = Describe("an abort of an upload whose recorded version was never linked"
 					})
 					u := *w.up
 					u.Key.Instance = "v2"
-					Expect(w.complete(ctx, &u, w.parts...)).To(Succeed())
+					// It finds its upload gone and removes its head, and no part.
+					Expect(w.complete(ctx, &u, w.parts...)).To(MatchError(op.ErrCompletionInProgress))
 					Expect(aborted).To(BeTrue())
-					w.whole(ctx, "v2")
+					Expect(w.dataLeft(ctx)).To(ContainElements(named), "the parts v2 was to name")
 				})
 			}
 
@@ -351,6 +353,31 @@ var _ = Describe("an abort of an upload whose recorded version was never linked"
 				Expect(w.s.Abort(ctx, w.up)).To(Succeed())
 				Expect(w.c.Reads(testDataPool, "", w.headOID("v0"))).To(Equal(1))
 				Expect(w.dataLeft(ctx)).To(ConsistOf(w.headOID("v0"), w.headOID("v3")))
+			})
+			// A completion prepares its index op before it writes its head. One
+			// that lands between the abort's two reads is seen in this order alone.
+			It("reads the index entries of its key before the head of another version", func(ctx SpecContext) {
+				w := newUnlinkedWorld(ctx, rel, "bucket_link_olh")
+				w.putOver(ctx, "v0")
+				s, ac := w.gateway(ctx)
+				var mu sync.Mutex
+				var reads []string
+				ac.setReadOID(func(oid string) error {
+					mu.Lock()
+					defer mu.Unlock()
+					switch oid {
+					case w.headOID("v0"):
+						reads = append(reads, "head")
+					case indexShardOID(w.rec, "k"):
+						reads = append(reads, "index")
+					}
+					return nil
+				})
+				Expect(s.Abort(ctx, w.up)).To(Succeed())
+				settle(s)
+				first := slices.Index(reads, "head")
+				Expect(first).To(BeNumerically(">", 0))
+				Expect(reads[first:]).NotTo(ContainElement("index"), "%v", reads)
 			})
 			// Part 2 is sent three times: v1 names the second upload, of two
 			// stripes, and the third has one, so what the part's record says of
@@ -855,18 +882,19 @@ var _ = Describe("an abort of an upload whose recorded version was never linked"
 				})
 			})
 
-			// The same completion going on in the middle of the abort, before each
-			// of its reads and writes in turn: it is answered 200 only over parts
-			// that are kept.
+			// The same completion's head landing in the middle of the abort, before
+			// each of its reads and writes in turn: the abort frees the parts only
+			// once it ended the version's index op.
 			for _, stalled := range []struct {
 				how   string
 				pause time.Duration
 			}{{"within the tag timeout", time.Minute}, {"past it", 11 * time.Minute}} {
-				It("keeps the parts or ends the completion that goes on at any point of the abort, its op "+stalled.how, func(ctx SpecContext) {
+				It("keeps the parts or ends the op of a version whose head lands at any point of the abort, its op "+stalled.how, func(ctx SpecContext) {
 					ends := map[bool]int{}
 					for k := int64(1); ; k++ {
 						w := newUnlinkedWorld(ctx, rel, "bucket_link_olh")
-						restore := w.asRadosgw()
+						named, restore := w.stripes(ctx, "v1"), w.asRadosgw()
+						late, _ := w.gateway(ctx)
 						paused, resume, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 						w.c.BeforeWrite(testDataPool, "", w.headOID("v2"), func(*fakerados.Object) {
 							w.c.BeforeWrite(testDataPool, "", w.headOID("v2"), nil)
@@ -876,13 +904,13 @@ var _ = Describe("an abort of an upload whose recorded version was never linked"
 						v2, parts := *w.up, w.parts
 						v2.Key.Instance = "v2"
 						go func() {
-							_, err := w.s.Complete(ctx, &v2, parts)
+							_, err := late.Complete(ctx, &v2, parts)
 							done <- err
 						}()
 						Eventually(ctx, paused).Should(BeClosed())
 						restore()
 						delete(w.c.Object(extraPoolName, "", w.mOID).Xattrs, "lock.RGWCompleteMultipart") // broken, or lapsed
-						driver.WaitQuotaRefreshesForTest(w.s)
+						driver.WaitQuotaRefreshesForTest(late)
 						w.clock.Advance(stalled.pause)
 
 						s, ac := w.gateway(ctx)
@@ -903,17 +931,17 @@ var _ = Describe("an abort of an upload whose recorded version was never linked"
 							}
 							return send()
 						})
-						_ = s.Abort(ctx, w.up) //nolint:errcheck // whatever it answers, the version is whole
+						_ = s.Abort(ctx, w.up) //nolint:errcheck // whatever it answers, the op or the parts stand
 						settle(s)
 						tried := ops.Load()
 						goOn()
-						ends[err2 == nil]++
-						if err2 == nil {
-							w.whole(ctx, "v2")
-						} else {
-							settle(w.s)
-							Expect(w.send(ctx, http.MethodGet, "/plain?versions", "").Body.String()).NotTo(ContainSubstring("v2"), "op %d", k)
-						}
+						settle(late)
+						Expect(err2).To(HaveOccurred(), "its upload is gone, or another's")
+						en, _ := w.entry("v2")
+						left := w.dataLeft(ctx)
+						kept := !slices.ContainsFunc(named, func(oid string) bool { return !slices.Contains(left, oid) })
+						Expect(kept || len(en.PendingMap) == 0).To(BeTrue(), "op %d: parts freed under a version's op", k)
+						ends[kept]++
 						if tried < k {
 							break
 						}

@@ -15051,7 +15051,126 @@ does the following.
   whose head write was in flight longer than `rgw_mp_lock_max_time`, after
   its renewal, can land its head there, and this completion's head write
   then queues that head's tails, the same parts, for the GC. radosgw main
-  has the same window, as at 8aa24c51928.
+  has the same window, as at 8aa24c51928. rgw-go looks for that head again
+  in the read its head write is guarded on, and writes nothing over it.
+- **CompleteMultipartUpload checks its lock again once its head is
+  written.** A completion can stall after it renewed its lock, on a paused
+  host or a placement group that blocks, until the lock lapses. An abort then
+  finds no head and frees the parts, and another completion may take the
+  upload. radosgw never looks again, so its head lands over freed parts and
+  it answers 200 (`docs/ceph-upstream-bugs.md`, "[radosgw's
+  CompleteMultipartUpload does not keep its lock past
+  rgw_mp_lock_max_time](ceph-upstream-bugs.md#radosgws-completemultipartupload-does-not-keep-its-lock-past-rgw_mp_lock_max_time)").
+  rgw-go asserts its own hold on the meta object after the head write, before
+  it queues the replaced object's tails, completes the index entry or links a
+  version:
+  - A lock that lapsed and that nobody holds is taken again, in an op that
+    compares the completion record, and the completion goes on.
+  - A meta object that is gone says that another request ended the upload.
+    rgw-go removes its head again, queues none of the parts, and answers 500
+    InternalError, "This multipart completion is already in progress". The
+    removal compares the write tag and the head's object version. A replay of
+    the record, and an abort that keeps the parts of an unversioned object or
+    a null version, first move that version, so an object either of them left
+    in place stays.
+  - A lock another request holds proves nothing: a retry of the completion
+    holds it for a moment and frees nothing. A check that failed, by a timeout
+    for one, proves nothing either. rgw-go asks again in both cases, ten times
+    over about three seconds, and starts no check later than ten seconds after
+    the first one's answer. When none of them settles it, it answers 500 and
+    leaves the head, its index entry pending, an instance unlinked, and the
+    record in place, and a retry through rgw-go finishes the completion, unless
+    the holder was one of the aborts below.
+  - The holder may be an abort that looked for a head before this one landed,
+    and that needs longer than those checks. So the first check that finds the
+    lock held raises the meta object's version. An rgw-go's abort compares
+    that version when it removes the meta object: it is refused, looks again,
+    and keeps the parts of an unversioned object or a null version, or removes
+    a version no link of which landed before it frees any part.
+  - A named version whose link finds its entry gone answers an error. A write
+    of another kind takes that for a delete's work and answers 200, but no
+    client knows this version's id yet.
+
+  The head write of an unversioned object, or of a null version, replaces the
+  object before it, and removing the head does not bring that object back.
+  rgw-go therefore makes the same check before the head write once half of
+  `rgw_mp_lock_max_time` has passed by the gateway's clock. A head write that
+  itself stalls, or a clock that stood still, still loses the replaced object,
+  as on radosgw. An ordinary completion sends one operation more, the
+  assertion; a replay, and an abort that keeps such a head's parts, one more,
+  the version's move.
+
+  Three outcomes are worse than radosgw's, which never checks:
+  - A completion whose ten asks settle nothing answers 500 over a whole
+    object, where radosgw answers 200. A client's retry that then reaches a
+    radosgw, which reads no record, writes its head over that of an
+    unversioned object or a null version and queues the replaced tails, the
+    same parts, for the GC; for a version it makes a second one, and the
+    first's head stays unlisted.
+  - A peer that finishes the recorded completion without moving the head's
+    version looks like an abort, and the head it answered 200 for is removed.
+    An rgw-go older than this check does so during a rolling upgrade, and so
+    would a radosgw carrying
+    [ceph/ceph#72103](https://github.com/ceph/ceph/pull/72103) as of
+    2c1db8239cc. That PR's replay writes neither the head nor its index
+    entry, so nothing in either tells it from an abort. An older rgw-go's
+    leaves a trace, the link, for a version alone. The upload has to have been
+    taken over in a stall past the lock's term. The PR's replay answers 200
+    for a version it does not link, too, so a completion whose own link is
+    then refused removes that version ("rgw-go removes the instance a failed
+    versioned write made").
+  - A completion whose head another completion answered 200 for, or an abort
+    kept, still answers 500 itself.
+
+  Some states an abort leaves are no worse than radosgw's, but are not clean:
+  - A write to the head between its landing and its removal, of the object's
+    tags or ACL, or for a null version the link of any version of the key,
+    moves the object version, and the removal is refused. The head stays
+    listed over freed parts, as radosgw's always does, until the next write or
+    delete of it.
+  - A radosgw's abort never looks for a head, and queues the parts before it
+    removes the meta object. Raising the version does not stop it: on Tentacle
+    its removal is refused, and its next round passes over the parts it has
+    queued and removes the meta object
+    ([rgw_sal_rados.cc:4009-4104](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L4009-L4104)).
+    On Squid its removal compares no version (`docs/ceph-upstream-bugs.md`,
+    "[radosgw since 19.2.3 aborts an upload without comparing its
+    version](ceph-upstream-bugs.md#radosgw-since-1923-aborts-an-upload-without-comparing-its-version)").
+    One that outlasts the checks leaves the head listed over freed parts, as
+    beside a radosgw's completion. A client that then completes the upload
+    again is answered 200 for an object whose data the GC takes. It cannot be
+    read, and an object that it replaced is gone too.
+  - When every check fails, as while the meta object's placement group blocks,
+    the completion never learns that the lock is held and raises no version. An
+    rgw-go's abort that looked for a head before this one landed then frees the
+    parts. A retry answers 200 for an unversioned object, or for a null version
+    that replaced another, whose data the GC takes, as above. A named version,
+    or a key's first null version, stays unlisted with its head left behind, and
+    a retry answers 500. Raising the version unasked would not help: it goes to
+    the same placement group.
+  - A retry in that same moment finds the head, no meta object, and answers
+    200 for an object that is then removed. radosgw answers 200 there too,
+    over the freed parts.
+  - A removal that landed and whose reply was lost leaves the index entry of
+    a replaced null version, and so does the first named version of a key
+    linked just after the removal: the null version is then listed without
+    data until it is written or deleted, and a GET of the key answers 200 with
+    no bytes once the named version is deleted. An abort beside the head write
+    of a completion that replaces a null version leaves the same on a key whose
+    OLH entry is gone, as a radosgw's failed clear leaves it ("A key whose OLH
+    entry a failed clear took is repaired where that is provably safe"): rgw-go
+    removes the head and finds no OLH entry to unlink the null version under,
+    and a GET of the key answers 200 with no bytes at once.
+  - A PUT of the null version that lands between the removal and the unlink of
+    the replaced null version can answer 503 SlowDown and leave its data behind
+    an entry that is counted and not listed. A GET of the key answers the
+    version below, and one of the null version the refused body. The next PUT,
+    completion or DELETE of the null version clears it, and so does a DELETE
+    of the key that makes a null delete marker. Time, a listing, and a PUT or
+    DELETE of a named version do not.
+  - A radosgw's abort queues the parts before it removes the meta object. When
+    that removal fails, a completion that finds the lock free answers 200 over
+    queued parts, as any later completion of that upload does.
 - **AbortMultipartUpload removes the upload before it frees the parts.**
   rgw-go aborts an upload as `RadosMultipartUpload::abort` does
   (`driver/rados/rgw_sal_rados.cc:3151-3263` at v19.2.6, `:3995-4107` at
@@ -15242,10 +15361,9 @@ does the following.
     v20.2.4), so a radosgw link still in flight then is not seen by those
     reads, and neither is a completion of the upload that stalled past its
     lapsed lock and links its version later. The removal closes both as far as
-    the index goes: neither lists the version without its head. Until WP-45 a
-    completion of rgw-go's that stalled so still answers 200 for the version
-    the abort removed, since its link takes the missing entry and head for a
-    delete's work. The removal takes the version's index entry before its head,
+    the index goes: neither lists the version without its head. A completion of
+    rgw-go's that stalled so answers 500 ("CompleteMultipartUpload checks its
+    lock again once its head is written"). The removal takes the version's index entry before its head,
     where radosgw's `delete_obj` removes the head first, and guards the entry's
     removal:
     - an index entry the completion prepared and never completed is first
@@ -16651,7 +16769,12 @@ does the following.
   version never linked: the index entry first, compared as read, so that no
   link of the version can land after it, and then the head
   ("AbortMultipartUpload leaves a completed upload's parts alone"). It then
-  removes its record, and a retry completes the upload. radosgw leaves the
+  removes its record, and a retry completes the upload. A version whose head's
+  object version has moved since the completion wrote it stays, with its
+  record, while its index entry stands: a retry moves it before it finishes the
+  version, and may have answered 200 for it. Once the entry is gone no link of
+  the version can land and no retry can finish it, so the version and its
+  record go whoever moved the head. radosgw leaves the
   head, the entry and the upload, which a retry completes into a second
   version over the same parts. A conditional completion's link never lands on
   a condition that no longer holds, since the removal of a version unlinked

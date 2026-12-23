@@ -5513,6 +5513,41 @@ V42's adversarial review found it (round 5), and V42 reproduced it step by step 
   delete can leave the same.
 - **Depends on:** V42 and V45, merged. **PR:** one. **Brief:** about 20 lines.
 
+### Task V59: a failed null write leaves no empty null version
+
+WP-45's second review found it on 2026-12-23, on the emulator at both releases, on main too. No
+completion takes part.
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** the cancel of a refused write (`cancelWrite`, `internal/driver/headwrite.go`; `cancel`,
+  `internal/driver/indexop.go`), the unlink of a version (`internal/driver/olh.go`); specs;
+  `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
+- **Why:** on a key without versions, a null PUT prepares its index op and its head write fails. Before its
+  cancel, the key's first named version is written. The class turns the prepared entry, which names no data,
+  into a null version when it links the named one, and the cancel then removes the instance entry alone. So the
+  PUT of the named version is enough to list an empty null version that the bucket's stats do not count. A
+  DELETE of the named version, before the cancel or at any time after it, makes that null version current, and
+  `GET` of the key answers 200 with no bytes. Nothing stored is lost.
+- **radosgw** does the same by its source: the registry's "radosgw lists an empty null version when a failed null
+  write overlaps a key's first named version". So a radosgw beside rgw-go can still leave the state.
+- **Behaviour:**
+  1. Once such a write and the PUT of the named version have answered, no listing names a null version, whether the
+     named version is kept or deleted. Once it is deleted, the key is absent: `GET` answers 404 and no listing names it.
+  2. A null version that was written stays, whoever wrote it and whenever it landed.
+  3. A write that is not refused sends no op more than now, nor does a refused one whose key never had a version.
+- **To settle:** whether the refused write mends the key after its cancel, or the unlink refuses to make a version
+  current whose entry does not exist. The second also mends what a radosgw's refused write prepared, when the
+  delete goes through rgw-go, but alone it leaves the null version listed beside a named version that is kept. The
+  class decides on its own in the same op, so it takes a compare or a second step.
+- **Specs:** the schedule above with the PUT and the DELETE before each op from the refused head write on; the same with
+  the named version kept, whose DELETE comes after the cancel; a null PUT that lands between them; a multipart
+  completion's undo beside them (WP-45, `docs/differences.md`). On both releases.
+- **s3-tests (PP-19):** none: it needs a head write that fails and an index op held.
+- **Exclusions and registry:** the registry entry's rgw-go line; a difference, since radosgw keeps the empty version;
+  the line on it in "CompleteMultipartUpload checks its lock again once its head is written".
+- **Depends on:** WP-45 merged. **PR:** one. **Brief:** about 20 lines.
+
 ### Task V61: a write begun before versioning leaves the null version's list entry pending
 
 C20's last check on a cluster met it, 2026-12-23, on Tentacle. V55, V56, V57, V59 and V60 are numbered
@@ -5664,6 +5699,7 @@ recordings land one at a time through the controller.
 | after F53 | V53 | F53 merged, whose purge meets the race and whose spec table takes the case back |
 | after the 50 writers' spec | V54 | branch `stale-entry-spec` merged, whose forced schedule V54 turns round for one gateway |
 | after V42 | V58 | V42 and V45 merged: V42's marker is what the write meets, and V45 changes `internal/driver/olh.go` |
+| after WP-45 | V59, not beside V58 | WP-45 merged, whose undo leaves the same state; V58 changes `internal/driver/olh.go` too |
 | after C20 and V53 | V61 | C20 and V53 merged: it extends C20's rule for the null version's list entry, and V53 changes the listing's repair |
 | after V49 and V53 | V62, then V37 | V49 and V53 merged: V62 makes a DELETE reach the clear V49 guards, and V53 changes the removal V62 uses; V37 keeps what V62 leaves of its state |
 

@@ -255,7 +255,7 @@ var _ = Describe("Complete", func() {
 			&radosclient.SetXattrStep{Name: "user.rgw.mp_completion_tag", Value: []byte("tx-complete\x00")},
 			&radosclient.SetXattrStep{Name: "user.rgw.mp_completion_instance", Value: []byte("null")},
 		}), "the completion record of ceph/ceph#72103, in the renewal's op")
-		Expect(c.Reads(extraPoolName, "", mOID)).To(Equal(2), "get_obj_attrs, then one omap page")
+		Expect(c.Reads(extraPoolName, "", mOID)).To(Equal(3), "get_obj_attrs, one omap page, then the lock's assertion")
 
 		By("the head")
 		head := c.Object(testDataPool, "", headOID)
@@ -772,13 +772,16 @@ var _ = Describe("Complete", func() {
 			Expect(c.Locks(extraPoolName, "", metaOID(rec, "k", up.ID), "RGWCompleteMultipart")).To(BeEmpty(), "unlocked")
 			c.BeforeWrite(extraPoolName, "", metaOID(rec, "k", up.ID), nil)
 
+			head := *c.Object(testDataPool, "", headOID)
 			headWrites := c.Writes(testDataPool, "", headOID)
 			up.WriteTag = "tx-retry"
 			again, err := s.Complete(ctx, up, completeParts(etags))
 			Expect(err).NotTo(HaveOccurred())
 			settle(s)
 			Expect(again.ETag).To(Equal(res.ETag))
-			Expect(c.Writes(testDataPool, "", headOID)).To(Equal(headWrites), "the completed head is not written again (tracker #80896)")
+			Expect(c.Writes(testDataPool, "", headOID)).To(Equal(headWrites+1), "the head's version moves once")
+			head.Version = c.Object(testDataPool, "", headOID).Version
+			Expect(*c.Object(testDataPool, "", headOID)).To(Equal(head), "and nothing else of it (tracker #80896)")
 			Expect(c.Object(testDataPool, "", headOID).Xattrs).To(HaveKeyWithValue(meta.AttrIDTag, []byte("tx-first\x00")))
 			Expect(allGCEntries(c)).To(BeEmpty(), "nothing of the object goes to the GC")
 			Expect(c.Object(extraPoolName, "", metaOID(rec, "k", up.ID))).To(BeNil(), "the retry finished the removal")

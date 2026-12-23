@@ -2,7 +2,6 @@ package driver_test
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -150,7 +149,7 @@ func (w *partWorld) later(d time.Duration) {
 	GinkgoHelper()
 	settle(w.s)
 	driver.WaitQuotaRefreshesForTest(w.s)
-	w.clock.t = w.clock.t.Add(d)
+	w.clock.Advance(d)
 }
 
 func (w *partWorld) complete(ctx context.Context, up *op.Upload, parts ...op.CompletePart) error {
@@ -961,7 +960,10 @@ var _ = Describe("a part's number", func() {
 						It("keeps the parts "+late.what+" not written yet is to name in its "+name, func(ctx SpecContext) {
 							start(ctx, late.flags)
 							completeAs(ctx, late.recorded, one)
+							before := w.state().data
 							instead(ctx)
+							sent := slices.DeleteFunc(w.state().data, func(oid string) bool { return slices.Contains(before, oid) })
+							Expect(sent).NotTo(BeEmpty())
 							head, restore := w.rec.Info.Bucket.Marker+late.head, asRadosgw()
 							w.c.BeforeWrite(testDataPool, "", head, func(*fakerados.Object) {
 								w.c.BeforeWrite(testDataPool, "", head, nil)
@@ -972,8 +974,11 @@ var _ = Describe("a part's number", func() {
 							})
 							u := *up
 							u.Key.Instance = late.instance
-							Expect(w.complete(ctx, &u, two...)).To(Succeed())
-							whole(ctx, cmp.Or(late.instance, meta.NullInstance), second)
+							// It finds its upload gone and removes its head, and no part.
+							Expect(w.complete(ctx, &u, two...)).To(MatchError(op.ErrCompletionInProgress))
+							w.later(3 * time.Hour)
+							w.collect(ctx)
+							Expect(w.state().data).To(ContainElements(sent), "the parts it was to name")
 						})
 					}
 					It("keeps every part of an indexless bucket's upload in its "+name, func(ctx SpecContext) {
@@ -1068,7 +1073,8 @@ var _ = Describe("a part's number", func() {
 			// The counts are those of the listing before it read the parts
 			// numbered below 1: one read of the attrs, then a page of the omap
 			// for each 1000 parts, or for parts with gaps a page and the whole
-			// omap, by 1024 values, each time.
+			// omap, by 1024 values, each time. A completion looks at its lock once
+			// more.
 			DescribeTable("costs an upload without parts below 1 no read",
 				func(ctx SpecContext, parts, step, want int) {
 					for _, end := range []string{"abort", "complete"} {
@@ -1078,6 +1084,10 @@ var _ = Describe("a part's number", func() {
 						settle(w.s)
 						oid := metaOID(w.rec, "k", up.ID)
 						obj, info := w.c.Object(extraPoolName, "", oid), storedPart(w.c, metaOID(w.rec, "k", up.ID), "part.00000001")
+						reads := want
+						if end == "complete" {
+							reads++
+						}
 						for i := range parts {
 							n := uint32(1 + i*step) //nolint:gosec // a small part number
 							p := info
@@ -1092,7 +1102,7 @@ var _ = Describe("a part's number", func() {
 						} else {
 							Expect(w.complete(ctx, up, named...)).To(Succeed())
 						}
-						Expect(w.c.Reads(extraPoolName, "", oid)).To(Equal(want), end)
+						Expect(w.c.Reads(extraPoolName, "", oid)).To(Equal(reads), end)
 					}
 				},
 				Entry("3 parts", 3, 1, 2),

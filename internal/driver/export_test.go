@@ -349,6 +349,10 @@ func (s *Store) SetRandForTest(f func(int) string) { s.w.rand = f }
 // shard's status.
 func (s *Store) SetReshardWaitForTest(d time.Duration) { s.w.reshardWait = d }
 
+// SetHoldWaitForTest sets the first pause of a completion that asks for its
+// lock again.
+func (s *Store) SetHoldWaitForTest(d time.Duration) { s.w.holdWait = d }
+
 // EndLifetimeForTest ends the driver's lifetime context, which tail writes
 // and discards run under, as Run's stop does.
 func (s *Store) EndLifetimeForTest() { s.w.completions.cancel() }
