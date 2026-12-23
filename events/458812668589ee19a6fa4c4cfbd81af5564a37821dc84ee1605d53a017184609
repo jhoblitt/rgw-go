@@ -1,0 +1,1 @@
+{"v":2,"task":"V53","kind":"stopped","actor":"phase2-controller","reason":"preempted by T-12 (owner, 2026-12-23: removal tasks may preempt other tasks); its change is written and in review, and it merges after V49","parent":"46ae431ca31d0a14cfe2d45f863c95bdbff5967a"}
