@@ -13639,6 +13639,22 @@ does the following.
   spelling it `07` registers `part.7` where radosgw registers `part.07`.
   Only an upload that a radosgw older than the v2 ids created reaches
   this; rgw-go and every current radosgw make v2 ids.
+- **A part is numbered from 1 to rgw_multipart_part_upload_limit.** rgw-go
+  answers 400 InvalidArgument to an UploadPart or UploadPartCopy whose
+  `partNumber` is below 1 or above `rgw_multipart_part_upload_limit`, 10,000
+  by default and Amazon S3's own bound, and stores nothing for it
+  (`uploadPartParams`, `internal/s3/multipart.go`). radosgw stores a part
+  under any 32-bit number through v19.2.7 and v20.2.4. From v20.2.5 it
+  refuses one below 1 or above 10,000 as rgw-go does
+  ([rgw_rest_s3.cc:2857-2860](https://github.com/ceph/ceph/blob/v20.2.5/src/rgw/rgw_rest_s3.cc#L2857-L2860)),
+  but its bound is that literal: with the option raised rgw-go stores a part
+  10,001 that such a radosgw refuses, and with it lowered rgw-go refuses
+  parts that every radosgw stores. radosgw reads the option only to bound
+  the count of parts a completion names, as rgw-go also does. A number is
+  spelled as radosgw takes it, with leading white space, a sign and zeros
+  (`docs/ceph-upstream-bugs.md`, "[radosgw registers a part numbered below
+  1, which no completion or abort
+  lists](ceph-upstream-bugs.md#radosgw-registers-a-part-numbered-below-1-which-no-completion-or-abort-lists)").
 - **CompleteMultipartUpload checks the part heads and keeps the parts until
   its head is written.** rgw-go validates and assembles a completion as
   `RadosMultipartUpload::complete` does (`driver/rados/rgw_sal_rados.cc:3433-3640`
