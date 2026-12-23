@@ -1257,8 +1257,8 @@ review and verified against the tree.
     radosgw neither writes nor reads the xattr.
   - The rename writes in another order than radosgw: the new name's entry
     point is created first, which secures the name; the instance under the
-    old name gets the new owner, a default ACL, or on a retry the ACL it
-    holds, and the record, under the
+    old name gets the new owner, a default ACL, or on a retry the ACL of that
+    owner's it holds, and the record, under the
     version read, so a rename that loses that write to a removal or to the
     freeing of its claim below has changed nothing of the bucket; the old
     owners' list entries go, those the record names too; the instance
@@ -1414,8 +1414,34 @@ review and verified against the tree.
       When either instance was written since that link's record too, as by
       radosgw's link of `c` to another user, the link of `c` is refused as well.
       Run radosgw's retry of the rename for the user who has `c` now, then the
-      link of `c` to bob, and that link once more when the user was another: the
-      first keeps the ACL it finds, and the second gives bob the default one.
+      link of `c` to bob.
+  - A link never leaves the bucket an ACL whose owner is not the link's user. One
+    that finishes a rename keeps the ACL it finds only when that names the user as
+    its owner, whomever else it grants, and else writes the user's default ACL.
+    An ACL names another user after radosgw linked either name to that user while
+    the rename was unfinished, also just before the old instance goes.
+    - radosgw's link writes the default ACL too, except that its rename onto a name
+      whose instance is there leaves that instance as it is, owner and ACL
+      included, whoever has it
+      ([rgw_bucket.cc:1137-1144](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L1137-L1144),
+      [svc_bucket_sobj.cc:548-557](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_bucket_sobj.cc#L548-L557),
+      [rgw_bucket.cc:1288-1295](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L1288-L1295),
+      [svc_bucket_sobj.cc:488-497](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_bucket_sobj.cc#L488-L497)).
+    - An ACL that names the link's user can hold grants an earlier owner made: a
+      chown, radosgw's and rgw-go's alike, replaces the old owner's own grant and
+      keeps the others
+      ([rgw_sal_rados.cc:717-745](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L717-L745),
+      [rgw_sal_rados.cc:735-763](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L735-L763)).
+      A link that finishes a rename keeps it. A second link of the bucket to the
+      same user writes the default ACL.
+    - The bucket policy stays, whoever set it, through a link, a rename and a
+      chown, in rgw-go as in radosgw, which replace the ACL alone. One that a user
+      set who had the bucket for a time goes on granting what it grants, that user
+      included. Read it after such a link (GetBucketPolicy), and remove it as the
+      bucket's owner with DeleteBucketPolicy, or as an admin user when it denies
+      the owner that: both servers let one past a permission check
+      ([rgw_process.cc:227-235](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_process.cc#L227-L235),
+      [rgw_process.cc:227-238](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_process.cc#L227-L238)).
   - A bucket rename moves the lifecycle entry to the new name. An entry is
     keyed by the bucket's tenant, name and marker, and radosgw's rename
     moves none, so the renamed bucket's rules stop running

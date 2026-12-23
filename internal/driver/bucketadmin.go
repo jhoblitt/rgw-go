@@ -325,7 +325,7 @@ func (s *Store) ChangeBucketOwner(ctx context.Context, rec *op.BucketRecord, own
 	if err != nil {
 		return err
 	}
-	cur := withOwner(rec, owner, displayName, s.release)
+	cur := withOwner(rec, owner, displayName, nil, s.release)
 	delete(cur.Attrs, op.RenameIntentAttr)
 	if err := s.PutBucketInfo(ctx, &cur); err != nil {
 		return err
@@ -421,20 +421,33 @@ func (s *Store) unlinkFrom(ctx context.Context, from []string, rec *op.BucketRec
 	return nil
 }
 
-// withOwner is rec with owner in its instance, a default ACL for owner and no
-// removal's claim, the caller having found it dead (refuseClaimed).
-func withOwner(rec *op.BucketRecord, owner meta.Owner, displayName string, rel denc.Release) op.BucketRecord {
-	e := denc.NewEncoder()
-	acl.DefaultPolicy(owner, displayName).Encode(e, rel)
+// withOwner is rec with owner in its instance and no removal's claim, the caller
+// having found it dead (refuseClaimed). Its ACL is kept when that names owner as
+// its owner, whomever else it grants, and else, or when kept does not decode, a
+// default one for owner: the owner of an ACL left from another user keeps every
+// right to the bucket that its grant gives.
+func withOwner(rec *op.BucketRecord, owner meta.Owner, displayName string, kept []byte, rel denc.Release) op.BucketRecord {
+	if !ownACL(kept, owner) {
+		e := denc.NewEncoder()
+		acl.DefaultPolicy(owner, displayName).Encode(e, rel)
+		kept = e.Bytes()
+	}
 	cur := *rec
 	cur.Attrs = maps.Clone(rec.Attrs)
 	if cur.Attrs == nil {
 		cur.Attrs = map[string][]byte{}
 	}
-	cur.Attrs[meta.AttrACL] = e.Bytes()
+	cur.Attrs[meta.AttrACL] = kept
 	delete(cur.Attrs, op.RemovingAttr)
 	cur.Info.Owner = owner
 	return cur
+}
+
+// ownACL reports whether the ACL raw names owner as its owner.
+func ownACL(raw []byte, owner meta.Owner) bool {
+	d := denc.NewDecoder(raw)
+	pol := acl.DecodePolicy(d)
+	return d.Err() == nil && pol.Owner.ID == owner.String()
 }
 
 // linkEntryPoint is link_bucket with update_entrypoint: owner's list gains
@@ -475,13 +488,13 @@ func (s *Store) linkEntryPoint(ctx context.Context, cur *op.BucketRecord, owner 
 //     since step 1 has written nothing. It carries the rename's record
 //     too, so RemoveDanglingEntryPoint knows the rename that reserved it;
 //  3. the instance under src, while there is one, gets owner, a default
-//     ACL, or on a retry the ACL it holds, and the rename's record
+//     ACL, or on a retry the ACL of owner's it holds, and the rename's record
 //     (op.RenameIntentAttr), under the version read: a rename that loses
 //     this write to a removal's claim, to RemoveDanglingEntryPoint's
 //     rewrite or to a write made through src since has changed nothing of
 //     the bucket;
 //  4. the list entries naming the bucket under src go, those of the owners
-//     the record names it was taken from and of its current owners; a
+//     the record names it was taken from and of its current owners (from); a
 //     retry, which only the rename's owner can make, finds its own entry
 //     under dst, which step 6 writes again;
 //  5. the instance under dst is written the same, under the version read,
@@ -538,6 +551,16 @@ type rename struct {
 	named *entryPoint
 }
 
+// from are the owners whose lists may name the bucket under src: those r takes it
+// from, and that of old, src's instance, which radosgw may have given away since
+// r began.
+func (r rename) from(old *op.BucketRecord) []string {
+	if old == nil {
+		return r.intent.From
+	}
+	return append(slices.Clone(r.intent.From), old.Info.Owner.String())
+}
+
 // moveBucket is renameBucket past the entry point read of step 1, which
 // read dst's entry point version into epv, or found none, exclusive.
 func (s *Store) moveBucket(ctx context.Context, rec *op.BucketRecord, pol acl.Policy, r rename, epv *objv, exclusive bool) error {
@@ -549,10 +572,7 @@ func (s *Store) moveBucket(ctx context.Context, rec *op.BucketRecord, pol acl.Po
 	if rerr != nil {
 		return rerr
 	}
-	cur := withOwner(c.content, r.owner, r.displayName, s.release)
-	if len(c.acl) > 0 {
-		cur.Attrs[meta.AttrACL] = c.acl
-	}
+	cur := withOwner(c.content, r.owner, r.displayName, c.acl, s.release)
 	cur.Attrs[op.RenameIntentAttr] = r.intent.Encode()
 
 	var err error
@@ -596,7 +616,7 @@ func (s *Store) moveCopies(ctx context.Context, cur, rec, old, prev *op.BucketRe
 	if err != nil {
 		return err
 	}
-	if err := s.unlinkFrom(ctx, r.intent.From, rec, pol, r.src); err != nil {
+	if err := s.unlinkFrom(ctx, r.from(old), rec, pol, r.src); err != nil {
 		return err
 	}
 
@@ -607,7 +627,7 @@ func (s *Store) moveCopies(ctx context.Context, cur, rec, old, prev *op.BucketRe
 	if err := s.linkBucket(ctx, r.owner, r.dst, cur.Info.CreationTime.Time); err != nil {
 		return op.FromRADOS(err, op.ScopeBucket)
 	}
-	return s.removeSource(ctx, cur, r.src, srcv, r.intent, false)
+	return s.removeSource(ctx, cur, r, srcv, false)
 }
 
 // keepCopy finishes a rename that keeps prev, dst's instance, whose content cur
@@ -634,7 +654,7 @@ func (s *Store) keepCopy(ctx context.Context, cur, rec, old, prev *op.BucketReco
 	if err := s.moveClaim(ctx, r.src, r.dst); err != nil {
 		return err
 	}
-	if err := s.unlinkFrom(ctx, r.intent.From, rec, pol, r.src); err != nil {
+	if err := s.unlinkFrom(ctx, r.from(old), rec, pol, r.src); err != nil {
 		return err
 	}
 	switch now, err := s.rereadInstance(ctx, r.src); {
@@ -652,7 +672,7 @@ func (s *Store) keepCopy(ctx context.Context, cur, rec, old, prev *op.BucketReco
 		return err
 	}
 	cur.EntryPoint, cur.EPVersion = r.named.ep, epv.read
-	if err := s.removeSource(ctx, cur, r.src, old.Version, r.intent, true); err != nil {
+	if err := s.removeSource(ctx, cur, r, old.Version, true); err != nil {
 		return err
 	}
 	return op.FromRADOS(s.linkBucket(ctx, r.owner, r.dst, cur.Info.CreationTime.Time), op.ScopeBucket)
@@ -681,7 +701,8 @@ func (s *Store) moveLCEntry(ctx context.Context, cur *op.BucketRecord, src meta.
 // the instance under src removed by dropSource, then that entry point
 // removed while it named the bucket, under the version read. With keep the
 // instance under src is only removed, never copied onto cur.
-func (s *Store) removeSource(ctx context.Context, cur *op.BucketRecord, src meta.BucketID, srcv meta.ObjVersion, intent op.RenameIntent, keep bool) error {
+func (s *Store) removeSource(ctx context.Context, cur *op.BucketRecord, r rename, srcv meta.ObjVersion, keep bool) error {
+	src := r.src
 	oldEP, err := s.readEntryPoint(ctx, src.Tenant, src.Name)
 	if err != nil && !errors.Is(err, op.ErrNoSuchBucket) {
 		return err
@@ -689,7 +710,7 @@ func (s *Store) removeSource(ctx context.Context, cur *op.BucketRecord, src meta
 	if keep {
 		err = s.removeInstance(ctx, src, &objv{read: srcv})
 	} else {
-		err = s.dropSource(ctx, cur, src, srcv, intent)
+		err = s.dropSource(ctx, cur, r, srcv)
 	}
 	if err != nil {
 		return err
@@ -710,7 +731,8 @@ func (s *Store) removeSource(ctx context.Context, cur *op.BucketRecord, src meta
 // removal: the instance is then read again and written whole over cur, the
 // instance under dst, under the version cur holds, with a record of the
 // versions read and written, and its removal tried again under the version
-// read. A write through the new name since this attempt last wrote cur
+// read. Only what a link of radosgw's to another user changed is not taken: the
+// owner stays the rename's, and an ACL of another's is replaced (withOwner). A write through the new name since this attempt last wrote cur
 // fails that copy, and maxRemoveRetries lost removals fail the rename, both
 // with ConcurrentModification and both instances left, each holding what
 // was written through its name; the retry then refuses until both names
@@ -721,7 +743,8 @@ func (s *Store) removeSource(ctx context.Context, cur *op.BucketRecord, src meta
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L1326-L1330 at v20.2.4),
 // losing such a write (docs/ceph-upstream-bugs.md, "radosgw's bucket rename
 // loses a bucket config write made through the old name").
-func (s *Store) dropSource(ctx context.Context, cur *op.BucketRecord, src meta.BucketID, srcv meta.ObjVersion, intent op.RenameIntent) error {
+func (s *Store) dropSource(ctx context.Context, cur *op.BucketRecord, r rename, srcv meta.ObjVersion) error {
+	src := r.src
 	for range maxRemoveRetries {
 		err := s.removeInstance(ctx, src, &objv{read: srcv})
 		if !errors.Is(err, op.ErrConcurrentModification) {
@@ -734,12 +757,17 @@ func (s *Store) dropSource(ctx context.Context, cur *op.BucketRecord, src meta.B
 		if err != nil {
 			return err
 		}
-		next := *cur
-		next.Info, next.Attrs = old.Info, maps.Clone(old.Attrs)
+		next, own := *cur, withOwner(old, r.owner, r.displayName, old.Attrs[meta.AttrACL], s.release)
+		next.Info, next.Attrs = own.Info, own.Attrs
 		next.Info.Bucket = cur.Info.Bucket
-		record(&next, intent, &old.Version, afterWrite(cur.Version))
+		record(&next, r.intent, &old.Version, afterWrite(cur.Version))
 		if err := s.PutBucketInfo(ctx, &next); err != nil {
 			return err
+		}
+		if old.Info.Owner.String() != r.owner.String() {
+			if err := s.unlinkInstance(ctx, old.Info.Owner, src); err != nil {
+				return op.FromRADOS(err, op.ScopeBucket)
+			}
 		}
 		*cur, srcv = next, old.Version
 	}
@@ -1005,12 +1033,8 @@ func (s *Store) whyLayouts(ctx context.Context, r rename, old, prev *op.BucketRe
 		// The link by the new name alone is a retry, which retryable refuses
 		// once either instance has changed since the record.
 		if _, rerr := retryable(old, prev); rerr != nil {
-			why := differ + fmt.Sprintf("the bucket's index is the one of %s, which was changed since this link began: finish the rename of %s to %s with radosgw for %s, who has %s now, then link bucket %s to %s, without a new name",
-				dst, src, dst, prev.Info.Owner, dst, dst, r.owner)
-			if prev.Info.Owner.String() != r.owner.String() {
-				why += fmt.Sprintf(", twice: the first link keeps the ACL of %s and the second replaces it", prev.Info.Owner)
-			}
-			return why, nil
+			return differ + fmt.Sprintf("the bucket's index is the one of %s, which was changed since this link began: finish the rename of %s to %s with radosgw for %s, who has %s now, then link bucket %s to %s, without a new name",
+				dst, src, dst, prev.Info.Owner, dst, dst, r.owner), nil
 		}
 		return differ + fmt.Sprintf("the bucket's index is the one of %s, whose entry point changed since this link began: link bucket %s to the same user, without a new name", dst, dst), nil
 	case spent:
