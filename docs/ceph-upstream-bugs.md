@@ -649,6 +649,7 @@ its checks against the source at a named tag.
 | [radosgw gives an anonymous request no aws:userid](#radosgw-gives-an-anonymous-request-no-awsuserid) | none | [ceph/ceph#63672](https://github.com/ceph/ceph/pull/63672) |  |
 | [radosgw since 19.2.3 aborts an upload without comparing its version](#radosgw-since-1923-aborts-an-upload-without-comparing-its-version) | none | none | ✓ |
 | [radosgw lists an empty null version when a failed null write overlaps a key's first named version](#radosgw-lists-an-empty-null-version-when-a-failed-null-write-overlaps-a-keys-first-named-version) | none | none | ✓ |
+| [A deeply nested encryption context overflows radosgw's stack](#a-deeply-nested-encryption-context-overflows-radosgws-stack) | [#84027](https://tracker.ceph.com/issues/84027) | [ceph/ceph#74870](https://github.com/ceph/ceph/pull/74870) |  |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -42522,3 +42523,66 @@ Every new entry adds its row to this table, in document order.
   have filed nothing.
 - **Found:** plan task WP-45's review, 2026-12-23, with an index cancel held
   between two requests.
+
+## A deeply nested encryption context overflows radosgw's stack
+
+- **Kind:** defect, security-relevant (availability): a requester who may write
+  to one bucket can end the radosgw process with one request. Unfixed. Its
+  report saw it on a radosgw at main 9ce5f668830; we ran the JSON library
+  alone, and no radosgw of either release.
+- **Evidence:** the same at v19.2.7 and v20.2.4 unless marked.
+  - For `aws:kms`, `rgw_s3_prepare_encrypt` hands
+    `x-amz-server-side-encryption-context` to `make_canonical_context` before
+    it looks for a key id or asks a key server for the key
+    ([rgw_crypt.cc:1158-1163](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_crypt.cc#L1158-L1163),
+    [rgw_crypt.cc:1173-1178](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_crypt.cc#L1173-L1178)),
+    so a gateway without one is exposed too.
+  - `make_canonical_context` decodes it from base64 and parses it with
+    rapidjson's `ParseStream`, whose default parser calls itself for each level
+    of nesting. For an object, `make_everything_canonical` and then
+    `sort_and_write` call themselves for each level again. Nothing bounds the
+    depth
+    ([rgw_crypt.cc:99-291](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_crypt.cc#L99-L291),
+    [rgw_crypt.cc:99-291](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_crypt.cc#L99-L291)).
+  - The Beast frontend runs a request on a coroutine stack of 512 KiB
+    ([rgw_asio_frontend.cc:67](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_asio_frontend.cc#L67),
+    [rgw_asio_frontend.cc:68](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_asio_frontend.cc#L68))
+    and takes headers of up to 16,384 bytes by default
+    ([rgw_asio_frontend.cc:403](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_asio_frontend.cc#L403),
+    [rgw_asio_frontend.cc:414](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_asio_frontend.cc#L414)).
+  - Run: the rapidjson both tags build with
+    ([fcb23c2d](https://github.com/Tencent/rapidjson/tree/fcb23c2dbf561ec0798529be4f66394d3e4996d8))
+    alone, on a stack of 512 KiB. Of nested arrays each closed again it
+    survives 3,600 levels and faults at 3,800, a context of 10,140 bytes of
+    base64, in the writer. Of arrays left open it survives 8,000 and faults at
+    8,500, a context of 11,340 bytes, in the parser. Both fit the header limit.
+    radosgw's own calls beneath the parser, and the ICU calls that put a
+    context's strings in canonical form, were left out, so a radosgw should
+    fault no later.
+  - The report ran a radosgw at main 9ce5f668830 with the testing KMS
+    backend: a signed browser POST whose context nests arrays very deeply got
+    100 Continue, and then the connection closed without a response. It does
+    not say whether the process ended.
+  - Not run: a radosgw of v19.2.7 or v20.2.4, and any request but the browser
+    POST.
+- **Trigger:** `x-amz-server-side-encryption: aws:kms` and such a context on an
+  authorized PutObject or CreateMultipartUpload, a browser POST upload's form,
+  or, at v20.2.4, a CopyObject, over TLS or with `rgw_crypt_require_ssl` off.
+- **Impact:** the stack's guard page should turn the overflow into SIGSEGV, which
+  ends the process and every request it serves, as often as the requester sends
+  it.
+- **Releases:** v19.2.7 and v20.2.4. The report names the same code on the squid,
+  tentacle and umbrella branches, read and not run.
+- **rgw-go:** unaffected. `contextRefusal` (`internal/op/encryption.go`) reads
+  the context a token at a time, on a stack that does not grow with the depth,
+  and in time and memory that grow with the length alone. It refuses one nested
+  deeper than 10,000 levels with 400 InvalidRequest, and any other `aws:kms`
+  with a 400 of its own, as it has no key server. Its specs send contexts of up
+  to 200,000 levels.
+- **Upstream:** [#84027](https://tracker.ceph.com/issues/84027), filed on
+  2026-12-05 for the missing answer to such a context.
+  [ceph/ceph#74870](https://github.com/ceph/ceph/pull/74870) (open) refuses one
+  nested deeper than 32 levels. The issue asks for backports to tentacle and
+  umbrella, and none to squid. We have filed nothing.
+- **Found:** phase 2 task BC-26's review, 2026-12-23, which found the report
+  upstream.
