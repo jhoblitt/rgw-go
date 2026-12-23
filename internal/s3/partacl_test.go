@@ -104,7 +104,7 @@ var _ = Describe("an ACL header on a part", func() {
 
 			It("is refused behind the refusals get_params makes first and ahead of those it makes after", func(ctx SpecContext) {
 				h := w.handler(w.bob)
-				rec := sendAdded(ctx, h, part(id), "x", "X-Amz-Acl", "private", "X-Amz-Server-Side-Encryption", "AES256")
+				rec := sendAdded(ctx, h, part(id), "x", "X-Amz-Acl", "private", "X-Amz-Server-Side-Encryption-Customer-Algorithm", "AES256")
 				expectError(rec, http.StatusNotImplemented, "NotImplemented")
 				rec = sendAdded(ctx, h, part(id), "x", "X-Amz-Acl", "private", "X-Amz-Tagging", "a=b&a=c")
 				Expect(rec.Body.String()).To(ContainSubstring(partACLMessage))

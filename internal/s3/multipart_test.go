@@ -486,15 +486,14 @@ var _ = Describe("multipart handlers", func() {
 			},
 			otherPrefixSSEEntries("/plain/k?uploads"),
 		)
-		DescribeTable("refuses an UploadPart that asks for encryption with NotImplemented, storing no part",
+		DescribeTable("refuses an UploadPart that names a customer's key with NotImplemented, storing no part",
 			func(ctx SpecContext, target string, hdr ...string) {
 				id := w.initUpload(w.alice, "/plain/k")
 				expectError(w.send(w.alice, http.MethodPut, strings.ReplaceAll(target, "ID", id), "x", hdr...), 501, "NotImplemented")
 				Expect(w.parts(ctx, "k", id)).To(BeEmpty())
 			},
-			append(sseEntries("/plain/k?uploadId=ID&partNumber=1"),
-				Entry("a name init_meta_info files under its 20-byte crypt prefix", "/plain/k?uploadId=ID&partNumber=1", "X-Amz-Server-Side-Enx", "1"),
-				Entry("SSE in the query string, which map_qs_metadata reads", "/plain/k?uploadId=ID&partNumber=1&x-amz-server-side-encryption=AES256"),
+			append(customerKeyEntries("/plain/k?uploadId=ID&partNumber=1"),
+				Entry("SSE-C in the query string, which map_qs_metadata reads", "/plain/k?uploadId=ID&partNumber=1&x-amz-server-side-encryption-customer-algorithm=AES256"),
 			),
 		)
 		DescribeTable("stores a part, uploaded or copied, whose request names encryption under another meta prefix, an ordinary header",
@@ -512,7 +511,7 @@ var _ = Describe("multipart handlers", func() {
 			},
 			otherPrefixSSEEntries("/plain/k?uploadId=ID&partNumber=1"),
 		)
-		DescribeTable("refuses an UploadPartCopy that asks for encryption or names its source's key with NotImplemented",
+		DescribeTable("refuses an UploadPartCopy that names a customer's key or its source's with NotImplemented",
 			func(ctx SpecContext, hdr ...string) {
 				id := w.initUpload(w.alice, "/plain/k")
 				all := append([]string{"Content-Length", "0", "X-Amz-Copy-Source", "/plain/src"}, hdr...)
@@ -523,13 +522,13 @@ var _ = Describe("multipart handlers", func() {
 			Entry("the source's SSE-C key", "X-Amz-Copy-Source-Server-Side-Encryption-Customer-Key", "a2V5"),
 			Entry("the source's SSE-C algorithm", "X-Amz-Copy-Source-Server-Side-Encryption-Customer-Algorithm", "AES256"),
 		)
-		It("refuses UploadPart into a bucket with a default encryption once the requester is authorized", func(ctx SpecContext) {
+		It("refuses a part into a bucket whose default encryption does not decode once the requester is authorized", func(ctx SpecContext) {
 			id := w.initUpload(w.alice, "/plain/k")
 			w.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: {1}})
-			expectError(w.send(w.alice, http.MethodPut, "/plain/k?uploadId="+id+"&partNumber=1", "x"), 501, "NotImplemented")
+			Expect(answered(w.send(w.alice, http.MethodPut, "/plain/k?uploadId="+id+"&partNumber=1", "x"))).To(Equal(badArgument(msgUndecodable)))
 			expectError(w.send(w.bob, http.MethodPut, "/plain/k?uploadId="+id+"&partNumber=1", "x"), 403, "AccessDenied")
-			expectError(w.send(w.alice, http.MethodPut, "/plain/k?uploadId="+id+"&partNumber=1", "",
-				"Content-Length", "0", "X-Amz-Copy-Source", "/plain/src"), 501, "NotImplemented")
+			Expect(answered(w.send(w.alice, http.MethodPut, "/plain/k?uploadId="+id+"&partNumber=1", "",
+				"Content-Length", "0", "X-Amz-Copy-Source", "/plain/src"))).To(Equal(badArgument(msgUndecodable)))
 			Expect(w.uploads(ctx)).To(HaveLen(1))
 			Expect(w.parts(ctx, "k", id)).To(BeEmpty())
 		})
@@ -874,14 +873,18 @@ var _ = Describe("multipart handlers", func() {
 			Expect(w.parts(ctx, "k", id)).To(BeEmpty())
 			Expect(w.uploads(ctx)).To(HaveLen(1))
 		},
-		Entry("an UploadPart's SSE header, refused in get_params before verify_permission (rgw_op.cc:3911)",
+		Entry("an UploadPart's SSE-C header, refused in get_params before verify_permission (rgw_op.cc:3911)",
+			func() *op.UserRecord { return w.bob }, nil, func(id string) (string, string, string, []string) {
+				return http.MethodPut, "/plain/k?uploadId=" + id + "&partNumber=1", "x", []string{"X-Amz-Server-Side-Encryption-Customer-Algorithm", "AES256"}
+			}, 501, "NotImplemented"),
+		Entry("an UploadPart's SSE header, judged once authorized and its upload read",
 			func() *op.UserRecord { return w.bob }, nil, func(id string) (string, string, string, []string) {
 				return http.MethodPut, "/plain/k?uploadId=" + id + "&partNumber=1", "x", []string{"X-Amz-Server-Side-Encryption", "AES256"}
-			}, 501, "NotImplemented"),
-		Entry("an UploadPart's SSE query parameter, refused before verify_permission",
+			}, 403, "AccessDenied"),
+		Entry("an UploadPart's SSE query parameter, judged there too",
 			func() *op.UserRecord { return w.bob }, nil, func(id string) (string, string, string, []string) {
 				return http.MethodPut, "/plain/k?uploadId=" + id + "&partNumber=1&x-amz-server-side-encryption=AES256", "x", nil
-			}, 501, "NotImplemented"),
+			}, 403, "AccessDenied"),
 		Entry("a CreateMultipartUpload's SSE header, read in execute once authorized (rgw_op.cc:6299)",
 			func() *op.UserRecord { return w.bob }, nil, func(string) (string, string, string, []string) {
 				return http.MethodPost, "/plain/j?uploads", "", []string{"X-Amz-Server-Side-Encryption", "AES256"}
@@ -916,10 +919,10 @@ var _ = Describe("multipart handlers", func() {
 			func() *op.UserRecord { return w.alice }, nil, func(id string) (string, string, string, []string) {
 				return http.MethodPut, "/plain/k?uploadId=" + id + "&partNumber=1", "x", []string{"X-Amz-Storage-Class", "NOPE"}
 			}, 400, "InvalidArgument"),
-		Entry("an UploadPart's SSE header ahead of its ACL header, as get_params reads them",
+		Entry("an UploadPart's SSE-C header ahead of its ACL header, as get_params reads them",
 			func() *op.UserRecord { return w.bob }, nil, func(id string) (string, string, string, []string) {
 				return http.MethodPut, "/plain/k?uploadId=" + id + "&partNumber=1", "x",
-					[]string{"X-Amz-Acl", "public-read", "X-Amz-Server-Side-Encryption", "AES256"}
+					[]string{"X-Amz-Acl", "public-read", "X-Amz-Server-Side-Encryption-Customer-Algorithm", "AES256"}
 			}, 501, "NotImplemented"),
 		Entry("an UploadPart's legal hold on a bucket without object lock, refused only once authorized",
 			func() *op.UserRecord { return w.bob }, nil, func(id string) (string, string, string, []string) {

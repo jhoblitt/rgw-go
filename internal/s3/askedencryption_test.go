@@ -971,48 +971,6 @@ var _ = Describe("the encryption a PutObject or a CreateMultipartUpload asks for
 	})
 })
 
-// A part takes its encryption from its upload, and rgw-go does not answer it
-// as radosgw does yet, so nothing that serves a PutObject's names may open it.
-var _ = Describe("an UploadPart and an UploadPartCopy that ask for encryption", func() {
-	It("stay 501 for every name with a value and for a bucket's default, writing nothing, on both releases", func(ctx SpecContext) {
-		for _, rel := range sseReleases {
-			w := newWriteWorld(ctx, rel)
-			id := w.initUpload(w.alice, "/plain/k")
-			for _, a := range writeAttempts {
-				if !strings.HasPrefix(a.name, "UploadPart") {
-					continue
-				}
-				for _, hdr := range [][]string{
-					{sseHeaderName, "AES256"},
-					{sseHeaderName, "aws:kms"},
-					{sseHeaderName, "aws:kms", sseKMSKeyHeader, "k"},
-					{sseHeaderName, "AES256", sseKMSKeyHeader, "k"},
-					{sseHeaderName, "ROT13"},
-					{sseHeaderName, "", sseBucketKeyHdr, "true"},
-					{sseOtherHeader, "v"},
-					{sseTwentyBytesHdr, "v"},
-					{sseCopyKeyHeader, "a2V5"},
-					sseCRequest(encryptedUploadKey()),
-				} {
-					Expect(answered(a.send(w, id, "", hdr...))).To(Equal(notServed), "release %d, %s, %v", rel, a.name, hdr)
-				}
-			}
-			for name, stored := range map[string][]byte{
-				"nothing": defaultRule("", "", false), "AES256": defaultRule("AES256", "", false), "undecodable": {1},
-			} {
-				w.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: stored})
-				for _, a := range writeAttempts {
-					if !strings.HasPrefix(a.name, "UploadPart") {
-						continue
-					}
-					Expect(answered(a.send(w, id, ""))).To(Equal(notServed), "release %d, %s, a default of %s", rel, a.name, name)
-				}
-			}
-			expectNothingWritten(ctx, w, id, rel)
-		}
-	})
-})
-
 // completionNames are the encryptions a completion names below, and
 // completionDefaults the defaults of the bucket it completes into.
 var (

@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -20,7 +21,8 @@ import (
 // followingWrite is a write whose encryption radosgw takes from elsewhere
 // than a PutObject's, and that rgw-go answers as a PutObject where radosgw
 // would store in the clear what was asked to be encrypted: a CopyObject of
-// src to dst.
+// src to dst, and part 1 of upload id of k, uploaded or copied from src or a
+// range of it.
 type followingWrite struct {
 	name string
 	// cases are the rows of the write.
@@ -36,7 +38,29 @@ var (
 				append([]string{"X-Amz-Copy-Source", "/plain/src"}, hdr...)...)
 		},
 	}
-	followingWrites = []followingWrite{copyWrite}
+	partWrites = []followingWrite{
+		{
+			"UploadPart", partCases,
+			func(w *writeWorld, route op.AuthRoute, who *op.UserRecord, origin, id, query string, hdr ...string) *httptest.ResponseRecorder {
+				return w.sendAllOn(route, who, http.MethodPut, origin+withQuery("/plain/k?uploadId="+id+"&partNumber=1", query), "x", hdr...)
+			},
+		},
+		{
+			"UploadPartCopy", partCases,
+			func(w *writeWorld, route op.AuthRoute, who *op.UserRecord, origin, id, query string, hdr ...string) *httptest.ResponseRecorder {
+				return w.sendAllOn(route, who, http.MethodPut, origin+withQuery("/plain/k?uploadId="+id+"&partNumber=1", query), "",
+					append([]string{"Content-Length", "0", "X-Amz-Copy-Source", "/plain/src"}, hdr...)...)
+			},
+		},
+		{
+			"UploadPartCopy of a range", partCases,
+			func(w *writeWorld, route op.AuthRoute, who *op.UserRecord, origin, id, query string, hdr ...string) *httptest.ResponseRecorder {
+				return w.sendAllOn(route, who, http.MethodPut, origin+withQuery("/plain/k?uploadId="+id+"&partNumber=1", query), "",
+					append([]string{"Content-Length", "0", "X-Amz-Copy-Source", "/plain/src", "X-Amz-Copy-Source-Range", "bytes=1-3"}, hdr...)...)
+			},
+		},
+	}
+	followingWrites = append([]followingWrite{copyWrite}, partWrites...)
 )
 
 // followingWorld is a world with an upload of k, whose id it returns, begun
@@ -158,6 +182,34 @@ func copyCases() []cryptCase {
 	return append(append(defaultCases(), contextCases()...), cs...)
 }
 
+// partCases are the rows of a part of an upload without a crypt mode:
+// PutObject's, with three differences. A part takes no encryption from the
+// bucket's default, so of the defaults only those get_encryption_defaults
+// itself refuses refuse it; a name that asks for nothing leaves it so; and an
+// empty algorithm or SSE-C name is refused once the upload is read, and so
+// once the requester is authorized and the default has not refused it.
+func partCases() []cryptCase {
+	cs := defaultCases()
+	for i := range cs {
+		if cs[i].want.check != checkedNowhere {
+			cs[i].want = always(storedInClear)
+		}
+	}
+	for _, c := range append(requestCases(), contextCases()...) {
+		switch {
+		case c.stored != nil && len(c.hdr) == 2 && c.hdr[0] == sseOtherHeader:
+			c.want = always(storedInClear)
+		case c.want == always(badArgument(msgAlgorithm)), c.want == always(badArgument(msgEmptySSEC)):
+			c.early = false
+			if c.late != nil {
+				c.want = always(*c.late)
+			}
+		}
+		cs = append(cs, c)
+	}
+	return cs
+}
+
 // copyQueryCases is what a CopyObject's query asks for, which radosgw ignores:
 // a CreateMultipartUpload's rows, but that an SSE-C name is 501 whatever
 // stands beside it.
@@ -187,9 +239,10 @@ func allQueryRoutes() map[string]op.AuthRoute {
 	return routes
 }
 
-// A CopyObject answers as a PutObject on the same release where radosgw would store in the clear what was asked to be
+// A CopyObject, an UploadPart and an UploadPartCopy answer as a PutObject on
+// the same release where radosgw would store in the clear what was asked to be
 // encrypted (docs/differences.md).
-var _ = Describe("the encryption a CopyObject asks for", func() {
+var _ = Describe("the encryption a CopyObject or a part asks for", func() {
 	for _, a := range followingWrites {
 		for _, c := range a.cases() {
 			It(fmt.Sprintf("answers a %s asking by its headers over each transport, per release: %s", a.name, c.name), func(ctx SpecContext) {
@@ -238,6 +291,56 @@ var _ = Describe("the encryption a CopyObject asks for", func() {
 			}
 		})
 
+		It("is a part's as its headers', in any case, on the routes that take a query's encryption", func(ctx SpecContext) {
+			for _, rel := range sseReleases {
+				for name, route := range signedQueryRoutes {
+					for _, a := range partWrites {
+						for _, c := range partCases() {
+							if len(c.hdr) == 0 || c.hdr[0] == sseCopyKeyHeader {
+								continue
+							}
+							w, id := followingWorld(ctx, rel, c.stored)
+							for spelling, spell := range querySpellings {
+								rec := a.send(w, route, w.alice, overTLS, id, queryNames(c.hdr, spell))
+								expectFollowed(ctx, w, a, id, rec, c.want.at(rel, true), fmt.Sprintf("release %d, %s, %s, %s: %s", rel, a.name, name, spelling, c.name))
+							}
+						}
+					}
+				}
+			}
+		})
+
+		It("only refuses a part on the routes whose signature leaves the query's encryption out", func(ctx SpecContext) {
+			for _, rel := range sseReleases {
+				for name, route := range unsignedQueryRoutes {
+					for _, a := range partWrites {
+						for _, c := range []struct {
+							name, query string
+							hdr         []string
+							want        writeAnswer
+							early       bool
+						}{
+							{name: "AES256", query: "x-amz-server-side-encryption=AES256", want: badArgument("")},
+							{name: "a key id alone", query: "x-amz-server-side-encryption-aws-kms-key-id=k", want: incomplete(sseKMSKeyHeader).answer, early: true},
+							{name: "the SSE-C algorithm", query: "x-amz-server-side-encryption-customer-algorithm=AES256", want: notServed, early: true},
+							{name: "a header's AES256 beside an empty query one", query: "x-amz-server-side-encryption=", hdr: []string{sseHeaderName, "AES256"}, want: badArgument("")},
+							{name: "a header's aws:kms, which takes no key id from the query", query: "x-amz-server-side-encryption-aws-kms-key-id=k", hdr: []string{sseHeaderName, "aws:kms"}, want: badArgument(msgKeyIDMissing)},
+							{name: "a header's aws:kms, which takes no context from the query", query: "x-amz-server-side-encryption-context=" + url.QueryEscape("%%%"), hdr: []string{sseHeaderName, "aws:kms", sseKMSKeyHeader, "k"}, want: badArgument(msgRetrieve + "k")},
+						} {
+							why := fmt.Sprintf("release %d, %s, %s: %s", rel, a.name, name, c.name)
+							w, id := followingWorld(ctx, rel, nil)
+							expectFollowed(ctx, w, a, id, a.send(w, route, w.alice, overTLS, id, c.query, c.hdr...), c.want, why)
+							refused := accessDenied
+							if c.early {
+								refused = c.want
+							}
+							expectFollowed(ctx, w, a, id, a.send(w, route, w.bob, overTLS, id, c.query, c.hdr...), refused, why)
+						}
+					}
+				}
+			}
+		})
+
 		It("wins over the header on the routes that sign it and loses to it on the others", func(ctx SpecContext) {
 			for _, rel := range sseReleases {
 				for _, a := range followingWrites {
@@ -256,7 +359,8 @@ var _ = Describe("the encryption a CopyObject asks for", func() {
 	})
 
 	// The rows say what each write answers. This one says what none may do,
-	// from the names alone, over TLS, where less is refused.
+	// from the names alone, over TLS, where less is refused. A part does not
+	// take its bucket's default, so only its own names ask.
 	It("is never stored in the clear, and a refusal leaves nothing behind, for every row, place and route", func(ctx SpecContext) {
 		asks := func(names []string) bool {
 			for i := 0; i+1 < len(names); i += 2 {
@@ -393,54 +497,246 @@ var _ = Describe("the encryption a CopyObject asks for", func() {
 
 	Describe("to a bucket policy", func() {
 		const algorithmKey, keyIDKey = "s3:x-amz-server-side-encryption", "s3:x-amz-server-side-encryption-aws-kms-key-id"
-		deny := func(condition string) []byte {
-			return []byte(`{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":{"AWS":["arn:aws:iam:::user/alice"]},` +
-				`"Action":["s3:PutObject"],"Resource":["arn:aws:s3:::plain/*"],"Condition":` + condition + `}]}`)
+		statement := func(effect, who, condition string) string {
+			return `{"Effect":"` + effect + `","Principal":{"AWS":["arn:aws:iam:::user/` + who + `"]},` +
+				`"Action":["s3:PutObject"],"Resource":["arn:aws:s3:::plain/*"],"Condition":` + condition + `}`
 		}
-		null := func(key string) []byte { return deny(`{"Null":{"` + key + `":"true"}}`) }
-		equals := func(key, value string) []byte { return deny(`{"StringEquals":{"` + key + `":"` + value + `"}}`) }
+		document := func(statements ...string) []byte {
+			return []byte(`{"Version":"2012-10-17","Statement":[` + strings.Join(statements, ",") + `]}`)
+		}
+		condition := func(operator, key, value string) string {
+			return `{"` + operator + `":{"` + key + `":"` + value + `"}}`
+		}
+		deny := func(operator, key, value string) []byte {
+			return document(statement("Deny", "alice", condition(operator, key, value)))
+		}
+		null := func(key string) []byte { return deny("Null", key, "true") }
+		aes := func() []byte { return defaultRule("AES256", "", false) }
+		kms := func() []byte { return defaultRule("aws:kms", "kid", false) }
 
-		// RGWCopyObj sets no encryption key, by its names or the default's.
-		DescribeTable("shows a CopyObject no setting",
-			func(ctx SpecContext, stored []byte, hdr []string, bucketPolicy []byte, want writeAnswer) {
+		// A part of an upload begun without encryption is stored in the clear
+		// whatever its bucket's default is by then, so a policy that lets one
+		// through is one that takes an unencrypted write. radosgw's get_params
+		// fills a part's keys from the default all the same, and so stores the
+		// part under a policy that requires encryption. RGWCopyObj sets no
+		// encryption key at all.
+		DescribeTable("shows a part the settings its request sends and not its bucket's default, and a CopyObject none",
+			func(ctx SpecContext, stored []byte, hdr []string, bucketPolicy []byte, part, copied writeAnswer) {
 				for _, rel := range sseReleases {
 					for _, a := range followingWrites {
+						want := part
+						if a.name == copyWrite.name {
+							want = copied
+						}
 						w, id := followingWorld(ctx, rel, stored)
-						w.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: bucketPolicy})
+						if bucketPolicy != nil {
+							w.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: bucketPolicy})
+						}
 						rec := a.send(w, op.RouteSigV4Header, w.alice, overTLS, id, "", hdr...)
 						expectFollowed(ctx, w, a, id, rec, want, fmt.Sprintf("release %d, %s", rel, a.name))
 					}
 				}
 			},
-			Entry("no default under a Null Deny on the algorithm", nil, nil, null(algorithmKey), accessDenied),
-			Entry("a default of AES256 under a Null Deny on the algorithm", defaultRule("AES256", "", false), nil, null(algorithmKey), accessDenied),
-			Entry("a default of AES256 under a Deny of AES256", defaultRule("AES256", "", false), nil, equals(algorithmKey, "AES256"), badArgument("")),
-			Entry("a default of aws:kms with a key id under a Deny of the id", defaultRule("aws:kms", "kid", false), nil, equals(keyIDKey, "kid"), badArgument(msgRetrieve+"kid")),
-			Entry("a default of a key id without an algorithm under a Null Deny on the algorithm",
-				defaultRule("", "kid", false), nil, null(algorithmKey), accessDenied),
-			Entry("a default of a key id without an algorithm under a Null Deny on the id",
-				defaultRule("", "kid", false), nil, null(keyIDKey), accessDenied),
-			Entry("a default refused for its own names under a Null Deny on the algorithm",
-				defaultRule("AES256", "", true), nil, null(algorithmKey), accessDenied),
-			Entry("a default that does not decode", []byte{1}, nil, null(algorithmKey), accessDenied),
-			Entry("a request's AES256 under a Null Deny on the algorithm", nil, []string{sseHeaderName, "AES256"}, null(algorithmKey), accessDenied),
-			Entry("a request's AES256 under a Deny of AES256", nil, []string{sseHeaderName, "AES256"}, equals(algorithmKey, "AES256"), badArgument("")),
-			Entry("a request's algorithm over the default's", defaultRule("aws:kms", "kid", false), []string{sseHeaderName, "AES256"},
-				equals(algorithmKey, "aws:kms"), badArgument("")),
+			Entry("a default of AES256 and no policy", aes(), nil, nil, storedInClear, badArgument("")),
+			Entry("a default of AES256 under a Null Deny on the algorithm", aes(), nil, null(algorithmKey), accessDenied, accessDenied),
+			Entry("a default of AES256 under a Deny of anything but AES256", aes(), nil, deny("StringNotEquals", algorithmKey, "AES256"), accessDenied, accessDenied),
+			Entry("a default of aws:kms under a Deny of anything but aws:kms", kms(), nil, deny("StringNotEquals", algorithmKey, "aws:kms"), accessDenied, accessDenied),
+			Entry("a default of aws:kms with a key id under a Deny of any other id", kms(), nil, deny("StringNotEquals", keyIDKey, "kid"), accessDenied, accessDenied),
+			Entry("a default of a key id without an algorithm under a Null Deny on the id", defaultRule("", "kid", false), nil, null(keyIDKey), accessDenied, accessDenied),
+			Entry("a default of a key id without an algorithm under a Null Deny on the algorithm", defaultRule("", "kid", false), nil, null(algorithmKey), accessDenied, accessDenied),
+			Entry("a default refused for its own names under a Null Deny on the algorithm", defaultRule("AES256", "", true), nil, null(algorithmKey), accessDenied, accessDenied),
+			Entry("a default that does not decode under a Null Deny on the algorithm", []byte{1}, nil, null(algorithmKey), accessDenied, accessDenied),
+			Entry("no default under a Null Deny on the algorithm", nil, nil, null(algorithmKey), accessDenied, accessDenied),
+			// These refuse an encryption, and the part has none.
+			Entry("a default of AES256 under a Deny of AES256", aes(), nil, deny("StringEquals", algorithmKey, "AES256"), storedInClear, badArgument("")),
+			Entry("a default of aws:kms with a key id under a Deny of the id", kms(), nil, deny("StringEquals", keyIDKey, "kid"), storedInClear, badArgument(msgRetrieve+"kid")),
+			Entry("a request's AES256 under a Null Deny on the algorithm", nil, []string{sseHeaderName, "AES256"}, null(algorithmKey), badArgument(""), accessDenied),
+			Entry("a request's aws:kms under a Null Deny on the algorithm", nil, []string{sseHeaderName, "aws:kms"}, null(algorithmKey), badArgument(msgKeyIDMissing), accessDenied),
+			Entry("a request's AES256 under a Deny of AES256", nil, []string{sseHeaderName, "AES256"}, deny("StringEquals", algorithmKey, "AES256"), accessDenied, badArgument("")),
+			Entry("a request's algorithm over the default's", kms(), []string{sseHeaderName, "AES256"}, deny("StringEquals", algorithmKey, "aws:kms"), badArgument(""), badArgument("")),
+			Entry("a request's name that asks for nothing under a Null Deny on the algorithm", aes(), []string{sseOtherHeader, "v"}, null(algorithmKey), accessDenied, accessDenied),
 		)
 
-		It("shows a query's algorithm to a CopyObject on no route", func(ctx SpecContext) {
+		// Squid's Null holds for an absent key whatever its value says.
+		It("leaves a Deny of any algorithm to what Null makes of an absent key, whatever the default", func(ctx SpecContext) {
+			for _, rel := range sseReleases {
+				for _, a := range followingWrites {
+					want := storedInClear
+					switch {
+					case rel < denc.Tentacle:
+						want = accessDenied
+					case a.name == copyWrite.name:
+						want = badArgument("")
+					}
+					w, id := followingWorld(ctx, rel, aes())
+					w.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: deny("Null", algorithmKey, "false")})
+					rec := a.send(w, op.RouteSigV4Header, w.alice, overTLS, id, "")
+					expectFollowed(ctx, w, a, id, rec, want, fmt.Sprintf("release %d, %s", rel, a.name))
+				}
+			}
+		})
+
+		DescribeTable("grants a part or a CopyObject nothing by the bucket's default",
+			func(ctx SpecContext, cond string, part, copied writeAnswer) {
+				for _, rel := range sseReleases {
+					for _, a := range followingWrites {
+						want := part
+						if a.name == copyWrite.name {
+							want = copied
+						}
+						w, id := followingWorld(ctx, rel, aes())
+						read := strings.Replace(statement("Allow", "bob", "{}"), "s3:PutObject", "s3:GetObject", 1)
+						w.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: document(read, statement("Allow", "bob", cond))})
+						rec := a.send(w, op.RouteSigV4Header, w.bob, overTLS, id, "")
+						expectFollowed(ctx, w, a, id, rec, want, fmt.Sprintf("release %d, %s", rel, a.name))
+					}
+				}
+			},
+			Entry("where an Allow asks for the default's algorithm", condition("StringEquals", algorithmKey, "AES256"), accessDenied, accessDenied),
+			Entry("where an Allow asks for no algorithm, which takes an unencrypted write", condition("Null", algorithmKey, "true"), storedInClear, badArgument("")),
+		)
+
+		// Every mode is refused whatever the policy says; one that requires
+		// encryption, and a request that names none, is refused first.
+		It("refuses a part of an encrypted upload that names nothing before the upload's mode does, whatever the default", func(ctx SpecContext) {
+			for _, rel := range sseReleases {
+				for _, a := range partWrites {
+					for mode, own := range map[string]string{
+						"SSE-KMS": msgRetrieve + "kid", "AES256": "Failed to retrieve the actual key",
+						"SSE-C-AES256": "Requests specifying Server Side Encryption with Customer provided keys must provide a valid encryption algorithm.",
+					} {
+						w := newWriteWorld(ctx, rel)
+						id := w.beganEncrypted(ctx, mode)
+						w.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: aes()})
+						why := fmt.Sprintf("release %d, %s, %s", rel, a.name, mode)
+						expectFollowed(ctx, w, a, id, a.send(w, op.RouteSigV4Header, w.alice, overTLS, id, ""), badArgument(own), why)
+						w.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: null(algorithmKey)})
+						expectFollowed(ctx, w, a, id, a.send(w, op.RouteSigV4Header, w.alice, overTLS, id, ""), accessDenied, why)
+					}
+				}
+			}
+		})
+
+		It("shows a query's algorithm to a part on the routes that sign it alone, and to a CopyObject on none", func(ctx SpecContext) {
 			for _, rel := range sseReleases {
 				for name, route := range allQueryRoutes() {
 					for _, a := range followingWrites {
 						w, id := followingWorld(ctx, rel, nil)
 						w.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: null(algorithmKey)})
+						want := accessDenied
+						if _, signed := signedQueryRoutes[name]; signed && a.name != copyWrite.name {
+							want = badArgument("")
+						}
 						rec := a.send(w, route, w.alice, overTLS, id, "x-amz-server-side-encryption=AES256")
-						expectFollowed(ctx, w, a, id, rec, accessDenied, fmt.Sprintf("release %d, %s, %s", rel, a.name, name))
+						expectFollowed(ctx, w, a, id, rec, want, fmt.Sprintf("release %d, %s, %s", rel, a.name, name))
 					}
 				}
 			}
 		})
+	})
+
+	// A part takes its encryption from its upload, so a name of its own never
+	// changes what an upload with a crypt mode answers it.
+	It("leaves a part that names an algorithm to the mode of the upload it goes into", func(ctx SpecContext) {
+		for _, rel := range sseReleases {
+			for _, a := range partWrites {
+				for mode, msg := range map[string]string{
+					"SSE-KMS": msgRetrieve + "kid", "AES256": "Failed to retrieve the actual key",
+					"SSE-C-AES256": "Requests specifying Server Side Encryption with Customer provided keys must provide a valid encryption algorithm.",
+				} {
+					for _, hdr := range [][]string{
+						nil, {sseHeaderName, "AES256"}, {sseHeaderName, "aws:kms", sseKMSKeyHeader, "k"}, {sseHeaderName, "ROT13"}, {sseHeaderName, "aws:kms", sseContextHeader, "%%%"},
+					} {
+						w := newWriteWorld(ctx, rel)
+						id := w.beganEncrypted(ctx, mode)
+						rec := a.send(w, op.RouteSigV4Header, w.alice, overTLS, id, "", hdr...)
+						expectFollowed(ctx, w, a, id, rec, badArgument(msg), fmt.Sprintf("release %d, %s, %s, %v", rel, a.name, mode, hdr))
+					}
+				}
+			}
+		}
+	})
+
+	// v20.2.6 takes a part and a completion that name AES256 past the Null Deny,
+	// into an upload that names nothing in a bucket without a default, and leaves
+	// an unencrypted object (docs/ceph-upstream-bugs.md, "radosgw passes an
+	// unencrypted part through a policy that requires encryption").
+	It("lets no part and no completion name an encryption its upload was created without, under a policy that requires one or none", func(ctx SpecContext) {
+		requiring := []byte(`{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":{"AWS":["arn:aws:iam:::user/alice"]},` +
+			`"Action":["s3:PutObject"],"Resource":["arn:aws:s3:::plain/*"],"Condition":{"Null":{"s3:x-amz-server-side-encryption":"true"}}}]}`)
+		for _, rel := range sseReleases {
+			for tls, origin := range transports {
+				for _, policy := range [][]byte{nil, requiring} {
+					for _, c := range []struct {
+						hdr  []string
+						part wanted
+					}{
+						{[]string{sseHeaderName, "AES256"}, unservedAES256},
+						{[]string{sseHeaderName, "aws:kms"}, unservedNoKeyID},
+						{[]string{sseHeaderName, "aws:kms", sseKMSKeyHeader, "k"}, unservedKey("k")},
+					} {
+						why := fmt.Sprintf("release %d, tls %t, policy %t, %v", rel, tls, policy != nil, c.hdr)
+						w := newWriteWorld(ctx, rel)
+						id := plainUploadWithPart(w)
+						before := w.parts(ctx, "k", id)
+						if policy != nil {
+							w.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: policy})
+						}
+						complete := func(hdr ...string) writeAnswer {
+							return answered(w.sendAllOn(op.RouteSigV4Header, w.alice, http.MethodPost, origin+"/plain/k?uploadId="+id, completion(md5Hex("x")), hdr...))
+						}
+						for _, a := range partWrites {
+							Expect(answered(a.send(w, op.RouteSigV4Header, w.alice, origin, id, "", c.hdr...))).To(Equal(c.part.at(rel, tls)), "%s: %s", a.name, why)
+							if policy != nil {
+								Expect(answered(a.send(w, op.RouteSigV4Header, w.alice, origin, id, ""))).To(Equal(accessDenied), "%s that names nothing: %s", a.name, why)
+							}
+						}
+						Expect(complete(c.hdr...)).To(Equal(notServed), "the completion: %s", why)
+						if policy != nil {
+							Expect(complete()).To(Equal(accessDenied), "a completion that names nothing: %s", why)
+						}
+						Expect(w.parts(ctx, "k", id)).To(Equal(before), why)
+						expectNotCompleted(ctx, w, id, rel)
+					}
+				}
+			}
+		}
+	})
+
+	It("answers a part of an upload that does not exist NoSuchUpload, whatever algorithm it names", func(ctx SpecContext) {
+		for _, rel := range sseReleases {
+			for _, a := range partWrites {
+				w, _ := followingWorld(ctx, rel, nil)
+				rec := a.send(w, op.RouteSigV4Header, w.alice, overTLS, "2~nope", "", sseHeaderName, "AES256")
+				Expect(answered(rec).Code).To(Equal("NoSuchUpload"), "release %d, %s", rel, a.name)
+			}
+		}
+	})
+
+	// An unranged copy of no byte decides nothing of its source, so the part's
+	// own name is all that refuses it.
+	It("refuses an UploadPartCopy of an empty source that names an algorithm, and stores one that names nothing", func(ctx SpecContext) {
+		copied := partWrites[1]
+		for _, rel := range sseReleases {
+			why := fmt.Sprintf("release %d", rel)
+			w, id := followingWorld(ctx, rel, nil)
+			w.put(ctx, "src", "", nil)
+			expectFollowed(ctx, w, copied, id, copied.send(w, op.RouteSigV4Header, w.alice, overTLS, id, "", sseHeaderName, "AES256"), badArgument(""), why)
+			expectFollowed(ctx, w, copied, id, copied.send(w, op.RouteSigV4Header, w.alice, overTLS, id, ""), storedInClear, why)
+		}
+	})
+
+	It("keeps an upload's other parts when it refuses one that names an algorithm", func(ctx SpecContext) {
+		for _, rel := range sseReleases {
+			for _, a := range partWrites {
+				w, id := followingWorld(ctx, rel, nil)
+				Expect(a.send(w, op.RouteSigV4Header, w.alice, overTLS, id, "").Code).To(Equal(200), "release %d, %s", rel, a.name)
+				before := w.parts(ctx, "k", id)
+				Expect(before).To(HaveLen(1))
+				Expect(answered(a.send(w, op.RouteSigV4Header, w.alice, overTLS, id, "", sseHeaderName, "AES256"))).To(Equal(badArgument("")))
+				Expect(w.parts(ctx, "k", id)).To(Equal(before), "release %d, %s", rel, a.name)
+			}
+		}
 	})
 
 	// v20.2.4 prepares a copy's encryption where it writes the destination

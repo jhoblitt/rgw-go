@@ -55,8 +55,8 @@ var completeEchoHeaders = []string{sseHeaderName, sseKMSKeyHeader, sseCAlgorithm
 // https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L4101 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L4575 at v20.2.4).
 // rgw-go encrypts nothing, so it refuses a completion that asks for
-// encryption 501, as it refuses every write that does, once the requester is
-// authorized and before anything is completed (docs/differences.md).
+// encryption 501, once the requester is authorized and before anything is
+// completed (docs/differences.md).
 var _ = Describe("a CompleteMultipartUpload that asks for encryption", func() {
 	DescribeTable("is refused 501 for an upload without a crypt mode on both releases, completing nothing and echoing nothing",
 		func(ctx SpecContext, query string, hdr []string) {

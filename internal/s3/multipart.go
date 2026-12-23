@@ -3,6 +3,7 @@ package s3
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -248,20 +249,48 @@ func (wr *objectWrites) uploadPart(ctx context.Context, w http.ResponseWriter, r
 	return nil
 }
 
+// partEncryption reads the encryption the request names into o, and refuses
+// names that do not go together and a customer's key. The rest of what they ask
+// for is the op's to refuse, as only a part of an upload without a crypt mode
+// is refused for it.
+//
+// r.CryptAttrs, which the policies' encryption keys come from, holds what the
+// request sends and not what the bucket's default fills, where radosgw's
+// get_params fills it for a part too
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L2620,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2773). A
+// part takes nothing from the default (op.Encryption.PartRefusal), so with the
+// default's algorithm in the keys a policy that denies a write without one
+// would let a part through to be stored in the clear (docs/differences.md, "A
+// part's encryption condition keys leave out the bucket's default encryption").
+func partEncryption(r *op.Request, o *op.UploadPart) error {
+	asked, sent := askedEncryption(r, true)
+	r.CryptAttrs = sent
+	if len(asked) == 0 {
+		return nil
+	}
+	enc, err := op.EncryptionDefaults(r, asked)
+	if err != nil {
+		return err
+	}
+	if refusal := enc.RequestRefusal(); errors.Is(refusal, op.ErrNotImplemented) {
+		return refusal
+	}
+	o.Encryption = &enc
+	return nil
+}
+
 // uploadPartParams is the part of RGWPutObj_ObjStore_S3::get_params for a
 // part
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_s3.cc#L2597-L2704,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2758-L2865)
 // that reads the request alone, in its order, with the refusal
 // putObjectParams makes beside it: a body without a Content-Length that is
-// not chunked is MissingContentLength; a request that asks for encryption,
-// by a header or by the query, is refused, and names that do not go together
-// are (readEncryption); an encryption header sent with no value is the
-// op's to refuse (op.UploadPart.EmptyEncryption), as only an upload without
-// a crypt mode is refused for it; an ACL header is refused, whatever its
-// value (refuseACLHeaders); x-amz-tagging, refused as requestTags
-// refuses it, whose tags it returns; the object-lock headers'
-// retention and legal hold (objectLockHeaders), which it returns; and
+// not chunked is MissingContentLength; encryption names that do not go
+// together are refused, and so is a customer's key (partEncryption); an ACL
+// header is refused, whatever its value (refuseACLHeaders); x-amz-tagging,
+// refused as requestTags refuses it, whose tags it returns; the object-lock
+// headers' retention and legal hold (objectLockHeaders), which it returns; and
 // partNumber (partNumberArg), which refuses an empty or absent one beside an
 // upload id, and is InvalidArgument below 1 or above
 // rgw_multipart_part_upload_limit, whose default is Amazon S3's 10,000.
@@ -272,11 +301,9 @@ func uploadPartParams(r *op.Request, o *op.UploadPart) (*tags.Set, requestLock, 
 	if r.ContentLength == 0 && r.Header.Get("Content-Length") == "" {
 		return nil, requestLock{}, op.ErrMissingContentLength
 	}
-	c, cerr := readEncryption(r, true)
-	if cerr != nil {
-		return nil, requestLock{}, cerr
+	if err := partEncryption(r, o); err != nil {
+		return nil, requestLock{}, err
 	}
-	o.EmptyEncryption = c.emptyRefusal()
 	if err := refuseACLHeaders(r.Header); err != nil {
 		return nil, requestLock{}, err
 	}
