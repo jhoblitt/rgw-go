@@ -3382,6 +3382,77 @@ Found with F66. The first two cases were run on the emulator on both releases.
 - **Exclusions and registry:** `docs/differences.md`.
 - **Depends on:** F63 and F65 merged, which change the same files. **PR:** one. **Brief:** about 20 lines.
 
+### Task F68: op, a bucket created as its user is suspended is suspended too
+
+Found on 2026-12-23 by F65's review, and run on the emulator on both releases.
+
+- **Layer:** op. **Cluster:** no.
+- **Files:** the driver's `CreateBucket` (`internal/driver/bucketops.go`); the op's (`internal/op/bucketops.go`); a
+  read of a user past the cache on `op.UserStore`, with memstore and opfakes; `UnlinkGoneBucket`
+  (`internal/driver/bucketadmin.go`); their specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: what a suspended user leaves for others to use. Adversarial review applies.
+- **Why.** A user is judged at authentication, and a CreateBucket reads its body after it. A create whose body
+  ends after the suspension has answered makes a bucket that is not suspended. With a public ACL anyone writes
+  and reads it, the user without a key included, until the suspension is sent again.
+- **Why, the unlisted bucket.** A client that disconnects between CreateBucket's write of the entry point and its
+  write of the owner's list leaves a live bucket in no list. No suspension reaches it, sent before or after, and
+  ListBuckets does not show it. With a public ACL an anonymous PUT still answers 200 after two suspensions that
+  answered 200. This is rgw-go's own and older than F65; F65's second review reproduced it on the emulator on both
+  releases, over a real HTTP server with the gap held open. By reading, radosgw does not stop on a disconnect,
+  only when the process dies.
+- **Other requests that outlive a suspension the same way** (run on Squid, the body held until the suspension had
+  answered):
+  - a PUT of an object, a PUT of an object's tags and a DeleteObjects are done, in the user's own bucket and in
+    another owner's. Each is one request's worth, on a bucket that is then closed or not the user's;
+  - a change of settings (tags, ACL, policy) is refused in the user's own bucket, 403 UserSuspended, as the bucket
+    is judged after the body. In another owner's bucket that lets the user in, an account's included, it is done:
+    a policy written so opens that bucket to others and stays.
+  - By reading: a CompleteMultipartUpload and an UploadPart as the object PUT; an admin API metadata put of a
+    user with that cap, whose body is read after the same check.
+- **Behaviour, the first pull request:** from the write of the entry point on, that write included, a create runs
+  past its client's disconnect: the list's write, the look at the entry point after it and the undoing of a failed
+  link. The read of the user and the suspending write of the second pull request run so too, or a disconnect
+  would cut them off. A gateway that dies there still leaves the bucket unlisted, as radosgw does.
+- **Behaviour, the second pull request:**
+  1. After a create has written the owner's list, it reads its user past the cache, and suspends the new bucket
+     when the user is suspended. F65 writes the user before it walks the list, so either the walk finds the
+     bucket or the create finds the suspension. The order in the create binds: list first, then the user.
+  2. The create then answers 403 UserSuspended. The bucket stays, suspended, and an enable of the user reaches it.
+  3. A user who cannot be read leaves the bucket suspended and fails the create.
+  4. An account's bucket is left alone, as a suspension leaves it.
+  5. A change of settings judges the user again, from the cache, after its body is read. An object write does
+     not: it would cost each one a look, and leaves nothing open.
+  6. A create costs one read more, of the user.
+  7. The suspending write can lose to the suspension's walk, which writes the same bucket. The create then reads
+     the bucket again and retries, and leaves one that is already suspended, or no longer the user's, as it is.
+  8. An enable that has passed the bucket's place in the list, or read the list before the create wrote it, and has
+     not yet written the user, leaves the new bucket suspended under an enabled user. It fails closed; the enable
+     sent again clears it. `docs/differences.md` says so.
+  9. A create of a bucket the user already has is judged when it writes the list, as it does for a bucket the list
+     lacks, which no walk has reached. One that finds the entry there writes nothing, and is not judged: the walk
+     finds that bucket.
+  10. `UnlinkGoneBucket` looks at the name once more, past the cache, after it has taken the entry off. A bucket
+      that loads and is the owner's gets its entry back, and the unlink answers as for a bucket that is there. That
+      covers a rename or a failed delete that ran meanwhile and has ended. One still running is not covered, and
+      the text on it in `docs/differences.md` stays. Drop this one if it takes more than a few lines and a spec.
+- **Specs, the first pull request:** on both releases, the client gone at the entry point's write and at each step
+  after it, over a real HTTP server for the first: the bucket is in the owner's list, a suspension reaches it, and
+  an anonymous PUT under a public ACL is then refused. Deliberate break: the request's own context at the list's
+  write.
+- **Specs, the second:** on both releases: the create's body held over a suspension; the suspension landing at
+  each read and write of the create; one of an account's user; the user's read failing; a suspended and enabled user; a policy of
+  another owner's bucket held over the suspension; the read counts; the client gone at the user's read and at the
+  suspending write; the suspending write losing to the walk's; an enable at each step of the create; a create of
+  the user's own bucket, listed and unlisted; a rename and a failed delete between `UnlinkGoneBucket`'s read of the
+  name and its write. Deliberate breaks: the user read before the list is written; read through the cache; no
+  retry of the suspending write.
+- **s3-tests (PP-19):** none: the state needs an administrator's request inside the client's.
+- **Exclusions and registry:** `docs/differences.md`, "A user is suspended whatever the user's bucket list names";
+  the registry's "radosgw lets a CreateBucket under way outlive its user's suspension".
+- **Depends on:** F65 merged, whose order it rests on; not beside F67, which adds the same read. The first
+  pull request depends on nothing. **PR:** two: the create that outlives its client first, on its own, then the
+  rest. **Brief:** about 30 lines.
+
 ## Order
 
 | Wave | Tasks | Waits for |
@@ -3410,6 +3481,7 @@ Found with F66. The first two cases were run on the emulator on both releases.
 | late sweep, next | F66 | nothing |
 | late sweep | F65 | F57 merged; not beside F64, which changes the same files |
 | late sweep | F67 | F63 and F65 merged, which change the same files |
+| late sweep | F68, two pull requests | the first nothing; the second F65 merged, whose order it rests on, and not beside F67, which adds the same read |
 
 F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
 controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so
@@ -3436,8 +3508,8 @@ it changes no answer.
 F62 and F63 were numbered on 2026-12-22 from F48's, and get it too.
 F64 and F65 were numbered on 2026-12-23 from F57's
 second review: F64 gets the standard review, F65 adversarial review. F66 and
-F67 were numbered the same day from F64's search, and get adversarial review. F60 is not
-used.
+F67 were numbered the same day from F64's search, and F68 from F65's review; all three
+get adversarial review. F60 is not used.
 
 ## Defects
 

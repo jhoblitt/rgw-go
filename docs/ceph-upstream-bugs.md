@@ -304,6 +304,7 @@ its checks against the source at a named tag.
 | [radosgw's bucket delete and user purge orphan the objects of a bucket with no zonegroup id](#radosgws-bucket-delete-and-user-purge-orphan-the-objects-of-a-bucket-with-no-zonegroup-id) | pending | pending | ✓ |
 | [radosgw's user suspension and account adoption act on another owner's bucket through a stale list entry](#radosgws-user-suspension-and-account-adoption-act-on-another-owners-bucket-through-a-stale-list-entry) | [#83804](https://tracker.ceph.com/issues/83804) | [ceph/ceph#74611](https://github.com/ceph/ceph/pull/74611) | ✓ |
 | [radosgw cannot suspend a user whose bucket list names a bucket that is gone](#radosgw-cannot-suspend-a-user-whose-bucket-list-names-a-bucket-that-is-gone) | [#83804](https://tracker.ceph.com/issues/83804) | [ceph/ceph#74611](https://github.com/ceph/ceph/pull/74611) | ✓ |
+| [radosgw lets a CreateBucket under way outlive its user's suspension](#radosgw-lets-a-createbucket-under-way-outlive-its-users-suspension) | none | none | ✓ |
 | [radosgw's bucket unlink judges the bucket's owner on a cached entry point](#radosgws-bucket-unlink-judges-the-buckets-owner-on-a-cached-entry-point) | none | none | ✓ |
 | [radosgw's bucket delete removes a bucket that changed hands since its permission check](#radosgws-bucket-delete-removes-a-bucket-that-changed-hands-since-its-permission-check) | none | none | ✓ |
 | [radosgw's x-amz-expiration reports a NoncurrentVersionExpiration rule](#radosgws-x-amz-expiration-reports-a-noncurrentversionexpiration-rule) | [#77564](https://tracker.ceph.com/issues/77564) | [ceph/ceph#69642](https://github.com/ceph/ceph/pull/69642), [ceph/ceph#70493](https://github.com/ceph/ceph/pull/70493), [ceph/ceph#70494](https://github.com/ceph/ceph/pull/70494) |  |
@@ -16322,6 +16323,40 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#75297](https://github.com/ceph/ceph/pull/75297), open, leaves the
   suspension as it is.
 - **Found:** the second review of plan task F57, 2026-12-23.
+
+## radosgw lets a CreateBucket under way outlive its user's suspension
+
+- **Kind:** possible security defect, unfixed at v19.2.7 and v20.2.4: a suspended
+  user gets a new bucket that is not suspended. Unreproduced on radosgw: derived from
+  the source. rgw-go has it too, run on the emulator.
+- **Evidence:**
+  - The user's suspension is checked once, after authentication and before the op
+    runs
+    ([rgw_process.cc:372-376](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_process.cc#L372-L376),
+    [rgw_process.cc:374-378](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_process.cc#L374-L378)).
+  - `RGWCreateBucket::execute` then reads the body, and creates the bucket without
+    another look at the user
+    ([rgw_op.cc:3460](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3460),
+    [rgw_op.cc:3640](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3640),
+    [rgw_op.cc:3688](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L3688),
+    [rgw_op.cc:3868](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L3868)).
+  - The suspension flags the buckets the user's list holds as it runs
+    ([rgw_user.cc:2098-2133](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_user.cc#L2098-L2133),
+    [rgw_user.cc:2104-2139](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L2104-L2139)).
+- **Trigger:** the user starts a CreateBucket with `x-amz-acl: public-read-write`
+  and a body, and holds the body back until the suspension has answered.
+- **Impact:** anyone, the user without a key included, writes and reads objects in
+  the bucket, until an administrator sends the suspension again. Each request held
+  open gives one more bucket.
+- **Releases:** v19.2.7 and v20.2.4.
+- **rgw-go:** the same. Plan task F68 has the create read the user again after it has
+  written the owner's list, and suspend the bucket. `docs/differences.md`, "A user is
+  suspended whatever the user's bucket list names", states it.
+- **Upstream:** no issue or pull request. A search of tracker.ceph.com and of
+  ceph/ceph's pull requests on 2026-12-23, by the operation and by
+  `set_buckets_enabled`, found
+  [#79320](https://tracker.ceph.com/issues/79320), on the buckets of an account's
+  suspended root user, as the nearest.
 
 ## radosgw's bucket unlink judges the bucket's owner on a cached entry point
 
