@@ -4989,8 +4989,8 @@ V43's review confirmed it on main (411e4910a9d) on both releases, against the cl
   - **The end state:** W answers NoSuchKey, or 503. Its data is on the OLH head with no index entry and no
     record, so no listing and no pass finds it, and a bucket delete leaves it behind.
   - A completion compares nothing, so one of a removal that ended before W can take W's entry. V43 stopped the
-    pass from sending a removal of null data that is gone; requests, and a pass over a named version's record
-    whose log also names the null version, still do.
+    pass from sending a removal of null data that its read of the head found gone, whichever version's record it
+    acts on; a request's own replay still sends one, as radosgw's does.
   - No acknowledged write is lost: W answered an error.
 - **Decision:** the index completion of a removal of the null version's data compares the entry, as V43's
   `completeStopped` does. A refused compare reads the entry and then the head: null data there is a later
@@ -5008,12 +5008,72 @@ V43's review confirmed it on main (411e4910a9d) on both releases, against the cl
 - **Seams:** none new. The key's shard may be resharded between the read and the completion: the guarded write
   reads the entry again there.
 - **Specs:** on both releases: the schedule above; the one where both replays read the data first and the second
-  is refused and cancels, if it is confirmed; a named version's record with the null removal logged beside its own. V43's schedule
+  is refused and cancels, if it is confirmed. V43's schedule
   family, W+D+Q+G, 6000 seeds, with no STORED-NOT-LISTED.
 - **s3-tests (PP-19):** none: the race needs steps held apart.
 - **Exclusions and registry:** the #80894 entry's rgw-go line; a radosgw replay's completion compares nothing and
   can still take the entry, stated in `docs/differences.md`.
 - **Depends on:** V43, merged. **PR:** one. **Brief:** about 25 lines.
+
+### Task V46: a null write whose version a delete took can be listed, current, over no data
+
+V43's schedules found it and V43's review confirmed it, on main (35cd8193531) and on V43 alike, on both
+releases, against the emulator.
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `internal/driver/put_versioned.go` (`linkNull`), `internal/driver/olh.go` (`setOLH`'s compares,
+  `versionTaken`), `internal/driver/put_null_link_test.go`; `docs/differences.md`.
+- **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
+- **Why:**
+  - **The schedule.** A null write W has its data on the head and its index entry completed. A replay takes
+    that data and the entry. W reads the entry, finds none, and links with no compare, expecting the class's
+    ENOENT, which `versionTaken` turns into success. Before that link lands, a replay that still holds the
+    removal in the log it read prepares a DEL over the head without data, and the class writes a placeholder
+    entry for it. W's link lands on the placeholder, and the DEL's completion removes it.
+  - **Who sends the late DEL:** a second reader's replay of the same removal, a lifecycle pass's among them
+    when its read of the head found the data (arm W+D+Q+G, seed 960), or one DELETE of `null` whose log holds
+    two null removals, an earlier stopped delete's and its own (arm W+N, about 2 schedules in 100).
+  - **The end state:** W answers 200. The null version is listed, current, and a GET of the key answers 200
+    with size 0. Later passes leave it: it is listed, so nothing records it. The next null write or delete of
+    the key replaces it.
+  - No acknowledged write is lost to anything but a delete. What is wrong is the listing and the GET.
+- **Decision:** two changes, neither enough alone.
+  - The link of a write that read its entry as gone compares that entry as absent, in the link's own op: an
+    empty value, which the OSD gives a missing key (`writeDamaged` compares one so). The key compared is the
+    one the read ended at: the plain key, or, where that holds the version marker, the null data key behind
+    it. A plain key compared as absent also refuses a marker written since. It costs no read and no write.
+  - The refused round reads the placeholder and gives way to it at once, with no wait, and `versionTaken`
+    answers false today because an entry is there: W would answer 503 for a version a delete took. W keeps
+    its 200, since both were acknowledged and the delete came after. So `versionTaken` accepts the placeholder
+    as it accepts no entry.
+  - **What that needs to be safe.** A placeholder says less than no entry does: a prepare writes one for any
+    op, over data as well as over none. So behind a placeholder the head decides, read after the entry, and
+    only a head that holds no null data counts as taken. A write tag that is not W's is not enough there: a
+    fence and an attribute write both move the tag over W's own data, and a later null write whose ADD is
+    pending leaves a placeholder over its own; those keep the 503. A null delete marker's entry, which the
+    class writes as not existing too, is told apart by its flag, as `linkEntry` does. A head that cannot be
+    read proves nothing.
+  - Rejected: relying on V45, whose replays send no removal when the data is gone and another's DEL is
+    pending: here none is pending. Rejected: 503 for W, which has the client send again a write that a later
+    delete had removed.
+- **Behaviour:**
+  1. No schedule of rgw-go's null writes, deletes and replays leaves the null version listed over a head
+     without null data.
+  2. W, its version taken, answers 200 with nothing linked and nothing recorded, whether its entry is gone or a
+     placeholder, and its pending attr is canceled.
+  3. An entry gone while the head still holds the write keeps its answer, 404 NoSuchKey. A placeholder over a
+     head with null data keeps its 503.
+  4. A null write that nothing races sends the same reads and writes as before.
+- **Seams:** the olhLink given to `setOLH` can name an entry compared as absent, by its key.
+- **Specs:** on both releases: a replay's prepare over the dataless head just before W's link, from a second
+  reader and from a DELETE whose log holds two null removals, on a plain key and on one with a version marker;
+  all fail on main. A placeholder over a head whose tag a fence moved, and over a later null write's data: 503.
+  V43's schedule family, arms W+N, X+N and W+D+Q+G, 6000 seeds, with no LISTED-NO-DATA.
+- **s3-tests (PP-19):** none: the race needs steps held apart.
+- **Exclusions and registry:** `docs/differences.md`: the paragraph "One schedule of rgw-go's own still ends
+  listed over no data" goes. radosgw's own link and removal still reach the state, as that entry says.
+- **Depends on:** V43, merged; after V45, which changes `olh.go` and the same specs. **PR:** one.
+  **Brief:** about 25 lines.
 
 ## Order
 
@@ -5039,8 +5099,8 @@ recordings land one at a time through the controller.
 | after V25 | V33, V34, V35 | V25, whose read, wait, compare list and record V33 uses, whose entry read, compare and give-way record V34's link carries, and whose rule that a record keeps its OLH tag V35's placement rests on |
 | late | V36 | V25 merged |
 | after V32 | V41, then V38, then V37, then V39; V42 beside them | V32 merged, whose refusal, purge-scoped reference and differences entry the four change |
-| after V33 | V40, V43 | V33 merged; V43 also V32, whose completion reads the current version for the replay V43 may make needless |
-| after V43 | V45; V44 at once, waiting on nothing | V43 merged, whose guarded completion V45 extends; V44 mends a write lost on main |
+| after V33 | V40, V43 | V33 merged; V43 also V32, whose completion reads the current version for a replay V43 found it still needs |
+| after V43 | V45, then V46; V44 at once, waiting on nothing | V43 merged, whose guarded completion V45 extends and whose schedules V46 uses; V46 changes `internal/driver/olh.go` as V45 does; V44 mends a write lost on main |
 
 - V41, V38 and V37 all change the purge (`internal/driver/purge.go`) and the reference form V32
   leaves, so they merge one after the other in that order: V41 settles where the reference may be
