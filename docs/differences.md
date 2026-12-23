@@ -8365,6 +8365,19 @@ rgw-go does the following.
   CopyObject and CreateMultipartUpload, for which v21.1.2 checks no block,
   answer the 400.
 
+  `docs/ceph-upstream-bugs.md` has these five as "[v21 leaves the writer
+  FULL_CONTROL of an object it gives the bucket's
+  owner](ceph-upstream-bugs.md#v21-leaves-the-writer-full_control-of-an-object-it-gives-the-buckets-owner)",
+  "[v21 stores a grant header's ACL under
+  BucketOwnerEnforced](ceph-upstream-bugs.md#v21-stores-a-grant-headers-acl-under-bucketownerenforced)",
+  "[v21 completes an upload begun before BucketOwnerEnforced with its
+  writer's
+  ACL](ceph-upstream-bugs.md#v21-completes-an-upload-begun-before-bucketownerenforced-with-its-writers-acl)",
+  "[v21 refuses PutObjectAcl's bucket-owner-full-control under
+  BucketOwnerPreferred](ceph-upstream-bugs.md#v21-refuses-putobjectacls-bucket-owner-full-control-under-bucketownerpreferred)"
+  and "[v21's listing names the writer of an object the bucket's owner
+  owns](ceph-upstream-bugs.md#v21s-listing-names-the-writer-of-an-object-the-buckets-owner-owns)".
+
   A floor radosgw serving the same bucket enforces none of this: it reads no
   setting, so through it every stored ACL still grants, and the bucket's
   owner is refused an object whose ACL does not grant to it. An object rgw-go
