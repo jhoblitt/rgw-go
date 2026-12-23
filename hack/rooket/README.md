@@ -830,7 +830,8 @@ of `make s3tests` first sets the LC mode `LC` names, `off` by default (see
 "Lifecycle runs").
 
 `run.sh` creates the s3-tests users with `radosgw-admin`, with fixed keys so
-that every run writes the same conf: `s3tests-main`, `s3tests-alt`,
+that every run writes the same conf: `s3tests-main` with its subuser
+`s3tests-main:read`, which holds `read` access, `s3tests-alt`,
 `s3tt$s3tests-tenant`, `s3tests-iam` with the `user-policy`, `roles` and
 `oidc-provider` caps, and `s3tests-root1` and `s3tests-root2`, the roots of
 the accounts `RGW11111111111111111` and `RGW22222222222222222`. They stay for
