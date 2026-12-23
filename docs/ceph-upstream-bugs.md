@@ -37695,9 +37695,17 @@ Every new entry adds its row to this table, in document order.
   tracker's full-text search for "Invalid interpolation", checked against a
   known issue ("NotEquals multiple values", #73146), returned nothing about
   the refusal. The one related pull request,
-  [ceph/ceph#44434](https://github.com/ceph/ceph/pull/44434), open, adds
-  the substitution of a variable inside a value and of defaults at
-  evaluation, and leaves the parser's check as it is.
+  [ceph/ceph#44434](https://github.com/ceph/ceph/pull/44434), adds the
+  substitution of a variable inside a value and of defaults at evaluation,
+  and leaves the parser's check as it is. It was closed for inactivity on
+  2026-12-14, unmerged. At its last commit, d7480c96ab3, it builds each
+  value whole and holds all of a condition's at once, so a policy that names
+  one variable many times would cost radosgw the policy's length times the
+  request value's, in memory, for each evaluation (read, not run). v19.2.7
+  and v20.2.4 do not: they read a variable only where it is the whole value,
+  and copy the request's values for its key once for each condition
+  ([rgw_iam_policy.cc:871-879](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L871-L879),
+  [rgw_iam_policy.cc:891-899](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L891-L899)).
 - **Found:** phase 2 task S9's adversarial review, 2026-11-15, probing a
   Deny's policy variables through the parser; derived from the source, not
   reproduced on radosgw.
