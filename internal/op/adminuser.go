@@ -754,12 +754,31 @@ func eachOwnerBucket(ctx context.Context, env *Env, owner meta.Owner, fn func([]
 // every bucket of the page gets BUCKET_SUSPENDED set or cleared, a bucket
 // that fails is logged and skipped, and a page with a failure ends the
 // listing with the last failure.
+//
+// A bucket whose instance and entry point both name another owner is left as it
+// is, where radosgw judges no owner: a rename or a link of radosgw's that stopped
+// can leave the entry in the list of a user who no longer has the bucket. One
+// that either names uid for is changed, as radosgw leaves the two apart as well.
+// The store's cache can still name the old owner of a bucket just given to uid, so
+// a bucket is left only on a record read past it.
 func suspendBuckets(ctx context.Context, env *Env, uid meta.UserID, suspended bool) error {
+	user := meta.UserOwner(uid).String()
+	foreign := func(rec *BucketRecord) bool {
+		return rec.Info.Owner.String() != user && rec.EntryPoint.Owner.String() != user
+	}
 	return eachUserBucket(ctx, env, uid, func(ents []meta.BucketEnt) error {
 		var last error
 		for i := range ents {
 			ent := &ents[i]
 			rec, err := env.Buckets.GetBucket(ctx, ent.Bucket.Tenant, ent.Bucket.Name)
+			if err == nil && foreign(rec) {
+				rec, err = env.Buckets.GetBucketUncached(ctx, ent.Bucket.Tenant, ent.Bucket.Name)
+			}
+			if err == nil && foreign(rec) {
+				slog.WarnContext(ctx, "the user's bucket list names a bucket another owner holds, leaving its suspension",
+					slog.String("bucket", ent.Bucket.Name))
+				continue
+			}
 			if err == nil {
 				if suspended {
 					rec.Info.Flags |= meta.BucketSuspended

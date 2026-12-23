@@ -1634,16 +1634,12 @@ var _ = Describe("BucketAdminStore", func() {
 					completed(ctx, id)
 					Expect(loaded(ctx, "dst").Info.RequesterPays).To(BeFalse())
 				})
-				It("refuses a retry after an ACL set through the new name and set back, though the names then hold the same ACL", func(ctx SpecContext) {
+				It("completes a retry after an ACL set through the new name and set back, as the names then hold the same ACL", func(ctx SpecContext) {
 					id := failAtLink(ctx)
 					failPastMark(ctx, id)
 					base := loaded(ctx, "dst").Attrs[meta.AttrACL]
 					writeVia(ctx, "dst", meta.AttrACL, string(ownersACL()))
 					writeVia(ctx, "dst", meta.AttrACL, string(base))
-					refusedRetry(ctx, id, "src")
-					Expect(loaded(ctx, "dst").Attrs).To(HaveKeyWithValue(meta.AttrACL, base), "the ACL set back through dst")
-
-					both(func(name string) { writeVia(ctx, name, meta.AttrACL, string(base)) })
 					Expect(retryVia(ctx, "src")).To(Succeed())
 					completed(ctx, id)
 					Expect(loaded(ctx, "dst").Attrs).To(HaveKeyWithValue(meta.AttrACL, base))
@@ -1720,7 +1716,7 @@ var _ = Describe("BucketAdminStore", func() {
 				})
 			})
 			Describe("with concurrent retries", func() {
-				It("refuses a retry after two concurrent retries each left one name, writing nothing, until the names are reconciled", func(ctx SpecContext) {
+				It("completes a retry after two concurrent retries each left one name, holding the same configuration", func(ctx SpecContext) {
 					id := failAtLink(ctx)
 					srcInst := meta.BucketID{Name: "src", ID: id}.InstanceOID()
 					dstInst := meta.BucketID{Name: "dst", ID: id}.InstanceOID()
@@ -1760,11 +1756,8 @@ var _ = Describe("BucketAdminStore", func() {
 					Expect(errA).To(MatchError(op.ErrRequestTimedOut), "A failed past its copy")
 					Expect(errB).To(MatchError(op.ErrConcurrentModification), "B's copy met A's")
 
-					refusedRetry(ctx, id, "src")
-					both(func(name string) { writeVia(ctx, name, op.AttrIAMPolicy, `{"agreed":1}`) })
 					Expect(retryVia(ctx, "src")).To(Succeed())
 					completed(ctx, id)
-					Expect(loaded(ctx, "dst").Attrs).To(HaveKeyWithValue(op.AttrIAMPolicy, []byte(`{"agreed":1}`)))
 				})
 				It("refuses a concurrent retry and the next after a write through the old name between them, keeping the write", func(ctx SpecContext) {
 					id := failAtLink(ctx)
@@ -1850,13 +1843,10 @@ var _ = Describe("BucketAdminStore", func() {
 					completed(ctx, id)
 					Expect(loaded(ctx, "dst").Attrs).To(HaveKeyWithValue(op.AttrIAMPolicy, []byte(`{"old":1}`)))
 				})
-				It("refuses a retry after a policy through the new name set back, though the names then hold the same configuration", func(ctx SpecContext) {
+				It("completes a retry after a policy through the new name set back, as the names then hold the same configuration", func(ctx SpecContext) {
 					id := failAfterCopyAgain(ctx)
 					writeVia(ctx, "dst", op.AttrIAMPolicy, `{"x":1}`)
 					writeVia(ctx, "dst", op.AttrIAMPolicy, `{"old":1}`)
-					refusedRetry(ctx, id, "src")
-
-					both(func(name string) { writeVia(ctx, name, op.AttrIAMPolicy, `{"old":1}`) })
 					Expect(retryVia(ctx, "src")).To(Succeed())
 					completed(ctx, id)
 					Expect(loaded(ctx, "dst").Attrs).To(HaveKeyWithValue(op.AttrIAMPolicy, []byte(`{"old":1}`)))

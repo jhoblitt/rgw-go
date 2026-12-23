@@ -87,9 +87,22 @@ func (s *Store) nameLoads(ctx context.Context, o *meta.BucketID, id string) (boo
 // when that cannot be told. An instance no entry point loads does not refuse
 // it, so that a link gives up a rename that stopped before its entry point.
 func (s *Store) refuseSecondName(ctx context.Context, b, dst meta.BucketID) error {
+	o, err := s.secondName(ctx, b, dst)
+	if err != nil {
+		return err
+	}
+	if o != nil {
+		return fmt.Errorf("bucket %s is also loaded by %s: %w", b.Key(), o.Key(), op.ErrNamedElsewhere)
+	}
+	return nil
+}
+
+// secondName is the name refuseSecondName finds, nil for none, and
+// op.ErrNamedElsewhere when it cannot be told.
+func (s *Store) secondName(ctx context.Context, b, dst meta.BucketID) (*meta.BucketID, error) {
 	others, err := s.otherNames(ctx, b)
 	if err != nil {
-		return fmt.Errorf("%w: %w", op.ErrNamedElsewhere, err)
+		return nil, fmt.Errorf("%w: %w", op.ErrNamedElsewhere, err)
 	}
 	for i := range others {
 		o := &others[i]
@@ -98,13 +111,13 @@ func (s *Store) refuseSecondName(ctx context.Context, b, dst meta.BucketID) erro
 		}
 		loads, err := s.nameLoads(ctx, o, b.ID)
 		if err != nil {
-			return fmt.Errorf("%w: reading the entry point of %s: %w", op.ErrNamedElsewhere, o.Key(), err)
+			return nil, fmt.Errorf("%w: reading the entry point of %s: %w", op.ErrNamedElsewhere, o.Key(), err)
 		}
 		if loads {
-			return fmt.Errorf("bucket %s is also loaded by %s: %w", b.Key(), o.Key(), op.ErrNamedElsewhere)
+			return o, nil
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 // restoreEntry links b to owner unless owner's list names it already, and

@@ -212,11 +212,14 @@ func (f *removalFixture) owners(ctx context.Context) (instance, entryPoint strin
 }
 
 // lists is the users whose bucket lists name b.
-func (f *removalFixture) lists() []string {
+func (f *removalFixture) lists() []string { return f.listing("b") }
+
+// listing are the owners whose lists name the bucket under name.
+func (f *removalFixture) listing(name string) []string {
 	lists := []string{}
 	for _, owner := range []meta.Owner{aliceOwner, bobOwner, carolOwner} {
 		pool, oid := driver.OwnerBucketsObj(f.s, owner)
-		if o := f.c.Object(pool.Name, pool.NS, oid); o != nil && len(o.Omap["b"]) > 0 {
+		if o := f.c.Object(pool.Name, pool.NS, oid); o != nil && len(o.Omap[name]) > 0 {
 			lists = append(lists, owner.String())
 		}
 	}

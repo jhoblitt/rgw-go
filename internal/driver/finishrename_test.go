@@ -85,7 +85,7 @@ func (f *removalFixture) told(ctx context.Context, err error, logged int) string
 	Expect(doc.Code).To(Equal("ConcurrentModification"))
 	Expect(doc.Message).NotTo(BeEmpty())
 	log := f.logs.String()[logged:]
-	Expect(strings.Count(log, "refused a link that would finish")).To(Equal(1), log)
+	Expect(strings.Count(log, "refused a bucket link")).To(Equal(1), log)
 	Expect(log).To(ContainSubstring(doc.Message))
 	return doc.Message
 }
@@ -98,8 +98,7 @@ func (f *removalFixture) finished(ctx context.Context, old *op.BucketRecord, n i
 	Expect(f.c.Object(rookMetaPool, rookRoot, "b")).To(BeNil(), "the old entry point")
 	Expect(f.c.Object(rookMetaPool, rookRoot, old.Info.Bucket.InstanceOID())).To(BeNil(), "the old instance")
 	Expect(f.lists()).To(BeEmpty(), "the lists that name b")
-	pool, oid := driver.OwnerBucketsObj(f.s, bobOwner)
-	Expect(f.c.Object(pool.Name, pool.NS, oid).Omap).To(HaveKey("c"))
+	Expect(f.listing("c")).To(Equal([]string{"bob"}), "the lists that name c")
 	rec, err := f.other.GetBucketUncached(ctx, "", "c")
 	Expect(err).NotTo(HaveOccurred())
 	Expect(rec.EntryPoint.Owner).To(Equal(bobOwner))
@@ -434,7 +433,7 @@ var refusable = map[string]unfinished{
 		f.unversion(c.Info.Bucket)
 	}},
 	"a removal by the new name under way": {stop: newNameWritten, change: func(ctx context.Context, f *removalFixture) {
-		f.claimNew(ctx, time.Now())
+		f.claimBy(ctx, "c", time.Now())
 	}},
 }
 
@@ -722,12 +721,9 @@ var _ = Describe("a link that finishes a rename radosgw left half done", func() 
 				Expect(f.link(ctx, "bob", "b", "c")).NotTo(Succeed())
 				f.ops.stops.Store(false)
 				f.radosgwLinkNew(ctx, carolOwner)
-				Expect(f.refusedLink(ctx)).To(HaveSuffix("finish the rename of b to c with radosgw for carol, who has c now, then link bucket c to bob, without a new name" +
-					", twice: the first link keeps the ACL of carol and the second replaces it"))
+				Expect(f.refusedLink(ctx)).To(HaveSuffix("finish the rename of b to c with radosgw for carol, who has c now, then link bucket c to bob, without a new name"))
 				Expect(f.link(ctx, "bob", "c", "")).To(MatchError(op.ErrConcurrentModification), "the way out of an unlink")
 				f.radosgwRetry(ctx, carolOwner)
-				Expect(f.link(ctx, "bob", "c", "")).To(Succeed())
-				hasACL(attrsWithACL(carolOwner)[meta.AttrACL])(f.finished(ctx, rec, 3))
 				Expect(f.link(ctx, "bob", "c", "")).To(Succeed())
 				bobsReshard(f.finished(ctx, rec, 3))
 			})
@@ -788,7 +784,7 @@ var _ = Describe("a link that finishes a rename radosgw left half done", func() 
 					err := f.link(ctx, "bob", "b", "c")
 					Expect(err).To(MatchError(op.ErrConcurrentModification), run)
 					Expect(op.AsError(err).Message).To(BeEmpty(), run)
-					Expect(f.logs.String()).NotTo(ContainSubstring("refused a link that would finish"), run)
+					Expect(f.logs.String()).NotTo(ContainSubstring("refused a bucket link"), run)
 				}
 			})
 
@@ -949,7 +945,7 @@ var _ = Describe("a link that finishes a rename radosgw left half done", func() 
 
 			It("takes over a dead removal's claim on the new name", func(ctx SpecContext) {
 				f, rec := (&unfinished{stop: newNameWritten, change: func(ctx context.Context, f *removalFixture) {
-					f.claimNew(ctx, time.Now().Add(-2*op.RemovalClaimLife))
+					f.claimBy(ctx, "c", time.Now().Add(-2*op.RemovalClaimLife))
 				}}).stage(ctx, rel)
 				Expect(f.link(ctx, "bob", "b", "c")).To(Succeed())
 				Expect(f.finished(ctx, rec, 3).Attrs).NotTo(HaveKey(op.RemovingAttr))
@@ -1034,12 +1030,13 @@ func (f *removalFixture) newName(ctx context.Context) meta.BucketEntryPoint {
 	return ep
 }
 
-// claimNew writes a removal's claim, made at the time at, onto c's instance.
-func (f *removalFixture) claimNew(ctx context.Context, at time.Time) {
+// claimBy writes a removal's claim, made at the time at, onto the instance of the
+// name.
+func (f *removalFixture) claimBy(ctx context.Context, name string, at time.Time) {
 	GinkgoHelper()
-	c, err := f.other.GetBucketUncached(ctx, "", "c")
+	rec, err := f.other.GetBucketUncached(ctx, "", name)
 	Expect(err).NotTo(HaveOccurred())
-	f.c.Object(rookMetaPool, rookRoot, c.Info.Bucket.InstanceOID()).Xattrs[op.RemovingAttr] = op.NewRemovalClaim("t", at)
+	f.c.Object(rookMetaPool, rookRoot, rec.Info.Bucket.InstanceOID()).Xattrs[op.RemovingAttr] = op.NewRemovalClaim("t", at)
 }
 
 // unversion takes the version off b's instance, as one last written before

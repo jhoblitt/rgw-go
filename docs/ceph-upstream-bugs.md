@@ -298,6 +298,7 @@ its checks against the source at a named tag.
 | [radosgw's account modify answers BucketAlreadyExists for a taken name or email](#radosgws-account-modify-answers-bucketalreadyexists-for-a-taken-name-or-email) | pending | pending | ✓ |
 | [radosgw's bucket delete and user purge orphan the objects of a bucket with no zonegroup id](#radosgws-bucket-delete-and-user-purge-orphan-the-objects-of-a-bucket-with-no-zonegroup-id) | pending | pending | ✓ |
 | [radosgw's user suspension and account adoption act on another owner's bucket through a stale list entry](#radosgws-user-suspension-and-account-adoption-act-on-another-owners-bucket-through-a-stale-list-entry) | [#83804](https://tracker.ceph.com/issues/83804) | [ceph/ceph#74611](https://github.com/ceph/ceph/pull/74611) | ✓ |
+| [radosgw cannot suspend a user whose bucket list names a bucket that is gone](#radosgw-cannot-suspend-a-user-whose-bucket-list-names-a-bucket-that-is-gone) | [#83804](https://tracker.ceph.com/issues/83804) | [ceph/ceph#74611](https://github.com/ceph/ceph/pull/74611) | ✓ |
 | [radosgw's x-amz-expiration reports a NoncurrentVersionExpiration rule](#radosgws-x-amz-expiration-reports-a-noncurrentversionexpiration-rule) | [#77564](https://tracker.ceph.com/issues/77564) | [ceph/ceph#69642](https://github.com/ceph/ceph/pull/69642), [ceph/ceph#70493](https://github.com/ceph/ceph/pull/70493), [ceph/ceph#70494](https://github.com/ceph/ceph/pull/70494) |  |
 | [radosgw's lifecycle transition of an encrypted multipart object drops its part lengths](#radosgws-lifecycle-transition-of-an-encrypted-multipart-object-drops-its-part-lengths) | [#23264](https://tracker.ceph.com/issues/23264) | [ceph/ceph#63794](https://github.com/ceph/ceph/pull/63794), [ceph/ceph#68807](https://github.com/ceph/ceph/pull/68807), [ceph/ceph#68826](https://github.com/ceph/ceph/pull/68826) |  |
 | [s3-tests' TargetObjectKeyFormat probe always answers True](#s3-tests-targetobjectkeyformat-probe-always-answers-true) | pending | pending | ✓ |
@@ -13591,6 +13592,16 @@ Every new entry adds its row to this table, in document order.
     `store_bucket_instance_info` turns that -EEXIST into 0
     (`src/rgw/services/svc_bucket_sobj.cc:548`; `:488`); the rest of the
     retry is unchecked and succeeds.
+  - A rename to the same new name for another user than the failed one's meets
+    that -EEXIST too. It keeps the instance the failed try wrote, with that try's
+    owner and default ACL, writes the new user into the entry point and their
+    bucket list alone, removes the old name and answers success
+    ([rgw_bucket.cc:1137-1184](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L1137-L1184),
+    [svc_bucket_sobj.cc:548-557](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_bucket_sobj.cc#L548-L557),
+    [rgw_bucket.cc:1288-1335](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L1288-L1335),
+    [svc_bucket_sobj.cc:488-497](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_bucket_sobj.cc#L488-L497)).
+    No later step repairs the instance; a link of the bucket by its new name, not
+    renaming it, does. Read from the source, not run.
   - A removal by the old name in that state destroys the bucket the new name
     loads. `radosgw-admin bucket rm --purge-objects`, `--bypass-gc` and `DELETE
     /admin/bucket` load the bucket by its name
@@ -15966,9 +15977,11 @@ Every new entry adds its row to this table, in document order.
     from the other owner's bucket, whose instance and data no entry point
     then names, and gives the account the stale bucket.
 - **Releases:** v19.2.6 and v20.2.4.
-- **rgw-go:** reproduces the suspension: `suspendBuckets` loads each
-  listed bucket by name and sets or clears the flag on whatever it loads
-  (`internal/op/adminuser.go`). It does not reproduce the adoption: since
+- **rgw-go:** reproduces neither. `suspendBuckets` loads each listed bucket by
+  name and leaves one whose instance and entry point both name another owner, on
+  a record read past the metadata cache (`internal/op/adminuser.go`;
+  `docs/differences.md`, "Suspending a user leaves another user's bucket alone").
+  As for the adoption, since
   jhoblitt/rgw-go#251, `loadListedBucket` loads the instance an entry names
   by its id, or for an entry without one the bucket its name loads, and
   skips a bucket the moving user does not own (`internal/op/adminuser.go`),
@@ -16002,6 +16015,61 @@ Every new entry adds its row to this table, in document order.
   round, and the adoption of a listed instance another owner holds and
   the name pointed back at a stale instance in its review; derived from
   the source, not reproduced on a running cluster.
+
+## radosgw cannot suspend a user whose bucket list names a bucket that is gone
+
+- **Kind:** defect, unfixed at v19.2.7, at v20.2.4 and on main at 6795bae9aa5
+  (2026-12-22): one entry of a user's bucket list that loads nothing fails the
+  user's suspension, and the user goes on being served. Possibly
+  security-relevant, as a user's own requests can leave such an entry (below).
+  Unreproduced on radosgw: derived from the source. rgw-go's own form was run on
+  the emulator.
+- **Evidence:**
+  - `RGWUser::execute_modify` gives every bucket the list names to
+    `set_buckets_enabled`, and returns its error before it stores the user
+    ([rgw_user.cc:2098-2133](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_user.cc#L2098-L2133),
+    [rgw_user.cc:2104-2139](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L2104-L2139)).
+  - `set_buckets_enabled` loads each by its name. It logs a load that fails, goes
+    on with the others, and returns that error
+    ([rgw_rados.cc:5405-5441](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5405-L5441),
+    [rgw_rados.cc:6052-6088](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6052-L6088)).
+  - `RGWUserAdminOp_User::modify` answers ENOENT as NoSuchUser
+    ([rgw_user.cc:2456-2460](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_user.cc#L2456-L2460),
+    [rgw_user.cc:2462-2466](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L2462-L2466)).
+  - A rename writes the instance under the new name, then the new owner's list,
+    then the new entry point
+    ([rgw_bucket.cc:1138-1155](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L1138-L1155),
+    [rgw_bucket.cc:1289-1306](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L1289-L1306)).
+    One that stops before the entry point leaves the entry, and a link of the old
+    name to its owner, without a new name, does not take it away.
+  - A bucket delete that stops, or loses its instance's removal to another write,
+    before it unlinks the owner leaves one too ("[A stale bucket list entry blocks a user's removal for good](#a-stale-bucket-list-entry-blocks-a-users-removal-for-good)").
+    [#83804](https://tracker.ceph.com/issues/83804) made such an entry on 20.2.4
+    with the owner's own DeleteBucket and PutBucketTagging alone.
+  - `radosgw-admin bucket unlink` does not clear it, as it loads the bucket first
+    ([rgw_bucket.cc:1017-1023](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L1017-L1023),
+    [rgw_bucket.cc:1168-1174](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L1168-L1174)).
+- **Impact:** an administrator cannot suspend the user, and is told that the user
+  does not exist. The buckets of the list's page that load are suspended by then,
+  while the user's keys still work on every other bucket. An enable fails the same
+  way.
+- **Releases:** v19.2.7 and v20.2.4.
+- **rgw-go:** reproduces it with NoSuchBucket for the answer, whoever left the entry
+  (`suspendBuckets`, `internal/op/adminuser.go`). `docs/differences.md` gives a way
+  out under "Bucket link and unlink write differently from radosgw". Plan task F65
+  has it skip the entry.
+- **Upstream:** no issue names the failed suspension. A search of
+  tracker.ceph.com and of ceph/ceph's pull requests on 2026-12-23, by
+  `set_buckets_enabled`, by the error messages and by the operation, found the
+  entries' other effects only. [#83804](https://tracker.ceph.com/issues/83804), ours,
+  reports the walks that act on another owner's bucket, and by reading its fix,
+  [ceph/ceph#74611](https://github.com/ceph/ceph/pull/74611), open, cures this too: it
+  skips a listed bucket that does not load.
+  [#82442](https://tracker.ceph.com/issues/82442), ours, reports the removal of a user
+  that such an entry blocks; its fix,
+  [ceph/ceph#75297](https://github.com/ceph/ceph/pull/75297), open, leaves the
+  suspension as it is.
+- **Found:** the second review of plan task F57, 2026-12-23.
 
 ## radosgw's x-amz-expiration reports a NoncurrentVersionExpiration rule
 

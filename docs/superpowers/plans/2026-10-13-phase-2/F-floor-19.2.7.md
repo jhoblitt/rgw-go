@@ -3201,6 +3201,87 @@ absent"). It loses other users' records, so it goes before every other F task no
 - **Depends on:** F48 merged. **PR:** one, or two with the usage trim and the bucket quota first.
   **Brief:** about 25 lines.
 
+### Task F64: op and driver, an unlink and an adoption decide on the record RADOS holds
+
+Found on 2026-12-23 by F57's second review. The unlink was run on the emulator on both releases, on
+main; of the adoption only the stale read it rests on was run.
+
+- **Layer:** op, driver. **Cluster:** no.
+- **Files:** `UnlinkBucketOwner` and `liveRename` (`internal/driver/bucketadmin.go`); `adoptBuckets`
+  and `loadListedBucket` (`internal/op/adminuser.go`); what Behaviour 1 finds; their specs;
+  `docs/differences.md`.
+- **Security boundary:** no: only an admin's request reaches these. The review rereads each decision
+  the search lists all the same.
+- **Why.** F52's rule: nothing that is decided for good rests on a cached record. A gateway keeps a
+  bucket's record from before another gateway's link until that gateway's notify arrives, and
+  indefinitely when it is lost.
+  - The cache names alice, and bob has the bucket. An unlink of bob takes it off his list and then
+    answers 400, as the cached entry point names alice. The entry point stays bob's and linked, on
+    every retry.
+  - The cache holds the entry point as unlinked. The same unlink answers success and leaves the same state.
+  - `liveRename` judges the record the caller loaded. An unlink during a rename the cache has not seen
+    passes the refusal that keeps every other change off the bucket.
+  - `loadListedBucket` reads the listed instance through the cache, and `adoptBuckets`' second loop the
+    bucket. A bucket just given to the moving user looks like another owner's and is skipped, so the
+    move answers success and leaves it out of the account.
+- **Behaviour:**
+  1. First, a search of `internal/op` and `internal/driver` for every other place that breaks the rule:
+     a skip, a refusal that is not retried, an unlink, a removal or an answer of success that rests on
+     `GetBucket`, `GetBucketInstance`, `readEntryPoint`, `readInstance` or a record passed in from one
+     of them. The PR lists each with its verdict. A write guarded by the version of the record it was
+     decided on is within the rule. What is small is fixed here, and the rest gets a numbered task.
+  2. An unlink reads the entry point past the cache, before it writes the list. One of a user the entry
+     point names takes both, whatever the cache holds. One of another user takes the entry off that
+     user's list, answers 400, and leaves the entry point alone, as now.
+  3. An unlink during a rename answers 409 with nothing written, whatever the cache holds.
+  4. An adoption skips a bucket only on a record read past the cache. A read that fails, other than a
+     bucket that is gone, fails the move.
+  5. A request whose cached record is current pays at most one read more for the entry point and one for
+     the instance.
+- **Specs:** on both releases, two gateways, the first with its cache on and the second's notifies lost:
+  the unlink with alice cached, with the entry point cached as unlinked, and during a rename; the move
+  of a user into an account after a link to that user, by an entry with an id and by one without, and
+  the second loop after a chown that stopped; each with the uncached read failing.
+  Deliberate breaks: each uncached read made a cached one. The review's reproducer prints these states.
+- **s3-tests (PP-19):** none: the state needs a second gateway whose notify is lost.
+- **Exclusions and registry:** `docs/differences.md`, where the way out of a stale list entry rests on the
+  unlink. radosgw reads through its cache by design; register it only if a search finds it decides for good.
+- **Depends on:** nothing. **PR:** one. **Brief:** about 25 lines.
+
+### Task F65: op, a listed bucket that loads nothing does not keep its user from being suspended
+
+Found on 2026-12-23 by F57's second review, and run on the emulator on both releases.
+
+- **Layer:** op. **Cluster:** no.
+- **Files:** `suspendBuckets` (`internal/op/adminuser.go`); `UnlinkBucket` (`internal/op/adminbucket.go`);
+  their specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: a user whom an administrator cannot suspend goes on being served, and with a
+  radosgw beside rgw-go a user's own requests can leave the entry. It gets adversarial review.
+- **Why.** A list can name a bucket whose name loads nothing: radosgw's rename stopped before the new
+  entry point, or its bucket delete stopped, or lost a race, before the unlink. Suspending the user
+  answers 404 NoSuchBucket and stores nothing on the user, whose keys still work. An unlink of the entry
+  answers 404 NoSuchKey and clears nothing. After a rename, running it again clears the entry; after a
+  delete, only a bucket created again under the name does.
+- **Behaviour:**
+  1. Suspending or enabling a user skips, with a warning that names the bucket, a listed bucket whose name
+     loads nothing when read past the cache, and changes the user. Any other failure to read or write a
+     bucket fails it, as now.
+  2. An unlink of a user from a name that loads nothing takes the entry of that name off the user's list,
+     whatever bucket id it holds, and answers as an unlink does. Where the list has no such entry it answers
+     404 as now. It writes nothing else: an entry point, or an instance the entry's id names, stays, and the
+     log names an instance that is left, since the entry is then the last thing that points to it.
+  3. A user whose listed buckets all load costs no read more.
+- **Specs:** on both releases: radosgw's rename stopped after the list, then a link of the old name; its
+  delete stopped after the entry point; each then suspended, enabled, unlinked, and suspended through a
+  gateway whose cache lacks the bucket though RADOS has it; a list of two pages with the entry on the first;
+  the uncached read failing. Deliberate breaks: the skip on the cached miss; every read failure skipped.
+- **s3-tests (PP-19):** none: the entry needs a radosgw that stops between two RADOS writes.
+- **Exclusions and registry:** `docs/differences.md`, the suspension's entry and the way out under "Bucket
+  link and unlink write differently from radosgw"; the registry's "radosgw cannot suspend a user whose bucket
+  list names a bucket that is gone".
+- **Depends on:** F57 merged; not beside F64, which changes the same files. **PR:** one. **Brief:** about 20
+  lines.
+
 ## Order
 
 | Wave | Tasks | Waits for |
@@ -3225,6 +3306,8 @@ absent"). It loses other users' records, so it goes before every other F task no
 | late sweep | F61 | F33 merged |
 | late sweep, before every F task not yet started | F63 | F48 merged |
 | late sweep, low priority | F62 | F48 merged |
+| late sweep | F64 | nothing |
+| late sweep | F65 | F57 merged; not beside F64, which changes the same files |
 
 F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
 controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so
@@ -3250,6 +3333,9 @@ adversarial review. F61 was numbered on 2026-12-22 from F33's, and gets the stan
 it changes no answer.
 adversarial review.
 F62 and F63 were numbered on 2026-12-22 from F48's, and get it too.
+F64 and F65 were numbered on 2026-12-23 from F57's
+second review: F64 gets the standard review, F65 adversarial review. F60 is not
+used.
 
 ## Defects
 

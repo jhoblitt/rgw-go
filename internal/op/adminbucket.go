@@ -146,6 +146,9 @@ type RenameIntent struct {
 	// entries a retry still has to remove after the first try gave the
 	// instance to Owner.
 	From []string `json:"from,omitempty"`
+	// Held are the owners, other than Owner, who had the new name when the
+	// rename found it there, whose list entries for it go too.
+	Held []string `json:"held,omitempty"`
 	// Left is how the attempt that wrote this record onto an instance left
 	// the bucket's instances, which rgw-go's RADOS driver records and a
 	// retry compares. In the record the new name's entry point carries it is
