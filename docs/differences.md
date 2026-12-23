@@ -15628,7 +15628,9 @@ does the following.
   - for an upload without a v2 id, a part whose number another key spells
     too, such as `part.1` beside `part.01`, of which a listing keeps the
     last;
-  - the head of an empty part, on an abort and in a part's history
+  - the head of an empty part, on an abort, in a part's history and of a part
+    a completion assembles, whose object lays out no byte of it, so that no
+    gateway reads, copies or frees it with the object
     (`docs/ceph-upstream-bugs.md`, "[radosgw's abort leaves an empty part's
     head and its index
     entry](ceph-upstream-bugs.md#radosgws-abort-leaves-an-empty-parts-head-and-its-index-entry)").

@@ -41321,8 +41321,12 @@ Every new entry adds its row to this table, in document order.
   retire an empty part's head and its entry (docs/differences.md, "Every
   part an upload registers is retired with it"). Its bucket delete answers
   409 BucketNotEmpty over entries a radosgw's abort left (`checkIndexCount`,
-  `internal/driver/bucketops.go`). It mirrors radosgw's completion, which
-  leaves the 0-byte head of an empty part it assembles.
+  `internal/driver/bucketops.go`). Its completion queues the head of an empty
+  part it assembles for the GC (`retirePart`, `internal/driver/mp_cleanup.go`):
+  at both releases every walk of the object's manifest, for a read, a part's
+  bounds, a copy or a delete, stops at the object's last byte, before it comes
+  to an empty part. What a radosgw leaves of an upload it completes or aborts,
+  no gateway can find.
 - **Upstream:** we filed [#85486](https://tracker.ceph.com/issues/85486), New,
   whose fix, [ceph/ceph#75779](https://github.com/ceph/ceph/pull/75779), is
   open as a draft ("rgw: free the objects that re-uploaded and empty

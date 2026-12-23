@@ -1004,6 +1004,41 @@ var _ = Describe("a part's number", func() {
 				Expect(w.state()).To(Equal(empty))
 			})
 
+			It("frees the head of an empty part its completion assembles, which nothing reads once the object is written", func(ctx SpecContext) {
+				empty := w.state()
+				for _, size := range []int{5 << 20, 0} {
+					up := w.create(ctx)
+					parts := []op.CompletePart{{Number: 1, ETag: w.put(ctx, up, 1, size)}}
+					if size > 0 {
+						parts = append(parts, op.CompletePart{Number: 2, ETag: w.put(ctx, up, 2, 0)})
+						wrong := []op.CompletePart{parts[0], {Number: 2, ETag: strings.Repeat("0", 32)}}
+						Expect(w.complete(ctx, up, wrong...)).To(MatchError(op.ErrInvalidPart))
+						w.collect(ctx)
+					}
+					Expect(w.complete(ctx, up, parts...)).To(Succeed(), "a refused completion frees no head")
+					reads := func() (answers []string) {
+						for _, target := range []string{"/plain/k", "/plain/k?partNumber=1", "/plain/k?partNumber=2", "/plain/k?partNumber=3"} {
+							for _, method := range []string{http.MethodGet, http.MethodHead} {
+								rec := w.send(ctx, method, target, "")
+								answers = append(answers, fmt.Sprintf("%s %s: %d, %d bytes of %s", method, target, rec.Code, rec.Body.Len(), rec.Header().Get("Content-Length")))
+							}
+						}
+						rec := w.send(ctx, http.MethodPut, "/plain/copy", "", "Content-Length", "0", "X-Amz-Copy-Source", "/plain/k")
+						Expect(rec.Code).To(Equal(http.StatusOK), rec.Body.String())
+						return append(answers, strconv.Itoa(w.size(ctx, "copy")))
+					}
+					before := reads()
+					w.collect(ctx)
+					Expect(reads()).To(Equal(before))
+					Expect(w.state().data).To(HaveLen(2+(size+4<<20-1)/(4<<20)), "the two heads, and the stripes both name")
+					for _, key := range []string{"k", "copy"} {
+						Expect(w.send(ctx, http.MethodDelete, "/plain/"+key, "").Code).To(Equal(http.StatusNoContent))
+					}
+					w.collect(ctx)
+					Expect(w.state()).To(Equal(empty))
+				}
+			})
+
 			It("completes an upload whose part 0 lost its head", func(ctx SpecContext) {
 				up := w.create(ctx)
 				one := op.CompletePart{Number: 1, ETag: w.put(ctx, up, 1, 10)}

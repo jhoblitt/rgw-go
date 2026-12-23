@@ -351,7 +351,24 @@ func (s *Store) stripesOf(m meta.Manifest, prefix string) (chain []rgw.GCObj, he
 	return chain, headKey, nil
 }
 
-// retirePart is cleanup_part_history
+// retirePart adds what a completion retires of part p, which it assembles: its
+// history, and the head of an empty part. The object's manifest lays out no
+// byte of an empty part, so no read, copy or delete of the object by rgw-go or
+// a radosgw comes to that head, and nothing frees it later
+// (docs/ceph-upstream-bugs.md, "radosgw's abort leaves an empty part's head and
+// its index entry").
+func (s *Store) retirePart(p meta.UploadPartInfo, c *partCleanup) error {
+	if m := p.Manifest; m.ObjSize == 0 && !m.ExplicitObjs && m.Prefix != "" {
+		head, _, err := s.stripesOf(m, m.Prefix)
+		if err != nil {
+			return err
+		}
+		c.chain = append(c.chain, head...)
+	}
+	return s.retireEarlier(p, c)
+}
+
+// retireEarlier is cleanup_part_history
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_sal_rados.cc#L3103-L3148;
 // v20.2.4
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L3947-L3993)
@@ -363,7 +380,7 @@ func (s *Store) stripesOf(m meta.Manifest, prefix string) (chain []rgw.GCObj, he
 // "<prefix>0" in the shadow one (get_implicit_location,
 // https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_obj_manifest.cc#L209-L258 at v19.2.7
 // and v20.2.4), so the entry is taken from the manifest.
-func (s *Store) retirePart(p meta.UploadPartInfo, c *partCleanup) error {
+func (s *Store) retireEarlier(p meta.UploadPartInfo, c *partCleanup) error {
 	for _, pp := range p.PastPrefixes {
 		if c.seen(p.Num, pp) {
 			continue
@@ -412,7 +429,7 @@ func (s *Store) retireParts(parts []meta.UploadPartInfo, c *partCleanup) error {
 		if err := s.retireCurrentPart(parts[i], c); err != nil {
 			return err
 		}
-		if err := s.retirePart(parts[i], c); err != nil {
+		if err := s.retireEarlier(parts[i], c); err != nil {
 			return err
 		}
 	}
@@ -903,7 +920,7 @@ func (s *Store) retainedCleanup(parts []meta.UploadPartInfo, named map[string]bo
 		if err := s.retireCurrentPart(*p, &c); err != nil {
 			return partCleanup{}, err
 		}
-		if err := s.retirePart(*p, &c); err != nil {
+		if err := s.retireEarlier(*p, &c); err != nil {
 			return partCleanup{}, err
 		}
 	}
