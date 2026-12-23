@@ -5,7 +5,6 @@ package rgw_test
 import (
 	"fmt"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -16,6 +15,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/radosclient/goceph"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
@@ -146,28 +146,17 @@ var _ = Describe("cls rgw against the populated cluster", Label("integration"), 
 		}
 		Expect(merged).To(HaveKey("__underscore.bin"))
 	})
+})
 
+var _ = Describe("cls rgw on an index shard of its own", cephtest.CheckCluster, func() {
 	It("fails a guarded prepare while the shard is resharding and runs it after", func(ctx SpecContext) {
-		cluster, err := goceph.Connect(ctx, goceph.Config{ConfigFile: cephtest.Conf()})
-		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(func() { Expect(cluster.Close()).To(Succeed()) })
-		ns := fmt.Sprintf("cls-rgw-guard-%d", time.Now().UnixNano())
-		scratch, err := cluster.Pool(ctx, cephtest.TestPool, ns)
-		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(func() { Expect(scratch.Close()).To(Succeed()) })
+		scratch := cephlink.Pool(ctx)
 		const oid = ".dir.scratch.0"
 
 		initOp := radosclient.NewWriteOp()
 		initOp.Create(true)
 		rgw.BucketInitIndex(initOp)
-		_, err = scratch.Write(ctx, oid, initOp, radosclient.OpFlagNone)
-		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(func(ctx SpecContext) {
-			rm := radosclient.NewWriteOp()
-			rm.Remove()
-			_, err := scratch.Write(ctx, oid, rm, radosclient.OpFlagNone)
-			Expect(err).NotTo(HaveOccurred())
-		})
+		Expect(scratch.Write(ctx, oid, initOp, radosclient.OpFlagNone)).Error().NotTo(HaveOccurred())
 
 		setStatus := func(status uint8) {
 			op := radosclient.NewWriteOp()
@@ -206,31 +195,11 @@ var _ = Describe("cls rgw against the populated cluster", Label("integration"), 
 	})
 })
 
-var _ = Describe("the omap-era gc methods against a cluster", Label("integration"), func() {
-	var (
-		pool radosclient.Pool
-		oid  string
-		uniq string
-	)
+var _ = Describe("the omap-era gc methods on an object of their own", cephtest.CheckCluster, func() {
+	const oid = "gc.0"
+	var pool radosclient.Pool
 
-	BeforeEach(func(ctx SpecContext) {
-		cluster, err := goceph.Connect(ctx, goceph.Config{ConfigFile: cephtest.Conf()})
-		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(func() { Expect(cluster.Close()).To(Succeed()) })
-		pool, err = cluster.Pool(ctx, cephtest.TestPool, "")
-		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(func() { Expect(pool.Close()).To(Succeed()) })
-		uniq = strconv.FormatInt(time.Now().UnixNano(), 10)
-		oid = "gcw-" + uniq
-		DeferCleanup(func(ctx SpecContext) {
-			op := radosclient.NewWriteOp()
-			op.Remove()
-			_, err := pool.Write(ctx, oid, op, radosclient.OpFlagNone)
-			if err != nil {
-				Expect(err).To(MatchError(radosclient.ErrNotFound))
-			}
-		})
-	})
+	BeforeEach(func(ctx SpecContext) { pool = cephlink.Pool(ctx) })
 
 	write := func(ctx SpecContext, build func(*radosclient.WriteOp)) error {
 		op := radosclient.NewWriteOp()
@@ -250,8 +219,8 @@ var _ = Describe("the omap-era gc methods against a cluster", Label("integration
 
 	It("lists, defers and removes an entry", func(ctx SpecContext) {
 		info := rgw.GCObjInfo{
-			Tag:   "tag-" + uniq + "\x00",
-			Chain: []rgw.GCObj{{Pool: cephtest.TestPool, Key: rgw.ObjKey{Name: "tail-" + uniq}}},
+			Tag:   "tag\x00",
+			Chain: []rgw.GCObj{{Pool: "data", Key: rgw.ObjKey{Name: "tail"}}},
 		}
 		before := time.Now().Add(-time.Minute)
 		Expect(write(ctx, func(op *radosclient.WriteOp) { rgw.GCSetEntry(op, 0, info, denc.Squid) })).To(Succeed())
@@ -271,7 +240,7 @@ var _ = Describe("the omap-era gc methods against a cluster", Label("integration
 		Expect(deferred.Entries[0].Time).To(BeTemporally("~", all.Entries[0].Time.Add(time.Hour), time.Minute))
 
 		Expect(write(ctx, func(op *radosclient.WriteOp) {
-			rgw.GCRemove(op, []string{"missing-" + uniq + "\x00", info.Tag}, denc.Squid)
+			rgw.GCRemove(op, []string{"missing\x00", info.Tag}, denc.Squid)
 		})).To(Succeed())
 		Expect(list(ctx, false).Entries).To(BeEmpty())
 		Expect(write(ctx, func(op *radosclient.WriteOp) { rgw.GCDeferEntry(op, 3600, info.Tag, denc.Squid) })).

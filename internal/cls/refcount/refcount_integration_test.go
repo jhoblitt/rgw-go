@@ -3,9 +3,7 @@
 package refcount_test
 
 import (
-	"fmt"
 	"strings"
-	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -14,6 +12,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/radosclient/goceph"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
@@ -78,12 +77,12 @@ var _ = Describe("refcount against a cluster", Label("integration"), func() {
 			Expect(xattrs.Xattrs).NotTo(HaveKey(refcount.XattrName), oid)
 		}
 	})
+})
 
+var _ = Describe("refcount on an object of its own", cephtest.CheckCluster, func() {
 	It("gets, puts and sets NUL-terminated tags until the last put removes the object", func(ctx SpecContext) {
-		pool, err := cluster.Pool(ctx, cephtest.TestPool, "")
-		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(func() { Expect(pool.Close()).To(Succeed()) })
-		oid := fmt.Sprintf("cls-refcount-%d", time.Now().UnixNano())
+		pool := cephlink.Pool(ctx)
+		const oid = "refcount"
 		write := func(build func(*radosclient.WriteOp)) {
 			GinkgoHelper()
 			w := radosclient.NewWriteOp()
@@ -112,18 +111,10 @@ var _ = Describe("refcount against a cluster", Label("integration"), func() {
 		w := radosclient.NewWriteOp()
 		w.WriteFull([]byte("tail"))
 		refcount.Get(w, tag, true, denc.Squid)
-		_, err = pool.Write(ctx, oid, w, radosclient.OpFlagNone)
+		_, err := pool.Write(ctx, oid, w, radosclient.OpFlagNone)
 		Expect(err).To(MatchError(radosclient.ErrNotFound))
 
 		write(func(w *radosclient.WriteOp) { w.WriteFull([]byte("tail")) })
-		DeferCleanup(func(ctx SpecContext) {
-			w := radosclient.NewWriteOp()
-			w.Remove()
-			_, werr := pool.Write(ctx, oid, w, radosclient.OpFlagNone)
-			if werr != nil {
-				Expect(werr).To(MatchError(radosclient.ErrNotFound))
-			}
-		})
 		write(func(w *radosclient.WriteOp) { refcount.Get(w, tag, true, denc.Squid) })
 		rc, refs := stored()
 		Expect(refs).To(Equal([]string{"", tag}))
