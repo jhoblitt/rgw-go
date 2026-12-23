@@ -7,6 +7,9 @@ MODULES ?= .
 # go-ceph's async completions and op steps rgw-go uses sit behind ceph_preview.
 # A comma-separated list, as go build -tags takes it.
 GO_TAGS ?= ceph_preview
+# The tags that build every spec: integration for those that need a cluster,
+# and measure for the free list's measurement, are what make test leaves out.
+SPEC_TAGS = $(GO_TAGS),integration,measure
 # go1.27.4 refuses the -l: form in a #cgo directive unless it is allowed;
 # internal/radosclient/goceph/tcmalloc.go names libtcmalloc.so.4 that way.
 CGO_LDFLAGS_ALLOW ?= -l:libtcmalloc\.so\.4
@@ -27,6 +30,10 @@ print-golangci-version: ## Print the pinned golangci-lint version (CI reads this
 .PHONY: print-go-tags
 print-go-tags: ## Print the build tags every go command takes (CI reads this)
 	@echo $(GO_TAGS)
+
+.PHONY: print-spec-tags
+print-spec-tags: ## Print the build tags that build every spec, those make test leaves out too (CI reads this)
+	@echo $(SPEC_TAGS)
 
 .PHONY: tools
 tools: ## Install the pinned golangci-lint into GOBIN
@@ -58,7 +65,7 @@ fmt-check: ## Fail when formatting would change a file
 
 .PHONY: vet
 vet: ## go vet
-	@for m in $(MODULES); do (cd "$$m" && go vet "-tags=$(GO_TAGS)" ./...) || exit 1; done
+	@for m in $(MODULES); do (cd "$$m" && go vet "-tags=$(SPEC_TAGS)" ./...) || exit 1; done
 
 .PHONY: lint
 lint: ## golangci-lint run
@@ -66,12 +73,12 @@ lint: ## golangci-lint run
 
 .PHONY: fix
 fix: ## Apply the go fix modernizers
-	@for m in $(MODULES); do (cd "$$m" && go fix "-tags=$(GO_TAGS)" ./...) || exit 1; done
+	@for m in $(MODULES); do (cd "$$m" && go fix "-tags=$(SPEC_TAGS)" ./...) || exit 1; done
 
 .PHONY: fix-check
 fix-check: ## Fail when go fix would change a file
 	@for m in $(MODULES); do \
-	  out=$$(cd "$$m" && go fix "-tags=$(GO_TAGS)" -diff ./...) || exit 1; \
+	  out=$$(cd "$$m" && go fix "-tags=$(SPEC_TAGS)" -diff ./...) || exit 1; \
 	  if [ -n "$$out" ]; then printf '%s\n' "$$out"; echo "go fix needed in $$m"; exit 1; fi; \
 	done
 
@@ -133,14 +140,14 @@ test-driver: ## Run internal/driver's suite in DRIVER_PROCS processes with the r
 	  printf 'FAIL\t%s\t%ds\n' "$(DRIVER_PKG)" "$$took"; exit 1; \
 	fi
 
-# Neither vet nor test builds the integration tag's spec tree, so an error
-# Ginkgo finds only while building it, such as a decorator on a node that
-# does not take it, would otherwise first fail on a cluster in CI. A dry run
-# builds the tree and runs no node, BeforeSuite included, so it needs no
-# cluster.
+# vet type-checks the specs behind the integration tag but builds no tree of
+# them, so an error Ginkgo finds only while building it, such as a decorator
+# on a node that does not take it, would otherwise first fail on a cluster in
+# CI. A dry run builds the tree and runs no node, BeforeSuite included, so it
+# needs no cluster.
 .PHONY: integration-dry-run
 integration-dry-run: ## Build the integration specs' tree without running them
-	go test "-tags=$(GO_TAGS),integration" -count=1 ./test/integration -ginkgo.dry-run
+	go test "-tags=$(SPEC_TAGS)" -count=1 ./test/integration -ginkgo.dry-run
 
 .PHONY: goldens
 goldens: ## Regenerate ceph-dencoder goldens from the object corpus (needs podman)
