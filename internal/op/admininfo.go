@@ -322,7 +322,7 @@ func (o *SetRateLimit) Execute(ctx context.Context, r *Request) error {
 		rec.Attrs = attrs
 		old, read := rec.Info, rec.Version
 		return writeUserWith(ctx, env, rec, &old, ErrBucketAlreadyExists,
-			PutUserOptions{IfVersion: &read, SharedEmail: !confFlag(env, "rgw_user_unique_email", true)})
+			PutUserOptions{IfVersion: &read, SharedEmail: !uniqueEmails(env)})
 	case o.Scope == rateLimitBucket && o.Bucket != "" && !o.Global:
 		rec, err := loadRateLimitBucket(ctx, env, o.Tenant, o.Bucket)
 		if err != nil {

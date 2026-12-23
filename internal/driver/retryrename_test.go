@@ -493,23 +493,12 @@ var _ = Describe("a link that finishes a rename onto a name another user has lis
 				f.finished(ctx, rec, 3)
 			})
 
-			It("clears, by the rename run again, the entry of a name that loads nothing, which fails a suspension", func(ctx SpecContext) {
+			It("clears, by the rename run again, the entry of a name that loads nothing", func(ctx SpecContext) {
 				f, rec := (&unfinished{stop: newNameWritten - 1, to: carolOwner}).stage(ctx, rel)
 				Expect(f.link(ctx, "bob", "b", "")).To(Succeed())
 				Expect(f.listing("c")).To(Equal([]string{"carol"}))
-				Expect(f.suspend(ctx, "carol")).To(MatchError(op.ErrNoSuchBucket))
-				g := op.NewGetUserInfo()
-				g.UID = meta.UserID{ID: "carol"}
-				Expect(f.run(ctx, f.other.Env(), g)).To(Succeed())
-				Expect(g.Result.Suspended).To(BeZero())
-				u := op.NewUnlinkBucket()
-				u.UID, u.Bucket = meta.UserID{ID: "carol"}, "c"
-				Expect(f.run(ctx, f.other.Env(), u)).NotTo(Succeed())
-				Expect(f.listing("c")).To(Equal([]string{"carol"}))
-
 				Expect(f.linkBy(ctx, "b")).To(Succeed())
 				f.finished(ctx, rec, 3)
-				Expect(f.suspend(ctx, "carol")).To(Succeed())
 				Expect(f.link(ctx, "bob", "c", "b")).To(Succeed())
 				f.whole(ctx, meta.BucketID{Name: "b"}, bobOwner, 3)
 				Expect(f.lists()).To(Equal([]string{"bob"}))

@@ -106,6 +106,15 @@ type FakeBucketAdminStore struct {
 	unlinkBucketOwnerReturnsOnCall map[int]struct {
 		result1 error
 	}
+	UnlinkGoneBucketStub        func(context.Context, meta.Owner, string, string) error
+	unlinkGoneBucketMutex       sync.RWMutex
+	unlinkGoneBucketArgsForCall []FakeBucketAdminStoreUnlinkGoneBucketArgs
+	unlinkGoneBucketReturns     struct {
+		result1 error
+	}
+	unlinkGoneBucketReturnsOnCall map[int]struct {
+		result1 error
+	}
 	invocations      map[string][][]interface{}
 	callOrder        []string
 	invocationsMutex sync.RWMutex
@@ -177,6 +186,14 @@ type FakeBucketAdminStoreUnlinkBucketOwnerArgs struct {
 	Arg1 context.Context
 	Arg2 *op.BucketRecord
 	Arg3 meta.Owner
+}
+
+// FakeBucketAdminStoreUnlinkGoneBucketArgs holds the arguments of one call to UnlinkGoneBucket.
+type FakeBucketAdminStoreUnlinkGoneBucketArgs struct {
+	Arg1 context.Context
+	Arg2 meta.Owner
+	Arg3 string
+	Arg4 string
 }
 
 func (fake *FakeBucketAdminStore) ChangeBucketOwner(arg1 context.Context, arg2 *op.BucketRecord, arg3 meta.Owner, arg4 string, arg5 *meta.BucketID) error {
@@ -859,6 +876,73 @@ func (fake *FakeBucketAdminStore) UnlinkBucketOwnerReturnsOnCall(i int, result1 
 		})
 	}
 	fake.unlinkBucketOwnerReturnsOnCall[i] = struct {
+		result1 error
+	}{result1}
+}
+
+func (fake *FakeBucketAdminStore) UnlinkGoneBucket(arg1 context.Context, arg2 meta.Owner, arg3 string, arg4 string) error {
+	fake.unlinkGoneBucketMutex.Lock()
+	ret, specificReturn := fake.unlinkGoneBucketReturnsOnCall[len(fake.unlinkGoneBucketArgsForCall)]
+	fake.unlinkGoneBucketArgsForCall = append(fake.unlinkGoneBucketArgsForCall, FakeBucketAdminStoreUnlinkGoneBucketArgs{arg1, arg2, arg3, arg4})
+	stub := fake.UnlinkGoneBucketStub
+	fakeReturns := fake.unlinkGoneBucketReturns
+	fake.recordInvocation("UnlinkGoneBucket", []interface{}{arg1, arg2, arg3, arg4})
+	fake.unlinkGoneBucketMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2, arg3, arg4)
+	}
+	if specificReturn {
+		return ret.result1
+	}
+	return fakeReturns.result1
+}
+
+func (fake *FakeBucketAdminStore) UnlinkGoneBucketCallCount() int {
+	fake.unlinkGoneBucketMutex.RLock()
+	defer fake.unlinkGoneBucketMutex.RUnlock()
+	return len(fake.unlinkGoneBucketArgsForCall)
+}
+
+func (fake *FakeBucketAdminStore) UnlinkGoneBucketCalls(stub func(context.Context, meta.Owner, string, string) error) {
+	fake.unlinkGoneBucketMutex.Lock()
+	defer fake.unlinkGoneBucketMutex.Unlock()
+	fake.UnlinkGoneBucketStub = stub
+}
+
+func (fake *FakeBucketAdminStore) UnlinkGoneBucketArgsForCall(i int) (context.Context, meta.Owner, string, string) {
+	fake.unlinkGoneBucketMutex.RLock()
+	defer fake.unlinkGoneBucketMutex.RUnlock()
+	argsForCall := fake.unlinkGoneBucketArgsForCall[i]
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4
+}
+
+func (fake *FakeBucketAdminStore) UnlinkGoneBucketArgs() []FakeBucketAdminStoreUnlinkGoneBucketArgs {
+	fake.unlinkGoneBucketMutex.RLock()
+	defer fake.unlinkGoneBucketMutex.RUnlock()
+	args := make([]FakeBucketAdminStoreUnlinkGoneBucketArgs, len(fake.unlinkGoneBucketArgsForCall))
+	copy(args, fake.unlinkGoneBucketArgsForCall)
+	return args
+}
+
+func (fake *FakeBucketAdminStore) UnlinkGoneBucketReturns(result1 error) {
+	fake.unlinkGoneBucketMutex.Lock()
+	defer fake.unlinkGoneBucketMutex.Unlock()
+	fake.UnlinkGoneBucketStub = nil
+	fake.unlinkGoneBucketReturns = struct {
+		result1 error
+	}{result1}
+}
+
+func (fake *FakeBucketAdminStore) UnlinkGoneBucketReturnsOnCall(i int, result1 error) {
+	fake.unlinkGoneBucketMutex.Lock()
+	defer fake.unlinkGoneBucketMutex.Unlock()
+	fake.UnlinkGoneBucketStub = nil
+	if fake.unlinkGoneBucketReturnsOnCall == nil {
+		fake.unlinkGoneBucketReturnsOnCall = make(map[int]struct {
+			result1 error
+		})
+	}
+	fake.unlinkGoneBucketReturnsOnCall[i] = struct {
 		result1 error
 	}{result1}
 }

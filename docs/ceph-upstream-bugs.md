@@ -16307,10 +16307,10 @@ Every new entry adds its row to this table, in document order.
   while the user's keys still work on every other bucket. An enable fails the same
   way.
 - **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** reproduces it with NoSuchBucket for the answer, whoever left the entry
-  (`suspendBuckets`, `internal/op/adminuser.go`). `docs/differences.md` gives a way
-  out under "Bucket link and unlink write differently from radosgw". Plan task F65
-  has it skip the entry.
+- **rgw-go:** suspends the user before the buckets and skips the entry
+  (`ModifyUser` and `suspendBuckets`, `internal/op/adminuser.go`), and its unlink
+  clears it. `docs/differences.md`, "A user is suspended whatever the user's bucket
+  list names".
 - **Upstream:** no issue names the failed suspension. A search of
   tracker.ceph.com and of ceph/ceph's pull requests on 2026-12-23, by
   `set_buckets_enabled`, by the error messages and by the operation, found the

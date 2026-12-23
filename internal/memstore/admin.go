@@ -223,6 +223,17 @@ func (s *Store) UnlinkBucketOwner(_ context.Context, rec *op.BucketRecord, owner
 	return nil
 }
 
+// UnlinkGoneBucket implements op.BucketAdminStore. The owners' lists follow the
+// instances, so none names a bucket that is gone.
+func (s *Store) UnlinkGoneBucket(_ context.Context, _ meta.Owner, tenant, name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.buckets[bucketKey(tenant, name)]; ok {
+		return op.ErrBucketAlreadyExists
+	}
+	return op.ErrNoSuchBucket
+}
+
 // CheckIndex implements op.BucketAdminStore: the store keeps no index
 // header apart from its objects, so both headers are IndexStats' categories.
 func (s *Store) CheckIndex(ctx context.Context, rec *op.BucketRecord) (existing, calculated map[string]op.CategoryStats, err error) {
