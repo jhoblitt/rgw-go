@@ -19,6 +19,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // layoutDoc is a layout document that writes chunks one at a time, as the
@@ -83,6 +84,9 @@ var _ = Describe("the ?layout route", func() {
 	world := func(ctx context.Context, rel denc.Release) {
 		GinkgoHelper()
 		w = newSubresWorld(ctx, rel)
+		if storeless.Current() {
+			return
+		}
 		carol = identityOf(w.store.AddUser(meta.UserInfo{
 			UserID: meta.UserID{ID: "carol"}, DisplayName: "Carol", OpMask: op.OpTypeAll, Caps: meta.Caps{"admin": meta.CapRead},
 		}))
@@ -109,7 +113,7 @@ var _ = Describe("the ?layout route", func() {
 		Expect(rec.Body.String()).To(ContainSubstring("<Code>" + code + "</Code>"))
 	}
 
-	It("binds get_obj_layout in every handler", func() {
+	It("binds get_obj_layout in every handler", storeless.Spec, func() {
 		Expect(s3.BoundRoutesForTest(newHandler(w.store, s3.AnonymousOnly{}, s3.Config{}))).To(ContainElement("object/get_obj_layout"))
 	})
 

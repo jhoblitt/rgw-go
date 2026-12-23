@@ -12,6 +12,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 const copyResultOpen = `<?xml version="1.0" encoding="UTF-8"?><CopyObjectResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`
@@ -20,7 +21,9 @@ var _ = Describe("copy_obj", func() {
 	var w *writeWorld
 	BeforeEach(func(ctx SpecContext) {
 		w = newWriteWorld(ctx, denc.Squid)
-		w.put(ctx, "meta", "data", map[string][]byte{meta.AttrMetaPrefix + "old": []byte("v\x00")})
+		if !storeless.Current() {
+			w.put(ctx, "meta", "data", map[string][]byte{meta.AttrMetaPrefix + "old": []byte("v\x00")})
+		}
 	})
 	copyFrom := func(src string, hdr ...string) []string { return append([]string{"X-Amz-Copy-Source", src}, hdr...) }
 
@@ -85,7 +88,7 @@ var _ = Describe("copy_obj", func() {
 		Expect(rec.Header().Get("Content-Length")).NotTo(BeEmpty())
 		expectError(w.send(w.alice, http.MethodPut, "/plain/dst", "", copyFrom("/nope/src")...), 404, "NoSuchBucket")
 	})
-	It("refuses a source with no key before authenticating, as RGWHandler_REST_S3::init does", func() {
+	It("refuses a source with no key before authenticating, as RGWHandler_REST_S3::init does", storeless.Spec, func() {
 		expectError(w.send(w.alice, http.MethodPut, "/plain/dst", "", copyFrom("nothing")...), 400, "InvalidArgument")
 	})
 	It("reads the source version the source names", func() {

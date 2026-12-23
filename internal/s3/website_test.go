@@ -17,6 +17,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // readCalls is a request body that counts the calls made to its Read.
@@ -100,7 +101,7 @@ var _ = Describe("bucket website routes", func() {
 		Expect(rec.Body.String()).To(ContainSubstring("<Code>"+code+"</Code><Message>"+message+"</Message>"), rec.Body.String())
 	}
 
-	It("binds the three routes in every handler", func() {
+	It("binds the three routes in every handler", storeless.Spec, func() {
 		h := newHandler(w.store, s3.AnonymousOnly{}, s3.Config{})
 		Expect(s3.BoundRoutesForTest(h)).To(ContainElements(
 			"bucket/get_bucket_website", "bucket/set_bucket_website", "bucket/delete_bucket_website"))

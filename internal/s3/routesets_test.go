@@ -10,6 +10,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // alwaysBoundRoutes is every route NewHandler must always bind, as
@@ -35,8 +36,10 @@ var _ = Describe("route sets", func() {
 		calls []string
 	)
 	BeforeEach(func() {
-		store = memstore.New(memstore.Config{})
-		calls = nil
+		store, calls = nil, nil
+		if !storeless.Current() {
+			store = memstore.New(memstore.Config{})
+		}
 	})
 	route := func(name string) s3.HandlerFunc {
 		return func(_ context.Context, w http.ResponseWriter, _ *op.Request) error {
@@ -52,7 +55,7 @@ var _ = Describe("route sets", func() {
 		return serveReq(h, http.MethodGet, target, nil).Code
 	}
 
-	It("binds nothing for an empty set", func() {
+	It("binds nothing for an empty set", storeless.Spec, func() {
 		h := build(s3.UnitHandlersForTest{Sets: []s3.RouteSetForTest{
 			{Scope: op.ScopeBucket},
 			{Scope: op.ScopeObject, Handlers: map[string]s3.HandlerFunc{}},
@@ -84,7 +87,7 @@ var _ = Describe("route sets", func() {
 		Expect(get(h, "/plain?cors")).To(Equal(http.StatusOK))
 		Expect(calls).To(Equal([]string{"unit", "set"}))
 	})
-	DescribeTable("refuses",
+	DescribeTable("refuses", storeless.Spec,
 		func(want string, u s3.UnitHandlersForTest) {
 			Expect(func() { build(u) }).To(PanicWith(ContainSubstring(want)))
 		},
@@ -109,7 +112,7 @@ var _ = Describe("route sets", func() {
 				{Scope: op.ScopeUser, Handlers: map[string]s3.HandlerFunc{"get_acls": route("x")}},
 			}}),
 	)
-	It("keeps NewHandler binding every route it must always bind, beside the features' sets", func() {
+	It("keeps NewHandler binding every route it must always bind, beside the features' sets", storeless.Spec, func() {
 		h := newHandler(store, s3.AnonymousOnly{}, s3.Config{})
 		Expect(s3.BoundRoutesForTest(h)).To(ContainElements(alwaysBoundRoutes))
 	})

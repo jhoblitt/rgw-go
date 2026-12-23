@@ -9,14 +9,13 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/s3"
 )
 
 var _ = Describe("the bucket policy status route", func() {
 	It("binds get_bucket_policy_status in every handler", func() {
-		h := newHandler(memstore.New(memstore.Config{}), s3.AnonymousOnly{}, s3.Config{})
+		h := newHandler(nil, s3.AnonymousOnly{}, s3.Config{})
 		Expect(s3.BoundRoutesForTest(h)).To(ContainElement("bucket/get_bucket_policy_status"))
 	})
 

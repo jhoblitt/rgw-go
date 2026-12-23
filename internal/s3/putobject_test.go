@@ -26,6 +26,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/s3"
 	"github.com/jhoblitt/rgw-go/internal/tags"
 	"github.com/jhoblitt/rgw-go/internal/testutil/locktest"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // writeMtime is the write world's store clock, on a whole second.
@@ -34,7 +35,7 @@ var writeMtime = time.Date(2026, 9, 28, 12, 0, 0, 0, time.UTC)
 // writeWorld is the memstore the object write specs run on: alice's bucket
 // "plain", whose ACL is her private default under "Alice", holding "src"
 // ("hello", alice's ACL), and bob, who owns nothing, authorized by the
-// policy evaluator.
+// policy evaluator. A storeless spec's has alice alone.
 type writeWorld struct {
 	store      *memstore.Store
 	env        *op.Env
@@ -50,9 +51,13 @@ func newWriteWorld(ctx context.Context, rel denc.Release) *writeWorld {
 // newWriteWorldAt is newWriteWorld with the store's clock at mtime.
 func newWriteWorldAt(ctx context.Context, rel denc.Release, mtime time.Time) *writeWorld {
 	GinkgoHelper()
+	alice := meta.UserInfo{UserID: meta.UserID{ID: "alice"}, DisplayName: "Alice", OpMask: op.OpTypeAll}
+	if storeless.Current() {
+		return &writeWorld{env: testEnv(nil), alice: &op.UserRecord{Info: alice}}
+	}
 	store := memstore.New(memstore.Config{Release: rel, Now: func() time.Time { return mtime }})
 	w := &writeWorld{store: store, conf: cephconf.MapGetter{}}
-	w.alice = store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "alice"}, DisplayName: "Alice", OpMask: op.OpTypeAll})
+	w.alice = store.AddUser(alice)
 	w.bob = store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "bob"}, DisplayName: "Bob", OpMask: op.OpTypeAll})
 	w.env = testEnv(store)
 	w.env.Authz = authz.New(authz.DefaultConfig(rel))

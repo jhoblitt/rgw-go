@@ -22,11 +22,13 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // subresWorld is the memstore the bucket subresource specs run on: alice's
 // bucket "plain", whose ACL is her private default under "Alice", and bob,
-// who owns nothing, authorized by the policy evaluator.
+// who owns nothing, authorized by the policy evaluator. A storeless spec's
+// has none of them.
 type subresWorld struct {
 	store      *memstore.Store
 	env        *op.Env
@@ -35,6 +37,9 @@ type subresWorld struct {
 
 func newSubresWorld(ctx context.Context, rel denc.Release) *subresWorld {
 	GinkgoHelper()
+	if storeless.Current() {
+		return &subresWorld{env: testEnv(nil)}
+	}
 	store := memstore.New(memstore.Config{Release: rel})
 	w := &subresWorld{store: store}
 	w.alice = store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "alice"}, DisplayName: "Alice", OpMask: op.OpTypeAll})

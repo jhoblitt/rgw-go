@@ -13,6 +13,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // lockConfigDoc is a PutObjectLockConfiguration body in S3's namespace: a
@@ -70,7 +71,7 @@ var _ = Describe("bucket object-lock configuration routes", func() {
 		Expect(rec.Header().Get("Content-Length")).To(Equal(strconv.Itoa(rec.Body.Len())))
 	}
 
-	It("binds both routes in every handler", func() {
+	It("binds both routes in every handler", storeless.Spec, func() {
 		h := newHandler(w.store, s3.AnonymousOnly{}, s3.Config{})
 		Expect(s3.BoundRoutesForTest(h)).To(ContainElements("bucket/get_bucket_object_lock", "bucket/put_bucket_object_lock"))
 	})

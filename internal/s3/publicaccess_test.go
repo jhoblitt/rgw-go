@@ -20,6 +20,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // someBlockSettings is the block the specs' someDoc puts.
@@ -71,7 +72,7 @@ var _ = Describe("bucket public access block routes", func() {
 			`</RequestId><HostId>4155-z-zg</HostId></Error>`
 	}
 
-	It("binds the three routes in every handler", func() {
+	It("binds the three routes in every handler", storeless.Spec, func() {
 		h := newHandler(w.store, s3.AnonymousOnly{}, s3.Config{})
 		Expect(s3.BoundRoutesForTest(h)).To(ContainElements("bucket/get_bucket_public_access_block",
 			"bucket/put_bucket_public_access_block", "bucket/delete_bucket_public_access_block"))

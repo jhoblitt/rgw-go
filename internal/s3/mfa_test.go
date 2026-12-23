@@ -22,6 +22,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // mfaCode is the current code of the device mfaSerial in these specs.
@@ -229,8 +230,11 @@ var _ = Describe("the handler's x-amz-mfa", func() {
 		seen     *op.Request
 	)
 	BeforeEach(func() {
-		store = memstore.New(memstore.Config{})
-		alice = store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "alice"}, OpMask: op.OpTypeAll, MFAIDs: []string{mfaSerial}})
+		store, alice = nil, &op.UserRecord{Info: meta.UserInfo{UserID: meta.UserID{ID: "alice"}, OpMask: op.OpTypeAll, MFAIDs: []string{mfaSerial}}}
+		if !storeless.Current() {
+			store = memstore.New(memstore.Config{})
+			alice = store.AddUser(alice.Info)
+		}
 		verifier = deviceVerifier()
 		env := testEnv(store)
 		env.MFA = verifier
@@ -266,7 +270,7 @@ var _ = Describe("the handler's x-amz-mfa", func() {
 
 	// net/textproto refuses the header line, and net/http answers the bare
 	// 400 it gives a request it cannot read.
-	It("never sees a NUL: net/http answers 400 to a header value holding one before any handler runs", func(ctx SpecContext) {
+	It("never sees a NUL: net/http answers 400 to a header value holding one before any handler runs", storeless.Spec, func(ctx SpecContext) {
 		srv := httptest.NewServer(h)
 		DeferCleanup(srv.Close)
 		var d net.Dialer

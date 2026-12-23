@@ -18,6 +18,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 const appOrigin = "https://app.example"
@@ -78,6 +79,10 @@ var _ = Describe("CORS headers on S3 responses", func() {
 		env *op.Env
 	)
 	BeforeEach(func(ctx SpecContext) {
+		if storeless.Current() {
+			w, env = nil, nil
+			return
+		}
 		w = newReadWorld(ctx, denc.Squid)
 		env = w.env(nil)
 		Expect(w.store.PutBucketAttrs(ctx, w.plain, map[string][]byte{op.AttrCORS: corsConfig().Encode()}, nil)).To(Succeed())
@@ -234,7 +239,7 @@ var _ = Describe("CORS headers on S3 responses", func() {
 	// The preflight's answer must not depend on who sent it: a signed
 	// preflight is granted on its key's id alone.
 	Describe("on an OPTIONS response", func() {
-		DescribeTable("add neither x-amz-request-charged nor Access-Control headers, which a GET of the same requester-pays bucket gets",
+		DescribeTable("add neither x-amz-request-charged nor Access-Control headers, which a GET of the same requester-pays bucket gets", storeless.Spec,
 			func(ctx context.Context, identity func() op.Identity, status int) {
 				rec := &op.BucketRecord{
 					Info:  meta.BucketInfo{Owner: meta.UserOwner(meta.UserID{ID: "bob"}), RequesterPays: true},
