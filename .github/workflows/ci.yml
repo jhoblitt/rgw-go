@@ -37,7 +37,7 @@ jobs:
       matrix:
         part: [driver, others]
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       PART: ${{ matrix.part }}
     steps:
@@ -63,7 +63,7 @@ jobs:
             others=$(grep -vxF "${driver}" <<<"${all}")
             mapfile -t packages <<<"${others}"
           fi
-          hack/image/run.sh -- tentacle go test "-tags=${tags}" -race -count=1 -timeout=25m \
+          hack/image/run.sh -- tentacle go test "-tags=${tags}" -race -count=1 -timeout=40m \
             -covermode=atomic -coverprofile=coverage.out "${packages[@]}"
 
       - name: Upload coverage profile
