@@ -275,25 +275,31 @@ Still required, and these three hold the exclusion together:
 2. A write that asks for `aws:kms` or `AES256`, itself or through its
    bucket's default, is refused with the error the same release's radosgw
    gives a PutObject ("What radosgw answers without a key server",
-   below). A PutObject and a CreateMultipartUpload are; a CopyObject and a
-   part are answered 501 until Task BC-26 reaches them, and a POST object
-   until Task BC-32. radosgw does not refuse every such write. It answers
-   some 2xx and stores them in the clear, and rgw-go refuses those too
-   (docs/differences.md):
+   below). A PutObject, a CreateMultipartUpload and a CopyObject are, and so
+   is a part that asks itself; a default asks nothing of a part, as its
+   upload's encryption was decided when the upload was created. A POST object
+   is answered 501 until Task BC-32. radosgw does not refuse every such
+   write. It answers some 2xx and stores them in the clear, and rgw-go
+   refuses those too (docs/differences.md):
    - "A default with a KMS key id and no algorithm is taken for aws:kms";
    - "Encryption named in the query of a write whose query radosgw ignores
-     is refused", for a CreateMultipartUpload; for a CopyObject once Task
-     BC-26 reaches it and a POST object with Task BC-32;
-   - a CopyObject into a bucket with a default, and on v19.2.7 one that
-     names an algorithm itself, and a part that names an algorithm when its
-     upload is not encrypted, by the 501 until Task BC-26 reaches them;
+     is refused", for a CreateMultipartUpload and a CopyObject, and a POST
+     object with Task BC-32;
+   - "A CopyObject that names an encryption is refused as a PutObject is",
+     and "A CopyObject into a bucket with a default encryption is refused as
+     a PutObject is";
+   - "A part that names an algorithm is refused when its upload is not
+     encrypted";
+   - under a policy that requires encryption, a part that names none, as "A
+     part's encryption condition keys leave out the bucket's default
+     encryption";
    - a POST object whose form names it in upper or mixed case, with Task
      BC-32.
 
    A CompleteMultipartUpload that names an encryption is answered 501,
-   where radosgw completes it (docs/differences.md, "Writes that ask for
-   encryption answer 501, SSE-S3 and SSE-KMS until phase 2 and SSE-C
-   until phase 4").
+   where radosgw completes it (docs/differences.md, "A write that names a
+   customer's key answers 501 until phase 4, and a completion that names
+   any encryption answers 501").
 
    The three bucket-encryption configuration ops behave as a radosgw
    with no backend configured. A configuration is stored in radosgw's

@@ -352,6 +352,7 @@ its checks against the source at a named tag.
 | [radosgw's CopyObject ignores the destination's default encryption, and Squid's every encryption header](#radosgws-copyobject-ignores-the-destinations-default-encryption-and-squids-every-encryption-header) | [#23264](https://tracker.ceph.com/issues/23264), [#74034](https://tracker.ceph.com/issues/74034), [#74739](https://tracker.ceph.com/issues/74739), [#78731](https://tracker.ceph.com/issues/78731), [#81284](https://tracker.ceph.com/issues/81284), [#82706](https://tracker.ceph.com/issues/82706), [#82707](https://tracker.ceph.com/issues/82707), [#83312](https://tracker.ceph.com/issues/83312), [#83461](https://tracker.ceph.com/issues/83461) | [ceph/ceph#63794](https://github.com/ceph/ceph/pull/63794), [ceph/ceph#69277](https://github.com/ceph/ceph/pull/69277), [ceph/ceph#72291](https://github.com/ceph/ceph/pull/72291), [ceph/ceph#73686](https://github.com/ceph/ceph/pull/73686), [ceph/ceph#74053](https://github.com/ceph/ceph/pull/74053) |  |
 | [radosgw stores a POST object in the clear when its form names the encryption in upper or mixed case](#radosgw-stores-a-post-object-in-the-clear-when-its-form-names-the-encryption-in-upper-or-mixed-case) | pending | pending | ✓ |
 | [radosgw stores a part in the clear when it names an encryption its upload does not have](#radosgw-stores-a-part-in-the-clear-when-it-names-an-encryption-its-upload-does-not-have) | pending | pending | ✓ |
+| [radosgw passes an unencrypted part through a policy that requires encryption](#radosgw-passes-an-unencrypted-part-through-a-policy-that-requires-encryption) | pending | pending | ✓ |
 | [radosgw's PutBucketEncryption and DeleteBucketEncryption answer without CORS headers](#radosgws-putbucketencryption-and-deletebucketencryption-answer-without-cors-headers) | pending | pending | ✓ |
 | [radosgw answers fifteen more S3 operations without CORS headers](#radosgw-answers-fifteen-more-s3-operations-without-cors-headers) | pending | pending | ✓ |
 | [radosgw sends no document to a request with an Origin when the bucket's CORS configuration does not decode](#radosgw-sends-no-document-to-a-request-with-an-origin-when-the-buckets-cors-configuration-does-not-decode) | pending | pending | ✓ |
@@ -2323,9 +2324,9 @@ Every new entry adds its row to this table, in document order.
   names no route reads neither. A PutObject naming encryption in the query
   with a value is refused as if a header had named it, but that a header's
   own value stands before it and no setting is taken from it
-  (`askedEncryption`, `internal/s3/askedencryption.go`), and an UploadPart
-  is answered 501, so nothing is stored in the clear. A presigned SigV2 request's signed
-  query meta is read as before, and SigV4 and anonymous requests are
+  (`askedEncryption`, `internal/s3/askedencryption.go`), and so are an
+  UploadPart and an UploadPartCopy, so nothing is stored in the clear. A
+  presigned SigV2 request's signed query meta is read as before, and SigV4 and anonymous requests are
   unchanged.
   Specs in `internal/auth/headerquery_test.go` store none of a
   header-signed PutObject's or UploadPart's query meta, take no condition
@@ -19962,14 +19963,13 @@ Every new entry adds its row to this table, in document order.
   and it reads what an older radosgw stored.
 - **rgw-go:** `sse.BucketEncryptionConfig.Validate` (`internal/sse/xml.go`)
   refuses the key id without an algorithm and stores `BucketKeyEnabled`
-  alone, as radosgw does. A PutObject and a CreateMultipartUpload into a
-  bucket whose default holds the key id take it for `aws:kms` and are refused
-  400 (`op.EncryptionDefaults`, `internal/op/encryption.go`;
-  `docs/differences.md`, "A default with a KMS key id and no algorithm is
-  taken for aws:kms"), and are stored under `BucketKeyEnabled` alone. A
-  CopyObject and a part into a bucket with any stored default are answered
-  501 (`bucketEncryptionUnserved`, `internal/op/putobject.go`) until Task
-  BC-26 reaches them.
+  alone, as radosgw does. A PutObject, a CreateMultipartUpload and a
+  CopyObject into a bucket whose default holds the key id take it for
+  `aws:kms` and are refused 400 (`op.EncryptionDefaults`,
+  `internal/op/encryption.go`; `docs/differences.md`, "A default with a KMS
+  key id and no algorithm is taken for aws:kms"), and are stored under
+  `BucketKeyEnabled` alone. A part is stored under either, as its upload
+  decides its encryption.
 - **Upstream:** pending for the write: no issue the tracker's search finds
   for `get_encryption_defaults`, `BucketKeyEnabled` or `KMSMasterKeyID` on
   2026-12-23 names it. Three pull requests bear on the rules that reach it.
@@ -20028,11 +20028,12 @@ Every new entry adds its row to this table, in document order.
   since ed51c91a068, which no tag held on 2026-12-23. The copy's own
   algorithm is read on Tentacle since v20.2.3. The squid branch has neither
   half.
-- **rgw-go:** unaffected: a CopyObject that names an encryption, or whose
-  destination has a stored default, is answered 501 (docs/differences.md,
-  "Writes that ask for encryption answer 501, SSE-S3 and SSE-KMS until
-  phase 2 and SSE-C until phase 4") until Task BC-26, which gives both a
-  PutObject's answer.
+- **rgw-go:** does not reproduce either half. A CopyObject that names an
+  encryption, or whose destination's default does, is refused as a PutObject
+  is, on both releases (`copyEncryption`, `internal/s3/copyobject.go`;
+  docs/differences.md, "A CopyObject that names an encryption is refused as a
+  PutObject is" and "A CopyObject into a bucket with a default encryption is
+  refused as a PutObject is").
 - **Upstream:**
   - The default is [#81284](https://tracker.ceph.com/issues/81284), fixed
     at main 002cab05be7 by
@@ -20191,7 +20192,9 @@ Every new entry adds its row to this table, in document order.
     and `verify_permission` puts them in the policy environment
     ([rgw_op.cc:3975](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3975),
     [rgw_op.cc:4184](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4184)),
-    where they satisfy a policy that requires encryption.
+    where they satisfy a policy that requires encryption ("[radosgw passes an
+    unencrypted part through a policy that requires
+    encryption](#radosgw-passes-an-unencrypted-part-through-a-policy-that-requires-encryption)").
   - Reproduced on disposable rooket clusters without a key server, over TLS
     and over plain HTTP, with `rgw_crypt_require_ssl` on. On both releases a
     part that sent SSE-C's three headers, `AES256`, or `aws:kms` with a key
@@ -20228,14 +20231,13 @@ Every new entry adds its row to this table, in document order.
   is main at 8274733cec9
   ([rgw_rest_s3.cc:3268-3307](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_rest_s3.cc#L3268-L3307),
   [rgw_crypt.cc:3008-3009](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_crypt.cc#L3008-L3009)).
-- **rgw-go:** does not reproduce it. `uploadPartParams`
-  (`internal/s3/multipart.go`) refuses a part that names an encryption with
-  a value, in a header or the query, with 501 before it authorizes the
-  request or reads the upload (`askedRefusal`, `internal/s3/putobject.go`;
-  docs/differences.md, "Writes that ask for encryption answer 501, SSE-S3
-  and SSE-KMS until phase 2 and SSE-C until phase 4"). Task BC-26 gives a
-  part that names an algorithm a PutObject's refusal instead, and SSE-C
-  keeps the 501 until phase 4. `UploadPart.refuseEncrypted`
+- **rgw-go:** does not reproduce it. A part that names an algorithm, in a
+  header or the query, is refused as a PutObject is, once the requester is
+  authorized and the upload read (`Encryption.PartRefusal`,
+  `internal/op/encryption.go`; docs/differences.md, "A part that names an
+  algorithm is refused when its upload is not encrypted"), and one that names
+  SSE-C is 501 until phase 4, before either (`partEncryption`,
+  `internal/s3/multipart.go`). `UploadPart.refuseEncrypted`
   (`internal/op/uploadpart.go`) answers the opposite case, a part of an
   upload that has a crypt mode.
 - **Upstream:** pending: sent for reproduction and disclosure. No report was
@@ -20254,6 +20256,108 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#74921](https://github.com/ceph/ceph/pull/74921), open, refuses
   one that has a mode, and changes nothing for one that has none.
 - **Found:** phase 2 Task BC-27a, 2026-12-23, recording radosgw's answers.
+
+## radosgw passes an unencrypted part through a policy that requires encryption
+
+- **Kind:** defect, possibly security-relevant. A bucket policy that denies
+  `s3:PutObject` on the `Null` of `s3:x-amz-server-side-encryption` is
+  written to keep unencrypted writes out. Under it an UploadPart, into an
+  upload created without encryption, is answered 200 and stored unencrypted
+  when the part names an algorithm, and an UploadPart or an UploadPartCopy
+  that names nothing is too once the bucket has a default encryption. A
+  CompleteMultipartUpload that names an algorithm is then answered 200, and
+  its object is unencrypted. Reproduced on running radosgw v20.2.6 on
+  2026-12-24; the parts were recorded on v19.2.7 and v20.2.4 on 2026-12-23.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - `verify_permission` makes the policy's keys of `crypt_attribute_map`
+    ([rgw_op.cc:3975](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3975),
+    [rgw_op.cc:4184](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4184)),
+    which holds whatever encryption the part's request named.
+  - A part's `get_params` runs `get_encryption_defaults` as a PutObject's
+    does
+    ([rgw_rest_s3.cc:2620](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L2620),
+    [rgw_rest_s3.cc:2773](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2773)),
+    which puts the default's algorithm in the map when the request sends
+    none
+    ([rgw_rest_s3.cc:213-215](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L213-L215),
+    [rgw_rest_s3.cc:210-212](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L210-L212)).
+  - What encrypts a part never reads the map: `get_encrypt_filter` goes by the
+    attrs its upload stored
+    ([rgw_rest_s3.cc:2859-2876](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L2859-L2876),
+    [rgw_rest_s3.cc:2984-3002](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2984-L3002);
+    "[radosgw stores a part in the clear when it names an encryption its
+    upload does not
+    have](#radosgw-stores-a-part-in-the-clear-when-it-names-an-encryption-its-upload-does-not-have)").
+  - The completion's keys come from its own headers in the same way
+    ("[radosgw's CompleteMultipartUpload evaluates encryption condition keys
+    from headers it
+    ignores](#radosgws-completemultipartupload-evaluates-encryption-condition-keys-from-headers-it-ignores)").
+  - Reproduced on v20.2.6 over plain HTTP, without a default: an upload was
+    created that named no encryption, and then the policy was put. A part
+    that named nothing was 403. One that sent
+    `x-amz-server-side-encryption: AES256` was 200, and its RADOS object held
+    the bytes that were sent. The completion was 403 without that header and
+    200 with it. A GET then returned the object without an encryption header,
+    and no RADOS object of it had an encryption attr.
+  - Reproduced there with a default of `AES256`, put after the upload was
+    created and before the policy: an UploadPart and an UploadPartCopy that
+    named nothing were 200, without an `x-amz-server-side-encryption` header
+    in the answer, and were stored as they were sent. A default of `aws:kms`
+    did the same, and so did an upload a grantee began before the default.
+    The parts of an upload created after the default were encrypted, under a
+    stand-in for a Vault transit server. The sequence itself needs no key
+    server, since nothing in it asks for a key.
+  - Recorded on v19.2.7 and v20.2.4, on disposable rooket clusters without a
+    key server, over TLS and over plain HTTP: the same sequence with a
+    default of `AES256`, as far as a part that named nothing, was 200 on
+    both. In a bucket without the default the part was 403. An UploadPartCopy,
+    over plain HTTP, was answered as an UploadPart. Without the policy the
+    same part was 200 too, and neither it nor its upload had a
+    `user.rgw.crypt` attr in RADOS; the parts stored under the policy were not
+    read there.
+  - Not run: v20.2.6 over TLS, a completion on v19.2.7 or v20.2.4, and Amazon
+    S3's own answer to such a part.
+- **Impact:** an owner whose policy requires encryption has unencrypted
+  objects written under it. Any upload created without encryption before the
+  policy, or by a principal it does not name, can still be filled and
+  completed by naming an encryption that is not applied, and once the bucket
+  has a default its parts need name nothing. An upload created under the
+  policy is unaffected: it has to name an algorithm itself, and is encrypted,
+  or refused without a key server.
+- **Releases:** v20.2.6 to the completed object, and v19.2.7 and v20.2.4 for
+  the parts, on running clusters. By the source v19.2.8
+  ([rgw_op.cc:3975](https://github.com/ceph/ceph/blob/v19.2.8/src/rgw/rgw_op.cc#L3975),
+  [rgw_op.cc:6355](https://github.com/ceph/ceph/blob/v19.2.8/src/rgw/rgw_op.cc#L6355)) and
+  v21.2.2
+  ([rgw_op.cc:4556](https://github.com/ceph/ceph/blob/v21.2.2/src/rgw/rgw_op.cc#L4556),
+  [rgw_op.cc:7466](https://github.com/ceph/ceph/blob/v21.2.2/src/rgw/rgw_op.cc#L7466)) are the
+  same, and so is main at 8274733cec9
+  ([rgw_op.cc:4692](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_op.cc#L4692),
+  [rgw_op.cc:7735](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_op.cc#L7735)).
+- **rgw-go:** does not reproduce it. A part's policy keys hold what its
+  request sends and nothing of the default (`partEncryption`,
+  `internal/s3/multipart.go`; docs/differences.md, "A part's encryption
+  condition keys leave out the bucket's default encryption"), so one that
+  names nothing is 403 whatever the default. One that names an algorithm
+  passes the policy and is then refused 400 (docs/differences.md, "A part
+  that names an algorithm is refused when its upload is not encrypted"), and
+  a completion that names any encryption is 501 (docs/differences.md, "A
+  write that names a customer's key answers 501 until phase 4, and a
+  completion that names any encryption answers 501").
+- **Upstream:** pending. No report was found on 2026-12-23, nor one of the
+  form without a default on 2026-12-24. The tracker was searched for
+  `get_encryption_defaults`, `rgw_iam_add_crypt_attrs`, "bucket default
+  encryption policy condition UploadPart", "default encryption Null
+  condition policy" and "s3:x-amz-server-side-encryption policy multipart",
+  and the ceph/ceph pull requests for `get_encryption_defaults`,
+  `rgw_iam_add_crypt_attrs`, "rgw default encryption bucket policy" and "rgw
+  UploadPart default encryption". The nearest is
+  [#74739](https://tracker.ceph.com/issues/74739), fixed by
+  [ceph/ceph#73686](https://github.com/ceph/ceph/pull/73686), the policy keys
+  a CopyObject lacks, which changes nothing for a part.
+- **Found:** phase 2 Task BC-26, 2026-12-23, by a check of rgw-go's own parts,
+  in the answers Task BC-27a recorded from radosgw; the form without a default
+  when it was reproduced.
 
 ## radosgw's PutBucketEncryption and DeleteBucketEncryption answer without CORS headers
 
@@ -39499,8 +39603,12 @@ Every new entry adds its row to this table, in document order.
 
 ## radosgw's CompleteMultipartUpload evaluates encryption condition keys from headers it ignores
 
-- **Kind:** defect, not security-relevant on its own. Unreproduced: derived
-  from the source.
+- **Kind:** defect, not security-relevant on its own: the object is as
+  encrypted as its parts. With a part that was stored in the clear it is the
+  last step of "[radosgw passes an unencrypted part through a policy that
+  requires
+  encryption](#radosgw-passes-an-unencrypted-part-through-a-policy-that-requires-encryption)".
+  Reproduced on running radosgw v20.2.6 on 2026-12-24.
 - **Evidence:** paths are under `src/rgw/`.
   - `RGWCompleteMultipart::verify_permission` adds the encryption condition
     keys from `crypt_attribute_map`, which `init_meta_info` fills from the
@@ -39536,7 +39644,14 @@ Every new entry adds its row to this table, in document order.
     bucket's default encryption for a write that sends an empty encryption
     header" (`rgw_iam_add_crypt_attrs`, which adds a key for a name whatever
     its value).
-- **Releases:** v19.2.7 and v20.2.4; v20.2.5 too, whose
+  - Reproduced on v20.2.6 over plain HTTP: under a `Deny` on the `Null` of
+    `s3:x-amz-server-side-encryption`, the completion of an upload created
+    without encryption was 403 without the header and 200 with
+    `x-amz-server-side-encryption: AES256`, and a GET returned the object
+    without an encryption header. The KMS key id and the SSE-C algorithm were
+    not run.
+- **Releases:** v20.2.6 on a running cluster. By the source v19.2.7 and
+  v20.2.4; v20.2.5 too, whose
   `verify_permission` adds the same keys
   ([rgw_op.cc:7204-7219](https://github.com/ceph/ceph/blob/v20.2.5/src/rgw/rgw_op.cc#L7204-L7219))
   and whose `verify_encryption` reads the request only for an SSE-C upload
@@ -39545,11 +39660,12 @@ Every new entry adds its row to this table, in document order.
   value in any encryption header or query parameter is refused 501 once the
   requester is authorized and before anything is read or written
   (`CompleteMultipart.AskedEncryption`, `internal/op/completemultipart.go`;
-  `docs/differences.md`, "Writes that ask for encryption answer 501, SSE-S3
-  and SSE-KMS until phase 2 and SSE-C until phase 4").
+  `docs/differences.md`, "A write that names a customer's key answers 501
+  until phase 4, and a completion that names any encryption answers 501").
 - **Upstream:** pending.
 - **Found:** phase 2 task WP-29's scoped re-review, 2026-11-15, and WP-32's
-  reviews, 2026-11-20; derived from the source, not reproduced.
+  reviews, 2026-11-20; derived from the source, and reproduced on
+  2026-12-24.
 
 ## radosgw decides a delete's object-lock check on bucket info loaded before object lock was enabled
 
