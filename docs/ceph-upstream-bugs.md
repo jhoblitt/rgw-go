@@ -664,6 +664,7 @@ its checks against the source at a named tag.
 | [radosgw removes a bucket's index when a metadata put fails to initialize one shard](#radosgw-removes-a-buckets-index-when-a-metadata-put-fails-to-initialize-one-shard) | none | none | ✓ |
 | [radosgw's key create answers success on a retry though the key was never indexed](#radosgws-key-create-answers-success-on-a-retry-though-the-key-was-never-indexed) | none | none | ✓ |
 | [radosgw deletes an access key's index whoever it names](#radosgw-deletes-an-access-keys-index-whoever-it-names) | none | none | ✓ |
+| [radosgw's user removal with purge-data leaves a bucket an unlink took off the user's list](#radosgws-user-removal-with-purge-data-leaves-a-bucket-an-unlink-took-off-the-users-list) | none | none | ✓ |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -43369,3 +43370,63 @@ Every new entry adds its row to this table, in document order.
   "radosgw's user removal reports success over a lost version race, leaving the
   user without its indexes". We have filed nothing.
 - **Found:** plan task F66, 2026-12-23, writing rgw-go's user removal.
+
+## radosgw's user removal with purge-data leaves a bucket an unlink took off the user's list
+
+- **Kind:** defect. Reproduced on a running radosgw v20.2.6. Not a security
+  defect: every step is an administrator's.
+- **Evidence:**
+  - An unlink, `radosgw-admin bucket unlink` or `POST /admin/bucket`, removes the
+    bucket from the owner's list and writes the entry point with `linked` false.
+    The entry point keeps its owner, and the instance is not written
+    (`do_unlink_bucket`,
+    [rgw_bucket.cc:3416-3454](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L3416-L3454);
+    `unlink_bucket`,
+    [rgw_bucket.cc:3506-3540](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L3506-L3540)).
+  - A user's removal looks for the user's buckets in that list alone, to refuse
+    without purge-data and to purge with it (`RGWUser::execute_remove`,
+    [rgw_user.cc:1952-1985](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_user.cc#L1952-L1985),
+    [rgw_user.cc:1958-1991](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L1958-L1991)),
+    and `remove_user_info` reads no bucket record either
+    ([svc_user_rados.cc:551-630](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_user_rados.cc#L551-L630),
+    [svc_user_rados.cc:526-604](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_user_rados.cc#L526-L604)).
+  - The documentation says that purge-data "purges all data associated with the
+    UID"
+    ([admin.rst:222-223](https://github.com/ceph/ceph/blob/v19.2.7/doc/radosgw/admin.rst#L222-L223),
+    [admin.rst:224-225](https://github.com/ceph/ceph/blob/v20.2.4/doc/radosgw/admin.rst#L224-L225)),
+    "the buckets and objects belonging to the user"
+    ([adminops.rst:810-813](https://github.com/ceph/ceph/blob/v19.2.7/doc/radosgw/adminops.rst#L810-L813),
+    [adminops.rst:1531-1534](https://github.com/ceph/ceph/blob/v20.2.4/doc/radosgw/adminops.rst#L1531-L1534)).
+  - On v20.2.6, in a single zone: a user made a bucket and a private object, and
+    after `radosgw-admin bucket unlink --uid=U --bucket=B`, `radosgw-admin user rm
+    --uid=U` answered 0 with `--purge-data` and without it. Without the unlink it
+    refuses a user with buckets unless `--purge-data` is given. The bucket and the
+    object stayed, and `bucket stats` and the bucket's metadata went on naming the
+    user as owner. A user made again with the uid and new keys read and deleted
+    both.
+  - Not run: a bucket an account owns.
+- **Trigger:** `bucket unlink` of a user's bucket, then `user rm --purge-data` of
+  the user.
+- **Impact:** the removal answers success and leaves the bucket, its index and its
+  objects, in no user's list and with an owner that is gone. A user made again
+  with a removed uid is taken for the old one with no unlink too: it reads what the
+  old one wrote into other users' buckets, and has what a bucket policy grants the
+  uid.
+- **Releases:** run on v20.2.6. By source v19.2.7, v19.2.8, v20.2.4 and v21.2.2
+  have the same removal, and an unlink that does the same. ceph main at
+  b2f7fff4efe (2026-12-23) adds a purge of the user's vector buckets, and leaves
+  the rest as it is.
+- **rgw-go:** the same, with purge-data and without. Run on the emulator on both
+  releases, 2026-12-23: the removal answers 200, and the bucket, its index and its
+  object stay. `docs/differences.md`, "The admin user routes answer store
+  failures, and keep the account users index clean where radosgw leaves entries
+  behind", names it, and plan task F76 is to settle whether the removal refuses.
+- **Upstream:** none. On 2026-12-23 searches of the tracker's full text for
+  `unlink_bucket`, `execute_remove`, `purge-data`, `purge-data unlinked bucket`,
+  `user rm purge-data bucket` and `bucket unlink user rm`, and of ceph/ceph's pull
+  requests for `unlink_bucket`, `execute_remove` and `purge-data`, found no report
+  and no fix. The nearest are
+  [#83804](https://tracker.ceph.com/issues/83804), a purge that takes another
+  owner's bucket, and [#82478](https://tracker.ceph.com/issues/82478), one that
+  leaves the user's MFA devices. We have filed nothing.
+- **Found:** plan task F66's adversarial review, 2026-12-23.
