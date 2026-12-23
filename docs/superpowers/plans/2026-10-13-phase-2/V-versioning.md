@@ -4689,13 +4689,13 @@ left it rather than changing it — "F5 is an unsettled observation about `compl
      invariant F5 doubts, stated as the thing to hold.
   5. V26's rule is unaffected: no cancel lowers an entry below a landed write.
 - **Seams:** none new. The task reads the cancels V25 and V33 leave and the record they consult.
-- **Specs:** on both releases, against the emulator:
+- **Specs:** on both releases, on a cluster, with what T-12 gives for holding an operation:
   - one per cancel the enumeration finds reachable on a listed, current entry, asserting the flags
     and both answers;
   - a mutation per cancel the enumeration finds unreachable, which sends it on a listed, current
     entry and must fail;
-  - V33's family in the schedule harness extended with the arm the enumeration says reaches it, if
-    any, so that the schedule is shown rather than argued.
+  - the arm the enumeration says reaches it, if any, drawn by what replaces the schedule harness, so
+    that the schedule is shown rather than argued.
 - **s3-tests (PP-19):** none: the window lies between two RADOS ops of one request, and no S3
   client can hold it open.
 - **Exclusions and registry:** `docs/ceph-upstream-bugs.md` gains or extends an entry for
@@ -4703,8 +4703,9 @@ left it rather than changing it — "F5 is an unsettled observation about `compl
   already carries `complete_op`'s stale-epoch write-back on cancel (this unit's defect 2, tracker
   #80894), and the reset belongs with it rather than as a second entry if it is one at all.
   `docs/differences.md` records whatever answer differs from radosgw's.
-- **Depends on:** V33 merged, whose cancels and whose record the enumeration reads. **PR:** one.
-  **Brief:** about 25 lines.
+- **Depends on:** T-12, by the owner on 2026-12-23, since its specs would otherwise be written twice;
+  V33 merged, whose cancels and whose record the enumeration reads. **PR:** one. **Brief:** about 25
+  lines.
 
 ### Task V41: the pending-entry disk check reads its head through the purge's reference, so the entry stays listed and the purge still frees it
 
@@ -5514,7 +5515,8 @@ recordings land one at a time through the controller.
 | after V25 | V33, V34, V35 | V25, whose read, wait, compare list and record V33 uses, whose entry read, compare and give-way record V34's link carries, and whose rule that a record keeps its OLH tag V35's placement rests on |
 | late | V36 | V25 merged |
 | after V32 | V41, then V38, then V37, then V39; V42 beside them | V32 merged, whose refusal, purge-scoped reference and differences entry the four change |
-| after V33 | V40, V43 | V33 merged; V43 also V32, whose completion reads the current version for a replay V43 found it still needs |
+| after V33 | V43 | V33 and V32 merged; V32's completion reads the current version for a replay V43 found it still needs |
+| after T-12 | V40 | V33 merged; T-12 |
 | after V43 | V44 at once, right behind V43; then V45, then V46 | V43 merged, whose guarded completion V45 extends and whose schedules V46 uses; V46 changes `internal/driver/olh.go` as V45 does; V44 mends a write lost on main |
 | after V44 | V47; V48 | V44 merged, whose judged refusals both use; V48 also V43, whose `completeLocked` it changes |
 | after V45 | V49 | V44 and V45 merged: V45 changes the removal's completion just before the clear V49 guards |
