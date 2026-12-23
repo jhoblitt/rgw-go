@@ -346,7 +346,7 @@ var _ = Describe("Abort", func() {
 	})
 
 	Describe("safety", func() {
-		It("removes only the meta object of an upload whose recorded completion stands (ceph/ceph#72103)", func(ctx SpecContext) {
+		It("removes an upload whose recorded completion stands with its parts' index entries, and keeps their data (ceph/ceph#72103)", func(ctx SpecContext) {
 			up, etags := uploadWithParts(ctx, 5<<20, 5<<20)
 			up.WriteTag = "tx-first"
 			leaveMeta(ctx, up, etags)
@@ -358,11 +358,12 @@ var _ = Describe("Abort", func() {
 			settle(s)
 			Expect(c.Object(extraPoolName, "", mOID)).To(BeNil())
 			Expect(execMethods(c.WritesTo(extraPoolName, "", mOID))).To(Equal([]string{"lock", "lock", "assert_locked", "obj_remove", "check_conds", "unlock"}), "the first lock op finds the completion's")
-			Expect(c.Reads(extraPoolName, "", mOID)).To(Equal(1), "the meta object's attrs; no part listing")
+			Expect(c.Reads(extraPoolName, "", mOID)).To(Equal(2), "the meta object's attrs and the part listing")
 			Expect(allGCEntries(c)).To(BeEmpty(), "no part goes to the GC")
 			dels := indexCompletions(c, shard, rgwcls.OpDel)
 			Expect(dels).To(HaveLen(1))
-			Expect(dels[0].RemoveObjs).To(BeEmpty(), "the meta object alone, as the PR removes it")
+			Expect(dels[0].RemoveObjs).To(ConsistOf(rgwcls.ObjKey{Name: partEntry(up, 1)}, rgwcls.ObjKey{Name: partEntry(up, 2)}),
+				"the PR leaves these, and no later request can retire them, so the bucket could never be deleted")
 			for n := 1; n <= 2; n++ {
 				Expect(c.Object(testDataPool, "", partHeadOID("k."+up.ID, n))).NotTo(BeNil(), "part %d's data", n)
 			}

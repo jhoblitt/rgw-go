@@ -368,7 +368,7 @@ review and verified against the tree.
   ("AbortMultipartUpload leaves a completed upload's parts alone"). The
   one exception is an unlinked null version, which keeps
   its parts and its data under its key's OLH head, the abort removing the
-  meta object alone, as that entry states. The PR's replay answers 200
+  meta object and the parts' index entries alone, as that entry states. The PR's replay answers 200
   with the recorded instance
   without reading its link (`driver/rados/rgw_sal_rados.cc:4632-4664` at
   2c1db8239cc), so a version whose link never landed is answered as
@@ -13639,6 +13639,63 @@ does the following.
   spelling it `07` registers `part.7` where radosgw registers `part.07`.
   Only an upload that a radosgw older than the v2 ids created reaches
   this; rgw-go and every current radosgw make v2 ids.
+- **A part is numbered from 1 to rgw_multipart_part_upload_limit.** rgw-go
+  answers 400 InvalidArgument to an UploadPart or UploadPartCopy whose
+  `partNumber` is below 1 or above `rgw_multipart_part_upload_limit`, 10,000
+  by default and Amazon S3's own bound, and stores nothing for it
+  (`uploadPartParams`, `internal/s3/multipart.go`). radosgw stores a part
+  under any 32-bit number through v19.2.7 and v20.2.4. From v20.2.5 it
+  refuses one below 1 or above 10,000 as rgw-go does
+  ([rgw_rest_s3.cc:2857-2860](https://github.com/ceph/ceph/blob/v20.2.5/src/rgw/rgw_rest_s3.cc#L2857-L2860)),
+  but its bound is that literal: with the option raised rgw-go stores a part
+  10,001 that such a radosgw refuses, and with it lowered rgw-go refuses
+  parts that every radosgw stores. radosgw reads the option only to bound
+  the count of parts a completion names, as rgw-go also does. A number is
+  spelled as radosgw takes it, with leading white space, a sign and zeros
+  (`docs/ceph-upstream-bugs.md`, "[radosgw registers a part numbered below
+  1, which no completion or abort
+  lists](ceph-upstream-bugs.md#radosgw-registers-a-part-numbered-below-1-which-no-completion-or-abort-lists)").
+- **Every part an upload registers is retired with it.** radosgw's
+  completion, abort and bucket delete retire the parts their listing names
+  and leave the others' objects and index entries for good, at v19.2.7,
+  v20.2.4 and v20.2.5. rgw-go retires these too, their objects to the GC and
+  their entries with the meta object's removal (`registeredParts`,
+  `internal/driver/mp_cleanup.go`):
+  - a part numbered below 1, which a radosgw through v19.2.7 or v20.2.4
+    stored. It belongs to no completed object, so the retry of a completion,
+    and the abort of an upload already completed, retire it as well. A
+    completion that names one answers 400 InvalidPart, as radosgw's does.
+    Part 0's head is `<prefix>0` in the `shadow` namespace, not
+    `<prefix>.0` in the `multipart` one
+    ([rgw_obj_manifest.cc:209-258](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_obj_manifest.cc#L209-L258),
+    [rgw_obj_manifest.cc:209-258](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_obj_manifest.cc#L209-L258)),
+    and its entry is retired under that name;
+  - for an upload without a v2 id, a part whose number another key spells
+    too, such as `part.1` beside `part.01`, of which a listing keeps the
+    last;
+  - the head of an empty part, on an abort and in a part's history
+    (`docs/ceph-upstream-bugs.md`, "[radosgw's abort leaves an empty part's
+    head and its index
+    entry](ceph-upstream-bugs.md#radosgws-abort-leaves-an-empty-parts-head-and-its-index-entry)").
+
+  Four limits:
+  - What a radosgw left of an upload it ended is out of reach, since the
+    meta object that registered it is gone: a part below 1, and after its
+    abort an empty part's head and the part's earlier uploads. Their index
+    entries stay, so an S3 DeleteBucket answers 409 BucketNotEmpty ("A
+    bucket delete refuses a bucket whose index counts an entry no listing
+    shows"), where radosgw's answers 204 and leaves their objects with
+    nothing to count them. An admin bucket removal with `purge-objects`
+    removes such a bucket with its objects, and leaves theirs too.
+  - A gateway that stops between the meta object's removal and the index op
+    that follows it leaves the index entry of every part, and no upload to
+    abort. radosgw has the same window
+    ([rgw_rados.cc:6071-6109](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6071-L6109),
+    [rgw_rados.cc:6685-6723](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6685-L6723)).
+  - A part record that does not decode fails the completion and the abort
+    with 500 UnknownError below part 1 as above it, where radosgw does not
+    read one below part 1. Only a damaged record reaches this.
+  - ListParts lists what radosgw's does.
 - **CompleteMultipartUpload checks the part heads and keeps the parts until
   its head is written.** rgw-go validates and assembles a completion as
   `RadosMultipartUpload::complete` does (`driver/rados/rgw_sal_rados.cc:3433-3640`
@@ -13888,12 +13945,34 @@ does the following.
     without following the key's OLH, current or not; when it is a completed
     object, an unversioned head, the null version carrying the recorded tag,
     or a version whose link landed as the replay reads it, rgw-go
-    removes the meta object alone, behind its version and with its own size
-    off the quota cache, lists no part and queues nothing, and answers 204,
-    as
+    removes the meta object, behind its version and with its own size off
+    the quota cache, and answers 204, as
     [ceph/ceph#72103](https://github.com/ceph/ceph/pull/72103)'s abort
-    does at its head, 2c1db8239cc. The parts' index entries stay, as in the
-    PR. A version whose link never landed, which a retry answered 500 or
+    does at its head, 2c1db8239cc. The PR lists no part and leaves their
+    index entries, over which rgw-go's bucket delete would answer 409 ("A
+    bucket delete refuses a bucket whose index counts an entry no listing
+    shows"). rgw-go lists the parts once, removes every part's entry with
+    the meta object, and once it is gone queues for the GC only the uploads
+    of a part under a prefix no stored version of the key names, as a
+    completion's retry does (`standingCleanup`,
+    `internal/driver/mp_cleanup.go`). The recorded version need not be the
+    only one: a radosgw knows no record, so it completes the upload again,
+    with the parts sent since, into a version of its own. The other versions
+    are read, as "CompleteMultipartUpload finishes an earlier completion of
+    its upload instead of writing it again" reads them, only when a part has
+    an upload the recorded version does not name. Where the index cannot
+    tell what a version may come to name, every part keeps its objects, and
+    those no version names leak: while a write other than the recorded
+    completion's is prepared on an entry of the key, and in an indexless
+    bucket. A completion whose lock lapsed before it prepared its index op,
+    or whose pending op a listing has since dropped, shows nowhere, and may
+    still write a head over parts the abort freed; so may one over any
+    upload an abort retires, at both gateways.
+    An earlier upload of a part under a
+    prefix the object does name is kept, and leaks: part 1's first upload,
+    when part 1 was sent twice and part 2 once, since both parts' first
+    uploads take the upload's own prefix.
+    A version whose link never landed, which a retry answered 500 or
     412, is removed first, its instance entry and then its head, its parts
     to the GC, and the abort goes on as for an upload never completed,
     where the PR's abort leaves that version unlisted with the upload's
@@ -13905,8 +13984,8 @@ does the following.
     the version by the head's live tag and the data of the list entry at its
     epoch, as a completion that finds no record links the version it finds
     (`linkRecorded`, `internal/driver/mp_complete.go`), and the linked
-    version's upload is still the one whose abort removes the meta object
-    alone while the unlinked version's is still reclaimed, where judging
+    version's upload is still the one whose abort keeps the object's parts
+    while the unlinked version's is still reclaimed, where judging
     such an entry by the recorded tag alone leaves both uploads no exit at
     all. The recorded tag decides something narrower: whether a **replay**
     may answer success for the version. A replay of a head that no longer
@@ -14007,7 +14086,8 @@ does the following.
     still come in the round trip between them; a link the new holder makes
     then meets the compare or the missing entry above, and cannot leave the
     index naming a version without its head. An unlinked null
-    version keeps its parts and the abort removes the meta object alone: its
+    version keeps its parts and the abort removes the meta object and the
+    parts' index entries alone: its
     head is the key's OLH head, which a failed null write also leaves;
   - otherwise, when any completion or abort has locked the upload before,
     the head of every stored version of the key, on a bucket of any

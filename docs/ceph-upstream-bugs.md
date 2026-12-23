@@ -584,7 +584,9 @@ its checks against the source at a named tag.
 | [radosgw takes a peer address as aws:SourceIp unparsed, and NotIpAddress is false for one that does not parse](#radosgw-takes-a-peer-address-as-awssourceip-unparsed-and-notipaddress-is-false-for-one-that-does-not-parse) | pending | pending | ✓ |
 | [radosgw matches an ARN's account without regard to case](#radosgw-matches-an-arns-account-without-regard-to-case) | pending | pending | ✓ |
 | [radosgw holds a request's versionId to no rule, though its head names rely on version ids without an underscore](#radosgw-holds-a-requests-versionid-to-no-rule-though-its-head-names-rely-on-version-ids-without-an-underscore) | pending | pending | ✓ |
-| [radosgw registers a part numbered below 1, which no completion or abort lists](#radosgw-registers-a-part-numbered-below-1-which-no-completion-or-abort-lists) | pending | pending | ✓ |
+| [radosgw registers a part numbered below 1, which no completion or abort lists](#radosgw-registers-a-part-numbered-below-1-which-no-completion-or-abort-lists) | pending | [ceph/ceph#69336](https://github.com/ceph/ceph/pull/69336), tentacle [#71238](https://github.com/ceph/ceph/pull/71238) (the refusal alone) | ✓ |
+| [radosgw's abort leaves an empty part's head and its index entry](#radosgws-abort-leaves-an-empty-parts-head-and-its-index-entry) | [#85486](https://tracker.ceph.com/issues/85486) | [ceph/ceph#75779](https://github.com/ceph/ceph/pull/75779) | ✓ |
+| [radosgw retires a part's earlier uploads by the stripes of its last one](#radosgw-retires-a-parts-earlier-uploads-by-the-stripes-of-its-last-one) | [#85486](https://tracker.ceph.com/issues/85486) | [ceph/ceph#75779](https://github.com/ceph/ceph/pull/75779) | ✓ |
 | [radosgw writes a bucket tag's key as a member name, unescaped, in the admin bucket stats](#radosgw-writes-a-bucket-tags-key-as-a-member-name-unescaped-in-the-admin-bucket-stats) | pending | pending | ✓ |
 | [radosgw's list_parts reads an upload's whole part omap for every page once its part numbers have a gap](#radosgws-list_parts-reads-an-uploads-whole-part-omap-for-every-page-once-its-part-numbers-have-a-gap) | pending | pending | ✓ |
 | [radosgw's bucket instance metadata put names every index shard a document's num_shards counts](#radosgws-bucket-instance-metadata-put-names-every-index-shard-a-documents-num_shards-counts) | pending | pending | ✓ |
@@ -11524,7 +11526,8 @@ Every new entry adds its row to this table, in document order.
   completion of its upload instead of writing it again"). The part history
   is queued only after the head write. rgw-go's AbortMultipartUpload honors
   the record as the PR's abort does: when the head the record names carries
-  the recorded tag it removes the meta object alone and queues no part,
+  the recorded tag it removes the meta object, and the parts' index entries,
+  which the PR's leaves, and queues no part that head names,
   except for a version whose link never landed, which it removes before it
   aborts the upload once no link of it can land, and answers 500 until
   then, where the PR's abort leaves that version unlisted with the parts.
@@ -38495,8 +38498,10 @@ Every new entry adds its row to this table, in document order.
 ## radosgw registers a part numbered below 1, which no completion or abort lists
 
 - **Kind:** defect, possibly security-relevant (storage that no S3 request
-  frees). Unreproduced on radosgw: derived from the source, and seen on
-  rgw-go, which mirrors it, over its RADOS emulator.
+  frees). v20.2.5, and main as at 9ab3b6e7ee1, refuse the number; a part
+  stored before is still retired by nothing. A running radosgw stores such a part; that nothing
+  retires it is derived from the source, and was seen on rgw-go, which
+  mirrored it, over its RADOS emulator.
 - **Evidence:** paths are under `src/rgw/`; each pair of links is
   v19.2.7's, then v20.2.4's.
   - UploadPart reads `partNumber` with `strict_strtol` and checks no more
@@ -38527,17 +38532,187 @@ Every new entry adds its row to this table, in document order.
     it, so neither lists a part numbered below 1.
   - Both act on the parts they list alone, so nothing retires such a
     part's objects or its head's index entry with its upload.
-- **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** reproduces it. `partNumberArg` bounds nothing
-  (`internal/s3/putobject.go`) and `listAllParts` lists from marker 0
-  (`internal/driver/mp_cleanup.go`, `internal/driver/mp_list.go`). Its own
-  bucket delete then answers BucketNotEmpty for the index entries no
-  listing shows (`checkIndexCount`, `internal/driver/bucketops.go`). A
-  numbered plan task will change it.
-- **Upstream:** pending.
+  - Part 0 is laid out as an object without parts:
+    `get_implicit_location` names every stripe of it `<prefix><stripe>` in
+    the `shadow` namespace, the head among them
+    ([rgw_obj_manifest.cc:209-258](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_obj_manifest.cc#L209-L258),
+    [rgw_obj_manifest.cc:209-258](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_obj_manifest.cc#L209-L258)).
+  - The refusal came with the AES-256-GCM part salt:
+    `RGWPutObj_ObjStore_S3::get_params` answers EINVAL below 1 or above the
+    literal 10,000, whatever `rgw_multipart_part_upload_limit` says
+    ([rgw_rest_s3.cc:2857-2860](https://github.com/ceph/ceph/blob/v20.2.5/src/rgw/rgw_rest_s3.cc#L2857-L2860)).
+    `abort` and `complete` still list from marker 0 at v20.2.5
+    ([rgw_sal_rados.cc:3996-4022](https://github.com/ceph/ceph/blob/v20.2.5/src/rgw/driver/rados/rgw_sal_rados.cc#L3996-L4022),
+    [rgw_sal_rados.cc:4280-4323](https://github.com/ceph/ceph/blob/v20.2.5/src/rgw/driver/rados/rgw_sal_rados.cc#L4280-L4323)),
+    and on main as at 9ab3b6e7ee1.
+- **Releases:** the number is stored through v19.2.7 and v20.2.4, and refused
+  from v20.2.5. A part already stored is left behind at every release,
+  v20.2.5 included.
+- **rgw-go:** differs. It refuses the number at UploadPart and
+  UploadPartCopy, and its completion, abort and bucket delete retire such a
+  part a radosgw stored (docs/differences.md, "A part is numbered from 1 to
+  rgw_multipart_part_upload_limit" and "Every part an upload registers is
+  retired with it"). A part whose upload a radosgw already completed or
+  aborted is out of its reach: the bucket's delete answers BucketNotEmpty for
+  its index entry, which no listing shows (`checkIndexCount`,
+  `internal/driver/bucketops.go`), until an admin bucket removal with
+  `purge-objects`.
+- **Upstream:** the refusal alone is fixed, on main by 57e0250f573
+  ([ceph/ceph#69336](https://github.com/ceph/ceph/pull/69336), merge
+  14f892dc8fe) and on tentacle by 2cef4b97e00
+  ([ceph/ceph#71238](https://github.com/ceph/ceph/pull/71238), merge
+  e92c306b108), first in v20.2.5. The retirement: pending.
 - **Found:** the adversarial sweep of multipart and the admin API,
-  2026-11-21; seen on rgw-go over its emulator on both releases, and
-  derived from the source for radosgw, not reproduced.
+  2026-11-21; seen on rgw-go over its emulator on both releases. On
+  2026-12-22 (plan task WP-33) radosgw v19.2.7 and v20.2.4, each on a
+  disposable cluster, answered 200 to an UploadPart numbered 0, -1, 10001
+  and 2147483647.
+
+## radosgw's abort leaves an empty part's head and its index entry
+
+- **Kind:** defect, possibly security-relevant (storage that no S3 request
+  frees). Reproduced on a running radosgw v20.2.6.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - An UploadPart of no byte writes and registers a part as any other does,
+    with a manifest whose object size is 0.
+  - `RadosMultipartUpload::abort` walks a part's manifest from `obj_begin`
+    to `obj_end` for the GC chain, and pushes the head's index entry and
+    calls `cleanup_part_history` only when the two differ
+    ([rgw_sal_rados.cc:3207-3220](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L3207-L3220),
+    [rgw_sal_rados.cc:4047-4060](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L4047-L4060)).
+    Two iterators are equal when their offsets are
+    ([rgw_obj_manifest.h:531-536](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_obj_manifest.h#L531-L536),
+    [rgw_obj_manifest.h:542-547](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_obj_manifest.h#L542-L547)),
+    and both of an empty part's are 0. So the abort keeps the part's head,
+    each earlier upload of the part whole, and all their index entries.
+  - A completion, and `cleanup_orphaned_parts`, call `cleanup_part_history`
+    whatever the size of the part
+    ([rgw_sal_rados.cc:3577](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L3577),
+    [rgw_sal_rados.cc:4421](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L4421);
+    [rgw_sal_rados.cc:3067-3085](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L3067-L3085),
+    [rgw_sal_rados.cc:3907-3925](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L3907-L3925)).
+    With an empty last upload that removes the earlier uploads' index
+    entries and queues none of their objects ("[radosgw retires a part's earlier uploads by the stripes of its last one](#radosgw-retires-a-parts-earlier-uploads-by-the-stripes-of-its-last-one)").
+    So only an abort leaves the earlier uploads' bytes in the bucket's stats
+    and in quota, and only while the bucket exists.
+  - The completed object's manifest names no stripe of an empty part, so that
+    part's 0-byte head outlives the object.
+  - DeleteBucket answers 204 over the entries, since `check_bucket_empty`
+    counts only those outside every namespace
+    ([rgw_rados.cc:5259-5304](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5259-L5304),
+    [rgw_rados.cc:5723-5768](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L5723-L5768)),
+    and the objects, no longer counted, stay.
+  - `bucket check` reports the entries, as those of an upload without a meta
+    object, and with `--fix` unlinks them and deletes no object
+    ([rgw_bucket.cc:326-420](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L326-L420),
+    [rgw_bucket.cc:343-482](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L343-L482)).
+    `bucket rm --purge-objects` frees nothing either. `rgw-orphan-list` finds
+    the objects once the entries are gone, and deletes nothing.
+- **Reproduced:** on v20.2.6, 2026-12-22, a stock gateway on a disposable
+  cluster, after every queued GC entry was processed. A part of 20 MiB sent
+  again with no byte, then the abort, left 6 objects, 20,971,520 bytes, and 2
+  index entries; DeleteBucket answered 204 and the 6 objects stayed. A part
+  sent once with no byte, then the abort, left 1 object of 0 bytes. The
+  completed empty part's head stayed after DeleteObject and DeleteBucket.
+- **Releases:** the head and its entry since v0.93 (e504003aad7), the
+  condition read at v0.93, v0.94, v10.2.0, v12.2.0, v14.2.0, v15.2.0,
+  v16.2.0, v16.2.15, v17.2.0 and v17.2.7; the earlier uploads too since the
+  part history of
+  [ceph/ceph#49709](https://github.com/ceph/ceph/pull/49709), in reef from
+  v18.2.0 and in quincy from v17.2.8, read at
+  v17.2.8, v18.2.0, v19.2.0, v19.2.7, v20.2.0, v20.2.4, v20.2.6, v21.3.0,
+  v22.0.0 and main as at 9ab3b6e7ee1.
+- **rgw-go:** differs: an abort, and the retirement of a part's history,
+  retire an empty part's head and its entry (docs/differences.md, "Every
+  part an upload registers is retired with it"). Its bucket delete answers
+  409 BucketNotEmpty over entries a radosgw's abort left (`checkIndexCount`,
+  `internal/driver/bucketops.go`). It mirrors radosgw's completion, which
+  leaves the 0-byte head of an empty part it assembles.
+- **Upstream:** we filed [#85486](https://tracker.ceph.com/issues/85486), New,
+  whose fix, [ceph/ceph#75779](https://github.com/ceph/ceph/pull/75779), is
+  open as a draft ("rgw: free the objects that re-uploaded and empty
+  multipart parts leave", read at c8bb43f40ba): an abort and
+  `cleanup_orphaned_parts` unlink an empty part's head, queue it for the GC
+  and free the part's earlier uploads, and a completion queues the heads of
+  empty parts once the object is written. The two cover every case above. The
+  objects and entries an earlier abort left stay.
+- **Found:** plan task WP-33, 2026-12-22, reading how an abort walks a
+  part's manifest; seen on rgw-go, which mirrored it, over its RADOS
+  emulator, and then reproduced on radosgw.
+
+## radosgw retires a part's earlier uploads by the stripes of its last one
+
+- **Kind:** defect, possibly security-relevant (storage that no S3 request
+  frees and no quota counts). Reproduced on a running radosgw v20.2.6.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - A part sent again keeps its earlier uploads as prefixes alone, in
+    `past_prefixes`; no size is kept with them
+    ([cls_rgw.cc:4381-4383](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L4381-L4383),
+    [cls_rgw.cc:4783-4785](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L4783-L4785)).
+  - `cleanup_part_history` gives the last upload's manifest each past prefix
+    in turn, queues the stripes that manifest lays out, and removes the
+    earlier head's index entry
+    ([rgw_sal_rados.cc:3107-3152](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L3107-L3152),
+    [rgw_sal_rados.cc:3947-3992](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L3947-L3992)).
+    A manifest lays out one stripe for each `rgw_obj_stripe_size`, 4 MiB by
+    default, of the stored size
+    ([rgw_obj_manifest.cc:10-100](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_obj_manifest.cc#L10-L100),
+    [rgw_obj_manifest.cc:10-100](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_obj_manifest.cc#L10-L100)).
+  - So what decides is the count of stripes, ceil(size /
+    `rgw_obj_stripe_size`), not the bytes. When the last upload has fewer,
+    each earlier upload's stripes past that count are queued by no
+    completion and no abort; its head and the stripes before are. An empty
+    last upload lays out none: a completion then frees none of the earlier
+    upload, its head included, and an abort does not reach the history
+    ("[radosgw's abort leaves an empty part's head and its index entry](#radosgws-abort-leaves-an-empty-parts-head-and-its-index-entry)").
+    The size is the stored one, so by the source an equal length that
+    compresses better leaks as well; that was not run.
+  - The stripes left have no index entry, so the bucket's stats and quota do
+    not count them and DeleteBucket answers 204 over them. `bucket check`
+    reports nothing, so `--fix` changes nothing, and `bucket rm
+    --purge-objects` frees nothing. `rgw-orphan-list` finds them, and deletes
+    nothing.
+  - The gateway's quota cache errs the other way until it refreshes. An
+    abort takes one object and the current parts' accounted size
+    (`parts_accounted_size`) off it
+    ([rgw_sal_rados.cc:3222](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L3222),
+    [rgw_rados.cc:6124](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6124);
+    [rgw_sal_rados.cc:4062](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L4062),
+    [rgw_rados.cc:6738](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6738)),
+    so it still counts the earlier uploads' bytes for up to
+    `rgw_bucket_quota_ttl`, 600 s by default
+    ([rgw_quota.cc:133-143](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_quota.cc#L133-L143),
+    [rgw_quota.cc:133-143](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_quota.cc#L133-L143)),
+    and may refuse an upload the stored stats allow. That slows the leak
+    under a quota and does not bound it.
+- **Reproduced:** on v20.2.6, 2026-12-22, a stock gateway on a disposable
+  cluster, after every queued GC entry was processed. A part of 20 MiB sent
+  again with 1 byte left 4 objects, 16,777,216 bytes, after an abort, and as
+  many after a completion and the object's delete; they stayed after
+  DeleteBucket. 20 MiB and then no byte, completed and deleted, left 6
+  objects, 20,971,520 bytes. 20 MiB then 17 MiB, 5 stripes each, left
+  nothing, nor did an equal or a larger last upload.
+- **Releases:** since the part history of
+  [ceph/ceph#49709](https://github.com/ceph/ceph/pull/49709), in reef from
+  v18.2.0 and in quincy from v17.2.8, read at
+  v17.2.8, v18.2.0, v19.2.0, v19.2.7, v20.2.0, v20.2.4, v20.2.6, v21.3.0,
+  v22.0.0 and main as at 9ab3b6e7ee1. v17.2.7 keeps no part history.
+- **rgw-go:** reproduces it (`retirePart`, `internal/driver/mp_cleanup.go`),
+  but for an empty last upload it queues the earlier head too. Its quota
+  cache does as radosgw's: an abort takes the current parts' accounted size
+  off it alone (`abortState.count`, `internal/driver/mp_abort.go`).
+- **Upstream:** we filed [#85486](https://tracker.ceph.com/issues/85486), New,
+  whose fix, [ceph/ceph#75779](https://github.com/ceph/ceph/pull/75779), is
+  open as a draft (read at c8bb43f40ba): past the stripes the last upload's
+  manifest lays out, `cleanup_part_history` stats the earlier upload's next
+  ones by name and queues each that exists, up to the first it cannot stat.
+  It goes by the names stored, so it frees what a part that compresses
+  better leaves too, which neither names. Both leave out the gateway's quota
+  cache, which an abort still leaves counting the earlier uploads. Stripes
+  already left stay.
+- **Found:** plan task WP-33, 2026-12-22, reading what a part's history is
+  retired by; seen on rgw-go over its emulator on both releases, and then
+  reproduced on radosgw.
 
 ## radosgw writes a bucket tag's key as a member name, unescaped, in the admin bucket stats
 

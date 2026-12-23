@@ -1123,8 +1123,8 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 		// (SetObjectAttrs), so neither carries the completion's tag
 		// afterwards. It changes nothing about what the abort answers: the
 		// linked version is still the object the upload's parts back, and the
-		// abort removes the meta object alone, as it does for a linked
-		// recorded version whose tags no write moved (docs/differences.md,
+		// abort keeps the parts' data, as it does for a linked recorded
+		// version whose tags no write moved (docs/differences.md,
 		// "AbortMultipartUpload leaves a completed upload's parts alone"); the
 		// version no link of which landed is still the version nothing but
 		// this abort will reclaim. Judging such an entry by the recorded tag
@@ -1176,7 +1176,7 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 					Expect(listed()).To(Equal([]string{"c1", "v1"}), "the object stands")
 					Expect(head("c1")).NotTo(BeNil(), "c1's head stands")
 					Expect(chainOIDs(allGCEntries(c))).NotTo(ContainElement(partHeadOID("k."+up.ID, 1)), "its parts are the object's")
-					Expect(c.Object(extraPoolName, "", mOID(up))).To(BeNil(), "the meta object alone is removed")
+					Expect(c.Object(extraPoolName, "", mOID(up))).To(BeNil(), "the meta object is removed")
 					Expect(s.Abort(ctx, up)).To(MatchError(op.ErrNoSuchUpload), "the upload is gone, the client's exit taken")
 					return
 				}
@@ -1281,7 +1281,7 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 				Expect(s.Abort(ctx, up)).To(Succeed(), "the abort once a write of the version has settled it")
 				settle(s)
 				Expect(listed()).To(Equal([]string{"c1", "v1"}), "the object still stands")
-				Expect(c.Object(extraPoolName, "", mOID(up))).To(BeNil(), "the meta object alone is removed")
+				Expect(c.Object(extraPoolName, "", mOID(up))).To(BeNil(), "the meta object is removed")
 			},
 			Entry("on squid", denc.Squid),
 			Entry("on tentacle", denc.Tentacle),
@@ -1779,7 +1779,7 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 			ac.set(nil)
 			Expect(s.Abort(ctx, up)).To(Succeed())
 			settle(s)
-			Expect(c.Object(extraPoolName, "", mOID(up))).To(BeNil(), "the meta object alone is removed")
+			Expect(c.Object(extraPoolName, "", mOID(up))).To(BeNil(), "the meta object is removed")
 			Expect(allGCEntries(c)).To(BeEmpty(), "no part goes to the GC: the null version's head names them")
 			Expect(readBack(ctx, meta.ObjKey{Name: "k", Instance: meta.NullInstance})).To(Equal(bytes.Repeat([]byte("a"), 5<<20)))
 			Expect(target()).To(Equal(version("v1")))

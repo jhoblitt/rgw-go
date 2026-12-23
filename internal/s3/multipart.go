@@ -264,7 +264,11 @@ func (wr *objectWrites) uploadPart(ctx context.Context, w http.ResponseWriter, r
 // refuses it, whose tags it returns; the object-lock headers'
 // retention and legal hold (objectLockHeaders), which it returns; and
 // partNumber (partNumberArg), which refuses an empty or absent one beside an
-// upload id.
+// upload id, and is InvalidArgument below 1 or above
+// rgw_multipart_part_upload_limit, whose default is Amazon S3's 10,000.
+// radosgw stores any int through v19.2.7 and v20.2.4, and no completion or
+// abort of its retires what it stored below 1 (docs/differences.md, "A part is
+// numbered from 1 to rgw_multipart_part_upload_limit").
 func uploadPartParams(r *op.Request, o *op.UploadPart) (*tags.Set, requestLock, error) {
 	if r.ContentLength == 0 && r.Header.Get("Content-Length") == "" {
 		return nil, requestLock{}, op.ErrMissingContentLength
@@ -289,6 +293,9 @@ func uploadPartParams(r *op.Request, o *op.UploadPart) (*tags.Set, requestLock, 
 	n, err := partNumberArg(r)
 	if err != nil {
 		return nil, requestLock{}, err
+	}
+	if limit := op.PartUploadLimit(r); n < 1 || int64(n) > limit {
+		return nil, requestLock{}, fmt.Errorf("%w: part number %d is not from 1 to %d", op.ErrInvalidArgument, n, limit)
 	}
 	o.PartNumber = n
 	return set, lock, nil

@@ -291,7 +291,8 @@ func sameCompletion(st *op.ObjectState, a *assembly) bool {
 //   - the meta object's attrs and version (readMeta). A completion record
 //     there is an earlier completion's whose meta object outlived its head
 //     write (replayRecorded);
-//   - its parts (listAllParts), validated and assembled (assemble);
+//   - its parts (listAllParts), those numbered from 1 validated and assembled
+//     (assemble), the others retired with the upload (registeredParts);
 //   - the head of every part (checkPartHeads), and, unless no completion ever
 //     locked the upload, the key's stored versions (uploadVersion): one whose
 //     manifest names this upload's objects, with no record, is an earlier
@@ -327,8 +328,9 @@ func sameCompletion(st *op.ObjectState, a *assembly) bool {
 //     radosgw answers it, and the parts' current objects then leak
 //     (docs/ceph-upstream-bugs.md, "A CompleteMultipartUpload that loses its
 //     head write's race leaks its parts");
-//   - then the parts' history to the GC and the meta object's removal,
-//     which also retires the parts' index entries (retireUpload).
+//   - then the parts' history, and the parts the object leaves out, to the GC
+//     and the meta object's removal, which also retires the parts' index
+//     entries (retireUpload).
 //
 // A completion refused before its head write leaves the upload whole: its
 // parts' entries are not sent with the head write's index change, whose
@@ -384,15 +386,19 @@ func (s *Store) completeLocked(ctx context.Context, up *op.Upload, ref mpRef, co
 		return nil, false, err
 	}
 	if tag, ok := ms.attrs[attrMPCompletionTag]; ok {
-		return s.replayRecorded(ctx, up, ref, ms, parts, tag)
+		return s.replayRecorded(ctx, up, ref, cookie, ms, parts, tag)
 	}
-	stored, err := s.listAllParts(ctx, ref, up.ID)
+	reg, err := s.listAllParts(ctx, ref, up.ID)
 	if err != nil {
 		return nil, false, err
 	}
+	stored := reg.parts
 	a, err := s.assemble(key, up.ID, stored, parts)
 	if err != nil {
 		return nil, false, err
+	}
+	if rerr := s.retireParts(reg.rest, &a.cleanup); rerr != nil {
+		return nil, false, rerr
 	}
 	if herr := s.checkPartHeads(ctx, stored); herr != nil {
 		return nil, false, herr
@@ -405,7 +411,7 @@ func (s *Store) completeLocked(ctx context.Context, up *op.Upload, ref mpRef, co
 		// gives way too, no later pass lists the version it wrote.
 		_, err = s.currentVersion(ctx, rec, key)
 	} else {
-		cur, err = s.uploadVersion(ctx, up, stored)
+		cur, err = s.uploadVersion(ctx, up, reg.all())
 	}
 	if err != nil {
 		return nil, false, err
@@ -486,8 +492,8 @@ func (s *Store) completeLocked(ctx context.Context, up *op.Upload, ref mpRef, co
 // an earlier one, tag, as ceph/ceph#72103 at 2c1db8239cc does: when the head
 // the record names (recordedHead) still carries tag and the ETag the
 // request's parts make, that completion took effect, and this one finishes
-// it, removing the meta object with the parts' entries and retiring what the
-// head does not name, without writing a head or checking the request's
+// it, removing the meta object with the parts' entries and retiring what no
+// stored version names (retireStanding), without writing a head or checking the request's
 // conditions or its supplied checksum, and answers with the head's ETag,
 // checksum and version id, not the instance up.Key carries. A version is
 // first linked under its key's OLH when no link of it landed (linkRecorded).
@@ -496,7 +502,7 @@ func (s *Store) completeLocked(ctx context.Context, up *op.Upload, ref mpRef, co
 // NoSuchUpload, with nothing written. A version the record names whose head
 // is gone cannot be linked, and answers InternalError instead, the meta
 // object kept.
-func (s *Store) replayRecorded(ctx context.Context, up *op.Upload, ref mpRef, ms *metaState, parts []op.CompletePart, tag []byte) (*op.PutResult, bool, error) {
+func (s *Store) replayRecorded(ctx context.Context, up *op.Upload, ref mpRef, cookie string, ms *metaState, parts []op.CompletePart, tag []byte) (*op.PutResult, bool, error) {
 	refused := fmt.Errorf("%w: an earlier completion of upload %s did not take effect, or its object was replaced", op.ErrNoSuchUpload, up.ID)
 	cur, err := s.recordedHead(ctx, up.Bucket, up.Key, ms.attrs)
 	if err != nil {
@@ -520,16 +526,11 @@ func (s *Store) replayRecorded(ctx context.Context, up *op.Upload, ref mpRef, ms
 			return nil, false, lerr
 		}
 	}
-	stored, err := s.listAllParts(ctx, ref, up.ID)
-	if err != nil {
-		return nil, false, err
-	}
-	cleanup, err := s.retainedCleanup(stored, manifestPrefixes(cur.Manifest))
-	if err != nil {
-		return nil, false, err
-	}
 	slog.InfoContext(ctx, "finishing a recorded multipart completion whose meta object outlived its head write", slog.String("upload", up.ID))
-	released := s.retireUpload(ctx, up, ref, ms, &cleanup)
+	released, err := s.retireStanding(ctx, up, ref, cookie, ms, cur, tag)
+	if err != nil {
+		return nil, false, err
+	}
 	return &op.PutResult{
 		ETag: cur.ETag, Size: cur.Size, Mtime: cur.Mtime, Epoch: cur.Epoch, Version: versionID(cur.Key), Checksum: cur.Checksum,
 		Tags: cur.Attrs[tags.Attr], OrigSize: cur.OrigSize(),
@@ -805,22 +806,17 @@ func (s *Store) retireUpload(ctx context.Context, up *op.Upload, ref mpRef, ms *
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_sal_rados.cc#L3038-L3101;
 // v20.2.4
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L3882-L3945):
-// every part the meta object lists whose current prefix c has not handled
+// every part the meta object registers whose current prefix c has not handled
 // goes to the GC under the upload id, its stripes and head, with its head's
 // index entry added to c's, and so does its history.
 func (s *Store) cleanupOrphanedParts(ctx context.Context, up *op.Upload, ref mpRef, c *partCleanup) error {
-	parts, err := s.listAllParts(ctx, ref, up.ID)
+	reg, err := s.listAllParts(ctx, ref, up.ID)
 	if err != nil {
 		return err
 	}
 	c.chain = nil
-	for i := range parts {
-		if err := s.retireCurrentPart(parts[i], c); err != nil {
-			return err
-		}
-		if err := s.retirePart(parts[i], c); err != nil {
-			return err
-		}
+	if err := s.retireParts(reg.all(), c); err != nil {
+		return err
 	}
 	if len(c.chain) > 0 {
 		s.enqueueGC(ctx, c.chain, up.ID)

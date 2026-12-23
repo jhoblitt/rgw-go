@@ -174,7 +174,7 @@ func (o *CompleteMultipart) Execute(ctx context.Context, r *Request) error {
 	if o.Parts, err = ParseCompleteMultipart(body); err != nil {
 		return err
 	}
-	if limit := partUploadLimit(r); int64(len(o.Parts)) > limit {
+	if limit := PartUploadLimit(r); int64(len(o.Parts)) > limit {
 		return fmt.Errorf("%w: %d parts over rgw_multipart_part_upload_limit %d", ErrInvalidRange, len(o.Parts), limit)
 	}
 	if aerr := aliasedUpload(o.UploadID); aerr != nil {
@@ -364,9 +364,10 @@ func refuseUnknownCryptMode(up *Upload) error {
 	return fmt.Errorf("%w: upload %s has crypt mode %q, which rgw-go does not know", ErrNotImplemented, up.ID, up.Attrs[meta.AttrCryptMode])
 }
 
-// partUploadLimit is rgw_multipart_part_upload_limit, its default when the
-// configuration cannot be read.
-func partUploadLimit(r *Request) int64 {
+// PartUploadLimit is rgw_multipart_part_upload_limit, its default when the
+// configuration cannot be read: the most parts a completion may name, and the
+// highest number an UploadPart may give one.
+func PartUploadLimit(r *Request) int64 {
 	if r.Env.Conf != nil {
 		if v, err := r.Env.Conf.Int64("rgw_multipart_part_upload_limit"); err == nil {
 			return v

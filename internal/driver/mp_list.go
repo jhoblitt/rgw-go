@@ -89,68 +89,120 @@ func lastPartNumber(parts []meta.UploadPartInfo) int {
 	return int(int32(parts[len(parts)-1].Num)) //nolint:gosec // cur_max is an int
 }
 
+// partsPage is one page of an upload's parts by number, and whether parts
+// remain past it. The first page of a listing that asks for them also holds
+// rest, the other parts the meta object registers (registeredParts).
+type partsPage struct {
+	parts     []meta.UploadPartInfo
+	truncated bool
+	rest      []meta.UploadPartInfo
+}
+
 // listPartsPage is list_parts for the meta object ref of upload uploadID.
 // marker is an int, as get_params' strict_strtol leaves it. For a v2 upload
-// id the omap is read after "part.%08d" of marker for maxParts+1 values, and
-// the first maxParts, decoded, must be numbered from marker+1 on; the extra
+// id the omap is read after "part.%08d" of marker for limit+1 values, and
+// the first limit, decoded, must be numbered from marker+1 on; the extra
 // one only marks the page truncated. A number out of that sequence, a part
 // missing or a key a gateway without sorted keys wrote, sends it to the
 // unsorted path, as for any other id: every value is read and decoded, those
 // whose number as an int is above marker kept by number, a later key's
 // replacing an earlier one's of the same number as the parts map does, and
-// the first maxParts of them returned. next is lastPartNumber of the page.
-func (s *Store) listPartsPage(ctx context.Context, ref mpRef, uploadID string, marker, maxParts int) (parts []meta.UploadPartInfo, next int, truncated bool, err error) {
-	limit := max(maxParts, 0)
+// the first limit of them returned.
+//
+// rest, for a page from marker 0 alone, asks for the parts list_parts leaves
+// out too, which costs no read unless the upload has one.
+func (s *Store) listPartsPage(ctx context.Context, ref mpRef, uploadID string, marker, limit int, rest bool) (partsPage, error) {
 	if meta.IsV2UploadID(uploadID) {
-		var inOrder bool
-		parts, truncated, inOrder, err = s.sortedPartsPage(ctx, ref, marker, limit)
+		page, inOrder, err := s.sortedPartsPage(ctx, ref, marker, limit, rest)
 		if err != nil || inOrder {
-			return parts, lastPartNumber(parts), truncated, err
+			return page, err
 		}
 	}
 	vals, err := s.metaOmap(ctx, ref, "", 0, true)
 	if err != nil {
-		return nil, 0, false, err
+		return partsPage{}, err
 	}
+	var page partsPage
 	byNum := map[uint32]meta.UploadPartInfo{}
 	for _, k := range slices.Sorted(maps.Keys(vals)) {
 		info, derr := decodePartInfo(k, vals[k])
 		if derr != nil {
-			return nil, 0, false, derr
+			return partsPage{}, derr
 		}
-		if int(int32(info.Num)) > marker { //nolint:gosec // radosgw compares (int)num
-			byNum[info.Num] = info
+		if int(int32(info.Num)) <= marker { //nolint:gosec // radosgw compares (int)num
+			if rest {
+				page.rest = append(page.rest, info)
+			}
+			continue
 		}
+		if old, ok := byNum[info.Num]; ok && rest {
+			page.rest = append(page.rest, old)
+		}
+		byNum[info.Num] = info
 	}
-	parts = slices.SortedFunc(maps.Values(byNum), func(a, b meta.UploadPartInfo) int { return cmp.Compare(a.Num, b.Num) })
-	truncated = len(parts) > limit
-	parts = parts[:min(limit, len(parts))]
-	return parts, lastPartNumber(parts), truncated, nil
+	parts := slices.SortedFunc(maps.Values(byNum), func(a, b meta.UploadPartInfo) int { return cmp.Compare(a.Num, b.Num) })
+	page.parts, page.truncated = parts[:min(limit, len(parts))], len(parts) > limit
+	return page, nil
 }
 
 // sortedPartsPage is list_parts' sorted attempt
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_sal_rados.cc#L3350-L3359,
 // https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_sal_rados.cc#L3372-L3407):
 // inOrder is false when a value of the page is not the number expected.
-func (s *Store) sortedPartsPage(ctx context.Context, ref mpRef, marker, limit int) (parts []meta.UploadPartInfo, truncated, inOrder bool, err error) {
-	vals, err := s.metaOmap(ctx, ref, fmt.Sprintf("part.%08d", int32(marker)), uint64(limit)+1, false) //nolint:gosec // marker is an int
-	if err != nil {
-		return nil, false, false, err
+//
+// The keys of the parts numbered below 1 sort up to part 0's, a negative
+// number's "-" before any digit. With rest the read starts before them, at
+// the omap's first key, so an upload with none is read as list_parts reads
+// it, in one page; the page is read again after the ones it finds.
+func (s *Store) sortedPartsPage(ctx context.Context, ref mpRef, marker, limit int, rest bool) (page partsPage, inOrder bool, err error) {
+	after, zero := meta.MultipartPartKey(uint32(marker)), meta.MultipartPartKey(0) //nolint:gosec // marker is an int
+	if rest {
+		after = ""
 	}
-	keys := slices.Sorted(maps.Keys(vals))
+	var (
+		vals map[string][]byte
+		keys []string
+	)
+	for {
+		if vals, err = s.metaOmap(ctx, ref, after, uint64(limit)+1, false); err != nil { //nolint:gosec // limit is not negative
+			return partsPage{}, false, err
+		}
+		keys = slices.Sorted(maps.Keys(vals))
+		below := 0
+		if rest {
+			for below < len(keys) && keys[below] <= zero {
+				below++
+			}
+		}
+		if below == 0 {
+			break
+		}
+		for _, k := range keys[:below] {
+			info, derr := decodePartInfo(k, vals[k])
+			if derr != nil {
+				return partsPage{}, false, derr
+			}
+			if int32(info.Num) > 0 { //nolint:gosec // part_num is an int
+				return partsPage{}, false, nil
+			}
+			page.rest = append(page.rest, info)
+		}
+		after = keys[below-1]
+	}
 	expected := uint32(int32(marker) + 1) //nolint:gosec // expected_next is a uint32 of marker + 1
 	for _, k := range keys[:min(limit, len(keys))] {
 		info, derr := decodePartInfo(k, vals[k])
 		if derr != nil {
-			return nil, false, false, derr
+			return partsPage{}, false, derr
 		}
 		if info.Num != expected {
-			return nil, false, false, nil
+			return partsPage{}, false, nil
 		}
 		expected++
-		parts = append(parts, info)
+		page.parts = append(page.parts, info)
 	}
-	return parts, len(keys) > limit, true, nil
+	page.truncated = len(keys) > limit
+	return page, true, nil
 }
 
 // ListParts implements op.MultipartStore as RGWListMultipart::execute lists
@@ -170,13 +222,13 @@ func (s *Store) ListParts(ctx context.Context, up *op.Upload, marker, maxParts i
 	if err != nil {
 		return op.ListPartsResult{}, err
 	}
-	infos, next, truncated, err := s.listPartsPage(ctx, ref, up.ID, marker, maxParts)
+	page, err := s.listPartsPage(ctx, ref, up.ID, marker, max(maxParts, 0), false)
 	if err != nil {
 		return op.ListPartsResult{}, err
 	}
-	res := op.ListPartsResult{Parts: make([]op.Part, 0, len(infos)), NextMarker: next, Truncated: truncated}
-	for i := range infos {
-		p := &infos[i]
+	res := op.ListPartsResult{Parts: make([]op.Part, 0, len(page.parts)), NextMarker: lastPartNumber(page.parts), Truncated: page.truncated}
+	for i := range page.parts {
+		p := &page.parts[i]
 		res.Parts = append(res.Parts, op.Part{
 			Number: int(p.Num), ETag: p.ETag, Size: p.AccountedSize, Mtime: p.Modified, Checksum: s.listedPartChecksum(ctx, *p),
 		})

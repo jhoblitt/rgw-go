@@ -293,3 +293,6 @@
 
 # A DeleteObjects under a bucket policy Deny of s3:DeleteObject on an existing tag answers AccessDenied for the tagged key and leaves it, as a DeleteObject of it does; radosgw evaluates each key without its tags and deletes it (differences: "DeleteObjects judges each key with the key's tags")
 ^s3tests\.functional\.test_s3::test_bucket_policy_deny_multi_delete_existing_tag$
+
+# An UploadPart or UploadPartCopy numbered below 1 or above 10,000 answers 400 InvalidArgument and stores nothing; radosgw stores a part under any 32-bit number (differences: "A part is numbered from 1 to rgw_multipart_part_upload_limit")
+^s3tests\.functional\.test_s3::test_multipart_upload_part_number_out_of_range$

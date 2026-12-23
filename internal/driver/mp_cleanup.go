@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -246,20 +248,43 @@ func (s *Store) unlockMeta(ctx context.Context, ref mpRef, cookie string) {
 // https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_sal_rados.cc#L3456).
 const listPartsChunk = 1000
 
-// listAllParts drains listPartsPage in pages of listPartsChunk. A page that
-// is truncated holds exactly listPartsChunk parts, so stored[i] is on page
-// i / listPartsChunk.
-func (s *Store) listAllParts(ctx context.Context, ref mpRef, uploadID string) ([]meta.UploadPartInfo, error) {
-	var all []meta.UploadPartInfo
-	for marker, more := 0, true; more; {
-		page, next, truncated, err := s.listPartsPage(ctx, ref, uploadID, marker, listPartsChunk)
-		if err != nil {
-			return nil, err
-		}
-		all = append(all, page...)
-		marker, more = next, truncated && len(page) > 0
+// registeredParts is every part an upload's meta object registers. parts are
+// those numbered from 1, by number, which radosgw's completion and abort list
+// and a completion assembles. rest are the others, which both leave behind
+// (docs/ceph-upstream-bugs.md, "radosgw registers a part numbered below 1,
+// which no completion or abort lists"): the parts numbered below 1, which a
+// radosgw stores, and, for an upload without a v2 id, a part whose number
+// another key spells too. No completed object names a part numbered below 1.
+type registeredParts struct {
+	parts, rest []meta.UploadPartInfo
+}
+
+// all is every registered part.
+func (r registeredParts) all() []meta.UploadPartInfo {
+	if len(r.rest) == 0 {
+		return r.parts
 	}
-	return all, nil
+	return slices.Concat(r.parts, r.rest)
+}
+
+// belowOne reports that p is numbered below 1, as the int radosgw's part
+// numbers are.
+func belowOne(p *meta.UploadPartInfo) bool { return int32(p.Num) < 1 } //nolint:gosec // part_num is an int
+
+// listAllParts drains listPartsPage in pages of listPartsChunk. A page that
+// is truncated holds exactly listPartsChunk parts, so parts[i] is on page
+// i / listPartsChunk.
+func (s *Store) listAllParts(ctx context.Context, ref mpRef, uploadID string) (registeredParts, error) {
+	var reg registeredParts
+	for marker, more := 0, true; more; {
+		page, err := s.listPartsPage(ctx, ref, uploadID, marker, listPartsChunk, marker == 0)
+		if err != nil {
+			return registeredParts{}, err
+		}
+		reg.parts, reg.rest = append(reg.parts, page.parts...), append(reg.rest, page.rest...)
+		marker, more = lastPartNumber(page.parts), page.truncated && len(page.parts) > 0
+	}
+	return reg, nil
 }
 
 // partCleanup accumulates what a completion or an abort retires: the index
@@ -293,9 +318,15 @@ func (c *partCleanup) seen(part uint32, prefix string) bool {
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_sal_rados.cc#L3123-L3130),
 // and the index key of its first stripe, the part head. A rule's override
 // prefix is dropped, so only prefix's objects are named: radosgw writes
-// none on a part, and one would name another upload of the part.
+// none on a part, and one would name another upload of the part. An empty
+// part has its head alone, which radosgw's walk, over no byte, does not
+// reach (docs/ceph-upstream-bugs.md, "radosgw's abort leaves an empty part's
+// head and its index entry").
 func (s *Store) stripesOf(m meta.Manifest, prefix string) (chain []rgw.GCObj, headKey string, err error) {
 	m.Prefix = prefix
+	if !m.ExplicitObjs {
+		m.ObjSize = max(m.ObjSize, 1)
+	}
 	m.Rules = maps.Clone(m.Rules)
 	for k, r := range m.Rules {
 		r.OverridePrefix = ""
@@ -321,20 +352,26 @@ func (s *Store) stripesOf(m meta.Manifest, prefix string) (chain []rgw.GCObj, he
 // v20.2.4
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L3947-L3993)
 // for one part: each past prefix not yet handled has its part head's
-// entry, "<prefix>.<n>" in the multipart namespace, removed from the
-// index, and every stripe of the part's manifest under it joins the
-// chain. radosgw sends each part's chain to the GC on its own; the caller
-// sends the whole chain once.
+// entry removed from the index, and every stripe of the part's manifest
+// under it joins the chain. radosgw sends each part's chain to the GC on its
+// own; the caller sends the whole chain once. It names every entry
+// "<prefix>.<n>" in the multipart namespace, but part 0's head is
+// "<prefix>0" in the shadow one (get_implicit_location,
+// https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_obj_manifest.cc#L209-L258 at v19.2.7
+// and v20.2.4), so the entry is taken from the manifest.
 func (s *Store) retirePart(p meta.UploadPartInfo, c *partCleanup) error {
 	for _, pp := range p.PastPrefixes {
 		if c.seen(p.Num, pp) {
 			continue
 		}
-		c.removeObjs = append(c.removeObjs, rgw.ObjKey{Name: meta.ObjKey{Name: meta.MultipartPartName(pp, p.Num), NS: meta.NSMultipart}.IndexKeyName()})
-		chain, _, err := s.stripesOf(p.Manifest, pp)
+		chain, headKey, err := s.stripesOf(p.Manifest, pp)
 		if err != nil {
 			return err
 		}
+		if headKey == "" {
+			headKey = meta.ObjKey{Name: meta.MultipartPartName(pp, p.Num), NS: meta.NSMultipart}.IndexKeyName()
+		}
+		c.removeObjs = append(c.removeObjs, rgw.ObjKey{Name: headKey})
 		c.chain = append(c.chain, chain...)
 	}
 	return nil
@@ -360,6 +397,20 @@ func (s *Store) retireCurrentPart(p meta.UploadPartInfo, c *partCleanup) error {
 	c.chain = append(c.chain, chain...)
 	if headKey != "" {
 		c.removeObjs = append(c.removeObjs, rgw.ObjKey{Name: headKey})
+	}
+	return nil
+}
+
+// retireParts adds every upload of each of parts, current and past, to c,
+// but those c handled already.
+func (s *Store) retireParts(parts []meta.UploadPartInfo, c *partCleanup) error {
+	for i := range parts {
+		if err := s.retireCurrentPart(parts[i], c); err != nil {
+			return err
+		}
+		if err := s.retirePart(parts[i], c); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -443,29 +494,17 @@ func (s *Store) uploadVersion(ctx context.Context, up *op.Upload, parts []meta.U
 	if cur.Exists && namesUploadObjects(cur.Manifest, prefixes) {
 		return cur, nil
 	}
-	instances, err := s.versionInstances(ctx, rec, key)
+	instances, _, err := s.versionInstances(ctx, rec, key, "")
 	if err != nil {
 		return nil, err
 	}
-	keys := []meta.ObjKey{key}
-	for _, instance := range instances {
-		if v := (meta.ObjKey{Name: key.Name, NS: key.NS, Instance: instance}); !isNullVersion(v) {
-			keys = append(keys, v)
-		}
-	}
+	keys := versionKeys(key, instances)
 	named := make([]*op.ObjectState, len(keys))
-	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(partHeadStats)
-	for i, v := range keys {
-		g.Go(func() error {
-			st, err := s.uploadHead(gctx, rec, v)
-			if err == nil && st.Exists && namesUploadObjects(st.Manifest, prefixes) {
-				named[i] = st
-			}
-			return err
-		})
-	}
-	if err := g.Wait(); err != nil {
+	if err := s.eachUploadHead(ctx, rec, keys, func(i int, st *op.ObjectState) {
+		if st.Exists && namesUploadObjects(st.Manifest, prefixes) {
+			named[i] = st
+		}
+	}); err != nil {
 		return nil, err
 	}
 	for _, st := range named {
@@ -474,6 +513,77 @@ func (s *Store) uploadVersion(ctx context.Context, up *op.Upload, parts []meta.U
 		}
 	}
 	return nil, nil
+}
+
+// versionKeys is the key's own head, which holds the null version's data, and
+// each named version of instances.
+func versionKeys(key meta.ObjKey, instances []string) []meta.ObjKey {
+	keys := []meta.ObjKey{key}
+	for _, instance := range instances {
+		if v := (meta.ObjKey{Name: key.Name, NS: key.NS, Instance: instance}); !isNullVersion(v) {
+			keys = append(keys, v)
+		}
+	}
+	return keys
+}
+
+// eachUploadHead reads the head of each of keys (uploadHead), partHeadStats at
+// a time, and gives it to visit with its place in keys. visit runs on
+// goroutines of its own.
+func (s *Store) eachUploadHead(ctx context.Context, rec *op.BucketRecord, keys []meta.ObjKey, visit func(int, *op.ObjectState)) error {
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(partHeadStats)
+	for i, v := range keys {
+		g.Go(func() error {
+			st, err := s.uploadHead(gctx, rec, v)
+			if err == nil {
+				visit(i, st)
+			}
+			return err
+		})
+	}
+	return g.Wait()
+}
+
+// addVersionPrefixes adds to named every prefix a stored version of up's key
+// names, and reports whether that is all a version may come to name. It is not
+// while a write other than tag's is prepared on an entry of the key, since its
+// head may be yet to land, over another or not. A completion prepares its
+// index op before it writes its head, and the entries are read before the
+// heads, so one that prepared is seen by either, unless a listing has since
+// dropped the pending op, which it does to one past the shard's tag timeout.
+// An indexless bucket shows neither its versions nor its writes.
+func (s *Store) addVersionPrefixes(ctx context.Context, up *op.Upload, tag string, named map[string]bool) (bool, error) {
+	rec, key := up.Bucket, olhHeadKey(up.Key)
+	if s.newOLHIndex(rec, key).x.blind() {
+		return false, nil
+	}
+	instances, writing, err := s.versionInstances(ctx, rec, key, tag)
+	if err != nil {
+		return false, err
+	}
+	own, err := s.getInstanceEntry(ctx, rec, key)
+	if err != nil && !errors.Is(err, radosclient.ErrNotFound) {
+		return false, op.FromRADOS(fmt.Errorf("reading the index entry of %s: %w", versionName(rec, key), err), op.ScopeObject)
+	}
+	cur, err := s.currentVia(ctx, rec, key, s.uploadHead)
+	if err != nil {
+		return false, err
+	}
+	maps.Copy(named, manifestPrefixes(cur.Manifest))
+	var mu sync.Mutex
+	err = s.eachUploadHead(ctx, rec, versionKeys(key, instances), func(_ int, st *op.ObjectState) {
+		mu.Lock()
+		defer mu.Unlock()
+		maps.Copy(named, manifestPrefixes(st.Manifest))
+	})
+	return !writing && !beingWritten(&own, tag), err
+}
+
+// beingWritten reports whether an op of a write other than tag's is prepared on
+// en. A removal's counts too: it only keeps more.
+func beingWritten(en *rgw.DirEntry, tag string) bool {
+	return slices.ContainsFunc(en.PendingMap, func(p rgw.PendingEntry) bool { return p.Tag != tag })
 }
 
 // versionInstancesPage is the instance entries versionInstances reads at once,
@@ -485,25 +595,25 @@ var versionInstancesPage uint32 = 1000
 // first, then those only an instance entry names, a version whose link never
 // landed or whose unlink did (rgw.BIListInstances). An entry that does not
 // decode is the class's error. An indexless bucket has none, and is not read:
-// the one Tentacle creates has no shard object.
-func (s *Store) versionInstances(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) ([]string, error) {
+// the one Tentacle creates has no shard object. writing reports that a
+// write other than tag's is prepared on one of the instance entries.
+func (s *Store) versionInstances(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, tag string) (instances []string, writing bool, err error) {
 	idx := s.newOLHIndex(rec, key)
 	if idx.x.blind() {
-		return nil, nil
+		return nil, false, nil
 	}
-	var out []string
 	seen := map[string]bool{}
 	add := func(instance string) {
 		if !seen[instance] {
 			seen[instance] = true
-			out = append(out, instance)
+			instances = append(instances, instance)
 		}
 	}
 	if err := idx.listVersions(ctx, func(en rgw.DirEntry) bool {
 		add(en.Key.Instance)
 		return true
 	}); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	for after, more := "", true; more; {
 		var ret rgw.BIListRet
@@ -518,7 +628,7 @@ func (s *Store) versionInstances(ctx context.Context, rec *op.BucketRecord, key 
 			return err
 		})
 		if err != nil {
-			return nil, op.FromRADOS(fmt.Errorf("listing the instance entries of %s: %w", versionName(rec, key), err), op.ScopeObject)
+			return nil, false, op.FromRADOS(fmt.Errorf("listing the instance entries of %s: %w", versionName(rec, key), err), op.ScopeObject)
 		}
 		more = ret.IsTruncated && len(ret.Entries) > 0
 		for _, e := range ret.Entries {
@@ -529,13 +639,14 @@ func (s *Store) versionInstances(ctx context.Context, rec *op.BucketRecord, key 
 			d := denc.NewDecoder(e.Data)
 			en := rgw.DecodeDirEntry(d)
 			if err := d.Err(); err != nil {
-				return nil, fmt.Errorf("%w: decoding the index entry %q of %s: %w", op.ErrUnknown, e.Idx, versionName(rec, key), err)
+				return nil, false, fmt.Errorf("%w: decoding the index entry %q of %s: %w", op.ErrUnknown, e.Idx, versionName(rec, key), err)
 			}
 			add(en.Key.Instance)
+			writing = writing || beingWritten(&en, tag)
 			after = e.Idx
 		}
 	}
-	return out, nil
+	return instances, writing, nil
 }
 
 // isNullVersion reports whether key names its name's null version.
@@ -583,19 +694,21 @@ func namesUploadObjects(m *meta.Manifest, prefixes map[string]bool) bool {
 	return false
 }
 
-// retainedCleanup is what finishing an upload whose object head already
-// stands retires: of each part's current and past uploads, one whose
+// retainedCleanup is what finishing or aborting an upload whose object head
+// already stands retires: of each part's current and past uploads, one whose
 // prefix the head names keeps its objects and loses only its index entry;
 // any other goes to the GC with its entry, as an orphan or a part's
 // history does. A prefix is matched whatever the part number, so a part
 // that shares the upload's prefix with the head's parts is kept and leaks
-// rather than risk the head's data.
+// rather than risk the head's data. A part numbered below 1 is retired under
+// any prefix: no head names one (registeredParts), and its number is in the
+// name of every object of it.
 func (s *Store) retainedCleanup(parts []meta.UploadPartInfo, named map[string]bool) (partCleanup, error) {
 	var c partCleanup
 	for i := range parts {
 		p := &parts[i]
 		for _, prefix := range append([]string{p.Manifest.Prefix}, p.PastPrefixes...) {
-			if prefix != "" && named[prefix] && !c.seen(p.Num, prefix) {
+			if prefix != "" && named[prefix] && !belowOne(p) && !c.seen(p.Num, prefix) {
 				key := meta.ObjKey{Name: meta.MultipartPartName(prefix, p.Num), NS: meta.NSMultipart}
 				c.removeObjs = append(c.removeObjs, rgw.ObjKey{Name: key.IndexKeyName()})
 			}
@@ -608,6 +721,88 @@ func (s *Store) retainedCleanup(parts []meta.UploadPartInfo, named map[string]bo
 		}
 	}
 	return c, nil
+}
+
+// standingCleanup is what an upload with a stored version head retires, tag
+// being the write tag of the completion that wrote it: retainedCleanup of
+// every part, by the prefixes every stored version of the key names. head is
+// not always the only one: a radosgw knows no completion record, so it
+// completes again, with the parts sent since, an upload whose meta object
+// outlived rgw-go's completion. The versions are read only when a part has an
+// upload head does not name, and where they do not tell all a version may name
+// (addVersionPrefixes), every part keeps its objects: a leak is recoverable
+// and an object's data is not. The parts' entries go either way, since no
+// later request can retire them once the meta object is gone, and an entry no
+// listing shows keeps the bucket from being deleted (checkIndexCount).
+//
+// The caller holds the upload's lock, which every completion takes, and frees
+// the chain only once the meta object is gone by an op that asserts that hold,
+// so no completion starts between this read and the chain. One whose own hold
+// lapsed before it prepared its index op, or whose pending op a listing has
+// since dropped, is not seen (docs/differences.md,
+// "AbortMultipartUpload leaves a completed upload's parts alone").
+func (s *Store) standingCleanup(ctx context.Context, up *op.Upload, ref mpRef, head *op.ObjectState, tag []byte) (partCleanup, error) {
+	reg, err := s.listAllParts(ctx, ref, up.ID)
+	if err != nil {
+		return partCleanup{}, err
+	}
+	parts, named := reg.all(), manifestPrefixes(head.Manifest)
+	if hasUnnamed(parts, named) {
+		known, err := s.addVersionPrefixes(ctx, up, strings.TrimSuffix(string(tag), "\x00"), named)
+		if err != nil {
+			return partCleanup{}, err
+		}
+		if !known {
+			slog.WarnContext(ctx, "keeping the parts of a completed upload that a write underway may name", slog.String("upload", up.ID))
+			maps.Copy(named, uploadPrefixes(up.Key.Name, up.ID, parts))
+		}
+	}
+	return s.retainedCleanup(parts, named)
+}
+
+// hasUnnamed reports whether a part a version can name, one numbered from 1,
+// has an upload under a prefix not in named.
+func hasUnnamed(parts []meta.UploadPartInfo, named map[string]bool) bool {
+	return slices.ContainsFunc(parts, func(p meta.UploadPartInfo) bool {
+		return !belowOne(&p) && slices.ContainsFunc(append([]string{p.Manifest.Prefix}, p.PastPrefixes...), func(prefix string) bool {
+			return prefix != "" && !named[prefix]
+		})
+	})
+}
+
+// retireStanding ends an upload an earlier completion completed as head, for
+// the completion that found it: the meta object's removal with the parts'
+// entries, and then the objects standingCleanup frees to the GC. Unlike
+// retireUpload it frees them last, and the removal asserts the hold of the
+// lock under cookie, so that a completion that takes the lock over finds
+// either no upload or every part in place. An ECANCELED, a part registered
+// meanwhile, starts again. A removal that fails is logged, as retireUpload
+// logs it, and leaves the upload to a later request. released reports that
+// the lock went with the meta object.
+func (s *Store) retireStanding(ctx context.Context, up *op.Upload, ref mpRef, cookie string, ms *metaState, head *op.ObjectState, tag []byte) (released bool, err error) {
+	for attempt := 1; ; attempt++ {
+		cleanup, err := s.standingCleanup(ctx, up, ref, head, tag)
+		if err != nil {
+			return false, err
+		}
+		err = s.deleteMeta(ctx, metaDelete{
+			rec: up.Bucket, key: up.Key, ref: ref, version: ms.version, mtime: ms.mtime,
+			removeObjs: cleanup.removeObjs, accounted: ms.size, abort: true, cookie: cookie,
+		})
+		if err == nil && len(cleanup.chain) > 0 {
+			s.enqueueGC(ctx, cleanup.chain, up.ID)
+		}
+		if errors.Is(err, radosclient.ErrCanceled) && attempt < maxMetaDeleteRetries {
+			if ms, err = s.readMeta(ctx, ref); err == nil {
+				continue
+			}
+		}
+		if err != nil && !errors.Is(err, radosclient.ErrNotFound) {
+			slog.ErrorContext(ctx, "failed to remove the multipart meta object", slog.String("oid", ref.oid), slog.Any("error", err))
+			return false, nil
+		}
+		return true, nil
+	}
 }
 
 // metaDelete is one removal of an upload's meta object, as
@@ -625,7 +820,8 @@ type metaDelete struct {
 	// accounted is what the quota cache drops with the object: the meta
 	// object's own size for a completion, the parts' total for an abort.
 	accounted uint64
-	// abort makes the removal an abort's, which must leave the upload whole
+	// abort makes the removal an abort's, or that of a completion that found
+	// the upload completed (retireStanding), which must leave the upload whole
 	// whenever it does not remove it: the op first asserts the
 	// RGWCompleteMultipart lock this client holds under cookie, so the OSD
 	// fails it with EBUSY, however late it runs, once that hold lapsed or
