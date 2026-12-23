@@ -86,6 +86,17 @@ func loadAdminBucket(ctx context.Context, env *Env, uid meta.UserID, bucket stri
 	return rec, nil
 }
 
+// uncachedBuckets loads each bucket past the store's cache.
+type uncachedBuckets struct{ BucketStore }
+
+func (u uncachedBuckets) GetBucket(ctx context.Context, tenant, name string) (*BucketRecord, error) {
+	return u.GetBucketUncached(ctx, tenant, name)
+}
+
+func (u uncachedBuckets) GetBucketInstance(ctx context.Context, id meta.BucketID) (*BucketRecord, error) {
+	return u.GetBucketInstanceUncached(ctx, id)
+}
+
 // loadInitBucket is RGWBucket::init's bucket load, by its instance when
 // bucketID is given, as load_bucket loads an rgw_bucket with an id
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_sal_rados.cc#L616-L629;
@@ -481,6 +492,15 @@ func (o *LinkBucket) VerifyPermission(_ context.Context, r *Request) error {
 	return bucketsCap(r, meta.CapWrite)
 }
 
+// load is loadInitBucket past the store's cache: a link through a gateway whose
+// cache lacks the bucket, or holds an earlier one of the name, would be refused
+// until the entry expired.
+func (o *LinkBucket) load(ctx context.Context, env *Env) (*BucketRecord, error) {
+	past := *env
+	past.Buckets = uncachedBuckets{env.Buckets}
+	return loadInitBucket(ctx, &past, o.UID, o.Bucket, o.BucketID)
+}
+
 // Execute is RGWBucketAdminOp::link: the owner, RGWBucket::init, the
 // display name, the account's name or the user's, refusing an account's
 // user, then the bucket's new key, renamed when it differs from the
@@ -495,7 +515,7 @@ func (o *LinkBucket) Execute(ctx context.Context, r *Request) error {
 	if err != nil {
 		return err
 	}
-	rec, missing := loadInitBucket(ctx, env, o.UID, o.Bucket, o.BucketID)
+	rec, missing := o.load(ctx, env)
 	if missing != nil && (!errors.Is(missing, ErrNoSuchKey) || o.BucketID != "") {
 		return missing
 	}
@@ -638,17 +658,27 @@ func (o *UnlinkBucket) VerifyPermission(_ context.Context, r *Request) error {
 }
 
 // Execute is RGWBucketAdminOp::unlink: the owner, RGWBucket::init, then the
-// driver's unlink with the entry point updated.
+// driver's unlink with the entry point updated, which reads the bucket past the
+// store's cache itself. One the cache lacks is looked for past it here.
 func (o *UnlinkBucket) Execute(ctx context.Context, r *Request) error {
 	owner, err := bucketOwner(o.UID, o.AccountID)
 	if err != nil {
 		return err
 	}
-	rec, err := loadAdminBucket(ctx, r.Env, o.UID, o.Bucket)
-	if err != nil {
-		return err
+	rec, err := loadInitBucket(ctx, r.Env, o.UID, o.Bucket, "")
+	if errors.Is(err, ErrNoSuchKey) {
+		tenant, name := splitBucket(o.Bucket, o.UID.Tenant)
+		rec, err = r.Env.Buckets.GetBucketUncached(ctx, tenant, name)
 	}
-	return r.Env.BucketAdmin.UnlinkBucketOwner(ctx, rec, owner)
+	if err == nil {
+		if _, err = loadInitUser(ctx, r.Env, o.UID); err == nil {
+			err = r.Env.BucketAdmin.UnlinkBucketOwner(ctx, rec, owner)
+		}
+	}
+	if errors.Is(err, ErrNoSuchBucket) {
+		return ErrNoSuchKey
+	}
+	return err
 }
 
 // RemoveBucketAdmin is RGWOp_Bucket_Remove and

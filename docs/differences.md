@@ -1571,6 +1571,26 @@ review and verified against the tree.
     owner's entry by name and logs a failure. An unlink removes the named
     owner's entry by name, as radosgw does, and returns a failure that
     radosgw logs and skips.
+  - An unlink reads the bucket's entry point and instance past the metadata
+    cache before it writes anything. radosgw takes the user's list entry and
+    then judges the entry point through its cache
+    ([rgw_bucket.cc:3424-3453](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L3424-L3453),
+    [rgw_bucket.cc:3510-3539](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L3510-L3539)).
+    A gateway that missed another's link then leaves the bucket linked to a
+    user whose list lacks it, and answers an invalid argument or success
+    (docs/ceph-upstream-bugs.md, "[radosgw's bucket unlink judges the bucket's
+    owner on a cached entry
+    point](ceph-upstream-bugs.md#radosgws-bucket-unlink-judges-the-buckets-owner-on-a-cached-entry-point)").
+    An unlink that finds nothing to change in the entry point reads both again
+    after it has written the list. When a link has given the bucket to its user in
+    between, it answers 409 ConcurrentModification, and the unlink sent again
+    completes. radosgw answers as if the link had not run.
+  - A link loads its bucket past the metadata cache, so that one through a gateway
+    whose cache lacks the bucket, or holds an earlier bucket of the name, goes
+    through. radosgw loads it through its cache and refuses such a link until the
+    entry expires
+    ([rgw_bucket.cc:1044](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L1044),
+    [rgw_bucket.cc:1195](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L1195)).
   - Linking a bucket to an account gives it the account's tenant; radosgw
     gives it the empty tenant, moving it out of the account's
     (docs/ceph-upstream-bugs.md, "radosgw's bucket link to an account

@@ -1638,20 +1638,49 @@ func (s *Store) dropClaim(ctx context.Context, cur *op.BucketRecord) {
 // logs a failure to remove it and goes on, where rgw-go returns it. A
 // bucket an unfinished rename marks is ConcurrentModification until a retry
 // completes it.
+//
+// rec, which the request loaded through the metadata cache, only names the
+// bucket. The entry point and the instance are read past the cache, before
+// anything is written: judged on a record from before another gateway's link,
+// an unlink takes the new owner's list entry and leaves the entry point linked
+// to that owner, on every retry. An entry point whose instance is gone is
+// ErrNoSuchBucket.
+//
+// No version guards the list entry's removal, so an unlink that has no entry
+// point to write reads the two again after it: a link to owner that ran in
+// between may have lost its list entry, and is ErrConcurrentModification, whose
+// retry unlinks the bucket whole.
 func (s *Store) UnlinkBucketOwner(ctx context.Context, rec *op.BucketRecord, owner meta.Owner) error {
-	if _, live, err := s.liveRename(ctx, rec); err != nil || live {
-		return cmp.Or(err, op.ErrRenamePending)
-	}
 	b := rec.Info.Bucket
+	loads := b
+	e, err := s.readEntryPointFrom(ctx, b.Tenant, b.Name, true)
+	switch {
+	case err == nil:
+		loads = e.ep.Bucket
+	case !errors.Is(err, op.ErrNoSuchBucket):
+		return err
+	}
+	held := ""
+	switch cur, ierr := s.GetBucketInstanceUncached(ctx, loads); {
+	case ierr == nil:
+		held = cur.Info.Owner.String()
+		if _, live, lerr := s.liveRename(ctx, cur); lerr != nil || live {
+			return cmp.Or(lerr, op.ErrRenamePending)
+		}
+	case e != nil || !errors.Is(ierr, op.ErrNoSuchBucket):
+		return ierr
+	}
 	if err := s.unlinkBucket(ctx, owner, b); err != nil {
 		return op.FromRADOS(err, op.ScopeBucket)
 	}
-	e, err := s.readEntryPoint(ctx, b.Tenant, b.Name)
+	if e == nil || !e.ep.Linked || e.ep.Owner.String() != owner.String() {
+		if err := s.refuseLinkedSince(ctx, b, owner, held); err != nil {
+			return err
+		}
+	}
 	switch {
-	case errors.Is(err, op.ErrNoSuchBucket):
+	case e == nil:
 		return nil
-	case err != nil:
-		return err
 	case !e.ep.Linked:
 		return nil
 	case e.ep.Owner.String() != owner.String():
@@ -1660,6 +1689,23 @@ func (s *Store) UnlinkBucketOwner(ctx context.Context, rec *op.BucketRecord, own
 	ep := e.ep
 	ep.Linked = false
 	return s.writeEntryPoint(ctx, ep, e.attrs, false, s.sysobj.now(), &objv{read: e.v.read})
+}
+
+// refuseLinkedSince refuses an unlink whose owner a link has given b's name to
+// since held owned the instance: the entry point names owner now, or the
+// instance, which a link writes first, does and did not.
+func (s *Store) refuseLinkedSince(ctx context.Context, b meta.BucketID, owner meta.Owner, held string) error {
+	now, err := s.GetBucketUncached(ctx, b.Tenant, b.Name)
+	switch {
+	case errors.Is(err, op.ErrNoSuchBucket):
+		return nil
+	case err != nil:
+		return err
+	case now.EntryPoint.Linked && now.EntryPoint.Owner.String() == owner.String(),
+		now.Info.Owner.String() == owner.String() && held != owner.String():
+		return fmt.Errorf("bucket %s was linked to %s during the unlink; unlink it again: %w", b.Name, owner, op.ErrConcurrentModification)
+	}
+	return nil
 }
 
 // maxChownRounds is adopt_user_bucket's retry count

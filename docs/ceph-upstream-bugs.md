@@ -304,6 +304,7 @@ its checks against the source at a named tag.
 | [radosgw's bucket delete and user purge orphan the objects of a bucket with no zonegroup id](#radosgws-bucket-delete-and-user-purge-orphan-the-objects-of-a-bucket-with-no-zonegroup-id) | pending | pending | ✓ |
 | [radosgw's user suspension and account adoption act on another owner's bucket through a stale list entry](#radosgws-user-suspension-and-account-adoption-act-on-another-owners-bucket-through-a-stale-list-entry) | [#83804](https://tracker.ceph.com/issues/83804) | [ceph/ceph#74611](https://github.com/ceph/ceph/pull/74611) | ✓ |
 | [radosgw cannot suspend a user whose bucket list names a bucket that is gone](#radosgw-cannot-suspend-a-user-whose-bucket-list-names-a-bucket-that-is-gone) | [#83804](https://tracker.ceph.com/issues/83804) | [ceph/ceph#74611](https://github.com/ceph/ceph/pull/74611) | ✓ |
+| [radosgw's bucket unlink judges the bucket's owner on a cached entry point](#radosgws-bucket-unlink-judges-the-buckets-owner-on-a-cached-entry-point) | none | none | ✓ |
 | [radosgw's x-amz-expiration reports a NoncurrentVersionExpiration rule](#radosgws-x-amz-expiration-reports-a-noncurrentversionexpiration-rule) | [#77564](https://tracker.ceph.com/issues/77564) | [ceph/ceph#69642](https://github.com/ceph/ceph/pull/69642), [ceph/ceph#70493](https://github.com/ceph/ceph/pull/70493), [ceph/ceph#70494](https://github.com/ceph/ceph/pull/70494) |  |
 | [radosgw's lifecycle transition of an encrypted multipart object drops its part lengths](#radosgws-lifecycle-transition-of-an-encrypted-multipart-object-drops-its-part-lengths) | [#23264](https://tracker.ceph.com/issues/23264) | [ceph/ceph#63794](https://github.com/ceph/ceph/pull/63794), [ceph/ceph#68807](https://github.com/ceph/ceph/pull/68807), [ceph/ceph#68826](https://github.com/ceph/ceph/pull/68826) |  |
 | [s3-tests' TargetObjectKeyFormat probe always answers True](#s3-tests-targetobjectkeyformat-probe-always-answers-true) | pending | pending | ✓ |
@@ -16320,6 +16321,43 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#75297](https://github.com/ceph/ceph/pull/75297), open, leaves the
   suspension as it is.
 - **Found:** the second review of plan task F57, 2026-12-23.
+
+## radosgw's bucket unlink judges the bucket's owner on a cached entry point
+
+- **Kind:** defect, unfixed at v19.2.7 and v20.2.4: an unlink can leave a bucket
+  linked to a user whose list no longer has it. Unreproduced on radosgw: derived
+  from the source. rgw-go's own form, fixed since, was run on the emulator.
+- **Evidence:**
+  - `do_unlink_bucket` on Squid, `unlink_bucket` on Tentacle, removes the bucket
+    from the user's list, and only then reads the entry point. An entry point that
+    is not linked ends it with success, and one that names another owner with
+    EINVAL
+    ([rgw_bucket.cc:3424-3453](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L3424-L3453),
+    [rgw_bucket.cc:3510-3539](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L3510-L3539)).
+  - That read is served from the metadata cache of the gateway
+    ([svc_sys_obj_cache.cc:113-170](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_sys_obj_cache.cc#L113-L170),
+    [svc_sys_obj_cache.cc:113-170](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_sys_obj_cache.cc#L113-L170)).
+    It holds the entry point from before another gateway's link when that link's
+    notify never arrived: the sender gives up after `rgw_max_notify_retries`
+    timeouts
+    ([svc_notify.cc:463-495](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_notify.cc#L463-L495),
+    [svc_notify.cc:470-502](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_notify.cc#L470-L502)).
+- **Trigger:** the cache of gateway A names alice, or says unlinked. Gateway B links
+  the bucket to bob, and A misses it. `POST /admin/bucket?uid=bob` on A then takes
+  the bucket off bob's list and answers EINVAL, or success. The entry point stays
+  bob's and linked. A retry does the same until the entry expires, after
+  `rgw_cache_expiry_interval`, 900 s by default.
+- **Impact:** the bucket is in no list, so bob's ListBuckets and his bucket count
+  lack it, his suspension passes it by, and a move into an account leaves it
+  behind, while he still owns it. An unlink made again once the cache is current,
+  or a new link, repairs it.
+- **Releases:** v19.2.7 and v20.2.4.
+- **rgw-go:** reads both past its cache before it writes the list
+  (`UnlinkBucketOwner`, `internal/driver/bucketadmin.go`); `docs/differences.md`,
+  "Bucket link and unlink write differently from radosgw".
+- **Upstream:** no issue or pull request. A search of tracker.ceph.com and of
+  ceph/ceph's pull requests on 2026-12-23, by the function names, the error message
+  and the operation, found none.
 
 ## radosgw's x-amz-expiration reports a NoncurrentVersionExpiration rule
 
