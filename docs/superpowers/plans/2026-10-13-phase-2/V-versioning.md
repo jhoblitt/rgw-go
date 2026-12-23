@@ -5346,6 +5346,63 @@ version marker").
 - **Exclusions and registry:** a difference for the compare and one for the removal; the registry entry's rgw-go line.
 - **Depends on:** F53, merged: its purge and its specs are the ones changed. **PR:** one. **Brief:** about 30 lines.
 
+### Task V54: an acknowledged write is listed as the one before it when its key's completions change places
+
+V44's spec of 50 writers of one key met it on main (e86b8d21eb0), in 3 to 5% of its runs, and it was then forced step
+by step on both releases, on the emulator.
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `internal/driver/completion.go` (`submit`, the retry queue), `internal/driver/completion_test.go`,
+  `internal/driver/lost_overwrite_test.go`; `docs/cgo-limitations.md`, `docs/ceph-upstream-bugs.md`,
+  `docs/differences.md`.
+- **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
+- **Why:**
+  - **The schedule.** PUT A answers 200, its index completion still in flight. PUT C starts; PUT B runs whole, answers
+    200 and completes. C is refused by B's head, answers 200 and cancels, and the class writes the cancel's version,
+    -1:0, on the entry (tracker #80894). A's completion lands last and is applied over B's.
+  - **The end state:** a listing shows A's ETag, size and mtime, and the bucket's stats count A's size, until the key's
+    next change. Nothing is pending, so no listing repairs it. A read follows the head.
+  - A radosgw cannot do this to writes one gateway answered in turn: librados applies one client's operations to an
+    object in the order they were sent. rgw-go sends each completion from a goroutine of its own, in no order
+    (`docs/cgo-limitations.md`, "Bucket index completions to one shard can land out of order").
+- **Decision:** the completion manager sends the completions of one key in the order they were submitted. A key is a wait
+  set as `awaitSent` has it (`waitKey`): the bucket and the name the shard is found from, so the versions of an object
+  share one. Reason: that is the set the OLH calls already wait for. Rejected: comparing the entry before each
+  completion, which costs every write an index read; and leaving it to the class, whose fix (ceph/ceph#72097) is in
+  neither release.
+- **Tried:** a completion that waits for those already in its key's wait set: the 50 writers' spec went from about 4% of
+  its runs to 6 of 2223, and all but one of the driver's 7563 specs passed, the one in the first case below.
+- **Behaviour:**
+  1. Of two completions of one key submitted in turn through one gateway, puts, deletes and cancels alike, the later
+     reaches the shard only once the earlier one's first send has answered, within the bound of 4. The OLH calls and the
+     awaited completions wait as they do now.
+  2. Completions of different keys never wait for each other, and no lock is held across a send. A key with one write
+     in flight costs no goroutine more than now, and nothing is kept for a key with none.
+  3. *To settle: a refused completion.* A reshard refuses one, which goes to its bucket's retrier, and one after it,
+     an identical request included, must neither overtake that retry nor deadlock with it. The queue still holds an
+     identical refused request once, and still retries one name's in the order queued.
+  4. *To settle: a hung send.* An op has no timeout by default (`rados_osd_op_timeout` is 0), so an earlier send that never
+     answers must not hold the later ones for good. The wait has a bound, a named constant with its reason; past it
+     the completion is sent out of order, as now, and a warning is logged. The bound holds for a completion however many
+     are ahead of it.
+  5. A write's answer waits for no completion it does not wait for now.
+  6. A manager that stops ends the waits at once. Each queued completion is sent, awaited or abandoned as one in flight
+     is now, and none outlives the stop.
+- **What stays possible,** as with radosgw: A and B through different gateways, and overlapping writers, whose replies
+  can come back in another order than their heads landed.
+- **Seams:** none new.
+- **Specs:** the schedule above through one gateway, A's completion held: B is listed; the same through two gateways
+  keeps its present spec. A put, a delete and a cancel in each order; two keys, one held; a refused completion and a
+  later one, identical and not; a hung send and the bound; a stop with completions waiting.
+- **Measured, before and after:** the rate at which the entry keeps another tag than the head's, in the 50 writers'
+  spec under `-race` on 4 CPUs; and time, allocations and the longest wait of a completion, for many writers of one key
+  and of many keys.
+- **s3-tests (PP-19):** none: the race needs steps held apart.
+- **Exclusions and registry:** the #80894 entry's rgw-go line and the `docs/cgo-limitations.md` entry say what is left;
+  `docs/differences.md` gains the bound.
+- **Depends on:** the change to V44's 50 writers' spec that forces the schedule (branch `stale-entry-spec`); not V47.
+  **PR:** one. **Brief:** about 25 lines.
+
 ## Order
 
 At most three implementers at once. A wave starts when the tasks it depends on have merged;
@@ -5377,6 +5434,7 @@ recordings land one at a time through the controller.
 | after V47 | V51; V50, not beside V48 | V47 merged, whose `ontoItself` V51 changes and whose read of a refused head V50 extends; V48 changes the same step of a completion |
 | any time | V52 | nothing: it changes how a read follows an OLH, which V47 leaves alone |
 | after F53 | V53 | F53 merged, whose purge meets the race and whose spec table takes the case back |
+| after the 50 writers' spec | V54 | branch `stale-entry-spec` merged, whose forced schedule V54 turns round for one gateway |
 
 - V41, V38 and V37 all change the purge (`internal/driver/purge.go`) and the reference form V32
   leaves, so they merge one after the other in that order: V41 settles where the reference may be
