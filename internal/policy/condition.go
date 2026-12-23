@@ -537,20 +537,16 @@ func (c Condition) amazonAnswer(env Env) (holds, defined bool) {
 		return false, false
 	}
 	if match, form, ok := variableForm(c.Op); ok {
-		values := valuesByFoldedKey(env)
-		var ds []string
+		ds := newConditionTexts(env, c.Values)
 		for _, d := range c.Values {
-			if !variablesDefined(values, d, c.Op.matchesPatterns()) {
+			if !variablesDefined(&ds.values, d, c.Op.matchesPatterns()) {
 				return false, false
 			}
-			if v, ok := substituteVariables(values, d); ok {
-				ds = append(ds, v)
-			}
 		}
-		var units func(v, d string) bool
+		var units textMatch
 		switch {
 		case c.Op.matchesARNs():
-			if slices.ContainsFunc(append(slices.Clone(vs), ds...), lacksARNComponents) {
+			if slices.ContainsFunc(vs, lacksARNComponents) || ds.contains(func(d *text) bool { return !hasColons(d, 5) }) {
 				return false, false
 			}
 			match, units = amazonARNLike, amazonARNLikeUnits
@@ -560,7 +556,7 @@ func (c Condition) amazonAnswer(env Env) (holds, defined bool) {
 		holds = form(vs, ds, match)
 		// The two readings of ? can differ only where a ? meets a character
 		// of two UTF-16 units.
-		if units != nil && slices.ContainsFunc(ds, hasQuestionMark) && slices.ContainsFunc(vs, beyondBMP) &&
+		if units != nil && slices.ContainsFunc(vs, beyondBMP) && ds.contains(hasQuestionMark) &&
 			form(vs, ds, units) != holds {
 			return false, false
 		}
@@ -569,7 +565,7 @@ func (c Condition) amazonAnswer(env Env) (holds, defined bool) {
 		// does not say which letters have a case, or how two are compared:
 		// radosgw folds ASCII's, Unicode's simple folding every letter's, and
 		// a comparison by case mapping differs from both.
-		if c.Op.ignoresCase() && (form(vs, ds, strings.EqualFold) != holds || form(vs, ds, caseMappedEqual) != holds) {
+		if c.Op.ignoresCase() && (form(vs, ds, textSimpleFold) != holds || form(vs, ds, textCaseMapped) != holds) {
 			return false, false
 		}
 		return holds, true
@@ -580,7 +576,7 @@ func (c Condition) amazonAnswer(env Env) (holds, defined bool) {
 	return c.amazonTyped(vs[0])
 }
 
-func hasQuestionMark(s string) bool { return strings.Contains(s, "?") }
+func hasQuestionMark(d *text) bool { return d.index(d.lo, '?') >= 0 }
 
 // beyondBMP is whether s holds a character outside the Basic Multilingual
 // Plane, which UTF-16 writes as two units.
@@ -623,27 +619,22 @@ func (o Operator) ignoresCase() bool {
 	return false
 }
 
-// caseMappedEqual is whether a and b are equal character by character once
-// each character is mapped to upper case and, where the two still differ, to
-// lower case from there. It calls U+0130 and U+0131, a capital I with a dot
-// and a small i without one, equal to I and to i, which Unicode's simple
-// folding does not.
-func caseMappedEqual(a, b string) bool {
-	for a != "" && b != "" {
-		x, n := utf8.DecodeRuneInString(a)
-		y, m := utf8.DecodeRuneInString(b)
-		x, y = unicode.ToUpper(x), unicode.ToUpper(y)
-		if x != y && unicode.ToLower(x) != unicode.ToLower(y) {
-			return false
-		}
-		a, b = a[n:], b[m:]
-	}
-	return a == "" && b == ""
-}
-
 // lacksARNComponents is whether s has fewer than the six colon-delimited
 // components Amazon S3's ARN operators compare one by one.
 func lacksARNComponents(s string) bool { return strings.Count(s, ":") < 5 }
+
+// hasColons is whether d holds n colons or more.
+func hasColons(d *text, n int) bool {
+	i := d.lo
+	for ; n > 0; n-- {
+		j := d.index(i, ':')
+		if j < 0 {
+			return false
+		}
+		i = j + 1
+	}
+	return true
+}
 
 var (
 	// amazonDateTime is the start of a W3C date and time, to the minute or
@@ -1086,12 +1077,13 @@ func amazonRange(d string) (netip.Prefix, bool) {
 // matcher, stringLike, is fnmatch's, which reads bracket expressions and
 // escapes too. A character is a code point here; amazonLikeUnits is the other
 // reading.
-func amazonLike(v, d string) bool {
+func amazonLike(v string, d *text) bool {
 	star, from := -1, 0
-	i, j := 0, 0
+	i, j := 0, d.lo
 	for i < len(v) {
-		if j < len(d) {
-			switch d[j] {
+		if j < d.end {
+			c := d.at(j)
+			switch c {
 			case '*':
 				star, from = j, i
 				j++
@@ -1102,7 +1094,7 @@ func amazonLike(v, d string) bool {
 				j++
 				continue
 			}
-			if v[i] == d[j] {
+			if v[i] == c {
 				i++
 				j++
 				continue
@@ -1115,10 +1107,10 @@ func amazonLike(v, d string) bool {
 		from += n
 		i, j = from, star+1
 	}
-	for j < len(d) && d[j] == '*' {
+	for j < d.end && d.at(j) == '*' {
 		j++
 	}
-	return j == len(d)
+	return j == d.end
 }
 
 // amazonARNLike is Amazon S3's ArnLike and ArnEquals: "Each of the six
@@ -1128,21 +1120,27 @@ func amazonLike(v, d string) bool {
 // (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_elements_condition_operators.md?plain=1#L290),
 // each through amazonLike. The sixth component holds the rest of the ARN,
 // colons included.
-func amazonARNLike(v, d string) bool { return arnComponentsLike(v, d, amazonLike) }
+func amazonARNLike(v string, d *text) bool { return arnComponentsLike(v, d, amazonLike) }
 
 // amazonARNLikeUnits is amazonARNLike with each component through
 // amazonLikeUnits.
-func amazonARNLikeUnits(v, d string) bool { return arnComponentsLike(v, d, amazonLikeUnits) }
+func amazonARNLikeUnits(v string, d *text) bool { return arnComponentsLike(v, d, amazonLikeUnits) }
 
-func arnComponentsLike(v, d string, like func(v, d string) bool) bool {
-	vs, ds := strings.SplitN(v, ":", 6), strings.SplitN(d, ":", 6)
-	if len(vs) != 6 || len(ds) != 6 {
+func arnComponentsLike(v string, d *text, like textMatch) bool {
+	vs := strings.SplitN(v, ":", 6)
+	if len(vs) != 6 || !hasColons(d, 5) {
 		return false
 	}
-	for k := range vs {
-		if !like(vs[k], ds[k]) {
+	lo := d.lo
+	for k, v := range vs {
+		hi := d.end
+		if k < 5 {
+			hi = d.index(lo, ':')
+		}
+		if part := d.slice(lo, hi); !like(v, &part) {
 			return false
 		}
+		lo = hi + 1
 	}
 	return true
 }
@@ -1151,62 +1149,69 @@ func arnComponentsLike(v, d string, like func(v, d string) bool) bool {
 // a character outside the Basic Multilingual Plane takes two. The IAM User
 // Guide's "single-character" does not say which a character is, and a
 // condition the two readings answer differently has no Amazon S3 answer.
-func amazonLikeUnits(v, d string) bool {
-	vu, du := utf16Units(v), utf16Units(d)
-	star, from := -1, 0
-	i, j := 0, 0
-	for i < len(vu) {
-		if j < len(du) {
-			if du[j] == '*' {
-				star, from = j, i
-				j++
+func amazonLikeUnits(v string, d *text) bool {
+	in := plainText(v)
+	star, from := unitAt{at: -1}, unitAt{}
+	i, j := unitAt{}, unitAt{at: d.lo}
+	for i.at < in.end {
+		x, nextI := i.read(&in)
+		if j.at < d.end {
+			y, nextJ := j.read(d)
+			if y == '*' {
+				star, from = nextJ, i
+				j = nextJ
 				continue
 			}
-			if du[j] == '?' || du[j] == vu[i] {
-				i++
-				j++
+			if y == '?' || y == x {
+				i, j = nextI, nextJ
 				continue
 			}
 		}
-		if star < 0 {
+		if star.at < 0 {
 			return false
 		}
-		from++
-		i, j = from, star+1
+		_, from = from.read(&in)
+		i, j = from, star
 	}
-	for j < len(du) && du[j] == '*' {
-		j++
+	for j.at < d.end && d.at(j.at) == '*' {
+		j.at++
 	}
-	return j == len(du)
+	return j.at == d.end
 }
 
-// utf16Units is s as UTF-16 code units, a character outside the Basic
-// Multilingual Plane as its two surrogates. A byte that is not UTF-8 is a
-// unit of its own, above every code point, so that it equals only itself.
-func utf16Units(s string) []rune {
-	units := make([]rune, 0, len(s))
-	for i := 0; i < len(s); {
-		r, n := utf8.DecodeRuneInString(s[i:])
-		switch {
-		case r == utf8.RuneError && n == 1:
-			units = append(units, unicode.MaxRune+1+rune(s[i]))
-		case r > 0xFFFF:
-			hi, lo := utf16.EncodeRune(r)
-			units = append(units, hi, lo)
-		default:
-			units = append(units, r)
+// unitAt is the place of a UTF-16 code unit in a text: the first byte of its
+// character, and whether it is the second of the character's two surrogates.
+type unitAt struct {
+	at  int
+	low bool
+}
+
+// read is the unit at u, which is not past the end, and the next one's place.
+// A character outside the Basic Multilingual Plane is its two surrogates. A
+// byte that is not UTF-8 is a unit of its own, above every code point, so that
+// it equals only itself.
+func (u unitAt) read(t *text) (rune, unitAt) {
+	r, n := t.runeAt(u.at)
+	next := unitAt{at: u.at + n}
+	switch {
+	case r == utf8.RuneError && n == 1:
+		return unicode.MaxRune + 1 + rune(t.at(u.at)), next
+	case r > 0xFFFF:
+		hi, lo := utf16.EncodeRune(r)
+		if u.low {
+			return lo, next
 		}
-		i += n
+		return hi, unitAt{at: u.at, low: true}
 	}
-	return units
+	return r, next
 }
 
 // variablesDefined is whether each ${...} of d is a variable whose value
 // Amazon S3's text defines: ${key} or ${key, 'default'}, whose key the request
 // holds at most one value for under every spelling, and, when patterns, whose
 // value, or default where the request holds none, holds no wildcard: either is
-// written into the pattern. It walks d as substituteVariables does.
-func variablesDefined(values map[string][]string, d string, patterns bool) bool {
+// written into the pattern. It walks d as text.set does.
+func variablesDefined(values *foldedValues, d string, patterns bool) bool {
 	for {
 		i := strings.Index(d, "${")
 		if i < 0 {
@@ -1226,7 +1231,7 @@ func variablesDefined(values map[string][]string, d string, patterns bool) bool 
 		case strings.ContainsAny(name, "',{} "):
 			return false
 		}
-		vals := values[asciiLowerString(name)]
+		vals := values.of(name)
 		if len(vals) > 1 || (patterns && len(vals) == 1 && strings.ContainsAny(vals[0], "*?")) {
 			return false
 		}
@@ -1242,30 +1247,30 @@ func variablesDefined(values map[string][]string, d string, patterns bool) bool 
 // comparison it makes, and whether the operator holds when some key value
 // matches (the positive and ForAnyValue forms), every key value matches
 // (ForAllValues) or none does (the negated forms).
-func variableForm(op Operator) (match func(v, d string) bool, holds func(vs, ds []string, f func(v, d string) bool) bool, ok bool) {
+func variableForm(op Operator) (match textMatch, holds func(vs []string, ds *conditionTexts, f textMatch) bool, ok bool) {
 	switch op {
 	case OpStringEquals, OpForAnyValueStringEquals:
-		return equal[string], anyPair, true
+		return textEqual, anyText, true
 	case OpStringEqualsIgnoreCase, OpForAnyValueStringEqualsIgnoreCase:
-		return rgwtext.EqualFold, anyPair, true
+		return textEqualFold, anyText, true
 	case OpStringLike, OpForAnyValueStringLike:
-		return stringLike, anyPair, true
+		return textLike, anyText, true
 	case OpArnEquals, OpArnLike:
-		return arnLike, anyPair, true
+		return textARNLike, anyText, true
 	case OpForAllValuesStringEquals:
-		return equal[string], allPairs, true
+		return textEqual, allTexts, true
 	case OpForAllValuesStringEqualsIgnoreCase:
-		return rgwtext.EqualFold, allPairs, true
+		return textEqualFold, allTexts, true
 	case OpForAllValuesStringLike:
-		return stringLike, allPairs, true
+		return textLike, allTexts, true
 	case OpStringNotEquals:
-		return equal[string], nonePair, true
+		return textEqual, noText, true
 	case OpStringNotEqualsIgnoreCase:
-		return rgwtext.EqualFold, nonePair, true
+		return textEqualFold, noText, true
 	case OpStringNotLike:
-		return stringLike, nonePair, true
+		return textLike, noText, true
 	case OpArnNotEquals, OpArnNotLike:
-		return arnLike, nonePair, true
+		return textARNLike, noText, true
 	}
 	return nil, nil, false
 }
@@ -1296,23 +1301,12 @@ func (c Condition) holdsOverVariables(env Env, vs []string) bool {
 	if !named {
 		return false
 	}
-	values := valuesByFoldedKey(env)
-	var ds []string
-	for _, d := range c.Values {
-		if !strings.Contains(d, "${") {
-			ds = append(ds, d)
-		} else if v, ok := substituteVariables(values, d); ok {
-			ds = append(ds, v)
-		}
-	}
+	ds := newConditionTexts(env, c.Values)
 	if c.Op.negated() {
 		return slices.ContainsFunc(vs, func(v string) bool { return holds([]string{v}, ds, match) })
 	}
 	return holds(vs, ds, match)
 }
-
-// nonePair holds when no environment value matches a condition value.
-func nonePair(vs, ds []string, f func(v, d string) bool) bool { return !anyPair(vs, ds, f) }
 
 // valuesByFoldedKey is the values env holds for each key name, the names
 // folded to ASCII lower case and the values of names that differ only in case
@@ -1336,43 +1330,6 @@ func asciiLowerString(s string) string {
 		b[i] = asciiLower(c)
 	}
 	return string(b)
-}
-
-// substituteVariables replaces each ${key} of d with the value values holds
-// for key, or each ${key, 'default'} with that value, or with the default
-// unless the request has exactly one value for key: "To add a default value
-// to a variable, surround the default value with single quotes (' '), and
-// separate the variable text and the default value with a comma and space
-// (, )"
-// (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_variables.md?plain=1#L305).
-// ok is false when a variable has no value, or several, and no default, which
-// Amazon S3 takes for a null value: it takes only a single-valued key as a
-// variable. A ${ that nothing closes is text.
-func substituteVariables(values map[string][]string, d string) (value string, ok bool) {
-	var b strings.Builder
-	for {
-		i := strings.Index(d, "${")
-		if i < 0 {
-			b.WriteString(d)
-			return b.String(), true
-		}
-		n := strings.IndexByte(d[i+2:], '}')
-		if n < 0 {
-			b.WriteString(d)
-			return b.String(), true
-		}
-		name, def, hasDefault := strings.Cut(d[i+2:i+2+n], ", '")
-		hasDefault = hasDefault && strings.HasSuffix(def, "'")
-		val := strings.TrimSuffix(def, "'")
-		if vals := values[asciiLowerString(name)]; len(vals) == 1 {
-			val = vals[0]
-		} else if !hasDefault {
-			return "", false
-		}
-		b.WriteString(d[:i])
-		b.WriteString(val)
-		d = d[i+2+n+1:]
-	}
 }
 
 // runtimeKey is the key a runtime condition's string and ARN operators read:
@@ -1473,6 +1430,9 @@ func greaterEqual[T ordered](a, b T) bool { return a >= b }
 // stringLike is string_like: the condition value is the pattern.
 func stringLike(v, d string) bool { return MatchWildcards(d, v, false) }
 
+// textLike is stringLike for a condition value held in parts.
+func textLike(v string, d *text) bool { return matchText(d, v, false) }
+
 // arnLike is arn_like
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_iam_policy.cc#L845-L852 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L864-L871 at v20.2.4):
@@ -1480,6 +1440,12 @@ func stringLike(v, d string) bool { return MatchWildcards(d, v, false) }
 // value is the pattern, matched case-sensitively.
 func arnLike(v, d string) bool {
 	return strings.Count(v, ":") == 5 && MatchPolicy(d, v, false)
+}
+
+// textARNLike is arnLike for a condition value held in parts.
+func textARNLike(v string, d *text) bool {
+	// Six components of d: arnComponentsLike's last one holds what is left.
+	return strings.Count(v, ":") == 5 && !hasColons(d, 6) && arnComponentsLike(v, d, textLike)
 }
 
 func asciiLower(c byte) byte {
