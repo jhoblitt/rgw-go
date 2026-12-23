@@ -25,6 +25,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // headerV2 is a SigV2 request for method and target, a path and query,
@@ -68,12 +69,16 @@ var _ = Describe("The query parameters a SigV2 signature does not cover", func()
 	// The authorizer allows every request, so that an anonymous one can
 	// write; the specs are about what a write stores.
 	BeforeEach(func(ctx SpecContext) {
+		cfg := auth.DefaultConfig()
+		cfg.Now = fixedNow
+		if storeless.Current() {
+			store, env, h, v = nil, nil, nil, auth.New(cfg, nil, nil)
+			return
+		}
 		store = memstore.New(memstore.Config{Release: denc.Squid, Now: fixedNow})
 		alice := store.AddUser(user("alice", nil))
 		_, err := store.CreateBucket(ctx, op.CreateBucketParams{Name: "b", Owner: meta.UserOwner(alice.Info.UserID)})
 		Expect(err).NotTo(HaveOccurred())
-		cfg := auth.DefaultConfig()
-		cfg.Now = fixedNow
 		v = auth.New(cfg, store, store)
 		env = &op.Env{
 			Zone: store, Users: store, Accounts: store, Buckets: store, Objects: store, Multipart: store, Stats: store,
@@ -167,7 +172,7 @@ var _ = Describe("The query parameters a SigV2 signature does not cover", func()
 		Entry("a presigned SigV4 request", func(ctx context.Context) *http.Request {
 			return presignedV4(ctx, http.MethodGet, "http://s3.example.com/b/k?x-amz-meta-x=1&X-Amz-Expires=300", "")
 		}, op.RouteSigV4Query),
-		Entry("an anonymous request, which signs nothing", func(ctx context.Context) *http.Request {
+		Entry("an anonymous request, which signs nothing", storeless.Spec, func(ctx context.Context) *http.Request {
 			return newGet(ctx, "http://s3.example.com/b/k?x-amz-meta-x=1")
 		}, op.RouteAnonymous),
 	)

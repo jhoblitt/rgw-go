@@ -7,8 +7,6 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/auth"
-	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
@@ -20,11 +18,8 @@ var _ = Describe("a NUL in a credential that names a RADOS object", func() {
 		accounts *opfakes.FakeAccountStore
 		v        *auth.Verifier
 	)
-	BeforeEach(func(ctx SpecContext) {
-		store := memstore.New(memstore.Config{Release: denc.Squid, Now: fixedNow})
-		store.AddUser(user("carol", func(u *meta.UserInfo) { u.System = 1 }))
-		carol, err := store.GetUser(ctx, meta.UserID{ID: "carol"})
-		Expect(err).NotTo(HaveOccurred())
+	BeforeEach(func() {
+		carol := &op.UserRecord{Info: user("carol", func(u *meta.UserInfo) { u.System = 1 })}
 		users, accounts = &opfakes.FakeUserStore{}, &opfakes.FakeAccountStore{}
 		users.GetUserByAccessKeyCalls(func(_ context.Context, key string) (*op.UserRecord, error) {
 			if key == "AKCAROL" {

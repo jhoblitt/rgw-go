@@ -34,6 +34,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 var _ s3.Authenticator = (*auth.Verifier)(nil)
@@ -141,14 +142,18 @@ var _ = Describe("Verifier", func() {
 	)
 
 	BeforeEach(func() {
-		store = memstore.New(memstore.Config{Release: denc.Squid, Now: fixedNow})
-		store.AddUser(user("alice", nil))
 		cfg = auth.DefaultConfig()
 		cfg.Now = fixedNow
+		if storeless.Current() {
+			store, v = nil, auth.New(cfg, nil, nil)
+			return
+		}
+		store = memstore.New(memstore.Config{Release: denc.Squid, Now: fixedNow})
+		store.AddUser(user("alice", nil))
 		v = auth.New(cfg, store, store)
 	})
 
-	It("authenticates an unsigned request as anonymous, with an unsigned payload", func(ctx SpecContext) {
+	It("authenticates an unsigned request as anonymous, with an unsigned payload", storeless.Spec, func(ctx SpecContext) {
 		req := newBodyRequest(ctx, http.MethodPut, "http://s3.example.com/b/k", "hello")
 		res, err := v.Authenticate(ctx, req, anyPayload)
 		Expect(err).NotTo(HaveOccurred())
@@ -159,7 +164,7 @@ var _ = Describe("Verifier", func() {
 		Expect(res.Route).To(Equal(op.RouteAnonymous))
 	})
 
-	It("authenticates an OPTIONS request without a known signature scheme as anonymous", func(ctx SpecContext) {
+	It("authenticates an OPTIONS request without a known signature scheme as anonymous", storeless.Spec, func(ctx SpecContext) {
 		req := httptest.NewRequestWithContext(ctx, http.MethodOptions, "http://s3.example.com/b/k", nil)
 		req.Header.Set("Authorization", "Bearer abc")
 		res, err := v.Authenticate(ctx, req, anyPayload)
@@ -167,7 +172,7 @@ var _ = Describe("Verifier", func() {
 		Expect(res.Identity.Anonymous).To(BeTrue())
 	})
 
-	It("treats presigned parameters not spelled X-Amz- as an unsigned request, as radosgw does", func(ctx SpecContext) {
+	It("treats presigned parameters not spelled X-Amz- as an unsigned request, as radosgw does", storeless.Spec, func(ctx SpecContext) {
 		req := newGet(ctx, "http://s3.example.com/?X-AMZ-Algorithm=AWS4-HMAC-SHA256&X-AMZ-Credential=AKALICE%2F20150830%2Fus-east-1%2Fs3%2Faws4_request&X-AMZ-Signature=00")
 		res, err := v.Authenticate(ctx, req, anyPayload)
 		Expect(err).NotTo(HaveOccurred())
@@ -185,17 +190,17 @@ var _ = Describe("Verifier", func() {
 			a := r.Header.Get("Authorization")
 			r.Header.Set("Authorization", a[:len(a)-1]+map[bool]string{true: "0", false: "1"}[a[len(a)-1] != '0'])
 		}, op.ErrSignatureDoesNotMatch),
-		Entry("unknown scheme", func(r *http.Request) { r.Header.Set("Authorization", "Bearer abc") }, op.ErrInvalidArgument),
-		Entry("v2 header without a colon", func(r *http.Request) { r.Header.Set("Authorization", "AWS junk") }, op.ErrInvalidArgument),
-		Entry("v4 credential with an empty access key", func(r *http.Request) {
+		Entry("unknown scheme", storeless.Spec, func(r *http.Request) { r.Header.Set("Authorization", "Bearer abc") }, op.ErrInvalidArgument),
+		Entry("v2 header without a colon", storeless.Spec, func(r *http.Request) { r.Header.Set("Authorization", "AWS junk") }, op.ErrInvalidArgument),
+		Entry("v4 credential with an empty access key", storeless.Spec, func(r *http.Request) {
 			r.Header.Set("Authorization", strings.Replace(r.Header.Get("Authorization"), "Credential=AKALICE/", "Credential=/", 1))
 		}, op.ErrInvalidArgument),
-		Entry("v4 header with an empty signature", func(r *http.Request) {
+		Entry("v4 header with an empty signature", storeless.Spec, func(r *http.Request) {
 			a, _, _ := strings.Cut(r.Header.Get("Authorization"), "Signature=")
 			r.Header.Set("Authorization", a+"Signature=")
 		}, op.ErrInvalidArgument),
-		Entry("skewed", func(r *http.Request) { r.Header.Set("X-Amz-Date", "20150830T100000Z") }, op.ErrRequestTimeTooSkewed),
-		Entry("unsigned x-amz header", func(r *http.Request) { r.Header.Set("X-Amz-Meta-Late", "x") }, op.ErrAccessDenied),
+		Entry("skewed", storeless.Spec, func(r *http.Request) { r.Header.Set("X-Amz-Date", "20150830T100000Z") }, op.ErrRequestTimeTooSkewed),
+		Entry("unsigned x-amz header", storeless.Spec, func(r *http.Request) { r.Header.Set("X-Amz-Meta-Late", "x") }, op.ErrAccessDenied),
 	)
 
 	It("authenticates a SigV4 request carrying an unsigned header under another meta prefix, which is an ordinary header", func(ctx SpecContext) {
@@ -220,10 +225,10 @@ var _ = Describe("Verifier", func() {
 		Expect(res.Identity.AccessKey).To(Equal("AKALICE"), "on a PUT")
 	})
 
-	It("denies everything without a backend, and every signed request when presigned URLs are disabled", func(ctx SpecContext) {
+	It("denies everything without a backend, and every signed request when presigned URLs are disabled", storeless.Spec, func(ctx SpecContext) {
 		off := cfg
 		off.UseRados = false
-		none := auth.New(off, store, store)
+		none := auth.New(off, nil, nil)
 		_, err := none.Authenticate(ctx, newGet(ctx, "http://s3.example.com/"), anyPayload)
 		Expect(err).To(MatchError(op.ErrAccessDenied))
 		_, err = none.Authenticate(ctx, signedAs(ctx, newGet(ctx, "http://s3.example.com/"), "alice"), anyPayload)
@@ -231,7 +236,7 @@ var _ = Describe("Verifier", func() {
 
 		noPresign := cfg
 		noPresign.DisablePresignedURLs = true
-		strict := auth.New(noPresign, store, store)
+		strict := auth.New(noPresign, nil, nil)
 		for _, req := range []*http.Request{
 			signedAs(ctx, newGet(ctx, "http://s3.example.com/"), "alice"),
 			newGet(ctx, "http://s3.example.com/?AWSAccessKeyId=AKALICE&Expires=1441000000&Signature=x"),
@@ -252,7 +257,7 @@ var _ = Describe("Verifier", func() {
 		Expect(res.Identity.Anonymous).To(BeTrue())
 	})
 
-	It("passes the expired presigned URL's message through", func(ctx SpecContext) {
+	It("passes the expired presigned URL's message through", storeless.Spec, func(ctx SpecContext) {
 		req := newGet(ctx, "http://s3.example.com/?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKALICE%2F20150830%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20150830T120000Z&X-Amz-Expires=1&X-Amz-SignedHeaders=host&X-Amz-Signature=00")
 		_, err := v.Authenticate(ctx, req, anyPayload)
 		opErr, ok := errors.AsType[*op.Error](err)
@@ -370,11 +375,11 @@ var _ = Describe("Verifier", func() {
 			_, err := v.Authenticate(ctx, signWith(ctx, req, "AKNOBODY", "x", fixedNow()), forms)
 			Expect(err).To(MatchError(want))
 		},
-		Entry("a signed single chunk on an op that takes none", helloSHA256, "hello", op.PayloadForms(0), op.ErrNotImplemented),
+		Entry("a signed single chunk on an op that takes none", storeless.Spec, helloSHA256, "hello", op.PayloadForms(0), op.ErrNotImplemented),
 		Entry("a signed single chunk on an op in the whitelist", helloSHA256, "hello", op.PayloadSigned, op.ErrInvalidAccessKeyID),
-		Entry("aws-chunked on an op that takes a single chunk only", streamingSigned,
+		Entry("aws-chunked on an op that takes a single chunk only", storeless.Spec, streamingSigned,
 			"5;chunk-signature="+strings.Repeat("0", 64)+"\r\nhello\r\n", op.PayloadSigned, op.ErrNotImplemented),
-		Entry("unsigned aws-chunked with a trailer on an op that takes a single chunk only", streamingUnsignedTrailer,
+		Entry("unsigned aws-chunked with a trailer on an op that takes a single chunk only", storeless.Spec, streamingUnsignedTrailer,
 			"5\r\nhello\r\n0\r\n\r\n", op.PayloadSigned, op.ErrNotImplemented),
 		Entry("aws-chunked on put_obj", streamingSigned,
 			"5;chunk-signature="+strings.Repeat("0", 64)+"\r\nhello\r\n", anyPayload, op.ErrInvalidAccessKeyID),

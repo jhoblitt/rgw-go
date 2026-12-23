@@ -24,6 +24,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 func fixedNow() time.Time { return time.Date(2015, 8, 30, 12, 36, 0, 0, time.UTC) }
@@ -121,6 +122,12 @@ var _ = Describe("Verifier identities", func() {
 	)
 
 	BeforeEach(func() {
+		cfg = auth.DefaultConfig()
+		cfg.Now = fixedNow
+		if storeless.Current() {
+			store, v = nil, auth.New(cfg, nil, nil)
+			return
+		}
 		store = memstore.New(memstore.Config{Release: denc.Squid, Now: fixedNow})
 		store.AddUser(user("alice", func(u *meta.UserInfo) {
 			u.OpMask = op.OpTypeRead
@@ -141,8 +148,6 @@ var _ = Describe("Verifier identities", func() {
 			u.AccessKeys["AKGRACE"] = k
 		}))
 		store.AddUser(user("henry", func(u *meta.UserInfo) { u.AccountID = "RGW00000000000000009" })) // no such account
-		cfg = auth.DefaultConfig()
-		cfg.Now = fixedNow
 		v = auth.New(cfg, store, store)
 	})
 
@@ -240,9 +245,8 @@ var _ = Describe("Verifier identities", func() {
 		Expect(err.Error()).NotTo(ContainSubstring("AKALICE"), "a key the record lost")
 	})
 
-	It("takes the access key id from the lookup, not from the stored key", func(ctx SpecContext) {
-		rec, err := store.GetUser(ctx, meta.UserID{ID: "alice"})
-		Expect(err).NotTo(HaveOccurred())
+	It("takes the access key id from the lookup, not from the stored key", storeless.Spec, func(ctx SpecContext) {
+		rec := &op.UserRecord{Info: user("alice", nil)}
 		k := rec.Info.AccessKeys["AKALICE"]
 		k.ID = ""
 		rec.Info.AccessKeys["AKALICE"] = k
@@ -280,7 +284,7 @@ var _ = Describe("Verifier identities", func() {
 		Expect(logRecords(buf)).To(BeEmpty(), "an unknown key is not an error to log")
 	})
 
-	DescribeTable("logs a key lookup's store failure once, under the request's id, with its code and none of the request's credentials",
+	DescribeTable("logs a key lookup's store failure once, under the request's id, with its code and none of the request's credentials", storeless.Spec,
 		func(ctx SpecContext, storeErr error, code string) {
 			const id = "tx000000000000000000001-0068d7a1b2-4155-z"
 			buf := captureLog()
@@ -306,7 +310,7 @@ var _ = Describe("Verifier identities", func() {
 		Entry("a bare expired deadline, radosgw's RequestTimeout", context.DeadlineExceeded, "RequestTimeout"),
 	)
 
-	It("refuses a key lookup its client's departure cut short as a gone client's, logging no error", func(ctx SpecContext) {
+	It("refuses a key lookup its client's departure cut short as a gone client's, logging no error", storeless.Spec, func(ctx SpecContext) {
 		buf := captureLog()
 		rctx, cancel := context.WithCancel(ctx)
 		defer cancel()
@@ -322,15 +326,14 @@ var _ = Describe("Verifier identities", func() {
 		Expect(logRecords(buf)).To(BeEmpty(), "logged at debug: the store did nothing wrong")
 	})
 
-	It("denies an rgwx-uid user that does not load, and logs a failure other than a missing user without the rgwx-uid", func(ctx SpecContext) {
+	It("denies an rgwx-uid user that does not load, and logs a failure other than a missing user without the rgwx-uid", storeless.Spec, func(ctx SpecContext) {
 		buf := captureLog()
-		rec, err := store.GetUser(ctx, meta.UserID{ID: "carol"})
-		Expect(err).NotTo(HaveOccurred())
+		rec := &op.UserRecord{Info: user("carol", func(u *meta.UserInfo) { u.System = 1 })}
 		users := &opfakes.FakeUserStore{}
 		users.GetUserByAccessKeyReturns(rec, nil)
 		users.GetUserReturns(nil, errors.New("decoding user t1$bob: rados: timed out"))
 		verifier := auth.New(cfg, users, nil)
-		_, err = verifier.Authenticate(ctx, signedAs(ctx, newGet(ctx, "http://s3.example.com/?rgwx-uid=t1%24bob"), "carol"), anyPayload)
+		_, err := verifier.Authenticate(ctx, signedAs(ctx, newGet(ctx, "http://s3.example.com/?rgwx-uid=t1%24bob"), "carol"), anyPayload)
 		Expect(err).To(MatchError(op.ErrAccessDenied))
 		Expect(err.Error()).NotTo(ContainSubstring("bob"))
 		Expect(users.GetUserCallCount()).To(Equal(1))

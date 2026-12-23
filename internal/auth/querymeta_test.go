@@ -27,6 +27,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // presignedV2 is a presigned SigV2 request for method and path carrying
@@ -81,12 +82,16 @@ var _ = Describe("A presigned SigV2 request's signed meta and session token, whe
 	)
 
 	BeforeEach(func(ctx SpecContext) {
+		cfg := auth.DefaultConfig()
+		cfg.Now = fixedNow
+		if storeless.Current() {
+			store, h, v = nil, nil, auth.New(cfg, nil, nil)
+			return
+		}
 		store = memstore.New(memstore.Config{Release: denc.Squid, Now: fixedNow})
 		alice := store.AddUser(user("alice", nil))
 		_, err := store.CreateBucket(ctx, op.CreateBucketParams{Name: "b", Owner: meta.UserOwner(alice.Info.UserID)})
 		Expect(err).NotTo(HaveOccurred())
-		cfg := auth.DefaultConfig()
-		cfg.Now = fixedNow
 		v = auth.New(cfg, store, store)
 		env := &op.Env{Zone: store, Users: store, Accounts: store, Buckets: store, Objects: store, Multipart: store, Stats: store, Usage: store, Metadata: store, Authz: op.OwnerOnly{}, Metrics: op.NopMetrics{}}
 		h = s3.NewHandler(env, v, s3.Config{})
@@ -271,11 +276,11 @@ var _ = Describe("A presigned SigV2 request's signed meta and session token, whe
 			return presignedV2(ctx, http.MethodPut, "/b/k", "x-amz-meta-a=2", map[string]string{"X-Amz-Meta-A": "1"},
 				"AKNOBODY", secretOf("alice"), v2Expires, "PUT\n\n\n"+v2Expires+"\nx-amz-meta-a:1\nx-amz-meta-a:2\n/b/k")
 		}, MatchError(op.ErrInvalidAccessKeyID)),
-		Entry("an expired URL", func(ctx context.Context) *http.Request {
+		Entry("an expired URL", storeless.Spec, func(ctx context.Context) *http.Request {
 			return presignedV2(ctx, http.MethodPut, "/b/k", "x-amz-meta-a=2", map[string]string{"X-Amz-Meta-A": "1"},
 				accessKeyOf("alice"), secretOf("alice"), "1440000000", "PUT\n\n\n1440000000\nx-amz-meta-a:1\nx-amz-meta-a:2\n/b/k")
 		}, SatisfyAll(MatchError(op.ErrAccessDenied), MatchError(ContainSubstring("expired")))),
-		Entry("an empty token in the query, refused before the signature as radosgw refuses it", func(ctx context.Context) *http.Request {
+		Entry("an empty token in the query, refused before the signature as radosgw refuses it", storeless.Spec, func(ctx context.Context) *http.Request {
 			return presignedV2(ctx, http.MethodGet, "/b/k", "x-amz-security-token=", nil,
 				accessKeyOf("alice"), "not-the-secret", v2Expires, "GET\n\n\n"+v2Expires+"\nx-amz-security-token:\n/b/k")
 		}, SatisfyAll(MatchError(op.ErrAccessDenied), MatchError(ContainSubstring("empty security token")))),
@@ -325,7 +330,7 @@ var _ = Describe("A presigned SigV2 request's signed meta and session token, whe
 
 	// The refusal relies on this: no header value reaches the string to sign
 	// with a CR or LF in it.
-	It("gets no CR or LF in a header value through net/http's server", func(ctx SpecContext) {
+	It("gets no CR or LF in a header value through net/http's server", storeless.Spec, func(ctx SpecContext) {
 		seen := make(chan string, 1)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			seen <- r.Header.Get("X-Amz-Meta-A")

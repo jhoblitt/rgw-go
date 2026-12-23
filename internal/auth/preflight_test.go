@@ -26,6 +26,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // signedRoute builds a request for method and target, a path and an optional
@@ -105,10 +106,14 @@ var _ = Describe("Verifier on a signed CORS preflight", func() {
 	)
 
 	BeforeEach(func() {
-		store = memstore.New(memstore.Config{Release: denc.Squid, Now: fixedNow})
-		store.AddUser(user("alice", nil))
 		cfg = auth.DefaultConfig()
 		cfg.Now = fixedNow
+		if storeless.Current() {
+			store, v = nil, auth.New(cfg, nil, nil)
+			return
+		}
+		store = memstore.New(memstore.Config{Release: denc.Squid, Now: fixedNow})
+		store.AddUser(user("alice", nil))
 		v = auth.New(cfg, store, store)
 	})
 
@@ -140,7 +145,7 @@ var _ = Describe("Verifier on a signed CORS preflight", func() {
 		Expect(res.Identity.Unverified).To(BeFalse(), "an anonymous preflight claims no key")
 	})
 
-	DescribeTable("refuses a preflight whose Access-Control-Request-Method names no CORS method with 400 InvalidArgument, before the key is looked up",
+	DescribeTable("refuses a preflight whose Access-Control-Request-Method names no CORS method with 400 InvalidArgument, before the key is looked up", storeless.Spec,
 		func(ctx SpecContext, hdr http.Header) {
 			for _, f := range signedRoutes {
 				users := &opfakes.FakeUserStore{}
@@ -182,8 +187,8 @@ var _ = Describe("Verifier on a signed CORS preflight", func() {
 		}
 	})
 
-	It("takes no rgwx-uid on a system user's preflight", func(ctx SpecContext) {
-		rec := store.AddUser(user("carol", func(u *meta.UserInfo) { u.System = 1 }))
+	It("takes no rgwx-uid on a system user's preflight", storeless.Spec, func(ctx SpecContext) {
+		rec := &op.UserRecord{Info: user("carol", func(u *meta.UserInfo) { u.System = 1 })}
 		users := &opfakes.FakeUserStore{}
 		users.GetUserByAccessKeyReturns(rec, nil)
 		accounts := &opfakes.FakeAccountStore{}
@@ -202,10 +207,9 @@ var _ = Describe("Verifier on a signed CORS preflight", func() {
 
 	// A forged request of any other method gets the same refusal, so the
 	// preflight tells its sender nothing a forged GET does not.
-	DescribeTable("refuses a preflight whose key does not resolve to an active key in its user's record, as a forged request of any method",
+	DescribeTable("refuses a preflight whose key does not resolve to an active key in its user's record, as a forged request of any method", storeless.Spec,
 		func(ctx SpecContext, mutate func(*op.UserRecord), want error) {
-			rec, err := store.GetUser(ctx, meta.UserID{ID: "alice"})
-			Expect(err).NotTo(HaveOccurred())
+			rec := &op.UserRecord{Info: user("alice", nil)}
 			mutate(rec)
 			users := &opfakes.FakeUserStore{}
 			users.GetUserByAccessKeyReturns(rec, nil)
@@ -257,7 +261,7 @@ var _ = Describe("Verifier on a signed CORS preflight", func() {
 	// radosgw takes the canonical method, and so the refusal, after the
 	// credentials and the canonical headers and before the payload checks;
 	// on SigV2, after Content-MD5 and the date and before the skew check.
-	DescribeTable("refuses a preflight's missing method where radosgw's signing reaches it",
+	DescribeTable("refuses a preflight's missing method where radosgw's signing reaches it", storeless.Spec,
 		func(ctx SpecContext, build func(context.Context) *http.Request, want error) {
 			users := &opfakes.FakeUserStore{}
 			users.GetUserByAccessKeyReturns(nil, op.ErrNoSuchUser)
@@ -308,14 +312,14 @@ var _ = Describe("Verifier on a signed CORS preflight", func() {
 		}, op.ErrAccessDenied),
 	)
 
-	It("still refuses a skewed SigV2 preflight that names its method", func(ctx SpecContext) {
+	It("still refuses a skewed SigV2 preflight that names its method", storeless.Spec, func(ctx SpecContext) {
 		req := v2Header.build(ctx, http.MethodOptions, "/plain/k", preflightHeaders(http.MethodGet), accessKeyOf("alice"), wrongSecret)
 		req.Header.Set("Date", "Sun, 30 Aug 2015 10:36:00 GMT")
 		_, err := v.Authenticate(ctx, req, 0)
 		Expect(err).To(MatchError(op.ErrRequestTimeTooSkewed))
 	})
 
-	It("still refuses a signed payload the preflight does not take, after the method", func(ctx SpecContext) {
+	It("still refuses a signed payload the preflight does not take, after the method", storeless.Spec, func(ctx SpecContext) {
 		req := withPayloadHash(newBodyRequest(ctx, http.MethodOptions, "http://s3.example.com/plain/k", "hello"), helloSHA256)
 		req.Header.Set("Access-Control-Request-Method", http.MethodPut)
 		_, err := v.Authenticate(ctx, signWith(ctx, req, accessKeyOf("alice"), wrongSecret, fixedNow()), 0)
