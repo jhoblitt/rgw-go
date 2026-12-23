@@ -220,6 +220,11 @@ its checks against the source at a named tag.
 | [radosgw lets a public ACL through a block of public ACLs on PutObject's grant headers, CopyObject and CreateMultipartUpload](#radosgw-lets-a-public-acl-through-a-block-of-public-acls-on-putobjects-grant-headers-copyobject-and-createmultipartupload) | none | none | ✓ |
 | [RESTArgs::get_string url-decodes an admin argument a second time](#restargsget_string-url-decodes-an-admin-argument-a-second-time) | [#83360](https://tracker.ceph.com/issues/83360) | [ceph/ceph#74090](https://github.com/ceph/ceph/pull/74090) | ✓ |
 | [An admin argument the second decoding empties counts as absent](#an-admin-argument-the-second-decoding-empties-counts-as-absent) | none | none | ✓ |
+| [The admin bucket info reads a uid without an id as no uid](#the-admin-bucket-info-reads-a-uid-without-an-id-as-no-uid) | none | none | ✓ |
+| [The admin usage show and trim drop the uid beside a bucket](#the-admin-usage-show-and-trim-drop-the-uid-beside-a-bucket) | none | none | ✓ |
+| [The admin usage trim asks for no remove-all when it is given a date](#the-admin-usage-trim-asks-for-no-remove-all-when-it-is-given-a-date) | none | none | ✓ |
+| [The admin key and subuser routes act on a user the uid does not name](#the-admin-key-and-subuser-routes-act-on-a-user-the-uid-does-not-name) | none | none | ✓ |
+| [The admin usage routes answer an account's bucket with a server error](#the-admin-usage-routes-answer-an-accounts-bucket-with-a-server-error) | none | none | ✓ |
 | [radosgw's integer argument readers refuse their type's maximum and truncate to 32 bits](#radosgws-integer-argument-readers-refuse-their-types-maximum-and-truncate-to-32-bits) | pending | pending | ✓ |
 | [HTMLFormatter formats a long value from an ended va_list](#htmlformatter-formats-a-long-value-from-an-ended-va_list) | pending | pending | ✓ |
 | [radosgw drops a role or session policy that does not parse, and evaluates the request without it](#radosgw-drops-a-role-or-session-policy-that-does-not-parse-and-evaluates-the-request-without-it) | [#83763](https://tracker.ceph.com/issues/83763) | [ceph/ceph#74523](https://github.com/ceph/ceph/pull/74523) | ✓ |
@@ -11474,6 +11479,247 @@ Every new entry adds its row to this table, in document order.
   a trim by user, in the class.
 - **Found:** the adversarial review of phase 2 task F48, 2026-12-22.
 
+## The admin bucket info reads a uid without an id as no uid
+
+- **Kind:** defect, found by us. Read from the source, not reproduced on
+  radosgw.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - `RGWOp_Bucket_Info::execute` parses the `uid` it read, without asking
+    whether the argument was there, and hands it to the op's state
+    ([rgw_rest_bucket.cc:43-58](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rest_bucket.cc#L43-L58),
+    [rgw_rest_bucket.cc:43-58](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rest_bucket.cc#L43-L58)).
+  - `from_str` cuts the tenant and the namespace off at the `$`, so `$`,
+    `acme$` and `$ns$` all leave the id empty, as an empty `uid` does
+    ([rgw_user_types.h:107-126](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_user_types.h#L107-L126),
+    [rgw_user_types.h:107-126](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_user_types.h#L107-L126)).
+    `rgw_user::empty` tests the id alone
+    ([rgw_user_types.h:97-99](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_user_types.h#L97-L99),
+    [rgw_user_types.h:97-99](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_user_types.h#L97-L99)).
+  - `set_user_id` stores no user that is empty, so the tenant is lost with it,
+    and `is_user_op` is then false
+    ([rgw_bucket.h:266-269](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.h#L266-L269),
+    [rgw_bucket.h:258-261](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.h#L258-L261));
+    ([rgw_bucket.h:314](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.h#L314),
+    [rgw_bucket.h:306](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.h#L306)).
+  - `RGWBucketAdminOp::info`, which has neither a bucket, a user nor an account
+    then, lists every bucket's metadata key
+    ([rgw_bucket.cc:1697-1720](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L1697-L1720),
+    [rgw_bucket.cc:1863-1886](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L1863-L1886)).
+    A `bucket` beside such a `uid` is loaded with the tenant of `get_user_id`,
+    which is empty, so `uid=acme$&bucket=data` reports the bucket `data` that
+    has none
+    ([rgw_bucket.cc:185-196](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L185-L196),
+    [rgw_bucket.cc:186-197](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L186-L197)).
+  - The bucket quota loses the tenant the same way and then writes.
+    `RGWOp_Set_Bucket_Quota::execute` loads the bucket with the tenant of the
+    `uid` for the current limits alone, and gives the `uid` to `set_user_id`,
+    which drops `acme$`
+    ([rgw_rest_bucket.cc:303-327](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rest_bucket.cc#L303-L327),
+    [rgw_rest_bucket.cc:303-327](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rest_bucket.cc#L303-L327)).
+    `RGWBucketAdminOp::set_quota` loads the bucket again, with no tenant, and
+    `RGWBucket::set_quota` stores the quota on it
+    ([rgw_bucket.cc:1726-1734](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L1726-L1734),
+    [rgw_bucket.cc:1892-1900](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L1892-L1900)),
+    ([rgw_bucket.cc:261-272](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L261-L272),
+    [rgw_bucket.cc:262-273](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L262-L273)).
+    So `uid=acme$&bucket=data&max-objects=7` sets the quota of the bucket
+    `data` that has no tenant, with the limits it does not name taken from
+    `acme`'s, or answers 404 when there is none.
+- **Impact:** a caller with the `buckets=read` cap who asks for one tenant, or
+  whose `uid` came out empty, is answered with every tenant's buckets. The cap
+  covers those too. The quota of one bucket is changed where another's was
+  asked for.
+- **Releases:** v19.2.7 and v20.2.4, and main at 6795bae9aa5 (2026-12-22),
+  whose code for it is the same.
+- **rgw-go:** does not reproduce it. Without a `bucket` it refuses such a
+  `uid`, and beside one, and on the bucket quota, it takes the bucket's tenant
+  from it (`userOrBucket`, `internal/admin/request.go`; `SetBucketQuota`,
+  `internal/op/adminbucket.go`; `docs/differences.md`, "An admin argument that
+  does not decode, or that names no one user or bucket, is refused"). It
+  listed every bucket too until phase 2 task F63.
+- **Upstream:** none. A prior-art search on 2026-12-23 of the tracker's full
+  text and of ceph/ceph's pull requests, for `RGWOp_Bucket_Info`,
+  `RGWBucketAdminOp::info`, `is_user_op`, "admin bucket uid empty",
+  `RGWOp_Set_Bucket_Quota` and "set_bucket_quota tenant", found no report of
+  it. The nearest are
+  [#82331](https://tracker.ceph.com/issues/82331), a `tenant/name` bucket
+  given with a `uid`, [#82332](https://tracker.ceph.com/issues/82332), its
+  `max-entries`, and [#41355](https://tracker.ceph.com/issues/41355), the
+  errors it answers with an empty body.
+- **Found:** the adversarial review of phase 2 task F63, 2026-12-23.
+
+## The admin usage show and trim drop the uid beside a bucket
+
+- **Kind:** defect, found by us. Read from the source, not reproduced on
+  radosgw.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - `RGWOp_Usage_Get::execute` and `RGWOp_Usage_Delete::execute` read both
+    arguments, load the bucket, and hand the user and the bucket on without
+    comparing the user with the bucket's owner
+    ([rgw_rest_usage.cc:38-69](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_usage.cc#L38-L69),
+    [rgw_rest_usage.cc:38-69](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_usage.cc#L38-L69)),
+    ([rgw_rest_usage.cc:91-120](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_usage.cc#L91-L120),
+    [rgw_rest_usage.cc:91-120](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_usage.cc#L91-L120)).
+  - `RGWUsage::show` and `RGWUsage::trim` use the bucket when there is one and
+    then never look at the user
+    ([rgw_usage.cc:59-69](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_usage.cc#L59-L69),
+    [rgw_usage.cc:59-69](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_usage.cc#L59-L69)),
+    ([rgw_usage.cc:170-176](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_usage.cc#L170-L176),
+    [rgw_usage.cc:170-176](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_usage.cc#L170-L176)).
+  - `RadosBucket::read_usage` and `trim_usage` take the user from the bucket's
+    owner
+    ([rgw_sal_rados.cc:785-806](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L785-L806),
+    [rgw_sal_rados.cc:803-824](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L803-L824)).
+- **Impact:** `DELETE /admin/usage?uid=alice&bucket=b` removes the usage
+  records of whoever owns `b`, and the show answers with them.
+- **Releases:** v19.2.7 and v20.2.4, and main at 6795bae9aa5 (2026-12-22),
+  whose code for it is the same.
+- **rgw-go:** does not reproduce it. It refuses a `uid` that is not the
+  bucket's owner (`usageScope`, `internal/op/adminusage.go`;
+  `docs/differences.md`, "An admin argument that does not decode, or that
+  names no one user or bucket, is refused"). It dropped the `uid` too until
+  phase 2 task F63.
+- **Upstream:** none. A prior-art search on 2026-12-23 of the tracker's full
+  text and of ceph/ceph's pull requests, for `RGWOp_Usage_Delete`, `RGWUsage`,
+  `rgw_rest_usage` and "usage trim uid bucket", found no report of it. The
+  nearest is [#63657](https://tracker.ceph.com/issues/63657), a trim by `uid`
+  and `bucket` that removed the usage of the user's other buckets once the
+  named one was deleted; a comment there could not reproduce it.
+- **Found:** the adversarial review of phase 2 task F63, 2026-12-23.
+
+## The admin usage trim asks for no remove-all when it is given a date
+
+- **Kind:** defect, in the code or in its documentation, found by us. Read
+  from the source, not reproduced on radosgw.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - The documentation of the trim says of `remove-all`: "Required when uid is
+    not specified, in order to acknowledge multi user data removal"
+    ([adminops.rst:261-266](https://github.com/ceph/ceph/blob/v19.2.7/doc/radosgw/adminops.rst#L261-L266),
+    [adminops.rst:261-266](https://github.com/ceph/ceph/blob/v20.2.4/doc/radosgw/adminops.rst#L261-L266)).
+  - `RGWOp_Usage_Delete::execute` asks for it only when there is no user, no
+    bucket, no `start` and no `end`
+    ([rgw_rest_usage.cc:108-118](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_usage.cc#L108-L118),
+    [rgw_rest_usage.cc:108-118](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_usage.cc#L108-L118)).
+    With either date and no `uid` it goes on to `trim_usage` for a user with no
+    id
+    ([rgw_usage.cc:170-176](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_usage.cc#L170-L176),
+    [rgw_usage.cc:170-176](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_usage.cc#L170-L176)),
+    whom the class takes as every user ("An admin argument the second decoding
+    empties counts as absent").
+- **Impact:** a trim by date whose `uid` is missing, or misspelled as `UID`,
+  removes every user's records in that range without the acknowledgement.
+- **Releases:** v19.2.7 and v20.2.4, and main at 6795bae9aa5 (2026-12-22),
+  whose condition is the same.
+- **rgw-go:** does not reproduce it. A trim that names neither a user nor a
+  bucket needs `remove-all=true` whatever dates it gives (`TrimUsage`,
+  `internal/op/adminusage.go`; `docs/differences.md`, "An admin argument that
+  does not decode, or that names no one user or bucket, is refused"). It
+  followed the code until phase 2 task F63.
+- **Upstream:** none. A prior-art search on 2026-12-23 of the tracker's full
+  text and of ceph/ceph's pull requests, for "remove-all",
+  `RGWOp_Usage_Delete`, `trim_all_usage` and `get_epoch`, found no report of
+  it. The nearest are [#54254](https://tracker.ceph.com/issues/54254),
+  resolved by [ceph/ceph#49402](https://github.com/ceph/ceph/pull/49402),
+  which made the check run at all and left its condition on the dates, and
+  [#82419](https://tracker.ceph.com/issues/82419) with
+  [ceph/ceph#74034](https://github.com/ceph/ceph/pull/74034), a `start` or
+  `end` that does not parse.
+  [ceph/ceph#73659](https://github.com/ceph/ceph/pull/73659), merged on
+  2026-11-18, documents the condition as the code has it under the trim's error
+  responses, beside the unchanged description of `remove-all`.
+- **Found:** the adversarial review of phase 2 task F63, 2026-12-23.
+
+## The admin key and subuser routes act on a user the uid does not name
+
+- **Kind:** defect, found by us. Read from the source, not reproduced on
+  radosgw.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - The five ops hand the `uid`, the `subuser` and, but for the subuser modify
+    and removal, the `access-key` to the op's state and compare none of them, as
+    `RGWOp_Key_Remove::execute` does
+    ([rgw_rest_user.cc:742-773](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rest_user.cc#L742-L773),
+    [rgw_rest_user.cc:752-783](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rest_user.cc#L752-L783)).
+  - `set_subuser` puts the user part of a `<uid>:<name>` over the `uid` the
+    state holds, and all of it when that part carries a tenant
+    ([rgw_user.cc:281-301](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_user.cc#L281-L301),
+    [rgw_user.cc:286-306](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L286-L306)).
+  - `RGWUser::init` loads the `uid`, and when that finds nobody goes on to the
+    user who holds the `access-key`, whom it stores in the op's state without a
+    word of the difference
+    ([rgw_user.cc:1416-1450](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_user.cc#L1416-L1450),
+    [rgw_user.cc:1421-1455](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L1421-L1455)).
+  - `RGWUserAdminOp_Key::remove`, like the other four, asks only whether a user
+    was found
+    ([rgw_user.cc:2635-2645](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_user.cc#L2635-L2645),
+    [rgw_user.cc:2641-2651](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L2641-L2651)).
+    The user create and modify do refuse it: `RGWUser::check_op` answers EINVAL,
+    "user id mismatch", when the user found is not the one asked for
+    ([rgw_user.cc:1525-1530](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_user.cc#L1525-L1530),
+    [rgw_user.cc:1530-1535](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L1530-L1535)).
+    The key and subuser pools have a `check_op` of their own, which does not
+    ([rgw_user.cc:457-498](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_user.cc#L457-L498),
+    [rgw_user.cc:462-503](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L462-L503)),
+    ([rgw_user.cc:963-1002](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_user.cc#L963-L1002),
+    [rgw_user.cc:968-1007](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L968-L1007)).
+- **Impact:** a caller with the `users=write` cap changes a user other than the
+  one the `uid` names. `DELETE /admin/user?key&uid=nobody&access-key=AK` removes
+  the key from its holder, a `PUT` with a `secret-key` replaces its secret, and
+  `DELETE /admin/user?subuser=bob:sub&uid=alice` removes bob's subuser. With no
+  `uid`, a `subuser=nobody:sub` whose user does not exist goes on to the key's
+  holder too, on the key create and removal and the subuser create. The cap
+  covers every user, so nobody gains a right.
+- **Releases:** v19.2.7 and v20.2.4, and main at 6795bae9aa5 (2026-12-22),
+  whose code for it is the same.
+- **rgw-go:** does not reproduce it. A `uid`, or a `subuser`'s user part, that
+  is not the user found is refused with nothing written (`keyOwner`,
+  `internal/op/adminuser_sub.go`; `docs/differences.md`, "The admin key,
+  subuser, caps and quota routes differ from radosgw in eight ways"). It did
+  the same as radosgw until phase 2 task F63.
+- **Upstream:** none. A prior-art search on 2026-12-23 of the tracker's full
+  text and of ceph/ceph's pull requests, for `RGWUserAdminOpState`,
+  `set_subuser`, `RGWUserAdminOp_Key`, `RGWOp_Key_Remove` and "admin ops subuser
+  uid mismatch", found no report of it. The nearest are
+  [#7450](https://tracker.ceph.com/issues/7450), a key create that lost its
+  access key when a subuser was given, and
+  [ceph/ceph#34885](https://github.com/ceph/ceph/pull/34885), a subuser of a
+  user whose id holds a colon.
+- **Found:** the adversarial review of phase 2 task F63, 2026-12-23.
+
+## The admin usage routes answer an account's bucket with a server error
+
+- **Kind:** defect, low, found by us. Read from the source, not reproduced on
+  radosgw.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - `RadosBucket::read_usage` and `RadosBucket::trim_usage` return `-ENOTSUP`
+    for a bucket an account owns, "not supported for account owners"
+    ([rgw_sal_rados.cc:785-806](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L785-L806),
+    [rgw_sal_rados.cc:803-824](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L803-L824)).
+  - No S3 error row has that errno, so `set_req_state_err` answers it with
+    "UnknownError" and 500
+    ([rgw_common.cc:346-353](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L346-L353),
+    [rgw_common.cc:359-366](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L359-L366)).
+  - `RGWUsage::show` has started the body by then, so the show answers 200 with
+    a document that ends inside the `usage` section
+    ([rgw_usage.cc:48-78](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_usage.cc#L48-L78),
+    [rgw_usage.cc:48-78](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_usage.cc#L48-L78)).
+- **Impact:** a deliberate "not supported" reaches an operator as a server
+  fault from the trim, and as a broken document from the show, which a client
+  may retry. The records are kept under the account's id, so the same routes
+  reach them with `uid=<account id>` and no `bucket`.
+- **Releases:** v19.2.7 and v20.2.4, and main at 6795bae9aa5 (2026-12-22),
+  whose code for it is the same.
+- **rgw-go:** answers 500 UnknownError to both (`docs/differences.md`, "A usage
+  show of a bucket an account owns answers 500"), and 400 to one that names a
+  `uid` too.
+- **Upstream:** none. A prior-art search on 2026-12-23 of the tracker's full
+  text and of ceph/ceph's pull requests, for `RadosBucket::read_usage`,
+  `RadosBucket::trim_usage`, "usage account bucket ENOTSUP" and "usage show
+  account", found no report of it. The nearest is
+  [#84879](https://tracker.ceph.com/issues/84879) with
+  [ceph/ceph#75618](https://github.com/ceph/ceph/pull/75618), which adds a
+  report of usage by billed account.
+- **Found:** the adversarial review of phase 2 task F63, 2026-12-23.
+
 ## radosgw's integer argument readers refuse their type's maximum and truncate to 32 bits
 
 - **Kind:** defect, low; unfixed at v19.2.6 and v20.2.4 and on main at
@@ -11499,7 +11745,9 @@ Every new entry adds its row to this table, in document order.
   differ from v20.2.4's in their editor mode lines alone
   ([rgw_string.h:38-100](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_string.h#L38-L100)).
 - **rgw-go:** mirrors it (`Args.Int64`, `Int32`, `Uint64` and `Uint32`,
-  `internal/admin/request.go`).
+  `internal/admin/request.go`), but for an empty limit, which it refuses
+  (`docs/differences.md`, "An admin argument that does not decode, or that
+  names no one user or bucket, is refused").
 - **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 1 unit N, Task 3, 2026-10-05, transcribing `RESTArgs`;
   derived from the source, not reproduced.
@@ -13195,7 +13443,7 @@ Every new entry adds its row to this table, in document order.
   deactivated key deactivated and its creation date, and refuses any
   change that would leave a key without a secret (`modifyKey`,
   `internal/op/adminuser_sub.go`; `docs/differences.md`, "The admin key,
-  subuser, caps and quota routes differ from radosgw in seven ways"). It
+  subuser, caps and quota routes differ from radosgw in eight ways"). It
   serves no Swift authentication in phase 1 (`docs/exclusions.md`, "Swift
   API and Swift authentication"); a later phase that adds it must refuse
   an empty key.
@@ -13249,7 +13497,7 @@ Every new entry adds its row to this table, in document order.
   (`setQuotaInfo`, `internal/admin/user_sub.go`; `SetUserQuota`,
   `internal/op/adminuser_sub.go`; `Quota.UnmarshalJSON`,
   `internal/meta/quota_json.go`; `docs/differences.md`, "The admin key,
-  subuser, caps and quota routes differ from radosgw in seven ways").
+  subuser, caps and quota routes differ from radosgw in eight ways").
 - **Upstream:** pending: triage classified it on 2026-10-07
   (non-security, fail-open); no prior art.
 - **Found:** phase 1 unit N, Task 5, 2026-10-07, transcribing the quota
@@ -13349,7 +13597,7 @@ Every new entry adds its row to this table, in document order.
   so on a zone it shares with rgw-go it can give a held inactive id to a
   second user at any time, as it does without rgw-go, and writes no entry
   for it (`docs/differences.md`, "The admin key, subuser, caps and quota
-  routes differ from radosgw in seven ways").
+  routes differ from radosgw in eight ways").
 - **Upstream:** pending: triage classified it on 2026-10-08 (benign,
   non-security); no prior art.
 - **Found:** review of phase 1 unit N, Task 5, 2026-10-07; derived from
