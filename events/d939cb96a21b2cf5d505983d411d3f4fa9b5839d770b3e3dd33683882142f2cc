@@ -1,0 +1,1 @@
+{"v":2,"task":"BC-32","kind":"depended","actor":"phase2-controller","reason":"BC-32 calls the acl.CannedFor that BC-28e makes","dependencies":["BC-28e"],"parent":"f0447a673af2d3306c1299565a57d79ccd0b1856"}
