@@ -9245,8 +9245,13 @@ rgw-go does the following.
   A signed request's answers do not change, nor does whether a policy is public.
   Amazon's table gives an account's root user no `aws:username` either, and the
   `aws:PrincipalType` `Account`; rgw-go keeps radosgw's values for one, its user
-  id and `User`. It also gives an anonymous caller the `aws:userid` `anonymous`,
-  a key that radosgw sets for no request and rgw-go does not either.
+  id and `User`. It also gives an anonymous caller the `aws:userid` `anonymous`.
+  rgw-go sets that key for no request, as radosgw sets it for a role session
+  alone on both releases (docs/ceph-upstream-bugs.md, "[radosgw gives an
+  anonymous request no
+  aws:userid](ceph-upstream-bugs.md#radosgw-gives-an-anonymous-request-no-awsuserid)"),
+  so a Deny on `StringEquals` `aws:userid` `anonymous` refuses nobody. Plan task
+  S36 has a Deny read it.
 - **A Deny reads the condition keys Amazon S3 sets.** radosgw's request
   environment holds few of the condition keys Amazon S3's request context
   holds for an S3 request, and holds some of them with other values
@@ -9451,9 +9456,12 @@ rgw-go does the following.
     ([list_amazons3.md:91](https://github.com/awsdocs/amazon-s3-developer-guide/blob/e5e6bbd2771d39e8ce3736849548a94b98d5094b/doc_source/list_amazons3.md?plain=1#L91)):
     the guide does not say which requests carry it.
   - The global keys `aws:PrincipalArn`, `aws:PrincipalAccount`, `aws:userid`
-    outside a role session, `aws:ResourceAccount` and `aws:RequestedRegion`:
-    AWS gives their values for its own principals, accounts and Regions, and
-    no text for radosgw's users, accounts and zonegroups.
+    of a signed request outside a role session, `aws:ResourceAccount` and
+    `aws:RequestedRegion`: AWS gives their values for its own principals,
+    accounts and Regions, and no text for radosgw's users, accounts and
+    zonegroups. An anonymous caller's `aws:userid` AWS does give, as
+    `anonymous`; plan task S36 has a Deny read it ("An anonymous request has no
+    aws:username", above).
 
   Under a Deny whose condition holds only on Amazon S3's request context,
   rgw-go refuses requests radosgw serves. A Deny of `Bool`

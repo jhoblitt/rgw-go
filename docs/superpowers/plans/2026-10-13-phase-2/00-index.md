@@ -34,7 +34,7 @@ The set's files:
 
 | File | Unit | Tasks |
 |---|---|---|
-| `00-index.md` | this index, and the shared tasks S1 to S35 | 35 |
+| `00-index.md` | this index, and the shared tasks S1 to S36 | 36 |
 | `V-versioning.md` | the OLH protocol, versioned ops, ListObjectVersions, MFA delete | V0-V35 |
 | `L-object-lock.md` | object lock: configuration, retention, legal hold, enforcement | L1-L5b |
 | `C-lifecycle.md` | lifecycle configuration and the worker | C1-C24 |
@@ -1916,6 +1916,43 @@ than S33 and S34.
 - **Depends on:** S31 and S34, which changes the same marks. **PRs:** two, the keys not sent and
   `aws:SecureTransport` (PP-13). **Brief:** about 45 lines.
 
+### Task S36: a Deny reads the aws:userid of an anonymous request
+
+Found by S34's review on 2026-12-23, on main, and numbered here (PP-12). Mechanism only.
+
+- **Layer:** authz. **Files:** `markAnonymous` or `amazonKeys` (`internal/authz/env.go`); their specs.
+  **Cluster:** for the s3-tests run.
+- **Security boundary:** authorization; adversarial review applies (PP-14).
+- **Why.** Amazon's
+  [principal key values](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_variables.html#principaltable),
+  read on 2026-12-23, give an anonymous caller of Amazon S3 the `aws:userid` `anonymous`. radosgw sets
+  the key for a role session alone on v19.2.7 and v20.2.4, and rgw-go for no request. On the emulator, on
+  both releases, a Deny on `StringEquals` `aws:userid` `anonymous` serves every anonymous read and write.
+  radosgw v21.2.0 sets the key for a local user too: to the user's id, `anonymous` for an anonymous
+  request, and to the account id for an account's root user, as Amazon's table does.
+- **Decision:** a Deny refuses where it holds on radosgw's reading, without the key, or on Amazon S3's,
+  as `amazonKeys` has it for the other keys radosgw lacks. An Allow keeps radosgw's reading, so that no
+  request radosgw refuses is granted: one on `StringEquals` `aws:userid` `anonymous` grants nobody, and
+  the entry in `docs/differences.md` says what to write.
+- **Behaviour:**
+  1. On an anonymous request a Deny reads `aws:userid`, in any case, and `${aws:userid}`, as `anonymous`
+     and as absent. So `StringEquals` and `StringLike` on `anonymous` refuse; `Null` `true` and
+     `StringNotLike` on role sessions' ids still refuse, as today.
+  2. It is judged together with S34's second reading, so that a condition that names two of the three
+     keys is judged on Amazon S3's whole reading.
+  3. A signed request's answers, every Allow and `IsPublic` do not change.
+- **Specs:** per release, through the handler, anonymous and signed: `Null` with each value, each string
+  operator family with its `IfExists` form, the variable, and the key in another case, under a Deny and
+  under an Allow; the generated comparison of S34 with the key added to Amazon S3's reading. Deliberate
+  breaks: the key left out, the absent reading left out, and the key given to an Allow or to a signed
+  request.
+- **s3-tests (PP-19):** an anonymous GetObject is refused under a Deny on `StringEquals` `aws:userid`
+  `anonymous` that serves a signed one. The runs decide the known-differences lines.
+- **Exclusions and registry:** `docs/differences.md`, "An anonymous request has no aws:username" and the
+  entry on the condition keys Amazon S3 sets, and what public access blocks say of `aws:UserId`;
+  `docs/ceph-upstream-bugs.md`, "radosgw gives an anonymous request no aws:userid".
+- **Depends on:** S34. **PR:** one. **Brief:** about 35 lines.
+
 ## Order
 
 1. **Before any phase 2 task:** unit F, the floor bump, then the deferred benchmark run on v19.2.7 and v20.2.4 (spec §9), then S1, S2 and S3 in parallel, S4 once S1 lands, S5 at once, S6 once V2 lands, S7 once V10, BC-17, BC-23, BC-10 and BC-28a land, S8 and S11 at once, S9 and S10 once L7 lands, S12 once S8 lands, S13 once S12 lands, S14 once S9 lands, S15 and S16 once S13 lands, S17 and S18 once S14 lands, S19 once WP-31 lands, S20, S21, S22, S23, S25 and S26 at once, S24 once S16 and S19 land, S27 once S15 lands, and S28 at once, apart from any open task that changes `internal/acl`.
@@ -1931,6 +1968,7 @@ than S33 and S34.
    - S31, numbered on 2026-12-22 from S27's review, waits for S27.
    - S32, numbered on 2026-12-23 from S30's and S31's reviews, ships as two PRs: the first waits for S30, the second for S31 too.
    - S33, S34 and S35, numbered on 2026-12-23 from S31's review, wait for S31. S35 waits for S34 too.
+   - S36, numbered on 2026-12-23 from S34's review, waits for S34.
    - WP-45, WP-46 and WP-47, numbered on 2026-12-22 from WP-44's review, wait for WP-44. WP-45 and WP-46 lose acknowledged data, so they go before other new work.
    - F36, F37 and F38, numbered on 2026-11-29 from the rados-formats fuzz run's remaining findings, wait for no wave either; F38 is an audit of the class F37 belongs to and follows F37's fix.
 3. **The hot-file rule** (PP-5, settled after the whole-plan review). Where two tasks only add a field, a helper or one call line to a shared file, no order is fixed: whichever lands first, the later rebases. A fixed order stays only where two tasks change the same function body: WP-6, V11 and BC-26 on the write-path op files, and V7b and WP-9 on `mp_complete.go`.

@@ -635,6 +635,7 @@ its checks against the source at a named tag.
 | [radosgw gives an anonymous request the aws:username anonymous and the aws:PrincipalType User](#radosgw-gives-an-anonymous-request-the-awsusername-anonymous-and-the-awsprincipaltype-user) | [#82061](https://tracker.ceph.com/issues/82061) | [ceph/ceph#73053](https://github.com/ceph/ceph/pull/73053) | ✓ |
 | [radosgw's delete of a null version on a bucket never versioned leaves it listed and served empty](#radosgws-delete-of-a-null-version-on-a-bucket-never-versioned-leaves-it-listed-and-served-empty) | [#83184](https://tracker.ceph.com/issues/83184) | [ceph/ceph#73901](https://github.com/ceph/ceph/pull/73901) | ✓ |
 | [radosgw answers 404 to a write naming versionId=null over a key with no null version](#radosgw-answers-404-to-a-write-naming-versionidnull-over-a-key-with-no-null-version) | [#83184](https://tracker.ceph.com/issues/83184) | [ceph/ceph#73901](https://github.com/ceph/ceph/pull/73901) | ✓ |
+| [radosgw gives an anonymous request no aws:userid](#radosgw-gives-an-anonymous-request-no-awsuserid) | none | [ceph/ceph#63672](https://github.com/ceph/ceph/pull/63672) |  |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -41241,3 +41242,38 @@ Every new entry adds its row to this table, in document order.
   with another cause.
 - **Found:** plan task V42, 2026-12-22, by a cluster spec whose setup it
   refused.
+
+## radosgw gives an anonymous request no aws:userid
+
+- **Kind:** defect, possibly security-relevant; fixed in v21.2.0. Unreproduced:
+  derived from the source.
+- **Evidence:**
+  - Only a role session gets the key, as the role's id and the session's name
+    (`RoleApplier::modify_request_state`,
+    [rgw_auth.cc:1242-1244](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth.cc#L1242-L1244),
+    [rgw_auth.cc:1287-1289](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth.cc#L1287-L1289)).
+    An anonymous request takes the local applier
+    ([rgw_auth.cc:1269-1283](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth.cc#L1269-L1283),
+    [rgw_auth.cc:1311-1327](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth.cc#L1311-L1327)),
+    which adds no such key on either release.
+  - Amazon's table of principal key values gives an "Anonymous caller (Amazon
+    SQS, Amazon SNS, and Amazon S3 only)" the `aws:userid` `anonymous`
+    ([reference_policies_variables.html](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_variables.html#principaltable),
+    read on 2026-12-23).
+- **Trigger:** an anonymous request to a bucket whose policy has a condition on
+  `aws:userid`.
+- **Impact:** a Deny on `StringEquals` `aws:userid` `anonymous`, written to
+  refuse anonymous requests, refuses nobody.
+- **Releases:** v19.2.7 and v20.2.4. v21.2.0 sets the key for a local user: to
+  the account id for an account's root user, and to the user's id for any other,
+  and so to `anonymous` here.
+- **rgw-go:** reproduces it (`baseKeys`, `internal/authz/env.go`): on its
+  emulator, on both releases, an anonymous request is served under that Deny. A
+  Deny on a negated operator or `Null` `true` refuses it, as the key is absent.
+  Plan task S36 has a Deny read the key.
+- **Upstream:** [ceph/ceph#63672](https://github.com/ceph/ceph/pull/63672),
+  merged on 2025-07-19 for `GetCallerIdentity`, sets the key and names no defect.
+  A search of the tracker's full text and of ceph/ceph's pull requests for
+  `aws:userid` found no report and no backport on 2026-12-23. We have filed
+  nothing.
+- **Found:** plan task S34's adversarial review, 2026-12-23.
