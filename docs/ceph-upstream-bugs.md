@@ -215,7 +215,8 @@ its checks against the source at a named tag.
 | [radosgw's DeleteObjects asks for MFA for the keys that need none and not for the versions that do](#radosgws-deleteobjects-asks-for-mfa-for-the-keys-that-need-none-and-not-for-the-versions-that-do) | [#77869](https://tracker.ceph.com/issues/77869), [#78708](https://tracker.ceph.com/issues/78708) | [ceph/ceph#69821](https://github.com/ceph/ceph/pull/69821) |  |
 | [radosgw's parse_date writes a NUL one byte past its format buffer](#radosgws-parse_date-writes-a-nul-one-byte-past-its-format-buffer) | none | none | ✓ |
 | [radosgw lets a public ACL through a block of public ACLs on PutObject's grant headers, CopyObject and CreateMultipartUpload](#radosgw-lets-a-public-acl-through-a-block-of-public-acls-on-putobjects-grant-headers-copyobject-and-createmultipartupload) | none | none | ✓ |
-| [RESTArgs::get_string url-decodes an admin argument a second time](#restargsget_string-url-decodes-an-admin-argument-a-second-time) | pending | pending | ✓ |
+| [RESTArgs::get_string url-decodes an admin argument a second time](#restargsget_string-url-decodes-an-admin-argument-a-second-time) | [#83360](https://tracker.ceph.com/issues/83360) | [ceph/ceph#74090](https://github.com/ceph/ceph/pull/74090) | ✓ |
+| [An admin argument the second decoding empties counts as absent](#an-admin-argument-the-second-decoding-empties-counts-as-absent) | none | none | ✓ |
 | [radosgw's integer argument readers refuse their type's maximum and truncate to 32 bits](#radosgws-integer-argument-readers-refuse-their-types-maximum-and-truncate-to-32-bits) | pending | pending | ✓ |
 | [HTMLFormatter formats a long value from an ended va_list](#htmlformatter-formats-a-long-value-from-an-ended-va_list) | pending | pending | ✓ |
 | [radosgw drops a role or session policy that does not parse, and evaluates the request without it](#radosgw-drops-a-role-or-session-policy-that-does-not-parse-and-evaluates-the-request-without-it) | [#83763](https://tracker.ceph.com/issues/83763) | [ceph/ceph#74523](https://github.com/ceph/ceph/pull/74523) | ✓ |
@@ -285,7 +286,7 @@ its checks against the source at a named tag.
 | [radosgw's user listing takes an unparsable max-entries from an uninitialized variable](#radosgws-user-listing-takes-an-unparsable-max-entries-from-an-uninitialized-variable) | pending | pending | ✓ |
 | [Tentacle's bucket check reports a live part that another upload's entries separate from its meta entry](#tentacles-bucket-check-reports-a-live-part-that-another-uploads-entries-separate-from-its-meta-entry) | pending | pending | ✓ |
 | [radosgw's bucket check object listing retries a failed page without end](#radosgws-bucket-check-object-listing-retries-a-failed-page-without-end) | pending | pending | ✓ |
-| [radosgw's usage show and trim take an unparsable date from an uninitialized variable](#radosgws-usage-show-and-trim-take-an-unparsable-date-from-an-uninitialized-variable) | pending | pending | ✓ |
+| [radosgw's usage show and trim take an unparsable date from an uninitialized variable](#radosgws-usage-show-and-trim-take-an-unparsable-date-from-an-uninitialized-variable) | [#82419](https://tracker.ceph.com/issues/82419) | [ceph/ceph#74034](https://github.com/ceph/ceph/pull/74034) | ✓ |
 | [radosgw's usage read ends a listing early when a shard fills the page without truncation](#radosgws-usage-read-ends-a-listing-early-when-a-shard-fills-the-page-without-truncation) | pending | pending | ✓ |
 | [radosgw's ratelimit get reports a failure for limits it answered 200](#radosgws-ratelimit-get-reports-a-failure-for-limits-it-answered-200) | pending | pending | ✓ |
 | [radosgw hands a cloud tier's secret key to any holder of zone=read](#radosgw-hands-a-cloud-tiers-secret-key-to-any-holder-of-zoneread) | [#76359](https://tracker.ceph.com/issues/76359) | [ceph/ceph#68690](https://github.com/ceph/ceph/pull/68690) |  |
@@ -11299,8 +11300,8 @@ Every new entry adds its row to this table, in document order.
 
 ## RESTArgs::get_string url-decodes an admin argument a second time
 
-- **Kind:** defect, low; unfixed at v19.2.6 and v20.2.4 and on main at
-  8aa24c51928 (2026-10-30).
+- **Kind:** defect, low; unfixed at v19.2.6 and v20.2.4, fixed on main by
+  9a4296433d23 (2026-12-09).
   Unreproduced: derived from the source.
 - **Evidence:** paths are under `src/rgw/`.
   - `RGWHTTPArgs::parse` url-decodes each query pair as a query, so `%2B`
@@ -11323,9 +11324,97 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** mirrors it (`Args.String`, `internal/admin/request.go`), so
   an admin request means the same with either gateway; `Args.Get` keeps
   the single decoding the handlers' own `args.get` calls see.
-- **Upstream:** pending: sent for reproduction and disclosure.
+  The marker a user's bucket listing answers for a name that is not UTF-8
+  (`listedMarker`, `internal/admin/bucket.go`) counts on the second
+  decoding, so it changes with `Args.String` if rgw-go ever follows the fix.
+- **Upstream:** [#83360](https://tracker.ceph.com/issues/83360), another
+  reporter's, seen on running releases, and its fix,
+  [ceph/ceph#74090](https://github.com/ceph/ceph/pull/74090), merged to main
+  as 9a4296433d23 on 2026-12-09, which drops the second decoding. Its backports,
+  [ceph/ceph#75041](https://github.com/ceph/ceph/pull/75041) to tentacle and
+  [ceph/ceph#75042](https://github.com/ceph/ceph/pull/75042) to umbrella,
+  are open on 2026-12-22; there is none to squid.
 - **Found:** phase 1 unit N, Task 3, 2026-10-05, transcribing `RESTArgs`;
   derived from the source, not reproduced.
+
+## An admin argument the second decoding empties counts as absent
+
+- **Kind:** defect, possibly security-relevant, found by us. Unreproduced on
+  radosgw: derived from the source, and seen on rgw-go, which mirrors it.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - `url_decode` returns an empty string for a `%` that two hex digits do not
+    follow, and drops a `%` with fewer than two bytes after it and all that
+    follows
+    ([rgw_common.cc:1716-1730](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L1716-L1730),
+    [rgw_common.cc:1779-1793](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L1779-L1793)).
+  - `RESTArgs::get_string` returns no error and hands on the empty string
+    with `existed` set
+    ([rgw_rest.cc:859-876](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L859-L876),
+    [rgw_rest.cc:859-876](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L859-L876)),
+    so a value the query decoded to `h%zz` reaches the op as an empty one and
+    `alice%` as `alice`.
+  - `RGWOp_Usage_Delete::execute` builds the user from the `uid` it read
+    without asking whether the argument was there. It refuses an empty user
+    only when no bucket, no `start` and no `end` is given and `remove-all` is
+    not
+    ([rgw_rest_usage.cc:91-120](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_usage.cc#L91-L120),
+    [rgw_rest_usage.cc:91-120](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_usage.cc#L91-L120)).
+    With a `start` or an `end` the trim goes on with the empty user, and the
+    class takes an empty user as every user
+    ([cls_rgw.cc:3630-3648](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L3630-L3648),
+    [cls_rgw.cc:4032-4050](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L4032-L4050)).
+    `RGWOp_Usage_Get::execute` reads its `uid` the same way
+    ([rgw_rest_usage.cc:38-41](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_usage.cc#L38-L41),
+    [rgw_rest_usage.cc:38-41](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_usage.cc#L38-L41)).
+  - `RGWOp_Set_Bucket_Quota::execute` does ask whether `uid` was there, which
+    an emptied one was, and takes from it only the tenant it loads the bucket
+    by
+    ([rgw_rest_bucket.cc:268-281](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rest_bucket.cc#L268-L281),
+    [rgw_rest_bucket.cc:268-281](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rest_bucket.cc#L268-L281);
+    [rgw_rest_bucket.cc:305-306](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rest_bucket.cc#L305-L306),
+    [rgw_rest_bucket.cc:305-306](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rest_bucket.cc#L305-L306)).
+  - The query's own decoding does the same one step earlier.
+    `RGWHTTPArgs::parse` decodes a whole `name=value` pair before it splits
+    it
+    ([rgw_common.cc:865-867](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L865-L867),
+    [rgw_common.cc:878-880](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L878-L880)),
+    so for `uid=%zz` it files an argument with no name, and `uid` is absent.
+  - A `uid` that decodes can still name every user. `rgw_user::from_str` cuts
+    at the first `$` and what follows at the next
+    ([rgw_user_types.h:107-126](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_user_types.h#L107-L126),
+    [rgw_user_types.h:107-126](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_user_types.h#L107-L126)),
+    so `$` and `$$` both leave the tenant, the namespace and the id empty.
+    `to_str` writes no `$` where the tenant and the namespace are empty
+    ([rgw_user_types.h:77-89](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_user_types.h#L77-L89),
+    [rgw_user_types.h:77-89](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_user_types.h#L77-L89)),
+    so the string form is empty. The trim sends the class that string form
+    ([rgw_rados.cc:1731-1740](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L1731-L1740),
+    [rgw_rados.cc:1821-1830](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L1821-L1830)),
+    as it does for an empty `uid`. The refusal above tests the id alone
+    ([rgw_sal_store.h:110](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_sal_store.h#L110),
+    [rgw_sal_store.h:184](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_sal_store.h#L184)),
+    so a `start` or an `end` passes it here too. `acme$` has an empty id and
+    the string form `acme$`, which the class takes as one user's.
+- **Releases:** v19.2.7 and v20.2.4. Main at 9ab3b6e7ee1 (2026-12-18)
+  decodes the argument once ("RESTArgs::get_string url-decodes an admin
+  argument a second time"), so there a `uid` names every user only
+  when the query's decoding loses it or when it is sent as nothing, `$` or
+  `$$`; `from_str`, `to_str` and the usage trim are unchanged.
+- **rgw-go:** mirrors it (`URLDecode`, `internal/rgwtext/urldecode.go`;
+  `ParseUserID` and `UserID.String`, `internal/meta/user_id.go`;
+  `usageScope` and `TrimUsage.Execute`, `internal/op/adminusage.go`;
+  `SetBucketQuota.Execute`, `internal/op/adminbucket.go`). Phase 2 task F63
+  refuses such an argument.
+- **Upstream:** none. A prior-art search on 2026-12-22 of the tracker's full
+  text and of ceph/ceph's pull requests, for `get_string`, `url_decode`,
+  `RGWOp_Usage_Delete`, `trim_all_usage`, `rgw_rest_usage` and "usage trim"
+  with "uid", found no report of it. The nearest are
+  [#83360](https://tracker.ceph.com/issues/83360), the second decoding,
+  [#82419](https://tracker.ceph.com/issues/82419), a `start` or `end` that
+  does not parse and passes the same check, and
+  [#48208](https://tracker.ceph.com/issues/48208), another user's records in
+  a trim by user, in the class.
+- **Found:** the adversarial review of phase 2 task F48, 2026-12-22.
 
 ## radosgw's integer argument readers refuse their type's maximum and truncate to 32 bits
 
@@ -15375,8 +15464,10 @@ Every new entry adds its row to this table, in document order.
   and trims nothing (`getUsage` and `trimUsage`,
   `internal/admin/usage.go`; `docs/differences.md`, "The admin usage
   routes give a date they cannot parse a value of their own").
-- **Upstream:** pending: triage classified it on 2026-10-12
-  (non-security).
+- **Upstream:** [#82419](https://tracker.ceph.com/issues/82419) and its fix,
+  [ceph/ceph#74034](https://github.com/ceph/ceph/pull/74034), which answers
+  400 for such a date, both open on 2026-12-22. Triage classified it on
+  2026-10-12 (non-security).
 - **Found:** phase 1 unit N, Task 10, 2026-10-11, reading the usage ops'
   arguments; derived from the source, not reproduced.
 

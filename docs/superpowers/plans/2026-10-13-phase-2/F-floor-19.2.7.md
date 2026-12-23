@@ -3100,6 +3100,107 @@ Found on 2026-12-22 by F33's adversarial review (its L2).
 - **Exclusions and registry:** none.
 - **Depends on:** F33 merged. **PR:** one. **Brief:** about 15 lines.
 
+### Task F62: formatter and admin, XML and HTML text marks the bytes it cannot carry
+
+F48's adversarial review asked for it. F48 gave the admin API's JSON a mark for each byte that is not
+UTF-8, and the XML and HTML documents still write one U+FFFD in its place.
+
+- **Layer:** formatter and admin. **Cluster:** no. **Priority:** low.
+- **Files:** `xmlCharData` and `needsReplacement` (`internal/formatter/name.go`), which the XML and the
+  HTML formatter share; their specs and fuzz target; `docs/differences.md`.
+- **Security boundary:** yes: a key name and a tag value reach these documents. Adversarial review.
+- **Why:** two names that differ only in such a byte are one name in XML and HTML, where F48's JSON
+  tells them apart, and a client that reads XML cannot tell which bytes to send back.
+- **Decision:** the mark is F48's, U+FFFD and the byte's two hex digits, upper case. Percent-encoding
+  is ruled out for F48's reason: the admin API's arguments decode it.
+- **Behaviour:**
+  1. In an admin XML or HTML document's text, each byte that is not part of valid UTF-8 is written as
+     the mark. So is each byte of the UTF-8 form of a character XML 1.0's `Char` production leaves
+     out, a NUL and U+FFFF among them.
+  2. Every other character keeps the bytes it has now, a U+FFFD the string holds included.
+  3. `<_escaped name="...">` is unchanged: its attribute holds the whole name percent-encoded, and is
+     read as a name, never sent back.
+  4. The marker of a user's bucket listing is unchanged: F48 writes it percent-encoded in every form.
+  5. The S3 API's XML is unchanged, byte for byte.
+- **Seams:** none new; the `admin` field F27 and F48 left.
+- **Specs:** F48's table of byte strings through both formatters; a control character and a
+  noncharacter; the listing routes on both releases, parsed strictly; the fuzz target checks that the
+  document parses and that undoing the marks gives the string back, but for a string that holds
+  U+FFFD already, which `FuzzAdminJSON` leaves out of that check too.
+- **s3-tests (PP-19):** none: s3-tests does not exercise the admin API's XML.
+- **Exclusions and registry:** `docs/differences.md`, F27's entry for the text of an XML document, and
+  F48's, which says that JSON alone is marked.
+- **Depends on:** F48 merged. **PR:** one. **Brief:** about 15 lines.
+
+### Task F63: admin, an argument that decodes to nothing is refused
+
+F48's adversarial review found it, and ran it on rgw-go; radosgw does the same by its source at both
+tags (`docs/ceph-upstream-bugs.md`, "An admin argument the second decoding empties counts as
+absent"). It loses other users' records, so it goes before every other F task not yet started.
+
+- **Layer:** admin and op. **Cluster:** no.
+- **Files:** `ParseArgs`, `Args.String` and the readers beside it (`internal/admin/request.go`); the
+  handlers that read a name or a flag that deletes; `usageScope` and `TrimUsage` (`internal/op/adminusage.go`);
+  `SetBucketQuota` (`internal/op/adminbucket.go`); their specs; `docs/differences.md`.
+- **Security boundary:** yes, the admin API's arguments. Adversarial review.
+- **Why:** a `%` that two hex digits do not follow empties the text it stands in, and one at the end
+  is cut off with what follows it. That happens in the query's decoding, which loses the argument's
+  name with its value (`uid=%zz`), and in the second decoding `get_string` does (`uid=h%25zz`). The op
+  then sees no `uid`, or a shorter one. And `uid=$` and `uid=$$` decode, but parse to a user whose
+  tenant, namespace and id are empty, so its string form is empty too. The usage trim reads an empty
+  string form as every user and trims every user's records when a `start` or an `end` is given; the
+  bucket quota loads its bucket without a tenant, whatever the `uid` said.
+- **Decision:** rgw-go differs from radosgw here and refuses. Reading the bytes as they stand was the
+  alternative, and it would name a user the client may not have meant. Upstream's fix of the second
+  decoding (ceph/ceph#74090) leaves both the first and an argument sent empty, so following it is not
+  enough.
+- **Behaviour:**
+  1. An admin request with an argument that does not decode, in either decoding, answers 400
+     InvalidArgument and does nothing. A `%` cut off at the end does not decode. A pair whose name is
+     lost is refused too, since which argument it was cannot be told.
+  2. An argument that is present and empty once decoded answers 400 wherever an absent one means every
+     user, every bucket or no filter. It is never read as absent. For a `uid` the test is on the user it
+     parses to, not on its text: one whose string form is empty, as for `uid=`, `uid=$` and `uid=$$`,
+     is refused.
+  3. The bucket quota refuses such a `uid` too, `uid=` included. An absent one is refused there
+     already. One that names a tenant and no id, `uid=acme$`, is read as today.
+  4. `remove-all` and `purge-data`, empty or bare, answer 400, as `purge-objects`, `bypass-gc` and `fix`
+     do now (`destructive`, `internal/admin/bucket.go`): radosgw reads such a flag as true, and a flag
+     that deletes says true in words.
+  5. An argument whose empty value has a meaning of its own keeps it. The task lists every argument of
+     every admin route with what empty means for it, and the list goes to the review. It holds at least:
+     - `marker=`, which starts a listing at its beginning, and `email=`, which clears a user's email;
+     - `tenant=`, which names no tenant;
+     - `quota-type=` on a user's quota, which means both quotas; the account quota refuses it already;
+     - `access=`, which gives a subuser no permission;
+     - every other boolean, which reads as true when it is empty or bare, but for the rate limit's
+       `global` and `enabled`, which refuse both already;
+     - the names whose presence selects an operation, whatever their value: `subuser`, `key`, `caps`,
+       `index`, `policy`, `quota`, `list`, `object` and `sync`, and the metadata API's `key` and
+       `myself`.
+  6. The order of the work is the usage trim, the bucket quota, the usage show, then every other admin
+     route, the metadata API's `key` and the account and realm routes included.
+  7. The cap check comes first, so a caller without the cap learns nothing new. The 400's message
+     names the argument.
+  8. An absent `uid` means what it does today, the trim's need of a `remove-all` that is true
+     included, and every argument the rules above do not refuse is read as today, a second time where
+     `get_string` does.
+- **Seams:** one reader that tells absent, empty and undecodable apart, which every admin route uses,
+  so that no handler can drop the difference.
+- **Specs:** on both releases, over a table of every admin route and each argument it reads: the two
+  undecodable forms in each decoding, `%` at the end, the empty value and the bare name; for each `uid`,
+  `$` and `$$` as well; the store and the usage log
+  compared before and after. The usage trim with a `start`, an `end`, both and neither. A fuzz target
+  over the query: a trim never removes a record of a user the query does not name.
+  Deliberate breaks: the undecodable value read as empty; the lost pair skipped; the empty `uid` read
+  as absent; the `uid`'s text tested and not the user it parses to; `remove-all=` read as true; one
+  route left on the old reader.
+- **s3-tests (PP-19):** none: s3-tests does not exercise the admin API's query decoding.
+- **Exclusions and registry:** a `docs/differences.md` entry, with F48's bullet on a stray `%` reduced
+  to a pointer to it; the registry entry's rgw-go line.
+- **Depends on:** F48 merged. **PR:** one, or two with the usage trim and the bucket quota first.
+  **Brief:** about 25 lines.
+
 ## Order
 
 | Wave | Tasks | Waits for |
@@ -3122,6 +3223,8 @@ Found on 2026-12-22 by F33's adversarial review (its L2).
 | late sweep | F57 | F55 merged, which changes the same link |
 | late sweep | F58 | F53 merged |
 | late sweep | F61 | F33 merged |
+| late sweep, before every F task not yet started | F63 | F48 merged |
+| late sweep, low priority | F62 | F48 merged |
 
 F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
 controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so
@@ -3145,6 +3248,8 @@ cached bucket record, and gets adversarial review. F53 and F54 were numbered on
 and gets adversarial review. F58 was numbered on 2026-12-22 from F53's, and gets
 adversarial review. F61 was numbered on 2026-12-22 from F33's, and gets the standard review, since
 it changes no answer.
+adversarial review.
+F62 and F63 were numbered on 2026-12-22 from F48's, and get it too.
 
 ## Defects
 
