@@ -31,7 +31,7 @@ setup_disk
 "${rooket}" up --rook-version "${rook_version}" --workers 1 --config-dir "${here}/${release}" \
 	--wait --wait-timeout "${RGW_GO_WAIT_TIMEOUT:-30m}"
 
-image=$(k -n rook-ceph get cephcluster -o jsonpath='{.items[0].spec.cephVersion.image}')
+image=$(cluster_image)
 [[ "${image}" == *":${want_tag}" ]] || die "the CephCluster runs ${image}, not the pinned tag ${want_tag}"
 
 # Every Ceph daemon and the toolbox run the pinned image, so the toolbox's
@@ -59,13 +59,12 @@ if ! ceph_cmd osd pool ls | grep -qx rgw-go-test; then
 	ceph_cmd osd pool create rgw-go-test >/dev/null
 fi
 ceph_cmd osd pool application enable rgw-go-test rados >/dev/null
+digest=$(harness_digest)
+ceph_cmd config-key set "${harness_key}" "${digest}" >/dev/null
 disk=$(osd_image)
 [[ -z "${disk}" ]] || ceph_cmd config-key set "${disk_key}" "$(dirname "${disk}")" >/dev/null
 
-rm -rf "${out}"
-record_cluster
-echo "${image}" >"${out}/image"
-"${rooket}" ceph-config --out "${out}"
+write_client_config "${image}"
 
 # populate.sh, like any S3 client of the specs, reaches the radosgw from the
 # host.

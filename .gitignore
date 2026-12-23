@@ -7,3 +7,5 @@ coverage.out*
 /hack/s3tests/out/
 /hack/bench/out/
 /hack/admin/_out/
+/hack/checkcluster/out/
+/**/rgw-go-check-*.test

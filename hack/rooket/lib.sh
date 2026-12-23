@@ -44,11 +44,15 @@ die() {
 # rooket call names the cluster through ROOKET_NAME: without it rooket falls
 # back to a name derived from the working directory. RGW_GO_CLUSTER, when set,
 # ends the cluster's name, so that several clusters of a release run at once,
-# one to a checkout, as out/ holds one cluster of a release.
+# one to a checkout, as out/ holds one cluster of a release. The suffix shared
+# names the cluster make cluster-shared keeps up for every checkout, whose
+# client config has a directory of its own, so that a target meant for the
+# checkout's own cluster never reads it.
 use_release() {
 	release=${1:-}
 	[[ "${release}" == squid || "${release}" == tentacle ]] || die "usage: ${script} squid|tentacle"
 	out=${here}/out/${release}
+	[[ "${RGW_GO_CLUSTER:-}" != shared ]] || out=${here}/out/shared/${release}
 	[[ "${RGW_GO_CLUSTER:-}" =~ ^[a-z0-9]{0,16}$ ]] ||
 		die "RGW_GO_CLUSTER is up to 16 lower-case letters and digits, not '${RGW_GO_CLUSTER}'"
 	export ROOKET_NAME=rgw-go-${release}${RGW_GO_CLUSTER:+-${RGW_GO_CLUSTER}}
@@ -71,9 +75,27 @@ refuse_other_cluster() {
 		die "${out} belongs to the cluster ${held}, not ${ROOKET_NAME}: set RGW_GO_CLUSTER to match, or remove ${out} if that cluster is gone"
 }
 
+# write_client_config writes out/ for the running cluster, whose Ceph image is
+# $1: the host's client config, and the cluster's id, which make check-cluster
+# holds the cluster at the config's address to.
+write_client_config() {
+	rm -rf "${out}"
+	record_cluster
+	echo "$1" >"${out}/image"
+	ceph_cmd fsid >"${out}/fsid"
+	"${rooket}" ceph-config --out "${out}"
+}
+
+# harness_digest prints a digest of what up.sh builds the release's cluster
+# from. up.sh stores it in the cluster, as harness_key, where it tells make
+# check-cluster a cluster built from other values.
+readonly harness_key=rgw-go/harness
 # disk_key is where up.sh stores the directory of the OSD's disk, whose free
 # space make check-cluster watches.
 readonly disk_key=rgw-go/disk
+harness_digest() {
+	{ echo "${rook_version}" && cat "${here}/${release}/config.yaml" "${here}/${release}"/values/*.yaml; } | sha256sum | cut -c1-16
+}
 
 # osd_image prints the file behind the cluster's OSD disk, as the kernel that
 # exports it knows it, or nothing when it exports none.
@@ -142,6 +164,11 @@ remove_disk() {
 	[[ -z "$(osd_image)" ]] || die "the kernel still exports ${image}; it stays"
 	rm -f -- "${image}"
 	rmdir --ignore-fail-on-non-empty -- "$(dirname "${image}")"
+}
+
+# cluster_image prints the Ceph image the running cluster's CephCluster names.
+cluster_image() {
+	k -n rook-ceph get cephcluster -o jsonpath='{.items[0].spec.cephVersion.image}'
 }
 
 # pinned_field prints the field $1 of cephImage in the release's chart values,

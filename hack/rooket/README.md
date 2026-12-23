@@ -11,6 +11,7 @@ host reach its mon, OSD and radosgw. Nothing here touches any other cluster.
 make cluster-up RELEASE=squid     # quay.io/ceph/ceph:v19.2.7 under Rook v1.21.1
 make populate RELEASE=squid
 make integration RELEASE=squid    # the integration specs
+make check-cluster RELEASE=squid  # the specs that share a cluster ("Specs that share a cluster")
 make gate RELEASE=squid           # the phase 0 gate, test/gate/
 make read-gate RELEASE=squid      # the corpus read through rgw-go and the radosgw, compared
 make s3tests RELEASE=squid        # s3-tests against the radosgw, after the gate
@@ -129,6 +130,7 @@ writes the same data and manifest again.
 | `squid/`, `tentacle/` | rooket configuration homes, recorded with the cluster: the `host-network` profile and the chart values |
 | `up.sh` | `rooket up --wait`, then checks every Ceph pod runs the pinned image, creates the `rgw-go-test` pool the integration specs use, runs `rooket ceph-config`, and checks the host reaches the radosgw |
 | `populate.sh` | writes the data set through the radosgw and records it in `manifest.json` |
+| `attach.sh`, `pins.sh` | `attach.sh <release>` writes the client config of a running cluster to `out/`, for `make cluster-shared`; `pins.sh <release>` prints what the checkout pins for a cluster, for `hack/checkcluster` |
 | `down.sh` | stops the release's rgw-go, then `rooket down --delete-disks`, and removes `out/<release>/`, even when rooket fails |
 | `diag.sh` | collects pod logs, Rook status and Ceph's view for CI, with no admin keyring or S3 secret key, each call bounded by a timeout |
 | `admin.sh`, `endpoint.sh` | `admin.sh <release> <args...>` runs `radosgw-admin` in the toolbox on the site `manifest.json` records and `endpoint.sh <release>` prints the radosgw's URL, for the integration specs (`internal/testutil/cephtest`) |
@@ -154,6 +156,54 @@ used: its CephObjectStoreUser and bucket claim would add a user and a bucket
 to the zone the gate counts. `host-network` sits in `config.yaml` rather than
 on the command line because Rook cannot move a running cluster onto host
 networking, so every later `up` must keep it.
+
+## Specs that share a cluster
+
+A spec labeled `cephtest.CheckCluster` keeps to RADOS namespaces of its own,
+in pools the run creates and removes, so any number of runs can share a
+cluster. `make check-cluster` runs those specs, four processes at a time:
+
+```sh
+make cluster-shared RELEASE=squid   # once in a checkout
+make check-cluster RELEASE=squid
+make check-cluster RELEASE=squid PKGS="./internal/driver ./internal/cls/..." FOCUS='noncurrent'
+```
+
+`make cluster-shared` attaches the checkout to `rgw-go-<release>-shared`, one
+cluster of a release for every checkout on the host. It starts the cluster
+when none runs, replaces one that fails its health check three times or is a
+day old with no run on it, and leaves the client config in
+`hack/rooket/out/shared/<release>/`, beside the config of a cluster of the
+checkout's own. When a pin or a chart value differs between the checkout and
+the cluster it says so and changes nothing; `REPLACE=true` starts a new
+cluster for everybody. `CLUSTER_START_WITH=<command>` runs the start through
+a command that spaces the host's cluster starts, which gets the suffix
+`shared`, the release and the start's command line.
+
+The shared cluster keeps its OSD's disk in memory, `/dev/shm`, where a write
+takes a fraction of the time one takes on disk. The disk never takes more
+than `CLUSTER_DISK_GB`, 6 GiB unless set; `CLUSTER_DISK=<directory>` puts it
+on disk instead, and `CLUSTER_DISK=memory` works for `make cluster-up` too. A
+run watches the cluster while its specs run, and stops with a message when
+the disk fills or the cluster no longer answers, since a write to a full
+cluster waits and never fails. A spec that writes without end can fill the
+disk faster than Ceph reports its use: the OSD then aborts, and the cluster
+has to be replaced, as the message says.
+
+`make check-cluster` uses the shared cluster when the checkout is attached to
+it, else the checkout's own (`make cluster-up`), or the one `RGW_GO_CLUSTER`
+names. Without one it fails; it never skips a spec and reads no other
+`ceph.conf`. A cluster runs eight spec processes at once, and runs wait for
+them in the order they came. A run that fails says which it was: the cluster
+broke, or the specs failed on a sound one.
+
+What needs more than a namespace stays in `make integration`, on a cluster of
+its own: a spec that reads the populated data, runs `radosgw-admin`, or
+changes a setting of the cluster.
+
+A package's specs get their cluster from `internal/testutil/`: `cephlink` is
+the run's connection and a namespace in its pool, and `cephsite` a
+`driver.Store` on a zone of the spec's own.
 
 ## Finding the radosgw
 

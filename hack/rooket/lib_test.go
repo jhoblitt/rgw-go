@@ -52,6 +52,14 @@ var _ = Describe("use_release", func() {
 		Entry("ended by RGW_GO_CLUSTER", "c16", "rgw-go-squid-c16"),
 	)
 
+	DescribeTable("keeps the shared cluster's client config apart from that of the checkout's own", func(ctx SpecContext, suffix, want string) {
+		Expect(libLines(ctx, `export RGW_GO_CLUSTER=$1; use_release squid; echo "${out#"$here"/}"`, suffix)).To(Equal([]string{want}))
+	},
+		Entry("the checkout's own", "", "out/squid"),
+		Entry("the checkout's own by name", "c16", "out/squid"),
+		Entry("the shared one", "shared", "out/shared/squid"),
+	)
+
 	DescribeTable("refuses an RGW_GO_CLUSTER that is no name", func(ctx SpecContext, suffix string) {
 		_, stderr, err := libRun(ctx, `export RGW_GO_CLUSTER=$1; use_release squid`, suffix)
 		Expect(err).To(HaveOccurred())
@@ -124,6 +132,79 @@ var _ = Describe("refuse_other_cluster", func() {
 		Expect(err).NotTo(HaveOccurred(), string(out))
 		Expect(string(held)).To(Equal("rgw-go-squid-c16\n"))
 		Expect(pid).To(BeAnExistingFile(), "the rgw-go of a cluster already up is still known")
+	})
+})
+
+// copyTree copies the scripts and values files under hack/rooket, and returns
+// the copy's directory.
+func copyTree(files ...string) string {
+	GinkgoHelper()
+	dir := GinkgoT().TempDir()
+	for _, f := range files {
+		b, err := os.ReadFile(filepath.Clean(f))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(os.MkdirAll(filepath.Dir(filepath.Join(dir, f)), 0o700)).To(Succeed())
+		Expect(os.WriteFile(filepath.Join(dir, f), b, 0o700)).To(Succeed()) //nolint:gosec // the scripts must run
+	}
+	return dir
+}
+
+// releaseFiles are what up.sh builds a release's cluster from.
+func releaseFiles(release string) []string {
+	GinkgoHelper()
+	values, err := filepath.Glob(filepath.Join(release, "values", "*.yaml"))
+	Expect(err).NotTo(HaveOccurred())
+	Expect(values).NotTo(BeEmpty())
+	return append(values, filepath.Join(release, "config.yaml"))
+}
+
+// pins is what pins.sh prints.
+type pins struct {
+	Cluster     string `json:"cluster"`
+	Out         string `json:"out"`
+	CephVersion string `json:"ceph_version"`
+	Harness     string `json:"harness"`
+}
+
+// pinsOf runs the pins.sh of dir for a release's shared cluster.
+func pinsOf(ctx context.Context, dir, release string) pins {
+	GinkgoHelper()
+	cmd := exec.CommandContext(ctx, filepath.Join(dir, "pins.sh"), release) //nolint:gosec // the copied script
+	cmd.Env = append(os.Environ(), "RGW_GO_CLUSTER=shared")
+	out, err := cmd.Output()
+	Expect(err).NotTo(HaveOccurred())
+	var p pins
+	Expect(json.Unmarshal(out, &p)).To(Succeed())
+	return p
+}
+
+var _ = Describe("pins.sh, which tells make check-cluster what the checkout pins", func() {
+	for _, release := range []string{"squid", "tentacle"} {
+		It("names "+release+"'s cluster, its client config and its Ceph version", func(ctx SpecContext) {
+			dir := copyTree(append(releaseFiles(release), "lib.sh", "pins.sh")...)
+			p := pinsOf(ctx, dir, release)
+			Expect(p.Cluster).To(Equal("rgw-go-" + release + "-shared"))
+			Expect(p.Out).To(Equal(filepath.Join(dir, "out", "shared", release)))
+			Expect(p.CephVersion).To(Equal(libLines(ctx, `use_release "$1"; pinned_version`, release)[0]))
+			Expect(p.Harness).To(MatchRegexp(`^[0-9a-f]{16}$`))
+		})
+	}
+
+	It("gives two checkouts one digest until a value of the cluster's differs", func(ctx SpecContext) {
+		files := append(releaseFiles("squid"), "lib.sh", "pins.sh")
+		a, b := copyTree(files...), copyTree(files...)
+		want := pinsOf(ctx, a, "squid").Harness
+		Expect(pinsOf(ctx, b, "squid").Harness).To(Equal(want))
+		for _, name := range releaseFiles("squid") {
+			f, err := os.OpenFile(filepath.Join(b, filepath.Clean(name)), os.O_APPEND|os.O_WRONLY, 0)
+			Expect(err).NotTo(HaveOccurred())
+			_, err = f.WriteString("# changed\n")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(f.Close()).To(Succeed())
+			got := pinsOf(ctx, b, "squid").Harness
+			Expect(got).NotTo(Equal(want), name)
+			want = got
+		}
 	})
 })
 
@@ -250,6 +331,21 @@ var _ = Describe("the OSD's disk, which RGW_GO_OSD_DISK places", func() {
 			libLines(ctx, `export RGW_GO_CLUSTER=specdisk; use_release squid; remove_disk "$1"`, image)
 			Expect(filepath.Dir(image)).NotTo(BeADirectory())
 		}
+	})
+})
+
+var _ = Describe("attach.sh", func() {
+	It("fails when no cluster answers, and keeps the client config it found", func(ctx SpecContext) {
+		dir := copyTree(append(releaseFiles("squid"), "lib.sh", "attach.sh")...)
+		conf := filepath.Join(dir, "out", "shared", "squid", "ceph.conf")
+		Expect(os.MkdirAll(filepath.Dir(conf), 0o700)).To(Succeed())
+		Expect(os.WriteFile(conf, []byte("[global]\n"), 0o600)).To(Succeed())
+		cmd := exec.CommandContext(ctx, filepath.Join(dir, "attach.sh"), "squid") //nolint:gosec // the copied script
+		cmd.Env = append(os.Environ(), "ROOKET=/bin/false", "RGW_GO_CLUSTER=shared")
+		out, err := cmd.CombinedOutput()
+		Expect(err).To(HaveOccurred())
+		Expect(string(out)).To(ContainSubstring("no cluster rgw-go-squid-shared answers"))
+		Expect(conf).To(BeAnExistingFile())
 	})
 })
 

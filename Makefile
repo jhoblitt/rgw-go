@@ -320,6 +320,27 @@ populate: need-release ## Write the fixed data set through the RELEASE cluster's
 	go run ./hack/s3tests classes --config "" --log-level info --log-format json --release $(RELEASE) \
 	  --rooket $(ROOKET_BIN) --root $(CURDIR)
 
+# hack/checkcluster's package doc owns how a run shares its cluster and how it
+# picks one.
+PKGS ?=
+FOCUS ?=
+PROCS ?= 4
+REPLACE ?= false
+# A command that starts a cluster in its own time, for a host that spaces its
+# starts: it takes the cluster's suffix, the release and the start's command.
+CLUSTER_START_WITH ?=
+
+.PHONY: check-cluster
+check-cluster: need-release ## Run the RELEASE's cluster specs, or those of PKGS that match FOCUS, on the shared cluster or this checkout's own
+	$(CGO_RUN_RELEASE) go run "-tags=$(GO_TAGS)" ./hack/checkcluster run --release $(RELEASE) --tags "$(SPEC_TAGS)" \
+	  --procs $(PROCS) $(if $(FOCUS),--focus '$(FOCUS)') $(PKGS)
+
+.PHONY: cluster-shared
+cluster-shared: need-release ## Attach this checkout to the host's shared RELEASE cluster, starting it when none is sound (REPLACE=true: a new one)
+	ROOKET=$(ROOKET_BIN) RGW_GO_OSD_DISK=$(or $(CLUSTER_DISK),memory) RGW_GO_OSD_DISK_GB=$(CLUSTER_DISK_GB) \
+	  go run "-tags=$(GO_TAGS)" ./hack/checkcluster shared --release $(RELEASE) --replace=$(REPLACE) \
+	  --start-with '$(CLUSTER_START_WITH)'
+
 # Every package outside test/ whose specs carry the integration label; the
 # gate is make gate's. -ginkgo.fail-on-empty fails a package whose filter
 # selects no spec, so a lost label or build tag cannot pass as a run.

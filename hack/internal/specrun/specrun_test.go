@@ -1,0 +1,53 @@
+package specrun_test
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"time"
+
+	. "github.com/onsi/ginkgo/v2"
+	"github.com/onsi/ginkgo/v2/types"
+	. "github.com/onsi/gomega"
+
+	"github.com/jhoblitt/rgw-go/hack/internal/specrun"
+)
+
+var _ = Describe("ReadReport", func() {
+	It("reads the specs by package and text, and the failures outside them", func() {
+		start := time.Unix(1766500000, 0).UTC()
+		b, err := json.Marshal([]types.Report{{
+			SuitePath: "/src/internal/cls/gc", StartTime: start, SpecialSuiteFailureReasons: []string{"timed out"},
+			SpecReports: types.SpecReports{
+				{LeafNodeType: types.NodeTypeBeforeSuite, State: types.SpecStateFailed, Failure: types.Failure{Message: "no pool"}},
+				{LeafNodeType: types.NodeTypeAfterSuite, State: types.SpecStatePassed},
+				{
+					LeafNodeType: types.NodeTypeIt, ContainerHierarchyTexts: []string{"a queue"}, LeafNodeText: "lists",
+					ContainerHierarchyLabels: [][]string{{"check-cluster"}}, LeafNodeLabels: []string{"squid"},
+					LeafNodeLocation: types.CodeLocation{FileName: "/src/internal/cls/gc/gc_test.go"},
+					State:            types.SpecStatePassed, StartTime: start, RunTime: time.Second,
+				},
+			},
+		}})
+		Expect(err).NotTo(HaveOccurred())
+		path := filepath.Join(GinkgoT().TempDir(), specrun.ReportFile)
+		Expect(os.WriteFile(path, b, 0o600)).To(Succeed())
+		suites, err := specrun.ReadReport(path, "/src")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(suites).To(Equal([]specrun.Suite{{
+			Package: "internal/cls/gc", Start: start, Faults: []string{"timed out", "BeforeSuite: no pool"},
+			Results: []specrun.Result{{
+				Package: "internal/cls/gc", Text: "a queue lists",
+				Labels: []string{"check-cluster", "squid"}, File: "/src/internal/cls/gc/gc_test.go",
+				State: types.SpecStatePassed, Start: start, Time: time.Second,
+			}},
+		}}))
+	})
+
+	It("fails on a report that is missing or torn", func() {
+		path := filepath.Join(GinkgoT().TempDir(), specrun.ReportFile)
+		Expect(specrun.ReadReport(path, "/src")).Error().To(MatchError(os.ErrNotExist))
+		Expect(os.WriteFile(path, []byte(`[{"SuitePath"`), 0o600)).To(Succeed())
+		Expect(specrun.ReadReport(path, "/src")).Error().To(HaveOccurred())
+	})
+})
