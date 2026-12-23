@@ -272,9 +272,29 @@ Still required, and these three hold the exclusion together:
    so that objects radosgw wrote with a customer key decrypt. Until then
    rgw-go answers SSE-C reads and writes with 501, so it neither stores in
    the clear what a client asked to have encrypted nor serves ciphertext.
-2. The three bucket-encryption configuration ops behave as a radosgw
-   with no backend configured, and any use of `aws:kms` or `AES256`
-   fails with radosgw's error. A configuration is stored in radosgw's
+2. A write that asks for `aws:kms` or `AES256`, itself or through its
+   bucket's default, is refused with the error the same release's radosgw
+   gives a PutObject ("What radosgw answers without a key server",
+   below). Until Task BC-26 lands the refusal is a 501. radosgw does not
+   refuse every such write. It answers these 2xx and stores them in the
+   clear, and rgw-go refuses them too once Task BC-26, or for a POST
+   object Task BC-32, lands:
+   - a CopyObject into a bucket with a default, and on v19.2.7 one that
+     names an algorithm itself;
+   - a part that names an algorithm when its upload is not encrypted;
+   - a write into a bucket whose default holds a KMS key id and no
+     algorithm;
+   - a CreateMultipartUpload, CopyObject or POST object that names the
+     encryption in its query;
+   - a POST object whose form names it in upper or mixed case.
+
+   A CompleteMultipartUpload that names an encryption is answered 501,
+   where radosgw completes it (docs/differences.md, "Writes that ask for
+   encryption answer 501, SSE-S3 and SSE-KMS until phase 2 and SSE-C
+   until phase 4").
+
+   The three bucket-encryption configuration ops behave as a radosgw
+   with no backend configured. A configuration is stored in radosgw's
    `RGWBucketEncryptionConfig` bytes, and one radosgw stored is read as
    stored, but not every document round-trips: PutBucketEncryption
    refuses with 400 MalformedXML a document outside S3's schema, an
@@ -287,6 +307,107 @@ Still required, and these three hold the exclusion together:
 3. Objects radosgw encrypted with a key server carry a crypt-mode xattr.
    rgw-go reads it and refuses with the error radosgw gives when its
    backend is unavailable. Ciphertext is never served as plaintext.
+
+**What radosgw answers without a key server.** Recorded by Task BC-27a on
+2026-12-23 from running v19.2.7 and v20.2.4 radosgw, with every
+`rgw_crypt_*`, Keystone and Barbican option at its default, so with
+`rgw_crypt_require_ssl` on. PutObject, CreateMultipartUpload and POST
+object answer alike. The request's `x-amz-server-side-encryption`, which a
+POST object sends as a form field or a header, decides when it is sent,
+and then nothing of the bucket's default counts, its key id included; the
+default decides otherwise:
+
+| Encryption asked for | Over TLS | Over plain HTTP |
+| --- | --- | --- |
+| None, and no default | stored in the clear | the same |
+| None, and a default without an algorithm, whether it holds a key id, `BucketKeyEnabled` or neither | stored in the clear | the same |
+| An empty `x-amz-server-side-encryption`, whatever the default and whatever KMS names are beside it | stored in the clear | the same |
+| `AES256` | 400 InvalidArgument, no message | v19.2.7: 400 InvalidRequest, no message; v20.2.4: as over TLS |
+| `aws:kms` with an encryption context radosgw cannot read, with a key id or without | 400 InvalidRequest, "bad context: " and the reason for one that is not base64 or not JSON; "context: internal error adding defaults" for JSON other than an object; "context: can't make canonical" for an object that holds a number | 400 InvalidRequest, no message |
+| `aws:kms` with a key id | 400 InvalidArgument, "Failed to retrieve the actual key, kms-keyid: " and the id | 400 InvalidRequest, no message |
+| `aws:kms` without a key id | 400 InvalidArgument, "Server Side Encryption with KMS managed key requires HTTP header x-amz-server-side-encryption-aws-kms-key-id" | 400 InvalidRequest, no message |
+| Any other algorithm, `aws:kms:dsse` included | 400 InvalidArgument, "Server Side Encryption with KMS managed key requires HTTP header x-amz-server-side-encryption : aws:kms or AES256" | v19.2.7: 400 InvalidRequest, no message; v20.2.4: as over TLS |
+
+Names that do not go together, and a default radosgw cannot use, are
+refused first, with 400 InvalidArgument over either transport on both
+releases. `get_encryption_defaults` makes these checks in this order
+([rgw_rest_s3.cc:154-272](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L154-L272),
+[rgw_rest_s3.cc:151-269](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L151-L269)):
+
+| The write | Message |
+| --- | --- |
+| sends an SSE-C name beside any other name that starts `x-amz-server-side-encryption` | "Server side error - can't do sse-c & sse-kms\|sse-s3" |
+| goes into a bucket whose stored default does not decode, whatever it asks for, SSE-C included | "Server side error - can't decode bucket_encryption_conf" |
+| sends a KMS key id, bucket key or context without `x-amz-server-side-encryption`, whatever its value and the default | "incomplete rest sse parms: " and the header's name, then " not valid without kms" |
+| sends a KMS key id, bucket key or context beside an algorithm other than `aws:kms`, or takes a default of such an algorithm, `aws:kms:dsse` included, that holds a key id or `BucketKeyEnabled` | "algorithm <AES256> but got sse-kms attributes", with the algorithm's name |
+
+- **Messages:** "no message" is an empty `<Message>` element. POST object
+  answers every refusal of the first table with one, since its
+  `send_response` writes its own message over it
+  ([rgw_rest_s3.cc:3406](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L3406),
+  [rgw_rest_s3.cc:3542](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3542)),
+  and gives the second table's messages in full.
+- **Authorization:** the first table's refusals come after it. The
+  second's come before it, to a requester the bucket admits to nothing,
+  but for CreateMultipartUpload, which reads its parameters in `execute`
+  ([rgw_op.cc:6296-6305](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6296-L6305),
+  [rgw_op.cc:6963-6971](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6963-L6971)).
+  For the same reason a default fills `s3:x-amz-server-side-encryption`
+  for PutObject, POST object and UploadPart but not for
+  CreateMultipartUpload: under a Deny on that key's `Null`, a write that
+  names no encryption into a bucket with an `AES256` default is 403 as a
+  CreateMultipartUpload and gets the first table's answer as a PutObject.
+- **POST object** finds a form's encryption fields only under their
+  lower-case names. It ignores one sent in upper or mixed case, SSE-C's
+  three included, and stores the object in the clear
+  (`docs/ceph-upstream-bugs.md`, "[radosgw stores a POST object in the
+  clear when its form names the encryption in upper or mixed
+  case](ceph-upstream-bugs.md#radosgw-stores-a-post-object-in-the-clear-when-its-form-names-the-encryption-in-upper-or-mixed-case)").
+  The POST's own HTTP headers ask as well. Where the form and the headers
+  both hold a name, the form's value counts, an empty one included.
+- **The query:** PutObject and UploadPart take the names from the query
+  too, in any case, on SigV4's and SigV2's header and presigned routes and
+  from an anonymous requester. The query's value replaces the header's, an
+  empty one included, and sets the condition key. CreateMultipartUpload,
+  CopyObject and POST object ignore the query's. For an anonymous
+  CopyObject that is from the source, where only PutObject, UploadPart and
+  CompleteMultipartUpload take encryption from the query (`map_qs_metadata`,
+  [rgw_rest_s3.cc:2589-2604](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L2589-L2604),
+  [rgw_rest_s3.cc:2742-2757](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2742-L2757));
+  it was not recorded, since the source bucket let no anonymous requester
+  read it.
+- **UploadPart,** into an upload that was made without encryption, meets
+  only the second table's refusals. Any other part is stored in the clear,
+  whatever it asks for and whatever the default is by then.
+- **CopyObject** reads no default, and the second table does not apply. A
+  v19.2.7 radosgw reads no encryption header either: it answers 200 and
+  stores the copy in the clear. v20.2.4 takes SSE-C's names first (the next
+  note), gives an algorithm sent without them the first table's answer, and
+  ignores KMS names sent without either.
+  A copy sets no encryption condition key on either release, so under a
+  Deny on the `Null` of `s3:x-amz-server-side-encryption` it is 403 even
+  when it names an algorithm.
+- **SSE-C** needs no key server. A PutObject, CreateMultipartUpload or
+  POST object that sends its names alone takes nothing of the default: it
+  is encrypted over TLS, and 400 InvalidRequest, with no message, over
+  plain HTTP. A v20.2.4 CopyObject gets the same two answers, and gets them
+  beside `AES256`, `aws:kms` or a KMS name too, where the second table
+  refuses the other writes: over TLS it is 200, and the copy is encrypted
+  with the customer's key. rgw-go answers a write that sends SSE-C's names
+  501 until phase 4, which decides what a copy that sends both gets.
+- **What is left behind:** no refused write left an object, an upload, a
+  part or a bucket index entry. Read from RADOS on both releases, every
+  object and part stored in the clear above holds the bytes that were
+  sent, and neither they nor the uploads have a `user.rgw.crypt` attr. The
+  SSE-C writes over TLS have one, on their objects and their uploads.
+
+radosgw tries no key server here: SSE-KMS fails for want of a Keystone
+URL to take Barbican's token from
+([rgw_keystone.cc:247-250](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_keystone.cc#L247-L250),
+[rgw_keystone.cc:218-221](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_keystone.cc#L218-L221)),
+and SSE-S3 for want of a Vault token file
+([rgw_kms.cc:212-215](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_kms.cc#L212-L215),
+[rgw_kms.cc:212-215](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_kms.cc#L212-L215)).
 
 Costs accepted: the s3-tests encryption groups that use the testing
 backend are skipped, and Rook's `security.kms` and `security.s3` object

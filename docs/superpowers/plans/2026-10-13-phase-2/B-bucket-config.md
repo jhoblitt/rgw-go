@@ -1239,18 +1239,40 @@ gives a write the default asks to encrypt. `rgw_bucket_encryption.h` and
      (`RGWHandler_REST_Obj_S3::op_put`,
      [rgw_rest_s3.cc:4875-4878](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L4875-L4878),
      [rgw_rest_s3.cc:5402-5405](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L5402-L5405)):
-     - SSE-C with SSE-KMS or SSE-S3 headers is 400 InvalidArgument, before authorization;
-     - SSE-C wins; otherwise the stored algorithm and key id fill what the request names none
-       of, KMS attributes without an algorithm mean `aws:kms`, and KMS attributes with another
-       algorithm are 400;
-     - a stored rule with no algorithm is `aws:kms` when it holds a key id or BucketKeyEnabled
-       true, which count as KMS attributes
-       ([rgw_rest_s3.cc:226-261](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L226-L261),
-       [rgw_rest_s3.cc:223-258](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L223-L258)).
-       Both gateways store the BucketKeyEnabled form; radosgw stores the key-id form, which
-       BC-23's `Validate` refuses;
+     - it runs before authorization for PutObject, UploadPart and POST object, whose
+       `init_processing` calls `get_params`
+       ([rgw_op.cc:3911](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3911),
+       [rgw_op.cc:4120](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4120),
+       [rgw_op.cc:4579](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4579),
+       [rgw_op.cc:4872](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4872)),
+       and after it for CreateMultipartUpload, whose `execute` does
+       ([rgw_op.cc:6302](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6302),
+       [rgw_op.cc:6968](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6968));
+       recorded by BC-27a, so a refusal below reaches an unauthorized PutObject, UploadPart or
+       POST as 400 and an unauthorized CreateMultipartUpload as 403 (B16 still puts a refusal
+       that reads the default after authorization);
+     - SSE-C with SSE-KMS or SSE-S3 headers is 400 InvalidArgument;
+     - SSE-C wins; otherwise the stored algorithm, key id and bucket key fill what the request
+       names none of, but only when the request names no algorithm: one that names `aws:kms`
+       without a key id does not take the default's;
+     - a KMS key id, bucket key or context that the request sends without an algorithm is 400
+       "incomplete rest sse parms", whatever the default
+       ([rgw_rest_s3.cc:217-256](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L217-L256),
+       [rgw_rest_s3.cc:214-253](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L214-L253)),
+       and KMS attributes with an algorithm other than `aws:kms` are 400, a default of `AES256`
+       with BucketKeyEnabled among them;
+     - a stored rule with no algorithm encrypts nothing, even one that holds a key id or
+       BucketKeyEnabled true: the function takes it for `aws:kms` in a local variable and never
+       puts that in the map `rgw_s3_prepare_encrypt` and the policy environment read
+       ([rgw_rest_s3.cc:258-261](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L258-L261),
+       [rgw_rest_s3.cc:255-258](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L255-L258)),
+       so the write is stored in the clear (`docs/ceph-upstream-bugs.md`, "radosgw stores a
+       write in the clear under a default that names a key id or a bucket key but no
+       algorithm"). Both gateways store the BucketKeyEnabled form; radosgw stores the key-id
+       form, which BC-23's `Validate` refuses;
      - the filled attributes become `Request.CryptAttrs`, so the policy environment sees the
-       default before authorization;
+       default before authorization, but for CreateMultipartUpload's, which holds only what the
+       request named;
      - a stored configuration that does not decode is 400 InvalidArgument "Server side error -
        can't decode bucket_encryption_conf", after authorization (B16), with the policy
        environment built from the request alone.
@@ -1264,14 +1286,24 @@ gives a write the default asks to encrypt. `rgw_bucket_encryption.h` and
        ([rgw_crypt.cc:1167-1172](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_crypt.cc#L1167-L1172));
      - `aws:kms` without a key id, and an algorithm other than `aws:kms` and `AES256`, 400
        InvalidArgument;
-     - otherwise the answer BC-27a records from a running radosgw, which source reading puts at
-       400 InvalidArgument (the empty Barbican and Vault addresses,
-       [rgw_kms.cc:919-979](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_kms.cc#L919-L979), [rgw_kms.cc:917-977](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_kms.cc#L917-L977),
-       [rgw_kms.cc:255-271](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_kms.cc#L255-L271), [rgw_kms.cc:255-271](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_kms.cc#L255-L271)).
+     - otherwise 400 InvalidArgument, as BC-27a recorded: `aws:kms` with a key id fails for want
+       of a Keystone URL
+       ([rgw_kms.cc:969-972](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_kms.cc#L969-L972), [rgw_kms.cc:967-970](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_kms.cc#L967-L970)),
+       with a message that names the key id, and `AES256` for want of a Vault token file
+       ([rgw_kms.cc:259-264](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_kms.cc#L259-L264), [rgw_kms.cc:259-264](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_kms.cc#L259-L264)),
+       with no message;
+     - every status, code and message is in the table BC-27a recorded (`docs/exclusions.md`,
+       "Key management: SSE-KMS and SSE-S3 with every backend"), which the specs pin. POST
+       object gives this item's refusals an empty message.
   3. SSE-C keeps phase 1's 501 until phase 4. B15's "a default naming no algorithm refuses
-     nothing" applies only to a rule with neither a key id nor BucketKeyEnabled true; one with
-     either is `aws:kms` (item 1).
-  4. CopyObject is not among radosgw's callers above. UploadPart is, so item 1's refusals reach
+     nothing" applies to every such rule, one with a key id or BucketKeyEnabled true included
+     (item 1).
+  4. CopyObject is not among radosgw's callers above. BC-27a recorded what it does: a v19.2.7
+     radosgw ignores every encryption header and the default, and answers 200 with the copy
+     stored in the clear; v20.2.4 runs item 2 on the request's own algorithm and ignores the
+     default. Following v19.2.7, or a part of either release that asks for encryption, would
+     store in the clear what a client asked to have encrypted, which `docs/exclusions.md` rules
+     out for SSE-C: settle that before PR (b). UploadPart is a caller, so item 1's refusals reach
      a part, but a part takes its encryption from its upload, never from the default:
      `get_encrypt_filter` prepares a part with its upload's attrs through
      `rgw_s3_prepare_decrypt`
