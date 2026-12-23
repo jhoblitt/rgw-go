@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jhoblitt/rgw-go/internal/meta"
+	"github.com/jhoblitt/rgw-go/internal/rgwtext"
 )
 
 // MetadataEntry is one entry of a metadata section as the admin API shows it.
@@ -249,7 +250,7 @@ func checkMetadataUser(ctx context.Context, users UserStore, accounts AccountSto
 	case info.Type == meta.IdentityRoot:
 		return fmt.Errorf("%w: a root user outside an account", ErrInvalidArgument)
 	}
-	if info.Email == "" || cur != nil && foldEqual(cur.Info.Email, info.Email) {
+	if info.Email == "" || cur != nil && rgwtext.EqualFold(cur.Info.Email, info.Email) {
 		return nil
 	}
 	_, err := accounts.GetAccountByEmail(ctx, info.Email)
@@ -265,7 +266,7 @@ func checkMetadataUser(ctx context.Context, users UserStore, accounts AccountSto
 		return nil
 	case err != nil:
 		return storeErr(err)
-	case holder.Info.UserID != info.UserID && foldEqual(holder.Info.Email, info.Email):
+	case holder.Info.UserID != info.UserID && rgwtext.EqualFold(holder.Info.Email, info.Email):
 		return ErrEmailExists
 	}
 	return nil

@@ -4,6 +4,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/jhoblitt/rgw-go/internal/rgwtext"
 )
 
 // Version is rgw::IAM::Version
@@ -175,7 +177,7 @@ func (c Condition) limitsGrant() bool {
 	if c.IfExists || len(c.Values) == 0 {
 		return false
 	}
-	i := slices.IndexFunc(limitingKeys[:], func(k limitingKey) bool { return asciiEqualFold(k.name, c.Key) })
+	i := slices.IndexFunc(limitingKeys[:], func(k limitingKey) bool { return rgwtext.EqualFold(k.name, c.Key) })
 	if i < 0 {
 		return false
 	}

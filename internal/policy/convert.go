@@ -13,7 +13,7 @@ import (
 )
 
 func hasPrefixFold(s, prefix string) bool {
-	return len(s) >= len(prefix) && asciiEqualFold(s[:len(prefix)], prefix)
+	return len(s) >= len(prefix) && rgwtext.EqualFold(s[:len(prefix)], prefix)
 }
 
 func isDigit(c byte) bool { return '0' <= c && c <= '9' }
@@ -108,7 +108,7 @@ func asDate(s string) (uint64, bool) {
 // std::stod converts whole to zero or NaN; true for anything else, including
 // a number std::stod refuses as out of range.
 func AsBool(s string) bool {
-	if s == "" || asciiEqualFold(s, "false") {
+	if s == "" || rgwtext.EqualFold(s, "false") {
 		return false
 	}
 	if f, n, erange := strtod(s); n == len(s) && !erange {

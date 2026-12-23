@@ -3,6 +3,8 @@ package policy
 import (
 	"maps"
 	"slices"
+
+	"github.com/jhoblitt/rgw-go/internal/rgwtext"
 )
 
 // Env is rgw::IAM::Environment
@@ -127,7 +129,7 @@ func (e *Env) Find(key string, sem Semantics) (value string, ok bool) {
 func (e *Env) keysFolding(name string) []string {
 	var keys []string
 	for k := range e.keys {
-		if asciiEqualFold(k, name) {
+		if rgwtext.EqualFold(k, name) {
 			keys = append(keys, k)
 		}
 	}

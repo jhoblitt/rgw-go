@@ -222,4 +222,6 @@ func (p *Policy) Check(env *Env, now time.Time) error {
 
 // cStringEqualFold is strcasecmp(s.c_str(), lit) == 0 in the C locale for a
 // lower-case lit.
-func cStringEqualFold(s, lit string) bool { return foldASCII(rgwtext.CString(s)) == lit }
+func cStringEqualFold(s, lit string) bool {
+	return rgwtext.EqualFold(rgwtext.CString(s), lit)
+}

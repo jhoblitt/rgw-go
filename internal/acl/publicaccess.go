@@ -8,6 +8,7 @@ import (
 	"strconv"
 
 	"github.com/jhoblitt/rgw-go/internal/denc"
+	"github.com/jhoblitt/rgw-go/internal/rgwtext"
 	"github.com/jhoblitt/rgw-go/internal/xmltext"
 )
 
@@ -177,9 +178,9 @@ const maxBoolText = 64
 // schema.
 func xmlBool(text []byte) (v, ok bool) {
 	switch {
-	case equalFoldASCII(string(text), "true"):
+	case rgwtext.EqualFold(string(text), "true"):
 		return true, true
-	case equalFoldASCII(string(text), "false"):
+	case rgwtext.EqualFold(string(text), "false"):
 		return false, true
 	}
 	switch string(bytes.Trim(text, xmlSpace)) {

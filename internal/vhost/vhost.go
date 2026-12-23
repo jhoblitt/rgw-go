@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"strings"
+
+	"github.com/jhoblitt/rgw-go/internal/rgwtext"
 )
 
 // RequestTarget is req_info's request_uri and request_params: REQUEST_URI is
@@ -159,7 +161,7 @@ func findHostInDomains(host string, names []string) (domain, subdomain string) {
 		if name == "" || found != "" && name >= found {
 			continue
 		}
-		if pos := len(host) - len(name); pos >= 0 && equalFoldASCII(host[pos:], name) &&
+		if pos := len(host) - len(name); pos >= 0 && rgwtext.EqualFold(host[pos:], name) &&
 			(pos == 0 || host[pos-1] == '.') {
 			found = name
 		}
@@ -183,25 +185,6 @@ func hasName(names []string) bool {
 		}
 	}
 	return false
-}
-
-func equalFoldASCII(a, b string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range len(a) {
-		if lowerASCII(a[i]) != lowerASCII(b[i]) {
-			return false
-		}
-	}
-	return true
-}
-
-func lowerASCII(c byte) byte {
-	if 'A' <= c && c <= 'Z' {
-		return c + 'a' - 'A'
-	}
-	return c
 }
 
 // LooksLikeIPAddress is looks_like_ip_address

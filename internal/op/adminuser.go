@@ -6,6 +6,7 @@ import (
 	"log/slog"
 
 	"github.com/jhoblitt/rgw-go/internal/meta"
+	"github.com/jhoblitt/rgw-go/internal/rgwtext"
 )
 
 // KeyType is RGWUserAdminOpState's key_type (rgw_user.h at v19.2.6 and
@@ -286,7 +287,7 @@ func accountNameTaken(ctx context.Context, env *Env, info *meta.UserInfo) (bool,
 			if err != nil {
 				return false, storeErr(err)
 			}
-			if foldEqual(rec.Info.DisplayName, info.DisplayName) {
+			if rgwtext.EqualFold(rec.Info.DisplayName, info.DisplayName) {
 				return true, nil
 			}
 		}
@@ -295,20 +296,6 @@ func accountNameTaken(ctx context.Context, env *Env, info *meta.UserInfo) (bool,
 		}
 		marker = next
 	}
-}
-
-// foldEqual reports whether a and b are equal once each is lowercased as
-// boost::to_lower does in the C locale, the form cls_user keys names by.
-func foldEqual(a, b string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range len(a) {
-		if lowerASCII(a[i]) != lowerASCII(b[i]) {
-			return false
-		}
-	}
-	return true
 }
 
 // writeUser stores rec.Info over old as RGWUser::update's store_user does,
@@ -369,7 +356,7 @@ func writeUserWith(ctx context.Context, env *Env, rec *UserRecord, old *meta.Use
 	if err := env.Users.PutUser(ctx, rec, opts); err != nil {
 		return storeErr(err)
 	}
-	if oldLink != (accountLink{}) && (oldLink.account != newLink.account || !foldEqual(oldLink.name, newLink.name)) {
+	if oldLink != (accountLink{}) && (oldLink.account != newLink.account || !rgwtext.EqualFold(oldLink.name, newLink.name)) {
 		err := env.Accounts.RemoveAccountUser(ctx, old.AccountID, old.DisplayName)
 		if err != nil && !errors.Is(err, ErrNoSuchKey) {
 			return storeErr(err)

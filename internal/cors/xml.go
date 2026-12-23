@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/jhoblitt/rgw-go/internal/rgwtext"
 	"github.com/jhoblitt/rgw-go/internal/xmltext"
 )
 
@@ -154,7 +155,7 @@ var methodNames = []struct {
 
 func methodNamed(s string) (Methods, bool) {
 	for _, m := range methodNames {
-		if equalFoldASCII(s, m.name) {
+		if rgwtext.EqualFold(s, m.name) {
 			return m.flag, true
 		}
 	}
@@ -202,20 +203,6 @@ func parseMaxAge(s string) (uint32, bool) {
 // isCSpace is isspace in the C locale.
 func isCSpace(c byte) bool {
 	return c == ' ' || ('\t' <= c && c <= '\r')
-}
-
-// equalFoldASCII is strcasecmp's equality in the C locale: ASCII letters
-// fold, every other byte compares as it is.
-func equalFoldASCII(a, b string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range len(a) {
-		if lowerASCII(a[i]) != lowerASCII(b[i]) {
-			return false
-		}
-	}
-	return true
 }
 
 func lowerASCII(c byte) byte {

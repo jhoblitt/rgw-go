@@ -10,6 +10,7 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/cksum"
 	"github.com/jhoblitt/rgw-go/internal/denc"
+	"github.com/jhoblitt/rgw-go/internal/rgwtext"
 )
 
 // ChecksumInput is what a write's checksum request is read from: the
@@ -224,7 +225,7 @@ func trailerValues(in ChecksumInput) ([]checksumValue, error) {
 	}
 	var vs []checksumValue
 	for _, name := range names {
-		if len(name) < len(checksumValuePrefix) || !foldEqual(name[:len(checksumValuePrefix)], checksumValuePrefix) {
+		if len(name) < len(checksumValuePrefix) || !rgwtext.EqualFold(name[:len(checksumValuePrefix)], checksumValuePrefix) {
 			continue
 		}
 		t, known, err := checksumType(name[len(checksumValuePrefix):])
@@ -240,7 +241,7 @@ func trailerValues(in ChecksumInput) ([]checksumValue, error) {
 
 func listedTrailer(vs []checksumValue, name string) bool {
 	for _, v := range vs {
-		if foldEqual(v.name, name) {
+		if rgwtext.EqualFold(v.name, name) {
 			return true
 		}
 	}
@@ -438,9 +439,9 @@ func ChecksumForCreate(in ChecksumInput, rel denc.Release) (UploadChecksum, erro
 	flags := cksum.FlagsOf(t)
 	if v, ok := in.field(checksumTypeField); ok {
 		switch {
-		case foldEqual(v, "full_object"):
+		case rgwtext.EqualFold(v, "full_object"):
 			flags = cksum.FlagFullObject
-		case foldEqual(v, "composite"):
+		case rgwtext.EqualFold(v, "composite"):
 			flags = cksum.FlagComposite
 		default:
 			flags = 0
