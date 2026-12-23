@@ -149,11 +149,13 @@ test-driver: ## Run internal/driver's suite in DRIVER_PROCS processes with the r
 # vet type-checks the specs behind the integration tag but builds no tree of
 # them, so an error Ginkgo finds only while building it, such as a decorator
 # on a node that does not take it, would otherwise first fail on a cluster in
-# CI. A dry run builds the tree and runs no node, BeforeSuite included, so it
-# needs no cluster.
+# CI. A dry run builds the trees and runs no node, BeforeSuite included, so it
+# needs no cluster. hack/specreport's package doc owns the list it writes.
+EXPECTED_SPECS ?= hack/specreport/out/expected.json
+
 .PHONY: integration-dry-run
-integration-dry-run: ## Build the integration specs' tree without running them
-	go test "-tags=$(SPEC_TAGS)" -count=1 ./test/integration -ginkgo.dry-run
+integration-dry-run: ## Build the tree of every suite that needs a cluster, run none, and list what make check-cluster must run
+	go run ./hack/specreport expect --expected $(EXPECTED_SPECS) --tags "$(SPEC_TAGS)"
 
 .PHONY: goldens
 goldens: ## Regenerate ceph-dencoder goldens from the object corpus (needs podman)
@@ -268,6 +270,7 @@ citecheck-go-fix: ## Rewrite the plain Ceph citations in the Go comments under t
 
 .PHONY: check
 check: generate-check fmt-check vet integration-dry-run lint fix-check tidy-check release-pins-check parity-options-check bench-plan-check ledger-check citation-form-check citation-go-check citecheck-files-check test ## The local gate
+	@go run ./hack/specreport remind --expected $(EXPECTED_SPECS)
 
 # Disposable one-worker Rook clusters on kind, one per release, driven by
 # rooket (hack/rooket/README.md). RELEASE is squid or tentacle; each release is

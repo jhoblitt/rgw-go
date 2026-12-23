@@ -1,0 +1,193 @@
+package specreport_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+
+	. "github.com/onsi/ginkgo/v2"
+	"github.com/onsi/ginkgo/v2/types"
+	. "github.com/onsi/gomega"
+
+	"github.com/jhoblitt/rgw-go/hack/internal/specrun"
+	"github.com/jhoblitt/rgw-go/hack/specreport/internal/specreport"
+)
+
+const pkg = "internal/cls/gc"
+
+func spec(text string) specrun.Spec { return specrun.Spec{Package: pkg, Text: text} }
+
+func result(text string, state types.SpecState, labels ...string) specrun.Result {
+	return specrun.Result{Spec: spec(text), State: state, Labels: labels, File: "/src/" + pkg + "/gc_test.go"}
+}
+
+// files are the files behind the integration tag.
+var files = []string{pkg + "/gc_test.go"}
+
+var _ = Describe("what a dry run lists", func() {
+	list := func(results ...specrun.Result) (specrun.Expected, []string) {
+		GinkgoHelper()
+		want, faults, err := specreport.List([]specrun.Suite{{Package: pkg, Results: results}}, files)
+		Expect(err).NotTo(HaveOccurred())
+		return want, faults
+	}
+
+	It("is each release's specs, sorted, a repeated text as often as it is there", func() {
+		want, faults := list(
+			result("b", types.SpecStatePassed, "check-cluster"),
+			result("a", types.SpecStatePassed, "check-cluster"),
+			result("b", types.SpecStatePassed, "check-cluster"),
+			result("s", types.SpecStatePassed, "check-cluster", "squid"),
+			result("i", types.SpecStatePassed, "integration"),
+		)
+		Expect(faults).To(BeEmpty())
+		Expect(want).To(Equal(specrun.Expected{
+			"squid": {spec("a"), spec("b"), spec("b"), spec("s")}, "tentacle": {spec("a"), spec("b"), spec("b")},
+		}))
+		Expect(specreport.Count(want)).To(Equal(4))
+	})
+
+	DescribeTable("faults a spec that does not run in one place", func(file string, labels []string, want string) {
+		r := result("x", types.SpecStatePassed, labels...)
+		r.File = "/src/" + pkg + "/" + file
+		_, faults := list(r)
+		Expect(faults).To(ConsistOf(ContainSubstring(want)))
+	},
+		Entry("in two", "gc_test.go", []string{"check-cluster", "integration"}, "a spec runs in one place"),
+		Entry("in none", "gc_test.go", nil, "nothing runs it"),
+		Entry("in make test, without a cluster", "unit_test.go", []string{"check-cluster"}, "make test runs it too"),
+	)
+
+	It("leaves a unit spec of the same package alone", func() {
+		r := result("x", types.SpecStatePassed)
+		r.File = "/src/" + pkg + "/unit_test.go"
+		_, faults := list(r)
+		Expect(faults).To(BeEmpty())
+	})
+})
+
+var _ = Describe("the files whose specs need a cluster", func() {
+	DescribeTable("are told by their build constraint", func(src string, want bool) {
+		Expect(specreport.Tagged(src)).To(Equal(want))
+	},
+		Entry("the tag", "//go:build integration\n\npackage x", true),
+		Entry("the tag and another", "// a comment\n//go:build integration && linux\n\npackage x", true),
+		Entry("no constraint", "package x", false),
+		Entry("without the tag", "//go:build !integration\n\npackage x", false),
+		Entry("with it or not", "//go:build integration || linux\n\npackage x", false),
+		Entry("the text of a string", "package x\nconst s = `\n//go:build integration\n`", false),
+	)
+
+	It("are found under the root, testdata aside", func() {
+		root := GinkgoT().TempDir()
+		for _, name := range []string{"b/b_test.go", "a/a_test.go", "a/testdata/t_test.go", "a/lib.go"} {
+			Expect(os.MkdirAll(filepath.Join(root, filepath.Dir(name)), 0o755)).To(Succeed())
+			Expect(os.WriteFile(filepath.Join(root, name), []byte("//go:build integration\n\npackage x\n"), 0o600)).To(Succeed())
+		}
+		Expect(specreport.TaggedFiles(root)).To(Equal([]string{"a/a_test.go", "b/b_test.go"}))
+	})
+})
+
+// run is a run's results on a cluster of release.
+func run(release string, results ...specrun.Result) specreport.Results {
+	return specreport.Results{
+		Dir:    "d-" + release,
+		Record: specrun.Record{Release: release, FSID: "f", CephVersion: "19.2.7", Writes: 3},
+		Suites: []specrun.Suite{{Package: pkg, Results: results}},
+	}
+}
+
+var (
+	want     = specrun.Expected{"squid": {spec("a"), spec("b")}, "tentacle": {spec("a")}}
+	a, b     = result("a", types.SpecStatePassed), result("b", types.SpecStatePassed)
+	tentacle = run("tentacle", a)
+)
+
+var _ = Describe("Judge", func() {
+	It("passes runs that between them passed what the dry run lists", func() {
+		filtered := result("not of this release", types.SpecStateSkipped)
+		Expect(specreport.Judge(want, []specreport.Results{run("squid", a, filtered), run("squid", b), tentacle})).To(BeEmpty())
+	})
+
+	DescribeTable("faults", func(squid specreport.Results, faults ...string) {
+		Expect(specreport.Judge(want, []specreport.Results{squid, tentacle})).To(Equal(faults))
+	},
+		Entry("a spec that did not run", run("squid", a), "squid: did not pass: internal/cls/gc: b"),
+		Entry("one that ran twice", run("squid", a, b, b), "squid: passed 1 times more than the dry run lists it: internal/cls/gc: b"),
+		Entry("one the dry run does not list", run("squid", a, b, result("c", types.SpecStatePassed)),
+			"squid: passed 1 times more than the dry run lists it: internal/cls/gc: c"),
+		Entry("one that skipped itself", run("squid", a, func() specrun.Result {
+			r := result("b", types.SpecStateSkipped)
+			r.Message = "no alice"
+			return r
+		}()), "squid: did not pass: internal/cls/gc: b", "squid: skipped: internal/cls/gc: b: no alice"),
+		Entry("one that is pending", run("squid", a, result("b", types.SpecStatePending)),
+			"squid: did not pass: internal/cls/gc: b", "squid: pending: internal/cls/gc: b"),
+		Entry("one that failed", run("squid", a, func() specrun.Result {
+			r := result("b", types.SpecStateFailed)
+			r.Message = "boom"
+			return r
+		}()), "squid: did not pass: internal/cls/gc: b", "squid: failed: internal/cls/gc: b: boom"),
+		Entry("a run without a cluster, a version or a write", func() specreport.Results {
+			r := run("squid", a, b)
+			r.Record = specrun.Record{Release: "squid"}
+			return r
+		}(), "d-squid: Ceph counted no write to its pools", "d-squid: it does not name its cluster", "d-squid: it does not say which Ceph it ran on"),
+		Entry("a suite that failed outside its specs", func() specreport.Results {
+			r := run("squid", a, b)
+			r.Suites[0].Faults = []string{"timed out"}
+			return r
+		}(), "squid: internal/cls/gc: timed out"),
+	)
+
+	It("faults a release no run is for, and a run of an unknown one", func() {
+		Expect(specreport.Judge(want, []specreport.Results{tentacle, run("reef")})).To(Equal([]string{
+			`d-reef: its release is "reef", which has no expected specs`, "squid: no run",
+		}))
+	})
+})
+
+var _ = Describe("Run", func() {
+	run := func(ctx context.Context, args ...string) (string, error) {
+		var out bytes.Buffer
+		err := specreport.Run(ctx, args, nil, &out, GinkgoWriter)
+		return out.String(), err
+	}
+	expected := func(want specrun.Expected) string {
+		GinkgoHelper()
+		path := filepath.Join(GinkgoT().TempDir(), "expected.json")
+		Expect(specrun.WriteJSON(path, want)).To(Succeed())
+		return path
+	}
+
+	It("says how many specs did not run", func(ctx SpecContext) {
+		path := expected(specrun.Expected{"squid": {spec("a"), spec("b")}, "tentacle": {spec("a"), spec("c")}})
+		Expect(run(ctx, "remind", "--expected", path)).
+			To(Equal("3 specs need a cluster and did not run: make check-cluster RELEASE=squid|tentacle\n"))
+	})
+
+	It("judges the results a run leaves, and refuses an empty list", func(ctx SpecContext) {
+		dir := GinkgoT().TempDir()
+		Expect(specrun.WriteJSON(filepath.Join(dir, specrun.RecordFile), specrun.Record{
+			Release: "squid", Root: "/src", FSID: "f", CephVersion: "ceph version 19.2.7", Writes: 9, Seconds: map[string]float64{"to_first_spec": 12},
+		})).To(Succeed())
+		report, err := json.Marshal([]types.Report{{SuitePath: "/src/" + pkg, SpecReports: types.SpecReports{{
+			LeafNodeType: types.NodeTypeIt, LeafNodeText: "a", State: types.SpecStatePassed,
+			LeafNodeLocation: types.CodeLocation{FileName: "/src/" + pkg + "/gc_test.go"},
+		}}}})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(os.WriteFile(filepath.Join(dir, specrun.ReportFile), report, 0o600)).To(Succeed())
+
+		out, err := run(ctx, "judge", "--expected", expected(specrun.Expected{"squid": {spec("a")}}), dir)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(out).To(Equal("squid: cluster f, ceph version 19.2.7, 9 writes, first spec after 12 s\ninternal/cls/gc/gc_test.go: squid: 1 passed in 0s\n"))
+
+		out, err = run(ctx, "judge", "--expected", expected(specrun.Expected{"squid": {spec("a"), spec("b")}}), dir)
+		Expect(err).To(MatchError(ContainSubstring("1 faults")))
+		Expect(out).To(ContainSubstring("squid: did not pass: internal/cls/gc: b"))
+
+		Expect(run(ctx, "judge", "--expected", expected(specrun.Expected{"squid": {}}), dir)).Error().To(MatchError(ContainSubstring("lists no spec for squid")))
+	})
+})

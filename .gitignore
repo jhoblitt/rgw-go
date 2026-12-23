@@ -8,4 +8,5 @@ coverage.out*
 /hack/bench/out/
 /hack/admin/_out/
 /hack/checkcluster/out/
+/hack/specreport/out/
 /**/rgw-go-check-*.test
