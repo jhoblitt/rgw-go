@@ -1,7 +1,9 @@
 package policy
 
 import (
+	"math"
 	"strings"
+	"sync"
 
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/rgwtext"
@@ -17,16 +19,64 @@ import (
 // its first NUL.
 func MatchWildcards(pattern, input string, caseInsensitive bool) bool {
 	m := fnmatcher{pattern: rgwtext.CString(pattern), input: rgwtext.CString(input), fold: caseInsensitive}
-	ok, _, _ := m.match(0, 0, false)
-	return ok
+	matches := m.match()
+	if m.work != nil {
+		m.work.reset()
+		matchWorkPool.Put(m.work)
+	}
+	return matches
 }
 
-// matchText is MatchWildcards for a pattern held in parts, which the matcher
-// never reads past the first NUL of.
+// matchWorkPool holds the matchWork of patterns that no condition's texts hold.
+var matchWorkPool = sync.Pool{New: func() any { return new(matchWork) }}
+
+// maxJoined is the length up to which a pattern held in parts is joined to be
+// matched. A condition's values are joined one at a time, in one place.
+const maxJoined = 1 << 17
+
+// matchText is MatchWildcards for a pattern held in parts.
 func matchText(pattern *text, input string, caseInsensitive bool) bool {
-	m := fnmatcher{parts: pattern, input: rgwtext.CString(input), fold: caseInsensitive}
-	ok, _, _ := m.match(pattern.lo, 0, false)
-	return ok
+	input = rgwtext.CString(input)
+	// Where the bracket expressions of a request's value end is remembered beside
+	// it. One that has none is matched faster as a string, and no try of it goes
+	// further than the input's bytes do.
+	if s, ok := pattern.whole(); ok && (pattern.held() == nil || pattern.held().indexByte('[') < 0) {
+		m := fnmatcher{pattern: rgwtext.CString(s), input: input, fold: caseInsensitive, work: pattern.work}
+		matches := m.match()
+		if pattern.work != nil {
+			pattern.work.walked += m.steps
+		}
+		return matches
+	}
+	eq := func(a, b string) bool { return a == b }
+	if caseInsensitive {
+		eq = rgwtext.EqualFold
+	}
+	rest, n, ok := pattern.afterLiteral(input, fnmatchSpecial, eq)
+	if !ok {
+		return false
+	}
+	pattern, input = rest, input[n:]
+	m := fnmatcher{input: input, fold: caseInsensitive, work: pattern.work, src: pattern, inParts: true}
+	matches := m.match()
+	pattern.workspace().walked += m.steps
+	return matches
+}
+
+// fnmatchSpecial is the first byte of s that fnmatch does not match with itself
+// alone, or -1.
+func fnmatchSpecial(s string) int { return firstOf(s, "*?[\\\x00") }
+
+// firstOf is the first byte of s that is one of a few, or -1. It looks for each
+// in turn, since a condition may have nothing else to do with a long value.
+func firstOf(s, few string) int {
+	first := -1
+	for i := range len(few) {
+		if j := strings.IndexByte(s, few[i]); j >= 0 {
+			first, s = j, s[:j]
+		}
+	}
+	return first
 }
 
 // fnmatcher is the single-byte internal_fnmatch of glibc 2.34
@@ -35,15 +85,34 @@ func matchText(pattern *text, input string, caseInsensitive bool) bool {
 // is a character, tolower(3) folds ASCII only, a range compares byte values
 // and a collating symbol or equivalence class names a single byte; and
 // without POSIXLY_CORRECT in the environment, so ^ negates a class as ! does.
+//
+// It takes a try at each place of the input for what follows a star, as
+// glibc does, which a pattern can make cost its length for each byte of the
+// input. Once the tries have taken more than a few steps, it looks for a way
+// that costs less and gives the same answer: segmentSize tells whether the
+// pattern can match at one place alone or at none, or is bytes to search for,
+// and classReader.matchLong takes over from tries that have cost as much as it.
 type fnmatcher struct {
-	pattern, input string
-	fold           bool
-	// parts, when set, is the pattern, and pattern the part of it last read,
-	// whose first byte is at base.
-	parts *text
-	base  int
+	// pattern ends at its first NUL, past which the matcher never reads.
+	pattern string
+	input   string
+	fold    bool
+	// steps are the bytes of pattern the tries walked, and limit how many
+	// there may be up to the next star, or 0 for no limit.
+	steps, limit int
+	// cut is the element at which a try that the limit ended goes on, and short
+	// whether the limit ended the walk of a bracket expression.
+	cut   int
+	short bool
+	long  *classReader
+	work  *matchWork
+	// src, when set, is the text the pattern was joined from. While inParts is
+	// set, pattern is only the part of it last read, whose first byte is at base.
+	src     *text
+	inParts bool
+	base    int
 	// walks, when set, is where the walks of pattern are remembered from
-	// one input to the next. It takes no parts.
+	// one input to the next.
 	walks *patternWalks
 }
 
@@ -57,7 +126,14 @@ type ctypeName struct {
 	n int
 }
 
-// at is the pattern byte at i, NUL past the end as in a C string.
+func (n *ctypeName) add(c byte) {
+	if n.n < len(n.b) {
+		n.b[n.n] = c
+		n.n++
+	}
+}
+
+// at is the pattern byte at i, NUL at and past the end as in a C string.
 func (m *fnmatcher) at(i int) byte {
 	if j := i - m.base; uint(j) < uint(len(m.pattern)) {
 		return m.pattern[j]
@@ -67,11 +143,11 @@ func (m *fnmatcher) at(i int) byte {
 
 // past is at for a byte outside pattern, which it moves to the byte's part.
 func (m *fnmatcher) past(i int) byte {
-	if m.parts == nil {
+	if !m.inParts {
 		return 0
 	}
-	c := m.parts.at(i)
-	m.pattern, m.base = m.parts.cur, m.parts.base
+	c := m.src.at(m.src.lo + i)
+	m.pattern, m.base = m.src.cur, m.src.base-m.src.lo
 	return c
 }
 
@@ -83,91 +159,386 @@ func (m *fnmatcher) lower(c byte) byte {
 	return c
 }
 
-// match is internal_fnmatch on pattern[p:] against input[n:]. stopAtStar
-// stands for a non-NULL ends argument: at the next '*' the match succeeds at
-// once, returning that star's index and the input offset reached, which the
-// caller commits to. star is -1 when the match ran to the end of the pattern.
-func (m *fnmatcher) match(p, n int, stopAtStar bool) (ok bool, star, starN int) {
-	end := len(m.input)
-next:
-	for {
+// tryBudget is how many steps the tries of a segment at the places of n bytes of
+// a value may take before the segment is measured. It is more than an ordinary
+// pattern takes.
+func tryBudget(n int) int { return 1 + patience*(127+n/64) }
+
+// patience scales what the tries may cost before they are given up. The specs
+// set it to 0, for short patterns to be matched as long ones are.
+var patience = 1
+
+// readCost is about how many steps of a try it costs to read a byte of a segment
+// for segment.matches.
+const readCost = 12
+
+// measureLimit is how many bytes of a segment to measure, over left bytes of a
+// value, after the tries have taken so many steps: an eighth, so that measuring
+// adds little to them.
+func measureLimit(left, steps int) int {
+	if patience == 0 {
+		return left
+	}
+	return min(left, steps/8)
+}
+
+// fewPlaces is how many places of a value cost less to try than the pass that
+// tries them all at once, however long the segment is, and fewSteps how many
+// steps any segment may take there: about as many as the shortest pass costs, and
+// no fewer than the longest class name takes once.
+const (
+	fewPlaces = 2 * readCost
+	fewSteps  = charClassMaxLength
+)
+
+// passCost is about how many steps of a try segment.matches costs for a segment
+// of size bytes over n bytes of a value. The tries may take as many, so that
+// both together cost at most about twice the cheaper.
+func passCost(n, size int) int { return patience * (512 + readCost*size + n*(1+size/64)) }
+
+// stop is the place in the pattern a walk from p may not go past.
+func (m *fnmatcher) stop(p int) int {
+	if m.limit == 0 {
+		return math.MaxInt
+	}
+	return p + m.limit - m.steps
+}
+
+// onceReads is how many times once reads the pattern before a pass takes over.
+const onceReads = 4
+
+// size is how many bytes the pattern holds.
+func (m *fnmatcher) size() int {
+	if m.inParts {
+		return m.src.end - m.src.lo
+	}
+	return len(m.pattern)
+}
+
+// once is try for a segment that has one place to match, the pattern's first or
+// its last. Its bracket expressions that never close are each walked to the
+// pattern's end, which can cost its length for each byte of the input.
+func (m *fnmatcher) once(p, n int) (reached tryEnd, nextP, nextN int) {
+	m.limit = 0
+	if m.walks == nil {
+		m.limit = m.steps + 1 + patience*onceReads*m.size()
+	}
+	reached, nextP, nextN = m.try(p, n)
+	m.steps += nextP - p
+	if reached == tryIsLong {
+		return m.matchLong(p, n, true)
+	}
+	return reached, nextP, nextN
+}
+
+// match is internal_fnmatch.
+func (m *fnmatcher) match() bool {
+	reached, p, n := m.once(0, 0)
+	for reached == tryReachesStar {
+		// p is just past the star.
 		c := m.at(p)
-		if c == 0 {
-			break
+		p++
+		for c == '?' || c == '*' {
+			m.steps++
+			if c == '?' {
+				if n == len(m.input) {
+					return false
+				}
+				n++
+			} else if m.walks != nil {
+				p = m.walks.starsEnd(m.pattern, p)
+			} else if m.src != nil {
+				p = m.src.afterStars(m.src.lo+p) - m.src.lo
+			}
+			c = m.at(p)
+			p++
 		}
+		if c == 0 {
+			return true
+		}
+		first := c
+		if first == '\\' {
+			first = m.at(p)
+		}
+		first = m.lower(first)
+		p--
+		// Each start is tried only up to the pattern's next star: glibc
+		// commits to the first start that gets there.
+		reached = tryFails
+		// pass is how many steps the tries may take once the segment is
+		// measured, besides those for what it may be longer than it seemed.
+		measured, pass, began := m.walks != nil, 0, m.steps
+		m.limit = 0
+		if !measured {
+			left := len(m.input) - n
+			m.limit = m.steps + tryBudget(left)
+			if left <= fewPlaces {
+				m.limit += patience * (fewSteps + m.unread(math.MaxInt, fewPlaces, began))
+			}
+		}
+		for from := p; n < len(m.input); n++ {
+			if c != '[' && m.lower(m.input[n]) != first {
+				if m.fold {
+					continue
+				}
+				i := strings.IndexByte(m.input[n+1:], first)
+				if i < 0 {
+					return false
+				}
+				n += 1 + i
+			}
+			var starN int
+			reached, p, starN = m.try(from, n)
+			m.steps += p - from
+			for reached == tryIsLong {
+				// The try goes on from where it stopped.
+				at, atN := m.cut, starN
+				left := len(m.input) - n
+				if measured {
+					// A bracket expression can be longer than the measure tells.
+					limit := pass + patience*m.unread(p-from, readCost, began)
+					if limit <= m.steps {
+						break
+					}
+					m.limit = limit
+				} else {
+					spent := m.steps - began
+					most := measureLimit(left, spent)
+					s := m.segmentSize(from, most)
+					switch {
+					case s.least > left:
+						return false
+					case s.more && most < left:
+						m.limit = m.steps + 3*spent
+					case s.last:
+						end, _, _ := m.once(from, len(m.input)-s.least)
+						return end == tryReachesEnd
+					case s.literal && m.join():
+						i := strings.Index(m.input[n:], m.pattern[from:from+s.least])
+						if i < 0 {
+							return false
+						}
+						reached, p, starN = tryReachesStar, from+s.least+1, n+i+s.least
+						continue
+					default:
+						m.join()
+						measured, pass = true, m.steps+passCost(left, s.about)
+						m.limit = pass
+					}
+				}
+				reached, p, starN = m.try(at, atN)
+				m.steps += p - at
+			}
+			if reached == tryIsLong {
+				reached, p, starN = m.matchLong(from, n, false)
+				n = starN
+				break
+			}
+			if reached != tryFails {
+				n = starN
+				break
+			}
+		}
+	}
+	return reached == tryReachesEnd
+}
+
+// join makes the pattern one string, when it is not and may be.
+func (m *fnmatcher) join() bool {
+	if m.inParts && m.src.end-m.src.lo <= maxJoined {
+		m.pattern, m.base, m.inParts = m.src.join(), 0, false
+	}
+	return !m.inParts
+}
+
+// unread is about how many steps it takes to read n bytes of the pattern so many
+// times, or as much of them as classReader has to walk, less began, those the
+// match has taken. The policy's own bytes count for each pattern. The request's
+// values, which each of a list can name, count once for the condition, and
+// again for what passes took, so that the tries of all its patterns together
+// cost no more than about that one reading and the passes.
+func (m *fnmatcher) unread(n, times, began int) int {
+	if m.src == nil || len(m.src.parts) == 0 {
+		return times * min(n, len(m.pattern))
+	}
+	values := 0
+	for _, v := range m.src.values.used {
+		values += len(v.s)
+	}
+	w := m.src.workspace()
+	tried := w.walked - (1+fewPlaces)*w.passed
+	left := times*m.src.written + max(times*values-tried, 0) - began
+	return min(times*min(n, m.src.written+values), max(left, 0))
+}
+
+// segmentSize is how many bytes of the input a pattern uses up from a place to
+// its next star or its end.
+type segmentSize struct {
+	// least is the fewest, up to the first bracket expression, which may close
+	// at more than one place, and about is a guess at all of them.
+	least, about int
+	// last is whether the segment ends the pattern and least is exact, and
+	// literal whether what stands there is the bytes to find before a star.
+	last, literal bool
+	// more is whether the segment goes on past what was read of it.
+	more bool
+}
+
+// segmentSize reads the segment at p, no further than a size above most.
+func (m *fnmatcher) segmentSize(p, most int) (s segmentSize) {
+	s.literal = !m.fold
+	exact := true
+	use := func(n int) {
+		s.about += n
+		if exact {
+			s.least += n
+		}
+	}
+	for s.about <= most {
+		if m.src != nil {
+			if v := m.src.plainValue(m.src.lo+p, fnmatchSpecial); v != nil {
+				use(len(v.s))
+				p += len(v.s)
+				continue
+			}
+		}
+		c := m.at(p)
+		p++
+		switch c {
+		case 0:
+			s.last, s.literal = exact, false
+			return s
+		case '*':
+			return s
+		case '?':
+			s.literal = false
+		case '\\':
+			s.literal = false
+			if m.at(p) == 0 {
+				use(1)
+				return s
+			}
+			p++
+		case '[':
+			use(1)
+			exact, s.literal = false, false
+			// The expression is taken to close at the first ']' it may.
+			if p = m.indexByte(p+1, ']') + 1; p == 0 {
+				return s
+			}
+			continue
+		}
+		use(1)
+	}
+	s.literal, s.more = false, true
+	return s
+}
+
+// indexByte is the place of the pattern's first c from p on, or -1.
+func (m *fnmatcher) indexByte(p int, c byte) int {
+	if m.inParts {
+		if p = m.src.index(m.src.lo+p, c); p < 0 {
+			return p
+		}
+		return p - m.src.lo
+	}
+	if p >= len(m.pattern) {
+		return -1
+	}
+	if i := strings.IndexByte(m.pattern[p:], c); i >= 0 {
+		return p + i
+	}
+	return -1
+}
+
+// tryEnd is how a try of the pattern up to its next star ends.
+type tryEnd uint8
+
+const (
+	tryFails tryEnd = iota
+	tryReachesStar
+	// tryReachesEnd is a match up to the end of both strings.
+	tryReachesEnd
+	// tryIsLong is a try the budget ended.
+	tryIsLong
+)
+
+// matchLong is try, at the first place from n on that it does not fail at, or at
+// n alone when once is set, through classReader.matchLong.
+func (m *fnmatcher) matchLong(p, n int, once bool) (reached tryEnd, nextP, nextN int) {
+	if m.long == nil {
+		if m.work == nil {
+			m.work = matchWorkPool.Get().(*matchWork) //nolint:errcheck,forcetypeassert // the pool holds nothing else
+		}
+		if m.src == nil {
+			m.work.plain = plainText(m.pattern)
+			m.src = &m.work.plain
+			m.src.work = m.work
+		}
+		m.long = &m.work.classes
+		m.long.set(m.src, m.fold)
+	}
+	lo, walked := m.src.lo, m.src.work.walked
+	ok, star, n := m.long.matchLong(m.input, p+lo, n, once)
+	m.src.work.passed += m.src.work.walked - walked
+	switch {
+	case !ok:
+		return tryFails, 0, 0
+	case star < 0:
+		return tryReachesEnd, 0, n
+	}
+	return tryReachesStar, star + 1 - lo, n
+}
+
+// try matches pattern[p:] against input[n:] up to the pattern's next star,
+// and returns the place after that star, or the one it got to, and the place in
+// the input. One that the limit ends leaves the place to go on from in cut.
+func (m *fnmatcher) try(p, n int) (reached tryEnd, nextP, nextN int) {
+	end, stop := len(m.input), m.stop(p)
+	for {
+		if p > stop {
+			m.cut = p
+			return tryIsLong, p, n
+		}
+		c := m.at(p)
 		p++
 		c = m.lower(c)
 		switch c {
+		case 0:
+			if n < end {
+				return tryFails, p, 0
+			}
+			return tryReachesEnd, p, n
 		case '?':
 			if n == end {
-				return false, -1, 0
+				return tryFails, p, 0
 			}
 		case '\\':
 			c = m.at(p)
 			p++
-			if c == 0 {
-				return false, -1, 0
-			}
-			if n == end || m.lower(m.input[n]) != m.lower(c) {
-				return false, -1, 0
+			if c == 0 || n == end || m.lower(m.input[n]) != m.lower(c) {
+				return tryFails, p, 0
 			}
 		case '*':
-			if stopAtStar {
-				return true, p - 1, n
-			}
-			c = m.at(p)
-			p++
-			for c == '?' || c == '*' {
-				if c == '?' {
-					if n == end {
-						return false, -1, 0
-					}
-					n++
-				} else if m.walks != nil {
-					p = m.walks.starsEnd(m.pattern, p)
-				}
-				c = m.at(p)
-				p++
-			}
-			if c == 0 {
-				return true, -1, 0
-			}
-			first := c
-			if first == '\\' {
-				first = m.at(p)
-			}
-			first = m.lower(first)
-			p--
-			// Each start is tried only up to the pattern's next star: glibc
-			// commits to the first start that gets there.
-			for ; n < end; n++ {
-				if c != '[' && m.lower(m.input[n]) != first {
-					continue
-				}
-				hit, nextP, nextN := m.match(p, n, true)
-				if !hit {
-					continue
-				}
-				if nextP < 0 {
-					return true, -1, 0
-				}
-				p, n = nextP, nextN
-				continue next
-			}
-			return false, -1, 0
+			return tryReachesStar, p, n
 		case '[':
 			var ok bool
+			open := p - 1
+			m.short = false
 			if p, ok = m.class(p, n); !ok {
-				return false, -1, 0
+				if m.short {
+					m.cut = open
+					return tryIsLong, p, n
+				}
+				return tryFails, p, 0
 			}
 		default:
 			if n == end || c != m.lower(m.input[n]) {
-				return false, -1, 0
+				return tryFails, p, 0
 			}
 		}
 		n++
 	}
-	return n == end, -1, 0
 }
 
 // class is bracket, through the walks remembered when there are any.
@@ -184,9 +555,9 @@ func (m *fnmatcher) class(p, n int) (int, bool) {
 // input, which patternWalks relies on.
 func (m *fnmatcher) bracket(p, n int) (int, bool) {
 	if n == len(m.input) {
-		return 0, false
+		return p, false
 	}
-	pInit := p
+	pInit, stop := p, m.stop(p)
 	not := m.at(p) == '!' || m.at(p) == '^'
 	if not {
 		p++
@@ -196,6 +567,10 @@ func (m *fnmatcher) bracket(p, n int) (int, bool) {
 	c := m.at(p)
 	p++
 	for {
+		if p > stop {
+			m.short = true
+			return p, false
+		}
 		// A member that may open a range leaves its byte in cold; every
 		// member leaves c the byte after it, with p past c.
 		var cold byte
@@ -203,7 +578,7 @@ func (m *fnmatcher) bracket(p, n int) (int, bool) {
 		switch {
 		case c == '\\':
 			if m.at(p) == 0 {
-				return 0, false
+				return p, false
 			}
 			c = m.lower(m.at(p))
 			p++
@@ -212,14 +587,14 @@ func (m *fnmatcher) bracket(p, n int) (int, bool) {
 			name, next, state := m.className(p)
 			switch state {
 			case classTooLong:
-				return 0, false
+				return p, false
 			case classUnclosed:
 				c = '['
 				normal = true
 			case classClosed:
 				member, known := isCType(string(name.b[:name.n]), raw)
 				if !known {
-					return 0, false
+					return p, false
 				}
 				if member {
 					return m.skip(next, not)
@@ -244,13 +619,14 @@ func (m *fnmatcher) bracket(p, n int) (int, bool) {
 		case c == 0:
 			// A class that never closes is an ordinary '['.
 			if fn != '[' {
-				return 0, false
+				return p, false
 			}
+			m.steps += p - pInit
 			return pInit, true
 		case c == '[' && m.at(p) == '.':
 			sym, next, ok := m.collatingSymbol(p)
 			if !ok {
-				return 0, false
+				return p, false
 			}
 			p = next
 			isRange := m.at(p) == '-' && m.at(p+1) != 0
@@ -281,7 +657,7 @@ func (m *fnmatcher) bracket(p, n int) (int, bool) {
 			if cend == '[' && m.at(p) == '.' {
 				sym, next, ok := m.collatingSymbol(p)
 				if !ok {
-					return 0, false
+					return p, false
 				}
 				cend, p = sym, next
 			} else {
@@ -290,7 +666,7 @@ func (m *fnmatcher) bracket(p, n int) (int, bool) {
 					p++
 				}
 				if cend == 0 {
-					return 0, false
+					return p, false
 				}
 				cend = m.lower(cend)
 			}
@@ -330,10 +706,7 @@ func (m *fnmatcher) className(p int) (name ctypeName, next, state int) {
 		if c < 'a' || c >= 'z' {
 			return ctypeName{}, 0, classUnclosed
 		}
-		if name.n < len(name.b) {
-			name.b[name.n] = c
-			name.n++
-		}
+		name.add(c)
 	}
 }
 
@@ -341,38 +714,30 @@ func (m *fnmatcher) className(p int) (name ctypeName, next, state int) {
 // multi-byte symbols, so anything but one byte fails the match, as a
 // symbol that never closes does. next is past the closing ".]".
 func (m *fnmatcher) collatingSymbol(p int) (sym byte, next int, ok bool) {
-	start := p
-	for {
-		p++
-		c := m.at(p)
-		if c == '.' && m.at(p+1) == ']' {
-			break
-		}
-		if c == 0 {
-			return 0, 0, false
-		}
-	}
-	if p-start-1 != 1 {
-		return 0, 0, false
-	}
-	return m.at(start + 1), p + 2, true
+	sym = m.at(p + 1)
+	return sym, p + 4, sym != 0 && m.at(p+2) == '.' && m.at(p+3) == ']'
 }
 
 // skip passes over the rest of a class whose member matched, p past that
 // member, and returns where the pattern goes on. A class that never closes
 // fails the match: glibc 2.34 did not yet fall back to an ordinary '[' here.
 func (m *fnmatcher) skip(p int, not bool) (int, bool) {
+	stop := m.stop(p)
 	for {
+		if p > stop {
+			m.short = true
+			return p, false
+		}
 		c := m.at(p)
 		p++
 		switch {
 		case c == ']':
 			return p, !not
 		case c == 0:
-			return 0, false
+			return p, false
 		case c == '\\':
 			if m.at(p) == 0 {
-				return 0, false
+				return p, false
 			}
 			p++
 		case c == '[' && m.at(p) == ':':
@@ -380,7 +745,7 @@ func (m *fnmatcher) skip(p int, not bool) (int, bool) {
 			for c1 := 1; ; c1++ {
 				p++
 				if c1 == charClassMaxLength {
-					return 0, false
+					return p, false
 				}
 				if m.at(p) == ':' && m.at(p+1) == ']' {
 					p += 2
@@ -393,7 +758,7 @@ func (m *fnmatcher) skip(p int, not bool) (int, bool) {
 			}
 		case c == '[' && m.at(p) == '=':
 			if m.at(p+1) == 0 || m.at(p+2) != '=' || m.at(p+3) != ']' {
-				return 0, false
+				return p, false
 			}
 			p += 4
 		case c == '[' && m.at(p) == '.':
@@ -401,7 +766,7 @@ func (m *fnmatcher) skip(p int, not bool) (int, bool) {
 				p++
 				b := m.at(p)
 				if b == 0 {
-					return 0, false
+					return p, false
 				}
 				if b == '.' && m.at(p+1) == ']' {
 					break

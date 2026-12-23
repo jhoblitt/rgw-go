@@ -293,3 +293,16 @@ func wholeDefined(values map[string][]string, d string, patterns bool) bool {
 		d = d[i+2+n+1:]
 	}
 }
+
+// valuesByFoldedKey is addFoldedKeys as it was with the joined values.
+func valuesByFoldedKey(env Env) map[string][]string {
+	m := make(map[string][]string, len(env.keys))
+	for key, v := range env.keys {
+		b := []byte(key)
+		for i, c := range b {
+			b[i] = asciiLower(c)
+		}
+		m[string(b)] = append(m[string(b)], v.added...)
+	}
+	return m
+}

@@ -94,12 +94,12 @@ func (am *actionMatcher) match(pattern string) ActionSet {
 	nm := fnmatcher{pattern: rgwtext.CString(name), fold: true, walks: &am.name}
 	for _, svc := range actionServices {
 		sm.input = svc.name
-		if ok, _, _ := sm.match(0, 0, false); !ok {
+		if ok := sm.match(); !ok {
 			continue
 		}
 		for a := svc.first; a < svc.all; a++ {
 			nm.input = actionNames[a][len(svc.name)+1:]
-			if ok, _, _ := nm.match(0, 0, false); ok {
+			if ok := nm.match(); ok {
 				s.Set(a)
 			}
 		}
@@ -179,7 +179,11 @@ func (w *patternWalks) starsEnd(pattern string, p int) int {
 
 func walkClass(pattern string, p int, b byte) (int, bool) {
 	m := fnmatcher{pattern: pattern, input: string([]byte{b}), fold: true}
-	return m.bracket(p, 0)
+	next, ok := m.bracket(p, 0)
+	if !ok {
+		return 0, false
+	}
+	return next, true
 }
 
 func walkStars(pattern string, p int) int {
