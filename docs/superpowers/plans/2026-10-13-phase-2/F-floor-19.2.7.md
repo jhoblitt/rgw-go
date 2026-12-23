@@ -3282,8 +3282,8 @@ main; of the adoption only the stale read it rests on was run.
 Found on 2026-12-23 by F57's second review, and run on the emulator on both releases.
 
 - **Layer:** op. **Cluster:** no.
-- **Files:** `suspendBuckets` (`internal/op/adminuser.go`); `UnlinkBucket` (`internal/op/adminbucket.go`);
-  their specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Files:** `ModifyUser` and `suspendBuckets` (`internal/op/adminuser.go`); `UnlinkBucket`
+  (`internal/op/adminbucket.go`) and the store method under it (`internal/driver/bucketadmin.go`); their specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
 - **Security boundary:** yes: a user whom an administrator cannot suspend goes on being served, and with a
   radosgw beside rgw-go a user's own requests can leave the entry. It gets adversarial review.
 - **Why.** A list can name a bucket whose name loads nothing: radosgw's rename stopped before the new
@@ -3291,23 +3291,33 @@ Found on 2026-12-23 by F57's second review, and run on the emulator on both rele
   answers 404 NoSuchBucket and stores nothing on the user, whose keys still work. An unlink of the entry
   answers 404 NoSuchKey and clears nothing. After a rename, running it again clears the entry; after a
   delete, only a bucket created again under the name does. rgw-go alone leaves one too: a create whose bucket
-  another gateway deletes before the create writes the list, with that delete's notify lost, keeps the entry
+  another gateway deletes before the create writes the list, with both notifies lost, keeps the entry
   (`unlinkIfRemoved`, `internal/driver/bucketops.go`, reads the entry point through the cache; a read past it
   would cost every create one).
 - **Behaviour:**
   1. Suspending or enabling a user skips, with a warning that names the bucket, a listed bucket whose name
      loads nothing when read past the cache, and changes the user. Any other failure to read or write a
-     bucket fails it, as now.
-  2. An unlink of a user from a name that loads nothing takes the entry of that name off the user's list,
+     bucket fails it, as now, once the walk has gone on over the rest of the list: a failure that ended the
+     walk at its page would leave the later pages' buckets served for as long as that bucket fails.
+  2. Suspending a user writes the user before the buckets. With the skip alone, a user still keeps themselves
+     served by changing a bucket at the moment of its write (409), by a list too long to walk within the
+     request, or with a record that does not decode. It costs one write of the user for each user newly
+     suspended, and a request that fails later leaves the user suspended, to be sent again. Enabling keeps
+     the buckets first, so a failure leaves the user suspended.
+  3. An unlink of a user from a name that loads nothing takes the entry of that name off the user's list,
      whatever bucket id it holds, and answers as an unlink does. Where the list has no such entry it answers
      404 as now. It writes nothing else: an entry point, or an instance the entry's id names, stays, and the
      log names an instance that is left, since the entry is then the last thing that points to it.
-  3. A user whose listed buckets all load costs no read more.
+     With `gone-only=true`, an argument of rgw-go's own, an unlink takes off only such a name, and answers 409
+     BucketAlreadyExists for one that loads a bucket. An unlink without it takes a live bucket off its owner's
+     list with a 200, so the documented command carries it.
+  4. A user whose listed buckets all load costs no read more.
 - **Specs:** on both releases: radosgw's rename stopped after the list, then a link of the old name; its
-  delete stopped after the entry point; a create whose bucket was deleted before its link, the notify lost;
+  delete stopped after the entry point; a create whose bucket was deleted before its link, the notifies lost;
   each then suspended, enabled, unlinked, and suspended through a
   gateway whose cache lacks the bucket though RADOS has it; a list of two pages with the entry on the first;
-  the uncached read failing. Deliberate breaks: the skip on the cached miss; every read failure skipped.
+  the uncached read failing. Deliberate breaks: the skip on the cached miss; every read failure skipped; the buckets first; the walk
+  ended at a failing page.
 - **s3-tests (PP-19):** none: the entry needs a radosgw that stops between two RADOS writes.
 - **Exclusions and registry:** `docs/differences.md`, the suspension's entry and the way out under "Bucket
   link and unlink write differently from radosgw"; the registry's "radosgw cannot suspend a user whose bucket
