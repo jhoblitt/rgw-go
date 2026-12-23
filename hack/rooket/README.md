@@ -903,6 +903,20 @@ not name, or another version of one it does, as a requirement it did not
 know installs at its latest version. It only warns of another Python, which
 is no package, though `pytest_freeze` below holds it.
 
+The botocore it holds, 1.44.3, uses both of its checksum defaults, and one
+test of the suite turns off the one for requests in its own client. It sends
+a CRC32, in `x-amz-checksum-crc32` beside `x-amz-sdk-checksum-algorithm:
+CRC32`, with every PutObject and UploadPart whose test names no other
+checksum, and with every request S3 wants a digest of, such as a
+DeleteObjects or a PutBucketPolicy. It sends `x-amz-checksum-mode: ENABLED`
+with every GetObject, and holds the body it reads to any checksum it is
+answered but one with a part count, `<checksum>-<parts>`, so a part's own
+checksum is checked too. A presigned request, a HeadObject, a
+CreateMultipartUpload, a CompleteMultipartUpload and an UploadPartCopy get
+neither. So the whole set runs through a gateway's checksum code, not the
+tests of the `checksum` marker alone, and a fault there shows as failures
+across the suite.
+
 `pytest_freeze` is the first twelve hex digits of the SHA-256 of the `.freeze`
 file. It is in every ledger entry's meta and in the result `make
 s3tests-parity` records for rgw-go's run, and `hack/parity diff` refuses a run

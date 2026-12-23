@@ -60,8 +60,3 @@ s3tests/functional/test_s3.py::test_copy_part_enc[unencrypted-unencrypted-LUKEWA
 s3tests/functional/test_s3.py::test_copy_part_enc[unencrypted-unencrypted-FROZEN-STANDARD-8388608] # UploadPartCopy of 8 MiB, FROZEN source, STANDARD upload
 s3tests/functional/test_s3.py::test_copy_part_enc[unencrypted-unencrypted-FROZEN-LUKEWARM-8388608] # UploadPartCopy of 8 MiB, FROZEN source, LUKEWARM upload
 s3tests/functional/test_s3.py::test_copy_part_enc[unencrypted-unencrypted-FROZEN-FROZEN-8388608] # UploadPartCopy of 8 MiB, FROZEN source, FROZEN upload
-
-# aws-chunked trailer lists: the checksum marker stays listed until its other
-# tests are recorded (WP-14), and phase 2 compares a declared checksum trailer
-s3tests/functional/test_headers.py::test_sigv4_trailer_list_whitespace_checksum # a checksum trailer listed beside white space
-s3tests/functional/test_headers.py::test_sigv4_trailer_list_repeated_header_refused # a repeated x-amz-trailer
