@@ -40,7 +40,8 @@
     {"source":"52d9d09f630ba7a5e08f221ebb890062317d12e8","admitted":"additive"},
     {"source":"febe03e36400c4b37e5136e6c2eb2595fd23c9e9","admitted":"additive"},
     {"source":"0820354d35e3e25fa67a5666840a1c1fcf08fca5","admitted":"additive"},
-    {"source":"1b283636596f0f8639ddf6a1e1226079d268ad3c","admitted":"additive"}
+    {"source":"1b283636596f0f8639ddf6a1e1226079d268ad3c","admitted":"additive"},
+    {"source":"2ad3ea954de827a887f190db0c40b4f0ae1416a0","admitted":"additive"}
   ],
   "tests": {
     "s3tests.functional.test_headers::test_bucket_create_bad_authorization_empty": [
@@ -378,6 +379,9 @@
       {"outcome":"failed","source":"7cfa64a52af0070f454b0709cf76f3db03604c98","ceph_version":"20.2.4","recorded":"2026-10-19T22:10:25Z","runs":2,"unstable":false,"meta":{"deselect":"499666025fc3","gateway":"radosgw","pytest_freeze":"1a635f54c5a2"}},
       {"outcome":"failed","source":"4f4a1b6719e216485fd385f6b81170080f23f30b","ceph_version":"20.2.4","recorded":"2026-10-27T23:18:29Z","runs":2,"unstable":false,"meta":{"deselect":"94d276f54f1c","gateway":"radosgw","lc":"off","pytest_freeze":"83c73bf65850"}},
       {"outcome":"failed","source":"5018895083e1b46905afe412bfa91bd2f0f4f6e9","ceph_version":"20.2.4","recorded":"2026-11-11T00:03:52Z","runs":2,"unstable":false,"meta":{"deselect":"81d0d5265464","gateway":"radosgw","lc":"off","pytest_freeze":"f1f5b2da6f99"}}
+    ],
+    "s3tests.functional.test_headers::test_put_object_if_none_match_star_blank_continuation_line": [
+      {"outcome":"passed","source":"2ad3ea954de827a887f190db0c40b4f0ae1416a0","ceph_version":"20.2.4","recorded":"2026-12-23T05:57:57Z","runs":2,"unstable":false,"meta":{"deselect":"cfd2854f6ee4","gateway":"radosgw","lc":"off","pytest_freeze":"20202734bd43"}}
     ],
     "s3tests.functional.test_headers::test_query_signature_and_arguments_disagree": [
       {"outcome":"failed","source":"95ca6c5379a7082a0799dab00f5f1581d921e0d3","ceph_version":"20.2.4","recorded":"2026-12-22T01:28:08Z","runs":2,"unstable":false,"meta":{"deselect":"cfd2854f6ee4","gateway":"radosgw","lc":"off","pytest_freeze":"20202734bd43"}}
