@@ -69,6 +69,21 @@ func (h *LCHarness) RunForTest(ctx context.Context, key string) error {
 	return h.pass.run(ctx, w, lcClaim{shard: lcShardIndex(key, h.ws.s.opts.lcMaxObjs), entry: rgwcls.LCEntry{Bucket: key, Status: rgwcls.LCStatusUninitial}}, w.stopAt())
 }
 
+// ClaimForTest claims rec's bucket for worker 0 at the harness's clock and
+// returns the bucket pass on that claim. On a cluster other gateways share,
+// their workers skip a bucket whose entry is processing, where one of them
+// could claim the entry SetEntry writes and end the harness's pass.
+func (h *LCHarness) ClaimForTest(ctx context.Context, rec *op.BucketRecord) (run func(context.Context) error, err error) {
+	w, s := h.ws.worker(0), h.ws.s
+	c := lcClaim{shard: lcShardIndex(lcBucketKey(rec.Info.Bucket), s.opts.lcMaxObjs)}
+	err = s.guardLCModify(ctx, rec.Info.Bucket, func(ctx context.Context, pool radosclient.Pool, oid string, e rgwcls.LCEntry) error {
+		e.StartTime, e.Status = lcSeconds(w.now()), rgwcls.LCStatusProcessing
+		c.entry = e
+		return lcSetEntry(ctx, pool, oid, e)
+	})
+	return func(ctx context.Context) error { return h.pass.run(ctx, w, c, w.stopAt()) }, err
+}
+
 // RadosgwShardPassForTest runs shard idx of s as radosgw's RGWLC::process
 // runs it, unchanged, in worker ix at now, with bucket as its
 // bucket_lc_process.
