@@ -667,6 +667,92 @@ var _ = Describe("an abort of an upload whose recorded version was never linked"
 				Expect(w.send(ctx, http.MethodGet, "/plain?versions", "").Body.String()).NotTo(ContainSubstring("v2"))
 			})
 
+			// A write of the key that pauses between its index prepare and its head
+			// write until an abort of the upload has ended its op.
+			Describe("beside a live write whose op it ended", func() {
+				var (
+					w      *unlinkedWorld
+					s      *driver.Store
+					ac     *aroundCluster
+					key    meta.ObjKey
+					put    op.PutParams
+					paused func(during func()) func(*radosclient.WriteOp, sendFunc) (uint64, error)
+				)
+				BeforeEach(func(ctx SpecContext) {
+					key = meta.ObjKey{Name: "k", Instance: "live"}
+					put = op.PutParams{Attrs: attrsWithACL(aliceOwner), Size: 1}
+					w = newUnlinkedWorld(ctx, rel, "bucket_link_olh")
+					s, ac = w.gateway(ctx)
+					paused = func(during func()) func(*radosclient.WriteOp, sendFunc) (uint64, error) {
+						return onFirstMatching(func(o *radosclient.WriteOp) bool {
+							return slices.ContainsFunc(o.Steps(), func(st radosclient.Step) bool {
+								x, ok := st.(*radosclient.SetXattrStep)
+								return ok && x.Name == meta.AttrIDTag
+							})
+						}, func(send sendFunc) (uint64, error) {
+							driver.WaitQuotaRefreshesForTest(s)
+							during()
+							return send()
+						})
+					}
+				})
+				aborted := func(ctx context.Context) func() {
+					return func() {
+						w.later(old)
+						Expect(w.s.Abort(ctx, w.up)).To(Succeed())
+					}
+				}
+				refused := func(err error) {
+					GinkgoHelper()
+					settle(s)
+					Expect(err).To(MatchError(op.ErrSlowDown))
+					Expect(w.head("live")).To(BeNil())
+					_, ok := w.entry("live")
+					Expect(ok).To(BeFalse())
+				}
+				It("answers a PutObject 503 SlowDown, and the same request again succeeds", func(ctx SpecContext) {
+					ac.set(paused(aborted(ctx)))
+					_, err := s.PutObject(ctx, w.rec, key, strings.NewReader("x"), put)
+					refused(err)
+					_, err = s.PutObject(ctx, w.rec, key, strings.NewReader("x"), put)
+					Expect(err).NotTo(HaveOccurred())
+				})
+				It("answers a CopyObject so", func(ctx SpecContext) {
+					src, err := w.s.StatObject(ctx, w.rec, meta.ObjKey{Name: "k", Instance: "base"})
+					Expect(err).NotTo(HaveOccurred())
+					ac.set(paused(aborted(ctx)))
+					_, err = s.CopyObject(ctx, src, w.rec, key, op.CopyParams{Attrs: attrsWithACL(aliceOwner)})
+					refused(err)
+					_, err = s.CopyObject(ctx, src, w.rec, key, op.CopyParams{Attrs: attrsWithACL(aliceOwner)})
+					Expect(err).NotTo(HaveOccurred())
+				})
+				It("answers another upload's CompleteMultipartUpload so", func(ctx SpecContext) {
+					u := *w.create(ctx)
+					etag := w.put(ctx, &u, 1, 100)
+					settle(w.s)
+					u.Key.Instance = "live"
+					ac.set(paused(aborted(ctx)))
+					_, err := s.Complete(ctx, &u, []op.CompletePart{{Number: 1, ETag: etag}})
+					refused(err)
+				})
+				It("keeps the answer of an index completion refused for another cause", func(ctx SpecContext) {
+					ac.set(onFirst("bucket_complete_op", failWith(syscall.EINVAL)))
+					_, err := s.PutObject(ctx, w.rec, key, strings.NewReader("x"), put)
+					settle(s)
+					Expect(err).To(MatchError(op.ErrInvalidArgument), "the same request again would meet it again")
+				})
+				It("answers 500 when it cannot tell the cause", func(ctx SpecContext) {
+					ac.set(onFirst("bucket_complete_op", func(send sendFunc) (uint64, error) {
+						w.c.FailNextRead(rookIndexPool, "", indexShardOID(w.rec, "k"), syscall.ETIMEDOUT)
+						return failWith(syscall.EINVAL)(send)
+					}))
+					_, err := s.PutObject(ctx, w.rec, key, strings.NewReader("x"), put)
+					settle(s)
+					Expect(err).To(MatchError(op.ErrInternalError))
+					Expect(err).NotTo(MatchError(radosclient.ErrTimedOut), "which would say the head may be unwritten")
+				})
+			})
+
 			// The same completion going on in the middle of the abort, before each
 			// of its reads and writes in turn: it is answered 200 only over parts
 			// that are kept.

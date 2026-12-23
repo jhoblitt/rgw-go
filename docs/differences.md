@@ -14437,10 +14437,15 @@ does the following.
     [rgw_rados.cc:3492-3495](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3492-L3495)).
     rgw-go sends no link: its awaited index completion meets complete_op's
     EINVAL for a tag no entry holds, and it removes the version with its tails,
-    a completion's its parts, as after any link the class refused. Any write of
-    a named version that paused that long is failed so, a PUT, a copy or
-    another upload's completion too, where radosgw's abort would let it finish.
-    A multisite sync of radosgw's takes that ENOENT for an object gone at the
+    a completion's its parts, as after any link the class refused. It answers
+    503 SlowDown, which a client retries. The retry of a PUT or a copy writes a
+    new version. Until WP-46 a completion's does not succeed: the removal
+    queued the parts and left the upload with its record, so rgw-go answers the
+    retry 500 until the upload is aborted, and a radosgw, which reads no
+    record, answers it 200 over parts the GC removes. Any write of a named
+    version that paused that long is failed so, a PUT, a copy or another
+    upload's completion too, where radosgw's abort would let it finish. A
+    multisite sync of radosgw's takes that ENOENT for an object gone at the
     source and never sends the version again
     ([rgw_data_sync.cc:4546-4564](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_data_sync.cc#L4546-L4564),
     [rgw_data_sync.cc:4496-4514](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_data_sync.cc#L4496-L4514));
@@ -18097,9 +18102,13 @@ rgw-go does the following.
   resends a refused completion without its object locator, as radosgw's
   does; the awaited completion keeps it, which changes nothing stored once
   the prepare has made the entry. Any other failure, the class's or the
-  guard's, is the write's to answer. radosgw's unawaited completion leaves
-  the version's instance entry pending for a listing to repair, and the
-  list entry its link then writes pending until the version is removed
+  guard's, is the write's to answer. An EINVAL is 400 InvalidArgument only
+  while the entry still holds the write's op. When an abort of an upload of the
+  key ended that op, the request was a good one, and the answer is 503 SlowDown
+  (`endedPrepare`, `internal/driver/put_versioned.go`). radosgw's unawaited
+  completion leaves the version's instance entry pending for a listing to
+  repair, and the list entry its link then writes pending until the version is
+  removed
   (docs/ceph-upstream-bugs.md, "[radosgw links a versioned write whose index completion the class refused, leaving its list entry pending until the version is removed](ceph-upstream-bugs.md#radosgw-links-a-versioned-write-whose-index-completion-the-class-refused-leaving-its-list-entry-pending-until-the-version-is-removed)").
   An error does not prove the completion did not land, since one that a
   context end or a timeout interrupted can land later, so the write never
