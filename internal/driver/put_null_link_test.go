@@ -366,7 +366,11 @@ var _ = Describe("the first link of a write of the null version", func() {
 		d := &deleter{parked: make(chan struct{}), done: make(chan error, 1)}
 		goOn := make(chan struct{})
 		d.release = sync.OnceFunc(func() { close(goOn) })
-		DeferCleanup(d.release)
+		var running sync.WaitGroup
+		DeferCleanup(func() {
+			d.release()
+			running.Wait()
+		})
 		park := func() {
 			close(d.parked)
 			<-goOn
@@ -388,11 +392,11 @@ var _ = Describe("the first link of a write of the null version", func() {
 		})
 		start := func() {
 			GinkgoHelper()
-			go func() {
+			running.Go(func() {
 				defer GinkgoRecover()
 				_, err := del(ctx, instance, p)
 				d.done <- err
-			}()
+			})
 			Eventually(d.parked).WithTimeout(10*time.Second).Should(BeClosed(), "the delete, parked at its removal")
 		}
 		return d, start
@@ -2550,21 +2554,26 @@ var _ = Describe("the first link of a write of the null version", func() {
 
 		// replayer starts a reader's replay of the key's OLH log beside the
 		// spec. It parks before the first write match takes, if it sends one,
-		// and the call it returns lets it finish.
+		// and the call it returns lets it finish. One a spec leaves parked
+		// finishes before the next spec begins, whose fixture it would share.
 		replayer := func(ctx context.Context, match func(*radosclient.WriteOp) bool) func() {
 			GinkgoHelper()
 			parked, goOn, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 			release := sync.OnceFunc(func() { close(goOn) })
-			DeferCleanup(release)
+			var running sync.WaitGroup
+			DeferCleanup(func() {
+				release()
+				running.Wait()
+			})
 			before(match, 1, func() {
 				close(parked)
 				<-goOn
 			})
 			h := head(ctx, "")
-			go func() {
+			running.Go(func() {
 				defer GinkgoRecover()
 				done <- s.UpdateOLHForTest(ctx, rec, h)
-			}()
+			})
 			stopped := func() bool {
 				select {
 				case <-parked:
