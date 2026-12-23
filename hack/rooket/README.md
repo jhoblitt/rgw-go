@@ -1648,6 +1648,13 @@ when `go test` ends, however it ends, as `run.sh` does for its `admin`. Neither
 user is in an account, so its removal also removes the `<uid>.buckets` object
 the gateways' quota sync wrote.
 
+The subuser access level gate lists and creates buckets with the key of a
+subuser of each access level, through both gateways: radosgw serves every
+request, and rgw-go only what the level holds or the user's policy allows. Its
+fixtures are the user `subuserlevel-gate` and its `rgwgo-level-*` buckets; it
+removes them, the user's usage records and the garbage before and after it
+runs.
+
 The CORS gate writes one CORS configuration through each gateway, has the
 other serve it, and compares the `user.rgw.cors` attr each leaves. Its
 fixtures are the user `cors-gate` and its `rgwgo-cors-*` buckets; it
