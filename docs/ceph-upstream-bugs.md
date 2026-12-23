@@ -665,6 +665,7 @@ its checks against the source at a named tag.
 | [radosgw's key create answers success on a retry though the key was never indexed](#radosgws-key-create-answers-success-on-a-retry-though-the-key-was-never-indexed) | none | none | ✓ |
 | [radosgw deletes an access key's index whoever it names](#radosgw-deletes-an-access-keys-index-whoever-it-names) | none | none | ✓ |
 | [radosgw's user removal with purge-data leaves a bucket an unlink took off the user's list](#radosgws-user-removal-with-purge-data-leaves-a-bucket-an-unlink-took-off-the-users-list) | none | none | ✓ |
+| [radosgw's admin user create writes over a user made since it looked](#radosgws-admin-user-create-writes-over-a-user-made-since-it-looked) | none | none | ✓ |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -43430,4 +43431,37 @@ Every new entry adds its row to this table, in document order.
   [#83804](https://tracker.ceph.com/issues/83804), a purge that takes another
   owner's bucket, and [#82478](https://tracker.ceph.com/issues/82478), one that
   leaves the user's MFA devices. We have filed nothing.
+- **Found:** plan task F66's adversarial review, 2026-12-23.
+
+## radosgw's admin user create writes over a user made since it looked
+
+- **Kind:** defect, possibly security-relevant. Unreproduced: derived from the
+  source.
+- **Evidence:**
+  - `RGWUser::init` loads the user the request names, and takes every failure
+    for a user that does not exist
+    ([rgw_user.cc:1416-1420](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_user.cc#L1416-L1420),
+    [rgw_user.cc:1421-1425](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L1421-L1425)).
+    The load is served from the metadata cache, a missing user included.
+  - `execute_add` makes a new record and stores it through `update`
+    ([rgw_user.cc:1889](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_user.cc#L1889),
+    [rgw_user.cc:1895](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L1895)),
+    whose `store_user` passes `exclusive` as false, for a create as for a modify
+    ([rgw_user.cc:1500](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_user.cc#L1500),
+    [rgw_user.cc:1505](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L1505)),
+    with no old record, and with a version tracker that has read no version.
+- **Trigger:** two creates of one uid that both look before either stores the
+  user; or one create on a gateway whose cache holds the user as missing.
+- **Impact:** both creates answer success, and the later record replaces the
+  first with everything in it. The index objects of the first record's keys and
+  email stay, naming the user, whose record no longer lists them.
+- **Releases:** v19.2.7 and v20.2.4, and ceph main at b2f7fff4efe (2026-12-23);
+  older releases not checked.
+- **rgw-go:** reproduces it on the emulator on both releases (`writeUser`,
+  `internal/op/adminuser.go`), and the first record's access key ids then stay
+  claimed for the user. Plan task F69 makes the create exclusive.
+- **Upstream:** none. On 2026-12-23 searches of the tracker's full text for
+  `store_user exclusive`, `execute_add`, `RGWUser::update` and `concurrent user
+  create`, and of ceph/ceph's pull requests for `store_user exclusive` and
+  `execute_add user`, found no report and no fix. We have filed nothing.
 - **Found:** plan task F66's adversarial review, 2026-12-23.
