@@ -50,7 +50,7 @@ type Server struct {
 // It logs once each key it does not apply.
 func New(spec Spec, h http.Handler) (*Server, error) {
 	s := &Server{
-		spec: spec, handler: withDeadlines(h, spec.RequestTimeout), drain: DrainTimeout, linger: linger{time: lingerTime},
+		spec: spec, handler: withDeadlines(withTrimmedHeader(h), spec.RequestTimeout), drain: DrainTimeout, linger: linger{time: lingerTime},
 	}
 	if hasTLSListener(spec) {
 		cfg, err := TLSConfig(spec)

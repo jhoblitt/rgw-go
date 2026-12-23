@@ -98,3 +98,7 @@ func (l wrappingListener) Accept() (net.Conn, error) {
 	}
 	return l.wrap(c), nil
 }
+
+// TrimHeader is what every request's header goes through before a handler
+// has it.
+func TrimHeader(h http.Header) { trimHeader(h) }

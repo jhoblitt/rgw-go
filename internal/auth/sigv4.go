@@ -367,7 +367,7 @@ func canonicalHeadersV4(rv *requestView, signedHeaders string, insecure bool, ho
 	for _, k := range slices.Sorted(maps.Keys(m)) {
 		if v, _ := rv.header(k); foldedInSignature(asciiLower(k), v) {
 			return "", op.ErrInvalidArgument.WithMessage(asciiLower(k) +
-				" is signed and holds a run of white space, or ends in white space, which its signature does not cover")
+				" is signed and holds a run of white space, which its signature does not cover")
 		}
 		b.WriteString(k)
 		b.WriteByte(':')
