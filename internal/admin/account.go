@@ -85,7 +85,7 @@ func writeAccountInfo(w http.ResponseWriter, r *op.Request, q Request, info meta
 func createAccount(ctx context.Context, w http.ResponseWriter, r *op.Request, q Request) error {
 	fl := &flags{a: q.Args}
 	o := &op.CreateAccount{Params: accountParams(q.Args, fl)}
-	if err := runChecked(ctx, o, r, fl.err); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, fl.err); err != nil {
 		return err
 	}
 	return writeAccountInfo(w, r, q, o.Result)
@@ -97,7 +97,7 @@ func createAccount(ctx context.Context, w http.ResponseWriter, r *op.Request, q 
 func modifyAccount(ctx context.Context, w http.ResponseWriter, r *op.Request, q Request) error {
 	fl := &flags{a: q.Args}
 	o := &op.ModifyAccount{Params: accountParams(q.Args, fl)}
-	if err := runChecked(ctx, o, r, fl.err); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, fl.err); err != nil {
 		return err
 	}
 	return writeAccountInfo(w, r, q, o.Result)
@@ -108,7 +108,7 @@ func modifyAccount(ctx context.Context, w http.ResponseWriter, r *op.Request, q 
 // which reads no email.
 func getAccount(ctx context.Context, w http.ResponseWriter, r *op.Request, q Request) error {
 	o := &op.GetAccountInfo{Params: accountIdentity(q.Args)}
-	if err := op.Run(ctx, o, r); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, nil); err != nil {
 		return err
 	}
 	return writeAccountInfo(w, r, q, o.Result)
@@ -119,7 +119,7 @@ func getAccount(ctx context.Context, w http.ResponseWriter, r *op.Request, q Req
 // which sends no body.
 func deleteAccount(ctx context.Context, w http.ResponseWriter, r *op.Request, q Request) error {
 	o := &op.RemoveAccount{Params: accountIdentity(q.Args)}
-	if err := op.Run(ctx, o, r); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, nil); err != nil {
 		return err
 	}
 	WriteEmpty(w, r, http.StatusOK)
@@ -155,7 +155,7 @@ func setAccountQuota(ctx context.Context, w http.ResponseWriter, r *op.Request, 
 		fl.err = op.ErrInvalidArgument
 	}
 	o := &op.ModifyAccount{Params: p}
-	if err := runChecked(ctx, o, r, fl.err); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, fl.err); err != nil {
 		return err
 	}
 	return writeAccountInfo(w, r, q, o.Result)

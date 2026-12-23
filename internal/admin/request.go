@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/rgwtext"
 	"github.com/jhoblitt/rgw-go/internal/strptime"
@@ -33,6 +34,20 @@ type Args struct {
 	// so the op it chooses rests on an order no signature covers; rgw-go
 	// keeps the set and chooses from that (docs/differences.md).
 	subs uint
+	// refusal is the first argument a reader refused, which runChecked
+	// answers. The Args of one request share it, so a handler that drops what
+	// a reader tells it is refused all the same.
+	refusal *refusal
+}
+
+// refusal is why an argument is refused, nil when none is.
+type refusal struct{ err *op.Error }
+
+// refuse records msg as the refusal, unless one is recorded.
+func (a Args) refuse(msg string) {
+	if a.refusal.err == nil {
+		a.refusal.err = op.ErrInvalidArgument.WithMessage(msg)
+	}
 }
 
 // adminSubResources are the names RGWHTTPArgs::append takes as admin
@@ -52,14 +67,22 @@ var _ [bits.UintSize - len(adminSubResources)]struct{}
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_common.cc#L848-L898 at v19.2.6):
 // each "&"-separated pair is url-decoded whole as a query, so '+' is a
 // space and an escaped '=' separates, then split at its first '='; a name
-// holding "X-Amz-" has every byte but its dashes lowercased.
+// holding "X-Amz-" has every byte but its dashes lowercased. A pair that does
+// not decode is refused: radosgw reads on without its name, or with its value
+// cut short (docs/differences.md, "An admin argument that does not decode, or
+// that names no one user or bucket, is refused").
 func ParseArgs(rawQuery string) Args {
-	a := Args{vals: map[string]string{}, sys: map[string]string{}}
+	a := Args{vals: map[string]string{}, sys: map[string]string{}, refusal: &refusal{}}
 	if rawQuery == "" {
 		return a
 	}
 	for pair := range strings.SplitSeq(strings.TrimPrefix(rawQuery, "?"), "&") {
-		name, val, _ := strings.Cut(rgwtext.URLDecode(pair, true), "=")
+		text, ok := rgwtext.URLDecodeOK(pair, true)
+		if !ok {
+			raw, _, _ := strings.Cut(pair, "=")
+			a.refuse(undecodable(raw))
+		}
+		name, val, _ := strings.Cut(text, "=")
 		if strings.Contains(name, "X-Amz-") {
 			name = lowerASCII(name)
 		}
@@ -73,6 +96,18 @@ func ParseArgs(rawQuery string) Args {
 		}
 	}
 	return a
+}
+
+// undecodable is the message for the argument name, whose text is the client's
+// and is quoted only when it can be one of an admin argument's names.
+func undecodable(name string) string {
+	other := func(r rune) bool {
+		return (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '-' && r != '_'
+	}
+	if name == "" || len(name) > 64 || strings.ContainsFunc(name, other) {
+		return "an argument's name does not decode"
+	}
+	return "the argument " + name + " does not decode"
 }
 
 // Has is RGWHTTPArgs::exists.
@@ -92,12 +127,45 @@ func (a Args) Get(name string) (string, bool) {
 // "%2B" becomes a space
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest.cc#L854-L871 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L859-L876 at v20.2.4).
+// A value the second decoding empties or cuts short is refused.
 func (a Args) String(name, def string) (v string, present bool) {
 	v, ok := a.vals[name]
 	if !ok {
 		return def, false
 	}
-	return rgwtext.URLDecode(v, true), true
+	text, ok := rgwtext.URLDecodeOK(v, true)
+	if !ok {
+		a.refuse(undecodable(name))
+	}
+	return text, true
+}
+
+// Selector is String for an argument that, absent, selects everything: every
+// user, every bucket, no filter. One that is present and empty selects nothing
+// and is refused, where radosgw reads it as absent.
+func (a Args) Selector(name string) string {
+	a.refuseEmpty(name)
+	v, _ := a.String(name, "")
+	return v
+}
+
+// UserSelector is Selector for an argument that names a user, which is empty
+// when the user it parses to is: "$" and "$$" have no tenant, no namespace and
+// no id, so their string form names every user as "" does.
+func (a Args) UserSelector(name string) string {
+	v, ok := a.String(name, "")
+	if ok && meta.ParseUserID(v).String() == "" {
+		a.refuse("the argument " + name + " names no user")
+	}
+	return v
+}
+
+// refuseEmpty refuses the argument when it is present and empty, "name" and
+// "name=" alike.
+func (a Args) refuseEmpty(name string) {
+	if v, ok := a.vals[name]; ok && v == "" {
+		a.refuse("the argument " + name + " is empty")
+	}
 }
 
 // Bool is RESTArgs::get_bool
@@ -190,7 +258,7 @@ var nameArgs = []string{
 // and librados's C++ API takes the name whole (docs/differences.md).
 func (a Args) RefuseNUL() error {
 	for _, name := range nameArgs {
-		if v, _ := a.String(name, ""); strings.IndexByte(v, 0) >= 0 {
+		if strings.IndexByte(rgwtext.URLDecode(a.vals[name], true), 0) >= 0 {
 			return fmt.Errorf("%w: a NUL in %s", op.ErrInvalidArgument, name)
 		}
 	}

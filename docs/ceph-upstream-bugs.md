@@ -11396,7 +11396,7 @@ Every new entry adds its row to this table, in document order.
 ## An admin argument the second decoding empties counts as absent
 
 - **Kind:** defect, possibly security-relevant, found by us. Unreproduced on
-  radosgw: derived from the source, and seen on rgw-go, which mirrors it.
+  radosgw: derived from the source, and seen on rgw-go, which mirrored it.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - `url_decode` returns an empty string for a `%` that two hex digits do not
     follow, and drops a `%` with fewer than two bytes after it and all that
@@ -11456,11 +11456,13 @@ Every new entry adds its row to this table, in document order.
   argument a second time"), so there a `uid` names every user only
   when the query's decoding loses it or when it is sent as nothing, `$` or
   `$$`; `from_str`, `to_str` and the usage trim are unchanged.
-- **rgw-go:** mirrors it (`URLDecode`, `internal/rgwtext/urldecode.go`;
-  `ParseUserID` and `UserID.String`, `internal/meta/user_id.go`;
-  `usageScope` and `TrimUsage.Execute`, `internal/op/adminusage.go`;
-  `SetBucketQuota.Execute`, `internal/op/adminbucket.go`). Phase 2 task F63
-  refuses such an argument.
+- **rgw-go:** does not reproduce it. Each admin route answers 400
+  InvalidArgument for an argument either decoding empties or cuts short, and
+  for a `uid` that parses to no user where an absent one would mean every
+  user (`ParseArgs`, `String` and `UserSelector`,
+  `internal/admin/request.go`; `runChecked`, `internal/admin/user.go`;
+  `docs/differences.md`, "An admin argument that does not decode, or that
+  names no one user or bucket, is refused"). It did until phase 2 task F63.
 - **Upstream:** none. A prior-art search on 2026-12-22 of the tracker's full
   text and of ceph/ceph's pull requests, for `get_string`, `url_decode`,
   `RGWOp_Usage_Delete`, `trim_all_usage`, `rgw_rest_usage` and "usage trim"

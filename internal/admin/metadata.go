@@ -76,7 +76,7 @@ func getMetadataMyself(ctx context.Context, w http.ResponseWriter, r *op.Request
 func serveMetadataGet(ctx context.Context, w http.ResponseWriter, r *op.Request, q Request, framed string) error {
 	o := &op.GetMetadata{}
 	o.Section, o.Key = splitMetadataKey(framed)
-	if err := op.Run(ctx, o, r); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, nil); err != nil {
 		return err
 	}
 	rel := r.Env.Zone.Release()
@@ -123,7 +123,7 @@ func listMetadata(ctx context.Context, w http.ResponseWriter, r *op.Request, q R
 		}
 		o.MaxEntries = uint64(uint32(n)) //nolint:gosec // radosgw casts the int to unsigned
 	}
-	if err := runChecked(ctx, o, r, argErr); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, argErr); err != nil {
 		return err
 	}
 	return WriteDumped(w, r, q, func(f formatter.Formatter) { dumpMetadataKeys(f, o) })
@@ -242,7 +242,7 @@ func setMetadata(ctx context.Context, w http.ResponseWriter, r *op.Request, q Re
 	o := &metadataPut{PutMetadata: &op.PutMetadata{}}
 	o.Section, o.Key = splitMetadataKey(frameMetadataKey(q, key))
 	o.updateType, o.hasType = q.Args.Get("update-type")
-	err := op.Run(ctx, o, r)
+	err := runChecked(ctx, o, r, q.Args, nil)
 	if o.ran {
 		s3.SetHeader(w.Header(), "RGWX_UPDATE_VERSION", "ver:"+strconv.FormatUint(o.OnDisk.Ver, 10)+",tag:"+o.OnDisk.Tag)
 	}
@@ -266,7 +266,7 @@ func removeMetadata(ctx context.Context, w http.ResponseWriter, r *op.Request, q
 	key, _ := q.Args.Get("key")
 	o := &op.RemoveMetadata{}
 	o.Section, o.Key = splitMetadataKey(frameMetadataKey(q, key))
-	if err := op.Run(ctx, o, r); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, nil); err != nil {
 		return err
 	}
 	WriteEmpty(w, r, http.StatusOK)

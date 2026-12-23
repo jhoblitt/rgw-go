@@ -19,7 +19,7 @@ func infoHandlers() map[string]HandlerFunc {
 
 func getInfo(ctx context.Context, w http.ResponseWriter, r *op.Request, q Request) error {
 	o := op.NewGetInfo()
-	if err := op.Run(ctx, o, r); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, nil); err != nil {
 		return err
 	}
 	// RGWOp_Info_Get::execute
@@ -42,7 +42,7 @@ func getInfo(ctx context.Context, w http.ResponseWriter, r *op.Request, q Reques
 
 func getZoneConfig(ctx context.Context, w http.ResponseWriter, r *op.Request, q Request) error {
 	o := op.NewGetZoneConfig()
-	if err := op.Run(ctx, o, r); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, nil); err != nil {
 		return err
 	}
 	// RGWOp_ZoneConfig_Get::send_response

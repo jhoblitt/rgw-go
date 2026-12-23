@@ -25,15 +25,14 @@ func newUsageHandlers() map[string]HandlerFunc {
 	}
 }
 
-// usageArgs are the arguments both usage ops read with RESTArgs::get_string
+// usageArgs are the arguments both usage ops read with RESTArgs::get_string,
+// a uid that names no user and an empty bucket refused
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_usage.cc#L38-L40
 // and
 // https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_usage.cc#L91-L93).
 func usageArgs(a Args) (uid, bucket, tenant string) {
-	uid, _ = a.String("uid", "")
-	bucket, _ = a.String("bucket", "")
 	tenant, _ = a.String("tenant", "")
-	return uid, bucket, tenant
+	return a.UserSelector("uid"), a.Selector("bucket"), tenant
 }
 
 // getUsage is RGWOp_Usage_Get::execute's argument handling
@@ -54,7 +53,7 @@ func getUsage(ctx context.Context, w http.ResponseWriter, r *op.Request, q Reque
 	o.End = epochArg(a, "end", math.MaxUint64)
 	o.ShowEntries = boolArg(a, "show-entries", true)
 	o.ShowSummary = boolArg(a, "show-summary", true)
-	if cats, _ := a.String("categories", ""); cats != "" {
+	if cats := a.Selector("categories"); cats != "" {
 		o.Categories = map[string]bool{}
 		for _, c := range strings.FieldsFunc(cats, func(r rune) bool { return strings.ContainsRune(";,= \t", r) }) {
 			o.Categories[c] = true
@@ -67,7 +66,7 @@ func getUsage(ctx context.Context, w http.ResponseWriter, r *op.Request, q Reque
 		d.page(recs)
 		return body.flush()
 	}
-	if err := op.Run(ctx, o, r); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, nil); err != nil {
 		return err
 	}
 	d.close()
@@ -77,6 +76,7 @@ func getUsage(ctx context.Context, w http.ResponseWriter, r *op.Request, q Reque
 // epochArg is RESTArgs::get_epoch as the usage show calls it, unchecked,
 // with a date it cannot parse read as def.
 func epochArg(a Args, name string, def uint64) uint64 {
+	a.refuseEmpty(name)
 	v, _, err := a.Epoch(name, def)
 	if err != nil {
 		return def
@@ -86,9 +86,9 @@ func epochArg(a Args, name string, def uint64) uint64 {
 
 // trimUsage is RGWOp_Usage_Delete::execute's argument handling
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_usage.cc#L85-L121)
-// and its empty 200. A date get_epoch cannot parse is InvalidArgument,
-// after the cap check (docs/differences.md); the unchecked get_bool reads
-// remove-all as false when it cannot parse it.
+// and its empty 200. A date get_epoch cannot parse and a remove-all other
+// than true or false are InvalidArgument, after the cap check
+// (docs/differences.md).
 func trimUsage(ctx context.Context, w http.ResponseWriter, r *op.Request, q Request) error {
 	a := q.Args
 	o := &op.TrimUsage{}
@@ -99,13 +99,15 @@ func trimUsage(ctx context.Context, w http.ResponseWriter, r *op.Request, q Requ
 		def  uint64
 		v    *uint64
 	}{{"start", 0, &o.Start}, {"end", math.MaxUint64, &o.End}} {
+		a.refuseEmpty(d.name)
 		var err error
 		if *d.v, _, err = a.Epoch(d.name, d.def); err != nil && argErr == nil {
 			argErr = fmt.Errorf("%w: %s is not a date", err, d.name)
 		}
 	}
-	o.RemoveAll = boolArg(a, "remove-all", false)
-	if err := runChecked(ctx, o, r, argErr); err != nil {
+	fl := &flags{a: a, err: argErr}
+	o.RemoveAll = fl.destructive("remove-all")
+	if err := runChecked(ctx, o, r, q.Args, fl.err); err != nil {
 		return err
 	}
 	WriteEmpty(w, r, http.StatusOK)

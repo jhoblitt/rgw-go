@@ -59,7 +59,7 @@ func getRateLimitInfo(ctx context.Context, w http.ResponseWriter, r *op.Request,
 	o.Tenant, _ = a.String("tenant", "")
 	var argErr error
 	o.Global, _, argErr = trueOrFalse(a, "global")
-	if err := runChecked(ctx, o, r, argErr); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, argErr); err != nil {
 		return err
 	}
 	rel := r.Env.Zone.Release()
@@ -129,7 +129,7 @@ func putRateLimitInfo(ctx context.Context, w http.ResponseWriter, r *op.Request,
 	if argErr == nil {
 		argErr = err
 	}
-	if err := runChecked(ctx, o, r, argErr); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, argErr); err != nil {
 		return err
 	}
 	WriteEmpty(w, r, http.StatusOK)

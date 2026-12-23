@@ -38,7 +38,7 @@ func listUser(ctx context.Context, w http.ResponseWriter, r *op.Request, q Reque
 		o.MaxEntries = v
 	}
 	o.Marker, _ = q.Args.String("marker", "")
-	if err := op.Run(ctx, o, r); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, nil); err != nil {
 		return err
 	}
 	return WriteBody(w, r, q, func(f formatter.Formatter) { dumpUserList(f, o) })
@@ -121,9 +121,13 @@ type refused struct {
 
 func (o refused) Execute(context.Context, *op.Request) error { return o.argErr }
 
-// runChecked is op.Run, answering argErr in place of o's execution when it
-// is not nil.
-func runChecked(ctx context.Context, o op.Op, r *op.Request, argErr error) error {
+// runChecked is op.Run for every admin route. In place of o's execution it
+// answers the argument a's readers refused, or else argErr when it is not nil,
+// so either is told only to a caller o's permission check lets through.
+func runChecked(ctx context.Context, o op.Op, r *op.Request, a Args, argErr error) error {
+	if a.refusal != nil && a.refusal.err != nil {
+		argErr = a.refusal.err
+	}
 	if argErr != nil {
 		o = refused{Op: o, argErr: argErr}
 	}
@@ -170,7 +174,7 @@ func createUser(ctx context.Context, w http.ResponseWriter, r *op.Request, q Req
 	o.PlacementTags = placementTags(a)
 	o.AccountID, _ = a.String("account-id", "")
 	o.Path, _ = a.String("path", "")
-	if err := runChecked(ctx, o, r, fl.err); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, fl.err); err != nil {
 		return err
 	}
 	rel := r.Env.Zone.Release()
@@ -204,7 +208,7 @@ func modifyUser(ctx context.Context, w http.ResponseWriter, r *op.Request, q Req
 	o.PlacementTags = placementTags(a)
 	o.AccountID, _ = a.String("account-id", "")
 	o.Path, _ = a.String("path", "")
-	if err := runChecked(ctx, o, r, fl.err); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, fl.err); err != nil {
 		return err
 	}
 	rel := r.Env.Zone.Release()
@@ -222,7 +226,7 @@ func getUserInfo(ctx context.Context, w http.ResponseWriter, r *op.Request, q Re
 	o.AccessKey, _ = a.String("access-key", "")
 	o.FetchStats = boolArg(a, "stats", false)
 	o.SyncStats = boolArg(a, "sync", false)
-	if err := op.Run(ctx, o, r); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, nil); err != nil {
 		return err
 	}
 	rel := r.Env.Zone.Release()
@@ -238,8 +242,8 @@ func removeUser(ctx context.Context, w http.ResponseWriter, r *op.Request, q Req
 	uid, _ := q.Args.String("uid", "")
 	o.UID = meta.ParseUserID(uid)
 	fl := &flags{a: q.Args}
-	o.PurgeData = fl.get("purge-data", false)
-	if err := runChecked(ctx, o, r, fl.err); err != nil {
+	o.PurgeData = fl.destructive("purge-data")
+	if err := runChecked(ctx, o, r, q.Args, fl.err); err != nil {
 		return err
 	}
 	WriteEmpty(w, r, http.StatusOK)
@@ -273,13 +277,16 @@ func opMask(a Args) *uint32 {
 // (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rest_user.cc#L254-L263 at v20.2.4).
 func placement(a Args, rel denc.Release) *meta.PlacementRule {
 	s, _ := a.String("default-placement", "")
-	if s == "" {
-		return nil
-	}
 	if rel < denc.Tentacle {
+		if s == "" {
+			return nil
+		}
 		return new(meta.ParsePlacementRule(s))
 	}
 	sc, _ := a.String("default-storage-class", "")
+	if s == "" {
+		return nil
+	}
 	return &meta.PlacementRule{Name: s, StorageClass: sc}
 }
 

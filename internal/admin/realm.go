@@ -40,7 +40,7 @@ func getRealm(ctx context.Context, w http.ResponseWriter, r *op.Request, q Reque
 	o := &op.GetRealm{}
 	o.ID, _ = q.Args.String("id", "")
 	o.RealmName, _ = q.Args.String("name", "")
-	if err := op.Run(ctx, o, r); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, nil); err != nil {
 		return err
 	}
 	rel := r.Env.Zone.Release()
@@ -56,7 +56,7 @@ func getRealm(ctx context.Context, w http.ResponseWriter, r *op.Request, q Reque
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rest_realm.cc#L334-L350 at v19.2.6).
 func listRealms(ctx context.Context, w http.ResponseWriter, r *op.Request, q Request) error {
 	o := &op.ListRealms{}
-	if err := op.Run(ctx, o, r); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, nil); err != nil {
 		return err
 	}
 	return WriteTyped(w, r, q, realmContentType, func(f formatter.Formatter) {
@@ -107,7 +107,7 @@ func getPeriod(ctx context.Context, w http.ResponseWriter, r *op.Request, q Requ
 	o.RealmID, _ = q.Args.String("realm_id", "")
 	o.PeriodID, _ = q.Args.String("period_id", "")
 	o.Epoch, _, _ = q.Args.Uint32("epoch", 0) //nolint:errcheck // radosgw ignores get_uint32's result
-	if err := op.Run(ctx, o, r); err != nil {
+	if err := runChecked(ctx, o, r, q.Args, nil); err != nil {
 		return err
 	}
 	rel := r.Env.Zone.Release()
