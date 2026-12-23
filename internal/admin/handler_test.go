@@ -29,6 +29,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 	"github.com/jhoblitt/rgw-go/internal/vhost"
 )
 
@@ -40,7 +41,7 @@ const (
 
 // fixture is one admin handler over a memstore with two users, admin with
 // every admin cap and nocaps with none, behind an authenticator that takes
-// the user from X-Test-User.
+// the user from X-Test-User. A storeless spec's has no memstore and so no user.
 type fixture struct {
 	store   *memstore.Store
 	env     *op.Env
@@ -75,7 +76,25 @@ func newFixtureWith(rel denc.Release, cfg admin.Config, params func(*meta.ZonePa
 		PlacementPools: map[string]meta.ZonePlacementInfo{"default-placement": pools},
 	}
 	params(&zone)
-	fx.store = memstore.New(memstore.Config{Release: rel, Params: zone})
+	fx.env = &op.Env{Metrics: fx.metrics, HostID: hostID, ClusterID: fsid}
+	if !storeless.Current() {
+		fx.addStore(memstore.Config{Release: rel, Params: zone})
+	}
+	if cfg.Prefix == "" {
+		cfg.Prefix = "admin"
+	}
+	cfg.TransIDSuffix = op.TransIDSuffix(4107, "z1")
+	cfg.ServerHeader = "Ceph Object Gateway (squid)"
+	fx.handler = admin.NewHandler(fx.env, s3.AuthenticatorFunc(fx.authenticate), cfg)
+	fx.server = httptest.NewServer(fx.handler)
+	DeferCleanup(fx.server.Close)
+	return fx
+}
+
+// addStore gives fx a memstore of cfg with the two users.
+func (fx *fixture) addStore(cfg memstore.Config) {
+	GinkgoHelper()
+	fx.store = memstore.New(cfg)
 	for _, u := range []struct{ id, caps string }{
 		{"admin", "info=read;zone=read;users=*;buckets=*;usage=read;metadata=*;accounts=*"},
 		{"nocaps", ""},
@@ -87,21 +106,9 @@ func newFixtureWith(rel denc.Release, cfg admin.Config, params func(*meta.ZonePa
 		}
 		fx.store.AddUser(info)
 	}
-	fx.env = &op.Env{
-		Zone: fx.store, Users: fx.store, Accounts: fx.store, Buckets: fx.store, Objects: fx.store,
-		Multipart: fx.store, Stats: fx.store, BucketAdmin: fx.store, Metadata: fx.store,
-		Usage: fx.store, Metrics: fx.metrics, HostID: hostID, ClusterID: fsid,
-		Realms: fx.store,
-	}
-	if cfg.Prefix == "" {
-		cfg.Prefix = "admin"
-	}
-	cfg.TransIDSuffix = op.TransIDSuffix(4107, "z1")
-	cfg.ServerHeader = "Ceph Object Gateway (squid)"
-	fx.handler = admin.NewHandler(fx.env, s3.AuthenticatorFunc(fx.authenticate), cfg)
-	fx.server = httptest.NewServer(fx.handler)
-	DeferCleanup(fx.server.Close)
-	return fx
+	fx.env.Zone, fx.env.Users, fx.env.Accounts, fx.env.Buckets = fx.store, fx.store, fx.store, fx.store
+	fx.env.Objects, fx.env.Multipart, fx.env.Stats, fx.env.BucketAdmin = fx.store, fx.store, fx.store, fx.store
+	fx.env.Metadata, fx.env.Usage, fx.env.Realms = fx.store, fx.store, fx.store
 }
 
 // authenticate resolves X-Test-User as auth's identity does; X-Test-Body
@@ -283,7 +290,7 @@ var _ = Describe("admin handler", func() {
 		Expect(fx.request(http.MethodPost, "/admin/realm/period", "admin").StatusCode).To(Equal(405))
 		Expect(fx.request(http.MethodHead, "/admin/info", "admin").StatusCode).To(Equal(405))
 	})
-	It("answers 400 InvalidRequest in JSON for a NUL in the path, which preprocess refuses first", func() {
+	It("answers 400 InvalidRequest in JSON for a NUL in the path, which preprocess refuses first", storeless.Spec, func() {
 		res := fx.get("/admin/info%00?format=xml", "admin")
 		Expect(res.StatusCode).To(Equal(400))
 		Expect(res.Header.Get("Content-Type")).To(Equal("application/json"))
@@ -590,7 +597,7 @@ var _ = Describe("admin handler", func() {
 			Expect(logs.String()).NotTo(ContainSubstring(secret))
 		})
 	})
-	It("panics on a route name Dispatch never yields", func() {
+	It("panics on a route name Dispatch never yields", storeless.Spec, func() {
 		Expect(func() {
 			fx.handler.Register("sync_bucket", func(context.Context, http.ResponseWriter, *op.Request, admin.Request) error { return nil })
 		}).To(PanicWith(ContainSubstring("sync_bucket")))
@@ -626,7 +633,7 @@ var _ = Describe("admin handler", func() {
 			}
 		},
 		Entry("under the website API, /admin/info", true, http.StatusOK),
-		Entry("without it, /admin.web/info, which is under no admin resource", false, http.StatusMethodNotAllowed),
+		Entry("without it, /admin.web/info, which is under no admin resource", storeless.Spec, false, http.StatusMethodNotAllowed),
 	)
 	It("serves under a nested rgw_admin_entry", func() {
 		fx = newFixture(admin.Config{Prefix: "a/b"})
