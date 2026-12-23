@@ -14,11 +14,27 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 )
 
+const movedTo = "RGW00000000000000001"
+
 // unlinkBy is POST /admin/bucket of b for uid through st.
 func (f *removalFixture) unlinkBy(ctx context.Context, st *driver.Store, uid string) error {
 	u := op.NewUnlinkBucket()
 	u.UID, u.Bucket = meta.UserID{ID: uid}, "b"
 	return f.run(ctx, st.Env(), u)
+}
+
+// moveBob is bob's move into the account through s.
+func (f *removalFixture) moveBob(ctx context.Context) error {
+	m := op.NewModifyUser()
+	m.UID, m.AccountID = meta.UserID{ID: "bob"}, movedTo
+	return f.run(ctx, f.s.Env(), m)
+}
+
+func (f *removalFixture) createAccount(ctx context.Context) {
+	GinkgoHelper()
+	a := meta.NewAccountInfo()
+	a.ID, a.Name = movedTo, "acme"
+	Expect(f.s.PutAccount(ctx, &op.AccountRecord{Info: a}, nil, op.PutAccountOptions{Exclusive: true})).To(Succeed())
 }
 
 // missedCreate leaves s's cache holding the absence of b, which other creates.
@@ -179,6 +195,84 @@ var _ = Describe("an unlink through a gateway whose cache is stale", func() {
 				rec := f.create(ctx, 0)
 				ep, instance := f.readsOf(rec, func() { Expect(f.unlinkBy(ctx, f.s, "alice")).To(Succeed()) })
 				Expect([]int{ep, instance}).To(Equal([]int{1, 1}))
+			})
+		})
+	}
+})
+
+var _ = Describe("a user's move into an account through a gateway whose cache is stale", func() {
+	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
+		Context(fmt.Sprintf("on %v", rel), func() {
+			var (
+				f   *removalFixture
+				rec *op.BucketRecord
+			)
+			BeforeEach(func(ctx SpecContext) {
+				f = newRemovalFixture(ctx, rel)
+				f.createAccount(ctx)
+				rec = f.create(ctx, 0)
+			})
+			adopted := func(ctx context.Context) {
+				GinkgoHelper()
+				instance, ep, lists := f.owners(ctx)
+				Expect([]string{instance, ep}).To(Equal([]string{movedTo, movedTo}))
+				Expect(lists).To(BeEmpty())
+				ents, _, _, err := f.other.ListUserBuckets(ctx, meta.AccountOwner(movedTo), "", 10)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(ents).To(ConsistOf(HaveField("Bucket.Name", "b")))
+			}
+			for what, given := range map[string]struct {
+				give func(ctx context.Context)
+				// reads are the objects a move that cannot read them fails for.
+				reads func() []string
+			}{
+				"linked to the user": {
+					give:  func(ctx context.Context) { Expect(f.link(ctx, "bob", "b", "")).To(Succeed()) },
+					reads: func() []string { return []string{rec.Info.Bucket.InstanceOID()} },
+				},
+				"linked to the user, whose list names it without its id": {
+					give: func(ctx context.Context) {
+						Expect(f.link(ctx, "bob", "b", "")).To(Succeed())
+						Expect(f.other.LinkBucketForTest(ctx, bobOwner, meta.BucketID{Name: "b"})).To(Succeed())
+					},
+					reads: func() []string { return []string{"b", rec.Info.Bucket.InstanceOID()} },
+				},
+				"half moved by an adoption that stopped before the entry point": {
+					give: func(ctx context.Context) {
+						Expect(f.link(ctx, "bob", "b", "")).To(Succeed())
+						cur, err := f.other.GetBucketUncached(ctx, "", "b")
+						Expect(err).NotTo(HaveOccurred())
+						Expect(f.stopped(3, func() { Expect(f.other.ChownBucket(ctx, cur, meta.AccountOwner(movedTo), "acme")).NotTo(Succeed()) })).To(BeTrue())
+						Expect(f.lists()).To(BeEmpty())
+						Expect(f.entryPoint(ctx).Owner).To(Equal(bobOwner))
+					},
+					reads: func() []string { return []string{"b", rec.Info.Bucket.InstanceOID()} },
+				},
+			} {
+				It("takes along a bucket just "+what, func(ctx SpecContext) {
+					f.missed(ctx, func() { given.give(ctx) })
+					Expect(f.moveBob(ctx)).To(Succeed())
+					adopted(ctx)
+				})
+
+				It("fails when it cannot read past the cache a bucket just "+what, func(ctx SpecContext) {
+					f.missed(ctx, func() { given.give(ctx) })
+					for _, oid := range given.reads() {
+						f.c.FailNextRead(rookMetaPool, rookRoot, oid, syscall.EIO)
+						Expect(f.moveBob(ctx)).NotTo(Succeed(), oid)
+						Expect(f.entryPoint(ctx).Owner).To(Equal(bobOwner), oid)
+					}
+					Expect(f.moveBob(ctx)).To(Succeed())
+					adopted(ctx)
+				})
+			}
+
+			It("takes along a bucket made since the gateway cached its absence", func(ctx SpecContext) {
+				Expect(f.s.DeleteBucket(ctx, rec)).To(Succeed())
+				f.missedCreate(ctx, bobOwner)
+				Expect(f.other.LinkBucketForTest(ctx, bobOwner, meta.BucketID{Name: "b"})).To(Succeed())
+				Expect(f.moveBob(ctx)).To(Succeed())
+				adopted(ctx)
 			})
 		})
 	}

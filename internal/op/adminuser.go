@@ -812,9 +812,12 @@ func suspendBuckets(ctx context.Context, env *Env, uid meta.UserID, suspended bo
 //
 // A chown an earlier adoption stopped in has the bucket in the account's list
 // alone once it took it off uid's, with the entry point still naming uid. So
-// the account's list is read too, each of its buckets through the store's cache
-// as nothing rests on a record the cache kept, and a bucket whose entry point
-// names uid is chowned again, which finishes it.
+// the account's list is read too, and a bucket whose entry point names uid is
+// chowned again, which finishes it.
+//
+// Every bucket is read past the store's cache, which can still name another
+// owner of one just given to uid: uid has left for the account once the move is
+// done, so a bucket skipped here is adopted by no retry.
 func adoptBuckets(ctx context.Context, env *Env, uid meta.UserID, accountID string) error {
 	acct, err := env.Accounts.GetAccount(ctx, accountID)
 	if err != nil {
@@ -848,7 +851,7 @@ func adoptBuckets(ctx context.Context, env *Env, uid meta.UserID, accountID stri
 	user := meta.UserOwner(uid)
 	return eachOwnerBucket(ctx, env, owner, func(ents []meta.BucketEnt) error {
 		for i := range ents {
-			rec, err := env.Buckets.GetBucket(ctx, ents[i].Bucket.Tenant, ents[i].Bucket.Name)
+			rec, err := env.Buckets.GetBucketUncached(ctx, ents[i].Bucket.Tenant, ents[i].Bucket.Name)
 			if err == nil && rec.EntryPoint.Owner.String() == user.String() {
 				rec.Info.Owner = user
 				err = env.BucketAdmin.ChownBucket(ctx, rec, owner, acct.Info.Name)
@@ -885,9 +888,9 @@ func loadListedBucket(ctx context.Context, env *Env, uid meta.UserID, b meta.Buc
 	var rec *BucketRecord
 	var err error
 	if b.ID != "" {
-		rec, err = env.Buckets.GetBucketInstance(ctx, b)
+		rec, err = env.Buckets.GetBucketInstanceUncached(ctx, b)
 	} else {
-		rec, err = env.Buckets.GetBucket(ctx, b.Tenant, b.Name)
+		rec, err = env.Buckets.GetBucketUncached(ctx, b.Tenant, b.Name)
 	}
 	if err != nil {
 		return nil, err

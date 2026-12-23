@@ -1599,7 +1599,10 @@ review and verified against the tree.
     instance the owner's list entry names by its id, or, for an entry that
     carries no id, the bucket its name loads, as radosgw's `load_bucket`
     loads them (`rgw_sal_rados.cc:616-629` at v19.2.6, `:636-647` at
-    v20.2.4), and skips one that is gone or that another owner holds. Each
+    v20.2.4), and skips one that is gone or that another owner holds. It reads
+    them, and the account's own, past the metadata cache, which can still name
+    another owner of a bucket just linked to the user: no later request adopts
+    a bucket the move skipped. Each
     chown round then reads the bucket by its name and skips it when the
     name now loads another instance than the one loaded, or that instance
     under another owner than at the load; it writes the entry point under
