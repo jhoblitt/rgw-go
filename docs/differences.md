@@ -18787,10 +18787,17 @@ the correct S3 result, in RADOS state radosgw reads as its own.
     the worker's context has ended, its unlock between buckets and before a
     bucket's pass is bounded at 5 s too. A step that fails, or a bound
     running out, records nothing and leaves the entry processing, as a
-    gateway that dies leaves it, and a lock or unlock left in flight leaves
-    the shard locked until `rgw_lc_lock_max_time`, 90 s by default, lapses
-    it, while radosgw's `guard_lc_modify` gives up on a locked shard after
-    50 s and fails the lifecycle configuration put or delete
+    gateway that dies leaves it. A lock whose outcome the worker does not
+    learn, given up on at the stop or at its bound, or timed out under
+    `rados_osd_op_timeout`, may still land, so the worker follows it with an
+    unlock under its own cookie (`lcShard.tryLock`). radosgw waits for its
+    lock's reply, so at that option's default, no timeout, it has none to
+    follow; with a timeout set, it returns without unlocking a lock that
+    timed out (docs/ceph-upstream-bugs.md, "[radosgw's lifecycle worker leaves a shard locked when its lock times out but lands](ceph-upstream-bugs.md#radosgws-lifecycle-worker-leaves-a-shard-locked-when-its-lock-times-out-but-lands)").
+    An unlock that never lands leaves the shard locked until
+    `rgw_lc_lock_max_time`, 90 s by default, lapses it, while radosgw's
+    `guard_lc_modify` gives up on a locked shard after 50 s and fails the
+    lifecycle configuration put or delete
     ([rgw_lc.cc:2584-2634](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L2584-L2634), [rgw_lc.cc:2651-2701](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L2651-L2701)). radosgw records nothing:
     once it is told to stop, its work queues stop, the bucket pass's next
     drain of its work pool never returns, and the process is killed after

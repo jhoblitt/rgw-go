@@ -183,12 +183,19 @@ func (p lcClientPool) Write(ctx context.Context, oid string, op *radosclient.Wri
 // as read: before runs ahead of the op, given its context, after once it
 // has run, and hangs reports whether it hangs. A hung read or write models
 // goceph's async op on a PG that is unavailable: it waits for ctx's end and
-// abandons the op. A hung LockExclusive or Unlock models go-ceph's
-// synchronous call: it waits until release, whatever ctx does.
+// abandons the op, which never lands. late reports whether a write's op
+// outlasts ctx and lands all the same, as one sent to the OSD does, and
+// timedOut whether it lands but answers ETIMEDOUT, as one the OSD applies
+// after rados_osd_op_timeout does. A hung
+// LockExclusive or Unlock models go-ceph's synchronous call: it waits until
+// release, whatever ctx does.
 type lcHookFns struct {
 	before func(ctx context.Context, calls []string)
 	after  func(calls []string)
 	hangs  func(calls []string) bool
+	late   func(calls []string) bool
+
+	timedOut func(calls []string) bool
 }
 
 type lcHooks struct {
@@ -263,6 +270,19 @@ func (p lcHookPool) Write(ctx context.Context, oid string, op *radosclient.Write
 	if p.h.at(ctx, calls) {
 		<-ctx.Done()
 		return 0, ctx.Err()
+	}
+	if late := p.h.get().late; late != nil && late(calls) {
+		<-ctx.Done()
+		if _, err := p.Pool.Write(context.WithoutCancel(ctx), oid, op, f); err != nil {
+			return 0, err
+		}
+		return 0, ctx.Err()
+	}
+	if timedOut := p.h.get().timedOut; timedOut != nil && timedOut(calls) {
+		if _, err := p.Pool.Write(ctx, oid, op, f); err != nil {
+			return 0, err
+		}
+		return 0, &radosclient.Error{Errno: int32(syscall.ETIMEDOUT), Op: "write"}
 	}
 	v, err := p.Pool.Write(ctx, oid, op, f)
 	p.h.done(calls)
@@ -1295,6 +1315,103 @@ var _ = Describe("the lifecycle worker", func() {
 					hooks.set(lcHookFns{})
 					Expect(entryOf(":k:1")).To(Equal(rgwcls.LCEntry{Bucket: ":k:1", StartTime: now(), Status: rgwcls.LCStatusProcessing}))
 				})
+
+				isLock := func(calls []string) bool { return slices.Contains(calls, "lock.lock") }
+
+				It("releases the lock of its pass that lands after the stop", func(ctx SpecContext) {
+					actx, cancel := context.WithCancel(ctx)
+					defer cancel()
+					hooks.set(lcHookFns{
+						before: func(_ context.Context, calls []string) {
+							if isLock(calls) {
+								cancel()
+							}
+						},
+						late: isLock,
+					})
+					processWithin(actx)
+					hooks.set(lcHookFns{})
+					Expect(lcWriteCalls(c, "lc.0")).To(HaveExactElements("rgw.lc_set_entry", "lock.lock", "lock.unlock"),
+						"the spec's entry, then the late lock and its release; the backoff's later tries, on the ended context, send nothing")
+					Expect(c.Locks(lcSpecPool, lcSpecNS, "lc.0", lcLockName)).To(BeEmpty())
+					Expect(entryOf(":k:1")).To(Equal(uninitial(":k:1")))
+				})
+
+				It("ends within its stop bound when the unlock after a lock that lands late never returns", func(ctx SpecContext) {
+					actx, cancel := context.WithCancel(ctx)
+					defer cancel()
+					hooks.set(lcHookFns{
+						before: func(_ context.Context, calls []string) {
+							if isLock(calls) {
+								cancel()
+							}
+						},
+						late:  isLock,
+						hangs: func(calls []string) bool { return slices.Contains(calls, "lock.unlock") },
+					})
+					processWithin(actx)
+					hooks.set(lcHookFns{})
+					Expect(c.Locks(lcSpecPool, lcSpecNS, "lc.0", lcLockName)).To(ConsistOf(HaveField("Cookie", "lc_thrd: 0")),
+						"the unlock never landed; the lock lapses after rgw_lc_lock_max_time")
+				})
+
+				It("releases a lock that lands but answers ETIMEDOUT, and takes it at the next try", func(ctx SpecContext) {
+					timeouts := 0
+					hooks.set(lcHookFns{timedOut: func(calls []string) bool {
+						if !isLock(calls) {
+							return false
+						}
+						timeouts++
+						return timeouts == 1
+					}})
+					hw.process(ctx)
+					hooks.set(lcHookFns{})
+					Expect(rec.take()).To(Equal([]string{":k:1"}))
+					Expect(entryOf(":k:1").Status).To(Equal(rgwcls.LCStatusComplete))
+					Expect(c.Locks(lcSpecPool, lcSpecNS, "lc.0", lcLockName)).To(BeEmpty())
+				})
+
+				It("leaves no lock when every try lands but answers ETIMEDOUT", func(ctx SpecContext) {
+					hooks.set(lcHookFns{timedOut: isLock})
+					hw.process(ctx)
+					hooks.set(lcHookFns{})
+					Expect(rec.take()).To(BeEmpty())
+					Expect(c.Locks(lcSpecPool, lcSpecNS, "lc.0", lcLockName)).To(BeEmpty())
+				})
+
+				DescribeTable("sends no unlock after a lock the OSD refused",
+					func(ctx SpecContext, cookie string) {
+						Expect(pool(ctx).LockExclusive(ctx, "lc.0", lcLockName, cookie, "", time.Hour, 0)).To(Succeed())
+						var sent []string
+						hooks.set(lcHookFns{before: func(_ context.Context, calls []string) { sent = append(sent, calls...) }})
+						hw.process(ctx)
+						hooks.set(lcHookFns{})
+						Expect(sent).To(Equal(slices.Repeat([]string{"lock.lock"}, lcLockTries)), "the backoff's tries alone")
+						Expect(c.Locks(lcSpecPool, lcSpecNS, "lc.0", lcLockName)).To(ConsistOf(HaveField("Cookie", cookie)))
+					},
+					Entry("EBUSY, another holder's", "lc_thrd: 1 of another gateway"),
+					Entry("EEXIST, its own cookie's", "lc_thrd: 0"),
+				)
+
+				DescribeTable("releases the relock after its bucket that lands past the bound",
+					func(ctx SpecContext, stopped bool) {
+						actx, cancel := context.WithCancel(ctx)
+						defer cancel()
+						rec.during = func(context.Context, *lcWorker, lcClaim) error {
+							if stopped {
+								cancel()
+							}
+							hooks.set(lcHookFns{late: isLock})
+							return nil
+						}
+						processWithin(actx)
+						hooks.set(lcHookFns{})
+						Expect(c.Locks(lcSpecPool, lcSpecNS, "lc.0", lcLockName)).To(BeEmpty())
+						Expect(entryOf(":k:1").Status).To(Equal(rgwcls.LCStatusProcessing))
+					},
+					Entry("stopped during the bucket", true),
+					Entry("still running", false),
+				)
 
 				It("records failed and ends within its unlock's bound when the unlock never returns", func(ctx SpecContext) {
 					actx, cancel := context.WithCancel(ctx)
