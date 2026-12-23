@@ -20,14 +20,62 @@ how its gates and Rook's object-store suite run it.
 
 ## Usage
 
-Phase 1 of the design spec, the S3 data path, authentication and core admin,
-has passed its gates, and phase 2, versioning, object lock, lifecycle and
-bucket configuration, is in progress. Rook's object-store suite, less the
-tests of features not yet implemented ([hack/rook/README.md](hack/rook/README.md)),
-passes nightly against the derived image. rgw-go is not ready for production
-use.
+rgw-go is not ready for production use. Try it on a disposable cluster, not on one whose data matters.
 
-How rgw-go sizes its memory, and the settings that tune it, are in [docs/memory.md](docs/memory.md).
+### On a disposable cluster
+
+This needs the tools listed in [hack/rooket/README.md](hack/rooket/README.md), "Prerequisites".
+It starts a one-worker Rook cluster on kind, writes some test data and a test user through its radosgw,
+and runs rgw-go on the host beside that radosgw, on the same zone:
+
+```sh
+make cluster-up RELEASE=squid     # or tentacle
+make populate RELEASE=squid
+make rgw-go-up RELEASE=squid      # S3 at http://127.0.0.1:7481, metrics at http://127.0.0.1:9481/metrics
+make rgw-go-down RELEASE=squid
+make cluster-down RELEASE=squid
+```
+
+### As a Rook cluster's gateway
+
+```sh
+make image RELEASE=squid          # prints the image's name
+```
+
+The image is the release's own Ceph image with rgw-go as `/usr/bin/radosgw`; Ceph's radosgw stays in it
+as `/usr/bin/radosgw.ceph`. Load it into the cluster's nodes or push it to a registry they can reach, and
+name it in the CephCluster's `spec.cephVersion.image`. Every Ceph daemon then runs from that image, and
+Rook starts rgw-go for each CephObjectStore as it would start radosgw.
+
+### From the command line
+
+rgw-go takes radosgw's own command line after `--`:
+
+```sh
+rgw-go serve --metrics-addr=127.0.0.1:9481 -- <radosgw options>
+```
+
+Started under the name `radosgw`, it takes that command line whole, and its own settings come from the
+environment: each flag of `rgw-go serve --help` has a variable, such as `RGW_GO_METRICS_ADDR` and
+`RGW_GO_LOG_LEVEL`. Buckets, objects and users stay in radosgw's formats, so `radosgw-admin` works
+unchanged. [docs/memory.md](docs/memory.md) covers how rgw-go sizes its memory and the settings that tune it.
+
+### What works
+
+| Area | Served today | Not yet |
+|---|---|---|
+| Objects | upload, download, copy, delete, multipart uploads, tags, checksums, compression, storage classes | uploads from a browser form (POST), encryption with the client's own keys (SSE-C) |
+| Buckets | listing, ACLs, policies, quotas, public access block, CORS, static websites, lifecycle | the ownership controls API, event notifications, access logging, request payment settings |
+| Versions | versioning, MFA delete, object lock, retention, legal hold | |
+| Access | signatures v4 and v2, presigned URLs, anonymous access, accounts and subusers | IAM and STS requests, rate limits (stored, not enforced) |
+| Admin API | users, keys, caps, quotas, buckets, usage, metadata | roles, groups, user policies and topics |
+
+What is missing is planned, in the order the
+[design](docs/superpowers/specs/2026-09-25-rgw-go-design.md) gives under "Phases and gates".
+[docs/exclusions.md](docs/exclusions.md) lists what will not be built, such as multisite, Swift and
+server-side encryption with managed keys, and [docs/differences.md](docs/differences.md) where rgw-go
+answers differently from radosgw. Rook's own object-store tests, less those for notifications, run every
+night against the image ([hack/rook/README.md](hack/rook/README.md)).
 
 ## Development
 
@@ -53,7 +101,7 @@ the check to require.
 The `s3tests` workflow runs on every pull request. When the pull request changes the
 S3 path, anything under `internal/`, `cmd/`, `hack/s3tests/`, `hack/rooket/`,
 `hack/parity/` or `test/s3tests/`, `go.mod`, `go.sum`, or the workflow and its
-cluster action, it brings up a Squid cluster, runs the phase 1 s3-tests set against
+cluster action, it brings up a Squid cluster, runs the pull-request s3-tests set against
 rgw-go and compares the outcomes with radosgw's recorded baseline,
 `make s3tests-parity` as it runs locally; otherwise it passes without a cluster. Its
 `s3-tests` job is the check to require. `gh workflow run s3tests.yml -f release=tentacle`
