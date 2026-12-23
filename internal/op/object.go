@@ -369,7 +369,10 @@ type ObjectStore interface {
 	// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5833-L5968 at v19.2.7,
 	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6445-L6582 at v20.2.4).
 	// A store that keeps no versions answers such a bucket ErrNotImplemented.
-	// The result is nil with an error.
+	// On any other bucket a key with versions, which another gateway can
+	// leave there, loses its null version alone, and none is a success; one
+	// whose stored record turns out to be versioned is ErrVersioningSet, with
+	// nothing written. The result is nil with an error.
 	DeleteObject(ctx context.Context, rec *BucketRecord, key meta.ObjKey, p DeleteParams) (*DeleteObjectResult, error)
 	// UpdateOLH replays the pending OLH log of key's name, its instance
 	// ignored: the update a versioned delete given DeleteParams.SkipOLHUpdate

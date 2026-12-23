@@ -3453,6 +3453,59 @@ Found on 2026-12-23 by F65's review, and run on the emulator on both releases.
   pull request depends on nothing. **PR:** two: the create that outlives its client first, on its own, then the
   rest. **Brief:** about 30 lines.
 
+### Task F59: driver, a bucket's removal takes the OLH heads its index still names
+
+Found by V42's adversarial review on 2026-12-22, on the emulator on both releases. V42 keeps the OLH of a
+key whose last version, the null one, a DELETE removed on a bucket never versioned.
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `deleteBucket` and `cleanIndex` (`internal/driver/bucketops.go`); a read of the shard's OLH
+  entries (`internal/driver/olh_index.go`); their specs; `docs/differences.md`;
+  `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: it removes data-pool objects by names read from an index, and radosgw's
+  rename can leave that index another bucket's too.
+- **Why,** mechanism only. An OLH head holds a key's `user.rgw.olh.` attrs and, when the null version is
+  there, its data. V42's DELETE leaves such a head without data, an OLH entry that holds no version and
+  the version marker, since removing any of them loses or hides a write that follows. No listing shows
+  them and no count holds them, so the S3 bucket delete succeeds, drops the index and leaves one empty
+  object a key in the data pool. A purge removes them, by F53's finish. radosgw's removal leaves the
+  same, and a radosgw's own delete of the key leaves the head too (docs/ceph-upstream-bugs.md,
+  "radosgw's bucket purge on a record from before versioning leaves the OLH heads behind").
+- **Decision:** the removal reclaims them, not the DELETE. Reason: only once the bucket takes no more
+  writes does nobody need the head. Rejected: a lifecycle or background pass over live buckets, which
+  races every writer V42 keeps the head for.
+- **Behaviour:**
+  1. A bucket's removal, by S3, by the admin API, and by purge with and without `bypass-gc`, removes the
+     head of each key whose OLH entry the index still has, once its claim holds and the index is counted
+     and before its instance goes, since no retry reaches the index after that.
+  2. Until the instance goes the removal can still be refused and the bucket put back, and a write of a
+     key whose OLH entry stands without its head is acknowledged and never listed. So a key's OLH entry
+     and version marker go right after its head, and a key written since stays whole and keeps the
+     bucket.
+  3. It removes a head only when it holds no null version's data, no pending modification, and the OLH
+     tag of the entry, all judged in the op that removes it. Any other head stays and is logged with its
+     key.
+  4. An entry that does not decode, and a head already gone, stop nothing.
+  5. A removal that dies part way leaves the instance, and an index that still names what is left, so a
+     retry finishes.
+  6. The OLH entries lie together in a shard's omap: the pass reads those alone, a page at a time, and a
+     bucket without any pays at most one index read a shard, F53's own where that task already reads.
+- **Seams:** F53's pass over what the index names before `DeleteBucketPurged` drops it becomes the one
+  pass of both, run by `DeleteBucket` too.
+- **Specs:** on both releases, against the emulator: a key deleted at `null`, at no instance and at both,
+  then each kind of removal: no data, index or bucket left; more keys than a page, over several shards;
+  a head that holds data under an entry that holds no version, one with a modification pending and one
+  of another tag: kept and logged; the removal ended at each write, then retried; a removal refused after
+  the pass, then a write of the key by either gateway: listed and served; a bucket another name loads:
+  refused, every head left (F54); the op count of a bucket without OLH entries.
+  Deliberate breaks: the pass run after the instance goes, the entry left behind its head, and each of
+  the three conditions dropped.
+- **s3-tests (PP-19):** none: no S3 request shows the data pool.
+- **Exclusions and registry:** the sentence "An S3 delete of the bucket leaves the empty head in the data
+  pool, as radosgw's does" of `docs/differences.md`, V42's entry, goes; radosgw's stays registered.
+- **Depends on:** V42, F54 and F53, merged. **Order:** F54, F53, F59. F54 first, as F59 removes objects
+  another name's bucket may use; F53 next, whose pass this widens. **PR:** one. **Brief:** about 20 lines.
+
 ## Order
 
 | Wave | Tasks | Waits for |
@@ -3469,6 +3522,7 @@ Found on 2026-12-23 by F65's review, and run on the emulator on both releases.
 | late sweep | F51 | F21 merged |
 | late sweep | F52 | C13's uncached recheck merged; not beside V28, which adds to the same store interface |
 | late sweep | F53 | F52 merged; not beside a V task that changes the OLH steps |
+| late sweep | F59 | V42, F54 and F53 merged, whose pass it widens |
 | late sweep | F54 | F52 merged; not beside F53, which changes the same removal |
 | late sweep | F55 | F54 merged, which changes the same link |
 | late sweep | F56 | F51 and F31 merged |
@@ -3510,6 +3564,7 @@ F64 and F65 were numbered on 2026-12-23 from F57's
 second review: F64 gets the standard review, F65 adversarial review. F66 and
 F67 were numbered the same day from F64's search, and F68 from F65's review; all three
 get adversarial review. F60 is not used.
+F59 was numbered on 2026-12-22 from V42's, and gets adversarial review.
 
 ## Defects
 

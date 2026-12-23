@@ -10089,8 +10089,12 @@ differ, rgw-go does the following.
     where radosgw drops the guard for an empty or faked tag
     ([rgw_rados.cc:3201](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L3201),
     [rgw_rados.cc:3298](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3298)).
-    An unversioned delete, of a key of a bucket never versioned, keeps
-    radosgw's rule: no record names such a key, so no reader fences it. The 512 s settle bounds how soon lifecycle's
+    A delete of a plain object of a bucket never versioned keeps radosgw's
+    rule: no record names such a key, so no reader fences it. A delete of the
+    null version of a key with versions on such a bucket guards the head's
+    removal with the tag even so (entry "A DELETE of a key with versions on a
+    bucket never versioned removes the null version").
+    The 512 s settle bounds how soon lifecycle's
     pass and a bucket delete act after a give-way, but `listHeld`, the
     relist's listing of a held version (entry "A relist lists again first
     any newer version another refusal holds out of the listing"), reads a
@@ -12617,9 +12621,10 @@ does the following.
     If-None-Match) and, on a bucket whose versioning was ever enabled, of a
     DeleteObject naming no version (If-Match, `x-amz-if-match-size`,
     `x-amz-if-match-last-modified-time`) are checked on the version while it
-    is current. On a bucket never versioned such a DeleteObject answers 501
-    whatever it carries ("A DELETE of a key with versions on a bucket never
-    versioned is not implemented"). radosgw checks a delete's, and a
+    is current. On a bucket never versioned such a DeleteObject checks them on
+    the key's OLH head, as radosgw's does, and not on that version ("A DELETE
+    of a key with versions on a bucket never versioned removes the null
+    version"). radosgw checks a delete's, and a
     write's where the write makes a version with an instance, on the state
     its follow of the OLH reads
     ([rgw_rados.cc:6624-6715](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6624-L6715) at v19.2.7,
@@ -12662,19 +12667,146 @@ does the following.
   `internal/driver/headwrite.go`). radosgw builds the same names from the
   same input, so the names match; nothing reads a namespaced object by key
   and instance.
-- **A DELETE of a key with versions on a bucket never versioned is not
-  implemented.** A radosgw's write naming a `versionId` on a bucket whose
-  versioning was never enabled gives the key an OLH head. A DeleteObject or
-  DeleteObjects entry naming no version of such a key answers 501
-  NotImplemented (`readHead`, `internal/driver/stat.go`), whatever the
-  version's id holds, and so does the admin object removal. radosgw takes
-  its unversioned path, which does not follow the OLH, removes the head's
-  data keeping its OLH attrs, and answers 204
-  ([rgw_rados.cc:5798-5803](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5798-L5803) and
-  [rgw_rados.cc:5850](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5850) at v19.2.7,
-  [rgw_rados.cc:6410-6415](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6410-L6415) and
-  [rgw_rados.cc:6462](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6462) at v20.2.4).
-  A known gap, which plan task V42 closes.
+- **A DELETE of a key with versions on a bucket never versioned removes the
+  null version.** A radosgw's write naming a `versionId` on a bucket whose
+  versioning was never enabled gives the key an OLH head. Both gateways answer
+  204, with no version id and no delete marker, to a DeleteObject, or a
+  DeleteObjects entry, naming no version of such a key, or naming `null`. Both
+  check its conditions on the OLH head, which holds the null version's data
+  when there is a null version, and neither touches a named version: a key
+  with no null version is served and listed after the delete as before it. The
+  admin object removal, and lifecycle's expiration of a null version that is
+  current, take the same path. The releases do not differ. rgw-go differs in
+  what the delete leaves:
+
+  - radosgw removes the head's data, keeping its OLH attrs, and the null
+    version's instance entry, and leaves its list entry and the key's OLH
+    entry
+    ([rgw_rados.cc:5970-6101](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5970-L6101), [rgw_rados.cc:5798-5803](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5798-L5803) and [cls_rgw.cc:1127-1167](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1127-L1167) at v19.2.7,
+    [rgw_rados.cc:6584-6715](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6584-L6715), [rgw_rados.cc:6410-6415](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6410-L6415) and [cls_rgw.cc:1261-1301](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1261-L1301) at v20.2.4),
+    so the deleted object stays listed and a GET of it answers 200 with no
+    bytes (docs/ceph-upstream-bugs.md, "radosgw's delete of a null version on
+    a bucket never versioned leaves it listed and served empty"). rgw-go
+    takes the version out of the index as well, so the version below becomes
+    current, and the key is gone when there is none (`nullRemoval`,
+    `internal/driver/delete_null.go`). A null version a radosgw's write naming
+    `versionId=null` filed at the instance `null` goes too, where no S3
+    request to a radosgw removes it.
+  - rgw-go never logs the removal in the key's OLH log, as every other
+    removal of a version is. A writer that replays such a log entry removes
+    the version's head, and the null version's head is the key's OLH head,
+    whatever data it holds by then: radosgw's replay checks neither the
+    head's write tag nor a later link of the same version
+    ([rgw_rados.cc:8464-8541](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8464-L8541),
+    [rgw_rados.cc:9209-9287](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9209-L9287)),
+    so a PUT acknowledged after the delete would lose its data to it. rgw-go
+    instead rewrites the version's entries as a delete marker's in the op that
+    completes the removal, and unlinks the marker, which the class logs as no
+    removal
+    ([cls_rgw.cc:1970-1979](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1970-L1979),
+    [cls_rgw.cc:2117-2126](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2117-L2126)).
+    The entries of a key's last version go in one op, which logs nothing
+    either. No client is answered with the marker.
+  - rgw-go keeps the key's OLH when no version is left: a head object with no
+    data, its OLH attrs alone, and in the index the OLH entry, holding no
+    version, and the version marker. None of them is listed or counted.
+    radosgw keeps the same head and index entries, with the version's list
+    entry. The next write of the key, from either gateway, links its version
+    in that OLH. Without the head, a radosgw's next PUT would be acknowledged
+    and never listed; without the OLH entry, it would be acknowledged and
+    then answered 404. An S3 delete of the bucket leaves the empty head in the
+    data pool, as radosgw's does; an admin purge removes it ("An admin purge
+    finishes the removals an earlier gateway left"). A radosgw answers 404 to a PUT naming
+    `versionId=null` over such a key, as it does after its own delete
+    (docs/ceph-upstream-bugs.md, "radosgw answers 404 to a write naming
+    versionId=null over a key with no null version").
+    A key whose OLH entry a radosgw's `clear_olh` took ("A clear whose head
+    removal fails leaves the index alone") loses its null version the same
+    way, and with no version left its head too, so the next write starts the
+    key anew. With versions left, the removal names the null version in
+    `user.rgw.olh.info` without an instance, also where that was `null`: the
+    class starts the key's next OLH entry at epoch 2, and a replay applies a
+    link at an epoch the head is past only over a target that has no instance
+    or one that sorts after the link's.
+  - The op that removes the null version's data sets the head's
+    `user.rgw.olh.info` to removed when it names that version, so from then on
+    a GET from either gateway answers 404, also when the delete stops there,
+    with the `x-amz-delete-marker` a key under a delete marker gets. When a
+    write or a replay has yet to apply a link of the null version, a GET after
+    a delete that stopped can answer 200 with no bytes, as after radosgw's
+    delete, until the next write or DELETE of the key.
+  - A delete that stops before it unlinks the marker leaves it listed, and one
+    that another write of the null version overtakes before that write links
+    its version can leave it so too. A delete of a plain object that takes the
+    data of a first write at the instance `null`, before that write gives the
+    head an OLH, leaves the write's entry listed with no data, as radosgw's
+    does. A v20 reshard that copied the key before one of the delete's raw
+    index writes leaves the version, or its marker, listed in the new shard.
+    The next DELETE of the key, or a purge of the bucket, removes any of these.
+  - A delete that took the null version's data, and finds another write's data
+    on the head, cancels its index removal, where radosgw's completes. A cancel
+    by another write or delete leaves the entry at no version, and the class
+    then takes a late completion for newer and removes the write's entry
+    (docs/ceph-upstream-bugs.md, "cls_rgw complete_op writes a stale epoch
+    back when it cancels"). So the loss is left only where a radosgw's DELETE
+    took the data, a write landed, and another write or delete, through either
+    gateway, canceled before the radosgw's completion arrived. The write stays
+    listed and served, but linking a named version of the key, as every
+    PutObject does once versioning is enabled, answers 404 NoSuchKey until the
+    next write or DELETE of the null version, and that write lists it twice.
+    The same cancel lets the class take the late completion of a PutObject
+    whose data another delete removed: the write links its version, which stays
+    listed and is served with no bytes until the next write or DELETE of the
+    null version.
+    And it drops the entry of a radosgw's PUT that linked its version after a
+    delete had taken its data, which radosgw's link does not check: what
+    follows is the same 404, and the same double listing at the next write.
+  - A delete prepares no removal on an entry that another delete made a
+    marker's: at the instance `null` the marker and the data share one, and the
+    class drops an entry that does not exist when the last op pending on it is
+    canceled
+    ([cls_rgw.cc:1095-1109](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1095-L1109),
+    [cls_rgw.cc:1230-1244](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1230-L1244)).
+    A radosgw's PUT naming `versionId=null` still can: one that read the head
+    before the delete took the data prepares on the marker's entry, and its
+    refused head write's cancel drops the entry. When another write has put its
+    data on the head by then, the delete keeps the marker for that write's
+    link, so the key's OLH then names a version with no entry, and every write
+    of the key, through either gateway, answers 404 NoSuchKey until a DELETE
+    that names no version removes the null version.
+  - With no null version rgw-go removes what an earlier delete left of one: a
+    null version that a radosgw's DELETE left listed with no data, which no S3
+    request to a radosgw clears, the second entry a PUT over that gives the
+    version, the marker of a delete that stopped, and a removal that one
+    prepared and neither completed nor canceled, once it is past the index's
+    tag timeout, 120 s by default. A write of the null version through rgw-go
+    is SlowDown over such a removal. When there is none of these it writes nothing, where radosgw's
+    removal strips the OLH head's attrs other than the OLH's.
+  - The delete is SlowDown, before it removes anything, while another write at
+    the instance `null` is under way over a version filed there; once the data
+    is gone, when such a write begins before the delete has unlinked the marker
+    it made there, whose entry the write shares; when other
+    writes of the key change its entries or its OLH under each of its 100
+    tries, which can also be once the data is gone; and while a v20 shard's
+    reshard records the shard's writes in its log, which holds only the
+    class's writes. radosgw checks none of these.
+  - A delete that fails once the data is gone, SlowDown or not, cancels the
+    removals it still has pending in the index, so the next write of the null
+    version goes through. The version stays listed with no data, or as a
+    marker, until that write or the next DELETE of the key. A cancel that a
+    reshard refuses is sent again. One that fails otherwise, or is lost with
+    the gateway, is not, and leaves the removal pending as a delete that
+    stopped does: writes of the null version through rgw-go are SlowDown until
+    a DELETE of the key made after the tag timeout.
+  - The delete reads the bucket's record again, past the cache, once it finds
+    an OLH head, and on a bucket whose versioning has been set since runs
+    again under that record, its object-lock and MFA checks included, so it
+    writes a delete marker (`deleteUnderLock`, `internal/op/objectlock.go`).
+    radosgw goes on under the record its request loaded.
+  - The removal takes only the null version whose conditions it checked, and
+    answers ConcurrentModification when another write replaced it first
+    ("Delete conditions are Tentacle's, and a delete is guarded, on both
+    releases").
 - **Writes name the null version's id and a copy's two versions.**
   PutObject and CompleteMultipartUpload send `x-amz-version-id` with the
   id of the version written: its instance on a bucket whose versioning is

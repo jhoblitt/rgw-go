@@ -61,7 +61,32 @@ const lockedDeleteRetries = 3
 // lockedDeleteRetries times; past them the refusal is the answer, radosgw's
 // lost race (docs/differences.md, "DeleteObjects checks
 // s3:BypassGovernanceRetention for each key, on the key's ARN").
+//
+// A delete the store answers ErrVersioningSet was checked, and would have
+// been made, as one of a bucket never versioned. It is made again from the
+// start under the bucket's stored record: a delete naming no version then
+// writes a delete marker, one naming null meets MFA delete, and either meets
+// the object lock the bucket may have since. r is left as it is, since other
+// keys of a DeleteObjects read it.
 func deleteUnderLock(ctx context.Context, r *Request, key meta.ObjKey, p DeleteParams, bypass bool) (*DeleteObjectResult, error) {
+	res, err := deleteChecked(ctx, r, key, p, bypass)
+	if !errors.Is(err, ErrVersioningSet) {
+		return res, err
+	}
+	rec, err := r.Env.Buckets.GetBucketInstanceUncached(ctx, r.BucketRec.Info.Bucket)
+	if err != nil {
+		return nil, fmt.Errorf("reading the bucket of %s again: %w", versionName(r.BucketRec, key), err)
+	}
+	fresh := *r
+	fresh.BucketRec = rec
+	if key.Instance != "" && rec.Info.MFAEnabled() && !OwnerMFAVerified(&fresh) {
+		return nil, fmt.Errorf("%w: deleting %s needs the bucket owner's verified x-amz-mfa", ErrMFARequired, versionName(rec, key))
+	}
+	return deleteChecked(ctx, &fresh, key, p, bypass)
+}
+
+// deleteChecked is deleteUnderLock under r's bucket record as it is.
+func deleteChecked(ctx context.Context, r *Request, key meta.ObjKey, p DeleteParams, bypass bool) (*DeleteObjectResult, error) {
 	rec := r.BucketRec
 	target, checked := lockTarget(rec, key)
 	if !checked {
@@ -98,16 +123,17 @@ func deleteUnderLock(ctx context.Context, r *Request, key meta.ObjKey, p DeleteP
 // a delete naming no version, which writes a delete marker. A delete naming a
 // version, null included, removes it, as radosgw checks it
 // (check_obj_lock = have_instance() && obj_lock_enabled()). A delete naming no
-// version removes the plain object outright on a bucket whose versioning was
-// never enabled, and the null version, which the null delete marker
-// replaces, on one whose versioning is suspended; radosgw checks neither
+// version removes the null version: on a bucket whose versioning was never
+// enabled outright, a plain object being one, whatever version of the key a
+// radosgw's write left current above it, and on one whose versioning is
+// suspended by the null delete marker that replaces it; radosgw checks neither
 // (docs/differences.md, "A delete that removes a version for good on an
 // object-lock bucket checks its lock").
 func lockTarget(rec *BucketRecord, key meta.ObjKey) (meta.ObjKey, bool) {
 	switch {
 	case !rec.Info.ObjLockEnabled():
 		return key, false
-	case key.Instance != "", !rec.Info.Versioned():
+	case key.Instance != "":
 		return key, true
 	case !rec.Info.VersioningEnabled():
 		key.Instance = meta.NullInstance

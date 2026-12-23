@@ -511,17 +511,4 @@ var _ = Describe("StatObject and PrefetchObject of a versioned key", func() {
 			Expect(olhHead().Xattrs).To(HaveKeyWithValue(meta.AttrOLHInfo, info))
 		})
 	})
-
-	Describe("the driver's writers", func() {
-		It("refuse an OLH head with NotImplemented and write nothing", func(ctx SpecContext) {
-			put(ctx, "v1")
-			plain := testBucket(putBucketID, 11)
-			c.ResetCounters()
-			_, err := s.DeleteObject(ctx, plain, version(""), op.DeleteParams{})
-			Expect(err).To(MatchError(op.ErrNotImplemented), "an unversioned delete never removes a versioned key's OLH head")
-			Expect(c.Writes(testDataPool, "", olhHeadOID(version("")))).To(BeZero())
-			Expect(c.Writes(rookIndexPool, "", shard)).To(BeZero())
-			Expect(olhHead()).NotTo(BeNil())
-		})
-	})
 })

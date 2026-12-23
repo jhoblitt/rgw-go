@@ -73,6 +73,17 @@ func deleteLockMatrix() []TableEntry {
 	return entries
 }
 
+// staleInstances is a bucket store whose cache holds rec, as that of a gateway
+// that missed a change does.
+type staleInstances struct {
+	op.BucketStore
+	rec *op.BucketRecord
+}
+
+func (s *staleInstances) GetBucketInstance(context.Context, meta.BucketID) (*op.BucketRecord, error) {
+	return s.rec, nil
+}
+
 var _ = Describe("the object-lock check of DeleteObject and DeleteObjects", func() {
 	var (
 		f *writeFixture
@@ -212,6 +223,21 @@ var _ = Describe("the object-lock check of DeleteObject and DeleteObjects", func
 				Expect(p.Expect).To(BeNil())
 			}
 		})
+		It("reads the null version, not the version current, for a delete naming none", func(ctx SpecContext) {
+			stub := &opfakes.FakeObjectStore{}
+			stub.StatObjectCalls(func(_ context.Context, _ *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error) {
+				st := &op.ObjectState{Bucket: f.rec, Key: key, Exists: true, Epoch: 7}
+				if key.Instance == meta.NullInstance {
+					st.Attrs = map[string][]byte{meta.AttrObjectLegalHold: legalHoldBytes("ON")}
+				}
+				return st, nil
+			})
+			f.env.Objects = stub
+			_, err := del(ctx, f.alice, small(""), false)
+			expectForbidden(err)
+			Expect(multi(ctx, f.alice, false, small(""))["small"]).To(MatchError(op.ErrAccessDenied))
+			Expect(stub.DeleteObjectCallCount()).To(BeZero())
+		})
 		It("re-checks a removal its RADOS version refused, against a retention written since", func(ctx SpecContext) {
 			f.env.Objects = &lockOnFirstDelete{ObjectStore: f.store, lock: func(ctx context.Context) {
 				lock(ctx, "small", "COMPLIANCE", day(3), "")
@@ -330,6 +356,108 @@ var _ = Describe("the object-lock check of DeleteObject and DeleteObjects", func
 				Expect(f.stat(ctx, "small").Exists).To(BeTrue())
 			})
 		})
+	})
+
+	Describe("of a delete the store answers ErrVersioningSet, through a store fake", func() {
+		var stub *opfakes.FakeObjectStore
+		// race makes the store's first delete find flags set on the bucket
+		// since the request loaded it, over a null version holding attrs.
+		race := func(flags uint32, attrs map[string][]byte) {
+			stub = &opfakes.FakeObjectStore{}
+			stub.DeleteObjectCalls(func(ctx context.Context, rec *op.BucketRecord, _ meta.ObjKey, _ op.DeleteParams) (*op.DeleteObjectResult, error) {
+				if rec.Info.Versioned() {
+					return &op.DeleteObjectResult{VersionID: "m1", DeleteMarker: true}, nil
+				}
+				f.setBucketFlags(ctx, flags)
+				return nil, op.ErrVersioningSet
+			})
+			stub.StatForRemovalReturns(&op.ObjectState{Bucket: f.rec, Key: small(meta.NullInstance), Exists: true, Epoch: 7, Attrs: attrs}, nil)
+			f.env.Objects = stub
+		}
+		// lastDelete is the record and params of the store's last delete.
+		lastDelete := func() (*op.BucketRecord, op.DeleteParams) {
+			_, rec, _, p := stub.DeleteObjectArgsForCall(stub.DeleteObjectCallCount() - 1)
+			return rec, p
+		}
+
+		DescribeTable("deletes again under the bucket's stored record",
+			func(ctx SpecContext, viaMulti bool) {
+				race(meta.BucketVersioned, nil)
+				if viaMulti {
+					Expect(multi(ctx, f.alice, false, small(""))["small"]).NotTo(HaveOccurred())
+					Expect(m.results[0].MarkerVersionID).To(Equal("m1"))
+				} else {
+					o, err := del(ctx, f.alice, small(""), false)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(o.VersionID).To(Equal("m1"))
+					Expect(o.DeleteMarker).To(BeTrue())
+				}
+				Expect(stub.DeleteObjectCallCount()).To(Equal(2))
+				rec, _ := lastDelete()
+				Expect(rec.Info.VersioningEnabled()).To(BeTrue())
+			},
+			Entry("DeleteObject", false),
+			Entry("DeleteObjects", true),
+		)
+
+		It("reads that record past the cache, and leaves the request the one it loaded", func(ctx SpecContext) {
+			race(meta.BucketVersioned, nil)
+			f.env.Buckets = &staleInstances{BucketStore: f.env.Buckets, rec: f.rec}
+			r := f.req(http.MethodDelete, "plain", "small")
+			r.Object, r.Identity = small(""), f.alice
+			o := &op.DeleteObject{}
+			Expect(op.Run(ctx, o, r)).To(Succeed())
+			Expect(o.DeleteMarker).To(BeTrue())
+			Expect(r.BucketRec.Info.Versioned()).To(BeFalse(), "another key of a DeleteObjects may be reading it")
+		})
+
+		DescribeTable("checks the lock the bucket has since, for a delete naming null",
+			func(ctx SpecContext, viaMulti, locked bool) {
+				var attrs map[string][]byte
+				if locked {
+					attrs = map[string][]byte{meta.AttrObjectLegalHold: legalHoldBytes("ON")}
+				}
+				race(meta.BucketVersioned|meta.BucketObjLockEnabled, attrs)
+				var err error
+				if viaMulti {
+					err = multi(ctx, f.alice, false, small(meta.NullInstance))["small"]
+				} else {
+					_, err = del(ctx, f.alice, small(meta.NullInstance), false)
+				}
+				if locked {
+					expectForbidden(err)
+					Expect(stub.DeleteObjectCallCount()).To(Equal(1), "the version is kept")
+					return
+				}
+				Expect(err).NotTo(HaveOccurred())
+				_, p := lastDelete()
+				Expect(p.Expect).NotTo(BeNil(), "the removal is held to the state checked")
+			},
+			Entry("DeleteObject, locked", false, true),
+			Entry("DeleteObject, not locked", false, false),
+			Entry("DeleteObjects, locked", true, true),
+			Entry("DeleteObjects, not locked", true, false),
+		)
+
+		DescribeTable("asks for the owner's MFA under the MFA delete the bucket has since",
+			func(ctx SpecContext, instance string, verified, refused bool) {
+				race(meta.BucketVersioned|meta.BucketMFAEnabled, nil)
+				r := f.req(http.MethodDelete, "plain", "small")
+				r.Object, r.Identity, r.MFAVerified = small(instance), f.alice, verified
+				err := op.Run(ctx, &op.DeleteObject{}, r)
+				if refused {
+					Expect(err).To(MatchError(op.ErrMFARequired))
+					Expect(op.AsError(err).Errno).To(Equal(op.ErrMFARequired.Errno))
+					Expect(stub.DeleteObjectCallCount()).To(Equal(1))
+					return
+				}
+				Expect(err).NotTo(HaveOccurred())
+				Expect(stub.DeleteObjectCallCount()).To(Equal(2))
+			},
+			Entry("refusing a delete naming null without it", meta.NullInstance, false, true),
+			Entry("making a delete naming null with it", meta.NullInstance, true, false),
+			Entry("making a delete naming no version without it", "", false, false),
+		)
 	})
 
 	Describe("on a versioned bucket with object lock, through a store fake", func() {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/jhoblitt/rgw-go/internal/cls/rgw"
@@ -127,17 +128,24 @@ func (s *Store) damagedVersion(ctx context.Context, rec *op.BucketRecord, idx *b
 
 // rawEntry is the value stored at key on b's shard, or nil.
 func (b *bucketOLHIndex) rawEntry(ctx context.Context, key string) ([]byte, error) {
-	var val []byte
+	vals, err := b.rawEntries(ctx, []string{key})
+	return vals[key], err
+}
+
+// rawEntries are the values stored at keys on b's shard, as one read finds
+// them. A key with none is absent.
+func (b *bucketOLHIndex) rawEntries(ctx context.Context, keys []string) (map[string][]byte, error) {
+	vals := map[string][]byte{}
 	err := b.x.readShard(ctx, func(sh indexShard) error {
 		rop := radosclient.NewReadOp()
-		res := rop.OmapGetValsByKeys([]string{key})
+		res := rop.OmapGetValsByKeys(keys)
 		if _, err := sh.pool.Read(ctx, sh.oid, rop, radosclient.OpFlagNone); err != nil {
 			return err
 		}
-		val = res.Values[key]
+		vals = maps.Clone(res.Values)
 		return nil
 	})
-	return val, err
+	return vals, err
 }
 
 // writeDamaged writes d's instance entry back, or with orphan removes its list

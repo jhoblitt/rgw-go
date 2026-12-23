@@ -366,7 +366,7 @@ var _ = Describe("PurgeObjects", func() {
 			records = []*op.BucketRecord{bucket(0), bucket(meta.BucketVersioned)}
 			objects.DeleteObjectCalls(func(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, p op.DeleteParams) (*op.DeleteObjectResult, error) {
 				if !rec.Info.Versioned() {
-					return nil, op.ErrNotImplemented
+					return nil, op.ErrVersioningSet
 				}
 				return x.del(ctx, rec, key, p)
 			})

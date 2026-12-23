@@ -697,12 +697,9 @@ func (f *leftFinish) retireOLH(ctx context.Context, idx *bucketOLHIndex, head *o
 		w.CmpXattr(attr, radosclient.CmpEQ, head.Attrs[attr])
 	}
 	rgw.ObjRemove(w, headKeptAttrs(head.Key), f.s.release)
-	if b, ok := head.Attrs[meta.AttrOLHInfo]; ok {
-		info, err := decodeOLHInfo(head, b)
-		if i := info.Target.Key.Instance; err == nil && (i == "" || i == meta.NullInstance) {
-			info.Removed = true
-			w.SetXattr(meta.AttrOLHInfo, encodeAt(info, f.s.release))
-		}
+	if info, null, err := nullInfo(head); err == nil && null {
+		info.Removed = true
+		w.SetXattr(meta.AttrOLHInfo, encodeAt(info, f.s.release))
 	}
 	return f.removeHead(ctx, head, w)
 }

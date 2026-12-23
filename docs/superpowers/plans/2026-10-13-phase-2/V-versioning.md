@@ -2963,8 +2963,20 @@ Mechanism only:
   `internal/op/copyobject.go`, `internal/op/completemultipart.go`); their specs over the RADOS
   store; a `docs/differences.md` entry for the write; the rgw-go lines of the two registry
   entries the registry sweep writes for the writes' side. **Cluster:** no.
-- **Security boundary:** object lock; adversarial review applies (PP-14). No change may let a delete
-  remove, or a write replace, a version whose lock a check on current bucket state would keep.
+- **MFA delete**, added on 2026-12-22 from V42's adversarial review (F6): the stale record hides MFA
+  delete as it hides object lock. The ops ask for the MFA code on the request's record
+  (`MFAEnabled`, `internal/op/deleteobject.go` and `internal/op/deleteobjects.go`), so a delete of
+  a version under a record read before PutBucketVersioning set `MfaDelete: Enabled` removes it with
+  no code. V42 closed this for a key with an OLH head on a record never versioned, where
+  `deleteUnderLock` runs the check again on the record read past the cache. The rest is this
+  task's: a delete naming a version of a record without MFA delete, and an unversioned delete of a
+  plain object that is now the null version of a bucket with MFA delete. The target carries no sign
+  of it, so the store cannot refuse as it does for a lock attr. The implementer decides how such a
+  delete learns of the flag, what that costs a delete on a bucket without MFA delete, and, if the
+  cost is not worth it, records the gap in `docs/differences.md` instead. A spec for each half
+  runs the delete on a record read before the flag was set.
+- **Security boundary:** object lock and MFA delete; adversarial review applies (PP-14). No change may
+  let a delete remove, or a write replace, a version whose lock a check on current bucket state would keep.
 - **Behaviour:**
   1. A delete and a lifecycle action decide the lock check on bucket state at least as new as the
      target's lock attrs as the store read them. Every lock attr rgw-go writes is written through a
@@ -2995,7 +3007,11 @@ Mechanism only:
        `internal/driver/delete.go:62`), whose write tag already guards the removal
        (`internal/driver/delete.go:79-81`). A head the guard does not cover, one without a write
        tag, must not let a lock written after the read through; the implementer shows it held, or
-       holds it. No read is added;
+       holds it. No read is added. A key whose head is an OLH leaves this path for `deleteUnderOLH`
+       (`internal/driver/delete.go`, V42), which must refuse too: it reads the bucket's record past
+       the cache and answers `ErrVersioningSet` when versioning was set since, and otherwise
+       removes the null version's data through `removeNull` (`internal/driver/delete_null.go`)
+       under the write tag of the same head read;
      - a suspended bucket's null delete marker, which removes the null data: `writeDeleteMarker`
        (`internal/driver/delete_versioned.go:92`) through `setOLH`, whose every attempt reads the
        key's OLH head (`internal/driver/olh.go:322`), the head that holds the null data. The
@@ -5443,6 +5459,37 @@ by step on both releases, on the emulator.
 - **Depends on:** the change to V44's 50 writers' spec that forces the schedule (branch `stale-entry-spec`); not V47.
   **PR:** one. **Brief:** about 25 lines.
 
+### Task V58: a radosgw's refused write takes the entry of a null marker a failed delete left, and writes answer 404
+
+V42's adversarial review found it (round 5), and V42 reproduced it step by step on both releases, on the emulator.
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `internal/driver/olh.go` (the link of a write), `internal/driver/damaged_version.go`, specs;
+  `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
+- **Why:** on a bucket never versioned, V42's DELETE makes the entries of a null version filed at the instance `null` a
+  delete marker's, then unlinks the marker. A DELETE that fails between the two answers 500 and leaves the marker
+  current. A radosgw's PutObject naming `versionId=null` that read the head before that DELETE prepares on the marker's
+  entry, has its head write refused and cancels, and the class drops an entry that does not exist and has nothing
+  pending. The list entry stays and the key's OLH names a version without an entry, so the class refuses the link of
+  every write naming no version or another one: 404 NoSuchKey. A write naming `versionId=null`, or a DELETE of the key,
+  mends it. Neither the DELETE nor the refused write stored anything that is lost.
+- **Behaviour:**
+  1. A write whose link the class refuses because the key's current version has no instance entry, while the write's own
+     entry stands, removes such versions as the DELETE does (`RemoveDamagedVersions`) and links once more, within its
+     bound. It answers 404 only when its own version is gone.
+  2. The removal compares what it read, so a version another writer linked meanwhile stays.
+  3. A write that meets no such version sends no op more than now.
+- **Rejected:** a DELETE that keeps the marker's entry from a radosgw's cancel: the class decides on the entry alone,
+  and one that exists would be listed and counted as data.
+- **Seams:** none new.
+- **Specs:** the schedule above, then a write naming no version, one naming another, and a DELETE; a rival link between
+  the refused link and the removal; the op count of a write over a whole key. On both releases.
+- **s3-tests (PP-19):** none: it needs a radosgw's write and a failed delete held in step.
+- **Exclusions and registry:** a difference, since a radosgw answers 404 there; the registry entry if a radosgw's own
+  delete can leave the same.
+- **Depends on:** V42 and V45, merged. **PR:** one. **Brief:** about 20 lines.
+
 ## Order
 
 At most three implementers at once. A wave starts when the tasks it depends on have merged;
@@ -5475,6 +5522,7 @@ recordings land one at a time through the controller.
 | any time | V52 | nothing: it changes how a read follows an OLH, which V47 leaves alone |
 | after F53 | V53 | F53 merged, whose purge meets the race and whose spec table takes the case back |
 | after the 50 writers' spec | V54 | branch `stale-entry-spec` merged, whose forced schedule V54 turns round for one gateway |
+| after V42 | V58 | V42 and V45 merged: V42's marker is what the write meets, and V45 changes `internal/driver/olh.go` |
 
 - V41, V38 and V37 all change the purge (`internal/driver/purge.go`) and the reference form V32
   leaves, so they merge one after the other in that order: V41 settles where the reference may be

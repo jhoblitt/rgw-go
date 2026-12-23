@@ -173,6 +173,22 @@ var removalFills = map[string]func(ctx context.Context, f *removalFixture){
 		f.setFlags(ctx, meta.BucketVersionsSuspended)
 		f.deleteCurrent(ctx, "k")
 	},
+	// The OLH that a radosgw's write naming a version leaves on a bucket never
+	// versioned, whose DELETE keeps it with no version (nullRemoval).
+	"a key with no version left, on a bucket never versioned": func(ctx context.Context, f *removalFixture) {
+		f.setFlags(ctx, meta.BucketVersioned)
+		v := f.put(ctx, f.s, "k")
+		f.setFlags(ctx, meta.BucketVersionsSuspended)
+		f.put(ctx, f.s, "k")
+		cur := f.record(ctx, f.s)
+		Expect(f.s.DeleteObject(ctx, cur, v, op.DeleteParams{})).Error().NotTo(HaveOccurred())
+		cur.Info.Flags &^= meta.BucketVersioned | meta.BucketVersionsSuspended
+		Expect(f.s.PutBucketInfo(ctx, cur)).To(Succeed())
+		f.deleteCurrent(ctx, "k")
+		Expect(f.data(cur)).To(HaveLen(1), "the olh head")
+		f.put(ctx, f.s, "plain")
+		f.put(ctx, f.s, "plain2")
+	},
 }
 
 // removalRetries is how that purge is asked for again.
