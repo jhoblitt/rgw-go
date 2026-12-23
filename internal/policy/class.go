@@ -351,7 +351,7 @@ func (r *classReader) walk(h int) (members byteSet, ending classEnding) {
 				break
 			}
 		}
-		r.t.workspace().walked++
+		r.t.workspace().walk()
 		if p := r.replay(h, &in); p != nil {
 			for _, m := range p.hits {
 				note(m.set, in.start+m.next)
@@ -445,7 +445,7 @@ func (r *classReader) skip(h int, known skipPoint) int {
 			end = r.skips[point].end
 			break
 		}
-		r.t.workspace().walked++
+		r.t.workspace().walk()
 		if to := r.leaves(h, &in); to != h {
 			h = to
 		} else {
@@ -531,7 +531,7 @@ func (r *classReader) record(h int, in textSpan) *replay {
 		if h == in.end || !first && r.at(h) == ']' {
 			return p
 		}
-		r.t.work.walked++
+		r.t.work.walk()
 		r.far = h
 		set, next, stop := r.member(h)
 		if stop != classGoesOn || r.far >= in.end {
@@ -559,7 +559,7 @@ func (r *classReader) leaves(h int, in *textSpan) int {
 		clear(v.leaves)
 	}
 	pass := func(h int) int {
-		r.t.work.walked++
+		r.t.work.walk()
 		r.far = h
 		next, stop := r.pass(h)
 		if stop != classGoesOn || r.far >= in.end {
@@ -691,7 +691,7 @@ func (r *classReader) nameBytes(p, most int) int {
 		if !nameByte(r.at(q)) {
 			return q - p
 		}
-		r.t.work.walked++
+		r.t.work.walk()
 		if v := r.t.held(); v != nil && q-r.t.base >= v.nameTail() {
 			q = r.t.base + len(r.t.cur)
 		} else {

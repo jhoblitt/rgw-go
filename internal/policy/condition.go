@@ -163,6 +163,9 @@ type Condition struct {
 	// of the key the last of Values names.
 	IsRuntime bool
 	Values    []string
+	// budget is what the evaluation may cost, set in the copy of the condition
+	// that Statement.conditionsHold evaluates.
+	budget *meter
 }
 
 // Eval is Condition::eval
@@ -295,7 +298,7 @@ func (c Condition) EvalFor(env Env, sem Semantics, effect Effect) bool {
 	if effect != Deny {
 		return c.eval(env, sem, false) && (effect != Allow || c.amazonAllows(env))
 	}
-	keys := env.keysFolding(c.Key)
+	keys := env.keysFolding(c.Key, c.budget)
 	// The key as written takes the Deny's evaluation where the request holds
 	// that spelling or holds the key in no case, and radosgw's answer for a
 	// key it does not find where the request holds other spellings alone.
@@ -334,14 +337,14 @@ func (c Condition) EvalFor(env Env, sem Semantics, effect Effect) bool {
 // true for a condition that reads no such key, and grants nothing by itself:
 // EvalFor needs radosgw's answer beside it.
 func (c Condition) amazonAllows(env Env) bool {
-	if env.onlyUnsent(c.Key) {
+	if env.onlyUnsent(c.Key, c.budget) {
 		return c.absentAllows()
 	}
-	spellings, settled := env.otherSpellings(c.Key)
+	spellings, settled := env.otherSpellings(c.Key, c.budget)
 	if _, _, ok := variableForm(c.Op); ok && c.IsRuntime {
 		variable := runtimeKey(c.Values)
-		others, variableSettled := env.otherSpellings(variable)
-		if len(others) > 0 || env.onlyUnsent(variable) {
+		others, variableSettled := env.otherSpellings(variable, c.budget)
+		if len(others) > 0 || env.onlyUnsent(variable, c.budget) {
 			settled = settled && variableSettled
 			if env.keys[c.Key] != nil {
 				spellings = append(spellings, c.Key)
@@ -363,6 +366,21 @@ func (c Condition) amazonAllows(env Env) bool {
 		}
 	}
 	return true
+}
+
+// sent are the values env holds for c's key. Each evaluation of c takes them
+// here, which charges it for all it does whatever c's own values match.
+func (c Condition) sent(env Env) []string {
+	vs := env.Lookup(c.Key)
+	steps := conditionSteps
+	for _, d := range c.Values {
+		steps += valueSteps + len(d)/16
+	}
+	for _, v := range vs {
+		steps += scanSteps(len(v))
+	}
+	c.budget.spend(steps)
+	return vs
 }
 
 // absentAllows is whether c holds in an Allow for a request Amazon S3 finds
@@ -423,13 +441,14 @@ func (c Condition) nullAllows() bool {
 // deny Amazon S3's too, as EvalFor describes but for the case of the key's
 // name.
 func (c Condition) eval(env Env, sem Semantics, deny bool) bool {
+	vs := c.sent(env)
 	s, present := env.Find(c.Key, sem)
 	if c.Op == OpNull {
 		absent := "false"
 		if !present {
 			absent = "true"
 		}
-		byValues := typedAny(absent, c.Values, asBool, equal[bool])
+		byValues := typedAny(c.budget, absent, c.Values, asBool, equal[bool])
 		if sem.NullTestsValues {
 			return byValues
 		}
@@ -439,7 +458,6 @@ func (c Condition) eval(env Env, sem Semantics, deny bool) bool {
 		return c.Op.forAllValues() || c.IfExists || (deny && c.Op.negated())
 	}
 
-	vs := env.Lookup(c.Key)
 	if c.Op.typed() {
 		if deny {
 			return slices.ContainsFunc(vs, func(v string) bool { return c.evalTyped(v, sem) })
@@ -467,23 +485,23 @@ func (c Condition) eval(env Env, sem Semantics, deny bool) bool {
 	case OpStringNotEquals:
 		return not(equal[string])
 	case OpStringEqualsIgnoreCase, OpForAnyValueStringEqualsIgnoreCase:
-		return anyPair(vs, ds, rgwtext.EqualFold)
+		return anyPair(vs, ds, c.budget.equalFold)
 	case OpStringNotEqualsIgnoreCase:
-		return not(rgwtext.EqualFold)
+		return not(c.budget.equalFold)
 	case OpStringLike, OpForAnyValueStringLike:
-		return anyPair(vs, ds, stringLike)
+		return anyPair(vs, ds, c.budget.stringLike)
 	case OpStringNotLike:
-		return not(stringLike)
+		return not(c.budget.stringLike)
 	case OpForAllValuesStringEquals:
 		return allPairs(vs, ds, equal[string])
 	case OpForAllValuesStringLike:
-		return allPairs(vs, ds, stringLike)
+		return allPairs(vs, ds, c.budget.stringLike)
 	case OpForAllValuesStringEqualsIgnoreCase:
-		return allPairs(vs, ds, rgwtext.EqualFold)
+		return allPairs(vs, ds, c.budget.equalFold)
 	case OpArnEquals, OpArnLike:
-		return anyPair(vs, ds, arnLike)
+		return anyPair(vs, ds, c.budget.arnLike)
 	case OpArnNotEquals, OpArnNotLike:
-		return not(arnLike)
+		return not(c.budget.arnLike)
 	}
 	return false
 }
@@ -497,41 +515,41 @@ func (o Operator) typed() bool { return o >= OpNumericEquals && o <= OpNotIPAddr
 func (c Condition) evalTyped(s string, sem Semantics) bool {
 	switch c.Op {
 	case OpNumericEquals:
-		return typedAny(s, c.Values, AsNumber, equal[float64])
+		return typedAny(c.budget, s, c.Values, AsNumber, equal[float64])
 	case OpNumericNotEquals:
-		return typedNot(sem, s, c.Values, AsNumber, equal[float64])
+		return typedNot(c.budget, sem, s, c.Values, AsNumber, equal[float64])
 	case OpNumericLessThan:
-		return typedAny(s, c.Values, AsNumber, less[float64])
+		return typedAny(c.budget, s, c.Values, AsNumber, less[float64])
 	case OpNumericLessThanEquals:
-		return typedAny(s, c.Values, AsNumber, lessEqual[float64])
+		return typedAny(c.budget, s, c.Values, AsNumber, lessEqual[float64])
 	case OpNumericGreaterThan:
-		return typedAny(s, c.Values, AsNumber, greater[float64])
+		return typedAny(c.budget, s, c.Values, AsNumber, greater[float64])
 	case OpNumericGreaterThanEquals:
-		return typedAny(s, c.Values, AsNumber, greaterEqual[float64])
+		return typedAny(c.budget, s, c.Values, AsNumber, greaterEqual[float64])
 
 	case OpDateEquals:
-		return typedAny(s, c.Values, asDate, equal[uint64])
+		return typedAny(c.budget, s, c.Values, asDate, equal[uint64])
 	case OpDateNotEquals:
-		return typedNot(sem, s, c.Values, asDate, equal[uint64])
+		return typedNot(c.budget, sem, s, c.Values, asDate, equal[uint64])
 	case OpDateLessThan:
-		return typedAny(s, c.Values, asDate, less[uint64])
+		return typedAny(c.budget, s, c.Values, asDate, less[uint64])
 	case OpDateLessThanEquals:
-		return typedAny(s, c.Values, asDate, lessEqual[uint64])
+		return typedAny(c.budget, s, c.Values, asDate, lessEqual[uint64])
 	case OpDateGreaterThan:
-		return typedAny(s, c.Values, asDate, greater[uint64])
+		return typedAny(c.budget, s, c.Values, asDate, greater[uint64])
 	case OpDateGreaterThanEquals:
-		return typedAny(s, c.Values, asDate, greaterEqual[uint64])
+		return typedAny(c.budget, s, c.Values, asDate, greaterEqual[uint64])
 
 	case OpBool:
-		return typedAny(s, c.Values, asBool, equal[bool])
+		return typedAny(c.budget, s, c.Values, asBool, equal[bool])
 	case OpBinaryEquals:
-		return typedAny(s, c.Values, AsBinary, bytes.Equal)
+		return typedAny(c.budget, s, c.Values, AsBinary, bytes.Equal)
 	case OpIPAddress:
-		return typedAny(s, c.Values, ParseMaskedIP, MaskedIP.Equal)
+		return typedAny(c.budget, s, c.Values, ParseMaskedIP, MaskedIP.Equal)
 	case OpNotIPAddress:
 		// Both releases: v19.2.6 spells typed_none out
 		// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_iam_policy.cc#L974-L992).
-		return typedNone(s, c.Values, ParseMaskedIP, MaskedIP.Equal)
+		return typedNone(c.budget, s, c.Values, ParseMaskedIP, MaskedIP.Equal)
 	}
 	return false
 }
@@ -561,7 +579,7 @@ func (c Condition) evalTyped(s string, sem Semantics) bool {
 // Its Like and ARN operators match with amazonLike, not radosgw's matcher, and
 // its typed operators compare exactly, not with radosgw's arithmetic.
 func (c Condition) amazonAnswer(env Env) (holds, defined bool) {
-	vs := env.Lookup(c.Key)
+	vs := c.sent(env)
 	if c.Op == OpNull {
 		if c.IfExists || len(c.Values) != 1 || (c.Values[0] != "true" && c.Values[0] != "false") {
 			return false, false
@@ -572,7 +590,7 @@ func (c Condition) amazonAnswer(env Env) (holds, defined bool) {
 		return false, false
 	}
 	if match, form, ok := variableForm(c.Op); ok {
-		ds := newConditionTexts(env, c.Values)
+		ds := newConditionTexts(env, c.Values, c.budget)
 		defer ds.release()
 		for _, d := range c.Values {
 			if !variablesDefined(&ds.values, d, c.Op.matchesPatterns()) {
@@ -592,7 +610,7 @@ func (c Condition) amazonAnswer(env Env) (holds, defined bool) {
 		holds = form(vs, ds, match)
 		// The two readings of ? can differ only where a ? meets a character
 		// of two UTF-16 units.
-		if units != nil && slices.ContainsFunc(vs, beyondBMP) && ds.contains(hasQuestionMark) &&
+		if units != nil && ds.contains(hasQuestionMark) && slices.ContainsFunc(vs, c.beyondBMP) &&
 			form(vs, ds, units) != holds {
 			return false, false
 		}
@@ -613,6 +631,11 @@ func (c Condition) amazonAnswer(env Env) (holds, defined bool) {
 		return false, false
 	}
 	return c.amazonTyped(vs[0])
+}
+
+func (c Condition) beyondBMP(v string) bool {
+	c.budget.spend(len(v))
+	return beyondBMP(v)
 }
 
 func hasQuestionMark(d *text) bool { return d.index(d.lo, '?') >= 0 }
@@ -711,6 +734,13 @@ var (
 // 64-bit count of nanoseconds; those stay radosgw's reading, for a key the
 // request holds as written.
 func (c Condition) amazonTyped(v string) (holds, defined bool) {
+	steps := amazonConversions * convertSteps(len(v))
+	for _, d := range c.Values {
+		steps += convertSteps(len(d))
+	}
+	if !c.budget.affords(steps) {
+		return false, false
+	}
 	switch {
 	case c.Op >= OpNumericEquals && c.Op <= OpNumericGreaterThanEquals:
 		return amazonNumbers(int(c.Op-OpNumericEquals), v, c.Values)
@@ -1121,12 +1151,15 @@ func amazonLike(v string, d *text) bool {
 	if !ok {
 		return false
 	}
+	budget, owed := d.budget(), 0
+	defer func() { budget.spend(owed) }()
 	star, from := -1, 0
 	i, j := 0, d.lo
 	// The tries take a limit of steps before the segment is measured, and then
 	// as many as likeLong costs, as fnmatcher's do.
 	steps, limit, measured := 0, 0, false
 	for i < len(v) {
+		owed++
 		if j < d.end {
 			c := d.at(j)
 			switch c {
@@ -1156,10 +1189,17 @@ func amazonLike(v string, d *text) bool {
 		_, n := utf8.DecodeRuneInString(v[from:])
 		from += n
 		steps += j - star
+		if owed > owedSteps {
+			budget.spend(owed)
+			if owed = 0; budget.refuses() {
+				return false
+			}
+		}
 		if steps > limit && !measured {
 			left := len(v) - from
 			most := measureLimit(left, steps)
 			s, ok := newLikeSegment(d, star+1, most)
+			owed += min(s.size, most)
 			if s.size > left {
 				return false
 			}
@@ -1167,7 +1207,7 @@ func amazonLike(v string, d *text) bool {
 				i, j, limit = from, star+1, 4*steps
 				continue
 			}
-			measured, limit = true, steps+passCost(left, s.size)
+			measured, limit = true, steps+budget.tries(passCost(left, s.size), 2*passSteps(left, s.size), 0)
 			if ok {
 				if s.last {
 					return s.matchesEnd(v[from:], d, false)
@@ -1175,14 +1215,18 @@ func amazonLike(v string, d *text) bool {
 				if lit, ok := s.literal(d); ok {
 					at := strings.Index(v[from:], lit)
 					if at < 0 {
+						owed += searchSteps(left, len(lit))
 						return false
 					}
+					owed += searchSteps(at, len(lit))
 					i, j = from+at+s.size, s.end
 					continue
 				}
 			}
 		}
 		if steps > limit {
+			budget.spend(owed)
+			owed = 0
 			var ok bool
 			if ok, star, from = likeLong(v, d, star+1, from); !ok || star < 0 {
 				return ok
@@ -1192,6 +1236,7 @@ func amazonLike(v string, d *text) bool {
 		i, j = from, star+1
 	}
 	for j < d.end && d.at(j) == '*' {
+		owed++
 		j++
 	}
 	return j == d.end
@@ -1239,11 +1284,17 @@ func amazonLikeUnits(v string, d *text) bool {
 		return false
 	}
 	in := plainText(v)
+	budget, owed := d.budget(), 0
+	defer func() { budget.spend(owed) }()
 	star, from := unitAt{at: -1}, unitAt{}
 	i, j := unitAt{}, unitAt{at: d.lo}
 	steps, limit, measured := 0, 0, false
 	for i.at < in.end {
+		owed++
 		x, nextI := i.read(&in)
+		if x >= utf8.RuneSelf {
+			owed += runeSteps - 1
+		}
 		if j.at < d.end {
 			y, nextJ := j.read(d)
 			if y == '*' {
@@ -1265,10 +1316,17 @@ func amazonLikeUnits(v string, d *text) bool {
 		}
 		_, from = from.read(&in)
 		steps += 1 + j.at - star.at
+		if owed > owedSteps {
+			budget.spend(owed)
+			if owed = 0; budget.refuses() {
+				return false
+			}
+		}
 		if steps > limit && !measured {
 			left := len(v) - from.at
 			most := measureLimit(left, steps)
 			s, ok := newLikeSegment(d, star.at, most)
+			owed += min(s.size, most)
 			if s.size > left {
 				return false
 			}
@@ -1276,7 +1334,7 @@ func amazonLikeUnits(v string, d *text) bool {
 				i, j, limit = from, star, 4*steps
 				continue
 			}
-			measured, limit = true, steps+passCost(unitBytes*left, unitBytes*s.size)
+			measured, limit = true, steps+budget.tries(passCost(unitBytes*left, unitBytes*s.size), passSteps(unitBytes*left, unitBytes*s.size), 0)
 			if ok && s.last {
 				// From the second half of a character: a try at its first
 				// half has failed.
@@ -1284,6 +1342,8 @@ func amazonLikeUnits(v string, d *text) bool {
 			}
 		}
 		if steps > limit {
+			budget.spend(owed)
+			owed = 0
 			var ok, more bool
 			if ok, more, star, from = likeUnitsLong(&in, d, star, from); !ok || !more {
 				return ok
@@ -1293,6 +1353,7 @@ func amazonLikeUnits(v string, d *text) bool {
 		i, j = from, star
 	}
 	for j.at < d.end && d.at(j.at) == '*' {
+		owed++
 		j.at++
 	}
 	return j.at == d.end
@@ -1420,7 +1481,7 @@ func (c Condition) holdsOverVariables(env Env, vs []string) bool {
 	if !named {
 		return false
 	}
-	ds := newConditionTexts(env, c.Values)
+	ds := newConditionTexts(env, c.Values, c.budget)
 	defer ds.release()
 	if c.Op.negated() {
 		return slices.ContainsFunc(vs, func(v string) bool { return holds([]string{v}, ds, match) })
@@ -1433,9 +1494,11 @@ func (c Condition) holdsOverVariables(env Env, vs []string) bool {
 // together: "Key names are case-insensitive"
 // (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_variables.md?plain=1#L55).
 // A Deny's own condition key is found under the same fold, Env.keysFolding,
-// but EvalFor never takes the values of several spellings together.
-func addFoldedKeys(m map[string][]string, env Env) {
+// but EvalFor never takes the values of several spellings together. steps is
+// what that costs.
+func addFoldedKeys(m map[string][]string, env Env) (steps int) {
 	for key, v := range env.keys {
+		steps += keySteps + len(key)/8
 		folded := asciiLowerString(key)
 		if vals, ok := m[folded]; ok {
 			m[folded] = append(vals, v.added...)
@@ -1443,6 +1506,7 @@ func addFoldedKeys(m map[string][]string, env Env) {
 			m[folded] = slices.Clip(v.added)
 		}
 	}
+	return steps
 }
 
 // asciiLowerString is s with its ASCII letters in lower case.
@@ -1507,15 +1571,24 @@ func notPair(sem Semantics, vs, ds []string, f func(v, d string) bool) bool {
 	return anyPair(vs, ds, func(v, d string) bool { return !f(v, d) })
 }
 
+// convert is x of s within m.
+func convert[T any](m *meter, s string, x func(string) (T, bool)) (v T, ok bool) {
+	if m.refuses() {
+		return v, false
+	}
+	m.spend(convertSteps(len(s)))
+	return x(s)
+}
+
 // typedAny is typed_any (shortible at v19.2.6): x converts the environment's
 // value s, and f holds for it and some condition value that converts.
-func typedAny[T any](s string, ds []string, x func(string) (T, bool), f func(a, b T) bool) bool {
-	xs, ok := x(s)
+func typedAny[T any](m *meter, s string, ds []string, x func(string) (T, bool), f func(a, b T) bool) bool {
+	xs, ok := convert(m, s, x)
 	if !ok {
 		return false
 	}
 	for _, d := range ds {
-		if xd, ok := x(d); ok && f(xs, xd) {
+		if xd, ok := convert(m, d, x); ok && f(xs, xd) {
 			return true
 		}
 	}
@@ -1524,13 +1597,13 @@ func typedAny[T any](s string, ds []string, x func(string) (T, bool), f func(a, 
 
 // typedNone is typed_none: x converts s, and f holds for it and no condition
 // value that converts.
-func typedNone[T any](s string, ds []string, x func(string) (T, bool), f func(a, b T) bool) bool {
-	xs, ok := x(s)
+func typedNone[T any](m *meter, s string, ds []string, x func(string) (T, bool), f func(a, b T) bool) bool {
+	xs, ok := convert(m, s, x)
 	if !ok {
 		return false
 	}
 	for _, d := range ds {
-		if xd, ok := x(d); ok && f(xs, xd) {
+		if xd, ok := convert(m, d, x); ok && f(xs, xd) {
 			return false
 		}
 	}
@@ -1539,11 +1612,11 @@ func typedNone[T any](s string, ds []string, x func(string) (T, bool), f func(a,
 
 // typedNot is NumericNotEquals and DateNotEquals: typed_none(eq) when
 // sem.NotMeansNone, otherwise shortible(std::not_fn(eq)).
-func typedNot[T any](sem Semantics, s string, ds []string, x func(string) (T, bool), eq func(a, b T) bool) bool {
+func typedNot[T any](m *meter, sem Semantics, s string, ds []string, x func(string) (T, bool), eq func(a, b T) bool) bool {
 	if sem.NotMeansNone {
-		return typedNone(s, ds, x, eq)
+		return typedNone(m, s, ds, x, eq)
 	}
-	return typedAny(s, ds, x, func(a, b T) bool { return !eq(a, b) })
+	return typedAny(m, s, ds, x, func(a, b T) bool { return !eq(a, b) })
 }
 
 type ordered interface{ ~float64 | ~uint64 }
@@ -1555,7 +1628,18 @@ func greater[T ordered](a, b T) bool      { return a > b }
 func greaterEqual[T ordered](a, b T) bool { return a >= b }
 
 // stringLike is string_like: the condition value is the pattern.
-func stringLike(v, d string) bool { return MatchWildcards(d, v, false) }
+func (m *meter) stringLike(v, d string) bool { return m.wildcards(d, v, false) }
+
+// equalFold is rgwtext.EqualFold within m.
+func (m *meter) equalFold(v, d string) bool {
+	if m.refuses() {
+		return false
+	}
+	if len(v) == len(d) {
+		m.spend(foldSteps(v))
+	}
+	return rgwtext.EqualFold(v, d)
+}
 
 // textLike is stringLike for a condition value held in parts.
 func textLike(v string, d *text) bool { return matchText(d, v, false) }
@@ -1565,8 +1649,12 @@ func textLike(v string, d *text) bool { return matchText(d, v, false) }
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L864-L871 at v20.2.4):
 // the environment's ARN must hold exactly five colons, and the condition
 // value is the pattern, matched case-sensitively.
-func arnLike(v, d string) bool {
-	return strings.Count(v, ":") == 5 && MatchPolicy(d, v, false)
+func (m *meter) arnLike(v, d string) bool {
+	if m.refuses() {
+		return false
+	}
+	m.spend(pairSteps(len(v)))
+	return strings.Count(v, ":") == 5 && m.policy(d, v, false)
 }
 
 // textARNLike is arnLike for a condition value held in parts.

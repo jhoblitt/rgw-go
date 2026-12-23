@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jhoblitt/rgw-go/internal/meta"
+	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/rgwtext"
 	"github.com/jhoblitt/rgw-go/internal/tags"
 )
@@ -173,6 +174,10 @@ type Request struct {
 	// names an object's tag, so a delete that sets it, on the copy of the
 	// request it checks (deleteCheck), learns from the call that tags decide.
 	StatForTags func(context.Context) (*ObjectState, error)
+	// PolicyBudget is what matching the request's policies may cost, which all
+	// the authorizer's checks for the request share, those of copies of it too.
+	// Run sets it.
+	PolicyBudget *policy.Budget
 	// heads are the states the op read with PrefetchObject, whose Head Run
 	// gives back once the op is over (prefetchObject).
 	heads []*ObjectState

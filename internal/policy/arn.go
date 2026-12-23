@@ -345,11 +345,11 @@ const (
 	AccountEitherWay
 )
 
-func (m AccountMatch) match(pattern, account string) bool {
+func (m AccountMatch) match(pattern, account string, budget *meter) bool {
 	if m == AccountEitherWay {
-		return MatchWildcards(pattern, account, false) || MatchWildcards(pattern, account, true)
+		return budget.wildcards(pattern, account, false) || budget.wildcards(pattern, account, true)
 	}
-	return MatchWildcards(pattern, account, false) && MatchWildcards(pattern, account, true)
+	return budget.wildcards(pattern, account, false) && budget.wildcards(pattern, account, true)
 }
 
 // Match is ARN::match
@@ -357,7 +357,10 @@ func (m AccountMatch) match(pattern, account string) bool {
 // and v20.2.4) with a as the pattern, but for the account, which m compares.
 // A candidate whose partition or service is a wildcard never matches; the
 // region matches with MatchWildcards folding case, the resource without.
-func (a ARN) Match(candidate ARN, m AccountMatch) bool {
+func (a ARN) Match(candidate ARN, m AccountMatch) bool { return a.match(candidate, m, nil) }
+
+// match is Match within budget.
+func (a ARN) match(candidate ARN, m AccountMatch, budget *meter) bool {
 	if candidate.Partition == PartitionWildcard ||
 		a.Partition != candidate.Partition && a.Partition != PartitionWildcard {
 		return false
@@ -366,7 +369,7 @@ func (a ARN) Match(candidate ARN, m AccountMatch) bool {
 		a.Service != candidate.Service && a.Service != ServiceWildcard {
 		return false
 	}
-	return MatchWildcards(a.Region, candidate.Region, true) &&
-		m.match(a.Account, candidate.Account) &&
-		MatchWildcards(a.Resource, candidate.Resource, false)
+	return budget.wildcards(a.Region, candidate.Region, true) &&
+		m.match(a.Account, candidate.Account, budget) &&
+		budget.wildcards(a.Resource, candidate.Resource, false)
 }

@@ -41,6 +41,8 @@ type segment struct {
 	next        []reach
 	ends        []classEnd
 	words, held []uint64
+	// looked is what the last read costs besides its elements, in steps.
+	looked int
 }
 
 // segmentEdge is what an element leads to after some bytes.
@@ -83,8 +85,10 @@ type element struct {
 func (s *segment) read(p int, v string, n int, fold bool, at func(p int, ends []classEnd) (element, []classEnd)) {
 	s.at, s.stars, s.edges, s.first, s.sets = s.at[:0], s.stars[:0], s.edges[:0], s.first[:0], s.sets[:0]
 	size := len(v) - n
+	s.looked = 0
 	if s.of != v {
 		s.of, s.present = v, bytesOf(v)
+		s.looked = len(v) / 4
 	}
 	s.ended = -1
 	s.next = append(s.next[:0], reach{at: p})
@@ -115,6 +119,7 @@ func (s *segment) read(p int, v string, n int, fold bool, at func(p int, ends []
 				}
 				s.edges = append(s.edges, segmentEdge{to: end.to, set: int32(len(s.sets))}) //nolint:gosec // as above
 				s.sets = append(s.sets, end.set)
+				s.looked += setSteps
 				s.reach(end.to, from.used+1)
 			}
 		}
@@ -145,13 +150,63 @@ func (s *segment) takes(e segmentEdge, b byte) bool {
 	return s.sets[e.set].has(b)
 }
 
+// wordsAStep is how many words of a segment matches works on in the time a try
+// takes for a step.
+const wordsAStep = 5
+
+// setSteps is how many steps of a try it costs to read an edge of a bracket
+// expression, which up to 256 bytes may take.
+const setSteps = 16
+
+// readSteps is what it took to read s.
+func (s *segment) readSteps() int { return readCost*len(s.at) + s.looked }
+
+// passSteps is about how many steps it takes to read a segment of size elements,
+// bracket expressions of a few members among them, and to match it at n places.
+// For no value that a request's headers hold, 64 KiB at most, is it more than
+// requestSteps, with three elements and three places for each byte as
+// likeUnitsLong has them.
+func passSteps(n, size int) int {
+	return n/4 + (readCost+setSteps+8*memberSteps)*size + runSteps(n, size)
+}
+
+// runSteps is what is left of passSteps once the segment is read.
+func runSteps(n, size int) int { return 512 + n*(1+size/64/wordsAStep) }
+
+// price is runSteps for s as it was read: an edge that leads past the next
+// element costs a step at each place, and an anyCharacter a second look at every
+// element.
+func (s *segment) price(n int) int {
+	if s.matchesNothing() {
+		n = 0
+	}
+	jumps, looks := 0, 1
+	for i := range len(s.at) {
+		for _, e := range s.edges[s.first[i]:s.first[i+1]] {
+			switch {
+			case e.set == anyCharacter:
+				looks = 2
+			case e.to != i+1:
+				jumps++
+			}
+		}
+	}
+	return looks*runSteps(n, len(s.at)) + jumps*n
+}
+
+// matchesNothing is whether no byte of the value read leads on from the
+// segment's start, which does not end it.
+func (s *segment) matchesNothing() bool {
+	return s.first[1] == 0 && s.ended != 0 && len(s.stars) == 0
+}
+
 // match finds the first place from n on, or n alone when once is set, from
 // which the segment matches v, up to its end where the segment ends the
 // pattern. It returns the place in the pattern of the star the match reaches,
 // or -1 for the pattern's end, and the place in v. next is the place a try
 // after the one at n starts from.
 func (s *segment) match(v string, n int, once bool, next func(n int) int) (ok bool, star, end int) {
-	if s.first[1] == 0 && s.ended != 0 && len(s.stars) == 0 {
+	if s.matchesNothing() {
 		return false, -1, 0
 	}
 	matches := s.matches(v, n)
@@ -308,7 +363,6 @@ func shift(now, after, step []uint64) {
 // pattern's end, and the place in v.
 func (r *classReader) matchLong(v string, p, n int, once bool) (ok bool, star, end int) {
 	s := r.t.workspace().segment()
-	defer func() { r.t.work.walked += len(s.at) * (1 + (len(v)-n)/64) }()
 	s.read(p, v, n, r.fold, func(p int, ends []classEnd) (element, []classEnd) {
 		c := r.at(p)
 		p++
@@ -329,13 +383,18 @@ func (r *classReader) matchLong(v string, p, n int, once bool) (ok bool, star, e
 		}
 		return element{kind: oneByte, b: r.lower(c), next: p}, ends
 	})
+	r.t.work.budget.spend(s.readSteps())
+	if !r.t.work.budget.affords(s.price(len(v) - n)) {
+		return false, -1, 0
+	}
+	r.t.work.walked += len(s.at) * (1 + (len(v)-n)/64)
 	return s.match(v, n, once, func(n int) int { return n + 1 })
 }
 
 // afterStars is the place of the first byte from p on that is not a star.
 func (t *text) afterStars(p int) int {
 	for p < t.end && t.at(p) == '*' {
-		t.workspace().walked++
+		t.workspace().walk()
 		p++
 		if v := t.held(); v != nil {
 			p = max(p, t.base+min(v.notStar(), len(t.cur)))
@@ -362,6 +421,10 @@ func likeLong(v string, d *text, p, n int) (ok bool, star, end int) {
 			return element{kind: oneByte, b: c, next: p + 1}, ends
 		}
 	})
+	d.work.budget.spend(s.readSteps())
+	if !d.work.budget.affords(s.price(len(v) - n)) {
+		return false, -1, 0
+	}
 	return s.match(v, n, false, func(n int) int {
 		_, size := utf8.DecodeRuneInString(v[n:])
 		return n + size
@@ -371,6 +434,9 @@ func likeLong(v string, d *text, p, n int) (ok bool, star, end int) {
 // unitBytes is how many bytes stand for a UTF-16 unit in likeUnitsLong, whose
 // segments take a value of bytes.
 const unitBytes = 3
+
+// unitSteps is how many steps it costs to write a byte's unit as unitBytes.
+const unitSteps = 4
 
 func unitByte(u rune, i int) byte { return byte(u >> (8 * i)) } //nolint:gosec // the i-th byte of u
 
@@ -418,6 +484,9 @@ func likeUnitsLong(v, d *text, p, from unitAt) (ok, more bool, star, end unitAt)
 		units = new(unitText)
 		d.work.units = units
 	}
+	if units.of != v.cur {
+		d.work.budget.spend(unitSteps * len(v.cur))
+	}
 	units.set(v)
 	start, _ := slices.BinarySearchFunc(units.at, from, unitAt.compare)
 	// A place in the segment is a unit's in d, and one of its bytes.
@@ -446,6 +515,10 @@ func likeUnitsLong(v, d *text, p, from unitAt) (ok, more bool, star, end unitAt)
 		}
 		return e, ends
 	})
+	d.work.budget.spend(s.readSteps())
+	if !d.work.budget.affords(s.price(len(units.bytes) - start*unitBytes)) {
+		return false, false, star, end
+	}
 	ok, at, n := s.match(units.bytes, start*unitBytes, false, func(n int) int { return n + unitBytes })
 	if !ok || at < 0 {
 		return ok, false, star, end

@@ -18,12 +18,21 @@ import (
 // match_wildcards hands fnmatch std::string::data(), so each string ends at
 // its first NUL.
 func MatchWildcards(pattern, input string, caseInsensitive bool) bool {
-	m := fnmatcher{pattern: rgwtext.CString(pattern), input: rgwtext.CString(input), fold: caseInsensitive}
-	matches := m.match()
-	if m.work != nil {
-		m.work.reset()
-		matchWorkPool.Put(m.work)
+	return (*meter)(nil).wildcards(pattern, input, caseInsensitive)
+}
+
+// wildcards is MatchWildcards within m.
+func (m *meter) wildcards(pattern, input string, caseInsensitive bool) bool {
+	if m.refuses() {
+		return false
 	}
+	f := fnmatcher{pattern: rgwtext.CString(pattern), input: rgwtext.CString(input), fold: caseInsensitive, budget: m}
+	matches := f.match()
+	if f.work != nil {
+		f.work.reset()
+		matchWorkPool.Put(f.work)
+	}
+	m.spend(pairSteps(len(pattern)+len(input)) + f.owes())
 	return matches
 }
 
@@ -41,10 +50,11 @@ func matchText(pattern *text, input string, caseInsensitive bool) bool {
 	// it. One that has none is matched faster as a string, and no try of it goes
 	// further than the input's bytes do.
 	if s, ok := pattern.whole(); ok && (pattern.held() == nil || pattern.held().indexByte('[') < 0) {
-		m := fnmatcher{pattern: rgwtext.CString(s), input: input, fold: caseInsensitive, work: pattern.work}
+		m := fnmatcher{pattern: rgwtext.CString(s), input: input, fold: caseInsensitive, work: pattern.work, budget: pattern.budget()}
 		matches := m.match()
 		if pattern.work != nil {
 			pattern.work.walked += m.steps
+			m.budget.spend(byteSearchSteps(len(s)) + m.owes())
 		}
 		return matches
 	}
@@ -57,9 +67,10 @@ func matchText(pattern *text, input string, caseInsensitive bool) bool {
 		return false
 	}
 	pattern, input = rest, input[n:]
-	m := fnmatcher{input: input, fold: caseInsensitive, work: pattern.work, src: pattern, inParts: true}
+	m := fnmatcher{input: input, fold: caseInsensitive, work: pattern.work, src: pattern, inParts: true, budget: pattern.budget()}
 	matches := m.match()
 	pattern.workspace().walked += m.steps
+	m.budget.spend(m.owes())
 	return matches
 }
 
@@ -100,6 +111,11 @@ type fnmatcher struct {
 	// steps are the bytes of pattern the tries walked, and limit how many
 	// there may be up to the next star, or 0 for no limit.
 	steps, limit int
+	// skipped are the bytes of input searched for one that a try may start at,
+	// and searches the steps it took to look for a segment, and to measure it.
+	// budget is what the match may cost, and paid how much it has spent of that.
+	skipped, searches, paid int
+	budget                  *meter
 	// cut is the element at which a try that the limit ended goes on, and short
 	// whether the limit ended the walk of a bracket expression.
 	cut   int
@@ -114,6 +130,15 @@ type fnmatcher struct {
 	// walks, when set, is where the walks of pattern are remembered from
 	// one input to the next.
 	walks *patternWalks
+}
+
+// owes is how many steps the match has taken and not spent yet, but for
+// matchLong's, which spends its own.
+func (m *fnmatcher) owes() int {
+	took := m.steps + byteSearchSteps(m.skipped) + m.searches
+	owed := took - m.paid
+	m.paid = took
+	return owed
 }
 
 // charClassMaxLength is glibc's CHARCLASS_NAME_MAX, which bounds a [:name:].
@@ -279,17 +304,26 @@ func (m *fnmatcher) match() bool {
 		for from := p; n < len(m.input); n++ {
 			if c != '[' && m.lower(m.input[n]) != first {
 				if m.fold {
+					m.searches++
 					continue
 				}
 				i := strings.IndexByte(m.input[n+1:], first)
 				if i < 0 {
+					m.skipped += len(m.input) - n
 					return false
 				}
+				m.skipped += i
 				n += 1 + i
 			}
 			var starN int
 			reached, p, starN = m.try(from, n)
 			m.steps += p - from
+			if m.steps-m.paid > owedSteps {
+				m.budget.spend(m.owes())
+				if m.budget.refuses() {
+					return false
+				}
+			}
 			for reached == tryIsLong {
 				// The try goes on from where it stopped.
 				at, atN := m.cut, starN
@@ -305,6 +339,7 @@ func (m *fnmatcher) match() bool {
 					spent := m.steps - began
 					most := measureLimit(left, spent)
 					s := m.segmentSize(from, most)
+					m.searches += min(s.about, most)
 					switch {
 					case s.least > left:
 						return false
@@ -316,13 +351,15 @@ func (m *fnmatcher) match() bool {
 					case s.literal && m.join():
 						i := strings.Index(m.input[n:], m.pattern[from:from+s.least])
 						if i < 0 {
+							m.searches += searchSteps(left, s.least)
 							return false
 						}
+						m.searches += searchSteps(i, s.least)
 						reached, p, starN = tryReachesStar, from+s.least+1, n+i+s.least
 						continue
 					default:
 						m.join()
-						measured, pass = true, m.steps+passCost(left, s.about)
+						measured, pass = true, m.steps+m.budget.tries(passCost(left, s.about), passSteps(left, s.about), m.unread(math.MaxInt, readCost, began))
 						m.limit = pass
 					}
 				}
@@ -445,10 +482,13 @@ func (m *fnmatcher) indexByte(p int, c byte) int {
 	if p >= len(m.pattern) {
 		return -1
 	}
-	if i := strings.IndexByte(m.pattern[p:], c); i >= 0 {
-		return p + i
+	i := strings.IndexByte(m.pattern[p:], c)
+	if i < 0 {
+		m.skipped += len(m.pattern) - p
+		return -1
 	}
-	return -1
+	m.skipped += i
+	return p + i
 }
 
 // tryEnd is how a try of the pattern up to its next star ends.
@@ -466,6 +506,7 @@ const (
 // matchLong is try, at the first place from n on that it does not fail at, or at
 // n alone when once is set, through classReader.matchLong.
 func (m *fnmatcher) matchLong(p, n int, once bool) (reached tryEnd, nextP, nextN int) {
+	m.budget.spend(m.owes())
 	if m.long == nil {
 		if m.work == nil {
 			m.work = matchWorkPool.Get().(*matchWork) //nolint:errcheck,forcetypeassert // the pool holds nothing else
@@ -475,6 +516,7 @@ func (m *fnmatcher) matchLong(p, n int, once bool) (reached tryEnd, nextP, nextN
 			m.src = &m.work.plain
 			m.src.work = m.work
 		}
+		m.work.budget = m.budget
 		m.long = &m.work.classes
 		m.long.set(m.src, m.fold)
 	}
@@ -825,10 +867,15 @@ func isCType(name string, b byte) (member, known bool) {
 // The two agree on action names, which have one colon; docs/differences.md
 // records where they differ for ARNs.
 func MatchPolicy(pattern, input string, action bool) bool {
+	return (*meter)(nil).policy(pattern, input, action)
+}
+
+// policy is MatchPolicy within m.
+func (m *meter) policy(pattern, input string, action bool) bool {
 	for {
 		p, patRest, patMore := strings.Cut(pattern, ":")
 		in, inRest, inMore := strings.Cut(input, ":")
-		if patMore != inMore || !MatchWildcards(p, in, action) {
+		if patMore != inMore || !m.wildcards(p, in, action) {
 			return false
 		}
 		if !patMore {

@@ -50,7 +50,18 @@ type matchWork struct {
 	// walked is about how many bytes of patterns, times the places of the
 	// input, the matches went over, and passed those that were not tries.
 	walked, passed int
+	// budget is what the matches may cost.
+	budget *meter
 }
+
+// walk counts a step of a classReader, over a member of an expression as a rule.
+func (w *matchWork) walk() {
+	w.walked++
+	w.budget.spend(memberSteps)
+}
+
+// memberSteps is what it costs to read a member of a bracket expression.
+const memberSteps = 4
 
 // maxKept is how many elements of each of its slices a matchWork keeps the
 // memory of in a pool: about as many as a request's headers have bytes, so that
@@ -75,6 +86,14 @@ func (t *text) workspace() *matchWork {
 		t.work = new(matchWork)
 	}
 	return t.work
+}
+
+// budget is what matching the text may cost.
+func (t *text) budget() *meter {
+	if t.work == nil {
+		return nil
+	}
+	return t.work.budget
 }
 
 func (w *matchWork) segment() *segment {
@@ -287,6 +306,7 @@ func (t *text) afterLiteral(input string, special func(s string) int, eq func(a,
 	for i < t.end {
 		v := t.value(i)
 		part := t.cur[i-t.base:]
+		t.budget().spend(1 + byteSearchSteps(len(part)))
 		if v != nil && v.first(askedSpecial, special) >= 0 || v == nil && special(part) >= 0 {
 			break
 		}
@@ -302,6 +322,7 @@ func (t *text) afterLiteral(input string, special func(s string) int, eq func(a,
 
 // join is the text in one piece, which lasts until the next join.
 func (t *text) join() string {
+	t.budget().spend(byteSearchSteps(t.end - t.lo))
 	b := t.workspace().joined[:0]
 	for i := t.lo; i < t.end; i = t.base + len(t.cur) {
 		t.at(i)
@@ -313,12 +334,16 @@ func (t *text) join() string {
 
 // index is the index of the first c at or after from, or -1.
 func (t *text) index(from int, c byte) int {
+	steps := 0
+	defer func() { t.budget().spend(steps) }()
 	for from < t.end {
+		steps++
 		var j int
 		if v := t.value(from); v != nil {
 			j = v.indexByte(c)
 		} else {
 			j = strings.IndexByte(t.cur[from-t.base:], c)
+			steps += byteSearchSteps(len(t.cur) - (from - t.base))
 		}
 		if j >= 0 {
 			return from + j
@@ -415,6 +440,8 @@ type foldedValues struct {
 	one requestValue
 	// used are the values looked up so far, no more than the request holds.
 	used []*requestValue
+	// budget is charged for what is asked of each.
+	budget *meter
 }
 
 func (f *foldedValues) all(name string) []string {
@@ -428,6 +455,7 @@ func (f *foldedValues) all(name string) []string {
 // of is the one value the request has for name, nil when it has none or
 // several.
 func (f *foldedValues) of(name string) *requestValue {
+	f.budget.spend(variableSteps)
 	vals := f.all(name)
 	if len(vals) != 1 {
 		return nil
@@ -442,6 +470,7 @@ func (f *foldedValues) of(name string) *requestValue {
 		v = new(requestValue)
 	}
 	v.s, v.vals = vals[0], vals
+	f.budget.spend(askedCount * scanSteps(len(v.s)))
 	f.used = append(f.used, v)
 	return v
 }
@@ -471,13 +500,15 @@ var conditionTextsPool = sync.Pool{New: func() any {
 }}
 
 // newConditionTexts takes the texts from a pool, to which release gives them
-// back.
-func newConditionTexts(env Env, ds []string) *conditionTexts {
+// back. What relates them to the request's values spends budget.
+func newConditionTexts(env Env, ds []string, budget *meter) *conditionTexts {
 	c := conditionTextsPool.Get().(*conditionTexts) //nolint:errcheck,forcetypeassert // the pool holds nothing else
 	c.ds = ds
-	addFoldedKeys(c.values.byKey, env)
+	budget.spend(addFoldedKeys(c.values.byKey, env))
+	c.values.budget = budget
 	c.values.name, c.values.used = c.key[:0], c.used[:0]
 	c.t.parts, c.t.work = c.few[:0], &c.work
+	c.work.budget = budget
 	return c
 }
 
@@ -497,6 +528,9 @@ func (c *conditionTexts) release() {
 // until the next one.
 func (c *conditionTexts) contains(f func(d *text) bool) bool {
 	for _, d := range c.ds {
+		if c.work.budget.refuses() {
+			return false
+		}
 		if c.t.set(&c.values, d) && f(&c.t) {
 			return true
 		}
@@ -510,7 +544,10 @@ type textMatch func(v string, d *text) bool
 // anyText is anyPair over a condition's texts.
 func anyText(vs []string, ds *conditionTexts, f textMatch) bool {
 	return ds.contains(func(d *text) bool {
-		return slices.ContainsFunc(vs, func(v string) bool { return f(v, d) })
+		return slices.ContainsFunc(vs, func(v string) bool {
+			d.budget().spend(pairSteps(len(v)))
+			return f(v, d)
+		})
 	})
 }
 
@@ -532,7 +569,15 @@ func textEqual(v string, d *text) bool {
 }
 
 // textEqualFold is rgwtext.EqualFold.
-func textEqualFold(v string, d *text) bool { return d.eachPart(v, rgwtext.EqualFold) }
+func textEqualFold(v string, d *text) bool {
+	return d.eachPart(v, func(a, b string) bool {
+		d.budget().spend(foldSteps(a))
+		return rgwtext.EqualFold(a, b)
+	})
+}
+
+// foldSteps is what it costs to compare s without regard to ASCII's case.
+func foldSteps(s string) int { return len(s) / 4 }
 
 // eachPart is whether v is as long as t, and eq holds for each part of t and
 // what v holds in its place.
@@ -553,10 +598,16 @@ func (t *text) eachPart(v string, eq func(a, b string) bool) bool {
 // eachRune is whether v and t hold as many characters, and eq holds for each
 // two in the same place.
 func (t *text) eachRune(v string, eq func(a, b rune) bool) bool {
+	same, steps := t.compareRunes(v, eq)
+	t.budget().spend(steps)
+	return same
+}
+
+func (t *text) compareRunes(v string, eq func(a, b rune) bool) (same bool, steps int) {
 	i := 0
 	for v != "" {
 		if i >= t.end {
-			return false
+			return false, steps
 		}
 		t.at(i)
 		part := t.cur[i-t.base:]
@@ -568,34 +619,46 @@ func (t *text) eachRune(v string, eq func(a, b rune) bool) bool {
 				break
 			}
 			if x != y && asciiLower(x) != asciiLower(y) {
-				return false
+				return false, steps + k
 			}
 			k++
 		}
 		if k > 0 {
 			i, v = i+k, v[k:]
+			steps += k
 			continue
 		}
+		steps += runeSteps
 		x, m := utf8.DecodeRuneInString(v)
 		y, n := t.runeAt(i)
-		if x != y && !eq(x, y) {
-			return false
+		if x != y {
+			steps += mapSteps
+			if !eq(x, y) {
+				return false, steps
+			}
 		}
 		i, v = i+n, v[m:]
 	}
-	return i == t.end
+	return i == t.end, steps
 }
 
+// runeSteps is what it costs to decode and compare a character outside ASCII, and
+// mapSteps to look for the other cases of one.
+const (
+	runeSteps = 4
+	mapSteps  = 8
+)
+
 // textSimpleFold is strings.EqualFold, Unicode's simple folding.
-func textSimpleFold(v string, d *text) bool {
-	return d.eachRune(v, func(a, b rune) bool {
-		for r := unicode.SimpleFold(a); r != a; r = unicode.SimpleFold(r) {
-			if r == b {
-				return true
-			}
+func textSimpleFold(v string, d *text) bool { return d.eachRune(v, simpleFolded) }
+
+func simpleFolded(a, b rune) bool {
+	for r := unicode.SimpleFold(a); r != a; r = unicode.SimpleFold(r) {
+		if r == b {
+			return true
 		}
-		return false
-	})
+	}
+	return false
 }
 
 // textCaseMapped is whether v and d are equal character by character once
@@ -603,9 +666,9 @@ func textSimpleFold(v string, d *text) bool {
 // lower case from there. It calls U+0130 and U+0131, a capital I with a dot
 // and a small i without one, equal to I and to i, which Unicode's simple
 // folding does not.
-func textCaseMapped(v string, d *text) bool {
-	return d.eachRune(v, func(a, b rune) bool {
-		a, b = unicode.ToUpper(a), unicode.ToUpper(b)
-		return a == b || unicode.ToLower(a) == unicode.ToLower(b)
-	})
+func textCaseMapped(v string, d *text) bool { return d.eachRune(v, caseMapped) }
+
+func caseMapped(a, b rune) bool {
+	a, b = unicode.ToUpper(a), unicode.ToUpper(b)
+	return a == b || unicode.ToLower(a) == unicode.ToLower(b)
 }

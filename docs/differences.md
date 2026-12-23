@@ -7763,6 +7763,43 @@ rgw-go does the following.
   `*` with 64 places of the pattern at once. In a bracket expression, a policy
   variable's value is walked once, and each repetition of the variable then
   costs a few steps. The answers are the same.
+- **A request whose policies cost too much to match is refused.** radosgw
+  matches a policy's patterns however long that takes
+  (`docs/ceph-upstream-bugs.md`, "[radosgw matches a bucket policy's patterns
+  however long that
+  takes](ceph-upstream-bugs.md#radosgw-matches-a-bucket-policys-patterns-however-long-that-takes)").
+  rgw-go counts what the matching costs, in steps of about one byte compared,
+  1 to 9 ns each. An evaluation of a policy may take 16 steps for each byte of
+  the policy, of which all those for one request have 3 × 2^30 between them, and
+  2^27 more, 0.2 to 1.2 s of processor time. An evaluation that needs more
+  denies, whatever the policy says, and never allows. A request of 1000 keys can
+  take both shares whole: up to 28 s, the most measured on one core for 1 MiB of
+  policy and 16,000 bytes of headers, evaluated in process and not through a
+  gateway. The request is answered 403
+  AccessDenied as after any policy's Deny, which an admin user's request passes.
+  The checks of the keys of a DeleteObjects, and of their governance bypass, are
+  of one request.
+  - Refused, with 16,000 bytes of headers: from about 20 KB of patterns made to
+    be slow, such as `*a?N*` on a header of `a`, and 1 MiB of `*aN*`; and,
+    whatever the headers, one pattern of `*`, then `a?` 75,000 times, then `N*`,
+    on a key of 300,000 bytes in a DeleteObjects. One pattern on one header or on
+    a key in the URL is refused only where it holds more than about 2,000 bracket
+    expressions that end at different places for different bytes.
+  - Not refused: one check of a policy of 1 MiB of patterns such as
+    `https://*.example.com/*`, on a header of 2000 bytes. On one of 16,000 that
+    holds many dots, 1 MiB of `*.example.com/*` is refused.
+  - Every one of a DeleteObjects's 1000 keys is answered under 20 KB of such
+    patterns, Amazon S3's limit for a policy, with headers of up to 1000 bytes,
+    and under up to 500 KB with headers of 200 bytes. A DeleteObjects that needs
+    more is refused its later keys: under 1 MiB from about the 500th on with
+    headers of 200 bytes, and from the 40th to the 800th on with 1000 bytes,
+    which differs from pattern to pattern.
+  - A DeleteObjects that comes near the limit may refuse other keys from one run
+    to the next, since it checks several at once. Each refused key is in the
+    response as AccessDenied.
+  - The log says so once for a request, as a warning: "denying a request whose
+    policies cost too much to match", with the request's id, the action, the
+    bucket and the rule that denied.
 - **A policy ARN of any length is read.** radosgw's ARN expression uses stack
   for each character, and one that is long enough ends the process: 874
   characters in a Resource do on v20.2.6 (`docs/ceph-upstream-bugs.md`,

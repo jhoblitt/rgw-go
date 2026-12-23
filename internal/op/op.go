@@ -75,7 +75,12 @@ type Op interface {
 // has returned. A panic releases nothing, since a goroutine the op started
 // may still be reading a Head and nothing joined it; the buffers are left to
 // the GC and forgotten, so the free list stops counting them lent.
+//
+// Each request has one PolicyBudget, however many ops Run drives for it.
 func Run(ctx context.Context, o Op, r *Request) error {
+	if r.PolicyBudget == nil {
+		r.PolicyBudget = policy.NewBudget()
+	}
 	over := false
 	defer func() {
 		if !over {

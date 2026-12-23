@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
@@ -109,7 +110,7 @@ func (e *Evaluator) VerifyUser(ctx context.Context, r *op.Request, a policy.Acti
 		arn = policy.BucketARN(r.Tenant, r.Bucket)
 	}
 	env := buildEnv(e.cfg, r, a, nil, requestVersion(r))
-	effect, rule := e.evaluate(env, id, id.IdentityType() == meta.IdentityRoot, a, arn, nil, ids)
+	effect, rule := e.evaluate(ctx, r, env, id, id.IdentityType() == meta.IdentityRoot, a, arn, nil, ids)
 	switch effect {
 	case policy.Deny:
 		return e.decided(ctx, a, rule, op.ErrAccessDenied)
@@ -509,7 +510,7 @@ func (e *Evaluator) verifyBucket(ctx context.Context, r *op.Request, a policy.Ac
 		a: a, perm: perm, arn: arn, ids: ids, bucket: b, reqBlock: reqBlock,
 		env: buildEnv(e.cfg, r, a, add, v), ownerOnly: ownerOnly,
 	}
-	ok, rule := e.permit(r, &c)
+	ok, rule := e.permit(ctx, r, &c)
 	return e.decided(ctx, a, rule, denial(ok))
 }
 
@@ -531,7 +532,7 @@ func (e *Evaluator) verifyObject(ctx context.Context, r *op.Request, a policy.Ac
 		bucket: b, reqBlock: reqBlock, object: &oacl,
 		env: buildEnv(e.cfg, r, a, add, v),
 	}
-	ok, rule := e.permit(r, &c)
+	ok, rule := e.permit(ctx, r, &c)
 	return e.decided(ctx, a, rule, denial(ok))
 }
 
@@ -593,7 +594,7 @@ func (e *Evaluator) missingObject(ctx context.Context, r *op.Request, a policy.A
 		a: policy.S3ListBucket, perm: acl.PermFor(policy.S3ListBucket), arn: policy.BucketARN(bid.Tenant, bid.Name),
 		env: env, ids: ids, bucket: b, reqBlock: reqBlock,
 	}
-	if ok, rule := e.permit(r, &c); !ok {
+	if ok, rule := e.permit(ctx, r, &c); !ok {
 		return e.decided(ctx, a, "missing object, may not list: "+rule, mark(op.ErrAccessDenied))
 	}
 	return e.decided(ctx, a, "missing object, may list", mark(fmt.Errorf("%w: %s", op.ErrNoSuchKey, key)))
@@ -637,7 +638,7 @@ type check struct {
 // (https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_common.cc#L1582-L1609 at v21.1.2;
 // docs/differences.md, "rgw-go stores and enforces ownership controls a floor
 // radosgw ignores").
-func (e *Evaluator) permit(r *op.Request, c *check) (ok bool, rule string) {
+func (e *Evaluator) permit(ctx context.Context, r *op.Request, c *check) (ok bool, rule string) {
 	id := identity{id: &r.Identity}
 	if v, present := op.HeaderValue(r.Header, "X-Amz-Expected-Bucket-Owner"); present {
 		if r.BucketRec == nil || v != expectedOwner(r.BucketRec.Info.Owner) {
@@ -645,7 +646,7 @@ func (e *Evaluator) permit(r *op.Request, c *check) (ok bool, rule string) {
 		}
 	}
 	if r.Identity.Account == nil {
-		return e.permitOne(r, id, c, false, true, c.bucket.policy, c.ids)
+		return e.permitOne(ctx, r, id, c, false, true, c.bucket.policy, c.ids)
 	}
 	accountRoot := id.IdentityType() == meta.IdentityRoot
 	owner := c.bucket.acl.Owner.ID
@@ -653,12 +654,12 @@ func (e *Evaluator) permit(r *op.Request, c *check) (ok bool, rule string) {
 		owner = c.object.Owner.ID
 	}
 	if id.IsOwnerOf(owner) {
-		return e.permitOne(r, id, c, accountRoot, false, c.bucket.policy, c.ids)
+		return e.permitOne(ctx, r, id, c, accountRoot, false, c.bucket.policy, c.ids)
 	}
-	if ok, rule = e.permitOne(r, id, c, accountRoot, false, nil, c.ids); !ok {
+	if ok, rule = e.permitOne(ctx, r, id, c, accountRoot, false, nil, c.ids); !ok {
 		return false, "cross-account identity: " + rule
 	}
-	ok, rule = e.permitOne(r, id, c, false, true, c.bucket.policy, nil)
+	ok, rule = e.permitOne(ctx, r, id, c, false, true, c.bucket.policy, nil)
 	return ok, "cross-account resource: " + rule
 }
 
@@ -689,7 +690,7 @@ func expectedOwner(o meta.Owner) string {
 // docs/differences.md, as for permit). A check that asks for acl.PermNone, as
 // a write's for its ACL and tag headers (op's verifyACLAndTags), asks only
 // whether a policy denies, so the setting does not change its answer.
-func (e *Evaluator) permitOne(r *op.Request, id identity, c *check, accountRoot, withACL bool,
+func (e *Evaluator) permitOne(ctx context.Context, r *op.Request, id identity, c *check, accountRoot, withACL bool,
 	resource *policy.Policy, ids []*policy.Policy,
 ) (ok bool, rule string) {
 	if !requesterPays(r, id) {
@@ -699,7 +700,7 @@ func (e *Evaluator) permitOne(r *op.Request, id identity, c *check, accountRoot,
 		return false, "restrict public buckets"
 	}
 	var effect policy.Effect
-	switch effect, rule = e.evaluate(c.env, id, accountRoot, c.a, c.arn, resource, ids); effect {
+	switch effect, rule = e.evaluate(ctx, r, c.env, id, accountRoot, c.a, c.arn, resource, ids); effect {
 	case policy.Deny:
 		return false, rule
 	case policy.Allow:
@@ -725,9 +726,24 @@ func (e *Evaluator) permitOne(r *op.Request, id identity, c *check, accountRoot,
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_common.cc#L1146-L1168,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L1159-L1181),
 // so their Principal elements are ignored.
-func (e *Evaluator) evaluate(env policy.Env, id identity, accountRoot bool, a policy.Action, arn policy.ARN,
-	resource *policy.Policy, ids []*policy.Policy,
+//
+// The evaluations share r's PolicyBudget, and one that costs more than is left
+// of it denies.
+func (e *Evaluator) evaluate(ctx context.Context, r *op.Request, env policy.Env, id identity, accountRoot bool, a policy.Action,
+	arn policy.ARN, resource *policy.Policy, ids []*policy.Policy,
 ) (effect policy.Effect, rule string) {
+	budget := r.PolicyBudget
+	if budget == nil {
+		budget = policy.NewBudget()
+	}
+	env.SetBudget(budget)
+	defer func() {
+		if effect == policy.Deny && budget.Refused() {
+			bucket, _, _ := strings.Cut(arn.Resource, "/")
+			slog.WarnContext(ctx, "denying a request whose policies cost too much to match", slog.String("request_id", r.ID),
+				slog.String("op", a.String()), slog.String("bucket", bucket), slog.String("rule", rule))
+		}
+	}()
 	identityRes := policy.Pass
 	for _, p := range ids {
 		switch p.Eval(env, nil, a, &arn, e.sem) {

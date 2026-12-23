@@ -506,7 +506,7 @@ var _ = Describe("The cost of matching a condition's values", func() {
 			}
 			var env Env
 			env.Add("aws:Referer", strings.Repeat(referer, header/len(referer)))
-			ds := newConditionTexts(env, values)
+			ds := newConditionTexts(env, values, nil)
 			defer ds.release()
 			match, _, _ := variableForm(op)
 			v = strings.Repeat(v, header/len(v))
@@ -535,7 +535,7 @@ var _ = Describe("The cost of matching a condition's values", func() {
 		func(d, referer, v string) {
 			var env Env
 			env.Add("aws:Referer", referer)
-			ds := newConditionTexts(env, []string{d})
+			ds := newConditionTexts(env, []string{d}, nil)
 			defer ds.release()
 			Expect(anyText([]string{v}, ds, textLike)).To(BeFalse())
 			Expect(ds.work.walked).To(BeNumerically(">=", 4000))
@@ -548,7 +548,7 @@ var _ = Describe("The cost of matching a condition's values", func() {
 		var env Env
 		env.Add("aws:Referer", "b"+strings.Repeat("a", 7999))
 		d := "*[a${aws:Referer}][" + strings.Repeat("[.a.][:", 40000) + "]N"
-		ds := newConditionTexts(env, []string{d})
+		ds := newConditionTexts(env, []string{d}, nil)
 		defer ds.release()
 		Expect(anyText([]string{"ab"}, ds, textLike)).To(BeFalse())
 		// A pass after the tries would read a third of it again.
@@ -558,7 +558,7 @@ var _ = Describe("The cost of matching a condition's values", func() {
 	It("tries each of a list at one place without a pass, up to the longest class name", func() {
 		var env Env
 		env.Add("aws:Referer", "[:"+strings.Repeat("a", charClassMaxLength-8))
-		ds := newConditionTexts(env, slices.Repeat([]string{"*[${aws:Referer}]N"}, 100))
+		ds := newConditionTexts(env, slices.Repeat([]string{"*[${aws:Referer}]N"}, 100), nil)
 		defer ds.release()
 		Expect(anyText([]string{"a"}, ds, textLike)).To(BeFalse())
 		Expect(ds.work.passed).To(BeZero())
@@ -567,7 +567,7 @@ var _ = Describe("The cost of matching a condition's values", func() {
 	It("tries each of a list at a few places, though the request's value takes a pass of its own", func() {
 		var env Env
 		env.Add("aws:Referer", "*[!"+strings.Repeat("a", 4000))
-		ds := newConditionTexts(env, slices.Repeat([]string{"?${aws:Referer}"}, 100))
+		ds := newConditionTexts(env, slices.Repeat([]string{"?${aws:Referer}"}, 100), nil)
 		defer ds.release()
 		Expect(anyText([]string{"bb"}, ds, textLike)).To(BeFalse())
 		// A pass for each is over 400,000 steps.
@@ -578,7 +578,7 @@ var _ = Describe("The cost of matching a condition's values", func() {
 		var env Env
 		env.Add("aws:Referer", strings.Repeat("a", 8000))
 		d := strings.Repeat("*[b"+strings.Repeat("${aws:Referer}", 24)+"]N", 12) + "x"
-		ds := newConditionTexts(env, []string{d})
+		ds := newConditionTexts(env, []string{d}, nil)
 		defer ds.release()
 		Expect(anyText([]string{strings.Repeat("bN", 12)}, ds, textLike)).To(BeFalse())
 		Expect(ds.work.walked).To(BeNumerically("<", 120*(len(d)+8000)))
@@ -588,7 +588,7 @@ var _ = Describe("The cost of matching a condition's values", func() {
 		d := "*[" + strings.Repeat("${aws:Referer}", 300)
 		env := Env{}
 		env.Add("aws:Referer", strings.Repeat("a", 8000))
-		ds := newConditionTexts(env, []string{d})
+		ds := newConditionTexts(env, []string{d}, nil)
 		defer ds.release()
 		Expect(anyText([]string{strings.Repeat("b", fewPlaces)}, ds, textLike)).To(BeFalse())
 		Expect(ds.work.walked).To(BeNumerically("<", 40*(len(d)+8000)))
@@ -603,7 +603,7 @@ var _ = Describe("The cost of matching a condition's values", func() {
 				n += len(d) + 3
 			}
 			patterns := slices.Repeat(list, max(1, size/n))
-			ds := newConditionTexts(env, patterns)
+			ds := newConditionTexts(env, patterns, nil)
 			defer ds.release()
 			Expect(anyText([]string{strings.Repeat("b", places)}, ds, textLike)).To(BeFalse())
 			w := ds.work
@@ -637,7 +637,7 @@ var _ = Describe("The cost of matching a condition's values", func() {
 		var env Env
 		env.Add("aws:Referer", strings.Repeat("x", 8000))
 		for _, d := range []string{"*${aws:Referer}N", "*${aws:Referer}N*", "?${aws:Referer}*", "*b${aws:Referer}?*"} {
-			ds := newConditionTexts(env, []string{strings.Replace(d, "$", strings.Repeat("${aws:Referer}", 7)+"$", 1)})
+			ds := newConditionTexts(env, []string{strings.Replace(d, "$", strings.Repeat("${aws:Referer}", 7)+"$", 1)}, nil)
 			ds.work.joined = nil
 			Expect(anyText([]string{"bb"}, ds, textLike)).To(BeFalse(), d)
 			Expect(ds.work.joined).To(BeNil(), d)
@@ -712,7 +712,7 @@ var _ = Describe("The cost of matching a condition's values", func() {
 		for _, referer := range []string{"b", "c"} {
 			var env Env
 			env.Add("aws:Referer", strings.Repeat(referer, 100))
-			ds := newConditionTexts(env, []string{"*[${aws:Referer}]*"})
+			ds := newConditionTexts(env, []string{"*[${aws:Referer}]*"}, nil)
 			Expect(anyText([]string{strings.Repeat("a", 9000) + "b"}, ds, textLike)).To(Equal(referer == "b"))
 			ds.release()
 			Expect(ds.t).To(BeZero())
