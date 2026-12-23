@@ -37808,6 +37808,73 @@ Every new entry adds its row to this table, in document order.
 - **Found:** phase 2 task WP-15, writing the write-path gate, 2026-11-14;
   derived from the source, not reproduced.
 
+## radosgw's clear_olh takes a null write out of every listing
+
+- **Kind:** defect, data consistency of versioning, possibly
+  security-relevant. A PutObject on a Suspended bucket that lands beside a
+  delete of the key's only version answers 200 and a GET serves its data, and
+  neither ListObjects nor ListObjectVersions shows the key: lifecycle, a
+  client that lists all and the emptiness check of a bucket delete miss it.
+  Reproduced with rgw-go's own requests, which sent the same ops, and with a
+  model of radosgw's replay on rgw-go's emulator of the class, not on a
+  radosgw.
+- **Evidence:** paths are under `src/`; each pair of links is v19.2.7's, then
+  v20.2.4's.
+  - A write prepares its index entry before it writes its head. With a version
+    marker at the plain key the class files the entry at the null data key
+    behind it, in a namespace no listing reads
+    ([cls_rgw.cc:946-978](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L946-L978),
+    [cls_rgw.cc:1076-1108](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1076-L1108)).
+    An unlink of the null version of a plain object moves the entry there, with
+    the write's pending op in it
+    ([cls_rgw.cc:1587-1634](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1587-L1634),
+    [cls_rgw.cc:1715-1763](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1715-L1763)).
+  - The replay of the last version's removal ends in `clear_olh`, which removes
+    the key's head and then clears the index in an op of its own
+    ([rgw_rados.cc:8583-8634](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8583-L8634),
+    [rgw_rados.cc:9329-9380](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9329-L9380)).
+    The write's head, landing between the two, is a plain object without OLH
+    attrs, so nothing links it.
+  - `bucket_clear_olh` compares the OLH entry's tag alone, and removes the
+    entry and the version marker
+    ([cls_rgw.cc:2126-2190](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L2126-L2190),
+    [cls_rgw.cc:2279-2355](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2279-L2355)).
+    The write's entry stays at the null data key, where the bucket's stats
+    count it and nothing names it. A completion that comes after the clear
+    finds no pending op under its tag and is EINVAL
+    ([cls_rgw.cc:1067-1073](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1067-L1073),
+    [cls_rgw.cc:1202-1208](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1202-L1208)).
+  - A DELETE of `versionId=null` begun after the write answered and before the
+    clear is lost the same way: the class logs its removal in the standing OLH
+    entry without comparing the tag
+    ([cls_rgw.cc:1903-1913](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1903-L1913),
+    [cls_rgw.cc:2050-2060](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2050-L2060)),
+    and refuses the read of the log under the tag the delete's init gave the new
+    head
+    ([cls_rgw.cc:2047-2050](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L2047-L2050),
+    [cls_rgw.cc:2188-2191](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2188-L2191)).
+    The delete answers 204 and the object stays.
+- **Impact:** acknowledged data that no listing names, until a later delete of
+  the key. In random schedules of a GET replaying a stopped delete beside one
+  PutObject, before rgw-go's fix, about 1 in 10 ended so on the emulator.
+- **Releases:** Squid and Tentacle, checked at v19.2.7 and v20.2.4.
+- **rgw-go:** does not reproduce it. Its clear moves the write's entry to the
+  plain key in the op that clears the OLH (docs/differences.md, "A clear of a
+  key's OLH keeps the entry of a null write that lands beside it"). A radosgw's
+  clear beside an rgw-go write still does this.
+- **Upstream:** none found. Searches of tracker.ceph.com's full text for
+  `clear_olh`, `bucket_clear_olh`, `olh unlisted`, `olh listing missing
+  suspended` and `suspended versioning not listed`, and of ceph/ceph's pull
+  requests for `clear_olh` and `bucket_clear_olh`, found no report or fix
+  (2026-12-23). The nearest,
+  [#81603](https://tracker.ceph.com/issues/81603), is a delete beside a write
+  that leaves several null versions listed. The searches find known matches:
+  the tracker's `clear_olh` finds
+  [#83191](https://tracker.ceph.com/issues/83191), and the pull requests'
+  [ceph/ceph#72605](https://github.com/ceph/ceph/pull/72605).
+- **Found:** phase 2 Task V44, whose review reproduced it on rgw-go; fixed in
+  rgw-go by Task V49.
+
 ## radosgw leaves a key's version marker and OLH entry when a delete takes the key's first version before its link
 
 - **Kind:** defect, possibly security-relevant. Unreproduced: derived from

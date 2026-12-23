@@ -217,15 +217,21 @@ func perhapsTaken(cmps []rgw.BIEntry) (bool, error) {
 // seen was logged before any data that replaced it since: that data is not
 // the removal's, in whichever round or pass of the replay it is met, and a
 // removal of it is logged under an op tag of its own.
+//
+// Nor is the data on a head without the OLH the log was read under: a removal
+// is logged while the head carries that OLH, which goes only with the whole
+// head, the data the removal names included.
 type nullSeen struct {
 	data     map[string]*op.ObjectState
+	olh      string   // the tag of the OLH the page was read under, empty before the first
 	read     []string // the null removals of the page being applied
 	removing string   // the op tag of the removal under way
 }
 
-// page starts the apply of a page of the log that holds removals.
-func (n *nullSeen) page(removals []rgw.OLHLogEntry) {
-	n.read, n.removing = nil, ""
+// page starts the apply of a page of the log that holds removals, read under
+// the OLH of head.
+func (n *nullSeen) page(head *op.ObjectState, removals []rgw.OLHLogEntry) {
+	n.olh, n.read, n.removing = headOLHTag(head), nil, ""
 	for _, e := range removals {
 		if e.Key.Instance == "" {
 			n.read = append(n.read, e.OpTag)
@@ -234,9 +240,13 @@ func (n *nullSeen) page(removals []rgw.OLHLogEntry) {
 }
 
 // replaced reports whether the null data of now, the head as read, took the
-// place of data seen since the removal under way was read, and notes it for
-// each removal no data has been seen for.
+// place of the data the removal under way was logged for: of data seen since
+// that removal was read, or of all that went with the page's OLH. It notes now
+// for each removal no data has been seen for.
 func (n *nullSeen) replaced(now *op.ObjectState) bool {
+	if n.olh != "" && headOLHTag(now) != n.olh {
+		return true
+	}
 	if n.data == nil {
 		n.data = map[string]*op.ObjectState{}
 	}

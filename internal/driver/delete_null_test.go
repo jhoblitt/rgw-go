@@ -582,14 +582,23 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 				expectServed(ctx, w)
 			})
 
-			It("keeps the version marker a write has prepared its entry behind since a radosgw cleared the head", func(ctx SpecContext) {
+			It("lists a write that prepared its entry behind the version marker since a radosgw cleared the head", func(ctx SpecContext) {
 				start(ctx, "null", "null")
+				w := radosgwPut(ctx, "")
+				steps := w.Steps()
 				clears(ctx, func() {
-					Expect(s.NewIndexOpForTest(rec, plainKey, "another-put").Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
+					steps[0](ctx)
+					steps[1](ctx)
 				})
 				Expect(del(ctx, "")).To(Succeed())
-				Expect(listed()).To(BeEmpty())
-				Expect(c.Object(rookIndexPool, "", shard).Omap).To(And(HaveKey("k"), HaveKey(rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k"}, false))))
+				omap := c.Object(rookIndexPool, "", shard).Omap
+				Expect(slices.Collect(maps.Keys(omap))).To(Equal([]string{"k"}), "the write's pending entry, at the plain key")
+				for _, step := range steps[2:] {
+					step(ctx)
+				}
+				Expect(w.acked).To(BeTrue())
+				expectServed(ctx, w)
+				Expect(slices.Collect(maps.Keys(c.Object(rookIndexPool, "", shard).Omap))).To(Equal([]string{"k"}))
 			})
 
 			It("keeps the head of an OLH linked and emptied since the delete read the index", func(ctx SpecContext) {

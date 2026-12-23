@@ -5251,11 +5251,13 @@ listed over no data).
     this kind of key. V44 mends the form in which the write's own attempt is refused (`indexOp.renew`); here nothing
     is refused.
   - radosgw's delete sends the same ops in the same order; by reading, not reproduced.
-- **Decision:** the task's first step chooses between two, by what the class allows. Preferred: the delete clears the
-  OLH only while the null version's entry is still the one its removal left, compared in the clear's op, and leaves
-  the marker otherwise. Else: a plain write on a bucket whose versioning was set, once completed, checks that its entry
-  is reachable, and lists it if not. Reason for the first: it costs the common write no op, and a marker left standing
-  hides nothing. Rejected: a check on every write without measuring what it costs.
+- **Decision:** the clear carries the guard. Its op also compares that no null data entry is behind the marker, which
+  costs no op, and when it is refused one op compares the plain, OLH and null data entries as read, clears the OLH and
+  puts the null data entry back at the plain key. Reason: it costs the common write and delete nothing, and both
+  releases' classes allow it. A refused clear leaves the OLH's log standing for a few ops more, in which another
+  replay can read the removal just carried out and take the write's data for the removal's, so a replay now leaves
+  null data on a head that no longer carries the OLH the log is of. Rejected: leaving the marker when the entry changed, as an entry behind a marker is in a
+  namespace no listing reads whether the marker stands or not; a check on every write, not needed.
 - **Behaviour:**
   1. No schedule of rgw-go's null writes, deletes of `null` and GETs leaves stored null data in no listing, whatever
      the key was before.

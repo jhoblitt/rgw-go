@@ -670,7 +670,7 @@ func (s *Store) doWriteMeta(ctx context.Context, hw *headWrite, x *indexOp, st, 
 			// marker (olh_stranded.go). A failure writes nothing yet, and a
 			// retry clears again, where a write that went on would leave an
 			// entry behind the marker that blocks every later clear.
-			if err = s.clearStrandedOLH(ctx, hw.rec, hw.key); err != nil {
+			if _, err = s.clearStrandedOLH(ctx, hw.rec, hw.key); err != nil {
 				return x.abandon(op.FromRADOS(err, op.ScopeObject))
 			}
 		}

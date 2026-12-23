@@ -595,6 +595,13 @@ func takeInitedTag(head *op.ObjectState, inited **olhInited) string {
 // one of these compares and runs out of attempts answers
 // ConcurrentModification, nothing unlinked, where one without them answers
 // EIO, as unlink_obj_instance does.
+//
+// The null version's unlink over a head without an OLH tag, a plain object's,
+// has the op compare that the name has no OLH entry. One there is what a
+// replay that removed the head has yet to clear. The class would log the
+// removal in it, whatever the tag, where this unlink's replay, under the tag
+// its init gave the head, is refused, and the delete would answer success
+// with nothing removed; so clearLeftOLH clears it first.
 func (s *Store) unlinkObjInstance(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, p olhUnlink) error {
 	_, _, err := s.unlinkVersion(ctx, rec, key, p)
 	return err
@@ -633,7 +640,7 @@ func (s *Store) unlinkVersion(ctx context.Context, rec *op.BucketRecord, key met
 	}
 	cmp := p.MarkerCmp
 	f.hasOLH = key.Instance != "" && p.OLH == nil
-	lost := false
+	lost, noOLH := false, false
 	for range olhAttempts {
 		f.cmps = held
 		if cmp != nil {
@@ -651,6 +658,12 @@ func (s *Store) unlinkVersion(ctx context.Context, rec *op.BucketRecord, key met
 			initTag = p.ExpectTag
 		}
 		tagged := olhTagged(head)
+		if !tagged && key.Instance == "" && !p.Marker && p.OLH == nil {
+			noOLH = true
+		}
+		if noOLH {
+			f.cmps = append(slices.Clone(f.cmps), rgw.BIEntry{Type: rgw.BIIndexOLH, Idx: rgw.OLHDataKey(idx.olhKey().Name)})
+		}
 		opTag, _, err := s.olhInitModification(ctx, head, nil, initTag)
 		switch {
 		case errors.Is(err, radosclient.ErrCanceled):
@@ -697,6 +710,14 @@ func (s *Store) unlinkVersion(ctx context.Context, rec *op.BucketRecord, key met
 		if errors.Is(err, radosclient.ErrCanceled) {
 			if p.OLH != nil {
 				return unlinkNotSent, nil, fmt.Errorf("unlinking %s: %w", what, errOLHEntryMoved)
+			}
+			if noOLH {
+				if noOLH, err = s.clearLeftOLH(ctx, idx, head); err != nil {
+					return unlinkNotSent, nil, fmt.Errorf("unlinking %s: %w", what, err)
+				}
+				if p.ExpectTag != nil {
+					p.ExpectTag = olhReplayTag(p.ExpectTag, head, tagged)
+				}
 			}
 			if cmp != nil {
 				if cmp, err = cmp.recheck(ctx, s, rec, key); err != nil {
@@ -1342,7 +1363,8 @@ func (b *bucketOLHIndex) pruneUnlisted(ctx context.Context, keys []meta.ObjKey) 
 // later write's, the logged removal carried out already on the data it named,
 // is removed only while the log still holds the removal after a few backoffs
 // (perhapsTaken), and never when it took the place of null data this replay
-// saw there once it had read the removal in the log (nullSeen).
+// saw there once it had read the removal in the log, or is on a head without
+// the OLH the log is of (nullSeen).
 func (b *bucketOLHIndex) removeVersion(ctx context.Context, key meta.ObjKey, expectTag []byte, keepLocked, logged bool) error {
 	if err := b.ofName(key); err != nil {
 		return err
@@ -1542,7 +1564,9 @@ var errRemovalEntryMoved = errors.New("the version's index entries changed since
 // and unlink read it, with the raw entry bi_get answered: a named version's
 // instance entry, or the null version's data entry, the plain key's or,
 // behind the version marker, the null data key's, never the null delete
-// marker's (nullDataEntry).
+// marker's (nullDataEntry). Nothing behind the marker may be an entry that a
+// clear of the OLH moved to the plain key since that was read (unfileNull), so
+// the plain key is then read again.
 func (b *bucketOLHIndex) dataEntry(ctx context.Context, key meta.ObjKey) (rgw.DirEntry, rgw.BIEntry, error) {
 	x, k := b.x, versionKey(key)
 	var en rgw.DirEntry
@@ -1552,8 +1576,18 @@ func (b *bucketOLHIndex) dataEntry(ctx context.Context, key meta.ObjKey) (rgw.Di
 		if en, bi, err = x.dirEntryBI(ctx, sh, k, rgw.BIIndexInstance); err != nil || k.Instance != "" || en.Flags&rgw.FlagVerMarker == 0 {
 			return err
 		}
-		en, bi, err = x.dirEntryBI(ctx, sh, rgw.ObjKey{Name: rgw.InstanceIndexKey(k, false)}, rgw.BIIndexPlain)
-		return err
+		if en, bi, err = x.dirEntryBI(ctx, sh, rgw.ObjKey{Name: rgw.InstanceIndexKey(k, false)}, rgw.BIIndexPlain); !errors.Is(err, radosclient.ErrNotFound) {
+			return err
+		}
+		plain, pbi, perr := x.dirEntryBI(ctx, sh, k, rgw.BIIndexInstance)
+		if perr != nil {
+			return perr
+		}
+		if plain.Flags&rgw.FlagVerMarker != 0 {
+			return err
+		}
+		en, bi = plain, pbi
+		return nil
 	})
 	return en, bi, err
 }

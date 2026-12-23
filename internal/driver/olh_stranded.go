@@ -53,11 +53,13 @@ func meetsStrandedOLH(hw *headWrite, st *op.ObjectState, x *indexOp) bool {
 //   - no head exists, so no replay can apply the entry's pending log or clear
 //     it, and the head removal clear_olh sends before its index clear has
 //     nothing to remove;
-//   - nothing is left behind the marker that the clear would drop: the null
-//     version's data entry is missing, as one a write left there is counted in
-//     the bucket's stats and reached only through the marker, and no version
-//     the OLH entry's log names for removal still has an index entry, as the
-//     next link would apply that removal, having kept the log.
+//   - no version the OLH entry's log names for removal still has an index
+//     entry, which the clear would drop: the next link would apply that
+//     removal, having kept the log.
+//
+// A null version's data entry behind the marker, which a write left there or
+// has prepared, goes to the plain key in the clear's op (unfileNull), where
+// this write replaces it.
 //
 // The clear is bucket_clear_olh with the entry's own tag, the call radosgw's
 // clear_olh sends. radosgw's bucket check olh --fix clears an entry with it only
@@ -73,83 +75,106 @@ func meetsStrandedOLH(hw *headWrite, st *op.ObjectState, x *indexOp) bool {
 //
 // The class compares the tag alone, and a delete's unlink appends a removal to
 // the log without touching it, so the clear carries a compare of the entry
-// as read and of the null data key's absence (clearUnchanged), and any change
-// since, a writer's link or a logged removal or a write behind the marker,
-// answers ECANCELED. Each attempt then reads the key again, up to olhAttempts
-// as set_olh does, and goes on without a clear when the key is no longer
-// stranded.
+// as read (clearOnce), and any change since, a writer's link or a logged
+// removal, answers ECANCELED. Each attempt then reads the key again, up to
+// olhAttempts as set_olh does, and goes on without a clear when the key is no
+// longer stranded.
 //
 // An entry that does not decode is no stranded OLH: the write goes on as
 // radosgw's does, where a failure here would fail every write to the key. Any
 // other failure is returned, with the write unwritten, so that a retry clears
-// again.
-func (s *Store) clearStrandedOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) error {
+// again. It reports whether the key still has its version marker.
+func (s *Store) clearStrandedOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (marked bool, err error) {
 	idx := s.newOLHIndex(rec, key)
 	for range olhAttempts {
-		retry, err := s.clearStrandedOnce(ctx, idx, key)
+		retry, marked, err := s.clearStrandedOnce(ctx, idx, key)
 		switch {
 		case errors.Is(err, errUndecodable):
 			slog.WarnContext(ctx, "an index entry of a key does not decode, so its OLH is left as it is and the write goes on",
 				slog.String("bucket", rec.Info.Bucket.Name), slog.String("key", key.Name), slog.Any("error", err))
-			return nil
+			return true, nil
 		case err != nil:
-			return err
+			return true, err
 		case !retry:
-			return nil
+			return marked, nil
 		}
 	}
-	return fmt.Errorf("%w: clearing the stranded olh of %s/%s: every one of %d attempts lost to another writer",
+	return true, fmt.Errorf("%w: clearing the stranded olh of %s/%s: every one of %d attempts lost to another writer",
 		op.ErrUnknown, rec.Info.Bucket.Name, key.Name, olhAttempts)
 }
 
 // clearStrandedOnce is one attempt of clearStrandedOLH through idx, the OLH
 // index of key's name. It reports retry when the class refused the clear with
-// ECANCELED.
-func (s *Store) clearStrandedOnce(ctx context.Context, idx *bucketOLHIndex, key meta.ObjKey) (retry bool, err error) {
+// ECANCELED, and marked while the key has its version marker.
+func (s *Store) clearStrandedOnce(ctx context.Context, idx *bucketOLHIndex, key meta.ObjKey) (retry, marked bool, err error) {
 	rec := idx.x.rec
 	what := rec.Info.Bucket.Name + "/" + key.Name
-	marked, err := idx.versionMarked(ctx)
+	marked, err = idx.versionMarked(ctx)
 	switch {
 	case err != nil:
-		return false, fmt.Errorf("reading the plain index entry of %s: %w", what, err)
+		return false, marked, fmt.Errorf("reading the plain index entry of %s: %w", what, err)
 	case !marked:
-		return false, nil
+		return false, marked, nil
 	}
 	head := &op.ObjectState{Bucket: rec, Key: olhHeadKey(key)}
 	e, olh, err := idx.getOLHBI(ctx, head)
 	switch {
 	case errors.Is(err, radosclient.ErrNotFound):
-		return false, nil
+		return false, marked, nil
 	case err != nil:
-		return false, fmt.Errorf("reading the olh entry of %s: %w", what, err)
+		return false, marked, fmt.Errorf("reading the olh entry of %s: %w", what, err)
 	case e.Exists || !e.PendingRemoval:
-		return false, nil
+		return false, marked, nil
 	}
 	cur, err := s.readOLHHead(ctx, rec, head.Key)
 	switch {
 	case err != nil:
-		return false, fmt.Errorf("reading the olh head of %s: %w", what, err)
+		return false, marked, fmt.Errorf("reading the olh head of %s: %w", what, err)
 	case cur.Exists:
-		return false, nil
+		return false, marked, nil
 	}
-	left, err := s.removalsLeft(ctx, rec, key, e.PendingLog)
+	left, err := s.removalsLeft(ctx, rec, e.PendingLog)
 	switch {
 	case err != nil:
-		return false, fmt.Errorf("looking for what the olh of %s leaves behind its version marker: %w", what, err)
+		return false, marked, fmt.Errorf("looking for what the olh of %s leaves behind its version marker: %w", what, err)
 	case left:
-		return false, nil
+		return false, marked, nil
 	}
 	head.Attrs = map[string][]byte{meta.AttrOLHIDTag: []byte(e.Tag)}
-	err = idx.clearUnchanged(ctx, head, olh, nullDataKey(key))
+	retry, err = idx.clearOnce(ctx, head, olhClear{olh: &olh, written: true})
 	switch {
-	case errors.Is(err, radosclient.ErrCanceled):
-		return true, nil
+	case retry, errors.Is(err, radosclient.ErrCanceled):
+		return true, marked, nil
 	case err != nil:
-		return false, fmt.Errorf("clearing the olh of %s: %w", what, err)
+		return false, marked, fmt.Errorf("clearing the olh of %s: %w", what, err)
 	}
 	slog.DebugContext(ctx, "cleared the OLH a delete left pending removal, so that the key's next write is listed",
 		slog.String("bucket", rec.Info.Bucket.Name), slog.String("key", key.Name))
-	return false, nil
+	return false, false, nil
+}
+
+// clearLeftOLH clears the OLH entry of idx's name that a replay left to clear
+// once it had removed the key's OLH head: one marked for removal that holds no
+// version, under a tag other than head's, the plain object written since with
+// the OLH tag an init gave it. What the entry's version marker hid goes to the
+// plain key (unfileNull). It reports whether the name should have no OLH entry
+// then: not one under head's own tag, another writer's link of the same head,
+// nor one that holds a version, whose OLH head was lost.
+func (s *Store) clearLeftOLH(ctx context.Context, idx *bucketOLHIndex, head *op.ObjectState) (cleared bool, err error) {
+	e, olh, err := idx.getOLHBI(ctx, head)
+	switch {
+	case errors.Is(err, radosclient.ErrNotFound):
+		return true, nil
+	case err != nil:
+		return false, fmt.Errorf("reading the olh entry a replay left: %w", err)
+	case e.Tag == headOLHTag(head) || e.Exists || !e.PendingRemoval:
+		return false, nil
+	}
+	left := &op.ObjectState{Bucket: head.Bucket, Key: head.Key, Attrs: map[string][]byte{meta.AttrOLHIDTag: []byte(e.Tag)}}
+	if _, err := idx.clearOnce(ctx, left, olhClear{olh: &olh}); err != nil && !errors.Is(err, radosclient.ErrCanceled) {
+		return false, fmt.Errorf("clearing the olh entry a replay left: %w", err)
+	}
+	return true, nil
 }
 
 // nullDataKey is the omap key of the null version's data entry of key's
@@ -159,16 +184,11 @@ func nullDataKey(key meta.ObjKey) string {
 }
 
 // removalsLeft reports whether something is left behind the version marker
-// of key's name that a clear of its OLH would drop: the null version's data
-// entry, or the index entry of a version log, the OLH entry's pending log,
-// names for removal (at most strandedRemovals of them).
-func (s *Store) removalsLeft(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, log map[uint64][]rgw.OLHLogEntry) (bool, error) {
-	if _, err := s.nullDataEntry(ctx, rec, key); !errors.Is(err, radosclient.ErrNotFound) {
-		if err != nil {
-			err = fmt.Errorf("reading the null version's data entry: %w", err)
-		}
-		return true, err
-	}
+// of the name whose OLH entry has log pending that a clear of its OLH would
+// drop: the index entry of a version log names for removal (at most
+// strandedRemovals of them). The null version's data entry the clear itself
+// keeps.
+func (s *Store) removalsLeft(ctx context.Context, rec *op.BucketRecord, log map[uint64][]rgw.OLHLogEntry) (bool, error) {
 	seen := map[string]bool{}
 	for _, entries := range log {
 		for _, e := range entries {

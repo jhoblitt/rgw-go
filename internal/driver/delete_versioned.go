@@ -368,12 +368,17 @@ func headNullData(head *op.ObjectState, p op.DeleteParams) bool {
 func (s *Store) removeVersion(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, p op.DeleteParams, olh *rgw.BIEntry) (*op.DeleteObjectResult, error) {
 	for tries := 1; ; tries++ {
 		res, err := s.removeVersionOnce(ctx, rec, key, p, olh)
-		restart := errors.Is(err, errMarkerLinked) || p.Expect == nil && errors.Is(err, errMarkerGone)
+		restart := errors.Is(err, errMarkerLinked) || errors.Is(err, errMarkerCleared) || p.Expect == nil && errors.Is(err, errMarkerGone)
 		if !restart || tries >= olhAttempts {
 			return res, err
 		}
 	}
 }
+
+// errMarkerCleared is removeVersionOnce's answer when the key lost its version
+// marker while the null version was read, with nothing written: its entry may be
+// at the plain key by then.
+var errMarkerCleared = fmt.Errorf("%w: the key's olh was cleared while its null version was read", op.ErrUnknown)
 
 // removeVersionOnce is one try of removeVersion, from its read of the
 // version's index entry.
@@ -384,6 +389,18 @@ func (s *Store) removeVersionOnce(ctx context.Context, rec *op.BucketRecord, key
 		v.Instance = ""
 	}
 	en, bi, err := s.getInstanceEntryBI(ctx, rec, v)
+	if null && errors.Is(err, errNothingBehindMarker) {
+		// A delete that removed the last version and could not clear the OLH
+		// leaves it to the next. A clear that lands between the reads of the
+		// entry, one a write's, moves it to the plain key read before it.
+		marked, cerr := s.clearStrandedOLH(ctx, rec, v)
+		switch {
+		case cerr != nil:
+			return nil, fmt.Errorf("deleting %s: %w", versionName(rec, key), cerr)
+		case !marked:
+			return nil, fmt.Errorf("deleting %s: %w", versionName(rec, key), errMarkerCleared)
+		}
+	}
 	switch {
 	case errors.Is(err, radosclient.ErrNotFound):
 		return nil, fmt.Errorf("%s: %w", versionName(rec, key), op.ErrNoSuchKey)
@@ -1426,19 +1443,10 @@ func (b *bucketOLHIndex) remade(ctx context.Context, rec *op.BucketRecord, olhTa
 // nullDataEntry is the instance entry of the null version's data of key's
 // name: the plain key's entry, or, when that is the version marker, the null
 // data key's behind it, as getInstanceEntry reads them but for the null
-// delete marker's.
+// delete marker's (dataEntry).
 func (s *Store) nullDataEntry(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (rgw.DirEntry, error) {
-	x := s.newOLHIndex(rec, key).x
-	k := versionKey(olhHeadKey(key))
-	var en rgw.DirEntry
-	err := x.readShard(ctx, func(sh indexShard) error {
-		var err error
-		if en, err = x.dirEntry(ctx, sh, k, rgw.BIIndexInstance); err != nil || en.Flags&rgw.FlagVerMarker == 0 {
-			return err
-		}
-		en, err = x.dirEntry(ctx, sh, rgw.ObjKey{Name: rgw.InstanceIndexKey(k, false)}, rgw.BIIndexPlain)
-		return err
-	})
+	k := olhHeadKey(key)
+	en, _, err := s.newOLHIndex(rec, k).dataEntry(ctx, k)
 	return en, err
 }
 

@@ -341,8 +341,16 @@ var _ = Describe("the OLH index operations", func() {
 		It("clears the name's OLH entry in a guarded op", func(ctx SpecContext) {
 			Expect(idx.Clear(ctx, head(tag))).To(Succeed())
 			want := rgwcls.ClearOLHOp{Key: rgwcls.ObjKey{Name: "k"}, OLHTag: tag}
-			Expect(guarded(c.LastWrite(rookIndexPool, "", oid), "bucket_clear_olh")).To(Equal(encodeAt(want, denc.Squid)),
-				"rgw_rados.cc:8380-8388 at v19.2.7")
+			steps := c.LastWrite(rookIndexPool, "", oid).Steps()
+			Expect(steps).To(HaveLen(4))
+			Expect(steps[0]).To(BeAssignableToTypeOf(&radosclient.AssertExistsStep{}))
+			Expect(execStep(steps[1]).Method).To(Equal("guard_bucket_resharding"))
+			none, ok := steps[2].(*radosclient.OmapCmpStep)
+			Expect(ok).To(BeTrue())
+			Expect([]any{none.Key, none.Op, len(none.Value)}).To(Equal([]any{rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k"}, false), radosclient.CmpEQ, 0}),
+				"no null data behind the version marker")
+			Expect(execStep(steps[3]).Method).To(Equal("bucket_clear_olh"))
+			Expect(execStep(steps[3]).In).To(Equal(encodeAt(want, denc.Squid)), "rgw_rados.cc:8380-8388 at v19.2.7")
 			_, err := idx.GetOLH(ctx, head(tag))
 			Expect(err).To(MatchError(radosclient.ErrNotFound))
 		})

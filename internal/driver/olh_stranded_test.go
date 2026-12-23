@@ -359,6 +359,50 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 		Expect(body(ctx)).To(Equal("copied"))
 	})
 
+	// The clear moves an entry behind the marker to the plain key, where the
+	// write takes it over as any write does the entry of the one before.
+	It("lists the key over an entry behind the marker whose head is gone", func(ctx SpecContext) {
+		fresh(ctx, denc.Squid)
+		strandedByRGWGo(ctx)
+		w := newRGWWriter(c, s, rec, rel, "")
+		w.Prepare(ctx)
+		w.HeadWrite(ctx)
+		w.Complete(ctx)
+		c.Remove(testDataPool, "", olhOID)
+		Expect(putTwo(ctx, op.PutParams{})).To(Succeed())
+		settle(s)
+		expectListedAsNewKey(ctx, "two")
+	})
+
+	DescribeTable("lists the key beside a write that prepared its entry behind the marker",
+		func(ctx SpecContext, r denc.Release, beforeClear bool) {
+			fresh(ctx, r)
+			strandedByRGWGo(ctx)
+			w := newRGWWriter(c, s, rec, rel, "")
+			if beforeClear {
+				c.BeforeWrite(rookIndexPool, "", shard, func(*fakerados.Object) {
+					c.BeforeWrite(rookIndexPool, "", shard, nil)
+					w.Prepare(ctx)
+				})
+			} else {
+				w.Prepare(ctx)
+			}
+			Expect(putTwo(ctx, op.PutParams{})).To(Succeed())
+			settle(s)
+			plain, ok := c.Entry(rookIndexPool, "", shard, "k")
+			Expect(ok).To(BeTrue())
+			Expect([]any{plain.Flags, plain.Exists, len(plain.PendingMap)}).To(Equal([]any{uint16(0), true, 1}), "the other write's op is still pending, on the plain entry")
+			w.HeadWrite(ctx)
+			w.Complete(ctx)
+			Expect(slices.Sorted(maps.Keys(omap()))).To(Equal([]string{"k"}))
+			Expect(listed(ctx, false)).To(Equal([]string{"k"}))
+		},
+		Entry("before the reads, on Squid", denc.Squid, false),
+		Entry("before the reads, on Tentacle", denc.Tentacle, false),
+		Entry("between the reads and the clear, on Squid", denc.Squid, true),
+		Entry("between the reads and the clear, on Tentacle", denc.Tentacle, true),
+	)
+
 	// What a write meets besides the stranded state is left as it is: no
 	// bucket_clear_olh is sent.
 	Describe("leaves the key as radosgw's write would", func() {
@@ -430,15 +474,6 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 			}, denc.Squid),
 			Entry("a plain head alone, its entry gone", func(ctx context.Context, w *rgwWriter) {
 				w.HeadWrite(ctx)
-			}, denc.Tentacle),
-			Entry("the entry behind the marker alone, its head gone", func(ctx context.Context, w *rgwWriter) {
-				w.Prepare(ctx)
-				w.HeadWrite(ctx)
-				w.Complete(ctx)
-				c.Remove(testDataPool, "", olhOID)
-			}, denc.Squid),
-			Entry("a pending entry behind the marker a write has prepared and not completed", func(ctx context.Context, w *rgwWriter) {
-				w.Prepare(ctx)
 			}, denc.Tentacle),
 			Entry("an index entry of the version the log names for removal, which no replay removed", func(ctx context.Context, _ *rgwWriter) {
 				x := newRGWWriter(c, s, rec, rel, "X")
@@ -577,7 +612,7 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 	// What changes between the reads and the clear is compared in the clear's
 	// op, so the clear is refused and the next attempt reads it.
 	Describe("when the key changes between its reads and its clear", func() {
-		It("keeps the removal a delete of another version logs under the entry's tag", func(ctx SpecContext) {
+		DescribeTable("keeps the removal a delete of another version logs under the entry's tag", func(ctx SpecContext, behind bool) {
 			fresh(ctx, denc.Squid)
 			strandedByRGWGo(ctx)
 			y := newRGWWriter(c, s, rec, rel, "Y")
@@ -593,6 +628,9 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 				e.Epoch = 3
 				e.PendingLog[3] = []rgwcls.OLHLogEntry{{Epoch: 3, Op: rgwcls.OLHOpRemoveInstance, OpTag: "delete-of-y", Key: rgwcls.ObjKey{Name: "k", Instance: "Y"}}}
 				omap()[rgwcls.OLHDataKey("k")] = encode(e)
+				if behind {
+					newRGWWriter(c, s, rec, rel, "").Prepare(ctx)
+				}
 			})
 			_, err := put(ctx, "", "two", op.PutParams{Tag: "tag-null"})
 			Expect(err).NotTo(HaveOccurred())
@@ -602,25 +640,10 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 			Expect(loggedRemoval(e, "Y")).To(BeTrue(), "with the removal logged since it was read")
 			_, ok = c.InstanceEntry(rookIndexPool, "", shard, rgwcls.ObjKey{Name: "k", Instance: "Y"})
 			Expect(ok).To(BeTrue(), "and the version it names")
-		})
-
-		It("keeps the entry when a write prepares its own behind the marker", func(ctx SpecContext) {
-			fresh(ctx, denc.Squid)
-			strandedByRGWGo(ctx)
-			w := newRGWWriter(c, s, rec, rel, "")
-			c.BeforeWrite(rookIndexPool, "", shard, func(*fakerados.Object) {
-				c.BeforeWrite(rookIndexPool, "", shard, nil)
-				w.Prepare(ctx)
-			})
-			_, err := put(ctx, "", "two", op.PutParams{Tag: "tag-null"})
-			Expect(err).NotTo(HaveOccurred())
-			settle(s)
-			_, ok := olhEntry()
-			Expect(ok).To(BeTrue(), "the OLH entry stays")
-			plain, ok := c.Entry(rookIndexPool, "", shard, "k")
-			Expect(ok).To(BeTrue())
-			Expect(plain.Flags&rgwcls.FlagVerMarker).NotTo(BeZero(), "and the marker the other write prepared behind")
-		})
+		},
+			Entry("alone", false),
+			Entry("beside a null write that prepared its entry behind the marker", true),
+		)
 
 		// The head is no part of the clear's compare, so another writer's
 		// init after the head read leaves the clear to land with that head
@@ -776,13 +799,11 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 			expectListedAsNewKey(ctx, "two")
 		},
 		// The reads of the shard in order: the plain entry, the OLH entry, the
-		// null version's plain entry and data entry, the entry of X.
+		// entry of X.
 		Entry("the plain entry", func() { failShardRead(1) }),
 		Entry("the OLH entry", func() { failShardRead(2) }),
 		Entry("the key's head", func() { c.FailNextRead(testDataPool, "", olhOID, syscall.EIO) }),
-		Entry("the null version's plain entry", func() { failShardRead(3) }),
-		Entry("the null version's data entry", func() { failShardRead(4) }),
-		Entry("the entry of a version the log names", func() { failShardRead(5) }),
+		Entry("the entry of a version the log names", func() { failShardRead(3) }),
 	)
 
 	It("fails the write, with nothing prepared or written, when the clear fails, and clears again on a retry", func(ctx SpecContext) {

@@ -1085,13 +1085,15 @@ func (s *Store) HealOLHForTest(ctx context.Context, rec *op.BucketRecord, key me
 }
 
 // ClearOLHIndexForTest is the index half of radosgw's clear_olh of key's
-// name, which radosgw also sends after a head removal that failed.
+// name, which radosgw also sends after a head removal that failed: the class
+// call alone, without the compare rgw-go's own clear adds.
 func (s *Store) ClearOLHIndexForTest(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) error {
 	head, err := s.readOLHHead(ctx, rec, olhHeadKey(key))
 	if err != nil {
 		return err
 	}
-	return s.newOLHIndex(rec, key).clear(ctx, head)
+	idx := s.newOLHIndex(rec, key)
+	return idx.x.guardedWrite(ctx, func(w *radosclient.WriteOp) { idx.addClear(w, head) })
 }
 
 // EditIndexForTest writes the omap keys edit returns to key's index shard, and
