@@ -91,6 +91,10 @@ type Statement struct {
 // coversAction says, and an ARN's account is compared as accountMatches says,
 // not as Statement::eval does.
 func (s *Statement) Eval(env Env, id Identity, a Action, res *ARN, sem Semantics) Effect {
+	return s.eval(newReadings(env), id, a, res, sem)
+}
+
+func (s *Statement) eval(env *readings, id Identity, a Action, res *ARN, sem Semantics) Effect {
 	if s.EvalPrincipal(id) == Deny {
 		return Pass
 	}
@@ -114,7 +118,7 @@ func (s *Statement) Eval(env Env, id Identity, a Action, res *ARN, sem Semantics
 	if !s.coversAction(a) {
 		return Pass
 	}
-	if s.EvalConditions(env, sem) == Allow {
+	if s.evalConditions(env, sem) {
 		return s.Effect
 	}
 	return Pass
@@ -195,13 +199,17 @@ func (s *Statement) EvalPrincipal(id Identity) Effect {
 // statement that allows judges each condition on env as built, which is
 // radosgw's environment but for the empty s3:x-amz-acl a part's check leaves
 // out, and holds it only where radosgw's evaluation does, and Amazon S3's where
-// Condition.EvalFor asks for that too. One that denies judges each as
+// Condition.EvalFor asks for that too; where Amazon S3's request context lacks a
+// key env holds, or holds another value for it (env.MarkAbsent, env.SetAlso),
+// the condition needs to hold there as well. One that denies judges each as
 // Condition.EvalFor judges a Deny's, where Amazon S3's evaluation or
 // radosgw's holds, on Amazon S3's request context, env with the values
 // env.SetForDeny sets, and with Amazon S3's reading of a negated operator
 // over several values (onAmazon); likewise on each second reading of a key
-// Amazon's texts leave open (env.SetForDenyOr, env.SetForDenyOrAbsent); and
-// as radosgw does on env as built; and the condition holds where any holds.
+// Amazon's texts leave open (env.SetForDenyOr, env.SetForDenyOrAbsent) and on
+// Amazon S3's reading of the keys env.MarkAbsent and env.SetAlso name, in every
+// combination; and as radosgw does on env as built; and the condition holds
+// where any holds.
 // So a Deny reads the keys Amazon S3 sets beside radosgw's, and a key radosgw
 // leaves out is not absent to it where Amazon S3's request context holds it.
 // A Deny statement is also judged on env without the keys env.MarkUnsent
@@ -209,35 +217,36 @@ func (s *Statement) EvalPrincipal(id Identity) Effect {
 // conditions hold where they all hold on either, so that a Deny written for
 // the header's absence, by Null or an IfExists operator, still refuses.
 func (s *Statement) EvalConditions(env Env, sem Semantics) Effect {
-	if s.conditionsHold(env, sem) {
+	if s.evalConditions(newReadings(env), sem) {
 		return Allow
-	}
-	if s.Effect == Deny {
-		if bare, ok := env.withoutUnsent(); ok && s.conditionsHold(bare, sem) {
-			return Allow
-		}
 	}
 	return Deny
 }
 
-func (s *Statement) conditionsHold(env Env, sem Semantics) bool {
+func (s *Statement) evalConditions(env *readings, sem Semantics) bool {
+	if s.conditionsHold(env, sem) {
+		return true
+	}
 	if s.Effect != Deny {
-		for _, c := range s.Conditions {
-			if !c.EvalFor(env, sem, s.Effect) {
+		return false
+	}
+	bare := env.bare()
+	return bare != nil && s.conditionsHold(bare, sem)
+}
+
+func (s *Statement) conditionsHold(env *readings, sem Semantics) bool {
+	for _, c := range s.Conditions {
+		if s.Effect != Deny {
+			if !c.EvalFor(env.env, sem, s.Effect) ||
+				(c.readsAny(env.setApart) && !c.EvalFor(env.forAllow(), sem, s.Effect)) {
 				return false
 			}
+			continue
 		}
-		return true
-	}
-	if len(s.Conditions) == 0 {
-		return true
-	}
-	amazon := env.forDeny()
-	others := env.forDenyOr()
-	for _, c := range s.Conditions {
 		onAmazon := c.onAmazon(sem)
 		holds := func(ctx Env) bool { return c.EvalFor(ctx, onAmazon, Deny) }
-		if !holds(amazon) && !slices.ContainsFunc(others, holds) && !c.Eval(env, sem) {
+		if !holds(env.forDeny()) && !c.Eval(env.env, sem) &&
+			!slices.ContainsFunc(env.others(), func(r denyReading) bool { return r.answers(c) && holds(r.env) }) {
 			return false
 		}
 	}

@@ -51,8 +51,9 @@ type Policy struct {
 // Deny when any statement denies, else Allow when any allows, else Pass.
 func (p *Policy) Eval(env Env, id Identity, a Action, res *ARN, sem Semantics) Effect {
 	allowed := false
+	ctxs := newReadings(env)
 	for i := range p.Statements {
-		switch p.Statements[i].Eval(env, id, a, res, sem) {
+		switch p.Statements[i].eval(ctxs, id, a, res, sem) {
 		case Deny:
 			return Deny
 		case Allow:

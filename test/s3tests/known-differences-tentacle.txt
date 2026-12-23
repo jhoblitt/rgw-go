@@ -316,3 +316,9 @@
 
 # An Allow under Null s3:x-amz-acl false does not grant a PutObject that sends no ACL header; Tentacle's radosgw adds the key empty and grants it (differences: "An Allow's condition on an ACL header the request does not send holds only where it holds without the key")
 ^s3tests\.functional\.test_s3::test_bucket_policy_allow_null_false_put_obj_no_acl$
+
+# A Deny under Null aws:username true refuses an anonymous GetObject; radosgw gives the request the name anonymous and serves it (differences: "An anonymous request has no aws:username")
+^s3tests\.functional\.test_s3::test_bucket_policy_deny_null_username_anonymous$
+
+# An Allow to everyone under StringLike aws:username * does not grant an anonymous GetObject; radosgw gives the request the name anonymous and serves it (differences: "An anonymous request has no aws:username")
+^s3tests\.functional\.test_s3::test_bucket_policy_allow_stringlike_username_anonymous$

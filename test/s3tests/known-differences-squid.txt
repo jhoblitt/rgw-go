@@ -344,3 +344,9 @@
 
 # An Allow under Null S3:X-Amz-Acl true does not grant a PutObject that sends public-read; radosgw finds no key under that spelling and grants it (differences: "An Allow's condition on a key the request sends in another case holds only where Amazon S3's answer for that key does")
 ^s3tests\.functional\.test_s3::test_bucket_policy_allow_put_obj_acl_key_other_case$
+
+# A Deny under Null aws:username true refuses an anonymous GetObject; radosgw gives the request the name anonymous and serves it (differences: "An anonymous request has no aws:username")
+^s3tests\.functional\.test_s3::test_bucket_policy_deny_null_username_anonymous$
+
+# An Allow to everyone under StringLike aws:username * does not grant an anonymous GetObject; radosgw gives the request the name anonymous and serves it (differences: "An anonymous request has no aws:username")
+^s3tests\.functional\.test_s3::test_bucket_policy_allow_stringlike_username_anonymous$
