@@ -746,7 +746,7 @@ func (e *advEnv) rgwShardWrite(ctx context.Context, call func(w *radosclient.Wri
 // delete_obj's compares nothing at v19.2.7 and v20.2.4
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6049-L6057).
 func (e *advEnv) rgwDeleteObj(ctx context.Context, key rgwcls.ObjKey) error {
-	null := key.Instance == ""
+	null := key.Instance == "" || key.Instance == meta.NullInstance
 	oid := e.olhOID
 	if !null {
 		oid = instanceHeadOID(meta.ObjKey{Name: key.Name, Instance: key.Instance})
