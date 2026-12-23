@@ -812,6 +812,19 @@ Every new entry adds its row to this table, in document order.
   `set_attrs` call on failure, as does the removal of a multipart upload's
   meta object (`internal/driver/mp_cleanup.go`); `indexop_test.go` pins the
   request and the entry version it leaves.
+  - It needs no overlap between the write that is listed and
+    the one that is stored: a PUT is answered 200, a second one after it is
+    too, a third that overlapped the second loses and cancels, and the first's
+    completion lands last. The listing then shows the first's ETag, size and
+    mtime, and quota counts its size, until the next change of the key; no
+    listing repairs it, as nothing is pending. A read follows the head.
+    Through radosgw the first two must be on different gateways, or overlap,
+    as librados keeps one gateway's completions in the order sent; through
+    rgw-go they may be on one, as its completions keep no order
+    (`docs/cgo-limitations.md`, "Bucket index completions to one shard can
+    land out of order"). Met on 2026-12-22 in a spec of 50 writers of one
+    key, 3 to 4% of its runs, and forced step by step in
+    `internal/driver/lost_overwrite_test.go`, on the emulator.
   - It applies to a version's instance entry as to a plain entry:
     `bucket_complete_op` reads either through `read_key_entry`, then runs
     the same check, copy and write-back

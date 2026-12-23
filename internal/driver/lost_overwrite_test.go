@@ -303,6 +303,17 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 		Expect(ok).To(BeTrue(), "k's index entry")
 		return e
 	}
+	// tailsIntact checks that no tail the head st names is gone or queued for
+	// the GC.
+	tailsIntact := func(st *op.ObjectState) {
+		GinkgoHelper()
+		queued := chainOIDs(allGCEntries(c))
+		for _, oid := range manifestOIDs(st) {
+			Expect(c.Object(testDataPool, "", oid)).NotTo(BeNil(), "stripe %s of k", oid)
+			Expect(queued).NotTo(ContainElement(oid), "a stripe k's head names, queued for the GC")
+		}
+		Expect(queued).To(HaveLen(len(slices.Compact(slices.Sorted(slices.Values(queued))))), "each stripe is queued once")
+	}
 	// intact checks k's head against its index entry and its tails: the entry
 	// is the head's write's and nothing is pending on it, and no tail the
 	// head names is gone or queued for the GC.
@@ -312,12 +323,7 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 		Expect(e.PendingMap).To(BeEmpty(), "ops pending on k's entry")
 		Expect([]any{e.Exists, e.Meta.ETag, e.Meta.AccountedSize, e.Tag}).
 			To(Equal([]any{true, st.ETag, st.Size, strings.TrimSuffix(st.WriteTag, "\x00")}), "k's entry describes its head")
-		queued := chainOIDs(allGCEntries(c))
-		for _, oid := range manifestOIDs(st) {
-			Expect(c.Object(testDataPool, "", oid)).NotTo(BeNil(), "stripe %s of k", oid)
-			Expect(queued).NotTo(ContainElement(oid), "a stripe k's head names, queued for the GC")
-		}
-		Expect(queued).To(HaveLen(len(slices.Compact(slices.Sorted(slices.Values(queued))))), "each stripe is queued once")
+		tailsIntact(st)
 	}
 	// orphans is the data objects no head and no GC entry names, which leak.
 	orphans := func(ctx context.Context) []string {
@@ -896,9 +902,10 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 				return send()
 			})
 			var wg sync.WaitGroup
-			errs := make([]error, 50)
+			errs, writeTags := make([]error, 50), make([]string, 50)
 			for i := range errs {
-				wg.Go(func() { errs[i] = put(ctx, key, fmt.Sprintf("tag-%d", i), "health", op.PutParams{}) })
+				writeTags[i] = fmt.Sprintf("tag-%d", i)
+				wg.Go(func() { errs[i] = put(ctx, key, writeTags[i], "health", op.PutParams{}) })
 			}
 			wg.Wait()
 			ac.set(nil)
@@ -906,6 +913,79 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 			Expect(errs).To(HaveEach(Succeed()))
 			Expect(heads.Load()).To(BeEquivalentTo(2 * len(errs)))
 			Expect(stored(ctx)).To(Equal("health"))
+
+			// Which writer's completion the entry keeps is not decided: nothing
+			// orders those of writers that overlap, and behind a loser's cancel
+			// the class applies one at any epoch (tracker #80894; the next spec
+			// forces it). So the entry may hold another writer's tag and mtime
+			// than the head's, and all the rest is the same whichever it is.
+			st, e := stat(ctx), entry()
+			Expect(e.PendingMap).To(BeEmpty(), "ops pending on k's entry")
+			Expect([]any{e.Exists, e.Meta.ETag, e.Meta.AccountedSize}).To(Equal([]any{true, st.ETag, st.Size}), "k's entry describes its head")
+			Expect(writeTags).To(ContainElement(e.Tag), "the entry is one of the writers'")
+			Expect(writeTags).To(ContainElement(strings.TrimSuffix(st.WriteTag, "\x00")), "the head is one of the writers'")
+			Expect(c.Header(rookIndexPool, "", shard).Stats).To(HaveKeyWithValue(rgwcls.CategoryMain,
+				rgwcls.CategoryStats{NumEntries: 1, TotalSize: 6, TotalSizeRounded: 4096, ActualSize: 6}), "one object counted")
+			tailsIntact(st)
+		})
+	}
+	// One gateway answers a write and is slow to complete it. Through another
+	// a second write follows, and a third loses to that one, whose cancel takes
+	// the entry's version back. The class then applies the first's completion
+	// over the second's (tracker #80894), and only another change of the key
+	// puts the entry right.
+	for _, r := range releases() {
+		It(fmt.Sprintf("is listed as the write before it when that one's completion lands behind a loser's cancel, on %s", r), func(ctx SpecContext) {
+			open(ctx, r)
+			mustPut(ctx, key, "tag-old", "old")
+			slow, sent, held := s, make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(held) })
+			DeferCleanup(release)
+			ac.set(func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
+				if cp, ok := completionOf(o); ok && cp.Tag == "tag-first" {
+					close(sent)
+					<-held
+				}
+				return send()
+			})
+			Expect(put(ctx, key, "tag-first", "the first", op.PutParams{})).To(Succeed())
+			Eventually(sent).Should(BeClosed(), "the first write's completion, held")
+
+			ac = &aroundCluster{Cluster: c}
+			open(ctx, r)
+			atHeadWrites(func(attempt int) {
+				if attempt == 2 {
+					Expect(put(ctx, key, "tag-second", "the second one", op.PutParams{})).To(Succeed())
+					Eventually(func() string { return entry().Tag }).Should(Equal("tag-second"), "the second write is completed before the loser cancels")
+				}
+			})
+			Expect(put(ctx, key, "tag-loser", "a loser", op.PutParams{})).To(Succeed(), "radosgw answers a write that lost 200")
+			ac.set(nil)
+			settle(s)
+			Expect(stored(ctx)).To(Equal("the second one"))
+			Expect(entry().Ver).To(Equal(rgwcls.EntryVer{Pool: -1, Epoch: 0}), "the cancel's version")
+
+			release()
+			settle(slow)
+			listed := func() []any {
+				GinkgoHelper()
+				res, err := s.ListObjects(ctx, rec, op.ListObjectsParams{MaxKeys: 10})
+				Expect(err).NotTo(HaveOccurred())
+				settle(s)
+				Expect(res.Entries).To(HaveLen(1))
+				return []any{res.Entries[0].ETag, res.Entries[0].Size}
+			}
+			st := stat(ctx)
+			Expect(stored(ctx)).To(Equal("the second one"), "a read follows the head")
+			for range 2 {
+				Expect(listed()).To(Equal([]any{md5hex("the first"), uint64(len("the first"))}), "a listing repairs only an entry with an op pending")
+			}
+			Expect(entry().Meta.Mtime).To(BeTemporally("<", st.Mtime))
+			Expect(entry().PendingMap).To(BeEmpty())
+
+			Expect(setAttr(tags.Attr, "new-tags")(ctx)).To(Succeed())
+			settle(s)
+			Expect(listed()).To(Equal([]any{st.ETag, st.Size}), "the next change of the key completes with the head as it is")
 			intact(ctx)
 		})
 	}
@@ -1395,6 +1475,16 @@ func storesHead(o *radosclient.WriteOp) bool {
 		x, ok := st.(*radosclient.SetXattrStep)
 		return ok && x.Name == meta.AttrManifest
 	})
+}
+
+// completionOf is the index completion o carries, if it carries one.
+func completionOf(o *radosclient.WriteOp) (rgwcls.CompleteOp, bool) {
+	for _, st := range o.Steps() {
+		if x, ok := st.(*radosclient.ExecStep); ok && x.Method == "bucket_complete_op" {
+			return rgwcls.DecodeCompleteOp(denc.NewDecoder(x.In)), true
+		}
+	}
+	return rgwcls.CompleteOp{}, false
 }
 
 // gatedRead reports whether o reads a head.
