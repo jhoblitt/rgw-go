@@ -108,10 +108,10 @@ func FuzzParseOwnershipXML(f *testing.F) {
 
 // FuzzDecodeOwnership decodes arbitrary bytes as the
 // user.rgw.ownership-controls attr. A decode must not panic and must read no
-// more than it was given. One that fails must be ObjectWriter, as OwnershipOf
-// must be; one that succeeds must re-encode, on both releases, to bytes that
-// decode to the same setting, and OwnershipOf must read it, or ObjectWriter
-// for a byte outside the three. go test runs the seeds; go test
+// more than it was given. One that fails must be BucketOwnerEnforced, as
+// OwnershipOf must be; one that succeeds must re-encode, on both releases, to
+// bytes that decode to the same setting, and OwnershipOf must read it, or
+// BucketOwnerEnforced for a byte outside the three. go test runs the seeds; go test
 // -fuzz=FuzzDecodeOwnership explores from them.
 func FuzzDecodeOwnership(f *testing.F) {
 	for _, seed := range [][]byte{
@@ -135,7 +135,7 @@ func FuzzDecodeOwnership(f *testing.F) {
 			t.Fatalf("read %d of %d bytes", d.Offset(), len(b))
 		}
 		if d.Err() != nil {
-			if o != acl.ObjectWriter || of != acl.ObjectWriter {
+			if o != acl.BucketOwnerEnforced || of != acl.BucketOwnerEnforced {
 				t.Fatalf("%x: a failed decode read as %v, and OwnershipOf as %v", b, o, of)
 			}
 			return
@@ -143,7 +143,7 @@ func FuzzDecodeOwnership(f *testing.F) {
 		switch {
 		case o <= acl.ObjectWriter && of != o:
 			t.Fatalf("%x: decoded as %v, OwnershipOf %v", b, o, of)
-		case o > acl.ObjectWriter && of != acl.ObjectWriter:
+		case o > acl.ObjectWriter && of != acl.BucketOwnerEnforced:
 			t.Fatalf("%x: a byte outside the three, OwnershipOf %v", b, of)
 		}
 		for _, r := range []denc.Release{denc.Squid, denc.Tentacle} {

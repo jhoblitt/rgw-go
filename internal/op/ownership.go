@@ -208,18 +208,23 @@ func isPrivateACL(p acl.Policy) bool {
 	return samePolicy(p, acl.DefaultPolicy(meta.ParseOwner(p.Owner.ID), p.Owner.DisplayName))
 }
 
+// ownerEnforced is whether rec's object ownership is BucketOwnerEnforced, as
+// one that cannot be read counts (acl.OwnershipOf): no ACL of the bucket or
+// its objects grants anything.
+func ownerEnforced(rec *BucketRecord) bool {
+	return acl.OwnershipOf(rec.Attrs) == acl.BucketOwnerEnforced
+}
+
 // aclsDisabled is RGWPutACLs::execute's first check, which PutBucketAcl and
 // PutObjectAcl share
 // (https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L6866-L6871 at v21.1.2):
 // an ACL write to a bucket whose setting is BucketOwnerEnforced, or to an
-// object in it, is AccessControlListNotSupported with v21.1.2's message. The
-// setting is read as get_object_ownership reads it into
-// s->bucket_object_ownership
-// (https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L682 at v21.1.2),
-// so one that does not decode is ObjectWriter. A floor radosgw makes no such
-// check.
+// object in it, is AccessControlListNotSupported with v21.1.2's message. One
+// that cannot be read refuses it too, where v21.1.2 takes it for ObjectWriter
+// (https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L682 at v21.1.2;
+// acl.OwnershipOf). A floor radosgw makes no such check.
 func aclsDisabled(rec *BucketRecord) error {
-	if acl.OwnershipOf(rec.Attrs) == acl.BucketOwnerEnforced {
+	if ownerEnforced(rec) {
 		return ErrACLsNotSupported.WithMessage("Cannot set ACLs when ObjectOwnership is BucketOwnerEnforced.")
 	}
 	return nil

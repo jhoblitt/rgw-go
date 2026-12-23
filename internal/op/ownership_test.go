@@ -870,9 +870,9 @@ var _ = Describe("ACL writes under the bucket's ownership setting", func() {
 	}
 
 	DescribeTable("refuses one under BucketOwnerEnforced with 400 AccessControlListNotSupported and v21.1.2's message, before it reads the body",
-		func(ctx SpecContext, mk func() aclWrite) {
+		func(ctx SpecContext, mk func() aclWrite, attr []byte) {
 			w := mk()
-			setting(ctx, ownershipAttr(acl.BucketOwnerEnforced))
+			setting(ctx, attr)
 			before := w.stored(ctx)
 			err := op.Run(ctx, w.op(unread), w.req())
 			Expect(err).To(MatchError(op.ErrACLsNotSupported), "rgw_op.cc:6866-6871 at v21.1.2, before get_params")
@@ -880,8 +880,11 @@ var _ = Describe("ACL writes under the bucket's ownership setting", func() {
 			Expect(messageOf(err)).To(Equal(aclsNotSupported))
 			Expect(w.stored(ctx)).To(Equal(before))
 		},
-		Entry("PutBucketAcl", bucketACL),
-		Entry("PutObjectAcl, by the setting of the object's bucket", objectACL),
+		Entry("PutBucketAcl", bucketACL, ownershipAttr(acl.BucketOwnerEnforced)),
+		Entry("PutBucketAcl, as under a setting that does not decode", bucketACL, []byte{0xff}),
+		Entry("PutBucketAcl, as under a byte outside the three", bucketACL, ownershipAttr(7)),
+		Entry("PutObjectAcl, by the setting of the object's bucket", objectACL, ownershipAttr(acl.BucketOwnerEnforced)),
+		Entry("PutObjectAcl, as under a setting that does not decode", objectACL, []byte{0xff}),
 	)
 	DescribeTable("writes one under every other setting, as s->bucket_object_ownership reads the attr",
 		func(ctx SpecContext, mk func() aclWrite, attr []byte) {
@@ -895,9 +898,6 @@ var _ = Describe("ACL writes under the bucket's ownership setting", func() {
 		Entry("PutBucketAcl under BucketOwnerPreferred", bucketACL, ownershipAttr(acl.BucketOwnerPreferred)),
 		Entry("PutBucketAcl under ObjectWriter", bucketACL, ownershipAttr(acl.ObjectWriter)),
 		Entry("PutBucketAcl with no setting", bucketACL, nil),
-		Entry("PutBucketAcl under a setting that does not decode, which get_object_ownership reads as ObjectWriter, rgw_object_ownership.cc:91-106 at v21.1.2",
-			bucketACL, []byte{0xff}),
-		Entry("PutBucketAcl under a byte outside the three, which acts as ObjectWriter", bucketACL, ownershipAttr(7)),
 		Entry("PutObjectAcl under BucketOwnerPreferred", objectACL, ownershipAttr(acl.BucketOwnerPreferred)),
 		Entry("PutObjectAcl under ObjectWriter", objectACL, ownershipAttr(acl.ObjectWriter)),
 		Entry("PutObjectAcl with no setting", objectACL, nil),
@@ -938,4 +938,77 @@ var _ = Describe("ACL writes under the bucket's ownership setting", func() {
 		Expect(err).To(MatchError(op.ErrACLsNotSupported), "the retry reads the bucket again")
 		Expect(stub.SetObjectAttrsCallCount()).To(Equal(1), "the retry writes nothing")
 	})
+})
+
+// The bucket's ACL grants everyone READ and the object small belongs to bob
+// and grants everyone READ, as a floor radosgw's ACL writes can leave them
+// under any setting.
+var _ = Describe("the ACLs a bucket's object ownership shows", func() {
+	publicOf := func(owner op.Identity, name string) acl.Policy {
+		p := acl.DefaultPolicy(owner.Owner, name)
+		p.ACL.AddGrant(acl.Grant{Type: acl.GranteeGroup, Group: acl.GroupAllUsers, Permission: acl.PermRead})
+		return p
+	}
+	// shown are the documents GetBucketAcl and GetObjectAcl answer alice, and
+	// whether GetBucketPolicyStatus calls the bucket public.
+	type shown struct {
+		bucket, object string
+		public         bool
+	}
+	answer := func(bucket, object acl.Policy, public bool) shown {
+		return shown{string(bucket.MarshalS3XML()), string(object.MarshalS3XML()), public}
+	}
+	read := func(ctx context.Context, f *writeFixture) shown {
+		GinkgoHelper()
+		b, o, s := &op.GetBucketACL{}, &op.GetObjectACL{}, &op.GetBucketPolicyStatus{}
+		Expect(op.Run(ctx, b, f.req(http.MethodGet, "plain", ""))).To(Succeed())
+		Expect(op.Run(ctx, o, f.req(http.MethodGet, "plain", "small"))).To(Succeed())
+		Expect(op.Run(ctx, s, f.req(http.MethodGet, "plain", ""))).To(Succeed())
+		return answer(b.Policy, o.Policy, s.IsPublic)
+	}
+	for _, rel := range policyStatusReleases {
+		Describe(fmt.Sprintf("on release %v", rel), func() {
+			var f *writeFixture
+			BeforeEach(func(ctx SpecContext) {
+				f = newWriteFixture(ctx, rel)
+				f.setBucketAttrs(ctx, map[string][]byte{meta.AttrACL: encodedPolicy(publicOf(f.alice, "Alice"))})
+				Expect(f.store.SetObjectAttrs(ctx, f.stat(ctx, "small"),
+					map[string][]byte{meta.AttrACL: encodedPolicy(publicOf(f.bob, "Bob"))}, nil)).To(Succeed())
+			})
+			DescribeTable("are the stored ones, which count towards the policy status, while the ACLs decide",
+				func(ctx SpecContext, attr []byte) {
+					if attr != nil {
+						f.setBucketAttrs(ctx, map[string][]byte{acl.AttrOwnershipControls: attr})
+					}
+					Expect(read(ctx, f)).To(Equal(answer(publicOf(f.alice, "Alice"), publicOf(f.bob, "Bob"), true)))
+				},
+				Entry("with no setting", nil),
+				Entry("under ObjectWriter", ownershipAttr(acl.ObjectWriter)),
+				Entry("under BucketOwnerPreferred", ownershipAttr(acl.BucketOwnerPreferred)),
+			)
+			DescribeTable("give full control to the bucket's owner alone, and make nothing public, under BucketOwnerEnforced",
+				func(ctx SpecContext, attr []byte) {
+					f.setBucketAttrs(ctx, map[string][]byte{acl.AttrOwnershipControls: attr})
+					own := acl.DefaultPolicy(f.alice.Owner, "Alice")
+					Expect(read(ctx, f)).To(Equal(answer(own, own, false)))
+					Expect(f.stat(ctx, "small").Attrs).To(HaveKeyWithValue(meta.AttrACL, encodedPolicy(publicOf(f.bob, "Bob"))),
+						"the stored ACL, which the bucket's next setting restores")
+
+					f.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: []byte(listPlainPolicy(`"*"`, ""))})
+					Expect(read(ctx, f)).To(Equal(answer(own, own, true)), "a public policy still makes the bucket public")
+				},
+				Entry("as stored", ownershipAttr(acl.BucketOwnerEnforced)),
+				Entry("as a setting that does not decode counts", []byte{0xff}),
+				Entry("as a byte outside the three counts", []byte{1, 1, 1, 0, 0, 0, 3}),
+			)
+			It("name the owner the bucket's ACL names under BucketOwnerEnforced", func(ctx SpecContext) {
+				f.setBucketAttrs(ctx, map[string][]byte{
+					meta.AttrACL:              encodedPolicy(publicOf(f.bob, "Bob")),
+					acl.AttrOwnershipControls: ownershipAttr(acl.BucketOwnerEnforced),
+				})
+				bobs := acl.DefaultPolicy(f.bob.Owner, "Bob")
+				Expect(read(ctx, f)).To(Equal(answer(bobs, bobs, false)))
+			})
+		})
+	}
 })
