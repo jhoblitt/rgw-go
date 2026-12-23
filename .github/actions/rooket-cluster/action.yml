@@ -1,5 +1,5 @@
 # Brings up one release's disposable one-worker Rook cluster on kind with a
-# pinned rooket (hack/rooket/), and populates it. Run it after the caller's
+# pinned rooket (hack/rooket/), and populates it unless populate is false. Run it after the caller's
 # checkout, since a local action is read from the workspace. Diagnostics and
 # teardown stay in the caller, after its last step: down.sh stops the rgw-go
 # the caller started and removes out/<release>/, which rooket-action's post
@@ -12,6 +12,10 @@ inputs:
   release:
     description: The Ceph release, squid or tentacle
     required: true
+  populate:
+    description: Whether to write the fixed data set through the cluster's radosgw, true or false
+    required: false
+    default: "true"
 
 runs:
   using: composite
@@ -85,6 +89,7 @@ runs:
       run: make cluster-up "RELEASE=${RELEASE}"
 
     - name: Populate the cluster
+      if: inputs.populate == 'true'
       shell: bash
       env:
         RELEASE: ${{ inputs.release }}

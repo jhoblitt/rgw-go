@@ -3,12 +3,8 @@
 # Every job compiles go-ceph, so each runs its commands in a release's builder
 # (hack/image/run.sh): the Ceph image's own librados, tcmalloc, glibc and Go,
 # whatever the runner's OS ships. Of the runner they take only docker and the
-# shell tools that start them, so no job installs Go or a Ceph package. That
-# is also why the lint and govulncheck jobs run their tools in the builder
-# rather than through golangci-lint-action and govulncheck-action, which run
-# on the runner. Tentacle's builder serves every job but build-squid, which
-# compiles and links everything against Squid's librados, as the Squid
-# release does.
+# shell tools that start them, so no job installs Go or a Ceph package. The
+# jobs that take a minute or two are static.yml's.
 name: ci
 
 on:
@@ -71,88 +67,8 @@ jobs:
           path: coverage.out
           retention-days: 14
 
-  # The check image is Tentacle's builder with golangci-lint at the Makefile's
-  # pin, the version's one home (hack/image/Containerfile.check).
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Load Tentacle's builder
-        uses: ./.github/actions/builder
-        with:
-          release: tentacle
-          gocache: lint
-
-      - name: golangci-lint, in Tentacle's check image
-        env:
-          RGW_GO_STAGE: check
-        run: hack/image/run.sh -- tentacle make lint
-
-  checks:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Load Tentacle's builder
-        uses: ./.github/actions/builder
-        with:
-          release: tentacle
-          gocache: checks
-
-      - name: go vet, go fix, go mod tidy, go generate leave no diff; release pins and parity options match; bench datasets fit; ledgers valid; Ceph citations in markdown and Go comments are links
-        run: |
-          hack/image/run.sh -- tentacle make vet fix-check tidy-check generate-check release-pins-check \
-            parity-options-check bench-plan-check ledger-check citation-form-check citation-go-check
-
-  # govulncheck at latest, as govulncheck-action installs it.
-  govulncheck:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Load Tentacle's builder
-        uses: ./.github/actions/builder
-        with:
-          release: tentacle
-          gocache: govulncheck
-
-      - name: govulncheck, in Tentacle's builder
-        run: hack/image/run.sh -- tentacle go run golang.org/x/vuln/cmd/govulncheck@latest "-tags=$(make -s print-go-tags)" ./...
-
-  # Nothing else compiles against Squid's librados before a release does. The
-  # race build matches Squid's integration job, whose Go build cache falls
-  # back to this one's.
-  build-squid:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Load Squid's builder
-        uses: ./.github/actions/builder
-        with:
-          release: squid
-          gocache: build-squid
-
-      - name: Build every package and link every test against Squid's librados, running none
-        run: |
-          tags=$(make -s print-go-tags)
-          spec_tags=$(make -s print-spec-tags)
-          hack/image/run.sh -- squid go build "-tags=${tags}" ./...
-          hack/image/run.sh -- squid go test "-tags=${spec_tags}" -race -count=1 -run '^$' ./...
+  # A pull request runs these from integration.yml, which starts no cluster
+  # until they pass.
+  static:
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/static.yml
