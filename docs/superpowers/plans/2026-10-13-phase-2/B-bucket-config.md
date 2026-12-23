@@ -118,7 +118,7 @@ and BC-34.
 | `internal/authz/{env,load,write,evaluator}.go` | BC-18 (the block ops' check in `evaluator.go`), BC-26 (`cryptKeys` in `env.go`), BC-28e | S3 (the `IsPublic` callers), S5 (the ACL checks) | BC-18 and BC-28e after S3; BC-18 after S5 |
 | `internal/op/bucketsubres.go`, `objectattrs.go`, `bucketops.go` | BC-28c | C6 (moves GetBucketLifecycle out of `bucketsubres.go`), L2 (b) (CreateBucket) | BC-28c (b) after L2 (b); line-local otherwise |
 | `internal/s3/bucket.go` (the CreateBucket handler) | BC-28d (one header read) | L2 (b) | BC-28d after L2 (b). S2 moves no existing binding; each feature task moves its own into its route set |
-| `internal/op/postobject.go` | BC-32 (owner), BC-28e (b) (the canned ACL call) | V11 (`VersionForWrite`) | BC-28e (b) after BC-32; whichever of V11 and BC-32 lands second switches the versioned-bucket refusal to `VersionForWrite` |
+| `internal/op/postobject.go` | BC-32 (owner) | V11 (`VersionForWrite`) | BC-32 after BC-28e (b), whose `acl.CannedFor` it calls; whichever of V11 and BC-32 lands second switches the versioned-bucket refusal to `VersionForWrite` |
 | `internal/meta/{bucket_info,bucket_json,dump_bucket}.go` | BC-9 | L1 leaves them unedited | single owner |
 | `internal/auth/{sigv4,sigv2,verifier}.go`; `internal/s3/auth.go` | BC-5; BC-13c (`sigv2.go`'s canonical resource); BC-31 (the interface, and a new `browserupload.go`) | WP-3 (`chunked.go`, `payload.go`) | one owner each at a time; `sigv2.go` has two owners in order, BC-5 (merged), then BC-13c |
 | `hack/s3tests` lists, ledgers, known-differences files | BC-8, BC-22, BC-27b, BC-28f, BC-34 | every unit's recording; WP-22, WP-23 | one at a time through the controller; after WP-22 each edits only its own lines in the Go selection's lists |
@@ -1664,22 +1664,27 @@ first release line to carry it (b3733296c8e), cited at that tag.
 
 ### Task BC-28e: Ownership enforcement
 
-- **Layer:** authz. **Files:** modify `internal/authz/load.go` (the ownership with the bucket
-  inputs), `evaluator.go`, `write.go` (`createS3Policy`); `internal/acl/ownership.go`
-  (`CannedFor`, beside `acl.Canned`, `internal/acl/s3xml.go:414`); one call in
-  `internal/op/postobject.go`. **Cluster:** no.
+- **Layer:** authz. **Files:** (a) `internal/authz/evaluator.go`; the ACL reads and the policy
+  status in `internal/op/{objectread,bucketsubres,policystatus,ownership,authz}.go`; the setting
+  that cannot be read in `internal/acl/ownership.go` (`OwnershipOf`); (b) `internal/authz/write.go`
+  (`createS3Policy`); `internal/acl/ownership.go` (`CannedFor`, beside `acl.Canned`,
+  `internal/acl/s3xml.go:414`). POST object's call is BC-32's. **Cluster:** no.
 - **Consumes:** BC-28a's `OwnershipOf`. **Produces:** `acl.CannedFor(owner, bucketOwner acl.Owner,
   own acl.Ownership, canned string) (acl.Policy, error)`.
 - **Behaviour:**
   1. **Evaluation.** Under BucketOwnerEnforced an object ACL grants nothing
      ([rgw_common.cc:1630-1638](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_common.cc#L1630-L1638)), read from
      the bucket's attrs as v21 loads it ([rgw_op.cc:682](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L682)).
+     One that cannot be read counts as BucketOwnerEnforced, as a public-access block that does not
+     decode refuses. A check that asks for no ACL permission, a write's for its ACL and tag
+     headers, is answered as without the setting.
   2. **Canned ACLs on writes.** Under BucketOwnerEnforced only `bucket-owner-full-control` or no
      canned ACL is accepted, else 400 AccessControlListNotSupported, and the bucket owner owns
      the object; under BucketOwnerPreferred the bucket owner owns it for
      `bucket-owner-full-control`; under ObjectWriter the writer does
-     ([rgw_acl_s3.cc:678-706](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_acl_s3.cc#L678-L706)). PutObject, CopyObject,
-     CreateMultipartUpload and POST object all take it.
+     ([rgw_acl_s3.cc:678-706](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_acl_s3.cc#L678-L706)). PutObject, CopyObject
+     and CreateMultipartUpload take it here; POST object takes it from the start, as BC-32 builds
+     its canned ACL with `acl.CannedFor`.
   3. **AWS where v21 stops short.** v21 ignores only object ACLs, and builds a grant-header ACL
      without looking at the ownership ([rgw_rest_s3.cc:2629-2644](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_rest_s3.cc#L2629-L2644)).
      The task quotes AWS's "Controlling ownership of objects and disabling ACLs" page, with its
@@ -1689,9 +1694,8 @@ first release line to carry it (b3733296c8e), cited at that tag.
   under ObjectWriter; each canned ACL under each setting; the object owner for each; a
   grant header under BucketOwnerEnforced per the quoted page.
 - **Exclusions and registry:** the exclusions of item 3, if any.
-- **Depends on:** BC-28a, S3 and BC-32 (S3 on the same authz files; BC-32's canned ACL is the
-  one it switches). **PR split:** (a) evaluation; (b) the write ACLs. **Brief:** about 180
-  lines.
+- **Depends on:** BC-28a and S3 (on the same authz files). **PR split:** (a) evaluation; (b) the
+  write ACLs. **Brief:** about 180 lines.
 
 ### Task BC-28f: Ownership recording
 
@@ -1981,7 +1985,8 @@ BC-29's and BC-32's specs.
      `docs/differences.md` entry naming what it refuses. The form's signature covers the raw
      field, so only a holder of the secret chooses the bytes this lenience reads. Then BC-30's
      `Check` runs on the decoded document, the signature fields marked checked as radosgw marks
-     them. The `acl` field is a canned ACL built by `acl.Canned` ("Bad canned ACLs"), and `tagging` a Tagging document
+     them. The `acl` field is a canned ACL built by `acl.CannedFor` (BC-28e) under the bucket's
+     `acl.OwnershipOf` ("Bad canned ACLs"), and `tagging` a Tagging document
      ([rgw_rest_s3.cc:3080-3118](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L3080-L3118),
      [rgw_rest_s3.cc:3216-3254](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3216-L3254)).
   8. No Content-Length is 411 MissingContentLength, and one over `rgw_max_put_size` is 400
@@ -2103,7 +2108,8 @@ BC-29's and BC-32's specs.
   named in the query of a write whose query radosgw ignores is refused", names both in item 2 of
   `docs/exclusions.md`'s "Key management: SSE-KMS and SSE-S3 with every backend", and updates the
   rgw-go line of the registry entry item 2 cites.
-- **Depends on:** BC-26, BC-30, BC-31, WP-5 and WP-6; of BC-26 it is PR (a) that it needs.
+- **Depends on:** BC-26, BC-28e, BC-30, BC-31, WP-5 and WP-6; of BC-26 it is PR (a) that it
+  needs, and of BC-28e PR (b).
   **PR split:** (a) Init and VerifyPermission; (b) Execute. **Brief:** about 285 lines, past
   PP-6's 250 with BC-30's and BC-27a's reviews' carries, so one brief per PR if it runs long.
 
@@ -2194,10 +2200,10 @@ WP-23 for BC-27b; L2's PR (b) for BC-28c (b) and BC-28d. Within the unit:
 | Wave | Tasks, in parallel | Each waits for |
 |---|---|---|
 | 1 | BC-2, BC-5, BC-9, BC-13, BC-17, BC-23, BC-28a, BC-28b, BC-29, BC-31; BC-20; BC-30 | nothing in the unit; BC-20 S3; BC-30 WP-1 |
-| 2 | BC-3, BC-10, BC-11, BC-18, BC-21, BC-24, BC-28c (a), BC-30b | BC-2 and BC-5; BC-9; BC-9; BC-17, S3 and S5; BC-20; BC-23; BC-28a; BC-30 |
+| 2 | BC-3, BC-10, BC-11, BC-18, BC-21, BC-24, BC-28c (a), BC-28e, BC-30b | BC-2 and BC-5; BC-9; BC-9; BC-17, S3 and S5; BC-20; BC-23; BC-28a; BC-28a and S3; BC-30 |
 | 3 | BC-4, BC-7, BC-12, BC-14, BC-19, BC-25, BC-26 (a), BC-28c (b) | BC-3; BC-3; BC-10 and BC-11; BC-10 and BC-13; BC-18; BC-24; BC-23, BC-27a, WP-6 and WP-7; BC-28c (a) and L2 (b) |
-| 4 | BC-6, BC-15, BC-32, BC-26 (b), BC-28d, BC-35 | BC-3, BC-5 and BC-7; BC-12 and BC-14; BC-26 (a), BC-30, BC-31, WP-5 and WP-6; WP-13; BC-28b and BC-28c (b); BC-3, BC-11, BC-18, BC-24 and BC-28c |
-| 5 | BC-33, BC-28e, BC-13c | BC-29, BC-32 and BC-15; BC-28a, S3 and BC-32; BC-13 and BC-15 |
+| 4 | BC-6, BC-15, BC-32, BC-26 (b), BC-28d, BC-35 | BC-3, BC-5 and BC-7; BC-12 and BC-14; BC-26 (a), BC-28e (b), BC-30, BC-31, WP-5 and WP-6; WP-13; BC-28b, BC-28c (b) and BC-28e; BC-3, BC-11, BC-18, BC-24 and BC-28c |
+| 5 | BC-33, BC-13c | BC-29, BC-32 and BC-15; BC-13 and BC-15 |
 
 The cluster tasks run one at a time, and the recording ones land through the controller, as
 the ledgers are append-only. BC-27a records radosgw alone and goes first, since BC-26 (a)
