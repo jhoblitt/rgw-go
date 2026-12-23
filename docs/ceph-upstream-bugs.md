@@ -59,7 +59,7 @@ its checks against the source at a named tag.
 | [radosgw's SigV2 canonical resource takes an ampersand in a sub-resource value for the next sub-resource](#radosgws-sigv2-canonical-resource-takes-an-ampersand-in-a-sub-resource-value-for-the-next-sub-resource) | [#83813](https://tracker.ceph.com/issues/83813) | [ceph/ceph#74619](https://github.com/ceph/ceph/pull/74619) | ✓ |
 | [radosgw takes query meta and encryption settings a SigV2 request does not sign](#radosgw-takes-query-meta-and-encryption-settings-a-sigv2-request-does-not-sign) | [#83814](https://tracker.ceph.com/issues/83814) | [ceph/ceph#74620](https://github.com/ceph/ceph/pull/74620) | ✓ |
 | [radosgw's SigV4 signing key is undefined for a secret byte above 0x7f](#radosgws-sigv4-signing-key-is-undefined-for-a-secret-byte-above-0x7f) | none | none | ✓ |
-| [radosgw checks a copy source with inputs from the destination bucket](#radosgw-checks-a-copy-source-with-inputs-from-the-destination-bucket) | [#81248](https://tracker.ceph.com/issues/81248) | [ceph/ceph#72270](https://github.com/ceph/ceph/pull/72270) | ✓ |
+| [radosgw checks a copy source with inputs from the destination bucket](#radosgw-checks-a-copy-source-with-inputs-from-the-destination-bucket) | [#81248](https://tracker.ceph.com/issues/81248), [#85479](https://tracker.ceph.com/issues/85479) | [ceph/ceph#72270](https://github.com/ceph/ceph/pull/72270) | ✓ |
 | [radosgw terminates on a copy source or system request whose bucket policy does not parse](#radosgw-terminates-on-a-copy-source-or-system-request-whose-bucket-policy-does-not-parse) | [#81253](https://tracker.ceph.com/issues/81253) | [ceph/ceph#72271](https://github.com/ceph/ceph/pull/72271) | ✓ |
 | [radosgw checks a CopyObject source against its bucket's ACL, not the object's](#radosgw-checks-a-copyobject-source-against-its-buckets-acl-not-the-objects) | none | none | ✓ |
 | [Squid accepts RestrictPublicBuckets but never enforces it](#squid-accepts-restrictpublicbuckets-but-never-enforces-it) | [#65741](https://tracker.ceph.com/issues/65741), [#70860](https://tracker.ceph.com/issues/70860), [#70859](https://tracker.ceph.com/issues/70859) | [ceph/ceph#57206](https://github.com/ceph/ceph/pull/57206) |  |
@@ -490,6 +490,9 @@ its checks against the source at a named tag.
 | [radosgw's lifecycle aborts an expired multipart upload without its completion lock](#radosgws-lifecycle-aborts-an-expired-multipart-upload-without-its-completion-lock) | [#80895](https://tracker.ceph.com/issues/80895) | [ceph/ceph#72099](https://github.com/ceph/ceph/pull/72099) | ✓ |
 | [v21's ownership controls ops let an ACL grant change a bucket's object ownership](#v21s-ownership-controls-ops-let-an-acl-grant-change-a-buckets-object-ownership) | [#84124](https://tracker.ceph.com/issues/84124) | [ceph/ceph#74920](https://github.com/ceph/ceph/pull/74920) | ✓ |
 | [v21's CreateBucket stores an ACL other than private on a bucket it makes BucketOwnerEnforced](#v21s-createbucket-stores-an-acl-other-than-private-on-a-bucket-it-makes-bucketownerenforced) | [#83767](https://tracker.ceph.com/issues/83767) | [ceph/ceph#74529](https://github.com/ceph/ceph/pull/74529) | ✓ |
+| [v21's BucketOwnerEnforced leaves the bucket's ACL granting](#v21s-bucketownerenforced-leaves-the-buckets-acl-granting) | pending | pending | ✓ |
+| [v21's BucketOwnerEnforced leaves each object to the owner its ACL names](#v21s-bucketownerenforced-leaves-each-object-to-the-owner-its-acl-names) | pending | pending | ✓ |
+| [v21 lets a bucket's ACLs grant under an ownership setting it cannot read](#v21-lets-a-buckets-acls-grant-under-an-ownership-setting-it-cannot-read) | pending | pending | ✓ |
 | [radosgw's null version removal takes the data of a null PutObject that links after it](#radosgws-null-version-removal-takes-the-data-of-a-null-putobject-that-links-after-it) | pending | pending | ✓ |
 | [cls_otp verifies any stored window, an OSD CPU cost per check](#cls_otp-verifies-any-stored-window-an-osd-cpu-cost-per-check) | pending | pending | ✓ |
 | [radosgw's otp metadata put stores a device without a seed, whose codes anyone can make](#radosgws-otp-metadata-put-stores-a-device-without-a-seed-whose-codes-anyone-can-make) | pending | pending | ✓ |
@@ -2448,6 +2451,16 @@ Every new entry adds its row to this table, in document order.
     ACL grant, or on v20.2.4 a public policy, on a source whose owner
     blocked it lets a requester copy the object into a bucket without the
     block, where a GET is refused.
+  - Object ownership, from v21: the permission state takes the setting from
+    the request's bucket too
+    ([rgw_op.cc:682](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L682),
+    [rgw_common.cc:1115-1124](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_common.cc#L1115-L1124) at v21.1.2;
+    [rgw_common.cc:1122](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_common.cc#L1122) at 8274733cec9),
+    and UploadPartCopy's source check is the object's
+    ([rgw_op.cc:4520-4525](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L4520-L4525) at v21.1.2),
+    so the ACL of an object in a BucketOwnerEnforced bucket still grants a
+    copy into a bucket without the setting, and a BucketOwnerEnforced
+    destination sets aside the ACL of a source whose bucket has none.
   - v20.2.4's source check also compares `x-amz-expected-bucket-owner` with
     the destination's owner (`rgw_common.cc:1407-1412`, `:1575-1580`). That
     header names the destination bucket, so this comparison is correct.
@@ -2479,7 +2492,10 @@ Every new entry adds its row to this table, in document order.
   unchanged. It does not change the public-access block input: the source
   check still applies the destination's IgnorePublicAcls and
   RestrictPublicBuckets, which matters only for a public source, and the
-  issue and the pull request leave that as a follow-up. The pull request
+  issue and the pull request leave that as a follow-up,
+  [#85479](https://tracker.ceph.com/issues/85479), which we filed for the
+  public-access block, the object ownership and the requester-pays setting.
+  The pull request
   has not been compiled against a patched build yet, and says so. No
   earlier tracker issue or pull request reports it (full-text tracker and
   all-time pull-request search, 2026-09-30). The tenant input came with
@@ -30876,6 +30892,130 @@ Every new entry adds its row to this table, in document order.
 - **Found:** phase 2 task BC-28c, 2026-10-23, comparing v21.1.2's
   CreateBucket with its PutBucketOwnershipControls against Amazon S3's
   reference. Derived from the source, not reproduced.
+
+## v21's BucketOwnerEnforced leaves the bucket's ACL granting
+
+- **Kind:** defect, possibly security-relevant: BucketOwnerEnforced
+  disables a bucket's ACLs, and v21 skips only an object's ACL under it. The
+  bucket's ACL is still evaluated, for the bucket and, through its Swift
+  flags, for the bucket's objects. At v21.1.2 and ceph main 8274733cec9
+  (2026-12-23); v19.2.7 and v20.2.4 have no ownership controls.
+  Unreproduced: derived from the source.
+- **Evidence:**
+  - `verify_object_permission_no_policy` tests the setting for the object's
+    ACL alone
+    ([rgw_common.cc:1630-1640](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_common.cc#L1630-L1640) at v21.1.2;
+    [rgw_common.cc:1764-1768](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_common.cc#L1764-L1768) at 8274733cec9).
+    Its fallback under `rgw_enforce_swift_acls`, on by default, reads the
+    bucket's ACL whatever the setting
+    ([rgw_common.cc:1657-1660](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_common.cc#L1657-L1660) at v21.1.2).
+  - `verify_bucket_permission_no_policy` tests no setting
+    ([rgw_common.cc:1443-1470](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_common.cc#L1443-L1470) at v21.1.2;
+    [rgw_common.cc:1581](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_common.cc#L1581) at 8274733cec9).
+  - `RGWGetACLs` answers the stored ACL and `RGWGetBucketPolicyStatus`
+    counts the bucket's
+    ([rgw_op.cc:6707-6717](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L6707-L6717),
+    [rgw_op.cc:9985-9989](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L9985-L9989) at v21.1.2).
+  - Amazon S3: "After you disable ACLs, the object and bucket ACLs are no
+    longer part of an access evaluation"
+    (https://docs.aws.amazon.com/AmazonS3/latest/userguide/about-object-ownership.html, in [AWS's copy of the guide](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/about-object-ownership.md)).
+- **Trigger:** a bucket under BucketOwnerEnforced whose ACL is not private.
+  PutBucketOwnershipControls refuses to make one, but CreateBucket does
+  ("[v21's CreateBucket stores an ACL other than private on a bucket it
+  makes
+  BucketOwnerEnforced](#v21s-createbucket-stores-an-acl-other-than-private-on-a-bucket-it-makes-bucketownerenforced)"),
+  and so does a PutBucketAcl through a radosgw older than v21 in the same
+  zone, which knows no setting.
+- **Releases:** v21.1.2 and ceph main 8274733cec9; not v19.2.7 or v20.2.4.
+- **rgw-go:** does not reproduce it. Under BucketOwnerEnforced no ACL is
+  consulted (`internal/authz/evaluator.go`; `docs/differences.md`, "rgw-go
+  stores and enforces ownership controls a floor radosgw ignores").
+- **Upstream:** pending. A search of tracker.ceph.com for
+  BucketOwnerEnforced, ObjectOwnership and "ownership controls" on
+  2026-12-23 found no report; ceph's pull requests are not yet searched. Sent
+  for reproduction and disclosure.
+- **Found:** phase 2 task BC-28e, 2026-12-23, reading v21.1.2's evaluation
+  beside Amazon S3's page. Derived from the source, not reproduced.
+
+## v21's BucketOwnerEnforced leaves each object to the owner its ACL names
+
+- **Kind:** defect, possibly security-relevant: under BucketOwnerEnforced
+  the bucket's owner owns every object in the bucket, and v21 still takes an
+  object's owner from its ACL. At v21.1.2 and ceph main 8274733cec9
+  (2026-12-23); v19.2.7 and v20.2.4 have no ownership controls.
+  Unreproduced: derived from the source.
+- **Evidence:**
+  - For an identity of an account, `verify_object_permission` compares the
+    owner the object's ACL names with the identity, whatever the setting, to
+    choose between the rule within an account and the rule across accounts
+    ([rgw_common.cc:1589-1608](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_common.cc#L1589-L1608) at v21.1.2;
+    [rgw_common.cc:1718-1720](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_common.cc#L1718-L1720) at 8274733cec9).
+    An object another account wrote before the setting stays that account's,
+    whose identity policies alone then decide its requests, and the bucket
+    owner's account stays the outsider.
+  - For an identity outside any account, the object's ACL is skipped and
+    nothing stands in for it
+    ([rgw_common.cc:1630-1640](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_common.cc#L1630-L1640) at v21.1.2).
+    The Swift fallback asks the bucket's ACL for RGW_PERM_READ_OBJS or
+    RGW_PERM_WRITE_OBJS
+    ([rgw_common.cc:1642-1668](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_common.cc#L1642-L1668) at v21.1.2),
+    which the FULL_CONTROL of a private ACL does not hold. So the bucket's
+    owner is refused every object of its own unless a policy allows it. The
+    `object_ownership` s3-tests read through a public bucket policy, and
+    pass.
+  - Amazon S3: "the bucket owner automatically owns and has full control
+    over every object in the bucket"
+    (https://docs.aws.amazon.com/AmazonS3/latest/userguide/about-object-ownership.html, in [AWS's copy of the guide](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/about-object-ownership.md)).
+- **Trigger:** a request for an object of a bucket under
+  BucketOwnerEnforced: by an identity of the account that wrote the object
+  before the setting, or by the bucket's owner outside any account.
+- **Releases:** v21.1.2 and ceph main 8274733cec9; not v19.2.7 or v20.2.4.
+- **rgw-go:** does not reproduce it. The owner an account identity is
+  compared with is the bucket's, and the bucket's owner passes where no
+  policy decides (`internal/authz/evaluator.go`; `docs/differences.md`,
+  "rgw-go stores and enforces ownership controls a floor radosgw ignores").
+- **Upstream:** pending; searched as for "[v21's BucketOwnerEnforced leaves the bucket's ACL granting](#v21s-bucketownerenforced-leaves-the-buckets-acl-granting)". Sent for
+  reproduction and disclosure.
+- **Found:** phase 2 task BC-28e, 2026-12-23, reading v21.1.2's evaluation
+  beside Amazon S3's page. Derived from the source, not reproduced.
+
+## v21 lets a bucket's ACLs grant under an ownership setting it cannot read
+
+- **Kind:** defect, not security-relevant by itself: a fail-open that no
+  ordinary path reaches, like "[radosgw ignores a public-access block that does
+  not decode](#radosgw-ignores-a-public-access-block-that-does-not-decode)". At
+  v21.1.2 and ceph main 8274733cec9 (2026-12-23); v19.2.7 and v20.2.4 have no
+  ownership controls. Unreproduced: derived from the source.
+- **Evidence:**
+  - `get_object_ownership` catches the `buffer::error` of an
+    `user.rgw.ownership-controls` that does not decode and returns
+    ObjectWriter, as for a bucket without the setting, and logs nothing
+    ([rgw_object_ownership.cc:91-106](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_object_ownership.cc#L91-L106) at v21.1.2;
+    [rgw_object_ownership.cc:91-107](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_object_ownership.cc#L91-L107) at 8274733cec9).
+    So a BucketOwnerEnforced that no longer decodes gives every stored ACL its
+    grants back.
+  - It returns a byte outside the three as stored, and its readers test only
+    for BucketOwnerEnforced and BucketOwnerPreferred
+    ([rgw_common.cc:1631](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_common.cc#L1631),
+    [rgw_op.cc:6868](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L6868),
+    [rgw_acl_s3.cc:691-704](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_acl_s3.cc#L691-L704) at v21.1.2),
+    so it acts as ObjectWriter as well.
+  - radosgw stores one of the three, cleanly
+    ([rgw_object_ownership.cc:77-82](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_object_ownership.cc#L77-L82) at v21.1.2),
+    so only a corrupt attr, another writer's, or one a later release encodes
+    incompatibly gets there.
+- **Trigger:** a bucket whose `user.rgw.ownership-controls` is truncated or
+  holds a byte above 2.
+- **Releases:** v21.1.2 and ceph main 8274733cec9; not v19.2.7 or v20.2.4.
+- **rgw-go:** does not reproduce it. Such a setting counts as
+  BucketOwnerEnforced (`acl.OwnershipOf`, `internal/acl/ownership.go`;
+  `docs/differences.md`, "rgw-go stores and enforces ownership controls a floor
+  radosgw ignores").
+- **Upstream:** pending. A search of tracker.ceph.com for
+  get_object_ownership, ownership-controls and RGW_ATTR_OWNERSHIP_CONTROLS on
+  2026-12-23 found no report; ceph's pull requests are not yet searched.
+- **Found:** phase 2 task BC-28e, 2026-12-23, by its review. Derived from the
+  source, not reproduced.
 
 ## radosgw's null version removal takes the data of a null PutObject that links after it
 
