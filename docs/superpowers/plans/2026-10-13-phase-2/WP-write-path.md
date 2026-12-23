@@ -2648,6 +2648,117 @@ Numbered on 2026-12-23 from WP-42's review. WP-51 and WP-53 are numbered on othe
 - **Depends on:** WP-42 merged, which changes the same matching of parts. Before other new work.
   **PR:** one. **Brief:** about 35 lines.
 
+### Task WP-55: a checksum trailer whose line ends in LF CRLF, as minio-go sends it, is read
+
+Numbered on 2026-12-23 from WP-52's run of minio-go.
+
+- **Layer:** auth. **Cluster:** yes, both releases.
+- **Files:** `chunkedReader.trailers` (`internal/auth/chunked.go`) and its specs
+  (`internal/auth/trailer_test.go`); `test/integration/`; the s3-tests pin; `docs/differences.md`;
+  `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: the frontend's parser of the body. It decides which bytes a trailer
+  signature covers and which value a checksum is compared with.
+- **Why:** minio-go v7.4.1 ends a trailer's line in `\n\r\n`
+  ([request-signature-streaming.go:260-281](https://github.com/minio/minio-go/blob/v7.4.1/pkg/signer/request-signature-streaming.go#L260-L281),
+  [request-signature-streaming-unsigned-trailer.go:112-120](https://github.com/minio/minio-go/blob/v7.4.1/pkg/signer/request-signature-streaming-unsigned-trailer.go#L112-L120)).
+  rgw-go and radosgw read a trailer's value up to the CRLF, so the value is the checksum and a line
+  feed (registry, "radosgw reads the line feed minio-go writes before a trailer's CRLF as part of
+  its value"), and rgw-go stores no such upload. minio-go sends a trailer when `TrailingHeaders` is
+  set, for the parts of an upload it can read at any offset, as a file's
+  ([api-put-object-streaming.go:49-51](https://github.com/minio/minio-go/blob/v7.4.1/api-put-object-streaming.go#L49-L51),
+  [api-put-object-streaming.go:189-209](https://github.com/minio/minio-go/blob/v7.4.1/api-put-object-streaming.go#L189-L209)),
+  and for a PutObject whose caller names a checksum
+  ([api-put-object-streaming.go:756-757](https://github.com/minio/minio-go/blob/v7.4.1/api-put-object-streaming.go#L756-L757)).
+  From any other reader it sends a part's checksum as a header
+  ([api-put-object-streaming.go:368-378](https://github.com/minio/minio-go/blob/v7.4.1/api-put-object-streaming.go#L368-L378)).
+- **What the client sees today,** for a PutObject and for each part, from rgw-go on both releases:
+  400 BadDigest in the form minio-go uses over HTTPS, `STREAMING-UNSIGNED-PAYLOAD-TRAILER`, and 403
+  SignatureDoesNotMatch in the one it uses over HTTP, `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER`.
+  A v20.2.4 radosgw answers the same. A v19.2.7 one compares no trailing checksum and stores the
+  first, so on Squid a client that works over HTTPS today fails when rgw-go takes over.
+- **The right reading,** settled from the sources on 2026-12-23:
+  - **The signature covers one LF, on either wire form.** The string to sign holds the hash of
+    `name:value\n`. The signature of Amazon's worked example, as minio-go's test copies it from
+    Amazon's page
+    ([request-signature-streaming_test.go:94-107](https://github.com/minio/minio-go/blob/v7.4.1/pkg/signer/request-signature-streaming_test.go#L94-L107)),
+    comes out of `x-amz-checksum-crc32c:wdBDMA==\n`, and not of that line with no LF, with CRLF or
+    with two LFs. minio-go signs those bytes and then sends them. rgw-go adds an LF of its own to
+    a value that already ends in one, so it signs two, and that is the 403.
+  - **Amazon's own clients send no LF.** The same example is `x-amz-checksum-crc32c:wdBDMA==\r\n` on
+    the wire in the tests of Amazon's Java SDK
+    ([ChunkedEncodedInputStreamTest.java:271-274](https://github.com/aws/aws-sdk-java-v2/blob/2.41.0/core/http-auth-aws/src/test/java/software/amazon/awssdk/http/auth/aws/internal/signer/chunkedencoding/ChunkedEncodedInputStreamTest.java#L271-L274))
+    and of its C signer
+    ([test_chunked_signing.c:1120-1121](https://github.com/awslabs/aws-c-auth/blob/v0.9.1/tests/test_chunked_signing.c#L1120-L1121)).
+    botocore
+    ([httpchecksum.py:222-225](https://github.com/boto/botocore/blob/1.40.0/botocore/httpchecksum.py#L222-L225))
+    and the Go SDK
+    ([aws_chunked_encoding.go:70-78](https://github.com/aws/aws-sdk-go-v2/blob/release-2026-12-22/service/internal/checksum/aws_chunked_encoding.go#L70-L78))
+    end the line the same way.
+  - **Other servers take both.** MinIO's drops the LF, and for a signed trailer adds one before it
+    hashes when the client sent none: "Not all clients send that"
+    ([streaming-v4-unsigned.go:209-233](https://github.com/minio/minio/blob/RELEASE.2025-09-07T16-13-09Z/cmd/streaming-v4-unsigned.go#L209-L233),
+    [streaming-signature-v4.go:517-525](https://github.com/minio/minio/blob/RELEASE.2025-09-07T16-13-09Z/cmd/streaming-signature-v4.go#L517-L525)).
+    Garage reads an optional LF there, which "depends on clients"
+    ([streaming.rs:282-286](https://github.com/deuxfleurs-org/garage/blob/v2.1.0/src/api/common/signature/streaming.rs#L282-L286)),
+    and SeaweedFS trims it, for unsigned trailers alone
+    ([chunked_reader_v4.go:512-534](https://github.com/seaweedfs/seaweedfs/blob/4.00/weed/s3api/chunked_reader_v4.go#L512-L534)).
+    versitygw trims it from an unsigned trailer
+    ([unsigned-chunk-reader.go:200-202](https://github.com/versity/versitygw/blob/v1.0.18/s3api/utils/unsigned-chunk-reader.go#L200-L202))
+    and keeps it in a signed one's value
+    ([signed-chunk-reader.go:416-417](https://github.com/versity/versitygw/blob/v1.0.18/s3api/utils/signed-chunk-reader.go#L416-L417)).
+  - **Not settled:** what Amazon's page
+    ([sigv4-streaming-trailers.html](https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-streaming-trailers.html))
+    gives as the grammar of the line, which could not be opened from the session that wrote this
+    task, and whether Amazon S3 takes minio-go's form. Read the page before the differences entry
+    is written: if its grammar has the LF, the client is right and both gateways are wrong, and if
+    not, rgw-go takes the form for the client's sake. The behaviour is the same either way.
+- **Decision:** one LF right before a trailer line's CRLF ends the line with it and is no part of the
+  value. The bytes signed are the same for both forms, so the change takes a second spelling of a
+  line the client signed, and no value it did not sign.
+- **Behaviour:**
+  1. A listed trailer's line that ends in `\n\r\n` has the value it has when it ends in `\r\n`, for
+     both payload forms. A right checksum is stored, a wrong one is 400 BadDigest.
+  2. The trailer signature is computed over `name:value\n`, one LF, for both forms. A wrong
+     signature is 403 on both.
+  3. A line that ends in `\r\n` is read as today, bytes and answers.
+- **What stays refused,** each with the answer it has today:
+  - two LFs before the CRLF, or an LF then a blank;
+  - an LF anywhere else in a value, which stays part of it. A forged line in a log is what a trailer
+    with one can write on a radosgw (registry, "radosgw adds any header an aws-chunked trailer names
+    to the request after its body"), and rgw-go must not begin to read one;
+  - a line that ends in an LF with no CR. minio-go would write two trailers that way, but it sends
+    only the one it computes
+    ([api.go:728-738](https://github.com/minio/minio-go/blob/v7.4.1/api.go#L728-L738),
+    [api-put-object-streaming.go:189-196](https://github.com/minio/minio-go/blob/v7.4.1/api-put-object-streaming.go#L189-L196));
+  - an LF before the CRLF of the `x-amz-trailer-signature` line, of the final chunk's line and of a
+    data chunk's: no client writes one.
+- **What is refused otherwise than today:** a line with the LF whose signature covers it too,
+  `name:value\n\n`. rgw-go verifies that signature today and then answers the value 400. It becomes
+  403.
+- **Specs,** in `internal/auth`, which need no store: a table over both payload forms of the line's
+  ends above, each with the value kept and the verdict; Amazon's example with its published
+  signature, sent both ways; the section bound with the LF counted; a repeated line, the first with
+  the LF and the second without. The section's bytes are minio-go's own, captured by WP-52's run;
+  the module is not added to `go.mod`.
+- **Cluster check:** the write-path gate sends a PutObject and an UploadPart in both forms with the
+  LF, right and wrong values. rgw-go stores the right ones, and a radosgw reads them back with
+  their checksum on Tentacle. radosgw's own answers are held, so a radosgw that takes the LF fails
+  the gate: 403 for the signed form on both releases, and for the unsigned one 400 on Tentacle and
+  200 on Squid.
+- **Deliberate breaks:** every trailing LF trimmed; all white space trimmed; the LF dropped from the
+  value and still hashed; the LF dropped from the hash and kept in the value; the section split on
+  LF; the signature line trimmed too.
+- **s3-tests (PP-19):** two tests in `test_headers.py`, merged into `jhoblitt/ceph`'s
+  `rgw-go-s3tests`, one for each payload form: a PutObject whose trailer line ends in `\n\r\n`, with
+  the right checksum taken and a wrong one refused. The task moves the pin. Each needs a
+  known-differences line on both releases: a Squid radosgw refuses the signed form and, comparing
+  nothing, stores the unsigned one's wrong value.
+- **Exclusions and registry:** `docs/differences.md`, "aws-chunked trailer sections are read line by
+  line", gains the case; the registry entry's **rgw-go** line becomes "differs". Announce the
+  difference to the rgw-rs session.
+- **Depends on:** nothing. minio-go's streamed uploads complete on Tentacle since WP-52; with this
+  task those that send trailers do too. **PR:** one. **Brief:** about 25 lines.
+
 ## Order
 
 Everything starts after the index's deferred benchmark run and the shared tasks it names.
@@ -2679,6 +2790,7 @@ Everything starts after the index's deferred benchmark run and the shared tasks 
 | after WP-46 | WP-48 | WP-45 and WP-46 merged |
 | after WP-14 (a) | WP-52 | WP-14 merged |
 | late | WP-49, WP-50 | WP-46 merged; WP-45 merged and WP-48's design |
+| any time | WP-55 | nothing |
 
 - Wave 1 is wider than the subagent budget allows at once; the controller starts WP-10 (a),
   WP-1 and WP-16, which unblock the most.
