@@ -268,9 +268,12 @@ func otherNullData(was, now *op.ObjectState) bool {
 	return replacedData(was, now, etag) || !bytes.Equal(etag, now.Attrs[meta.AttrETag])
 }
 
-// storesNull reports whether st, a key's OLH head as read, holds the null
-// version's data, by its ETag or by its manifest.
-func storesNull(st *op.ObjectState) bool { return holdsNullData(st) || st.Manifest != nil }
+// storesNull reports whether st, the head of a key named without an instance as
+// read, holds the null version's data: by its ETag, its manifest or its size, or
+// because it is no OLH head, and so there for nothing else.
+func storesNull(st *op.ObjectState) bool {
+	return st.Exists && (holdsNullData(st) || st.Manifest != nil || st.Size > 0 || !isOLHHead(st) && !olhTagged(st))
+}
 
 // dropNullEntry makes the null version's data entry one that does not exist,
 // or removes one with no op pending, while the entries of cmps are as given:

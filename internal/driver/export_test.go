@@ -160,9 +160,20 @@ func SuggestionsDoneForTest(s *Store) bool {
 	return true
 }
 
+// StoresNullForTest is storesNull.
+func StoresNullForTest(st *op.ObjectState) bool { return storesNull(st) }
+
+// SettledPlainForTest is settledPlain.
+func SettledPlainForTest(en rgw.DirEntry, bi rgw.BIEntry) bool { return settledPlain(en, bi) }
+
 // DataPoolForTest is dataPool for the external specs.
 func (s *Store) DataPoolForTest(rule meta.PlacementRule, bucket meta.BucketID) (meta.Pool, bool) {
 	return s.dataPool(rule, bucket)
+}
+
+// IndexPoolForTest is indexPool for the external specs.
+func (s *Store) IndexPoolForTest(ctx context.Context, rec *op.BucketRecord) (radosclient.Pool, error) {
+	return s.indexPool(ctx, &rec.Info)
 }
 
 // WriteEntryPoint is writeEntryPoint for the external specs, without attrs

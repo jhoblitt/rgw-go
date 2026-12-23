@@ -669,6 +669,73 @@ var _ = Describe("ListObjects with versions", func() {
 	})
 })
 
+var _ = Describe("the null version's data and its plain entry, as a delete judges them", func() {
+	olh := func(more ...string) map[string][]byte {
+		attrs := map[string][]byte{meta.AttrOLHIDTag: []byte("tag")}
+		for _, name := range more {
+			attrs[name] = nil
+		}
+		return attrs
+	}
+	DescribeTable("a head stores null data",
+		func(st *op.ObjectState, stores bool) { Expect(driver.StoresNullForTest(st)).To(Equal(stores)) },
+		Entry("none", &op.ObjectState{}, false),
+		Entry("an OLH alone", &op.ObjectState{Exists: true, Attrs: olh()}, false),
+		Entry("an OLH without its tag", &op.ObjectState{Exists: true, Attrs: map[string][]byte{meta.AttrOLHVer: []byte("1")}}, false),
+		Entry("one with no OLH, empty and without an ETag", &op.ObjectState{Exists: true}, true),
+		Entry("an OLH with a manifest", &op.ObjectState{Exists: true, Attrs: olh(), Manifest: &meta.Manifest{}}, true),
+		Entry("an OLH with bytes", &op.ObjectState{Exists: true, Attrs: olh(), Size: 1}, true),
+		Entry("an OLH with an ETag", &op.ObjectState{Exists: true, Attrs: olh(meta.AttrETag)}, true),
+	)
+	plain := func(change func(en *rgwcls.DirEntry)) rgwcls.DirEntry {
+		en := rgwcls.NewDirEntry()
+		en.Key.Name, en.Exists = "k", true
+		change(&en)
+		return en
+	}
+	DescribeTable("a plain entry's write has ended",
+		func(en rgwcls.DirEntry, idx string, settled bool) {
+			Expect(driver.SettledPlainForTest(en, rgwcls.BIEntry{Idx: idx})).To(Equal(settled))
+		},
+		Entry("of a key that is there", plain(func(*rgwcls.DirEntry) {}), "k", true),
+		Entry("of a key that is not there", plain(func(en *rgwcls.DirEntry) { en.Exists = false }), "k", false),
+		Entry("with a pending op", plain(func(en *rgwcls.DirEntry) { en.PendingMap = []rgwcls.PendingEntry{{}} }), "k", false),
+		Entry("of a version", plain(func(en *rgwcls.DirEntry) { en.Flags = rgwcls.FlagVer }), "k", false),
+		Entry("of a version marker", plain(func(en *rgwcls.DirEntry) { en.Flags = rgwcls.FlagVerMarker }), "k", false),
+		Entry("stored behind the version marker", plain(func(*rgwcls.DirEntry) {}), rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k"}, false), false),
+	)
+})
+
+// landLateUpdate lands on the index shard oid the update a radosgw's listing sent
+// while en was its key's plain entry: a dir_suggest_changes with no compare, whose
+// entry goes over the version marker the key has by now.
+func landLateUpdate(ctx context.Context, c *fakerados.Cluster, oid string, en rgwcls.DirEntry, rel denc.Release) {
+	GinkgoHelper()
+	p, err := c.Pool(ctx, rookIndexPool, "")
+	Expect(err).NotTo(HaveOccurred())
+	w := radosclient.NewWriteOp()
+	rgwcls.SuggestChanges(w, []rgwcls.Suggestion{{Op: rgwcls.SuggestUpdate, Entry: en}}, rel)
+	_, err = p.Write(ctx, oid, w, radosclient.OpFlagNone)
+	Expect(err).NotTo(HaveOccurred())
+	got, ok := c.Entry(rookIndexPool, "", oid, en.Key.Name)
+	Expect(ok).To(BeTrue())
+	Expect(got.Flags&rgwcls.FlagVerMarker).To(BeZero(), "the late update is over the marker")
+	Expect(got.Exists).To(BeTrue())
+}
+
+// logData has the zone log its data changes, which a store opened after this
+// follows.
+func logData(c *fakerados.Cluster) {
+	GinkgoHelper()
+	editRoot(c, meta.PeriodOID("period-ceph-objectstore", 1), meta.DecodePeriod, func(p *meta.Period) {
+		zg := p.PeriodMap.ZoneGroups["zg-ceph-objectstore"]
+		z := zg.Zones[putZoneID]
+		z.LogData = true
+		zg.Zones[putZoneID] = z
+		p.PeriodMap.ZoneGroups["zg-ceph-objectstore"] = zg
+	})
+}
+
 // A listing repairs a key's plain index entry in the background, so its
 // suggestion can land once the key has been deleted, where the class writes it
 // over, or removes with it, the version marker the delete left there
@@ -1123,6 +1190,360 @@ var _ = Describe("a listing's repair of a plain entry", func() {
 				never.Info.Flags = 0
 				Expect(cost(list(&never, false))).To(Equal("12 reads, 1 writes"), "a listing that repairs an entry of a bucket never versioned")
 				Expect(f.c.Suggestions(rookIndexPool, "", oid)).NotTo(BeEmpty())
+			})
+
+			written := func(ctx context.Context) rgwcls.DirEntry {
+				GinkgoHelper()
+				put(ctx, gw, "k", "new")
+				en, ok := f.c.Entry(rookIndexPool, "", oid, "k")
+				Expect(ok).To(BeTrue())
+				return en
+			}
+			// overMarker leaves k listed with no data by a late update over the
+			// marker of a DELETE without a version, and beforeClear by one over
+			// the marker a DELETE of the null version is about to clear.
+			overMarker := func(ctx context.Context) {
+				GinkgoHelper()
+				en := written(ctx)
+				remove(ctx, gw, meta.ObjKey{Name: "k"}, op.DeleteParams{})
+				landLateUpdate(ctx, f.c, oid, en, rel)
+			}
+			beforeClear := func(ctx context.Context) {
+				GinkgoHelper()
+				en := written(ctx)
+				before(calls("bucket_clear_olh"), func() { landLateUpdate(ctx, f.c, oid, en, rel) })
+				remove(ctx, gw, null, op.DeleteParams{})
+			}
+			for where, dataless := range map[string]func(ctx context.Context){
+				"over the marker of a DELETE without a version":                   overMarker,
+				"over the marker a DELETE of the null version was about to clear": beforeClear,
+			} {
+				It("leaves nothing of a key a late update of radosgw's listed "+where+" after one DELETE of its null version", func(ctx SpecContext) {
+					dataless(ctx)
+					Expect(f.listed(ctx)).To(ContainElement(meta.ObjKey{Name: "k"}))
+					Expect(remove(ctx, f.s, null, op.DeleteParams{}).VersionID).To(Equal(meta.NullInstance))
+					Expect(f.listed(ctx)).To(BeEmpty())
+					omap, stats := shard()
+					Expect(omap).To(BeEmpty())
+					Expect(stats).To(BeEmpty())
+					Expect(f.data(rec)).To(BeEmpty())
+				})
+				It("removes the bucket of a key a late update of radosgw's listed "+where+" in one purge", func(ctx SpecContext) {
+					dataless(ctx)
+					Expect(f.removeBucket(ctx, false)).To(Succeed())
+					f.gone(ctx, rec)
+				})
+				It("removes the bucket of a key a late update of radosgw's listed "+where+" in one bypass-gc purge", func(ctx SpecContext) {
+					dataless(ctx)
+					Expect(f.removeBucket(ctx, true)).To(Succeed())
+					f.gone(ctx, rec)
+				})
+			}
+			It("takes a late update of radosgw's with the OLH entry that waits for its clear", func(ctx SpecContext) {
+				en := written(ctx)
+				held := false
+				before(calls("bucket_clear_olh"), func() {
+					held = true
+					landLateUpdate(ctx, f.c, oid, en, rel)
+					remove(ctx, f.other, null, op.DeleteParams{})
+					omap, stats := shard()
+					Expect(omap).To(BeEmpty(), "no marker, and no OLH entry it would stand for")
+					Expect(stats).To(BeEmpty())
+				})
+				remove(ctx, gw, null, op.DeleteParams{})
+				Expect(held).To(BeTrue())
+				omap, stats := shard()
+				Expect(omap).To(BeEmpty())
+				Expect(stats).To(BeEmpty())
+			})
+			for how, dies := range map[string]bool{"goes on": false, "never comes": true} {
+				It("lists a PUT that a DELETE of the null version overtook over a late update, when the clear of the key's OLH "+how, func(ctx SpecContext) {
+					en := written(ctx)
+					raced := false
+					c.set(onFirstMatching(calls("bucket_clear_olh"), func(send sendFunc) (uint64, error) {
+						defer GinkgoRecover()
+						landLateUpdate(ctx, f.c, oid, en, rel)
+						hc := &aroundCluster{Cluster: f.c}
+						st, err := driver.Open(ctx, hc, conf(nil), driver.Options{Release: &rel})
+						Expect(err).NotTo(HaveOccurred())
+						DeferCleanup(st.Close)
+						hc.set(onFirstMatching(calls("bucket_prepare_op"), func(prepare sendFunc) (uint64, error) {
+							raced = true
+							remove(ctx, f.other, null, op.DeleteParams{})
+							return prepare()
+						}))
+						put(ctx, st, "k", "newer")
+						if dies {
+							return 0, radosclient.ErrCanceled
+						}
+						return send()
+					}))
+					remove(ctx, gw, null, op.DeleteParams{})
+					Expect(raced).To(BeTrue(), "the DELETE ran after the PUT read the key and before its prepare")
+					Expect(f.listed(ctx)).To(Equal([]meta.ObjKey{{Name: "k"}}))
+					st, err := f.s.StatObject(ctx, rec, null)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(st.Exists).To(BeTrue())
+					_, stats := shard()
+					Expect(stats[rgwcls.CategoryMain].NumEntries).To(BeEquivalentTo(1))
+				})
+			}
+			It("leaves the OLH entry that waits for its clear when the null version's data entry turns up behind it", func(ctx SpecContext) {
+				beforeClear(ctx)
+				en, ok := f.c.Entry(rookIndexPool, "", oid, "k")
+				Expect(ok).To(BeTrue())
+				olh := rgwcls.OLHEntry{Key: rgwcls.ObjKey{Name: "k"}, PendingRemoval: true, Epoch: 3, Tag: "tag"}
+				data := rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k"}, false)
+				set := func(key string, val []byte) {
+					GinkgoHelper()
+					p, err := f.c.Pool(ctx, rookIndexPool, "")
+					Expect(err).NotTo(HaveOccurred())
+					w := radosclient.NewWriteOp()
+					w.OmapSet(map[string][]byte{key: val})
+					_, err = p.Write(ctx, oid, w, radosclient.OpFlagNone)
+					Expect(err).NotTo(HaveOccurred())
+				}
+				set(rgwcls.OLHDataKey("k"), encodeAt(olh, rel))
+				removals := 0
+				c.set(func(w *radosclient.WriteOp, send sendFunc) (uint64, error) {
+					if !callsMethod(w.Steps(), "dir_suggest_changes") {
+						return send()
+					}
+					defer GinkgoRecover()
+					if removals++; removals == 1 {
+						set(data, encodeAt(en, rel))
+						omap, stats := shard()
+						ver, err := send()
+						unchanged(omap, stats)
+						Expect(err).To(MatchError(radosclient.ErrCanceled))
+						return ver, err
+					}
+					ver, err := send()
+					Expect(err).NotTo(HaveOccurred())
+					Expect(f.c.Object(rookIndexPool, "", oid).Omap).To(HaveKey(rgwcls.OLHDataKey("k")))
+					marker, ok := f.c.Entry(rookIndexPool, "", oid, "k")
+					Expect(ok).To(BeTrue())
+					Expect(marker.Flags).To(Equal(rgwcls.FlagVerMarker), "the data entry is reached through the marker alone")
+					return ver, err
+				})
+				remove(ctx, gw, null, op.DeleteParams{})
+				Expect(removals).To(Equal(2))
+			})
+			It("reads the key again when its OLH entry changes before the version marker goes back", func(ctx SpecContext) {
+				overMarker(ctx)
+				raced := false
+				c.set(onFirstMatching(calls("dir_suggest_changes"), func(send sendFunc) (uint64, error) {
+					defer GinkgoRecover()
+					raced = true
+					olh, ok := f.c.OLHEntry(rookIndexPool, "", oid, "k")
+					Expect(ok).To(BeTrue())
+					olh.Epoch++
+					p, err := f.c.Pool(ctx, rookIndexPool, "")
+					Expect(err).NotTo(HaveOccurred())
+					w := radosclient.NewWriteOp()
+					w.OmapSet(map[string][]byte{rgwcls.OLHDataKey("k"): encodeAt(olh, rel)})
+					_, err = p.Write(ctx, oid, w, radosclient.OpFlagNone)
+					Expect(err).NotTo(HaveOccurred())
+					omap, stats := shard()
+					ver, err := send()
+					unchanged(omap, stats)
+					Expect(err).To(MatchError(radosclient.ErrCanceled))
+					return ver, err
+				}))
+				remove(ctx, gw, null, op.DeleteParams{})
+				Expect(raced).To(BeTrue())
+				omap, stats := shard()
+				Expect(omap).To(BeEmpty())
+				Expect(stats).To(BeEmpty())
+			})
+			if rel == denc.Tentacle {
+				for where, dataless := range map[string]func(ctx context.Context) error{
+					"beside an OLH entry with a version": func(ctx context.Context) error { overMarker(ctx); return nil },
+					"beside an OLH entry that waits for its clear": func(ctx context.Context) error {
+						en := written(ctx)
+						refused := failWith(syscall.ECANCELED)
+						c.set(func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
+							if calls("bucket_clear_olh")(o) {
+								return refused(send)
+							}
+							return send()
+						})
+						_, err := gw.DeleteObject(ctx, rec, null, op.DeleteParams{})
+						Expect(err).To(MatchError(op.ErrUnknown), "each clear it sent was refused")
+						c.set(nil)
+						landLateUpdate(ctx, f.c, oid, en, rel)
+						return nil
+					},
+				} {
+					It("changes nothing on a shard whose reshard logs its writes, "+where, SpecTimeout(time.Minute), func(ctx SpecContext) {
+						Expect(dataless(ctx)).To(Succeed())
+						Expect(f.c.Object(rookIndexPool, "", oid).Omap).To(HaveKey(rgwcls.OLHDataKey("k")))
+						omap, stats := shard()
+						setReshardStatus(ctx, f.c, oid, rgwcls.ReshardInLogRecord)
+						_, err := f.s.DeleteObject(ctx, rec, null, op.DeleteParams{})
+						Expect(err).To(MatchError(op.ErrSlowDown))
+						unchanged(omap, stats)
+						setReshardStatus(ctx, f.c, oid, rgwcls.ReshardNone)
+						remove(ctx, f.s, null, op.DeleteParams{})
+						omap, stats = shard()
+						Expect(omap).To(BeEmpty())
+						Expect(stats).To(BeEmpty())
+					})
+				}
+			}
+			It("logs the removal of a late update in a zone that logs data", func(ctx SpecContext) {
+				overMarker(ctx)
+				logData(f.c)
+				st, err := driver.Open(ctx, f.c, conf(nil), driver.Options{Release: &rel})
+				Expect(err).NotTo(HaveOccurred())
+				DeferCleanup(st.Close)
+				Expect(st.Zone().LogData).To(BeTrue())
+				remove(ctx, st, null, op.DeleteParams{})
+				sent := f.c.Suggestions(rookIndexPool, "", oid)
+				Expect(sent).NotTo(BeEmpty())
+				Expect(sent[len(sent)-1]).To(And(HaveField("Op", rgwcls.SuggestRemove), HaveField("Log", true)))
+			})
+			It("removes the data of a null version whose head has no ETag", func(ctx SpecContext) {
+				put(ctx, gw, "k", "new")
+				p, err := f.c.Pool(ctx, testDataPool, "")
+				Expect(err).NotTo(HaveOccurred())
+				w := radosclient.NewWriteOp()
+				w.RmXattr(meta.AttrETag)
+				_, err = p.Write(ctx, f.data(rec)[0], w, radosclient.OpFlagNone)
+				Expect(err).NotTo(HaveOccurred())
+				sent := len(f.c.Suggestions(rookIndexPool, "", oid))
+				remove(ctx, gw, null, op.DeleteParams{})
+				Expect(f.c.Suggestions(rookIndexPool, "", oid)).To(HaveLen(sent), "its entry is not one without data")
+				Expect(f.data(rec)).To(BeEmpty())
+				omap, stats := shard()
+				Expect(omap).To(BeEmpty())
+				Expect(stats).To(BeEmpty())
+			})
+			It("answers a DELETE of the null version whose condition only the entry without data met 412, with the entry gone", func(ctx SpecContext) {
+				overMarker(ctx)
+				_, err := f.s.DeleteObject(ctx, rec, null, op.DeleteParams{IfMatch: `"` + md5hex("new") + `"`})
+				Expect(err).To(MatchError(op.ErrPreconditionFailed))
+				Expect(f.listed(ctx)).To(HaveLen(1), "the null delete marker is what is left")
+				_, stats := shard()
+				Expect(stats).To(BeEmpty())
+			})
+			It("puts no version marker back once the OLH it stood for is cleared", func(ctx SpecContext) {
+				en := written(ctx)
+				raced := false
+				c.set(onFirstMatching(calls("bucket_clear_olh"), func(send sendFunc) (ver uint64, err error) {
+					defer GinkgoRecover()
+					landLateUpdate(ctx, f.c, oid, en, rel)
+					hc := &aroundCluster{Cluster: f.c}
+					st, oerr := driver.Open(ctx, hc, conf(nil), driver.Options{Release: &rel})
+					Expect(oerr).NotTo(HaveOccurred())
+					DeferCleanup(st.Close)
+					hc.set(onFirstMatching(calls("dir_suggest_changes"), func(remove sendFunc) (uint64, error) {
+						raced = true
+						ver, err = send()
+						return remove()
+					}))
+					remove(ctx, st, null, op.DeleteParams{})
+					return ver, err
+				}))
+				remove(ctx, gw, null, op.DeleteParams{})
+				Expect(raced).To(BeTrue(), "the clear met the removal")
+				omap, stats := shard()
+				Expect(omap).To(BeEmpty())
+				Expect(stats).To(BeEmpty())
+			})
+			It("keeps a PUT that lands before the version marker would go back", func(ctx SpecContext) {
+				en := written(ctx)
+				raced := false
+				before(calls("bucket_clear_olh"), func() {
+					landLateUpdate(ctx, f.c, oid, en, rel)
+					hc := &aroundCluster{Cluster: f.c}
+					st, err := driver.Open(ctx, hc, conf(nil), driver.Options{Release: &rel})
+					Expect(err).NotTo(HaveOccurred())
+					DeferCleanup(st.Close)
+					hc.set(onFirstMatching(calls("dir_suggest_changes"), func(send sendFunc) (uint64, error) {
+						defer GinkgoRecover()
+						raced = true
+						put(ctx, f.other, "k", "newer")
+						omap, stats := shard()
+						ver, err := send()
+						unchanged(omap, stats)
+						Expect(err).To(MatchError(radosclient.ErrCanceled))
+						return ver, err
+					}))
+					remove(ctx, st, null, op.DeleteParams{})
+				})
+				remove(ctx, gw, null, op.DeleteParams{})
+				Expect(raced).To(BeTrue(), "the PUT met the removal")
+			})
+			It("takes a late update of radosgw's for a caller that read no null version", func(ctx SpecContext) {
+				overMarker(ctx)
+				st, err := f.s.StatObject(ctx, rec, null)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(st.Exists).To(BeFalse())
+				remove(ctx, f.s, null, op.DeleteParams{Expect: st})
+				omap, stats := shard()
+				Expect(omap).To(BeEmpty())
+				Expect(stats).To(BeEmpty())
+			})
+			It("takes a late update of radosgw's and the null delete marker below it, and keeps the key's named version", func(ctx SpecContext) {
+				en := written(ctx)
+				remove(ctx, gw, meta.ObjKey{Name: "k"}, op.DeleteParams{})
+				on := *rec
+				on.Info.Flags &^= meta.BucketVersionsSuspended
+				v1 := meta.ObjKey{Name: "k", Instance: meta.NewInstance()}
+				_, err := gw.PutObject(ctx, &on, v1, strings.NewReader("v1"), op.PutParams{Attrs: attrsWithACL(aliceOwner), Size: 2})
+				Expect(err).NotTo(HaveOccurred())
+				settle(gw)
+				_, was := shard()
+				landLateUpdate(ctx, f.c, oid, en, rel)
+				Expect(remove(ctx, f.s, null, op.DeleteParams{}).DeleteMarker).To(BeTrue(), "the null version is the delete marker")
+				Expect(f.listed(ctx)).To(Equal([]meta.ObjKey{v1}))
+				_, stats := shard()
+				Expect(stats).To(Equal(was))
+				marker, ok := f.c.Entry(rookIndexPool, "", oid, "k")
+				Expect(ok).To(BeTrue())
+				Expect(marker.Flags).To(Equal(rgwcls.FlagVerMarker))
+				Expect(marker.Exists).To(BeFalse())
+				put(ctx, gw, "k", "after")
+				Expect(f.listed(ctx)).To(Equal([]meta.ObjKey{{Name: "k"}, v1}), "the key takes a null write as before")
+			})
+			It("takes a late update of radosgw's whose ETag a DELETE of the null version names", func(ctx SpecContext) {
+				beforeClear(ctx)
+				_, err := f.s.DeleteObject(ctx, rec, null, op.DeleteParams{IfMatch: `"` + md5hex("other") + `"`})
+				Expect(err).To(MatchError(op.ErrPreconditionFailed))
+				Expect(f.listed(ctx)).NotTo(BeEmpty())
+				remove(ctx, f.s, null, op.DeleteParams{IfMatch: `"` + md5hex("new") + `"`})
+				omap, stats := shard()
+				Expect(omap).To(BeEmpty())
+				Expect(stats).To(BeEmpty())
+			})
+			It("keeps a PUT under way on a key listed without data from being taken for one", func(ctx SpecContext) {
+				beforeClear(ctx)
+				sent := len(f.c.Suggestions(rookIndexPool, "", oid))
+				met := false
+				before(writesData, func() {
+					met = true
+					_, err := f.other.DeleteObject(ctx, rec, null, op.DeleteParams{})
+					Expect(err).NotTo(HaveOccurred())
+				})
+				put(ctx, gw, "k", "newer")
+				Expect(met).To(BeTrue())
+				Expect(f.c.Suggestions(rookIndexPool, "", oid)).To(HaveLen(sent), "no removal of the entry the PUT prepared")
+			})
+			It("starts a DELETE of the null version again when the entry it found without data changed", func(ctx SpecContext) {
+				beforeClear(ctx)
+				raced := false
+				before(calls("dir_suggest_changes"), func() {
+					raced = true
+					put(ctx, f.other, "k", "newer")
+				})
+				remove(ctx, gw, null, op.DeleteParams{})
+				Expect(raced).To(BeTrue(), "the DELETE took the entry")
+				Expect(f.listed(ctx)).To(BeEmpty())
+				Expect(f.data(rec)).To(BeEmpty())
+				omap, stats := shard()
+				Expect(omap).To(BeEmpty())
+				Expect(stats).To(BeEmpty())
 			})
 		})
 	}

@@ -13550,7 +13550,9 @@ does the following.
     version, the marker of a delete that stopped, and a removal that one
     prepared and neither completed nor canceled, once it is past the index's
     tag timeout, 120 s by default. A write of the null version through rgw-go
-    is SlowDown over such a removal. When there is none of these it writes nothing, where radosgw's
+    is SlowDown over such a removal. It also puts back a version marker that a late
+    listing repair took ("A delete of the null version takes an index entry without
+    data"). When there is none of these it writes nothing, where radosgw's
     removal strips the OLH head's attrs other than the OLH's.
   - The delete is SlowDown, before it removes anything, while another write at
     the instance `null` is under way over a version filed there; once the data
@@ -18237,6 +18239,50 @@ does the following.
   cancels it before it answers the unlink's ENOENT, or answers 412 under a
   condition. The object store's delete does this, for the S3 deletes and
   its other callers alike.
+- **A delete of the null version takes an index entry without data.** A late
+  listing repair can leave a key's plain index entry listed and counted in the
+  bucket's stats after its data is gone (`docs/ceph-upstream-bugs.md`, "radosgw's
+  listing repair of a key's plain entry lands after a delete and overwrites the
+  version marker"). A DELETE of the version `null`, and a purge, that find a
+  plain entry which exists, has no pending op and has no data in the key's head
+  remove the entry and its count, in one write that compares the entry and the
+  name's OLH entry as read. While that OLH entry holds a version, the write puts
+  the version marker back. An OLH entry that only waits for its clear, with no
+  head and no null data entry left, goes in the same write, and no marker comes
+  back, so a PUT that read the key before the delete is still listed. The delete
+  then starts again and removes what is the null version without that entry, such
+  as the null delete marker under it, and answers success when nothing is left.
+  Its conditions are checked again on what it finds: an If-Match of the ETag that
+  was listed answers 412 when a delete marker is under the entry, and the entry is
+  gone by then. A PUT under way has its op pending on that entry, which is then
+  not taken for one, or, when it began while the version marker stood, on the null
+  version's own entry behind the marker, which the delete leaves. The marker then
+  goes back over an OLH entry that waits for its clear too, and that clear moves
+  the PUT's entry ("A clear of a key's OLH keeps the entry of a null write that
+  lands beside it"). A GET, a PUT, and on a versioned bucket a DELETE without a
+  version, do nothing about such an entry, and a delete whose head is there sends
+  the ops it sent before.
+
+  On a bucket never versioned, a DELETE without a version, or of the version
+  `null`, of a key that a radosgw's write naming a `versionId` gave versions puts
+  the marker back too, in the place of such an entry and its count or of nothing,
+  before it takes the null version out of the index ("A DELETE of a key with
+  versions on a bucket never versioned removes the null version"). While another
+  write's op is pending on that entry, by the OSD's clock and not the gateway's
+  alone, the delete answers 503 SlowDown, with the null version's data gone and its
+  entries a delete marker's: without the version marker the class would log the
+  unlink as the removal of the key's OLH, whose replay clears the head that the
+  other write is on by then. The next DELETE of the key finishes it. A PUT that meets the entry first leaves the null version it wrote
+  over listed, which that DELETE removes, and counted in the bucket's stats, which
+  it does not mend.
+
+  The class does not log a plain omap write in v20's reshard log, so a marker put
+  back while a reshard records its writes would be missing on the new shards
+  ([cls_rgw.cc:755-771](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L755-L771)).
+  A delete that finds such an entry beside an OLH entry on a shard in that state
+  answers 503 SlowDown with nothing changed, and works once the reshard is over. A
+  reshard that enters that state between rgw-go's read of the shard's header and
+  its write still loses the marker.
 - **A conditional delete marker is checked against the version current when
   it links.** A delete naming no version on a versioned bucket writes a
   delete marker. radosgw checks its If-Match, `x-amz-if-match-size` and
@@ -20567,7 +20613,8 @@ following.
   second refusal drops the shard's repairs, which the next listing makes again. The
   repair on a versioned bucket costs one more read of the shard. A listing with
   nothing to repair, and any listing of a bucket never versioned, sends the ops it
-  sent before. A suggestion of radosgw's still lists the key.
+  sent before. A suggestion of radosgw's still lists the key, until "A delete of
+  the null version takes an index entry without data" meets the entry.
 - **An ordered listing reads the shards the bucket names after a reshard
   removes its own.** radosgw lists through the bucket instance its request
   read, so a shard a reshard removed under the listing answers ENOENT and
