@@ -44,10 +44,6 @@ type actor struct {
 	// sawTag and sawBody are the tail tag and the data of the head an
 	// attribute write read, and tags what it wrote.
 	sawTag, tags, sawBody string
-	// streams is the ETag of the data a copy of the key onto itself read, when
-	// it stores it anew: no guard ties its head write to the head it read, so
-	// it is a write of that data like any other, a radosgw's too.
-	streams string
 }
 
 // schedule runs requests one RADOS op at a time, each op's request picked at
@@ -130,7 +126,9 @@ func (s *schedule) run(ctx context.Context, r *rand.Rand, actors []*actor, quiet
 // interleaving, a write of data answered 200 has its data on the key, or a
 // request that did not end before the write began took its place, and that
 // is judged against every request, so neither an overwrite lost to a change
-// that wrote no data nor one landing over a newer one passes.
+// that wrote no data nor one landing over a newer one passes. A copy of the
+// key onto itself is a rewrite of the head it read and no write of data,
+// whether it shares the tails or streams them.
 var _ = Describe("a random schedule of the writes of one key", func() {
 	runSeed := func(ctx context.Context, release denc.Release, kind string, seed uint64) []string {
 		GinkgoHelper()
@@ -176,7 +174,13 @@ var _ = Describe("a random schedule of the writes of one key", func() {
 			_, err := s.PutObject(ctx, rec, k, strings.NewReader(body), p)
 			return err
 		}
-		body := func(name string) string { return strings.Repeat(name+".", 60) }
+		// Every third seed's objects have no tail, so that a copy of the key
+		// onto itself stores its data anew as it does another class's.
+		repeat := 60
+		if seed%3 == 0 {
+			repeat = 3
+		}
+		body := func(name string) string { return strings.Repeat(name+".", repeat) }
 		read := func(ctx context.Context) (st *op.ObjectState, data string, err error) {
 			if st, err = gateways[0].StatObject(ctx, rec, key); err != nil {
 				return nil, "", err
@@ -268,9 +272,6 @@ var _ = Describe("a random schedule of the writes of one key", func() {
 					if err != nil {
 						return err
 					}
-					if len(st.Attrs[meta.AttrStorageClass]) > 0 {
-						a.streams = st.ETag
-					}
 					_, err = s.CopyObject(ctx, st, rec, key, op.CopyParams{Attrs: attrs, ReplaceAttrs: true, Tag: "tag-" + a.name})
 					return err
 				}
@@ -342,13 +343,6 @@ var _ = Describe("a random schedule of the writes of one key", func() {
 			}
 			return nil
 		}()
-		if holder != nil {
-			for _, a := range actors {
-				if a.streams != "" && a.streams == st.ETag && a.err == nil {
-					holder.end = max(holder.end, a.end)
-				}
-			}
-		}
 		removed := func(after int) bool {
 			return slices.ContainsFunc(actors, func(a *actor) bool { return strings.HasPrefix(a.name, "delete") && a.end > after })
 		}

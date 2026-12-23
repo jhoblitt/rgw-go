@@ -48,6 +48,9 @@ var (
 // head alone and keeps its tails. Anything else streams the source into a new
 // object (copyData)
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rados.cc#L4847-L4879).
+// Either way a copy onto itself (ontoItself) lands only on the head src was
+// read from: a write since fails it with ConcurrentModification, a removal
+// with NoSuchKey.
 // src is the state the op read with PrefetchObject, as radosgw's object
 // context holds it from read_obj_policy, so the head's bytes come from its
 // Head without a second read: a named version, or the version current on
@@ -259,19 +262,7 @@ func (s *Store) copyAttrs(src *op.ObjectState, req map[string][]byte, replace, r
 // its end from the start (docs/differences.md, "A client that went away gets
 // nothing more").
 func (s *Store) shareTails(ctx context.Context, src *op.ObjectState, dst *op.BucketRecord, dstKey meta.ObjKey, attrs map[string][]byte, tag string, mtime time.Time, copyFirst bool) (*op.PutResult, error) {
-	// rgw_obj's ==: rgw_bucket's and rgw_obj_key's, which compares the name
-	// and instance only
-	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_obj_types.h#L256-L259 at v19.2.6
-	// and v20.2.4). src.Key is the version the source's OLH was followed to,
-	// where copy_obj compares the key as the request named it
-	// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L4922 at v19.2.7,
-	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L5150 at v20.2.4):
-	// a suspended bucket's copy of a key onto itself while a version with an
-	// instance is current writes the null version over that version's tails,
-	// which only references of its own keep (docs/ceph-upstream-bugs.md,
-	// "radosgw's copy onto its own key in a suspended bucket shares the
-	// current version's tails without references").
-	itself := sameBucketID(src.Bucket.Info.Bucket, dst.Info.Bucket) && src.Key.Name == dstKey.Name && src.Key.Instance == dstKey.Instance
+	itself := ontoItself(src, dst, dstKey)
 	// The head's bytes the prefetch lacks are the copy's memory budget hold,
 	// its first draw.
 	mem := s.mem.newStage()
@@ -350,6 +341,23 @@ func (s *Store) shareTails(ctx context.Context, src *op.ObjectState, dst *op.Buc
 		ETag: rgwBlStr(attrs[meta.AttrETag]), Size: src.Size, Mtime: res.mtime, Epoch: res.epoch,
 		Tags: attrs[tags.Attr], OrigSize: src.OrigSize(),
 	}, nil
+}
+
+// ontoItself reports whether a copy of src to dstKey of dst writes over the
+// very version it reads: rgw_obj's ==, which is rgw_bucket's and
+// rgw_obj_key's, the latter comparing the name and instance only
+// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_obj_types.h#L256-L259 at v19.2.6
+// and v20.2.4). src.Key is the version the source's OLH was followed to,
+// where copy_obj compares the key as the request named it
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L4922 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L5150 at v20.2.4):
+// a suspended bucket's copy of a key onto itself while a version with an
+// instance is current writes the null version over that version's tails,
+// which only references of its own keep (docs/ceph-upstream-bugs.md,
+// "radosgw's copy onto its own key in a suspended bucket shares the
+// current version's tails without references").
+func ontoItself(src *op.ObjectState, dst *op.BucketRecord, dstKey meta.ObjKey) bool {
+	return sameBucketID(src.Bucket.Info.Bucket, dst.Info.Bucket) && src.Key.Name == dstKey.Name && src.Key.Instance == dstKey.Instance
 }
 
 // sameBucketID is rgw_bucket's ==, which compares tenant, name and id only.
@@ -566,7 +574,9 @@ func (s *Store) unrefTails(refs []objRef, tag string) {
 // completion or link fails keeps the version"), and the version's lock
 // state is kept as read, with no default retention added (headWrite.keepLock).
 // Without it the copy is
-// CopyObject's, which Tentacle's RGWCopyObjDPF filters
+// CopyObject's, whose head write is held to src's head too when it is onto
+// itself (ontoItself), but takes the bucket's default retention, as any
+// request's write does. Tentacle's RGWCopyObjDPF filters it
 // (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L5770-L5893 at v20.2.4):
 // an uncompressed source is compressed as the destination placement's
 // compression type says, as a PUT is, on Squid too, where radosgw stores it
@@ -589,6 +599,11 @@ func (s *Store) copyData(ctx context.Context, src *op.ObjectState, dst *op.Bucke
 	if raw {
 		w.expect, w.keepLock, w.olhTag = src, true, olhTag
 	} else {
+		if ontoItself(src, dst, dstKey) {
+			// Its bytes are src's, so over any other head they would undo the
+			// write that put it there.
+			w.expect = src
+		}
 		if b, ok := attrs[meta.AttrCksum]; ok {
 			var drop bool
 			if drop, err = droppedChecksum(src, b); err != nil {

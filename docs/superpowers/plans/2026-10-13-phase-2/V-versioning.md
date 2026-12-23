@@ -5198,6 +5198,91 @@ listed over no data).
 - **Depends on:** V44 and V45, merged: V45 changes the removal's completion just before this clear. **PR:** one.
   **Brief:** about 25 lines.
 
+### Task V50: a head write the OSD runs twice frees or loses tails once the key has moved on
+
+V47's review reproduced it on main (34370777bf1) and on V47, on both releases, on the emulator.
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `internal/driver/stripe.go` (`tailWriter.discard`), `internal/driver/headwrite.go` (`writeMeta`),
+  specs; `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
+- **Why:** an OSD that lost the reply of a head write it ran can run it again, and the head the first run wrote
+  refuses the second. V44 and V47 read the head after a refusal and keep the tails when it is the write's own.
+  When another request changed the key between the two runs, the head is no longer the write's own:
+  - *Copied away, then overwritten:* another key shares the tails by reference. The write removes them outright
+    (`tailWriter.discard`), and the other key's object is unreadable. PutObject, which answers 200, a copy that
+    streams and a lifecycle transition.
+  - *Deleted:* a PutObject, a CompleteMultipartUpload or a copy from another key, streamed or sharing its tails,
+    reads that the key is gone, writes its head again and answers 200, on tails the delete has queued for the GC.
+    The object breaks when the GC runs; for a copy that shares its tails, what the delete queued is the copy's
+    reference. Both releases and all three bucket kinds. A copy onto itself and a transition are refused.
+  - radosgw's `~RadosWriter` also removes tails outright, by reading.
+- **How often:** the OSD must have forgotten the op's request id, so very rarely. The result is lost data.
+- **Behaviour:**
+  1. A write that frees its tails drops its own reference (`refcount.Put`, implicit, under its tail tag), as the GC
+     does, so tails another key references stay.
+  2. A write never lands a head on tails it may have landed before and lost. The first step chooses: take a
+     reference under a new tail tag before the head is written again, or answer 408 when the key is gone and the
+     write has tails.
+  3. The op counts of a write that nothing refuses are unchanged.
+- **Seams:** none new.
+- **Specs:** the head write run twice with, between the runs, a copy to another key and an overwrite, and a delete;
+  PutObject, CopyObject, CompleteMultipartUpload and a transition, on both releases, the GC run at the end.
+- **s3-tests (PP-19):** none: it needs a lost reply.
+- **Exclusions and registry:** a registry entry for radosgw's form.
+- **Depends on:** V47, whose read of a refused head it extends; not beside V48, which changes the same step of a
+  completion. **PR:** one. **Brief:** about 25 lines.
+
+### Task V51: a copy whose source names `versionId=null` lands old bytes over a newer write
+
+V47's review reproduced it on main (34370777bf1) and on V47, on both releases, on the emulator.
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `internal/driver/copy.go` (`ontoItself`), `internal/driver/self_copy_test.go`,
+  `internal/driver/copy_test.go`; `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
+- **Why:** `ontoItself` compares the instances as text, so a source `null` and a destination without an instance
+  differ, though both are the same head. The copy is written as any overwrite. A PUT answered 200 or a DELETE
+  answered 204 while the copy ran is undone, in every form and every bucket kind but an enabled one, whose copy
+  makes a version of its own.
+- **Decision:** `ontoItself` takes the source instance `null` as none when the destination has none. The S3 handler's
+  check on a copy onto itself without REPLACE stays as it is, since it reads the request's spelling, as radosgw does.
+- **Tried:** the one-line change, on both releases: no loss in the three forms and three kinds, undisturbed copies work.
+- **Behaviour:** the copy is guarded, shares its tails without references and answers 409 or 404 exactly as one whose
+  source has no `versionId`. A named version copied over the null version stays an overwrite.
+- **Seams:** none new.
+- **Specs:** V47's, with the source named `null`; its spec "is none from a source that names the null version" and
+  copy_test.go's "takes references for a source naming the null version" turn round.
+- **s3-tests (PP-19):** a copy onto itself with `?versionId=null` and REPLACE keeps data and sets metadata, on an
+  unversioned and a suspended bucket.
+- **Exclusions and registry:** the last bullet of "A copy onto itself is guarded on the head it read"; the registry
+  entry on radosgw's copy onto itself gains the form.
+- **Depends on:** V47, whose `ontoItself` it changes. **PR:** one. **Brief:** about 15 lines.
+
+### Task V52: a read that overlaps a delete finds an empty object where the null version was
+
+V47's review found it with a random schedule on main (34370777bf1) and on V47, on the emulator.
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `internal/driver/stat.go` (`followHead`), specs; `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
+- **Why:** on a suspended bucket, a read of a key whose current version is null can overlap a DELETE so that the head
+  it returns holds only OLH attrs: `followHead` answers the head itself for a target that is the null version, whether
+  it holds that version's data or not. So `Exists` is true, with no ETag, no ACL and size 0. A copy of the key onto
+  itself then answers 200 and stores that, and the deleted key is current again as an empty object without an ETag.
+  By reading, a GET in the same window answers 200 with no body.
+- **Seen:** seed 3331 of the review's schedule, a DELETE of the key, on main and V47; seed 2472 on V47.
+- **Behaviour:** a followed OLH head whose target is the null version, and which holds none of its data, is not an
+  object: the read follows the OLH again, within its bound, and answers what is current, or NoSuchKey. No read answers
+  an object without an ETag because a delete was under way.
+- **Care:** a very old object may lack an ETag, which is all `holdsNullData` tests. The test here is that an OLH head
+  has neither an ETag nor a manifest, as the OLH's clear judges it (`internal/driver/olh.go`).
+- **Seams:** none new.
+- **Specs:** the schedule of seed 3331, step by step, for GET, HEAD and CopyObject on both releases.
+- **s3-tests (PP-19):** none: it needs steps held apart.
+- **Exclusions and registry:** check radosgw's `get_obj_state` at both tags; an entry if it does the same.
+- **Depends on:** nothing: V47 touches none of its functions. **PR:** one. **Brief:** about 20 lines.
+
 ### Task V53: a listing's late repair lists a key a delete has removed
 
 F53's spec of a purge that meets a PUT found it, in 3 of 64 runs on the emulator. The defect is radosgw's too
@@ -5261,6 +5346,63 @@ version marker").
 - **Exclusions and registry:** a difference for the compare and one for the removal; the registry entry's rgw-go line.
 - **Depends on:** F53, merged: its purge and its specs are the ones changed. **PR:** one. **Brief:** about 30 lines.
 
+### Task V54: an acknowledged write is listed as the one before it when its key's completions change places
+
+V44's spec of 50 writers of one key met it on main (e86b8d21eb0), in 3 to 5% of its runs, and it was then forced step
+by step on both releases, on the emulator.
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `internal/driver/completion.go` (`submit`, the retry queue), `internal/driver/completion_test.go`,
+  `internal/driver/lost_overwrite_test.go`; `docs/cgo-limitations.md`, `docs/ceph-upstream-bugs.md`,
+  `docs/differences.md`.
+- **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
+- **Why:**
+  - **The schedule.** PUT A answers 200, its index completion still in flight. PUT C starts; PUT B runs whole, answers
+    200 and completes. C is refused by B's head, answers 200 and cancels, and the class writes the cancel's version,
+    -1:0, on the entry (tracker #80894). A's completion lands last and is applied over B's.
+  - **The end state:** a listing shows A's ETag, size and mtime, and the bucket's stats count A's size, until the key's
+    next change. Nothing is pending, so no listing repairs it. A read follows the head.
+  - A radosgw cannot do this to writes one gateway answered in turn: librados applies one client's operations to an
+    object in the order they were sent. rgw-go sends each completion from a goroutine of its own, in no order
+    (`docs/cgo-limitations.md`, "Bucket index completions to one shard can land out of order").
+- **Decision:** the completion manager sends the completions of one key in the order they were submitted. A key is a wait
+  set as `awaitSent` has it (`waitKey`): the bucket and the name the shard is found from, so the versions of an object
+  share one. Reason: that is the set the OLH calls already wait for. Rejected: comparing the entry before each
+  completion, which costs every write an index read; and leaving it to the class, whose fix (ceph/ceph#72097) is in
+  neither release.
+- **Tried:** a completion that waits for those already in its key's wait set: the 50 writers' spec went from about 4% of
+  its runs to 6 of 2223, and all but one of the driver's 7563 specs passed, the one in the first case below.
+- **Behaviour:**
+  1. Of two completions of one key submitted in turn through one gateway, puts, deletes and cancels alike, the later
+     reaches the shard only once the earlier one's first send has answered, within the bound of 4. The OLH calls and the
+     awaited completions wait as they do now.
+  2. Completions of different keys never wait for each other, and no lock is held across a send. A key with one write
+     in flight costs no goroutine more than now, and nothing is kept for a key with none.
+  3. *To settle: a refused completion.* A reshard refuses one, which goes to its bucket's retrier, and one after it,
+     an identical request included, must neither overtake that retry nor deadlock with it. The queue still holds an
+     identical refused request once, and still retries one name's in the order queued.
+  4. *To settle: a hung send.* An op has no timeout by default (`rados_osd_op_timeout` is 0), so an earlier send that never
+     answers must not hold the later ones for good. The wait has a bound, a named constant with its reason; past it
+     the completion is sent out of order, as now, and a warning is logged. The bound holds for a completion however many
+     are ahead of it.
+  5. A write's answer waits for no completion it does not wait for now.
+  6. A manager that stops ends the waits at once. Each queued completion is sent, awaited or abandoned as one in flight
+     is now, and none outlives the stop.
+- **What stays possible,** as with radosgw: A and B through different gateways, and overlapping writers, whose replies
+  can come back in another order than their heads landed.
+- **Seams:** none new.
+- **Specs:** the schedule above through one gateway, A's completion held: B is listed; the same through two gateways
+  keeps its present spec. A put, a delete and a cancel in each order; two keys, one held; a refused completion and a
+  later one, identical and not; a hung send and the bound; a stop with completions waiting.
+- **Measured, before and after:** the rate at which the entry keeps another tag than the head's, in the 50 writers'
+  spec under `-race` on 4 CPUs; and time, allocations and the longest wait of a completion, for many writers of one key
+  and of many keys.
+- **s3-tests (PP-19):** none: the race needs steps held apart.
+- **Exclusions and registry:** the #80894 entry's rgw-go line and the `docs/cgo-limitations.md` entry say what is left;
+  `docs/differences.md` gains the bound.
+- **Depends on:** the change to V44's 50 writers' spec that forces the schedule (branch `stale-entry-spec`); not V47.
+  **PR:** one. **Brief:** about 25 lines.
+
 ## Order
 
 At most three implementers at once. A wave starts when the tasks it depends on have merged;
@@ -5289,7 +5431,10 @@ recordings land one at a time through the controller.
 | after V43 | V44 at once, right behind V43; then V45, then V46 | V43 merged, whose guarded completion V45 extends and whose schedules V46 uses; V46 changes `internal/driver/olh.go` as V45 does; V44 mends a write lost on main |
 | after V44 | V47; V48 | V44 merged, whose judged refusals both use; V48 also V43, whose `completeLocked` it changes |
 | after V45 | V49 | V44 and V45 merged: V45 changes the removal's completion just before the clear V49 guards |
+| after V47 | V51; V50, not beside V48 | V47 merged, whose `ontoItself` V51 changes and whose read of a refused head V50 extends; V48 changes the same step of a completion |
+| any time | V52 | nothing: it changes how a read follows an OLH, which V47 leaves alone |
 | after F53 | V53 | F53 merged, whose purge meets the race and whose spec table takes the case back |
+| after the 50 writers' spec | V54 | branch `stale-entry-spec` merged, whose forced schedule V54 turns round for one gateway |
 
 - V41, V38 and V37 all change the purge (`internal/driver/purge.go`) and the reference form V32
   leaves, so they merge one after the other in that order: V41 settles where the reference may be
