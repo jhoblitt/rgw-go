@@ -127,6 +127,16 @@ func (o Operator) negated() bool {
 	return false
 }
 
+// forAllValues is whether o is one of the ForAllValues operators, which hold on
+// a key the request lacks.
+func (o Operator) forAllValues() bool {
+	switch o {
+	case OpForAllValuesStringEquals, OpForAllValuesStringEqualsIgnoreCase, OpForAllValuesStringLike:
+		return true
+	}
+	return false
+}
+
 // ParseOperator parses an operator keyword exactly as String renders it, as
 // the keyword table's case-sensitive lookup does. The IfExists suffix is not
 // part of the keyword; the policy parser strips it first.
@@ -183,9 +193,14 @@ func (c Condition) Eval(env Env, sem Semantics) bool {
 // does, so that it refuses what either refuses; an Allow statement's keeps
 // radosgw's, so that rgw-go never grants what a radosgw serving the same zone
 // refuses (docs/differences.md, "A Deny's condition holds where Amazon S3's
-// evaluation or radosgw's holds"), but for Null on Squid, which there holds
-// only where its values ask for the key's absence too (nullAllows). The two
-// evaluations differ in five places:
+// evaluation or radosgw's holds"), and holds only where two readings of it by
+// Amazon S3 hold as well, so that it grants no request its condition leaves out:
+// Null on Squid, only where its values ask for the key's absence too
+// (nullAllows), and a condition on a key radosgw adds empty for a header the
+// request does not send, only where it holds on the key's absence too
+// (amazonAllows; docs/differences.md, "An Allow's condition on an ACL header
+// the request does not send holds only where it holds without the key"). The
+// two evaluations differ in five places:
 //
 //   - The case of the key's name. Amazon S3 finds the key whatever its case:
 //     "Condition key names are not case-sensitive. For example, including the
@@ -274,7 +289,7 @@ func (c Condition) EvalFor(env Env, sem Semantics, effect Effect) bool {
 		return false
 	}
 	if effect != Deny {
-		return c.eval(env, sem, false)
+		return c.eval(env, sem, false) && (effect != Allow || c.amazonAllows(env))
 	}
 	keys := env.keysFolding(c.Key)
 	// The key as written takes the Deny's evaluation where the request holds
@@ -294,6 +309,54 @@ func (c Condition) EvalFor(env Env, sem Semantics, effect Effect) bool {
 		}
 	}
 	return false
+}
+
+// amazonAllows is whether c, a condition of an Allow that radosgw's evaluation
+// holds, holds as Amazon S3 reads env too where the two find different keys:
+// env holds a key MarkUnsent names, which radosgw adds empty for a header the
+// request does not send, and Amazon S3 finds it absent. Such a key is c.Key
+// itself (absentAllows), or the key of the variable radosgw compares c.Key's
+// values with (runtimeKey), which then has no value and matches nothing. It is
+// true for a condition that reads no such key, and grants nothing by itself:
+// EvalFor needs radosgw's answer beside it.
+func (c Condition) amazonAllows(env Env) bool {
+	if env.onlyUnsent(c.Key) {
+		return c.absentAllows()
+	}
+	if _, _, ok := variableForm(c.Op); ok && c.IsRuntime && env.keys[c.Key] != nil && env.onlyUnsent(runtimeKey(c.Values)) {
+		holds, defined := c.amazonAnswer(env.sent())
+		return holds && defined
+	}
+	return true
+}
+
+// absentAllows is whether c holds in an Allow for a request Amazon S3 finds
+// c.Key absent from. The IAM User Guide settles each operator:
+//   - Null holds for "true" (nullAllows).
+//   - An IfExists operator holds: "If the key is not present, evaluate the
+//     condition element as true"
+//     (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_elements_condition_operators.md?plain=1#L330).
+//   - A ForAllValues one holds: "It also returns true if there are no keys in
+//     the request"
+//     (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_multi-value-conditions.md?plain=1#L49).
+//   - A negated one holds, and every other does not: "If the key that you
+//     specify in a policy condition is not present in the request context, the
+//     values do not match and the condition is false. If the policy condition
+//     requires that the key is not matched, such as StringNotLike or
+//     ArnNotLike, and the right key is not present, the condition is true"
+//     (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_elements_condition_operators.md?plain=1#L10).
+//
+// It gives a condition with no value no meaning, so one does not hold.
+func (c Condition) absentAllows() bool {
+	switch {
+	case c.Op == OpNull:
+		return c.nullAllows()
+	case len(c.Values) == 0:
+		return false
+	case c.IfExists, c.Op.negated():
+		return true
+	}
+	return c.Op.forAllValues()
 }
 
 // nullAllows is whether c, a Null, asks for its key's absence in every reading
@@ -338,11 +401,7 @@ func (c Condition) eval(env Env, sem Semantics, deny bool) bool {
 		return !present || (deny && byValues)
 	}
 	if !present {
-		switch c.Op {
-		case OpForAllValuesStringEquals, OpForAllValuesStringEqualsIgnoreCase, OpForAllValuesStringLike:
-			return true
-		}
-		return c.IfExists || (deny && c.Op.negated())
+		return c.Op.forAllValues() || c.IfExists || (deny && c.Op.negated())
 	}
 
 	vs := env.Lookup(c.Key)

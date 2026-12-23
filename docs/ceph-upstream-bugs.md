@@ -619,6 +619,8 @@ its checks against the source at a named tag.
 | [radosgw's UploadPart and UploadPartCopy take an ACL header](#radosgws-uploadpart-and-uploadpartcopy-take-an-acl-header) | none | none | ✓ |
 | [radosgw's bucket purge leaves the objects of a version whose removal a gateway did not finish](#radosgws-bucket-purge-leaves-the-objects-of-a-version-whose-removal-a-gateway-did-not-finish) | none | none | ✓ |
 | [radosgw's listing repair of a key's plain entry lands after a delete and overwrites the version marker](#radosgws-listing-repair-of-a-keys-plain-entry-lands-after-a-delete-and-overwrites-the-version-marker) | [#81603](https://tracker.ceph.com/issues/81603) | [ceph/ceph#72554](https://github.com/ceph/ceph/pull/72554) |  |
+| [radosgw does not load an object's tags for a policy variable that names one](#radosgw-does-not-load-an-objects-tags-for-a-policy-variable-that-names-one) | none | none | ✓ |
+| [radosgw gives an anonymous request the aws:username anonymous and the aws:PrincipalType User](#radosgw-gives-an-anonymous-request-the-awsusername-anonymous-and-the-awsprincipaltype-user) | [#82061](https://tracker.ceph.com/issues/82061) | [ceph/ceph#73053](https://github.com/ceph/ceph/pull/73053) | ✓ |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -37208,27 +37210,36 @@ Every new entry adds its row to this table, in document order.
     and an `IfExists` operator compares the empty value rather than
     holding on an absent key. A Deny conditioned `Null` `s3:x-amz-acl`
     `true`, written to refuse a write that names no canned ACL, refuses
-    none of these requests. Whether Amazon S3 adds the key for a request
-    that sends no header is not verified here.
+    none of these requests. An Allow on the key's presence, `StringLike`
+    `s3:x-amz-acl` `*` on both releases and `Null` `s3:x-amz-acl` `false` on
+    Tentacle, holds for them, and a running radosgw serves the PutObject.
+    Whether Amazon S3 adds the key for a request that sends no header is not
+    verified here.
 - **Releases:** v19.2.7 and v20.2.4; older releases not checked.
 - **rgw-go:** adds the empty key where radosgw does, the s3:PutObject check
   of PutObject and the s3:PutObjectAcl,
-  s3:PutObjectVersionAcl and s3:PutBucketAcl checks, and judges an Allow
-  with it, as radosgw does, but a Deny both with it and without it,
-  refusing if it holds either way (`policy.Env.MarkUnsent`,
-  `policy.Statement.EvalConditions`; `docs/differences.md`, "CopyObject and
+  s3:PutObjectVersionAcl and s3:PutBucketAcl checks, and judges a statement
+  both with it and without it: a Deny refuses if it holds either way, and an
+  Allow grants only if each of its conditions holds both ways
+  (`policy.Env.MarkUnsent`, `policy.Statement.EvalConditions`,
+  `policy.Condition.EvalFor`; `docs/differences.md`, "CopyObject and
   CreateMultipartUpload evaluate s3:PutObject with the keys of the ACL and
-  the tags they set"). It judges a request that sends `x-amz-acl` empty,
-  whose canned ACL is empty too, the same way. So it does not reproduce the
-  Deny's failure; a CopyObject or a CreateMultipartUpload that sends no
-  `x-amz-acl`, or sends it empty, has no such key, as on radosgw, and an
+  the tags they set" and "An Allow's condition on an ACL header the request
+  does not send holds only where it holds without the key"). It judges a
+  request that sends `x-amz-acl` empty, whose canned ACL is empty too, the
+  same way. So it reproduces neither the Deny's failure nor the Allow's; a
+  CopyObject or a CreateMultipartUpload that sends no `x-amz-acl`, or sends it
+  empty, has no such key, as on radosgw, and an
   UploadPart or an UploadPartCopy, which refuses the header, has none
   (`docs/differences.md`, "UploadPart and UploadPartCopy take no ACL
   header").
 - **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 task S13's review, 2026-11-20, checking which keys a
   write that sends no ACL header carries; derived from the source, then
-  reproduced on a running radosgw at both releases.
+  reproduced on a running radosgw at both releases. The Allow's side: task
+  S31, 2026-12-22, reproduced by its s3-tests
+  `test_bucket_policy_allow_stringlike_put_obj_no_acl` on both releases and
+  `test_bucket_policy_allow_null_false_put_obj_no_acl` on v20.2.4.
 
 ## radosgw's CopyObject stores an x-amz-tagging header it does not validate
 
@@ -40556,3 +40567,88 @@ Every new entry adds its row to this table, in document order.
   version closed ([ceph/ceph#45345](https://github.com/ceph/ceph/pull/45345)).
   We have filed nothing.
 - **Found:** plan task F53, by its spec of a purge that meets a PUT, 2026-12-22.
+
+## radosgw does not load an object's tags for a policy variable that names one
+
+- **Kind:** defect, possibly security-relevant. Unreproduced: derived from
+  the source.
+- **Evidence:**
+  - An operation adds the object's tags to the policy environment only when
+    `rgw_check_policy_condition` asks for them. For the object's tags it
+    looks for conditions whose key starts with `s3:ExistingObjectTag`. It
+    searches the conditions' values for `${s3:ResourceTag` alone
+    ([rgw_op.cc:776-821](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L776-L821),
+    [rgw_op.cc:812-857](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L812-L857)).
+  - `Condition::eval` replaces the values of a condition that holds a variable
+    by the environment's values of the key the variable names, none when the
+    environment lacks it
+    ([rgw_iam_policy.cc:871-879](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L871-L879),
+    [rgw_iam_policy.cc:891-899](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L891-L899)).
+    A positive operator is then false. A negated one is false on v19.2.7,
+    whose `orrible` needs a pair of values, and true on v20.2.4, whose
+    `multimap_none` needs none.
+  - The IAM User Guide takes the tag of an existing object for a variable:
+    "You can use any single-valued condition key as a variable"
+    ([reference_policies_variables.html](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_variables.html),
+    read on 2026-12-23).
+- **Trigger:** a policy whose condition names `${s3:ExistingObjectTag/<key>}` in
+  its value, and no `s3:ExistingObjectTag` in the key of any condition.
+- **Impact:** a Deny on `StringEquals` `aws:username`
+  `${s3:ExistingObjectTag/owner}` refuses nobody. One on `StringNotEquals`,
+  written to keep an object for the user its tag names, refuses nobody on
+  v19.2.7 and everybody, that user included, on v20.2.4. There an Allow on
+  `StringNotEquals` grants whatever the tag holds.
+- **Releases:** v19.2.7 and v20.2.4; older releases not checked.
+- **rgw-go:** reproduces it (`needsTags`, `internal/authz/load.go`): on its
+  emulator, bob's GetObject of an object tagged `owner=bob` is served under the
+  `StringEquals` Deny on both releases. Plan task S33 loads the tags for a Deny.
+- **Upstream:** none found on 2026-12-23, by a search of the tracker's full
+  text and of ceph/ceph's pull requests for `ExistingObjectTag` and
+  `rgw_check_policy_condition`. [#83760](https://tracker.ceph.com/issues/83760)
+  is another defect of a policy variable. We have filed nothing.
+- **Found:** plan task S31's adversarial review, 2026-12-23.
+
+## radosgw gives an anonymous request the aws:username anonymous and the aws:PrincipalType User
+
+- **Kind:** defect, possibly security-relevant. Unreproduced by us: derived
+  from the source.
+- **Evidence:**
+  - The anonymous engine gives a request without credentials the user
+    `anonymous`
+    ([rgw_auth.cc:1269-1283](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth.cc#L1269-L1283),
+    [rgw_auth.cc:1311-1327](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth.cc#L1311-L1327)).
+  - `rgw_build_iam_environment` sets `aws:username` to the id of the request's
+    user, whoever it is
+    ([rgw_op.cc:893-898](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L893-L898),
+    [rgw_op.cc:928-933](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L928-L933)),
+    and `aws:PrincipalType` to `User` on every request
+    ([rgw_op.cc:848-859](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L848-L859),
+    [rgw_op.cc:884-894](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L884-L894)).
+  - On AWS "Anonymous requests and requests that are made using the AWS
+    account root user or IAM roles do not include this key", `aws:username`
+    ([reference_policies_condition-keys.md:1162](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_condition-keys.md?plain=1#L1162)).
+    The table of principal key values gives an "Anonymous caller (Amazon SQS,
+    Amazon SNS, and Amazon S3 only)" no `aws:username` and the
+    `aws:PrincipalType` `Anonymous`
+    ([reference_policies_variables.html](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_variables.html#principaltable),
+    read on 2026-12-23).
+- **Trigger:** an anonymous request to a bucket whose policy has a condition on
+  either key.
+- **Impact:** a Deny on `StringNotLike` `aws:username` `*`, or on `Null`
+  `aws:username` `true`, written to refuse requests without a user, does not
+  refuse the anonymous ones. Neither does a Deny on `StringEquals`
+  `aws:PrincipalType` `Anonymous`. An Allow to everyone on `StringLike`
+  `aws:username` `*`, written for signed requests, grants anonymous ones.
+- **Releases:** v19.2.7 and v20.2.4; older releases not checked.
+- **rgw-go:** reproduces it (`baseKeys`, `internal/authz/env.go`): on its
+  emulator, on both releases, an anonymous GetObject is served under each of the
+  three Denys, and an anonymous PutObject under the Allow. Plan task S34 reads an
+  anonymous request as one without the name.
+- **Upstream:** [#82061](https://tracker.ceph.com/issues/82061) (Fix Under
+  Review) reports `aws:PrincipalType` alone, with a policy that shows it. Its
+  fix, [ceph/ceph#73053](https://github.com/ceph/ceph/pull/73053), approved and
+  open on 2026-12-23, sets that key by the identity and leaves `aws:username`
+  as it is. For `aws:username` a search of the tracker's full text and of
+  ceph/ceph's pull requests found nothing on 2026-12-23, and we have filed
+  nothing.
+- **Found:** plan task S31's adversarial review, 2026-12-23.

@@ -535,20 +535,14 @@ var _ = Describe("an object write's ACL and tags behind the S3 handler", func() 
 					rec := serveRec(ctx, h, method, target, body, hdr...)
 					return rec.Code, rec.Body.String()
 				}
-				It("judges an Allow on the canned ACL key as radosgw does, with its empty key", func(ctx SpecContext) {
+				It("judges an Allow on the canned ACL key both with radosgw's empty key and without the key", func(ctx SpecContext) {
 					who = bob()
 					f.setPolicy("polbkt", doc(readPolbkt, condition("Allow", "StringNotEquals", "s3:x-amz-acl", "public-read")))
 					Expect(serve(ctx, h, http.MethodPut, "/polbkt/k", "x")).To(Equal(200), "PutObject without the header")
 					Expect(serve(ctx, h, http.MethodPut, "/polbkt/k", "x", setACL, "public-read")).To(Equal(403), "PutObject naming it")
 
-					// Squid's Null holds exactly when the key is absent, and
-					// Tentacle's compares its value with that, as radosgw's do.
 					f.setPolicy("polbkt", doc(readPolbkt, condition("Allow", "Null", "s3:x-amz-acl", "false")))
-					want := 200
-					if rel.release == denc.Squid {
-						want = 403
-					}
-					Expect(serve(ctx, h, http.MethodPut, "/polbkt/k", "x")).To(Equal(want), "PutObject without the header under an Allow on Null false")
+					Expect(serve(ctx, h, http.MethodPut, "/polbkt/k", "x")).To(Equal(403), "PutObject without the header under an Allow on Null false")
 				})
 
 				It("refuses an ACL operation that sets its ACL by its body under a Deny for the header's absence", func(ctx SpecContext) {

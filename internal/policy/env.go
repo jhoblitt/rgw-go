@@ -173,9 +173,10 @@ func (e *Env) Clone() Env {
 
 // MarkUnsent records that key holds only the value radosgw adds for a header
 // the request does not send, or sends setting nothing, as it adds
-// s3:x-amz-acl empty. A statement that allows is judged with the key as
-// radosgw holds it; one that denies is judged with it and without it, and
-// holds where either holds (Statement.EvalConditions).
+// s3:x-amz-acl empty. A statement is judged with the key as radosgw holds it
+// and without it: one that allows needs each condition to hold both ways
+// (Condition.EvalFor), and one that denies holds where its conditions hold
+// either way (Statement.EvalConditions).
 func (e *Env) MarkUnsent(key string) {
 	if !slices.Contains(e.unsent, key) {
 		e.unsent = append(e.unsent, key)
@@ -194,6 +195,27 @@ func (e *Env) withoutUnsent() (Env, bool) {
 	}
 	c.unsent = nil
 	return c, true
+}
+
+// onlyUnsent is whether the request sends name in no ASCII case and MarkUnsent
+// names it in some: Amazon S3 finds the key absent where e holds it.
+func (e *Env) onlyUnsent(name string) bool {
+	folds := func(key string) bool { return rgwtext.EqualFold(key, name) }
+	return slices.ContainsFunc(e.unsent, folds) &&
+		!slices.ContainsFunc(e.keysFolding(name), func(key string) bool { return !slices.Contains(e.unsent, key) })
+}
+
+// sent is e without the keys MarkUnsent names. It shares the other keys'
+// values with e, which no evaluation changes.
+func (e *Env) sent() Env {
+	if len(e.unsent) == 0 {
+		return *e
+	}
+	keys := maps.Clone(e.keys)
+	for _, key := range e.unsent {
+		delete(keys, key)
+	}
+	return Env{keys: keys}
 }
 
 // SetForDeny records that Amazon S3's request context holds key with value

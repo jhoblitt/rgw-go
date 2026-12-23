@@ -72,15 +72,9 @@ var _ = Describe("a part under a bucket policy on the canned ACL", func() {
 		)
 
 		It("grants no step of an upload that names no ACL under an Allow for the key's presence as the only grant, on "+rel.name, func(ctx SpecContext) {
-			// A PutObject's check holds radosgw's empty key, which Tentacle's
-			// Null counts as present.
-			putObject := 403
-			if rel.release == denc.Tentacle {
-				putObject = 200
-			}
-			for conditions, put := range map[string]int{
-				`"Null": {"s3:x-amz-acl": "false"}`: putObject,
-				`"Null": {"s3:x-amz-acl": "false"}, "StringEqualsIfExists": {"s3:x-amz-acl": "bucket-owner-full-control"}`: 403,
+			for _, conditions := range []string{
+				`"Null": {"s3:x-amz-acl": "false"}`,
+				`"Null": {"s3:x-amz-acl": "false"}, "StringEqualsIfExists": {"s3:x-amz-acl": "bucket-owner-full-control"}`,
 			} {
 				f := newFixture(rel.release)
 				h := writeHandler(f, func() *op.AuthResult { return &op.AuthResult{Identity: bob()} })
@@ -94,7 +88,7 @@ var _ = Describe("a part under a bucket policy on the canned ACL", func() {
 				Expect(serveRec(ctx, h, http.MethodPut, part, "x").Code).To(Equal(200))
 
 				f.setPolicy("polbkt", doc(allow+`, "Condition": {`+conditions+`}}`))
-				Expect(serveRec(ctx, h, http.MethodPut, "/polbkt/p", "x").Code).To(Equal(put), "PutObject, %s", conditions)
+				Expect(serveRec(ctx, h, http.MethodPut, "/polbkt/p", "x").Code).To(Equal(403), "PutObject, %s", conditions)
 				Expect(serveRec(ctx, h, http.MethodPost, "/polbkt/j?uploads", "").Code).To(Equal(403), "CreateMultipartUpload, %s", conditions)
 				Expect(serveRec(ctx, h, http.MethodPut, part, "x").Code).To(Equal(403), "UploadPart, %s", conditions)
 				etag := md5.Sum([]byte("x"))

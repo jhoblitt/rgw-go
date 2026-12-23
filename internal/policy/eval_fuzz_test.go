@@ -64,8 +64,9 @@ func quoted(t *testing.T, s string) string {
 // the same every time, a Deny's only Deny or Pass and an Allow's only Allow
 // or Pass, and must leave the environment as it found it. Whatever the Allow
 // allows, the Deny must deny: a condition holds for a Deny wherever it holds
-// for an Allow, which gets radosgw's evaluation, as does Pass, but for Null on
-// Squid, where it holds only for an absent key and values that are all "true".
+// for an Allow. A Pass gets radosgw's evaluation. An Allow holds nowhere
+// radosgw's does not, and everywhere it does but for Null on Squid, which needs
+// an absent key and values that are all "true", and a key marked unsent.
 // A Deny never makes a policy public.
 func FuzzEval(f *testing.F) {
 	for _, s := range []struct {
@@ -204,13 +205,16 @@ func FuzzEval(f *testing.F) {
 				if c.EvalFor(env, sem, policy.Pass) != radosgw {
 					t.Fatalf("on %s: the condition %+v holds for Eval as %t, and otherwise for Pass", rel, c, radosgw)
 				}
-				want := radosgw
+				before := radosgw
 				if c.Op == policy.OpNull && rel == denc.Squid {
 					allTrue := len(c.Values) > 0 && len(slices.DeleteFunc(slices.Clone(c.Values), func(v string) bool { return v == "true" })) == 0
-					want = radosgw && allTrue && !c.IfExists
+					before = radosgw && allTrue && !c.IfExists
 				}
-				if asAllow != want {
-					t.Fatalf("on %s: the condition %+v holds for an Allow as %t, not %t", rel, c, asAllow, want)
+				if asAllow && !before {
+					t.Fatalf("on %s: the condition %+v holds for an Allow and not for radosgw, for the request %v", rel, c, held)
+				}
+				if before && !asAllow && flags&envUnsent == 0 {
+					t.Fatalf("on %s: the condition %+v holds for radosgw and not for an Allow, for the request %v", rel, c, held)
 				}
 			}
 			deny.HasConditionKeyPrefix(strings.ToUpper(other))

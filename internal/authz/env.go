@@ -83,7 +83,8 @@ func buildEnv(cfg Config, r *op.Request, a policy.Action, addTags func(*policy.E
 // and a grant key whose header names no grantee, empty or of commas alone,
 // which grants nothing as the write parses it (acl.NamesNoGrantee). A Deny
 // written for the header's absence then holds for a request that sends it
-// so as for one that does not send it.
+// so as for one that does not send it, and an Allow written for its presence
+// holds for neither.
 func markUnsent(env *policy.Env, r *op.Request) {
 	if v, _ := op.HeaderValue(r.Header, "X-Amz-Acl"); v == "" && env.Lookup("s3:x-amz-acl") != nil {
 		env.MarkUnsent("s3:x-amz-acl")
@@ -767,7 +768,7 @@ func sentACLKeys(r *op.Request) []envPair {
 // cannedACL is s->canned_acl, x-amz-acl or empty, which RGWPutObj and
 // RGWPutACLs add even when empty (docs/ceph-upstream-bugs.md, "radosgw adds
 // an empty s3:x-amz-acl key to a PutObject that sends no x-amz-acl").
-// buildEnv marks it unsent when empty, so that a Deny is judged with and
+// buildEnv marks it unsent when empty, so that a statement is judged with and
 // without it (docs/differences.md).
 func cannedACL(r *op.Request) string {
 	v, _ := op.HeaderValue(r.Header, "X-Amz-Acl")
