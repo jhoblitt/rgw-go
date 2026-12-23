@@ -45,7 +45,11 @@ func BuildEnv(cfg Config, r *op.Request, a policy.Action) policy.Env {
 // buildEnv is BuildEnv for a check on version v, with addTags, when non-nil,
 // run where the op for a adds its tag keys: before its own keys for
 // CopyObject's destination check and the two multipart ops that check
-// s3:PutObject, after them for every other op.
+// s3:PutObject, after them for every other op. The s3:PutObject check of an
+// UploadPart or an UploadPartCopy holds no s3:x-amz-acl, which radosgw adds
+// to it empty: a part sets no ACL, so it is judged as its upload's completion
+// is (docs/differences.md, "UploadPart and UploadPartCopy take no ACL
+// header").
 func buildEnv(cfg Config, r *op.Request, a policy.Action, addTags func(*policy.Env), v objectVersion) policy.Env {
 	env := baseEnvFor(cfg, r, a, v)
 	keys, tagsFirst := opKeys(cfg, r, a)
@@ -57,6 +61,11 @@ func buildEnv(cfg Config, r *op.Request, a policy.Action, addTags func(*policy.E
 	}
 	if !tagsFirst && addTags != nil {
 		addTags(&env)
+	}
+	if a == policy.S3PutObject && isUploadPart(r) {
+		// Removed once every pair radosgw adds is in, so that each other
+		// key's values keep the order radosgw's environment holds them in.
+		env.Remove("s3:x-amz-acl", "")
 	}
 	for _, p := range append(writeKeys(r, a), lockKeys(cfg, r, a)...) {
 		env.Add(p.key, p.value)
@@ -586,6 +595,9 @@ func opKeys(cfg Config, r *op.Request, a policy.Action) (keys []envPair, tagsFir
 			// RGWPutObj, which serves UploadPart and UploadPartCopy too
 			// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L3966-L3980,
 			// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4175-L4189).
+			if isUploadPart(r) {
+				return partKeys(cfg, r), false
+			}
 			return putObjectKeys(cfg, r), false
 		case http.MethodPost:
 			// RGWInitMultipart and RGWCompleteMultipart
@@ -672,6 +684,14 @@ func isCopyObject(r *op.Request) bool {
 	return !parsed || bucket != ""
 }
 
+// isUploadPart reports whether a PUT that checks s3:PutObject is an
+// UploadPart or an UploadPartCopy, as the handler routes it
+// (internal/s3/putobject.go, putObject): its uploadId is not empty. One sent
+// empty is a PutObject, whose ACL headers its check carries.
+func isUploadPart(r *op.Request) bool {
+	return r.Method == http.MethodPut && r.Query.Get("uploadId") != ""
+}
+
 // isCreateMultipartUpload reports whether a request is routed to
 // RGWInitMultipart: a POST with uploads and no uploadId, whose presence
 // op_post routes to RGWCompleteMultipart first
@@ -699,6 +719,15 @@ func copyKeys(r *op.Request) []envPair {
 func putObjectKeys(cfg Config, r *op.Request) []envPair {
 	ps := append(grantKeys(r), envPair{"s3:x-amz-acl", cannedACL(r)})
 	ps = append(ps, requestTagKeys(r)...)
+	return append(ps, cryptKeys(cfg, r, true)...)
+}
+
+// partKeys are RGWPutObj's for a part, putObjectKeys without what an ACL
+// header adds: the handler refuses a part that sends one, before it is
+// authorized. The empty s3:x-amz-acl radosgw adds all the same is here to
+// hold its place in the order, and buildEnv removes it.
+func partKeys(cfg Config, r *op.Request) []envPair {
+	ps := append([]envPair{{"s3:x-amz-acl", ""}}, requestTagKeys(r)...)
 	return append(ps, cryptKeys(cfg, r, true)...)
 }
 

@@ -36,15 +36,14 @@ type UploadPart struct {
 	Size int64
 	// Attrs are the handler's request attrs, each NUL-terminated.
 	Attrs map[string][]byte
-	// ACL is create_s3_policy's for the part's head.
+	// ACL is create_s3_policy's for the part's head, for a request without an
+	// ACL header.
 	ACL acl.Policy
 	// ContentMD5 is the decoded Content-MD5, nil when absent.
 	ContentMD5 []byte
 	// StorageClass is x-amz-storage-class, "" when absent: the part keeps the
 	// upload's placement, but the class must be one the zone has.
 	StorageClass string
-	// CannedACL is x-amz-acl, "" when absent.
-	CannedACL string
 	// Params, when set, is the part of the protocol's get_params that reads
 	// the request alone: Init calls it where RGWPutObj::init_processing calls
 	// get_params
@@ -53,10 +52,10 @@ type UploadPart struct {
 	// It fills the inputs it reads.
 	Params func(ctx context.Context, o *UploadPart) error
 	// Authorized, when set, is the rest of get_params and the checks
-	// radosgw makes in execute, those that read stored state the ACL's
-	// grantees among them: Execute calls it once the requester is authorized,
-	// the bucket's default encryption, the storage class and a public canned
-	// ACL refused. It fills the inputs it reads, the ACL among them.
+	// radosgw makes in execute, those that read stored state: Execute calls
+	// it once the requester is authorized, the bucket's default encryption
+	// and the storage class refused. It fills the inputs it reads, the ACL
+	// among them.
 	Authorized func(ctx context.Context, o *UploadPart) error
 	// ChecksumField is the request's checksum fields, which ChecksumForPart
 	// reads with the request's Trailers (ChecksumInput). A copy reads
@@ -141,8 +140,8 @@ func (o *UploadPart) OpMask() uint32 { return OpTypeWrite }
 // authorized, so that a refused requester learns nothing of the bucket, the
 // upload or the source: VerifyPermission checks a copy's storage class and
 // reads its source once the destination and the op mask allow the request,
-// and Execute checks the storage class of a part with a body and the block
-// of public ACLs (docs/differences.md).
+// and Execute checks the storage class of a part with a body
+// (docs/differences.md).
 func (o *UploadPart) Init(ctx context.Context, r *Request) error {
 	err := loadBucket(ctx, r)
 	if err != nil {
@@ -262,13 +261,10 @@ func (o *UploadPart) VerifyPermission(ctx context.Context, r *Request) error {
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L576-L583 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L606-L613 at v20.2.4),
 // which VerifyPermission has checked for a copy before it read the source; a
-// bucket with a default encryption is refused; a public canned ACL under the
-// bucket's block of public ACLs is refused
-// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L3903-L3909 at v19.2.6,
-// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4112-L4118 at v20.2.4);
-// then Authorized runs, and a public ACL it built from the grant headers is
-// refused too, as PutObject refuses one, where radosgw stores it
-// (docs/differences.md).
+// bucket with a default encryption is refused; then Authorized runs. The
+// bucket's block of public ACLs has nothing to refuse, as a part that names
+// an ACL never reaches here (docs/differences.md, "UploadPart and
+// UploadPartCopy take no ACL header").
 func (o *UploadPart) Execute(ctx context.Context, r *Request) error {
 	if !o.CopySource {
 		if err := checkDestPlacement(r, o.StorageClass); err != nil {
@@ -278,17 +274,10 @@ func (o *UploadPart) Execute(ctx context.Context, r *Request) error {
 	if err := bucketEncryptionUnserved(r.BucketRec); err != nil {
 		return err
 	}
-	block := blockPublicACLs(r.BucketRec)
-	if block && isPublicCannedACL(o.CannedACL) {
-		return fmt.Errorf("%w: a public canned acl under a block of public acls", ErrAccessDenied)
-	}
 	if o.Authorized != nil {
 		if err := o.Authorized(ctx, o); err != nil {
 			return err
 		}
-	}
-	if block && o.ACL.IsPublic() {
-		return fmt.Errorf("%w: a public acl under a block of public acls", ErrAccessDenied)
 	}
 	if maxPut := confSize(r, "rgw_max_put_size", defaultMaxPutSize); o.Size > int64(maxPut) { //nolint:gosec // verify_params compares in off_t
 		return fmt.Errorf("%w: %d bytes over rgw_max_put_size %d", ErrEntityTooLarge, o.Size, maxPut)

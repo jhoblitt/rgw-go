@@ -7186,8 +7186,8 @@ rgw-go does the following.
   UploadPartCopy as for CopyObject, so there a grantee of the object alone
   is refused where radosgw copies, and a grantee of the bucket alone is
   refused by both.
-- **A block of public ACLs refuses a public ACL on PutObject, CopyObject,
-  CreateMultipartUpload and UploadPart.** radosgw enforces a bucket's
+- **A block of public ACLs refuses a public ACL on PutObject, CopyObject and
+  CreateMultipartUpload.** radosgw enforces a bucket's
   BlockPublicAcls on PutObject and UploadPart, both `RGWPutObj`, only for
   the canned ACLs `public-read`, `public-read-write` and
   `authenticated-read` (`rgw_op.cc:3903-3909` at v19.2.6, `:4112-4118` at
@@ -7201,11 +7201,12 @@ rgw-go does the following.
   ("PutObject and CopyObject authorize a request before they read what the
   store holds for it"; "The multipart routes authorize a request before
   they read what the store holds for it"), a PutObject or CopyObject whose
-  new object's policy, a CreateMultipartUpload whose upload's policy, which
-  the completed object takes, or an UploadPart whose part's policy grants
-  AllUsers or AuthenticatedUsers anything under such a block, as
-  PutObjectAcl's
-  `is_public` check does (`:5905-5910` at v19.2.6). It also takes a block
+  new object's policy, or a CreateMultipartUpload whose upload's policy,
+  which the completed object takes, grants AllUsers or AuthenticatedUsers
+  anything under such a block, as PutObjectAcl's
+  `is_public` check does (`:5905-5910` at v19.2.6). An UploadPart that names
+  any ACL is refused whatever the bucket blocks ("UploadPart and
+  UploadPartCopy take no ACL header"). It also takes a block
   that does not decode for one that blocks public ACLs in these writes, in
   PutBucketAcl and in PutObjectAcl, and for one
   that blocks public policies in PutBucketPolicy
@@ -7213,6 +7214,81 @@ rgw-go does the following.
   radosgw takes it for none; the authorizer refuses such a bucket's
   requests from anyone but an admin ("A public-access block that does not
   decode refuses the request"), so only an admin meets these refusals.
+- **UploadPart and UploadPartCopy take no ACL header.** radosgw serves both
+  with `RGWPutObj`, whose get_params builds the ACL its `x-amz-acl` and
+  `x-amz-grant-*` headers name for a part as for a PutObject
+  ([rgw_rest_s3.cc:2626](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L2626),
+  [rgw_rest_s3.cc:2779](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2779)).
+  It judges the part's s3:PutObject check by them and stores the ACL on an
+  uploaded part's head, where nothing enforces it: the completed object takes
+  its upload's (`docs/ceph-upstream-bugs.md`, "[radosgw's UploadPart and
+  UploadPartCopy take an ACL
+  header](ceph-upstream-bugs.md#radosgws-uploadpart-and-uploadpartcopy-take-an-acl-header)").
+  rgw-go answers a part that sends `x-amz-acl`, or a header whose name starts
+  with `x-amz-grant`, 400 InvalidArgument, "The specified header is not valid
+  in this context", on both releases, whatever the value, an empty one
+  included (`refuseACLHeaders`, `internal/s3/multipart.go`). The refusal
+  reads the request's headers alone, so every requester meets it before the
+  permission check, after the bucket is found, a copy's source parsed and an
+  encryption header refused, and before the tag, object-lock and part-number
+  checks. Such a parameter in the query is no header and is ignored, as
+  radosgw ignores it. A PUT whose `uploadId` is empty is a PutObject and
+  takes the headers.
+
+  Amazon S3's API reference lists neither header in the request of
+  [UploadPart](https://docs.aws.amazon.com/AmazonS3/latest/API/API_UploadPart.html)
+  or
+  [UploadPartCopy](https://docs.aws.amazon.com/AmazonS3/latest/API/API_UploadPartCopy.html)
+  (read 2026-12-22), nor does botocore's model of them. The one first-hand
+  record of the answer found is
+  [aws/aws-cli#1674](https://github.com/aws/aws-cli/issues/1674), where in
+  2015 Amazon S3 refused an UploadPart's `x-amz-acl` with that code and
+  message, and in 2018 a user quotes AWS support that UploadPart cannot pass
+  the header. No source found shows Amazon S3 taking it since, and none
+  records its answer to a grant header on a part or to either header on an
+  UploadPartCopy; it was not run on Amazon S3.
+
+  A part therefore sets no ACL, and its s3:PutObject check holds no
+  `s3:x-amz-acl` or `s3:x-amz-grant-*` key, as its upload's completion holds
+  none ("CopyObject and CreateMultipartUpload evaluate s3:PutObject with the
+  keys of the ACL and the tags they set"), where radosgw adds `s3:x-amz-acl`
+  as sent, or empty when it is not (`partKeys`, `internal/authz/env.go`). So
+  a policy on the canned ACL answers every part alike:
+  - a Deny that holds on an absent key, `Null` `true`, `StringNotEquals`
+    `bucket-owner-full-control` or an `IfExists` operator, refuses every part
+    with 403 AccessDenied, where radosgw serves a part that sends the header
+    the policy asks for, and under `Null` `true` or `StringEqualsIfExists`
+    `public-read` one that sends none too. Such a Deny refuses the completion
+    as well, so no multipart upload works under it: not one part is stored,
+    whatever ACL the upload names;
+  - an Allow on `StringEquals` `bucket-owner-full-control` or `StringLike`
+    `*` as the only grant allows no part, where radosgw allows the part that
+    sends the canned ACL, and under `StringLike` `*` every part. Under
+    `StringNotEquals` `public-read` rgw-go allows no part either, and radosgw
+    each that does not name it. Nor does one on `Null` `false`, on Squid
+    either ("On Squid an Allow's Null holds only when its values ask for the
+    key's absence"), where Squid's radosgw allows no part and Tentacle's every
+    one;
+  - an Allow whose condition holds on an absent key allows every part, as it
+    allows every completion on both gateways, where radosgw judges a part that
+    sends no header by the empty value. Three families do, on both releases:
+    any operator with `IfExists`, a `ForAllValues` operator, and `Null` with
+    `true` (on Tentacle with any values `as_bool` reads as one `true`). Under
+    `StringEqualsIfExists` or `ForAllValues:StringEquals`
+    `bucket-owner-full-control` radosgw refuses the part unless it sends that
+    ACL, and completes the same upload when its parts do. Under `Null` `true`
+    radosgw refuses every part, whose key is always present, so there an upload
+    that names no ACL, which its author asked for, works on rgw-go alone;
+  - a Deny on the key's presence refuses no part: `StringLike` `*`,
+    `StringEquals` the empty string and, on Tentacle, `Null` `false` (on
+    Squid it refuses every part), each of which radosgw holds on a part's empty
+    key, and one that names the key in another spelling, under an operator for
+    which the empty value has no answer of Amazon S3's ("A Deny's condition key
+    names match whatever their case"). A part names no ACL, so no requester
+    gains one by it.
+
+  A client that repeats its upload's ACL header on each part, which radosgw
+  serves, must leave it out.
 - **IgnorePublicAcls sets aside a Swift container's grants to everyone, and
   an ACL holding them is public.** radosgw's IgnorePublicAcls, `get_perm`'s
   `ignore_public_acls`, skips the AllUsers and AuthenticatedUsers groups but
@@ -8020,11 +8096,13 @@ rgw-go does the following.
   radosgw serves the second and rgw-go refuses it, 403 AccessDenied. A
   bucket policy that denies `s3:PutObject` where `s3:x-amz-acl` is
   `StringNotEquals` `bucket-owner-full-control`, the Deny form of requiring
-  that canned ACL, refuses every CompleteMultipartUpload the same way: the
-  completion's check carries no `s3:x-amz-acl`, neither its upload's nor one
-  it sends, so under that Deny no multipart upload completes on rgw-go, 403
-  AccessDenied, whatever its CreateMultipartUpload named, where radosgw
-  completes every one. Whether Amazon S3 refuses such a completion is not
+  that canned ACL, refuses every UploadPart, UploadPartCopy and
+  CompleteMultipartUpload the same way: a part's check and a completion's carry
+  no `s3:x-amz-acl`, neither the upload's nor one the request sends, so under
+  that Deny no multipart upload works on rgw-go, 403 AccessDenied, whatever its
+  CreateMultipartUpload named, where radosgw stores the parts that send the
+  canned ACL and completes every upload ("UploadPart and UploadPartCopy take no
+  ACL header"). Whether Amazon S3 refuses such a completion is not
   established ("CopyObject and CreateMultipartUpload evaluate s3:PutObject
   with the keys of the ACL and the tags they set", below).
 
@@ -8122,7 +8200,8 @@ rgw-go does the following.
   zone refuses, so an Allow guarded by a negated operator on an absent key
   grants nothing, as on radosgw. Where radosgw adds `s3:x-amz-acl` empty for
   a request that sends no `x-amz-acl`, a Deny is also judged without that
-  key, and an Allow only with it ("CopyObject and CreateMultipartUpload
+  key, and an Allow only with it, but for a part, whose check holds no such key
+  for either ("UploadPart and UploadPartCopy take no ACL header"; "CopyObject and CreateMultipartUpload
   evaluate s3:PutObject with the keys of the ACL and the tags they set",
   below).
 
@@ -13137,8 +13216,9 @@ does the following.
   of the ACL and the tags they set", below), are the three places rgw-go's
   copy differs from the fix; whether rgw-go follows it in each is an open
   question, which plan task F45 decides. An
-  UploadPart's headers, which only its part's head stores and nothing
-  enforces, need s3:PutObject alone.
+  UploadPart's tag header, which only its part's head stores and nothing
+  enforces, needs s3:PutObject alone, and its ACL headers are refused
+  ("UploadPart and UploadPartCopy take no ACL header").
 
   A requester refused the action is told 403 AccessDenied whatever its
   headers would have answered when parsed, those that rgw-go parses once the
@@ -13197,34 +13277,36 @@ does the following.
   header it sends itself, as radosgw's adds none
   ([rgw_op.cc:6348-6363](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6348-L6363),
   [rgw_op.cc:7021-7036](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7021-L7036)).
-  UploadPart has PutObject's keys already, as radosgw's RGWPutObj serves it.
+  UploadPart and UploadPartCopy, which set neither and refuse an ACL header,
+  add no ACL key either ("UploadPart and UploadPartCopy take no ACL header",
+  above), but keep the tag keys radosgw's RGWPutObj gives them.
   So under a Deny by a negated operator on `s3:x-amz-acl`, such as
   `StringNotEquals` `bucket-owner-full-control`, which rgw-go holds on the
-  completion's absent key ("A Deny's condition holds where Amazon S3's
-  evaluation or radosgw's holds", above), no multipart upload completes: an
-  upload that names the canned ACL begins, its parts that repeat the header
-  are stored, and every completion of it is refused, 403 AccessDenied,
-  leaving it in progress to complete once the Deny is gone, where radosgw
-  completes it. A Deny by a positive operator, such as `StringEquals`
-  `public-read`, refuses no completion on either gateway, whatever its
-  upload named. Under Amazon's own form, an Allow on `StringEquals`
+  part's and the completion's absent key ("A Deny's condition holds where
+  Amazon S3's evaluation or radosgw's holds", above), no multipart upload
+  completes: an upload that names the canned ACL begins, and every part and
+  every completion of it is refused, 403 AccessDenied, leaving it in progress
+  to go on once the Deny is gone, where radosgw stores the parts that repeat
+  the header and completes it. A Deny by a positive operator, such as
+  `StringEquals` `public-read`, refuses no part and no completion here,
+  whatever its upload named. Under Amazon's own form, an Allow on `StringEquals`
   `s3:x-amz-acl` `bucket-owner-full-control` as the only grant
   ([ensure-object-ownership.md:41-67](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/ensure-object-ownership.md?plain=1#L41-L67)),
-  both gateways refuse every completion. No archived Amazon text says
-  whether Amazon S3 judges a completion with its upload's `s3:x-amz-acl`:
+  both gateways refuse every completion, and rgw-go every part. No archived
+  Amazon text says whether Amazon S3 judges a completion with its upload's `s3:x-amz-acl`:
   the user guide requires s3:PutObject "to complete a multipart upload" and
   names no condition key
   ([mpuoverview.md:125](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/mpuoverview.md?plain=1#L125)).
   The one first-hand record of Amazon S3's answer found is
   [aws/aws-cli#1674](https://github.com/aws/aws-cli/issues/1674) (read
-  2026-11-21); the Service Authorization Reference and the AWS knowledge
-  center were not read. From 2015 to 2018 an `aws s3 cp --acl
+  2026-12-22). The Service Authorization Reference's list for Amazon S3 names
+  `s3:x-amz-acl` under s3:PutObject without saying which of its operations
+  carry it. From 2015 to 2018 an `aws s3 cp --acl
   bucket-owner-full-control` large enough to go multipart failed under the
   Deny form and under the Allow form, 403 AccessDenied at its UploadPart,
   before any completion, and Amazon S3 refused an UploadPart that sent
   `x-amz-acl`, 400 InvalidArgument ("The specified header is not valid in
-  this context"), where rgw-go and radosgw take the header and judge the
-  part by it; plan task S27 settles UploadPart's answer. A 2018 comment
+  this context"), as rgw-go does. A 2018 comment
   there says AWS fixed this on its side; no AWS reply there confirms it,
   and none says what changed. rgw-go keeps
   refusing: the completion does not set the ACL, and the upload's stored
@@ -13236,8 +13318,9 @@ does the following.
   `x-amz-acl` (`docs/ceph-upstream-bugs.md`, "[radosgw adds an empty
   s3:x-amz-acl key to a PutObject that sends no
   x-amz-acl](ceph-upstream-bugs.md#radosgw-adds-an-empty-s3x-amz-acl-key-to-a-putobject-that-sends-no-x-amz-acl)"),
-  rgw-go adds it empty too: the s3:PutObject check of a PutObject, an
-  UploadPart and an UploadPartCopy, the s3:PutObjectAcl check of an object
+  rgw-go adds it empty too, but on the s3:PutObject check of a part, which
+  has no such key: the s3:PutObject check of a PutObject, the
+  s3:PutObjectAcl check of an object
   write that sets its ACL by grant headers alone, and the s3:PutObjectAcl,
   s3:PutObjectVersionAcl and s3:PutBucketAcl checks of the ACL operations,
   which may set their ACL by the body. On those checks an Allow is judged as
