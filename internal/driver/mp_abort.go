@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/jhoblitt/rgw-go/internal/cls/lock"
@@ -78,13 +79,16 @@ func (s *Store) Abort(ctx context.Context, up *op.Upload) error {
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_sal_rados.cc#L3195-L3201,
 // https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_sal_rados.cc#L3218).
 //
-// first is lockMeta's: no completion of the upload was ever begun.
+// first is lockMeta's: no completion of the upload was ever begun. unlinked is
+// the head of the version a round removed because no link of it landed, whose
+// objects are still to be freed.
 type abortState struct {
 	lockedAt  time.Time
 	first     bool
 	cookie    string
 	counted   partCleanup
 	accounted uint64
+	unlinked  *op.ObjectState
 }
 
 // maxAbortMargin caps abortMargin.
@@ -134,30 +138,31 @@ func (a *abortState) count(p meta.UploadPartInfo) {
 //     (https://github.com/ceph/ceph/blob/2c1db8239cc/src/rgw/driver/rados/rgw_sal_rados.cc#L4236-L4263
 //     at its head 2c1db8239cc), with every part's index entry and the objects
 //     no stored version names, which the PR leaves (standingCleanup). A
-//     version no link of which landed is removed first, and the abort goes on. For a
-//     named version that judgement rests on its index entries, not on the
-//     head's write tag, which a reader's fence of the version (fenceHead) or
-//     an attribute write of it moves: a fence writes no index op at all, and
-//     an attribute write rewrites the instance entry's tag but not the list
-//     entry its link wrote, which recordedCompleted judges by instead. Before
-//     this the moved tag sent the abort past the whole branch, and it then
-//     retired the parts of a head no listing names, leaving that head and its
-//     instance entry with nothing to reclaim them. A version with no instance
-//     entry left has no tag evidence of any kind, and its removal rests on
-//     the record naming an instance only that completion chose;
+//     version no link of which landed is removed first, its parts kept, and
+//     the abort goes on (otherVersions). For a named version that judgement
+//     rests on its index entries, not on the head's write tag, which a
+//     reader's fence of the version (fenceHead) or an attribute write of it
+//     moves: a fence writes no index op at all, and an attribute write
+//     rewrites the instance entry's tag but not the list entry its link wrote,
+//     which recordedCompleted judges by instead. Before this the moved tag
+//     sent the abort past the whole branch, and it then retired the parts of a
+//     head no listing names, leaving that head and its instance entry with
+//     nothing to reclaim them. A version with no instance entry left has no
+//     tag evidence of any kind, and its removal rests on the record naming an
+//     instance only that completion chose;
 //   - otherwise, unless no completion ever locked the upload, when a stored
-//     version of the key, listed or not (uploadVersion), names an object of
-//     the upload, an earlier completion left its meta object behind without a
-//     record (tracker #80896): NoSuchUpload, with nothing changed, where
-//     v19.2.6 and v20.2.4 queue the object's parts for the GC;
+//     version of the key, listed or not (uploadVersion, otherVersions), names
+//     an object of the upload, an earlier completion left its meta object
+//     behind without a record (tracker #80896): NoSuchUpload, with nothing
+//     changed, where v19.2.6 and v20.2.4 queue the object's parts for the GC;
 //   - otherwise the current and past uploads of every part the meta object
-//     registers, whatever its number, are retired: their
-//     index entries with the meta object's removal, under the version read,
-//     and once the meta object is gone their stripes, heads included, to the
-//     GC under the upload id in one chain, synchronously. A part without a
-//     manifest, which only a gateway older than Hammer wrote, has no objects
-//     to name; it is logged and skipped, and its head's entry under the
-//     upload's own prefix is retired.
+//     registers, whatever its number, are retired: their index entries with
+//     the meta object's removal, under the version read, and once the meta
+//     object is gone their stripes, heads included, to the GC under the upload
+//     id in one chain, synchronously. A part without a manifest, which only a
+//     gateway older than Hammer wrote, has no objects to name; it is logged
+//     and skipped, and its head's entry under the upload's own prefix is
+//     retired.
 //
 // The removal asserts the abort's own hold of the lock, so the OSD refuses
 // it once that hold lapsed, and keeps every entry when it fails
@@ -173,7 +178,12 @@ func (s *Store) abortRound(ctx context.Context, up *op.Upload, ref mpRef, a *abo
 	if s.mp.lockMaxTime > 0 {
 		d.deadline = s.abortMargin()
 	}
-	if tag, ok := ms.attrs[attrMPCompletionTag]; ok {
+	tag, recorded := ms.attrs[attrMPCompletionTag]
+	if recorded {
+		if up, err = s.freshUpload(ctx, up); err != nil {
+			return err
+		}
+		d.rec = up.Bucket
 		head, herr := s.recordedHead(ctx, up.Bucket, up.Key, ms.attrs)
 		if herr != nil {
 			return herr
@@ -202,40 +212,106 @@ func (s *Store) abortRound(ctx context.Context, up *op.Upload, ref mpRef, a *abo
 		return err
 	}
 	parts := reg.all()
-	var named *op.ObjectState
-	if !a.first {
-		if named, err = s.uploadVersion(ctx, up, parts); err != nil {
-			return err
-		}
+	var (
+		named *op.ObjectState
+		freed []rgw.GCObj
+		kept  map[string]bool
+	)
+	switch {
+	case recorded && !isNullVersion(recordedKey(up.Key, ms.attrs)):
+		named, freed, kept, err = s.otherVersions(ctx, up, tag, parts, a.unlinked)
+	case !a.first:
+		named, err = s.uploadVersion(ctx, up, parts)
+	}
+	if err != nil {
+		return err
 	}
 	if named != nil {
 		slog.WarnContext(ctx, "not aborting an upload whose parts a version of the key names",
 			slog.String("upload", up.ID), slog.String("key", up.Key.Name), slog.String("instance", named.Key.Instance))
+		if len(freed) > 0 {
+			s.enqueueGC(ctx, freed, gcTag(a.unlinked))
+		}
 		return fmt.Errorf("%w: %w: upload %s was completed as %s", op.ErrNoSuchUpload, errUploadStands, up.ID, versionName(up.Bucket, named.Key))
 	}
-	var cleanup partCleanup
-	for i := range parts {
-		p := &parts[i]
-		a.count(*p)
-		if partManifestEmpty(p.Manifest) {
-			slog.WarnContext(ctx, "skipping a multipart part without a manifest on abort",
-				slog.String("upload", up.ID), slog.Uint64("part", uint64(p.Num)))
-			head := meta.ObjKey{Name: meta.MultipartPartName(meta.MultipartPrefix(up.Key.Name, up.ID), p.Num), NS: meta.NSMultipart}
-			cleanup.removeObjs = append(cleanup.removeObjs, rgw.ObjKey{Name: head.IndexKeyName()})
-			continue
+	var bare []rgw.ObjKey
+	parts = slices.DeleteFunc(parts, func(p meta.UploadPartInfo) bool {
+		a.count(p)
+		if !partManifestEmpty(p.Manifest) {
+			return false
 		}
-		if err := s.retireCurrentPart(*p, &cleanup); err != nil {
-			return err
-		}
-		if err := s.retirePart(*p, &cleanup); err != nil {
-			return err
-		}
+		slog.WarnContext(ctx, "skipping a multipart part without a manifest on abort",
+			slog.String("upload", up.ID), slog.Uint64("part", uint64(p.Num)))
+		head := meta.ObjKey{Name: meta.MultipartPartName(meta.MultipartPrefix(up.Key.Name, up.ID), p.Num), NS: meta.NSMultipart}
+		bare = append(bare, rgw.ObjKey{Name: head.IndexKeyName()})
+		return true
+	})
+	cleanup, err := s.retainedCleanup(parts, kept)
+	if err != nil {
+		return err
 	}
-	d.removeObjs, d.accounted = cleanup.removeObjs, a.accounted
+	d.removeObjs, d.accounted = slices.Concat(cleanup.removeObjs, bare), a.accounted
 	if err := s.lockTermLeft(up, a); err != nil {
 		return err
 	}
-	return s.retireAborted(ctx, up, d, cleanup.chain)
+	// The removed version may name stripes its parts' records no longer do, a
+	// part sent again since in fewer of them.
+	queued := make(map[rgw.GCObj]bool, len(cleanup.chain))
+	for _, o := range cleanup.chain {
+		queued[o] = true
+	}
+	freed = slices.DeleteFunc(freed, func(o rgw.GCObj) bool { return queued[o] })
+	return s.retireAborted(ctx, up, d, append(cleanup.chain, freed...))
+}
+
+// otherVersions is what an abort of up, whose completion recorded a version
+// that is not or no longer stored under tag, finds of the key's versions, up
+// being freshUpload's and parts what up registers:
+//   - named, one that names an object of up, or nil. A radosgw knows no
+//     record, so it completes the upload again, into a version of its own over
+//     the same parts;
+//   - freed, the objects of unlinked, the version this abort removed, if any,
+//     that the abort may free: none that a stored version names. While named
+//     stands the upload does too, and a later completion takes the parts it
+//     registers now, so none of theirs either, nor any under the upload's own
+//     prefix, the only one a part sent later can be written under again;
+//   - kept, the prefixes under which the abort must free nothing: every one of
+//     up where the index cannot tell what a version may come to name
+//     (readKeyVersions), and freed is then empty.
+//
+// It is read once unlinked is gone, which so counts for nothing, and before
+// anything is freed. When none names the upload its objects are freed only
+// once the meta object is gone, by an op that asserts the abort's lock, so no
+// completion comes between the two.
+func (s *Store) otherVersions(ctx context.Context, up *op.Upload, tag []byte, parts []meta.UploadPartInfo, unlinked *op.ObjectState,
+) (named *op.ObjectState, freed []rgw.GCObj, kept map[string]bool, err error) {
+	versions, err := s.readKeyVersions(ctx, up, strings.TrimSuffix(string(tag), "\x00"))
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	prefixes := uploadPrefixes(up.Key.Name, up.ID, parts)
+	named = versions.naming(prefixes)
+	if !versions.all {
+		slog.WarnContext(ctx, "keeping the parts of an upload that a write underway may name", slog.String("upload", up.ID))
+		return named, nil, prefixes, nil
+	}
+	if unlinked == nil || unlinked.Manifest == nil {
+		return named, nil, nil, nil
+	}
+	spared := versions.prefixes()
+	if named != nil {
+		spared[meta.MultipartPrefix(up.Key.Name, up.ID)] = true
+		for i := range parts {
+			spared[parts[i].Manifest.Prefix] = true
+		}
+	}
+	freed, err = s.gcChainWithout(unlinked.Manifest, up.Bucket.Info.PlacementRule, func(st *meta.Stripe) bool {
+		return spared[partPrefix(st.Obj.Key.Name)]
+	})
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("%w: walking the manifest of %s: %w", op.ErrUnknown, versionName(up.Bucket, unlinked.Key), err)
+	}
+	return named, freed, nil, nil
 }
 
 // retireAborted is the end of an abort round: d, the meta object's removal
@@ -262,8 +338,9 @@ func (s *Store) retireAborted(ctx context.Context, up *op.Upload, d metaDelete, 
 // that entry's tag together; one whose entry is neither tag's is refused, with
 // nothing removed. A version no link of which landed,
 // which a retry answered 500 or 412 for, is removed, its instance entry
-// before its head (removeUnlinkedRecorded), its parts to the GC, and false
-// lets the abort retire the upload, but only once no link of it can still
+// before its head (removeUnlinkedRecorded), and false lets the abort go on
+// with the upload and that version's objects, a.unlinked's, which another
+// version may name too (otherVersions), but only once no link of it can still
 // land (linkSettled), and only while abortMargin of the abort's lock term
 // remains (lockTermLeft) and the OSD confirms the abort's hold
 // (assertAbortLock), both checked just before the removal. Otherwise, or
@@ -339,6 +416,7 @@ func (s *Store) recordedCompleted(ctx context.Context, up *op.Upload, ref mpRef,
 		}
 		return false, err
 	}
+	a.unlinked = head
 	return false, nil
 }
 
@@ -751,12 +829,12 @@ func removableEntry(en rgw.DirEntry, writeTag, prepTag string) error {
 
 // removeUnindexedHead removes head, the head of key's version, whose index
 // entry is gone, whole and guarded on the write tag head carries as this
-// abort read it, and then does what removeHeadFlagged does after its removal:
-// the head's tails to the GC and its size off the quota cache, also for a
-// head already gone. So a write that moved that tag before the read, an attr
-// write or a reader's fence, is the expected value and no bar to the removal,
-// where one that lands after it keeps the head's data and wraps
-// errNotRemovable.
+// abort read it, and then takes its size off the quota cache, as
+// removeHeadFlagged does after its removal, also for a head already gone. The
+// head's tails are the caller's to free (otherVersions). So a write that moved
+// that tag before the read, an attr write or a reader's fence, is the expected
+// value and no bar to the removal, where one that lands after it keeps the
+// head's data and wraps errNotRemovable.
 func (s *Store) removeUnindexedHead(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, head *op.ObjectState) error {
 	ref, err := s.headRef(ctx, rec, key)
 	if err != nil {
@@ -772,9 +850,6 @@ func (s *Store) removeUnindexedHead(ctx context.Context, rec *op.BucketRecord, k
 		return fmt.Errorf("%w: its head changed once its index entry was removed", errNotRemovable)
 	case err != nil && !errors.Is(err, radosclient.ErrNotFound):
 		return op.FromRADOS(err, op.ScopeObject)
-	}
-	if head.Manifest != nil {
-		s.completeAtomicModification(ctx, rec, key, head)
 	}
 	accounted := head.Size
 	if head.Compression != nil {

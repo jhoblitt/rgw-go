@@ -14405,23 +14405,39 @@ does the following.
     with the parts sent since, into a version of its own. The other versions
     are read, as "CompleteMultipartUpload finishes an earlier completion of
     its upload instead of writing it again" reads them, only when a part has
-    an upload the recorded version does not name. Where the index cannot
-    tell what a version may come to name, every part keeps its objects, and
-    those no version names leak: while a write other than the recorded
+    an upload the recorded version does not name. They are read from the
+    index the bucket names once the upload is locked: with a record, an abort
+    or a completion's retry reads the bucket instance again, past the metadata
+    cache, since the shards the request's own copy names may have been replaced
+    by a reshard, which keeps them in a zone that logs data, and show no
+    version written after it. Where the index cannot tell what a version may
+    come to name, every part keeps its objects, and those no version names
+    leak: while a write other than the recorded
     completion's is prepared on an entry of the key, and in an indexless
-    bucket. A completion whose lock lapsed before it prepared its index op,
-    or whose pending op a listing has since dropped, shows nowhere, and may
-    still write a head over parts the abort freed; so may one over any
-    upload an abort retires, at both gateways.
+    bucket. A completion whose lock lapsed before it prepared its index op, or
+    whose pending op a listing has since dropped, shows nowhere, and may still
+    write a head over parts the abort freed; so may one over any upload an
+    abort retires, at both gateways.
     An earlier upload of a part under a
     prefix the object does name is kept, and leaks: part 1's first upload,
     when part 1 was sent twice and part 2 once, since both parts' first
     uploads take the upload's own prefix.
     A version whose link never landed, which a retry answered 500 or
-    412, is removed first, its instance entry and then its head, its parts
-    to the GC, and the abort goes on as for an upload never completed,
-    where the PR's abort leaves that version unlisted with the upload's
-    parts. An attribute write of the object — a PutObjectAcl,
+    412, is removed first, its instance entry and then its head,
+    where the PR's abort leaves that version unlisted with the upload's parts,
+    and the abort goes on. Its parts need not be its own, for the reason above,
+    so the other stored versions are then read (`otherVersions`,
+    `internal/driver/mp_abort.go`). When one names an object of the upload, the
+    abort answers 404 NoSuchUpload, as below, and queues only the objects of the
+    removed version that no other version names, that no part of the upload is
+    registered under now, and that are not under the upload's own prefix, since
+    the upload stands and may be completed again. When none does, the abort goes
+    on as for an upload never completed, and the removed version's objects are
+    queued with the parts once the meta object is gone, or none of either where
+    the index cannot tell. An abort that stops once that version is gone and
+    before the meta object is leaves the parts registered, for the next abort
+    or completion, and leaks only the stripes the removed version alone names,
+    of a part sent again since. An attribute write of the object — a PutObjectAcl,
     PutObjectTagging, PutObjectRetention or PutObjectLegalHold, or a
     lifecycle transition — completes the version's instance entry under a
     fresh tag and writes the head's `user.rgw.idtag` from that tag in one op,
@@ -14511,14 +14527,14 @@ does the following.
       completion complete_op's EINVAL for a tag no entry holds
       ([cls_rgw.cc:1066-1073](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1066-L1073),
       [cls_rgw.cc:1201-1208](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1201-L1208));
-    - only then is the head removed, guarded on the recorded tag, and its
-      tails queued. An abort that stops between the two removals leaves a
-      head no index entry names, which the next abort finds through the
-      record and removes the same way. A head whose tag another write
-      changed in between, as an attr change by version id does, is kept and
-      the abort answers 500; the next abort finds it through the record, with
-      no index entry to judge it by, and removes it under the tag it then
-      carries.
+    - only then is the head removed, guarded on the recorded tag, its tails
+      kept until the other versions have been read. An abort that stops between
+      the two removals leaves a head no index entry names, which the next abort
+      finds through the record and removes the same way. A head whose tag
+      another write changed in between, as an attr change by version id does, is
+      kept and the abort answers 500; the next abort finds it through the
+      record, with no index entry to judge it by, and removes it under the tag
+      it then carries.
 
     So no link of the version, from either gateway and at any moment,
     leaves it listed without its head: a radosgw link in flight or a
@@ -14534,9 +14550,10 @@ does the following.
     version keeps its parts and the abort removes the meta object and the
     parts' index entries alone: its
     head is the key's OLH head, which a failed null write also leaves;
-  - otherwise, when any completion or abort has locked the upload before,
-    the head of every stored version of the key, on a bucket of any
-    versioning, listed or not, as a completion without a record reads them
+  - otherwise, when any completion or abort has locked the upload before, or its
+    record names a version that is gone, the head of every stored version of
+    the key, on a bucket of any versioning, listed or not, as a completion
+    without a record reads them
     ("CompleteMultipartUpload finishes an earlier completion of its upload
     instead of writing it again", which says what that costs and what it
     does not find): when one names an object of the upload, as a floor

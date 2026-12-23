@@ -11,7 +11,6 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -186,11 +185,16 @@ func recordedInstance(key meta.ObjKey) string {
 // "null" and for a record without one, as 2c1db8239cc's recorded_head reads
 // it.
 func (s *Store) recordedHead(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, metaAttrs map[string][]byte) (*op.ObjectState, error) {
+	return s.readOLHHead(ctx, rec, recordedKey(key, metaAttrs))
+}
+
+// recordedKey is the key of recordedHead's head.
+func recordedKey(key meta.ObjKey, metaAttrs map[string][]byte) meta.ObjKey {
 	k := olhHeadKey(key)
 	if inst, ok := metaAttrs[attrMPCompletionInstance]; ok && string(inst) != meta.NullInstance {
 		k.Instance = string(inst)
 	}
-	return s.readOLHHead(ctx, rec, k)
+	return k
 }
 
 // renewAndRecord renews the completion's hold under cookie for another
@@ -440,10 +444,16 @@ func uploadPrefixes(key, uploadID string, parts []meta.UploadPartInfo) map[strin
 	return out
 }
 
+// partPrefix is the prefix name, a stripe of a part numbered from 1, was
+// written under: the name up to its last dot, as "<prefix>.<part>" and
+// "<prefix>.<part>_<stripe>" name a part's head and stripes, or empty.
+func partPrefix(name string) string {
+	return name[:max(strings.LastIndexByte(name, '.'), 0)]
+}
+
 // manifestPrefixes is every prefix the manifest m names objects under: each
-// rule's, or for an explicit manifest each piece's name up to its last dot,
-// as "<prefix>.<part>" and "<prefix>.<part>_<stripe>" name a part's head and
-// stripes. An object completed from an upload names its parts so.
+// rule's, or for an explicit manifest each piece's (partPrefix). An object
+// completed from an upload names its parts so.
 func manifestPrefixes(m *meta.Manifest) map[string]bool {
 	out := map[string]bool{}
 	if m == nil {
@@ -451,9 +461,8 @@ func manifestPrefixes(m *meta.Manifest) map[string]bool {
 	}
 	if m.ExplicitObjs {
 		for ofs := range m.Objs {
-			name := m.Objs[ofs].Loc.Key.Name
-			if i := strings.LastIndexByte(name, '.'); i > 0 {
-				out[name[:i]] = true
+			if p := partPrefix(m.Objs[ofs].Loc.Key.Name); p != "" {
+				out[p] = true
 			}
 		}
 		return out
@@ -545,39 +554,84 @@ func (s *Store) eachUploadHead(ctx context.Context, rec *op.BucketRecord, keys [
 	return g.Wait()
 }
 
-// addVersionPrefixes adds to named every prefix a stored version of up's key
-// names, and reports whether that is all a version may come to name. It is not
-// while a write other than tag's is prepared on an entry of the key, since its
-// head may be yet to land, over another or not. A completion prepares its
-// index op before it writes its head, and the entries are read before the
-// heads, so one that prepared is seen by either, unless a listing has since
-// dropped the pending op, which it does to one past the shard's tag timeout.
-// An indexless bucket shows neither its versions nor its writes.
-func (s *Store) addVersionPrefixes(ctx context.Context, up *op.Upload, tag string, named map[string]bool) (bool, error) {
-	rec, key := up.Bucket, olhHeadKey(up.Key)
-	if s.newOLHIndex(rec, key).x.blind() {
-		return false, nil
+// freshUpload is up with its bucket read again, past the metadata cache. The
+// caller holds up's lock, so the record names the index that shows every
+// completion of up that ended: the one the request began with may name shards a
+// reshard has since replaced, which a zone that logs data keeps, and which
+// show no version written after it.
+func (s *Store) freshUpload(ctx context.Context, up *op.Upload) (*op.Upload, error) {
+	rec, err := s.GetBucketInstanceUncached(ctx, up.Bucket.Info.Bucket)
+	if err != nil {
+		return nil, fmt.Errorf("reading the bucket of upload %s: %w", up.ID, err)
 	}
+	fresh := *up
+	fresh.Bucket = rec
+	return &fresh, nil
+}
+
+// keyVersions is what a key's stored versions name.
+type keyVersions struct {
+	// heads are the versions' heads, the current one's first, which may come
+	// twice, and a missing one among them.
+	heads []*op.ObjectState
+	// all reports that no version of the key can come to name anything else.
+	all bool
+}
+
+// prefixes is every prefix the versions name objects under.
+func (v keyVersions) prefixes() map[string]bool {
+	out := map[string]bool{}
+	for _, st := range v.heads {
+		maps.Copy(out, manifestPrefixes(st.Manifest))
+	}
+	return out
+}
+
+// naming is a version whose manifest names an object under one of prefixes, or
+// nil.
+func (v keyVersions) naming(prefixes map[string]bool) *op.ObjectState {
+	for _, st := range v.heads {
+		if st.Exists && namesUploadObjects(st.Manifest, prefixes) {
+			return st
+		}
+	}
+	return nil
+}
+
+// readKeyVersions reads the stored versions of up's key, up being freshUpload's.
+// They are not all while a write other than tag's is prepared on an entry of
+// the key, since its head may be yet to land, over another or not. A completion
+// prepares its index op before it writes its head, and the entries are read
+// before the heads, so one that prepared is seen by either, unless a listing
+// has since dropped the pending op, which it does to one past the shard's tag
+// timeout. An indexless bucket shows neither its versions nor its writes.
+func (s *Store) readKeyVersions(ctx context.Context, up *op.Upload, tag string) (keyVersions, error) {
+	rec, key := up.Bucket, olhHeadKey(up.Key)
+	blind := s.newOLHIndex(rec, key).x.blind()
 	instances, writing, err := s.versionInstances(ctx, rec, key, tag)
 	if err != nil {
-		return false, err
+		return keyVersions{}, err
 	}
-	own, err := s.getInstanceEntry(ctx, rec, key)
-	if err != nil && !errors.Is(err, radosclient.ErrNotFound) {
-		return false, op.FromRADOS(fmt.Errorf("reading the index entry of %s: %w", versionName(rec, key), err), op.ScopeObject)
+	var own rgw.DirEntry
+	if !blind {
+		if own, err = s.getInstanceEntry(ctx, rec, key); err != nil && !errors.Is(err, radosclient.ErrNotFound) {
+			return keyVersions{}, op.FromRADOS(fmt.Errorf("reading the index entry of %s: %w", versionName(rec, key), err), op.ScopeObject)
+		}
 	}
 	cur, err := s.currentVia(ctx, rec, key, s.uploadHead)
 	if err != nil {
-		return false, err
+		return keyVersions{}, err
 	}
-	maps.Copy(named, manifestPrefixes(cur.Manifest))
-	var mu sync.Mutex
-	err = s.eachUploadHead(ctx, rec, versionKeys(key, instances), func(_ int, st *op.ObjectState) {
-		mu.Lock()
-		defer mu.Unlock()
-		maps.Copy(named, manifestPrefixes(st.Manifest))
-	})
-	return !writing && !beingWritten(&own, tag), err
+	keys := versionKeys(key, instances)
+	heads := make([]*op.ObjectState, len(keys))
+	err = s.eachUploadHead(ctx, rec, keys, func(i int, st *op.ObjectState) { heads[i] = st })
+	if err != nil {
+		return keyVersions{}, err
+	}
+	return keyVersions{
+		heads: append([]*op.ObjectState{cur}, heads...),
+		all:   !blind && !writing && !beingWritten(&own, tag),
+	}, nil
 }
 
 // beingWritten reports whether an op of a write other than tag's is prepared on
@@ -730,17 +784,18 @@ func (s *Store) retainedCleanup(parts []meta.UploadPartInfo, named map[string]bo
 // completes again, with the parts sent since, an upload whose meta object
 // outlived rgw-go's completion. The versions are read only when a part has an
 // upload head does not name, and where they do not tell all a version may name
-// (addVersionPrefixes), every part keeps its objects: a leak is recoverable
+// (readKeyVersions), every part keeps its objects: a leak is recoverable
 // and an object's data is not. The parts' entries go either way, since no
 // later request can retire them once the meta object is gone, and an entry no
 // listing shows keeps the bucket from being deleted (checkIndexCount).
 //
-// The caller holds the upload's lock, which every completion takes, and frees
-// the chain only once the meta object is gone by an op that asserts that hold,
-// so no completion starts between this read and the chain. One whose own hold
-// lapsed before it prepared its index op, or whose pending op a listing has
-// since dropped, is not seen (docs/differences.md,
-// "AbortMultipartUpload leaves a completed upload's parts alone").
+// up is freshUpload's. The caller holds the upload's lock, which every
+// completion takes, and frees the chain only once the meta object is gone by
+// an op that asserts that hold, so no completion starts between this read and
+// the chain. One whose own hold lapsed before it prepared its index op, or
+// whose pending op a listing has since dropped, is not seen
+// (docs/differences.md, "AbortMultipartUpload leaves a completed upload's
+// parts alone").
 func (s *Store) standingCleanup(ctx context.Context, up *op.Upload, ref mpRef, head *op.ObjectState, tag []byte) (partCleanup, error) {
 	reg, err := s.listAllParts(ctx, ref, up.ID)
 	if err != nil {
@@ -748,11 +803,12 @@ func (s *Store) standingCleanup(ctx context.Context, up *op.Upload, ref mpRef, h
 	}
 	parts, named := reg.all(), manifestPrefixes(head.Manifest)
 	if hasUnnamed(parts, named) {
-		known, err := s.addVersionPrefixes(ctx, up, strings.TrimSuffix(string(tag), "\x00"), named)
+		versions, err := s.readKeyVersions(ctx, up, strings.TrimSuffix(string(tag), "\x00"))
 		if err != nil {
 			return partCleanup{}, err
 		}
-		if !known {
+		maps.Copy(named, versions.prefixes())
+		if !versions.all {
 			slog.WarnContext(ctx, "keeping the parts of a completed upload that a write underway may name", slog.String("upload", up.ID))
 			maps.Copy(named, uploadPrefixes(up.Key.Name, up.ID, parts))
 		}
@@ -780,6 +836,9 @@ func hasUnnamed(parts []meta.UploadPartInfo, named map[string]bool) bool {
 // logs it, and leaves the upload to a later request. released reports that
 // the lock went with the meta object.
 func (s *Store) retireStanding(ctx context.Context, up *op.Upload, ref mpRef, cookie string, ms *metaState, head *op.ObjectState, tag []byte) (released bool, err error) {
+	if up, err = s.freshUpload(ctx, up); err != nil {
+		return false, err
+	}
 	for attempt := 1; ; attempt++ {
 		cleanup, err := s.standingCleanup(ctx, up, ref, head, tag)
 		if err != nil {

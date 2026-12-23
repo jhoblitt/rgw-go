@@ -801,16 +801,18 @@ func (s *Store) completeAtomicModification(ctx context.Context, rec *op.BucketRe
 	if len(chain) == 0 {
 		return
 	}
-	tag := rawTag(st, meta.AttrTailTag)
-	if tag == "" {
-		tag = rawTag(st, meta.AttrIDTag)
-	}
-	if tag == "" {
-		tag = fakeTag(st)
-	}
 	// The head is already replaced or removed: its old tails are queued even
 	// when the request's client has gone.
-	s.enqueueGC(context.WithoutCancel(ctx), chain, tag)
+	s.enqueueGC(context.WithoutCancel(ctx), chain, gcTag(st))
+}
+
+// gcTag is the tag complete_atomic_modification queues st's tails under: its
+// tail_tag, else its object tag.
+func gcTag(st *op.ObjectState) string {
+	if tag := cmp.Or(rawTag(st, meta.AttrTailTag), rawTag(st, meta.AttrIDTag)); tag != "" {
+		return tag
+	}
+	return fakeTag(st)
 }
 
 // fakeTag is generate_fake_tag
