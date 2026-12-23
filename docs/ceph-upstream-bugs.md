@@ -346,7 +346,7 @@ its checks against the source at a named tag.
 | [radosgw's PutBucketEncryption stores a configuration without the elements it cannot find](#radosgws-putbucketencryption-stores-a-configuration-without-the-elements-it-cannot-find) | pending | [ceph/ceph#71247](https://github.com/ceph/ceph/pull/71247), [ceph/ceph#72634](https://github.com/ceph/ceph/pull/72634) |  |
 | [radosgw writes GetBucketEncryption's BucketKeyEnabled as True, which botocore reads as false](#radosgw-writes-getbucketencryptions-bucketkeyenabled-as-true-which-botocore-reads-as-false) | pending | pending | ✓ |
 | [radosgw stores an AES256 default with a bucket key that fails every write it applies to](#radosgw-stores-an-aes256-default-with-a-bucket-key-that-fails-every-write-it-applies-to) | [#83751](https://tracker.ceph.com/issues/83751) | [ceph/ceph#75291](https://github.com/ceph/ceph/pull/75291) | ✓ |
-| [radosgw stores a write in the clear under a default that names a key id or a bucket key but no algorithm](#radosgw-stores-a-write-in-the-clear-under-a-default-that-names-a-key-id-or-a-bucket-key-but-no-algorithm) | pending; [#82406](https://tracker.ceph.com/issues/82406), [#82455](https://tracker.ceph.com/issues/82455), [#83751](https://tracker.ceph.com/issues/83751) (the rules that reach it) | [ceph/ceph#73538](https://github.com/ceph/ceph/pull/73538), [ceph/ceph#73555](https://github.com/ceph/ceph/pull/73555), [ceph/ceph#75291](https://github.com/ceph/ceph/pull/75291) (the rules that reach it) | ✓ |
+| [radosgw stores a write in the clear under a default that names a key id or a bucket key but no algorithm](#radosgw-stores-a-write-in-the-clear-under-a-default-that-names-a-key-id-or-a-bucket-key-but-no-algorithm) | pending; [#82406](https://tracker.ceph.com/issues/82406), [#82455](https://tracker.ceph.com/issues/82455), [#83114](https://tracker.ceph.com/issues/83114), [#83115](https://tracker.ceph.com/issues/83115), [#83751](https://tracker.ceph.com/issues/83751) (the rules that reach it) | [ceph/ceph#73538](https://github.com/ceph/ceph/pull/73538), [ceph/ceph#73555](https://github.com/ceph/ceph/pull/73555), [ceph/ceph#75291](https://github.com/ceph/ceph/pull/75291) (the rules that reach it) | ✓ |
 | [radosgw's CopyObject ignores the destination's default encryption, and Squid's every encryption header](#radosgws-copyobject-ignores-the-destinations-default-encryption-and-squids-every-encryption-header) | [#23264](https://tracker.ceph.com/issues/23264), [#74034](https://tracker.ceph.com/issues/74034), [#74739](https://tracker.ceph.com/issues/74739), [#78731](https://tracker.ceph.com/issues/78731), [#81284](https://tracker.ceph.com/issues/81284), [#82706](https://tracker.ceph.com/issues/82706), [#82707](https://tracker.ceph.com/issues/82707), [#83312](https://tracker.ceph.com/issues/83312), [#83461](https://tracker.ceph.com/issues/83461) | [ceph/ceph#63794](https://github.com/ceph/ceph/pull/63794), [ceph/ceph#69277](https://github.com/ceph/ceph/pull/69277), [ceph/ceph#72291](https://github.com/ceph/ceph/pull/72291), [ceph/ceph#73686](https://github.com/ceph/ceph/pull/73686), [ceph/ceph#74053](https://github.com/ceph/ceph/pull/74053) |  |
 | [radosgw stores a POST object in the clear when its form names the encryption in upper or mixed case](#radosgw-stores-a-post-object-in-the-clear-when-its-form-names-the-encryption-in-upper-or-mixed-case) | pending | pending | ✓ |
 | [radosgw stores a part in the clear when it names an encryption its upload does not have](#radosgw-stores-a-part-in-the-clear-when-it-names-an-encryption-its-upload-does-not-have) | pending | pending | ✓ |
@@ -19632,8 +19632,14 @@ Every new entry adds its row to this table, in document order.
     [rgw_op.cc:790-810](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L790-L810)).
 - **Impact:** a write that relies on such a default is stored unencrypted
   with no error. GetBucketEncryption shows the empty algorithm.
-- **Releases:** v19.2.7 and v20.2.4. Main at 8274733cec9 still sets the
-  local variable alone
+- **Releases:** v19.2.7 and v20.2.4. By the source v20.2.6 stores the same
+  rules
+  ([rgw_bucket_encryption.cc:8-23](https://github.com/ceph/ceph/blob/v20.2.6/src/rgw/rgw_bucket_encryption.cc#L8-L23))
+  and writes under them the same way
+  ([rgw_rest_s3.cc:218-220](https://github.com/ceph/ceph/blob/v20.2.6/src/rgw/rgw_rest_s3.cc#L218-L220),
+  [rgw_rest_s3.cc:263-274](https://github.com/ceph/ceph/blob/v20.2.6/src/rgw/rgw_rest_s3.cc#L263-L274),
+  [rgw_crypt.cc:2181-2184](https://github.com/ceph/ceph/blob/v20.2.6/src/rgw/rgw_crypt.cc#L2181-L2184)).
+  Main at 8274733cec9 still sets the local variable alone
   ([rgw_rest_s3.cc:275-278](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_rest_s3.cc#L275-L278)).
   Since b1b15ac819b it refuses a rule whose
   `ApplyServerSideEncryptionByDefault` has no `SSEAlgorithm` element, but
@@ -19651,13 +19657,16 @@ Every new entry adds its row to this table, in document order.
   alone.
 - **Upstream:** pending for the write: no issue the tracker's search finds
   for `get_encryption_defaults`, `BucketKeyEnabled` or `KMSMasterKeyID` on
-  2026-12-23 names it. Three pull requests bear on the rules that reach it,
-  and none on a rule already stored:
+  2026-12-23 names it. Three pull requests bear on the rules that reach it.
+  None changes the write path, so a rule stored before an upgrade to a
+  release that has them keeps writing in the clear:
   - [ceph/ceph#73538](https://github.com/ceph/ceph/pull/73538)
     ([#82455](https://tracker.ceph.com/issues/82455), Backporting), merged
     at main c0062c6c267, holds b1b15ac819b, which refuses an absent
     `SSEAlgorithm`. Its message says that a rule with only
-    `BucketKeyEnabled` is still accepted;
+    `BucketKeyEnabled` is still accepted. Its backports,
+    [#83115](https://tracker.ceph.com/issues/83115) to tentacle and
+    [#83114](https://tracker.ceph.com/issues/83114) to umbrella, are New;
   - [ceph/ceph#73555](https://github.com/ceph/ceph/pull/73555)
     ([#82406](https://tracker.ceph.com/issues/82406)), open, refuses an
     empty `SSEAlgorithm`, and so a key id beside one;
