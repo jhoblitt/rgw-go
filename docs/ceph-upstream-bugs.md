@@ -36645,8 +36645,7 @@ Every new entry adds its row to this table, in document order.
 
 ## radosgw matches condition key names case-sensitively
 
-- **Kind:** defect, possibly security-relevant. Unreproduced: derived from
-  the source.
+- **Kind:** defect, possibly security-relevant.
 - **Evidence:**
   - The policy parser keeps a condition's key as the policy writes it
     ([rgw_iam_policy.cc:477-483](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L477-L483),
@@ -36673,9 +36672,16 @@ Every new entry adds its row to this table, in document order.
     is equivalent to testing for `AWS:SourceIp`."
     ([reference_policies_elements_condition.md:11](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_elements_condition.md#L11)
     in the IAM User Guide's archived source).
+  - So a condition that holds on an absent key, an `IfExists` form, a
+    `ForAllValues` operator or `Null` with `true`, holds for every value of a
+    key the policy spells in another case: an Allow on `Null` `S3:X-Amz-Acl`
+    `true` applies to a write that sends `x-amz-acl: public-read`.
 - **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** reproduces it in a statement that allows, whose condition
-  finds a key only under its exact string, as radosgw's does. In a
+- **rgw-go:** does not reproduce it. In a statement that allows, the
+  condition holds only where radosgw's finding under the exact string holds
+  and Amazon S3's answer for each other spelling the request sends does too
+  (`docs/differences.md`, "An Allow's condition on a key the request sends in
+  another case holds only where Amazon S3's answer for that key does"). In a
   statement that denies, the condition holds where that finding makes it
   hold, or where Amazon S3's answer for a key the request holds under the
   same name in another ASCII case, each such key taken alone, makes it
@@ -36691,7 +36697,9 @@ Every new entry adds its row to this table, in document order.
   disclosure.
 - **Found:** phase 2 task L7's adversarial review, 2026-11-14, judging
   how a policy can name an object-lock condition key; derived from the
-  source, not reproduced.
+  source. The Allow under `Null` `S3:X-Amz-Acl` `true`: task S31, 2026-12-22,
+  reproduced on a running radosgw at both releases by its s3-tests
+  `test_bucket_policy_allow_put_obj_acl_key_other_case`.
 
 ## radosgw evaluates a repeated x-amz-tagging key as one multivalued s3:RequestObjectTag condition key
 

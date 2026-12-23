@@ -41,7 +41,8 @@
     {"source":"febe03e36400c4b37e5136e6c2eb2595fd23c9e9","admitted":"additive"},
     {"source":"0820354d35e3e25fa67a5666840a1c1fcf08fca5","admitted":"additive"},
     {"source":"1b283636596f0f8639ddf6a1e1226079d268ad3c","admitted":"additive"},
-    {"source":"2ad3ea954de827a887f190db0c40b4f0ae1416a0","admitted":"additive"}
+    {"source":"2ad3ea954de827a887f190db0c40b4f0ae1416a0","admitted":"additive"},
+    {"source":"2c30b17e78f6b27ea585b9fbd4b82cbc5cc89c0c","admitted":"additive"}
   ],
   "tests": {
     "s3tests.functional.test_headers::test_bucket_create_bad_authorization_empty": [
@@ -1948,6 +1949,15 @@
     ],
     "s3tests.functional.test_s3::test_bucket_policy_allow_null_false_key_absent": [
       {"outcome":"passed","source":"febe03e36400c4b37e5136e6c2eb2595fd23c9e9","ceph_version":"20.2.4","recorded":"2026-12-23T03:42:54Z","runs":2,"unstable":false,"meta":{"deselect":"cfd2854f6ee4","gateway":"radosgw","lc":"off","pytest_freeze":"20202734bd43"}}
+    ],
+    "s3tests.functional.test_s3::test_bucket_policy_allow_null_false_put_obj_no_acl": [
+      {"outcome":"failed","source":"2c30b17e78f6b27ea585b9fbd4b82cbc5cc89c0c","ceph_version":"20.2.4","recorded":"2026-12-23T09:03:35Z","runs":2,"unstable":false,"meta":{"deselect":"cfd2854f6ee4","gateway":"radosgw","lc":"off","pytest_freeze":"20202734bd43"}}
+    ],
+    "s3tests.functional.test_s3::test_bucket_policy_allow_put_obj_acl_key_other_case": [
+      {"outcome":"failed","source":"2c30b17e78f6b27ea585b9fbd4b82cbc5cc89c0c","ceph_version":"20.2.4","recorded":"2026-12-23T09:03:35Z","runs":2,"unstable":false,"meta":{"deselect":"cfd2854f6ee4","gateway":"radosgw","lc":"off","pytest_freeze":"20202734bd43"}}
+    ],
+    "s3tests.functional.test_s3::test_bucket_policy_allow_stringlike_put_obj_no_acl": [
+      {"outcome":"failed","source":"2c30b17e78f6b27ea585b9fbd4b82cbc5cc89c0c","ceph_version":"20.2.4","recorded":"2026-12-23T09:03:35Z","runs":2,"unstable":false,"meta":{"deselect":"cfd2854f6ee4","gateway":"radosgw","lc":"off","pytest_freeze":"20202734bd43"}}
     ],
     "s3tests.functional.test_s3::test_bucket_policy_another_bucket": [
       {"outcome":"passed","source":"f6f2529dd9efccf7710c8a2b561e5a2ab9d48bd3","ceph_version":"20.2.4","recorded":"2026-10-12T17:07:25Z","runs":2,"unstable":false,"meta":{"deselect":"999e22cc41a0","gateway":"radosgw","pytest_freeze":"c53be7f8edea"}},

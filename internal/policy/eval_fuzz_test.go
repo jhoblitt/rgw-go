@@ -57,6 +57,24 @@ func quoted(t *testing.T, s string) string {
 	return string(b)
 }
 
+// inOtherCase is whether the request holds c's key, or the key of the variable
+// its last value names, under a name that differs from it in case alone.
+func inOtherCase(held map[string][]string, c policy.Condition) bool {
+	names := []string{c.Key}
+	if n := len(c.Values); c.IsRuntime && len(c.Values[n-1]) > 2 {
+		names = append(names, c.Values[n-1][2:len(c.Values[n-1])-1])
+	}
+	mapped := func(s string) string { return strings.ToLower(strings.ToUpper(s)) }
+	for _, name := range names {
+		for k, vs := range held {
+			if len(vs) > 0 && k != name && (strings.EqualFold(k, name) || mapped(k) == mapped(name)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // FuzzEval writes one statement around an arbitrary condition, once as a
 // Deny and once as an Allow, parses both on each release, and evaluates them
 // against an arbitrary request environment for the action and resource the
@@ -66,7 +84,8 @@ func quoted(t *testing.T, s string) string {
 // allows, the Deny must deny: a condition holds for a Deny wherever it holds
 // for an Allow. A Pass gets radosgw's evaluation. An Allow holds nowhere
 // radosgw's does not, and everywhere it does but for Null on Squid, which needs
-// an absent key and values that are all "true", and a key marked unsent.
+// an absent key and values that are all "true", for a key marked unsent, and
+// for a key, or a policy variable, the request holds in another case.
 // A Deny never makes a policy public.
 func FuzzEval(f *testing.F) {
 	for _, s := range []struct {
@@ -213,7 +232,7 @@ func FuzzEval(f *testing.F) {
 				if asAllow && !before {
 					t.Fatalf("on %s: the condition %+v holds for an Allow and not for radosgw, for the request %v", rel, c, held)
 				}
-				if before && !asAllow && flags&envUnsent == 0 {
+				if before && !asAllow && flags&envUnsent == 0 && !inOtherCase(held, c) {
 					t.Fatalf("on %s: the condition %+v holds for radosgw and not for an Allow, for the request %v", rel, c, held)
 				}
 			}

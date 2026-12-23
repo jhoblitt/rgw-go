@@ -3,6 +3,7 @@ package policy
 import (
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/jhoblitt/rgw-go/internal/rgwtext"
 )
@@ -203,6 +204,28 @@ func (e *Env) onlyUnsent(name string) bool {
 	folds := func(key string) bool { return rgwtext.EqualFold(key, name) }
 	return slices.ContainsFunc(e.unsent, folds) &&
 		!slices.ContainsFunc(e.keysFolding(name), func(key string) bool { return !slices.Contains(e.unsent, key) })
+}
+
+// otherSpellings returns the keys the request sends whose names differ from
+// name in the case of their letters alone, in no particular order, and whether
+// ASCII's letters are all they differ in. A letter outside ASCII is compared by
+// Unicode's simple folding and by case mapping, either of which may be Amazon
+// S3's.
+func (e *Env) otherSpellings(name string) (keys []string, settled bool) {
+	settled = true
+	d := plainText(name)
+	for key := range e.keys {
+		if key == name || slices.Contains(e.unsent, key) {
+			continue
+		}
+		switch {
+		case rgwtext.EqualFold(key, name):
+			keys = append(keys, key)
+		case strings.EqualFold(key, name) || textCaseMapped(key, &d):
+			keys, settled = append(keys, key), false
+		}
+	}
+	return keys, settled
 }
 
 // sent is e without the keys MarkUnsent names. It shares the other keys'

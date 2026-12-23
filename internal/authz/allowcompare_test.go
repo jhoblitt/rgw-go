@@ -163,7 +163,7 @@ var _ = Describe("generated policies over generated writes", func() {
 			GinkgoWriter.Println(counts)
 			// Each kind of answer is drawn often enough to be compared.
 			Expect(counts["unparsed"]).To(BeNumerically("<", checks/4))
-			for kind, least := range map[string]int{"Allow to Allow": 1000, "Allow to Pass": 40, "Pass to Pass": 1000, "Deny to Deny": 1000} {
+			for kind, least := range map[string]int{"Allow to Allow": 1000, "Allow to Pass": 1000, "Pass to Pass": 1000, "Deny to Deny": 1000} {
 				Expect(counts[kind]).To(BeNumerically(">=", least), "%s in %v", kind, counts)
 			}
 		})

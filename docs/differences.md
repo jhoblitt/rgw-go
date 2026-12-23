@@ -8352,13 +8352,15 @@ rgw-go does the following.
   key](ceph-upstream-bugs.md#radosgws-negated-condition-operators-are-false-on-an-absent-key)").
   A Deny statement's condition takes Amazon S3's answer as well ("A Deny's
   condition holds where Amazon S3's evaluation or radosgw's holds", below).
-  An Allow statement's condition finds a key only under the case it is
-  written in here, as radosgw finds it, where AWS takes key names in any
-  case, so its condition on `S3:Object-Lock-Mode` finds no key
+  radosgw finds a key only under the case the condition is written in, where
+  AWS takes key names in any case, so there a condition on
+  `S3:Object-Lock-Mode` finds no key
   (docs/ceph-upstream-bugs.md, "[radosgw matches condition key names
-  case-sensitively](ceph-upstream-bugs.md#radosgw-matches-condition-key-names-case-sensitively)");
-  a Deny statement's finds it in any case ("A Deny's condition key names
-  match whatever their case", below).
+  case-sensitively](ceph-upstream-bugs.md#radosgw-matches-condition-key-names-case-sensitively)").
+  A Deny statement's finds it in any case ("A Deny's condition key names
+  match whatever their case", below), and an Allow statement's holds only where
+  both answers do ("An Allow's condition on a key the request sends in another
+  case holds only where Amazon S3's answer for that key does", below).
   On Squid, radosgw's `Null` ignores its value: it is true
   when the key is absent and false when it is present, whether the
   condition gives `true` or `false` (docs/ceph-upstream-bugs.md, "[Squid's
@@ -8515,18 +8517,24 @@ rgw-go does the following.
   `test_bucket_policy_deny_stringnotlike_key_absent` checks the first rule
   and `test_bucket_policy_deny_null_false_key_present` the Null one. A key
   the request holds is evaluated as radosgw evaluates it, in either effect,
-  except where a condition value names a policy variable or, in a Deny, the
-  request holds the key in another case or holds several values under a
-  typed, negated string or negated ARN operator ("A Deny's typed condition
-  on a repeated key holds where any of its values makes it hold, and so
-  does its negated string or ARN condition", above), and so are the
+  except where a condition value names a policy variable, where the request
+  holds the key in another case ("A Deny's condition key names match whatever
+  their case" and "An Allow's condition on a key the request sends in another
+  case holds only where Amazon S3's answer for that key does", below) or, in a
+  Deny, where it holds several values under a typed, negated string or negated
+  ARN operator ("A Deny's typed condition on a repeated key holds where any of
+  its values makes it hold, and so does its negated string or ARN condition",
+  above), and so are the
   `IfExists` and `ForAllValues` forms on an absent one, which hold on both
   evaluations. A statement that names no Effect counts as a Deny, as
   radosgw's does, so it takes this rule.
 
   A statement that allows keeps radosgw's evaluation of every condition, but
   for `Null` on Squid ("On Squid an Allow's Null holds only when its values
-  ask for the key's absence", below):
+  ask for the key's absence", below), and a condition whose key Amazon S3 finds
+  where radosgw does not ("An Allow's condition on a key the request sends in
+  another case holds only where Amazon S3's answer for that key does", below)
+  or the reverse:
   Amazon S3's answer would grant a request that a radosgw serving the same
   zone refuses, so an Allow guarded by a negated operator on an absent key
   grants nothing, as on radosgw. Where radosgw adds `s3:x-amz-acl` empty for
@@ -8579,9 +8587,9 @@ rgw-go does the following.
   releases: on Squid a `Null` of a statement that allows, whatever key it
   names and in bucket and identity policies alike, holds only when the key is
   absent and every value of the condition is `true`
-  (`policy.Condition.EvalFor`). The key keeps the spelling the policy gives it,
-  as in every condition of an Allow ("A Deny's condition key names match
-  whatever their case", below). On Squid such an Allow under `false` therefore
+  (`policy.Condition.EvalFor`), in any case ("An Allow's condition on a key the
+  request sends in another case holds only where Amazon S3's answer for that
+  key does", below). On Squid such an Allow under `false` therefore
   grants nothing, neither the requests that lack the key, which Amazon S3 and
   Tentacle refuse, nor those that hold it, which Squid's radosgw refuses.
 
@@ -8900,16 +8908,6 @@ rgw-go does the following.
   does. A Date operator on either key, in any case, compares the request's
   time.
 
-  A statement that allows keeps radosgw's evaluation of the key as written,
-  which the request lacks when it holds the key only in another case: an
-  Allow's condition then holds as radosgw's does on an absent key: true for
-  an `IfExists` form, a `ForAllValues` operator and `Null` with `true`, and
-  false for every other condition, `Null` with `false` on Squid included ("On
-  Squid an Allow's Null holds only when its values ask for the key's absence",
-  above). So
-  such an Allow grants nothing where its condition needs the key, and grants
-  where radosgw's does.
-
   The s3-tests `test_bucket_policy_deny_stringlike_key_other_case` and
   `test_bucket_policy_deny_stringnotlike_key_other_case` check the Deny with
   a positive and a negated operator on `S3:Prefix`, each also beside a
@@ -8917,6 +8915,67 @@ rgw-go does the following.
   outside the Basic Multilingual Plane, and the first with a pattern whose
   brackets match themselves.
 
+- **An Allow's condition on a key the request sends in another case holds only
+  where Amazon S3's answer for that key does.** radosgw finds a condition's key
+  only as the policy spells it, so a condition on `S3:X-Amz-Acl` finds no
+  `s3:x-amz-acl` and gets the answer of an absent key: true for an `IfExists`
+  form, a `ForAllValues` operator and `Null` with `true` (on Squid, with any
+  value). As a bucket's only grant of s3:PutObject, an Allow on `Null`
+  `S3:X-Amz-Acl` `true`, or on `StringEqualsIfExists` `S3:X-Amz-Acl` `private`,
+  therefore grants a write that names `public-read`, on both releases
+  (docs/ceph-upstream-bugs.md, "[radosgw matches condition key names
+  case-sensitively](ceph-upstream-bugs.md#radosgw-matches-condition-key-names-case-sensitively)").
+  Amazon S3 finds the key: "Condition key *names* are not case-sensitive"
+  ([reference_policies_elements_condition.md:11](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_elements_condition.md?plain=1#L11)).
+  rgw-go refuses the write, 403 AccessDenied. In a statement that allows, of a
+  bucket or an identity policy, a condition holds only where radosgw's answer
+  for the key as written holds and Amazon S3's over the values of each other
+  spelling the request sends does too (`policy.Condition.EvalFor`). Amazon S3's
+  answer is the one "A Deny's condition key names match whatever their case",
+  above, gives. Any key the request's environment holds is found so, a tag's
+  included, with the value it has there, so `aws:CurrentTime` and
+  `aws:EpochTime` have the forms radosgw gives them.
+
+  Where the guide gives no answer, rgw-go chooses that the Allow does not hold:
+  - each case in which that entry finds Amazon S3's answer undefined, among them
+    an empty list of values, a value in a form the guide does not settle, and
+    several values of one key under an operator that is not a `ForAnyValue` or
+    `ForAllValues` one;
+  - several spellings that answer differently. The guide says a condition matches
+    one tag key or the other, "but not both", without saying which
+    ([:25](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_elements_condition.md?plain=1#L25)),
+    so each must hold. That includes a request that sends the key as the policy
+    writes it beside another spelling, such as the tags `Dept=a` and `dept=b`
+    under an Allow on `StringEquals` `s3:RequestObjectTag/Dept` `a`: radosgw
+    serves it, and the guide warns of "unexpected condition failures" there
+    ([:26](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_elements_condition.md?plain=1#L26));
+  - a name that differs in the case of a letter outside ASCII, which only a tag
+    key can hold. The guide does not say how such letters fold. Names that
+    Unicode's simple folding or a mapping to upper and then lower case makes
+    equal count as spellings of one key, and the Allow does not hold.
+
+  A policy variable's name is found in any case too: "Key names are
+  case-insensitive"
+  ([reference_policies_variables.md:55](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_variables.md?plain=1#L55)).
+  Tentacle's radosgw holds a negated operator over a variable whose key it does
+  not find, so an Allow on `StringNotEquals` `aws:Referer` `${AWS:username}`
+  grants there whatever the two hold. rgw-go's needs Amazon S3's answer as well.
+  `${S3:ExistingObjectTag/env}`, in any case, is the exception. rgw-go loads an
+  object's tags, as radosgw does, only where a condition's key names them
+  (docs/ceph-upstream-bugs.md, "[radosgw does not load an object's tags for a
+  policy variable that names
+  one](ceph-upstream-bugs.md#radosgw-does-not-load-an-objects-tags-for-a-policy-variable-that-names-one)").
+  Elsewhere the variable has no value on either reading, so on Tentacle an Allow
+  on `StringNotEquals` `aws:username` `${S3:ExistingObjectTag/env}` grants bob a
+  GetObject of an object tagged `env=bob`, as radosgw's does.
+
+  The rule only refuses. An Allow whose operator radosgw answers false on an
+  absent key, `StringEquals` or a negated one without `IfExists` among them,
+  grants nothing on a key in another case, as on radosgw, also where Amazon S3's
+  answer would grant. A write that sends no ACL holds no such key ("An Allow's
+  condition on an ACL header the request does not send holds only where it holds
+  without the key", above), so `StringEqualsIfExists` `S3:X-Amz-Acl` still
+  grants it. No Deny's answer changes, nor whether a policy is public.
 - **A Deny reads the condition keys Amazon S3 sets.** radosgw's request
   environment holds few of the condition keys Amazon S3's request context
   holds for an S3 request, and holds some of them with other values

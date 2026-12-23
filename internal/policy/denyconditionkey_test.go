@@ -21,8 +21,9 @@ import (
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.h#L345).
 // A Deny statement's condition holds where radosgw's finding holds, where
 // Amazon S3's answer for the key found in another case does, or where the IAM
-// User Guide gives Amazon S3 no answer for it; an Allow statement's keeps
-// radosgw's, with Squid's Null read by its values.
+// User Guide gives Amazon S3 no answer for it; an Allow statement's holds only
+// where radosgw's finding holds and Amazon S3's answer for the key found in
+// another case does too.
 var _ = Describe("a condition key spelled in another case than the request's", func() {
 	var (
 		squid, tentacle policy.Semantics
@@ -63,7 +64,7 @@ var _ = Describe("a condition key spelled in another case than the request's", f
 		expectVerdicts(c, c, kv, want)
 	}
 
-	DescribeTable("holds in a Deny where the key found in any case or radosgw's exact key makes it hold, and in an Allow as radosgw's does",
+	DescribeTable("holds in a Deny where the key found in any case or radosgw's exact key makes it hold, and in an Allow where every one does",
 		expectVerdict,
 		Entry("an aws: key in upper case, its value matching",
 			cond(policy.OpIPAddress, "AWS:SOURCEIP", "192.168.1.0/24"), []string{"aws:SourceIp", "192.168.1.5"},
@@ -143,13 +144,13 @@ var _ = Describe("a condition key spelled in another case than the request's", f
 			verdict{denySquid: true, denyTentacle: true}),
 
 		// radosgw's answer for its exact key, which the request lacks, stays a
-		// Deny's.
+		// Deny's, and is not enough for an Allow.
 		Entry("IfExists, the key in another case, its value not matching",
-			ifExists(cond(policy.OpStringLike, "S3:Prefix", "home/*")), []string{"s3:prefix", "other/a"}, same(true)),
+			ifExists(cond(policy.OpStringLike, "S3:Prefix", "home/*")), []string{"s3:prefix", "other/a"}, verdict{denySquid: true, denyTentacle: true}),
 		Entry("ForAllValues:StringEquals, the key in another case, its value not matching",
-			cond(policy.OpForAllValuesStringEquals, "S3:Prefix", "home/a"), []string{"s3:prefix", "other/a"}, same(true)),
+			cond(policy.OpForAllValuesStringEquals, "S3:Prefix", "home/a"), []string{"s3:prefix", "other/a"}, verdict{denySquid: true, denyTentacle: true}),
 		Entry("Null true, the key in another case",
-			cond(policy.OpNull, "AWS:Referer", "true"), []string{"aws:Referer", "x"}, same(true)),
+			cond(policy.OpNull, "AWS:Referer", "true"), []string{"aws:Referer", "x"}, verdict{denySquid: true, denyTentacle: true}),
 		Entry("Null false, the key in another case",
 			cond(policy.OpNull, "AWS:Referer", "false"), []string{"aws:Referer", "x"},
 			verdict{denySquid: true, denyTentacle: true}),
@@ -239,7 +240,8 @@ var _ = Describe("a condition key spelled in another case than the request's", f
 			[]string{"s3:RequestObjectTag/path", "tmp/x", "s3:RequestObjectTag/Path", "ab"}, same(false)),
 		Entry("the key as written matching, another spelling not",
 			cond(policy.OpStringLike, "s3:RequestObjectTag/path", "a[bc]"),
-			[]string{"s3:RequestObjectTag/path", "ab", "s3:RequestObjectTag/Path", "tmp/x"}, same(true)),
+			[]string{"s3:RequestObjectTag/path", "ab", "s3:RequestObjectTag/Path", "tmp/x"},
+			verdict{denySquid: true, denyTentacle: true}),
 
 		// The name's fold is ASCII's.
 		Entry("a key whose name differs in the case of a letter outside ASCII",
