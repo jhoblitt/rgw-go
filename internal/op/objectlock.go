@@ -61,7 +61,32 @@ const lockedDeleteRetries = 3
 // lockedDeleteRetries times; past them the refusal is the answer, radosgw's
 // lost race (docs/differences.md, "DeleteObjects checks
 // s3:BypassGovernanceRetention for each key, on the key's ARN").
+//
+// A delete the store answers ErrVersioningSet was checked, and would have
+// been made, as one of a bucket never versioned. It is made again from the
+// start under the bucket's stored record: a delete naming no version then
+// writes a delete marker, one naming null meets MFA delete, and either meets
+// the object lock the bucket may have since. r is left as it is, since other
+// keys of a DeleteObjects read it.
 func deleteUnderLock(ctx context.Context, r *Request, key meta.ObjKey, p DeleteParams, bypass bool) (*DeleteObjectResult, error) {
+	res, err := deleteChecked(ctx, r, key, p, bypass)
+	if !errors.Is(err, ErrVersioningSet) {
+		return res, err
+	}
+	rec, err := r.Env.Buckets.GetBucketInstanceUncached(ctx, r.BucketRec.Info.Bucket)
+	if err != nil {
+		return nil, fmt.Errorf("reading the bucket of %s again: %w", versionName(r.BucketRec, key), err)
+	}
+	fresh := *r
+	fresh.BucketRec = rec
+	if key.Instance != "" && rec.Info.MFAEnabled() && !OwnerMFAVerified(&fresh) {
+		return nil, fmt.Errorf("%w: deleting %s needs the bucket owner's verified x-amz-mfa", ErrMFARequired, versionName(rec, key))
+	}
+	return deleteChecked(ctx, &fresh, key, p, bypass)
+}
+
+// deleteChecked is deleteUnderLock under r's bucket record as it is.
+func deleteChecked(ctx context.Context, r *Request, key meta.ObjKey, p DeleteParams, bypass bool) (*DeleteObjectResult, error) {
 	rec := r.BucketRec
 	target, checked := lockTarget(rec, key)
 	if !checked {
