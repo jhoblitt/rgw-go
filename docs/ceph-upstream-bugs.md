@@ -41086,8 +41086,13 @@ Every new entry adds its row to this table, in document order.
 
 ## radosgw gives an anonymous request the aws:username anonymous and the aws:PrincipalType User
 
-- **Kind:** defect, possibly security-relevant. Unreproduced by us: derived
-  from the source.
+- **Kind:** defect, possibly security-relevant. Reproduced for `aws:username`
+  on v19.2.7 and v20.2.4 on 2026-12-23, two runs each: an anonymous GetObject is
+  served under an Allow to everyone beside a Deny on `Null` `aws:username`
+  `true`, and under an Allow on `StringLike` `aws:username` `*` alone
+  (s3-tests `test_bucket_policy_deny_null_username_anonymous` and
+  `test_bucket_policy_allow_stringlike_username_anonymous`, on test clusters).
+  `aws:PrincipalType` is derived from the source.
 - **Evidence:**
   - The anonymous engine gives a request without credentials the user
     `anonymous`
@@ -41116,10 +41121,10 @@ Every new entry adds its row to this table, in document order.
   `aws:PrincipalType` `Anonymous`. An Allow to everyone on `StringLike`
   `aws:username` `*`, written for signed requests, grants anonymous ones.
 - **Releases:** v19.2.7 and v20.2.4; older releases not checked.
-- **rgw-go:** reproduces it (`baseKeys`, `internal/authz/env.go`): on its
-  emulator, on both releases, an anonymous GetObject is served under each of the
-  three Denys, and an anonymous PutObject under the Allow. Plan task S34 reads an
-  anonymous request as one without the name.
+- **rgw-go:** does not reproduce it. It judges each condition on both readings
+  of the two keys: a Deny's holds where either does, and an Allow's where both do
+  (`markAnonymous`, `internal/authz/env.go`; `docs/differences.md`, "An anonymous
+  request has no aws:username").
 - **Upstream:** [#82061](https://tracker.ceph.com/issues/82061) (Fix Under
   Review) reports `aws:PrincipalType` alone, with a policy that shows it. Its
   fix, [ceph/ceph#73053](https://github.com/ceph/ceph/pull/73053), approved and
