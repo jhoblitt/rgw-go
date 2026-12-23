@@ -51,19 +51,24 @@ func procFile(s *gexec.Session, file string) string {
 	return filepath.Join("/proc", strconv.Itoa(s.Command.Process.Pid), file)
 }
 
-// execed waits until s's process runs its new image, whose argv and
-// environment the kernel lays out late in exec: after it has closed the
-// close-on-exec pipe gexec.Start's StartProcess waits on, so /proc/<pid>/
-// cmdline and environ can read empty straight after gexec.Start returns, as
-// CI saw. A process that exits first fails the wait.
+// execed waits until /proc shows s's process running its new image. Straight
+// after gexec.Start returns, /proc/<pid>'s cmdline, environ and exe can still
+// be the spec process's own, and once exe is the new image's, cmdline and
+// environ can still read empty. So it waits for the argv s was started with,
+// which the spec process's never equals, and then for an environment, which
+// is the new image's by then. A process that exits first fails the wait.
 func execed(s *gexec.Session) {
 	GinkgoHelper()
-	Eventually(func(g Gomega) []byte {
-		g.Expect(s.ExitCode()).To(Equal(-1), "rgw-go exited before it ran")
-		b, err := os.ReadFile(procFile(s, "cmdline"))
+	read := func(g Gomega, file string) string {
+		b, err := os.ReadFile(procFile(s, file))
 		g.Expect(err).NotTo(HaveOccurred())
-		return b
-	}).WithTimeout(10*time.Second).WithPolling(10*time.Millisecond).ShouldNot(BeEmpty(), "rgw-go's argv")
+		return string(b)
+	}
+	Eventually(func(g Gomega) {
+		g.Expect(s.ExitCode()).To(Equal(-1), "rgw-go exited before it ran")
+		g.Expect(read(g, "cmdline")).To(Equal(strings.Join(s.Command.Args, "\x00")+"\x00"), "rgw-go's argv")
+		g.Expect(read(g, "environ")).NotTo(BeEmpty(), "rgw-go's environment")
+	}).WithTimeout(10 * time.Second).WithPolling(10 * time.Millisecond).Should(Succeed())
 }
 
 // procStrings reads /proc/<pid>/<file>, a NUL-separated list, once the
