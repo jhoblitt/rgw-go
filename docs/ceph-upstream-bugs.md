@@ -843,6 +843,34 @@ Every new entry adds its row to this table, in document order.
     is the RADOS version it returns (`rgw_rados.cc:3300`, `:3320`),
     completions are sent asynchronously (`:9518`), and a failed write sends
     the cancel (`:3371-3374`).
+  - An older DEL so applied removes the entry of an object that is stored. A
+    write's ADD lands. A failed request's cancel, or a completion the class
+    skips, lowers the entry's version. A delete that ran before the write then
+    completes, at an epoch now above the entry's, and with no other op pending
+    the class erases the entry (`CLS_RGW_OP_DEL`,
+    [cls_rgw.cc:1127-1152](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1127-L1152),
+    [cls_rgw.cc:1261-1286](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1261-L1286)).
+    The object can be read, and is neither listed nor counted in the bucket's
+    stats. No listing mends it, as nothing is pending, and
+    `radosgw-admin bucket check --fix` has no entry to check: with
+    `--check-objects` it goes through the entries a listing returns
+    ([rgw_bucket.cc:422-468](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L422-L468),
+    [rgw_bucket.cc:559-605](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L559-L605)),
+    and it counts the stats anew from the entries there are (`rebuild_index`,
+    [rgw_bucket.cc:848-871](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L848-L871),
+    [rgw_bucket.cc:999-1022](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L999-L1022)).
+    The key's next write, or `radosgw-admin object reindex` (`reindex_obj`,
+    [rgw_rados.cc:3767-3999](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L3767-L3999),
+    [rgw_rados.cc:3920-4152](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3920-L4152)),
+    makes the entry again. Met on 2026-12-23, with no hook, by racing four
+    DELETEs of a key through one gateway with a PUT through another. Two
+    rgw-go gateways left 4 of 42400 stored keys unlisted on v19.2.7 and 189
+    of 39926 on v20.2.4, whose OSD had its disk in memory, and an rgw-go
+    beside a radosgw 1 of 11290 and 25 of 4113. One radosgw alone left none
+    of 2856 and of 1878; two radosgws were not tried. One rgw-go that sent
+    each completion as it was left 42 of 19990 on v20.2.4. On each release
+    `bucket check --fix`, with and without `--check-objects`, left such a key
+    as it was, and `object reindex` listed and counted it again.
   - It is a regression. Before 8b27472bbd8, "cls/rgw: index cancelation
     still cleans up remove_objs" (ceph/ceph#43854), the cancel branch wrote
     the entry back and returned before the copy (v16.2.7 `cls_rgw.cc:1017`
@@ -851,14 +879,17 @@ Every new entry adds its row to this table, in document order.
 - **Releases:** v17.2.0 and later, and pacific from v16.2.12, which carries
   the backport 8c67a931c9e; checked at v19.2.6 and v20.2.4. Main is fixed at
   8aa24c51928, and the development tag v22.0.0 is the first tag with the fix.
-- **rgw-go:** rgw-go sends radosgw's -1:0 cancel version and meets the
-  defect as radosgw does until a release carries the class fix
-  (ceph/ceph#72097): the class decides, so no client can work around it.
-  The cancel is `indexOp.cancel`
-  (`internal/driver/indexop.go`), which the head write, the delete and
-  `set_attrs` call on failure, as does the removal of a multipart upload's
-  meta object (`internal/driver/mp_cleanup.go`); `indexop_test.go` pins the
-  request and the entry version it leaves.
+- **rgw-go:** rgw-go meets the defect as radosgw does until a release carries
+  the class fix (ceph/ceph#72097), but for the requests one gateway completes
+  within a second of each other: it gives a cancel the version one epoch below
+  the entry's newest completion there, and else sends radosgw's -1:0
+  (`docs/differences.md`, "An index completion older than its entry's newest
+  goes as a cancel", which has the exceptions). The cancel is
+  `indexOp.cancel` (`internal/driver/indexop.go`), which the head write, the
+  delete and `set_attrs` call on failure, as does the removal of a multipart
+  upload's meta object (`internal/driver/mp_cleanup.go`); `indexop_test.go`
+  pins radosgw's request and the entry version it leaves, and
+  `completion_test.go` the other.
   - It needs no overlap between the write that is listed and
     the one that is stored: a PUT is answered 200, a second one after it is
     too, a third that overlapped the second loses and cancels, and the first's
@@ -873,12 +904,14 @@ Every new entry adds its row to this table, in document order.
     skips the object until then: rgw-go requires the entry's mtime and ETag of
     the head, and radosgw the mtime.
     Through radosgw the first two must be on different gateways, or overlap,
-    as librados keeps one gateway's completions in the order sent; through
-    rgw-go they may be on one, as its completions keep no order
-    (`docs/cgo-limitations.md`, "Bucket index completions to one shard can
-    land out of order"). Met on 2026-12-22 in a spec of 50 writers of one
-    key, 3 to 4% of its runs, and forced step by step in
-    `internal/driver/lost_overwrite_test.go`, on the emulator.
+    as librados keeps one gateway's completions in the order sent. Through one
+    rgw-go an older write is left listed when its completion comes over a
+    second after the others have answered, when three change places on their
+    way to librados, and, for a plain or null entry on a bucket ever versioned,
+    as easily as before, as rgw-go awaits those completions and does not
+    compare them. Met on 2026-12-22 in a spec of 50 writers of one key, and
+    forced step by step in `internal/driver/lost_overwrite_test.go`, on the
+    emulator.
   - It applies to a version's instance entry as to a plain entry:
     `bucket_complete_op` reads either through `read_key_entry`, then runs
     the same check, copy and write-back

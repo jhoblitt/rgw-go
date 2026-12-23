@@ -258,9 +258,9 @@ func (x *indexOp) guardedWrite(ctx context.Context, call func(w *radosclient.Wri
 // https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1811 at v20.2.4):
 // radosgw's unawaited completion reaches the shard first because librados
 // keeps one client's ops to one object in order, and rgw-go's completions
-// keep no order (docs/cgo-limitations.md, "Bucket index completions to one
-// shard can land out of order"; docs/differences.md, "A versioned write
-// awaits its index completion").
+// keep none with a link (docs/cgo-limitations.md, "Bucket index completions
+// to one shard can land out of order"; docs/differences.md, "A versioned
+// write awaits its index completion").
 func (x *indexOp) completeSync(ctx context.Context, ver rgw.EntryVer, m rgw.DirEntryMeta) error {
 	if x.blind() {
 		return nil
@@ -410,7 +410,9 @@ func (x *indexOp) completeDel(ver rgw.EntryVer, removedMtime time.Time) {
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L10485-L10495 at v20.2.4),
 // sent without waiting for it. The class copies that version onto the
 // entry before it writes the cancel back, so the next completion applies
-// at any epoch (tracker #80894), as it does behind radosgw.
+// at any epoch (tracker #80894), as it does behind radosgw. The completion
+// manager gives it a version just below the entry's newest completion when it
+// knows one (entryOrder).
 func (x *indexOp) cancel() {
 	if x.blind() {
 		return

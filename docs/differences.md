@@ -19562,7 +19562,7 @@ rgw-go does the following.
   which reads the instance entry the completion wrote
   ([cls_rgw.cc:1670](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1670),
   [cls_rgw.cc:1811](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1811)). rgw-go's
-  completions reach a shard in no set order (`docs/cgo-limitations.md`,
+  completions keep no order with a link (`docs/cgo-limitations.md`,
   "Bucket index completions to one shard can land out of order"). A link
   that landed first would list the version from its pending instance
   entry, with no size or ETag, and the completion would then reset that
@@ -19621,6 +19621,56 @@ rgw-go does the following.
   in turn either way.
   The driver's versioned PutObject, CopyObject and CompleteMultipartUpload
   await it (`linkVersion`, `internal/driver/put_versioned.go`).
+- **An index completion older than its entry's newest goes as a cancel.**
+  radosgw sends each `bucket_complete_op` without waiting
+  ([rgw_rados.cc:9708-9714](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L9708-L9714),
+  [rgw_rados.cc:10444-10450](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L10444-L10450)),
+  and librados delivers them in that order. rgw-go sends each from a goroutine
+  of its own, and two can change places. The gateway remembers the newest
+  completion of an index entry, by the pool and epoch the class compares, until
+  a second after the entry's last has answered (`entryOrder`,
+  `internal/driver/completion.go`). A completion that is older as it leaves
+  goes as a cancel, and a cancel goes one epoch below the newest, or at
+  radosgw's -1:0 when the gateway remembers none. None waits for another. The
+  completions rgw-go awaits have no part in this: those of a version, those of
+  a key's plain or null entry on a bucket that was ever versioned, and the one
+  that undoes a multipart completion whose upload another request ended. What
+  differs:
+  - A write overtaken before its completion left is never listed. radosgw
+    sends both, and a listing between the two shows the first. The cancel
+    clears its pending op, and removes the entries it names, as the class does
+    for a completion it skips.
+  - The cancel of a failed write or delete goes one epoch below the newest
+    completion the gateway remembers of the entry, where radosgw always sends
+    -1:0.
+  - Behind radosgw an entry can end wrong in two ways, because every completion
+    leaves its own version on it (`docs/ceph-upstream-bugs.md`, "cls_rgw
+    complete_op writes a stale epoch back when it cancels"): an older write is
+    listed in place of the newer one stored, or an older delete removes the
+    entry, and the stored object is neither listed nor counted. The requests
+    of one radosgw do this to each other behind a failed write's cancel. Those
+    of one rgw-go do not, but for:
+    - three completions of one entry that change places in the instant between
+      leaving and librados, which only writes at the very same time can do
+      (`docs/cgo-limitations.md`, "Bucket index completions to one shard can
+      land out of order", has the rate);
+    - a completion that comes over a second after the entry's others have
+      answered, as a multipart completion's can while another request holds its
+      upload ("CompleteMultipartUpload checks its lock again once its head is
+      written");
+    - the awaited completions named above;
+    - a zone that logs its bucket index, below.
+
+    With requests through a second gateway, an rgw-go or a radosgw, both can
+    still happen, as between radosgws.
+  - In a zone that logs its bucket index each completion goes as it is, so
+    there an older write can stay listed after two of one key made in turn. The
+    class logs no cancel
+    ([cls_rgw.cc:1095-1096](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1095-L1096),
+    [cls_rgw.cc:1230-1231](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1230-L1231)),
+    so one in place of a write would hide the write from another zone.
+    Multisite, which such a zone is for, is excluded (`docs/exclusions.md`,
+    "Multisite").
 - **An OLH replay awaits the index completion of each version it
   removes.** radosgw's `apply_olh_log` removes each version its log names
   through the unversioned delete, whose `bucket_complete_op` it sends with
@@ -19643,7 +19693,7 @@ rgw-go does the following.
   ([cls_rgw.cc:1047-1073](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1047-L1073),
   [cls_rgw.cc:1182-1208](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1182-L1208)),
   leaving the instance entry stored as existing and counted in the shard
-  header's stats. rgw-go's completions reach a shard in no set order
+  header's stats. rgw-go's completions keep no order with a clear
   (`docs/cgo-limitations.md`, "Bucket index completions to one shard can
   land out of order"), so its replay sends each removal's DEL completion on
   the reshard-guarded path and waits for the class's answer before its head

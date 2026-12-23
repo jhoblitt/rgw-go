@@ -189,6 +189,7 @@ var _ = Describe("DeleteObject", func() {
 
 	It("completes the delete when the head vanished between the stat and the remove", func(ctx SpecContext) {
 		setup(ctx, denc.Squid)
+		s.ForgetOrdersForTest()
 		var last uint64
 		c.BeforeWrite(testDataPool, "", headOID, func(o *fakerados.Object) {
 			last = o.Version
@@ -207,6 +208,7 @@ var _ = Describe("DeleteObject", func() {
 
 	It("cancels with radosgw's -1:0 and reports the race when the tag changed underneath", func(ctx SpecContext) {
 		setup(ctx, denc.Squid)
+		s.ForgetOrdersForTest()
 		c.BeforeWrite(testDataPool, "", headOID, func(o *fakerados.Object) { o.Xattrs["user.rgw.idtag"] = []byte("tx-racer\x00") })
 		_, err := s.DeleteObject(ctx, rec, key, op.DeleteParams{})
 		Expect(err).To(MatchError(op.ErrConcurrentModification), "ECANCELED; the op answers 204 (rgw_op.cc:5302-5304)")

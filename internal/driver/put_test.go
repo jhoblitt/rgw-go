@@ -391,6 +391,7 @@ var _ = Describe("PutObject", func() {
 		_, err := s.PutObject(ctx, rec, key, strings.NewReader("first"), op.PutParams{Attrs: attrs, Size: 5, Tag: "tx-1"})
 		Expect(err).NotTo(HaveOccurred())
 		settle(s)
+		s.ForgetOrdersForTest()
 		s.SetRandForTest(fixedRand(secondPrefix))
 		writes := 0
 		c.BeforeWrite(testDataPool, "", headOID, func(o *fakerados.Object) {
