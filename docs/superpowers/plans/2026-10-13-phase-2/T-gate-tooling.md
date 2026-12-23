@@ -795,6 +795,28 @@ yes, and the two it has go.
   yes. Registry entries that rest on a run on a stand-in alone are run on a radosgw, or say so.
 - **Depends on:** nothing to plan it. **PRs:** several, by the plan. **Brief:** about 60 lines.
 
+### Task T-13: the benchmark watchdog's specs do not race their own grace
+
+BC-28e's gate met it on 2026-12-23: one full `make check` failed in `hack/bench/seam/internal/seam`
+and nowhere else, on a loaded host.
+
+- **Layer:** test tooling. **Cluster:** no.
+- **Files:** `hack/bench/seam/internal/seam/bench_test.go`.
+- **Why:** the spec "SIGKILLs a client that outlives its container's kill once the grace has passed"
+  (`hack/bench/seam/internal/seam/bench_test.go:153`) gives its run a grace of 300 ms. The grace also
+  bounds the engine's `kill` command, a shell script that records the name it was given. A host that
+  takes longer than 300 ms to start the script kills it before it writes, and the spec, which expects
+  the name, fails. The watchdog did what it should.
+- **Behaviour:** the specs of this file pass whatever the host's load, and a watchdog that does not send
+  the kill, or does not wait out the grace, still fails them.
+- **Decision:** the task's choice between a longer grace for the one spec and a fake engine that needs
+  no process started inside the grace. A retry of the spec is not a fix.
+- **Specs:** the file's own, 200 times over with the host's CPUs busy, with no failure; the two breaks
+  above each fail one.
+- **s3-tests (PP-19):** none: this is test tooling.
+- **Exclusions and registry:** nothing.
+- **Depends on:** nothing. **PR:** one. **Brief:** about 10 lines.
+
 ## Order
 
 The unit starts at once (index, Order 2).
@@ -812,6 +834,7 @@ The unit starts at once (index, Order 2).
 | after its input | T-8 | T-7 |
 | its plan at once, its moves once the owner has seen the plan | T-12, which T-9 and T-10 are folded into | nothing |
 | after its input | T-11 | F24, merged as #759 |
+| any time | T-13 | nothing |
 | last | T-gate (a), (b), (c) | every task of every unit |
 
 The cluster tasks share the plan's one-at-a-time slot with every unit's.
