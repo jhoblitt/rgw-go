@@ -3068,6 +3068,10 @@ Mechanism only:
        added later is refused until it decides. The write is held to the head as read by the
        head write's guard, so a lock attr written after the read refuses it; a head the guard
        does not cover is the implementer's to show held, or to hold, as in Behaviour 2.
+       V44 refuses a lock written after a write's first head read when it sends the head write
+       again. It leaves two cases to this side: a lock already on the head at that first read,
+       and one written after it on a head without `user.rgw.idtag`, whose head write compares
+       nothing (`tagGuarded`, `internal/driver/headwrite.go`); both are written over with 200.
      - The op decides, on bucket state at least as new as the attr, as Behaviour 1 has it:
        - on a record with object lock whose versioning is not enabled, the lock is judged on
          the head as read, as a delete naming no version judges it, and a write takes no
@@ -5075,6 +5079,125 @@ releases, against the emulator.
 - **Depends on:** V43, merged; after V45, which changes `olh.go` and the same specs. **PR:** one.
   **Brief:** about 25 lines.
 
+### Task V47: a copy of a short object onto itself lands old bytes over a newer write
+
+V44's author found it for a source in another storage class; its review found that every object without
+a tail is copied so, and ran both on main (88a00c53a9d) on the emulator.
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `internal/driver/copy.go` (`CopyObject`, `copyData`), `internal/driver/copy_test.go`,
+  `internal/driver/lost_overwrite_schedule_test.go`; `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
+- **Why:**
+  - A copy of a key onto itself with `x-amz-metadata-directive: REPLACE` is how a client changes an object's
+    metadata. One that shares its tails writes its head only over the head it read (`shareTails`, `expect`).
+    One that streams its data passes no `expect`: an object with no tail, so any object that fits its head,
+    4 MiB by default, one whose tails lie under another storage class or pool, and one whose head is larger
+    than a chunk.
+  - A PutObject that begins and ends while such a copy runs answers 200, and the copy then writes the old
+    bytes over it and answers 200. A DeleteObject there answers 204, and the copy brings the object back.
+    With tails shared, the same two schedules answer 409 and 404 and keep the newer state.
+  - No race of single ops is needed: the window is the whole copy, from its read of the source to its head write.
+  - radosgw guards neither form on the head it read; for a copy that shares tails that is in the registry
+    already, and for one that streams it is by reading.
+- **Decision:** a copy onto itself that streams is held to the head it read, as one that shares its tails is.
+  Reason: which of the two a copy takes follows from the object's size and class, which the client does not see.
+  Rejected: trying again from a fresh read, since the request named the source as it read it, and its
+  copy-source conditions were judged on that.
+- **Behaviour:**
+  1. A copy onto itself whose head was replaced since it was read answers 409 ConcurrentModification, one whose
+     head is gone 404 NoSuchKey; neither writes a head, and the tails it stored are freed. One whose head write's
+     outcome is unknown keeps them.
+  2. One whose head only an attribute write or a fence changed answers as the form that shares tails does.
+  3. It costs no more ops than now: `expect` spares the exclusive create and the second head read.
+  4. It takes the request's own default retention, which a transition, the other user of `expect` with streamed
+     data, does not (`keepLock`).
+  5. "Onto itself" is judged as `shareTails` judges it, on the version the source's OLH was followed to. A copy
+     of a named current version to the null version of its key is no such copy.
+- **Seams:** none new; `streamWrite.expect` exists.
+- **Specs:** on both releases and the three bucket kinds: a PUT and a DELETE during the copy, for a short object,
+  one in another storage class, and one that shares tails; an attribute write there; the ops of an undisturbed
+  copy. The schedule spec of V44 then judges a streamed copy onto itself as a rewrite, not as a write of data.
+- **s3-tests (PP-19):** none: the race needs steps held apart.
+- **Exclusions and registry:** `docs/differences.md`, "A copy onto itself is guarded on the head it read", says
+  which copies stream; radosgw's form joins the registry entry on its copy onto itself.
+- **Depends on:** V44, merged. **PR:** one. **Brief:** about 20 lines.
+
+### Task V48: a completion that loses to another write leaves its parts behind
+
+Known since phase 1 (`docs/ceph-upstream-bugs.md`, "A CompleteMultipartUpload that loses its head write's race
+leaks its parts"), on main, and left open by V44. No task carried it.
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `internal/driver/mp_complete.go` (`completeLocked`, `retireUpload`), `internal/driver/mp_complete_test.go`,
+  `internal/driver/lost_overwrite_test.go`; `docs/ceph-upstream-bugs.md`, `docs/differences.md`.
+- **Security boundary:** yes: it queues stored data for removal. Adversarial review applies (PP-14).
+- **Why:** a completion whose head write another write's data refuses answers 200, and its upload is retired with
+  the parts' index entries. No head, upload, index entry or GC entry then names the parts, so a client that races
+  writes of a key against completions fills the pool with bytes no quota counts. The parts are kept on purpose:
+  the write that won may be another completion of the same upload, whose head names them.
+- **Decision:** the completion queues its parts for the GC when the head it lost to, as `writeMeta` read it after
+  the refusal, does not name them, and keeps them when it does. Reason: V44 reads that head and already tells the
+  two apart (`completedUpload`), so no op is added. A head that shares the parts by a copy holds references of its
+  own, which the GC respects. Rejected: queuing them always, which destroys the other completion's object.
+- **Behaviour:**
+  1. After a completion that lost to other data, no data object is left that nothing names.
+  2. One that lost to another completion of its upload queues nothing that completion's head names, and one that
+     lost to a head it could not read or judge queues nothing. A completion whose head read fails after a refusal
+     answers that its outcome is unknown (V44) and keeps its upload's record and parts, as after a timeout.
+  3. A completion lost on `If-None-Match: *` or on a condition naming an ETag keeps its upload and its parts.
+  4. The parts are queued only while the completion still holds the upload's lock.
+- **Seams:** `headResult` says whether the head that won names the write's data.
+- **Specs:** on both releases: a PUT, a copy and another upload's completion there; another completion of the same
+  upload there; a copy of the winner's object. V44's specs drop their exception for CompleteMultipartUpload.
+- **s3-tests (PP-19):** none: the race needs steps held apart.
+- **Exclusions and registry:** the registry entry's rgw-go line; a new difference.
+- **Depends on:** V44, merged; V43 for `completeLocked`, whose text it changes. **PR:** one. **Brief:** about 20 lines.
+
+### Task V49: an acknowledged null write is in no listing when a delete of the null version clears the key's OLH
+
+V44's author found it and V44's review reproduced it on main (88a00c53a9d), on V44 and on V44 merged with V43
+(5602ded65d6), on both releases, on the emulator. It is not V45 (two replays of one removal), nor V46 (a version
+listed over no data).
+
+- **Layer:** driver. **Cluster:** no; one run on a disposable cluster would confirm the class's side.
+- **Files:** `internal/driver/olh_head.go` (`clearOLHHead`), `internal/driver/olh_index.go` (its clear),
+  `internal/driver/headwrite.go` (`completePlain`, `meetsStrandedOLH`), specs; `docs/differences.md`,
+  `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
+- **Why:**
+  - **The schedule,** on a suspended bucket whose key is a plain object. A PutObject prepares its ADD on the plain
+    entry. A DELETE of `versionId=null` unlinks: the class turns the plain entry, the ADD with it, into the null
+    version's own behind a version marker. The delete removes the head. The PutObject's head write creates the head
+    anew, a plain object without OLH attrs, so it links nothing; its completion lands on the entry behind the marker,
+    and it answers 200. The delete then clears the key's OLH from the index, the marker with it
+    (`bucket_clear_olh`), and nothing names the entry any more.
+  - **The end state:** the PutObject answered 200 and a GET serves its data, but no listing shows the key, so
+    lifecycle, a bucket delete's emptiness check and a client that lists all miss it.
+  - **How often:** in random schedules of two to five requests, 21 of 4,000 on main and 8 of 4,000 on V44, all of
+    this kind of key. V44 mends the form in which the write's own attempt is refused (`indexOp.renew`); here nothing
+    is refused.
+  - radosgw's delete sends the same ops in the same order; by reading, not reproduced.
+- **Decision:** the task's first step chooses between two, by what the class allows. Preferred: the delete clears the
+  OLH only while the null version's entry is still the one its removal left, compared in the clear's op, and leaves
+  the marker otherwise. Else: a plain write on a bucket whose versioning was set, once completed, checks that its entry
+  is reachable, and lists it if not. Reason for the first: it costs the common write no op, and a marker left standing
+  hides nothing. Rejected: a check on every write without measuring what it costs.
+- **Behaviour:**
+  1. No schedule of rgw-go's null writes, deletes of `null` and GETs leaves stored null data in no listing, whatever
+     the key was before.
+  2. A PutObject that lands during the delete is listed once both have answered, and the delete answers 204.
+  3. An OLH entry a delete leaves standing is cleared by the key's next delete, and blocks no bucket delete.
+  4. The op counts of a write and of a delete that nothing races are unchanged.
+- **Seams:** none new.
+- **Specs:** on both releases: the schedule above for PutObject, CopyObject and CompleteMultipartUpload, the clear held
+  back; the same with a GET doing the clear. V44's random schedule, whose oracle skips the index of a versioned key
+  that was deleted (`cleared`), judges it from then on: 6000 seeds with nothing unlisted.
+- **s3-tests (PP-19):** none: the race needs steps held apart.
+- **Exclusions and registry:** a registry entry for radosgw's form; `docs/differences.md` says what rgw-go does.
+- **Depends on:** V44 and V45, merged: V45 changes the removal's completion just before this clear. **PR:** one.
+  **Brief:** about 25 lines.
+
 ## Order
 
 At most three implementers at once. A wave starts when the tasks it depends on have merged;
@@ -5100,7 +5223,9 @@ recordings land one at a time through the controller.
 | late | V36 | V25 merged |
 | after V32 | V41, then V38, then V37, then V39; V42 beside them | V32 merged, whose refusal, purge-scoped reference and differences entry the four change |
 | after V33 | V40, V43 | V33 merged; V43 also V32, whose completion reads the current version for a replay V43 found it still needs |
-| after V43 | V45, then V46; V44 at once, waiting on nothing | V43 merged, whose guarded completion V45 extends and whose schedules V46 uses; V46 changes `internal/driver/olh.go` as V45 does; V44 mends a write lost on main |
+| after V43 | V44 at once, right behind V43; then V45, then V46 | V43 merged, whose guarded completion V45 extends and whose schedules V46 uses; V46 changes `internal/driver/olh.go` as V45 does; V44 mends a write lost on main |
+| after V44 | V47; V48 | V44 merged, whose judged refusals both use; V48 also V43, whose `completeLocked` it changes |
+| after V45 | V49 | V44 and V45 merged: V45 changes the removal's completion just before the clear V49 guards |
 
 - V41, V38 and V37 all change the purge (`internal/driver/purge.go`) and the reference form V32
   leaves, so they merge one after the other in that order: V41 settles where the reference may be

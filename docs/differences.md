@@ -9259,21 +9259,11 @@ differ, rgw-go does the following.
     not either, so the fence does not refuse it, where it does refuse that
     head's remover;
     a conditional attribute write and a delete given its expected state
-    answer 409; a PutObject, CopyObject or CompleteMultipartUpload without
-    conditions, or one with `If-Match: *`, whose head
-    write compares the tag it read, answers 200 with its data dropped and
-    the version left as it was, as such a write racing an attribute write
-    does on radosgw
-    ([rgw_rados.cc:3401-3423](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L3401-L3423),
-    [rgw_rados.cc:3522-3544](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3522-L3544)),
-    though here no client's write won. The removal such a pass carries out
-    (above) does more to a PutObject or CopyObject that read the head before
-    it: the emptied head carries no tag, the compare is refused as well, and
-    the write answers 200 with nothing of the null version stored, the data
-    it would have replaced gone too. A GET's replay of the removal in that
-    round trip does the same. A first completion is spared by the read of the
-    current version it makes beforehand, whose replay leaves the pass no
-    removal to carry out; and a CompleteMultipartUpload retry of a version an earlier
+    answer 409; a radosgw's PutObject, CopyObject or CompleteMultipartUpload
+    over the null version answers 200 with its data dropped, where rgw-go's
+    sends its head write again (entry "An overwrite is not lost to a change
+    that leaves the old object's data"); and a CompleteMultipartUpload retry
+    of a version an earlier
     completion of that upload recorded answers NoSuchUpload for good, since
     the write tag that completion froze on the upload's meta object is no
     longer the head's and no retry refreshes it. The upload's abort is then
@@ -14209,6 +14199,109 @@ does the following.
   rgw-go also answers success (a copy onto itself excepted) and drops
   them, as `done_ret` would and as the upstream fix in review,
   [ceph/ceph#72098](https://github.com/ceph/ceph/pull/72098), does.
+- **An overwrite is not lost to a change that leaves the old object's
+  data.** An unconditional PutObject, CopyObject or CompleteMultipartUpload
+  reads the head it overwrites and compares its write tag in the head write.
+  radosgw takes a refusal of that write for another writer's win: it cancels
+  the index entry and answers success, with the write's data dropped, and a
+  write with `If-Match: *` likewise
+  ([rgw_rados.cc:3401-3435](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L3401-L3435),
+  [rgw_rados.cc:3522-3556](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3522-L3556)).
+  But a tagging, ACL, retention or legal hold write of the old object gives
+  its head a fresh write tag too
+  ([rgw_rados.cc:6850-6862](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6850-L6862),
+  [rgw_rados.cc:7464-7476](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7464-L7476)),
+  so one that lands between the overwrite's read and its head write has the
+  overwrite answered 200 while the old object stays
+  (`docs/ceph-upstream-bugs.md`, "[radosgw answers 200 to an overwrite it
+  dropped for an attribute write of the old
+  object](ceph-upstream-bugs.md#radosgw-answers-200-to-an-overwrite-it-dropped-for-an-attribute-write-of-the-old-object)").
+  A key's first OLH modification moves the tag the same way, and so does the
+  fence of rgw-go's own readers (entry "Lifecycle and a bucket delete list
+  again a version a replay left unlisted").
+  - rgw-go reads the head again after such a refusal and gives radosgw's
+    answer only when the head holds data another write put there
+    (`writeMeta`, `replacedData`, `internal/driver/headwrite.go`). Otherwise
+    it sends the head write again, compared with the head it just read, under
+    the index entry already prepared; on a bucket whose versioning was set it
+    prepares that entry anew, as a delete of the null version may have taken
+    it. The new object carries its own attrs,
+    never the tags or the ACL the old one was just given. `If-Match: *` is
+    checked again, so a key removed meanwhile fails it. After 100 attempts the
+    write answers 503 SlowDown and its data is freed, and a completion keeps
+    its upload, which the client can complete again. A write nothing refuses
+    costs no RADOS op more.
+  - The data is still the old object's while the head keeps its mtime or its
+    ETag, or, on a head without an ETag, its manifest. An mtime counts
+    nanoseconds and each write of data has its own; a lifecycle transition,
+    `radosgw-admin object rewrite` and a Tentacle cloud restore store the old
+    data anew under the old one. The restore changes the ETag, which it takes
+    from the remote's response as received
+    ([rgw_lc_tier.cc:252](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_lc_tier.cc#L252)),
+    and v19.2.7's cloud transition the mtime, so neither tells alone. The
+    `user.rgw.tail_tag` does not: all of these draw a new one, and a Tentacle
+    radosgw's bucket log has none.
+  - Another client's write of the old object's very bytes is not told from a
+    copy of the object onto itself: the overwrite lands after it, as if it had
+    read the head a moment later, and frees its tails. When those bytes are the
+    overwrite's own too, it takes the other write for the winner and answers
+    200, as radosgw does, so that many writers of one content send their heads
+    no more often than writers of different ones.
+  - An object locked since the write first read it is not written over: a write
+    on a bucket record from before versioning and object lock were enabled, or
+    on a suspended bucket's, replaces the null version in place, and would take
+    a legal hold or a retention put there meanwhile with the data. The write
+    answers 403 AccessDenied, as a delete the lock refuses does, or, when its
+    bucket record has no object lock, 503 SlowDown, and the next attempt reads
+    the current record. It names no governance bypass, so a GOVERNANCE
+    retention refuses it too. radosgw's compare refuses such a write as well,
+    and answers 200 with its data dropped. A lock already there at the write's
+    first read stops neither gateway. Nor does one set meanwhile on a head
+    without `user.rgw.idtag`: neither gateway compares anything over such a
+    head, so the write takes the lock with the data and answers 200.
+  - A head removed since the read, or left an OLH head without data, holds no
+    other write's data either, so the overwrite lands, where radosgw answers
+    200 with nothing stored. A delete that did it overlapped the write, so a
+    client can see either order, and the removal may be another's, of the
+    object the write replaces: lifecycle's, or a replay's of what a delete
+    logged before it stopped. When the head write itself landed, a delete took
+    its object, and the OSD then runs the write a second time, that run is
+    refused over a head without data and rgw-go stores the key again, its tails
+    already queued for the GC by the delete; radosgw leaves the key deleted. An
+    OSD answers a resent op from its PG log, so that takes more writes to the
+    PG than the log tracks (`osd_pg_log_dups_tracked`, 3000) before the resend.
+  - A radosgw's AppendObject keeps the old bytes under a new tail tag, ETag
+    and manifest, so an overwrite one races is judged as radosgw judges it.
+    rgw-go serves no AppendObject.
+  - A condition naming an ETag is judged again the same way, where radosgw
+    answers an error though the ETag still stands; over another write's data
+    it answers 409 ConcurrentModification. `If-None-Match: *` compares no tag
+    and keeps its 412.
+  - A head write whose outcome is unknown is not sent again and answers 408
+    RequestTimeout. So does one that finds its own head there, as an OSD that
+    ran its op twice leaves it, and one refused where the head then cannot be
+    read, which may be the same case. All keep the write's tails, which the
+    head may name, where radosgw deletes them after a read that fails with
+    anything but a timeout. A completion keeps its upload and the record of its
+    attempt, so one sent again finishes the first if its head is there and
+    answers NoSuchUpload if not; the parts stay until the upload is aborted.
+    radosgw answers 500 to a completion whose head read fails with EIO, say,
+    and the one sent again succeeds, but it may free live tails, the first
+    one's head having landed. A completion that finds the head another
+    completion of its upload wrote leaves it, since both name the same parts. A
+    copy that shares its own tails and a lifecycle transition, which rewrite
+    the very head they read, stay refused.
+  - The fix open upstream,
+    [ceph/ceph#74317](https://github.com/ceph/ceph/pull/74317), orders the two
+    by mtime instead, a head older than the write being no winner. rgw-go only
+    asks whether the mtime is the same and never which is older: an overwrite
+    whose gateway's clock runs behind would still be dropped, and v19.2.7's
+    cloud transition stamps the old data anew. It also stops after three
+    retries, where rgw-go's bound is the one its other guarded loops have: a
+    client that changes an object's attributes in a loop makes three refusals
+    in a row likely enough to meet.
+  - On a mixed fleet a radosgw's own overwrite still loses to an attribute
+    write or a fence made through rgw-go, and is answered 200.
 - **A copy onto itself is guarded on the head it read.** A copy of an
   object onto itself keeps the object's tails and writes its manifest back
   under a new head. radosgw writes that head as any other: an exclusive

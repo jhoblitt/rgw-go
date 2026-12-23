@@ -881,6 +881,7 @@ var _ = Describe("a versioned PutObject", func() {
 			suspend()
 			mustPut(ctx, "", "mid")
 			ac.set(onFirstMatching(writesData, func(send sendFunc) (uint64, error) {
+				clock.Add(1)
 				_, err := put(ctx, "", "other", op.PutParams{Tag: "tag-other"})
 				Expect(err).NotTo(HaveOccurred())
 				return send()
