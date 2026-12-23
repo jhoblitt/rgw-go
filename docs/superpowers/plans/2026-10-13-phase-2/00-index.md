@@ -1593,6 +1593,11 @@ Found by S20's review on 2026-12-22, on main, and numbered here (PP-12).
      a version under its own id, by a tagged one between the check and the delete, on the
      emulator, and both ops removed it. A change of the tags alone in that window counts too.
      Severity low: who may replace a plain object can already destroy it.
+     One exception, ruled on 2026-12-23 after the task's review: on a versioned bucket, tags set
+     once the delete has unlinked the version in the index are not seen when another request, a GET
+     among them, replays the key's OLH log before the delete does. The tagging answers 200, the
+     delete 204, and the version is gone. The delete was allowed when it was judged, and the
+     replaying request cannot judge its policies.
   5. Every other delete is unchanged, one naming `null` included, and one whose policies name no
      tag sends the ops it sends today.
 - **Specs:** each op, on both releases: tags on the null version alone, on the current one alone,
