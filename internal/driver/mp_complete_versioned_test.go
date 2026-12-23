@@ -1516,8 +1516,7 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 			// comparesEntry matches a write op that compares an omap value.
 			comparesEntry := func(w *radosclient.WriteOp) bool {
 				return slices.ContainsFunc(w.Steps(), func(st radosclient.Step) bool {
-					_, ok := st.(*radosclient.OmapCmpStep)
-					return ok
+					return comparesEntry(st)
 				})
 			}
 			// linkedKept checks that c1 is linked and current with its head, and

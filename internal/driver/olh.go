@@ -341,6 +341,7 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 		}
 		return err
 	}
+	lost := false
 	inited := p.Inited
 	// beforeInit ends an attempt that sent no init. Every earlier attempt
 	// ended before its link or on the class's refusal of it, so no link of
@@ -400,7 +401,20 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 				return unlinked(fmt.Errorf("linking %s: %w", what, err))
 			}
 		}
+		f.hasOLH = !lost && p.Relink == nil && olhApplied(head)
 		err = idx.linkOLH(after, head, key, opTag, f)
+		if f.hasOLH && errors.Is(err, radosclient.ErrCanceled) {
+			l := s.healOLH(ctx, idx, head, opTag, "")
+			lost = l.lost
+			if l.healed {
+				s.olhCancelModification(after, head, opTag)
+				continue
+			}
+			if lost {
+				f.hasOLH = false
+				err = idx.linkOLH(after, head, key, opTag, f)
+			}
+		}
 		if err == nil {
 			if a.check != nil && !s.stopsAfterLink() {
 				if cerr := s.checkOLHLink(ctx, idx, key, a.check, p.SkipUpdate); cerr != nil {
@@ -412,7 +426,7 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 			if p.DeleteMarker && key.Instance == "" && p.Relink == nil && holdsNullData(head) {
 				rm = loggedRemoval(key, head, expect)
 			}
-			return s.finishOLHModification(ctx, idx, head, opTag, p.SkipUpdate, expect, rm)
+			return s.finishOLHModification(ctx, idx, head, opTag, p.SkipUpdate, p.Relink == nil, expect, rm)
 		}
 		if !outcomeUnknown(err) {
 			s.olhCancelModification(after, head, opTag)
@@ -559,6 +573,8 @@ func (s *Store) unlinkVersion(ctx context.Context, rec *op.BucketRecord, key met
 		held = append(held, rgw.BIEntry{Type: rgw.BIIndexInstance, Idx: rgw.InstanceIndexKey(versionKey(olhHeadKey(key)), true)})
 	}
 	cmp := p.MarkerCmp
+	f.hasOLH = key.Instance != "" && p.OLH == nil
+	lost := false
 	for range olhAttempts {
 		f.cmps = held
 		if cmp != nil {
@@ -584,6 +600,22 @@ func (s *Store) unlinkVersion(ctx context.Context, rec *op.BucketRecord, key met
 			return unlinkNotSent, nil, unlinkError(what, err)
 		}
 		err = idx.unlinkInstance(ctx, head, key, opTag, f)
+		if f.hasOLH && errors.Is(err, radosclient.ErrCanceled) {
+			l := s.healOLH(ctx, idx, head, opTag, key.Instance)
+			switch {
+			case l.healed, errors.Is(l.err, radosclient.ErrCanceled):
+				s.olhCancelModification(ctx, head, opTag)
+				continue
+			case l.err != nil:
+				if !outcomeUnknown(l.err) {
+					s.olhCancelModification(ctx, head, opTag)
+				}
+				return unlinkNotSent, nil, fmt.Errorf("unlinking %s, whose name's olh entry may be lost: %w", what, l.err)
+			case l.lost:
+				f.hasOLH, lost = false, true
+				err = idx.unlinkInstance(ctx, head, key, opTag, f)
+			}
+		}
 		if err == nil {
 			expect := p.ExpectTag
 			var rm *olhRemoval
@@ -593,7 +625,11 @@ func (s *Store) unlinkVersion(ctx context.Context, rec *op.BucketRecord, key met
 				}
 				rm = loggedRemoval(key, head, expect)
 			}
-			return unlinkLanded, slices.Clone(head.Attrs[meta.AttrOLHIDTag]), s.finishOLHModification(ctx, idx, head, opTag, p.SkipUpdate, expect, rm)
+			err = s.finishOLHModification(ctx, idx, head, opTag, p.SkipUpdate, false, expect, rm)
+			if err == nil && lost && !p.Marker && !p.SkipUpdate {
+				err = s.stillStored(ctx, rec, key)
+			}
+			return unlinkLanded, slices.Clone(head.Attrs[meta.AttrOLHIDTag]), err
 		}
 		unknown := outcomeUnknown(err)
 		if !unknown {
@@ -630,6 +666,21 @@ func (s *Store) unlinkVersion(ctx context.Context, rec *op.BucketRecord, key met
 		return unlinkNotSent, nil, fmt.Errorf("%w: unlinking %s: every one of %d attempts was refused, its compare of the null delete marker among the guards", op.ErrConcurrentModification, what, olhAttempts)
 	}
 	return unlinkNotSent, nil, fmt.Errorf("%w: unlinking %s: every one of %d attempts lost to another writer", op.ErrUnknown, what, olhAttempts)
+}
+
+// stillStored fails a delete of key's version whose unlink found the name's
+// OLH entry lost, and its replay then kept the version, one it could not tell
+// from a version listed again: errKeptStored, which S3 answers 204, as a
+// delete that lost a race (op.DeleteObject).
+func (s *Store) stillStored(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) error {
+	stored, err := s.versionStored(ctx, rec, key)
+	switch {
+	case err != nil:
+		return fmt.Errorf("reading the head of %s again after its unlink: %w", versionName(rec, key), err)
+	case stored:
+		return fmt.Errorf("%s: %w", versionName(rec, key), errKeptStored)
+	}
+	return nil
 }
 
 // unlinkError is an unlink's failure, NoSuchKey for an ENOENT.
@@ -688,13 +739,20 @@ func unlinkError(what string, err error) error {
 // then overtakes that head op and trims the removal, the writer's later
 // passes find nothing of its own, and a relist may have listed the version
 // first and taken that record (heldNewer) before the check reads it.
-func (s *Store) finishOLHModification(ctx context.Context, idx *bucketOLHIndex, head *op.ObjectState, opTag string, skip bool, expectTag []byte, rm *olhRemoval) error {
+//
+// With heal, set for a link, a replay that finds the log gone looks whether a
+// clear took the link with it, and repairs the name (healOLH).
+func (s *Store) finishOLHModification(ctx context.Context, idx *bucketOLHIndex, head *op.ObjectState, opTag string, skip, heal bool, expectTag []byte, rm *olhRemoval) error {
 	if skip || s.stopsAfterLink() {
 		return nil
 	}
 	ctx = context.WithoutCancel(ctx)
 	r := olhReplay{opTag: opTag, expectTag: expectTag}
-	if err := s.replayAndCheck(ctx, idx, head, &r, rm); err != nil || len(r.ownRefused) == 0 {
+	err := s.replayAndCheck(ctx, idx, head, &r, rm)
+	if heal && r.logGone {
+		s.healOLH(ctx, idx, head, "", "")
+	}
+	if err != nil || len(r.ownRefused) == 0 {
 		return err
 	}
 	return s.ownRefusal(ctx, idx.x.rec, r.ownRefused)
@@ -791,6 +849,8 @@ func (s *Store) updateOLH(ctx context.Context, rec *op.BucketRecord, head *op.Ob
 // pass's head op has landed, and raced once another writer's guard has
 // refused one. ownRefused names the versions whose removal under opTag
 // expectTag refused in any pass, whether or not that pass's head op landed.
+// logGone is set when the class refused a read of the log, the name's OLH
+// entry gone or another OLH's.
 type olhReplay struct {
 	opTag      string
 	expectTag  []byte
@@ -799,6 +859,7 @@ type olhReplay struct {
 	applied    bool
 	raced      bool
 	ownRefused []meta.ObjKey
+	logGone    bool
 }
 
 // replayOLH replays head's pending log through idx, the index of head's
@@ -892,6 +953,7 @@ func (s *Store) replayPass(ctx context.Context, idx *bucketOLHIndex, cur *op.Obj
 	for {
 		ret, err := idx.readLog(ctx, cur, marker)
 		if err != nil {
+			r.logGone = r.logGone || errors.Is(err, radosclient.ErrCanceled)
 			return refused, false, err
 		}
 		if r.opTag != "" && logHolds(ret.Log, r.opTag) {
@@ -1210,6 +1272,11 @@ func (b *bucketOLHIndex) pruneUnlisted(ctx context.Context, keys []meta.ObjKey) 
 // pass and sends it back to a fresh read of the log (applyOLHLog): a prepare
 // sent then would follow a relist's give-way that found the log without the
 // removal, and land in the window above.
+//
+// A version the log names whose list entry is one a lost OLH entry left
+// behind (staleListing) was unlinked and not listed again: its removal goes
+// on, the prepare comparing the entries that decision was made on, and the list
+// entry stays, as after radosgw's removal. A prepare refused decides again.
 func (b *bucketOLHIndex) removeVersion(ctx context.Context, key meta.ObjKey, expectTag []byte, keepLocked, logged bool) error {
 	if err := b.ofName(key); err != nil {
 		return err
@@ -1217,6 +1284,7 @@ func (b *bucketOLHIndex) removeVersion(ctx context.Context, key meta.ObjKey, exp
 	s, rec := b.x.s, b.x.rec
 	lost := 0
 	deadline := removalDeadlineOf(ctx)
+	var stale []rgw.BIEntry
 	for {
 		if lost > 0 && logged {
 			held, herr := b.logsRemoval(ctx, key)
@@ -1269,7 +1337,7 @@ func (b *bucketOLHIndex) removeVersion(ctx context.Context, key meta.ObjKey, exp
 			// refused as any other is.
 			w.CmpXattr(meta.AttrIDTag, radosclient.CmpEQ, st.Attrs[meta.AttrIDTag])
 		}
-		cmps, err := b.removalCmps(ctx, key)
+		cmps, err := b.removalCmps(ctx, key, stale)
 		if err != nil {
 			return err
 		}
@@ -1280,12 +1348,18 @@ func (b *bucketOLHIndex) removeVersion(ctx context.Context, key meta.ObjKey, exp
 		err = s.removeHeadFlagged(ctx, rec, key, "", st, w, true, headRemoval{bilogFlags: flags, await: true, cmps: cmps})
 		switch {
 		case errors.Is(err, errRemovalEntryMoved):
+			stale = nil
 			listed, lerr := b.dataListed(ctx, key)
 			switch {
 			case lerr != nil:
 				return fmt.Errorf("reading the index entries of %s again after its removal was refused: %w", versionName(rec, key), lerr)
 			case listed:
-				return fmt.Errorf("%s: %w", versionName(rec, key), errRemovalRelisted)
+				if stale, lerr = b.staleListing(ctx, key, logged); lerr != nil {
+					return fmt.Errorf("reading the index entries of %s again after its removal was refused: %w", versionName(rec, key), lerr)
+				}
+				if stale == nil {
+					return fmt.Errorf("%s: %w", versionName(rec, key), errRemovalRelisted)
+				}
 			}
 			lost++
 			now := s.now()
@@ -1402,11 +1476,52 @@ func listsData(en rgw.DirEntry) bool {
 	return en.Flags&rgw.FlagVer != 0 && en.Flags&rgw.FlagDeleteMarker == 0
 }
 
+// staleListing decides whether the list entry of key, a named version a
+// logged removal found listed, is one the unlink left behind and not one a
+// later link wrote, and answers the entries that prove it, the version's and
+// the name's OLH entry, or none when they do not. An unlink that finds the name's OLH
+// entry gone, a clear_olh having taken it (healOLH), makes the entry again at
+// epoch 2 and looks for the version's list entry at epoch 1, so the version
+// stays listed at its own epoch
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1903-L1914 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2050-L2061 at v20.2.4).
+// No link lists a version above the epoch it leaves the OLH entry at, and one
+// that makes a version current leaves the entry naming it, so a version
+// listed above that epoch, or beside an entry that names none, was listed
+// before the entry was made.
+//
+// The removal compares both: a link at the epoch the version is listed at, as
+// a lifecycle transition's is
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L1515-L1516 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L1561-L1562 at v20.2.4),
+// writes the version's entry as it was and changes the OLH entry alone.
+func (b *bucketOLHIndex) staleListing(ctx context.Context, key meta.ObjKey, logged bool) ([]rgw.BIEntry, error) {
+	if !logged || key.Instance == "" {
+		return nil, nil
+	}
+	en, inst, err := b.dataEntry(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	olh, entry, err := b.getOLHBI(ctx, &op.ObjectState{Bucket: b.x.rec, Key: olhHeadKey(key)})
+	switch {
+	case errors.Is(err, radosclient.ErrNotFound):
+		return nil, nil
+	case err != nil:
+		return nil, err
+	case olh.Exists && en.VersionedEpoch <= olh.Epoch:
+		return nil, nil
+	}
+	return []rgw.BIEntry{inst, entry}, nil
+}
+
 // removalCmps is what the prepare of key's removal compares: the version's
 // data entry as dataEntry reads it now and, when that entry names a list
 // entry, the list entry the class keys at its versioned_epoch
-// (get_list_index_key) as absent. A version with no data entry, or whose
-// entry is a delete marker's, gets no compare. A link of its data needs the
+// (get_list_index_key) as absent; or stale, when staleListing answered any,
+// not read again, since a link that landed after that decision is what they
+// refuse. A version with no data entry, or whose entry is a delete marker's,
+// gets no compare. A link of its data needs the
 // entry, so none lands before the prepare; but the prepare itself writes a
 // placeholder entry, not existing, under its pending tag
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L847-L875 at v19.2.7,
@@ -1415,7 +1530,10 @@ func listsData(en rgw.DirEntry) bool {
 // window between a removal's prepare and its completion; rgw-go's linkers
 // give way to an entry that does not exist, and wait for a pending DEL
 // (linkEntry).
-func (b *bucketOLHIndex) removalCmps(ctx context.Context, key meta.ObjKey) ([]rgw.BIEntry, error) {
+func (b *bucketOLHIndex) removalCmps(ctx context.Context, key meta.ObjKey, stale []rgw.BIEntry) ([]rgw.BIEntry, error) {
+	if stale != nil {
+		return stale, nil
+	}
 	en, bi, err := b.dataEntry(ctx, key)
 	switch {
 	case errors.Is(err, radosclient.ErrNotFound):
@@ -1552,9 +1670,10 @@ func (s *Store) unlistedVersion(ctx context.Context, rec *op.BucketRecord, key m
 }
 
 // errKeptStored marks a removal that its writer's check found still stored
-// after another replay kept or refused it: the delete removed nothing it
-// meant to, so it is not acknowledged, and answers ConcurrentModification
-// as keptUnderLock does.
+// after another replay kept or refused it. The driver answers
+// ConcurrentModification, as keptUnderLock does, and op.DeleteObject turns
+// that into S3's 204, as radosgw answers a delete that lost a race, though the
+// version stayed.
 var errKeptStored = fmt.Errorf("%w: another replay kept the version's removal, and the version is still stored", op.ErrConcurrentModification)
 
 // checkRemoval finishes rm, the removal a writer's link or unlink logged

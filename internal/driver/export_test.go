@@ -2,10 +2,13 @@ package driver
 
 import (
 	"context"
+	"errors"
 	"hash"
 	"io"
 	"log/slog"
+	"maps"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -986,4 +989,52 @@ func (s *Store) CopyDataForTest(ctx context.Context, src *op.ObjectState, dst *o
 		mtime = src.Mtime
 	}
 	return s.copyData(ctx, src, dst, dstKey, storageClass, attrs, mtime, 0, nil, raw)
+}
+
+// HealOLHForTest is healOLH as a read that found nothing runs it: whether
+// the key's OLH entry was lost, and whether it was repaired.
+func (s *Store) HealOLHForTest(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (lost, healed bool) {
+	l := s.healOLH(ctx, s.newOLHIndex(rec, key), &op.ObjectState{Bucket: rec, Key: key}, "", "")
+	return l.lost, l.healed
+}
+
+// ClearOLHIndexForTest is the index half of radosgw's clear_olh of key's
+// name, which radosgw also sends after a head removal that failed.
+func (s *Store) ClearOLHIndexForTest(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) error {
+	head, err := s.readOLHHead(ctx, rec, olhHeadKey(key))
+	if err != nil {
+		return err
+	}
+	return s.newOLHIndex(rec, key).clear(ctx, head)
+}
+
+// DropLeftoversForTest removes what radosgw's delete of a version whose OLH
+// entry was lost leaves behind: the list entries of key's name, which no
+// request removes, and its OLH head, which the pending attr of the version's
+// writer keeps.
+func (s *Store) DropLeftoversForTest(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) error {
+	ref, err := s.headRef(ctx, rec, olhHeadKey(key))
+	if err != nil {
+		return err
+	}
+	rm := radosclient.NewWriteOp()
+	rm.Remove()
+	if _, err := ref.pool.Write(ctx, ref.oid, rm, radosclient.OpFlagNone); err != nil && !errors.Is(err, radosclient.ErrNotFound) {
+		return err
+	}
+	return s.newOLHIndex(rec, key).x.readShard(ctx, func(sh indexShard) error {
+		rop := radosclient.NewReadOp()
+		list := rop.OmapGetVals(key.Name, key.Name, 100)
+		if _, err := sh.pool.Read(ctx, sh.oid, rop, radosclient.OpFlagNone); err != nil {
+			return err
+		}
+		maps.DeleteFunc(list.Values, func(k string, _ []byte) bool { return !strings.HasPrefix(k, key.Name+"\x00v") })
+		if len(list.Values) == 0 {
+			return nil
+		}
+		w := radosclient.NewWriteOp()
+		w.OmapRmKeys(slices.Collect(maps.Keys(list.Values)))
+		_, err := sh.pool.Write(ctx, sh.oid, w, radosclient.OpFlagNone)
+		return err
+	})
 }

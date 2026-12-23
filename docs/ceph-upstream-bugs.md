@@ -317,7 +317,9 @@ its checks against the source at a named tag.
 | [radosgw's Swift container metadata writes turn off a redirect-only S3 website](#radosgws-swift-container-metadata-writes-turn-off-a-redirect-only-s3-website) | pending | pending | ✓ |
 | [radosgw's apply_olh_log applies a same-epoch link the class did not make current](#radosgws-apply_olh_log-applies-a-same-epoch-link-the-class-did-not-make-current) | pending | pending | ✓ |
 | [cls_rgw's OLH log trim drops an unapplied link at the trimmed epoch](#cls_rgws-olh-log-trim-drops-an-unapplied-link-at-the-trimmed-epoch) | pending | pending | ✓ |
-| [radosgw's clear_olh clears the index's OLH entry after a failed head removal](#radosgws-clear_olh-clears-the-indexs-olh-entry-after-a-failed-head-removal) | pending | pending | ✓ |
+| [radosgw's clear_olh clears the index's OLH entry after a failed head removal](#radosgws-clear_olh-clears-the-indexs-olh-entry-after-a-failed-head-removal) | none | none | ✓ |
+| [cls_rgw's unlink of a version fails when the next one listed has no instance entry](#cls_rgws-unlink-of-a-version-fails-when-the-next-one-listed-has-no-instance-entry) | none | none | ✓ |
+| [radosgw's versioned PUT reads 404 after a failed removal of the key's OLH head](#radosgws-versioned-put-reads-404-after-a-failed-removal-of-the-keys-olh-head) | none | none | ✓ |
 | [radosgw's versioned write fails when the key's OLH head goes between its read and its init](#radosgws-versioned-write-fails-when-the-keys-olh-head-goes-between-its-read-and-its-init) | pending | pending | ✓ |
 | [radosgw's follow_olh answers the version that was current before the replay it runs](#radosgws-follow_olh-answers-the-version-that-was-current-before-the-replay-it-runs) | [#80653](https://tracker.ceph.com/issues/80653) | [ceph/ceph#71924](https://github.com/ceph/ceph/pull/71924) | ✓ |
 | [cls_otp's otp_set puts an array as long as the seed on the OSD's stack](#cls_otps-otp_set-puts-an-array-as-long-as-the-seed-on-the-osds-stack) | none | [ceph/ceph#68014](https://github.com/ceph/ceph/pull/68014) |  |
@@ -17767,9 +17769,12 @@ Every new entry adds its row to this table, in document order.
   ECANCELED, `clear_olh` clears the key's OLH entry from the bucket index
   anyway, against its own comment, and leaves the head behind with its OLH
   attrs. A writer racing it can then be left with a version listed as
-  current that a plain GET cannot reach (the lead under Impact). Not
+  current that a plain GET cannot reach (Impact). Not
   security-relevant: only an OSD failure, which no client can cause, opens
-  it. Unreproduced: derived from the source.
+  it. The state it leaves is reproduced on v19.2.7 and v20.2.4 OSDs, with
+  the head removal's EIO raised inside the test client and the class's clear
+  sent as `clear_olh` sends it. radosgw itself has not been made to run the
+  sequence, as its removal cannot be failed on demand.
 - **Evidence:** paths are under `src/`.
   - `clear_olh` returns early on ECANCELED alone, then calls
     `bucket_index_clear_olh` under the comment "only clear if was
@@ -17789,7 +17794,7 @@ Every new entry adds its row to this table, in document order.
   head. After a removal that did not happen, the head stays as an object
   with OLH attrs that no index entry names, until a later write of the key
   reuses it under the same tag.
-  - A lead, traced in the source but not exercised: a writer that inits
+  - A writer that inits
     and links on that head between the failed removal and the clear has
     its link's OLH entry, and the LINK_OLH in it, removed by the clear,
     since the entry still carries the head's tag. Its replay's log read
@@ -17801,14 +17806,157 @@ Every new entry adds its row to this table, in document order.
     ([rgw_rados.cc:8752-8755](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8752-L8755),
     [rgw_rados.cc:9498-9501](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9498-L9501)).
     The write answers success while the head still names the version
-    whose unlink led to the clear.
+    whose unlink led to the clear. A GET of the key answers 404, while the
+    version stays stored, and listed as the current one.
+  - The key's next link makes the entry again at epoch 2
+    ([cls_rgw.cc:1503-1517](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1503-L1517),
+    [cls_rgw.cc:1630-1644](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1630-L1644)),
+    so its version is listed behind the older one and both are flagged
+    current.
+  - Deleting a listed version by its id while the entry is missing removes
+    the version and leaves it listed, with no request that takes it off the
+    list, and makes the version listed above it undeletable ("[cls_rgw's
+    unlink of a version fails when the next one listed has no instance
+    entry](#cls_rgws-unlink-of-a-version-fails-when-the-next-one-listed-has-no-instance-entry)"):
+    with no OLH entry `unlink_instance`
+    sets the version's epoch to 1 before it takes the list entry out, whose
+    index key holds the real epoch
+    ([cls_rgw.cc:1903-1914](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1903-L1914),
+    [cls_rgw.cc:2050-2061](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2050-L2061)).
+  - `radosgw-admin bucket check olh --fix` does not repair it: it walks the
+    OLH entries there are, and passes over one that names a version
+    ([rgw_bucket.cc:506-526](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L506-L526),
+    [rgw_bucket.cc:643-663](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L643-L663)).
 - **Releases:** Squid and Tentacle, checked at v19.2.7 and v20.2.4.
-- **rgw-go:** reproduces it: `clearOLHHead` (`internal/driver/olh_head.go`)
-  clears the index after any removal failure but ECANCELED, logging one
-  other than not found, pinned in `internal/driver/olh_head_test.go`.
-- **Upstream:** pending; prior art not searched.
+- **rgw-go:** does not have it since phase 2 Task C18: `clearOLHHead`
+  (`internal/driver/olh_head.go`) clears the index only after a head removal
+  that landed or found no head. Beside a radosgw, whose clear can still take
+  a rgw-go writer's link, it repairs the key where that is safe
+  (docs/differences.md, "A key whose OLH entry a failed clear took is
+  repaired where that is provably safe").
+- **Upstream:** none found: the searches of "[radosgw's versioned PUT reads
+  404 after a failed removal of the key's OLH
+  head](#radosgws-versioned-put-reads-404-after-a-failed-removal-of-the-keys-olh-head)"
+  cover it.
 - **Found:** phase 2 Task V4, 2026-10-15, implementing `clear_olh`;
-  derived from the source, not reproduced.
+  derived from the source. The race was built by task C17's review,
+  2026-12-21, and run on v19.2.7 and v20.2.4 clusters by task C18,
+  2026-12-22 (`internal/driver/olh_heal_integration_test.go`):
+  `radosgw-admin object stat` fails for the key and `bucket check olh --fix`
+  changes nothing.
+
+## cls_rgw's unlink of a version fails when the next one listed has no instance entry
+
+- **Kind:** defect, S3-correctness of versioning: a DELETE by version id of a
+  key's current version answers success and removes nothing, every time, when
+  the version listed next below it has a list entry and no instance entry.
+  Not security-relevant: only an OSD failure, which no client can cause,
+  leaves such an entry by the way below. Unreproduced on a radosgw: run on
+  the emulator's class alone, with radosgw's delete sent step by step.
+- **Evidence:** paths are under `src/`.
+  - `rgw_bucket_unlink_instance` of the version the OLH entry names takes the
+    next list entry of the key (`find_next_key`) and makes it current. That
+    reads the next version's instance entry, and any failure, ENOENT
+    included, is the answer of the whole call, with nothing written
+    ([cls_rgw.cc:1936-1952](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1936-L1952),
+    [cls_rgw.cc:2083-2100](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2083-L2100)).
+  - ENOENT is NoSuchKey, which S3's DELETE answers 204. A repeat meets the
+    same entries and ends the same.
+  - An unlink that finds no OLH entry leaves such a list entry: it sets the
+    version's epoch to 1 before it takes the list entry out, whose index key
+    holds the real epoch
+    ([cls_rgw.cc:1903-1914](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1903-L1914),
+    [cls_rgw.cc:2050-2061](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2050-L2061)),
+    and the delete's replay then removes the version's head and instance
+    entry. "[radosgw's clear_olh clears the index's OLH entry after a failed
+    head
+    removal](#radosgws-clear_olh-clears-the-indexs-olh-entry-after-a-failed-head-removal)"
+    is how a key loses its OLH entry.
+- **Impact:** the client is told the version is gone, and it stays stored,
+  billed and current. By reading, the leftover also keeps the bucket: `check_bucket_empty`
+  counts any listed entry
+  ([rgw_rados.cc:5291-5299](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5291-L5299),
+  [rgw_rados.cc:5755-5763](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L5755-L5763)),
+  so DeleteBucket answers BucketNotEmpty, and no S3 request removes the entry.
+- **Releases:** Squid and Tentacle, checked at v19.2.7 and v20.2.4.
+- **rgw-go:** its delete by version id no longer leaves such an entry where
+  the key lists that one version (docs/differences.md, "A key whose OLH entry
+  a failed clear took is repaired where that is provably safe"). Over an entry
+  a radosgw left, or one of a key that listed two versions, it answers as
+  radosgw does; phase 2 Task C21 is to remove the entry.
+- **Upstream:** none found for the failed unlink. Searches of
+  tracker.ceph.com's full text for `unlink_instance`, `unlink_instance
+  ENOENT`, `rgw_bucket_unlink_instance`, `find_next_key`, `olh versioned
+  object cannot be deleted` and `olh leftover index entries`, and of
+  ceph/ceph's issues and pull requests for `unlink_instance`,
+  `find_next_key` and `rgw_bucket_unlink_instance`, found no report or fix
+  (2026-12-22). Each search was tested against a known match: the tracker's
+  `rgw_olh_pending_timeout_sec` finds
+  [#80886](https://tracker.ceph.com/issues/80886), and the pull requests'
+  `clear_olh` finds [ceph/ceph#72605](https://github.com/ceph/ceph/pull/72605).
+  The entry left behind is known from other causes, and is a repair's work
+  there: [#75571](https://tracker.ceph.com/issues/75571), fixed at main 88a4e9aae9b by
+  [ceph/ceph#67864](https://github.com/ceph/ceph/pull/67864), whose
+  `radosgw-admin bucket check orphan` neither release has, and
+  [#82247](https://tracker.ceph.com/issues/82247) with
+  [ceph/ceph#73216](https://github.com/ceph/ceph/pull/73216), open.
+- **Found:** phase 2 Task C18's second review, 2026-12-22, on the emulator,
+  both releases (`internal/driver/olh_heal_test.go`).
+
+## radosgw's versioned PUT reads 404 after a failed removal of the key's OLH head
+
+- **Kind:** defect, S3-correctness of versioning: a PUT of a versioned key
+  answers success and the key keeps reading as 404, for one or more PUTs,
+  after one failed removal of the key's OLH head and with no race. Not
+  security-relevant: only an OSD failure, which no client can cause, opens
+  it. Unreproduced on a radosgw: derived from the source for radosgw's
+  replay, and run on the emulator with rgw-go's.
+- **Evidence:** paths are under `src/`.
+  - A delete of a key's last version writes the log's last epoch to
+    `olh.ver` on the head and then calls `clear_olh`
+    ([rgw_rados.cc:8541-8556](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8541-L8556),
+    [rgw_rados.cc:9287-9302](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9287-L9302)).
+    When the head's removal fails, the head stays with that `olh.ver`, naming
+    the deleted version, and the index's OLH entry goes ("[radosgw's
+    clear_olh clears the index's OLH entry after a failed head
+    removal](#radosgws-clear_olh-clears-the-indexs-olh-entry-after-a-failed-head-removal)").
+  - The next PUT's link starts the entry again at epoch 2
+    ([cls_rgw.cc:1503-1517](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1503-L1517),
+    [cls_rgw.cc:1630-1644](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1630-L1644)),
+    and the head's `olh.ver` is 3 or more, one link and one unlink being the
+    least it can have seen.
+  - `apply_olh_log` guards its head op on the log's last epoch being at or
+    above `olh.ver`
+    ([rgw_rados.cc:8432-8433](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8432-L8433),
+    [rgw_rados.cc:9180-9181](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9180-L9181)),
+    so the OSD refuses it, and `set_olh` takes the ECANCELED for success
+    ([rgw_rados.cc:8752-8755](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8752-L8755),
+    [rgw_rados.cc:9498-9501](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9498-L9501)).
+    A read runs the same replay for the PUT's pending attr and turns the
+    ECANCELED into ENOENT
+    ([rgw_rados.cc:8984-8996](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8984-L8996),
+    [rgw_rados.cc:9730-9742](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9730-L9742)).
+- **Impact:** a GET of the key answers 404 while ListObjectVersions shows the
+  version as the latest and a GET by its version id returns it. It lasts until
+  the key's links have raised the entry's epoch to the old `olh.ver`: one or
+  two more writes for a key that had one version, and as many as the key had
+  seen links and unlinks for an old one.
+- **Releases:** Squid and Tentacle, checked at v19.2.7 and v20.2.4.
+- **rgw-go:** its own clear no longer leaves such a head without its entry
+  (docs/differences.md, "A clear whose head removal fails leaves the index
+  alone"). On a head a radosgw left, its replay takes the link when the new
+  version id sorts before the old one, and otherwise the PUT reads 404 until
+  the next write; phase 2 Task C20 is to end that.
+- **Upstream:** none found. Searches of tracker.ceph.com's full text for
+  `clear_olh`, `apply_olh_log`, `OLH_VER`, `update_olh ECANCELED`, `olh epoch
+  2 ECANCELED` and `olh 404 put versioned`, and of ceph/ceph's issues and pull
+  requests for `clear_olh`, `apply_olh_log`, `RGW_ATTR_OLH_VER` and
+  `update_olh ECANCELED`, found no report or fix (2026-12-22), with the known
+  matches of the entry above. The spurious 404 of
+  [#80653](https://tracker.ceph.com/issues/80653) is a read racing a replay,
+  and passes.
+- **Found:** phase 2 Task C18, 2026-12-22, and its second review, on the
+  emulator, both releases.
 
 ## radosgw's versioned write fails when the key's OLH head goes between its read and its init
 

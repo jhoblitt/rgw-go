@@ -109,6 +109,14 @@ func (p *aroundPool) Read(ctx context.Context, oid string, op *radosclient.ReadO
 	return p.Pool.Read(ctx, oid, op, flags)
 }
 
+// comparesEntry reports whether st compares an index entry with one read
+// before, which every link and unlink's look for the OLH entry (requireOLH)
+// does not.
+func comparesEntry(st radosclient.Step) bool {
+	cmp, ok := st.(*radosclient.OmapCmpStep)
+	return ok && cmp.Op != radosclient.CmpGT
+}
+
 // callsMethod reports whether steps hold an exec of the cls method.
 func callsMethod(steps []radosclient.Step, method string) bool {
 	return slices.ContainsFunc(steps, func(st radosclient.Step) bool {

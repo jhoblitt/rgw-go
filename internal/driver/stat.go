@@ -150,7 +150,7 @@ func (s *Store) objectState(ctx context.Context, rec *op.BucketRecord, key meta.
 		return nil, err
 	}
 	if _, olh := st.Attrs[meta.AttrOLHVer]; olh && key.Instance == "" {
-		return s.followHead(ctx, rec, st, prefetch, nil)
+		return s.statFollowed(ctx, rec, st, prefetch)
 	}
 	if !st.Exists && key.Instance != "" {
 		return s.namedVersion(ctx, st)

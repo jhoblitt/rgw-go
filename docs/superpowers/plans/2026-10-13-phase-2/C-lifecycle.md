@@ -1333,6 +1333,25 @@ merged (PP-12). C17 tried a repair, which did not work on this state, and took i
   - a version whose transition was refused after its head write is listed in the class it is in;
   - a live writer between its init and its link is not disturbed, and a write or a delete landing at
     each step of the repair keeps its effect.
+- **Settled in the build** (docs/differences.md, "A key whose OLH entry a failed clear took is
+  repaired where that is provably safe"):
+  1. rgw-go's own clear no longer causes the state. What is left is radosgw's clear taking a link.
+  2. The index does not show whether a version was deleted: an unlink that finds no OLH entry leaves
+     the version's entries as they were. The proof is the head's pending attrs, which hold for
+     `rgw_olh_pending_timeout_sec`, so only a version younger than a quarter of it is repaired, on a
+     key that lists it alone. Where the head never followed the version's link, the one attr on it
+     must also be the writer's by its time: a radosgw may have canceled the writer's and left a
+     delete's.
+  3. The repair links under the op tag of the attr already there, so its replay removes the attr, and
+     asserts the shard's version, so nothing lands between its reads and its link.
+  4. Null versions, null delete markers and keys that list two versions are not repaired. Nor is a
+     key whose only traffic is lifecycle's, since a pass decides nothing a request has not proved.
+  5. `bucket check olh --fix` does not repair it, run on both releases.
+  6. A delete by version id of the one version listed links it again with no proof, then unlinks it.
+     Without the link it left a list entry that made a later version undeletable.
+- **Corrected in the build:** a later write does not end the state; its version is listed behind the
+  older one. The specs above that ask for a transition's version listed in its class, and lifecycle
+  acting again, hold only once a request has repaired the key.
 - **s3-tests (PP-19):** none: no client can cause the state.
 - **Exclusions and registry:** the line of `docs/differences.md`, "Lifecycle removes an object only
   as it was listed", that says such versions stay; the registry entry's impact and rgw-go lines.
@@ -1392,6 +1411,129 @@ and numbered before C17 merged (PP-12). C17 did not cause it: main's code does t
 - **Depends on:** C17, merged, whose `linkTransition` it follows. **Merge order:** apart from C18,
   which may change the same replay. **PR:** one. **Brief:** about 40 lines.
 
+### Task C20: a write to a key whose OLH entry is gone reads as written
+
+Found by C18's build and its second review on 2026-12-22 (R3, R4), on the emulator and on main's
+code, and numbered before C18 merged (PP-12).
+
+- **Layer:** driver. **Cluster:** one driver integration spec, on both releases.
+- **Files:** `internal/driver/olh.go` (`setOLH`), `internal/driver/olh_heal.go` (`readLost`) and
+  their specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** the link of every versioned write. Adversarial review applies (PP-14).
+- **Why:** a radosgw's failed clear leaves the key's OLH head with its `olh.ver` and no OLH entry.
+  The class starts the next link's entry at epoch 2, at or below that `olh.ver`, and the replay
+  then passes the link over (`docs/ceph-upstream-bugs.md`, "radosgw's versioned PUT reads 404 after
+  a failed removal of the key's OLH head"). It takes one failure and no race.
+  - The key's version is deleted, and the next PUT's id sorts after the deleted one's: the PUT
+    answers success and reads 404 until the next write.
+  - The key still lists a version, and two PUTs meet it at once: both answer success, and the key
+    keeps serving the older version.
+- **Behaviour, named versions only:** a data version's or a named delete marker's link that finds
+  no OLH entry carries an epoch above the head's `olh.ver` and above every version the key lists,
+  in an op that requires the entry still absent (`olhLinkFields.cmps`, a key with no value). A
+  refusal starts the attempt again. The key then reads as the last write that answered success.
+  A link the caller gave an epoch, a relist's or a transition's is unchanged.
+- **Out of scope:** the null version and the null delete marker. With a lost null version still
+  listed, deleting a null version linked above it makes the lost one current again: the prototype
+  failed the spec "deletes the null version for good though a null write followed the loss". They
+  may follow C21.
+- **To settle first:**
+  1. How the highest listed epoch is read. A name's list entries sort highest epoch first only
+     below 2^32 (`DecreasingStr`, `internal/cls/rgw/indexkey.go`); above it, where multisite's
+     epochs may be, they sort the other way, so the first entry is not enough.
+  2. What a radosgw does with an entry that starts at a chosen epoch, on both releases.
+  3. Lifecycle: the spec "transitions no noncurrent version over the one a client wrote after the
+     key's olh entry was lost" (`internal/driver/lc_policy_test.go`) pins the order main leaves.
+- **Prototype:** the review's, a compare of the absent entry and an epoch above both, ended both
+  cases above on the emulator.
+- **Specs:** on both releases: new ids sorting before and after the old one; two writers at once; a
+  radosgw writer making the entry between the look and the link, at every step; a delete marker; the
+  ops a whole key's PUT sends, unchanged.
+- **s3-tests (PP-19):** none: no client can cause the state.
+- **Exclusions and registry:** the differences entry of C18 and the rgw-go line of the registry entry.
+- **Depends on:** C18. **PR:** one. **Brief:** about 35 lines.
+
+### Task C21: a list entry with no version behind it is removed
+
+Found by C18's second review on 2026-12-22 (F1), on the emulator, and numbered before C18 merged
+(PP-12).
+
+- **Layer:** driver. **Cluster:** one driver integration spec, on both releases.
+- **Files:** `internal/driver/olh.go` (`unlinkVersion`, `staleListing`), `internal/driver/olh_index.go`
+  and their specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** a raw removal from the bucket index, on a client's delete. Adversarial
+  review applies (PP-14).
+- **Why:** an unlink that finds no OLH entry leaves the version's list entry with nothing behind
+  it. The class then fails the unlink of the version listed above it, which S3 answers 204
+  (`docs/ceph-upstream-bugs.md`, "cls_rgw's unlink of a version fails when the next one listed has
+  no instance entry"), and DeleteBucket answers BucketNotEmpty (`checkBucketEmpty`). C18's delete
+  leaves none where the key lists one version. What is left: radosgw's deletes, before C18 and
+  after it, and C18's own on a key that lists two versions or whose version has an index op pending.
+- **Behaviour:** one op on the shard, behind the reshard guard, removes the list entry. It compares
+  the list entry's bytes as read, the version's instance entry as absent, and the OLH entry as read,
+  absent or not naming the version, and asserts the version the shard was read at. It runs:
+  1. after a delete by version id whose replay removed a version over a stale listing;
+  2. when an unlink answers ENOENT for a version whose instance entry exists: the entry listed next
+     below it is looked at, removed where it qualifies, and the unlink sent again, a bounded number
+     of times.
+- **To prove first:**
+  1. No writer has a list entry before its instance entry, at either release, reshard's copy
+     included: the class writes both in one call (`write_obj_entries`).
+  2. No index op is pending on the version, which the instance entry's absence should show.
+  3. The bucket's stats do not count list entries.
+  4. On Tentacle a raw omap removal is not in the reshard log, so a reshard under way can bring the
+     entry back: that must be harmless, and the entry removable again.
+  5. The null version and the null delete marker, whose instance keys differ from a named one's.
+- **Prior art:** `radosgw-admin bucket check orphan`, on Ceph's main since 2026-12-03
+  ([ceph/ceph#67864](https://github.com/ceph/ceph/pull/67864)), removes such entries for an
+  operator, and [ceph/ceph#73216](https://github.com/ceph/ceph/pull/73216), open, does it in the
+  class. Read how each proves an entry orphaned.
+- **Specs:** on both releases: C18's spec "deletes a version it cannot repair, off the list too, and
+  every later version after it", after radosgw's delete and on a key that listed two versions;
+  DeleteBucket after it; a PUT, a delete and a reshard at every step; an entry whose version is
+  being linked is never removed.
+- **s3-tests (PP-19):** none: no client can cause the state.
+- **Exclusions and registry:** `docs/differences.md`, as radosgw removes no such entry; the rgw-go
+  line of the registry entry.
+- **Depends on:** C18. **PR:** one. **Brief:** about 35 lines.
+
+### Task C22: a DELETE that leaves its version stored does not answer 204
+
+Found by C18's reviews on 2026-12-22 (P4, R5), on the emulator, and numbered before C18 merged
+(PP-12).
+
+- **Layer:** driver and op. **Cluster:** no.
+- **Files:** `internal/driver/olh.go` (`errKeptStored`), `internal/driver/delete_versioned.go`
+  (`removeVersionOnce`), `internal/op/deleteobject.go`, `internal/op/deleteobjects.go` and their
+  specs; `docs/differences.md`.
+- **Security boundary:** the answer of a client's delete. Adversarial review applies (PP-14).
+- **Why:**
+  - `errKeptStored` wraps ErrConcurrentModification, which `DeleteObject.Execute`
+    (`internal/op/deleteobject.go`) takes for a lost race and answers 204, though the driver has
+    just read the version still stored. DeleteObjects reports it as the key's error.
+  - `DELETE versionId=null` of a null version whose version marker the clear took finds no entry
+    (`getInstanceEntryBI`), so it answers NoSuchKey, which both ops answer as success, and the
+    version stays stored.
+- **Behaviour:**
+  1. `errKeptStored` gets an answer of its own, one S3 clients retry, in DeleteObject and
+     DeleteObjects. Every other ErrConcurrentModification answers as now.
+  2. For `versionId=null` that finds no entry, the delete looks for the null version's instance
+     entry behind the marker. If it is there, the delete removes the version or answers the
+     retryable error, never 204. The look costs nothing to a delete that finds its version.
+- **To settle first:**
+  1. Which answer: a 5xx SDKs retry, or 409.
+  2. How the null version is removed: the class finds it only behind the version marker, which it
+     writes only with a link, so this takes a raw omap write behind the reshard guard, with C21's
+     question about Tentacle's reshard log.
+  3. Whether `deleteUnderLock`, which tries again after a lost race, still sees one.
+- **Specs:** on both releases: C18's spec "answers a delete ConcurrentModification where it left the
+  version stored, one listed beside another", through both ops; the lost null version, deleted for
+  good or answered with the error; an absent null version still 204; an ordinary lost race still 204.
+- **s3-tests (PP-19):** none: no client can cause the state.
+- **Exclusions and registry:** `docs/differences.md`, as radosgw answers 204 to both.
+- **Depends on:** C18, and V42 and V43, which change these paths. **PR:** one, or one for each
+  behaviour. **Brief:** about 35 lines.
+
 ## Order
 
 The owner asked for lifecycle early, so C6, C9 and C10a sit in the earliest waves their
@@ -1411,6 +1553,9 @@ dependencies allow; none of them waits on versioning.
 | next, ahead of every other lifecycle task | C17 | C13's uncached recheck merged. It loses acknowledged data with no fault and no stall |
 | sweep | C18 | C17, whose warning names the state |
 | sweep | C19 | C17; it merges apart from C18, which may change the same replay |
+| sweep | C20 | C18 |
+| sweep | C21 | C18 |
+| sweep | C22 | C18, V42 and V43; it takes C21's answer on Tentacle's reshard log |
 | sweep | C16 | C17, which changes the same file; C10b and C11 are on main. It merges apart from V27 and V28, which change it too |
 
 - C12 and C13 are this unit's cluster tasks. They run one at a time with every other unit's

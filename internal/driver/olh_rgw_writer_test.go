@@ -44,6 +44,8 @@ type rgwWriter struct {
 	key meta.ObjKey
 	// epoch is the link's olh_epoch, 0 for the class's next.
 	epoch uint64
+	// mtime is the version's in the index, versionMeta's when zero.
+	mtime time.Time
 
 	tag     string
 	headVer uint64
@@ -99,9 +101,13 @@ func (w *rgwWriter) HeadWrite(ctx context.Context) {
 // Complete is UpdateIndex::complete of the ADD.
 func (w *rgwWriter) Complete(ctx context.Context) {
 	GinkgoHelper()
+	m := versionMeta(w.key)
+	if !w.mtime.IsZero() {
+		m.Mtime = w.mtime
+	}
 	c := rgwcls.CompleteOp{
 		Op: rgwcls.OpAdd, Key: rgwcls.ObjKey{Name: w.key.Name, Instance: w.key.Instance},
-		Ver: rgwcls.EntryVer{Pool: w.c.PoolID(testDataPool), Epoch: w.headVer}, Meta: versionMeta(w.key),
+		Ver: rgwcls.EntryVer{Pool: w.c.PoolID(testDataPool), Epoch: w.headVer}, Meta: m,
 		Tag: w.tag, BILogFlags: rgwcls.BILogFlagVersionedOp, ZonesTrace: w.zonesTrace(),
 	}
 	Expect(w.shardWrite(ctx, func(op *radosclient.WriteOp) { rgwcls.BucketCompleteOp(op, c, w.rel) })).To(Succeed())
@@ -244,6 +250,117 @@ func (w *rgwWriter) Run(ctx context.Context) {
 	for _, step := range w.Steps() {
 		step(ctx)
 	}
+}
+
+// Unlink is bucket_index_unlink_instance, set_olh's counterpart in a DELETE
+// by version id (unlink_obj_instance).
+func (w *rgwWriter) Unlink(ctx context.Context) {
+	GinkgoHelper()
+	u := rgwcls.UnlinkInstanceOp{
+		Key: rgwcls.ObjKey{Name: w.key.Name, Instance: w.key.Instance}, OLHTag: string(w.head.Attrs[meta.AttrOLHIDTag]),
+		OpTag: w.opTag, BILogFlags: rgwcls.BILogFlagVersionedOp, ZonesTrace: w.zonesTrace(),
+	}
+	Expect(w.shardWrite(ctx, func(op *radosclient.WriteOp) { rgwcls.UnlinkInstance(op, u, w.rel) })).To(Succeed())
+}
+
+// RemoveHeads and RemoveEntries are apply_olh_log's delete_obj of each
+// version the log names, which it runs before its head op: the version's
+// head, then the index's DEL, prepared and completed.
+func (w *rgwWriter) RemoveHeads(context.Context) {
+	for _, k := range w.removals() {
+		w.c.Remove(testDataPool, "", instanceHeadOID(meta.ObjKey{Name: k.Name, Instance: k.Instance}))
+	}
+}
+
+// RemoveEntries: see RemoveHeads.
+func (w *rgwWriter) RemoveEntries(ctx context.Context) {
+	GinkgoHelper()
+	for _, k := range w.removals() {
+		p := rgwcls.PrepareOp{Op: rgwcls.OpDel, Key: k, Tag: "rgw-del-tag"}
+		if w.rel < denc.Tentacle {
+			p.BILogFlags, p.ZonesTrace = rgwcls.BILogFlagVersionedOp, w.zonesTrace()
+		}
+		Expect(w.shardWrite(ctx, func(op *radosclient.WriteOp) { rgwcls.BucketPrepareOp(op, p, w.rel) })).To(Succeed())
+		c := rgwcls.CompleteOp{
+			Op: rgwcls.OpDel, Key: k, Ver: rgwcls.EntryVer{Pool: w.c.PoolID(testDataPool), Epoch: 1 << 20},
+			Tag: "rgw-del-tag", BILogFlags: rgwcls.BILogFlagVersionedOp, ZonesTrace: w.zonesTrace(),
+		}
+		Expect(w.shardWrite(ctx, func(op *radosclient.WriteOp) { rgwcls.BucketCompleteOp(op, c, w.rel) })).To(Succeed())
+	}
+}
+
+// removals are the versions the log ReadLog read removes.
+func (w *rgwWriter) removals() []rgwcls.ObjKey {
+	var out []rgwcls.ObjKey
+	for _, epoch := range slices.Sorted(maps.Keys(w.log.Log)) {
+		for _, e := range w.log.Log[epoch] {
+			if e.Op == rgwcls.OLHOpRemoveInstance {
+				out = append(out, e.Key)
+			}
+		}
+	}
+	return out
+}
+
+// ApplyUnlink is apply_olh_log's head op over a log of unlinks that leaves
+// the key no version, under the same compares as Apply's.
+func (w *rgwWriter) ApplyUnlink(ctx context.Context) {
+	GinkgoHelper()
+	head := w.c.Object(testDataPool, "", olhHeadOID(w.key))
+	if len(w.log.Log) == 0 || head == nil {
+		return
+	}
+	w.last = slices.Max(slices.Collect(maps.Keys(w.log.Log)))
+	stored := slices.Clone(head.Xattrs[meta.AttrOLHVer])
+	if w.last < parseVer(stored) {
+		return
+	}
+	op := radosclient.NewWriteOp()
+	op.CmpXattr(meta.AttrOLHIDTag, radosclient.CmpEQ, w.head.Attrs[meta.AttrOLHIDTag])
+	op.CmpXattr(meta.AttrOLHVer, radosclient.CmpEQ, stored)
+	op.SetXattr(meta.AttrOLHVer, []byte(strconv.FormatUint(w.last, 10)))
+	op.SetMtime(w.head.Mtime)
+	for _, es := range w.log.Log {
+		for _, e := range es {
+			Expect(e.Op).NotTo(Equal(rgwcls.OLHOpLinkOLH), "the delete replays unlinks alone: %+v", e)
+			op.RmXattr(meta.AttrOLHPendingPrefix + e.OpTag)
+		}
+	}
+	data, err := w.c.Pool(ctx, testDataPool, "")
+	Expect(err).NotTo(HaveOccurred())
+	_, err = data.Write(ctx, olhHeadOID(w.key), op, radosclient.OpFlagNone)
+	Expect(err).NotTo(HaveOccurred())
+	w.applied = true
+}
+
+// Clear is clear_olh after ApplyUnlink: the head's removal, refused by a
+// pending attr or a moved olh.ver, then ClearIndex.
+func (w *rgwWriter) Clear(ctx context.Context) {
+	GinkgoHelper()
+	head := w.c.Object(testDataPool, "", olhHeadOID(w.key))
+	if !w.applied || head == nil || parseVer(head.Xattrs[meta.AttrOLHVer]) != w.last {
+		return
+	}
+	for name := range head.Xattrs {
+		if strings.HasPrefix(name, meta.AttrOLHPendingPrefix) {
+			return
+		}
+	}
+	w.c.Remove(testDataPool, "", olhHeadOID(w.key))
+	Expect(w.ClearIndex(ctx)).To(Succeed())
+}
+
+// ClearIndex is bucket_index_clear_olh, which clear_olh also sends after a
+// head removal that failed with anything but ECANCELED
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8382-L8396 at v19.2.7).
+func (w *rgwWriter) ClearIndex(ctx context.Context) error {
+	c := rgwcls.ClearOLHOp{Key: rgwcls.ObjKey{Name: w.key.Name}, OLHTag: string(w.head.Attrs[meta.AttrOLHIDTag])}
+	return w.shardWrite(ctx, func(op *radosclient.WriteOp) { rgwcls.ClearOLH(op, c, w.rel) })
+}
+
+// DeleteSteps are a DELETE by version id's steps in radosgw's order.
+func (w *rgwWriter) DeleteSteps() []func(context.Context) {
+	return []func(context.Context){w.ReadHead, w.InitRetrying, w.Unlink, w.ReadLog, w.RemoveHeads, w.RemoveEntries, w.ApplyUnlink, w.Clear}
 }
 
 // parseVer is olh.ver as the OSD's u64 compare and apply_olh_log's
