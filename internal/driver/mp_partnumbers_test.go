@@ -42,7 +42,13 @@ type partWorld struct {
 
 func newPartWorld(ctx context.Context, rel denc.Release, kv map[string]string) *partWorld {
 	GinkgoHelper()
-	w := &partWorld{c: newPutCluster(), clock: &specClock{t: time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)}}
+	return newPartWorldOver(ctx, newPutCluster(), rel, kv)
+}
+
+// newPartWorldOver is newPartWorld over c.
+func newPartWorldOver(ctx context.Context, c *fakerados.Cluster, rel denc.Release, kv map[string]string) *partWorld {
+	GinkgoHelper()
+	w := &partWorld{c: c, clock: &specClock{t: time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)}}
 	w.c.SetClock(w.clock.Now)
 	if rel == denc.Tentacle {
 		w.c.SetRequiredOSDRelease("tentacle")
@@ -635,10 +641,7 @@ var _ = Describe("a part's number", func() {
 						rec := w.send(ctx, http.MethodDelete, "/plain", "")
 						Expect(rec.Code).To(Equal(http.StatusNoContent), "write %d: index %q", k, w.state().index)
 						w.collect(ctx)
-						for _, oid := range w.state().data {
-							Expect(oid).To(Or(HaveSuffix("__multipart_k."+up.ID+".1"), HaveSuffix("__shadow_k."+up.ID+".1_1")),
-								"write %d: only part 1's first upload, under the prefix the object names, may stay", k)
-						}
+						Expect(w.state().data).To(BeEmpty(), "write %d", k)
 					}
 					Expect(stood).To(BeNumerically(">=", 2), "stops past the head write")
 				})
@@ -881,6 +884,16 @@ var _ = Describe("a part's number", func() {
 						Expect(end(ctx)).To(Succeed())
 						Expect(w.c.Reads(testDataPool, "", w.rec.Info.Bucket.Marker+"__:v0_k")).NotTo(BeZero())
 						whole(ctx, "v1", first)
+					})
+					It("reads the other versions in its "+name+" when the recorded one names the prefix of an earlier upload of its part for another", func(ctx SpecContext) {
+						start(ctx, meta.BucketVersioned)
+						putOver(ctx, "v0")
+						one = []op.CompletePart{{Number: 1, ETag: w.put(ctx, up, 1, first)}, {Number: 2, ETag: w.put(ctx, up, 2, 100)}}
+						completeAs(ctx, "v1", one)
+						w.c.ResetCounters()
+						Expect(end(ctx)).To(Succeed())
+						Expect(w.c.Reads(testDataPool, "", w.rec.Info.Bucket.Marker+"__:v0_k")).NotTo(BeZero())
+						whole(ctx, "v1", first+100)
 					})
 					It("keeps a noncurrent version in its "+name, func(ctx SpecContext) {
 						start(ctx, meta.BucketVersioned)

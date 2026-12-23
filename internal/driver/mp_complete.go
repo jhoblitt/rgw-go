@@ -794,9 +794,7 @@ func (s *Store) completeRecordedEntry(ctx context.Context, rec *op.BucketRecord,
 // that keeps failing is logged, as radosgw logs it; the completion stands.
 // released reports that the lock went with the meta object.
 func (s *Store) retireUpload(ctx context.Context, up *op.Upload, ref mpRef, ms *metaState, cleanup *partCleanup) (released bool) {
-	if len(cleanup.chain) > 0 {
-		s.enqueueGC(ctx, cleanup.chain, up.ID)
-	}
+	s.queueRetired(ctx, up, cleanup)
 	d := metaDelete{
 		rec: up.Bucket, key: up.Key, ref: ref, version: ms.version, mtime: ms.mtime,
 		removeObjs: cleanup.removeObjs, accounted: ms.size,
@@ -841,8 +839,6 @@ func (s *Store) cleanupOrphanedParts(ctx context.Context, up *op.Upload, ref mpR
 	if err := s.retireParts(reg.all(), c); err != nil {
 		return err
 	}
-	if len(c.chain) > 0 {
-		s.enqueueGC(ctx, c.chain, up.ID)
-	}
+	s.queueRetired(ctx, up, c)
 	return nil
 }

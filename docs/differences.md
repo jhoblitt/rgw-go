@@ -15633,9 +15633,50 @@ does the following.
     gateway reads, copies or frees it with the object
     (`docs/ceph-upstream-bugs.md`, "[radosgw's abort leaves an empty part's
     head and its index
-    entry](ceph-upstream-bugs.md#radosgws-abort-leaves-an-empty-parts-head-and-its-index-entry)").
+    entry](ceph-upstream-bugs.md#radosgws-abort-leaves-an-empty-parts-head-and-its-index-entry)");
+  - every stripe of a part's earlier uploads, where radosgw queues as many of
+    each as the part's last upload has (`docs/ceph-upstream-bugs.md`,
+    "[radosgw retires a part's earlier uploads by the stripes of its last
+    one](ceph-upstream-bugs.md#radosgw-retires-a-parts-earlier-uploads-by-the-stripes-of-its-last-one)").
+    The record of a part keeps no size of an earlier upload, so rgw-go finds
+    its end by the stripes that are stored (`findEnd`,
+    `internal/driver/mp_earlier.go`), also behind the gap a GC leaves that ran
+    for a radosgw's refused completion of the upload. The queue then holds the
+    stripes that are stored, where radosgw's holds as many as the last upload
+    has for every earlier one, 1,280,000 for 1,000 uploads of a byte before one
+    of 5 GiB.
 
-  Four limits:
+    A part sent once costs nothing more. Each earlier upload costs the request
+    that ends the upload two stats when it has as many stripes as the last one,
+    and otherwise the logarithm of its stripes, 6 for 4 of them and 22 for the
+    1,280 of 5 GiB before a part of a byte. One that is gone costs two, and one
+    for each stripe count the part's uploads are known to have. They run 16 at a
+    time, so a part sent 1,001 times costs 2,000 stats. An abort that a part
+    sent meanwhile makes start again looks for that part's earlier upload alone.
+    A completion looks once its head is written.
+
+    The search takes no longer than a quarter of `rgw_mp_lock_max_time`, nor
+    than a minute, so that no number of uploads keeps an abort from ending
+    within its lock's term. An earlier upload that it does not find, whose stat
+    fails or that it has no time for is queued as radosgw queues it, by the
+    stripes of the last upload, and the request goes on. The last two are
+    logged.
+
+  Six limits:
+  - An earlier upload whose end is not found leaks the stripes it has past the
+    count of the part's last upload. Beside a stat that fails and a search that
+    runs out of time, that takes one stored neither from its first stripe nor
+    from the end of an upload of the part that is still stored: a radosgw's
+    abort or completion that stops after it queued the parts and before it
+    removed the upload, and the part sent again before the GC runs. A GC pass
+    that is removing stripes while the search looks for them can hide some too,
+    and no record names the stripes of an UploadPart that stopped before its
+    part registered.
+  - A completion of parts that skip a number can write an object that names the
+    part after the gap under another part's prefix (plan task WP-54). When the
+    upload outlived that completion, the retry or the abort that ends it leaves
+    the part's stripes stored, as the object's only copy of that data, and the
+    object's delete does not free them.
   - What a radosgw left of an upload it ended is out of reach, since the
     meta object that registered it is gone: a part below 1, and after its
     abort an empty part's head and the part's earlier uploads. Their index
@@ -16034,8 +16075,8 @@ does the following.
     bucket delete refuses a bucket whose index counts an entry no listing
     shows"). rgw-go lists the parts once, removes every part's entry with
     the meta object, and once it is gone queues for the GC only the uploads
-    of a part under a prefix no stored version of the key names, as a
-    completion's retry does (`standingCleanup`,
+    of a part no stored version of the key names, as a completion's retry does
+    (`standingCleanup`,
     `internal/driver/mp_cleanup.go`). The recorded version need not be the
     only one: a radosgw knows no record, so it completes the upload again,
     with the parts sent since, into a version of its own. The other versions
@@ -16098,10 +16139,9 @@ does the following.
     lapsed before it prepared its index op, or whose pending op a listing has
     since dropped, shows nowhere, and may still write a head over parts the
     abort freed; so may one over any upload an abort retires, at both gateways.
-    An earlier upload of a part under a
-    prefix the object does name is kept, and leaks: part 1's first upload,
-    when part 1 was sent twice and part 2 once, since both parts' first
-    uploads take the upload's own prefix.
+    What a version names is told by part and prefix, since the first uploads
+    of every part take the upload's own prefix: part 1's is freed when part 1
+    was sent twice and the object names that prefix for part 2.
     A version whose link never landed, which a retry answered 500 or
     412, is removed first, its instance entry and then its head,
     where the PR's abort leaves that version unlisted with the upload's parts,
@@ -16116,8 +16156,7 @@ does the following.
     queued with the parts once the meta object is gone, or none of either where
     the index cannot tell. An abort that stops once that version is gone and
     before the meta object is leaves the parts registered, for the next abort
-    or completion, and leaks only the stripes the removed version alone names,
-    of a part sent again since. An attribute write of the object — a PutObjectAcl,
+    or completion. An attribute write of the object — a PutObjectAcl,
     PutObjectTagging, PutObjectRetention or PutObjectLegalHold, or a
     lifecycle transition — completes the version's instance entry under a
     fresh tag and writes the head's `user.rgw.idtag` from that tag in one op,

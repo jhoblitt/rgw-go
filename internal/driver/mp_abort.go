@@ -58,7 +58,7 @@ func (s *Store) Abort(ctx context.Context, up *op.Upload) error {
 	}
 	ctx = context.WithoutCancel(ctx)
 	defer s.unlockMeta(ctx, ref, cookie)
-	a := abortState{lockedAt: lockedAt, cookie: cookie, first: first}
+	a := abortState{lockedAt: lockedAt, cookie: cookie, first: first, search: earlierSearch{until: lockedAt.Add(s.earlierBudget())}}
 	for attempt := range maxMetaDeleteRetries {
 		err := s.abortRound(ctx, up, ref, &a)
 		if !errors.Is(err, radosclient.ErrCanceled) {
@@ -81,7 +81,8 @@ func (s *Store) Abort(ctx context.Context, up *op.Upload) error {
 //
 // first is lockMeta's: no completion of the upload was ever begun. unlinked is
 // the head of the version a round removed because no link of it landed, whose
-// objects are still to be freed.
+// objects are still to be freed. search is what its rounds found of the parts'
+// earlier uploads.
 type abortState struct {
 	lockedAt  time.Time
 	first     bool
@@ -89,6 +90,7 @@ type abortState struct {
 	counted   partCleanup
 	accounted uint64
 	unlinked  *op.ObjectState
+	search    earlierSearch
 }
 
 // maxAbortMargin caps abortMargin.
@@ -194,7 +196,7 @@ func (s *Store) abortRound(ctx context.Context, up *op.Upload, ref mpRef, a *abo
 				return cerr
 			}
 			if completed {
-				cleanup, rerr := s.standingCleanup(ctx, up, ref, head, tag)
+				cleanup, rerr := s.standingCleanup(ctx, up, ref, head, tag, &a.search)
 				if rerr != nil {
 					return rerr
 				}
@@ -253,7 +255,7 @@ func (s *Store) abortRound(ctx context.Context, up *op.Upload, ref mpRef, a *abo
 		bare = append(bare, rgw.ObjKey{Name: head.IndexKeyName()})
 		return true
 	})
-	cleanup, err := s.retainedCleanup(parts, kept)
+	cleanup, err := s.retainedCleanup(ctx, up.ID, parts, namedParts{prefixes: kept}, &a.search)
 	if err != nil {
 		return err
 	}
@@ -261,14 +263,7 @@ func (s *Store) abortRound(ctx context.Context, up *op.Upload, ref mpRef, a *abo
 	if err := s.lockTermLeft(up, a); err != nil {
 		return err
 	}
-	// The removed version may name stripes its parts' records no longer do, a
-	// part sent again since in fewer of them.
-	queued := make(map[rgw.GCObj]bool, len(cleanup.chain))
-	for _, o := range cleanup.chain {
-		queued[o] = true
-	}
-	freed = slices.DeleteFunc(freed, func(o rgw.GCObj) bool { return queued[o] })
-	return s.retireAborted(ctx, up, d, append(cleanup.chain, freed...))
+	return s.retireAborted(ctx, up, d, cleanup.chain)
 }
 
 // otherVersions is what an abort of up, whose completion recorded a version
@@ -277,9 +272,9 @@ func (s *Store) abortRound(ctx context.Context, up *op.Upload, ref mpRef, a *abo
 //   - named, one that names an object of up, or nil. A radosgw knows no
 //     record, so it completes the upload again, into a version of its own over
 //     the same parts;
-//   - freed, the objects of unlinked, the version this abort removed, if any,
-//     that the abort may free: none that a stored version names. While named
-//     stands the upload does too, and a later completion takes the parts it
+//   - freed, while named stands, the objects of unlinked, the version this
+//     abort removed, if any, that the abort may free: none that a stored version
+//     names. The upload stands too, and a later completion takes the parts it
 //     registers now, so none of theirs either, nor any under the upload's own
 //     prefix, the only one a part sent later can be written under again;
 //   - kept, the prefixes under which the abort must free nothing: every one of
@@ -302,15 +297,13 @@ func (s *Store) otherVersions(ctx context.Context, up *op.Upload, tag []byte, pa
 		slog.WarnContext(ctx, "keeping the parts of an upload that a write underway may name", slog.String("upload", up.ID))
 		return named, nil, prefixes, nil
 	}
-	if unlinked == nil || unlinked.Manifest == nil {
+	if named == nil || unlinked == nil || unlinked.Manifest == nil {
 		return named, nil, nil, nil
 	}
 	spared := versions.prefixes()
-	if named != nil {
-		spared[meta.MultipartPrefix(up.Key.Name, up.ID)] = true
-		for i := range parts {
-			spared[parts[i].Manifest.Prefix] = true
-		}
+	spared[meta.MultipartPrefix(up.Key.Name, up.ID)] = true
+	for i := range parts {
+		spared[parts[i].Manifest.Prefix] = true
 	}
 	freed, err = s.gcChainWithout(unlinked.Manifest, up.Bucket.Info.PlacementRule, func(st *meta.Stripe) bool {
 		return spared[partPrefix(st.Obj.Key.Name)]

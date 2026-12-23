@@ -41396,8 +41396,16 @@ Every new entry adds its row to this table, in document order.
   v18.2.0 and in quincy from v17.2.8, read at
   v17.2.8, v18.2.0, v19.2.0, v19.2.7, v20.2.0, v20.2.4, v20.2.6, v21.3.0,
   v22.0.0 and main as at 9ab3b6e7ee1. v17.2.7 keeps no part history.
-- **rgw-go:** reproduces it (`retirePart`, `internal/driver/mp_cleanup.go`),
-  but for an empty last upload it queues the earlier head too. Its quota
+- **rgw-go:** differs: a completion, an abort and a bucket delete find by
+  their stripes' names how many each earlier upload has, and queue them all
+  (`chainEarlier`, `internal/driver/mp_earlier.go`; docs/differences.md, "Every
+  part an upload registers is retired with it"), of an upload a radosgw took
+  parts of too. A radosgw that completes or aborts the upload instead leaves
+  what this entry says, and removes the record that names it, so rgw-go cannot
+  free it. Counting up from the last upload's stripes, as #75779 does, would
+  miss some: a radosgw's completion that refuses a later part has queued the
+  first stripes of each earlier one, and a part sent again in fewer before the
+  GC runs then meets a missing stripe with others past it. rgw-go's quota
   cache does as radosgw's: an abort takes the current parts' accounted size
   off it alone (`abortState.count`, `internal/driver/mp_abort.go`).
 - **Upstream:** we filed [#85486](https://tracker.ceph.com/issues/85486), New,

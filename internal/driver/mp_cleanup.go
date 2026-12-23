@@ -293,11 +293,14 @@ func (s *Store) listAllParts(ctx context.Context, ref mpRef, uploadID string) (r
 
 // partCleanup accumulates what a completion or an abort retires: the index
 // entries the closing class call removes, the GC chain of the retired
-// objects, and the prefixes already handled for each part number,
-// processed_prefixes.
+// objects, the parts' earlier uploads, whose stripes chainEarlier adds to that
+// chain with what search finds of them, and the prefixes already handled for
+// each part number, processed_prefixes.
 type partCleanup struct {
 	removeObjs []rgw.ObjKey
 	chain      []rgw.GCObj
+	earlier    []*earlierUpload
+	search     *earlierSearch
 	prefixes   map[uint32]map[string]bool
 }
 
@@ -316,6 +319,17 @@ func (c *partCleanup) seen(part uint32, prefix string) bool {
 	return false
 }
 
+// underPrefix is the part manifest m with its objects under prefix.
+func underPrefix(m meta.Manifest, prefix string) meta.Manifest {
+	m.Prefix = prefix
+	m.Rules = maps.Clone(m.Rules)
+	for k, r := range m.Rules {
+		r.OverridePrefix = ""
+		m.Rules[k] = r
+	}
+	return m
+}
+
 // stripesOf is every stripe of the part manifest m under prefix, as GC
 // chain entries: the pool as rgw_pool::to_str renders it, the oid and the
 // locator, as cleanup_part_history pushes them
@@ -327,14 +341,9 @@ func (c *partCleanup) seen(part uint32, prefix string) bool {
 // reach (docs/ceph-upstream-bugs.md, "radosgw's abort leaves an empty part's
 // head and its index entry").
 func (s *Store) stripesOf(m meta.Manifest, prefix string) (chain []rgw.GCObj, headKey string, err error) {
-	m.Prefix = prefix
+	m = underPrefix(m, prefix)
 	if !m.ExplicitObjs {
 		m.ObjSize = max(m.ObjSize, 1)
-	}
-	m.Rules = maps.Clone(m.Rules)
-	for k, r := range m.Rules {
-		r.OverridePrefix = ""
-		m.Rules[k] = r
 	}
 	stripes, err := m.Stripes()
 	if err != nil {
@@ -352,9 +361,9 @@ func (s *Store) stripesOf(m meta.Manifest, prefix string) (chain []rgw.GCObj, he
 }
 
 // retirePart adds what a completion retires of part p, which it assembles: its
-// history, and the head of an empty part. The object's manifest lays out no
-// byte of an empty part, so no read, copy or delete of the object by rgw-go or
-// a radosgw comes to that head, and nothing frees it later
+// earlier uploads, and the head of an empty part. The object's manifest lays
+// out no byte of an empty part, so no read, copy or delete of the object by
+// rgw-go or a radosgw comes to that head, and nothing frees it later
 // (docs/ceph-upstream-bugs.md, "radosgw's abort leaves an empty part's head and
 // its index entry").
 func (s *Store) retirePart(p meta.UploadPartInfo, c *partCleanup) error {
@@ -373,19 +382,32 @@ func (s *Store) retirePart(p meta.UploadPartInfo, c *partCleanup) error {
 // v20.2.4
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L3947-L3993)
 // for one part: each past prefix not yet handled has its part head's
-// entry removed from the index, and every stripe of the part's manifest
-// under it joins the chain. radosgw sends each part's chain to the GC on its
-// own; the caller sends the whole chain once. It names every entry
-// "<prefix>.<n>" in the multipart namespace, but part 0's head is
-// "<prefix>0" in the shadow one (get_implicit_location,
+// entry removed from the index, and its stripes join the chain
+// (chainEarlier), where radosgw queues those the part's last upload has. It
+// names every entry "<prefix>.<n>" in the multipart namespace, but part 0's
+// head is "<prefix>0" in the shadow one (get_implicit_location,
 // https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_obj_manifest.cc#L209-L258 at v19.2.7
 // and v20.2.4), so the entry is taken from the manifest.
 func (s *Store) retireEarlier(p meta.UploadPartInfo, c *partCleanup) error {
+	var part *resentPart
 	for _, pp := range p.PastPrefixes {
 		if c.seen(p.Num, pp) {
 			continue
 		}
-		chain, headKey, err := s.stripesOf(p.Manifest, pp)
+		if part == nil {
+			last, _, err := s.stripesOf(p.Manifest, pp)
+			if err != nil {
+				return err
+			}
+			part = &resentPart{num: p.Num, last: p.Manifest, stripes: uint64(len(last))}
+			if c.search == nil {
+				c.search = &earlierSearch{}
+			}
+			c.search.knows(part.num, part.stripes)
+		}
+		one := p.Manifest
+		one.ObjSize = min(one.ObjSize, 1)
+		_, headKey, err := s.stripesOf(one, pp)
 		if err != nil {
 			return err
 		}
@@ -393,7 +415,9 @@ func (s *Store) retireEarlier(p meta.UploadPartInfo, c *partCleanup) error {
 			headKey = meta.ObjKey{Name: meta.MultipartPartName(pp, p.Num), NS: meta.NSMultipart}.IndexKeyName()
 		}
 		c.removeObjs = append(c.removeObjs, rgw.ObjKey{Name: headKey})
-		c.chain = append(c.chain, chain...)
+		if !p.Manifest.ExplicitObjs { // whose pieces are the last upload's
+			c.earlier = append(c.earlier, c.search.upload(part, pp))
+		}
 	}
 	return nil
 }
@@ -898,21 +922,89 @@ func namesUploadObjects(m *meta.Manifest, prefixes map[string]bool) bool {
 	return false
 }
 
+// namedParts is what stored versions of a key name of an upload: single
+// uploads of parts, and prefixes, under which any part may be named.
+type namedParts struct {
+	heads    map[string]bool // by the part head's name (meta.MultipartPartName)
+	prefixes map[string]bool
+}
+
+// has reports whether a version names the upload of part under prefix.
+func (n *namedParts) has(prefix string, part uint32) bool {
+	return n.prefixes[prefix] || n.heads[meta.MultipartPartName(prefix, part)]
+}
+
+// add adds what the version of manifest m names. Parts that share a prefix are
+// told apart, since a prefix a version names for one part may be that of an
+// earlier upload of another. An empty part, which the walk does not come to,
+// is not named (retirePart). An explicit manifest, and one that cannot be
+// walked, name every part under their prefixes.
+//
+// A completion of parts that skip a number can leave the prefix of the part
+// after the gap out of the manifest, which then names an object that is not
+// there (Append, plan task WP-54). That prefix is the override of a rule before
+// it, so a part of a rule without one is named under it too, and stays stored
+// for whoever mends the object. No such part is stored where the manifest is
+// right.
+func (n *namedParts) add(m *meta.Manifest) {
+	if m == nil {
+		return
+	}
+	heads, err := walkedParts(m)
+	if err != nil || m.ExplicitObjs {
+		n.addPrefixes(manifestPrefixes(m))
+		return
+	}
+	if n.heads == nil {
+		n.heads = map[string]bool{}
+	}
+	maps.Copy(n.heads, heads)
+}
+
+// walkedParts is the parts m lays out bytes of, by their heads' names, one of a
+// rule without an override prefix also by its name under the last override
+// before it.
+func walkedParts(m *meta.Manifest) (map[string]bool, error) {
+	heads := map[string]bool{}
+	rules, override := slices.Sorted(maps.Keys(m.Rules)), ""
+	w, err := m.WalkParts()
+	for err == nil && !w.Done() {
+		n, ofs, first := w.Part()
+		for len(rules) > 0 && rules[0] <= ofs {
+			override = cmp.Or(m.Rules[rules[0]].OverridePrefix, override)
+			rules = rules[1:]
+		}
+		for _, prefix := range []string{partPrefix(first.Key.Name), override} {
+			if prefix != "" {
+				heads[meta.MultipartPartName(prefix, uint32(n))] = true //nolint:gosec // part_num is an int
+			}
+		}
+		_, err = w.Skip()
+	}
+	return heads, err
+}
+
+// addPrefixes adds every part under each of prefixes.
+func (n *namedParts) addPrefixes(prefixes map[string]bool) {
+	if n.prefixes == nil {
+		n.prefixes = map[string]bool{}
+	}
+	maps.Copy(n.prefixes, prefixes)
+}
+
 // retainedCleanup is what finishing or aborting an upload whose object head
-// already stands retires: of each part's current and past uploads, one whose
-// prefix the head names keeps its objects and loses only its index entry;
-// any other goes to the GC with its entry, as an orphan or a part's
-// history does. A prefix is matched whatever the part number, so a part
-// that shares the upload's prefix with the head's parts is kept and leaks
-// rather than risk the head's data. A part numbered below 1 is retired under
-// any prefix: no head names one (registeredParts), and its number is in the
-// name of every object of it.
-func (s *Store) retainedCleanup(parts []meta.UploadPartInfo, named map[string]bool) (partCleanup, error) {
-	var c partCleanup
+// already stands retires: of each part's current and earlier uploads, one a
+// version names keeps its objects and loses only its index entry; any other
+// goes to the GC with its entry, as an orphan or a part's history does. A part
+// numbered below 1 is retired under any prefix: no head names one
+// (registeredParts), and its number is in the name of every object of it.
+// search is what an earlier round found.
+func (s *Store) retainedCleanup(ctx context.Context, uploadID string, parts []meta.UploadPartInfo, named namedParts, search *earlierSearch) (partCleanup, error) {
+	c := partCleanup{search: search}
 	for i := range parts {
 		p := &parts[i]
 		for _, prefix := range append([]string{p.Manifest.Prefix}, p.PastPrefixes...) {
-			if prefix != "" && named[prefix] && !belowOne(p) && !c.seen(p.Num, prefix) {
+			if prefix != "" && named.has(prefix, p.Num) && !belowOne(p) && !c.seen(p.Num, prefix) {
 				key := meta.ObjKey{Name: meta.MultipartPartName(prefix, p.Num), NS: meta.NSMultipart}
 				c.removeObjs = append(c.removeObjs, rgw.ObjKey{Name: key.IndexKeyName()})
 			}
@@ -924,12 +1016,15 @@ func (s *Store) retainedCleanup(parts []meta.UploadPartInfo, named map[string]bo
 			return partCleanup{}, err
 		}
 	}
+	if err := s.chainEarlier(ctx, uploadID, &c); err != nil {
+		return partCleanup{}, err
+	}
 	return c, nil
 }
 
 // standingCleanup is what an upload with a stored version head retires, tag
 // being the write tag of the completion that wrote it: retainedCleanup of
-// every part, by the prefixes every stored version of the key names. head is
+// every part, by the parts every stored version of the key names. head is
 // not always the only one: a radosgw knows no completion record, so it
 // completes again, with the parts sent since, an upload whose meta object
 // outlived rgw-go's completion. The versions are read only when a part has an
@@ -946,32 +1041,36 @@ func (s *Store) retainedCleanup(parts []meta.UploadPartInfo, named map[string]bo
 // whose pending op a listing has since dropped, is not seen
 // (docs/differences.md, "AbortMultipartUpload leaves a completed upload's
 // parts alone").
-func (s *Store) standingCleanup(ctx context.Context, up *op.Upload, ref mpRef, head *op.ObjectState, tag []byte) (partCleanup, error) {
+func (s *Store) standingCleanup(ctx context.Context, up *op.Upload, ref mpRef, head *op.ObjectState, tag []byte, search *earlierSearch) (partCleanup, error) {
 	reg, err := s.listAllParts(ctx, ref, up.ID)
 	if err != nil {
 		return partCleanup{}, err
 	}
-	parts, named := reg.all(), manifestPrefixes(head.Manifest)
+	parts := reg.all()
+	var named namedParts
+	named.add(head.Manifest)
 	if hasUnnamed(parts, named) {
 		versions, err := s.readKeyVersions(ctx, up, strings.TrimSuffix(string(tag), "\x00"))
 		if err != nil {
 			return partCleanup{}, err
 		}
-		maps.Copy(named, versions.prefixes())
+		for _, st := range versions.heads {
+			named.add(st.Manifest)
+		}
 		if !versions.all {
 			slog.WarnContext(ctx, "keeping the parts of a completed upload that a write underway may name", slog.String("upload", up.ID))
-			maps.Copy(named, uploadPrefixes(up.Key.Name, up.ID, parts))
+			named.addPrefixes(uploadPrefixes(up.Key.Name, up.ID, parts))
 		}
 	}
-	return s.retainedCleanup(parts, named)
+	return s.retainedCleanup(ctx, up.ID, parts, named, search)
 }
 
 // hasUnnamed reports whether a part a version can name, one numbered from 1,
-// has an upload under a prefix not in named.
-func hasUnnamed(parts []meta.UploadPartInfo, named map[string]bool) bool {
+// has an upload not in named.
+func hasUnnamed(parts []meta.UploadPartInfo, named namedParts) bool {
 	return slices.ContainsFunc(parts, func(p meta.UploadPartInfo) bool {
 		return !belowOne(&p) && slices.ContainsFunc(append([]string{p.Manifest.Prefix}, p.PastPrefixes...), func(prefix string) bool {
-			return prefix != "" && !named[prefix]
+			return prefix != "" && !named.has(prefix, p.Num)
 		})
 	})
 }
@@ -989,8 +1088,9 @@ func (s *Store) retireStanding(ctx context.Context, up *op.Upload, ref mpRef, co
 	if up, err = s.freshUpload(ctx, up); err != nil {
 		return false, err
 	}
+	var search earlierSearch
 	for attempt := 1; ; attempt++ {
-		cleanup, err := s.standingCleanup(ctx, up, ref, head, tag)
+		cleanup, err := s.standingCleanup(ctx, up, ref, head, tag, &search)
 		if err != nil {
 			return false, err
 		}
