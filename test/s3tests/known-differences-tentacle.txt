@@ -322,3 +322,13 @@
 
 # An Allow to everyone under StringLike aws:username * does not grant an anonymous GetObject; radosgw gives the request the name anonymous and serves it (differences: "An anonymous request has no aws:username")
 ^s3tests\.functional\.test_s3::test_bucket_policy_allow_stringlike_username_anonymous$
+
+# A PutObject whose checksum is SHA512 answers it as x-amz-checksum-sha512; Tentacle's radosgw counts SHA512 as no AWS type and answers none (differences: "Writes answer a SHA512 checksum under AWS's name")
+^s3tests\.functional\.test_s3::test_object_checksum_sha512$
+
+# A checksum-mode GET with partNumber answers the part's own checksum, bare and under the part's type; Tentacle's radosgw answers it as the whole object's composite, with the parts count after it (differences: "A partNumber read shows its part's checksum bare")
+^s3tests\.functional\.test_s3::test_multipart_use_cksum_helper_sha256$
+^s3tests\.functional\.test_s3::test_multipart_use_cksum_helper_crc64nvme$
+^s3tests\.functional\.test_s3::test_multipart_use_cksum_helper_crc32$
+^s3tests\.functional\.test_s3::test_multipart_use_cksum_helper_crc32c$
+^s3tests\.functional\.test_s3::test_multipart_use_cksum_helper_sha1$

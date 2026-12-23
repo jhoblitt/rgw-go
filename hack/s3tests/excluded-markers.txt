@@ -32,9 +32,6 @@ bucket_logging
 bucket_logging_cleanup
 fails_without_logging_rollover
 
-# phase 2: checksums at Tentacle level
-checksum
-
 # phase 3: bucket notifications
 sns
 

@@ -43,6 +43,4 @@ s3tests/functional/test_s3.py::test_post_object_upload_size_rgw_chunk_size_bug #
 s3tests/functional/test_s3.py::test_post_object_empty_conditions # POST object
 s3tests/functional/test_s3.py::test_post_object_tags_anonymous_request # POST object
 s3tests/functional/test_s3.py::test_post_object_tags_authenticated_request # POST object
-
-# client checksums at the Tentacle level
-s3tests/functional/test_s3.py::test_get_checksum_object_attributes # x-amz-checksum-sha256 on PutObject
+s3tests/functional/test_s3.py::test_post_object_upload_checksum # POST object

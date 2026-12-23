@@ -350,3 +350,10 @@
 
 # An Allow to everyone under StringLike aws:username * does not grant an anonymous GetObject; radosgw gives the request the name anonymous and serves it (differences: "An anonymous request has no aws:username")
 ^s3tests\.functional\.test_s3::test_bucket_policy_allow_stringlike_username_anonymous$
+
+# A PutObject's checksum is verified, stored and answered, and a checksum-mode HEAD and GetObjectAttributes report it; Squid's radosgw has no checksum code and answers none (differences: "Squid clusters get single-object and part checksums, not an upload's")
+^s3tests\.functional\.test_s3::test_object_checksum_sha256$
+^s3tests\.functional\.test_s3::test_object_checksum_sha512$
+^s3tests\.functional\.test_s3::test_object_checksum_crc64nvme$
+^s3tests\.functional\.test_s3::test_object_checksum_type_full_object$
+^s3tests\.functional\.test_s3::test_get_checksum_object_attributes$
