@@ -284,6 +284,12 @@ func (s *Store) stopsAfterLink() bool { return olhStopAfterLink != nil && olhSto
 //     https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9445-L9452 at v20.2.4;
 //     docs/differences.md, "A versioned write retries when the key's OLH
 //     head goes between its read and its init").
+//   - A link of a named version that names no epoch and finds the name's OLH
+//     entry gone, a failed clear of a radosgw's having taken it, and the name
+//     past healOLH's repair, names an epoch the replay takes (aboveLost), in
+//     this and every later attempt. radosgw's link starts the entry at
+//     epoch 2, and its replay passes the link over (docs/differences.md, "A
+//     versioned write whose key's OLH entry is gone reads as written").
 //   - A link that fails cancels the modification, unless its outcome is
 //     unknown (outcomeUnknown), when its pending attr stays: set_olh cancels
 //     it then too
@@ -363,13 +369,16 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 		}
 		return err
 	}
-	lost := false
+	// chooses is set for a link whose epoch is this function's to choose, and
+	// above once the index refused one of them for want of an OLH entry.
+	chooses := key.Instance != "" && p.Epoch == 0
+	lost, above := false, false
 	inited := p.Inited
-	// beforeInit ends an attempt that sent no init. Every earlier attempt
-	// ended before its link or on the class's refusal of it, so no link of
-	// the write can land, even when the context that ended was the client's:
-	// the version is removed past it, and the caller's inited modification,
-	// when no attempt took it, is canceled past it.
+	// beforeInit ends an attempt that sent no init, or canceled the one it
+	// sent. Every earlier link was refused, so no link of the write can land,
+	// even when the context that ended was the client's: the version is
+	// removed past it, and the caller's inited modification, when no attempt
+	// took it, is canceled past it.
 	beforeInit := func(err error) error {
 		err = fmt.Errorf("linking %s: %w", what, err)
 		if inited != nil {
@@ -429,19 +438,32 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 		if a.entry != nil {
 			f.cmps = append(slices.Clone(held), *a.entry)
 		}
-		f.hasOLH = !lost && p.Relink == nil && olhApplied(head)
-		err = idx.linkOLH(after, head, key, opTag, f)
-		if f.hasOLH && errors.Is(err, radosclient.ErrCanceled) {
-			l := s.healOLH(ctx, idx, head, opTag, "")
-			lost = l.lost
-			if l.healed {
-				s.olhCancelModification(after, head, opTag)
-				continue
+		// gone has this attempt choose the link's epoch: another writer may
+		// have made the entry since the refusal, at an epoch still too low.
+		looked, gone := above, above
+		if !above {
+			f.hasOLH = !lost && p.Relink == nil && olhApplied(head)
+			err = idx.linkOLH(after, head, key, opTag, f)
+			if f.hasOLH && errors.Is(err, radosclient.ErrCanceled) {
+				l := s.healOLH(ctx, idx, head, opTag, "")
+				if l.healed {
+					s.olhCancelModification(after, head, opTag)
+					continue
+				}
+				above, gone, lost = chooses, l.lost && chooses, l.lost && !chooses
+				if lost {
+					f.hasOLH = false
+					err = idx.linkOLH(after, head, key, opTag, f)
+				}
 			}
-			if lost {
-				f.hasOLH = false
-				err = idx.linkOLH(after, head, key, opTag, f)
+		}
+		if gone {
+			at, aerr := idx.aboveLost(after, head, f)
+			if aerr != nil {
+				s.olhCancelModification(context.WithoutCancel(after), head, opTag)
+				return beforeInit(aerr)
 			}
+			err = idx.linkOLH(after, head, key, opTag, at)
 		}
 		if err == nil {
 			if a.check != nil && !s.stopsAfterLink() {
@@ -460,12 +482,19 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 			s.olhCancelModification(after, head, opTag)
 		}
 		if errors.Is(err, radosclient.ErrCanceled) {
-			// An entry cleared since condEntry read it needs no repair.
-			cleared := func(err error) bool { return a.entry != nil && errors.Is(err, radosclient.ErrNotFound) }
-			if rerr := s.repairOLH(ctx, idx, head); rerr != nil && !errors.Is(rerr, radosclient.ErrCanceled) && !cleared(rerr) {
+			// An entry that is gone needs no repair: a link above its epochs
+			// takes it as absent, and one cleared since condEntry read it is
+			// read again.
+			rerr := s.repairOLH(ctx, idx, head)
+			if (above || a.entry != nil) && errors.Is(rerr, radosclient.ErrNotFound) {
+				rerr = nil
+			}
+			if rerr != nil && !errors.Is(rerr, radosclient.ErrCanceled) {
 				return unlinked(fmt.Errorf("linking %s: %w", what, rerr))
 			}
-			if len(held) > 0 {
+			// The first refusal of an epoch chosen above may be another
+			// writer's new entry, which the next attempt reads.
+			if len(held) > 0 && above == looked {
 				return fmt.Errorf("linking %s: %w", what, errRelinkMoved)
 			}
 			continue

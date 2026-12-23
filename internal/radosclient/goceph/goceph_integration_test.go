@@ -1165,27 +1165,38 @@ func hobjectOrder(ns string) func(a, b string) int {
 	}
 }
 
-var _ = Describe("goceph listing pages and the fsid against the populated zone", Label("integration"), func() {
-	var (
-		cluster  radosclient.Cluster
-		metaPool string
-	)
+var _ = Describe("goceph listing pages and the fsid", Label("integration"), func() {
+	var cluster radosclient.Cluster
 
 	BeforeEach(func(ctx SpecContext) {
-		conf := cephtest.Conf()
-		var m struct {
-			Pools struct {
-				Meta string `json:"meta"`
-			} `json:"pools"`
-		}
-		cephtest.ReadManifest(conf, &m)
-		Expect(m.Pools.Meta).NotTo(BeEmpty(), "manifest.json names the zone's meta pool")
-		metaPool = m.Pools.Meta
 		var err error
-		cluster, err = goceph.Connect(ctx, goceph.Config{ConfigFile: conf})
+		cluster, err = goceph.Connect(ctx, goceph.Config{ConfigFile: cephtest.Conf()})
 		Expect(err).NotTo(HaveOccurred())
 		DeferCleanup(func() { Expect(cluster.Close()).To(Succeed()) })
 	})
+
+	// fill opens the scratch pool's namespace ns and leaves it holding names
+	// alone, until the spec ends.
+	fill := func(ctx context.Context, ns string, names []string) radosclient.Pool {
+		GinkgoHelper()
+		pool, err := cluster.Pool(ctx, cephtest.TestPool, ns)
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { Expect(pool.Close()).To(Succeed()) })
+		removeAll := func(ctx context.Context) {
+			for _, oid := range listAll(ctx, pool) {
+				removeObject(pool, oid)
+			}
+		}
+		removeAll(ctx) // what a killed run left
+		DeferCleanup(func(ctx SpecContext) { removeAll(ctx) })
+		for _, oid := range names {
+			w := radosclient.NewWriteOp()
+			w.Create(false)
+			_, err = pool.Write(ctx, oid, w, radosclient.OpFlagNone)
+			Expect(err).NotTo(HaveOccurred())
+		}
+		return pool
+	}
 
 	It("reports the fsid the monitors answer ceph fsid with", func(ctx SpecContext) {
 		out, status, err := cluster.MonCommand(ctx, []byte(`{"prefix": "fsid", "format": "json"}`))
@@ -1198,13 +1209,17 @@ var _ = Describe("goceph listing pages and the fsid against the populated zone",
 		Expect(cluster.FSID()).To(Equal(mon.FSID))
 	})
 
-	DescribeTable("pages the users.uid namespace into its full listing",
+	// No namespace of the zone's will do: other packages' specs write there
+	// while this one compares two listings.
+	DescribeTable("pages a namespace into its full listing",
 		func(ctx SpecContext, limit int) {
-			pool, err := cluster.Pool(ctx, metaPool, "users.uid")
-			Expect(err).NotTo(HaveOccurred())
-			DeferCleanup(func() { Expect(pool.Close()).To(Succeed()) })
+			var names []string
+			for i := range 20 {
+				names = append(names, fmt.Sprintf("page-%02d", i))
+			}
+			pool := fill(ctx, "goceph-pages", names)
 			all := listAll(ctx, pool)
-			Expect(all).NotTo(BeEmpty(), "the populated zone has users")
+			Expect(all).To(ConsistOf(names))
 			Expect(pageFrom(ctx, pool, "", limit, len(all))).To(Equal(all))
 		},
 		Entry("one at a time", 1),
@@ -1217,16 +1232,6 @@ var _ = Describe("goceph listing pages and the fsid against the populated zone",
 		// scratch listing takes its name, in the scratch pool.
 		const ns = "users.uid"
 		pairs := [][2]string{{"user-155108", "user-327421"}, {"user-318489", "user-326802"}}
-		pool, err := cluster.Pool(ctx, cephtest.TestPool, ns)
-		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(func() { Expect(pool.Close()).To(Succeed()) })
-		removeAll := func(ctx context.Context) {
-			for _, oid := range listAll(ctx, pool) {
-				removeObject(pool, oid)
-			}
-		}
-		removeAll(ctx) // what a killed run left
-		DeferCleanup(func(ctx SpecContext) { removeAll(ctx) })
 		var names []string
 		for _, pair := range pairs {
 			Expect(radosclient.PlacementHash(ns, pair[0])).To(Equal(radosclient.PlacementHash(ns, pair[1])))
@@ -1235,13 +1240,8 @@ var _ = Describe("goceph listing pages and the fsid against the populated zone",
 		for i := range 50 {
 			names = append(names, fmt.Sprintf("nlist-%02d", i))
 		}
-		for _, oid := range names {
-			w := radosclient.NewWriteOp()
-			w.Create(false)
-			_, err = pool.Write(ctx, oid, w, radosclient.OpFlagNone)
-			Expect(err).NotTo(HaveOccurred())
-		}
 
+		pool := fill(ctx, ns, names)
 		all := listAll(ctx, pool)
 		Expect(all).To(ConsistOf(names))
 		Expect(slices.IsSortedFunc(all, hobjectOrder(ns))).To(BeTrue(), "RADOS lists by bit-reversed placement hash, then by name")

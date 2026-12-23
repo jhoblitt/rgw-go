@@ -19,7 +19,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/cls/lock"
 	"github.com/jhoblitt/rgw-go/internal/cls/rgw"
 	"github.com/jhoblitt/rgw-go/internal/cls/version"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
@@ -760,7 +759,7 @@ type instanceEntry struct {
 	bi rgw.BIEntry
 }
 
-// versionInstancesPage is the instance entries versionInstances reads at once,
+// versionInstancesPage is the instance entries instanceEntries reads at once,
 // the most the class answers. A spec lowers it to read more than one page.
 var versionInstancesPage uint32 = 1000
 
@@ -789,11 +788,28 @@ func (s *Store) versionInstances(ctx context.Context, rec *op.BucketRecord, key 
 	}); err != nil {
 		return nil, nil, err
 	}
+	if err := idx.instanceEntries(ctx, func(e instanceEntry) {
+		add(e.en.Key.Instance)
+		if beingWritten(&e.en, tag) {
+			writes = append(writes, e)
+		}
+	}); err != nil {
+		return nil, nil, err
+	}
+	return instances, writes, nil
+}
+
+// instanceEntries visits the instance entries of b's name on its shard, a page
+// of versionInstancesPage at a time (rgw.BIListInstances), an entry that does
+// not decode being the class's error.
+func (b *bucketOLHIndex) instanceEntries(ctx context.Context, visit func(instanceEntry)) error {
+	name := b.olhKey().Name
+	what := versionName(b.x.rec, b.x.obj.Key)
 	for after, more := "", true; more; {
 		var ret rgw.BIListRet
-		err := idx.x.readShard(ctx, func(sh indexShard) error {
+		err := b.x.readShard(ctx, func(sh indexShard) error {
 			rop := radosclient.NewReadOp()
-			res := rgw.BIListInstances(rop, key.IndexKeyName(), after, versionInstancesPage, s.release)
+			res := rgw.BIListInstances(rop, name, after, versionInstancesPage, b.x.s.release)
 			if _, err := sh.pool.Read(ctx, sh.oid, rop, radosclient.OpFlagNone); err != nil {
 				return err
 			}
@@ -802,27 +818,22 @@ func (s *Store) versionInstances(ctx context.Context, rec *op.BucketRecord, key 
 			return err
 		})
 		if err != nil {
-			return nil, nil, op.FromRADOS(fmt.Errorf("listing the instance entries of %s: %w", versionName(rec, key), err), op.ScopeObject)
+			return op.FromRADOS(fmt.Errorf("listing the instance entries of %s: %w", what, err), op.ScopeObject)
 		}
 		more = ret.IsTruncated && len(ret.Entries) > 0
 		for _, e := range ret.Entries {
 			if e.Type != rgw.BIIndexInstance {
-				more = false
-				break
+				return nil
 			}
-			d := denc.NewDecoder(e.Data)
-			en := rgw.DecodeDirEntry(d)
-			if err := d.Err(); err != nil {
-				return nil, nil, fmt.Errorf("%w: decoding the index entry %q of %s: %w", op.ErrUnknown, e.Idx, versionName(rec, key), err)
+			en, err := decodeDirEntry(e.Data)
+			if err != nil {
+				return fmt.Errorf("decoding the index entry %q of %s: %w", e.Idx, what, err)
 			}
-			add(en.Key.Instance)
-			if beingWritten(&en, tag) {
-				writes = append(writes, instanceEntry{en: en, bi: e})
-			}
+			visit(instanceEntry{en: en, bi: e})
 			after = e.Idx
 		}
 	}
-	return instances, writes, nil
+	return nil
 }
 
 // isNullVersion reports whether key names its name's null version.

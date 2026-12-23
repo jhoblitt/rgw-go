@@ -176,7 +176,7 @@ func (s *Store) nothingBelow(ctx context.Context, idx *bucketOLHIndex, rec *op.B
 var errNoOLHEntry = errors.New("the key has no olh entry")
 
 // errOLHEntryBehind is a key whose OLH entry names a version at an epoch no
-// later than another version's: a client's write after the entry was lost
+// later than another version's: a radosgw's write after the entry was lost
 // makes it again at epoch 2. A transition's link of the later version at its
 // own epoch would make that one current over the client's.
 var errOLHEntryBehind = errors.New("the key's olh entry is behind its versions")

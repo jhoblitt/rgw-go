@@ -1035,6 +1035,31 @@ func (s *Store) ClearOLHIndexForTest(ctx context.Context, rec *op.BucketRecord, 
 	return s.newOLHIndex(rec, key).clear(ctx, head)
 }
 
+// EditIndexForTest writes the omap keys edit returns to key's index shard, and
+// removes the others it returns, given the shard's omap.
+func (s *Store) EditIndexForTest(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, edit func(omap map[string][]byte) (set map[string][]byte, rm []string)) error {
+	return s.newOLHIndex(rec, key).x.readShard(ctx, func(sh indexShard) error {
+		rop := radosclient.NewReadOp()
+		all := rop.OmapGetVals("", "", 1000)
+		if _, err := sh.pool.Read(ctx, sh.oid, rop, radosclient.OpFlagNone); err != nil {
+			return err
+		}
+		set, rm := edit(all.Values)
+		if len(set)+len(rm) == 0 {
+			return nil
+		}
+		w := radosclient.NewWriteOp()
+		if len(rm) > 0 {
+			w.OmapRmKeys(rm)
+		}
+		if len(set) > 0 {
+			w.OmapSet(set)
+		}
+		_, err := sh.pool.Write(ctx, sh.oid, w, radosclient.OpFlagNone)
+		return err
+	})
+}
+
 // DropLeftoversForTest removes what radosgw's delete of a version whose OLH
 // entry was lost leaves behind: the list entries of key's name, which no
 // request removes, and its OLH head, which the pending attr of the version's

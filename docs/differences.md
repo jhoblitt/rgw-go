@@ -15807,6 +15807,89 @@ does the following.
     until a later request finds the attr expired. Its bucket can be deleted
     before that, and the head then outlives it, as it does with radosgw. A
     repair leaves no such head: its replay takes the attr.
+- **A versioned write whose key's OLH entry is gone reads as written.** A
+  failed clear leaves the key's OLH head with its `olh.ver` and the key
+  without an OLH entry, and the class starts the next link's entry at epoch 2
+  ([cls_rgw.cc:1503-1517](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1503-L1517),
+  [cls_rgw.cc:1630-1644](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1630-L1644)).
+  radosgw's PUT there answers success, and the key reads 404, or serves an
+  older version, until its links have raised the entry past the old `olh.ver`
+  (docs/ceph-upstream-bugs.md, "[radosgw's versioned PUT reads 404 after a
+  failed removal of the key's OLH
+  head](ceph-upstream-bugs.md#radosgws-versioned-put-reads-404-after-a-failed-removal-of-the-keys-olh-head)").
+  Where rgw-go does not repair the key (the entry above), its link of a named
+  version or a named delete marker carries the epoch above `olh.ver` and above
+  every version the key lists (`aboveLost`, `internal/driver/olh_heal.go`).
+  - The op requires the OLH entry still absent. When another writer has made
+    it since, the attempt starts again, and it chooses an epoch in the same
+    way over an entry that is still behind, which it compares as read.
+  - The class takes a named epoch, and later links of either gateway count on
+    from it. A radosgw logs that epoch as the class's own.
+  - The class cannot unlink a version listed right above a list entry that has
+    no instance entry, as one whose version was deleted ("[cls_rgw's unlink of
+    a version fails when the next one listed has no instance
+    entry](ceph-upstream-bugs.md#cls_rgws-unlink-of-a-version-fails-when-the-next-one-listed-has-no-instance-entry)").
+    So the link's op leaves none such below the new version, and the new
+    version can then be deleted:
+    - It takes the dead ones listed first off the list. A dead one has no
+      instance entry, and is a named delete marker or a named version whose own
+      object is not there (`versionDead`). The op requires each unchanged.
+    - The first one that stays, stored, null or with an object that could not
+      be read, has its instance entry required unchanged. A missing one is
+      written again from the list entry.
+    - Where a null write is under way, the class lists the null version again
+      at epoch 1 and leaves its older list entry, which has nothing behind it
+      once the null version is deleted. The link writes the null version's
+      entries at the epoch it was listed at instead (`nullConversion`), so it
+      is listed once, in its place. A null write that has only prepared by then
+      leaves the null version as it was stored, so one that cancels takes
+      nothing with it. Where the null write's own link came first, the link
+      takes the older list entry off.
+    - It looks for the objects of 16 at most, and keeps the 17th as one that is
+      stored. If that one is dead too, it is the key's latest version once the
+      new one is deleted, the key reads 404, and its own delete answers success
+      and removes nothing while the one below it is dead.
+    - On Tentacle a reshard under way copies none of the removal, the restored
+      entry and the null version's epoch, as its log holds none of them. A dead
+      entry that is back below the new version makes that version one the class
+      cannot unlink: its delete answers success and removes nothing. radosgw's
+      first link there, at epoch 2, can go below the dead entry, and its version
+      can then be deleted.
+  - A dead entry elsewhere stays, and the delete of the version listed right
+    above it answers success and removes nothing, as radosgw's does. Phase 2
+    Task C21 is to end that.
+  - A conditional write is checked against the versions the key lists, as
+    every conditional link is, dead entries aside where 16 or fewer have to be
+    looked at. One whose object cannot be read fails the write. With
+    `If-None-Match: *` on a key whose lost version is still stored and no read
+    shows it, the write answers 412, and the key then reads as that version.
+    Where the class
+    refuses to unlink a write so refused, it stays the key's current version,
+    and the write answers InternalError, not 412.
+  - Where the index shard cannot be read again, the write fails and removes
+    its version, as a success would promise a version that no read finds.
+  - A link whose epoch the caller gave, a transition's or a relist's, is sent
+    as before.
+  - What stays wrong in the listings, as with radosgw, until phase 2 Task C26:
+    the version that was current when the entry went stays flagged current
+    beside the new one, so ListObjects lists the key twice and
+    ListObjectVersions shows two latest versions. A null version or null
+    delete marker written after the loss is linked at epoch 2: the key reads
+    as written, but the older version is listed above it, both as the latest.
+  - A write to a key whose entry is there costs nothing more. One that finds
+    it gone costs one more read of the index shard, another where the key
+    lists a version, and one of the object of each version it takes for dead, or
+    looks for and finds. A key with an epoch of 2^32 or above, which only
+    multisite sync gives, costs one more for each 1000 of its versions, as the
+    class does not list those in order.
+  - What stays open: a radosgw that wrote the key first, after the loss, has
+    made the entry again at epoch 2. rgw-go's next link finds an entry, lets
+    the class count on from there, and can still read as not written until
+    the write after it. Phase 2 Task C25 is to end that.
+    Another such clear that lands between a write's link and its replay takes
+    the write's new entry too, and the key then reads as not written unless it
+    lists that version alone, which is repaired as above. Phase 2 Task C27 is
+    to end that.
 - **A replay carries out a removal over a stale listing.** Where a delete by
   version id found the OLH entry gone, the version stays listed: at an epoch
   above the entry the class made for the delete, or beside an entry that

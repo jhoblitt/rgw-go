@@ -1238,6 +1238,24 @@ var _ = Describe("the lifecycle pass on a bucket another gateway changes", func(
 				return n
 			}
 
+			// asRadosgws gives k's version instance, written since the entry was
+			// lost and current, the epoch a radosgw's link leaves it at.
+			asRadosgws := func(ctx context.Context, instance string) {
+				GinkgoHelper()
+				oid := shardOf(ctx)()
+				omap := c.Object(rookIndexPool, "", oid).Omap
+				olh, ok := c.OLHEntry(rookIndexPool, "", oid, "k")
+				Expect(ok).To(BeTrue())
+				Expect([]any{olh.Key.Instance, len(olh.PendingLog)}).To(Equal([]any{instance, 0}))
+				inst := rgwcls.InstanceIndexKey(olh.Key, false)
+				en := rgwcls.DecodeDirEntry(denc.NewDecoder(omap[inst]))
+				delete(omap, rgwcls.ListIndexKey(olh.Key, en.VersionedEpoch))
+				en.VersionedEpoch, olh.Epoch = 2, 2
+				omap[inst], omap[rgwcls.ListIndexKey(olh.Key, 2)] = encodeAt(en, r), encodeAt(en, r)
+				omap[rgwcls.OLHDataKey("k")] = encodeAt(olh, r)
+				c.Object(testDataPool, "", record(ctx, other).Info.Bucket.Marker+"_k").Xattrs[meta.AttrOLHVer] = []byte("2")
+			}
+
 			It("transitions no version over the one a client wrote after the key's olh entry was lost", func(ctx SpecContext) {
 				open(ctx, 1)
 				create(ctx, meta.BucketVersioned, tiering())
@@ -1254,23 +1272,31 @@ var _ = Describe("the lifecycle pass on a bucket another gateway changes", func(
 				}
 			})
 
-			It("transitions no noncurrent version over the one a client wrote after the key's olh entry was lost", func(ctx SpecContext) {
-				open(ctx, 1)
-				create(ctx, meta.BucketVersioned, noncurrentTo("move", "COLD"))
-				putK(ctx, "v0")
-				putK(ctx, "v1") // linked at epoch 3
-				loseAtLink(ctx, "v2")
-				putK(ctx, "v3") // makes the entry again at epoch 2
-				for range 3 {
-					clk.Advance(lcDay)
-					pass(ctx)
-					olh, ok := c.OLHEntry(rookIndexPool, "", shardOf(ctx)(), "k")
-					Expect(ok).To(BeTrue())
-					Expect(olh.Key.Instance).To(Equal("v3"))
-				}
-				Expect(rewritten(ctx, "v1")).To(BeFalse())
-				Expect(logs.String()).To(ContainSubstring(behind))
-			})
+			DescribeTable("transitions no noncurrent version over the one a client wrote after the key's olh entry was lost",
+				func(ctx SpecContext, radosgw bool) {
+					open(ctx, 1)
+					create(ctx, meta.BucketVersioned, noncurrentTo("move", "COLD"))
+					putK(ctx, "v0")
+					putK(ctx, "v1") // linked at epoch 3
+					loseAtLink(ctx, "v2")
+					putK(ctx, "v3")
+					if radosgw {
+						asRadosgws(ctx, "v3")
+					}
+					for range 3 {
+						clk.Advance(lcDay)
+						pass(ctx)
+						olh, ok := c.OLHEntry(rookIndexPool, "", shardOf(ctx)(), "k")
+						Expect(ok).To(BeTrue())
+						Expect(olh.Key.Instance).To(Equal("v3"))
+						Expect(current(ctx)).To(Equal("v3"))
+					}
+					Expect(rewritten(ctx, "v1")).To(Equal(!radosgw))
+					Expect(strings.Contains(logs.String(), behind)).To(Equal(radosgw))
+				},
+				Entry("through a radosgw, which makes the entry again at epoch 2", true),
+				Entry("through rgw-go, above every version listed", false),
+			)
 
 			It("leaves a version a client replaced between the listing and a current transition's read in its class", func(ctx SpecContext) {
 				open(ctx, 1)
@@ -1313,7 +1339,7 @@ var _ = Describe("the lifecycle pass on a bucket another gateway changes", func(
 				Expect(strings.Count(logs.String(), noEntry)).To(Equal(1))
 			})
 
-			It("keeps a client's write that lands between a transition's read and its link, the olh entry lost with it", func(ctx SpecContext) {
+			DescribeTable("keeps a client's write that lands between a transition's read and its link, the olh entry lost with it", func(ctx SpecContext, radosgw bool) {
 				open(ctx, 1)
 				create(ctx, meta.BucketVersioned, tiering())
 				putK(ctx, "v2")
@@ -1326,15 +1352,21 @@ var _ = Describe("the lifecycle pass on a bucket another gateway changes", func(
 					head.Xattrs[meta.AttrOLHVer] = []byte("1")
 					head.Version++
 					putK(ctx, "v3")
+					if radosgw {
+						asRadosgws(ctx, "v3")
+					}
 				})
 				pass(ctx)
 				Expect(*n).To(Equal(1))
-				Expect(logs.String()).To(ContainSubstring(behind))
+				Expect(strings.Contains(logs.String(), behind)).To(Equal(radosgw))
 				Expect(current(ctx)).To(Equal("v3"))
 				clk.Advance(lcDay)
 				pass(ctx)
 				Expect(current(ctx)).To(Equal("v3"))
-			})
+			},
+				Entry("through a radosgw", true),
+				Entry("through rgw-go", false),
+			)
 
 			DescribeTable("keeps a client's write current that lands between a current transition's read and its link",
 				func(ctx SpecContext, flags uint32, instance string, inWindow bool) {

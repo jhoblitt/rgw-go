@@ -562,9 +562,9 @@ func (s *Store) condBackoff(ctx context.Context, d time.Duration) error {
 
 // checkOLHLink is a conditional link's check of key, a version of idx's
 // name, after its link landed and before its replay. The link is void when
-// another version or marker holds an epoch above c.v0 and below the link's
-// own, or when the version c.matched names, or with c.null the null
-// version, is no longer listed. An unlink
+// another version or marker, one not dead (anyLive), holds
+// an epoch above c.v0 and below the link's own, or when the version c.matched
+// names, or with c.null the null version, is no longer listed. An unlink
 // leaves nothing above c.v0: the unlink of the current version promotes the
 // next one at that version's own epoch, write() setting the unlink's epoch
 // on an entry it has not read, which write_entries then reads back over it
@@ -591,10 +591,12 @@ func (s *Store) condBackoff(ctx context.Context, d time.Duration) error {
 // and removes the version, promoting the other writer's when the void one
 // was current, and the write answers PreconditionFailed; once the unlink
 // landed, a replay that failed is logged and left to the next update, as is
-// a version the class no longer found. A listing that fails leaves the
-// condition unknown, so the link is unlinked too and the listing's error
-// answered, a 5xx. An unlink whose outcome is unknown answers its error; one
-// that fails leaves the version linked and answers InternalError with it.
+// a version the class no longer found, once the name no longer lists it: the
+// class answers ENOENT too where it cannot read the version listed next, and
+// unlinks nothing. A listing that fails leaves the condition unknown, so the
+// link is unlinked too and the listing's error answered, a 5xx. An unlink whose
+// outcome is unknown answers its error; one that fails leaves the version
+// linked and answers InternalError with it.
 func (s *Store) checkOLHLink(ctx context.Context, idx *bucketOLHIndex, key meta.ObjKey, c *olhLinkCheck, skip bool) error {
 	what := versionName(idx.x.rec, key)
 	void, listed, cause := idx.linkVoid(ctx, key, c)
@@ -615,6 +617,9 @@ func (s *Store) checkOLHLink(ctx context.Context, idx *bucketOLHIndex, key meta.
 		}
 		return fmt.Errorf("linking %s: %w", what, cause)
 	case unlinkGone:
+		if _, listed, lerr := idx.linkVoid(ctx, key, c); lerr != nil || listed {
+			return fmt.Errorf("%w: linking %s: the class did not unlink it after %s, and it may stay linked: %w", op.ErrInternalError, what, cause.Error(), errors.Join(errUnlinkRefused, lerr))
+		}
 		return fmt.Errorf("linking %s: %w", what, cause)
 	case unlinkUnknown:
 		return fmt.Errorf("linking %s: unlinking it after %s left the unlink's outcome unknown: %w", what, cause.Error(), err)
@@ -622,20 +627,20 @@ func (s *Store) checkOLHLink(ctx context.Context, idx *bucketOLHIndex, key meta.
 	return fmt.Errorf("%w: linking %s: unlinking it after %s failed, so it stays linked: %w", op.ErrInternalError, what, cause.Error(), err)
 }
 
+// errUnlinkRefused is an unlink the class answered ENOENT for a version still
+// listed.
+var errUnlinkRefused = errors.New("the version listed next has no instance entry")
+
 // linkVoid reports whether c voids the link of key, from the name's versions
 // on b's shard down to the first other one at or below c.v0, and with c.null
 // on down to the null version's, wherever its epoch lists it, and whether
 // key's version is listed (checkOLHLink).
 func (b *bucketOLHIndex) linkVoid(ctx context.Context, key meta.ObjKey, c *olhLinkCheck) (void, listed bool, err error) {
-	type above struct {
-		epoch   uint64
-		matched bool
-	}
 	var (
 		own         uint64
 		matchedSeen bool
 		nullSeen    bool
-		others      []above
+		others      []rgw.DirEntry
 	)
 	err = b.listVersions(ctx, func(en rgw.DirEntry) bool {
 		if en.Key.Instance == key.Instance {
@@ -648,7 +653,7 @@ func (b *bucketOLHIndex) linkVoid(ctx context.Context, key meta.ObjKey, c *olhLi
 		if en.VersionedEpoch <= c.v0 {
 			return c.null && !nullSeen
 		}
-		others = append(others, above{epoch: en.VersionedEpoch, matched: matched})
+		others = append(others, en)
 		return true
 	})
 	switch {
@@ -657,13 +662,17 @@ func (b *bucketOLHIndex) linkVoid(ctx context.Context, key meta.ObjKey, c *olhLi
 	case c.matched != nil && !matchedSeen, c.null && !nullSeen:
 		return true, listed, nil
 	}
-	void = slices.ContainsFunc(others, func(o above) bool {
+	others = slices.DeleteFunc(others, func(en rgw.DirEntry) bool {
 		if listed {
-			return o.epoch < own
+			return en.VersionedEpoch >= own
 		}
-		return !o.matched
+		return c.matched != nil && en.Key.Instance == *c.matched
 	})
-	return void, listed, nil
+	if len(others) == 0 {
+		return false, listed, nil
+	}
+	void, err = b.anyLive(ctx, others)
+	return void, listed, err
 }
 
 // listVersions visits the list entries of b's name on its shard newest

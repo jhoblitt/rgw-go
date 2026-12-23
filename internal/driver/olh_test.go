@@ -701,7 +701,7 @@ var _ = Describe("the versioned link and unlink", func() {
 			}
 		})
 
-		It("lands the links after radosgw cleared an OLH despite a failed head removal, whose log starts again below olh.ver", func(ctx SpecContext) {
+		It("lands the links after radosgw cleared an OLH despite a failed head removal, above the olh.ver it left", func(ctx SpecContext) {
 			put(ctx, "v1")
 			fc.fail("obj_check_attrs_prefix", 1, syscall.EIO)
 			Expect(unlink(ctx, "v1", driver.OLHUnlink{})).To(Succeed())
@@ -714,11 +714,9 @@ var _ = Describe("the versioned link and unlink", func() {
 			Expect(ok).To(BeFalse(), "the index's OLH entry is gone")
 
 			put(ctx, "v2")
-			Expect(olhEntry(shard).Epoch).To(BeEquivalentTo(2), "the class starts the new OLH entry at epoch 2")
-			Expect(olhVer()).To(Equal("2"), "the replay read the link at epoch 2 and wrote olh.ver back to it")
-			Expect(target()).To(Equal("v1"), "the tie-break keeps the head's version: v1 sorts first")
-			Expect(pending()).To(BeEmpty())
-			Expect(olhEntry(shard).PendingLog).To(BeEmpty())
+			Expect(olhEntry(shard).Epoch).To(BeEquivalentTo(4), "the link names the epoch above the head's olh.ver")
+			settled(shard, "v2", "v2")
+			linkedLast(shard)
 
 			put(ctx, "v3")
 			settled(shard, "v3", "v2", "v3")
