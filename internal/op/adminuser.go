@@ -1040,7 +1040,9 @@ func (o *RemoveUser) VerifyPermission(_ context.Context, r *Request) error {
 // buckets of the user's own list refuse the removal with radosgw's EEXIST,
 // the 409 BucketAlreadyExists, unless PurgeData, which removes each with
 // its objects first. A bucket the list names that another owner now holds
-// is left alone. Then the user goes, and after it the user's entry in the
+// is left alone, and refuses the removal as well while its instance or its
+// entry point names the user, as a change of owner that is under way or
+// stopped leaves it. Then the user goes, and after it the user's entry in the
 // account users index, an entry already gone taken as removed. radosgw
 // unlinks the entry first
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/services/svc_user_rados.cc#L601-L610

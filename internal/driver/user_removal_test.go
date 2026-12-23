@@ -865,6 +865,165 @@ var _ = Describe("taking a user's keys away", func() {
 				Entry("removed", nil),
 				Entry("cut off by its context", context.DeadlineExceeded),
 			)
+
+			DescribeTable("refuses to remove a user who has been given a bucket, whose list stays",
+				func(ctx SpecContext, kind, ns, oid string) {
+					create(ctx, s)
+					c.Put(rookMetaPool, uidNS, "alice.buckets", nil)
+					ran := step(kind, ns, oid, func() { f.otherCreates(ctx, "bbb", aliceOwner) })
+					Expect(s.RemoveUser(ctx, get(ctx, s, alice))).To(MatchError(op.ErrBucketAlreadyExists))
+					Expect(*ran).To(BeTrue())
+					Expect(f.listing("bbb")).To(ConsistOf("alice"))
+					works()
+				},
+				Entry("before the removal takes the keys", "read", uidNS, "alice"),
+				Entry("while it takes the keys", "write", holdersNS, "AKTWO"),
+				Entry("while it takes the list", "write", uidNS, "alice.buckets"),
+			)
+
+			It("refuses to remove a user given a bucket its cache holds as another's", func(ctx SpecContext) {
+				create(ctx, other)
+				rec := f.otherCreates(ctx, "bbb", bobOwner)
+				Eventually(func() int {
+					n := c.Reads(rookMetaPool, rookRoot, "bbb")
+					Expect(s.GetBucket(ctx, "", "bbb")).To(HaveField("Info.Owner", bobOwner))
+					return c.Reads(rookMetaPool, rookRoot, "bbb") - n
+				}).WithTimeout(5*time.Second).WithPolling(time.Millisecond).Should(BeZero(), "s's cache serves the bucket")
+				f.loseNotifies()
+				Expect(other.ChownBucket(ctx, rec, aliceOwner, "Alice")).To(Succeed())
+				Expect(s.RemoveUser(ctx, get(ctx, s, alice))).To(MatchError(op.ErrBucketAlreadyExists))
+				c.Remove(rookMetaPool, rookRoot, "bbb")
+				Expect(s.RemoveUser(ctx, get(ctx, s, alice))).To(MatchError(op.ErrBucketAlreadyExists), "by the instance alone")
+				Expect(f.listing("bbb")).To(ConsistOf("alice"))
+				works()
+			})
+
+			DescribeTable("removes no user while a bucket of the user's list, or the list, cannot be read",
+				func(ctx SpecContext, account string, fail func(rec *op.BucketRecord)) {
+					create(ctx, s)
+					rec := f.otherCreates(ctx, "bbb", aliceOwner)
+					if account != "" {
+						change(ctx, s, alice, func(u *meta.UserInfo) { u.AccountID = account })
+					}
+					fail(rec)
+					err := s.RemoveUser(ctx, get(ctx, s, alice))
+					Expect(err).To(MatchError(op.ErrUnknown))
+					Expect(f.listing("bbb")).To(ConsistOf("alice"))
+					Expect(s.RemoveUser(ctx, get(ctx, s, alice))).To(MatchError(op.ErrBucketAlreadyExists))
+					works()
+				},
+				Entry("the bucket's entry point", "", func(*op.BucketRecord) { c.FailNextRead(rookMetaPool, rookRoot, "bbb", syscall.EIO) }),
+				Entry("the bucket's instance", "", func(rec *op.BucketRecord) {
+					c.FailNextRead(rookMetaPool, rookRoot, rec.Info.Bucket.InstanceOID(), syscall.EIO)
+				}),
+				Entry("the list's object", "", func(*op.BucketRecord) { c.FailNextRead(rookMetaPool, uidNS, "alice.buckets", syscall.EIO) }),
+				Entry("the list's entries", "", func(*op.BucketRecord) {
+					step("read", uidNS, "alice.buckets", func() {
+						step("read", uidNS, "alice.buckets", func() { c.FailNextRead(rookMetaPool, uidNS, "alice.buckets", syscall.EIO) })
+					})
+				}),
+				Entry("the bucket's entry point, of a user in an account", movedTo, func(*op.BucketRecord) { c.FailNextRead(rookMetaPool, rookRoot, "bbb", syscall.EIO) }),
+				Entry("the list's entries, of a user in an account", movedTo, func(*op.BucketRecord) { c.FailNextRead(rookMetaPool, uidNS, "alice.buckets", syscall.EIO) }),
+			)
+
+			It("refuses to remove a user whose bucket a delete that stopped left without its name, until a link by its id", func(ctx SpecContext) {
+				create(ctx, s)
+				rec := f.create(ctx, 0)
+				Expect(f.stopped(3, func() { Expect(f.deleteBucket(ctx)).NotTo(Succeed()) })).To(BeTrue())
+				Expect(c.Object(rookMetaPool, rookRoot, "b")).To(BeNil())
+				Expect(c.Object(rookMetaPool, rookRoot, rec.Info.Bucket.InstanceOID())).NotTo(BeNil())
+				Expect(s.RemoveUser(ctx, get(ctx, s, alice))).To(MatchError(op.ErrBucketAlreadyExists))
+				Expect(f.listing("b")).To(ConsistOf("alice"))
+				works()
+				f.ahead.Add(int64(time.Hour))
+				Expect(f.linkByID(ctx, rec, "carol")).To(Succeed())
+				Expect(s.RemoveUser(ctx, get(ctx, s, alice))).To(Succeed())
+				gone()
+			})
+
+			It("puts the keys back when the user's list changes each time the removal would take it", func(ctx SpecContext) {
+				create(ctx, s)
+				c.Put(rookMetaPool, uidNS, "alice.buckets", nil)
+				changes, inside := 0, false
+				c.BeforeWrite(rookMetaPool, uidNS, "alice.buckets", func(*fakerados.Object) {
+					if inside {
+						return
+					}
+					inside = true
+					changes++
+					Expect(other.LinkBucketForTest(ctx, aliceOwner, meta.BucketID{Name: "lost", ID: "id", Marker: "id"})).To(Succeed())
+					inside = false
+				})
+				Expect(s.RemoveUser(ctx, get(ctx, s, alice))).To(MatchError(op.ErrConcurrentModification))
+				Expect(changes).To(BeNumerically(">", 1))
+				works()
+				c.BeforeWrite(rookMetaPool, uidNS, "alice.buckets", nil)
+				Expect(s.RemoveUser(ctx, get(ctx, s, alice))).To(Succeed())
+				gone()
+			})
+
+			DescribeTable("refuses to remove a user in an account whose own list names a bucket of the user's",
+				func(ctx SpecContext, remove func(ctx context.Context) error) {
+					create(ctx, s)
+					f.otherCreates(ctx, "bbb", aliceOwner)
+					change(ctx, s, alice, func(u *meta.UserInfo) { u.AccountID = movedTo })
+					Expect(remove(ctx)).To(MatchError(op.ErrBucketAlreadyExists))
+					Expect(f.listing("bbb")).To(ConsistOf("alice"))
+					works()
+				},
+				Entry("by the store", func(ctx context.Context) error { return s.RemoveUser(ctx, get(ctx, s, alice)) }),
+				Entry("by the metadata route", func(ctx context.Context) error { return s.Remove(ctx, "user", "alice") }),
+			)
+
+			It("judges a user in an account by the own list as one outside it, which the store keeps when no bucket of it is the user's", func(ctx SpecContext) {
+				create(ctx, s)
+				theirs := f.otherCreates(ctx, "theirs", bobOwner)
+				Expect(other.LinkBucketForTest(ctx, aliceOwner, theirs.Info.Bucket)).To(Succeed())
+				change(ctx, s, alice, func(u *meta.UserInfo) { u.AccountID = movedTo })
+				remove := op.NewRemoveUser()
+				remove.UID = alice
+				Expect(f.run(ctx, s.Env(), remove)).To(MatchError(op.ErrBucketAlreadyExists))
+				Expect(s.Remove(ctx, "user", "alice")).To(MatchError(op.ErrBucketAlreadyExists))
+				works()
+				Expect(s.RemoveUser(ctx, get(ctx, s, alice))).To(Succeed())
+				Expect(f.listing("theirs")).To(ConsistOf("alice", "bob"))
+			})
+
+			It("refuses to remove a user made again with a bucket since another removal", func(ctx SpecContext) {
+				create(ctx, s)
+				step("write", holdersNS, "AKTWO", func() {
+					Expect(other.RemoveUser(ctx, get(ctx, other, alice))).To(Succeed())
+					create(ctx, other)
+					f.otherCreates(ctx, "bbb", aliceOwner)
+				})
+				Expect(s.RemoveUser(ctx, get(ctx, s, alice))).To(MatchError(op.ErrBucketAlreadyExists))
+				Expect(f.listing("bbb")).To(ConsistOf("alice"))
+				works()
+			})
+
+			It("removes a user whose list names a bucket that is gone or another's", func(ctx SpecContext) {
+				create(ctx, s)
+				f.otherCreates(ctx, "theirs", bobOwner)
+				for _, name := range []string{"theirs", "lost"} {
+					Expect(other.LinkBucketForTest(ctx, aliceOwner, meta.BucketID{Name: name, ID: "id", Marker: "id"})).To(Succeed())
+				}
+				Expect(s.RemoveUser(ctx, get(ctx, s, alice))).To(Succeed())
+				gone()
+				Expect(f.listing("theirs")).To(ConsistOf("bob"))
+			})
+
+			It("keeps the list when the stored user is in an account, whatever the record says, and stops when it cannot be read", func(ctx SpecContext) {
+				create(ctx, s)
+				c.Put(rookMetaPool, uidNS, "alice.buckets", nil)
+				c.FailNextRead(rookMetaPool, uidNS, "alice.buckets", syscall.EIO)
+				Expect(s.RemoveUser(ctx, get(ctx, s, alice))).To(And(HaveOccurred(), Not(MatchError(op.ErrBucketAlreadyExists))))
+				Expect(c.Object(rookMetaPool, uidNS, "alice")).NotTo(BeNil())
+				change(ctx, s, alice, func(u *meta.UserInfo) { u.AccountID = "RGW00000000000000001" })
+				rec := get(ctx, s, alice)
+				rec.Info.AccountID = ""
+				Expect(s.RemoveUser(ctx, rec)).To(Succeed())
+				Expect(c.Object(rookMetaPool, uidNS, "alice.buckets")).NotTo(BeNil())
+			})
 		})
 	}
 })

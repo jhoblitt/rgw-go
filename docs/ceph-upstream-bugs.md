@@ -5750,8 +5750,9 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** does not reproduce it. `RemoveUser` (`internal/driver/user.go`)
   reads the user from RADOS first and refuses one that changed,
   ConcurrentModification, before it removes anything. When a write lands after
-  that read it answers the same and puts the indexes back, though not the bucket
-  list. A user that is gone is NoSuchUser.
+  that read it answers the same and puts the indexes back. It keeps a bucket
+  list that names a bucket either of whose records names the user, and answers
+  BucketAlreadyExists. A user that is gone is NoSuchUser.
 - **Upstream:** [#82447](https://tracker.ceph.com/issues/82447), ours, New on
   2026-12-23. No fix PR.
 - **Found:** phase 1 metadata plane (unit M, Task 4), 2026-10-01,
@@ -30672,7 +30673,7 @@ Every new entry adds its row to this table, in document order.
 - **Releases:** checked at v19.2.7 and v20.2.4.
 - **rgw-go:** matches radosgw. Its `RemoveUser` removes what
   `remove_user_info` removes and leaves the otp object
-  (`internal/driver/user.go:856-890`), so a removal through either gateway
+  (`internal/driver/user.go:858-897`), so a removal through either gateway
   leaves the same state. Its otp metadata section is both a read path for
   the seeds left behind, `GET /admin/metadata/otp?key=user:<uid>` to a
   caller with the `metadata` read cap, and rgw-go's only path that removes

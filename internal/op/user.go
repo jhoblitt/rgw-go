@@ -87,7 +87,9 @@ type UserStore interface {
 	// each index only while it names the user. What the user holds is the
 	// store's own, not rec's or a cache's. A missing user is ErrNoSuchUser, and
 	// one not at rec.Version, when its Ver is not 0, or written while the
-	// removal runs, ErrConcurrentModification with the user's keys left
+	// removal runs, ErrConcurrentModification, and one whose list names a
+	// bucket whose instance or entry point names the user, as a user's in an
+	// account can too, ErrBucketAlreadyExists, both with the user's keys left
 	// working. On any other error the user is still there, without the keys
 	// already removed, and a second removal finishes.
 	RemoveUser(ctx context.Context, rec *UserRecord) error

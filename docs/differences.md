@@ -862,7 +862,7 @@ review and verified against the tree.
   users index clean where radosgw leaves entries behind.** On
   `/admin/user` create, info, modify and remove, rgw-go differs from
   radosgw's `RGWUser` paths (`driver/rados/rgw_user.cc` at v19.2.6 and
-  v20.2.4) in ten ways:
+  v20.2.4) in eleven ways:
   - A failed read of a user, of the email index or of the access key
     index fails the request. radosgw's `RGWUser::init` and its duplicate
     checks count any failure as "no such user", so a RADOS error there
@@ -916,9 +916,10 @@ review and verified against the tree.
     removes the listed bucket whoever owns it. The owner is judged on the
     instance and on the entry point, read past the metadata cache, before
     the purge and again before each page of it, and the user's removal goes
-    on to the next bucket when either names another owner. rgw-go's own link
-    and chown of the bucket are refused while the purge holds it ("An admin
-    purge claims its bucket first"). radosgw's and radosgw-admin's know no
+    on to the next bucket when either names another owner. The user itself
+    then stays while either still names the user (the bucket list, below).
+    rgw-go's own link and chown of the bucket are refused while the purge holds
+    it ("An admin purge claims its bucket first"). radosgw's and radosgw-admin's know no
     claim, so one that lands during the purge loses at most the page in
     hand: 1000 listed objects, or 1000 of the uploads a purge aborts before
     or after them.
@@ -994,6 +995,66 @@ review and verified against the tree.
     `rados`, a request that takes the key or the email from the user answers 500
     as well but is stored, and the user can then be removed. The object stays,
     and refuses the key id or the email to every user until it is deleted.
+  - radosgw's user removal deletes the user's bucket list whatever it names by
+    then, so a bucket made after the removal listed the user's buckets keeps an
+    owner that is gone (docs/ceph-upstream-bugs.md, "radosgw's user removal
+    reports success over a lost version race, leaving the user without its
+    indexes"). rgw-go reads the list again as it deletes it. While the list
+    names a bucket whose instance or entry point names the user, the removal
+    answers 409 BucketAlreadyExists, as one without purge-data does that finds
+    a bucket, and leaves the list and the user's keys as they were. The list
+    goes only as it was read, and an entry of a bucket that is gone, or that
+    both records give to others, goes with it. A bucket whose name a delete has
+    taken is judged by its instance. The list a user in an account can still have
+    refuses the removal the same way, and otherwise stays, as radosgw's does.
+
+    One record is enough because a change of owner writes the two apart, and a
+    removal between them cannot tell the new owner from the old: rgw-go's link
+    and chown and radosgw's link write the instance first, radosgw's chown the
+    entry point. So while a change runs, and after one that stopped, the old
+    owner is refused as well as the new one, each for as long as the user's own
+    list names the bucket, purge-data or not. The way out is to finish the
+    change: `PUT /admin/bucket` with the bucket, by its `bucket-id` when its name
+    is gone, and the `uid` it was meant for, or any other user's, sets both
+    records and takes the bucket off the lists of the owners they named. The user
+    can then be removed, with purge-data when the bucket is now theirs. `GET
+    /admin/bucket?uid=<uid>` lists the buckets to look at.
+
+    A rename that stopped is finished only by the same rename, with the `uid` and
+    the `new-bucket-name` it had ("Bucket link and unlink write differently from
+    radosgw"). One that stopped before it wrote the new owner's list lets that
+    user be removed. The rename then answers 404 NoSuchKey, and every other link,
+    unlink and metadata put of the bucket 409 ConcurrentModification, so an old
+    owner whose list still names the bucket is refused for good. The way out is
+    to create the new owner again and run the rename again.
+
+    The removal knows of the buckets the user's own list names. When one of a
+    bucket's records names the user and that list lacks it, the removal answers
+    200 and leaves the bucket with an owner that is gone. A user made later with
+    that uid owns it:
+
+    - A change of owner that stopped, as its gateway died or its client left.
+      It names the new owner in the instance before that owner's list has the
+      bucket, and the old one in the entry point after that owner's list has let
+      it go. After the second write of a link neither list has the bucket, and
+      both users can be removed. A chown, a rename and the adoption of a user's
+      buckets into an account stop in such states too (plan task F70), and a
+      create that stops before it writes the list leaves one (plan task F68).
+    - An unlink, `POST /admin/bucket`, which takes the bucket off the list and
+      leaves the user in both records, as radosgw's does. A removal with
+      purge-data then leaves the bucket's objects as well ([radosgw's user removal
+      with purge-data leaves a bucket an unlink took off the user's
+      list](ceph-upstream-bugs.md#radosgws-user-removal-with-purge-data-leaves-a-bucket-an-unlink-took-off-the-users-list);
+      plan task F76).
+    - A bucket made for the user, or given to them, whose list entry is written
+      once the removal has deleted the list. The list made again with it names
+      the bucket (plan task F70).
+    - radosgw's chown between its write of the new owner's list and of the entry
+      point, which looks as an entry left from a bucket another owner holds
+      does.
+
+    `PUT /admin/bucket` then links the bucket to another user, unless a rename
+    stopped, which is finished as above.
   - radosgw writes a user's email index after the user, over whatever it
     holds unless the write is exclusive, so two concurrent writes giving
     one email to two users both store it and the index names the last, and
@@ -2422,10 +2483,10 @@ review and verified against the tree.
     routes answer store failures, and keep the account users index"). The
     IAM group users index radosgw's write links is not written: rgw-go
     refuses a group member's requests outright.
-  - A user removal refuses with 409 BucketAlreadyExists a user outside an
-    account whose bucket list holds a bucket, as the user removal route
-    does; radosgw removes the user and its bucket list, leaving its
-    buckets in no owner's list.
+  - A user removal refuses with 409 BucketAlreadyExists a user whose own
+    bucket list holds a bucket, one in an account included, as the user
+    removal route does; radosgw removes the user, and for one outside an
+    account the bucket list, leaving its buckets in no owner's list.
   - A bucket entry point put answers 400 InvalidArgument for a document
     naming another bucket than the key, an instance that does not exist,
     or an owner other than that instance's, as such an entry point is a
