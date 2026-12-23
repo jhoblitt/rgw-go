@@ -10527,22 +10527,46 @@ Every new entry adds its row to this table, in document order.
     `implicit_ref` (`driver/rados/rgw_gc.cc:684`, `:696`), which drops the
     tail writer's implicit reference, the only one, and removes the tail
     (`cls/refcount/cls_refcount.cc:112-132` at both tags).
+  - The other form streams the data: `copy_obj` hands an object without a
+    tail, one whose tails lie under another placement rule or pool and one
+    whose head is larger than a chunk to `copy_obj_data`, before it asks
+    whether the copy is onto itself
+    ([rgw_rados.cc:4878-4922](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L4878-L4922),
+    [rgw_rados.cc:5103-5150](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L5103-L5150)),
+    and `AtomicObjectProcessor::complete` writes the head through the same
+    `write_meta`
+    ([rgw_putobj_processor.cc:369-393](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_putobj_processor.cc#L369-L393),
+    [rgw_putobj_processor.cc:399-427](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_putobj_processor.cc#L399-L427)),
+    whose guarded pass reads the head anew
+    ([rgw_rados.cc:3336-3339](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L3336-L3339) and
+    [rgw_rados.cc:3451-3473](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L3451-L3473),
+    [rgw_rados.cc:3457-3460](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3457-L3460) and
+    [rgw_rados.cc:3572-3594](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3572-L3594)).
+    A PUT or a DELETE that begins and ends between the copy's read and its
+    head write is answered 200 or 204, and the copy then lands the old bytes
+    over the new object or creates the deleted one again, and answers 200.
 - **Impact:** data loss: after `rgw_gc_obj_min_wait` the object keeps
   only its head chunk while its manifest names tails that are gone, and a
-  PUT the copy overwrote leaks its tails. A client reaches it with a
-  self-copy that changes metadata (`x-amz-metadata-directive: REPLACE`)
-  racing a PUT or DELETE of the same key.
-- **Releases:** checked at v19.2.6 and v20.2.4.
+  PUT the copy overwrote leaks its tails. In the form that streams the
+  object that results is whole, but the acknowledged PUT or DELETE is undone;
+  every object of up to 4 MiB is copied so by default. A client reaches both
+  with a self-copy that changes metadata
+  (`x-amz-metadata-directive: REPLACE`) racing a PUT or DELETE of the same
+  key; the window is the whole copy.
+- **Releases:** checked at v19.2.6 and v20.2.4, the form that streams at
+  v19.2.7 and v20.2.4.
 - **rgw-go:** guards a copy onto itself on the head it read, without an
   exclusive create, and answers a lost race with 409
   ConcurrentModification or 404 NoSuchKey, leaving the newer object or the
-  deletion (`shareTails`, `internal/driver/copy.go`, and `headWrite.expect`,
-  `internal/driver/headwrite.go`; `docs/differences.md`, "A copy onto
-  itself is guarded on the head it read").
+  deletion (`shareTails` and `copyData`, `internal/driver/copy.go`, and
+  `headWrite.expect`, `internal/driver/headwrite.go`; `docs/differences.md`,
+  "A copy onto itself is guarded on the head it read").
 - **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 1 unit W, Task 8 review, 2026-10-05, reading
   `copy_obj`'s self-copy path with `write_meta`; derived from the source,
-  not reproduced.
+  not reproduced. The form that streams: V44's implementation and review,
+  2026-12-22, which ran it on rgw-go's own copy, then unguarded, on the RADOS
+  emulator; radosgw's is by reading.
 
 ## radosgw fails every tail-sharing copy on a zero rgw_max_copy_obj_concurrent_io
 
