@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"bytes"
 	"fmt"
 	"log"
 	"log/slog"
@@ -200,13 +201,13 @@ var _ = Describe("Parse's sets of a statement's principals and resources", func(
 		opts := ParseOptions{Tenant: tenant, Release: r, Context: ctx}
 		// alone is the statement a document of these members parses to.
 		alone := func(members string) *Statement {
-			return &parsed(newParser(inStatement(members), opts)).Statements[0]
+			return parsed(newParser(inStatement(members), opts)).Statements[0]
 		}
 		for range 200 {
 			var text strings.Builder
-			var want []Statement
+			var want []*Statement
 			for range 3 {
-				w := Statement{Effect: Deny}
+				w := &Statement{Effect: Deny}
 				// Principal takes a type once, so its entries are grouped.
 				named := pick(types)
 				slices.SortStableFunc(named, func(a, b entry) int { return strings.Compare(a.typ, b.typ) })
@@ -261,4 +262,55 @@ var _ = Describe("Parse's sets of a statement's principals and resources", func(
 		Entry("on Tentacle, for a tenant", denc.Tentacle, new("t")),
 		Entry("on Tentacle, for no tenant", denc.Tentacle, nil),
 	)
+})
+
+var bothReleases = []denc.Release{denc.Squid, denc.Tentacle}
+
+// logged is the default logger's lines of level WARN and up while the spec
+// runs, through a JSON handler as rgw-go logs, or a text one.
+func logged(text bool) *bytes.Buffer {
+	var buf bytes.Buffer
+	oldLogger, oldWriter, oldFlags := slog.Default(), log.Writer(), log.Flags()
+	var h slog.Handler = slog.NewJSONHandler(&buf, nil)
+	if text {
+		h = slog.NewTextHandler(&buf, nil)
+	}
+	slog.SetDefault(slog.New(h))
+	DeferCleanup(func() {
+		slog.SetDefault(oldLogger)
+		log.SetOutput(oldWriter)
+		log.SetFlags(oldFlags)
+	})
+	return &buf
+}
+
+var _ = Describe("Parse's cost for each byte of a document", func() {
+	It("holds nothing for a statement that sets nothing but its place", func(ctx SpecContext) {
+		for _, r := range bothReleases {
+			pol := parsed(newParser(`{"Statement":[`+strings.Repeat(`{},`, 1000)+`{"Condition":{}},{"Principal":{}}]}`,
+				ParseOptions{Release: r, Context: ctx}))
+			Expect(pol.Statements).To(HaveLen(1002))
+			for _, st := range pol.Statements {
+				Expect(st).To(BeIdenticalTo(emptyStatement))
+			}
+		}
+	})
+
+	It("never writes to the statement the empty ones share", func(ctx SpecContext) {
+		for _, member := range []string{
+			`"Sid":"a"`, `"Effect":"Allow"`, `"Principal":"*"`, `"NotPrincipal":"*"`, `"Principal":{"AWS":"a"}`,
+			`"NotPrincipal":{"AWS":"a"}`, `"Principal":{"CanonicalUser":"a"}`, `"Action":"s3:*"`, `"NotAction":["*"]`,
+			`"Resource":"*"`, `"NotResource":"*"`, `"Condition":{"Bool":{"k":[]}}`, `"Condition":{"NumericEquals":{"k":1}}`,
+			`"Condition":{"Null":{"k":["${a}","b"]}}`,
+		} {
+			for _, r := range bothReleases {
+				logged(false)
+				alone := parsed(newParser(`{"Statement":{`+member+`}}`, ParseOptions{Release: r, Context: ctx})).Statements[0]
+				Expect(alone).NotTo(BeIdenticalTo(emptyStatement), member)
+				pol := parsed(newParser(`{"Statement":[{},{`+member+`},{}]}`, ParseOptions{Release: r, Context: ctx}))
+				Expect(pol.Statements).To(Equal([]*Statement{{}, alone, {}}), "%s on %s", member, r)
+				Expect(*emptyStatement).To(Equal(Statement{}), member)
+			}
+		}
+	})
 })

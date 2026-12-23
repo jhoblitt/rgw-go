@@ -249,11 +249,26 @@ func (p *parser) refusal() string { return p.annotation }
 // (docs/ceph-upstream-bugs.md, the entry on JSON true, false and null).
 func (p *parser) literal() bool { return false }
 
+// emptyStatement is what every statement that sets nothing points at, so that
+// one costs a policy a pointer. Nothing may write to it: the parser takes a
+// statement to change from change.
+var emptyStatement = new(Statement)
+
+// statement is the current statement, to read, or nil before the first.
 func (p *parser) statement() *Statement {
 	if n := len(p.policy.Statements); n > 0 {
-		return &p.policy.Statements[n-1]
+		return p.policy.Statements[n-1]
 	}
 	return nil
+}
+
+// change is the current statement, to write to.
+func (p *parser) change() *Statement {
+	last := &p.policy.Statements[len(p.policy.Statements)-1]
+	if *last == emptyStatement {
+		*last = new(Statement)
+	}
+	return *last
 }
 
 func (p *parser) set(id tokenID) {
@@ -285,7 +300,7 @@ func (p *parser) startObject() bool {
 	}
 	st.objecting = true
 	if st.w.id == tokStatement {
-		p.policy.Statements = append(p.policy.Statements, Statement{})
+		p.policy.Statements = append(p.policy.Statements, emptyStatement)
 		p.principals.reset()
 		p.notPrincipals.reset()
 		p.resources.reset()
@@ -354,7 +369,7 @@ func (p *parser) key(s string) bool {
 		}
 		c := Condition{Op: Operator(st.w.specific), Key: s, IfExists: st.condIfExists}
 		p.push(kwCondKey)
-		t := p.statement()
+		t := p.change()
 		t.Conditions = append(t.Conditions, c)
 		return true
 	}
@@ -381,6 +396,9 @@ func (p *parser) str(s string) bool {
 	}
 	st := p.top()
 	t := p.statement()
+	if st.w.kind != kindPseudo && st.w.kind != kindTop {
+		t = p.change()
+	}
 	wildcard := s != "" && s[0] == '*'
 	isAction, validAction := false, false
 	switch {

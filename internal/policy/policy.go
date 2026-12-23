@@ -37,10 +37,12 @@ func (v Version) String() string {
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.h#L634-L691 at v20.2.4).
 type Policy struct {
 	// Text is the document the policy was parsed from, as stored.
-	Text       string
-	Version    Version
-	ID         *string
-	Statements []Statement
+	Text    string
+	Version Version
+	ID      *string
+	// Statements are in document order. The ones Parse found empty are one
+	// shared Statement, which nothing may change.
+	Statements []*Statement
 }
 
 // Eval is Policy::eval
@@ -73,7 +75,7 @@ func (p *Policy) Eval(env Env, id Identity, a Action, res *ARN, sem Semantics) E
 // support.
 func (p *Policy) IsPublic() bool {
 	for i := range p.Statements {
-		s := &p.Statements[i]
+		s := p.Statements[i]
 		if s.Effect == Allow && s.grantsEveryone() && !slices.ContainsFunc(s.Conditions, Condition.limitsGrant) {
 			return true
 		}
