@@ -19,6 +19,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // The documents here are written out by hand from RadosObject::dump_obj_layout
@@ -126,6 +127,10 @@ var _ = Describe("ObjectLayout", func() {
 	}
 
 	BeforeEach(func() {
+		if storeless.Current() {
+			c, plain = nil, nil
+			return
+		}
 		c = driver.NewCluster()
 		c.RegisterClass("version", fakerados.VersionClass(), fakerados.VersionWriteMethods...)
 		seedRookZone(c, "ceph-objectstore", true)
@@ -346,7 +351,7 @@ var _ = Describe("ObjectLayout", func() {
 			entries,
 		)
 
-		It("holds a golden for every shape the gate prints, on each release", func() {
+		It("holds a golden for every shape the gate prints, on each release", storeless.Spec, func() {
 			for _, r := range layoutGoldenReleases {
 				Expect(shapes(r.dir)).To(HaveLen(24), r.dir)
 			}

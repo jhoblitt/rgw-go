@@ -17,6 +17,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // recordingCluster is a fakerados cluster that counts its required-release
@@ -86,6 +87,11 @@ var _ = Describe("the driver", func() {
 		opts    *cephconf.Options
 	)
 	BeforeEach(func() {
+		opts = conf(map[string]string{"rgw_realm": "ceph-objectstore", "rgw_zonegroup": "ceph-objectstore", "rgw_zone": "ceph-objectstore"})
+		if storeless.Current() {
+			cluster = &recordingCluster{}
+			return
+		}
 		c := driver.NewCluster()
 		c.SetRequiredOSDRelease("squid")
 		// Open's gc shard initialization and the passes of the gc worker Run
@@ -94,7 +100,6 @@ var _ = Describe("the driver", func() {
 		c.RegisterClassMethods("rgw", fakerados.RGWClass(), fakerados.RGWMethods, fakerados.RGWWriteMethods)
 		seedRookZone(c, "ceph-objectstore", true)
 		cluster = &recordingCluster{Cluster: c}
-		opts = conf(map[string]string{"rgw_realm": "ceph-objectstore", "rgw_zonegroup": "ceph-objectstore", "rgw_zone": "ceph-objectstore"})
 	})
 
 	Describe("Open", func() {
@@ -127,7 +132,7 @@ var _ = Describe("the driver", func() {
 			Expect(s.Release()).To(Equal(denc.Tentacle))
 		})
 
-		It("fails when the required release cannot be read", func(ctx SpecContext) {
+		It("fails when the required release cannot be read", storeless.Spec, func(ctx SpecContext) {
 			boom := errors.New("osd dump failed")
 			cluster.releaseErr = boom
 			_, err := driver.Open(ctx, cluster, opts, driver.Options{})

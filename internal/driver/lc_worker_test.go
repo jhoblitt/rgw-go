@@ -25,6 +25,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // lcClock is the clock the worker specs run a cluster's locks and the
@@ -507,10 +508,14 @@ var _ = Describe("the lifecycle worker", func() {
 		w     *lcWorker
 	)
 	BeforeEach(func() {
-		c = newLCCluster()
 		clock = &lcClock{t: lcT0}
-		c.SetClock(clock.now)
-		s = newLCWorkerStore(c, 1)
+		if storeless.Current() {
+			c, s = nil, newLCWorkerStore(nil, 1)
+		} else {
+			c = newLCCluster()
+			c.SetClock(clock.now)
+			s = newLCWorkerStore(c, 1)
+		}
 		rec = &lcRecorder{}
 		waits = &lcWaits{}
 		ws = newLCWorkers(s, rec)
@@ -563,7 +568,7 @@ var _ = Describe("the lifecycle worker", func() {
 	}
 
 	Describe("the schedule", func() {
-		DescribeTable("works inside rgw_lifecycle_work_time, local time, both ends included",
+		DescribeTable("works inside rgw_lifecycle_work_time, local time, both ends included", storeless.Spec,
 			func(window lcWorkTime, at time.Time, want bool) {
 				s.opts.lcWorkTime = window
 				Expect(w.shouldWork(at)).To(Equal(want))
@@ -579,12 +584,12 @@ var _ = Describe("the lifecycle worker", func() {
 			Entry("22:29 local in 22:30-02:15", lcWorkTime{22, 30, 2, 15}, time.Date(2026, 10, 21, 22, 29, 0, 0, lcIST), false),
 		)
 
-		It("always works in debug mode", func() {
+		It("always works in debug mode", storeless.Spec, func() {
 			s.opts.lcDebugInterval = 10 * time.Second
 			Expect(w.shouldWork(time.Date(2026, 10, 21, 12, 0, 0, 0, lcIST))).To(BeTrue())
 		})
 
-		DescribeTable("waits until the window's next local start",
+		DescribeTable("waits until the window's next local start", storeless.Spec,
 			func(window lcWorkTime, end time.Time, want time.Duration) {
 				s.opts.lcWorkTime = window
 				Expect(w.nextStart(end.Add(-time.Hour), end)).To(Equal(want))
@@ -596,7 +601,7 @@ var _ = Describe("the lifecycle worker", func() {
 			Entry("the end's fraction dropped, as time_t drops it", lcWorkTime{endHour: 6}, time.Date(2026, 10, 21, 23, 59, 59, 500e6, lcIST), time.Second),
 		)
 
-		DescribeTable("in debug mode waits what remains of the interval since the pass started, in whole seconds",
+		DescribeTable("in debug mode waits what remains of the interval since the pass started, in whole seconds", storeless.Spec,
 			func(took, want time.Duration) {
 				s.opts.lcDebugInterval = 10 * time.Second
 				Expect(w.nextStart(lcT0, lcT0.Add(took))).To(Equal(want))
@@ -639,7 +644,7 @@ var _ = Describe("the lifecycle worker", func() {
 	})
 
 	Describe("startup", func() {
-		It("names worker ix's cookie lc_thrd: <ix>", func() {
+		It("names worker ix's cookie lc_thrd: <ix>", storeless.Spec, func() {
 			Expect(ws.worker(0).cookie).To(Equal("lc_thrd: 0"))
 			Expect(ws.worker(2).cookie).To(Equal("lc_thrd: 2"))
 		})
