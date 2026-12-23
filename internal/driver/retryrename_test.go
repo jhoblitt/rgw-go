@@ -216,13 +216,91 @@ var _ = Describe("a link that finishes a rename once radosgw gave a name of the 
 
 // suspend suspends uid by the admin op.
 func (f *removalFixture) suspend(ctx context.Context, uid string) error {
+	return f.setSuspended(ctx, f.other, uid, true)
+}
+
+func (f *removalFixture) setSuspended(ctx context.Context, by *driver.Store, uid string, suspended bool) error {
 	u := meta.NewUserInfo()
 	u.UserID, u.DisplayName = meta.UserID{ID: uid}, uid
 	seedUser(f.c, u, nil, meta.ObjVersion{Ver: 1, Tag: uid})
 	m := op.NewModifyUser()
-	m.UID, m.Suspended = u.UserID, new(true)
-	return f.run(ctx, f.other.Env(), m)
+	m.UID, m.Suspended = u.UserID, new(suspended)
+	return f.run(ctx, by.Env(), m)
 }
+
+// bucketGiven are the ways another gateway gives alice's b to bob.
+var bucketGiven = map[string]func(ctx context.Context, f *removalFixture) error{
+	"linked": func(ctx context.Context, f *removalFixture) error { return f.link(ctx, "bob", "b", "") },
+	"chowned": func(ctx context.Context, f *removalFixture) error {
+		return f.other.ChownBucket(ctx, f.record(ctx, f.other), bobOwner, "Bob")
+	},
+}
+
+var _ = Describe("a user's suspension through a gateway whose cache is stale", func() {
+	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
+		Context(fmt.Sprintf("on %v", rel), func() {
+			flag := func(ctx context.Context, f *removalFixture) bool {
+				GinkgoHelper()
+				b, err := f.other.GetBucketUncached(ctx, "", "b")
+				Expect(err).NotTo(HaveOccurred())
+				return b.Info.Flags&meta.BucketSuspended != 0
+			}
+			for how, give := range bucketGiven {
+				for _, suspended := range []bool{true, false} {
+					It(fmt.Sprintf("reaches a bucket just %s to the user, suspended=%v", how, suspended), func(ctx SpecContext) {
+						f := newRemovalFixture(ctx, rel)
+						f.create(ctx, 0)
+						f.missed(ctx, func() {
+							Expect(give(ctx, f)).To(Succeed())
+							if !suspended {
+								f.via(ctx, "b", func(rec *op.BucketRecord) { rec.Info.Flags |= meta.BucketSuspended })
+							}
+						})
+						Expect(f.setSuspended(ctx, f.s, "bob", suspended)).To(Succeed())
+						Expect(flag(ctx, f)).To(Equal(suspended))
+					})
+				}
+			}
+
+			It("fails when the bucket cannot be read past the cache", func(ctx SpecContext) {
+				for _, oid := range []string{"b", "the instance"} {
+					f := newRemovalFixture(ctx, rel)
+					rec := f.create(ctx, 0)
+					f.missed(ctx, func() { Expect(f.link(ctx, "bob", "b", "")).To(Succeed()) })
+					if oid != "b" {
+						oid = rec.Info.Bucket.InstanceOID()
+					}
+					f.c.FailNextRead(rookMetaPool, rookRoot, oid, syscall.EIO)
+					Expect(f.setSuspended(ctx, f.s, "bob", true)).NotTo(Succeed(), oid)
+					Expect(flag(ctx, f)).To(BeFalse())
+				}
+			})
+
+			It("leaves a bucket that has gone from one other user to another", func(ctx SpecContext) {
+				f := newRemovalFixture(ctx, rel)
+				rec := f.create(ctx, 0)
+				Expect(f.other.LinkBucketForTest(ctx, carolOwner, rec.Info.Bucket)).To(Succeed())
+				f.missed(ctx, func() { Expect(f.link(ctx, "bob", "b", "")).To(Succeed()) })
+				Expect(f.setSuspended(ctx, f.s, "carol", true)).To(Succeed())
+				Expect(flag(ctx, f)).To(BeFalse())
+			})
+
+			It("reads a bucket the cache names the user for no second time", func(ctx SpecContext) {
+				f := newRemovalFixture(ctx, rel)
+				rec := f.create(ctx, 0)
+				Expect(f.link(ctx, "bob", "b", "")).To(Succeed())
+				Eventually(func() string { return f.record(ctx, f.s).Info.Owner.String() }).WithTimeout(5 * time.Second).Should(Equal("bob"))
+				reads := 0
+				for _, oid := range []string{"b", rec.Info.Bucket.InstanceOID()} {
+					f.c.BeforeRead(rookMetaPool, rookRoot, oid, func() { reads++ })
+				}
+				Expect(f.setSuspended(ctx, f.s, "bob", true)).To(Succeed())
+				Expect(reads).To(BeZero())
+				Expect(flag(ctx, f)).To(BeTrue())
+			})
+		})
+	}
+})
 
 // carolHadC are the ways carol came to have the new name in her list.
 var carolHadC = map[string]func(ctx context.Context, rel denc.Release) (*removalFixture, *op.BucketRecord){
@@ -398,6 +476,60 @@ var _ = Describe("a link that finishes a rename onto a name another user has lis
 				Expect(f.link(ctx, "alice", "b", "t/b")).To(Succeed())
 				f.whole(ctx, meta.BucketID{Tenant: "t", Name: "b"}, aliceOwner, 3)
 				Expect(f.lists()).To(Equal([]string{"alice"}))
+			})
+
+			It("cannot tell of a user only the list names, whose suspension leaves the bucket alone, and whom an unlink clears", func(ctx SpecContext) {
+				f, rec := stoppedRename(ctx, rel, newCopied)
+				Expect(f.other.LinkBucketForTest(ctx, carolOwner, meta.BucketID{Name: "c", ID: rec.Info.Bucket.ID, Marker: rec.Info.Bucket.Marker})).To(Succeed())
+				Expect(f.linkBy(ctx, "b")).To(Succeed())
+				Expect(f.listing("c")).To(Equal([]string{"bob", "carol"}))
+				Expect(f.suspend(ctx, "carol")).To(Succeed())
+				c, err := f.other.GetBucketUncached(ctx, "", "c")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(c.Info.Flags & meta.BucketSuspended).To(BeZero())
+				u := op.NewUnlinkBucket()
+				u.UID, u.Bucket = meta.UserID{ID: "carol"}, "c"
+				Expect(f.run(ctx, f.other.Env(), u)).To(MatchError(op.ErrInvalidArgument))
+				f.finished(ctx, rec, 3)
+			})
+
+			It("clears, by the rename run again, the entry of a name that loads nothing, which fails a suspension", func(ctx SpecContext) {
+				f, rec := (&unfinished{stop: newNameWritten - 1, to: carolOwner}).stage(ctx, rel)
+				Expect(f.link(ctx, "bob", "b", "")).To(Succeed())
+				Expect(f.listing("c")).To(Equal([]string{"carol"}))
+				Expect(f.suspend(ctx, "carol")).To(MatchError(op.ErrNoSuchBucket))
+				g := op.NewGetUserInfo()
+				g.UID = meta.UserID{ID: "carol"}
+				Expect(f.run(ctx, f.other.Env(), g)).To(Succeed())
+				Expect(g.Result.Suspended).To(BeZero())
+				u := op.NewUnlinkBucket()
+				u.UID, u.Bucket = meta.UserID{ID: "carol"}, "c"
+				Expect(f.run(ctx, f.other.Env(), u)).NotTo(Succeed())
+				Expect(f.listing("c")).To(Equal([]string{"carol"}))
+
+				Expect(f.linkBy(ctx, "b")).To(Succeed())
+				f.finished(ctx, rec, 3)
+				Expect(f.suspend(ctx, "carol")).To(Succeed())
+				Expect(f.link(ctx, "bob", "c", "b")).To(Succeed())
+				f.whole(ctx, meta.BucketID{Name: "b"}, bobOwner, 3)
+				Expect(f.lists()).To(Equal([]string{"bob"}))
+				Expect(f.listing("c")).To(BeEmpty())
+			})
+
+			It("suspends with its user a bucket whose instance or entry point alone names the user, as radosgw does", func(ctx SpecContext) {
+				for what, change := range map[string]func(f *removalFixture){
+					"the entry point": func(f *removalFixture) {
+						f.via(ctx, "c", func(rec *op.BucketRecord) { rec.Info.Owner = carolOwner })
+					},
+					"the instance": func(f *removalFixture) { f.giveName(ctx, carolOwner) },
+				} {
+					f, _ := stoppedRename(ctx, rel, oldNameGone)
+					change(f)
+					Expect(f.suspend(ctx, "bob")).To(Succeed())
+					c, err := f.other.GetBucketUncached(ctx, "", "c")
+					Expect(err).NotTo(HaveOccurred())
+					Expect(c.Info.Flags&meta.BucketSuspended).NotTo(BeZero(), what)
+				}
 			})
 		})
 	}

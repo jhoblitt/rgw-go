@@ -1485,8 +1485,7 @@ review and verified against the tree.
       the instance's write in rgw-go and was run again.
     - The entry gives no access. radosgw suspends the bucket with that user and
       gives it to the account the user moves into, and `radosgw-admin user rm
-      --purge-data` of that user destroys it. rgw-go neither gives it to the account nor
-      destroys it.
+      --purge-data` of that user destroys it. rgw-go does none of these.
     - To find one, compare each bucket of `radosgw-admin bucket list --uid=<user>`
       with the `owner` that `radosgw-admin bucket stats --bucket=<bucket>` prints.
       To clear it, unlink the bucket from that user: `radosgw-admin bucket unlink
@@ -1597,6 +1596,18 @@ review and verified against the tree.
     between rounds is skipped, where radosgw loads the name again and
     adopts the new bucket. The chown's unlink removes the user's entry
     without an id with the rest, as radosgw unlinks by name.
+- **Suspending a user leaves another user's bucket alone.** `POST /admin/user`
+  with `suspended` sets or clears the suspension of the buckets in the user's
+  list. rgw-go skips, with a warning, one whose instance and entry point both name
+  another owner, which a rename or a link that stopped can leave in the list
+  ("Bucket link and unlink write differently from radosgw"). radosgw compares no
+  owner and suspends or enables that user's bucket
+  ([rgw_rados.cc:5405-5441](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5405-L5441),
+  [rgw_rados.cc:6052-6088](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6052-L6088)).
+  A bucket that either of the two names the user for is suspended with the user, as
+  in radosgw. A listed name that loads nothing fails the change in both, and the user
+  stays as they were; the entry above gives the way out. A bucket radosgw suspended that way stays suspended when the listed
+  user is enabled through rgw-go; suspend and enable its owner to clear that.
 - **The admin bucket routes refuse a boolean argument they cannot parse.**
   On `DELETE /admin/bucket`, a `purge-objects` or `bypass-gc` that is
   empty, bare, or other than `true` or `false` in any case, `1` or `0`

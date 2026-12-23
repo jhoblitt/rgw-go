@@ -15921,9 +15921,11 @@ Every new entry adds its row to this table, in document order.
     from the other owner's bucket, whose instance and data no entry point
     then names, and gives the account the stale bucket.
 - **Releases:** v19.2.6 and v20.2.4.
-- **rgw-go:** reproduces the suspension: `suspendBuckets` loads each
-  listed bucket by name and sets or clears the flag on whatever it loads
-  (`internal/op/adminuser.go`). It does not reproduce the adoption: since
+- **rgw-go:** reproduces neither. `suspendBuckets` loads each listed bucket by
+  name and leaves one whose instance and entry point both name another owner, on
+  a record read past the metadata cache (`internal/op/adminuser.go`;
+  `docs/differences.md`, "Suspending a user leaves another user's bucket alone").
+  As for the adoption, since
   jhoblitt/rgw-go#251, `loadListedBucket` loads the instance an entry names
   by its id, or for an entry without one the bucket its name loads, and
   skips a bucket the moving user does not own (`internal/op/adminuser.go`),
