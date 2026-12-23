@@ -56,11 +56,14 @@ generate-check: generate ## Fail when go generate changes a tracked file
 fmt: ## Apply gofmt, gofumpt, and goimports through golangci-lint
 	@for m in $(MODULES); do (cd "$$m" && golangci-lint fmt ./...) || exit 1; done
 
+# golangci-lint fmt --diff exits 1 when it has a diff, so its output is read
+# before its exit code, as in fix-check.
 .PHONY: fmt-check
 fmt-check: ## Fail when formatting would change a file
 	@for m in $(MODULES); do \
-	  out=$$(cd "$$m" && golangci-lint fmt --diff ./...) || exit 1; \
+	  out=$$(cd "$$m" && golangci-lint fmt --diff ./...); rc=$$?; \
 	  if [ -n "$$out" ]; then printf '%s\n' "$$out"; echo "formatting needed in $$m"; exit 1; fi; \
+	  [ "$$rc" -eq 0 ] || exit "$$rc"; \
 	done
 
 .PHONY: vet
