@@ -40677,8 +40677,9 @@ Every new entry adds its row to this table, in document order.
 
 - **Kind:** defect: CompleteMultipartUpload answers 200 for an object that
   cannot be read. Possibly security-relevant too: once such an object is
-  deleted, the lost part's data stays, and no quota counts it. Not run on a
-  radosgw: derived from the source, and seen on rgw-go, which mirrors it.
+  deleted, the lost part's data stays, and no quota counts it. Reproduced on
+  v20.2.6, 2026-12-23, on a disposable cluster, and seen on rgw-go, which
+  mirrors it. The other releases are read from the source.
 - **Evidence:** links come in threes, v19.2.7's, v20.2.4's and v21.1.2's; a
   file under `src/rgw/driver/rados/` and its namesake in `src/rgw/` are two
   files.
@@ -40729,7 +40730,12 @@ Every new entry adds its row to this table, in document order.
   that differ, or with the lowest part sent once, no part is lost.
 - **Impact:**
   - The completion answers 200, and a read breaks off at the lost part, whose
-    name does not exist. No wrong byte is served.
+    name does not exist. No wrong byte is served. On v20.2.6 a GET of the
+    smallest case answers 404 NoSuchKey; with parts of 10 MiB it answers 200
+    with the whole Content-Length, and the connection closes after 4 MiB. A
+    range inside the other parts is served, and one in the lost part answers
+    404. A HEAD answers 200 with the full size, GetObjectAttributes lists every
+    part, and a CopyObject answers 404.
   - A copy that shares the tails fails, as its reference on the missing object
     does: `read_refcount` takes no error but ENODATA
     ([rgw_rados.cc:4951-4954](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L4951-L4954),
@@ -40744,26 +40750,32 @@ Every new entry adds its row to this table, in document order.
     [orphan.cc:1043-1049](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/radosgw-admin/orphan.cc#L1043-L1049),
     [orphan.cc:1043-1049](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/radosgw-admin/orphan.cc#L1043-L1049)),
     so `rgw-orphan-list` reports the lost part's objects as orphans. An
-    operator who removes them loses the data for good.
+    operator who removes them loses the data for good. On v20.2.6 `bucket
+    radoslist` left them out; `rgw-orphan-list` itself was not run.
   - A delete or an overwrite queues the names the manifest gives
     ([rgw_rados.cc:5485-5497](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5485-L5497),
     [rgw_rados.cc:6132-6144](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6132-L6144),
     [rgw_rados.cc:6516-6528](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/driver/rados/rgw_rados.cc#L6516-L6528)),
     so the lost part's objects stay in the pool. The completion removed the
-    part's index entry, so no listing shows them and no quota counts them.
+    part's index entry, so no listing shows them and no quota counts them. On
+    v20.2.6 no garbage collection entry named them after the delete, the
+    bucket's and the user's stats left them out, and a bucket quota of 25 MiB
+    admitted six such uploads and deletes, which left 30 MiB behind. The user
+    quota was not tried.
   - Only a client that numbers its own parts leaves gaps. The SDKs' uploaders
     number from 1 without one.
 - **Releases:** v19.2.7, v20.2.4 and v21.1.2, and every release since v0.81,
   whose 545d8ad1d2d brought the override and that call: read at v0.81, v0.94,
   v9.0.1, v10.2.0, v12.2.0, v14.2.0, v15.2.0, v16.2.0, v17.2.0, v17.2.8,
-  v18.2.0, v19.2.0, v20.2.0, v20.2.6, v21.3.0, v22.0.0 and main as at
-  b2f7fff4efe (2026-12-23).
+  v18.2.0, v19.2.0, v19.2.8, v20.2.0, v20.2.6, v21.2.2, v21.3.0, v22.0.0 and
+  main as at b2f7fff4efe (2026-12-23).
 - **rgw-go:** reproduces it (`Manifest.Append`,
   `internal/meta/manifest_multipart.go`). Over its RADOS emulator, on both
   releases, the smallest case completed with 200 and a GET broke off at part
   4. Plan task WP-54 has rgw-go name every part, and read the objects already
   stored.
-- **Upstream:** no report of this case and no fix was found on 2026-12-23.
+- **Upstream:** pending: sent for reproduction and disclosure. No report of
+  this case and no fix was found on 2026-12-23.
   [#11622](https://tracker.ceph.com/issues/11622), "broken manifest on
   multipart upload retry", Resolved in 2015, is the same fault without a gap:
   "Specifically if the retry happens on the first part, but there might be
@@ -42148,8 +42160,10 @@ Every new entry adds its row to this table, in document order.
   (`test/integration/unversioned_olh_test.go`): the emptied key served, and
   the version listed, then listed twice after a PUT and a second DELETE.
   A DELETE naming another version by its id leaves that one listed too, at
-  v21.1.2 as well. That part is read from the source, not run on a radosgw,
-  and is possibly security-relevant, low ("A version named by its id" below).
+  v21.1.2 as well. That part was reproduced on v20.2.6, 2026-12-23, and is
+  possibly security-relevant, low ("A version named by its id" below). Both
+  parts are one defect: the unversioned path of `Delete::delete_obj` taken for
+  a key that has an OLH.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - A write naming a `versionId` on such a bucket keeps it as its instance
     ([rgw_op.cc:4278-4285](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4278-L4285),
@@ -42193,8 +42207,8 @@ Every new entry adds its row to this table, in document order.
   [cls_rgw.cc:1537-1545](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1537-L1545)),
   which the DELETE removed, so ListObjectVersions then shows the null version
   twice, and the next DELETE leaves both entries.
-- **A version named by its id** (read from the source, not run on a radosgw).
-  Take `v3`, a version that a PutObject naming `versionId=v3` made on such a
+- **A version named by its id** (reproduced on v20.2.6, read at the other
+  releases). Take `v3`, a version that a PutObject naming `versionId=v3` made on such a
   bucket, and a DELETE naming `v3`.
   - The DELETE takes the same unversioned path. It removes `v3`'s head, an
     object of its own, and the completion removes `v3`'s instance entry alone.
@@ -42219,7 +42233,11 @@ Every new entry adds its row to this table, in document order.
     An ACL's WRITE grant covers `s3:DeleteObjectVersion` too
     ([rgw_iam_policy.h:258-268](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.h#L258-L268),
     [rgw_iam_policy.h:271-284](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.h#L271-L284)),
-    so its holder needs no help from the owner.
+    so its holder needs no help from the owner. On v20.2.6 that grant was
+    enough for a second user, and for an anonymous requester on a
+    public-read-write bucket. So was a policy that allows `s3:PutObject` and
+    `s3:DeleteObjectVersion`; with `s3:DeleteObject` in place of the latter the
+    DELETE answers 403.
   - **The bucket can then not be removed through S3.** ListObjectVersions
     shows `v3` at its old size, and a DeleteBucket answers 409
     ([rgw_rados.cc:5259-5304](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5259-L5304),
@@ -42235,7 +42253,9 @@ Every new entry adds its row to this table, in document order.
     ([rgw_rados.cc:5905-5911](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5905-L5911),
     [rgw_rados.cc:6517-6523](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6517-L6523)).
     A new write naming `v3` lists it a second time, at another epoch.
-    Versioning enabled before the first DELETE avoids all of it.
+    Versioning enabled before the first DELETE avoids all of it. On v20.2.6
+    lifecycle also logged ENOENT for the key on every run, and a reshard kept
+    the state.
   - **If `v3` was current,** ListObjects shows the key and a GET of it answers
     404. A PUT naming no version stores its data and then answers 404
     NoSuchKey, as the class demotes `v3` through the instance entry it has lost
@@ -42250,6 +42270,11 @@ Every new entry adds its row to this table, in document order.
     [rgw_sal_rados.cc:443-445](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L443-L445),
     [rgw_sal_rados.cc:367-410](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L367-L410) and
     [rgw_sal_rados.cc:460-462](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L460-L462)).
+    On v20.2.6 it did, and left the key's OLH head, an empty object, in the
+    data pool. Nothing was found that repairs the key and keeps the bucket:
+    `bucket check --fix`, with or without `--check-objects`, and `object rm`
+    do not, `object unlink` removes the version marker alone, and `bucket check
+    olh` and `bucket check unlinked` refuse an unversioned bucket.
   - v21.1.2 reads the same: the request's key
     ([rgw_rest_s3.cc:5753-5767](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_rest_s3.cc#L5753-L5767)),
     the write that keeps it
@@ -42261,7 +42286,8 @@ Every new entry adds its row to this table, in document order.
     ([cls_rgw.cc:1272-1311](https://github.com/ceph/ceph/blob/v21.1.2/src/cls/rgw/cls_rgw.cc#L1272-L1311))
     and lifecycle's key
     ([rgw_lc.cc:745-749](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_lc.cc#L745-L749)).
-- **Releases:** v19.2.7 and v20.2.4. The version named by its id: v21.1.2 too.
+- **Releases:** v19.2.7 and v20.2.4. The version named by its id: v20.2.6 and
+  v21.1.2 too.
 - **rgw-go:** does not reproduce the null version's part, and its DELETE of
   the key clears what radosgw's left (`nullRemoval`,
   `internal/driver/delete_null.go`; `docs/differences.md`, "A DELETE of a key
