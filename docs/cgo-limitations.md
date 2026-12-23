@@ -336,6 +336,13 @@ benchmark was re-run.
   same entry. A failed UploadPart shows it: the part head's ADD completion
   can land after the prepare, or the completion, of the DEL that removes
   the head.
+  The completions of two writes of one key, the second begun after the first
+  was answered, can land the wrong way round too. The class skips the older,
+  unless a cancel landed between them (`docs/ceph-upstream-bugs.md`,
+  "cls_rgw complete_op writes a stale epoch back when it cancels"): then the
+  listing keeps the older write's ETag, size and mtime until the key's next
+  change. Of 50 writers of one key, 3 to 4% of the runs ended so; with each
+  key's completions sent in the order they were submitted, 6 of 2223 did.
 - **Cost:** one round trip to the index shard on every versioned write, on
   every version an OLH replay removes, and on every write or attr write of
   an object's plain or null entry on a bucket whose flags carry
