@@ -407,17 +407,18 @@ func (o *DeleteObjects) maxAIO(r *Request) int {
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6837-L6847,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7765-L7775),
 // checked in the request's bucket with the request's public-access block and,
-// where a policy names one, the key's own tags, as a DeleteObject of the key
-// is, a key whose tags cannot be read being refused (docs/differences.md,
-// "DeleteObjects judges each key with the key's tags"),
-// and the delete with the entry's conditions and the requester as a delete
-// marker's owner, del_op->params.obj_owner being s->owner, where a missing
-// key is success. radosgw reads the key's state ahead of the delete, failing
-// the key on a read that fails otherwise than with ENOENT; the store's
-// delete makes the reads it needs, whose failure fails the key alike, and
-// the op reads the key only for its object-lock check (deleteUnderLock),
-// whose refusal is the key's error, rendered as an AccessDenied key is. It
-// reports as well how far the delete went.
+// where a policy names one, the tags of each version the key's delete takes
+// away (deleteCheck), as a DeleteObject of the key is, a key whose tags cannot
+// be read being refused (docs/differences.md, "DeleteObjects judges each key
+// with the key's tags"), and the delete with the entry's conditions and the
+// requester as a delete marker's owner, del_op->params.obj_owner being
+// s->owner, where a missing key is success. radosgw reads the key's state
+// ahead of the delete, failing the key on a read that fails otherwise than
+// with ENOENT; the store's delete makes the reads it needs, whose failure
+// fails the key alike, and the op reads the key only for its object-lock check
+// and to hold the removal to the version whose tags were judged
+// (deleteUnderLock), whose refusal is the key's error, rendered as an
+// AccessDenied key is. It reports as well how far the delete went.
 func (o *DeleteObjects) deleteOne(ctx context.Context, r *Request, e DeleteObjectsEntry, skipOLHUpdate bool) (DeleteResult, deleteOutcome) {
 	res := DeleteResult{Key: e.Key}
 	if e.Key.Name == "" {
@@ -428,9 +429,14 @@ func (o *DeleteObjects) deleteOne(ctx context.Context, r *Request, e DeleteObjec
 	if e.Key.Instance != "" {
 		a = policy.S3DeleteObjectVersion
 	}
-	if err := VerifyBucketPermissionIn(ctx, r, a, acl.PermFor(a), r.BucketRec, e.Key); err != nil {
-		// -EACCES whatever the authorizer's reason, which it has logged.
-		res.Err = ErrAccessDenied
+	check := deleteCheck{key: e.Key, permit: func(ctx context.Context, r *Request) error {
+		if err := VerifyBucketPermissionIn(ctx, r, a, acl.PermFor(a), r.BucketRec, e.Key); err != nil {
+			// -EACCES whatever the authorizer's reason, which it has logged.
+			return ErrAccessDenied
+		}
+		return nil
+	}}
+	if res.Err = check.verify(ctx, r); res.Err != nil {
 		return res, deleteRefused
 	}
 	p := DeleteParams{
@@ -438,7 +444,7 @@ func (o *DeleteObjects) deleteOne(ctx context.Context, r *Request, e DeleteObjec
 		SkipOLHUpdate: skipOLHUpdate,
 	}
 	p.MarkerOwner, p.MarkerOwnerDisplayName = requesterOwner(r)
-	d, err := deleteUnderLock(ctx, r, e.Key, p, o.BypassHeader)
+	d, err := deleteUnderLock(ctx, r, e.Key, p, o.BypassHeader, &check)
 	switch {
 	case errors.Is(err, ErrNoSuchKey):
 		return res, deleteUndone

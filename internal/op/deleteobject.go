@@ -58,6 +58,9 @@ type DeleteObject struct {
 	// stricter (docs/differences.md, "No ACL grant authorizes a delete's
 	// governance bypass").
 	permitted bool
+	// check is the delete's permission check, which Execute makes again when
+	// the version it removes has changed since.
+	check deleteCheck
 }
 
 var _ Op = (*DeleteObject)(nil)
@@ -118,21 +121,25 @@ func (o *DeleteObject) Init(ctx context.Context, r *Request) error {
 // VerifyPermission is RGWDeleteObj::verify_permission
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L5138-L5166 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L5528-L5556 at v20.2.4):
-// the bucket permission for the action the instance selects, then, for a
-// delete that names a version, "null" included, in a bucket with MFA delete,
-// ERR_MFA_REQUIRED, 403 AccessDenied, unless the request's x-amz-mfa verified
-// a device of the bucket's owner (OwnerMFAVerified), where radosgw takes any
-// requester's verified code (docs/differences.md, "Only the bucket owner's
-// x-amz-mfa satisfies MFA delete"). A refusal of the permission that op.Run
-// never overrides goes before the MFA check, as radosgw's refusal does. One
-// that op.Run's admin override passes still meets the check, so an admin
-// needs the owner's code too, where radosgw returns that refusal before its
-// check and its override then lets the delete through without one.
+// the bucket permission for the action the instance selects, with the tags of
+// each version the delete takes away where a policy names one (deleteCheck),
+// then, for a delete that names a version, "null" included, in a bucket with
+// MFA delete, ERR_MFA_REQUIRED, 403 AccessDenied, unless the request's
+// x-amz-mfa verified a device of the bucket's owner (OwnerMFAVerified), where
+// radosgw takes any requester's verified code (docs/differences.md, "Only the
+// bucket owner's x-amz-mfa satisfies MFA delete"). A refusal of the permission
+// that op.Run never overrides goes before the MFA check, as radosgw's refusal
+// does. One that op.Run's admin override passes still meets the check, so an
+// admin needs the owner's code too, where radosgw returns that refusal before
+// its check and its override then lets the delete through without one.
 // ERR_MFA_REQUIRED is no access denial op.Run overrides. The governance
 // bypass, bypass_perm, is Execute's, for a requester the permission passed.
 func (o *DeleteObject) VerifyPermission(ctx context.Context, r *Request) error {
 	a := o.Action()
-	err := VerifyBucketPermission(ctx, r, a, acl.PermFor(a))
+	o.check = deleteCheck{key: r.Object, permit: func(ctx context.Context, r *Request) error {
+		return VerifyBucketPermission(ctx, r, a, acl.PermFor(a))
+	}}
+	err := o.check.verify(ctx, r)
 	if IsBeforeVerify(err) || err != nil && !isAccessDenial(err) {
 		return err
 	}
@@ -160,14 +167,20 @@ func (o *DeleteObject) VerifyPermission(ctx context.Context, r *Request) error {
 // following the OLH, ahead of the delete and ignores what the read answers
 // unless it checks object lock; the store's delete reads what it needs
 // itself, following the OLH where a delete marker's conditions need the
-// version current, so the op reads the object only for that check
-// (deleteUnderLock), whose refusal is the delete's answer.
+// version current, so the op reads the object only for that check and to hold
+// the removal to the version whose tags its permission was checked on
+// (deleteUnderLock), whose refusal is the delete's answer. An admin's delete is
+// not so held: Run lets it through a policy's refusal, whatever the tags.
 func (o *DeleteObject) Execute(ctx context.Context, r *Request) error {
 	if r.Object.Name == "" {
 		return ErrInvalidArgument
 	}
 	o.params.MarkerOwner, o.params.MarkerOwnerDisplayName = requesterOwner(r)
-	res, err := deleteUnderLock(ctx, r, r.Object, o.params, o.BypassHeader && o.permitted)
+	var check *deleteCheck
+	if o.permitted && !r.Identity.Admin {
+		check = &o.check
+	}
+	res, err := deleteUnderLock(ctx, r, r.Object, o.params, o.BypassHeader && o.permitted, check)
 	switch {
 	case errors.Is(err, ErrNoSuchKey), errors.Is(err, ErrConcurrentModification):
 		return nil

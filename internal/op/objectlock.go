@@ -18,10 +18,10 @@ import (
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L5603-L5609 at v20.2.4).
 const msgForbiddenByLock = "forbidden by object lock"
 
-// lockedDeleteRetries bounds the re-checks of a delete on a bucket with object
-// lock whose removal the version's expected state refused, each reading the
-// version again and checking its lock on what it read.
-const lockedDeleteRetries = 3
+// removalRetries bounds the re-checks of a delete whose removal the state its
+// check read of the version refused, each reading the version again and
+// checking its tags and its lock on what it read.
+const removalRetries = 3
 
 // deleteUnderLock is the store's delete of key, with p, as DeleteObject and
 // each key of DeleteObjects make it, with radosgw's object-lock check where it
@@ -51,25 +51,31 @@ const lockedDeleteRetries = 3
 // AccessDenied, "forbidden by object lock", and a lock attr that does not
 // decode is radosgw's -EIO, 500 UnknownError.
 //
-// The removal is held to the state the check read, so that a retention or a
-// legal hold written after the read refuses it: on a versioned bucket as
+// check, when not nil, is the delete's permission check, already made. Where
+// it judged the version removed by its tags, the removal is held to the state
+// it judged, or, under object lock, to the state read for the lock, once it is
+// judged again on that.
+//
+// The removal is held to the state the checks read, so that a tag, a retention
+// or a legal hold written after the read refuses it: on a versioned bucket as
 // DeleteParams.Expect, whatever the read found, a delete marker or no
-// version at all, and on a bucket whose versioning was never enabled, whose
-// delete takes no Expect, as DeleteParams.AssertEpoch of a version that
-// exists. A removal refused so, ConcurrentModification, left the version
-// as it was, so the version is read and checked again, up to
-// lockedDeleteRetries times; past them the refusal is the answer, radosgw's
-// lost race (docs/differences.md, "DeleteObjects checks
+// version at all, and on a bucket whose versioning was never enabled as
+// DeleteParams.AssertEpoch of a version that exists and the Expect of one that
+// does not (guardRemoval). A removal refused so, ConcurrentModification, left
+// the version as it was, so the version is read and checked again, its tags
+// before its lock, up to removalRetries times. Past them a delete held for its
+// tags is SlowDown, with nothing removed, and any other answers the refusal,
+// radosgw's lost race (docs/differences.md, "DeleteObjects checks
 // s3:BypassGovernanceRetention for each key, on the key's ARN").
 //
 // A delete the store answers ErrVersioningSet was checked, and would have
 // been made, as one of a bucket never versioned. It is made again from the
-// start under the bucket's stored record: a delete naming no version then
-// writes a delete marker, one naming null meets MFA delete, and either meets
-// the object lock the bucket may have since. r is left as it is, since other
-// keys of a DeleteObjects read it.
-func deleteUnderLock(ctx context.Context, r *Request, key meta.ObjKey, p DeleteParams, bypass bool) (*DeleteObjectResult, error) {
-	res, err := deleteChecked(ctx, r, key, p, bypass)
+// start under the bucket's stored record, its check of the tags included: a
+// delete naming no version then writes a delete marker, one naming null meets
+// MFA delete, and either meets the object lock the bucket may have since. r is
+// left as it is, since other keys of a DeleteObjects read it.
+func deleteUnderLock(ctx context.Context, r *Request, key meta.ObjKey, p DeleteParams, bypass bool, check *deleteCheck) (*DeleteObjectResult, error) {
+	res, err := deleteChecked(ctx, r, key, p, bypass, check)
 	if !errors.Is(err, ErrVersioningSet) {
 		return res, err
 	}
@@ -79,17 +85,23 @@ func deleteUnderLock(ctx context.Context, r *Request, key meta.ObjKey, p DeleteP
 	}
 	fresh := *r
 	fresh.BucketRec = rec
+	if check.tagged() {
+		if err := check.verify(ctx, &fresh); err != nil {
+			return nil, err
+		}
+	}
 	if key.Instance != "" && rec.Info.MFAEnabled() && !OwnerMFAVerified(&fresh) {
 		return nil, fmt.Errorf("%w: deleting %s needs the bucket owner's verified x-amz-mfa", ErrMFARequired, versionName(rec, key))
 	}
-	return deleteChecked(ctx, &fresh, key, p, bypass)
+	return deleteChecked(ctx, &fresh, key, p, bypass, check)
 }
 
 // deleteChecked is deleteUnderLock under r's bucket record as it is.
-func deleteChecked(ctx context.Context, r *Request, key meta.ObjKey, p DeleteParams, bypass bool) (*DeleteObjectResult, error) {
+func deleteChecked(ctx context.Context, r *Request, key meta.ObjKey, p DeleteParams, bypass bool, check *deleteCheck) (*DeleteObjectResult, error) {
 	rec := r.BucketRec
-	target, checked := lockTarget(rec, key)
-	if !checked {
+	target, locked := lockTarget(rec, key)
+	tagged := check.tagged()
+	if !locked && !tagged {
 		return r.Env.Objects.DeleteObject(ctx, rec, key, p)
 	}
 	read := r.Env.Objects.StatObject
@@ -97,42 +109,63 @@ func deleteChecked(ctx context.Context, r *Request, key meta.ObjKey, p DeletePar
 		read = r.Env.Objects.StatForRemoval
 	}
 	var lost error
-	for range lockedDeleteRetries + 1 {
-		st, err := read(ctx, rec, target)
-		if err != nil {
-			return nil, err
+	for try := range removalRetries + 1 {
+		var st *ObjectState
+		if tagged && !locked && try == 0 {
+			st = check.removed
+		} else {
+			var err error
+			if st, err = read(ctx, rec, target); err != nil {
+				return nil, err
+			}
+			if tagged {
+				if err := check.verifyAgain(ctx, r, st); err != nil {
+					return nil, err
+				}
+			}
 		}
-		if lockErr := verifyDeleteLock(ctx, r, target, st, bypass); lockErr != nil {
-			return nil, lockErr
+		if locked {
+			if err := verifyDeleteLock(ctx, r, target, st, bypass); err != nil {
+				return nil, err
+			}
 		}
 		q, guarded := guardRemoval(rec, p, st)
 		res, err := r.Env.Objects.DeleteObject(ctx, rec, key, q)
-		if !guarded || !errors.Is(err, ErrConcurrentModification) {
+		if !guarded || !errors.Is(err, ErrConcurrentModification) || errors.Is(err, ErrVersioningSet) {
 			return res, err
 		}
 		lost = err
-		slog.DebugContext(ctx, "a delete under object lock found the version changed since its check; checking it again",
+		slog.DebugContext(ctx, "a delete found the version it removes changed since its check; checking it again",
 			slog.String("bucket", rec.Info.Bucket.Name), slog.String("key", target.Name), slog.String("instance", target.Instance))
+	}
+	if tagged {
+		return nil, fmt.Errorf("%w: other writes keep changing %s, the version whose tags its delete is checked on: %s", ErrSlowDown, versionName(rec, target), lost.Error())
 	}
 	return nil, lost
 }
 
-// lockTarget is the version a delete of key in rec removes for good, whose
-// retention and legal hold it checks, and false when there is none to check:
-// on a bucket without object lock, and on one whose versioning is enabled for
-// a delete naming no version, which writes a delete marker. A delete naming a
-// version, null included, removes it, as radosgw checks it
-// (check_obj_lock = have_instance() && obj_lock_enabled()). A delete naming no
-// version removes the null version: on a bucket whose versioning was never
-// enabled outright, a plain object being one, whatever version of the key a
-// radosgw's write left current above it, and on one whose versioning is
-// suspended by the null delete marker that replaces it; radosgw checks neither
-// (docs/differences.md, "A delete that removes a version for good on an
-// object-lock bucket checks its lock").
+// lockTarget is the version a delete of key in rec removes for good
+// (removalTarget), whose retention and legal hold it checks, and false when
+// there is none to check, on a bucket without object lock among others. A
+// delete naming a version, null included, removes it, as radosgw checks it
+// (check_obj_lock = have_instance() && obj_lock_enabled()); radosgw checks no
+// lock for a delete naming none (docs/differences.md, "A delete that removes a
+// version for good on an object-lock bucket checks its lock").
 func lockTarget(rec *BucketRecord, key meta.ObjKey) (meta.ObjKey, bool) {
+	target, removes := removalTarget(rec, key)
+	return target, removes && rec.Info.ObjLockEnabled()
+}
+
+// removalTarget is the version a delete of key in rec removes for good, and
+// false when it removes none: a delete naming no version on a bucket whose
+// versioning is enabled writes a delete marker. A delete naming a version,
+// null included, removes it. One naming none removes the null version: on a
+// bucket whose versioning was never enabled outright, a plain object being
+// one, whatever version of the key a radosgw's write left current above it,
+// and on one whose versioning is suspended by the null delete marker that
+// replaces it.
+func removalTarget(rec *BucketRecord, key meta.ObjKey) (meta.ObjKey, bool) {
 	switch {
-	case !rec.Info.ObjLockEnabled():
-		return key, false
 	case key.Instance != "":
 		return key, true
 	case !rec.Info.VersioningEnabled():
@@ -194,19 +227,19 @@ func bypassAllowed(ctx context.Context, r *Request, target meta.ObjKey, st *Obje
 // guardRemoval is p held to st, the version the check read, and whether it
 // is held: on a versioned bucket st is p's Expect whatever it found, so a
 // version written where the read found none, a null version above all,
-// refuses the removal as one changed since would; and on any other bucket
-// the RADOS version of a state that exists is its AssertEpoch, a version
-// that does not exist holding nothing there.
+// refuses the removal as one changed since would. On any other bucket the
+// RADOS version of a state that exists is its AssertEpoch, and a state that
+// does not exist its Expect.
 func guardRemoval(rec *BucketRecord, p DeleteParams, st *ObjectState) (DeleteParams, bool) {
 	switch {
-	case rec.Info.Versioned():
+	case rec.Info.Versioned() || !st.Exists:
 		p.Expect = st
-		return p, true
-	case !rec.Info.Versioned() && st.Exists && st.Epoch != 0:
+	case st.Epoch != 0:
 		p.AssertEpoch = st.Epoch
-		return p, true
+	default:
+		return p, false
 	}
-	return p, false
+	return p, true
 }
 
 // verifyLockHeaders is the permission a write naming an object lock needs

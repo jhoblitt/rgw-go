@@ -234,6 +234,38 @@ var _ = Describe("a DeleteObjects key judged with its tags", func() {
 				Expect(store.StatObjectCallCount()).To(Equal(1))
 				Expect(store.PrefetchObjectCallCount()).To(BeZero())
 			})
+			It("judges a key with the state StatForTags reads, asked once and only under a policy that names a tag", func() {
+				reads := 0
+				r := f.req(alice(), "priv", "")
+				var st *op.ObjectState
+				var fails error
+				r.StatForTags = func(context.Context) (*op.ObjectState, error) {
+					reads++
+					return st, fails
+				}
+				check := func() error {
+					key := meta.ObjKey{Name: "bare"}
+					one := *r
+					one.Object, one.ObjState = key, &op.ObjectState{Bucket: r.BucketRec, Key: key, Exists: true}
+					single := f.eval.VerifyBucket(f.ctx, &one, policy.S3DeleteObject, acl.PermWrite)
+					err := f.eval.VerifyBucketIn(f.ctx, r, policy.S3DeleteObject, acl.PermWrite, r.BucketRec, key)
+					Expect(op.ErrorCode(single)).To(Equal(op.ErrorCode(err)), "a DeleteObject's check")
+					return err
+				}
+				f.setPolicy("priv", doc(stmt("Deny", `"*"`, "s3:DeleteObject", objects, `{"StringEquals": {"aws:UserAgent": "x"}}`)))
+				Expect(check()).To(Succeed())
+				Expect(reads).To(BeZero(), "a policy naming no tag")
+				f.setPolicy("priv", doc(stmt("Deny", `"*"`, "s3:DeleteObject", objects, isProtected), stmt("Deny", `"*"`, "s3:DeleteObject", objects, `{"StringEquals": {"s3:ResourceTag/protected": "true"}}`)))
+				r.BucketRec = f.req(alice(), "priv", "").BucketRec
+				st = &op.ObjectState{Bucket: r.BucketRec, Exists: true, Attrs: map[string][]byte{tags.Attr: encodeTags("protected", "true")}}
+				Expect(check()).To(MatchError(op.ErrAccessDenied))
+				Expect(reads).To(Equal(2), "one a check")
+				st = &op.ObjectState{Bucket: r.BucketRec}
+				Expect(check()).To(Succeed(), "a state that does not exist holds no tag")
+				fails = errors.New("rados: input/output error")
+				Expect(check()).To(MatchError(op.ErrInternalError))
+				Expect(store.StatObjectCallCount()).To(BeZero(), "in place of the evaluator's own read")
+			})
 			It("judges keys checked at once, of one request, each with its own tags alone", func() {
 				f.setPolicy("priv", doc(stmt("Deny", `"*"`, "s3:DeleteObject", objects, isProtected)))
 				r := f.req(alice(), "priv", "")

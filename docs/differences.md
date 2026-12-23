@@ -12380,14 +12380,101 @@ does the following.
   tags](ceph-upstream-bugs.md#radosgws-deleteobjects-evaluates-each-keys-delete-permission-without-the-keys-tags)").
   rgw-go judges each key as a DeleteObject of it is judged, with the tags of
   the version the key names, or of the current version when it names none
-  (`tagRule`, `internal/authz/tagrule.go`), so one policy gives one answer
-  whichever op deletes. An admin is the exception: its DeleteObjects is held
-  to this check of each key, as radosgw's is to its own, where op.Run's
-  override lets its DeleteObject past a policy's refusal. A key whose tags
-  cannot be read is refused and kept, AccessDenied in its Error element as
-  any refused key is, where a DeleteObject of it is 500 InternalError. A
-  missing key adds no tag. The check reads the key's head, one read more for
-  each key, only when such a policy names a tag.
+  (`tagRule`, `internal/authz/tagrule.go`), and then of the null version its
+  delete removes ("A delete is checked with the tags of the version it
+  removes"), so one policy gives one answer whichever op deletes. An admin is
+  the exception: its DeleteObjects is held to this check of each key, as
+  radosgw's is to its own, where op.Run's override lets its DeleteObject past
+  a policy's refusal. A key whose tags cannot be read is refused and kept,
+  AccessDenied in its Error element as any refused key is, where a
+  DeleteObject of it is 500 InternalError. A missing key adds no tag. The
+  check reads nothing unless such a policy names a tag; what it reads then,
+  for each key, is in that entry.
+- **A delete is checked with the tags of the version it removes.** Under a
+  policy that names an `s3:ExistingObjectTag` or `s3:ResourceTag` key,
+  radosgw judges a delete that names no version with the tags of the current
+  version
+  ([rgw_op.cc:5138-5151](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L5138-L5151) and
+  [rgw_op.cc:727-738](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L727-L738),
+  [rgw_op.cc:5528-5541](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L5528-L5541) and
+  [rgw_op.cc:757-768](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L757-L768)).
+  But on a bucket whose versioning is suspended that delete's null delete
+  marker replaces the key's null version, which is removed for good, wherever
+  it sits
+  ([cls_rgw.cc:1712-1731](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1712-L1731),
+  [cls_rgw.cc:1853-1872](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1853-L1872)),
+  so a Deny that covers the null version's tags, and refuses a delete naming
+  `null`, does not refuse it (`docs/ceph-upstream-bugs.md`,
+  "[radosgw judges a delete that names no version without the tags of the null
+  version it
+  removes](ceph-upstream-bugs.md#radosgw-judges-a-delete-that-names-no-version-without-the-tags-of-the-null-version-it-removes)").
+  rgw-go judges the delete with the current version's tags, as radosgw does,
+  and, when another version or a delete marker is current, again with the null
+  version's, and refuses it when the policies refuse either (`deleteCheck`,
+  `internal/op/deletetags.go`). It does so on a bucket whose versioning was
+  never enabled as well, where a write naming a `versionId` can leave another
+  version current above the null version such a delete removes. The refusal
+  is that of any delete the policies refuse, and does not say which version's
+  tags made it. Tags that cannot be read refuse, 500 InternalError for a
+  DeleteObject and AccessDenied for a key of a DeleteObjects.
+
+  The version removed is the one whose tags were judged, for every
+  DeleteObject and every key of a DeleteObjects whose policies name an
+  object's tag, on any bucket, with the one exception below: the removal is
+  refused when the version was written again since the check, or given other
+  tags, or written where the check found none, and the delete then reads and
+  judges what is there. After four removals refused so, it answers 503
+  SlowDown with nothing removed. A version the delete marker only hides is not
+  held so, since nothing of it is removed, and neither is an admin's
+  DeleteObject, which no policy's refusal stops.
+
+  The exception is new tags alone, on a bucket whose versioning is enabled or
+  suspended, once the delete has unlinked the version in the bucket index and
+  before it removes the version's data. If another request that follows the
+  key, such as a GET, replays the key's OLH log in between, that replay
+  removes the version, whatever its tags are by then. The PutObjectTagging has
+  answered 200, the delete answers 204, or a DeleteObjects names the key as
+  deleted, and the version is gone. The delete was allowed when it was judged,
+  and a request that replays another's removal cannot judge the policies of
+  the one that asked for it. Without such a replay the delete's own finds the
+  tags changed, and the version is kept and judged again. A version written
+  again in that time is kept either way.
+
+  radosgw does no better: it holds no removal to the tags it checked. Its
+  delete passes nothing of what the check read to the removal
+  ([rgw_op.cc:5278-5291](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L5278-L5291),
+  [rgw_op.cc:5667-5680](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L5667-L5680)),
+  its unlink names the version by its key alone
+  ([rgw_rados.cc:8206-8215](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8206-L8215),
+  [rgw_rados.cc:8952-8961](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L8952-L8961)),
+  and a replay, its own or that of a request that follows the key, deletes
+  each version the log says is removed
+  ([rgw_rados.cc:8529-8541](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8529-L8541) and
+  [rgw_rados.cc:8984-8987](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8984-L8987),
+  [rgw_rados.cc:9275-9287](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9275-L9287) and
+  [rgw_rados.cc:9730-9733](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9730-L9733))
+  by a removal of its head that compares no write tag
+  ([rgw_rados.cc:6076-6085](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6076-L6085),
+  [rgw_rados.cc:6690-6699](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6690-L6699)).
+  So tags set at any time after its check are lost with the version, with no
+  other request in between.
+
+  A delete whose policies name no object tag sends the operations it sent
+  before, and one whose policies name one sends reads beside them. A plain
+  object on a bucket never versioned takes one more, of its head. On a
+  versioned bucket, a delete naming a version that holds data takes three, all
+  of heads, to judge the version and to compare it with what the removal
+  finds. The most is five reads of heads and three of the bucket index, for a
+  delete naming none on a suspended bucket, of a key with another version
+  current and no null version. With a null delete marker current, as the last
+  such delete left it, that is four and three. A removal refused and tried
+  again adds its own.
+
+  Amazon S3 does not support `s3:ExistingObjectTag` for DELETE Object
+  ([tagging-and-policies.md:10](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/tagging-and-policies.md?plain=1#L10)).
+  radosgw evaluates it, and documents `s3:ResourceTag` for DeleteObject
+  ([session-tags.rst:238-251](https://github.com/ceph/ceph/blob/v20.2.4/doc/radosgw/session-tags.rst#L238-L251)),
+  and rgw-go keeps both keys.
 - **DeleteObjects checks s3:BypassGovernanceRetention for each key, on the
   key's ARN.** On a bucket with object lock, radosgw's DeleteObject and
   DeleteObjects read the version a delete names, `null` included, and
@@ -12574,10 +12661,9 @@ does the following.
   removal as well: on a suspended bucket the null delete marker expects the
   OLH head, read again by the store's delete, to hold no null data still,
   and a delete naming `versionId=null` expects no null version, so the
-  delete reads the key again and checks what it finds. On a bucket whose
-  flags lack `BUCKET_VERSIONED` an object written after the read found none
-  is removed unchecked, as radosgw removes it with no read at all: there is
-  no RADOS version for that delete to assert.
+  delete reads the key again and checks what it finds. A delete on a bucket
+  whose flags lack `BUCKET_VERSIONED` does the same for an object written
+  after the read found none, where radosgw removes it with no read at all.
 - **DeleteObjects leaves a key's skipped updates to its last delete.** On
   a bucket whose versioning was ever enabled, DeleteObjects groups its keys
   by name, skips the OLH update of every delete of a name but its last, and
