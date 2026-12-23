@@ -19,6 +19,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/testutil/signtest"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 const (
@@ -42,12 +43,15 @@ var _ = Describe("Sign", func() {
 	)
 
 	BeforeEach(func() {
-		alice := meta.NewUserInfo()
-		alice.UserID = meta.ParseUserID("alice")
-		alice.AccessKeys = map[string]meta.AccessKey{accessKey: {ID: accessKey, Secret: secretKey, Active: true}}
-		store := memstore.New(memstore.Config{Release: denc.Squid})
-		store.AddUser(alice)
-		verifier := auth.New(auth.DefaultConfig(), store, store)
+		verifier := auth.New(auth.DefaultConfig(), nil, nil)
+		if !storeless.Current() {
+			alice := meta.NewUserInfo()
+			alice.UserID = meta.ParseUserID("alice")
+			alice.AccessKeys = map[string]meta.AccessKey{accessKey: {ID: accessKey, Secret: secretKey, Active: true}}
+			store := memstore.New(memstore.Config{Release: denc.Squid})
+			store.AddUser(alice)
+			verifier = auth.New(auth.DefaultConfig(), store, store)
+		}
 
 		answers := make(chan verdict, 1)
 		got = answers
@@ -107,7 +111,7 @@ var _ = Describe("Sign", func() {
 		Entry("an escaped path", "/b/a%20b%2Fc%3Dd?versionId=v"),
 	)
 
-	DescribeTable("refuses a query its signature would not cover, and leaves the request unsigned",
+	DescribeTable("refuses a query its signature would not cover, and leaves the request unsigned", storeless.Spec,
 		func(ctx SpecContext, query, reason string) {
 			req := newRequest(ctx, "/b?"+query)
 			Expect(sign(ctx, req)).To(MatchError(ContainSubstring(reason)))
