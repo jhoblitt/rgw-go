@@ -265,8 +265,10 @@ func setQuotaInfo(ctx context.Context, w http.ResponseWriter, r *op.Request, q R
 }
 
 // quotaInt is RESTArgs::get_int64 as RGWOp_Quota_Set calls it: nil when
-// absent; a value stringtoll refuses is recorded in fl.
+// absent; a value stringtoll refuses is recorded in fl, and an empty one,
+// which it reads as 0, is refused.
 func quotaInt(a Args, fl *flags, name string) *int64 {
+	a.refuseEmpty(name)
 	v, ok, err := a.Int64(name, 0)
 	switch {
 	case !ok:

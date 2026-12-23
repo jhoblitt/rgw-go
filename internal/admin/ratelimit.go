@@ -90,7 +90,8 @@ func getRateLimitInfo(ctx context.Context, w http.ResponseWriter, r *op.Request,
 
 // putRateLimitInfo is RGWOp_Ratelimit_Set::execute's argument handling
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_ratelimit.cc#L197-L229):
-// the four limits through get_int64, any that does not parse refused first,
+// the four limits through get_int64, any that is empty, which it reads as 0
+// and the limiter as no limit, or does not parse refused first,
 // then an enabled, then a global, that is not true or false, each refusal
 // after the cap check. It sends no body.
 func putRateLimitInfo(ctx context.Context, w http.ResponseWriter, r *op.Request, q Request) error {
@@ -110,6 +111,7 @@ func putRateLimitInfo(ctx context.Context, w http.ResponseWriter, r *op.Request,
 		{"max-read-bytes", &o.MaxReadBytes},
 		{"max-write-bytes", &o.MaxWriteBytes},
 	} {
+		a.refuseEmpty(l.name)
 		v, present, err := a.Int64(l.name, 0)
 		if err != nil && argErr == nil {
 			argErr = fmt.Errorf("%w: %s", err, l.name)

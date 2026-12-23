@@ -26,13 +26,18 @@ func newUsageHandlers() map[string]HandlerFunc {
 }
 
 // usageArgs are the arguments both usage ops read with RESTArgs::get_string,
-// a uid that names no user and an empty bucket refused
+// refused as userOrBucket refuses them, and the tenant refused when it is empty
+// or without the bucket it is the tenant of
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_usage.cc#L38-L40
 // and
 // https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_usage.cc#L91-L93).
 func usageArgs(a Args) (uid, bucket, tenant string) {
-	tenant, _ = a.String("tenant", "")
-	return a.UserSelector("uid"), a.Selector("bucket"), tenant
+	uid, bucket = a.userOrBucket()
+	tenant = a.Selector("tenant")
+	if a.Has("tenant") && bucket == "" {
+		a.refuse("the argument tenant is given without a bucket")
+	}
+	return uid, bucket, tenant
 }
 
 // getUsage is RGWOp_Usage_Get::execute's argument handling
@@ -57,6 +62,9 @@ func getUsage(ctx context.Context, w http.ResponseWriter, r *op.Request, q Reque
 		o.Categories = map[string]bool{}
 		for _, c := range strings.FieldsFunc(cats, func(r rune) bool { return strings.ContainsRune(";,= \t", r) }) {
 			o.Categories[c] = true
+		}
+		if len(o.Categories) == 0 {
+			a.refuse("the argument categories names no category")
 		}
 	}
 	body := startBody(w, r, q)

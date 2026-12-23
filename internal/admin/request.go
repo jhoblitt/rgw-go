@@ -140,9 +140,10 @@ func (a Args) String(name, def string) (v string, present bool) {
 	return text, true
 }
 
-// Selector is String for an argument that, absent, selects everything: every
-// user, every bucket, no filter. One that is present and empty selects nothing
-// and is refused, where radosgw reads it as absent.
+// Selector is String for an argument whose absence widens what the request
+// acts on: every user, every bucket, no filter, no tenant, no check of the
+// bucket's instance. One that is present and empty selects nothing and is
+// refused, where radosgw reads it as absent.
 func (a Args) Selector(name string) string {
 	a.refuseEmpty(name)
 	v, _ := a.String(name, "")
@@ -160,10 +161,21 @@ func (a Args) UserSelector(name string) string {
 	return v
 }
 
+// userOrBucket is the uid and the bucket of a request that acts on every user
+// or bucket when it names neither. A uid with a tenant or a namespace and no
+// id, "acme$", is no user, and is refused unless a bucket is named beside it.
+func (a Args) userOrBucket() (uid, bucket string) {
+	uid, bucket = a.UserSelector("uid"), a.Selector("bucket")
+	if bucket == "" && a.Has("uid") && meta.ParseUserID(uid).ID == "" {
+		a.refuse("the argument uid names no user")
+	}
+	return uid, bucket
+}
+
 // refuseEmpty refuses the argument when it is present and empty, "name" and
-// "name=" alike.
+// "name=" alike, or is empty to the readers that stop at a NUL.
 func (a Args) refuseEmpty(name string) {
-	if v, ok := a.vals[name]; ok && v == "" {
+	if v, ok := a.vals[name]; ok && rgwtext.CString(v) == "" {
 		a.refuse("the argument " + name + " is empty")
 	}
 }

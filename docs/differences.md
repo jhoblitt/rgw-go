@@ -2616,9 +2616,11 @@ review and verified against the tree.
   keys and the records of its last; there it can leave records radosgw
   would go on to remove.
 - **An admin argument that does not decode, or that names no one user or
-  bucket, is refused.** The answer is 400 InvalidArgument, whose message
-  names the argument. It comes after the cap check, and the request does
-  nothing.
+  bucket, is refused.** The answer is 400 InvalidArgument. It comes after the
+  cap check, and the request does nothing. Its message names the argument,
+  except for a name that does not decode, is longer than 64 bytes or holds
+  anything but letters, digits, `-` and `_`: the message then says only that an
+  argument's name does not decode.
   - **An argument that does not decode** has a `%` that two hex digits do
     not follow. radosgw reads it as empty, or cuts it at a `%` with fewer
     than two bytes after it. That happens in the query's decoding, which
@@ -2640,16 +2642,57 @@ review and verified against the tree.
     entry). These are:
     - the `uid` and `bucket` of the usage show, the usage trim and the
       bucket info;
-    - the usage show's `categories`;
+    - the usage show's `categories`, one of separators alone (`categories=,`)
+      included;
     - the `start` and `end` of the usage show and trim;
     - the bucket quota's `uid`, though an absent one is refused by both: it
-      gives the tenant the bucket is loaded from.
+      gives the tenant the bucket is loaded from;
+    - a bucket removal's `tenant`, which radosgw reads as no tenant, so that
+      it removes the bucket of that name that has none;
+    - a bucket link's `bucket-id`, without which nothing checks which bucket
+      of that name is linked.
 
     So a script whose variable is empty no longer trims every user's usage
     with `uid=&start=2026-01-01`. A `uid` is empty when the user it parses
-    to is, as for `uid=$` and `uid=$$`. One that names a tenant and no id,
-    such as `uid=acme$`, is read as on radosgw: the usage routes take it as
-    one user, and the bucket info lists every bucket for it.
+    to is, as for `uid=$` and `uid=$$`.
+  - **A `uid` that names a tenant or a namespace and no user**, such as
+    `uid=acme$`, is refused on the usage show, the usage trim and the bucket
+    info when no `bucket` is given. radosgw's bucket info lists every bucket of
+    every tenant for it ([The admin bucket info reads a uid without an id as no
+    uid](ceph-upstream-bugs.md#the-admin-bucket-info-reads-a-uid-without-an-id-as-no-uid)),
+    and its usage routes look for a user of that name, who has no records.
+    On a bucket quota, and on a bucket info that names a bucket, it gives the
+    bucket's tenant. radosgw drops such a `uid` there: its bucket info reports,
+    and its bucket quota writes, the bucket of that name that has no tenant.
+  - **A usage show or trim that names both a `uid` and a `bucket`** is refused
+    unless the user owns the bucket. radosgw drops the `uid` and reads or trims
+    the records of the bucket's owner, whoever that is ([The admin usage show
+    and trim drop the uid beside a
+    bucket](ceph-upstream-bugs.md#the-admin-usage-show-and-trim-drop-the-uid-beside-a-bucket)).
+    No user owns an account's bucket, so one named with a `uid` is refused
+    here, and without one answers as the entry on such a bucket below says.
+  - **A usage trim that names neither a `uid` nor a `bucket` needs
+    `remove-all=true`**, whatever dates it gives. An operator who trims
+    everyone's usage by date, with `DELETE /admin/usage?end=2026-01-01`, gets a
+    400 from rgw-go where radosgw trims, and must add `remove-all=true` to the
+    request, as the message says. radosgw asks for it only when the trim gives
+    no date either, though its documentation asks for it whenever there is no
+    `uid` ([The admin usage trim asks for no remove-all when it is given a
+    date](ceph-upstream-bugs.md#the-admin-usage-trim-asks-for-no-remove-all-when-it-is-given-a-date)).
+    So a trim whose `uid` is misspelled (`UID=alice`) or sent in the body no
+    longer trims every user's usage.
+  - **A `tenant` on a usage request without a `bucket`** is refused. It is the
+    bucket's tenant, and radosgw ignores it there, so `tenant=acme` shows or
+    trims every tenant's usage and `tenant=acme&uid=bob` the usage of the `bob`
+    who has no tenant. An empty `tenant=` is refused with a `bucket` too: radosgw
+    reads it as no tenant, and shows or trims the usage of the bucket of that
+    name that has none.
+  - **An empty limit** is refused: `max-buckets` when a user is created or
+    modified, the rate limit's `max-read-ops`, `max-write-ops`,
+    `max-read-bytes` and `max-write-bytes`, and `max-objects`, `max-size` and
+    `max-size-kb` in a user's or a bucket's quota. radosgw reads each as 0,
+    which is no limit for a rate limit and for `max-buckets`. A limit, a date
+    or a flag that starts with a NUL (`max-buckets=%00`) is empty to both.
   - **`remove-all` on the usage trim and `purge-data` on a user's removal**
     must say `true` or `1` to delete. radosgw reads either as true when it
     is empty or bare
@@ -2660,7 +2703,8 @@ review and verified against the tree.
     A `remove-all` that is no boolean is refused too, where radosgw reads it
     as false.
   - **Every other empty argument is read as on radosgw**, but for those
-    other entries here refuse: `tenant=` names no tenant, `marker=` starts a
+    other entries here refuse: for a new user or an account, and on a rate
+    limit, `tenant=` names no tenant, `marker=` starts a
     listing at its beginning, `email=` clears a user's email, `access=`
     gives a subuser no permission, and `quota-type=` on a user's quota means
     both quotas.

@@ -161,12 +161,11 @@ func setAccountQuota(ctx context.Context, w http.ResponseWriter, r *op.Request, 
 	return writeAccountInfo(w, r, q, o.Result)
 }
 
-// checkedInt32 is a limit read within get_int32's range: nil when absent,
-// and recorded in fl when empty, which stringtol reads as 0, or when
-// stringtol refuses it or int32 cannot hold it.
+// checkedInt32 is quotaInt within get_int32's range: a value int32 cannot hold
+// is recorded in fl too.
 func checkedInt32(a Args, fl *flags, name string) *int64 {
 	v := quotaInt(a, fl, name)
-	if raw, ok := a.Get(name); ok && raw == "" || v != nil && (*v < math.MinInt32 || *v > math.MaxInt32) {
+	if v != nil && (*v < math.MinInt32 || *v > math.MaxInt32) {
 		if fl.err == nil {
 			fl.err = op.ErrInvalidArgument
 		}

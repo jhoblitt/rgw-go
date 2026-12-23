@@ -134,8 +134,10 @@ func runChecked(ctx context.Context, o op.Op, r *op.Request, a Args, argErr erro
 	return op.Run(ctx, o, r)
 }
 
-// int32Arg is RESTArgs::get_int32 as the bodies call it, unchecked too.
+// int32Arg is RESTArgs::get_int32 as the bodies call it, unchecked too, with
+// an empty value, which stringtol reads as 0, refused.
 func int32Arg(a Args, name string, def int32) (v int32, present bool) {
+	a.refuseEmpty(name)
 	v, present, err := a.Int32(name, def)
 	if err != nil {
 		return def, present

@@ -21,7 +21,9 @@ import (
 
 // FuzzUsageTrimQuery sends a usage trim with any query, and holds the records
 // it removes to a reading of the query by net/url: none when a part of it does
-// not decode, and none but one user's when it has a uid or a bucket.
+// not decode; else those of the bucket's owner, whom a uid beside the bucket
+// must name, and none for a tenant that is empty beside it; else the uid's; and with neither, every user's for a remove-all
+// that says true.
 func FuzzUsageTrimQuery(f *testing.F) {
 	for _, q := range []string{
 		"", "uid=alice", "uid=alice&start=2026-09-01", "uid=&start=2026-09-01", "uid&end=2026-10-01", "uid=%zz&start=2026-09-01",
@@ -29,6 +31,8 @@ func FuzzUsageTrimQuery(f *testing.F) {
 		"uid=%2524&remove-all=true", "uid=acme$bob&start=2026-09-01", "uid=$$alice", "remove-all=", "remove-all=true", "remove-all=1",
 		"bucket=b&start=2026-09-01", "bucket=&uid=alice", "uid=bob&bucket=b", "tenant=acme&bucket=c", "?uid=alice", "u%69d=alice",
 		"uid%3Dalice", "uid=alice&uid=", "uid=al+ice", "rgwx-uid=alice&start=2026-09-01", "start=1.0",
+		"uid=alice&bucket=b", "uid=acme$bob&tenant=acme&bucket=c", "tenant=acme&start=2026-09-01", "start=2026-09-01&remove-all=true",
+		"UID=alice&start=2026-09-01", "uid=acme$&start=2026-09-01", "bucket=b&tenant=", "bucket=b&tenant=%00", "remove-all=%00",
 	} {
 		f.Add(q)
 	}
@@ -83,13 +87,20 @@ func trimmedUsers(query string, owners map[string]meta.UserID) func(meta.UserID)
 	bucket, byBucket := args["bucket"]
 	uid, byUser := args["uid"]
 	return func(u meta.UserID) bool {
-		switch {
-		case byBucket && bucket != "":
+		if !byBucket && !byUser {
+			all, _, _ := strings.Cut(args["remove-all"], "\x00")
+			return strings.EqualFold(all, "true") || all == "1"
+		}
+		if byBucket {
+			if tenant, ok := args["tenant"]; ok && tenant == "" {
+				return false
+			}
 			name, err := url.QueryUnescape(bucket)
-			return err == nil && owners[name] == u
-		case byBucket:
-			return false
-		case byUser:
+			if owner, ok := owners[name]; err != nil || !ok || owner != u {
+				return false
+			}
+		}
+		if byUser {
 			name, err := url.QueryUnescape(uid)
 			return err == nil && name != "" && meta.ParseUserID(name) == u
 		}

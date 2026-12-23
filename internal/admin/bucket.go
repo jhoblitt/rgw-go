@@ -44,9 +44,9 @@ func (f *flags) destructive(name string) bool {
 func getBucketInfo(ctx context.Context, w http.ResponseWriter, r *op.Request, q Request) error {
 	a := q.Args
 	o := op.NewBucketInfo()
-	o.UID = meta.ParseUserID(a.UserSelector("uid"))
+	uid, bucket := a.userOrBucket()
+	o.UID, o.Bucket = meta.ParseUserID(uid), bucket
 	o.UIDGiven = o.UID.ID != ""
-	o.Bucket = a.Selector("bucket")
 	o.Stats = boolArg(a, "stats", false)
 	if n, _, err := a.Uint32("max-entries", 0); err == nil {
 		o.MaxEntries = n
@@ -214,7 +214,7 @@ func linkBucket(ctx context.Context, w http.ResponseWriter, r *op.Request, q Req
 	o.UID = uidArg(a)
 	o.AccountID, _ = a.String("account-id", "")
 	o.Bucket, _ = a.String("bucket", "")
-	o.BucketID, _ = a.String("bucket-id", "")
+	o.BucketID = a.Selector("bucket-id")
 	o.NewBucketName, _ = a.String("new-bucket-name", "")
 	if err := runChecked(ctx, o, r, q.Args, nil); err != nil {
 		return err
@@ -250,7 +250,7 @@ func removeBucket(ctx context.Context, w http.ResponseWriter, r *op.Request, q R
 	a := q.Args
 	o := op.NewRemoveBucketAdmin()
 	o.Bucket, _ = a.String("bucket", "")
-	o.Tenant, _ = a.String("tenant", "")
+	o.Tenant = a.Selector("tenant")
 	fl := &flags{a: a}
 	o.PurgeObjects = fl.destructive("purge-objects")
 	o.BypassGC = fl.destructive("bypass-gc")

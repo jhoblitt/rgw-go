@@ -155,11 +155,24 @@ var _ = Describe("admin usage ops", func() {
 			_, err := show(func(o *op.ShowUsage) { o.UID = "bob" })
 			Expect(err).NotTo(HaveOccurred())
 			Expect(pages[0]).To(ConsistOf(HaveField("User", "bob")))
-			_, err = show(func(o *op.ShowUsage) { o.UID = "bob"; o.Bucket = "plain" })
-			Expect(err).NotTo(HaveOccurred())
-			Expect(pages).To(HaveLen(1))
-			Expect(pages[0]).To(ConsistOf(And(HaveField("User", "alice"), HaveField("Bucket", "plain"))),
-				"the bucket's owner, whatever the uid")
+			for _, uid := range []string{"", "alice", "$$alice"} {
+				_, err = show(func(o *op.ShowUsage) { o.UID = uid; o.Bucket = "plain" })
+				Expect(err).NotTo(HaveOccurred(), uid)
+				Expect(pages).To(HaveLen(1), uid)
+				Expect(pages[0]).To(ConsistOf(And(HaveField("User", "alice"), HaveField("Bucket", "plain"))), uid)
+			}
+		})
+
+		It("refuses a user who does not own the bucket, reading nothing", func() {
+			fake := new(opfakes.FakeUsageReader)
+			env.UsageReader = fake
+			for _, uid := range []string{"bob", "t$alice", "t$"} {
+				_, err := show(func(o *op.ShowUsage) { o.UID = uid; o.Bucket = "plain" })
+				Expect(err).To(MatchError(op.ErrInvalidArgument), uid)
+			}
+			_, err := show(func(o *op.ShowUsage) { o.UID = "bob"; o.Bucket = "acctb" })
+			Expect(err).To(MatchError(op.ErrInvalidArgument), "an account owns it")
+			Expect(fake.ReadUsageCallCount()).To(BeZero())
 		})
 
 		It("reads the epochs in [start, end)", func() {
@@ -325,8 +338,12 @@ var _ = Describe("admin usage ops", func() {
 			Expect(left()).To(BeEmpty())
 		})
 
-		It("trims a range of every user's usage without remove-all", func() {
-			Expect(trim(&op.TrimUsage{Start: h2, End: math.MaxUint64})).To(Succeed())
+		It("trims a range of every user's usage with remove-all alone", func() {
+			for _, o := range []op.TrimUsage{{Start: h2, End: math.MaxUint64}, {End: h2}, {UID: "t$", Start: h2, End: math.MaxUint64}} {
+				Expect(trim(&o)).To(MatchError(op.ErrInvalidArgument))
+			}
+			Expect(left()).To(Equal([]string{"alice/other", "alice/plain", "bob/b"}))
+			Expect(trim(&op.TrimUsage{Start: h2, End: math.MaxUint64, RemoveAll: true})).To(Succeed())
 			Expect(left()).To(Equal([]string{"alice/other", "alice/plain"}))
 		})
 
@@ -335,9 +352,16 @@ var _ = Describe("admin usage ops", func() {
 			Expect(left()).To(Equal([]string{"bob/b"}))
 		})
 
-		It("trims only the bucket named, under its owner", func() {
-			Expect(trim(&op.TrimUsage{UID: "bob", Bucket: "plain", End: math.MaxUint64})).To(Succeed())
-			Expect(left()).To(Equal([]string{"alice/other", "bob/b"}))
+		It("trims only the bucket named, under its owner, and refuses another user", func() {
+			for _, bucket := range []string{"plain", "acctb"} {
+				Expect(trim(&op.TrimUsage{UID: "bob", Bucket: bucket, End: math.MaxUint64, RemoveAll: true})).To(MatchError(op.ErrInvalidArgument), bucket)
+			}
+			Expect(left()).To(Equal([]string{"alice/other", "alice/plain", "bob/b"}))
+			for _, uid := range []string{"alice", ""} {
+				put("alice", "plain", h1, "put_obj", 1)
+				Expect(trim(&op.TrimUsage{UID: uid, Bucket: "plain", End: math.MaxUint64})).To(Succeed(), uid)
+				Expect(left()).To(Equal([]string{"alice/other", "bob/b"}), uid)
+			}
 		})
 
 		It("answers NoSuchKey for a missing bucket and UnknownError for an account's, trimming nothing", func() {

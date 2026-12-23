@@ -75,8 +75,8 @@ var _ = Describe("admin ratelimit routes", func() {
 		Expect(post("/admin/ratelimit?ratelimit-scope=user&uid=alice&max-read-ops=-1&enabled=TRUE", "rl").StatusCode).To(Equal(http.StatusOK))
 		Expect(get("/admin/ratelimit?ratelimit-scope=user&uid=alice", "rl")).To(Equal(
 			`{"user_ratelimit":{"max_read_ops":7,"max_write_ops":3,"max_read_bytes":0,"max_write_bytes":0,"enabled":true}}`))
-		Expect(post("/admin/ratelimit?ratelimit-scope=user&uid=alice&max-read-ops=", "rl").StatusCode).To(Equal(http.StatusOK), "strtoll reads an empty value as 0")
-		Expect(get("/admin/ratelimit?ratelimit-scope=user&uid=alice", "rl")).To(HavePrefix(`{"user_ratelimit":{"max_read_ops":0,"max_write_ops":3,`))
+		Expect(post("/admin/ratelimit?ratelimit-scope=user&uid=alice&max-read-ops=", "rl").StatusCode).To(Equal(http.StatusBadRequest), "strtoll reads an empty value as 0, no limit")
+		Expect(get("/admin/ratelimit?ratelimit-scope=user&uid=alice", "rl")).To(HavePrefix(`{"user_ratelimit":{"max_read_ops":7,"max_write_ops":3,`))
 		_, b := attrs(ctx)
 		Expect(b).To(BeNil(), "the bucket is untouched")
 	})

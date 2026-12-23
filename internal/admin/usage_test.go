@@ -299,7 +299,7 @@ var _ = Describe("admin usage routes", func() {
 		put("alice", "plain", at(25, 1), "put_obj", 1)
 		put("alice", "other", at(25, 1), "put_obj", 1)
 		var doc goCephUsage
-		Expect(json.Unmarshal([]byte(get("/admin/usage?bucket=plain&uid=bob")), &doc)).To(Succeed())
+		Expect(json.Unmarshal([]byte(get("/admin/usage?bucket=plain&uid=alice")), &doc)).To(Succeed())
 		Expect(doc.Entries).To(HaveLen(1))
 		Expect(doc.Entries[0].Buckets).To(HaveLen(1))
 		Expect(doc.Entries[0].Buckets[0].Bucket).To(Equal("plain"))
@@ -343,8 +343,10 @@ var _ = Describe("admin usage routes", func() {
 			Expect(left()).To(Equal([]string{"bob/b"}))
 		})
 
-		It("trims a range of every user's usage without remove-all", func() {
-			Expect(fx.request(http.MethodDelete, "/admin/usage?start=2026-09-25+16:00:00", "writer").StatusCode).To(Equal(200))
+		It("trims a range of every user's usage with remove-all alone", func() {
+			Expect(fx.request(http.MethodDelete, "/admin/usage?start=2026-09-25+16:00:00", "writer").StatusCode).To(Equal(400))
+			Expect(left()).To(Equal([]string{"alice/plain", "bob/b"}))
+			Expect(fx.request(http.MethodDelete, "/admin/usage?start=2026-09-25+16:00:00&remove-all=true", "writer").StatusCode).To(Equal(200))
 			Expect(left()).To(Equal([]string{"alice/plain"}))
 		})
 
