@@ -30671,7 +30671,7 @@ Every new entry adds its row to this table, in document order.
 - **Releases:** checked at v19.2.7 and v20.2.4.
 - **rgw-go:** matches radosgw. Its `RemoveUser` removes what
   `remove_user_info` removes and leaves the otp object
-  (`internal/driver/user.go:849-883`), so a removal through either gateway
+  (`internal/driver/user.go:854-888`), so a removal through either gateway
   leaves the same state. Its otp metadata section is both a read path for
   the seeds left behind, `GET /admin/metadata/otp?key=user:<uid>` to a
   caller with the `metadata` read cap, and rgw-go's only path that removes

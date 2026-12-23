@@ -216,12 +216,17 @@ func activeKeys(m map[string]meta.AccessKey) map[string]bool {
 // (claimEmail); after the indexes, each key the stored record held that the
 // new one drops is released (releaseIndex). A write that fails after a claim
 // leaves the claim, which names the user and is its own to a retry, unless
-// the user is gone (releaseRemoved).
+// the user is gone (releaseRemoved). What the write gains and drops is told
+// from the stored record, read again past the cache unless the cached one is at
+// opts.IfVersion, which the write checks.
 func (s *Store) PutUser(ctx context.Context, rec *op.UserRecord, opts op.PutUserOptions) error {
 	id := rec.Info.UserID
 	var old *meta.UserInfo
 	if !opts.Exclusive {
 		cur, err := s.GetUser(ctx, id)
+		if checked := opts.IfVersion != nil && opts.IfVersion.Ver != 0; !checked || err != nil || cur.Version != *opts.IfVersion {
+			cur, err = s.getUserUncached(ctx, id)
+		}
 		switch {
 		case err == nil:
 			old = &cur.Info

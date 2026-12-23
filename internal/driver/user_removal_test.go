@@ -388,6 +388,37 @@ var _ = Describe("taking a user's keys away", func() {
 				gone()
 			})
 
+			It("takes no key of another user on the word of a stale record, nor its index", func(ctx SpecContext) {
+				create(ctx, other)
+				rec := stale(ctx)
+				change(ctx, other, alice, drop("AKONE"))
+				change(ctx, other, bob, give("AKONE", true))
+				rec.Info.DisplayName = "Alice"
+				Expect(s.PutUser(ctx, rec, op.PutUserOptions{})).To(MatchError(op.ErrKeyExists), "keeping a key alice gave up is a gain")
+				drop("AKONE")(&rec.Info)
+				Expect(s.PutUser(ctx, rec, op.PutUserOptions{})).To(Succeed())
+				Expect(names(keysNS, "AKONE")).To(Equal("bob"))
+				Expect(names(holdersNS, "AKONE")).To(Equal("bob"))
+			})
+
+			It("releases a key an unchecked write drops that its cache did not know the user held", func(ctx SpecContext) {
+				create(ctx, other)
+				rec := stale(ctx)
+				change(ctx, other, alice, give("AKNEW", true))
+				Expect(s.PutUser(ctx, rec, op.PutUserOptions{})).To(Succeed())
+				Expect([]string{names(keysNS, "AKNEW"), names(holdersNS, "AKNEW")}).To(HaveEach(BeEmpty()))
+			})
+
+			It("releases such a key on a write checked against a version its cache does not hold", func(ctx SpecContext) {
+				create(ctx, other)
+				stale(ctx)
+				change(ctx, other, alice, give("AKNEW", true))
+				rec := get(ctx, other, alice)
+				drop("AKNEW")(&rec.Info)
+				Expect(s.PutUser(ctx, rec, op.PutUserOptions{IfVersion: &rec.Version})).To(Succeed())
+				Expect([]string{names(keysNS, "AKNEW"), names(holdersNS, "AKNEW")}).To(HaveEach(BeEmpty()))
+			})
+
 			// objects are what a removal of alice as create writes her touches.
 			objects := func() []struct{ ns, oid string } {
 				return []struct{ ns, oid string }{
