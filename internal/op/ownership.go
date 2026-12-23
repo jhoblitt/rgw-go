@@ -225,7 +225,7 @@ func ownerEnforced(rec *BucketRecord) bool {
 // acl.OwnershipOf). A floor radosgw makes no such check.
 func aclsDisabled(rec *BucketRecord) error {
 	if ownerEnforced(rec) {
-		return ErrACLsNotSupported.WithMessage("Cannot set ACLs when ObjectOwnership is BucketOwnerEnforced.")
+		return ErrACLsNotSupported.WithMessage(acl.MsgACLsDisabled)
 	}
 	return nil
 }

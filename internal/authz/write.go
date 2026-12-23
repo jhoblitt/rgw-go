@@ -135,7 +135,10 @@ func (e *Evaluator) BuildACL(ctx context.Context, r *op.Request, res acl.Resolve
 				return acl.Policy{}, err
 			}
 		}
-		p, err = createS3Policy(ctx, r, res, canned, existing.Owner, bacl.Owner)
+		// An ACL set on what exists leaves its owner, so the bucket's
+		// Ownership has no part in it. The ops refuse the request under
+		// BucketOwnerEnforced before they build an ACL.
+		p, err = createS3Policy(ctx, r, res, canned, existing.Owner, bacl.Owner, acl.ObjectWriter)
 	} else {
 		p, err = acl.ParseS3XML(ctx, res, body)
 	}
@@ -171,14 +174,17 @@ func (e *Evaluator) BuildACL(ctx context.Context, r *op.Request, res acl.Resolve
 // grant header beside a canned ACL is op.ErrInvalidRequest; grant headers
 // alone build through acl.FromHeaders for owner; otherwise acl.Canned with
 // the X-Amz-Acl value, private when it is absent or empty, bucketOwner
-// holding the bucket-owner grants and the policy of an anonymous owner. The
-// policy is owner's own write's, so an anonymous owner's rights in it do not
-// make it public (acl.Policy.ForOwnWrite). Its errors are returned as acl
-// makes them, some holding a request header's text, so a caller maps them
-// through ErrorFor before rendering.
-func DefaultACL(ctx context.Context, r *op.Request, res acl.Resolver, owner, bucketOwner acl.Owner) (acl.Policy, error) {
+// holding the bucket-owner grants and the policy of an anonymous owner. own is
+// the setting of the bucket the object goes to, under which bucketOwner may
+// own it and the headers may be refused (acl.CannedFor, createS3Policy); a new
+// bucket's own ACL is acl.ObjectWriter's. The policy is owner's own write's,
+// so an anonymous owner's rights in it do not make it public
+// (acl.Policy.ForOwnWrite). Its errors are returned as acl makes them, some
+// holding a request header's text, so a caller maps them through ErrorFor
+// before rendering.
+func DefaultACL(ctx context.Context, r *op.Request, res acl.Resolver, owner, bucketOwner acl.Owner, own acl.Ownership) (acl.Policy, error) {
 	canned, _ := op.HeaderValue(r.Header, "X-Amz-Acl")
-	p, err := createS3Policy(ctx, r, res, canned, owner, bucketOwner)
+	p, err := createS3Policy(ctx, r, res, canned, owner, bucketOwner, own)
 	if err != nil {
 		return acl.Policy{}, err
 	}
@@ -187,8 +193,8 @@ func DefaultACL(ctx context.Context, r *op.Request, res acl.Resolver, owner, buc
 
 // BuildDefaultACL is DefaultACL for an op that reaches it through the
 // evaluator; its errors too go through ErrorFor before rendering.
-func (e *Evaluator) BuildDefaultACL(ctx context.Context, r *op.Request, res acl.Resolver, owner, bucketOwner acl.Owner) (acl.Policy, error) {
-	return DefaultACL(ctx, r, res, owner, bucketOwner)
+func (e *Evaluator) BuildDefaultACL(ctx context.Context, r *op.Request, res acl.Resolver, owner, bucketOwner acl.Owner, own acl.Ownership) (acl.Policy, error) {
+	return DefaultACL(ctx, r, res, owner, bucketOwner, own)
 }
 
 // createS3Policy is create_s3_policy for the canned ACL canned. Each header
@@ -196,12 +202,25 @@ func (e *Evaluator) BuildDefaultACL(ctx context.Context, r *op.Request, res acl.
 // header
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_env.cc#L22-L25 at v19.2.6
 // and v20.2.4).
-func createS3Policy(ctx context.Context, r *op.Request, res acl.Resolver, canned string, owner, bucketOwner acl.Owner) (acl.Policy, error) {
+//
+// Under BucketOwnerEnforced a grant header is refused as a canned ACL is,
+// whatever it grants and before a grantee is looked up, as Amazon S3's "PUT
+// requests must either specify the bucket-owner-full-control canned ACL or not
+// specify an ACL"
+// (https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html).
+// v21 stores the ACL the headers ask for, the writer owning it
+// (https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_rest_s3.cc#L2629-L2644 at v21.1.2;
+// docs/differences.md, "rgw-go stores and enforces ownership controls a floor
+// radosgw ignores").
+func createS3Policy(ctx context.Context, r *op.Request, res acl.Resolver, canned string, owner, bucketOwner acl.Owner, own acl.Ownership) (acl.Policy, error) {
 	if !op.HasGrantHeader(r.Header) {
-		return acl.Canned(owner, bucketOwner, canned)
+		return acl.CannedFor(owner, bucketOwner, own, canned)
 	}
 	if canned != "" {
 		return acl.Policy{}, op.ErrInvalidRequest
+	}
+	if own == acl.BucketOwnerEnforced {
+		return acl.Policy{}, acl.ACLsDisabled()
 	}
 	grant := func(name string) string {
 		v, _ := op.HeaderValue(r.Header, name)

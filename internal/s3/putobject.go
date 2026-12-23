@@ -253,19 +253,20 @@ func putObjectChecks(ctx context.Context, r *op.Request, o *op.PutObject) error 
 	return objectLock(r)
 }
 
-// newObjectACL is create_s3_policy for a new object or copy
+// newObjectACL is create_s3_policy for a new object, copy, upload or part
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_s3.cc#L2408-L2422,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2524-L2538):
-// the requester's ACL owner, and for the bucket-owner canned ACLs the owner
-// of the bucket's ACL, s->bucket_owner. Its errors are mapped through
-// authz.ErrorFor.
+// the requester's ACL owner, and the owner of the bucket's ACL,
+// s->bucket_owner, for the bucket-owner canned ACLs and for an object the
+// bucket's Ownership gives it. Both come with the bucket's record. Its errors
+// are mapped through authz.ErrorFor.
 func newObjectACL(ctx context.Context, r *op.Request) (acl.Policy, error) {
 	bucketACL, err := op.BucketACLFor(ctx, r.BucketRec)
 	if err != nil {
 		return acl.Policy{}, err
 	}
 	res := authz.UserResolver{Users: r.Env.Users, Accounts: r.Env.Accounts}
-	p, err := authz.DefaultACL(ctx, r, res, aclOwner(r.Identity), bucketACL.Owner)
+	p, err := authz.DefaultACL(ctx, r, res, aclOwner(r.Identity), bucketACL.Owner, acl.OwnershipOf(r.BucketRec.Attrs))
 	if err != nil {
 		return acl.Policy{}, authz.ErrorFor(err)
 	}

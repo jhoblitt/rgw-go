@@ -155,6 +155,71 @@ var _ = Describe("OwnershipOf", func() {
 	})
 })
 
+var _ = Describe("CannedFor", func() {
+	const ownerFull = "bucket-owner-full-control"
+	// alice writes into bob's bucket. others are the canned ACLs the settings
+	// treat alike.
+	var (
+		alices, bobs acl.Policy
+		others       []string
+	)
+	BeforeEach(func() {
+		alices = policyOf(aliceOwner, namedGrant("alice", "Alice", acl.PermFullControl))
+		bobs = policyOf(bobOwner, namedGrant("bob", "Bob", acl.PermFullControl))
+		others = []string{"private", "public-read", "public-read-write", "authenticated-read", "bucket-owner-read", "nope"}
+	})
+
+	It("gives the bucket owner alone every object BucketOwnerEnforced takes", func() {
+		for _, canned := range []string{"", ownerFull} {
+			Expect(acl.CannedFor(aliceOwner, bobOwner, acl.BucketOwnerEnforced, canned)).To(Equal(bobs), "%q", canned)
+		}
+	})
+	It("refuses every other name under BucketOwnerEnforced with v21's message, one radosgw does not know included", func() {
+		for _, canned := range append([]string{"Bucket-Owner-Full-Control", ownerFull + " ", " "}, others...) {
+			p, err := acl.CannedFor(aliceOwner, bobOwner, acl.BucketOwnerEnforced, canned)
+			Expect(err).To(MatchError(acl.ErrNotSupported), "%q", canned)
+			pe, ok := errors.AsType[*acl.ParseError](err)
+			Expect(ok).To(BeTrue(), "%q", canned)
+			Expect(pe.Message).To(Equal("Cannot set ACLs when ObjectOwnership is BucketOwnerEnforced."), "%q", canned)
+			Expect(p).To(BeZero(), "%q", canned)
+		}
+	})
+	It("gives the bucket owner alone an object written with bucket-owner-full-control under BucketOwnerPreferred", func() {
+		Expect(acl.CannedFor(aliceOwner, bobOwner, acl.BucketOwnerPreferred, ownerFull)).To(Equal(bobs))
+	})
+	It("is Canned for every other write, a setting outside the three included", func() {
+		for _, own := range []acl.Ownership{acl.BucketOwnerPreferred, acl.ObjectWriter, 3, 255} {
+			for _, canned := range append([]string{"", ownerFull}, others...) {
+				if own == acl.BucketOwnerPreferred && canned == ownerFull {
+					continue
+				}
+				want, wantErr := acl.Canned(aliceOwner, bobOwner, canned)
+				got, err := acl.CannedFor(aliceOwner, bobOwner, own, canned)
+				Expect(got).To(Equal(want), "%q under %d", canned, own)
+				if wantErr == nil {
+					Expect(err).NotTo(HaveOccurred(), "%q under %d", canned, own)
+				} else {
+					Expect(err).To(MatchError(acl.ErrInvalid), "%q under %d", canned, own)
+				}
+			}
+		}
+	})
+	It("leaves the bucket owner's own write as it is under every setting that takes it", func() {
+		for _, own := range []acl.Ownership{acl.BucketOwnerEnforced, acl.BucketOwnerPreferred, acl.ObjectWriter} {
+			for _, canned := range []string{"", ownerFull} {
+				Expect(acl.CannedFor(aliceOwner, aliceOwner, own, canned)).To(Equal(alices), "%q under %s", canned, own)
+			}
+		}
+	})
+	It("grants an anonymous writer nothing on an object the setting gives the bucket owner, and what Canned does on any other", func() {
+		anon := acl.Owner{ID: "anonymous"}
+		Expect(acl.CannedFor(anon, bobOwner, acl.BucketOwnerEnforced, "")).To(Equal(bobs))
+		Expect(acl.CannedFor(anon, bobOwner, acl.BucketOwnerPreferred, ownerFull)).To(Equal(bobs))
+		Expect(acl.CannedFor(anon, bobOwner, acl.BucketOwnerPreferred, "")).
+			To(Equal(policyOf(bobOwner, namedGrant("anonymous", "", acl.PermFullControl))))
+	})
+})
+
 var _ = Describe("ParseOwnershipXML", func() {
 	DescribeTable("reads each of the three names",
 		func(name string, want acl.Ownership) {

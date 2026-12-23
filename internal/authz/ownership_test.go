@@ -191,8 +191,9 @@ var _ = Describe("a bucket's object ownership", func() {
 			})
 
 			// A write's tag and ACL headers ask for an action of their own, which
-			// only a policy's Deny refuses a requester outside an account.
-			DescribeTable("leaves what a write's headers set to the policies, whatever the setting",
+			// only a policy's Deny refuses a requester outside an account. An ACL
+			// the policies let through is one BucketOwnerEnforced refuses.
+			DescribeTable("leaves the actions a write's headers need to the policies, whatever the setting",
 				func(ctx SpecContext, who func() op.Identity, bucket string, policies []string, plain, tags, acls int) {
 					for _, o := range storedOwnerships {
 						f = newFixture(rel.release)
@@ -213,7 +214,11 @@ var _ = Describe("a bucket's object ownership", func() {
 								{acls, []string{"X-Amz-Acl", "bucket-owner-read"}},
 								{acls, []string{"X-Amz-Grant-Read", `id="alice"`}},
 							} {
-								Expect(w.send(ctx, h, bucket, "src", hdr.kv...)).To(Equal(hdr.want), "%s with %q under %s", w.name, hdr.kv, o.name)
+								want := hdr.want
+								if o.enforced && want == ok && hdr.kv != nil && hdr.kv[0] != "X-Amz-Tagging" {
+									want = http.StatusBadRequest
+								}
+								Expect(w.send(ctx, h, bucket, "src", hdr.kv...)).To(Equal(want), "%s with %q under %s", w.name, hdr.kv, o.name)
 							}
 						}
 					}
