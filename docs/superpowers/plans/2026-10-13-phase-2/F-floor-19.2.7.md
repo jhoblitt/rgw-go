@@ -3252,13 +3252,20 @@ main; of the adoption only the stale read it rests on was run.
      `GetBucket`, `GetBucketInstance`, `readEntryPoint`, `readInstance` or a record passed in from one
      of them. The PR lists each with its verdict. A write guarded by the version of the record it was
      decided on is within the rule. What is small is fixed here, and the rest gets a numbered task.
-  2. An unlink reads the entry point past the cache, before it writes the list. One of a user the entry
+     It found six more, fixed here: an unlink of a bucket the cache lacks; an admin's removal of an empty
+     bucket the cache lacks or mistakes for an earlier one; a create that meets the creator's former
+     bucket; a metadata put's owner and id checks; a usage trim by bucket; an index check with `fix`. What
+     rests on a cached user or account is F66 and F67.
+  2. A request let through on a cached record that loses a guarded write, or finds the bucket changed, is
+     authorized again on the record it goes on with. F64's review found the one that was not: a former owner's
+     DeleteBucket removed the new owner's empty bucket.
+  3. An unlink reads the entry point past the cache, before it writes the list. One of a user the entry
      point names takes both, whatever the cache holds. One of another user takes the entry off that
      user's list, answers 400, and leaves the entry point alone, as now.
-  3. An unlink during a rename answers 409 with nothing written, whatever the cache holds.
-  4. An adoption skips a bucket only on a record read past the cache. A read that fails, other than a
+  4. An unlink during a rename answers 409 with nothing written, whatever the cache holds.
+  5. An adoption skips a bucket only on a record read past the cache. A read that fails, other than a
      bucket that is gone, fails the move.
-  5. A request whose cached record is current pays at most one read more for the entry point and one for
+  6. A request whose cached record is current pays at most one read more for the entry point and one for
      the instance.
 - **Specs:** on both releases, two gateways, the first with its cache on and the second's notifies lost:
   the unlink with alice cached, with the entry point cached as unlinked, and during a rename; the move
@@ -3283,7 +3290,10 @@ Found on 2026-12-23 by F57's second review, and run on the emulator on both rele
   entry point, or its bucket delete stopped, or lost a race, before the unlink. Suspending the user
   answers 404 NoSuchBucket and stores nothing on the user, whose keys still work. An unlink of the entry
   answers 404 NoSuchKey and clears nothing. After a rename, running it again clears the entry; after a
-  delete, only a bucket created again under the name does.
+  delete, only a bucket created again under the name does. rgw-go alone leaves one too: a create whose bucket
+  another gateway deletes before the create writes the list, with that delete's notify lost, keeps the entry
+  (`unlinkIfRemoved`, `internal/driver/bucketops.go`, reads the entry point through the cache; a read past it
+  would cost every create one).
 - **Behaviour:**
   1. Suspending or enabling a user skips, with a warning that names the bucket, a listed bucket whose name
      loads nothing when read past the cache, and changes the user. Any other failure to read or write a
@@ -3294,7 +3304,8 @@ Found on 2026-12-23 by F57's second review, and run on the emulator on both rele
      log names an instance that is left, since the entry is then the last thing that points to it.
   3. A user whose listed buckets all load costs no read more.
 - **Specs:** on both releases: radosgw's rename stopped after the list, then a link of the old name; its
-  delete stopped after the entry point; each then suspended, enabled, unlinked, and suspended through a
+  delete stopped after the entry point; a create whose bucket was deleted before its link, the notify lost;
+  each then suspended, enabled, unlinked, and suspended through a
   gateway whose cache lacks the bucket though RADOS has it; a list of two pages with the entry on the first;
   the uncached read failing. Deliberate breaks: the skip on the cached miss; every read failure skipped.
 - **s3-tests (PP-19):** none: the entry needs a radosgw that stops between two RADOS writes.
@@ -3303,6 +3314,63 @@ Found on 2026-12-23 by F57's second review, and run on the emulator on both rele
   list names a bucket that is gone".
 - **Depends on:** F57 merged; not beside F64, which changes the same files. **PR:** one. **Brief:** about 20
   lines.
+
+### Task F66: driver, a user's removal takes only that user's keys
+
+Found on 2026-12-23 by F64's search. Both cases were run on the emulator on both releases, with two gateways and
+the second's notifies lost; F64's review ran them again.
+
+- **Layer:** driver. **Cluster:** no.
+- **Files:** `RemoveUser` and `releaseKey` (`internal/driver/user.go`); their specs; `docs/differences.md`;
+  `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: which user an access key id belongs to. Adversarial review applies.
+- **Why.** F52's rule: nothing that is decided for good rests on a cached record. With a stale cache:
+  - A user's removal deletes the key index of each access key the cached record holds, before the guarded
+    removal of the user. A key id that user gave up and another holds by now loses its index. The removal
+    then answers 409, and the other user's requests no longer authenticate.
+  - A key holder entry cached as missing is not released with its user. No other user can have the key id
+    from then on: the entry names a user that is gone, and nothing takes it from one.
+- **Behaviour:**
+  1. A removal deletes a key index, S3 or Swift, only while it names the user, as `releaseEmail` does for an
+     email, compared in the op that deletes it.
+  2. A key holder entry is released by what RADOS holds.
+  3. A removal the user's version refuses leaves every key working, that user's and the others'.
+- **Specs:** on both releases, two gateways, notifies lost: each case; a key given away between the index's read
+  and its removal; each read failing. Deliberate breaks: the index removed whoever it names; the entry read
+  through the cache.
+- **s3-tests (PP-19):** none: the state needs a second gateway whose notify is lost.
+- **Exclusions and registry:** `docs/differences.md`; the registry, where radosgw removes a key index
+  whoever it names.
+- **Depends on:** nothing. It goes before F65. **PR:** one. **Brief:** about 15 lines.
+
+### Task F67: op and driver, what is done to an account or with a user's record rests on the record RADOS holds
+
+Found with F66. The first two cases were run on the emulator on both releases.
+
+- **Layer:** op, driver. **Cluster:** no.
+- **Files:** `releaseEmail` and `keyHolderOutsideIndex` (`internal/driver/user.go`); `joinAccount` and
+  `accountNameTaken` (`internal/op/adminuser.go`); `RemoveAccount` (`internal/op/adminaccount.go`); `LinkBucket`
+  (`internal/op/adminbucket.go`); reads of a user and an account past the cache on `op.UserStore` and
+  `op.AccountStore`, with memstore and opfakes; their specs; `docs/differences.md`.
+- **Security boundary:** yes: which account and user a bucket or a key id belongs to. Adversarial review applies.
+- **Why.** F52's rule, for the rest of what F64's search found. With a stale cache:
+  - An account is removed while a user made since is in it: `accountHasUser` skips a user the cache lacks.
+    The user stays, and names an account that is gone.
+  - A bucket is linked to a user another gateway has removed.
+  - Not run: a user joins an account that is gone; `releaseEmail` leaves an email index; `keyHolderOutsideIndex`
+    passes a key id that a user radosgw wrote holds, when that user's cached record lacks it; two users of an
+    account get one name.
+- **Behaviour:**
+  1. An account's removal takes a listed user for gone only on a read past the cache.
+  2. A link reads its new owner, and a join its account, past the cache before anything is written.
+  3. An email index is released by what RADOS holds.
+  4. A walk that finds no holder of a key id, or of a name in an account, has read each user past the cache.
+  5. A request pays at most one read more for each record decided on. No S3 request pays any.
+- **Specs:** on both releases, two gateways, notifies lost: each case above, and each uncached read
+  failing. Deliberate breaks: each uncached read made a cached one.
+- **s3-tests (PP-19):** none: the state needs a second gateway whose notify is lost.
+- **Exclusions and registry:** `docs/differences.md`.
+- **Depends on:** F63 and F65 merged, which change the same files. **PR:** one. **Brief:** about 20 lines.
 
 ## Order
 
@@ -3329,7 +3397,9 @@ Found on 2026-12-23 by F57's second review, and run on the emulator on both rele
 | late sweep, before every F task not yet started | F63 | F48 merged |
 | late sweep, low priority | F62 | F48 merged |
 | late sweep | F64 | nothing |
+| late sweep, next | F66 | nothing |
 | late sweep | F65 | F57 merged; not beside F64, which changes the same files |
+| late sweep | F67 | F63 and F65 merged, which change the same files |
 
 F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
 controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so
@@ -3353,10 +3423,10 @@ cached bucket record, and gets adversarial review. F53 and F54 were numbered on
 and gets adversarial review. F58 was numbered on 2026-12-22 from F53's, and gets
 adversarial review. F61 was numbered on 2026-12-22 from F33's, and gets the standard review, since
 it changes no answer.
-adversarial review.
 F62 and F63 were numbered on 2026-12-22 from F48's, and get it too.
 F64 and F65 were numbered on 2026-12-23 from F57's
-second review: F64 gets the standard review, F65 adversarial review. F60 is not
+second review: F64 gets the standard review, F65 adversarial review. F66 and
+F67 were numbered the same day from F64's search, and get adversarial review. F60 is not
 used.
 
 ## Defects
