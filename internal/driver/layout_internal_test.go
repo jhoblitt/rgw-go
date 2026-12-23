@@ -82,6 +82,23 @@ var _ = Describe("the layout's placement and stripe bound", func() {
 			`{"ofs":8388608,"loc":{"pool":"data","oid":"m__shadow_2","loc":""},"loc_ofs":0,"loc_size":2097152}]}`))
 	})
 
+	DescribeTable("keeps radosgw's bytes in the S3 response, one that is not UTF-8 included",
+		func(ctx SpecContext, rel denc.Release, key string) {
+			// Only an admin document encodes them (formatter.NewAdminJSON).
+			s.release = rel
+			st.Key.Name, st.Manifest.Obj.Key.Name, st.Manifest.Prefix = key, key, key
+			doc, err := render(ctx, meta.MaxStripes)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(doc).To(HavePrefix(`{"head":{"pool":"data","oid":"m_` + key + `","loc":""},"manifest":`))
+			Expect(doc).To(ContainSubstring(`"prefix":"` + key + `"`))
+			Expect(doc).To(ContainSubstring(`{"ofs":4194304,"loc":{"pool":"data","oid":"m__shadow_` + key + `1","loc":""}`))
+		},
+		Entry("a byte that is not UTF-8, on Squid", denc.Squid, "k\xffx"),
+		Entry("a byte that is not UTF-8, on Tentacle", denc.Tentacle, "k\xffx"),
+		Entry("the spelling of one, on Squid", denc.Squid, "k%FFx"),
+		Entry("the spelling of one, on Tentacle", denc.Tentacle, "k%FFx"),
+	)
+
 	It("lays out an empty object as no stripes, whatever its head holds, as obj_begin and obj_end meet at 0", func(ctx SpecContext) {
 		st.Manifest.ObjSize, st.Size = 0, 0
 		doc, err := render(ctx, meta.MaxStripes)

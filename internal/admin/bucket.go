@@ -3,6 +3,8 @@ package admin
 import (
 	"context"
 	"net/http"
+	"net/url"
+	"unicode/utf8"
 
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/formatter"
@@ -84,10 +86,23 @@ func dumpBucketInfo(f formatter.Formatter, o *op.BucketInfo, rel denc.Release) {
 		f.DumpBool("truncated", o.Truncated)
 		f.DumpUnsigned("count", o.Count)
 		if o.Truncated {
-			f.DumpString("marker", o.NextMarker)
+			f.DumpString("marker", listedMarker(o.NextMarker))
 		}
 		f.CloseSection()
 	}
+}
+
+// listedMarker is what a listing answers for the marker name, a bucket's: name
+// itself, or, for one that is not UTF-8, name encoded whole as a query argument
+// is. A client encodes the marker once and get_string decodes it twice, so the
+// encoded form comes back as name's own bytes, where the text name is listed as
+// would start the next page elsewhere (docs/differences.md, "An admin JSON
+// document is always UTF-8").
+func listedMarker(name string) string {
+	if utf8.ValidString(name) {
+		return name
+	}
+	return url.QueryEscape(name)
 }
 
 // bucketCategories is RGWObjCategory's enum order under to_string's names
