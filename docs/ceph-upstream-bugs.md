@@ -343,7 +343,7 @@ its checks against the source at a named tag.
 | [radosgw stores false for a public access block setting it cannot find](#radosgw-stores-false-for-a-public-access-block-setting-it-cannot-find) | pending | pending | ✓ |
 | [radosgw's XML parser expands the entities a request body declares](#radosgws-xml-parser-expands-the-entities-a-request-body-declares) | [#83770](https://tracker.ceph.com/issues/83770), [#84128](https://tracker.ceph.com/issues/84128) (the tree route) | [ceph/ceph#74534](https://github.com/ceph/ceph/pull/74534), [ceph/ceph#74924](https://github.com/ceph/ceph/pull/74924) (the tree route) | ✓ |
 | [radosgw's PutBucketEncryption stores any SSEAlgorithm, and a KMS key id with any algorithm](#radosgws-putbucketencryption-stores-any-ssealgorithm-and-a-kms-key-id-with-any-algorithm) | [#82406](https://tracker.ceph.com/issues/82406) | [ceph/ceph#73555](https://github.com/ceph/ceph/pull/73555) | ✓ |
-| [radosgw's PutBucketEncryption stores a configuration without the elements it cannot find](#radosgws-putbucketencryption-stores-a-configuration-without-the-elements-it-cannot-find) | pending | [ceph/ceph#71247](https://github.com/ceph/ceph/pull/71247), [ceph/ceph#72634](https://github.com/ceph/ceph/pull/72634) |  |
+| [radosgw's PutBucketEncryption stores a configuration without the elements it cannot find](#radosgws-putbucketencryption-stores-a-configuration-without-the-elements-it-cannot-find) | [#82455](https://tracker.ceph.com/issues/82455), [#83114](https://tracker.ceph.com/issues/83114), [#83115](https://tracker.ceph.com/issues/83115), [#79738](https://tracker.ceph.com/issues/79738) (`BlockedEncryptionTypes`) | [ceph/ceph#73538](https://github.com/ceph/ceph/pull/73538), [ceph/ceph#71247](https://github.com/ceph/ceph/pull/71247), [ceph/ceph#72633](https://github.com/ceph/ceph/pull/72633), [ceph/ceph#72634](https://github.com/ceph/ceph/pull/72634), [ceph/ceph#72635](https://github.com/ceph/ceph/pull/72635) |  |
 | [radosgw writes GetBucketEncryption's BucketKeyEnabled as True, which botocore reads as false](#radosgw-writes-getbucketencryptions-bucketkeyenabled-as-true-which-botocore-reads-as-false) | pending | pending | ✓ |
 | [radosgw stores an AES256 default with a bucket key that fails every write it applies to](#radosgw-stores-an-aes256-default-with-a-bucket-key-that-fails-every-write-it-applies-to) | [#83751](https://tracker.ceph.com/issues/83751) | [ceph/ceph#75291](https://github.com/ceph/ceph/pull/75291) | ✓ |
 | [radosgw stores a write in the clear under a default that names a key id or a bucket key but no algorithm](#radosgw-stores-a-write-in-the-clear-under-a-default-that-names-a-key-id-or-a-bucket-key-but-no-algorithm) | pending; [#82406](https://tracker.ceph.com/issues/82406), [#82455](https://tracker.ceph.com/issues/82455), [#83114](https://tracker.ceph.com/issues/83114), [#83115](https://tracker.ceph.com/issues/83115), [#83751](https://tracker.ceph.com/issues/83751) (the rules that reach it) | [ceph/ceph#73538](https://github.com/ceph/ceph/pull/73538), [ceph/ceph#73555](https://github.com/ceph/ceph/pull/73555), [ceph/ceph#75291](https://github.com/ceph/ceph/pull/75291) (the rules that reach it) | ✓ |
@@ -19449,15 +19449,22 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** differs: `sse.ParseXML` (`internal/sse/xml.go`) answers each
   such document 400 MalformedXML (docs/differences.md, "A
   PutBucketEncryption document is held to S3's schema and AWS's values").
-- **Upstream:** pending: triage recorded it as
-  BC23-1-PUTBUCKETENCRYPTION-LENIENT-XML-200, open and security-relevant only
-  conditionally. The tracker has not been searched. Related upstream work,
-  which fixes neither the lenient lookup of the other elements nor the
-  first-of-several read:
+- **Upstream:** [#82455](https://tracker.ceph.com/issues/82455), Backporting,
+  fixed at main c0062c6c267 by
+  [ceph/ceph#73538](https://github.com/ceph/ceph/pull/73538), whose commits
+  refuse an unknown or missing element and more than one `Rule`. Its
+  backports, [#83115](https://tracker.ceph.com/issues/83115) to tentacle and
+  [#83114](https://tracker.ceph.com/issues/83114) to umbrella, are New, and
+  its Backport field names no squid.
+  `BlockedEncryptionTypes` is
+  [#79738](https://tracker.ceph.com/issues/79738), read since
   [ceph/ceph#71247](https://github.com/ceph/ceph/pull/71247), merged on main
-  as 98b8a9c48c3 with 96ed8b8c780 and first tagged in the development tag
-  v22.0.0, reads `BlockedEncryptionTypes`, and its squid backport,
-  [ceph/ceph#72634](https://github.com/ceph/ceph/pull/72634), is open.
+  as 98b8a9c48c3 with 96ed8b8c780. Its backports are merged:
+  [ceph/ceph#72634](https://github.com/ceph/ceph/pull/72634) to squid, after
+  v19.2.8, [ceph/ceph#72633](https://github.com/ceph/ceph/pull/72633) to
+  tentacle, after v20.2.6, and
+  [ceph/ceph#72635](https://github.com/ceph/ceph/pull/72635) to umbrella, in
+  v21.2.1. States read on 2026-12-23.
 - **Found:** phase 2 Task BC-23, 2026-10-16, reading `decode_xml` for
   rgw-go's parser. Derived from the source; a misspelled `SSEAlgorithm`
   reproduced on running v19.2.7 and v20.2.4 by Task BC-25's s3-tests,
@@ -19632,8 +19639,8 @@ Every new entry adds its row to this table, in document order.
     [rgw_op.cc:790-810](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L790-L810)).
 - **Impact:** a write that relies on such a default is stored unencrypted
   with no error. GetBucketEncryption shows the empty algorithm.
-- **Releases:** v19.2.7 and v20.2.4. By the source v20.2.6 stores the same
-  rules
+- **Releases:** v19.2.7, v20.2.4 and v20.2.6 on running clusters. v20.2.6
+  stores the same rules
   ([rgw_bucket_encryption.cc:8-23](https://github.com/ceph/ceph/blob/v20.2.6/src/rgw/rgw_bucket_encryption.cc#L8-L23))
   and writes under them the same way
   ([rgw_rest_s3.cc:218-220](https://github.com/ceph/ceph/blob/v20.2.6/src/rgw/rgw_rest_s3.cc#L218-L220),
