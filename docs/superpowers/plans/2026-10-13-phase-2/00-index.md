@@ -34,7 +34,7 @@ The set's files:
 
 | File | Unit | Tasks |
 |---|---|---|
-| `00-index.md` | this index, and the shared tasks S1 to S31 and S33 to S35 | 34 |
+| `00-index.md` | this index, and the shared tasks S1 to S35 | 35 |
 | `V-versioning.md` | the OLH protocol, versioned ops, ListObjectVersions, MFA delete | V0-V35 |
 | `L-object-lock.md` | object lock: configuration, retention, legal hold, enforcement | L1-L5b |
 | `C-lifecycle.md` | lifecycle configuration and the worker | C1-C24 |
@@ -1687,6 +1687,105 @@ Found by S27's review on 2026-12-22, on main, and numbered here (PP-12). Mechani
   case; `docs/ceph-upstream-bugs.md`, the Allow's side of the empty-key and case entries.
 - **Depends on:** S27. **PRs:** two. **Brief:** about 45 lines.
 
+### Task S32: evaluating a policy costs little for each byte of it and of the request
+
+Found by the reviews of S30 and S31 on 2026-12-22, on main, and numbered here (PP-12). Mechanism only.
+
+- **Layer:** policy. **Files:** `MatchWildcards` and the matcher behind it (`internal/policy/match.go`),
+  its callers (`ARN.Match`, `internal/policy/arn.go`; `stringLike`, `internal/policy/condition.go`); the
+  second matcher, `amazonLike`, `amazonLikeUnits` and `amazonARNLike`, with `substituteVariables` and
+  its two callers and `valuesByFoldedKey` (all `internal/policy/condition.go`); and what S30 left
+  (`internal/policy/actionmatch.go`); their specs. **Cluster:** no.
+- **Security boundary:** the request path; adversarial review applies (PP-14).
+- **Why: memory, the most urgent.** `substituteVariables` builds each condition value whole, so a value
+  that names a variable many times is as long as the policy's text times the request's value, and all
+  the values of a condition are held at once. One `Policy.Eval` of a Deny whose `StringEquals` on
+  `aws:UserAgent` is `${aws:Referer}` over and over, measured on 2026-12-23 on both releases, which
+  allocate the same:
+
+  | Policy | Referer | Allocated | Peak resident | Processor time |
+  |---|---|---|---|---|
+  | 128 KiB | 8000 bytes | 423 MB | 0.3 GB | 0.1 to 0.4 s |
+  | 1 MiB | 800 bytes | 315 MB | 0.3 GB or less | 0.1 to 0.2 s |
+  | 1 MiB | 8000 bytes | 3158 MB | 1.5 GB | 0.8 to 1.7 s |
+  | 1 MiB | 15,000 bytes | 5736 MB | 4.2 GB | 1.5 to 2.8 s |
+
+  The frontend takes 16 KiB of headers by default and 64 KiB at most. A few such requests at once,
+  without credentials, can take the gateway's memory. On main only a Deny reaches it, and the same
+  condition in an Allow allocates nothing; by S31's behaviour an Allow whose key the request holds in
+  another case reaches it too (not run). It is rgw-go's own: radosgw reads a variable only where it is
+  the whole value, and copies the request's values for its key, once for each condition
+  ([rgw_iam_policy.cc:871-879](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L871-L879),
+  [rgw_iam_policy.cc:891-899](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L891-L899)).
+- **Why: matching.** After a `*`, each matcher tries each place in the request's value, and walks what
+  follows, up to the next `*`, again at each. So one evaluation costs the length of the pattern times
+  the length of the value, on every request, and again for each key of a DeleteObjects. A public
+  bucket's owner, or anybody they let set a policy, can so make a cheap request without credentials
+  load the gateway. S30's reviews measured one `Policy.Eval`, in processor time, of a 1 MiB policy:
+  - 3.5 s for a GET of a 1024-byte key under the resource `*[xxx...]`;
+  - 33 s for `StringLike` with that pattern on a header of 8000 bytes;
+  - 2.2 s for many resources `*aaa...N`, a hundred `a` each, which hold no bracket, on a key of `a`.
+
+  And of 128 KiB of patterns that hold no long bracket; 1 MiB of them costs about eight times more:
+  - 4.4 s for `StringLike` with many `*aaa...N`, 4000 `a` each, on a Referer of 8000 bytes of `a`;
+  - 3.2 s for the same with 4000 `?` after the first `a`;
+  - 416 ms for many resources `*[a][a]...N`, 300 `[a]` each, on a key of 1024 bytes of `a`.
+
+  S31's review measured a 1 MiB policy of one condition, 45,000 `StringNotLikeIfExists` values
+  `*aaa...b`, on a request that holds the key in ten spellings of 250 `a` each: 4.3 s for a Deny on
+  main, and with S31 1.9 s for an Allow, 110 ns on main. That is `amazonLike` and `stringLike`, for
+  each value and each spelling, and not the folded values, which are built about once a spelling there.
+- **Why: the folded values.** `valuesByFoldedKey` is built again for each condition, and for each
+  spelling of its key. S31's review measured a 1 MiB policy of 5500 statements on another spelling of a
+  key, with a policy variable, and a request with ten tags: 205 ms for a Deny on main; with S31 an
+  Allow, 1 ms on main, takes 117 ms and allocates 131 MB.
+- **Why: what S30 left.** S30 bounded the matching of a policy's actions alone, which are matched as the
+  policy is parsed. It leaves 1 MiB of short action patterns that all differ at up to 1.5 s for each
+  parse, since each is matched against each name by itself.
+- **Decision:** a stored policy that radosgw accepts is evaluated whole: a limit on the document, or on a
+  pattern, is not an answer.
+- **PRs:** two, in this order. The first needs S30 alone and does not wait for S31.
+  1. The memory of a variable's replacement, and the matching: behaviours 1 to 6 and 8.
+  2. The folded values: behaviours 7 and 8. It needs S31, which changes the same conditions.
+- **Behaviour:**
+  1. A condition value that names variables is compared without being built whole, or its memory is
+     bounded some other way, with the answers main gives: for equality, for equality without regard to
+     case in every reading `amazonAnswer` takes of it, for both Like matchers and for the ARN
+     operators; and with a default, a variable of no value or of several, and a `${` that nothing
+     closes. A wildcard, a bracket or a colon in the request's value counts as it does on main, where
+     the value is part of the pattern.
+  2. Every answer of `MatchWildcards` is the one main's gives, which is fnmatch(3)'s, with and without
+     regard to case, for every byte: a bracket expression that never closes, one that goes on at a
+     place that depends on the byte that matched, and glibc's choice of the first start that reaches
+     the next star included. Every answer of `amazonLike`, `amazonLikeUnits` and `amazonARNLike` is the
+     one main's give, which is not fnmatch's: they take no bracket and no escape, and read a `?` as one
+     character or as one UTF-16 unit.
+  3. A bracket expression is decided once for each byte value, however long the value it is tested on.
+  4. What stands between two stars, literals, `?` and brackets alike, does not cost its length at each
+     place of the value, in either matcher. The task chooses how, and says what many such patterns in
+     one policy still cost.
+  5. The time and the memory of evaluating the largest policy PutBucketPolicy accepts, on the longest
+     key and headers the frontend takes, are bounded for a request made without credentials, and for
+     each key of a DeleteObjects. The task states both bounds and measures them.
+  6. A parse of short action patterns that all differ costs less, or the task shows what stands in the
+     way. Matching all the names at once is wrong where an expression goes on at a place that depends
+     on the byte, and leaving those to a match of each name leaves their cost.
+  7. The request's values by folded key are built once for an evaluation, at the first condition that
+     needs them, and every statement, condition and spelling reads the same ones.
+  8. An ordinary policy costs no more to evaluate, and allocates nothing more.
+- **Specs:** a comparison with main's two matchers and with main's replaced values, kept in a test, on
+  generated and fuzzed patterns and values over all bytes, both cases; whole policies compared through
+  `Policy.Eval` on both releases; the bytes walked, the bytes allocated, and the times the folded
+  values are built, counted, not timed, for each document above. The task measures each before and
+  after. Deliberate breaks: a class remembered for another place, or for the folded byte, the start
+  after the first one chosen, a match that spans the end of a variable's value lost, the value of one
+  variable read for another, and the folded values built for each condition.
+- **s3-tests (PP-19):** none: a cost.
+- **Exclusions and registry:** the `docs/differences.md` entry on the cost of a parse;
+  `docs/ceph-upstream-bugs.md` if radosgw, which gives fnmatch(3) the same strings, is shown to cost as
+  much. The registry already says that radosgw does not replace a variable inside a value.
+- **Depends on:** S30 for the first PR, S30 and S31 for the second. **Brief:** about 75 lines.
+
 ### Task S33: a Deny reads the object tags its policy variables name
 
 Found by S31's review on 2026-12-23, on main, and numbered here (PP-12). Mechanism only.
@@ -1830,6 +1929,7 @@ than S33 and S34.
    - S29, numbered on 2026-12-22 from S20's review, waits for S20 and V42.
    - S30, numbered on 2026-12-22 from S22's measurements, waits for S22.
    - S31, numbered on 2026-12-22 from S27's review, waits for S27.
+   - S32, numbered on 2026-12-23 from S30's and S31's reviews, ships as two PRs: the first waits for S30, the second for S31 too.
    - S33, S34 and S35, numbered on 2026-12-23 from S31's review, wait for S31. S35 waits for S34 too.
    - F36, F37 and F38, numbered on 2026-11-29 from the rados-formats fuzz run's remaining findings, wait for no wave either; F38 is an audit of the class F37 belongs to and follows F37's fix.
 3. **The hot-file rule** (PP-5, settled after the whole-plan review). Where two tasks only add a field, a helper or one call line to a shared file, no order is fixed: whichever lands first, the later rebases. A fixed order stays only where two tasks change the same function body: WP-6, V11 and BC-26 on the write-path op files, and V7b and WP-9 on `mp_complete.go`.
