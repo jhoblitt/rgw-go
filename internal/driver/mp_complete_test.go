@@ -51,7 +51,7 @@ func execStep(st radosclient.Step) *radosclient.ExecStep {
 
 // execMethods lists the class methods the exec steps of writes call, in
 // order.
-func execMethods(writes []fakerados.RecordedWrite) []string {
+func execMethods[W written](writes []W) []string {
 	var out []string
 	for _, w := range writes {
 		for _, st := range w.Steps() {
@@ -64,10 +64,10 @@ func execMethods(writes []fakerados.RecordedWrite) []string {
 }
 
 // indexCompletions decodes every bucket_complete_op of mod sent to shard.
-func indexCompletions(c *fakerados.Cluster, shard string, mod rgwcls.ModifyOp) []rgwcls.CompleteOp {
+func indexCompletions(c cluster, shard string, mod rgwcls.ModifyOp) []rgwcls.CompleteOp {
 	GinkgoHelper()
 	var out []rgwcls.CompleteOp
-	for _, w := range c.WritesTo(rookIndexPool, "", shard) {
+	for _, w := range writesOn(c, rookIndexPool, "", shard) {
 		for _, st := range w.Steps() {
 			x, ok := st.(*radosclient.ExecStep)
 			if !ok || x.Method != "bucket_complete_op" {
@@ -83,7 +83,7 @@ func indexCompletions(c *fakerados.Cluster, shard string, mod rgwcls.ModifyOp) [
 }
 
 // allGCEntries is every entry queued on the fixture's 32 gc shards.
-func allGCEntries(c *fakerados.Cluster) []rgwcls.GCObjInfo {
+func allGCEntries(c cluster) []rgwcls.GCObjInfo {
 	var out []rgwcls.GCObjInfo
 	for i := range 32 {
 		out = append(out, c.GCEntries(gcPoolName, gcNS, fmt.Sprintf("gc.%d", i))...)

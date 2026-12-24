@@ -43,12 +43,14 @@ type rookZone struct{ realmID, zgID, zoneID, periodID string }
 // seedRookZone seeds the root pool with a single-zone realm in Rook's zoned
 // shape and returns the ids it chose: realm, zonegroup and zone share the
 // store's name, the zone's pools are namespaces of shared pools, and with
-// withPeriod the realm's period is committed. It registers the rgw_gc and
-// lock classes, which every Open's gc shard initialization and the gc
-// worker's passes call.
-func seedRookZone(c *fakerados.Cluster, store string, withPeriod bool) rookZone {
-	c.RegisterClass("rgw_gc", fakerados.GCQueueClass(), fakerados.GCQueueWriteMethods...)
-	c.RegisterClass("lock", fakerados.LockClass(), fakerados.LockWriteMethods...)
+// withPeriod the realm's period is committed. In memory it registers the
+// rgw_gc and lock classes, which every Open's gc shard initialization and the
+// gc worker's passes call.
+func seedRookZone(c cluster, store string, withPeriod bool) rookZone {
+	if m, ok := inMemory(c); ok {
+		m.RegisterClass("rgw_gc", fakerados.GCQueueClass(), fakerados.GCQueueWriteMethods...)
+		m.RegisterClass("lock", fakerados.LockClass(), fakerados.LockWriteMethods...)
+	}
 	ids := rookZone{realmID: "realm-" + store, zgID: "zg-" + store, zoneID: "zone-" + store, periodID: "period-" + store}
 	zone := meta.NewZone()
 	zone.ID, zone.Name = ids.zoneID, store
@@ -92,7 +94,11 @@ func seedRookZone(c *fakerados.Cluster, store string, withPeriod bool) rookZone 
 	c.Put(root, "", meta.RealmOID(ids.realmID), encode(realm))
 	c.Put(root, "", meta.DefaultRealmOID(), encode(meta.DefaultSystemMetaObjInfo{DefaultID: ids.realmID}))
 	c.Put(root, "", meta.ZoneNameOID(store), encode(meta.NameToID{ObjID: ids.zoneID}))
-	c.Put(root, "", meta.ZoneInfoOID(ids.zoneID), encode(params))
+	if _, ok := inMemory(c); ok {
+		c.Put(root, "", meta.ZoneInfoOID(ids.zoneID), encode(params))
+	} else {
+		realOne(c).PutZone(params)
+	}
 	c.Put(root, "", meta.DefaultZoneOID(ids.realmID), encode(meta.DefaultSystemMetaObjInfo{DefaultID: ids.zoneID}))
 	c.Put(root, "", meta.ZoneGroupNameOID(store), encode(meta.NameToID{ObjID: ids.zgID}))
 	c.Put(root, "", meta.ZoneGroupInfoOID(ids.zgID), encode(zg))
@@ -127,12 +133,9 @@ func registerOTPClass(c *fakerados.Cluster, now func() time.Time) {
 // users.uid object holding the RGWUID and the RGWUserInfo, with attrs and
 // version v as its xattrs, and an index object holding the RGWUID for each
 // active access key and for the lower-cased email.
-func seedUser(c *fakerados.Cluster, info meta.UserInfo, attrs map[string][]byte, v meta.ObjVersion) {
+func seedUser(c cluster, info meta.UserInfo, attrs map[string][]byte, v meta.ObjVersion) {
 	uid := meta.UID(info.UserID.String())
-	c.Put(rookMetaPool, "users.uid", string(uid), encode(meta.UserObject{UID: uid, Info: info}))
-	obj := c.Object(rookMetaPool, "users.uid", string(uid))
-	maps.Copy(obj.Xattrs, attrs)
-	obj.Xattrs[version.XattrName] = encode(v)
+	storeOn(c, rookMetaPool, "users.uid", string(uid), encode(meta.UserObject{UID: uid, Info: info}), withVersion(attrs, v))
 	for id, k := range info.AccessKeys {
 		if k.Active {
 			c.Put(rookMetaPool, "users.keys", id, encode(uid))
@@ -160,7 +163,10 @@ func lowerASCII(s string) string {
 // false as the parity clusters set them (hack/rooket/lib.sh, parity_options).
 // rgw-go runs neither worker, and Open logs each one enabled, once for every
 // store a spec opens.
-func conf(kv map[string]string) *cephconf.Options {
+func conf(kv map[string]string) *cephconf.Options { return cephconf.NewOptions(confValues(kv)) }
+
+// confValues are conf's options by name.
+func confValues(kv map[string]string) cephconf.MapGetter {
 	m := cephconf.MapGetter{
 		"rgw_realm": "", "rgw_realm_id": "", "rgw_zonegroup": "", "rgw_zonegroup_id": "", "rgw_zone": "", "rgw_zone_id": "",
 		"rgw_region": "", "rgw_region_root_pool": ".rgw.root",
@@ -186,7 +192,7 @@ func conf(kv map[string]string) *cephconf.Options {
 		"compressor_zlib_level": "5", "compressor_zlib_winsize": "-15", "compressor_zstd_level": "1",
 	}
 	maps.Copy(m, kv)
-	return cephconf.NewOptions(m)
+	return m
 }
 
 // rookRoot is the namespace of rookMetaPool that holds the zone's
@@ -203,10 +209,10 @@ func lcShardOf(key string) string {
 }
 
 // lcEntries is every entry the zone's lifecycle shards hold, by key.
-func lcEntries(c *fakerados.Cluster) map[string]rgwcls.LCEntry {
+func lcEntries(c cluster) map[string]rgwcls.LCEntry {
 	GinkgoHelper()
 	out := map[string]rgwcls.LCEntry{}
-	for oid, obj := range c.Objects(rookLCPool, rookLCNS) {
+	for oid, obj := range allStoredOn(c, rookLCPool, rookLCNS) {
 		for k, b := range obj.Omap {
 			d := denc.NewDecoder(b)
 			out[k] = rgwcls.DecodeLCEntry(d)
@@ -218,17 +224,22 @@ func lcEntries(c *fakerados.Cluster) map[string]rgwcls.LCEntry {
 
 // seedVersioned stores data under oid in the domain root with attrs and
 // version v in its cls_version xattr.
-func seedVersioned(c *fakerados.Cluster, oid string, data []byte, attrs map[string][]byte, v meta.ObjVersion) {
-	c.Put(rookMetaPool, rookRoot, oid, data)
-	obj := c.Object(rookMetaPool, rookRoot, oid)
-	maps.Copy(obj.Xattrs, attrs)
-	obj.Xattrs[version.XattrName] = encode(v)
+func seedVersioned(c cluster, oid string, data []byte, attrs map[string][]byte, v meta.ObjVersion) {
+	storeOn(c, rookMetaPool, rookRoot, oid, data, withVersion(attrs, v))
+}
+
+// withVersion is attrs and the cls_version xattr that says v.
+func withVersion(attrs map[string][]byte, v meta.ObjVersion) map[string][]byte {
+	all := map[string][]byte{}
+	maps.Copy(all, attrs)
+	all[version.XattrName] = encode(v)
+	return all
 }
 
 // storedVersion decodes the cls_version xattr of the domain-root object oid.
-func storedVersion(c *fakerados.Cluster, oid string) meta.ObjVersion {
+func storedVersion(c cluster, oid string) meta.ObjVersion {
 	GinkgoHelper()
-	obj := c.Object(rookMetaPool, rookRoot, oid)
+	obj := storedOn(c, rookMetaPool, rookRoot, oid)
 	Expect(obj).NotTo(BeNil(), oid)
 	d := denc.NewDecoder(obj.Xattrs[version.XattrName])
 	v := version.DecodeObjVersion(d)
@@ -236,15 +247,26 @@ func storedVersion(c *fakerados.Cluster, oid string) meta.ObjVersion {
 	return meta.ObjVersion(v)
 }
 
-// seedShardHeader stores hdr, encoded at the Squid release, as the omap
-// header of the bucket index shard oid in the namespace-less indexPool,
-// creating the shard when it does not exist and keeping its entries when it
-// does.
-func seedShardHeader(c *fakerados.Cluster, indexPool, oid string, hdr rgwcls.DirHeader) {
-	if c.Object(indexPool, "", oid) == nil {
-		c.Put(indexPool, "", oid, nil)
+// seedShardHeader stores hdr as the omap header of the bucket index shard oid
+// in the namespace-less indexPool, creating the shard when it does not exist
+// and keeping its entries when it does. In memory it is encoded at the Squid
+// release; on a real cluster the class writes it (cephstate.PutHeader).
+func seedShardHeader(c cluster, indexPool, oid string, hdr rgwcls.DirHeader) {
+	GinkgoHelper()
+	m, ok := inMemory(c)
+	if !ok {
+		c := realOne(c)
+		put := c.PutHeader
+		if c.stored(indexPool, "", oid) == nil {
+			put = c.PutShard
+		}
+		put(indexPool, "", oid, hdr)
+		return
 	}
-	c.Object(indexPool, "", oid).OmapHdr = encode(hdr)
+	if m.Object(indexPool, "", oid) == nil {
+		m.Put(indexPool, "", oid, nil)
+	}
+	m.Object(indexPool, "", oid).OmapHdr = encode(hdr)
 }
 
 // indexMtime is the mtime entry gives every index entry.
@@ -274,11 +296,16 @@ func shardOf(rec *op.BucketRecord, name string) uint32 {
 // index shard oid of the namespace-less indexPool under its key's name, the
 // omap key of an entry without an instance, creating the shard with an empty
 // header when it does not exist.
-func seedIndexEntry(c *fakerados.Cluster, indexPool, oid string, ent rgwcls.DirEntry) {
-	if c.Object(indexPool, "", oid) == nil {
+func seedIndexEntry(c cluster, indexPool, oid string, ent rgwcls.DirEntry) {
+	GinkgoHelper()
+	if storedOn(c, indexPool, "", oid) == nil {
 		seedShardHeader(c, indexPool, oid, rgwcls.DirHeader{Stats: map[uint8]rgwcls.CategoryStats{}})
 	}
-	c.Object(indexPool, "", oid).Omap[ent.Key.Name] = encode(ent)
+	if m, ok := inMemory(c); ok {
+		m.Object(indexPool, "", oid).Omap[ent.Key.Name] = encode(ent)
+		return
+	}
+	realOne(c).putEntry(indexPool, "", oid, ent.Key.Name, ent)
 }
 
 // heldAs is a purge's op.BucketHold that always answers rec.
@@ -311,9 +338,9 @@ func deletePurged(ctx context.Context, s *driver.Store, rec *op.BucketRecord) er
 
 // purgeBucket is DELETE /admin/bucket of rec's bucket with purge-objects,
 // given first the entry point and the zonegroup it was seeded without.
-func purgeBucket(ctx context.Context, c *fakerados.Cluster, s *driver.Store, rec *op.BucketRecord) error {
+func purgeBucket(ctx context.Context, c cluster, s *driver.Store, rec *op.BucketRecord) error {
 	b := rec.Info.Bucket
-	if c.Object(rookMetaPool, rookRoot, b.EntryPointOID()) == nil {
+	if storedOn(c, rookMetaPool, rookRoot, b.EntryPointOID()) == nil {
 		ep := meta.BucketEntryPoint{Bucket: b, Owner: rec.Info.Owner, CreationTime: rec.Info.CreationTime, Linked: true}
 		seedVersioned(c, b.EntryPointOID(), encode(ep), nil, meta.ObjVersion{Ver: 1, Tag: "ep"})
 	}

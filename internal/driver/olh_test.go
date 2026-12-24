@@ -193,8 +193,8 @@ func rgwRaceEntries() []TableEntry {
 // the OLH head oid that meets the head holding n pending attrs: once n
 // modifications have inited and none has been applied, the replay's head op
 // of the writer that inited last.
-func beforeReplayHeadOp(c *fakerados.Cluster, oid string, n int, fn func()) {
-	c.BeforeWrite(testDataPool, "", oid, func(o *fakerados.Object) {
+func beforeReplayHeadOp(c cluster, oid string, n int, fn func()) {
+	beforeWriteOn(c, testDataPool, "", oid, func(o *stored) {
 		if o == nil {
 			return
 		}
@@ -205,7 +205,7 @@ func beforeReplayHeadOp(c *fakerados.Cluster, oid string, n int, fn func()) {
 			}
 		}
 		if held == n {
-			c.BeforeWrite(testDataPool, "", oid, nil)
+			beforeWriteOn(c, testDataPool, "", oid, nil)
 			fn()
 		}
 	})

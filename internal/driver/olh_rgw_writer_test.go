@@ -18,7 +18,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
 )
 
 // rgwWriter is a radosgw-shaped versioned PutObject of one version of k, in
@@ -37,7 +36,7 @@ import (
 // is a method, Steps lists them in order, and a spec can run another writer
 // between any two.
 type rgwWriter struct {
-	c   *fakerados.Cluster
+	c   cluster
 	s   *driver.Store
 	rec *op.BucketRecord
 	rel denc.Release
@@ -58,7 +57,7 @@ type rgwWriter struct {
 
 // newRGWWriter is the writer of version instance of k in rec's bucket,
 // through s and its cluster c.
-func newRGWWriter(c *fakerados.Cluster, s *driver.Store, rec *op.BucketRecord, rel denc.Release, instance string) *rgwWriter {
+func newRGWWriter(c cluster, s *driver.Store, rec *op.BucketRecord, rel denc.Release, instance string) *rgwWriter {
 	return &rgwWriter{c: c, s: s, rec: rec, rel: rel, key: meta.ObjKey{Name: "k", Instance: instance}, tag: "rgw-tag-" + instance}
 }
 
@@ -205,7 +204,7 @@ func (w *rgwWriter) Apply(ctx context.Context) {
 			pending = append(pending, meta.AttrOLHPendingPrefix+e.OpTag)
 		}
 	}
-	stored := slices.Clone(w.c.Object(testDataPool, "", olhHeadOID(w.key)).Xattrs[meta.AttrOLHVer])
+	stored := slices.Clone(storedOn(w.c, testDataPool, "", olhHeadOID(w.key)).Xattrs[meta.AttrOLHVer])
 	if w.last < parseVer(stored) {
 		return // the OSD's GTE refuses it, and set_olh takes the ECANCELED for success
 	}
@@ -317,7 +316,7 @@ func (w *rgwWriter) removals() []rgwcls.ObjKey {
 // the key no version, under the same compares as Apply's.
 func (w *rgwWriter) ApplyUnlink(ctx context.Context) {
 	GinkgoHelper()
-	head := w.c.Object(testDataPool, "", olhHeadOID(w.key))
+	head := storedOn(w.c, testDataPool, "", olhHeadOID(w.key))
 	if len(w.log.Log) == 0 || head == nil {
 		return
 	}
@@ -348,7 +347,7 @@ func (w *rgwWriter) ApplyUnlink(ctx context.Context) {
 // pending attr or a moved olh.ver, then ClearIndex.
 func (w *rgwWriter) Clear(ctx context.Context) {
 	GinkgoHelper()
-	head := w.c.Object(testDataPool, "", olhHeadOID(w.key))
+	head := storedOn(w.c, testDataPool, "", olhHeadOID(w.key))
 	if !w.applied || head == nil || parseVer(head.Xattrs[meta.AttrOLHVer]) != w.last {
 		return
 	}
@@ -407,7 +406,7 @@ func versionMeta(key meta.ObjKey) rgwcls.DirEntryMeta {
 
 // writeInstanceHead writes key's version head, holding "data-<instance>",
 // its write tag and its ETag, and returns the version the write left.
-func writeInstanceHead(ctx context.Context, c *fakerados.Cluster, key meta.ObjKey) uint64 {
+func writeInstanceHead(ctx context.Context, c cluster, key meta.ObjKey) uint64 {
 	GinkgoHelper()
 	p, err := c.Pool(ctx, testDataPool, "")
 	Expect(err).NotTo(HaveOccurred())

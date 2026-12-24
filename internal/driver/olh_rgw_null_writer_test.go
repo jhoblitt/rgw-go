@@ -13,7 +13,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
 )
 
 // rgwNullWriter is a radosgw-shaped PutObject on a bucket never versioned, at
@@ -27,7 +26,7 @@ import (
 // and it compares the head's write tag only when it read one.
 type rgwNullWriter struct {
 	*rgwWriter
-	o      *fakerados.Object
+	o      *stored
 	idTag  []byte
 	linked bool // the write links its version
 	over   bool // the write ended before its last step
@@ -124,7 +123,7 @@ func readAsRadosgw(ctx context.Context, w *rgwWriter) string {
 	if !r.head.Exists {
 		return missing
 	}
-	o := r.c.Object(testDataPool, "", olhHeadOID(r.key))
+	o := storedOn(r.c, testDataPool, "", olhHeadOID(r.key))
 	if _, olh := r.head.Attrs[meta.AttrOLHVer]; !olh {
 		return string(o.Data)
 	}
@@ -149,7 +148,7 @@ func readAsRadosgw(ctx context.Context, w *rgwWriter) string {
 	case info.Removed, in == meta.NullInstance && r.head.Manifest == nil:
 		return missing
 	case !slices.Contains([]string{"", meta.NullInstance}, in):
-		if o = r.c.Object(testDataPool, "", instanceHeadOID(info.Target.Key)); o == nil {
+		if o = storedOn(r.c, testDataPool, "", instanceHeadOID(info.Target.Key)); o == nil {
 			return missing
 		}
 	}

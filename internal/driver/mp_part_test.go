@@ -50,9 +50,9 @@ func partShadowOID(prefix string, n, s int) string {
 func partIndexKey(prefix string, n int) string { return "_multipart_" + prefix + "." + strconv.Itoa(n) }
 
 // storedPart decodes the part info the meta object holds under key.
-func storedPart(c *fakerados.Cluster, oid, key string) meta.UploadPartInfo {
+func storedPart(c cluster, oid, key string) meta.UploadPartInfo {
 	GinkgoHelper()
-	obj := c.Object(extraPoolName, "", oid)
+	obj := storedOn(c, extraPoolName, "", oid)
 	Expect(obj).NotTo(BeNil())
 	b, ok := obj.Omap[key]
 	Expect(ok).To(BeTrue(), "the meta object holds %s", key)

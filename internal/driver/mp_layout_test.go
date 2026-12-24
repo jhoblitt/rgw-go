@@ -50,16 +50,16 @@ func attrsWithACL(owner meta.Owner) map[string][]byte {
 // Squid encoding of the multipart_upload_info naming dest, with attrs and,
 // when v is not nil, v as its cls_version xattr; and on the shard of key, its
 // MultiMeta index entry, prepared and completed through the rgw class.
-func seedMeta(ctx context.Context, c *fakerados.Cluster, rec *op.BucketRecord, key, id string, dest meta.PlacementRule, attrs map[string][]byte, v *version.ObjVersion) {
+func seedMeta(ctx context.Context, c cluster, rec *op.BucketRecord, key, id string, dest meta.PlacementRule, attrs map[string][]byte, v *version.ObjVersion) {
 	GinkgoHelper()
 	oid := metaOID(rec, key, id)
 	data := encode(meta.MultipartUploadInfo{DestPlacement: dest})
-	c.Put(extraPoolName, "", oid, data)
-	obj := c.Object(extraPoolName, "", oid)
-	maps.Copy(obj.Xattrs, attrs)
+	xattrs := maps.Clone(attrs)
 	if v != nil {
-		obj.Xattrs[version.XattrName] = encode(*v)
+		xattrs = withVersion(attrs, meta.ObjVersion(*v))
 	}
+	storeOn(c, extraPoolName, "", oid, data, xattrs)
+	obj := storedOn(c, extraPoolName, "", oid)
 	p, err := c.Pool(ctx, rookIndexPool, "")
 	Expect(err).NotTo(HaveOccurred())
 	shard := indexShardOID(rec, key)
