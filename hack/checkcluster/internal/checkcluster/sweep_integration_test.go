@@ -22,6 +22,9 @@ var _ = Describe("the sweep of dead runs", Label("integration"), func() {
 		l, err := c.Locks()
 		Expect(err).NotTo(HaveOccurred())
 		old, young := checkrun.NewRun(time.Now().Add(-4*time.Hour)), checkrun.NewRun(time.Now())
+		// Those runs sweep too, and would take the old one's pools.
+		end, err := l.Lease(old)
+		Expect(err).NotTo(HaveOccurred())
 		for _, run := range []string{old, young} {
 			Expect(c.Open(ctx, run, GinkgoT().TempDir())).To(Succeed())
 			DeferCleanup(c.Remove, run)
@@ -30,16 +33,17 @@ var _ = Describe("the sweep of dead runs", Label("integration"), func() {
 			return []any{checkrun.MetaPool(run), checkrun.DataPool(run), checkrun.Client(run)}
 		}
 
-		end, err := l.Lease(old)
-		Expect(err).NotTo(HaveOccurred())
 		Expect(c.Sweep(ctx, l)).NotTo(ContainElement(HavePrefix(old)), "the run lives")
 		Expect(c.Names(ctx)).To(ContainElements(names(old)...))
 
 		Expect(end()).To(Succeed())
-		Expect(c.Sweep(ctx, l)).To(ContainElements(names(old)...))
-		left, err := c.Names(ctx)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(left).NotTo(ContainElement(ContainSubstring(old)))
-		Expect(left).To(ContainElements(names(young)...))
+		Eventually(ctx, func(g Gomega) {
+			_, err := c.Sweep(ctx, l)
+			g.Expect(err).NotTo(HaveOccurred())
+			left, err := c.Names(ctx)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(left).NotTo(ContainElement(ContainSubstring(old)), "another run may be at it")
+			g.Expect(left).To(ContainElements(names(young)...))
+		}).Should(Succeed())
 	}, SpecTimeout(time.Minute))
 })
