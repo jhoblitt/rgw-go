@@ -95,7 +95,7 @@ var _ = Describe("the lifecycle response headers", cephtest.CheckCluster, func()
 			var w *writeWorld
 			BeforeEach(func(ctx SpecContext) {
 				w = newWriteWorld(ctx, rel)
-				w.env.Lifecycle = ceph(w.store)
+				w.env.Lifecycle = w.store
 			})
 
 			Describe("x-amz-expiration", func() {

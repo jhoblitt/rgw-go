@@ -66,7 +66,7 @@ var _ = Describe("bucket lifecycle routes", cephtest.CheckCluster, func() {
 	var w *subresWorld
 	BeforeEach(func(ctx SpecContext) {
 		w = newSubresWorld(ctx, cephlink.Release())
-		w.env.Lifecycle = ceph(w.store)
+		w.env.Lifecycle = w.store
 	})
 	// errorDocument is the document end_header's error branch sends for rec.
 	errorDocument := func(rec *httptest.ResponseRecorder, code, message string) string {
@@ -261,7 +261,7 @@ var _ = Describe("bucket lifecycle routes", cephtest.CheckCluster, func() {
 	)
 
 	It("answers 503 ServiceUnavailable when the entry's shard stays locked, keeping the stored configuration", func(ctx SpecContext) {
-		w.env.Lifecycle = lockedShards{ceph(w.store)}
+		w.env.Lifecycle = lockedShards{w.store}
 		rec := w.send(w.alice, http.MethodPut, target, lcDocument(lcSetRule))
 		expectLCError(rec, http.StatusServiceUnavailable, "ServiceUnavailable", "")
 		Expect(w.bucket(ctx).Attrs).To(HaveKeyWithValue(op.AttrLC, lcEncoded(lcSetConfig())), "set_bucket_config stores before guard_lc_modify, rgw_lc.cc:2642-2663 at v19.2.7")

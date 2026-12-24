@@ -42,7 +42,7 @@ var _ = Describe("the lifecycle headers on CopyObject, CompleteMultipartUpload a
 			var w *writeWorld
 			BeforeEach(func(ctx SpecContext) {
 				w = newWriteWorld(ctx, rel)
-				w.env.Lifecycle = ceph(w.store)
+				w.env.Lifecycle = w.store
 			})
 
 			// completeOnePart uploads body as the one part of an upload of
@@ -260,8 +260,8 @@ var _ = Describe("the lifecycle headers on CopyObject, CompleteMultipartUpload a
 				// last call.
 				initiationReads := func(ctx context.Context) int {
 					GinkgoHelper()
-					n := ceph(w.store).Site.Reads(ceph(w.store).Shard(w.bucket(ctx), "k"))
-					ceph(w.store).Site.ResetCounters()
+					n := w.store.Site.Reads(w.store.Shard(w.bucket(ctx), "k"))
+					w.store.Site.ResetCounters()
 					return n
 				}
 				BeforeEach(func() {
@@ -365,8 +365,8 @@ var _ = Describe("the lifecycle headers on CopyObject, CompleteMultipartUpload a
 				})
 
 				It("are not sent when the store finds no index entry for the upload, which counts from no time", func(ctx SpecContext) {
-					pool, ns, oid := ceph(w.store).Shard(w.bucket(ctx), "k")
-					ceph(w.store).Site.RemoveEntry(pool, ns, oid, "_multipart_k."+id+".meta")
+					pool, ns, oid := w.store.Shard(w.bucket(ctx), "k")
+					w.store.Site.RemoveEntry(pool, ns, oid, "_multipart_k."+id+".meta")
 					w.putLifecycle(abortRule("a", "", "1"))
 					initiationReads(ctx)
 					rec := w.send(w.alice, http.MethodGet, "/plain/k?uploadId="+id, "")

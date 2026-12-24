@@ -92,15 +92,15 @@ var _ = Describe("the ?layout route", cephtest.CheckCluster, func() {
 		carol = identityOf(w.store.AddUser(meta.UserInfo{
 			UserID: meta.UserID{ID: "carol"}, DisplayName: "Carol", OpMask: op.OpTypeAll, Caps: meta.Caps{"admin": meta.CapRead},
 		}))
-		layout = &layouts{LayoutStore: ceph(w.store)}
+		layout = &layouts{LayoutStore: w.store}
 		w.env.Layout = layout
 		put(ctx, meta.ObjKey{Name: "k"}, "data")
 	})
 	// editHead changes the attrs of k's head past the gateway.
 	editHead := func(ctx context.Context, edit func(attrs map[string][]byte)) {
 		GinkgoHelper()
-		pool, ns, oid := ceph(w.store).Head(w.bucket(ctx), meta.ObjKey{Name: "k"})
-		ceph(w.store).Site.Edit(pool, ns, oid, func(o *cephstate.Object) { edit(o.Xattrs) })
+		pool, ns, oid := w.store.Head(w.bucket(ctx), meta.ObjKey{Name: "k"})
+		w.store.Site.Edit(pool, ns, oid, func(o *cephstate.Object) { edit(o.Xattrs) })
 	}
 	editManifest := func(ctx context.Context, edit func(m *meta.Manifest)) {
 		GinkgoHelper()
@@ -126,7 +126,7 @@ var _ = Describe("the ?layout route", cephtest.CheckCluster, func() {
 		GinkgoHelper()
 		st, err := w.store.StatObject(ctx, w.bucket(ctx), meta.ObjKey{Name: "k"})
 		Expect(err).NotTo(HaveOccurred())
-		doc, err := ceph(w.store).ObjectLayout(ctx, st)
+		doc, err := w.store.ObjectLayout(ctx, st)
 		Expect(err).NotTo(HaveOccurred())
 		var out strings.Builder
 		_, err = doc.WriteTo(&out)

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -25,50 +26,55 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 )
 
-func init() {
-	newSite = func(ctx context.Context, cfg storeConfig) testStore {
-		GinkgoHelper()
-		Expect(cfg.Release).To(Equal(cephlink.Release()), "a store of another release than the cluster's: label the spec with its release")
-		c := cephsite.Config{ZoneGroup: cfg.ZoneGroup, Period: cfg.Period, Params: cfg.Params, Now: cfg.Now}
-		if c.Period.ID != "" {
-			c.Realm = meta.Realm{ID: "realm-1", Name: "realm"} // without one, a gateway reads no period
-		}
-		return cephsite.New(ctx, c)
-	}
+// storeConfig says what store a spec needs.
+type storeConfig struct {
+	// Release is the cluster's, so a spec that names one release carries
+	// that release's label.
+	Release   denc.Release
+	ZoneGroup meta.ZoneGroup
+	Period    meta.Period
+	Params    meta.ZoneParams
+	// Now is the store's clock; nil is the real one.
+	Now func() time.Time
 }
 
-// ceph is a cluster spec's store as what it is, a site that the spec can read
-// and disturb past the gateway.
-func ceph(s testStore) *cephsite.Store {
+// newStore is an empty site of the spec's own on the run's cluster.
+func newStore(ctx context.Context, cfg storeConfig) *cephsite.Store {
 	GinkgoHelper()
-	c, ok := s.(*cephsite.Store)
-	Expect(ok).To(BeTrue(), "a store of type %T", s)
-	return c
+	Expect(cfg.Release).To(Equal(cephlink.Release()), "a store of another release than the cluster's: label the spec with its release")
+	c := cephsite.Config{ZoneGroup: cfg.ZoneGroup, Period: cfg.Period, Params: cfg.Params, Now: cfg.Now}
+	if c.Period.ID != "" {
+		c.Realm = meta.Realm{ID: "realm-1", Name: "realm"} // without one, a gateway reads no period
+	}
+	return cephsite.New(ctx, c)
 }
+
+// at is a clock that stands at t.
+func at(t time.Time) func() time.Time { return func() time.Time { return t } }
 
 // inData matches what the gateway sends to the data pool of rec's bucket.
-func inData(s testStore, rec *op.BucketRecord) cephtap.Match {
+func inData(s *cephsite.Store, rec *op.BucketRecord) cephtap.Match {
 	GinkgoHelper()
-	pool, ns, _ := ceph(s).Head(rec, meta.ObjKey{})
-	return cephtap.In(ceph(s).Site.Place(pool, ns))
+	pool, ns, _ := s.Head(rec, meta.ObjKey{})
+	return cephtap.In(s.Site.Place(pool, ns))
 }
 
 // failRead refuses the gateway's next read of key's head with EIO.
-func failRead(s testStore, rec *op.BucketRecord, key string) {
+func failRead(s *cephsite.Store, rec *op.BucketRecord, key string) {
 	GinkgoHelper()
-	pool, ns, oid := ceph(s).Head(rec, meta.ObjKey{Name: key})
-	ceph(s).Site.FailNextRead(pool, ns, oid, syscall.EIO)
+	pool, ns, oid := s.Head(rec, meta.ObjKey{Name: key})
+	s.Site.FailNextRead(pool, ns, oid, syscall.EIO)
 }
 
 // setXattrs writes attrs to the head of rec's key past the gateway, which
 // stores no attr of no bytes.
-func setXattrs(s testStore, rec *op.BucketRecord, key meta.ObjKey, attrs map[string][]byte) {
+func setXattrs(s *cephsite.Store, rec *op.BucketRecord, key meta.ObjKey, attrs map[string][]byte) {
 	GinkgoHelper()
 	if len(attrs) == 0 {
 		return // Ceph refuses a write of nothing
 	}
-	pool, ns, oid := ceph(s).Head(rec, key)
-	ceph(s).Site.Apply(pool, ns, oid, func(w *radosclient.WriteOp, _ denc.Release) {
+	pool, ns, oid := s.Head(rec, key)
+	s.Site.Apply(pool, ns, oid, func(w *radosclient.WriteOp, _ denc.Release) {
 		for name, v := range attrs {
 			w.SetXattr(name, v)
 		}
@@ -76,11 +82,11 @@ func setXattrs(s testStore, rec *op.BucketRecord, key meta.ObjKey, attrs map[str
 }
 
 // lcEntries are the entries of the lifecycle queue, which hold a bucket each.
-func lcEntries(s testStore) []rgwcls.LCEntry {
+func lcEntries(s *cephsite.Store) []rgwcls.LCEntry {
 	GinkgoHelper()
-	p := ceph(s).ZoneParams().LCPool
+	p := s.ZoneParams().LCPool
 	var entries []rgwcls.LCEntry
-	for _, shard := range ceph(s).Site.Objects(p.Name, p.NS) {
+	for _, shard := range s.Site.Objects(p.Name, p.NS) {
 		for _, b := range shard.Omap {
 			d := denc.NewDecoder(b)
 			entries = append(entries, rgwcls.DecodeLCEntry(d))
@@ -114,7 +120,7 @@ func (w *writeWorld) markerOf(ctx context.Context, key string) string {
 var partSizes = []int{8 << 20, 8 << 20, 4 << 20}
 
 // addMultipart uploads key in parts of partSizes, whose bytes are zeros.
-func addMultipart(s testStore, rec *op.BucketRecord, key string) *op.ObjectState {
+func addMultipart(s *cephsite.Store, rec *op.BucketRecord, key string) *op.ObjectState {
 	GinkgoHelper()
 	zeros := strings.Repeat("\x00", slices.Max(partSizes))
 	parts := make([]string, len(partSizes))
@@ -124,7 +130,7 @@ func addMultipart(s testStore, rec *op.BucketRecord, key string) *op.ObjectState
 		sum := md5.Sum([]byte(parts[i])) //nolint:gosec // the ETag S3 gives a part
 		named[i] = op.CompletePart{Number: i + 1, ETag: hex.EncodeToString(sum[:])}
 	}
-	up := ceph(s).AddUpload(rec, meta.ObjKey{Name: key}, op.UploadParams{}, parts...)
+	up := s.AddUpload(rec, meta.ObjKey{Name: key}, op.UploadParams{}, parts...)
 	_, err := s.Complete(context.Background(), up, named)
 	Expect(err).NotTo(HaveOccurred())
 	st, err := s.StatObject(context.Background(), rec, meta.ObjKey{Name: key})
@@ -136,7 +142,7 @@ func addMultipart(s testStore, rec *op.BucketRecord, key string) *op.ObjectState
 const puts = 32
 
 // putAll puts an object of one byte under each of keys.
-func putAll(ctx context.Context, s testStore, rec *op.BucketRecord, keys []string) {
+func putAll(ctx context.Context, s *cephsite.Store, rec *op.BucketRecord, keys []string) {
 	GinkgoHelper()
 	g, ctx := errgroup.WithContext(ctx)
 	g.SetLimit(puts)

@@ -23,13 +23,14 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/s3"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 var _ = Describe("create_bucket, delete_bucket, stat_bucket and get_bucket_location", cephtest.CheckCluster, func() {
 	const locationHead = `<?xml version="1.0" encoding="UTF-8"?><LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`
 	var (
-		store testStore
+		store *cephsite.Store
 		env   *op.Env
 		alice *op.UserRecord
 		bob   *op.UserRecord
@@ -380,8 +381,8 @@ var _ = Describe("create_bucket, delete_bucket, stat_bucket and get_bucket_locat
 			Expect(rec.Body.String()).To(ContainSubstring("<Code>NoSuchKey</Code>"))
 		})
 		It("fails closed on a lookup that fails other than by a miss", func() {
-			pool, ns, oid := ceph(store).Account("RGW00000000000000009")
-			ceph(store).Site.FailNextRead(pool, ns, oid, syscall.EIO)
+			pool, ns, oid := store.Account("RGW00000000000000009")
+			store.Site.FailNextRead(pool, ns, oid, syscall.EIO)
 			rec := put("/plain", "", "x-amz-grant-read", `id="RGW00000000000000009"`)
 			Expect(rec.Code).To(Equal(500))
 			Expect(rec.Body.String()).To(ContainSubstring("<Code>UnknownError</Code>"))

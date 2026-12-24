@@ -411,8 +411,8 @@ func (w *writeWorld) setDefault(ctx context.Context, stored []byte) {
 	}
 	// No gateway stores an attr of no bytes, and one that is running has the
 	// bucket in its cache.
-	site := ceph(w.store).Site
-	pool, ns, oid := ceph(w.store).Instance(w.bucket(ctx).Info.Bucket)
+	site := w.store.Site
+	pool, ns, oid := w.store.Instance(w.bucket(ctx).Info.Bucket)
 	site.Apply(pool, ns, oid, func(w *radosclient.WriteOp, _ denc.Release) { w.SetXattr(op.AttrBucketEncryption, stored) })
 	store, err := site.Open(ctx, nil, driver.Options{})
 	Expect(err).NotTo(HaveOccurred())

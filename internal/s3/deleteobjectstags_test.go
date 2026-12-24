@@ -127,7 +127,7 @@ var _ = Describe("multi_object_delete under a policy naming an object's tag", ce
 					current := order[1]
 					k := "with-" + current + "-current"
 					for _, v := range order {
-						ceph(w.store).AddObject(w.bucket(ctx), meta.ObjKey{Name: k, Instance: v}, "x", op.PutParams{Attrs: attrs[v]})
+						w.store.AddObject(w.bucket(ctx), meta.ObjKey{Name: k, Instance: v}, "x", op.PutParams{Attrs: attrs[v]})
 					}
 					// The last delete of a name starts once its others are done,
 					// so the key naming no version comes before v2's removal.
@@ -183,7 +183,7 @@ var _ = Describe("multi_object_delete under a policy naming an object's tag", ce
 					}
 					rctx, cancel := context.WithCancel(ctx)
 					defer cancel()
-					heads := ceph(w.store).Site.On(cephtap.Reads, inData(w.store, w.bucket(ctx)))
+					heads := w.store.Site.On(cephtap.Reads, inData(w.store, w.bucket(ctx)))
 					if canceled {
 						heads.Before(func(context.Context, cephtap.Op) { cancel() }).Send()
 					} else {
@@ -224,7 +224,7 @@ var _ = Describe("multi_object_delete under a policy naming an object's tag", ce
 						names[i] = fmt.Sprintf("key%04d", i)
 					}
 					putAll(ctx, w.store, w.bucket(ctx), names)
-					heads := ceph(w.store).Site.Record(cephtap.Reads, inData(w.store, w.bucket(ctx)))
+					heads := w.store.Site.Record(cephtap.Reads, inData(w.store, w.bucket(ctx)))
 					Expect(deleteKeys(w.alice, names...)).To(BeEmpty())
 					const removal = 1 // the read each key's removal makes of its head
 					Expect(heads.Ops()).To(HaveLen(keys * (perKey + removal)))

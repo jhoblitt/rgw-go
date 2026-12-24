@@ -24,6 +24,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
@@ -32,7 +33,7 @@ import (
 // bucket "plain", whose ACL is her private default under "Alice", and bob,
 // who owns nothing, authorized by the policy evaluator.
 type subresWorld struct {
-	store      testStore
+	store      *cephsite.Store
 	env        *op.Env
 	alice, bob *op.UserRecord
 }
@@ -126,9 +127,9 @@ const allUsersRead = `<Grant><Grantee xmlns:xsi="http://www.w3.org/2001/XMLSchem
 // before each write of plain's record that w's gateway sends.
 func anotherFirst(ctx context.Context, w *subresWorld, write func(ctx context.Context, other op.BucketStore, plain *op.BucketRecord) error) *cephtap.Arm {
 	GinkgoHelper()
-	site := ceph(w.store).Site
+	site := w.store.Site
 	other := site.Gateway(ctx, nil, driver.Options{})
-	return site.On(cephtap.Writes, site.At(ceph(w.store).Instance(w.bucket(ctx).Info.Bucket))).Every().Before(func(ctx context.Context, _ cephtap.Op) {
+	return site.On(cephtap.Writes, site.At(w.store.Instance(w.bucket(ctx).Info.Bucket))).Every().Before(func(ctx context.Context, _ cephtap.Op) {
 		defer GinkgoRecover()
 		plain, err := other.GetBucketUncached(ctx, "", "plain")
 		Expect(err).NotTo(HaveOccurred())
@@ -287,7 +288,7 @@ var _ = Describe("a grant's email lookup cut short", cephtest.CheckCluster, func
 		w := newSubresWorld(ctx, cephlink.Release())
 		rctx, cancel := context.WithCancel(ctx)
 		defer cancel()
-		site, emails := ceph(w.store).Site, ceph(w.store).ZoneParams().UserEmailPool
+		site, emails := w.store.Site, w.store.ZoneParams().UserEmailPool
 		lookup := site.On(cephtap.Reads, site.At(emails.Name, emails.NS, email)).Before(func(context.Context, cephtap.Op) { cancel() }).Send()
 		req := httptest.NewRequestWithContext(rctx, http.MethodPut, "/plain?acl", nil)
 		req.Header.Set("x-amz-grant-read", `emailAddress="`+email+`"`)

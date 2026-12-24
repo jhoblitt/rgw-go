@@ -123,8 +123,8 @@ var _ = Describe("object put_acls", cephtest.CheckCluster, func() {
 		expectError(w.send(w.alice, http.MethodPut, "/plain/src?acl", "", "x-amz-acl", "public-read"), 411, "MissingContentLength")
 	})
 	It("answers 409 ConcurrentModification once every try loses a race, where radosgw answers 200", func(ctx SpecContext) {
-		site := ceph(w.store).Site
-		pool, ns, oid := ceph(w.store).Head(w.bucket(ctx), meta.ObjKey{Name: "src"})
+		site := w.store.Site
+		pool, ns, oid := w.store.Head(w.bucket(ctx), meta.ObjKey{Name: "src"})
 		var others int
 		races := site.On(cephtap.Writes, site.At(pool, ns, oid)).Every().Before(func(context.Context, cephtap.Op) {
 			others++

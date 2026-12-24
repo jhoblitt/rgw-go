@@ -35,10 +35,10 @@ var _ = Describe("a request the memory budget refuses", cephtest.CheckCluster, f
 		Expect(err).NotTo(HaveOccurred())
 		var data []string
 		for _, st := range stripes {
-			_, _, oid := ceph(w.store).Head(w.bucket(ctx), st.Obj.Key)
+			_, _, oid := w.store.Head(w.bucket(ctx), st.Obj.Key)
 			data = append(data, oid)
 		}
-		site := ceph(w.store).Site
+		site := w.store.Site
 		small, err := site.Open(ctx, nil, driver.Options{MemoryLimit: 1})
 		Expect(err).NotTo(HaveOccurred())
 		w.env.Objects = small

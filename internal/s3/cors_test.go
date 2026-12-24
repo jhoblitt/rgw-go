@@ -31,6 +31,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
@@ -299,7 +300,7 @@ type preflightKey struct {
 // configuration is preflightCORS, served by the real handler and
 // authenticator, with a key of each kind of user.
 type preflightWorld struct {
-	store testStore
+	store *cephsite.Store
 	h     *s3.Handler
 	keys  []preflightKey
 }

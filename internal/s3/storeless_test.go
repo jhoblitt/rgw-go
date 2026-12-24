@@ -119,9 +119,9 @@ var _ = Describe("route sets", func() {
 })
 
 var _ = Describe("copy_obj", func() {
-	It("refuses a source with no key before authenticating, as RGWHandler_REST_S3::init does", storeless.Spec, func(ctx SpecContext) {
-		w := newWriteWorld(ctx, denc.Squid)
-		expectError(w.send(w.alice, http.MethodPut, "/plain/dst", "", "X-Amz-Copy-Source", "nothing"), 400, "InvalidArgument")
+	It("refuses a source with no key before authenticating, as RGWHandler_REST_S3::init does", storeless.Spec, func() {
+		h := newHandler(nil, authAs(&op.UserRecord{Info: meta.UserInfo{UserID: meta.UserID{ID: "alice"}, OpMask: op.OpTypeAll}}), s3.Config{})
+		expectError(serveReq(h, http.MethodPut, "/plain/dst", nil, "X-Amz-Copy-Source", "nothing"), 400, "InvalidArgument")
 	})
 })
 

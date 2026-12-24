@@ -26,13 +26,14 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/s3"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 	"github.com/jhoblitt/rgw-go/internal/xmltext"
 )
 
 var _ = Describe("Handler", cephtest.CheckCluster, func() {
 	var (
-		store testStore
+		store *cephsite.Store
 		h     *s3.Handler
 	)
 	BeforeEach(func(ctx SpecContext) {
@@ -777,7 +778,7 @@ func (b *countingBody) Read(p []byte) (int, error) {
 }
 
 var _ = Describe("response writer", cephtest.CheckCluster, func() {
-	var store testStore
+	var store *cephsite.Store
 	BeforeEach(func(ctx SpecContext) {
 		store = newStore(ctx, storeConfig{Release: cephlink.Release()})
 	})

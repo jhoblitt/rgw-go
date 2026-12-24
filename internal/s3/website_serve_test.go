@@ -25,6 +25,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
@@ -32,7 +33,7 @@ import (
 // websiteWorld is a gateway serving S3 at s3.example.com and the website
 // endpoint at web.example.com, with alice's public-read bucket site.
 type websiteWorld struct {
-	store testStore
+	store *cephsite.Store
 	env   *op.Env
 	alice *op.UserRecord
 	site  *op.BucketRecord
@@ -161,8 +162,8 @@ func expectRedirect(rec *httptest.ResponseRecorder, status int, location string)
 // info that does not decode.
 func (w *websiteWorld) spoil(key string) {
 	GinkgoHelper()
-	pool, ns, oid := ceph(w.store).Head(w.site, meta.ObjKey{Name: key})
-	ceph(w.store).Site.Edit(pool, ns, oid, func(o *cephstate.Object) { o.Xattrs[meta.AttrCompression] = []byte{0xff} })
+	pool, ns, oid := w.store.Head(w.site, meta.ObjKey{Name: key})
+	w.store.Site.Edit(pool, ns, oid, func(o *cephstate.Object) { o.Xattrs[meta.AttrCompression] = []byte{0xff} })
 }
 
 // rule is a routing rule for keys under prefix and errors at status, 0 for

@@ -26,6 +26,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/s3"
 	"github.com/jhoblitt/rgw-go/internal/tags"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
@@ -49,7 +50,7 @@ func readPayload(n int) []byte {
 // 1024 bytes of text/plain whose user metadata and cache control radosgw
 // stores NUL-terminated, and empty; bob is another user.
 type readWorld struct {
-	store      testStore
+	store      *cephsite.Store
 	alice, bob *op.UserRecord
 	plain      *op.BucketRecord
 }
@@ -533,8 +534,8 @@ var _ = Describe("get_obj", cephtest.CheckCluster, func() {
 		w.put(ctx, "tailed", data, nil)
 		st, err := w.store.StatObject(ctx, w.plain, meta.ObjKey{Name: "tailed"})
 		Expect(err).NotTo(HaveOccurred())
-		site := ceph(w.store).Site
-		site.On(cephtap.Reads, site.At(ceph(w.store).Head(w.plain, st.Manifest.TailObj(1).Key))).Every().Refuse(cephtap.EIO)
+		site := w.store.Site
+		site.On(cephtap.Reads, site.At(w.store.Head(w.plain, st.Manifest.TailObj(1).Key))).Every().Refuse(cephtap.EIO)
 		m := &opfakes.FakeMetrics{}
 		env.Metrics = m
 		fh := w.handler(env, w.alice)

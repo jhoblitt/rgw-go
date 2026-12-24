@@ -16,12 +16,13 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/s3"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 var _ = Describe("the handler's x-amz-mfa", cephtest.CheckCluster, func() {
 	var (
-		store    testStore
+		store    *cephsite.Store
 		alice    *op.UserRecord
 		verifier *opfakes.FakeMFAVerifier
 		h        *s3.Handler

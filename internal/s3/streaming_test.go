@@ -25,8 +25,8 @@ var _ = Describe("streamed responses", cephtest.CheckCluster, func() {
 	It("streams DeleteObjects chunked, the open tag first and each element as its key completes", func(ctx SpecContext) {
 		w.put(ctx, "a", "x", nil)
 		w.put(ctx, "b", "y", nil)
-		site := ceph(w.store).Site
-		removal := site.On(cephtap.Writes, site.At(ceph(w.store).Head(w.bucket(ctx), meta.ObjKey{Name: "b"}))).Hold()
+		site := w.store.Site
+		removal := site.On(cephtap.Writes, site.At(w.store.Head(w.bucket(ctx), meta.ObjKey{Name: "b"}))).Hold()
 		w.conf["rgw_multi_obj_del_max_aio"] = "1"
 		srv := serveWorld(w)
 		DeferCleanup(removal.Open) // a held delete would hold the server's Close

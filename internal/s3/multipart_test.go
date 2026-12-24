@@ -47,8 +47,8 @@ func (w *writeWorld) breakUpload(ctx context.Context, key, id string) {
 	GinkgoHelper()
 	up, err := w.upload(ctx, key, id)
 	Expect(err).NotTo(HaveOccurred())
-	pool, ns, oid := ceph(w.store).UploadMeta(up)
-	ceph(w.store).Site.Apply(pool, ns, oid, func(o *radosclient.WriteOp, _ denc.Release) { o.WriteFull([]byte{0xff}) })
+	pool, ns, oid := w.store.UploadMeta(up)
+	w.store.Site.Apply(pool, ns, oid, func(o *radosclient.WriteOp, _ denc.Release) { o.WriteFull([]byte{0xff}) })
 }
 
 // breakGrants gives the meta object of upload id of key an ACL whose owner
@@ -60,8 +60,8 @@ func (w *writeWorld) breakGrants(ctx context.Context, key, id string) {
 	GinkgoHelper()
 	up, err := w.upload(ctx, key, id)
 	Expect(err).NotTo(HaveOccurred())
-	pool, ns, oid := ceph(w.store).UploadMeta(up)
-	ceph(w.store).Site.Apply(pool, ns, oid, func(o *radosclient.WriteOp, rel denc.Release) {
+	pool, ns, oid := w.store.UploadMeta(up)
+	w.store.Site.Apply(pool, ns, oid, func(o *radosclient.WriteOp, rel denc.Release) {
 		e := denc.NewEncoder()
 		f := e.BeginStruct(2, 2)
 		acl.Owner{ID: up.Owner.String(), DisplayName: up.OwnerName}.Encode(e, rel)

@@ -27,6 +27,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
@@ -42,7 +43,7 @@ var _ = Describe("a Deny of unsigned payloads behind the SigV4 verifier", cephte
 			const body = "hello"
 			var (
 				h     *s3.Handler
-				store testStore
+				store *cephsite.Store
 				creds aws.Credentials
 			)
 			newSigner := func() *v4.Signer {

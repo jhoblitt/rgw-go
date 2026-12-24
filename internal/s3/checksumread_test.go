@@ -50,9 +50,9 @@ func rawCksumRecord(t uint16, digest []byte) []byte {
 // attr would leave them.
 func (w *readWorld) setChecksums(st *op.ObjectState, head *cksum.Cksum, parts map[int]*cksum.Cksum) {
 	GinkgoHelper()
-	site := ceph(w.store).Site
+	site := w.store.Site
 	set := func(key meta.ObjKey, c *cksum.Cksum) {
-		pool, ns, oid := ceph(w.store).Head(w.plain, key)
+		pool, ns, oid := w.store.Head(w.plain, key)
 		site.Apply(pool, ns, oid, func(o *radosclient.WriteOp, _ denc.Release) {
 			if c == nil {
 				o.RmXattr(meta.AttrCksum)

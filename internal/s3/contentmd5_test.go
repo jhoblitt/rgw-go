@@ -150,7 +150,7 @@ func newParamWorld(ctx context.Context, rel denc.Release) *paramWorld {
 	w := &paramWorld{writeWorld: newWriteWorld(ctx, rel)}
 	w.conf["rgw_enable_static_website"] = "true"
 	w.env.BucketAdmin = w.store
-	w.env.Lifecycle = ceph(w.store)
+	w.env.Lifecycle = w.store
 	return w
 }
 

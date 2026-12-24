@@ -18,6 +18,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
@@ -43,7 +44,7 @@ var _ = Describe("a bucket whose instance names another zonegroup", cephtest.Che
 		foreignZG = "zg-west"
 	)
 	var (
-		store   testStore
+		store   *cephsite.Store
 		env     *op.Env
 		buckets *countingBuckets
 		alice   *op.UserRecord

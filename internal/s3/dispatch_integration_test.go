@@ -15,6 +15,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
@@ -24,7 +25,7 @@ var _ = Describe("An ownershipControls request through the handler", cephtest.Ch
 	const document = `<OwnershipControls xmlns="http://s3.amazonaws.com/doc/2006-03-01/">` +
 		`<Rule><ObjectOwnership>BucketOwnerEnforced</ObjectOwnership></Rule></OwnershipControls>`
 	// withPlain holds alice's empty bucket "plain" at rel.
-	withPlain := func(ctx context.Context, rel denc.Release) (testStore, *op.UserRecord) {
+	withPlain := func(ctx context.Context, rel denc.Release) (*cephsite.Store, *op.UserRecord) {
 		store := newStore(ctx, storeConfig{Release: rel})
 		alice := store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "alice"}, OpMask: op.OpTypeAll})
 		_, err := store.CreateBucket(ctx, op.CreateBucketParams{Name: "plain", Owner: meta.UserOwner(alice.Info.UserID)})
@@ -77,7 +78,7 @@ var _ = Describe("A request for a configuration radosgw has no op for, through t
 	const data = "the object's data"
 	// withFull holds alice's empty bucket "plain" and her bucket "full", whose
 	// object "k" holds data.
-	withFull := func(ctx context.Context, rel denc.Release) (testStore, s3.Authenticator) {
+	withFull := func(ctx context.Context, rel denc.Release) (*cephsite.Store, s3.Authenticator) {
 		store := newStore(ctx, storeConfig{Release: rel})
 		alice := store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "alice"}, OpMask: op.OpTypeAll})
 		_, err := store.CreateBucket(ctx, op.CreateBucketParams{Name: "plain", Owner: meta.UserOwner(alice.Info.UserID)})

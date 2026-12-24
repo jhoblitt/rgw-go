@@ -19,6 +19,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
@@ -66,7 +67,7 @@ type versionsDoc struct {
 
 var _ = Describe("list_bucket with versions on a versioned bucket", cephtest.CheckCluster, func() {
 	var (
-		store testStore
+		store *cephsite.Store
 		h     *s3.Handler
 		asked []op.ListObjectsParams
 	)

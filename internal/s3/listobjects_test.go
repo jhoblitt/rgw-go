@@ -20,6 +20,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
@@ -33,7 +34,7 @@ const (
 
 var _ = Describe("list_bucket and list_bucket_v2", cephtest.CheckCluster, func() {
 	var (
-		store testStore
+		store *cephsite.Store
 		alice *op.UserRecord
 		h     *s3.Handler
 		srv   *httptest.Server

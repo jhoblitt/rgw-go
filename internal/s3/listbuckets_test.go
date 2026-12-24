@@ -19,6 +19,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
@@ -28,7 +29,7 @@ var bucketsCreated = meta.Time{Time: time.Date(2026, 9, 27, 1, 2, 3, 456_000_000
 
 var _ = Describe("list_buckets", cephtest.CheckCluster, func() {
 	var (
-		store testStore
+		store *cephsite.Store
 		alice *op.UserRecord
 		as    s3.Authenticator
 	)
@@ -63,7 +64,7 @@ var _ = Describe("list_buckets", cephtest.CheckCluster, func() {
 	})
 	It("names the requesting user as the owner, and lists what its account owns", func() {
 		account := meta.AccountOwner("RGW11111111111111111")
-		ceph(store).AddBucket("shared", account, nil)
+		store.AddBucket("shared", account, nil)
 		acct := s3.AuthenticatorFunc(func(context.Context, *http.Request, op.PayloadForms) (*op.AuthResult, error) {
 			return &op.AuthResult{Identity: op.Identity{User: &alice.Info, Owner: account, OpMask: op.OpTypeAll}}, nil
 		})
@@ -98,8 +99,8 @@ var _ = Describe("list_buckets", cephtest.CheckCluster, func() {
 		var srv *httptest.Server
 		// pages picks the reads of alice's bucket list, one a page.
 		pages := func() cephtap.Pick {
-			pool, ns, oid := ceph(store).User(alice.Info.UserID)
-			site := ceph(store).Site
+			pool, ns, oid := store.User(alice.Info.UserID)
+			site := store.Site
 			return site.On(cephtap.Reads, cephtap.In(site.Place(pool, ns)), cephtap.Object(oid+".buckets"))
 		}
 		fetch := func(ctx context.Context) *http.Response {
