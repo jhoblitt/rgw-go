@@ -33,6 +33,6 @@ func childPid(path string) int {
 		}
 		pid, err = strconv.Atoi(strings.TrimSpace(string(data)))
 		return err
-	}).WithTimeout(5 * time.Second).WithPolling(20 * time.Millisecond).Should(Succeed())
+	}).WithTimeout(time.Minute).WithPolling(20 * time.Millisecond).Should(Succeed())
 	return pid
 }

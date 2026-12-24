@@ -22,6 +22,10 @@ import (
 )
 
 var _ = Describe("Runner.Run of the limiter re-run", func() {
+	// Every hang here is a sleep of two minutes, and a call ended at its
+	// deadline returns long before that, however loaded the host.
+	const beforeHang = time.Minute
+
 	var w *world
 
 	BeforeEach(func() {
@@ -286,7 +290,7 @@ var _ = Describe("Runner.Run of the limiter re-run", func() {
 				if c.Name == name {
 					// A shell that forks a child holding its output, as a
 					// wedged tool would.
-					return host.Output(ctx, harness.Cmd{Name: "/bin/sh", Args: []string{"-c", "sleep 30; true"}})
+					return host.Output(ctx, harness.Cmd{Name: "/bin/sh", Args: []string{"-c", "sleep 120; true"}})
 				}
 				return w.output(ctx, c)
 			}}
@@ -295,7 +299,7 @@ var _ = Describe("Runner.Run of the limiter re-run", func() {
 			elapsed := time.Since(start)
 			Expect(err).To(MatchError(ContainSubstring(want)))
 			Expect(err).To(MatchError(ContainSubstring("signal: killed")))
-			Expect(elapsed).To(BeNumerically("<", 5*time.Second), "returned after %s, not after the hang's 30 s", elapsed)
+			Expect(elapsed).To(BeNumerically("<", beforeHang), "returned after %s, not after the hang's two minutes", elapsed)
 			Expect(w.launch.BenchCallCount()).To(BeZero())
 			GinkgoWriter.Printf("a hung %s returned after %s\n", name, elapsed)
 		},
@@ -315,7 +319,7 @@ var _ = Describe("Runner.Run of the limiter re-run", func() {
 			rooket = filepath.Join(w.repo, "rooket")
 			Expect(os.WriteFile(rooket, []byte(`#!/bin/sh
 case "$*" in
-*" $SEAM_HANG "*) sleep 30; true ;;
+*" $SEAM_HANG "*) sleep 120; true ;;
 *" df "*) echo '{"pools":[{"name":"rgw-go-test","stats":{"max_avail":9286684672}}]}' ;;
 *" config get "*) echo 1024 ;;
 esac
@@ -345,11 +349,11 @@ esac
 		It("ends the purge within its bound, kubectl's stand-in killed with rooket's", func(ctx SpecContext) {
 			GinkgoT().Setenv("SEAM_HANG", "rados")
 			w.launch.BenchReturnsOnCall(0, 4242, fmt.Errorf("%w of 6m4s", seam.ErrStopped))
-			elapsed, err := run(ctx, func(r *seam.Runner) { r.CallTimeout, r.PurgeWait = time.Minute, 500*time.Millisecond })
+			elapsed, err := run(ctx, func(r *seam.Runner) { r.CallTimeout, r.PurgeWait = time.Hour, 500*time.Millisecond })
 			Expect(err).To(MatchError(ContainSubstring("bench sync: stopped past its limit of 6m4s")))
 			Expect(err).To(MatchError(ContainSubstring("listing the objects in bench-4242 of rgw-go-test")))
 			Expect(err).To(MatchError(ContainSubstring("signal: killed")))
-			Expect(elapsed).To(BeNumerically("<", 5*time.Second), "returned after %s, not after the hang's 30 s", elapsed)
+			Expect(elapsed).To(BeNumerically("<", beforeHang), "returned after %s, not after the hang's two minutes", elapsed)
 			GinkgoWriter.Printf("a 500ms purge bound returned after %s\n", elapsed)
 		})
 
@@ -374,7 +378,7 @@ case "$*" in
 *" ls") cat "$SEAM_NAMES" ;;
 *" xargs "*)
 	exec 3<&0
-	sleep 30 <&3 &
+	sleep 120 <&3 &
 	echo $! >"$SEAM_CHILD"
 	wait
 	true ;;
@@ -382,30 +386,51 @@ esac
 `), 0o700)).To(Succeed()) //nolint:gosec // the fixture is a script the spec runs
 			w.launch.BenchReturnsOnCall(0, 4242, fmt.Errorf("%w of 6m4s", seam.ErrStopped))
 			before := gleak.Goroutines()
+			var deadlines []time.Time
 			elapsed, err := run(ctx, func(r *seam.Runner) {
-				r.CallTimeout, r.PurgeWait = time.Minute, time.Second
-				// A wait delay well past the bound, so that the call ends in time
+				r.CallTimeout, r.PurgeWait = 2*time.Hour, time.Hour
+				// A wait delay as long as the hang, so that the call ends in time
 				// only when the group's kill closes every end of its pipes.
-				host := harness.NewExecer(30 * time.Second)
+				host := harness.NewExecer(2 * time.Minute)
 				r.Exec = &harnessfakes.FakeExecer{OutputStub: func(ctx context.Context, c harness.Cmd) ([]byte, error) {
-					if c.Name == rooket {
+					if c.Name != rooket {
+						return w.output(ctx, c)
+					}
+					if !slices.Contains(c.Args, "rados") {
 						return host.Output(ctx, c)
 					}
-					return w.output(ctx, c)
+					deadline, _ := ctx.Deadline()
+					deadlines = append(deadlines, deadline)
+					if !slices.Contains(c.Args, "xargs") {
+						return host.Output(ctx, c)
+					}
+					// The deadline passes once the session hangs, so that the
+					// listing has no time to beat.
+					session := newTimeout(ctx)
+					defer session.end()
+					go func() {
+						defer GinkgoRecover()
+						childPid(child)
+						session.pass()
+					}()
+					return host.Output(session, c)
 				}}
 			})
 			Expect(err).To(MatchError(ContainSubstring("bench sync: stopped past its limit of 6m4s")))
 			Expect(err).To(MatchError(ContainSubstring("removing the objects left in bench-4242: " + rooket + " kubectl -n rook-ceph exec -i")))
 			Expect(err).To(MatchError(ContainSubstring("signal: killed")))
 			Expect(err).NotTo(MatchError(ContainSubstring("listing the objects")), "the listing answered")
-			Expect(elapsed).To(BeNumerically("<", 5*time.Second),
-				"returned after %s, not after the hang's 30 s or the 30 s wait delay", elapsed)
+			Expect(deadlines).To(HaveLen(2), "the listing's and the removal's")
+			Expect(time.Until(deadlines[0])).To(And(BeNumerically(">", 0), BeNumerically("<=", time.Hour)), "the purge's wait")
+			Expect(deadlines[1]).To(Equal(deadlines[0]), "the removal gets what the listing left of it")
+			Expect(elapsed).To(BeNumerically("<", beforeHang),
+				"returned after %s, not after the hang or the wait delay, two minutes each", elapsed)
 			pid := childPid(child)
-			Eventually(func() string { return processState(pid) }).WithTimeout(5*time.Second).WithPolling(20*time.Millisecond).
+			Eventually(func() string { return processState(pid) }).WithTimeout(time.Minute).WithPolling(20*time.Millisecond).
 				Should(Or(Equal("gone"), Equal("Z")), "the session's child %d died with its group", pid)
-			Eventually(gleak.Goroutines).WithTimeout(5*time.Second).WithPolling(20*time.Millisecond).
+			Eventually(gleak.Goroutines).WithTimeout(time.Minute).WithPolling(20*time.Millisecond).
 				ShouldNot(gleak.HaveLeaked(before), "no goroutine of the call, the one feeding its stdin included, outlives it")
-			GinkgoWriter.Printf("a 1s purge bound over a hung removal returned after %s\n", elapsed)
+			GinkgoWriter.Printf("a purge whose removal hung returned after %s\n", elapsed)
 		})
 
 		It("fails a toolbox call that outlives its own timeout", func(ctx SpecContext) {
@@ -413,7 +438,7 @@ esac
 			elapsed, err := run(ctx, func(r *seam.Runner) { r.CallTimeout = 300 * time.Millisecond })
 			Expect(err).To(MatchError(ContainSubstring("reading ceph df")))
 			Expect(err).To(MatchError(ContainSubstring("signal: killed")))
-			Expect(elapsed).To(BeNumerically("<", 5*time.Second), "returned after %s, not after the hang's 30 s", elapsed)
+			Expect(elapsed).To(BeNumerically("<", beforeHang), "returned after %s, not after the hang's two minutes", elapsed)
 			Expect(w.launch.BenchCallCount()).To(BeZero())
 			GinkgoWriter.Printf("a 300ms call timeout returned after %s\n", elapsed)
 		})
@@ -424,7 +449,7 @@ esac
 			// the end would hang, and the wait fails first.
 			calls := 0
 			elapsed, err := run(ctx, func(r *seam.Runner) {
-				r.CallTimeout, r.AvailWait, r.Poll = time.Minute, 2*time.Second, 10*time.Millisecond
+				r.CallTimeout, r.AvailWait, r.Poll = time.Hour, 2*time.Second, 10*time.Millisecond
 				// The wait's deadline runs on the clock, which must move.
 				r.Now = time.Now
 				inner := r.Exec
@@ -433,14 +458,14 @@ esac
 						calls++
 						if calls > 1 {
 							// From the first wait on, df hangs as a stuck mon would.
-							return harness.NewExecer(time.Second).Output(ctx, harness.Cmd{Name: "/bin/sh", Args: []string{"-c", "sleep 30; true"}})
+							return harness.NewExecer(time.Second).Output(ctx, harness.Cmd{Name: "/bin/sh", Args: []string{"-c", "sleep 120; true"}})
 						}
 					}
 					return inner.Output(ctx, c)
 				}}
 			})
 			Expect(err).To(MatchError(ContainSubstring("not enough space for the over-budget cell in sync mode")))
-			Expect(elapsed).To(BeNumerically("<", 6*time.Second), "returned after %s: the 2 s wait bounds its polls, not the one-minute call timeout", elapsed)
+			Expect(elapsed).To(BeNumerically("<", beforeHang), "returned after %s: the 2 s wait bounds its polls, not the call timeout", elapsed)
 			GinkgoWriter.Printf("a 2s space wait over a hung df returned after %s\n", elapsed)
 		})
 	})

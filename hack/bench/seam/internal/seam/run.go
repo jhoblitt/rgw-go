@@ -69,7 +69,7 @@ type Runner struct {
 func NewRunner(stdout, stderr io.Writer, handler func(io.Writer) slog.Handler) *Runner {
 	return &Runner{
 		Exec:         harness.NewExecer(harness.ExecWaitDelay),
-		Launcher:     watchdog{},
+		Launcher:     newWatchdog(),
 		Proc:         os.DirFS("/proc"),
 		Now:          time.Now,
 		Getenv:       os.Getenv,
