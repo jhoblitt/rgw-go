@@ -34,7 +34,7 @@ The set's files:
 
 | File | Unit | Tasks |
 |---|---|---|
-| `00-index.md` | this index, and the shared tasks S1 to S36 and S38 | 37 |
+| `00-index.md` | this index, and the shared tasks S1 to S36, S38 and S40 | 38 |
 | `V-versioning.md` | the OLH protocol, versioned ops, ListObjectVersions, MFA delete | V0-V71 |
 | `L-object-lock.md` | object lock: configuration, retention, legal hold, enforcement | L1-L5b |
 | `C-lifecycle.md` | lifecycle configuration and the worker | C1-C27 |
@@ -2001,6 +2001,43 @@ where an ACL is evaluated".
   changes before it merges, a numbered task follows it. rgw-rs is told.
 - **Depends on:** nothing. **PR:** one. **Brief:** about 35 lines.
 
+### Task S40: a request parses each policy once
+
+Found by S32 on 2026-12-24, on main, and numbered here (PP-12). Mechanism only.
+
+- **Layer:** authz, and op where a request's state is kept. **Files:** `internal/authz/evaluator.go`,
+  `internal/authz/load.go` and what holds the parsed policies for the request; their specs. **Cluster:**
+  no.
+- **Security boundary:** authorization, and the cost of an untrusted request; adversarial review applies
+  (PP-14).
+- **Why.** Each check parses the bucket's stored policy and the identity's policies again
+  (`requestPrelude`, `explicitPrelude` and `VerifyUser`). S32 measured 15 to 130 ms for a parse of a
+  1 MiB policy, the largest either release takes by default. A DeleteObjects makes a check for each of
+  its keys, up to 1000, so by multiplication 15 to 130 s of processor time for one request; not measured
+  whole. S32's limit counts the steps of an evaluation and not a parse. radosgw parses the bucket's
+  policy once for the request
+  ([rgw_op.cc:599](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L599),
+  [rgw_op.cc:629](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L629)), and the
+  identity's when it authenticates.
+- **Behaviour,** on both releases:
+  1. A request parses the identity's policies at most once, and the policy of each bucket record it
+     checks at most once, however many checks it makes.
+  2. A parsed policy belongs to the record it was read from. A check given another record, a copy's
+     source or one read again within the request, never uses it.
+  3. Every answer stays as it is: the refusal of a policy that does not parse, for each kind of
+     requester, with its marking and its order among the other refusals, at the first check and at each
+     later one.
+  4. Nothing outlives the request. A policy changed between two requests is seen by the second.
+  5. Checks of one request that run side by side are safe, and no check changes a policy another reads.
+- **Specs:** the count of parses for a DeleteObjects of many keys, for a copy between two buckets and for
+  one within a bucket; a record read again with another policy; each refusal at a second check; the race
+  detector over checks side by side. Deliberate breaks: a parse for each check, the source judged by the
+  destination's policy, a failure to parse forgotten at the second check, and a policy kept for the next
+  request.
+- **Measured:** a DeleteObjects of 1000 keys under a 1 MiB policy, before and after, on both releases.
+- **s3-tests (PP-19):** none; no answer changes.
+- **Depends on:** S32, which changes the same file. **PR:** one. **Brief:** about 40 lines.
+
 ## Order
 
 1. **Before any phase 2 task:** unit F, the floor bump, then the deferred benchmark run on v19.2.7 and v20.2.4 (spec §9), then S1, S2 and S3 in parallel, S4 once S1 lands, S5 at once, S6 once V2 lands, S7 once V10, BC-17, BC-23, BC-10 and BC-28a land, S8 and S11 at once, S9 and S10 once L7 lands, S12 once S8 lands, S13 once S12 lands, S14 once S9 lands, S15 and S16 once S13 lands, S17 and S18 once S14 lands, S19 once WP-31 lands, S20, S21, S22, S23, S25 and S26 at once, S24 once S16 and S19 land, S27 once S15 lands, and S28 at once, apart from any open task that changes `internal/acl`.
@@ -2035,6 +2072,7 @@ where an ACL is evaluated".
    - V65, numbered on 2026-12-23 from V49's review, waits for V46 and T-12's tools. An acknowledged DELETE of a null version can be undone until it lands, so it goes right behind V46.
    - V68, V69 and V70, numbered on 2026-12-24 from T-12's schedules, wait for T-12's tools, and V68 and V70 for V49 too. V68 mends the loss of an acknowledged write, which takes no failure, only requests that overlap. So it goes before other new work and before the other two, which mend leaks.
    - V71, numbered on 2026-12-24 from T-12's schedules, waits for T-12's tools. A DELETE answered 204 can leave its object, for good, when a tag write overlaps it. So it goes before other new work, beside V68.
+   - S40, numbered on 2026-12-24 from S32, waits for S32, whose limit does not count a parse.
    - F36, F37 and F38, numbered on 2026-11-29 from the rados-formats fuzz run's remaining findings, wait for no wave either; F38 is an audit of the class F37 belongs to and follows F37's fix.
 3. **The hot-file rule** (PP-5, settled after the whole-plan review). Where two tasks only add a field, a helper or one call line to a shared file, no order is fixed: whichever lands first, the later rebases. A fixed order stays only where two tasks change the same function body: WP-6, V11 and BC-26 on the write-path op files, and V7b and WP-9 on `mp_complete.go`.
 4. **The cross-unit dependencies,** stated in each unit's Seams:
