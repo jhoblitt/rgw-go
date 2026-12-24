@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
@@ -50,11 +49,6 @@ type Parsed struct {
 	// tenant is the identity's once auth has run.
 	ExplicitTenant bool
 }
-
-// maxObjectNameLen is RGWHandler_REST's MAX_OBJ_NAME_LEN
-// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest.h#L556 at v19.2.6,
-// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.h#L568 at v20.2.4).
-const maxObjectNameLen = 1024
 
 // ParseRequest parses Host, path and query once, in RGWREST::preprocess and
 // RGWHandler_REST_S3::init_from_header's order. The path and query are the
@@ -309,7 +303,7 @@ func PostAuthInit(ctx context.Context, p Parsed) error {
 	if !validTenantName(r.Tenant) {
 		return op.ErrInvalidTenantName
 	}
-	if r.Bucket != "" && r.Object.Name != "" && !validObjectName(r.Object.Name) {
+	if r.Bucket != "" && r.Object.Name != "" && !op.ValidObjectName(r.Object.Name) {
 		return op.ErrInvalidObjectName
 	}
 	if v, ok := copySource(r); ok {
@@ -395,15 +389,6 @@ func mfaFields(v string) (serial, pin string, ok bool) {
 		n++
 	}
 	return f[0], f[1], n == len(f)
-}
-
-// validObjectName is RGWHandler_REST::validate_object_name
-// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest.cc#L1846-L1859 at v19.2.6,
-// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L1850-L1863 at v20.2.4):
-// at most 1024 bytes, of UTF-8 as check_utf8 accepts it, which is what
-// utf8.ValidString accepts.
-func validObjectName(name string) bool {
-	return len(name) <= maxObjectNameLen && utf8.ValidString(name)
 }
 
 // copySource is the x-amz-copy-source value RGWHandler_REST_S3::init parses
