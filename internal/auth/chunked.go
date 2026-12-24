@@ -436,7 +436,13 @@ func trailerStringToSign(date, scope, finalChunkSig, canonicalTrailers string) s
 // (docs/ceph-upstream-bugs.md, "radosgw splits x-amz-trailer on commas
 // alone, so a name listed after white space is never found").
 // The section is read as lines that end in CRLF, each split at its first
-// colon into a name and an untrimmed value. The first line named
+// colon into a name and an untrimmed value. A listed trailer's line may end
+// in one LF and the CRLF instead, as minio-go ends it and Amazon's format
+// allows, and that LF is no part of the value, which radosgw takes it for
+// (docs/ceph-upstream-bugs.md, "radosgw reads the line feed minio-go writes
+// before a trailer's CRLF as part of its value"). The trailer signature
+// covers one LF after the value either way, so the two are spellings of one
+// signed line. The first line named
 // x-amz-trailer-signature declares the signature, and the first line bearing
 // each name x-amz-trailer lists is that trailer, which the trailer signature
 // covers when the payload has one; every other line, and any bytes after the
@@ -474,7 +480,7 @@ func (r *chunkedReader) trailers(section []byte, finalChunkSig string) (map[stri
 		// with an empty name out of the trailers even if one were.
 		case name != "" && slices.Contains(r.p.trailerNames, name):
 			if _, seen := listed[name]; !seen {
-				listed[name] = value
+				listed[name] = strings.TrimSuffix(value, "\n")
 			}
 		}
 	}
