@@ -57,7 +57,7 @@ func (s *Store) PutObject(ctx context.Context, rec *op.BucketRecord, key meta.Ob
 // class assign it, and one below the key's OLH entry's links the version
 // non-current.
 func (s *Store) putObject(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, body io.Reader, p op.PutParams, epoch uint64) (*op.PutResult, error) {
-	ck, err := newChecksumSink(p.Checksum, p.Size)
+	ck, err := newChecksumSink(p.Checksum, bodyRoom(p.Size, p.MaxSize))
 	if err != nil {
 		return nil, fmt.Errorf("putting %s/%s: %w", rec.Info.Bucket.Name, key.Name, err)
 	}
@@ -70,7 +70,7 @@ func (s *Store) putObject(ctx context.Context, rec *op.BucketRecord, key meta.Ob
 		return nil, err
 	}
 	return s.putStream(ctx, rec, key, body, l, streamWrite{
-		tag: tag, attrs: p.Attrs, size: p.Size, mtime: p.Mtime, ifMatch: p.IfMatch, ifNoneMatch: p.IfNoneMatch,
+		tag: tag, attrs: p.Attrs, size: p.Size, maxSize: p.MaxSize, mtime: p.Mtime, ifMatch: p.IfMatch, ifNoneMatch: p.IfNoneMatch,
 		client: true, etag: p.ETag, contentMD5: p.ContentMD5, checksum: ck, compression: s.compressionType(l.tailRule),
 		olhEpoch: &epoch,
 	})
@@ -82,7 +82,9 @@ type streamWrite struct {
 	attrs map[string][]byte
 	// size is the body's declared length, -1 when unknown; a body that
 	// ends at another length is RequestTimeout.
-	size                 int64
+	size int64
+	// maxSize is op.PutParams.MaxSize.
+	maxSize              int64
 	mtime                time.Time // zero means now
 	ifMatch, ifNoneMatch string
 	// client marks a client's body, which RGWPutObj::execute checks as it
@@ -159,18 +161,19 @@ func (s *Store) putStream(ctx context.Context, rec *op.BucketRecord, key meta.Ob
 		limit = s.w.opts.maxPutSize
 	}
 	plain := newPlaintext(body, limit, s.w.opts.chunkSize, sinks...)
-	stored := s.storeFor(ctx, plain, w.size, w.compression, w.encrypted)
+	room := bodyRoom(w.size, w.maxSize)
+	stored := s.storeFor(ctx, plain, room, w.compression, w.encrypted)
 	incompressible := stored.incompressible || w.incompressible
 	tw.incompressible = incompressible
 	if w.mem == nil {
 		w.mem = s.mem.newStage()
 	}
 	defer w.mem.done()
-	if herr := w.mem.hold(ctx, s.putHold(l, w.size, stored.comp != nil)); herr != nil {
+	if herr := w.mem.hold(ctx, s.putHold(l, room, stored.comp != nil)); herr != nil {
 		return nil, herr
 	}
 	tw.mem = w.mem
-	data, size, err := tw.consume(ctx, stored, w.size)
+	data, size, err := tw.consume(ctx, stored, room)
 	// radosgw finishes a PUT whose body it holds whether or not its client
 	// stays: nothing after get_data's loop watches the client, the second
 	// check_quota included. A head write abandoned to a canceled context
@@ -246,6 +249,15 @@ func (s *Store) putStream(ctx context.Context, rec *op.BucketRecord, key meta.Ob
 		ETag: etag, Size: size, Mtime: res.mtime, Epoch: res.epoch, Checksum: sum.cksum,
 		Tags: attrs[tags.Attr], OrigSize: accounted,
 	}, nil
+}
+
+// bodyRoom is the length a write's buffers are sized by: the body's, and for
+// one of unknown length the most it can hold, -1 when neither is known.
+func bodyRoom(size, maxSize int64) int64 {
+	if size < 0 && maxSize > 0 {
+		return maxSize
+	}
+	return size
 }
 
 // putHold is the memory budget hold of a write laid out as l of a body of
