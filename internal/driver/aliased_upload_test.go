@@ -35,7 +35,8 @@ var plainKey = meta.ObjKey{Name: aliasedKey.Name}
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4491-L4498 at v20.2.4),
 // its version marker, list entry, instance entry, OLH entry and OLH head
 // included.
-func aliasVersions(c *fakerados.Cluster) {
+func aliasVersions(c cluster) {
+	GinkgoHelper()
 	from, to := writableInstance, aliasedKey.Instance
 	alias := func(b []byte) []byte { return bytes.ReplaceAll(b, []byte(from), []byte(to)) }
 	aliasMap := func(m map[string][]byte) map[string][]byte {
@@ -45,15 +46,43 @@ func aliasVersions(c *fakerados.Cluster) {
 		}
 		return out
 	}
+	m, ok := inMemory(c)
+	if !ok {
+		aliasObjects(realOne(c), func(name string) string { return strings.ReplaceAll(name, from, to) }, func(o *stored) {
+			o.Data, o.Xattrs, o.Omap = alias(o.Data), aliasMap(o.Xattrs), aliasMap(o.Omap)
+		})
+		return
+	}
 	for _, pool := range []string{rookIndexPool, testDataPool, extraPoolName} {
-		for oid, o := range c.Objects(pool, "") {
+		for oid, o := range m.Objects(pool, "") {
 			renamed := strings.ReplaceAll(oid, from, to)
 			c.Put(pool, "", renamed, alias(o.Data))
-			n := c.Object(pool, "", renamed)
+			n := m.Object(pool, "", renamed)
 			n.Xattrs, n.Omap, n.OmapHdr, n.Version, n.Mtime = aliasMap(o.Xattrs), aliasMap(o.Omap), alias(o.OmapHdr), o.Version, o.Mtime
 			if renamed != oid {
 				c.Remove(pool, "", oid)
 			}
+		}
+	}
+}
+
+// aliasObjects is aliasVersions on a real cluster, where a renamed object has
+// a version of its own, and a shard, whose name says no instance, keeps its
+// header.
+func aliasObjects(c realCluster, rename func(string) string, alias func(o *stored)) {
+	GinkgoHelper()
+	for _, pool := range []string{rookIndexPool, testDataPool, extraPoolName} {
+		for oid, o := range c.storedAll(pool, "") {
+			renamed, moved := rename(oid), *o
+			alias(&moved)
+			if renamed == oid {
+				if !bytes.Equal(moved.Data, o.Data) || !maps.EqualFunc(moved.Xattrs, o.Xattrs, bytes.Equal) || !maps.EqualFunc(moved.Omap, o.Omap, bytes.Equal) {
+					c.edit(pool, "", oid, alias)
+				}
+				continue
+			}
+			c.store(pool, "", renamed, &moved)
+			c.Remove(pool, "", oid)
 		}
 	}
 }
@@ -98,10 +127,10 @@ func keep(ctx context.Context, s *driver.Store, rec *op.BucketRecord) keptVersio
 
 // expectWhole checks that v is stored and indexed, and that no GC entry names
 // an object of it.
-func (v keptVersion) expectWhole(c *fakerados.Cluster) {
+func (v keptVersion) expectWhole(c cluster) {
 	GinkgoHelper()
 	for _, oid := range v.oids {
-		Expect(c.Object(testDataPool, "", oid)).NotTo(BeNil(), "the version keeps %s", oid)
+		Expect(storedOn(c, testDataPool, "", oid)).NotTo(BeNil(), "the version keeps %s", oid)
 	}
 	Expect(chainOIDs(allGCEntries(c))).NotTo(ContainElement(BeElementOf(v.oids)), "no GC entry names its data")
 	en, ok := c.InstanceEntry(rookIndexPool, "", v.shard, rgwcls.ObjKey{Name: "k", Instance: v.instance})

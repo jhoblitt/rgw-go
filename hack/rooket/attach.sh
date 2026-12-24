@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Writes the host's client config for a release's running cluster to out/, as
-# up.sh does for one it starts, so that another checkout can use the cluster.
+# up.sh does for one it starts, so that another checkout can use the cluster,
+# and what manifest.json says of a cluster with no data set: its release and
+# the site its radosgw serves. make populate completes it.
 # It fails with status 3 when there is no cluster of the name, which make
 # cluster-shared may then start; no other failure says anything of the cluster.
 #
@@ -21,4 +23,9 @@ if ! awk -v name="${ROOKET_NAME}" '$1 == name { found = 1 } END { exit !found }'
 	exit 3
 fi
 image=$(cluster_image) || die "the cluster ${ROOKET_NAME} does not answer"
+use_site
 write_client_config "${image}"
+jq -n --arg release "${release}" --arg ceph_version "${image##*:v}" --arg rooket_name "${ROOKET_NAME}" \
+	--arg realm "${realm}" --arg zonegroup "${zonegroup}" --arg zone "${zone}" \
+	'{release: $release, ceph_version: $ceph_version, rooket_name: $rooket_name, realm: $realm, zonegroup: $zonegroup, zone: $zone}' \
+	>"${out}/manifest.json"

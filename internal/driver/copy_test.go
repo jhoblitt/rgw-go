@@ -29,9 +29,9 @@ import (
 )
 
 // refsOf decodes the refcount xattr of a stored object.
-func refsOf(c *fakerados.Cluster, pool, oid string) refcount.Refcount {
+func refsOf(c cluster, pool, oid string) refcount.Refcount {
 	GinkgoHelper()
-	o := c.Object(pool, "", oid)
+	o := storedOn(c, pool, "", oid)
 	Expect(o).NotTo(BeNil(), "%s exists", oid)
 	b, ok := o.Xattrs[refcount.XattrName]
 	Expect(ok).To(BeTrue(), "%s has a refcount", oid)
@@ -805,20 +805,20 @@ func (p *cancelingPool) Write(ctx context.Context, oid string, w *radosclient.Wr
 // in 4 MiB head and stripe chunks, and ci as its compression info; a source
 // longer than the head chunk gets the rest as its first tail. It returns the
 // prefetched state.
-func seedCompressedSource(ctx context.Context, c *fakerados.Cluster, s *driver.Store, rec *op.BucketRecord, name string, stored []byte, ci meta.CompressionInfo) *op.ObjectState {
+func seedCompressedSource(ctx context.Context, c cluster, s *driver.Store, rec *op.BucketRecord, name string, stored []byte, ci meta.CompressionInfo) *op.ObjectState {
 	GinkgoHelper()
 	key := meta.ObjKey{Name: name}
 	rule := meta.PlacementRule{Name: "default-placement"}
 	m := meta.NewTrivialManifest(meta.Obj{Bucket: rec.Info.Bucket, Key: key}, rule, rule, ".comp_", 4<<20, 4<<20)
 	m.SetObjSize(uint64(len(stored)))
 	head := stored[:m.HeadSize]
-	c.Put(testDataPool, "", rec.Info.Bucket.Marker+"_"+name, head)
-	o := c.Object(testDataPool, "", rec.Info.Bucket.Marker+"_"+name)
-	o.Xattrs[meta.AttrETag] = []byte("e-" + name)
-	o.Xattrs[meta.AttrACL] = encode(acl.DefaultPolicy(alice, "Alice"))
-	o.Xattrs[meta.AttrManifest] = encode(m)
-	o.Xattrs[meta.AttrCompression] = encode(ci)
-	o.Xattrs[meta.AttrIDTag] = []byte("tx-" + name + "\x00")
+	storeOn(c, testDataPool, "", rec.Info.Bucket.Marker+"_"+name, head, map[string][]byte{
+		meta.AttrETag:        []byte("e-" + name),
+		meta.AttrACL:         encode(acl.DefaultPolicy(alice, "Alice")),
+		meta.AttrManifest:    encode(m),
+		meta.AttrCompression: encode(ci),
+		meta.AttrIDTag:       []byte("tx-" + name + "\x00"),
+	})
 	if rest := stored[m.HeadSize:]; len(rest) > 0 {
 		c.Put(testDataPool, "", meta.Stripe{Obj: m.TailObj(1)}.OID(), rest)
 	}

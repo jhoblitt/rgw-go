@@ -350,7 +350,7 @@ $(CHECKCLUSTER_TARGETS): export CHECKCLUSTER_START_WITH = $(value CLUSTER_START_
 
 .PHONY: check-cluster
 check-cluster: need-release ## Run the RELEASE's cluster specs, or those of PKGS that match FOCUS, on the shared cluster or this checkout's own
-	$(CGO_RUN_RELEASE) go run "-tags=$(GO_TAGS)" ./hack/checkcluster run
+	ROOKET=$(ROOKET_BIN) $(CGO_RUN_RELEASE) go run "-tags=$(GO_TAGS)" ./hack/checkcluster run
 
 # check-cluster in two, for a host where builds take a lock: the first
 # compiles, for both releases, and the second waits for the cluster and runs
@@ -362,7 +362,7 @@ check-cluster-build: ## Compile the cluster specs of PKGS for check-cluster-run,
 .PHONY: check-cluster-run
 check-cluster-run: need-release ## Run what check-cluster-build compiled, as check-cluster does, and compile nothing
 	@test -x hack/checkcluster/out/bin/checkcluster || { echo "make check-cluster-build first" >&2; exit 1; }
-	hack/checkcluster/out/bin/checkcluster run --built
+	ROOKET=$(ROOKET_BIN) hack/checkcluster/out/bin/checkcluster run --built
 
 .PHONY: cluster-shared
 cluster-shared: export RGW_GO_OSD_DISK = $(or $(value CLUSTER_DISK),memory)
@@ -388,7 +388,7 @@ integration: need-release ## Run the integration specs against the RELEASE clust
 	pkgs=$$(grep -rl --include='*_test.go' 'Label("integration"' cmd hack internal | sed -e 's|/[^/]*$$||' -e 's|^|./|' | sort -u); \
 	[ -n "$$pkgs" ] || { echo "no package outside test/ holds an integration spec" >&2; exit 1; }; \
 	status=0; \
-	$(CGO_RUN_RELEASE) env RGW_GO_TEST_CEPH_CONF=$(CLUSTER_OUT)/ceph.conf \
+	ROOKET=$(ROOKET_BIN) $(CGO_RUN_RELEASE) env RGW_GO_TEST_CEPH_CONF=$(CLUSTER_OUT)/ceph.conf \
 	  go test "-tags=$$tags" -race -count=1 $$pkgs -ginkgo.label-filter=integration -ginkgo.fail-on-empty || status=1; \
 	$(CGO_RUN_RELEASE) env RGW_GO_TEST_CEPH_CONF=$(CLUSTER_OUT)/ceph.conf \
 	  go test "-tags=$$tags" -race -count=1 ./test/integration '-ginkgo.label-filter=integration && !rgw-go && !lc-gate' -ginkgo.fail-on-empty || status=1; \

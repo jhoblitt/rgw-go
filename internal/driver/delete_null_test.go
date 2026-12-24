@@ -275,7 +275,7 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 		Expect(g.Close()).To(Succeed())
 		w := newRGWWriter(c, s, rec, rel, instance)
 		w.tag = "radosgws-put"
-		return &rgwNullWriter{rgwWriter: w, o: scratch.Object(testDataPool, "", olhHeadOID(plainKey))}
+		return &rgwNullWriter{rgwWriter: w, o: storedOn(scratch, testDataPool, "", olhHeadOID(plainKey))}
 	}
 	// expectServed checks that w's write, acknowledged, is what both gateways
 	// serve and list.

@@ -24,9 +24,9 @@ import (
 // leaves it holding a pending attr: a writer's init. A write of the null
 // version's data over the head carries its init in its head write, before its
 // index completion; any other writer inits in the op before its link.
-func afterOLHInit(c *fakerados.Cluster, oid string, fn func()) {
+func afterOLHInit(c cluster, oid string, fn func()) {
 	c.AfterWrite(testDataPool, "", oid, func() {
-		o := c.Object(testDataPool, "", oid)
+		o := storedOn(c, testDataPool, "", oid)
 		if o == nil {
 			return
 		}

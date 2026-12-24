@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -21,11 +20,12 @@ const (
 	// holdLimit is how long a request waits for its release before it goes on
 	// by itself.
 	holdLimit = time.Minute
-	// startLimit bounds radosgw's start, and its builder's.
+	// startLimit bounds radosgw's start, and its builder's once that has its
+	// image.
 	startLimit = 2 * time.Minute
 	// frontendThreads is how many requests the gateway works on at once, one
 	// held request a thread. radosgw's default is 512, and the gateways of a
-	// run's processes share the 2,048 threads podman lets a builder have.
+	// spec process share the 2,048 threads podman lets a builder have.
 	frontendThreads = 32
 )
 
@@ -66,17 +66,17 @@ func Start(ctx context.Context, site Site) *Gateway {
 	GinkgoHelper()
 	s := takeHostSlot(ctx)
 	return start(ctx, site, options{
-		slot: s, address: s.address(), limit: holdLimit, atEnd: func(check func() error) { DeferCleanup(check) },
+		slot: s, address: s.address, limit: holdLimit, atEnd: func(check func() error) { DeferCleanup(check) },
 	})
 }
 
 func start(ctx context.Context, site Site, opts options) *Gateway {
 	GinkgoHelper()
-	conf, client := cephtest.Conf(), cephtest.RunClient()
-	// make check-cluster names the directory after the release.
-	release := filepath.Base(filepath.Dir(conf))
-	dir := GinkgoT().TempDir()
-	Expect(writeSource(dir)).To(Succeed())
+	conf, client, release := cephtest.Conf(), cephtest.RunClient(), release()
+	b, err := theBuilder.get(ctx)
+	Expect(err).NotTo(HaveOccurred())
+	dir, err := b.gatewayDir()
+	Expect(err).NotTo(HaveOccurred())
 	locked := func(Call) bool { return false }
 	if release == "squid" {
 		locked = lockedOnSquid
@@ -86,8 +86,8 @@ func start(ctx context.Context, site Site, opts options) *Gateway {
 	DeferCleanup(func() { Expect(listener.Close()).To(Succeed()) })
 
 	argv := slices.Concat(
-		[]string{"sh", "-c", `cd "$1" && shift && ` + strings.Join(compile, " ") + ` && exec env "$@"`, "rgwpause", dir},
-		listener.Env(filepath.Join(dir, library)),
+		[]string{"sh", "-c", `cd "$1" && shift && exec env "$@"`, "rgwpause", dir},
+		listener.Env(filepath.Join(b.dir, library)),
 		[]string{
 			"radosgw", "--foreground", "--conf=" + conf, "--name=" + client, "--rgw-frontends=beast endpoint=" + opts.address,
 			"--default-log-to-stderr=true", "--default-err-to-stderr=true", "--default-log-to-file=false",
@@ -102,8 +102,8 @@ func start(ctx context.Context, site Site, opts options) *Gateway {
 		argv = append(argv, "--rgw-enable-restore-threads=false")
 	}
 	g := &Gateway{URL: "http://" + opts.address, listener: listener, atEnd: opts.atEnd}
-	g.process = opts.slot.start(ctx, inBuilder(release, dir), argv)
-	Eventually(g.answers).WithArguments(ctx).WithContext(ctx).WithTimeout(startLimit).WithPolling(100 * time.Millisecond).Should(Succeed())
+	g.process = opts.slot.start(ctx, b.via, argv)
+	Eventually(g.answers).WithArguments(ctx).WithContext(ctx).WithTimeout(startLimit).WithPolling(20 * time.Millisecond).Should(Succeed())
 	g.atEnd(func() error {
 		if g.killed {
 			return nil
@@ -130,15 +130,6 @@ var squidLocked = []string{
 // is not told apart.
 func lockedOnSquid(c Call) bool {
 	return strings.HasPrefix(c.Form, "aio_operate ") && strings.HasPrefix(c.Object, ".dir.") && slices.ContainsFunc(squidLocked, c.Has)
-}
-
-// inBuilder is the command that runs its arguments in the release's builder,
-// on the host's network and with dir, or none when this is that builder.
-func inBuilder(release, dir string) []string {
-	if os.Getenv("RGW_GO_TEST_CEPH_VERSION") != "" {
-		return nil
-	}
-	return []string{cephtest.ModuleRelative("hack/image/run.sh"), "-i", "--network=host", "-v", dir + ":" + dir, "--", release}
 }
 
 // whoAnswers is the bucket answers asks for. radosgw looks it up in RADOS

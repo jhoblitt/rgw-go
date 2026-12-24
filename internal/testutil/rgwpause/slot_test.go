@@ -115,17 +115,23 @@ var _ = Describe("the slots of a host's radosgw", func() {
 		Expect(next.Address()).To(Equal(two.Address()))
 	})
 
-	It("are passed over while a server has their address, which a Start that finds no other names", func(ctx SpecContext) {
+	It("are none fewer while a server has the address of one, whose next radosgw has another", func(ctx SpecContext) {
 		server, err := new(net.ListenConfig).Listen(ctx, "tcp", "127.0.1.1:"+port)
 		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(server.Close)
 		a := newHost(2)
-		Expect(take(ctx, a).Address()).To(Equal("127.0.1.2:" + port))
-		short, cancel := context.WithTimeout(ctx, soon)
-		defer cancel()
-		_, err = a.Take(short, quiet)
-		Expect(err).To(And(MatchError(context.DeadlineExceeded), MatchError(syscall.EADDRINUSE), MatchError(ContainSubstring("127.0.1.1:"+port))))
+		one, two := take(ctx, a), take(ctx, a)
+		Expect([]string{one.Address(), two.Address()}).To(Equal([]string{"127.0.2.1:" + port, "127.0.1.2:" + port}))
+	})
+
+	It("fail a Start at once while a server has every address, and are not kept by it", func(ctx SpecContext) {
+		server, err := new(net.ListenConfig).Listen(ctx, "tcp4", "0.0.0.0:"+port)
+		Expect(err).NotTo(HaveOccurred())
+		a, b := newHost(2), newHost(2)
+		_, err = a.Take(ctx, func([]string) { Fail("it waits") })
+		Expect(err).To(And(MatchError(syscall.EADDRINUSE), MatchError(ContainSubstring("127.0.1.1:"+port))))
 		Expect(server.Close()).To(Succeed())
-		Expect(take(ctx, a).Address()).To(Equal("127.0.1.1:" + port))
+		Expect(take(ctx, b).Address()).To(Equal("127.0.1.1:" + port))
 	})
 
 	It("go to the processes in the order they came", func(ctx SpecContext) {

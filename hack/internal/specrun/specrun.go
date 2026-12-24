@@ -39,8 +39,10 @@ type Result struct {
 	State types.SpecState
 	// Message is why it failed, or what Skip said.
 	Message string
-	Start   time.Time
-	Time    time.Duration
+	// Output is what it wrote to GinkgoWriter.
+	Output string
+	Start  time.Time
+	Time   time.Duration
 }
 
 // Suite is one suite of a Ginkgo report.
@@ -90,7 +92,7 @@ func ReadReport(path, root string) ([]Suite, error) {
 			}
 			s.Results = append(s.Results, Result{
 				Package: s.Package, Text: sr.FullText(), Labels: append(sr.Labels(), r.SuiteLabels...), Files: slices.Compact(files),
-				State: sr.State, Message: sr.Failure.Message, Start: sr.StartTime, Time: sr.RunTime,
+				State: sr.State, Message: sr.Failure.Message, Output: sr.CapturedGinkgoWriterOutput, Start: sr.StartTime, Time: sr.RunTime,
 			})
 		}
 		failed := slices.ContainsFunc(s.Results, func(r Result) bool { return r.State.Is(types.SpecStateFailureStates) })

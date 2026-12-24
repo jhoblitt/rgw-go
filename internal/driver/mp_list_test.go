@@ -51,13 +51,13 @@ func omapRead(c *fakerados.Cluster, oid string) *radosclient.OmapGetValsStep {
 }
 
 // seedPartInfo stores part n's info under omap key k of the meta object oid.
-func seedPartInfo(c *fakerados.Cluster, oid, k string, n uint32, etag string) {
+func seedPartInfo(c cluster, oid, k string, n uint32, etag string) {
 	GinkgoHelper()
-	obj := c.Object(extraPoolName, "", oid)
-	Expect(obj).NotTo(BeNil(), oid)
-	obj.Omap[k] = encode(meta.UploadPartInfo{
-		Num: n, Size: uint64(n), AccountedSize: uint64(n), ETag: etag, Modified: indexMtime,
-		Manifest: meta.NewManifest(), Compression: meta.NewCompressionInfo(),
+	editOn(c, extraPoolName, "", oid, func(o *stored) {
+		o.Omap[k] = encode(meta.UploadPartInfo{
+			Num: n, Size: uint64(n), AccountedSize: uint64(n), ETag: etag, Modified: indexMtime,
+			Manifest: meta.NewManifest(), Compression: meta.NewCompressionInfo(),
+		})
 	})
 }
 

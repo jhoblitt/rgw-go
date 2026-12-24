@@ -141,7 +141,7 @@ var _ = Describe("a real radosgw on a spec's own site", cephtest.CheckCluster, f
 		user := meta.NewUserInfo()
 		user.UserID, user.DisplayName = meta.UserID{ID: "alice"}, "Alice"
 		user.AccessKeys = map[string]meta.AccessKey{"ALICE": {ID: "ALICE", Secret: "secret", Active: true}}
-		site.AddUser(ctx, user)
+		site.AddUser(user)
 		placement := site.ZoneParams().PlacementPools["default-placement"]
 		index, data = placement.IndexPool, *placement.StorageClasses[meta.StorageClassStandard].DataPool
 		start = func(ctx context.Context) *rgwpause.Gateway { return rgwpause.Start(ctx, site) }

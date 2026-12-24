@@ -130,9 +130,10 @@ writes the same data and manifest again.
 | `squid/`, `tentacle/` | rooket configuration homes, recorded with the cluster: the `host-network` profile and the chart values |
 | `up.sh` | `rooket up --wait`, then checks every Ceph pod runs the pinned image, creates the `rgw-go-test` pool the integration specs use, runs `rooket ceph-config`, and checks the host reaches the radosgw |
 | `populate.sh` | writes the data set through the radosgw and records it in `manifest.json` |
-| `attach.sh`, `pins.sh`, `nodes.sh` | `attach.sh <release>` writes the client config of a running cluster to `out/`, for `make cluster-shared`; `pins.sh <release>` prints what the checkout pins for a cluster, and `nodes.sh <release>` the containers there are of it, for `hack/checkcluster` |
+| `attach.sh`, `pins.sh`, `nodes.sh` | `attach.sh <release>` writes the client config of a running cluster to `out/`, for `make cluster-shared`, and a `manifest.json` without the data set; `pins.sh <release>` prints what the checkout pins for a cluster, and `nodes.sh <release>` the containers there are of it, for `hack/checkcluster` |
 | `down.sh` | stops the release's rgw-go, then `rooket down --delete-disks`, and removes `out/<release>/`, even when rooket fails |
 | `diag.sh` | collects pod logs, Rook status and Ceph's view for CI, with no admin keyring or S3 secret key, each call bounded by a timeout |
+| `aligned-pools.sh` | makes the pools with a write alignment that a cluster lacks, for `make check-cluster`; their CRUSH rule takes the cluster's one OSD three times |
 | `admin.sh`, `endpoint.sh` | `admin.sh <release> <args...>` runs `radosgw-admin` in the toolbox on the site `manifest.json` records and `endpoint.sh <release>` prints the radosgw's URL, for the integration specs (`internal/testutil/cephtest`) |
 | `rgw-go-up.sh`, `rgw-go-down.sh` | set the parity options for both gateways and run rgw-go against the cluster, built on the host or from a derived image; stop it |
 | `rgw-go-start.sh` | starts rgw-go-up.sh's rgw-go, a host build under `nohup` or `RGW_GO_IMAGE`'s in a container on the host's network, and prints its pid |
@@ -238,6 +239,11 @@ run each of the two under it, so that the lock is free between them. The
 second part fails when a source changed since the first, or when a package it
 is to run was not in it.
 
+Three more pools belong to the cluster, for the specs of a write's alignment:
+`rgw-go-align-3`, `-8` and `-32`, erasure-coded, whose alignment is that many
+MiB. The first run on a cluster makes them (`aligned-pools.sh`). A run may
+write only namespaces of its own there, and its end empties those.
+
 What needs more than a namespace stays in `make integration`, on a cluster of
 its own: a spec that reads the populated data, runs `radosgw-admin`, or
 changes a setting of the cluster.
@@ -249,7 +255,9 @@ radosgw on such a zone, so that rgw-go and radosgw work on the same buckets,
 and holds it before a request to RADOS that the spec names by its pool or its
 object: the spec acts there, lets it go on, or ends it as a crash would. The
 spec fails when the request went on or radosgw ended before that. That radosgw
-runs in the release's builder (`hack/image/run.sh`), on the host as in CI.
+runs in the release's builder (`hack/image/run.sh`), on the host as in CI. A
+spec process starts one builder, at its first radosgw, which takes 2 to 4
+seconds; a radosgw in it takes 0.2 to 0.6 seconds and some 60 MiB of memory.
 
 At most 16 such radosgw run on a host at once, over every checkout and cluster,
 and two of them for one spec process. A start waits for a free slot.
@@ -288,7 +296,8 @@ long dropped any that stopped.
   and `t1$bob` with their S3 keys, the buckets `plain` and `t1/tenanted` with
   the id, marker and index shard count `radosgw-admin bucket stats` reports,
   and the objects in `plain`, a compressed one with its `storage_class` and
-  `compression`.
+  `compression`. `attach.sh` writes one that ends with the zone, for the
+  integration specs that need no data set.
 - `ceph.client.rgw.rgw-go.keyring`, `rgw-go.log`, `rgw-go.pid`,
   `rgw-go.flags`, `rgw-go.endpoint` and `rgw-go.metrics`, from
   `rgw-go-up.sh`: rgw-go's key, its JSON log, its process, the serve flags it

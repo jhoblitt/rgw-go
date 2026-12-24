@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/testutil/checkrun"
 )
 
@@ -26,10 +27,16 @@ var (
 	ErrFull         = errFull
 	LetGo           = letGo
 	EndWhole        = endWhole
+	ErrLeft         = errLeft
+	Blame           = blame
+	Left            = left
 )
 
 // Marker is how a spec's file names the label of a run's specs.
 var Marker = string(marker)
+
+// Object is an object of the run's pools.
+type Object = object
 
 // Health is a health check's answer, with the cluster's age.
 type Health struct {
@@ -207,6 +214,10 @@ func (a Admin) FSID() (string, error) { return a.c.FSID() }
 
 func (a Admin) Close() error { return a.c.Close() }
 
+func (a Admin) Pool(ctx context.Context, name, ns string) (radosclient.Pool, error) {
+	return a.c.Pool(ctx, name, ns)
+}
+
 func (a Admin) Open(ctx context.Context, run, dir string) error {
 	_, err := a.c.open(ctx, run, dir)
 	return err
@@ -216,9 +227,32 @@ func (a Admin) Sweep(ctx context.Context, l Locks) ([]string, error) {
 	return a.c.sweep(ctx, l.l, time.Now())
 }
 
+// Align makes the aligned pools the cluster lacks, by the scripts of the
+// checkout in root.
+func (a Admin) Align(ctx context.Context, l Locks, release, root string) error {
+	st, err := scripts{root: root, release: release, suffix: os.Getenv(clusterEnv), stderr: io.Discard}.site(ctx)
+	if err != nil {
+		return err
+	}
+	return (&runner{release: release, root: root, site: st, stderr: io.Discard}).align(ctx, a.c, l.l)
+}
+
+// RemoveAll removes objects from the cluster whose client config is conf.
+func RemoveAll(conf string, objects []Object) error {
+	conn, err := dial(conf)
+	if err != nil {
+		return err
+	}
+	defer conn.Shutdown()
+	return removeAll(conn, objects)
+}
+
+// Suffix is the RGW_GO_CLUSTER of the release's cluster of the name.
+func Suffix(name, release string) string { return site{Name: name}.suffix(release) }
+
 // Remove removes what a run left, which may be nothing.
 func (a Admin) Remove(ctx context.Context, run string) error {
-	return a.c.remove(ctx, append(checkrun.Pools(run), checkrun.Client(run)))
+	return a.c.remove(ctx, run, append(checkrun.Pools(run), checkrun.Client(run)))
 }
 
 // Names are the cluster's pools and clients.

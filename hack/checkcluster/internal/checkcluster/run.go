@@ -162,7 +162,7 @@ func (r *runner) run(ctx context.Context) (err error) {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupLimit)
 		defer cancel()
 		err = errors.Join(err, r.phase("cleanup", func() error {
-			return c.remove(cleanup, append(checkrun.Pools(r.name), checkrun.Client(r.name)))
+			return c.remove(cleanup, r.name, append(checkrun.Pools(r.name), checkrun.Client(r.name)))
 		}))
 		slog.InfoContext(cleanup, "run over", slog.String("run", r.name), slog.Any("seconds", r.seconds))
 	}()
@@ -173,6 +173,10 @@ func (r *runner) run(ctx context.Context) (err error) {
 		}
 		if err != nil {
 			return fmt.Errorf("removing what dead runs left: %w", err)
+		}
+		err = r.align(ctx, c, l)
+		if err != nil {
+			return err
 		}
 		conf, err = c.open(ctx, r.name, r.out)
 		return err
@@ -191,7 +195,19 @@ func (r *runner) run(ctx context.Context) (err error) {
 	if errors.Is(err, errStopped) {
 		return err
 	}
-	return errors.Join(err, r.record(ctx, c, start))
+	return errors.Join(err, r.leftovers(), r.record(ctx, c, start))
+}
+
+// leftovers fails a run whose specs left objects on the cluster.
+func (r *runner) leftovers() error {
+	return r.phase("leftovers", func() error {
+		objects, err := left(r.site.conf(), r.name)
+		if err != nil || len(objects) == 0 {
+			return err
+		}
+		suites, err := specrun.ReadReport(filepath.Join(r.out, specrun.ReportFile), r.root)
+		return errors.Join(blame(objects, suites), err)
+	})
 }
 
 // verdict says what the specs' outcome means, which on a failure takes the

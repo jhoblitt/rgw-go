@@ -60,11 +60,9 @@ var alice = meta.UserOwner(meta.UserID{ID: "alice"})
 
 // seedGCShards creates gc.0 to gc.<n-1> in the gc pool at cls version 1, as
 // RGWGC::initialize leaves a shard that has moved to the rgw_gc queue.
-func seedGCShards(c *fakerados.Cluster, n int) {
+func seedGCShards(c cluster, n int) {
 	for i := range n {
-		oid := fmt.Sprintf("gc.%d", i)
-		c.Put(gcPoolName, gcNS, oid, nil)
-		c.Object(gcPoolName, gcNS, oid).Xattrs[version.XattrName] = encode(version.ObjVersion{Ver: 1})
+		storeOn(c, gcPoolName, gcNS, fmt.Sprintf("gc.%d", i), nil, withVersion(nil, meta.ObjVersion{Ver: 1}))
 	}
 }
 
@@ -74,6 +72,14 @@ func newPutCluster() *fakerados.Cluster {
 	c := newIndexCluster()
 	c.RegisterClass("rgw_gc", fakerados.GCQueueClass(), fakerados.GCQueueWriteMethods...)
 	c.RegisterClass("refcount", fakerados.RefcountClass(), fakerados.RefcountWriteMethods...)
+	seedGCShards(c, 32)
+	stagePut(c)
+	return c
+}
+
+// stagePut makes the zone seedRookZone stored the PUT fixture's: a GC pool,
+// inline data, a COLD class and the zone's short id, and the user alice.
+func stagePut(c cluster) {
 	editRoot(c, meta.ZoneInfoOID(putZoneID), meta.DecodeZoneParams, func(z *meta.ZoneParams) {
 		z.GCPool = meta.Pool{Name: gcPoolName, NS: gcNS}
 		pi := z.PlacementPools["default-placement"]
@@ -84,18 +90,16 @@ func newPutCluster() *fakerados.Cluster {
 	editRoot(c, meta.PeriodOID("period-ceph-objectstore", 1), meta.DecodePeriod, func(p *meta.Period) {
 		p.PeriodMap.ShortZoneIDs = map[string]uint32{putZoneID: 12345}
 	})
-	seedGCShards(c, 32)
 	owner := meta.NewUserInfo()
 	owner.UserID, owner.DisplayName = meta.UserID{ID: "alice"}, "Alice"
 	seedUser(c, owner, nil, meta.ObjVersion{Ver: 1, Tag: "alice"})
-	return c
 }
 
 // openPutStore opens a Store over c at rel with the options kv, its clock at
 // now and its random strings fixedRand(putPrefix).
-func openPutStore(ctx context.Context, c *fakerados.Cluster, rel denc.Release, kv map[string]string, now time.Time) *driver.Store {
+func openPutStore(ctx context.Context, c cluster, rel denc.Release, kv map[string]string, now time.Time) *driver.Store {
 	GinkgoHelper()
-	s, err := driver.Open(ctx, c, conf(kv), driver.Options{Release: &rel})
+	s, err := openOn(ctx, c, kv, driver.Options{Release: &rel})
 	Expect(err).NotTo(HaveOccurred())
 	driver.SetClock(s, func() time.Time { return now })
 	s.SetRandForTest(fixedRand(putPrefix))
@@ -130,7 +134,7 @@ func settle(s *driver.Store) {
 }
 
 // poolObjects lists a namespace's objects.
-func poolObjects(ctx context.Context, c *fakerados.Cluster, pool, ns string) []string {
+func poolObjects(ctx context.Context, c cluster, pool, ns string) []string {
 	GinkgoHelper()
 	p, err := c.Pool(ctx, pool, ns)
 	Expect(err).NotTo(HaveOccurred())
@@ -740,7 +744,7 @@ func compClass(typ string) string { return "COMP_" + strings.ToUpper(typ) }
 
 // withCompressionClasses gives the fixture zone's default-placement a class
 // for each of types, named by compClass, its data in the STANDARD pool.
-func withCompressionClasses(c *fakerados.Cluster, types ...string) {
+func withCompressionClasses(c cluster, types ...string) {
 	editRoot(c, meta.ZoneInfoOID(putZoneID), meta.DecodeZoneParams, func(z *meta.ZoneParams) {
 		pi := z.PlacementPools["default-placement"]
 		for _, t := range types {
@@ -791,10 +795,11 @@ func afterWriteFull(steps []radosclient.Step) radosclient.Step {
 }
 
 // tailHints is the alloc hint flags of every write to the tails under prefix.
-func tailHints(c *fakerados.Cluster, prefix string) []radosclient.AllocHintFlags {
+func tailHints(c cluster, prefix string) []radosclient.AllocHintFlags {
+	GinkgoHelper()
 	var out []radosclient.AllocHintFlags
-	for n := 1; c.Object(testDataPool, "", tailOID(prefix, n)) != nil; n++ {
-		for _, w := range c.WritesTo(testDataPool, "", tailOID(prefix, n)) {
+	for n := 1; storedOn(c, testDataPool, "", tailOID(prefix, n)) != nil; n++ {
+		for _, w := range writesOn(c, testDataPool, "", tailOID(prefix, n)) {
 			if h, ok := w.Steps()[0].(*radosclient.SetAllocHintStep); ok {
 				out = append(out, h.Flags)
 			}
@@ -1144,7 +1149,7 @@ func suppliedArmor(digest []byte, asked *int) func() (string, bool) {
 // radosgw's table. It reads the ops, not the objects: the PUT fixture's fake
 // cluster is a Squid one, whose mp_upload_part_info_update stores the record
 // as a Squid OSD re-encodes it, without the checksum.
-func expectReadableChecksums(c *fakerados.Cluster) {
+func expectReadableChecksums(c cluster) {
 	GinkgoHelper()
 	check := func(where string, b []byte) {
 		d := denc.NewDecoder(b)
@@ -1154,7 +1159,7 @@ func expectReadableChecksums(c *fakerados.Cluster) {
 	}
 	for _, pool := range []string{testDataPool, extraPoolName} {
 		for _, oid := range slices.Compact(slices.Sorted(slices.Values(c.WriteOrder(pool, "")))) {
-			for _, w := range c.WritesTo(pool, "", oid) {
+			for _, w := range writesOn(c, pool, "", oid) {
 				for _, st := range w.Steps() {
 					switch st := st.(type) {
 					case *radosclient.SetXattrStep:

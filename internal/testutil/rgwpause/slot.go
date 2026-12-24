@@ -1,6 +1,7 @@
 package rgwpause
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -46,7 +47,7 @@ var ErrTooMany = fmt.Errorf("this spec process has %d radosgw, and may have no m
 type host struct {
 	dir   string
 	slots int
-	port  string        // of each slot's address
+	port  string        // of each slot's addresses
 	turn  chan struct{} // full while one of the process's Starts waits
 
 	mu   sync.Mutex
@@ -75,7 +76,7 @@ func hostIn(dir string, err error) (*host, error) {
 // gone.
 type slot struct {
 	host    *host
-	n       int // from 1
+	address string // where its radosgw answers
 	lock    *os.File
 	kept    *cephtest.Kept
 	dropped bool
@@ -101,20 +102,25 @@ func (h *host) takeSlot(ctx context.Context) *slot {
 	return s
 }
 
-// address is the slot's own, so nothing else binds it between two radosgw.
-func (s *slot) address() string { return address(s.n, s.host.port) }
-
-func address(n int, port string) string {
-	return net.JoinHostPort("127.0.1."+strconv.Itoa(n), port)
-}
-
-// bind is EADDRINUSE while a server listens on address.
-func bind(ctx context.Context, address string) error {
-	l, err := new(net.ListenConfig).Listen(ctx, "tcp", address)
-	if err != nil {
-		return err
+// freeAddress is the first of the addresses of slot n, 127.0.1.n, 127.0.2.n
+// and so on, that no server listens on. They are the slot's own, so nothing
+// else binds one between two radosgw. A radosgw that outlived its keeper has
+// one still when the slot is free, and passing the slot over for that would
+// take the spare one that host counts on.
+func freeAddress(ctx context.Context, n int, port string) (string, error) {
+	var first error
+	for block := 1; block < 255; block++ {
+		address := net.JoinHostPort(fmt.Sprintf("127.0.%d.%d", block, n), port)
+		l, err := new(net.ListenConfig).Listen(ctx, "tcp", address)
+		if err == nil {
+			return address, l.Close()
+		}
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			return "", err
+		}
+		first = cmp.Or(first, err)
 	}
-	return l.Close()
+	return "", fmt.Errorf("every address of the slot is in use: %w", first)
 }
 
 // keeper runs its arguments and has the slot's lock open until they end. They
@@ -209,10 +215,11 @@ func (h *host) fill(ctx context.Context, s *slot, waiting func([]string)) error 
 	if err != nil {
 		return err
 	}
+	address, err := freeAddress(ctx, n, h.port)
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	s.n, s.lock = n, lock
-	return nil
+	s.address, s.lock = address, lock
+	return err
 }
 
 func (h *host) path(kind string, n int) string {
@@ -220,8 +227,7 @@ func (h *host) path(kind string, n int) string {
 }
 
 // anyOf takes one of the n locks of a kind. Seats and slots have a line each,
-// since a process with a seat may be in the other. A slot is passed over while
-// a server listens on its address, as a radosgw does that outlived its keeper.
+// since a process with a seat may be in the other.
 func (h *host) anyOf(ctx context.Context, kind string, n int, waiting func([]string)) (int, *os.File, error) {
 	line, err := inLine(ctx, filepath.Join(h.dir, kind+"s"), func() { waiting(h.holders(kind, n)) })
 	if err != nil {
@@ -229,31 +235,19 @@ func (h *host) anyOf(ctx context.Context, kind string, n int, waiting func([]str
 	}
 	defer line.Close() //nolint:errcheck // nothing was written to it
 	for {
-		var inUse []error
 		for i := 1; i <= n; i++ {
 			f, err := flock(h.path(kind, i), syscall.LOCK_EX|syscall.LOCK_NB)
 			if err != nil {
 				return 0, nil, err
 			}
-			if f == nil {
-				continue
-			}
-			if kind == "slot" {
-				err = bind(ctx, address(i, h.port))
-			}
-			if err == nil {
+			if f != nil {
 				return i, f, sign(f)
 			}
-			err = errors.Join(err, f.Close())
-			if !errors.Is(err, syscall.EADDRINUSE) {
-				return 0, nil, err
-			}
-			inUse = append(inUse, err)
 		}
 		waiting(h.holders(kind, n))
 		select {
 		case <-ctx.Done():
-			return 0, nil, errors.Join(append([]error{context.Cause(ctx)}, inUse...)...)
+			return 0, nil, context.Cause(ctx)
 		case <-time.After(slotPoll):
 		}
 	}

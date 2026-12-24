@@ -28,6 +28,7 @@ var _ = Describe("ReadReport", func() {
 					ContainerHierarchyLocations: []types.CodeLocation{{FileName: "/src/internal/cls/gc/gc_test.go"}, {FileName: "/src/internal/cls/gc/gc_test.go"}},
 					LeafNodeLocation:            types.CodeLocation{FileName: "/src/internal/testutil/shared.go"},
 					State:                       types.SpecStatePassed, StartTime: start, RunTime: time.Second,
+					CapturedGinkgoWriterOutput: "a line of its own",
 				},
 			},
 		}})
@@ -41,7 +42,7 @@ var _ = Describe("ReadReport", func() {
 			Results: []specrun.Result{{
 				Package: "internal/cls/gc", Text: "a queue lists",
 				Labels: []string{"check-cluster", "squid", "tentacle"}, Files: []string{"internal/cls/gc/gc_test.go", "internal/testutil/shared.go"},
-				State: types.SpecStatePassed, Start: start, Time: time.Second,
+				State: types.SpecStatePassed, Output: "a line of its own", Start: start, Time: time.Second,
 			}},
 		}}))
 	})

@@ -667,14 +667,14 @@ var _ = Describe("the OLH index operations", func() {
 // next generation's shards are seeded, the shard of name takes the old
 // shard's entries, the instance is stored, and the old shard is removed. It
 // returns the resharded record.
-func commitReshardBeforeRead(c *fakerados.Cluster, rec *op.BucketRecord, name string) *op.BucketRecord {
+func commitReshardBeforeRead(c cluster, rec *op.BucketRecord, name string) *op.BucketRecord {
 	next := resharded(rec)
 	oid, nextOID := indexShardOID(rec, name), indexShardOID(next, name)
 	c.BeforeRead(rookIndexPool, "", oid, func() {
 		c.BeforeRead(rookIndexPool, "", oid, nil)
 		seedShards(c, next)
-		if old := c.Object(rookIndexPool, "", oid); old != nil {
-			maps.Copy(c.Object(rookIndexPool, "", nextOID).Omap, old.Omap)
+		if old := storedOn(c, rookIndexPool, "", oid); old != nil {
+			editOn(c, rookIndexPool, "", nextOID, func(o *stored) { maps.Copy(o.Omap, old.Omap) })
 		}
 		seedRecordInstance(c, next)
 		c.Remove(rookIndexPool, "", oid)

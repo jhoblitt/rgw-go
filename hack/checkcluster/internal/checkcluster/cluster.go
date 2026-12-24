@@ -80,10 +80,13 @@ type cluster struct {
 	site site
 }
 
+// limits bound what librados waits for, as its command line takes them.
+var limits = []string{
+	"--client-mount-timeout=" + connectTimeout, "--rados-mon-op-timeout=" + callTimeout, "--rados-osd-op-timeout=" + callTimeout,
+}
+
 func connect(ctx context.Context, s site) (*cluster, error) {
-	c, err := goceph.Connect(ctx, goceph.Config{ConfigFile: s.conf(), Args: []string{
-		"--client-mount-timeout=" + connectTimeout, "--rados-mon-op-timeout=" + callTimeout, "--rados-osd-op-timeout=" + callTimeout,
-	}})
+	c, err := goceph.Connect(ctx, goceph.Config{ConfigFile: s.conf(), Args: limits})
 	if err != nil {
 		return nil, fmt.Errorf("connecting to %s: %w", s.Name, err)
 	}

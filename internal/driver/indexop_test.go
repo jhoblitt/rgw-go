@@ -38,7 +38,7 @@ func testBucket(id string, shards uint32) *op.BucketRecord {
 
 // seedShards creates the shards of rec's current index generation with
 // empty headers.
-func seedShards(c *fakerados.Cluster, rec *op.BucketRecord) {
+func seedShards(c cluster, rec *op.BucketRecord) {
 	gen := rec.Info.Layout.Current
 	for i := range max(gen.Layout.Normal.NumShards, 1) {
 		seedShardHeader(c, rookIndexPool, rec.Info.IndexShardOID(gen, i), rgwcls.DirHeader{Stats: map[uint8]rgwcls.CategoryStats{}})
@@ -47,7 +47,7 @@ func seedShards(c *fakerados.Cluster, rec *op.BucketRecord) {
 
 // seedRecordInstance stores rec's bucket instance in the domain root, where
 // a reshard's refresh reads it.
-func seedRecordInstance(c *fakerados.Cluster, rec *op.BucketRecord) {
+func seedRecordInstance(c cluster, rec *op.BucketRecord) {
 	seedInstance(c, rec.Info, nil, meta.ObjVersion{Ver: 1, Tag: "instance"})
 }
 
@@ -67,7 +67,7 @@ func resharded(rec *op.BucketRecord) *op.BucketRecord {
 
 // nextGeneration is rec resharded in place, its shards seeded and its
 // instance stored.
-func nextGeneration(c *fakerados.Cluster, rec *op.BucketRecord) *op.BucketRecord {
+func nextGeneration(c cluster, rec *op.BucketRecord) *op.BucketRecord {
 	next := resharded(rec)
 	seedShards(c, next)
 	seedRecordInstance(c, next)
@@ -80,13 +80,15 @@ func nextGeneration(c *fakerados.Cluster, rec *op.BucketRecord) *op.BucketRecord
 // are seeded and whose shard of name takes the old shard's entries, and the
 // old shard is removed, as commit_reshard removes it in a zone that logs no
 // data. It returns the resharded record.
-func commitReshardBefore(c *fakerados.Cluster, rec *op.BucketRecord, name string) *op.BucketRecord {
+func commitReshardBefore(c cluster, rec *op.BucketRecord, name string) *op.BucketRecord {
 	next := resharded(rec)
 	oid, nextOID := indexShardOID(rec, name), indexShardOID(next, name)
-	c.BeforeWrite(rookIndexPool, "", oid, func(old *fakerados.Object) {
-		c.BeforeWrite(rookIndexPool, "", oid, nil)
+	beforeWriteOn(c, rookIndexPool, "", oid, func(old *stored) {
+		beforeWriteOn(c, rookIndexPool, "", oid, nil)
 		seedShards(c, next)
-		maps.Copy(c.Object(rookIndexPool, "", nextOID).Omap, old.Omap)
+		if len(old.Omap) > 0 {
+			editOn(c, rookIndexPool, "", nextOID, func(o *stored) { maps.Copy(o.Omap, old.Omap) })
+		}
 		seedRecordInstance(c, next)
 		c.Remove(rookIndexPool, "", oid)
 	})
@@ -95,7 +97,7 @@ func commitReshardBefore(c *fakerados.Cluster, rec *op.BucketRecord, name string
 
 // setReshardStatus sets a shard header's reshard status with a write op, so
 // the change takes the cluster's lock while the driver runs.
-func setReshardStatus(ctx context.Context, c *fakerados.Cluster, oid string, status uint8) {
+func setReshardStatus(ctx context.Context, c cluster, oid string, status uint8) {
 	GinkgoHelper()
 	p, err := c.Pool(ctx, rookIndexPool, "")
 	Expect(err).NotTo(HaveOccurred())
@@ -106,7 +108,7 @@ func setReshardStatus(ctx context.Context, c *fakerados.Cluster, oid string, sta
 }
 
 // execIn decodes the input of a write's step i, an exec of method.
-func execIn[T any](w fakerados.RecordedWrite, i int, method string, dec func(*denc.Decoder) T) T {
+func execIn[T any](w written, i int, method string, dec func(*denc.Decoder) T) T {
 	GinkgoHelper()
 	steps := w.Steps()
 	Expect(len(steps)).To(BeNumerically(">", i))

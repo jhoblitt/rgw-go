@@ -77,30 +77,34 @@ func (p *tappedPool) ListObjects(ctx context.Context, fn func(oid, locator strin
 // radosgwRename is the writes of radosgw's rename of rec to the name to for
 // owner, in its order, made through the gateway that is not f.s.
 func (f *removalFixture) radosgwRename(ctx context.Context, rec *op.BucketRecord, to meta.BucketID, owner meta.Owner) []func() {
+	return radosgwRenameSteps(ctx, f.c, f.other, rec, to, owner)
+}
+
+// radosgwRenameSteps is the writes of radosgw's rename of rec to the name to for
+// owner, in its order, made through s, so that the first n of them are what a
+// radosgw that died after the n-th left.
+func radosgwRenameSteps(ctx context.Context, c cluster, s *driver.Store, rec *op.BucketRecord, to meta.BucketID, owner meta.Owner) []func() {
 	from := rec.Info.Bucket
 	to.ID, to.Marker = from.ID, from.Marker
 	return []func(){
-		func() {
-			pool, oid := driver.OwnerBucketsObj(f.s, rec.Info.Owner)
-			delete(f.c.Object(pool.Name, pool.NS, oid).Omap, from.Name)
-		},
+		func() { Expect(driver.UnlinkBucket(s, ctx, rec.Info.Owner, from)).To(Succeed()) },
 		func() {
 			info, attrs := rec.Info, maps.Clone(rec.Attrs)
 			info.Bucket, info.Owner = to, owner
 			attrs[meta.AttrACL] = attrsWithACL(owner)[meta.AttrACL]
-			Expect(driver.WriteInstanceAttrs(f.other, ctx, info, attrs)).To(Succeed())
+			Expect(driver.WriteInstanceAttrs(s, ctx, info, attrs)).To(Succeed())
 		},
-		func() { Expect(f.other.LinkBucketForTest(ctx, owner, to)).To(Succeed()) },
+		func() { Expect(s.LinkBucketForTest(ctx, owner, to)).To(Succeed()) },
 		func() {
 			ep := meta.NewBucketEntryPoint()
 			ep.Bucket, ep.Owner, ep.Linked = to, owner, true
-			_, err := driver.WriteEntryPoint(f.other, ctx, ep, true, meta.ObjVersion{}, meta.ObjVersion{Ver: 1, Tag: "to"})
+			_, err := driver.WriteEntryPoint(s, ctx, ep, true, meta.ObjVersion{}, meta.ObjVersion{Ver: 1, Tag: "to"})
 			Expect(err).NotTo(HaveOccurred())
 		},
 		func() {
-			Expect(driver.RemoveEntryPoint(f.other, ctx, from.Tenant, from.Name, meta.ObjVersion{})).To(Succeed())
+			Expect(driver.RemoveEntryPoint(s, ctx, from.Tenant, from.Name, meta.ObjVersion{})).To(Succeed())
 		},
-		func() { f.c.Remove(rookMetaPool, rookRoot, from.InstanceOID()) },
+		func() { c.Remove(rookMetaPool, rookRoot, from.InstanceOID()) },
 	}
 }
 

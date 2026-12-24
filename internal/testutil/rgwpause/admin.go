@@ -29,20 +29,23 @@ import (
 // number of calls, and checks after each what it did.
 func Admin(ctx context.Context, site Site, args ...string) string {
 	GinkgoHelper()
-	conf, dir := cephtest.Conf(), GinkgoT().TempDir()
+	b, err := theBuilder.get(ctx)
+	Expect(err).NotTo(HaveOccurred())
+	dir, err := b.gatewayDir()
+	Expect(err).NotTo(HaveOccurred())
 	out := filepath.Join(dir, "out")
 	argv := slices.Concat(
 		// A Kept process has its two streams in one.
 		[]string{"sh", "-c", `out=$1 && shift && exec "$@" >"$out"`, "rgwpause", out},
-		[]string{"radosgw-admin", "--conf=" + conf, "--name=" + cephtest.RunClient(), "--run-dir=" + dir, "--crash-dir=" + dir},
+		[]string{"radosgw-admin", "--conf=" + cephtest.Conf(), "--name=" + cephtest.RunClient(), "--run-dir=" + dir, "--crash-dir=" + dir},
 		site.Args(), args,
 	)
-	k := takeHostSlot(ctx).start(ctx, inBuilder(filepath.Base(filepath.Dir(conf)), dir), argv)
+	k := takeHostSlot(ctx).start(ctx, b.via, argv)
 	defer k.Kill()
 	Eventually(k.Session).WithContext(ctx).Should(gexec.Exit(0), func() string {
 		return "radosgw-admin " + strings.Join(args, " ") + ":\n" + string(k.Session.Out.Contents())
 	})
-	b, err := os.ReadFile(out) //nolint:gosec // in the spec's directory
+	answer, err := os.ReadFile(out) //nolint:gosec // in the spec's directory
 	Expect(err).NotTo(HaveOccurred())
-	return string(b)
+	return string(answer)
 }

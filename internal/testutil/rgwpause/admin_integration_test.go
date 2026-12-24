@@ -40,7 +40,7 @@ var _ = Describe("radosgw-admin on a spec's own site", cephtest.CheckCluster, fu
 		user := meta.NewUserInfo()
 		user.UserID, user.DisplayName = meta.UserID{ID: "alice"}, "Alice"
 		user.AccessKeys = map[string]meta.AccessKey{"ALICE": {Secret: "secret", Active: true}}
-		site.AddUser(ctx, user)
+		site.AddUser(user)
 		client := cephtest.S3Client(rgwpause.Start(ctx, site).URL, "ALICE", "secret")
 		buckets := []string{"bucket-a", "bucket-b"}
 		for _, b := range buckets {

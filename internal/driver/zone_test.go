@@ -20,7 +20,7 @@ import (
 )
 
 // removeRoot removes a root object with a write op, as radosgw-admin would.
-func removeRoot(ctx context.Context, c *fakerados.Cluster, oid string) {
+func removeRoot(ctx context.Context, c cluster, oid string) {
 	GinkgoHelper()
 	p, err := c.Pool(ctx, meta.RootPool, "")
 	Expect(err).NotTo(HaveOccurred())
@@ -32,21 +32,27 @@ func removeRoot(ctx context.Context, c *fakerados.Cluster, oid string) {
 
 // editRoot decodes the root object oid, lets edit change it and stores it
 // back.
-func editRoot[T encoder](c *fakerados.Cluster, oid string, decode func(*denc.Decoder) T, edit func(*T)) {
+func editRoot[T encoder](c cluster, oid string, decode func(*denc.Decoder) T, edit func(*T)) {
 	GinkgoHelper()
-	obj := c.Object(meta.RootPool, "", oid)
-	Expect(obj).NotTo(BeNil(), oid)
-	d := denc.NewDecoder(obj.Data)
-	v := decode(d)
-	Expect(d.Err()).NotTo(HaveOccurred(), oid)
-	edit(&v)
-	c.Put(meta.RootPool, "", oid, encode(v))
+	edited := func(b []byte) []byte {
+		GinkgoHelper()
+		d := denc.NewDecoder(b)
+		v := decode(d)
+		Expect(d.Err()).NotTo(HaveOccurred(), oid)
+		edit(&v)
+		return encode(v)
+	}
+	if _, ok := inMemory(c); ok {
+		c.Put(meta.RootPool, "", oid, edited(rootData(c, oid)))
+		return
+	}
+	realOne(c).editRoot(oid, edited)
 }
 
 // rootData returns a root object's bytes.
-func rootData(c *fakerados.Cluster, oid string) []byte {
+func rootData(c cluster, oid string) []byte {
 	GinkgoHelper()
-	obj := c.Object(meta.RootPool, "", oid)
+	obj := storedOn(c, meta.RootPool, "", oid)
 	Expect(obj).NotTo(BeNil(), oid)
 	return bytes.Clone(obj.Data)
 }

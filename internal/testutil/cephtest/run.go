@@ -8,6 +8,7 @@ import (
 	. "github.com/onsi/ginkgo/v2" //nolint:revive // Ginkgo's DSL is meant to be dot-imported
 	. "github.com/onsi/gomega"    //nolint:revive // Gomega's DSL is meant to be dot-imported
 
+	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/testutil/checkrun"
 )
 
@@ -15,6 +16,11 @@ import (
 // its cluster with other runs: it keeps to namespaces of its own, from
 // Namespace, in the run's pools, and changes nothing of the cluster's.
 var CheckCluster = Label(checkrun.Label)
+
+// On labels a spec of CheckCluster's that release alone can pass, so that the
+// runs on the others leave it out. cephsite.Config.Release fails the spec that
+// lost the label.
+func On(release denc.Release) Labels { return Label(release.String()) }
 
 // Run returns the name of the check-cluster run the spec is part of. It fails
 // the spec outside one, and never skips it.
@@ -44,5 +50,11 @@ func RunDataPool() string {
 }
 
 // Namespace returns a RADOS namespace no other spec has, of this run or of
-// another. The run's end removes what it holds, with the pools.
-func Namespace() string { return strings.ToLower(rand.Text()[:12]) }
+// another. The spec empties it: cephlink.Namespace does, and so do cephstate
+// and cephsite with theirs. A run whose specs left an object fails, and finds
+// the spec by the line this writes to its output.
+func Namespace() string {
+	ns := strings.ToLower(rand.Text()[:12])
+	GinkgoWriter.Println(checkrun.NamespaceLine(ns))
+	return ns
+}
