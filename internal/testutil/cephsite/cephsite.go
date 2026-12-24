@@ -50,6 +50,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
+	"github.com/jhoblitt/rgw-go/internal/testutil/checkrun"
 )
 
 // Config describes a site. The zero Config is a zone named "default" in a
@@ -69,6 +70,11 @@ type Config struct {
 	// Options are Ceph options over the cluster's own, by name. The spec fails
 	// for one that Ceph does not have.
 	Options map[string]string
+	// Alignments give pools of the site, by name, a write alignment, one of
+	// checkrun.Alignments. Such a pool is for object data alone
+	// (checkrun.AlignedPool), and the spec fails for one the site lacks when a
+	// gateway opens.
+	Alignments map[string]uint64
 	// Cluster is the client the site's stores work through; nil is
 	// cephlink.Cluster().
 	Cluster radosclient.Cluster
@@ -116,7 +122,7 @@ func Stage(ctx context.Context, cfg Config) *Site {
 // meta.RootPool.
 func Empty(ctx context.Context, cfg Config) *Site {
 	GinkgoHelper()
-	n := &namespaces{site: cephtest.Namespace(), meta: cephtest.RunPool(), data: cephtest.RunDataPool(), placed: map[meta.Pool]meta.Pool{}}
+	n := &namespaces{site: cephtest.Namespace(), meta: cephtest.RunPool(), data: cephtest.RunDataPool(), aligned: cfg.Alignments, placed: map[meta.Pool]meta.Pool{}}
 	n.add(meta.ParsePool(meta.RootPool), n.meta)
 	cfg.check()
 	cfg = cfg.withDefaults()
@@ -235,6 +241,7 @@ func (s *Site) Open(ctx context.Context, options map[string]string, o driver.Opt
 func (s *Site) open(ctx context.Context, t *cephtap.Tap, options map[string]string, o driver.Options) (*Store, error) {
 	GinkgoHelper()
 	s.checkOptions(options)
+	s.names.checkAligned()
 	s.unread.Store(nil)
 	if o.Now == nil {
 		o.Now = s.cfg.Now
@@ -314,6 +321,8 @@ func (s *Site) EditZone(id string, edit func(p *meta.ZoneParams)) {
 // spec that has an rgw-go or a radosgw open the site on a connection of its
 // own.
 func (s *Site) Args() []string {
+	GinkgoHelper()
+	s.names.checkAligned()
 	s.unread.Store(nil)
 	var args []string
 	options := s.optionsWith(nil)
@@ -348,6 +357,9 @@ func (cfg Config) check() {
 	some := func(v any) bool { return !reflect.ValueOf(v).IsZero() }
 	Expect(some(cfg.Realm) && cfg.Realm.ID == "").To(BeFalse(), "the Config's Realm has no ID")
 	Expect(some(cfg.Period) && (cfg.Period.ID == "" || cfg.Realm.ID == "")).To(BeFalse(), "the Config's Period needs an ID and a Realm")
+	for name, a := range cfg.Alignments {
+		Expect(checkrun.Alignments).To(ContainElement(a), "no pool has the alignment the Config's Alignments give %s", name)
+	}
 	if cfg.Release != nil {
 		Expect(cephlink.Release()).To(Equal(*cfg.Release), "a spec that one release can pass has the label cephtest.On gives it")
 	}
@@ -402,9 +414,11 @@ func (cfg Config) withDefaults() Config {
 	return cfg
 }
 
-// namespaces name a site's namespaces in the run's pools.
+// namespaces name a site's namespaces in the run's pools, and in those with an
+// alignment.
 type namespaces struct {
 	site, meta, data string
+	aligned          map[string]uint64 // the Config's Alignments
 
 	mu sync.Mutex
 	// placed says where each pool a zone of the site's named is.
@@ -412,9 +426,31 @@ type namespaces struct {
 }
 
 // in returns the site's namespace, in the run's pool given, for the pool p of
-// a zone, or for role when p has no name.
+// a zone, or for role when p has no name. A pool with an alignment is in the
+// cluster's pool for that.
 func (n *namespaces) in(pool string, p meta.Pool, role string) meta.Pool {
-	return meta.Pool{Name: pool, NS: n.site + "." + cmp.Or(path.Join(p.Name, p.NS), role)}
+	if a, ok := n.aligned[p.Name]; ok {
+		pool = checkrun.AlignedPool(a)
+	}
+	return meta.Pool{Name: pool, NS: n.prefix(pool) + cmp.Or(path.Join(p.Name, p.NS), role)}
+}
+
+// prefix is what the site's namespaces in the pool begin with.
+func (n *namespaces) prefix(pool string) string {
+	if pool == n.meta || pool == n.data {
+		return n.site + "."
+	}
+	return checkrun.Namespace(cephtest.Run(), n.site+".")
+}
+
+// checkAligned fails the spec that aligns a pool the site does not have.
+func (n *namespaces) checkAligned() {
+	GinkgoHelper()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for name := range n.aligned {
+		Expect(maps.Keys(n.placed)).To(ContainElement(HaveField("Name", name)), "the Config's Alignments name a pool the site does not have")
+	}
 }
 
 // at is where the pool p is: the site's place for a name it has, and p itself
@@ -447,12 +483,15 @@ func (n *namespaces) at(p meta.Pool) meta.Pool {
 
 // there reports whether p is one of the site's places, or no pool.
 func (n *namespaces) there(p meta.Pool) bool {
-	return p.Name == NoPool.Name || n.runs(p) && strings.HasPrefix(p.NS, n.site+".")
+	return p.Name == NoPool.Name || n.shared(p) && strings.HasPrefix(p.NS, n.prefix(p.Name))
 }
 
-// runs reports whether p is in one of the run's pools, which every spec of the
-// run shares.
-func (n *namespaces) runs(p meta.Pool) bool { return p.Name == n.meta || p.Name == n.data }
+// shared reports whether p is in one of the run's pools, which every spec of
+// the run shares, or in one of the cluster's with an alignment.
+func (n *namespaces) shared(p meta.Pool) bool {
+	return p.Name == n.meta || p.Name == n.data ||
+		slices.ContainsFunc(checkrun.Alignments, func(a uint64) bool { return p.Name == checkrun.AlignedPool(a) })
+}
 
 // add makes p a pool of the site's, in the run's pool given, unless it is one.
 func (n *namespaces) add(p meta.Pool, in string) meta.Pool {
@@ -465,7 +504,7 @@ func (n *namespaces) add(p meta.Pool, in string) meta.Pool {
 	switch {
 	case n.there(p):
 		return p
-	case n.runs(p):
+	case n.shared(p):
 		Expect(p.NS).NotTo(BeEmpty(), "every spec of the run shares %s, so a site has only namespaces in it", p)
 		n.placed[p] = p
 	default:

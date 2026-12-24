@@ -26,6 +26,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
+	"github.com/jhoblitt/rgw-go/internal/testutil/checkrun"
 )
 
 // callLimit is how long one call may take on a cluster that answers in
@@ -66,7 +67,8 @@ type Cluster struct {
 
 	// places are the namespaces that go at the spec's end, as keys.
 	places sync.Map
-	// run are the run's pools, all that the run's client may write.
+	// run are all the pools that the run's client may write: the run's own,
+	// and the cluster's with an alignment.
 	run []string
 
 	mu    sync.Mutex
@@ -166,6 +168,9 @@ func New(ctx context.Context, cfg Config) *Cluster {
 		base:  context.WithoutCancel(ctx), place: cfg.Place, client: cfg.Client,
 		run:   []string{cephtest.RunPool(), cephtest.RunDataPool()},
 		pools: map[meta.Pool]radosclient.Pool{}, hooks: map[hookAt]*standing{},
+	}
+	for _, a := range checkrun.Alignments {
+		c.run = append(c.run, checkrun.AlignedPool(a))
 	}
 	if c.AtEnd == nil {
 		c.AtEnd = func(fn func()) {
