@@ -9,8 +9,10 @@ import (
 	"maps"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
+	"github.com/jhoblitt/rgw-go/internal/cksum"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/postpolicy"
@@ -64,6 +66,16 @@ type PostObject struct {
 	// judge, sent the settings the write takes. The form's fields are added to
 	// both.
 	AskedEncryption func(r *Request) (asked, sent map[string]string)
+	// Secure is rgw_transport_is_secure, for Encryption.Refusal.
+	Secure func(*Request) bool
+
+	ETag  string
+	Mtime time.Time
+	// VersionID is the id of the version written (ResponseVersionID), "" for
+	// none.
+	VersionID string
+	// Checksum is the checksum the store computed, nil for none.
+	Checksum *cksum.Cksum
 
 	form       *PostForm
 	fields     postpolicy.Env
@@ -75,7 +87,8 @@ type PostObject struct {
 	tags *tags.Set
 	// acl is set by Execute, once the requester is authorized.
 	acl acl.Policy
-	// minLen and maxLen are the policy's bounds on the file's length.
+	// minLen and maxLen are the policy's bounds on the file's length, compared
+	// signed, as radosgw's off_t fields are.
 	minLen, maxLen int64
 }
 
@@ -97,7 +110,8 @@ func (o *PostObject) OpMask() uint32 { return OpTypeWrite }
 // space around it, and whether the form has the field. The key the object is
 // stored under, which the policy was checked with, is r.Object.Name after
 // Init: a redirect or a Location takes it from there, since Field would trim
-// white space that the file's name put at its ends.
+// white space that the file's name put at its ends. Once Execute stores the
+// file, Field has formResponseFields alone.
 func (o *PostObject) Field(name string) (string, bool) {
 	v, ok := o.fields.Get(name)
 	return strings.Trim(v, cSpace), ok
@@ -494,13 +508,140 @@ func (o *PostObject) chooseACL(ctx context.Context, r *Request) error {
 	return nil
 }
 
-// Execute answers judgeStored's refusals. It stores nothing yet: a form none
-// of them refuses is answered NotImplemented.
+// Execute is judgeStored, then RGWPostObj::execute for one file
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4612-L4796 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4905-L5139 at v20.2.4):
+// the quota for the request's whole length, the request's Content-MD5, which
+// is the file's, the refusal of a write that is to be encrypted
+// (Encryption.Refusal), the form's checksum (checksumField), and the write of
+// the file, at VersionForWrite's instance. The store checks the quota again for
+// the file's own length, and the file is held to the policy's bounds as it is
+// read (postFile), so that one they refuse is not stored. The tag set is
+// stored whenever the form has a tagging field, one of no tags included.
+//
+// A system user's request is held to no quota here, as radosgw holds it to
+// none, but the store's own check has no such exemption until plan task WP-58,
+// so one into a bucket whose quota is full is still refused.
 func (o *PostObject) Execute(ctx context.Context, r *Request) error {
 	if err := o.judgeStored(ctx, r); err != nil {
 		return err
 	}
-	return fmt.Errorf("%w: POST object", ErrNotImplemented)
+	if !r.Identity.System {
+		if err := r.Env.Stats.CheckQuota(ctx, r.BucketRec, r.BucketRec.Info.Owner, r.ContentLength, 1); err != nil {
+			return err
+		}
+	}
+	sum, err := ContentMD5(r)
+	if err != nil {
+		return err
+	}
+	if refusal := o.encryption.Refusal(r, o.Secure); refusal != nil {
+		return refusal
+	}
+	release := r.Env.Zone.Release()
+	ck, body, err := ChecksumForPut(ChecksumInput{Field: o.checksumField(r), Body: o.file()}, release)
+	if err != nil {
+		return err
+	}
+	attrs := maps.Clone(o.attrs)
+	attrs[meta.AttrACL] = encodeAt(o.acl, release)
+	if o.tags != nil {
+		attrs[tags.Attr] = encodeAt(*o.tags, release)
+	}
+	o.dropFields(r)
+	key := writeKey(r)
+	res, err := r.Env.Objects.PutObject(ctx, r.BucketRec, key, body, PutParams{
+		Attrs: attrs, Size: -1, MaxSize: r.ContentLength, StorageClass: r.PostForm.StorageClass, Tag: r.ID, ContentMD5: sum, Checksum: ck,
+	})
+	if err != nil {
+		return err
+	}
+	o.ETag, o.Mtime, o.Checksum = res.ETag, res.Mtime, res.Checksum
+	o.VersionID = ResponseVersionID(r.BucketRec, key.Instance)
+	return nil
+}
+
+// formResponseFields are the fields the response is made of, which Field still
+// gives once Execute has begun to store the file.
+var formResponseFields = []string{"success_action_redirect", "success_action_status"}
+
+// dropFields lets go of the form's fields, all judged by now, but for
+// formResponseFields: the file is stored at the client's pace, and the fields
+// can hold as much as the form reader takes. What was cut from a field is
+// copied, since a short string keeps the whole field it was cut from.
+func (o *PostObject) dropFields(r *Request) {
+	var kept postpolicy.Env
+	for _, name := range formResponseFields {
+		if v, ok := o.Field(name); ok {
+			kept.Add(name, strings.Clone(v))
+		}
+	}
+	o.fields, o.form.Fields = kept, nil
+	o.encryption, r.CryptAttrs = Encryption{}, nil
+	r.Object.Name = strings.Clone(r.Object.Name)
+	r.PostForm.CannedACL = strings.Clone(r.PostForm.CannedACL)
+	r.PostForm.StorageClass = strings.Clone(r.PostForm.StorageClass)
+}
+
+// checksumField is the lookup of a checksum field: the form's, and otherwise
+// the request's header, since get_params copies the form's over the headers in
+// the environment radosgw reads both from
+// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3105-L3115 at v20.2.4).
+// A form signs for neither (postpolicy.Policy.Check), and either only holds
+// the file to a value or stores its checksum. The write keeps the value, which
+// is copied for the reason dropFields gives.
+func (o *PostObject) checksumField(r *Request) func(name string) (string, bool) {
+	return func(name string) (string, bool) {
+		if v, ok := o.Field(name); ok {
+			return strings.Clone(v), true
+		}
+		return HeaderValue(r.Header, name)
+	}
+}
+
+// file is the form's file, held to the policy's bounds.
+func (o *PostObject) file() io.Reader {
+	return &postFile{form: o.form, minLen: o.minLen, maxLen: o.maxLen}
+}
+
+// postFile reads a form's file as RGWPostObj::execute reads it: each read
+// that gives data is held to maxLen, so that no more than one read past it is
+// taken in, and the end of the file, once the parts after it are read
+// (PostForm.Drain), to minLen. An empty file is held to no maximum, a negative
+// one included.
+type postFile struct {
+	form           *PostForm
+	minLen, maxLen int64
+	n              int64
+	// end is the error that ended the file, io.EOF for a file that is whole.
+	end error
+}
+
+func (f *postFile) Read(p []byte) (int, error) {
+	if f.end != nil {
+		return 0, f.end
+	}
+	n, err := f.form.File.Read(p)
+	f.n += int64(n)
+	switch {
+	case n > 0 && f.n > f.maxLen:
+		err = fmt.Errorf("%w: a file over the policy's %d bytes", ErrEntityTooLarge, f.maxLen)
+	case errors.Is(err, io.EOF):
+		err = f.whole()
+	}
+	f.end = err
+	return n, err
+}
+
+// whole is io.EOF for a file that ended, or why it is not to be stored.
+func (f *postFile) whole() error {
+	if err := f.form.Drain(); err != nil {
+		return err
+	}
+	if f.n < f.minLen {
+		return fmt.Errorf("%w: a file of %d bytes, under the policy's %d", ErrEntityTooSmall, f.n, f.minLen)
+	}
+	return io.EOF
 }
 
 // Complete does nothing: the handler logs usage once the response is written.
