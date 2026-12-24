@@ -1,6 +1,7 @@
 package op
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/url"
@@ -158,6 +159,12 @@ type Request struct {
 	// checks whose tags cannot be read; nil bounds none. DeleteObjects, which
 	// makes a check for each key of its body, sets it.
 	TagWarnings *WarnLimit
+	// StatForTags, when set, reads the version whose tags a check of a delete
+	// evaluates, in place of the authorizer's own stat of the key. The
+	// authorizer calls it at most once a check, and only when a policy in play
+	// names an object's tag, so a delete that sets it, on the copy of the
+	// request it checks (deleteCheck), learns from the call that tags decide.
+	StatForTags func(context.Context) (*ObjectState, error)
 	// heads are the states the op read with PrefetchObject, whose Head Run
 	// gives back once the op is over (prefetchObject).
 	heads []*ObjectState

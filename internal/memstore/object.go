@@ -221,7 +221,8 @@ func cloneCksum(c *cksum.Cksum) *cksum.Cksum {
 // BUCKET_VERSIONED, the flag radosgw's delete takes its versioned branch on
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5850 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6462 at v20.2.4),
-// is refused, and so is an Expect. The conditions are checked as Tentacle's
+// is refused, and so is an Expect of an object that exists; one that found none
+// refuses any object there. The conditions are checked as Tentacle's
 // Delete::delete_obj checks them, on both releases
 // (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6609-L6671 at v20.2.4):
 // the mtime must not be after UnmodifiedSince, the size must equal
@@ -233,7 +234,7 @@ func (s *Store) DeleteObject(_ context.Context, rec *op.BucketRecord, key meta.O
 	switch {
 	case rec.Info.Versioned():
 		return nil, fmt.Errorf("%w: a versioned delete in bucket %s", op.ErrNotImplemented, rec.Info.Bucket.Name)
-	case p.Expect != nil:
+	case p.Expect != nil && p.Expect.Exists:
 		return nil, fmt.Errorf("%w: a delete's expected state", op.ErrNotImplemented)
 	}
 	s.mu.Lock()
@@ -246,6 +247,9 @@ func (s *Store) DeleteObject(_ context.Context, rec *op.BucketRecord, key meta.O
 	o, ok := b.objects[k]
 	if !ok {
 		return nil, fmt.Errorf("object %s: %w", key.Name, op.ErrNoSuchKey)
+	}
+	if p.Expect != nil {
+		return nil, fmt.Errorf("object %s, where none was expected: %w", key.Name, op.ErrConcurrentModification)
 	}
 	if !deleteAllowed(&o.state, p) {
 		return nil, fmt.Errorf("object %s: %w", key.Name, op.ErrPreconditionFailed)

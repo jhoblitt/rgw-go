@@ -300,6 +300,7 @@ var _ = Describe("a delete naming no version of a key with versions, on a bucket
 						Entry("another mtime", func() op.DeleteParams { return op.DeleteParams{IfMatchLastModified: written.Add(-time.Second)} }, op.ErrPreconditionFailed),
 						Entry("unmodified since before it", func() op.DeleteParams { return op.DeleteParams{UnmodifiedSince: written.Add(-time.Second)} }, op.ErrPreconditionFailed),
 						Entry("another RADOS version", func() op.DeleteParams { return op.DeleteParams{AssertEpoch: head().Version + 1} }, op.ErrConcurrentModification),
+						Entry("no version", func() op.DeleteParams { return op.DeleteParams{Expect: &op.ObjectState{}} }, op.ErrConcurrentModification),
 					)
 
 					DescribeTable("checks conditions on the head when there is no null version, as radosgw does",
@@ -318,6 +319,7 @@ var _ = Describe("a delete naming no version of a key with versions, on a bucket
 						Entry("the ETag of the version current", op.DeleteParams{IfMatch: md5hex(bytes.Repeat([]byte("d"), 6<<20))}, op.ErrPreconditionFailed),
 						Entry("its size", op.DeleteParams{IfMatchSize: new(uint64(6 << 20))}, op.ErrPreconditionFailed),
 						Entry("any ETag", op.DeleteParams{IfMatch: "*"}, nil),
+						Entry("no version", op.DeleteParams{Expect: &op.ObjectState{}}, nil),
 					)
 
 					// Lifecycle names a version it expires, so only a current null

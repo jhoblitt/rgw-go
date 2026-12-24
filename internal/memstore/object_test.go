@@ -248,7 +248,7 @@ var _ = Describe("objects", func() {
 		versioned := *rec
 		versioned.Info.Flags |= meta.BucketVersioned
 		Expect(store.DeleteObject(ctx, &versioned, key, op.DeleteParams{})).Error().To(MatchError(op.ErrNotImplemented), "BUCKET_VERSIONED")
-		Expect(store.DeleteObject(ctx, rec, key, op.DeleteParams{Expect: &op.ObjectState{}})).Error().To(MatchError(op.ErrNotImplemented), "Expect")
+		Expect(store.DeleteObject(ctx, rec, key, op.DeleteParams{Expect: &op.ObjectState{Exists: true}})).Error().To(MatchError(op.ErrNotImplemented), "Expect")
 		st, err := store.StatObject(ctx, rec, key)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(st.Exists).To(BeTrue(), "k after both refusals")

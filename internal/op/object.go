@@ -285,8 +285,10 @@ type DeleteParams struct {
 	// dropped, or another replay kept for its lock, answers
 	// ErrConcurrentModification while a retention or legal hold holds the data
 	// kept, and success otherwise. The delete runs
-	// its own replay whatever SkipOLHUpdate says. The unversioned delete and
-	// memstore answer ErrNotImplemented for it.
+	// its own replay whatever SkipOLHUpdate says. The unversioned delete takes
+	// an Expect that found no version alone, which refuses the removal of any
+	// it finds, with ErrConcurrentModification: AssertEpoch holds it to one
+	// that exists, for which it answers ErrNotImplemented.
 	Expect *ObjectState
 }
 

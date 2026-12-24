@@ -262,8 +262,9 @@ func (e *Evaluator) tagAdder(ctx context.Context, r *op.Request, a policy.Action
 
 // objectFor is the object whose tags a check adds: obj, the head the object
 // op loaded, except for ListParts, whose loaded head is the upload's meta
-// object and which reads the object under the upload's key; for a bucket
-// check, r.ObjState when it is the key's, and otherwise a stat of the key.
+// object and which reads the object under the upload's key; for a delete that
+// sets r.StatForTags, the version that reads; for any other bucket check,
+// r.ObjState when it is the key's, and otherwise a stat of the key.
 // A missing object, whether the stat reports it or fails with NoSuchKey, is a
 // state that does not exist; any other failure is an error.
 func (e *Evaluator) objectFor(ctx context.Context, r *op.Request, a policy.Action, rec *op.BucketRecord,
@@ -275,13 +276,17 @@ func (e *Evaluator) objectFor(ctx context.Context, r *op.Request, a policy.Actio
 	if key.Name == "" {
 		return nil, nil
 	}
-	if f == formBucket && r.ObjState != nil && loadedFor(r.ObjState, key) {
+	stat := r.StatForTags
+	switch {
+	case stat != nil:
+	case f == formBucket && r.ObjState != nil && loadedFor(r.ObjState, key):
 		return r.ObjState, nil
-	}
-	if r.Env == nil || r.Env.Objects == nil {
+	case r.Env == nil || r.Env.Objects == nil:
 		return nil, errors.New("no object store")
+	default:
+		stat = func(ctx context.Context) (*op.ObjectState, error) { return r.Env.Objects.StatObject(ctx, rec, key) }
 	}
-	st, err := r.Env.Objects.StatObject(ctx, rec, key)
+	st, err := stat(ctx)
 	switch {
 	case errors.Is(err, op.ErrNoSuchKey):
 		slog.DebugContext(ctx, "no object to read tags from", slog.String("key", key.Name))

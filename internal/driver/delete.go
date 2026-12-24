@@ -41,10 +41,11 @@ import (
 // so the OSD refuses the removal of a head written since the caller read it
 // at that version (removeHeadFlagged).
 //
-// p.Expect is refused on that path before anything is read, and
-// p.AssertEpoch on the versioned branch. On that branch every removal the
-// delete makes, its own replay's, a relist's and its check's, shares one
-// backoff deadline (removalDeadline).
+// On that path a p.Expect of a version that exists is refused before anything
+// is read, and one that found none refuses the removal of any the head holds.
+// p.AssertEpoch is refused on the versioned branch. On that branch every
+// removal the delete makes, its own replay's, a relist's and its check's,
+// shares one backoff deadline (removalDeadline).
 func (s *Store) DeleteObject(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, p op.DeleteParams) (*op.DeleteObjectResult, error) {
 	return s.deleteObject(ctx, rec, key, p, nil)
 }
@@ -60,7 +61,7 @@ func (s *Store) deleteObject(ctx context.Context, rec *op.BucketRecord, key meta
 	if meta.AliasedInstance(key.Instance) {
 		return nil, fmt.Errorf("%w: %s names no version: its id holds an underscore", op.ErrNoSuchKey, versionName(rec, key))
 	}
-	if p.Expect != nil && !rec.Info.Versioned() {
+	if p.Expect != nil && p.Expect.Exists && !rec.Info.Versioned() {
 		return nil, fmt.Errorf("%w: a delete's expected state", op.ErrNotImplemented)
 	}
 	if rec.Info.Versioned() {
@@ -81,6 +82,9 @@ func (s *Store) deleteObject(ctx context.Context, rec *op.BucketRecord, key meta
 	}
 	if !st.Exists {
 		return nil, fmt.Errorf("object %s: %w", key.Name, op.ErrNoSuchKey) // https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5983-L5992
+	}
+	if p.Expect != nil {
+		return nil, errVersionWritten(rec, key)
 	}
 	w := radosclient.NewWriteOp()
 	if p.AssertEpoch != 0 {
@@ -103,6 +107,12 @@ func (s *Store) deleteObject(ctx context.Context, rec *op.BucketRecord, key meta
 	return &op.DeleteObjectResult{}, nil
 }
 
+// errVersionWritten refuses the unversioned delete of a version its caller
+// read as none (op.DeleteParams.Expect).
+func errVersionWritten(rec *op.BucketRecord, key meta.ObjKey) error {
+	return fmt.Errorf("%w: %s was read as none, and holds data", op.ErrConcurrentModification, versionName(rec, key))
+}
+
 // deleteUnderOLH is the unversioned path for key, named without a version or
 // as null, whose head as read, st, is an OLH head: what a radosgw's write
 // naming a versionId leaves on a bucket whose versioning was never enabled
@@ -122,9 +132,9 @@ func (s *Store) deleteObject(ctx context.Context, rec *op.BucketRecord, key meta
 // is op.ErrVersioningSet with nothing written: the caller's checks were made
 // for an unversioned delete.
 //
-// The conditions, p.AssertEpoch among them, are checked on st, as radosgw
-// checks them on the head it reads without following the OLH, and the data's
-// removal is held to st by its write tag. A null version another delete
+// The conditions, p.AssertEpoch and p.Expect among them, are checked on st, as
+// radosgw checks them on the head it reads without following the OLH, and the
+// data's removal is held to st by its write tag. A null version another delete
 // removed meanwhile is a success.
 func (s *Store) deleteUnderOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, st *op.ObjectState, p op.DeleteParams) (*op.DeleteObjectResult, error) {
 	rec, err := s.GetBucketInstanceUncached(ctx, rec.Info.Bucket)
@@ -136,6 +146,9 @@ func (s *Store) deleteUnderOLH(ctx context.Context, rec *op.BucketRecord, key me
 	}
 	if p.AssertEpoch != 0 && p.AssertEpoch != st.Epoch {
 		return nil, fmt.Errorf("%w: the head of %s is not at the version asserted", op.ErrConcurrentModification, key.Name)
+	}
+	if p.Expect != nil && storesNull(st) {
+		return nil, errVersionWritten(rec, key)
 	}
 	if cerr := s.deleteConditions(radosclient.NewWriteOp(), st, p); cerr != nil {
 		return nil, cerr

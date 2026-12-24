@@ -134,6 +134,30 @@ var _ = Describe("a delete of the null version of a key with versions on a bucke
 		})
 	}
 
+	It("refuses, held to no null version, one written since, and removes nothing where there is none", func(ctx SpecContext) {
+		held := func() error {
+			_, err := store.DeleteObject(ctx, rec, meta.ObjKey{Name: "k"}, op.DeleteParams{Expect: &op.ObjectState{}})
+			return err
+		}
+		null := randBytes(5 << 20)
+		expectNull := func() {
+			GinkgoHelper()
+			status, body := vCall(ctx, radosgw, http.MethodGet, versionPath(bucket, "k", meta.NullInstance))
+			Expect(status).To(Equal(http.StatusOK))
+			Expect(md5Hex(body)).To(Equal(md5Hex(null)))
+		}
+		Expect(held()).To(MatchError(op.ErrNoSuchKey))
+		putAtVersion(ctx, radosgw, bucket, "k", "", null)
+		Expect(held()).To(MatchError(op.ErrConcurrentModification), "a plain object")
+		expectNull()
+		putAtVersion(ctx, radosgw, bucket, "k", "v1", v1)
+		Expect(held()).To(MatchError(op.ErrConcurrentModification), "the null version below v1")
+		expectNull()
+		remove(ctx)
+		Expect(held()).To(Succeed())
+		expectVersions(ctx, listedData("k", "v1", true, v1))
+	})
+
 	// docs/ceph-upstream-bugs.md, "radosgw answers 404 to a write naming
 	// versionId=null over a key with no null version".
 	It("has no null version to remove where radosgw answers its write at null 404, over a named version alone", func(ctx SpecContext) {

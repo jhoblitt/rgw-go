@@ -246,6 +246,23 @@ var _ = Describe("the object-lock check of DeleteObject and DeleteObjects", func
 			expectForbidden(err)
 			Expect(f.stat(ctx, "small").Exists).To(BeTrue())
 		})
+		DescribeTable("re-checks a removal that found an object where the check read none, against the lock it came with",
+			func(ctx SpecContext, viaMulti bool) {
+				f.env.Objects = &lockOnFirstDelete{ObjectStore: f.store, lock: func(ctx context.Context) {
+					f.put(ctx, "late", []byte("x"))
+					lock(ctx, "late", "", time.Time{}, "ON")
+				}}
+				if viaMulti {
+					Expect(multi(ctx, f.alice, false, meta.ObjKey{Name: "late"})["late"]).To(MatchError(op.ErrAccessDenied))
+				} else {
+					_, err := del(ctx, f.alice, meta.ObjKey{Name: "late"}, false)
+					expectForbidden(err)
+				}
+				Expect(f.stat(ctx, "late").Exists).To(BeTrue())
+			},
+			Entry("DeleteObject", false),
+			Entry("DeleteObjects", true),
+		)
 		It("passes a version that does not exist unchecked, radosgw's 204", func(ctx SpecContext) {
 			_, err := del(ctx, f.alice, small("v1"), false)
 			Expect(err).NotTo(HaveOccurred())
