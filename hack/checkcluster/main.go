@@ -2,6 +2,8 @@
 // other runs may share, and keeps the clusters a host shares.
 //
 //	make check-cluster RELEASE=squid|tentacle [PKGS="./internal/s3 ./internal/cls/..."] [FOCUS=regexp] [PROCS=4]
+//	make check-cluster-build [PKGS=...]
+//	make check-cluster-run RELEASE=squid|tentacle [PKGS=...] [FOCUS=regexp] [PROCS=4]
 //	make cluster-shared RELEASE=squid|tentacle [REPLACE=true]
 //
 // checkcluster run compiles the packages whose specs carry
@@ -11,6 +13,10 @@
 // spec keeps to namespaces of its own in them. The run removes its pools and
 // its client when it ends, and what runs over three hours old left behind
 // when it starts.
+//
+// checkcluster build compiles the packages, the runner and Ginkgo into
+// hack/checkcluster/out/bin/, and run --built runs them in place of compiling.
+// It refuses a build of other sources, or one without a package it is to run.
 //
 // It fails without a cluster and never skips. The cluster is the one
 // RGW_GO_CLUSTER names, or else the shared one if the checkout is attached to

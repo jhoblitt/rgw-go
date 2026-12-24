@@ -4,15 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"maps"
-	"os"
-	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/onsi/ginkgo/v2/types"
@@ -35,7 +32,7 @@ const (
 // runOptions are the run command's.
 type runOptions struct {
 	release  string
-	tags     string
+	prebuilt bool // run the checkout's build, and compile nothing
 	focus    string
 	procs    int
 	timeout  time.Duration
@@ -45,11 +42,9 @@ type runOptions struct {
 // runner is one run of the specs.
 type runner struct {
 	runOptions
-	root   string // the checkout
-	out    string // where the run's results go
-	site   site
-	stdout io.Writer
-	stderr io.Writer
+	checkout
+	out  string // where the run's results go
+	site site
 
 	name    string
 	seconds map[string]float64
@@ -63,47 +58,10 @@ func (r *runner) phase(name string, f func() error) error {
 	return err
 }
 
-// command is a child in a process group of its own, which ctx's end
-// interrupts, so that a spec's cleanup still runs, and then kills.
-func (r *runner) command(ctx context.Context, env []string, name string, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, name, args...) //nolint:gosec // the go command, on the checkout's own packages
-	cmd.Dir, cmd.Stdout, cmd.Stderr = r.root, r.stdout, r.stderr
-	cmd.Env = append(os.Environ(), env...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGINT) }
-	cmd.WaitDelay = stopLimit
-	return cmd
-}
-
-// compile builds the packages' test binaries, each into its package's
-// directory, where Ginkgo runs it and its specs find their testdata.
-func (r *runner) compile(ctx context.Context, pkgs []string) (binaries []string, err error) {
-	dir, err := os.MkdirTemp(r.out, "bin")
-	if err != nil {
-		return nil, fmt.Errorf("compiling the specs: %w", err)
-	}
-	defer func() { err = errors.Join(err, os.RemoveAll(dir)) }()
-	args := []string{"test", "-c", "-race", "-vet=off", "-tags=" + r.tags, "-o", dir + string(filepath.Separator)}
-	for _, p := range pkgs {
-		args = append(args, "./"+p)
-	}
-	if err := r.command(ctx, nil, "go", args...).Run(); err != nil {
-		return nil, fmt.Errorf("compiling the specs: %w", err)
-	}
-	for _, p := range pkgs {
-		to := filepath.Join(r.root, p, r.name+".test")
-		if err := os.Rename(filepath.Join(dir, filepath.Base(p)+".test"), to); err != nil {
-			return binaries, fmt.Errorf("compiling %s: %w", p, err)
-		}
-		binaries = append(binaries, to)
-	}
-	return binaries, nil
-}
-
-// ginkgo runs the binaries' specs, leaving its report in the run's results.
-func (r *runner) ginkgo(ctx context.Context, conf string, binaries []string) error {
+// ginkgo runs b's specs, leaving its report in the run's results.
+func (r *runner) ginkgo(ctx context.Context, conf string, b binaries) error {
 	args := []string{
-		"run", "github.com/onsi/ginkgo/v2/ginkgo", "run", "--procs=" + strconv.Itoa(r.procs), "--keep-going", "--no-color",
+		"run", "--procs=" + strconv.Itoa(r.procs), "--keep-going", "--no-color",
 		"--timeout=" + r.timeout.String(), "--label-filter=" + checkrun.Filter(r.release), "--silence-skips",
 		"--output-dir=" + r.out, "--json-report=" + specrun.ReportFile,
 	}
@@ -111,32 +69,26 @@ func (r *runner) ginkgo(ctx context.Context, conf string, binaries []string) err
 		args = append(args, "--focus="+r.focus)
 	}
 	env := []string{checkrun.ConfEnv + "=" + conf, checkrun.RunEnv + "=" + r.name}
-	return r.command(ctx, env, "go", append(args, binaries...)...).Run()
+	args = slices.Concat(b.ginkgo[1:], args, b.specs)
+	return r.command(ctx, env, b.ginkgo[0], args...)
 }
 
 // run runs the specs. Its error says which of three things went wrong: the
 // run could not start, the cluster broke, or specs failed.
 func (r *runner) run(ctx context.Context) (err error) {
 	start := time.Now()
-	all, err := clusterPackages(r.root)
+	pkgs, err := r.packages(ctx, r.patterns)
 	if err != nil {
 		return err
 	}
-	pkgs, none, err := pick(all, r.patterns)
-	if err != nil {
-		return err
-	}
-	if len(none) > 0 {
-		slog.InfoContext(ctx, "no spec here needs a cluster", slog.Any("packages", none))
-	}
-	var binaries []string
-	defer func() {
-		for _, b := range binaries {
-			err = errors.Join(err, os.Remove(b))
-		}
-	}()
+	var b binaries
+	defer func() { err = errors.Join(err, b.remove()) }()
 	err = r.phase("compile", func() (err error) {
-		binaries, err = r.compile(ctx, pkgs)
+		if r.prebuilt {
+			b, err = r.built(ctx, r.out, r.name, pkgs)
+		} else {
+			b, err = r.fresh(ctx, r.out, r.name, pkgs)
+		}
 		return err
 	})
 	if err != nil {
@@ -196,7 +148,7 @@ func (r *runner) run(ctx context.Context) (err error) {
 	}
 
 	specs := r.phase("specs", func() error {
-		return watched(ctx, watchEvery, c.look, func(ctx context.Context) error { return r.ginkgo(ctx, conf, binaries) })
+		return watched(ctx, watchEvery, c.look, func(ctx context.Context) error { return r.ginkgo(ctx, conf, b) })
 	})
 	switch {
 	case ctx.Err() != nil:

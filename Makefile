@@ -338,6 +338,19 @@ check-cluster: need-release ## Run the RELEASE's cluster specs, or those of PKGS
 	$(CGO_RUN_RELEASE) go run "-tags=$(GO_TAGS)" ./hack/checkcluster run --release $(RELEASE) --tags "$(SPEC_TAGS)" \
 	  --procs $(PROCS) $(if $(FOCUS),--focus '$(FOCUS)') $(PKGS)
 
+# check-cluster in two, for a host that lets one build run at a time: the
+# first compiles, under the host's lock, and the second waits for the cluster
+# and runs the specs, outside it. One build serves both releases.
+.PHONY: check-cluster-build
+check-cluster-build: ## Compile the cluster specs of PKGS for check-cluster-run, on either release
+	go run "-tags=$(GO_TAGS)" ./hack/checkcluster build --tags "$(SPEC_TAGS)" $(PKGS)
+
+.PHONY: check-cluster-run
+check-cluster-run: need-release ## Run what check-cluster-build compiled, as check-cluster does, and compile nothing
+	@test -x hack/checkcluster/out/bin/checkcluster || { echo "make check-cluster-build first" >&2; exit 1; }
+	hack/checkcluster/out/bin/checkcluster run --built --release $(RELEASE) --tags "$(SPEC_TAGS)" \
+	  --procs $(PROCS) $(if $(FOCUS),--focus '$(FOCUS)') $(PKGS)
+
 .PHONY: cluster-shared
 cluster-shared: need-release ## Attach this checkout to the host's shared RELEASE cluster, starting it when none is sound (REPLACE=true: a new one)
 	ROOKET=$(ROOKET_BIN) RGW_GO_OSD_DISK=$(or $(CLUSTER_DISK),memory) RGW_GO_OSD_DISK_GB=$(CLUSTER_DISK_GB) \

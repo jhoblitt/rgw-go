@@ -56,7 +56,24 @@ func newRootCmd(stdin io.Reader, stdout, stderr io.Writer) *cobra.Command {
 	pf.String("log-level", "info", "log level: debug, info, warn, or error (CHECKCLUSTER_LOG_LEVEL)")
 	pf.String("log-format", "text", "log format: json or text (CHECKCLUSTER_LOG_FORMAT)")
 	pf.String("release", "", "the cluster's release: "+strings.Join(checkrun.Releases, " or "))
-	cmd.AddCommand(newRunCmd(v), newSharedCmd(v))
+	cmd.AddCommand(newBuildCmd(v), newRunCmd(v), newSharedCmd(v))
+	return cmd
+}
+
+func newBuildCmd(v *viper.Viper) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "build --tags TAGS [PACKAGE...]",
+		Short: "Compile what run --built needs, for either release",
+		RunE: func(cmd *cobra.Command, patterns []string) error {
+			root, err := findRoot()
+			if err != nil {
+				return err
+			}
+			c := checkout{root: root, tags: v.GetString("tags"), stdout: cmd.OutOrStdout(), stderr: cmd.ErrOrStderr()}
+			return c.build(cmd.Context(), patterns)
+		},
+	}
+	cmd.Flags().String("tags", "", "the build tags of the specs")
 	return cmd
 }
 
@@ -87,9 +104,10 @@ func newRunCmd(v *viper.Viper) *cobra.Command {
 			}
 			defer done()
 			r := &runner{
-				release: release, tags: v.GetString("tags"), focus: v.GetString("focus"), procs: v.GetInt("procs"),
+				release: release, prebuilt: v.GetBool("built"), focus: v.GetString("focus"), procs: v.GetInt("procs"),
 				timeout: v.GetDuration("timeout"), patterns: patterns,
-				root: root, out: out, site: st, stdout: cmd.OutOrStdout(), stderr: cmd.ErrOrStderr(),
+				root: root, tags: v.GetString("tags"), stdout: cmd.OutOrStdout(), stderr: cmd.ErrOrStderr(),
+				out: out, site: st,
 				name: checkrun.NewRun(time.Now()), seconds: map[string]float64{},
 			}
 			return r.run(ctx)
@@ -97,6 +115,7 @@ func newRunCmd(v *viper.Viper) *cobra.Command {
 	}
 	f := cmd.Flags()
 	f.String("tags", "", "the build tags of the specs")
+	f.Bool("built", false, "compile nothing, and run what checkcluster build compiled from these sources")
 	f.String("focus", "", "run only the specs whose text matches this regular expression")
 	f.Int("procs", 4, "the spec processes to run at once, each a slot of the cluster's "+strconv.Itoa(Slots))
 	f.Duration("timeout", time.Hour, "how long the specs may take")
@@ -134,13 +153,20 @@ func target(v *viper.Viper) (release, root string, err error) {
 	if !slices.Contains(checkrun.Releases, release) {
 		return "", "", fmt.Errorf("--release is %s, not %q", strings.Join(checkrun.Releases, " or "), release)
 	}
-	if root, err = os.Getwd(); err != nil {
-		return "", "", fmt.Errorf("finding the checkout: %w", err)
+	root, err = findRoot()
+	return release, root, err
+}
+
+// findRoot is the checkout the command runs in.
+func findRoot() (string, error) {
+	root, err := os.Getwd()
+	if err != nil {
+		return "", fmt.Errorf("finding the checkout: %w", err)
 	}
 	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
-		return "", "", fmt.Errorf("run it from the repository's root: %w", err)
+		return "", fmt.Errorf("run it from the repository's root: %w", err)
 	}
-	return release, root, nil
+	return root, nil
 }
 
 // findSite returns the cluster to run on: the one RGW_GO_CLUSTER names, or

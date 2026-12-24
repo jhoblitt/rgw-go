@@ -52,6 +52,17 @@ func Share(ctx context.Context, root string, replace bool, drain time.Duration, 
 	}.share(ctx)
 }
 
+// Build compiles what the packages' runs need.
+func Build(ctx context.Context, root, tags string, patterns ...string) error {
+	return checkout{root: root, tags: tags, stdout: io.Discard, stderr: io.Discard}.build(ctx, patterns)
+}
+
+// Built gives a run the build's binaries, and what removes them.
+func Built(ctx context.Context, root, tags, out, name string, pkgs ...string) (specs []string, remove func() error, err error) {
+	b, err := checkout{root: root, tags: tags}.built(ctx, out, name, pkgs)
+	return b.specs, b.remove, err
+}
+
 // Remedy is what a run says of a broken cluster of this name.
 func Remedy(name, release string) string { return site{Name: name}.remedy(release) }
 

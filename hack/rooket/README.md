@@ -212,6 +212,13 @@ names. Without one it fails; it never skips a spec and reads no other
 for them in the order they came. A run that fails says which it was: the cluster
 broke, or the specs failed on a sound one.
 
+`make check-cluster` compiles first, and may then wait for other runs. On a
+host where builds take a lock, run it in two parts: under the lock `make
+check-cluster-build PKGS=<packages>`, which compiles for both releases, and
+outside it `make check-cluster-run RELEASE=<release> PKGS=<packages>`, which
+compiles nothing. The second part fails when a source changed since the first,
+or when a package it is to run was not in it.
+
 What needs more than a namespace stays in `make integration`, on a cluster of
 its own: a spec that reads the populated data, runs `radosgw-admin`, or
 changes a setting of the cluster.

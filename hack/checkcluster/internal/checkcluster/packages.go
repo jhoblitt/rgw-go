@@ -15,20 +15,27 @@ import (
 // marker is how a spec's file names the label that puts it in a run.
 var marker = []byte("cephtest.CheckCluster")
 
+// walk visits the files under root that may be of a Go package.
+func walk(root string, visit func(p string) error) error {
+	return filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() {
+			return visit(p)
+		}
+		if n := d.Name(); p != root && (n == "testdata" || n == "out" || n[0] == '.' || n[0] == '_') {
+			return filepath.SkipDir
+		}
+		return nil
+	})
+}
+
 // clusterPackages returns the directories under root, from it, whose test
 // files hold a spec of make check-cluster's.
 func clusterPackages(root string) ([]string, error) {
 	var dirs []string
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			if n := d.Name(); p != root && (n == "testdata" || n == "out" || n[0] == '.' || n[0] == '_') {
-				return filepath.SkipDir
-			}
-			return nil
-		}
+	err := walk(root, func(p string) error {
 		dir := filepath.ToSlash(filepath.Dir(p))
 		if !strings.HasSuffix(p, "_test.go") || (len(dirs) > 0 && dirs[len(dirs)-1] == dir) {
 			return nil
