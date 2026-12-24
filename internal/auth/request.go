@@ -30,10 +30,13 @@ var (
 		"response-content-type": true, "response-content-language": true, "response-expires": true,
 		"response-cache-control": true, "response-content-disposition": true, "response-content-encoding": true,
 	}
-	// adminSubResources are the names of which only the first a query
-	// carries is filed, with an empty value
+	// adminSubResources are the names of which append files only the first a
+	// query carries, with an empty value
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_common.cc#L962-L975 at v19.2.6,
 	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L975-L988 at v20.2.4).
+	// parseQuery files policy as well, wherever it stands: SigV2 signs it,
+	// alone of the nine, and the S3 and the admin dispatch read it wherever
+	// it stands (docs/differences.md).
 	adminSubResources = map[string]bool{
 		"subuser": true, "key": true, "caps": true, "index": true, "policy": true, "quota": true,
 		"list": true, "object": true, "sync": true,
@@ -67,7 +70,8 @@ func newRequestView(req *http.Request) *requestView {
 
 // parseQuery is RGWHTTPArgs::parse and append
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_common.cc#L848-L975 at v19.2.6,
-// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L861-L988 at v20.2.4).
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L861-L988 at v20.2.4),
+// but for where policy is filed (adminSubResources).
 // Each '&'-separated piece is url-decoded as query text before it is split
 // at its first '=', so an escaped '=' splits too. A name containing
 // "X-Amz-" is lower-cased; the last of a repeated name wins.
@@ -89,7 +93,7 @@ func (rv *requestView) parseQuery() {
 		switch {
 		case subResources[name]:
 			rv.subres[name] = val
-		case adminSubResources[name] && !adminAdded:
+		case adminSubResources[name] && (!adminAdded || name == "policy"):
 			rv.subres[name] = ""
 			adminAdded = true
 		}

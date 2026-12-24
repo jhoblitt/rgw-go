@@ -40744,27 +40744,21 @@ Every new entry adds its row to this table, in document order.
   docs/differences.md). Its SigV4 canonical query is sorted by encoded key
   (`canonicalQueryV4`, `internal/auth/sigv4.go`), so one signature covers
   every order of one set and every order of it now chooses one operation.
-  Its SigV2 canonical resource is neither sorted nor complete: the
-  verifier's own parser still files the first admin sub-resource alone
-  (`parseQuery`, `internal/auth/request.go`) and of the nine only `policy`
-  is in the signed list, so the signature constrains one bit about the
-  nine — whether `policy` stands first — while the dispatch reads the set.
-  What that leaves true meanwhile: under SigV4 the operation follows the
-  set the signature covers, since rgw-go's router refuses with 400 every
-  query the canonical query and the argument parser can read differently
+  What that leaves true: under SigV4 the operation follows the set the
+  signature covers, since rgw-go's router refuses with 400 every query the
+  canonical query and the argument parser can read differently
   ("[radosgw's SigV4 canonical query and its argument parser split and decode a query token in opposite orders](#radosgws-sigv4-canonical-query-and-its-argument-parser-split-and-decode-a-query-token-in-opposite-orders)"),
-  ahead of both; under SigV2 it follows
-  a set the signature does not cover, in the two windows
-  "[radosgw's SigV2 canonical resource leaves out policy when another admin
-  sub-resource precedes it](#radosgws-sigv2-canonical-resource-leaves-out-policy-when-another-admin-sub-resource-precedes-it)"
-  records — one new read-only operation for a signature naming no admin
-  sub-resource, and every selecting name of the method, writes among them,
-  for a signature naming `?policy`. Task F25, which makes `parseQuery` file
-  `policy` wherever the query names it, closes the first and not the
-  second. No cap pair is crossed in
-  either, and no documented request produces a signature of the
+  ahead of both. Under SigV2 it follows a set of which the signature covers
+  one bit, whether the query names `policy`, the one name of the nine the
+  signed list holds: a signature naming no admin sub-resource covers every
+  set of the other eight, and one naming `?policy` covers `policy` beside
+  any of them, so it reaches every selecting name of the method, writes
+  among them, where radosgw serves the method's default operation. No cap
+  pair is crossed, and no documented request produces a signature of the
   second kind. That stays, since rgw-go takes a SigV2 admin request as
-  radosgw does (the owner's decision FD-10).
+  radosgw does (the owner's decision FD-10; docs/differences.md, "An admin
+  request's op is chosen from the set of admin sub-resource names its query
+  holds, never from their order").
 - **Upstream:** pending.
 - **Found:** the adversarial sweep of authentication, 2026-11-21. Seen on
   rgw-go's admin handler over its in-memory store on both releases;
@@ -40773,7 +40767,7 @@ Every new entry adds its row to this table, in document order.
 ## radosgw's SigV2 canonical resource leaves out policy when another admin sub-resource precedes it
 
 - **Kind:** defect, possibly security-relevant (what a signature covers).
-  Unreproduced: derived from the source.
+  Reproduced on v19.2.7 and v20.2.4 clusters, for a GET of the policy.
 - **Evidence:** paths are under `src/rgw/`; each pair of links is
   v19.2.7's, then v20.2.4's.
   - `policy` is in `signed_subresources`
@@ -40797,53 +40791,38 @@ Every new entry adds its row to this table, in document order.
     [rgw_rest_s3.h:731-733](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.h#L731-L733)).
   - So the canonical resource and the handler read two maps that disagree
     about `policy` for such a query.
+  - A write is reached the same way. A bucket PUT is PutBucketPolicy when
+    `is_policy_op` holds and CreateBucket when nothing chooses another
+    operation
+    ([rgw_rest_s3.cc:4748-4769](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L4748-L4769),
+    [rgw_rest_s3.cc:5264-5285](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L5264-L5285)),
+    so a signature for CreateBucket, `PUT /b`, also verifies for
+    `PUT /b?key&policy`, and whoever holds it can write the bucket's policy
+    as the user who signed it. Derived from the source, not reproduced.
+  - s3-tests' `test_sigv2_policy_behind_admin_subresource` reads a bucket's
+    policy behind each of the other eight names, header-signed and presigned.
+    On both clusters, on 2026-12-24, radosgw answered 200 with the policy to
+    every signature over the bucket alone, and 403 SignatureDoesNotMatch to
+    every one that names `policy`, which is what botocore's SigV2 signer
+    makes.
 - **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** reproduces it, and since F24 it has two readers on the far
-  side of the disagreement, not one. Its verifier's parser files the first
-  admin sub-resource alone (`parseQuery`, `internal/auth/request.go`) and
-  `canonicalResourceV2` writes what the parser filed
-  (`internal/auth/sigv2.go`), while the S3 dispatch tests the argument
-  (`internal/s3/dispatch.go`) and the admin dispatch now chooses its
-  operation from the whole set of the nine the query holds (`opName` and
-  `pick`, `internal/admin/dispatch.go`; docs/differences.md, "An admin
-  request's op is chosen from the set of admin sub-resource names its query
-  holds, never from their order"). A SigV2 signature therefore constrains
-  one bit about the nine, whether `policy` stands first, which leaves two
-  windows on the admin side:
-  - A signature naming no admin sub-resource admits exactly one new
-    operation, the policy get on `GET /admin/bucket` through
-    `?key&policy`. Every other operation it reaches was already reachable
-    under it, or the query is refused.
-    The policy get and the bucket info check the same cap pair, `buckets`
-    read (`routeCaps`, `internal/admin/dispatch.go`), and neither writes.
-  - A signature naming `?policy` admits every selecting name of its
-    method, where before the operation was forced to the method's
-    default, because `policy` selects for nothing but a bucket GET. Those
-    operations include writes: the subuser, key, caps and quota
-    operations of the user routes, the bucket quota set, the object
-    removal, and the account quota set at Tentacle. Every one shares its
-    route's cap pair, and the one route whose default offers two pairs
-    fails closed, so no cap pair is crossed; and no request the Admin Ops
-    API documents produces such a signature, the only documented request
-    naming `policy` being `GET /{admin}/bucket?policy&format=json`
-    ([adminops.rst:1775](https://github.com/ceph/ceph/blob/v19.2.7/doc/radosgw/adminops.rst#L1775),
-    [adminops.rst:2496](https://github.com/ceph/ceph/blob/v20.2.4/doc/radosgw/adminops.rst#L2496)),
-    on the one route where `policy` selects something.
-
-  Task F25, which makes `parseQuery` file `policy` wherever the query names
-  it, closes the first window and not the second: of the nine only `policy`
-  is in the signed list, so `?policy` and `?policy&key` keep one canonical
-  resource. The second closes only by refusing SigV2 for admin requests, or
-  by making the admin operation depend on nothing SigV2 leaves free, and by
-  the owner's decision FD-10 rgw-go takes a SigV2 admin request as radosgw
-  does. Both windows are shown at the
-  signature level, by an identical string to sign, and at the dispatch
-  level, by enumerating every subset of the nine against every first
-  name; neither is reproduced against a running gateway.
+- **rgw-go:** does not reproduce it, on both releases and both SigV2 routes
+  (docs/differences.md, "A SigV2 signature covers `policy` wherever the query
+  names it"). Its verifier's parser files `policy` whatever precedes it
+  (`parseQuery`, `internal/auth/request.go`), so `canonicalResourceV2`
+  (`internal/auth/sigv2.go`) writes it for every query from which the S3
+  dispatch (`internal/s3/dispatch.go`) or the admin dispatch
+  (`internal/admin/dispatch.go`) reads it, and a signature made without it
+  fails with 403 SignatureDoesNotMatch. Which of the other eight is filed is
+  as in radosgw, and none is signed, so `?policy` and `?policy&key` keep one
+  canonical resource, as in radosgw. Specs in `internal/auth/sigv2_test.go`
+  hold the canonical resource over every order of up to four of the nine
+  names, and show the operation each query reaches. It passes the s3-test on
+  both clusters.
 - **Upstream:** pending.
 - **Found:** the adversarial sweep of authentication, 2026-11-21. Seen on
-  rgw-go over its in-memory store on both releases; derived from the
-  source for radosgw, not reproduced.
+  rgw-go over its in-memory store on both releases, and derived from the
+  source for radosgw. Reproduced on radosgw by task F25, 2026-12-24.
 
 ## radosgw holds no body read by read_all_input to a signed Content-MD5
 

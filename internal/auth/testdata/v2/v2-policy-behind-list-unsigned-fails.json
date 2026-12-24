@@ -1,0 +1,25 @@
+{
+  "name": "v2-policy-behind-list-unsigned-fails",
+  "method": "GET",
+  "target": "/b?list&policy",
+  "host": "s3.example.com",
+  "headers": {
+    "Date": [
+      "Sun, 30 Aug 2015 12:36:00 GMT"
+    ]
+  },
+  "presigned": false,
+  "expires": "",
+  "query_extra": "",
+  "dns_names": [],
+  "secret": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+  "now": "2015-08-30T12:36:00Z",
+  "signature": "9QjnlZEvD7OXrV7Hqm6geZfpsP8=",
+  "note": "computed with botocore 1.44.4's HmacV1Auth over GET /b?list, whose canonical resource is /b; radosgw signs /b?list&policy the same way and verifies it, and serves the bucket policy, while rgw-go signs policy, so the signature fails",
+  "expect": {
+    "string_to_sign": "GET\n\n\nSun, 30 Aug 2015 12:36:00 GMT\n/b?policy",
+    "access_key": "AKIDEXAMPLE",
+    "error": "",
+    "verify_false": true
+  }
+}

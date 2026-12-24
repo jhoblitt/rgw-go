@@ -740,8 +740,8 @@ review and verified against the tree.
   rgw-go's router refuses every such query with 400 ahead of both readers
   ("A query a signature and the arguments read differently" below), so none
   reaches the choice of an op. **Under SigV2 the set is not what the signature
-  covers**, and that gap is rgw-go's own for now; the end of this entry
-  describes it. rgw-go differs from radosgw in four ways:
+  covers**; the end of this entry describes what that leaves. rgw-go differs
+  from radosgw in four ways:
   - **A name the method's handler does not test no longer hides one it
     does.** A user GET tests `quota` and `list`, so radosgw answers `GET
     /admin/user?key&quota` with the user info, having filed `key` and
@@ -801,28 +801,20 @@ review and verified against the tree.
   that the request filed
   ([rgw_auth_s3.cc:91-124](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L91-L124),
   [rgw_auth_s3.cc:92-125](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L92-L125)),
-  and of the nine only `policy` is on that list. rgw-go's verifier files
-  the first of the nine alone, as `append` does (`parseQuery`,
-  `internal/auth/request.go`), and writes what it filed
-  (`canonicalResourceV2`, `internal/auth/sigv2.go`). So a SigV2 signature
-  constrains exactly one bit about the nine — whether `policy` stands
-  first among them — and nothing else, which splits the gap in two:
-  - **A signature naming no admin sub-resource.** The set may be anything
-    but the bare `{policy}`, and over every resource and method exactly
-    one op becomes newly reachable: `GET /admin/bucket?key&policy` serves
-    the policy get under a canonical resource of `/admin/bucket` alone,
-    while `?policy` under that same signature is refused. Every other op
-    the signature reaches was already reachable under it, or the query is
-    refused.
-    `get_policy` and `get_bucket_info` check the same cap pair, `buckets`
-    read (`routeCaps`, `internal/admin/dispatch.go`), and neither writes.
-  - **A signature naming `?policy`.** `policy` stays first and the other
-    eight, unsigned, decide the op. Before this change the op was forced
-    to the method's default, because `policy` selects for nothing but a
-    bucket GET; now one signature reaches every selecting name of the
-    method, and most of those ops write: `PUT /admin/user?policy` reaches
-    the subuser create, the key create, the caps add and the quota set
-    instead of the user create; `DELETE /admin/user?policy` reaches the
+  and of the nine only `policy` is on that list. rgw-go's verifier files it
+  wherever the query names it ("A SigV2 signature covers `policy` wherever
+  the query names it" below). So a SigV2 signature constrains exactly one bit
+  about the nine — whether the query names `policy` — and nothing else:
+  - **A signature naming no admin sub-resource** covers every set of the
+    other eight. radosgw serves under it each op rgw-go does.
+  - **A signature naming `?policy`** covers `policy` beside any of the other
+    eight, which, unsigned, decide the op. radosgw takes such a signature
+    only when `policy` stands first, and then serves the method's default
+    op, because `policy` is the one name it filed and selects for nothing
+    but a bucket GET. In rgw-go one signature reaches every selecting name
+    of the method, and most of those ops write: `PUT /admin/user?policy`
+    reaches the subuser create, the key create, the caps add and the quota
+    set instead of the user create; `DELETE /admin/user?policy` reaches the
     subuser, key and caps removals instead of the user removal; `POST
     /admin/user?policy` the subuser modify; `GET /admin/user?policy` the
     quota get and the user list; `PUT /admin/bucket?policy` the bucket
@@ -830,7 +822,7 @@ review and verified against the tree.
     of the bucket removal; `PUT /admin/account?policy` the account quota
     set at Tentacle; and `GET /admin/realm?policy` the realm list.
 
-  Two things bound the second half. **No cap pair is crossed:** every op a
+  Two things bound the second. **No cap pair is crossed:** every op a
   given signature reaches shares that route's cap pair in `routeCaps`, and
   the one route whose default offers two pairs fails closed — the user
   info get also accepts `user-info-without-keys` read, which the quota get
@@ -842,7 +834,7 @@ review and verified against the tree.
   [adminops.rst:2496](https://github.com/ceph/ceph/blob/v20.2.4/doc/radosgw/adminops.rst#L2496)),
   on the one route where `policy` selects something, so a signature of the
   second kind has to be signed for a route where `policy` selects nothing.
-  Beneath both halves, SigV2 covers no ordinary query argument at all, so
+  Beneath both, SigV2 covers no ordinary query argument at all, so
   changing `bucket=` or `uid=` under one signature is radosgw's own
   behaviour (docs/ceph-upstream-bugs.md, "radosgw's SigV2 signature covers
   none of an admin API request's arguments").
@@ -7181,6 +7173,42 @@ does the following.
   `uploadId` into its `partNumber`. Run against both releases' clusters on
   2026-10-14, radosgw answered it 400, as its PutObject reads the part
   number whenever one is present, and rgw-go 403.
+- **A SigV2 signature covers `policy` wherever the query names it.** Of the
+  nine names radosgw takes as admin sub-resources, SigV2's canonical
+  resource signs `policy` alone
+  ([rgw_auth_s3.cc:31-60](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L31-L60),
+  [rgw_auth_s3.cc:32-61](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L32-L61)),
+  and `RGWHTTPArgs::append` files only the first of the nine a query holds
+  ([rgw_common.cc:962-975](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L962-L975),
+  [rgw_common.cc:975-988](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L975-L988)).
+  So `?key&policy` signs as a query without `policy`, while the bucket
+  handler reads the argument wherever it stands
+  ([rgw_rest_s3.h:704-706](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.h#L704-L706),
+  [rgw_rest_s3.h:731-733](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.h#L731-L733)),
+  and a signature over a bucket's GET, PUT or DELETE is good for the same
+  method on its policy (`docs/ceph-upstream-bugs.md`, "[radosgw's SigV2
+  canonical resource leaves out policy when another admin sub-resource
+  precedes
+  it](ceph-upstream-bugs.md#radosgws-sigv2-canonical-resource-leaves-out-policy-when-another-admin-sub-resource-precedes-it)").
+  rgw-go, on both releases and both SigV2 routes, and on the S3 and the
+  admin API alike, files `policy` whatever precedes it (`parseQuery`,
+  `internal/auth/request.go`). The canonical resource then names it for
+  every query that does, and a signature made without it fails with 403
+  SignatureDoesNotMatch. The other way round, botocore's SigV2 signer
+  and the Ceph dashboard's
+  ([awsauth.py:43-82](https://github.com/ceph/ceph/blob/v19.2.7/src/pybind/mgr/dashboard/awsauth.py#L43-L82),
+  [awsauth.py:43-82](https://github.com/ceph/ceph/blob/v20.2.4/src/pybind/mgr/dashboard/awsauth.py#L43-L82))
+  sign `policy` wherever it stands, so for such a query radosgw refuses their
+  signature and rgw-go takes it. The cost: a client that signs `?key&policy`
+  as radosgw does is refused. A query whose first of the nine is `policy`,
+  and one that does not hold it, signs as in radosgw. No more than that
+  changes: SigV2 signs none of the other eight, so `?policy` and
+  `?policy&key` still have one signature, as in radosgw, and any other key a
+  SigV2 signature leaves out stays unsigned. s3-tests'
+  `test_sigv2_policy_behind_admin_subresource` reads a bucket's policy behind
+  each of the other eight names, on both routes. Run against both releases'
+  clusters on 2026-12-24, rgw-go refused every signature made without
+  `policy` and took every one made with it, and radosgw did the reverse.
 - **A SigV2 request's unsigned query meta and encryption settings are not
   read.** The SigV2 string to sign takes a query map only on the presigned
   route
@@ -7285,9 +7313,10 @@ does the following.
   rgw-go serves today breaks; the gap is
   the multisite unit's to close.
 - **A SigV2 signature leaves out most of the query, and rgw-go serves what it
-  leaves out, as radosgw does.** This entry records no difference. It says
-  what a SigV2 request can be turned into, so that an operator can choose
-  SigV4. SigV4 signs every name and value of the query, so a request to
+  leaves out, as radosgw does.** The one exception is `policy`, whose
+  difference the entry "A SigV2 signature covers `policy` wherever the query
+  names it" above records. This entry records no other. It says what a SigV2
+  request can be turned into, so that an operator can choose SigV4. SigV4 signs every name and value of the query, so a request to
   which one was added, or in which one was changed or dropped, is refused
   with 403 SignatureDoesNotMatch
   ([rgw_auth_s3.cc:604-660](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L604-L660),
@@ -7335,25 +7364,27 @@ does the following.
   ([rgw_rest_s3.cc:4660-4911](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L4660-L4911),
   [rgw_rest_s3.cc:5171-5441](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L5171-L5441)),
   so one signature serves every operation of a line below. `policy` is on the
-  signed list, but goes unsigned behind another of the admin API's
+  signed list, but in radosgw goes unsigned behind another of the admin API's
   sub-resource names, as in `?key&policy`
   ([rgw_common.cc:962-975](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L962-L975),
   [rgw_common.cc:975-988](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L975-L988);
   [rgw_rest_s3.h:704-706](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.h#L704-L706),
   [rgw_rest_s3.h:731-733](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.h#L731-L733)).
-  That is so in radosgw and, today, in rgw-go; Task F25 has rgw-go sign it
-  wherever it stands.
-  - **Bucket PUT:** CreateBucket; PutBucketPolicy (`?key&policy`);
-    PutObjectLockConfiguration (`?object-lock`); PutBucketEncryption
-    (`?encryption`). Whoever holds a URL signed for any of them can write the
-    bucket's policy, and so decide who may read the bucket.
-  - **Bucket GET:** ListObjects; GetBucketPolicy (`?key&policy`);
-    GetObjectLockConfiguration (`?object-lock`); GetBucketEncryption
-    (`?encryption`). A listing's arguments are left out too, so a URL signed
+  So in radosgw one signature also serves the policy operation of each bucket
+  line below. rgw-go signs `policy` wherever it stands, and refuses such a
+  request with 403 SignatureDoesNotMatch.
+  - **Bucket PUT:** CreateBucket; PutObjectLockConfiguration
+    (`?object-lock`); PutBucketEncryption (`?encryption`); in radosgw alone,
+    PutBucketPolicy (`?key&policy`). There, whoever holds a URL signed for
+    any of them can write the bucket's policy, and so decide who may read the
+    bucket.
+  - **Bucket GET:** ListObjects; GetObjectLockConfiguration (`?object-lock`);
+    GetBucketEncryption (`?encryption`); in radosgw alone, GetBucketPolicy
+    (`?key&policy`). A listing's arguments are left out too, so a URL signed
     to list one `prefix` lists the whole bucket.
-  - **Bucket DELETE:** DeleteBucket; DeleteBucketPolicy (`?key&policy`);
-    DeleteBucketEncryption (`?encryption`). A URL signed to remove a bucket's
-    default encryption deletes the bucket, if it is empty.
+  - **Bucket DELETE:** DeleteBucket; DeleteBucketEncryption (`?encryption`);
+    in radosgw alone, DeleteBucketPolicy (`?key&policy`). A URL signed to
+    remove a bucket's default encryption deletes the bucket, if it is empty.
   - **Object PUT:** PutObject, UploadPart or CopyObject, whichever was
     signed; PutObjectRetention (`?retention`); PutObjectLegalHold
     (`?legal-hold`). The holder of an upload URL can lock the object, in a
@@ -7366,16 +7397,21 @@ does the following.
   Signing a sub-resource does not always hold the operation, since a name
   left out may be tested before the signed one. Of the operations rgw-go
   serves:
-  - A signature for PutPublicAccessBlock also serves PutBucketPolicy and
+  - A signature for PutPublicAccessBlock also serves
     PutObjectLockConfiguration.
   - One for GetPublicAccessBlock or GetBucketPolicyStatus also serves
-    GetBucketPolicy and GetObjectLockConfiguration.
-  - One for ListObjectVersions also serves those two and GetBucketEncryption.
-  - One for DeletePublicAccessBlock also serves DeleteBucketPolicy, and one
-    for DeleteBucketWebsite both DeleteBucketPolicy and
-    DeleteBucketEncryption.
-  - One for GetBucketTagging also serves GetBucketPolicy, and one for
-    GetObjectTagging the object's layout.
+    GetObjectLockConfiguration.
+  - One for ListObjectVersions also serves GetObjectLockConfiguration and
+    GetBucketEncryption.
+  - One for DeleteBucketWebsite also serves DeleteBucketEncryption.
+  - One for GetObjectTagging also serves the object's layout.
+
+  In radosgw, through `?key&policy`, a signature for PutPublicAccessBlock
+  also serves PutBucketPolicy; one for GetPublicAccessBlock,
+  GetBucketPolicyStatus, ListObjectVersions or GetBucketTagging also serves
+  GetBucketPolicy; and one for DeletePublicAccessBlock or DeleteBucketWebsite
+  also serves DeleteBucketPolicy. rgw-go refuses each with 403
+  SignatureDoesNotMatch.
 
   rgw-go answers 501 NotImplemented to the other operations whose name SigV2
   leaves out, but a signature for one still serves the lines above: a URL
@@ -7387,7 +7423,8 @@ does the following.
   **On the admin API the query holds the operation and everything it acts
   on**, and SigV2 signs none of it but, at most, the name `policy`. So one
   signature serves every admin request of its method and path, for any user,
-  bucket or value, as far as the signer's caps go
+  bucket or value, as far as the signer's caps go, except that in rgw-go one
+  that does not name `policy` serves no request that does
   ([rgw_rest_user.cc:1129-1177](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rest_user.cc#L1129-L1177),
   [rgw_rest_user.cc:1139-1187](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rest_user.cc#L1139-L1187)):
   - **PUT `/admin/user`** creates a user, gives any user an access key and
@@ -7400,8 +7437,8 @@ does the following.
     the signer has the cap `users=read` or is an admin or system user.
   - **DELETE `/admin/user`** removes any user, key, subuser or cap,
     `purge-data` removing the user's buckets and objects as well.
-  - **GET `/admin/bucket`** reads any bucket's record and policy. It also
-    writes: `?index` with `fix` rewrites the bucket's index, if the signer
+  - **GET `/admin/bucket`** reads any bucket's record and, in radosgw or if
+    the signature names `policy`, any bucket's policy. It also writes: `?index` with `fix` rewrites the bucket's index, if the signer
     has `buckets=write`.
   - **PUT, POST and DELETE `/admin/bucket`** link any bucket to another user,
     rename it (`new-bucket-name`), set its quota, unlink it, remove any one

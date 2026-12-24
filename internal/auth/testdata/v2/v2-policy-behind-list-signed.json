@@ -1,0 +1,24 @@
+{
+  "name": "v2-policy-behind-list-signed",
+  "method": "GET",
+  "target": "/b?list&policy",
+  "host": "s3.example.com",
+  "headers": {
+    "Date": [
+      "Sun, 30 Aug 2015 12:36:00 GMT"
+    ]
+  },
+  "presigned": false,
+  "expires": "",
+  "query_extra": "",
+  "dns_names": [],
+  "secret": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+  "now": "2015-08-30T12:36:00Z",
+  "signature": "oUiPeRb7K33fC3Q1vBmiIfDaWmM=",
+  "note": "computed with botocore 1.44.4's HmacV1Auth, which signs policy wherever the query holds it; radosgw signs this request as GET /b, since append files list alone, and refuses the signature",
+  "expect": {
+    "string_to_sign": "GET\n\n\nSun, 30 Aug 2015 12:36:00 GMT\n/b?policy",
+    "access_key": "AKIDEXAMPLE",
+    "error": ""
+  }
+}
