@@ -196,7 +196,7 @@ func (o *DeleteObject) Execute(ctx context.Context, r *Request) error {
 func (o *DeleteObject) Complete(context.Context, *Request) {}
 
 // requesterOwner is s->owner, the owner the request acts as, which a delete
-// marker it writes names
+// marker it writes and an upload it begins name
 // (LocalApplier::get_aclowner,
 // https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth.cc#L1019-L1030 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth.cc#L1039-L1050 at v20.2.4):

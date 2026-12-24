@@ -2808,6 +2808,46 @@ Found by T-12's upload specs on real clusters on 2026-12-24, and numbered here (
   completion's parts unless this check knows the head. T-12's group of the upload specs waits for it too,
   so it goes before other new work. **PR:** one. **Brief:** about 40 lines.
 
+### Task WP-56: ListMultipartUploads names who began an upload
+
+Numbered on 2026-12-24 from the specs T-12 moved to a real cluster.
+
+- **Layer:** driver, op; integration. **Cluster:** yes, both releases.
+- **Files:** `CreateUpload` (`internal/driver/mp_upload.go`), `headWrite` and `entryOwner`
+  (`internal/driver/headwrite.go`), `InitMultipart` (`internal/op/initmultipart.go`),
+  `test/integration/multipart_test.go`.
+- **Security boundary:** no. The entry's owner is printed and decides nothing.
+- **Why:** ListMultipartUploads reads an upload's Initiator and Owner from the index entry of the
+  upload's meta object, on both gateways and both releases
+  ([rgw_sal_rados.cc:939-948](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L939-L948),
+  [rgw_sal_rados.cc:959-968](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L959-L968)).
+  radosgw's `init` writes the requester there
+  ([rgw_sal_rados.cc:3305](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L3305),
+  [rgw_sal_rados.cc:4145](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L4145)).
+  rgw-go wrote the owner of the upload's ACL, as for an object. So where the bucket's owner owns what
+  another writes, both gateways listed the bucket's owner as the initiator: under
+  BucketOwnerEnforced, under BucketOwnerPreferred with `bucket-owner-full-control`, and for an
+  anonymous user's upload on any bucket. The in-memory store kept the requester, so no spec saw it.
+- **Behaviour:**
+  1. The entry names the requester and its display name: the account and the account's name for an
+     account's user, `anonymous` and no name for an unsigned request.
+  2. The upload's ACL stays as it is, and so do the owner ListParts names and the owner of the
+     completed object and of its entry, which is the ACL's.
+  3. Every other head write takes its entry's owner from the ACL, as before.
+- **What else reads the entry's owner,** by reading both releases: nothing. An abort, lifecycle's
+  abort and a completion remove the entry by its name, and `radosgw-admin bucket list` prints it as
+  it is stored.
+- **Uploads begun before the fix** keep the wrong name until they are completed or aborted. There is
+  no repair: the requester is stored nowhere else.
+- **Specs on a cluster,** both releases: an upload begun through each gateway by another user under
+  each of the two settings, by an account's user and by an anonymous one, listed through both
+  gateways, byte for byte alike. Nothing is added to the in-memory store, which T-12 removes.
+- **s3-tests (PP-19):** a test merged into `jhoblitt/ceph`'s `rgw-go-s3tests`: the alt user's upload
+  under each of the two settings, listed by both users. It carries `object_ownership`, so it runs
+  once BC-28f lifts that marker, and waits for its turn at the pin.
+- **Exclusions and registry:** none. Both documents say already that rgw-go names the initiator.
+- **Depends on:** nothing. **PR:** one.
+
 ## Order
 
 Everything starts after the index's deferred benchmark run and the shared tasks it names.
@@ -2835,6 +2875,7 @@ Everything starts after the index's deferred benchmark run and the shared tasks 
 | late | WP-42, WP-43, WP-44 | WP-33 merged |
 | next, before other new work | WP-45, WP-46 | WP-44 merged |
 | next, before other new work | WP-54 | WP-42 merged |
+| any time | WP-56 | nothing |
 | late | WP-47 | WP-44 merged |
 | after WP-46 | WP-48 | WP-45 and WP-46 merged |
 | after WP-14 (a) | WP-52 | WP-14 merged |

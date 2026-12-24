@@ -39,7 +39,7 @@ The set's files:
 | `L-object-lock.md` | object lock: configuration, retention, legal hold, enforcement | L1-L5b |
 | `C-lifecycle.md` | lifecycle configuration and the worker | C1-C27 |
 | `B-bucket-config.md` | CORS, website, encryption configuration, ownership controls, public access block, policy status, POST object | BC-2 to BC-35 |
-| `WP-write-path.md` | checksums, compression and placement on writes, `?layout`, admin otp | WP-1 to WP-21, WP-24 to WP-50, WP-52, WP-54, WP-55, WP-57 |
+| `WP-write-path.md` | checksums, compression and placement on writes, `?layout`, admin otp | WP-1 to WP-21, WP-24 to WP-50, WP-52, WP-54, WP-55 to WP-57 |
 | `T-gate-tooling.md` | the s3-tests selection in Go, the include list, the harness, the removal of the in-memory stand-ins, the phase 2 gate | T-tasks, with WP-22 and WP-23 |
 | `F-floor-19.2.7.md` | the floor bump to Squid v19.2.7: phase 1 maintenance that lands before phase 2, and F21 to F38, phase 1 maintenance numbered from the sweeps of 2026-11-21 and 2026-11-28 and the fuzz runs of 2026-11-28 and 2026-11-29 | F1-F38 |
 | `CL-citation-links.md` | Ceph citations as clickable links, in the docs and in Go comments | CL1-CL6 |
@@ -2054,6 +2054,7 @@ Found by S32 on 2026-12-24, on main, and numbered here (PP-12). Mechanism only.
    - F76, numbered on 2026-12-24 from F66's review, waits for F66, for T-12's fixture and for the owner's decision: whether the removal of a user is refused while a bucket that was unlinked still names the user. Until it lands a user made again with the uid owns that bucket.
    - F77, numbered on 2026-12-24 from a spec that T-12 moved to a real cluster, waits for T-12's wrapper of the Ceph client and its move of the purge's specs. Until it lands a bypass-gc purge whose delete fails goes on with every delete that was waiting for room, up to a page of 1000 keys.
    - F78, numbered on 2026-12-24 from T-12's work on the op's specs, waits for T-12's wrapper of the Ceph client. Until it lands an S3 DeleteBucket that parts of an upload overtake 15 times answers 204 and leaves the bucket.
+   - F79, numbered on 2026-12-24 from WP-56's review, waits for WP-56. Only multisite's requests meet it, so it goes after other fixes.
    - S29, numbered on 2026-12-22 from S20's review, waits for S20 and V42.
    - S30, numbered on 2026-12-22 from S22's measurements, waits for S22.
    - S31, numbered on 2026-12-22 from S27's review, waits for S27.
@@ -2066,6 +2067,7 @@ Found by S32 on 2026-12-24, on main, and numbered here (PP-12). Mechanism only.
    - WP-54, numbered on 2026-12-23 from WP-42's review, waits for WP-42. A client is told its data is stored and cannot read it back, so it goes before other new work.
    - WP-55, numbered on 2026-12-23 from WP-52's run of minio-go, waits for nothing. On Squid it lets in an upload that radosgw stores and rgw-go refuses.
    - WP-57, numbered on 2026-12-24 from T-12's upload specs, waits for WP-42. It mends the loss of an object a radosgw answered 200 for, and V48 and T-12's upload specs wait for it, so it goes before other new work.
+   - WP-56, numbered on 2026-12-24 from a spec that T-12 moved to a real cluster, waits for nothing. T-12's moved spec of the upload's owners fails until it lands.
    - C25, C26 and C27, numbered on 2026-12-23 from C20's review, wait for C20, and C27 for V49 too. C25 and C27 each lose the read of an acknowledged write, so they go before other new work, one after the other, since both change the same code. C26 follows C25, whose link it changes too.
    - V62, numbered on 2026-12-23 from V53's review, waits for V49 and V53. V37 waits for V62.
    - V63, numbered on 2026-12-23 from V49, waits for V49, V53 and T-12's tools. Its two states each hide acknowledged writes, and V62 makes the first ordinary, so it goes before V62 or beside it.

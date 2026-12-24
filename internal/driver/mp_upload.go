@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/cksum"
 	"github.com/jhoblitt/rgw-go/internal/cls/rgw"
 	"github.com/jhoblitt/rgw-go/internal/denc"
@@ -31,9 +32,14 @@ const uploadIDLen = 31
 // holding the encoded multipart_upload_info naming p.Placement and p's
 // attrs, its MultiMeta index entry of size the info's length and accounted
 // size 0 on the shard of the upload's key, and one object and no bytes
-// added to the quota cache. The info carries p's retention and legal hold,
-// each existing when it is set, as init sets them in the upload_info it
-// writes
+// added to the quota cache. The entry names p's owner, the requester, as
+// init's meta.owner does
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L3305 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L4145 at v20.2.4):
+// ListMultipartUploads knows an upload's initiator from nowhere else, and
+// the ACL can name the bucket's owner (acl.CannedFor). The info carries
+// p's retention and legal hold, each existing when it is set, as init sets
+// them in the upload_info it writes
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L3314-L3321 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L4156-L4163 at v20.2.4),
 // for the completion to write as the object's attrs. On
@@ -71,6 +77,7 @@ func (s *Store) CreateUpload(ctx context.Context, rec *op.BucketRecord, key meta
 		rec: rec, key: ref.key, data: data, attrs: p.Attrs, mtime: now, create: true,
 		nonAtomic: true, pool: ref.pool, oid: ref.oid, loc: ref.loc,
 		category: rgw.CategoryMultiMeta, size: uint64(len(data)),
+		owner: &acl.Owner{ID: p.Owner.String(), DisplayName: p.OwnerName},
 	}
 	x := s.newIndexOp(rec, ref.key, "")
 	x.hashName = key.Name

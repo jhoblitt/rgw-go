@@ -191,12 +191,13 @@ func (s *Store) readMetaOp(ctx context.Context, ref mpRef, n uint64) (*metaState
 
 // uploadFromMeta is the upload a read of its meta object describes: the owner
 // its ACL names; its mtime as the time the upload was initiated; the
-// destination placement it stores; its attrs. The owner is decoded alone, as
-// entryOwner decodes it for the index entry, so an ACL whose grants do not
-// decode still names one here. No op renders that owner: ListParts names its
-// result's owner from its own decode of the whole policy and answers 500
-// UnknownError, radosgw's -EIO, for a policy that does not decode, as
-// radosgw's ListParts does (ListParts.Execute; docs/differences.md,
+// destination placement it stores; its attrs. That owner is the completed
+// object's, not always the initiator, whom the upload's index entry names
+// (CreateUpload). It is decoded alone, as entryOwner decodes it, so an ACL
+// whose grants do not decode still names one here. No op renders it:
+// ListParts names its result's owner from its own decode of the whole policy
+// and answers 500 UnknownError, radosgw's -EIO, for a policy that does not
+// decode, as radosgw's ListParts does (ListParts.Execute; docs/differences.md,
 // "ListParts answers 500 for an upload ACL whose grants do not decode, as
 // radosgw does").
 func uploadFromMeta(rec *op.BucketRecord, key meta.ObjKey, uploadID string, st *metaState) *op.Upload {
