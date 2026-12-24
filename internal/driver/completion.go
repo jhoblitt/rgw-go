@@ -8,6 +8,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/jhoblitt/rgw-go/internal/cls/rgw"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
@@ -15,14 +16,16 @@ import (
 
 // completion is one bucket_complete_op request and the index change it
 // belongs to, a copy of the request's own so that the request and the
-// completion never share it. k is the wait set of its entry, and retried
-// its retry's flight once a reshard refused its first send, nil for one no
-// OLH call waits for.
+// completion never share it. k is the wait set of its entry, retried its
+// retry's flight once a reshard refused its first send, nil for one no OLH
+// call waits for, and order its entry's, nil for one that is sent as it is
+// whatever else the entry has.
 type completion struct {
 	x       indexOp
 	c       rgw.CompleteOp
 	k       waitKey
 	retried *flight
+	order   *entryOrder
 }
 
 // completionID is what makes two completions a reshard refused the same
@@ -39,6 +42,9 @@ type completionID struct {
 func (comp *completion) id() completionID {
 	return completionID{name: comp.k.name, key: comp.c.Key, op: comp.c.Op, tag: comp.c.Tag, ver: comp.c.Ver, unraced: comp.x.unraced}
 }
+
+// entry is the index entry comp changes.
+func (comp *completion) entry() entryKey { return entryKey{bucket: comp.k.bucket, key: comp.c.Key} }
 
 // waitKey names a wait set: the index entries of a bucket whose shard is
 // found from one name (indexOp.waitKey). bucket is the bucket's key, which a
@@ -59,6 +65,48 @@ type flight struct {
 }
 
 func newFlight() *flight { return &flight{done: make(chan struct{})} }
+
+// entryKey names an index entry of a bucket, whose key a reshard keeps.
+type entryKey struct {
+	bucket string
+	key    rgw.ObjKey
+}
+
+// orderMemory is how long an entry's newest completion is remembered once all
+// of the entry's have answered (entryOrder). It outlasts the lag of a
+// completion behind its head write, in which a newer write's can land and
+// answer. The OSD answers one gateway's writes of an object in order, so the
+// lag is that of a goroutine the host has yet to run and, for a put over an
+// object with a tail, of queueing that tail for garbage collection
+// (completeAtomicModification). A multipart completion asks for its lock again
+// first, which outlasts it only when another request holds the upload or the
+// asks fail (completionHold.check).
+const orderMemory = time.Second
+
+// entryOrder is what the completions of one index entry know of one another.
+//
+// Every completion, one the class skips included, leaves its own version on
+// the entry, and the class skips one that is not newer than that
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1081-L1095 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1216-L1230 at v20.2.4).
+// So the older of two overlapping writes clears the way for a third older than
+// the first when it completes last, and a cancel does for any at all (tracker
+// #80894).
+//
+// So one older than the newest goes as a cancel, and every cancel one epoch
+// below the newest (leave). No write of the entry has a version between the
+// two, so before the newest the cancel keeps it from nothing, and after it
+// lets nothing older apply.
+//
+// None waits for another. A DEL that lands later than radosgw would send it
+// may land behind a newer write of another gateway, and removes that write's
+// entry if a cancel of any gateway has lowered the entry's version meanwhile.
+type entryOrder struct {
+	newest     rgw.EntryVer // of the completions submitted, cancels aside
+	unanswered int
+	idle       time.Time // since when none is unanswered
+	forget     *time.Timer
+}
 
 // completionManager is RGWIndexCompletionManager
 // (driver/rados/rgw_rados.cc): bucket_complete_op writes sent off the
@@ -86,6 +134,10 @@ type completionManager struct {
 	// refused one's retry until it has answered or been abandoned
 	// (awaitSent).
 	waits map[waitKey]map[*flight]struct{}
+	// orders holds the order of each entry that has a completion unanswered,
+	// or had one within orderMemory, which specs change.
+	orders      map[entryKey]*entryOrder
+	orderMemory time.Duration
 }
 
 // newCompletionManager returns the manager of s's completions, its context
@@ -95,6 +147,7 @@ func newCompletionManager(ctx context.Context, s *Store) *completionManager {
 	return &completionManager{
 		s: s, ctx: mctx, cancel: cancel, wake: make(chan struct{}, 1),
 		retries: map[string]*retryQueue{}, waits: map[waitKey]map[*flight]struct{}{},
+		orders: map[entryKey]*entryOrder{}, orderMemory: orderMemory,
 	}
 }
 
@@ -107,6 +160,11 @@ func newCompletionManager(ctx context.Context, s *Store) *completionManager {
 // (awaitSent). A busy-resharding answer queues the completion for its
 // bucket's retrier (retryBucket); any other failure is logged and the
 // completion dropped, leaving the pending entry for listing to reconcile.
+//
+// The completions of an entry know the newest among them (entryOrder). In a
+// zone that logs its bucket index each goes as it is all the same: the class
+// logs a completion and no cancel, so a cancel in its place would hide the
+// write from another zone.
 func (m *completionManager) submit(x *indexOp, c rgw.CompleteOp) {
 	comp := completion{x: *x, c: c, k: x.waitKey()}
 	m.mu.Lock()
@@ -122,6 +180,9 @@ func (m *completionManager) submit(x *indexOp, c rgw.CompleteOp) {
 	if !x.unraced {
 		sent = newFlight()
 		m.addWait(comp.k, sent)
+		if !m.s.w.logData {
+			comp.order = m.join(&comp)
+		}
 	}
 	m.mu.Unlock()
 	go func() {
@@ -129,7 +190,8 @@ func (m *completionManager) submit(x *indexOp, c rgw.CompleteOp) {
 		x := &comp.x
 		sh, err := x.currentShard(m.ctx)
 		if err == nil {
-			_, err = sh.pool.Write(m.ctx, sh.oid, x.completeOp(c), radosclient.OpFlagNone)
+			m.leave(&comp)
+			_, err = sh.pool.Write(m.ctx, sh.oid, x.completeOp(comp.c), radosclient.OpFlagNone)
 		}
 		busy := errors.Is(err, radosclient.ErrBusyResharding)
 		m.mu.Lock()
@@ -143,12 +205,81 @@ func (m *completionManager) submit(x *indexOp, c rgw.CompleteOp) {
 			sent.then = retried
 			m.answered(comp.k, sent)
 		}
+		if !queued {
+			m.finish(&comp)
+		}
 		m.mu.Unlock()
 		if err != nil && !queued {
 			slog.WarnContext(m.ctx, "bucket index completion failed; the pending entry is left for listing to reconcile",
 				slog.String("bucket", x.obj.Bucket.Name), slog.String("key", c.Key.Name), slog.Int("op", int(c.Op)), slog.Any("error", err))
 		}
 	}()
+}
+
+// join adds comp, about to be sent, to its entry's order. A cancel of an entry
+// that has none joins none: with no newest to go below, it goes as it is. m.mu
+// is held.
+func (m *completionManager) join(comp *completion) *entryOrder {
+	k := comp.entry()
+	e := m.orders[k]
+	switch {
+	case e == nil && comp.c.Op == rgw.OpCancel:
+		return nil
+	case e == nil:
+		e = &entryOrder{newest: comp.c.Ver}
+		m.orders[k] = e
+	case comp.c.Op != rgw.OpCancel && !isOlder(comp.c.Ver, e.newest):
+		e.newest = comp.c.Ver
+	}
+	e.unanswered++
+	return e
+}
+
+// isOlder reports whether ver is before newest as the class compares the two,
+// which applies one of another pool, or at epoch 0, over any.
+func isOlder(ver, newest rgw.EntryVer) bool {
+	return ver.Pool == newest.Pool && ver.Epoch != 0 && ver.Epoch < newest.Epoch
+}
+
+// leave settles how comp goes (entryOrder), each time it is about to be sent: a
+// newer one may have been submitted since. One turned into a cancel keeps the
+// entries its op removes with its own (RemoveObjs): the class removes them for a
+// cancel too, as for a completion it skips, and they are of parts that comp's
+// request has deleted, so no newer completion of the entry wrote them.
+func (m *completionManager) leave(comp *completion) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if e := comp.order; e != nil && (comp.c.Op == rgw.OpCancel || isOlder(comp.c.Ver, e.newest)) {
+		below := e.newest
+		below.Epoch -= min(below.Epoch, 1)
+		comp.c = comp.x.completion(rgw.OpCancel, below, rgw.DirEntryMeta{Category: rgw.CategoryNone})
+	}
+}
+
+// finish records that comp has answered, the retry of one a reshard refused
+// included, or been given up. m.mu is held.
+func (m *completionManager) finish(comp *completion) {
+	e := comp.order
+	if e == nil {
+		return
+	}
+	e.unanswered--
+	if e.unanswered > 0 {
+		return
+	}
+	e.idle = time.Now()
+	if e.forget != nil {
+		e.forget.Reset(m.orderMemory)
+		return
+	}
+	k := comp.entry()
+	e.forget = time.AfterFunc(m.orderMemory, func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.orders[k] == e && e.unanswered == 0 && time.Since(e.idle) >= m.orderMemory {
+			delete(m.orders, k)
+		}
+	})
 }
 
 // enqueue queues comp, which a reshard refused, for its bucket's retrier,
@@ -165,6 +296,7 @@ func (m *completionManager) enqueue(comp completion) *flight {
 	}
 	id := comp.id()
 	if f, ok := q.ids[id]; ok {
+		m.finish(&comp)
 		return f
 	}
 	if !comp.x.unraced {
@@ -311,6 +443,7 @@ func (m *completionManager) run(ctx context.Context) error {
 						if f := nq.comps[i].retried; f != nil {
 							m.answered(nq.comps[i].k, f)
 						}
+						m.finish(&nq.comps[i])
 					}
 				}
 				q.clear()
@@ -373,6 +506,7 @@ func (m *completionManager) retryBucket(bucket string, q *retryQueue) {
 		if comp.retried != nil {
 			m.answered(comp.k, comp.retried)
 		}
+		m.finish(&comp)
 		m.mu.Unlock()
 	}
 }
@@ -394,15 +528,16 @@ func (m *completionManager) retry(comp *completion) {
 		return
 	}
 	x.rec, x.shard = rec, nil
-	c := comp.c
-	c.Locator = ""
 	err = x.guardReshard(m.ctx, func(sh indexShard) error {
+		m.leave(comp)
+		c := comp.c
+		c.Locator = ""
 		_, werr := sh.pool.Write(m.ctx, sh.oid, x.completeOp(c), radosclient.OpFlagNone)
 		return werr
 	})
 	if err != nil {
 		slog.ErrorContext(m.ctx, "bucket index completion failed after a reshard; the pending entry is left for listing to reconcile",
-			slog.String("bucket", x.obj.Bucket.Name), slog.String("key", c.Key.Name), slog.Any("error", err))
+			slog.String("bucket", x.obj.Bucket.Name), slog.String("key", comp.c.Key.Name), slog.Any("error", err))
 	}
 }
 

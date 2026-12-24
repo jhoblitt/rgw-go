@@ -5428,12 +5428,12 @@ version marker").
 ### Task V54: an acknowledged write is listed as the one before it when its key's completions change places
 
 V44's spec of 50 writers of one key met it on main (e86b8d21eb0), in 3 to 5% of its runs, and it was then forced step
-by step on both releases, on the emulator.
+by step on both releases, on the emulator, and with real requests on a Squid and a Tentacle cluster.
 
-- **Layer:** driver. **Cluster:** no.
+- **Layer:** driver. **Cluster:** its integration spec.
 - **Files:** `internal/driver/completion.go` (`submit`, the retry queue), `internal/driver/completion_test.go`,
-  `internal/driver/lost_overwrite_test.go`; `docs/cgo-limitations.md`, `docs/ceph-upstream-bugs.md`,
-  `docs/differences.md`.
+  `internal/driver/completion_order_integration_test.go`, `internal/driver/lost_overwrite_test.go`;
+  `docs/cgo-limitations.md`, `docs/ceph-upstream-bugs.md`, `docs/differences.md`.
 - **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
 - **Why:**
   - **The schedule.** PUT A answers 200, its index completion still in flight. PUT C starts; PUT B runs whole, answers
@@ -5444,41 +5444,79 @@ by step on both releases, on the emulator.
   - A radosgw cannot do this to writes one gateway answered in turn: librados applies one client's operations to an
     object in the order they were sent. rgw-go sends each completion from a goroutine of its own, in no order
     (`docs/cgo-limitations.md`, "Bucket index completions to one shard can land out of order").
-- **Decision:** the completion manager sends the completions of one key in the order they were submitted. A key is a wait
-  set as `awaitSent` has it (`waitKey`): the bucket and the name the shard is found from, so the versions of an object
-  share one. Reason: that is the set the OLH calls already wait for. Rejected: comparing the entry before each
-  completion, which costs every write an index read; and leaving it to the class, whose fix (ceph/ceph#72097) is in
-  neither release.
-- **Tried:** a completion that waits for those already in its key's wait set: the 50 writers' spec went from about 4% of
-  its runs to 6 of 2223, and all but one of the driver's 7563 specs passed, the one in the first case below.
+- **Decision:** the completion manager remembers the newest completion of an index entry: the bucket, the name and the
+  version instance. Not of the wait set `awaitSent` has (`waitKey`), as this text first had it: versions of an object,
+  and an upload's parts, have nothing to do with one another there. Rejected: comparing the entry before each completion,
+  which costs every write an index read; and leaving it to the class, whose fix (ceph/ceph#72097) is in neither release.
+- **The rule.** Every completion, one the class skips included, leaves its own version on the entry. So one that is
+  older than the entry's newest as it leaves, as the class compares pool and epoch, goes as a cancel, and a cancel goes
+  one epoch below the newest, or at -1:0 when none is remembered. No write has a version between the two: before the
+  newest, the cancel keeps it from nothing, and after it, nothing older applies. The newest is remembered for a second
+  after the entry's last completion has answered, which outlasts the lag of a completion behind its head write. In that
+  lag a multipart completion asks for its lock again (WP-45), before it queues a tail or completes its entry, so the
+  rule judges it after that check.
+- **No completion waits for another.** Every form in which one did had an end that main does not have. A DEL held back
+  lands behind another gateway's newer write, and removes its entry if a cancel has lowered the entry's version: the
+  object is stored, and neither listed nor counted. DELETEs that find a key gone make this common, as each completes at
+  the placement group's latest version. Four DELETEs of a key through one gateway and a PUT through another, on
+  disposable clusters without a hook (2026-12-23), left so many of the PUTs' objects unlisted. Tentacle's OSD had its
+  disk in memory:
+
+  | Rule | Squid | Tentacle |
+  |---|---|---|
+  | none (main) | 4 of 42400 | 189 of 39926 |
+  | one completion as itself at a time, the others at once as cancels below it | 85 of 9398 | 125 of 4928 |
+  | the same, a cancel behind it once it has answered, at its version | 58 of 6400 | not run |
+  | newer ones at once, cancels once the newest has answered | 1 of 6000 | not run |
+  | this one | 10 of 42000 | 190 of 39939 |
+
+  With the PUT through the same gateway as the DELETEs, on Tentacle, main left 42 of 19990 unlisted and this rule none
+  of 19993. Of 16 PUTs of a key through one gateway, main listed an older one for 1 of 10000 keys and this rule for none.
+
+  The review ran the same five requests at the driver, without HTTP, where they overlap more closely. Through one
+  gateway, on Tentacle, main left 40 of 9000 unlisted and this rule 13 of 96000, each of them by three completions that
+  changed places before librados (V64). Through two, with each key by one rule or the other in one process, main's left
+  564 of 95000 and this one 449, on both releases together.
+
+  The in-memory cluster hid what a wait does: completions land there in any order, and random runs showed the first of
+  the waiting rules better than main.
+- **Against main, in a model** of every schedule of three and of four puts, deletes and cancels, through one to three
+  gateways, a radosgw among them or not: this rule has no wrong end that main cannot reach with the same completions,
+  and far fewer schedules lead to one. Of the schedules of two completions through each of two gateways, landing in the
+  order they leave, 55296 end wrong with main's rule alone and 768 with this one alone. In one of the 768, one gateway
+  has DELs at 6 and 8, another ADDs at 2 and 4, and they land as 8, 2, 4, 6. The ADD at 4 applies with either rule.
+  Main's DEL at 6 then happens to remove it, and V54 has sent a cancel in that DEL's place.
+- **Also tried:** each completion behind the one before it, which queues without a limit on a key that many write; and
+  rounds, those submitted while any was unanswered sent together, which cost such a key a quarter to a third of its
+  writes.
 - **Behaviour:**
-  1. Of two completions of one key submitted in turn through one gateway, puts, deletes and cancels alike, the later
-     reaches the shard only once the earlier one's first send has answered, within the bound of 4. The OLH calls and the
-     awaited completions wait as they do now.
-  2. Completions of different keys never wait for each other, and no lock is held across a send. A key with one write
-     in flight costs no goroutine more than now, and nothing is kept for a key with none.
-  3. *To settle: a refused completion.* A reshard refuses one, which goes to its bucket's retrier, and one after it,
-     an identical request included, must neither overtake that retry nor deadlock with it. The queue still holds an
-     identical refused request once, and still retries one name's in the order queued.
-  4. *To settle: a hung send.* An op has no timeout by default (`rados_osd_op_timeout` is 0), so an earlier send that never
-     answers must not hold the later ones for good. The wait has a bound, a named constant with its reason; past it
-     the completion is sent out of order, as now, and a warning is logged. The bound holds for a completion however many
-     are ahead of it.
-  5. A write's answer waits for no completion it does not wait for now.
-  6. A manager that stops ends the waits at once. Each queued completion is sent, awaited or abandoned as one in flight
-     is now, and none outlives the stop.
-- **What stays possible,** as with radosgw: A and B through different gateways, and overlapping writers, whose replies
-  can come back in another order than their heads landed.
+  1. Of two completions of one entry submitted through one gateway, the older goes as a cancel unless it left before
+     the newer was submitted.
+  2. No completion waits for another, and no lock is held across a send. What is kept for an entry goes a second after
+     its last answer.
+  3. *A refused completion.* A reshard refuses one, which goes to its bucket's retrier as now. The rule applies again
+     when it is sent again. The queue still holds an identical refused request once.
+  4. A write's answer waits for no completion it does not wait for now, and a stop for none it does not.
+  5. A zone that logs its bucket index has each completion sent as it is, as now: the class logs no cancel, so one in
+     place of a write would keep the write from another zone.
+- **What stays possible.** Two ends are wrong: an older write listed in place of the newer one stored, and a stored
+  object that an older DEL has taken out of the listing and the stats. Requests through different gateways can still
+  leave either, as behind radosgw. Through one gateway they need three completions of an entry that change places
+  between leaving and librados (V64), one that comes over a second after the entry's others have answered, or one of the
+  awaited completions V54 leaves out (V60): those of a key's plain or null entry on a bucket ever versioned, and the
+  undo of a multipart completion whose upload another request ended.
 - **Seams:** none new.
 - **Specs:** the schedule above through one gateway, A's completion held: B is listed; the same through two gateways
-  keeps its present spec. A put, a delete and a cancel in each order; two keys, one held; a refused completion and a
-  later one, identical and not; a hung send and the bound; a stop with completions waiting.
+  keeps its present spec. An older put and delete, one of the newest's version, a cancel and a newer one, each sent at
+  once behind one that has not answered; two keys; refused completions, the newest first; the memory and its end; a zone
+  that logs. DELs of one version and of rising ones around another gateway's newer write. As integration specs with real
+  requests: the schedule through one gateway, the same with a multipart completion for A that is still asking for its
+  lock, and DELs of one version through two.
 - **Measured, before and after:** the rate at which the entry keeps another tag than the head's, in the 50 writers'
-  spec under `-race` on 4 CPUs; and time, allocations and the longest wait of a completion, for many writers of one key
-  and of many keys.
+  spec under `-race` on 4 CPUs; what a completion and a hot key cost; and the runs above.
 - **s3-tests (PP-19):** none: the race needs steps held apart.
 - **Exclusions and registry:** the #80894 entry's rgw-go line and the `docs/cgo-limitations.md` entry say what is left;
-  `docs/differences.md` gains the bound.
+  `docs/differences.md` gains the rule.
 - **Depends on:** the change to V44's 50 writers' spec that forces the schedule (branch `stale-entry-spec`); not V47.
   **PR:** one. **Brief:** about 25 lines.
 
@@ -5547,6 +5585,44 @@ completion takes part.
 - **Exclusions and registry:** the registry entry's rgw-go line; a difference, since radosgw keeps the empty version;
   the line on it in "CompleteMultipartUpload checks its lock again once its head is written".
 - **Depends on:** WP-45 merged. **PR:** one. **Brief:** about 20 lines.
+
+### Task V60: on a bucket ever versioned, an older write of a key stays listed after a newer one through one gateway
+
+V54's third review found it and forced it on both releases, on the emulator (2026-12-23). It is older than V54.
+
+- **Layer:** driver. **Cluster:** its forced schedule, as an integration spec.
+- **Files:** `internal/driver/indexop.go` (`completeSync`, `completeDelSync`), `internal/driver/headwrite.go`
+  (`completePlain`), `internal/driver/completion.go` (`entryOrder`), `internal/driver/null_completion.go`,
+  `internal/driver/mp_hold.go` (`undoHead`), specs;
+  `docs/differences.md`, `docs/cgo-limitations.md`, `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
+- **Why:**
+  - **The schedule.** The bucket was once versioned and is suspended. PUT A of a key writes its head and is slow to
+    complete, as when its old tail's garbage collection waits. PUT B runs whole and completes. PUT C loses to B and
+    cancels, which takes the entry's version back to -1:0 (tracker #80894). A's completion then lands over B's. The
+    listing shows A's ETag, size and mtime until the key's next change, and nothing is pending to mend it.
+  - V54 cures this on a bucket never versioned. There a completion goes through the completion manager, which knows
+    the newest of an entry. On a bucket whose flags carry `BUCKET_VERSIONED` the write awaits its completion and sends it
+    itself, so the manager knows of no newest, and C's cancel goes as it is.
+  - **Measured** in the 50 writers' spec, one gateway: on a suspended bucket 10 of 5537 runs with V54 and 10 of 6085
+    on main.
+- **Behaviour:**
+  1. An awaited completion of a key's plain or null entry counts for the entry's newest with the others, and goes by
+     V54's rule: a loser's cancel goes one epoch below it, and one that is older as it leaves is not sent as an ADD or
+     DEL. So does the DEL that undoes a multipart completion whose upload another request ended (WP-45), which is
+     awaited on a bucket never versioned too.
+  2. Whether the link or replay that awaited such an older one may go on is decided from the entry, as if the class had
+     skipped the completion.
+  3. `completeNullDel` keeps its compare: the manager knows of this gateway's completions alone.
+  4. No completion waits for another, and a key that nobody else writes costs no op more than now.
+- **Seams:** none new.
+- **Specs:** the schedule above, with A's completion before and after C's cancel, on a suspended bucket and on an enabled
+  one's null version; the same for a DELETE of the null version; the rate of the 50 writers' spec on a
+  suspended bucket, against an unversioned one's. On both releases.
+- **s3-tests (PP-19):** none: the race needs steps held apart.
+- **Exclusions and registry:** the exception for these entries goes from `docs/differences.md`, "An index
+  completion older than its entry's newest goes as a cancel", and from the #80894 entry.
+- **Depends on:** V54. **PR:** one. **Brief:** about 25 lines.
 
 ### Task V61: a write begun before versioning leaves the null version's list entry pending
 
@@ -5665,6 +5741,56 @@ makes it.
   `RemoveDamagedVersions`: either order, the later rebases. V37 follows V62. **PR:** one. **Brief:** about
   50 lines.
 
+### Task V64: one gateway's completions of an entry reach librados in the order they leave
+
+V54's fourth review met what is left of it on a Tentacle cluster, 2026-12-23. It is older than V54.
+
+- **Layer:** the RADOS client's seam and its goceph backend, and the driver's completion manager. **Cluster:** its
+  integration specs and the runs below.
+- **Files:** `internal/radosclient` (the seam), `internal/radosclient/goceph/pool.go`, `internal/driver/completion.go`
+  (`submit`, `leave`, `retry`), specs; `docs/cgo-limitations.md`, `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes, the request path down to the cgo boundary. Adversarial review applies (PP-14).
+- **Why:**
+  - V54 judges a completion as it leaves, and each then goes to librados from a goroutine of its own. Two that left in
+    one order can be submitted in the other. When three do, the entry ends wrong through one gateway.
+  - **The schedule.** A DEL and then a loser's cancel of a key leave, and are held up before librados. A newer PUT's ADD
+    leaves, and lands. The cancel lands next, one epoch below the DEL, which was the newest when it left, and takes the
+    entry's version there. The DEL then applies, and removes the entry of the object that is stored: it is neither
+    listed nor counted, and nothing is pending to mend it.
+  - librados and the OSD keep the order in which one client submits an object's ops, so only the way from the judging to
+    librados lacks one.
+  - **Measured** at the driver, four DELETEs of a key beside a PUT of it through one gateway on Tentacle: 13 of 96000
+    runs. In all 13 the older two were handed to the client 0.02 to 1.9 ms before the ADD and answered after it.
+- **Decision:** the client says when librados has an op, and the manager lets the next completion of the entry leave
+  only then. With the completions in the order they leave, V54's rule ends right through one gateway on each of the 1928
+  sequences of two, three and four, while the entry's newest is remembered (the review's model). Rejected: waiting for
+  the one before to answer, which V54 tried and which has an end that main does not have.
+- **Behaviour:**
+  1. Completions of one entry through one gateway are submitted to librados in the order they were judged. The judging
+     and the submission of one are not parted by another's.
+  2. A completion waits for the submission of those before it, never for an answer. Completions of other entries, and
+     the requests themselves, wait for nothing more than now.
+  3. A submission can be held up: by the client's own limit on ops in flight, or by the objecter's throttle
+     (`docs/cgo-limitations.md`, "The objecter throttle blocks the submitting thread"). It then holds up its own entry's
+     completions alone, and no lock another entry needs. One that fails before librados has it lets the next one go.
+  4. A completion that a reshard refused is judged anew as it is sent again, and takes its place in the order then.
+  5. A stop ends every such wait.
+  6. *To settle: sync mode.* There the call returns when the op has been answered, so it has no submission to report.
+     The completions go as V54 sends them, and the docs say so, unless the brief finds a way.
+- **Seams:** the client reports an op's submission. *To settle in the brief: its shape.* A new method of `Pool` needs
+  one in `internal/testutil/fakerados`, which takes the owner's yes first. A report through the write op needs none.
+- **Specs:** ops on one object, each submitted once the one before was, land in that order, in callback and in pipe
+  mode; a failed submission reports too. The schedule above, with the DEL and the cancel held between the judging and
+  the submission: the ADD stays behind them, and the object is listed. An entry held so holds no other. A stop with one
+  waiting. On both releases.
+- **Measured, before and after:** the run above, at least 96000 times, with none unlisted; and what a completion and a
+  key that many write cost.
+- **s3-tests (PP-19):** none: the race needs steps held apart.
+- **Exclusions and registry:** the exception for three completions that change places goes from `docs/differences.md`,
+  "An index completion older than its entry's newest goes as a cancel", from "Bucket index completions to one shard can
+  land out of order" and from the #80894 entry.
+- **Depends on:** V54. **PR:** one. **Brief:** about 25 lines.
+
 ## Order
 
 At most three implementers at once. A wave starts when the tasks it depends on have merged;
@@ -5700,6 +5826,7 @@ recordings land one at a time through the controller.
 | after the 50 writers' spec | V54 | branch `stale-entry-spec` merged, whose forced schedule V54 turns round for one gateway |
 | after V42 | V58 | V42 and V45 merged: V42's marker is what the write meets, and V45 changes `internal/driver/olh.go` |
 | after WP-45 | V59, not beside V58 | WP-45 merged, whose undo leaves the same state; V58 changes `internal/driver/olh.go` too |
+| after V54 | V60, V64 | V54 merged: V60's awaited completions join its rule, and V64 keeps the order it judges them in. Both change `internal/driver/completion.go`: either order, the later rebases |
 | after C20 and V53 | V61 | C20 and V53 merged: it extends C20's rule for the null version's list entry, and V53 changes the listing's repair |
 | after V49 and V53 | V62, then V37 | V49 and V53 merged: V62 makes a DELETE reach the clear V49 guards, and V53 changes the removal V62 uses; V37 keeps what V62 leaves of its state |
 

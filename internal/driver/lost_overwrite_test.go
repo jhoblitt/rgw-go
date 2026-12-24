@@ -914,11 +914,13 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 			Expect(heads.Load()).To(BeEquivalentTo(2 * len(errs)))
 			Expect(stored(ctx)).To(Equal("health"))
 
-			// Which writer's completion the entry keeps is not decided: nothing
-			// orders those of writers that overlap, and behind a loser's cancel
-			// the class applies one at any epoch (tracker #80894; the next spec
-			// forces it). So the entry may hold another writer's tag and mtime
-			// than the head's, and all the rest is the same whichever it is.
+			// Which writer's completion the entry keeps is not decided: behind a
+			// loser's cancel the class applies one at any epoch (tracker #80894; the
+			// next spec forces it). The gateway sends an older one as a cancel
+			// (entryOrder), but the emulator lands completions in any order, where
+			// librados keeps that of their submission, and three can change places.
+			// So the entry may hold another writer's tag and mtime than the head's,
+			// and all the rest is the same whichever it is.
 			st, e := stat(ctx), entry()
 			Expect(e.PendingMap).To(BeEmpty(), "ops pending on k's entry")
 			Expect([]any{e.Exists, e.Meta.ETag, e.Meta.AccountedSize}).To(Equal([]any{true, st.ETag, st.Size}), "k's entry describes its head")
@@ -935,7 +937,7 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 	// over the second's (tracker #80894), and only another change of the key
 	// puts the entry right.
 	for _, r := range releases() {
-		It(fmt.Sprintf("is listed as the write before it when that one's completion lands behind a loser's cancel, on %s", r), func(ctx SpecContext) {
+		It(fmt.Sprintf("is listed as the write before it when that one's completion lands behind the cancel of a loser on a third gateway, on %s", r), func(ctx SpecContext) {
 			open(ctx, r)
 			mustPut(ctx, key, "tag-old", "old")
 			slow, sent, held := s, make(chan struct{}), make(chan struct{})
@@ -953,9 +955,16 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 
 			ac = &aroundCluster{Cluster: c}
 			open(ctx, r)
+			second := s
+			ac = &aroundCluster{Cluster: c}
+			open(ctx, r)
+			third := s
 			atHeadWrites(func(attempt int) {
 				if attempt == 2 {
+					s = second
 					Expect(put(ctx, key, "tag-second", "the second one", op.PutParams{})).To(Succeed())
+					settle(second)
+					s = third
 					Eventually(func() string { return entry().Tag }).Should(Equal("tag-second"), "the second write is completed before the loser cancels")
 				}
 			})
@@ -986,6 +995,90 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 			Expect(setAttr(tags.Attr, "new-tags")(ctx)).To(Succeed())
 			settle(s)
 			Expect(listed()).To(Equal([]any{st.ETag, st.Size}), "the next change of the key completes with the head as it is")
+			intact(ctx)
+		})
+	}
+	// The gateway of the second write knows it when the loser is one of its own,
+	// and its cancel then leaves the entry one epoch below the second's.
+	for _, r := range releases() {
+		It(fmt.Sprintf("is listed as itself when the completion of the write before it, on another gateway, lands behind its own loser's cancel, on %s", r), func(ctx SpecContext) {
+			open(ctx, r)
+			mustPut(ctx, key, "tag-old", "old")
+			slow, sent, held := s, make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(held) })
+			DeferCleanup(release)
+			ac.set(func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
+				if cp, ok := completionOf(o); ok && cp.Tag == "tag-first" {
+					close(sent)
+					<-held
+				}
+				return send()
+			})
+			Expect(put(ctx, key, "tag-first", "the first", op.PutParams{})).To(Succeed())
+			Eventually(sent).Should(BeClosed(), "the first write's completion, held")
+
+			ac = &aroundCluster{Cluster: c}
+			open(ctx, r)
+			var completed rgwcls.EntryVer
+			atHeadWrites(func(attempt int) {
+				if attempt == 2 {
+					Expect(put(ctx, key, "tag-second", "the second one", op.PutParams{})).To(Succeed())
+					Eventually(func() string { return entry().Tag }).Should(Equal("tag-second"), "the second write is completed before the loser cancels")
+					completed = entry().Ver
+				}
+			})
+			Expect(put(ctx, key, "tag-loser", "a loser", op.PutParams{})).To(Succeed(), "radosgw answers a write that lost 200")
+			ac.set(nil)
+			settle(s)
+			Expect(stored(ctx)).To(Equal("the second one"))
+			completed.Epoch--
+			Expect(entry().Ver).To(Equal(completed), "the cancel's version")
+
+			release()
+			settle(slow)
+			settle(s)
+			st := stat(ctx)
+			Expect(entry().Meta.ETag).To(Equal(st.ETag))
+			Expect(entry().Tag).To(Equal("tag-second"))
+			Expect(entry().PendingMap).To(BeEmpty())
+			intact(ctx)
+		})
+	}
+	// The same through one gateway, which knows an entry's newest completion.
+	for _, r := range releases() {
+		It(fmt.Sprintf("is listed as itself when the write before it, through the same gateway, is slow to complete, on %s", r), func(ctx SpecContext) {
+			open(ctx, r)
+			mustPut(ctx, key, "tag-old", "old")
+			sent, held := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(held) })
+			DeferCleanup(release)
+			h := &headWritesOf{fn: func(attempt int) {
+				if attempt == 2 {
+					Expect(put(ctx, key, "tag-second", "the second one", op.PutParams{})).To(Succeed())
+				}
+			}}
+			var racing atomic.Bool
+			ac.set(func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
+				cp, ok := completionOf(o)
+				switch {
+				case !ok && racing.Load():
+					return h.around(o, send)
+				case !ok:
+					return send()
+				case cp.Tag == "tag-first":
+					close(sent)
+					<-held
+				}
+				return send()
+			})
+			Expect(put(ctx, key, "tag-first", "the first", op.PutParams{})).To(Succeed())
+			Eventually(sent).Should(BeClosed(), "the first write's completion, held")
+			racing.Store(true)
+			Expect(put(ctx, key, "tag-loser", "a loser", op.PutParams{})).To(Succeed(), "radosgw answers a write that lost 200")
+			release()
+			settle(s)
+			Expect(stored(ctx)).To(Equal("the second one"))
+			Expect(entry().Tag).To(Equal("tag-second"))
 			intact(ctx)
 		})
 	}

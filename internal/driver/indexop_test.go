@@ -296,6 +296,8 @@ var _ = Describe("indexOp", func() {
 		Expect(stale.Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
 		first.Complete(rgwcls.EntryVer{Pool: 7, Epoch: 10}, rgwcls.DirEntryMeta{Category: rgwcls.CategoryMain, Size: 10, AccountedSize: 10, ETag: "ten"})
 		Eventually(func() int { return c.Writes(rookIndexPool, "", oid) }).Should(Equal(4))
+		settle(s)
+		s.ForgetOrdersForTest()
 		lost.Cancel()
 		Eventually(func() int { return c.Writes(rookIndexPool, "", oid) }).Should(Equal(5))
 		en, _ := c.Entry(rookIndexPool, "", oid, "k")

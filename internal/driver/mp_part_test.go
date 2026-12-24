@@ -348,8 +348,9 @@ var _ = Describe("PutPart", func() {
 		Expect(execIn(rm, 0, "obj_remove", rgwcls.DecodeObjRemoveOp).KeepAttrPrefixes).To(Equal([]string{meta.AttrOLHPrefix}), "delete_obj's remove_rgw_head_obj")
 		Expect(rm.Flags()).To(Equal(radosclient.OpFlagFullTry), "set_pool_full_try")
 		Expect(indexOps(c, shard)).To(ConsistOf(
-			"prepare add", "complete add", "prepare add", "complete add", "prepare del", "complete del",
-		), "the upload's pair, the part's pair, and delete_obj's prepare and complete; the part's complete is not awaited")
+			"prepare add", "complete add", "prepare add", Or(Equal("complete add"), Equal("complete cancel")), "prepare del", "complete del",
+		), "the upload's pair, the part's pair, and delete_obj's prepare and complete; the part's complete is not awaited, "+
+			"so the newer DEL can be submitted before it leaves, and it then goes as a cancel (entryOrder)")
 		_, ok := c.Entry(rookIndexPool, "", shard, partIndexKey(prefix, 3))
 		Expect(ok).To(BeFalse(), "delete_obj completes the removal of the part's entry")
 		Expect(quotaSince()).To(Equal([2]int64{0, (6 << 20) - (4 << 20)}),

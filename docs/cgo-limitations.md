@@ -341,15 +341,29 @@ benchmark was re-run.
   unless a cancel landed between them (`docs/ceph-upstream-bugs.md`,
   "cls_rgw complete_op writes a stale epoch back when it cancels"): then the
   listing keeps the older write's ETag, size and mtime until the key's next
-  change. Of 50 writers of one key, 3 to 4% of the runs ended so; with each
-  key's completions sent in the order they were submitted, 6 of 2223 did.
-- **Cost:** one round trip to the index shard on every versioned write, on
-  every version an OLH replay removes, and on every write or attr write of
-  an object's plain or null entry on a bucket whose flags carry
-  `BUCKET_VERSIONED`. A versioned
-  write's link reads the instance entry its ADD completion writes,
-  and a link that reached the shard first would list the version without
-  its size or ETag, so the write waits for its completion before it links
+  change. So the gateway remembers an entry's newest unawaited completion, and
+  sends an older one as a cancel just below it (`entryOrder`,
+  `internal/driver/completion.go`), which leaves the end wrong only when three
+  change places on their way to librados. In a spec of 50 writers of one key,
+  41 of 10974 runs ended so without this and 8 of 10535 with it, and under the
+  race detector 99 of 3883 and 29 of 3562. That is on the emulator, which
+  answers a write in microseconds and lands completions in any order. On a
+  Tentacle cluster the driver ran four DELETEs of a key beside a PUT of it.
+  Through one gateway the stored object was missing from the listing after 40
+  of 9000 runs without this and 13 of 96000 with it: in each of the 13 a cancel
+  or a DEL, and another DEL, were handed to `Pool.Write` 0.02 to 1.9 ms before
+  the PUT's ADD and answered after it. With the PUT through a second gateway,
+  whose completions the first does not know of, and the two rules taken in turn
+  key by key in one process, it was missing after 564 of 95000 runs without this
+  and 449 of 95000 with it, on Squid and Tentacle together.
+- **Cost:** about 400 bytes and the key's name for each entry completed in
+  the last second (`docs/differences.md`, "An index completion older than its
+  entry's newest goes as a cancel"). Beyond that, one round trip to the index
+  shard on every versioned write, on every version an OLH replay removes, and
+  on every write or attr write of an object's plain or null entry on a bucket
+  whose flags carry `BUCKET_VERSIONED`. A versioned write's link reads the instance entry its ADD completion writes, and a link
+  that reached the shard first would list the version without its size or
+  ETag, so the write waits for its completion before it links
   (`indexOp.completeSync`, `internal/driver/indexop.go`; `docs/differences.md`,
   "A versioned write awaits its index completion"), where radosgw sends both
   without waiting. An OLH replay removes each version and then, on the same

@@ -482,6 +482,61 @@ func (s *Store) RelistUnlistedForTest(ctx context.Context, rec *op.BucketRecord)
 // submitted or queued and not yet done.
 func (s *Store) PendingCompletionsForTest() int { return s.w.completions.pending() }
 
+// HoldPoolsForTest has every look-up of a pool wait, as it does while another
+// one is opened, until release is called.
+func (s *Store) HoldPoolsForTest() (release func()) {
+	s.pools.mu.Lock()
+	return s.pools.mu.Unlock
+}
+
+// SetLogDataForTest sets whether the zone logs its data, and so the index ops
+// the bucket index log records. Call it before the first op.
+func (s *Store) SetLogDataForTest(on bool) { s.w.logData = on }
+
+// OrderedEntriesForTest is the number of index entries the completion manager
+// keeps an order for, and of those the ones with a completion unanswered.
+func (s *Store) OrderedEntriesForTest() (all, unanswered int) {
+	m := s.w.completions
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, e := range m.orders {
+		if e.unanswered > 0 {
+			unanswered++
+		}
+	}
+	return len(m.orders), unanswered
+}
+
+// OrderMemoryForTest is how long the completion manager remembers an index
+// entry's newest completion.
+func (s *Store) OrderMemoryForTest() time.Duration { return s.w.completions.orderMemory }
+
+// SetOrderMemoryForTest replaces it. Call it before the first completion.
+func (s *Store) SetOrderMemoryForTest(d time.Duration) { s.w.completions.orderMemory = d }
+
+// ForgetOrdersForTest has the completion manager forget at once the entries
+// with no completion unanswered, so that the next one of each goes as
+// radosgw's does.
+func (s *Store) ForgetOrdersForTest() {
+	m := s.w.completions
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k, e := range m.orders {
+		if e.unanswered == 0 && e.forget.Stop() {
+			delete(m.orders, k)
+		}
+	}
+}
+
+// DropOrdersForTest has the completion manager forget every entry, as the timer
+// of each would, and leaves the timers running.
+func (s *Store) DropOrdersForTest() {
+	m := s.w.completions
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	clear(m.orders)
+}
+
 // QueuedCompletionsForTest is the number of completions a reshard refused
 // that wait for their bucket's retrier to take them.
 func (s *Store) QueuedCompletionsForTest() int {

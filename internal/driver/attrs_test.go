@@ -231,6 +231,7 @@ var _ = Describe("SetObjectAttrs", func() {
 
 	It("cancels with radosgw's -1:0 and reports the race when the tag moved", func(ctx SpecContext) {
 		setup(ctx, denc.Squid)
+		s.ForgetOrdersForTest()
 		c.BeforeWrite(testDataPool, "", headOID, func(o *fakerados.Object) { o.Xattrs["user.rgw.idtag"] = []byte("tx-racer\x00") })
 		err := s.SetObjectAttrs(ctx, st, map[string][]byte{meta.AttrACL: encode(acl.DefaultPolicy(attrsOwner, "x"))}, nil)
 		Expect(err).To(MatchError(op.ErrConcurrentModification))
