@@ -354,3 +354,7 @@
 
 # GetBucketReplication of a bucket without a replication configuration, answered 404 ReplicationConfigurationNotFoundError; radosgw answers 200 with an empty configuration (differences: "GetBucketReplication answers that a bucket has no replication")
 ^s3tests\.functional\.test_s3::test_get_bucket_replication_not_configured$
+
+# A checksum trailer whose line ends in LF CRLF, as minio-go sends it, is read without the LF; Tentacle's radosgw keeps the LF, and refuses the signed form 403 SignatureDoesNotMatch and the unsigned one 400 BadDigest (differences: "aws-chunked trailer sections are read line by line")
+^s3tests\.functional\.test_headers::test_sigv4_unsigned_trailer_line_ends_in_lf_crlf$
+^s3tests\.functional\.test_headers::test_sigv4_signed_trailer_line_ends_in_lf_crlf$
