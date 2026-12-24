@@ -178,6 +178,9 @@ func (w *mixedSite) resend(ctx context.Context, u *upload, n int) *upload {
 	GinkgoHelper()
 	const size = 5 << 20 // every part's
 	body := strings.Repeat(string(rune('a'+n)), size)
+	if strings.HasPrefix(u.body[min((n-1)*size, len(u.body)):], body) {
+		body = strings.ToUpper(body)
+	}
 	next := *u
 	next.parts = append(slices.Clone(u.parts[:n-1]), u.send(ctx, w.rgwGo, int32(n), body)) //nolint:gosec // a part number
 	next.parts = append(next.parts, u.parts[min(n, len(u.parts)):]...)
@@ -310,19 +313,31 @@ func (w *mixedSite) recordRule(ctx context.Context, u *upload) {
 // setsManifest matches the write of an object's head.
 var setsManifest = cephtap.Step(func(st *radosclient.SetXattrStep) bool { return st.Name == meta.AttrManifest })
 
-// uploadChanges are what a client does to an upload of two parts while a
+// uploadChanges are what a client does to an upload of the parts given while a
 // completion of it is stalled, before it completes it again through the other
-// gateway. Both completions name the parts it left, of which the last has none.
+// gateway. Both completions name the parts it left, of which the last three have
+// none.
 var uploadChanges = []struct {
-	name string
-	do   func(ctx context.Context, w *mixedSite, u *upload) *upload
+	name  string
+	parts []string
+	// before is done before the first completion.
+	before, do func(ctx context.Context, w *mixedSite, u *upload) *upload
 }{
-	{"part 2 sent again", func(ctx context.Context, w *mixedSite, u *upload) *upload { return w.resend(ctx, u, 2) }},
-	{"part 1 sent again", func(ctx context.Context, w *mixedSite, u *upload) *upload { return w.resend(ctx, u, 1) }},
-	{"part 3 added", func(ctx context.Context, w *mixedSite, u *upload) *upload { return w.resend(ctx, u, 3) }},
-	{"both parts sent again", func(ctx context.Context, w *mixedSite, u *upload) *upload {
-		return w.resend(ctx, w.resend(ctx, u, 1), 2)
-	}},
+	{name: "part 2 sent again", parts: twoParts, do: func(ctx context.Context, w *mixedSite, u *upload) *upload { return w.resend(ctx, u, 2) }},
+	{name: "part 1 sent again", parts: twoParts, do: func(ctx context.Context, w *mixedSite, u *upload) *upload { return w.resend(ctx, u, 1) }},
+	{name: "part 3 added", parts: twoParts, do: func(ctx context.Context, w *mixedSite, u *upload) *upload { return w.resend(ctx, u, 3) }},
+	{name: "both parts sent again", parts: twoParts, do: resendBoth},
+	// The first completion names parts under prefixes drawn at random, which
+	// the second finds only among the parts' past ones.
+	{name: "both parts sent again twice", parts: twoParts, before: resendBoth, do: resendBoth},
+	{name: "the one part sent again", parts: []string{partBody}, do: func(ctx context.Context, w *mixedSite, u *upload) *upload { return w.resend(ctx, u, 1) }},
+}
+
+var twoParts = []string{partBody, partBody}
+
+func resendBoth(ctx context.Context, w *mixedSite, u *upload) *upload {
+	GinkgoHelper()
+	return w.resend(ctx, w.resend(ctx, u, 1), 2)
 }
 
 var _ = Describe("a completion that stalled past its lock while another gateway completed its upload", cephtest.CheckCluster, func() {
@@ -467,7 +482,10 @@ var _ = Describe("a completion that stalled past its lock while another gateway 
 						put(ctx, w.radosgw, key, "before", "")
 						nth = 2
 					}
-					u := begin(ctx, w.rgwGo, key, "", partBody, partBody)
+					u := begin(ctx, w.rgwGo, key, "", change.parts...)
+					if change.before != nil {
+						u = change.before(ctx, w, u)
+					}
 					landing := gw.Hold(rgwpause.At{Object: w.bucket(ctx).Info.Bucket.Marker + "_" + key, Step: "setxattr user.rgw.manifest", Nth: nth})
 					first := make(chan error, 1)
 					go func() { _, err := u.complete(ctx, late); first <- err }()
@@ -489,22 +507,83 @@ var _ = Describe("a completion that stalled past its lock while another gateway 
 				}
 			}, SpecTimeout(3*time.Minute))
 		}
-		It("leaves the object of other parts that a radosgw completed while its own clock stood still, in a bucket with "+in, func(ctx SpecContext) {
-			w := newMixedSite(ctx, versioning)
-			g, tap := w.tapped(ctx)
-			for i, change := range uploadChanges[:3] {
-				u := begin(ctx, w.rgwGo, fmt.Sprintf("k%d", i), "", partBody, partBody)
-				var n *upload
-				tap.On(setsManifest).Before(func(context.Context, cephtap.Op) {
+		// nth is which of rgw-go's head writes stalls: the first takes the key
+		// for free, and the second goes over the object it met there.
+		for _, nth := range []int{1, 2} {
+			at := fmt.Sprintf("head write %d of its own, while its clock stood still, in a bucket with %s", nth, in)
+			// stillStalled completes u through rgw-go and has during run at at.
+			stillStalled := func(ctx context.Context, w *mixedSite, g *awss3.Client, tap *cephtap.Tap, u *upload, during func()) error {
+				GinkgoHelper()
+				tap.On(setsManifest, cephtap.Object(w.bucket(ctx).Info.Bucket.Marker+"_"+u.key)).Skip(nth - 1).Before(func(context.Context, cephtap.Op) {
 					defer GinkgoRecover()
 					w.lapse(ctx, u)
-					n = change.do(ctx, w, u)
-					Expect(n.complete(ctx, w.radosgw)).Error().NotTo(HaveOccurred())
+					during()
 				}).Send()
 				_, err := u.complete(ctx, g)
-				keeps(ctx, w, change.name, n, u, err)
+				return err
 			}
-		}, SpecTimeout(3*time.Minute))
+			It("leaves the object of other parts that a radosgw completed before "+at, func(ctx SpecContext) {
+				w := newMixedSite(ctx, versioning)
+				g, tap := w.tapped(ctx)
+				for i, change := range uploadChanges {
+					key := fmt.Sprintf("k%d", i)
+					put(ctx, w.radosgw, key, "before", "")
+					u := begin(ctx, w.rgwGo, key, "", change.parts...)
+					if change.before != nil {
+						u = change.before(ctx, w, u)
+					}
+					var n *upload
+					err := stillStalled(ctx, w, g, tap, u, func() {
+						n = change.do(ctx, w, u)
+						Expect(n.complete(ctx, w.radosgw)).Error().NotTo(HaveOccurred())
+					})
+					keeps(ctx, w, change.name, n, u, err)
+				}
+			}, SpecTimeout(3*time.Minute))
+			It("answers 200 for the same parts that a radosgw completed before "+at, func(ctx SpecContext) {
+				w := newMixedSite(ctx, versioning)
+				g, tap := w.tapped(ctx)
+				put(ctx, w.radosgw, "k", "before", "")
+				u := begin(ctx, w.rgwGo, "k", "", partBody, partBody)
+				Expect(stillStalled(ctx, w, g, tap, u, func() {
+					Expect(u.complete(ctx, w.radosgw)).Error().NotTo(HaveOccurred())
+				})).To(Succeed())
+				w.collect(ctx)
+				Expect(w.fault(ctx, u, nil)).To(BeEmpty())
+			}, SpecTimeout(2*time.Minute))
+			It("leaves the object that a radosgw completed and moved to another class before "+at, func(ctx SpecContext) {
+				w := newMixedSite(ctx, versioning)
+				g, tap := w.tapped(ctx)
+				put(ctx, w.radosgw, "k", "before", "")
+				u := begin(ctx, w.rgwGo, "k", "", partBody, partBody)
+				err := stillStalled(ctx, w, g, tap, u, func() {
+					Expect(u.complete(ctx, w.radosgw)).Error().NotTo(HaveOccurred())
+					Expect(w.radosgw.CopyObject(ctx, &awss3.CopyObjectInput{
+						Bucket: aws.String("mixed"), Key: aws.String("k"), CopySource: aws.String("mixed/k"),
+						StorageClass: types.StorageClass(cold), MetadataDirective: types.MetadataDirectiveReplace,
+					})).Error().NotTo(HaveOccurred())
+				})
+				Expect(statusOf(err)).To(Equal(http.StatusInternalServerError), "rgw-go's answer: %v", err)
+				w.collect(ctx)
+				Expect(w.fault(ctx, u, nil)).To(BeEmpty())
+				Expect(w.stat(ctx, "k").Manifest.TailPlacement.PlacementRule.StorageClass).To(Equal(cold))
+			}, SpecTimeout(2*time.Minute))
+			It("leaves the object that another request wrote once the upload was aborted before "+at, func(ctx SpecContext) {
+				w := newMixedSite(ctx, versioning)
+				g, tap := w.tapped(ctx)
+				put(ctx, w.radosgw, "k", "before", "")
+				u := begin(ctx, w.rgwGo, "k", "", partBody, partBody)
+				err := stillStalled(ctx, w, g, tap, u, func() {
+					Expect(w.radosgw.AbortMultipartUpload(ctx, &awss3.AbortMultipartUploadInput{
+						Bucket: aws.String("mixed"), Key: aws.String("k"), UploadId: aws.String(u.id),
+					})).Error().NotTo(HaveOccurred())
+					put(ctx, w.radosgw, "k", "after", "")
+				})
+				Expect(statusOf(err)).To(Equal(http.StatusInternalServerError), "rgw-go's answer: %v", err)
+				w.collect(ctx)
+				Expect(w.fault(ctx, &upload{key: "k", body: "after"}, nil)).To(BeEmpty())
+			}, SpecTimeout(2*time.Minute))
+		}
 	}
 	It("replaces the object another upload of the same bytes made", func(ctx SpecContext) {
 		w := newMixedSite(ctx, unversioned)

@@ -349,6 +349,13 @@ func (s *Store) writeMeta(ctx context.Context, hw *headWrite, x *indexOp) (headR
 		case s.completedOtherwise(st, hw):
 			return x.abandon(errUploadHeld)
 		case replacedData(refused.st, st, hw.attrs[meta.AttrETag]):
+			if hw.hold != nil {
+				// To yield is to answer 200, which is not true of an upload
+				// another request ended.
+				if herr := hw.hold.check(ctx); herr != nil {
+					return x.abandon(herr)
+				}
+			}
 			return s.cancelWrite(hw, x, refused.err)
 		}
 	}
@@ -722,6 +729,13 @@ func (s *Store) doWriteMeta(ctx context.Context, hw *headWrite, x *indexOp, st, 
 		}
 		if s.completedOtherwise(st, hw) {
 			return x.abandon(errUploadHeld)
+		}
+		if holdsData(st) {
+			// st may be another completion's and name no part this one knows,
+			// where the lock lapsed in a stall no clock here saw.
+			if err = hw.hold.check(ctx); err != nil {
+				return x.abandon(err)
+			}
 		}
 	}
 	epoch, err := ref.pool.Write(ctx, ref.oid, w, radosclient.OpFlagNone)

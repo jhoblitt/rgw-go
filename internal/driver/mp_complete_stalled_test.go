@@ -117,6 +117,13 @@ func (w *unlinkedWorld) writesHead(kind stalledKind, steps []radosclient.Step) b
 	return manifest && exclusive == (w.head(kind.instance) == nil)
 }
 
+// looksBack reports whether a completion's op with steps is a look at its lock
+// once a head names its upload, and not one before it writes over an object.
+func (w *unlinkedWorld) looksBack(kind stalledKind, steps []radosclient.Step) bool {
+	h := w.head(kind.instance)
+	return callsMethod(steps, "assert_locked") && h != nil && bytes.Contains(h.Xattrs[meta.AttrManifest], []byte(w.up.ID))
+}
+
 // lost is what is wrong with the version instance of k: it is not there, or
 // names an object that is gone.
 func (w *unlinkedWorld) lost(ctx context.Context, instance string) string {
@@ -310,7 +317,7 @@ var _ = Describe("a completion that stalled past its lock", func() {
 						w := stalledWorld(ctx, rel, kind)
 						s, ac := w.gateway(ctx)
 						beforeOp(ac, func(_ int64, steps []radosclient.Step) {
-							if callsMethod(steps, "assert_locked") && w.c.Object(extraPoolName, "", w.mOID) != nil {
+							if w.looksBack(kind, steps) && w.c.Object(extraPoolName, "", w.mOID) != nil {
 								w.clock.Advance(lapsed)
 								Expect(w.s.Abort(ctx, w.up)).To(Succeed())
 							}
@@ -372,7 +379,7 @@ var _ = Describe("a completion that stalled past its lock", func() {
 						var written atomic.Bool
 						var acked []string
 						beforeOp(ac, func(n int64, steps []radosclient.Step) {
-							if callsMethod(steps, "assert_locked") {
+							if w.looksBack(kind, steps) {
 								written.Store(true)
 							}
 							if n != k || written.Load() {
@@ -410,7 +417,7 @@ var _ = Describe("a completion that stalled past its lock", func() {
 					var once sync.Once
 					asks := 0
 					beforeOp(ac, func(_ int64, steps []radosclient.Step) {
-						if callsMethod(steps, "assert_locked") {
+						if w.looksBack(kind, steps) {
 							asks++
 							once.Do(func() {
 								w.clock.Advance(lapsed)
@@ -441,7 +448,7 @@ var _ = Describe("a completion that stalled past its lock", func() {
 							Expect(w.s.Abort(ctx, w.up)).To(Succeed())
 						case landed.Load() && undo == nil && callsMethod(steps, "obj_remove"):
 							undo = steps
-						case landed.Load() && opName(steps) == "assert_locked":
+						case landed.Load() && w.looksBack(kind, steps):
 							asks.Add(1)
 						}
 					})
@@ -464,7 +471,7 @@ var _ = Describe("a completion that stalled past its lock", func() {
 						}
 						var once sync.Once
 						beforeOp(ac, func(_ int64, steps []radosclient.Step) {
-							if before && callsMethod(steps, "bucket_prepare_op") || callsMethod(steps, "assert_locked") {
+							if before && callsMethod(steps, "bucket_prepare_op") || w.looksBack(kind, steps) {
 								once.Do(func() { w.clock.Advance(lapsed); copy(record(), "other") })
 							}
 						})
@@ -517,7 +524,7 @@ var _ = Describe("a completion that stalled past its lock", func() {
 										case <-done:
 										}
 									})
-								case started && opName(steps) == "assert_locked":
+								case started && w.looksBack(kind, steps):
 									if asks++; asks == j {
 										goOn()
 									}
@@ -704,7 +711,7 @@ var _ = Describe("a completion that stalled past its lock", func() {
 						Expect(w.head("v1")).To(BeNil())
 					})
 				}
-				It("asks for its lock before its head write from half the term on, and when the clock went back", func(ctx SpecContext) {
+				It("asks for its lock before its head write over an object, from half the term on, and when the clock went back", func(ctx SpecContext) {
 					const term = 10 * time.Minute
 					for passed, want := range map[time.Duration]bool{0: false, term/2 - time.Second: false, term / 2: true, term - time.Second: true, -time.Second: true} {
 						w := stalledWorld(ctx, rel, kind)
@@ -725,7 +732,7 @@ var _ = Describe("a completion that stalled past its lock", func() {
 						Expect(s.Complete(ctx, w.completion(kind, "v1"), w.parts)).Error().NotTo(HaveOccurred())
 						settle(s)
 						driver.WaitQuotaRefreshesForTest(s)
-						Expect(asked).To(Equal(want), "after %v", passed)
+						Expect(asked).To(Equal(want || kind.over), "after %v", passed)
 					}
 				})
 				// The abort takes the lapsed lock while the head write is in
@@ -738,7 +745,7 @@ var _ = Describe("a completion that stalled past its lock", func() {
 							s, ac := w.gateway(ctx)
 							looks := 0
 							ac.setReadCtx(func(_ context.Context, o *radosclient.ReadOp) error {
-								if !slow || !callsMethod(o.Steps(), "assert_locked") {
+								if !slow || !w.looksBack(kind, o.Steps()) {
 									return nil
 								}
 								switch looks++; looks {
@@ -820,7 +827,7 @@ var _ = Describe("a completion that stalled past its lock", func() {
 						landed := false
 						var sent []string
 						ac.setReadCtx(func(_ context.Context, o *radosclient.ReadOp) error {
-							if !callsMethod(o.Steps(), "assert_locked") {
+							if !w.looksBack(kind, o.Steps()) {
 								return nil
 							}
 							sent = append(sent, "look")
@@ -858,7 +865,7 @@ var _ = Describe("a completion that stalled past its lock", func() {
 						s, ac := w.gateway(ctx)
 						asks := 0
 						ac.setReadCtx(func(_ context.Context, o *radosclient.ReadOp) error {
-							if !callsMethod(o.Steps(), "assert_locked") {
+							if !w.looksBack(kind, o.Steps()) {
 								return nil
 							}
 							asks++
@@ -876,7 +883,7 @@ var _ = Describe("a completion that stalled past its lock", func() {
 					s, ac := w.gateway(ctx)
 					fails := 0
 					ac.setReadCtx(func(_ context.Context, o *radosclient.ReadOp) error {
-						if callsMethod(o.Steps(), "assert_locked") && fails < 9 {
+						if w.looksBack(kind, o.Steps()) && fails < 9 {
 							fails++
 							return &radosclient.Error{Errno: int32(syscall.ETIMEDOUT), Op: "read"}
 						}
@@ -892,7 +899,7 @@ var _ = Describe("a completion that stalled past its lock", func() {
 						w := stalledWorld(ctx, rel, kind)
 						s, ac := w.gateway(ctx)
 						ac.setReadCtx(func(_ context.Context, o *radosclient.ReadOp) error {
-							if callsMethod(o.Steps(), "assert_locked") {
+							if w.looksBack(kind, o.Steps()) {
 								return &radosclient.Error{Errno: int32(errno), Op: "read"}
 							}
 							return nil
@@ -930,7 +937,7 @@ var _ = Describe("a completion that stalled past its lock", func() {
 							paused, resume, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 							var once sync.Once
 							beforeOp(ac, func(_ int64, steps []radosclient.Step) {
-								if callsMethod(steps, "assert_locked") {
+								if w.looksBack(kind, steps) {
 									once.Do(func() { close(paused); <-resume })
 								}
 							})
@@ -990,7 +997,7 @@ var _ = Describe("a completion that stalled past its lock", func() {
 	}
 
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		It(fmt.Sprintf("costs an ordinary completion one op and a replay one, on %v", rel), func(ctx SpecContext) {
+		It(fmt.Sprintf("costs an ordinary completion one op, one over an object two and a replay one, on %v", rel), func(ctx SpecContext) {
 			for _, kind := range stalledKinds {
 				w := stalledWorld(ctx, rel, kind)
 				// The first completion's removal of the meta object fails, so that
@@ -1018,7 +1025,7 @@ var _ = Describe("a completion that stalled past its lock", func() {
 				Expect(s.Complete(ctx, w.completion(kind, "v1"), w.parts)).Error().NotTo(HaveOccurred())
 				settle(s)
 				driver.WaitQuotaRefreshesForTest(s)
-				Expect(n.Load()).To(Equal(int64(1)), kind.name)
+				Expect(n.Load()).To(Equal(map[bool]int64{false: 1, true: 2}[kind.over]), kind.name)
 
 				before := w.head(kind.instance).Mtime
 				w.later(lapsed)

@@ -16142,12 +16142,22 @@ does the following.
     in progress". It tells such a head by the upload's prefixes, so it knows a copy
     of that object put back onto the key too. Once the upload is gone, a retry of
     the refused completion meets the same 500, as through a radosgw.
+  - Any other head that holds an object may be one that names no part rgw-go
+    listed, where every part was sent again in a stall that rgw-go's clock did not
+    see, or one that was moved to another storage class since. So rgw-go asks
+    whether it still holds the lock before it writes over a head, or yields to one
+    that was written under it. Once the upload is gone it leaves the head, and
+    answers the same 500. A completion over an object sends one read more.
   - What it cannot know:
-    - A completion whose every part was sent after rgw-go listed the parts, which
-      takes a clock of rgw-go's that stood still past the lock's term: the head is
-      replaced, and the object lost.
-    - A head that landed and was deleted or replaced again before that read. Its
-      parts are queued for the GC, and rgw-go's object names them.
+    - A radosgw's head that names no part rgw-go listed, or that was deleted or
+      replaced again before that read, while the upload still stands and its lock
+      is free. Either that radosgw stalled past the lock too, before it removed the
+      upload, or its removal failed: it then answers 200 and gives the lock back
+      ([rgw_op.cc:6588-6599](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6588-L6599),
+      [rgw_op.cc:7506-7517](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7506-L7517)).
+      In the first case both answer 200 and both objects are lost: rgw-go replaces
+      the radosgw's, whose completion queued for the GC the parts that rgw-go's
+      object names. In the second the parts are queued likewise.
     - On a bucket with versioning enabled, a version, since each completion
       writes a head of its own. Both answer 200 for a version that names the same
       parts, and deleting one loses the other's data. The parts sent again are
@@ -16192,12 +16202,12 @@ does the following.
 
   The head write of an unversioned object, or of a null version, replaces the
   object before it, and removing the head does not bring that object back.
-  rgw-go therefore makes the same check before the head write once half of
-  `rgw_mp_lock_max_time` has passed by the gateway's clock. A head write that
-  itself stalls, or a clock that stood still, still loses the replaced object,
-  as on radosgw. An ordinary completion sends one operation more, the
-  assertion; a replay, and an abort that keeps such a head's parts, one more,
-  the version's move.
+  rgw-go therefore makes the same check before it writes over an object, and
+  before any head write once half of `rgw_mp_lock_max_time` has passed by the
+  gateway's clock. A head write that itself stalls after that check still loses the
+  replaced object, as on radosgw. An ordinary completion sends one operation more,
+  the assertion, and one over an object two; a replay, and an abort that keeps such
+  a head's parts, one more, the version's move.
 
   Three outcomes are worse than radosgw's, which never checks:
   - A completion whose ten asks settle nothing answers 500 over a whole
