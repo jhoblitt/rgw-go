@@ -250,6 +250,38 @@ func encodeManifest(m meta.Manifest) []byte {
 	return e.Bytes()
 }
 
+// record is the record of part n of u, as stored and decoded.
+func (w *mixedSite) record(ctx context.Context, u *upload, n uint32) ([]byte, meta.UploadPartInfo) {
+	GinkgoHelper()
+	read := radosclient.NewReadOp()
+	res := read.OmapGetValsByKeys([]string{meta.MultipartPartKey(n)})
+	Expect(w.uploads(ctx).Read(ctx, metaOID(w.bucket(ctx), u.key, u.id), read, radosclient.OpFlagNone)).Error().NotTo(HaveOccurred())
+	b := res.Values[meta.MultipartPartKey(n)]
+	d := denc.NewDecoder(b)
+	info := meta.DecodeUploadPartInfo(d)
+	Expect(d.Err()).NotTo(HaveOccurred())
+	return b, info
+}
+
+// recordRule stores the bucket's placement rule in the record of each part of
+// u, where an rgw-go once kept it.
+func (w *mixedSite) recordRule(ctx context.Context, u *upload) {
+	GinkgoHelper()
+	records := map[string][]byte{}
+	for i := range u.parts {
+		n := uint32(i + 1) //nolint:gosec // a part number
+		_, info := w.record(ctx, u, n)
+		Expect(info.Manifest.HeadPlacementRule).To(BeZero())
+		info.Manifest.HeadPlacementRule = w.bucket(ctx).Info.PlacementRule
+		e := denc.NewEncoder()
+		info.Encode(e, cephlink.Release())
+		records[meta.MultipartPartKey(n)] = e.Bytes()
+	}
+	write := radosclient.NewWriteOp()
+	write.OmapSet(records)
+	Expect(w.uploads(ctx).Write(ctx, metaOID(w.bucket(ctx), u.key, u.id), write, radosclient.OpFlagNone)).Error().NotTo(HaveOccurred())
+}
+
 // setsManifest matches the write of an object's head.
 var setsManifest = cephtap.Step(func(st *radosclient.SetXattrStep) bool { return st.Name == meta.AttrManifest })
 
@@ -398,7 +430,11 @@ func (w *mixedSite) likeRadosgws(ctx context.Context, key string, write func(ctx
 // writer drew.
 func withoutRandom(key string, b []byte) []byte {
 	GinkgoHelper()
-	m := decodeManifest(b)
+	return masked(b, drawnFor(key, decodeManifest(b))...)
+}
+
+// drawnFor is what the writer of key's manifest m drew.
+func drawnFor(key string, m meta.Manifest) []string {
 	drawn := []string{m.Obj.Key.Instance, m.TailInstance}
 	prefixes := []string{m.Prefix}
 	for _, r := range m.Rules {
@@ -412,6 +448,11 @@ func withoutRandom(key string, b []byte) []byte {
 		}
 		drawn = append(drawn, p)
 	}
+	return drawn
+}
+
+// masked is b with an x for each character of drawn.
+func masked(b []byte, drawn ...string) []byte {
 	for _, s := range drawn {
 		if s != "" && s != meta.NullInstance {
 			b = bytes.ReplaceAll(b, []byte(s), bytes.Repeat([]byte("x"), len(s)))
@@ -519,7 +560,7 @@ var _ = Describe("the manifest rgw-go stores, beside a radosgw's of the same req
 		}
 	}, SpecTimeout(5*time.Minute))
 
-	It("is the same in a part's record, but for the head's placement rule, which radosgw leaves out", func(ctx SpecContext) {
+	It("is the same in a part's record, as is the rest of it", func(ctx SpecContext) {
 		w := newMixedSite(ctx, "")
 		put(ctx, w.radosgw, "src", largeBody, "")
 		for _, class := range []string{"", cold} {
@@ -540,24 +581,31 @@ var _ = Describe("the manifest rgw-go stores, beside a radosgw's of the same req
 				}},
 			} {
 				By(fmt.Sprintf("a part %s, to %q", send.name, class))
-				var u *upload
-				var rules []meta.PlacementRule
-				w.likeRadosgws(ctx, "k", func(ctx context.Context, g *awss3.Client) {
-					u = begin(ctx, g, "k", class)
+				var got [2][]byte
+				for i, g := range []*awss3.Client{w.rgwGo, w.radosgw} {
+					u := begin(ctx, g, "k", class)
 					send.fn(ctx, g, u)
-				}, func(ctx context.Context) []byte {
-					GinkgoHelper()
-					read := radosclient.NewReadOp()
-					res := read.OmapGetValsByKeys([]string{meta.MultipartPartKey(2)})
-					Expect(w.uploads(ctx).Read(ctx, metaOID(w.bucket(ctx), "k", u.id), read, radosclient.OpFlagNone)).Error().NotTo(HaveOccurred())
-					d := denc.NewDecoder(res.Values[meta.MultipartPartKey(2)])
-					info := meta.DecodeUploadPartInfo(d)
-					Expect(d.Err()).NotTo(HaveOccurred())
-					rules = append(rules, info.Manifest.HeadPlacementRule)
-					info.Manifest.HeadPlacementRule = meta.PlacementRule{}
-					return encodeManifest(info.Manifest)
-				})
-				Expect(rules).To(Equal([]meta.PlacementRule{w.bucket(ctx).Info.PlacementRule, {}}), "rgw-go's, and radosgw's")
+					b, info := w.record(ctx, u, 2)
+					modified := denc.NewEncoder()
+					modified.Time(info.Modified)
+					got[i] = masked(b, append(drawnFor("k", info.Manifest), strings.TrimPrefix(u.id, "2~"), string(modified.Bytes()))...)
+				}
+				Expect(hex.EncodeToString(got[0])).To(Equal(hex.EncodeToString(got[1])), "rgw-go's record, and radosgw's")
+			}
+		}
+	})
+
+	It("is the same of parts whose records name the placement rule an rgw-go once stored there", func(ctx SpecContext) {
+		w := newMixedSite(ctx, "")
+		for _, class := range []string{"", cold} {
+			for _, parts := range [][]string{{smallBody}, {partBody, largeBody, smallBody}} {
+				w.likeRadosgws(ctx, "k", func(ctx context.Context, g *awss3.Client) {
+					u := begin(ctx, w.rgwGo, "k", class, parts...)
+					w.recordRule(ctx, u)
+					Expect(u.complete(ctx, g)).Error().NotTo(HaveOccurred())
+					w.collect(ctx)
+					Expect(w.fault(ctx, u, nil)).To(BeEmpty())
+				}, func(ctx context.Context) []byte { return w.stat(ctx, "k").Attrs[meta.AttrManifest] })
 			}
 		}
 	})
