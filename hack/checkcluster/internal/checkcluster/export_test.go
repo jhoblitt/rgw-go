@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/testutil/checkrun"
 )
 
@@ -26,10 +27,15 @@ var (
 	ErrFull         = errFull
 	LetGo           = letGo
 	EndWhole        = endWhole
+	ErrLeft         = errLeft
+	Blame           = blame
 )
 
 // Marker is how a spec's file names the label of a run's specs.
 var Marker = string(marker)
+
+// Object is an object of the run's pools.
+type Object = object
 
 // Health is a health check's answer, with the cluster's age.
 type Health struct {
@@ -206,6 +212,10 @@ func (a Admin) Run(ctx context.Context, root, fsid string) error {
 func (a Admin) FSID() (string, error) { return a.c.FSID() }
 
 func (a Admin) Close() error { return a.c.Close() }
+
+func (a Admin) Pool(ctx context.Context, name, ns string) (radosclient.Pool, error) {
+	return a.c.Pool(ctx, name, ns)
+}
 
 func (a Admin) Open(ctx context.Context, run, dir string) error {
 	_, err := a.c.open(ctx, run, dir)

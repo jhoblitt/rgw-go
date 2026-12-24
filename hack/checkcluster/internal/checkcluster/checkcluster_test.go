@@ -16,6 +16,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/hack/checkcluster/internal/checkcluster"
+	"github.com/jhoblitt/rgw-go/hack/internal/specrun"
 	"github.com/jhoblitt/rgw-go/internal/testutil/checkrun"
 )
 
@@ -173,6 +174,47 @@ var _ = Describe("what a run may write and removes", func() {
 		Entry("with Z", "2026-12-23T19:37:12.123456Z"),
 		Entry("with an offset", "2026-12-23T19:37:12.123456+0000"),
 	)
+})
+
+var _ = Describe("what the specs left in the run's pools", func() {
+	var suites []specrun.Suite
+	BeforeEach(func() {
+		result := func(text, ns string) specrun.Result {
+			return specrun.Result{Package: "internal/op", Text: text, Output: "x\n" + checkrun.NamespaceLine(ns) + "\ny\n"}
+		}
+		suites = []specrun.Suite{{Package: "internal/op", Results: []specrun.Result{result("a put", "aaaa"), result("a copy", "bbbb")}}}
+	})
+
+	It("is no error when it is nothing", func() {
+		Expect(checkcluster.Blame(nil, suites)).To(Succeed())
+	})
+
+	It("is laid to the specs whose namespaces hold it", func() {
+		err := checkcluster.Blame([]checkcluster.Object{
+			{Pool: "r.meta", NS: "bbbb.default.rgw.buckets.index", OID: ".dir.m.1"},
+			{Pool: "r.data", NS: "bbbb.default.rgw.buckets.data", OID: "m_k"},
+			{Pool: "r.meta", NS: "aaaa", OID: "o"},
+			{Pool: "r.meta", OID: "stray"},
+			{Pool: "r.meta", NS: "cccc", OID: "lost"},
+		}, suites)
+		Expect(err).To(MatchError(checkcluster.ErrLeft))
+		Expect(err).To(MatchError(And(
+			ContainSubstring("5 of them"),
+			ContainSubstring(`2 by internal/op: a copy, such as ".dir.m.1" in namespace "bbbb.default.rgw.buckets.index" of r.meta`),
+			ContainSubstring(`1 by internal/op: a put, such as "o"`),
+			ContainSubstring(`1 by a spec that used no namespace, such as "stray"`),
+			ContainSubstring(`1 by a spec the report does not name, such as "lost"`),
+		)))
+	})
+
+	It("names twenty namespaces and counts the rest", func() {
+		var objects []checkcluster.Object
+		for i := range 23 {
+			objects = append(objects, checkcluster.Object{Pool: "r.meta", NS: fmt.Sprintf("n%02d", i), OID: "o"})
+		}
+		err := checkcluster.Blame(objects, suites)
+		Expect(err).To(MatchError(And(ContainSubstring("23 of them"), ContainSubstring(`"n19"`), Not(ContainSubstring(`"n20"`)), ContainSubstring("and in 3 namespaces more"))))
+	})
 })
 
 var _ = Describe("the process slots", func() {

@@ -77,3 +77,7 @@ func DataPool(run string) string { return run + ".data" }
 
 // Pools are the run's pools.
 func Pools(run string) []string { return []string{MetaPool(run), DataPool(run)} }
+
+// NamespaceLine is what a spec writes to its output for a namespace of its
+// own, so that the run can say whose an object is that it finds left.
+func NamespaceLine(ns string) string { return "the spec's namespace is " + ns }

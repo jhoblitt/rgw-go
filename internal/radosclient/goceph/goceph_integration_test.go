@@ -146,6 +146,32 @@ func (c *cancelAfterCheck) Err() error {
 	return nil
 }
 
+// namespace returns a RADOS namespace of the spec's own, which goes with it.
+func namespace(cluster radosclient.Cluster) string {
+	GinkgoHelper()
+	ns := cephtest.Namespace()
+	emptied(cluster, ns)
+	return ns
+}
+
+// emptied has the spec's end empty ns through cluster, or through another
+// connection when the spec closed that one. The process's shared connection
+// would keep the suite to one completion mode.
+func emptied(cluster radosclient.Cluster, ns string) {
+	GinkgoHelper()
+	DeferCleanup(func(ctx SpecContext) {
+		err := cephlink.Empty(ctx, cluster, cephtest.RunPool(), ns)
+		if isClosed(err) {
+			var again radosclient.Cluster
+			again, err = goceph.Connect(ctx, cephlink.Config())
+			Expect(err).NotTo(HaveOccurred())
+			defer func() { Expect(again.Close()).To(Succeed()) }()
+			err = cephlink.Empty(ctx, again, cephtest.RunPool(), ns)
+		}
+		Expect(err).NotTo(HaveOccurred(), "removing what the spec stored")
+	})
+}
+
 // The integration run's own copy of the unit spec: make integration runs only
 // the integration label, and CI runs each cluster's specs in that release's
 // builder, so this is where Squid's specs show they run Squid's librados.
@@ -171,7 +197,7 @@ var _ = Describe("goceph against a cluster", cephtest.CheckCluster, func() {
 				cluster, err = goceph.Connect(ctx, cfg)
 				Expect(err).NotTo(HaveOccurred())
 				DeferCleanup(func() { Expect(cluster.Close()).To(Succeed()) })
-				ns = cephtest.Namespace()
+				ns = namespace(cluster)
 				pool, err = cluster.Pool(ctx, cephtest.RunPool(), ns)
 				Expect(err).NotTo(HaveOccurred())
 				DeferCleanup(func() { Expect(pool.Close()).To(Succeed()) })
@@ -504,7 +530,7 @@ var _ = Describe("goceph against a cluster", cephtest.CheckCluster, func() {
 			})
 
 			It("passes a write guarded by guard_bucket_resharding with a positive ret_err on a shard not resharding", func(ctx SpecContext) {
-				ns, err := cluster.Pool(ctx, cephtest.RunPool(), cephtest.Namespace())
+				ns, err := cluster.Pool(ctx, cephtest.RunPool(), namespace(cluster))
 				Expect(err).NotTo(HaveOccurred())
 				DeferCleanup(func() { Expect(ns.Close()).To(Succeed()) })
 
@@ -1069,7 +1095,7 @@ var _ = Describe("goceph against a cluster", cephtest.CheckCluster, func() {
 			})
 
 			It("lists an object with its locator, which then reads it back", func(ctx SpecContext) {
-				ns, err := cluster.Pool(ctx, cephtest.RunPool(), cephtest.Namespace())
+				ns, err := cluster.Pool(ctx, cephtest.RunPool(), namespace(cluster))
 				Expect(err).NotTo(HaveOccurred())
 				DeferCleanup(func() { Expect(ns.Close()).To(Succeed()) })
 
@@ -1096,7 +1122,7 @@ var _ = Describe("goceph against a cluster", cephtest.CheckCluster, func() {
 			})
 
 			It("lists the objects in the namespace", func(ctx SpecContext) {
-				ns, err := cluster.Pool(ctx, cephtest.RunPool(), cephtest.Namespace())
+				ns, err := cluster.Pool(ctx, cephtest.RunPool(), namespace(cluster))
 				Expect(err).NotTo(HaveOccurred())
 				DeferCleanup(func() { Expect(ns.Close()).To(Succeed()) })
 				for _, name := range []string{"a", "b"} {
@@ -1210,7 +1236,7 @@ var _ = Describe("goceph listing pages and the fsid", cephtest.CheckCluster, fun
 			for i := range 20 {
 				names = append(names, fmt.Sprintf("page-%02d", i))
 			}
-			pool := fill(ctx, cephtest.Namespace(), names)
+			pool := fill(ctx, namespace(cluster), names)
 			all := listAll(ctx, pool)
 			Expect(all).To(ConsistOf(names))
 			Expect(pageFrom(ctx, pool, "", limit, len(all))).To(Equal(all))
@@ -1234,6 +1260,7 @@ var _ = Describe("goceph listing pages and the fsid", cephtest.CheckCluster, fun
 			names = append(names, fmt.Sprintf("nlist-%02d", i))
 		}
 
+		emptied(cluster, ns)
 		pool := fill(ctx, ns, names)
 		all := listAll(ctx, pool)
 		Expect(all).To(ConsistOf(names))

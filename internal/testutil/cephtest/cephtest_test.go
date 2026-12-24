@@ -6,9 +6,12 @@ import (
 	"path/filepath"
 
 	. "github.com/onsi/ginkgo/v2"
+	"github.com/onsi/ginkgo/v2/types"
 	. "github.com/onsi/gomega"
 
+	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
+	"github.com/jhoblitt/rgw-go/internal/testutil/checkrun"
 )
 
 // setEnv sets key to value, or unsets it for "", until the spec ends.
@@ -90,4 +93,16 @@ var _ = Describe("ClusterName", func() {
 		Entry("by the release alone", "", "rgw-go-squid"),
 		Entry("ended by RGW_GO_CLUSTER", "c16", "rgw-go-squid-c16"),
 	)
+})
+
+var _ = Describe("a spec that one release can pass", func() {
+	It("is left out of the runs on the others", func() {
+		for _, r := range []denc.Release{denc.Squid, denc.Tentacle} {
+			for _, on := range checkrun.Releases {
+				picks, err := types.ParseLabelFilter(checkrun.Filter(on))
+				Expect(err).NotTo(HaveOccurred())
+				Expect(picks(append(cephtest.On(r), cephtest.CheckCluster...))).To(Equal(on == r.String()), "one of %s on %s", r, on)
+			}
+		}
+	})
 })
