@@ -10,6 +10,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sync/errgroup"
 
@@ -346,9 +347,9 @@ func (s *Store) Complete(ctx context.Context, up *op.Upload, parts []op.Complete
 	rec, key := up.Bucket, up.Key
 	parts = op.SortCompleteParts(parts)
 	ref, err := s.metaRef(ctx, rec, key, up.ID)
-	cookie, first := newLockCookie(), false
+	hold, first := &completionHold{s: s, ref: ref, cookie: newLockCookie(), renewed: s.now()}, false
 	if err == nil {
-		first, err = s.lockMeta(ctx, ref, cookie)
+		first, err = s.lockMeta(ctx, ref, hold.cookie)
 	} else if !errors.Is(err, radosclient.ErrNotFound) {
 		return nil, err
 	}
@@ -367,17 +368,17 @@ func (s *Store) Complete(ctx context.Context, up *op.Upload, parts []op.Complete
 		return nil, fmt.Errorf("%w: locking upload %s: %w", op.ErrCompletionInProgress, up.ID, err)
 	}
 	ctx = context.WithoutCancel(ctx)
-	res, released, err := s.completeLocked(ctx, up, ref, cookie, first, parts)
+	res, released, err := s.completeLocked(ctx, up, hold, first, parts)
 	if !released {
-		s.unlockMeta(ctx, ref, cookie)
+		s.unlockMeta(ctx, ref, hold.cookie)
 	}
 	return res, err
 }
 
-// completeLocked is Complete under the lock; the bool reports that the lock
-// went with the meta object. first is lockMeta's.
-func (s *Store) completeLocked(ctx context.Context, up *op.Upload, ref mpRef, cookie string, first bool, parts []op.CompletePart) (*op.PutResult, bool, error) {
-	rec, key := up.Bucket, up.Key
+// completeLocked is Complete under the lock, hold; the bool reports that the
+// lock went with the meta object. first is lockMeta's.
+func (s *Store) completeLocked(ctx context.Context, up *op.Upload, hold *completionHold, first bool, parts []op.CompletePart) (*op.PutResult, bool, error) {
+	rec, key, ref := up.Bucket, up.Key, hold.ref
 	ms, err := s.readMeta(ctx, ref)
 	if errors.Is(err, radosclient.ErrNotFound) {
 		// get_obj_attrs's -ENOENT reaches the client as it is
@@ -388,7 +389,7 @@ func (s *Store) completeLocked(ctx context.Context, up *op.Upload, ref mpRef, co
 		return nil, false, err
 	}
 	if tag, ok := ms.attrs[attrMPCompletionTag]; ok {
-		return s.replayRecorded(ctx, up, ref, cookie, ms, parts, tag)
+		return s.replayRecorded(ctx, up, hold, ms, parts, tag)
 	}
 	reg, err := s.listAllParts(ctx, ref, up.ID)
 	if err != nil {
@@ -428,7 +429,7 @@ func (s *Store) completeLocked(ctx context.Context, up *op.Upload, ref mpRef, co
 			return nil, false, lerr
 		}
 		slog.InfoContext(ctx, "finishing a multipart completion whose meta object outlived its head write", slog.String("upload", up.ID))
-		released := s.retireUpload(ctx, up, ref, ms, &a.cleanup)
+		released := s.retireUpload(ctx, up, hold, ms, &a.cleanup)
 		return &op.PutResult{
 			ETag: a.etag, Size: cur.Size, Mtime: cur.Mtime, Epoch: cur.Epoch, Version: versionID(cur.Key), Checksum: cur.Checksum,
 			Tags: cur.Attrs[tags.Attr], OrigSize: cur.OrigSize(),
@@ -439,8 +440,8 @@ func (s *Store) completeLocked(ctx context.Context, up *op.Upload, ref mpRef, co
 		return nil, false, fmt.Errorf("completing upload %s: %w", up.ID, err)
 	}
 	tag := cmp.Or(up.WriteTag, s.w.randTag())
-	hold := &completionHold{s: s, ref: ref, cookie: cookie, tag: tag, renewed: s.now()}
-	if lerr := s.renewAndRecord(ctx, ref, cookie, tag, recordedInstance(key)); lerr != nil {
+	hold.tag, hold.renewed = tag, s.now()
+	if lerr := s.renewAndRecord(ctx, ref, hold.cookie, tag, recordedInstance(key)); lerr != nil {
 		return nil, false, fmt.Errorf("%w: renewing the lock of upload %s: %w", op.ErrCompletionInProgress, up.ID, lerr)
 	}
 	attrs := maps.Clone(ms.attrs)
@@ -485,7 +486,7 @@ func (s *Store) completeLocked(ctx context.Context, up *op.Upload, ref mpRef, co
 		// the head would have carried, and there is no version.
 		mtime, version = hw.mtime, ""
 	}
-	released := s.retireUpload(ctx, up, ref, ms, &a.cleanup)
+	released := s.retireUpload(ctx, up, hold, ms, &a.cleanup)
 	orig := a.size
 	if a.compressed {
 		orig = a.cs.OrigSize
@@ -510,7 +511,7 @@ func (s *Store) completeLocked(ctx context.Context, up *op.Upload, ref mpRef, co
 // NoSuchUpload, with nothing written. A version the record names whose head
 // is gone cannot be linked, and answers InternalError instead, the meta
 // object kept.
-func (s *Store) replayRecorded(ctx context.Context, up *op.Upload, ref mpRef, cookie string, ms *metaState, parts []op.CompletePart, tag []byte) (*op.PutResult, bool, error) {
+func (s *Store) replayRecorded(ctx context.Context, up *op.Upload, hold *completionHold, ms *metaState, parts []op.CompletePart, tag []byte) (*op.PutResult, bool, error) {
 	refused := fmt.Errorf("%w: an earlier completion of upload %s did not take effect, or its object was replaced", op.ErrNoSuchUpload, up.ID)
 	cur, err := s.recordedHead(ctx, up.Bucket, up.Key, ms.attrs)
 	if err != nil {
@@ -538,7 +539,7 @@ func (s *Store) replayRecorded(ctx context.Context, up *op.Upload, ref mpRef, co
 		}
 	}
 	slog.InfoContext(ctx, "finishing a recorded multipart completion whose meta object outlived its head write", slog.String("upload", up.ID))
-	released, err := s.retireStanding(ctx, up, ref, cookie, ms, cur, tag)
+	released, err := s.retireStanding(ctx, up, hold, ms, cur, tag)
 	if err != nil {
 		return nil, false, err
 	}
@@ -780,8 +781,8 @@ func (s *Store) completeRecordedEntry(ctx context.Context, rec *op.BucketRecord,
 	return x.completeSync(ctx, rgw.EntryVer{Pool: ref.pool.ID(), Epoch: cur.Epoch}, s.attrsEntry(cur, nil, cur.Mtime))
 }
 
-// retireUpload is what follows a completion's head write: the chain of
-// cleanup, the parts' history, to the GC under the upload id,
+// retireUpload is what follows the head write of a completion under hold: what
+// cleanup retired, the parts' history, to the GC under the upload id,
 // synchronously, as cleanup_part_history sends it
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_sal_rados.cc#L3132-L3146),
 // then the meta object's removal with cleanup's index entries, retried up
@@ -793,21 +794,51 @@ func (s *Store) completeRecordedEntry(ctx context.Context, rec *op.BucketRecord,
 // over, which keeps the object's own parts out of that cleanup. A removal
 // that keeps failing is logged, as radosgw logs it; the completion stands.
 // released reports that the lock went with the meta object.
-func (s *Store) retireUpload(ctx context.Context, up *op.Upload, ref mpRef, ms *metaState, cleanup *partCleanup) (released bool) {
-	if len(cleanup.chain) > 0 {
-		s.enqueueGC(ctx, cleanup.chain, up.ID)
+//
+// Whoever takes the lock once hold lapsed may complete the upload again with the
+// parts sent since, a radosgw above all, which knows no completion record. So
+// those go to the GC only after a removal that asserts hold, where radosgw
+// queues them first, and only if hold never lapsed, as it may have been taken
+// again after such a completion. The history goes there while hold stands
+// (mayFree). What a lapsed hold keeps from the GC is leaked, and logged. The
+// removal then goes on without it, since a radosgw's abort of an upload left
+// behind frees the object's own parts. One whose answer is lost frees nothing,
+// as the upload may stand and be completed again.
+func (s *Store) retireUpload(ctx context.Context, up *op.Upload, hold *completionHold, ms *metaState, cleanup *partCleanup) (released bool) {
+	if cleanup.search == nil {
+		cleanup.search = &earlierSearch{}
 	}
+	cleanup.search.until = hold.searchUntil()
+	s.lookEarlier(ctx, up.ID, cleanup)
+	s.queueRetired(ctx, up, cleanup, hold.mayFree)
+	ref := hold.ref
 	d := metaDelete{
 		rec: up.Bucket, key: up.Key, ref: ref, version: ms.version, mtime: ms.mtime,
 		removeObjs: cleanup.removeObjs, accounted: ms.size,
 	}
+	leave := func() {
+		logLeft(ctx, up, cleanup, 0, "the lock on a completed upload lapsed; the parts sent since are leaked")
+		cleanup.uploads, cleanup.earlier = nil, nil
+	}
 	for attempt := range maxMetaDeleteRetries {
 		err := s.deleteMeta(ctx, d)
+		if d.abort && errno(err) == syscall.EBUSY {
+			leave()
+			d.abort = false
+			err = s.deleteMeta(ctx, d)
+		}
 		if err == nil {
+			s.queueRetired(ctx, up, cleanup, uploadGone)
+			return true
+		}
+		if errors.Is(err, radosclient.ErrNotFound) { // whoever ended the upload frees its parts
 			return true
 		}
 		if !errors.Is(err, radosclient.ErrCanceled) || attempt == maxMetaDeleteRetries-1 {
 			slog.ErrorContext(ctx, "failed to remove the multipart meta object", slog.String("oid", ref.oid), slog.Any("error", err))
+			if !errors.Is(err, radosclient.ErrCanceled) {
+				logLeft(ctx, up, cleanup, 0, "a completed upload may still stand; if it was removed, the parts sent since are leaked")
+			}
 			return false
 		}
 		ms2, err := s.readMeta(ctx, ref)
@@ -820,7 +851,13 @@ func (s *Store) retireUpload(ctx context.Context, up *op.Upload, ref mpRef, ms *
 		if err := s.cleanupOrphanedParts(ctx, up, ref, cleanup); err != nil {
 			slog.ErrorContext(ctx, "failed to clean up orphaned parts", slog.String("upload", up.ID), slog.Any("error", err))
 		}
+		if hold.lapsed {
+			leave()
+		} else {
+			s.lookEarlier(ctx, up.ID, cleanup)
+		}
 		d.version, d.mtime, d.accounted, d.removeObjs = ms2.version, ms2.mtime, ms2.size, cleanup.removeObjs
+		d.abort, d.cookie = true, hold.cookie
 	}
 	return false
 }
@@ -830,19 +867,12 @@ func (s *Store) retireUpload(ctx context.Context, up *op.Upload, ref mpRef, ms *
 // v20.2.4
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L3882-L3945):
 // every part the meta object registers whose current prefix c has not handled
-// goes to the GC under the upload id, its stripes and head, with its head's
-// index entry added to c's, and so does its history.
+// is retired into c, its stripes and head and its head's index entry, and so is
+// its history. The caller queues them.
 func (s *Store) cleanupOrphanedParts(ctx context.Context, up *op.Upload, ref mpRef, c *partCleanup) error {
 	reg, err := s.listAllParts(ctx, ref, up.ID)
 	if err != nil {
 		return err
 	}
-	c.chain = nil
-	if err := s.retireParts(reg.all(), c); err != nil {
-		return err
-	}
-	if len(c.chain) > 0 {
-		s.enqueueGC(ctx, c.chain, up.ID)
-	}
-	return nil
+	return s.retireParts(reg.all(), c)
 }

@@ -2481,9 +2481,66 @@ Proposed by WP-14, and added to phase 2 by the owner on 2026-12-23. WP-51 is num
   line becomes "differs". Announce the difference to the rgw-rs session.
 - **Depends on:** WP-14. **PR:** one. **Brief:** about 30 lines.
 
+### Task WP-53: a part refused under a prefix it had before can be sent again
+
+Found on 2026-12-23 by WP-42, on the emulator and then on running radosgws v19.2.7 and v20.2.4, with both
+gateways' UploadPart. Known upstream as [#80923](https://tracker.ceph.com/issues/80923), whose fix,
+[ceph/ceph#72116](https://github.com/ceph/ceph/pull/72116), is open.
+
+- **Layer:** driver, and the op seam if the design needs it; integration. **Cluster:** yes.
+- **Files:** `streamPart`, `putPart` (`internal/driver/mp_part.go`), `GetUpload`
+  (`internal/driver/mp_upload.go`), `internal/op/multipart.go`;
+  `test/integration/multipart_resent_test.go`; `docs/differences.md`; the registry entry's
+  **rgw-go** line.
+- **Security boundary:** yes: the write path of an untrusted request. No data is at risk.
+- **Why,** mechanism only:
+  - A part's first upload takes the upload's own prefix, and a later one a random prefix, which a
+    gateway picks only when the head under the upload's own prefix exists.
+  - A radosgw's completion that refuses a later part has queued the part's earlier uploads by then
+    (registry, "radosgw's refused completion leaves a part that can never be sent again"). Once the
+    GC has run, that head is gone. The next UploadPart of the number, through either gateway, takes
+    the upload's own prefix again, writes the whole part, and is refused by the class at its
+    registration: the prefix is in the part's history. The client gets 409 BucketAlreadyExists, and
+    so does every retry, until it aborts the upload and sends every part again.
+  - rgw-go's own completion queues nothing before its head write, so a zone without a radosgw does
+    not get there.
+- **Decided:** the prefix is chosen before the first byte is written, from the part's record. To
+  choose another one when the class answers EEXIST is too late: that answer comes once the body has
+  been read, and a request's body cannot be read twice.
+- **Behaviour:**
+  1. An UploadPart or an UploadPartCopy of a number the upload has a record of writes under a fresh
+     random prefix from its first byte, whatever became of the part's earlier heads. It is
+     registered and answers 200, after a radosgw's refused completion and a GC pass too.
+  2. A number the upload has no record of takes the upload's own prefix, as today, and a random one
+     when that head exists, as an UploadPart that stopped before its registration leaves it.
+  3. No request costs a RADOS operation more. An UploadPart reads the meta object before the body, and
+     the part's record comes with that read. A part sent again costs one fewer, the exclusive create
+     that found the head, and sends its first chunk once.
+  4. A part the class refuses all the same, its record having changed since that read, answers as
+     today, and the next one succeeds.
+  5. The stored formats stay as they are, and a radosgw lists, completes and aborts the upload.
+- **Specs:** on a cluster, on both releases, with a real radosgw's refused completion and
+  `radosgw-admin gc process --include-all`, as WP-42's specs reach that state: the part sent again
+  by each request, with each gateway as the sender of the earlier uploads; the upload then
+  completed, by each gateway, and aborted, with nothing left in the pool and the object read back
+  whole; a part first sent, a part sent again without a GC pass, and a part whose first UploadPart
+  stopped before it registered; a part whose current head is gone, as a radosgw's abort leaves it that
+  queued the parts and stopped before it removed the upload, sent again after a GC pass; the
+  operations of a part sent once and sent again counted. A radosgw's own UploadPart is held to its
+  409, so a radosgw that carries #72116 fails the spec, which is the signal to update the registry.
+  Deliberate breaks: the record not read; a past prefix alone looked for, and not the current one; the
+  random prefix taken for every part.
+- **s3-tests (PP-19):** none: the test must wait for a GC pass, which by default frees nothing for
+  two hours. Upstream's, `test_multipart_upload_part_after_refused_complete` in
+  [ceph/s3-tests#763](https://github.com/ceph/s3-tests/pull/763), needs a gateway with short GC timers.
+- **Exclusions and registry:** `docs/differences.md`: a part sent again after such a completion is
+  stored where radosgw answers 409. The registry entry's **rgw-go** line becomes "differs".
+- **Depends on:** WP-42 merged, whose cleanup frees the prefixes this task no longer reuses and whose
+  cluster specs it extends. **PR:** one. **Brief:** about 15 lines.
+
 ### Task WP-54: a completed object names every part it was completed with
 
-Numbered on 2026-12-23 from WP-42's review. WP-51 and WP-53 are numbered on other branches.
+Numbered on 2026-12-23 from WP-42's review. WP-51 is numbered on another branch.
 
 - **Layer:** meta, driver; integration. **Cluster:** yes, both releases.
 - **Files:** `Manifest.Append` (`internal/meta/manifest_multipart.go`) and, beside it, the corrected
@@ -2879,6 +2936,7 @@ Everything starts after the index's deferred benchmark run and the shared tasks 
 | late | WP-47 | WP-44 merged |
 | after WP-46 | WP-48 | WP-45 and WP-46 merged |
 | after WP-14 (a) | WP-52 | WP-14 merged |
+| after WP-42 | WP-53 | WP-42 merged |
 | late | WP-49, WP-50 | WP-46 merged; WP-45 merged and WP-48's design |
 | any time | WP-55 | nothing |
 | next, before other new work | WP-57 | WP-42 merged |

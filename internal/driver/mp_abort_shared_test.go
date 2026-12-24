@@ -404,8 +404,11 @@ var _ = Describe("an abort of an upload whose recorded version was never linked"
 				w.radosgwCompletes(ctx, "v2")
 				// The part's record is again the one v1 was completed from.
 				w.c.Object(extraPoolName, "", w.mOID).Omap["part.00000002"] = second
+				settle(w.s)
+				queued := chainOIDs(allGCEntries(w.c)) // by v2's completion, every earlier upload of its parts
 				Expect(w.s.Abort(ctx, w.up)).To(MatchError(op.ErrNoSuchUpload))
-				Expect(chainOIDs(allGCEntries(w.c))).NotTo(ContainElement(HaveSuffix(".2_1")))
+				settle(w.s)
+				Expect(chainOIDs(allGCEntries(w.c))).To(ConsistOf(queued))
 			})
 			It("keeps what a version names of a part sent again since", func(ctx SpecContext) {
 				w := newUnlinkedWorldOf(ctx, rel, "bucket_link_olh", func(w *unlinkedWorld) { w.resend(ctx, 2, sharedPart) })

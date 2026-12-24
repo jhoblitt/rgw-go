@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"errors"
+	"iter"
 	"log/slog"
 	"slices"
 	"sync"
@@ -98,33 +99,57 @@ func gcBaseSize(tag string) int { return 6 + 4 + 6 + 4 + len(tag) + 8 + 6 + 4 }
 // within rgw_max_chunk_size, and when an entry is refused, the objects it and
 // the rest of the chain hold are deleted inline. It never fails the caller.
 func (s *Store) enqueueGC(ctx context.Context, chain []rgw.GCObj, tag string) {
+	s.enqueueGCWhile(ctx, slices.Values(chain), tag, func() bool { return true })
+}
+
+// enqueueGCWhile is enqueueGC for a chain made as it is sent, of which it holds
+// one entry at a time. It asks may before each entry and each inline delete, and
+// once that refuses it leaves the rest of the chain alone: all is then false, and
+// sent how many objects came before.
+func (s *Store) enqueueGCWhile(ctx context.Context, chain iter.Seq[rgw.GCObj], tag string, may func() bool) (sent int, all bool) {
 	limit := int(min(s.w.opts.chunkSize, uint64(1<<62))) //nolint:gosec // bounded above
 	base := gcBaseSize(tag)
 	total := base
 	var batch []rgw.GCObj
-	for i, o := range chain {
+	refused := false
+	// send ends batch and leaves in it what the next entry starts with.
+	send := func() bool {
+		if refused {
+			n := s.deleteInline(ctx, batch, tag, may)
+			ok := n == len(batch)
+			sent, batch = sent+n, batch[:0]
+			return ok
+		}
+		if !may() {
+			return false
+		}
+		err := s.sendGCChain(ctx, batch, tag)
+		if err == nil {
+			sent, batch = sent+len(batch), batch[:0]
+			return true
+		}
+		slog.WarnContext(ctx, "gc enqueue failed; deleting the tails inline", slog.String("tag", tag), slog.Any("error", err))
+		refused = true
+		n, last := s.deleteInline(ctx, batch, tag, may), len(batch)-1
+		// send_split_chain's --it repeats the refused entry's last object
+		// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_gc.cc#L89-L96),
+		// which counts once.
+		sent, batch = sent+min(n, last), append(batch[:0], batch[last])
+		return n > last
+	}
+	for o := range chain {
 		size := gcObjSize(o)
 		if len(batch) > 0 && total+size > limit {
-			if err := s.sendGCChain(ctx, batch, tag); err != nil {
-				slog.WarnContext(ctx, "gc enqueue failed; deleting the tails inline", slog.String("tag", tag), slog.Any("error", err))
-				// The failed batch and the chain from the batch's last
-				// object on, which send_split_chain's --it repeats
-				// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_gc.cc#L89-L96).
-				s.deleteInline(ctx, append(slices.Clone(batch), chain[i-1:]...), tag)
-				return
+			if !send() {
+				return sent, false
 			}
-			batch, total = batch[:0], base
+			total = base
 		}
 		batch = append(batch, o)
 		total += size
 	}
-	if len(batch) == 0 {
-		return
-	}
-	if err := s.sendGCChain(ctx, batch, tag); err != nil {
-		slog.WarnContext(ctx, "gc enqueue failed; deleting the tails inline", slog.String("tag", tag), slog.Any("error", err))
-		s.deleteInline(ctx, batch, tag)
-	}
+	all = len(batch) == 0 || send()
+	return sent, all
 }
 
 // sendGCChain is RGWGC::send_chain
@@ -159,14 +184,19 @@ func (s *Store) sendGCChain(ctx context.Context, objs []rgw.GCObj, tag string) e
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6155-L6194):
 // refcount put(tag, implicit) under full-try on every object,
 // rgw_multi_obj_del_max_aio at a time, failures logged. v19.2.6 sends them
-// one at a time; the requests are the same.
-func (s *Store) deleteInline(ctx context.Context, objs []rgw.GCObj, tag string) {
+// one at a time; the requests are the same. It asks may before each, and
+// stops once that refuses: it returns how many objects it is done with.
+func (s *Store) deleteInline(ctx context.Context, objs []rgw.GCObj, tag string, may func() bool) int {
 	sem := semaphore.NewWeighted(int64(s.w.opts.multiObjDelMaxAIO))
 	var wg sync.WaitGroup
-	for _, o := range objs {
+	defer wg.Wait()
+	for i, o := range objs {
 		if err := sem.Acquire(ctx, 1); err != nil {
 			slog.WarnContext(ctx, "inline tail delete abandoned; the tails are leaked", slog.String("tag", tag), slog.Any("error", err))
 			break
+		}
+		if !may() {
+			return i
 		}
 		wg.Go(func() {
 			defer sem.Release(1)
@@ -185,5 +215,5 @@ func (s *Store) deleteInline(ctx context.Context, objs []rgw.GCObj, tag string) 
 			}
 		})
 	}
-	wg.Wait()
+	return len(objs)
 }

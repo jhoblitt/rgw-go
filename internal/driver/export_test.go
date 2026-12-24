@@ -63,6 +63,14 @@ func CaptureDebugLog(w io.Writer) (restore func()) {
 	return restore
 }
 
+// NamesPartForTest reports whether a version of manifest m names the upload of
+// part under prefix (namedParts).
+func NamesPartForTest(m *meta.Manifest, prefix string, part uint32) bool {
+	var named namedParts
+	named.add(m)
+	return named.has(prefix, part)
+}
+
 // ChecksumBatchForTest writes p, unless it is empty, to the checksum sink of
 // req for a body of size bytes, -1 when unknown, as the plaintext stage
 // writes its sinks, and returns the size of the CRC64NVME batch the sink

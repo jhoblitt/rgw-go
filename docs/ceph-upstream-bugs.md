@@ -624,6 +624,8 @@ its checks against the source at a named tag.
 | [radosgw registers a part numbered below 1, which no completion or abort lists](#radosgw-registers-a-part-numbered-below-1-which-no-completion-or-abort-lists) | pending | [ceph/ceph#69336](https://github.com/ceph/ceph/pull/69336), tentacle [#71238](https://github.com/ceph/ceph/pull/71238) (the refusal alone) | ✓ |
 | [radosgw's abort leaves an empty part's head and its index entry](#radosgws-abort-leaves-an-empty-parts-head-and-its-index-entry) | [#85486](https://tracker.ceph.com/issues/85486) | [ceph/ceph#75779](https://github.com/ceph/ceph/pull/75779) | ✓ |
 | [radosgw retires a part's earlier uploads by the stripes of its last one](#radosgw-retires-a-parts-earlier-uploads-by-the-stripes-of-its-last-one) | [#85486](https://tracker.ceph.com/issues/85486) | [ceph/ceph#75779](https://github.com/ceph/ceph/pull/75779) | ✓ |
+| [radosgw's refused completion leaves a part that can never be sent again](#radosgws-refused-completion-leaves-a-part-that-can-never-be-sent-again) | [#80923](https://tracker.ceph.com/issues/80923) | [ceph/ceph#72116](https://github.com/ceph/ceph/pull/72116) |  |
+| [radosgw's completion queues a part's earlier uploads by the size of its last, however many there are](#radosgws-completion-queues-a-parts-earlier-uploads-by-the-size-of-its-last-however-many-there-are) | pending | pending | ✓ |
 | [radosgw writes a bucket tag's key as a member name, unescaped, in the admin bucket stats](#radosgw-writes-a-bucket-tags-key-as-a-member-name-unescaped-in-the-admin-bucket-stats) | pending | pending | ✓ |
 | [radosgw's admin JSON copies a string that is not UTF-8](#radosgws-admin-json-copies-a-string-that-is-not-utf-8) | none | none | ✓ |
 | [radosgw's list_parts reads an upload's whole part omap for every page once its part numbers have a gap](#radosgws-list_parts-reads-an-uploads-whole-part-omap-for-every-page-once-its-part-numbers-have-a-gap) | pending | pending | ✓ |
@@ -12322,6 +12324,17 @@ Every new entry adds its row to this table, in document order.
     lands over the freed parts and answers 200. A placement group of the data
     pool that blocks past the lock's term is enough, when the client gives up
     and aborts meanwhile.
+  - A completion also frees parts under a lock it no longer holds. When a part
+    sent meanwhile cancels its removal of the upload, it queues every part it did
+    not assemble and tries the removal again
+    ([rgw_op.cc:6500-6533](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6500-L6533),
+    [rgw_op.cc:7387-7420](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7387-L7420)).
+    A completion that takes the lapsed lock before that removal lands names those
+    parts, answers 200, and loses their data to the GC. Seen between two
+    gateways on rgw-go's emulator, rgw-go having had the same order. Main's
+    renewal, below, makes this rarer, but its loop still queues without a look at
+    the lock
+    ([rgw_op.cc:8099-8132](https://github.com/ceph/ceph/blob/9ab3b6e7ee1d7120a9ef4e0473a571240624001d/src/rgw/rgw_op.cc#L8099-L8132)).
   - Main renews the lock every half duration and refuses the head write with
     500 InternalError, "This multipart completion is already in progress",
     when a renewal failed (merge c1f7de9e4e6, not an ancestor of v20.2.4;
@@ -12339,7 +12352,9 @@ Every new entry adds its row to this table, in document order.
   checks the lock again after the head write, and removes the head when
   another request ended the upload (`completionHold`,
   `internal/driver/mp_hold.go`; "CompleteMultipartUpload checks its lock
-  again once its head is written").
+  again once its head is written"). It frees a part sent meanwhile only after a
+  removal that asserts the lock, and only if it never had to take that again
+  (`retireUpload`, `internal/driver/mp_complete.go`).
 - **Upstream:** [#75375](https://tracker.ceph.com/issues/75375)
   (Backporting); fixed by
   [ceph/ceph#67696](https://github.com/ceph/ceph/pull/67696).
@@ -41344,16 +41359,20 @@ Every new entry adds its row to this table, in document order.
   retire an empty part's head and its entry (docs/differences.md, "Every
   part an upload registers is retired with it"). Its bucket delete answers
   409 BucketNotEmpty over entries a radosgw's abort left (`checkIndexCount`,
-  `internal/driver/bucketops.go`). It mirrors radosgw's completion, which
-  leaves the 0-byte head of an empty part it assembles.
+  `internal/driver/bucketops.go`). Its completion queues the head of an empty
+  part it assembles for the GC (`retirePart`, `internal/driver/mp_cleanup.go`):
+  at both releases every walk of the object's manifest, for a read, a part's
+  bounds, a copy or a delete, stops at the object's last byte, before it comes
+  to an empty part. What a radosgw leaves of an upload it completes or aborts,
+  no gateway can find.
 - **Upstream:** we filed [#85486](https://tracker.ceph.com/issues/85486), New,
   whose fix, [ceph/ceph#75779](https://github.com/ceph/ceph/pull/75779), is
-  open as a draft ("rgw: free the objects that re-uploaded and empty
-  multipart parts leave", read at c8bb43f40ba): an abort and
-  `cleanup_orphaned_parts` unlink an empty part's head, queue it for the GC
-  and free the part's earlier uploads, and a completion queues the heads of
-  empty parts once the object is written. The two cover every case above. The
-  objects and entries an earlier abort left stay.
+  open ("rgw: free the objects that re-uploaded and empty multipart parts
+  leave", read at c8bb43f40ba): an abort and `cleanup_orphaned_parts` unlink
+  an empty part's head, queue it for the GC and free the part's earlier
+  uploads, and a completion queues the heads of empty parts once the object is
+  written. The two cover every case above. The objects and entries an earlier
+  abort left stay.
 - **Found:** plan task WP-33, 2026-12-22, reading how an abort walks a
   part's manifest; seen on rgw-go, which mirrored it, over its RADOS
   emulator, and then reproduced on radosgw.
@@ -41415,22 +41434,154 @@ Every new entry adds its row to this table, in document order.
   v18.2.0 and in quincy from v17.2.8, read at
   v17.2.8, v18.2.0, v19.2.0, v19.2.7, v20.2.0, v20.2.4, v20.2.6, v21.3.0,
   v22.0.0 and main as at 9ab3b6e7ee1. v17.2.7 keeps no part history.
-- **rgw-go:** reproduces it (`retirePart`, `internal/driver/mp_cleanup.go`),
-  but for an empty last upload it queues the earlier head too. Its quota
+- **rgw-go:** differs: a completion, an abort and a bucket delete find by
+  their stripes' names how many each earlier upload has, and queue them all
+  (`findEnd`, `internal/driver/mp_earlier.go`; docs/differences.md, "Every
+  part an upload registers is retired with it"), of an upload a radosgw took
+  parts of too. A radosgw that completes or aborts the upload instead leaves
+  what this entry says, and removes the record that names it, so rgw-go cannot
+  free it. Counting up from the last upload's stripes, as #75779 does, would
+  miss some: a radosgw's completion that refuses a later part has queued the
+  first stripes of each earlier one, and a part sent again in fewer before the
+  GC runs then meets a missing stripe with others past it. rgw-go's quota
   cache does as radosgw's: an abort takes the current parts' accounted size
   off it alone (`abortState.count`, `internal/driver/mp_abort.go`).
 - **Upstream:** we filed [#85486](https://tracker.ceph.com/issues/85486), New,
   whose fix, [ceph/ceph#75779](https://github.com/ceph/ceph/pull/75779), is
-  open as a draft (read at c8bb43f40ba): past the stripes the last upload's
-  manifest lays out, `cleanup_part_history` stats the earlier upload's next
-  ones by name and queues each that exists, up to the first it cannot stat.
-  It goes by the names stored, so it frees what a part that compresses
-  better leaves too, which neither names. Both leave out the gateway's quota
-  cache, which an abort still leaves counting the earlier uploads. Stripes
-  already left stay.
+  open (read at c8bb43f40ba): past the stripes the last upload's manifest lays
+  out, `cleanup_part_history` stats the earlier upload's next ones by name and
+  queues each that exists, up to the first it cannot stat. It goes by the
+  names stored, so it frees what a part that compresses better leaves too,
+  which neither names. Both leave out the gateway's quota cache, which an
+  abort still leaves counting the earlier uploads. Stripes already left stay.
 - **Found:** plan task WP-33, 2026-12-22, reading what a part's history is
   retired by; seen on rgw-go over its emulator on both releases, and then
   reproduced on radosgw.
+
+## radosgw's refused completion leaves a part that can never be sent again
+
+- **Kind:** defect, not security-relevant: a client loses the use of a part
+  number of its own upload, and no data. Reproduced on running radosgws
+  v19.2.7 and v20.2.4.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - `RadosMultipartUpload::complete` hands each part's earlier uploads to the
+    GC as soon as it has checked that part, before it checks the next one and
+    before the head write
+    ([rgw_sal_rados.cc:3482-3581](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L3482-L3581),
+    [rgw_sal_rados.cc:4326-4425](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L4326-L4425)).
+    A completion refused after that, for a later part's ETag or size or by a
+    condition of its head write, leaves the upload, and the part's record still
+    names those uploads in `past_prefixes`.
+  - A part's first upload is stored under the upload's own prefix,
+    `<key>.<upload id>`. `process_first_chunk` takes a random prefix only when
+    the exclusive create of the head answers EEXIST
+    ([rgw_putobj_processor.cc:414-439](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_putobj_processor.cc#L414-L439),
+    [rgw_putobj_processor.cc:448-473](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_putobj_processor.cc#L448-L473)).
+    Once the GC has removed the head under the own prefix, the part's next
+    upload takes that prefix again.
+  - The class refuses to register a part under a prefix in its history, with
+    EEXIST
+    ([cls_rgw.cc:4385-4391](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L4385-L4391),
+    [cls_rgw.cc:4787-4793](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L4787-L4793)),
+    which is 409 BucketAlreadyExists
+    ([rgw_common.cc:113](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L113),
+    [rgw_common.cc:114](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L114)).
+    The gateway removes what it stored, so the next try is the same.
+- **Trigger:** a part sent twice, as a client's retry sends it, a completion
+  refused past that part, a GC pass that processes the chain, 2 hours later by
+  default (`rgw_gc_obj_min_wait`), and the part sent again.
+- **Reproduced:** on v19.2.7 and v20.2.4, 2026-12-23, each an unmodified
+  radosgw on a disposable cluster, with rgw-go on the same pools. Part 1 was
+  sent twice, by either gateway, part 2 once, and a radosgw's completion with
+  a wrong ETag for part 2 answered 400 InvalidPart. After `radosgw-admin gc
+  process --include-all`, each of five more UploadParts of part 1, through
+  both gateways, answered 409 BucketAlreadyExists and left no object, no index
+  entry and no part record. A new part 3 answered 200. The upload then
+  completed with the parts it listed, and in another run aborted, and nothing
+  was left in the pool. `test/integration/multipart_resent_test.go` holds both
+  gateways to the 409.
+- **Impact:** the client cannot correct that part. It must abort the upload and
+  send every part again. The part's last registered upload stays whole, and a
+  completion that names its ETag still succeeds.
+- **Releases:** since the part history of
+  [ceph/ceph#49709](https://github.com/ceph/ceph/pull/49709), by the source, as
+  the entry above lists them; read at v19.2.7, v20.2.4 and main as at
+  9ab3b6e7ee1.
+- **rgw-go:** reproduces the refusal: its UploadPart picks the prefix the same
+  way (`streamPart`, `internal/driver/mp_part.go`) and answers the same 409. It
+  does not cause it, as its completion queues nothing before its head is
+  written. Plan task WP-53 has it pick the prefix from the part's record.
+- **Upstream:** [#80923](https://tracker.ceph.com/issues/80923), Fix Under
+  Review, filed on 2026-09-27 by Kyle Bader, whose fix,
+  [ceph/ceph#72116](https://github.com/ceph/ceph/pull/72116), is open (read at
+  1ff2caf547d on 2026-12-23): a completion queues the parts' history only once
+  its head is written. An upload that is already in this state stays in it.
+- **Found:** plan task WP-42, 2026-12-23, by a spec of what a GC pass leaves of
+  such an upload; the search for prior art then found #80923.
+
+## radosgw's completion queues a part's earlier uploads by the size of its last, however many there are
+
+- **Kind:** defect, possibly security-relevant: a client that may write to a
+  bucket sets how much work and memory one small request takes. From the
+  source, but for the count of queued entries and, on v19.2.7, the memory they
+  take, both measured at a small scale.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - For each earlier upload of a part, `cleanup_part_history` adds every
+    stripe of the part's last upload to one list in memory, whether or not the
+    earlier upload had that stripe
+    ([rgw_sal_rados.cc:3112-3135](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L3112-L3135),
+    [rgw_sal_rados.cc:3952-3975](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L3952-L3975)).
+    Nothing bounds how often a part may be sent.
+  - The request then sends the list to the GC's queue itself, in ops of up to
+    `rgw_max_chunk_size`, one after the other
+    ([rgw_gc.cc:68-118](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_gc.cc#L68-L118),
+    [rgw_gc.cc:68-118](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_gc.cc#L68-L118)),
+    and the GC later issues a delete for each entry.
+  - A completion does so for each part before it checks the next
+    ([rgw_sal_rados.cc:3482-3581](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L3482-L3581),
+    [rgw_sal_rados.cc:4326-4425](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L4326-L4425)),
+    so one that is refused for a later part has queued it all, leaves the
+    upload, and queues it all again when it is sent again.
+- **Trigger:** one part sent many times with a byte and then once with 5 GiB,
+  and a CompleteMultipartUpload or an AbortMultipartUpload. By arithmetic, 1,000
+  uploads of a byte make 1,280,000 entries, for 1,000 objects that exist. An
+  entry takes some 300 bytes: four strings, of which the pool's and the object's
+  names are on the heap
+  ([cls_rgw_types.h:1107-1171](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw_types.h#L1107-L1171),
+  [cls_rgw_types.h:1146-1209](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw_types.h#L1146-L1209)).
+  By the 280 bytes measured below, that request holds some 0.36 GB in a radosgw,
+  and one after 10,000 uploads of a byte some 3.6 GB.
+- **Seen:** on v19.2.7 and v20.2.4, 2026-12-23, on the same clusters: after 50
+  uploads of a byte and one of 40 MiB, for which 60 objects were stored, a
+  radosgw's completion queued 500 entries, and each completion it refused for a
+  later part 500 more. rgw-go's completion of such an upload queued 50, and its
+  refused ones none. On v19.2.7, after 2,000 uploads of a byte and one of 1 GiB,
+  an AbortMultipartUpload queued 512,256 entries and took the radosgw's resident
+  memory from 195 to 332 MiB, 280 bytes an entry. On v20.2.4 the memory was not
+  measured.
+- **Impact:** by the source: the memory of the list, for as long as the request
+  takes to send it; the GC queue, whose shards every bucket shares, filled with
+  entries for objects that never existed; and a request of a few hundred bytes
+  that can be sent again. Of these only the memory was measured, below the size
+  that harms a gateway.
+- **Releases:** v19.2.7 and v20.2.4; since the part history of
+  [ceph/ceph#49709](https://github.com/ceph/ceph/pull/49709), by the source.
+- **rgw-go:** differs: a completion, an abort and a bucket delete queue the
+  stripes that are stored, and a completion queues them only once its head is
+  written (`retireUpload`, `internal/driver/mp_complete.go`), so a request that
+  is refused queues nothing. It holds one GC entry of them at a time, whatever
+  their number. To find them costs the request two stats for each
+  earlier upload of as many stripes as the last, and the logarithm of its
+  stripes for another, 16 at a time and for a minute at most. An earlier upload
+  whose end is not found, or not in that time, is still queued by the last
+  upload's stripes, so a part sent often enough reaches radosgw's count there
+  (docs/differences.md, "Every part an upload registers is retired with it").
+- **Upstream:** pending: sent for reproduction and disclosure. A search of the
+  tracker's full text and of ceph/ceph's pull requests for
+  `cleanup_part_history`, `past_prefixes` and `send_split_chain` found no report
+  of it on 2026-12-23. [ceph/ceph#72116](https://github.com/ceph/ceph/pull/72116),
+  open, would end the repeats: it queues only once the head is written.
+- **Found:** plan task WP-42, 2026-12-23, measuring what a part sent again costs.
 
 ## radosgw writes a bucket tag's key as a member name, unescaped, in the admin bucket stats
 

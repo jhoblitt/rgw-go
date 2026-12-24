@@ -42,7 +42,13 @@ type partWorld struct {
 
 func newPartWorld(ctx context.Context, rel denc.Release, kv map[string]string) *partWorld {
 	GinkgoHelper()
-	w := &partWorld{c: newPutCluster(), clock: &specClock{t: time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)}}
+	return newPartWorldOver(ctx, newPutCluster(), rel, kv)
+}
+
+// newPartWorldOver is newPartWorld over c.
+func newPartWorldOver(ctx context.Context, c *fakerados.Cluster, rel denc.Release, kv map[string]string) *partWorld {
+	GinkgoHelper()
+	w := &partWorld{c: c, clock: &specClock{t: time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)}}
 	w.c.SetClock(w.clock.Now)
 	if rel == denc.Tentacle {
 		w.c.SetRequiredOSDRelease("tentacle")
@@ -635,10 +641,7 @@ var _ = Describe("a part's number", func() {
 						rec := w.send(ctx, http.MethodDelete, "/plain", "")
 						Expect(rec.Code).To(Equal(http.StatusNoContent), "write %d: index %q", k, w.state().index)
 						w.collect(ctx)
-						for _, oid := range w.state().data {
-							Expect(oid).To(Or(HaveSuffix("__multipart_k."+up.ID+".1"), HaveSuffix("__shadow_k."+up.ID+".1_1")),
-								"write %d: only part 1's first upload, under the prefix the object names, may stay", k)
-						}
+						Expect(w.state().data).To(BeEmpty(), "write %d", k)
 					}
 					Expect(stood).To(BeNumerically(">=", 2), "stops past the head write")
 				})
@@ -882,6 +885,16 @@ var _ = Describe("a part's number", func() {
 						Expect(w.c.Reads(testDataPool, "", w.rec.Info.Bucket.Marker+"__:v0_k")).NotTo(BeZero())
 						whole(ctx, "v1", first)
 					})
+					It("reads the other versions in its "+name+" when the recorded one names the prefix of an earlier upload of its part for another", func(ctx SpecContext) {
+						start(ctx, meta.BucketVersioned)
+						putOver(ctx, "v0")
+						one = []op.CompletePart{{Number: 1, ETag: w.put(ctx, up, 1, first)}, {Number: 2, ETag: w.put(ctx, up, 2, 100)}}
+						completeAs(ctx, "v1", one)
+						w.c.ResetCounters()
+						Expect(end(ctx)).To(Succeed())
+						Expect(w.c.Reads(testDataPool, "", w.rec.Info.Bucket.Marker+"__:v0_k")).NotTo(BeZero())
+						whole(ctx, "v1", first+100)
+					})
 					It("keeps a noncurrent version in its "+name, func(ctx SpecContext) {
 						start(ctx, meta.BucketVersioned)
 						completeAs(ctx, "v1", one)
@@ -1002,6 +1015,41 @@ var _ = Describe("a part's number", func() {
 				Expect(w.s.Abort(ctx, up)).To(Succeed())
 				w.collect(ctx)
 				Expect(w.state()).To(Equal(empty))
+			})
+
+			It("frees the head of an empty part its completion assembles, which nothing reads once the object is written", func(ctx SpecContext) {
+				empty := w.state()
+				for _, size := range []int{5 << 20, 0} {
+					up := w.create(ctx)
+					parts := []op.CompletePart{{Number: 1, ETag: w.put(ctx, up, 1, size)}}
+					if size > 0 {
+						parts = append(parts, op.CompletePart{Number: 2, ETag: w.put(ctx, up, 2, 0)})
+						wrong := []op.CompletePart{parts[0], {Number: 2, ETag: strings.Repeat("0", 32)}}
+						Expect(w.complete(ctx, up, wrong...)).To(MatchError(op.ErrInvalidPart))
+						w.collect(ctx)
+					}
+					Expect(w.complete(ctx, up, parts...)).To(Succeed(), "a refused completion frees no head")
+					reads := func() (answers []string) {
+						for _, target := range []string{"/plain/k", "/plain/k?partNumber=1", "/plain/k?partNumber=2", "/plain/k?partNumber=3"} {
+							for _, method := range []string{http.MethodGet, http.MethodHead} {
+								rec := w.send(ctx, method, target, "")
+								answers = append(answers, fmt.Sprintf("%s %s: %d, %d bytes of %s", method, target, rec.Code, rec.Body.Len(), rec.Header().Get("Content-Length")))
+							}
+						}
+						rec := w.send(ctx, http.MethodPut, "/plain/copy", "", "Content-Length", "0", "X-Amz-Copy-Source", "/plain/k")
+						Expect(rec.Code).To(Equal(http.StatusOK), rec.Body.String())
+						return append(answers, strconv.Itoa(w.size(ctx, "copy")))
+					}
+					before := reads()
+					w.collect(ctx)
+					Expect(reads()).To(Equal(before))
+					Expect(w.state().data).To(HaveLen(2+(size+4<<20-1)/(4<<20)), "the two heads, and the stripes both name")
+					for _, key := range []string{"k", "copy"} {
+						Expect(w.send(ctx, http.MethodDelete, "/plain/"+key, "").Code).To(Equal(http.StatusNoContent))
+					}
+					w.collect(ctx)
+					Expect(w.state()).To(Equal(empty))
+				}
 			})
 
 			It("completes an upload whose part 0 lost its head", func(ctx SpecContext) {
