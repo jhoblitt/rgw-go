@@ -117,9 +117,12 @@ safe because radosgw itself does not write them in a Rook cluster: the
 data and bucket-index logs are gated on the zone's `log_data` flag, which
 zone creation sets only when the zonegroup has more than one zone, and
 the metadata log is gated on being the metadata master with bucket
-metadata sync enabled. The replication subresource answers with the
-not-found error radosgw returns when no configuration exists, and rejects
-writes. Adding a second zone to a cluster served by rgw-go is unsupported.
+metadata sync enabled. On the replication subresource, rgw-go answers a GET
+with 404 ReplicationConfigurationNotFoundError, as Amazon S3 answers for a
+bucket without a configuration, where radosgw answers 200 with an empty
+document (docs/differences.md, "GetBucketReplication answers that a bucket
+has no replication"), and a PUT or a DELETE with 501 NotImplemented. Adding
+a second zone to a cluster served by rgw-go is unsupported.
 So rgw-go's lifecycle transition does not reproduce radosgw's choice to
 keep a transition out of the bucket-index log where every zone of the
 zonegroup runs lifecycle itself, `zonegroup_lc_check`
