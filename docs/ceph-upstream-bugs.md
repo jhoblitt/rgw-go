@@ -233,6 +233,7 @@ its checks against the source at a named tag.
 | [A refused CompleteMultipartUpload drops its parts' index entries](#a-refused-completemultipartupload-drops-its-parts-index-entries) | [#80907](https://tracker.ceph.com/issues/80907) | [ceph/ceph#72109](https://github.com/ceph/ceph/pull/72109) |  |
 | [A multipart completion whose meta object outlives its head write lets a retry or an abort delete the object's data](#a-multipart-completion-whose-meta-object-outlives-its-head-write-lets-a-retry-or-an-abort-delete-the-objects-data) | [#80896](https://tracker.ceph.com/issues/80896), [#75375](https://tracker.ceph.com/issues/75375) | [ceph/ceph#72103](https://github.com/ceph/ceph/pull/72103) |  |
 | [radosgw's CompleteMultipartUpload does not keep its lock past rgw_mp_lock_max_time](#radosgws-completemultipartupload-does-not-keep-its-lock-past-rgw_mp_lock_max_time) | [#75375](https://tracker.ceph.com/issues/75375) | [ceph/ceph#67696](https://github.com/ceph/ceph/pull/67696) |  |
+| [radosgw completes one upload into two versions once the first completion's lock lapses](#radosgw-completes-one-upload-into-two-versions-once-the-first-completions-lock-lapses) | [#81092](https://tracker.ceph.com/issues/81092) | none |  |
 | [radosgw sends several GC chains under one tag, and an omap-era gc shard keeps only the last](#radosgw-sends-several-gc-chains-under-one-tag-and-an-omap-era-gc-shard-keeps-only-the-last) | none | none | ✓ |
 | [A CompleteMultipartUpload that loses its head write's race leaks its parts](#a-completemultipartupload-that-loses-its-head-writes-race-leaks-its-parts) | pending | pending | ✓ |
 | [Squid answers a re-sent CompleteMultipartUpload of a finished upload with an empty ETag](#squid-answers-a-re-sent-completemultipartupload-of-a-finished-upload-with-an-empty-etag) | [#75999](https://tracker.ceph.com/issues/75999) | [ceph/ceph#68364](https://github.com/ceph/ceph/pull/68364), [ceph/ceph#70108](https://github.com/ceph/ceph/pull/70108), [ceph/ceph#70067](https://github.com/ceph/ceph/pull/70067) |  |
@@ -12361,6 +12362,69 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#67696](https://github.com/ceph/ceph/pull/67696).
 - **Found:** phase 1 unit P, Task 6, 2026-10-05, through tracker #80896,
   which names it; upstream reported it first.
+
+## radosgw completes one upload into two versions once the first completion's lock lapses
+
+- **Kind:** defect, data loss, unfixed at v19.2.7 and v20.2.4. Reproduced on
+  2026-12-24 with two radosgws of each release and no rgw-go.
+- **Evidence:** paths are under `src/rgw/`.
+  - The lock on the meta object is taken once, for `rgw_mp_lock_max_time`, and
+    nothing looks at it again
+    ([rgw_op.cc:6431-6449](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6431-L6449),
+    [rgw_op.cc:7242-7260](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7242-L7260)).
+    With versioning enabled each completion writes a head of its own, under a new
+    instance
+    ([rgw_op.cc:6462-6469](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6462-L6469),
+    [rgw_op.cc:7284-7291](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7284-L7291)).
+    So a completion that takes the lapsed lock before the first has removed the
+    meta object replaces nothing and is refused nothing: both write a version
+    over the same parts and answer 200.
+  - Each version's manifest names the parts' own objects, with no reference taken
+    for either, so a delete of one version queues the other's data
+    ([rgw_rados.cc:5455-5484](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5455-L5484),
+    [rgw_rados.cc:6102-6131](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6102-L6131)).
+  - No delete is needed when a part was sent again in between. The later completion
+    queues that part's earlier upload, which the first version names, as history
+    ([rgw_sal_rados.cc:3577](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L3577),
+    [rgw_sal_rados.cc:4421](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L4421)).
+- **Trigger:** two completions of one upload on a bucket with versioning enabled,
+  the first stalled past the lock's term, ten minutes by default, anywhere before
+  its removal of the meta object. A client that times out and retries is enough.
+- **Reproduced:** one radosgw was stopped just before its head write, its lock was
+  broken as the end of its term does, and a second radosgw completed the upload. The
+  first then went on. In all three runs on each release both answered 200, with two
+  version ids:
+  - part 2 sent again before the second completion: after
+    `radosgw-admin gc process --include-all`, a GET of the first version answers 404
+    NoSuchKey, with nothing deleted by a client;
+  - a part added, or the same parts: both read whole until the first version is
+    deleted. After the GC, a GET of the second answers 404 NoSuchKey.
+- **Impact:** an acknowledged version loses its data while it stays listed. Where
+  the client deletes the version it does not know, or lifecycle expires it as
+  noncurrent, the version it keeps is the one lost.
+- **Releases:** v19.2.7 and v20.2.4, and by the source main at 8aa24c51928
+  (2026-10-30), where it is rarer and was not run. Main renews the lock
+  ([ceph/ceph#67696](https://github.com/ceph/ceph/pull/67696)) and looks at it once,
+  before `upload->complete`
+  ([rgw_op.cc:7907-7914](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_op.cc#L7907-L7914)).
+  A lock lost after that look is not noticed, as the tracker reports.
+- **rgw-go:** does not do it alone: a completion checks its lock again after its head
+  write, and a second one finishes or refuses what the first recorded. Beside a radosgw it has
+  the same loss in two orders, reproduced on both releases: a radosgw stalled before
+  its head write while rgw-go completes, and an rgw-go stalled after its link while a
+  radosgw does (`docs/differences.md`, "CompleteMultipartUpload renews its lock
+  before the head write"). Plan task WP-59 is to close both, but for a radosgw that
+  stalled before it prepared its index entry.
+- **Upstream:** [#81092](https://tracker.ceph.com/issues/81092) (New, no pull
+  request), which has the deleted version's half and not the part sent again. A
+  search on 2026-12-24 of the tracker and of ceph/ceph's pull requests, for
+  `rgw_mp_lock_max_time`, "multipart duplicate version" and "complete multipart
+  versioned", found no other report. Related:
+  [ceph/ceph#73455](https://github.com/ceph/ceph/pull/73455), open, which has the OSD
+  refuse a head write past the lock's term, and
+  [ceph/ceph#72103](https://github.com/ceph/ceph/pull/72103), open, whose record a
+  later completion would find.
+- **Found:** phase 2 task WP-57's review, 2026-12-24; upstream reported it first.
 
 ## radosgw sends several GC chains under one tag, and an omap-era gc shard keeps only the last
 

@@ -16162,6 +16162,11 @@ does the following.
       writes a head of its own. Both answer 200 for a version that names the same
       parts, and deleting one loses the other's data. The parts sent again are
       freed when the later completion ends, and the earlier version breaks off.
+      So it is when a radosgw completes the upload again behind an rgw-go that
+      stalled after its link. Two radosgws do the same
+      (`docs/ceph-upstream-bugs.md`, "[radosgw completes one upload
+      into two versions once the first completion's lock lapses](ceph-upstream-bugs.md#radosgw-completes-one-upload-into-two-versions-once-the-first-completions-lock-lapses)").
+      Plan task WP-59 is to close it.
 - **CompleteMultipartUpload checks its lock again once its head is
   written.** A completion can stall after it renewed its lock, on a paused
   host or a placement group that blocks, until the lock lapses. An abort then

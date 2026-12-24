@@ -2865,6 +2865,91 @@ Found by T-12's upload specs on real clusters on 2026-12-24, and numbered here (
   completion's parts unless this check knows the head. T-12's group of the upload specs waits for it too,
   so it goes before other new work. **PR:** one. **Brief:** about 40 lines.
 
+### Task WP-59: two completions of one upload leave no two versions over its parts
+
+Found by WP-57's review on 2026-12-24, and numbered here before WP-57 merges (PP-12).
+
+- **Layer:** driver. **Cluster:** yes, both releases.
+- **Files:** `completeLocked`, `retireUpload` (`internal/driver/mp_complete.go`), `readKeyVersions`
+  (`internal/driver/mp_cleanup.go`), and the removal of a completion's own version
+  (`internal/driver/mp_hold.go`); specs beside WP-57's; `docs/differences.md`;
+  `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes, the request path: it decides whether stored data is removed. Adversarial
+  review applies (PP-14).
+- **Trigger:** a bucket with versioning enabled, a radosgw and an rgw-go, and one upload completed
+  twice because the first completion stalled past its lock's term. A client's retry after a timeout is
+  enough.
+  - Order A: the radosgw stalls before its head write, and rgw-go completes.
+  - Order B: rgw-go stalls after its link, before it removes the meta object, and the radosgw completes.
+- **What is lost,** run on both releases, in both orders. Both gateways answer 200, each with a version
+  id of its own.
+  - With a part sent again in between, the first version loses its data at the next GC, with nothing
+    deleted.
+  - With a part added, or the same parts, both read whole until one is deleted. The GC then takes the
+    other's data.
+- **Cause:**
+  - Each completion writes a head under a new instance, so neither meets the other's, and WP-57's check
+    at the head write has nothing to compare.
+  - In order A `uploadVersion` reads the versions' heads before the radosgw's lands. It does not look at
+    the write that the radosgw has prepared in the index.
+  - In order B the removal of the meta object finds it gone, which `retireUpload` takes for the end of
+    its own work.
+- **radosgw's behaviour:** two radosgws lose the same, on both releases, with no rgw-go. It is Ceph's
+  defect (registry, "radosgw completes one upload into two versions once the first completion's lock
+  lapses", tracker #81092). rgw-go cannot stop a radosgw's second completion. It can keep its own from
+  being the second, or from staying the first.
+- **Decision:**
+  1. A completion that is not the first to lock its upload, and finds no version of it, also reads what
+     is being written to the key, as an abort does (`readKeyVersions`), before it writes anything.
+     - A version's write whose op is younger than the shard's tag timeout may be the other completion:
+       rgw-go answers 500 InternalError, "This multipart completion is already in progress", and leaves
+       the upload whole.
+     - It ends an older one, as an abort does (`endDeadWrites`). The radosgw's link then finds no entry,
+       and it answers an error for a version nobody lists. The tag timeout, two minutes by default, is
+       shorter than the lock's term, so after a real lapse this is the usual case.
+     - A head that landed meanwhile is judged as `uploadVersion`'s is.
+  2. A completion that finds its meta object gone when it comes to remove it reads the key's other
+     versions. If one names an object of its upload, it removes its own version, frees no object with
+     it, and answers the same 500. If none does, an rgw-go finished it or an abort kept it, and it
+     answers 200 as today.
+  3. A completion that is not the first frees a part's earlier upload only where no version names it and
+     no write underway may. Where that cannot be told it leaks them, and logs it.
+- **Tried:** the first half of 1 in a throwaway copy, against real radosgws of both releases, order A,
+  with the three changes of the parts. With a young op the radosgw's version stays whole after the GC and
+  rgw-go answers 500. With an old one the radosgw answers 404, rgw-go's version is the only one listed,
+  and it stays whole. Half 2 is not tried.
+- **Rejected:** a reference for each version on every part's objects. It costs an operation for each
+  object, and rgw-go would need the tag of a head that has not landed.
+- **Costs and limits,** for `docs/differences.md`:
+  - A first completion sends nothing more. Another one reads the key's index entries and heads once
+    more, or not at all if the two reads are made one.
+  - Another client's write of the same key, underway at that moment, refuses a retry too: its entry does
+    not say whose it is. The client retries.
+  - An indexless bucket shows no writes. It is left as it is today, and not refused.
+  - A radosgw that stalled before it prepared its index entry is not seen, and the loss stays. So it is
+    where the radosgw completes again after rgw-go answered 200 with its meta object left behind.
+- **To settle by the task:**
+  - whether 2 may remove a version that a reader has listed, and that a client may already have deleted
+    or tagged;
+  - whether the head the ended radosgw leaves, which no entry names, can be reclaimed. Its manifest names
+    the live version's parts, so `radosgw-admin bucket check unlinked --fix` must be shown to pass it by.
+- **Specs,** on real gateways of both releases: orders A and B with each of the three changes of the
+  parts, the radosgw's op young and old; then the GC, a read of each version through both gateways, and
+  how many are listed. Two rgw-gos in both orders. A key with other versions and a null version. An
+  unrelated write underway. A version of the upload that was deleted before the retry. A suspended bucket
+  and an indexless one keep today's answers.
+- **Deliberate breaks:** the read of what is underway left out; its answer ignored; an old op left
+  pending; the read made for a first completion; the own version kept in order B; its objects freed with
+  it; the own version removed with no other one naming the upload; a part's earlier upload freed without
+  the read.
+- **s3-tests (PP-19):** none: the race needs a gateway stopped halfway.
+- **Exclusions and registry:** `docs/differences.md` drops the versioned case under
+  "CompleteMultipartUpload renews its lock before the head write" for the limits above, and the registry
+  entry's rgw-go line follows.
+- **Depends on:** WP-57 and WP-54, whose code it changes. It loses acknowledged data, so it goes before
+  other new work, right after WP-54. WP-48 is near it: it deals with a version left unlinked and a
+  radosgw's retry. **PR:** one.
+
 ### Task WP-56: ListMultipartUploads names who began an upload
 
 Numbered on 2026-12-24 from the specs T-12 moved to a real cluster.
@@ -2978,6 +3063,7 @@ Everything starts after the index's deferred benchmark run and the shared tasks 
 | any time | WP-55 | nothing |
 | next, before other new work | WP-57 | WP-42 merged |
 | any time | WP-58 | nothing |
+| after WP-54, before other new work | WP-59 | WP-54 and WP-57 merged |
 
 - Wave 1 is wider than the subagent budget allows at once; the controller starts WP-10 (a),
   WP-1 and WP-16, which unblock the most.
