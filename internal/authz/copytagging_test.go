@@ -1,3 +1,5 @@
+//go:build integration
+
 package authz_test
 
 import (
@@ -14,6 +16,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
 	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // A copy stores its x-amz-tagging header's tags under
@@ -23,12 +26,12 @@ import (
 // carries the header's s3:RequestObjectTag keys, its tag header is
 // validated before it is authorized, and it needs s3:PutObjectTagging,
 // exactly under REPLACE.
-var _ = Describe("a copy's tags behind the S3 handler, by its tagging directive", func() {
+var _ = Describe("a copy's tags behind the S3 handler, by its tagging directive", cephtest.CheckCluster, func() {
 	for _, rel := range []struct {
 		name    string
 		release denc.Release
 	}{{"Squid", denc.Squid}, {"Tentacle", denc.Tentacle}} {
-		Describe("on "+rel.name, func() {
+		Describe("on "+rel.name, cephtest.On(rel.release), func() {
 			var (
 				f   *fixture
 				who op.Identity
@@ -36,13 +39,9 @@ var _ = Describe("a copy's tags behind the S3 handler, by its tagging directive"
 				// source is tagsrc's tags attr.
 				source []byte
 			)
-			BeforeEach(func() {
+			BeforeEach(func(ctx SpecContext) {
 				source = encodeTags("project", "src")
-				f = newFixture(rel.release)
-				for _, id := range []string{"alice", "bob"} {
-					f.store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: id}, DisplayName: id, OpMask: op.OpTypeAll})
-				}
-				f.store.AddAccount(meta.AccountInfo{ID: ownAcct, Name: "own"})
+				f = newSiteFixture(ctx, rel.release)
 				f.object("acctbkt", "tagsrc", aclAttr(ownerACL(meta.AccountOwner(ownAcct))), encodeTags("project", "src"))
 				f.object("polbkt", "tagsrc", aclAttr(ownerACL(userOwner("", "alice"))), encodeTags("project", "src"))
 				env := &op.Env{

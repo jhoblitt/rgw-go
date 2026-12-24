@@ -1,3 +1,5 @@
+//go:build integration
+
 package authz_test
 
 import (
@@ -17,6 +19,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // policyStmt is a statement of effect over resource that names its actions
@@ -32,12 +35,12 @@ func policyStmt(effect, key, resource string, actions ...string) string {
 // The object writes that carry an ACL and tags: Amazon S3 requires
 // s3:PutObjectAcl and s3:PutObjectTagging of PutObject for the headers that
 // set them, and radosgw checks s3:PutObject alone.
-var _ = Describe("an object write's ACL and tags behind the S3 handler", func() {
+var _ = Describe("an object write's ACL and tags behind the S3 handler", cephtest.CheckCluster, func() {
 	for _, rel := range []struct {
 		name    string
 		release denc.Release
 	}{{"Squid", denc.Squid}, {"Tentacle", denc.Tentacle}} {
-		Describe("on "+rel.name, func() {
+		Describe("on "+rel.name, cephtest.On(rel.release), func() {
 			var (
 				f   *fixture
 				who op.Identity
@@ -45,8 +48,8 @@ var _ = Describe("an object write's ACL and tags behind the S3 handler", func() 
 				queryMeta map[string]string
 				h         *s3.Handler
 			)
-			BeforeEach(func() {
-				f = newFixture(rel.release)
+			BeforeEach(func(ctx SpecContext) {
+				f = newSiteFixture(ctx, rel.release)
 				queryMeta = nil
 				h = writeHandler(f, func() *op.AuthResult { return &op.AuthResult{Identity: who, QueryMeta: queryMeta} })
 				owner := userOwner("", "alice")
@@ -756,14 +759,8 @@ func serveRec(ctx context.Context, h *s3.Handler, method, target, body string, h
 }
 
 // writeHandler is an S3 handler over f's store and evaluator whose requests
-// authenticate as auth answers, with alice, bob and the two accounts in the
-// store: a write checks its bucket owner's quota, which reads the owner.
+// authenticate as auth answers.
 func writeHandler(f *fixture, auth func() *op.AuthResult) *s3.Handler {
-	for _, id := range []string{"alice", "bob"} {
-		f.store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: id}, DisplayName: id, OpMask: op.OpTypeAll})
-	}
-	f.store.AddAccount(meta.AccountInfo{ID: ownAcct, Name: "own"})
-	f.store.AddAccount(meta.AccountInfo{ID: otherAcct, Name: "other"})
 	env := &op.Env{
 		Zone: f.store, Users: f.store, Accounts: f.store, Buckets: f.store, Objects: f.store, Multipart: f.store,
 		Stats: f.store, Usage: f.store, Metadata: f.store, Metrics: op.NopMetrics{},

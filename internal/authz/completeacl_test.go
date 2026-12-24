@@ -1,3 +1,5 @@
+//go:build integration
+
 package authz_test
 
 import (
@@ -12,6 +14,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // A CompleteMultipartUpload checks s3:PutObject without the ACL keys of the
@@ -24,19 +27,19 @@ import (
 // does not, so under a Deny unless the canned ACL is
 // bucket-owner-full-control no upload completes, where radosgw completes
 // every one.
-var _ = Describe("a CompleteMultipartUpload under a bucket policy on the canned ACL", func() {
+var _ = Describe("a CompleteMultipartUpload under a bucket policy on the canned ACL", cephtest.CheckCluster, func() {
 	for _, rel := range []struct {
 		name    string
 		release denc.Release
 	}{{"Squid", denc.Squid}, {"Tentacle", denc.Tentacle}} {
-		Describe("on "+rel.name, func() {
+		Describe("on "+rel.name, cephtest.On(rel.release), func() {
 			var (
 				f   *fixture
 				who op.Identity
 				h   *s3.Handler
 			)
-			BeforeEach(func() {
-				f = newFixture(rel.release)
+			BeforeEach(func(ctx SpecContext) {
+				f = newSiteFixture(ctx, rel.release)
 				h = writeHandler(f, func() *op.AuthResult { return &op.AuthResult{Identity: who} })
 			})
 
