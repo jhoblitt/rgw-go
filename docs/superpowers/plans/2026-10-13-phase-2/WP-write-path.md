@@ -2905,6 +2905,43 @@ Numbered on 2026-12-24 from the specs T-12 moved to a real cluster.
 - **Exclusions and registry:** none. Both documents say already that rgw-go names the initiator.
 - **Depends on:** nothing. **PR:** one.
 
+### Task WP-58: a system user's write is not held to a quota
+
+Found by BC-32's review on 2026-12-24, on main, and numbered here (PP-12). Mechanism only.
+
+- **Layer:** op and driver. **Files:** `internal/op/object.go` (`PutParams`), the ops that write a client's
+  body, `internal/driver/put.go`, `internal/driver/mp_part.go`; their specs. **Cluster:** for the specs,
+  both releases.
+- **Security boundary:** the request path; adversarial review applies (PP-14). Only a request
+  authenticated as a system user's may be exempt.
+- **Why:** radosgw holds a system request to no quota. `RGWOp::init_quota` returns before it reads one
+  ([rgw_op.cc:1411-1415](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L1411-L1415),
+  [rgw_op.cc:1648-1652](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L1648-L1652)),
+  and every `check_quota` of the op is given that empty quota: RGWPutObj's second, after the body
+  ([rgw_op.cc:4444](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4444),
+  [rgw_op.cc:4676](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4676)),
+  as well as its first. rgw-go checks twice too. The op's check, before the body, has the exemption; the
+  store's, after it, has none, since nothing tells the store who writes. So a system user's PutObject into
+  a bucket whose quota is full is read whole and then refused with QuotaExceeded.
+- **The callers of `CheckQuota`,** read on 2026-12-24:
+  - `putStream` (`internal/driver/put.go`), for a client's body: PutObject and the POST object. No
+    exemption, so the one in `PostObject.Execute` has no effect on a full quota until this lands.
+  - `putPart` (`internal/driver/mp_part.go`), for every part: UploadPart and UploadPartCopy. No exemption.
+  - `PutObject`, `UploadPart`, `CopyObject` and `PostObject` in `internal/op`, before the write: exempt.
+    CopyObject is checked there alone, so it is right today.
+- **Behaviour,** on both releases:
+  1. A system user's PutObject, POST object, UploadPart and UploadPartCopy succeed whatever the bucket's
+     and its owner's quotas hold, as CopyObject does. No quota is read for them.
+  2. What they write still counts: the stats the next check reads include it.
+  3. Every other request, an admin's included, is held to both checks as today.
+- **Specs** on a cluster of each release: each of the five writes by a system user, and by another user,
+  into a bucket whose own quota is full, one whose owner's is, and one that the body alone overruns; then
+  another user's write refused after a system user's took the last of the room. Deliberate breaks: the
+  exemption left out of each store check, given to every request, and given to an admin.
+- **s3-tests (PP-19):** none, unless the harness's conf names a system user by then.
+- **Exclusions and registry:** none; rgw-go then answers as radosgw does.
+- **Depends on:** nothing. **PR:** one. **Brief:** about 40 lines.
+
 ## Order
 
 Everything starts after the index's deferred benchmark run and the shared tasks it names.
@@ -2940,6 +2977,7 @@ Everything starts after the index's deferred benchmark run and the shared tasks 
 | late | WP-49, WP-50 | WP-46 merged; WP-45 merged and WP-48's design |
 | any time | WP-55 | nothing |
 | next, before other new work | WP-57 | WP-42 merged |
+| any time | WP-58 | nothing |
 
 - Wave 1 is wider than the subagent budget allows at once; the controller starts WP-10 (a),
   WP-1 and WP-16, which unblock the most.

@@ -2176,9 +2176,19 @@ BC-29's and BC-32's specs.
   4. **Differs from both floors by design (B11):** the usage log counts the body, as main does
      ([rgw_rest.cc:1236-1238](https://github.com/ceph/ceph/blob/7d2484c45b4/src/rgw/rgw_rest.cc#L1236-L1238)); the
      byte counter, today PutObject's alone (`internal/s3/handler.go:473-486`), covers post_obj.
+  5. **What the form holds while its file streams is counted in the memory budget.** The file comes
+     at the client's pace, and the fields before it can hold `rgw_max_chunk_size` and 1 MiB. BC-32's
+     op lets go of them once they are judged, but for `success_action_redirect` and
+     `success_action_status`, which this task reads, and the metadata, the content type, the
+     redirect and the tags, which the store writes. The handler keeps nothing else of the form: not
+     the reader's `formFields`, nor the credentials with their policy, nor the longest header line,
+     whose buffer the reader reuses (`formReader.line`, `internal/s3/postform.go`). The budget
+     (`internal/driver/membudget.go`) knows of none of this, nor of the fields while they are read
+     and judged, so the reader takes their share.
 - **Specs:** each status and header; `${filename}` end to end; a tenant's redirect; the usage
   entry's bytes received; a policy refusal whose message passes the log bound, sent whole and
-  logged cut.
+  logged cut; the heap and the budget while a slow client sends the file of a form whose fields are
+  as large as they may be.
 - **Exclusions and registry:** new exclusion and registry entry for defect 10 (S3-correctness;
   reported upstream as tracker #76157; fixed on main by 7d2484c45b4); adds POST object to the
   registry entry defect 17 names.
