@@ -309,7 +309,9 @@ var _ = Describe("the versioning gate's MFA delete and admin removals", Ordered,
 		Expect(err).NotTo(HaveOccurred(), "creating %s through radosgw", bucket)
 		DeferCleanup(func(ctx context.Context) {
 			if !bucketGone(ctx, bucket) {
-				tryAdmin(ctx, "bucket", "rm", "--bucket", bucket, "--purge-objects")
+				if err := purgeBucket(ctx, bucket); err != nil {
+					AddReportEntry("cleanup", err.Error())
+				}
 				gcProcess(ctx)
 			}
 		}, NodeTimeout(5*time.Minute))
@@ -354,7 +356,7 @@ func mfaBucket(ctx context.Context, radosgw vGateway) string {
 	Expect(err).NotTo(HaveOccurred(), "creating %s through radosgw", name)
 	marker := bucketMarker(ctx, name)
 	DeferCleanup(func(ctx context.Context) {
-		admin(ctx, "bucket", "rm", "--bucket", name, "--purge-objects")
+		Expect(purgeBucket(ctx, name)).To(Succeed(), "removing %s", name)
 		gcProcess(ctx)
 		Expect(markerOIDs(ctx, marker)).To(BeEmpty(), "%s's data after its removal", name)
 	}, NodeTimeout(5*time.Minute))

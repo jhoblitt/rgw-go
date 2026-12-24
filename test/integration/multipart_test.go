@@ -122,7 +122,7 @@ func removeLeftoverBucket(ctx context.Context, bucket string) {
 	}
 	Expect(json.Unmarshal(out, &stats)).To(Succeed(), "bucket stats %s: %s", bucket, out)
 	AddReportEntry("removed a leftover bucket", bucket)
-	admin(ctx, "bucket", "rm", "--bucket", bucket, "--purge-objects")
+	Expect(purgeBucket(ctx, bucket)).To(Succeed(), "removing %s", bucket)
 	_, err = cephtest.RadosgwAdmin(ctx, conf, "bucket", "stats", "--bucket", bucket)
 	Expect(err).To(MatchError(ContainSubstring(errNoSuchBucket)), "bucket stats %s after its removal", bucket)
 	gcProcess(ctx)
@@ -556,7 +556,7 @@ var _ = Describe("the multipart oracle against radosgw and radosgw-admin", Order
 		_, err := s3Client(alice()).CreateBucket(ctx, &awss3.CreateBucketInput{Bucket: aws.String(mpBucket)})
 		Expect(err).NotTo(HaveOccurred(), "creating %s through radosgw", mpBucket)
 		DeferCleanup(func(ctx context.Context) {
-			admin(ctx, "bucket", "rm", "--bucket", mpBucket, "--purge-objects")
+			Expect(purgeBucket(ctx, mpBucket)).To(Succeed(), "removing %s", mpBucket)
 			gcProcess(ctx)
 			Expect(markerOIDs(ctx, rec.Info.Bucket.Marker)).To(BeEmpty(), "%s's data after its removal", mpBucket)
 			Expect(gcList(ctx)).To(BeEmpty(), "gc list --include-all after the oracle")

@@ -104,7 +104,7 @@ func lockGateBucket(ctx context.Context, g vGateway, locked bool) string {
 	Expect(err).NotTo(HaveOccurred(), "creating %s through %s", name, g.name)
 	marker := bucketMarker(ctx, name)
 	DeferCleanup(func(ctx context.Context) {
-		admin(ctx, "bucket", "rm", "--bucket", name, "--purge-objects")
+		Expect(purgeBucket(ctx, name)).To(Succeed(), "removing %s", name)
 		gcProcess(ctx)
 		Expect(markerOIDs(ctx, marker)).To(BeEmpty(), "%s's data after its removal", name)
 	}, NodeTimeout(5*time.Minute))

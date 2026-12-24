@@ -9,6 +9,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -18,8 +20,17 @@ import (
 // brought up.
 var errNotHarness = errors.New("not a hack/rooket cluster")
 
-// errNoReturn is a command killed at its deadline.
-var errNoReturn = errors.New("it did not return")
+// ErrNoReturn is a harness command killed at its deadline.
+var ErrNoReturn = errors.New("it did not return")
+
+// ErrSignal is a harness command that a signal ended, on the host or in the
+// toolbox.
+var ErrSignal = errors.New("it died of a signal")
+
+// toolboxStatus is kubectl exec's word on a command that failed in the
+// toolbox, whose status is 128 and the signal when one ended it. The harness's
+// scripts exit with rooket's own status, which is 1 for any failure.
+var toolboxStatus = regexp.MustCompile(`(?m)command terminated with exit code (\d+)$`)
 
 // harnessTimeout is the time one harness script has. It is well below go
 // test's default of ten minutes, which ends the whole suite and names no
@@ -57,10 +68,10 @@ func runHarness(ctx context.Context, conf, script string, args ...string) ([]byt
 
 // runCommand runs name with args and returns its stdout. At timeout it kills
 // the command's whole process group, as the kubectl a script leaves behind
-// would hold the pipes it reads, and its error has what the command had
-// printed.
+// would hold the pipes it reads, and its error, an ErrNoReturn, has what the
+// command had printed. The error of a command a signal ended is an ErrSignal.
 func runCommand(ctx context.Context, timeout time.Duration, name string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeoutCause(ctx, timeout, fmt.Errorf("%w within %v", errNoReturn, timeout))
+	ctx, cancel := context.WithTimeoutCause(ctx, timeout, fmt.Errorf("%w within %v", ErrNoReturn, timeout))
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...) //nolint:gosec // the harness's own script, run with the specs' arguments
 	var stdout, stderr bytes.Buffer
@@ -82,7 +93,26 @@ func runCommand(ctx context.Context, timeout time.Duration, name string, args ..
 	if ctx.Err() != nil {
 		return stdout.Bytes(), fmt.Errorf("%s: %w: stdout %q, stderr %q", line, context.Cause(ctx), stdout.String(), stderr.String())
 	}
+	if signaled(cmd.ProcessState, stderr.Bytes()) {
+		err = fmt.Errorf("%w: %w", ErrSignal, err)
+	}
 	return stdout.Bytes(), fmt.Errorf("%s: %w: %s", line, err, strings.TrimSpace(stderr.String()))
+}
+
+// signaled tells whether a signal ended the process of state, which is nil
+// when it never started, or the toolbox's command that stderr reports on.
+func signaled(state *os.ProcessState, stderr []byte) bool {
+	if state != nil {
+		if ws, ok := state.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			return true
+		}
+	}
+	m := toolboxStatus.FindSubmatch(stderr)
+	if m == nil {
+		return false
+	}
+	status, err := strconv.Atoi(string(m[1]))
+	return err == nil && status > 128 && status <= 128+int(syscall.SIGSYS)
 }
 
 // ClusterName is the rooket name hack/rooket/lib.sh gives release's cluster:
