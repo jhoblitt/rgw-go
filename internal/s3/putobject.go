@@ -265,7 +265,7 @@ func newObjectACL(ctx context.Context, r *op.Request) (acl.Policy, error) {
 		return acl.Policy{}, err
 	}
 	res := authz.UserResolver{Users: r.Env.Users, Accounts: r.Env.Accounts}
-	p, err := authz.DefaultACL(ctx, r, res, aclOwner(r.Identity), bucketACL.Owner, acl.OwnershipOf(r.BucketRec.Attrs))
+	p, err := authz.DefaultACL(ctx, r, res, r.Identity.ACLOwner(), bucketACL.Owner, acl.OwnershipOf(r.BucketRec.Attrs))
 	if err != nil {
 		return acl.Policy{}, authz.ErrorFor(err)
 	}

@@ -5,6 +5,7 @@ import (
 	"io"
 	"strings"
 
+	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 )
 
@@ -51,6 +52,21 @@ type Identity struct {
 	// the S3 handler for every route it dispatches; the admin handler, which
 	// serves no preflight, refuses any Unverified identity.
 	Unverified bool
+}
+
+// ACLOwner is get_aclowner
+// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_auth.cc#L1019-L1030 at v19.2.6,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth.cc#L1039-L1050 at v20.2.4):
+// what an account's user writes belongs to its account, named by the account's
+// name, and what any other user does to the user, named by its display name.
+func (id Identity) ACLOwner() acl.Owner {
+	if id.Account != nil {
+		return acl.Owner{ID: id.Account.ID, DisplayName: id.Account.Name}
+	}
+	if id.User != nil {
+		return acl.Owner{ID: id.User.UserID.String(), DisplayName: id.User.DisplayName}
+	}
+	return acl.Owner{}
 }
 
 // OptionsCORSName is the op and route name of radosgw's CORS preflight,

@@ -52,10 +52,14 @@ func NamesNonPrivateACL(h http.Header) bool {
 // the grant that names the bucket's owner would need the owner's id parsed
 // from the header.
 func namesACL(h http.Header) bool {
-	if canned, _ := HeaderValue(h, "X-Amz-Acl"); canned == "bucket-owner-full-control" && !HasGrantHeader(h) {
-		return false
-	}
-	return NamesNonPrivateACL(h)
+	canned, _ := HeaderValue(h, "X-Amz-Acl")
+	return namesCannedACL(canned) || HasGrantHeader(h)
+}
+
+// namesCannedACL is namesACL of a canned ACL alone, "" for none: an
+// x-amz-acl header's value, or a POST form's acl field.
+func namesCannedACL(canned string) bool {
+	return canned != "" && canned != "private" && canned != "bucket-owner-full-control"
 }
 
 // namesTags reports whether a write's headers name a tag set, an

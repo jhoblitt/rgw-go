@@ -160,15 +160,7 @@ func (v identity) levelLacks(perm acl.Permission) bool {
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth.cc#L1039-L1050 at v20.2.4):
 // the account, named by its name, for an account user, and otherwise the
 // user, named by its display name.
-func (v identity) ACLOwner() acl.Owner {
-	if v.id.Account != nil {
-		return acl.Owner{ID: v.id.Account.ID, DisplayName: v.id.Account.Name}
-	}
-	if u := v.user(); u != nil {
-		return acl.Owner{ID: u.UserID.String(), DisplayName: u.DisplayName}
-	}
-	return acl.Owner{}
-}
+func (v identity) ACLOwner() acl.Owner { return v.id.ACLOwner() }
 
 // PolicyTenant is the tenant a user's identity policies are parsed with: the
 // user's tenant, or nil for a user of an account, whose policies may name any

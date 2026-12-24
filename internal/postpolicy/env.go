@@ -1,6 +1,9 @@
 package postpolicy
 
 import (
+	"iter"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/jhoblitt/rgw-go/internal/cksum"
@@ -44,6 +47,19 @@ func (e *Env) Get(name string) (string, bool) {
 		return "", false
 	}
 	return v.value, true
+}
+
+// All yields each field once, its name in lower case and its value, in name
+// order. A caller that looks for fields by a prefix of their names reads them
+// here, so that it finds the ones Check judges and no other value of them.
+func (e *Env) All() iter.Seq2[string, string] {
+	return func(yield func(string, string) bool) {
+		for _, k := range slices.Sorted(maps.Keys(e.vars)) {
+			if !yield(k, e.vars[k].value) {
+				return
+			}
+		}
+	}
 }
 
 // MarkChecked is RGWPolicy::set_var_checked, which get_policy calls for

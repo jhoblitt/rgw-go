@@ -338,26 +338,11 @@ func confBool(r *op.Request, name string) bool {
 // -ENOENT, NoSuchKey.
 func createS3Policy(ctx context.Context, r *op.Request) (acl.Policy, error) {
 	res := authz.UserResolver{Users: r.Env.Users, Accounts: r.Env.Accounts}
-	p, err := authz.DefaultACL(ctx, r, res, aclOwner(r.Identity), acl.Owner{}, acl.ObjectWriter)
+	p, err := authz.DefaultACL(ctx, r, res, r.Identity.ACLOwner(), acl.Owner{}, acl.ObjectWriter)
 	if err != nil {
 		return acl.Policy{}, authz.ErrorFor(err)
 	}
 	return p, nil
-}
-
-// aclOwner is get_aclowner
-// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_auth.cc#L1019-L1030 at v19.2.6,
-// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth.cc#L1039-L1050 at v20.2.4):
-// an account's user's buckets belong to its account, named by the account's
-// name, and any other user's to the user, named by its display name.
-func aclOwner(id op.Identity) acl.Owner {
-	if id.Account != nil {
-		return acl.Owner{ID: id.Account.ID, DisplayName: id.Account.Name}
-	}
-	if id.User != nil {
-		return acl.Owner{ID: id.User.UserID.String(), DisplayName: id.User.DisplayName}
-	}
-	return acl.Owner{}
 }
 
 // deleteBucket is RGWDeleteBucket_ObjStore_S3: 204 with no body

@@ -90,11 +90,17 @@ func tagRule(f form, r *op.Request, a policy.Action) (objectTags, bucketTags) {
 		// radosgw does not make, see the tags its s3:PutObject check sees.
 		// The ACL and tagging ops check theirs as object checks.
 		switch {
-		case r.Method == http.MethodPut:
+		case r.PostForm != nil, r.Method == http.MethodPut:
 			// RGWPutObj
 			// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L3978-L3980)
 			// and RGWCopyObj's destination
 			// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L5478-L5480).
+			// radosgw's RGWPostObj adds no tag
+			// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4592-L4605 at v19.2.7,
+			// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4885-L4898 at v20.2.4),
+			// and so a Deny on the bucket's stops a PutObject and not a
+			// form's upload (docs/differences.md, "A POST object is judged
+			// with the bucket's tags").
 			return noObjectTags, bucketTagsAsNeeded
 		case r.Method == http.MethodPost && (hasQuery(r, "uploads") || hasQuery(r, "uploadId")):
 			// RGWInitMultipart

@@ -4635,6 +4635,9 @@ following.
     copy source's tenant holding a NUL too, after authentication, with
     InvalidTenantName (`rgw_validate_tenant_name` in `postauth_init`,
     `rgw_rest_s3.cc:4985-4994` at v19.2.6, `:5545-5554` at v20.2.4).
+    A POST object's `key` field, or the file name put in it, that holds one
+    is refused the same way, once the form is read (`PostObject.nameObject`,
+    `internal/op/postobject.go`).
   - an admin request, once routed, whose `uid`, `tenant`, `email`,
     `access-key`, `subuser`, `account-id`, `bucket`, `bucket-id`,
     `new-bucket-name`, `object`, `id`, `name`, `realm_id` or `period_id`
@@ -8097,6 +8100,7 @@ rgw-go does the following.
   public ACL through a block of public ACLs on PutObject's grant headers,
   CopyObject and
   CreateMultipartUpload](ceph-upstream-bugs.md#radosgw-lets-a-public-acl-through-a-block-of-public-acls-on-putobjects-grant-headers-copyobject-and-createmultipartupload)").
+  Its POST object checks none either, for the ACL its form's `acl` field names.
   rgw-go refuses with 403 AccessDenied, once the requester is authorized
   ("PutObject and CopyObject authorize a request before they read what the
   store holds for it"; "The multipart routes authorize a request before
@@ -8104,7 +8108,9 @@ rgw-go does the following.
   new object's policy, or a CreateMultipartUpload whose upload's policy,
   which the completed object takes, grants AllUsers or AuthenticatedUsers
   anything under such a block, as PutObjectAcl's
-  `is_public` check does (`:5905-5910` at v19.2.6). An UploadPart that names
+  `is_public` check does (`:5905-5910` at v19.2.6), and so a POST object whose
+  `acl` field names `public-read`, `public-read-write` or `authenticated-read`
+  (`PostObject.chooseACL`, `internal/op/postobject.go`). An UploadPart that names
   any ACL is refused whatever the bucket blocks ("UploadPart and
   UploadPartCopy take no ACL header"). It also takes a block
   that does not decode for one that blocks public ACLs in these writes, in
@@ -9923,14 +9929,13 @@ rgw-go does the following.
     keys,
     [bucket-policy-s3-sigv4-conditions.html](http://web.archive.org/web/20260520053457/https://docs.aws.amazon.com/AmazonS3/latest/API/bucket-policy-s3-sigv4-conditions.html),
     as the Wayback Machine held it on 2026-05-20, read 2026-11-21; the live
-    page now redirects to the reference's welcome page). Once POST object
-    uploads are served (BC-32; the route is not wired yet), a browser upload
-    takes the version that signs its form, `AWS4-HMAC-SHA256` for a form whose
-    `x-amz-algorithm` is that and `AWS` for any other, as its authentication
+    page now redirects to the reference's welcome page). A browser upload,
+    whose op waits for Task BC-33's route, takes the version that signs its
+    form, `AWS4-HMAC-SHA256` for a form whose `x-amz-algorithm` is that and `AWS` for any other, as its authentication
     reads it (`op.AuthResult.FormSigV4`). An anonymous request has none.
   - `s3:authType`: `REST-HEADER` for a request signed in its `Authorization`
     header, by Signature Version 2 or 4, `REST-QUERY-STRING` for a presigned URL
-    and `POST` for a browser upload's form once BC-32 serves one: "Valid values:
+    and `POST` for a browser upload's form: "Valid values:
     REST-HEADER REST-QUERY-STRING POST", where the key restricts "incoming
     requests to use a specific authentication method", such as "only the HTTP
     Authorization header" (the same page). An anonymous request has none.
@@ -10080,7 +10085,7 @@ rgw-go does the following.
   `StringEquals` `s3:x-amz-content-sha256` `UNSIGNED-PAYLOAD` refuses every
   request signed by Signature Version 4 whose payload no signature covers,
   presigned uploads and unsigned aws-chunked uploads among them, which radosgw
-  serves. A browser upload, once BC-32 serves one, has no
+  serves. A browser upload has no
   `s3:x-amz-content-sha256`, so that Deny does not reach it; an operator who
   wants unsigned uploads refused there too also denies `s3:authType` `POST`. One
   of `StringNotEquals` `s3:x-amz-content-sha256` `UNSIGNED-PAYLOAD` refuses
@@ -11976,7 +11981,9 @@ does the following.
   (`map_qs_metadata`, `rgw_rest_s3.cc:2581-2595`, and `RGWHTTPArgs::parse`,
   `rgw_common.cc:865`, at v19.2.6; `rgw_rest_s3.cc:2742-2756` and
   `rgw_common.cc:878` at v20.2.4), so a stored name can hold bytes a header
-  name may not. net/http drops a header whose name is not a valid field
+  name may not. A POST form's `x-amz-meta-*` field is another source: its
+  name may hold a space or a colon, though no control byte, which the form's
+  parser refuses. net/http drops a header whose name is not a valid field
   name (`net/http/header.go:198-203` at Go 1.27.1), so a GET or HEAD from
   rgw-go omits that metadata header, where radosgw sends the name as stored
   (`ClientIO::send_header`, `rgw_asio_client.cc:167-181` at v19.2.6 and
@@ -13728,9 +13735,9 @@ does the following.
   stores a write in the clear under a default that names a key id or a bucket
   key but no
   algorithm](ceph-upstream-bugs.md#radosgw-stores-a-write-in-the-clear-under-a-default-that-names-a-key-id-or-a-bucket-key-but-no-algorithm)").
-  rgw-go's PutObject, CreateMultipartUpload and CopyObject take the rule for
-  one of `aws:kms` with that key and refuse the write once the requester is
-  authorized, as they refuse any other `aws:kms` with a key id: 400
+  rgw-go's PutObject, CreateMultipartUpload, CopyObject and POST object take
+  the rule for one of `aws:kms` with that key and refuse the write once the
+  requester is authorized, as they refuse any other `aws:kms` with a key id: 400
   InvalidArgument, "Failed to retrieve the actual key, kms-keyid: " and the
   id, or over plain HTTP 400 InvalidRequest (`op.EncryptionDefaults`,
   `internal/op/encryption.go`). The policy environment is radosgw's: a
@@ -13749,12 +13756,12 @@ does the following.
   [rgw_rest_s3.cc:2589-2604](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L2589-L2604),
   [rgw_rest_s3.cc:2742-2757](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2742-L2757)),
   so a CreateMultipartUpload that names one there is answered 200 and its
-  upload is not encrypted, and a CopyObject's copy is stored in the clear, at
-  v19.2.7 and v20.2.4. rgw-go refuses both, on every authentication route,
-  as if a header had named the encryption, when the query holds a value for
+  upload is not encrypted, and a CopyObject's copy and a POST object's file
+  are stored in the clear, at v19.2.7 and v20.2.4. rgw-go refuses the three,
+  on every authentication route, as if a header had named the encryption, when the query holds a value for
   `x-amz-server-side-encryption`, its KMS key id or an SSE-C name, in any
-  case, once the requester is authorized but for a CopyObject's SSE-C name,
-  which is 501 before: a presigned URL that signs the setting into its query
+  case, once the requester is authorized but for a CopyObject's or a POST
+  object's SSE-C name, which is 501 before: a presigned URL that signs the setting into its query
   is the client's request for it (`queryEncryption`,
   `internal/s3/askedencryption.go`). The query's other names count beside
   one of those, so a bucket key beside `AES256` makes names that do not go
@@ -13763,6 +13770,67 @@ does the following.
   radosgw ignores them. None sets a condition key, as in radosgw: under a
   `Deny` on the `Null` of `s3:x-amz-server-side-encryption` an upload or a
   copy whose query alone names an algorithm is 403.
+- **A POST object's encryption fields are read in any case.** radosgw finds
+  a form's `x-amz-server-side-encryption*` fields in any case and files each
+  under the name as sent, where the encryption looks for the lower-case names
+  alone. So a form that spells one otherwise is answered 2xx and its file
+  stored in the clear, though the policy that requires the field held
+  (`docs/ceph-upstream-bugs.md`, "[radosgw stores a POST object in the clear
+  when its form names the encryption in upper or mixed
+  case](ceph-upstream-bugs.md#radosgw-stores-a-post-object-in-the-clear-when-its-form-names-the-encryption-in-upper-or-mixed-case)").
+  rgw-go reads them, as every field of a form, by the rule its policy is
+  checked with: in any case, the last of a name sent more than once
+  (`PostObject.readEncryption`, `internal/op/postobject.go`). It answers them
+  as it does a PutObject's headers (docs/exclusions.md, "What radosgw answers
+  without a key server"), an SSE-C name with a value 501.
+
+  A field with no value is refused 400 ("A write that sends
+  `x-amz-server-side-encryption`, its KMS key id or an SSE-C header with no
+  value is refused 400"), and hides nothing. In radosgw it takes the place of
+  the same name in the POST's own headers, or of the same field sent earlier
+  in the form, and the file is stored in the clear: a form that sends
+  `AES256` and then the field empty, or a header `AES256` beside an empty
+  field, asked for encryption. rgw-go refuses both. Of two values it takes
+  the form's before the header's, as radosgw does.
+- **A POST object's key is held to the rules of a key in a URL.** radosgw
+  checks an object's name only where the URL gives it, before the op runs
+  (`RGWHandler_REST_S3::postauth_init`,
+  [rgw_rest_s3.cc:5009-5010](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L5009-L5010),
+  [rgw_rest_s3.cc:5539-5540](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L5539-L5540)),
+  and takes a form's `key` as it stands
+  ([rgw_rest_s3.cc:2989-3006](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L2989-L3006),
+  [rgw_rest_s3.cc:3127-3144](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3127-L3144)).
+  So a form stores an object under a key over 1024 bytes, or one that is not
+  UTF-8. rgw-go answers such a form 400
+  InvalidObjectName, as it answers a PutObject of the key, the file's name
+  put in place of `${filename}` first (`op.ValidObjectName`,
+  `internal/op/objectname.go`).
+- **A POST object's fields are stored as PutObject stores its headers.**
+  radosgw stores a form's `x-amz-meta-*` fields under the names the form
+  spells
+  ([rgw_rest_s3.cc:3026-3046](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L3026-L3046),
+  [rgw_rest_s3.cc:3164-3184](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3164-L3184)),
+  with any byte in their values. rgw-go stores the names in lower case, as
+  both gateways store a header's, and refuses a value of theirs, of
+  `Content-Type` or of `x-amz-website-redirect-location` that holds a control
+  character other than a tab, 400 InvalidArgument: each becomes a response
+  header, which can hold none, and radosgw sends their CR and LF raw
+  (`docs/ceph-upstream-bugs.md`, "[radosgw stores a POST upload's x-amz-meta
+  fields with their CR and LF and sends them raw on
+  GET](ceph-upstream-bugs.md#radosgw-stores-a-post-uploads-x-amz-meta-fields-with-their-cr-and-lf-and-sends-them-raw-on-get)").
+- **A POST object that sets an object lock is refused.** radosgw reads no
+  `x-amz-object-lock-*` field of a form: it checks the policy's condition on
+  one, stores the object without the lock and answers 2xx. rgw-go answers a
+  form that gives one a value 501 NotImplemented once its policy holds, so
+  that no client takes an unlocked object for a locked one
+  (`PostObject.refuseLock`, `internal/op/postobject.go`).
+- **A suspended user's browser form is refused.** radosgw refuses a suspended
+  user before the op runs, when a form's request is still the anonymous
+  user's, and does not look again once the form names its signer
+  (`docs/ceph-upstream-bugs.md`, "[radosgw lets a suspended user upload
+  through a browser
+  form](ceph-upstream-bugs.md#radosgw-lets-a-suspended-user-upload-through-a-browser-form)").
+  rgw-go answers 403 UserSuspended, as to the user's other requests.
 - **A CopyObject that names an encryption is refused as a PutObject is.** A
   v19.2.7 radosgw's CopyObject reads no encryption header: it answers 200
   and stores the copy in the clear, whatever the copy asked for. v20.2.4's
@@ -14222,8 +14290,9 @@ does the following.
   - a POST object takes its encryption names from the form fields, trimmed,
     through the same two functions
     ([rgw_rest_s3.cc:3099-3123](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3099-L3123) at v20.2.4).
-    rgw-go serves no POST object yet; its route answers an empty field as
-    this entry says when it is added.
+    rgw-go's POST object answers an empty field, one of white space alone
+    included, as this entry says ("A POST object's encryption fields are read
+    in any case").
 
   s3-tests' `test_sse_empty_algorithm`, pinned and marked `encryption`,
   expects the 400 for an empty `x-amz-server-side-encryption`, so it
@@ -14555,10 +14624,21 @@ does the following.
   once the requester is authorized, and answers the default's refusal first,
   as radosgw does. A CopyObject refuses an SSE-C name, an empty algorithm and
   an empty KMS key id without one before the permission check, and answers
-  the default's refusal ahead of its other names'. rgw-go serves no
-  POST-object: it answers every authenticated requester 501 NotImplemented
-  without reading the bucket, once a failed authentication and a suspended
-  user have been refused.
+  the default's refusal ahead of its other names'.
+
+  A POST object is the same. radosgw's `get_params` and `get_policy` refuse a
+  default encryption, a storage class and a canned ACL that the bucket does
+  not take while they read the form
+  ([rgw_rest_s3.cc:2981-3024](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L2981-L3024) and
+  [rgw_rest_s3.cc:3242-3251](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L3242-L3251),
+  [rgw_rest_s3.cc:3118-3162](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3118-L3162) and
+  [rgw_rest_s3.cc:3378-3387](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3378-L3387)),
+  the first two before they look at its credentials. rgw-go reads the form and
+  checks its policy first, then authorizes the requester, and only then
+  answers for the three, in that order (`PostObject.judgeStored`,
+  `internal/op/postobject.go`). The op waits for Task BC-33's route: until
+  then a POST object is answered 501 NotImplemented without the bucket being
+  read, once a failed authentication and a suspended user have been refused.
 - **Request headers stored as attrs follow Tentacle's blocklist, and the
   session token is never stored.** radosgw stores every `x-amz-` header,
   and those under its other meta prefixes, as an attr of the object a
@@ -15027,15 +15107,22 @@ does the following.
   twice ("A tag set that names a key twice is refused", below). A
   PutObject's `x-amz-tagging` that does not parse is 400 InvalidArgument for
   every requester, as its get_params reads it before the permission check,
-  and so is a CopyObject's under `x-amz-tagging-directive: REPLACE`. The POST
-  object upload is not served yet; its form's `acl` and `tagging` fields are
-  to need the same actions.
+  and so is a CopyObject's under `x-amz-tagging-directive: REPLACE`.
+
+  A POST object's `acl` and `tagging` fields need the same two actions, by
+  the same rules: an `acl` that is none of empty, `private` and
+  `bucket-owner-full-control`, and a `tagging` field with any document in it,
+  one of no tags included (`PostObject.VerifyPermission`,
+  `internal/op/postobject.go`). The form alone is judged: an `x-amz-acl`,
+  `x-amz-grant-*` or `x-amz-tagging` header beside it sets nothing, and needs
+  nothing. A `tagging` document that does not parse is 400 before the
+  requester is authorized, as radosgw answers it.
 - **CopyObject and CreateMultipartUpload evaluate s3:PutObject with the keys
-  of the ACL and the tags they set.** radosgw's PutObject adds
-  `s3:x-amz-acl`, the `s3:x-amz-grant-*` keys and an
+  of the ACL and the tags they set.** So does POST object, from its form's
+  `acl` and `tagging` fields. radosgw's PutObject adds `s3:x-amz-acl`, the `s3:x-amz-grant-*` keys and an
   `s3:RequestObjectTag/<key>` for each tag of its `x-amz-tagging` header to
-  its s3:PutObject check, and its CopyObject and CreateMultipartUpload add
-  none of them to theirs (`docs/ceph-upstream-bugs.md`, "[radosgw's
+  its s3:PutObject check, and its CopyObject, CreateMultipartUpload and POST
+  object add none of them to theirs (`docs/ceph-upstream-bugs.md`, "[radosgw's
   CopyObject and CreateMultipartUpload evaluate s3:PutObject without the
   request's ACL and tag condition
   keys](ceph-upstream-bugs.md#radosgws-copyobject-and-createmultipartupload-evaluate-s3putobject-without-the-requests-acl-and-tag-condition-keys)").
@@ -15072,6 +15159,11 @@ does the following.
   check holds are those of the tags the copy stores. The header needs
   s3:PutObjectTagging under the same directive alone ("A write's ACL and tag
   headers need s3:PutObjectAcl and s3:PutObjectTagging", above).
+  A POST object's keys, `s3:x-amz-storage-class` among them, come from its
+  form's fields alone (`op.PostFormConditions`): no signature covers the
+  headers or the query of the request that carries the form, so one there
+  must not meet a policy's condition for the form, nor stand for a setting it
+  does not make.
   CompleteMultipartUpload, which sets neither, adds none: neither the keys of
   the ACL its upload was begun with nor those of an `x-amz-acl` or grant
   header it sends itself, as radosgw's adds none
@@ -15208,6 +15300,29 @@ does the following.
   the three writes alike, and `test_copy_object_replace_tagging_too_many_tags`
   and `test_copy_object_replace_tagging_control_character` the copy's
   refusals.
+- **A POST object is judged with the bucket's tags.** When a policy names
+  `s3:ResourceTag`, radosgw's PutObject and UploadPart add the
+  bucket's tags to the policy environment before they evaluate s3:PutObject
+  ([rgw_op.cc:3977-3984](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3977-L3984),
+  [rgw_op.cc:4186-4193](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4186-L4193)),
+  and its POST object does not
+  ([rgw_op.cc:4592-4605](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4592-L4605),
+  [rgw_op.cc:4885-4898](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4885-L4898)),
+  so a Deny of s3:PutObject on a bucket's tag refuses a PutObject and lets the
+  same user's form store the same object, and an Allow on one grants the
+  PutObject alone (`docs/ceph-upstream-bugs.md`, "[radosgw judges a POST
+  object without the bucket's
+  tags](ceph-upstream-bugs.md#radosgw-judges-a-post-object-without-the-buckets-tags)").
+  rgw-go judges a form's s3:PutObject, and the s3:PutObjectAcl and
+  s3:PutObjectTagging its fields need, with the bucket's tags, as a
+  PutObject's (`tagRule`, `internal/authz/tagrule.go`), so one policy gives
+  a form and a PutObject one answer. CreateMultipartUpload and
+  CompleteMultipartUpload, on either gateway, still read the object's tags
+  alone; plan task S39 gives them the bucket's. A tag set that does not decode refuses the
+  form as it does a PutObject ("Tags that cannot be read refuse the request").
+  The tags are the bucket record's, already loaded, and are decoded only when a
+  policy names the key. The tags of an object the form replaces are not read,
+  as for a PutObject.
 - **A tag set that names a key twice is refused.** radosgw takes a tag set
   that names a key twice on every write that takes one: `check_and_add_tag`
   refuses only a full set, an empty key and an overlong key or value, and
@@ -15284,10 +15399,11 @@ does the following.
 
   A requester refused the write is told 400 rather than 403 for such a
   header, on PutObject as for any header that does not parse, and on
-  CreateMultipartUpload; the answer depends on the header's bytes alone. The
-  POST object upload, not served yet, is to refuse its form's `tagging`
-  field the same way. A tag set radosgw stored on the same zone that repeats
-  a key, an object's or a bucket's, is still read, by GetObjectTagging,
+  CreateMultipartUpload; the answer depends on the header's bytes alone. A
+  POST object's `tagging` field that repeats a key is refused as
+  PutObjectTagging's body is, 400 InvalidTag, before the requester is
+  authorized (`PostObject.readTags`, `internal/op/postobject.go`). A tag set
+  radosgw stored on the same zone that repeats a key, an object's or a bucket's, is still read, by GetObjectTagging,
   GetBucketTagging and the policies, over which a Deny's typed or negated
   condition holds where one value alone makes it hold, and is carried
   forward as it is: a CopyObject that keeps its source's tags, under

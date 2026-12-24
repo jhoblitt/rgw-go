@@ -87,7 +87,7 @@ func buildEnv(cfg Config, r *op.Request, a policy.Action, addTags func(*policy.E
 // so as for one that does not send it, and an Allow written for its presence
 // holds for neither.
 func markUnsent(env *policy.Env, r *op.Request) {
-	if v, _ := op.HeaderValue(r.Header, "X-Amz-Acl"); v == "" && env.Lookup("s3:x-amz-acl") != nil {
+	if cannedACL(r) == "" && env.Lookup("s3:x-amz-acl") != nil {
 		env.MarkUnsent("s3:x-amz-acl")
 	}
 	for _, g := range grantHeaders {
@@ -97,10 +97,10 @@ func markUnsent(env *policy.Env, r *op.Request) {
 	}
 }
 
-// writeKeys are, for the s3:PutObject check of a CopyObject or a
-// CreateMultipartUpload, the keys RGWPutObj adds for the ACL and the tags a
-// write sets, in its order (putObjectKeys). radosgw adds them for neither op
-// (docs/ceph-upstream-bugs.md, "radosgw's CopyObject and
+// writeKeys are, for the s3:PutObject check of a CopyObject, a
+// CreateMultipartUpload or a POST object, the keys RGWPutObj adds for the ACL
+// and the tags a write sets, in its order (putObjectKeys). radosgw adds them
+// for none of the three (docs/ceph-upstream-bugs.md, "radosgw's CopyObject and
 // CreateMultipartUpload evaluate s3:PutObject without the request's ACL and
 // tag condition keys"), so a policy on s3:PutObject that names one, such as
 // one requiring bucket-owner-full-control, would bind a PutObject alone
@@ -119,7 +119,7 @@ func writeKeys(r *op.Request, a policy.Action) []envPair {
 	switch {
 	case r.Method == http.MethodPut && isCopyObject(r):
 		withTags, _ = op.CopyTaggingDirective(r.Header)
-	case isCreateMultipartUpload(r):
+	case r.PostForm != nil, isCreateMultipartUpload(r):
 		withTags = true
 	default:
 		return nil
@@ -309,7 +309,7 @@ func amazonKeys(cfg Config, r *op.Request, a policy.Action, v objectVersion, now
 		ps = append(ps, envPair{"s3:x-amz-content-sha256", v})
 		others = append(others, payloadHashOthers(r)...)
 	}
-	if v, ok := op.HeaderValue(r.Header, "X-Amz-Storage-Class"); ok && storageClassActions[a] {
+	if v, ok := storageClass(r); ok && storageClassActions[a] {
 		ps = append(ps, envPair{"s3:x-amz-storage-class", v})
 	}
 	if versionActions[a] && v.named {
@@ -626,10 +626,12 @@ func opKeys(cfg Config, r *op.Request, a policy.Action) (keys []envPair, tagsFir
 			// https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L6347-L6352;
 			// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6943-L6948,
 			// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7023-L7028),
-			// which read their parameters only once authorized. A POST
-			// naming neither is a browser upload, which rgw-go does not
-			// serve.
-			if hasQuery(r, "uploads") || hasQuery(r, "uploadId") {
+			// which read their parameters only once authorized, and
+			// RGWPostObj, which adds no tags, where rgw-go adds the bucket's
+			// (tagRule)
+			// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4592-L4605,
+			// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4885-L4898).
+			if r.PostForm != nil || hasQuery(r, "uploads") || hasQuery(r, "uploadId") {
 				return cryptKeys(cfg, r, false), true
 			}
 		}
@@ -638,14 +640,13 @@ func opKeys(cfg Config, r *op.Request, a policy.Action) (keys []envPair, tagsFir
 		// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L5742-L5744,
 		// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6320-L6322).
 		// An object write that sets an ACL checks s3:PutObjectAcl with the
-		// same keys, from the headers it sets the ACL with.
+		// same keys, from the headers or the form field it sets the ACL with.
 		return append([]envPair{{"s3:x-amz-acl", cannedACL(r)}}, grantKeys(r)...), false
 	case policy.S3PutObjectTagging:
 		// RGWPutObjTags adds no key: its tags are in its body. An object
 		// write that sets tags checks s3:PutObjectTagging with the
-		// s3:RequestObjectTag keys RGWPutObj adds for the tags its
-		// x-amz-tagging header sets.
-		if !hasQuery(r, "tagging") {
+		// s3:RequestObjectTag keys RGWPutObj adds for the tags it sets.
+		if r.PostForm != nil || !hasQuery(r, "tagging") {
 			return requestTagKeys(r), false
 		}
 	}
@@ -753,15 +754,10 @@ func partKeys(cfg Config, r *op.Request) []envPair {
 }
 
 // requestTagKeys are the s3:RequestObjectTag/<key> keys of the tags the
-// request's x-amz-tagging header sets, none for a tag set that does not
-// parse.
+// request sets (requestTags).
 func requestTagKeys(r *op.Request) []envPair {
-	h, ok := op.HeaderValue(r.Header, "X-Amz-Tagging")
-	if !ok {
-		return nil
-	}
-	set, err := tags.ParseHeader(h, tags.MaxObjectTags)
-	if err != nil {
+	set := requestTags(r)
+	if set == nil {
 		return nil
 	}
 	ps := make([]envPair, 0, len(set.Tags))
@@ -771,6 +767,33 @@ func requestTagKeys(r *op.Request) []envPair {
 	return ps
 }
 
+// requestTags is the tag set a request sets, a POST object's in its form's
+// tagging field and any other's in x-amz-tagging, nil for none or for one that
+// does not parse.
+func requestTags(r *op.Request) *tags.Set {
+	if r.PostForm != nil {
+		return r.PostForm.Tags
+	}
+	h, ok := op.HeaderValue(r.Header, "X-Amz-Tagging")
+	if !ok {
+		return nil
+	}
+	set, err := tags.ParseHeader(h, tags.MaxObjectTags)
+	if err != nil {
+		return nil
+	}
+	return &set
+}
+
+// storageClass is the storage class a request names and whether it names one:
+// a POST object's form's, and any other request's x-amz-storage-class.
+func storageClass(r *op.Request) (string, bool) {
+	if f := r.PostForm; f != nil {
+		return f.StorageClass, f.StorageClass != ""
+	}
+	return op.HeaderValue(r.Header, "X-Amz-Storage-Class")
+}
+
 // sentACLKeys are the keys a copy and an upload carry for the ACL they set,
 // where radosgw carries none: each grant header's key and the canned ACL's,
 // only for a header that sets something. A grant header that names no
@@ -778,7 +801,7 @@ func requestTagKeys(r *op.Request) []envPair {
 // absent ones do.
 func sentACLKeys(r *op.Request) []envPair {
 	ps := slices.DeleteFunc(grantKeys(r), func(p envPair) bool { return acl.NamesNoGrantee(p.value) })
-	if v, _ := op.HeaderValue(r.Header, "X-Amz-Acl"); v != "" {
+	if v := cannedACL(r); v != "" {
 		ps = append(ps, envPair{"s3:x-amz-acl", v})
 	}
 	return ps
@@ -788,8 +811,11 @@ func sentACLKeys(r *op.Request) []envPair {
 // RGWPutACLs add even when empty (docs/ceph-upstream-bugs.md, "radosgw adds
 // an empty s3:x-amz-acl key to a PutObject that sends no x-amz-acl").
 // buildEnv marks it unsent when empty, so that a statement is judged with and
-// without it (docs/differences.md).
+// without it (docs/differences.md). A POST object's is its form's acl field.
 func cannedACL(r *op.Request) string {
+	if r.PostForm != nil {
+		return r.PostForm.CannedACL
+	}
 	v, _ := op.HeaderValue(r.Header, "X-Amz-Acl")
 	return v
 }
@@ -809,9 +835,10 @@ var grantHeaders = []struct{ header, key string }{
 // grantKeys are the grant headers present, when the request has any header
 // starting with x-amz-grant (has_acl_header,
 // https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L5054 at v19.2.7,
-// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L5584 at v20.2.4).
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L5584 at v20.2.4),
+// and none for a POST object, whose ACL a grant header does not set.
 func grantKeys(r *op.Request) []envPair {
-	if !op.HasGrantHeader(r.Header) {
+	if r.PostForm != nil || !op.HasGrantHeader(r.Header) {
 		return nil
 	}
 	var ps []envPair

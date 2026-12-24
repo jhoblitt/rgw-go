@@ -11,6 +11,7 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/rgwtext"
+	"github.com/jhoblitt/rgw-go/internal/tags"
 )
 
 // Scope is the resource level a request addresses.
@@ -141,6 +142,9 @@ type Request struct {
 	// is nil, as it is for a write that names nothing and for those that do not
 	// set it.
 	CryptAttrs map[string]string
+	// PostForm is set by a POST object once it has read its form, before it
+	// authorizes; nil for every other request.
+	PostForm *PostFormConditions
 	// Redirect is s->redirect
 	// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.h#L1291 at v19.2.7,
 	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.h#L1334 at v20.2.4):
@@ -224,6 +228,20 @@ type LockConditions struct {
 	Retention *meta.ObjectRetention
 	// LegalHold is the legal hold the request sets, nil for none.
 	LegalHold *meta.ObjectLegalHold
+}
+
+// PostFormConditions are what a POST object's form sets of the object, which
+// the IAM environment's keys for the ACL, the tags and the storage class are
+// taken from. A form's write is judged by these alone: the headers and the
+// query string that carry the same settings for another write set nothing
+// here, and no signature covers them.
+type PostFormConditions struct {
+	// CannedACL is the acl field, "" for none.
+	CannedACL string
+	// StorageClass is the x-amz-storage-class field, "" for none.
+	StorageClass string
+	// Tags is the tagging field's tag set, nil without the field.
+	Tags *tags.Set
 }
 
 // HeaderValue is a request header as radosgw's RGWEnv holds it: beast sets

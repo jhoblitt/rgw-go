@@ -28,6 +28,22 @@ var _ = Describe("Env", func() {
 		Expect(v).To(Equal("b"))
 	})
 
+	It("yields each field once, in name order, its name in lower case and its last value", func() {
+		env := &postpolicy.Env{}
+		for _, f := range [][2]string{{"X-Amz-Meta-B", "1"}, {"key", "k"}, {"x-amz-meta-b", "2"}, {"X-AMZ-META-A", " a "}, {"acl", ""}} {
+			env.Add(f[0], f[1])
+		}
+		var got [][2]string
+		for name, value := range env.All() {
+			got = append(got, [2]string{name, value})
+		}
+		Expect(got).To(Equal([][2]string{{"acl", ""}, {"key", "k"}, {"x-amz-meta-a", " a "}, {"x-amz-meta-b", "2"}}))
+		for name := range env.All() {
+			Expect(name).To(Equal("acl"), "a loop that stops at the first")
+			break
+		}
+	})
+
 	It("folds ASCII letters alone", func() {
 		env := &postpolicy.Env{}
 		env.Add("caf\xc3\xa9", "v")
