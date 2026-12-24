@@ -219,7 +219,7 @@ its checks against the source at a named tag.
 | [radosgw's ListMultipartUploads applies the prefix and the delimiter to the meta object's name](#radosgws-listmultipartuploads-applies-the-prefix-and-the-delimiter-to-the-meta-objects-name) | none | none | ✓ |
 | [radosgw's DeleteObjects asks for MFA for the keys that need none and not for the versions that do](#radosgws-deleteobjects-asks-for-mfa-for-the-keys-that-need-none-and-not-for-the-versions-that-do) | [#77869](https://tracker.ceph.com/issues/77869), [#78708](https://tracker.ceph.com/issues/78708) | [ceph/ceph#69821](https://github.com/ceph/ceph/pull/69821) |  |
 | [radosgw's parse_date writes a NUL one byte past its format buffer](#radosgws-parse_date-writes-a-nul-one-byte-past-its-format-buffer) | none | none | ✓ |
-| [radosgw lets a public ACL through a block of public ACLs on PutObject's grant headers, CopyObject and CreateMultipartUpload](#radosgw-lets-a-public-acl-through-a-block-of-public-acls-on-putobjects-grant-headers-copyobject-and-createmultipartupload) | none | none | ✓ |
+| [radosgw lets a public ACL through a block of public ACLs on PutObject's grant headers, CopyObject and CreateMultipartUpload](#radosgw-lets-a-public-acl-through-a-block-of-public-acls-on-putobjects-grant-headers-copyobject-and-createmultipartupload) | [#83619](https://tracker.ceph.com/issues/83619) | [ceph/ceph#74352](https://github.com/ceph/ceph/pull/74352) | ✓ |
 | [RESTArgs::get_string url-decodes an admin argument a second time](#restargsget_string-url-decodes-an-admin-argument-a-second-time) | [#83360](https://tracker.ceph.com/issues/83360) | [ceph/ceph#74090](https://github.com/ceph/ceph/pull/74090) | ✓ |
 | [An admin argument the second decoding empties counts as absent](#an-admin-argument-the-second-decoding-empties-counts-as-absent) | none | none | ✓ |
 | [The admin bucket info reads a uid without an id as no uid](#the-admin-bucket-info-reads-a-uid-without-an-id-as-no-uid) | none | none | ✓ |
@@ -672,6 +672,8 @@ its checks against the source at a named tag.
 | [Two writes over an OLH head without data leave the first one's tails](#two-writes-over-an-olh-head-without-data-leave-the-first-ones-tails) | none | none | ✓ |
 | [radosgw's clear_olh removes the data of a null PutObject that has not linked yet](#radosgws-clear_olh-removes-the-data-of-a-null-putobject-that-has-not-linked-yet) | none | none | ✓ |
 | [radosgw reads the line feed minio-go writes before a trailer's CRLF as part of its value](#radosgw-reads-the-line-feed-minio-go-writes-before-a-trailers-crlf-as-part-of-its-value) | none | none | ✓ |
+| [radosgw lets a suspended user upload through a browser form](#radosgw-lets-a-suspended-user-upload-through-a-browser-form) | [#83784](https://tracker.ceph.com/issues/83784) | [ceph/ceph#74591](https://github.com/ceph/ceph/pull/74591) | ✓ |
+| [radosgw judges a POST object without the bucket's tags](#radosgw-judges-a-post-object-without-the-buckets-tags) | [#82944](https://tracker.ceph.com/issues/82944), [#84123](https://tracker.ceph.com/issues/84123) and [#83411](https://tracker.ceph.com/issues/83411) are related | none | ✓ |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -11636,13 +11638,17 @@ Every new entry adds its row to this table, in document order.
   block, whatever headers set it (`internal/op/putobject.go`,
   `internal/op/copyobject.go`, `internal/op/initmultipart.go`,
   `internal/op/uploadpart.go`; `docs/differences.md`, "A block of public
-  ACLs refuses a public ACL on PutObject, CopyObject, CreateMultipartUpload
-  and UploadPart"). rgw-go serves no POST object yet; the phase 2 plan's
-  POST object op judges the policy it builds from the form's `acl` field
-  with `acl.Policy.IsPublic` and refuses a public one under the block.
-- **Upstream:** POST object: unfiled; triage verified it at v20.2.4 and
-  logged it as security-relevant, since the disclosure below did not name
-  it. The rest: reported to the Ceph security team (security@ceph.io) on
+  ACLs refuses a public ACL on PutObject, CopyObject and
+  CreateMultipartUpload"), and POST object refuses the public policy its
+  form's `acl` field names (`PostObject.chooseACL`,
+  `internal/op/postobject.go`).
+- **Upstream:** [#83619](https://tracker.ceph.com/issues/83619), fixed on main
+  by d35052738b6 ([ceph/ceph#74352](https://github.com/ceph/ceph/pull/74352),
+  merged 2026-12-23), "rgw/s3: don't skip BlockPublicAcls on copy, post and multipart
+  writes"; its backports,
+  [ceph/ceph#75805](https://github.com/ceph/ceph/pull/75805) to tentacle and
+  [ceph/ceph#75806](https://github.com/ceph/ceph/pull/75806) to umbrella, are
+  open. Before it, all but POST object was reported to the Ceph security team (security@ceph.io) on
   2026-10-07; awaiting response. A prior-art search found no report or
   fix. The nearest work covers the canned ACLs alone:
   [#49135](https://tracker.ceph.com/issues/49135) and its fix,
@@ -12681,7 +12687,10 @@ Every new entry adds its row to this table, in document order.
   [rgw_rest.h:29-47](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_rest.h#L29-L47))
   and `send_header`
   ([rgw_asio_client.cc:170-184](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_asio_client.cc#L170-L184)).
-- **rgw-go:** not affected. It serves no POST upload yet, and its GET and
+- **rgw-go:** not affected. Its POST object refuses a form whose metadata
+  holds a control character other than a tab
+  (`docs/differences.md`, "A POST object's fields are stored as PutObject
+  stores its headers"), and its GET and
   HEAD write a stored value through net/http, which rewrites each CR and LF
   in a header value to a space and trims the value's ends
   (`net/http/header.go:139` and `:206-207` at Go 1.27.1). So a value that
@@ -15444,8 +15453,8 @@ Every new entry adds its row to this table, in document order.
   quincy since v17.2.8 through their backports; checked at v19.2.6 and
   v20.2.4.
 - **rgw-go:** not affected. It refuses a NUL in every request argument that
-  becomes part of an object name before authorizing it, serves no POST
-  object, and its goceph seam refuses a name holding a NUL
+  becomes part of an object name before authorizing it, and in the key of a
+  POST object's form, and its goceph seam refuses a name holding a NUL
   (`docs/differences.md`, "A NUL in a request argument that names a RADOS
   object is refused"). An object radosgw created under such a name on a
   shared zone is listed by rgw-go but cannot be addressed through it. Its
@@ -20297,8 +20306,9 @@ Every new entry adds its row to this table, in document order.
 - **Releases:** v19.2.7, v20.2.4 and v20.2.6 on running clusters, and by the
   source v17.2.4, v18.2.8 and v21.2.1. Main at 8274733cec9 is the same
   ([rgw_rest_s3.cc:3406-3410](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_rest_s3.cc#L3406-L3410)).
-- **rgw-go:** serves no POST object yet. Task BC-32 reads the encryption
-  fields in any case, as its policy check does, and refuses the upload.
+- **rgw-go:** not affected. It reads the encryption fields in any case, as
+  its policy check does, and refuses the upload (`docs/differences.md`, "A
+  POST object's encryption fields are read in any case").
 - **Upstream:** pending: sent for reproduction and disclosure. No report was
   found on 2026-12-23. The tracker was searched for `crypt_attribute_map`,
   "POST object x-amz-server-side-encryption", "post form case sensitive"
@@ -28927,9 +28937,9 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** not affected. It writes the header and its website
   endpoint's Location through net/http, which rewrites each CR and LF in a
   header value to a space (`docs/differences.md`, "A stored
-  header value's CR and LF go out as spaces"). It writes no such attr until
-  it serves POST object, whose write refuses or folds the field's CR and LF
-  (task BC-32).
+  header value's CR and LF go out as spaces"), and its POST object refuses a
+  form whose field holds either ("A POST object's fields are stored as
+  PutObject stores its headers").
 - **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 unit B, Task BC-14, 2026-10-22, tracing where the
   website GetObject's redirect location comes from. Derived from the
@@ -28969,9 +28979,9 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** not affected. It takes the attr up to its first NUL, an empty
   one as an empty Location (`GetObject.websiteObjectRedirect`,
   `internal/op/website_get.go`; `docs/differences.md`, "An object's website
-  redirect is answered once"), and writes no such attr until it serves POST
-  object, whose plan stores the field with a NUL appended, as radosgw's
-  POST upload does (task BC-32).
+  redirect is answered once"), and its POST object op takes the field with a
+  NUL appended (`PostObject.readAttrs`, `internal/op/postobject.go`), as
+  radosgw's POST upload does.
 - **Upstream:** pending; prior art not searched.
 - **Found:** phase 2 unit B, Task BC-14, 2026-10-22, porting the website
   GetObject's redirect. Derived from the source, not reproduced.
@@ -37906,8 +37916,9 @@ Every new entry adds its row to this table, in document order.
   nothing written (`verifyACLAndTags`,
   `internal/op/writeacltags.go`; `docs/differences.md`, "A write's ACL and
   tag headers need s3:PutObjectAcl and s3:PutObjectTagging", which records
-  why `bucket-owner-full-control` needs s3:PutObject alone). The POST object
-  upload is not served yet. One request shape escapes the tag half today:
+  why `bucket-owner-full-control` needs s3:PutObject alone). A POST object's
+  `acl` and `tagging` fields need the same. One request shape escapes the tag
+  half today:
   `opKeys` gives an s3:PutObjectTagging check the request's
   `s3:RequestObjectTag/<key>` keys only when the query has no `tagging`
   key, a test meant to tell PutObjectTagging's own op from a write's
@@ -44048,3 +44059,115 @@ Every new entry adds its row to this table, in document order.
   [#71183](https://tracker.ceph.com/issues/71183), the Go SDK's trailers, is
   400 InvalidArgument at authorization, another cause. We have filed nothing.
 - **Found:** plan task WP-52, 2026-12-23, by running minio-go itself.
+
+## radosgw lets a suspended user upload through a browser form
+
+- **Kind:** defect, security-relevant, fail-open: a suspended user goes on storing objects.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - radosgw refuses a suspended user once, after it authenticates the request and before the op runs
+    ([rgw_process.cc:372-376](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_process.cc#L372-L376),
+    [rgw_process.cc:374-378](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_process.cc#L374-L378)).
+  - An HTML form's request holds its credentials in its fields, not in a header or the query, so that check is of the
+    anonymous user
+    ([rgw_rest_s3.cc:6655-6669](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L6655-L6669),
+    [rgw_rest_s3.cc:7222-7236](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L7222-L7236)).
+  - The op authenticates the form's signer later, in `get_policy`, and nothing reads the user's suspension after that
+    ([rgw_rest_s3.cc:3190](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L3190),
+    [rgw_rest_s3.cc:3326](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3326)).
+  - Suspending a user suspends the buckets the user owns too
+    ([rgw_user.cc:2098-2133](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_user.cc#L2098-L2133),
+    [rgw_user.cc:2104-2139](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L2104-L2139)),
+    and a request into a suspended bucket is refused before its form is read
+    ([rgw_op.cc:366-370](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L366-L370),
+    [rgw_op.cc:396-400](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L396-L400)).
+- **Trigger:** the user signs a form for a bucket of another owner, or of the user's account, that a policy or an ACL
+  lets the user write to, before the suspension or after it.
+- **Impact:** the suspension does not stop the user's writes into those buckets, nor those of whoever holds a form the
+  user signed, until the form's policy expires.
+- **Releases:** v19.2.7 and v20.2.4, reproduced on running clusters by the tracker issue below.
+- **rgw-go:** not affected: its POST object refuses the form 403 UserSuspended once its signer is known
+  (`PostObject.authenticate`, `internal/op/postobject.go`; `docs/differences.md`, "A suspended user's browser form is
+  refused").
+- **Upstream:** we filed [#83784](https://tracker.ceph.com/issues/83784), whose fix,
+  [ceph/ceph#74591](https://github.com/ceph/ceph/pull/74591), is open. A search of the tracker and of ceph/ceph's pull
+  requests on 2026-12-23 found no other.
+- **Found:** the phase 2 plan's review of POST object (decision B11).
+
+## radosgw judges a POST object without the bucket's tags
+
+- **Kind:** security defect (authorization), reproduced on v20.2.6. A Deny of
+  s3:PutObject conditioned on the bucket's `s3:ResourceTag` refuses a PutObject
+  and lets the same user's browser form store the same object.
+- **Evidence:** paths are under `src/rgw/`; each pair of links is v19.2.7's,
+  then v20.2.4's.
+  - `RGWPutObj::verify_permission`, which serves PutObject, UploadPart and
+    UploadPartCopy, adds the bucket's tags when a policy names
+    `s3:ResourceTag`, then evaluates s3:PutObject
+    ([rgw_op.cc:3977-3984](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3977-L3984),
+    [rgw_op.cc:4186-4193](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4186-L4193)).
+    `RGWCopyObj`'s adds the destination bucket's the same way
+    ([rgw_op.cc:5481-5483](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L5481-L5483),
+    [rgw_op.cc:6044-6046](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6044-L6046)).
+  - `RGWPostObj::verify_permission` evaluates the same action and adds the
+    request's encryption keys alone
+    ([rgw_op.cc:4592-4605](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4592-L4605),
+    [rgw_op.cc:4885-4898](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4885-L4898)).
+  - `Condition::eval` answers false for a key the environment lacks, unless
+    the operator is `Null`, `ForAllValues` or an `IfExists`
+    ([rgw_iam_policy.cc:856-869](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L856-L869),
+    [rgw_iam_policy.cc:875-889](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L875-L889)),
+    so the Deny, a negated one such as `StringNotEquals` included, does not
+    hold for the form, and an Allow on the tag does not grant it.
+  - `RGWInitMultipart` and `RGWCompleteMultipart` add the tags of the object
+    their key names, and not the bucket's
+    ([rgw_op.cc:6274-6289](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6274-L6289) and
+    [rgw_op.cc:6348-6363](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6348-L6363),
+    [rgw_op.cc:6941-6956](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6941-L6956) and
+    [rgw_op.cc:7021-7036](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7021-L7036)),
+    so the same Deny refuses neither. A requester it covers stores no data of
+    its own by them: its UploadPart is refused, and a completion that lists no
+    part is refused as malformed
+    ([rgw_op.cc:6407-6410](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6407-L6410),
+    [rgw_op.cc:7200-7203](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7200-L7203)).
+    It can still complete an upload whose parts a requester the Deny does not
+    cover has put, or that were put before the Deny held, since
+    `RGWCompleteMultipart::execute` does not compare the requester with the
+    upload's initiator
+    ([rgw_op.cc:6370-6486](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6370-L6486),
+    [rgw_op.cc:7163-7367](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7163-L7367)).
+  - Reproduced on v20.2.6, 2026-12-23, under a policy that allows a user
+    s3:PutObject and denies it on the bucket's tag. PutObject, UploadPart,
+    UploadPartCopy and CopyObject answered 403. A form's upload answered 204,
+    and the object was stored and readable. CreateMultipartUpload answered 200,
+    and so did a CompleteMultipartUpload of a part put before the Deny, which
+    stored the object. `StringEquals`, `StringLike` and
+    `ForAnyValue:StringEquals` gave the same answers. Without the Deny, or with
+    one on another value, every request was served. An existing object that
+    holds the tag itself made CreateMultipartUpload of its key answer 403, so
+    the multipart checks read the object's own tags as `s3:ResourceTag`.
+- **Impact:** a policy that closes every bucket with a given tag to writes, or
+  to one user's writes, does not close it to a form that user signs, or to an
+  anonymous one where the bucket grants anonymous writes.
+- **Releases:** v19.2.7, v20.2.4 and v20.2.6, and main at f56e083a420 (2026-12-23)
+  ([rgw_op.cc:5523-5536](https://github.com/ceph/ceph/blob/f56e083a42041d4c5dbac21f618845d9dfe88fd3/src/rgw/rgw_op.cc#L5523-L5536)).
+- **rgw-go:** does not reproduce it for a form, which it judges with the
+  bucket's tags as a PutObject (`tagRule`, `internal/authz/tagrule.go`;
+  `docs/differences.md`, "A POST object is judged with the bucket's tags").
+  Its CreateMultipartUpload and CompleteMultipartUpload are judged with the
+  object's tags alone, as radosgw's are, until plan task S39 judges them with
+  the bucket's too.
+- **Upstream:** pending: sent for reproduction and disclosure; reproduced. No
+  public report names this key or has these operations add the bucket's tags.
+  Looked at on 2026-12-23, all related:
+  [#82944](https://tracker.ceph.com/issues/82944), the `s3:RequestObjectTag`
+  keys that CreateMultipartUpload and POST object leave out, whose fix is
+  [ceph/ceph#73678](https://github.com/ceph/ceph/pull/73678);
+  [#84123](https://tracker.ceph.com/issues/84123), the ACL keys that those two
+  and CopyObject leave out, whose fix is
+  [ceph/ceph#74915](https://github.com/ceph/ceph/pull/74915); and
+  [#83411](https://tracker.ceph.com/issues/83411), where a PutObject takes the
+  bucket's tags for the object's, and
+  [ceph/ceph#74196](https://github.com/ceph/ceph/pull/74196), which keeps the
+  two sets apart. The three pull requests are open.
+- **Found:** an automated security review of phase 2 task BC-32, 2026-12-23,
+  setting the form's tag rule against PutObject's.

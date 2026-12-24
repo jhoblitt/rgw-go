@@ -278,13 +278,12 @@ Still required, and these three hold the exclusion together:
    below). A PutObject, a CreateMultipartUpload and a CopyObject are, and so
    is a part that asks itself; a default asks nothing of a part, as its
    upload's encryption was decided when the upload was created. A POST object
-   is answered 501 until Task BC-32. radosgw does not refuse every such
-   write. It answers some 2xx and stores them in the clear, and rgw-go
+   is too, once Task BC-33 routes it, and answered 501 until then. radosgw
+   does not refuse every such write. It answers some 2xx and stores them in the clear, and rgw-go
    refuses those too (docs/differences.md):
    - "A default with a KMS key id and no algorithm is taken for aws:kms";
    - "Encryption named in the query of a write whose query radosgw ignores
-     is refused", for a CreateMultipartUpload and a CopyObject, and a POST
-     object with Task BC-32;
+     is refused", for a CreateMultipartUpload, a CopyObject and a POST object;
    - "A CopyObject that names an encryption is refused as a PutObject is",
      and "A CopyObject into a bucket with a default encryption is refused as
      a PutObject is";
@@ -293,8 +292,7 @@ Still required, and these three hold the exclusion together:
    - under a policy that requires encryption, a part that names none, as "A
      part's encryption condition keys leave out the bucket's default
      encryption";
-   - a POST object whose form names it in upper or mixed case, with Task
-     BC-32.
+   - "A POST object's encryption fields are read in any case".
 
    A CompleteMultipartUpload that names an encryption is answered 501,
    where radosgw completes it (docs/differences.md, "A write that names a

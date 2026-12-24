@@ -1996,6 +1996,10 @@ BC-29's and BC-32's specs.
   8. No Content-Length is 411 MissingContentLength, and one over `rgw_max_put_size` is 400
      EntityTooLarge ([rgw_rest.cc:1413-1429](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L1413-L1429),
      [rgw_rest.cc:1413-1429](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L1413-L1429)).
+     This is the end of Init, ahead of the permission check, unlike PutObject's: `RGWPostObj`'s
+     `init_processing` calls `verify_params` itself
+     ([rgw_op.cc:4576-4590](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4576-L4590),
+     [rgw_op.cc:4869-4883](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4869-L4883)).
 
   **The `acl` field.** `acl.CannedFor` (`internal/acl/ownership.go`) is v21's `create_canned_acl`
   with Amazon S3's grants:

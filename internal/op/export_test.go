@@ -1,6 +1,12 @@
 package op
 
-import "time"
+import (
+	"context"
+	"time"
+
+	"github.com/jhoblitt/rgw-go/internal/acl"
+	"github.com/jhoblitt/rgw-go/internal/tags"
+)
 
 // NumAuthRoutesForTest is the number of AuthRoute values, so that a spec can
 // require an entry for each.
@@ -32,3 +38,25 @@ func (o *PutObjectRetention) ParseErrForTest() error { return o.parseErr }
 // ParseErrForTest is the error Init kept of parsing the document, nil when
 // the document was not parsed or parsed.
 func (o *PutObjectLegalHold) ParseErrForTest() error { return o.parseErr }
+
+// ReadFormForTest is Init for an r whose BucketRec is loaded.
+func (o *PostObject) ReadFormForTest(ctx context.Context, r *Request) error {
+	return o.readForm(ctx, r)
+}
+
+// ChooseACLForTest is the ACL Execute gives the object.
+func (o *PostObject) ChooseACLForTest(ctx context.Context, r *Request) (acl.Policy, error) {
+	err := o.chooseACL(ctx, r)
+	return o.acl, err
+}
+
+// AttrsForTest, TagsForTest and BoundsForTest are what Init took from the form
+// for the write: the attributes, the tag set, and the policy's bounds on the
+// file's length.
+func (o *PostObject) AttrsForTest() map[string][]byte { return o.attrs }
+
+// TagsForTest is documented with AttrsForTest.
+func (o *PostObject) TagsForTest() *tags.Set { return o.tags }
+
+// BoundsForTest is documented with AttrsForTest.
+func (o *PostObject) BoundsForTest() (minLen, maxLen int64) { return o.minLen, o.maxLen }
