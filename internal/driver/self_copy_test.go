@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -7,7 +9,6 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -20,19 +21,19 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/objectlock"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/tags"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // A copy of a key onto itself is how a client changes an object's metadata.
 // Whether it shares the object's tails or streams its data into a new object
 // follows from the object's size and class, and either way the copy may land
 // only on the head it read.
-var _ = Describe("a copy of a key onto itself", func() {
+var _ = Describe("a copy of a key onto itself", cephtest.CheckCluster, func() {
 	var (
-		c     *fakerados.Cluster
-		ac    *aroundCluster
+		c     *site
 		s     *driver.Store
 		rec   *op.BucketRecord
 		clock atomic.Int64
@@ -48,28 +49,26 @@ var _ = Describe("a copy of a key onto itself", func() {
 			settle(s)
 		}
 		var err error
-		s, err = driver.Open(ctx, ac, conf(map[string]string{"rgw_max_chunk_size": chunk, "rgw_obj_stripe_size": chunk}), driver.Options{Release: &r})
+		s, err = openOn(ctx, c, map[string]string{"rgw_max_chunk_size": chunk, "rgw_obj_stripe_size": chunk}, driver.Options{Release: &r})
 		Expect(err).NotTo(HaveOccurred())
 		driver.SetClock(s, now)
 		s.SetReshardWaitForTest(0)
 		driver.SetCondSleepForTest(s, func(context.Context, time.Duration) error { return nil })
 	}
-	BeforeEach(func() {
+	BeforeEach(func(ctx SpecContext) {
 		s, key = nil, meta.ObjKey{Name: "k"}
 		clock.Store(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC).UnixNano())
-		c = newPutCluster()
-		c.SetClock(now)
-		ac = &aroundCluster{Cluster: c}
+		c = newPutSite(ctx)
 		rec = testBucket(putBucketID, 11)
 		rec.Info.Quota = meta.Quota{MaxSize: -1, MaxObjects: -1, Enabled: true}
 		seedShards(c, rec)
 		seedRecordInstance(c, rec)
 		attrs = map[string][]byte{meta.AttrACL: encode(acl.DefaultPolicy(alice, "Alice"))}
-		DeferCleanup(func() {
-			ac.set(nil)
-			ac.setReadCtx(nil)
+	})
+	AfterEach(func() {
+		if s != nil {
 			settle(s)
-		})
+		}
 	})
 
 	mustPut := func(ctx context.Context, k meta.ObjKey, tag, body, class string) {
@@ -189,9 +188,11 @@ var _ = Describe("a copy of a key onto itself", func() {
 	without := func(names ...string) func(context.Context, denc.Release) {
 		return func(ctx context.Context, r denc.Release) {
 			put("old", "")(ctx, r)
-			for _, name := range names {
-				delete(c.Object(testDataPool, "", headOID).Xattrs, name)
-			}
+			c.Edit(testDataPool, "", headOID, func(o *cephstate.Object) {
+				for _, name := range names {
+					delete(o.Xattrs, name)
+				}
+			})
 		}
 	}
 	sharing := func() []source { return []source{{"an object with tails", oldBody, 0, put(oldBody, "")}} }
@@ -219,7 +220,7 @@ var _ = Describe("a copy of a key onto itself", func() {
 		for _, r := range releases() {
 			for _, kind := range kinds() {
 				for _, src := range srcs {
-					It(fmt.Sprintf("%s: %s in %s on %s", what, src.name, kind.name, r), func(ctx SpecContext) {
+					It(fmt.Sprintf("%s: %s in %s on %s", what, src.name, kind.name, r), cephtest.On(r), func(ctx SpecContext) {
 						open(ctx, r, overwriteStripe)
 						s.SetRandForTest(uniqueRand())
 						kind.seed(ctx)
@@ -230,15 +231,12 @@ var _ = Describe("a copy of a key onto itself", func() {
 			}
 		}
 	}
+	// headWrites takes the writes that store a head.
+	headWrites := func(o cephtap.Op) bool { return o.Kind == cephtap.KindWrite && storesHead(o.Write) }
 	// atHeadWrite runs fn just before the copy's first head write.
-	atHeadWrite := func(fn func()) *headWritesOf {
-		h := &headWritesOf{fn: func(attempt int) {
-			if attempt == 1 {
-				fn()
-			}
-		}}
-		ac.set(h.around)
-		return h
+	atHeadWrite := func(fn func()) {
+		GinkgoHelper()
+		c.On(headWrites).Before(func(context.Context, cephtap.Op) { fn() }).Send()
 	}
 	deleteK := func(ctx context.Context) {
 		GinkgoHelper()
@@ -261,7 +259,6 @@ var _ = Describe("a copy of a key onto itself", func() {
 				other()
 			}
 			err := copyFrom(ctx, from)
-			ac.set(nil)
 			settle(s)
 			return err
 		}
@@ -339,10 +336,11 @@ var _ = Describe("a copy of a key onto itself", func() {
 		for _, src := range append(sharing(), streamed()[0]) {
 			out = append(out, source{src.name + " without a write tag", src.body, src.tails, func(ctx context.Context, r denc.Release) {
 				src.seed(ctx, r)
-				x := c.Object(testDataPool, "", headOID).Xattrs
-				Expect(x).To(HaveKey(meta.AttrManifest))
-				delete(x, meta.AttrIDTag)
-				delete(x, meta.AttrTailTag)
+				c.Edit(testDataPool, "", headOID, func(o *cephstate.Object) {
+					Expect(o.Xattrs).To(HaveKey(meta.AttrManifest))
+					delete(o.Xattrs, meta.AttrIDTag)
+					delete(o.Xattrs, meta.AttrTailTag)
+				})
 			}})
 		}
 		return out
@@ -417,24 +415,15 @@ var _ = Describe("a copy of a key onto itself", func() {
 	each(streamed(), "keeps its tails when its head write times out", func(ctx SpecContext, _ bucketKind, src source) {
 		for _, landed := range []bool{false, true} {
 			from, before := prefetch(ctx), len(dataObjects(ctx))
-			h := &headWritesOf{fn: func(int) {}}
-			ac.set(func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
-				n := h.n.Load()
-				return h.around(o, func() (uint64, error) {
-					if n == h.n.Load() {
-						return send()
-					}
-					if landed {
-						_, err := send()
-						Expect(err).NotTo(HaveOccurred())
-					}
-					return 0, &radosclient.Error{Errno: int32(syscall.ETIMEDOUT), Op: "write"}
-				})
-			})
+			sent := c.Record(headWrites)
+			if landed {
+				c.On(headWrites).After(func(_ context.Context, o cephtap.Op) { Expect(o.Err).NotTo(HaveOccurred()) }).LoseReply()
+			} else {
+				c.On(headWrites).Refuse(cephtap.ETIMEDOUT)
+			}
 			Expect(copyFrom(ctx, from)).To(MatchError(op.ErrRequestTimedOut))
-			ac.set(nil)
 			settle(s)
-			Expect(int(h.n.Load())).To(Equal(1), "head writes sent")
+			Expect(sent.Ops()).To(HaveLen(1), "head writes sent")
 			Expect(dataObjects(ctx)).To(HaveLen(before+src.tails), "the tails the copy stored, its head landed %t", landed)
 			Expect(chainOIDs(allGCEntries(c))).To(BeEmpty(), "tails queued")
 			Expect(stored(ctx)).To(Equal(abbreviated(src.body)))
@@ -445,45 +434,48 @@ var _ = Describe("a copy of a key onto itself", func() {
 		}
 	})
 
-	// An OSD that lost the reply of a write it ran can run it again, and the
-	// second run is refused by the head the first one wrote.
-	failReads := func(errno syscall.Errno) {
-		ac.setReadCtx(func(_ context.Context, o *radosclient.ReadOp) error {
-			if gatedRead(o) {
-				return &radosclient.Error{Errno: int32(errno), Op: "read"}
-			}
-			return nil
-		})
+	// failReads fails the reads of a head until endFailures, which returns how
+	// many it failed.
+	var failing *cephtap.Arm
+	failReads := func() {
+		GinkgoHelper()
+		failing = c.On(cephtap.Reads, func(o cephtap.Op) bool { return gatedRead(o.Read) }).Every().MayTakeNone().Refuse(cephtap.EIO)
+	}
+	endFailures := func() int {
+		GinkgoHelper()
+		Expect(failing).NotTo(BeNil(), "the reads were to fail")
+		failing.Disarm()
+		n := failing.Hits()
+		failing = nil
+		return n
 	}
 	setTags := func(ctx context.Context) {
 		GinkgoHelper()
 		Expect(s.SetObjectAttrs(ctx, stat(ctx), map[string][]byte{tags.Attr: []byte("new-tags")}, nil)).To(Succeed())
 	}
+	// An OSD that lost the reply of a write it ran can run it again, and the
+	// second run is refused by the head the first one wrote.
+	//
 	// twice runs write with its head write run twice, between called after the
 	// first run, and checks that the write answers as one that timed out.
 	twice := func(between func(), write func() error) {
 		GinkgoHelper()
-		h := &headWritesOf{fn: func(int) {}}
-		ac.set(func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
-			n := h.n.Load()
-			ver, err := h.around(o, send)
-			if n == h.n.Load() {
-				return ver, err
-			}
-			Expect(err).NotTo(HaveOccurred(), "the write's first run")
+		sent := c.Record(headWrites)
+		c.On(headWrites).After(func(_ context.Context, o cephtap.Op) {
+			Expect(o.Err).NotTo(HaveOccurred(), "the write's first run")
 			between()
-			return send()
-		})
+		}).SendTwice()
 		err := write()
-		ac.setReadCtx(nil)
-		ac.set(nil)
+		if failing != nil {
+			Expect(endFailures()).NotTo(BeZero(), "the head was read")
+		}
 		settle(s)
 		Expect(err).To(MatchError(op.ErrRequestTimedOut))
-		Expect(int(h.n.Load())).To(Equal(1), "head writes sent")
+		Expect(sent.Ops()).To(HaveLen(1), "head writes sent")
 	}
 	for what, between := range map[string]func(ctx context.Context){
 		"":                                      func(context.Context) {},
-		", which it cannot read":                func(context.Context) { failReads(syscall.EIO) },
+		", which it cannot read":                func(context.Context) { failReads() },
 		", which a tagging has rewritten since": setTags,
 	} {
 		tagged := strings.Contains(what, "tagging")
@@ -539,7 +531,7 @@ var _ = Describe("a copy of a key onto itself", func() {
 			transitioned(ctx, src, key)
 		})
 		for _, r := range releases() {
-			It(fmt.Sprintf("has a transition of a named version keep the tails of the head it wrote itself%s, on %s", what, r), func(ctx SpecContext) {
+			It(fmt.Sprintf("has a transition of a named version keep the tails of the head it wrote itself%s, on %s", what, r), cephtest.On(r), func(ctx SpecContext) {
 				open(ctx, r, overwriteStripe)
 				s.SetRandForTest(uniqueRand())
 				rec.Info.Flags |= meta.BucketVersioned
@@ -554,11 +546,10 @@ var _ = Describe("a copy of a key onto itself", func() {
 		atHeadWrite(func() {
 			_, err := s.FenceHeadForTest(ctx, rec, key)
 			Expect(err).NotTo(HaveOccurred())
-			failReads(syscall.EIO)
+			failReads()
 		})
 		Expect(copyFrom(ctx, from)).To(MatchError(op.ErrRequestTimedOut))
-		ac.setReadCtx(nil)
-		ac.set(nil)
+		Expect(endFailures()).NotTo(BeZero(), "the head was read")
 		settle(s)
 		Expect(dataObjects(ctx)).To(HaveLen(before + src.tails))
 		Expect(stored(ctx)).To(Equal(abbreviated(src.body)))
@@ -569,11 +560,10 @@ var _ = Describe("a copy of a key onto itself", func() {
 		atHeadWrite(func() {
 			_, err := s.FenceHeadForTest(ctx, rec, key)
 			Expect(err).NotTo(HaveOccurred())
-			failReads(syscall.EIO)
+			failReads()
 		})
 		Expect(copyFrom(ctx, from)).To(MatchError(op.ErrConcurrentModification))
-		ac.setReadCtx(nil)
-		ac.set(nil)
+		Expect(endFailures()).To(BeZero(), "no read of what refused it")
 		settle(s)
 		Expect(stored(ctx)).To(Equal(abbreviated(src.body)))
 		intact(ctx)
@@ -599,7 +589,7 @@ var _ = Describe("a copy of a key onto itself", func() {
 	// Copies that name k on both sides and are not onto the version they read.
 	for _, r := range releases() {
 		for _, body := range []string{"one", oldBody} {
-			It(fmt.Sprintf("is none from a named current version to the null version, of %d bytes on %s", len(body), r), func(ctx SpecContext) {
+			It(fmt.Sprintf("is none from a named current version to the null version, of %d bytes on %s", len(body), r), cephtest.On(r), func(ctx SpecContext) {
 				open(ctx, r, overwriteStripe)
 				s.SetRandForTest(uniqueRand())
 				rec.Info.Flags |= meta.BucketVersioned
@@ -612,7 +602,7 @@ var _ = Describe("a copy of a key onto itself", func() {
 				settle(s)
 				Expect(stored(ctx)).To(Equal(abbreviated(body)))
 			})
-			It(fmt.Sprintf("is none from a source that names the null version, of %d bytes on %s", len(body), r), func(ctx SpecContext) {
+			It(fmt.Sprintf("is none from a source that names the null version, of %d bytes on %s", len(body), r), cephtest.On(r), func(ctx SpecContext) {
 				open(ctx, r, overwriteStripe)
 				s.SetRandForTest(uniqueRand())
 				mustPut(ctx, key, "tag-old", body, "")
@@ -623,7 +613,7 @@ var _ = Describe("a copy of a key onto itself", func() {
 				settle(s)
 				Expect(stored(ctx)).To(Equal(abbreviated(body)))
 			})
-			It(fmt.Sprintf("is none from the same key of another bucket, of %d bytes on %s", len(body), r), func(ctx SpecContext) {
+			It(fmt.Sprintf("is none from the same key of another bucket, of %d bytes on %s", len(body), r), cephtest.On(r), func(ctx SpecContext) {
 				open(ctx, r, overwriteStripe)
 				s.SetRandForTest(uniqueRand())
 				mustPut(ctx, key, "tag-old", body, "")
