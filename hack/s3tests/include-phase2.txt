@@ -60,3 +60,19 @@ s3tests/functional/test_s3.py::test_copy_part_enc[unencrypted-unencrypted-LUKEWA
 s3tests/functional/test_s3.py::test_copy_part_enc[unencrypted-unencrypted-FROZEN-STANDARD-8388608] # UploadPartCopy of 8 MiB, FROZEN source, STANDARD upload
 s3tests/functional/test_s3.py::test_copy_part_enc[unencrypted-unencrypted-FROZEN-LUKEWARM-8388608] # UploadPartCopy of 8 MiB, FROZEN source, LUKEWARM upload
 s3tests/functional/test_s3.py::test_copy_part_enc[unencrypted-unencrypted-FROZEN-FROZEN-8388608] # UploadPartCopy of 8 MiB, FROZEN source, FROZEN upload
+
+# bucket encryption configuration: the tests that put, get and delete a
+# bucket's default encryption and write no object, under the markers of the
+# writes a default would encrypt, which stay out. The five tests of
+# BlockedEncryptionTypes, test_bucket_blocks_sse_c_by_default and
+# test_bucket_block_sse_c among them, carry encryption too and stay out:
+# neither release serves that element, and rgw-go refuses it.
+s3tests/functional/test_s3.py::test_put_bucket_encryption_s3 # PutBucketEncryption of AES256
+s3tests/functional/test_s3.py::test_put_bucket_encryption_kms # PutBucketEncryption of aws:kms with a key id
+s3tests/functional/test_s3.py::test_get_bucket_encryption_s3 # GetBucketEncryption before and after an AES256 default
+s3tests/functional/test_s3.py::test_get_bucket_encryption_kms # GetBucketEncryption before and after an aws:kms default
+s3tests/functional/test_s3.py::test_delete_bucket_encryption_s3 # DeleteBucketEncryption without a default and of AES256
+s3tests/functional/test_s3.py::test_delete_bucket_encryption_kms # DeleteBucketEncryption without a default and of aws:kms
+s3tests/functional/test_s3.py::test_put_bucket_encryption_unknown_algorithm_refused # PutBucketEncryption of an SSEAlgorithm outside S3's list
+s3tests/functional/test_s3.py::test_get_bucket_encryption_kms_bucket_key_enabled # GetBucketEncryption of a rule with BucketKeyEnabled true
+s3tests/functional/test_s3.py::test_put_bucket_encryption_misspelled_element_refused # PutBucketEncryption of a document with a misspelled SSEAlgorithm
