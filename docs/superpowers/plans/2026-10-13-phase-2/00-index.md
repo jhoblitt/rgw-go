@@ -2054,6 +2054,7 @@ Found by S32 on 2026-12-24, on main, and numbered here (PP-12). Mechanism only.
    - F76, numbered on 2026-12-24 from F66's review, waits for F66, for T-12's fixture and for the owner's decision: whether the removal of a user is refused while a bucket that was unlinked still names the user. Until it lands a user made again with the uid owns that bucket.
    - F77, numbered on 2026-12-24 from a spec that T-12 moved to a real cluster, waits for T-12's wrapper of the Ceph client and its move of the purge's specs. Until it lands a bypass-gc purge whose delete fails goes on with every delete that was waiting for room, up to a page of 1000 keys.
    - F78, numbered on 2026-12-24 from T-12's work on the op's specs, waits for T-12's wrapper of the Ceph client. Until it lands an S3 DeleteBucket that parts of an upload overtake 15 times answers 204 and leaves the bucket.
+   - F79, numbered on 2026-12-24 from WP-56's review, waits for WP-56. Only multisite's requests meet it, so it goes after other fixes.
    - S29, numbered on 2026-12-22 from S20's review, waits for S20 and V42.
    - S30, numbered on 2026-12-22 from S22's measurements, waits for S22.
    - S31, numbered on 2026-12-22 from S27's review, waits for S27.

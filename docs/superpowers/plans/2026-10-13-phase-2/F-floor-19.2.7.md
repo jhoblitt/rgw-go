@@ -3765,6 +3765,37 @@ Found on 2026-12-24 by T-12, on a cluster of each release.
 - **Depends on:** T-12's wrapper on main. Either order with F59, which changes a later step of the removal. **PR:** one.
   **Brief:** about 5 lines.
 
+### Task F79: auth, a system request's rgwx-uid gives its owner the owner's own name
+
+Found on 2026-12-24 by WP-56's review.
+
+- **Layer:** auth, op, s3. **Cluster:** no.
+- **Files:** `Identity` (`internal/op/identity.go`); `identity` (`internal/auth/identity.go`); `requesterOwner`
+  (`internal/op/deleteobject.go`); `aclOwner` (`internal/s3/bucket.go`); their specs.
+- **Security boundary:** yes: it decides who an ACL names as the owner. Adversarial review applies (PP-14).
+- **Why.** A system user's SigV4 request may name in `rgwx-uid` the user or the account it acts for. radosgw then takes
+  that one as the owner everywhere, with the user's own display name, and none for an account
+  ([rgw_auth_filters.h:255-260](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_filters.h#L255-L260),
+  [rgw_auth_filters.h:293-305](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_filters.h#L293-L305),
+  [rgw_auth_filters.h:270-275](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_filters.h#L270-L275),
+  [rgw_auth_filters.h:320-332](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_filters.h#L320-L332)).
+  rgw-go keeps the named owner's id alone:
+  - A delete marker and an upload's index entry hold that id beside the system user's display name, or beside the name of
+    the system user's own account.
+  - The ACL of a new bucket, object or upload names the system user, id and all, so the named user does not own what was
+    written for it. `docs/differences.md`, "A system request's rgwx-uid names its owner, not its user record", says the
+    owner is the named user's.
+- **Reach:** only radosgw's multisite connection sends `rgwx-uid`, multisite is excluded, and only a system user's own
+  signature carries it. So it goes after other fixes.
+- **Behaviour,** on both releases: for such a request the owner's id and name are the named user's, or the named account's
+  id and no name, in the marker, the upload's entry and the ACL alike. Any other request is as before.
+- **Specs:** each of the three, for a named user, a named account, and a system user that is itself in an account;
+  a system user without `rgwx-uid` and an ordinary user who sends it, unchanged. Deliberate breaks: the name taken from
+  the system user again, in each place; the ACL's id taken from it.
+- **s3-tests (PP-19):** none: its clients send no `rgwx-` parameter.
+- **Exclusions and registry:** none.
+- **Depends on:** WP-56 merged. **PR:** one. **Brief:** about 10 lines.
+
 ### Task F59: driver, a bucket's removal takes the OLH heads its index still names
 
 Found by V42's adversarial review on 2026-12-22, on the emulator on both releases. V42 keeps the OLH of a
@@ -3857,6 +3888,7 @@ key whose last version, the null one, a DELETE removed on a bucket never version
 | late sweep, once T-12's fixture is on main and the owner has decided | F76 | F66 merged; T-12's fixture; not beside F70, which changes the same functions |
 | late sweep, once T-12's wrapper is on main | F77 | T-12's wrapper of the Ceph client and its move of the purge's specs; not beside V41, V38 and V37, which change the same file |
 | late sweep, once T-12's wrapper is on main | F78 | T-12's wrapper of the Ceph client |
+| late sweep, after the other fixes | F79 | WP-56 merged |
 
 F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
 controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so
@@ -3892,6 +3924,7 @@ adversarial review.
 F77 was numbered the same day from a spec that T-12 moved to a real cluster, and gets the standard
 review.
 F78 was numbered the same day from T-12's work on the op's specs, and gets adversarial review.
+F79 was numbered the same day from WP-56's review, and gets adversarial review.
 F59 was numbered on 2026-12-22 from V42's, and gets adversarial review.
 
 ## Defects
