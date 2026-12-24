@@ -871,3 +871,12 @@ var _ = Describe("a null write beside the clear of its key's OLH", func() {
 		}
 	})
 })
+
+// existing is a read of a head as the handlers take it: a missing one is
+// NoSuchKey.
+func existing(st *op.ObjectState, err error) (*op.ObjectState, error) {
+	if err == nil && !st.Exists {
+		err = op.ErrNoSuchKey
+	}
+	return st, err
+}
