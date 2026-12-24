@@ -363,3 +363,10 @@
 
 # A subuser's access level limits creating and listing its user's buckets, so one with read creates none; radosgw serves both whatever the level (differences: "A subuser's access level limits creating and listing its user's buckets")
 ^s3tests\.functional\.test_s3::test_subuser_read_access_creates_no_bucket$
+
+# A PutBucketEncryption whose SSEAlgorithm S3 does not list, or whose SSEAlgorithm element is misspelled, answers 400 MalformedXML and leaves the default as it was; radosgw stores the one as sent and the other as a rule without an algorithm (differences: "A PutBucketEncryption document is held to S3's schema and AWS's values")
+^s3tests\.functional\.test_s3::test_put_bucket_encryption_unknown_algorithm_refused$
+^s3tests\.functional\.test_s3::test_put_bucket_encryption_misspelled_element_refused$
+
+# GetBucketEncryption writes a BucketKeyEnabled that is on as true; radosgw writes True, which botocore reads as false (differences: "GetBucketEncryption writes BucketKeyEnabled as true")
+^s3tests\.functional\.test_s3::test_get_bucket_encryption_kms_bucket_key_enabled$
