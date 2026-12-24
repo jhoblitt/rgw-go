@@ -6,6 +6,9 @@ import (
 	"strings"
 	"sync"
 
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
 	rgwcls "github.com/jhoblitt/rgw-go/internal/cls/rgw"
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
@@ -165,6 +168,43 @@ func prepares(instance string, mod rgwcls.ModifyOp) func(*radosclient.WriteOp) b
 		}
 		return false
 	}
+}
+
+// manifestOIDs is the oids of the stripes st's manifest names, its head left
+// out.
+func manifestOIDs(st *op.ObjectState) []string {
+	GinkgoHelper()
+	if st.Manifest == nil {
+		return nil
+	}
+	var out []string
+	it, err := st.Manifest.Seek(0)
+	Expect(err).NotTo(HaveOccurred())
+	for !it.Done() {
+		if obj, _, inHead := it.Location(); !inHead {
+			out = append(out, meta.Stripe{Obj: obj}.OID())
+		}
+		Expect(it.Next()).To(Succeed())
+	}
+	return out
+}
+
+// completionOf is the index completion o carries, if it carries one.
+func completionOf(o *radosclient.WriteOp) (rgwcls.CompleteOp, bool) {
+	for _, st := range o.Steps() {
+		if x, ok := st.(*radosclient.ExecStep); ok && x.Method == "bucket_complete_op" {
+			return rgwcls.DecodeCompleteOp(denc.NewDecoder(x.In)), true
+		}
+	}
+	return rgwcls.CompleteOp{}, false
+}
+
+// gatedRead reports whether o reads a head.
+func gatedRead(o *radosclient.ReadOp) bool {
+	return slices.ContainsFunc(o.Steps(), func(st radosclient.Step) bool {
+		_, ok := st.(*radosclient.GetXattrsStep)
+		return ok
+	})
 }
 
 // statHook is an object store whose StatObject and StatForRemoval run fn
