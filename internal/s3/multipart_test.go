@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -20,8 +22,11 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/s3"
 	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 const (
@@ -31,111 +36,39 @@ const (
 	writeMtimeMs = "2026-09-28T12:00:00.000Z"
 )
 
-var uploadIDPattern = regexp.MustCompile(`<UploadId>([^<]+)</UploadId>`)
-
-// initUpload creates an upload of target, which may carry a query, as who
-// and returns its id.
-func (w *writeWorld) initUpload(who *op.UserRecord, target string, hdr ...string) string {
-	GinkgoHelper()
-	return initUploadOn(w.handler(who), target, hdr...)
-}
-
-// initUploadOn creates an upload of target, which may carry a query,
-// through h and returns its id.
-func initUploadOn(h http.Handler, target string, hdr ...string) string {
-	GinkgoHelper()
-	sep := "?"
-	if strings.Contains(target, "?") {
-		sep = "&"
-	}
-	rec := serveReq(h, http.MethodPost, target+sep+"uploads", nil, hdr...)
-	Expect(rec.Code).To(Equal(200), rec.Body.String())
-	m := uploadIDPattern.FindStringSubmatch(rec.Body.String())
-	Expect(m).To(HaveLen(2), rec.Body.String())
-	return m[1]
-}
-
 // sendBytes serves method and target as who with body and its length.
 func (w *writeWorld) sendBytes(who *op.UserRecord, method, target string, body []byte, hdr ...string) *httptest.ResponseRecorder {
 	return serveReq(w.handler(who), method, target, bytes.NewReader(body), hdr...)
 }
 
-// upload is the upload id of key as the store holds it.
-func (w *writeWorld) upload(ctx context.Context, key, id string) (*op.Upload, error) {
-	return w.store.GetUpload(ctx, w.bucket(ctx), meta.ObjKey{Name: key}, id)
-}
-
-// uploads lists plain's uploads as the store holds them.
-func (w *writeWorld) uploads(ctx context.Context) []op.Upload {
-	GinkgoHelper()
-	res, err := w.store.ListUploads(ctx, w.bucket(ctx), op.ListUploadsParams{MaxUploads: 1000})
-	Expect(err).NotTo(HaveOccurred())
-	return res.Uploads
-}
-
-// parts lists the parts of upload id of key as the store holds them.
-func (w *writeWorld) parts(ctx context.Context, key, id string) []op.Part {
+// breakUpload leaves nothing that decodes of what the meta object of upload id
+// of key says of the upload.
+func (w *writeWorld) breakUpload(ctx context.Context, key, id string) {
 	GinkgoHelper()
 	up, err := w.upload(ctx, key, id)
 	Expect(err).NotTo(HaveOccurred())
-	res, err := w.store.ListParts(ctx, up, 0, 1000)
-	Expect(err).NotTo(HaveOccurred())
-	return res.Parts
+	pool, ns, oid := ceph(w.store).UploadMeta(up)
+	ceph(w.store).Site.Apply(pool, ns, oid, func(o *radosclient.WriteOp, _ denc.Release) { o.WriteFull([]byte{0xff}) })
 }
 
-// completion is a CompleteMultipartUpload document naming each part by its
-// number and ETag.
-func completion(etags ...string) string {
-	var b strings.Builder
-	b.WriteString("<CompleteMultipartUpload>")
-	for i, e := range etags {
-		b.WriteString("<Part><PartNumber>" + strconv.Itoa(i+1) + `</PartNumber><ETag>"` + e + `"</ETag></Part>`)
-	}
-	b.WriteString("</CompleteMultipartUpload>")
-	return b.String()
-}
-
-// capturedParts is a multipart store that records the PutParams of each
-// part it writes.
-type capturedParts struct {
-	op.MultipartStore
-	params *[]op.PutParams
-}
-
-func (c capturedParts) PutPart(ctx context.Context, up *op.Upload, n int, body io.Reader, p op.PutParams) (*op.PartResult, error) {
-	*c.params = append(*c.params, p)
-	return c.MultipartStore.PutPart(ctx, up, n, body, p)
-}
-
-// brokenUploads is a multipart store whose uploads' info cannot be read, as
-// a meta object that does not decode reads.
-type brokenUploads struct{ op.MultipartStore }
-
-func (brokenUploads) GetUpload(context.Context, *op.BucketRecord, meta.ObjKey, string) (*op.Upload, error) {
-	return nil, op.ErrUnknown
-}
-
-// brokenGrants is a multipart store whose uploads carry an ACL whose owner
+// breakGrants gives the meta object of upload id of key an ACL whose owner
 // decodes and whose grant list does not: two bytes where
-// RGWAccessControlList::decode wants a struct header. It stands for a meta
-// object holding such a policy, which no S3 op writes; the RADOS driver reads
-// the owner of one alone into the upload (uploadFromMeta), so the attr, not
-// the owner, is what a requester meets.
-type brokenGrants struct{ op.MultipartStore }
-
-func (b brokenGrants) GetUpload(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, id string) (*op.Upload, error) {
-	up, err := b.MultipartStore.GetUpload(ctx, rec, key, id)
-	if err != nil {
-		return nil, err
-	}
-	e := denc.NewEncoder()
-	f := e.BeginStruct(2, 2)
-	acl.Owner{ID: up.Owner.String(), DisplayName: up.OwnerName}.Encode(e, denc.Squid)
-	e.Raw([]byte{0xff, 0xff})
-	e.EndStruct(f)
-	up.Attrs = maps.Clone(up.Attrs)
-	up.Attrs[meta.AttrACL] = e.Bytes()
-	return up, nil
+// RGWAccessControlList::decode wants a struct header. No S3 op writes such a
+// policy; the RADOS driver reads the owner of one alone into the upload
+// (uploadFromMeta), so the attr, not the owner, is what a requester meets.
+func (w *writeWorld) breakGrants(ctx context.Context, key, id string) {
+	GinkgoHelper()
+	up, err := w.upload(ctx, key, id)
+	Expect(err).NotTo(HaveOccurred())
+	pool, ns, oid := ceph(w.store).UploadMeta(up)
+	ceph(w.store).Site.Apply(pool, ns, oid, func(o *radosclient.WriteOp, rel denc.Release) {
+		e := denc.NewEncoder()
+		f := e.BeginStruct(2, 2)
+		acl.Owner{ID: up.Owner.String(), DisplayName: up.OwnerName}.Encode(e, rel)
+		e.Raw([]byte{0xff, 0xff})
+		e.EndStruct(f)
+		o.SetXattr(meta.AttrACL, e.Bytes())
+	})
 }
 
 // expectChunkedXML checks rec is a 200 listing framed as end_header(...,
@@ -149,9 +82,9 @@ func expectChunkedXML(rec *httptest.ResponseRecorder) {
 	Expect(rec.Body.String()).To(HavePrefix(xmlDecl))
 }
 
-var _ = Describe("multipart handlers", func() {
+var _ = Describe("multipart handlers", cephtest.CheckCluster, func() {
 	var w *writeWorld
-	BeforeEach(func(ctx SpecContext) { w = newWriteWorld(ctx, denc.Squid) })
+	BeforeEach(func(ctx SpecContext) { w = newWriteWorld(ctx, cephlink.Release()) })
 
 	It("runs an upload end to end with radosgw's documents and headers", func(ctx SpecContext) {
 		rec := w.send(w.alice, http.MethodPost, "/plain/k?uploads", "")
@@ -347,7 +280,7 @@ var _ = Describe("multipart handlers", func() {
 			id := w.initUpload(w.alice, "/plain/k")
 			Expect(w.send(w.alice, http.MethodPut, "/plain/k?uploadId="+id+"&partNumber=1", "x").Code).To(Equal(200))
 			Expect(w.parts(ctx, "k", id)).To(HaveLen(1), "the part is there to list")
-			w.env.Multipart = brokenGrants{MultipartStore: w.store}
+			w.breakGrants(ctx, "k", id)
 			requesters := []struct {
 				who  *op.UserRecord
 				name string
@@ -359,8 +292,8 @@ var _ = Describe("multipart handlers", func() {
 				Expect(rec.Body.String()).NotTo(ContainSubstring("alice"), "%s: no owner is named", r.name)
 			}
 		},
-		Entry("on Squid", denc.Squid),
-		Entry("on Tentacle", denc.Tentacle),
+		Entry("on Squid", cephtest.On(denc.Squid), denc.Squid),
+		Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 	)
 
 	It("serves a PUT with an empty uploadId as a PutObject, as get_params reads it", func(ctx SpecContext) {
@@ -745,7 +678,7 @@ var _ = Describe("multipart handlers", func() {
 			Expect(rec.Body.String()).To(ContainSubstring("<Location>https://s3.example.com/plain/k</Location>"))
 		})
 
-		It("clamps max-uploads and max-parts to rgw_max_listing_results and defaults them to 1000", func(ctx SpecContext) {
+		It("clamps max-uploads and max-parts to rgw_max_listing_results and defaults them to 1000", cephtest.On(denc.Squid), func(ctx SpecContext) {
 			id := w.initUpload(w.alice, "/plain/k")
 			Expect(w.send(w.alice, http.MethodPut, "/plain/k?uploadId="+id+"&partNumber=1", "x").Code).To(Equal(200))
 			Expect(w.send(w.alice, http.MethodGet, "/plain?uploads&max-uploads=5000", "").Body.String()).To(ContainSubstring("<MaxUploads>1000</MaxUploads>"))
@@ -762,8 +695,7 @@ var _ = Describe("multipart handlers", func() {
 			Expect(body).NotTo(ContainSubstring("<Part>"))
 		})
 
-		It("defaults max-uploads to Tentacle's rgw_max_listing_results bound of 5000", func(ctx SpecContext) {
-			w = newWriteWorld(ctx, denc.Tentacle)
+		It("defaults max-uploads to Tentacle's rgw_max_listing_results bound of 5000", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 			Expect(w.send(w.alice, http.MethodGet, "/plain?uploads&max-uploads=9000", "").Body.String()).To(ContainSubstring("<MaxUploads>5000</MaxUploads>"))
 		})
 
@@ -819,7 +751,7 @@ var _ = Describe("multipart handlers", func() {
 			{denc.Squid, "2026-09-28T12:00:00.456Z", "2026-09-28T12:00:00.456Z"},
 			{denc.Tentacle, "2026-09-28T12:00:00.000Z", "2026-09-28T12:00:00.456Z"},
 		} {
-			It("renders ListParts' LastModified and ListMultipartUploads' Initiated as "+c.rel.String()+" does", func(ctx SpecContext) {
+			It("renders ListParts' LastModified and ListMultipartUploads' Initiated as "+c.rel.String()+" does", cephtest.On(c.rel), func(ctx SpecContext) {
 				w = newWriteWorldAt(ctx, c.rel, writeMtime.Add(456*time.Millisecond))
 				id := w.initUpload(w.alice, "/plain/k")
 				Expect(w.send(w.alice, http.MethodPut, "/plain/k?uploadId="+id+"&partNumber=1", "x").Code).To(Equal(200))
@@ -994,8 +926,8 @@ var _ = Describe("multipart handlers", func() {
 			expectError(other, 500, "InternalError")
 			Expect(other.Body.String()).To(ContainSubstring("<Message>This multipart completion is already in progress</Message>"))
 		},
-		Entry("on Squid (v19.2.7 rgw_op.cc:6584)", denc.Squid),
-		Entry("on Tentacle (v20.2.4 rgw_op.cc:7472)", denc.Tentacle),
+		Entry("on Squid (v19.2.7 rgw_op.cc:6584)", cephtest.On(denc.Squid), denc.Squid),
+		Entry("on Tentacle (v20.2.4 rgw_op.cc:7472)", cephtest.On(denc.Tentacle), denc.Tentacle),
 	)
 
 	Describe("CompleteMultipartUpload's Location, compute_domain_uri's", func() {
@@ -1085,23 +1017,10 @@ var _ = Describe("multipart handlers", func() {
 				expectError(w.send(w.bob, http.MethodGet, "/plain/"+key+"?uploadId=", ""), 403, "AccessDenied")
 			}
 		})
-		It("is answered 403 for ListParts of an upload whose info cannot be read, which its bucket owner is answered", func() {
-			w.env.Multipart = brokenUploads{MultipartStore: w.store}
+		It("is answered 403 for ListParts of an upload whose info cannot be read, which its bucket owner is answered", func(ctx SpecContext) {
+			w.breakUpload(ctx, "k", id)
 			expectError(w.send(w.bob, http.MethodGet, "/plain/k?uploadId="+id, ""), 403, "AccessDenied")
 			expectError(w.send(w.alice, http.MethodGet, "/plain/k?uploadId="+id, ""), 500, "UnknownError")
 		})
 	})
 })
-
-// storedStateHeaders are headers that make a CreateMultipartUpload, a
-// PutObject or a CopyObject consult the bucket, the grantees or the source,
-// none of them refused by the request alone.
-func storedStateHeaders() []string {
-	return append(partStateHeaders(), "X-Amz-Acl", "public-read")
-}
-
-// partStateHeaders are storedStateHeaders for a part, which takes no ACL
-// header.
-func partStateHeaders() []string {
-	return []string{"X-Amz-Object-Lock-Legal-Hold", "ON", "X-Amz-Storage-Class", "NOPE", "Content-MD5", md5B64("x")}
-}

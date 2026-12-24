@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -7,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"syscall"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -15,49 +18,39 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/authz"
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
 	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// failingBody yields data and then, where it would end, err: a verifying
-// reader whose payload check failed.
-type failingBody struct {
-	r   io.Reader
-	err error
-}
-
-func (b *failingBody) Read(p []byte) (int, error) {
-	n, err := b.r.Read(p)
-	if err == io.EOF {
-		return n, b.err
-	}
-	return n, err
-}
-
-var _ = Describe("create_bucket, delete_bucket, stat_bucket and get_bucket_location", func() {
+var _ = Describe("create_bucket, delete_bucket, stat_bucket and get_bucket_location", cephtest.CheckCluster, func() {
 	const locationHead = `<?xml version="1.0" encoding="UTF-8"?><LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`
 	var (
-		store *memstore.Store
+		store testStore
 		env   *op.Env
 		alice *op.UserRecord
 		bob   *op.UserRecord
 		h     *s3.Handler
 	)
-	setup := func(rel denc.Release, apiName string) {
+	setup := func(ctx context.Context, apiName string) {
 		zg := meta.ZoneGroup{
 			ID: "zg-1", Name: apiName, APIName: apiName, IsMaster: true,
 			DefaultPlacement: meta.PlacementRule{Name: "default-placement"},
 			PlacementTargets: map[string]meta.ZoneGroupPlacementTarget{
-				"default-placement": {Name: "default-placement", StorageClasses: []string{meta.StorageClassStandard}},
+				"default-placement": {Name: "default-placement", StorageClasses: []string{meta.StorageClassStandard, "WARM"}},
 			},
 		}
+		pools := meta.NewZonePlacementInfo()
+		pools.StorageClasses = meta.ZoneStorageClasses{meta.StorageClassStandard: {DataPool: &meta.Pool{}}, "WARM": {DataPool: &meta.Pool{}}}
 		period := meta.NewPeriod()
 		period.ID = "period-1"
-		period.PeriodMap.ZoneGroups = map[string]meta.ZoneGroup{zg.ID: zg}
-		store = memstore.New(memstore.Config{Release: rel, ZoneGroup: zg, Period: period})
+		store = newStore(ctx, storeConfig{
+			Release: cephlink.Release(), ZoneGroup: zg, Period: period,
+			Params: meta.ZoneParams{PlacementPools: map[string]meta.ZonePlacementInfo{"default-placement": pools}},
+		})
 		alice = store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "alice"}, DisplayName: "Alice", OpMask: op.OpTypeAll, MaxBuckets: 1000})
 		bob = store.AddUser(meta.UserInfo{
 			UserID: meta.UserID{ID: "bob"}, DisplayName: "Bob", OpMask: op.OpTypeAll, MaxBuckets: 1000,
@@ -66,7 +59,7 @@ var _ = Describe("create_bucket, delete_bucket, stat_bucket and get_bucket_locat
 		env = testEnv(store)
 		h = s3.NewHandler(env, authAs(bob), testConfig(s3.Config{}))
 	}
-	BeforeEach(func() { setup(denc.Squid, "ceph-objectstore") })
+	BeforeEach(func(ctx SpecContext) { setup(ctx, "ceph-objectstore") })
 	as := func(who *op.UserRecord) *s3.Handler { return s3.NewHandler(env, authAs(who), testConfig(s3.Config{})) }
 	put := func(target, body string, hdr ...string) *httptest.ResponseRecorder {
 		var b io.Reader
@@ -128,12 +121,12 @@ var _ = Describe("create_bucket, delete_bucket, stat_bucket and get_bucket_locat
 			Expect(rec.Body.String()).To(ContainSubstring("<Code>InvalidLocationConstraint</Code>"))
 		})
 		It("takes the storage class from x-amz-storage-class", func(ctx SpecContext) {
-			Expect(put("/plain", "", "x-amz-storage-class", "STANDARD").Code).To(Equal(200))
+			Expect(put("/plain", "", "x-amz-storage-class", "WARM").Code).To(Equal(200))
 			b, err := store.GetBucket(ctx, "", "plain")
 			Expect(err).NotTo(HaveOccurred())
-			Expect(b.Info.PlacementRule).To(Equal(meta.PlacementRule{Name: "default-placement", StorageClass: "STANDARD"}))
+			Expect(b.Info.PlacementRule).To(Equal(meta.PlacementRule{Name: "default-placement", StorageClass: "WARM"}))
 		})
-		DescribeTable("refuses a body that is not a CreateBucketConfiguration with a LocationConstraint on Squid",
+		DescribeTable("refuses a body that is not a CreateBucketConfiguration with a LocationConstraint on Squid", cephtest.On(denc.Squid),
 			func(body string) {
 				rec := put("/plain", body)
 				Expect(rec.Code).To(Equal(400), body)
@@ -212,8 +205,7 @@ var _ = Describe("create_bucket, delete_bucket, stat_bucket and get_bucket_locat
 		)
 		// U+017F, the long s, folds to s in Unicode and not in the C locale.
 		DescribeTable("folds only the ASCII letters of x-amz-bucket-object-lock-enabled",
-			func(ctx SpecContext, rel denc.Release, v string, code int) {
-				setup(rel, "ceph-objectstore")
+			func(ctx SpecContext, v string, code int) {
 				rec := put("/plain", "", "x-amz-bucket-object-lock-enabled", v)
 				Expect(rec.Code).To(Equal(code), rec.Body.String())
 				_, err := store.GetBucket(ctx, "", "plain")
@@ -224,12 +216,12 @@ var _ = Describe("create_bucket, delete_bucket, stat_bucket and get_bucket_locat
 				Expect(rec.Body.String()).To(ContainSubstring("<Code>InvalidArgument</Code>"))
 				Expect(err).To(MatchError(op.ErrNoSuchBucket))
 			},
-			Entry("a long s on Squid", denc.Squid, "fal\u017fe", 400),
-			Entry("a long s on Tentacle", denc.Tentacle, "fal\u017fe", 400),
-			Entry("a long s among capitals on Squid", denc.Squid, "FAL\u017fE", 400),
-			Entry("a long s among capitals on Tentacle", denc.Tentacle, "FAL\u017fE", 400),
-			Entry("ASCII capitals on Squid", denc.Squid, "FALSE", 200),
-			Entry("ASCII capitals on Tentacle", denc.Tentacle, "FALSE", 200),
+			Entry("a long s on Squid", cephtest.On(denc.Squid), "fal\u017fe", 400),
+			Entry("a long s on Tentacle", cephtest.On(denc.Tentacle), "fal\u017fe", 400),
+			Entry("a long s among capitals on Squid", cephtest.On(denc.Squid), "FAL\u017fE", 400),
+			Entry("a long s among capitals on Tentacle", cephtest.On(denc.Tentacle), "FAL\u017fE", 400),
+			Entry("ASCII capitals on Squid", cephtest.On(denc.Squid), "FALSE", 200),
+			Entry("ASCII capitals on Tentacle", cephtest.On(denc.Tentacle), "FALSE", 200),
 		)
 		It("creates a bucket with object lock that GetObjectLockConfiguration reads as enabled with no rule, and takes a rule", func(ctx SpecContext) {
 			Expect(put("/plain", "", "x-amz-bucket-object-lock-enabled", "true").Code).To(Equal(200))
@@ -250,7 +242,7 @@ var _ = Describe("create_bucket, delete_bucket, stat_bucket and get_bucket_locat
 		// permissions are required".
 		DescribeTable("authorizes as s3:PutBucketAcl a CreateBucket naming an ACL other than private",
 			func(ctx SpecContext, needsACL bool, hdr ...string) {
-				env.Authz = authz.New(authz.DefaultConfig(denc.Squid))
+				env.Authz = authz.New(authz.DefaultConfig(cephlink.Release()))
 				policies := denc.NewEncoder()
 				denc.EncodeMap(policies, map[string]string{"p": `{"Version":"2012-10-17","Statement":[` +
 					`{"Effect":"Deny","Action":"s3:PutBucketAcl","Resource":"arn:aws:s3:::plain"}]}`},
@@ -300,7 +292,7 @@ var _ = Describe("create_bucket, delete_bucket, stat_bucket and get_bucket_locat
 			want, err := acl.Canned(acl.Owner{ID: "bob", DisplayName: "Bob"}, acl.Owner{}, "public-read")
 			Expect(err).NotTo(HaveOccurred())
 			e := denc.NewEncoder()
-			want.Encode(e, denc.Squid)
+			want.Encode(e, cephlink.Release())
 			Expect(bucketACL(ctx)).To(Equal(acl.DecodePolicy(denc.NewDecoder(e.Bytes()))), "the owner's FULL_CONTROL and AllUsers READ")
 		})
 		DescribeTable("leaves a bucket created with bucket-owner-full-control to its creator",
@@ -350,7 +342,7 @@ var _ = Describe("create_bucket, delete_bucket, stat_bucket and get_bucket_locat
 			Entry("x-amz-storage-class: STANDARD after an unknown class", "x-amz-storage-class", []string{"COLD", "STANDARD"}, func(ctx context.Context) {
 				b, err := store.GetBucket(ctx, "", "plain")
 				Expect(err).NotTo(HaveOccurred())
-				Expect(b.Info.PlacementRule.StorageClass).To(Equal("STANDARD"))
+				Expect(b.Info.PlacementRule.CanonicalStorageClass()).To(Equal("STANDARD"))
 			}),
 			Entry("x-amz-bucket-object-lock-enabled: false after true", "x-amz-bucket-object-lock-enabled", []string{"true", "false"}, func(ctx context.Context) {
 				b, err := store.GetBucket(ctx, "", "plain")
@@ -388,16 +380,14 @@ var _ = Describe("create_bucket, delete_bucket, stat_bucket and get_bucket_locat
 			Expect(rec.Body.String()).To(ContainSubstring("<Code>NoSuchKey</Code>"))
 		})
 		It("fails closed on a lookup that fails other than by a miss", func() {
-			accounts := &opfakes.FakeAccountStore{}
-			accounts.AccountNameReturns("", op.ErrNotImplemented)
-			env.Accounts = accounts
+			pool, ns, oid := ceph(store).Account("RGW00000000000000009")
+			ceph(store).Site.FailNextRead(pool, ns, oid, syscall.EIO)
 			rec := put("/plain", "", "x-amz-grant-read", `id="RGW00000000000000009"`)
-			Expect(rec.Code).To(Equal(501))
-			Expect(rec.Body.String()).To(ContainSubstring("<Code>NotImplemented</Code>"))
+			Expect(rec.Code).To(Equal(500))
+			Expect(rec.Body.String()).To(ContainSubstring("<Code>UnknownError</Code>"))
 		})
 
-		Describe("on Tentacle", func() {
-			BeforeEach(func() { setup(denc.Tentacle, "ceph-objectstore") })
+		Describe("on Tentacle", cephtest.On(denc.Tentacle), func() {
 			It("accepts a configuration without a LocationConstraint", func() {
 				Expect(put("/plain", config("")).Code).To(Equal(200), "v20.2.4 rgw_rest_s3.cc:2644-2649")
 			})
@@ -473,7 +463,7 @@ var _ = Describe("create_bucket, delete_bucket, stat_bucket and get_bucket_locat
 			env.Authz = &opfakes.FakeAuthorizer{}
 			return as(who)
 		}
-		It("sends the counts and, to the owner, every quota on Squid", func() {
+		It("sends the counts and, to the owner, every quota on Squid", cephtest.On(denc.Squid), func() {
 			rec := serveReq(h, http.MethodHead, "/plain", nil)
 			Expect(rec.Code).To(Equal(200))
 			hd := rec.Header()
@@ -486,7 +476,7 @@ var _ = Describe("create_bucket, delete_bucket, stat_bucket and get_bucket_locat
 			Expect(exactHeader(hd, "X-RGW-Quota-Bucket-Objects")).To(Equal("50"), "rgw_rest_s3.cc:2377-2393")
 			Expect(hd.Get("Content-Length")).To(Equal("0"))
 		})
-		It("sends no quota to another identity", func() {
+		It("sends no quota to another identity", cephtest.On(denc.Squid), func() {
 			rec := serveReq(open(alice), http.MethodHead, "/plain", nil)
 			Expect(rec.Code).To(Equal(200))
 			Expect(exactHeader(rec.Header(), "X-RGW-Object-Count")).To(Equal("0"))
@@ -494,11 +484,7 @@ var _ = Describe("create_bucket, delete_bucket, stat_bucket and get_bucket_locat
 				Expect(rec.Header()).NotTo(haveHeaderAnyCase(k))
 			}
 		})
-		Describe("on Tentacle", func() {
-			BeforeEach(func(ctx SpecContext) {
-				setup(denc.Tentacle, "ceph-objectstore")
-				Expect(put("/plain", "").Code).To(Equal(200))
-			})
+		Describe("on Tentacle", cephtest.On(denc.Tentacle), func() {
 			It("sends the counts only with read-stats, and only the enabled quotas", func(ctx SpecContext) {
 				rec := serveReq(h, http.MethodHead, "/plain", nil)
 				Expect(rec.Code).To(Equal(200))
@@ -516,7 +502,7 @@ var _ = Describe("create_bucket, delete_bucket, stat_bucket and get_bucket_locat
 
 	Describe("GET bucket location", func() {
 		BeforeEach(func() { Expect(put("/plain", "").Code).To(Equal(200)) })
-		It("names the zonegroup's api name with no Content-Type on Squid", func() {
+		It("names the zonegroup's api name with no Content-Type on Squid", cephtest.On(denc.Squid), func() {
 			rec := serveReq(h, http.MethodGet, "/plain?location", nil)
 			Expect(rec.Code).To(Equal(200))
 			Expect(rec.Body.String()).To(Equal(locationHead + `ceph-objectstore</LocationConstraint>`))
@@ -525,14 +511,12 @@ var _ = Describe("create_bucket, delete_bucket, stat_bucket and get_bucket_locat
 			Expect(rec.Header()).NotTo(HaveKey("Accept-Ranges"))
 			Expect(rec.Header()).NotTo(haveHeaderAnyCase("x-rgw-bucket-placement-target"))
 		})
-		It("escapes the api name as XMLFormatter does", func() {
-			setup(denc.Squid, `a&'b`)
+		It("escapes the api name as XMLFormatter does", func(ctx SpecContext) {
+			setup(ctx, `a&'b`)
 			Expect(put("/plain", "").Code).To(Equal(200))
 			Expect(serveReq(h, http.MethodGet, "/plain?location", nil).Body.String()).To(Equal(locationHead + `a&amp;&apos;b</LocationConstraint>`))
 		})
-		It("sends the type and the placement target on Tentacle", func() {
-			setup(denc.Tentacle, "ceph-objectstore")
-			Expect(put("/plain", "").Code).To(Equal(200))
+		It("sends the type and the placement target on Tentacle", cephtest.On(denc.Tentacle), func() {
 			rec := serveReq(h, http.MethodGet, "/plain?location", nil)
 			Expect(rec.Code).To(Equal(200))
 			Expect(rec.Body.String()).To(Equal(locationHead + `ceph-objectstore</LocationConstraint>`))

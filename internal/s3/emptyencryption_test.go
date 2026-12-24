@@ -1,8 +1,9 @@
+//go:build integration
+
 package s3_test
 
 import (
 	"crypto/md5" //nolint:gosec // SSE-C names its key by the key's MD5
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,7 +14,8 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 const (
@@ -119,33 +121,6 @@ func (w *writeWorld) sendAll(who *op.UserRecord, method, target, body string, hd
 	return w.sendAllOn(op.RouteUnknown, who, method, target, body, hdr...)
 }
 
-// sendAllOn is sendAll authenticated on route, which decides whether the
-// policy's environment reads the query's encryption parameters.
-func (w *writeWorld) sendAllOn(route op.AuthRoute, who *op.UserRecord, method, target, body string, hdr ...string) *httptest.ResponseRecorder {
-	var b io.Reader
-	if body != "" {
-		b = strings.NewReader(body)
-	}
-	req := httptest.NewRequestWithContext(GinkgoT().Context(), method, target, b)
-	for i := 0; i+1 < len(hdr); i += 2 {
-		req.Header.Add(hdr[i], hdr[i+1])
-	}
-	rec := httptest.NewRecorder()
-	s3.NewHandler(w.env, authAsOn(who, route), testConfig(s3.Config{})).ServeHTTP(rec, req)
-	return rec
-}
-
-// withQuery is target with query added, which may be empty.
-func withQuery(target, query string) string {
-	switch {
-	case query == "":
-		return target
-	case strings.Contains(target, "?"):
-		return target + "&" + query
-	}
-	return target + "?" + query
-}
-
 // writeAttempt is one of the five writes that take encryption headers, sent
 // to a target of its own, with the query it adds.
 type writeAttempt struct {
@@ -192,27 +167,26 @@ func expectNothingWritten(ctx SpecContext, w *writeWorld, id string, rel denc.Re
 	Expect(w.parts(ctx, "k", id)).To(BeEmpty(), "release %d", rel)
 }
 
-var _ = Describe("an encryption header sent empty on a write", func() {
+var _ = Describe("an encryption header sent empty on a write", cephtest.CheckCluster, func() {
 	// A PutObject runs get_encryption_defaults in get_params, before the
 	// requester is authorized, and rgw_s3_prepare_encrypt when it writes;
 	// rgw-go refuses an empty x-amz-server-side-encryption and an empty SSE-C
 	// name where radosgw stores the object in the clear (docs/differences.md).
 	DescribeTable("is answered by PutObject, per release",
 		func(ctx SpecContext, c emptyEncryption) {
-			for _, rel := range sseReleases {
-				w := newWriteWorld(ctx, rel)
-				rec := w.send(w.alice, http.MethodPut, overTLS+"/plain/k", "x", c.hdr...)
-				if c.status == 200 {
-					Expect(rec.Code).To(Equal(200), "release %d: %s", rel, rec.Body.String())
-					st := w.stat(ctx, "k")
-					Expect(st.Exists).To(BeTrue(), "release %d", rel)
-					expectUnencrypted(st.Attrs, c.stored)
-					continue
-				}
-				expectError(rec, c.status, c.code)
-				Expect(rec.Body.String()).To(ContainSubstring(c.msg), "release %d", rel)
-				Expect(w.stat(ctx, "k").Exists).To(BeFalse(), "release %d: nothing is stored", rel)
+			rel := cephlink.Release()
+			w := newWriteWorld(ctx, rel)
+			rec := w.send(w.alice, http.MethodPut, overTLS+"/plain/k", "x", c.hdr...)
+			if c.status == 200 {
+				Expect(rec.Code).To(Equal(200), "release %d: %s", rel, rec.Body.String())
+				st := w.stat(ctx, "k")
+				Expect(st.Exists).To(BeTrue(), "release %d", rel)
+				expectUnencrypted(st.Attrs, c.stored)
+				return
 			}
+			expectError(rec, c.status, c.code)
+			Expect(rec.Body.String()).To(ContainSubstring(c.msg), "release %d", rel)
+			Expect(w.stat(ctx, "k").Exists).To(BeFalse(), "release %d: nothing is stored", rel)
 		},
 		emptyEncryptionEntries(),
 	)
@@ -220,22 +194,21 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 	// A CreateMultipartUpload runs both once the requester is authorized.
 	DescribeTable("is answered by CreateMultipartUpload, per release",
 		func(ctx SpecContext, c emptyEncryption) {
-			for _, rel := range sseReleases {
-				w := newWriteWorld(ctx, rel)
-				rec := w.send(w.alice, http.MethodPost, overTLS+"/plain/k?uploads", "", c.hdr...)
-				if c.status == 200 {
-					Expect(rec.Code).To(Equal(200), "release %d: %s", rel, rec.Body.String())
-					ups := w.uploads(ctx)
-					Expect(ups).To(HaveLen(1), "release %d", rel)
-					up, err := w.upload(ctx, "k", ups[0].ID)
-					Expect(err).NotTo(HaveOccurred())
-					expectUnencrypted(up.Attrs, c.stored)
-					continue
-				}
-				expectError(rec, c.status, c.code)
-				Expect(rec.Body.String()).To(ContainSubstring(c.msg), "release %d", rel)
-				Expect(w.uploads(ctx)).To(BeEmpty(), "release %d: no upload", rel)
+			rel := cephlink.Release()
+			w := newWriteWorld(ctx, rel)
+			rec := w.send(w.alice, http.MethodPost, overTLS+"/plain/k?uploads", "", c.hdr...)
+			if c.status == 200 {
+				Expect(rec.Code).To(Equal(200), "release %d: %s", rel, rec.Body.String())
+				ups := w.uploads(ctx)
+				Expect(ups).To(HaveLen(1), "release %d", rel)
+				up, err := w.upload(ctx, "k", ups[0].ID)
+				Expect(err).NotTo(HaveOccurred())
+				expectUnencrypted(up.Attrs, c.stored)
+				return
 			}
+			expectError(rec, c.status, c.code)
+			Expect(rec.Body.String()).To(ContainSubstring(c.msg), "release %d", rel)
+			Expect(w.uploads(ctx)).To(BeEmpty(), "release %d: no upload", rel)
 		},
 		emptyEncryptionEntries(),
 	)
@@ -248,18 +221,17 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 	// either.
 	DescribeTable("is answered by CopyObject, per release",
 		func(ctx SpecContext, c emptyEncryption) {
-			for _, rel := range sseReleases {
-				w := newWriteWorld(ctx, rel)
-				rec := w.send(w.alice, http.MethodPut, overTLS+"/plain/dst", "", append([]string{"X-Amz-Copy-Source", "/plain/src"}, c.hdr...)...)
-				if c.status == 200 {
-					Expect(rec.Code).To(Equal(200), "release %d: %s", rel, rec.Body.String())
-					Expect(w.stat(ctx, "dst").Attrs).NotTo(HaveKey(meta.AttrCryptMode), "release %d", rel)
-					continue
-				}
-				expectError(rec, c.status, c.code)
-				Expect(rec.Body.String()).To(ContainSubstring(c.msg), "release %d", rel)
-				Expect(w.stat(ctx, "dst").Exists).To(BeFalse(), "release %d: nothing is stored", rel)
+			rel := cephlink.Release()
+			w := newWriteWorld(ctx, rel)
+			rec := w.send(w.alice, http.MethodPut, overTLS+"/plain/dst", "", append([]string{"X-Amz-Copy-Source", "/plain/src"}, c.hdr...)...)
+			if c.status == 200 {
+				Expect(rec.Code).To(Equal(200), "release %d: %s", rel, rec.Body.String())
+				Expect(w.stat(ctx, "dst").Attrs).NotTo(HaveKey(meta.AttrCryptMode), "release %d", rel)
+				return
 			}
+			expectError(rec, c.status, c.code)
+			Expect(rec.Body.String()).To(ContainSubstring(c.msg), "release %d", rel)
+			Expect(w.stat(ctx, "dst").Exists).To(BeFalse(), "release %d: nothing is stored", rel)
 		},
 		Entry("the algorithm", refused(emptySSECMsg, sseCAlgorithmHeader, "")),
 		Entry("the key MD5", refused(emptySSECMsg, sseKeyMD5Header, "")),
@@ -276,7 +248,7 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 		Entry("x-amz-server-side-encryption beside a KMS key id that has a value", refused(emptySSEMsg, sseHeaderName, "", sseKMSKeyHeader, "k")),
 	)
 
-	It("answers PutObject's refusal before the permission check and CreateMultipartUpload's after it", func(ctx SpecContext) {
+	It("answers PutObject's refusal before the permission check and CreateMultipartUpload's after it", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 		w := newWriteWorld(ctx, denc.Tentacle)
 		expectError(w.send(w.bob, http.MethodPut, overTLS+"/plain/k", "x", sseKMSKeyHeader, ""), 400, "InvalidArgument")
 		expectError(w.send(w.bob, http.MethodPost, overTLS+"/plain/k?uploads", "", sseKMSKeyHeader, ""), 403, "AccessDenied")
@@ -289,20 +261,19 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 	// publishes. An empty header is PutObject's before it too, and the part's
 	// once its upload is read, which only an authorized requester reaches.
 	It("answers the refusal of an empty header before the permission check for PutObject, and after it for the rest", func(ctx SpecContext) {
-		for _, rel := range sseReleases {
-			w := newWriteWorld(ctx, rel)
-			id := w.initUpload(w.alice, "/plain/k")
-			part := overTLS + "/plain/k?uploadId=" + id + "&partNumber=1"
-			expectError(w.send(w.bob, http.MethodPut, overTLS+"/plain/j", "x", sseHeaderName, "AES256"), 403, "AccessDenied")
-			expectError(w.send(w.bob, http.MethodPut, overTLS+"/plain/j", "x", sseCAlgorithmHeader, "AES256"), 501, "NotImplemented")
-			expectError(w.send(w.bob, http.MethodPut, part, "x", sseHeaderName, "AES256"), 403, "AccessDenied")
-			expectError(w.send(w.bob, http.MethodPut, part, "x", sseCAlgorithmHeader, "AES256"), 501, "NotImplemented")
-			expectError(w.send(w.bob, http.MethodPost, overTLS+"/plain/m?uploads", "", sseHeaderName, "AES256"), 403, "AccessDenied")
-			expectError(w.send(w.bob, http.MethodPut, overTLS+"/plain/j", "x", sseHeaderName, ""), 400, "InvalidArgument")
-			expectError(w.send(w.bob, http.MethodPut, part, "x", sseHeaderName, ""), 403, "AccessDenied")
-			expectError(w.send(w.bob, http.MethodPost, overTLS+"/plain/m?uploads", "", sseHeaderName, ""), 403, "AccessDenied")
-			Expect(w.parts(ctx, "k", id)).To(BeEmpty(), "release %d", rel)
-		}
+		rel := cephlink.Release()
+		w := newWriteWorld(ctx, rel)
+		id := w.initUpload(w.alice, "/plain/k")
+		part := overTLS + "/plain/k?uploadId=" + id + "&partNumber=1"
+		expectError(w.send(w.bob, http.MethodPut, overTLS+"/plain/j", "x", sseHeaderName, "AES256"), 403, "AccessDenied")
+		expectError(w.send(w.bob, http.MethodPut, overTLS+"/plain/j", "x", sseCAlgorithmHeader, "AES256"), 501, "NotImplemented")
+		expectError(w.send(w.bob, http.MethodPut, part, "x", sseHeaderName, "AES256"), 403, "AccessDenied")
+		expectError(w.send(w.bob, http.MethodPut, part, "x", sseCAlgorithmHeader, "AES256"), 501, "NotImplemented")
+		expectError(w.send(w.bob, http.MethodPost, overTLS+"/plain/m?uploads", "", sseHeaderName, "AES256"), 403, "AccessDenied")
+		expectError(w.send(w.bob, http.MethodPut, overTLS+"/plain/j", "x", sseHeaderName, ""), 400, "InvalidArgument")
+		expectError(w.send(w.bob, http.MethodPut, part, "x", sseHeaderName, ""), 403, "AccessDenied")
+		expectError(w.send(w.bob, http.MethodPost, overTLS+"/plain/m?uploads", "", sseHeaderName, ""), 403, "AccessDenied")
+		Expect(w.parts(ctx, "k", id)).To(BeEmpty(), "release %d", rel)
 	})
 
 	// get_encryption_defaults judges the names alone, before anything reads a
@@ -310,21 +281,20 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 	// hold.
 	DescribeTable("answers encryption names that do not go together 400 whatever their values, for PutObject, CreateMultipartUpload and UploadPart, per release",
 		func(ctx SpecContext, hdr []string, msg string) {
-			for _, rel := range sseReleases {
-				w := newWriteWorld(ctx, rel)
-				id := w.initUpload(w.alice, "/plain/k")
-				for name, rec := range map[string]*httptest.ResponseRecorder{
-					"PutObject":             w.send(w.alice, http.MethodPut, overTLS+"/plain/j", "x", hdr...),
-					"CreateMultipartUpload": w.send(w.alice, http.MethodPost, overTLS+"/plain/j?uploads", "", hdr...),
-					"UploadPart":            w.send(w.alice, http.MethodPut, overTLS+"/plain/k?uploadId="+id+"&partNumber=1", "x", hdr...),
-				} {
-					expectError(rec, 400, "InvalidArgument")
-					Expect(rec.Body.String()).To(ContainSubstring(msg), "release %d, %s", rel, name)
-				}
-				Expect(w.stat(ctx, "j").Exists).To(BeFalse(), "release %d", rel)
-				Expect(w.uploads(ctx)).To(HaveLen(1), "release %d: only the one this spec began", rel)
-				Expect(w.parts(ctx, "k", id)).To(BeEmpty(), "release %d", rel)
+			rel := cephlink.Release()
+			w := newWriteWorld(ctx, rel)
+			id := w.initUpload(w.alice, "/plain/k")
+			for name, rec := range map[string]*httptest.ResponseRecorder{
+				"PutObject":             w.send(w.alice, http.MethodPut, overTLS+"/plain/j", "x", hdr...),
+				"CreateMultipartUpload": w.send(w.alice, http.MethodPost, overTLS+"/plain/j?uploads", "", hdr...),
+				"UploadPart":            w.send(w.alice, http.MethodPut, overTLS+"/plain/k?uploadId="+id+"&partNumber=1", "x", hdr...),
+			} {
+				expectError(rec, 400, "InvalidArgument")
+				Expect(rec.Body.String()).To(ContainSubstring(msg), "release %d, %s", rel, name)
 			}
+			Expect(w.stat(ctx, "j").Exists).To(BeFalse(), "release %d", rel)
+			Expect(w.uploads(ctx)).To(HaveLen(1), "release %d: only the one this spec began", rel)
+			Expect(w.parts(ctx, "k", id)).To(BeEmpty(), "release %d", rel)
 		},
 		Entry("the algorithm sent empty beside x-amz-server-side-encryption: AES256",
 			[]string{sseCAlgorithmHeader, "", sseHeaderName, "AES256"}, mixedGroups),
@@ -338,17 +308,16 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 
 	DescribeTable("refuses a request whose names go together and that holds a value, for every write, per release: an algorithm as a radosgw without a key server does, and SSE-C 501",
 		func(ctx SpecContext, hdr []string, status int, code, msg string) {
-			for _, rel := range sseReleases {
-				w := newWriteWorld(ctx, rel)
-				id := w.initUpload(w.alice, "/plain/k")
-				for _, a := range writeAttempts {
-					rec := a.send(w, id, "", hdr...)
-					Expect(rec.Code).To(Equal(status), "release %d, %s: %s", rel, a.name, rec.Body.String())
-					expectError(rec, status, code)
-					Expect(rec.Body.String()).To(ContainSubstring(msg), "release %d, %s", rel, a.name)
-				}
-				expectNothingWritten(ctx, w, id, rel)
+			rel := cephlink.Release()
+			w := newWriteWorld(ctx, rel)
+			id := w.initUpload(w.alice, "/plain/k")
+			for _, a := range writeAttempts {
+				rec := a.send(w, id, "", hdr...)
+				Expect(rec.Code).To(Equal(status), "release %d, %s: %s", rel, a.name, rec.Body.String())
+				expectError(rec, status, code)
+				Expect(rec.Body.String()).To(ContainSubstring(msg), "release %d, %s", rel, a.name)
 			}
+			expectNothingWritten(ctx, w, id, rel)
 		},
 		Entry("x-amz-server-side-encryption: AES256", []string{sseHeaderName, "AES256"}, 400, "InvalidArgument", noMessage),
 		Entry("x-amz-server-side-encryption: aws:kms and a KMS key id",
@@ -359,27 +328,25 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 	)
 
 	It("answers names that do not go together before a bucket's default encryption that does not decode, for PutObject and CreateMultipartUpload", func(ctx SpecContext) {
-		for _, rel := range sseReleases {
-			w := newWriteWorld(ctx, rel)
-			w.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: {1}})
-			conflict := []string{sseCAlgorithmHeader, "", sseHeaderName, ""}
-			Expect(answered(w.send(w.alice, http.MethodPut, overTLS+"/plain/k", "x", conflict...))).To(Equal(badArgument(msgPair)), "release %d", rel)
-			Expect(answered(w.send(w.alice, http.MethodPost, overTLS+"/plain/k?uploads", "", conflict...))).To(Equal(badArgument(msgPair)), "release %d", rel)
-			Expect(answered(w.send(w.alice, http.MethodPut, overTLS+"/plain/k", "x"))).To(Equal(badArgument(msgUndecodable)), "release %d", rel)
-			Expect(answered(w.send(w.alice, http.MethodPost, overTLS+"/plain/k?uploads", ""))).To(Equal(badArgument(msgUndecodable)), "release %d", rel)
-			Expect(w.stat(ctx, "k").Exists).To(BeFalse(), "release %d", rel)
-			Expect(w.uploads(ctx)).To(BeEmpty(), "release %d", rel)
-		}
+		rel := cephlink.Release()
+		w := newWriteWorld(ctx, rel)
+		w.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: {1}})
+		conflict := []string{sseCAlgorithmHeader, "", sseHeaderName, ""}
+		Expect(answered(w.send(w.alice, http.MethodPut, overTLS+"/plain/k", "x", conflict...))).To(Equal(badArgument(msgPair)), "release %d", rel)
+		Expect(answered(w.send(w.alice, http.MethodPost, overTLS+"/plain/k?uploads", "", conflict...))).To(Equal(badArgument(msgPair)), "release %d", rel)
+		Expect(answered(w.send(w.alice, http.MethodPut, overTLS+"/plain/k", "x"))).To(Equal(badArgument(msgUndecodable)), "release %d", rel)
+		Expect(answered(w.send(w.alice, http.MethodPost, overTLS+"/plain/k?uploads", ""))).To(Equal(badArgument(msgUndecodable)), "release %d", rel)
+		Expect(w.stat(ctx, "k").Exists).To(BeFalse(), "release %d", rel)
+		Expect(w.uploads(ctx)).To(BeEmpty(), "release %d", rel)
 	})
 
 	It("answers an empty header for PutObject before a bucket's default encryption that does not decode", func(ctx SpecContext) {
-		for _, rel := range sseReleases {
-			w := newWriteWorld(ctx, rel)
-			w.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: {1}})
-			for h, msg := range map[string]string{sseCAlgorithmHeader: msgEmptySSEC, sseHeaderName: msgAlgorithm} {
-				Expect(answered(w.send(w.alice, http.MethodPut, overTLS+"/plain/k", "x", h, ""))).To(Equal(badArgument(msg)), "release %d, %s", rel, h)
-				Expect(w.stat(ctx, "k").Exists).To(BeFalse(), "release %d, %s", rel, h)
-			}
+		rel := cephlink.Release()
+		w := newWriteWorld(ctx, rel)
+		w.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: {1}})
+		for h, msg := range map[string]string{sseCAlgorithmHeader: msgEmptySSEC, sseHeaderName: msgAlgorithm} {
+			Expect(answered(w.send(w.alice, http.MethodPut, overTLS+"/plain/k", "x", h, ""))).To(Equal(badArgument(msg)), "release %d, %s", rel, h)
+			Expect(w.stat(ctx, "k").Exists).To(BeFalse(), "release %d, %s", rel, h)
 		}
 	})
 
@@ -390,17 +357,16 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 	// SSE-C name is refused as empty unless a value is present, which wins.
 	DescribeTable("judges every instance of an encryption header sent more than once, for every write, per release",
 		func(ctx SpecContext, hdr []string, status int, code, msg string) {
-			for _, rel := range sseReleases {
-				w := newWriteWorld(ctx, rel)
-				id := w.initUpload(w.alice, "/plain/k")
-				for _, a := range writeAttempts {
-					rec := a.send(w, id, "", hdr...)
-					Expect(rec.Code).To(Equal(status), "release %d, %s: %s", rel, a.name, rec.Body.String())
-					expectError(rec, status, code)
-					Expect(rec.Body.String()).To(ContainSubstring(msg), "release %d, %s", rel, a.name)
-				}
-				expectNothingWritten(ctx, w, id, rel)
+			rel := cephlink.Release()
+			w := newWriteWorld(ctx, rel)
+			id := w.initUpload(w.alice, "/plain/k")
+			for _, a := range writeAttempts {
+				rec := a.send(w, id, "", hdr...)
+				Expect(rec.Code).To(Equal(status), "release %d, %s: %s", rel, a.name, rec.Body.String())
+				expectError(rec, status, code)
+				Expect(rec.Body.String()).To(ContainSubstring(msg), "release %d, %s", rel, a.name)
 			}
+			expectNothingWritten(ctx, w, id, rel)
 		},
 		Entry("x-amz-server-side-encryption: AES256, then empty",
 			[]string{sseHeaderName, "AES256", sseHeaderName, ""}, 400, "InvalidArgument", noMessage),
@@ -436,36 +402,34 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 	// names for the writes that run it, and by its value for a CopyObject.
 	It("refuses an empty KMS key id on every write, as a header and as a query parameter, per release", func(ctx SpecContext) {
 		const query = "x-amz-server-side-encryption-aws-kms-key-id="
-		for _, rel := range sseReleases {
-			w := newWriteWorld(ctx, rel)
-			id := w.initUpload(w.alice, "/plain/k")
-			for _, a := range writeAttempts {
-				want := incompleteKMS
-				if a.name == "CopyObject" {
-					want = emptyKMSMsg
-				}
-				rec := a.send(w, id, "", sseKMSKeyHeader, "")
-				Expect(rec.Code).To(Equal(400), "release %d, %s, header: %s", rel, a.name, rec.Body.String())
-				expectError(rec, 400, "InvalidArgument")
-				Expect(rec.Body.String()).To(ContainSubstring(want), "release %d, %s, header", rel, a.name)
-				if !a.query {
-					continue
-				}
-				rec = a.send(w, id, query)
-				Expect(rec.Code).To(Equal(400), "release %d, %s, query: %s", rel, a.name, rec.Body.String())
-				Expect(rec.Body.String()).To(ContainSubstring(incompleteKMS), "release %d, %s, query", rel, a.name)
+		rel := cephlink.Release()
+		w := newWriteWorld(ctx, rel)
+		id := w.initUpload(w.alice, "/plain/k")
+		for _, a := range writeAttempts {
+			want := incompleteKMS
+			if a.name == "CopyObject" {
+				want = emptyKMSMsg
 			}
-			expectNothingWritten(ctx, w, id, rel)
+			rec := a.send(w, id, "", sseKMSKeyHeader, "")
+			Expect(rec.Code).To(Equal(400), "release %d, %s, header: %s", rel, a.name, rec.Body.String())
+			expectError(rec, 400, "InvalidArgument")
+			Expect(rec.Body.String()).To(ContainSubstring(want), "release %d, %s, header", rel, a.name)
+			if !a.query {
+				continue
+			}
+			rec = a.send(w, id, query)
+			Expect(rec.Code).To(Equal(400), "release %d, %s, query: %s", rel, a.name, rec.Body.String())
+			Expect(rec.Body.String()).To(ContainSubstring(incompleteKMS), "release %d, %s, query", rel, a.name)
 		}
+		expectNothingWritten(ctx, w, id, rel)
 	})
 
 	It("keeps accepting an empty bucket key or context, which set no condition key, on a CopyObject", func(ctx SpecContext) {
-		for _, rel := range sseReleases {
-			w := newWriteWorld(ctx, rel)
-			for _, h := range []string{sseBucketKeyHdr, sseContextHeader} {
-				rec := w.send(w.alice, http.MethodPut, overTLS+"/plain/dst", "", "X-Amz-Copy-Source", "/plain/src", h, "")
-				Expect(rec.Code).To(Equal(200), "release %d, %s: %s", rel, h, rec.Body.String())
-			}
+		rel := cephlink.Release()
+		w := newWriteWorld(ctx, rel)
+		for _, h := range []string{sseBucketKeyHdr, sseContextHeader} {
+			rec := w.send(w.alice, http.MethodPut, overTLS+"/plain/dst", "", "X-Amz-Copy-Source", "/plain/src", h, "")
+			Expect(rec.Code).To(Equal(200), "release %d, %s: %s", rel, h, rec.Body.String())
 		}
 	})
 
@@ -474,21 +438,20 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 	// PutObject and so for a part, and overrides what it holds.
 	DescribeTable("takes a query parameter as it takes the header, for PutObject and its parts, per release",
 		func(ctx SpecContext, query string, hdr []string, status int, code, msg string) {
-			for _, rel := range sseReleases {
-				w := newWriteWorld(ctx, rel)
-				id := w.initUpload(w.alice, "/plain/k")
-				for _, a := range writeAttempts {
-					if !a.query {
-						continue
-					}
-					rec := a.send(w, id, query, hdr...)
-					Expect(rec.Code).To(Equal(status), "release %d, %s: %s", rel, a.name, rec.Body.String())
-					expectError(rec, status, code)
-					Expect(rec.Body.String()).To(ContainSubstring(msg), "release %d, %s", rel, a.name)
+			rel := cephlink.Release()
+			w := newWriteWorld(ctx, rel)
+			id := w.initUpload(w.alice, "/plain/k")
+			for _, a := range writeAttempts {
+				if !a.query {
+					continue
 				}
-				Expect(w.stat(ctx, "j").Exists).To(BeFalse(), "release %d", rel)
-				Expect(w.parts(ctx, "k", id)).To(BeEmpty(), "release %d", rel)
+				rec := a.send(w, id, query, hdr...)
+				Expect(rec.Code).To(Equal(status), "release %d, %s: %s", rel, a.name, rec.Body.String())
+				expectError(rec, status, code)
+				Expect(rec.Body.String()).To(ContainSubstring(msg), "release %d, %s", rel, a.name)
 			}
+			Expect(w.stat(ctx, "j").Exists).To(BeFalse(), "release %d", rel)
+			Expect(w.parts(ctx, "k", id)).To(BeEmpty(), "release %d", rel)
 		},
 		Entry("the algorithm, empty", "x-amz-server-side-encryption-customer-algorithm=", nil, 400, "InvalidArgument", emptySSECMsg),
 		Entry("the algorithm, empty, in another case, as map_qs_metadata lowercases the name",
@@ -526,17 +489,16 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 	)
 
 	It("leaves a query that asks for nothing alone for CreateMultipartUpload and CopyObject, as map_qs_metadata does not run for them", func(ctx SpecContext) {
-		for _, rel := range sseReleases {
-			w := newWriteWorld(ctx, rel)
-			id := w.initUpload(w.alice, "/plain/k")
-			for _, a := range writeAttempts {
-				if a.query {
-					continue
-				}
-				for _, q := range []string{"x-amz-server-side-encryption-customer-algorithm=", "x-amz-server-side-encryption=", "x-amz-server-side-encryption-aws-kms-key-id="} {
-					rec := a.send(w, id, q)
-					Expect(rec.Code).To(Equal(200), "release %d, %s, %s: %s", rel, a.name, q, rec.Body.String())
-				}
+		rel := cephlink.Release()
+		w := newWriteWorld(ctx, rel)
+		id := w.initUpload(w.alice, "/plain/k")
+		for _, a := range writeAttempts {
+			if a.query {
+				continue
+			}
+			for _, q := range []string{"x-amz-server-side-encryption-customer-algorithm=", "x-amz-server-side-encryption=", "x-amz-server-side-encryption-aws-kms-key-id="} {
+				rec := a.send(w, id, q)
+				Expect(rec.Code).To(Equal(200), "release %d, %s, %s: %s", rel, a.name, q, rec.Body.String())
 			}
 		}
 	})
@@ -565,87 +527,82 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 		}
 
 		It("answers a write without the header 403, with it empty 400 and with AES256 as without a policy, for every write, per release", func(ctx SpecContext) {
-			for _, rel := range sseReleases {
-				w := newWriteWorld(ctx, rel)
-				id := w.initUpload(w.alice, "/plain/k")
-				w.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: nullDeny("s3:x-amz-server-side-encryption")})
-				for _, a := range writeAttempts {
-					none := a.send(w, id, "")
-					Expect(none.Code).To(Equal(403), "release %d, %s, no header: %s", rel, a.name, none.Body.String())
-					empty := a.send(w, id, "", sseHeaderName, "")
-					Expect(empty.Code).To(Equal(400), "release %d, %s, empty header: %s", rel, a.name, empty.Body.String())
-					Expect(empty.Body.String()).To(ContainSubstring("<Code>InvalidArgument</Code>"), "release %d, %s", rel, a.name)
-					answersNamed(a, a.send(w, id, "", sseHeaderName, "AES256"), noMessage)
-				}
-				expectNothingWritten(ctx, w, id, rel)
+			rel := cephlink.Release()
+			w := newWriteWorld(ctx, rel)
+			id := w.initUpload(w.alice, "/plain/k")
+			w.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: nullDeny("s3:x-amz-server-side-encryption")})
+			for _, a := range writeAttempts {
+				none := a.send(w, id, "")
+				Expect(none.Code).To(Equal(403), "release %d, %s, no header: %s", rel, a.name, none.Body.String())
+				empty := a.send(w, id, "", sseHeaderName, "")
+				Expect(empty.Code).To(Equal(400), "release %d, %s, empty header: %s", rel, a.name, empty.Body.String())
+				Expect(empty.Body.String()).To(ContainSubstring("<Code>InvalidArgument</Code>"), "release %d, %s", rel, a.name)
+				answersNamed(a, a.send(w, id, "", sseHeaderName, "AES256"), noMessage)
 			}
+			expectNothingWritten(ctx, w, id, rel)
 		})
 
 		It("refuses a write that repeats the header, a value and an empty one, for the value whichever comes last", func(ctx SpecContext) {
-			for _, rel := range sseReleases {
-				w := newWriteWorld(ctx, rel)
-				id := w.initUpload(w.alice, "/plain/k")
-				w.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: nullDeny("s3:x-amz-server-side-encryption")})
-				for _, a := range writeAttempts {
-					for _, hdr := range [][]string{
-						{sseHeaderName, "AES256", sseHeaderName, ""}, {sseHeaderName, "", sseHeaderName, "AES256"},
-					} {
-						answersNamed(a, a.send(w, id, "", hdr...), noMessage)
-					}
+			rel := cephlink.Release()
+			w := newWriteWorld(ctx, rel)
+			id := w.initUpload(w.alice, "/plain/k")
+			w.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: nullDeny("s3:x-amz-server-side-encryption")})
+			for _, a := range writeAttempts {
+				for _, hdr := range [][]string{
+					{sseHeaderName, "AES256", sseHeaderName, ""}, {sseHeaderName, "", sseHeaderName, "AES256"},
+				} {
+					answersNamed(a, a.send(w, id, "", hdr...), noMessage)
 				}
-				expectNothingWritten(ctx, w, id, rel)
 			}
+			expectNothingWritten(ctx, w, id, rel)
 		})
 
 		It("answers a write without the KMS key id 403, with it empty 400 and with a value as without a policy, for every write, per release", func(ctx SpecContext) {
-			for _, rel := range sseReleases {
-				w := newWriteWorld(ctx, rel)
-				id := w.initUpload(w.alice, "/plain/k")
-				w.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: nullDeny("s3:x-amz-server-side-encryption-aws-kms-key-id")})
-				for _, a := range writeAttempts {
-					none := a.send(w, id, "")
-					Expect(none.Code).To(Equal(403), "release %d, %s, no header: %s", rel, a.name, none.Body.String())
-					empty := a.send(w, id, "", sseKMSKeyHeader, "")
-					Expect(empty.Code).To(Equal(400), "release %d, %s, empty header: %s", rel, a.name, empty.Body.String())
-					Expect(empty.Body.String()).To(ContainSubstring("<Code>InvalidArgument</Code>"), "release %d, %s", rel, a.name)
-					answersNamed(a, a.send(w, id, "", sseHeaderName, "aws:kms", sseKMSKeyHeader, "k"), msgRetrieve+"k")
-				}
-				expectNothingWritten(ctx, w, id, rel)
+			rel := cephlink.Release()
+			w := newWriteWorld(ctx, rel)
+			id := w.initUpload(w.alice, "/plain/k")
+			w.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: nullDeny("s3:x-amz-server-side-encryption-aws-kms-key-id")})
+			for _, a := range writeAttempts {
+				none := a.send(w, id, "")
+				Expect(none.Code).To(Equal(403), "release %d, %s, no header: %s", rel, a.name, none.Body.String())
+				empty := a.send(w, id, "", sseKMSKeyHeader, "")
+				Expect(empty.Code).To(Equal(400), "release %d, %s, empty header: %s", rel, a.name, empty.Body.String())
+				Expect(empty.Body.String()).To(ContainSubstring("<Code>InvalidArgument</Code>"), "release %d, %s", rel, a.name)
+				answersNamed(a, a.send(w, id, "", sseHeaderName, "aws:kms", sseKMSKeyHeader, "k"), msgRetrieve+"k")
 			}
+			expectNothingWritten(ctx, w, id, rel)
 		})
 
 		// The specs above run on no named route, whose policy environment never
 		// reads the query's encryption parameters. A SigV4 route reads them, so
 		// the name sent empty in the query is present to the Null condition there.
 		It("answers an encryption name sent empty in the query 400 on a SigV4 route under a Null Deny on its key, for PutObject", func(ctx SpecContext) {
-			for _, rel := range sseReleases {
-				names := []string{"x-amz-server-side-encryption", "x-amz-server-side-encryption-aws-kms-key-id"}
-				if rel >= denc.Tentacle {
-					names = append(names, "x-amz-server-side-encryption-customer-algorithm")
-				}
-				for name, route := range map[string]op.AuthRoute{"SigV4Header": op.RouteSigV4Header, "SigV4Query": op.RouteSigV4Query} {
-					for _, key := range names {
-						w := newWriteWorld(ctx, rel)
-						w.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: nullDeny("s3:" + key)})
-						none := w.sendAllOn(route, w.alice, http.MethodPut, overTLS+"/plain/j", "x")
-						Expect(none.Code).To(Equal(403), "release %d, %s, %s, no parameter: %s", rel, name, key, none.Body.String())
-						empty := w.sendAllOn(route, w.alice, http.MethodPut, overTLS+"/plain/j?"+key+"=", "x")
-						Expect(empty.Code).To(Equal(400), "release %d, %s, %s, empty parameter: %s", rel, name, key, empty.Body.String())
-						Expect(empty.Body.String()).To(ContainSubstring("<Code>InvalidArgument</Code>"), "release %d, %s, %s", rel, name, key)
-						Expect(w.stat(ctx, "j").Exists).To(BeFalse(), "release %d, %s, %s", rel, name, key)
-					}
+			rel := cephlink.Release()
+			names := []string{"x-amz-server-side-encryption", "x-amz-server-side-encryption-aws-kms-key-id"}
+			if rel >= denc.Tentacle {
+				names = append(names, "x-amz-server-side-encryption-customer-algorithm")
+			}
+			for name, route := range map[string]op.AuthRoute{"SigV4Header": op.RouteSigV4Header, "SigV4Query": op.RouteSigV4Query} {
+				for _, key := range names {
+					w := newWriteWorld(ctx, rel)
+					w.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: nullDeny("s3:" + key)})
+					none := w.sendAllOn(route, w.alice, http.MethodPut, overTLS+"/plain/j", "x")
+					Expect(none.Code).To(Equal(403), "release %d, %s, %s, no parameter: %s", rel, name, key, none.Body.String())
+					empty := w.sendAllOn(route, w.alice, http.MethodPut, overTLS+"/plain/j?"+key+"=", "x")
+					Expect(empty.Code).To(Equal(400), "release %d, %s, %s, empty parameter: %s", rel, name, key, empty.Body.String())
+					Expect(empty.Body.String()).To(ContainSubstring("<Code>InvalidArgument</Code>"), "release %d, %s, %s", rel, name, key)
+					Expect(w.stat(ctx, "j").Exists).To(BeFalse(), "release %d, %s, %s", rel, name, key)
 				}
 			}
 		})
 
 		It("answers an empty SSE-C algorithm 400 before a Null condition on its key is evaluated, for PutObject", func(ctx SpecContext) {
-			for _, rel := range sseReleases {
-				w := newWriteWorld(ctx, rel)
-				w.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: nullDeny("s3:x-amz-server-side-encryption-customer-algorithm")})
-				expectError(w.send(w.alice, http.MethodPut, overTLS+"/plain/k", "x"), 403, "AccessDenied")
-				expectError(w.send(w.alice, http.MethodPut, overTLS+"/plain/k", "x", sseCAlgorithmHeader, ""), 400, "InvalidArgument")
-				Expect(w.stat(ctx, "k").Exists).To(BeFalse(), "release %d", rel)
-			}
+			rel := cephlink.Release()
+			w := newWriteWorld(ctx, rel)
+			w.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: nullDeny("s3:x-amz-server-side-encryption-customer-algorithm")})
+			expectError(w.send(w.alice, http.MethodPut, overTLS+"/plain/k", "x"), 403, "AccessDenied")
+			expectError(w.send(w.alice, http.MethodPut, overTLS+"/plain/k", "x", sseCAlgorithmHeader, ""), 400, "InvalidArgument")
+			Expect(w.stat(ctx, "k").Exists).To(BeFalse(), "release %d", rel)
 		})
 	})
 
@@ -665,44 +622,41 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 
 		DescribeTable("of an upload without a crypt mode is stored or refused, per release, uploaded or copied",
 			func(ctx SpecContext, c emptyEncryption) {
-				for _, rel := range sseReleases {
-					for _, copied := range []bool{false, true} {
-						w := newWriteWorld(ctx, rel)
-						id := w.initUpload(w.alice, "/plain/k")
-						rec := part(w, id, copied, c.hdr...)
-						if c.status == 200 {
-							Expect(rec.Code).To(Equal(200), "release %d, copied %t: %s", rel, copied, rec.Body.String())
-							ps := w.parts(ctx, "k", id)
-							Expect(ps).To(HaveLen(1), "release %d, copied %t", rel, copied)
-							continue
-						}
-						expectError(rec, c.status, c.code)
-						Expect(rec.Body.String()).To(ContainSubstring(c.msg), "release %d, copied %t", rel, copied)
-						Expect(w.parts(ctx, "k", id)).To(BeEmpty(), "release %d, copied %t", rel, copied)
+				rel := cephlink.Release()
+				for _, copied := range []bool{false, true} {
+					w := newWriteWorld(ctx, rel)
+					id := w.initUpload(w.alice, "/plain/k")
+					rec := part(w, id, copied, c.hdr...)
+					if c.status == 200 {
+						Expect(rec.Code).To(Equal(200), "release %d, copied %t: %s", rel, copied, rec.Body.String())
+						ps := w.parts(ctx, "k", id)
+						Expect(ps).To(HaveLen(1), "release %d, copied %t", rel, copied)
+						continue
 					}
+					expectError(rec, c.status, c.code)
+					Expect(rec.Body.String()).To(ContainSubstring(c.msg), "release %d, copied %t", rel, copied)
+					Expect(w.parts(ctx, "k", id)).To(BeEmpty(), "release %d, copied %t", rel, copied)
 				}
 			},
 			emptyEncryptionEntries(),
 		)
 
 		It("of an upload that does not exist is NoSuchUpload, not the refusal of an empty header, which needs the upload", func(ctx SpecContext) {
-			for _, rel := range sseReleases {
-				w := newWriteWorld(ctx, rel)
-				expectError(w.send(w.alice, http.MethodPut, overTLS+"/plain/k?uploadId=2~nope&partNumber=1", "x", sseHeaderName, ""), 404, "NoSuchUpload")
-			}
+			rel := cephlink.Release()
+			w := newWriteWorld(ctx, rel)
+			expectError(w.send(w.alice, http.MethodPut, overTLS+"/plain/k?uploadId=2~nope&partNumber=1", "x", sseHeaderName, ""), 404, "NoSuchUpload")
 		})
 
 		DescribeTable("of an SSE-C upload is decided by the algorithm header as sent, per release, uploaded or copied",
 			func(ctx SpecContext, hdr []string, status int, code, msg string) {
-				for _, rel := range sseReleases {
-					for _, copied := range []bool{false, true} {
-						w := newWriteWorld(ctx, rel)
-						id := w.beganEncrypted(ctx, "SSE-C-AES256")
-						rec := part(w, id, copied, hdr...)
-						expectError(rec, status, code)
-						Expect(rec.Body.String()).To(ContainSubstring(msg), "release %d, copied %t", rel, copied)
-						Expect(w.parts(ctx, "k", id)).To(BeEmpty(), "release %d, copied %t", rel, copied)
-					}
+				rel := cephlink.Release()
+				for _, copied := range []bool{false, true} {
+					w := newWriteWorld(ctx, rel)
+					id := w.beganEncrypted(ctx, "SSE-C-AES256")
+					rec := part(w, id, copied, hdr...)
+					expectError(rec, status, code)
+					Expect(rec.Body.String()).To(ContainSubstring(msg), "release %d, copied %t", rel, copied)
+					Expect(w.parts(ctx, "k", id)).To(BeEmpty(), "release %d, copied %t", rel, copied)
 				}
 			},
 			Entry("the header not sent", nil, 400, "InvalidArgument", algorithmMissingMsg),
@@ -717,14 +671,13 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 		)
 
 		It("never reads the algorithm for an upload of another mode: its own refusal answers", func(ctx SpecContext) {
-			for _, rel := range sseReleases {
-				for _, copied := range []bool{false, true} {
-					w := newWriteWorld(ctx, rel)
-					id := w.beganEncrypted(ctx, "SSE-KMS")
-					rec := part(w, id, copied, sseCAlgorithmHeader, "")
-					expectError(rec, 400, "InvalidArgument")
-					Expect(rec.Body.String()).To(ContainSubstring("Failed to retrieve the actual key, kms-keyid: kid"), "release %d, copied %t", rel, copied)
-				}
+			rel := cephlink.Release()
+			for _, copied := range []bool{false, true} {
+				w := newWriteWorld(ctx, rel)
+				id := w.beganEncrypted(ctx, "SSE-KMS")
+				rec := part(w, id, copied, sseCAlgorithmHeader, "")
+				expectError(rec, 400, "InvalidArgument")
+				Expect(rec.Body.String()).To(ContainSubstring("Failed to retrieve the actual key, kms-keyid: kid"), "release %d, copied %t", rel, copied)
 			}
 		})
 
@@ -741,28 +694,27 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 				expectError(rec, status, code)
 				Expect(w.parts(ctx, "k", id)).To(BeEmpty())
 			},
-			Entry("Tentacle, the copy-source algorithm sent empty", denc.Tentacle, []string{sseCCopyAlgorithm, ""}, 400, "InvalidEncryptionAlgorithmError"),
-			Entry("Tentacle, the request's own sent empty and not read: the copy-source one is missing", denc.Tentacle,
+			Entry("Tentacle, the copy-source algorithm sent empty", cephtest.On(denc.Tentacle), denc.Tentacle, []string{sseCCopyAlgorithm, ""}, 400, "InvalidEncryptionAlgorithmError"),
+			Entry("Tentacle, the request's own sent empty and not read: the copy-source one is missing", cephtest.On(denc.Tentacle), denc.Tentacle,
 				[]string{sseCAlgorithmHeader, ""}, 400, "InvalidArgument"),
-			Entry("Tentacle, neither sent", denc.Tentacle, nil, 400, "InvalidArgument"),
-			Entry("Squid, the request's own sent empty", denc.Squid, []string{sseCAlgorithmHeader, ""}, 400, "InvalidEncryptionAlgorithmError"),
-			Entry("Squid, the copy-source one sent empty and not read: the algorithm is missing", denc.Squid,
+			Entry("Tentacle, neither sent", cephtest.On(denc.Tentacle), denc.Tentacle, nil, 400, "InvalidArgument"),
+			Entry("Squid, the request's own sent empty", cephtest.On(denc.Squid), denc.Squid, []string{sseCAlgorithmHeader, ""}, 400, "InvalidEncryptionAlgorithmError"),
+			Entry("Squid, the copy-source one sent empty and not read: the algorithm is missing", cephtest.On(denc.Squid), denc.Squid,
 				[]string{sseCCopyAlgorithm, ""}, 400, "InvalidArgument"),
-			Entry("Squid, neither sent", denc.Squid, nil, 400, "InvalidArgument"),
+			Entry("Squid, neither sent", cephtest.On(denc.Squid), denc.Squid, nil, 400, "InvalidArgument"),
 		)
 
 		It("copies an unencrypted source whatever the copy-source headers say, sent empty", func(ctx SpecContext) {
-			for _, rel := range sseReleases {
-				w := newWriteWorld(ctx, rel)
-				id := w.initUpload(w.alice, "/plain/k")
-				rec := part(w, id, true, sseCCopyAlgorithm, "", sseCopyKeyHeader, "",
-					"X-Amz-Copy-Source-Server-Side-Encryption-Customer-Key-Md5", "")
-				Expect(rec.Code).To(Equal(200), "release %d: %s", rel, rec.Body.String())
-				Expect(w.parts(ctx, "k", id)).To(HaveLen(1), "release %d", rel)
-			}
+			rel := cephlink.Release()
+			w := newWriteWorld(ctx, rel)
+			id := w.initUpload(w.alice, "/plain/k")
+			rec := part(w, id, true, sseCCopyAlgorithm, "", sseCopyKeyHeader, "",
+				"X-Amz-Copy-Source-Server-Side-Encryption-Customer-Key-Md5", "")
+			Expect(rec.Code).To(Equal(200), "release %d: %s", rel, rec.Body.String())
+			Expect(w.parts(ctx, "k", id)).To(HaveLen(1), "release %d", rel)
 		})
 
-		It("keeps a copy-source header with a value 501", func(ctx SpecContext) {
+		It("keeps a copy-source header with a value 501", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 			w := newWriteWorld(ctx, denc.Tentacle)
 			id := w.initUpload(w.alice, "/plain/k")
 			expectError(part(w, id, true, sseCCopyAlgorithm, "AES256"), 501, "NotImplemented")
@@ -778,27 +730,26 @@ var _ = Describe("an encryption header sent empty on a write", func() {
 // Deny written to require encryption does not complete an upload in the
 // clear; a request with a value among its encryption names asks for
 // encryption and is refused 501 first (docs/differences.md).
-var _ = Describe("an encryption header sent empty on a CompleteMultipartUpload", func() {
+var _ = Describe("an encryption header sent empty on a CompleteMultipartUpload", cephtest.CheckCluster, func() {
 	complete := func(w *writeWorld, id, query string, hdr ...string) *httptest.ResponseRecorder {
 		return completePlain(w, op.RouteUnknown, id, query, hdr...)
 	}
 
 	DescribeTable("is refused or accepted by the rule, for an upload without a crypt mode, per release",
 		func(ctx SpecContext, c emptyEncryption) {
-			for _, rel := range sseReleases {
-				w := newWriteWorld(ctx, rel)
-				id := plainUploadWithPart(w)
-				rec := complete(w, id, "", c.hdr...)
-				if c.status == 200 {
-					Expect(rec.Code).To(Equal(200), "release %d: %s", rel, rec.Body.String())
-					Expect(w.stat(ctx, "k").Attrs).NotTo(HaveKey(meta.AttrCryptMode), "release %d", rel)
-					continue
-				}
-				expectError(rec, c.status, c.code)
-				Expect(rec.Body.String()).To(ContainSubstring(c.msg), "release %d", rel)
-				Expect(rec.Header()).NotTo(haveHeaderAnyCase("x-amz-server-side-encryption"), "release %d: a refusal echoes nothing", rel)
-				expectNotCompleted(ctx, w, id, rel)
+			rel := cephlink.Release()
+			w := newWriteWorld(ctx, rel)
+			id := plainUploadWithPart(w)
+			rec := complete(w, id, "", c.hdr...)
+			if c.status == 200 {
+				Expect(rec.Code).To(Equal(200), "release %d: %s", rel, rec.Body.String())
+				Expect(w.stat(ctx, "k").Attrs).NotTo(HaveKey(meta.AttrCryptMode), "release %d", rel)
+				return
 			}
+			expectError(rec, c.status, c.code)
+			Expect(rec.Body.String()).To(ContainSubstring(c.msg), "release %d", rel)
+			Expect(rec.Header()).NotTo(haveHeaderAnyCase("x-amz-server-side-encryption"), "release %d: a refusal echoes nothing", rel)
+			expectNotCompleted(ctx, w, id, rel)
 		},
 		Entry("x-amz-server-side-encryption", refused(emptySSEMsg, sseHeaderName, "")),
 		Entry("the KMS key id", refused(emptyKMSMsg, sseKMSKeyHeader, "")),
@@ -815,57 +766,54 @@ var _ = Describe("an encryption header sent empty on a CompleteMultipartUpload",
 	)
 
 	It("leaves a query parameter sent empty alone, as the policy's environment does not read the query for a completion", func(ctx SpecContext) {
-		for _, rel := range sseReleases {
-			w := newWriteWorld(ctx, rel)
-			id := plainUploadWithPart(w)
-			rec := complete(w, id, "x-amz-server-side-encryption=&x-amz-server-side-encryption-aws-kms-key-id=")
-			Expect(rec.Code).To(Equal(200), "release %d: %s", rel, rec.Body.String())
-		}
+		rel := cephlink.Release()
+		w := newWriteWorld(ctx, rel)
+		id := plainUploadWithPart(w)
+		rec := complete(w, id, "x-amz-server-side-encryption=&x-amz-server-side-encryption-aws-kms-key-id=")
+		Expect(rec.Code).To(Equal(200), "release %d: %s", rel, rec.Body.String())
 	})
 
 	It("answers a completion without the header 403 and with it empty 400, under a Null Deny on each key the release sets", func(ctx SpecContext) {
-		for _, rel := range sseReleases {
-			keys := map[string]string{
-				"s3:x-amz-server-side-encryption":                sseHeaderName,
-				"s3:x-amz-server-side-encryption-aws-kms-key-id": sseKMSKeyHeader,
-			}
-			if rel >= denc.Tentacle {
-				keys["s3:x-amz-server-side-encryption-customer-algorithm"] = sseCAlgorithmHeader
-			}
-			for key, header := range keys {
-				w := newWriteWorld(ctx, rel)
-				id := plainUploadWithPart(w)
-				w.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: []byte(`{"Version":"2012-10-17","Statement":[{"Effect":"Deny",` +
-					`"Principal":{"AWS":["arn:aws:iam:::user/alice"]},"Action":["s3:PutObject"],"Resource":["arn:aws:s3:::plain/*"],` +
-					`"Condition":{"Null":{"` + key + `":"true"}}}]}`)})
-				none := complete(w, id, "")
-				Expect(none.Code).To(Equal(403), "release %d, %s, no header: %s", rel, key, none.Body.String())
-				empty := complete(w, id, "", header, "")
-				Expect(empty.Code).To(Equal(400), "release %d, %s, empty header: %s", rel, key, empty.Body.String())
-				Expect(empty.Body.String()).To(ContainSubstring("<Code>InvalidArgument</Code>"), "release %d, %s", rel, key)
-				expectNotCompleted(ctx, w, id, rel)
-			}
+		rel := cephlink.Release()
+		keys := map[string]string{
+			"s3:x-amz-server-side-encryption":                sseHeaderName,
+			"s3:x-amz-server-side-encryption-aws-kms-key-id": sseKMSKeyHeader,
+		}
+		if rel >= denc.Tentacle {
+			keys["s3:x-amz-server-side-encryption-customer-algorithm"] = sseCAlgorithmHeader
+		}
+		for key, header := range keys {
+			w := newWriteWorld(ctx, rel)
+			id := plainUploadWithPart(w)
+			w.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: []byte(`{"Version":"2012-10-17","Statement":[{"Effect":"Deny",` +
+				`"Principal":{"AWS":["arn:aws:iam:::user/alice"]},"Action":["s3:PutObject"],"Resource":["arn:aws:s3:::plain/*"],` +
+				`"Condition":{"Null":{"` + key + `":"true"}}}]}`)})
+			none := complete(w, id, "")
+			Expect(none.Code).To(Equal(403), "release %d, %s, no header: %s", rel, key, none.Body.String())
+			empty := complete(w, id, "", header, "")
+			Expect(empty.Code).To(Equal(400), "release %d, %s, empty header: %s", rel, key, empty.Body.String())
+			Expect(empty.Body.String()).To(ContainSubstring("<Code>InvalidArgument</Code>"), "release %d, %s", rel, key)
+			expectNotCompleted(ctx, w, id, rel)
 		}
 	})
 
 	It("keeps an SSE-C upload's own answer to an algorithm sent empty, and refuses a header sent empty once its decision passes", func(ctx SpecContext) {
-		for _, rel := range sseReleases {
-			w := newWriteWorld(ctx, rel)
-			id := w.beganEncrypted(ctx, "SSE-C-AES256")
-			up, err := w.upload(ctx, "k", id)
-			Expect(err).NotTo(HaveOccurred())
-			_, err = w.store.PutPart(ctx, up, 1, strings.NewReader("x"), op.PutParams{Size: 1})
-			Expect(err).NotTo(HaveOccurred())
-			rec := complete(w, id, "", sseCAlgorithmHeader, "")
-			expectError(rec, 400, "InvalidEncryptionAlgorithmError")
-			rec = complete(w, id, "", sseKMSKeyHeader, "")
-			expectError(rec, 400, "InvalidArgument")
-			Expect(rec.Body.String()).To(ContainSubstring(emptyKMSMsg), "release %d", rel)
-			Expect(w.stat(ctx, "k").Exists).To(BeFalse(), "release %d", rel)
-		}
+		rel := cephlink.Release()
+		w := newWriteWorld(ctx, rel)
+		id := w.beganEncrypted(ctx, "SSE-C-AES256")
+		up, err := w.upload(ctx, "k", id)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = w.store.PutPart(ctx, up, 1, strings.NewReader("x"), op.PutParams{Size: 1})
+		Expect(err).NotTo(HaveOccurred())
+		rec := complete(w, id, "", sseCAlgorithmHeader, "")
+		expectError(rec, 400, "InvalidEncryptionAlgorithmError")
+		rec = complete(w, id, "", sseKMSKeyHeader, "")
+		expectError(rec, 400, "InvalidArgument")
+		Expect(rec.Body.String()).To(ContainSubstring(emptyKMSMsg), "release %d", rel)
+		Expect(w.stat(ctx, "k").Exists).To(BeFalse(), "release %d", rel)
 	})
 
-	It("echoes nothing when it refuses a completion of an SSE-S3 upload on Tentacle", func(ctx SpecContext) {
+	It("echoes nothing when it refuses a completion of an SSE-S3 upload on Tentacle", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 		w := newWriteWorld(ctx, denc.Tentacle)
 		id := w.beganEncrypted(ctx, "AES256")
 		up, err := w.upload(ctx, "k", id)

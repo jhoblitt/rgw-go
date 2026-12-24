@@ -41,6 +41,7 @@ type storeConfig struct {
 	Release   denc.Release
 	ZoneGroup meta.ZoneGroup
 	Period    meta.Period
+	Params    meta.ZoneParams
 	// Now is the store's clock; nil is the real one.
 	Now func() time.Time
 }

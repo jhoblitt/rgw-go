@@ -29,7 +29,7 @@ func init() {
 	newSite = func(ctx context.Context, cfg storeConfig) testStore {
 		GinkgoHelper()
 		Expect(cfg.Release).To(Equal(cephlink.Release()), "a store of another release than the cluster's: label the spec with its release")
-		c := cephsite.Config{ZoneGroup: cfg.ZoneGroup, Period: cfg.Period, Now: cfg.Now}
+		c := cephsite.Config{ZoneGroup: cfg.ZoneGroup, Period: cfg.Period, Params: cfg.Params, Now: cfg.Now}
 		if c.Period.ID != "" {
 			c.Realm = meta.Realm{ID: "realm-1", Name: "realm"} // without one, a gateway reads no period
 		}

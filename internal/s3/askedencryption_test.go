@@ -465,13 +465,16 @@ func serveCryptRows(ctx context.Context, worlds int, rows []cryptRow) {
 	wg.Wait()
 }
 
-// removeNew removes what a write of askingWrites stored.
+// removeNew removes what a write of askingWrites or followingWrites stored,
+// and the upload of the latter.
 func (w *writeWorld) removeNew(ctx context.Context) {
 	GinkgoHelper()
 	for _, up := range w.uploads(ctx) {
-		Expect(w.send(w.alice, http.MethodDelete, "/plain/new?uploadId="+up.ID, "").Code).To(Equal(http.StatusNoContent))
+		Expect(w.send(w.alice, http.MethodDelete, "/plain/"+up.Key.Name+"?uploadId="+up.ID, "").Code).To(Equal(http.StatusNoContent))
 	}
-	Expect(w.send(w.alice, http.MethodDelete, "/plain/new", "").Code).To(Equal(http.StatusNoContent))
+	for _, key := range []string{"new", "dst"} {
+		Expect(w.send(w.alice, http.MethodDelete, "/plain/"+key, "").Code).To(Equal(http.StatusNoContent))
+	}
 }
 
 // expectAnswer checks rec against want, what a refusal left in plain, and
