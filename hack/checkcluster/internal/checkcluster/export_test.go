@@ -52,11 +52,12 @@ func Judge(fsid, version, harness string, f Facts) (Health, error) {
 }
 
 // Share runs make cluster-shared in the checkout root, with look for the
-// health check and drain for how long the runs on a broken cluster have.
-func Share(ctx context.Context, root string, replace bool, drain time.Duration, look func() Health) error {
+// health check, drain for how long the runs on a broken cluster have, and
+// limit for how long its removal has.
+func Share(ctx context.Context, root string, replace bool, drain, limit time.Duration, look func() Health) error {
 	return sharer{
 		root: root, release: "squid", suffix: sharedSuffix, stdout: io.Discard, stderr: io.Discard, replace: replace,
-		pause: time.Millisecond, drain: drain,
+		pause: time.Millisecond, drain: drain, limit: limit,
 		look: func(context.Context, site) (health, time.Duration) {
 			h := look()
 			return health{other: h.Other, broken: h.Broken}, h.Age

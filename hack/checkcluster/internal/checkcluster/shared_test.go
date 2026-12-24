@@ -23,6 +23,7 @@ type cluster struct {
 	checkcluster.Health
 	root, trace string
 	locks       checkcluster.Locks
+	limit       time.Duration // the removal's
 }
 
 // newCluster is a sound one, to which attach.sh is the shell code attach.
@@ -30,7 +31,7 @@ func newCluster(attach string) *cluster {
 	GinkgoHelper()
 	run := GinkgoT().TempDir()
 	GinkgoT().Setenv("XDG_RUNTIME_DIR", run)
-	c := &cluster{root: GinkgoT().TempDir(), locks: checkcluster.NewLocks(run)}
+	c := &cluster{root: GinkgoT().TempDir(), locks: checkcluster.NewLocks(run), limit: time.Minute}
 	c.trace = filepath.Join(c.root, "trace")
 	dir := filepath.Join(c.root, "hack", "rooket")
 	Expect(os.MkdirAll(dir, 0o755)).To(Succeed())
@@ -43,7 +44,8 @@ func newCluster(attach string) *cluster {
 done
 [ "$RGW_GO_SHARED_DOWN" = true ] || echo refused >>trace
 echo down >>trace`,
-		"up.sh": "echo up >>trace\ntouch started",
+		"up.sh":    "echo up >>trace\ntouch started",
+		"nodes.sh": "echo c-worker Stopping\necho c-control-plane Up",
 	} {
 		c.script(name, body)
 	}
@@ -59,12 +61,24 @@ func (c *cluster) script(name, body string) {
 
 // share runs make cluster-shared. The cluster it starts is sound.
 func (c *cluster) share(ctx context.Context, replace bool, drain time.Duration) error {
-	return checkcluster.Share(ctx, c.root, replace, drain, func() checkcluster.Health {
+	return checkcluster.Share(ctx, c.root, replace, drain, c.limit, func() checkcluster.Health {
 		if _, err := os.Stat(filepath.Join(c.root, "started")); err == nil {
 			return checkcluster.Health{}
 		}
 		return c.Health
 	})
+}
+
+// removedByOthers has down.sh wait while the cluster is removed outside its
+// process group, as podman does while root's service removes the nodes. In
+// the service's place is the spec, which calls removed at the end of it.
+func (c *cluster) removedByOthers() (removed func()) {
+	GinkgoHelper()
+	c.script("down.sh", "echo down >>trace\nfor i in {1..3000}; do [ ! -e removed ] || exit 0; sleep 0.02; done")
+	return func() {
+		GinkgoHelper()
+		Expect(os.WriteFile(filepath.Join(c.root, "removed"), nil, 0o600)).To(Succeed())
+	}
 }
 
 // calls are the scripts run so far.
@@ -210,18 +224,87 @@ var _ = Describe("make cluster-shared", func() {
 		Expect(c.calls()).To(Equal([]string{"attach", "attach", "down", "up"}))
 	})
 
-	It("ends only once the take-down has, when it is interrupted in the middle of one", func(ctx SpecContext) {
+	It("keeps the slots until others have removed the cluster, though it is interrupted, and then starts none", func(ctx SpecContext) {
 		c := newCluster("")
 		c.Broken = errBroken
-		c.script("down.sh", `(trap "" TERM; echo down >>trace; sleep 1; echo gone >>trace) >/dev/null 2>&1 & wait`)
+		removed := c.removedByOthers()
 		ended, end := context.WithCancel(ctx)
 		shared := make(chan error)
 		go func() { shared <- c.share(ended, false, short) }()
 		Eventually(c.calls).Should(ContainElement("down"))
 		end()
+		Consistently(func(g Gomega) {
+			g.Expect(shared).NotTo(Receive())
+			g.Expect(c.locks.Idle()).To(BeNil())
+		}).WithTimeout(time.Second).Should(Succeed())
+		removed()
 		Eventually(shared).WithTimeout(10 * time.Second).Should(Receive(MatchError(context.Canceled)))
-		Expect(c.calls()).To(Equal([]string{"attach", "attach", "down", "gone"}))
+		Expect(c.calls()).To(Equal([]string{"attach", "attach", "down"}))
 		c.run(ctx, checkcluster.Slots)()
+	})
+
+	It("leaves the slots to a removal that takes too long, starts no cluster, and says what still stands", func(ctx SpecContext) {
+		c := newCluster("")
+		c.Broken, c.limit = errBroken, short
+		removed := c.removedByOthers()
+		Expect(c.share(ctx, false, short)).To(MatchError(And(
+			ContainSubstring("c-worker Stopping, c-control-plane Up"), ContainSubstring("no run gets a slot"))))
+		Expect(c.calls()).To(Equal([]string{"attach", "attach", "down"}))
+		for i := range checkcluster.Slots {
+			name, err := os.ReadFile(filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), "rgw-go-check.c.slot"+strconv.Itoa(i)))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(string(name)).To(MatchRegexp(`^the removal of c, process group \d+$`))
+		}
+		Expect(c.locks.Idle()).To(BeNil())
+		// The next one waits for it as for a run.
+		Expect(c.share(ctx, false, short)).To(MatchError(ContainSubstring("the removal of c, process group")))
+		removed()
+		Eventually(func(g Gomega) {
+			free, err := c.locks.Idle()
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(free).NotTo(BeNil())
+			free()
+		}).WithTimeout(10 * time.Second).Should(Succeed())
+	})
+
+	It("says what still stands when the removal fails, and starts no cluster", func(ctx SpecContext) {
+		c := newCluster("")
+		c.Broken = errBroken
+		c.script("down.sh", "echo down >>trace\nexit 1")
+		Expect(c.share(ctx, false, short)).To(MatchError(ContainSubstring("c-worker Stopping, c-control-plane Up")))
+		Expect(c.calls()).To(Equal([]string{"attach", "attach", "down"}))
+		c.run(ctx, checkcluster.Slots)()
+	})
+
+	It("removes no cluster once it is interrupted", func(ctx SpecContext) {
+		c := newCluster("")
+		ended, end := context.WithCancel(ctx)
+		defer end()
+		Expect(checkcluster.Share(ended, c.root, true, long, long, func() checkcluster.Health {
+			free, err := c.locks.Idle()
+			Expect(err).NotTo(HaveOccurred())
+			if free == nil {
+				end() // It has the slots, and removes the cluster next.
+			} else {
+				free()
+			}
+			return checkcluster.Health{}
+		})).To(MatchError(context.Canceled))
+		Expect(ended.Err()).To(HaveOccurred())
+		Expect(c.calls()).To(BeEmpty())
+	})
+
+	It("ends only once all that the start has begun does, when it is interrupted", func(ctx SpecContext) {
+		c := newCluster("")
+		c.Broken = errBroken
+		c.script("up.sh", `(trap "" TERM; echo up >>trace; sleep 1; echo over >>trace) >/dev/null 2>&1 & wait`)
+		ended, end := context.WithCancel(ctx)
+		shared := make(chan error)
+		go func() { shared <- c.share(ended, false, short) }()
+		Eventually(c.calls).Should(ContainElement("up"))
+		end()
+		Eventually(shared).WithTimeout(10 * time.Second).Should(Receive(MatchError(context.Canceled)))
+		Expect(c.calls()).To(Equal([]string{"attach", "attach", "down", "up", "over"}))
 	})
 
 	It("leaves the slots to a take-down that outlives it, and none to what the start leaves running", func(ctx SpecContext) {

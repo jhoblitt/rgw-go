@@ -26,8 +26,11 @@ const (
 	// attachLimit bounds the reading of a cluster's client config, which a
 	// dead cluster never answers.
 	attachLimit = time.Minute
-	// startLimit bounds a cluster's removal and its start.
+	// startLimit bounds a cluster's start.
 	startLimit = 40 * time.Minute
+	// removalLimit is how long a cluster's removal, a minute's work, is waited
+	// for.
+	removalLimit = 10 * time.Minute
 	// soundTries is how often a running cluster fails the health check,
 	// soundPause apart, before it counts as broken.
 	soundTries = 3
@@ -81,9 +84,10 @@ type sharer struct {
 	// look is the health check of the cluster the checkout is attached to, and
 	// that cluster's age.
 	look func(ctx context.Context, st site) (health, time.Duration)
-	// pause is between two tries at a cluster, and drain is how long one that
-	// is broken waits for the runs on it to end.
-	pause, drain time.Duration
+	// pause is between two tries at a cluster, drain is how long one that is
+	// broken waits for the runs on it to end, and limit is how long its
+	// removal is waited for.
+	pause, drain, limit time.Duration
 }
 
 // found is what there is under the shared cluster's name.
@@ -145,7 +149,11 @@ func (s sharer) share(ctx context.Context) error {
 		return s.ready(st)
 	}
 	slog.InfoContext(ctx, "starting the shared cluster", name, slog.String("reason", why))
-	err = s.restart(ctx, slots)
+	err = s.remove(ctx, st, slots)
+	if err != nil {
+		return err
+	}
+	err = s.up(ctx)
 	if err != nil {
 		return err
 	}
@@ -276,24 +284,66 @@ func look(ctx context.Context, st site) (health, time.Duration) {
 	return h, age
 }
 
-// restart removes what there is of the cluster and starts it anew. The
-// removal has the cluster's slots too, and so holds them until it is over
-// even if this process is killed. The start has not: what it leaves running
+// remove removes what there is of the cluster. The removal has the cluster's
+// slots too, and so holds them until it is over even if this process is
+// killed. An interruption waits for it: root's podman service removes the
+// nodes, and goes on when the scripts that asked it to are gone. A removal
+// that outlasts s.limit is left to end by itself, with the slots.
+func (s sharer) remove(ctx context.Context, st site, slots []*os.File) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("the shared cluster %s was left alone: %w", st.Name, err)
+	}
+	cmd := s.command(context.WithoutCancel(ctx), s.path("down.sh"), s.release)
+	cmd.Stdout, cmd.ExtraFiles = s.stdout, slots
+	cmd.Env = append(cmd.Env, "RGW_GO_SHARED_DOWN=true")
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("removing the shared cluster %s: %w", st.Name, err)
+	}
+	defer context.AfterFunc(ctx, func() {
+		slog.InfoContext(ctx, "interrupted: waiting for the removal of the shared cluster to end", slog.String("cluster", st.Name))
+	})()
+	ended := make(chan error, 1)
+	go func() { ended <- cmd.Wait() }()
+	select {
+	case err := <-ended:
+		if err != nil {
+			return fmt.Errorf("removing the shared cluster %s: %w. Its nodes: %s", st.Name, err, s.nodes(ctx))
+		}
+		return nil
+	case <-time.After(s.limit):
+	}
+	who := fmt.Sprintf("the removal of %s, process group %d", st.Name, cmd.Process.Pid)
+	return errors.Join(fmt.Errorf("%s, is not over after %s and goes on. Until it ends no run gets a slot of the cluster, and none is "+
+		"started in its place. Its nodes: %s", who, s.limit, s.nodes(ctx)), handOver(slots, who))
+}
+
+// nodes says which of the cluster's nodes there are.
+func (s sharer) nodes(ctx context.Context) string {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), attachLimit)
+	defer cancel()
+	out, err := s.command(ctx, s.path("nodes.sh"), s.release).Output()
+	if err != nil {
+		return fmt.Sprintf("unknown, as they could not be listed (%v)", err)
+	}
+	if len(out) == 0 {
+		return "none"
+	}
+	return strings.Join(strings.Split(strings.TrimSpace(string(out)), "\n"), ", ")
+}
+
+// up starts the cluster. It has none of the slots: what it leaves running
 // would never let them go.
-func (s sharer) restart(ctx context.Context, slots []*os.File) error {
+func (s sharer) up(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, startLimit)
 	defer cancel()
 	up := []string{s.path("up.sh"), s.release}
 	if len(s.start) > 0 {
 		up = append(append(append([]string{}, s.start...), s.suffix, s.release), up...)
 	}
-	down := s.command(ctx, s.path("down.sh"), s.release)
-	down.Env, down.ExtraFiles = append(down.Env, "RGW_GO_SHARED_DOWN=true"), slots
-	for _, cmd := range []*exec.Cmd{down, s.command(ctx, up...)} {
-		cmd.Stdout = s.stdout
-		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("%s: %w", strings.Join(cmd.Args, " "), errors.Join(err, ctx.Err()))
-		}
+	cmd := s.command(ctx, up...)
+	cmd.Stdout = s.stdout
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("%s: %w", strings.Join(cmd.Args, " "), errors.Join(err, ctx.Err()))
 	}
 	return nil
 }

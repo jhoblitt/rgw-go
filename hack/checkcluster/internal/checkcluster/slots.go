@@ -137,13 +137,31 @@ func (l locks) free(held []*os.File, n int) ([]*os.File, error) {
 			continue
 		}
 		held = append(held, f)
-		// A killed run leaves its name behind.
-		_, err = f.WriteAt([]byte(holder()), 0)
-		if err = errors.Join(f.Truncate(int64(len(holder()))), err); err != nil {
-			return held, fmt.Errorf("naming the holder of a slot: %w", err)
+		err = sign(f, holder())
+		if err != nil {
+			return held, err
 		}
 	}
 	return held, nil
+}
+
+// sign names who holds a slot, over whom a killed run left there.
+func sign(f *os.File, who string) error {
+	_, err := f.WriteAt([]byte(who), 0)
+	if err = errors.Join(f.Truncate(int64(len(who))), err); err != nil {
+		return fmt.Errorf("naming the holder of a slot: %w", err)
+	}
+	return nil
+}
+
+// handOver leaves the slots held to a child that has them too, which is who.
+// letGo has nothing left to do for them.
+func handOver(held []*os.File, who string) error {
+	var errs []error
+	for _, f := range held {
+		errs = append(errs, sign(f, who), f.Close())
+	}
+	return errors.Join(errs...)
 }
 
 // letGo lets go of the slots held. One that a child has too stays held until

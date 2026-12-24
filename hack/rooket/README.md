@@ -130,7 +130,7 @@ writes the same data and manifest again.
 | `squid/`, `tentacle/` | rooket configuration homes, recorded with the cluster: the `host-network` profile and the chart values |
 | `up.sh` | `rooket up --wait`, then checks every Ceph pod runs the pinned image, creates the `rgw-go-test` pool the integration specs use, runs `rooket ceph-config`, and checks the host reaches the radosgw |
 | `populate.sh` | writes the data set through the radosgw and records it in `manifest.json` |
-| `attach.sh`, `pins.sh` | `attach.sh <release>` writes the client config of a running cluster to `out/`, for `make cluster-shared`; `pins.sh <release>` prints what the checkout pins for a cluster, for `hack/checkcluster` |
+| `attach.sh`, `pins.sh`, `nodes.sh` | `attach.sh <release>` writes the client config of a running cluster to `out/`, for `make cluster-shared`; `pins.sh <release>` prints what the checkout pins for a cluster, and `nodes.sh <release>` the containers there are of it, for `hack/checkcluster` |
 | `down.sh` | stops the release's rgw-go, then `rooket down --delete-disks`, and removes `out/<release>/`, even when rooket fails |
 | `diag.sh` | collects pod logs, Rook status and Ceph's view for CI, with no admin keyring or S3 secret key, each call bounded by a timeout |
 | `admin.sh`, `endpoint.sh` | `admin.sh <release> <args...>` runs `radosgw-admin` in the toolbox on the site `manifest.json` records and `endpoint.sh <release>` prints the radosgw's URL, for the integration specs (`internal/testutil/cephtest`) |
@@ -185,6 +185,11 @@ first, and the runs that come meanwhile wait behind it:
 - A cluster a day old is replaced when no run is on it, and used otherwise.
 - `REPLACE=true` starts a new cluster for everybody, whatever state the old
   one is in. It waits as long as the runs on it take.
+
+An interrupt does not stop a removal, as root's podman service would go on
+with it: `make cluster-shared` waits until the cluster is gone, and starts
+none. A removal that takes over ten minutes goes on by itself and keeps the
+slots, and `make cluster-shared` fails and names the nodes that still stand.
 
 It changes nothing, and says why, when a pin or a chart value differs between
 the checkout and the cluster, the Ceph version included, and when the cluster

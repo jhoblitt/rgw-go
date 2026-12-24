@@ -139,6 +139,14 @@ var _ = Describe("refuse_other_cluster", func() {
 		Entry("for make cluster-shared", false, "rgw-go-squid-shared down --delete-disks", "RGW_GO_SHARED_DOWN=true"),
 	)
 
+	It("has nodes.sh list the containers of its cluster, those that stop too", func(ctx SpecContext) {
+		engine := filepath.Join(GinkgoT().TempDir(), "engine")
+		Expect(os.WriteFile(engine, []byte("#!/bin/bash\nprintf '%s\\n' \"$@\"\n"), 0o700)).To(Succeed()) //nolint:gosec // it must run
+		stdout, stderr, err := runScript(ctx, append(os.Environ(), "ROOKET_ENGINE="+engine, "RGW_GO_CLUSTER=shared"), "nodes.sh", "squid")
+		Expect(err).NotTo(HaveOccurred(), stderr)
+		Expect(strings.Split(stdout, "\n")).To(ContainElements("ps", "--all", "label=io.x-k8s.kind.cluster=rgw-go-squid-shared"))
+	})
+
 	It("knows the cluster of an up.sh that failed, and keeps what out/ held", func(ctx SpecContext) {
 		dir := GinkgoT().TempDir()
 		values := filepath.Join("squid", "values", "rook-ceph-cluster.yaml")
