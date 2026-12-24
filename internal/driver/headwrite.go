@@ -523,12 +523,17 @@ func (s *Store) holdsWrite(st *op.ObjectState, hw *headWrite) bool {
 // completedUpload reports whether hw is a multipart completion and st, a key's
 // head as read, the head another completion of the same upload wrote: it
 // names the parts hw names, and a pass over it would queue them for the GC.
-// The ETag does not tell it from an older object of the same parts' bytes.
-func (s *Store) completedUpload(st *op.ObjectState, hw *headWrite) bool {
-	return hw.completeMultipart && s.namesData(st, hw)
+// The ETag does not tell it from an older object of the same parts' bytes. The
+// manifest is read as stored, since st.Manifest is what set_head made of it.
+func (*Store) completedUpload(st *op.ObjectState, hw *headWrite) bool {
+	if !hw.completeMultipart || hw.manifest == nil {
+		return false
+	}
+	stored, err := decodeAttr(st.Attrs[meta.AttrManifest], meta.DecodeManifest)
+	return err == nil && hw.manifest.SameParts(stored)
 }
 
-// namesData reports whether st's manifest is the one hw writes.
+// namesData reports whether st's manifest is, byte for byte, the one hw writes.
 func (s *Store) namesData(st *op.ObjectState, hw *headWrite) bool {
 	return hw.manifest != nil && bytes.Equal(st.Attrs[meta.AttrManifest], encodeAt(*hw.manifest, s.release))
 }

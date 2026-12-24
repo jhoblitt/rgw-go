@@ -7,6 +7,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 )
 
@@ -89,6 +90,65 @@ var _ = Describe("part manifests", func() {
 		Expect(stripes[2].OID()).To(Equal("m1__multipart_k.RANDOMRANDOMRANDOMRANDOMRANDOM12.2"), "the override prefix names part 2's objects")
 		Expect(p1.Rules[0].PartSize).To(BeZero(), "the first part's rules are copied, not shared")
 	})
+	It("leaves the first part's head placement rule out, as RGWObjManifest's operator= does", func() {
+		m := meta.NewManifest()
+		for n := range uint32(2) {
+			p := meta.NewPartManifest(partTarget, partRule, meta.PlacementRule{StorageClass: "COLD"}, "k.2~id", n+1, 4<<20)
+			p.SetObjSize(5 << 20)
+			Expect(m.Append(p)).To(Succeed())
+		}
+		Expect(m.HeadPlacementRule).To(BeZero())
+		Expect(m.TailPlacement.PlacementRule).To(Equal(meta.PlacementRule{Name: partRule.Name, StorageClass: "COLD"}))
+	})
+	DescribeTable("tells the manifests of two completed uploads apart by all but the head's placement rule",
+		func(change func(m *meta.Manifest), same bool) {
+			completed := func() meta.Manifest {
+				m := meta.NewManifest()
+				for n, size := range []uint64{5 << 20, 1 << 20} {
+					p := meta.NewPartManifest(partTarget, partRule, meta.PlacementRule{}, "k.2~id", uint32(n+1), 4<<20)
+					p.SetObjSize(size)
+					Expect(m.Append(p)).To(Succeed())
+				}
+				return m
+			}
+			for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
+				other := completed()
+				change(&other)
+				e := denc.NewEncoder()
+				other.Encode(e, rel)
+				stored := decodeWhole(e.Bytes(), meta.DecodeManifest)
+				Expect(completed().SameParts(stored)).To(Equal(same), "stored by a gateway of %v", rel)
+				Expect(stored.SameParts(completed())).To(Equal(same), "stored by a gateway of %v", rel)
+				Expect(stored.HeadPlacementRule).To(Equal(other.HeadPlacementRule), "left as it was")
+			}
+		},
+		Entry("the same", func(*meta.Manifest) {}, true),
+		Entry("the head's placement rule", func(m *meta.Manifest) { m.HeadPlacementRule = partRule }, true),
+		Entry("the prefix, another upload's", func(m *meta.Manifest) { m.Prefix = "k.2~ie" }, false),
+		Entry("a rule's prefix, of a part sent again", func(m *meta.Manifest) {
+			r := m.Rules[5<<20]
+			r.OverridePrefix = "k.again"
+			m.Rules[5<<20] = r
+		}, false),
+		Entry("a rule's part number", func(m *meta.Manifest) {
+			r := m.Rules[5<<20]
+			r.StartPartNum = 3
+			m.Rules[5<<20] = r
+		}, false),
+		Entry("a rule less", func(m *meta.Manifest) { delete(m.Rules, 5<<20) }, false),
+		Entry("the size", func(m *meta.Manifest) { m.ObjSize++ }, false),
+		Entry("the head's size", func(m *meta.Manifest) { m.HeadSize++ }, false),
+		Entry("the head's greatest size", func(m *meta.Manifest) { m.MaxHeadSize++ }, false),
+		Entry("the key", func(m *meta.Manifest) { m.Obj.Key.Name = "l" }, false),
+		Entry("the bucket", func(m *meta.Manifest) { m.Obj.Bucket.ID = "other" }, false),
+		Entry("the tail's bucket", func(m *meta.Manifest) { m.TailPlacement.Bucket.ID = "other" }, false),
+		Entry("the tail's placement rule", func(m *meta.Manifest) { m.TailPlacement.PlacementRule.StorageClass = "COLD" }, false),
+		Entry("the tail's instance", func(m *meta.Manifest) { m.TailInstance = "other" }, false),
+		Entry("an explicit form", func(m *meta.Manifest) { m.ExplicitObjs = true }, false),
+		Entry("a piece of the explicit form", func(m *meta.Manifest) { m.Objs = map[uint64]meta.ManifestPart{0: {Size: 1}} }, false),
+		Entry("the tier's type", func(m *meta.Manifest) { m.TierType = meta.TierTypeCloudS3 }, false),
+		Entry("the tier", func(m *meta.Manifest) { m.TierConfig.Name = "cloud" }, false),
+	)
 	It("starts a new rule where a part number is skipped", func() {
 		var m meta.Manifest
 		for _, n := range []uint32{1, 3} {

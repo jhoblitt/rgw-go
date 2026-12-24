@@ -16129,11 +16129,20 @@ does the following.
   then queues that head's tails, the same parts, for the GC. radosgw main
   has the same window, as at 8aa24c51928. rgw-go looks for that head again
   in the read its head write is guarded on, and writes nothing over it.
-  - **Known gap, until plan task WP-57:** rgw-go does not know the head a
-    radosgw's completion wrote, whose manifest has no placement rule for the
-    head. When its own completion stalled past the lock, on a host whose clock
-    stood still too, it writes over that head, finds the upload gone and removes
-    it: the object the radosgw answered 200 for is lost.
+  - It knows that head, a radosgw's or an rgw-go's, by its manifest: every field
+    but the head's placement rule is what it would store itself. That rule
+    places none of a multipart object's data. radosgw leaves it out when it
+    copies the first part's manifest into the object's
+    ([rgw_obj_manifest.h:229-243](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_obj_manifest.h#L229-L243),
+    [rgw_obj_manifest.h:229-243](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_obj_manifest.h#L229-L243)),
+    and so does rgw-go. Objects an earlier rgw-go completed have it, and keep it.
+- **A part's record names the head's placement rule.** radosgw copies a part's
+  manifest into its record on the meta object
+  ([rgw_putobj_processor.cc:549](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_putobj_processor.cc#L549),
+  [rgw_putobj_processor.cc:588](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_putobj_processor.cc#L588)),
+  and the copy leaves the head's placement rule out. rgw-go's record has the
+  bucket's rule there. The rest of the manifest is the same, and the rule
+  decides nothing for a part, whose data the tail's rule places.
 - **CompleteMultipartUpload checks its lock again once its head is
   written.** A completion can stall after it renewed its lock, on a paused
   host or a placement group that blocks, until the lock lapses. An abort then
