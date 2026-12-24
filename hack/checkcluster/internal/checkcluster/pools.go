@@ -142,7 +142,12 @@ func (c *cluster) sweep(ctx context.Context, l locks, now time.Time) (swept []st
 		if lease == nil {
 			continue
 		}
-		err = errors.Join(c.remove(ctx, left), os.Remove(lease.Name()), lease.Close())
+		removed := c.remove(ctx, left)
+		err = os.Remove(lease.Name())
+		if errors.Is(err, os.ErrNotExist) {
+			err = nil // Another sweep, or the run's own end, was a moment ahead.
+		}
+		err = errors.Join(removed, err, lease.Close())
 		if err != nil {
 			return swept, fmt.Errorf("removing %s: %w", run, err)
 		}
