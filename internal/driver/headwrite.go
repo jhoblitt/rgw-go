@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/cls/rgw"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/objectlock"
@@ -77,6 +78,8 @@ type headWrite struct {
 	oid, loc string
 	// category is the index entry's; 0 is Main.
 	category uint8
+	// owner is the index entry's; nil is the ACL's, as entryOwner reads it.
+	owner *acl.Owner
 	// completeMultipart adds no bytes to the quota cache, which the parts
 	// already added
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rados.cc#L3359-L3366;
@@ -161,6 +164,8 @@ func (s *Store) now() time.Time { return s.sysobj.now() }
 // entry then names the object's owner, as Amazon S3's listing does, where
 // radosgw's names the requester until its next set_attrs (docs/differences.md,
 // "rgw-go stores and enforces ownership controls a floor radosgw ignores").
+// An upload's meta object is the one head whose entry names the requester
+// here too (CreateUpload).
 func entryOwner(attrs map[string][]byte) (id, displayName string) {
 	o, err := policyOwner(attrs[meta.AttrACL])
 	if err != nil {
@@ -709,6 +714,9 @@ func (s *Store) doWriteMeta(ctx context.Context, hw *headWrite, x *indexOp, st, 
 		s.completeAtomicModification(ctx, hw.rec, hw.key, st)
 	}
 	owner, display := entryOwner(attrs)
+	if hw.owner != nil {
+		owner, display = hw.owner.ID, hw.owner.DisplayName
+	}
 	ver := rgw.EntryVer{Pool: ref.pool.ID(), Epoch: epoch}
 	m := rgw.DirEntryMeta{
 		Category: cmp.Or(hw.category, rgw.CategoryMain), Size: hw.size, AccountedSize: hw.accountedSize, Mtime: mtime,

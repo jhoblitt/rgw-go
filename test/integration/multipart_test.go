@@ -1012,4 +1012,111 @@ var _ = Describe("the multipart oracle against radosgw and radosgw-admin", Order
 			}
 		}
 	})
+
+	// Each upload rgw-go begins has a twin that the same requester begins
+	// through radosgw, which has no object ownership.
+	DescribeTable("9: lists an upload the bucket's owner is to own under its initiator, through both gateways",
+		func(ctx SpecContext, key string, from uploader, own acl.Ownership, canned s3types.ObjectCannedACL) {
+			begin, initiator := from(ctx)
+			_, err := viaRGW.PutBucketPolicy(ctx, &awss3.PutBucketPolicyInput{Bucket: aws.String(mpBucket), Policy: aws.String(
+				`{"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": "*", "Action": ["s3:PutObject", "s3:PutObjectAcl", "s3:ListMultipartUploadParts"], ` +
+					`"Resource": "arn:aws:s3:::` + mpBucket + `/*"}]}`)})
+			Expect(err).NotTo(HaveOccurred(), "PutBucketPolicy through radosgw")
+			Expect(store.PutBucketAttrs(ctx, freshBucket(ctx, rec), map[string][]byte{acl.AttrOwnershipControls: encodeAt(own)}, nil)).
+				To(Succeed(), "storing %s", own)
+			DeferCleanup(func(ctx context.Context) {
+				Expect(store.PutBucketAttrs(ctx, freshBucket(ctx, rec), nil, []string{acl.AttrOwnershipControls})).To(Succeed(), "removing the setting")
+			})
+
+			ids := map[string]string{}
+			for name, url := range map[string]string{key: rgwgo.url, key + "-radosgw": endpoint} {
+				out, cerr := begin(url).CreateMultipartUpload(ctx, &awss3.CreateMultipartUploadInput{
+					Bucket: aws.String(mpBucket), Key: aws.String(name), ACL: canned,
+				})
+				Expect(cerr).NotTo(HaveOccurred(), "CreateMultipartUpload %s", name)
+				ids[name] = aws.ToString(out.UploadId)
+			}
+
+			// radosgw answers before its index operation completes, and rgw-go
+			// lists a pending entry as it is, without its owner
+			// (docs/differences.md, "A pending multipart upload's index entry
+			// is not reconciled by a listing").
+			Eventually(func(g Gomega) {
+				out, lerr := viaGo.ListMultipartUploads(ctx, &awss3.ListMultipartUploadsInput{Bucket: aws.String(mpBucket)})
+				g.Expect(lerr).NotTo(HaveOccurred(), "ListMultipartUploads through rgw-go")
+				listed := map[string]string{}
+				for _, u := range out.Uploads {
+					listed[aws.ToString(u.UploadId)] = aws.ToString(u.Initiator.ID)
+				}
+				for name, id := range ids {
+					g.Expect(listed).To(HaveKeyWithValue(id, Not(BeEmpty())), "%s's initiator", name)
+				}
+			}).WithTimeout(20*time.Second).WithPolling(100*time.Millisecond).Should(Succeed(), "both index entries complete")
+
+			expectSameListing(ctx, rgwgo.url, "ListMultipartUploads", "/"+mpBucket+"?uploads")
+			for who, c := range map[string]*awss3.Client{"rgw-go": viaGo, "radosgw": viaRGW} {
+				for name, id := range ids {
+					u := listedUpload(ctx, c, id)
+					Expect(acl.Owner{ID: aws.ToString(u.Initiator.ID), DisplayName: aws.ToString(u.Initiator.DisplayName)}).
+						To(Equal(initiator), "%s's Initiator through %s", name, who)
+					Expect(acl.Owner{ID: aws.ToString(u.Owner.ID), DisplayName: aws.ToString(u.Owner.DisplayName)}).
+						To(Equal(initiator), "%s's Owner through %s", name, who)
+				}
+				Expect(aws.ToString(listParts(ctx, c, key, ids[key]).Owner.ID)).To(Equal(alice().ID()), "ListParts' owner of %s through %s", key, who)
+			}
+
+			for name, id := range ids {
+				_, err := viaGo.AbortMultipartUpload(ctx, &awss3.AbortMultipartUploadInput{
+					Bucket: aws.String(mpBucket), Key: aws.String(name), UploadId: aws.String(id),
+				})
+				Expect(err).NotTo(HaveOccurred(), "AbortMultipartUpload %s", name)
+			}
+			expectBucketCheckClean(ctx, mpBucket)
+		},
+		Entry("another user's under BucketOwnerEnforced", "k10", uploader(asWriter), acl.BucketOwnerEnforced, s3types.ObjectCannedACL("")),
+		Entry("another user's under BucketOwnerPreferred, with bucket-owner-full-control", "k11",
+			uploader(asWriter), acl.BucketOwnerPreferred, s3types.ObjectCannedACLBucketOwnerFullControl),
+		Entry("an account's user's under BucketOwnerEnforced", "k12", uploader(asAccountUser), acl.BucketOwnerEnforced, s3types.ObjectCannedACL("")),
+		Entry("an anonymous user's", "k13", uploader(asAnonymous), acl.ObjectWriter, s3types.ObjectCannedACL("")),
+	)
 })
+
+// uploader makes the user who begins an upload and returns the user's client
+// of the gateway at a URL and the owner radosgw records for the user's
+// requests.
+type uploader func(ctx context.Context) (begin func(url string) *awss3.Client, initiator acl.Owner)
+
+// asWriter is the uploader mpWriter.
+func asWriter(ctx context.Context) (func(string) *awss3.Client, acl.Owner) {
+	GinkgoHelper()
+	tryAdmin(ctx, "user", "rm", "--uid", mpWriter)
+	createUser(ctx, mpWriter, mpWriterKey)
+	DeferCleanup(func(ctx context.Context) { admin(ctx, "user", "rm", "--uid", mpWriter) })
+	return func(url string) *awss3.Client { return s3At(url, mpWriterKey) }, acl.Owner{ID: mpWriter, DisplayName: "admin gate " + mpWriter}
+}
+
+// asAccountUser is the uploader mpWriter as the root user of an account of
+// its own, for which its requests act.
+func asAccountUser(ctx context.Context) (func(string) *awss3.Client, acl.Owner) {
+	GinkgoHelper()
+	name := randName("mp-account")
+	var account struct {
+		ID string `json:"id"`
+	}
+	adminJSON(ctx, &account, "account", "create", "--account-name", name)
+	DeferCleanup(func(ctx context.Context) { admin(ctx, "account", "rm", "--account-id", account.ID) })
+	tryAdmin(ctx, "user", "rm", "--uid", mpWriter)
+	// radosgw takes no blank in the name of an account's user, which
+	// createUser's has.
+	admin(ctx, "user", "create", "--uid", mpWriter, "--display-name", mpWriter, "--account-id", account.ID, "--account-root",
+		"--access-key", mpWriterKey.access, "--secret-key", mpWriterKey.secret)
+	DeferCleanup(func(ctx context.Context) { admin(ctx, "user", "rm", "--uid", mpWriter) })
+	return func(url string) *awss3.Client { return s3At(url, mpWriterKey) }, acl.Owner{ID: account.ID, DisplayName: name}
+}
+
+// asAnonymous is the uploader that signs nothing.
+func asAnonymous(context.Context) (func(string) *awss3.Client, acl.Owner) {
+	return func(url string) *awss3.Client {
+		return awss3.New(mpClient(url).Options(), func(o *awss3.Options) { o.Credentials = aws.AnonymousCredentials{} })
+	}, acl.Owner{ID: op.AnonymousUserID}
+}

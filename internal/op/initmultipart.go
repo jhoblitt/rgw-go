@@ -174,12 +174,9 @@ func (o *InitMultipart) Execute(ctx context.Context, r *Request) error {
 	if o.Tags != nil && o.Tags.Len() > 0 {
 		attrs[tags.Attr] = encodeAt(*o.Tags, release)
 	}
-	var ownerName string
-	if r.Identity.User != nil {
-		ownerName = r.Identity.User.DisplayName
-	}
+	owner, ownerName := requesterOwner(r)
 	up, err := r.Env.Multipart.CreateUpload(ctx, r.BucketRec, r.Object, UploadParams{
-		Owner: r.Identity.Owner, OwnerName: ownerName, Placement: o.dest, Attrs: attrs, Checksum: uc,
+		Owner: owner, OwnerName: ownerName, Placement: o.dest, Attrs: attrs, Checksum: uc,
 		Retention: o.Retention, LegalHold: o.LegalHold,
 	})
 	if err != nil {
