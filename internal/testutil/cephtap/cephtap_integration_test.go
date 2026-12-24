@@ -52,7 +52,7 @@ var _ = Describe("a tap on a real cluster", cephtest.CheckCluster, func() {
 	)
 	BeforeEach(func(ctx SpecContext) {
 		cluster = cephlink.Cluster()
-		at = meta.Pool{Name: cephtest.RunPool(), NS: cephtest.Namespace()}
+		at = meta.Pool{Name: cephtest.RunPool(), NS: cephlink.Namespace()}
 		var err error
 		direct, err = cluster.Pool(ctx, at.Name, at.NS)
 		Expect(err).NotTo(HaveOccurred())
@@ -1070,22 +1070,52 @@ var _ = Describe("a tap on a real cluster", cephtest.CheckCluster, func() {
 			Eventually(done).WithTimeout(5 * time.Second).WithPolling(time.Millisecond).Should(Receive(BeNil()))
 		})
 
-		It("waits no longer than its limit", func(ctx SpecContext) {
+		It("waits no longer than its limit, for a pick or a standing function", func(ctx SpecContext) {
+			for _, standing := range []bool{false, true} {
+				own := cephtap.New(cluster)
+				end := own.SpecEnd()
+				own.EndLimit(20 * time.Millisecond)
+				p := must(own.Pool(ctx, at.Name, at.NS))
+				DeferCleanup(p.Close)
+				begun, goOn := make(chan struct{}), make(chan struct{})
+				stay, want := just(func() { close(begun); <-goOn }), "still at work on 1 operations"
+				if standing {
+					own.Before(stay)
+					want = "was still running"
+				} else {
+					own.On().Before(stay).Send()
+				}
+				done := make(chan error, 1)
+				go func() {
+					_, err := p.Write(ctx, "o", appending("a"), none)
+					done <- err
+				}()
+				Eventually(begun).WithTimeout(5 * time.Second).WithPolling(time.Millisecond).Should(BeClosed())
+				Expect(InterceptGomegaFailures(end)).To(ConsistOf(ContainSubstring(want)))
+				close(goOn)
+				Eventually(done).WithTimeout(5 * time.Second).WithPolling(time.Millisecond).Should(Receive(BeNil()))
+			}
+		})
+
+		It("waits for a standing function that is running", func(ctx SpecContext) {
 			own := cephtap.New(cluster)
 			end := own.SpecEnd()
-			own.EndLimit(20 * time.Millisecond)
 			p := must(own.Pool(ctx, at.Name, at.NS))
 			DeferCleanup(p.Close)
-			begun, goOn := make(chan struct{}), make(chan struct{})
-			own.On().Before(just(func() { close(begun); <-goOn })).Send()
+			begun, ran := make(chan struct{}), false
+			own.After(just(func() {
+				close(begun)
+				time.Sleep(20 * time.Millisecond)
+				ran = true
+			}))
 			done := make(chan error, 1)
 			go func() {
 				_, err := p.Write(ctx, "o", appending("a"), none)
 				done <- err
 			}()
 			Eventually(begun).WithTimeout(5 * time.Second).WithPolling(time.Millisecond).Should(BeClosed())
-			Expect(InterceptGomegaFailures(end)).To(ConsistOf(ContainSubstring("still at work on 1 operations")))
-			close(goOn)
+			end()
+			Expect(ran).To(BeTrue())
 			Eventually(done).WithTimeout(5 * time.Second).WithPolling(time.Millisecond).Should(Receive(BeNil()))
 		})
 
@@ -1098,6 +1128,30 @@ var _ = Describe("a tap on a real cluster", cephtest.CheckCluster, func() {
 			Expect(p.Write(ctx, "a\x00b", appending("a"), none)).Error().To(MatchError(radosclient.ErrNULName))
 			Expect(InterceptGomegaFailures(end)).To(ConsistOf(ContainSubstring("did not run for 1 operations")))
 		})
+	})
+
+	It("joins another's records and standing functions, and leaves it its picks", func(ctx SpecContext) {
+		var seen []string
+		note := func(what string) cephtap.Hook {
+			return func(_ context.Context, op cephtap.Op) { seen = append(seen, what+" "+op.OID) }
+		}
+		site := cephtap.New(cluster)
+		site.SpecEnd()
+		tap.Join(site)
+		Expect(pool.Write(ctx, "early", appending("a"), none)).Error().NotTo(HaveOccurred())
+		both := site.Record()
+		Expect(pool.Write(ctx, "idle", appending("a"), none)).Error().NotTo(HaveOccurred(), "the Tap has nothing of its own yet")
+		own := tap.Record(cephtap.Writes)
+		site.Before(note("before"))
+		site.After(note("after"))
+		site.On().Refuse(cephtap.EIO)
+		Expect(pool.Write(ctx, "o", appending("a"), none)).Error().NotTo(HaveOccurred())
+		p := must(site.Pool(ctx, at.Name, at.NS))
+		DeferCleanup(p.Close)
+		Expect(p.Write(ctx, "p", appending("a"), none)).Error().To(HaveOccurred(), "the site's own")
+		Expect(seen).To(Equal([]string{"before o", "after o", "before p"}))
+		Expect(both.Ops()).To(HaveExactElements(HaveField("OID", "idle"), HaveField("OID", "o"), HaveField("OID", "p")))
+		Expect(own.Ops()).To(HaveExactElements(HaveField("OID", "o")))
 	})
 
 	It("gives a hook the gateway's context, and the operation as it stands", func(ctx SpecContext) {
@@ -1211,6 +1265,67 @@ var _ = Describe("a tap on a real cluster", cephtest.CheckCluster, func() {
 		tap.On(cephtap.Writes).Before(just(cancel)).After(note).Send()
 		Expect(pool.Write(ending, "o", appending("c"), none)).Error().NotTo(HaveOccurred(), "an After waits for the landing")
 		Expect(seen).To(HaveExactElements("-", "a", "abc"))
+	})
+
+	It("runs standing functions around every operation, whatever a pick does with it, and fails nothing when they never run", func(ctx SpecContext) {
+		var seen []string
+		note := func(what string) cephtap.Hook {
+			return func(_ context.Context, op cephtap.Op) {
+				seen = append(seen, fmt.Sprintf("%s %s %d %v", what, stored(ctx, "o"), op.Sent, op.Err))
+			}
+		}
+		stop := tap.Before(note("before"), cephtap.Writes, cephtap.Object("o"))
+		tap.After(note("after"), cephtap.Writes, cephtap.Object("o"))
+		tap.Before(note("never"), cephtap.Object("p"))
+		Expect(pool.Write(ctx, "o", appending("a"), none)).Error().NotTo(HaveOccurred())
+		excl := radosclient.NewWriteOp()
+		excl.Create(true)
+		_, err := pool.Write(ctx, "o", excl, none)
+		Expect(err).To(MatchError(radosclient.ErrExists))
+		tap.On(cephtap.Writes).LoseReply()
+		Expect(pool.Write(ctx, "o", appending("b"), none)).Error().To(MatchError(radosclient.ErrTimedOut))
+		tap.On(cephtap.Writes).Refuse(cephtap.EIO)
+		Expect(pool.Write(ctx, "o", appending("c"), none)).Error().To(HaveOccurred())
+		Expect(seen).To(HaveExactElements(
+			"before - 0 <nil>", "after a 1 <nil>",
+			"before a 0 <nil>", fmt.Sprintf("after a 1 %v", err),
+			"before a 0 <nil>", "after ab 1 <nil>",
+			"before ab 0 <nil>",
+		), "what was refused never landed")
+
+		stop()
+		ending, cancel := context.WithCancel(ctx)
+		tap.On(cephtap.Writes).Before(just(cancel)).Send()
+		Expect(pool.Write(ending, "o", appending("d"), none)).Error().NotTo(HaveOccurred(), "an After waits for the landing")
+		Expect(seen).To(HaveLen(8))
+		Expect(seen[7]).To(Equal("after abd 1 <nil>"))
+	})
+
+	It("gives a standing function the gateway's context", func(ctx SpecContext) {
+		bound, cancel := context.WithTimeout(ctx, time.Minute)
+		defer cancel()
+		want, _ := bound.Deadline()
+		var ends []time.Time
+		look := func(ctx context.Context, _ cephtap.Op) {
+			at, _ := ctx.Deadline()
+			ends = append(ends, at)
+		}
+		tap.Before(look)
+		tap.After(look)
+		Expect(pool.Write(bound, "o", appending("a"), none)).Error().NotTo(HaveOccurred())
+		Expect(ends).To(HaveExactElements(BeTemporally("==", want), BeTemporally("==", want)))
+	})
+
+	It("lets a standing function pick the operation it runs at", func(ctx SpecContext) {
+		log := tap.Record(cephtap.Writes)
+		tap.Before(just(func() {
+			log.Clear()
+			tap.On(cephtap.Writes).Refuse(cephtap.EIO)
+		}), cephtap.Writes)
+		_, err := pool.Write(ctx, "o", appending("a"), none)
+		Expect(err).To(Equal(errOf(syscall.EIO, `write "o"`)))
+		Expect(stored(ctx, "o")).To(Equal("-"))
+		Expect(log.Ops()).To(HaveLen(1), "it runs before the operation is written down")
 	})
 
 	It("records what was asked for: its steps, its order and how many", func(ctx SpecContext) {

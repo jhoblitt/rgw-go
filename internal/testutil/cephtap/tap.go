@@ -32,18 +32,41 @@ type Tap struct {
 	// limit is how long the spec's end waits for what is under way.
 	limit time.Duration
 
+	joined *Tap // set before the first operation
+
 	mu    sync.Mutex
 	picks []*armed
 	arms  []*Arm
 	logs  []*Log
+	hooks []*hook // replaced, never changed in place
 }
 
 // New wraps c, the real client.
 func New(c radosclient.Cluster) *Tap {
-	return &Tap{Direct: c, rescue: GinkgoRecover, limit: endLimit, cleanup: func(fn func()) {
+	return Until(c, func(fn func()) {
 		GinkgoHelper()
 		DeferCleanup(fn)
-	}}
+	})
+}
+
+// Until is New for a Tap whose life is not a spec's: cleanup takes what the
+// spec's end would run, to be run at the end of that life, the last taken
+// first.
+func Until(c radosclient.Cluster, cleanup func(fn func())) *Tap {
+	return &Tap{Direct: c, rescue: GinkgoRecover, limit: endLimit, cleanup: cleanup}
+}
+
+// Join has the logs and the standing functions of site take the Tap's
+// operations too, as if both were one gateway's. The picks of each stay its
+// own. It comes before the Tap's first operation.
+func (t *Tap) Join(site *Tap) { t.joined = site }
+
+// heard are the Taps whose logs and standing functions take the operations.
+func (t *Tap) heard() []*Tap {
+	if t.joined == nil {
+		return []*Tap{t}
+	}
+	return []*Tap{t.joined, t}
 }
 
 // Pool opens an I/O context whose operations the Tap's picks and logs meet.
@@ -144,16 +167,24 @@ type request struct {
 	// kept is the copy that the spec's functions, the logs and the arm share,
 	// nil when there are none of them.
 	kept *kept
+	// landed runs the Tap's hooks that wait for the operation to land, and
+	// waited says whether there are any.
+	landed func()
+	waited func() bool
 }
 
 // through sends the request with send and writes the answer down.
 func (r *request) through(ctx context.Context, send sender) (uint64, error) {
+	if r.waited() {
+		ctx = context.WithoutCancel(ctx)
+	}
 	ver, err := send(ctx)
-	if r.kept != nil && !unsent(ctx, err) {
+	if !unsent(ctx, err) {
 		r.kept.mu.Lock()
-		defer r.kept.mu.Unlock()
 		r.kept.op.Sent++
 		r.kept.op.Version, r.kept.op.Err = ver, ownError(err)
+		r.kept.mu.Unlock()
+		r.landed()
 	}
 	return ver, err
 }
@@ -166,19 +197,29 @@ func ownError(err error) error {
 	return err
 }
 
-// meet takes a request through the logs and the first arm that wants it.
+// meet takes a request through the hooks, the logs and the first arm that
+// wants it.
 func (t *Tap) meet(ctx context.Context, r *request) (uint64, error) {
 	if ctx.Err() != nil {
 		// The client sends nothing for a context that has ended.
 		return r.send(ctx)
 	}
-	t.mu.Lock()
-	logs, arms := slices.Clone(t.logs), slices.Clone(t.arms)
-	t.mu.Unlock()
-	if len(logs)+len(arms) == 0 {
-		return r.through(ctx, r.send)
+	if !slices.ContainsFunc(t.heard(), (*Tap).busy) {
+		return r.send(ctx)
 	}
 	r.kept = &kept{op: r.op.clone()}
+	r.landed = func() { t.runHooks(ctx, r.kept, afterOf) }
+	r.waited = func() bool { return len(t.hooksAt(r.kept, afterOf)) > 0 }
+	t.runHooks(ctx, r.kept, beforeOf)
+	var logs []*Log
+	for _, on := range t.heard() {
+		on.mu.Lock()
+		logs = append(logs, on.logs...)
+		on.mu.Unlock()
+	}
+	t.mu.Lock()
+	arms := slices.Clone(t.arms)
+	t.mu.Unlock()
 	for _, l := range logs {
 		if t.matches(l.match, r.kept.get()) {
 			l.mu.Lock()
@@ -192,6 +233,12 @@ func (t *Tap) meet(ctx context.Context, r *request) (uint64, error) {
 		}
 	}
 	return r.through(ctx, r.send)
+}
+
+func (t *Tap) busy() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.logs)+len(t.arms)+len(t.hooks) > 0
 }
 
 func (t *Tap) matches(match []Match, op Op) (ok bool) {
