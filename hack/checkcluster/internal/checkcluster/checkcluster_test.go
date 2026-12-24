@@ -156,9 +156,17 @@ var _ = Describe("the watch over the cluster while the specs run", func() {
 })
 
 var _ = Describe("what a run may write and removes", func() {
-	It("gives the client its two pools alone", func() {
-		Expect(checkcluster.Caps("r")).To(Equal([]string{"mon", "allow r", "osd", "allow rwx pool=r.meta, allow rwx pool=r.data"}))
+	It("gives the client its two pools, and its namespaces of the aligned ones, alone", func() {
+		Expect(checkcluster.Caps("r")).To(Equal([]string{"mon", "allow r", "osd", "allow rwx pool=r.meta, allow rwx pool=r.data, " +
+			"allow rwx pool=rgw-go-align-3 namespace=r.*, allow rwx pool=rgw-go-align-8 namespace=r.*, allow rwx pool=rgw-go-align-32 namespace=r.*"}))
 	})
+
+	DescribeTable("names the cluster to hack/rooket's scripts by its suffix", func(name, want string) {
+		Expect(checkcluster.Suffix(name, "squid")).To(Equal(want))
+	},
+		Entry("the shared one", "rgw-go-squid-shared", "shared"),
+		Entry("a checkout's own", "rgw-go-squid", ""),
+	)
 
 	It("takes a run over three hours old for dead if its lease is free, and nothing else", func() {
 		now := time.Unix(1766500000, 0)
@@ -192,7 +200,7 @@ var _ = Describe("what the specs left in the run's pools", func() {
 	It("is laid to the specs whose namespaces hold it", func() {
 		err := checkcluster.Blame([]checkcluster.Object{
 			{Pool: "r.meta", NS: "bbbb.default.rgw.buckets.index", OID: ".dir.m.1"},
-			{Pool: "r.data", NS: "bbbb.default.rgw.buckets.data", OID: "m_k"},
+			{Pool: checkrun.AlignedPool(3 << 20), NS: checkrun.Namespace(checkrun.NewRun(time.Now()), "bbbb.default.rgw.buckets.data"), OID: "m_k"},
 			{Pool: "r.meta", NS: "aaaa", OID: "o"},
 			{Pool: "r.meta", OID: "stray"},
 			{Pool: "r.meta", NS: "cccc", OID: "lost"},

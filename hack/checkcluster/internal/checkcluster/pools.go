@@ -14,11 +14,15 @@ import (
 )
 
 // caps are the run's client's: it reads the cluster's maps, and reads, writes
-// and calls object classes in the run's pools alone.
+// and calls object classes in the run's pools, and in its namespaces of the
+// aligned ones, alone.
 func caps(run string) []string {
 	var osd []string
 	for _, p := range checkrun.Pools(run) {
 		osd = append(osd, "allow rwx pool="+p)
+	}
+	for _, a := range checkrun.Alignments {
+		osd = append(osd, "allow rwx pool="+checkrun.AlignedPool(a)+" namespace="+checkrun.Namespace(run, "*"))
 	}
 	return []string{"mon", "allow r", "osd", strings.Join(osd, ", ")}
 }
@@ -96,8 +100,12 @@ func (c *cluster) clients(ctx context.Context) ([]string, error) {
 	return names, nil
 }
 
-// remove deletes the pools and the clients named.
-func (c *cluster) remove(ctx context.Context, names []string) error {
+// remove deletes what the run stored in the aligned pools, and then the pools
+// and the clients named, which are how a sweep finds a run.
+func (c *cluster) remove(ctx context.Context, run string, names []string) error {
+	if err := c.empty(run); err != nil {
+		return err
+	}
 	var errs []error
 	for _, n := range names {
 		if strings.HasPrefix(n, "client.") {
@@ -142,7 +150,7 @@ func (c *cluster) sweep(ctx context.Context, l locks, now time.Time) (swept []st
 		if lease == nil {
 			continue
 		}
-		removed := c.remove(ctx, left)
+		removed := c.remove(ctx, run, left)
 		err = os.Remove(lease.Name())
 		if errors.Is(err, os.ErrNotExist) {
 			err = nil // Another sweep, or the run's own end, was a moment ahead.

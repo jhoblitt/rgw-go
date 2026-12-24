@@ -81,3 +81,16 @@ func Pools(run string) []string { return []string{MetaPool(run), DataPool(run)} 
 // NamespaceLine is what a spec writes to its output for a namespace of its
 // own, so that the run can say whose an object is that it finds left.
 func NamespaceLine(ns string) string { return "the spec's namespace is " + ns }
+
+// Alignments are what the pools of AlignedPool want the offset of a write to
+// be a multiple of, in bytes: one for each that a spec names.
+var Alignments = []uint64{3 << 20, 8 << 20, 32 << 20}
+
+// AlignedPool is the pool with an alignment of Alignments, for object data. It
+// is erasure-coded, so it takes appends and no other write to an object that
+// is there, and has no omap. It is the cluster's and outlives the run, whose
+// client may use the namespaces there that Namespace names and no others.
+func AlignedPool(alignment uint64) string { return fmt.Sprintf("rgw-go-align-%d", alignment>>20) }
+
+// Namespace is a namespace of the run's in a pool that outlives it.
+func Namespace(run, name string) string { return run + "." + name }

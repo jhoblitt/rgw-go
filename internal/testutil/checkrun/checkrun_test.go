@@ -30,7 +30,7 @@ var at = time.Unix(1766500000, 0)
 var _ = Describe("a run's names", func() {
 	It("lead back to the run and its start", func() {
 		run := checkrun.NewRun(at)
-		for _, name := range append(checkrun.Pools(run), checkrun.Client(run), run) {
+		for _, name := range append(checkrun.Pools(run), checkrun.Client(run), run, checkrun.Namespace(run, "a.b")) {
 			got, started, ok := checkrun.RunOf(name)
 			Expect(ok).To(BeTrue(), name)
 			Expect(got).To(Equal(run), name)
@@ -44,6 +44,7 @@ var _ = Describe("a run's names", func() {
 		Expect(ok).To(BeFalse())
 	},
 		Entry("the scratch pool", "rgw-go-test"),
+		Entry("a pool with an alignment", checkrun.AlignedPool(3<<20)),
 		Entry("a radosgw's pool", "default.rgw.buckets.data"),
 		Entry("the admin", "client.admin"),
 		Entry("a run without a start", "rgw-go-check-x-abcdef.meta"),

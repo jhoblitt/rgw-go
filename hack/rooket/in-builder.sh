@@ -48,9 +48,9 @@ if [[ "${runtime}" == /* && -d "${runtime}" && -w "${runtime}" ]]; then
 	(
 		umask 077
 		mkdir -p "${locks}.runs" "${radosgws}"
-		touch "${locks}".{queue,start,slot{0..15}}
+		touch "${locks}".{queue,start,aligned-pools,slot{0..15}}
 	)
-	for lock in "${locks}".{runs,queue,start,slot{0..15}} "${radosgws}"; do
+	for lock in "${locks}".{runs,queue,start,aligned-pools,slot{0..15}} "${radosgws}"; do
 		mounts+=(-v "${lock}:/tmp/${lock##*/}")
 	done
 	env+=(-e XDG_RUNTIME_DIR=/tmp)

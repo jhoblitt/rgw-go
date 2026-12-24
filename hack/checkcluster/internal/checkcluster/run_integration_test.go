@@ -49,6 +49,10 @@ var _ = Describe("a run", Label("integration"), func() {
 		c, err = checkcluster.Connect(ctx, cephtest.Conf())
 		Expect(err).NotTo(HaveOccurred())
 		DeferCleanup(c.Close)
+		// The runs below have a root without the script that makes them.
+		l, err := c.Locks()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(c.Align(ctx, l, filepath.Base(filepath.Dir(cephtest.Conf())), cephtest.ModuleRelative("."))).To(Succeed())
 		root = GinkgoT().TempDir()
 		write("go.mod", "module m\n")
 		write("internal/a/a_test.go", "package a // "+checkcluster.Marker+"\n")

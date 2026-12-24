@@ -29,6 +29,7 @@ var (
 	EndWhole        = endWhole
 	ErrLeft         = errLeft
 	Blame           = blame
+	Left            = left
 )
 
 // Marker is how a spec's file names the label of a run's specs.
@@ -226,9 +227,32 @@ func (a Admin) Sweep(ctx context.Context, l Locks) ([]string, error) {
 	return a.c.sweep(ctx, l.l, time.Now())
 }
 
+// Align makes the aligned pools the cluster lacks, by the scripts of the
+// checkout in root.
+func (a Admin) Align(ctx context.Context, l Locks, release, root string) error {
+	st, err := scripts{root: root, release: release, suffix: os.Getenv(clusterEnv), stderr: io.Discard}.site(ctx)
+	if err != nil {
+		return err
+	}
+	return (&runner{release: release, root: root, site: st, stderr: io.Discard}).align(ctx, a.c, l.l)
+}
+
+// RemoveAll removes objects from the cluster whose client config is conf.
+func RemoveAll(conf string, objects []Object) error {
+	conn, err := dial(conf)
+	if err != nil {
+		return err
+	}
+	defer conn.Shutdown()
+	return removeAll(conn, objects)
+}
+
+// Suffix is the RGW_GO_CLUSTER of the release's cluster of the name.
+func Suffix(name, release string) string { return site{Name: name}.suffix(release) }
+
 // Remove removes what a run left, which may be nothing.
 func (a Admin) Remove(ctx context.Context, run string) error {
-	return a.c.remove(ctx, append(checkrun.Pools(run), checkrun.Client(run)))
+	return a.c.remove(ctx, run, append(checkrun.Pools(run), checkrun.Client(run)))
 }
 
 // Names are the cluster's pools and clients.
