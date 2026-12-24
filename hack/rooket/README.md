@@ -188,8 +188,12 @@ first, and the runs that come meanwhile wait behind it:
 
 It changes nothing, and says why, when a pin or a chart value differs between
 the checkout and the cluster, the Ceph version included, and when the cluster
-is there but its client config cannot be read. Use of the cluster outside
-`make check-cluster` holds no slot, so nothing waits for it.
+is there but its client config cannot be read.
+
+Use of the cluster outside `make check-cluster` holds no slot. So that no one
+takes the cluster down under it, run it under a shared lock on the last one:
+`flock -s "$XDG_RUNTIME_DIR/rgw-go-check.rgw-go-<release>-shared.slot15"
+<command>`.
 
 `CLUSTER_START_WITH=<command>` runs the start through
 a command that spaces the host's cluster starts, which gets the suffix

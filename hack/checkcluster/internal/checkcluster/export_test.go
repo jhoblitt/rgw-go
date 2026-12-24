@@ -4,7 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"os"
+	"path/filepath"
 	"time"
+
+	"github.com/jhoblitt/rgw-go/internal/testutil/checkrun"
 )
 
 var (
@@ -13,10 +17,12 @@ var (
 	Pick            = pick
 	Caps            = caps
 	Dead            = dead
+	RemoveOld       = removeOld
 	Claim           = claim
 	Watched         = watched
 	ErrStopped      = errStopped
 	ErrFull         = errFull
+	LetGo           = letGo
 )
 
 // Health is a health check's answer, with the cluster's age.
@@ -79,10 +85,69 @@ type Locks struct{ l locks }
 func NewLocks(dir string) Locks { return Locks{locks{dir: dir, name: "c"}} }
 
 func (l Locks) Slots(ctx context.Context, n int, waiting func(busy []string)) (func(), error) {
-	return l.l.slots(ctx, n, waiting)
+	held, err := l.l.slots(ctx, n, waiting)
+	if err != nil {
+		return nil, err
+	}
+	return func() { letGo(held) }, nil
 }
 
-func (l Locks) Idle() (func(), error) { return l.l.idle() }
+// Files are the slots as a run hands them to its specs.
+func (l Locks) Files(ctx context.Context, n int) ([]*os.File, error) {
+	return l.l.slots(ctx, n, func([]string) {})
+}
+
+// Idle is nil for a cluster a run is on.
+func (l Locks) Idle() (func(), error) {
+	held, err := l.l.idle()
+	if held == nil {
+		return nil, err
+	}
+	return func() { letGo(held) }, err
+}
+
+// Lease takes a run's lease, as the run does.
+func (l Locks) Lease(run string) (func() error, error) {
+	f, err := l.l.lease(run)
+	if f == nil {
+		return nil, err
+	}
+	return f.Close, err
+}
+
+// Admin is a cluster under the admin's client.
+type Admin struct{ c *cluster }
+
+func Connect(ctx context.Context, conf string) (Admin, error) {
+	c, err := connect(ctx, site{Name: "the integration cluster", Dir: filepath.Dir(conf)})
+	return Admin{c}, err
+}
+
+func (a Admin) Close() error { return a.c.Close() }
+
+func (a Admin) Open(ctx context.Context, run, dir string) error {
+	_, err := a.c.open(ctx, run, dir)
+	return err
+}
+
+func (a Admin) Sweep(ctx context.Context, l Locks) ([]string, error) {
+	return a.c.sweep(ctx, l.l, time.Now())
+}
+
+// Remove removes what a run left, which may be nothing.
+func (a Admin) Remove(ctx context.Context, run string) error {
+	return a.c.remove(ctx, append(checkrun.Pools(run), checkrun.Client(run)))
+}
+
+// Names are the cluster's pools and clients.
+func (a Admin) Names(ctx context.Context) ([]string, error) {
+	pools, err := a.c.pools(ctx)
+	if err != nil {
+		return nil, err
+	}
+	clients, err := a.c.clients(ctx)
+	return append(pools, clients...), err
+}
 
 // ParseCephTime parses a time as the mons print it.
 func ParseCephTime(s string) (time.Time, error) { return time.Parse(cephTime, s) }

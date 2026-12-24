@@ -31,7 +31,8 @@ const (
 	// minRoom is what the host must have left for the OSD's disk, whose
 	// writes fail, and the OSD with them, when it has none.
 	minRoom = 256 << 20
-	// maxAge is how old a run is when another takes it for dead.
+	// maxAge is how old a run is when another takes it for dead, if nobody
+	// holds its lease. The specs have an hour unless told otherwise.
 	maxAge = 3 * time.Hour
 	// poolPGs is a run's placement groups a pool: few, as each slot may be a
 	// run of its own, and the one OSD takes 750, of which 217 are the cluster's.

@@ -121,14 +121,14 @@ func (s sharer) share(ctx context.Context) error {
 	if why == "" {
 		return s.ready(st)
 	}
-	release, err := s.clear(ctx, l, f)
+	slots, err := s.clear(ctx, l, f)
 	if err != nil {
 		return err
 	}
-	if release == nil {
+	if slots == nil {
 		return s.ready(st)
 	}
-	defer release()
+	defer letGo(slots)
 	// The cluster may have been busy, and not broken, and be sound now.
 	if why, err = s.why(st, s.find(ctx, st)); err != nil {
 		return err
@@ -177,11 +177,10 @@ func (s sharer) why(st site, f found) (string, error) {
 	return "", nil
 }
 
-// clear takes every slot of the cluster found, and returns what lets them go.
-// It returns nil for a cluster that is in use and only old. For the runs on a
+// clear takes every slot of the cluster found. It returns none for a cluster that is in use and only old. For the runs on a
 // broken one it waits no longer than their watch takes to stop them: a
 // cluster whose runs go on is not broken for them.
-func (s sharer) clear(ctx context.Context, l locks, f found) (release func(), err error) {
+func (s sharer) clear(ctx context.Context, l locks, f found) (held []*os.File, err error) {
 	if !f.none && !s.replace && f.broken == nil {
 		return l.idle()
 	}
@@ -190,14 +189,14 @@ func (s sharer) clear(ctx context.Context, l locks, f found) (release func(), er
 		ctx, cancel = context.WithTimeout(ctx, s.drain)
 		defer cancel()
 	}
-	release, err = l.slots(ctx, Slots, func(busy []string) {
+	held, err = l.slots(ctx, Slots, func(busy []string) {
 		slog.InfoContext(ctx, "waiting for the runs on the shared cluster to end", slog.String("cluster", l.name), slog.Any("held_by", busy))
 	})
 	if err != nil {
 		return nil, fmt.Errorf("the shared cluster %s was left alone, as runs are still on it, held by %q: %w",
 			l.name, l.busy(), errors.Join(err, f.broken))
 	}
-	return release, nil
+	return held, nil
 }
 
 func (s sharer) ready(st site) error {

@@ -139,6 +139,19 @@ var _ = Describe("in-builder.sh", func() {
 			Expect(slices.Index(run, "make")).To(Equal(len(run)-2), "the command after the image")
 		})
 
+	It("gives the builder the locks by which the host's runs share the cluster, for the user alone", func(ctx SpecContext) {
+		dir := GinkgoT().TempDir()
+		run, _, _, _ := inBuilder(ctx, "XDG_RUNTIME_DIR="+dir)
+		for _, name := range []string{"runs", "queue", "start", "slot0", "slot15"} {
+			name = "rgw-go-check.rgw-go-squid." + name
+			lock := filepath.Join(dir, name)
+			Expect(run).To(ContainElement(lock + ":/tmp/" + name))
+			info, err := os.Stat(lock)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(info.Mode().Perm() & 0o077).To(BeZero())
+		}
+	})
+
 	DescribeTable("passes the Makefile's RGW_GO_SERVICE_MAP and RGW_GO_CLUSTER into the builder by name when set",
 		func(ctx SpecContext, env, want []string) {
 			run, _, _, _ := inBuilder(ctx, env...)

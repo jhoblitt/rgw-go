@@ -93,6 +93,17 @@ func (l locks) take(ctx context.Context, what string, waiting func()) (*os.File,
 	return wait(ctx, l.path(what))
 }
 
+// lease takes the lock of a run's name unless it is held. The run holds it,
+// and so does every process of its specs, so it is free only when all of them
+// are gone. hack/rooket/in-builder.sh gives a builder the locks of the host.
+func (l locks) lease(run string) (*os.File, error) {
+	dir := l.path("runs")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("making the leases' directory: %w", err)
+	}
+	return tryLock(filepath.Join(dir, run))
+}
+
 func (l locks) slot(i int) string { return l.path(fmt.Sprintf("slot%d", i)) }
 
 // holder names this process in the slots it holds, for those that wait.
@@ -115,7 +126,7 @@ func (l locks) busy() []string {
 		}
 		name, err := os.ReadFile(l.slot(i))
 		if err != nil || len(name) == 0 {
-			name = []byte("a run that left no name")
+			name = []byte("a process that left no name")
 		}
 		if string(name) != holder() {
 			names = append(names, string(name))
@@ -143,29 +154,29 @@ func (l locks) free(held []*os.File, n int) ([]*os.File, error) {
 	return held, nil
 }
 
-// letGo lets go of the slots held.
+// letGo lets go of the slots held, also for a child that has them and lives on.
 func letGo(held []*os.File) {
 	for _, f := range held {
-		_ = errors.Join(f.Truncate(0), f.Close()) //nolint:errcheck // the lock goes with the process at the latest
+		_ = errors.Join(f.Truncate(0), syscall.Flock(int(f.Fd()), syscall.LOCK_UN), f.Close()) //nolint:errcheck // the lock goes with the process at the latest
 	}
 }
 
-// idle takes every slot of a cluster no spec runs on, and returns what lets
-// them go. It returns nil, and takes none, when a run holds one.
-func (l locks) idle() (release func(), err error) {
+// idle takes every slot of a cluster no spec runs on. It returns none, and
+// takes none, when a run holds one.
+func (l locks) idle() ([]*os.File, error) {
 	held, err := l.free(nil, Slots)
 	if err != nil || len(held) < Slots {
 		letGo(held)
 		return nil, err
 	}
-	return func() { letGo(held) }, nil
+	return held, nil
 }
 
-// slots takes n of the cluster's slots and returns what lets them go. Runs
-// are served in the order they came: one that waits for many slots is not
-// passed over by a later one that needs few. waiting is called once, with who
-// holds the slots, if the run has to wait.
-func (l locks) slots(ctx context.Context, n int, waiting func(busy []string)) (release func(), err error) {
+// slots takes n of the cluster's slots, which letGo lets go. Runs are served
+// in the order they came: one that waits for many slots is not passed over by
+// a later one that needs few. waiting is called once, with who holds the
+// slots, if the run has to wait.
+func (l locks) slots(ctx context.Context, n int, waiting func(busy []string)) (held []*os.File, err error) {
 	if n < 1 || n > Slots {
 		return nil, fmt.Errorf("%d processes: a cluster runs 1 to %d", n, Slots)
 	}
@@ -181,14 +192,13 @@ func (l locks) slots(ctx context.Context, n int, waiting func(busy []string)) (r
 		return nil, err
 	}
 	defer queue.Close() //nolint:errcheck // a lock file nothing was written to
-	var held []*os.File
 	for {
 		if held, err = l.free(held, n); err != nil {
 			letGo(held)
 			return nil, err
 		}
 		if len(held) == n {
-			return func() { letGo(held) }, nil
+			return held, nil
 		}
 		say()
 		select {

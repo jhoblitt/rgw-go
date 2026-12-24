@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -46,7 +47,8 @@ type runner struct {
 	out  string // where the run's results go
 	site site
 
-	name    string
+	name    string     // from when it has its slots
+	locks   []*os.File // its slots and its lease
 	seconds map[string]float64
 }
 
@@ -70,7 +72,11 @@ func (r *runner) ginkgo(ctx context.Context, conf string, b binaries) error {
 	}
 	env := []string{checkrun.ConfEnv + "=" + conf, checkrun.RunEnv + "=" + r.name}
 	args = slices.Concat(b.ginkgo[1:], args, b.specs)
-	return r.command(ctx, env, b.ginkgo[0], args...)
+	cmd := r.command(ctx, env, b.ginkgo[0], args...)
+	// The specs' processes inherit the locks, and hold them on if the run is
+	// killed and they are not.
+	cmd.ExtraFiles = r.locks
+	return cmd.Run()
 }
 
 // run runs the specs. Its error says which of three things went wrong: the
@@ -84,10 +90,11 @@ func (r *runner) run(ctx context.Context) (err error) {
 	var b binaries
 	defer func() { err = errors.Join(err, b.remove()) }()
 	err = r.phase("compile", func() (err error) {
+		name := checkrun.NewRun(start)
 		if r.prebuilt {
-			b, err = r.built(ctx, r.out, r.name, pkgs)
+			b, err = r.built(ctx, r.out, name, pkgs)
 		} else {
-			b, err = r.fresh(ctx, r.out, r.name, pkgs)
+			b, err = r.fresh(ctx, r.out, name, pkgs)
 		}
 		return err
 	})
@@ -96,9 +103,8 @@ func (r *runner) run(ctx context.Context) (err error) {
 	}
 
 	l := locks{dir: lockDir(), name: r.site.Name}
-	var letGo func()
 	err = r.phase("slots", func() (err error) {
-		letGo, err = l.slots(ctx, r.procs, func(busy []string) {
+		r.locks, err = l.slots(ctx, r.procs, func(busy []string) {
 			slog.InfoContext(ctx, "waiting for process slots", slog.String("cluster", r.site.Name), slog.Int("procs", r.procs),
 				slog.Any("held_by", busy))
 		})
@@ -107,7 +113,14 @@ func (r *runner) run(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
-	defer letGo()
+	defer func() { letGo(r.locks) }()
+	r.name = checkrun.NewRun(time.Now())
+	lease, err := l.lease(r.name)
+	if err != nil {
+		return err
+	}
+	r.locks = append(r.locks, lease)
+	defer func() { err = errors.Join(err, os.Remove(lease.Name())) }()
 
 	var c *cluster
 	err = r.phase("health", func() (err error) {
@@ -134,7 +147,7 @@ func (r *runner) run(ctx context.Context) (err error) {
 		slog.InfoContext(cleanup, "run over", slog.String("run", r.name), slog.Any("seconds", r.seconds))
 	}()
 	if err := r.phase("pools", func() (err error) {
-		swept, err := c.sweep(ctx, time.Now())
+		swept, err := c.sweep(ctx, l, time.Now())
 		if len(swept) > 0 {
 			slog.InfoContext(ctx, "removed what dead runs left", slog.Any("names", swept))
 		}

@@ -3,11 +3,13 @@ package checkcluster_test
 import (
 	"os"
 	"path/filepath"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/hack/checkcluster/internal/checkcluster"
+	"github.com/jhoblitt/rgw-go/internal/testutil/checkrun"
 )
 
 // fakeGo stands for the go command: it leaves an empty binary for every
@@ -94,6 +96,19 @@ var _ = Describe("a build for runs to come", func() {
 			Expect(checkcluster.Build(ctx, root, "t", "internal/a")).To(MatchError(ContainSubstring("compiling the specs")))
 		}, "no such file"),
 	)
+
+	It("clears the packages of the binaries of runs killed over a day ago", func() {
+		now := time.Now()
+		old, live := checkrun.NewRun(now.Add(-25*time.Hour))+".test", checkrun.NewRun(now.Add(-23*time.Hour))+".test"
+		for _, name := range []string{old, live, "a.test"} {
+			write("internal/a/"+name, "")
+		}
+		Expect(checkcluster.RemoveOld(root, []string{"internal/a"}, now)).To(Succeed())
+		for name, there := range map[string]bool{old: false, live: true, "a.test": true, "x_test.go": true} {
+			_, err := os.Stat(filepath.Join(root, "internal/a", name))
+			Expect(err == nil).To(Equal(there), name)
+		}
+	})
 
 	It("is none when the sources change while they compile", func(ctx SpecContext) {
 		write("edits", "")

@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -155,7 +157,7 @@ var _ = Describe("what a run may write and removes", func() {
 		Expect(checkcluster.Caps("r")).To(Equal([]string{"mon", "allow r", "osd", "allow rwx pool=r.meta, allow rwx pool=r.data"}))
 	})
 
-	It("takes a run over three hours old for dead, and nothing else", func() {
+	It("takes a run over three hours old for dead if its lease is free, and nothing else", func() {
 		now := time.Unix(1766500000, 0)
 		old, live := checkrun.NewRun(now.Add(-3*time.Hour-time.Second)), checkrun.NewRun(now.Add(-3*time.Hour))
 		names := []string{"rgw-go-test", ".mgr", "client.admin", "client.rgw.a", checkrun.MetaPool(live), checkrun.Client(live)}
@@ -228,12 +230,41 @@ var _ = Describe("the process slots", func() {
 		releaseSmall()
 	})
 
+	It("stay with a child that outlives its run, as the specs of a killed one do, until the run lets go", func(ctx SpecContext) {
+		held, err := l.Files(ctx, 1)
+		Expect(err).NotTo(HaveOccurred())
+		child := exec.CommandContext(ctx, "sleep", "60")
+		child.ExtraFiles = held
+		Expect(child.Start()).To(Succeed())
+		Expect(held[0].Close()).To(Succeed())
+		Expect(l.Idle()).To(BeNil())
+
+		held, err = l.Files(ctx, 1)
+		Expect(err).NotTo(HaveOccurred())
+		other := exec.CommandContext(ctx, "sleep", "60")
+		other.ExtraFiles = held
+		Expect(other.Start()).To(Succeed())
+		checkcluster.LetGo(held)
+		Expect(child.Process.Kill()).To(Succeed())
+		Expect(child.Wait()).To(HaveOccurred())
+		release, err := l.Idle()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(release).NotTo(BeNil())
+		release()
+	})
+
 	It("give up when the caller does", func(ctx SpecContext) {
 		held := take(ctx, checkcluster.Slots)
 		defer held()
 		short, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
 		defer cancel()
 		Expect(l.Slots(short, 1, func([]string) {})).Error().To(MatchError(context.DeadlineExceeded))
+	})
+
+	It("are all given to a builder", func() {
+		script, err := os.ReadFile("../../../rooket/in-builder.sh")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(strings.Count(string(script), fmt.Sprintf("slot{0..%d}", checkcluster.Slots-1))).To(Equal(2))
 	})
 
 	It("refuse more than the cluster has", func(ctx SpecContext) {

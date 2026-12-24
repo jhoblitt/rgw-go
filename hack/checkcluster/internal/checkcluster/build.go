@@ -15,13 +15,17 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/jhoblitt/rgw-go/hack/internal/specrun"
+	"github.com/jhoblitt/rgw-go/internal/testutil/checkrun"
 )
 
 const (
 	manifestFile  = "build.json"
 	ginkgoPackage = "github.com/onsi/ginkgo/v2/ginkgo"
+	// binaryAge is when a run's binary is surely no longer waiting or running.
+	binaryAge = 24 * time.Hour
 )
 
 // checkout is where specs are compiled and run.
@@ -66,14 +70,14 @@ func sources(root string) (string, error) {
 
 // command is a child in a process group of its own, which ctx's end
 // interrupts, so that a spec's cleanup still runs, and then kills.
-func (c checkout) command(ctx context.Context, env []string, name string, args ...string) error {
+func (c checkout) command(ctx context.Context, env []string, name string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, name, args...) //nolint:gosec // the go command or Ginkgo, on the checkout's own packages
 	cmd.Dir, cmd.Stdout, cmd.Stderr = c.root, c.stdout, c.stderr
 	cmd.Env = append(os.Environ(), env...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGINT) }
 	cmd.WaitDelay = stopLimit
-	return cmd.Run()
+	return cmd
 }
 
 // packages are those that patterns name whose specs need a cluster.
@@ -83,10 +87,30 @@ func (c checkout) packages(ctx context.Context, patterns []string) ([]string, er
 		return nil, err
 	}
 	pkgs, none, err := pick(all, patterns)
-	if err == nil && len(none) > 0 {
+	if err != nil {
+		return nil, err
+	}
+	if len(none) > 0 {
 		slog.InfoContext(ctx, "no spec here needs a cluster", slog.Any("packages", none))
 	}
-	return pkgs, err
+	return pkgs, removeOld(c.root, pkgs, time.Now())
+}
+
+// removeOld removes the binaries that killed runs left in the packages'
+// directories over a day ago.
+func removeOld(root string, pkgs []string, now time.Time) error {
+	var errs []error
+	for _, p := range pkgs {
+		entries, err := os.ReadDir(filepath.Join(root, p))
+		errs = append(errs, err)
+		for _, e := range entries {
+			_, started, ok := checkrun.RunOf(e.Name())
+			if ok && now.Sub(started) > binaryAge {
+				errs = append(errs, os.Remove(filepath.Join(root, p, e.Name())))
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // compile builds the packages' test binaries into dir.
@@ -95,7 +119,7 @@ func (c checkout) compile(ctx context.Context, dir string, pkgs []string) error 
 	for _, p := range pkgs {
 		args = append(args, "./"+p)
 	}
-	if err := c.command(ctx, nil, "go", args...); err != nil {
+	if err := c.command(ctx, nil, "go", args...).Run(); err != nil {
 		return fmt.Errorf("compiling the specs: %w", err)
 	}
 	return nil
@@ -156,7 +180,7 @@ func (c checkout) buildIn(ctx context.Context, dir string, pkgs []string) error 
 			return fmt.Errorf("keeping the binary of %s: %w", p, err)
 		}
 	}
-	err = c.command(ctx, nil, "go", "build", "-tags="+c.tags, "-o", dir+string(filepath.Separator), "./hack/checkcluster", ginkgoPackage)
+	err = c.command(ctx, nil, "go", "build", "-tags="+c.tags, "-o", dir+string(filepath.Separator), "./hack/checkcluster", ginkgoPackage).Run()
 	if err != nil {
 		return fmt.Errorf("compiling the runner: %w", err)
 	}

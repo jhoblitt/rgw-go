@@ -11,8 +11,9 @@
 // it has processes, checks the cluster's health, and runs the release's specs
 // in pools of the run's own, as a Ceph client that may write only those. Each
 // spec keeps to namespaces of its own in them. The run removes its pools and
-// its client when it ends, and what runs over three hours old left behind
-// when it starts.
+// its client when it ends, and when it starts those of runs that began over
+// three hours ago and have no process left. A killed run's specs run on, and
+// keep its slots and its pools until they end.
 //
 // checkcluster build compiles the packages, the runner and Ginkgo into
 // hack/checkcluster/out/bin/, and run --built runs them in place of compiling.

@@ -107,8 +107,7 @@ func newRunCmd(v *viper.Viper) *cobra.Command {
 				release: release, prebuilt: v.GetBool("built"), focus: v.GetString("focus"), procs: v.GetInt("procs"),
 				timeout: v.GetDuration("timeout"), patterns: patterns,
 				root: root, tags: v.GetString("tags"), stdout: cmd.OutOrStdout(), stderr: cmd.ErrOrStderr(),
-				out: out, site: st,
-				name: checkrun.NewRun(time.Now()), seconds: map[string]float64{},
+				out: out, site: st, seconds: map[string]float64{},
 			}
 			return r.run(ctx)
 		},

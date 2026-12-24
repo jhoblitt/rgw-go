@@ -109,8 +109,8 @@ func (c *cluster) remove(ctx context.Context, names []string) error {
 	return errors.Join(errs...)
 }
 
-// dead returns those of names that belong to a run that started over maxAge
-// before now.
+// dead returns those of names that belong to a run so old that it is dead
+// unless its lease is held.
 func dead(names []string, now time.Time) []string {
 	return slices.DeleteFunc(slices.Clone(names), func(n string) bool {
 		_, started, ok := checkrun.RunOf(n)
@@ -118,8 +118,9 @@ func dead(names []string, now time.Time) []string {
 	})
 }
 
-// sweep removes what runs over maxAge old left behind, and returns it.
-func (c *cluster) sweep(ctx context.Context, now time.Time) ([]string, error) {
+// sweep removes what dead runs left behind, and returns it: runs over maxAge
+// old whose lease in l nobody holds.
+func (c *cluster) sweep(ctx context.Context, l locks, now time.Time) (swept []string, err error) {
 	pools, err := c.pools(ctx)
 	if err != nil {
 		return nil, err
@@ -128,8 +129,26 @@ func (c *cluster) sweep(ctx context.Context, now time.Time) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	left := dead(append(pools, clients...), now)
-	return left, c.remove(ctx, left)
+	byRun := map[string][]string{}
+	for _, n := range dead(append(pools, clients...), now) {
+		run, _, _ := checkrun.RunOf(n)
+		byRun[run] = append(byRun[run], n)
+	}
+	for run, left := range byRun {
+		lease, err := l.lease(run)
+		if err != nil {
+			return swept, err
+		}
+		if lease == nil {
+			continue
+		}
+		err = errors.Join(c.remove(ctx, left), os.Remove(lease.Name()), lease.Close())
+		if err != nil {
+			return swept, fmt.Errorf("removing %s: %w", run, err)
+		}
+		swept = append(swept, left...)
+	}
+	return swept, nil
 }
 
 // writes counts the write operations the run's pools have taken, as the
