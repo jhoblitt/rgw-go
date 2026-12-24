@@ -3731,6 +3731,40 @@ Found on 2026-12-24 by T-12, on a cluster of each release.
 - **Depends on:** T-12's wrapper on main, and its move of the purge's specs. Not beside V41, V38 and V37, which change the
   same file. **PR:** one. **Brief:** about 6 lines.
 
+### Task F78: op, an S3 DeleteBucket whose upload's abort loses every race answers 409
+
+Found on 2026-12-24 by T-12, on a cluster of each release.
+
+- **Layer:** op, driver. **Cluster:** yes.
+- **Files:** `DeleteBucket.Execute` (`internal/op/bucketops.go`); `abortMultiparts` (`internal/driver/mp_abort.go`); their
+  specs; `docs/differences.md`; the registry entry's **rgw-go** line.
+- **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
+- **Why.** A DeleteBucket aborts the bucket's uploads before it claims the bucket. The abort of one removes the upload's
+  record under the version it read, and gives up with a plain ConcurrentModification once parts that arrive meanwhile have
+  overtaken 15 removals. `Execute` takes every plain ConcurrentModification for a lost race that another delete won, and
+  answers 204. The bucket stays whole. In the run, one part arrived before each of the 15 removals. The driver answers every
+  other race a removal of a bucket loses with a refusal of its own, by reading.
+- **radosgw** does the same, by source: its abort gives up with ECANCELED after 15 tries, the bucket's removal hands that on,
+  and the op makes it a success (registry, "radosgw's bucket delete answers success when the abort of an upload loses every
+  race").
+- **Behaviour:**
+  1. Such a DeleteBucket answers 409 ConcurrentModification, and the bucket, its entry in the owner's list and the upload
+     that was not aborted stay. Sent again once the parts have stopped, it answers 204 and the bucket is gone.
+  2. No plain ConcurrentModification from the store is a success of DeleteBucket any more. The task first lists every answer
+     the driver's removal can give and shows that none stands for a bucket that is gone; one that does gets an answer of its
+     own, and stays a success.
+  3. The admin API's removals and an AbortMultipartUpload answer what they answer now.
+- **Specs, on a cluster of each release,** with T-12's wrapper: a part before each of the 15 removals, through the op and
+  through S3: 409, the bucket loads, and a retry removes it (T-12's group 6 has the text of the first half); a part before 14
+  of them: 204, and the bucket is gone; two DeleteBuckets at once: one answers 204 and the bucket is gone. The spec on a fake,
+  "answers success when the store lost an entry-point race", goes: no store answers so. Deliberate breaks: the mapping to a
+  success put back; the abort's answer dropped by the driver.
+- **s3-tests (PP-19):** none: the state needs 15 parts, each between two requests of one abort.
+- **Exclusions and registry:** `docs/differences.md`, "A bucket delete aborts its multipart uploads under their completion
+  lock": its last item goes and the 409 is a difference; the registry entry's **rgw-go** line.
+- **Depends on:** T-12's wrapper on main. Either order with F59, which changes a later step of the removal. **PR:** one.
+  **Brief:** about 5 lines.
+
 ### Task F59: driver, a bucket's removal takes the OLH heads its index still names
 
 Found by V42's adversarial review on 2026-12-22, on the emulator on both releases. V42 keeps the OLH of a
@@ -3822,6 +3856,7 @@ key whose last version, the null one, a DELETE removed on a bucket never version
 | late sweep, once T-12's wrapper is on main | F74 | F66 merged, which changes the same function; T-12's wrapper; not beside F69 |
 | late sweep, once T-12's fixture is on main and the owner has decided | F76 | F66 merged; T-12's fixture; not beside F70, which changes the same functions |
 | late sweep, once T-12's wrapper is on main | F77 | T-12's wrapper of the Ceph client and its move of the purge's specs; not beside V41, V38 and V37, which change the same file |
+| late sweep, once T-12's wrapper is on main | F78 | T-12's wrapper of the Ceph client |
 
 F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
 controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so
@@ -3856,6 +3891,7 @@ adversarial review, F75 the standard review. F76 was numbered the same day from 
 adversarial review.
 F77 was numbered the same day from a spec that T-12 moved to a real cluster, and gets the standard
 review.
+F78 was numbered the same day from T-12's work on the op's specs, and gets adversarial review.
 F59 was numbered on 2026-12-22 from V42's, and gets adversarial review.
 
 ## Defects
