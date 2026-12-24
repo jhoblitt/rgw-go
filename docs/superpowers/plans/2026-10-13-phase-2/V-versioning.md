@@ -5838,7 +5838,7 @@ Found on 2026-12-23 by T-12's schedules, on a cluster of each release. Their rev
        nothing is pending there any more. `nullSeen` knows of no earlier data, since G1 has met none. It removes the
        PUT's data.
     6. The PUT's link finds no entry, and the PUT answers 200.
-  - radosgw has both, by its source, and needs no reader: the PUT's own replay removes its data in A, and a late replay
+  - radosgw has both, run on v20.2.6, and needs no reader: the PUT's own replay removes its data in A, and a late replay
     removes what the head holds in B, whether the PUT has linked or not (registry, "radosgw's null version removal takes
     the data of a null PutObject that links after it").
 - **Decision:** a replay passes over a logged removal of the null version when the head that the removal itself has just
@@ -5953,7 +5953,8 @@ state as it is: the same seeds end alike on its branch.
   the tails stay in the data pool, named by nothing. The PUT's index entry stays too, counted and listed nowhere.
   Nothing acknowledged is lost. A clear that takes null data knowingly, that of a write whose completion failed, leaves
   its tails as well. radosgw's clear compares no more (registry, "radosgw's clear_olh removes the data of a null
-  PutObject that has not linked yet"). V69 says how often.
+  PutObject that has not linked yet"). The leak is rgw-go's alone: radosgw's PUT fails there with 404 and removes its own
+  tails, where rgw-go's 503 leaves the data stored for the client's next try. V69 says how often.
 - **Decision:** the clear always compares the head's write tag: the one read, or none once the replay took the data.
 - **Behaviour:**
   1. A clear never removes null data that landed since its replay read the head. It is refused as by a pending attr, and
@@ -5971,8 +5972,9 @@ state as it is: the same seeds end alike on its branch.
   clear: its tails are queued. **Breaks:** no compare without null data; the tag as read before the removal; the tails
   not queued.
 - **s3-tests (PP-19):** none: the race needs steps held apart.
-- **Exclusions and registry:** `docs/differences.md`, "A refused versioned removal re-links the version, unless a newer
-  null write owns the null key", what it says of the clear; the registry entry's **rgw-go** line.
+- **Exclusions and registry:** `docs/differences.md`: "The clear of a key's OLH leaves the tails of a null write answered
+  503" goes, and "A refused versioned removal re-links the version, unless a newer null write owns the null key", what it
+  says of the clear; the registry entry's **rgw-go** line.
 - **Depends on:** V49, which changes the same clear. V46 changes who reaches it. T-12's tools, for the specs. **PR:**
   one. **Brief:** about 15 lines.
 
