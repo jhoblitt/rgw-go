@@ -170,7 +170,10 @@ jobs:
           release: ${{ matrix.release }}
           populate: "false"
 
+      # Its locks have to be in a directory the runner is sure to have.
       - name: Run the cluster specs
+        env:
+          XDG_RUNTIME_DIR: ${{ runner.temp }}
         run: make check-cluster "RELEASE=${RELEASE}"
 
       # The two files by name: the directory holds the run's keyring too.

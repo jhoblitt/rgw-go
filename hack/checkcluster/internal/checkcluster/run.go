@@ -85,6 +85,10 @@ func (r *runner) ginkgo(ctx context.Context, conf string, b binaries) error {
 // run could not start, the cluster broke, or specs failed.
 func (r *runner) run(ctx context.Context) (err error) {
 	start := time.Now()
+	dir, err := lockDir()
+	if err != nil {
+		return err
+	}
 	pkgs, err := r.packages(ctx, r.patterns)
 	if err != nil {
 		return err
@@ -104,7 +108,7 @@ func (r *runner) run(ctx context.Context) (err error) {
 		return err
 	}
 
-	l := locks{dir: lockDir(), name: r.site.Name}
+	l := locks{dir: dir, name: r.site.Name}
 	err = r.phase("slots", func() (err error) {
 		r.locks, err = l.slots(ctx, r.procs, func(busy []string) {
 			slog.InfoContext(ctx, "waiting for process slots", slog.String("cluster", r.site.Name), slog.Int("procs", r.procs),

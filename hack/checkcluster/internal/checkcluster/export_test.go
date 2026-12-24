@@ -25,6 +25,7 @@ var (
 	ErrFull         = errFull
 	LetGo           = letGo
 	EndWhole        = endWhole
+	RuntimeDir      = runtimeDir
 )
 
 // Marker is how a spec's file names the label of a run's specs.

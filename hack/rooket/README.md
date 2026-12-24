@@ -190,6 +190,12 @@ It changes nothing, and says why, when a pin or a chart value differs between
 the checkout and the cluster, the Ceph version included, and when the cluster
 is there but its client config cannot be read.
 
+The slots are locks on files in `XDG_RUNTIME_DIR`, or in `/run/user/<uid>`
+without it. Where neither is, nothing runs until `XDG_RUNTIME_DIR` names a
+directory that everything on the host can use. The scripts that start the
+cluster and take it down get no terminal, so rooket cannot ask for root's
+password there; `rooket sudoers install` spares it the question.
+
 Use of the cluster outside `make check-cluster` holds no slot. So that no one
 takes the cluster down under it, run it under a shared lock on the last one:
 `flock -s "$XDG_RUNTIME_DIR/rgw-go-check.rgw-go-<release>-shared.slot15"

@@ -13,9 +13,10 @@
 # host rgw-go, goes in too, so that an rgw-go a command in the builder starts
 # stays out of the manager's service map as well. RGW_GO_CLUSTER, which
 # ends the cluster's name, goes in with it, and so do the CHECKCLUSTER_
-# variables, by which make check-cluster gets what it was given, and the locks by which the runs
-# of make check-cluster share the cluster (hack/checkcluster), as a run in a
-# builder finds them where the container has its temporary files.
+# variables, by which make check-cluster gets what it was given, and the locks
+# by which its runs share the cluster (hack/checkcluster), whose directory in
+# the container XDG_RUNTIME_DIR names there. A host that has no directory for
+# them gives the builder none either, and make check-cluster says so.
 #
 # Usage: in-builder.sh squid|tentacle command [arguments...]
 set -euo pipefail
@@ -37,16 +38,20 @@ mounts=(-v "${here}/builder-rooket.sh:/usr/local/bin/rooket:ro" -v "${kubectl_bi
 if [[ "${rooket}" == /* && "${rooket}" != /usr/local/bin/rooket ]]; then
 	mounts+=(-v "${here}/builder-rooket.sh:${rooket}:ro")
 fi
-locks=${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/rgw-go-check.${ROOKET_NAME}
-(
-	umask 077
-	mkdir -p "${locks}.runs"
-	touch "${locks}".{queue,start,slot{0..15}}
-)
-for lock in "${locks}".{runs,queue,start,slot{0..15}}; do
-	mounts+=(-v "${lock}:/tmp/${lock##*/}")
-done
 env=(-e ROOKET_NAME)
+runtime=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+if [[ -d "${runtime}" && -w "${runtime}" ]]; then
+	locks=${runtime}/rgw-go-check.${ROOKET_NAME}
+	(
+		umask 077
+		mkdir -p "${locks}.runs"
+		touch "${locks}".{queue,start,slot{0..15}}
+	)
+	for lock in "${locks}".{runs,queue,start,slot{0..15}}; do
+		mounts+=(-v "${lock}:/tmp/${lock##*/}")
+	done
+	env+=(-e XDG_RUNTIME_DIR=/tmp)
+fi
 [[ -z "${RGW_GO_CLUSTER:-}" ]] || env+=(-e RGW_GO_CLUSTER)
 for name in "${!CHECKCLUSTER_@}"; do
 	env+=(-e "${name}")

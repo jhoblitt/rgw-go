@@ -101,12 +101,16 @@ type found struct {
 // none down before it holds every slot, so none goes from under a run. One
 // caller on the host does so at a time.
 func (s sharer) share(ctx context.Context) error {
+	dir, err := lockDir()
+	if err != nil {
+		return err
+	}
 	st, err := s.site(ctx)
 	if err != nil {
 		return err
 	}
 	name := slog.String("cluster", st.Name)
-	l := locks{dir: lockDir(), name: st.Name}
+	l := locks{dir: dir, name: st.Name}
 	held, err := l.take(ctx, "start", func() {
 		slog.InfoContext(ctx, "waiting for another make cluster-shared to end", name)
 	})

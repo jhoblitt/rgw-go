@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"syscall"
 	"time"
 )
@@ -18,14 +19,29 @@ const Slots = 16
 // slotPoll is how often the run at the head of the queue looks for a slot.
 const slotPoll = 200 * time.Millisecond
 
-// lockDir holds a cluster's locks. It is the user's runtime directory, which
-// every checkout on the host shares, and which the kernel's locks outlive no
-// process in.
-func lockDir() string {
-	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
-		return dir
+// lockDir holds the clusters' locks. It is the user's runtime directory, the
+// one place every shell and checkout of the user's on the host has in common.
+// Locks in any other would keep nobody off, so without it there are none.
+func lockDir() (string, error) {
+	return runtimeDir(os.Getenv("XDG_RUNTIME_DIR"), "/run/user", os.Getuid())
+}
+
+// runtimeDir is the directory named, or else uid's own in users, where a login
+// makes it.
+func runtimeDir(named, users string, uid int) (string, error) {
+	if named != "" {
+		return named, nil
 	}
-	return os.TempDir()
+	dir := filepath.Join(users, strconv.Itoa(uid))
+	info, err := os.Lstat(dir)
+	if err == nil {
+		if st, ok := info.Sys().(*syscall.Stat_t); info.IsDir() && ok && int(st.Uid) == uid {
+			return dir, nil
+		}
+		err = errors.New("it is not a directory of this user's")
+	}
+	return "", fmt.Errorf("set XDG_RUNTIME_DIR to a directory of yours, the same one for everything that uses the cluster on this host: "+
+		"it holds the locks that keep a cluster up under a run, and %s cannot stand in for it: %w", dir, err)
 }
 
 // locks are the locks of the cluster name, in dir.
