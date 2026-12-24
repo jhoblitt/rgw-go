@@ -1,3 +1,5 @@
+//go:build integration
+
 package admin_test
 
 import (
@@ -25,6 +27,8 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // doc decodes a JSON document of any shape.
@@ -72,14 +76,13 @@ func xmlElements(b string) []string {
 	}
 }
 
-var _ = Describe("admin bucket routes", func() {
+var _ = Describe("admin bucket routes", cephtest.CheckCluster, func() {
 	var (
-		fx           *fixture
+		fx           *siteFixture
 		createBucket func(name, owner string) *op.BucketRecord
 	)
-	setup := func(rel denc.Release) {
-		GinkgoHelper()
-		fx = newFixtureAt(rel, admin.Config{})
+	BeforeEach(func(ctx SpecContext) {
+		fx = newSiteFixture(ctx, admin.Config{})
 		for _, id := range []string{"test-user1", "test-user2"} {
 			info := meta.NewUserInfo()
 			info.UserID = meta.UserID{ID: id}
@@ -87,7 +90,7 @@ var _ = Describe("admin bucket routes", func() {
 			fx.store.AddUser(info)
 		}
 		createBucket("test", "admin")
-	}
+	})
 	createBucket = func(name, owner string) *op.BucketRecord {
 		GinkgoHelper()
 		o := meta.UserOwner(meta.UserID{ID: owner})
@@ -116,8 +119,6 @@ var _ = Describe("admin bucket routes", func() {
 		Expect(ok).To(BeTrue())
 		return m
 	}
-	BeforeEach(func() { setup(denc.Squid) })
-
 	It("GET /admin/bucket lists the zone's buckets as a bare array of names", func() {
 		res := fx.get("/admin/bucket", "admin")
 		Expect(res.StatusCode).To(Equal(200))
@@ -156,9 +157,17 @@ var _ = Describe("admin bucket routes", func() {
 		Expect(strings.Index(b, `"bucket"`)).To(BeNumerically("<", strings.Index(b, `"tenant"`)))
 		Expect(strings.Index(b, `"tenant"`)).To(BeNumerically("<", strings.Index(b, `"versioning"`)))
 		Expect(b).To(HavePrefix(`{"bucket":"test","tenant":"","versioning":"off","zonegroup":"default","placement_rule":"default-placement","explicit_placement":{"data_pool":"","data_extra_pool":"","index_pool":""},"id":"`))
-		Expect(b).To(ContainSubstring(`"index_type":"Normal","index_generation":0,"object_lock_enabled":false,"mfa_enabled":false,"owner":"admin","num_shards":1,"ver":"0#`))
+		reshard := ""
+		if cephlink.Release() >= denc.Tentacle {
+			reshard = `"reshard_status":"None","judge_reshard_lock_time":"0.000000",`
+		}
+		Expect(b).To(ContainSubstring(`"index_type":"Normal","index_generation":0,` + reshard + `"object_lock_enabled":false,"mfa_enabled":false,"owner":"admin","num_shards":11,"ver":"0#`))
 		for _, k := range []string{"reshard_status", "judge_reshard_lock_time", "read_tracker"} {
-			Expect(m).NotTo(HaveKey(k), "Squid has no %s", k)
+			if cephlink.Release() == denc.Squid {
+				Expect(m).NotTo(HaveKey(k), "Squid has no %s", k)
+			} else {
+				Expect(m).To(HaveKey(k))
+			}
 		}
 
 		res = fx.get("/admin/bucket?bucket=test&format=xml", "admin")
@@ -180,8 +189,7 @@ var _ = Describe("admin bucket routes", func() {
 		Expect(m).To(HaveKeyWithValue("versioning", "enabled"))
 		Expect(stats("/admin/bucket?bucket=test")).To(HaveKeyWithValue("object_lock_enabled", false))
 	})
-	It("writes Tentacle's reshard fields and read_tracker", func() {
-		setup(denc.Tentacle)
+	It("writes Tentacle's reshard fields and read_tracker", cephtest.On(denc.Tentacle), func() {
 		rec, err := fx.store.GetBucket(context.Background(), "", "test")
 		Expect(err).NotTo(HaveOccurred())
 		b := body(fx.get("/admin/bucket?bucket=test", "admin"))
@@ -190,7 +198,6 @@ var _ = Describe("admin bucket routes", func() {
 	})
 	DescribeTable("GET /admin/bucket?bucket= writes a bucket tag's key as a name and never as markup",
 		func(rel denc.Release, wantMembers []string) {
-			setup(rel)
 			o := meta.UserOwner(meta.UserID{ID: "admin"})
 			e := denc.NewEncoder()
 			acl.DefaultPolicy(o, "This is admin").Encode(e, denc.Squid)
@@ -268,13 +275,13 @@ var _ = Describe("admin bucket routes", func() {
 			Expect(els).NotTo(ContainElement("stats/tagset/owner"), "no element a key's bytes opened")
 			Expect(xmlBody).To(ContainSubstring("<nulval>a\ufffdb</nulval>"), "a value XML cannot carry")
 		},
-		Entry("Squid", denc.Squid, []string{
+		Entry("Squid", cephtest.On(denc.Squid), denc.Squid, []string{
 			"bucket", "bucket_quota", "creation_time", "explicit_placement", "id", "index_generation",
 			"index_type", "marker", "master_ver", "max_marker", "mfa_enabled", "mtime", "num_shards",
 			"object_lock_enabled", "owner", "placement_rule", "tagset", "tenant", "usage", "ver",
 			"versioning", "zonegroup",
 		}),
-		Entry("Tentacle", denc.Tentacle, []string{
+		Entry("Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, []string{
 			"bucket", "bucket_quota", "creation_time", "explicit_placement", "id", "index_generation",
 			"index_type", "judge_reshard_lock_time", "marker", "master_ver", "max_marker", "mfa_enabled",
 			"mtime", "num_shards", "object_lock_enabled", "owner", "placement_rule", "read_tracker",
@@ -410,7 +417,7 @@ var _ = Describe("admin bucket routes", func() {
 		Expect(res.StatusCode).To(Equal(404))
 		Expect(errCode(res)).To(Equal("NoSuchKey"))
 	})
-	It("DELETE /admin/bucket?object answers 501 NotImplemented on a versioned bucket and keeps the object", func() {
+	It("DELETE /admin/bucket?object writes a delete marker on a versioned bucket and keeps the object", func() {
 		ctx := context.Background()
 		putObject("test", "k1")
 		rec, err := fx.store.GetBucket(ctx, "", "test")
@@ -418,11 +425,13 @@ var _ = Describe("admin bucket routes", func() {
 		rec.Info.Flags |= meta.BucketVersioned
 		Expect(fx.store.PutBucketInfo(ctx, rec)).To(Succeed())
 		res := fx.request(http.MethodDelete, "/admin/bucket?object&bucket=test&object=k1", "admin")
-		Expect(res.StatusCode).To(Equal(http.StatusNotImplemented))
-		Expect(errCode(res)).To(Equal("NotImplemented"))
+		Expect(res.StatusCode).To(Equal(http.StatusOK), body(res))
 		st, err := fx.store.StatObject(ctx, rec, meta.ObjKey{Name: "k1"})
 		Expect(err).NotTo(HaveOccurred())
-		Expect(st.Exists).To(BeTrue(), "radosgw would hide k1 behind a delete marker, not remove it")
+		Expect(st.Exists).To(BeFalse(), "the delete marker hides k1")
+		st, err = fx.store.StatObject(ctx, rec, meta.ObjKey{Name: "k1", Instance: "null"})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(st.Exists).To(BeTrue(), "k1 is kept as the null version")
 	})
 	It("refuses every bucket route to a caller without the buckets cap", func() {
 		for _, rq := range []struct{ method, path string }{

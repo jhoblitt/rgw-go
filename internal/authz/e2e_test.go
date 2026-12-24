@@ -1,3 +1,5 @@
+//go:build integration
+
 package authz_test
 
 import (
@@ -13,23 +15,24 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/authz"
-	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // The evaluator behind the S3 handler: op.Run calls it from ListBuckets'
 // VerifyPermission, and the handler renders its refusal.
-var _ = Describe("the authorizer behind the S3 handler", func() {
+var _ = Describe("the authorizer behind the S3 handler", cephtest.CheckCluster, func() {
 	const hostID = "4155-z-zg"
 	var (
-		store *memstore.Store
+		store *cephsite.Store
 		bob   *op.UserRecord
 	)
 	BeforeEach(func(ctx SpecContext) {
-		store = memstore.New(memstore.Config{Release: denc.Squid})
+		store = cephsite.New(ctx, cephsite.Config{})
 		bob = store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "bob"}, DisplayName: "Bob", OpMask: op.OpTypeAll})
 		_, err := store.CreateBucket(ctx, op.CreateBucketParams{Name: "bobs", Owner: meta.UserOwner(bob.Info.UserID)})
 		Expect(err).NotTo(HaveOccurred())
@@ -41,7 +44,7 @@ var _ = Describe("the authorizer behind the S3 handler", func() {
 		env := &op.Env{
 			Zone: store, Users: store, Accounts: store, Buckets: store, Objects: store, Multipart: store,
 			Stats: store, Usage: store, Metadata: store, Metrics: op.NopMetrics{},
-			Authz: authz.New(authz.DefaultConfig(denc.Squid)),
+			Authz: authz.New(authz.DefaultConfig(cephlink.Release())),
 			Now:   func() time.Time { return time.Unix(0x68d7a1b2, 0) }, HostID: hostID,
 		}
 		as := s3.AuthenticatorFunc(func(context.Context, *http.Request, op.PayloadForms) (*op.AuthResult, error) {
@@ -96,13 +99,13 @@ var _ = Describe("the authorizer behind the S3 handler", func() {
 
 // The anonymous writer's own rights through the S3 handler: op's
 // BlockPublicAcls check of a write judges the ACL authz.DefaultACL builds.
-var _ = Describe("an anonymous writer behind the S3 handler", func() {
+var _ = Describe("an anonymous writer behind the S3 handler", cephtest.CheckCluster, func() {
 	var (
-		store *memstore.Store
+		store *cephsite.Store
 		h     *s3.Handler
 	)
 	BeforeEach(func(ctx SpecContext) {
-		store = memstore.New(memstore.Config{Release: denc.Squid})
+		store = cephsite.New(ctx, cephsite.Config{})
 		bob := store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "bob"}, DisplayName: "Bob", OpMask: op.OpTypeAll})
 		owner := meta.UserOwner(bob.Info.UserID)
 		pol, err := acl.Canned(acl.Owner{ID: "bob", DisplayName: "Bob"}, acl.Owner{ID: "bob", DisplayName: "Bob"}, "public-read-write")
@@ -114,7 +117,7 @@ var _ = Describe("an anonymous writer behind the S3 handler", func() {
 		env := &op.Env{
 			Zone: store, Users: store, Accounts: store, Buckets: store, Objects: store, Multipart: store,
 			Stats: store, Usage: store, Metadata: store, Metrics: op.NopMetrics{},
-			Authz: authz.New(authz.DefaultConfig(denc.Squid)),
+			Authz: authz.New(authz.DefaultConfig(cephlink.Release())),
 			Now:   func() time.Time { return time.Unix(0x68d7a1b2, 0) }, HostID: "4155-z-zg",
 		}
 		anonymous := s3.AuthenticatorFunc(func(context.Context, *http.Request, op.PayloadForms) (*op.AuthResult, error) {

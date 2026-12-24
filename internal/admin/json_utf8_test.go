@@ -1,3 +1,5 @@
+//go:build integration
+
 package admin_test
 
 import (
@@ -16,10 +18,13 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/admin"
+	rgwcls "github.com/jhoblitt/rgw-go/internal/cls/rgw"
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // markedByte is one mark of an admin JSON text: U+FFFD and a byte past ASCII as
@@ -29,13 +34,13 @@ var markedByte = regexp.MustCompile("\ufffd[89A-F][0-9A-F]")
 // The names below are put into the store as another gateway or a metadata put
 // may leave them there; some no route of rgw-go's would create. marked is the
 // text raw is listed as, and spelled is raw percent-encoded.
-var _ = Describe("an admin JSON document over bytes that are not UTF-8", func() {
+var _ = Describe("an admin JSON document over bytes that are not UTF-8", cephtest.CheckCluster, func() {
 	const raw, spelled, marked = "h\xffx", "h%FFx", "h\ufffdFFx"
-	var fx *fixture
+	var fx *siteFixture
 	setup := func(ctx context.Context, rel denc.Release) {
 		GinkgoHelper()
 		owner := meta.UserOwner(meta.UserID{ID: raw})
-		fx = newFixtureAt(rel, admin.Config{})
+		fx = newSiteFixtureAt(ctx, rel, admin.Config{})
 		for _, id := range []string{raw, spelled, "é", "n\uffff"} {
 			info := meta.NewUserInfo()
 			info.UserID = meta.UserID{ID: id}
@@ -65,7 +70,7 @@ var _ = Describe("an admin JSON document over bytes that are not UTF-8", func() 
 				Attrs:     map[string][]byte{meta.AttrACL: ae.Bytes(), tags.Attr: te.Bytes()},
 			})
 			Expect(err).NotTo(HaveOccurred())
-			for _, key := range []string{raw, spelled, "é", "a\x00b", "n\uffff"} {
+			for _, key := range []string{raw, spelled, "é", "n\uffff"} {
 				_, err := fx.store.PutObject(ctx, rec, meta.ObjKey{Name: key}, strings.NewReader("hello"), op.PutParams{Size: 5})
 				Expect(err).NotTo(HaveOccurred())
 			}
@@ -75,6 +80,20 @@ var _ = Describe("an admin JSON document over bytes that are not UTF-8", func() 
 			Owner: raw, Payer: spelled, Bucket: raw, Epoch: 1789000000,
 			Categories: map[string]op.UsageData{raw: {Ops: 1}, spelled: {Ops: 2}},
 		})
+	}
+	// listNUL lists a key that holds a NUL byte in each bucket. librados' C API
+	// names no such object, so the entry is all there is of it here, where
+	// radosgw can write both.
+	listNUL := func(ctx context.Context) {
+		GinkgoHelper()
+		for _, name := range []string{raw, spelled, "test"} {
+			rec, err := fx.store.GetBucket(ctx, "", name)
+			Expect(err).NotTo(HaveOccurred())
+			entry := rgwcls.NewDirEntry()
+			entry.Key, entry.Exists = rgwcls.ObjKey{Name: "a\x00b"}, true
+			pool, ns, shard := fx.store.Shard(rec, entry.Key.Name)
+			fx.store.Site.PutEntry(pool, ns, shard, entry.Key.Name, entry)
+		}
 	}
 	get := func(path string) string {
 		GinkgoHelper()
@@ -95,6 +114,7 @@ var _ = Describe("an admin JSON document over bytes that are not UTF-8", func() 
 	DescribeTable("parses on every route that answers with a stored name or value",
 		func(ctx SpecContext, rel denc.Release) {
 			setup(ctx, rel)
+			listNUL(ctx)
 			paths := []string{
 				"/admin/user?list",
 				"/admin/user?uid=" + url.QueryEscape("h%FFx"),
@@ -126,18 +146,19 @@ var _ = Describe("an admin JSON document over bytes that are not UTF-8", func() 
 				parsed(get(p), &v)
 			}
 		},
-		Entry("Squid", denc.Squid),
-		Entry("Tentacle", denc.Tentacle),
+		Entry("Squid", cephtest.On(denc.Squid), denc.Squid),
+		Entry("Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 	)
 
 	DescribeTable("marks the bytes of a listed name that are not UTF-8, and lists every other as radosgw writes it",
 		func(ctx SpecContext, rel denc.Release) {
 			setup(ctx, rel)
+			listNUL(ctx)
 			users := `"admin","h%FFx","` + marked + `","nocaps","n` + "\uffff" + `","é"`
-			Expect(get("/admin/metadata/user")).To(Equal(`[` + users + `]`))
-			Expect(get("/admin/user?list")).To(HavePrefix(`{"keys":[` + users + `]`))
-			Expect(get("/admin/metadata/bucket")).To(Equal(`["h%FFx","` + marked + `","test"]`))
-			Expect(get("/admin/bucket")).To(Equal(`["h%FFx","` + marked + `","test"]`))
+			Expect(sorted(get("/admin/metadata/user"))).To(Equal(`[` + users + `]`))
+			Expect(sorted(get("/admin/user?list"))).To(HavePrefix(`{"keys":[` + users + `]`))
+			Expect(sorted(get("/admin/metadata/bucket"))).To(Equal(`["h%FFx","` + marked + `","test"]`))
+			Expect(sorted(get("/admin/bucket"))).To(Equal(`["h%FFx","` + marked + `","test"]`))
 			Expect(get("/admin/bucket?index&check-objects=true&fix=true&bucket=test")).To(ContainSubstring(
 				`"objects":{"object":"a\u0000b","object":"h%FFx","object":"` + marked + `","object":"n` + "\uffff" + `","object":"é"}`))
 			var stats struct {
@@ -146,8 +167,8 @@ var _ = Describe("an admin JSON document over bytes that are not UTF-8", func() 
 			parsed(get("/admin/bucket?bucket=test"), &stats)
 			Expect(stats.Tagset).To(Equal(map[string]string{marked: "v" + marked, spelled: "v" + spelled, "é": "vé", "z": "vz"}))
 		},
-		Entry("Squid", denc.Squid),
-		Entry("Tentacle", denc.Tentacle),
+		Entry("Squid", cephtest.On(denc.Squid), denc.Squid),
+		Entry("Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 	)
 
 	// state is what the store holds of the two users, their access keys, and
@@ -182,29 +203,30 @@ var _ = Describe("an admin JSON document over bytes that are not UTF-8", func() 
 	}
 	DescribeTable("changes no other user, bucket or object by a listed name sent back, encoded once",
 		func(ctx SpecContext, method, path string, status int) {
-			for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-				setup(ctx, rel)
-				var doc string
-				if method == http.MethodPut && strings.HasPrefix(path, "/admin/metadata/") {
-					doc = document(strings.TrimPrefix(strings.Split(path, "?")[0], "/admin/metadata/"))
-				}
-				// The third user in byte order is the one named raw.
-				var ids []string
-				parsed(get("/admin/metadata/user"), &ids)
-				listed := ids[2]
-				limiter := meta.NewUserInfo()
-				limiter.UserID = meta.UserID{ID: "limiter"}
-				Expect(limiter.Caps.AddString("ratelimit=*")).To(Succeed())
-				fx.store.AddUser(limiter)
-				as := "admin"
-				if strings.HasPrefix(path, "/admin/ratelimit") {
-					as = "limiter"
-				}
-				before := state(ctx)
-				res := fx.requestBody(method, path+url.QueryEscape(listed), as, strings.NewReader(doc))
-				Expect(res.StatusCode).To(Equal(status), "%s: %s", rel, body(res))
-				Expect(state(ctx)).To(Equal(before), "%s", rel)
+			rel := cephlink.Release()
+
+			setup(ctx, rel)
+			var doc string
+			if method == http.MethodPut && strings.HasPrefix(path, "/admin/metadata/") {
+				doc = document(strings.TrimPrefix(strings.Split(path, "?")[0], "/admin/metadata/"))
 			}
+			// The third user in byte order is the one named raw.
+			var ids []string
+			parsed(get("/admin/metadata/user"), &ids)
+			slices.Sort(ids)
+			listed := ids[2]
+			limiter := meta.NewUserInfo()
+			limiter.UserID = meta.UserID{ID: "limiter"}
+			Expect(limiter.Caps.AddString("ratelimit=*")).To(Succeed())
+			fx.store.AddUser(limiter)
+			as := "admin"
+			if strings.HasPrefix(path, "/admin/ratelimit") {
+				as = "limiter"
+			}
+			before := state(ctx)
+			res := fx.requestBody(method, path+url.QueryEscape(listed), as, strings.NewReader(doc))
+			Expect(res.StatusCode).To(Equal(status), "%s: %s", rel, body(res))
+			Expect(state(ctx)).To(Equal(before), "%s", rel)
 		},
 		Entry("a metadata remove of a user", http.MethodDelete, "/admin/metadata/user?key=", 404),
 		Entry("a metadata put of the user's own document", http.MethodPut, "/admin/metadata/user?update-type=always&key=", 409),
@@ -235,8 +257,8 @@ var _ = Describe("an admin JSON document over bytes that are not UTF-8", func() 
 			Expect(get("/admin/metadata/user?key=h%FFx")).To(ContainSubstring(`"display_name":"name of ` + marked + `"`))
 			Expect(get("/admin/user?uid=h%FFx")).To(ContainSubstring(`"display_name":"name of ` + marked + `"`))
 		},
-		Entry("Squid", denc.Squid),
-		Entry("Tentacle", denc.Tentacle),
+		Entry("Squid", cephtest.On(denc.Squid), denc.Squid),
+		Entry("Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 	)
 
 	DescribeTable("takes a listed percent-encoding for the bytes it spells where radosgw decodes an argument twice",
@@ -252,8 +274,8 @@ var _ = Describe("an admin JSON document over bytes that are not UTF-8", func() 
 				Expect(err).To(MatchError(op.ErrNoSuchUser), path)
 			}
 		},
-		Entry("Squid", denc.Squid),
-		Entry("Tentacle", denc.Tentacle),
+		Entry("Squid", cephtest.On(denc.Squid), denc.Squid),
+		Entry("Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 	)
 
 	DescribeTable("stores the marked text of a document put back as it was read, for a value that is not UTF-8",
@@ -277,8 +299,8 @@ var _ = Describe("an admin JSON document over bytes that are not UTF-8", func() 
 				Expect(rec.Info.AccessKeys["plain"].Secret).To(Equal(step.after), "secret key %q", step.stored)
 			}
 		},
-		Entry("Squid", denc.Squid),
-		Entry("Tentacle", denc.Tentacle),
+		Entry("Squid", cephtest.On(denc.Squid), denc.Squid),
+		Entry("Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 	)
 
 	// pages lists the buckets of the user "o" one to a page, each page after
@@ -287,7 +309,7 @@ var _ = Describe("an admin JSON document over bytes that are not UTF-8", func() 
 	// names need.
 	pages := func(ctx context.Context, rel denc.Release, names []string) (listed, markers []string) {
 		GinkgoHelper()
-		fx = newFixtureAt(rel, admin.Config{})
+		fx = newSiteFixtureAt(ctx, rel, admin.Config{})
 		info := meta.NewUserInfo()
 		info.UserID = meta.UserID{ID: "o"}
 		fx.store.AddUser(info)
@@ -317,11 +339,11 @@ var _ = Describe("an admin JSON document over bytes that are not UTF-8", func() 
 	}
 	DescribeTable("pages through a user's buckets by the marker it answers, whatever bytes the names hold",
 		func(ctx SpecContext, names, wantListed, wantMarkers []string) {
-			for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-				listed, markers := pages(ctx, rel, names)
-				Expect(listed).To(Equal(wantListed), "%s", rel)
-				Expect(markers).To(HaveExactElements(wantMarkers), "%s", rel)
-			}
+			rel := cephlink.Release()
+
+			listed, markers := pages(ctx, rel, names)
+			Expect(listed).To(Equal(wantListed), "%s", rel)
+			Expect(markers).To(HaveExactElements(wantMarkers), "%s", rel)
 		},
 		Entry("a name whose marked text sorts before it",
 			[]string{"a", "b\xff", "c"}, []string{"a", "b\ufffdFF", "c"}, []string{"a", "b%FF"}),
@@ -336,7 +358,7 @@ var _ = Describe("an admin JSON document over bytes that are not UTF-8", func() 
 			[]string{"a", "b%41", "b5", "c"}, []string{"a", "b%41", "c"}, []string{"a", "b%41"}),
 	)
 	It("writes the marker of a name that is not UTF-8 alike in XML and HTML", func(ctx SpecContext) {
-		pages(ctx, denc.Tentacle, []string{"b\xff", "c"})
+		pages(ctx, cephlink.Release(), []string{"b\xff", "c"})
 		Expect(get("/admin/bucket?uid=o&max-entries=1&format=xml")).To(ContainSubstring("<marker>b%FF</marker>"))
 		Expect(get("/admin/bucket?uid=o&max-entries=1&format=html")).To(ContainSubstring("<li>marker: b%FF</li>"))
 	})
@@ -362,23 +384,23 @@ var _ = Describe("an admin JSON document over bytes that are not UTF-8", func() 
 	}
 	DescribeTable("creates under a listed name sent back, on the routes that create, and leaves the name listed alone",
 		func(ctx SpecContext, method, path string, touched []string, made func(ctx context.Context) error) {
-			for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-				setup(ctx, rel)
-				var doc string
-				if strings.HasPrefix(path, "/admin/metadata/") {
-					// Other keys than the ones the user listed holds.
-					doc = strings.ReplaceAll(document("user"), "AK", "NK")
-				}
-				before := state(ctx)
-				Expect(made(ctx)).NotTo(Succeed(), "%s", rel)
-				res := fx.requestBody(method, path+url.QueryEscape(marked), "admin", strings.NewReader(doc))
-				Expect(res.StatusCode).To(BeNumerically("<", 300), "%s: %s", rel, body(res))
-				Expect(made(ctx)).To(Succeed(), "%s", rel)
-				after := state(ctx)
-				for k, v := range before {
-					if !slices.Contains(touched, k) {
-						Expect(after[k]).To(Equal(v), "%s: %s", rel, k)
-					}
+			rel := cephlink.Release()
+
+			setup(ctx, rel)
+			var doc string
+			if strings.HasPrefix(path, "/admin/metadata/") {
+				// Other keys than the ones the user listed holds.
+				doc = strings.ReplaceAll(document("user"), "AK", "NK")
+			}
+			before := state(ctx)
+			Expect(made(ctx)).NotTo(Succeed(), "%s", rel)
+			res := fx.requestBody(method, path+url.QueryEscape(marked), "admin", strings.NewReader(doc))
+			Expect(res.StatusCode).To(BeNumerically("<", 300), "%s: %s", rel, body(res))
+			Expect(made(ctx)).To(Succeed(), "%s", rel)
+			after := state(ctx)
+			for k, v := range before {
+				if !slices.Contains(touched, k) {
+					Expect(after[k]).To(Equal(v), "%s: %s", rel, k)
 				}
 			}
 		},
@@ -395,7 +417,7 @@ var _ = Describe("an admin JSON document over bytes that are not UTF-8", func() 
 			res := fx.requestBody(http.MethodPut, "/admin/metadata/user?update-type=always&key=h%FFx", "admin", strings.NewReader(document("user")))
 			Expect(res.StatusCode).To(Equal(http.StatusBadRequest), body(res))
 		},
-		Entry("Squid", denc.Squid),
-		Entry("Tentacle", denc.Tentacle),
+		Entry("Squid", cephtest.On(denc.Squid), denc.Squid),
+		Entry("Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 	)
 })

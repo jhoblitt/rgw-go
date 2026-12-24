@@ -1,3 +1,5 @@
+//go:build integration
+
 package admin_test
 
 import (
@@ -12,9 +14,10 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/admin"
 	"github.com/jhoblitt/rgw-go/internal/meta"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("admin realm and period routes", func() {
+var _ = Describe("admin realm and period routes", cephtest.CheckCluster, func() {
 	const (
 		realmJSON = `{"id":"R","name":"r1","current_period":"P","epoch":2}`
 		// tierSecret is a made-up cloud tier secret key, which
@@ -22,9 +25,9 @@ var _ = Describe("admin realm and period routes", func() {
 		// period getter masks.
 		tierSecret = "made-up-tier-secret"
 	)
-	var fx *fixture
-	BeforeEach(func() {
-		fx = newFixture(admin.Config{})
+	var fx *siteFixture
+	BeforeEach(func(ctx SpecContext) {
+		fx = newSiteFixture(ctx, admin.Config{})
 		fx.store.AddRealm(meta.Realm{ID: "R", Name: "r1", CurrentPeriod: "P", Epoch: 2})
 		fx.store.SetDefaultRealm("R")
 		zone := meta.NewZone()

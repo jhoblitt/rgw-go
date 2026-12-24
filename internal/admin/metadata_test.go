@@ -1,3 +1,5 @@
+//go:build integration
+
 package admin_test
 
 import (
@@ -9,6 +11,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,6 +24,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // failingBody is a request body whose last read fails, as a payload whose
@@ -45,13 +50,28 @@ func wireHeader(h http.Header, name string) []string { return h[name] }
 // rather than the suite.
 const listTimeout = 10 * time.Second
 
-var _ = Describe("admin metadata routes", func() {
+var listing = regexp.MustCompile(`"[^"]*"(,"[^"]*")+|(<key>[^<]*</key>)+`)
+
+// sorted is doc with the names of a listing in it in byte order: RADOS lists a
+// pool in the order of its objects' hashes.
+func sorted(doc string) string {
+	return listing.ReplaceAllStringFunc(doc, func(names string) string {
+		sep, all := ",", strings.Split(names, ",")
+		if strings.HasPrefix(names, "<") {
+			sep, all = "", strings.SplitAfter(names, "</key>")
+		}
+		slices.Sort(all)
+		return strings.Join(all, sep)
+	})
+}
+
+var _ = Describe("admin metadata routes", cephtest.CheckCluster, func() {
 	var (
-		fx   *fixture
+		fx   *siteFixture
 		inst string
 	)
-	BeforeEach(func() {
-		fx = newFixture(admin.Config{})
+	BeforeEach(func(ctx SpecContext) {
+		fx = newSiteFixture(ctx, admin.Config{})
 		info := meta.NewUserInfo()
 		info.UserID = meta.UserID{ID: "leseb"}
 		info.DisplayName = "This is leseb"
@@ -128,26 +148,42 @@ var _ = Describe("admin metadata routes", func() {
 		return rec.Version
 	}
 
+	// userPages lists the three users one to a page, each page after the
+	// marker the store answers the last with.
+	userPages := func(ctx context.Context) (names, markers []string) {
+		GinkgoHelper()
+		marker := ""
+		for more := true; more && len(names) < 4; {
+			keys, next, truncated, err := fx.store.List(ctx, "user", marker, 1)
+			Expect(err).NotTo(HaveOccurred())
+			names, markers = append(names, keys...), append(markers, next)
+			marker, more = next, truncated
+		}
+		Expect(names).To(ConsistOf("admin", "leseb", "nocaps"))
+		return names, markers
+	}
+
 	It("lists a section as the bare array go-ceph's GetUsers reads", func(sctx SpecContext) {
 		res := resIn(sctx, "/admin/metadata/user")
 		Expect(res.StatusCode).To(Equal(200))
 		Expect(res.Header.Get("Content-Type")).To(Equal("application/json"))
-		Expect(body(res)).To(Equal(`["admin","leseb","nocaps"]`))
+		Expect(sorted(body(res))).To(Equal(`["admin","leseb","nocaps"]`))
 		Expect(getIn(sctx, "/admin/metadata/bucket")).To(Equal(`["test"]`))
 		Expect(getIn(sctx, "/admin/metadata/bucket.instance")).To(Equal(`["` + inst + `"]`))
 		Expect(getIn(sctx, "/admin/metadata")).To(Equal(`["bucket","bucket.instance","otp","user"]`), "the top level lists the sections")
 	}, SpecTimeout(listTimeout))
 	It("pages with max-entries, the marker base64-wrapped, and continues from it", func(sctx SpecContext) {
-		b := getIn(sctx, "/admin/metadata/user?max-entries=1")
-		marker := base64.StdEncoding.EncodeToString([]byte("admin"))
-		Expect(b).To(Equal(`{"keys":["admin"],"truncated":true,"count":1,"marker":"` + marker + `"}`))
-		b = getIn(sctx, "/admin/metadata/user?max-entries=1&marker="+url.QueryEscape(marker))
-		Expect(b).To(Equal(`{"keys":["leseb"],"truncated":true,"count":1,"marker":"` + base64.StdEncoding.EncodeToString([]byte("leseb")) + `"}`))
-		Expect(getIn(sctx, "/admin/metadata/user?max-entries=5&marker="+url.QueryEscape(marker))).To(Equal(`{"keys":["leseb","nocaps"],"truncated":false,"count":2}`))
+		names, markers := userPages(sctx)
+		wrap := func(marker string) string { return base64.StdEncoding.EncodeToString([]byte(marker)) }
+		page := "/admin/metadata/user?max-entries=1"
+		Expect(getIn(sctx, page)).To(Equal(`{"keys":["` + names[0] + `"],"truncated":true,"count":1,"marker":"` + wrap(markers[0]) + `"}`))
+		page += "&marker=" + url.QueryEscape(wrap(markers[0]))
+		Expect(getIn(sctx, page)).To(Equal(`{"keys":["` + names[1] + `"],"truncated":true,"count":1,"marker":"` + wrap(markers[1]) + `"}`))
+		Expect(getIn(sctx, "/admin/metadata/user?max-entries=5&marker="+url.QueryEscape(wrap(markers[0])))).To(Equal(`{"keys":["` + names[1] + `","` + names[2] + `"],"truncated":false,"count":2}`))
 		Expect(getIn(sctx, "/admin/metadata/user?max-entries=0")).To(Equal(`{"keys":[],"truncated":true,"count":0,"marker":""}`), "one call for none, which reports what follows")
 	}, SpecTimeout(listTimeout))
 	It("lists from the beginning for a marker that is not base64", func(sctx SpecContext) {
-		Expect(getIn(sctx, "/admin/metadata/user?marker=%21%21%21")).To(Equal(`["admin","leseb","nocaps"]`))
+		Expect(sorted(getIn(sctx, "/admin/metadata/user?marker=%21%21%21"))).To(Equal(`["admin","leseb","nocaps"]`))
 	}, SpecTimeout(listTimeout))
 	DescribeTable("reads max-entries as strict_strtol, cast to unsigned",
 		func(sctx SpecContext, v string, status int) {
@@ -165,7 +201,7 @@ var _ = Describe("admin metadata routes", func() {
 		Entry("past int", "2147483648", 400, SpecTimeout(listTimeout)),
 	)
 	It("lists every key for a wrapped negative max-entries", func(sctx SpecContext) {
-		Expect(getIn(sctx, "/admin/metadata/user?max-entries=-1")).To(Equal(`{"keys":["admin","leseb","nocaps"],"truncated":false,"count":3}`))
+		Expect(sorted(getIn(sctx, "/admin/metadata/user?max-entries=-1"))).To(Equal(`{"keys":["admin","leseb","nocaps"],"truncated":false,"count":3}`))
 	}, SpecTimeout(listTimeout))
 	It("gets a user as RGWMetadataManager::get renders it", func() {
 		b := get("/admin/metadata/user?key=admin")
@@ -178,6 +214,22 @@ var _ = Describe("admin metadata routes", func() {
 		Expect(doc).To(HaveKeyWithValue("key", "user:admin"))
 		Expect(get("/admin/metadata/user?myself")).To(Equal(b), "myself names the requester")
 		Expect(get("/admin/metadata?key=user:admin")).To(Equal(b), "a section-less key frames the whole key")
+	})
+	// RGWOp_Metadata_Get_Myself takes the owner's id for the key
+	// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_metadata.cc#L71-L75 at v19.2.7,
+	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_metadata.cc#L71-L75 at v20.2.4).
+	It("names the account with myself for an account's user, whom the user section does not have under that id", func() {
+		account := fx.store.AddAccount(meta.AccountInfo{ID: "RGW00000000000000001", Name: "acme"}).Info.ID
+		info := meta.NewUserInfo()
+		info.UserID, info.AccountID = meta.UserID{ID: "member"}, account
+		Expect(info.Caps.AddString("metadata=read")).To(Succeed())
+		fx.store.AddUser(info)
+		Expect(fx.get("/admin/metadata/user?key=member", "member").StatusCode).To(Equal(http.StatusOK))
+		asked := fx.store.Site.Record(fx.store.Site.At(fx.store.User(meta.UserID{ID: account})))
+		res := fx.get("/admin/metadata/user?myself", "member")
+		Expect(res.StatusCode).To(Equal(http.StatusNotFound))
+		Expect(errCode(res)).To(Equal("NoSuchKey"))
+		Expect(asked.Ops()).NotTo(BeEmpty(), "the account's id, as a user's")
 	})
 	It("gets a bucket entry point and a bucket instance", func() {
 		b := get("/admin/metadata/bucket?key=test")
@@ -262,8 +314,7 @@ var _ = Describe("admin metadata routes", func() {
 		Expect(res.Header.Get("RGWX_UPDATE_VERSION")).To(Equal("ver:0,tag:"))
 	})
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		It("reports a stored version tag's control bytes as spaces on "+rel.String()+", which radosgw sends as they are", func() {
-			fx = newFixtureAt(rel, admin.Config{})
+		It("reports a stored version tag's control bytes as spaces on "+rel.String()+", which radosgw sends as they are", cephtest.On(rel), func() {
 			ctx := context.Background()
 			rec, err := fx.store.GetUser(ctx, meta.UserID{ID: "admin"})
 			Expect(err).NotTo(HaveOccurred())
@@ -274,8 +325,7 @@ var _ = Describe("admin metadata routes", func() {
 			Expect(wireHeader(res.Header(), "RGWX_UPDATE_VERSION")).To(Equal([]string{"ver:1,tag:t a g"}))
 		})
 	}
-	It("lets update-type decide on Tentacle too, whose radosgw applies every put", func() {
-		fx = newFixtureAt(denc.Tentacle, admin.Config{})
+	It("lets update-type decide on Tentacle too, whose radosgw applies every put", cephtest.On(denc.Tentacle), func() {
 		doc := string(putDoc("user", "admin", 0))
 		res := fx.requestBody(http.MethodPut, "/admin/metadata/user?key=admin&update-type=update-by-version", "admin", strings.NewReader(doc))
 		Expect(res.StatusCode).To(Equal(204), body(res))
@@ -384,11 +434,11 @@ var _ = Describe("admin metadata routes", func() {
 		Expect(errCode(res)).To(Equal("NoSuchKey"))
 	})
 	It("lists users through user?list, the marker as the lister returns it", func(sctx SpecContext) {
-		b := getIn(sctx, "/admin/user?list&max-entries=1")
-		Expect(b).To(Equal(`{"keys":["admin"],"truncated":true,"count":1,"marker":"admin"}`))
-		Expect(getIn(sctx, "/admin/user?list&max-entries=1&marker=admin")).To(Equal(`{"keys":["leseb"],"truncated":true,"count":1,"marker":"leseb"}`))
-		Expect(getIn(sctx, "/admin/user?list")).To(Equal(`{"keys":["admin","leseb","nocaps"],"truncated":false,"count":3}`))
-		Expect(getIn(sctx, "/admin/user?list&max-entries=bogus")).To(Equal(`{"keys":["admin","leseb","nocaps"],"truncated":false,"count":3}`), "get_uint32 unchecked: the default")
+		names, markers := userPages(sctx)
+		Expect(getIn(sctx, "/admin/user?list&max-entries=1")).To(Equal(`{"keys":["` + names[0] + `"],"truncated":true,"count":1,"marker":"` + markers[0] + `"}`))
+		Expect(getIn(sctx, "/admin/user?list&max-entries=1&marker="+url.QueryEscape(markers[0]))).To(Equal(`{"keys":["` + names[1] + `"],"truncated":true,"count":1,"marker":"` + markers[1] + `"}`))
+		Expect(sorted(getIn(sctx, "/admin/user?list"))).To(Equal(`{"keys":["admin","leseb","nocaps"],"truncated":false,"count":3}`))
+		Expect(sorted(getIn(sctx, "/admin/user?list&max-entries=bogus"))).To(Equal(`{"keys":["admin","leseb","nocaps"],"truncated":false,"count":3}`), "get_uint32 unchecked: the default")
 	}, SpecTimeout(listTimeout))
 	It("renders metadata in XML without a declaration, and the user list with one", func(sctx SpecContext) {
 		b := getIn(sctx, `/admin/metadata/user?key=admin&format=xml`)
@@ -399,11 +449,11 @@ var _ = Describe("admin metadata routes", func() {
 		Expect(getIn(sctx, `/admin/metadata/user?key=leseb&format=xml`)).To(ContainSubstring(`<keys><key><user>leseb</user><access_key>`))
 		res := resIn(sctx, `/admin/metadata/user?format=xml`)
 		Expect(res.Header.Get("Content-Type")).To(Equal("application/xml"))
-		Expect(body(res)).To(Equal(`<keys><key>admin</key><key>leseb</key><key>nocaps</key></keys>`))
-		Expect(getIn(sctx, `/admin/metadata/user?max-entries=1&format=xml`)).To(MatchRegexp(`^<result><keys><key>admin</key></keys><truncated>true</truncated><count>1</count><marker>[A-Za-z0-9+/=]+</marker></result>$`))
+		Expect(sorted(body(res))).To(Equal(`<keys><key>admin</key><key>leseb</key><key>nocaps</key></keys>`))
+		Expect(getIn(sctx, `/admin/metadata/user?max-entries=1&format=xml`)).To(MatchRegexp(`^<result><keys><key>(admin|leseb|nocaps)</key></keys><truncated>true</truncated><count>1</count><marker>[A-Za-z0-9+/=]+</marker></result>$`))
 		res = resIn(sctx, `/admin/user?list&format=xml`)
 		Expect(res.Header.Get("Content-Type")).To(Equal("application/xml"))
-		Expect(body(res)).To(Equal(`<?xml version="1.0" encoding="UTF-8"?><result><keys><key>admin</key><key>leseb</key><key>nocaps</key></keys><truncated>false</truncated><count>3</count></result>`))
+		Expect(sorted(body(res))).To(Equal(`<?xml version="1.0" encoding="UTF-8"?><result><keys><key>admin</key><key>leseb</key><key>nocaps</key></keys><truncated>false</truncated><count>3</count></result>`))
 	}, SpecTimeout(listTimeout))
 	DescribeTable("refuses a caller without radosgw's cap, before anything is read",
 		func(method, path, caps string) {

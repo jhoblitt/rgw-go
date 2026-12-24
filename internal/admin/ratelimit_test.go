@@ -1,3 +1,5 @@
+//go:build integration
+
 package admin_test
 
 import (
@@ -10,15 +12,16 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/admin"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("admin ratelimit routes", func() {
+var _ = Describe("admin ratelimit routes", cephtest.CheckCluster, func() {
 	const (
 		ones  = `{"max_read_ops":1,"max_write_ops":1,"max_read_bytes":1,"max_write_bytes":1,"enabled":true}`
 		zeros = `{"max_read_ops":0,"max_write_ops":0,"max_read_bytes":0,"max_write_bytes":0,"enabled":false}`
 		setB  = "/admin/ratelimit?ratelimit-scope=bucket&bucket=b&enabled=true&max-read-ops=1&max-write-ops=1&max-read-bytes=1&max-write-bytes=1"
 	)
-	var fx *fixture
+	var fx *siteFixture
 	addUser := func(id, caps string) {
 		GinkgoHelper()
 		info := meta.NewUserInfo()
@@ -29,7 +32,7 @@ var _ = Describe("admin ratelimit routes", func() {
 		fx.store.AddUser(info)
 	}
 	BeforeEach(func(ctx SpecContext) {
-		fx = newFixture(admin.Config{})
+		fx = newSiteFixture(ctx, admin.Config{})
 		addUser("rl", "ratelimit=*")
 		addUser("alice", "")
 		_, err := fx.store.CreateBucket(ctx, op.CreateBucketParams{

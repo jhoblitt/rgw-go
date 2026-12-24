@@ -326,6 +326,16 @@ var _ = Describe("serve's startup once the store is open", func() {
 		Expect(dialErr).NotTo(HaveOccurred(), "a TCP dial to the frontend while the registration runs")
 	})
 
+	It("neither registers nor serves when it cannot drop its privileges", func(ctx SpecContext) {
+		refused := errors.New("setgroups: operation not permitted")
+		err := cli.StartGateway(ctx, fe, func() error { return refused },
+			func(context.Context) error { return errors.New("the store's workers ran") }, // ends a startup that goes on
+			cli.ServiceMap{Registrar: reg, Daemon: "4721", Metadata: md, Interval: func() (int64, error) { return 0, nil }})
+		Expect(err).To(MatchError(refused))
+		Expect(st.get()).To(Equal([]string{"listen"}))
+		Expect(reg.ServiceRegisterCallCount()).To(BeZero())
+	})
+
 	It("registers once, as daemon 4721 of service rgw, with the metadata, and sends its status", func(ctx SpecContext) {
 		start(ctx, cli.ServiceMap{Registrar: reg, Daemon: "4721", Metadata: md, Interval: func() (int64, error) { return 0, nil }})
 		Expect(reg.ServiceRegisterCallCount()).To(Equal(1))

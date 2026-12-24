@@ -1,3 +1,5 @@
+//go:build integration
+
 package authz_test
 
 import (
@@ -7,23 +9,24 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/denc"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // radosgw finds a condition's key only as the policy spells it
 // (docs/ceph-upstream-bugs.md, "radosgw matches condition key names
 // case-sensitively"), so there an Allow on S3:X-Amz-Acl that holds on an absent
 // key grants a write whatever ACL it names.
-var _ = Describe("a policy whose only grant is an Allow conditioned on S3:X-Amz-Acl", func() {
+var _ = Describe("a policy whose only grant is an Allow conditioned on S3:X-Amz-Acl", cephtest.CheckCluster, func() {
 	const boFC = "bucket-owner-full-control"
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
 		for _, g := range policyGrants {
-			DescribeTable("in a "+g.name+" policy on "+rel.String(),
+			DescribeTable("in a "+g.name+" policy on "+rel.String(), cephtest.On(rel),
 				// publicRead, ownerFull and none are the answers to a write that
 				// sends public-read, one that sends bucket-owner-full-control
 				// and one that sends no ACL. A part and a completion have no
 				// ACL key, so they answer as none.
 				func(ctx SpecContext, conditions string, publicRead, ownerFull, none int) {
-					f := newFixture(rel)
+					f := newSiteFixture(ctx, rel)
 					part, complete, parts := uploadWithPart(ctx, g.handler(f, ""), g.bucket)
 					h := g.handler(f, conditions)
 					object, acls := "/"+g.bucket+"/k", map[string]int{"public-read": publicRead, boFC: ownerFull, "": none}

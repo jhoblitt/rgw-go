@@ -1,3 +1,5 @@
+//go:build integration
+
 package authz_test
 
 import (
@@ -11,6 +13,7 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // Squid's radosgw holds a Null on an absent key whatever its value says
@@ -18,16 +21,16 @@ import (
 // so an Allow that asks for s3:x-amz-acl's presence would grant there the
 // CreateMultipartUpload that names no ACL, the CopyObject that names none and
 // every completion, none of whose checks holds the key.
-var _ = Describe("a bucket policy whose only grant is an Allow under Null s3:x-amz-acl", func() {
+var _ = Describe("a bucket policy whose only grant is an Allow under Null s3:x-amz-acl", cephtest.CheckCluster, func() {
 	for _, rel := range []struct {
 		name    string
 		release denc.Release
 	}{{"Squid", denc.Squid}, {"Tentacle", denc.Tentacle}} {
-		DescribeTable("on "+rel.name,
+		DescribeTable("on "+rel.name, cephtest.On(rel.release),
 			// want is the answer to a create, a copy and a completion that
 			// name no ACL.
 			func(ctx SpecContext, condition string, want int) {
-				f := newFixture(rel.release)
+				f := newSiteFixture(ctx, rel.release)
 				h := writeHandler(f, func() *op.AuthResult { return &op.AuthResult{Identity: bob()} })
 				allow := func(condition string) string {
 					return doc(readPolbkt, `{"Effect": "Allow", "Principal": "*", "Action": "s3:PutObject", "Resource": "arn:aws:s3:::polbkt/*"`+condition+`}`)

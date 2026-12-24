@@ -1,3 +1,5 @@
+//go:build integration
+
 package authz_test
 
 import (
@@ -17,6 +19,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
 	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // errorCodeRE finds an S3 error document's Code.
@@ -27,12 +30,12 @@ var errorCodeRE = regexp.MustCompile(`<Code>([^<]*)</Code>`)
 // read one of them, Squid's the value added last and Tentacle's the first.
 // Amazon S3 refuses such a set, and rgw-go refuses it on every write that
 // stores one: a header before the write is authorized, a body once it is.
-var _ = Describe("a tag set that names a key twice", func() {
+var _ = Describe("a tag set that names a key twice", cephtest.CheckCluster, func() {
 	for _, rel := range []struct {
 		name    string
 		release denc.Release
 	}{{"Squid", denc.Squid}, {"Tentacle", denc.Tentacle}} {
-		Describe("on "+rel.name, func() {
+		Describe("on "+rel.name, cephtest.On(rel.release), func() {
 			const (
 				setTags  = "X-Amz-Tagging"
 				levelKey = "s3:RequestObjectTag/level"
@@ -50,12 +53,8 @@ var _ = Describe("a tag set that names a key twice", func() {
 			allowAll := func() op.Identity {
 				return withUserPolicy(accountIdentity(ownAcct, "u1", meta.IdentityRGW), doc(policyStmt("Allow", "Action", "*", "s3:*")))
 			}
-			BeforeEach(func() {
-				f = newFixture(rel.release)
-				for _, id := range []string{"alice", "bob"} {
-					f.store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: id}, DisplayName: id, OpMask: op.OpTypeAll})
-				}
-				f.store.AddAccount(meta.AccountInfo{ID: ownAcct, Name: "own"})
+			BeforeEach(func(ctx SpecContext) {
+				f = newSiteFixture(ctx, rel.release)
 				env := &op.Env{
 					Zone: f.store, Users: f.store, Accounts: f.store, Buckets: f.store, Objects: f.store, Multipart: f.store,
 					Stats: f.store, Usage: f.store, Metadata: f.store, Metrics: op.NopMetrics{},

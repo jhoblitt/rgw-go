@@ -13,7 +13,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/authz"
 	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
@@ -42,44 +41,36 @@ func canned(owner, bucketOwner acl.Owner, name string) acl.Policy {
 	return p
 }
 
+// bucketReq is a request on bucket b, owned by alice, whose stored ACL is
+// existing and whose public-access block attr is block when not nil; hdr
+// is header name, value pairs.
+func bucketReq(existing acl.Policy, block []byte, hdr ...string) *op.Request {
+	attrs := map[string][]byte{meta.AttrACL: aclAttr(existing)}
+	if block != nil {
+		attrs[attrPublicAccess] = block
+	}
+	rec := &op.BucketRecord{Info: meta.BucketInfo{Bucket: meta.BucketID{Name: "b"}, Owner: userOwner("", "alice")}, Attrs: attrs}
+	h := http.Header{}
+	for i := 0; i+1 < len(hdr); i += 2 {
+		h.Add(hdr[i], hdr[i+1])
+	}
+	return &op.Request{Header: h, Bucket: "b", BucketRec: rec, Identity: userIdentity("", "alice")}
+}
+
 var _ = Describe("the write-side helpers", func() {
 	var (
-		// res looks nobody up: its stores are nil until stored gives it one.
+		// res looks nobody up: its stores are nil.
 		res   authz.UserResolver
 		eval  *authz.Evaluator
 		alice acl.Owner
 		bob   acl.Owner
 	)
 	BeforeEach(func() {
-		res = authz.UserResolver{}
 		eval = authz.New(evalConfig(denc.Squid))
 		alice = acl.Owner{ID: "alice", DisplayName: "Alice"}
 		bob = acl.Owner{ID: "bob", DisplayName: "Bob"}
 	})
-	// stored gives res a store of alice, bob and the account acme.
-	stored := func() {
-		store := memstore.New(memstore.Config{})
-		store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "alice"}, DisplayName: "Alice", Email: "alice@example.com"})
-		store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "bob"}, DisplayName: "Bob"})
-		store.AddAccount(meta.AccountInfo{ID: acmeAcct, Name: "acme", Email: "acme@example.com"})
-		res = authz.UserResolver{Users: store, Accounts: store}
-	}
 
-	// bucketReq is a request on bucket b, owned by alice, whose stored ACL is
-	// existing and whose public-access block attr is block when not nil; hdr
-	// is header name, value pairs.
-	bucketReq := func(existing acl.Policy, block []byte, hdr ...string) *op.Request {
-		attrs := map[string][]byte{meta.AttrACL: aclAttr(existing)}
-		if block != nil {
-			attrs[attrPublicAccess] = block
-		}
-		rec := &op.BucketRecord{Info: meta.BucketInfo{Bucket: meta.BucketID{Name: "b"}, Owner: userOwner("", "alice")}, Attrs: attrs}
-		h := http.Header{}
-		for i := 0; i+1 < len(hdr); i += 2 {
-			h.Add(hdr[i], hdr[i+1])
-		}
-		return &op.Request{Header: h, Bucket: "b", BucketRec: rec, Identity: userIdentity("", "alice")}
-	}
 	private := func(o acl.Owner) acl.Policy { return canned(o, o, "private") }
 
 	Describe("BuildACL", func() {
@@ -118,64 +109,6 @@ var _ = Describe("the write-side helpers", func() {
 			Expect(err).To(MatchError(acl.ErrInvalid))
 			Expect(op.AsError(authz.ErrorFor(err)).Code).To(Equal("InvalidArgument"), "rgw_op.cc:5844-5847 at v19.2.6")
 		})
-		It("parses a body that names no canned ACL or grant header", func(ctx SpecContext) {
-			stored()
-			existing := private(alice)
-			p, err := eval.BuildACL(ctx, bucketReq(existing, nil), res, existing,
-				aclDoc("alice", userGrantXML("alice", "FULL_CONTROL"), userGrantXML("bob", "READ")), false)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(p.Owner).To(Equal(alice))
-			Expect(p.ACL.Grants).To(HaveLen(2))
-		})
-		It("refuses a body whose owner is not the existing owner", func(ctx SpecContext) {
-			stored()
-			existing := private(alice)
-			_, err := eval.BuildACL(ctx, bucketReq(existing, nil), res, existing, aclDoc("bob", userGrantXML("bob", "FULL_CONTROL")), false)
-			Expect(err).To(MatchError(acl.ErrOwnerMismatch))
-			e := op.AsError(authz.ErrorFor(err))
-			Expect(e.Code).To(Equal("AccessDenied"))
-			Expect(e.Message).To(Equal("Cannot modify ACL Owner"), "rgw_op.cc:5859-5864 at v19.2.6")
-		})
-		It("lets any owner through when the existing policy names none", func(ctx SpecContext) {
-			stored()
-			_, err := eval.BuildACL(ctx, bucketReq(private(alice), nil), res, acl.Policy{}, aclDoc("bob", userGrantXML("bob", "FULL_CONTROL")), false)
-			Expect(err).NotTo(HaveOccurred(), "ACLOwner::empty, rgw_acl.cc:249-255")
-		})
-		Describe("the grant limit", func() {
-			BeforeEach(stored)
-			grants := func(n int) []byte {
-				gs := make([]string, n)
-				for i := range gs {
-					gs[i] = userGrantXML("bob", "READ")
-				}
-				return aclDoc("alice", gs...)
-			}
-			It("accepts rgw_acl_grants_max_num grants", func(ctx SpecContext) {
-				existing := private(alice)
-				p, err := eval.BuildACL(ctx, bucketReq(existing, nil), res, existing, grants(100), false)
-				Expect(err).NotTo(HaveOccurred())
-				Expect(p.ACL.Grants).To(HaveLen(100))
-			})
-			It("refuses one more as LimitExceeded with radosgw's message", func(ctx SpecContext) {
-				existing := private(alice)
-				_, err := eval.BuildACL(ctx, bucketReq(existing, nil), res, existing, grants(101), false)
-				Expect(err).To(MatchError(acl.ErrTooManyGrants))
-				e := op.AsError(authz.ErrorFor(err))
-				Expect(e.Code).To(Equal("LimitExceeded"))
-				Expect(e.Message).To(Equal("The request is rejected, because the acl grants number you requested is larger than the maximum 100 grants allowed in an acl."),
-					"rgw_op.cc:5875-5882 at v19.2.6")
-			})
-			It("takes a negative limit for 100", func(ctx SpecContext) {
-				cfg := evalConfig(denc.Squid)
-				cfg.ACLGrantsMaxNum = -1
-				existing := private(alice)
-				r := bucketReq(existing, nil)
-				_, err := authz.New(cfg).BuildACL(ctx, r, res, existing, grants(100), false)
-				Expect(err).NotTo(HaveOccurred(), "rgw_op.cc:5869-5872 at v19.2.6")
-				_, err = authz.New(cfg).BuildACL(ctx, r, res, existing, grants(101), false)
-				Expect(err).To(MatchError(acl.ErrTooManyGrants))
-			})
-		})
 		Describe("a block of public ACLs on the request's bucket", func() {
 			It("refuses a public ACL as AccessDenied", func(ctx SpecContext) {
 				existing := private(alice)
@@ -196,29 +129,11 @@ var _ = Describe("the write-side helpers", func() {
 				Expect(err).To(MatchError(op.ErrAccessDenied))
 			})
 		})
-		It("builds the ACL from grant headers alone for the existing owner", func(ctx SpecContext) {
-			stored()
-			existing := private(alice)
-			p, err := eval.BuildACL(ctx, bucketReq(existing, nil, "X-Amz-Grant-Read", `id="bob"`), res, existing, nil, false)
-			Expect(err).NotTo(HaveOccurred())
-			want, err := acl.FromHeaders(ctx, res, alice, acl.GrantHeaders{Read: `id="bob"`})
-			Expect(err).NotTo(HaveOccurred())
-			Expect(p).To(Equal(want))
-			Expect(p.ACL.Grants).To(HaveLen(1))
-		})
 		It("refuses a grant header beside a canned ACL on an object as InvalidRequest", func(ctx SpecContext) {
 			existing := private(bob)
 			r := bucketReq(private(alice), nil, "X-Amz-Acl", "private", "X-Amz-Grant-Read", `id="bob"`)
 			_, err := eval.BuildACL(ctx, r, res, existing, nil, true)
 			Expect(err).To(MatchError(op.ErrInvalidRequest), "rgw_rest_s3.cc:2412-2414 at v19.2.6")
-		})
-		It("builds from grant headers on a bucket whose canned name it ignores", func(ctx SpecContext) {
-			stored()
-			existing := private(alice)
-			r := bucketReq(existing, nil, "X-Amz-Acl", "bucket-owner-read", "X-Amz-Grant-Read", `id="bob"`)
-			p, err := eval.BuildACL(ctx, r, res, existing, nil, false)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(p.ACL.Grants).To(HaveLen(1))
 		})
 	})
 
@@ -247,25 +162,10 @@ var _ = Describe("the write-side helpers", func() {
 			Expect(p.ACL.Grants).To(HaveLen(1))
 			Expect(p.ACL.Grants[0].Grant.ID).To(Equal("anonymous"))
 		})
-		It("builds from grant headers alone", func(ctx SpecContext) {
-			stored()
-			p, err := eval.BuildDefaultACL(ctx, req("X-Amz-Grant-Full-Control", `emailAddress="acme@example.com"`), res, bob, alice, acl.ObjectWriter)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(p.Owner).To(Equal(bob))
-			Expect(p.ACL.Grants).To(HaveLen(1))
-			Expect(p.ACL.Grants[0].Grant.ID).To(Equal(acmeAcct))
-			Expect(p.ACL.Grants[0].Grant.Name).To(Equal("acme"))
-		})
 		It("reads the last of a repeated x-amz-acl, as RGWEnv keeps it", func(ctx SpecContext) {
 			p, err := eval.BuildDefaultACL(ctx, req("X-Amz-Acl", "public-read", "X-Amz-Acl", "private"), res, bob, alice, acl.ObjectWriter)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(p).To(Equal(private(bob)))
-		})
-		It("answers a grant to an unknown user as NoSuchKey through ErrorFor", func(ctx SpecContext) {
-			stored()
-			_, err := eval.BuildDefaultACL(ctx, req("X-Amz-Grant-Read", `id="nobody"`), res, bob, alice, acl.ObjectWriter)
-			Expect(err).To(MatchError(acl.ErrGranteeNotFound))
-			Expect(op.AsError(authz.ErrorFor(err)).Status).To(Equal(404))
 		})
 		It("refuses a grant header under BucketOwnerEnforced before it looks a grantee up", func(ctx SpecContext) {
 			// A lookup through the nil resolver panics.
@@ -382,33 +282,9 @@ var _ = Describe("the write-side helpers", func() {
 	})
 
 	Describe("UserResolver", func() {
-		It("names a user by its display name and an account by its name", func(ctx SpecContext) {
-			stored()
-			Expect(res.DisplayName(ctx, userOwner("", "alice"))).To(Equal("Alice"))
-			Expect(res.DisplayName(ctx, meta.AccountOwner(acmeAcct))).To(Equal("acme"))
-		})
-		It("reports a user or account that does not exist as ErrNoSuchOwner", func(ctx SpecContext) {
-			stored()
-			_, err := res.DisplayName(ctx, userOwner("", "nobody"))
-			Expect(err).To(MatchError(acl.ErrNoSuchOwner))
-			_, err = res.DisplayName(ctx, meta.AccountOwner("RGW00000000000000008"))
-			Expect(err).To(MatchError(acl.ErrNoSuchOwner))
-		})
 		It("reports an account as ErrNoSuchOwner without an account store", func(ctx SpecContext) {
 			_, err := authz.UserResolver{}.DisplayName(ctx, meta.AccountOwner(acmeAcct))
 			Expect(err).To(MatchError(acl.ErrNoSuchOwner))
-		})
-		It("resolves an email to a user, or else to an account", func(ctx SpecContext) {
-			stored()
-			Expect(res.OwnerByEmail(ctx, "alice@example.com")).To(Equal(alice))
-			Expect(res.OwnerByEmail(ctx, "ACME@example.com")).To(Equal(acl.Owner{ID: acmeAcct, DisplayName: "acme"}))
-		})
-		It("reports an email nothing holds as ErrUnresolvableEmail", func(ctx SpecContext) {
-			stored()
-			_, err := res.OwnerByEmail(ctx, "nobody@example.com")
-			Expect(err).To(MatchError(acl.ErrUnresolvableEmail))
-			_, err = authz.UserResolver{Users: res.Users}.OwnerByEmail(ctx, "acme@example.com")
-			Expect(err).To(MatchError(acl.ErrUnresolvableEmail))
 		})
 		Describe("a lookup that fails other than by a miss", func() {
 			const secret = "grantee-secret@example.com"

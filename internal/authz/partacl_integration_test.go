@@ -1,3 +1,5 @@
+//go:build integration
+
 package authz_test
 
 import (
@@ -12,21 +14,22 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // A part's s3:PutObject check holds no ACL key, as a completion's holds none,
 // so a policy on the canned ACL answers every part alike; one that names an
 // ACL is refused before the policy is read.
-var _ = Describe("a part under a bucket policy on the canned ACL", func() {
+var _ = Describe("a part under a bucket policy on the canned ACL", cephtest.CheckCluster, func() {
 	for _, rel := range []struct {
 		name    string
 		release denc.Release
 	}{{"Squid", denc.Squid}, {"Tentacle", denc.Tentacle}} {
-		DescribeTable("on "+rel.name,
+		DescribeTable("on "+rel.name, Label(rel.release.String()),
 			// bucket is acctbkt, whose requester its account's policy allows
 			// too, or polbkt, whose policy alone allows bob.
 			func(ctx SpecContext, bucket, effect, operator, value string, want int) {
-				f := newFixture(rel.release)
+				f := newSiteFixture(ctx, rel.release)
 				who := bob()
 				if bucket == "acctbkt" {
 					who = withUserPolicy(accountIdentity(ownAcct, "u1", meta.IdentityRGW), doc(policyStmt("Allow", "Action", "*", "s3:*")))
@@ -71,12 +74,12 @@ var _ = Describe("a part under a bucket policy on the canned ACL", func() {
 			Entry("an Allow on any value does not allow it", "polbkt", "Allow", "StringLike", "*", 403),
 		)
 
-		It("grants no step of an upload that names no ACL under an Allow for the key's presence as the only grant, on "+rel.name, func(ctx SpecContext) {
+		It("grants no step of an upload that names no ACL under an Allow for the key's presence as the only grant, on "+rel.name, Label(rel.release.String()), func(ctx SpecContext) {
 			for _, conditions := range []string{
 				`"Null": {"s3:x-amz-acl": "false"}`,
 				`"Null": {"s3:x-amz-acl": "false"}, "StringEqualsIfExists": {"s3:x-amz-acl": "bucket-owner-full-control"}`,
 			} {
-				f := newFixture(rel.release)
+				f := newSiteFixture(ctx, rel.release)
 				h := writeHandler(f, func() *op.AuthResult { return &op.AuthResult{Identity: bob()} })
 				allow := `{"Effect": "Allow", "Principal": "*", "Action": "s3:PutObject", "Resource": "arn:aws:s3:::polbkt/*"`
 				f.setPolicy("polbkt", doc(allow+"}"))
@@ -97,8 +100,8 @@ var _ = Describe("a part under a bucket policy on the canned ACL", func() {
 			}
 		})
 
-		It("judges a PUT with an empty uploadId by the ACL headers it sends, as the PutObject it is, on "+rel.name, func(ctx SpecContext) {
-			f := newFixture(rel.release)
+		It("judges a PUT with an empty uploadId by the ACL headers it sends, as the PutObject it is, on "+rel.name, Label(rel.release.String()), func(ctx SpecContext) {
+			f := newSiteFixture(ctx, rel.release)
 			who := withUserPolicy(accountIdentity(ownAcct, "u1", meta.IdentityRGW), doc(policyStmt("Allow", "Action", "*", "s3:*")))
 			h := writeHandler(f, func() *op.AuthResult { return &op.AuthResult{Identity: who} })
 			f.setPolicy("acctbkt", doc(`{"Effect": "Deny", "Principal": "*", "Action": "s3:PutObject", "Resource": "arn:aws:s3:::acctbkt/*",`+

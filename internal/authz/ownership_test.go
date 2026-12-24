@@ -1,10 +1,15 @@
+//go:build integration
+
 package authz_test
 
 import (
+	"context"
 	"crypto/md5"
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -16,19 +21,20 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// storedOwnership is a bucket's user.rgw.ownership-controls: v21.1.2's byte
-// inside ENCODE_START(1, 1)
-// (https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_object_ownership.cc#L77-L82 at v21.1.2),
-// nil for a bucket without the attr.
+// storedOwnership is a bucket's user.rgw.ownership-controls, in enforcedAttr's
+// form, nil for a bucket without the attr.
 type storedOwnership struct {
 	name     string
 	attr     []byte
 	enforced bool
 }
 
-var enforcedOwnership = storedOwnership{"BucketOwnerEnforced", []byte{1, 1, 1, 0, 0, 0, 0}, true}
+var enforcedOwnership = storedOwnership{"BucketOwnerEnforced", enforcedAttr, true}
 
 // storedOwnerships are what a bucket may hold. One that cannot be read counts
 // as BucketOwnerEnforced, and under the other two the ACLs decide, as in a
@@ -45,38 +51,73 @@ var storedOwnerships = []storedOwnership{
 	{"ObjectWriter in a version this one cannot read", []byte{2, 2, 1, 0, 0, 0, 2}, true},
 }
 
+// newOwnershipFixture is newSiteFixture with bob's object o in his own bucket.
+// Its gateway keeps no copy of a bucket's record, as setOwnership goes past it.
+func newOwnershipFixture(ctx context.Context, r denc.Release) *fixture {
+	GinkgoHelper()
+	f := newSiteFixtureWith(ctx, r, cephsite.Config{Options: map[string]string{"rgw_cache_enabled": "false"}})
+	f.object("bobbkt", "o", aclAttr(ownerACL(userOwner("", "bob"))), nil)
+	return f
+}
+
+// setOwnership stores o, last of what is stored in the bucket's record: an
+// empty attribute goes into the record's object itself, as neither gateway
+// writes one, and a gateway's next write of the record leaves it out
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_sys_obj_core.cc#L520-L523 at v19.2.7).
 func (f *fixture) setOwnership(bucket string, o storedOwnership) {
 	GinkgoHelper()
-	if o.attr != nil {
+	switch {
+	case o.attr == nil:
+	case len(o.attr) == 0:
+		store := f.site()
+		pool, ns, oid := store.Instance(f.record("", bucket).Info.Bucket)
+		store.Site.Edit(pool, ns, oid, func(rec *cephstate.Object) { rec.Xattrs[acl.AttrOwnershipControls] = o.attr })
+	default:
 		f.setAttr("", bucket, acl.AttrOwnershipControls, o.attr)
 	}
 }
 
-// addSharedBucket adds alice's bucket shared, which her ACLs open to bob as
+// underEach runs check under each of storedOwnerships, side by side, with the
+// name of a bucket to make for it.
+func (f *fixture) underEach(check func(o storedOwnership, bucket string)) {
+	GinkgoHelper()
+	var steps []func()
+	for i, o := range storedOwnerships {
+		steps = append(steps, func() { check(o, fmt.Sprintf("shared%d", i)) })
+	}
+	f.atOnce(steps...)
+}
+
+// addSharedBucket adds alice's bucket name, which her ACLs open to bob as
 // far as ACLs can: the bucket's ACL and her object gift's give him
 // FULL_CONTROL, and his is the only name on the object he wrote. Its bucket
 // ACL is not private, as a floor radosgw's PutBucketAcl can leave it whatever
-// the bucket's ownership setting. Bob's own bucket gets his object o.
-func (f *fixture) addSharedBucket() {
+// the bucket's ownership setting.
+func (f *fixture) addSharedBucket(name string) {
 	GinkgoHelper()
 	alice := userOwner("", "alice")
-	f.bucket("shared", alice, aclAttr(withGrant(publicRead(alice), userGrant("bob", acl.PermFullControl))))
-	f.object("shared", "gift", aclAttr(withGrant(ownerACL(alice), userGrant("bob", acl.PermFullControl))), nil)
-	f.object("shared", "public", aclAttr(publicRead(alice)), nil)
-	f.object("shared", "bobs", aclAttr(ownerACL(userOwner("", "bob"))), nil)
-	f.object("bobbkt", "o", aclAttr(ownerACL(userOwner("", "bob"))), nil)
+	f.bucket(name, alice, aclAttr(withGrant(publicRead(alice), userGrant("bob", acl.PermFullControl))))
+	f.object(name, "gift", aclAttr(withGrant(ownerACL(alice), userGrant("bob", acl.PermFullControl))), nil)
+	f.object(name, "public", aclAttr(publicRead(alice)), nil)
+	f.object(name, "bobs", aclAttr(ownerACL(userOwner("", "bob"))), nil)
 }
 
-var _ = Describe("a bucket's object ownership", func() {
+// addAccountBucket adds ownAcct's bucket name.
+func (f *fixture) addAccountBucket(name string) {
+	GinkgoHelper()
+	acct := meta.AccountOwner(ownAcct)
+	f.bucket(name, acct, aclAttr(ownerACL(acct)))
+}
+
+var _ = Describe("a bucket's object ownership", cephtest.CheckCluster, func() {
 	for _, rel := range []struct {
 		name    string
 		release denc.Release
 	}{{"Squid", denc.Squid}, {"Tentacle", denc.Tentacle}} {
-		Describe("on "+rel.name, func() {
+		Describe("on "+rel.name, cephtest.On(rel.release), func() {
 			var f *fixture
-			BeforeEach(func() {
-				f = newFixture(rel.release)
-				f.addSharedBucket()
+			BeforeEach(func(ctx SpecContext) {
+				f = newOwnershipFixture(ctx, rel.release)
 			})
 
 			const (
@@ -89,29 +130,35 @@ var _ = Describe("a bucket's object ownership", func() {
 			}
 			// Each request is sent by who with the ACLs deciding, and again with
 			// them disabled, where bob and the anonymous user hold nothing and
-			// alice owns every object.
+			// alice owns every object. The bucket shared stands for the one of
+			// the setting, and the key c in bobbkt for one that no other
+			// setting's copy writes.
 			DescribeTable("decides a request through the S3 handler",
 				func(ctx SpecContext, who func() op.Identity, method, target, body string, hdr []string, open, enforced int) {
-					for _, o := range storedOwnerships {
-						f = newFixture(rel.release)
-						f.addSharedBucket()
+					f.underEach(func(o storedOwnership, bucket string) {
+						f.addSharedBucket(bucket)
 						id := bob()
 						h := writeHandler(f, func() *op.AuthResult { return &op.AuthResult{Identity: id} })
-						rec := serveRec(ctx, h, http.MethodPost, "/shared/up?uploads", "")
+						rec := serveRec(ctx, h, http.MethodPost, "/"+bucket+"/up?uploads", "")
 						Expect(rec.Code).To(Equal(ok), rec.Body.String())
 						_, after, _ := strings.Cut(rec.Body.String(), "<UploadId>")
 						upload, _, _ := strings.Cut(after, "</UploadId>")
-						Expect(serveRec(ctx, h, http.MethodPut, "/shared/up?partNumber=1&uploadId="+upload, "x").Code).To(Equal(ok))
+						Expect(serveRec(ctx, h, http.MethodPut, "/"+bucket+"/up?partNumber=1&uploadId="+upload, "x").Code).To(Equal(ok))
 
-						f.setOwnership("shared", o)
+						f.setOwnership(bucket, o)
 						id = who()
 						want := open
 						if o.enforced {
 							want = enforced
 						}
-						Expect(serveRec(ctx, h, method, strings.ReplaceAll(target, "UPLOAD", upload), body, hdr...).Code).
+						here := strings.NewReplacer("/shared", "/"+bucket, "/bobbkt/c", "/bobbkt/"+bucket, "UPLOAD", upload)
+						sent := slices.Clone(hdr)
+						for i := range sent {
+							sent[i] = here.Replace(sent[i])
+						}
+						Expect(serveRec(ctx, h, method, here.Replace(target), body, sent...).Code).
 							To(Equal(want), "%s %s under %s", method, target, o.name)
-					}
+					})
 				},
 				Entry("GET by an object ACL's grantee", bob, "GET", "/shared/gift", "", nil, ok, refused),
 				Entry("GET by the object's writer", bob, "GET", "/shared/bobs", "", nil, ok, refused),
@@ -153,12 +200,11 @@ var _ = Describe("a bucket's object ownership", func() {
 			)
 
 			It("decides each key of a DeleteObjects", func(ctx SpecContext) {
-				for _, o := range storedOwnerships {
-					f = newFixture(rel.release)
-					f.addSharedBucket()
+				f.underEach(func(o storedOwnership, bucket string) {
+					f.addSharedBucket(bucket)
 					id := bob()
 					h := writeHandler(f, func() *op.AuthResult { return &op.AuthResult{Identity: id} })
-					f.setOwnership("shared", o)
+					f.setOwnership(bucket, o)
 					body := `<Delete><Object><Key>gift</Key></Object></Delete>`
 					sum := md5.Sum([]byte(body))
 					hdr := []string{"Content-Md5", base64.StdEncoding.EncodeToString(sum[:])}
@@ -166,16 +212,17 @@ var _ = Describe("a bucket's object ownership", func() {
 					if o.enforced {
 						want = `<Error><Key>gift</Key>`
 					}
-					rec := serveRec(ctx, h, http.MethodPost, "/shared?delete", body, hdr...)
+					rec := serveRec(ctx, h, http.MethodPost, "/"+bucket+"?delete", body, hdr...)
 					Expect(rec.Code).To(Equal(ok), "bob under %s", o.name)
 					Expect(rec.Body.String()).To(ContainSubstring(want), "bob under %s", o.name)
 					id = alice()
-					rec = serveRec(ctx, h, http.MethodPost, "/shared?delete", body, hdr...)
+					rec = serveRec(ctx, h, http.MethodPost, "/"+bucket+"?delete", body, hdr...)
 					Expect(rec.Body.String()).To(ContainSubstring(`<Deleted><Key>gift</Key></Deleted>`), "alice under %s", o.name)
-				}
+				})
 			})
 
 			It("judges a copy's source by the source bucket's setting, never the destination's", func(ctx SpecContext) {
+				f.addSharedBucket("shared")
 				f.bucket("strict", userOwner("", "bob"), aclAttr(ownerACL(userOwner("", "bob"))))
 				f.setOwnership("strict", enforcedOwnership)
 				readInto := func(dest string) []error {
@@ -194,10 +241,9 @@ var _ = Describe("a bucket's object ownership", func() {
 			// only a policy's Deny refuses a requester outside an account. An ACL
 			// the policies let through is one BucketOwnerEnforced refuses.
 			DescribeTable("leaves the actions a write's headers need to the policies, whatever the setting",
-				func(ctx SpecContext, who func() op.Identity, bucket string, policies []string, plain, tags, acls int) {
-					for _, o := range storedOwnerships {
-						f = newFixture(rel.release)
-						f.addSharedBucket()
+				func(ctx SpecContext, who func() op.Identity, add func(f *fixture, bucket string), policies []string, plain, tags, acls int) {
+					f.underEach(func(o storedOwnership, bucket string) {
+						add(f, bucket)
 						f.object(bucket, "src", nil, nil)
 						f.setPolicy(bucket, doc(policies...))
 						f.setOwnership(bucket, o)
@@ -221,33 +267,33 @@ var _ = Describe("a bucket's object ownership", func() {
 								Expect(w.send(ctx, h, bucket, "src", hdr.kv...)).To(Equal(want), "%s with %q under %s", w.name, hdr.kv, o.name)
 							}
 						}
-					}
+					})
 				},
-				Entry("a user a bucket policy allows s3:PutObject", bob, "shared", []string{mayWrite}, ok, ok, ok),
-				Entry("the anonymous user a bucket policy allows s3:PutObject", anon, "shared", []string{mayWrite}, ok, ok, ok),
+				Entry("a user a bucket policy allows s3:PutObject", bob, (*fixture).addSharedBucket, []string{mayWrite}, ok, ok, ok),
+				Entry("the anonymous user a bucket policy allows s3:PutObject", anon, (*fixture).addSharedBucket, []string{mayWrite}, ok, ok, ok),
 				Entry("another account's root a bucket policy allows s3:PutObject", func() op.Identity {
 					return accountIdentity(otherAcct, "r2", meta.IdentityRoot)
-				}, "shared", []string{mayWrite}, ok, ok, ok),
+				}, (*fixture).addSharedBucket, []string{mayWrite}, ok, ok, ok),
 				Entry("another account's user its own policy allows every action", func() op.Identity {
 					return withUserPolicy(accountIdentity(otherAcct, "u2", meta.IdentityRGW), doc(policyStmt("Allow", "Action", "*", "s3:*")))
-				}, "shared", []string{mayWrite}, ok, ok, ok),
+				}, (*fixture).addSharedBucket, []string{mayWrite}, ok, ok, ok),
 				Entry("another account's user its own policy allows s3:PutObject alone", func() op.Identity {
 					return withUserPolicy(accountIdentity(otherAcct, "u2", meta.IdentityRGW), doc(policyStmt("Allow", "Action", "*", "s3:PutObject", "s3:GetObject")))
-				}, "shared", []string{mayWrite}, ok, refused, refused),
-				Entry("a user a bucket policy denies both actions", bob, "shared",
+				}, (*fixture).addSharedBucket, []string{mayWrite}, ok, refused, refused),
+				Entry("a user a bucket policy denies both actions", bob, (*fixture).addSharedBucket,
 					[]string{mayWrite, stmt("Deny", `"*"`, "s3:PutObjectTagging", "arn:aws:s3:::*", ""), stmt("Deny", `"*"`, "s3:PutObjectAcl", "arn:aws:s3:::*", "")}, ok, refused, refused),
 				Entry("a user of the bucket's account a bucket policy allows s3:PutObject alone", func() op.Identity {
 					return accountIdentity(ownAcct, "u1", meta.IdentityRGW)
-				}, "acctbkt", []string{mayWrite}, ok, refused, refused),
+				}, (*fixture).addAccountBucket, []string{mayWrite}, ok, refused, refused),
 			)
 
 			It("reads an object ACL that does not decode while the ACLs decide, and never under BucketOwnerEnforced", func(ctx SpecContext) {
-				for _, o := range storedOwnerships {
-					f = newFixture(rel.release)
-					f.addSharedBucket()
-					f.object("shared", "garbled", []byte{0xff}, nil)
-					f.bucket("alices", userOwner("", "alice"), aclAttr(ownerACL(userOwner("", "alice"))))
-					f.setOwnership("shared", o)
+				f.bucket("alices", userOwner("", "alice"), aclAttr(ownerACL(userOwner("", "alice"))))
+				f.underEach(func(o storedOwnership, bucket string) {
+					f.addSharedBucket(bucket)
+					f.object(bucket, "garbled", []byte{0xff}, nil)
+					garbled := "/" + bucket + "/garbled"
+					f.setOwnership(bucket, o)
 					id := alice()
 					h := writeHandler(f, func() *op.AuthResult { return &op.AuthResult{Identity: id} })
 					rec := serveRec(ctx, h, http.MethodPost, "/alices/up?uploads", "")
@@ -261,22 +307,25 @@ var _ = Describe("a bucket's object ownership", func() {
 						method, target string
 						hdr            []string
 					}{
-						{"GET", "/shared/garbled", nil},
-						{"HEAD", "/shared/garbled", nil},
-						{"GET", "/shared/garbled?acl", nil},
-						{"GET", "/shared/garbled?tagging", nil},
-						{"PUT", "/alices/c", copyOf("/shared/garbled")},
-						{"PUT", "/alices/up?partNumber=1&uploadId=" + upload, copyOf("/shared/garbled", "Content-Length", "0")},
+						{"GET", garbled, nil},
+						{"HEAD", garbled, nil},
+						{"GET", garbled + "?acl", nil},
+						{"GET", garbled + "?tagging", nil},
+						{"PUT", "/alices/" + bucket, copyOf(garbled)},
+						{"PUT", "/alices/up?partNumber=1&uploadId=" + upload, copyOf(garbled, "Content-Length", "0")},
 					} {
 						Expect(serve(ctx, h, q.method, q.target, "", q.hdr...)).To(Equal(want), "%s %s under %s", q.method, q.target, o.name)
 					}
 					id = bob()
-					Expect(serve(ctx, h, "GET", "/shared/garbled", "")).To(Equal(stranger), "bob under %s", o.name)
-				}
+					Expect(serve(ctx, h, "GET", garbled, "")).To(Equal(stranger), "bob under %s", o.name)
+				})
 			})
 
 			Describe("under BucketOwnerEnforced", func() {
-				BeforeEach(func() { f.setOwnership("shared", enforcedOwnership) })
+				BeforeEach(func() {
+					f.addSharedBucket("shared")
+					f.setOwnership("shared", enforcedOwnership)
+				})
 				allow := func(who, action, key string) string {
 					return stmt("Allow", awsPrincipal(who), action, "arn:aws:s3:::shared/"+key, "")
 				}
@@ -319,9 +368,12 @@ var _ = Describe("a bucket's object ownership", func() {
 
 				It("never takes the anonymous user for the bucket's owner, but lets a policy allow it", func() {
 					anonymous := userOwner("", "anonymous")
-					f.bucket("nobodys", anonymous, aclAttr(ownerACL(anonymous)))
+					f.bucket("nobodys", userOwner("", "alice"), aclAttr(ownerACL(anonymous)))
 					f.object("nobodys", "o", aclAttr(ownerACL(userOwner("", "alice"))), nil)
 					f.object("nobodys", "own", aclAttr(ownerACL(anonymous)), nil)
+					// Last, since a write reads its bucket's owner, and no
+					// gateway loads a user of this name.
+					f.update("", "nobodys", func(info *meta.BucketInfo) { info.Owner = anonymous })
 					f.setOwnership("nobodys", enforcedOwnership)
 					requests := func() []error {
 						tag := func(key string) error {
@@ -436,6 +488,7 @@ var _ = Describe("a bucket's object ownership", func() {
 						src := f.record("", "acctbkt")
 						return f.eval.VerifyObjectIn(f.ctx, f.req(id, dest, "c"), policy.S3GetObject, acl.PermRead, src, f.state(src, "theirs"))
 					}
+					f.addSharedBucket("shared")
 					f.setOwnership("shared", enforcedOwnership)
 					Expect(copyInto(writerRoot, "shared")).To(Succeed(), "the writer's root, into an enforced bucket")
 					Expect(copyInto(root, "shared")).To(MatchError(op.ErrAccessDenied), "the bucket owner's root, into an enforced bucket")
@@ -467,6 +520,7 @@ var _ = Describe("a bucket's object ownership", func() {
 			})
 
 			It("reads nothing from the store to learn the setting", func() {
+				f.addSharedBucket("shared")
 				buckets, objects := &opfakes.FakeBucketStore{}, &opfakes.FakeObjectStore{}
 				for _, o := range storedOwnerships {
 					f.setOwnership("shared", o)

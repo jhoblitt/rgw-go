@@ -1,3 +1,5 @@
+//go:build integration
+
 package authz_test
 
 import (
@@ -14,6 +16,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // aclWriteActions are the actions the writes below need, as a policy lists
@@ -70,14 +73,14 @@ func uploadWithPart(ctx context.Context, h *s3.Handler, bucket string) (part, co
 // (docs/ceph-upstream-bugs.md, "radosgw adds an empty s3:x-amz-acl key to a
 // PutObject that sends no x-amz-acl"). An Allow's condition on the key holds
 // there only where it holds on the key's absence too, as Amazon S3 reads it.
-var _ = Describe("a policy whose only grant is an Allow conditioned on s3:x-amz-acl, for a write that sends no ACL header", func() {
+var _ = Describe("a policy whose only grant is an Allow conditioned on s3:x-amz-acl, for a write that sends no ACL header", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
 		for _, g := range policyGrants {
-			DescribeTable("in a "+g.name+" policy on "+rel.String(),
+			DescribeTable("in a "+g.name+" policy on "+rel.String(), cephtest.On(rel),
 				// emptyKey is the answer where radosgw adds the key empty, and
 				// noKey where it adds none.
 				func(ctx SpecContext, conditions string, emptyKey, noKey int) {
-					f := newFixture(rel)
+					f := newSiteFixture(ctx, rel)
 					part, complete, parts := uploadWithPart(ctx, g.handler(f, ""), g.bucket)
 					h := g.handler(f, conditions)
 					object := "/" + g.bucket + "/k"
@@ -130,14 +133,14 @@ var _ = Describe("a policy whose only grant is an Allow conditioned on s3:x-amz-
 				Entry("Null true stays refused", `"Null": {"s3:x-amz-acl": "true"}`, 403, 200),
 			)
 
-			It("in a "+g.name+" policy judges the ACL a write sends as before, on "+rel.String(), func(ctx SpecContext) {
-				h := g.handler(newFixture(rel), `"StringLike": {"s3:x-amz-acl": "*"}`)
+			It("in a "+g.name+" policy judges the ACL a write sends as before, on "+rel.String(), cephtest.On(rel), func(ctx SpecContext) {
+				h := g.handler(newSiteFixture(ctx, rel), `"StringLike": {"s3:x-amz-acl": "*"}`)
 				Expect(serve(ctx, h, http.MethodPut, "/"+g.bucket+"/k", "x", "X-Amz-Acl", "private")).To(Equal(200))
 				Expect(serve(ctx, h, http.MethodPut, "/"+g.bucket+"/k", "x")).To(Equal(403))
 			})
 
-			It("in a "+g.name+" policy takes a grant header that names no grantee as unsent, on "+rel.String(), func(ctx SpecContext) {
-				h := g.handler(newFixture(rel), `"StringLike": {"s3:x-amz-grant-read": "*"}`)
+			It("in a "+g.name+" policy takes a grant header that names no grantee as unsent, on "+rel.String(), cephtest.On(rel), func(ctx SpecContext) {
+				h := g.handler(newSiteFixture(ctx, rel), `"StringLike": {"s3:x-amz-grant-read": "*"}`)
 				put := func(grant string) int {
 					return serve(ctx, h, http.MethodPut, "/"+g.bucket+"/k", "x", "X-Amz-Grant-Read", grant)
 				}

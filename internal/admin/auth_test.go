@@ -1,3 +1,5 @@
+//go:build integration
+
 package admin_test
 
 import (
@@ -13,23 +15,24 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/admin"
 	"github.com/jhoblitt/rgw-go/internal/auth"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // These run the admin handler behind auth's verifier, the one serve hands
 // it, so the identity's Admin and System flags come from auth's mapping,
 // not from a fake's.
-var _ = Describe("admin handler behind the auth verifier", func() {
+var _ = Describe("admin handler behind the auth verifier", cephtest.CheckCluster, func() {
 	var (
 		h   *admin.Handler
 		now time.Time
 	)
 
-	BeforeEach(func() {
+	BeforeEach(func(ctx SpecContext) {
 		now = time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)
-		store := memstore.New(memstore.Config{Params: meta.ZoneParams{Name: "z1"}})
+		store := cephsite.New(ctx, cephsite.Config{})
 		for _, u := range []struct {
 			id            string
 			admin, system uint8

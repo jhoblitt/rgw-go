@@ -1,3 +1,5 @@
+//go:build integration
+
 package authz_test
 
 import (
@@ -10,6 +12,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // nameAnswers are what a GetObject gets under a policy whose Deny, and under
@@ -46,11 +49,11 @@ func handlerAs(f *fixture, id func() op.Identity) *s3.Handler {
 // type Anonymous (docs/ceph-upstream-bugs.md, "radosgw gives an anonymous
 // request the aws:username anonymous and the aws:PrincipalType User"). A Deny
 // refuses where it holds on either, and an Allow grants where it holds on both.
-var _ = Describe("a policy conditioned on who asks", func() {
+var _ = Describe("a policy conditioned on who asks", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		DescribeTable("reads an anonymous request as radosgw does and as Amazon S3 does, on "+rel.String(),
+		DescribeTable("reads an anonymous request as radosgw does and as Amazon S3 does, on "+rel.String(), cephtest.On(rel),
 			func(ctx SpecContext, c nameCondition) {
-				f := newFixture(rel)
+				f := newSiteFixture(ctx, rel)
 				anonymous, signed := handlerAs(f, op.Anonymous), handlerAs(f, bob)
 				get := func(h *s3.Handler) int {
 					var hdr []string
@@ -166,8 +169,8 @@ var _ = Describe("a policy conditioned on who asks", func() {
 				answered(`"StringEquals": {"aws:PrincipalType": "Account"}, "StringLike": {"aws:username": "*"}`, nameAnswers{})),
 		)
 
-		It("still refuses an anonymous write that sends no ACL under a Deny on the name radosgw gives, on "+rel.String(), func(ctx SpecContext) {
-			f := newFixture(rel)
+		It("still refuses an anonymous write that sends no ACL under a Deny on the name radosgw gives, on "+rel.String(), cephtest.On(rel), func(ctx SpecContext) {
+			f := newSiteFixture(ctx, rel)
 			f.setPolicy("polbkt", doc(
 				`{"Effect": "Allow", "Principal": "*", "Action": "s3:PutObject", "Resource": "arn:aws:s3:::polbkt/*"}`,
 				`{"Effect": "Deny", "Principal": "*", "Action": "s3:PutObject", "Resource": "arn:aws:s3:::polbkt/*",`+
@@ -177,8 +180,8 @@ var _ = Describe("a policy conditioned on who asks", func() {
 			Expect(serve(ctx, h, http.MethodPut, "/polbkt/k", "x", "X-Amz-Acl", "private")).To(Equal(http.StatusOK))
 		})
 
-		It("answers ListBucket alike, and a missing key as one the request may not list, on "+rel.String(), func(ctx SpecContext) {
-			f := newFixture(rel)
+		It("answers ListBucket alike, and a missing key as one the request may not list, on "+rel.String(), cephtest.On(rel), func(ctx SpecContext) {
+			f := newSiteFixture(ctx, rel)
 			f.setPolicy("polbkt", doc(readPolbkt,
 				`{"Effect": "Allow", "Principal": "*", "Action": "s3:ListBucket", "Resource": "arn:aws:s3:::polbkt", "Condition": {"StringLike": {"aws:username": "*"}}}`))
 			anonymous, signed := handlerAs(f, op.Anonymous), handlerAs(f, bob)

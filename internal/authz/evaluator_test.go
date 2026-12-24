@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -18,7 +19,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/authz"
 	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
@@ -55,6 +55,11 @@ func awsPrincipal(arn string) string { return `{"AWS": "` + arn + `"}` }
 func aclAttr(p acl.Policy) []byte {
 	return encoded(func(e *denc.Encoder) { p.Encode(e, denc.Squid) })
 }
+
+// enforcedAttr is the user.rgw.ownership-controls of BucketOwnerEnforced:
+// v21.1.2's byte inside ENCODE_START(1, 1)
+// (https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_object_ownership.cc#L77-L82 at v21.1.2).
+var enforcedAttr = []byte{1, 1, 1, 0, 0, 0, 0}
 
 func pabAttr(b acl.PublicAccessBlock) []byte {
 	return encoded(func(e *denc.Encoder) { b.Encode(e, denc.Squid) })
@@ -151,7 +156,7 @@ func evalConfig(r denc.Release) authz.Config {
 type fixture struct {
 	ctx context.Context
 	// store holds the buckets and objects; it is nil where loaded does.
-	store  *memstore.Store
+	store  stores
 	loaded map[string]*loadedBucket // by "tenant:name"
 	env    *op.Env
 	eval   *authz.Evaluator
@@ -164,13 +169,17 @@ type loadedBucket struct {
 	objects map[string]map[string][]byte
 }
 
-// newFixture is the fixture in a store, for a spec whose op or check reads
-// one.
-func newFixture(r denc.Release) *fixture {
-	store := memstore.New(memstore.Config{Release: r})
-	f := &fixture{store: store, env: &op.Env{Zone: store, Buckets: store, Objects: store}}
-	f.seed(r)
-	return f
+// stores is what the fixture's requests reach, in one.
+type stores interface {
+	op.ZoneInfo
+	op.UserStore
+	op.AccountStore
+	op.BucketStore
+	op.ObjectStore
+	op.MultipartStore
+	op.StatsStore
+	op.UsageLogger
+	op.MetadataStore
 }
 
 // newLoadedFixture is the fixture without a store: its requests carry the
@@ -183,36 +192,80 @@ func newLoadedFixture(r denc.Release) *fixture {
 	return f
 }
 
+// atOnce runs steps that need nothing of one another: side by side in a
+// store, which on a cluster answers each of their writes after a wait, and one
+// after another in the maps of a fixture without one.
+func (f *fixture) atOnce(steps ...func()) {
+	if f.store == nil {
+		for _, step := range steps {
+			step()
+		}
+		return
+	}
+	var wg sync.WaitGroup
+	for _, step := range steps {
+		wg.Go(func() {
+			defer GinkgoRecover()
+			step()
+		})
+	}
+	wg.Wait()
+}
+
 func (f *fixture) seed(r denc.Release) {
 	f.ctx = context.Background()
 	f.eval = authz.New(evalConfig(r))
 	f.env.Authz = f.eval
-	alice := userOwner("", "alice")
-	f.bucket("pub", alice, aclAttr(publicRead(alice)))
-	f.object("pub", "x", aclAttr(publicRead(alice)), nil)
-	f.bucket("priv", alice, aclAttr(ownerACL(alice)))
-	f.object("priv", "o", aclAttr(ownerACL(alice)), nil)
-	f.object("priv", "shared", aclAttr(withGrant(ownerACL(alice), userGrant("bob", acl.PermRead))), nil)
-	f.object("priv", "tagged", aclAttr(ownerACL(alice)), encodeTags("env", "prod"))
-	f.object("priv", "acctshared", aclAttr(withGrant(ownerACL(alice), userGrant(ownAcct, acl.PermRead))), nil)
-	f.bucket("payer", alice, aclAttr(publicRead(alice)))
-	f.object("payer", "o", aclAttr(publicRead(alice)), nil)
-	f.update("", "payer", func(i *meta.BucketInfo) { i.RequesterPays = true })
-	f.bucket("susp", alice, aclAttr(ownerACL(alice)))
-	f.object("susp", "o", aclAttr(ownerACL(alice)), nil)
-	f.update("", "susp", func(i *meta.BucketInfo) { i.Flags |= meta.BucketSuspended })
-	f.bucket("blocked", alice, aclAttr(publicRead(alice)))
-	f.setAttr("", "blocked", attrPublicAccess, pabAttr(acl.PublicAccessBlock{IgnorePublicACLs: true}))
-	f.bucket("polbkt", alice, aclAttr(ownerACL(alice)))
-	f.object("polbkt", "o", aclAttr(ownerACL(alice)), nil)
-	f.object("polbkt", "secret1", aclAttr(ownerACL(alice)), nil)
-	f.bucket("bobbkt", userOwner("", "bob"), aclAttr(ownerACL(userOwner("", "bob"))))
-	acct := meta.AccountOwner(ownAcct)
-	f.bucket("acctbkt", acct, aclAttr(ownerACL(acct)))
-	f.object("acctbkt", "o", aclAttr(ownerACL(acct)), nil)
-	carol := userOwner("t2", "carol")
-	f.tenantBucket("t2", "cb", carol, aclAttr(ownerACL(carol)))
-	f.tenantObject("t2", "cb", "o", aclAttr(withGrant(ownerACL(carol), userGrant("bob", acl.PermRead))), nil)
+	alice, bob, carol, acct := userOwner("", "alice"), userOwner("", "bob"), userOwner("t2", "carol"), meta.AccountOwner(ownAcct)
+	f.atOnce(
+		func() {
+			f.bucket("pub", alice, aclAttr(publicRead(alice)))
+			f.object("pub", "x", aclAttr(publicRead(alice)), nil)
+		},
+		func() {
+			f.bucket("priv", alice, aclAttr(ownerACL(alice)))
+			f.atOnce(
+				func() { f.object("priv", "o", aclAttr(ownerACL(alice)), nil) },
+				func() {
+					f.object("priv", "shared", aclAttr(withGrant(ownerACL(alice), userGrant("bob", acl.PermRead))), nil)
+				},
+				func() { f.object("priv", "tagged", aclAttr(ownerACL(alice)), encodeTags("env", "prod")) },
+				func() {
+					f.object("priv", "acctshared", aclAttr(withGrant(ownerACL(alice), userGrant(ownAcct, acl.PermRead))), nil)
+				},
+			)
+		},
+		func() {
+			f.bucket("payer", alice, aclAttr(publicRead(alice)))
+			f.object("payer", "o", aclAttr(publicRead(alice)), nil)
+			f.update("", "payer", func(i *meta.BucketInfo) { i.RequesterPays = true })
+		},
+		func() {
+			f.bucket("susp", alice, aclAttr(ownerACL(alice)))
+			f.object("susp", "o", aclAttr(ownerACL(alice)), nil)
+			f.update("", "susp", func(i *meta.BucketInfo) { i.Flags |= meta.BucketSuspended })
+		},
+		func() {
+			f.bucket("blocked", alice, aclAttr(publicRead(alice)))
+			f.setAttr("", "blocked", attrPublicAccess, pabAttr(acl.PublicAccessBlock{IgnorePublicACLs: true}))
+		},
+		func() {
+			f.bucket("polbkt", alice, aclAttr(ownerACL(alice)))
+			f.atOnce(
+				func() { f.object("polbkt", "o", aclAttr(ownerACL(alice)), nil) },
+				func() { f.object("polbkt", "secret1", aclAttr(ownerACL(alice)), nil) },
+			)
+		},
+		func() { f.bucket("bobbkt", bob, aclAttr(ownerACL(bob))) },
+		func() {
+			f.bucket("acctbkt", acct, aclAttr(ownerACL(acct)))
+			f.object("acctbkt", "o", aclAttr(ownerACL(acct)), nil)
+		},
+		func() {
+			f.tenantBucket("t2", "cb", carol, aclAttr(ownerACL(carol)))
+			f.tenantObject("t2", "cb", "o", aclAttr(withGrant(ownerACL(carol), userGrant("bob", acl.PermRead))), nil)
+		},
+	)
 }
 
 func (f *fixture) bucket(name string, owner meta.Owner, aclBytes []byte) {
@@ -1714,16 +1767,11 @@ var _ = Describe("Evaluator", func() {
 		Describe("DeleteObject", func() {
 			var objects *opfakes.FakeObjectStore
 
-			// use has f's store, which panics where f has none, answer the
-			// evaluator's stats.
-			use := func(fx *fixture) {
-				f = fx
+			BeforeEach(func() {
 				objects = &opfakes.FakeObjectStore{}
-				objects.StatObjectStub = f.store.StatObject
 				f.env.Objects = objects
 				f.object("priv", "prot", aclAttr(ownerACL(userOwner("", "alice"))), encodeTags("protected", "true"))
-			}
-			BeforeEach(func() { use(f) })
+			})
 
 			del := func(key string) error {
 				r := f.req(alice(), "priv", key)
@@ -1731,34 +1779,9 @@ var _ = Describe("Evaluator", func() {
 				return f.eval.VerifyBucket(f.ctx, r, policy.S3DeleteObject, acl.PermWrite)
 			}
 
-			It("reads the tags of the object it deletes", func() {
-				use(newFixture(denc.Squid))
-				f.setPolicy("priv", doc(stmt("Deny", `"*"`, "s3:DeleteObject", "arn:aws:s3:::priv/*",
-					`{"StringEquals": {"s3:ExistingObjectTag/protected": "true"}}`)))
-				Expect(del("prot")).To(MatchError(op.ErrAccessDenied), "a protected object")
-				Expect(del("o")).To(Succeed(), "an untagged one")
-				Expect(objects.StatObjectCallCount()).To(Equal(2))
-			})
-
 			It("reads no object when no policy names a tag", func() {
 				Expect(del("prot")).To(Succeed())
 				Expect(objects.StatObjectCallCount()).To(BeZero())
-			})
-
-			It("reuses the state its op loaded for the key when a follow resolved it to a version, but not another name's", func() {
-				use(newFixture(denc.Squid))
-				f.setPolicy("priv", doc(stmt("Deny", `"*"`, "s3:DeleteObject", "arn:aws:s3:::priv/*",
-					`{"StringEquals": {"s3:ExistingObjectTag/protected": "true"}}`)))
-				loaded := func(key meta.ObjKey) error {
-					r := f.req(alice(), "priv", "prot")
-					r.Method = http.MethodDelete
-					r.ObjState.Key = key
-					return f.eval.VerifyBucket(f.ctx, r, policy.S3DeleteObject, acl.PermWrite)
-				}
-				Expect(loaded(meta.ObjKey{Name: "prot", Instance: "v1"})).To(MatchError(op.ErrAccessDenied))
-				Expect(objects.StatObjectCallCount()).To(BeZero(), "StatObject's state of a key named without an instance carries its current version's key")
-				Expect(loaded(meta.ObjKey{Name: "other", Instance: "v1"})).To(MatchError(op.ErrAccessDenied))
-				Expect(objects.StatObjectCallCount()).To(Equal(1), "a state of another name is not the key's")
 			})
 		})
 
@@ -1788,53 +1811,20 @@ var _ = Describe("Evaluator", func() {
 			}
 		})
 
-		It("decide a copy source by the source object's tags", func() {
-			f = newFixture(denc.Squid)
-			f.setPolicy("priv", bobOn("s3:GetObject", "arn:aws:s3:::priv/*", `{"StringEquals": {"s3:ExistingObjectTag/env": "prod"}}`))
-			copyKey := func(key string) error {
-				r := f.req(bob(), "bobbkt", "c", "X-Amz-Copy-Source", "priv/"+key)
-				r.Method = http.MethodPut
-				return f.eval.VerifyBucketIn(f.ctx, r, policy.S3GetObject, acl.PermRead, f.record("", "priv"), meta.ObjKey{Name: key})
-			}
-			Expect(copyKey("tagged")).To(Succeed(), "tagged")
-			Expect(copyKey("o")).To(MatchError(op.ErrAccessDenied), "untagged")
-			copyPart := func(key string) error {
-				src := f.record("", "priv")
-				return f.eval.VerifyObjectIn(f.ctx, f.req(bob(), "bobbkt", "c"), policy.S3GetObject, acl.PermRead, src, f.state(src, key))
-			}
-			Expect(copyPart("tagged")).To(Succeed(), "UploadPartCopy, tagged")
-			Expect(copyPart("o")).To(MatchError(op.ErrAccessDenied), "UploadPartCopy, untagged")
-		})
-
-		It("decide ListParts by the tags of the object under the upload's key, not by the upload's head it loaded", func() {
-			f = newFixture(denc.Squid)
-			f.setPolicy("priv", doc(stmt("Deny", `"*"`, "s3:ListMultipartUploadParts", "arn:aws:s3:::priv/*",
-				`{"StringEquals": {"s3:ExistingObjectTag/env": "prod"}}`)))
-			listParts := func(key string, uploadTags []byte) error {
-				r := f.req(alice(), "priv", key)
-				r.ObjState = &op.ObjectState{Bucket: r.BucketRec, Key: r.Object, Exists: true, Attrs: map[string][]byte{
-					meta.AttrACL: aclAttr(ownerACL(userOwner("", "alice"))), tags.Attr: uploadTags,
-				}}
-				return f.eval.VerifyObject(f.ctx, r, policy.S3ListMultipartUploadParts, acl.PermRead)
-			}
-			Expect(listParts("tagged", encodeTags("env", "dev"))).To(MatchError(op.ErrAccessDenied), "a tagged object")
-			Expect(listParts("o", encodeTags("env", "prod"))).To(Succeed(), "an untagged one, whatever the upload carries")
-		})
-
 		Describe("that cannot be read", func() {
 			var objects *opfakes.FakeObjectStore
 
-			// use is DeleteObject's.
-			use := func(fx *fixture) {
-				f = fx
+			BeforeEach(func() {
 				objects = &opfakes.FakeObjectStore{}
-				objects.StatObjectStub = f.store.StatObject
+				objects.StatObjectStub = func(context.Context, *op.BucketRecord, meta.ObjKey) (*op.ObjectState, error) {
+					Fail("a stat no spec here expects")
+					return nil, nil
+				}
 				f.env.Objects = objects
 				f.object("priv", "badtags", aclAttr(ownerACL(userOwner("", "alice"))), []byte{0xff, '&'})
 				f.setPolicy("priv", doc(stmt("Deny", `"*"`, "s3:DeleteObject", "arn:aws:s3:::priv/*",
 					`{"StringEquals": {"s3:ExistingObjectTag/protected": "true"}}`)))
-			}
-			BeforeEach(func() { use(f) })
+			})
 
 			del := func(key string) error {
 				r := f.req(alice(), "priv", key)
@@ -1847,15 +1837,6 @@ var _ = Describe("Evaluator", func() {
 				err := del("o")
 				Expect(err).To(MatchError(op.ErrInternalError))
 				Expect(op.IsBeforeVerify(err)).To(BeFalse())
-			})
-
-			It("refuse the request when a policy names a tag and the tag set does not decode", func() {
-				use(newFixture(denc.Squid))
-				Expect(del("badtags")).To(MatchError(op.ErrInternalError), "a delete")
-				Expect(f.getObject(alice(), "priv", "badtags")).To(MatchError(op.ErrInternalError),
-					"a GET: rgw_check_policy_condition judges the need over every statement")
-				f.setPolicy("priv", doc(stmt("Allow", `"*"`, "s3:ListBucket", "arn:aws:s3:::priv", "")))
-				Expect(f.getObject(alice(), "priv", "badtags")).To(Succeed(), "no policy names a tag")
 			})
 
 			It("never match the stat's own error", func() {
@@ -1883,11 +1864,9 @@ var _ = Describe("Evaluator", func() {
 				Expect(f.list(bob(), "plain")).To(MatchError(op.ErrInternalError))
 			})
 
-			It("add no keys for a missing object, whether the stat reports it or fails with NoSuchKey", func() {
-				use(newFixture(denc.Squid))
-				Expect(del("nope")).To(Succeed(), "a state that does not exist")
+			It("add no keys for a missing object whose stat fails with NoSuchKey", func() {
 				objects.StatObjectReturns(nil, fmt.Errorf("head: %w", op.ErrNoSuchKey))
-				Expect(del("nope")).To(Succeed(), "NoSuchKey")
+				Expect(del("nope")).To(Succeed())
 			})
 
 			It("read nothing when no policy names a tag", func() {
@@ -1998,75 +1977,6 @@ var _ = Describe("Evaluator", func() {
 			r.Method = http.MethodPut
 			Expect(run(r, op.OpTypeWrite)).To(MatchError(op.ErrAccessDenied))
 			Expect(executed).To(BeFalse())
-		})
-
-		It("lets an admin past an ACL's denial", func() {
-			f = newFixture(denc.Squid)
-			r := f.req(adminOf(bob()), "priv", "x")
-			r.Method = http.MethodPut
-			Expect(run(r, op.OpTypeWrite)).To(Succeed())
-			Expect(executed).To(BeTrue())
-		})
-	})
-
-	Describe("GetObjectAttributes", func() {
-		var r *op.Request
-
-		attrs := func(id op.Identity, key string) error {
-			r = f.req(id, "priv", key)
-			return (&op.GetObjectAttributes{}).VerifyPermission(f.ctx, r)
-		}
-
-		Context("on Tentacle", func() {
-			BeforeEach(func() {
-				f = newFixture(denc.Tentacle)
-			})
-
-			It("refuses under an explicit Deny of s3:GetObject, though s3:GetObjectAttributes is allowed", func() {
-				f.setPolicy("priv", doc(
-					stmt("Deny", awsPrincipal("arn:aws:iam:::user/bob"), "s3:GetObject", "arn:aws:s3:::priv/*", ""),
-					stmt("Allow", awsPrincipal("arn:aws:iam:::user/bob"), "s3:GetObjectAttributes", "arn:aws:s3:::priv/*", "")))
-				err := attrs(bob(), "shared")
-				Expect(err).To(MatchError(op.ErrAccessDenied))
-				Expect(op.IsBeforeVerify(err)).To(BeFalse(), "unmarked")
-			})
-
-			It("serves an ACL READ grantee, whose READ satisfies both actions, until a Deny of s3:GetObjectAttributes", func() {
-				Expect(attrs(bob(), "shared")).To(Succeed())
-				f.setPolicy("priv", doc(stmt("Deny", awsPrincipal("arn:aws:iam:::user/bob"), "s3:GetObjectAttributes", "arn:aws:s3:::priv/*", "")))
-				Expect(f.getObject(bob(), "priv", "shared")).To(Succeed(), "s3:GetObject is still allowed")
-				err := attrs(bob(), "shared")
-				Expect(err).To(MatchError(op.ErrAccessDenied))
-				Expect(op.IsBeforeVerify(err)).To(BeFalse(), "unmarked")
-			})
-
-			It("refuses under a Deny of s3:* or s3:Get*", func() {
-				for _, action := range []string{"s3:*", "s3:Get*"} {
-					f.setPolicy("priv", doc(stmt("Deny", `"*"`, action, "arn:aws:s3:::priv/*", "")))
-					Expect(attrs(bob(), "shared")).To(MatchError(op.ErrAccessDenied), action)
-				}
-			})
-
-			It("answers a missing object from the first arm, marked", func() {
-				err := attrs(bob(), "nope")
-				Expect(err).To(MatchError(op.ErrAccessDenied))
-				Expect(op.IsBeforeVerify(err)).To(BeTrue())
-			})
-
-			It("evaluates existing-object-tag conditions on the second action", func() {
-				f.setPolicy("priv", doc(
-					stmt("Allow", awsPrincipal("arn:aws:iam:::user/bob"), "s3:GetObject", "arn:aws:s3:::priv/*", ""),
-					stmt("Allow", awsPrincipal("arn:aws:iam:::user/bob"), "s3:GetObjectAttributes",
-						"arn:aws:s3:::priv/*", `{"StringEquals": {"s3:ExistingObjectTag/env": "prod"}}`)))
-				Expect(attrs(bob(), "tagged")).To(Succeed(), "tagged")
-				Expect(attrs(bob(), "o")).To(MatchError(op.ErrAccessDenied), "untagged")
-			})
-		})
-
-		It("refuses on Squid under a Deny of s3:*, whatever the object ACL grants", func() {
-			f = newFixture(denc.Squid)
-			f.setPolicy("priv", doc(stmt("Deny", `"*"`, "s3:*", "arn:aws:s3:::priv/*", "")))
-			Expect(attrs(bob(), "shared")).To(MatchError(op.ErrAccessDenied))
 		})
 	})
 })

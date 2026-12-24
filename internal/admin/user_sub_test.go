@@ -1,3 +1,5 @@
+//go:build integration
+
 package admin_test
 
 import (
@@ -15,6 +17,8 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/admin"
 	"github.com/jhoblitt/rgw-go/internal/meta"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // jsonArray decodes a JSON array document.
@@ -28,14 +32,14 @@ func jsonArray(b string) []map[string]any {
 // chunked is a body net/http can only send chunked.
 func chunked(s string) io.Reader { return io.MultiReader(strings.NewReader(s)) }
 
-var _ = Describe("admin user key, subuser, caps and quota routes", func() {
+var _ = Describe("admin user key, subuser, caps and quota routes", cephtest.CheckCluster, func() {
 	const (
 		keyDoc   = `\{"user":"[^"]+","access_key":"[0-9A-Z]{20}","secret_key":"[A-Za-z0-9]{40}","active":true\}`
 		quotaDoc = `{"enabled":false,"check_on_raw":false,"max_size":-1,"max_size_kb":0,"max_objects":-1}`
 	)
-	var fx *fixture
-	BeforeEach(func() {
-		fx = newFixture(admin.Config{})
+	var fx *siteFixture
+	BeforeEach(func(ctx SpecContext) {
+		fx = newSiteFixture(ctx, admin.Config{})
 		Expect(fx.request(http.MethodPut, "/admin/user?uid=leseb&display-name=L", "admin").StatusCode).To(Equal(200))
 	})
 	stored := func(uid string) meta.UserInfo {
@@ -299,10 +303,12 @@ var _ = Describe("admin user key, subuser, caps and quota routes", func() {
 			var b strings.Builder
 			b.WriteString(body(res))
 			Expect(b.String()).To(HavePrefix(`{"Code":"KeyExists",`))
-			fx.env.Users = failingIndexWrite{Store: fx.store}
+			for _, key := range []string{"AKIAINDEXED", "AKIAINDEXED2"} {
+				fx.store.Site.On(cephtap.Writes, fx.store.Site.At(fx.store.AccessKey(key))).Refuse(cephtap.EIO)
+			}
 			for _, path := range []string{
 				"/admin/user?key&uid=leseb&access-key=AKIAINDEXED&secret-key=" + secret,
-				"/admin/user?uid=leseb&subuser=sub&key-type=s3&access-key=AKIAINDEXED&secret-key=" + secret,
+				"/admin/user?uid=leseb&subuser=sub&key-type=s3&access-key=AKIAINDEXED2&secret-key=" + secret,
 			} {
 				res = fx.request(http.MethodPut, path, "admin")
 				Expect(res.StatusCode).To(Equal(500))
@@ -312,7 +318,7 @@ var _ = Describe("admin user key, subuser, caps and quota routes", func() {
 				Expect(b.String()).NotTo(ContainSubstring(s))
 				Expect(logs.String()).NotTo(ContainSubstring(s))
 			}
-			Expect(logs.String()).To(ContainSubstring(`"code":"InternalError"`))
+			Expect(logs.String()).To(ContainSubstring(`"code":"UnknownError"`))
 		})
 		It("puts no key in the subuser, caps or quota documents", func() {
 			Expect(fx.request(http.MethodPut, "/admin/user?key&uid=leseb&access-key=AKIAMINE&secret-key="+secret, "admin").StatusCode).To(Equal(200))
