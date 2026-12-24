@@ -12590,14 +12590,24 @@ does the following.
   first tagged in v19.2.7. The same change dropped the guard v19.2.6's
   delete sends ahead of the head's removal, a `cmpxattr` on the write tag
   the delete read; rgw-go keeps it on both releases. A client of a zone of
-  either release sees one difference: a delete whose object another writer
-  replaced between the delete's read and its removal fails the removal and
-  answers 204 with the replacement standing. v19.2.7 and v20.2.4 remove
-  the replacement, even under an If-Match naming the replaced object's
-  ETag, and leave the replacement's tails unreferenced
-  (`docs/ceph-upstream-bugs.md`, "[radosgw's DeleteObject removes the head
-  without checking its write
-  tag](ceph-upstream-bugs.md#radosgws-deleteobject-removes-the-head-without-checking-its-write-tag)").
+  either release sees two differences:
+  - A delete whose object another writer replaced between the delete's read
+    and its removal fails the removal and answers 204 with the replacement
+    standing. v19.2.7 and v20.2.4 remove the replacement, even under an
+    If-Match naming the replaced object's ETag, and leave the replacement's
+    tails unreferenced (`docs/ceph-upstream-bugs.md`, "[radosgw's
+    DeleteObject removes the head without checking its write
+    tag](ceph-upstream-bugs.md#radosgws-deleteobject-removes-the-head-without-checking-its-write-tag)").
+  - A known gap: the removal fails the same way when a request wrote only the
+    object's attributes in between, a PutObjectTagging or PutObjectAcl, a copy
+    of the object onto itself or a lifecycle transition, since each gives the
+    head a fresh write tag. The delete answers 204, and the object stays
+    stored, listed and served with the data the delete read, until another
+    delete. DeleteObjects names the key among its errors. It is met on a
+    bucket never versioned, by a DELETE that names no condition too, and on a
+    suspended one by a DELETE of the null version with a condition. v19.2.7
+    and v20.2.4 remove the object. Phase 2 Task V71 has rgw-go remove it.
+
   The removal op carries the `cmpxattr` step neither sends.
 - **DeleteObjectTagging keeps the object's mtime on Squid too.** rgw-go
   removes an object's tags as v20.2.4's `RGWDeleteObjTags::execute` does,

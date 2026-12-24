@@ -184,7 +184,7 @@ its checks against the source at a named tag.
 | [A delimiter starting with an underscore hides the objects whose names start with one](#a-delimiter-starting-with-an-underscore-hides-the-objects-whose-names-start-with-one) | pending | pending | ✓ |
 | [radosgw creates a multipart upload's meta object without the exclusive create its flags ask for](#radosgw-creates-a-multipart-uploads-meta-object-without-the-exclusive-create-its-flags-ask-for) | none | none | ✓ |
 | [radosgw keeps every modified bucket for good when its quota threads are off](#radosgw-keeps-every-modified-bucket-for-good-when-its-quota-threads-are-off) | none | none |  |
-| [radosgw's DeleteObject removes the head without checking its write tag](#radosgws-deleteobject-removes-the-head-without-checking-its-write-tag) | [#80898](https://tracker.ceph.com/issues/80898), [#80906](https://tracker.ceph.com/issues/80906) | [ceph/ceph#72100](https://github.com/ceph/ceph/pull/72100), [ceph/ceph#72096](https://github.com/ceph/ceph/pull/72096), [ceph/ceph#72101](https://github.com/ceph/ceph/pull/72101) |  |
+| [radosgw's DeleteObject removes the head without checking its write tag](#radosgws-deleteobject-removes-the-head-without-checking-its-write-tag) | [#80898](https://tracker.ceph.com/issues/80898), [#80906](https://tracker.ceph.com/issues/80906) | [ceph/ceph#72945](https://github.com/ceph/ceph/pull/72945), [ceph/ceph#72100](https://github.com/ceph/ceph/pull/72100), [ceph/ceph#72096](https://github.com/ceph/ceph/pull/72096), [ceph/ceph#72101](https://github.com/ceph/ceph/pull/72101) |  |
 | [radosgw evaluates a tag-conditioned policy without the tags it fails to read](#radosgw-evaluates-a-tag-conditioned-policy-without-the-tags-it-fails-to-read) | pending | pending | ✓ |
 | [A failed UploadPart shrinks radosgw's quota cache](#a-failed-uploadpart-shrinks-radosgws-quota-cache) | [#83789](https://tracker.ceph.com/issues/83789) | [ceph/ceph#74596](https://github.com/ceph/ceph/pull/74596) | ✓ |
 | [Tentacle fails an UploadPart that sends If-None-Match: * for a part in the bucket placement's pool](#tentacle-fails-an-uploadpart-that-sends-if-none-match--for-a-part-in-the-bucket-placements-pool) | [#68183](https://tracker.ceph.com/issues/68183) | [ceph/ceph#63348](https://github.com/ceph/ceph/pull/63348), [ceph/ceph#65949](https://github.com/ceph/ceph/pull/65949), [ceph/ceph#65932](https://github.com/ceph/ceph/pull/65932) |  |
@@ -9500,6 +9500,20 @@ Every new entry adds its row to this table, in document order.
 - **Releases:** v19.2.7, v20.2.4 and main 8aa24c51928; ceph/ceph#65932
   brought it to squid after v19.2.6 (merge a742f50616e), and v19.2.7 is its
   first Squid tag. v19.2.6 is not affected.
+- **What the guard cost v19.2.6:** a DeleteObject could answer 204 and leave
+  the object, where a request that wrote only its attributes ran between the
+  delete's read and its removal. The removal compared the write tag
+  ([rgw_rados.cc:6507-6513](https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rados.cc#L6507-L6513)),
+  which `set_attrs` replaces for a PutObjectTagging or a PutObjectAcl
+  ([rgw_rados.cc:6664-6676](https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rados.cc#L6664-L6676)).
+  Refused, it canceled its index op
+  ([rgw_rados.cc:5968-5972](https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rados.cc#L5968-L5972)),
+  and the op took every -ECANCELED for success
+  ([rgw_op.cc:5302-5304](https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L5302-L5304)).
+  The object stayed stored and listed. Fixed in v19.2.7 by the change above
+  (ce98cebb815), which dropped the guard, so v19.2.7 and v20.2.4 are not
+  affected. By the source, not reproduced. rgw-go, which keeps the guard, does
+  the same, reproduced on a cluster of each release (phase 2 Task V71).
 - **rgw-go:** unaffected: rgw-go keeps the guard on both releases
   (`internal/driver/delete.go`; `docs/differences.md`, "Delete conditions
   are Tentacle's, and a delete is guarded, on both releases"), the replay's
@@ -9513,9 +9527,15 @@ Every new entry adds its row to this table, in document order.
   [#80906](https://tracker.ceph.com/issues/80906) (a conditional delete that loses
   the race is answered success or 500), both Fix Under Review. The fix,
   which guards the head's removal on the id tag the delete read, is
-  [ceph/ceph#72100](https://github.com/ceph/ceph/pull/72100), with
+  [ceph/ceph#72945](https://github.com/ceph/ceph/pull/72945), open on
+  2026-12-24, which continues
+  [ceph/ceph#72100](https://github.com/ceph/ceph/pull/72100), closed on
+  2026-11-17, with
   [ceph/ceph#72096](https://github.com/ceph/ceph/pull/72096) (workunit tests) and
-  [ceph/ceph#72101](https://github.com/ceph/ceph/pull/72101). The regression came from
+  [ceph/ceph#72101](https://github.com/ceph/ceph/pull/72101). As it stood at
+  f834483a818 it answers a refused removal without a condition as success,
+  whatever refused it, so by its source it brings v19.2.6's loss above back.
+  The regression came from
   [ceph/ceph#63348](https://github.com/ceph/ceph/pull/63348), [ceph/ceph#65949](https://github.com/ceph/ceph/pull/65949) and
   [ceph/ceph#65932](https://github.com/ceph/ceph/pull/65932).
 - **Found:** phase 1 unit W, Task 6, 2026-10-05, transcribing

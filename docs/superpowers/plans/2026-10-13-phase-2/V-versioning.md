@@ -5976,6 +5976,142 @@ state as it is: the same seeds end alike on its branch.
 - **Depends on:** V49, which changes the same clear. V46 changes who reaches it. T-12's tools, for the specs. **PR:**
   one. **Brief:** about 15 lines.
 
+### Task V71: a DELETE answered 204 leaves an object whose attributes another request wrote meanwhile
+
+Found on 2026-12-23 by T-12's schedules, on a cluster of each release. It takes no failure, only two requests that
+overlap, and nothing removes the object later.
+
+- **Layer:** driver and op. **Cluster:** yes, both releases.
+- **Files:** `internal/driver/delete.go` (`deleteObject`), `internal/driver/delete_null.go` (`removeNullOnce`),
+  `internal/driver/delete_versioned.go` (`refusedRemoval`), `internal/driver/olh_cond.go` (`errNullWriteInFlight`),
+  `internal/op/objectlock.go` (`deleteChecked`), specs; `docs/differences.md`.
+- **Security boundary:** yes, the request path: it removes a head. Adversarial review applies (PP-14).
+- **Why.** On a bucket never versioned:
+  1. A DELETE reads the head and prepares its index entry.
+  2. A PutObjectTagging runs whole and answers 200. It leaves the data and gives the head a new write tag.
+  3. The DELETE's removal compares the write tag it read, is refused and cancels its index entry. The store answers
+     ConcurrentModification, which DeleteObject renders as 204 (`internal/op/deleteobject.go:185`).
+  - The object is still stored, listed and served, and nothing is pending that would remove it. DeleteObjects names the
+    key among its errors, so there the client knows.
+  - It is no rare race. Beside one client that wrote the key's tags in a loop, 55 to 81 of 100 DELETEs were answered 204
+    and left the object, in six runs over both releases, with nothing held apart.
+  - A copy of the object onto itself and a lifecycle transition do the same; both were run. PutObjectAcl and
+    DeleteObjectTagging write the head by the same call as PutObjectTagging (`SetObjectAttrs`,
+    `internal/driver/attrs.go:87`), so by reading they do too.
+  - **On a suspended bucket** a DELETE of the null version does it where it has a condition: `DELETE k` with an
+    `If-Match`, `*` too, and `DELETE k?versionId=null` with one that names the ETag. Its removal is then held to the
+    head on which the condition was judged. A tag write that had read the head before makes the replay refuse it, the
+    version is listed again, and the client is told 204 although the condition still holds. That was run by hand orders.
+    Beside tag writes in a loop, `DELETE k` was refused as often, but the key ended under its null delete marker each
+    time. In 3 of 260 such refusals on Squid the null version's data was still there beside the marker, read right after
+    the answer; whether that lasts is not known. Without a condition the replay takes the head as it is, and a DELETE of a named version does too: both
+    removed what they were to remove.
+  - **A conditional DELETE after a null PUT that stopped,** on a suspended bucket, is told 204 and does nothing. The PUT
+    has written its data and not linked it, and a named version is still current. `DELETE k` with that version's ETag
+    waits for the PUT, gives up (`errNullWriteInFlight`) and is answered 204. The version is still current and served.
+    Run by a hand order on both releases.
+  - The compare is right, and v19.2.7 and v20.2.4 have none: they remove the object here, and a newer PUT's data
+    too (`docs/differences.md`, "Delete conditions are Tentacle's, and a delete is guarded, on both releases"). What is
+    wrong is to take every refusal for another write that won. V44 mended the same mistake for a PUT.
+- **Decision:** a refused removal reads the head again. While the head holds the data that the DELETE judged, by V44's
+  test (`replacedData`), no write won, and the DELETE begins again on the head as it is now. The loop is the store's,
+  below `deleteChecked`, for a delete that its caller holds to no state (neither `AssertEpoch` nor `Expect`), on a bucket
+  of any versioning state. One that is held keeps the loop it has: `deleteChecked`'s for a lock or a policy's tags, the
+  next pass for lifecycle.
+  - So each delete has one loop. The store never tries a held one again, and `deleteChecked` returns at once from one
+    it does not hold.
+  - Not `deleteChecked` widened to every DELETE: it would have to read the object first to hold the removal to it, one
+    read more for each DELETE that nothing races. The store has read the head already, and its refusal hands the loop
+    the head that the round judged.
+  - V44's test takes a write of the same bytes for the same data where it is not told an ETag of the asker's own. That
+    is right for a DELETE: the two overlap, so the DELETE may come second.
+- **Behaviour:**
+  1. A DELETE answered 204 leaves nothing of the object it read, unless another write replaced it while the DELETE
+     ran. Then it answers 204 as today and the replacement stands.
+  2. Each round judges everything again that the first one judged:
+     - `If-Match`, the size and both times, on the head as that round read it: 412 where one no longer holds;
+     - a policy's tags, a retention and a legal hold in `deleteChecked`, as today: one that lands during the DELETE
+       refuses it;
+     - the bucket's record, read past the cache before the store's second round, as `deleteUnderOLH` reads it. A bucket
+       whose versioning has been set since answers `ErrVersioningSet`, on which `deleteUnderLock` begins again under
+       the new record, with its MFA and lock checks. A lock that the DELETE's own record does not show can only have
+       landed on such a bucket.
+  3. The rounds are bounded, the store's by `olhAttempts` as V44's are, `deleteChecked`'s by `removalRetries`. Past
+     them the answer is SlowDown and the object is whole, never 204. Today `deleteChecked` answers a delete held for a
+     lock the refusal itself, which is 204 for DeleteObject.
+  4. DeleteObjects takes the same path. The key's error goes with the race. It stays for a head that another write
+     replaced, and is SlowDown past the rounds.
+  5. On a suspended bucket the next round begins once `refusedRemoval` has listed the version again.
+  6. On a bucket never versioned whose key has an OLH head, `removeNull`'s own loop asks V44's test too, where today it
+     goes on only while the write tag stands. By reading.
+  7. Lifecycle does not try again: a rule chose the object by its tags, size or age, and the next pass judges those
+     anew. A pass reports such an object as it does today, with a debug line that it was written since its read, and
+     sends no event.
+  8. A DELETE that nothing races sends the operations it sends today.
+- **Who meets a refused removal,** at 83904ff1eb8. This task's, where a client is told 204:
+  - `internal/op/deleteobject.go:185` says it, for every refusal. `internal/op/objectlock.go:144` hands one up after its
+    last round.
+  - `internal/driver/delete.go:104`, the unversioned removal. `internal/driver/delete_null.go:187`, the same over an
+    OLH head. `internal/driver/delete_versioned.go:209`, the null version's with a condition.
+  - `internal/driver/olh_cond.go:279`, a null write in flight that the condition was not judged on: SlowDown at once.
+    The DELETE has already waited out its backoffs for that write, so another round would only wait again.
+  - `internal/driver/olh.go:1773`, a removal that another replay kept, with the version still stored: tried again.
+    `internal/driver/olh.go:725`, an unlink that was refused 100 times, with nothing removed: SlowDown. Both by reading.
+
+  These report it as an error, and only meet it less often:
+  - `internal/op/deleteobjects.go:447`, the key's error.
+  - `internal/op/adminbucket.go:997`, the admin API's object removal: 409.
+  - `internal/op/adminpurge.go:203` and `:212`: the bucket removal with purge stops with 409, and goes on when it is
+    sent again.
+
+  These are right as they are:
+  - `internal/driver/lc_actions.go:148`, `:338` and `:691`, lifecycle, Behaviour 7.
+    `internal/driver/lc_transition.go:174` is a transition that skips, no removal.
+  - `internal/driver/purge_finish.go:743`, what an earlier removal left: a loop of its own, then an error.
+  - `internal/driver/mp_abort.go:866`, a completion's head that its abort removes: the abort answers an error.
+    `internal/driver/mp_hold.go:192`, the same head removed by its completion, which answers an error either way.
+  - `internal/driver/mp_cleanup.go:1062`, an upload's meta object, compared by its version: its callers try again.
+  - `internal/driver/mp_part.go:311`, the head of a part that failed: compares nothing. A part that a later one
+    replaced goes to the garbage collector by name, and a copy never removes its source.
+- **Tried** in a scratch tree, on clusters of both releases, on a bucket never versioned: with the loop around the
+  unversioned removal, without the record's read, the DELETE removed the object beside a tag write, a copy onto itself
+  and a transition, in the orders set by hand that left it before. Beside one, four and eight clients that wrote its
+  tags in a loop, 300 DELETEs on each release left none and answered none SlowDown. The suspended bucket's case was run
+  without a mend only.
+- **Specs,** on a cluster of each release with T-12's wrapper, the DELETE held before its head's removal:
+  - PutObjectTagging, PutObjectAcl, a copy onto itself that keeps its tails and one of a short object, and a
+    transition, each run whole beside a DeleteObject, a key of a DeleteObjects, the admin API's removal and a purge:
+    the answer of a removal, nothing stored or listed, the stats right, the tails queued once.
+  - The same on a key with an OLH head on a bucket never versioned.
+  - On a suspended bucket, a tag write that read the null version before the DELETE, landing before its removal: both
+    DELETEs, each without a condition, with `*` and with the ETag. The version is gone, the one below or the marker
+    current, and the log empty. The null version's data does not stay beside the marker.
+  - A null PUT stopped before its link, then `DELETE k` with the ETag of the named version current: SlowDown, and the
+    version current. Once the PUT's pending attr has expired, the same DELETE goes through.
+  - A PUT of other data: 204, the PUT's data served and listed, the key's error in DeleteObjects.
+  - `If-Match` and the size beside a tag write: removed. The last-modified time beside a copy onto itself: 412, the
+    object kept.
+  - A tag that a policy's Deny names, and a legal hold on a version, landing in between: 403, the object kept. A bucket
+    whose versioning, lock and hold are all set in between: nothing of the data removed.
+  - A tag write before every round: SlowDown and the object whole, for a plain DELETE, for one with a condition and for
+    one held to a lock.
+  - Lifecycle's expiration by a tag, the tag taken away in between: the object stays, with no event.
+  - The hand orders of `make check-schedules`, whose known-defect line for V71 goes with this task.
+  - **Breaks:** no second round; every refusal tried again; the second round without the conditions, and without the
+    record's read; the loop kept for a held delete, which the count of head operations shows; 204 past the rounds;
+    lifecycle's removal tried again.
+- **s3-tests (PP-19):** yes, on a bucket never versioned. One client writes an object's tags in a loop, another deletes
+  it, 50 times over: a key whose DELETE was answered 204 is gone once the tag writes have ended. No step is timed. No
+  order of the two leaves the object, so the test does not fail on a gateway that is right, and at the rates above one
+  without the mend does not pass it. None for the suspended bucket, whose key ended as deleted in every free run.
+- **Exclusions and registry:** `docs/differences.md`: in "Delete conditions are Tentacle's, and a delete is guarded, on
+  both releases" the known gap goes and the bound's SlowDown comes; "DeleteObjects checks s3:BypassGovernanceRetention
+  for each key, on the key's ARN" still gives 204 past the third round. The registry has v19.2.6's form under
+  "radosgw's DeleteObject removes the head without checking its write tag".
+- **Depends on:** V44, merged, whose test it uses; T-12's tools, for the specs. V62 changes `deleteUnderOLH`, and V49,
+  V53 and V68 other parts of the null version's removal: either order, the later rebases. **PR:** one. **Brief:** about
+  25 lines.
+
 ## Order
 
 At most three implementers at once. A wave starts when the tasks it depends on have merged;
@@ -6017,6 +6153,7 @@ recordings land one at a time through the controller.
 | after V49 and T-12's schedules | V68 | V49 merged, whose `nullSeen` it extends; either order with V53, the later rebases. It mends the loss of an acknowledged write, so it goes before other new work |
 | after T-12's tools and schedules | V69 | both merged; a leak |
 | after V49 and T-12's tools | V70 | V49 merged, whose clear it changes |
+| after T-12's tools | V71 | the tools merged, for its specs; V44, merged, whose test of a refused compare it uses. A DELETE is answered and does nothing, so it goes before other new work |
 
 - V41, V38 and V37 all change the purge (`internal/driver/purge.go`) and the reference form V32
   leaves, so they merge one after the other in that order: V41 settles where the reference may be
