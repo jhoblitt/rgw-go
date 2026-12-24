@@ -34,6 +34,17 @@ type Options struct {
 	// MemoryBudgetRatio is the share of MemoryLimit the budget takes, in
 	// (0, 1]; 0 is DefaultMemoryBudgetRatio.
 	MemoryBudgetRatio float64
+	// Now is the gateway's clock; nil means time.Now. Several goroutines call
+	// it at once. The store stamps what it writes with it, and measures by it
+	// the age of what is stored, of its cached stats and of the multipart
+	// locks it holds, and how long a bucket's delete waits for its index.
+	// The metadata cache's expiry, the lifecycle and GC workers and every
+	// timer go by the host's clock whatever Now is, an op.Env by its own Now,
+	// and an OSD by its host's.
+	Now func() time.Time
+	// NewTicker makes the tickers that the quota workers and the usage log's
+	// flushes run on; nil means tickers of the host's clock.
+	NewTicker func(time.Duration) Ticker
 }
 
 // Store is the RADOS driver: one type implementing every store interface in
@@ -82,7 +93,7 @@ type Store struct {
 	quota          statsCaches
 	usage          usageLogger
 	// newTicker makes the tickers the workers run on.
-	newTicker func(time.Duration) ticker
+	newTicker func(time.Duration) Ticker
 	// heads is what a listing checks a pending index entry's head with: the
 	// Store itself, or a spec's fake.
 	heads HeadStater
@@ -164,12 +175,18 @@ func Open(ctx context.Context, cluster radosclient.Cluster, conf *cephconf.Optio
 	if err != nil {
 		return nil, errors.Join(err, pools.closeAll())
 	}
+	if o.Now != nil {
+		sys.now = o.Now
+	}
 	zc.log(ctx)
 	opts.logWorkersNotRun(ctx)
 	mem := newMemBudget(memoryBudgetSize(ctx, o.MemoryLimit, o.MemoryBudgetRatio, memBudgetFloor(readCfg, wopts), physicalMemory), memStartWait)
 	s := &Store{
 		cluster: cluster, conf: conf, opts: opts, release: release, zone: zc, names: names, roots: roots, pools: pools, sysobj: sys, readCfg: readCfg,
 		mp: mp, lc: newLCIndex(), newTicker: newTimeTicker, mem: mem, bufs: newBufLists(mem.size),
+	}
+	if o.NewTicker != nil {
+		s.newTicker = o.NewTicker
 	}
 	s.heads = unfollowedHeads{s}
 	s.bgAIO = semaphore.NewWeighted(int64(opts.bucketIndexMaxAIO))

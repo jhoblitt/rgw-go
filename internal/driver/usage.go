@@ -30,17 +30,19 @@ const usageObjPrefix = "usage."
 // which would hold rgw-go's shutdown on a stuck write (docs/differences.md).
 const usageFinalFlushTimeout = 10 * time.Second
 
-// ticker is the part of a time.Ticker a worker uses, so that a spec can
-// drive the worker from a clock of its own.
-type ticker interface {
+// Ticker is the part of a time.Ticker a worker uses, so that a spec can
+// drive the worker from a clock of its own (Options.NewTicker).
+type Ticker interface {
+	// C returns the channel the ticks arrive on.
 	C() <-chan time.Time
+	// Stop turns the ticker off.
 	Stop()
 }
 
 // timeTicker is a ticker over a time.Ticker.
 type timeTicker struct{ t *time.Ticker }
 
-func newTimeTicker(d time.Duration) ticker { return timeTicker{time.NewTicker(d)} }
+func newTimeTicker(d time.Duration) Ticker { return timeTicker{time.NewTicker(d)} }
 
 // C returns the channel the ticks arrive on.
 func (t timeTicker) C() <-chan time.Time { return t.t.C }
@@ -100,7 +102,7 @@ func (s *Store) openUsageLog(ctx context.Context) {
 	if !s.opts.usageLogEnabled {
 		return
 	}
-	s.usage.reset(time.Now(), time.Local)
+	s.usage.reset(s.clock(), time.Local)
 	s.usage.finalFlush = usageFinalFlushTimeout
 	s.usage.tick = positiveInterval(ctx, "rgw_usage_log_tick_interval", s.opts.usageTick)
 	s.AddWorker("usage-flush", s.runUsageFlush)
