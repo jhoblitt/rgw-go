@@ -3820,6 +3820,31 @@ it, since multisite is excluded, then had the code searched for more of the kind
 - **Depends on:** WP-56 merged; item 3 on T-12's fixture. **PR:** three: item 1; items 2, 4 and 5; items 3, 6, 7 and 8.
   **Brief:** about 25 lines.
 
+### Task F80: s3, GET ?replication says that a bucket has no replication
+
+Found on 2026-12-24 in the search for what only multisite uses. `docs/exclusions.md`, "Multisite", says that the subresource
+answers the not-found error radosgw returns for a bucket without a configuration. rgw-go has no handler for it and
+answers 501 NotImplemented, and radosgw has no such error: it answers 200 with an empty document
+([rgw_op.cc:1263-1266](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L1263-L1266), [rgw_op.cc:1500-1503](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L1500-L1503)).
+
+- **Layer:** s3, op. **Cluster:** no. **Security boundary:** no.
+- **Why.** The Ceph dashboard asks for it whenever it shows a bucket
+  ([rgw.py:524](https://github.com/ceph/ceph/blob/v19.2.7/src/pybind/mgr/dashboard/controllers/rgw.py#L524), [rgw.py:638](https://github.com/ceph/ceph/blob/v20.2.4/src/pybind/mgr/dashboard/controllers/rgw.py#L638)), and any error but ReplicationConfigurationNotFoundError fails the
+  whole request ([rgw_client.py:1164-1169](https://github.com/ceph/ceph/blob/v19.2.7/src/pybind/mgr/dashboard/services/rgw_client.py#L1164-L1169), [rgw_client.py:1181-1186](https://github.com/ceph/ceph/blob/v20.2.4/src/pybind/mgr/dashboard/services/rgw_client.py#L1181-L1186)). By reading, no bucket's page
+  opens on rgw-go. That was not run on a dashboard.
+- **Behaviour,** on both releases: `GET /bucket?replication` is 404 ReplicationConfigurationNotFoundError, as AWS answers
+  and as the dashboard takes for "none", for whoever `s3:GetReplicationConfiguration` lets read it. Anyone else is refused as
+  for the other bucket subresources, and a missing bucket is NoSuchBucket.
+  - A bucket whose record holds a sync policy, from a former multisite setup, answers the same: rgw-go replicates nothing.
+  - Rejected: radosgw's 200 with an empty document, which AWS's clients never see.
+  - PUT and DELETE stay 501 NotImplemented.
+- **Specs:** the answer; a requester without the permission; a missing bucket; a record with a sync policy; PUT and DELETE. Deliberate
+  breaks: the route unbound, the permission not asked.
+- **s3-tests (PP-19):** one test merged into `jhoblitt/ceph`'s `rgw-go-s3tests`: a new bucket's replication is not found.
+- **Registry:** a `docs/differences.md` entry, for radosgw answers 200. `docs/exclusions.md`, "Multisite", gives rgw-go's
+  answer as its own, and its line on the dashboard's replication tab is checked again. Announce it to rgw-rs.
+- **Depends on:** nothing. **PR:** one. **Brief:** about 15 lines.
+
 ### Task F59: driver, a bucket's removal takes the OLH heads its index still names
 
 Found by V42's adversarial review on 2026-12-22, on the emulator on both releases. V42 keeps the OLH of a
@@ -3913,6 +3938,7 @@ key whose last version, the null one, a DELETE removed on a bucket never version
 | late sweep, once T-12's wrapper is on main | F77 | T-12's wrapper of the Ceph client and its move of the purge's specs; not beside V41, V38 and V37, which change the same file |
 | late sweep, once T-12's wrapper is on main | F78 | T-12's wrapper of the Ceph client |
 | late sweep, after the other fixes | F79 | WP-56 merged; T-12's fixture |
+| any time | F80 | nothing |
 
 F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
 controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so
@@ -3949,6 +3975,7 @@ F77 was numbered the same day from a spec that T-12 moved to a real cluster, and
 review.
 F78 was numbered the same day from T-12's work on the op's specs, and gets adversarial review.
 F79 was numbered the same day from WP-56's review, and gets adversarial review.
+F80 was numbered the same day from the search for what only multisite uses.
 F59 was numbered on 2026-12-22 from V42's, and gets adversarial review.
 
 ## Defects
