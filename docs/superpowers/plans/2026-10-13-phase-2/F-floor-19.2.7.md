@@ -3380,6 +3380,119 @@ Squid, with the order forced; not run on a cluster.
   order binds them. The specs on a cluster are a file of their own, so neither this nor T-12's move of the
   driver's specs waits for the other. **PR:** one. **Brief:** about 25 lines.
 
+### Task F72: driver, a bucket creation that fails leaves no index shard behind
+
+Found on 2026-12-24 by T-12, the first time the spec of a failed creation ran on a real cluster, on both
+releases. The in-memory cluster hid it, because its write ends before its caller can give up.
+
+- **Layer:** driver. **Cluster:** yes.
+- **Files:** `initIndex`, `CreateBucket` and `discardInstance` (`internal/driver/bucketops.go`); the metadata put
+  that calls `initIndex` (`internal/driver/metadata_instance.go`); their specs.
+- **Security boundary:** yes: it removes index shards, and a metadata put runs it over a bucket that has entries.
+- **Why.** `initIndex` makes the shards side by side under a context that ends at the first failure. A write that
+  was with the OSD then returns the context's error, and the OSD carries it out all the same. The shard is not
+  counted as created, so nothing removes it. One refused shard of 11 left 6 behind on Squid and 3 on Tentacle,
+  one run each. No bucket names them, so nothing ever takes them away. The removal of the others runs under the caller's own
+  context, by reading, so a client that leaves during a creation gets no removal at all; `discardInstance` has the
+  same, and then the instance stays too.
+- **Behaviour:**
+  1. After a failure no further shard is sent, and the answer of each one already sent is waited for. Then every
+     shard this call made is removed, and only then does the caller get the first error.
+  2. A shard that was there before the call is never removed, whatever the others answered. radosgw removes it, with
+     its entries (`docs/ceph-upstream-bugs.md`, "radosgw removes a bucket's index when a metadata put fails to
+     initialize one shard"); rgw-go does not today, and a spec says so.
+  3. A shard whose write timed out may have been made or may have been there. For a new bucket, whose id nobody else
+     has, it is removed like the rest. For a put over a stored instance it is left and logged with its name.
+  4. A caller that leaves changes none of this: the wait and the removals go on without it, within a bound, as the
+     claims' clean-up does. The same holds for `discardInstance` and for the removal of the owner's link after a
+     failed one.
+  5. A creation that made its index and then could not write its instance removes the index when it knows that the
+     instance was not stored. Today it returns and leaves all shards, as radosgw does. When it cannot know, it leaves
+     them and logs their bucket's id.
+  6. A creation that succeeds sends what it sends today.
+- **Look for the same shape** in the driver's other groups of writes: a write already sent whose group ended early,
+  where what it did matters afterwards. `cleanIndex` is safe, since its removals may land at any time.
+- **Specs, on a cluster of each release,** with T-12's wrapper: one shard refused while others are held at the OSD's
+  answer; the client gone at the same moment, and gone during the removals; one timed out that landed and one that
+  did not, for a new bucket and for a put over a stored one; a put over a bucket with entries, one shard refused:
+  every entry stays and the listing is unchanged; the instance's write refused, and timed out. Each looks at the index
+  pool itself. T-12's group 7 has the text of the first.
+- **Deliberate breaks:** the shards waited for under the group's context; the removals under the caller's; a shard
+  that was there removed; a timed out one removed in a put.
+- **s3-tests (PP-19):** none: the state needs a failing OSD request, and no S3 request shows the index pool.
+- **Exclusions and registry:** the registry's entry on radosgw names this task's second behaviour. An entry in
+  `docs/differences.md` for the fifth.
+- **Depends on:** T-12's wrapper on main. Not beside F59, which changes `cleanIndex` and `deleteBucket` in the same file.
+  **PR:** one. **Brief:** about 15 lines.
+
+### Task F73: driver, a system request's upload is held to no quota
+
+Found on 2026-12-24 by T-12, on a cluster of each release, by a spec that no longer counts the calls of a fake.
+
+- **Layer:** op, driver. **Cluster:** yes.
+- **Files:** `PutObject` (`internal/op/putobject.go`, `internal/driver/put.go`); `UploadPart`
+  (`internal/op/uploadpart.go`, `internal/driver/mp_part.go`); the parameters between them; their specs.
+- **Security boundary:** yes: it decides who is held to a quota. Adversarial review applies.
+- **Why.** The op leaves its check out for a system request, and the driver checks again on the bytes it received,
+  knowing of no system request. The write answers 403 QuotaExceeded once the bucket or its owner is full. radosgw loads no
+  quota for such a request, so neither of its checks refuses it
+  ([rgw_op.cc:1411-1415](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L1411-L1415),
+  [rgw_op.cc:1648-1652](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L1648-L1652)). It fails closed:
+  a multisite peer or another system user is refused, and nobody gets more than their quota.
+- **Behaviour:** the op tells the driver that the request is exempt, as a value of the write and not by the identity.
+  A client's own request is checked twice, as now. Every other caller of the two driver functions says what it is.
+- **Specs, on a cluster of each release:** a system request's object and part over a full bucket quota and over a full
+  user quota, with and without a known length; the same four by the bucket's owner, refused; a CopyObject and a
+  completion by a system request as they are now. T-12's group 6 has the text of the first. Deliberate breaks: the
+  driver's check left out for everybody; the exemption given to an admin who is no system user.
+- **s3-tests (PP-19):** none: the suite has no system user.
+- **Exclusions and registry:** none; rgw-go then does as radosgw.
+- **Depends on:** T-12's wrapper on main. **PR:** one. **Brief:** about 8 lines.
+
+### Task F74: driver, a key named by a user write is indexed even when the stored user has it already
+
+Found on 2026-12-24 by T-12, on a cluster of each release.
+
+- **Layer:** driver. **Cluster:** yes.
+- **Files:** `PutUser` (`internal/driver/user.go`) and the ops that name a key (`internal/op/adminuser.go`); their
+  specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: which user an access key belongs to. Adversarial review applies.
+- **Why.** A user write stores the user and then writes the index of each key the stored user did not have. When that
+  index write fails, the create answers 500 and the user holds the key. The same request again finds the key in the
+  stored user, writes no index and answers 200. The key then belongs to nobody, and every request signed with it is
+  refused until the key is removed and made again. radosgw does the same, by source (registry, "radosgw's key create
+  answers success on a retry though the key was never indexed").
+- **Behaviour:**
+  1. A request that names a key, S3 or Swift, and leaves it active writes that key's index, whatever the stored user
+     holds. A user write that names none sends what it sends now.
+  2. An index that names another user refuses the request, before the user is written, as for a new key.
+  3. The email's index stays as it is: it is claimed before the user is stored, so it has no such gap.
+- **Specs, on a cluster of each release:** the key's index write refused once and the request sent again, for a user create, a
+  key create, a subuser's key and a Swift key: the key signs a request; the index of the retried key naming another
+  user: refused; the ops of an ordinary modify, counted. Deliberate break: the index written only for a key
+  the stored user lacks.
+- **s3-tests (PP-19):** none: the state needs a failing OSD request.
+- **Exclusions and registry:** an entry in `docs/differences.md`, as radosgw keeps the dead key; the registry's
+  rgw-go line.
+- **Depends on:** F66 merged, which changes the same function; not beside F69. **PR:** one. **Brief:** about 10 lines.
+
+### Task F75: driver, an admin listing Ceph refuses answers the code the other admin routes answer
+
+Found on 2026-12-24 by T-12, on a cluster of each release.
+
+- **Layer:** driver. **Cluster:** yes.
+- **Files:** `listErr` (`internal/driver/metadata.go`); its specs.
+- **Security boundary:** no. Standard review.
+- **Why.** A listing of metadata keys or users that an OSD refuses with EIO answers 500 with the code InternalError. The other
+  admin routes answer UnknownError for the same refusal, as they map the client's error and this one hands it on.
+- **Behaviour:** the listing maps the error as the reads beside it do. What radosgw answers is checked at both tags first,
+  and decides the code.
+- **Specs, on a cluster of each release:** both listings refused with EIO and with a timeout. Deliberate break: the error
+  handed on.
+- **s3-tests (PP-19):** none: the state needs a failing OSD request.
+- **Exclusions and registry:** none.
+- **Depends on:** T-12's wrapper on main. **PR:** one. **Brief:** about 4 lines.
+
 ### Task F59: driver, a bucket's removal takes the OLH heads its index still names
 
 Found by V42's adversarial review on 2026-12-22, on the emulator on both releases. V42 keeps the OLH of a
@@ -3464,6 +3577,9 @@ key whose last version, the null one, a DELETE removed on a bucket never version
 | late sweep | F67 | F63 and F65 merged, which change the same files |
 | late sweep | F68, two pull requests | the first nothing; the second F65 merged, whose order it rests on, and not beside F67, which adds the same read |
 | late sweep, once T-12's wrapper is on main | F71 | F66 merged, which changes the same functions; T-12's wrapper of the Ceph client |
+| late sweep, once T-12's wrapper is on main | F72 | T-12's wrapper of the Ceph client; not beside F59, which changes the same file |
+| late sweep, once T-12's wrapper is on main | F73, F75 | T-12's wrapper of the Ceph client |
+| late sweep, once T-12's wrapper is on main | F74 | F66 merged, which changes the same function; T-12's wrapper; not beside F69 |
 
 F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
 controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so
@@ -3493,6 +3609,8 @@ second review: F64 gets the standard review, F65 adversarial review. F66 and
 F67 were numbered the same day from F64's search, and F68 from F65's review; all three
 get adversarial review. F60 is not used. F71 was numbered on 2026-12-23 from T-12's work on a
 flaky spec, and gets adversarial review.
+F72 to F75 were numbered on 2026-12-24 from specs that T-12 moved to a real cluster. F72, F73 and F74 get
+adversarial review, F75 the standard review.
 F59 was numbered on 2026-12-22 from V42's, and gets adversarial review.
 
 ## Defects

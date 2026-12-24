@@ -661,6 +661,8 @@ its checks against the source at a named tag.
 | [A deeply nested encryption context overflows radosgw's stack](#a-deeply-nested-encryption-context-overflows-radosgws-stack) | [#84027](https://tracker.ceph.com/issues/84027) | [ceph/ceph#74870](https://github.com/ceph/ceph/pull/74870) |  |
 | [radosgw judges a delete that names no version without the tags of the null version it removes](#radosgw-judges-a-delete-that-names-no-version-without-the-tags-of-the-null-version-it-removes) | none | none | ✓ |
 | [Tentacle's blocking bucket-index calls can hang or crash radosgw-admin and radosgw](#tentacles-blocking-bucket-index-calls-can-hang-or-crash-radosgw-admin-and-radosgw) | [#84497](https://tracker.ceph.com/issues/84497) | [ceph/ceph#75388](https://github.com/ceph/ceph/pull/75388) |  |
+| [radosgw removes a bucket's index when a metadata put fails to initialize one shard](#radosgw-removes-a-buckets-index-when-a-metadata-put-fails-to-initialize-one-shard) | none | none | ✓ |
+| [radosgw's key create answers success on a retry though the key was never indexed](#radosgws-key-create-answers-success-on-a-retry-though-the-key-was-never-indexed) | none | none | ✓ |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -43259,3 +43261,62 @@ Every new entry adds its row to this table, in document order.
   two died of SIGSEGV, and two were still running after 90 seconds. In the core
   of one of those the main thread waits in `async_reads`, every other thread is
   idle, and the log has nothing in flight.
+
+## radosgw removes a bucket's index when a metadata put fails to initialize one shard
+
+- **Kind:** defect, data loss: the bucket lists empty and its objects are orphaned, though nobody deleted
+  anything. Unreproduced: derived from the source. Sent for reproduction.
+- **Evidence:**
+  - A put of a `bucket.instance` record ends in `put_post`, which calls `init_index` on the record's current
+    index whether or not the bucket, and so its index, is already there
+    ([rgw_bucket.cc:2895](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L2895),
+    [rgw_bucket.cc:3005](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L3005)).
+    `radosgw-admin metadata put` and the admin API's put come this way, and so does the metadata sync of a
+    secondary zone, which stores each record with the same call
+    ([rgw_sync.cc:1118](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sync.cc#L1118),
+    [rgw_sync.cc:1118](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sync.cc#L1118)).
+  - Each shard gets an exclusive create with `bucket_init_index`, and -EEXIST counts as a success
+    ([cls_rgw_client.h:308](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw_client.h#L308),
+    [svc_bi_rados.cc:437-444](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_bi_rados.cc#L437-L444)).
+    So a put over a bucket that exists changes nothing in its index as long as every shard answers one of the two.
+  - When one shard answers anything else, a timeout for instance, the call takes back what it did, and does not tell a
+    shard it made from one that was there. At v19.2.7 `cleanup` removes every shard it had sent an op to
+    ([cls_rgw_client.cc:78-82](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw_client.cc#L78-L82),
+    [cls_rgw_client.cc:236-242](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw_client.cc#L236-L242)).
+    At v20.2.4 a shard that answered -EEXIST is among the completed ones, and each of those is reverted by a removal
+    ([shard_io.h:271-292](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/shard_io.h#L271-L292),
+    [svc_bi_rados.cc:433-436](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_bi_rados.cc#L433-L436)).
+- **Trigger:** a metadata put of an existing bucket, or on a secondary zone any change of a bucket's record, while one
+  request to the index pool fails.
+- **Releases:** v19.2.7 and v20.2.4; v21.1.2 has v20.2.4's code.
+- **rgw-go:** not affected: `initIndex` takes back only the shards whose create succeeded
+  (`internal/driver/bucketops.go`). It leaves some of its own behind, which task F72 mends.
+- **Upstream:** none found on 2026-12-24. The tracker was searched for `init_index`, `CLSRGWIssueBucketIndexInit` and
+  a metadata put that loses index shards, and ceph/ceph's pull requests for `init_index` and `RevertibleWriter`. The
+  nearest is another way for the same put to lose the index, which stores generation 0 for a bucket that was resharded:
+  [#83035](https://tracker.ceph.com/issues/83035), New, and
+  [ceph/ceph#73784](https://github.com/ceph/ceph/pull/73784), open. We have filed nothing.
+- **Found:** plan task F72's trace of rgw-go's own fault, 2026-12-24, by reading.
+
+## radosgw's key create answers success on a retry though the key was never indexed
+
+- **Kind:** defect, not security-relevant: the key is refused, not given to anybody. Unreproduced on radosgw: derived
+  from the source, and seen on rgw-go, which does the same, on a cluster of each release.
+- **Evidence:**
+  - A user write stores the user with its new key first, and `PutOperation::complete` then writes the key's index in
+    the keys pool. It returns the error of an index write that fails
+    ([svc_user_rados.cc:328-340](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_user_rados.cc#L328-L340),
+    [svc_user_rados.cc:308-320](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_user_rados.cc#L308-L320)).
+  - It skips a key that the stored user had active
+    ([svc_user_rados.cc:332-333](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_user_rados.cc#L332-L333),
+    [svc_user_rados.cc:312-313](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_user_rados.cc#L312-L313)).
+    After the failure the stored user is the one with the key, so the same request again writes no index and answers
+    success.
+- **Impact:** the user's record shows an active key that no request can use, since a request finds its user by the
+  index. Only removing the key and making it again helps.
+- **Releases:** v19.2.7 and v20.2.4.
+- **rgw-go:** the same today; plan task F74 mends it.
+- **Upstream:** none found on 2026-12-24. The tracker was searched for `s3_key_active`, for a missing key index and for a
+  key that is refused after a failed create, and ceph/ceph's pull requests for `s3_key_active` and the key index. We
+  have filed nothing.
+- **Found:** plan task T-12, 2026-12-24, by a spec that moved to a real cluster.
