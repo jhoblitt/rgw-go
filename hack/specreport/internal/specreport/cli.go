@@ -83,7 +83,7 @@ func newRootCmd(stdin io.Reader, stdout, stderr io.Writer) *cobra.Command {
 			Short: "Fail unless the runs in the DIRs prove that every expected spec passed on a cluster",
 			Args:  cobra.MinimumNArgs(1),
 			RunE: func(cmd *cobra.Command, dirs []string) error {
-				return judge(v.GetString("expected"), dirs, cmd.OutOrStdout())
+				return judge(cmd.Context(), v.GetString("expected"), dirs, cmd.OutOrStdout())
 			},
 		})
 	return cmd
@@ -143,10 +143,21 @@ func expect(ctx context.Context, path, tags string, stdout, stderr io.Writer) er
 
 // judge prints a line for each file with a cluster spec, for the reader of a
 // pull request, and one for each fault.
-func judge(path string, dirs []string, w io.Writer) error {
+func judge(ctx context.Context, path string, dirs []string, w io.Writer) error {
 	want, err := readExpected(path)
 	if err != nil {
 		return err
+	}
+	root, err := os.Getwd()
+	if err != nil {
+		return fmt.Errorf("finding the checkout: %w", err)
+	}
+	pins := map[string]string{}
+	for release := range want {
+		pins[release], err = pinned(ctx, root, release)
+		if err != nil {
+			return err
+		}
 	}
 	var runs []Results
 	for _, dir := range dirs {
@@ -156,7 +167,7 @@ func judge(path string, dirs []string, w io.Writer) error {
 		}
 		runs = append(runs, run)
 	}
-	faults := Judge(want, runs)
+	faults := Judge(want, pins, runs)
 	for _, l := range summary(runs) {
 		fmt.Fprintln(w, l)
 	}

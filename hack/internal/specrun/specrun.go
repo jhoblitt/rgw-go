@@ -90,6 +90,10 @@ func ReadReport(path, root string) ([]Suite, error) {
 				State: sr.State, Message: sr.Failure.Message, Start: sr.StartTime, Time: sr.RunTime,
 			})
 		}
+		failed := slices.ContainsFunc(s.Results, func(r Result) bool { return r.State.Is(types.SpecStateFailureStates) })
+		if !r.SuiteSucceeded && len(s.Faults) == 0 && !failed {
+			s.Faults = append(s.Faults, "the suite did not succeed, and its report does not say why")
+		}
 		suites = append(suites, s)
 	}
 	return suites, nil

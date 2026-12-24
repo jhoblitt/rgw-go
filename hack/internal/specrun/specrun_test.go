@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -44,6 +45,23 @@ var _ = Describe("ReadReport", func() {
 			}},
 		}}))
 	})
+
+	DescribeTable("faults a suite that did not succeed", func(succeeded bool, state types.SpecState, want string) {
+		b, err := json.Marshal([]types.Report{{SuitePath: "/src/a", SuiteSucceeded: succeeded, SpecReports: types.SpecReports{{
+			LeafNodeType: types.NodeTypeIt, LeafNodeLocation: types.CodeLocation{FileName: "/src/a/a_test.go"}, State: state,
+		}}}})
+		Expect(err).NotTo(HaveOccurred())
+		path := filepath.Join(GinkgoT().TempDir(), specrun.ReportFile)
+		Expect(os.WriteFile(path, b, 0o600)).To(Succeed())
+		suites, err := specrun.ReadReport(path, "/src")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(suites).To(HaveLen(1))
+		Expect(strings.Join(suites[0].Faults, "\n")).To(Equal(want))
+	},
+		Entry("unless a spec says why", false, types.SpecStateFailed, ""),
+		Entry("though its specs passed", false, types.SpecStatePassed, "the suite did not succeed, and its report does not say why"),
+		Entry("and no other", true, types.SpecStatePassed, ""),
+	)
 
 	It("fails on a report that is missing or torn", func() {
 		path := filepath.Join(GinkgoT().TempDir(), specrun.ReportFile)

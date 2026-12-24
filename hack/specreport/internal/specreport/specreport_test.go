@@ -125,11 +125,14 @@ var _ = Describe("the files whose specs need a cluster", func() {
 	})
 })
 
+// pins are the releases' Ceph versions.
+var pins = map[string]string{"squid": "19.2.7", "tentacle": "20.2.4"}
+
 // run is a run's results on a cluster of release.
 func run(release string, results ...specrun.Result) specreport.Results {
 	return specreport.Results{
 		Dir:    "d-" + release,
-		Record: specrun.Record{Release: release, FSID: "f", CephVersion: "19.2.7", Writes: 3},
+		Record: specrun.Record{Release: release, FSID: "f-" + release, CephVersion: "ceph version " + pins[release] + " (abc) (stable)", Writes: 3},
 		Suites: []specrun.Suite{{Package: pkg, Results: results}},
 	}
 }
@@ -143,11 +146,11 @@ var (
 var _ = Describe("Judge", func() {
 	It("passes runs that between them passed what the dry run lists", func() {
 		filtered := result("not of this release", types.SpecStateSkipped)
-		Expect(specreport.Judge(want, []specreport.Results{run("squid", a, filtered), run("squid", b), tentacle})).To(BeEmpty())
+		Expect(specreport.Judge(want, pins, []specreport.Results{run("squid", a, filtered), run("squid", b), tentacle})).To(BeEmpty())
 	})
 
 	DescribeTable("faults", func(squid specreport.Results, faults ...string) {
-		Expect(specreport.Judge(want, []specreport.Results{squid, tentacle})).To(Equal(faults))
+		Expect(specreport.Judge(want, pins, []specreport.Results{squid, tentacle})).To(Equal(faults))
 	},
 		Entry("a spec that did not run", run("squid", a), "squid: did not pass: internal/cls/gc: b"),
 		Entry("one that ran twice", run("squid", a, b, b), "squid: passed 1 times more than the dry run lists it: internal/cls/gc: b"),
@@ -169,7 +172,12 @@ var _ = Describe("Judge", func() {
 			r := run("squid", a, b)
 			r.Record = specrun.Record{Release: "squid"}
 			return r
-		}(), "d-squid: Ceph counted no write to its pools", "d-squid: it does not name its cluster", "d-squid: it does not say which Ceph it ran on"),
+		}(), "d-squid: Ceph counted no write to its pools", "d-squid: it does not name its cluster", `d-squid: its cluster runs "", and squid is pinned to 19.2.7`),
+		Entry("a run on another release's Ceph", func() specreport.Results {
+			r := run("squid", a, b)
+			r.Record.CephVersion = tentacle.Record.CephVersion
+			return r
+		}(), `d-squid: its cluster runs "ceph version 20.2.4 (abc) (stable)", and squid is pinned to 19.2.7`),
 		Entry("a suite that failed outside its specs", func() specreport.Results {
 			r := run("squid", a, b)
 			r.Suites[0].Faults = []string{"timed out"}
@@ -177,8 +185,16 @@ var _ = Describe("Judge", func() {
 		}(), "squid: internal/cls/gc: timed out"),
 	)
 
+	It("faults two releases' runs on one cluster", func() {
+		one := run("squid", a, b)
+		one.Record.FSID = tentacle.Record.FSID
+		Expect(specreport.Judge(want, pins, []specreport.Results{one, tentacle})).To(Equal([]string{
+			"d-tentacle: the runs of squid and tentacle name one cluster, f-tentacle",
+		}))
+	})
+
 	It("faults a release no run is for, and a run of an unknown one", func() {
-		Expect(specreport.Judge(want, []specreport.Results{tentacle, run("reef")})).To(Equal([]string{
+		Expect(specreport.Judge(want, pins, []specreport.Results{tentacle, run("reef")})).To(Equal([]string{
 			`d-reef: its release is "reef", which has no expected specs`, "squid: no run",
 		}))
 	})
@@ -204,11 +220,15 @@ var _ = Describe("Run", func() {
 	})
 
 	It("judges the results a run leaves, and refuses an empty list", func(ctx SpecContext) {
-		dir := GinkgoT().TempDir()
+		root, dir := GinkgoT().TempDir(), GinkgoT().TempDir()
+		script := filepath.Join(root, "hack", "rooket", "pins.sh")
+		Expect(os.MkdirAll(filepath.Dir(script), 0o755)).To(Succeed())
+		Expect(os.WriteFile(script, []byte("#!/bin/sh\n[ $1 = squid ] && echo '{\"ceph_version\":\"19.2.7\"}'\n"), 0o700)).To(Succeed()) //nolint:gosec // a script the spec runs
+		GinkgoT().Chdir(root)
 		Expect(specrun.WriteJSON(filepath.Join(dir, specrun.RecordFile), specrun.Record{
-			Release: "squid", Root: "/src", FSID: "f", CephVersion: "ceph version 19.2.7", Writes: 9, Seconds: map[string]float64{"to_first_spec": 12},
+			Release: "squid", Root: "/src", FSID: "f", CephVersion: "ceph version 19.2.7 (abc)", Writes: 9, Seconds: map[string]float64{"to_first_spec": 12},
 		})).To(Succeed())
-		report, err := json.Marshal([]types.Report{{SuitePath: "/src/" + pkg, SpecReports: types.SpecReports{{
+		report, err := json.Marshal([]types.Report{{SuitePath: "/src/" + pkg, SuiteSucceeded: true, SpecReports: types.SpecReports{{
 			LeafNodeType: types.NodeTypeIt, LeafNodeText: "a", State: types.SpecStatePassed,
 			LeafNodeLocation: types.CodeLocation{FileName: "/src/" + pkg + "/gc_test.go"},
 		}}}})
@@ -217,7 +237,7 @@ var _ = Describe("Run", func() {
 
 		out, err := run(ctx, "judge", "--expected", expected(specrun.Expected{"squid": {spec("a")}}), dir)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(out).To(Equal("squid: cluster f, ceph version 19.2.7, 9 writes, first spec after 12 s\ninternal/cls/gc/gc_test.go: squid: 1 passed in 0s\n"))
+		Expect(out).To(Equal("squid: cluster f, ceph version 19.2.7 (abc), 9 writes, first spec after 12 s\ninternal/cls/gc/gc_test.go: squid: 1 passed in 0s\n"))
 
 		out, err = run(ctx, "judge", "--expected", expected(specrun.Expected{"squid": {spec("a"), spec("b")}}), dir)
 		Expect(err).To(MatchError(ContainSubstring("1 faults")))

@@ -17,8 +17,10 @@
 // exits 1 and prints a line for each fault: an expected spec that did not
 // pass on its release, or passed twice; one that was skipped or is pending;
 // one that passed and is not expected, so that a list made from other sources
-// fails too; a run that does not say which cluster and which Ceph it ran on;
-// and a run whose pools Ceph counted no write to.
+// fails too; a suite that did not succeed; a run that does not name its
+// cluster, names that of another release's run, or ran on another Ceph than
+// hack/rooket pins for its release; and a run whose pools Ceph counted no
+// write to.
 //
 // A flag can also come from SPECREPORT_ and its name in capitals, or from the
 // config file --config names.

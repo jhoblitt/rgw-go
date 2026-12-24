@@ -1,9 +1,13 @@
 package specreport
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/onsi/ginkgo/v2/types"
 
@@ -28,12 +32,31 @@ func read(dir string) (Results, error) {
 	return res, err
 }
 
+// pinned returns the Ceph version the checkout under root pins for release.
+func pinned(ctx context.Context, root, release string) (string, error) {
+	cmd := exec.CommandContext(ctx, filepath.Join(root, "hack", "rooket", "pins.sh"), release) //nolint:gosec // the checkout's own script
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("reading what hack/rooket pins for %s: %w", release, err)
+	}
+	var pins struct {
+		Version string `json:"ceph_version"`
+	}
+	err = json.Unmarshal(out, &pins)
+	if err != nil {
+		return "", fmt.Errorf("decoding what hack/rooket pins for %s: %w", release, err)
+	}
+	return pins.Version, nil
+}
+
 // Judge returns a line for each reason why the runs do not prove that every
-// expected spec passed on a cluster of its release, and once.
-func Judge(want specrun.Expected, runs []Results) []string {
+// expected spec passed on a cluster of its release, and once. pins are the
+// releases' Ceph versions.
+func Judge(want specrun.Expected, pins map[string]string, runs []Results) []string {
 	var faults []string
 	fault := func(format string, a ...any) { faults = append(faults, fmt.Sprintf(format, a...)) }
 	passed := map[string]map[specrun.Spec]int{}
+	clusters := map[string]string{}
 	for i := range runs {
 		run := &runs[i]
 		rec := run.Record
@@ -43,9 +66,12 @@ func Judge(want specrun.Expected, runs []Results) []string {
 		}
 		if rec.FSID == "" {
 			fault("%s: it does not name its cluster", run.Dir)
+		} else if other, ok := clusters[rec.FSID]; ok && other != rec.Release {
+			fault("%s: the runs of %s and %s name one cluster, %s", run.Dir, other, rec.Release, rec.FSID)
 		}
-		if rec.CephVersion == "" {
-			fault("%s: it does not say which Ceph it ran on", run.Dir)
+		clusters[rec.FSID] = rec.Release
+		if !strings.HasPrefix(rec.CephVersion, "ceph version "+pins[rec.Release]+" ") {
+			fault("%s: its cluster runs %q, and %s is pinned to %s", run.Dir, rec.CephVersion, rec.Release, pins[rec.Release])
 		}
 		if rec.Writes <= 0 {
 			fault("%s: Ceph counted no write to its pools", run.Dir)
