@@ -11,6 +11,10 @@
 //
 // A library in radosgw's LD_PRELOAD describes each request to a Listener in
 // the spec's process before it is sent, and waits for the answer.
+//
+// The radosgws of a process run in one container, the release's builder, which
+// its first Start starts. The first of all after a bump of Ceph or Go has that
+// container's image fetched and built too, which takes some minutes.
 package rgwpause
 
 import (

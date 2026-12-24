@@ -249,7 +249,9 @@ radosgw on such a zone, so that rgw-go and radosgw work on the same buckets,
 and holds it before a request to RADOS that the spec names by its pool or its
 object: the spec acts there, lets it go on, or ends it as a crash would. The
 spec fails when the request went on or radosgw ended before that. That radosgw
-runs in the release's builder (`hack/image/run.sh`), on the host as in CI.
+runs in the release's builder (`hack/image/run.sh`), on the host as in CI. A
+spec process starts one builder, at its first radosgw, which takes 2 to 4
+seconds; a radosgw in it takes 0.2 to 0.6 seconds and some 60 MiB of memory.
 
 At most 16 such radosgw run on a host at once, over every checkout and cluster,
 and two of them for one spec process. A start waits for a free slot.
