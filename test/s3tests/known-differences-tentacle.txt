@@ -348,3 +348,6 @@
 
 # GetBucketEncryption writes a BucketKeyEnabled that is on as true; radosgw writes True, which botocore reads as false (differences: "GetBucketEncryption writes BucketKeyEnabled as true")
 ^s3tests\.functional\.test_s3::test_get_bucket_encryption_kms_bucket_key_enabled$
+
+# A SigV2 GET of a bucket's policy that names another admin sub-resource first, refused when its signature leaves policy out and served when it names it; radosgw answers both the other way (differences: "A SigV2 signature covers `policy` wherever the query names it")
+^s3tests\.functional\.test_headers::test_sigv2_policy_behind_admin_subresource$
