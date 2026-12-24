@@ -5342,7 +5342,7 @@ V47's review reproduced it on main (34370777bf1) and on V47, on both releases, o
 
 V47's review found it with a random schedule on main (34370777bf1) and on V47, on the emulator.
 
-- **Layer:** driver. **Cluster:** no.
+- **Layer:** driver. **Cluster:** yes, both releases.
 - **Files:** `internal/driver/stat.go` (`followHead`), specs; `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
 - **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
 - **Why:** on a suspended bucket, a read of a key whose current version is null can overlap a DELETE so that the head
@@ -5351,16 +5351,34 @@ V47's review found it with a random schedule on main (34370777bf1) and on V47, o
   itself then answers 200 and stores that, and the deleted key is current again as an empty object without an ETag.
   By reading, a GET in the same window answers 200 with no body.
 - **Seen:** seed 3331 of the review's schedule, a DELETE of the key, on main and V47; seed 2472 on V47.
+- **Seen on a cluster too,** of each release, in T-12's schedules and then step by step in the driver (2026-12-23): a
+  DELETE of `null` took the data of a PUT whose link was still to come, and succeeded. The PUT's pending attr keeps the
+  OLH head.
+  - The read of a GET succeeds, with size 0 and no ETag.
+  - A PutObjectTagging succeeds. Its index completion makes the entry exist again, so the PUT's link lands, and the key
+    ends listed as current over no data.
+  - After a PutObjectTagging like that, a lifecycle transition wrote an empty object on the head, in no listing, and
+    answered that there is no such key (seed 1165 of the family with a transition and tags).
+  - A PutObjectTagging that read the head between the removal and the clear of a DELETE, and writes after the clear, makes
+    a new head of attributes alone: it compares a write tag only where its read found one (`SetObjectAttrs`,
+    `internal/driver/attrs.go`). Both answer success, and the key stays listed over no data (seed 549 of the family of
+    overwrites on a suspended bucket).
 - **Behaviour:** a followed OLH head whose target is the null version, and which holds none of its data, is not an
   object: the read follows the OLH again, within its bound, and answers what is current, or NoSuchKey. No read answers
-  an object without an ETag because a delete was under way.
+  an object without an ETag because a delete was under way. The read that begins an attribute write or a transition is
+  such a read: PutObjectTagging, PutObjectAcl and the object lock writes answer 404 there, and a transition writes
+  nothing.
 - **Care:** a very old object may lack an ETag, which is all `holdsNullData` tests. The test here is that an OLH head
   has neither an ETag nor a manifest, as the OLH's clear judges it (`internal/driver/olh.go`).
+- **Tried** in a scratch tree, on clusters of both releases: `followHead` answering a missing object for such a head. The
+  GET, the PutObjectTagging and the transition above then answer that there is no such key, and nothing is left.
 - **Seams:** none new.
-- **Specs:** the schedule of seed 3331, step by step, for GET, HEAD and CopyObject on both releases.
+- **Specs:** on a cluster of each release with T-12's wrapper, the schedule of seed 3331, step by step, for GET, HEAD and
+  CopyObject; the order above, for the same three, for each attribute write and for a transition, the PUT's link let go
+  at the end: nothing listed, no data, no head. With a newer named version in the key: each acts on that one.
 - **s3-tests (PP-19):** none: it needs steps held apart.
 - **Exclusions and registry:** check radosgw's `get_obj_state` at both tags; an entry if it does the same.
-- **Depends on:** nothing: V47 touches none of its functions. **PR:** one. **Brief:** about 20 lines.
+- **Depends on:** T-12's tools, for the specs; V47 touches none of its functions. **PR:** one. **Brief:** about 20 lines.
 
 ### Task V53: a listing's late repair lists a key a delete has removed
 
@@ -5988,7 +6006,7 @@ recordings land one at a time through the controller.
 | after V44 | V47; V48 | V44 merged, whose judged refusals both use; V48 also V43, whose `completeLocked` it changes |
 | after V45 | V49 | V44 and V45 merged: V45 changes the removal's completion just before the clear V49 guards |
 | after V47 | V51; V50, not beside V48 | V47 merged, whose `ontoItself` V51 changes and whose read of a refused head V50 extends; V48 changes the same step of a completion |
-| any time | V52 | nothing: it changes how a read follows an OLH, which V47 leaves alone |
+| after T-12's tools | V52 | the tools merged, for its specs; it changes how a read follows an OLH, which V47 leaves alone |
 | after F53 | V53 | F53 merged, whose purge meets the race and whose spec table takes the case back |
 | after the 50 writers' spec | V54 | branch `stale-entry-spec` merged, whose forced schedule V54 turns round for one gateway |
 | after V42 | V58 | V42 and V45 merged: V42's marker is what the write meets, and V45 changes `internal/driver/olh.go` |
