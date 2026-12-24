@@ -33,8 +33,8 @@ const (
 	minRoom = 256 << 20
 	// maxAge is how old a run is when another takes it for dead.
 	maxAge = 3 * time.Hour
-	// poolPGs is a run's placement groups a pool: few, as eight runs may
-	// share an OSD that holds 250.
+	// poolPGs is a run's placement groups a pool: few, as each slot may be a
+	// run of its own, and the one OSD takes 750, of which 217 are the cluster's.
 	poolPGs = 8
 
 	scratchPool = "rgw-go-test" // hack/rooket/up.sh creates it

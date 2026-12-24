@@ -182,9 +182,9 @@ var _ = Describe("the process slots", func() {
 		return release
 	}
 
-	It("run two runs of four at once, and a third only when one ends", func(ctx SpecContext) {
-		first := take(ctx, 4)
-		second := take(ctx, 4)
+	It("run two runs of half of them at once, and a third only when one ends", func(ctx SpecContext) {
+		first := take(ctx, checkcluster.Slots/2)
+		second := take(ctx, checkcluster.Slots/2)
 		waiting, third := make(chan struct{}), make(chan func())
 		go func() {
 			defer GinkgoRecover()
@@ -202,7 +202,7 @@ var _ = Describe("the process slots", func() {
 	})
 
 	It("serve a run that waits for many before a later one that needs few", func(ctx SpecContext) {
-		held := take(ctx, 6)
+		held := take(ctx, checkcluster.Slots-2)
 		big, bigWaits := make(chan func()), make(chan struct{})
 		go func() {
 			defer GinkgoRecover()
@@ -237,7 +237,7 @@ var _ = Describe("the process slots", func() {
 	})
 
 	It("refuse more than the cluster has", func(ctx SpecContext) {
-		Expect(l.Slots(ctx, checkcluster.Slots+1, func([]string) {})).Error().To(MatchError(ContainSubstring("a cluster runs 1 to 8")))
+		Expect(l.Slots(ctx, checkcluster.Slots+1, func([]string) {})).Error().To(MatchError(ContainSubstring("a cluster runs 1 to 16")))
 		Expect(l.Slots(ctx, 0, func([]string) {})).Error().To(HaveOccurred())
 	})
 

@@ -175,7 +175,7 @@ when there is none, and leaves the client config in
 `hack/rooket/out/shared/<release>/`, beside the config of a cluster of the
 checkout's own.
 
-It never takes a cluster down under a run. It takes all eight process slots
+It never takes a cluster down under a run. It takes all sixteen process slots
 first, and the runs that come meanwhile wait behind it:
 
 - A cluster that fails its health check three times is broken. The runs on it
@@ -208,8 +208,8 @@ has to be replaced, as the message says.
 `make check-cluster` uses the shared cluster when the checkout is attached to
 it, else the checkout's own (`make cluster-up`), or the one `RGW_GO_CLUSTER`
 names. Without one it fails; it never skips a spec and reads no other
-`ceph.conf`. A cluster runs eight spec processes at once, and runs wait for
-them in the order they came. A run that fails says which it was: the cluster
+`ceph.conf`. A cluster runs sixteen spec processes at once, and runs wait
+for them in the order they came. A run that fails says which it was: the cluster
 broke, or the specs failed on a sound one.
 
 What needs more than a namespace stays in `make integration`, on a cluster of

@@ -12,8 +12,8 @@ import (
 )
 
 // Slots is how many spec processes a cluster runs at once, over every run on
-// it.
-const Slots = 8
+// it. One OSD serves few more any faster.
+const Slots = 16
 
 // slotPoll is how often the run at the head of the queue looks for a slot.
 const slotPoll = 200 * time.Millisecond

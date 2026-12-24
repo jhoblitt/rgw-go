@@ -36,7 +36,7 @@ func newCluster(attach string) *cluster {
 		"pins.sh":   `echo '{"cluster":"c","out":"/nonexistent"}'`,
 		"attach.sh": "echo attach >>trace\n" + attach,
 		// Every slot has to be somebody's when the cluster goes.
-		"down.sh": `for i in 0 1 2 3 4 5 6 7; do
+		"down.sh": `for i in {0..15}; do
 	flock -n "$XDG_RUNTIME_DIR/rgw-go-check.c.slot$i" true && echo "slot $i is free" >>trace
 done
 echo down >>trace`,
