@@ -19863,6 +19863,19 @@ rgw-go does the following.
     The replay backs off up to three times, 17-35 ms in all, and reads the log
     again: a removal gone from it is left, and one still there is carried out,
     as radosgw's is at once (`perhapsTaken`).
+    Two sequences still take the data of a write that began once the removal
+    was over, and the write answers 200. A gateway that stopped before it
+    trimmed the log, or whose trim failed, leaves the removal there, and a read
+    that comes between a later null write's head write and its link waits its
+    backoffs out and carries it out. And of several replays at once, one can
+    read the log before another trims it and come to the removal after the
+    write's completion, which leaves the entry without a trace of the other
+    removal. Phase 2 Task V68 has the replay pass over a removal that the head
+    records as carried out. radosgw's replay takes the data in both, and in the
+    first without any read, in the write's own replay
+    (`docs/ceph-upstream-bugs.md`,
+    "[radosgw's null version removal takes the data of a null PutObject that
+    links after it](ceph-upstream-bugs.md#radosgws-null-version-removal-takes-the-data-of-a-null-putobject-that-links-after-it)").
   - It never removes null data that replaced data it saw on the head once it
     had read the removal in the log (`nullSeen`): the removal was logged before
     that data was written. radosgw's replay removes whatever data it finds. A
