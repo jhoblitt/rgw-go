@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 
+	rgwcls "github.com/jhoblitt/rgw-go/internal/cls/rgw"
+	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
@@ -61,6 +63,107 @@ func cancelAfter(cancel context.CancelFunc) func(sendFunc) (uint64, error) {
 		v, err := send()
 		cancel()
 		return v, err
+	}
+}
+
+// writeHook runs fn once, around the n-th write op match takes, counted
+// across every write the cluster sees, those fn itself sends included: after
+// the op lands, or before it when before is set. With late set it sends
+// nothing: the op answers success at once and late keeps its send, to land
+// it later. With abandoned set the op lands and its sender is answered
+// abandoned's error in place of the op's success.
+type writeHook struct {
+	match     func(*radosclient.WriteOp) bool
+	n         int
+	before    bool
+	fn        func()
+	late      func(send sendFunc)
+	abandoned func() error
+	seen      int
+}
+
+// writeHooks is the aroundCluster hook list a spec arms, each run once.
+type writeHooks struct {
+	mu    sync.Mutex
+	hooks []*writeHook
+}
+
+func (h *writeHooks) add(w *writeHook) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.hooks = append(h.hooks, w)
+}
+
+// take counts op against every hook it matches and returns the first whose
+// count it completes, removing it.
+func (h *writeHooks) take(op *radosclient.WriteOp) *writeHook {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var done *writeHook
+	for _, w := range h.hooks {
+		if !w.match(op) {
+			continue
+		}
+		if w.seen++; w.seen == w.n && done == nil {
+			done = w
+		}
+	}
+	h.hooks = slices.DeleteFunc(h.hooks, func(w *writeHook) bool { return w == done })
+	return done
+}
+
+func (h *writeHooks) around(op *radosclient.WriteOp, send sendFunc) (uint64, error) {
+	w := h.take(op)
+	switch {
+	case w == nil:
+		return send()
+	case w.late != nil:
+		w.late(send)
+		return 0, nil
+	case w.abandoned != nil:
+		if ver, err := send(); err != nil {
+			return ver, err
+		}
+		return 0, w.abandoned()
+	case w.before:
+		w.fn()
+		return send()
+	}
+	ver, err := send()
+	w.fn()
+	return ver, err
+}
+
+// removalPrepareKey is the instance whose removal w prepares, when w is a
+// replay's prepare of a version's removal, the one prepare DEL that compares
+// index entries; a relist's reset compares the OLH entry in a prepare ADD.
+func removalPrepareKey(w *radosclient.WriteOp) (string, bool) {
+	steps := w.Steps()
+	if !slices.ContainsFunc(steps, func(st radosclient.Step) bool {
+		return comparesEntry(st)
+	}) {
+		return "", false
+	}
+	for _, st := range steps {
+		if e, ok := st.(*radosclient.ExecStep); ok && e.Method == "bucket_prepare_op" {
+			p := rgwcls.DecodePrepareOp(denc.NewDecoder(e.In))
+			return p.Key.Instance, p.Op == rgwcls.OpDel
+		}
+	}
+	return "", false
+}
+
+// prepares is a writeHook match of a bucket index prepare of mod for k's
+// version instance.
+func prepares(instance string, mod rgwcls.ModifyOp) func(*radosclient.WriteOp) bool {
+	return func(w *radosclient.WriteOp) bool {
+		for _, st := range w.Steps() {
+			if x, ok := st.(*radosclient.ExecStep); ok && x.Method == "bucket_prepare_op" {
+				p := rgwcls.DecodePrepareOp(denc.NewDecoder(x.In))
+				return p.Op == mod && p.Key == rgwcls.ObjKey{Name: "k", Instance: instance}
+			}
+		}
+		return false
 	}
 }
 
