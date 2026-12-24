@@ -1,6 +1,7 @@
 package checkcluster
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -228,16 +229,17 @@ func (r *runner) tally(suites []specrun.Suite, pkgs []string) (passed int, fault
 		}
 		for i := range s.Results {
 			res := &s.Results[i]
+			// Ginkgo reports those that the filter and the focus leave out as
+			// skipped too, or as pending if they are.
+			picked := filter(res.Labels) && focus.MatchString(s.Name+" "+res.Text)
 			switch {
 			case res.State.Is(types.SpecStatePassed):
 				passed++
 			case res.State.Is(types.SpecStateFailureStates):
 				fault("failed: %s", res)
-			case res.State.Is(types.SpecStateSkipped) && res.Message != "":
-				// Ginkgo reports the specs that the filter and the focus leave
-				// out as skipped too, without a message.
-				fault("skipped itself: %s: %s", res, res.Message)
-			case res.State.Is(types.SpecStatePending) && filter(res.Labels) && focus.MatchString(res.Text):
+			case res.State.Is(types.SpecStateSkipped) && picked:
+				fault("skipped: %s: %s", res, cmp.Or(res.Message, "it gives no reason"))
+			case res.State.Is(types.SpecStatePending) && picked:
 				fault("pending: %s", res)
 			}
 		}

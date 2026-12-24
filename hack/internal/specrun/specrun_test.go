@@ -18,7 +18,7 @@ var _ = Describe("ReadReport", func() {
 	It("reads the specs by package and text, and the failures outside them", func() {
 		start := time.Unix(1766500000, 0).UTC()
 		b, err := json.Marshal([]types.Report{{
-			SuitePath: "/src/internal/cls/gc", StartTime: start, SpecialSuiteFailureReasons: []string{"timed out"},
+			SuitePath: "/src/internal/cls/gc", SuiteDescription: "gc", SuiteLabels: []string{"tentacle"}, StartTime: start, SpecialSuiteFailureReasons: []string{"timed out"},
 			SpecReports: types.SpecReports{
 				{LeafNodeType: types.NodeTypeBeforeSuite, State: types.SpecStateFailed, Failure: types.Failure{Message: "no pool"}},
 				{LeafNodeType: types.NodeTypeAfterSuite, State: types.SpecStatePassed},
@@ -37,10 +37,10 @@ var _ = Describe("ReadReport", func() {
 		suites, err := specrun.ReadReport(path, "/src")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(suites).To(Equal([]specrun.Suite{{
-			Package: "internal/cls/gc", Start: start, Faults: []string{"timed out", "BeforeSuite: no pool"},
+			Package: "internal/cls/gc", Name: "gc", Start: start, Faults: []string{"timed out", "BeforeSuite: no pool"},
 			Results: []specrun.Result{{
 				Package: "internal/cls/gc", Text: "a queue lists",
-				Labels: []string{"check-cluster", "squid"}, Files: []string{"internal/cls/gc/gc_test.go", "internal/testutil/shared.go"},
+				Labels: []string{"check-cluster", "squid", "tentacle"}, Files: []string{"internal/cls/gc/gc_test.go", "internal/testutil/shared.go"},
 				State: types.SpecStatePassed, Start: start, Time: time.Second,
 			}},
 		}}))

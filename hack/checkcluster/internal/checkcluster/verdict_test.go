@@ -34,7 +34,7 @@ var _ = Describe("the verdict on a run", func() {
 		GinkgoHelper()
 		out := GinkgoT().TempDir()
 		b, err := json.Marshal([]types.Report{
-			{SuitePath: "/src/internal/a", SuiteSucceeded: true, SpecReports: reports},
+			{SuitePath: "/src/internal/a", SuiteDescription: "the as", SuiteSucceeded: true, SpecReports: reports},
 			{SuitePath: "/src/internal/b", SuiteSucceeded: true, SpecReports: types.SpecReports{passed}},
 		})
 		Expect(err).NotTo(HaveOccurred())
@@ -43,18 +43,20 @@ var _ = Describe("the verdict on a run", func() {
 	}
 
 	It("passes one whose specs passed, whatever the filter and the focus left out", func(ctx SpecContext) {
-		said, err := verdict(ctx, "a|b", nil, nil, passed, spec("x", types.SpecStateSkipped, ""),
-			spec("a, on the other release", types.SpecStatePending, "", "tentacle"), spec("x", types.SpecStatePending, ""))
+		said, err := verdict(ctx, "^the as a", nil, nil, passed, spec("x", types.SpecStateSkipped, ""),
+			spec("a, on the other release", types.SpecStatePending, "", "tentacle"), spec("x", types.SpecStatePending, ""),
+			spec("a, on the other release", types.SpecStateSkipped, "", "tentacle"))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(said).To(Equal("check-cluster: 2 specs passed on c, Ceph 19.2.7\n"))
 	})
 
 	DescribeTable("fails one, though Ginkgo exits 0, with", func(ctx SpecContext, report types.SpecReport, want string) {
-		said, err := verdict(ctx, "", nil, nil, passed, report)
+		said, err := verdict(ctx, "^the as", nil, nil, passed, report)
 		Expect(err).To(MatchError("not every spec passed: 1 failures, and the cluster c is sound"))
 		Expect(said).To(Equal(want + "\n"))
 	},
-		Entry("a spec that skipped itself", spec("s", types.SpecStateSkipped, "no alice"), "skipped itself: internal/a: s: no alice"),
+		Entry("a spec that skipped itself", spec("s", types.SpecStateSkipped, "no alice"), "skipped: internal/a: s: no alice"),
+		Entry("a spec that skipped itself and gives no reason", spec("s", types.SpecStateSkipped, ""), "skipped: internal/a: s: it gives no reason"),
 		Entry("a pending spec", spec("p", types.SpecStatePending, ""), "pending: internal/a: p"),
 		Entry("a failed spec", spec("f", types.SpecStateFailed, "boom"), "failed: internal/a: f"),
 		Entry("a failure outside the specs", types.SpecReport{

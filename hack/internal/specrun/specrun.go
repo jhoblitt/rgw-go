@@ -31,6 +31,7 @@ func Compare(a, b Spec) int {
 // Result is one spec of a Ginkgo report.
 type Result struct {
 	Spec
+	// Labels are the spec's, its containers' and its suite's.
 	Labels []string
 	// Files hold the spec: its outermost container's first, and its own last,
 	// by path from the repository's root.
@@ -45,6 +46,8 @@ type Result struct {
 // Suite is one suite of a Ginkgo report.
 type Suite struct {
 	Package string
+	// Name is what the suite calls itself, which a focus matches too.
+	Name    string
 	Start   time.Time
 	Results []Result
 	// Faults are failures outside any spec: a setup node, or the suite.
@@ -68,7 +71,7 @@ func ReadReport(path, root string) ([]Suite, error) {
 		if err != nil {
 			return nil, fmt.Errorf("suite %s: %w", r.SuitePath, err)
 		}
-		s := Suite{Package: filepath.ToSlash(pkg), Start: r.StartTime, Faults: slices.Clone(r.SpecialSuiteFailureReasons)}
+		s := Suite{Package: filepath.ToSlash(pkg), Name: r.SuiteDescription, Start: r.StartTime, Faults: slices.Clone(r.SpecialSuiteFailureReasons)}
 		for i := range r.SpecReports {
 			sr := &r.SpecReports[i]
 			if sr.LeafNodeType != types.NodeTypeIt {
@@ -86,7 +89,7 @@ func ReadReport(path, root string) ([]Suite, error) {
 				files = append(files, filepath.ToSlash(file))
 			}
 			s.Results = append(s.Results, Result{
-				Package: s.Package, Text: sr.FullText(), Labels: sr.Labels(), Files: slices.Compact(files),
+				Package: s.Package, Text: sr.FullText(), Labels: append(sr.Labels(), r.SuiteLabels...), Files: slices.Compact(files),
 				State: sr.State, Message: sr.Failure.Message, Start: sr.StartTime, Time: sr.RunTime,
 			})
 		}
