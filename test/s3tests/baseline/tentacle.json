@@ -47,7 +47,8 @@
     {"source":"3ec65f437d854620b715145acc6db3db0f31a1fb","admitted":"additive"},
     {"source":"b07a1bc5def3bfa6f1b15bc3f8cff58a4f4b7627","admitted":"additive"},
     {"source":"b62c60b643108cec950d7e0c76c3aaa041510a90","admitted":"additive"},
-    {"source":"cb2878866b5125a300d23e41f1673c3aa326bff1","admitted":"additive"}
+    {"source":"cb2878866b5125a300d23e41f1673c3aa326bff1","admitted":"additive"},
+    {"source":"0c5196efa7bbb00734df3cb45c9018043b9864b2","admitted":"additive"}
   ],
   "tests": {
     "s3tests.functional.test_headers::test_bucket_create_bad_authorization_empty": [
@@ -2618,6 +2619,9 @@
     ],
     "s3tests.functional.test_s3::test_get_bucket_policy_status": [
       {"outcome":"passed","source":"358477718367e91a9959ebdf33edfe527ab1f107","ceph_version":"20.2.4","recorded":"2026-11-14T12:24:35Z","runs":2,"unstable":false,"meta":{"deselect":"2bf175d5e709","gateway":"radosgw","lc":"off","pytest_freeze":"20202734bd43"}}
+    ],
+    "s3tests.functional.test_s3::test_get_bucket_replication_not_configured": [
+      {"outcome":"failed","source":"0c5196efa7bbb00734df3cb45c9018043b9864b2","ceph_version":"20.2.4","recorded":"2026-12-24T21:18:39Z","runs":2,"unstable":false,"meta":{"deselect":"444737e601c6","gateway":"radosgw","lc":"off","pytest_freeze":"20202734bd43"}}
     ],
     "s3tests.functional.test_s3::test_get_checksum_object_attributes": [
       {"outcome":"passed","source":"7d18dfd22eec033dd601b4d5f80d12f0a027785c","ceph_version":"20.2.4","recorded":"2026-12-23T17:43:13Z","runs":2,"unstable":false,"meta":{"deselect":"444737e601c6","gateway":"radosgw","lc":"off","pytest_freeze":"20202734bd43"}}
