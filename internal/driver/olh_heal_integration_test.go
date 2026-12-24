@@ -8,8 +8,6 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"sync/atomic"
-	"syscall"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -23,47 +21,13 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/radosclient/goceph"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// failedRemovalCluster is a cluster on which, while instead is set, the
-// removal of an OLH head answers EIO without being sent, instead run in its
-// place.
-type failedRemovalCluster struct {
-	radosclient.Cluster
-	instead atomic.Pointer[func()]
-}
-
-func (c *failedRemovalCluster) Pool(ctx context.Context, pool, namespace string) (radosclient.Pool, error) {
-	p, err := c.Cluster.Pool(ctx, pool, namespace)
-	if err != nil {
-		return nil, err
-	}
-	return &failedRemovalPool{Pool: p, c: c}, nil
-}
-
-type failedRemovalPool struct {
-	radosclient.Pool
-	c *failedRemovalCluster
-}
-
-func (p *failedRemovalPool) Write(ctx context.Context, oid string, o *radosclient.WriteOp, flags radosclient.OpFlags) (uint64, error) {
-	removes := callsMethod(o.Steps(), "obj_check_attrs_prefix") && slices.ContainsFunc(o.Steps(), func(st radosclient.Step) bool {
-		_, ok := st.(*radosclient.RemoveStep)
-		return ok
-	})
-	if removes {
-		if fn := p.c.instead.Swap(nil); fn != nil {
-			(*fn)()
-			return 0, &radosclient.Error{Errno: int32(syscall.EIO)}
-		}
-	}
-	return p.Pool.Write(ctx, oid, o, flags)
-}
-
 // The class on the OSDs takes the OLH entry here, and takes the repair's
-// link. The EIO is this client's own (failedRemovalPool), no OSD's: what the
-// OSDs run is the clear radosgw sends after a head removal that failed.
+// link. The EIO is the client's own (cephtap.EIO), no OSD's: what the OSDs
+// run is the clear radosgw sends after a head removal that failed.
 // radosgw-admin, whose stat follows the OLH as radosgw does, reads the
 // result, and deletes by version id as radosgw does.
 var _ = Describe("the repair of a key whose olh entry a failed clear took, on a cluster", Label("integration"), func() {
@@ -72,14 +36,14 @@ var _ = Describe("the repair of a key whose olh entry a failed clear took, on a 
 			conf := cephtest.Conf()
 			var site struct{ Realm, ZoneGroup, Zone string }
 			cephtest.ReadManifest(conf, &site)
-			connect := func() (*failedRemovalCluster, *driver.Store) {
+			connect := func() (*cephtap.Tap, *driver.Store) {
 				GinkgoHelper()
 				c, err := goceph.Connect(ctx, goceph.Config{ConfigFile: conf, Args: []string{
 					"--rgw-realm=" + site.Realm, "--rgw-zonegroup=" + site.ZoneGroup, "--rgw-zone=" + site.Zone,
 				}})
 				Expect(err).NotTo(HaveOccurred())
 				DeferCleanup(func() { Expect(c.Close()).To(Succeed()) })
-				f := &failedRemovalCluster{Cluster: c}
+				f := cephtap.New(c)
 				s, err := driver.Open(ctx, f, cephconf.NewOptions(c), driver.Options{})
 				Expect(err).NotTo(HaveOccurred())
 				DeferCleanup(func() { Expect(s.Close()).To(Succeed()) })
@@ -169,8 +133,7 @@ var _ = Describe("the repair of a key whose olh entry a failed clear took, on a 
 			}
 
 			put(ctx, s, "v1")
-			write := func() {
-				defer GinkgoRecover()
+			write := func(ctx context.Context, _ cephtap.Op) {
 				other.StopAfterOLHLinkForTest(atLink)
 				defer other.StopAfterOLHLinkForTest(false)
 				if marker {
@@ -180,9 +143,10 @@ var _ = Describe("the repair of a key whose olh entry a failed clear took, on a 
 				}
 				Expect(s.ClearOLHIndexForTest(ctx, rec, key(""))).To(Succeed())
 			}
-			f.instead.Store(&write)
+			removal := f.On(cephtap.Writes, cephtap.Calls("obj_check_attrs_prefix"), cephtap.Has[*radosclient.RemoveStep]).
+				Before(write).Refuse(cephtap.EIO)
 			del(ctx, s, "v1")
-			Expect(f.instead.Load()).To(BeNil(), "the delete reached the removal of the olh head")
+			Expect(removal.Hits()).To(Equal(1), "the delete reached the removal of the olh head")
 			Expect(listed(ctx)).To(HaveLen(1), "the write's version stays listed")
 			Expect(lost(ctx)).To(BeTrue(), "the clear took the olh entry")
 			read := func(ctx context.Context) bool {

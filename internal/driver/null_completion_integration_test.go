@@ -5,7 +5,6 @@ package driver_test
 import (
 	"context"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -20,42 +19,19 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/radosclient/goceph"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// lateDelCluster is a cluster on which, while instead is set, the first DEL
-// completion of a null version waits for instead to run.
-type lateDelCluster struct {
-	radosclient.Cluster
-	instead atomic.Pointer[func()]
-}
-
-func (c *lateDelCluster) Pool(ctx context.Context, pool, namespace string) (radosclient.Pool, error) {
-	p, err := c.Cluster.Pool(ctx, pool, namespace)
-	if err != nil {
-		return nil, err
-	}
-	return &lateDelPool{Pool: p, c: c}, nil
-}
-
-type lateDelPool struct {
-	radosclient.Pool
-	c *lateDelCluster
-}
-
-func (p *lateDelPool) Write(ctx context.Context, oid string, o *radosclient.WriteOp, flags radosclient.OpFlags) (uint64, error) {
-	for _, st := range o.Steps() {
-		e, ok := st.(*radosclient.ExecStep)
-		if !ok || e.Method != "bucket_complete_op" {
-			continue
+// completesNullDel reports whether o completes the removal of a null version.
+func completesNullDel(o cephtap.Op) bool {
+	return cephtap.Step(func(e *radosclient.ExecStep) bool {
+		if e.Method != "bucket_complete_op" {
+			return false
 		}
-		if c := rgwcls.DecodeCompleteOp(denc.NewDecoder(e.In)); c.Op == rgwcls.OpDel && c.Key.Instance == "" {
-			if fn := p.c.instead.Swap(nil); fn != nil {
-				(*fn)()
-			}
-		}
-	}
-	return p.Pool.Write(ctx, oid, o, flags)
+		c := rgwcls.DecodeCompleteOp(denc.NewDecoder(e.In))
+		return c.Op == rgwcls.OpDel && c.Key.Instance == ""
+	})(o)
 }
 
 // The class on the OSDs puts the entry's epoch back here, by the cancel of a
@@ -73,7 +49,7 @@ var _ = Describe("a null write between two replays of one removal, on a cluster"
 			}})
 			Expect(err).NotTo(HaveOccurred())
 			DeferCleanup(func() { Expect(raw.Close()).To(Succeed()) })
-			c := &lateDelCluster{Cluster: raw}
+			c := cephtap.New(raw)
 			s, err := driver.Open(ctx, c, cephconf.NewOptions(raw), driver.Options{})
 			Expect(err).NotTo(HaveOccurred())
 			DeferCleanup(func() { Expect(s.Close()).To(Succeed()) })
@@ -129,8 +105,7 @@ var _ = Describe("a null write between two replays of one removal, on a cluster"
 			if !compared {
 				uncompared = prepared()
 			}
-			between := func() {
-				defer GinkgoRecover()
+			between := func(ctx context.Context, _ cephtap.Op) {
 				h, herr := s.ReadOLHHeadForTest(ctx, rec, key(""))
 				Expect(herr).NotTo(HaveOccurred())
 				removedAt := h.Epoch
@@ -145,11 +120,11 @@ var _ = Describe("a null write between two replays of one removal, on a cluster"
 					settle(s)
 				}
 			}
-			c.instead.Store(&between)
+			replayed := c.On(completesNullDel).Before(between).Send()
 			head, err := s.ReadOLHHeadForTest(ctx, rec, key(""))
 			Expect(err).NotTo(HaveOccurred())
 			Expect(s.UpdateOLHForTest(ctx, rec, head)).To(Succeed())
-			Expect(c.instead.Load()).To(BeNil(), "the replay reached its completion")
+			Expect(replayed.Hits()).To(Equal(1), "the replay reached its completion")
 			settle(s)
 
 			en, err := entry()

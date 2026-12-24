@@ -747,9 +747,6 @@ func (s *Store) CancelWriteForTest(x *IndexOp, ifMatch, ifNoneMatch string, err 
 	return res.canceled, out
 }
 
-// Ticker is ticker for the external specs' clocks.
-type Ticker = ticker
-
 // SetTickerForTest makes newTicker the source of the tickers s's workers
 // run on.
 func (s *Store) SetTickerForTest(newTicker func(time.Duration) Ticker) { s.newTicker = newTicker }
