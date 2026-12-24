@@ -93,13 +93,7 @@ func newRunCmd(v *viper.Viper) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			out := v.GetString("out")
-			if out == "" {
-				out = filepath.Join(root, "hack", "checkcluster", "out", release)
-			}
-			if out, err = filepath.Abs(out); err != nil {
-				return fmt.Errorf("--out: %w", err)
-			}
+			out := filepath.Join(root, "hack", "checkcluster", "out", release)
 			done, err := claim(out)
 			if err != nil {
 				return err
@@ -120,7 +114,6 @@ func newRunCmd(v *viper.Viper) *cobra.Command {
 	f.String("focus", "", "run only the specs whose text matches this regular expression")
 	f.Int("procs", 4, "the spec processes to run at once, each a slot of the cluster's "+strconv.Itoa(Slots))
 	f.Duration("timeout", time.Hour, "how long the specs may take")
-	f.String("out", "", "where the run's results go (default hack/checkcluster/out/RELEASE)")
 	return cmd
 }
 
