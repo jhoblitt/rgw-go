@@ -17,7 +17,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/authz"
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
 	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
@@ -25,12 +24,12 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
-// subresWorld is the memstore the bucket subresource specs run on: alice's
+// subresWorld is the store the bucket subresource specs run on: alice's
 // bucket "plain", whose ACL is her private default under "Alice", and bob,
 // who owns nothing, authorized by the policy evaluator. A storeless spec's
 // has none of them.
 type subresWorld struct {
-	store      *memstore.Store
+	store      testStore
 	env        *op.Env
 	alice, bob *op.UserRecord
 }
@@ -40,7 +39,7 @@ func newSubresWorld(ctx context.Context, rel denc.Release) *subresWorld {
 	if storeless.Current() {
 		return &subresWorld{env: testEnv(nil)}
 	}
-	store := memstore.New(memstore.Config{Release: rel})
+	store := newStore(ctx, storeConfig{Release: rel})
 	w := &subresWorld{store: store}
 	w.alice = store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "alice"}, DisplayName: "Alice", OpMask: op.OpTypeAll})
 	w.bob = store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "bob"}, DisplayName: "Bob", OpMask: op.OpTypeAll})
@@ -82,7 +81,7 @@ func (w *subresWorld) sendTampered(target, body string) *httptest.ResponseRecord
 // bucket is plain as stored.
 func (w *subresWorld) bucket(ctx context.Context) *op.BucketRecord {
 	GinkgoHelper()
-	rec, err := w.store.GetBucket(ctx, "", "plain")
+	rec, err := w.store.GetBucketUncached(ctx, "", "plain")
 	Expect(err).NotTo(HaveOccurred())
 	return rec
 }
@@ -284,7 +283,7 @@ var _ = Describe("bucket get_acls and put_acls", func() {
 // departure ends it: cancel runs, and the error names the email's index
 // object, as a store's read error does.
 type goneEmails struct {
-	*memstore.Store
+	op.UserStore
 	cancel func()
 }
 
@@ -300,7 +299,7 @@ var _ = Describe("a grant's email lookup cut short", func() {
 		w := newSubresWorld(ctx, denc.Squid)
 		rctx, cancel := context.WithCancel(ctx)
 		defer cancel()
-		w.env.Users = goneEmails{Store: w.store, cancel: cancel}
+		w.env.Users = goneEmails{UserStore: w.store, cancel: cancel}
 		req := httptest.NewRequestWithContext(rctx, http.MethodPut, "/plain?acl", nil)
 		req.Header.Set("x-amz-grant-read", `emailAddress="`+email+`"`)
 		req.Header.Set("Content-Length", "0")

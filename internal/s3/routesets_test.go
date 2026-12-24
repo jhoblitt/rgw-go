@@ -32,7 +32,7 @@ var alwaysBoundRoutes = []string{
 
 var _ = Describe("route sets", func() {
 	var (
-		store *memstore.Store
+		store testStore
 		calls []string
 	)
 	BeforeEach(func() {

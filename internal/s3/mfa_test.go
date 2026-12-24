@@ -223,7 +223,7 @@ var _ = Describe("PostAuthInit's x-amz-mfa", func() {
 
 var _ = Describe("the handler's x-amz-mfa", func() {
 	var (
-		store    *memstore.Store
+		store    testStore
 		alice    *op.UserRecord
 		verifier *opfakes.FakeMFAVerifier
 		h        *s3.Handler

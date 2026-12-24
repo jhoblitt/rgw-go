@@ -32,7 +32,7 @@ import (
 
 // testEnv is the specs' op.Env over store. A nil one, a storeless spec's,
 // leaves its stores nil interfaces.
-func testEnv(store *memstore.Store) *op.Env {
+func testEnv(store testStore) *op.Env {
 	env := &op.Env{
 		Authz: op.OwnerOnly{}, Metrics: op.NopMetrics{},
 		Now: func() time.Time { return time.Unix(0x68d7a1b2, 0) }, HostID: "4155-z-zg",
@@ -54,7 +54,7 @@ func testConfig(cfg s3.Config) s3.Config {
 	return cfg
 }
 
-func newHandler(store *memstore.Store, auth s3.Authenticator, cfg s3.Config) *s3.Handler {
+func newHandler(store testStore, auth s3.Authenticator, cfg s3.Config) *s3.Handler {
 	return s3.NewHandler(testEnv(store), auth, testConfig(cfg))
 }
 
@@ -125,7 +125,7 @@ func ok(seen **op.Request) s3.HandlerFunc {
 
 var _ = Describe("Handler", func() {
 	var (
-		store *memstore.Store
+		store testStore
 		h     *s3.Handler
 	)
 	BeforeEach(func() {
@@ -909,7 +909,7 @@ func (b *countingBody) Read(p []byte) (int, error) {
 }
 
 var _ = Describe("response writer", func() {
-	var store *memstore.Store
+	var store testStore
 	BeforeEach(func() {
 		if storeless.Current() {
 			store = nil

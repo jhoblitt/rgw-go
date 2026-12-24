@@ -22,7 +22,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/compression"
 	"github.com/jhoblitt/rgw-go/internal/cors"
 	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
@@ -61,14 +60,14 @@ func encodeTags(set tags.Set) []byte {
 // 1024 bytes of text/plain whose user metadata and cache control radosgw
 // stores NUL-terminated, and empty; bob is another user.
 type readWorld struct {
-	store      *memstore.Store
+	store      testStore
 	alice, bob *op.UserRecord
 	plain      *op.BucketRecord
 }
 
 func newReadWorld(ctx context.Context, rel denc.Release) *readWorld {
 	GinkgoHelper()
-	w := &readWorld{store: memstore.New(memstore.Config{Release: rel, Now: func() time.Time { return readMtime }})}
+	w := &readWorld{store: newStore(ctx, storeConfig{Release: rel, Now: at(readMtime)})}
 	w.alice = w.store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "alice"}, DisplayName: "Alice", OpMask: op.OpTypeAll})
 	w.bob = w.store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "bob"}, DisplayName: "Bob", OpMask: op.OpTypeAll})
 	var err error
@@ -131,14 +130,14 @@ func send(h http.Handler, method, target string, hdr map[string]string) *httptes
 // failingReads serves objects as its store does, except that a read writes
 // the first n bytes of its range and then fails with err.
 type failingReads struct {
-	*memstore.Store
+	op.ObjectStore
 	n   int
 	err error
 }
 
 func (f failingReads) ReadObject(ctx context.Context, st *op.ObjectState, rng op.ByteRange, sink io.Writer) error {
 	var buf bytes.Buffer
-	if err := f.Store.ReadObject(ctx, st, rng, &buf); err != nil {
+	if err := f.ObjectStore.ReadObject(ctx, st, rng, &buf); err != nil {
 		return err
 	}
 	if f.n > 0 {
@@ -595,7 +594,7 @@ var _ = Describe("get_obj", func() {
 	})
 	It("an error after the first byte aborts the connection, never ending a 200 as if whole", func(ctx SpecContext) {
 		m := &opfakes.FakeMetrics{}
-		failEnv := w.env(failingReads{Store: w.store, n: 10, err: op.ErrServiceUnavailable})
+		failEnv := w.env(failingReads{ObjectStore: w.store, n: 10, err: op.ErrServiceUnavailable})
 		failEnv.Metrics = m
 		fh := w.handler(failEnv, w.alice)
 		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/plain/small", nil)
@@ -622,7 +621,7 @@ var _ = Describe("get_obj", func() {
 	DescribeTable("answers a block its codec refuses before the first byte as radosgw's decompress return reads",
 		func(ret, status int, code string) {
 			decodeErr := fmt.Errorf("decoding small: %w", &compression.DecodeError{Codec: compression.Snappy, Ret: ret})
-			rec := send(w.handler(w.env(failingReads{Store: w.store, err: decodeErr}), w.alice), "GET", "/plain/small", nil)
+			rec := send(w.handler(w.env(failingReads{ObjectStore: w.store, err: decodeErr}), w.alice), "GET", "/plain/small", nil)
 			Expect(rec.Code).To(Equal(status))
 			Expect(rec.Body.String()).To(ContainSubstring("<Code>" + code + "</Code>"))
 		},
@@ -631,7 +630,7 @@ var _ = Describe("get_obj", func() {
 	)
 	It("aborts the connection when a block fails to decode after the first byte", func(ctx SpecContext) {
 		decodeErr := &compression.DecodeError{Codec: compression.Snappy, Ret: -2}
-		fh := w.handler(w.env(failingReads{Store: w.store, n: 10, err: decodeErr}), w.alice)
+		fh := w.handler(w.env(failingReads{ObjectStore: w.store, n: 10, err: decodeErr}), w.alice)
 		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/plain/small", nil)
 		rec := httptest.NewRecorder()
 		Expect(func() { fh.ServeHTTP(rec, req) }).To(PanicWith(http.ErrAbortHandler))

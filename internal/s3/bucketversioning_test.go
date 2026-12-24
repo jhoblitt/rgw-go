@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -13,19 +15,19 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/s3"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("bucket versioning routes", func() {
+var _ = Describe("bucket versioning routes", cephtest.CheckCluster, func() {
 	const (
 		enable  = `<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>`
 		suspend = `<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Suspended</Status></VersioningConfiguration>`
 	)
 	var w *subresWorld
-	BeforeEach(func(ctx SpecContext) { w = newSubresWorld(ctx, denc.Squid) })
+	BeforeEach(func(ctx SpecContext) { w = newSubresWorld(ctx, cephlink.Release()) })
 
 	setFlags := func(ctx context.Context, flags uint32) {
 		GinkgoHelper()
@@ -41,11 +43,6 @@ var _ = Describe("bucket versioning routes", func() {
 		Expect(rec.Body.String()).To(ContainSubstring("<Code>" + code + "</Code>"))
 		Expect(w.bucket(ctx).Version).To(Equal(before), "nothing written")
 	}
-
-	It("binds both routes in every handler", storeless.Spec, func() {
-		h := newHandler(w.store, s3.AnonymousOnly{}, s3.Config{})
-		Expect(s3.BoundRoutesForTest(h)).To(ContainElements("bucket/get_bucket_versioning", "bucket/set_bucket_versioning"))
-	})
 
 	DescribeTable("GET renders VersioningConfiguration in S3's namespace, with Status and MfaDelete once the bucket was versioned",
 		func(ctx SpecContext, flags uint32, inner string) {
