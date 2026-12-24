@@ -26,7 +26,6 @@ var (
 	ErrFull         = errFull
 	LetGo           = letGo
 	EndWhole        = endWhole
-	RuntimeDir      = runtimeDir
 )
 
 // Marker is how a spec's file names the label of a run's specs.
@@ -176,7 +175,7 @@ func Connect(ctx context.Context, conf string) (Admin, error) {
 
 // Locks are the cluster's, as every run on it takes them.
 func (a Admin) Locks() (Locks, error) {
-	dir, err := lockDir()
+	dir, err := checkrun.LockDir()
 	return Locks{locks{dir: dir, name: a.c.site.Name}}, err
 }
 

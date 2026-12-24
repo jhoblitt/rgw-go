@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -248,27 +247,6 @@ var _ = Describe("the process slots", func() {
 		Expect(release).NotTo(BeNil())
 		release()
 	})
-
-	It("are where XDG_RUNTIME_DIR says, or in the user's own directory of /run/user", func() {
-		users, uid := GinkgoT().TempDir(), os.Getuid()
-		own := filepath.Join(users, strconv.Itoa(uid))
-		Expect(os.Mkdir(own, 0o700)).To(Succeed())
-		Expect(checkcluster.RuntimeDir("", users, uid)).To(Equal(own))
-		Expect(checkcluster.RuntimeDir("/named", users, uid)).To(Equal("/named"))
-	})
-
-	DescribeTable("are nowhere, and say what to set, when the user's own directory", func(uid int, plant func(dir string) error) {
-		users := GinkgoT().TempDir()
-		Expect(plant(filepath.Join(users, strconv.Itoa(uid)))).To(Succeed())
-		dir, err := checkcluster.RuntimeDir("", users, uid)
-		Expect(err).To(MatchError(ContainSubstring("set XDG_RUNTIME_DIR")))
-		Expect(dir).To(BeEmpty())
-	},
-		Entry("is not there", os.Getuid(), func(string) error { return nil }),
-		Entry("is another's", os.Getuid()+1, func(dir string) error { return os.Mkdir(dir, 0o700) }),
-		Entry("is a link", os.Getuid(), func(dir string) error { return os.Symlink(GinkgoT().TempDir(), dir) }),
-		Entry("is a file", os.Getuid(), func(dir string) error { return os.WriteFile(dir, nil, 0o600) }),
-	)
 
 	It("name the process that holds them, whatever a killed one left there", func(ctx SpecContext) {
 		dir := GinkgoT().TempDir()

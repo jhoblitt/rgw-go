@@ -1,6 +1,6 @@
 // Package checkrun is what make check-cluster and the specs it runs agree on:
-// which specs a release runs, how a run tells them its cluster, and the names
-// a run goes by on that cluster.
+// which specs a release runs, how a run tells them its cluster, the names a run
+// goes by on that cluster, and where the locks are that both take.
 package checkrun
 
 import (

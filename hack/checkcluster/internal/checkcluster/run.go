@@ -108,7 +108,7 @@ func (r *runner) hold(ctx context.Context, l locks) (end func() error, err error
 // run could not start, the cluster broke, or specs failed.
 func (r *runner) run(ctx context.Context) (err error) {
 	start := time.Now()
-	dir, err := lockDir()
+	dir, err := checkrun.LockDir()
 	if err != nil {
 		return err
 	}

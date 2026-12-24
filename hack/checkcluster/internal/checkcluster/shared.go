@@ -13,6 +13,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/jhoblitt/rgw-go/internal/testutil/checkrun"
 )
 
 const (
@@ -101,7 +103,7 @@ type found struct {
 // none down before it holds every slot, so none goes from under a run. One
 // caller on the host does so at a time.
 func (s sharer) share(ctx context.Context) error {
-	dir, err := lockDir()
+	dir, err := checkrun.LockDir()
 	if err != nil {
 		return err
 	}
