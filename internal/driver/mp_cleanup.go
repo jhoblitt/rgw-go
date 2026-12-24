@@ -947,13 +947,6 @@ func (n *namedParts) has(prefix string, part uint32) bool {
 // earlier upload of another. An empty part, which the walk does not come to,
 // is not named (retirePart). An explicit manifest, and one that cannot be
 // walked, name every part under their prefixes.
-//
-// A completion of parts that skip a number can leave the prefix of the part
-// after the gap out of the manifest, which then names an object that is not
-// there (Append, plan task WP-54). That prefix is the override of a rule before
-// it, so a part of a rule without one is named under it too, and stays stored
-// for whoever mends the object. No such part is stored where the manifest is
-// right.
 func (n *namedParts) add(m *meta.Manifest) {
 	if m == nil {
 		return
@@ -969,23 +962,14 @@ func (n *namedParts) add(m *meta.Manifest) {
 	maps.Copy(n.heads, heads)
 }
 
-// walkedParts is the parts m lays out bytes of, by their heads' names, one of a
-// rule without an override prefix also by its name under the last override
-// before it.
+// walkedParts is the parts m lays out bytes of, by their heads' names.
 func walkedParts(m *meta.Manifest) (map[string]bool, error) {
 	heads := map[string]bool{}
-	rules, override := slices.Sorted(maps.Keys(m.Rules)), ""
 	w, err := m.WalkParts()
 	for err == nil && !w.Done() {
-		n, ofs, first := w.Part()
-		for len(rules) > 0 && rules[0] <= ofs {
-			override = cmp.Or(m.Rules[rules[0]].OverridePrefix, override)
-			rules = rules[1:]
-		}
-		for _, prefix := range []string{partPrefix(first.Key.Name), override} {
-			if prefix != "" {
-				heads[meta.MultipartPartName(prefix, uint32(n))] = true //nolint:gosec // part_num is an int
-			}
+		n, _, first := w.Part()
+		if prefix := partPrefix(first.Key.Name); prefix != "" {
+			heads[meta.MultipartPartName(prefix, uint32(n))] = true //nolint:gosec // part_num is an int
 		}
 		_, err = w.Skip()
 	}
