@@ -660,7 +660,16 @@ operator and the Ceph dashboard call.
   `security.s3`, `auth.keystone`, `protocols.swift`, and `zone`. Rook
   CephBucketTopic resources with Kafka or AMQP endpoints reconcile but
   receive no events from rgw-go.
-- The Ceph dashboard's bucket replication tab errors.
+- The Ceph dashboard shows no bucket's page, and so no replication tab. It
+  asks the S3 API for JSON
+  ([rest_client.py:347](https://github.com/ceph/ceph/blob/v19.2.7/src/pybind/mgr/dashboard/rest_client.py#L347),
+  [rest_client.py:347](https://github.com/ceph/ceph/blob/v20.2.4/src/pybind/mgr/dashboard/rest_client.py#L347)),
+  and rgw-go writes XML (docs/differences.md, "Every document is XML, and
+  every website error page HTML"), so the first S3 answer the page needs,
+  GetBucketVersioning's, already fails to parse
+  ([rgw.py:509-524](https://github.com/ceph/ceph/blob/v19.2.7/src/pybind/mgr/dashboard/controllers/rgw.py#L509-L524),
+  [rgw.py:623-638](https://github.com/ceph/ceph/blob/v20.2.4/src/pybind/mgr/dashboard/controllers/rgw.py#L623-L638)).
+  This is read from the dashboard's source, not run.
 - Large-bucket listing degrades until an operator reshards.
 - Objects given a Swift delete-at time before the switch are not expired
   by rgw-go; `radosgw-admin objects expire` does it on demand.
