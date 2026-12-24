@@ -598,7 +598,7 @@ func (s *Store) applyOLHLog(ctx context.Context, idx olhIndex, head *op.ObjectSt
 	var unlisted, ownRefused []meta.ObjKey
 	var recorded []unlistedVersion
 	if b, ok := idx.(*bucketOLHIndex); ok {
-		b.nullSeen.page(removals)
+		b.nullSeen.page(head, removals)
 	}
 	for _, e := range removals {
 		own := opTag != "" && e.OpTag == opTag
@@ -881,7 +881,9 @@ func (s *Store) clearOLHHead(ctx context.Context, idx olhIndex, head *op.ObjectS
 			slog.String("bucket", head.Bucket.Info.Bucket.Name), slog.String("key", head.Key.Name), slog.Any("error", err))
 		return fmt.Errorf("removing the olh head of %s/%s: %w: %w", head.Bucket.Info.Bucket.Name, head.Key.Name, radosclient.ErrCanceled, err)
 	}
-	if err = idx.clear(ctx, head); err != nil {
+	// With the head gone no replay comes back for the entry, so a request that
+	// ends here still clears it.
+	if err = idx.clear(context.WithoutCancel(ctx), head); err != nil {
 		return fmt.Errorf("clearing the olh index entry of %s/%s: %w", head.Bucket.Info.Bucket.Name, head.Key.Name, err)
 	}
 	return nil

@@ -574,6 +574,8 @@ its checks against the source at a named tag.
 | [radosgw applies a policy statement that names NotAction and no Action to no action](#radosgw-applies-a-policy-statement-that-names-notaction-and-no-action-to-no-action) | [#73983](https://tracker.ceph.com/issues/73983) | none; [ceph/ceph#66099](https://github.com/ceph/ceph/pull/66099) closed unmerged |  |
 | [radosgw's PutObject sets the object ACL and tags its headers name under s3:PutObject alone](#radosgws-putobject-sets-the-object-acl-and-tags-its-headers-name-under-s3putobject-alone) | [#24131](https://tracker.ceph.com/issues/24131) (the tagging half), [#82944](https://tracker.ceph.com/issues/82944) (overlaps) | pending |  |
 | [radosgw-admin's object stat shows an attr it does not decode only up to its first NUL](#radosgw-admins-object-stat-shows-an-attr-it-does-not-decode-only-up-to-its-first-nul) | pending | pending | ✓ |
+| [radosgw's clear_olh takes a null write out of every listing](#radosgws-clear_olh-takes-a-null-write-out-of-every-listing) | none | none | ✓ |
+| [radosgw's clear_olh that fails after its head removal hides every later plain write of the key](#radosgws-clear_olh-that-fails-after-its-head-removal-hides-every-later-plain-write-of-the-key) | none | none | ✓ |
 | [radosgw leaves a key's version marker and OLH entry when a delete takes the key's first version before its link](#radosgw-leaves-a-keys-version-marker-and-olh-entry-when-a-delete-takes-the-keys-first-version-before-its-link) | pending | pending | ✓ |
 | [radosgw's replay that reads the head between another replay's head op and its trim makes an older version current](#radosgws-replay-that-reads-the-head-between-another-replays-head-op-and-its-trim-makes-an-older-version-current) | none | [ceph/ceph#67774](https://github.com/ceph/ceph/pull/67774) |  |
 | [radosgw's DeleteObjects leaves an OLH head with no version when a skipped delete's pending attr refuses another replay's clear](#radosgws-deleteobjects-leaves-an-olh-head-with-no-version-when-a-skipped-deletes-pending-attr-refuses-another-replays-clear) | pending | pending | ✓ |
@@ -32839,8 +32841,8 @@ Every new entry adds its row to this table, in document order.
   `null`. Not security-relevant:
   only an admin request reaches it, and what it leaves is out of reach of
   S3. Reproduced on v19.2.7 and v20.2.4 (2026-12-23) for objects written
-  before their bucket's versioning was enabled; the rest is derived from the
-  source.
+  before their bucket's versioning was enabled, and on v20.2.6 for one on a
+  Suspended bucket; the rest is derived from the source.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - `RadosBucket::remove` lists the bucket unordered and with versions,
     and removes each entry by the key the listing returns, through
@@ -32910,6 +32912,12 @@ Every new entry adds its row to this table, in document order.
   object removal, `DELETE /admin/bucket?object`, goes through the same
   `rgw_remove_object`, so on a versioned bucket it writes a delete marker
   where v18.2.8 removed the null version.
+- **Run on v20.2.6:** `radosgw-admin bucket rm --purge-objects` on a Suspended
+  bucket that held one plain object exited 0 and left the key's head object in
+  the data pool, in no garbage collection entry. The same on a bucket never
+  versioned left nothing. That the head stayed with the purge's delete marker
+  is by the source above; the run did not look at its attrs. Tracker
+  [#82364](https://tracker.ceph.com/issues/82364) is another mechanism.
 - **Releases:** v19.2.7 and v20.2.4, and main at 8aa24c51928 (2026-10-30),
   where every range cited above at v20.2.4 is unchanged but the admin
   removal's call to `remove`, which moved to
@@ -32934,7 +32942,8 @@ Every new entry adds its row to this table, in document order.
   was given objects, then versioning, then one version, and removed with
   `radosgw-admin bucket rm --purge-objects`. After `gc process` the data pool
   still held the head and tail objects of every object written before the
-  versioning, and nothing of the version.
+  versioning, and nothing of the version. The Suspended form was run on
+  radosgw v20.2.6 on 2026-12-24.
 
 ## radosgw's removal of an OLH head's pending attr moves the null version's mtime
 
@@ -37847,6 +37856,160 @@ Every new entry adds its row to this table, in document order.
 - **Found:** phase 2 task WP-15, writing the write-path gate, 2026-11-14;
   derived from the source, not reproduced.
 
+## radosgw's clear_olh takes a null write out of every listing
+
+- **Kind:** defect, data consistency of versioning, possibly
+  security-relevant. A PutObject on a Suspended bucket that lands beside a
+  delete of the key's only version answers 200 and a GET serves its data, and
+  neither ListObjects nor ListObjectVersions shows the key: lifecycle, a
+  client that lists all and the emptiness check of a bucket delete miss it.
+  Reproduced on a running radosgw v20.2.6 with the window held open, and with
+  rgw-go's own requests, which sent the same ops.
+- **Evidence:** paths are under `src/`; each pair of links is v19.2.7's, then
+  v20.2.4's.
+  - A write prepares its index entry before it writes its head. With a version
+    marker at the plain key the class files the entry at the null data key
+    behind it, in a namespace no listing reads
+    ([cls_rgw.cc:946-978](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L946-L978),
+    [cls_rgw.cc:1076-1108](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1076-L1108)).
+    An unlink of the null version of a plain object moves the entry there, with
+    the write's pending op in it
+    ([cls_rgw.cc:1587-1634](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1587-L1634),
+    [cls_rgw.cc:1715-1763](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1715-L1763)).
+  - The replay of the last version's removal ends in `clear_olh`, which removes
+    the key's head and then clears the index in an op of its own
+    ([rgw_rados.cc:8583-8634](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8583-L8634),
+    [rgw_rados.cc:9329-9380](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9329-L9380)).
+    The write's head, landing between the two, is a plain object without OLH
+    attrs, so nothing links it.
+  - `bucket_clear_olh` compares the OLH entry's tag alone, and removes the
+    entry and the version marker
+    ([cls_rgw.cc:2126-2190](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L2126-L2190),
+    [cls_rgw.cc:2279-2355](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2279-L2355)).
+    The write's entry stays at the null data key, where the bucket's stats
+    count it and nothing names it. A completion that comes after the clear
+    finds no pending op under its tag and is EINVAL
+    ([cls_rgw.cc:1067-1073](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1067-L1073),
+    [cls_rgw.cc:1202-1208](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1202-L1208)).
+  - A DELETE of `versionId=null` begun after the write answered and before the
+    clear is lost the same way: the class logs its removal in the standing OLH
+    entry without comparing the tag
+    ([cls_rgw.cc:1903-1913](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1903-L1913),
+    [cls_rgw.cc:2050-2060](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2050-L2060)),
+    and refuses the read of the log under the tag the delete's init gave the new
+    head
+    ([cls_rgw.cc:2047-2050](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L2047-L2050),
+    [cls_rgw.cc:2188-2191](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2188-L2191)).
+    The delete answers 204 and the object stays.
+  - **Run on v20.2.6** with two gateways, both of which ran to the end: a plain
+    PutObject of `k` through the second landed while a debugger held the first
+    between its two ops. `k` was in no listing until its next PutObject, after
+    which `bucket stats` counted it twice. How often the window is met without a
+    debugger was not measured.
+- **Impact:** acknowledged data that no listing names, until a later write or
+  delete of the key. In random schedules of a GET replaying a stopped delete
+  beside one PutObject, before rgw-go's fix, about 1 in 10 ended so on the
+  emulator.
+- **Releases:** v20.2.6, run; Squid and Tentacle by the source, at v19.2.7 and
+  v20.2.4.
+- **rgw-go:** does not reproduce it. Its clear moves the write's entry to the
+  plain key in the op that clears the OLH (docs/differences.md, "A clear of a
+  key's OLH keeps the entry of a null write that lands beside it"). A radosgw's
+  clear beside an rgw-go write still does this.
+- **Upstream:** none found. Searches of tracker.ceph.com's full text for
+  `clear_olh`, `bucket_clear_olh`, `olh unlisted`, `olh listing missing
+  suspended` and `suspended versioning not listed`, and of ceph/ceph's pull
+  requests for `clear_olh` and `bucket_clear_olh`, found no report or fix
+  (2026-12-23). The nearest,
+  [#81603](https://tracker.ceph.com/issues/81603), is a delete beside a write
+  that leaves several null versions listed. The searches find known matches:
+  the tracker's `clear_olh` finds
+  [#83191](https://tracker.ceph.com/issues/83191), and the pull requests'
+  [ceph/ceph#72605](https://github.com/ceph/ceph/pull/72605).
+- **Found:** phase 2 Task V44, whose review reproduced it on rgw-go; fixed in
+  rgw-go by Task V49. Reproduced on radosgw v20.2.6 on 2026-12-24.
+
+## radosgw's clear_olh that fails after its head removal hides every later plain write of the key
+
+- **Kind:** defect, data consistency of versioning, possibly
+  security-relevant. Reproduced on a running radosgw v20.2.6. On a Suspended
+  bucket, when `clear_olh` has removed a key's head and its index clear then
+  fails, or the gateway ends between the two, every later PutObject of the key
+  naming no version answers 200, reads back, and is in no listing, and with
+  only such keys left DeleteBucket answers 204 over their data.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - `clear_olh` removes the OLH head and then clears the index in an op of its
+    own, whose error it returns
+    ([rgw_rados.cc:8621-8633](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8621-L8633),
+    [rgw_rados.cc:9367-9379](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9367-L9379)).
+    `apply_olh_log` returns it too and trims nothing
+    ([rgw_rados.cc:8550-8563](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8550-L8563),
+    [rgw_rados.cc:9296-9309](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9296-L9309)).
+    A replay starts from a head with OLH attrs, and none is left, so no later
+    request finishes the clear.
+  - **Run on v20.2.6,** a single zone. PutObject of `k` with versioning
+    Enabled; versioning Suspended; DeleteObject of `k` naming that version, the
+    gateway stopped at `RGWRados::bucket_index_clear_olh` with a debugger and
+    killed there, the head object gone (6 of 6 tries). The index then held the
+    version marker and the OLH entry, not existing and marked for removal.
+    After a restart each plain PutObject of `k` answered 200 and GetObject
+    served it, neither ListObjectsV2 nor ListObjectVersions showed `k`, and
+    `bucket stats` counted it.
+  - What stays is the version marker and an OLH entry marked for removal that
+    holds no version, the end state of "[radosgw leaves a key's version marker
+    and OLH entry when a delete takes the key's first version before its
+    link](#radosgw-leaves-a-keys-version-marker-and-olh-entry-when-a-delete-takes-the-keys-first-version-before-its-link)".
+    That entry carries the evidence for what follows: the class files a plain
+    write's entry behind the marker, no listing reads it there, and
+    `radosgw-admin bucket check olh --fix` finds the OLH entry and cannot clear
+    it, as its log is not empty.
+  - **The repairs, run on v20.2.6.** `bucket check olh --fix` reported "Operation
+    canceled" and changed nothing. `bucket check unlinked --fix` deleted the
+    hidden object, a stored and acknowledged one. `object reindex` listed it
+    again, and a later PutObject was then listed at a stale size.
+  - DeleteBucket with only that key left answered 204, and the object's data
+    stayed in the data pool, as in "[radosgw's bucket delete leaves the objects
+    of a version no listing
+    shows](#radosgws-bucket-delete-leaves-the-objects-of-a-version-no-listing-shows)".
+  - On an Enabled bucket the key's next write links, and its link takes the OLH
+    entry over
+    ([cls_rgw.cc:1768-1776](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1768-L1776),
+    [cls_rgw.cc:1909-1918](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1909-L1918)),
+    as the next versioned PutObject did on v20.2.6.
+  - By the source alone, on a bucket never versioned radosgw does not leave the
+    state, as it logs a version's removal only where versioning was set
+    ([rgw_rados.cc:5850](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5850),
+    [rgw_rados.cc:6462](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6462)).
+    It can meet it, left by another gateway, and its writes are then hidden the
+    same way. `bucket check olh` does nothing on such a bucket
+    ([rgw_bucket.cc:577-580](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L577-L580),
+    [rgw_bucket.cc:721-724](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L721-L724)).
+- **Impact:** acknowledged data that no listing names, for every write of the
+  key from then on: lifecycle and a client that lists all miss it, and a bucket
+  delete leaves it in the data pool. radosgw's own index repair deletes it.
+- **Releases:** v20.2.6, run; Squid and Tentacle by the source, at v19.2.7 and
+  v20.2.4.
+- **rgw-go:** its own clear is two ops as well and can leave the same entry. On
+  a bucket whose versioning was set, its next write of the key clears the entry
+  first and is listed (`clearStrandedOLH`, `internal/driver/olh_stranded.go`).
+  On a bucket never versioned it reproduces the hidden write, seen on its
+  emulator on both releases: plan task V63. An object a radosgw's write hid
+  stays unlisted when rgw-go overwrites it on a Suspended bucket, until V63.
+  rgw-go's DeleteBucket refuses a bucket that holds one, 409 BucketNotEmpty.
+- **Upstream:** none found. Searches of tracker.ceph.com for `clear_olh`,
+  `bucket_index_clear_olh`, `leftover olh`, `olh entries left behind`, `bucket
+  check olh`, `version marker olh object not listed` and `suspended object not
+  listed olh`, and of ceph/ceph's pull requests for `clear_olh`,
+  `bucket_index_clear_olh`, `bucket_clear_olh`, `olh leftover`, `olh index
+  entries left` and `check olh`, found no report of the hidden writes
+  (2026-12-23). The nearest is [#62075](https://tracker.ceph.com/issues/62075),
+  resolved by [ceph/ceph#52576](https://github.com/ceph/ceph/pull/52576), which
+  says that a transaction a gateway does not finish can leave OLH entries, and
+  added `bucket check olh` for them. It names slow listings, not writes no
+  listing shows.
+- **Found:** phase 2 Task V49, 2026-12-23, from rgw-go's own replay with its
+  index clear made to fail; reproduced on radosgw v20.2.6 on 2026-12-24.
+
 ## radosgw leaves a key's version marker and OLH entry when a delete takes the key's first version before its link
 
 - **Kind:** defect, possibly security-relevant. Unreproduced: derived from
@@ -40111,8 +40274,8 @@ Every new entry adds its row to this table, in document order.
   radosgw decides that a bucket is empty from its listing, which holds no
   instance entry, so a bucket whose remaining versions each have an
   instance entry and no list entry is deleted with those versions' heads
-  and tails left in the data pool. Unreproduced on radosgw: derived from
-  the source.
+  and tails left in the data pool. Reproduced on a running radosgw v20.2.6
+  through a null version hidden by an interrupted `clear_olh`.
 - **Evidence:** paths are under `src/`; each pair of links is v19.2.7's,
   then v20.2.4's.
   - `RadosBucket::remove` lists the bucket unordered, versions included,
@@ -40151,7 +40314,13 @@ Every new entry adds its row to this table, in document order.
     An rgw-go gateway on the same pools reaches it too, through the paths
     `docs/differences.md` lists under "A refused versioned removal re-links
     the version, unless a newer null write owns the null key".
-- **Releases:** v19.2.7 and v20.2.4.
+  - Another way in is a null write filed behind a version marker that an
+    interrupted clear left ("[radosgw's clear_olh that fails after its head
+    removal hides every later plain write of the
+    key](#radosgws-clear_olh-that-fails-after-its-head-removal-hides-every-later-plain-write-of-the-key)").
+    With that key alone in the bucket, DeleteBucket answered 204 on v20.2.6
+    and the object's data stayed in the data pool.
+- **Releases:** v20.2.6, run; v19.2.7 and v20.2.4 by the source.
 - **rgw-go:** does not reproduce it in an S3 DeleteBucket or an admin
   bucket removal without `purge-objects`. Once its listing reads empty and
   the bucket's uploads are aborted, the delete waits for the index
@@ -40178,7 +40347,7 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** V21's task re-review 3 (N7), 2026-11-20, reading the bucket
   delete against the versions a refused removal's relist leaves unlisted;
-  plan task V24. Derived from the source, not reproduced on radosgw.
+  plan task V24. Reproduced on radosgw v20.2.6 on 2026-12-24.
 
 ## cls_rgw counts a null delete marker that replaced existing data once its header is recounted
 

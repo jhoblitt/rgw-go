@@ -1098,21 +1098,38 @@ var _ = Describe("a completion that stalled past its lock", func() {
 			}
 		})
 		// The entry of a null write that a gateway prepared is no longer behind a
-		// version marker once the key has no other version. Its op must still
-		// keep the parts, as a completion of a radosgw's never looks at its lock.
-		It(fmt.Sprintf("is seen by an abort when it prepared the null version of a key that lost its other version, on %v", rel), func(ctx SpecContext) {
-			w := newUnlinkedWorld(ctx, rel, "bucket_link_olh")
-			w.rec.Info.Flags |= meta.BucketVersionsSuspended
-			Expect(w.s.PutBucketInfo(ctx, w.rec)).To(Succeed())
-			w.prepared(ctx, "", "tx-1", rgwcls.OpAdd)
-			Expect(w.s.DeleteObject(ctx, w.rec, meta.ObjKey{Name: "k", Instance: "base"}, op.DeleteParams{})).Error().NotTo(HaveOccurred())
-			settle(w.s)
-			Expect(w.state().index).NotTo(ContainElement("k"), "no version marker is left")
-			w.later(time.Hour)
-			stripes := w.stripesOf(w.head("v1"))
-			Expect(w.s.Abort(ctx, w.up)).To(Succeed())
-			w.collect(ctx)
-			Expect(w.state().data).To(ContainElements(stripes))
-		})
+		// version marker once the key has no other version: an rgw-go's delete of
+		// the last one moves it to the plain key, and a radosgw's leaves it where
+		// it was, the marker gone. Its op must still keep the parts, as a
+		// completion of a radosgw's never looks at its lock.
+		for _, by := range []string{"an rgw-go", "a radosgw"} {
+			It(fmt.Sprintf("is seen by an abort when it prepared the null version of a key that lost its other version to %s, on %v", by, rel), func(ctx SpecContext) {
+				w := newUnlinkedWorld(ctx, rel, "bucket_link_olh")
+				w.rec.Info.Flags |= meta.BucketVersionsSuspended
+				Expect(w.s.PutBucketInfo(ctx, w.rec)).To(Succeed())
+				w.prepared(ctx, "", "tx-1", rgwcls.OpAdd)
+				at, gateway := "k", w.s
+				if by == "a radosgw" {
+					at = rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k"}, false)
+					r := newRGWWriter(w.c, w.s, w.rec, rel, "base")
+					r.ReadHead(ctx)
+					var ac *aroundCluster
+					gateway, ac = w.gateway(ctx)
+					ac.set(onFirst("bucket_clear_olh", func(sendFunc) (uint64, error) { return 0, r.ClearIndex(ctx) }))
+				}
+				Expect(gateway.DeleteObject(ctx, w.rec, meta.ObjKey{Name: "k", Instance: "base"}, op.DeleteParams{})).Error().NotTo(HaveOccurred())
+				settle(gateway)
+				Expect(w.state().index).To(ConsistOf(HavePrefix("_multipart_"), HavePrefix("_multipart_"), HavePrefix("_multipart_"), at,
+					rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k", Instance: "v1"}, false)))
+				en, _ := w.c.Entry(rookIndexPool, "", indexShardOID(w.rec, "k"), at)
+				Expect(en.Flags&rgwcls.FlagVerMarker).To(BeZero(), "no version marker is left")
+				Expect(en.PendingMap).To(ConsistOf(HaveField("Tag", "tx-1")))
+				w.later(time.Hour)
+				stripes := w.stripesOf(w.head("v1"))
+				Expect(w.s.Abort(ctx, w.up)).To(Succeed())
+				w.collect(ctx)
+				Expect(w.state().data).To(ContainElements(stripes))
+			})
+		}
 	}
 })

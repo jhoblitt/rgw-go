@@ -388,12 +388,8 @@ var _ = Describe("a random schedule of the writes of one key", func() {
 		}
 		// The index is judged where nothing but the head writes decides it. A
 		// canceled index op, or a completion older than the entry, lets another
-		// old completion land after a newer one (tracker #80894),
-		// and a null version's removal clears the key's OLH, its version
-		// marker with it, whatever completed behind that since it read.
-		cleared := rec.Info.Versioned() && removed(0)
+		// old completion land after a newer one (tracker #80894).
 		switch {
-		case cleared:
 		case ok && len(e.PendingMap) != 0:
 			report("PENDING: %v on the entry of %s", e.PendingMap, named(e.Meta.ETag))
 		case loweredVersion(c, shard):

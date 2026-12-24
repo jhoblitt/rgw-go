@@ -770,8 +770,10 @@ func (n *nullRemoval) unlinkMarker(ctx context.Context, e *nullEntries, instance
 // The next write links at the epoch after the entry's. A version logged for
 // removal is removed first, by a replay. With the head gone, as a radosgw's
 // clear_olh that stopped leaves it, the OLH entry and the version marker go
-// too, unless a plain write is filed behind them: a head made anew would not
-// match them.
+// too: a head made anew would not match them. The entry of a plain write
+// prepared behind the marker since goes to the plain key in the same op, as in
+// a clear (unfileNull), or no listing would name the write. That entry names no
+// data that is gone: step removes one that does first.
 func (n *nullRemoval) retire(ctx context.Context, e *nullEntries, head *op.ObjectState, listed bool) (bool, error) {
 	if live, err := n.writeUnderway(ctx, e.data[1]); err != nil {
 		return false, err
@@ -788,12 +790,15 @@ func (n *nullRemoval) retire(ctx context.Context, e *nullEntries, head *op.Objec
 	}
 	name := n.key.IndexKeyName()
 	if !head.Exists && e.olh != nil {
-		if e.plain != nil && len(e.plain.PendingMap) > 0 || e.data[0] != nil {
-			return !listed, n.write(ctx, e, func(w *radosclient.WriteOp) { w.OmapRmKeys(e.nullKeys(n)) })
-		}
 		return false, n.write(ctx, e, func(w *radosclient.WriteOp) {
 			keys := append(e.nullKeys(n), rgw.OLHDataKey(name))
-			if e.marked {
+			dataKey := nullDataKey(n.key)
+			moved, _ := unfiled(e.raw[name], e.raw[dataKey], n.s.release)
+			switch {
+			case moved != nil:
+				keys = append(keys, dataKey)
+				w.OmapSet(map[string][]byte{name: moved})
+			case e.marked:
 				keys = append(keys, name)
 			}
 			w.OmapRmKeys(keys)

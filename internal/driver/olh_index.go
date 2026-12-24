@@ -1,12 +1,14 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"time"
 
 	"github.com/jhoblitt/rgw-go/internal/cls/rgw"
+	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
@@ -255,37 +257,172 @@ func (b *bucketOLHIndex) trimLog(ctx context.Context, head *op.ObjectState, ver 
 	return b.x.guardedWrite(ctx, func(w *radosclient.WriteOp) { rgw.TrimOLHLog(w, t, b.x.s.release) })
 }
 
+// clearAttempts bounds the ops clear sends while other writers keep changing
+// the key: it ends with the tail its caller may run again (olhTailError).
+const clearAttempts = 10
+
 // clear is bucket_index_clear_olh
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8365-L8395 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9111-L9141 at v20.2.4):
-// bucket_clear_olh of the name's OLH entry.
+// bucket_clear_olh of the name's OLH entry, which takes the version marker
+// with it. The caller has removed the OLH head, so a write of the key since is
+// a plain one, whose entry the class files behind the marker. Without the
+// marker nothing would name it, so the clear is refused while there is an entry
+// there, and unfileNull then clears the OLH and puts the entry at the plain key
+// at once.
 func (b *bucketOLHIndex) clear(ctx context.Context, head *op.ObjectState) error {
-	if err := b.ofName(head.Key); err != nil {
-		return err
+	for range clearAttempts {
+		if again, err := b.clearOnce(ctx, head, olhClear{}); !again {
+			return err
+		}
 	}
-	c := rgw.ClearOLHOp{Key: b.olhKey(), OLHTag: headOLHTag(head)}
-	return b.x.guardedWrite(ctx, func(w *radosclient.WriteOp) { rgw.ClearOLH(w, c, b.x.s.release) })
+	return fmt.Errorf("%w: other writers changed the index entries of %s under each of %d attempts to clear its olh",
+		op.ErrUnknown, b.x.obj.Key.Name, clearAttempts)
 }
 
-// clearUnchanged is clear in an op that also compares, ahead of the class
-// call, the OLH entry's omap value with the bytes its caller read, olh, and
-// that each key in absent holds no entry, a missing key reading as empty, as
-// unlinkInstance's compare does. The OSD applies the op whole or not at all,
-// so a change to what the caller read, an entry another writer logged to under
-// the same tag included, answers ECANCELED with nothing cleared, where the
-// class's own check compares the tag alone.
-func (b *bucketOLHIndex) clearUnchanged(ctx context.Context, head *op.ObjectState, olh rgw.BIEntry, absent ...string) error {
+// olhClear is what the caller of a clear knows of the key: olh is the name's
+// OLH entry, which the clear compares when it is given, and written says that a
+// write of the key's plain object follows.
+type olhClear struct {
+	olh     *rgw.BIEntry
+	written bool
+}
+
+// clearOnce is one attempt of clear, as c says. It is bucket_clear_olh in an op
+// that also compares, ahead of the class call, that no entry of the null
+// version's data is behind the version marker, a missing key reading as empty,
+// as unlinkInstance's compare does. The OSD applies the op whole or not at all,
+// so any of these changed, an OLH entry another writer logged to under the same
+// tag included, answers ECANCELED with nothing cleared, where the class's own
+// check compares the tag alone, and unfileNull says what then follows and what
+// again means.
+func (b *bucketOLHIndex) clearOnce(ctx context.Context, head *op.ObjectState, c olhClear) (again bool, _ error) {
 	if err := b.ofName(head.Key); err != nil {
-		return err
+		return false, err
 	}
-	c := rgw.ClearOLHOp{Key: b.olhKey(), OLHTag: headOLHTag(head)}
-	return b.x.guardedWrite(ctx, func(w *radosclient.WriteOp) {
-		w.OmapCmp(olh.Idx, radosclient.CmpEQ, olh.Data)
-		for _, k := range absent {
-			w.OmapCmp(k, radosclient.CmpEQ, nil)
+	err := b.x.guardedWrite(ctx, func(w *radosclient.WriteOp) {
+		if c.olh != nil {
+			w.OmapCmp(c.olh.Idx, radosclient.CmpEQ, c.olh.Data)
 		}
-		rgw.ClearOLH(w, c, b.x.s.release)
+		w.OmapCmp(nullDataKey(b.x.obj.Key), radosclient.CmpEQ, nil)
+		b.addClear(w, head)
 	})
+	if errors.Is(err, radosclient.ErrCanceled) {
+		return b.unfileNull(ctx, head, c)
+	}
+	return false, err
+}
+
+func (b *bucketOLHIndex) addClear(w *radosclient.WriteOp, head *op.ObjectState) {
+	rgw.ClearOLH(w, rgw.ClearOLHOp{Key: b.olhKey(), OLHTag: headOLHTag(head)}, b.x.s.release)
+}
+
+// unfileNull clears the name's OLH as clear does and, in the same op, moves the
+// null version's data entry from behind the version marker to the plain key,
+// as it would be had the write that made it found no OLH: pending ops
+// included, which their completions then find there, and with nothing of a
+// version left on it. The bucket's stats count the entry the same at either key.
+// It undoes the class's convert_plain_entry_to_versioned
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1587-L1634 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1715-L1763 at v20.2.4),
+// for which the class has no call, so the op compares every entry it read.
+//
+// It answers ECANCELED when the OLH entry is gone, another writer's, no longer
+// as c.olh has it, when that is given, or holds a version again: whoever changed
+// it replays and clears it. again is set when the entries changed under it, or
+// none is behind the marker, for the caller to clear anew.
+//
+// An entry that does not decode is left where it is and the OLH cleared, as
+// radosgw's clear does, and so is one that names data the head, read after it,
+// does not hold, with no op pending: at the plain key it would list an object
+// that is gone. A removal whose index completion failed leaves such an entry. A
+// write of the key replaces it, so c.written moves it.
+//
+// A Tentacle reshard that logs a shard's writes to copy them again reads that
+// log for them, which only the class's own calls write, so the move waits for
+// it to end as for one that blocks writes. One that begins between the read and
+// the move logs the class's removal of the plain key's entry and not the entry
+// moved there, so the new shard ends without it (docs/differences.md, "A clear of
+// a key's OLH keeps the entry of a null write that lands beside it").
+func (b *bucketOLHIndex) unfileNull(ctx context.Context, head *op.ObjectState, c olhClear) (bool, error) {
+	name, olhKey, nullKey := b.olhKey().Name, rgw.OLHDataKey(b.olhKey().Name), nullDataKey(b.x.obj.Key)
+	again := false
+	err := b.x.guardReshard(ctx, func(sh indexShard) error {
+		again = false
+		if err := b.x.s.w.completions.awaitSent(ctx, b.x.waitKey()); err != nil {
+			return err
+		}
+		rop := radosclient.NewReadOp()
+		status := rgw.GetBucketResharding(rop, b.x.s.release)
+		res := rop.OmapGetValsByKeys([]string{name, olhKey, nullKey})
+		if _, err := sh.pool.Read(ctx, sh.oid, rop, radosclient.OpFlagNone); err != nil {
+			return err
+		}
+		st, err := status.Result()
+		if err != nil {
+			return fmt.Errorf("%w: the reshard status of index shard %s: %w", op.ErrUnknown, sh.oid, err)
+		}
+		if st.ReshardStatus == rgw.ReshardInLogRecord {
+			return radosclient.ErrBusyResharding
+		}
+		raw := res.Values
+		if c.olh != nil && !bytes.Equal(raw[olhKey], c.olh.Data) {
+			return radosclient.ErrCanceled
+		}
+		d := denc.NewDecoder(raw[olhKey])
+		if e := rgw.DecodeOLHEntry(d); d.Err() != nil || e.Tag != headOLHTag(head) || e.Exists {
+			return radosclient.ErrCanceled
+		}
+		if raw[nullKey] == nil {
+			again = true
+			return nil
+		}
+		moved, stored := unfiled(raw[name], raw[nullKey], b.x.s.release)
+		if stored && !c.written {
+			cur, rerr := b.x.s.readOLHHead(ctx, b.x.rec, olhHeadKey(b.x.obj.Key))
+			if rerr != nil {
+				return rerr
+			}
+			if !storesNull(cur) {
+				moved = nil
+			}
+		}
+		_, err = sh.pool.Write(ctx, sh.oid, b.x.guardedOp(func(w *radosclient.WriteOp) {
+			for _, k := range []string{name, olhKey, nullKey} {
+				w.OmapCmp(k, radosclient.CmpEQ, raw[k])
+			}
+			b.addClear(w, head)
+			if moved != nil {
+				w.OmapRmKeys([]string{nullKey})
+				w.OmapSet(map[string][]byte{name: moved})
+			}
+		}), radosclient.OpFlagNone)
+		again = errors.Is(err, radosclient.ErrCanceled)
+		return err
+	})
+	if again {
+		return true, nil
+	}
+	return false, err
+}
+
+// unfiled is null, the omap value of a null version's data entry, as a plain
+// object's, or nil when it cannot take the place of plain, the value at the
+// plain key: that is an object's own, or null does not decode. stored says that
+// the entry names data and has no op pending.
+func unfiled(plain, null []byte, r denc.Release) (moved []byte, stored bool) {
+	if plain != nil {
+		if en, err := decodeDirEntry(plain); err != nil || en.Flags&rgw.FlagVerMarker == 0 {
+			return nil, false
+		}
+	}
+	en, err := decodeDirEntry(null)
+	if err != nil {
+		return nil, false
+	}
+	en.Flags &^= rgw.FlagVer | rgw.FlagCurrent
+	en.VersionedEpoch = 0
+	return encodeAt(en, r), en.Exists && len(en.PendingMap) == 0
 }
 
 // nullDataStored is olhIndex's: whether the null version's data entry of
@@ -321,7 +458,7 @@ func (b *bucketOLHIndex) getOLH(ctx context.Context, head *op.ObjectState) (rgw.
 
 // getOLHBI is getOLH, returning beside the decoded entry the raw entry
 // bi_get answered: the omap key and value as stored, which a later op can
-// compare unchanged (clearUnchanged).
+// compare unchanged (clearOnce).
 func (b *bucketOLHIndex) getOLHBI(ctx context.Context, head *op.ObjectState) (rgw.OLHEntry, rgw.BIEntry, error) {
 	if err := b.ofName(head.Key); err != nil {
 		return rgw.OLHEntry{}, rgw.BIEntry{}, err
@@ -396,6 +533,10 @@ func (s *Store) getInstanceEntryBI(ctx context.Context, rec *op.BucketRecord, ke
 	return en, bi, err
 }
 
+// errNothingBehindMarker marks, beside radosclient.ErrNotFound, a null version
+// that is not there though the key has a version marker.
+var errNothingBehindMarker = errors.New("no null version is behind the version marker")
+
 // readKeyEntry is getInstanceEntry's one to three reads of k on sh, with the
 // raw entry of the last.
 func (x *indexOp) readKeyEntry(ctx context.Context, sh indexShard, k rgw.ObjKey) (rgw.DirEntry, rgw.BIEntry, error) {
@@ -407,7 +548,11 @@ func (x *indexOp) readKeyEntry(ctx context.Context, sh indexShard, k rgw.ObjKey)
 	if !errors.Is(err, radosclient.ErrNotFound) {
 		return en, bi, err
 	}
-	return x.dirEntryBI(ctx, sh, rgw.ObjKey{Name: rgw.InstanceIndexKey(k, false)}, rgw.BIIndexPlain)
+	en, bi, err = x.dirEntryBI(ctx, sh, rgw.ObjKey{Name: rgw.InstanceIndexKey(k, false)}, rgw.BIIndexPlain)
+	if errors.Is(err, radosclient.ErrNotFound) {
+		err = fmt.Errorf("%w: %w", errNothingBehindMarker, err)
+	}
+	return en, bi, err
 }
 
 // biGet runs bi_get of key's entry of type typ on sh as a read op of its own.

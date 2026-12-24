@@ -2029,7 +2029,9 @@ where an ACL is evaluated".
    - WP-55, numbered on 2026-12-23 from WP-52's run of minio-go, waits for nothing. On Squid it lets in an upload that radosgw stores and rgw-go refuses.
    - C25, C26 and C27, numbered on 2026-12-23 from C20's review, wait for C20, and C27 for V49 too. C25 and C27 each lose the read of an acknowledged write, so they go before other new work, one after the other, since both change the same code. C26 follows C25, whose link it changes too.
    - V62, numbered on 2026-12-23 from V53's review, waits for V49 and V53. V37 waits for V62.
+   - V63, numbered on 2026-12-23 from V49, waits for V49, V53 and T-12's tools. Its two states each hide acknowledged writes, and V62 makes the first ordinary, so it goes before V62 or beside it.
    - V60 and V64, numbered on 2026-12-23 from V54's reviews, wait for V54.
+   - V65, numbered on 2026-12-23 from V49's review, waits for V46 and T-12's tools. An acknowledged DELETE of a null version can be undone until it lands, so it goes right behind V46.
    - V68, V69 and V70, numbered on 2026-12-24 from T-12's schedules, wait for T-12's tools, and V68 and V70 for V49 too. V68 mends the loss of an acknowledged write, which takes no failure, only requests that overlap. So it goes before other new work and before the other two, which mend leaks.
    - V71, numbered on 2026-12-24 from T-12's schedules, waits for T-12's tools. A DELETE answered 204 can leave its object, for good, when a tag write overlaps it. So it goes before other new work, beside V68.
    - F36, F37 and F38, numbered on 2026-11-29 from the rados-formats fuzz run's remaining findings, wait for no wave either; F38 is an audit of the class F37 belongs to and follows F37's fix.

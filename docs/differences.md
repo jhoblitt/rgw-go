@@ -16547,6 +16547,69 @@ does the following.
   whose outcome is unknown, it answers as after a refused one: the delete
   succeeds, and the head and the entry stay, with the log that names the
   clear, until a later write or delete of the key replays it.
+- **A clear of a key's OLH keeps the entry of a null write that lands beside
+  it.** `clear_olh` removes the OLH head and then, in another op, the index's
+  OLH entry with the key's version marker, whatever is behind the marker. A
+  PutObject, CopyObject or CompleteMultipartUpload of the null version whose
+  head lands between the two is a plain write, whose entry only the marker
+  names: radosgw answers it 200 and no listing shows its data
+  (docs/ceph-upstream-bugs.md, "[radosgw's clear_olh takes a null write out of
+  every
+  listing](ceph-upstream-bugs.md#radosgws-clear_olh-takes-a-null-write-out-of-every-listing)").
+  rgw-go's clear is one op as before, which also compares that no null data
+  entry is behind the marker. Refused, it reads the plain, OLH and null data
+  entries, and one op that compares all three clears the OLH and puts the null
+  data entry, with the ops pending on it, back at the plain key
+  (`unfileNull`, `internal/driver/olh_index.go`).
+  - A delete or a GET that meets no such write sends the ops it sent before.
+    One that does sends an index read and two index writes more, and more
+    again while other writes keep changing the key, ten rounds at most.
+  - A DELETE of `versionId=null` that finds a plain head while the OLH entry
+    still waits for its clear clears it first (`clearLeftOLH`,
+    `internal/driver/olh_stranded.go`). radosgw's logs its removal in that
+    entry, cannot replay it under the tag its init gave the new head, and
+    answers 204 with the object still served. One whose reads of the version's
+    entry such a clear lands between finds the entry at neither key, and reads
+    the key again rather than answer that there is no null version. So does a
+    replay about to complete its removal of the version, which would otherwise
+    leave the removal pending on the write's entry.
+  - This holds on a suspended bucket and on one never versioned, where a
+    radosgw's write naming a `versionId` gives a key its OLH. There the DELETE
+    of the null version that finds the OLH head gone moves the entry in its own
+    op (`retire`, `internal/driver/delete_null.go`).
+  - An OLH entry that a clear which failed leaves standing blocks no bucket
+    delete. On a suspended bucket the next DELETE of `versionId=null` clears
+    it, for two index reads where the key has a version marker and no null
+    version, as does the key's next write. On a bucket never versioned nothing
+    clears it: the next write of the key is filed behind its marker and is in
+    no listing, as after a radosgw's clear that failed; tracked by V63.
+  - Nor does it clear an OLH entry that holds a version again. The PUT of a
+    named version that stops at its link for longer than
+    `rgw_olh_pending_timeout_sec`, an hour by default, can link it after a
+    delete of the key's last version has removed the OLH head. A null write
+    beside them is then served to a GET of the key and is in no listing, as
+    every later null write is until the key's versions are deleted. radosgw's
+    clear takes the version's OLH entry instead. Tracked by V63.
+  - An entry behind the marker that names data that was lost before, with no op
+    pending, goes to the plain key ahead of a write, which replaces it. When
+    that write fails at its head, the key is listed over no data until its next
+    write or delete. radosgw leaves such an entry hidden, and counted.
+  - Tentacle's reshard copies a shard and then replays what the class logged
+    meanwhile, and the class has no call for the move. So the move waits for a
+    reshard that logs writes to end, as every index write waits for one that
+    blocks them. The delete or the GET that meets both the write and the
+    reshard waits with it, up to about 80 minutes for one that does not end:
+    450 s for each of eleven runs of the replay's last step. A GET whose
+    request ends stops after the run under way, and a delete does not.
+  - A reshard that begins to log between the read and the move loses the entry.
+    The class logs its removal of the plain key's entry and nothing of the move
+    ([cls_rgw.cc:755-787](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L755-L787)),
+    so the replay of that log takes the moved entry, with its count, out of the
+    new shard: the write is stored, unlisted and uncounted. Run on a Tentacle
+    OSD. By its source, radosgw's clear leaves the write unlisted there and
+    counted.
+  - A radosgw's clear beside rgw-go's write still takes it out of the
+    listings: 782 of 6,000 schedules of one such pair on the emulator.
 - **A key whose OLH entry a failed clear took is repaired where that is
   provably safe.** The clear above leaves a version whose write answered
   success stored and listed, and the key without an OLH entry: a GET answers
@@ -17803,8 +17866,8 @@ does the following.
     ([cls_rgw.cc:2047-2050](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L2047-L2050),
     [cls_rgw.cc:2188-2191](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2188-L2191)),
     and radosgw's own repair leaves the entry. rgw-go clears the entry, its
-    log with it, after it has read that nothing is left behind the marker and
-    that no version the log names for removal still has an index entry.
+    log with it, after it has read that no version the log names for removal
+    still has an index entry.
   - rgw-go sends the clear only when all of this holds, read as the class
     reads it, and goes on as radosgw's write does when any does not:
     - the key's plain entry is a version marker, and the key's OLH entry is
@@ -17816,25 +17879,23 @@ does the following.
       versioned op whose link takes the entry over
       ([cls_rgw.cc:1768-1777](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1768-L1777),
       [cls_rgw.cc:1909-1918](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1909-L1918));
-    - nothing is left behind the marker for the clear to drop: the null
-      data entry is missing, since an entry a write left there is counted in
-      the bucket's stats and reached only through the marker, and no version
-      the log names for removal still has an index entry, since a removal no
-      replay applied would be applied by the next versioned link, which
-      keeps the log. rgw-go takes the log from the OLH entry it read and
+    - no version the log names for removal still has an index entry, since a
+      removal no replay applied would be applied by the next versioned link,
+      which keeps the log. rgw-go takes the log from the OLH entry it read and
       looks up sixteen of the versions it names at most, one read each; a
       log that names more counts as one with a version left.
   - The class compares the OLH entry's tag alone, and a delete's unlink
     appends its removal to the log without changing the tag. The clear's op
-    therefore also compares the OLH entry's bytes as rgw-go read them and that
-    the null data key holds no entry, as `unlinkInstance`'s op compares an
-    entry, a missing key reading as empty and a mismatch answering ECANCELED
-    with nothing cleared
+    therefore also compares the OLH entry's bytes as rgw-go read them, a
+    mismatch answering ECANCELED with nothing cleared
     ([PrimaryLogPG.cc:7802-7875](https://github.com/ceph/ceph/blob/v19.2.7/src/osd/PrimaryLogPG.cc#L7802-L7875),
     [PrimaryLogPG.cc:7879-7952](https://github.com/ceph/ceph/blob/v20.2.4/src/osd/PrimaryLogPG.cc#L7879-L7952)).
-    A removal logged since the read, a link that re-tagged the entry, and a
-    write that prepared its entry behind the marker, radosgw's included, each
-    change what is compared, and the clear is refused. A write that
+    A removal logged since the read and a link that re-tagged the entry each
+    change what is compared, and the clear is refused. An entry behind the
+    marker, which another write prepared or a write whose head is gone left,
+    goes to the plain key in the clear's op, as entry "A clear of a key's OLH
+    keeps the entry of a null write that lands beside it" says, and this write
+    replaces it there. A write that
     prepares after a clear landed finds no marker and prepares at the plain
     key, so no write completes after a clear that removed the marker it
     prepared behind. rgw-go then reads the key again, up to the 100 attempts
@@ -17871,8 +17932,7 @@ does the following.
     for each way a write goes on: a plain entry read as missing on the shard
     a reshard has moved, so that the marker is not seen; a log that names
     more than sixteen versions, or a version it names that still has an
-    index entry; a null data entry already there; an entry that does not
-    decode.
+    index entry; an entry that does not decode.
 - **A versioned link or unlink that logs nothing removes its own pending
   attr.** radosgw's `set_olh` records a pending modification on the key's
   OLH head before its link, and only the replay of the link's log entry
@@ -19933,7 +19993,10 @@ rgw-go does the following.
     had read the removal in the log (`nullSeen`): the removal was logged before
     that data was written. radosgw's replay removes whatever data it finds. A
     delete naming `null` that a null write overtakes so answers 204 and leaves
-    the write, as if the write had come after it.
+    the write, as if the write had come after it. Nor does it remove null data
+    on a head that no longer carries the OLH whose log names the removal: that
+    OLH's head went with the data every such removal named, and what is there
+    now was written after.
 
   Of an ordinary delete these cost one index read, of the entry as the
   removal's prepare left it, and no write. The read is sent beside the
