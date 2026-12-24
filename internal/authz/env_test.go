@@ -617,7 +617,7 @@ var _ = Describe("BuildEnv", func() {
 		Expect(pairsOf(cfg, r, policy.S3GetObject)).To(Equal(baseFor("")))
 		Expect(pairsOf(cfg, r, policy.S3DeleteObject)).To(Equal(baseFor("")), "DeleteObject")
 		r = envRequest(http.MethodPost, "b", "o", "", "X-Amz-Server-Side-Encryption", "AES256")
-		Expect(pairsOf(cfg, r, policy.S3PutObject)).To(Equal(baseFor("")), "POST object")
+		Expect(pairsOf(cfg, r, policy.S3PutObject)).To(Equal(baseFor("")), "a POST that no op of rgw-go's authorizes")
 	})
 
 	It("builds the base keys alone for the missing-object check", func() {
