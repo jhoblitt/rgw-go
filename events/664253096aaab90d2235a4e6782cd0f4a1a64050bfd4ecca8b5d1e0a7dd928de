@@ -1,0 +1,1 @@
+{"v":2,"task":"T-gate","kind":"depended","actor":"phase2-controller","reason":"a defect found by T-12, numbered in #862","dependencies":["F71"],"parent":"28ba3132bdf4954578de5fa7413a4d88b8aa881e"}
