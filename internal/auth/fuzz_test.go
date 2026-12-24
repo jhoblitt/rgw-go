@@ -357,8 +357,7 @@ var (
 	}
 	// v2Signed are the sub-resources a SigV2 signature covers with their
 	// value: signedSubresourcesV2 but for encryption and object-lock, which
-	// radosgw never signs, and policy, which it files without its value and
-	// only as a query's first admin sub-resource (docs/ceph-upstream-bugs.md).
+	// radosgw never signs, and policy, which is signed without its value.
 	v2Signed = [...]string{
 		"acl", "cors", "delete", "lifecycle", "location", "logging", "notification", "partNumber",
 		"policyStatus", "publicAccessBlock", "requestPayment", "response-cache-control",
@@ -618,9 +617,9 @@ func v2StringToSign(method, contentType, date string, amz map[string]string, res
 
 // servedV2 is served for a SigV2 request: what its string to sign names
 // that the handler reads, which is the method, the bucket and object, the
-// sub-resources of v2Signed, and the headers of names. Expires is left out:
-// only authentication reads it, as far as its first NUL, which is all the
-// string to sign holds of it.
+// sub-resources of v2Signed, whether the query holds policy, and the headers
+// of names. Expires is left out: only authentication reads it, as far as its
+// first NUL, which is all the string to sign holds of it.
 func servedV2(req *http.Request, names []string) (string, bool) {
 	cfg := s3.Config{DNSNames: fuzzNames().S3}
 	if _, query := vhost.RequestTarget(req); s3.MalformedPath(req, cfg.HostNames()) || s3.AmbiguousQuery(query) {
@@ -638,6 +637,7 @@ func servedV2(req *http.Request, names []string) (string, bool) {
 			fmt.Fprintf(&b, "?%q=%q\n", k, v)
 		}
 	}
+	fmt.Fprintf(&b, "policy=%t\n", r.Query.Has("policy"))
 	for _, name := range names {
 		if v, ok := op.HeaderValue(req.Header, name); ok {
 			fmt.Fprintf(&b, "%s: %q\n", name, v)
@@ -664,6 +664,7 @@ func FuzzSigV2Agreement(f *testing.F) {
 	f.Add(uint8(1), "bucket", "a b/c+d%e", uint8(0x7e), "upload id", "9", "text/plain", "meta  value", uint8(0x04), uint16(12), uint8(1), []byte("K"))
 	f.Add(uint8(0), "bkt", "key", uint8(0xfb), "text/plain", "", "", "", uint8(0x03), uint16(30), uint8(0), []byte("%"))
 	f.Add(uint8(3), "bucket", "key", uint8(0xfc), "", "", "", "v", uint8(0x00), uint16(22), uint8(0), []byte("&versions"))
+	f.Add(uint8(0), "bucket", "key", uint8(0xf0), "", "", "", "", uint8(0), uint16(len("GET /bucket/key?acl=")), uint8(0), []byte("&key&policy"))
 	f.Fuzz(func(t *testing.T, method uint8, bucket, key string, params uint8, v1, v2, contentType, metaValue string, flags uint8, pos uint16, del uint8, ins []byte) {
 		if len(bucket) > 63 || len(key) > 256 || len(v1) > 128 || len(v2) > 128 || len(contentType) > 64 || len(metaValue) > 128 || len(ins) > 48 {
 			return

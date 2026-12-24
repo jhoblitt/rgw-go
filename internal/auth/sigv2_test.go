@@ -8,12 +8,17 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/jhoblitt/rgw-go/internal/admin"
+	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/s3"
 	"github.com/jhoblitt/rgw-go/internal/vhost"
 )
 
@@ -428,4 +433,121 @@ var _ = Describe("SigV2 under the meta prefixes", func() {
 			}
 		}
 	})
+})
+
+// unsignedAdminNames are the names RGWHTTPArgs::append files as admin
+// sub-resources, but for policy, the one of the nine SigV2 signs.
+var unsignedAdminNames = []string{"subuser", "key", "caps", "index", "quota", "list", "object", "sync"}
+
+// v2SignedOver is a SigV2 request for method on path with query, on the
+// header route and presigned, whose signature is over the canonical resource.
+func v2SignedOver(ctx context.Context, method, path, query, resource string) []v2Routed {
+	sts := method + "\n\n\n" + v2TestDate + "\n" + resource
+	header := httptest.NewRequestWithContext(ctx, method, "http://s3.example.com"+path+"?"+query, nil)
+	header.Header.Set("Date", v2TestDate)
+	header.Header.Set("Authorization", "AWS "+testAccessKey+":"+v2Sign(testSecret, sts))
+
+	psts := method + "\n\n\n" + v2Expires + "\n" + resource
+	presigned := httptest.NewRequestWithContext(ctx, method, "http://s3.example.com"+path+"?"+query+
+		"&AWSAccessKeyId="+testAccessKey+"&Expires="+v2Expires+"&Signature="+url.QueryEscape(v2Sign(testSecret, psts)), nil)
+	return []v2Routed{{false, header, sts}, {true, presigned, psts}}
+}
+
+var _ = Describe("SigV2's canonical resource and the policy sub-resource", func() {
+	var cfg Config
+
+	BeforeEach(func() {
+		cfg = DefaultConfig()
+	})
+
+	// ?policy and ?policy&key share a canonical resource, as in radosgw:
+	// SigV2 signs none of the other eight names.
+	It("holds ?policy for each query of the nine admin names that has policy, in every order, and nothing for the others", func(ctx SpecContext) {
+		withPolicy, without := 0, 0
+		sequences(append([]string{"policy"}, unsignedAdminNames...), "&", 4, func(query string) {
+			want := "/b"
+			if slices.Contains(strings.Split(query, "&"), "policy") {
+				want += "?policy"
+				withPolicy++
+			} else {
+				without++
+			}
+			rv := newRequestView(rawRequest(ctx, http.MethodGet, "/b?"+query, nil))
+			Expect(canonicalResourceV2(rv, vhost.Names{})).To(Equal(want), "%q", query)
+		})
+		Expect(withPolicy).To(BeNumerically(">", 2000), "queries with policy")
+		Expect(without).To(BeNumerically(">", 4000), "queries without it")
+	})
+
+	DescribeTable("takes a signature over ?policy and refuses one without it, on both routes, for policy",
+		func(ctx SpecContext, query string) {
+			for _, c := range v2SignedOver(ctx, http.MethodGet, "/b", query, "/b?policy") {
+				Expect(verifiesV2(c, &cfg)).To(BeTrue(), "signed over /b?policy, presigned %t", c.presigned)
+			}
+			for _, c := range v2SignedOver(ctx, http.MethodGet, "/b", query, "/b") {
+				Expect(verifiesV2(c, &cfg)).To(BeFalse(), "signed over /b, presigned %t", c.presigned)
+			}
+		},
+		func() []TableEntry {
+			entries := []TableEntry{
+				Entry("alone", "policy"),
+				Entry("with a value", "policy=x"),
+				Entry("with an escape in its name", "key&p%6Flicy"),
+				Entry("behind an argument that is no sub-resource", "uid=u&policy"),
+			}
+			for _, name := range unsignedAdminNames {
+				entries = append(entries,
+					Entry("ahead of "+name, "policy&"+name),
+					Entry("behind "+name, name+"&policy"),
+					Entry("behind "+name+", both with values", name+"=x&policy=y"),
+				)
+			}
+			return entries
+		}(),
+	)
+
+	DescribeTable("fails a signature that names no policy for each query the dispatch reads one from",
+		func(ctx SpecContext, rel denc.Release) {
+			s3Op := func(req *http.Request) string {
+				p, err := s3.ParseRequest(req, s3.Config{}, signingTime)
+				Expect(err).NotTo(HaveOccurred())
+				route, err := s3.Dispatch(p.Req, rel)
+				Expect(err).NotTo(HaveOccurred())
+				return route.Name
+			}
+			adminOp := func(query string) string {
+				q, err := admin.ParseRequest("/admin/bucket", "admin", query)
+				Expect(err).NotTo(HaveOccurred())
+				route, err := admin.Dispatch(http.MethodGet, q, rel)
+				Expect(err).NotTo(HaveOccurred(), "%q", query)
+				return route.Name
+			}
+			for _, name := range unsignedAdminNames {
+				for method, ops := range map[string][2]string{
+					http.MethodGet:    {"list_bucket", "get_bucket_policy"},
+					http.MethodPut:    {"create_bucket", "put_bucket_policy"},
+					http.MethodDelete: {"delete_bucket", "delete_bucket_policy"},
+				} {
+					for _, c := range v2SignedOver(ctx, method, "/b", name, "/b") {
+						Expect(s3Op(c.req)).To(Equal(ops[0]), "%s ?%s, presigned %t", method, name, c.presigned)
+						Expect(verifiesV2(c, &cfg)).To(BeTrue(), "%s ?%s, presigned %t", method, name, c.presigned)
+					}
+					for _, c := range v2SignedOver(ctx, method, "/b", name+"&policy", "/b") {
+						Expect(s3Op(c.req)).To(Equal(ops[1]), "%s ?%s&policy, presigned %t", method, name, c.presigned)
+						Expect(verifiesV2(c, &cfg)).To(BeFalse(), "%s ?%s&policy, presigned %t", method, name, c.presigned)
+					}
+				}
+				if name == "index" {
+					continue // The admin dispatch refuses index beside policy.
+				}
+				Expect(adminOp(name)).To(Equal("get_bucket_info"), "admin ?%s", name)
+				Expect(adminOp(name+"&policy")).To(Equal("get_policy"), "admin ?%s&policy", name)
+				for _, c := range v2SignedOver(ctx, http.MethodGet, "/admin/bucket", name+"&policy", "/admin/bucket") {
+					Expect(verifiesV2(c, &cfg)).To(BeFalse(), "admin ?%s&policy, presigned %t", name, c.presigned)
+				}
+			}
+		},
+		Entry("on Squid", denc.Squid),
+		Entry("on Tentacle", denc.Tentacle),
+	)
 })

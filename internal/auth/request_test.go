@@ -72,10 +72,21 @@ var _ = Describe("requestView", func() {
 		Expect(rv.rawQuery).To(Equal("q"))
 	})
 
-	It("adds only the first admin sub-resource, with an empty value", func(ctx SpecContext) {
-		rv := newRequestView(rawRequest(ctx, http.MethodGet, "/b?quota=x&policy=y", nil))
-		Expect(rv.subres).To(Equal(map[string]string{"quota": ""}))
-	})
+	DescribeTable("files the first admin sub-resource, and policy wherever it stands, with an empty value",
+		func(ctx SpecContext, query string, filed ...string) {
+			want := map[string]string{}
+			for _, name := range filed {
+				want[name] = ""
+			}
+			Expect(newRequestView(rawRequest(ctx, http.MethodGet, "/b?"+query, nil)).subres).To(Equal(want))
+		},
+		Entry("two without policy", "quota=x&key=y", "quota"),
+		Entry("policy alone", "policy=x", "policy"),
+		Entry("policy first", "policy=x&quota=y&key", "policy"),
+		Entry("policy second", "quota=x&policy=y&key", "quota", "policy"),
+		Entry("policy last", "quota=x&key&policy=y", "quota", "policy"),
+		Entry("policy with an escape in its name", "quota&p%6Flicy=y", "quota", "policy"),
+	)
 
 	It("resolves signed-header tokens the way beast's env does", func(ctx SpecContext) {
 		req := rawRequest(ctx, http.MethodPut, "/b/k", map[string][]string{
