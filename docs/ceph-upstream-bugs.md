@@ -12318,6 +12318,17 @@ Every new entry adds its row to this table, in document order.
     lands over the freed parts and answers 200. A placement group of the data
     pool that blocks past the lock's term is enough, when the client gives up
     and aborts meanwhile.
+  - A completion also frees parts under a lock it no longer holds. When a part
+    sent meanwhile cancels its removal of the upload, it queues every part it did
+    not assemble and tries the removal again
+    ([rgw_op.cc:6500-6533](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6500-L6533),
+    [rgw_op.cc:7387-7420](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7387-L7420)).
+    A completion that takes the lapsed lock before that removal lands names those
+    parts, answers 200, and loses their data to the GC. Seen between two
+    gateways on rgw-go's emulator, rgw-go having had the same order. Main's
+    renewal, below, makes this rarer, but its loop still queues without a look at
+    the lock
+    ([rgw_op.cc:8099-8132](https://github.com/ceph/ceph/blob/9ab3b6e7ee1d7120a9ef4e0473a571240624001d/src/rgw/rgw_op.cc#L8099-L8132)).
   - Main renews the lock every half duration and refuses the head write with
     500 InternalError, "This multipart completion is already in progress",
     when a renewal failed (merge c1f7de9e4e6, not an ancestor of v20.2.4;
@@ -12335,7 +12346,9 @@ Every new entry adds its row to this table, in document order.
   checks the lock again after the head write, and removes the head when
   another request ended the upload (`completionHold`,
   `internal/driver/mp_hold.go`; "CompleteMultipartUpload checks its lock
-  again once its head is written").
+  again once its head is written"). It frees a part sent meanwhile only after a
+  removal that asserts the lock, and only if it never had to take that again
+  (`retireUpload`, `internal/driver/mp_complete.go`).
 - **Upstream:** [#75375](https://tracker.ceph.com/issues/75375)
   (Backporting); fixed by
   [ceph/ceph#67696](https://github.com/ceph/ceph/pull/67696).

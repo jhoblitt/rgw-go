@@ -15670,7 +15670,23 @@ does the following.
     earlier uploads by the size of its last, however many there
     are](ceph-upstream-bugs.md#radosgws-completion-queues-a-parts-earlier-uploads-by-the-size-of-its-last-however-many-there-are)").
 
-  Six limits:
+  Seven limits:
+  - A completion that stalls leaks parts, where radosgw's frees them however
+    late it is. The parts' earlier uploads go to the GC until 585 of the
+    default 600 seconds of its lock's term have passed, or seven eighths of a
+    term below two minutes. A part sent since it listed them goes there once
+    the upload is removed by an op that asserts the lock. It is left when the
+    lock lapsed in between, even if the completion took it again: a radosgw that
+    held it meanwhile may have completed the upload with that part, whose data
+    radosgw's order loses (`docs/ceph-upstream-bugs.md`,
+    "[radosgw's CompleteMultipartUpload does not keep its lock past
+    rgw_mp_lock_max_time](ceph-upstream-bugs.md#radosgws-completemultipartupload-does-not-keep-its-lock-past-rgw_mp_lock_max_time)").
+    The completion removes the upload all the same. What is still to be freed is
+    left, too, by a completion, its retry or an abort that stops between the
+    removal and the GC, or that gets no answer to a removal that took effect,
+    which leaves the index entries as well. But for the one that stops, the log
+    names the bucket and the key, says how many uploads of parts are left, and
+    names ten of them by part number and prefix.
   - An earlier upload whose end is not found leaks the stripes it has past the
     count of the part's last upload. Beside a stat that fails and a search that
     runs out of time, that takes one stored neither from its first stripe nor

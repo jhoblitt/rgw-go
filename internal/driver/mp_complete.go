@@ -10,6 +10,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sync/errgroup"
 
@@ -794,9 +795,15 @@ func (s *Store) completeRecordedEntry(ctx context.Context, rec *op.BucketRecord,
 // that keeps failing is logged, as radosgw logs it; the completion stands.
 // released reports that the lock went with the meta object.
 //
-// Nothing goes to the GC once hold may have lapsed (mayFree). That is leaked,
-// and the removal goes on, since a radosgw's abort of an upload left behind frees
-// the object's own parts.
+// Whoever takes the lock once hold lapsed may complete the upload again with the
+// parts sent since, a radosgw above all, which knows no completion record. So
+// those go to the GC only after a removal that asserts hold, where radosgw
+// queues them first, and only if hold never lapsed, as it may have been taken
+// again after such a completion. The history goes there while hold stands
+// (mayFree). What a lapsed hold keeps from the GC is leaked, and logged. The
+// removal then goes on without it, since a radosgw's abort of an upload left
+// behind frees the object's own parts. One whose answer is lost frees nothing,
+// as the upload may stand and be completed again.
 func (s *Store) retireUpload(ctx context.Context, up *op.Upload, hold *completionHold, ms *metaState, cleanup *partCleanup) (released bool) {
 	if cleanup.search == nil {
 		cleanup.search = &earlierSearch{}
@@ -809,13 +816,29 @@ func (s *Store) retireUpload(ctx context.Context, up *op.Upload, hold *completio
 		rec: up.Bucket, key: up.Key, ref: ref, version: ms.version, mtime: ms.mtime,
 		removeObjs: cleanup.removeObjs, accounted: ms.size,
 	}
+	leave := func() {
+		logLeft(ctx, up, cleanup, 0, "the lock on a completed upload lapsed; the parts sent since are leaked")
+		cleanup.uploads, cleanup.earlier = nil, nil
+	}
 	for attempt := range maxMetaDeleteRetries {
 		err := s.deleteMeta(ctx, d)
+		if d.abort && errno(err) == syscall.EBUSY {
+			leave()
+			d.abort = false
+			err = s.deleteMeta(ctx, d)
+		}
 		if err == nil {
+			s.queueRetired(ctx, up, cleanup, uploadGone)
+			return true
+		}
+		if errors.Is(err, radosclient.ErrNotFound) { // whoever ended the upload frees its parts
 			return true
 		}
 		if !errors.Is(err, radosclient.ErrCanceled) || attempt == maxMetaDeleteRetries-1 {
 			slog.ErrorContext(ctx, "failed to remove the multipart meta object", slog.String("oid", ref.oid), slog.Any("error", err))
+			if !errors.Is(err, radosclient.ErrCanceled) {
+				logLeft(ctx, up, cleanup, 0, "a completed upload may still stand; if it was removed, the parts sent since are leaked")
+			}
 			return false
 		}
 		ms2, err := s.readMeta(ctx, ref)
@@ -825,10 +848,16 @@ func (s *Store) retireUpload(ctx context.Context, up *op.Upload, hold *completio
 			}
 			return false
 		}
-		if err := s.cleanupOrphanedParts(ctx, up, hold, cleanup); err != nil {
+		if err := s.cleanupOrphanedParts(ctx, up, ref, cleanup); err != nil {
 			slog.ErrorContext(ctx, "failed to clean up orphaned parts", slog.String("upload", up.ID), slog.Any("error", err))
 		}
+		if hold.lapsed {
+			leave()
+		} else {
+			s.lookEarlier(ctx, up.ID, cleanup)
+		}
 		d.version, d.mtime, d.accounted, d.removeObjs = ms2.version, ms2.mtime, ms2.size, cleanup.removeObjs
+		d.abort, d.cookie = true, hold.cookie
 	}
 	return false
 }
@@ -838,18 +867,12 @@ func (s *Store) retireUpload(ctx context.Context, up *op.Upload, hold *completio
 // v20.2.4
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L3882-L3945):
 // every part the meta object registers whose current prefix c has not handled
-// goes to the GC under the upload id, its stripes and head, with its head's
-// index entry added to c's, and so does its history, all while hold stands
-// (mayFree).
-func (s *Store) cleanupOrphanedParts(ctx context.Context, up *op.Upload, hold *completionHold, c *partCleanup) error {
-	reg, err := s.listAllParts(ctx, hold.ref, up.ID)
+// is retired into c, its stripes and head and its head's index entry, and so is
+// its history. The caller queues them.
+func (s *Store) cleanupOrphanedParts(ctx context.Context, up *op.Upload, ref mpRef, c *partCleanup) error {
+	reg, err := s.listAllParts(ctx, ref, up.ID)
 	if err != nil {
 		return err
 	}
-	if err := s.retireParts(reg.all(), c); err != nil {
-		return err
-	}
-	s.lookEarlier(ctx, up.ID, c)
-	s.queueRetired(ctx, up, c, hold.mayFree)
-	return nil
+	return s.retireParts(reg.all(), c)
 }

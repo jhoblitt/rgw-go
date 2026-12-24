@@ -319,6 +319,7 @@ func (s *Store) otherVersions(ctx context.Context, up *op.Upload, tag []byte, pa
 // cleanup retired, to the GC.
 func (s *Store) retireAborted(ctx context.Context, up *op.Upload, d metaDelete, cleanup *partCleanup) error {
 	if err := s.deleteMeta(ctx, d); err != nil {
+		logUnanswered(ctx, up, cleanup, err)
 		return abortErr(up, err)
 	}
 	s.queueRetired(ctx, up, cleanup, uploadGone)

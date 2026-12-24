@@ -298,10 +298,18 @@ func (s *Store) listAllParts(ctx context.Context, ref mpRef, uploadID string) (r
 // number, processed_prefixes.
 type partCleanup struct {
 	removeObjs []rgw.ObjKey
-	uploads    []meta.Manifest
+	uploads    []partUpload
 	earlier    []*earlierUpload
 	search     *earlierSearch
 	prefixes   map[uint32]map[string]bool
+}
+
+// partUpload is an upload of part num by the manifest the part registered with,
+// which lays out stripes stripes.
+type partUpload struct {
+	num      uint32
+	manifest meta.Manifest
+	stripes  int
 }
 
 // seen reports that prefix was handled for part already, marking it handled.
@@ -368,10 +376,11 @@ func (s *Store) stripesOf(m meta.Manifest, prefix string) (chain []rgw.GCObj, he
 // its index entry").
 func (s *Store) retirePart(p meta.UploadPartInfo, c *partCleanup) error {
 	if m := p.Manifest; m.ObjSize == 0 && !m.ExplicitObjs && m.Prefix != "" {
-		if _, _, err := s.stripesOf(m, m.Prefix); err != nil {
+		chain, _, err := s.stripesOf(m, m.Prefix)
+		if err != nil {
 			return err
 		}
-		c.uploads = append(c.uploads, m)
+		c.uploads = append(c.uploads, partUpload{num: p.Num, manifest: m, stripes: len(chain)})
 	}
 	return s.retireEarlier(p, c)
 }
@@ -434,11 +443,11 @@ func (s *Store) retireCurrentPart(p meta.UploadPartInfo, c *partCleanup) error {
 	if partManifestEmpty(p.Manifest) || prefix == "" || c.seen(p.Num, prefix) {
 		return nil
 	}
-	_, headKey, err := s.stripesOf(p.Manifest, prefix)
+	chain, headKey, err := s.stripesOf(p.Manifest, prefix)
 	if err != nil {
 		return err
 	}
-	c.uploads = append(c.uploads, p.Manifest)
+	c.uploads = append(c.uploads, partUpload{num: p.Num, manifest: p.Manifest, stripes: len(chain)})
 	if headKey != "" {
 		c.removeObjs = append(c.removeObjs, rgw.ObjKey{Name: headKey})
 	}
@@ -1097,6 +1106,7 @@ func (s *Store) retireStanding(ctx context.Context, up *op.Upload, hold *complet
 		if err == nil {
 			s.queueRetired(ctx, up, &cleanup, uploadGone)
 		}
+		logUnanswered(ctx, up, &cleanup, err)
 		if errors.Is(err, radosclient.ErrCanceled) && attempt < maxMetaDeleteRetries {
 			if ms, err = s.readMeta(ctx, ref); err == nil {
 				continue
@@ -1125,8 +1135,9 @@ type metaDelete struct {
 	// accounted is what the quota cache drops with the object: the meta
 	// object's own size for a completion, the parts' total for an abort.
 	accounted uint64
-	// abort makes the removal an abort's, or that of a completion that found
-	// the upload completed (retireStanding), which must leave the upload whole
+	// abort makes the removal an abort's, that of a completion that found the
+	// upload completed (retireStanding), or that of one that frees parts sent
+	// since it listed them (retireUpload), which must leave the upload whole
 	// whenever it does not remove it: the op first asserts the
 	// RGWCompleteMultipart lock this client holds under cookie, so the OSD
 	// fails it with EBUSY, however late it runs, once that hold lapsed or
@@ -1145,7 +1156,7 @@ type metaDelete struct {
 	// delete_obj returns -ENOENT before it
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rados.cc#L5979-L5984).
 	abort bool
-	// cookie is the abort's lock cookie, which the assertion names.
+	// cookie is the lock cookie the assertion names.
 	cookie string
 	// deadline bounds the wait for the removal's reply; zero waits as long as
 	// the op takes. A removal past it is answered as one that timed out.

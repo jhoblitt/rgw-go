@@ -31,6 +31,9 @@ type completionHold struct {
 	// renewed is the gateway's time just before the hold was last taken or
 	// renewed.
 	renewed time.Time
+	// lapsed says that check found the lock lapsed, though the completion holds
+	// it again: another may have completed the upload in between, and left it.
+	lapsed bool
 }
 
 // left is how much of the lock's term the hold has at least, by both of the
@@ -150,7 +153,7 @@ func (h *completionHold) ask(ctx context.Context) error {
 	lock.AssertLocked(r, completeLockName, lock.TypeExclusive, h.cookie, "", h.s.release)
 	_, err := h.ref.pool.Read(ctx, h.ref.oid, r, radosclient.OpFlagNone)
 	if errno(err) == syscall.EBUSY {
-		h.renewed = h.s.now()
+		h.lapsed, h.renewed = true, h.s.now()
 		w := radosclient.NewWriteOp()
 		w.AssertExists()
 		w.CmpXattr(attrMPCompletionTag, radosclient.CmpEQ, []byte(h.tag+"\x00"))

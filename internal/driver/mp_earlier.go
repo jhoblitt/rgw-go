@@ -96,6 +96,9 @@ type earlierUpload struct {
 	err error
 }
 
+// count is how many stripes e is retired by.
+func (e *earlierUpload) count() uint64 { return cmp.Or(e.stripes, e.part.stripes) }
+
 // manifest is the manifest of e's part with n stripes.
 func (e *earlierUpload) manifest(n uint64) meta.Manifest {
 	m := e.part.last
@@ -169,12 +172,12 @@ func (s *Store) retired(ctx context.Context, c *partCleanup) iter.Seq[rgw.GCObj]
 			return true
 		}
 		for i := range c.uploads {
-			if m := c.uploads[i]; !each(m, m.Prefix) {
+			if m := c.uploads[i].manifest; !each(m, m.Prefix) {
 				return
 			}
 		}
 		for _, e := range c.earlier {
-			if !each(e.manifest(cmp.Or(e.stripes, e.part.stripes)), e.prefix) {
+			if !each(e.manifest(e.count()), e.prefix) {
 				return
 			}
 		}
@@ -302,10 +305,59 @@ func (s *Store) stripeStands(ctx context.Context, q *earlierSearch, e *earlierUp
 // the upload id, while may allows it, and drops them from c. What may refuses is
 // left, and logged.
 func (s *Store) queueRetired(ctx context.Context, up *op.Upload, c *partCleanup, may func() bool) {
-	if !s.enqueueGCWhile(ctx, s.retired(ctx, c), up.ID, may) {
-		slog.ErrorContext(ctx, "the lock on a completed upload may have lapsed; what it had yet to free is leaked", slog.String("upload", up.ID))
+	if sent, all := s.enqueueGCWhile(ctx, s.retired(ctx, c), up.ID, may); !all {
+		logLeft(ctx, up, c, sent, "the lock on a completed upload may have lapsed; what it had yet to free is leaked")
 	}
 	c.uploads, c.earlier = nil, nil
+}
+
+// logUnanswered is logLeft for a request whose removal of the upload failed with
+// err, if that says that no answer came: nothing of c is queued, and the upload
+// may be gone.
+func logUnanswered(ctx context.Context, up *op.Upload, c *partCleanup, err error) {
+	if errors.Is(err, op.ErrRequestTimedOut) {
+		logLeft(ctx, up, c, 0, "the removal of the upload was not answered; if it took effect, they are leaked")
+	}
+}
+
+// partsLogged is how many uploads of parts a line of logLeft names. A name has
+// up to a key's 1024 bytes.
+const partsLogged = 10
+
+// leftPart is an upload of a part as logLeft names it: its objects are the
+// bucket marker's __multipart_<Prefix>.<Part> and __shadow_<Prefix>.<Part>_<n>.
+type leftPart struct {
+	Part   uint32
+	Prefix string
+}
+
+// logLeft logs why the uploads retired into c stay stored, and names them, all
+// but those the first sent of its stripes are. Once the upload and their index
+// entries are gone only a search for orphans finds them otherwise, as a part sent
+// again has a random prefix.
+func logLeft(ctx context.Context, up *op.Upload, c *partCleanup, sent int, why string) {
+	count, parts := 0, make([]leftPart, 0, partsLogged)
+	add := func(num uint32, prefix string, stripes int) {
+		if sent -= stripes; sent >= 0 {
+			return
+		}
+		count++
+		if count <= partsLogged {
+			parts = append(parts, leftPart{Part: num, Prefix: prefix})
+		}
+	}
+	for i := range c.uploads {
+		add(c.uploads[i].num, c.uploads[i].manifest.Prefix, c.uploads[i].stripes)
+	}
+	for _, e := range c.earlier {
+		add(e.part.num, e.prefix, int(e.count())) //nolint:gosec // a part's stripes
+	}
+	if count == 0 {
+		return
+	}
+	slog.ErrorContext(ctx, "uploads of parts are left stored", slog.String("why", why),
+		slog.String("bucket", up.Bucket.Info.Bucket.Name), slog.String("key", up.Key.Name), slog.String("upload", up.ID),
+		slog.Int("count", count), slog.Any("parts", parts))
 }
 
 // uploadGone is queueRetired's may for a request that has removed the upload by

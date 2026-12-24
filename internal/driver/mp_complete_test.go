@@ -513,7 +513,7 @@ var _ = Describe("Complete", func() {
 		Expect(res.Size).To(BeEquivalentTo(10<<20), "part 3 is not part of the object")
 		Expect(c.Object(extraPoolName, "", mOID)).To(BeNil(), "the second removal succeeded")
 		Expect(execMethods(c.WritesTo(extraPoolName, "", mOID))).To(HaveExactElements(
-			"lock", "lock", "mp_upload_part_info_update", "inc", "obj_remove", "check_conds", "obj_remove", "check_conds"), "the lock, its renewal, part 3, two removals")
+			"lock", "lock", "mp_upload_part_info_update", "inc", "obj_remove", "check_conds", "assert_locked", "obj_remove", "check_conds"), "the lock, its renewal, part 3, two removals, the second under the lock")
 		for n := 1; n <= 3; n++ {
 			_, ok := c.Entry(rookIndexPool, "", shard, partEntry(up, n))
 			Expect(ok).To(BeFalse(), "part %d", n)
