@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -169,41 +170,56 @@ func (r *runner) run(ctx context.Context) (err error) {
 	case errors.Is(specs, errStopped):
 		return fmt.Errorf("%w; what the specs report says nothing of rgw-go. The cluster is %s (%s)", specs, r.site.Name, r.site.remedy(r.release))
 	}
-	return errors.Join(r.verdict(ctx, c, specs), r.record(ctx, c, start))
+	return errors.Join(r.verdict(ctx, func(ctx context.Context) error { return c.check(ctx).err() }, pkgs, specs), r.record(ctx, c, start))
 }
 
 // verdict says what the specs' outcome means, which on a failure takes the
 // health check again.
-func (r *runner) verdict(ctx context.Context, c *cluster, specs error) error {
+func (r *runner) verdict(ctx context.Context, check func(context.Context) error, pkgs []string, specs error) error {
 	suites, err := specrun.ReadReport(filepath.Join(r.out, specrun.ReportFile), r.root)
 	if err != nil {
 		return errors.Join(specs, err)
 	}
-	passed, failed := tally(suites)
-	if specs == nil && len(failed) == 0 {
+	passed, faults, err := r.tally(suites, pkgs)
+	if err != nil {
+		return errors.Join(specs, err)
+	}
+	if specs == nil && len(faults) == 0 {
 		if passed == 0 {
 			return fmt.Errorf("%w: the filter %q and the focus %q leave none", errNoSpecs, checkrun.Filter(r.release), r.focus)
 		}
 		fmt.Fprintf(r.stdout, "check-cluster: %d specs passed on %s, Ceph %s\n", passed, r.site.Name, r.site.Version)
 		return nil
 	}
-	for _, f := range failed {
-		fmt.Fprintf(r.stdout, "failed: %s\n", f)
+	for _, f := range faults {
+		fmt.Fprintln(r.stdout, f)
 	}
-	if err := c.check(ctx).err(); err != nil {
+	if err := check(ctx); err != nil {
 		return fmt.Errorf("the cluster broke: %s passed its health check before the specs and fails it now, so their failures say nothing of rgw-go (%s): %w",
 			r.site.Name, r.site.remedy(r.release), err)
 	}
-	return fmt.Errorf("the specs failed: %d of them, and the cluster %s is sound: %w", len(failed), r.site.Name, specs)
+	return errors.Join(fmt.Errorf("not every spec passed: %d failures, and the cluster %s is sound", len(faults), r.site.Name), specs)
 }
 
-// tally counts the specs that passed, and names those that did not and every
-// failure outside a spec.
-func tally(suites []specrun.Suite) (passed int, failed []string) {
+// tally counts the specs that passed, and has a line for each spec the run
+// picked that did not, for each failure outside a spec, and for each of pkgs
+// that no suite is of.
+func (r *runner) tally(suites []specrun.Suite, pkgs []string) (passed int, faults []string, err error) {
+	filter, err := types.ParseLabelFilter(checkrun.Filter(r.release))
+	if err != nil {
+		return 0, nil, fmt.Errorf("the label filter: %w", err)
+	}
+	focus, err := regexp.Compile(r.focus)
+	if err != nil {
+		return 0, nil, fmt.Errorf("the focus: %w", err)
+	}
+	fault := func(format string, a ...any) { faults = append(faults, fmt.Sprintf(format, a...)) }
+	ran := map[string]bool{}
 	for i := range suites {
 		s := &suites[i]
+		ran[s.Package] = true
 		for _, f := range s.Faults {
-			failed = append(failed, s.Package+": "+f)
+			fault("failed: %s: %s", s.Package, f)
 		}
 		for i := range s.Results {
 			res := &s.Results[i]
@@ -211,11 +227,22 @@ func tally(suites []specrun.Suite) (passed int, failed []string) {
 			case res.State.Is(types.SpecStatePassed):
 				passed++
 			case res.State.Is(types.SpecStateFailureStates):
-				failed = append(failed, res.String())
+				fault("failed: %s", res)
+			case res.State.Is(types.SpecStateSkipped) && res.Message != "":
+				// Ginkgo reports the specs that the filter and the focus leave
+				// out as skipped too, without a message.
+				fault("skipped itself: %s: %s", res, res.Message)
+			case res.State.Is(types.SpecStatePending) && filter(res.Labels) && focus.MatchString(res.Text):
+				fault("pending: %s", res)
 			}
 		}
 	}
-	return passed, failed
+	for _, p := range pkgs {
+		if !ran[p] {
+			fault("no suite ran: %s: either it calls no RunSpecs, or a spec ended its process", p)
+		}
+	}
+	return passed, faults, nil
 }
 
 // record writes the run's record beside Ginkgo's report, with the writes Ceph
@@ -235,7 +262,8 @@ func (r *runner) record(ctx context.Context, c *cluster, start time.Time) error 
 		counted, cancel := context.WithTimeoutCause(ctx, writesLimit, fmt.Errorf("no write to %s was counted", strings.Join(checkrun.Pools(r.name), " or ")))
 		defer cancel()
 		for {
-			if rec.Writes, err = c.writes(counted, r.name); err != nil || rec.Writes > 0 {
+			// The specs of a narrowed run may only read.
+			if rec.Writes, err = c.writes(counted, r.name); err != nil || rec.Writes > 0 || r.focus != "" || len(r.patterns) > 0 {
 				return err
 			}
 			select {

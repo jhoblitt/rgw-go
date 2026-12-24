@@ -109,7 +109,7 @@ type Record struct {
 	FSID        string `json:"fsid"`
 	CephVersion string `json:"ceph_version"`
 	// Writes counts the write operations the run's pools took, as Ceph
-	// counts them.
+	// counts them. Ceph may not have heard of a narrowed run's yet.
 	Writes int64 `json:"writes"`
 	Procs  int   `json:"procs"`
 	// Packages and Focus narrow the run; a full run has neither.

@@ -211,8 +211,9 @@ has to be replaced, as the message says.
 
 `make check-cluster` uses the shared cluster when the checkout is attached to
 it, else the checkout's own (`make cluster-up`), or the one `RGW_GO_CLUSTER`
-names. Without one it fails; it never skips a spec and reads no other
-`ceph.conf`. A cluster runs sixteen spec processes at once, and runs wait
+names. Without one it fails, and it reads no other `ceph.conf`. It fails too
+when a spec it picked skips itself or is pending, and when a package it picked
+runs no suite. A cluster runs sixteen spec processes at once, and runs wait
 for them in the order they came. A run that fails says which it was: the cluster
 broke, or the specs failed on a sound one.
 

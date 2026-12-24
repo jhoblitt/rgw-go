@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/jhoblitt/rgw-go/internal/testutil/checkrun"
@@ -67,6 +68,15 @@ func Build(ctx context.Context, root, tags string, patterns ...string) error {
 func Built(ctx context.Context, root, tags, out, name string, pkgs ...string) (specs []string, remove func() error, err error) {
 	b, err := checkout{root: root, tags: tags}.built(ctx, out, name, pkgs)
 	return b.specs, b.remove, err
+}
+
+// Verdict judges the report in out of a run on Squid, of packages under root,
+// with check for the health check.
+func Verdict(ctx context.Context, root, out, focus string, check func(context.Context) error, pkgs []string, specs error) (said string, err error) {
+	var stdout strings.Builder
+	r := runner{release: "squid", focus: focus, root: root, stdout: &stdout, out: out, site: site{Name: "c", Version: "19.2.7"}}
+	err = r.verdict(ctx, check, pkgs, specs)
+	return stdout.String(), err
 }
 
 // Remedy is what a run says of a broken cluster of this name.
