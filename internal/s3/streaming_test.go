@@ -5,8 +5,6 @@ import (
 	"context"
 	"io"
 	"net/http"
-	"net/http/httptest"
-	"strings"
 	"sync"
 	"time"
 
@@ -36,28 +34,6 @@ func (b blockingDeletes) DeleteObject(ctx context.Context, rec *op.BucketRecord,
 		}
 	}
 	return b.ObjectStore.DeleteObject(ctx, rec, key, p)
-}
-
-// serveWorld serves w as alice behind a real HTTP server, so that a spec
-// sees the framing a client sees.
-func serveWorld(w *writeWorld) *httptest.Server {
-	srv := httptest.NewServer(s3.NewHandler(w.env, authAs(w.alice), testConfig(s3.Config{})))
-	DeferCleanup(srv.Close)
-	return srv
-}
-
-// doRequest sends method, path and body to srv; hdr alternates header names
-// and values. The response comes back unread.
-func doRequest(ctx context.Context, srv *httptest.Server, method, path, body string, hdr ...string) *http.Response {
-	GinkgoHelper()
-	req, err := http.NewRequestWithContext(ctx, method, srv.URL+path, strings.NewReader(body))
-	Expect(err).NotTo(HaveOccurred())
-	for i := 0; i+1 < len(hdr); i += 2 {
-		req.Header.Set(hdr[i], hdr[i+1])
-	}
-	resp, err := srv.Client().Do(req)
-	Expect(err).NotTo(HaveOccurred())
-	return resp
 }
 
 var _ = Describe("streamed responses", func() {

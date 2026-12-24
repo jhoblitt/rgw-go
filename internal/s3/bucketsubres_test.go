@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -14,19 +16,20 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/s3"
 	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 	"github.com/jhoblitt/rgw-go/internal/xmltext"
 )
 
 const allowAll = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::plain/*"}]}`
 
-var _ = Describe("bucket policy and tagging routes", func() {
+var _ = Describe("bucket policy and tagging routes", cephtest.CheckCluster, func() {
 	var w *subresWorld
-	BeforeEach(func(ctx SpecContext) { w = newSubresWorld(ctx, denc.Squid) })
+	BeforeEach(func(ctx SpecContext) { w = newSubresWorld(ctx, cephlink.Release()) })
 
 	// expectEmpty checks rec is status with no body and no type. Its every
 	// status is a 204, which carries no length from either gateway, whatever
@@ -64,7 +67,7 @@ var _ = Describe("bucket policy and tagging routes", func() {
 		It("answers a policy that does not parse 400 InvalidArgument with the parser's message", func(ctx SpecContext) {
 			const bad = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:NoSuchAction","Resource":"*"}]}`
 			tenant := ""
-			_, perr := policy.Parse(bad, policy.ParseOptions{Tenant: &tenant, Release: denc.Squid})
+			_, perr := policy.Parse(bad, policy.ParseOptions{Tenant: &tenant, Release: cephlink.Release()})
 			pe, ok := errors.AsType[*policy.ParseError](perr)
 			Expect(ok).To(BeTrue(), "%v", perr)
 			rec := w.send(w.alice, http.MethodPut, "/plain?policy", bad)

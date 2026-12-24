@@ -18,11 +18,6 @@ import (
 
 const deleteResultOpen = `<?xml version="1.0" encoding="UTF-8"?><DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`
 
-// deleteDoc is a Delete document of objects, each an Object's inner XML.
-func deleteDoc(objects ...string) string {
-	return "<Delete><Object>" + strings.Join(objects, "</Object><Object>") + "</Object></Delete>"
-}
-
 // expectStatusLine checks rec is status alone, as send_status sends it: none
 // of end_header's headers and no document
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_s3.cc#L4247-L4255).

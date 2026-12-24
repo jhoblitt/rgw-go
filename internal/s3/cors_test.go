@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -25,11 +27,11 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
 	"github.com/jhoblitt/rgw-go/internal/cors"
 	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // setCORSDoc is test_set_cors's configuration as boto3 sends it, which is
@@ -44,9 +46,9 @@ func corsRulesDoc(n int) string {
 	return `<CORSConfiguration>` + strings.Repeat(rule, n) + `</CORSConfiguration>`
 }
 
-var _ = Describe("bucket CORS configuration routes", func() {
+var _ = Describe("bucket CORS configuration routes", cephtest.CheckCluster, func() {
 	var w *subresWorld
-	BeforeEach(func(ctx SpecContext) { w = newSubresWorld(ctx, denc.Squid) })
+	BeforeEach(func(ctx SpecContext) { w = newSubresWorld(ctx, cephlink.Release()) })
 
 	bucket := func(ctx context.Context) *op.BucketRecord {
 		GinkgoHelper()
@@ -94,12 +96,6 @@ var _ = Describe("bucket CORS configuration routes", func() {
 		Expect(rec.Code).To(Equal(status), rec.Body.String())
 		Expect(rec.Body.String()).To(ContainSubstring("<Code>"+code+"</Code><Message>"+message+"</Message>"), rec.Body.String())
 	}
-
-	It("binds the three configuration routes at bucket scope and the preflight at bucket and object scope", storeless.Spec, func() {
-		h := newHandler(w.store, s3.AnonymousOnly{}, s3.Config{})
-		Expect(s3.BoundRoutesForTest(h)).To(ContainElements(
-			"bucket/get_cors", "bucket/put_cors", "bucket/delete_cors", "bucket/options_cors", "object/options_cors"))
-	})
 
 	It("answers test_set_cors's requests: 404, a 200 that stores the configuration, the document stored, a 204 that removes it, 404",
 		func(ctx SpecContext) {
@@ -303,7 +299,7 @@ type preflightKey struct {
 // configuration is preflightCORS, served by the real handler and
 // authenticator, with a key of each kind of user.
 type preflightWorld struct {
-	store *memstore.Store
+	store testStore
 	h     *s3.Handler
 	keys  []preflightKey
 }
@@ -313,7 +309,7 @@ const preflightAccount = "RGW12345678901234567"
 
 func newPreflightWorld(ctx context.Context, rel denc.Release) *preflightWorld {
 	GinkgoHelper()
-	store := memstore.New(memstore.Config{Release: rel, Now: func() time.Time { return unverifiedNow }})
+	store := newStore(ctx, storeConfig{Release: rel, Now: at(unverifiedNow)})
 	add := func(tenant, id string, set func(*meta.UserInfo)) meta.UserInfo {
 		u := meta.NewUserInfo()
 		u.UserID = meta.UserID{Tenant: tenant, ID: id}
@@ -446,26 +442,25 @@ func presignV2(key, secret, method, resource string) string {
 // A preflight is granted on its key's id alone, so its answer must be an
 // anonymous preflight's for every key that resolves, or it tells whoever
 // holds a key's id something of the key's user.
-var _ = Describe("the CORS preflight route", func() {
+var _ = Describe("the CORS preflight route", cephtest.CheckCluster, func() {
 	DescribeTable("answers a forged preflight as an anonymous one, status, headers, body and usage, for every key that resolves",
 		func(ctx SpecContext, target string, prepare func(context.Context, *preflightWorld), status int, edits ...func(*http.Request)) {
 			captureErrors()
-			for _, rel := range both {
-				w := newPreflightWorld(ctx, rel)
-				if prepare != nil {
-					prepare(ctx, w)
-				}
-				want := w.serve(preflightRequest(ctx, target), edits...)
-				Expect(want.Status).To(Equal(status), "%s, anonymous: %s", releaseName(rel), want.Body)
-				Expect(want.Header).NotTo(haveHeaderAnyCase("x-amz-request-charged"), "%s, anonymous", releaseName(rel))
-				for _, k := range w.keys {
-					for _, f := range forgedPreflightsBy(k.id) {
-						got := w.serve(f.build(ctx, target, edits...))
-						Expect(got).To(Equal(want), "%s, %s key, %s", releaseName(rel), k.kind, f.name)
-						for _, e := range got.Usage {
-							Expect([]meta.Owner{e.Owner, e.Payer}).NotTo(ContainElement(k.owner),
-								"%s, %s key, %s: usage charged to the key's user", releaseName(rel), k.kind, f.name)
-						}
+			rel := cephlink.Release()
+			w := newPreflightWorld(ctx, rel)
+			if prepare != nil {
+				prepare(ctx, w)
+			}
+			want := w.serve(preflightRequest(ctx, target), edits...)
+			Expect(want.Status).To(Equal(status), "%s, anonymous: %s", releaseName(rel), want.Body)
+			Expect(want.Header).NotTo(haveHeaderAnyCase("x-amz-request-charged"), "%s, anonymous", releaseName(rel))
+			for _, k := range w.keys {
+				for _, f := range forgedPreflightsBy(k.id) {
+					got := w.serve(f.build(ctx, target, edits...))
+					Expect(got).To(Equal(want), "%s, %s key, %s", releaseName(rel), k.kind, f.name)
+					for _, e := range got.Usage {
+						Expect([]meta.Owner{e.Owner, e.Payer}).NotTo(ContainElement(k.owner),
+							"%s, %s key, %s: usage charged to the key's user", releaseName(rel), k.kind, f.name)
 					}
 				}
 			}
@@ -521,7 +516,7 @@ var _ = Describe("the CORS preflight route", func() {
 	)
 
 	It("sends the Origin as sent, with the rule's headers, on a request a rule allows", func(ctx SpecContext) {
-		w := newPreflightWorld(ctx, denc.Squid)
+		w := newPreflightWorld(ctx, cephlink.Release())
 		got := w.serve(preflightRequest(ctx, "/plain/k?x=1"), fromApp, setHeader("Access-Control-Request-Method", "PUT"),
 			setHeader("Access-Control-Request-Headers", "X-Amz-Date, x-amz-meta-a"))
 		Expect(got.Status).To(Equal(http.StatusOK), got.Body)
@@ -540,24 +535,23 @@ var _ = Describe("the CORS preflight route", func() {
 
 	It("refuses a preflight without an Access-Control-Request-Method 400 InvalidArgument, a signed one before its key is looked up",
 		func(ctx SpecContext) {
-			for _, rel := range both {
-				w := newPreflightWorld(ctx, rel)
-				anonymous := w.serve(preflightRequest(ctx, "/:plain?x=1"), fromApp, dropHeader("Access-Control-Request-Method"))
-				Expect(anonymous.Status).To(Equal(http.StatusBadRequest), anonymous.Body)
-				Expect(anonymous.Body).To(ContainSubstring("<Code>InvalidArgument</Code>"))
-				Expect(anonymous.Body).To(ContainSubstring("<BucketName>plain</BucketName>"), "the op's refusal, rgw_op.cc:6189-6194 at v19.2.7")
-				for _, f := range forgedPreflightsBy("AKNOBODY") {
-					want := w.serve(f.build(ctx, "/:plain?x=1", fromApp, dropHeader("Access-Control-Request-Method")))
-					Expect(want.Status).To(Equal(http.StatusBadRequest), "%s: %s", f.name, want.Body)
-					Expect(want.Body).NotTo(ContainSubstring("<BucketName>"), "%s: refused before postauth_init names the bucket", f.name)
-					for _, k := range w.keys {
-						for _, g := range forgedPreflightsBy(k.id) {
-							if g.name != f.name {
-								continue
-							}
-							got := w.serve(g.build(ctx, "/:plain?x=1", fromApp, dropHeader("Access-Control-Request-Method")))
-							Expect(got).To(Equal(want), "%s, %s key, %s", releaseName(rel), k.kind, g.name)
+			rel := cephlink.Release()
+			w := newPreflightWorld(ctx, rel)
+			anonymous := w.serve(preflightRequest(ctx, "/:plain?x=1"), fromApp, dropHeader("Access-Control-Request-Method"))
+			Expect(anonymous.Status).To(Equal(http.StatusBadRequest), anonymous.Body)
+			Expect(anonymous.Body).To(ContainSubstring("<Code>InvalidArgument</Code>"))
+			Expect(anonymous.Body).To(ContainSubstring("<BucketName>plain</BucketName>"), "the op's refusal, rgw_op.cc:6189-6194 at v19.2.7")
+			for _, f := range forgedPreflightsBy("AKNOBODY") {
+				want := w.serve(f.build(ctx, "/:plain?x=1", fromApp, dropHeader("Access-Control-Request-Method")))
+				Expect(want.Status).To(Equal(http.StatusBadRequest), "%s: %s", f.name, want.Body)
+				Expect(want.Body).NotTo(ContainSubstring("<BucketName>"), "%s: refused before postauth_init names the bucket", f.name)
+				for _, k := range w.keys {
+					for _, g := range forgedPreflightsBy(k.id) {
+						if g.name != f.name {
+							continue
 						}
+						got := w.serve(g.build(ctx, "/:plain?x=1", fromApp, dropHeader("Access-Control-Request-Method")))
+						Expect(got).To(Equal(want), "%s, %s key, %s", releaseName(rel), k.kind, g.name)
 					}
 				}
 			}
@@ -567,29 +561,28 @@ var _ = Describe("the CORS preflight route", func() {
 	// user's page names its bucket without the tenant.
 	It("resolves a forged preflight's bucket under its key user's tenant, as an anonymous preflight of the name under that tenant",
 		func(ctx SpecContext) {
-			for _, rel := range both {
-				w := newPreflightWorld(ctx, rel)
-				other := &cors.Configuration{Rules: []cors.Rule{
-					{ID: "other", MaxAge: 30, Methods: cors.MethodGet, AllowedOrigins: []string{"https://other.example"}},
-				}}
-				w.createBucket(ctx, "t", "plain", meta.UserOwner(meta.UserID{Tenant: "t", ID: "towner"}), other)
-				fromOther := setHeader("Origin", "https://other.example")
-				tenanted := w.serve(preflightRequest(ctx, "/t:plain/k?x=1"), fromOther)
-				Expect(tenanted.Status).To(Equal(http.StatusOK), "%s: %s", releaseName(rel), tenanted.Body)
-				Expect(exactHeader(tenanted.Header, "Access-Control-Max-Age")).To(Equal("30"), "t:plain's rule")
-				untenanted := w.serve(preflightRequest(ctx, "/plain/k?x=1"), fromOther)
-				Expect(untenanted.Status).To(Equal(http.StatusForbidden), "%s: no rule of the default tenant's plain allows the origin", releaseName(rel))
-				for _, f := range forgedPreflightsBy("AKTENANTED") {
-					got := w.serve(f.build(ctx, "/plain/k?x=1", fromOther))
-					Expect(got).To(Equal(tenanted), "%s, %s: rgw_rest_s3.cc:4995-4998 and rgw_bucket.cc:127-130 at v19.2.7", releaseName(rel), f.name)
-					Expect(got).NotTo(Equal(untenanted), "%s, %s", releaseName(rel), f.name)
-				}
+			rel := cephlink.Release()
+			w := newPreflightWorld(ctx, rel)
+			other := &cors.Configuration{Rules: []cors.Rule{
+				{ID: "other", MaxAge: 30, Methods: cors.MethodGet, AllowedOrigins: []string{"https://other.example"}},
+			}}
+			w.createBucket(ctx, "t", "plain", meta.UserOwner(meta.UserID{Tenant: "t", ID: "towner"}), other)
+			fromOther := setHeader("Origin", "https://other.example")
+			tenanted := w.serve(preflightRequest(ctx, "/t:plain/k?x=1"), fromOther)
+			Expect(tenanted.Status).To(Equal(http.StatusOK), "%s: %s", releaseName(rel), tenanted.Body)
+			Expect(exactHeader(tenanted.Header, "Access-Control-Max-Age")).To(Equal("30"), "t:plain's rule")
+			untenanted := w.serve(preflightRequest(ctx, "/plain/k?x=1"), fromOther)
+			Expect(untenanted.Status).To(Equal(http.StatusForbidden), "%s: no rule of the default tenant's plain allows the origin", releaseName(rel))
+			for _, f := range forgedPreflightsBy("AKTENANTED") {
+				got := w.serve(f.build(ctx, "/plain/k?x=1", fromOther))
+				Expect(got).To(Equal(tenanted), "%s, %s: rgw_rest_s3.cc:4995-4998 and rgw_bucket.cc:127-130 at v19.2.7", releaseName(rel), f.name)
+				Expect(got).NotTo(Equal(untenanted), "%s, %s", releaseName(rel), f.name)
 			}
 		})
 
 	It("sends the Origin as sent on a rule that allows every origin, with an Authorization header and without one",
 		func(ctx SpecContext) {
-			w := newPreflightWorld(ctx, denc.Squid)
+			w := newPreflightWorld(ctx, cephlink.Release())
 			anyone := &cors.Configuration{Rules: []cors.Rule{
 				{MaxAge: 600, Methods: cors.MethodGet, AllowedOrigins: []string{"*"}, ExposeHeaders: []string{"ETag"}},
 			}}
@@ -622,45 +615,44 @@ var _ = Describe("the CORS preflight route", func() {
 	// request's own method.
 	DescribeTable("answers test_cors_presigned's preflights of a presigned URL",
 		func(ctx SpecContext, tenant, owner, method string, signedACL, v2 bool) {
-			for _, rel := range both {
-				w := newPreflightWorld(ctx, rel)
-				key, secret := "AK"+strings.ToUpper(owner), "secret-"+owner
-				const bucketName = "presigned"
-				Expect(w.store.CreateBucket(ctx, op.CreateBucketParams{
-					Tenant: tenant, Name: bucketName, Owner: meta.UserOwner(meta.UserID{Tenant: tenant, ID: owner}),
-					Placement: meta.PlacementRule{Name: "default-placement"},
-					Attrs:     map[string][]byte{meta.AttrACL: encodeACL(acl.DefaultPolicy(meta.UserOwner(meta.UserID{Tenant: tenant, ID: owner}), ""))},
-				})).Error().NotTo(HaveOccurred())
+			rel := cephlink.Release()
+			w := newPreflightWorld(ctx, rel)
+			key, secret := "AK"+strings.ToUpper(owner), "secret-"+owner
+			const bucketName = "presigned"
+			Expect(w.store.CreateBucket(ctx, op.CreateBucketParams{
+				Tenant: tenant, Name: bucketName, Owner: meta.UserOwner(meta.UserID{Tenant: tenant, ID: owner}),
+				Placement: meta.PlacementRule{Name: "default-placement"},
+				Attrs:     map[string][]byte{meta.AttrACL: encodeACL(acl.DefaultPolicy(meta.UserOwner(meta.UserID{Tenant: tenant, ID: owner}), ""))},
+			})).Error().NotTo(HaveOccurred())
 
-				var target string
-				if v2 {
-					target = "/" + bucketName + "/foo?" + presignV2(key, secret, method, "/"+bucketName+"/foo")
-				} else {
-					req := httptest.NewRequestWithContext(ctx, method, "http://s3.example.com/"+bucketName+"/foo?X-Amz-Expires=100000", nil)
-					if signedACL {
-						req.Header.Set("X-Amz-Acl", "private")
-					}
-					u, _, err := v4.NewSigner().PresignHTTP(ctx, aws.Credentials{AccessKeyID: key, SecretAccessKey: secret}, req,
-						"UNSIGNED-PAYLOAD", "s3", "us-east-1", unverifiedNow)
-					Expect(err).NotTo(HaveOccurred())
-					parsed, err := url.Parse(u)
-					Expect(err).NotTo(HaveOccurred())
-					target = parsed.RequestURI()
+			var target string
+			if v2 {
+				target = "/" + bucketName + "/foo?" + presignV2(key, secret, method, "/"+bucketName+"/foo")
+			} else {
+				req := httptest.NewRequestWithContext(ctx, method, "http://s3.example.com/"+bucketName+"/foo?X-Amz-Expires=100000", nil)
+				if signedACL {
+					req.Header.Set("X-Amz-Acl", "private")
 				}
-
-				bare := w.serve(preflightRequest(ctx, target), dropHeader("Origin"), dropHeader("Access-Control-Request-Method"))
-				Expect(bare.Status).To(Equal(http.StatusBadRequest), "%s, before a configuration: %s", releaseName(rel), bare.Body)
-
-				doc := `<CORSConfiguration><CORSRule><AllowedMethod>` + method + `</AllowedMethod>` +
-					`<AllowedOrigin>example</AllowedOrigin></CORSRule></CORSConfiguration>`
-				stored := w.serve(signedCORSPut(ctx, key, secret, bucketName, doc))
-				Expect(stored.Status).To(Equal(http.StatusOK), "%s, PutBucketCors: %s", releaseName(rel), stored.Body)
-
-				got := w.serve(preflightRequest(ctx, target), setHeader("Origin", "example"), setHeader("Access-Control-Request-Method", method))
-				Expect(got.Status).To(Equal(http.StatusOK), "%s: %s", releaseName(rel), got.Body)
-				Expect(exactHeader(got.Header, "Access-Control-Allow-Origin")).To(Equal("example"), releaseName(rel))
-				Expect(exactHeader(got.Header, "Access-Control-Allow-Methods")).To(Equal(method), releaseName(rel))
+				u, _, err := v4.NewSigner().PresignHTTP(ctx, aws.Credentials{AccessKeyID: key, SecretAccessKey: secret}, req,
+					"UNSIGNED-PAYLOAD", "s3", "us-east-1", unverifiedNow)
+				Expect(err).NotTo(HaveOccurred())
+				parsed, err := url.Parse(u)
+				Expect(err).NotTo(HaveOccurred())
+				target = parsed.RequestURI()
 			}
+
+			bare := w.serve(preflightRequest(ctx, target), dropHeader("Origin"), dropHeader("Access-Control-Request-Method"))
+			Expect(bare.Status).To(Equal(http.StatusBadRequest), "%s, before a configuration: %s", releaseName(rel), bare.Body)
+
+			doc := `<CORSConfiguration><CORSRule><AllowedMethod>` + method + `</AllowedMethod>` +
+				`<AllowedOrigin>example</AllowedOrigin></CORSRule></CORSConfiguration>`
+			stored := w.serve(signedCORSPut(ctx, key, secret, bucketName, doc))
+			Expect(stored.Status).To(Equal(http.StatusOK), "%s, PutBucketCors: %s", releaseName(rel), stored.Body)
+
+			got := w.serve(preflightRequest(ctx, target), setHeader("Origin", "example"), setHeader("Access-Control-Request-Method", method))
+			Expect(got.Status).To(Equal(http.StatusOK), "%s: %s", releaseName(rel), got.Body)
+			Expect(exactHeader(got.Header, "Access-Control-Allow-Origin")).To(Equal("example"), releaseName(rel))
+			Expect(exactHeader(got.Header, "Access-Control-Allow-Methods")).To(Equal(method), releaseName(rel))
 		},
 		Entry("test_cors_presigned_get_object", "", "plain", http.MethodGet, false, false),
 		Entry("test_cors_presigned_get_object_tenant", "t", "tenanted", http.MethodGet, false, false),
@@ -675,7 +667,7 @@ var _ = Describe("the CORS preflight route", func() {
 	)
 
 	It("answers test_cors_header_option: a requested header no rule allows is 403 with no Access-Control headers", func(ctx SpecContext) {
-		w := newPreflightWorld(ctx, denc.Squid)
+		w := newPreflightWorld(ctx, cephlink.Release())
 		c := &cors.Configuration{Rules: []cors.Rule{
 			{MaxAge: cors.MaxAgeInvalid, Methods: cors.MethodGet, AllowedOrigins: []string{"*"}, ExposeHeaders: []string{"x-amz-meta-header1"}},
 		}}
@@ -688,7 +680,7 @@ var _ = Describe("the CORS preflight route", func() {
 	})
 
 	It("answers test_cors_origin_wildcard: the configuration a PutBucketCors stores answers an anonymous GET with *", func(ctx SpecContext) {
-		w := newPreflightWorld(ctx, denc.Squid)
+		w := newPreflightWorld(ctx, cephlink.Release())
 		Expect(w.store.PutBucketAttrs(ctx, w.plain(ctx), nil, []string{op.AttrCORS})).To(Succeed())
 		doc := `<CORSConfiguration><CORSRule><AllowedMethod>GET</AllowedMethod><AllowedOrigin>*</AllowedOrigin></CORSRule></CORSConfiguration>`
 		stored := w.serve(signedCORSPut(ctx, "AKALICE", "secret-alice", "plain", doc))

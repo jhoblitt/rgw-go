@@ -1,9 +1,10 @@
+//go:build integration
+
 package s3_test
 
 import (
 	"bufio"
 	"context"
-	"fmt"
 	"io"
 	"maps"
 	"net"
@@ -22,18 +23,14 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/s3"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// siteHost is the Host of bucket site on the website endpoint of
-// websiteGateway.
-const siteHost = "site.web.example.com"
-
 // websiteWorld is a gateway serving S3 at s3.example.com and the website
-// endpoint at web.example.com, with alice's public-read bucket site. A
-// storeless spec's has no user and no bucket.
+// endpoint at web.example.com, with alice's public-read bucket site.
 type websiteWorld struct {
 	store testStore
 	env   *op.Env
@@ -45,9 +42,6 @@ type websiteWorld struct {
 
 func newWebsiteWorld(ctx context.Context, rel denc.Release) *websiteWorld {
 	GinkgoHelper()
-	if storeless.Current() {
-		return &websiteWorld{env: testEnv(nil)}
-	}
 	store := newStore(ctx, storeConfig{Release: rel, Now: at(readMtime)})
 	w := &websiteWorld{store: store, apis: "s3, s3website"}
 	w.alice = store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "alice"}, DisplayName: "Alice", OpMask: op.OpTypeAll})
@@ -127,18 +121,6 @@ func (w *websiteWorld) serveRequest(auth s3.Authenticator, req *http.Request) *h
 	return rec
 }
 
-// htmlPage is the page radosgw's website endpoint answers an error with:
-// its title, then one list item per field.
-func htmlPage(title string, items ...string) string {
-	var b strings.Builder
-	b.WriteString("<html>\n <head><title>" + title + "</title></head>\n <body>\n  <h1>" + title + "</h1>\n  <ul>\n")
-	for _, it := range items {
-		b.WriteString("   <li>" + it + "</li>\n")
-	}
-	b.WriteString("  </ul>\n </body>\n</html>\n")
-	return b.String()
-}
-
 // expectHTMLError checks rec is radosgw's website error page for status and
 // code, naming bucket unless it is empty, with the headers end_header's
 // error branch sends.
@@ -175,18 +157,12 @@ func expectRedirect(rec *httptest.ResponseRecorder, status int, location string)
 	Expect(rec.Header()).NotTo(HaveKey("Accept-Ranges"), "abort_early names no length; the frontend's carries no Accept-Ranges")
 }
 
-// failingRead is an object store whose head read of key fails with err.
-type failingRead struct {
-	op.ObjectStore
-	key string
-	err error
-}
-
-func (f failingRead) PrefetchObject(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error) {
-	if key.Name == f.key {
-		return nil, f.err
-	}
-	return f.ObjectStore.PrefetchObject(ctx, rec, key)
+// spoil makes the head of key one that no gateway can read, by compression
+// info that does not decode.
+func (w *websiteWorld) spoil(key string) {
+	GinkgoHelper()
+	pool, ns, oid := ceph(w.store).Head(w.site, meta.ObjKey{Name: key})
+	ceph(w.store).Site.Edit(pool, ns, oid, func(o *cephstate.Object) { o.Xattrs[meta.AttrCompression] = []byte{0xff} })
 }
 
 // rule is a routing rule for keys under prefix and errors at status, 0 for
@@ -202,9 +178,9 @@ func rule(prefix string, status uint16, host, to string, code uint16) meta.Routi
 	}
 }
 
-var _ = Describe("the website endpoint", func() {
+var _ = Describe("the website endpoint", cephtest.CheckCluster, func() {
 	var w *websiteWorld
-	BeforeEach(func(ctx SpecContext) { w = newWebsiteWorld(ctx, denc.Squid) })
+	BeforeEach(func(ctx SpecContext) { w = newWebsiteWorld(ctx, cephlink.Release()) })
 
 	DescribeTable("answers every method but GET and HEAD 405 in HTML, naming no bucket, before it authenticates or reads anything",
 		func(method, target string) {
@@ -232,27 +208,6 @@ var _ = Describe("the website endpoint", func() {
 		})
 		rec := w.serveWith(auth, siteHost, http.MethodGet, "/k")
 		expectHTMLError(rec, http.StatusForbidden, "403 Forbidden", "SignatureDoesNotMatch", "", "")
-	})
-
-	It("sends a HEAD the page's length and no body, for a refusal before dispatch too", storeless.Spec, func(ctx SpecContext) {
-		srv := httptest.NewServer(s3.NewHandler(w.env, s3.AnonymousOnly{}, testConfig(websiteGateway("s3, s3website"))))
-		DeferCleanup(srv.Close)
-		req, err := http.NewRequestWithContext(ctx, http.MethodHead, srv.URL+"/k", nil)
-		Expect(err).NotTo(HaveOccurred())
-		req.Host = siteHost
-		req.Header.Set("X-Amz-Copy-Source", "nobucket")
-		resp, err := srv.Client().Do(req)
-		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(resp.Body.Close)
-		Expect(resp.StatusCode).To(Equal(http.StatusBadRequest))
-		body, err := io.ReadAll(resp.Body)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(body).To(BeEmpty(), "rgw_flush_formatter_and_reset sends no HEAD a body, rgw_rest.cc:303-314")
-		Expect(resp.Header.Get("Content-Type")).To(Equal("text/html"))
-		page := htmlPage("400 Bad Request", "Code: InvalidArgument", "Message: ",
-			"RequestId: "+resp.Header.Get("x-amz-request-id"), "HostId: 4155-z-zg")
-		Expect(resp.Header.Get("Content-Length")).To(Equal(strconv.Itoa(len(page))),
-			"RGWHandler_REST_S3::init refuses the copy source with the formatter allocated, rgw_rest_s3.cc:5026-5041 at v19.2.6")
 	})
 
 	It("keeps S3 requests' XML error documents", func() {
@@ -284,10 +239,10 @@ var _ = Describe("the website endpoint", func() {
 	})
 })
 
-var _ = Describe("the website GetObject", func() {
+var _ = Describe("the website GetObject", cephtest.CheckCluster, func() {
 	var w *websiteWorld
 	BeforeEach(func(ctx SpecContext) {
-		w = newWebsiteWorld(ctx, denc.Squid)
+		w = newWebsiteWorld(ctx, cephlink.Release())
 		w.put(ctx, "index.html", "<p>home</p>", nil)
 		w.put(ctx, "docs/index.html", "<p>docs</p>", nil)
 		w.put(ctx, "a.txt", "plain text", map[string][]byte{meta.AttrContentType: []byte("text/plain\x00")})
@@ -509,9 +464,7 @@ var _ = Describe("the website GetObject", func() {
 		})
 		It("matches an error radosgw's table has no row for at status -1", func(ctx SpecContext) {
 			captureLog()
-			objects := &opfakes.FakeObjectStore{}
-			objects.PrefetchObjectReturns(nil, op.ErrUnknown)
-			w.env.Objects = objects
+			w.spoil("index.html")
 			w.setWebsite(ctx, withErrorDoc(site(rule("", 500, "", "five-hundred", 302), rule("", 65535, "", "unknown", 302))))
 			expectRedirect(w.serve(nil, http.MethodGet, "/"), http.StatusFound, "http://site.web.example.com/unknown")
 		})
@@ -583,12 +536,12 @@ var _ = Describe("the website GetObject", func() {
 		})
 		It("logs a failed read of the error document with its cause, at Warn for an internal error", func(ctx SpecContext) {
 			logs := captureLog()
-			w.env.Objects = failingRead{ObjectStore: w.store, key: "error.html", err: fmt.Errorf("reading the head: %w", op.ErrInternalError)}
+			w.spoil("error.html")
 			w.setWebsite(ctx, withErrorDoc(site()))
 			expectHTMLError(w.serve(nil, http.MethodGet, "/missing.html"), http.StatusNotFound, "404 Not Found", "NoSuchKey", "", "site")
 			Expect(logRecords(logs)).To(ContainElement(And(
 				HaveKeyWithValue("level", "WARN"), HaveKeyWithValue("msg", "website error document not served"),
-				HaveKeyWithValue("key", "error.html"), HaveKeyWithValue("error", "reading the head: InternalError"))))
+				HaveKeyWithValue("key", "error.html"), HaveKeyWithValue("error", HavePrefix("UnknownError: decoding the compression info of site/error.html: ")))))
 		})
 
 		Describe("holding x-amz-website-redirect-location", func() {
@@ -624,14 +577,17 @@ var _ = Describe("the website GetObject", func() {
 			)
 		})
 		DescribeTable("serves the error document for a 4XX error only, as Amazon S3 does",
-			func(ctx SpecContext, err error, code string) {
+			func(ctx SpecContext, prepare func(context.Context), status int, title, code string) {
 				captureLog()
-				w.env.Objects = failingRead{ObjectStore: w.store, key: "index.html", err: err}
+				prepare(ctx)
 				w.setWebsite(ctx, withErrorDoc(site()))
-				expectHTMLError(w.serve(nil, http.MethodGet, "/"), http.StatusInternalServerError, "500 Internal Server Error", code, "", "site")
+				expectHTMLError(w.serve(nil, http.MethodGet, "/"), status, title, code, "", "site")
 			},
-			Entry("not for a 500", op.ErrInternalError, "InternalError"),
-			Entry("not for an error radosgw's table has no row for, matched at -1", op.ErrUnknown, "UnknownError"),
+			Entry("not for a 501", func(ctx context.Context) {
+				w.put(ctx, "index.html", "<p>home</p>", map[string][]byte{meta.AttrCryptMode: []byte("AES256-GCM")})
+			}, http.StatusNotImplemented, "501 Not Implemented", "NotImplemented"),
+			Entry("not for an error radosgw's table has no row for, matched at -1", func(context.Context) { w.spoil("index.html") },
+				http.StatusInternalServerError, "500 Internal Server Error", "UnknownError"),
 		)
 		DescribeTable("falls back to the original error's page when the error document cannot be served",
 			func(ctx SpecContext, prepare func(context.Context), target string, status int, title, code string) {
@@ -692,7 +648,7 @@ var _ = Describe("the website GetObject", func() {
 	})
 })
 
-var _ = Describe("the website GetObject on Tentacle", func() {
+var _ = Describe("the website GetObject on Tentacle", cephtest.CheckCluster, Label(denc.Tentacle.String()), func() {
 	It("carries x-amz-delete-marker for a missing key onto the redirect and the error document read_permissions answers it with", func(ctx SpecContext) {
 		w := newWebsiteWorld(ctx, denc.Tentacle)
 		w.put(ctx, "error.html", "<p>oops</p>", nil)
@@ -723,12 +679,12 @@ var _ = Describe("the website GetObject on Tentacle", func() {
 // show the checksums they store"), and serves the error document whole
 // with its checksum under a Range (docs/differences.md, "A website error
 // document is read whole and unconditionally").
-var _ = Describe("the website GetObject under checksum mode", func() {
+var _ = Describe("the website GetObject under checksum mode", cephtest.CheckCluster, func() {
 	want := func() map[string]string {
 		return map[string]string{"x-amz-checksum-sha256": digestArmor, "x-amz-checksum-type": "FULL_OBJECT"}
 	}
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Context("on "+rel.String(), func() {
+		Context("on "+rel.String(), Label(rel.String()), func() {
 			var w *websiteWorld
 			BeforeEach(func(ctx SpecContext) {
 				w = newWebsiteWorld(ctx, rel)

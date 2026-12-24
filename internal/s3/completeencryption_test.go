@@ -1,9 +1,7 @@
 package s3_test
 
 import (
-	"context"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -14,31 +12,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 )
-
-// plainUploadWithPart begins alice's upload of k in plain, with no crypt
-// mode and a part of "x", and returns its id.
-func plainUploadWithPart(w *writeWorld) string {
-	GinkgoHelper()
-	id := w.initUpload(w.alice, "/plain/k")
-	Expect(w.send(w.alice, http.MethodPut, overTLS+"/plain/k?uploadId="+id+"&partNumber=1", "x").Code).To(Equal(200))
-	return id
-}
-
-// completePlain sends alice's completion of upload id of k in plain, naming
-// its part of "x", over TLS, authenticated on route, with query added and
-// each pair of hdr.
-func completePlain(w *writeWorld, route op.AuthRoute, id, query string, hdr ...string) *httptest.ResponseRecorder {
-	return w.sendAllOn(route, w.alice, http.MethodPost, overTLS+withQuery("/plain/k?uploadId="+id, query), completion(md5Hex("x")), hdr...)
-}
-
-// expectNotCompleted checks that k in plain is not completed, and that upload
-// id and its part stay.
-func expectNotCompleted(ctx context.Context, w *writeWorld, id string, rel denc.Release) {
-	GinkgoHelper()
-	Expect(w.stat(ctx, "k").Exists).To(BeFalse(), "release %d: nothing is completed", rel)
-	Expect(w.uploads(ctx)).To(HaveLen(1), "release %d: the upload stays", rel)
-	Expect(w.parts(ctx, "k", id)).To(HaveLen(1), "release %d: its part stays", rel)
-}
 
 // completeEchoHeaders are the encryption headers a completion echoes, which a
 // refused one does not.

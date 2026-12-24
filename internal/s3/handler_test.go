@@ -30,56 +30,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/xmltext"
 )
 
-// testEnv is the specs' op.Env over store. A nil one, a storeless spec's,
-// leaves its stores nil interfaces.
-func testEnv(store testStore) *op.Env {
-	env := &op.Env{
-		Authz: op.OwnerOnly{}, Metrics: op.NopMetrics{},
-		Now: func() time.Time { return time.Unix(0x68d7a1b2, 0) }, HostID: "4155-z-zg",
-	}
-	if store != nil {
-		env.Zone, env.Users, env.Accounts, env.Buckets, env.Objects = store, store, store, store, store
-		env.Multipart, env.Stats, env.Usage, env.Metadata = store, store, store, store
-	}
-	return env
-}
-
-func testConfig(cfg s3.Config) s3.Config {
-	if cfg.TransIDSuffix == "" {
-		cfg.TransIDSuffix = "-4155-z"
-	}
-	if cfg.ServerHeader == "" {
-		cfg.ServerHeader = "Ceph Object Gateway (squid)"
-	}
-	return cfg
-}
-
-func newHandler(store testStore, auth s3.Authenticator, cfg s3.Config) *s3.Handler {
-	return s3.NewHandler(testEnv(store), auth, testConfig(cfg))
-}
-
-// authAs authenticates every request as rec's user, on no named route.
-func authAs(rec *op.UserRecord) s3.Authenticator { return authAsOn(rec, op.RouteUnknown) }
-
-// authAsOn authenticates every request as rec's user on route.
-func authAsOn(rec *op.UserRecord, route op.AuthRoute) s3.Authenticator {
-	return s3.AuthenticatorFunc(func(context.Context, *http.Request, op.PayloadForms) (*op.AuthResult, error) {
-		return &op.AuthResult{Identity: op.Identity{User: &rec.Info, Owner: meta.UserOwner(rec.Info.UserID), OpMask: rec.Info.OpMask}, Route: route}, nil
-	})
-}
-
-// serveReq sends method and target through h under the spec's context; hdr
-// alternates header names and values.
-func serveReq(h http.Handler, method, target string, body io.Reader, hdr ...string) *httptest.ResponseRecorder {
-	req := httptest.NewRequestWithContext(GinkgoT().Context(), method, target, body)
-	for i := 0; i+1 < len(hdr); i += 2 {
-		req.Header.Set(hdr[i], hdr[i+1])
-	}
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	return rec
-}
-
 // captureLog is captureLogAt at slog's default level, info.
 func captureLog() *bytes.Buffer { return captureLogAt(slog.LevelInfo) }
 

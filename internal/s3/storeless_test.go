@@ -3,13 +3,23 @@ package s3_test
 import (
 	"context"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/jhoblitt/rgw-go/internal/cors"
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
@@ -202,5 +212,245 @@ var _ = Describe("SetHeader", func() {
 		v := "attachment; filename=\"r\xc3\xa9sum\xc3\xa9.pdf\"\t"
 		s3.SetHeader(h, "Content-Disposition", v)
 		Expect(h["Content-Disposition"]).To(Equal([]string{v}))
+	})
+})
+
+// paramCallers is every function that reads a parameter document whole, as
+// bodyFuncs names it.
+var paramCallers = []string{
+	"createBucket",
+	"putBucketACL",
+	"putObjectACL",
+	"putBucketCORS",
+	"putBucketWebsite",
+	"putBucketPolicy",
+	"putBucketTags",
+	"putObjectTags",
+	"putBucketVersioning",
+	"putPublicAccessBlock",
+	"PutBucketEncryption.Execute",
+	"PutBucketLifecycle.Execute",
+	"PutObjectLockConfiguration.Execute",
+	"PutObjectRetention.Init",
+	"PutObjectLegalHold.Init",
+	"DeleteObjects.Init",
+	"CompleteMultipart.Execute",
+	"SetBucketQuota.Execute",
+	"SetUserQuota.Execute",
+	"metadataPut.Execute",
+}
+
+// bodyFuncs is every function of the packages in dirs, their tests aside,
+// that calls one of readers or, with none, that names the request's Body
+// itself. A method is "Type.Method". An unexported function other functions
+// of its package call is replaced by them, so that a helper several ops share
+// stands for each.
+func bodyFuncs(dirs []string, readers ...string) []string {
+	GinkgoHelper()
+	var out []string
+	for _, dir := range dirs {
+		files, err := filepath.Glob(filepath.Join(dir, "*.go"))
+		Expect(err).NotTo(HaveOccurred())
+		calls := map[string][]string{} // callee to callers
+		var found []string
+		for _, name := range files {
+			if strings.HasSuffix(name, "_test.go") {
+				continue
+			}
+			src, err := os.ReadFile(name)
+			Expect(err).NotTo(HaveOccurred())
+			f, err := parser.ParseFile(token.NewFileSet(), name, src, 0)
+			Expect(err).NotTo(HaveOccurred())
+			for _, d := range f.Decls {
+				fn, ok := d.(*ast.FuncDecl)
+				if !ok || fn.Body == nil {
+					continue
+				}
+				self := funcName(fn)
+				ast.Inspect(fn.Body, func(n ast.Node) bool {
+					switch n := n.(type) {
+					case *ast.CallExpr:
+						switch f := n.Fun.(type) {
+						case *ast.Ident:
+							calls[f.Name] = append(calls[f.Name], self)
+							if slices.Contains(readers, f.Name) {
+								found = append(found, self)
+							}
+						case *ast.SelectorExpr:
+							if slices.Contains(readers, f.Sel.Name) {
+								found = append(found, self)
+							}
+						}
+					case *ast.SelectorExpr:
+						if x, ok := n.X.(*ast.Ident); ok && len(readers) == 0 && x.Name == "r" && n.Sel.Name == "Body" {
+							found = append(found, self)
+						}
+					}
+					return true
+				})
+			}
+		}
+		if len(readers) == 0 {
+			out = append(out, found...)
+			continue
+		}
+		for seen := map[string]bool{}; len(found) > 0; {
+			fn := found[0]
+			found = found[1:]
+			if seen[fn] || slices.Contains(readers, fn) {
+				continue
+			}
+			seen[fn] = true
+			if up := calls[fn]; len(up) > 0 && !ast.IsExported(fn) {
+				found = append(found, up...)
+				continue
+			}
+			out = append(out, fn)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func funcName(fn *ast.FuncDecl) string {
+	if fn.Recv == nil {
+		return fn.Name.Name
+	}
+	t := fn.Recv.List[0].Type
+	if p, ok := t.(*ast.StarExpr); ok {
+		t = p.X
+	}
+	if id, ok := t.(*ast.Ident); ok {
+		return id.Name + "." + fn.Name.Name
+	}
+	return fn.Name.Name
+}
+
+var _ = Describe("the Content-MD5 of a parameter document", func() {
+	It("covers every op that reads one, and no other function reads the request's body", storeless.Spec, func() {
+		dirs := []string{".", "../op", "../admin"}
+		Expect(bodyFuncs(dirs, "readParamBody", "ReadParamBody", "readWholeParam", "readMetadataBody")).To(ConsistOf(paramCallers),
+			"paramOps holds one entry for each op that reads a document")
+		Expect(bodyFuncs(dirs, "readWholeParam")).To(ConsistOf("ReadParamBody", "PutBucketLifecycle.Execute"),
+			"the read that makes no comparison is for the op that makes its own")
+		Expect(bodyFuncs(dirs)).To(ConsistOf(
+			"readWholeParam", "readBodyUpTo", "readMetadataBody",
+			"objectWrites.putObject", "objectWrites.uploadPart",
+			"Handler.serve", "ApplyAuth",
+		), "a function that reads the body in a new place answers for its Content-MD5")
+	})
+})
+
+var _ = Describe("bucket object-lock configuration routes", func() {
+	It("binds both routes in every handler", storeless.Spec, func() {
+		h := newHandler(nil, s3.AnonymousOnly{}, s3.Config{})
+		Expect(s3.BoundRoutesForTest(h)).To(ContainElements("bucket/get_bucket_object_lock", "bucket/put_bucket_object_lock"))
+	})
+})
+
+var _ = Describe("bucket CORS configuration routes", func() {
+	It("binds the three configuration routes at bucket scope and the preflight at bucket and object scope", storeless.Spec, func() {
+		h := newHandler(nil, s3.AnonymousOnly{}, s3.Config{})
+		Expect(s3.BoundRoutesForTest(h)).To(ContainElements(
+			"bucket/get_cors", "bucket/put_cors", "bucket/delete_cors", "bucket/options_cors", "object/options_cors"))
+	})
+})
+
+var _ = Describe("the website endpoint", func() {
+	It("sends a HEAD the page's length and no body, for a refusal before dispatch too", storeless.Spec, func(ctx SpecContext) {
+		srv := httptest.NewServer(s3.NewHandler(testEnv(nil), s3.AnonymousOnly{}, testConfig(websiteGateway("s3, s3website"))))
+		DeferCleanup(srv.Close)
+		req, err := http.NewRequestWithContext(ctx, http.MethodHead, srv.URL+"/k", nil)
+		Expect(err).NotTo(HaveOccurred())
+		req.Host = siteHost
+		req.Header.Set("X-Amz-Copy-Source", "nobucket")
+		resp, err := srv.Client().Do(req)
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(resp.Body.Close)
+		Expect(resp.StatusCode).To(Equal(http.StatusBadRequest))
+		body, err := io.ReadAll(resp.Body)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(body).To(BeEmpty(), "rgw_flush_formatter_and_reset sends no HEAD a body, rgw_rest.cc:303-314")
+		Expect(resp.Header.Get("Content-Type")).To(Equal("text/html"))
+		page := htmlPage("400 Bad Request", "Code: InvalidArgument", "Message: ",
+			"RequestId: "+resp.Header.Get("x-amz-request-id"), "HostId: 4155-z-zg")
+		Expect(resp.Header.Get("Content-Length")).To(Equal(strconv.Itoa(len(page))),
+			"RGWHandler_REST_S3::init refuses the copy source with the formatter allocated, rgw_rest_s3.cc:5026-5041 at v19.2.6")
+	})
+})
+
+// unverifiedAlice is the identity a forged preflight of alice's key is
+// granted: her user, with no signature compared.
+func unverifiedAlice() op.Identity {
+	alice := meta.UserInfo{UserID: meta.UserID{ID: "alice"}}
+	return op.Identity{User: &alice, Owner: meta.UserOwner(alice.UserID), OpMask: op.OpTypeAll, AccessKey: unverifiedKey, Unverified: true}
+}
+
+var _ = Describe("CORS headers on S3 responses", func() {
+	// The preflight's answer must not depend on who sent it: a signed
+	// preflight is granted on its key's id alone.
+	Describe("on an OPTIONS response", func() {
+		DescribeTable("add neither x-amz-request-charged nor Access-Control headers, which a GET of the same requester-pays bucket gets", storeless.Spec,
+			func(ctx context.Context, identity func() op.Identity, status int) {
+				rec := &op.BucketRecord{
+					Info:  meta.BucketInfo{Owner: meta.UserOwner(meta.UserID{ID: "bob"}), RequesterPays: true},
+					Attrs: map[string][]byte{op.AttrCORS: corsConfig().Encode()},
+				}
+				answer := func(method string) *httptest.ResponseRecorder {
+					r := &op.Request{
+						ID: "tx1", Method: method, Bucket: "plain", Identity: identity(), BucketRec: rec, Env: &op.Env{HostID: "4155-z-zg"},
+						Header: http.Header{"Origin": {appOrigin}, "Access-Control-Request-Method": {http.MethodGet}, "Authorization": {signedAuth}},
+					}
+					out := httptest.NewRecorder()
+					if status == http.StatusOK {
+						s3.SetCommonHeaders(out, r)
+						out.WriteHeader(status)
+					} else {
+						s3.WriteError(ctx, out, r, op.ErrPermanentRedirect)
+					}
+					Expect(out.Code).To(Equal(status))
+					return out
+				}
+				get := answer(http.MethodGet)
+				Expect(exactHeader(get.Header(), "x-amz-request-charged")).To(Equal("requester"))
+				Expect(corsOf(get.Header())).To(Equal(appHeaders(http.MethodGet)))
+
+				opts := answer(http.MethodOptions)
+				Expect(opts.Header()).NotTo(haveHeaderAnyCase("x-amz-request-charged"))
+				Expect(corsOf(opts.Header())).To(BeEmpty())
+				Expect(exactHeader(opts.Header(), "x-amz-request-id")).To(Equal("tx1"))
+			},
+			Entry("a 200, anonymous", op.Anonymous, http.StatusOK),
+			Entry("a 200, granted on a key's id alone", unverifiedAlice, http.StatusOK),
+			Entry("the 301 of another zonegroup's bucket, anonymous", op.Anonymous, http.StatusMovedPermanently),
+			Entry("the 301 of another zonegroup's bucket, granted on a key's id alone", unverifiedAlice, http.StatusMovedPermanently),
+		)
+	})
+})
+
+var _ = Describe("SetPreflightHeaders", func() {
+	It("sends the Origin as sent on a rule that allows every origin, with the rule's other headers", func() {
+		o := &op.OptionsCORS{
+			Rule: &cors.Rule{
+				MaxAge: 300, Methods: cors.MethodGet | cors.MethodPut, AllowedOrigins: []string{"*"},
+				AllowedHeaders: []string{"x-amz-*"}, ExposeHeaders: []string{"ETag"},
+			},
+			Origin: "https://example.org", Method: http.MethodPut, Headers: []string{"X-Amz-Date", "x-amz-meta-a"},
+		}
+		rec := httptest.NewRecorder()
+		s3.SetPreflightHeaders(rec, o)
+		Expect(corsOf(rec.Header())).To(Equal(map[string][]string{
+			"Access-Control-Allow-Origin":   {"https://example.org"},
+			"Vary":                          {"Origin"},
+			"Access-Control-Allow-Methods":  {"PUT"},
+			"Access-Control-Allow-Headers":  {"X-Amz-Date,x-amz-meta-a"},
+			"Access-Control-Expose-Headers": {"ETag"},
+			"Access-Control-Max-Age":        {"300"},
+		}), "RGWOptionsCORS_ObjStore_S3::send_response, rgw_rest_s3.cc:3872-3873 at v19.2.7")
+	})
+	It("sends nothing for an op that found no rule", func() {
+		rec := httptest.NewRecorder()
+		s3.SetPreflightHeaders(rec, &op.OptionsCORS{Origin: "https://example.org", Method: http.MethodGet})
+		Expect(rec.Header()).To(BeEmpty())
 	})
 })

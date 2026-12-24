@@ -1,0 +1,346 @@
+package s3_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/md5" //nolint:gosec // an S3 ETag and the name of an SSE-C key are MD5s
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/xml"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"time"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	"github.com/onsi/gomega/types"
+
+	"github.com/jhoblitt/rgw-go/internal/acl"
+	"github.com/jhoblitt/rgw-go/internal/cors"
+	"github.com/jhoblitt/rgw-go/internal/denc"
+	"github.com/jhoblitt/rgw-go/internal/meta"
+	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/tags"
+)
+
+// The helpers of this file serve specs of both kinds, those that make check
+// runs and those that need a cluster, so it carries no build tag.
+
+// testEnv is the specs' op.Env over store. A nil one, a storeless spec's,
+// leaves its stores nil interfaces.
+func testEnv(store testStore) *op.Env {
+	env := &op.Env{
+		Authz: op.OwnerOnly{}, Metrics: op.NopMetrics{},
+		Now: func() time.Time { return time.Unix(0x68d7a1b2, 0) }, HostID: "4155-z-zg",
+	}
+	if store != nil {
+		env.Zone, env.Users, env.Accounts, env.Buckets, env.Objects = store, store, store, store, store
+		env.Multipart, env.Stats, env.Usage, env.Metadata = store, store, store, store
+	}
+	return env
+}
+
+func testConfig(cfg s3.Config) s3.Config {
+	if cfg.TransIDSuffix == "" {
+		cfg.TransIDSuffix = "-4155-z"
+	}
+	if cfg.ServerHeader == "" {
+		cfg.ServerHeader = "Ceph Object Gateway (squid)"
+	}
+	return cfg
+}
+
+func newHandler(store testStore, auth s3.Authenticator, cfg s3.Config) *s3.Handler {
+	return s3.NewHandler(testEnv(store), auth, testConfig(cfg))
+}
+
+// authAs authenticates every request as rec's user, on no named route.
+func authAs(rec *op.UserRecord) s3.Authenticator { return authAsOn(rec, op.RouteUnknown) }
+
+// authAsOn authenticates every request as rec's user on route.
+func authAsOn(rec *op.UserRecord, route op.AuthRoute) s3.Authenticator {
+	return s3.AuthenticatorFunc(func(context.Context, *http.Request, op.PayloadForms) (*op.AuthResult, error) {
+		return &op.AuthResult{Identity: op.Identity{User: &rec.Info, Owner: meta.UserOwner(rec.Info.UserID), OpMask: rec.Info.OpMask}, Route: route}, nil
+	})
+}
+
+// serveReq sends method and target through h under the spec's context; hdr
+// alternates header names and values.
+func serveReq(h http.Handler, method, target string, body io.Reader, hdr ...string) *httptest.ResponseRecorder {
+	req := httptest.NewRequestWithContext(GinkgoT().Context(), method, target, body)
+	for i := 0; i+1 < len(hdr); i += 2 {
+		req.Header.Set(hdr[i], hdr[i+1])
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+// exactHeader is the first value the handler's header map h holds under
+// exactly name, or "" when there is none. net/http writes a key as the
+// handler spelled it; http.Header.Get would look up the canonical spelling
+// instead.
+func exactHeader(h http.Header, name string) string {
+	if v := h[name]; len(v) > 0 {
+		return v[0]
+	}
+	return ""
+}
+
+// haveHeaderAnyCase matches a header map holding name in any spelling, so a
+// negated check also catches a stray write under the canonical one. It
+// fails with the spellings found.
+func haveHeaderAnyCase(name string) types.GomegaMatcher {
+	return WithTransform(func(h http.Header) []string {
+		var found []string
+		for k := range h {
+			if strings.EqualFold(k, name) {
+				found = append(found, k)
+			}
+		}
+		return found
+	}, Not(BeEmpty()))
+}
+
+func encodeACL(p acl.Policy) []byte {
+	e := denc.NewEncoder()
+	p.Encode(e, denc.Squid)
+	return e.Bytes()
+}
+
+func md5Of(b []byte) string {
+	sum := md5.Sum(b) //nolint:gosec // an S3 ETag is an MD5
+	return hex.EncodeToString(sum[:])
+}
+
+func encodeTags(set tags.Set) []byte {
+	e := denc.NewEncoder()
+	set.Encode(e, denc.Squid)
+	return e.Bytes()
+}
+
+// deleteDoc is a Delete document of objects, each an Object's inner XML.
+func deleteDoc(objects ...string) string {
+	return "<Delete><Object>" + strings.Join(objects, "</Object><Object>") + "</Object></Delete>"
+}
+
+// The messages a v19.2.7 and a v20.2.4 radosgw without a key server answered
+// with, recorded on 2026-12-23 (docs/exclusions.md, "What radosgw answers
+// without a key server"), and the two rgw-go gives a name sent empty that
+// radosgw takes for none (docs/differences.md).
+const (
+	msgPair         = "Server side error - can't do sse-c & sse-kms|sse-s3"
+	msgUndecodable  = "Server side error - can't decode bucket_encryption_conf"
+	msgIncomplete   = "incomplete rest sse parms: %s not valid without kms"
+	msgMismatch     = "algorithm <%s> but got sse-kms attributes"
+	msgRetrieve     = "Failed to retrieve the actual key, kms-keyid: "
+	msgKeyIDMissing = "Server Side Encryption with KMS managed key requires HTTP header x-amz-server-side-encryption-aws-kms-key-id"
+	msgAlgorithm    = "Server Side Encryption with KMS managed key requires HTTP header x-amz-server-side-encryption : aws:kms or AES256"
+	msgEmptySSEC    = "Requests specifying Server Side Encryption with Customer provided keys must not send a server-side-encryption-customer header with no value."
+
+	msgContextBase64   = "bad context: attempt to decode a value not in base64 char set"
+	msgContextNotJSON  = "bad context: did not consume all of input: @ 1"
+	msgContextTrailing = "bad context: did not consume all of input: @ 3"
+	msgContextNUL      = "bad context: did not consume all of input: @ 2"
+	msgContextCut      = "bad context: parse error: @ 5 Invalid value."
+	msgContextArray    = "context: internal error adding defaults"
+	msgContextNumber   = "context: can't make canonical"
+)
+
+// writeAnswer is one write's answer: 200, or the status, code and message of
+// its error document.
+type writeAnswer struct {
+	Status        int
+	Code, Message string
+}
+
+func badArgument(msg string) writeAnswer { return writeAnswer{400, "InvalidArgument", msg} }
+
+// answered is rec's answer, the message read back from the document.
+func answered(rec *httptest.ResponseRecorder) writeAnswer {
+	GinkgoHelper()
+	if rec.Code < 300 {
+		return writeAnswer{Status: rec.Code}
+	}
+	var doc struct{ Code, Message string }
+	Expect(xml.Unmarshal(rec.Body.Bytes(), &doc)).To(Succeed(), rec.Body.String())
+	return writeAnswer{rec.Code, doc.Code, doc.Message}
+}
+
+// encryptedUploadKey is the SSE-C key encryptedUpload's upload names.
+func encryptedUploadKey() []byte { return bytes.Repeat([]byte{7}, 32) }
+
+// overTLS is the origin of a request httptest sends over TLS.
+const overTLS = "https://s3.example.com"
+
+// sseCRequest is the SSE-C headers that name key, as a ListParts sends them.
+func sseCRequest(key []byte) []string {
+	sum := md5.Sum(key) //nolint:gosec // SSE-C names its key by the key's MD5
+	return []string{
+		"X-Amz-Server-Side-Encryption-Customer-Algorithm", "AES256",
+		"X-Amz-Server-Side-Encryption-Customer-Key", base64.StdEncoding.EncodeToString(key),
+		"X-Amz-Server-Side-Encryption-Customer-Key-Md5", base64.StdEncoding.EncodeToString(sum[:]),
+	}
+}
+
+// sseReleases are the releases the encryption specs run on, the floors.
+var sseReleases = []denc.Release{denc.Squid, denc.Tentacle}
+
+const (
+	sseCAlgorithmHeader = "X-Amz-Server-Side-Encryption-Customer-Algorithm"
+	sseCCopyAlgorithm   = "X-Amz-Copy-Source-Server-Side-Encryption-Customer-Algorithm"
+)
+
+// beganEncrypted stores alice's upload of k in plain as a radosgw stores one
+// it began with mode, its meta object holding the crypt attrs
+// rgw_s3_prepare_encrypt gives it
+// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_crypt.cc#L1045-L1315 at v20.2.4),
+// SSE-C's naming encryptedUploadKey, and returns its id. rgw-go refuses
+// every write that asks for encryption, so only the store makes one.
+func (w *writeWorld) beganEncrypted(ctx context.Context, mode string) string {
+	GinkgoHelper()
+	return w.beganEncryptedWith(ctx, mode, op.UploadChecksum{})
+}
+
+// beganEncryptedWith is beganEncrypted of an upload created with checksum
+// uc, which the store keeps on Tentacle alone.
+func (w *writeWorld) beganEncryptedWith(ctx context.Context, mode string, uc op.UploadChecksum) string {
+	GinkgoHelper()
+	owner := meta.UserOwner(w.alice.Info.UserID)
+	keySel := bytes.Repeat([]byte{9}, 32)
+	attrs := map[string][]byte{meta.AttrACL: encodeACL(acl.DefaultPolicy(owner, "Alice")), meta.AttrCryptMode: []byte(mode)}
+	switch mode {
+	case "SSE-C-AES256":
+		sum := md5.Sum(encryptedUploadKey()) //nolint:gosec // SSE-C names its key by the key's MD5
+		attrs[meta.AttrCryptKeyMD5] = sum[:]
+	case "SSE-KMS", "AES256":
+		attrs[meta.AttrCryptKeyID] = []byte("kid")
+		attrs[meta.AttrCryptPrefix+"keysel"] = keySel
+		attrs[meta.AttrCryptPrefix+"context"] = []byte(`{"aws:s3:arn":"arn:aws:s3:::plain/k"}`)
+	case "RGW-AUTO":
+		attrs[meta.AttrCryptPrefix+"keysel"] = keySel
+	}
+	up, err := w.store.CreateUpload(ctx, w.bucket(ctx), meta.ObjKey{Name: "k"}, op.UploadParams{
+		Owner: owner, OwnerName: "Alice", Placement: meta.PlacementRule{Name: "default-placement"}, Attrs: attrs, Checksum: uc,
+	})
+	Expect(err).NotTo(HaveOccurred())
+	return up.ID
+}
+
+// plainUploadWithPart begins alice's upload of k in plain, with no crypt
+// mode and a part of "x", and returns its id.
+func plainUploadWithPart(w *writeWorld) string {
+	GinkgoHelper()
+	id := w.initUpload(w.alice, "/plain/k")
+	Expect(w.send(w.alice, http.MethodPut, overTLS+"/plain/k?uploadId="+id+"&partNumber=1", "x").Code).To(Equal(200))
+	return id
+}
+
+// completePlain sends alice's completion of upload id of k in plain, naming
+// its part of "x", over TLS, authenticated on route, with query added and
+// each pair of hdr.
+func completePlain(w *writeWorld, route op.AuthRoute, id, query string, hdr ...string) *httptest.ResponseRecorder {
+	return w.sendAllOn(route, w.alice, http.MethodPost, overTLS+withQuery("/plain/k?uploadId="+id, query), completion(md5Hex("x")), hdr...)
+}
+
+// expectNotCompleted checks that k in plain is not completed, and that upload
+// id and its part stay.
+func expectNotCompleted(ctx context.Context, w *writeWorld, id string, rel denc.Release) {
+	GinkgoHelper()
+	Expect(w.stat(ctx, "k").Exists).To(BeFalse(), "release %d: nothing is completed", rel)
+	Expect(w.uploads(ctx)).To(HaveLen(1), "release %d: the upload stays", rel)
+	Expect(w.parts(ctx, "k", id)).To(HaveLen(1), "release %d: its part stays", rel)
+}
+
+// serveWorld serves w as alice behind a real HTTP server, so that a spec
+// sees the framing a client sees.
+func serveWorld(w *writeWorld) *httptest.Server {
+	srv := httptest.NewServer(s3.NewHandler(w.env, authAs(w.alice), testConfig(s3.Config{})))
+	DeferCleanup(srv.Close)
+	return srv
+}
+
+// doRequest sends method, path and body to srv; hdr alternates header names
+// and values. The response comes back unread.
+func doRequest(ctx context.Context, srv *httptest.Server, method, path, body string, hdr ...string) *http.Response {
+	GinkgoHelper()
+	req, err := http.NewRequestWithContext(ctx, method, srv.URL+path, strings.NewReader(body))
+	Expect(err).NotTo(HaveOccurred())
+	for i := 0; i+1 < len(hdr); i += 2 {
+		req.Header.Set(hdr[i], hdr[i+1])
+	}
+	resp, err := srv.Client().Do(req)
+	Expect(err).NotTo(HaveOccurred())
+	return resp
+}
+
+// siteHost is the Host of bucket site on the website endpoint of
+// websiteGateway.
+const siteHost = "site.web.example.com"
+
+// htmlPage is the page radosgw's website endpoint answers an error with:
+// its title, then one list item per field.
+func htmlPage(title string, items ...string) string {
+	var b strings.Builder
+	b.WriteString("<html>\n <head><title>" + title + "</title></head>\n <body>\n  <h1>" + title + "</h1>\n  <ul>\n")
+	for _, it := range items {
+		b.WriteString("   <li>" + it + "</li>\n")
+	}
+	b.WriteString("  </ul>\n </body>\n</html>\n")
+	return b.String()
+}
+
+const appOrigin = "https://app.example"
+
+// corsConfig is a rule for appOrigin that allows GET, HEAD, PUT, POST and
+// DELETE, the x-amz-* headers, two expose headers and a max age, then a rule
+// for every origin that allows GET alone.
+func corsConfig() *cors.Configuration {
+	return &cors.Configuration{Rules: []cors.Rule{
+		{
+			MaxAge: 600, Methods: cors.MethodGet | cors.MethodHead | cors.MethodPut | cors.MethodPost | cors.MethodDelete,
+			AllowedOrigins: []string{appOrigin}, AllowedHeaders: []string{"x-amz-*"},
+			ExposeHeaders: []string{"ETag", "x-amz-meta-color"},
+		},
+		{MaxAge: cors.MaxAgeInvalid, Methods: cors.MethodGet, AllowedOrigins: []string{"*"}},
+	}}
+}
+
+// corsNames are the headers dump_access_control writes.
+var corsNames = []string{
+	"Access-Control-Allow-Origin", "Vary", "Access-Control-Allow-Methods",
+	"Access-Control-Allow-Headers", "Access-Control-Expose-Headers", "Access-Control-Max-Age",
+}
+
+// corsOf is every header of h that dump_access_control writes, under the
+// spelling h holds it, so a stray canonical or lower-case write shows.
+func corsOf(h http.Header) map[string][]string {
+	out := map[string][]string{}
+	for k, v := range h {
+		for _, n := range corsNames {
+			if strings.EqualFold(k, n) {
+				out[k] = v
+			}
+		}
+	}
+	return out
+}
+
+// appHeaders is what corsConfig's first rule answers appOrigin with for
+// method on a request that carries an Authorization header.
+func appHeaders(method string) map[string][]string {
+	return map[string][]string{
+		"Access-Control-Allow-Origin":   {appOrigin},
+		"Vary":                          {"Origin"},
+		"Access-Control-Allow-Methods":  {method},
+		"Access-Control-Expose-Headers": {"ETag,x-amz-meta-color"},
+		"Access-Control-Max-Age":        {"600"},
+	}
+}
+
+// signedAuth is the Authorization header of a signed request; the specs'
+// authenticators read none of it.
+const signedAuth = "AWS4-HMAC-SHA256 Credential=AKALICE/20260927/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=00"

@@ -1,56 +1,15 @@
 package s3_test
 
 import (
-	"bytes"
-	"context"
-	"crypto/md5" //nolint:gosec // SSE-C names its key by the key's MD5
 	"net/http"
 	"net/http/httptest"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
-	"github.com/jhoblitt/rgw-go/internal/op"
 )
-
-// beganEncrypted stores alice's upload of k in plain as a radosgw stores one
-// it began with mode, its meta object holding the crypt attrs
-// rgw_s3_prepare_encrypt gives it
-// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_crypt.cc#L1045-L1315 at v20.2.4),
-// SSE-C's naming encryptedUploadKey, and returns its id. rgw-go refuses
-// every write that asks for encryption, so only the store makes one.
-func (w *writeWorld) beganEncrypted(ctx context.Context, mode string) string {
-	GinkgoHelper()
-	return w.beganEncryptedWith(ctx, mode, op.UploadChecksum{})
-}
-
-// beganEncryptedWith is beganEncrypted of an upload created with checksum
-// uc, which the store keeps on Tentacle alone.
-func (w *writeWorld) beganEncryptedWith(ctx context.Context, mode string, uc op.UploadChecksum) string {
-	GinkgoHelper()
-	owner := meta.UserOwner(w.alice.Info.UserID)
-	keySel := bytes.Repeat([]byte{9}, 32)
-	attrs := map[string][]byte{meta.AttrACL: encodeACL(acl.DefaultPolicy(owner, "Alice")), meta.AttrCryptMode: []byte(mode)}
-	switch mode {
-	case "SSE-C-AES256":
-		sum := md5.Sum(encryptedUploadKey()) //nolint:gosec // SSE-C names its key by the key's MD5
-		attrs[meta.AttrCryptKeyMD5] = sum[:]
-	case "SSE-KMS", "AES256":
-		attrs[meta.AttrCryptKeyID] = []byte("kid")
-		attrs[meta.AttrCryptPrefix+"keysel"] = keySel
-		attrs[meta.AttrCryptPrefix+"context"] = []byte(`{"aws:s3:arn":"arn:aws:s3:::plain/k"}`)
-	case "RGW-AUTO":
-		attrs[meta.AttrCryptPrefix+"keysel"] = keySel
-	}
-	up, err := w.store.CreateUpload(ctx, w.bucket(ctx), meta.ObjKey{Name: "k"}, op.UploadParams{
-		Owner: owner, OwnerName: "Alice", Placement: meta.PlacementRule{Name: "default-placement"}, Attrs: attrs, Checksum: uc,
-	})
-	Expect(err).NotTo(HaveOccurred())
-	return up.ID
-}
 
 var _ = Describe("a part of an upload radosgw began encrypted", func() {
 	// sendPart sends alice's part 1 of upload id of k in plain over origin,

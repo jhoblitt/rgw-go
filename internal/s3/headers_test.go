@@ -12,7 +12,6 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"github.com/onsi/gomega/types"
 
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
@@ -44,32 +43,6 @@ func wireHeaders(ctx context.Context, h http.Handler, method, target string) []s
 		}
 		lines = append(lines, line)
 	}
-}
-
-// exactHeader is the first value the handler's header map h holds under
-// exactly name, or "" when there is none. net/http writes a key as the
-// handler spelled it; http.Header.Get would look up the canonical spelling
-// instead.
-func exactHeader(h http.Header, name string) string {
-	if v := h[name]; len(v) > 0 {
-		return v[0]
-	}
-	return ""
-}
-
-// haveHeaderAnyCase matches a header map holding name in any spelling, so a
-// negated check also catches a stray write under the canonical one. It
-// fails with the spellings found.
-func haveHeaderAnyCase(name string) types.GomegaMatcher {
-	return WithTransform(func(h http.Header) []string {
-		var found []string
-		for k := range h {
-			if strings.EqualFold(k, name) {
-				found = append(found, k)
-			}
-		}
-		return found
-	}, Not(BeEmpty()))
 }
 
 // headerNames is the name of each header line.

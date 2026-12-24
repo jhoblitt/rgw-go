@@ -3,8 +3,6 @@ package s3_test
 import (
 	"bytes"
 	"context"
-	"crypto/md5" //nolint:gosec // an S3 ETag is an MD5
-	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -43,17 +41,6 @@ func readPayload(n int) []byte {
 		b[i] = byte(i % 251)
 	}
 	return b
-}
-
-func md5Of(b []byte) string {
-	sum := md5.Sum(b) //nolint:gosec // an S3 ETag is an MD5
-	return hex.EncodeToString(sum[:])
-}
-
-func encodeTags(set tags.Set) []byte {
-	e := denc.NewEncoder()
-	set.Encode(e, denc.Squid)
-	return e.Bytes()
 }
 
 // readWorld is the read specs' cluster: alice's bucket plain holding small,

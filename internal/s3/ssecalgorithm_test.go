@@ -15,14 +15,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/s3"
 )
 
-// sseReleases are the releases the encryption specs run on, the floors.
-var sseReleases = []denc.Release{denc.Squid, denc.Tentacle}
-
-const (
-	sseCAlgorithmHeader = "X-Amz-Server-Side-Encryption-Customer-Algorithm"
-	sseCCopyAlgorithm   = "X-Amz-Copy-Source-Server-Side-Encryption-Customer-Algorithm"
-)
-
 // sseCObject stores in a world of release rel the object small as a
 // radosgw stores one it encrypted with encryptedUploadKey, and returns the
 // world and its handler.

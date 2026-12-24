@@ -14,6 +14,8 @@ import (
 	. "github.com/onsi/gomega"
 	"golang.org/x/sync/errgroup"
 
+	rgwcls "github.com/jhoblitt/rgw-go/internal/cls/rgw"
+	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
@@ -54,6 +56,22 @@ func failRead(s testStore, rec *op.BucketRecord, key string) {
 	GinkgoHelper()
 	pool, ns, oid := ceph(s).Head(rec, meta.ObjKey{Name: key})
 	ceph(s).Site.FailNextRead(pool, ns, oid, syscall.EIO)
+}
+
+// lcEntries are the entries of the lifecycle queue, which hold a bucket each.
+func lcEntries(s testStore) []rgwcls.LCEntry {
+	GinkgoHelper()
+	p := ceph(s).ZoneParams().LCPool
+	var entries []rgwcls.LCEntry
+	for _, shard := range ceph(s).Site.Objects(p.Name, p.NS) {
+		for _, b := range shard.Omap {
+			d := denc.NewDecoder(b)
+			entries = append(entries, rgwcls.DecodeLCEntry(d))
+			Expect(d.Err()).NotTo(HaveOccurred())
+		}
+	}
+	slices.SortFunc(entries, func(a, b rgwcls.LCEntry) int { return strings.Compare(a.Bucket, b.Bucket) })
+	return entries
 }
 
 // partSizes are what the parts of addMultipart's objects hold, the sizes of

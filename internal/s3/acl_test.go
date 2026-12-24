@@ -92,12 +92,6 @@ func (w *subresWorld) setBucketAttrs(ctx context.Context, set map[string][]byte)
 	Expect(w.store.PutBucketAttrs(ctx, w.bucket(ctx), set, nil)).To(Succeed())
 }
 
-func encodeACL(p acl.Policy) []byte {
-	e := denc.NewEncoder()
-	p.Encode(e, denc.Squid)
-	return e.Bytes()
-}
-
 func encodePublicAccess(b acl.PublicAccessBlock) []byte {
 	e := denc.NewEncoder()
 	b.Encode(e, denc.Squid)

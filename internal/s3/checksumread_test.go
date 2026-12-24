@@ -88,22 +88,6 @@ func partRecords() map[int]*cksum.Cksum {
 	}
 }
 
-// encryptedUploadKey is the SSE-C key encryptedUpload's upload names.
-func encryptedUploadKey() []byte { return bytes.Repeat([]byte{7}, 32) }
-
-// overTLS is the origin of a request httptest sends over TLS.
-const overTLS = "https://s3.example.com"
-
-// sseCRequest is the SSE-C headers that name key, as a ListParts sends them.
-func sseCRequest(key []byte) []string {
-	sum := md5.Sum(key) //nolint:gosec // SSE-C names its key by the key's MD5
-	return []string{
-		"X-Amz-Server-Side-Encryption-Customer-Algorithm", "AES256",
-		"X-Amz-Server-Side-Encryption-Customer-Key", base64.StdEncoding.EncodeToString(key),
-		"X-Amz-Server-Side-Encryption-Customer-Key-Md5", base64.StdEncoding.EncodeToString(sum[:]),
-	}
-}
-
 // encryptedUpload stores an upload of k in plain, of type SHA256, as a
 // Tentacle radosgw stores one created with mode, encryptedUploadKey's MD5
 // for SSE-C, and two parts of "hello" with their checksums, and returns its
