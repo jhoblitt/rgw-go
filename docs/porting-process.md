@@ -1367,3 +1367,22 @@ for something it did not cause.
   design's testing section says, puts that to the owner before any spec is written on it.
 - **Candidate home:** the plan template's list of decisions that need the owner; the plan review's
   questions, of which one is whether the tests run where the design says they do.
+
+## PP-74: Three reviews took a number that nothing reads for a check
+
+- **Severity:** Minor. **Status:** closed by T-12's schedules for the families they have, open for V25's.
+- **Observed:**
+  - The V33 family of the schedule harness printed `gc=<n>`, the number of entries on the garbage
+    collector's shards, on each schedule's line. Its comment said that it did not say whose tails
+    they were. No verdict and no script read it.
+  - Three reviews cited the harness for V25's invariant, that no answer leaves a head in place with
+    its parts retired. The harness checked it nowhere.
+  - The number told nothing even to a reader. It is 0 on all 6,000 lines of a run at 200 seeds on
+    2026-12-23.
+- **Cost:** a claim of coverage in three reviews that had to be withdrawn, and a plan task (T-9) to
+  find out what was checked.
+- **Improvement:** a check counts once it has been seen to fail. The schedules that replace the
+  harness have a self-test in which each kind of fault is made and has to be found, by the same
+  judge that the families use.
+- **Candidate home:** the review brief's questions: for each invariant a review calls covered, the
+  check that reads it and the run in which it failed.
