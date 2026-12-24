@@ -1,6 +1,8 @@
 package checkcluster_test
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -15,7 +17,40 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/testutil/checkrun"
 )
 
+// openFiles are those the process has.
+func openFiles(pid int) []string {
+	GinkgoHelper()
+	fds, err := filepath.Glob(filepath.Join("/proc", strconv.Itoa(pid), "fd", "*"))
+	Expect(err).NotTo(HaveOccurred())
+	var names []string
+	for _, fd := range fds {
+		name, err := os.Readlink(fd)
+		if errors.Is(err, os.ErrNotExist) {
+			continue // A shell closes some on its way to the command.
+		}
+		Expect(err).NotTo(HaveOccurred())
+		names = append(names, name)
+	}
+	return names
+}
+
 var _ = Describe("a run's hold on its cluster", func() {
+	It("lasts, when the run is interrupted, until all that Ginkgo started has ended", func(ctx SpecContext) {
+		l, root := checkcluster.NewLocks(GinkgoT().TempDir()), GinkgoT().TempDir()
+		run, err := checkcluster.Hold(ctx, l, 1)
+		Expect(err).NotTo(HaveOccurred())
+		interrupted, interrupt := context.WithCancel(ctx)
+		specs := make(chan error)
+		go func() {
+			specs <- run.Ginkgo(interrupted, root, `(trap "" INT; touch up; sleep 1; touch over) >/dev/null 2>&1 & wait`)
+		}()
+		Eventually(func() string { return filepath.Join(root, "up") }).Should(BeAnExistingFile())
+		interrupt()
+		Eventually(specs).WithTimeout(10 * time.Second).Should(Receive(HaveOccurred()))
+		Expect(filepath.Join(root, "over")).To(BeAnExistingFile())
+		Expect(run.End()).To(Succeed())
+	})
+
 	It("is a slot for each process, and a lease, which its specs keep when it is killed", func(ctx SpecContext) {
 		l, root := checkcluster.NewLocks(GinkgoT().TempDir()), GinkgoT().TempDir()
 		run, err := checkcluster.Hold(ctx, l, 3)
@@ -25,6 +60,7 @@ var _ = Describe("a run's hold on its cluster", func() {
 		Expect(err).NotTo(HaveOccurred())
 		pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
 		Expect(err).NotTo(HaveOccurred())
+		Expect(openFiles(pid)).To(ContainElement(HaveSuffix(".runs/" + run.Name)))
 		Expect(run.Die()).To(Succeed())
 
 		others, err := l.Slots(ctx, checkcluster.Slots-3, func([]string) {})
