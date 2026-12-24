@@ -66,7 +66,7 @@ func Start(ctx context.Context, site Site) *Gateway {
 	GinkgoHelper()
 	s := takeHostSlot(ctx)
 	return start(ctx, site, options{
-		slot: s, address: s.address(), limit: holdLimit, atEnd: func(check func() error) { DeferCleanup(check) },
+		slot: s, address: s.address, limit: holdLimit, atEnd: func(check func() error) { DeferCleanup(check) },
 	})
 }
 

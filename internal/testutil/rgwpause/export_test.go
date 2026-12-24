@@ -23,7 +23,7 @@ func StartApart(ctx context.Context, site Site, address string, limit time.Durat
 	GinkgoHelper()
 	s := takeHostSlot(ctx)
 	if address == "" {
-		address = s.address()
+		address = s.address
 	}
 	var checks []func() error
 	g := start(ctx, site, options{slot: s, address: address, limit: limit, atEnd: func(check func() error) { checks = append(checks, check) }})

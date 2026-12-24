@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"syscall"
 
@@ -33,7 +34,7 @@ func (h *host) Take(ctx context.Context, waiting func(holders []string)) (*Slot,
 
 func (h *host) TakeSlot(ctx context.Context) *Slot { return h.takeSlot(ctx) }
 
-func (s *slot) Address() string { return s.address() }
+func (s *slot) Address() string { return s.address }
 func (s *slot) Drop()           { s.drop() }
 
 func (s *slot) Start(ctx context.Context, via, argv []string) *cephtest.Kept {
@@ -63,18 +64,18 @@ func HasSlot(url string) (bool, error) {
 		return false, err
 	}
 	for i := 1; i <= hostSlots; i++ {
-		if url != "http://"+address(i, slotPort) {
+		if ok, err := path.Match(fmt.Sprintf("http://127.0.*.%d:%s", i, slotPort), url); err != nil || !ok {
 			continue
 		}
-		path := filepath.Join(dir, "rgw-go-radosgw", fmt.Sprintf("slot%d", i))
-		f, err := flock(path, syscall.LOCK_EX|syscall.LOCK_NB)
+		name := filepath.Join(dir, "rgw-go-radosgw", fmt.Sprintf("slot%d", i))
+		f, err := flock(name, syscall.LOCK_EX|syscall.LOCK_NB)
 		if err != nil {
 			return false, err
 		}
 		if f != nil {
 			return false, f.Close()
 		}
-		holder, err := os.ReadFile(path)
+		holder, err := os.ReadFile(name)
 		return string(holder) == signature(), err
 	}
 	return false, fmt.Errorf("no slot has the address %s", url)
