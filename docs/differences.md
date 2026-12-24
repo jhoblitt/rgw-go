@@ -16968,6 +16968,11 @@ does the following.
     the key again rather than answer that there is no null version. So does a
     replay about to complete its removal of the version, which would otherwise
     leave the removal pending on the write's entry.
+  - Known gap, until V72: a DELETE of `versionId=null` removes nothing where
+    the key's OLH head is lost, and the null version's data with it, while the
+    OLH entry holds a version. The unlink compares that there is no OLH entry
+    and is refused at each of its 100 attempts, the client is answered 204,
+    and the version stays listed. radosgw's compares nothing and removes it.
   - This holds on a suspended bucket and on one never versioned, where a
     radosgw's write naming a `versionId` gives a key its OLH. There the DELETE
     of the null version that finds the OLH head gone moves the entry in its own
