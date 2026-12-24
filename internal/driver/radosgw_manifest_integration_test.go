@@ -6,14 +6,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	. "github.com/onsi/ginkgo/v2"
@@ -168,6 +172,27 @@ func (u *upload) complete(ctx context.Context, g *awss3.Client) (*awss3.Complete
 	})
 }
 
+// resend is u with part n sent again through rgw-go, or added after the last,
+// in a body of its own. u stays as it is.
+func (w *mixedSite) resend(ctx context.Context, u *upload, n int) *upload {
+	GinkgoHelper()
+	const size = 5 << 20 // every part's
+	body := strings.Repeat(string(rune('a'+n)), size)
+	next := *u
+	next.parts = append(slices.Clone(u.parts[:n-1]), u.send(ctx, w.rgwGo, int32(n), body)) //nolint:gosec // a part number
+	next.parts = append(next.parts, u.parts[min(n, len(u.parts)):]...)
+	next.body = u.body[:(n-1)*size] + body + u.body[min(n*size, len(u.body)):]
+	return &next
+}
+
+// statusOf is the HTTP status of the answer err is, 0 for another error or none.
+func statusOf(err error) int {
+	if answer, ok := errors.AsType[*awshttp.ResponseError](err); ok {
+		return answer.HTTPStatusCode()
+	}
+	return 0
+}
+
 // pool opens a pool of the site's past every gateway.
 func (*mixedSite) pool(ctx context.Context, p meta.Pool) radosclient.Pool {
 	GinkgoHelper()
@@ -285,6 +310,21 @@ func (w *mixedSite) recordRule(ctx context.Context, u *upload) {
 // setsManifest matches the write of an object's head.
 var setsManifest = cephtap.Step(func(st *radosclient.SetXattrStep) bool { return st.Name == meta.AttrManifest })
 
+// uploadChanges are what a client does to an upload of two parts while a
+// completion of it is stalled, before it completes it again through the other
+// gateway. Both completions name the parts it left, of which the last has none.
+var uploadChanges = []struct {
+	name string
+	do   func(ctx context.Context, w *mixedSite, u *upload) *upload
+}{
+	{"part 2 sent again", func(ctx context.Context, w *mixedSite, u *upload) *upload { return w.resend(ctx, u, 2) }},
+	{"part 1 sent again", func(ctx context.Context, w *mixedSite, u *upload) *upload { return w.resend(ctx, u, 1) }},
+	{"part 3 added", func(ctx context.Context, w *mixedSite, u *upload) *upload { return w.resend(ctx, u, 3) }},
+	{"both parts sent again", func(ctx context.Context, w *mixedSite, u *upload) *upload {
+		return w.resend(ctx, w.resend(ctx, u, 1), 2)
+	}},
+}
+
 var _ = Describe("a completion that stalled past its lock while another gateway completed its upload", cephtest.CheckCluster, func() {
 	const (
 		unversioned = types.BucketVersioningStatus("")
@@ -396,6 +436,76 @@ var _ = Describe("a completion that stalled past its lock while another gateway 
 		}
 	}
 
+	for _, versioning := range []types.BucketVersioningStatus{unversioned, suspended} {
+		in := map[types.BucketVersioningStatus]string{unversioned: "no versions", suspended: "versions suspended"}[versioning]
+		// keeps checks that u, answered 200, is whole, now and after a retry of
+		// each completion.
+		keeps := func(ctx context.Context, w *mixedSite, what string, u, refused *upload, err error) {
+			GinkgoHelper()
+			w.collect(ctx)
+			Expect(w.fault(ctx, u, nil)).To(BeEmpty(), "%s: the object answered 200 for", what)
+			Expect(statusOf(err)).To(Equal(http.StatusInternalServerError), "%s: rgw-go's answer: %v", what, err)
+			for who, g := range map[string]*awss3.Client{"rgw-go": w.rgwGo, "radosgw": w.radosgw} {
+				_, err := refused.complete(ctx, g)
+				Expect(statusOf(err)).To(Equal(http.StatusInternalServerError), "%s: a retry of the refused one through %s: %v", what, who, err)
+				Expect(u.complete(ctx, g)).Error().NotTo(HaveOccurred(), "%s: a retry of the other through %s", what, who)
+			}
+			w.collect(ctx)
+			Expect(w.fault(ctx, u, nil)).To(BeEmpty(), "%s: after the retries", what)
+		}
+		for _, over := range []bool{false, true} {
+			// rgw-go holds the lock all along, and no clock stands still.
+			It(fmt.Sprintf("leaves the object of other parts that a radosgw's stalled completion lands just before its own, over another %t, in a bucket with %s", over, in), func(ctx SpecContext) {
+				w := newMixedSite(ctx, versioning)
+				gw := rgwpause.Start(ctx, w)
+				late := cephtest.S3Client(gw.URL, "ALICE", "secret")
+				g, tap := w.tapped(ctx)
+				for i, change := range uploadChanges {
+					key := fmt.Sprintf("k%d", i)
+					nth := 1 // of the head writes, the first of which takes the key for free
+					if over {
+						put(ctx, w.radosgw, key, "before", "")
+						nth = 2
+					}
+					u := begin(ctx, w.rgwGo, key, "", partBody, partBody)
+					landing := gw.Hold(rgwpause.At{Object: w.bucket(ctx).Info.Bucket.Marker + "_" + key, Step: "setxattr user.rgw.manifest", Nth: nth})
+					first := make(chan error, 1)
+					go func() { _, err := u.complete(ctx, late); first <- err }()
+					Expect(landing.Reached(ctx)).Error().NotTo(HaveOccurred())
+					w.lapse(ctx, u)
+					n := change.do(ctx, w, u)
+					var landed *rgwpause.Hold
+					tap.On(setsManifest, cephtap.Object(w.bucket(ctx).Info.Bucket.Marker+"_"+key)).Skip(nth - 1).Before(func(context.Context, cephtap.Op) {
+						defer GinkgoRecover()
+						landed = gw.Hold(rgwpause.At{Object: metaOID(w.bucket(ctx), key, u.id)})
+						Expect(landing.Release()).To(Succeed())
+						Expect(landed.Reached(ctx)).Error().NotTo(HaveOccurred())
+						Expect(w.stat(ctx, key).Size).To(BeEquivalentTo(len(u.body)))
+					}).Send()
+					_, err := n.complete(ctx, g)
+					Expect(landed.Release()).To(Succeed())
+					Expect(<-first).NotTo(HaveOccurred(), "%s: the radosgw's answer", change.name)
+					keeps(ctx, w, change.name, u, n, err)
+				}
+			}, SpecTimeout(3*time.Minute))
+		}
+		It("leaves the object of other parts that a radosgw completed while its own clock stood still, in a bucket with "+in, func(ctx SpecContext) {
+			w := newMixedSite(ctx, versioning)
+			g, tap := w.tapped(ctx)
+			for i, change := range uploadChanges[:3] {
+				u := begin(ctx, w.rgwGo, fmt.Sprintf("k%d", i), "", partBody, partBody)
+				var n *upload
+				tap.On(setsManifest).Before(func(context.Context, cephtap.Op) {
+					defer GinkgoRecover()
+					w.lapse(ctx, u)
+					n = change.do(ctx, w, u)
+					Expect(n.complete(ctx, w.radosgw)).Error().NotTo(HaveOccurred())
+				}).Send()
+				_, err := u.complete(ctx, g)
+				keeps(ctx, w, change.name, n, u, err)
+			}
+		}, SpecTimeout(3*time.Minute))
+	}
 	It("replaces the object another upload of the same bytes made", func(ctx SpecContext) {
 		w := newMixedSite(ctx, unversioned)
 		g, tap := w.tapped(ctx)

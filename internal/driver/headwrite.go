@@ -86,6 +86,10 @@ type headWrite struct {
 	// v20.2.4
 	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3512-L3519).
 	completeMultipart bool
+	// uploadPrefixes is, for a completion, every prefix a part of its upload was
+	// stored under when it listed them (uploadPrefixes): a head that names one
+	// is another completion's, or a copy of what that wrote.
+	uploadPrefixes map[string]bool
 	// expect is the head as the caller read it, for a write that rewrites
 	// that head and is only safe on it: there is no assume-no-entry pass and
 	// no read of its own, the guard compares against expect, and a head
@@ -336,7 +340,15 @@ func (s *Store) writeMeta(ctx context.Context, hw *headWrite, x *indexOp) (headR
 			return res, werr
 		}
 		st, err = s.readWriteHead(ctx, hw)
-		if err == nil && !s.holdsWrite(st, hw) && (replacedData(refused.st, st, hw.attrs[meta.AttrETag]) || s.completedUpload(st, hw)) {
+		if err != nil || s.holdsWrite(st, hw) {
+			continue
+		}
+		switch {
+		case s.completedUpload(st, hw):
+			return s.cancelWrite(hw, x, refused.err)
+		case s.completedOtherwise(st, hw):
+			return x.abandon(errUploadHeld)
+		case replacedData(refused.st, st, hw.attrs[meta.AttrETag]):
 			return s.cancelWrite(hw, x, refused.err)
 		}
 	}
@@ -533,6 +545,18 @@ func (*Store) completedUpload(st *op.ObjectState, hw *headWrite) bool {
 	return err == nil && hw.manifest.SameParts(stored)
 }
 
+// completedOtherwise reports whether hw is a multipart completion and st, a
+// key's head as read, names another set of its upload's parts: another
+// completion wrote it, before or after a part was sent again or added, and may
+// have answered 200. A pass over st would queue its parts for the GC, those hw
+// names among them, and to yield to it would free the parts it names of what hw
+// does not. So hw fails and frees nothing, as a completion that finds such a
+// version before it writes does (uploadVersion).
+func (s *Store) completedOtherwise(st *op.ObjectState, hw *headWrite) bool {
+	return hw.completeMultipart && holdsData(st) && namesUploadObjects(st.Manifest, hw.uploadPrefixes) &&
+		!s.completedUpload(st, hw) && !s.holdsWrite(st, hw)
+}
+
 // namesData reports whether st's manifest is, byte for byte, the one hw writes.
 func (s *Store) namesData(st *op.ObjectState, hw *headWrite) bool {
 	return hw.manifest != nil && bytes.Equal(st.Attrs[meta.AttrManifest], encodeAt(*hw.manifest, s.release))
@@ -695,6 +719,9 @@ func (s *Store) doWriteMeta(ctx context.Context, hw *headWrite, x *indexOp, st, 
 		if s.completedUpload(st, hw) {
 			// Another completion of the upload wrote st before this pass read it.
 			return s.cancelWrite(hw, x, radosclient.ErrCanceled)
+		}
+		if s.completedOtherwise(st, hw) {
+			return x.abandon(errUploadHeld)
 		}
 	}
 	epoch, err := ref.pool.Write(ctx, ref.oid, w, radosclient.OpFlagNone)

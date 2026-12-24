@@ -77,8 +77,9 @@ var (
 	// meta object is gone. A client's retry meets the same 500.
 	errUploadGone = fmt.Errorf("%w: another request ended the upload", op.ErrCompletionInProgress)
 	// errUploadHeld ends a completion whose upload another request holds, or
-	// has recorded a completion of its own on. A client's retry finishes the
-	// completion.
+	// has recorded a completion of its own on, or has completed with other parts
+	// (completedOtherwise). A client's retry finishes the completion, or in the
+	// last case meets the same 500, as from a radosgw.
 	errUploadHeld = fmt.Errorf("%w: another request holds the upload", op.ErrCompletionInProgress)
 )
 

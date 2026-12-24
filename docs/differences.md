@@ -16136,6 +16136,22 @@ does the following.
     ([rgw_obj_manifest.h:229-243](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_obj_manifest.h#L229-L243),
     [rgw_obj_manifest.h:229-243](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_obj_manifest.h#L229-L243)),
     and so does rgw-go. Objects an earlier rgw-go completed have it, and keep it.
+  - Of a head that names other parts of the same upload, as when a part was sent
+    again or added while the completion that wrote it was stalled, rgw-go frees
+    nothing, and answers 500 InternalError, "This multipart completion is already
+    in progress". It tells such a head by the upload's prefixes, so it knows a copy
+    of that object put back onto the key too. Once the upload is gone, a retry of
+    the refused completion meets the same 500, as through a radosgw.
+  - What it cannot know:
+    - A completion whose every part was sent after rgw-go listed the parts, which
+      takes a clock of rgw-go's that stood still past the lock's term: the head is
+      replaced, and the object lost.
+    - A head that landed and was deleted or replaced again before that read. Its
+      parts are queued for the GC, and rgw-go's object names them.
+    - On a bucket with versioning enabled, a version, since each completion
+      writes a head of its own. Both answer 200 for a version that names the same
+      parts, and deleting one loses the other's data. The parts sent again are
+      freed when the later completion ends, and the earlier version breaks off.
 - **CompleteMultipartUpload checks its lock again once its head is
   written.** A completion can stall after it renewed its lock, on a paused
   host or a placement group that blocks, until the lock lapses. An abort then
