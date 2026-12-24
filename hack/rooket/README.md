@@ -244,6 +244,36 @@ Three more pools belong to the cluster, for the specs of a write's alignment:
 MiB. The first run on a cluster makes them (`aligned-pools.sh`). A run may
 write only namespaces of its own there, and its end empties those.
 
+Some of these specs draw schedules: several requests for one key, whose RADOS
+operations reach the cluster in an order that a seed decides
+(`internal/testutil/cephsched`), and a look at what each schedule left. The run
+above draws 120 or 150 of each family. `make check-schedules` draws more:
+
+```sh
+make check-schedules RELEASE=squid                         # 5000 a family
+make check-schedules RELEASE=squid SCHEDULES=60000 FOCUS='several replays'
+make check-schedules RELEASE=squid SCHEDULES=1 SEED=5250 FOCUS='several replays' PROCS=1
+```
+
+The last runs one schedule again, from the seed a failure names, and prints its
+steps. What is printed under a family's `SCHEDULES` says how many different
+orders its seeds came to. A run fails when it finds a fault, and prints the first
+seed of each kind with the steps it took and what Ceph refused of them. It fails
+too when a seed that it ran twice did not give the same schedule, and when its
+seeds came to too few orders to show anything.
+
+A fault whose schedule took the steps of a defect that an open task of the plan
+mends does not fail the run. It prints a line for each, with the task, how many
+schedules met it and the first seed:
+
+```
+known: V46 LISTED-NO-DATA in 5 schedules, the first seed 1527
+```
+
+The defects are listed with their steps in
+`internal/driver/schedule_known_integration_test.go`. A task that mends one takes
+it out of the list, and the same schedules then fail if they still meet it.
+
 What needs more than a namespace stays in `make integration`, on a cluster of
 its own: a spec that reads the populated data, runs `radosgw-admin`, or
 changes a setting of the cluster.

@@ -1,6 +1,7 @@
 package checkcluster_test
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,8 +16,9 @@ var _ = Describe("the Makefile's targets", func() {
 	// or make parsed it.
 	const nasty = "a copy's \"x\" $HOME $(shell touch planted) `touch planted`; touch planted # \\ $$ 100%"
 
-	DescribeTable("hand hack/checkcluster what they are given as it is", func(ctx SpecContext, args ...string) {
-		dir := GinkgoT().TempDir()
+	// given is the environment in which make, run with args, runs the program.
+	given := func(ctx context.Context, dir string, args ...string) map[string]string {
+		GinkgoHelper()
 		makefile, err := os.ReadFile("../../../../Makefile")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(os.WriteFile(filepath.Join(dir, "Makefile"), makefile, 0o600)).To(Succeed())
@@ -29,20 +31,26 @@ var _ = Describe("the Makefile's targets", func() {
 		} {
 			Expect(os.WriteFile(p, []byte(body), 0o700)).To(Succeed()) //nolint:gosec // a script the spec runs
 		}
-		cmd := exec.CommandContext(ctx, "make", append(args, "FOCUS="+nasty, "PKGS="+nasty, "PROCS="+nasty,
-			"REPLACE="+nasty, "CLUSTER_START_WITH="+nasty, "CLUSTER_DISK="+nasty)...)
+		cmd := exec.CommandContext(ctx, "make", args...)
 		cmd.Dir = dir
 		cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "MAKEFLAGS=", "CHECKCLUSTER_FOCUS=the caller's")
 		out, err := cmd.CombinedOutput()
 		Expect(err).NotTo(HaveOccurred(), string(out))
 
-		given, err := os.ReadFile(filepath.Join(dir, "given"))
+		printed, err := os.ReadFile(filepath.Join(dir, "given"))
 		Expect(err).NotTo(HaveOccurred())
 		env := map[string]string{}
-		for kv := range strings.SplitSeq(string(given), "\x00") {
+		for kv := range strings.SplitSeq(string(printed), "\x00") {
 			name, value, _ := strings.Cut(kv, "=")
 			env[name] = value
 		}
+		return env
+	}
+
+	DescribeTable("hand hack/checkcluster what they are given as it is", func(ctx SpecContext, args ...string) {
+		dir := GinkgoT().TempDir()
+		env := given(ctx, dir, append(args, "FOCUS="+nasty, "PKGS="+nasty, "PROCS="+nasty,
+			"REPLACE="+nasty, "CLUSTER_START_WITH="+nasty, "CLUSTER_DISK="+nasty)...)
 		for _, name := range []string{"FOCUS", "PACKAGES", "PROCS", "REPLACE", "START_WITH"} {
 			Expect(env).To(HaveKeyWithValue("CHECKCLUSTER_"+name, nasty))
 		}
@@ -61,6 +69,14 @@ var _ = Describe("the Makefile's targets", func() {
 		Entry("check-cluster-run", "check-cluster-run", "RELEASE=squid"),
 		Entry("cluster-shared", "cluster-shared", "RELEASE=squid"),
 	)
+
+	It("run the schedules of the driver's specs, as many as asked for, those of FOCUS or all", func(ctx SpecContext) {
+		env := given(ctx, GinkgoT().TempDir(), "check-schedules", "RELEASE=squid", "CGO_RUN=./builder", "SCHEDULES=7", "SEED=3", "PKGS=./other")
+		Expect(env).To(And(HaveKeyWithValue("RGW_GO_SCHEDULES", "7"), HaveKeyWithValue("RGW_GO_SCHEDULES_FIRST", "3")))
+		Expect(env).To(And(HaveKeyWithValue("CHECKCLUSTER_RELEASE", "squid"), HaveKeyWithValue("CHECKCLUSTER_PACKAGES", "./internal/driver"),
+			HaveKeyWithValue("CHECKCLUSTER_FOCUS", "a schedule of the requests")))
+		Expect(given(ctx, GinkgoT().TempDir(), "check-schedules", "RELEASE=squid", "FOCUS="+nasty)).To(HaveKeyWithValue("CHECKCLUSTER_FOCUS", nasty))
+	})
 
 	It("take no other text for a release, and run none of it", func(ctx SpecContext) {
 		dir := GinkgoT().TempDir()

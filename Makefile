@@ -339,7 +339,7 @@ CLUSTER_START_WITH ?=
 # or make without $(value), would act on. make gives its commands a variable of
 # its command line too, and expands it for them unless it is unexported.
 unexport PKGS FOCUS PROCS REPLACE CLUSTER_START_WITH CLUSTER_DISK CLUSTER_DISK_GB
-CHECKCLUSTER_TARGETS = check-cluster check-cluster-build check-cluster-run cluster-shared
+CHECKCLUSTER_TARGETS = check-cluster check-cluster-build check-cluster-run check-schedules cluster-shared
 $(CHECKCLUSTER_TARGETS): export CHECKCLUSTER_RELEASE = $(value RELEASE)
 $(CHECKCLUSTER_TARGETS): export CHECKCLUSTER_TAGS = $(SPEC_TAGS)
 $(CHECKCLUSTER_TARGETS): export CHECKCLUSTER_PACKAGES = $(value PKGS)
@@ -363,6 +363,21 @@ check-cluster-build: ## Compile the cluster specs of PKGS for check-cluster-run,
 check-cluster-run: need-release ## Run what check-cluster-build compiled, as check-cluster does, and compile nothing
 	@test -x hack/checkcluster/out/bin/checkcluster || { echo "make check-cluster-build first" >&2; exit 1; }
 	ROOKET=$(ROOKET_BIN) hack/checkcluster/out/bin/checkcluster run --built
+
+# The families of schedules that check-cluster draws a hundred or more of, for
+# longer: SCHEDULES of each from the seed SEED, those of the specs FOCUS
+# matches. SCHEDULES=1 SEED=n runs one again and prints its steps. It fails on
+# any fault but those of a defect that the plan has a task for, and prints how
+# often it met each of these.
+SCHEDULES ?= 5000
+SEED ?= 0
+
+.PHONY: check-schedules
+check-schedules: export CHECKCLUSTER_PACKAGES = ./internal/driver
+check-schedules: export CHECKCLUSTER_FOCUS = $(or $(value FOCUS),a schedule of the requests)
+check-schedules: need-release ## Run SCHEDULES schedules of concurrent requests a family, from SEED, as check-cluster runs its specs
+	$(CGO_RUN_RELEASE) env "RGW_GO_SCHEDULES=$(SCHEDULES)" "RGW_GO_SCHEDULES_FIRST=$(SEED)" \
+	  go run "-tags=$(GO_TAGS)" ./hack/checkcluster run
 
 .PHONY: cluster-shared
 cluster-shared: export RGW_GO_OSD_DISK = $(or $(value CLUSTER_DISK),memory)
