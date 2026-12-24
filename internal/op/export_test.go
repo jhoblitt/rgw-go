@@ -2,6 +2,7 @@ package op
 
 import (
 	"context"
+	"io"
 	"time"
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
@@ -60,3 +61,6 @@ func (o *PostObject) TagsForTest() *tags.Set { return o.tags }
 
 // BoundsForTest is documented with AttrsForTest.
 func (o *PostObject) BoundsForTest() (minLen, maxLen int64) { return o.minLen, o.maxLen }
+
+// FileForTest is the form's file as Execute hands it to the store.
+func (o *PostObject) FileForTest() io.Reader { return o.file() }

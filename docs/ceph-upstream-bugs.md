@@ -22913,13 +22913,13 @@ Every new entry adds its row to this table, in document order.
   subsystem, ceph commit 8ff3417193 (2024-07-03), postdates the Squid cut and
   is first tagged in v20.0.0. So the evidence is v20.2.4's and main's, not
   the usual pair of floors.
-- **rgw-go:** not affected. It serves no POST object yet: its dispatch sends
-  a bucket POST that names no other op to `post_obj`
-  (`internal/s3/dispatch.go:244-251`), which no route binds
-  (`internal/s3/postobject.go:10`), so the handler answers this request 501
-  NotImplemented, as it answers every POST object that passes
-  authentication, and reads no checksum field (`internal/s3/handler.go:434-441`;
-  `docs/differences.md`, "PutObject and CopyObject authorize a request before
+- **rgw-go:** not affected. Its POST object computes and stores the checksum
+  of a form that names an algorithm and sends no value, and compares it with
+  nothing (`ChecksumForPut`, `internal/op/checksumreq.go`, which
+  `PostObject.Execute`, `internal/op/postobject.go`, calls). No route reaches
+  that op yet (`internal/s3/postobject.go:10`), so the handler answers every
+  POST object that passes authentication 501 NotImplemented
+  (`docs/differences.md`, "PutObject and CopyObject authorize a request before
   they read what the store holds for it").
 - **Upstream:** we filed [#83771](https://tracker.ceph.com/issues/83771), whose fix,
   [ceph/ceph#74535](https://github.com/ceph/ceph/pull/74535), is open: it ports

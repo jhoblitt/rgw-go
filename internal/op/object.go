@@ -135,6 +135,10 @@ type PutParams struct {
 	Attrs map[string][]byte
 	// Size is the declared body size, -1 when unknown.
 	Size int64
+	// MaxSize is the most the body can hold where Size is unknown, 0 when that
+	// is unknown too. PutObject sizes its buffers by it, and holds the body
+	// to nothing by it.
+	MaxSize int64
 	// Mtime is the object mtime; zero means now.
 	Mtime        time.Time
 	StorageClass string

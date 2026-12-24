@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"testing/iotest"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -1067,5 +1068,137 @@ var _ = Describe("PostObject", storeless.Spec, func() {
 		u = signedPostUpload()
 		u.authErr = io.ErrUnexpectedEOF
 		Expect(u.read(ctx)).To(MatchError(io.ErrUnexpectedEOF))
+	})
+})
+
+// repeated is a file of n bytes that counts what is read of it.
+type repeated struct{ n, taken int64 }
+
+func (f *repeated) Read(p []byte) (int, error) {
+	left := f.n - f.taken
+	if left == 0 {
+		return 0, io.EOF
+	}
+	n := min(int64(len(p)), left)
+	f.taken += n
+	return int(n), nil
+}
+
+var _ = Describe("a POST object's file", storeless.Spec, func() {
+	// sized is a form whose file has size bytes, under a policy that bounds it
+	// to minLen and maxLen, and how often its later parts were read.
+	sized := func(ctx context.Context, size, minLen, maxLen int64) (*op.PostObject, *repeated, *int) {
+		GinkgoHelper()
+		u := signedPostUpload(`["content-length-range", ` + strconv.FormatInt(minLen, 10) + `, ` + strconv.FormatInt(maxLen, 10) + `]`)
+		file, drained := &repeated{n: size}, 0
+		form := u.op.Form
+		u.op.Form = func(ctx context.Context) (*op.PostForm, error) {
+			f, err := form(ctx)
+			f.File, f.Drain = file, func() error { drained++; return nil }
+			return f, err
+		}
+		Expect(u.read(ctx)).To(Succeed())
+		return u.op, file, &drained
+	}
+	DescribeTable("is held to the policy's bounds, compared signed, the maximum after each read with data and the minimum at the end",
+		func(ctx SpecContext, size, minLen, maxLen int64, want *op.Error) {
+			o, _, drained := sized(ctx, size, minLen, maxLen)
+			n, err := io.Copy(io.Discard, o.FileForTest())
+			if want != nil {
+				Expect(err).To(MatchError(want))
+				return
+			}
+			Expect(err).NotTo(HaveOccurred())
+			Expect(n).To(Equal(size))
+			Expect(*drained).To(Equal(1))
+		},
+		Entry("an empty file under a maximum of -1", int64(0), int64(-1), int64(-1), nil),
+		Entry("one byte over a maximum of -1", int64(1), int64(-1), int64(-1), op.ErrEntityTooLarge),
+		Entry("one byte over a maximum of 0", int64(1), int64(0), int64(0), op.ErrEntityTooLarge),
+		Entry("an empty file under a maximum below the minimum", int64(0), int64(10), int64(5), op.ErrEntityTooSmall),
+		Entry("a file at a maximum below the minimum", int64(5), int64(10), int64(5), op.ErrEntityTooSmall),
+		Entry("a file between a maximum and a minimum above it", int64(7), int64(10), int64(5), op.ErrEntityTooLarge),
+		Entry("a file over both", int64(11), int64(10), int64(5), op.ErrEntityTooLarge),
+		Entry("a file of the minimum", int64(10), int64(10), int64(20), nil),
+		Entry("a file one byte short", int64(9), int64(10), int64(20), op.ErrEntityTooSmall),
+		Entry("a file of the maximum", int64(20), int64(10), int64(20), nil),
+		Entry("a file one byte over", int64(21), int64(10), int64(20), op.ErrEntityTooLarge),
+	)
+
+	It("is read no further than one read past the maximum, nor are the parts after it", func(ctx SpecContext) {
+		o, file, drained := sized(ctx, 1<<40, 0, 1<<20)
+		body, buf := o.FileForTest(), make([]byte, 64<<10)
+		var err error
+		for err == nil {
+			_, err = body.Read(buf)
+		}
+		Expect(err).To(MatchError(op.ErrEntityTooLarge))
+		Expect(file.taken).To(Equal(int64(1<<20 + 64<<10)))
+		_, err = body.Read(buf)
+		Expect(err).To(MatchError(op.ErrEntityTooLarge), "read again")
+		Expect(file.taken).To(Equal(int64(1<<20 + 64<<10)))
+		Expect(*drained).To(BeZero())
+	})
+
+	It("is any length without a policy", func(ctx SpecContext) {
+		u := newPostUpload()
+		Expect(u.read(ctx)).To(Succeed())
+		Expect(io.ReadAll(u.op.FileForTest())).To(Equal([]byte("data")))
+	})
+
+	It("ends in the error of the parts after it, and in the client's own", func(ctx SpecContext) {
+		for _, fail := range []func(f *op.PostForm, err error){
+			func(f *op.PostForm, err error) { f.Drain = func() error { return err } },
+			func(f *op.PostForm, err error) { f.File = io.MultiReader(strings.NewReader("da"), errReader{err}) },
+		} {
+			u, form := newPostUpload(), &op.PostForm{}
+			open := u.op.Form
+			u.op.Form = func(ctx context.Context) (*op.PostForm, error) {
+				f, err := open(ctx)
+				form = f
+				fail(form, op.ErrRequestTimeout)
+				return form, err
+			}
+			Expect(u.read(ctx)).To(Succeed())
+			body := u.op.FileForTest()
+			_, err := io.ReadAll(body)
+			Expect(err).To(MatchError(op.ErrRequestTimeout))
+			_, err = body.Read(make([]byte, 1))
+			Expect(err).To(MatchError(op.ErrRequestTimeout), "read again")
+		}
+	})
+
+	It("ends as well when its last bytes come with io.EOF", func(ctx SpecContext) {
+		for minLen, want := range map[string]error{"4": nil, "5": op.ErrEntityTooSmall} {
+			u := signedPostUpload(`["content-length-range", ` + minLen + `, 20]`)
+			open, drained := u.op.Form, 0
+			u.op.Form = func(ctx context.Context) (*op.PostForm, error) {
+				f, err := open(ctx)
+				f.File, f.Drain = iotest.DataErrReader(strings.NewReader("data")), func() error { drained++; return nil }
+				return f, err
+			}
+			Expect(u.read(ctx)).To(Succeed())
+			data, err := io.ReadAll(u.op.FileForTest())
+			Expect(string(data)).To(Equal("data"))
+			Expect(drained).To(Equal(1))
+			if want == nil {
+				Expect(err).NotTo(HaveOccurred())
+			} else {
+				Expect(err).To(MatchError(want))
+			}
+		}
+	})
+
+	It("answers the error of the parts after it ahead of a minimum it falls short of", func(ctx SpecContext) {
+		u := signedPostUpload(`["content-length-range", 10, 20]`)
+		open := u.op.Form
+		u.op.Form = func(ctx context.Context) (*op.PostForm, error) {
+			f, err := open(ctx)
+			f.Drain = func() error { return op.ErrRequestTimeout }
+			return f, err
+		}
+		Expect(u.read(ctx)).To(Succeed())
+		_, err := io.ReadAll(u.op.FileForTest())
+		Expect(err).To(MatchError(op.ErrRequestTimeout))
 	})
 })

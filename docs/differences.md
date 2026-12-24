@@ -19854,6 +19854,23 @@ does the following.
   algorithm has none
   ([rgw_cksum_pipe.h:193-211](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_cksum_pipe.h#L193-L211)).
   Squid's radosgw ignores them all.
+- **A POST object's checksum fields are read as a PutObject's headers.** A
+  Tentacle radosgw takes a form's checksum from the field that holds its value
+  alone: the type the name of an `x-amz-checksum-<alg>` field gives becomes the
+  algorithm
+  ([rgw_rest_s3.cc:3105-3115](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3105-L3115)),
+  the last by name when a form has two, and a form's
+  `x-amz-checksum-algorithm` field is no such name
+  ([rgw_cksum.h:318-334](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_cksum.h#L318-L334)),
+  so it checksums nothing for it. rgw-go reads the form's fields, whose names
+  match in any case, by the rules of the two entries above, on both releases:
+  an algorithm field alone has the file's checksum computed and stored, two
+  values or a value of another algorithm than the algorithm field's are 400
+  InvalidRequest, and a type it does not compute 400 InvalidArgument, before
+  the file is read. A checksum header of the request that carries the form
+  counts where the form has no field of the name, as in radosgw
+  (`PostObject.checksumField`, `internal/op/postobject.go`). Squid's radosgw
+  ignores them all.
 - **An UploadPart naming another algorithm than its upload's is refused.**
   On Tentacle, an UploadPart whose algorithm header, value header or
   checksum trailer names another algorithm than its upload's checksum type
