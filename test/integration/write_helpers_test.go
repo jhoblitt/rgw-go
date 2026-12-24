@@ -104,7 +104,7 @@ func writeBucket(ctx context.Context) *op.BucketRecord {
 	})
 	Expect(err).NotTo(HaveOccurred(), "creating %s", name)
 	DeferCleanup(func(ctx context.Context) {
-		admin(ctx, "bucket", "rm", "--bucket", name, "--purge-objects")
+		Expect(purgeBucket(ctx, name)).To(Succeed(), "removing %s", name)
 		gcProcess(ctx)
 		Expect(markerOIDs(ctx, rec.Info.Bucket.Marker)).To(BeEmpty(), "%s's data after its removal", name)
 	})

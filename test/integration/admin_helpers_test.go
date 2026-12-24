@@ -5,6 +5,7 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -301,6 +302,22 @@ func removeUserFixtures(ctx context.Context, uid string) {
 	}
 	tryAdmin(ctx, "usage", "trim", "--uid", uid, "--yes-i-really-mean-it")
 	gcProcess(ctx)
+}
+
+// purgeBucket removes bucket with its objects through radosgw-admin, for a
+// cleanup. Tentacle's radosgw-admin can hang or die of a signal in any
+// bucket rm (https://tracker.ceph.com/issues/84497), so one that did runs once
+// more, and the spec's report says so. bucket rm exits 0 on a bucket that is
+// gone, so the second passes where the first had removed it.
+func purgeBucket(ctx context.Context, bucket string) error {
+	rm := []string{"bucket", "rm", "--bucket", bucket, "--purge-objects"}
+	_, err := radosgwAdmin(ctx, rm...)
+	if !errors.Is(err, cephtest.ErrNoReturn) && !errors.Is(err, cephtest.ErrSignal) {
+		return err
+	}
+	AddReportEntry("radosgw-admin bucket rm tried again", err.Error())
+	_, err = radosgwAdmin(ctx, rm...)
+	return err
 }
 
 // tryAdmin runs radosgw-admin for a cleanup, which goes on past a fixture

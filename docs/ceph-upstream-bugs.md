@@ -660,6 +660,7 @@ its checks against the source at a named tag.
 | [radosgw lists an empty null version when a failed null write overlaps a key's first named version](#radosgw-lists-an-empty-null-version-when-a-failed-null-write-overlaps-a-keys-first-named-version) | none | none | ✓ |
 | [A deeply nested encryption context overflows radosgw's stack](#a-deeply-nested-encryption-context-overflows-radosgws-stack) | [#84027](https://tracker.ceph.com/issues/84027) | [ceph/ceph#74870](https://github.com/ceph/ceph/pull/74870) |  |
 | [radosgw judges a delete that names no version without the tags of the null version it removes](#radosgw-judges-a-delete-that-names-no-version-without-the-tags-of-the-null-version-it-removes) | none | none | ✓ |
+| [Tentacle's blocking bucket-index calls can hang or crash radosgw-admin and radosgw](#tentacles-blocking-bucket-index-calls-can-hang-or-crash-radosgw-admin-and-radosgw) | [#84497](https://tracker.ceph.com/issues/84497) | [ceph/ceph#75388](https://github.com/ceph/ceph/pull/75388) |  |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -43194,3 +43195,67 @@ Every new entry adds its row to this table, in document order.
   `test_bucket_policy_deny_delete_existing_tag_suspended_null_version`: radosgw
   refuses the delete naming `null`, answers the plain one 204 and the key of a
   DeleteObjects as deleted; rgw-go refuses all three.
+
+## Tentacle's blocking bucket-index calls can hang or crash radosgw-admin and radosgw
+
+- **Kind:** defect, a race of two threads. A fix is in review.
+- **Evidence:** at v20.2.4.
+  - `rgwrados::shard_io::async_reads` sends one request for each index shard
+    and keeps those not yet answered in the list `outstanding`. Each reply's
+    handler takes its shard off the list and wakes the waiting call if the
+    list is then empty
+    ([shard_io.h:579-634](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/shard_io.h#L579-L634),
+    [shard_io.h:228-238](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/shard_io.h#L228-L238)).
+    Nothing locks the list or the waiter: the handlers run on a strand, and
+    the function relies on running there too.
+  - A caller without a coroutine makes a strand on the system executor and
+    waits with `use_blocked`, as a bucket's listing and its index headers do
+    ([svc_bi_rados.cc:994-1002](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_bi_rados.cc#L994-L1002),
+    [svc_bi_rados.cc:383-391](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_bi_rados.cc#L383-L391)).
+    The function then sends its requests on the caller's own thread, beside
+    the handlers on the strand.
+  - A last reply handled after the function finds `outstanding` not empty
+    ([shard_io.h:621](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/shard_io.h#L621)) and before it stores the waiter
+    ([shard_io.h:219](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/shard_io.h#L219)) wakes nobody, and the caller
+    waits for ever
+    ([blocked_completion.h:302](https://github.com/ceph/ceph/blob/v20.2.4/src/common/async/blocked_completion.h#L302)).
+  - When both threads change the list at once, the function can also return
+    before every reply is in. A later one is then decoded into results that
+    are gone.
+  - `async_writes`, which changes the index's shards, is built the same way
+    ([shard_io.h:456-511](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/shard_io.h#L456-L511)).
+- **Trigger:** none from outside; any such call can meet it. Lifecycle lists
+  its buckets so
+  ([rgw_lc.cc:380](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L380),
+  [rgw_lc.cc:988](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L988)),
+  and radosgw-admin's `bucket rm`, `bucket stats` and `bucket limit check`
+  wait so. A request that radosgw serves on a coroutine does not.
+- **Impact:** radosgw-admin never returns, with nothing in flight and nothing
+  logged, or dies of SIGSEGV. By the source, a lifecycle worker of radosgw
+  could stop for good, and a late reply could end the gateway's process; we
+  ran neither.
+- **Releases:** v20.2.0 through v20.2.6, the tentacle and umbrella branches on
+  2026-12-23, and main (b2f7fff4efe, 2026-12-23), by the source; we ran v20.2.4
+  alone. v20.2.6 has v20.2.5's `shard_io.h`, which since v20.2.4 changed only
+  a failed read and a cancellation, and v20.2.4's `svc_bi_rados.cc`. Squid is
+  unaffected: v19.2.7 has no `shard_io`.
+- **rgw-go:** unaffected, as it calls the RGW classes itself. Its test suites
+  run radosgw-admin, so `cephtest.RadosgwAdmin` ends a call that does not
+  return within two minutes and fails with the command. The integration suite's
+  clean-ups run a `bucket rm` that hung or died of a signal once more, and each
+  such try is an entry in the spec's report.
+- **Upstream:** [#84497](https://tracker.ceph.com/issues/84497), filed on
+  2026-12-15 by somebody else, with this cause; it saw an abort of
+  `bucket stats` on v20.2.4, and hangs in a stress test.
+  [ceph/ceph#75388](https://github.com/ceph/ceph/pull/75388) (open) starts the
+  function on its executor. The issue asks for backports to tentacle and
+  umbrella. We have filed nothing.
+- **Found:** phase 2 task V54, 2026-12-23. In CI a `radosgw-admin bucket rm
+  --purge-objects` of a test's bucket did not return for more than six minutes,
+  while the cluster served no client I/O; its stack was not taken. On a
+  v20.2.4 cluster of our own, of about 6,200 `bucket rm` one died of SIGSEGV in
+  `ClsBucketIndexOpCtx<rgw_cls_list_ret>::handle_completion`, on a reply that
+  came after its listing had returned. Of about 485 `bucket limit check` over 600 buckets
+  two died of SIGSEGV, and two were still running after 90 seconds. In the core
+  of one of those the main thread waits in `async_reads`, every other thread is
+  idle, and the log has nothing in flight.

@@ -17,3 +17,7 @@ func (d ServiceDeparture) AwaitWithin(ctx context.Context, read func(gomega.Gome
 
 // KeptScript is keptScript, for the specs that hold its stdin themselves.
 const KeptScript = keptScript
+
+// RunCommand is runCommand, which RadosgwAdmin runs the harness's scripts
+// through.
+var RunCommand = runCommand
