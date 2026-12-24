@@ -53,12 +53,17 @@ type Launcher interface {
 // else bounds a call stuck in librados: go test's -timeout does not apply to
 // benchmarks (testing.(*M).Run stops its alarm before it runs them), and a
 // sync-mode call returns only when librados does.
-type watchdog struct{}
+type watchdog struct {
+	// withTimeout starts a run's limit, and the grace of a floor run's client.
+	withTimeout func(context.Context, time.Duration) (context.Context, context.CancelFunc)
+}
+
+func newWatchdog() watchdog { return watchdog{withTimeout: context.WithTimeout} }
 
 // Bench runs a benchmark process. Past the limit it gets SIGTERM, and SIGKILL
 // once the grace has passed too.
-func (watchdog) Bench(ctx context.Context, p Process) (int, error) {
-	bounded, cancel := context.WithTimeout(ctx, p.Limit)
+func (w watchdog) Bench(ctx context.Context, p Process) (int, error) {
+	bounded, cancel := w.withTimeout(ctx, p.Limit)
 	defer cancel()
 	cmd := exec.CommandContext(bounded, p.Path, p.Args...) //nolint:gosec // the binary is the benchmark this command built
 	cmd.Env = append(os.Environ(), p.Env...)
@@ -85,7 +90,7 @@ func (watchdog) Bench(ctx context.Context, p Process) (int, error) {
 // that stalls before the container runs leaves the kill nothing to kill. A
 // run that fails has its container killed too, should the client have left
 // it running.
-func (watchdog) Floor(ctx context.Context, c Container) error {
+func (w watchdog) Floor(ctx context.Context, c Container) error {
 	cmd := exec.Command(c.Engine, append([]string{"run", "--rm", "--name", c.Name}, c.Args...)...) //nolint:gosec,noctx // the configured engine, bounded by the watchdog below rather than a context
 	cmd.Stdout, cmd.Stderr = c.Out, c.Out
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -97,8 +102,9 @@ func (watchdog) Floor(ctx context.Context, c Container) error {
 	// anything still receives.
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
-	limit := time.NewTimer(c.Limit)
-	defer limit.Stop()
+	// Without ctx's end, which has a case of its own.
+	limit, stopLimit := w.withTimeout(context.WithoutCancel(ctx), c.Limit)
+	defer stopLimit()
 	var stopped error
 	select {
 	case err := <-done:
@@ -106,17 +112,17 @@ func (watchdog) Floor(ctx context.Context, c Container) error {
 			c.kill(ctx)
 		}
 		return err
-	case <-limit.C:
+	case <-limit.Done():
 		stopped = fmt.Errorf("%w of %s", ErrStopped, c.Limit)
 	case <-ctx.Done():
 		stopped = context.Cause(ctx)
 	}
 	c.kill(ctx)
-	grace := time.NewTimer(c.Grace)
-	defer grace.Stop()
+	grace, stopGrace := w.withTimeout(context.WithoutCancel(ctx), c.Grace)
+	defer stopGrace()
 	select {
 	case <-done:
-	case <-grace.C:
+	case <-grace.Done():
 		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
 			return errors.Join(stopped, fmt.Errorf("killing the client of %s: %w", c.Name, err))
 		}

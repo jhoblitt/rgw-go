@@ -13,7 +13,13 @@ var RunWith = run
 
 // Watchdog is the Launcher that runs benchmark processes on this host, so
 // that a spec can run its stop against a real process.
-var Watchdog Launcher = watchdog{}
+var Watchdog Launcher = newWatchdog()
+
+// WatchdogWith is Watchdog with withTimeout standing in for
+// context.WithTimeout, so that a spec can say when a limit or a grace passes.
+func WatchdogWith(withTimeout func(context.Context, time.Duration) (context.Context, context.CancelFunc)) Launcher {
+	return watchdog{withTimeout: withTimeout}
+}
 
 // Sample is one noise sample against proc at now, with sleep standing in for
 // the wait across the window.
