@@ -43,7 +43,7 @@ var _ = Describe("a build for runs to come", func() {
 		write("go.mod", "module m\n")
 		write("internal/a/a.go", "package a\n")
 		for _, p := range []string{"internal/a", "internal/b"} {
-			write(p+"/x_test.go", "package x // cephtest.CheckCluster\n")
+			write(p+"/x_test.go", "package x // "+checkcluster.Marker+"\n")
 		}
 		write("bin/go", fakeGo)
 		GinkgoT().Setenv("PATH", filepath.Join(root, "bin")+":"+os.Getenv("PATH"))

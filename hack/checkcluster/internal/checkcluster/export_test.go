@@ -26,6 +26,9 @@ var (
 	LetGo           = letGo
 )
 
+// Marker is how a spec's file names the label of a run's specs.
+var Marker = string(marker)
+
 // Health is a health check's answer, with the cluster's age.
 type Health struct {
 	Other, Broken error

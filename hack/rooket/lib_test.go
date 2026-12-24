@@ -323,6 +323,16 @@ var _ = Describe("the OSD's disk, which RGW_GO_OSD_DISK places", func() {
 		Expect(made.Mode()).To(Equal(os.ModeDir | 0o700))
 	})
 
+	It("stays while the kernel exports it", func(ctx SpecContext) {
+		image := filepath.Join(GinkgoT().TempDir(), "rgw-go-squid-specdisk", "worker0-disk0.img")
+		Expect(os.Mkdir(filepath.Dir(image), 0o700)).To(Succeed())
+		Expect(os.WriteFile(image, nil, 0o600)).To(Succeed())
+		_, stderr, err := libRun(ctx, `export RGW_GO_CLUSTER=specdisk; use_release squid; osd_image() { echo it; }; remove_disk "$1"`, image)
+		Expect(err).To(HaveOccurred())
+		Expect(stderr).To(ContainSubstring("the kernel still exports " + image))
+		Expect(image).To(BeAnExistingFile())
+	})
+
 	It("goes with its directory when the cluster does, and is no error when rooket removed it", func(ctx SpecContext) {
 		image := filepath.Join(GinkgoT().TempDir(), "rgw-go-squid-specdisk", "worker0-disk0.img")
 		Expect(os.Mkdir(filepath.Dir(image), 0o700)).To(Succeed())

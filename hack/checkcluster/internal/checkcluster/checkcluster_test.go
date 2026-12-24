@@ -24,15 +24,17 @@ var all = []string{"internal/cls/gc", "internal/cls/lock", "internal/driver", "i
 
 var _ = Describe("the packages of a run", func() {
 	It("are those whose test files name the label", func() {
+		// In full, it would make this package one of them.
+		label := checkcluster.Marker
 		root := GinkgoT().TempDir()
 		for name, src := range map[string]string{
-			"internal/a/a_test.go":          `var _ = Describe("a", cephtest.CheckCluster, f)`,
-			"internal/a/b_test.go":          `var _ = Describe("b", cephtest.CheckCluster, f)`,
-			"internal/a/c/c_test.go":        `var _ = Describe("c", cephtest.CheckCluster, f)`,
+			"internal/a/a_test.go":          `var _ = Describe("a", ` + label + `, f)`,
+			"internal/a/b_test.go":          `var _ = Describe("b", ` + label + `, f)`,
+			"internal/a/c/c_test.go":        `var _ = Describe("c", ` + label + `, f)`,
 			"internal/unit/unit_test.go":    `var _ = Describe("unit", f)`,
-			"internal/a/testdata/x_test.go": `cephtest.CheckCluster`,
-			"internal/lib/lib.go":           `// cephtest.CheckCluster`,
-			".cache/y_test.go":              `cephtest.CheckCluster`,
+			"internal/a/testdata/x_test.go": label,
+			"internal/lib/lib.go":           `// ` + label,
+			".cache/y_test.go":              label,
 		} {
 			Expect(os.MkdirAll(filepath.Join(root, filepath.Dir(name)), 0o755)).To(Succeed())
 			Expect(os.WriteFile(filepath.Join(root, name), []byte(src), 0o600)).To(Succeed())
