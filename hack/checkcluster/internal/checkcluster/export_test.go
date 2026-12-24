@@ -3,6 +3,7 @@ package checkcluster
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -130,13 +131,79 @@ func (l Locks) Lease(run string) (func() error, error) {
 	return f.Close, err
 }
 
+// Running is a run that has its slots and its lease.
+type Running struct {
+	Name string
+	End  func() error
+	r    *runner
+}
+
+func Hold(ctx context.Context, l Locks, procs int) (Running, error) {
+	r := &runner{release: "squid", procs: procs, stdout: io.Discard, stderr: io.Discard}
+	end, err := r.hold(ctx, l.l)
+	return Running{r.name, end, r}, err
+}
+
+// Ginkgo runs script in root where the run runs Ginkgo.
+func (r Running) Ginkgo(ctx context.Context, root, script string) error {
+	r.r.root = root
+	return r.r.ginkgo(ctx, "ceph.conf", binaries{ginkgo: []string{"bash", "-c", script}})
+}
+
+// Die leaves the run's locks as they are when it is killed.
+func (r Running) Die() error {
+	var errs []error
+	for _, f := range r.r.locks {
+		errs = append(errs, f.Close())
+	}
+	return errors.Join(errs...)
+}
+
 // Admin is a cluster under the admin's client.
 type Admin struct{ c *cluster }
 
+// Connect connects to the cluster whose client config conf is in.
 func Connect(ctx context.Context, conf string) (Admin, error) {
-	c, err := connect(ctx, site{Name: "the integration cluster", Dir: filepath.Dir(conf)})
+	st := site{Dir: filepath.Dir(conf)}
+	name, err := os.ReadFile(filepath.Join(st.Dir, "cluster"))
+	if err != nil {
+		return Admin{}, err
+	}
+	st.Name = strings.TrimSpace(string(name))
+	c, err := connect(ctx, st)
 	return Admin{c}, err
 }
+
+// Locks are the cluster's, as every run on it takes them.
+func (a Admin) Locks() (Locks, error) {
+	dir, err := lockDir()
+	return Locks{locks{dir: dir, name: a.c.site.Name}}, err
+}
+
+// Run runs the package internal/a of the build in root on the cluster, which
+// the run's client config says has the id fsid.
+func (a Admin) Run(ctx context.Context, root, fsid string) error {
+	f, err := a.c.facts(ctx)
+	if err != nil {
+		return err
+	}
+	version, err := a.c.version(ctx)
+	if err != nil {
+		return err
+	}
+	st := a.c.site
+	st.fsid, st.Harness, st.Version = fsid, f.Harness, strings.Fields(version)[2]
+	out := filepath.Join(root, "out")
+	if err := os.MkdirAll(out, 0o700); err != nil {
+		return err
+	}
+	return (&runner{
+		release: "squid", prebuilt: true, procs: 1, timeout: time.Minute, patterns: []string{"./internal/a"},
+		root: root, tags: "t", stdout: io.Discard, stderr: io.Discard, out: out, site: st, seconds: map[string]float64{},
+	}).run(ctx)
+}
+
+func (a Admin) FSID() (string, error) { return a.c.FSID() }
 
 func (a Admin) Close() error { return a.c.Close() }
 

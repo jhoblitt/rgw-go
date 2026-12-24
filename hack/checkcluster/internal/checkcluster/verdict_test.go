@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -85,6 +86,13 @@ var _ = Describe("the verdict on a run", func() {
 		Expect(os.WriteFile(filepath.Join(out, specrun.ReportFile), b, 0o600)).To(Succeed())
 		_, err = checkcluster.Verdict(ctx, "/src", out, "y", func(context.Context) error { return nil }, []string{"internal/a"}, nil)
 		Expect(err).To(MatchError(checkcluster.ErrNoSpecs))
+	})
+
+	It("blames the cluster when the watch stopped the run, whatever the report says", func(ctx SpecContext) {
+		said, err := verdict(ctx, "", nil, fmt.Errorf("%w: osd.0 is gone", checkcluster.ErrStopped), spec("f", types.SpecStateFailed, "boom"))
+		Expect(err).To(MatchError(And(ContainSubstring("osd.0 is gone"), ContainSubstring("says nothing of rgw-go"), ContainSubstring("RELEASE=squid"))))
+		Expect(err).To(MatchError(checkcluster.ErrStopped))
+		Expect(said).To(BeEmpty())
 	})
 
 	It("blames the cluster when it fails its health check now", func(ctx SpecContext) {

@@ -196,6 +196,20 @@ var _ = Describe("make cluster-shared", func() {
 		Expect(c.share(ctx, false, short)).To(MatchError(ContainSubstring("started and is not sound")))
 	})
 
+	It("waits for another that is at it, however long that takes, and uses its cluster", func(ctx SpecContext) {
+		c := newCluster("exit 3")
+		c.Broken = errors.New("no client config")
+		c.script("up.sh", "echo up >>trace\nsleep 1\ntouch started")
+		both := make(chan error)
+		go func() { both <- c.share(ctx, false, short) }()
+		Eventually(c.calls).Should(ContainElement("up"))
+		go func() { both <- c.share(ctx, false, short) }()
+		for range 2 {
+			Eventually(both).WithTimeout(10 * time.Second).Should(Receive(BeNil()))
+		}
+		Expect(c.calls()).To(Equal([]string{"attach", "attach", "down", "up"}))
+	})
+
 	It("ends only once the take-down has, when it is interrupted in the middle of one", func(ctx SpecContext) {
 		c := newCluster("")
 		c.Broken = errBroken

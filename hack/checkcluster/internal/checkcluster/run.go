@@ -82,6 +82,28 @@ func (r *runner) ginkgo(ctx context.Context, conf string, b binaries) error {
 	return cmd.Run()
 }
 
+// hold waits for the run's slots, names the run, whose pools a sweep takes to
+// be as old as its name says, and takes the name's lease. end lets go of all.
+func (r *runner) hold(ctx context.Context, l locks) (end func() error, err error) {
+	r.locks, err = l.slots(ctx, r.procs, func(busy []string) {
+		slog.InfoContext(ctx, "waiting for process slots", slog.String("cluster", l.name), slog.Int("procs", r.procs), slog.Any("held_by", busy))
+	})
+	if err != nil {
+		return nil, err
+	}
+	r.name = checkrun.NewRun(time.Now())
+	lease, err := l.lease(r.name)
+	if err != nil {
+		letGo(r.locks)
+		return nil, err
+	}
+	r.locks = append(r.locks, lease)
+	return func() error {
+		defer letGo(r.locks)
+		return os.Remove(lease.Name())
+	}, nil
+}
+
 // run runs the specs. Its error says which of three things went wrong: the
 // run could not start, the cluster broke, or specs failed.
 func (r *runner) run(ctx context.Context) (err error) {
@@ -110,24 +132,15 @@ func (r *runner) run(ctx context.Context) (err error) {
 	}
 
 	l := locks{dir: dir, name: r.site.Name}
+	var end func() error
 	err = r.phase("slots", func() (err error) {
-		r.locks, err = l.slots(ctx, r.procs, func(busy []string) {
-			slog.InfoContext(ctx, "waiting for process slots", slog.String("cluster", r.site.Name), slog.Int("procs", r.procs),
-				slog.Any("held_by", busy))
-		})
+		end, err = r.hold(ctx, l)
 		return err
 	})
 	if err != nil {
 		return err
 	}
-	defer func() { letGo(r.locks) }()
-	r.name = checkrun.NewRun(time.Now())
-	lease, err := l.lease(r.name)
-	if err != nil {
-		return err
-	}
-	r.locks = append(r.locks, lease)
-	defer func() { err = errors.Join(err, os.Remove(lease.Name())) }()
+	defer func() { err = errors.Join(err, end()) }()
 
 	var c *cluster
 	err = r.phase("health", func() (err error) {
@@ -153,7 +166,7 @@ func (r *runner) run(ctx context.Context) (err error) {
 		}))
 		slog.InfoContext(cleanup, "run over", slog.String("run", r.name), slog.Any("seconds", r.seconds))
 	}()
-	if err := r.phase("pools", func() (err error) {
+	err = r.phase("pools", func() (err error) {
 		swept, err := c.sweep(ctx, l, time.Now())
 		if len(swept) > 0 {
 			slog.InfoContext(ctx, "removed what dead runs left", slog.Any("names", swept))
@@ -163,25 +176,30 @@ func (r *runner) run(ctx context.Context) (err error) {
 		}
 		conf, err = c.open(ctx, r.name, r.out)
 		return err
-	}); err != nil {
+	})
+	if err != nil {
 		return fmt.Errorf("no spec ran: opening the run's pools on %s: %w", r.site.Name, err)
 	}
 
 	specs := r.phase("specs", func() error {
 		return watched(ctx, watchEvery, c.look, func(ctx context.Context) error { return r.ginkgo(ctx, conf, b) })
 	})
-	switch {
-	case ctx.Err() != nil:
+	if ctx.Err() != nil {
 		return fmt.Errorf("interrupted: %w", context.Cause(ctx))
-	case errors.Is(specs, errStopped):
-		return fmt.Errorf("%w; what the specs report says nothing of rgw-go. The cluster is %s (%s)", specs, r.site.Name, r.site.remedy(r.release))
 	}
-	return errors.Join(r.verdict(ctx, func(ctx context.Context) error { return c.check(ctx).err() }, pkgs, specs), r.record(ctx, c, start))
+	err = r.verdict(ctx, func(ctx context.Context) error { return c.check(ctx).err() }, pkgs, specs)
+	if errors.Is(err, errStopped) {
+		return err
+	}
+	return errors.Join(err, r.record(ctx, c, start))
 }
 
 // verdict says what the specs' outcome means, which on a failure takes the
-// health check again.
+// health check again, unless the watch has said already.
 func (r *runner) verdict(ctx context.Context, check func(context.Context) error, pkgs []string, specs error) error {
+	if errors.Is(specs, errStopped) {
+		return fmt.Errorf("%w; what the specs report says nothing of rgw-go. The cluster is %s (%s)", specs, r.site.Name, r.site.remedy(r.release))
+	}
 	suites, err := specrun.ReadReport(filepath.Join(r.out, specrun.ReportFile), r.root)
 	if err != nil {
 		return errors.Join(specs, err)

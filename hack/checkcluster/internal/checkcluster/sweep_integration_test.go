@@ -18,7 +18,9 @@ var _ = Describe("the sweep of dead runs", Label("integration"), func() {
 		c, err := checkcluster.Connect(ctx, cephtest.Conf())
 		Expect(err).NotTo(HaveOccurred())
 		DeferCleanup(c.Close)
-		l := checkcluster.NewLocks(GinkgoT().TempDir())
+		// Runs may be on the cluster, whose leases the sweep has to see.
+		l, err := c.Locks()
+		Expect(err).NotTo(HaveOccurred())
 		old, young := checkrun.NewRun(time.Now().Add(-4*time.Hour)), checkrun.NewRun(time.Now())
 		for _, run := range []string{old, young} {
 			Expect(c.Open(ctx, run, GinkgoT().TempDir())).To(Succeed())

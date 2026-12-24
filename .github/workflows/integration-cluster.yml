@@ -92,6 +92,8 @@ jobs:
 
       - name: Integration suite
         if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        env:
+          XDG_RUNTIME_DIR: ${{ runner.temp }} # for hack/checkcluster's locks
         run: make integration "RELEASE=${RELEASE}"
 
       # Before the admin steps: the gate counts users, and the suites create
