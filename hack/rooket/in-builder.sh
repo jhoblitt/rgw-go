@@ -12,7 +12,8 @@
 # RGW_GO_SERVICE_MAP, which the Makefile exports to every target that runs a
 # host rgw-go, goes in too, so that an rgw-go a command in the builder starts
 # stays out of the manager's service map as well. RGW_GO_CLUSTER, which
-# ends the cluster's name, goes in with it. So do the locks by which the runs
+# ends the cluster's name, goes in with it, and so do the CHECKCLUSTER_
+# variables, by which make check-cluster gets what it was given, and the locks by which the runs
 # of make check-cluster share the cluster (hack/checkcluster), as a run in a
 # builder finds them where the container has its temporary files.
 #
@@ -47,5 +48,8 @@ for lock in "${locks}".{runs,queue,start,slot{0..15}}; do
 done
 env=(-e ROOKET_NAME)
 [[ -z "${RGW_GO_CLUSTER:-}" ]] || env+=(-e RGW_GO_CLUSTER)
+for name in "${!CHECKCLUSTER_@}"; do
+	env+=(-e "${name}")
+done
 [[ -z "${RGW_GO_SERVICE_MAP+set}" ]] || env+=(-e RGW_GO_SERVICE_MAP)
 exec "${here}/../image/run.sh" --network=host "${mounts[@]}" "${env[@]}" -- "${release}" "$@"

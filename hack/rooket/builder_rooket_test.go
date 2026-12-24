@@ -152,7 +152,7 @@ var _ = Describe("in-builder.sh", func() {
 		}
 	})
 
-	DescribeTable("passes the Makefile's RGW_GO_SERVICE_MAP and RGW_GO_CLUSTER into the builder by name when set",
+	DescribeTable("passes the Makefile's variables into the builder by name when set",
 		func(ctx SpecContext, env, want []string) {
 			run, _, _, _ := inBuilder(ctx, env...)
 			Expect(passed(run)).To(Equal(want))
@@ -160,6 +160,8 @@ var _ = Describe("in-builder.sh", func() {
 		Entry("set false, as the Makefile exports it", []string{"RGW_GO_SERVICE_MAP=false"},
 			[]string{"ROOKET_NAME", "RGW_GO_SERVICE_MAP"}),
 		Entry("a cluster's suffix", []string{"RGW_GO_CLUSTER=c16"}, []string{"ROOKET_NAME", "RGW_GO_CLUSTER"}),
+		Entry("what make check-cluster was given", []string{"CHECKCLUSTER_FOCUS=a copy's", "CHECKCLUSTER_PROCS=4"},
+			[]string{"ROOKET_NAME", "CHECKCLUSTER_FOCUS", "CHECKCLUSTER_PROCS"}),
 		Entry("unset, as outside the Makefile's targets", []string(nil), []string{"ROOKET_NAME"}),
 	)
 })

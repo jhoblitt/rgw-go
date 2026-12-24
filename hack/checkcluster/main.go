@@ -35,8 +35,8 @@
 // check or is a day old and idle. It holds every process slot when it takes a
 // cluster down, so it takes none from under a run.
 //
-// A flag can also come from CHECKCLUSTER_ and its name in capitals, or from
-// the config file --config names.
+// A flag can also come from CHECKCLUSTER_ and its name in capitals, as the make
+// targets give it, or from the config file --config names.
 package main
 
 import (

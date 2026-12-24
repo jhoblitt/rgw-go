@@ -62,26 +62,28 @@ func newRootCmd(stdin io.Reader, stdout, stderr io.Writer) *cobra.Command {
 
 func newBuildCmd(v *viper.Viper) *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "build --tags TAGS [PACKAGE...]",
+		Use:   "build --tags TAGS",
 		Short: "Compile what run --built needs, for either release",
-		RunE: func(cmd *cobra.Command, patterns []string) error {
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
 			root, err := findRoot()
 			if err != nil {
 				return err
 			}
 			c := checkout{root: root, tags: v.GetString("tags"), stdout: cmd.OutOrStdout(), stderr: cmd.ErrOrStderr()}
-			return c.build(cmd.Context(), patterns)
+			return c.build(cmd.Context(), strings.Fields(v.GetString("packages")))
 		},
 	}
-	cmd.Flags().String("tags", "", "the build tags of the specs")
+	addPackageFlags(cmd)
 	return cmd
 }
 
 func newRunCmd(v *viper.Viper) *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "run --release RELEASE --tags TAGS [PACKAGE...]",
+		Use:   "run --release RELEASE --tags TAGS",
 		Short: "Run the packages' cluster specs, every package's by default",
-		RunE: func(cmd *cobra.Command, patterns []string) error {
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
 			release, root, err := target(v)
 			if err != nil {
 				return err
@@ -105,21 +107,26 @@ func newRunCmd(v *viper.Viper) *cobra.Command {
 			defer done()
 			r := &runner{
 				release: release, prebuilt: v.GetBool("built"), focus: v.GetString("focus"), procs: v.GetInt("procs"),
-				timeout: v.GetDuration("timeout"), patterns: patterns,
+				timeout: v.GetDuration("timeout"), patterns: strings.Fields(v.GetString("packages")),
 				root: root, tags: v.GetString("tags"), stdout: cmd.OutOrStdout(), stderr: cmd.ErrOrStderr(),
 				out: out, site: st, seconds: map[string]float64{},
 			}
 			return r.run(ctx)
 		},
 	}
+	addPackageFlags(cmd)
 	f := cmd.Flags()
-	f.String("tags", "", "the build tags of the specs")
 	f.Bool("built", false, "compile nothing, and run what checkcluster build compiled from these sources")
 	f.String("focus", "", "run only the specs whose text matches this regular expression")
 	f.Int("procs", 4, "the spec processes to run at once, each a slot of the cluster's "+strconv.Itoa(Slots))
 	f.Duration("timeout", time.Hour, "how long the specs may take")
 	f.String("out", "", "where the run's results go (default hack/checkcluster/out/RELEASE)")
 	return cmd
+}
+
+func addPackageFlags(cmd *cobra.Command) {
+	cmd.Flags().String("tags", "", "the build tags of the specs")
+	cmd.Flags().String("packages", "", "the packages, as go names them, with spaces between them (default every one with a cluster spec)")
 }
 
 func newSharedCmd(v *viper.Viper) *cobra.Command {
@@ -232,6 +239,17 @@ func configure(cmd *cobra.Command, v *viper.Viper, stderr io.Writer) error {
 		v.SetConfigFile(cfg)
 		if err := v.ReadInConfig(); err != nil {
 			return fmt.Errorf("reading config %s: %w", cfg, err)
+		}
+	}
+	// A flag refuses a value that is not of its kind. The same from the
+	// environment or the config file would read as 0 or false.
+	for _, name := range []string{"built", "procs", "timeout", "replace"} {
+		f := cmd.Flags().Lookup(name)
+		if f == nil {
+			continue
+		}
+		if err := f.Value.Set(v.GetString(name)); err != nil {
+			return fmt.Errorf("--%s, or %s_%s: %w", name, envPrefix, strings.ToUpper(name), err)
 		}
 	}
 	return errors.Join(setupLogging(v, stderr), os.Unsetenv("CEPH_ARGS"), os.Unsetenv("CEPH_CONF"))

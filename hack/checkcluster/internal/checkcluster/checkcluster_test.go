@@ -316,6 +316,15 @@ var _ = Describe("Run", func() {
 		Expect(run(ctx, "run", "--release", "reef")).To(MatchError(ContainSubstring(`--release is squid or tentacle, not "reef"`)))
 	})
 
+	DescribeTable("refuses a value from the environment that is not of its flag's kind", func(ctx SpecContext, command, name, value string) {
+		GinkgoT().Setenv(name, value)
+		Expect(run(ctx, command, "--release", "squid")).To(MatchError(ContainSubstring(name)))
+	},
+		Entry("PROCS=many", "run", "CHECKCLUSTER_PROCS", "many"),
+		Entry("REPLACE=yes", "shared", "CHECKCLUSTER_REPLACE", "yes"),
+		Entry("a time without a unit", "run", "CHECKCLUSTER_TIMEOUT", "30"),
+	)
+
 	It("fails without a cluster, says how to get one, and looks for no other", func(ctx SpecContext) {
 		root := GinkgoT().TempDir()
 		pins := filepath.Join(root, "hack", "rooket", "pins.sh")

@@ -300,8 +300,9 @@ SERVICE_MAP_OFF_TARGETS = integration admin-gate lc-gate gate read-gate rgw-go-u
 $(SERVICE_MAP_OFF_TARGETS): export RGW_GO_SERVICE_MAP = false
 
 .PHONY: need-release
+need-release: export RELEASE_GIVEN = $(value RELEASE)
 need-release:
-	@case "$(RELEASE)" in squid | tentacle) ;; *) echo "set RELEASE=squid or RELEASE=tentacle" >&2; exit 1 ;; esac
+	@case "$$RELEASE_GIVEN" in squid | tentacle) ;; *) echo "set RELEASE=squid or RELEASE=tentacle" >&2; exit 1 ;; esac
 
 # Where the OSD's disk is: memory, or a directory on disk. Unset, the shared
 # cluster's is in memory and any other's in rooket's state directory. It never
@@ -333,29 +334,41 @@ REPLACE ?= false
 # starts: it takes the cluster's suffix, the release and the start's command.
 CLUSTER_START_WITH ?=
 
+# hack/checkcluster reads what these targets take from its environment, as it
+# is: a spec's name, which FOCUS matches, may hold any character that a shell,
+# or make without $(value), would act on. make gives its commands a variable of
+# its command line too, and expands it for them unless it is unexported.
+unexport PKGS FOCUS PROCS REPLACE CLUSTER_START_WITH CLUSTER_DISK CLUSTER_DISK_GB
+CHECKCLUSTER_TARGETS = check-cluster check-cluster-build check-cluster-run cluster-shared
+$(CHECKCLUSTER_TARGETS): export CHECKCLUSTER_RELEASE = $(value RELEASE)
+$(CHECKCLUSTER_TARGETS): export CHECKCLUSTER_TAGS = $(SPEC_TAGS)
+$(CHECKCLUSTER_TARGETS): export CHECKCLUSTER_PACKAGES = $(value PKGS)
+$(CHECKCLUSTER_TARGETS): export CHECKCLUSTER_FOCUS = $(value FOCUS)
+$(CHECKCLUSTER_TARGETS): export CHECKCLUSTER_PROCS = $(value PROCS)
+$(CHECKCLUSTER_TARGETS): export CHECKCLUSTER_REPLACE = $(value REPLACE)
+$(CHECKCLUSTER_TARGETS): export CHECKCLUSTER_START_WITH = $(value CLUSTER_START_WITH)
+
 .PHONY: check-cluster
 check-cluster: need-release ## Run the RELEASE's cluster specs, or those of PKGS that match FOCUS, on the shared cluster or this checkout's own
-	$(CGO_RUN_RELEASE) go run "-tags=$(GO_TAGS)" ./hack/checkcluster run --release $(RELEASE) --tags "$(SPEC_TAGS)" \
-	  --procs $(PROCS) $(if $(FOCUS),--focus '$(FOCUS)') $(PKGS)
+	$(CGO_RUN_RELEASE) go run "-tags=$(GO_TAGS)" ./hack/checkcluster run
 
 # check-cluster in two, for a host where builds take a lock: the first
 # compiles, for both releases, and the second waits for the cluster and runs
 # the specs.
 .PHONY: check-cluster-build
 check-cluster-build: ## Compile the cluster specs of PKGS for check-cluster-run, on either release
-	go run "-tags=$(GO_TAGS)" ./hack/checkcluster build --tags "$(SPEC_TAGS)" $(PKGS)
+	go run "-tags=$(GO_TAGS)" ./hack/checkcluster build
 
 .PHONY: check-cluster-run
 check-cluster-run: need-release ## Run what check-cluster-build compiled, as check-cluster does, and compile nothing
 	@test -x hack/checkcluster/out/bin/checkcluster || { echo "make check-cluster-build first" >&2; exit 1; }
-	hack/checkcluster/out/bin/checkcluster run --built --release $(RELEASE) --tags "$(SPEC_TAGS)" \
-	  --procs $(PROCS) $(if $(FOCUS),--focus '$(FOCUS)') $(PKGS)
+	hack/checkcluster/out/bin/checkcluster run --built
 
 .PHONY: cluster-shared
+cluster-shared: export RGW_GO_OSD_DISK = $(or $(value CLUSTER_DISK),memory)
+cluster-shared: export RGW_GO_OSD_DISK_GB = $(value CLUSTER_DISK_GB)
 cluster-shared: need-release ## Attach this checkout to the host's shared RELEASE cluster, starting it when none is sound (REPLACE=true: a new one)
-	ROOKET=$(ROOKET_BIN) RGW_GO_OSD_DISK=$(or $(CLUSTER_DISK),memory) RGW_GO_OSD_DISK_GB=$(CLUSTER_DISK_GB) \
-	  go run "-tags=$(GO_TAGS)" ./hack/checkcluster shared --release $(RELEASE) --replace=$(REPLACE) \
-	  --start-with '$(CLUSTER_START_WITH)'
+	ROOKET=$(ROOKET_BIN) go run "-tags=$(GO_TAGS)" ./hack/checkcluster shared
 
 # Every package outside test/ whose specs carry the integration label; the
 # gate is make gate's. -ginkgo.fail-on-empty fails a package whose filter
