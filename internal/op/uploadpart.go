@@ -53,9 +53,9 @@ type UploadPart struct {
 	Params func(ctx context.Context, o *UploadPart) error
 	// Authorized, when set, is the rest of get_params and the checks
 	// radosgw makes in execute, those that read stored state: Execute calls
-	// it once the requester is authorized, the bucket's default encryption
-	// and the storage class refused. It fills the inputs it reads, the ACL
-	// among them.
+	// it once the requester is authorized and neither the storage class nor
+	// the bucket's default encryption refuses the part. It fills the inputs it
+	// reads, the ACL among them.
 	Authorized func(ctx context.Context, o *UploadPart) error
 	// ChecksumField is the request's checksum fields, which ChecksumForPart
 	// reads with the request's Trailers (ChecksumInput). A copy reads
@@ -70,13 +70,13 @@ type UploadPart struct {
 	// SSE-C source's key (refuseEncryptedSource).
 	SSECAlgorithm       *string
 	SSECKey, SSECKeyMD5 string
-	// EmptyEncryption is the protocol's refusal of a request that sent an
-	// encryption header it refuses with no value (emptyMessage in
-	// internal/s3), nil when it sent none. A part of an upload that stores a crypt mode answers by
-	// the mode and the SSE-C headers as sent, where the empty header is read
-	// as radosgw reads it; only a part of an upload without one is refused
-	// with it (refuseEmptyEncryption).
-	EmptyEncryption error
+	// Encryption is what a request that names an encryption asks for, which
+	// Params fills: EncryptionDefaults of its names, a customer's key refused.
+	// When it is nil the bucket's default alone decides. A part of an upload
+	// that stores a crypt mode answers by the mode and the SSE-C headers as
+	// sent, whatever Encryption holds; only a part of an upload without one is
+	// refused for it (Encryption.PartRefusal).
+	Encryption *Encryption
 	// Secure is rgw_transport_is_secure: TLS, or a forwarded protocol radosgw
 	// trusts.
 	Secure bool
@@ -260,8 +260,9 @@ func (o *UploadPart) VerifyPermission(ctx context.Context, r *Request) error {
 // must be one the zone has
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L576-L583 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L606-L613 at v20.2.4),
-// which VerifyPermission has checked for a copy before it read the source; a
-// bucket with a default encryption is refused; then Authorized runs. The
+// which VerifyPermission has checked for a copy before it read the source; the
+// bucket's default encryption, where get_encryption_defaults refuses it for a
+// part too (Encryption.DefaultRefusal); then Authorized runs. The
 // bucket's block of public ACLs has nothing to refuse, as a part that names
 // an ACL never reaches here (docs/differences.md, "UploadPart and
 // UploadPartCopy take no ACL header").
@@ -271,7 +272,11 @@ func (o *UploadPart) Execute(ctx context.Context, r *Request) error {
 			return err
 		}
 	}
-	if err := bucketEncryptionUnserved(r.BucketRec); err != nil {
+	enc, namesErr := encryptionOf(r, o.Encryption)
+	if namesErr != nil {
+		return namesErr
+	}
+	if err := enc.DefaultRefusal(); err != nil {
 		return err
 	}
 	if o.Authorized != nil {
@@ -301,9 +306,9 @@ func (o *UploadPart) Execute(ctx context.Context, r *Request) error {
 		err error
 	)
 	if o.CopySource {
-		res, err = o.copyPart(ctx, r, up)
+		res, err = o.copyPart(ctx, r, up, enc)
 	} else {
-		res, err = o.putPart(ctx, r, up)
+		res, err = o.putPart(ctx, r, up, enc)
 	}
 	if err != nil {
 		return err
@@ -324,7 +329,7 @@ func (o *UploadPart) Execute(ctx context.Context, r *Request) error {
 // so an unknown upload is ErrNoSuchUpload before any checksum field is read;
 // then the part is written under the request id with the head attrs up
 // holds.
-func (o *UploadPart) putPart(ctx context.Context, r *Request, up *Upload) (*PartResult, error) {
+func (o *UploadPart) putPart(ctx context.Context, r *Request, up *Upload, enc Encryption) (*PartResult, error) {
 	if err := aliasedUpload(o.UploadID); err != nil {
 		return nil, err
 	}
@@ -335,7 +340,7 @@ func (o *UploadPart) putPart(ctx context.Context, r *Request, up *Upload) (*Part
 	if err := o.refuseEncrypted(ctx, r, upAttrs); err != nil {
 		return nil, err
 	}
-	if err := o.refuseEmptyEncryption(); err != nil {
+	if err := o.refuseNamedEncryption(r, enc); err != nil {
 		return nil, err
 	}
 	ck, body, err := ChecksumForPart(ChecksumInput{Field: o.ChecksumField, Trailers: r.Trailers, Body: o.Body}, up.Checksum, r.Env.Zone.Release())
@@ -373,7 +378,7 @@ func (o *UploadPart) putPart(ctx context.Context, r *Request, up *Upload) (*Part
 // rgw-go refuses a cloud-tiered source with a range too, and checks the
 // conditions as CopyObject does, against the state the store copies, which
 // reads that state's bytes or fails (docs/differences.md).
-func (o *UploadPart) copyPart(ctx context.Context, r *Request, up *Upload) (*PartResult, error) {
+func (o *UploadPart) copyPart(ctx context.Context, r *Request, up *Upload, enc Encryption) (*PartResult, error) {
 	conds, perr := parseReadConds(o.IfModifiedSince, o.IfUnmodifiedSince, o.IfMatch, o.IfNoneMatch)
 	if perr != nil {
 		return nil, perr
@@ -398,7 +403,7 @@ func (o *UploadPart) copyPart(ctx context.Context, r *Request, up *Upload) (*Par
 	if err := o.refuseEncryptedSource(ctx, r); err != nil {
 		return nil, err
 	}
-	if err := o.refuseEmptyEncryption(); err != nil {
+	if err := o.refuseNamedEncryption(r, enc); err != nil {
 		return nil, err
 	}
 	if err := conds.check(o.src); err != nil {
@@ -430,17 +435,17 @@ func (o *UploadPart) refuseEncrypted(ctx context.Context, r *Request, upAttrs ma
 	})
 }
 
-// refuseEmptyEncryption is the refusal of an encryption header sent with no
-// value (EmptyEncryption), made once refuseEncrypted and refuseEncryptedSource
-// have passed, which they do for an upload and a source that store no crypt
-// mode, and for an unranged copy of a zero-byte source of any mode, which
-// decides nothing: an SSE-C upload, or a source, with such a header answers
-// by rgw_s3_prepare_decrypt's own refusal of it, where radosgw takes it for
-// no algorithm, and any other mode by its own. It must follow them, as the
-// answers they give are the ones radosgw gives and the part is refused
-// either way.
-func (o *UploadPart) refuseEmptyEncryption() error {
-	return o.EmptyEncryption
+// refuseNamedEncryption is the refusal of the encryption the part's request
+// names (Encryption.PartRefusal), an algorithm or a name sent with no value,
+// made once refuseEncrypted and refuseEncryptedSource have passed, which they
+// do for an upload and a source that store no crypt mode, and for an unranged
+// copy of a zero-byte source of any mode, which decides nothing: an SSE-C
+// upload, or a source, with such a header answers by rgw_s3_prepare_decrypt's
+// own refusal of it, where radosgw takes an empty one for no algorithm, and
+// any other mode by its own. It must follow them, as the answers they give
+// are the ones radosgw gives and the part is refused either way.
+func (o *UploadPart) refuseNamedEncryption(r *Request, enc Encryption) error {
+	return enc.PartRefusal(r, func(*Request) bool { return o.Secure })
 }
 
 // refuseEncryptedSource is RGWPutObj::get_data's decryption of a copy's

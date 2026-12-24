@@ -6830,10 +6830,11 @@ does the following.
     `requestAttrs`), so an `X-Goog-Meta-*` header stores nothing and GET and
     HEAD send nothing for it;
   - a write asks for encryption only by an `X-Amz-` header, the query or its
-    bucket's default, and the authorizer's encryption condition keys hold no
-    header under the six: a PutObject's and a CreateMultipartUpload's are the
+    bucket's default (`askedEncryption`, `internal/s3/askedencryption.go`),
+    and the authorizer's encryption condition keys hold no header under the
+    six: a PutObject's, a CreateMultipartUpload's and a part's are the
     settings the write itself takes (`Request.CryptAttrs`), the default's
-    among them for a PutObject, and any other write's read the `X-Amz-`
+    among them for a PutObject alone, and any other write's read the `X-Amz-`
     headers and, where radosgw reads it, the query (`cryptAttr`);
   - CreateBucket's object lock is `X-Amz-Bucket-Object-Lock-Enabled` alone,
     where radosgw honours it under the six as well.
@@ -7101,15 +7102,17 @@ does the following.
 
   A write that names encryption in the query with a value is refused all the
   same, so nothing a client may have asked to have encrypted is stored in the
-  clear, and it still is once phase 4 serves SSE-C. A PutObject is refused as
-  if a header had named it, but for two things: a header's value stands
-  before the query's, and a KMS key id, bucket key or context counts by its
-  name alone, so it can make the request one whose names do not go together,
-  and never gives a header's `aws:kms` its key id or context. An UploadPart
-  and an UploadPartCopy are answered 501 ("Writes that ask for encryption
-  answer 501, SSE-S3 and SSE-KMS until phase 2 and SSE-C until phase 4"). A
-  presigned SigV2 request's query meta, which it signs and rgw-go
-  folds into the headers ("A presigned SigV2 request's signed meta and
+  clear, and it still is once phase 4 serves SSE-C. A PutObject, an
+  UploadPart and an UploadPartCopy are refused as if a header had named it,
+  but for two things: a header's value stands before the query's, and a KMS
+  key id, bucket key or context counts by its name alone, so it can make the
+  request one whose names do not go together, and never gives a header's
+  `aws:kms` its key id or context. The same two hold for a
+  CreateMultipartUpload and a CopyObject, whose query radosgw reads on no
+  route ("Encryption named in the query of a write whose query radosgw
+  ignores is refused"). A presigned SigV2 request's query meta, which it
+  signs and rgw-go folds into the headers ("A presigned SigV2 request's signed
+  meta and
   session token mean the same in its headers and its query"), is read as
   before. SigV4, whose canonical query names each parameter, and anonymous
   requests, which sign nothing and may send the same names as headers,
@@ -7444,17 +7447,42 @@ rgw-go does the following.
   encryption.** radosgw's PutObject, UploadPart and UploadPartCopy read
   their parameters before authorizing, and `get_encryption_defaults` fills
   in the bucket's stored default algorithm and KMS key id when the request
-  names none (`rgw_rest_s3.cc:146-264` and `:2612` at v19.2.6, `:151-269`
-  and `:2773` at v20.2.4), so `s3:x-amz-server-side-encryption` and
+  names none
+  ([rgw_rest_s3.cc:154-272](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L154-L272)
+  and
+  [rgw_rest_s3.cc:2620](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L2620) at v19.2.7,
+  [rgw_rest_s3.cc:151-269](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L151-L269)
+  and
+  [rgw_rest_s3.cc:2773](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2773) at v20.2.4),
+  so `s3:x-amz-server-side-encryption` and
   `s3:x-amz-server-side-encryption-aws-kms-key-id` carry the bucket's
   default in the policy environment. rgw-go's PutObject fills them the same
-  way (`Request.CryptAttrs`, `internal/op/request.go`); its UploadPart and
-  UploadPartCopy add those keys from the request's headers and query string
-  alone. A part into a bucket with a default encryption is answered 501
-  ("Writes that ask for encryption answer 501, SSE-S3 and SSE-KMS until
-  phase 2 and SSE-C until phase 4"), so it fails in rgw-go either way; a
-  policy condition on these keys can make it fail with 403 AccessDenied
-  first.
+  way (`Request.CryptAttrs`, `internal/op/request.go`), since that default is
+  what it is to be encrypted with. A part takes nothing from the default: its
+  upload decided its encryption when it was created, and one of an upload
+  without encryption is stored in the clear under any default set since. So
+  rgw-go's UploadPart and UploadPartCopy fill those keys from the request's
+  headers and query string alone (`partEncryption`,
+  `internal/s3/multipart.go`), and a policy lets such a part through only
+  where the policy alone, without the default, takes an unencrypted write:
+  - under a `Deny` on the key's `Null`, or on any value but the default's
+    (`StringNotEquals`), or with nothing but an `Allow` that asks for the
+    default's value, a part that names no encryption is 403 and nothing is
+    stored, where radosgw answers 200 and stores it in the clear
+    (`docs/ceph-upstream-bugs.md`, "[radosgw passes an unencrypted part
+    through a policy that requires
+    encryption](ceph-upstream-bugs.md#radosgw-passes-an-unencrypted-part-through-a-policy-that-requires-encryption)");
+  - under a `Deny` on the default's own algorithm or key id, or with nothing
+    but an `Allow` that asks for the key's absence, the part is stored, where
+    radosgw answers 403: such a policy refuses an encryption, and the part
+    has none. So under a default of `AES256` and a `Deny` on `StringEquals`
+    `AES256`, which refuse every PutObject that names nothing, a part that
+    names nothing is stored in an upload begun before the default;
+  - a part that names nothing, of an upload a radosgw with a key server began
+    encrypted, is 403 under the first of these too, before the refusal of its
+    upload's crypt mode (`UploadPart.refuseEncrypted`,
+    `internal/op/uploadpart.go`), which it gets whatever a policy says;
+    radosgw's policy lets it through, and it is encrypted.
 - **`aws:SourceIp` from a variable that is not a request header is
   absent.** `rgw_remote_addr_param` may name any variable of radosgw's
   request environment, and radosgw sets `aws:SourceIp` to its value
@@ -7793,11 +7821,12 @@ rgw-go does the following.
   in this context", on both releases, whatever the value, an empty one
   included (`refuseACLHeaders`, `internal/s3/multipart.go`). The refusal
   reads the request's headers alone, so every requester meets it before the
-  permission check, after the bucket is found, a copy's source parsed and an
-  encryption header refused, and before the tag, object-lock and part-number
-  checks. Such a parameter in the query is no header and is ignored, as
-  radosgw ignores it. A PUT whose `uploadId` is empty is a PutObject and
-  takes the headers.
+  permission check, after the bucket is found, a copy's source parsed, and
+  encryption names that do not go together and an SSE-C name with a value
+  refused, and before the tag, object-lock and part-number checks. An
+  algorithm the part names is refused after it, once the upload is read. Such
+  a parameter in the query is no header and is ignored, as radosgw ignores
+  it. A PUT whose `uploadId` is empty is a PutObject and takes the headers.
 
   Amazon S3's API reference lists neither header in the request of
   [UploadPart](https://docs.aws.amazon.com/AmazonS3/latest/API/API_UploadPart.html)
@@ -11852,12 +11881,11 @@ does the following.
   ([rgw_rest.cc:1602-1627](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L1602-L1627),
   [rgw_op.cc:7576-7633](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7576-L7633),
   [rgw_rest_s3.cc:4709-4713](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L4709-L4713)).
-  rgw-go encrypts no write: it refuses one that asks for encryption, a
-  CreateMultipartUpload as a radosgw without a key server does
-  (docs/exclusions.md, "What radosgw answers without a key server") and one
-  that names a customer's key with 501, so only an upload a radosgw began can
-  be encrypted. Squid's radosgw stores no checksum in a part record, so
-  the rule changes nothing on Squid. rgw-go's CompleteMultipartUpload
+  rgw-go encrypts no write: it refuses one that asks for encryption
+  (docs/exclusions.md, "Key management: SSE-KMS and SSE-S3 with every
+  backend"), so only an upload a radosgw began can be encrypted. Squid's
+  radosgw stores no checksum in a part record, so the rule changes nothing on
+  Squid. rgw-go's CompleteMultipartUpload
   answers an SSE-C upload's combined checksum to no requester, as it asks
   for the key and refuses a request that names one 501 until phase 4 serves
   SSE-C, and on Tentacle refuses an SSE-KMS upload
@@ -13133,44 +13161,27 @@ does the following.
   radosgw's completion also sends its `version_id` on an error, the
   instance it drew for a completion that then failed; rgw-go sends the
   header on a success alone.
-- **Writes that ask for encryption answer 501, SSE-S3 and SSE-KMS until
-  phase 2 and SSE-C until phase 4.** radosgw
-  encrypts a PutObject, a CreateMultipartUpload or, on Tentacle, a
-  CopyObject that sends the SSE-C headers, and fails one that asks for
-  SSE-S3 or SSE-KMS, or, but for a CopyObject, that lands in a bucket with
-  a default encryption, when it has no key server
-  (`get_encryption_defaults`, `rgw_rest_s3.cc:146-264` at v19.2.6,
-  `:151-269` at v20.2.4). rgw-go encrypts nothing on the write path, so it
-  refuses such a write rather than store in the clear what a client asked to
-  have encrypted (docs/exclusions.md, "Key management: SSE-KMS and SSE-S3 with every
-  backend"). A PutObject and a CreateMultipartUpload that ask for SSE-S3 or
-  SSE-KMS, themselves or through their bucket's default, are refused as a
-  radosgw without a key server refuses them ("What radosgw answers without a
-  key server" there; `Encryption`, `internal/op/encryption.go`), with the
+- **A write that names a customer's key answers 501 until phase 4, and a
+  completion that names any encryption answers 501.** radosgw encrypts a
+  PutObject, a CreateMultipartUpload or, on Tentacle, a CopyObject that
+  sends the SSE-C headers. rgw-go encrypts nothing on the write path, so it
+  refuses a write that asks for encryption rather than store in the clear
+  what a client asked to have encrypted. One that asks for SSE-S3 or
+  SSE-KMS is refused as a radosgw without a key server refuses a PutObject
+  (docs/exclusions.md, "Key management: SSE-KMS and SSE-S3 with every
+  backend", item 2; `Encryption`, `internal/op/encryption.go`), with the
   differences the next entries name. The rest is answered 501
-  NotImplemented: a write that sends an SSE-C name until phase 4 encrypts
-  it, and a CopyObject and a part that ask for SSE-S3 or SSE-KMS until phase
-  2 answers those too. The 501 comes:
-  - to a PutObject carrying a value in an SSE-C name, one that starts
+  NotImplemented. The 501 comes:
+  - to a write carrying a value in an SSE-C name, one that starts
     `x-amz-server-side-encryption-customer-`, in an `X-Amz-` header or the
-    query, or in a header naming a copy source's SSE-C key, before the
-    permission check and before reading the body; and to a
-    CreateMultipartUpload carrying one, once the requester is authorized and
-    its other parameters are read, as its `get_params` runs in `execute`.
-    A name radosgw files with the encryption headers that neither Amazon S3
-    nor radosgw gives a meaning asks for nothing, and either write is stored
-    with its header's attr, as radosgw stores it;
-  - before the permission check, to a CopyObject carrying a value in any
-    `X-Amz-` header that radosgw takes for an encryption header, one whose
-    name starts `x-amz-server-side-en`
-    (`rgw_common.cc:413-464` at v19.2.6, `:426-477` at v20.2.4), and in one
-    naming a copy source's SSE-C key; and to an UploadPart or an
-    UploadPartCopy carrying one, or such a query parameter with a value,
-    which `map_qs_metadata` reads
-    (`rgw_rest_s3.cc:2591-2593` at v19.2.6, `:2752-2754` at v20.2.4);
-  - to a CopyObject, an UploadPart or an UploadPartCopy into a bucket whose
-    attrs hold a default encryption, once the requester is authorized, so a
-    refused requester gets 403 whatever the bucket holds.
+    query, or in a header naming a copy source's SSE-C key: to a PutObject,
+    a CopyObject, an UploadPart and an UploadPartCopy before the permission
+    check and before reading the body, and to a CreateMultipartUpload once
+    the requester is authorized and its other parameters are read, as its
+    `get_params` runs in `execute`. A name radosgw files with the encryption
+    headers that neither Amazon S3 nor radosgw gives a meaning asks for
+    nothing, and the write is stored, with its header's attr where radosgw
+    stores one.
 
     On each of these writes any instance of the header or parameter with a
     value asks, whichever instance comes last ("A write that sends
@@ -13179,16 +13190,22 @@ does the following.
     encryption names cannot go together, an SSE-C name beside another
     encryption name or a KMS key id, bucket key or context without
     `x-amz-server-side-encryption`, is answered 400 first, as radosgw
-    answers it, whatever the names hold. A refused write stores nothing: no
-    object, no upload, no part and no attr. radosgw acts on the value of a
-    header in `execute`, after `verify_permission`, so a requester it
-    would refuse 403 is answered 501 here, which shows only that no such
-    encryption is served, as docs/exclusions.md says of every request.
+    answers it, whatever the names hold. A CopyObject is 501 for its SSE-C
+    name whatever stands beside it, where v20.2.4's encrypts the copy with
+    the customer's key. A refused write stores nothing: no object, no upload,
+    no part and no attr. radosgw acts on the value of a header in `execute`,
+    after `verify_permission`, so a requester it would refuse 403 is
+    answered 501 here, which shows only that SSE-C is not served, as
+    docs/exclusions.md says of every request.
     radosgw takes the same header under its six other meta prefixes,
     `X-Goog-Server-Side-Encryption-Customer-Key` among them, which rgw-go's
     S3 API does not read, so a write naming encryption under one of them is
     stored unencrypted ("The S3 API reads X-Amz- headers only");
-  - to a CompleteMultipartUpload carrying a value in such a header, its
+  - to a CompleteMultipartUpload carrying a value in one of those names or
+    in any other `X-Amz-` header that radosgw takes for an encryption
+    header, one whose name starts `x-amz-server-side-en`
+    ([rgw_common.cc:413-464](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L413-L464) at v19.2.7,
+    [rgw_common.cc:426-477](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L426-L477) at v20.2.4), its
     query string read too, once the requester is authorized and before the
     body is read and the upload looked up, so no part is assembled, nothing
     is written and the upload and its parts stay. A completion encrypts
@@ -13228,12 +13245,12 @@ does the following.
     `Deny` on a `Null` condition of the key, a principal it names gets 403
     without the header and 501 with it, so rgw-go cannot complete that
     upload for that principal, where radosgw completes it once the header is
-    sent. This refusal outlives phase 2's answer to SSE-S3 and SSE-KMS:
-    radosgw without a key server has no failure for a completion, it
-    completes, so carrying that failure to the completion would bring the
-    bypass back. It stands until the completion checks its names against
-    the upload's crypt mode. A value anywhere wins over an empty instance,
-    as on the other writes; a completion with only empty names is the
+    sent. The completion does not get the other writes' answer to SSE-S3 and
+    SSE-KMS, since radosgw without a key server has no failure for a
+    completion: it completes, which would bring the bypass back. The refusal
+    stands until the completion checks its names against
+    the upload's crypt mode. A value anywhere wins over an empty instance; a
+    completion with only empty names is the
     empty-header rule's ("A write that sends `x-amz-server-side-encryption`,
     its KMS key id or an SSE-C header with no value is refused 400"), and
     one with none is unchanged (`completeMultipart`,
@@ -13248,14 +13265,16 @@ does the following.
   stores a write in the clear under a default that names a key id or a bucket
   key but no
   algorithm](ceph-upstream-bugs.md#radosgw-stores-a-write-in-the-clear-under-a-default-that-names-a-key-id-or-a-bucket-key-but-no-algorithm)").
-  rgw-go's PutObject and CreateMultipartUpload take the rule for one of
-  `aws:kms` with that key and refuse the write once the requester is
+  rgw-go's PutObject, CreateMultipartUpload and CopyObject take the rule for
+  one of `aws:kms` with that key and refuse the write once the requester is
   authorized, as they refuse any other `aws:kms` with a key id: 400
   InvalidArgument, "Failed to retrieve the actual key, kms-keyid: " and the
   id, or over plain HTTP 400 InvalidRequest (`op.EncryptionDefaults`,
   `internal/op/encryption.go`). The policy environment is radosgw's: a
   PutObject's holds the default's key id and no algorithm, so a `Deny` on
   the `Null` of `s3:x-amz-server-side-encryption` refuses it 403 first. A
+  part of an upload without encryption is stored, as radosgw stores it, since
+  a default does not reach an upload already under way. A
   rule with neither, `BucketKeyEnabled` alone among them, names no
   encryption, and the write is stored, as radosgw stores it.
   PutBucketEncryption refuses the key id without an algorithm, so only a
@@ -13267,19 +13286,99 @@ does the following.
   [rgw_rest_s3.cc:2589-2604](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L2589-L2604),
   [rgw_rest_s3.cc:2742-2757](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2742-L2757)),
   so a CreateMultipartUpload that names one there is answered 200 and its
-  upload is not encrypted, at v19.2.7 and v20.2.4. rgw-go refuses it, on
-  every authentication route, as if a header had named the encryption, once
-  the requester is authorized, when the query holds a value for
+  upload is not encrypted, and a CopyObject's copy is stored in the clear, at
+  v19.2.7 and v20.2.4. rgw-go refuses both, on every authentication route,
+  as if a header had named the encryption, when the query holds a value for
   `x-amz-server-side-encryption`, its KMS key id or an SSE-C name, in any
-  case: a presigned URL that signs the setting into its query is the
-  client's request for it (`queryEncryption`,
+  case, once the requester is authorized but for a CopyObject's SSE-C name,
+  which is 501 before: a presigned URL that signs the setting into its query
+  is the client's request for it (`queryEncryption`,
   `internal/s3/askedencryption.go`). The query's other names count beside
   one of those, so a bucket key beside `AES256` makes names that do not go
   together. A bucket key or a context alone, a name no gateway gives a
   meaning, and a name with no value ask for nothing, and are ignored as
   radosgw ignores them. None sets a condition key, as in radosgw: under a
-  `Deny` on the `Null` of `s3:x-amz-server-side-encryption` an upload whose
-  query alone names an algorithm is 403.
+  `Deny` on the `Null` of `s3:x-amz-server-side-encryption` an upload or a
+  copy whose query alone names an algorithm is 403.
+- **A CopyObject that names an encryption is refused as a PutObject is.** A
+  v19.2.7 radosgw's CopyObject reads no encryption header: it answers 200
+  and stores the copy in the clear, whatever the copy asked for. v20.2.4's
+  gives the copy's own algorithm what a PutObject's gets, and runs no
+  `get_encryption_defaults`, so it ignores a KMS key id, bucket key or
+  context without one (`docs/ceph-upstream-bugs.md`, "[radosgw's CopyObject
+  ignores the destination's default encryption, and Squid's every encryption
+  header](ceph-upstream-bugs.md#radosgws-copyobject-ignores-the-destinations-default-encryption-and-squids-every-encryption-header)").
+  rgw-go's gives a copy that names an algorithm the answer the same
+  release's radosgw without a key server gives a PutObject
+  (docs/exclusions.md, "What radosgw answers without a key server"), on both
+  releases, and nothing is copied. Two answers differ from v20.2.4's:
+  - a KMS key id, bucket key or context beside an algorithm other than
+    `aws:kms` is 400 InvalidArgument with `get_encryption_defaults`'
+    "algorithm <AES256> but got sse-kms attributes", where v20.2.4 gives the
+    algorithm's own 400;
+  - a KMS key id with a value and no algorithm is 400 InvalidArgument,
+    "incomplete rest sse parms: x-amz-server-side-encryption-aws-kms-key-id
+    not valid without kms", where both releases store the copy in the clear:
+    a client that names a key asks for it to be used. A bucket key or a
+    context without an algorithm only says how, so it is ignored, as radosgw
+    ignores it, and stored as the attr radosgw stores.
+
+  All of these come once the requester is authorized, and a copy names no
+  encryption to the policies, as radosgw's does not, so under a `Deny` on
+  the `Null` of `s3:x-amz-server-side-encryption` a copy that sends the
+  header is 403. A default that does not decode is refused first, then names
+  that do not go together and a default that holds a KMS setting beside
+  another algorithm, and the algorithm just before the copy, after the size,
+  the quota, the source's conditions and the refusal of an encrypted source,
+  where v20.2.4 opens the source's decryption and then prepares the copy's
+  encryption
+  ([rgw_op.cc:5792-5816](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L5792-L5816);
+  `copyEncryption`, `internal/s3/copyobject.go`, and `CopyObject.Execute`,
+  `internal/op/copyobject.go`). An SSE-C name is 501 whatever stands beside
+  it ("A write that names a customer's key answers 501 until phase 4, and a
+  completion that names any encryption answers 501").
+- **A CopyObject into a bucket with a default encryption is refused as a
+  PutObject is.** Neither release's CopyObject reads the destination's
+  default, so radosgw answers 200 and stores the copy in the clear
+  (`docs/ceph-upstream-bugs.md`, "[radosgw's CopyObject ignores the
+  destination's default encryption, and Squid's every encryption
+  header](ceph-upstream-bugs.md#radosgws-copyobject-ignores-the-destinations-default-encryption-and-squids-every-encryption-header)").
+  rgw-go gives a copy that names no algorithm what it gives a PutObject that
+  names none, once the requester is authorized: the answer to the default's
+  algorithm, `aws:kms` for a default that holds a KMS key id alone, or the
+  refusal of a default that holds a KMS key id or a bucket key beside another
+  algorithm. A default that does not decode refuses the copy whatever it
+  names, and one that names neither an algorithm nor a key id refuses none.
+  The policies see nothing of the default, as radosgw's do not.
+- **A part that names an algorithm is refused when its upload is not
+  encrypted.** radosgw encrypts a part as its upload began and compares the
+  part's own names with nothing, so a part that asks for `AES256` or
+  `aws:kms` into an upload without encryption is answered 200 and stored in
+  the clear, at v19.2.7 and v20.2.4 (`docs/ceph-upstream-bugs.md`, "[radosgw
+  stores a part in the clear when it names an encryption its upload does not
+  have](ceph-upstream-bugs.md#radosgw-stores-a-part-in-the-clear-when-it-names-an-encryption-its-upload-does-not-have)").
+  rgw-go refuses an UploadPart or an UploadPartCopy that names an algorithm,
+  in a header or the query, with a PutObject's answer, once the requester is
+  authorized and the upload is read, and for a copy once its source's crypt
+  mode is decided; the upload and its other parts are kept
+  (`Encryption.PartRefusal`, `internal/op/encryption.go`). The rest is
+  radosgw's:
+  - names that do not go together are refused before the permission check;
+  - a part that names nothing is stored, whatever default the bucket has got
+    since the upload began, as a default decides an upload's encryption when
+    the upload is created and does not reach one already under way. Only a
+    default `get_encryption_defaults` itself refuses, one that does not decode
+    or that holds a KMS setting beside another algorithm, refuses it, once the
+    requester is authorized ("The multipart routes authorize a request before
+    they read what the store holds for it");
+  - a part of an upload that has a crypt mode is answered for that mode,
+    whatever it names.
+
+  The policies see what the part names, and nothing of the default ("A part's
+  encryption condition keys leave out the bucket's default encryption"). An
+  SSE-C name is 501 ("A write that names a customer's key answers 501 until
+  phase 4, and a completion that names any encryption answers 501"), where
+  radosgw stores such a part in the clear too.
 - **An encryption context that cannot be read is refused with rgw-go's own
   reason.** For `aws:kms` radosgw decodes
   `x-amz-server-side-encryption-context` before it asks for the key, and
@@ -13319,9 +13418,9 @@ does the following.
   store it in the clear under a completed head that carries the upload's
   crypt attrs; an empty mode is none, as radosgw takes it. A part of an
   SSE-C upload whose request carries a value in an SSE-C header
-  answers 501 NotImplemented before the permission check, as every SSE-C
-  write does ("Writes that ask for encryption answer 501, SSE-S3 and
-  SSE-KMS until phase 2 and SSE-C until phase 4"), where radosgw encrypts
+  answers 501 NotImplemented before the permission check ("A write that
+  names a customer's key answers 501 until phase 4, and a completion that
+  names any encryption answers 501"), where radosgw encrypts
   the part with the key the headers name, or refuses headers that do not
   name the upload's; one whose request carries none, or only headers sent
   empty, answers radosgw's refusal, InvalidRequest over plain HTTP under
@@ -13341,7 +13440,9 @@ does the following.
   answers as a radosgw without a key server answers it (docs/exclusions.md,
   "Key management: SSE-KMS and SSE-S3 with every backend", item 3), and
   one of an upload without a crypt mode is stored as before, unless the
-  request sends `x-amz-server-side-encryption`, its KMS key id or an SSE-C
+  request names an algorithm ("A part that names an algorithm is refused
+  when its upload is not encrypted") or sends
+  `x-amz-server-side-encryption`, its KMS key id or an SSE-C
   header with no value, which refuses it ("A write that sends
   `x-amz-server-side-encryption`, its KMS key id or an SSE-C header with no
   value is refused 400"). The refusal
@@ -13374,10 +13475,11 @@ does the following.
   it, and a source of a non-empty mode rgw-go does not know, such as
   v20.2.5's GCM modes, answers 501 where a v19.2.7 or v20.2.4 radosgw
   copies its stored bytes. A request naming an SSE-C key with a value is
-  refused 501 before the permission check ("Writes that ask for encryption
-  answer 501, SSE-S3 and SSE-KMS until phase 2 and SSE-C until phase 4"); a
-  copy-source algorithm sent empty is the decision's, which a Tentacle
-  radosgw makes of an SSE-C source with InvalidEncryptionAlgorithmError ("A
+  refused 501 before the permission check ("A write that names a customer's
+  key answers 501 until phase 4, and a completion that names any encryption
+  answers 501"); a copy-source algorithm sent empty is the decision's, which a
+  Tentacle radosgw makes of an SSE-C source with
+  InvalidEncryptionAlgorithmError ("A
   write that sends `x-amz-server-side-encryption`, its KMS key id or an
   SSE-C header with no value is refused 400"). The
   decision comes after the upload's own crypt mode is checked and before
@@ -13481,10 +13583,12 @@ does the following.
   CreateMultipartUpload, an UploadPart, an UploadPartCopy and a
   CompleteMultipartUpload that sends an encryption header with no value
   when it is one of these, 400 InvalidArgument, and refuses a PutObject's or
-  a part's query parameter of those names with none the same way. The rule, stated once
-  (`emptyMessage`, `internal/s3/putobject.go`): an empty value is refused
-  for an SSE-C name, any name starting
-  `x-amz-server-side-encryption-customer-`, and for a name that sets a
+  a part's query parameter of those names with none the same way. The rule
+  (`EncryptionDefaults`, `internal/op/encryption.go`; `copyEncryption`,
+  `internal/s3/copyobject.go`; and, for a completion, `emptyMessage`,
+  `internal/s3/putobject.go`): an empty value is refused for an SSE-C name,
+  any name starting `x-amz-server-side-encryption-customer-`, and for a name
+  that sets a
   policy condition key, `x-amz-server-side-encryption` and
   `x-amz-server-side-encryption-aws-kms-key-id`. A name sent empty adds its
   key to the environment a `Null` condition reads, so each would let a
@@ -13500,14 +13604,15 @@ does the following.
   closed: radosgw at every release stores the write unencrypted, and a
   `Null` condition counts it as encrypted. An empty
   instance is refused so only when no instance of the same name holds a
-  value. For a PutObject and a CreateMultipartUpload an empty
-  `x-amz-server-side-encryption` is then refused 400 whatever stands beside
-  it, a KMS key id, bucket key or context with a value included, all of which
-  radosgw stores in the clear, and an SSE-C name with a value beside an empty
-  one is 501; for a CopyObject, a part and a completion a value in any
-  encryption header or parameter asks for encryption and is 501 whatever
-  else the request sends ("Writes that ask for encryption answer 501,
-  SSE-S3 and SSE-KMS until phase 2 and SSE-C until phase 4"). An empty
+  value. An empty `x-amz-server-side-encryption` is then refused 400
+  whatever stands beside it, a KMS key id, bucket key or context with a value
+  included, all of which radosgw stores in the clear, and an SSE-C name with
+  a value beside an empty one is 501. A CopyObject whose SSE-C names are all
+  empty is refused for them whatever else it names, an algorithm with a value
+  included. For a completion a value in any encryption header or parameter
+  asks for encryption and is 501 whatever else the request sends ("A write
+  that names a customer's key answers 501 until phase 4, and a completion
+  that names any encryption answers 501"). An empty
   copy-source header asks for nothing and is not refused. No empty name the
   refusal covers is stored as an attr. For the writes that run
   `get_encryption_defaults`, an empty KMS key id without
@@ -13526,7 +13631,8 @@ does the following.
     bucket's default encryption unused, as in radosgw
     ([rgw_rest_s3.cc:205-212](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L205-L212) at v20.2.4),
     so it answers 400 into a bucket with one too, as v20.2.5 does;
-  - for a CopyObject with the 501 for a value, before the permission check;
+  - for a CopyObject with the 501 for an SSE-C name's value, before the
+    permission check;
   - for an UploadPart and an UploadPartCopy once the requester is
     authorized and the upload is read, and for a copy once the source is
     read and its crypt mode decided, since the header is refused when the
@@ -13561,17 +13667,17 @@ does the following.
     and writes nothing, as radosgw answers it.
     A completion that holds a value among its encryption names, in a header
     or the query, asks for encryption and is refused 501 before all of this,
-    before the body is read ("Writes that ask for encryption answer 501,
-    SSE-S3 and SSE-KMS until phase 2 and SSE-C until phase 4"), so a value
-    wins over an empty instance on a completion too.
+    before the body is read ("A write that names a customer's key answers 501
+    until phase 4, and a completion that names any encryption answers 501"),
+    so a value wins over an empty instance on a completion too.
 
   A header or parameter sent more than once is judged on every instance,
   where radosgw reads the last and the query's over the header's: any
   instance with a value asks for encryption, and an empty instance
   after it, before it or in another place changes nothing. Of two values a
-  PutObject and a CreateMultipartUpload take the last, and a PutObject takes
-  the query's over the header's, as radosgw does, but on SigV2, which does
-  not sign the query's, the header's ("A SigV2 request's unsigned query meta
+  write takes the last, and the query's over the header's, as radosgw's
+  PutObject does, but on SigV2, which does not sign the query's, the
+  header's ("A SigV2 request's unsigned query meta
   and encryption settings are not read"). The SSE-C
   algorithm header a part of an SSE-C upload is decided by is its last
   value, as radosgw's environment keeps it. A PutObject's or a part's query
@@ -13599,10 +13705,10 @@ does the following.
     UploadPart and an UploadPartCopy; for a CreateMultipartUpload once the
     requester is authorized and the destination placement is checked. It is
     made before any value is read, so a request it refuses is 400 and never
-    501, and a CopyObject is not asked. A PutObject and a
-    CreateMultipartUpload are refused there too for one of the three beside
-    an algorithm other than `aws:kms`, as radosgw refuses them; a part that
-    sends both is 501;
+    501. The same writes are refused there too for one of the three beside
+    an algorithm other than `aws:kms`, as radosgw refuses them. A CopyObject
+    is refused for its names by a rule of its own ("A CopyObject that names
+    an encryption is refused as a PutObject is");
   - an UploadPart and an UploadPartCopy run `rgw_s3_prepare_decrypt` over
     the attrs of the upload's meta object, which reads the algorithm header
     only for an upload whose mode is SSE-C, and finds a header sent empty no
@@ -13636,9 +13742,9 @@ does the following.
     skips a bucket's default encryption for a write that sends an empty
     encryption header](ceph-upstream-bugs.md#radosgw-skips-a-buckets-default-encryption-for-a-write-that-sends-an-empty-encryption-header)").
     rgw-go refuses the header sent empty 400, as above, and a write into
-    such a bucket without it once the requester is authorized, as
-    "Writes that ask for encryption answer 501, SSE-S3 and SSE-KMS until
-    phase 2 and SSE-C until phase 4" says;
+    such a bucket without it once the requester is authorized
+    (docs/exclusions.md, "What radosgw answers without a key server"), but
+    for a part, whose upload decides its encryption;
   - radosgw lets a query parameter overwrite the header of its name, so a
     PutObject or an UploadPart with `x-amz-server-side-encryption: AES256`
     in the header and the same name with no value in the query takes the
@@ -13708,11 +13814,12 @@ does the following.
     sent empty too, which beast files as sent
     ([rgw_crypt.cc:1333-1421](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_crypt.cc#L1333-L1421) at v20.2.4).
     Until phase 4 serves SSE-C, a request that names a key, any header of
-    that prefix with a value, is refused 501 before this decision ("Writes
-    that ask for encryption answer 501, SSE-S3 and SSE-KMS until phase 2
-    and SSE-C until phase 4"), so over the S3 API the decision meets only
-    a request that sends no such header or sends them empty: an upload with
-    a checksum type is then refused for want of the key, so none completes,
+    that prefix with a value, is refused 501 before this decision ("A write
+    that names a customer's key answers 501 until phase 4, and a completion
+    that names any encryption answers 501"), so over the S3 API the decision
+    meets only a request that sends no such header or sends them empty: an
+    upload with a checksum type is then refused for want of the key, so none
+    completes,
     where Amazon S3 and radosgw complete it for the holder of its key.
     A v20.2.4 radosgw asks for the key on every SSE-C completion
     ([rgw_rest_s3.cc:4591-4598](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L4591-L4598) at v20.2.4),
@@ -13915,7 +14022,12 @@ does the following.
   radosgw does, and answers a missing upload by the missing-object rule;
   an upload or object whose info cannot be read is authorized as one whose
   policy is the bucket owner's default, and its error is answered only to
-  a requester that passes. CreateMultipartUpload makes all of these checks
+  a requester that passes. A part whose own encryption names refuse it gets
+  that refusal, and not that of a default that does not decode, as a
+  PutObject does ("PutObject and CopyObject authorize a request before they
+  read what the store holds for it"), but for an empty algorithm and SSE-C
+  names that are all empty, which are refused once the upload is read, after
+  the default. CreateMultipartUpload makes all of these checks
   where radosgw's `get_params` runs, once the requester is authorized
   (`rgw_op.cc:6299`, `:6968`), but for the storage class, which radosgw
   checks first.
@@ -13978,9 +14090,12 @@ does the following.
   when every one is empty. To answer the default there would show it to a
   requester the bucket refuses. A CreateMultipartUpload reads its encryption
   once the requester is authorized, and answers the default's refusal first,
-  as radosgw does. rgw-go serves no POST-object: it answers every
-  authenticated requester 501 NotImplemented without reading the bucket,
-  once a failed authentication and a suspended user have been refused.
+  as radosgw does. A CopyObject refuses an SSE-C name, an empty algorithm and
+  an empty KMS key id without one before the permission check, and answers
+  the default's refusal ahead of its other names'. rgw-go serves no
+  POST-object: it answers every authenticated requester 501 NotImplemented
+  without reading the bucket, once a failed authentication and a suspended
+  user have been refused.
 - **Request headers stored as attrs follow Tentacle's blocklist, and the
   session token is never stored.** radosgw stores every `x-amz-` header,
   and those under its other meta prefixes, as an attr of the object a

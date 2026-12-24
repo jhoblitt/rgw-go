@@ -229,11 +229,11 @@ func isCryptName(name string) bool {
 	return strings.HasPrefix(name, cryptPrefix) || strings.HasPrefix(name, copySourceCryptPrefix)
 }
 
-// isUnknownCryptName reports whether an x_meta_map name is one init_meta_info
-// files in crypt_attribute_map that neither Amazon S3 nor radosgw gives a
-// meaning: it asks for nothing.
-func isUnknownCryptName(name string) bool {
-	return strings.HasPrefix(name, cryptPrefix) && name != sseName && !isKMSSetting(name) && !strings.HasPrefix(name, sseCNamePrefix)
+// asksEncryption reports whether the encryption name, sent with a value, asks
+// for encryption on its own: the algorithm, the KMS key id and SSE-C's. A
+// bucket key and a context only say how, and any other name says nothing.
+func asksEncryption(name string) bool {
+	return name == sseName || name == sseKMSKeyIDName || strings.HasPrefix(name, sseCNamePrefix)
 }
 
 // requestAttrs is populate_with_generic_attrs
@@ -255,12 +255,11 @@ func isUnknownCryptName(name string) bool {
 //     x-amz-meta-* query parameter; a name reached twice joins its values
 //     with a comma;
 //   - each such name metaBlocklist does not list is the attr user.rgw. and
-//     the name, its value through formatXattr; an encryption name with a
-//     value is never stored, as every write carrying one is refused, but for
-//     one that asks for nothing (isUnknownCryptName), and one sent empty is,
-//     as radosgw stores it (only the SSE-C names are blocklisted), though a
-//     write that sends a name emptyMessage covers empty is refused and does
-//     not store it.
+//     the name, its value through formatXattr; a name that asks for
+//     encryption (asksEncryption) or gives a copy source's key is never
+//     stored with a value, as every write carrying one is refused. The rest
+//     are, as radosgw stores them (only the SSE-C names are blocklisted): a
+//     CopyObject keeps a bucket key it ignores.
 //
 // Every value gets a trailing NUL. In the names' order, an attr name longer
 // than rgw_max_attr_name_len is ErrMetadataNameTooLong (-ENAMETOOLONG), a
@@ -289,7 +288,7 @@ func requestAttrs(r *op.Request, generic []genericAttr, query bool) (map[string]
 	maxNum := confUint(r, "rgw_max_attrs_num_in_req", (*cephconf.Options).Uint64)
 	var count uint64
 	for _, name := range slices.Sorted(maps.Keys(xmeta)) {
-		if metaBlocklist[name] || isCryptName(name) && xmeta[name] != "" && !isUnknownCryptName(name) {
+		if metaBlocklist[name] || xmeta[name] != "" && (asksEncryption(name) || strings.HasPrefix(name, copySourceCryptPrefix)) {
 			continue
 		}
 		v := formatXattr(xmeta[name])

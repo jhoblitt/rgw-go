@@ -617,8 +617,10 @@ var _ = Describe("UploadPart", func() {
 			f.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: {1}})
 			o := f.partOf(id, 1, "x")
 			o.StorageClass = "NOPE"
-			Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrInvalidArgument))
-			Expect(op.Run(ctx, f.partOf(id, 1, "x"), f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrNotImplemented))
+			err := op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))
+			Expect(err).To(MatchError(op.ErrInvalidArgument))
+			Expect(messageOf(err)).To(BeEmpty())
+			Expect(messageOf(op.Run(ctx, f.partOf(id, 1, "x"), f.req(http.MethodPut, "plain", "k")))).To(Equal(undecodableDefault))
 		})
 		It("returns SourceErr, a parse of the request, before the range and Params, and before checking permissions", func(ctx SpecContext) {
 			authz := &opfakes.FakeAuthorizer{}
@@ -637,12 +639,12 @@ var _ = Describe("UploadPart", func() {
 			Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrMissingContentLength))
 			Expect(authz.Invocations()).To(BeEmpty())
 		})
-		It("refuses a bucket with a default encryption once the requester is authorized, before Authorized, storing nothing", func(ctx SpecContext) {
+		It("refuses a bucket whose default encryption does not decode once the requester is authorized, before Authorized, storing nothing", func(ctx SpecContext) {
 			f.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: {1}})
 			calls := 0
 			o := f.partOf(id, 1, "x")
 			o.Authorized = func(context.Context, *op.UploadPart) error { calls++; return nil }
-			Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrNotImplemented))
+			Expect(messageOf(op.Run(ctx, o, f.req(http.MethodPut, "plain", "k")))).To(Equal(undecodableDefault))
 			Expect(calls).To(BeZero())
 			r := f.req(http.MethodPut, "plain", "k")
 			r.Identity = f.bob

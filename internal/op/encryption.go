@@ -82,16 +82,6 @@ type Encryption struct {
 	filled *sse.ServerSideEncryptionConfiguration
 }
 
-// RefuseEncryptionNames is get_encryption_defaults' refusal of a request by
-// the names it sends, whatever their values and its bucket's default:
-// customerPairRefusal's and incompleteRefusal's.
-func RefuseEncryptionNames(names iter.Seq[string]) error {
-	if err := customerPairRefusal(names); err != nil {
-		return err
-	}
-	return incompleteRefusal(names)
-}
-
 // customerPairRefusal is InvalidArgument for an SSE-C name beside another that
 // starts x-amz-server-side-encryption
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L165-L174 at v19.2.7,
@@ -137,11 +127,11 @@ func incompleteRefusal(names iter.Seq[string]) error {
 // for a write into r's bucket whose encryption names hold asked: SSE-C's
 // names and x-amz-server-side-encryption leave the bucket's default unused, and
 // otherwise it fills what the write is encrypted with.
-// The error is the refusal of the request's names alone: RefuseEncryptionNames'
-// and that of one of kmsNames beside an algorithm other than aws:kms. The
-// refusals that read the stored default, its bytes that do not decode among
-// them, are DefaultRefusal's, which the caller answers once the requester is
-// authorized, where radosgw's PutObject answers them before
+// The error is the refusal of the request's names alone: customerPairRefusal's,
+// incompleteRefusal's and that of one of kmsNames beside an algorithm other than
+// aws:kms. The refusals that read the stored default, its bytes that do not
+// decode among them, are DefaultRefusal's, which the caller answers once the
+// requester is authorized, where radosgw's PutObject answers them before
 // (docs/differences.md, "PutObject and CopyObject authorize a request before
 // they read what the store holds for it"). radosgw decodes the default after it
 // refuses an SSE-C name beside another and before it judges the names further,
@@ -161,7 +151,7 @@ func EncryptionDefaults(r *Request, asked map[string]string) (Encryption, error)
 			return e, incomplete
 		}
 		customer := false
-		if customer, e.request = customerKeyRefusal(asked); customer {
+		if customer, e.request = CustomerKeyRefusal(asked); customer {
 			return e, nil
 		}
 	}
@@ -191,12 +181,12 @@ func EncryptionDefaults(r *Request, asked map[string]string) (Encryption, error)
 	return e, nil
 }
 
-// customerKeyRefusal reports whether asked holds an SSE-C name, and refuses a
+// CustomerKeyRefusal reports whether asked holds an SSE-C name, and refuses a
 // value of one, or of a name of a copy source's key: rgw-go implements no
 // SSE-C yet, so NotImplemented. SSE-C names all sent empty are
 // InvalidArgument, where radosgw stores the write in the clear
-// (docs/differences.md).
-func customerKeyRefusal(asked map[string]string) (customer bool, refusal error) {
+// (docs/differences.md), so every write that names one is refused.
+func CustomerKeyRefusal(asked map[string]string) (customer bool, refusal error) {
 	for name, value := range asked {
 		isCustomer := strings.HasPrefix(name, EncryptionCustomerPrefix)
 		customer = customer || isCustomer
@@ -304,6 +294,38 @@ func (e Encryption) Refusal(r *Request, secure func(*Request) bool) error {
 	default:
 		return ErrInvalidArgument.WithMessage(EncryptionAlgorithmMessage)
 	}
+}
+
+// PartRefusal is Refusal for a part of an upload without a crypt mode.
+//
+// A part that names nothing is stored in the clear under any default
+// DefaultRefusal passes, as radosgw stores it: a bucket's default applies when
+// an upload is created, not to one already under way. rgw-go creates no upload
+// under a default that names an encryption, so this one began before its
+// bucket had that default, or on a radosgw that takes a default of a KMS key
+// id alone for none. The policies see that such a part names nothing, and one
+// that requires encryption refuses it (Request.CryptAttrs).
+//
+// One that names an algorithm is refused as a PutObject is, where radosgw
+// ignores the name and stores the part in the clear
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L2859-L2876 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2984-L3002 at v20.2.4;
+// docs/differences.md, "A part that names an algorithm is refused when its
+// upload is not encrypted").
+func (e Encryption) PartRefusal(r *Request, secure func(*Request) bool) error {
+	if e.request == nil && e.filled != nil {
+		return e.byDefault
+	}
+	return e.Refusal(r, secure)
+}
+
+// encryptionOf is what a write is to be encrypted with: named, what its
+// request asks for, and without one what the bucket's default does.
+func encryptionOf(r *Request, named *Encryption) (Encryption, error) {
+	if named != nil {
+		return *named, nil
+	}
+	return EncryptionDefaults(r, nil)
 }
 
 // contextRefusal is make_canonical_context's refusal, InvalidRequest, of an

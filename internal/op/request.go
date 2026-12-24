@@ -132,10 +132,14 @@ type Request struct {
 	// CryptAttrs is radosgw's crypt_attribute_map as it stands when
 	// verify_permission reads it, each x-amz-server-side-encryption name with
 	// its value: the settings the write takes from its request and, for a
-	// write whose get_params runs before the check, those its bucket's default
-	// fills (Encryption.CryptAttrs). The IAM environment's encryption keys are
-	// taken from it, and from the request's headers and query when it is nil,
-	// as it is for a write that names nothing and for those that do not set it.
+	// PutObject, whose get_params runs before the check, those its bucket's
+	// default fills (Encryption.CryptAttrs). A part's get_params fills them
+	// too, and rgw-go leaves them out, as a part takes no encryption from the
+	// default (docs/differences.md, "A part's encryption condition keys leave
+	// out the bucket's default encryption"). The IAM environment's encryption
+	// keys are taken from it, and from the request's headers and query when it
+	// is nil, as it is for a write that names nothing and for those that do not
+	// set it.
 	CryptAttrs map[string]string
 	// Redirect is s->redirect
 	// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.h#L1291 at v19.2.7,

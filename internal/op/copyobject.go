@@ -53,6 +53,12 @@ type CopyObject struct {
 	IfMatch, IfNoneMatch *string
 	IfModifiedSince      *string
 	IfUnmodifiedSince    *string
+	// AskedEncryption is each encryption name the copy takes from its request
+	// with its value, which Execute gives EncryptionDefaults, nil for a copy
+	// that the bucket's default alone decides. Params fills it.
+	AskedEncryption map[string]string
+	// Secure is rgw_transport_is_secure, for Encryption.Refusal.
+	Secure func(*Request) bool
 	// Params, when set, is the part of the protocol's get_params that reads
 	// the request alone: Init calls it once the destination bucket is loaded,
 	// as RGWCopyObj::init_processing calls get_params before it loads the
@@ -236,6 +242,21 @@ func (o *CopyObject) checkStorageClass(r *Request) error {
 // instance. First Authorized runs, and a public destination policy under the
 // destination's block of public ACLs is refused, as PutObject refuses one,
 // where radosgw makes no such check for a copy (docs/differences.md).
+//
+// A copy that is to be encrypted, by its own names or the destination's
+// default, is refused as a PutObject is, where radosgw's reads no default and
+// Squid's no name either, and the copy is stored in the clear
+// (docs/differences.md, "A CopyObject that names an encryption is refused as a
+// PutObject is" and "A CopyObject into a bucket with a default encryption is
+// refused as a PutObject is"). What get_encryption_defaults refuses comes
+// before the source is judged, in its own order: the requester is authorized by
+// now, so a default that does not decode goes ahead of the names. The algorithm
+// is refused just before the copy, where v20.2.4 prepares a copy's encryption
+// as it opens the destination, and after an encrypted source, which v19.2.7
+// refuses whatever the copy names
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L4787-L4795 at v19.2.7)
+// and v20.2.4 opens the decryption of first
+// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L5792-L5816 at v20.2.4).
 func (o *CopyObject) Execute(ctx context.Context, r *Request) error {
 	if o.Authorized != nil {
 		if err := o.Authorized(ctx, o); err != nil {
@@ -245,8 +266,12 @@ func (o *CopyObject) Execute(ctx context.Context, r *Request) error {
 	if blockPublicACLs(r.BucketRec) && o.ACL.IsPublic() {
 		return fmt.Errorf("%w: a public acl under a block of public acls", ErrAccessDenied)
 	}
-	if err := bucketEncryptionUnserved(r.BucketRec); err != nil {
+	enc, namesErr := EncryptionDefaults(r, o.AskedEncryption)
+	if err := enc.DefaultRefusal(); err != nil {
 		return err
+	}
+	if namesErr != nil {
+		return namesErr
 	}
 	// An admin let through a refusal of a missing source reaches here.
 	if !o.src.Exists {
@@ -272,6 +297,12 @@ func (o *CopyObject) Execute(ctx context.Context, r *Request) error {
 		}
 	}
 	if err := conds.check(o.src); err != nil {
+		return err
+	}
+	if err := RefuseEncryptedSource(o.src); err != nil {
+		return err
+	}
+	if err := enc.Refusal(r, o.Secure); err != nil {
 		return err
 	}
 	release := r.Env.Zone.Release()

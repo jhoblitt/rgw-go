@@ -188,4 +188,19 @@ var _ = Describe("EncryptionDefaults", func() {
 			Expect(enc.Refusal(r, secureTransport)).To(BeIdenticalTo(first))
 		}
 	})
+
+	It("lets PartRefusal pass a default that encrypts, and nothing the request itself asks for beside it", func(ctx SpecContext) {
+		r := requestTo(ctx, denc.Tentacle, rule("AES256", "", false))
+		partRefusal := func(asked map[string]string) error {
+			GinkgoHelper()
+			enc, err := op.EncryptionDefaults(r, asked)
+			Expect(err).NotTo(HaveOccurred())
+			return enc.PartRefusal(r, secureTransport)
+		}
+		Expect(partRefusal(nil)).To(Succeed())
+		Expect(partRefusal(map[string]string{op.EncryptionName + "-other": "v"})).To(Succeed())
+		Expect(partRefusal(map[string]string{op.EncryptionName: "AES256"})).To(MatchError(op.ErrInvalidArgument))
+		Expect(partRefusal(map[string]string{op.EncryptionCustomerPrefix + "algorithm": ""})).To(MatchError(op.ErrInvalidArgument))
+		Expect(partRefusal(map[string]string{op.CopySourceEncryptionPrefix + "-customer-key": "a2V5"})).To(MatchError(op.ErrNotImplemented))
+	})
 })

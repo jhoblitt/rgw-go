@@ -21,18 +21,6 @@ import (
 // a bucket's default encryption.
 const AttrBucketEncryption = meta.AttrPrefix + "sse-s3.policy"
 
-// bucketEncryptionUnserved answers 501 NotImplemented for a CopyObject or a
-// part into a bucket with a default encryption, which rgw-go does not answer
-// as radosgw does yet (docs/differences.md). It runs once the requester is
-// authorized, so a refused requester learns nothing of the bucket's
-// configuration.
-func bucketEncryptionUnserved(rec *BucketRecord) error {
-	if _, ok := rec.Attrs[AttrBucketEncryption]; ok {
-		return fmt.Errorf("%w: the bucket's default encryption is not served yet", ErrNotImplemented)
-	}
-	return nil
-}
-
 // AttrPublicAccess is RGW_ATTR_PUBLIC_ACCESS
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_common.h#L157 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.h#L176 at v20.2.4),
@@ -147,15 +135,6 @@ func (o *PutObject) VerifyPermission(ctx context.Context, r *Request) error {
 	return verifyWriteHeaders(ctx, r, namesTags(r.Header))
 }
 
-// encryption is what the write is to be encrypted with: Encryption, and
-// without one what the bucket's default asks for.
-func (o *PutObject) encryption(r *Request) (Encryption, error) {
-	if o.Encryption != nil {
-		return *o.Encryption, nil
-	}
-	return EncryptionDefaults(r, nil)
-}
-
 // Execute first makes, in radosgw's order, the checks of stored state that
 // radosgw makes before verify_permission: the request's storage class on the
 // bucket's placement must be one the zone has
@@ -195,7 +174,7 @@ func (o *PutObject) Execute(ctx context.Context, r *Request) error {
 	if block && isPublicCannedACL(o.CannedACL) {
 		return fmt.Errorf("%w: a public canned acl under a block of public acls", ErrAccessDenied)
 	}
-	encryption, namesErr := o.encryption(r)
+	encryption, namesErr := encryptionOf(r, o.Encryption)
 	if namesErr != nil {
 		return namesErr
 	}

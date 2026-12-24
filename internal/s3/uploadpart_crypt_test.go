@@ -20,8 +20,8 @@ import (
 // it began with mode, its meta object holding the crypt attrs
 // rgw_s3_prepare_encrypt gives it
 // (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_crypt.cc#L1045-L1315 at v20.2.4),
-// SSE-C's naming encryptedUploadKey, and returns its id. rgw-go answers
-// every write that asks for encryption 501, so only the store makes one.
+// SSE-C's naming encryptedUploadKey, and returns its id. rgw-go refuses
+// every write that asks for encryption, so only the store makes one.
 func (w *writeWorld) beganEncrypted(ctx context.Context, mode string) string {
 	GinkgoHelper()
 	return w.beganEncryptedWith(ctx, mode, op.UploadChecksum{})

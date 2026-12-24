@@ -835,8 +835,9 @@ func grantKeys(r *op.Request) []envPair {
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2742-L2756
 // and
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2772 at v20.2.4).
-// A write that set r.CryptAttrs has them there, the bucket's default that
-// get_params fills in included, and its headers and query are not read.
+// A write that set r.CryptAttrs has them there, the bucket's default that a
+// PutObject's get_params fills in included, and its headers and query are not
+// read.
 func cryptKeys(cfg Config, r *op.Request, withQuery bool) []envPair {
 	names := []string{"server-side-encryption"}
 	if cfg.Release >= denc.Tentacle {

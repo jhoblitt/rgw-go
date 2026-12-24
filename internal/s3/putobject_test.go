@@ -493,15 +493,6 @@ var _ = Describe("put_obj", func() {
 	})
 })
 
-// sseEntries is one entry each for SSE-S3, SSE-KMS, SSE-C and a copy
-// source's SSE-C key, each a request to target.
-func sseEntries(target string) []TableEntry {
-	return append(customerKeyEntries(target),
-		Entry("SSE-S3", target, "X-Amz-Server-Side-Encryption", "AES256"),
-		Entry("SSE-KMS", target, "X-Amz-Server-Side-Encryption", "aws:kms", "X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id", "key"),
-	)
-}
-
 // customerKeyEntries is one entry each for SSE-C and a copy source's SSE-C
 // key, each a request to target.
 func customerKeyEntries(target string) []TableEntry {

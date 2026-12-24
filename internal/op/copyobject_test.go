@@ -241,7 +241,9 @@ var _ = Describe("CopyObject", func() {
 		f.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: {1}})
 		o := f.copyOf("src")
 		o.StorageClass = "GLACIAL"
-		Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "dst"))).To(MatchError(op.ErrInvalidArgument))
+		err := op.Run(ctx, o, f.req(http.MethodPut, "plain", "dst"))
+		Expect(err).To(MatchError(op.ErrInvalidArgument))
+		Expect(messageOf(err)).To(BeEmpty(), "not the default's refusal, which has a message")
 	})
 	DescribeTable("answers a requester the destination refuses 403 before reading anything of the source",
 		func(ctx SpecContext, srcBucket, srcKey string) {

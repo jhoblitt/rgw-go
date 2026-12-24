@@ -56,6 +56,19 @@ func (f *writeFixture) encryptedUploadWith(ctx context.Context, key, mode string
 	return up.ID
 }
 
+// undecodableDefault is the message of a refusal of a bucket's default
+// encryption that does not decode.
+const undecodableDefault = "Server side error - can't decode bucket_encryption_conf"
+
+// namedEncryption is what a request whose encryption names hold asked asks
+// for, as the handler gives it to an UploadPart.
+func namedEncryption(asked map[string]string) *op.Encryption {
+	GinkgoHelper()
+	enc, err := op.EncryptionDefaults(&op.Request{BucketRec: &op.BucketRecord{}}, asked)
+	Expect(err).NotTo(HaveOccurred())
+	return &enc
+}
+
 var _ = Describe("UploadPart of an upload radosgw began encrypted", func() {
 	key := func() string { return base64.StdEncoding.EncodeToString(sseCKey()) }
 	keyMD5 := func() string { return base64.StdEncoding.EncodeToString(sseCKeyMD5()) }
@@ -167,13 +180,12 @@ var _ = Describe("UploadPart of an upload radosgw began encrypted", func() {
 		}
 	})
 
-	// EmptyEncryption is the protocol's refusal of x-amz-server-side-encryption
-	// or an SSE-C header sent with no value. radosgw stores such a part, and
-	// rgw-go refuses it, for an upload that stores no crypt mode: an upload
-	// that stores one answers by its mode and the SSE-C headers as sent.
-	DescribeTable("refuses a part of an upload without a crypt mode for an encryption header the request sent empty, on both releases, uploaded or copied",
-		func(ctx SpecContext, mode string) {
-			refusal := op.ErrInvalidArgument.WithMessage("an encryption header with no value")
+	// Encryption is what the request's names ask for. radosgw stores a part
+	// whatever algorithm it names, or sends empty, and rgw-go refuses it, for
+	// an upload that stores no crypt mode: an upload that stores one answers by
+	// its mode and the SSE-C headers as sent.
+	DescribeTable("refuses a part of an upload without a crypt mode for the encryption the request names, on both releases, uploaded or copied",
+		func(ctx SpecContext, mode string, asked map[string]string, want string) {
 			for _, rel := range bothReleases {
 				for _, copied := range []bool{false, true} {
 					f := newMPFixture(ctx, rel)
@@ -185,19 +197,21 @@ var _ = Describe("UploadPart of an upload radosgw began encrypted", func() {
 						id = f.encryptedUpload(ctx, "k", mode)
 					}
 					o := partFor(f, id, copied)
-					o.Secure, o.EmptyEncryption = true, refusal
+					o.Secure, o.Encryption = true, namedEncryption(asked)
 					err := op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))
 					Expect(err).To(MatchError(op.ErrInvalidArgument), "release %d, copied %t", rel, copied)
-					Expect(messageOf(err)).To(Equal("an encryption header with no value"), "release %d, copied %t", rel, copied)
+					Expect(messageOf(err)).To(Equal(want), "release %d, copied %t", rel, copied)
 					Expect(f.parts(ctx, "k", id)).To(BeEmpty(), "release %d, copied %t", rel, copied)
 				}
 			}
 		},
-		Entry("an upload with no mode attr", "none"),
-		Entry("an upload with an empty mode attr, which radosgw takes for none", ""),
+		Entry("no value, for an upload with no mode attr", "none", map[string]string{op.EncryptionName: ""}, op.EncryptionAlgorithmMessage),
+		Entry("no value, for an upload with an empty mode attr, which radosgw takes for none", "", map[string]string{op.EncryptionName: ""}, op.EncryptionAlgorithmMessage),
+		Entry("aws:kms, for an upload with no mode attr", "none", map[string]string{op.EncryptionName: "aws:kms"}, op.EncryptionKeyIDMessage),
+		Entry("aws:kms, for an upload with an empty mode attr", "", map[string]string{op.EncryptionName: "aws:kms"}, op.EncryptionKeyIDMessage),
 	)
 
-	DescribeTable("leaves a part of an upload with a crypt mode to that mode's own refusal, whatever EmptyEncryption says",
+	DescribeTable("leaves a part of an upload with a crypt mode to that mode's own refusal, whatever Encryption says",
 		func(ctx SpecContext, mode string, algorithm *string, want error, msg string) {
 			for _, rel := range bothReleases {
 				for _, copied := range []bool{false, true} {
@@ -206,7 +220,7 @@ var _ = Describe("UploadPart of an upload radosgw began encrypted", func() {
 					id := f.encryptedUpload(ctx, "k", mode)
 					o := partFor(f, id, copied)
 					o.Secure, o.SSECAlgorithm = true, algorithm
-					o.EmptyEncryption = op.ErrInvalidArgument.WithMessage("an encryption header with no value")
+					o.Encryption = namedEncryption(map[string]string{op.EncryptionName: "ROT13"})
 					err := op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))
 					Expect(err).To(MatchError(want), "release %d, copied %t", rel, copied)
 					Expect(messageOf(err)).To(Equal(msg), "release %d, copied %t", rel, copied)

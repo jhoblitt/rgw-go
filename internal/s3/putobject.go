@@ -3,7 +3,6 @@ package s3
 import (
 	"context"
 	"fmt"
-	"maps"
 	"net/http"
 	"strings"
 	"time"
@@ -272,7 +271,7 @@ func newObjectACL(ctx context.Context, r *op.Request) (acl.Policy, error) {
 	return p, nil
 }
 
-// cryptRequest is a write's encryption headers and query parameters as
+// cryptRequest is a completion's encryption headers and query parameters as
 // radosgw files them: the names of crypt_attribute_map, which
 // req_info::init_meta_info fills from the headers whose x_meta_map name
 // starts x-amz-server-side-en, and map_qs_metadata from the query parameters
@@ -291,7 +290,6 @@ func newObjectACL(ctx context.Context, r *op.Request) (acl.Policy, error) {
 // judges every instance instead, so that an empty one sent after a value
 // never hides it, and a value anywhere asks for encryption.
 type cryptRequest struct {
-	names map[string]struct{}
 	// asked is whether any instance of a header or parameter holds a value:
 	// any of the names above, or a header naming a copy source's SSE-C key.
 	asked bool
@@ -303,23 +301,17 @@ type cryptRequest struct {
 // cryptRequestOf reads every instance of r's encryption headers and, when
 // query is set, every pair of its query string.
 func cryptRequestOf(r *op.Request, query bool) cryptRequest {
-	c := cryptRequest{names: map[string]struct{}{}, empty: map[string]struct{}{}}
+	c := cryptRequest{empty: map[string]struct{}{}}
 	for name, values := range headerMetaValues(r.Header) {
 		if isCryptName(name) {
-			if strings.HasPrefix(name, cryptPrefix) {
-				c.names[name] = struct{}{}
-			}
 			noteCrypt(&c, name, values...)
 		}
 	}
 	if query {
 		for k, v := range argPairs(r.RawQuery) {
-			low := lowerASCIIString(k)
-			if !strings.HasPrefix(low, cryptQueryPrefix) {
-				continue
+			if low := lowerASCIIString(k); strings.HasPrefix(low, cryptQueryPrefix) {
+				noteCrypt(&c, low, v)
 			}
-			c.names[low] = struct{}{}
-			noteCrypt(&c, low, v)
 		}
 	}
 	return c
@@ -338,29 +330,13 @@ func noteCrypt(c *cryptRequest, name string, values ...string) {
 	}
 }
 
-// refuseEncryption answers a CopyObject's encryption headers, which
-// radosgw's get_encryption_defaults does not precede: askedRefusal's, then
-// emptyRefusal's. A bucket's default encryption is the op's to refuse, once
-// the requester is authorized.
-func refuseEncryption(r *op.Request, query bool) error {
-	c := cryptRequestOf(r, query)
-	if err := c.askedRefusal(); err != nil {
-		return err
-	}
-	return c.emptyRefusal()
-}
-
-// askedRefusal answers NotImplemented for a write that asks for encryption:
-// one carrying a value in an X-Amz- header that init_meta_info files in
-// crypt_attribute_map, X-Amz-Server-Side-Encryption among them; in one
-// naming a copy source's SSE-C key; and, when query is set, in a query
-// parameter map_qs_metadata files there for a part or a
-// CompleteMultipartUpload. radosgw encrypts SSE-C and fails SSE-S3 and
-// SSE-KMS without a key server; rgw-go encrypts nothing in phase 1, and must
-// not store in the clear what a client asked to have encrypted
-// (docs/exclusions.md). A completion is refused for another reason, the
-// policy keys its headers set (completeMultipart). A value anywhere wins
-// over an empty instance of the same or another name (emptyRefusal).
+// askedRefusal answers NotImplemented for a completion that asks for
+// encryption: one carrying a value in an X-Amz- header that init_meta_info
+// files in crypt_attribute_map, X-Amz-Server-Side-Encryption among them; in
+// one naming a copy source's SSE-C key; and, when query is set, in a query
+// parameter map_qs_metadata files there. It is refused for the policy keys its
+// headers set (completeMultipart). A value anywhere wins over an empty
+// instance of the same or another name (emptyRefusal).
 func (c cryptRequest) askedRefusal() error {
 	if c.asked {
 		return fmt.Errorf("%w: server-side encryption is not served yet", op.ErrNotImplemented)
@@ -406,7 +382,7 @@ func emptyMessage(name string) string {
 	return ""
 }
 
-// emptyRefusal answers InvalidArgument for a write that sent a name
+// emptyRefusal answers InvalidArgument for a completion that sent a name
 // emptyMessage covers with no value, which askedRefusal has not already
 // refused for a value. radosgw at v19.2.7 and v20.2.4 takes an empty one for
 // none and stores the object unencrypted (rgw_s3_prepare_encrypt skips its
@@ -421,9 +397,7 @@ func emptyMessage(name string) string {
 // (https://github.com/ceph/ceph/blob/v20.2.5/src/rgw/rgw_crypt.cc#L2182-L2184 at v20.2.5),
 // and rgw-go refuses it on both releases, and the rest of what emptyMessage
 // covers too, an empty SSE-C name among them, which v20.2.5 does not
-// (docs/differences.md). get_encryption_defaults refuses an empty KMS key
-// id without x-amz-server-side-encryption by its name alone first, so this
-// is the only refusal of it for a CopyObject, which does not run it.
+// (docs/differences.md).
 func (c cryptRequest) emptyRefusal() error {
 	for _, m := range []string{sseEmptyMessage, kmsEmptyMessage, sseCEmptyMessage} {
 		if _, ok := c.empty[m]; ok {
@@ -444,20 +418,6 @@ const (
 	sseBucketKeyName = op.EncryptionBucketKeyName
 	sseContextName   = op.EncryptionContextName
 )
-
-// readEncryption is what get_params makes of a write's encryption headers
-// and parameters up to the refusal of an empty one: get_encryption_defaults'
-// refusal of names that do not go together, which comes first, then the
-// refusal of a request that asks for encryption. It returns the request, so
-// that a caller that cannot refuse an empty header yet (UploadPart, which
-// must read its upload first) asks it for emptyRefusal.
-func readEncryption(r *op.Request, query bool) (cryptRequest, error) {
-	c := cryptRequestOf(r, query)
-	if err := op.RefuseEncryptionNames(maps.Keys(c.names)); err != nil {
-		return c, err
-	}
-	return c, c.askedRefusal()
-}
 
 // objectLock is PutObject's get_params refusal of a retention or legal hold
 // for a bucket without object lock, InvalidRequest

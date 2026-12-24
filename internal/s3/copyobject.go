@@ -55,6 +55,7 @@ func (wr *objectWrites) copyObject(ctx context.Context, w http.ResponseWriter, r
 		IfNoneMatch:       headerPtr(r, "X-Amz-Copy-Source-If-None-Match"),
 		IfModifiedSince:   headerPtr(r, "X-Amz-Copy-Source-If-Modified-Since"),
 		IfUnmodifiedSince: headerPtr(r, "X-Amz-Copy-Source-If-Unmodified-Since"),
+		Secure:            secure,
 	}
 	o.Params = func(_ context.Context, o *op.CopyObject) error { return wr.copyObjectParams(r, o) }
 	o.Authorized = func(ctx context.Context, o *op.CopyObject) error { return copyObjectChecks(ctx, r, o) }
@@ -98,9 +99,8 @@ func (wr *objectWrites) copyObject(ctx context.Context, w http.ResponseWriter, r
 // under REPLACE the tag set of x-amz-tagging, one replaceTags refuses
 // refused InvalidArgument; the storage-class check of a copy onto itself that
 // does not replace the metadata (need_to_check_storage_class), which
-// replacing the tags alone does not pass, as on radosgw; a request that asks
-// for encryption refused, and one that sends a header emptyMessage covers
-// with no value (refuseEncryption); and the attrs, the headers' alone
+// replacing the tags alone does not pass, as on radosgw; the encryption the
+// request asks for (copyEncryption); and the attrs, the headers' alone
 // (requestAttrs), with the retention's and the legal hold's
 // (requestLock.addAttrs), which the copy keeps under COPY and REPLACE alike
 // in place of its source's.
@@ -132,9 +132,11 @@ func (wr *objectWrites) copyObjectParams(r *op.Request, o *op.CopyObject) error 
 	}
 	o.CheckStorageClass = r.Tenant == o.SrcTenant && r.Bucket == o.SrcBucket && r.Object.Name == o.SrcKey.Name &&
 		o.SrcKey.Instance == "" && !o.Replace
-	if err := refuseEncryption(r, false); err != nil {
+	asked, err := copyEncryption(r)
+	if err != nil {
 		return err
 	}
+	o.AskedEncryption = asked
 	attrs, err := requestAttrs(r, wr.generic, false)
 	if err != nil {
 		return err
@@ -142,6 +144,41 @@ func (wr *objectWrites) copyObjectParams(r *op.Request, o *op.CopyObject) error 
 	lock.addAttrs(attrs)
 	o.Attrs = attrs
 	return nil
+}
+
+// copyEncryption is what a CopyObject's names ask for, from its headers and,
+// where it asks, its query (askedEncryption), nil when only the bucket's
+// default can: a copy ignores a bucket key, a context or an unknown name
+// without an algorithm, as v20.2.4's does, which runs no
+// get_encryption_defaults and prepares the copy's encryption from the
+// algorithm (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L5728-L5892 at v20.2.4).
+// A KMS key id with a value and no algorithm goes to the op, which refuses it
+// once the requester is authorized, where radosgw's copy ignores it too
+// (docs/differences.md). r.CryptAttrs stays nil, as RGWCopyObj sets no
+// encryption key in the policies' environment.
+//
+// It refuses what the request alone shows: an SSE-C name, whatever stands
+// beside it, or a value of a copy source's key (op.CustomerKeyRefusal); an
+// empty algorithm; and a KMS key id header sent empty without one.
+func copyEncryption(r *op.Request) (map[string]string, error) {
+	asked, sent := askedEncryption(r, false)
+	if _, err := op.CustomerKeyRefusal(asked); err != nil {
+		return nil, err
+	}
+	if algorithm, named := asked[sseName]; named {
+		if algorithm == "" {
+			return nil, op.ErrInvalidArgument.WithMessage(op.EncryptionAlgorithmMessage)
+		}
+		return asked, nil
+	}
+	keyID, named := asked[sseKMSKeyIDName]
+	if !named {
+		return nil, nil //nolint:nilnil // no name asks, and no error
+	}
+	if _, inHeader := sent[sseKMSKeyIDName]; inHeader && keyID == "" {
+		return nil, op.ErrInvalidArgument.WithMessage(op.EncryptionKeyIDMessage)
+	}
+	return asked, nil
 }
 
 // replaceTags is the tag set of the x-amz-tagging header of a copy that
