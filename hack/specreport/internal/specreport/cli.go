@@ -124,11 +124,16 @@ func expect(ctx context.Context, path, tags string, stdout, stderr io.Writer) er
 	if err != nil {
 		return err
 	}
+	missing, err := unlisted(root, files, suites)
+	if err != nil {
+		return err
+	}
+	faults = append(faults, missing...)
 	for _, f := range faults {
 		fmt.Fprintln(stdout, f)
 	}
 	if len(faults) > 0 {
-		return fmt.Errorf("%d specs do not run in one place", len(faults))
+		return fmt.Errorf("%d specs or files of specs do not run in one place", len(faults))
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil { //nolint:gosec // a list CI uploads
 		return fmt.Errorf("writing the list: %w", err)
@@ -185,7 +190,7 @@ func summary(runs []Results) []string {
 				if res.State.String() != "passed" {
 					continue
 				}
-				k := key{s.Package + "/" + filepath.Base(res.File), rec.Release}
+				k := key{res.Files[len(res.Files)-1], rec.Release}
 				t := files[k]
 				files[k] = sum{t.specs + 1, t.time + res.Time}
 			}

@@ -24,8 +24,9 @@ var _ = Describe("ReadReport", func() {
 				{
 					LeafNodeType: types.NodeTypeIt, ContainerHierarchyTexts: []string{"a queue"}, LeafNodeText: "lists",
 					ContainerHierarchyLabels: [][]string{{"check-cluster"}}, LeafNodeLabels: []string{"squid"},
-					LeafNodeLocation: types.CodeLocation{FileName: "/src/internal/cls/gc/gc_test.go"},
-					State:            types.SpecStatePassed, StartTime: start, RunTime: time.Second,
+					ContainerHierarchyLocations: []types.CodeLocation{{FileName: "/src/internal/cls/gc/gc_test.go"}, {FileName: "/src/internal/cls/gc/gc_test.go"}},
+					LeafNodeLocation:            types.CodeLocation{FileName: "/src/internal/testutil/shared.go"},
+					State:                       types.SpecStatePassed, StartTime: start, RunTime: time.Second,
 				},
 			},
 		}})
@@ -38,7 +39,7 @@ var _ = Describe("ReadReport", func() {
 			Package: "internal/cls/gc", Start: start, Faults: []string{"timed out", "BeforeSuite: no pool"},
 			Results: []specrun.Result{{
 				Package: "internal/cls/gc", Text: "a queue lists",
-				Labels: []string{"check-cluster", "squid"}, File: "/src/internal/cls/gc/gc_test.go",
+				Labels: []string{"check-cluster", "squid"}, Files: []string{"internal/cls/gc/gc_test.go", "internal/testutil/shared.go"},
 				State: types.SpecStatePassed, Start: start, Time: time.Second,
 			}},
 		}}))

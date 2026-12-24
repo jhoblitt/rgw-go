@@ -20,7 +20,7 @@ const pkg = "internal/cls/gc"
 func spec(text string) specrun.Spec { return specrun.Spec{Package: pkg, Text: text} }
 
 func result(text string, state types.SpecState, labels ...string) specrun.Result {
-	return specrun.Result{Spec: spec(text), State: state, Labels: labels, File: "/src/" + pkg + "/gc_test.go"}
+	return specrun.Result{Spec: spec(text), State: state, Labels: labels, Files: []string{pkg + "/gc_test.go"}}
 }
 
 // files are the files behind the integration tag.
@@ -49,20 +49,55 @@ var _ = Describe("what a dry run lists", func() {
 		Expect(specreport.Count(want)).To(Equal(4))
 	})
 
-	DescribeTable("faults a spec that does not run in one place", func(file string, labels []string, want string) {
-		r := result("x", types.SpecStatePassed, labels...)
-		r.File = "/src/" + pkg + "/" + file
+	DescribeTable("faults a spec that does not run in one place", func(files, labels []string, state types.SpecState, want string) {
+		r := result("x", state, labels...)
+		r.Files = files
 		_, faults := list(r)
 		Expect(faults).To(ConsistOf(ContainSubstring(want)))
 	},
-		Entry("in two", "gc_test.go", []string{"check-cluster", "integration"}, "a spec runs in one place"),
-		Entry("in none", "gc_test.go", nil, "nothing runs it"),
-		Entry("in make test, without a cluster", "unit_test.go", []string{"check-cluster"}, "make test runs it too"),
+		Entry("in two", files, []string{"check-cluster", "integration"}, types.SpecStatePassed, "a spec runs in one place"),
+		Entry("in none", files, nil, types.SpecStatePassed, "nothing runs it"),
+		Entry("in none, its It in a file that needs no cluster", []string{pkg + "/gc_test.go", pkg + "/helper_test.go"}, nil,
+			types.SpecStatePassed, pkg+"/gc_test.go needs a cluster"),
+		Entry("in make test, without a cluster", []string{pkg + "/unit_test.go"}, []string{"check-cluster"}, types.SpecStatePassed, "make test runs it too"),
+		Entry("in none, as it has every release's label", files, []string{"check-cluster", "squid", "tentacle"}, types.SpecStatePassed, "none runs it"),
+		Entry("in none, as it is pending", files, []string{"check-cluster"}, types.SpecStatePending, "it is pending"),
+		Entry("in none, pending in make integration", files, []string{"integration"}, types.SpecStatePending, "it is pending"),
+	)
+
+	It("lets a spec's own file be one that needs no cluster", func() {
+		r := result("x", types.SpecStatePassed, "check-cluster")
+		r.Files = []string{pkg + "/gc_test.go", "internal/testutil/shared.go"}
+		_, faults := list(r)
+		Expect(faults).To(BeEmpty())
+	})
+
+	DescribeTable("faults a file of specs that no suite has", func(src string, listed, want bool) {
+		root := GinkgoT().TempDir()
+		Expect(os.WriteFile(filepath.Join(root, "x_test.go"), []byte("//go:build integration\n\npackage x\n"+src), 0o600)).To(Succeed())
+		var suites []specrun.Suite
+		if listed {
+			suites = []specrun.Suite{{Results: []specrun.Result{{Files: []string{"x_test.go", "helper_test.go"}}}}}
+		}
+		faults, err := specreport.Unlisted(root, []string{"x_test.go"}, suites)
+		Expect(err).NotTo(HaveOccurred())
+		if want {
+			Expect(faults).To(ConsistOf(HavePrefix("x_test.go: it declares specs and no suite has one")))
+			return
+		}
+		Expect(faults).To(BeEmpty())
+	},
+		Entry("a Describe", `var _ = Describe("a", func() {})`, false, true),
+		Entry("one that is in a suite", `var _ = Describe("a", func() {})`, true, false),
+		Entry("a focused table", `var _ = FDescribeTable("a", func() {})`, false, true),
+		Entry("in a function nothing calls", `func specs() { It("a", func() {}) }`, false, true),
+		Entry("by the package's name", `var _ = ginkgo.Describe("a", func() {})`, false, true),
+		Entry("a helper without specs", `func f(cmd *C) { cmd.Context(); g() }`, false, false),
 	)
 
 	It("leaves a unit spec of the same package alone", func() {
 		r := result("x", types.SpecStatePassed)
-		r.File = "/src/" + pkg + "/unit_test.go"
+		r.Files = []string{pkg + "/unit_test.go"}
 		_, faults := list(r)
 		Expect(faults).To(BeEmpty())
 	})

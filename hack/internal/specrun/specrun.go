@@ -32,8 +32,10 @@ func Compare(a, b Spec) int {
 type Result struct {
 	Spec
 	Labels []string
-	File   string // the spec's file, as Ginkgo reports it
-	State  types.SpecState
+	// Files hold the spec: its outermost container's first, and its own last,
+	// by path from the repository's root.
+	Files []string
+	State types.SpecState
 	// Message is why it failed, or what Skip said.
 	Message string
 	Start   time.Time
@@ -75,8 +77,16 @@ func ReadReport(path, root string) ([]Suite, error) {
 				}
 				continue
 			}
+			var files []string
+			for _, l := range append(slices.Clone(sr.ContainerHierarchyLocations), sr.LeafNodeLocation) {
+				file, err := filepath.Rel(root, l.FileName)
+				if err != nil {
+					return nil, fmt.Errorf("spec in %s: %w", l.FileName, err)
+				}
+				files = append(files, filepath.ToSlash(file))
+			}
 			s.Results = append(s.Results, Result{
-				Package: s.Package, Text: sr.FullText(), Labels: sr.Labels(), File: sr.FileName(),
+				Package: s.Package, Text: sr.FullText(), Labels: sr.Labels(), Files: slices.Compact(files),
 				State: sr.State, Message: sr.Failure.Message, Start: sr.StartTime, Time: sr.RunTime,
 			})
 		}

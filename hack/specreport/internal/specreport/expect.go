@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go/ast"
 	"go/build/constraint"
+	"go/parser"
+	"go/token"
 	"io"
 	"io/fs"
 	"os"
@@ -115,8 +118,8 @@ func write(w io.Writer, b []byte) error {
 }
 
 // list returns the specs each release runs under make check-cluster, and a
-// line for each spec outside test/ in one of the files that need a cluster
-// that not exactly one of make integration and make check-cluster runs.
+// line for each spec outside test/ of the files that need a cluster that not
+// exactly one of make integration and make check-cluster runs.
 func list(suites []specrun.Suite, files []string) (specrun.Expected, []string, error) {
 	want := specrun.Expected{}
 	filters := map[string]types.LabelFilter{}
@@ -133,22 +136,29 @@ func list(suites []specrun.Suite, files []string) (specrun.Expected, []string, e
 			res := &s.Results[i]
 			shared := slices.Contains(res.Labels, checkrun.Label)
 			own := slices.Contains(res.Labels, integrationLabel)
-			file := path.Join(s.Package, filepath.Base(res.File))
+			tagged := slices.IndexFunc(res.Files, func(f string) bool { return slices.Contains(files, f) })
+			releases := 0
+			for r, runs := range filters {
+				if runs(res.Labels) {
+					want[r] = append(want[r], res.Spec)
+					releases++
+				}
+			}
 			switch {
 			case strings.HasPrefix(s.Package, "test/"):
 			case shared && own:
 				faults = append(faults, fmt.Sprintf("%s: it has the labels %s and %s: a spec runs in one place", res, checkrun.Label, integrationLabel))
-			case !shared && !own && slices.Contains(files, file):
+			case !shared && !own && tagged >= 0:
 				faults = append(faults, fmt.Sprintf("%s: %s needs a cluster and the spec has neither label, %s nor %s: nothing runs it",
-					res, file, checkrun.Label, integrationLabel))
-			case shared && !slices.Contains(files, file):
+					res, res.Files[tagged], checkrun.Label, integrationLabel))
+			case shared && tagged < 0:
 				faults = append(faults, fmt.Sprintf("%s: it has the label %s, and %s builds without the tag %s: make test runs it too",
-					res, checkrun.Label, file, clusterTag))
-			}
-			for r, runs := range filters {
-				if runs(res.Labels) {
-					want[r] = append(want[r], res.Spec)
-				}
+					res, checkrun.Label, res.Files[0], clusterTag))
+			case shared && releases == 0:
+				faults = append(faults, fmt.Sprintf("%s: it has the labels of %s: a release leaves out the others' specs, so none runs it",
+					res, strings.Join(checkrun.Releases, " and ")))
+			case (shared || own) && res.State.Is(types.SpecStatePending):
+				faults = append(faults, res.String()+": it is pending: nothing runs it")
 			}
 		}
 	}
@@ -156,6 +166,64 @@ func list(suites []specrun.Suite, files []string) (specrun.Expected, []string, e
 		slices.SortFunc(specs, specrun.Compare)
 	}
 	return want, faults, nil
+}
+
+// unlisted returns a line for each of the files under root that declares specs
+// of which the suites hold none.
+func unlisted(root string, files []string, suites []specrun.Suite) ([]string, error) {
+	listed := map[string]bool{}
+	for _, s := range suites {
+		for i := range s.Results {
+			for _, f := range s.Results[i].Files {
+				listed[f] = true
+			}
+		}
+	}
+	var faults []string
+	for _, f := range files {
+		if listed[f] {
+			continue
+		}
+		specs, err := declaresSpecs(filepath.Join(root, f))
+		if err != nil {
+			return nil, err
+		}
+		if specs {
+			faults = append(faults, fmt.Sprintf("%s: it declares specs and no suite has one of them: nothing runs them. Either the file needs "+
+				"a build tag the run does not set, or its package calls no RunSpecs, or nothing calls the function they are in", f))
+		}
+	}
+	return faults, nil
+}
+
+// specNodes are Ginkgo's functions that declare specs, each of which is there
+// focused and pending too.
+var specNodes = []string{"Describe", "Context", "When", "DescribeTable", "DescribeTableSubtree", "It", "Specify"}
+
+// declaresSpecs reports whether a Go file calls one of specNodes.
+func declaresSpecs(name string) (found bool, err error) {
+	file, err := parser.ParseFile(token.NewFileSet(), name, nil, parser.SkipObjectResolution)
+	if err != nil {
+		return false, fmt.Errorf("looking for specs: %w", err)
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return !found
+		}
+		var name string
+		switch f := call.Fun.(type) {
+		case *ast.Ident:
+			name = f.Name
+		case *ast.SelectorExpr:
+			if x, ok := f.X.(*ast.Ident); ok && x.Name == "ginkgo" {
+				name = f.Sel.Name
+			}
+		}
+		found = found || slices.Contains(specNodes, name) || name != "" && slices.Contains(specNodes, name[1:])
+		return !found
+	})
+	return found, nil
 }
 
 // count is how many specs some release runs, each once.
