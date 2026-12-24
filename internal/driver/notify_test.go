@@ -15,6 +15,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // recorder is a list the notifier's goroutines append to while a spec reads
@@ -82,10 +83,13 @@ var _ = Describe("notifier", func() {
 		sleeps  *recorder[time.Duration]
 	)
 	BeforeEach(func(ctx SpecContext) {
-		c = NewCluster()
-		p, err := c.Pool(ctx, control, "")
-		Expect(err).NotTo(HaveOccurred())
-		pool = &notifyLog{Pool: p}
+		c, pool = nil, &notifyLog{}
+		if !storeless.Current() {
+			c = NewCluster()
+			p, err := c.Pool(ctx, control, "")
+			Expect(err).NotTo(HaveOccurred())
+			pool.Pool = p
+		}
 		handled, enabled, sleeps = &recorder[meta.CacheNotifyInfo]{}, &recorder[bool]{}, &recorder[time.Duration]{}
 		n = newNotifier(pool, controlOIDs(8), denc.Squid, 10, handled.add, enabled.add)
 		n.sleep = func(_ context.Context, d time.Duration) error { sleeps.add(d); return nil }
@@ -112,7 +116,7 @@ var _ = Describe("notifier", func() {
 		}
 	}
 
-	It("picks the control object by ceph_str_hash_linux of the cache name", func() {
+	It("picks the control object by ceph_str_hash_linux of the cache name", storeless.Spec, func() {
 		Expect(meta.StrHashLinux("a")).To(BeEquivalentTo(17138), "(97<<4 + 97>>4) * 11")
 		Expect(n.pick("a")).To(Equal("notify.2"), "17138 mod 8")
 	})

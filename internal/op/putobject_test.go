@@ -23,6 +23,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // writeReqID is the transaction id of the write specs' requests.
@@ -30,7 +31,8 @@ const writeReqID = "tx00000000000000000001-0066f5a0c3-1234-default"
 
 // writeFixture is the memstore the object write specs run on: alice's
 // bucket "plain", whose ACL names her "Alice", holding "small", 1024 bytes
-// under the same ACL, and bob, who owns nothing.
+// under the same ACL, and bob, who owns nothing. A storeless spec's has the
+// users alone.
 type writeFixture struct {
 	store    *memstore.Store
 	env      *op.Env
@@ -43,20 +45,25 @@ type writeFixture struct {
 
 func newWriteFixture(ctx context.Context, release denc.Release) *writeFixture {
 	GinkgoHelper()
-	store := memstore.New(memstore.Config{Release: release, Now: smallMtime})
-	f := &writeFixture{store: store, conf: cephconf.MapGetter{
+	f := &writeFixture{conf: cephconf.MapGetter{
 		"rgw_max_put_size": "5368709120", "rgw_max_put_param_size": "1048576",
 		"rgw_delete_multi_obj_max_num": "1000", "rgw_multi_obj_del_max_aio": "16",
 	}}
-	f.env = &op.Env{
-		Zone: store, Users: store, Buckets: store, Objects: store, Stats: store, Usage: store,
-		Authz: op.OwnerOnly{}, Metrics: op.NopMetrics{}, Conf: cephconf.NewOptions(f.conf),
-	}
-	a := store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "alice"}, DisplayName: "Alice", OpMask: op.OpTypeAll})
-	f.alice = op.Identity{User: &a.Info, Owner: meta.UserOwner(a.Info.UserID), OpMask: op.OpTypeAll}
-	b := store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "bob"}, DisplayName: "Bob", OpMask: op.OpTypeAll})
-	f.bob = op.Identity{User: &b.Info, Owner: meta.UserOwner(b.Info.UserID), OpMask: op.OpTypeAll}
+	f.env = &op.Env{Authz: op.OwnerOnly{}, Metrics: op.NopMetrics{}, Conf: cephconf.NewOptions(f.conf)}
+	alice := meta.UserInfo{UserID: meta.UserID{ID: "alice"}, DisplayName: "Alice", OpMask: op.OpTypeAll}
+	f.alice = op.Identity{User: &alice, Owner: meta.UserOwner(alice.UserID), OpMask: op.OpTypeAll}
+	bob := meta.UserInfo{UserID: meta.UserID{ID: "bob"}, DisplayName: "Bob", OpMask: op.OpTypeAll}
+	f.bob = op.Identity{User: &bob, Owner: meta.UserOwner(bob.UserID), OpMask: op.OpTypeAll}
 	f.aliceACL = encodedPolicy(acl.DefaultPolicy(f.alice.Owner, "Alice"))
+	if storeless.Current() {
+		return f
+	}
+	store := memstore.New(memstore.Config{Release: release, Now: smallMtime})
+	store.AddUser(alice)
+	store.AddUser(bob)
+	f.store = store
+	f.env.Zone, f.env.Users, f.env.Buckets = store, store, store
+	f.env.Objects, f.env.Stats, f.env.Usage = store, store, store
 	var err error
 	f.rec, err = store.CreateBucket(ctx, op.CreateBucketParams{
 		Name: "plain", Owner: f.alice.Owner, Placement: meta.PlacementRule{Name: "default-placement"},
@@ -131,7 +138,7 @@ var _ = Describe("PutObject", func() {
 	var f *writeFixture
 	BeforeEach(func(ctx SpecContext) { f = newWriteFixture(ctx, denc.Squid) })
 
-	It("is radosgw's put_obj, a write of s3:PutObject", func() {
+	It("is radosgw's put_obj, a write of s3:PutObject", storeless.Spec, func() {
 		o := &op.PutObject{}
 		Expect(o.Name()).To(Equal("put_obj"))
 		Expect(o.Action()).To(Equal(policy.S3PutObject))

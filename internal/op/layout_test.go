@@ -18,6 +18,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // currentVersionHeads is an object store whose StatObject resolves a key
@@ -57,6 +58,10 @@ var _ = Describe("GetObjectLayout", func() {
 		return id
 	}
 	BeforeEach(func(ctx SpecContext) {
+		if storeless.Current() {
+			store, env, layout, doc = nil, nil, nil, nil
+			return
+		}
 		store = memstore.New(memstore.Config{Release: denc.Squid})
 		alice = identityOf(store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "alice"}, DisplayName: "Alice", OpMask: op.OpTypeAll}))
 		carol = identityOf(store.AddUser(meta.UserInfo{
@@ -110,7 +115,7 @@ var _ = Describe("GetObjectLayout", func() {
 		return st
 	}
 
-	It("is get_obj_layout, needs READ in the op mask and names no action", func() {
+	It("is get_obj_layout, needs READ in the op mask and names no action", storeless.Spec, func() {
 		o := &op.GetObjectLayout{}
 		Expect(o.Name()).To(Equal("get_obj_layout"))
 		Expect(o.OpMask()).To(Equal(op.OpTypeRead))

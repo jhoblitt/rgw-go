@@ -29,6 +29,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // setCORSDoc is test_set_cors's configuration as boto3 sends it, which is
@@ -94,7 +95,7 @@ var _ = Describe("bucket CORS configuration routes", func() {
 		Expect(rec.Body.String()).To(ContainSubstring("<Code>"+code+"</Code><Message>"+message+"</Message>"), rec.Body.String())
 	}
 
-	It("binds the three configuration routes at bucket scope and the preflight at bucket and object scope", func() {
+	It("binds the three configuration routes at bucket scope and the preflight at bucket and object scope", storeless.Spec, func() {
 		h := newHandler(w.store, s3.AnonymousOnly{}, s3.Config{})
 		Expect(s3.BoundRoutesForTest(h)).To(ContainElements(
 			"bucket/get_cors", "bucket/put_cors", "bucket/delete_cors", "bucket/options_cors", "object/options_cors"))

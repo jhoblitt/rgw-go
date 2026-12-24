@@ -22,6 +22,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/sse"
 	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // kmsEncryptionDoc is a PutBucketEncryption body naming aws:kms with key id
@@ -110,7 +111,7 @@ var _ = Describe("bucket encryption ops", func() {
 		return encodeTags(s)
 	}
 
-	DescribeTable("is radosgw's op, authorized as its action under its op mask",
+	DescribeTable("is radosgw's op, authorized as its action under its op mask", storeless.Spec,
 		func(o op.Op, name string, a policy.Action, mask uint32) {
 			Expect(o.Name()).To(Equal(name))
 			Expect(o.Action()).To(Equal(a))
@@ -122,7 +123,7 @@ var _ = Describe("bucket encryption ops", func() {
 			&op.DeleteBucketEncryption{}, "delete_bucket_encryption", policy.S3PutBucketEncryption, op.OpTypeWrite),
 	)
 
-	It("names the key id attr radosgw's SSE-S3 backend writes", func() {
+	It("names the key id attr radosgw's SSE-S3 backend writes", storeless.Spec, func() {
 		Expect(op.AttrBucketEncryptionKeyID).To(Equal("user.rgw.sse-s3.key-id"), "rgw_common.h:173-175 at v19.2.7")
 	})
 

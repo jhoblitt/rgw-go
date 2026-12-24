@@ -13,6 +13,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 var _ = Describe("ListBuckets", func() {
@@ -22,9 +23,15 @@ var _ = Describe("ListBuckets", func() {
 		alice *op.UserRecord
 	)
 	BeforeEach(func(ctx SpecContext) {
+		env = &op.Env{Authz: op.OwnerOnly{}, Metrics: op.NopMetrics{}}
+		alice = &op.UserRecord{Info: meta.UserInfo{UserID: meta.UserID{ID: "alice"}, DisplayName: "Alice", OpMask: op.OpTypeAll}}
+		if storeless.Current() {
+			store = nil
+			return
+		}
 		store = memstore.New(memstore.Config{})
-		env = &op.Env{Zone: store, Users: store, Buckets: store, Authz: op.OwnerOnly{}, Metrics: op.NopMetrics{}}
-		alice = store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "alice"}, DisplayName: "Alice", OpMask: op.OpTypeAll})
+		env.Zone, env.Users, env.Buckets = store, store, store
+		alice = store.AddUser(alice.Info)
 		for _, name := range []string{"a", "b"} {
 			_, err := store.CreateBucket(ctx, op.CreateBucketParams{Name: name, Owner: meta.UserOwner(alice.Info.UserID)})
 			Expect(err).NotTo(HaveOccurred())
@@ -55,7 +62,7 @@ var _ = Describe("ListBuckets", func() {
 		err := op.Run(ctx, o, r)
 		return calls, err
 	}
-	It("is radosgw's list_buckets, a read authorized as s3:ListAllMyBuckets", func() {
+	It("is radosgw's list_buckets, a read authorized as s3:ListAllMyBuckets", storeless.Spec, func() {
 		o := &op.ListBuckets{}
 		Expect(o.Name()).To(Equal("list_buckets"))
 		Expect(o.Action()).To(Equal(policy.S3ListAllMyBuckets))
@@ -78,7 +85,7 @@ var _ = Describe("ListBuckets", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(calls).To(Equal([]string{"begin", ""}), "a zero chunk reads nothing, and the listing ends there")
 	})
-	It("reads the default chunk for a chunk option below zero or past an int32", func(ctx SpecContext) {
+	It("reads the default chunk for a chunk option below zero or past an int32", storeless.Spec, func(ctx SpecContext) {
 		for _, v := range []string{"-1", "4294967296"} {
 			users := &opfakes.FakeUserStore{}
 			env.Users = users
@@ -98,7 +105,7 @@ var _ = Describe("ListBuckets", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(calls).To(Equal([]string{"begin", "b"}))
 	})
-	It("begins an empty listing for a zero Limit without touching the store", func(ctx SpecContext) {
+	It("begins an empty listing for a zero Limit without touching the store", storeless.Spec, func(ctx SpecContext) {
 		users := &opfakes.FakeUserStore{}
 		env.Users = users
 		calls, err := run(ctx, &op.ListBuckets{Limit: 0}, &op.Request{Env: env, Identity: identity(alice)})
@@ -106,7 +113,7 @@ var _ = Describe("ListBuckets", func() {
 		Expect(calls).To(Equal([]string{"begin"}))
 		Expect(users.ListUserBucketsCallCount()).To(BeZero())
 	})
-	It("begins an empty listing for an anonymous identity without touching the store", func(ctx SpecContext) {
+	It("begins an empty listing for an anonymous identity without touching the store", storeless.Spec, func(ctx SpecContext) {
 		users := &opfakes.FakeUserStore{}
 		env.Users = users
 		calls, err := run(ctx, &op.ListBuckets{Limit: -1}, &op.Request{Env: env, Identity: op.Anonymous()})
@@ -114,7 +121,7 @@ var _ = Describe("ListBuckets", func() {
 		Expect(calls).To(Equal([]string{"begin"}))
 		Expect(users.ListUserBucketsCallCount()).To(BeZero(), "radosgw skips list_buckets() for the anonymous user")
 	})
-	It("lists the identity's owner, the account for an account user", func(ctx SpecContext) {
+	It("lists the identity's owner, the account for an account user", storeless.Spec, func(ctx SpecContext) {
 		users := &opfakes.FakeUserStore{}
 		env.Users = users
 		id := identity(alice)
@@ -126,7 +133,7 @@ var _ = Describe("ListBuckets", func() {
 		Expect(owner.String()).To(Equal("RGW11111111111111111"))
 		Expect(marker).To(BeEmpty())
 	})
-	It("returns a failed first page before Begin and a failed later page after it", func(ctx SpecContext) {
+	It("returns a failed first page before Begin and a failed later page after it", storeless.Spec, func(ctx SpecContext) {
 		users := &opfakes.FakeUserStore{}
 		env.Users = users
 		users.ListUserBucketsReturnsOnCall(0, nil, "", false, op.ErrInternalError)
@@ -139,7 +146,7 @@ var _ = Describe("ListBuckets", func() {
 		Expect(err).To(MatchError(op.ErrInternalError))
 		Expect(calls).To(Equal([]string{"begin", "a"}), "the response is under way when the second page fails")
 	})
-	It("denies an identity whose op mask lacks read", func(ctx SpecContext) {
+	It("denies an identity whose op mask lacks read", storeless.Spec, func(ctx SpecContext) {
 		id := identity(alice)
 		id.OpMask = op.OpTypeWrite
 		_, err := run(ctx, &op.ListBuckets{Limit: -1}, &op.Request{Env: env, Identity: id})
@@ -164,7 +171,7 @@ var _ = Describe("ListBuckets", func() {
 			_, _, action := authz.VerifyUserArgsForCall(0)
 			Expect(action).To(Equal(policy.S3ListAllMyBuckets))
 		})
-		It("gets any other error from the authorizer", func(ctx SpecContext) {
+		It("gets any other error from the authorizer", storeless.Spec, func(ctx SpecContext) {
 			authz.VerifyUserReturns(op.ErrInternalError)
 			calls, err := run(ctx, &op.ListBuckets{Limit: -1}, &op.Request{Env: env, Identity: admin()})
 			Expect(err).To(MatchError(op.ErrInternalError))

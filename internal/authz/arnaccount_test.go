@@ -52,7 +52,7 @@ var _ = Describe("an ARN's account in another case than the resource's tenant", 
 				return doc(`{"Effect": "` + effect + `", ` + principal + `"Action": "s3:GetObject", "` + element + `": "` + resource + `"}`)
 			}
 
-			BeforeEach(func() { f = newFixture(rel) })
+			BeforeEach(func() { f = newLoadedFixture(rel) })
 
 			// The objects are private for an Allow, so that it alone grants, and
 			// public for a Deny, so that it alone refuses.
@@ -115,7 +115,7 @@ var _ = Describe("an ARN's account in another case than the resource's tenant", 
 			It("reads a principal's tenant exactly, in an Allow and in a Deny", func() {
 				readers := func(effect, element, principal string) (ts []string) {
 					GinkgoHelper()
-					f = newFixture(rel)
+					f = newLoadedFixture(rel)
 					buckets(tenantOwner, effect == "Deny")
 					f.setAttr(other, "b", attrIAMPolicy, []byte(statement(effect,
 						`"`+element+`": {"AWS": "arn:aws:iam::Acme:`+principal+`"}, `, "Resource", "arn:aws:s3:::b/*")))

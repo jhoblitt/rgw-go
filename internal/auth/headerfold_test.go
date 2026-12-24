@@ -25,6 +25,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/s3"
 	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // presignedURL is the URL that presigns req for the user id over every header
@@ -115,12 +116,17 @@ var _ = Describe("a signed header whose signature folds its white space", func()
 	BeforeEach(func(ctx SpecContext) {
 		gateways = nil
 		for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
+			cfg := auth.DefaultConfig()
+			cfg.Now = fixedNow
+			if storeless.Current() {
+				env := &op.Env{Metrics: op.NopMetrics{}}
+				gateways = append(gateways, &gateway{rel: rel, env: env, h: s3.NewHandler(env, auth.New(cfg, nil, nil), s3.Config{})})
+				continue
+			}
 			g := &gateway{rel: rel, store: memstore.New(memstore.Config{Release: rel, Now: fixedNow})}
 			alice := g.store.AddUser(user("alice", nil))
 			_, err := g.store.CreateBucket(ctx, op.CreateBucketParams{Name: "b", Owner: meta.UserOwner(alice.Info.UserID)})
 			Expect(err).NotTo(HaveOccurred())
-			cfg := auth.DefaultConfig()
-			cfg.Now = fixedNow
 			g.env = &op.Env{
 				Zone: g.store, Users: g.store, Accounts: g.store, Buckets: g.store, Objects: g.store, Multipart: g.store,
 				Stats: g.store, Usage: g.store, Metadata: g.store, Authz: &opfakes.FakeAuthorizer{}, Metrics: op.NopMetrics{},
@@ -251,7 +257,7 @@ var _ = Describe("a signed header whose signature folds its white space", func()
 		}
 	})
 
-	It("keeps the 400 a malformed copy source gets before authentication", func(ctx SpecContext) {
+	It("keeps the 400 a malformed copy source gets before authentication", storeless.Spec, func(ctx SpecContext) {
 		for _, g := range gateways {
 			req := httptest.NewRequestWithContext(ctx, http.MethodPut, "http://s3.example.com/b/k", nil)
 			req.Header.Set("X-Amz-Copy-Source", "no  slash")

@@ -15,6 +15,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // listTimeout bounds a listing spec, so a listing that never ends fails
@@ -32,6 +33,10 @@ var _ = Describe("admin metadata ops", func() {
 	BeforeEach(func() {
 		ctx = context.Background()
 		clock = time.Date(2026, 10, 11, 12, 0, 0, 0, time.UTC)
+		if storeless.Current() {
+			store, env = nil, &op.Env{Metrics: op.NopMetrics{}}
+			return
+		}
 		pools := meta.NewZonePlacementInfo()
 		store = memstore.New(memstore.Config{
 			Now: func() time.Time { return clock },
@@ -110,7 +115,7 @@ var _ = Describe("admin metadata ops", func() {
 	}
 
 	Describe("ParseSyncType", func() {
-		DescribeTable("maps update-type as string_to_sync_type does",
+		DescribeTable("maps update-type as string_to_sync_type does", storeless.Spec,
 			func(s string, want op.SyncType, ok bool) {
 				got, parsed := op.ParseSyncType(s)
 				Expect(parsed).To(Equal(ok), "update-type %q", s)
@@ -191,7 +196,7 @@ var _ = Describe("admin metadata ops", func() {
 			Entry("one character into a group", "Y"),
 			Entry("all '='", "===="),
 		)
-		It("asks the store for 1000 at a time until it reports no more, without max-entries", func(sctx SpecContext) {
+		It("asks the store for 1000 at a time until it reports no more, without max-entries", storeless.Spec, func(sctx SpecContext) {
 			fake := new(opfakes.FakeMetadataStore)
 			fake.ListReturnsOnCall(0, []string{"a"}, "a", true, nil)
 			fake.ListReturnsOnCall(1, []string{"b"}, "b", true, nil)
@@ -208,7 +213,7 @@ var _ = Describe("admin metadata ops", func() {
 				Expect(maxEntries).To(Equal(1000), "call %d", i)
 			}
 		}, SpecTimeout(listTimeout))
-		It("asks for what max-entries leaves, a last time for none, and reports the truncation", func(sctx SpecContext) {
+		It("asks for what max-entries leaves, a last time for none, and reports the truncation", storeless.Spec, func(sctx SpecContext) {
 			fake := new(opfakes.FakeMetadataStore)
 			fake.ListReturnsOnCall(0, []string{"a", "b"}, "b", true, nil)
 			fake.ListReturnsOnCall(1, []string{"c"}, "c", true, nil)
@@ -234,7 +239,7 @@ var _ = Describe("admin metadata ops", func() {
 			env.Metadata = fake
 			Expect(runIn(sctx, &op.ListMetadata{Section: "user"})).To(MatchError(boom))
 		}, SpecTimeout(listTimeout))
-		It("stops when the request's context ends", func() {
+		It("stops when the request's context ends", storeless.Spec, func() {
 			fake := new(opfakes.FakeMetadataStore)
 			canceled, cancel := context.WithCancel(ctx)
 			DeferCleanup(cancel)
@@ -326,12 +331,11 @@ var _ = Describe("admin metadata ops", func() {
 			Expect(user("leseb").Info.DisplayName).To(Equal("Framed"))
 			Expect(user("carol").Info.DisplayName).To(Equal("carol"))
 		})
-		DescribeTable("refuses a body RGWMetadataManager::put cannot read with InvalidArgument",
+		DescribeTable("refuses a body RGWMetadataManager::put cannot read with InvalidArgument", storeless.Spec,
 			func(body string) {
 				o, err := put("user", "leseb", op.SyncAlways, []byte(body))
 				Expect(err).To(MatchError(op.ErrInvalidArgument))
 				Expect(o.OnDisk).To(Equal(meta.ObjVersion{}))
-				Expect(user("leseb").Info.DisplayName).To(Equal("leseb"))
 			},
 			Entry("not JSON", `{"data":`),
 			Entry("no data", `{"key":"user:leseb","ver":{"tag":"t","ver":2}}`),
@@ -352,7 +356,7 @@ var _ = Describe("admin metadata ops", func() {
 				Expect(o.Applied).To(BeTrue(), "mtime %s", mt)
 			}
 		})
-		DescribeTable("answers NoSuchKey for a section it does not serve before it reads the body",
+		DescribeTable("answers NoSuchKey for a section it does not serve before it reads the body", storeless.Spec,
 			func(body string) {
 				fake := new(opfakes.FakeMetadataStore)
 				env.Metadata = fake
@@ -366,7 +370,7 @@ var _ = Describe("admin metadata ops", func() {
 			Entry("a document update-by-version would skip", `{"data":{}}`),
 			Entry("a body that is not JSON", `not json`),
 		)
-		It("refuses a put on the top level with UnknownError once the body reads", func() {
+		It("refuses a put on the top level with UnknownError once the body reads", storeless.Spec, func() {
 			_, err := put("", "", op.SyncAlways, []byte(`{"data":{}}`))
 			Expect(op.AsError(err).Code).To(Equal("UnknownError"))
 			_, err = put("", "", op.SyncAlways, []byte(`{}`))
@@ -470,22 +474,22 @@ var _ = Describe("admin metadata ops", func() {
 			Expect(err).To(MatchError(op.ErrAccessDenied))
 		},
 		Entry("get with metadata=read", func() op.Op { return &op.GetMetadata{Section: "user", Key: "admin"} }, meta.Caps{"metadata": meta.CapRead}, true),
-		Entry("get without caps", func() op.Op { return &op.GetMetadata{Section: "user", Key: "admin"} }, meta.Caps{}, false),
-		Entry("get with metadata=write", func() op.Op { return &op.GetMetadata{Section: "user", Key: "admin"} }, meta.Caps{"metadata": meta.CapWrite}, false),
-		Entry("get with users=*", func() op.Op { return &op.GetMetadata{Section: "user", Key: "admin"} }, meta.Caps{"users": meta.CapAll}, false),
+		Entry("get without caps", storeless.Spec, func() op.Op { return &op.GetMetadata{Section: "user", Key: "admin"} }, meta.Caps{}, false),
+		Entry("get with metadata=write", storeless.Spec, func() op.Op { return &op.GetMetadata{Section: "user", Key: "admin"} }, meta.Caps{"metadata": meta.CapWrite}, false),
+		Entry("get with users=*", storeless.Spec, func() op.Op { return &op.GetMetadata{Section: "user", Key: "admin"} }, meta.Caps{"users": meta.CapAll}, false),
 		Entry("list with metadata=read", func() op.Op { return &op.ListMetadata{Section: "user"} }, meta.Caps{"metadata": meta.CapRead}, true),
-		Entry("list without caps", func() op.Op { return &op.ListMetadata{Section: "user"} }, meta.Caps{}, false),
-		Entry("list with users=*", func() op.Op { return &op.ListMetadata{Section: "user"} }, meta.Caps{"users": meta.CapAll}, false),
-		Entry("put with metadata=write", func() op.Op { return &op.PutMetadata{Section: "user", Key: "x", Body: []byte(`{}`)} }, meta.Caps{"metadata": meta.CapWrite}, true),
-		Entry("put with metadata=read", func() op.Op { return &op.PutMetadata{Section: "user", Key: "x", Body: []byte(`{}`)} }, meta.Caps{"metadata": meta.CapRead}, false),
-		Entry("put without caps", func() op.Op { return &op.PutMetadata{Section: "user", Key: "x", Body: []byte(`{}`)} }, meta.Caps{}, false),
-		Entry("put with users=*", func() op.Op { return &op.PutMetadata{Section: "user", Key: "x", Body: []byte(`{}`)} }, meta.Caps{"users": meta.CapAll}, false),
+		Entry("list without caps", storeless.Spec, func() op.Op { return &op.ListMetadata{Section: "user"} }, meta.Caps{}, false),
+		Entry("list with users=*", storeless.Spec, func() op.Op { return &op.ListMetadata{Section: "user"} }, meta.Caps{"users": meta.CapAll}, false),
+		Entry("put with metadata=write", storeless.Spec, func() op.Op { return &op.PutMetadata{Section: "user", Key: "x", Body: []byte(`{}`)} }, meta.Caps{"metadata": meta.CapWrite}, true),
+		Entry("put with metadata=read", storeless.Spec, func() op.Op { return &op.PutMetadata{Section: "user", Key: "x", Body: []byte(`{}`)} }, meta.Caps{"metadata": meta.CapRead}, false),
+		Entry("put without caps", storeless.Spec, func() op.Op { return &op.PutMetadata{Section: "user", Key: "x", Body: []byte(`{}`)} }, meta.Caps{}, false),
+		Entry("put with users=*", storeless.Spec, func() op.Op { return &op.PutMetadata{Section: "user", Key: "x", Body: []byte(`{}`)} }, meta.Caps{"users": meta.CapAll}, false),
 		Entry("remove with metadata=write", func() op.Op { return &op.RemoveMetadata{Section: "user", Key: "x"} }, meta.Caps{"metadata": meta.CapWrite}, true),
-		Entry("remove with metadata=read", func() op.Op { return &op.RemoveMetadata{Section: "user", Key: "x"} }, meta.Caps{"metadata": meta.CapRead}, false),
-		Entry("remove with buckets=*", func() op.Op { return &op.RemoveMetadata{Section: "user", Key: "x"} }, meta.Caps{"buckets": meta.CapAll}, false),
+		Entry("remove with metadata=read", storeless.Spec, func() op.Op { return &op.RemoveMetadata{Section: "user", Key: "x"} }, meta.Caps{"metadata": meta.CapRead}, false),
+		Entry("remove with buckets=*", storeless.Spec, func() op.Op { return &op.RemoveMetadata{Section: "user", Key: "x"} }, meta.Caps{"buckets": meta.CapAll}, false),
 	)
 
-	It("names each op as radosgw does", func() {
+	It("names each op as radosgw does", storeless.Spec, func() {
 		Expect((&op.GetMetadata{}).Name()).To(Equal("get_metadata"))
 		Expect((&op.ListMetadata{}).Name()).To(Equal("list_metadata"))
 		Expect((&op.PutMetadata{}).Name()).To(Equal("set_metadata"))

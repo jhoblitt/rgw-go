@@ -16,6 +16,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
 	"github.com/jhoblitt/rgw-go/internal/sse"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 func encodeEncryption(c sse.BucketEncryptionConfig) []byte {
@@ -100,7 +101,7 @@ var _ = Describe("bucket encryption configuration routes", func() {
 		Expect(w.bucket(ctx).Version).To(Equal(before), "nothing written")
 	}
 
-	It("binds the three routes in every handler", func() {
+	It("binds the three routes in every handler", storeless.Spec, func() {
 		h := newHandler(w.store, s3.AnonymousOnly{}, s3.Config{})
 		Expect(s3.BoundRoutesForTest(h)).To(ContainElements("bucket/get_bucket_encryption",
 			"bucket/put_bucket_encryption", "bucket/delete_bucket_encryption"))

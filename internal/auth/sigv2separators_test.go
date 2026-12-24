@@ -17,6 +17,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // headerSignedV2 is a SigV2 header-signed request for method and target,
@@ -41,12 +42,16 @@ var _ = Describe("SigV2 separators inside a signed value", func() {
 	)
 
 	BeforeEach(func(ctx SpecContext) {
+		cfg := auth.DefaultConfig()
+		cfg.Now = fixedNow
+		if storeless.Current() {
+			store, h, v = nil, nil, auth.New(cfg, nil, nil)
+			return
+		}
 		store = memstore.New(memstore.Config{Release: denc.Squid, Now: fixedNow})
 		alice := store.AddUser(user("alice", nil))
 		_, err := store.CreateBucket(ctx, op.CreateBucketParams{Name: "b", Owner: meta.UserOwner(alice.Info.UserID)})
 		Expect(err).NotTo(HaveOccurred())
-		cfg := auth.DefaultConfig()
-		cfg.Now = fixedNow
 		v = auth.New(cfg, store, store)
 		env := &op.Env{Zone: store, Users: store, Accounts: store, Buckets: store, Objects: store, Multipart: store, Stats: store, Usage: store, Metadata: store, Authz: op.OwnerOnly{}, Metrics: op.NopMetrics{}}
 		h = s3.NewHandler(env, v, s3.Config{})
@@ -97,7 +102,7 @@ var _ = Describe("SigV2 separators inside a signed value", func() {
 			return presignedV2(ctx, http.MethodGet, "/b/k", "", nil, accessKeyOf("alice"), "not-the-secret",
 				v2Expires+"%0Ax-amz-acl:private", "GET\n\n\n"+v2Expires+"\nx-amz-acl:private\n/b/k")
 		}, MatchError(op.ErrSignatureDoesNotMatch)),
-		Entry("an expired Expires with a line break", func(ctx context.Context) *http.Request {
+		Entry("an expired Expires with a line break", storeless.Spec, func(ctx context.Context) *http.Request {
 			return presignedV2(ctx, http.MethodGet, "/b/k", "", nil, accessKeyOf("alice"), secretOf("alice"),
 				"1440000000%0Ax-amz-acl:private", "GET\n\n\n1440000000\nx-amz-acl:private\n/b/k")
 		}, SatisfyAll(MatchError(op.ErrAccessDenied), MatchError(ContainSubstring("expired")))),

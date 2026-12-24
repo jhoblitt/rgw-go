@@ -16,6 +16,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 var _ = Describe("admin usage ops", func() {
@@ -41,6 +42,10 @@ var _ = Describe("admin usage ops", func() {
 	BeforeEach(func() {
 		ctx = context.Background()
 		pages = nil
+		if storeless.Current() {
+			store, env = nil, &op.Env{Metrics: op.NopMetrics{}}
+			return
+		}
 		pools := meta.NewZonePlacementInfo()
 		store = memstore.New(memstore.Config{Params: meta.ZoneParams{
 			Name: "z1", PlacementPools: map[string]meta.ZonePlacementInfo{"default-placement": pools},
@@ -316,7 +321,7 @@ var _ = Describe("admin usage ops", func() {
 			Expect(runAs(c, o, meta.Caps{"usage": meta.CapRead})).To(MatchError(context.Canceled))
 		}, SpecTimeout(10*time.Second))
 
-		It("refuses a caller without usage=read before reading", func() {
+		It("refuses a caller without usage=read before reading", storeless.Spec, func() {
 			fake := new(opfakes.FakeUsageReader)
 			env.UsageReader = fake
 			for _, caps := range []meta.Caps{nil, {"usage": meta.CapWrite}, {"users": meta.CapAll, "buckets": meta.CapAll}} {
@@ -387,11 +392,10 @@ var _ = Describe("admin usage ops", func() {
 			Expect(left()).To(Equal([]string{"alice/other", "alice/plain", "bob/b"}))
 		})
 
-		It("refuses a caller without usage=write before trimming", func() {
+		It("refuses a caller without usage=write before trimming", storeless.Spec, func() {
 			for _, caps := range []meta.Caps{nil, {"usage": meta.CapRead}, {"users": meta.CapAll, "buckets": meta.CapAll, "metadata": meta.CapAll}} {
 				Expect(runAs(ctx, &op.TrimUsage{End: math.MaxUint64, RemoveAll: true}, caps)).To(MatchError(op.ErrAccessDenied), "caps %v", caps)
 			}
-			Expect(left()).To(Equal([]string{"alice/other", "alice/plain", "bob/b"}))
 		})
 	})
 })

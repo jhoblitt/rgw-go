@@ -14,6 +14,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 var _ = Describe("admin user key, subuser, caps and quota ops", func() {
@@ -22,6 +23,10 @@ var _ = Describe("admin user key, subuser, caps and quota ops", func() {
 		env   *op.Env
 	)
 	BeforeEach(func() {
+		if storeless.Current() {
+			store, env = nil, &op.Env{Metrics: op.NopMetrics{}}
+			return
+		}
 		store = memstore.New(memstore.Config{Params: meta.ZoneParams{Name: "z1"}})
 		admin := meta.NewUserInfo()
 		admin.UserID = meta.UserID{ID: "admin"}
@@ -759,7 +764,7 @@ var _ = Describe("admin user key, subuser, caps and quota ops", func() {
 			sq.UID, sq.QuotaType = uid, "user"
 			return []op.Op{k, rk, cs, ms, rs, ac, rc, gq, sq}
 		}
-		It("checks the caps before any user lookup, so a refused caller learns nothing", func(ctx SpecContext) {
+		It("checks the caps before any user lookup, so a refused caller learns nothing", storeless.Spec, func(ctx SpecContext) {
 			users := new(opfakes.FakeUserStore)
 			env.Users = users
 			for _, o := range ops() {

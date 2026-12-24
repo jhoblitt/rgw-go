@@ -16,6 +16,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // The zone's lc pool in the lifecycle specs, the log pool's lc namespace as
@@ -89,6 +90,10 @@ var _ = Describe("the lifecycle index", func() {
 		now   time.Time
 	)
 	BeforeEach(func() {
+		if storeless.Current() {
+			c, s, sleep = nil, nil, nil
+			return
+		}
 		c = NewCluster()
 		c.RegisterClassMethods("rgw", fakerados.RGWClass(), fakerados.RGWMethods, fakerados.RGWWriteMethods)
 		c.RegisterClass("lock", fakerados.LockClass(), fakerados.LockWriteMethods...)
@@ -131,7 +136,7 @@ var _ = Describe("the lifecycle index", func() {
 		Entry("7877 shards, where the prime alone reduces", "", "bucket", "a1b2c3d4-0000-4000-8000-000000000000.4137.1", uint32(7877), uint32(5742)),
 	)
 
-	It("names the shards lc.0 to lc.<n-1>", func() {
+	It("names the shards lc.0 to lc.<n-1>", storeless.Spec, func() {
 		Expect(lcShardOID(0)).To(Equal("lc.0"))
 		Expect(lcShardOID(31)).To(Equal("lc.31"))
 		Expect(lcShardOID(7876)).To(Equal("lc.7876"))
@@ -365,7 +370,7 @@ var _ = Describe("the lifecycle index", func() {
 		})
 	})
 
-	It("is given one cookie per Store, 15 characters of gen_rand_alphanumeric's table, as RGWLC::initialize draws it", func() {
+	It("is given one cookie per Store, 15 characters of gen_rand_alphanumeric's table, as RGWLC::initialize draws it", storeless.Spec, func() {
 		a, b := newLCIndex(), newLCIndex()
 		Expect(a.cookie).To(MatchRegexp(`^[A-Za-z0-9_-]{15}$`))
 		Expect(b.cookie).To(MatchRegexp(`^[A-Za-z0-9_-]{15}$`))

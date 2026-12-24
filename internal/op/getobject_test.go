@@ -28,6 +28,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // payload is n bytes that differ from offset to offset.
@@ -116,6 +117,10 @@ var _ = Describe("GetObject", func() {
 		sink  *captureSink
 	)
 	BeforeEach(func(ctx SpecContext) {
+		if storeless.Current() {
+			store, env, sink = nil, nil, nil
+			return
+		}
 		store = memstore.New(memstore.Config{Release: denc.Squid, Now: smallMtime})
 		env = &op.Env{
 			Zone: store, Users: store, Buckets: store, Objects: store, Usage: store,
@@ -151,14 +156,14 @@ var _ = Describe("GetObject", func() {
 		return zone
 	}
 
-	It("is radosgw's get_obj for GET and HEAD, a read", func() {
+	It("is radosgw's get_obj for GET and HEAD, a read", storeless.Spec, func() {
 		for _, getData := range []bool{true, false} {
 			o := &op.GetObject{GetData: getData}
 			Expect(o.Name()).To(Equal("get_obj"))
 			Expect(o.OpMask()).To(Equal(op.OpTypeRead))
 		}
 	})
-	DescribeTable("authorizes the action RGWGetObj::verify_permission picks",
+	DescribeTable("authorizes the action RGWGetObj::verify_permission picks", storeless.Spec,
 		func(torrent, versioned bool, want policy.Action) {
 			o := &op.GetObject{Torrent: torrent, Versioned: versioned}
 			Expect(o.Action()).To(Equal(want))

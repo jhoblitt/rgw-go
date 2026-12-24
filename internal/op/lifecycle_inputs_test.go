@@ -13,6 +13,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 var errUploadInitiated = errors.New("the store could not read the index entry")
@@ -30,7 +31,7 @@ var _ = Describe("what the ops report for the lifecycle headers", func() {
 	var f *writeFixture
 	BeforeEach(func(ctx SpecContext) { f = newMPFixture(ctx, denc.Squid) })
 
-	Describe("ObjectState.OrigSize", func() {
+	Describe("ObjectState.OrigSize", storeless.Spec, func() {
 		It("is a compressed object's uncompressed size, as the worker's size filter reads it", func() {
 			st := &op.ObjectState{Size: 10, Compression: &meta.CompressionInfo{Type: "zlib", OrigSize: 4096}}
 			Expect(st.OrigSize()).To(Equal(uint64(4096)))

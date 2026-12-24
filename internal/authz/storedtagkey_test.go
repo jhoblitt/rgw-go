@@ -36,7 +36,7 @@ var _ = Describe("a stored tag set that repeats a key", func() {
 				return stmt(effect, `"*"`, action, resource, `{"StringNotEquals": {"`+key+`": "`+value+`"}}`)
 			}
 			BeforeEach(func() {
-				f = newFixture(rel.release)
+				f = newLoadedFixture(rel.release)
 				alice := userOwner("", "alice")
 				for _, o := range []struct{ key, first, second string }{
 					{"r91", "9", "1"}, {"r19", "1", "9"}, {"r12", "1", "2"}, {"r96", "9", "6"},

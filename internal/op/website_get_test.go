@@ -22,6 +22,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 	"github.com/jhoblitt/rgw-go/internal/website"
 )
 
@@ -90,13 +91,17 @@ var _ = Describe("GetObject's website retarget", func() {
 		return &meta.WebsiteConf{IndexDocSuffix: "index.html", RoutingRules: rules}
 	}
 	BeforeEach(func(ctx SpecContext) {
-		store = memstore.New(memstore.Config{Release: denc.Squid, Now: smallMtime})
-		stats = &statLog{ObjectStore: store}
 		env = &op.Env{
-			Zone: store, Users: store, Buckets: store, Objects: stats, Usage: store,
 			Authz: op.OwnerOnly{}, Metrics: op.NopMetrics{},
 			Conf: cephconf.NewOptions(cephconf.MapGetter{"rgw_ignore_get_invalid_range": "false", "rgw_crypt_require_ssl": "true"}),
 		}
+		if storeless.Current() {
+			store, stats, rec, alice, bob = nil, nil, nil, op.Identity{}, op.Identity{}
+			return
+		}
+		store = memstore.New(memstore.Config{Release: denc.Squid, Now: smallMtime})
+		stats = &statLog{ObjectStore: store}
+		env.Zone, env.Users, env.Buckets, env.Objects, env.Usage = store, store, store, stats, store
 		a := store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "alice"}, OpMask: op.OpTypeAll})
 		alice = op.Identity{User: &a.Info, Owner: meta.UserOwner(a.Info.UserID), OpMask: op.OpTypeAll}
 		b := store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "bob"}, OpMask: op.OpTypeAll})
@@ -208,7 +213,7 @@ var _ = Describe("GetObject's website retarget", func() {
 			Expect(objects.StatObjectCallCount()).To(BeZero())
 			Expect(objects.PrefetchObjectCallCount()).To(BeZero())
 		})
-		It("answers NoSuchBucket for a request that names no bucket, which init_permissions does not load", func(ctx SpecContext) {
+		It("answers NoSuchBucket for a request that names no bucket, which init_permissions does not load", storeless.Spec, func(ctx SpecContext) {
 			buckets := &opfakes.FakeBucketStore{}
 			env.Buckets = buckets
 			r := webReq("")
@@ -368,7 +373,7 @@ var _ = Describe("GetObject's website retarget", func() {
 		Expect(r.Object.Name).To(Equal("dir/"))
 		Expect(stats.keys).To(BeEmpty())
 	})
-	DescribeTable("WebsiteRedirect matches one key at a status and builds the Location from another",
+	DescribeTable("WebsiteRedirect matches one key at a status and builds the Location from another", storeless.Spec,
 		func(status int, ok bool) {
 			r404 := rule("old/", 0)
 			r404.Condition.HTTPErrorCodeReturnedEquals = http.StatusNotFound

@@ -20,6 +20,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // lcDocument is a LifecycleConfiguration document in S3's namespace holding
@@ -77,7 +78,7 @@ var _ = Describe("bucket lifecycle routes", func() {
 		Expect(lc.Invocations()).To(BeEmpty(), "no entry set or removed")
 	}
 
-	It("binds the three routes in every handler", func() {
+	It("binds the three routes in every handler", storeless.Spec, func() {
 		h := newHandler(w.store, s3.AnonymousOnly{}, s3.Config{})
 		Expect(s3.BoundRoutesForTest(h)).To(ContainElements("bucket/get_lifecycle", "bucket/put_lifecycle", "bucket/delete_lifecycle"))
 	})

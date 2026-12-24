@@ -17,6 +17,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // ownershipAttr is o as v21.1.2 stores it, its byte inside ENCODE_START(1, 1)
@@ -158,7 +159,7 @@ var _ = Describe("bucket ownership controls ops", func() {
 		return encodeTags(s)
 	}
 
-	DescribeTable("is v21.1.2's op, authorized as its action under its op mask",
+	DescribeTable("is v21.1.2's op, authorized as its action under its op mask", storeless.Spec,
 		func(o op.Op, name string, a policy.Action, mask uint32) {
 			Expect(o.Name()).To(Equal(name))
 			Expect(o.Action()).To(Equal(a))

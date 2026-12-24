@@ -26,15 +26,22 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 	"github.com/jhoblitt/rgw-go/internal/xmltext"
 )
 
+// testEnv is the specs' op.Env over store. A nil one, a storeless spec's,
+// leaves its stores nil interfaces.
 func testEnv(store *memstore.Store) *op.Env {
-	return &op.Env{
-		Zone: store, Users: store, Accounts: store, Buckets: store, Objects: store, Multipart: store, Stats: store,
-		Usage: store, Metadata: store, Authz: op.OwnerOnly{}, Metrics: op.NopMetrics{},
+	env := &op.Env{
+		Authz: op.OwnerOnly{}, Metrics: op.NopMetrics{},
 		Now: func() time.Time { return time.Unix(0x68d7a1b2, 0) }, HostID: "4155-z-zg",
 	}
+	if store != nil {
+		env.Zone, env.Users, env.Accounts, env.Buckets, env.Objects = store, store, store, store, store
+		env.Multipart, env.Stats, env.Usage, env.Metadata = store, store, store, store
+	}
+	return env
 }
 
 func testConfig(cfg s3.Config) s3.Config {
@@ -122,7 +129,11 @@ var _ = Describe("Handler", func() {
 		h     *s3.Handler
 	)
 	BeforeEach(func() {
-		store = memstore.New(memstore.Config{})
+		if storeless.Current() {
+			store = nil
+		} else {
+			store = memstore.New(memstore.Config{})
+		}
 		h = newHandler(store, s3.AnonymousOnly{}, s3.Config{})
 	})
 	get := func(target string, hdr ...string) *httptest.ResponseRecorder {
@@ -168,7 +179,7 @@ var _ = Describe("Handler", func() {
 		Expect(rec.Body.String()).To(ContainSubstring("<Code>MethodNotAllowed</Code>"))
 		Expect(rec.Body.String()).NotTo(ContainSubstring("<BucketName>"), "no bucket in a service-scope error")
 	})
-	It("answers 400 for a NUL in the path before dispatch", func() {
+	It("answers 400 for a NUL in the path before dispatch", storeless.Spec, func() {
 		rec := get("/plain/a%00b")
 		Expect(rec.Code).To(Equal(400))
 		Expect(rec.Body.String()).To(ContainSubstring("<Code>InvalidRequest</Code>"))
@@ -256,7 +267,7 @@ var _ = Describe("Handler", func() {
 			Expect(rec.Body.String()).NotTo(ContainSubstring("<BucketName>"))
 		},
 		Entry("a route without an op, refused in get_op", http.MethodPut, "/plain?logging", "<Code>MethodNotAllowed</Code>"),
-		Entry("an object subresource on a bucket, refused in get_handler", http.MethodGet, "/plain?partNumber=1", "<Code>MethodNotAllowed</Code>"),
+		Entry("an object subresource on a bucket, refused in get_handler", storeless.Spec, http.MethodGet, "/plain?partNumber=1", "<Code>MethodNotAllowed</Code>"),
 		Entry("a bucket token with nothing after its colon, never the unsplit token", http.MethodGet, "/t1:", "<Code>InvalidBucketName</Code>"),
 		Entry("a bad tenant, after the bucket is named", http.MethodGet, "/bad-t:plain", "<BucketName>plain</BucketName>"),
 		Entry("an overlong object name, after the bucket is named", http.MethodGet, "/plain/"+strings.Repeat("k", 1025), "<BucketName>plain</BucketName>"),
@@ -272,13 +283,13 @@ var _ = Describe("Handler", func() {
 			Expect(rec.Code).To(Equal(code), rec.Body.String())
 			Expect(rec.Body.String()).To(ContainSubstring("<Code>" + errCode + "</Code>"))
 		},
-		Entry("on any method and scope", http.MethodGet, "/plain/k", 400, "InvalidArgument", "x-amz-copy-source", "/src"),
-		Entry("with an empty key", http.MethodPut, "/plain/k", 400, "InvalidArgument", "x-amz-copy-source", "src/"),
-		Entry("before get_op's refusal of an unknown method", "PATCH", "/plain/k", 400, "InvalidArgument", "x-amz-copy-source", "/src"),
-		Entry("before get_op's refusal of a route without an op", http.MethodPut, "/plain?logging", 400, "InvalidArgument", "x-amz-copy-source", "/src"),
-		Entry("before authentication", http.MethodGet, "/plain/k", 400, "InvalidArgument",
+		Entry("on any method and scope", storeless.Spec, http.MethodGet, "/plain/k", 400, "InvalidArgument", "x-amz-copy-source", "/src"),
+		Entry("with an empty key", storeless.Spec, http.MethodPut, "/plain/k", 400, "InvalidArgument", "x-amz-copy-source", "src/"),
+		Entry("before get_op's refusal of an unknown method", storeless.Spec, "PATCH", "/plain/k", 400, "InvalidArgument", "x-amz-copy-source", "/src"),
+		Entry("before get_op's refusal of a route without an op", storeless.Spec, http.MethodPut, "/plain?logging", 400, "InvalidArgument", "x-amz-copy-source", "/src"),
+		Entry("before authentication", storeless.Spec, http.MethodGet, "/plain/k", 400, "InvalidArgument",
 			"x-amz-copy-source", "/src", "Authorization", "AWS4-HMAC-SHA256 Credential=x"),
-		Entry("after get_handler's refusal of an object subresource on a bucket", http.MethodPut, "/plain?partNumber=1", 405, "MethodNotAllowed",
+		Entry("after get_handler's refusal of an object subresource on a bucket", storeless.Spec, http.MethodPut, "/plain?partNumber=1", 405, "MethodNotAllowed",
 			"x-amz-copy-source", "/src"),
 		Entry("not with x-amz-copy-source-range, which init leaves unparsed", http.MethodPut, "/plain/k", 501, "NotImplemented",
 			"x-amz-copy-source", "/src", "x-amz-copy-source-range", "bytes=0-1"),
@@ -447,21 +458,21 @@ var _ = Describe("Handler", func() {
 			Expect(get("/plain/k?uploadId=u").Code).To(Equal(200))
 			Expect(calls).To(Equal([]string{"uploads", "parts"}))
 		})
-		It("refuses an entry whose scope never routes its name", func() {
+		It("refuses an entry whose scope never routes its name", storeless.Spec, func() {
 			Expect(func() {
 				s3.NewHandlerWithForTest(testEnv(store), s3.AnonymousOnly{}, s3.Config{}, s3.UnitHandlersForTest{
 					Object: map[string]s3.HandlerFunc{"list_buckets": route("x")},
 				})
 			}).To(PanicWith(ContainSubstring(`"list_buckets"`)))
 		})
-		It("refuses a multipart entry routed in more than one scope", func() {
+		It("refuses a multipart entry routed in more than one scope", storeless.Spec, func() {
 			Expect(func() {
 				s3.NewHandlerWithForTest(testEnv(store), s3.AnonymousOnly{}, s3.Config{}, s3.UnitHandlersForTest{
 					Multipart: map[string]s3.HandlerFunc{"get_acls": route("x")},
 				})
 			}).To(PanicWith(ContainSubstring(`"get_acls"`)))
 		})
-		It("refuses a scope and name bound twice", func() {
+		It("refuses a scope and name bound twice", storeless.Spec, func() {
 			Expect(func() {
 				s3.NewHandlerWithForTest(testEnv(store), s3.AnonymousOnly{}, s3.Config{}, s3.UnitHandlersForTest{
 					Object:    map[string]s3.HandlerFunc{"list_multipart": route("x")},
@@ -730,7 +741,7 @@ var _ = Describe("Handler", func() {
 				}
 				Expect(strings.Count(buf.String(), `"request_id"`)).To(Equal(len(recs)), "one request_id a line")
 			},
-			Entry("refused before dispatch", nil, "PATCH", "request done"),
+			Entry("refused before dispatch", storeless.Spec, nil, "PATCH", "request done"),
 			Entry("a route's InternalError", s3.HandlerFunc(func(context.Context, http.ResponseWriter, *op.Request) error {
 				return fmt.Errorf("%w: rados: timed out", op.ErrInternalError)
 			}), http.MethodGet, "request failed"),
@@ -899,7 +910,13 @@ func (b *countingBody) Read(p []byte) (int, error) {
 
 var _ = Describe("response writer", func() {
 	var store *memstore.Store
-	BeforeEach(func() { store = memstore.New(memstore.Config{}) })
+	BeforeEach(func() {
+		if storeless.Current() {
+			store = nil
+		} else {
+			store = memstore.New(memstore.Config{})
+		}
+	})
 	serve := func(fn s3.HandlerFunc) *httptest.ResponseRecorder {
 		h := newHandler(store, s3.AnonymousOnly{}, s3.Config{})
 		h.Register("list_buckets", fn)
@@ -915,7 +932,7 @@ var _ = Describe("response writer", func() {
 		Expect(rec.Header().Get("Content-Length")).To(Equal("2"))
 		Expect(rec.Header()).NotTo(HaveKey("Accept-Ranges"), "only dump_content_length adds it, rgw_rest.cc:388-397")
 	})
-	It("sets a length the op names together with Accept-Ranges, as dump_content_length does", func() {
+	It("sets a length the op names together with Accept-Ranges, as dump_content_length does", storeless.Spec, func() {
 		h := http.Header{}
 		s3.SetContentLength(h, 1024)
 		Expect(h).To(Equal(http.Header{"Content-Length": {"1024"}, "Accept-Ranges": {"bytes"}}))

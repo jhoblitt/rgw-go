@@ -17,6 +17,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // newMPFixture is the write fixture with the memstore as the multipart
@@ -24,7 +25,9 @@ import (
 func newMPFixture(ctx context.Context, release denc.Release) *writeFixture {
 	GinkgoHelper()
 	f := newWriteFixture(ctx, release)
-	f.env.Multipart = f.store
+	if !storeless.Current() {
+		f.env.Multipart = f.store
+	}
 	f.conf["rgw_multipart_part_upload_limit"] = "10000"
 	return f
 }
@@ -56,7 +59,7 @@ var _ = Describe("InitMultipart", func() {
 	var f *writeFixture
 	BeforeEach(func(ctx SpecContext) { f = newMPFixture(ctx, denc.Squid) })
 
-	It("is radosgw's init_multipart, a write of s3:PutObject", func() {
+	It("is radosgw's init_multipart, a write of s3:PutObject", storeless.Spec, func() {
 		o := &op.InitMultipart{}
 		Expect(o.Name()).To(Equal("init_multipart"))
 		Expect(o.Action()).To(Equal(policy.S3PutObject))

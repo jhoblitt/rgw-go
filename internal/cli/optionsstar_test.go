@@ -17,6 +17,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // startFrontend serves root on a loopback port through the frontend serve
@@ -36,6 +37,12 @@ func startFrontend(ctx context.Context, root http.Handler) string {
 		Eventually(served).WithTimeout(frontend.DrainTimeout).WithPolling(10 * time.Millisecond).Should(Receive(BeNil()))
 	})
 	return srv.Addrs()[0].String()
+}
+
+// addStore fills env's stores with store.
+func addStore(env *op.Env, store *memstore.Store) {
+	env.Zone, env.Users, env.Accounts, env.Buckets, env.Objects = store, store, store, store, store
+	env.Multipart, env.Stats, env.Usage, env.Metadata = store, store, store, store
 }
 
 // ask sends request to a frontend serving root and returns the response and
@@ -80,11 +87,9 @@ var _ = Describe("a request target of *, which net/http answers itself", func() 
 			)
 
 			BeforeEach(func() {
-				store := memstore.New(memstore.Config{Release: rel})
-				env = &op.Env{
-					Zone: store, Users: store, Accounts: store, Buckets: store, Objects: store, Multipart: store,
-					Stats: store, Usage: store, Metadata: store, Authz: op.OwnerOnly{}, Metrics: op.NopMetrics{},
-					HostID: "4107-zone-a-zonegroup",
+				env = &op.Env{Authz: op.OwnerOnly{}, Metrics: op.NopMetrics{}, HostID: "4107-zone-a-zonegroup"}
+				if !storeless.Current() {
+					addStore(env, memstore.New(memstore.Config{Release: rel}))
 				}
 				cfg = s3.Config{
 					DNSNames:      []string{"s3.example.com"},
@@ -121,7 +126,7 @@ var _ = Describe("a request target of *, which net/http answers itself", func() 
 				Expect(body).To(ContainSubstring("<BucketName>nosuch</BucketName>"))
 			})
 
-			It("answers OPTIONS * as it answers OPTIONS / with S3 off", func(ctx SpecContext) {
+			It("answers OPTIONS * as it answers OPTIONS / with S3 off", storeless.Spec, func(ctx SpecContext) {
 				off := cli.NewRouter(nil, env, cfg, nil)
 				control, controlBody := ask(ctx, off, request(http.MethodOptions, "/", "127.0.0.1"))
 				res, body := ask(ctx, off, request(http.MethodOptions, "*", "127.0.0.1"))

@@ -26,6 +26,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // A signature covers the path and query req_info splits from the target.
@@ -50,20 +51,20 @@ var _ = Describe("a signed request moved into an absolute-form target", func() {
 	BeforeEach(func() {
 		signingTime = time.Date(2026, 10, 12, 12, 0, 0, 0, time.UTC)
 		forms = []string{"SigV4 presigned", "SigV2 presigned", "SigV4 header", "SigV2 header"}
-		store := memstore.New(memstore.Config{Release: denc.Squid})
-		info := meta.NewUserInfo()
-		info.UserID = meta.UserID{ID: "alice"}
-		info.AccessKeys = map[string]meta.AccessKey{accessKey: {ID: accessKey, Secret: secret, Active: true}}
-		store.AddUser(info)
-		env := &op.Env{
-			Zone: store, Users: store, Accounts: store, Buckets: store, Objects: store, Multipart: store,
-			Stats: store, Usage: store, Metadata: store, Authz: op.OwnerOnly{}, Metrics: op.NopMetrics{},
+		env := &op.Env{Authz: op.OwnerOnly{}, Metrics: op.NopMetrics{}}
+		if !storeless.Current() {
+			store := memstore.New(memstore.Config{Release: denc.Squid})
+			info := meta.NewUserInfo()
+			info.UserID = meta.UserID{ID: "alice"}
+			info.AccessKeys = map[string]meta.AccessKey{accessKey: {ID: accessKey, Secret: secret, Active: true}}
+			store.AddUser(info)
+			addStore(env, store)
 		}
 		cfg := s3.Config{DNSNames: []string{dnsName}}
 		acfg := auth.DefaultConfig()
 		acfg.HostNames = cfg.HostNames()
 		acfg.Now = func() time.Time { return signingTime }
-		s3h := s3.NewHandler(env, auth.New(acfg, store, store), cfg)
+		s3h := s3.NewHandler(env, auth.New(acfg, env.Users, env.Accounts), cfg)
 		seen = make(chan served, 8)
 		for _, route := range []string{"get_obj", "get_acls", "get_obj_tags", "list_buckets", "get_usage", "list_bucket", "get_bucket_policy"} {
 			s3h.Register(route, func(_ context.Context, w http.ResponseWriter, r *op.Request) error {
@@ -164,7 +165,7 @@ var _ = Describe("a signed request moved into an absolute-form target", func() {
 
 	// SigV4 signs a bad hex digit's empty decode as "/", the same as a
 	// ListObjects on the bucket, which radosgw would serve as ListBuckets.
-	It("is refused when its path holds a bad hex digit", func(ctx SpecContext) {
+	It("is refused when its path holds a bad hex digit", storeless.Spec, func(ctx SpecContext) {
 		got, want := map[string]served{}, map[string]served{}
 		for _, form := range forms {
 			query, hdr := sign(ctx, form, "bucket.s3.example.com", "/")

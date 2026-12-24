@@ -26,6 +26,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // siteHost is the Host of bucket site on the website endpoint of
@@ -33,7 +34,8 @@ import (
 const siteHost = "site.web.example.com"
 
 // websiteWorld is a gateway serving S3 at s3.example.com and the website
-// endpoint at web.example.com, with alice's public-read bucket site.
+// endpoint at web.example.com, with alice's public-read bucket site. A
+// storeless spec's has no user and no bucket.
 type websiteWorld struct {
 	store *memstore.Store
 	env   *op.Env
@@ -45,6 +47,9 @@ type websiteWorld struct {
 
 func newWebsiteWorld(ctx context.Context, rel denc.Release) *websiteWorld {
 	GinkgoHelper()
+	if storeless.Current() {
+		return &websiteWorld{env: testEnv(nil)}
+	}
 	store := memstore.New(memstore.Config{Release: rel, Now: func() time.Time { return readMtime }})
 	w := &websiteWorld{store: store, apis: "s3, s3website"}
 	w.alice = store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "alice"}, DisplayName: "Alice", OpMask: op.OpTypeAll})
@@ -231,7 +236,7 @@ var _ = Describe("the website endpoint", func() {
 		expectHTMLError(rec, http.StatusForbidden, "403 Forbidden", "SignatureDoesNotMatch", "", "")
 	})
 
-	It("sends a HEAD the page's length and no body, for a refusal before dispatch too", func(ctx SpecContext) {
+	It("sends a HEAD the page's length and no body, for a refusal before dispatch too", storeless.Spec, func(ctx SpecContext) {
 		srv := httptest.NewServer(s3.NewHandler(w.env, s3.AnonymousOnly{}, testConfig(websiteGateway("s3, s3website"))))
 		DeferCleanup(srv.Close)
 		req, err := http.NewRequestWithContext(ctx, http.MethodHead, srv.URL+"/k", nil)

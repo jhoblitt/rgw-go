@@ -54,7 +54,7 @@ var _ = Describe("a policy on the keys Amazon S3's request context sets", func()
 
 			// The clock stands at noon on 2026-11-20, 1795089600 seconds.
 			BeforeEach(func() {
-				f = newFixture(rel)
+				f = newLoadedFixture(rel)
 				cfg := evalConfig(rel)
 				cfg.Now = func() time.Time { return time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC) }
 				f.eval = authz.New(cfg)

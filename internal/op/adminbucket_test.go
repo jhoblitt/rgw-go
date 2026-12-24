@@ -15,6 +15,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 var _ = Describe("admin bucket ops", func() {
@@ -56,6 +57,10 @@ var _ = Describe("admin bucket ops", func() {
 		Expect(err).NotTo(HaveOccurred())
 	}
 	BeforeEach(func(ctx SpecContext) {
+		if storeless.Current() {
+			store, env = nil, &op.Env{Metrics: op.NopMetrics{}}
+			return
+		}
 		store = memstore.New(memstore.Config{})
 		for _, u := range []struct{ id, caps, account string }{
 			{"admin", "buckets=*;users=*", ""},
@@ -207,7 +212,7 @@ var _ = Describe("admin bucket ops", func() {
 			Expect(run(ctx, o)).To(Succeed())
 			Expect(o.Names).To(Equal([]string{"ab"}))
 		})
-		It("answers a failed listing with its error", func(ctx SpecContext) {
+		It("answers a failed listing with its error", storeless.Spec, func(ctx SpecContext) {
 			md := new(opfakes.FakeMetadataStore)
 			md.ListReturns(nil, "", false, op.ErrNotImplemented)
 			env.Metadata = md
@@ -415,18 +420,16 @@ var _ = Describe("admin bucket ops", func() {
 		})
 	})
 
-	It("answers an S3 DeleteBucket that lost its entry point after claiming the bucket with 409", func(ctx SpecContext) {
-		rec, err := store.GetBucket(ctx, "", "test")
-		Expect(err).NotTo(HaveOccurred())
+	It("answers an S3 DeleteBucket that lost its entry point after claiming the bucket with 409", storeless.Spec, func(ctx SpecContext) {
+		rec := &op.BucketRecord{Info: meta.BucketInfo{Bucket: meta.BucketID{Name: "test"}}}
 		buckets := new(opfakes.FakeBucketStore)
 		buckets.DeleteBucketAuthorizedReturns(op.ErrRemovalRaced)
 		env.Buckets = buckets
 		r := &op.Request{Env: env, BucketRec: rec}
 		Expect((&op.DeleteBucket{}).Execute(ctx, r)).To(MatchError(op.ErrConcurrentModification), "the bucket stays, so not success")
 	})
-	It("answers an S3 DeleteBucket the store refuses for an unfinished rename with 409", func(ctx SpecContext) {
-		rec, err := store.GetBucket(ctx, "", "test")
-		Expect(err).NotTo(HaveOccurred())
+	It("answers an S3 DeleteBucket the store refuses for an unfinished rename with 409", storeless.Spec, func(ctx SpecContext) {
+		rec := &op.BucketRecord{Info: meta.BucketInfo{Bucket: meta.BucketID{Name: "test"}}}
 		buckets := new(opfakes.FakeBucketStore)
 		buckets.DeleteBucketAuthorizedReturns(op.ErrRenamePending)
 		env.Buckets = buckets
@@ -434,9 +437,8 @@ var _ = Describe("admin bucket ops", func() {
 		Expect((&op.DeleteBucket{}).Execute(ctx, r)).To(MatchError(op.ErrConcurrentModification), "not the lost race taken as success")
 	})
 
-	It("answers an S3 DeleteBucket of a bucket another name loads with 409", func(ctx SpecContext) {
-		rec, err := store.GetBucket(ctx, "", "test")
-		Expect(err).NotTo(HaveOccurred())
+	It("answers an S3 DeleteBucket of a bucket another name loads with 409", storeless.Spec, func(ctx SpecContext) {
+		rec := &op.BucketRecord{Info: meta.BucketInfo{Bucket: meta.BucketID{Name: "test"}}}
 		buckets := new(opfakes.FakeBucketStore)
 		buckets.DeleteBucketAuthorizedReturns(op.ErrNamedElsewhere)
 		env.Buckets = buckets
@@ -790,6 +792,10 @@ var _ = Describe("admin bucket ops", func() {
 		})
 		DescribeTable("refuses a size that would lift the limit, storing nothing",
 			func(ctx context.Context, params op.QuotaParams, body string) {
+				if storeless.Current() { // refused before the bucket is read
+					Expect(runBody(ctx, setQuota(params), body)).To(MatchError(op.ErrInvalidArgument))
+					return
+				}
 				before := storedQuota(ctx)
 				Expect(runBody(ctx, setQuota(params), body)).To(MatchError(op.ErrInvalidArgument))
 				Expect(storedQuota(ctx)).To(Equal(before))
@@ -797,8 +803,8 @@ var _ = Describe("admin bucket ops", func() {
 			Entry("max-size-kb=-1", op.QuotaParams{MaxSizeKB: new(int64(-1))}, ""),
 			Entry("max-size-kb overflowing kb*1024", op.QuotaParams{MaxSizeKB: new(int64(1) << 54)}, ""),
 			Entry("max-size below -1", op.QuotaParams{MaxSize: new(int64(-2))}, ""),
-			Entry("a body with a negative size", op.QuotaParams{}, `{"max_size":-5}`),
-			Entry("a body that is not JSON", op.QuotaParams{}, `nope`),
+			Entry("a body with a negative size", storeless.Spec, op.QuotaParams{}, `{"max_size":-5}`),
+			Entry("a body that is not JSON", storeless.Spec, op.QuotaParams{}, `nope`),
 		)
 		It("requires the uid and bucket arguments to exist, empty or not", func(ctx SpecContext) {
 			q := setQuota(op.QuotaParams{})
@@ -925,7 +931,7 @@ var _ = Describe("admin bucket ops", func() {
 	})
 
 	Describe("security", func() {
-		It("checks the caps before any lookup, so a refused caller learns nothing", func(ctx SpecContext) {
+		It("checks the caps before any lookup, so a refused caller learns nothing", storeless.Spec, func(ctx SpecContext) {
 			buckets := new(opfakes.FakeBucketStore)
 			users := new(opfakes.FakeUserStore)
 			admin := new(opfakes.FakeBucketAdminStore)

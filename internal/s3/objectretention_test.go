@@ -17,6 +17,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // retentionBody is a PutObjectRetention document in S3's namespace.
@@ -42,7 +43,9 @@ var _ = Describe("object retention and legal hold routes", func() {
 	var w *subresWorld
 	BeforeEach(func(ctx SpecContext) {
 		w = newSubresWorld(ctx, denc.Squid)
-		lockBucket(ctx, w)
+		if !storeless.Current() {
+			lockBucket(ctx, w)
+		}
 	})
 
 	// expectEmpty checks rec is 200 with no body and no type, as end_header(s)
@@ -78,7 +81,7 @@ var _ = Describe("object retention and legal hold routes", func() {
 		return st.Attrs
 	}
 
-	It("binds the four routes in every handler", func() {
+	It("binds the four routes in every handler", storeless.Spec, func() {
 		h := newHandler(w.store, s3.AnonymousOnly{}, s3.Config{})
 		Expect(s3.BoundRoutesForTest(h)).To(ContainElements("object/put_obj_retention", "object/get_obj_retention",
 			"object/put_obj_legal_hold", "object/get_obj_legal_hold"))

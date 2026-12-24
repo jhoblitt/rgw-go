@@ -16,6 +16,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 var _ = Describe("bucket versioning routes", func() {
@@ -41,7 +42,7 @@ var _ = Describe("bucket versioning routes", func() {
 		Expect(w.bucket(ctx).Version).To(Equal(before), "nothing written")
 	}
 
-	It("binds both routes in every handler", func() {
+	It("binds both routes in every handler", storeless.Spec, func() {
 		h := newHandler(w.store, s3.AnonymousOnly{}, s3.Config{})
 		Expect(s3.BoundRoutesForTest(h)).To(ContainElements("bucket/get_bucket_versioning", "bucket/set_bucket_versioning"))
 	})

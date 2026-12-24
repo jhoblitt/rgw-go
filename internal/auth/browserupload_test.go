@@ -23,6 +23,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // AWS's SigV4 POST example
@@ -100,6 +101,12 @@ var _ = Describe("Verifier.AuthenticateBrowserUpload", func() {
 	)
 
 	BeforeEach(func() {
+		cfg = auth.DefaultConfig()
+		cfg.Now = fixedNow
+		if storeless.Current() {
+			store, v = nil, auth.New(cfg, nil, nil)
+			return
+		}
 		store = memstore.New(memstore.Config{Release: denc.Squid, Now: fixedNow})
 		store.AddUser(user("alice", func(u *meta.UserInfo) {
 			u.OpMask = op.OpTypeRead
@@ -123,8 +130,6 @@ var _ = Describe("Verifier.AuthenticateBrowserUpload", func() {
 		store.AddUser(user("example", func(u *meta.UserInfo) {
 			u.AccessKeys = map[string]meta.AccessKey{awsPostKey: {ID: awsPostKey, Secret: awsPostSecret, Active: true}}
 		}))
-		cfg = auth.DefaultConfig()
-		cfg.Now = fixedNow
 		v = auth.New(cfg, store, store)
 	})
 
@@ -212,25 +217,25 @@ var _ = Describe("Verifier.AuthenticateBrowserUpload", func() {
 					AccessKey: accessKeyOf("alice"), Signature: strings.TrimRight(s3testsAliceSignature, "="), Policy: s3testsPolicy,
 				}
 			}),
-			Entry("an empty signature", func() op.BrowserUploadCredentials {
+			Entry("an empty signature", storeless.Spec, func() op.BrowserUploadCredentials {
 				return op.BrowserUploadCredentials{AccessKey: accessKeyOf("alice"), Policy: s3testsPolicy}
 			}),
-			Entry("an empty access key", func() op.BrowserUploadCredentials {
+			Entry("an empty access key", storeless.Spec, func() op.BrowserUploadCredentials {
 				c := v2Form(accessKeyOf("alice"), secretOf("alice"), s3testsPolicy)
 				c.AccessKey = ""
 				return c
 			}),
-			Entry("no field at all", func() op.BrowserUploadCredentials { return op.BrowserUploadCredentials{} }),
+			Entry("no field at all", storeless.Spec, func() op.BrowserUploadCredentials { return op.BrowserUploadCredentials{} }),
 			Entry("an unknown key", func() op.BrowserUploadCredentials {
 				return v2Form("AKNOBODY", "secret-nobody", s3testsPolicy)
 			}),
 			Entry("an inactive key", func() op.BrowserUploadCredentials {
 				return v2Form(accessKeyOf("grace"), secretOf("grace"), s3testsPolicy)
 			}),
-			Entry("a key holding a NUL", func() op.BrowserUploadCredentials {
+			Entry("a key holding a NUL", storeless.Spec, func() op.BrowserUploadCredentials {
 				return v2Form(accessKeyOf("alice")+"\x00", secretOf("alice"), s3testsPolicy)
 			}),
-			Entry("SigV4's fields alone", func() op.BrowserUploadCredentials {
+			Entry("SigV4's fields alone", storeless.Spec, func() op.BrowserUploadCredentials {
 				c := aliceV4()
 				c.Algorithm = ""
 				return c
@@ -250,7 +255,7 @@ var _ = Describe("Verifier.AuthenticateBrowserUpload", func() {
 			Expect(res.FormSigV4).To(BeTrue(), "a SigV4 form")
 		})
 
-		It("signs as these specs do: their signer reproduces AWS's example", func() {
+		It("signs as these specs do: their signer reproduces AWS's example", storeless.Spec, func() {
 			Expect(v4Form(awsPostCredential, "20151229/us-east-1/s3/aws4_request", awsPostSecret, awsPostPolicy).Signature).
 				To(Equal(awsPostSignature))
 		})
@@ -336,21 +341,21 @@ var _ = Describe("Verifier.AuthenticateBrowserUpload", func() {
 				c.Policy = "e30="
 				return c
 			}),
-			Entry("an empty signature", func() op.BrowserUploadCredentials {
+			Entry("an empty signature", storeless.Spec, func() op.BrowserUploadCredentials {
 				c := aliceV4()
 				c.Signature = ""
 				return c
 			}),
-			Entry("an empty credential", func() op.BrowserUploadCredentials {
+			Entry("an empty credential", storeless.Spec, func() op.BrowserUploadCredentials {
 				c := aliceV4()
 				c.Credential = ""
 				return c
 			}),
-			Entry("a credential with an empty key id", func() op.BrowserUploadCredentials {
+			Entry("a credential with an empty key id", storeless.Spec, func() op.BrowserUploadCredentials {
 				const scope = "20150830/us-east-1/s3/aws4_request"
 				return v4Form("/"+scope, scope, secretOf("alice"), s3testsPolicy)
 			}),
-			Entry("a credential with no '/', signed as radosgw takes it, whole as the key id and the scope", func() op.BrowserUploadCredentials {
+			Entry("a credential with no '/', signed as radosgw takes it, whole as the key id and the scope", storeless.Spec, func() op.BrowserUploadCredentials {
 				k := accessKeyOf("alice")
 				return v4Form(k, k+"/"+k+"/"+k, secretOf("alice"), s3testsPolicy)
 			}),
@@ -362,7 +367,7 @@ var _ = Describe("Verifier.AuthenticateBrowserUpload", func() {
 				const scope = "20150830/us-east-1/s3/aws4_request"
 				return v4Form(accessKeyOf("grace")+"/"+scope, scope, secretOf("grace"), s3testsPolicy)
 			}),
-			Entry("SigV2's fields alone", func() op.BrowserUploadCredentials {
+			Entry("SigV2's fields alone", storeless.Spec, func() op.BrowserUploadCredentials {
 				c := v2Form(accessKeyOf("alice"), secretOf("alice"), s3testsPolicy)
 				c.Algorithm = "AWS4-HMAC-SHA256"
 				return c
@@ -389,10 +394,8 @@ var _ = Describe("Verifier.AuthenticateBrowserUpload", func() {
 			Expect(res.Identity.Tenant).To(BeEmpty())
 		})
 
-		It("carries the key's user's stored attrs, where its identity policies live", func(ctx SpecContext) {
-			rec, err := store.GetUser(ctx, meta.UserID{ID: "alice"})
-			Expect(err).NotTo(HaveOccurred())
-			rec.Attrs = map[string][]byte{"user.rgw.user-policy": []byte("policies")}
+		It("carries the key's user's stored attrs, where its identity policies live", storeless.Spec, func(ctx SpecContext) {
+			rec := &op.UserRecord{Info: user("alice", nil), Attrs: map[string][]byte{"user.rgw.user-policy": []byte("policies")}}
 			users := &opfakes.FakeUserStore{}
 			users.GetUserByAccessKeyReturns(rec, nil)
 			res, err := auth.New(cfg, users, nil).AuthenticateBrowserUpload(ctx, v2Form(accessKeyOf("alice"), secretOf("alice"), s3testsPolicy))
@@ -424,7 +427,7 @@ var _ = Describe("Verifier.AuthenticateBrowserUpload", func() {
 		})
 	})
 
-	It("refuses an empty key id or signature before it looks the key up, as AWSEngine::authenticate does", func(ctx SpecContext) {
+	It("refuses an empty key id or signature before it looks the key up, as AWSEngine::authenticate does", storeless.Spec, func(ctx SpecContext) {
 		users := &opfakes.FakeUserStore{}
 		users.GetUserByAccessKeyReturns(nil, op.ErrNoSuchUser)
 		verifier := auth.New(cfg, users, nil)
@@ -441,11 +444,11 @@ var _ = Describe("Verifier.AuthenticateBrowserUpload", func() {
 		Expect(users.GetUserByAccessKeyCallCount()).To(BeZero())
 	})
 
-	It("is refused when rgw_s3_auth_use_rados leaves no backend", func(ctx SpecContext) {
+	It("is refused when rgw_s3_auth_use_rados leaves no backend", storeless.Spec, func(ctx SpecContext) {
 		cfg.UseRados = false
-		res, err := auth.New(cfg, store, store).AuthenticateBrowserUpload(ctx, v2Form(accessKeyOf("alice"), secretOf("alice"), s3testsPolicy))
+		res, err := auth.New(cfg, nil, nil).AuthenticateBrowserUpload(ctx, v2Form(accessKeyOf("alice"), secretOf("alice"), s3testsPolicy))
 		refusedAsAccessDenied(res, err, "SigV2")
-		res, err = auth.New(cfg, store, store).AuthenticateBrowserUpload(ctx, aliceV4())
+		res, err = auth.New(cfg, nil, nil).AuthenticateBrowserUpload(ctx, aliceV4())
 		refusedAsAccessDenied(res, err, "SigV4")
 	})
 
@@ -477,7 +480,7 @@ var _ = Describe("Verifier.AuthenticateBrowserUpload", func() {
 		}
 	})
 
-	It("ends a key lookup its client's departure cut short as a gone client's", func(ctx SpecContext) {
+	It("ends a key lookup its client's departure cut short as a gone client's", storeless.Spec, func(ctx SpecContext) {
 		rctx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		users := &opfakes.FakeUserStore{}

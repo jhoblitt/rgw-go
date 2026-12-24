@@ -17,6 +17,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // headerV2Get is a GET of target signed by id in its SigV2 Authorization
@@ -37,11 +38,15 @@ var _ = Describe("A system user's rgwx-uid", func() {
 	)
 
 	BeforeEach(func() {
+		cfg := auth.DefaultConfig()
+		cfg.Now = fixedNow
+		if storeless.Current() {
+			store, v = nil, auth.New(cfg, nil, nil)
+			return
+		}
 		store = memstore.New(memstore.Config{Release: denc.Squid, Now: fixedNow})
 		store.AddUser(user("t1$bob", nil))
 		store.AddUser(user("carol", func(u *meta.UserInfo) { u.System = 1 }))
-		cfg := auth.DefaultConfig()
-		cfg.Now = fixedNow
 		v = auth.New(cfg, store, store)
 	})
 
@@ -65,9 +70,8 @@ var _ = Describe("A system user's rgwx-uid", func() {
 		}
 	})
 
-	It("is never looked up on a SigV2 request, so one naming no one is no refusal", func(ctx SpecContext) {
-		rec, err := store.GetUser(ctx, meta.UserID{ID: "carol"})
-		Expect(err).NotTo(HaveOccurred())
+	It("is never looked up on a SigV2 request, so one naming no one is no refusal", storeless.Spec, func(ctx SpecContext) {
+		rec := &op.UserRecord{Info: user("carol", func(u *meta.UserInfo) { u.System = 1 })}
 		users := &opfakes.FakeUserStore{}
 		users.GetUserByAccessKeyReturns(rec, nil)
 		users.GetUserReturns(nil, op.ErrNoSuchUser)

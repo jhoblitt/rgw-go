@@ -26,7 +26,7 @@ var _ = Describe("a Deny on a condition key in another case than the request's",
 			// The clock stands at noon on 2026-11-20, for the specs that
 			// compare with the request's time.
 			BeforeEach(func() {
-				f = newFixture(rel)
+				f = newLoadedFixture(rel)
 				cfg := evalConfig(rel)
 				cfg.Now = func() time.Time { return time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC) }
 				f.eval = authz.New(cfg)

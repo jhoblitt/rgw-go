@@ -17,6 +17,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // policyStatement is an identity policy statement of effect on action and
@@ -94,7 +95,13 @@ var _ = Describe("bucket ops", func() {
 		alice = store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "alice"}, DisplayName: "Alice", OpMask: op.OpTypeAll, MaxBuckets: 1})
 		bob = store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "bob"}, DisplayName: "Bob", OpMask: op.OpTypeAll, MaxBuckets: 1000})
 	}
-	BeforeEach(func() { newStore(true) })
+	BeforeEach(func() {
+		if storeless.Current() {
+			store, env, alice, bob = nil, nil, nil, nil
+			return
+		}
+		newStore(true)
+	})
 	identity := func(rec *op.UserRecord) op.Identity {
 		return op.Identity{User: &rec.Info, Owner: meta.UserOwner(rec.Info.UserID), OpMask: rec.Info.OpMask}
 	}
@@ -114,7 +121,7 @@ var _ = Describe("bucket ops", func() {
 	}
 
 	Describe("CreateBucket", func() {
-		It("is radosgw's create_bucket, a write authorized as s3:CreateBucket", func() {
+		It("is radosgw's create_bucket, a write authorized as s3:CreateBucket", storeless.Spec, func() {
 			o := &op.CreateBucket{}
 			Expect(o.Name()).To(Equal("create_bucket"))
 			Expect(o.Action()).To(Equal(policy.S3CreateBucket))
@@ -936,7 +943,7 @@ var _ = Describe("bucket ops", func() {
 	})
 
 	Describe("GetBucketLocation", func() {
-		It("is radosgw's get_bucket_location, a read authorized as s3:GetBucketLocation", func() {
+		It("is radosgw's get_bucket_location, a read authorized as s3:GetBucketLocation", storeless.Spec, func() {
 			o := &op.GetBucketLocation{}
 			Expect(o.Name()).To(Equal("get_bucket_location"))
 			Expect(o.Action()).To(Equal(policy.S3GetBucketLocation))

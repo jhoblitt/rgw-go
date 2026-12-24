@@ -11,13 +11,14 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 var _ = Describe("ListMultipartUploads", func() {
 	var f *writeFixture
 	BeforeEach(func(ctx SpecContext) { f = newMPFixture(ctx, denc.Squid) })
 
-	It("is radosgw's list_bucket_multiparts, a read of s3:ListBucketMultipartUploads", func() {
+	It("is radosgw's list_bucket_multiparts, a read of s3:ListBucketMultipartUploads", storeless.Spec, func() {
 		o := &op.ListMultipartUploads{}
 		Expect(o.Name()).To(Equal("list_bucket_multiparts"))
 		Expect(o.Action()).To(Equal(policy.S3ListBucketMultipartUploads))

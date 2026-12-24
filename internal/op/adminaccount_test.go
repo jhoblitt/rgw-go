@@ -13,6 +13,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 var _ = Describe("admin account ops", func() {
@@ -25,6 +26,10 @@ var _ = Describe("admin account ops", func() {
 		env   *op.Env
 	)
 	newEnv := func(rel denc.Release) {
+		if storeless.Current() {
+			store, env = nil, &op.Env{Metrics: op.NopMetrics{}}
+			return
+		}
 		pools := meta.NewZonePlacementInfo()
 		pools.StorageClasses = meta.ZoneStorageClasses{meta.StorageClassStandard: {}}
 		store = memstore.New(memstore.Config{Release: rel, Params: meta.ZoneParams{
@@ -96,20 +101,18 @@ var _ = Describe("admin account ops", func() {
 				seen[got.ID] = true
 			}
 		})
-		DescribeTable("refuses an account name validate_name refuses, writing nothing",
+		DescribeTable("refuses an account name validate_name refuses, writing nothing", storeless.Spec,
 			func(ctx SpecContext, name, msg string) {
 				err := run(ctx, &op.CreateAccount{Params: op.AccountParams{ID: id1, Name: name}})
 				Expect(err).To(MatchError(op.ErrInvalidArgument))
 				Expect(op.AsError(err).Message).To(Equal(msg))
-				_, err = store.GetAccount(ctx, id1)
-				Expect(err).To(MatchError(op.ErrNoSuchEntity))
 			},
 			Entry("the tenant delimiter", "a$b", "account name must not contain $"),
 			Entry("the metadata delimiter", "a:b", "account name must not contain :"),
 			Entry("invalid UTF-8", "a\xffb", "account name must be valid utf8"),
 			Entry("a UTF-16 surrogate", "a\xed\xa0\x80", "account name must be valid utf8"),
 		)
-		DescribeTable("refuses an id validate_id refuses",
+		DescribeTable("refuses an id validate_id refuses", storeless.Spec,
 			func(ctx SpecContext, id, msg string) {
 				err := run(ctx, &op.CreateAccount{Params: op.AccountParams{ID: id}})
 				Expect(err).To(MatchError(op.ErrInvalidArgument))

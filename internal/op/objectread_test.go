@@ -25,6 +25,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 func encodedTags(s tags.Set) []byte {
@@ -41,7 +42,7 @@ func encodedPolicy(p acl.Policy) []byte {
 
 // objectReadFixture is the memstore the object read specs run on: alice's
 // bucket "plain", whose ACL names her "Alice", holding "small", 1024 bytes
-// under the same ACL.
+// under the same ACL. A storeless spec's is empty.
 type objectReadFixture struct {
 	store *memstore.Store
 	env   *op.Env
@@ -51,6 +52,9 @@ type objectReadFixture struct {
 
 func newObjectReadFixture(ctx context.Context, release denc.Release) *objectReadFixture {
 	GinkgoHelper()
+	if storeless.Current() {
+		return &objectReadFixture{}
+	}
 	store := memstore.New(memstore.Config{Release: release, Now: smallMtime})
 	f := &objectReadFixture{store: store}
 	f.env = &op.Env{
@@ -89,7 +93,7 @@ var _ = Describe("GetObjectTagging", func() {
 	var f *objectReadFixture
 	BeforeEach(func(ctx SpecContext) { f = newObjectReadFixture(ctx, denc.Squid) })
 
-	It("is radosgw's get_obj_tags, a read", func() {
+	It("is radosgw's get_obj_tags, a read", storeless.Spec, func() {
 		o := &op.GetObjectTagging{}
 		Expect(o.Name()).To(Equal("get_obj_tags"))
 		Expect(o.OpMask()).To(Equal(op.OpTypeRead))
@@ -162,7 +166,7 @@ var _ = Describe("GetObjectACL", func() {
 	var f *objectReadFixture
 	BeforeEach(func(ctx SpecContext) { f = newObjectReadFixture(ctx, denc.Squid) })
 
-	It("is radosgw's get_acls, a read", func() {
+	It("is radosgw's get_acls, a read", storeless.Spec, func() {
 		o := &op.GetObjectACL{}
 		Expect(o.Name()).To(Equal("get_acls"))
 		Expect(o.OpMask()).To(Equal(op.OpTypeRead))
@@ -342,7 +346,7 @@ var _ = Describe("GetObjectAttributes", func() {
 	var f *objectReadFixture
 	BeforeEach(func(ctx SpecContext) { f = newObjectReadFixture(ctx, denc.Squid) })
 
-	It("is radosgw's get_obj_attrs, a read, first authorizing GetObject for the instance asked for", func() {
+	It("is radosgw's get_obj_attrs, a read, first authorizing GetObject for the instance asked for", storeless.Spec, func() {
 		o := &op.GetObjectAttributes{}
 		Expect(o.Name()).To(Equal("get_obj_attrs"))
 		Expect(o.OpMask()).To(Equal(op.OpTypeRead))
@@ -350,7 +354,7 @@ var _ = Describe("GetObjectAttributes", func() {
 		o.Versioned = true
 		Expect(o.Action()).To(Equal(policy.S3GetObjectVersion))
 	})
-	DescribeTable("ParseObjectAttrs is recognize_attrs",
+	DescribeTable("ParseObjectAttrs is recognize_attrs", storeless.Spec,
 		func(h string, want op.ObjectAttrs) { Expect(op.ParseObjectAttrs(h)).To(Equal(want)) },
 		Entry("all five, in any case", "ETag,Checksum,objectparts,STORAGECLASS,ObjectSize",
 			op.AttrETag|op.AttrChecksum|op.AttrObjectParts|op.AttrStorageClass|op.AttrObjectSize),

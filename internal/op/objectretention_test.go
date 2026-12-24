@@ -20,6 +20,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
 // The messages the retention and legal-hold ops set in s->err.message
@@ -100,6 +101,9 @@ var _ = Describe("object retention and legal hold ops", func() {
 	BeforeEach(func(ctx SpecContext) {
 		f = newWriteFixture(ctx, denc.Squid)
 		f.env.Now = func() time.Time { return lockNow }
+		if storeless.Current() {
+			return
+		}
 		f.setBucketFlags(ctx, meta.BucketVersioned|meta.BucketObjLockEnabled)
 		f.put(ctx, "k", []byte("current"))
 		_, err := f.store.PutObject(ctx, f.rec, lockNoncurrent, strings.NewReader("old"),
@@ -153,7 +157,7 @@ var _ = Describe("object retention and legal hold ops", func() {
 		Expect(op.AsError(err).Message).To(Equal(message))
 	}
 
-	DescribeTable("is radosgw's op, authorized as its action under its op mask",
+	DescribeTable("is radosgw's op, authorized as its action under its op mask", storeless.Spec,
 		func(o op.Op, name string, a policy.Action, mask uint32) {
 			Expect(o.Name()).To(Equal(name))
 			Expect(o.Action()).To(Equal(a))
@@ -205,7 +209,7 @@ var _ = Describe("object retention and legal hold ops", func() {
 			func() lockParser { return &op.PutObjectLegalHold{} }, legalHoldOnDoc, op.OpTypeAll, false),
 	)
 
-	DescribeTable("BypassGovernanceHeader reads x-amz-bypass-governance-retention url-decoded and \"true\" in any case, rgw_rest_s3.cc:4523-4527 at v19.2.7",
+	DescribeTable("BypassGovernanceHeader reads x-amz-bypass-governance-retention url-decoded and \"true\" in any case, rgw_rest_s3.cc:4523-4527 at v19.2.7", storeless.Spec,
 		func(v string, want bool) { Expect(op.BypassGovernanceHeader(v)).To(Equal(want)) },
 		Entry("true", "true", true),
 		Entry("TRUE, iequals", "TRUE", true),
