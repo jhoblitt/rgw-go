@@ -338,9 +338,9 @@ check-cluster: need-release ## Run the RELEASE's cluster specs, or those of PKGS
 	$(CGO_RUN_RELEASE) go run "-tags=$(GO_TAGS)" ./hack/checkcluster run --release $(RELEASE) --tags "$(SPEC_TAGS)" \
 	  --procs $(PROCS) $(if $(FOCUS),--focus '$(FOCUS)') $(PKGS)
 
-# check-cluster in two, for a host that lets one build run at a time: the
-# first compiles, under the host's lock, and the second waits for the cluster
-# and runs the specs, outside it. One build serves both releases.
+# check-cluster in two, for a host where builds take a lock: the first
+# compiles, for both releases, and the second waits for the cluster and runs
+# the specs.
 .PHONY: check-cluster-build
 check-cluster-build: ## Compile the cluster specs of PKGS for check-cluster-run, on either release
 	go run "-tags=$(GO_TAGS)" ./hack/checkcluster build --tags "$(SPEC_TAGS)" $(PKGS)
