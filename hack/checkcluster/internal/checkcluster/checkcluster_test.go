@@ -232,21 +232,14 @@ var _ = Describe("the process slots", func() {
 		releaseSmall()
 	})
 
-	It("stay with a child that outlives its run, as the specs of a killed one do, until the run lets go", func(ctx SpecContext) {
+	It("stay with a child that outlives its run, whether the run was killed or let go of them", func(ctx SpecContext) {
 		held, err := l.Files(ctx, 1)
 		Expect(err).NotTo(HaveOccurred())
 		child := exec.CommandContext(ctx, "sleep", "60")
 		child.ExtraFiles = held
 		Expect(child.Start()).To(Succeed())
-		Expect(held[0].Close()).To(Succeed())
-		Expect(l.Idle()).To(BeNil())
-
-		held, err = l.Files(ctx, 1)
-		Expect(err).NotTo(HaveOccurred())
-		other := exec.CommandContext(ctx, "sleep", "60")
-		other.ExtraFiles = held
-		Expect(other.Start()).To(Succeed())
 		checkcluster.LetGo(held)
+		Expect(l.Idle()).To(BeNil())
 		Expect(child.Process.Kill()).To(Succeed())
 		Expect(child.Wait()).To(HaveOccurred())
 		release, err := l.Idle()

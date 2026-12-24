@@ -5,7 +5,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -42,9 +44,16 @@ done
 echo down >>trace`,
 		"up.sh": "echo up >>trace\ntouch started",
 	} {
-		Expect(os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/bash\n"+body+"\n"), 0o700)).To(Succeed()) //nolint:gosec // a script the spec runs
+		c.script(name, body)
 	}
 	return c
+}
+
+// script gives the cluster another script of the name.
+func (c *cluster) script(name, body string) {
+	GinkgoHelper()
+	p := filepath.Join(c.root, "hack", "rooket", name)
+	Expect(os.WriteFile(p, []byte("#!/bin/bash\n"+body+"\n"), 0o700)).To(Succeed()) //nolint:gosec // a script the spec runs
 }
 
 // share runs make cluster-shared. The cluster it starts is sound.
@@ -182,8 +191,43 @@ var _ = Describe("make cluster-shared", func() {
 	It("fails when the cluster it started is not sound", func(ctx SpecContext) {
 		c := newCluster("exit 3")
 		c.Broken = errBroken
-		up := filepath.Join(c.root, "hack", "rooket", "up.sh")
-		Expect(os.WriteFile(up, []byte("#!/bin/bash\necho up >>trace\n"), 0o700)).To(Succeed()) //nolint:gosec // a script the spec runs
+		c.script("up.sh", "echo up >>trace")
 		Expect(c.share(ctx, false, short)).To(MatchError(ContainSubstring("started and is not sound")))
+	})
+
+	It("ends only once the take-down has, when it is interrupted in the middle of one", func(ctx SpecContext) {
+		c := newCluster("")
+		c.Broken = errBroken
+		c.script("down.sh", `(trap "" TERM; echo down >>trace; sleep 1; echo gone >>trace) >/dev/null 2>&1 & wait`)
+		ended, end := context.WithCancel(ctx)
+		shared := make(chan error)
+		go func() { shared <- c.share(ended, false, short) }()
+		Eventually(c.calls).Should(ContainElement("down"))
+		end()
+		Eventually(shared).WithTimeout(10 * time.Second).Should(Receive(MatchError(context.Canceled)))
+		Expect(c.calls()).To(Equal([]string{"attach", "attach", "down", "gone"}))
+		c.run(ctx, checkcluster.Slots)()
+	})
+
+	It("leaves the slots to a take-down that outlives it, and none to what the start leaves running", func(ctx SpecContext) {
+		c := newCluster("")
+		c.Broken = errBroken
+		stays := func(name string) string {
+			return "setsid sleep 60 >/dev/null 2>&1 &\necho $! >" + name + ".pid\n"
+		}
+		c.script("down.sh", stays("down"))
+		c.script("up.sh", stays("up")+"touch started")
+		kill := func(name string) {
+			b, err := os.ReadFile(filepath.Join(c.root, name+".pid"))
+			Expect(err).NotTo(HaveOccurred())
+			pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(syscall.Kill(pid, syscall.SIGKILL)).To(Succeed())
+		}
+		Expect(c.share(ctx, false, short)).To(Succeed())
+		DeferCleanup(kill, "up")
+		Expect(c.locks.Idle()).To(BeNil())
+		kill("down")
+		c.run(ctx, checkcluster.Slots)()
 	})
 })

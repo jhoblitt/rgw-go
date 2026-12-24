@@ -156,10 +156,11 @@ func (l locks) free(held []*os.File, n int) ([]*os.File, error) {
 	return held, nil
 }
 
-// letGo lets go of the slots held, also for a child that has them and lives on.
+// letGo lets go of the slots held. One that a child has too stays held until
+// the child ends.
 func letGo(held []*os.File) {
 	for _, f := range held {
-		_ = errors.Join(f.Truncate(0), syscall.Flock(int(f.Fd()), syscall.LOCK_UN), f.Close()) //nolint:errcheck // the lock goes with the process at the latest
+		_ = errors.Join(f.Truncate(0), f.Close()) //nolint:errcheck // the lock goes with the process at the latest
 	}
 }
 

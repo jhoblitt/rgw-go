@@ -68,15 +68,13 @@ func sources(root string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// command is a child in a process group of its own, which ctx's end
-// interrupts, so that a spec's cleanup still runs, and then kills.
+// command is a child that ctx's end interrupts, so that a spec's cleanup
+// still runs, and then kills.
 func (c checkout) command(ctx context.Context, env []string, name string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, name, args...) //nolint:gosec // the go command or Ginkgo, on the checkout's own packages
 	cmd.Dir, cmd.Stdout, cmd.Stderr = c.root, c.stdout, c.stderr
 	cmd.Env = append(os.Environ(), env...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGINT) }
-	cmd.WaitDelay = stopLimit
+	endWhole(cmd, syscall.SIGINT, stopLimit)
 	return cmd
 }
 

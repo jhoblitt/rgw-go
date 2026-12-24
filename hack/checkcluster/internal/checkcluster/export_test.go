@@ -24,6 +24,7 @@ var (
 	ErrStopped      = errStopped
 	ErrFull         = errFull
 	LetGo           = letGo
+	EndWhole        = endWhole
 )
 
 // Marker is how a spec's file names the label of a run's specs.

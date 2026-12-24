@@ -27,7 +27,8 @@ const (
 	// writesLimit bounds the wait for the manager to hear of the run's
 	// writes, which the OSDs report every five seconds.
 	writesLimit = 40 * time.Second
-	// stopLimit is how long an interrupted Ginkgo has to run its cleanup.
+	// stopLimit is how long an interrupted Ginkgo has to run its cleanup, and
+	// a script of hack/rooket to stop.
 	stopLimit = 30 * time.Second
 )
 

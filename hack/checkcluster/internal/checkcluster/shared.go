@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -48,6 +49,7 @@ func (s scripts) command(ctx context.Context, argv ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...) //nolint:gosec // the checkout's own scripts, or the wrapper its caller named
 	cmd.Dir, cmd.Stderr = s.root, s.stderr
 	cmd.Env = append(os.Environ(), clusterEnv+"="+s.suffix)
+	endWhole(cmd, syscall.SIGTERM, stopLimit)
 	return cmd
 }
 
@@ -137,7 +139,7 @@ func (s sharer) share(ctx context.Context) error {
 		return s.ready(st)
 	}
 	slog.InfoContext(ctx, "starting the shared cluster", name, slog.String("reason", why))
-	err = s.restart(ctx)
+	err = s.restart(ctx, slots)
 	if err != nil {
 		return err
 	}
@@ -268,19 +270,23 @@ func look(ctx context.Context, st site) (health, time.Duration) {
 	return h, age
 }
 
-// restart removes what there is of the cluster and starts it anew.
-func (s sharer) restart(ctx context.Context) error {
+// restart removes what there is of the cluster and starts it anew. The
+// removal has the cluster's slots too, and so holds them until it is over
+// even if this process is killed. The start has not: what it leaves running
+// would never let them go.
+func (s sharer) restart(ctx context.Context, slots []*os.File) error {
 	ctx, cancel := context.WithTimeout(ctx, startLimit)
 	defer cancel()
 	up := []string{s.path("up.sh"), s.release}
 	if len(s.start) > 0 {
 		up = append(append(append([]string{}, s.start...), s.suffix, s.release), up...)
 	}
-	for _, argv := range [][]string{{s.path("down.sh"), s.release}, up} {
-		cmd := s.command(ctx, argv...)
+	down := s.command(ctx, s.path("down.sh"), s.release)
+	down.ExtraFiles = slots
+	for _, cmd := range []*exec.Cmd{down, s.command(ctx, up...)} {
 		cmd.Stdout = s.stdout
 		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("%s: %w", strings.Join(argv, " "), errors.Join(err, ctx.Err()))
+			return fmt.Errorf("%s: %w", strings.Join(cmd.Args, " "), errors.Join(err, ctx.Err()))
 		}
 	}
 	return nil
