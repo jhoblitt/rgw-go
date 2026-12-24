@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -16,12 +18,14 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("UpdateOLH", func() {
+var _ = Describe("UpdateOLH", cephtest.CheckCluster, func() {
 	var (
-		c   *fakerados.Cluster
+		c   *site
 		s   *driver.Store
 		rec *op.BucketRecord
 	)
@@ -34,9 +38,8 @@ var _ = Describe("UpdateOLH", func() {
 	// BeforeEach makes bucket b with versioning enabled, holding versions v1
 	// and v2 of k, v2 current.
 	BeforeEach(func(ctx SpecContext) {
-		c = newPutCluster()
-		s = openPutStore(ctx, c, denc.Squid, map[string]string{"rgw_cache_enabled": "false"}, time.Date(2026, 11, 14, 12, 0, 0, 0, time.UTC))
-		DeferCleanup(s.Close)
+		c = newPutSite(ctx)
+		s = openPutStore(ctx, c, cephlink.Release(), map[string]string{"rgw_cache_enabled": "false"}, time.Date(2026, 11, 14, 12, 0, 0, 0, time.UTC))
 		var err error
 		rec, err = s.CreateBucket(ctx, op.CreateBucketParams{
 			Name: "b", Owner: initiator, Zonegroup: "zg-ceph-objectstore",
@@ -55,7 +58,7 @@ var _ = Describe("UpdateOLH", func() {
 	AfterEach(func() { settle(s) })
 
 	headOID := func(name string) string { return rec.Info.Bucket.Marker + "_" + name }
-	head := func() *fakerados.Object { return c.Object(testDataPool, "", headOID("k")) }
+	head := func() *cephstate.Object { return c.Object(testDataPool, "", headOID("k")) }
 	pending := func() []string {
 		var out []string
 		if o := head(); o != nil {
@@ -153,7 +156,7 @@ var _ = Describe("UpdateOLH", func() {
 					return
 				}
 				c.AfterWrite(testDataPool, "", headOID("k"), nil)
-				c.BeforeWrite(rookIndexPool, "", shard, func(*fakerados.Object) {
+				c.BeforeWrite(rookIndexPool, "", shard, func(*cephstate.Object) {
 					c.FailNextWrite(rookIndexPool, "", shard, syscall.EIO)
 				})
 			})
@@ -239,7 +242,7 @@ var _ = Describe("UpdateOLH", func() {
 	// (https://github.com/ceph/ceph/blob/v22.0.0/src/rgw/driver/rados/rgw_sal_rados.cc#L3211-L3215).
 	It("answers nil for a head without a pending attr whose OLH entry is gone, changing nothing", func(ctx SpecContext) {
 		shard := indexShardOID(rec, "k")
-		delete(c.Object(rookIndexPool, "", shard).Omap, rgwcls.OLHDataKey("k"))
+		c.RemoveEntry(rookIndexPool, "", shard, rgwcls.OLHDataKey("k"))
 		Expect(olhEntry()).To(BeFalse())
 		Expect(pending()).To(BeEmpty())
 		headWrites, shardReads, shardWrites := c.Writes(testDataPool, "", headOID("k")), c.Reads(rookIndexPool, "", shard), c.Writes(rookIndexPool, "", shard)
