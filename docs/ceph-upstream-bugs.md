@@ -43298,7 +43298,7 @@ Every new entry adds its row to this table, in document order.
 ## radosgw removes a bucket's index when a metadata put fails to initialize one shard
 
 - **Kind:** defect, data loss: the bucket lists empty and its objects are orphaned, though nobody deleted
-  anything. Unreproduced: derived from the source. Sent for reproduction.
+  anything. Reproduced in part, on v20.2.6: the removal, not a put of an unchanged record.
 - **Evidence:**
   - A put of a `bucket.instance` record ends in `put_post`, which calls `init_index` on the record's current
     index whether or not the bucket, and so its index, is already there
@@ -43320,8 +43320,17 @@ Every new entry adds its row to this table, in document order.
     ([shard_io.h:271-292](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/shard_io.h#L271-L292),
     [svc_bi_rados.cc:433-436](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_bi_rados.cc#L433-L436)).
 - **Trigger:** a metadata put of an existing bucket, or on a secondary zone any change of a bucket's record, while one
-  request to the index pool fails.
-- **Releases:** v19.2.7 and v20.2.4; v21.1.2 has v20.2.4's code.
+  request to the index pool fails. On Tentacle a put of a record whose `bucket_id` is the stored one aborts the gateway
+  before it reaches the index ("[Tentacle's radosgw aborts on a metadata put over an existing bucket
+  instance](#tentacles-radosgw-aborts-on-a-metadata-put-over-an-existing-bucket-instance)"); by the source, metadata sync
+  does not meet that assert.
+- **Reproduced:** on v20.2.6, 2026-12-23, on a disposable cluster, with a client key that may write every shard of the
+  bucket's index but one. A put of the unchanged record aborted, as above. A put of the record with another `bucket_id`
+  answered "(1) Operation not permitted", and ten of the eleven shards were gone, with 7 of the bucket's 8 entries:
+  listing the bucket answered 404 and `bucket stats` EIO, and every object was still read by its key.
+  `radosgw-admin bucket check --fix` made the shards again, empty, and `object reindex` of the lost keys listed them.
+  The way through a secondary zone's sync was not run.
+- **Releases:** v19.2.7, v20.2.4 and v20.2.6; v21.1.2 has v20.2.4's code.
 - **rgw-go:** not affected: `initIndex` takes back only the shards whose create succeeded
   (`internal/driver/bucketops.go`). It leaves some of its own behind, which task F72 mends.
 - **Upstream:** none found on 2026-12-24. The tracker was searched for `init_index`, `CLSRGWIssueBucketIndexInit` and
@@ -43329,7 +43338,7 @@ Every new entry adds its row to this table, in document order.
   nearest is another way for the same put to lose the index, which stores generation 0 for a bucket that was resharded:
   [#83035](https://tracker.ceph.com/issues/83035), New, and
   [ceph/ceph#73784](https://github.com/ceph/ceph/pull/73784), open. We have filed nothing.
-- **Found:** plan task F72's trace of rgw-go's own fault, 2026-12-24, by reading.
+- **Found:** plan task F72's trace of rgw-go's own fault, 2026-12-24, by reading; reproduced afterwards.
 
 ## radosgw's key create answers success on a retry though the key was never indexed
 
