@@ -22361,8 +22361,9 @@ Every new entry adds its row to this table, in document order.
   "A bucket or object request radosgw has no op for answers 501";
   `internal/s3/dispatch.go`). The six keys' routes answer 501
   NotImplemented for good, as rgw-go serves none of those configurations;
-  the ownership controls routes answer it until rgw-go serves those ops.
-  So none of these requests lists, creates or deletes a bucket.
+  the ownership controls routes run ops of their own
+  (`internal/s3/ownership.go`). So none of these requests lists, creates or
+  deletes a bucket.
 - **Upstream:** v21.0.0's ownership controls,
   [ceph/ceph#64152](https://github.com/ceph/ceph/pull/64152), end it for
   `ownershipControls`; pending for Squid and Tentacle and for the other six
@@ -27838,8 +27839,7 @@ Every new entry adds its row to this table, in document order.
   (`verifyCreateActions`, `internal/op/bucketops.go`; `createBucketActions`,
   `internal/authz/evaluator.go`; `docs/differences.md`, "CreateBucket with
   x-amz-object-ownership is authorized as s3:PutBucketOwnershipControls
-  too"). The S3 handler does not read the header yet, so no request reaches
-  the check until it does.
+  too").
 - **Upstream:** [#83767](https://tracker.ceph.com/issues/83767), which we filed for the
   permissions CreateBucket's config headers require, covers this: its fix,
   [ceph/ceph#74529](https://github.com/ceph/ceph/pull/74529), open, parses the headers
@@ -31230,7 +31230,7 @@ Every new entry adds its row to this table, in document order.
   (`verifyOwnershipAction`, `internal/op/ownership.go`;
   `authz.Evaluator.VerifyBucketOwnerOrPolicy`, `internal/authz/evaluator.go`;
   `docs/differences.md`, "rgw-go stores and enforces ownership controls a
-  floor radosgw ignores"). The S3 handler does not route the ops yet.
+  floor radosgw ignores").
 - **Upstream:** we filed [#84124](https://tracker.ceph.com/issues/84124), whose
   fix, [ceph/ceph#74920](https://github.com/ceph/ceph/pull/74920), is open ("rgw:
   ACL grants don't authorize bucket config, retention or legal hold"):
@@ -31308,8 +31308,7 @@ Every new entry adds its row to this table, in document order.
   Amazon S3 ignores both on a bucket it creates (`enforcedOver`,
   `internal/op/ownership.go`; `op.CreateBucket`, `internal/op/bucketops.go`;
   `docs/differences.md`, "CreateBucket with x-amz-object-ownership is
-  authorized as s3:PutBucketOwnershipControls too"). The S3 handler does not
-  read the header yet.
+  authorized as s3:PutBucketOwnershipControls too").
 - **Upstream:** [#83767](https://tracker.ceph.com/issues/83767), which we filed for the
   permissions CreateBucket's config headers require, covers this: its fix,
   [ceph/ceph#74529](https://github.com/ceph/ceph/pull/74529), open, refuses

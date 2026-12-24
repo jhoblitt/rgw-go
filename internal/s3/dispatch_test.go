@@ -603,8 +603,7 @@ var _ = Describe("Dispatch", func() {
 })
 
 // A floor radosgw lists, creates or deletes the bucket for these requests;
-// rgw-go's ownership controls routes answer as every route without a
-// handler does, after authentication.
+// rgw-go's own ops answer them, after authentication.
 var _ = Describe("An ownershipControls request through the handler", func() {
 	const document = `<OwnershipControls xmlns="http://s3.amazonaws.com/doc/2006-03-01/">` +
 		`<Rule><ObjectOwnership>BucketOwnerEnforced</ObjectOwnership></Rule></OwnershipControls>`
@@ -617,8 +616,8 @@ var _ = Describe("An ownershipControls request through the handler", func() {
 		return store, alice
 	}
 
-	DescribeTable("answers 501 NotImplemented once authenticated, and lists, creates and deletes nothing",
-		func(ctx SpecContext, rel denc.Release, method, target, body string, forms op.PayloadForms) {
+	DescribeTable("is answered by its own op once authenticated, and lists, creates and deletes no bucket",
+		func(ctx SpecContext, rel denc.Release, method, target, body string, forms op.PayloadForms, status int, code string) {
 			store, alice := newStore(ctx, rel)
 			var authed []op.PayloadForms
 			as := s3.AuthenticatorFunc(func(_ context.Context, _ *http.Request, got op.PayloadForms) (*op.AuthResult, error) {
@@ -626,23 +625,26 @@ var _ = Describe("An ownershipControls request through the handler", func() {
 				return &op.AuthResult{Identity: op.Identity{User: &alice.Info, Owner: meta.UserOwner(alice.Info.UserID), OpMask: alice.Info.OpMask}}, nil
 			})
 			rec := serveReq(newHandler(store, as, s3.Config{}), method, target, strings.NewReader(body))
-			Expect(rec.Code).To(Equal(http.StatusNotImplemented), rec.Body.String())
-			Expect(rec.Body.String()).To(ContainSubstring("<Code>NotImplemented</Code>"))
-			Expect(rec.Body.String()).NotTo(ContainSubstring("ListBucketResult"))
+			Expect(rec.Code).To(Equal(status), rec.Body.String())
+			if code == "" {
+				Expect(rec.Body.String()).To(BeEmpty())
+			} else {
+				Expect(rec.Body.String()).To(ContainSubstring("<Code>" + code + "</Code>"))
+			}
 			Expect(authed).To(Equal([]op.PayloadForms{forms}), "authenticated once, with the route's payload forms")
 			_, err := store.GetBucket(ctx, "", "plain")
 			Expect(err).NotTo(HaveOccurred(), "the empty bucket is still there")
 			_, err = store.GetBucket(ctx, "", "fresh")
 			Expect(err).To(MatchError(op.ErrNoSuchBucket), "no bucket was created")
 		},
-		Entry("GET on Squid", denc.Squid, "GET", "/plain?ownershipControls", "", op.PayloadForms(0)),
-		Entry("GET with list-type=2 on Tentacle", denc.Tentacle, "GET", "/plain?ownershipControls&list-type=2", "", op.PayloadForms(0)),
-		Entry("PUT of an OwnershipControls document on Squid", denc.Squid, "PUT", "/plain?ownershipControls", document, signed),
-		Entry("PUT with no body naming a free bucket name on Tentacle", denc.Tentacle, "PUT", "/fresh?ownershipControls", "", signed),
-		Entry("DELETE of an empty bucket on Squid", denc.Squid, "DELETE", "/plain?ownershipControls", "", op.PayloadForms(0)),
-		Entry("DELETE of an empty bucket on Tentacle", denc.Tentacle, "DELETE", "/plain?ownershipControls", "", op.PayloadForms(0)),
+		Entry("GET on Squid", denc.Squid, "GET", "/plain?ownershipControls", "", op.PayloadForms(0), http.StatusNotFound, "OwnershipControlsNotFoundError"),
+		Entry("GET with list-type=2 on Tentacle", denc.Tentacle, "GET", "/plain?ownershipControls&list-type=2", "", op.PayloadForms(0), http.StatusNotFound, "OwnershipControlsNotFoundError"),
+		Entry("PUT of an OwnershipControls document on Squid", denc.Squid, "PUT", "/plain?ownershipControls", document, signed, http.StatusOK, ""),
+		Entry("PUT with no body naming a free bucket name on Tentacle", denc.Tentacle, "PUT", "/fresh?ownershipControls", "", signed, http.StatusNotFound, "NoSuchBucket"),
+		Entry("DELETE of an empty bucket on Squid", denc.Squid, "DELETE", "/plain?ownershipControls", "", op.PayloadForms(0), http.StatusNoContent, ""),
+		Entry("DELETE of an empty bucket on Tentacle", denc.Tentacle, "DELETE", "/plain?ownershipControls", "", op.PayloadForms(0), http.StatusNoContent, ""),
 	)
-	It("answers a refused authentication with its own error rather than 501", func(ctx SpecContext) {
+	It("answers a refused authentication with its own error, running no op", func(ctx SpecContext) {
 		store, _ := newStore(ctx, denc.Tentacle)
 		refusing := s3.AuthenticatorFunc(func(context.Context, *http.Request, op.PayloadForms) (*op.AuthResult, error) {
 			return nil, op.ErrAccessDenied

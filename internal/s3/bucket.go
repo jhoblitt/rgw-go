@@ -89,8 +89,9 @@ func writeEmpty(w http.ResponseWriter, r *op.Request, status int) {
 // the name checked unless the request is a system user's, the ACL built from
 // the headers and whether they name one other than private, the body read
 // and parsed, a "zonegroup:placement" constraint
-// split, x-amz-storage-class taken as the placement's class, and the
-// object-lock header carried for the op to check. Each header is read by its
+// split, x-amz-storage-class taken as the placement's class, the object-lock
+// header carried for the op to check, and x-amz-object-ownership, which
+// v21.1.2 alone reads, parsed (ownershipHeader). Each header is read by its
 // last value, as RGWEnv::set keeps the last of a repeated header
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_env.cc#L22-L25 at both tags).
 func createBucketParams(ctx context.Context, r *op.Request, o *op.CreateBucket) error {
@@ -129,7 +130,8 @@ func createBucketParams(ctx context.Context, r *op.Request, o *op.CreateBucket) 
 	}
 	o.LocationConstraint = lc
 	o.ObjectLock, o.HasObjectLock = op.HeaderValue(r.Header, "x-amz-bucket-object-lock-enabled")
-	return nil
+	o.ObjectOwnership, err = ownershipHeader(r)
+	return err
 }
 
 // readParamBody is RGWOp::read_all_input
