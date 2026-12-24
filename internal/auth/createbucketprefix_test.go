@@ -1,3 +1,5 @@
+//go:build integration
+
 package auth_test
 
 import (
@@ -10,10 +12,10 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/auth"
-	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // radosgw's CreateBucket reads its object lock from x_meta_map, under any of
@@ -21,14 +23,14 @@ import (
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L2542 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2695 at v20.2.4);
 // rgw-go's reads X-Amz- alone.
-var _ = Describe("CreateBucket's object lock under another meta prefix", func() {
+var _ = Describe("CreateBucket's object lock under another meta prefix", cephtest.CheckCluster, func() {
 	var (
-		store *memstore.Store
+		store *cephsite.Store
 		h     *s3.Handler
 	)
 
-	BeforeEach(func() {
-		store = memstore.New(memstore.Config{Release: denc.Squid, Now: fixedNow})
+	BeforeEach(func(ctx SpecContext) {
+		store = cephsite.New(ctx, cephsite.Config{Now: fixedNow})
 		store.AddUser(user("alice", nil))
 		cfg := auth.DefaultConfig()
 		cfg.Now = fixedNow
