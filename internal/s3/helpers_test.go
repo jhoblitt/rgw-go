@@ -344,3 +344,29 @@ func appHeaders(method string) map[string][]string {
 // signedAuth is the Authorization header of a signed request; the specs'
 // authenticators read none of it.
 const signedAuth = "AWS4-HMAC-SHA256 Credential=AKALICE/20260927/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=00"
+
+// checksumHeaders is every header h holds under a name that starts with
+// x-amz-checksum- or x-rgw-checksum-, in any case, keyed as spelled, so an
+// Equal pins each header's spelling and value and that there is no other.
+func checksumHeaders(h http.Header) map[string]string {
+	got := map[string]string{}
+	for k, v := range h {
+		l := strings.ToLower(k)
+		if strings.HasPrefix(l, "x-amz-checksum-") || strings.HasPrefix(l, "x-rgw-checksum-") {
+			got[k] = strings.Join(v, ",")
+		}
+	}
+	return got
+}
+
+// storedDigest is the 32-byte digest the retried completion specs plant,
+// which digestArmor armors.
+func storedDigest() []byte { return bytes.Repeat([]byte{0xab}, 32) }
+
+const digestArmor = "q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s="
+
+func encodePublicAccess(b acl.PublicAccessBlock) []byte {
+	e := denc.NewEncoder()
+	b.Encode(e, denc.Squid)
+	return e.Bytes()
+}

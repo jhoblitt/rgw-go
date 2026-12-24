@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -5,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -14,9 +17,12 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
+	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/s3"
 	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // taggingDoc is a Tagging document of n tags, k0=v0 onwards.
@@ -30,9 +36,9 @@ func taggingDoc(n int) string {
 	return b.String()
 }
 
-var _ = Describe("object put_acls", func() {
+var _ = Describe("object put_acls", cephtest.CheckCluster, func() {
 	var w *writeWorld
-	BeforeEach(func(ctx SpecContext) { w = newWriteWorld(ctx, denc.Squid) })
+	BeforeEach(func(ctx SpecContext) { w = newWriteWorld(ctx, cephlink.Release()) })
 
 	aclDoc := func(owner string, grants ...string) string {
 		return `<AccessControlPolicy xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Owner><ID>` + owner +
@@ -117,19 +123,24 @@ var _ = Describe("object put_acls", func() {
 		expectError(w.send(w.alice, http.MethodPut, "/plain/src?acl", "", "x-amz-acl", "public-read"), 411, "MissingContentLength")
 	})
 	It("answers 409 ConcurrentModification once every try loses a race, where radosgw answers 200", func(ctx SpecContext) {
-		objects := &opfakes.FakeObjectStore{}
-		objects.StatObjectStub = w.store.StatObject
-		objects.SetObjectAttrsReturns(op.ErrConcurrentModification)
-		w.env.Objects = objects
+		site := ceph(w.store).Site
+		pool, ns, oid := ceph(w.store).Head(w.bucket(ctx), meta.ObjKey{Name: "src"})
+		var others int
+		races := site.On(cephtap.Writes, site.At(pool, ns, oid)).Every().Before(func(context.Context, cephtap.Op) {
+			others++
+			site.Apply(pool, ns, oid, func(o *radosclient.WriteOp, _ denc.Release) {
+				o.SetXattr(meta.AttrIDTag, []byte("another writer's "+strconv.Itoa(others)))
+			})
+		}).Send()
 		expectError(w.send(w.alice, http.MethodPut, "/plain/src?acl", "", "x-amz-acl", "public-read", "Content-Length", "0"), 409, "ConcurrentModification")
-		Expect(objects.SetObjectAttrsCallCount()).To(Equal(16), "rgw_op.cc:5925-5927 at v19.2.6")
+		Expect(races.Hits()).To(Equal(16), "rgw_op.cc:5925-5927 at v19.2.6")
 		Expect(storedACL(ctx)).To(Equal(private()))
 	})
 })
 
-var _ = Describe("put_obj_tags and delete_obj_tags", func() {
+var _ = Describe("put_obj_tags and delete_obj_tags", cephtest.CheckCluster, func() {
 	var w *writeWorld
-	BeforeEach(func(ctx SpecContext) { w = newWriteWorld(ctx, denc.Squid) })
+	BeforeEach(func(ctx SpecContext) { w = newWriteWorld(ctx, cephlink.Release()) })
 
 	It("stores a tag set, answers 200 with no body, and GET ?tagging returns it", func(ctx SpecContext) {
 		expectEmptyXML(w.send(w.alice, http.MethodPut, "/plain/src?tagging", taggingDoc(2)), 200)

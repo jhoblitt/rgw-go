@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -15,6 +17,8 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // completeAnswer is a completion's expected response in the encrypted
@@ -40,7 +44,7 @@ var (
 	otherKeyHeaders      = sseCRequest(bytes.Repeat([]byte{9}, 32))
 )
 
-var _ = Describe("CompleteMultipartUpload of an upload radosgw began encrypted", func() {
+var _ = Describe("CompleteMultipartUpload of an upload radosgw began encrypted", cephtest.CheckCluster, func() {
 	const (
 		algorithmHeader = "x-amz-server-side-encryption-customer-algorithm"
 		keyMD5Header    = "x-amz-server-side-encryption-customer-key-MD5"
@@ -95,14 +99,14 @@ var _ = Describe("CompleteMultipartUpload of an upload radosgw began encrypted",
 			if checksum {
 				uc = cryptSHA256Upload
 			}
-			for rel, want := range map[denc.Release]completeAnswer{denc.Squid: squid, denc.Tentacle: tentacle} {
-				w := newWriteWorld(ctx, rel)
-				id, doc := withPart(ctx, w, "SSE-C-AES256", uc)
-				rec := w.send(w.alice, http.MethodPost, origin+"/plain/k?uploadId="+id, doc, hdr...)
-				expectAnswer(rec, want)
-				if want.status != 200 {
-					Expect(w.uploads(ctx)).To(HaveLen(1), "release %d: the upload is kept", rel)
-				}
+			rel := cephlink.Release()
+			want := map[denc.Release]completeAnswer{denc.Squid: squid, denc.Tentacle: tentacle}[rel]
+			w := newWriteWorld(ctx, rel)
+			id, doc := withPart(ctx, w, "SSE-C-AES256", uc)
+			rec := w.send(w.alice, http.MethodPost, origin+"/plain/k?uploadId="+id, doc, hdr...)
+			expectAnswer(rec, want)
+			if want.status != 200 {
+				Expect(w.uploads(ctx)).To(HaveLen(1), "release %d: the upload is kept", rel)
 			}
 		},
 		Entry("with a checksum, its key named over TLS", true, overTLS, sseCRequest(encryptedUploadKey()), completeAsked, completeAsked),
@@ -129,7 +133,7 @@ var _ = Describe("CompleteMultipartUpload of an upload radosgw began encrypted",
 
 	// send_response dumps crypt_http_responses whatever op_ret is
 	// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L4604-L4612 at v20.2.4).
-	It("sends the decision's headers on an error after it passed, as radosgw does", func(ctx SpecContext) {
+	It("sends the decision's headers on an error after it passed, as radosgw does", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 		w := newWriteWorld(ctx, denc.Tentacle)
 		id, _ := withPart(ctx, w, "SSE-KMS", op.UploadChecksum{})
 		rec := w.send(w.alice, http.MethodPost, overTLS+"/plain/k?uploadId="+id, completion(md5Hex("other")))
@@ -144,11 +148,11 @@ var _ = Describe("CompleteMultipartUpload of an upload radosgw began encrypted",
 			if checksum {
 				uc = cryptSHA256Upload
 			}
-			for rel, want := range map[denc.Release]completeAnswer{denc.Squid: completeOK, denc.Tentacle: tentacle} {
-				w := newWriteWorld(ctx, rel)
-				id, doc := withPart(ctx, w, mode, uc)
-				expectAnswer(w.send(w.alice, http.MethodPost, origin+"/plain/k?uploadId="+id, doc), want)
-			}
+			rel := cephlink.Release()
+			want := map[denc.Release]completeAnswer{denc.Squid: completeOK, denc.Tentacle: tentacle}[rel]
+			w := newWriteWorld(ctx, rel)
+			id, doc := withPart(ctx, w, mode, uc)
+			expectAnswer(w.send(w.alice, http.MethodPost, origin+"/plain/k?uploadId="+id, doc), want)
 		},
 		Entry("SSE-KMS with a checksum, with no key server", "SSE-KMS", true, overTLS, completeBadKey),
 		Entry("SSE-KMS with a checksum over plain HTTP, under rgw_crypt_require_ssl", "SSE-KMS", true, "", completeInsecure),
@@ -158,7 +162,7 @@ var _ = Describe("CompleteMultipartUpload of an upload radosgw began encrypted",
 		Entry("RGW-AUTO, with no default key", "RGW-AUTO", false, overTLS, completeAnswer{status: 500, code: "UnknownError"}),
 	)
 
-	It("echoes a stored KMS key id with each control byte but a tab as a space, and the rest as stored, on Tentacle", func(ctx SpecContext) {
+	It("echoes a stored KMS key id with each control byte but a tab as a space, and the rest as stored, on Tentacle", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 		w := newWriteWorld(ctx, denc.Tentacle)
 		owner := meta.UserOwner(w.alice.Info.UserID)
 		up, err := w.store.CreateUpload(ctx, w.bucket(ctx), meta.ObjKey{Name: "k"}, op.UploadParams{
@@ -194,7 +198,7 @@ var _ = Describe("CompleteMultipartUpload of an upload radosgw began encrypted",
 			return id, doc
 		}
 
-		DescribeTable("refuses it as the live completion is refused, rendering no checksum, on Tentacle",
+		DescribeTable("refuses it as the live completion is refused, rendering no checksum, on Tentacle", cephtest.On(denc.Tentacle),
 			func(ctx SpecContext, mode string, madeUp bool, origin string, hdr []string, want completeAnswer) {
 				w := newWriteWorld(ctx, denc.Tentacle)
 				id, doc := completed(ctx, w, mode)
@@ -213,7 +217,7 @@ var _ = Describe("CompleteMultipartUpload of an upload radosgw began encrypted",
 			Entry("SSE-KMS, an id made up, over TLS, with no key server", "SSE-KMS", true, overTLS, nil, completeBadKey),
 		)
 
-		It("echoes x-amz-server-side-encryption and the KMS key id on the retry of an SSE-KMS upload without a checksum, as on its completion, on Tentacle", func(ctx SpecContext) {
+		It("echoes x-amz-server-side-encryption and the KMS key id on the retry of an SSE-KMS upload without a checksum, as on its completion, on Tentacle", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 			w := newWriteWorld(ctx, denc.Tentacle)
 			id, doc := withPart(ctx, w, "SSE-KMS", op.UploadChecksum{})
 			Expect(w.send(w.alice, http.MethodPost, overTLS+"/plain/k?uploadId="+id, doc).Code).To(Equal(200))
@@ -221,7 +225,7 @@ var _ = Describe("CompleteMultipartUpload of an upload radosgw began encrypted",
 		})
 	})
 
-	It("answers a refused requester 403 before it decides the upload's encryption", func(ctx SpecContext) {
+	It("answers a refused requester 403 before it decides the upload's encryption", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 		w := newWriteWorld(ctx, denc.Tentacle)
 		id, doc := withPart(ctx, w, "SSE-C-AES256", cryptSHA256Upload)
 		expectError(w.send(w.bob, http.MethodPost, overTLS+"/plain/k?uploadId="+id, doc), 403, "AccessDenied")

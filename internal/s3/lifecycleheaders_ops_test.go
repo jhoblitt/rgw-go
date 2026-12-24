@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -14,8 +16,8 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/lifecycle"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // sizedRule is rule1's Days 1 for objects over gt bytes and under lt, either
@@ -32,42 +34,15 @@ func sizedRule(gt, lt string) string {
 		`</Filter><Status>Enabled</Status></Rule>`
 }
 
-// initiationReads is a multipart store that reads an upload's initiation as
-// the driver's GetUpload does, the meta object's own mtime, which a part
-// has moved to moved, and counts the reads of UploadInitiated, answering
-// answer when it is set.
-type initiationReads struct {
-	op.MultipartStore
-	moved  time.Time
-	answer *time.Time
-	reads  *int
-}
-
-func (s initiationReads) GetUpload(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, id string) (*op.Upload, error) {
-	up, err := s.MultipartStore.GetUpload(ctx, rec, key, id)
-	if err == nil {
-		up.Initiated = s.moved
-	}
-	return up, err
-}
-
-func (s initiationReads) UploadInitiated(ctx context.Context, up *op.Upload) (time.Time, error) {
-	*s.reads++
-	if s.answer != nil {
-		return *s.answer, nil
-	}
-	return s.MultipartStore.UploadInitiated(ctx, up)
-}
-
-var _ = Describe("the lifecycle headers on CopyObject, CompleteMultipartUpload and ListParts", func() {
+var _ = Describe("the lifecycle headers on CopyObject, CompleteMultipartUpload and ListParts", cephtest.CheckCluster, func() {
 	copyFrom := func(src string, hdr ...string) []string { return append([]string{"X-Amz-Copy-Source", src}, hdr...) }
 
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Describe("on "+rel.String(), func() {
+		Describe("on "+rel.String(), Label(rel.String()), func() {
 			var w *writeWorld
 			BeforeEach(func(ctx SpecContext) {
 				w = newWriteWorld(ctx, rel)
-				w.env.Lifecycle = &opfakes.FakeLifecycleStore{}
+				w.env.Lifecycle = ceph(w.store)
 			})
 
 			// completeOnePart uploads body as the one part of an upload of
@@ -280,6 +255,15 @@ var _ = Describe("the lifecycle headers on CopyObject, CompleteMultipartUpload a
 
 			Describe("ListParts' x-amz-abort-date and x-amz-abort-rule-id", func() {
 				var id string
+				// initiationReads is how often the bucket's index was read, as
+				// only the upload's initiation has a ListParts read it, since the
+				// last call.
+				initiationReads := func(ctx context.Context) int {
+					GinkgoHelper()
+					n := ceph(w.store).Site.Reads(ceph(w.store).Shard(w.bucket(ctx), "k"))
+					ceph(w.store).Site.ResetCounters()
+					return n
+				}
 				BeforeEach(func() {
 					id = w.initUpload(w.alice, "/plain/k")
 					Expect(w.send(w.alice, http.MethodPut, "/plain/k?uploadId="+id+"&partNumber=1", "part").Code).To(Equal(http.StatusOK))
@@ -354,38 +338,40 @@ var _ = Describe("the lifecycle headers on CopyObject, CompleteMultipartUpload a
 					Expect(rec.Header()).NotTo(haveHeaderAnyCase("x-amz-abort-rule-id"))
 				})
 
-				It("count from the initiation the store reads for the upload, not the meta object's mtime GetUpload reports, which a part moves", func() {
-					var reads int
-					w.env.Multipart = initiationReads{MultipartStore: w.store, moved: writeMtime.Add(5 * 24 * time.Hour), reads: &reads}
+				It("count from the initiation the store reads for the upload, not the meta object's mtime GetUpload reports, which a part moves", func(ctx SpecContext) {
+					Expect(w.send(w.alice, http.MethodPut, "/plain/k?uploadId="+id+"&partNumber=2", "part").Code).To(Equal(http.StatusOK))
+					up, err := w.upload(ctx, "k", id)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(up.Initiated).To(BeTemporally(">", writeMtime.Add(5*24*time.Hour)), "the OSD's time of the part's write")
 					w.putLifecycle(abortRule("b", "", "3"))
+					initiationReads(ctx)
 					rec := w.send(w.alice, http.MethodGet, "/plain/k?uploadId="+id, "")
 					Expect(rec.Code).To(Equal(http.StatusOK), rec.Body.String())
-					Expect(exactValues(rec.Header(), "x-amz-abort-date")).To(Equal([]string{"Fri, 02 Oct 2026 00:00:00 GMT"}), "3 days from the initiation, not from 5 days on")
-					Expect(reads).To(Equal(1))
+					Expect(exactValues(rec.Header(), "x-amz-abort-date")).To(Equal([]string{"Fri, 02 Oct 2026 00:00:00 GMT"}), "3 days from the initiation, not from the part")
+					Expect(initiationReads(ctx)).To(Equal(1))
 				})
 
-				It("reads the initiation only for a bucket whose lifecycle aborts uploads of the key", func() {
-					var reads int
-					w.env.Multipart = initiationReads{MultipartStore: w.store, moved: writeMtime, reads: &reads}
+				It("reads the initiation only for a bucket whose lifecycle aborts uploads of the key", func(ctx SpecContext) {
+					initiationReads(ctx)
 					Expect(w.send(w.alice, http.MethodGet, "/plain/k?uploadId="+id, "").Code).To(Equal(http.StatusOK))
 					w.putLifecycle(everyRule)
 					Expect(w.send(w.alice, http.MethodGet, "/plain/k?uploadId="+id, "").Code).To(Equal(http.StatusOK))
 					w.putLifecycle(abortRule("logs", "logs/", "1"))
 					Expect(w.send(w.alice, http.MethodGet, "/plain/k?uploadId="+id, "").Code).To(Equal(http.StatusOK))
-					Expect(reads).To(BeZero(), "no configuration, an Expiration rule and an abort rule of another prefix")
+					Expect(initiationReads(ctx)).To(BeZero(), "no configuration, an Expiration rule and an abort rule of another prefix")
 					w.putLifecycle(abortRule("every", "", "1"))
 					Expect(w.send(w.alice, http.MethodGet, "/plain/k?uploadId="+id, "").Code).To(Equal(http.StatusOK))
-					Expect(reads).To(Equal(1))
+					Expect(initiationReads(ctx)).To(Equal(1))
 				})
 
-				It("are not sent when the store finds no index entry for the upload, which counts from no time", func() {
-					var reads int
-					var none time.Time
-					w.env.Multipart = initiationReads{MultipartStore: w.store, moved: writeMtime, answer: &none, reads: &reads}
+				It("are not sent when the store finds no index entry for the upload, which counts from no time", func(ctx SpecContext) {
+					pool, ns, oid := ceph(w.store).Shard(w.bucket(ctx), "k")
+					ceph(w.store).Site.RemoveEntry(pool, ns, oid, "_multipart_k."+id+".meta")
 					w.putLifecycle(abortRule("a", "", "1"))
+					initiationReads(ctx)
 					rec := w.send(w.alice, http.MethodGet, "/plain/k?uploadId="+id, "")
 					Expect(rec.Code).To(Equal(http.StatusOK), rec.Body.String())
-					Expect(reads).To(Equal(1))
+					Expect(initiationReads(ctx)).To(Equal(1))
 					Expect(rec.Header()).NotTo(haveHeaderAnyCase("x-amz-abort-date"), "a date from the epoch would name 1970")
 					Expect(rec.Header()).NotTo(haveHeaderAnyCase("x-amz-abort-rule-id"))
 				})

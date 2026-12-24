@@ -1,10 +1,12 @@
+//go:build integration
+
 package s3_test
 
 import (
+	"cmp"
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"sync"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -13,31 +15,9 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
-	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
-
-// deleteResults is an object store whose DeleteObject answers what answer
-// gives for each key, and records the keys it was handed; memstore serves
-// no versioned delete.
-type deleteResults struct {
-	op.ObjectStore
-	answer func(key meta.ObjKey) (*op.DeleteObjectResult, error)
-	mu     sync.Mutex
-	keys   []meta.ObjKey
-}
-
-func (d *deleteResults) DeleteObject(_ context.Context, _ *op.BucketRecord, key meta.ObjKey, _ op.DeleteParams) (*op.DeleteObjectResult, error) {
-	d.mu.Lock()
-	d.keys = append(d.keys, key)
-	d.mu.Unlock()
-	return d.answer(key)
-}
-
-// answering is a deleteResults over store that answers res and err for
-// every key.
-func answering(store op.ObjectStore, res *op.DeleteObjectResult, err error) *deleteResults {
-	return &deleteResults{ObjectStore: store, answer: func(meta.ObjKey) (*op.DeleteObjectResult, error) { return res, err }}
-}
 
 // lockKey gives key in w's bucket a retention of mode to 2030-01-03.
 func lockKey(ctx context.Context, w *writeWorld, key, mode string) {
@@ -58,9 +38,9 @@ func expectNoContent(rec *httptest.ResponseRecorder) {
 	Expect(rec.Header()).NotTo(HaveKey("Accept-Ranges"))
 }
 
-var _ = Describe("delete_obj", func() {
+var _ = Describe("delete_obj", cephtest.CheckCluster, func() {
 	var w *writeWorld
-	BeforeEach(func(ctx SpecContext) { w = newWriteWorld(ctx, denc.Squid) })
+	BeforeEach(func(ctx SpecContext) { w = newWriteWorld(ctx, cephlink.Release()) })
 
 	It("answers 204 with no body for an existing key, and removes it", func(ctx SpecContext) {
 		rec := w.send(w.alice, http.MethodDelete, "/plain/src", "")
@@ -103,47 +83,65 @@ var _ = Describe("delete_obj", func() {
 			412, "PreconditionFailed")
 		Expect(w.stat(ctx, "src").Exists).To(BeTrue())
 	})
+	// What each delete of src below names, once it is there: no version, a
+	// version, the marker of a delete before it, a version that src has not.
+	theCurrent := func(context.Context) string { return "" }
+	theVersion := func(ctx context.Context) string {
+		w.putVersion(ctx, "src", "v1", "one")
+		return "v1"
+	}
+	theMarker := func(ctx context.Context) string {
+		expectNoContent(w.send(w.alice, http.MethodDelete, "/plain/src", ""))
+		return w.markerOf(ctx, "src")
+	}
+	theMissing := func(context.Context) string { return "v9" }
 	DescribeTable("names the version and the delete marker the delete reports, as send_response sends del_op->result",
-		func(ctx SpecContext, flags uint32, query string, res *op.DeleteObjectResult, storeErr error, version string, marker bool) {
+		func(ctx SpecContext, flags uint32, arrange func(ctx context.Context) (versionID string), named string, marker bool) {
 			w.setBucketInfo(ctx, func(i *meta.BucketInfo) { i.Flags |= flags })
-			store := answering(w.store, res, storeErr)
-			w.env.Objects = store
-			rec := w.send(w.alice, http.MethodDelete, "/plain/src"+query, "")
+			id := arrange(ctx)
+			before := w.entriesOf(ctx, "src")
+			target := "/plain/src"
+			if id != "" {
+				target += "?versionId=" + id
+			}
+			rec := w.send(w.alice, http.MethodDelete, target, "")
 			expectNoContent(rec)
-			if version == "" {
+			after := w.entriesOf(ctx, "src")
+			switch named {
+			case "":
 				Expect(rec.Header()).NotTo(haveHeaderAnyCase("x-amz-version-id"))
-			} else {
-				Expect(rec.Header()).To(HaveKeyWithValue("x-amz-version-id", []string{version}))
+				Expect(after).To(Equal(before))
+			case "the new marker":
+				Expect(rec.Header()).To(HaveKeyWithValue("x-amz-version-id", []string{w.markerOf(ctx, "src")}))
+				Expect(before[0].DeleteMarker).To(BeFalse())
+			default:
+				Expect(named).To(Equal("the version removed"))
+				Expect(rec.Header()).To(HaveKeyWithValue("x-amz-version-id", []string{id}))
+				Expect(after).To(HaveLen(len(before) - 1))
+				Expect(cmp.Or(before[0].Key.Instance, meta.NullInstance)).To(Equal(id))
 			}
 			if marker {
 				Expect(rec.Header()).To(HaveKeyWithValue("x-amz-delete-marker", []string{"true"}))
 			} else {
 				Expect(rec.Header()).NotTo(haveHeaderAnyCase("x-amz-delete-marker"), "dump_header only when delete_marker")
 			}
-			Expect(store.keys).To(HaveLen(1))
 		},
-		Entry("a delete marker on an enabled bucket", uint32(meta.BucketVersioned), "",
-			&op.DeleteObjectResult{VersionID: "m1", DeleteMarker: true}, nil, "m1", true),
-		Entry("the null delete marker on a suspended bucket", uint32(meta.BucketVersioned|meta.BucketVersionsSuspended), "",
-			&op.DeleteObjectResult{VersionID: "null", DeleteMarker: true}, nil, "null", true),
-		Entry("a version removed", uint32(meta.BucketVersioned), "?versionId=v1",
-			&op.DeleteObjectResult{VersionID: "v1"}, nil, "v1", false),
-		Entry("a delete marker removed by its version", uint32(meta.BucketVersioned), "?versionId=m1",
-			&op.DeleteObjectResult{VersionID: "m1", DeleteMarker: true}, nil, "m1", true),
-		Entry("the null delete marker removed by versionId=null", uint32(meta.BucketVersioned|meta.BucketVersionsSuspended), "?versionId=null",
-			&op.DeleteObjectResult{VersionID: "null", DeleteMarker: true}, nil, "null", true),
-		Entry("a missing version, whose -ENOENT is the 204", uint32(meta.BucketVersioned), "?versionId=v9",
-			nil, op.ErrNoSuchKey, "", false),
+		Entry("a delete marker on an enabled bucket", uint32(meta.BucketVersioned), theCurrent, "the new marker", true),
+		Entry("the null delete marker on a suspended bucket", uint32(meta.BucketVersioned|meta.BucketVersionsSuspended), theCurrent, "the new marker", true),
+		Entry("a version removed", uint32(meta.BucketVersioned), theVersion, "the version removed", false),
+		Entry("a delete marker removed by its version", uint32(meta.BucketVersioned), theMarker, "the version removed", true),
+		Entry("the null delete marker removed by versionId=null", uint32(meta.BucketVersioned|meta.BucketVersionsSuspended), theMarker, "the version removed", true),
+		Entry("a missing version, whose -ENOENT is the 204", uint32(meta.BucketVersioned), theMissing, "", false),
 	)
 	It("hands the store the version the query names", func(ctx SpecContext) {
 		w.setBucketInfo(ctx, func(i *meta.BucketInfo) { i.Flags |= meta.BucketVersioned })
-		store := answering(w.store, &op.DeleteObjectResult{VersionID: "v1"}, nil)
-		w.env.Objects = store
+		w.putVersion(ctx, "src", "v1", "one")
+		w.putVersion(ctx, "src", "v2", "two")
 		expectNoContent(w.send(w.alice, http.MethodDelete, "/plain/src?versionId=v1", ""))
-		Expect(store.keys).To(Equal([]meta.ObjKey{{Name: "src", Instance: "v1"}}))
+		Expect(w.versionsOf(ctx, "src")).To(Equal([]meta.ObjKey{{Name: "src", Instance: "v2"}, {Name: "src"}}))
 	})
-	// The bucket's flags carry object lock without BUCKET_VERSIONED, which
-	// memstore serves; versionId=null names src.
+	// The bucket's flags carry object lock without BUCKET_VERSIONED;
+	// versionId=null names src.
 	Describe("on a bucket with object lock", func() {
 		BeforeEach(func(ctx SpecContext) {
 			w.setBucketInfo(ctx, func(i *meta.BucketInfo) { i.Flags |= meta.BucketObjLockEnabled })
@@ -189,24 +187,24 @@ var _ = Describe("delete_obj", func() {
 		Entry("naming versionId=null", "/plain/src?versionId=null"),
 	)
 	Describe("on a bucket with MFA delete", func() {
-		var store *deleteResults
+		var before []meta.ObjKey
 		BeforeEach(func(ctx SpecContext) {
 			w.setBucketInfo(ctx, func(i *meta.BucketInfo) { i.Flags |= meta.BucketVersioned | meta.BucketMFAEnabled })
+			w.putVersion(ctx, "src", "v1", "one")
+			before = w.versionsOf(ctx, "src")
 			w.alice.Info.MFAIDs = []string{mfaSerial}
 			w.env.MFA = deviceVerifier()
-			store = answering(w.store, &op.DeleteObjectResult{VersionID: "v1"}, nil)
-			w.env.Objects = store
 		})
 		DescribeTable("deletes a version only under the owner's verified x-amz-mfa, and a delete marker needs none",
-			func(target string, deleted bool, hdr ...string) {
+			func(ctx SpecContext, target string, deleted bool, hdr ...string) {
 				rec := w.send(w.alice, http.MethodDelete, target, "", hdr...)
 				if deleted {
 					expectNoContent(rec)
-					Expect(store.keys).To(HaveLen(1))
+					Expect(w.versionsOf(ctx, "src")).NotTo(Equal(before))
 					return
 				}
 				expectError(rec, 403, "AccessDenied")
-				Expect(store.keys).To(BeEmpty())
+				Expect(w.versionsOf(ctx, "src")).To(Equal(before))
 			},
 			Entry("a version without x-amz-mfa", "/plain/src?versionId=v1", false),
 			Entry("a version under a code that does not verify", "/plain/src?versionId=v1", false, "x-amz-mfa", "SERIAL 654321"),
@@ -218,11 +216,11 @@ var _ = Describe("delete_obj", func() {
 			w.grantBob(ctx, acl.PermWrite)
 			w.bob.Info.MFAIDs = []string{mfaSerial}
 			expectError(w.send(w.bob, http.MethodDelete, "/plain/src?versionId=v1", "", "x-amz-mfa", "SERIAL 123456"), 403, "AccessDenied")
-			Expect(store.keys).To(BeEmpty())
+			Expect(w.versionsOf(ctx, "src")).To(Equal(before))
 		})
 	})
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Describe("on "+rel.String(), func() {
+		Describe("on "+rel.String(), Label(rel.String()), func() {
 			BeforeEach(func(ctx SpecContext) { w = newWriteWorld(ctx, rel) })
 			DescribeTable("checks the match conditions as v19.2.7 and v20.2.4 do",
 				func(ctx SpecContext, deleted bool, hdr ...string) {

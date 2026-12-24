@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -18,8 +20,8 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
-	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/radosclient"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // setChecksumAttr stores b as key's user.rgw.cksum, as another writer of the
@@ -43,30 +45,26 @@ func rawCksumRecord(t uint16, digest []byte) []byte {
 	return e.Bytes()
 }
 
-// multipartChecksums is multipartObjects with head as the object's record
-// and parts[n] as part n's head's, n the part head key's last dotted field.
-func multipartChecksums(head *cksum.Cksum, parts map[int]*cksum.Cksum) *opfakes.FakeObjectStore {
-	f := multipartObjects()
-	stat := f.StatObjectStub
-	withChecksum := func(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error) {
-		st, err := stat(ctx, rec, key)
-		if err != nil {
-			return nil, err
-		}
-		if key.Name == "k" {
-			st.Checksum = head
-			return st, nil
-		}
-		n, err := strconv.Atoi(key.Name[strings.LastIndexByte(key.Name, '.')+1:])
-		if err != nil {
-			return nil, err
-		}
-		st.Checksum = parts[n]
-		return st, nil
+// setChecksums gives the multipart object st the record head, none for a nil
+// one, and the head of its part n the record parts[n], as another writer of the
+// attr would leave them.
+func (w *readWorld) setChecksums(st *op.ObjectState, head *cksum.Cksum, parts map[int]*cksum.Cksum) {
+	GinkgoHelper()
+	site := ceph(w.store).Site
+	set := func(key meta.ObjKey, c *cksum.Cksum) {
+		pool, ns, oid := ceph(w.store).Head(w.plain, key)
+		site.Apply(pool, ns, oid, func(o *radosclient.WriteOp, _ denc.Release) {
+			if c == nil {
+				o.RmXattr(meta.AttrCksum)
+				return
+			}
+			o.SetXattr(meta.AttrCksum, encodeCksum(*c))
+		})
 	}
-	f.StatObjectStub = withChecksum
-	f.PrefetchObjectStub = withChecksum
-	return f
+	set(st.Key, head)
+	for n, c := range parts {
+		set(st.Manifest.StripeObj(uint32(n), 0).Key, c) //nolint:gosec // one of three parts
+	}
 }
 
 // partDigest is part n's 32-byte digest in the multipart specs, which
@@ -131,12 +129,12 @@ func helloPart(n int, extra string) string {
 		`</PartNumber><ETag>&quot;` + md5Hex("hello") + `&quot;</ETag><Size>5</Size>` + extra + `</Part>`
 }
 
-var _ = Describe("checksums on reads", func() {
+var _ = Describe("checksums on reads", cephtest.CheckCluster, func() {
 	const objectAttrsHead = xmlDecl + `<GetObjectAttributes>`
 	var w *writeWorld
 
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Context("GET and HEAD on "+rel.String(), func() {
+		Context("GET and HEAD on "+rel.String(), Label(rel.String()), func() {
 			BeforeEach(func(ctx SpecContext) { w = newWriteWorld(ctx, rel) })
 
 			// send_response_data
@@ -225,37 +223,46 @@ var _ = Describe("checksums on reads", func() {
 			})
 		})
 
-		Context("a multipart object on "+rel.String(), func() {
-			var rw *readWorld
-			BeforeEach(func(ctx SpecContext) { rw = newReadWorld(ctx, rel) })
-			read := func(objects op.ObjectStore, target string, hdr map[string]string) *httptest.ResponseRecorder {
-				return send(rw.handler(rw.env(objects), rw.alice), http.MethodGet, target, hdr)
+		Context("a multipart object on "+rel.String(), Label(rel.String()), func() {
+			var (
+				rw *readWorld
+				k  *op.ObjectState
+			)
+			BeforeEach(func(ctx SpecContext) {
+				rw = newReadWorld(ctx, rel)
+				k = addMultipart(rw.store, rw.plain, "k")
+				rw.setChecksums(k, compositeRecord(), partRecords())
+			})
+			read := func(target string, hdr map[string]string) *httptest.ResponseRecorder {
+				return send(rw.handler(rw.env(nil), rw.alice), http.MethodGet, target, hdr)
 			}
 
 			It("sends a composite with the object's part count", func() {
-				rec := read(multipartChecksums(compositeRecord(), partRecords()), "/plain/k", map[string]string{"x-amz-checksum-mode": "enabled"})
+				rec := read("/plain/k", map[string]string{"x-amz-checksum-mode": "enabled"})
 				Expect(rec.Code).To(Equal(200))
 				Expect(checksumHeaders(rec.Header())).To(Equal(map[string]string{"x-amz-checksum-sha256": digestArmor + "-3", "x-amz-checksum-type": "COMPOSITE"}))
 			})
 			// main's rule (docs/differences.md, "A partNumber read shows its
 			// part's checksum bare").
 			It("sends a partNumber read's part checksum bare, typed by its flags", func() {
-				rec := read(multipartChecksums(compositeRecord(), partRecords()), "/plain/k?partNumber=2", map[string]string{"x-amz-checksum-mode": "enabled"})
+				rec := read("/plain/k?partNumber=2", map[string]string{"x-amz-checksum-mode": "enabled"})
 				Expect(rec.Code).To(Equal(200))
 				Expect(checksumHeaders(rec.Header())).To(Equal(map[string]string{"x-amz-checksum-sha256": partArmor(2), "x-amz-checksum-type": "COMPOSITE"}))
 				crc := map[int]*cksum.Cksum{2: {Type: cksum.CRC32, Digest: partDigest(2)[:4], Flags: cksum.FlagFullObject}}
-				rec = read(multipartChecksums(nil, crc), "/plain/k?partNumber=2", map[string]string{"x-amz-checksum-mode": "enabled"})
+				rw.setChecksums(k, nil, crc)
+				rec = read("/plain/k?partNumber=2", map[string]string{"x-amz-checksum-mode": "enabled"})
 				Expect(checksumHeaders(rec.Header())).To(Equal(map[string]string{"x-amz-checksum-crc32": "AgICAg==", "x-amz-checksum-type": "FULL_OBJECT"}))
-				rec = read(multipartChecksums(compositeRecord(), partRecords()), "/plain/k?partNumber=3", map[string]string{"x-amz-checksum-mode": "enabled"})
+				rw.setChecksums(k, compositeRecord(), partRecords())
+				rec = read("/plain/k?partNumber=3", map[string]string{"x-amz-checksum-mode": "enabled"})
 				Expect(checksumHeaders(rec.Header())).To(BeEmpty(), "a part head without a record, never the object's")
 			})
 			// RGWGetObjAttrs_ObjStore_S3::send_response
 			// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L4029-L4057 and
 			// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L4088-L4096 at v20.2.4).
 			It("renders GetObjectAttributes' Checksum and each part's checksum", func() {
-				rec := read(multipartChecksums(compositeRecord(), partRecords()), "/plain/k?attributes", map[string]string{"x-amz-object-attributes": "Checksum,ObjectParts"})
+				rec := read("/plain/k?attributes", map[string]string{"x-amz-object-attributes": "Checksum,ObjectParts"})
 				Expect(rec.Code).To(Equal(200))
-				size3 := strconv.FormatUint(goldenManifest("squid-multipart").ObjSize-16<<20, 10)
+				size3 := strconv.Itoa(partSizes[2])
 				Expect(rec.Body.String()).To(Equal(objectAttrsHead +
 					`<Checksum><ChecksumSHA256>` + digestArmor + `-3</ChecksumSHA256><ChecksumType>COMPOSITE</ChecksumType></Checksum>` +
 					`<ObjectParts><Part><PartNumber>1</PartNumber><Size>8388608</Size><ChecksumSHA256>` + partArmor(1) + `</ChecksumSHA256></Part>` +
@@ -265,7 +272,7 @@ var _ = Describe("checksums on reads", func() {
 			})
 		})
 
-		Context("GetObjectAttributes on "+rel.String(), func() {
+		Context("GetObjectAttributes on "+rel.String(), Label(rel.String()), func() {
 			BeforeEach(func(ctx SpecContext) { w = newWriteWorld(ctx, rel) })
 			attrs := func(key string) string {
 				GinkgoHelper()
@@ -329,7 +336,7 @@ var _ = Describe("checksums on reads", func() {
 			return id
 		}
 
-		DescribeTable("renders the upload's ChecksumAlgorithm and ChecksumType after the Owner, and each part's checksum, on Tentacle",
+		DescribeTable("renders the upload's ChecksumAlgorithm and ChecksumType after the Owner, and each part's checksum, on Tentacle", cephtest.On(denc.Tentacle),
 			func(ctx SpecContext, create []string, alg, typ, element, value string) {
 				w = newWriteWorld(ctx, denc.Tentacle)
 				id := upload(create)
@@ -343,7 +350,7 @@ var _ = Describe("checksums on reads", func() {
 			Entry("CRC32 created COMPOSITE", []string{"X-Amz-Checksum-Algorithm", "CRC32", "X-Amz-Checksum-Type", "COMPOSITE"},
 				"CRC32", "COMPOSITE", "ChecksumCRC32", helloCRC32),
 		)
-		It("renders a part's own checksum, and no algorithm, for an upload without a type on Tentacle", func(ctx SpecContext) {
+		It("renders a part's own checksum, and no algorithm, for an upload without a type on Tentacle", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 			w = newWriteWorld(ctx, denc.Tentacle)
 			id := upload(nil, "X-Amz-Checksum-Algorithm", "CRC32C")
 			part := "<ChecksumCRC32C>" + helloCRC32C + "</ChecksumCRC32C>"
@@ -357,7 +364,7 @@ var _ = Describe("checksums on reads", func() {
 		// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7593-L7633 at v20.2.4;
 		// docs/differences.md, "ListParts shows an encrypted upload's checksums
 		// only to a requester who could read its data").
-		DescribeTable("renders an encrypted upload's checksums only to a requester who could read its data, on Tentacle",
+		DescribeTable("renders an encrypted upload's checksums only to a requester who could read its data, on Tentacle", cephtest.On(denc.Tentacle),
 			func(ctx SpecContext, mode, origin string, hdr []string, shown bool) {
 				w = newWriteWorld(ctx, denc.Tentacle)
 				id := w.encryptedUpload(ctx, mode)
@@ -379,51 +386,10 @@ var _ = Describe("checksums on reads", func() {
 			Entry("SSE-KMS, SSE-C headers or not", "SSE-KMS", overTLS, sseCRequest(encryptedUploadKey()), false),
 			Entry("SSE-S3, whose key no requester holds", "AES256", "", nil, true),
 		)
-		It("renders no checksum on Squid, whose uploads and part records hold none", func(ctx SpecContext) {
+		It("renders no checksum on Squid, whose uploads and part records hold none", cephtest.On(denc.Squid), func(ctx SpecContext) {
 			w = newWriteWorld(ctx, denc.Squid)
 			id := upload([]string{"X-Amz-Checksum-Algorithm", "SHA256"}, "X-Amz-Checksum-Algorithm", "SHA256")
 			Expect(list(id)).To(Equal(listPartsDoc(id, "", helloPart(1, ""), helloPart(2, ""))))
 		})
 	})
-
-	// The op builds every checksum a read reports from a record
-	// cksum.DecodeAttr accepted; the handler still refuses to render one that
-	// is not well-formed, so no byte the store holds reaches a header raw.
-	DescribeTable("renders no read checksum it is handed that is not well-formed",
-		func(c *op.ReadChecksum) {
-			h := http.Header{}
-			s3.SetReadChecksumForTest(h, c)
-			Expect(h).To(BeEmpty())
-			Expect(s3.ObjectAttrsChecksumForTest(c)).To(Equal("<Checksum></Checksum>"))
-		},
-		Entry("nil", nil),
-		Entry("a CR and LF inside the armor, which encoding/base64 skips",
-			&op.ReadChecksum{Type: cksum.SHA256, Value: digestArmor[:20] + "\r\n" + digestArmor[20:], ChecksumType: cksum.FullObjectType}),
-		Entry("a NUL after the armor", &op.ReadChecksum{Type: cksum.SHA256, Value: digestArmor + "\x00", ChecksumType: cksum.FullObjectType}),
-		Entry("a header after the part count", &op.ReadChecksum{Type: cksum.SHA256, Value: digestArmor + "-2\r\nX-Injected: yes", ChecksumType: cksum.CompositeType}),
-		Entry("an empty part count", &op.ReadChecksum{Type: cksum.SHA256, Value: digestArmor + "-", ChecksumType: cksum.CompositeType}),
-		Entry("a digest shorter than the type's", &op.ReadChecksum{Type: cksum.SHA256, Value: "q6urqw==", ChecksumType: cksum.FullObjectType}),
-		Entry("the armor without its padding", &op.ReadChecksum{Type: cksum.SHA256, Value: strings.TrimRight(digestArmor, "="), ChecksumType: cksum.FullObjectType}),
-		Entry("type none", &op.ReadChecksum{Type: cksum.None, ChecksumType: cksum.FullObjectType}),
-		Entry("a type with no id", &op.ReadChecksum{Type: 9, Value: "q6urq6urq6urq6urq6urqw==", ChecksumType: cksum.FullObjectType}),
-		Entry("another checksum type", &op.ReadChecksum{Type: cksum.SHA256, Value: digestArmor, ChecksumType: "FULL_OBJECT\r\nX-Injected: yes"}),
-	)
-	It("renders a well-formed read checksum, a composite's part count included", func() {
-		c := &op.ReadChecksum{Type: cksum.SHA256, Value: digestArmor + "-10000", ChecksumType: cksum.CompositeType}
-		h := http.Header{}
-		s3.SetReadChecksumForTest(h, c)
-		Expect(checksumHeaders(h)).To(Equal(map[string]string{"x-amz-checksum-sha256": digestArmor + "-10000", "x-amz-checksum-type": "COMPOSITE"}))
-		Expect(s3.ObjectAttrsChecksumForTest(c)).To(Equal("<Checksum><ChecksumSHA256>" + digestArmor + "-10000</ChecksumSHA256><ChecksumType>COMPOSITE</ChecksumType></Checksum>"))
-	})
-	DescribeTable("renders a listed part's checksum only for a record Valid accepts",
-		func(c *cksum.Cksum, want string) {
-			Expect(s3.PartChecksumForTest(c)).To(Equal(want))
-		},
-		Entry("a SHA256", &cksum.Cksum{Type: cksum.SHA256, Digest: storedDigest()}, "<ChecksumSHA256>"+digestArmor+"</ChecksumSHA256>"),
-		Entry("a BLAKE3, whatever AWS defines", &cksum.Cksum{Type: cksum.BLAKE3, Digest: storedDigest()}, "<ChecksumBLAKE3>"+digestArmor+"</ChecksumBLAKE3>"),
-		Entry("nil", (*cksum.Cksum)(nil), ""),
-		Entry("type none", &cksum.Cksum{}, ""),
-		Entry("a digest shorter than the type's", &cksum.Cksum{Type: cksum.SHA256, Digest: storedDigest()[:4]}, ""),
-		Entry("a type with no id", &cksum.Cksum{Type: 9, Digest: storedDigest()[:16]}, ""),
-	)
 })

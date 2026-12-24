@@ -3,6 +3,7 @@
 package s3_test
 
 import (
+	"cmp"
 	"context"
 	"crypto/md5" //nolint:gosec // S3's ETag
 	"encoding/hex"
@@ -72,6 +73,24 @@ func lcEntries(s testStore) []rgwcls.LCEntry {
 	}
 	slices.SortFunc(entries, func(a, b rgwcls.LCEntry) int { return strings.Compare(a.Bucket, b.Bucket) })
 	return entries
+}
+
+// entriesOf is what the index lists of key in plain, its versions and delete
+// markers, the current one first.
+func (w *writeWorld) entriesOf(ctx context.Context, key string) []op.ObjectEntry {
+	GinkgoHelper()
+	res, err := w.store.ListObjects(ctx, w.bucket(ctx), op.ListObjectsParams{Prefix: key, MaxKeys: 1000, ListVersions: true})
+	Expect(err).NotTo(HaveOccurred())
+	return slices.DeleteFunc(res.Entries, func(e op.ObjectEntry) bool { return e.Key.Name != key })
+}
+
+// markerOf is the version of the delete marker that key in plain is at.
+func (w *writeWorld) markerOf(ctx context.Context, key string) string {
+	GinkgoHelper()
+	entries := w.entriesOf(ctx, key)
+	Expect(entries).NotTo(BeEmpty(), "%s has neither a version nor a marker", key)
+	Expect(entries[0]).To(SatisfyAll(HaveField("IsLatest", true), HaveField("DeleteMarker", true)))
+	return cmp.Or(entries[0].Key.Instance, meta.NullInstance)
 }
 
 // partSizes are what the parts of addMultipart's objects hold, the sizes of

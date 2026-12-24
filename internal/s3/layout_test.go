@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -19,40 +21,26 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/s3"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// layoutDoc is a layout document that writes chunks one at a time, as the
-// driver's writes its head and manifest, then each stripe's comma and entry.
-func layoutDoc(chunks []string) *opfakes.FakeLayoutDocument {
-	d := &opfakes.FakeLayoutDocument{}
-	d.LenReturns(int64(len(strings.Join(chunks, ""))))
-	d.WriteToCalls(func(out io.Writer) (int64, error) {
-		var n int64
-		for _, c := range chunks {
-			m, err := io.WriteString(out, c)
-			n += int64(m)
-			if err != nil {
-				return n, err
-			}
-		}
-		return n, nil
-	})
-	return d
+// layouts is a site's layout store, noting whose layouts it is asked for. Where
+// a spec sets doc or err, that is what it hands out in place of the layout.
+type layouts struct {
+	op.LayoutStore
+	asked []meta.ObjKey
+	doc   op.LayoutDocument
+	err   error
 }
 
-// layoutChunks is the writes of a document laying out stripes stripes, in the
-// shape the driver writes one.
-func layoutChunks(stripes int) []string {
-	const raw = `{"pool":"default.rgw.buckets.data","oid":"m1_k","loc":""}`
-	chunks := []string{`{"head":` + raw + `,"manifest":{"objs":[],"obj_size":4},"data_location":[`}
-	for i := range stripes {
-		if i > 0 {
-			chunks = append(chunks, ",")
-		}
-		chunks = append(chunks, `{"ofs":`+strconv.Itoa(i<<22)+`,"loc":`+raw+`,"loc_ofs":0,"loc_size":4194304}`)
+func (l *layouts) ObjectLayout(ctx context.Context, st *op.ObjectState) (op.LayoutDocument, error) {
+	l.asked = append(l.asked, st.Key)
+	if l.doc != nil || l.err != nil {
+		return l.doc, l.err
 	}
-	return append(chunks, "]}")
+	return l.LayoutStore.ObjectLayout(ctx, st)
 }
 
 // writeCounter counts the writes the response gets.
@@ -66,10 +54,21 @@ func (c *writeCounter) Write(p []byte) (int, error) {
 	return c.ResponseRecorder.Write(p)
 }
 
-var _ = Describe("the ?layout route", func() {
+// leaver is a client that goes away once the first bytes reach it.
+type leaver struct {
+	*httptest.ResponseRecorder
+	leave func()
+}
+
+func (c leaver) Write(p []byte) (int, error) {
+	c.leave()
+	return c.ResponseRecorder.Write(p)
+}
+
+var _ = Describe("the ?layout route", cephtest.CheckCluster, func() {
 	var (
 		w      *subresWorld
-		layout *opfakes.FakeLayoutStore
+		layout *layouts
 		// carol holds admin=read and neither owns plain nor holds a grant on it.
 		carol op.Identity
 	)
@@ -81,27 +80,59 @@ var _ = Describe("the ?layout route", func() {
 	identityOf := func(rec *op.UserRecord) op.Identity {
 		return op.Identity{User: &rec.Info, Owner: meta.UserOwner(rec.Info.UserID), OpMask: rec.Info.OpMask, Caps: rec.Info.Caps}
 	}
-	world := func(ctx context.Context, rel denc.Release) {
+	put := func(ctx context.Context, key meta.ObjKey, data string) {
 		GinkgoHelper()
-		w = newSubresWorld(ctx, rel)
-		if storeless.Current() {
-			return
-		}
+		_, err := w.store.PutObject(ctx, w.bucket(ctx), key, strings.NewReader(data), op.PutParams{
+			Size: int64(len(data)), Attrs: map[string][]byte{meta.AttrACL: encodeACL(acl.DefaultPolicy(meta.UserOwner(w.alice.Info.UserID), "Alice"))},
+		})
+		Expect(err).NotTo(HaveOccurred())
+	}
+	BeforeEach(func(ctx SpecContext) {
+		w = newSubresWorld(ctx, cephlink.Release())
 		carol = identityOf(w.store.AddUser(meta.UserInfo{
 			UserID: meta.UserID{ID: "carol"}, DisplayName: "Carol", OpMask: op.OpTypeAll, Caps: meta.Caps{"admin": meta.CapRead},
 		}))
-		layout = &opfakes.FakeLayoutStore{}
-		layout.ObjectLayoutReturns(layoutDoc(layoutChunks(1)), nil)
+		layout = &layouts{LayoutStore: ceph(w.store)}
 		w.env.Layout = layout
-		owner := meta.UserOwner(w.alice.Info.UserID)
-		for _, key := range []meta.ObjKey{{Name: "k"}, {Name: "k", Instance: "v1"}} {
-			_, err := w.store.PutObject(ctx, w.bucket(ctx), key, strings.NewReader("data"), op.PutParams{
-				Size: 4, Attrs: map[string][]byte{meta.AttrACL: encodeACL(acl.DefaultPolicy(owner, "Alice"))},
-			})
-			Expect(err).NotTo(HaveOccurred())
-		}
+		put(ctx, meta.ObjKey{Name: "k"}, "data")
+	})
+	// editHead changes the attrs of k's head past the gateway.
+	editHead := func(ctx context.Context, edit func(attrs map[string][]byte)) {
+		GinkgoHelper()
+		pool, ns, oid := ceph(w.store).Head(w.bucket(ctx), meta.ObjKey{Name: "k"})
+		ceph(w.store).Site.Edit(pool, ns, oid, func(o *cephstate.Object) { edit(o.Xattrs) })
 	}
-	BeforeEach(func(ctx SpecContext) { world(ctx, denc.Squid) })
+	editManifest := func(ctx context.Context, edit func(m *meta.Manifest)) {
+		GinkgoHelper()
+		editHead(ctx, func(attrs map[string][]byte) {
+			d := denc.NewDecoder(attrs[meta.AttrManifest])
+			m := meta.DecodeManifest(d)
+			Expect(d.Err()).NotTo(HaveOccurred())
+			edit(&m)
+			e := denc.NewEncoder()
+			m.Encode(e, cephlink.Release())
+			attrs[meta.AttrManifest] = e.Bytes()
+		})
+	}
+	// stretch makes k an object of stripes stripes, of which its head alone
+	// is there.
+	stretch := func(ctx context.Context, stripes uint64) {
+		GinkgoHelper()
+		put(ctx, meta.ObjKey{Name: "k"}, strings.Repeat("\x00", 4<<20))
+		editManifest(ctx, func(m *meta.Manifest) { m.ObjSize = stripes << 22 })
+	}
+	// document is k's layout as the store writes it.
+	document := func(ctx context.Context) string {
+		GinkgoHelper()
+		st, err := w.store.StatObject(ctx, w.bucket(ctx), meta.ObjKey{Name: "k"})
+		Expect(err).NotTo(HaveOccurred())
+		doc, err := ceph(w.store).ObjectLayout(ctx, st)
+		Expect(err).NotTo(HaveOccurred())
+		var out strings.Builder
+		_, err = doc.WriteTo(&out)
+		Expect(err).NotTo(HaveOccurred())
+		return out.String()
+	}
 	handler := func(id op.Identity) *s3.Handler { return s3.NewHandler(w.env, as(id), testConfig(s3.Config{})) }
 	send := func(id op.Identity, method, target string) *httptest.ResponseRecorder {
 		return serveReq(handler(id), method, target, nil)
@@ -113,15 +144,11 @@ var _ = Describe("the ?layout route", func() {
 		Expect(rec.Body.String()).To(ContainSubstring("<Code>" + code + "</Code>"))
 	}
 
-	It("binds get_obj_layout in every handler", storeless.Spec, func() {
-		Expect(s3.BoundRoutesForTest(newHandler(w.store, s3.AnonymousOnly{}, s3.Config{}))).To(ContainElement("object/get_obj_layout"))
-	})
-
 	DescribeTable("sends the document as it is, as application/json with its length, no Accept-Ranges, and its writes buffered",
-		func(ctx SpecContext, stripes int) {
-			chunks := layoutChunks(stripes)
-			want := strings.Join(chunks, "")
-			layout.ObjectLayoutReturns(layoutDoc(chunks), nil)
+		func(ctx SpecContext, prepare func(ctx context.Context), stripes int) {
+			prepare(ctx)
+			want := document(ctx)
+			Expect(strings.Count(want, `"loc_size":`)).To(Equal(stripes))
 			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/plain/k?layout", nil)
 			rec := &writeCounter{ResponseRecorder: httptest.NewRecorder()}
 			handler(carol).ServeHTTP(rec, req)
@@ -131,11 +158,11 @@ var _ = Describe("the ?layout route", func() {
 			Expect(rec.Header()).NotTo(HaveKey("Accept-Ranges"), "the buffering filter's length, not dump_content_length's")
 			Expect(exactHeader(rec.Header(), "x-amz-request-id")).NotTo(BeEmpty())
 			Expect(rec.Body.String()).To(Equal(want))
-			Expect(rec.writes).To(BeNumerically("<=", len(want)/4096+1), "%d chunks", len(chunks))
+			Expect(rec.writes).To(BeNumerically("<=", len(want)/4096+1), "%d stripes", stripes)
 		},
-		Entry("an object in its head, one stripe", 1),
-		Entry("an empty object, no stripes", 0),
-		Entry("a striped object whose entries run past the response's buffer", 4096),
+		Entry("an object in its head, one stripe", func(context.Context) {}, 1),
+		Entry("an empty object, no stripes", func(ctx context.Context) { put(ctx, meta.ObjKey{Name: "k"}, "") }, 0),
+		Entry("a striped object whose entries run past the response's buffer", func(ctx context.Context) { stretch(ctx, 4096) }, 4096),
 	)
 
 	It("observes the request as get_obj_layout with the document's bytes out", func(ctx SpecContext) {
@@ -147,34 +174,36 @@ var _ = Describe("the ?layout route", func() {
 		name, status, _, _, out := m.ObserveArgsForCall(0)
 		Expect(name).To(Equal("get_obj_layout"))
 		Expect(status).To(Equal(http.StatusOK))
-		Expect(out).To(Equal(int64(len(strings.Join(layoutChunks(1), "")))))
+		Expect(out).To(Equal(int64(len(document(ctx)))))
 	})
 
 	It("refuses the bucket's owner without admin=read with 403 AccessDenied, laying nothing out", func() {
 		expectRouteError(send(identityOf(w.alice), http.MethodGet, "/plain/k?layout"), http.StatusForbidden, "AccessDenied")
-		Expect(layout.ObjectLayoutCallCount()).To(BeZero())
+		Expect(layout.asked).To(BeEmpty())
 	})
 
 	DescribeTable("answers a missing object before the cap check, by who may list the bucket",
-		func(ctx SpecContext, rel denc.Release, marker string) {
-			world(ctx, rel)
+		func(marker string) {
 			rec := send(identityOf(w.alice), http.MethodGet, "/plain/nope?layout")
 			expectRouteError(rec, http.StatusNotFound, "NoSuchKey")
 			Expect(exactHeader(rec.Header(), "x-amz-delete-marker")).To(Equal(marker))
 			denied := send(carol, http.MethodGet, "/plain/nope?layout")
 			expectRouteError(denied, http.StatusForbidden, "AccessDenied")
 			Expect(denied.Header()).NotTo(haveHeaderAnyCase("x-amz-delete-marker"))
-			Expect(layout.ObjectLayoutCallCount()).To(BeZero())
+			Expect(layout.asked).To(BeEmpty())
 		},
-		Entry("on Squid, without x-amz-delete-marker", denc.Squid, ""),
-		Entry("on Tentacle, with x-amz-delete-marker: false, as read_permissions adds it", denc.Tentacle, "false"),
+		Entry("on Squid, without x-amz-delete-marker", cephtest.On(denc.Squid), ""),
+		Entry("on Tentacle, with x-amz-delete-marker: false, as read_permissions adds it", cephtest.On(denc.Tentacle), "false"),
 	)
 
-	It("lays out the version versionId names", func() {
+	It("lays out the version versionId names", func(ctx SpecContext) {
+		rec := w.bucket(ctx)
+		rec.Info.Flags |= meta.BucketVersioned
+		Expect(w.store.PutBucketInfo(ctx, rec)).To(Succeed())
+		put(ctx, meta.ObjKey{Name: "k", Instance: "v1"}, "data")
+		put(ctx, meta.ObjKey{Name: "k", Instance: "v2"}, "newer")
 		Expect(send(carol, http.MethodGet, "/plain/k?layout&versionId=v1").Code).To(Equal(http.StatusOK))
-		Expect(layout.ObjectLayoutCallCount()).To(Equal(1))
-		_, st := layout.ObjectLayoutArgsForCall(0)
-		Expect(st.Key).To(Equal(meta.ObjKey{Name: "k", Instance: "v1"}))
+		Expect(layout.asked).To(Equal([]meta.ObjKey{{Name: "k", Instance: "v1"}}))
 	})
 
 	It("serves HEAD ?layout as a HEAD of the object, which op_head has no ?layout branch to divert", func() {
@@ -183,40 +212,47 @@ var _ = Describe("the ?layout route", func() {
 		Expect(rec.Header().Get("Content-Length")).To(Equal("4"), "the object's length")
 		Expect(exactHeader(rec.Header(), "ETag")).NotTo(BeEmpty())
 		expectRouteError(send(carol, http.MethodHead, "/plain/k?layout"), http.StatusForbidden, "AccessDenied")
-		Expect(layout.ObjectLayoutCallCount()).To(BeZero())
+		Expect(layout.asked).To(BeEmpty())
 	})
 
 	DescribeTable("answers a layout that fails as its error, sending nothing of the document",
-		func(err error, status int, code string) {
-			layout.ObjectLayoutReturns(nil, err)
+		func(ctx SpecContext, fail func(ctx context.Context), status int, code string) {
+			fail(ctx)
 			rec := send(carol, http.MethodGet, "/plain/k?layout")
 			expectRouteError(rec, status, code)
-			Expect(layout.ObjectLayoutCallCount()).To(Equal(1), "the layout's own error")
+			Expect(layout.asked).To(HaveLen(1), "the layout's own error")
 			Expect(rec.Body.String()).NotTo(ContainSubstring(`"head"`))
 		},
-		Entry("an object without a manifest", fmt.Errorf("%w: plain/k has no manifest to lay out", op.ErrInternalError),
-			http.StatusInternalServerError, "InternalError"),
-		Entry("a manifest walk that stops moving", fmt.Errorf("%w: walking the manifest of plain/k: %w", op.ErrUnknown, denc.ErrMalformed),
-			http.StatusInternalServerError, "UnknownError"),
-		Entry("a store that keeps no RADOS objects", fmt.Errorf("%w: laying out k", op.ErrNotImplemented),
-			http.StatusNotImplemented, "NotImplemented"),
+		Entry("an object without a manifest", func(ctx context.Context) {
+			editHead(ctx, func(attrs map[string][]byte) { delete(attrs, meta.AttrManifest) })
+		}, http.StatusInternalServerError, "InternalError"),
+		Entry("a manifest walk that stops moving", func(ctx context.Context) {
+			editManifest(ctx, func(m *meta.Manifest) {
+				m.ObjSize, m.MaxHeadSize = 8, 4
+				m.Rules = map[uint64]meta.ManifestRule{0: {StartOfs: 4}}
+			})
+		}, http.StatusInternalServerError, "UnknownError"),
+		Entry("a store that keeps no RADOS objects", func(context.Context) {
+			layout.err = fmt.Errorf("%w: laying out k", op.ErrNotImplemented)
+		}, http.StatusNotImplemented, "NotImplemented"),
 	)
 
 	It("ends the connection when the document fails after its header, never ending a 200 as if whole", func(ctx SpecContext) {
 		logs := captureLog()
-		chunks := layoutChunks(1)
-		d := layoutDoc(chunks)
+		whole := document(ctx)
+		d := &opfakes.FakeLayoutDocument{}
+		d.LenReturns(int64(len(whole)))
 		d.WriteToCalls(func(out io.Writer) (int64, error) {
-			n, err := io.WriteString(out, chunks[0])
+			n, err := io.WriteString(out, whole[:len(whole)/2])
 			Expect(err).NotTo(HaveOccurred())
 			return int64(n), fmt.Errorf("%w: walking the manifest of plain/k", op.ErrUnknown)
 		})
-		layout.ObjectLayoutReturns(d, nil)
+		layout.doc = d
 		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/plain/k?layout", nil)
 		rec := httptest.NewRecorder()
 		Expect(func() { handler(carol).ServeHTTP(rec, req) }).To(PanicWith(http.ErrAbortHandler))
 		Expect(rec.Code).To(Equal(http.StatusOK))
-		Expect(rec.Header().Get("Content-Length")).To(Equal(strconv.Itoa(len(strings.Join(chunks, "")))))
+		Expect(rec.Header().Get("Content-Length")).To(Equal(strconv.Itoa(len(whole))))
 		Expect(rec.Body.String()).NotTo(ContainSubstring("<Error>"), "no error document after the header")
 		Expect(logs.String()).To(ContainSubstring(`"level":"WARN"`))
 		Expect(logs.String()).To(ContainSubstring("failed after the response started"))
@@ -226,14 +262,9 @@ var _ = Describe("the ?layout route", func() {
 		logs := captureLogAt(slog.LevelDebug)
 		reqCtx, cancel := context.WithCancel(ctx)
 		DeferCleanup(cancel)
-		d := layoutDoc(layoutChunks(1))
-		d.WriteToCalls(func(io.Writer) (int64, error) {
-			cancel()
-			return 0, fmt.Errorf("laying out plain/k: %w", reqCtx.Err())
-		})
-		layout.ObjectLayoutReturns(d, nil)
+		stretch(ctx, 2*4096) // the store looks at the context every 4096 stripes
 		req := httptest.NewRequestWithContext(reqCtx, http.MethodGet, "/plain/k?layout", nil)
-		rec := httptest.NewRecorder()
+		rec := leaver{ResponseRecorder: httptest.NewRecorder(), leave: cancel}
 		Expect(func() { handler(carol).ServeHTTP(rec, req) }).To(PanicWith(http.ErrAbortHandler))
 		Expect(rec.Code).To(Equal(http.StatusOK))
 		Expect(logs.String()).To(ContainSubstring("client went away"))

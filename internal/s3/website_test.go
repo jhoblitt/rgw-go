@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -13,11 +15,11 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // readCalls is a request body that counts the calls made to its Read.
@@ -61,9 +63,9 @@ func rulesDoc(n int) string {
 		`<RoutingRules>` + strings.Repeat(rule, n) + `</RoutingRules></WebsiteConfiguration>`
 }
 
-var _ = Describe("bucket website routes", func() {
+var _ = Describe("bucket website routes", cephtest.CheckCluster, func() {
 	var w *subresWorld
-	BeforeEach(func(ctx SpecContext) { w = newSubresWorld(ctx, denc.Squid) })
+	BeforeEach(func(ctx SpecContext) { w = newSubresWorld(ctx, cephlink.Release()) })
 
 	// options sets the options the requests read, with the website API on
 	// unless kv says otherwise.
@@ -100,12 +102,6 @@ var _ = Describe("bucket website routes", func() {
 		Expect(rec.Code).To(Equal(status), rec.Body.String())
 		Expect(rec.Body.String()).To(ContainSubstring("<Code>"+code+"</Code><Message>"+message+"</Message>"), rec.Body.String())
 	}
-
-	It("binds the three routes in every handler", storeless.Spec, func() {
-		h := newHandler(w.store, s3.AnonymousOnly{}, s3.Config{})
-		Expect(s3.BoundRoutesForTest(h)).To(ContainElements(
-			"bucket/get_bucket_website", "bucket/set_bucket_website", "bucket/delete_bucket_website"))
-	})
 
 	DescribeTable("with rgw_enable_static_website off answer 405 MethodNotAllowed naming no bucket, as radosgw answers a request it finds no op for, and read, write and log nothing",
 		func(ctx SpecContext, method, option string) {

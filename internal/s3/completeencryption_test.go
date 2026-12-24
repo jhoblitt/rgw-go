@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -11,6 +13,8 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // completeEchoHeaders are the encryption headers a completion echoes, which a
@@ -30,19 +34,18 @@ var completeEchoHeaders = []string{sseHeaderName, sseKMSKeyHeader, sseCAlgorithm
 // rgw-go encrypts nothing, so it refuses a completion that asks for
 // encryption 501, once the requester is authorized and before anything is
 // completed (docs/differences.md).
-var _ = Describe("a CompleteMultipartUpload that asks for encryption", func() {
+var _ = Describe("a CompleteMultipartUpload that asks for encryption", cephtest.CheckCluster, func() {
 	DescribeTable("is refused 501 for an upload without a crypt mode on both releases, completing nothing and echoing nothing",
 		func(ctx SpecContext, query string, hdr []string) {
-			for _, rel := range sseReleases {
-				w := newWriteWorld(ctx, rel)
-				id := plainUploadWithPart(w)
-				rec := completePlain(w, op.RouteUnknown, id, query, hdr...)
-				expectError(rec, 501, "NotImplemented")
-				for _, name := range completeEchoHeaders {
-					Expect(rec.Header()).NotTo(haveHeaderAnyCase(name), "release %d", rel)
-				}
-				expectNotCompleted(ctx, w, id, rel)
+			rel := cephlink.Release()
+			w := newWriteWorld(ctx, rel)
+			id := plainUploadWithPart(w)
+			rec := completePlain(w, op.RouteUnknown, id, query, hdr...)
+			expectError(rec, 501, "NotImplemented")
+			for _, name := range completeEchoHeaders {
+				Expect(rec.Header()).NotTo(haveHeaderAnyCase(name), "release %d", rel)
 			}
+			expectNotCompleted(ctx, w, id, rel)
 		},
 		Entry("SSE-S3", "", []string{sseHeaderName, "AES256"}),
 		Entry("SSE-KMS", "", []string{sseHeaderName, "aws:kms", sseKMSKeyHeader, "key"}),
@@ -66,81 +69,77 @@ var _ = Describe("a CompleteMultipartUpload that asks for encryption", func() {
 	)
 
 	It("completes an upload without a crypt mode whose request names no encryption, or names it under another meta prefix, on both releases", func(ctx SpecContext) {
-		for _, rel := range sseReleases {
-			for _, prefix := range append([]string{""}, otherPrefixes...) {
-				w := newWriteWorld(ctx, rel)
-				id := plainUploadWithPart(w)
-				var hdr []string
-				if prefix != "" {
-					hdr = []string{prefix + "Server-Side-Encryption", "AES256", prefix + "Server-Side-Encryption-Customer-Key", "a2V5"}
-				}
-				rec := completePlain(w, op.RouteUnknown, id, "", hdr...)
-				Expect(rec.Code).To(Equal(200), "release %d, prefix %q: %s", rel, prefix, rec.Body.String())
-				Expect(w.stat(ctx, "k").Attrs).NotTo(HaveKey(meta.AttrCryptMode), "release %d, prefix %q", rel, prefix)
+		rel := cephlink.Release()
+		for _, prefix := range append([]string{""}, otherPrefixes...) {
+			w := newWriteWorld(ctx, rel)
+			id := plainUploadWithPart(w)
+			var hdr []string
+			if prefix != "" {
+				hdr = []string{prefix + "Server-Side-Encryption", "AES256", prefix + "Server-Side-Encryption-Customer-Key", "a2V5"}
 			}
+			rec := completePlain(w, op.RouteUnknown, id, "", hdr...)
+			Expect(rec.Code).To(Equal(200), "release %d, prefix %q: %s", rel, prefix, rec.Body.String())
+			Expect(w.stat(ctx, "k").Attrs).NotTo(HaveKey(meta.AttrCryptMode), "release %d, prefix %q", rel, prefix)
 		}
 	})
 
 	It("answers 403 without the header and 501 with a value under a Null Deny on each key the release sets, and 403 for a query parameter the policy does not read, on every route", func(ctx SpecContext) {
 		routes := map[string]op.AuthRoute{"unknown": op.RouteUnknown, "SigV4Header": op.RouteSigV4Header, "SigV4Query": op.RouteSigV4Query}
-		for _, rel := range sseReleases {
-			keys := map[string]string{
-				"s3:x-amz-server-side-encryption":                sseHeaderName,
-				"s3:x-amz-server-side-encryption-aws-kms-key-id": sseKMSKeyHeader,
-			}
-			if rel >= denc.Tentacle {
-				keys["s3:x-amz-server-side-encryption-customer-algorithm"] = sseCAlgorithmHeader
-			}
-			for key, header := range keys {
-				for name, route := range routes {
-					w := newWriteWorld(ctx, rel)
-					id := plainUploadWithPart(w)
-					w.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: []byte(`{"Version":"2012-10-17","Statement":[{"Effect":"Deny",` +
-						`"Principal":{"AWS":["arn:aws:iam:::user/alice"]},"Action":["s3:PutObject"],"Resource":["arn:aws:s3:::plain/*"],` +
-						`"Condition":{"Null":{"` + key + `":"true"}}}]}`)})
-					none := completePlain(w, route, id, "")
-					Expect(none.Code).To(Equal(403), "release %d, %s, %s, no header: %s", rel, key, name, none.Body.String())
-					valued := completePlain(w, route, id, "", header, "AES256")
-					Expect(valued.Code).To(Equal(501), "release %d, %s, %s, a value: %s", rel, key, name, valued.Body.String())
-					Expect(valued.Body.String()).To(ContainSubstring("<Code>NotImplemented</Code>"), "release %d, %s, %s", rel, key, name)
-					query := completePlain(w, route, id, strings.ToLower(header)+"=AES256")
-					Expect(query.Code).To(Equal(403), "release %d, %s, %s, a query parameter: %s", rel, key, name, query.Body.String())
-					expectNotCompleted(ctx, w, id, rel)
-				}
-			}
+		rel := cephlink.Release()
+		keys := map[string]string{
+			"s3:x-amz-server-side-encryption":                sseHeaderName,
+			"s3:x-amz-server-side-encryption-aws-kms-key-id": sseKMSKeyHeader,
 		}
-	})
-
-	It("refuses the completion of an SSE-C upload radosgw began, its key named, with or without a checksum, on both releases", func(ctx SpecContext) {
-		for _, rel := range sseReleases {
-			for _, uc := range []op.UploadChecksum{{}, cryptSHA256Upload} {
+		if rel >= denc.Tentacle {
+			keys["s3:x-amz-server-side-encryption-customer-algorithm"] = sseCAlgorithmHeader
+		}
+		for key, header := range keys {
+			for name, route := range routes {
 				w := newWriteWorld(ctx, rel)
-				id := w.beganEncryptedWith(ctx, "SSE-C-AES256", uc)
-				up, err := w.upload(ctx, "k", id)
-				Expect(err).NotTo(HaveOccurred())
-				p := op.PutParams{Size: 1}
-				if uc.Type != cksum.None {
-					p.Checksum = &op.ChecksumRequest{Type: uc.Type, Flags: uc.Flags}
-				}
-				_, err = w.store.PutPart(ctx, up, 1, strings.NewReader("x"), p)
-				Expect(err).NotTo(HaveOccurred())
-				rec := completePlain(w, op.RouteUnknown, id, "", sseCRequest(encryptedUploadKey())...)
-				expectError(rec, 501, "NotImplemented")
-				for _, name := range completeEchoHeaders {
-					Expect(rec.Header()).NotTo(haveHeaderAnyCase(name), "release %d", rel)
-				}
+				id := plainUploadWithPart(w)
+				w.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: []byte(`{"Version":"2012-10-17","Statement":[{"Effect":"Deny",` +
+					`"Principal":{"AWS":["arn:aws:iam:::user/alice"]},"Action":["s3:PutObject"],"Resource":["arn:aws:s3:::plain/*"],` +
+					`"Condition":{"Null":{"` + key + `":"true"}}}]}`)})
+				none := completePlain(w, route, id, "")
+				Expect(none.Code).To(Equal(403), "release %d, %s, %s, no header: %s", rel, key, name, none.Body.String())
+				valued := completePlain(w, route, id, "", header, "AES256")
+				Expect(valued.Code).To(Equal(501), "release %d, %s, %s, a value: %s", rel, key, name, valued.Body.String())
+				Expect(valued.Body.String()).To(ContainSubstring("<Code>NotImplemented</Code>"), "release %d, %s, %s", rel, key, name)
+				query := completePlain(w, route, id, strings.ToLower(header)+"=AES256")
+				Expect(query.Code).To(Equal(403), "release %d, %s, %s, a query parameter: %s", rel, key, name, query.Body.String())
 				expectNotCompleted(ctx, w, id, rel)
 			}
 		}
 	})
 
-	It("answers a requester the bucket refuses 403 before it refuses the encryption", func(ctx SpecContext) {
-		for _, rel := range sseReleases {
+	It("refuses the completion of an SSE-C upload radosgw began, its key named, with or without a checksum, on both releases", func(ctx SpecContext) {
+		rel := cephlink.Release()
+		for _, uc := range []op.UploadChecksum{{}, cryptSHA256Upload} {
 			w := newWriteWorld(ctx, rel)
-			id := plainUploadWithPart(w)
-			rec := w.sendAll(w.bob, http.MethodPost, overTLS+"/plain/k?uploadId="+id, completion(md5Hex("x")), sseHeaderName, "AES256")
-			expectError(rec, 403, "AccessDenied")
+			id := w.beganEncryptedWith(ctx, "SSE-C-AES256", uc)
+			up, err := w.upload(ctx, "k", id)
+			Expect(err).NotTo(HaveOccurred())
+			p := op.PutParams{Size: 1}
+			if uc.Type != cksum.None {
+				p.Checksum = &op.ChecksumRequest{Type: uc.Type, Flags: uc.Flags}
+			}
+			_, err = w.store.PutPart(ctx, up, 1, strings.NewReader("x"), p)
+			Expect(err).NotTo(HaveOccurred())
+			rec := completePlain(w, op.RouteUnknown, id, "", sseCRequest(encryptedUploadKey())...)
+			expectError(rec, 501, "NotImplemented")
+			for _, name := range completeEchoHeaders {
+				Expect(rec.Header()).NotTo(haveHeaderAnyCase(name), "release %d", rel)
+			}
 			expectNotCompleted(ctx, w, id, rel)
 		}
+	})
+
+	It("answers a requester the bucket refuses 403 before it refuses the encryption", func(ctx SpecContext) {
+		rel := cephlink.Release()
+		w := newWriteWorld(ctx, rel)
+		id := plainUploadWithPart(w)
+		rec := w.sendAll(w.bob, http.MethodPost, overTLS+"/plain/k?uploadId="+id, completion(md5Hex("x")), sseHeaderName, "AES256")
+		expectError(rec, 403, "AccessDenied")
+		expectNotCompleted(ctx, w, id, rel)
 	})
 })

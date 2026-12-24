@@ -19,6 +19,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/jhoblitt/rgw-go/internal/cksum"
 	"github.com/jhoblitt/rgw-go/internal/cors"
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
@@ -452,5 +453,153 @@ var _ = Describe("SetPreflightHeaders", func() {
 		rec := httptest.NewRecorder()
 		s3.SetPreflightHeaders(rec, &op.OptionsCORS{Origin: "https://example.org", Method: http.MethodGet})
 		Expect(rec.Header()).To(BeEmpty())
+	})
+})
+
+var _ = Describe("bucket encryption configuration routes", func() {
+	It("binds the three routes in every handler", storeless.Spec, func() {
+		h := newHandler(nil, s3.AnonymousOnly{}, s3.Config{})
+		Expect(s3.BoundRoutesForTest(h)).To(ContainElements("bucket/get_bucket_encryption",
+			"bucket/put_bucket_encryption", "bucket/delete_bucket_encryption"))
+	})
+})
+
+var _ = Describe("the ?layout route", func() {
+	It("binds get_obj_layout in every handler", storeless.Spec, func() {
+		h := newHandler(nil, s3.AnonymousOnly{}, s3.Config{})
+		Expect(s3.BoundRoutesForTest(h)).To(ContainElement("object/get_obj_layout"))
+	})
+})
+
+var _ = Describe("bucket lifecycle routes", func() {
+	It("binds the three routes in every handler", storeless.Spec, func() {
+		h := newHandler(nil, s3.AnonymousOnly{}, s3.Config{})
+		Expect(s3.BoundRoutesForTest(h)).To(ContainElements("bucket/get_lifecycle", "bucket/put_lifecycle", "bucket/delete_lifecycle"))
+	})
+})
+
+var _ = Describe("object retention and legal hold routes", func() {
+	It("binds the four routes in every handler", storeless.Spec, func() {
+		h := newHandler(nil, s3.AnonymousOnly{}, s3.Config{})
+		Expect(s3.BoundRoutesForTest(h)).To(ContainElements("object/put_obj_retention", "object/get_obj_retention",
+			"object/put_obj_legal_hold", "object/get_obj_legal_hold"))
+	})
+})
+
+var _ = Describe("bucket website routes", func() {
+	It("binds the three routes in every handler", storeless.Spec, func() {
+		h := newHandler(nil, s3.AnonymousOnly{}, s3.Config{})
+		Expect(s3.BoundRoutesForTest(h)).To(ContainElements(
+			"bucket/get_bucket_website", "bucket/set_bucket_website", "bucket/delete_bucket_website"))
+	})
+})
+
+var _ = Describe("checksums on writes", func() {
+	It("answers no checksum header for a type AWS does not define, as radosgw's aws() check sends none", storeless.Spec, func() {
+		h := http.Header{}
+		s3.SetChecksumHeadersForTest(h, &cksum.Cksum{Type: cksum.BLAKE3, Digest: make([]byte, 32)})
+		Expect(h).To(BeEmpty())
+		s3.SetChecksumHeadersForTest(h, nil)
+		Expect(h).To(BeEmpty())
+	})
+	It("answers no CopyPartResult checksum for a type AWS does not define, which the document has no element for", storeless.Spec, func() {
+		Expect(s3.CopyPartChecksumForTest(&cksum.Cksum{Type: cksum.BLAKE3, Digest: make([]byte, 32)})).To(BeFalse())
+		Expect(s3.CopyPartChecksumForTest(nil)).To(BeFalse())
+		Expect(s3.CopyPartChecksumForTest(&cksum.Cksum{Type: cksum.SHA1, Digest: make([]byte, 20)})).To(BeTrue())
+	})
+})
+
+var _ = Describe("checksums on reads", func() {
+	// The op builds every checksum a read reports from a record
+	// cksum.DecodeAttr accepted; the handler still refuses to render one that
+	// is not well-formed, so no byte the store holds reaches a header raw.
+	DescribeTable("renders no read checksum it is handed that is not well-formed", storeless.Spec,
+		func(c *op.ReadChecksum) {
+			h := http.Header{}
+			s3.SetReadChecksumForTest(h, c)
+			Expect(h).To(BeEmpty())
+			Expect(s3.ObjectAttrsChecksumForTest(c)).To(Equal("<Checksum></Checksum>"))
+		},
+		Entry("nil", nil),
+		Entry("a CR and LF inside the armor, which encoding/base64 skips",
+			&op.ReadChecksum{Type: cksum.SHA256, Value: digestArmor[:20] + "\r\n" + digestArmor[20:], ChecksumType: cksum.FullObjectType}),
+		Entry("a NUL after the armor", &op.ReadChecksum{Type: cksum.SHA256, Value: digestArmor + "\x00", ChecksumType: cksum.FullObjectType}),
+		Entry("a header after the part count", &op.ReadChecksum{Type: cksum.SHA256, Value: digestArmor + "-2\r\nX-Injected: yes", ChecksumType: cksum.CompositeType}),
+		Entry("an empty part count", &op.ReadChecksum{Type: cksum.SHA256, Value: digestArmor + "-", ChecksumType: cksum.CompositeType}),
+		Entry("a digest shorter than the type's", &op.ReadChecksum{Type: cksum.SHA256, Value: "q6urqw==", ChecksumType: cksum.FullObjectType}),
+		Entry("the armor without its padding", &op.ReadChecksum{Type: cksum.SHA256, Value: strings.TrimRight(digestArmor, "="), ChecksumType: cksum.FullObjectType}),
+		Entry("type none", &op.ReadChecksum{Type: cksum.None, ChecksumType: cksum.FullObjectType}),
+		Entry("a type with no id", &op.ReadChecksum{Type: 9, Value: "q6urq6urq6urq6urq6urqw==", ChecksumType: cksum.FullObjectType}),
+		Entry("another checksum type", &op.ReadChecksum{Type: cksum.SHA256, Value: digestArmor, ChecksumType: "FULL_OBJECT\r\nX-Injected: yes"}),
+	)
+	It("renders a well-formed read checksum, a composite's part count included", storeless.Spec, func() {
+		c := &op.ReadChecksum{Type: cksum.SHA256, Value: digestArmor + "-10000", ChecksumType: cksum.CompositeType}
+		h := http.Header{}
+		s3.SetReadChecksumForTest(h, c)
+		Expect(checksumHeaders(h)).To(Equal(map[string]string{"x-amz-checksum-sha256": digestArmor + "-10000", "x-amz-checksum-type": "COMPOSITE"}))
+		Expect(s3.ObjectAttrsChecksumForTest(c)).To(Equal("<Checksum><ChecksumSHA256>" + digestArmor + "-10000</ChecksumSHA256><ChecksumType>COMPOSITE</ChecksumType></Checksum>"))
+	})
+	DescribeTable("renders a listed part's checksum only for a record Valid accepts", storeless.Spec,
+		func(c *cksum.Cksum, want string) {
+			Expect(s3.PartChecksumForTest(c)).To(Equal(want))
+		},
+		Entry("a SHA256", &cksum.Cksum{Type: cksum.SHA256, Digest: storedDigest()}, "<ChecksumSHA256>"+digestArmor+"</ChecksumSHA256>"),
+		Entry("a BLAKE3, whatever AWS defines", &cksum.Cksum{Type: cksum.BLAKE3, Digest: storedDigest()}, "<ChecksumBLAKE3>"+digestArmor+"</ChecksumBLAKE3>"),
+		Entry("nil", (*cksum.Cksum)(nil), ""),
+		Entry("type none", &cksum.Cksum{}, ""),
+		Entry("a digest shorter than the type's", &cksum.Cksum{Type: cksum.SHA256, Digest: storedDigest()[:4]}, ""),
+		Entry("a type with no id", &cksum.Cksum{Type: 9, Digest: storedDigest()[:16]}, ""),
+	)
+})
+
+var _ = Describe("deleteResultElement", func() {
+	DescribeTable("renders send_partial_response's elements", storeless.Spec,
+		func(res op.DeleteResult, quiet bool, want string) {
+			Expect(s3.DeleteResultElementForTest(res, quiet)).To(Equal(want))
+		},
+		Entry("a plain delete", op.DeleteResult{Key: meta.ObjKey{Name: "k"}}, false, "<Deleted><Key>k</Key></Deleted>"),
+		Entry("a versioned delete without a versionId that created a marker",
+			op.DeleteResult{Key: meta.ObjKey{Name: "key"}, DeleteMarker: true, MarkerVersionID: "mv1"}, false,
+			"<Deleted><Key>key</Key><DeleteMarker>true</DeleteMarker><DeleteMarkerVersionId>mv1</DeleteMarkerVersionId></Deleted>"),
+		Entry("a delete of one version names it",
+			op.DeleteResult{Key: meta.ObjKey{Name: "key", Instance: "v7"}}, false,
+			"<Deleted><Key>key</Key><VersionId>v7</VersionId></Deleted>"),
+		Entry("quiet hides a success", op.DeleteResult{Key: meta.ObjKey{Name: "k"}}, true, ""),
+		Entry("quiet still reports a failure, with its empty VersionId",
+			op.DeleteResult{Key: meta.ObjKey{Name: "k"}, Err: op.ErrAccessDenied}, true,
+			"<Error><Key>k</Key><VersionId></VersionId><Code>AccessDenied</Code><Message>AccessDenied</Message></Error>"),
+		Entry("a failure names the key's version",
+			op.DeleteResult{Key: meta.ObjKey{Name: "k", Instance: "v1"}, Err: op.ErrPreconditionFailed}, false,
+			"<Error><Key>k</Key><VersionId>v1</VersionId><Code>PreconditionFailed</Code><Message>PreconditionFailed</Message></Error>"),
+		Entry("names are escaped as xml_stream_escaper escapes them",
+			op.DeleteResult{Key: meta.ObjKey{Name: "a&b<c>\"d'e\x01"}}, false,
+			"<Deleted><Key>a&amp;b&lt;c&gt;&quot;d&apos;e&#x01;</Key></Deleted>"),
+	)
+})
+
+var _ = Describe("parseDelete", func() {
+	DescribeTable("fails a document as each release's execute answers it", storeless.Spec,
+		func(body string, squid, tentacle error, tentacleMsg string) {
+			_, _, err := s3.ParseDeleteForTest([]byte(body), denc.Squid)
+			Expect(err).To(MatchError(squid), "-EINVAL, rgw_op.cc:7025-7039 at v19.2.6")
+			Expect(op.AsError(err).Message).To(BeEmpty())
+			_, _, err = s3.ParseDeleteForTest([]byte(body), denc.Tentacle)
+			Expect(err).To(MatchError(tentacle))
+			Expect(op.AsError(err).Message).To(Equal(tentacleMsg), "v20.2.4 rgw_op.cc:7935-7946")
+		},
+		Entry("a document that does not parse", "<Delete>", op.ErrInvalidArgument, op.ErrMalformedXML, "Failed to parse xml input"),
+		Entry("an Object without a Key", "<Delete><Object/></Delete>", op.ErrInvalidArgument, op.ErrMalformedXML, "Failed to parse xml input"),
+		Entry("a root other than Delete", "<Remove/>", op.ErrInvalidArgument, op.ErrMalformedXML, "Missing require element Delete"),
+	)
+	It("reads the entries, their conditions and Quiet", storeless.Spec, func() {
+		entries, quiet, err := s3.ParseDeleteForTest([]byte("<Delete><Quiet>true</Quiet><Object><Key>k</Key><VersionId>v</VersionId>"+
+			"<ETag>e</ETag><Size>5</Size><LastModifiedTime>Mon, 28 Sep 2026 12:00:00 GMT</LastModifiedTime></Object></Delete>"), denc.Squid)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(quiet).To(BeTrue())
+		Expect(entries).To(HaveLen(1))
+		Expect(entries[0].Key).To(Equal(meta.ObjKey{Name: "k", Instance: "v"}))
+		Expect(entries[0].IfMatch).To(HaveValue(Equal("e")))
+		Expect(entries[0].IfMatchSize).To(HaveValue(BeEquivalentTo(5)))
+		Expect(entries[0].IfMatchLastModified).To(Equal(writeMtime))
 	})
 })

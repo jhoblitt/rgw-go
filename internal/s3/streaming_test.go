@@ -1,8 +1,9 @@
+//go:build integration
+
 package s3_test
 
 import (
 	"bytes"
-	"context"
 	"io"
 	"net/http"
 	"sync"
@@ -11,45 +12,24 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
-	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// blockingDeletes is an object store whose DeleteObject of key waits until
-// release is closed.
-type blockingDeletes struct {
-	op.ObjectStore
-	key     string
-	release <-chan struct{}
-}
-
-func (b blockingDeletes) DeleteObject(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, p op.DeleteParams) (*op.DeleteObjectResult, error) {
-	if key.Name == b.key {
-		select {
-		case <-b.release:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	return b.ObjectStore.DeleteObject(ctx, rec, key, p)
-}
-
-var _ = Describe("streamed responses", func() {
+var _ = Describe("streamed responses", cephtest.CheckCluster, func() {
 	var w *writeWorld
-	BeforeEach(func(ctx SpecContext) { w = newWriteWorld(ctx, denc.Squid) })
+	BeforeEach(func(ctx SpecContext) { w = newWriteWorld(ctx, cephlink.Release()) })
 
 	It("streams DeleteObjects chunked, the open tag first and each element as its key completes", func(ctx SpecContext) {
 		w.put(ctx, "a", "x", nil)
 		w.put(ctx, "b", "y", nil)
-		release := make(chan struct{})
-		var once sync.Once
-		unblock := func() { once.Do(func() { close(release) }) }
-		DeferCleanup(unblock)
-		w.env.Objects = blockingDeletes{ObjectStore: w.store, key: "b", release: release}
+		site := ceph(w.store).Site
+		removal := site.On(cephtap.Writes, site.At(ceph(w.store).Head(w.bucket(ctx), meta.ObjKey{Name: "b"}))).Hold()
 		w.conf["rgw_multi_obj_del_max_aio"] = "1"
 		srv := serveWorld(w)
+		DeferCleanup(removal.Open) // a held delete would hold the server's Close
 		resp := doRequest(ctx, srv, http.MethodPost, "/plain?delete", deleteDoc("<Key>a</Key>", "<Key>b</Key>"))
 		DeferCleanup(resp.Body.Close)
 		Expect(resp.StatusCode).To(Equal(200))
@@ -80,12 +60,13 @@ var _ = Describe("streamed responses", func() {
 			defer mu.Unlock()
 			return got.String()
 		}
+		held := removal.Next(ctx)
 		opened := deleteResultOpen + "<Deleted><Key>a</Key></Deleted>"
 		Eventually(read).WithTimeout(5*time.Second).WithPolling(10*time.Millisecond).Should(Equal(opened),
 			"a's element arrives while b's delete is still blocked")
 		Consistently(read).WithTimeout(50*time.Millisecond).WithPolling(10*time.Millisecond).Should(Equal(opened),
 			"nothing more until b completes")
-		unblock()
+		held.Send()
 		Eventually(read).WithTimeout(5 * time.Second).WithPolling(10 * time.Millisecond).Should(Equal(opened + "<Deleted><Key>b</Key></Deleted></DeleteResult>"))
 		Eventually(done).WithTimeout(5 * time.Second).Should(BeClosed())
 	})
@@ -129,29 +110,4 @@ var _ = Describe("streamed responses", func() {
 		Expect(resp.ContentLength).To(BeEquivalentTo(len(b)))
 		Expect(string(b)).To(ContainSubstring("<Code>NoSuchKey</Code>"))
 	})
-})
-
-var _ = Describe("deleteResultElement", func() {
-	DescribeTable("renders send_partial_response's elements",
-		func(res op.DeleteResult, quiet bool, want string) {
-			Expect(s3.DeleteResultElementForTest(res, quiet)).To(Equal(want))
-		},
-		Entry("a plain delete", op.DeleteResult{Key: meta.ObjKey{Name: "k"}}, false, "<Deleted><Key>k</Key></Deleted>"),
-		Entry("a versioned delete without a versionId that created a marker",
-			op.DeleteResult{Key: meta.ObjKey{Name: "key"}, DeleteMarker: true, MarkerVersionID: "mv1"}, false,
-			"<Deleted><Key>key</Key><DeleteMarker>true</DeleteMarker><DeleteMarkerVersionId>mv1</DeleteMarkerVersionId></Deleted>"),
-		Entry("a delete of one version names it",
-			op.DeleteResult{Key: meta.ObjKey{Name: "key", Instance: "v7"}}, false,
-			"<Deleted><Key>key</Key><VersionId>v7</VersionId></Deleted>"),
-		Entry("quiet hides a success", op.DeleteResult{Key: meta.ObjKey{Name: "k"}}, true, ""),
-		Entry("quiet still reports a failure, with its empty VersionId",
-			op.DeleteResult{Key: meta.ObjKey{Name: "k"}, Err: op.ErrAccessDenied}, true,
-			"<Error><Key>k</Key><VersionId></VersionId><Code>AccessDenied</Code><Message>AccessDenied</Message></Error>"),
-		Entry("a failure names the key's version",
-			op.DeleteResult{Key: meta.ObjKey{Name: "k", Instance: "v1"}, Err: op.ErrPreconditionFailed}, false,
-			"<Error><Key>k</Key><VersionId>v1</VersionId><Code>PreconditionFailed</Code><Message>PreconditionFailed</Message></Error>"),
-		Entry("names are escaped as xml_stream_escaper escapes them",
-			op.DeleteResult{Key: meta.ObjKey{Name: "a&b<c>\"d'e\x01"}}, false,
-			"<Deleted><Key>a&amp;b&lt;c&gt;&quot;d&apos;e&#x01;</Key></Deleted>"),
-	)
 })
