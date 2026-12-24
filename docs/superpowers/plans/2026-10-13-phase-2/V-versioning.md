@@ -5174,7 +5174,7 @@ a tail is copied so, and ran both on main (88a00c53a9d) on the emulator.
 
 - **Layer:** driver. **Cluster:** no.
 - **Files:** `internal/driver/copy.go` (`CopyObject`, `copyData`), `internal/driver/copy_test.go`,
-  `internal/driver/lost_overwrite_schedule_test.go`; `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
+  `internal/driver/schedule_families_integration_test.go`; `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
 - **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
 - **Why:**
   - A copy of a key onto itself with `x-amz-metadata-directive: REPLACE` is how a client changes an object's
@@ -5237,7 +5237,8 @@ leaks its parts"), on main, and left open by V44. No task carried it.
   4. The parts are queued only while the completion still holds the upload's lock.
 - **Seams:** `headResult` says whether the head that won names the write's data.
 - **Specs:** on both releases: a PUT, a copy and another upload's completion there; another completion of the same
-  upload there; a copy of the winner's object. V44's specs drop their exception for CompleteMultipartUpload.
+  upload there; a copy of the winner's object. `make check-schedules` drops its
+  known-defect line for V48 (`internal/driver/schedule_known_integration_test.go`).
 - **s3-tests (PP-19):** none: the race needs steps held apart.
 - **Exclusions and registry:** the registry entry's rgw-go line; a new difference.
 - **Depends on:** V44, merged; V43 for `completeLocked`, whose text it changes; WP-57, without which
@@ -6286,9 +6287,9 @@ Found on 2026-12-23 by T-12's schedules, on a cluster of each release.
 - **Specs,** on a cluster of each release with T-12's wrapper: one write held between its read of such a head and its
   head op and the other run whole, for PutObject, CopyObject and CompleteMultipartUpload; the same with `If-None-Match:
   *`; an attribute write or a reader's fence between the two, after which the write lands. After each, every tail is
-  named by a head or queued. The judge of T-12's schedules no longer lets such tails pass (`replays`,
-  `internal/driver/schedule_families_integration_test.go`). **Breaks:** no compare; a refusal taken for success over a
-  head without data.
+  named by a head or queued. The hand order and seeds 269 and 372 of `make check-schedules`, whose known-defect line for
+  V69 goes with this task (`internal/driver/schedule_known_integration_test.go`). **Breaks:** no compare; a refusal
+  taken for success over a head without data.
 - **s3-tests (PP-19):** none: the race needs steps held apart.
 - **Exclusions and registry:** an entry in `docs/differences.md`; the registry entry's **rgw-go** line.
 - **Depends on:** T-12's schedules on main. V59 and V63 change other parts of `headwrite.go`: either order. **PR:** one.
