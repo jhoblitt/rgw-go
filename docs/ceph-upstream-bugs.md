@@ -501,7 +501,7 @@ its checks against the source at a named tag.
 | [v21 refuses PutObjectAcl's bucket-owner-full-control under BucketOwnerPreferred](#v21-refuses-putobjectacls-bucket-owner-full-control-under-bucketownerpreferred) | pending | pending | ✓ |
 | [v21's listing names the writer of an object the bucket's owner owns](#v21s-listing-names-the-writer-of-an-object-the-buckets-owner-owns) | pending | pending | ✓ |
 | [v21's Swift API and NFS ignore BucketOwnerEnforced](#v21s-swift-api-and-nfs-ignore-bucketownerenforced) | pending | pending | ✓ |
-| [radosgw's null version removal takes the data of a null PutObject that links after it](#radosgws-null-version-removal-takes-the-data-of-a-null-putobject-that-links-after-it) | pending | [ceph/ceph#72945](https://github.com/ceph/ceph/pull/72945) (open, in part) | ✓ |
+| [radosgw's null version removal takes the data of a null PutObject that links after it](#radosgws-null-version-removal-takes-the-data-of-a-null-putobject-that-links-after-it) | [#85646](https://tracker.ceph.com/issues/85646) | [ceph/ceph#72945](https://github.com/ceph/ceph/pull/72945) (open, in part) | ✓ |
 | [cls_otp verifies any stored window, an OSD CPU cost per check](#cls_otp-verifies-any-stored-window-an-osd-cpu-cost-per-check) | pending | pending | ✓ |
 | [radosgw's otp metadata put stores a device without a seed, whose codes anyone can make](#radosgws-otp-metadata-put-stores-a-device-without-a-seed-whose-codes-anyone-can-make) | pending | pending | ✓ |
 | [radosgw's otp metadata put ignores update-type](#radosgws-otp-metadata-put-ignores-update-type) | pending | pending | ✓ |
@@ -9539,7 +9539,12 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#72096](https://github.com/ceph/ceph/pull/72096) (workunit tests) and
   [ceph/ceph#72101](https://github.com/ceph/ceph/pull/72101). As it stood at
   f834483a818 it answers a refused removal without a condition as success,
-  whatever refused it, so by its source it brings v19.2.6's loss above back.
+  whatever refused it, and so brings v19.2.6's loss above back. Run on
+  2026-12-24 against v20.2.6 OSDs, 100 rounds of a PUT and a DELETE on a bucket
+  never versioned beside one client that writes the object's tags in a loop: the
+  DELETE answered 204 and kept the object in 56 rounds on that build, and in none
+  on its merge base with main (172269f77cb) or on v20.2.6. The result is on the
+  pull request.
   The regression came from
   [ceph/ceph#63348](https://github.com/ceph/ceph/pull/63348), [ceph/ceph#65949](https://github.com/ceph/ceph/pull/65949) and
   [ceph/ceph#65932](https://github.com/ceph/ceph/pull/65932).
@@ -31782,19 +31787,24 @@ Every new entry adds its row to this table, in document order.
   be linked (`lcBucket.listedAs` and `lcBucket.nullLinked`,
   `internal/driver/lc_actions.go`; `docs/differences.md`, "Lifecycle removes
   an object only as it was listed").
-- **Upstream:** being filed. Searches on 2026-12-24 of the tracker's full text for
+- **Upstream:** filed on 2026-12-24 as
+  [#85646](https://tracker.ceph.com/issues/85646), without a fix. Searches the same
+  day of the tracker's full text for
   `apply_olh_log`, `REMOVE_INSTANCE`, `versionId=null` and `suspended null
   delete`, and of ceph/ceph's pull requests for `apply_olh_log`,
-  `REMOVE_INSTANCE`, `olh log replay` and `null version data`, found no issue for
-  it.
-  [ceph/ceph#72945](https://github.com/ceph/ceph/pull/72945), open, describes a
-  PUT that links between the delete's unlink and a replay. By the source at
-  f834483a818 its replay drops a logged removal when a later entry links the
-  same version, which mends that and the log left behind. A replay that read the
-  log before the PUT's link still has the removal. Its new compare of the write
-  tag is with the one its request read first, so it is refused where that read
-  found the old data. Where the old data had gone by then there is no tag to
-  compare, and the removal still takes the PUT's data.
+  `REMOVE_INSTANCE`, `olh log replay` and `null version data`, found no earlier
+  issue for it.
+  [ceph/ceph#72945](https://github.com/ceph/ceph/pull/72945), open, mends it in
+  part. Its replay drops a logged removal when a later entry links the same
+  version. Built at f834483a818 and run on 2026-12-24 beside its merge base with
+  main (172269f77cb), against v20.2.6 OSDs:
+  - The log left behind, and the PUT that links between the delete's unlink and
+    its removal: lost on the merge base, kept on the pull request.
+  - A delete and a PUT sent together, 200 rounds: 152 lost on the merge base, 163
+    on the pull request. The delete's own replay reads a log without the PUT's
+    link and removes the new head with no compare of the write tag.
+  - A GET held after it has read the log, or a delete held so: still lost, but
+    for a GET whose first read of the head found the old data.
   [ceph/ceph#73822](https://github.com/ceph/ceph/pull/73822), open, brings
   ceph/ceph#67661's one case to v20.
   Near and not the same: [#85466](https://tracker.ceph.com/issues/85466), a write
@@ -43899,7 +43909,7 @@ Every new entry adds its row to this table, in document order.
   clusters of both releases. Phase 2 Task V70
   has the clear compare the head's write tag. A radosgw's clear beside it still
   takes the data of such a write.
-- **Upstream:** being filed. Searches on 2026-12-24 of tracker.ceph.com's full
+- **Upstream:** not filed. Searches on 2026-12-24 of tracker.ceph.com's full
   text for `clear_olh`, `apply_olh_log`, `suspended null version orphan` and `olh
   orphaned tail objects versioning suspended`, and of ceph/ceph's pull requests
   for `clear_olh` and `apply_olh_log`, found no report or fix. The searches find
