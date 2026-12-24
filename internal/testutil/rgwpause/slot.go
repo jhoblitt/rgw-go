@@ -33,7 +33,7 @@ const (
 )
 
 // ErrTooMany is the error for a radosgw more than a process may have.
-var ErrTooMany = fmt.Errorf("this spec process has %d radosgw, and may have no more: Kill one before the next Start", processSlots)
+var ErrTooMany = fmt.Errorf("this spec process has %d radosgw, and may have no more: Kill one before the next Start or Admin", processSlots)
 
 // host hands out the slots of a host's radosgw. A slot is a lock file in dir,
 // which the kernel lets go once no process has it open.

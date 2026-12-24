@@ -253,6 +253,7 @@ runs in the release's builder (`hack/image/run.sh`), on the host as in CI.
 
 At most 16 such radosgw run on a host at once, over every checkout and cluster,
 and two of them for one spec process. A start waits for a free slot.
+`rgwpause.Admin` runs the release's `radosgw-admin` on the zone.
 
 ## Finding the radosgw
 
