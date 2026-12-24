@@ -1,3 +1,5 @@
+//go:build integration
+
 package admin_test
 
 import (
@@ -13,18 +15,19 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/admin"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // No admin route is a CORS preflight, so an identity granted without a
 // signature compare is refused whatever route it reaches, before the route
 // runs and whatever the identity's caps.
-var _ = Describe("admin handler with an unverified identity", func() {
+var _ = Describe("admin handler with an unverified identity", cephtest.CheckCluster, func() {
 	var (
-		fx  *fixture
+		fx  *siteFixture
 		ran []string
 	)
-	BeforeEach(func() {
-		fx = newFixture(admin.Config{})
+	BeforeEach(func(ctx SpecContext) {
+		fx = newSiteFixture(ctx, admin.Config{})
 		ran = nil
 		for _, name := range admin.RouteNamesForTest {
 			fx.handler.Register(name, func(_ context.Context, w http.ResponseWriter, _ *op.Request, _ admin.Request) error {
@@ -73,9 +76,9 @@ var _ = Describe("admin handler with an unverified identity", func() {
 	)
 })
 
-var _ = Describe("admin handler's real routes with an unverified identity", func() {
-	It("removes no user, though the identity holds every cap", func() {
-		fx := newFixture(admin.Config{})
+var _ = Describe("admin handler's real routes with an unverified identity", cephtest.CheckCluster, func() {
+	It("removes no user, though the identity holds every cap", func(ctx SpecContext) {
+		fx := newSiteFixture(ctx, admin.Config{})
 		res := fx.request(http.MethodDelete, "/admin/user?uid=nocaps", "admin", "X-Test-Unverified", "1")
 		Expect(res.StatusCode).To(Equal(http.StatusInternalServerError), body(res))
 		_, err := fx.store.GetUser(context.Background(), meta.UserID{ID: "nocaps"})

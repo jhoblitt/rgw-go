@@ -1,3 +1,5 @@
+//go:build integration
+
 package admin_test
 
 import (
@@ -11,6 +13,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/admin"
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // accountDoc decodes a JSON AccountInfo document, whose outermost section
@@ -23,10 +26,10 @@ func accountDoc(res *http.Response) map[string]any {
 	return doc
 }
 
-var _ = Describe("admin account routes", func() {
+var _ = Describe("admin account routes", cephtest.CheckCluster, func() {
 	const id = "RGW12345678901234567"
-	var fx *fixture
-	BeforeEach(func() { fx = newFixtureAt(denc.Tentacle, admin.Config{}) })
+	var fx *siteFixture
+	BeforeEach(func(ctx SpecContext) { fx = newSiteFixture(ctx, admin.Config{}) })
 	stored := func() meta.AccountInfo {
 		GinkgoHelper()
 		rec, err := fx.store.GetAccount(context.Background(), id)
@@ -34,7 +37,7 @@ var _ = Describe("admin account routes", func() {
 		return rec.Info
 	}
 
-	It("creates an account, refuses its id again, reads, renames and removes it", func() {
+	It("creates an account, refuses its id again, reads, renames and removes it", cephtest.On(denc.Tentacle), func() {
 		res := fx.request(http.MethodPost, "/admin/account?id="+id+"&name=test-account", "admin")
 		Expect(res.StatusCode).To(Equal(200))
 		Expect(res.Header.Get("Content-Type")).To(Equal("application/json"))
@@ -113,7 +116,7 @@ var _ = Describe("admin account routes", func() {
 		Expect(res.StatusCode).To(Equal(403))
 	})
 
-	It("renders the AccountInfo section in XML", func() {
+	It("renders the AccountInfo section in XML", cephtest.On(denc.Tentacle), func() {
 		Expect(fx.request(http.MethodPost, "/admin/account?id="+id+"&name=test-account", "admin").StatusCode).To(Equal(200))
 		res := fx.get("/admin/account?id="+id+"&format=xml", "admin")
 		Expect(res.StatusCode).To(Equal(200))
@@ -126,7 +129,7 @@ var _ = Describe("admin account routes", func() {
 		BeforeEach(func() {
 			Expect(fx.request(http.MethodPost, "/admin/account?id="+id+"&name=test-account", "admin").StatusCode).To(Equal(200))
 		})
-		It("sets the account quota and the bucket quota", func() {
+		It("sets the account quota and the bucket quota", cephtest.On(denc.Tentacle), func() {
 			res := fx.request(http.MethodPut, "/admin/account?quota&id="+id+"&quota-type=account&max-size=1073741824&max-objects=1000&enabled=true", "admin")
 			Expect(res.StatusCode).To(Equal(200))
 			Expect(accountDoc(res)["quota"]).To(HaveKeyWithValue("max_size", BeEquivalentTo(1073741824)))
@@ -139,11 +142,11 @@ var _ = Describe("admin account routes", func() {
 			Expect(stored().BucketQuota.MaxObjects).To(BeEquivalentTo(7))
 			Expect(stored().Quota.MaxObjects).To(BeEquivalentTo(1000))
 		})
-		It("takes an empty enabled as true, as get_bool does", func() {
+		It("takes an empty enabled as true, as get_bool does", cephtest.On(denc.Tentacle), func() {
 			Expect(fx.request(http.MethodPut, "/admin/account?quota&id="+id+"&quota-type=account&enabled=", "admin").StatusCode).To(Equal(200))
 			Expect(stored().Quota.Enabled).To(BeTrue())
 		})
-		DescribeTable("refuses what radosgw stores wrongly, changing nothing",
+		DescribeTable("refuses what radosgw stores wrongly, changing nothing", cephtest.On(denc.Tentacle),
 			func(query string) {
 				Expect(fx.request(http.MethodPut, "/admin/account?quota&id="+id+"&quota-type=account&enabled=true&max-size=1024", "admin").StatusCode).To(Equal(200))
 				before := stored()
@@ -167,9 +170,7 @@ var _ = Describe("admin account routes", func() {
 			res := fx.request(http.MethodPut, "/admin/account?quota&quota-type=account&max-size=1", "admin")
 			Expect(res.StatusCode).To(Equal(400))
 		})
-		It("is a plain modify on Squid, which reads no quota argument", func() {
-			fx = newFixture(admin.Config{})
-			Expect(fx.request(http.MethodPost, "/admin/account?id="+id+"&name=test-account", "admin").StatusCode).To(Equal(200))
+		It("is a plain modify on Squid, which reads no quota argument", cephtest.On(denc.Squid), func() {
 			res := fx.request(http.MethodPut, "/admin/account?quota&id="+id+"&quota-type=account&max-size=1073741824&max-objects=1000&enabled=true", "admin")
 			Expect(res.StatusCode).To(Equal(200))
 			Expect(stored().Quota).To(Equal(meta.NewAccountInfo().Quota))
@@ -192,8 +193,7 @@ var _ = Describe("admin account routes", func() {
 				Expect(errCode(res)).To(Equal("AccessDenied"))
 			}
 		})
-		It("refuses the accounts cap holder the Squid get and delete, which check \"account\"", func() {
-			fx = newFixture(admin.Config{})
+		It("refuses the accounts cap holder the Squid get and delete, which check \"account\"", cephtest.On(denc.Squid), func() {
 			Expect(fx.request(http.MethodPost, "/admin/account?id="+id+"&name=test-account", "admin").StatusCode).To(Equal(200))
 			Expect(fx.get("/admin/account?id="+id, "admin").StatusCode).To(Equal(403))
 			Expect(fx.request(http.MethodDelete, "/admin/account?id="+id, "admin").StatusCode).To(Equal(403))

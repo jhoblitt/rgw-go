@@ -1,10 +1,11 @@
+//go:build integration
+
 package admin_test
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"regexp"
@@ -15,18 +16,12 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/admin"
 	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
-
-// errCode is the Code of a JSON error document.
-func errCode(res *http.Response) string {
-	GinkgoHelper()
-	var doc map[string]string
-	Expect(json.Unmarshal([]byte(body(res)), &doc)).To(Succeed())
-	return doc["Code"]
-}
 
 // userDoc decodes a JSON user document.
 func userDoc(b string) map[string]any {
@@ -36,9 +31,9 @@ func userDoc(b string) map[string]any {
 	return u
 }
 
-var _ = Describe("admin user routes", func() {
-	var fx *fixture
-	BeforeEach(func() { fx = newFixture(admin.Config{}) })
+var _ = Describe("admin user routes", cephtest.CheckCluster, func() {
+	var fx *siteFixture
+	BeforeEach(func(ctx SpecContext) { fx = newSiteFixture(ctx, admin.Config{}) })
 	addUser := func(id, caps string) {
 		GinkgoHelper()
 		info := meta.NewUserInfo()
@@ -58,7 +53,7 @@ var _ = Describe("admin user routes", func() {
 		return key
 	}
 
-	It("PUT /admin/user creates and returns dump_user_info", func() {
+	It("PUT /admin/user creates and returns dump_user_info", cephtest.On(denc.Squid), func() {
 		res := fx.request(http.MethodPut, "/admin/user?format=json&uid=leseb&display-name=This+is+leseb&email=leseb%40example.com&user-caps=users%3Dread&op-mask=delete&default-placement=default-placement&placement-tags=fast%2Cssd", "admin")
 		Expect(res.StatusCode).To(Equal(200))
 		Expect(res.Header.Get("Content-Type")).To(Equal("application/json"))
@@ -88,7 +83,7 @@ var _ = Describe("admin user routes", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(rec.Info.OpMask).To(Equal(op.OpTypeDelete))
 	})
-	It("renders the same document in XML with the element names JSON drops", func() {
+	It("renders the same document in XML with the element names JSON drops", cephtest.On(denc.Squid), func() {
 		res := fx.request(http.MethodPut, "/admin/user?format=xml&uid=x1&display-name=X&generate-key=false", "admin")
 		Expect(res.StatusCode).To(Equal(200))
 		Expect(res.Header.Get("Content-Type")).To(Equal("application/xml"))
@@ -98,8 +93,7 @@ var _ = Describe("admin user routes", func() {
 		Expect(b).To(ContainSubstring(`<keys><key><user>x2</user><access_key>`))
 		Expect(b).To(ContainSubstring(`<caps><cap><type>users</type><perm>read</perm></cap></caps>`))
 	})
-	It("writes full_user_id first and namespace after tenant on Tentacle", func() {
-		fx = newFixtureAt(denc.Tentacle, admin.Config{})
+	It("writes full_user_id first and namespace after tenant on Tentacle", cephtest.On(denc.Tentacle), func() {
 		res := fx.request(http.MethodPut, "/admin/user?uid=t%24u2&display-name=d", "admin")
 		Expect(res.StatusCode).To(Equal(200))
 		b := body(res)
@@ -148,6 +142,17 @@ var _ = Describe("admin user routes", func() {
 	})
 	It("POST /admin/user modifies and honors the Squid/Tentacle placement encodings", func() {
 		Expect(fx.request(http.MethodPut, "/admin/user?uid=leseb&display-name=L", "admin").StatusCode).To(Equal(200))
+		if cephlink.Release() == denc.Tentacle {
+			res := fx.request(http.MethodPost, "/admin/user?uid=leseb&default-placement=default-placement&default-storage-class=FOO&max-buckets=-1", "admin")
+			Expect(res.StatusCode).To(Equal(200))
+			u := userDoc(body(res))
+			Expect(u).To(HaveKeyWithValue("default_placement", "default-placement"))
+			Expect(u).To(HaveKeyWithValue("default_storage_class", "FOO"))
+			Expect(u).To(HaveKeyWithValue("max_buckets", -1.0))
+			res = fx.request(http.MethodPost, "/admin/user?uid=leseb&default-placement=default-placement%2FFOO", "admin")
+			Expect(res.StatusCode).To(Equal(400), "Tentacle takes the whole value as the name")
+			return
+		}
 		res := fx.request(http.MethodPost, "/admin/user?uid=leseb&default-placement=default-placement%2FFOO&max-buckets=-5&email=new%40example.com&placement-tags=a,,b", "admin")
 		Expect(res.StatusCode).To(Equal(200))
 		u := userDoc(body(res))
@@ -159,17 +164,6 @@ var _ = Describe("admin user routes", func() {
 		u = userDoc(body(fx.get("/admin/user?uid=leseb", "admin")))
 		Expect(u["placement_tags"]).To(Equal([]any{"a", "b"}), "persisted, empty tags dropped")
 		Expect(fx.request(http.MethodPost, "/admin/user?uid=leseb&default-placement=nosuch", "admin").StatusCode).To(Equal(400))
-
-		fx = newFixtureAt(denc.Tentacle, admin.Config{})
-		Expect(fx.request(http.MethodPut, "/admin/user?uid=leseb&display-name=L", "admin").StatusCode).To(Equal(200))
-		res = fx.request(http.MethodPost, "/admin/user?uid=leseb&default-placement=default-placement&default-storage-class=FOO&max-buckets=-1", "admin")
-		Expect(res.StatusCode).To(Equal(200))
-		u = userDoc(body(res))
-		Expect(u).To(HaveKeyWithValue("default_placement", "default-placement"))
-		Expect(u).To(HaveKeyWithValue("default_storage_class", "FOO"))
-		Expect(u).To(HaveKeyWithValue("max_buckets", -1.0))
-		res = fx.request(http.MethodPost, "/admin/user?uid=leseb&default-placement=default-placement%2FFOO", "admin")
-		Expect(res.StatusCode).To(Equal(400), "Tentacle takes the whole value as the name")
 	})
 	It("DELETE /admin/user removes, 409 with buckets unless purge-data", func() {
 		ctx := context.Background()
@@ -275,7 +269,7 @@ var _ = Describe("admin user routes", func() {
 			}), "a users=read caller sees them, as radosgw shows them")
 		})
 		It("logs no access key when its index read fails", func() {
-			fx.env.Users = failingKeyRead{Store: fx.store}
+			fx.store.Site.On(cephtap.Reads, fx.store.Site.At(fx.store.AccessKey("AKIAREADFAIL"))).Times(2).Refuse(cephtap.EIO)
 			res := fx.get("/admin/user?access-key=AKIAREADFAIL", "admin")
 			Expect(res.StatusCode).To(Equal(500))
 			b := body(res)
@@ -284,22 +278,24 @@ var _ = Describe("admin user routes", func() {
 			b += body(res)
 			Expect(b).NotTo(ContainSubstring("AKIAREADFAIL"))
 			Expect(logs.String()).NotTo(ContainSubstring("AKIAREADFAIL"))
-			Expect(logs.String()).To(ContainSubstring(`"code":"InternalError"`))
+			Expect(logs.String()).To(ContainSubstring(`"code":"UnknownError"`))
 		})
 		It("logs no email or access key when a user's index write fails", func() {
-			fx.env.Users = failingIndexWrite{Store: fx.store}
+			for _, key := range []string{"AKIAINDEXED", "AKIAINDEXED2"} {
+				fx.store.Site.On(cephtap.Writes, fx.store.Site.At(fx.store.AccessKey(key))).Refuse(cephtap.EIO)
+			}
 			res := fx.request(http.MethodPut, "/admin/user?uid=u&display-name=U&email=victim%40example.com&access-key=AKIAINDEXED&secret-key="+secret, "admin")
 			Expect(res.StatusCode).To(Equal(500))
 			b := body(res)
-			Expect(b).To(HavePrefix(`{"Code":"InternalError",`))
-			res = fx.request(http.MethodPost, "/admin/user?uid=admin&email=victim%40example.com&access-key=AKIAINDEXED&secret-key="+secret, "admin")
+			Expect(b).To(HavePrefix(`{"Code":"UnknownError",`))
+			res = fx.request(http.MethodPost, "/admin/user?uid=admin&email=victim2%40example.com&access-key=AKIAINDEXED2&secret-key="+secret, "admin")
 			Expect(res.StatusCode).To(Equal(500))
 			b += body(res)
-			for _, s := range []string{"victim@example.com", "AKIAINDEXED", secret} {
+			for _, s := range []string{"victim@example.com", "victim2@example.com", "AKIAINDEXED", secret} {
 				Expect(b).NotTo(ContainSubstring(s))
 				Expect(logs.String()).NotTo(ContainSubstring(s))
 			}
-			Expect(logs.String()).To(ContainSubstring(`"code":"InternalError"`), "the failure is logged, by its code")
+			Expect(logs.String()).To(ContainSubstring(`"code":"UnknownError"`), "the failure is logged, by its code")
 		})
 		It("never echoes a secret it refused, and logs no credential", func() {
 			Expect(fx.request(http.MethodPut, "/admin/user?uid=holder&display-name=H&access-key=AKIAHELD&secret-key="+secret, "admin").StatusCode).To(Equal(200))
@@ -318,24 +314,3 @@ var _ = Describe("admin user routes", func() {
 		})
 	})
 })
-
-// failingIndexWrite is the memstore's user store failing every PutUser as
-// the driver fails an index write: an InternalError whose text names the
-// index objects, the request's email and access key.
-type failingIndexWrite struct{ *memstore.Store }
-
-func (f failingIndexWrite) PutUser(_ context.Context, rec *op.UserRecord, _ op.PutUserOptions) error {
-	var keys []string
-	for id := range rec.Info.AccessKeys {
-		keys = append(keys, id)
-	}
-	return fmt.Errorf("writing users.email/%s and users.keys/%v: %w", rec.Info.Email, keys, op.ErrInternalError)
-}
-
-// failingKeyRead is the memstore's user store failing every read through
-// the access key index, with an error that names the key.
-type failingKeyRead struct{ *memstore.Store }
-
-func (failingKeyRead) GetUserByAccessKey(_ context.Context, key string) (*op.UserRecord, error) {
-	return nil, fmt.Errorf("reading users.keys/%s: %w", key, op.ErrInternalError)
-}

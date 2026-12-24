@@ -1,3 +1,5 @@
+//go:build integration
+
 package admin_test
 
 import (
@@ -5,14 +7,14 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/admin"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // radosgw writes a sync zone's tier config as stored (docs/ceph-upstream-bugs.md,
 // "radosgw hands a sync zone's endpoint credentials to any holder of
 // zone=read").
-var _ = Describe("admin zone config route", func() {
+var _ = Describe("admin zone config route", cephtest.CheckCluster, func() {
 	const (
 		// connSecret and profileSecret are made-up secrets of a cloud sync
 		// zone's root connection and of one profile's.
@@ -29,9 +31,9 @@ var _ = Describe("admin zone config route", func() {
 	obj := func(m map[string]meta.JSONFormattable) meta.JSONFormattable {
 		return meta.JSONFormattable{Type: meta.FormattableObject, Object: m}
 	}
-	var fx *fixture
-	BeforeEach(func() {
-		fx = newFixtureWith(denc.Squid, admin.Config{}, func(z *meta.ZoneParams) {
+	var fx *siteFixture
+	BeforeEach(func(ctx SpecContext) {
+		fx = newSiteFixtureWith(ctx, admin.Config{}, func(z *meta.ZoneParams) {
 			z.SystemKey = meta.AccessKey{ID: "made-up-system-key", Secret: systemSecret}
 			z.TierConfig = obj(map[string]meta.JSONFormattable{
 				"connection": obj(map[string]meta.JSONFormattable{
