@@ -5,12 +5,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"log/slog"
 	"slices"
 	"time"
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/jhoblitt/rgw-go/internal/cls/rgw"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
@@ -36,7 +38,7 @@ type resentPart struct {
 // and what the next one looks for is then that part's upload alone, since the
 // number of stripes an upload was sent in does not change.
 type earlierSearch struct {
-	// until is when to stop looking, zero before the first look.
+	// until is when to stop looking.
 	until time.Time
 	// ends are the stripe counts known of each part's uploads, without
 	// repeats, by the part's number.
@@ -122,11 +124,11 @@ func (s *Store) earlierBudget() time.Duration {
 	return min(maxEarlierSearch, s.mp.lockMaxTime/4)
 }
 
-// chainEarlier adds to c's chain the stripes of the earlier uploads retired
-// into it, once it has looked for how many each has (findEnd): the record of a
-// part says only how many its last upload has, by which radosgw retires them
-// all and leaves the rest (docs/ceph-upstream-bugs.md, "radosgw retires a part's
-// earlier uploads by the stripes of its last one").
+// lookEarlier looks for how many stripes each of the earlier uploads retired
+// into c has (findEnd): the record of a part says only how many its last upload
+// has, by which radosgw retires them all and leaves the rest
+// (docs/ceph-upstream-bugs.md, "radosgw retires a part's earlier uploads by the
+// stripes of its last one").
 //
 // It costs nothing when no part was sent again, and otherwise two stats for an
 // upload of as many stripes as the last, partHeadStats at a time.
@@ -136,32 +138,53 @@ func (s *Store) earlierBudget() time.Duration {
 // request instead would keep an upload that no later one could end either, and,
 // once a completion wrote its head, let a radosgw's abort of it, which knows no
 // completion record, free the object's own parts.
-func (s *Store) chainEarlier(ctx context.Context, uploadID string, c *partCleanup) error {
+func (s *Store) lookEarlier(ctx context.Context, uploadID string, c *partCleanup) {
 	if len(c.earlier) == 0 {
-		return nil
+		return
 	}
 	if missed := s.findEarlier(ctx, c.search, c.earlier); len(missed) > 0 {
 		slog.ErrorContext(ctx, "gave up looking for the stripes of parts sent again; those past the part's last upload are leaked",
 			slog.String("upload", uploadID), slog.Int("uploads", len(missed)), slog.Any("error", missed[0].err))
 	}
-	for _, e := range c.earlier {
-		chain, _, err := s.stripesOf(e.manifest(cmp.Or(e.stripes, e.part.stripes)), e.prefix)
-		if err != nil {
-			return err
+}
+
+// retired is every stripe of the uploads retired into c, one upload's at a time.
+// A client may send a part in one byte any number of times and then in as many
+// stripes as a part has, so that all of them at once, where the ends were not
+// found, are more than a gateway can hold (docs/ceph-upstream-bugs.md,
+// "radosgw's completion queues a part's earlier uploads by the size of its last,
+// however many there are").
+func (s *Store) retired(ctx context.Context, c *partCleanup) iter.Seq[rgw.GCObj] {
+	return func(yield func(rgw.GCObj) bool) {
+		each := func(m meta.Manifest, prefix string) bool {
+			chain, _, err := s.stripesOf(m, prefix)
+			if err != nil { // the part's own manifest was walked when it was retired
+				slog.ErrorContext(ctx, "failed to retire an upload of a part; its stripes are leaked", slog.String("prefix", prefix), slog.Any("error", err))
+			}
+			for _, o := range chain {
+				if !yield(o) {
+					return false
+				}
+			}
+			return true
 		}
-		c.chain = append(c.chain, chain...)
+		for i := range c.uploads {
+			if m := c.uploads[i]; !each(m, m.Prefix) {
+				return
+			}
+		}
+		for _, e := range c.earlier {
+			if !each(e.manifest(cmp.Or(e.stripes, e.part.stripes)), e.prefix) {
+				return
+			}
+		}
 	}
-	c.earlier = nil
-	return nil
 }
 
 // findEarlier looks for the end of each of uploads that q has not looked for
 // yet, and returns those whose search failed. An upload not found from the ends
 // known of its part is looked for again from those found since.
 func (s *Store) findEarlier(ctx context.Context, q *earlierSearch, uploads []*earlierUpload) (missed []*earlierUpload) {
-	if q.until.IsZero() {
-		q.until = s.now().Add(s.earlierBudget())
-	}
 	ctx, cancel := context.WithTimeout(ctx, q.until.Sub(s.now()))
 	defer cancel()
 	left := slices.Clone(uploads)
@@ -275,13 +298,16 @@ func (s *Store) stripeStands(ctx context.Context, q *earlierSearch, e *earlierUp
 	return err == nil, op.FromRADOS(err, op.ScopeObject)
 }
 
-// queueRetired sends what a completion of up retired into c to the GC under the
-// upload id.
-func (s *Store) queueRetired(ctx context.Context, up *op.Upload, c *partCleanup) {
-	if err := s.chainEarlier(ctx, up.ID, c); err != nil {
-		slog.ErrorContext(ctx, "failed to retire the parts sent again", slog.String("upload", up.ID), slog.Any("error", err))
+// queueRetired sends the stripes of the uploads retired into c to the GC under
+// the upload id, while may allows it, and drops them from c. What may refuses is
+// left, and logged.
+func (s *Store) queueRetired(ctx context.Context, up *op.Upload, c *partCleanup, may func() bool) {
+	if !s.enqueueGCWhile(ctx, s.retired(ctx, c), up.ID, may) {
+		slog.ErrorContext(ctx, "the lock on a completed upload may have lapsed; what it had yet to free is leaked", slog.String("upload", up.ID))
 	}
-	if len(c.chain) > 0 {
-		s.enqueueGC(ctx, c.chain, up.ID)
-	}
+	c.uploads, c.earlier = nil, nil
 }
+
+// uploadGone is queueRetired's may for a request that has removed the upload by
+// an op that asserts its lock: no completion can come to name what is left of it.
+func uploadGone() bool { return true }

@@ -292,13 +292,13 @@ func (s *Store) listAllParts(ctx context.Context, ref mpRef, uploadID string) (r
 }
 
 // partCleanup accumulates what a completion or an abort retires: the index
-// entries the closing class call removes, the GC chain of the retired
-// objects, the parts' earlier uploads, whose stripes chainEarlier adds to that
-// chain with what search finds of them, and the prefixes already handled for
-// each part number, processed_prefixes.
+// entries the closing class call removes, the parts' uploads whose objects go to
+// the GC (retired), those of a manifest of their own and the earlier ones, with
+// what search finds of them, and the prefixes already handled for each part
+// number, processed_prefixes.
 type partCleanup struct {
 	removeObjs []rgw.ObjKey
-	chain      []rgw.GCObj
+	uploads    []meta.Manifest
 	earlier    []*earlierUpload
 	search     *earlierSearch
 	prefixes   map[uint32]map[string]bool
@@ -368,11 +368,10 @@ func (s *Store) stripesOf(m meta.Manifest, prefix string) (chain []rgw.GCObj, he
 // its index entry").
 func (s *Store) retirePart(p meta.UploadPartInfo, c *partCleanup) error {
 	if m := p.Manifest; m.ObjSize == 0 && !m.ExplicitObjs && m.Prefix != "" {
-		head, _, err := s.stripesOf(m, m.Prefix)
-		if err != nil {
+		if _, _, err := s.stripesOf(m, m.Prefix); err != nil {
 			return err
 		}
-		c.chain = append(c.chain, head...)
+		c.uploads = append(c.uploads, m)
 	}
 	return s.retireEarlier(p, c)
 }
@@ -382,8 +381,8 @@ func (s *Store) retirePart(p meta.UploadPartInfo, c *partCleanup) error {
 // v20.2.4
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L3947-L3993)
 // for one part: each past prefix not yet handled has its part head's
-// entry removed from the index, and its stripes join the chain
-// (chainEarlier), where radosgw queues those the part's last upload has. It
+// entry removed from the index, and its stripes go to the GC
+// (lookEarlier), where radosgw queues those the part's last upload has. It
 // names every entry "<prefix>.<n>" in the multipart namespace, but part 0's
 // head is "<prefix>0" in the shadow one (get_implicit_location,
 // https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_obj_manifest.cc#L209-L258 at v19.2.7
@@ -435,11 +434,11 @@ func (s *Store) retireCurrentPart(p meta.UploadPartInfo, c *partCleanup) error {
 	if partManifestEmpty(p.Manifest) || prefix == "" || c.seen(p.Num, prefix) {
 		return nil
 	}
-	chain, headKey, err := s.stripesOf(p.Manifest, prefix)
+	_, headKey, err := s.stripesOf(p.Manifest, prefix)
 	if err != nil {
 		return err
 	}
-	c.chain = append(c.chain, chain...)
+	c.uploads = append(c.uploads, p.Manifest)
 	if headKey != "" {
 		c.removeObjs = append(c.removeObjs, rgw.ObjKey{Name: headKey})
 	}
@@ -1016,9 +1015,7 @@ func (s *Store) retainedCleanup(ctx context.Context, uploadID string, parts []me
 			return partCleanup{}, err
 		}
 	}
-	if err := s.chainEarlier(ctx, uploadID, &c); err != nil {
-		return partCleanup{}, err
-	}
+	s.lookEarlier(ctx, uploadID, &c)
 	return c, nil
 }
 
@@ -1035,9 +1032,9 @@ func (s *Store) retainedCleanup(ctx context.Context, uploadID string, parts []me
 // listing shows keeps the bucket from being deleted (checkIndexCount).
 //
 // up is freshUpload's. The caller holds the upload's lock, which every
-// completion takes, and frees the chain only once the meta object is gone by
-// an op that asserts that hold, so no completion starts between this read and
-// the chain. One whose own hold lapsed before it prepared its index op, or
+// completion takes, and frees what is retired only once the meta object is gone
+// by an op that asserts that hold, so no completion starts between this read and
+// that. One whose own hold lapsed before it prepared its index op, or
 // whose pending op a listing has since dropped, is not seen
 // (docs/differences.md, "AbortMultipartUpload leaves a completed upload's
 // parts alone").
@@ -1076,19 +1073,18 @@ func hasUnnamed(parts []meta.UploadPartInfo, named namedParts) bool {
 }
 
 // retireStanding ends an upload an earlier completion completed as head, for
-// the completion that found it: the meta object's removal with the parts'
-// entries, and then the objects standingCleanup frees to the GC. Unlike
-// retireUpload it frees them last, and the removal asserts the hold of the
-// lock under cookie, so that a completion that takes the lock over finds
-// either no upload or every part in place. An ECANCELED, a part registered
-// meanwhile, starts again. A removal that fails is logged, as retireUpload
+// the completion under hold that found it: the meta object's removal with the
+// parts' entries, and then the objects standingCleanup frees to the GC. Unlike
+// retireUpload it frees them last, and the removal asserts the hold, so that a
+// completion that takes the lock over finds either no upload or every part in
+// place. An ECANCELED, a part registered meanwhile, starts again. A removal that fails is logged, as retireUpload
 // logs it, and leaves the upload to a later request. released reports that
 // the lock went with the meta object.
-func (s *Store) retireStanding(ctx context.Context, up *op.Upload, ref mpRef, cookie string, ms *metaState, head *op.ObjectState, tag []byte) (released bool, err error) {
+func (s *Store) retireStanding(ctx context.Context, up *op.Upload, hold *completionHold, ms *metaState, head *op.ObjectState, tag []byte) (released bool, err error) {
 	if up, err = s.freshUpload(ctx, up); err != nil {
 		return false, err
 	}
-	var search earlierSearch
+	ref, search := hold.ref, earlierSearch{until: hold.searchUntil()}
 	for attempt := 1; ; attempt++ {
 		cleanup, err := s.standingCleanup(ctx, up, ref, head, tag, &search)
 		if err != nil {
@@ -1096,10 +1092,10 @@ func (s *Store) retireStanding(ctx context.Context, up *op.Upload, ref mpRef, co
 		}
 		err = s.deleteMeta(ctx, metaDelete{
 			rec: up.Bucket, key: up.Key, ref: ref, version: ms.version, mtime: ms.mtime,
-			removeObjs: cleanup.removeObjs, accounted: ms.size, abort: true, cookie: cookie,
+			removeObjs: cleanup.removeObjs, accounted: ms.size, abort: true, cookie: hold.cookie,
 		})
-		if err == nil && len(cleanup.chain) > 0 {
-			s.enqueueGC(ctx, cleanup.chain, up.ID)
+		if err == nil {
+			s.queueRetired(ctx, up, &cleanup, uploadGone)
 		}
 		if errors.Is(err, radosclient.ErrCanceled) && attempt < maxMetaDeleteRetries {
 			if ms, err = s.readMeta(ctx, ref); err == nil {

@@ -212,7 +212,7 @@ func (s *Store) abortRound(ctx context.Context, up *op.Upload, ref mpRef, a *abo
 				}
 				slog.InfoContext(ctx, "removing a completed upload; its parts stay the object's", slog.String("upload", up.ID))
 				d.removeObjs, d.accounted = cleanup.removeObjs, ms.size
-				return s.retireAborted(ctx, up, d, cleanup.chain)
+				return s.retireAborted(ctx, up, d, &cleanup)
 			}
 		}
 	}
@@ -263,7 +263,7 @@ func (s *Store) abortRound(ctx context.Context, up *op.Upload, ref mpRef, a *abo
 	if err := s.lockTermLeft(up, a); err != nil {
 		return err
 	}
-	return s.retireAborted(ctx, up, d, cleanup.chain)
+	return s.retireAborted(ctx, up, d, &cleanup)
 }
 
 // otherVersions is what an abort of up, whose completion recorded a version
@@ -315,15 +315,13 @@ func (s *Store) otherVersions(ctx context.Context, up *op.Upload, tag []byte, pa
 }
 
 // retireAborted is the end of an abort round: d, the meta object's removal
-// with the retired parts' entries, and, once it is gone, their objects, chain,
-// to the GC.
-func (s *Store) retireAborted(ctx context.Context, up *op.Upload, d metaDelete, chain []rgw.GCObj) error {
+// with the retired parts' entries, and, once it is gone, their objects, those
+// cleanup retired, to the GC.
+func (s *Store) retireAborted(ctx context.Context, up *op.Upload, d metaDelete, cleanup *partCleanup) error {
 	if err := s.deleteMeta(ctx, d); err != nil {
 		return abortErr(up, err)
 	}
-	if len(chain) > 0 {
-		s.enqueueGC(ctx, chain, up.ID)
-	}
+	s.queueRetired(ctx, up, cleanup, uploadGone)
 	return nil
 }
 

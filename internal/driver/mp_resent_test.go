@@ -8,6 +8,7 @@ import (
 	"maps"
 	"math"
 	"net/http"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -643,6 +644,22 @@ var _ = Describe("a part sent again", func() {
 				Expect(len(w.state().data)).To(And(BeNumerically(">", 0), BeNumerically("<", 200)), "the second stripes of those not looked for")
 				Expect(log).To(gbytes.Say("gave up looking for the stripes of parts sent again"))
 			})
+			It("is freed while a completion's lock holds though its head write took most of the term, however many earlier uploads it has", func(ctx SpecContext) {
+				up := w.create(ctx)
+				part := w.resend(ctx, up, 1, slices.Repeat([]int{1}, 101)...)
+				written := false
+				w.c.BeforeWrite(testDataPool, "", w.rec.Info.Bucket.Marker+"_k", func(*fakerados.Object) {
+					if !written {
+						written = true
+						w.clock.Advance(5500 * time.Millisecond)
+					}
+				})
+				s := slow(ctx)
+				Expect(s.Complete(ctx, up, []op.CompletePart{part})).Error().NotTo(HaveOccurred())
+				settle(s)
+				w.collect(ctx)
+				Expect(w.state().data).To(HaveLen(2), "the head and the part")
+			})
 			It("is deleted with its bucket within the lock's term however many earlier uploads it has", func(ctx SpecContext) {
 				up := w.create(ctx)
 				w.resend(ctx, up, 1, slices.Repeat([]int{1}, 301)...)
@@ -670,6 +687,61 @@ var _ = Describe("a part sent again", func() {
 				w.collect(ctx)
 				Expect(w.state().data).To(ConsistOf(stripeOID("k."+up.ID, 1, 1), stripeOID("k."+up.ID, 1, 2)))
 			}, SpecTimeout(time.Minute))
+
+			ofAPart := func(oid string) bool {
+				return !strings.HasSuffix(oid, ".meta") && (strings.Contains(oid, "__multipart_") || strings.Contains(oid, "__shadow_"))
+			}
+			// 500 uploads of a byte before one of 1280 stripes, as 5 GiB has, are
+			// 640,000 stripes by the count of the last, which a request that has
+			// no time to look for them queues.
+			for _, end := range []string{"a completion", "the retry of a completion", "an abort"} {
+				It("takes no memory for its stripes when "+end+" queues them by the last one's, whatever a client sent", func(ctx SpecContext) {
+					w = newPartWorld(ctx, rel, map[string]string{"rgw_max_chunk_size": "4096", "rgw_obj_stripe_size": "4096"})
+					up := w.create(ctx)
+					sent := append(slices.Repeat([]int{1}, 500), 5*mib)
+					part := w.resend(ctx, up, 1, sent...)
+					if end == "the retry of a completion" {
+						w.dying(up, func() { Expect(w.complete(ctx, up, part)).To(Succeed()) })
+						w.resend(ctx, up, 1, sent...)
+					}
+					ac := &aroundCluster{Cluster: w.c}
+					s, err := driver.Open(ctx, ac, conf(nil), driver.Options{Release: &rel})
+					Expect(err).NotTo(HaveOccurred())
+					DeferCleanup(s.Close)
+					driver.SetClock(s, w.clock.Now)
+					ac.setReadOID(func(oid string) error {
+						if ofAPart(oid) {
+							w.clock.Advance(time.Minute)
+						}
+						return nil
+					})
+					live := func() uint64 {
+						runtime.GC()
+						var m runtime.MemStats
+						runtime.ReadMemStats(&m)
+						return m.HeapAlloc
+					}
+					var most uint64
+					queued, start := 0, live()
+					ac.set(func(op *radosclient.WriteOp, send sendFunc) (uint64, error) {
+						if !callsMethod(op.Steps(), "rgw_gc_queue_enqueue") {
+							return send()
+						}
+						queued++
+						most = max(most, live())
+						return 0, nil
+					})
+					if end == "an abort" {
+						Expect(s.Abort(ctx, up)).To(Succeed())
+					} else {
+						_, err := s.Complete(ctx, up, []op.CompletePart{part})
+						Expect(err).NotTo(HaveOccurred())
+					}
+					settle(s)
+					Expect(queued).To(BeNumerically(">=", 20), "the entries the stripes were queued in")
+					Expect(most-min(most, start)).To(BeNumerically("<", 32*mib), "an entry holds about 4 MiB")
+				})
+			}
 
 			DescribeTable("costs a completion and an abort, over those of a part sent once,",
 				func(ctx SpecContext, stats int, sizes []int) {

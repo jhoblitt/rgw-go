@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"syscall"
 	"time"
 
@@ -27,8 +28,34 @@ type completionHold struct {
 	s           *Store
 	ref         mpRef
 	cookie, tag string
-	// renewed is the gateway's time just before the hold was last renewed.
+	// renewed is the gateway's time just before the hold was last taken or
+	// renewed.
 	renewed time.Time
+}
+
+// left is how much of the lock's term the hold has at least, by both of the
+// gateway's clocks: the wall clock runs on while a host is suspended, and the
+// monotonic one is never set back. A term of zero never lapses.
+func (h *completionHold) left() time.Duration {
+	term := h.s.mp.lockMaxTime
+	if term <= 0 {
+		return math.MaxInt64
+	}
+	now := h.s.now()
+	return term - max(now.Sub(h.renewed), now.Round(0).Sub(h.renewed.Round(0)))
+}
+
+// mayFree reports whether the completion may still give an object of its upload
+// to the GC ahead of the upload's removal, for which half of abortMargin is
+// kept. Whoever takes a lapsed lock may complete the upload again, whose parts
+// are then no longer this completion's to free.
+func (h *completionHold) mayFree() bool { return h.left() > h.s.abortMargin()/2 }
+
+// searchUntil is when the completion stops looking for its parts' earlier
+// uploads: after earlierBudget, or once only abortMargin of the lock's term is
+// left, by when what it found has to go to the GC.
+func (h *completionHold) searchUntil() time.Time {
+	return h.s.now().Add(min(h.s.earlierBudget(), h.left()-h.s.abortMargin()))
 }
 
 // holdTries is how often check asks for a hold, first after holdWait and then

@@ -15657,10 +15657,18 @@ does the following.
 
     The search takes no longer than a quarter of `rgw_mp_lock_max_time`, nor
     than a minute, so that no number of uploads keeps an abort from ending
-    within its lock's term. An earlier upload that it does not find, whose stat
-    fails or that it has no time for is queued as radosgw queues it, by the
-    stripes of the last upload, and the request goes on. The last two are
-    logged.
+    within its lock's term. A completion's ends as well when 30 seconds of that
+    term are left, or a quarter of a term below two minutes. An earlier upload
+    that the search does not find, whose stat fails or that it has no time for
+    is queued as radosgw queues it, by the stripes of the last upload, and the
+    request goes on. The last two are logged.
+
+    The stripes go to the GC as they are listed, in entries of at most
+    `rgw_max_chunk_size`, so that however many a client makes them, the request
+    holds one entry of them at a time. radosgw lists all of them in memory
+    first (`docs/ceph-upstream-bugs.md`, "[radosgw's completion queues a part's
+    earlier uploads by the size of its last, however many there
+    are](ceph-upstream-bugs.md#radosgws-completion-queues-a-parts-earlier-uploads-by-the-size-of-its-last-however-many-there-are)").
 
   Six limits:
   - An earlier upload whose end is not found leaks the stripes it has past the
