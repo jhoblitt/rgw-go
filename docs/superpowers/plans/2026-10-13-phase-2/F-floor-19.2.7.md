@@ -3765,36 +3765,60 @@ Found on 2026-12-24 by T-12, on a cluster of each release.
 - **Depends on:** T-12's wrapper on main. Either order with F59, which changes a later step of the removal. **PR:** one.
   **Brief:** about 5 lines.
 
-### Task F79: auth, a system request's rgwx-uid gives its owner the owner's own name
+### Task F79: what only multisite uses is removed
 
-Found on 2026-12-24 by WP-56's review.
+The review of WP-56 found on 2026-12-24 that rgw-go serves `rgwx-uid` by half. The owner decided the same day to remove
+it, since multisite is excluded, then had the code searched for more of the kind and added what was found.
 
-- **Layer:** auth, op, s3. **Cluster:** no.
-- **Files:** `Identity` (`internal/op/identity.go`); `identity` (`internal/auth/identity.go`); `requesterOwner`
-  (`internal/op/deleteobject.go`); `aclOwner` (`internal/s3/bucket.go`); their specs.
-- **Security boundary:** yes: it decides who an ACL names as the owner. Adversarial review applies (PP-14).
-- **Why.** A system user's SigV4 request may name in `rgwx-uid` the user or the account it acts for. radosgw then takes
-  that one as the owner everywhere, with the user's own display name, and none for an account
-  ([rgw_auth_filters.h:255-260](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_filters.h#L255-L260),
-  [rgw_auth_filters.h:293-305](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_filters.h#L293-L305),
-  [rgw_auth_filters.h:270-275](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_filters.h#L270-L275),
-  [rgw_auth_filters.h:320-332](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_filters.h#L320-L332)).
-  rgw-go keeps the named owner's id alone:
-  - A delete marker and an upload's index entry hold that id beside the system user's display name, or beside the name of
-    the system user's own account.
-  - The ACL of a new bucket, object or upload names the system user, id and all, so the named user does not own what was
-    written for it. `docs/differences.md`, "A system request's rgwx-uid names its owner, not its user record", says the
-    owner is the named user's.
-- **Reach:** only radosgw's multisite connection sends `rgwx-uid`, multisite is excluded, and only a system user's own
-  signature carries it. So it goes after other fixes.
-- **Behaviour,** on both releases: for such a request the owner's id and name are the named user's, or the named account's
-  id and no name, in the marker, the upload's entry and the ACL alike. Any other request is as before.
-- **Specs:** each of the three, for a named user, a named account, and a system user that is itself in an account;
-  a system user without `rgwx-uid` and an ordinary user who sends it, unchanged. Deliberate breaks: the name taken from
-  the system user again, in each place; the ACL's id taken from it.
-- **s3-tests (PP-19):** none: its clients send no `rgwx-` parameter.
-- **Exclusions and registry:** none.
-- **Depends on:** WP-56 merged. **PR:** one. **Brief:** about 10 lines.
+- **Layer:** auth, op, admin, s3, driver. **Cluster:** yes, for item 3.
+- **Security boundary:** yes: items 1, 2, 4 and 5 decide who a request acts as, what secrets it is shown and which buckets
+  it reaches. Adversarial review applies (PP-14).
+- **Why.** Multisite came in with code ported whole. It is served by half, tested by nothing real, and in part it widens what
+  a system user may do.
+- **Behaviour,** on both releases:
+  1. **`rgwx-uid`** (`internal/auth/identity.go`, `verifier.go`, `browserupload.go`). A system user's request that names in
+     it the user or account it acts for is refused with 501 NotImplemented, on the S3 and the admin API, header-signed,
+     presigned and by form, for SigV4 and SigV2. Only radosgw's connection to another zone sends it
+     ([rgw_rest_conn.h:226](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_conn.h#L226),
+     [rgw_rest_conn.h:236](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_conn.h#L236)).
+     - The refusal comes after the signature is verified, so it tells nobody else that a key is a system user's. A signed
+       CORS preflight, whose signature is not compared, ignores the parameter, as today.
+     - Another user's, and an empty one, are ignored, as in radosgw.
+     - A request's owner is then always its own user or account. Rejected: ignoring it for a system user, which would store
+       the named user's data as the system user's and say nothing.
+  2. **`GET /admin/realm/period`** (`internal/admin/realm.go`) goes, and answers as its excluded POST does. Zones and
+     `radosgw-admin` pull a period with it
+     ([rgw_period_puller.cc:35](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_period_puller.cc#L35),
+     [rgw_period_puller.cc:36](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_period_puller.cc#L36)), and
+     for them it hands a system user the cloud tiers' secrets unmasked. The dashboard does not call it. It calls the realm
+     getters and `/admin/config?type=zone`, which stay.
+  3. **The bucket index log** (`logData` and `logOp`, `internal/driver`). No index operation asks for an entry, whatever the
+     zone's `log_data` says. rgw-go trims no such log.
+  4. **A bucket for another zonegroup** (`bucketZoneGroup` and `checkExisting`, `internal/op/bucketops.go`). A system user's
+     CreateBucket is held to this zonegroup as any other user's.
+  5. **Another zonegroup's bucket** (`redirectForeignBucket`, `internal/op/bucketops.go`) is 301 PermanentRedirect for every
+     request but GetBucketLocation: for a system user on the master zonegroup, and for a copy whose source is here.
+  6. **`update-type`** on `PUT /admin/metadata` (`internal/op/adminmetadata.go`): `update-by-version` and
+     `update-by-timestamp` are 501 NotImplemented, and nothing is stored. Rejected: ignoring them, which would overwrite a
+     newer entry. `always` and no `update-type` store as today, and any other value is still refused. The reply headers
+     `RGWX_UPDATE_VERSION` and `RGWX_UPDATE_STATUS` go. Its status codes stay.
+  7. **`Rgwx-Mtime`** (`setSystemMtime`, `internal/s3/putobject.go`) goes from the replies to a system user's writes.
+  8. **`x-amz-replication-status`, `x-rgw-replicated-from` and `x-rgw-replicated-at`** (`setReplicationHeaders`,
+     `internal/s3/getobject.go`) go from GetObject's and HeadObject's replies. A copy still drops the attributes behind them.
+- **Stays,** since a single zone needs it: reading the realm, zonegroup, zone and period at startup; every stored field and
+  class argument, zone traces included, which the formats shared with radosgw hold; a system user's exemption from quotas,
+  the usage log, bucket name rules and a read-only zone, since the dashboard's own user is one; the replication actions in
+  policies, which must still load.
+- **Specs:** each item on both releases, and what it leaves alone. For item 1 also a bad signature with the parameter, still
+  403 for a system user's key and another's alike. Item 3 on a cluster whose zone has `log_data` set: writes, deletes,
+  versions and uploads leave no log entry, and a radosgw reads the bucket. Deliberate breaks: each removal undone; in item
+  1 the parameter ignored, the refusal before the signature's verdict, and the preflight refused.
+- **s3-tests (PP-19):** none: its clients send none of these, and it has one zonegroup.
+- **Exclusions and registry:** `docs/exclusions.md`, "Multisite", lists all eight, and no longer says that the dashboard
+  calls the period getter. Each `docs/differences.md` entry that describes one is rewritten or removed, and so are the
+  registry's **rgw-go** lines on them. Announce it to rgw-rs.
+- **Depends on:** WP-56 merged; item 3 on T-12's fixture. **PR:** three: item 1; items 2, 4 and 5; items 3, 6, 7 and 8.
+  **Brief:** about 25 lines.
 
 ### Task F59: driver, a bucket's removal takes the OLH heads its index still names
 
@@ -3888,7 +3912,7 @@ key whose last version, the null one, a DELETE removed on a bucket never version
 | late sweep, once T-12's fixture is on main and the owner has decided | F76 | F66 merged; T-12's fixture; not beside F70, which changes the same functions |
 | late sweep, once T-12's wrapper is on main | F77 | T-12's wrapper of the Ceph client and its move of the purge's specs; not beside V41, V38 and V37, which change the same file |
 | late sweep, once T-12's wrapper is on main | F78 | T-12's wrapper of the Ceph client |
-| late sweep, after the other fixes | F79 | WP-56 merged |
+| late sweep, after the other fixes | F79 | WP-56 merged; T-12's fixture |
 
 F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
 controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so
