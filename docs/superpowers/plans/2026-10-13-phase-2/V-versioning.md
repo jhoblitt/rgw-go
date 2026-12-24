@@ -5240,7 +5240,8 @@ leaks its parts"), on main, and left open by V44. No task carried it.
   upload there; a copy of the winner's object. V44's specs drop their exception for CompleteMultipartUpload.
 - **s3-tests (PP-19):** none: the race needs steps held apart.
 - **Exclusions and registry:** the registry entry's rgw-go line; a new difference.
-- **Depends on:** V44, merged; V43 for `completeLocked`, whose text it changes. **PR:** one. **Brief:** about 20 lines.
+- **Depends on:** V44, merged; V43 for `completeLocked`, whose text it changes; WP-57, without which
+  `completedUpload` does not know a radosgw's head, and this task would free the parts of a live object. **PR:** one. **Brief:** about 20 lines.
 
 ### Task V49: an acknowledged null write is in no listing when a delete of the null version clears the key's OLH
 
@@ -6380,7 +6381,7 @@ recordings land one at a time through the controller.
 | after V33 | V43 | V33 and V32 merged; V32's completion reads the current version for a replay V43 found it still needs |
 | after T-12 | V40 | V33 merged; T-12 |
 | after V43 | V44 at once, right behind V43; then V45, then V46 | V43 merged, whose guarded completion V45 extends and whose schedules V46 uses; V46 changes `internal/driver/olh.go` as V45 does; V44 mends a write lost on main |
-| after V44 | V47; V48 | V44 merged, whose judged refusals both use; V48 also V43, whose `completeLocked` it changes |
+| after V44 | V47; V48 | V44 merged, whose judged refusals both use; V48 also V43, whose `completeLocked` it changes, and WP-57 |
 | after V45 | V49 | V44 and V45 merged: V45 changes the removal's completion just before the clear V49 guards |
 | after V47 | V51; V50, not beside V48 | V47 merged, whose `ontoItself` V51 changes and whose read of a refused head V50 extends; V48 changes the same step of a completion |
 | after T-12's tools | V52 | the tools merged, for its specs; it changes how a read follows an OLH, which V47 leaves alone |
