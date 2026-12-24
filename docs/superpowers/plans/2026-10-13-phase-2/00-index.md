@@ -34,7 +34,7 @@ The set's files:
 
 | File | Unit | Tasks |
 |---|---|---|
-| `00-index.md` | this index, and the shared tasks S1 to S36, S38 and S40 | 38 |
+| `00-index.md` | this index, and the shared tasks S1 to S36, S38, S39 and S40 | 39 |
 | `V-versioning.md` | the OLH protocol, versioned ops, ListObjectVersions, MFA delete | V0-V71 |
 | `L-object-lock.md` | object lock: configuration, retention, legal hold, enforcement | L1-L5b |
 | `C-lifecycle.md` | lifecycle configuration and the worker | C1-C27 |
@@ -2001,6 +2001,64 @@ where an ACL is evaluated".
   changes before it merges, a numbered task follows it. rgw-rs is told.
 - **Depends on:** nothing. **PR:** one. **Brief:** about 35 lines.
 
+### Task S39: a multipart upload is created and completed under the bucket's tags
+
+Found by BC-32's security review on 2026-12-23, on main, and numbered here (PP-12). Mechanism only.
+radosgw has the defect too: registry "radosgw judges a POST object without the bucket's tags",
+reproduced on v20.2.6.
+
+- **Layer:** authz. **Files:** `internal/authz/tagrule.go` and what adds the tags to a check's
+  environment; their specs. **Cluster:** for the specs and the s3-tests run.
+- **Security boundary:** authorization; adversarial review applies (PP-14).
+- **Why.** A policy that denies s3:PutObject on `s3:ResourceTag` of a bucket refuses a PutObject, a copy, a
+  part and a form. CreateMultipartUpload and CompleteMultipartUpload are judged with the tags of the
+  object that holds the key, as radosgw judges them
+  ([rgw_op.cc:6274-6289](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6274-L6289) and
+  [rgw_op.cc:6348-6363](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6348-L6363),
+  [rgw_op.cc:6941-6956](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6941-L6956) and
+  [rgw_op.cc:7021-7036](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7021-L7036)).
+  So the requester the Deny names completes an upload whose parts were put before the Deny, or by
+  another user, and the object is stored.
+- **Decision:** both are judged with the bucket's tags, as PutObject is. The object's own tags stay beside
+  them for a Deny alone, since a policy may close a tagged object to a new upload today.
+  - The two sets are not put under one key as its values. A Deny's `Null` or `ForAllValues` condition can
+    hold on the object's tag alone and not on both.
+  - An Allow does not read the object's tags. It would let a requester whom PutObject refuses create or
+    complete an upload over the object, and no part of theirs is stored by it: UploadPart reads the
+    bucket's tags alone.
+- **Behaviour,** on both releases, for s3:PutObject, and for the s3:PutObjectAcl and s3:PutObjectTagging
+  that CreateMultipartUpload's headers need:
+  1. An Allow, and a Deny, are given the bucket's tags under `s3:ResourceTag`, and answer as for a
+     PutObject of the key.
+  2. A Deny's condition also holds where the object's tag of the condition's key, read alone, makes it hold.
+     A key the object does not hold is read from the bucket alone.
+  3. So one kind of Deny that holds today stops: one that holds because the object lacks a key the bucket
+     has. A Deny on `Null` `true`, written to refuse buckets without the tag, refuses every upload of a new
+     key today, to a tagged bucket too, where PutObject is served.
+  4. A set that does not decode, the bucket's or the object's, refuses the request where a policy names the
+     key, as today for the object's.
+  5. `s3:ExistingObjectTag` and AbortMultipartUpload do not change.
+  6. The bucket's tags are in the record already loaded. A policy that names neither key costs no read, and
+     one that names `s3:ResourceTag` no read more than today.
+- **Specs,** on a cluster of each release by T-12's fixture: Create and Complete, each with the bucket's tag,
+  the object's, both with one value, both with two, and neither, under a Deny and under an Allow, for each
+  string operator family with its negated, `IfExists`, `ForAnyValue` and `ForAllValues` forms, a typed one,
+  `Null` with each value, and a condition value of `${s3:ResourceTag/<key>}`. The bucket's rows are compared
+  with a PutObject's answer to the same policy. Also: a completion of parts put before the Deny stores
+  nothing; each set undecodable; a versioned key, where the current version's tags are read, as today; and
+  the reads of a policy that names no tag, counted. Deliberate breaks: the bucket's tags left out for each
+  op, the object's left out, the object's given to an Allow, the two sets under one key, a key the object
+  lacks read as absent, and a read for a policy that names no tag.
+- **s3-tests (PP-19):** `test_bucket_policy_deny_resource_tag_multipart`, in the form of BC-32's
+  `test_post_object_bucket_policy_deny_resource_tag`: on a tagged bucket a user puts a part, the Deny is
+  set, and the user is then refused the completion, a new upload and a PutObject, and served all three in
+  a bucket of another value. radosgw serves the first two, so `fails_on_rgw`. The runs decide the
+  known-differences lines.
+- **Exclusions and registry:** a `docs/differences.md` entry beside "A POST object is judged with the bucket's
+  tags", with what becomes of the object's tags; the registry entry's **rgw-go** line. rgw-rs is told.
+- **Depends on:** BC-32's first pull request, which changes `tagRule`, and T-12's fixture. **PR:** one.
+  **Brief:** about 40 lines.
+
 ### Task S40: a request parses each policy once
 
 Found by S32 on 2026-12-24, on main, and numbered here (PP-12). Mechanism only.
@@ -2061,6 +2119,7 @@ Found by S32 on 2026-12-24, on main, and numbered here (PP-12). Mechanism only.
    - S33, S34 and S35, numbered on 2026-12-23 from S31's review, wait for S31. S35 waits for S34 too.
    - S36, numbered on 2026-12-23 from S34's review, waits for S34.
    - S38, WP-52 and T-12, added by the owner on 2026-12-23. S38 waits for nothing, WP-52 for WP-14, and T-12's moves for the owner's look at its plan. V40 waits for T-12.
+   - S39, numbered on 2026-12-23 from BC-32's security review, waits for BC-32's first pull request and for T-12's fixture. Until it lands a Deny on a bucket's tag does not refuse CreateMultipartUpload and CompleteMultipartUpload.
    - WP-45, WP-46 and WP-47, numbered on 2026-12-22 from WP-44's review, wait for WP-44. WP-45 and WP-46 lose acknowledged data, so they go before other new work.
    - WP-48, WP-49 and WP-50, numbered on 2026-12-23 from WP-46 and its review, wait for WP-46. WP-48 and WP-50 wait for WP-45 too, and WP-50 for WP-48's design. An operator's command can lose acknowledged data until WP-48, so it goes before the other two.
    - WP-54, numbered on 2026-12-23 from WP-42's review, waits for WP-42. A client is told its data is stored and cannot read it back, so it goes before other new work.
