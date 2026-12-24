@@ -19,12 +19,12 @@
 // hack/checkcluster/out/bin/, and run --built runs them in place of compiling.
 // It refuses a build of other sources, or one without a package it is to run.
 //
-// It fails without a cluster, and when a spec that is to run skips itself or a
-// package has no suite. The cluster is the one
-// RGW_GO_CLUSTER names, or else the shared one if the checkout is attached to
-// it, or else the checkout's own, by its client config under hack/rooket/out/;
-// it reads no other ceph.conf. A failure says whether the cluster broke, which
-// the health check taken again tells, or the specs failed.
+// A run fails without a cluster, and when a spec that is to run skips itself
+// or a package has no suite. The cluster is the one RGW_GO_CLUSTER names, or
+// else the shared one if the checkout is attached to it, or else the
+// checkout's own, by its client config under hack/rooket/out/; it reads no
+// other ceph.conf. A failure says whether the cluster broke, which the health
+// check taken again tells, or the specs failed.
 //
 // The results are in hack/checkcluster/out/RELEASE/: Ginkgo's report,
 // ginkgo.json, and run.json, which holds the cluster's id and version, the

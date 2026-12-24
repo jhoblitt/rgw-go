@@ -195,9 +195,9 @@ takes the cluster down under it, run it under a shared lock on the last one:
 `flock -s "$XDG_RUNTIME_DIR/rgw-go-check.rgw-go-<release>-shared.slot15"
 <command>`.
 
-`CLUSTER_START_WITH=<command>` runs the start through
-a command that spaces the host's cluster starts, which gets the suffix
-`shared`, the release and the start's command line.
+`CLUSTER_START_WITH=<command>` runs the start through a command that spaces
+the host's cluster starts, which gets the suffix `shared`, the release and the
+start's command line.
 
 The shared cluster keeps its OSD's disk in memory, `/dev/shm`, where a write
 takes a fraction of the time one takes on disk. The disk never takes more
@@ -205,17 +205,17 @@ than `CLUSTER_DISK_GB`, 6 GiB unless set; `CLUSTER_DISK=<directory>` puts it
 on disk instead, and `CLUSTER_DISK=memory` works for `make cluster-up` too. A
 run watches the cluster while its specs run, and stops with a message when
 the disk is 85 % full, where no run starts either, or the cluster no longer
-answers, since a write to a full cluster waits and never fails. A spec that writes without end can fill the
-disk faster than Ceph reports its use: the OSD then aborts, and the cluster
-has to be replaced, as the message says.
+answers, since a write to a full cluster waits and never fails. A spec that
+writes without end can fill the disk faster than Ceph reports its use: the OSD
+then aborts, and the cluster has to be replaced, as the message says.
 
 `make check-cluster` uses the shared cluster when the checkout is attached to
 it, else the checkout's own (`make cluster-up`), or the one `RGW_GO_CLUSTER`
 names. Without one it fails, and it reads no other `ceph.conf`. It fails too
 when a spec it picked skips itself or is pending, and when a package it picked
 runs no suite. A cluster runs sixteen spec processes at once, and runs wait
-for them in the order they came. A run that fails says which it was: the cluster
-broke, or the specs failed on a sound one.
+for them in the order they came. A run that fails says which it was: the
+cluster broke, or the specs failed on a sound one.
 
 `make check-cluster` compiles first, and may then wait for other runs. It can
 run in two parts: `make check-cluster-build PKGS=<packages>`, which compiles

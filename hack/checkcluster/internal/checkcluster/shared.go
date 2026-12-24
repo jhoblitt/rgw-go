@@ -162,7 +162,7 @@ func (s sharer) why(st site, f found) (string, error) {
 	case s.replace:
 		return "a new one was asked for", nil
 	case f.unread != nil:
-		return "", fmt.Errorf("the shared cluster %s is there, but its client config could not be read, which does not make it a broken one, so it "+
+		return "", fmt.Errorf("the client config of the shared cluster %s could not be read, which does not make it a broken one, so it "+
 			"was left alone. Try again; make cluster-shared RELEASE=%s REPLACE=true replaces it for everybody, once no run is on it: %w",
 			st.Name, s.release, f.unread)
 	case f.broken != nil:
