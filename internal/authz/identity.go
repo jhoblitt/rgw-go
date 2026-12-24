@@ -145,6 +145,16 @@ func (v identity) PermMask() acl.Permission {
 	return acl.Permission(s.Perm)
 }
 
+// levelLacks reports whether the key that signed the request is of a subuser
+// whose access level, its permission mask, limits it and lacks perm. full
+// limits nothing, and any other level lacks acl.PermInvalid. An admin or
+// system user's subuser is not limited: op.Run would let it past the refusal,
+// and so past max_buckets, which op.CreateBucket checks after the permission.
+func (v identity) levelLacks(perm acl.Permission) bool {
+	mask := v.PermMask()
+	return mask != acl.PermFullControl && perm&mask != perm && !v.id.Admin
+}
+
 // ACLOwner is get_aclowner
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_auth.cc#L1019-L1030 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth.cc#L1039-L1050 at v20.2.4):

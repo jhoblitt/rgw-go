@@ -15,7 +15,8 @@ import (
 // authz.Evaluator implements it; OwnerOnly is the development stub.
 type Authorizer interface {
 	// VerifyUser authorizes an action with no bucket, such as ListAllMyBuckets
-	// and CreateBucket, against the identity's own policies.
+	// and CreateBucket, against the identity's own policies and, where none
+	// decides, its subuser's access level.
 	VerifyUser(ctx context.Context, r *Request, a policy.Action) error
 	// VerifyBucket authorizes a against r.BucketRec with perm as the ACL permission.
 	VerifyBucket(ctx context.Context, r *Request, a policy.Action, perm acl.Permission) error

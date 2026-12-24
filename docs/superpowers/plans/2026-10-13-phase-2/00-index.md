@@ -2056,6 +2056,29 @@ reads this list.
   evaluation. Target: 3 allocations and within 5% of the earlier time, with no answer changed. It touches
   what a Deny refuses, so it gets adversarial review (PP-14).
 
+## Deferred to phase 3
+
+Work a phase 2 task leaves to phase 3. Phase 3's planning reads this list and turns each item
+into a task.
+
+1. **A subuser's access level where phase 3's operations are decided by ownership (S38).** S38 limits
+   ListBuckets and CreateBucket. Each operation below takes the same rule in the change that first serves
+   it: it limits a subuser of a user outside any account, not the user's own keys, an account's users or
+   root, a role, or a user with the admin or system flag. A policy that decides comes first, but for
+   AssumeRole. The rules are those of [ceph/ceph#75532](https://github.com/ceph/ceph/pull/75532) at
+   f9d271df71c3; read its state again before the task.
+   - GetUsage, S3's `GET /?usage`, needs `read`. `/admin/usage` asks for the caps and does not change.
+   - The topic API: GetTopicAttributes, GetTopic and ListTopics need READ_ACP, and CreateTopic,
+     SetTopicAttributes and DeleteTopic need WRITE_ACP, which only `full` holds. A bucket notification
+     that names a topic needs `write` where no topic policy allows sns:Publish. `acl.PermFor` gives no SNS
+     action a permission today, so it refuses each to any level below `full`.
+   - The metadata search configuration: its GET needs READ_ACP, its POST and DELETE need WRITE_ACP.
+   - AssumeRole is refused to a subuser below `full` before the role's trust policy is read, whatever that
+     policy allows: the role's session would hold no level.
+   - A session token carries the level of the key that asked for it, and the check reads the token's, not
+     the subuser's record. S38's specs hold no token, since phase 2 authenticates none: the change that
+     does crosses each level with ListBuckets, CreateBucket and each operation above.
+
 ## Deferred to phase 4
 
 Work a phase 2 task leaves to phase 4. Phase 4's planning reads this list and turns each item

@@ -218,6 +218,8 @@ storage_classes=$("${s3tests}" classes "${s3tests_flags[@]}" --release "")
 # The fixture users' keys are fixed, so every run writes the same conf.
 readonly main_id=s3tests-main main_key=S3MAIN000000000000AK
 readonly main_secret=s3main-secret-0123456789abcdefghijklmnopqrstuv
+readonly main_read_key=S3MAINREAD0000000000
+readonly main_read_secret=s3mainread-secret-0123456789abcdefghijklmnopqr
 readonly alt_id=s3tests-alt alt_key=S3ALT0000000000000AK
 readonly alt_secret=s3alt-secret-0123456789abcdefghijklmnopqrstuv
 readonly tenant=s3tt tenant_uid=s3tests-tenant tenant_key=S3TENANT0000000000AK
@@ -250,6 +252,10 @@ ensure_account() {
 }
 
 ensure_user "${main_id}" "${main_key}" "${main_secret}"
+# A subuser of the main user's that holds read access, unless it has it already.
+admin user info --uid "${main_id}" | jq -e --arg ak "${main_read_key}" 'any(.keys[]; .access_key == $ak)' >/dev/null ||
+	admin subuser create --uid "${main_id}" --subuser "${main_id}:read" --access read --key-type s3 \
+		--access-key "${main_read_key}" --secret-key "${main_read_secret}" >/dev/null
 # The main user's TOTP device, given afresh on every run, and the conf lines
 # that name it for the MFA tests.
 mfa_conf=$("${s3tests}" mfa "${s3tests_flags[@]}" --release "${release}" --rooket "${rooket}" --uid "${main_id}")
@@ -282,6 +288,8 @@ email = ${main_id}@rgw-go.test
 api_name = ${api_name}
 access_key = ${main_key}
 secret_key = ${main_secret}
+read_subuser_access_key = ${main_read_key}
+read_subuser_secret_key = ${main_read_secret}
 storage_classes = ${storage_classes}
 ${mfa_conf}
 

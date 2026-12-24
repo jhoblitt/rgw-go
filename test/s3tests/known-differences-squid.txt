@@ -360,3 +360,6 @@
 
 # A delete that names no version, on a bucket whose versioning is suspended, is refused when a bucket policy Deny covers the tags of the null version it removes, as is its key of a DeleteObjects; radosgw reads the current version's tags, or none for a DeleteObjects, and removes the null version (differences: "A delete is checked with the tags of the version it removes")
 ^s3tests\.functional\.test_s3::test_bucket_policy_deny_delete_existing_tag_suspended_null_version$
+
+# A subuser's access level limits creating and listing its user's buckets, so one with read creates none; radosgw serves both whatever the level (differences: "A subuser's access level limits creating and listing its user's buckets")
+^s3tests\.functional\.test_s3::test_subuser_read_access_creates_no_bucket$

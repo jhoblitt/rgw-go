@@ -489,10 +489,6 @@ var _ = Describe("Evaluator", func() {
 			Expect(f.putObject(ro, "priv", "x")).To(MatchError(op.ErrAccessDenied),
 				"WRITE outside the mask, though the ACL grants alice FULL_CONTROL")
 		})
-
-		It("lists its buckets: S3 has no user ACL, so the mask is never checked", func() {
-			Expect(f.eval.VerifyUser(f.ctx, f.req(ro, "", ""), policy.S3ListAllMyBuckets)).To(Succeed())
-		})
 	})
 
 	Describe("a bucket policy", func() {
