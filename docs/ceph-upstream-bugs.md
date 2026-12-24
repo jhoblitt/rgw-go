@@ -20413,8 +20413,8 @@ Every new entry adds its row to this table, in document order.
   when the part names an algorithm, and an UploadPart or an UploadPartCopy
   that names nothing is too once the bucket has a default encryption. A
   CompleteMultipartUpload that names an algorithm is then answered 200, and
-  its object is unencrypted. Reproduced on running radosgw v20.2.6 on
-  2026-12-24; the parts were recorded on v19.2.7 and v20.2.4 on 2026-12-23.
+  its object is unencrypted. Reproduced to the completed object on running
+  radosgw v20.2.6 on 2026-12-24, and v19.2.7 and v20.2.4 on 2026-12-23.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - `verify_permission` makes the policy's keys of `crypt_attribute_map`
     ([rgw_op.cc:3975](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3975),
@@ -20460,10 +20460,18 @@ Every new entry adds its row to this table, in document order.
     both. In a bucket without the default the part was 403. An UploadPartCopy,
     over plain HTTP, was answered as an UploadPart. Without the policy the
     same part was 200 too, and neither it nor its upload had a
-    `user.rgw.crypt` attr in RADOS; the parts stored under the policy were not
-    read there.
-  - Not run: v20.2.6 over TLS, a completion on v19.2.7 or v20.2.4, and Amazon
-    S3's own answer to such a part.
+    `user.rgw.crypt` attr in RADOS; the parts stored under the policy and the
+    default were not read there.
+  - Reproduced on v19.2.7 and v20.2.4, without a default, by a spec that runs
+    on both (`test/integration/phase2_encryption_test.go`), over plain HTTP and
+    with the `X-Forwarded-Proto: https` a proxy that ends TLS sends
+    (`rgw_trust_forwarded_https`): each step of the v20.2.6 sequence had the
+    same answer. The RADOS object of the part that named `AES256` held the
+    bytes that were sent, a GET returned the completed object without an
+    encryption header, and neither RADOS object of it had a `user.rgw.crypt`
+    attr.
+  - Not run: v20.2.6 over TLS, a completion under a default on v19.2.7 or
+    v20.2.4, and Amazon S3's own answer to such a part.
 - **Impact:** an owner whose policy requires encryption has unencrypted
   objects written under it. Any upload created without encryption before the
   policy, or by a principal it does not name, can still be filled and
@@ -20471,8 +20479,9 @@ Every new entry adds its row to this table, in document order.
   has a default its parts need name nothing. An upload created under the
   policy is unaffected: it has to name an algorithm itself, and is encrypted,
   or refused without a key server.
-- **Releases:** v20.2.6 to the completed object, and v19.2.7 and v20.2.4 for
-  the parts, on running clusters. By the source v19.2.8
+- **Releases:** v19.2.7, v20.2.4 and v20.2.6, to the completed object, on
+  running clusters; with a default, the parts alone on the first two. By the
+  source v19.2.8
   ([rgw_op.cc:3975](https://github.com/ceph/ceph/blob/v19.2.8/src/rgw/rgw_op.cc#L3975),
   [rgw_op.cc:6355](https://github.com/ceph/ceph/blob/v19.2.8/src/rgw/rgw_op.cc#L6355)) and
   v21.2.2
@@ -40252,7 +40261,8 @@ Every new entry adds its row to this table, in document order.
   last step of "[radosgw passes an unencrypted part through a policy that
   requires
   encryption](#radosgw-passes-an-unencrypted-part-through-a-policy-that-requires-encryption)".
-  Reproduced on running radosgw v20.2.6 on 2026-12-24.
+  Reproduced on running radosgw v20.2.6 on 2026-12-24, and v19.2.7 and
+  v20.2.4 on 2026-12-23.
 - **Evidence:** paths are under `src/rgw/`.
   - `RGWCompleteMultipart::verify_permission` adds the encryption condition
     keys from `crypt_attribute_map`, which `init_meta_info` fills from the
@@ -40292,10 +40302,12 @@ Every new entry adds its row to this table, in document order.
     `s3:x-amz-server-side-encryption`, the completion of an upload created
     without encryption was 403 without the header and 200 with
     `x-amz-server-side-encryption: AES256`, and a GET returned the object
-    without an encryption header. The KMS key id and the SSE-C algorithm were
-    not run.
-- **Releases:** v20.2.6 on a running cluster. By the source v19.2.7 and
-  v20.2.4; v20.2.5 too, whose
+    without an encryption header. v19.2.7 and v20.2.4 answered the same, over
+    plain HTTP and with a proxy's `X-Forwarded-Proto: https`
+    (`test/integration/phase2_encryption_test.go`). The KMS key id and the
+    SSE-C algorithm were not run.
+- **Releases:** v19.2.7, v20.2.4 and v20.2.6 on running clusters. By the
+  source v20.2.5 too, whose
   `verify_permission` adds the same keys
   ([rgw_op.cc:7204-7219](https://github.com/ceph/ceph/blob/v20.2.5/src/rgw/rgw_op.cc#L7204-L7219))
   and whose `verify_encryption` reads the request only for an SSE-C upload
