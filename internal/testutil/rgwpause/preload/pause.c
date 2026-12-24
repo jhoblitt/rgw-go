@@ -3,7 +3,8 @@
  * its thread describes the request to the process that listens on the Unix
  * socket $RGW_PAUSE_SOCKET and waits for its answer, one byte. That process
  * decides which request to hold; while it holds one, radosgw's other threads
- * go on, unless they need a lock the held one has. Every request is one
+ * go on, unless they need a lock the held one has: gateway.go names the
+ * requests a Squid radosgw sends under such a lock. Every request is one
  * radosgw built, and reaches librados unchanged.
  *
  * No thread waits for good. A request goes on at once when the listener closes

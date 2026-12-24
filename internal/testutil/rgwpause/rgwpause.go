@@ -2,6 +2,13 @@
 // to RADOS, so that a spec can act there, or end the radosgw. It stands in for
 // nothing: every request is one radosgw built, and reaches Ceph unchanged.
 //
+//	gw := rgwpause.Start(ctx, site) // a cephsite.Store
+//	link := gw.Hold(rgwpause.At{Pool: index, Step: "exec rgw.bucket_link_olh"})
+//	// ... a PUT to gw.URL, in a goroutine ...
+//	_, err := link.Reached(ctx) // the PUT is about to link its version
+//	// ... what the spec does meanwhile ...
+//	err = link.Release()
+//
 // A library in radosgw's LD_PRELOAD describes each request to a Listener in
 // the spec's process before it is sent, and waits for the answer.
 package rgwpause
