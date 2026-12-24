@@ -4,8 +4,10 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/jhoblitt/rgw-go/internal/meta"
+	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 )
 
@@ -60,4 +62,25 @@ func cancelAfter(cancel context.CancelFunc) func(sendFunc) (uint64, error) {
 		cancel()
 		return v, err
 	}
+}
+
+// statHook is an object store whose StatObject and StatForRemoval run fn
+// once, after the first read either answers: a write landing between a
+// delete's object-lock check and its removal.
+type statHook struct {
+	op.ObjectStore
+	once sync.Once
+	fn   func()
+}
+
+func (h *statHook) StatObject(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error) {
+	st, err := h.ObjectStore.StatObject(ctx, rec, key)
+	h.once.Do(h.fn)
+	return st, err
+}
+
+func (h *statHook) StatForRemoval(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error) {
+	st, err := h.ObjectStore.StatForRemoval(ctx, rec, key)
+	h.once.Do(h.fn)
+	return st, err
 }
