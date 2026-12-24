@@ -124,17 +124,18 @@ var _ = Describe("bucket versioning routes", cephtest.CheckCluster, func() {
 		Context("with a verifier for alice's device", func() {
 			const mfaOn = `<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">` +
 				`<Status>Enabled</Status><MfaDelete>Enabled</MfaDelete></VersioningConfiguration>`
+			var device mfaDevice
 			BeforeEach(func() {
-				w.alice.Info.MFAIDs = []string{mfaSerial}
-				w.env.MFA = deviceVerifier()
+				device = addDevice(w.store, &w.alice.Info)
+				w.env.MFA = w.store
 			})
 			It("makes the MFA delete change a verified x-amz-mfa allows", func(ctx SpecContext) {
-				expectEmptyXML(w.send(w.alice, http.MethodPut, "/plain?versioning", mfaOn, "x-amz-mfa", "SERIAL 123456"), http.StatusOK)
+				expectEmptyXML(w.send(w.alice, http.MethodPut, "/plain?versioning", mfaOn, "x-amz-mfa", device.fill("SERIAL CODE")), http.StatusOK)
 				Expect(w.bucket(ctx).Info.Flags).To(Equal(uint32(meta.BucketVersioned | meta.BucketMFAEnabled)))
 			})
 			It("refuses it with 403 AccessDenied for a code the device does not take, writing nothing", func(ctx SpecContext) {
 				before := w.bucket(ctx).Version
-				expectRefused(ctx, w.send(w.alice, http.MethodPut, "/plain?versioning", mfaOn, "x-amz-mfa", "SERIAL 654321"),
+				expectRefused(ctx, w.send(w.alice, http.MethodPut, "/plain?versioning", mfaOn, "x-amz-mfa", device.fill("SERIAL WRONG")),
 					before, http.StatusForbidden, "AccessDenied")
 			})
 		})

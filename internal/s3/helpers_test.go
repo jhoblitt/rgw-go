@@ -267,6 +267,37 @@ func expectError(rec *httptest.ResponseRecorder, status int, code string) {
 	Expect(rec.Header().Get("Accept-Ranges")).To(Equal("bytes"), "end_header's error branch, rgw_rest.cc:620-624 at v19.2.6")
 }
 
+// loggedValues is the JSON of the records captureLog collected, less the
+// attributes a digit run can fall into by chance: the time, the elapsed
+// nanoseconds and the random request id.
+func loggedValues(buf *bytes.Buffer) string {
+	GinkgoHelper()
+	recs := logRecords(buf)
+	for _, rec := range recs {
+		delete(rec, "time")
+		delete(rec, "elapsed")
+		delete(rec, "request_id")
+	}
+	data, err := json.Marshal(recs)
+	Expect(err).NotTo(HaveOccurred())
+	return string(data)
+}
+
+// mfaParsed is a GET of target as user, parsed, in an env whose verifier is
+// v, carrying one x-amz-mfa header per value, in order.
+func mfaParsed(ctx context.Context, target string, user *meta.UserInfo, v op.MFAVerifier, values ...string) s3.Parsed {
+	GinkgoHelper()
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	for _, val := range values {
+		req.Header.Add("X-Amz-Mfa", val)
+	}
+	p, err := s3.ParseRequest(req, s3.Config{}, time.Unix(1, 0))
+	Expect(err).NotTo(HaveOccurred())
+	p.Req.Identity = op.Identity{User: user, Owner: meta.UserOwner(user.UserID)}
+	p.Req.Env = &op.Env{MFA: v}
+	return p
+}
+
 func encodeACL(p acl.Policy) []byte {
 	e := denc.NewEncoder()
 	p.Encode(e, denc.Squid)

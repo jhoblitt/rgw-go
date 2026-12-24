@@ -1,6 +1,7 @@
 package s3_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"go/token"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -27,6 +29,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/s3"
 	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 	"github.com/jhoblitt/rgw-go/internal/xmltext"
@@ -724,5 +727,64 @@ var _ = Describe("AnonymousOnly", func() {
 		res, err = anon.AuthenticateBrowserUpload(ctx, creds)
 		Expect(err).To(MatchError(op.ErrNotImplemented), "AuthenticatorFunc")
 		Expect(res).To(BeNil(), "AuthenticatorFunc never answers its function's anonymous identity")
+	})
+})
+
+var _ = Describe("PostAuthInit's x-amz-mfa", storeless.Spec, func() {
+	It("notes the header in an env without a verifier", func(ctx SpecContext) {
+		p := mfaParsed(ctx, "/plain/k", &meta.UserInfo{UserID: meta.UserID{ID: "alice"}, MFAIDs: []string{"SERIAL"}}, nil, "SERIAL 123456")
+		Expect(s3.PostAuthInit(ctx, p)).To(Succeed())
+		Expect(p.Req.MFAPresent).To(BeTrue())
+		Expect(p.Req.MFAVerified).To(BeFalse())
+	})
+	It("checks no code in an env without a verifier", func(ctx SpecContext) {
+		p := mfaParsed(ctx, "/plain/k", &meta.UserInfo{UserID: meta.UserID{ID: "alice"}, MFAIDs: []string{"SERIAL"}}, nil, "SERIAL 123456")
+		Expect(s3.PostAuthInit(ctx, p)).To(Succeed())
+		Expect(p.Req.MFAVerified).To(BeFalse())
+	})
+
+	// The driver's verifier, the only one there is, never gives a true verdict
+	// beside an error, so no cluster can answer this.
+	DescribeTable("logs a check that could not run and carries on unverified",
+		func(ctx SpecContext, verdict bool) {
+			buf := captureLogAt(slog.LevelDebug)
+			verifier := &opfakes.FakeMFAVerifier{}
+			verifier.VerifyMFAReturns(verdict, errors.New("otp check of device \"SERIAL\" in user:alice: rados: ret=-5"))
+			alice := &meta.UserInfo{UserID: meta.UserID{ID: "alice"}, MFAIDs: []string{"SERIAL"}}
+			p := mfaParsed(ctx, "/plain/k", alice, verifier, "SERIAL 123456")
+			Expect(s3.PostAuthInit(ctx, p)).To(Succeed())
+			Expect(p.Req.MFAVerified).To(BeFalse())
+			Expect(logRecords(buf)).To(ContainElement(SatisfyAll(
+				HaveKeyWithValue("level", "WARN"),
+				HaveKeyWithValue("error", ContainSubstring("rados: ret=-5")),
+			)), buf.String())
+			Expect(loggedValues(buf)).NotTo(ContainSubstring("123456"))
+		},
+		Entry("even a true verdict beside the error", true),
+	)
+})
+
+var _ = Describe("the handler's x-amz-mfa", storeless.Spec, func() {
+	// net/textproto refuses the header line, and net/http answers the bare
+	// 400 it gives a request it cannot read.
+	It("never sees a NUL: net/http answers 400 to a header value holding one before any handler runs", func(ctx SpecContext) {
+		env := testEnv(nil)
+		var seen *op.Request
+		h := s3.NewHandler(env, s3.AnonymousOnly{}, testConfig(s3.Config{}))
+		h.Register("get_obj", ok(&seen))
+		srv := httptest.NewServer(h)
+		DeferCleanup(srv.Close)
+		var d net.Dialer
+		conn, err := d.DialContext(ctx, "tcp", srv.Listener.Addr().String())
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(conn.Close)
+		_, err = fmt.Fprintf(conn, "GET /plain/k HTTP/1.1\r\nHost: %s\r\nX-Amz-Mfa: SERIAL 123456\x00\r\nConnection: close\r\n\r\n", srv.Listener.Addr())
+		Expect(err).NotTo(HaveOccurred())
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(resp.Body.Close)
+		Expect(resp.StatusCode).To(Equal(http.StatusBadRequest))
+		Expect(resp.Header.Get("x-amz-request-id")).To(BeEmpty(), "the handler never ran")
+		Expect(seen).To(BeNil())
 	})
 })

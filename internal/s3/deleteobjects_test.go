@@ -194,12 +194,13 @@ var _ = Describe("multi_object_delete", cephtest.CheckCluster, func() {
 				Expect(w.stat(ctx, "b&c").Exists).To(BeFalse())
 			})
 			Describe("on a bucket with MFA delete", func() {
+				var device mfaDevice
 				BeforeEach(func(ctx SpecContext) {
 					w.setBucketInfo(ctx, func(i *meta.BucketInfo) { i.Flags |= meta.BucketVersioned | meta.BucketMFAEnabled })
 					w.putVersion(ctx, "a", "v1", "x")
 					w.putVersion(ctx, "src", "v1", "x")
-					w.alice.Info.MFAIDs = []string{mfaSerial}
-					w.env.MFA = deviceVerifier()
+					device = addDevice(w.store, &w.alice.Info)
+					w.env.MFA = w.store
 				})
 				expectKept := func(ctx context.Context) {
 					GinkgoHelper()
@@ -211,7 +212,7 @@ var _ = Describe("multi_object_delete", cephtest.CheckCluster, func() {
 					expectKept(ctx)
 				})
 				It("deletes the keys of a request naming a version under the owner's verified x-amz-mfa", func(ctx SpecContext) {
-					rec := post(deleteDoc("<Key>a</Key>", "<Key>src</Key><VersionId>v1</VersionId>"), "x-amz-mfa", "SERIAL 123456")
+					rec := post(deleteDoc("<Key>a</Key>", "<Key>src</Key><VersionId>v1</VersionId>"), "x-amz-mfa", device.fill("SERIAL CODE"))
 					Expect(rec.Code).To(Equal(200), rec.Body.String())
 					Expect(w.versionsOf(ctx, "a")).To(HaveLen(2))
 					w.markerOf(ctx, "a")
@@ -223,16 +224,16 @@ var _ = Describe("multi_object_delete", cephtest.CheckCluster, func() {
 					w.markerOf(ctx, "src")
 				})
 				It("answers a request naming no version whose x-amz-mfa does not verify with the status line alone, as S3 fails it", func(ctx SpecContext) {
-					expectStatusLine(post(deleteDoc("<Key>a</Key>", "<Key>src</Key>"), "x-amz-mfa", "SERIAL 654321"), 403)
+					expectStatusLine(post(deleteDoc("<Key>a</Key>", "<Key>src</Key>"), "x-amz-mfa", device.fill("SERIAL WRONG")), 403)
 					expectKept(ctx)
 				})
 			})
 			It("deletes the keys of a request whose x-amz-mfa does not verify on a bucket without MFA delete", func(ctx SpecContext) {
 				w.setBucketInfo(ctx, func(i *meta.BucketInfo) { i.Flags |= meta.BucketVersioned })
-				w.alice.Info.MFAIDs = []string{mfaSerial}
-				w.env.MFA = deviceVerifier()
+				device := addDevice(w.store, &w.alice.Info)
+				w.env.MFA = w.store
 				w.putVersion(ctx, "src", "v1", "x")
-				rec := post(deleteDoc("<Key>a</Key>", "<Key>src</Key><VersionId>v1</VersionId>"), "x-amz-mfa", "SERIAL 654321")
+				rec := post(deleteDoc("<Key>a</Key>", "<Key>src</Key><VersionId>v1</VersionId>"), "x-amz-mfa", device.fill("SERIAL WRONG"))
 				Expect(rec.Code).To(Equal(200), rec.Body.String())
 				w.markerOf(ctx, "a")
 				Expect(w.versionsOf(ctx, "src")).To(Equal([]meta.ObjKey{{Name: "src"}}))

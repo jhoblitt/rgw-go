@@ -187,16 +187,22 @@ var _ = Describe("delete_obj", cephtest.CheckCluster, func() {
 		Entry("naming versionId=null", "/plain/src?versionId=null"),
 	)
 	Describe("on a bucket with MFA delete", func() {
-		var before []meta.ObjKey
+		var (
+			before []meta.ObjKey
+			device mfaDevice
+		)
 		BeforeEach(func(ctx SpecContext) {
 			w.setBucketInfo(ctx, func(i *meta.BucketInfo) { i.Flags |= meta.BucketVersioned | meta.BucketMFAEnabled })
 			w.putVersion(ctx, "src", "v1", "one")
 			before = w.versionsOf(ctx, "src")
-			w.alice.Info.MFAIDs = []string{mfaSerial}
-			w.env.MFA = deviceVerifier()
+			device = addDevice(w.store, &w.alice.Info)
+			w.env.MFA = w.store
 		})
 		DescribeTable("deletes a version only under the owner's verified x-amz-mfa, and a delete marker needs none",
 			func(ctx SpecContext, target string, deleted bool, hdr ...string) {
+				if len(hdr) > 0 {
+					hdr = []string{hdr[0], device.fill(hdr[1])}
+				}
 				rec := w.send(w.alice, http.MethodDelete, target, "", hdr...)
 				if deleted {
 					expectNoContent(rec)
@@ -207,15 +213,15 @@ var _ = Describe("delete_obj", cephtest.CheckCluster, func() {
 				Expect(w.versionsOf(ctx, "src")).To(Equal(before))
 			},
 			Entry("a version without x-amz-mfa", "/plain/src?versionId=v1", false),
-			Entry("a version under a code that does not verify", "/plain/src?versionId=v1", false, "x-amz-mfa", "SERIAL 654321"),
-			Entry("a version under the owner's verified code", "/plain/src?versionId=v1", true, "x-amz-mfa", "SERIAL 123456"),
+			Entry("a version under a code that does not verify", "/plain/src?versionId=v1", false, "x-amz-mfa", "SERIAL WRONG"),
+			Entry("a version under the owner's verified code", "/plain/src?versionId=v1", true, "x-amz-mfa", "SERIAL CODE"),
 			Entry("the null version without x-amz-mfa", "/plain/src?versionId=null", false),
 			Entry("no version without x-amz-mfa", "/plain/src", true),
 		)
 		It("refuses a version to another requester's own verified code", func(ctx SpecContext) {
 			w.grantBob(ctx, acl.PermWrite)
-			w.bob.Info.MFAIDs = []string{mfaSerial}
-			expectError(w.send(w.bob, http.MethodDelete, "/plain/src?versionId=v1", "", "x-amz-mfa", "SERIAL 123456"), 403, "AccessDenied")
+			bobs := addDevice(w.store, &w.bob.Info)
+			expectError(w.send(w.bob, http.MethodDelete, "/plain/src?versionId=v1", "", "x-amz-mfa", bobs.fill("SERIAL CODE")), 403, "AccessDenied")
 			Expect(w.versionsOf(ctx, "src")).To(Equal(before))
 		})
 	})
