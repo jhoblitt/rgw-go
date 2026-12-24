@@ -156,7 +156,11 @@ func (s *Store) now() time.Time { return s.sysobj.now() }
 // and
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_putobj_processor.cc#L787 at v20.2.4),
 // the owner the ACL the ops hand the driver is built with, so both read
-// alike.
+// alike, unless the bucket's owner owns what another writes: an anonymous
+// user's object, or one the bucket's Ownership gives it (acl.CannedFor). The
+// entry then names the object's owner, as Amazon S3's listing does, where
+// radosgw's names the requester until its next set_attrs (docs/differences.md,
+// "rgw-go stores and enforces ownership controls a floor radosgw ignores").
 func entryOwner(attrs map[string][]byte) (id, displayName string) {
 	o, err := policyOwner(attrs[meta.AttrACL])
 	if err != nil {

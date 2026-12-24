@@ -331,12 +331,14 @@ func confBool(r *op.Request, name string) bool {
 
 // createS3Policy is create_s3_policy for the requester's ACL owner
 // (authz.DefaultACL), whose bucket-owner grants name s->bucket_owner, which
-// a create has not set yet. An unknown canned ACL or a grant radosgw cannot
+// a create has not set yet. The bucket is its creator's under every
+// Ownership, and the op holds the ACL to the one the request names
+// (enforcedOver). An unknown canned ACL or a grant radosgw cannot
 // parse is InvalidArgument, and a grantee that does not exist is radosgw's
 // -ENOENT, NoSuchKey.
 func createS3Policy(ctx context.Context, r *op.Request) (acl.Policy, error) {
 	res := authz.UserResolver{Users: r.Env.Users, Accounts: r.Env.Accounts}
-	p, err := authz.DefaultACL(ctx, r, res, aclOwner(r.Identity), acl.Owner{})
+	p, err := authz.DefaultACL(ctx, r, res, aclOwner(r.Identity), acl.Owner{}, acl.ObjectWriter)
 	if err != nil {
 		return acl.Policy{}, authz.ErrorFor(err)
 	}

@@ -28,7 +28,8 @@ type Upload struct {
 	// time of an upload's initiation.
 	Initiated time.Time
 	Placement meta.PlacementRule
-	// Attrs are the head xattrs the completed object receives.
+	// Attrs are the head xattrs the completed object receives, HeadACL's
+	// aside.
 	Attrs map[string][]byte
 	// WriteTag is the completed head's idtag and tail_tag; radosgw passes the
 	// request id
@@ -54,6 +55,9 @@ type Upload struct {
 	// radosgw compares only a checksum it combined
 	// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7295-L7341 at v20.2.4).
 	SuppliedChecksum *ChecksumRequest
+	// HeadACL is the encoded ACL Complete stores on the object in place of the
+	// upload's own, request-scoped as WriteTag is; nil keeps the upload's.
+	HeadACL []byte
 }
 
 // UploadParams shapes CreateUpload.

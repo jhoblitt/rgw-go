@@ -195,8 +195,12 @@ func (o *CompleteMultipart) Execute(ctx context.Context, r *Request) error {
 	if err != nil {
 		return err
 	}
+	headACL, err := completedACL(ctx, r)
+	if err != nil {
+		return err
+	}
 	res, err := r.Env.Multipart.Complete(ctx, &Upload{
-		ID: o.UploadID, Bucket: r.BucketRec, Key: writeKey(r), WriteTag: r.ID,
+		ID: o.UploadID, Bucket: r.BucketRec, Key: writeKey(r), WriteTag: r.ID, HeadACL: headACL,
 		IfMatch: storeCondition(o.IfMatch), IfNoneMatch: storeCondition(o.IfNoneMatch), SuppliedChecksum: supplied,
 	}, o.Parts)
 	if err != nil {
@@ -215,6 +219,27 @@ func (o *CompleteMultipart) Execute(ctx context.Context, r *Request) error {
 
 // Complete does nothing: the handler logs usage once the response is written.
 func (o *CompleteMultipart) Complete(context.Context, *Request) {}
+
+// completedACL is the ACL a completion stores in place of the upload's, nil
+// for the upload's own. An upload begun before its bucket was set to
+// BucketOwnerEnforced carries the ACL its initiator asked for, public perhaps,
+// which would apply once the setting is gone; Amazon S3 keeps an object
+// written under it the bucket owner's, "even if you re-enable ACLs"
+// (https://docs.aws.amazon.com/AmazonS3/latest/userguide/about-object-ownership.html).
+// v21 stores the upload's ACL whatever the setting
+// (https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L7807-L7810 at v21.1.2;
+// docs/differences.md, "rgw-go stores and enforces ownership controls a floor
+// radosgw ignores").
+func completedACL(ctx context.Context, r *Request) ([]byte, error) {
+	if !ownerEnforced(r.BucketRec) {
+		return nil, nil
+	}
+	p, err := bucketOwnerACL(ctx, r.BucketRec)
+	if err != nil {
+		return nil, err
+	}
+	return encodeAt(p, r.Env.Zone.Release()), nil
+}
 
 // readCompleteUpload is execute's read of upload id's info, nil for an
 // upload GetUpload does not find, which MultipartStore.Complete answers, as

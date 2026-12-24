@@ -91,13 +91,17 @@ var (
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L5866-L5883 at v19.2.6,
 	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6512-L6529 at v20.2.4).
 	ErrTooManyGrants = errors.New("acl: too many grants")
+	// ErrNotSupported is v21's -ERR_ACLS_NOT_SUPPORTED, for a request naming
+	// an ACL that a bucket whose setting is BucketOwnerEnforced does not take
+	// (https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_acl_s3.cc#L692-L697 at v21.1.2).
+	ErrNotSupported = errors.New("acl: acls are not supported")
 )
 
 // ParseError is a failure with the message radosgw sets in s->err.message,
 // empty where it sets none: ParseS3XML's, whose Err is ErrInvalid or
-// ErrUnresolvableEmail; a PutACLs refusal's; ParseOwnership's, whose Err
-// wraps ErrInvalid; and ParseOwnershipXML's, whose Err wraps
-// ErrMalformedXML.
+// ErrUnresolvableEmail; a PutACLs refusal's; ACLsDisabled's, whose Err is
+// ErrNotSupported; ParseOwnership's, whose Err wraps ErrInvalid; and
+// ParseOwnershipXML's, whose Err wraps ErrMalformedXML.
 type ParseError struct {
 	Message string
 	Err     error
@@ -445,6 +449,10 @@ func writeText(b *strings.Builder, name, text string) {
 // anonymousUser is RGW_USER_ANON_ID, the anonymous user's id.
 const anonymousUser = "anonymous"
 
+// bucketOwnerFullControl is the one canned ACL a bucket's Ownership changes
+// the meaning of (CannedFor).
+const bucketOwnerFullControl = "bucket-owner-full-control"
+
 // Canned is rgw::s3::create_canned_acl
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_acl_s3.cc#L678-L689)
 // over create_canned
@@ -452,7 +460,8 @@ const anonymousUser = "anonymous"
 // FULL_CONTROL to owner, then the grants the canned ACL names. The policy
 // belongs to owner, or to bucketOwner when owner is the anonymous user, who
 // still gets the FULL_CONTROL grant. The names compare exactly; ErrInvalid
-// for one radosgw does not know.
+// for one radosgw does not know. A new object's canned ACL also depends on
+// its bucket's Ownership: that is CannedFor.
 func Canned(owner, bucketOwner Owner, canned string) (Policy, error) {
 	p := Policy{Owner: owner}
 	if sameOwner(owner.ID, anonymousUser) {
@@ -472,7 +481,7 @@ func Canned(owner, bucketOwner Owner, canned string) (Policy, error) {
 		if !sameOwner(bucketOwner.ID, owner.ID) {
 			p.ACL.AddGrant(canonGrant(bucketOwner.ID, bucketOwner.DisplayName, PermRead))
 		}
-	case "bucket-owner-full-control":
+	case bucketOwnerFullControl:
 		if !sameOwner(bucketOwner.ID, owner.ID) {
 			p.ACL.AddGrant(canonGrant(bucketOwner.ID, bucketOwner.DisplayName, PermFullControl))
 		}

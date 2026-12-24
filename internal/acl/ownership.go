@@ -102,6 +102,56 @@ func OwnershipOf(attrs map[string][]byte) Ownership {
 	return o
 }
 
+// CannedFor is v21's create_canned_acl
+// (https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_acl_s3.cc#L678-L707 at v21.1.2):
+// the policy of a new object, or of the upload that becomes one, that owner
+// writes with the canned ACL canned, "" for none, into a bucket whose setting
+// is own and whose ACL names bucketOwner:
+//   - under BucketOwnerEnforced only no canned ACL and
+//     bucket-owner-full-control are taken, and bucketOwner owns the object.
+//     Any other name, private and one radosgw does not know included, is
+//     ACLsDisabled's error;
+//   - under BucketOwnerPreferred bucketOwner owns an object written with
+//     bucket-owner-full-control;
+//   - every other write is Canned's, the writer's own.
+//
+// A policy bucketOwner owns by its setting gives it FULL_CONTROL and nobody
+// else anything. v21 gives the writer FULL_CONTROL as well, which Amazon S3
+// does not: "the bucket owner has full control access, and the object writer
+// no longer has full control access"
+// (https://docs.aws.amazon.com/AmazonS3/latest/userguide/about-object-ownership.html;
+// docs/differences.md, "rgw-go stores and enforces ownership controls a floor
+// radosgw ignores").
+//
+// It is not for CreateBucket or PutBucketAcl, whose policy is a bucket's, nor
+// for PutObjectAcl, which leaves an object its owner.
+func CannedFor(owner, bucketOwner Owner, own Ownership, canned string) (Policy, error) {
+	switch own {
+	case BucketOwnerEnforced:
+		if canned != "" && canned != bucketOwnerFullControl {
+			return Policy{}, ACLsDisabled()
+		}
+		owner = bucketOwner
+	case BucketOwnerPreferred:
+		if canned == bucketOwnerFullControl {
+			owner = bucketOwner
+		}
+	case ObjectWriter:
+	}
+	return Canned(owner, bucketOwner, canned)
+}
+
+// MsgACLsDisabled is the message v21 sets for an ACL a bucket under
+// BucketOwnerEnforced does not take, on a write and in PutACLs
+// (https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_acl_s3.cc#L694-L697 and
+// https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L6868-L6872 at v21.1.2).
+const MsgACLsDisabled = "Cannot set ACLs when ObjectOwnership is BucketOwnerEnforced."
+
+// ACLsDisabled refuses a write that names an ACL a bucket under
+// BucketOwnerEnforced does not take: a *ParseError around ErrNotSupported with
+// MsgACLsDisabled.
+func ACLsDisabled() error { return &ParseError{Message: MsgACLsDisabled, Err: ErrNotSupported} }
+
 // MaxOwnershipXML is the longest body ParseOwnershipXML reads: 1 MiB,
 // rgw_max_put_param_size's default
 // (https://github.com/ceph/ceph/blob/v21.1.2/src/common/options/rgw.yaml.in#L164-L171 at v21.1.2),

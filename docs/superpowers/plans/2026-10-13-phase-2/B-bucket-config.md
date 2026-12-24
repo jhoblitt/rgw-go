@@ -1670,7 +1670,9 @@ first release line to carry it (b3733296c8e), cited at that tag.
   (`createS3Policy`); `internal/acl/ownership.go` (`CannedFor`, beside `acl.Canned`,
   `internal/acl/s3xml.go:414`). POST object's call is BC-32's. **Cluster:** no.
 - **Consumes:** BC-28a's `OwnershipOf`. **Produces:** `acl.CannedFor(owner, bucketOwner acl.Owner,
-  own acl.Ownership, canned string) (acl.Policy, error)`.
+  own acl.Ownership, canned string) (acl.Policy, error)`, whose rules BC-32 states ("The `acl`
+  field"), and `acl.ErrNotSupported`, which `authz.ErrorFor` maps to 400
+  AccessControlListNotSupported.
 - **Behaviour:**
   1. **Evaluation.** Under BucketOwnerEnforced an object ACL grants nothing
      ([rgw_common.cc:1630-1638](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_common.cc#L1630-L1638)), read from
@@ -1685,6 +1687,8 @@ first release line to carry it (b3733296c8e), cited at that tag.
      ([rgw_acl_s3.cc:678-706](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_acl_s3.cc#L678-L706)). PutObject, CopyObject
      and CreateMultipartUpload take it here; POST object takes it from the start, as BC-32 builds
      its canned ACL with `acl.CannedFor`.
+     An object the bucket owner owns so carries its FULL_CONTROL alone, as AWS has it. A completion
+     under BucketOwnerEnforced stores that ACL, whatever its upload was begun with.
   3. **AWS where v21 stops short.** v21 ignores only object ACLs, and builds a grant-header ACL
      without looking at the ownership ([rgw_rest_s3.cc:2629-2644](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_rest_s3.cc#L2629-L2644)).
      The task quotes AWS's "Controlling ownership of objects and disabling ACLs" page, with its
@@ -1985,13 +1989,42 @@ BC-29's and BC-32's specs.
      `docs/differences.md` entry naming what it refuses. The form's signature covers the raw
      field, so only a holder of the secret chooses the bytes this lenience reads. Then BC-30's
      `Check` runs on the decoded document, the signature fields marked checked as radosgw marks
-     them. The `acl` field is a canned ACL built by `acl.CannedFor` (BC-28e) under the bucket's
-     `acl.OwnershipOf` ("Bad canned ACLs"), and `tagging` a Tagging document
+     them. The `acl` field is a canned ACL built by `acl.CannedFor` (BC-28e; "The `acl` field"
+     below), and `tagging` a Tagging document
      ([rgw_rest_s3.cc:3080-3118](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L3080-L3118),
      [rgw_rest_s3.cc:3216-3254](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3216-L3254)).
   8. No Content-Length is 411 MissingContentLength, and one over `rgw_max_put_size` is 400
      EntityTooLarge ([rgw_rest.cc:1413-1429](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L1413-L1429),
      [rgw_rest.cc:1413-1429](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L1413-L1429)).
+
+  **The `acl` field.** `acl.CannedFor` (`internal/acl/ownership.go`) is v21's `create_canned_acl`
+  with Amazon S3's grants:
+
+  `func CannedFor(owner, bucketOwner acl.Owner, own acl.Ownership, canned string) (acl.Policy, error)`
+
+  - `owner` is the authenticated requester's ACL owner, the anonymous user's without a `policy`
+    field, as `newObjectACL` (`internal/s3/putobject.go`) passes PutObject's; `bucketOwner` is
+    `op.BucketACLFor(ctx, r.BucketRec)`'s `Owner`; `own` is `acl.OwnershipOf(r.BucketRec.Attrs)`,
+    which answers BucketOwnerEnforced for a setting that cannot be read; `canned` is the field's
+    value as sent, `""` without the field. All of it is in the loaded bucket: the call reads no
+    store.
+  - BucketOwnerEnforced: `""` and `bucket-owner-full-control` give the bucket owner's private ACL;
+    any other value, `private` and an unknown one included, is `acl.ErrNotSupported`, 400
+    AccessControlListNotSupported.
+  - BucketOwnerPreferred: `bucket-owner-full-control` gives the bucket owner's private ACL.
+  - Every other case is `acl.Canned`: the writer owns the object, and an unknown name is
+    `acl.ErrInvalid`, 400 InvalidArgument.
+  - Both refusals carry "Bad canned ACLs", which `send_response` puts over the message
+    `create_canned_acl` set
+    ([rgw_rest_s3.cc:3534-3540](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_rest_s3.cc#L3534-L3540),
+    [rgw_rest_s3.cc:3695](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_rest_s3.cc#L3695)). `authz.ErrorFor`
+    maps the two errors for PutObject, but `internal/authz` imports `internal/op`, so the op cannot
+    call it: it maps them itself, or takes the ACL from a hook the handler sets.
+  - The op never calls `acl.Canned`, which would skip the setting, and reads no `x-amz-acl` or
+    `x-amz-grant-*` header, as radosgw's POST object reads none.
+  - Specs: `""`, `private`, `public-read`, `bucket-owner-full-control` and an unknown name under each
+    setting and none, by another account's user and by the anonymous user, as
+    `internal/authz/ownershipwrite_test.go` has them for the other writes.
 
   VerifyPermission is s3:PutObject on the key's ARN, with the effective encryption in the
   environment ([rgw_op.cc:4592-4605](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4592-L4605),

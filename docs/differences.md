@@ -8287,15 +8287,9 @@ rgw-go does the following.
   ([rgw_op.cc:7960-7972](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L7960-L7972)), as
   the floors' and rgw-go's do under any setting.
 
-  The stored ACLs stay as they are, and grant again once the setting is
-  changed, as in Amazon S3. That includes the ACL of an object written, or an
-  upload begun, while the setting held. It is still its writer's, who owns the
-  object again from then on. In Amazon S3 "objects written to the bucket while
-  the Bucket owner enforced setting was applied are still owned by the bucket
-  owner"
-  ([about-object-ownership.md:64](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/about-object-ownership.md?plain=1#L64)).
-  ListObjects, ListMultipartUploads and ListParts still name that writer as
-  the owner, as v21.1.2's do
+  The ACLs stored before the setting stay as they are, and grant again once it
+  is changed, as in Amazon S3. ListObjects, ListMultipartUploads and ListParts
+  still name such an object's or upload's writer as the owner, as v21.1.2's do
   ([rgw_rest_s3.cc:2062](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_rest_s3.cc#L2062),
   [rgw_rest_s3.cc:5001-5003](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_rest_s3.cc#L5001-L5003),
   [rgw_rest_s3.cc:4931-4932](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_rest_s3.cc#L4931-L4932)).
@@ -8314,10 +8308,113 @@ rgw-go does the following.
   ownership setting it cannot
   read](ceph-upstream-bugs.md#v21-lets-a-buckets-acls-grant-under-an-ownership-setting-it-cannot-read)").
 
+  PutObject, CopyObject and CreateMultipartUpload build the new object's ACL
+  under the destination bucket's setting (`acl.CannedFor`,
+  `internal/acl/ownership.go`), as v21.1.2's `create_canned_acl` does
+  ([rgw_acl_s3.cc:678-707](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_acl_s3.cc#L678-L707)).
+  Under BucketOwnerEnforced they take no canned ACL or
+  `bucket-owner-full-control`, and the bucket's owner owns the object. Any
+  other name, `private` and one no release knows included, is 400
+  AccessControlListNotSupported with the message above. Under
+  BucketOwnerPreferred the bucket's owner owns an object written with
+  `bucket-owner-full-control`, and the writer owns any other. Under
+  ObjectWriter, and in a bucket without the setting, the writer owns every
+  object but an anonymous writer's, as on both floors. rgw-go differs from
+  v21.1.2 where Amazon S3 does:
+  - on an object the setting gives the bucket's owner, that owner holds the
+    only grant. v21.1.2 gives the writer FULL_CONTROL as well
+    ([rgw_acl_s3.cc:407-419](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_acl_s3.cc#L407-L419)),
+    so the writer keeps reading the object and setting its ACL, under
+    BucketOwnerPreferred at once and under BucketOwnerEnforced from the day
+    the setting is removed. Amazon S3: "the bucket owner has full control
+    access, and the object writer no longer has full control access"
+    (https://docs.aws.amazon.com/AmazonS3/latest/userguide/about-object-ownership.html, read in
+    [AWS's copy of the guide](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/about-object-ownership.md)).
+    So whoever begins an upload in another's bucket with
+    `bucket-owner-full-control` under BucketOwnerPreferred needs
+    s3:ListMultipartUploadParts from a policy to list its parts, as under
+    BucketOwnerEnforced, since ListParts is judged by the upload's ACL.
+    v21.1.2's grant allows it;
+  - under BucketOwnerEnforced a grant header is refused with the same 400,
+    whatever it grants and before its grantee is looked up. v21.1.2 stores
+    the ACL the header asks for, and the writer owns the object
+    ([rgw_rest_s3.cc:2629-2644](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_rest_s3.cc#L2629-L2644)).
+    Amazon S3: "All S3 PUT requests must either specify the
+    bucket-owner-full-control canned ACL or not specify an ACL, or these
+    requests will fail"
+    (https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html, read in
+    [AWS's copy of the guide](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/object-ownership-error-responses.md)).
+    A grant header beside a canned ACL is 400 InvalidRequest under every
+    setting, as in v21.1.2;
+  - a completion under BucketOwnerEnforced stores the bucket owner's ACL,
+    whatever ACL its upload was begun with (`completedACL`,
+    `internal/op/completemultipart.go`). v21.1.2 stores the upload's
+    ([rgw_op.cc:7807-7810](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L7807-L7810)), so an
+    upload begun with `public-read` before the setting becomes an object that
+    is public once the setting is removed. Amazon S3: "objects written to the
+    bucket while the Bucket owner enforced setting was applied are still
+    owned by the bucket owner"
+    ([about-object-ownership.md:64](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/about-object-ownership.md?plain=1#L64)). It says nothing of an upload that was already
+    begun; rgw-go takes the object as written when it is completed. Under the
+    other two settings the object takes the upload's ACL, which the setting at
+    its beginning decided;
+  - PutObjectAcl leaves an object its owner under every setting that takes it.
+    v21.1.2 builds `bucket-owner-full-control` under BucketOwnerPreferred as an
+    ACL the bucket's owner owns, and so refuses it on another writer's object
+    with 403 AccessDenied, "Cannot modify ACL Owner"
+    ([rgw_op.cc:6908-6920](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L6908-L6920)). Amazon
+    S3 gives the bucket's owner "new objects that are written with the
+    `bucket-owner-full-control` canned ACL", and no other;
+  - ListObjects and ListObjectVersions name the owner of the object's ACL. The
+    index entry v21.1.2 writes names the requester
+    ([rgw_op.cc:4872-4875](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L4872-L4875)), so its
+    listing and its GetObjectAcl name two owners. So do a floor's for an
+    anonymous writer's object, on any bucket: its canned ACL names the bucket's
+    owner ([rgw_acl_s3.cc:683-687](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_acl_s3.cc#L683-L687),
+    [rgw_acl_s3.cc:683-687](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_acl_s3.cc#L683-L687)),
+    its index entry the requester
+    ([rgw_op.cc:4286-4288](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4286-L4288),
+    [rgw_op.cc:4499-4501](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4499-L4501)).
+
+  ListMultipartUploads names an upload's initiator as its owner too, under
+  every setting, as radosgw's does
+  ([rgw_rest_s3.cc:4242-4244](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L4242-L4244),
+  [rgw_rest_s3.cc:4760-4762](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L4760-L4762),
+  [rgw_rest_s3.cc:5001-5003](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_rest_s3.cc#L5001-L5003)).
+  ListParts names the owner of the upload's ACL
+  ([rgw_rest_s3.cc:4931-4932](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_rest_s3.cc#L4931-L4932)). So
+  the two name two owners for an upload the setting gives the bucket's owner,
+  in rgw-go as in v21.1.2.
+
+  A requester who may not write, or whose policies refuse s3:PutObjectAcl for
+  an ACL that needs it, gets 403 before the ACL is judged. PutObject then
+  refuses a public canned ACL under the bucket's block of public ACLs with 403
+  before the 400, as v21.1.2 orders the two
+  ([rgw_op.cc:4467-4475](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L4467-L4475)).
+  CopyObject and CreateMultipartUpload, for which v21.1.2 checks no block,
+  answer the 400.
+
+  `docs/ceph-upstream-bugs.md` has these five as "[v21 leaves the writer
+  FULL_CONTROL of an object it gives the bucket's
+  owner](ceph-upstream-bugs.md#v21-leaves-the-writer-full_control-of-an-object-it-gives-the-buckets-owner)",
+  "[v21 stores a grant header's ACL under
+  BucketOwnerEnforced](ceph-upstream-bugs.md#v21-stores-a-grant-headers-acl-under-bucketownerenforced)",
+  "[v21 completes an upload begun before BucketOwnerEnforced with its
+  writer's
+  ACL](ceph-upstream-bugs.md#v21-completes-an-upload-begun-before-bucketownerenforced-with-its-writers-acl)",
+  "[v21 refuses PutObjectAcl's bucket-owner-full-control under
+  BucketOwnerPreferred](ceph-upstream-bugs.md#v21-refuses-putobjectacls-bucket-owner-full-control-under-bucketownerpreferred)"
+  and "[v21's listing names the writer of an object the bucket's owner
+  owns](ceph-upstream-bugs.md#v21s-listing-names-the-writer-of-an-object-the-buckets-owner-owns)".
+
   A floor radosgw serving the same bucket enforces none of this: it reads no
   setting, so through it every stored ACL still grants, and the bucket's
-  owner is refused an object whose ACL does not grant to it.
-  BucketOwnerEnforced holds only for requests that rgw-go serves.
+  owner is refused an object whose ACL does not grant to it. An object rgw-go
+  gave the bucket's owner is to it that owner's like any other, and its writer
+  needs a policy there too. An object written through the floor takes any ACL
+  and is its writer's: under BucketOwnerEnforced rgw-go grants nothing by that
+  ACL, but it grants again, and names the writer the owner, once the setting
+  is removed. BucketOwnerEnforced holds only for requests that rgw-go serves.
 
   Its three ops differ from v21.1.2's in two ways. No ACL grant authorizes the
   three. v21.1.2 falls back to the bucket's ACL with the READ_ACP and
@@ -8347,11 +8444,7 @@ rgw-go does the following.
   defaults differ only when the bucket's ACL changed owner between the
   request's load and the retry. The S3 handler does not route the three ops
   yet, so each still answers 501 NotImplemented ("ownershipControls
-  requests are served as v21 serves them", above). Nor does this tree
-  enforce the setting in full: under it PutObject, CopyObject and
-  CreateMultipartUpload still store any canned ACL or grant header, which
-  grants nothing until the setting is changed. The three ops stay unrouted
-  until those are refused.
+  requests are served as v21 serves them", above).
 - **DeleteObjects asks for MFA for the keys that name a version.** On a
   bucket with MFA delete, rgw-go refuses a DeleteObjects any of whose keys
   names a version, `null` included, with 403 AccessDenied through its

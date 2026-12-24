@@ -495,6 +495,12 @@ its checks against the source at a named tag.
 | [v21's BucketOwnerEnforced leaves the bucket's ACL granting](#v21s-bucketownerenforced-leaves-the-buckets-acl-granting) | pending | pending | ✓ |
 | [v21's BucketOwnerEnforced leaves each object to the owner its ACL names](#v21s-bucketownerenforced-leaves-each-object-to-the-owner-its-acl-names) | pending | pending | ✓ |
 | [v21 lets a bucket's ACLs grant under an ownership setting it cannot read](#v21-lets-a-buckets-acls-grant-under-an-ownership-setting-it-cannot-read) | pending | pending | ✓ |
+| [v21 leaves the writer FULL_CONTROL of an object it gives the bucket's owner](#v21-leaves-the-writer-full_control-of-an-object-it-gives-the-buckets-owner) | pending | pending | ✓ |
+| [v21 stores a grant header's ACL under BucketOwnerEnforced](#v21-stores-a-grant-headers-acl-under-bucketownerenforced) | pending | pending | ✓ |
+| [v21 completes an upload begun before BucketOwnerEnforced with its writer's ACL](#v21-completes-an-upload-begun-before-bucketownerenforced-with-its-writers-acl) | pending | pending | ✓ |
+| [v21 refuses PutObjectAcl's bucket-owner-full-control under BucketOwnerPreferred](#v21-refuses-putobjectacls-bucket-owner-full-control-under-bucketownerpreferred) | pending | pending | ✓ |
+| [v21's listing names the writer of an object the bucket's owner owns](#v21s-listing-names-the-writer-of-an-object-the-buckets-owner-owns) | pending | pending | ✓ |
+| [v21's Swift API and NFS ignore BucketOwnerEnforced](#v21s-swift-api-and-nfs-ignore-bucketownerenforced) | pending | pending | ✓ |
 | [radosgw's null version removal takes the data of a null PutObject that links after it](#radosgws-null-version-removal-takes-the-data-of-a-null-putobject-that-links-after-it) | pending | pending | ✓ |
 | [cls_otp verifies any stored window, an OSD CPU cost per check](#cls_otp-verifies-any-stored-window-an-osd-cpu-cost-per-check) | pending | pending | ✓ |
 | [radosgw's otp metadata put stores a device without a seed, whose codes anyone can make](#radosgws-otp-metadata-put-stores-a-device-without-a-seed-whose-codes-anyone-can-make) | pending | pending | ✓ |
@@ -31171,6 +31177,8 @@ Every new entry adds its row to this table, in document order.
   ("[v21's CreateBucket stores an ACL other than private on a bucket it
   makes
   BucketOwnerEnforced](#v21s-createbucket-stores-an-acl-other-than-private-on-a-bucket-it-makes-bucketownerenforced)"),
+  so does a Swift POST of the bucket as a container ("[v21's Swift API and NFS
+  ignore BucketOwnerEnforced](#v21s-swift-api-and-nfs-ignore-bucketownerenforced)"),
   and so does a PutBucketAcl through a radosgw older than v21 in the same
   zone, which knows no setting.
 - **Releases:** v21.1.2 and ceph main 8274733cec9; not v19.2.7 or v20.2.4.
@@ -31263,6 +31271,254 @@ Every new entry adds its row to this table, in document order.
   2026-12-23 found no report; ceph's pull requests are not yet searched.
 - **Found:** phase 2 task BC-28e, 2026-12-23, by its review. Derived from the
   source, not reproduced.
+
+## v21 leaves the writer FULL_CONTROL of an object it gives the bucket's owner
+
+- **Kind:** defect, possibly security-relevant: where a bucket's object
+  ownership makes the bucket's owner the owner of a new object, v21 still
+  grants the writer FULL_CONTROL in the object's ACL. At v21.1.2 and ceph main
+  8274733cec9 (2026-12-23); v19.2.7 and v20.2.4 have no ownership controls.
+  Unreproduced: derived from the source.
+- **Evidence:**
+  - `create_canned_acl` sets the policy's owner to the bucket's under
+    BucketOwnerEnforced, and under BucketOwnerPreferred for
+    `bucket-owner-full-control`, then passes `create_canned` the writer as
+    the owner
+    ([rgw_acl_s3.cc:691-706](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_acl_s3.cc#L691-L706) at v21.1.2;
+    [rgw_acl_s3.cc:691-706](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_acl_s3.cc#L691-L706) at 8274733cec9),
+    whose first grant is that owner's FULL_CONTROL
+    ([rgw_acl_s3.cc:407-419](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_acl_s3.cc#L407-L419) at v21.1.2).
+    The bucket's owner gets a grant only for `bucket-owner-full-control`.
+  - Amazon S3 on BucketOwnerPreferred: "the bucket owner has full control
+    access, and the object writer no longer has full control access", and on
+    BucketOwnerEnforced: "These objects are not owned by the object writer,
+    even if you re-enable ACLs"
+    (https://docs.aws.amazon.com/AmazonS3/latest/userguide/about-object-ownership.html, in [AWS's copy of the guide](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/about-object-ownership.md)).
+  - The `object_ownership` s3-tests compare the owner GetObjectAcl names, and
+    never its grants.
+- **Trigger:** a writer other than the bucket's owner sends a PutObject,
+  CopyObject or CreateMultipartUpload with `bucket-owner-full-control` under
+  BucketOwnerPreferred, or with it or no ACL under BucketOwnerEnforced.
+- **Impact:** under BucketOwnerPreferred the writer still reads the object
+  and sets its ACL, a public one included, after the bucket's owner takes
+  back the permission it wrote by. Under BucketOwnerEnforced the grant sleeps
+  until the setting is removed.
+- **Releases:** v21.1.2 and ceph main 8274733cec9; not v19.2.7 or v20.2.4.
+- **rgw-go:** does not reproduce it. The bucket's owner holds the only grant
+  (`acl.CannedFor`, `internal/acl/ownership.go`;
+  `docs/differences.md`, "rgw-go stores and enforces ownership controls a
+  floor radosgw ignores").
+- **Upstream:** pending. A search of tracker.ceph.com for
+  bucket-owner-full-control, BucketOwnerPreferred, BucketOwnerEnforced,
+  create_canned_acl and AccessControlListNotSupported on 2026-12-23 found no
+  report; ceph's pull requests are not yet searched. To be
+  sent for reproduction.
+- **Found:** phase 2 task BC-28e, 2026-12-23, reading v21.1.2's ACL writes
+  beside Amazon S3's page. Derived from the source, not reproduced.
+
+## v21 stores a grant header's ACL under BucketOwnerEnforced
+
+- **Kind:** defect: a write that names its ACL by `x-amz-grant-*` headers
+  passes BucketOwnerEnforced, which refuses one that names a canned ACL. At
+  v21.1.2 and ceph main 8274733cec9 (2026-12-23); v19.2.7 and v20.2.4 have no
+  ownership controls. Unreproduced: derived from the source.
+- **Evidence:**
+  - `create_s3_policy` hands a request with a grant header to
+    `create_policy_from_headers`, which takes no ownership and makes the
+    writer the owner; only the canned path takes the setting
+    ([rgw_rest_s3.cc:2629-2644](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_rest_s3.cc#L2629-L2644) and
+    [rgw_acl_s3.cc:709-727](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_acl_s3.cc#L709-L727) at v21.1.2;
+    [rgw_rest_s3.cc:2770-2785](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_rest_s3.cc#L2770-L2785) at 8274733cec9).
+  - Amazon S3: "PUT requests that contain other ACLs (for example, custom
+    grants to certain AWS accounts) fail and return a 400 error with the
+    error code AccessControlListNotSupported"
+    (https://docs.aws.amazon.com/AmazonS3/latest/userguide/about-object-ownership.html, in [AWS's copy of the guide](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/about-object-ownership.md)).
+- **Trigger:** a PutObject, CopyObject or CreateMultipartUpload with an
+  `x-amz-grant-*` header into a bucket under BucketOwnerEnforced.
+- **Impact:** the writer owns an object of a bucket whose owner is said to own
+  every one, and the grants apply once the setting is removed. While it holds,
+  they grant nothing.
+- **Releases:** v21.1.2 and ceph main 8274733cec9; not v19.2.7 or v20.2.4.
+- **rgw-go:** does not reproduce it. It answers 400
+  AccessControlListNotSupported (`createS3Policy`, `internal/authz/write.go`)
+  (`docs/differences.md`, "rgw-go stores and enforces ownership controls a
+  floor radosgw ignores").
+- **Upstream:** pending; searched as for "[v21 leaves the writer FULL_CONTROL of an object it gives the bucket's owner](#v21-leaves-the-writer-full_control-of-an-object-it-gives-the-buckets-owner)".
+- **Found:** phase 2 task BC-28e, 2026-12-23, reading v21.1.2's ACL writes
+  beside Amazon S3's page. Derived from the source, not reproduced.
+
+## v21 completes an upload begun before BucketOwnerEnforced with its writer's ACL
+
+- **Kind:** defect: an object completed while BucketOwnerEnforced is set takes
+  the ACL its upload was created with, whenever that was. At v21.1.2 and ceph
+  main 8274733cec9 (2026-12-23); v19.2.7 and v20.2.4 have no ownership
+  controls. Unreproduced: derived from the source.
+- **Evidence:**
+  - `RGWInitMultipart` stores the ACL on the upload's meta object, and
+    `RGWCompleteMultipart::execute` reads no setting before it completes the
+    upload into an object with the meta object's attrs
+    ([rgw_op.cc:7807-7810](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L7807-L7810) at v21.1.2;
+    [rgw_op.cc:8096-8099](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_op.cc#L8096-L8099) at 8274733cec9).
+  - Amazon S3: "objects written to the bucket while the Bucket owner enforced
+    setting was applied are still owned by the bucket owner"
+    (https://docs.aws.amazon.com/AmazonS3/latest/userguide/about-object-ownership.html, in [AWS's copy of the guide](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/about-object-ownership.md)).
+    It does not speak of an upload already begun.
+- **Trigger:** CreateMultipartUpload with `public-read`, then
+  PutBucketOwnershipControls with BucketOwnerEnforced, then
+  CompleteMultipartUpload.
+- **Impact:** once the setting is removed, the object is its writer's, and
+  public.
+- **Releases:** v21.1.2 and ceph main 8274733cec9; not v19.2.7 or v20.2.4.
+- **rgw-go:** does not reproduce it. The completion stores the bucket owner's
+  ACL (`completedACL`, `internal/op/completemultipart.go`)
+  (`docs/differences.md`, "rgw-go stores and enforces ownership controls a
+  floor radosgw ignores").
+- **Upstream:** pending; searched as for "[v21 leaves the writer FULL_CONTROL of an object it gives the bucket's owner](#v21-leaves-the-writer-full_control-of-an-object-it-gives-the-buckets-owner)".
+- **Found:** phase 2 task BC-28e, 2026-12-23, reading v21.1.2's ACL writes
+  beside Amazon S3's page. Derived from the source, not reproduced.
+
+## v21 refuses PutObjectAcl's bucket-owner-full-control under BucketOwnerPreferred
+
+- **Kind:** defect: under BucketOwnerPreferred the writer of an object cannot
+  give the bucket's owner full control of it afterwards. At v21.1.2 and ceph
+  main 8274733cec9 (2026-12-23); v19.2.7 and v20.2.4 have no ownership
+  controls. Unreproduced: derived from the source.
+- **Evidence:** `RGWPutACLs` builds its canned ACL by the same
+  `create_s3_policy` as a new object's
+  ([rgw_rest_s3.cc:4105-4115](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_rest_s3.cc#L4105-L4115) at v21.1.2),
+  whose `create_canned_acl` names the bucket's owner the policy's
+  ([rgw_acl_s3.cc:699-704](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_acl_s3.cc#L699-L704) at v21.1.2).
+  `execute` then finds the owner changed and answers 403 AccessDenied, "Cannot
+  modify ACL Owner"
+  ([rgw_op.cc:6908-6920](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L6908-L6920) at v21.1.2;
+  [rgw_op.cc:7195-7206](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_op.cc#L7195-L7206) at 8274733cec9).
+  Amazon S3 changes the owner of "new objects that are written with the
+  bucket-owner-full-control canned ACL" alone
+  (https://docs.aws.amazon.com/AmazonS3/latest/userguide/about-object-ownership.html, in [AWS's copy of the guide](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/about-object-ownership.md)).
+- **Trigger:** PutObjectAcl with `bucket-owner-full-control` by an object's
+  owner that is not the bucket's, under BucketOwnerPreferred.
+- **Releases:** v21.1.2 and ceph main 8274733cec9; not v19.2.7 or v20.2.4.
+- **rgw-go:** does not reproduce it. The object keeps its owner, and the
+  bucket's gets its grant (`Evaluator.BuildACL`, `internal/authz/write.go`)
+  (`docs/differences.md`, "rgw-go stores and enforces ownership controls a
+  floor radosgw ignores").
+- **Upstream:** pending; searched as for "[v21 leaves the writer FULL_CONTROL of an object it gives the bucket's owner](#v21-leaves-the-writer-full_control-of-an-object-it-gives-the-buckets-owner)".
+- **Found:** phase 2 task BC-28e, 2026-12-23, reading v21.1.2's ACL writes
+  beside Amazon S3's page. Derived from the source, not reproduced.
+
+## v21's listing names the writer of an object the bucket's owner owns
+
+- **Kind:** defect: ListObjects and GetObjectAcl name two owners for an object
+  BucketOwnerEnforced or BucketOwnerPreferred gives the bucket's owner. At
+  v21.1.2 and ceph main 8274733cec9 (2026-12-23); v19.2.7 and v20.2.4 have no
+  ownership controls. Unreproduced: derived from the source.
+- **Evidence:** the write hands the index entry `s->owner`, the requester,
+  whatever the policy's owner
+  ([rgw_op.cc:4872-4875](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L4872-L4875) and
+  [rgw_op.cc:7807-7810](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L7807-L7810) at v21.1.2;
+  [rgw_op.cc:5035-5038](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_op.cc#L5035-L5038) at 8274733cec9),
+  and a listing renders the entry's owner
+  ([rgw_rest_s3.cc:2062](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_rest_s3.cc#L2062) at v21.1.2).
+  ListMultipartUploads and ListParts name two for such an upload: the first
+  renders the index entry of the upload's meta object, which `init` gives
+  `s->owner`, as initiator and owner
+  ([rgw_op.cc:7430](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L7430) and
+  [rgw_rest_s3.cc:5001-5003](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_rest_s3.cc#L5001-L5003) at v21.1.2;
+  [rgw_op.cc:7719](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_op.cc#L7719) and
+  [rgw_rest_s3.cc:5176-5178](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_rest_s3.cc#L5176-L5178) at 8274733cec9),
+  the second the owner of the upload's ACL
+  ([rgw_rest_s3.cc:4931-4932](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_rest_s3.cc#L4931-L4932) at v21.1.2).
+- **Trigger:** a write by another than the bucket's owner that the setting
+  gives the bucket's owner, then a ListObjects; or a CreateMultipartUpload by
+  one, then a ListMultipartUploads.
+- **Releases:** v21.1.2 and ceph main 8274733cec9; not v19.2.7 or v20.2.4.
+- **rgw-go:** does not reproduce it for an object, whose entry takes the owner
+  of the ACL it is stored with (`entryOwner`, `internal/driver/headwrite.go`).
+  Its ListMultipartUploads names the initiator, as v21's does
+  (`docs/differences.md`, "rgw-go stores and enforces ownership controls a
+  floor radosgw ignores").
+- **Upstream:** pending; searched as for "[v21 leaves the writer FULL_CONTROL of an object it gives the bucket's owner](#v21-leaves-the-writer-full_control-of-an-object-it-gives-the-buckets-owner)".
+- **Found:** phase 2 task BC-28e, 2026-12-23, reading v21.1.2's ACL writes
+  beside Amazon S3's page. Derived from the source, not reproduced.
+
+## v21's Swift API and NFS ignore BucketOwnerEnforced
+
+- **Kind:** defect, possibly security-relevant: BucketOwnerEnforced disables a
+  bucket's ACLs, and only the S3 requests ask for it before they store one.
+  The Swift API stores a container's ACL under it, and the Swift API and
+  librgw, which serves NFS, store their objects' ACLs with the writer as the
+  owner. At v21.1.2 and ceph main 8274733cec9 (2026-12-23); v19.2.7 and
+  v20.2.4 have no ownership controls. Unreproduced: derived from the source.
+- **Evidence:**
+  - A bucket's setting is loaded with it for every request
+    ([rgw_op.cc:682](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L682) at v21.1.2;
+    [rgw_op.cc:724](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_op.cc#L724) at 8274733cec9).
+    `RGWPutACLs::execute` refuses under it
+    ([rgw_op.cc:6866-6872](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L6866-L6872) at v21.1.2;
+    [rgw_op.cc:7153-7159](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_op.cc#L7153-L7159) at 8274733cec9),
+    and the S3 PUT, COPY and POST build their ACLs with it
+    ([rgw_rest_s3.cc:2642](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_rest_s3.cc#L2642) and
+    [rgw_rest_s3.cc:3535](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_rest_s3.cc#L3535) at v21.1.2;
+    [rgw_rest_s3.cc:2783](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_rest_s3.cc#L2783) and
+    [rgw_rest_s3.cc:3688](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_rest_s3.cc#L3688) at 8274733cec9).
+    No Swift or librgw request reads it to build one.
+  - A container's ACL: `get_swift_container_settings` builds it from
+    `X-Container-Read` and `X-Container-Write`
+    ([rgw_rest_swift.cc:706-716](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_rest_swift.cc#L706-L716) at v21.1.2;
+    [rgw_rest_swift.cc:706-716](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_rest_swift.cc#L706-L716) at 8274733cec9),
+    and a container's POST stores it through `put_swift_bucket_metadata`
+    ([rgw_op.cc:5699-5701](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L5699-L5701) and
+    [rgw_op.cc:4010-4017](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L4010-L4017) at v21.1.2;
+    [rgw_op.cc:5928-5930](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_op.cc#L5928-L5930) and
+    [rgw_op.cc:4137-4144](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_op.cc#L4137-L4144) at 8274733cec9).
+    A PUT of a container that exists does not: one whose ACL differs from the
+    stored one is refused with -EEXIST
+    ([rgw_op.cc:4194-4203](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L4194-L4203) at v21.1.2;
+    [rgw_op.cc:4331-4340](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_op.cc#L4331-L4340) at 8274733cec9).
+  - An object's ACL is `create_default(s->owner)`, the requester's private one,
+    in a Swift PUT
+    ([rgw_rest_swift.cc:1048](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_rest_swift.cc#L1048)), a
+    COPY
+    ([rgw_rest_swift.cc:1475](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_rest_swift.cc#L1475)), a
+    form POST
+    ([rgw_rest_swift.cc:2259](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_rest_swift.cc#L2259)) and a
+    bulk upload
+    ([rgw_op.cc:8927](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L8927)), and in librgw's
+    put, write and rename
+    ([rgw_file_int.h:1998](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_file_int.h#L1998),
+    [rgw_file_int.h:2504](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_file_int.h#L2504),
+    [rgw_file_int.h:2613](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_file_int.h#L2613)), all at
+    v21.1.2. At 8274733cec9 the Swift and librgw lines are the same
+    ([rgw_rest_swift.cc:1048](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_rest_swift.cc#L1048),
+    [rgw_file_int.h:1998](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_file_int.h#L1998)) and the
+    bulk upload's is
+    [rgw_op.cc:9261](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_op.cc#L9261).
+  - Amazon S3 disables a bucket's ACLs for every request, and "the bucket owner
+    automatically owns and has full control over every object in the bucket"
+    (https://docs.aws.amazon.com/AmazonS3/latest/userguide/about-object-ownership.html, in [AWS's copy of the guide](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/about-object-ownership.md)).
+- **Trigger:** on a bucket under BucketOwnerEnforced, a Swift POST of the
+  container with `X-Container-Read` or `X-Container-Write`, by whoever holds
+  WRITE on it ("[radosgw's Swift container POST stores the container's new ACL
+  with the requester as its
+  owner](#radosgws-swift-container-post-stores-the-containers-new-acl-with-the-requester-as-its-owner)");
+  or an object that another user than the bucket's owner writes through Swift
+  or NFS.
+- **Impact:** by the first, a container ACL that S3's PutBucketAcl answers with
+  400, `.r:*` for everyone included, is stored, and grants at once ("[v21's
+  BucketOwnerEnforced leaves the bucket's ACL
+  granting](#v21s-bucketownerenforced-leaves-the-buckets-acl-granting)"). By
+  the second the writer owns an object of a bucket whose owner is said to own
+  every one, as after "[v21 stores a grant header's ACL under
+  BucketOwnerEnforced](#v21-stores-a-grant-headers-acl-under-bucketownerenforced)".
+- **Releases:** v21.1.2 and ceph main 8274733cec9; not v19.2.7 or v20.2.4.
+- **rgw-go:** not reached. It serves neither the Swift API nor NFS
+  (`docs/exclusions.md`).
+- **Upstream:** pending. A search of tracker.ceph.com for BucketOwnerEnforced,
+  "swift object ownership" and "X-Container-Read ownership" on 2026-12-23
+  found no report; ceph's pull requests are not yet searched. Sent for
+  reproduction and disclosure.
+- **Found:** the review of phase 2 task BC-28e, 2026-12-23, reading v21.1.2's
+  ACL writers. Derived from the source, not reproduced.
 
 ## radosgw's null version removal takes the data of a null PutObject that links after it
 
@@ -32470,7 +32726,9 @@ Every new entry adds its row to this table, in document order.
   release: v19.2.2's and v18.2.8's `rgw_remove_object` name such an entry
   `null`. Not security-relevant:
   only an admin request reaches it, and what it leaves is out of reach of
-  S3. Unreproduced: derived from the source.
+  S3. Reproduced on v19.2.7 and v20.2.4 (2026-12-23) for objects written
+  before their bucket's versioning was enabled; the rest is derived from the
+  source.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - `RadosBucket::remove` lists the bucket unordered and with versions,
     and removes each entry by the key the listing returns, through
@@ -32559,8 +32817,12 @@ Every new entry adds its row to this table, in document order.
   versioned bucket (`internal/driver/adminobject_test.go`).
 - **Upstream:** pending; prior art not searched.
 - **Found:** phase 2 task V8b, 2026-10-23, reading how radosgw's listing
-  names a null version for its purge; derived from the source, not
-  reproduced.
+  names a null version for its purge; derived from the source. Phase 2 task
+  BC-28e, 2026-12-23, met it on a disposable cluster of each release: a bucket
+  was given objects, then versioning, then one version, and removed with
+  `radosgw-admin bucket rm --purge-objects`. After `gc process` the data pool
+  still held the head and tail objects of every object written before the
+  versioning, and nothing of the version.
 
 ## radosgw's removal of an OLH head's pending attr moves the null version's mtime
 

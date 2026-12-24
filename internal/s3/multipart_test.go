@@ -433,6 +433,25 @@ var _ = Describe("multipart handlers", func() {
 		Expect(p.IsPublic()).To(BeTrue())
 	})
 
+	It("gives a part's head to the bucket's owner under BucketOwnerEnforced alone", func(ctx SpecContext) {
+		var params []op.PutParams
+		w.env.Multipart = capturedParts{MultipartStore: w.store, params: &params}
+		w.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: []byte(
+			`{"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": "*", "Action": "s3:PutObject", "Resource": "arn:aws:s3:::plain/*"}]}`)})
+		id := w.initUpload(w.bob, "/plain/k")
+		alices, bobs := acl.DefaultPolicy(meta.UserOwner(w.alice.Info.UserID), "Alice"), acl.DefaultPolicy(meta.UserOwner(w.bob.Info.UserID), "Bob")
+		for i, c := range []struct {
+			own  acl.Ownership
+			want acl.Policy
+		}{{acl.ObjectWriter, bobs}, {acl.BucketOwnerPreferred, bobs}, {acl.BucketOwnerEnforced, alices}} {
+			w.setBucketAttrs(ctx, map[string][]byte{acl.AttrOwnershipControls: {1, 1, 1, 0, 0, 0, byte(c.own)}})
+			rec := w.send(w.bob, http.MethodPut, "/plain/k?uploadId="+id+"&partNumber="+strconv.Itoa(i+1), "x")
+			Expect(rec.Code).To(Equal(200), rec.Body.String())
+			Expect(params).To(HaveLen(i + 1))
+			Expect(params[i].Attrs).To(HaveKeyWithValue(meta.AttrACL, encodeACL(c.want)), c.own.String())
+		}
+	})
+
 	It("builds a bucket-owner canned ACL for the bucket's ACL owner", func(ctx SpecContext) {
 		w.grantBob(ctx, acl.PermWrite)
 		id := w.initUpload(w.bob, "/plain/k", "X-Amz-Acl", "bucket-owner-full-control")

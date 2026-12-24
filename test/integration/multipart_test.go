@@ -28,6 +28,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
 	"github.com/jhoblitt/rgw-go/internal/cksum"
 	"github.com/jhoblitt/rgw-go/internal/cli"
@@ -59,7 +60,13 @@ const (
 	// uploadIDShape is a v2 upload id: "2~" and 31 characters of
 	// gen_rand_alphanumeric's alphabet.
 	uploadIDShape = `^2~[A-Za-z0-9_-]{31}$`
+	// mpWriter is the user who writes into alice's mpBucket by its policy.
+	// Its name and key are fixed, so a run that stopped partway leaves it
+	// for the next run to remove first.
+	mpWriter = "mp-oracle-writer"
 )
+
+var mpWriterKey = keyPair{access: "MPWRITEREXAMPLEKEY01", secret: "mpWriterExampleSecret" + strings.Repeat("0", 18) + "1"}
 
 // rgwgoGateway is rgw-go's S3 handler served from the spec process over a
 // RADOS connection of its own, with the authenticator, authorizer and
@@ -907,5 +914,102 @@ var _ = Describe("the multipart oracle against radosgw and radosgw-admin", Order
 		// first stripe, the shadow stripe, the index prepare, the part head's
 		// attrs, the index completion and the part's registration.
 		Expect(least).To(BeEquivalentTo(7), "%v", counts)
+	})
+
+	It("8: gives the bucket's owner an upload of another user's completed under BucketOwnerEnforced", func(ctx SpecContext) {
+		// The uploads are begun as public-read. The first is completed before
+		// the setting, so it shows what the second's must match but for the
+		// ACL. The third is completed as a version, in a bucket of its own:
+		// a purge leaves what a bucket held before its versioning
+		// (docs/ceph-upstream-bugs.md, "radosgw's bucket purge writes a delete
+		// marker in place of a versioned bucket's null version").
+		const plain, enforced, versioned = "k9", "k9-enforced", "k9-versioned"
+		radosgw := vGateway{name: "radosgw", url: endpoint, key: keyPair{access: alice().AccessKey, secret: alice().SecretKey}, s3: viaRGW}
+		vBucket := versioningBucket(ctx, radosgw)
+		setVersioning(ctx, radosgw, vBucket, s3types.BucketVersioningStatusEnabled)
+		bucketOf := map[string]string{plain: mpBucket, enforced: mpBucket, versioned: vBucket}
+		tryAdmin(ctx, "user", "rm", "--uid", mpWriter)
+		createUser(ctx, mpWriter, mpWriterKey)
+		DeferCleanup(func(ctx context.Context) { admin(ctx, "user", "rm", "--uid", mpWriter) })
+		for _, bucket := range []string{mpBucket, vBucket} {
+			_, err := viaRGW.PutBucketPolicy(ctx, &awss3.PutBucketPolicyInput{Bucket: aws.String(bucket), Policy: aws.String(
+				`{"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"AWS": "arn:aws:iam:::user/` + mpWriter +
+					`"}, "Action": ["s3:PutObject", "s3:PutObjectAcl"], "Resource": "arn:aws:s3:::` + bucket + `/*"}]}`)})
+			Expect(err).NotTo(HaveOccurred(), "PutBucketPolicy of %s through radosgw", bucket)
+		}
+
+		writer := s3At(rgwgo.url, mpWriterKey)
+		body := randBytes(5 * mib)
+		ids, parts := map[string]string{}, map[string][]s3types.CompletedPart{}
+		for key, bucket := range bucketOf {
+			out, cerr := writer.CreateMultipartUpload(ctx, &awss3.CreateMultipartUploadInput{
+				Bucket: aws.String(bucket), Key: aws.String(key), ACL: s3types.ObjectCannedACLPublicRead,
+			})
+			Expect(cerr).NotTo(HaveOccurred(), "CreateMultipartUpload %s", key)
+			ids[key] = aws.ToString(out.UploadId)
+			parts[key] = uploadParts(ctx, writer, bucket, key, ids[key], [][]byte{body})
+		}
+		etag := mustComplete(ctx, writer, mpBucket, plain, ids[plain], parts[plain], body)
+		setting := map[string][]byte{acl.AttrOwnershipControls: encodeAt(acl.BucketOwnerEnforced)}
+		vRec, err := store.GetBucket(ctx, "", vBucket)
+		Expect(err).NotTo(HaveOccurred(), "GetBucket %s", vBucket)
+		for _, r := range []*op.BucketRecord{rec, vRec} {
+			Expect(store.PutBucketAttrs(ctx, freshBucket(ctx, r), setting, nil)).To(Succeed(), "storing BucketOwnerEnforced")
+		}
+		mustComplete(ctx, writer, mpBucket, enforced, ids[enforced], parts[enforced], body)
+
+		theirs, mine := rawXattrs(ctx, keyHead(rec, plain)), rawXattrs(ctx, keyHead(rec, enforced))
+		writerOwner := acl.Owner{ID: mpWriter, DisplayName: "admin gate " + mpWriter}
+		public, err := acl.Canned(writerOwner, acl.Owner{ID: alice().ID(), DisplayName: alice().UID}, "public-read")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(theirs[meta.AttrACL]).To(Equal(encodeAt(public)), "the ACL of the upload completed before the setting")
+		Expect(mine[meta.AttrACL]).To(Equal(aliceACL()), "the ACL of the upload completed under it")
+		Expect(attrsView(mine, perRequest, []string{meta.AttrACL})).To(Equal(attrsView(theirs, perRequest, []string{meta.AttrACL})),
+			"the other head attrs of the two completions")
+		listed := bucketList(ctx, mpBucket)
+		Expect(listed[plain].Meta.Owner).To(Equal(mpWriter), "bucket list's owner of %s", plain)
+		Expect(listed[enforced].Meta.Owner).To(Equal(alice().ID()), "bucket list's owner of %s", enforced)
+		for _, key := range []string{plain, enforced} {
+			expectListedAlone(ctx, key, etag, 5*mib)
+			expectRadosgwReads(ctx, key, etag, body)
+			expectReads(ctx, viaGo, "rgw-go", mpBucket, key, etag, body)
+		}
+		expectBucketCheckClean(ctx, mpBucket)
+
+		out, err := completeUpload(ctx, writer, vBucket, versioned, ids[versioned], parts[versioned])
+		Expect(err).NotTo(HaveOccurred(), "CompleteMultipartUpload %s", versioned)
+		version := aws.ToString(out.VersionId)
+		Expect(version).NotTo(BeElementOf("", "null"), "the completed version's id")
+		_, theVersion := versionHead(ctx, vBucket, versioned, version)
+		Expect(theVersion[meta.AttrACL]).To(Equal(aliceACL()), "the ACL of the version completed under the setting")
+		Expect(bucketList(ctx, vBucket)[versioned].Meta.Owner).To(Equal(alice().ID()), "bucket list's owner of %s", versioned)
+
+		status := func(c *awss3.Client, key string) int {
+			GinkgoHelper()
+			out, gerr := c.GetObject(ctx, &awss3.GetObjectInput{Bucket: aws.String(bucketOf[key]), Key: aws.String(key)})
+			if gerr != nil {
+				return statusOf(gerr)
+			}
+			Expect(out.Body.Close()).To(Succeed())
+			return http.StatusOK
+		}
+		anonymous := func(url string) *awss3.Client {
+			return awss3.New(mpClient(url).Options(), func(o *awss3.Options) { o.Credentials = aws.AnonymousCredentials{} })
+		}
+		Expect(status(anonymous(rgwgo.url), plain)).To(Equal(http.StatusForbidden), "an anonymous GET of %s through rgw-go under the setting", plain)
+
+		// Neither gateway sees the setting from here on: rgw-go as it is gone,
+		// radosgw as it never reads it.
+		for _, r := range []*op.BucketRecord{rec, vRec} {
+			Expect(store.PutBucketAttrs(ctx, freshBucket(ctx, r), nil, []string{acl.AttrOwnershipControls})).To(Succeed(), "removing the setting")
+		}
+		for who, url := range map[string]string{"rgw-go": rgwgo.url, "radosgw": endpoint} {
+			for name, c := range map[string]*awss3.Client{"anonymous": anonymous(url), mpWriter: s3At(url, mpWriterKey)} {
+				Expect(status(c, plain)).To(Equal(http.StatusOK), "%s GET of %s through %s", name, plain, who)
+				for _, key := range []string{enforced, versioned} {
+					Expect(status(c, key)).To(Equal(http.StatusForbidden), "%s GET of %s through %s", name, key, who)
+				}
+			}
+		}
 	})
 })

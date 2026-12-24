@@ -48,6 +48,8 @@ var _ = Describe("ErrorFor", func() {
 		Entry("too many grants, with RGWPutACLs' message",
 			&acl.ParseError{Message: "The request is rejected, because the acl grants number you requested is larger than the maximum 3 grants allowed in an acl.", Err: acl.ErrTooManyGrants},
 			op.ErrLimitExceeded, "The request is rejected, because the acl grants number you requested is larger than the maximum 3 grants allowed in an acl."),
+		Entry("an ACL a bucket with its ACLs disabled does not take, with v21's message", acl.ACLsDisabled(),
+			op.ErrACLsNotSupported, "Cannot set ACLs when ObjectOwnership is BucketOwnerEnforced."),
 		Entry("an invalid tag", fmt.Errorf("%w: key %s", tags.ErrInvalidTag, header), op.ErrInvalidTag, ""),
 		Entry("a malformed Tagging document", fmt.Errorf("%w: %s", tags.ErrMalformedXML, header), op.ErrMalformedXML, ""),
 	)

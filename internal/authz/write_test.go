@@ -231,17 +231,17 @@ var _ = Describe("the write-side helpers", func() {
 			return &op.Request{Header: h}
 		}
 		It("is private for the owner without a header", func(ctx SpecContext) {
-			p, err := eval.BuildDefaultACL(ctx, req(), res, bob, alice)
+			p, err := eval.BuildDefaultACL(ctx, req(), res, bob, alice, acl.ObjectWriter)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(p).To(Equal(private(bob)))
 		})
 		It("refuses a grant header beside a canned ACL as InvalidRequest", func(ctx SpecContext) {
-			_, err := eval.BuildDefaultACL(ctx, req("X-Amz-Grant-Read", `id="bob"`, "X-Amz-Acl", "private"), res, bob, alice)
+			_, err := eval.BuildDefaultACL(ctx, req("X-Amz-Grant-Read", `id="bob"`, "X-Amz-Acl", "private"), res, bob, alice, acl.ObjectWriter)
 			Expect(err).To(MatchError(op.ErrInvalidRequest))
 		})
 		It("gives an anonymous owner's object to the bucket owner", func(ctx SpecContext) {
 			anon := acl.Owner{ID: "anonymous"}
-			p, err := eval.BuildDefaultACL(ctx, req(), res, anon, alice)
+			p, err := eval.BuildDefaultACL(ctx, req(), res, anon, alice, acl.ObjectWriter)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(p.Owner).To(Equal(alice), "create_canned, rgw_acl_s3.cc:407-461")
 			Expect(p.ACL.Grants).To(HaveLen(1))
@@ -249,7 +249,7 @@ var _ = Describe("the write-side helpers", func() {
 		})
 		It("builds from grant headers alone", func(ctx SpecContext) {
 			stored()
-			p, err := eval.BuildDefaultACL(ctx, req("X-Amz-Grant-Full-Control", `emailAddress="acme@example.com"`), res, bob, alice)
+			p, err := eval.BuildDefaultACL(ctx, req("X-Amz-Grant-Full-Control", `emailAddress="acme@example.com"`), res, bob, alice, acl.ObjectWriter)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(p.Owner).To(Equal(bob))
 			Expect(p.ACL.Grants).To(HaveLen(1))
@@ -257,15 +257,26 @@ var _ = Describe("the write-side helpers", func() {
 			Expect(p.ACL.Grants[0].Grant.Name).To(Equal("acme"))
 		})
 		It("reads the last of a repeated x-amz-acl, as RGWEnv keeps it", func(ctx SpecContext) {
-			p, err := eval.BuildDefaultACL(ctx, req("X-Amz-Acl", "public-read", "X-Amz-Acl", "private"), res, bob, alice)
+			p, err := eval.BuildDefaultACL(ctx, req("X-Amz-Acl", "public-read", "X-Amz-Acl", "private"), res, bob, alice, acl.ObjectWriter)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(p).To(Equal(private(bob)))
 		})
 		It("answers a grant to an unknown user as NoSuchKey through ErrorFor", func(ctx SpecContext) {
 			stored()
-			_, err := eval.BuildDefaultACL(ctx, req("X-Amz-Grant-Read", `id="nobody"`), res, bob, alice)
+			_, err := eval.BuildDefaultACL(ctx, req("X-Amz-Grant-Read", `id="nobody"`), res, bob, alice, acl.ObjectWriter)
 			Expect(err).To(MatchError(acl.ErrGranteeNotFound))
 			Expect(op.AsError(authz.ErrorFor(err)).Status).To(Equal(404))
+		})
+		It("refuses a grant header under BucketOwnerEnforced before it looks a grantee up", func(ctx SpecContext) {
+			// A lookup through the nil resolver panics.
+			for _, header := range []string{"X-Amz-Grant-Read", "X-Amz-Grant-Write", "X-Amz-Grant-Read-Acp", "X-Amz-Grant-Write-Acp", "X-Amz-Grant-Full-Control"} {
+				for _, value := range []string{`id="nobody"`, `emailAddress="nobody@example.com"`, `id="alice"`, "junk", ""} {
+					_, err := eval.BuildDefaultACL(ctx, req(header, value), nil, bob, alice, acl.BucketOwnerEnforced)
+					Expect(err).To(MatchError(acl.ErrNotSupported), "%s: %s", header, value)
+				}
+			}
+			_, err := eval.BuildDefaultACL(ctx, req("X-Amz-Grant-Read", `id="alice"`, "X-Amz-Acl", "bucket-owner-full-control"), nil, bob, alice, acl.BucketOwnerEnforced)
+			Expect(err).To(MatchError(op.ErrInvalidRequest), "beside a canned ACL")
 		})
 	})
 

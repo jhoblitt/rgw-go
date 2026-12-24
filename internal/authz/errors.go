@@ -23,6 +23,7 @@ const msgOwnerMismatch = "Cannot modify ACL Owner"
 //   - acl.ErrInvalid and acl.ErrNoSuchOwner are InvalidArgument;
 //   - acl.ErrOwnerMismatch is AccessDenied, "Cannot modify ACL Owner";
 //   - acl.ErrTooManyGrants is LimitExceeded;
+//   - acl.ErrNotSupported is AccessControlListNotSupported;
 //   - a *policy.ParseError is InvalidArgument with its Error(), the
 //     e.what() RGWPutBucketPolicy::execute answers
 //     (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L8116-L8120 at v19.2.6,
@@ -55,6 +56,8 @@ func ErrorFor(err error) error {
 		return op.ErrAccessDenied.WithMessage(msgOwnerMismatch)
 	case errors.Is(err, acl.ErrTooManyGrants):
 		return op.ErrLimitExceeded.WithMessage(msg)
+	case errors.Is(err, acl.ErrNotSupported):
+		return op.ErrACLsNotSupported.WithMessage(msg)
 	case errors.Is(err, tags.ErrInvalidTag):
 		return op.ErrInvalidTag.WithMessage("")
 	case errors.Is(err, tags.ErrMalformedXML):

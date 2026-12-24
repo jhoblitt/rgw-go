@@ -303,6 +303,17 @@ var _ = Describe("create_bucket, delete_bucket, stat_bucket and get_bucket_locat
 			want.Encode(e, denc.Squid)
 			Expect(bucketACL(ctx)).To(Equal(acl.DecodePolicy(denc.NewDecoder(e.Bytes()))), "the owner's FULL_CONTROL and AllUsers READ")
 		})
+		DescribeTable("leaves a bucket created with bucket-owner-full-control to its creator",
+			func(ctx SpecContext, hdr ...string) {
+				Expect(put("/plain", "", append([]string{"x-amz-acl", "bucket-owner-full-control"}, hdr...)...).Code).To(Equal(200))
+				got := bucketACL(ctx)
+				Expect(got.Owner).To(Equal(acl.Owner{ID: "bob", DisplayName: "Bob"}))
+				Expect(got.ACL.Grants).To(ContainElement(HaveField("Grant", And(HaveField("ID", "bob"), HaveField("Permission", acl.PermFullControl)))))
+			},
+			Entry("naming no ownership"),
+			Entry("naming BucketOwnerPreferred", "x-amz-object-ownership", "BucketOwnerPreferred"),
+			Entry("naming ObjectWriter", "x-amz-object-ownership", "ObjectWriter"),
+		)
 		It("refuses an unknown canned ACL", func() {
 			rec := put("/plain", "", "x-amz-acl", "everyone")
 			Expect(rec.Code).To(Equal(400))
