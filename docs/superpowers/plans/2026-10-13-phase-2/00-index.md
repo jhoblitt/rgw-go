@@ -2006,6 +2006,7 @@ where an ACL is evaluated".
    - V33, V34 and V35, numbered on 2026-11-28 from V25's task review and its adversarial review, start once V25 lands. V34 and V35 change the relist's placement, so they merge one after the other.
    - F33, F34, F35, S28 and WP-38, numbered on 2026-11-28 from the fuzz runs of 2026-11-21 to 2026-11-28, wait for no wave and start at once; S28 merges apart from any open task that changes `internal/acl`. The same runs added three forms to F21 and a measurement to S22.
    - F61, numbered on 2026-12-22 from F33's adversarial review, waits for F33.
+   - F71, numbered on 2026-12-23 from T-12's work on a flaky spec, waits for F66 and for T-12's wrapper of the Ceph client. Until it lands a gateway can serve a user for 15 minutes after the suspension.
    - S29, numbered on 2026-12-22 from S20's review, waits for S20 and V42.
    - S30, numbered on 2026-12-22 from S22's measurements, waits for S22.
    - S31, numbered on 2026-12-22 from S27's review, waits for S27.

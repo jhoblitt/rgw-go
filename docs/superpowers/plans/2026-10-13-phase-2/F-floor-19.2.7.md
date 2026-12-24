@@ -3305,6 +3305,81 @@ Found on 2026-12-23 by F65's review, and run on the emulator on both releases.
   pull request depends on nothing. **PR:** two: the create that outlives its client first, on its own, then the
   rest. **Brief:** about 30 lines.
 
+### Task F71: driver, a read under way when its record is invalidated is not cached
+
+Found on 2026-12-23 while a flaky spec of the metadata cache was traced for T-12. Seen on the emulator, on
+Squid, with the order forced; not run on a cluster.
+
+- **Layer:** driver. **Cluster:** yes.
+- **Files:** the metadata cache (`internal/driver/cache.go`); its reads and the gateway's own writes
+  (`internal/driver/sysobj.go`); their specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes. A request reads an access key's index, the user, the account, the bucket's entry
+  point and its instance through this cache (`readIndex`, `GetUser`, `GetAccount`, `readEntryPointFrom`,
+  `readInstanceFrom`): whose key it is, whether the user is suspended, who owns the bucket, its ACL, its policy
+  and its public access block. Adversarial review applies.
+- **Why.** A miss reads the record from RADOS and puts what came back into the cache, whatever happened since the
+  read was sent.
+  - Another gateway writes the record after the OSD has answered, and this one handles the notify before its
+    put. The notify finds no entry to drop, and the put then stores the old record. Nothing drops that until the
+    next notify for the record, a lost watch or the end of `rgw_cache_expiry_interval`, 900 s by default.
+  - A read sent while the cache is off, at the start or after a lost watch, does the same when the cache comes on
+    before its put. The notify of a write in between reached no watch of this gateway.
+  - On that gateway a suspended user is then still served, a key whose secret was changed still signs with the old
+    one, and a new Deny in a bucket's policy is not applied, though every notify was delivered and acknowledged. A
+    deleted key goes on working only when it happens twice, to the key's index and to its user, since each is an
+    entry of its own.
+- **Behaviour:**
+  1. What a read returns answers the request that sent it, whatever was invalidated meanwhile.
+  2. It is kept for later requests only when, since the read was sent, no invalidation of its record was handled
+     and the cache neither went off nor came on. That holds for a record RADOS does not have as for one it has.
+     A read that takes more than one op counts from its first.
+  3. An invalidation is whatever drops an entry today: a notify of either op, the gateway's own removal or failed
+     write, a drop by name. It counts whether or not there was an entry to drop. The drop of the whole cache, when
+     a watch is lost, counts for every read under way.
+  4. The gateway's own write counts too, from the moment it changes the cache, so the gap does not open again
+     when its own notify fails, which is only logged. What the write leaves in the cache follows rule 2 from the
+     sending of the write. A write that may not leave its record drops the entry that is there, since either of
+     two writes that cross may be the later one.
+  5. No read is shared today: each miss sends its own. Should requests ever join a read under way, one that
+     arrives after an invalidation does not take the answer of a read sent before it.
+  6. Cost: a hit does what it does today, a miss sends the one read it sends today, and a write sends nothing
+     more. A read that is not kept costs the next request for that record one read, as every invalidation does.
+     An invalidation of one record keeps no other record's read out, so a site that changes much metadata keeps
+     its cache. What is remembered of invalidations goes with the last read or write it concerns, so notifies for
+     records nobody is reading or writing leave nothing behind.
+- **Seam:** the cache knows of a read before it is sent, and decides and stores in one step under its lock. An
+  invalidation between the two would be this defect again.
+- **Specs, on a cluster of each release:** two gateways on one site. T-12's wrapper of the real client lets the
+  first gateway's read land, runs the spec's own function, and only then gives the gateway the answer. The second
+  gateway's write returns once the first has handled its notify. Nothing is added to fakerados.
+  - The two orders forced on the emulator: the write and its notify before the put; the write, then the cache
+    coming on, before the put. Each time the held read answers the old record and the next one the new.
+  - The first of them with a removal, and with a record made while a read that found none is held.
+  - A control object removed while a read is held, which costs the gateway a watch; then the write; then the watch
+    back.
+  - The gateway's own write while its read is held, its notify and the retries refused; two own writes that
+    cross, either landing last; another gateway's write handled between an own write's landing and its put.
+  - Another record invalidated while the read is held: the read is kept, and the next request sends nothing.
+  - Through the S3 handler: a user suspended, a key's secret changed and a policy's Deny put on the second gateway,
+    each while the first holds its read of that record; a key removed while the first holds its reads of the index
+    and of the user. The next request is refused.
+  - The ops a hit, a miss and a write send, counted.
+- **Specs of the cache alone,** which needs no storage: reads and invalidations in random order under `-race`,
+  where no entry comes from a read sent before the last invalidation of its record; nothing remembered once
+  nothing is under way; a benchmark of a hit before and after.
+- **Deliberate breaks:** every read kept; an invalidation counted only when it finds an entry; the gateway's own
+  write not counted; the cache's coming on not counted, and its going off; the read known to the cache only once
+  it has answered; the end of one of two reads of a record forgetting the invalidation for the other; the decision
+  and the put taken apart; every record's invalidation counted for all.
+- **s3-tests (PP-19):** none: the state needs a second gateway and a read held on its way back from RADOS.
+- **Exclusions and registry:** the exception in `docs/differences.md`, "Metadata cache invalidation, both
+  directions", goes, and the rgw-go line of the registry's "radosgw caches a record that a read fetched before its
+  invalidation" says so. rgw-go cannot mend the cache of a radosgw beside it.
+- **Depends on:** F66 merged, which changes the same functions of `internal/driver/sysobj.go`; T-12's wrapper on
+  main. F63, F65, F67, S33, S35 and S36 change neither of the two files nor `internal/driver/notify.go`, so no
+  order binds them. The specs on a cluster are a file of their own, so neither this nor T-12's move of the
+  driver's specs waits for the other. **PR:** one. **Brief:** about 25 lines.
+
 ### Task F59: driver, a bucket's removal takes the OLH heads its index still names
 
 Found by V42's adversarial review on 2026-12-22, on the emulator on both releases. V42 keeps the OLH of a
@@ -3388,6 +3463,7 @@ key whose last version, the null one, a DELETE removed on a bucket never version
 | late sweep | F65 | F57 merged; not beside F64, which changes the same files |
 | late sweep | F67 | F63 and F65 merged, which change the same files |
 | late sweep | F68, two pull requests | the first nothing; the second F65 merged, whose order it rests on, and not beside F67, which adds the same read |
+| late sweep, once T-12's wrapper is on main | F71 | F66 merged, which changes the same functions; T-12's wrapper of the Ceph client |
 
 F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
 controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so
@@ -3415,7 +3491,8 @@ F62 and F63 were numbered on 2026-12-22 from F48's, and get it too.
 F64 and F65 were numbered on 2026-12-23 from F57's
 second review: F64 gets the standard review, F65 adversarial review. F66 and
 F67 were numbered the same day from F64's search, and F68 from F65's review; all three
-get adversarial review. F60 is not used.
+get adversarial review. F60 is not used. F71 was numbered on 2026-12-23 from T-12's work on a
+flaky spec, and gets adversarial review.
 F59 was numbered on 2026-12-22 from V42's, and gets adversarial review.
 
 ## Defects
