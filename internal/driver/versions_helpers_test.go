@@ -14,6 +14,15 @@ import (
 // integration tag cannot serve. Each goes with its last user of the second
 // kind.
 
+// aliasedKey is the version a request names, whose instance holds an
+// underscore, and aliasedOwner the version whose head its name spells: OID
+// joins the instance and the name with "_" and escapes neither, so both name
+// "_:x_y_k", which parse_raw_oid reads back as aliasedOwner.
+var (
+	aliasedKey   = meta.ObjKey{Name: "k", Instance: "x_y"}
+	aliasedOwner = meta.ObjKey{Name: "y_k", Instance: "x"}
+)
+
 // afterOLHInit runs fn once, after the first write to the OLH head oid that
 // leaves it holding a pending attr: a writer's init. A write of the null
 // version's data over the head carries its init in its head write, before its
