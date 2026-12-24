@@ -2015,6 +2015,7 @@ where an ACL is evaluated".
    - F72, numbered on 2026-12-24 from a spec that T-12 moved to a real cluster, waits for T-12's wrapper of the Ceph client. Until it lands a bucket creation that fails at one index shard can leave empty shards that no bucket names.
    - F73, F74 and F75, numbered on 2026-12-24 from specs that T-12 moved to a real cluster, wait for T-12's wrapper of the Ceph client, and F74 for F66 too.
    - F76, numbered on 2026-12-24 from F66's review, waits for F66, for T-12's fixture and for the owner's decision: whether the removal of a user is refused while a bucket that was unlinked still names the user. Until it lands a user made again with the uid owns that bucket.
+   - F77, numbered on 2026-12-24 from a spec that T-12 moved to a real cluster, waits for T-12's wrapper of the Ceph client and its move of the purge's specs. Until it lands a bypass-gc purge whose delete fails goes on with every delete that was waiting for room, up to a page of 1000 keys.
    - S29, numbered on 2026-12-22 from S20's review, waits for S20 and V42.
    - S30, numbered on 2026-12-22 from S22's measurements, waits for S22.
    - S31, numbered on 2026-12-22 from S27's review, waits for S27.
