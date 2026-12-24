@@ -208,6 +208,7 @@ its checks against the source at a named tag.
 | [radosgw's bucket creation retry leaks the abandoned instance and repeats its log layout](#radosgws-bucket-creation-retry-leaks-the-abandoned-instance-and-repeats-its-log-layout) | none | none | ✓ |
 | [radosgw reports a bucket whose owner link failed as created](#radosgw-reports-a-bucket-whose-owner-link-failed-as-created) | none | none | ✓ |
 | [radosgw's bucket delete answers success when its instance removal loses a race](#radosgws-bucket-delete-answers-success-when-its-instance-removal-loses-a-race) | [#69738](https://tracker.ceph.com/issues/69738) | [ceph/ceph#61684](https://github.com/ceph/ceph/pull/61684) |  |
+| [radosgw's bucket delete answers success when the abort of an upload loses every race](#radosgws-bucket-delete-answers-success-when-the-abort-of-an-upload-loses-every-race) | pending | pending |  |
 | [radosgw's bucket delete unlinks a bucket re-created under the same name from its owner](#radosgws-bucket-delete-unlinks-a-bucket-re-created-under-the-same-name-from-its-owner) | none | none | ✓ |
 | [Tentacle cannot delete an indexless bucket it created](#tentacle-cannot-delete-an-indexless-bucket-it-created) | none | none | ✓ |
 | [radosgw takes a SigV4 request without x-amz-content-sha256 as UNSIGNED-PAYLOAD](#radosgw-takes-a-sigv4-request-without-x-amz-content-sha256-as-unsigned-payload) | pending | pending |  |
@@ -11026,6 +11027,49 @@ Every new entry adds its row to this table, in document order.
   for the mapping itself.
 - **Found:** phase 1 unit M, Task 7, 2026-10-05, transcribing
   `delete_bucket` at both tags; derived from the source, not reproduced.
+
+## radosgw's bucket delete answers success when the abort of an upload loses every race
+
+- **Kind:** defect: a client is told that a bucket is gone which stays whole.
+  Not security-relevant. Unreproduced on radosgw: derived from the source.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - `RadosMultipartUpload::abort` removes the upload's meta object under the
+    version it read. A part that registers in between changes that version, so
+    the removal fails with -ECANCELED. After 15 tries the abort returns that
+    error
+    ([rgw_sal_rados.cc:3155-3267](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L3155-L3267),
+    [rgw_sal_rados.cc:3995-4107](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L3995-L4107)).
+  - `RadosBucket::abort_multiparts` tolerates an upload that is gone and returns
+    any other error
+    ([rgw_sal_rados.cc:986-994](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L986-L994),
+    [rgw_sal_rados.cc:1006-1014](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L1006-L1014)),
+    and `RadosBucket::remove` returns it before it removes anything of the
+    bucket
+    ([rgw_sal_rados.cc:395-400](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L395-L400),
+    [rgw_sal_rados.cc:412-417](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L412-L417)).
+  - `RGWDeleteBucket::execute` turns -ECANCELED into success: its comment holds it
+    for a race that another delete or the metadata sync won, with the bucket
+    unlinked already
+    ([rgw_op.cc:3792-3797](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3792-L3797),
+    [rgw_op.cc:4001-4006](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4001-L4006)).
+- **Impact:** a DeleteBucket beside a client that goes on uploading parts of one
+  upload answers 204, and the bucket, its uploads and its place in the owner's
+  list stay. A DeleteBucket sent again once the parts have stopped removes it.
+  It takes a part between the two requests of each of 15 tries.
+- **Releases:** v19.2.7, v20.2.4 and main at f56e083a420 (2026-12-24;
+  [rgw_sal_rados.cc:4328-4329](https://github.com/ceph/ceph/blob/f56e083a42041d4c5dbac21f618845d9dfe88fd3/src/rgw/driver/rados/rgw_sal_rados.cc#L4328-L4329),
+  [rgw_op.cc:4498-4503](https://github.com/ceph/ceph/blob/f56e083a42041d4c5dbac21f618845d9dfe88fd3/src/rgw/rgw_op.cc#L4498-L4503)).
+- **rgw-go:** has it, run on 2026-12-24 on clusters of both releases: one part
+  before each of the 15 removals, an answer of success, and the bucket still
+  loads. Phase 2 Task F78 has it answer 409 ConcurrentModification.
+- **Upstream:** not filed. Searches on 2026-12-24 of the tracker's full text for
+  `abort_multiparts`, `RGWDeleteBucket ECANCELED` and `delete bucket incomplete
+  multipart 204`, and of ceph/ceph's pull requests for `abort_multiparts` and
+  `MAX_DELETE_RETRIES`, found no report of it. The neighbouring case, "[radosgw's
+  bucket delete answers success when its instance removal loses a
+  race](#radosgws-bucket-delete-answers-success-when-its-instance-removal-loses-a-race)",
+  has the same mapping behind it.
+- **Found:** phase 2 Task T-12, 2026-12-24.
 
 ## radosgw's bucket delete unlinks a bucket re-created under the same name from its owner
 

@@ -10139,8 +10139,9 @@ differ, rgw-go does the following.
   entry point removed, and the instance, the current generation's index
   shards and the owner's entry in place. Neither removes the shards of an
   earlier generation a reshard left behind. A delete that loses the race
-  for the entry point itself leaves everything in place on both, answered
-  204.
+  for the entry point itself leaves everything in place on both: radosgw
+  answers 204, and rgw-go 409 ConcurrentModification
+  (`op.ErrRemovalRaced`).
 - **A bucket delete is authorized again when the bucket has changed.**
   DeleteBucket is let through on the record the gateway has. When RADOS holds
   another, rgw-go checks the requester's permission against that one before it
@@ -10253,6 +10254,12 @@ differ, rgw-go does the following.
     that follows refuses the bucket ("A bucket delete refuses a bucket whose
     index counts an entry no listing shows"), where radosgw deletes the
     bucket and leaves the meta object and parts.
+  - Both answer 204 and leave the bucket when parts that arrive meanwhile
+    overtake 15 removals of an upload's record in a row, the abort's last
+    try (known gap; `docs/ceph-upstream-bugs.md`, "[radosgw's bucket delete
+    answers success when the abort of an upload loses every
+    race](ceph-upstream-bugs.md#radosgws-bucket-delete-answers-success-when-the-abort-of-an-upload-loses-every-race)").
+    Phase 2 Task F78 has rgw-go answer 409.
 - **A bucket delete refuses a bucket whose index counts an entry no
   listing shows.** radosgw decides that a bucket is empty from its listing
   alone, in `RadosBucket::remove` and again in `check_bucket_empty`
