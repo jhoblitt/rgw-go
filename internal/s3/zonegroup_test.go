@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -12,10 +14,11 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // countingBuckets counts the bucket removals that reach the store.
@@ -34,20 +37,23 @@ func (c *countingBuckets) DeleteBucketAuthorized(ctx context.Context, rec *op.Bu
 	return c.BucketStore.DeleteBucketAuthorized(ctx, rec, allowed)
 }
 
-var _ = Describe("a bucket whose instance names another zonegroup", func() {
+var _ = Describe("a bucket whose instance names another zonegroup", cephtest.CheckCluster, func() {
 	const (
 		localZG   = "zg-east"
 		foreignZG = "zg-west"
 	)
 	var (
-		store   *memstore.Store
+		store   testStore
 		env     *op.Env
 		buckets *countingBuckets
 		alice   *op.UserRecord
 		bob     *op.UserRecord
 	)
 	zonegroup := func(master bool) meta.ZoneGroup {
-		return meta.ZoneGroup{ID: localZG, Name: "east", APIName: "east", IsMaster: master}
+		return meta.ZoneGroup{
+			ID: localZG, Name: "east", APIName: "east", IsMaster: master,
+			MasterZone: "default", Zones: map[string]meta.Zone{"default": {ID: "default", Name: "default"}},
+		}
 	}
 	policyOf := func(u *op.UserRecord) []byte {
 		e := denc.NewEncoder()
@@ -82,10 +88,15 @@ var _ = Describe("a bucket whose instance names another zonegroup", func() {
 		period := meta.NewPeriod()
 		period.ID = "period-1"
 		period.PeriodMap.ZoneGroups = map[string]meta.ZoneGroup{
-			localZG:   {ID: localZG, Name: "east", APIName: "east", IsMaster: zg.IsMaster},
+			localZG:   zg,
 			foreignZG: {ID: foreignZG, Name: "west", APIName: "west", IsMaster: !zg.IsMaster},
 		}
-		store = memstore.New(memstore.Config{ZoneGroup: zg, Period: period})
+		period.MasterZoneGroup = localZG
+		if !zg.IsMaster {
+			period.MasterZoneGroup = foreignZG
+		}
+		period.PeriodMap.MasterZoneGroup = period.MasterZoneGroup
+		store = newStore(ctx, storeConfig{Release: cephlink.Release(), ZoneGroup: zg, Period: period})
 		alice = store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "alice"}, DisplayName: "Alice", OpMask: op.OpTypeAll, MaxBuckets: 1000})
 		bob = store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "bob"}, DisplayName: "Bob", OpMask: op.OpTypeAll, MaxBuckets: 1000})
 		env = testEnv(store)
@@ -225,7 +236,7 @@ var _ = Describe("a bucket whose instance names another zonegroup", func() {
 			Entry("the master zone's first endpoint when the zonegroup lists none",
 				func(zg *meta.ZoneGroup) {
 					zg.MasterZone = "z1"
-					zg.Zones = map[string]meta.Zone{"z1": {ID: "z1", Name: "z1", Endpoints: []string{"https://z1.example.com"}}}
+					zg.Zones["z1"] = meta.Zone{ID: "z1", Name: "z1", Endpoints: []string{"https://z1.example.com"}}
 				},
 				s3.Config{}, "/far/k%20v", "https://z1.example.com/far/k%20v"),
 			Entry("a virtual-hosted request's bucket in front of its path",

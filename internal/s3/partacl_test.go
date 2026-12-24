@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -14,6 +16,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // partACLMessage is Amazon S3's answer to an UploadPart that sent x-amz-acl
@@ -30,12 +33,12 @@ var partOps = []struct {
 	{"UploadPartCopy", "", []string{"Content-Length", "0", "X-Amz-Copy-Source", "/plain/src"}},
 }
 
-var _ = Describe("an ACL header on a part", func() {
+var _ = Describe("an ACL header on a part", cephtest.CheckCluster, func() {
 	for _, rel := range []struct {
 		name    string
 		release denc.Release
 	}{{"Squid", denc.Squid}, {"Tentacle", denc.Tentacle}} {
-		Describe("on "+rel.name, func() {
+		Describe("on "+rel.name, Label(rel.release.String()), func() {
 			var (
 				w  *writeWorld
 				id string

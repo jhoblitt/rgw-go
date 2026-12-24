@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -13,24 +15,25 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // bucketsCreated is every listed bucket's creation time.
 var bucketsCreated = meta.Time{Time: time.Date(2026, 9, 27, 1, 2, 3, 456_000_000, time.UTC)}
 
-var _ = Describe("list_buckets", func() {
+var _ = Describe("list_buckets", cephtest.CheckCluster, func() {
 	var (
-		store *memstore.Store
+		store testStore
 		alice *op.UserRecord
 		as    s3.Authenticator
 	)
 	BeforeEach(func(ctx SpecContext) {
-		store = memstore.New(memstore.Config{Now: func() time.Time { return bucketsCreated.Time }})
+		store = newStore(ctx, storeConfig{Release: cephlink.Release(), Now: at(bucketsCreated.Time)})
 		alice = store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "alice"}, DisplayName: "Alice", OpMask: op.OpTypeAll})
 		for _, name := range []string{"plain", "second"} {
 			_, err := store.CreateBucket(ctx, op.CreateBucketParams{Name: name, Owner: meta.UserOwner(alice.Info.UserID)})
@@ -52,28 +55,24 @@ var _ = Describe("list_buckets", func() {
 		Expect(rec.Header().Get("Content-Type")).To(Equal("application/xml"))
 		Expect(rec.Body.String()).To(Equal(opened + plain + second + closed))
 	})
-	It("escapes the owner's display name as dump_owner's dump_string does", func() {
-		s := memstore.New(memstore.Config{Now: func() time.Time { return bucketsCreated.Time }})
+	It("escapes the owner's display name as dump_owner's dump_string does", func(ctx SpecContext) {
+		s := newStore(ctx, storeConfig{Release: cephlink.Release(), Now: at(bucketsCreated.Time)})
 		ann := s.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "ann"}, DisplayName: `A&B "C" <D>`, OpMask: op.OpTypeAll})
 		rec := serveReq(newHandler(s, authAs(ann), s3.Config{}), http.MethodGet, "/", nil)
 		Expect(rec.Body.String()).To(ContainSubstring(`<Owner><ID>ann</ID><DisplayName>A&amp;B &quot;C&quot; &lt;D&gt;</DisplayName></Owner>`))
 	})
 	It("names the requesting user as the owner, and lists what its account owns", func() {
-		users := &opfakes.FakeUserStore{}
-		env := testEnv(store)
-		env.Users = users
 		account := meta.AccountOwner("RGW11111111111111111")
+		ceph(store).AddBucket("shared", account, nil)
 		acct := s3.AuthenticatorFunc(func(context.Context, *http.Request, op.PayloadForms) (*op.AuthResult, error) {
 			return &op.AuthResult{Identity: op.Identity{User: &alice.Info, Owner: account, OpMask: op.OpTypeAll}}, nil
 		})
-		rec := serveReq(s3.NewHandler(env, acct, testConfig(s3.Config{})), http.MethodGet, "/", nil)
-		Expect(rec.Body.String()).To(ContainSubstring(`<Owner><ID>alice</ID><DisplayName>Alice</DisplayName></Owner>`),
+		rec := serveReq(newHandler(store, acct, s3.Config{}), http.MethodGet, "/", nil)
+		Expect(rec.Body.String()).To(Equal(opened+`<Bucket><Name>shared</Name><CreationDate>2026-09-27T01:02:03.456Z</CreationDate></Bucket>`+closed),
 			"dump_owner writes s->user, rgw_rest_s3.cc:1523 at v19.2.6")
-		_, owner, _, _ := users.ListUserBucketsArgsForCall(0)
-		Expect(owner).To(Equal(account))
 	})
-	It("writes a tenanted user's id as rgw_user::to_str does", func() {
-		s := memstore.New(memstore.Config{})
+	It("writes a tenanted user's id as rgw_user::to_str does", func(ctx SpecContext) {
+		s := newStore(ctx, storeConfig{Release: cephlink.Release()})
 		tom := s.AddUser(meta.UserInfo{UserID: meta.UserID{Tenant: "t1", ID: "tom"}, OpMask: op.OpTypeAll})
 		rec := serveReq(newHandler(s, authAs(tom), s3.Config{}), http.MethodGet, "/", nil)
 		Expect(rec.Body.String()).To(ContainSubstring(`<Owner><ID>t1$tom</ID></Owner>`), "DisplayName is left out when empty")
@@ -96,13 +95,12 @@ var _ = Describe("list_buckets", func() {
 		Expect(rec.Body.Len()).To(BeZero())
 	})
 	Describe("over a connection", func() {
-		var (
-			users   *opfakes.FakeUserStore
-			release chan struct{}
-			srv     *httptest.Server
-		)
-		page := func(name string) []meta.BucketEnt {
-			return []meta.BucketEnt{{Bucket: meta.BucketID{Name: name}, CreationTime: bucketsCreated}}
+		var srv *httptest.Server
+		// pages picks the reads of alice's bucket list, one a page.
+		pages := func() cephtap.Pick {
+			pool, ns, oid := ceph(store).User(alice.Info.UserID)
+			site := ceph(store).Site
+			return site.On(cephtap.Reads, cephtap.In(site.Place(pool, ns)), cephtap.Object(oid+".buckets"))
 		}
 		fetch := func(ctx context.Context) *http.Response {
 			GinkgoHelper()
@@ -114,29 +112,14 @@ var _ = Describe("list_buckets", func() {
 			return resp
 		}
 		BeforeEach(func() {
-			users = &opfakes.FakeUserStore{}
-			release = make(chan struct{})
-			users.ListUserBucketsCalls(func(_ context.Context, _ meta.Owner, marker string, _ int) ([]meta.BucketEnt, string, bool, error) {
-				if marker == "" {
-					return page("plain"), "plain", true, nil
-				}
-				<-release
-				return page("second"), "", false, nil
-			})
 			env := testEnv(store)
-			env.Users = users
 			env.Conf = cephconf.NewOptions(cephconf.MapGetter{"rgw_list_buckets_max_chunk": "1"})
 			srv = httptest.NewServer(s3.NewHandler(env, as, testConfig(s3.Config{})))
 			DeferCleanup(srv.Close)
-			DeferCleanup(func() { // runs first: a blocked page must not hold Close
-				select {
-				case <-release:
-				default:
-					close(release)
-				}
-			})
 		})
 		It("frames the listing chunked and sends each page as it is read", func(ctx SpecContext) {
+			later := pages().Skip(1).Hold()
+			DeferCleanup(later.Open) // a held page would hold the server's Close
 			resp := fetch(ctx)
 			Expect(resp.StatusCode).To(Equal(200))
 			Expect(resp.TransferEncoding).To(Equal([]string{"chunked"}), "end_header(..., CHUNKED_TRANSFER_ENCODING), rgw_rest_s3.cc:1519")
@@ -168,31 +151,27 @@ var _ = Describe("list_buckets", func() {
 			Eventually(read).WithTimeout(2*time.Second).WithPolling(5*time.Millisecond).Should(Equal(opened+plain),
 				"send_response_data flushes the first page while the second is read, rgw_rest_s3.cc:1529-1538")
 			Consistently(read).WithTimeout(50 * time.Millisecond).WithPolling(5 * time.Millisecond).Should(Equal(opened + plain))
-			close(release)
+			later.Next(ctx).Send()
 			Eventually(read).WithTimeout(2 * time.Second).WithPolling(5 * time.Millisecond).Should(Equal(opened + plain + second + closed))
 		})
 		It("closes the document when a later page fails, as the scope guard's send_response_end does", func(ctx SpecContext) {
-			users.ListUserBucketsCalls(func(_ context.Context, _ meta.Owner, marker string, _ int) ([]meta.BucketEnt, string, bool, error) {
-				if marker == "" {
-					return page("plain"), "plain", true, nil
-				}
-				return nil, "", false, op.ErrInternalError
-			})
+			later := pages().Skip(1).Refuse(cephtap.EIO)
 			resp := fetch(ctx)
 			Expect(resp.StatusCode).To(Equal(200), "the status went out with the first page")
 			b, err := io.ReadAll(resp.Body)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(string(b)).To(Equal(opened + plain + closed))
+			Expect(later.Hits()).To(Equal(1))
 		})
 		It("answers a failed first page with an ordinary error document", func(ctx SpecContext) {
-			users.ListUserBucketsReturns(nil, "", false, op.ErrInternalError)
+			pages().Refuse(cephtap.EIO)
 			resp := fetch(ctx)
 			Expect(resp.StatusCode).To(Equal(500), "send_response_begin with op_ret set: end_header's error branch, rgw_rest.cc:620-624")
 			Expect(resp.TransferEncoding).To(BeEmpty())
 			Expect(resp.Header.Get("Accept-Ranges")).To(Equal("bytes"))
 			b, err := io.ReadAll(resp.Body)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(string(b)).To(ContainSubstring("<Code>InternalError</Code>"))
+			Expect(string(b)).To(ContainSubstring("<Code>UnknownError</Code>"))
 		})
 	})
 })

@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -22,10 +24,10 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/auth"
 	"github.com/jhoblitt/rgw-go/internal/authz"
 	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // A Deny on s3:x-amz-content-sha256 reads the payload hash as the SigV4
@@ -34,13 +36,13 @@ import (
 // for a presigned upload and as sent for an unsigned form other than
 // UNSIGNED-PAYLOAD (docs/differences.md, "A Deny reads the condition keys
 // Amazon S3 sets").
-var _ = Describe("a Deny of unsigned payloads behind the SigV4 verifier", func() {
+var _ = Describe("a Deny of unsigned payloads behind the SigV4 verifier", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Describe("on "+rel.String(), func() {
+		Describe("on "+rel.String(), Label(rel.String()), func() {
 			const body = "hello"
 			var (
 				h     *s3.Handler
-				store *memstore.Store
+				store testStore
 				creds aws.Credentials
 			)
 			newSigner := func() *v4.Signer {
@@ -54,7 +56,7 @@ var _ = Describe("a Deny of unsigned payloads behind the SigV4 verifier", func()
 
 			BeforeEach(func(ctx SpecContext) {
 				creds = aws.Credentials{AccessKeyID: "AKALICE", SecretAccessKey: "secret-alice"}
-				store = memstore.New(memstore.Config{Release: rel, Now: func() time.Time { return unverifiedNow }})
+				store = newStore(ctx, storeConfig{Release: rel, Now: at(unverifiedNow)})
 				u := meta.NewUserInfo()
 				u.UserID = meta.UserID{ID: "alice"}
 				u.OpMask = op.OpTypeAll

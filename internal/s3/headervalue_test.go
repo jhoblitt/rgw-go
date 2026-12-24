@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -12,6 +14,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // radosgw writes a header value's bytes as they are
@@ -19,9 +22,9 @@ import (
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_asio_client.cc#L167-L181 at v20.2.4),
 // so a NUL or another control byte an object's attr holds reaches the wire.
 // rgw-go writes each byte below 0x20 but HTAB, and 0x7f, as a space.
-var _ = Describe("a stored value's control bytes in a response header", func() {
+var _ = Describe("a stored value's control bytes in a response header", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Context("on "+rel.String(), func() {
+		Context("on "+rel.String(), Label(rel.String()), func() {
 			var (
 				w *readWorld
 				h *s3.Handler
@@ -126,7 +129,7 @@ var _ = Describe("a stored value's control bytes in a response header", func() {
 		})
 	}
 
-	It("sends Tentacle's x-rgw-bucket-placement-target with each such byte as a space", func(ctx SpecContext) {
+	It("sends Tentacle's x-rgw-bucket-placement-target with each such byte as a space", Label(denc.Tentacle.String()), func(ctx SpecContext) {
 		w := newReadWorld(ctx, denc.Tentacle)
 		w.plain.Info.PlacementRule.Name = "default\x00place\x01ment"
 		Expect(w.store.PutBucketInfo(ctx, w.plain)).To(Succeed())
@@ -136,7 +139,7 @@ var _ = Describe("a stored value's control bytes in a response header", func() {
 	})
 
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		It("sends the website endpoint's Location of an object's redirect to its first NUL, each other such byte a space, on "+rel.String(),
+		It("sends the website endpoint's Location of an object's redirect to its first NUL, each other such byte a space, on "+rel.String(), Label(rel.String()),
 			func(ctx SpecContext) {
 				w := newWebsiteWorld(ctx, rel)
 				w.setWebsite(ctx, &meta.WebsiteConf{IndexDocSuffix: "index.html"})
@@ -148,19 +151,16 @@ var _ = Describe("a stored value's control bytes in a response header", func() {
 	}
 })
 
-// A version's name holds a control byte only where a RADOS writer put one.
-// A NUL is reached through the OLH alone, as refuseNUL refuses one in
-// versionId.
-var _ = Describe("a stored version id's control bytes in a response header", func() {
+// A version's name holds a control byte only where a RADOS writer put one,
+// and never a NUL, at which librados's C API would cut the name.
+var _ = Describe("a stored version id's control bytes in a response header", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Context("on "+rel.String(), func() {
+		Context("on "+rel.String(), Label(rel.String()), func() {
 			var w *writeWorld
 			BeforeEach(func(ctx SpecContext) {
 				w = newWriteWorld(ctx, rel)
 				w.setBucketInfo(ctx, func(i *meta.BucketInfo) { i.Flags |= meta.BucketVersioned })
-				w.putVersion(ctx, "k", "i\x00d", "nul")
 				w.putVersion(ctx, "k", "i\x01d", "ctl")
-				w.env.Objects = versions{ObjectStore: w.store, current: map[string]string{"k": "i\x00d"}, markers: map[meta.ObjKey]bool{}}
 			})
 			DescribeTable("each read and copy sends a space in place of each such byte",
 				func(method, target, header string, hdr ...string) {
@@ -168,41 +168,13 @@ var _ = Describe("a stored version id's control bytes in a response header", fun
 					Expect(rec.Code).To(Equal(http.StatusOK), rec.Body.String())
 					Expect(rec.Header()).To(HaveKeyWithValue(header, []string{"i d"}))
 				},
-				Entry("GET of the current version, whose id holds a NUL", http.MethodGet, "/plain/k", "x-amz-version-id"),
 				Entry("GET of a version named, whose id holds another control byte", http.MethodGet, "/plain/k?versionId=i%01d", "x-amz-version-id"),
-				Entry("HEAD of the current version, whose id holds a NUL", http.MethodHead, "/plain/k", "x-amz-version-id"),
 				Entry("HEAD of a version named, whose id holds another control byte", http.MethodHead, "/plain/k?versionId=i%01d", "x-amz-version-id"),
-				Entry("GetObjectAttributes of the current version, whose id holds a NUL",
-					http.MethodGet, "/plain/k?attributes", "x-amz-version-id", "X-Amz-Object-Attributes", "ETag"),
 				Entry("GetObjectAttributes of a version named, whose id holds another control byte",
 					http.MethodGet, "/plain/k?attributes&versionId=i%01d", "x-amz-version-id", "X-Amz-Object-Attributes", "ETag"),
-				Entry("CopyObject from the current version, whose id holds a NUL",
-					http.MethodPut, "/plain/dst", "x-amz-copy-source-version-id", "X-Amz-Copy-Source", "/plain/k"),
 				Entry("CopyObject from a version named, whose id holds another control byte",
 					http.MethodPut, "/plain/dst", "x-amz-copy-source-version-id", "X-Amz-Copy-Source", "/plain/k?versionId=i%01d"),
 			)
 		})
 	}
-})
-
-var _ = Describe("SetHeader", func() {
-	// RFC 9110's field-content is field-vchar (VCHAR %x21-7E and obs-text
-	// %x80-FF) with SP and HTAB between them (section 5.5).
-	It("keeps each byte a field value may hold and writes every other as a space", func() {
-		for c := range 256 {
-			h := http.Header{}
-			s3.SetHeader(h, "x-test", "a"+string([]byte{byte(c)})+"z")
-			want := []byte{'a', ' ', 'z'}
-			if c == '\t' || 0x20 <= c && c <= 0x7e || 0x80 <= c {
-				want[1] = byte(c)
-			}
-			Expect(h).To(HaveKeyWithValue("x-test", []string{string(want)}), "byte %#02x", c)
-		}
-	})
-	It("leaves a value holding no other byte as it is", func() {
-		h := http.Header{}
-		v := "attachment; filename=\"r\xc3\xa9sum\xc3\xa9.pdf\"\t"
-		s3.SetHeader(h, "Content-Disposition", v)
-		Expect(h["Content-Disposition"]).To(Equal([]string{v}))
-	})
 })

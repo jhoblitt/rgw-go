@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -15,6 +17,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 	"github.com/jhoblitt/rgw-go/internal/testutil/locktest"
 )
 
@@ -72,9 +75,9 @@ const (
 	modePresent = `{"Null":{"s3:object-lock-mode":"false"}}`
 )
 
-var _ = Describe("the object-lock condition keys a policy names", func() {
+var _ = Describe("the object-lock condition keys a policy names", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Describe("on "+rel.String(), func() {
+		Describe("on "+rel.String(), Label(rel.String()), func() {
 			var w *writeWorld
 			BeforeEach(func(ctx SpecContext) {
 				w = newWriteWorld(ctx, rel)

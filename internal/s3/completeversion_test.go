@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -12,6 +14,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // radosgw's completion sends x-amz-version-id when version_id is not empty
@@ -20,7 +23,7 @@ import (
 // the instance it generates on a bucket whose versioning is enabled, or a
 // system request's rgwx-version-id, which rgw-go does not read
 // (docs/differences.md).
-var _ = Describe("x-amz-version-id on CompleteMultipartUpload", func() {
+var _ = Describe("x-amz-version-id on CompleteMultipartUpload", cephtest.CheckCluster, func() {
 	DescribeTable("is not sent for a completion on an unversioned bucket",
 		func(ctx SpecContext, rel denc.Release) {
 			w := newWriteWorld(ctx, rel)
@@ -42,7 +45,7 @@ var _ = Describe("x-amz-version-id on CompleteMultipartUpload", func() {
 			Expect(rec.Code).To(Equal(200), rec.Body.String())
 			Expect(rec.Header()).NotTo(haveHeaderAnyCase("x-amz-version-id"), "radosgw echoes it; rgw-go reads no versioning system parameter")
 		},
-		Entry("Squid", denc.Squid),
-		Entry("Tentacle", denc.Tentacle),
+		Entry("Squid", Label(denc.Squid.String()), denc.Squid),
+		Entry("Tentacle", Label(denc.Tentacle.String()), denc.Tentacle),
 	)
 })

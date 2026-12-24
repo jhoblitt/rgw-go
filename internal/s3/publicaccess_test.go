@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -16,17 +18,17 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // someBlockSettings is the block the specs' someDoc puts.
 var someBlockSettings = acl.PublicAccessBlock{BlockPublicACLs: true, RestrictPublicBuckets: true}
 
-var _ = Describe("bucket public access block routes", func() {
+var _ = Describe("bucket public access block routes", cephtest.CheckCluster, func() {
 	const (
 		target  = "/plain?publicAccessBlock"
 		someDoc = `<PublicAccessBlockConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">` +
@@ -38,7 +40,7 @@ var _ = Describe("bucket public access block routes", func() {
 		notFound = "The public access block configuration was not found"
 	)
 	var w *subresWorld
-	BeforeEach(func(ctx SpecContext) { w = newSubresWorld(ctx, denc.Squid) })
+	BeforeEach(func(ctx SpecContext) { w = newSubresWorld(ctx, cephlink.Release()) })
 
 	// expectEmpty checks rec is status with no body and no type, as an
 	// end_header(s) with an empty formatter sends it
@@ -71,12 +73,6 @@ var _ = Describe("bucket public access block routes", func() {
 			`<BucketName>plain</BucketName><RequestId>` + exactHeader(rec.Header(), "x-amz-request-id") +
 			`</RequestId><HostId>4155-z-zg</HostId></Error>`
 	}
-
-	It("binds the three routes in every handler", storeless.Spec, func() {
-		h := newHandler(w.store, s3.AnonymousOnly{}, s3.Config{})
-		Expect(s3.BoundRoutesForTest(h)).To(ContainElements("bucket/get_bucket_public_access_block",
-			"bucket/put_bucket_public_access_block", "bucket/delete_bucket_public_access_block"))
-	})
 
 	It("puts with 200 and no body, gets the stored block, and deletes with 204", func(ctx SpecContext) {
 		expectEmpty(w.send(w.alice, http.MethodPut, target, someDoc), http.StatusOK)

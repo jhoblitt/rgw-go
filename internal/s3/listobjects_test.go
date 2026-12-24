@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -14,10 +16,11 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // listedAt is every listed object's mtime.
@@ -28,9 +31,9 @@ const (
 	aliceTag = `<Owner><ID>alice</ID><DisplayName>Alice</DisplayName></Owner>`
 )
 
-var _ = Describe("list_bucket and list_bucket_v2", func() {
+var _ = Describe("list_bucket and list_bucket_v2", cephtest.CheckCluster, func() {
 	var (
-		store *memstore.Store
+		store testStore
 		alice *op.UserRecord
 		h     *s3.Handler
 		srv   *httptest.Server
@@ -44,7 +47,7 @@ var _ = Describe("list_bucket and list_bucket_v2", func() {
 		Expect(err).NotTo(HaveOccurred())
 	}
 	setup := func(ctx context.Context, rel denc.Release, names ...string) {
-		store = memstore.New(memstore.Config{Release: rel})
+		store = newStore(ctx, storeConfig{Release: rel})
 		alice = store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "alice"}, DisplayName: "Alice", OpMask: op.OpTypeAll})
 		rec, err := store.CreateBucket(ctx, op.CreateBucketParams{Name: "plain", Owner: meta.UserOwner(alice.Info.UserID)})
 		Expect(err).NotTo(HaveOccurred())
@@ -55,12 +58,12 @@ var _ = Describe("list_bucket and list_bucket_v2", func() {
 		srv = httptest.NewServer(h)
 		DeferCleanup(srv.Close)
 	}
-	BeforeEach(func(ctx SpecContext) { setup(ctx, denc.Squid, "a", "dir/x", "_under", "z") })
+	BeforeEach(func(ctx SpecContext) { setup(ctx, cephlink.Release(), "a", "dir/x", "_under", "z") })
 	get := func(target string) *httptest.ResponseRecorder {
 		return serveReq(h, http.MethodGet, target, nil)
 	}
 
-	It("renders v1 in radosgw's element order", func() {
+	It("renders v1 in radosgw's element order", Label(denc.Squid.String()), func() {
 		rec := get("/plain?delimiter=/&max-keys=1")
 		Expect(rec.Code).To(Equal(200))
 		Expect(rec.Body.String()).To(Equal(listHead+
@@ -112,7 +115,7 @@ var _ = Describe("list_bucket and list_bucket_v2", func() {
 		Expect(body).To(ContainSubstring(`<Contents><Key>dir/x</Key>`), "the token beats start-after as the marker")
 		Expect(body).NotTo(ContainSubstring("<StartAfter>"))
 	})
-	It("lists the versions of a never-versioned bucket as the null versions", func() {
+	It("lists the versions of a never-versioned bucket as the null versions", Label(denc.Squid.String()), func() {
 		body := get("/plain?versions&max-keys=1&key-marker=_under&version-id-marker=v1").Body.String()
 		Expect(body).To(Equal(`<?xml version="1.0" encoding="UTF-8"?>`+
 			`<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`+
@@ -123,7 +126,7 @@ var _ = Describe("list_bucket and list_bucket_v2", func() {
 			`<ETag>&quot;e1&quot;</ETag><Size>1</Size><StorageClass>STANDARD</StorageClass>`+aliceTag+`<Type>Normal</Type></Version>`+
 			`</ListVersionsResult>`), "send_versioned_response, rgw_rest_s3.cc:1799-1869")
 	})
-	It("renders a v2 versions listing as radosgw does", func() {
+	It("renders a v2 versions listing as radosgw does", Label(denc.Squid.String()), func() {
 		body := get("/plain?list-type=2&versions&delimiter=/&start-after=b&encoding-type=url").Body.String()
 		Expect(body).To(Equal(`<?xml version="1.0" encoding="UTF-8"?>`+
 			`<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`+
@@ -136,13 +139,13 @@ var _ = Describe("list_bucket and list_bucket_v2", func() {
 			`<CommonPrefixes><Prefix>dir/</Prefix><KeyCount>1</KeyCount><StartAfter>b</StartAfter></CommonPrefixes>`+
 			`</ListVersionsResult>`), "RGWListBucket_ObjStore_S3v2::send_versioned_response, rgw_rest_s3.cc:1970-2051")
 	})
-	It("cuts LastModified to whole seconds on Tentacle", func(ctx SpecContext) {
+	It("cuts LastModified to whole seconds on Tentacle", Label(denc.Tentacle.String()), func(ctx SpecContext) {
 		setup(ctx, denc.Tentacle, "a")
 		Expect(get("/plain").Body.String()).To(ContainSubstring(`<LastModified>2026-09-27T01:02:03.000Z</LastModified>`),
 			"dump_time_exact_seconds, rgw_rest_s3.cc:2052 at v20.2.4")
 	})
 	It("escapes keys as radosgw's formatter does", func(ctx SpecContext) {
-		setup(ctx, denc.Squid, `a&b<c`)
+		setup(ctx, cephlink.Release(), `a&b<c`)
 		Expect(get("/plain").Body.String()).To(ContainSubstring(`<Key>a&amp;b&lt;c</Key>`))
 	})
 	It("answers 400 InvalidArgument for a non-numeric max-keys and for an unordered listing with a delimiter", func() {

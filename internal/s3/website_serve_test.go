@@ -11,7 +11,6 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
-	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -21,7 +20,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/cksum"
 	"github.com/jhoblitt/rgw-go/internal/cors"
 	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
@@ -37,7 +35,7 @@ const siteHost = "site.web.example.com"
 // endpoint at web.example.com, with alice's public-read bucket site. A
 // storeless spec's has no user and no bucket.
 type websiteWorld struct {
-	store *memstore.Store
+	store testStore
 	env   *op.Env
 	alice *op.UserRecord
 	site  *op.BucketRecord
@@ -50,7 +48,7 @@ func newWebsiteWorld(ctx context.Context, rel denc.Release) *websiteWorld {
 	if storeless.Current() {
 		return &websiteWorld{env: testEnv(nil)}
 	}
-	store := memstore.New(memstore.Config{Release: rel, Now: func() time.Time { return readMtime }})
+	store := newStore(ctx, storeConfig{Release: rel, Now: at(readMtime)})
 	w := &websiteWorld{store: store, apis: "s3, s3website"}
 	w.alice = store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "alice"}, DisplayName: "Alice", OpMask: op.OpTypeAll})
 	w.env = testEnv(store)

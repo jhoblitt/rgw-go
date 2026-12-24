@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -11,19 +13,17 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/s3"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 const copyResultOpen = `<?xml version="1.0" encoding="UTF-8"?><CopyObjectResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`
 
-var _ = Describe("copy_obj", func() {
+var _ = Describe("copy_obj", cephtest.CheckCluster, func() {
 	var w *writeWorld
 	BeforeEach(func(ctx SpecContext) {
-		w = newWriteWorld(ctx, denc.Squid)
-		if !storeless.Current() {
-			w.put(ctx, "meta", "data", map[string][]byte{meta.AttrMetaPrefix + "old": []byte("v\x00")})
-		}
+		w = newWriteWorld(ctx, cephlink.Release())
+		w.put(ctx, "meta", "data", map[string][]byte{meta.AttrMetaPrefix + "old": []byte("v\x00")})
 	})
 	copyFrom := func(src string, hdr ...string) []string { return append([]string{"X-Amz-Copy-Source", src}, hdr...) }
 
@@ -41,7 +41,7 @@ var _ = Describe("copy_obj", func() {
 		rel  denc.Release
 		want string
 	}{{denc.Squid, "2026-09-28T12:00:00.456Z"}, {denc.Tentacle, "2026-09-28T12:00:00.000Z"}} {
-		It("renders LastModified as "+c.rel.String()+" does", func(ctx SpecContext) {
+		It("renders LastModified as "+c.rel.String()+" does", Label(c.rel.String()), func(ctx SpecContext) {
 			w = newWriteWorldAt(ctx, c.rel, writeMtime.Add(456*time.Millisecond))
 			rec := w.send(w.alice, http.MethodPut, "/plain/dst", "", copyFrom("/plain/src")...)
 			Expect(rec.Body.String()).To(ContainSubstring("<LastModified>"+c.want+"</LastModified>"),
@@ -88,9 +88,6 @@ var _ = Describe("copy_obj", func() {
 		Expect(rec.Header().Get("Content-Length")).NotTo(BeEmpty())
 		expectError(w.send(w.alice, http.MethodPut, "/plain/dst", "", copyFrom("/nope/src")...), 404, "NoSuchBucket")
 	})
-	It("refuses a source with no key before authenticating, as RGWHandler_REST_S3::init does", storeless.Spec, func() {
-		expectError(w.send(w.alice, http.MethodPut, "/plain/dst", "", copyFrom("nothing")...), 400, "InvalidArgument")
-	})
 	It("reads the source version the source names", func() {
 		expectError(w.send(w.alice, http.MethodPut, "/plain/dst", "", copyFrom("/plain/src?versionId=v1")...), 404, "NoSuchKey")
 	})
@@ -110,15 +107,26 @@ var _ = Describe("copy_obj", func() {
 		customerKeyEntries("/plain/dst"),
 	)
 	DescribeTable("copies a request naming encryption under another meta prefix, an ordinary header, and stores no attr of it",
-		func(ctx SpecContext, target string, hdr ...string) {
-			rec := w.send(w.alice, http.MethodPut, target, "", copyFrom("/plain/src", append(hdr, "X-Amz-Metadata-Directive", "REPLACE")...)...)
+		func(ctx SpecContext, prefix string) {
+			hdr := []string{
+				prefix + "Server-Side-Encryption", "aws:kms", prefix + "Server-Side-Encryption-Aws-Kms-Key-Id", "key",
+				prefix + "Server-Side-Encryption-Customer-Algorithm", "AES256",
+				prefix + "Server-Side-Encryption-Customer-Key", "a2V5", prefix + "Server-Side-Encryption-Customer-Key-Md5", "bWQ1",
+				prefix + "Copy-Source-Server-Side-Encryption-Customer-Key", "a2V5",
+			}
+			rec := w.send(w.alice, http.MethodPut, "/plain/dst", "", copyFrom("/plain/src", append(hdr, "X-Amz-Metadata-Directive", "REPLACE")...)...)
 			Expect(rec.Code).To(Equal(200), rec.Body.String())
 			st := w.stat(ctx, "dst")
 			Expect(st.Exists).To(BeTrue())
 			Expect(st.Attrs).NotTo(HaveKey(HavePrefix(meta.AttrPrefix+"x-amz-server-side-")), "the request's attrs under REPLACE")
 			Expect(st.Attrs).NotTo(HaveKey(HavePrefix(meta.AttrPrefix + "x-amz-copy-source-server-side-")))
 		},
-		otherPrefixSSEEntries("/plain/dst"),
+		Entry("under X-Goog-", "X-Goog-"),
+		Entry("under X-Dho-", "X-Dho-"),
+		Entry("under X-Rgw-", "X-Rgw-"),
+		Entry("under X-Object-", "X-Object-"),
+		Entry("under X-Container-", "X-Container-"),
+		Entry("under X-Account-", "X-Account-"),
 	)
 	It("refuses a copy into a bucket whose default encryption does not decode once the requester is authorized", func(ctx SpecContext) {
 		w.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: {1}})
@@ -135,29 +143,4 @@ var _ = Describe("copy_obj", func() {
 		expectError(w.send(w.bob, http.MethodPut, "/plain/dst", "", copyFrom("/plain/src")...), 403, "AccessDenied")
 		Expect(w.stat(ctx, "dst").Exists).To(BeFalse())
 	})
-})
-
-var _ = Describe("parseCopySource", func() {
-	DescribeTable("is parse_copy_location with postauth_init's tenant split",
-		func(v, tenant, bucket string, key meta.ObjKey, ok bool) {
-			gotTenant, gotBucket, gotKey, gotOK := s3.ParseCopySourceForTest(v, "t0")
-			Expect(gotOK).To(Equal(ok), v)
-			if ok {
-				Expect([]any{gotTenant, gotBucket, gotKey}).To(Equal([]any{tenant, bucket, key}), v)
-			}
-		},
-		Entry("a leading slash", "/b/k", "t0", "b", meta.ObjKey{Name: "k"}, true),
-		Entry("no leading slash, and slashes in the key", "b/k/l", "t0", "b", meta.ObjKey{Name: "k/l"}, true),
-		Entry("one leading slash removed", "//b/k", "t0", "", meta.ObjKey{Name: "b/k"}, true),
-		Entry("a version", "b/k?versionId=v7", "t0", "b", meta.ObjKey{Name: "k", Instance: "v7"}, true),
-		Entry("a version among other parameters", "b/k?x=1&versionId=v7", "t0", "b", meta.ObjKey{Name: "k", Instance: "v7"}, true),
-		Entry("a ? escaped in the key is the key's", "b/k%3Fv", "t0", "b", meta.ObjKey{Name: "k?v"}, true),
-		Entry("the name decoded once", "b/a%2520b", "t0", "b", meta.ObjKey{Name: "a%20b"}, true),
-		Entry("a tenant", "t1:b/k", "t1", "b", meta.ObjKey{Name: "k"}, true),
-		Entry("the legacy tenant named", ":b/k", "", "b", meta.ObjKey{Name: "k"}, true),
-		Entry("no slash", "nothing", "", "", meta.ObjKey{}, false),
-		Entry("no key", "b/", "", "", meta.ObjKey{}, false),
-		Entry("empty", "", "", "", meta.ObjKey{}, false),
-		Entry("a tenant and no bucket", "t1:/k", "", "", meta.ObjKey{}, false),
-	)
 })

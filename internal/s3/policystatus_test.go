@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -10,17 +12,13 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
-	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("the bucket policy status route", func() {
-	It("binds get_bucket_policy_status in every handler", func() {
-		h := newHandler(nil, s3.AnonymousOnly{}, s3.Config{})
-		Expect(s3.BoundRoutesForTest(h)).To(ContainElement("bucket/get_bucket_policy_status"))
-	})
-
+var _ = Describe("the bucket policy status route", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Describe("on "+rel.String(), func() {
+		Describe("on "+rel.String(), Label(rel.String()), func() {
 			var w *subresWorld
 			BeforeEach(func(ctx SpecContext) { w = newSubresWorld(ctx, rel) })
 
@@ -48,7 +46,7 @@ var _ = Describe("the bucket policy status route", func() {
 
 	Describe("a refused GET", func() {
 		var w *subresWorld
-		BeforeEach(func(ctx SpecContext) { w = newSubresWorld(ctx, denc.Squid) })
+		BeforeEach(func(ctx SpecContext) { w = newSubresWorld(ctx, cephlink.Release()) })
 
 		It("answers a missing bucket 404 with the NoSuchBucket error document and no PolicyStatus", func() {
 			rec := w.send(w.alice, http.MethodGet, "/missing?policyStatus", "")

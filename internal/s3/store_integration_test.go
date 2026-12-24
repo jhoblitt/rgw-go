@@ -4,6 +4,9 @@ package s3_test
 
 import (
 	"context"
+	"crypto/md5" //nolint:gosec // S3's ETag
+	"encoding/hex"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -22,7 +25,11 @@ func init() {
 	newSite = func(ctx context.Context, cfg storeConfig) testStore {
 		GinkgoHelper()
 		Expect(cfg.Release).To(Equal(cephlink.Release()), "a store of another release than the cluster's: label the spec with its release")
-		return cephsite.New(ctx, cephsite.Config{ZoneGroup: cfg.ZoneGroup, Period: cfg.Period, Now: cfg.Now})
+		c := cephsite.Config{ZoneGroup: cfg.ZoneGroup, Period: cfg.Period, Now: cfg.Now}
+		if c.Period.ID != "" {
+			c.Realm = meta.Realm{ID: "realm-1", Name: "realm"} // without one, a gateway reads no period
+		}
+		return cephsite.New(ctx, c)
 	}
 }
 
@@ -47,6 +54,29 @@ func failRead(s testStore, rec *op.BucketRecord, key string) {
 	GinkgoHelper()
 	pool, ns, oid := ceph(s).Head(rec, meta.ObjKey{Name: key})
 	ceph(s).Site.FailNextRead(pool, ns, oid, syscall.EIO)
+}
+
+// partSizes are what the parts of addMultipart's objects hold, the sizes of
+// the squid-multipart golden's.
+var partSizes = []int{8 << 20, 8 << 20, 4 << 20}
+
+// addMultipart uploads key in parts of partSizes, whose bytes are zeros.
+func addMultipart(s testStore, rec *op.BucketRecord, key string) *op.ObjectState {
+	GinkgoHelper()
+	zeros := strings.Repeat("\x00", slices.Max(partSizes))
+	parts := make([]string, len(partSizes))
+	named := make([]op.CompletePart, len(partSizes))
+	for i, size := range partSizes {
+		parts[i] = zeros[:size]
+		sum := md5.Sum([]byte(parts[i])) //nolint:gosec // the ETag S3 gives a part
+		named[i] = op.CompletePart{Number: i + 1, ETag: hex.EncodeToString(sum[:])}
+	}
+	up := ceph(s).AddUpload(rec, meta.ObjKey{Name: key}, op.UploadParams{}, parts...)
+	_, err := s.Complete(context.Background(), up, named)
+	Expect(err).NotTo(HaveOccurred())
+	st, err := s.StatObject(context.Background(), rec, meta.ObjKey{Name: key})
+	Expect(err).NotTo(HaveOccurred())
+	return st
 }
 
 // puts is how many objects putAll puts at once.
