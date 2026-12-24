@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -13,42 +15,22 @@ import (
 	. "github.com/onsi/gomega"
 
 	rgwcls "github.com/jhoblitt/rgw-go/internal/cls/rgw"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
-
-// afterOLHInit runs fn once, after the first write to the OLH head oid that
-// leaves it holding a pending attr: a writer's init. A write of the null
-// version's data over the head carries its init in its head write, before its
-// index completion; any other writer inits in the op before its link.
-func afterOLHInit(c cluster, oid string, fn func()) {
-	c.AfterWrite(testDataPool, "", oid, func() {
-		o := storedOn(c, testDataPool, "", oid)
-		if o == nil {
-			return
-		}
-		for name := range o.Xattrs {
-			if strings.HasPrefix(name, meta.AttrOLHPendingPrefix) {
-				c.AfterWrite(testDataPool, "", oid, nil)
-				fn()
-				return
-			}
-		}
-	})
-}
 
 // A suspended bucket's PUT writes the null version, whose id a client knows
 // before the write links it: a DeleteObject without a versionId replaces it
 // with the null delete marker, and one naming versionId=null removes it. The
 // class lists a version only once its link lands, so no other delete can
 // name a version an rgw-go write has not linked yet.
-var _ = Describe("a versioned PutObject whose version a delete removes before its link, over the RADOS store", func() {
+var _ = Describe("a versioned PutObject whose version a delete removes before its link, over the RADOS store", cephtest.CheckCluster, func() {
 	const zgID = "zg-ceph-objectstore"
 	var (
-		c     *fakerados.Cluster
+		c     *site
 		s     *driver.Store
 		env   *op.Env
 		alice op.Identity
@@ -56,10 +38,9 @@ var _ = Describe("a versioned PutObject whose version a delete removes before it
 		v1    string
 	)
 	BeforeEach(func(ctx SpecContext) {
-		c = newPutCluster()
-		s = openPutStore(ctx, c, denc.Squid, map[string]string{"rgw_cache_enabled": "false"},
+		c = newPutSite(ctx)
+		s = openPutStore(ctx, c, cephlink.Release(), map[string]string{"rgw_cache_enabled": "false"},
 			time.Date(2026, 11, 14, 12, 0, 0, 0, time.UTC))
-		DeferCleanup(s.Close)
 		env = s.Env()
 		env.Authz = op.OwnerOnly{}
 		u := meta.NewUserInfo()
