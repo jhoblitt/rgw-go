@@ -104,6 +104,9 @@ func LCClientForTest(c *fakerados.Cluster, name string) radosclient.Cluster {
 // watches registering would once s runs.
 func EnableCacheForTest(s *Store) { s.sysobj.cache.setEnabled(true) }
 
+// CacheEnabledForTest reports whether the metadata cache of s is on.
+func CacheEnabledForTest(s *Store) bool { return cacheEnabled(s.sysobj.cache) }
+
 // WatchControlForTest keeps s's control watches registered until ctx ends, as
 // Run does, and with them its metadata cache on, but runs no worker.
 func WatchControlForTest(ctx context.Context, s *Store) error { return s.sysobj.notify.run(ctx) }

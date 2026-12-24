@@ -61,8 +61,9 @@ func newRemovalFixture(ctx context.Context, rel denc.Release) *removalFixture {
 		cancel()
 		Eventually(done).WithTimeout(10 * time.Second).WithPolling(time.Millisecond).Should(Receive())
 	})
-	Eventually(f.logs.String).WithTimeout(5*time.Second).WithPolling(time.Millisecond).
-		Should(ContainSubstring("all control watches registered"), "the metadata cache on")
+	// The log's "all control watches registered" comes before the cache is on.
+	Eventually(func() bool { return driver.CacheEnabledForTest(f.s) }).WithTimeout(5*time.Second).WithPolling(time.Millisecond).
+		Should(BeTrue(), "the metadata cache on")
 	return f
 }
 
