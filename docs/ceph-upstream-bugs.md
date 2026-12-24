@@ -44196,14 +44196,18 @@ Every new entry adds its row to this table, in document order.
     ([streaming-v4-unsigned.go:209-233](https://github.com/minio/minio/blob/RELEASE.2025-09-07T16-13-09Z/cmd/streaming-v4-unsigned.go#L209-L233),
     [streaming-signature-v4.go:517-525](https://github.com/minio/minio/blob/RELEASE.2025-09-07T16-13-09Z/cmd/streaming-signature-v4.go#L517-L525);
     [streaming.rs:282-286](https://github.com/deuxfleurs-org/garage/blob/v2.1.0/src/api/common/signature/streaming.rs#L282-L286)).
-    Amazon's page on trailers was not read, nor Amazon S3 asked, so whether
-    its grammar allows the LF is open (plan task WP-55).
+    S3's format allows both: Amazon's user guide writes the trailer's line
+    with `\n\r\n` at its end, calls the `\n` optional, and says that clients
+    may differ in it
+    ([Trailer chunk format](https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html#trailing-checksums-trailer-chunk-format),
+    read 2026-12-24). So the client is right, and radosgw wrong. Amazon S3
+    itself was not asked.
 - **Reproduction:** minio-go v7.4.1 with `TrailingHeaders` against rooket
   clusters, task WP-52, 2026-12-23. The multipart uploads are of 12 MiB in
   three parts, from a reader with `ReadAt`, for CRC32C and for CRC32 alike. The
   form it uses over HTTPS was sent in the clear.
 
-  | A PutObject or a part, as | v19.2.7 | v20.2.4 | rgw-go, on either |
+  | A PutObject or a part, as | v19.2.7 | v20.2.4 | rgw-go before WP-55, on either |
   |---|---|---|---|
   | sent over HTTPS, unsigned trailer | 200 | 400 BadDigest | 400 BadDigest |
   | the same without the LF | 200 | 200 | 200 |
@@ -44220,10 +44224,11 @@ Every new entry adds its row to this table, in document order.
   HTTPS alone. The parts of any other upload carry their checksum in a header
   and are not affected.
 - **Releases:** v19.2.7, v20.2.4, v20.2.6 and main at b2f7fff4efe (2026-12-23).
-- **rgw-go:** the same on both releases: `chunkedReader.trailers`
-  (`internal/auth/chunked.go`) reads a line up to its CRLF. So on Squid it refuses the
-  unsigned form, which the radosgw beside it stores, since it compares the
-  checksum there. Plan task WP-55 has it drop the LF.
+- **rgw-go:** differs on both releases: `chunkedReader.trailers`
+  (`internal/auth/chunked.go`) reads one LF before a listed trailer's CRLF as part of
+  the line's end, so it stores a right checksum in either form and refuses a
+  wrong one (`docs/differences.md`, "aws-chunked trailer sections are read
+  line by line").
 - **Upstream:** no report found. A search on 2026-12-23 of the tracker's full
   text for `aws-chunked`, `x-amz-trailer`, `x-amz-trailer-signature`,
   `STREAMING-UNSIGNED-PAYLOAD-TRAILER`, `trailer`, `trailing checksum`,

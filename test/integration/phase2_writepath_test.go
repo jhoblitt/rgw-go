@@ -55,6 +55,7 @@ func codecClass(codec string) string { return "COMP_" + strings.ToUpper(codec) }
 const (
 	unsignedPayloadHash = "UNSIGNED-PAYLOAD"
 	unsignedTrailerHash = "STREAMING-UNSIGNED-PAYLOAD-TRAILER"
+	signedTrailerHash   = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER"
 )
 
 // wpGateway is one gateway as the write-path gate reaches it: its S3
@@ -81,6 +82,12 @@ func (r wpResponse) code() string { return xmlElement(r.body, "Code") }
 // payloadHash.
 func wpSend(ctx context.Context, g wpGateway, method, path string, h http.Header, body []byte, payloadHash string) wpResponse {
 	GinkgoHelper()
+	return wpDo(g, wpSigned(ctx, g, method, path, h, body, payloadHash))
+}
+
+// wpSigned is wpSend's request, signed and not sent.
+func wpSigned(ctx context.Context, g wpGateway, method, path string, h http.Header, body []byte, payloadHash string) *http.Request {
+	GinkgoHelper()
 	var rd io.Reader = http.NoBody
 	if len(body) > 0 {
 		rd = bytes.NewReader(body)
@@ -94,10 +101,16 @@ func wpSend(ctx context.Context, g wpGateway, method, path string, h http.Header
 	}
 	req.Header.Set("X-Amz-Content-Sha256", payloadHash)
 	Expect(signtest.Sign(ctx, req, writepathKey.creds(), payloadHash, "us-east-1")).To(Succeed())
+	return req
+}
+
+// wpDo sends req to g and reads the whole answer.
+func wpDo(g wpGateway, req *http.Request) wpResponse {
+	GinkgoHelper()
 	resp, err := rawClient.Do(req)
-	Expect(err).NotTo(HaveOccurred(), "%s %s on %s", method, path, g.name)
+	Expect(err).NotTo(HaveOccurred(), "%s %s on %s", req.Method, req.URL, g.name)
 	b, err := io.ReadAll(resp.Body)
-	Expect(errors.Join(err, resp.Body.Close())).NotTo(HaveOccurred(), "reading %s %s on %s", method, path, g.name)
+	Expect(errors.Join(err, resp.Body.Close())).NotTo(HaveOccurred(), "reading %s %s on %s", req.Method, req.URL, g.name)
 	return wpResponse{status: resp.StatusCode, header: resp.Header, body: b}
 }
 
@@ -137,6 +150,36 @@ func checksumPut(ctx context.Context, g wpGateway, path string, alg cksumAlgorit
 	h.Set("X-Amz-Trailer", alg.valueHeader())
 	h.Set("X-Amz-Decoded-Content-Length", strconv.Itoa(len(body)))
 	return wpSend(ctx, g, http.MethodPut, path, h, awsChunked(body, 64<<10, alg.valueHeader(), alg.armor(body)), unsignedTrailerHash)
+}
+
+// trailerPut is a PutObject or an UploadPart of body on path through g with
+// value as alg's checksum, in a trailer whose line ends in end, as payloadHash
+// frames it: unsignedTrailerHash or signedTrailerHash.
+func trailerPut(ctx context.Context, g wpGateway, path string, alg cksumAlgorithm, payloadHash, value, end string, body []byte) wpResponse {
+	GinkgoHelper()
+	const chunk = 64 << 10
+	h := http.Header{
+		"X-Amz-Sdk-Checksum-Algorithm": {alg.name},
+		"X-Amz-Trailer":                {alg.valueHeader()},
+		"X-Amz-Decoded-Content-Length": {strconv.Itoa(len(body))},
+	}
+	if payloadHash == unsignedTrailerHash {
+		lf, ok := strings.CutSuffix(end, "\r\n")
+		Expect(ok).To(BeTrue(), "awsChunked ends the line in CRLF")
+		return wpSend(ctx, g, http.MethodPut, path, h, awsChunked(body, chunk, alg.valueHeader(), value+lf), payloadHash)
+	}
+	// The chunks' signatures chain from the request's, which covers the
+	// body's length alone.
+	frame := func(s trailerSigning) []byte { return awsSignedChunked(body, chunk, alg.valueHeader(), value, end, s) }
+	unsigned := frame(trailerSigning{})
+	req := wpSigned(ctx, g, http.MethodPut, path, h, unsigned, payloadHash)
+	_, seed, ok := strings.Cut(req.Header.Get("Authorization"), "Signature=")
+	Expect(ok).To(BeTrue(), "the request's signature")
+	signed := frame(trailerSigning{secret: writepathKey.secret, date: req.Header.Get("X-Amz-Date"), region: "us-east-1", seed: seed})
+	Expect(signed).To(HaveLen(len(unsigned)))
+	req.Body = io.NopCloser(bytes.NewReader(signed))
+	req.GetBody = nil
+	return wpDo(g, req)
 }
 
 // expectWriteChecksum requires w's answer to a write of alg's checksum
@@ -882,6 +925,105 @@ var _ = Describe("the write-path gate", Ordered, ContinueOnFailure, Label("integ
 			expectShownChecksum(ctx, radosgw, wpObjectPath(bucket, "copy"), alg, value, "FULL_OBJECT")
 		}
 		expectBucketCheckClean(ctx, bucket)
+	})
+
+	// minio-go ends a trailer's line in LF CRLF, which S3's format allows and
+	// radosgw reads as a value that ends in LF (docs/ceph-upstream-bugs.md,
+	// "radosgw reads the line feed minio-go writes before a trailer's CRLF as
+	// part of its value"). radosgw's answers are held, so that one that comes
+	// to take the LF fails here.
+	Describe("a checksum trailer whose line ends in LF CRLF", func() {
+		const crlf, lfCRLF = "\r\n", "\n\r\n"
+		type answer struct {
+			status int
+			code   string
+		}
+		answered := func(r wpResponse) answer { return answer{r.status, r.code()} }
+		// radosgwAnswer is radosgw's to the line, whatever its value.
+		radosgwAnswer := func(payloadHash string) answer {
+			switch {
+			case payloadHash == signedTrailerHash:
+				return answer{http.StatusForbidden, "SignatureDoesNotMatch"}
+			case store.Release() < denc.Tentacle:
+				return answer{http.StatusOK, ""}
+			}
+			return answer{http.StatusBadRequest, "BadDigest"}
+		}
+
+		DescribeTable("is read by rgw-go's PutObject, and served by radosgw",
+			func(ctx SpecContext, payloadHash string) {
+				radosgw, rgwgo := gateways["radosgw"], gateways["rgw-go"]
+				alg := wpAlgorithm("CRC32C")
+				bucket := wpBucket(ctx, radosgw)
+				body := randBytes(100_003)
+				right, wrong := alg.armor(body), alg.armor([]byte("another body"))
+
+				for _, g := range gateways {
+					r := trailerPut(ctx, g, wpObjectPath(bucket, "crlf-"+g.name), alg, payloadHash, right, crlf, body)
+					Expect(answered(r)).To(Equal(answer{http.StatusOK, ""}), "%s's answer to a line that ends in CRLF: %s", g.name, r.body)
+				}
+
+				r := trailerPut(ctx, rgwgo, wpObjectPath(bucket, "right"), alg, payloadHash, right, lfCRLF, body)
+				Expect(answered(r)).To(Equal(answer{http.StatusOK, ""}), "rgw-go's answer to the right value: %s", r.body)
+				expectReads(ctx, radosgw.s3, "radosgw", bucket, "right", md5Hex(body), body)
+				if store.Release() >= denc.Tentacle {
+					expectWriteChecksum("the right value", rgwgo, alg, right, r)
+					expectShownChecksum(ctx, radosgw, wpObjectPath(bucket, "right"), alg, right, "FULL_OBJECT")
+				}
+				r = trailerPut(ctx, rgwgo, wpObjectPath(bucket, "wrong"), alg, payloadHash, wrong, lfCRLF, body)
+				Expect(answered(r)).To(Equal(answer{http.StatusBadRequest, "BadDigest"}), "rgw-go's answer to a wrong value: %s", r.body)
+				head := wpSend(ctx, radosgw, http.MethodHead, wpObjectPath(bucket, "wrong"), nil, nil, unsignedPayloadHash)
+				Expect(head.status).To(Equal(http.StatusNotFound), "radosgw's HEAD of what rgw-go refused")
+
+				for what, value := range map[string]string{"right": right, "wrong": wrong} {
+					r := trailerPut(ctx, radosgw, wpObjectPath(bucket, "radosgw-"+what), alg, payloadHash, value, lfCRLF, body)
+					Expect(answered(r)).To(Equal(radosgwAnswer(payloadHash)), "radosgw's answer to the %s value: %s", what, r.body)
+				}
+				expectBucketCheckClean(ctx, bucket)
+			},
+			Entry("unsigned, as over HTTPS", unsignedTrailerHash),
+			Entry("signed, as over HTTP", signedTrailerHash),
+		)
+
+		DescribeTable("is read by rgw-go's UploadPart, in an upload radosgw completes",
+			func(ctx SpecContext, payloadHash string) {
+				radosgw, rgwgo := gateways["radosgw"], gateways["rgw-go"]
+				alg := wpAlgorithm("CRC32C")
+				bucket := wpBucket(ctx, radosgw)
+				parts := [][]byte{randBytes(5 << 20), randBytes(100_003)}
+				whole := bytes.Join(parts, nil)
+				u := wpUpload{begin: radosgw, bucket: bucket, key: "mp"}
+				u.id = wpCreateUpload(ctx, radosgw, bucket, u.key, http.Header{
+					"X-Amz-Checksum-Algorithm": {alg.name}, "X-Amz-Checksum-Type": {"FULL_OBJECT"},
+				})
+				for i, body := range parts {
+					r := trailerPut(ctx, rgwgo, wpPartPath(bucket, u.key, u.id, u.number(i)), alg, payloadHash, alg.armor(body), lfCRLF, body)
+					Expect(answered(r)).To(Equal(answer{http.StatusOK, ""}), "rgw-go's answer to part %d: %s", u.number(i), r.body)
+					u.etags = append(u.etags, r.header.Get("ETag"))
+				}
+				wrong := alg.armor([]byte("another body"))
+				r := trailerPut(ctx, rgwgo, wpPartPath(bucket, u.key, u.id, 3), alg, payloadHash, wrong, lfCRLF, parts[1])
+				Expect(answered(r)).To(Equal(answer{http.StatusBadRequest, "BadDigest"}), "rgw-go's answer to a wrong value: %s", r.body)
+				list := wpSend(ctx, radosgw, http.MethodGet, wpCompletePath(bucket, u.key, u.id), nil, nil, unsignedPayloadHash)
+				Expect(list.status).To(Equal(http.StatusOK), "radosgw's ListParts: %s", list.body)
+				Expect(strings.Count(string(list.body), "<PartNumber>")).To(Equal(len(parts)), "radosgw's parts: %s", list.body)
+
+				// To an upload of its own, as a Squid radosgw may store the part and
+				// completes no upload that names fewer parts than it holds.
+				other := wpCreateUpload(ctx, radosgw, bucket, "radosgw-mp", nil)
+				r = trailerPut(ctx, radosgw, wpPartPath(bucket, "radosgw-mp", other, 1), alg, payloadHash, alg.armor(parts[1]), lfCRLF, parts[1])
+				Expect(answered(r)).To(Equal(radosgwAnswer(payloadHash)), "radosgw's answer to a right value: %s", r.body)
+
+				r = wpComplete(ctx, radosgw, u, nil)
+				Expect(r.status).To(Equal(http.StatusOK), "radosgw's completion: %s", r.body)
+				expectReads(ctx, radosgw.s3, "radosgw", bucket, u.key, mpETag(parts...), whole)
+				if store.Release() >= denc.Tentacle {
+					expectShownChecksum(ctx, radosgw, wpObjectPath(bucket, u.key), alg, alg.armor(whole), "FULL_OBJECT")
+				}
+			},
+			Entry("unsigned, as over HTTPS", unsignedTrailerHash),
+			Entry("signed, as over HTTP", signedTrailerHash),
+		)
 	})
 
 	// Squid's multipart_upload_info has no checksum type

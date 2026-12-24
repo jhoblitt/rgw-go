@@ -121,12 +121,14 @@ func framedData(stream []byte) []byte {
 // data (framedData), and both that and its end must be the same however the
 // body is read: in reads of the fuzzed size, a byte at a time, and from a
 // body that ends as net/http's does, its last bytes together with io.EOF. A
-// trailer it keeps must be a line of the stream. go test runs the seeds; go
+// trailer it keeps must be a line of the stream, one LF before its CRLF or
+// none. go test runs the seeds; go
 // test -fuzz=FuzzChunkedReader explores from them.
 func FuzzChunkedReader(f *testing.F) {
 	const sig = ";chunk-signature=0000000000000000000000000000000000000000000000000000000000000000"
 	for mode := range uint8(len(chunkedClasses)) {
 		f.Add([]byte("b\r\nhello world\r\n0\r\nx-amz-checksum-crc32:DUoRhQ==\r\n\r\n"), uint64(11), mode, uint16(4))
+		f.Add([]byte("b\r\nhello world\r\n0\r\nx-amz-checksum-crc32:DUoRhQ==\n\r\n\r\n"), uint64(11), mode, uint16(4))
 		f.Add([]byte("5"+sig+"\r\nhello\r\n0"+sig+"\r\n\r\n"), uint64(5), mode, uint16(64))
 		f.Add([]byte("5\r\nhello\r\n6;x=y\r\n world\r\n0\r\n\r\n"), uint64(11), mode, uint16(1))
 		f.Add([]byte("0\r\n\r\n"), uint64(0), mode, uint16(1))
@@ -145,7 +147,8 @@ func FuzzChunkedReader(f *testing.F) {
 		if !bytes.HasPrefix(framedData(stream), bulk.data) {
 			t.Fatalf("%q as %+v delivers %q, which its chunks do not hold", stream, class, bulk.data)
 		}
-		if bulk.hasTrail && !bytes.Contains(stream, []byte(fuzzChecksum+":"+bulk.trailer+"\r\n")) {
+		line := []byte(fuzzChecksum + ":" + bulk.trailer)
+		if bulk.hasTrail && !bytes.Contains(stream, append(line, "\r\n"...)) && !bytes.Contains(stream, append(line, "\n\r\n"...)) {
 			t.Fatalf("%q as %+v keeps the trailer %q, which it does not hold", stream, class, bulk.trailer)
 		}
 		for name, other := range map[string]chunkedRead{
@@ -164,7 +167,8 @@ func FuzzChunkedReader(f *testing.F) {
 // form the gateway takes, in chunks of the fuzzed sizes, signed by
 // aws-sdk-go-v2's stream signer and, for the trailer, as AWS documents it
 // (trailerSig). The reader must deliver the data whole, end in io.EOF and
-// keep the checksum trailer the stream carries. It then replaces up to three
+// keep the checksum trailer the stream carries, also with an LF put before the
+// CRLF of the trailer's line, which its signature does not cover twice. It then replaces up to three
 // bytes of the stream with up to 48 others: a signed payload the reader
 // still reads to io.EOF must deliver the signed data, and one that signs its
 // trailer must keep the signed trailer, since nothing else is what the key's
@@ -219,10 +223,12 @@ func FuzzChunkedSigned(f *testing.F) {
 		}
 		frame(nil)
 		sent := class.trailingChecksum && printable(checksum)
-		canonical := ""
+		canonical, lineEnd := "", 0
 		if sent {
 			canonical = fuzzChecksum + ":" + checksum + "\n"
-			stream.WriteString(fuzzChecksum + ":" + checksum + "\r\n")
+			stream.WriteString(fuzzChecksum + ":" + checksum)
+			lineEnd = stream.Len()
+			stream.WriteString("\r\n")
 		}
 		if class.trailerSignature {
 			stream.WriteString(trailerSignatureHeader + ":" + trailerSig(last, canonical) + "\r\n")
@@ -233,6 +239,12 @@ func FuzzChunkedSigned(f *testing.F) {
 		got := readChunked(t, bytes.NewReader(stream.Bytes()), class, decoded, fuzzChecksum, 4096)
 		if got.err != nil || !bytes.Equal(got.data, data) || got.hasTrail != sent || got.trailer != canonicalValue(sent, checksum) {
 			t.Fatalf("%q as %+v reads as %q, %v, trailer %q, where %q was framed with the trailer %q", stream.Bytes(), class, got.data, got.err, got.trailer, data, checksum)
+		}
+		if sent {
+			withLF := splice(stream.Bytes(), uint16(lineEnd), 0, []byte("\n")) //nolint:gosec // under 16 KiB
+			if lf := readChunked(t, bytes.NewReader(withLF), class, decoded, fuzzChecksum, 4096); lf.err != nil || !bytes.Equal(lf.data, data) || lf.trailer != checksum || !lf.hasTrail {
+				t.Fatalf("%q as %+v reads as %q, %v, trailer %q, where the trailer %q was framed", withLF, class, lf.data, lf.err, lf.trailer, checksum)
+			}
 		}
 		changed := splice(stream.Bytes(), pos, del, ins)
 		if class.unsignedChunked || bytes.Equal(changed, stream.Bytes()) {

@@ -3103,6 +3103,37 @@ review and verified against the tree.
   `x-amz-trailer` naming each trailer once, gets the same answer and the
   same trailers from both when it fits radosgw's buffer. They differ as
   follows.
+  - A listed trailer's line that ends in one LF and the CRLF, as minio-go
+    ends it
+    ([request-signature-streaming.go:260-281](https://github.com/minio/minio-go/blob/v7.4.1/pkg/signer/request-signature-streaming.go#L260-L281)):
+    rgw-go reads the value it reads from a line that ends in CRLF alone, and
+    computes the trailer signature over the name, a colon, the value and one
+    LF for both. So a right checksum is stored, a wrong one is 400
+    BadDigest, and a wrong signature is 403 SignatureDoesNotMatch. S3's
+    format has that LF and makes it optional
+    ([Trailer chunk format](https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html#trailing-checksums-trailer-chunk-format)
+    in Amazon's user guide, read 2026-12-24). radosgw takes the LF as part of
+    the value: under that signature it answers the line 403
+    SignatureDoesNotMatch, and an unsigned one 400 BadDigest on Tentacle,
+    while Squid's, which compares no trailing checksum, stores it whatever its
+    value (`docs/ceph-upstream-bugs.md`, "radosgw reads the line feed minio-go
+    writes before a trailer's CRLF as part of its value").
+    So the two take different signatures over a line that has LFs before its
+    CRLF: radosgw's covers every LF sent and one more, and rgw-go's as many as
+    were sent. The two forms below were sent to both gateways, on both
+    releases, on 2026-12-24:
+    - One LF sent, and two signed. rgw-go answers 403 SignatureDoesNotMatch.
+      radosgw's signature holds: it stores the object when the trailer is no
+      checksum, and on Squid whatever the trailer is, and Tentacle's answers a
+      checksum, right or wrong, 400 BadDigest.
+    - Two LFs sent, and two signed. radosgw answers 403 SignatureDoesNotMatch.
+      rgw-go's signature holds, and the value keeps the first LF: a checksum,
+      right or wrong, is 400 BadDigest, and an object with any other trailer
+      is stored.
+
+    Any other LF stays part of the value on both, a second one before the CRLF
+    among them, and no LF is taken before the CRLF of the signature's line or
+    of a chunk's.
   - A signature whose first occurrence is not on a line of its own but in
     another line's value, at the end of a longer name, or in a following
     chunk's data when the chunks run past `x-amz-decoded-content-length`:

@@ -2,11 +2,13 @@ package integration_test
 
 import (
 	"bytes"
+	"crypto/hmac"
 	"crypto/sha1" //nolint:gosec // SHA1 is a checksum algorithm S3 defines, not a security control
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -14,6 +16,7 @@ import (
 	"hash/crc64"
 	"math/rand/v2"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -175,6 +178,50 @@ func awsChunked(body []byte, chunk int, name, value string) []byte {
 		body = body[n:]
 	}
 	fmt.Fprintf(&b, "0\r\n%s:%s\r\n\r\n", name, value)
+	return b.Bytes()
+}
+
+// trailerSigning is what the signatures of an aws-chunked payload chain
+// from: the request's date, region and signature, and the secret key.
+type trailerSigning struct{ secret, date, region, seed string }
+
+// awsSignedChunked frames body as the aws-chunked payload of
+// STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER: awsChunked's chunks, each with
+// its signature, the one trailer's line ended by end, and the trailer
+// signature, which covers name:value and one LF whatever end is. The length
+// of the payload does not depend on s.
+func awsSignedChunked(body []byte, chunk int, name, value, end string, s trailerSigning) []byte {
+	scope := s.date[:min(8, len(s.date))] + "/" + s.region + "/s3/aws4_request"
+	key := []byte("AWS4" + s.secret)
+	mac := func(text string) []byte {
+		h := hmac.New(sha256.New, key)
+		h.Write([]byte(text))
+		return h.Sum(nil)
+	}
+	for part := range strings.SplitSeq(scope, "/") {
+		key = mac(part)
+	}
+	hash := func(b []byte) string {
+		sum := sha256.Sum256(b)
+		return hex.EncodeToString(sum[:])
+	}
+	prev := s.seed
+	sign := func(algorithm string, hashes ...string) string {
+		prev = hex.EncodeToString(mac(strings.Join(append([]string{algorithm, s.date, scope, prev}, hashes...), "\n")))
+		return prev
+	}
+	var b bytes.Buffer
+	header := func(data []byte) {
+		fmt.Fprintf(&b, "%x;chunk-signature=%s\r\n", len(data), sign("AWS4-HMAC-SHA256-PAYLOAD", hash(nil), hash(data)))
+	}
+	for data := range slices.Chunk(body, chunk) {
+		header(data)
+		b.Write(data)
+		b.WriteString("\r\n")
+	}
+	header(nil)
+	fmt.Fprintf(&b, "%s:%s%sx-amz-trailer-signature:%s\r\n\r\n", name, value, end,
+		sign("AWS4-HMAC-SHA256-TRAILER", hash([]byte(name+":"+value+"\n"))))
 	return b.Bytes()
 }
 
@@ -351,6 +398,23 @@ var _ = Describe("the write-path gate's oracle", func() {
 		Expect(string(awsChunked([]byte("hello world"), 5, "x-amz-checksum-crc32", "DUoRhQ=="))).To(Equal(
 			"5\r\nhello\r\n5\r\n worl\r\n1\r\nd\r\n0\r\nx-amz-checksum-crc32:DUoRhQ==\r\n\r\n"))
 		Expect(string(awsChunked(nil, 5, "x-amz-checksum-sha1", "v"))).To(Equal("0\r\nx-amz-checksum-sha1:v\r\n\r\n"))
+	})
+
+	// The stream and its signatures are those of Amazon's SDK for Java
+	// (https://github.com/aws/aws-sdk-java-v2/blob/2.41.0/core/http-auth-aws/src/test/java/software/amazon/awssdk/http/auth/aws/internal/signer/chunkedencoding/ChunkedEncodedInputStreamTest.java#L254-L275).
+	It("frames a body as a signed aws-chunked payload with one signed trailer", func() {
+		body := bytes.Repeat([]byte("a"), 65536+1024)
+		for _, end := range []string{"\r\n", "\n\r\n"} {
+			got := awsSignedChunked(body, 65536, "x-amz-checksum-crc32c", "wdBDMA==", end, trailerSigning{
+				secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", date: "20130524T000000Z", region: "us-east-1",
+				seed: "106e2a8a18243abcf37539882f36619c00e2dfc72633413f02d3b74544bfeb8e",
+			})
+			want := "10000;chunk-signature=b474d8862b1487a5145d686f57f013e54db672cee1c953b3010fb58501ef5aa2\r\n" + string(body[:65536]) +
+				"\r\n400;chunk-signature=1c1344b170168f8e65b41376b44b20fe354e373826ccbbe2c1d40a8cae51e5c7\r\n" + string(body[65536:]) +
+				"\r\n0;chunk-signature=2ca2aba2005185cf7159c6277faf83795951dd77a3a99e6e65d5c9f85863f992\r\nx-amz-checksum-crc32c:wdBDMA==" + end +
+				"x-amz-trailer-signature:ce306fa4cdf73aa89071b78358f0d22ea79c43117314c8ed68017f7d6f91048e\r\n\r\n"
+			Expect(sha256.Sum256(got)).To(Equal(sha256.Sum256([]byte(want))), "%q", end)
+		}
 	})
 
 	DescribeTable("lays an object's blocks out a chunk at a time from each part's start",

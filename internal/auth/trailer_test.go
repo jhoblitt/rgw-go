@@ -250,6 +250,8 @@ const (
 	helloCRC32 = "NhCmhg=="
 	crc32Line  = crc32Name + ":" + helloCRC32 + "\r\n"
 	crc32Canon = crc32Name + ":" + helloCRC32 + "\n"
+	// crc32LFLine is the line as minio-go ends it.
+	crc32LFLine = crc32Name + ":" + helloCRC32 + "\n\r\n"
 	// fakeLine is chunk data that reads as a trailer line.
 	fakeLine = crc32Name + ":AAAAAA==\r\n"
 )
@@ -344,22 +346,22 @@ var _ = Describe("chunkedReader, trailer values", func() {
 
 	// atBound returns a stream of "hello" whose trailer count, from the CRLF
 	// that ends the data through the closing CRLF, is total, with the CRC32
-	// line the section's last.
-	atBound := func(ctx context.Context, class payloadClass, total int) []byte {
+	// trailer's line the section's last.
+	atBound := func(ctx context.Context, class payloadClass, line string, total int) []byte {
 		stream := helloWith(ctx, class, "", crc32Canon)
 		dataEnd := dataIndex(stream, "hello") + len("hello")
 		// The CRLF that ends the data and the final chunk line.
 		head := len("\r\n") + bytes.Index(stream[dataEnd+len("\r\n"):], []byte("\r\n")) + len("\r\n")
 		sigLine := string(stream[dataEnd+head : len(stream)-len("\r\n")])
-		pad := total - head - len("x:\r\n") - len(sigLine) - len(crc32Line) - len("\r\n")
-		stream = append(stream[:dataEnd+head:dataEnd+head], "x:"+strings.Repeat("A", pad)+"\r\n"+sigLine+crc32Line+"\r\n"...)
+		pad := total - head - len("x:\r\n") - len(sigLine) - len(line) - len("\r\n")
+		stream = append(stream[:dataEnd+head:dataEnd+head], "x:"+strings.Repeat("A", pad)+"\r\n"+sigLine+line+"\r\n"...)
 		Expect(len(stream) - dataEnd).To(Equal(total))
 		return stream
 	}
 
 	DescribeTable("bounds the section at 1 KiB",
-		func(ctx SpecContext, class payloadClass, total int, want trailerAnswer, wantErr error) {
-			r := chunkedFor(bytes.NewReader(atBound(ctx, class, total)), class, 5, crc32Name)
+		func(ctx SpecContext, class payloadClass, line string, total int, want trailerAnswer, wantErr error) {
+			r := chunkedFor(bytes.NewReader(atBound(ctx, class, line, total)), class, 5, crc32Name)
 			got, err := io.ReadAll(r)
 			Expect(string(got)).To(Equal("hello"))
 			if wantErr == nil {
@@ -369,12 +371,16 @@ var _ = Describe("chunkedReader, trailer values", func() {
 			}
 			Expect(ask(r, crc32Name)).To(Equal(want))
 		},
-		Entry("keeping a signed value whose line ends the section at the bound", trailerSignedClass, 1024, helloCRC, nil),
-		Entry("keeping an unsigned value whose line ends the section at the bound", unsignedClass, 1024, helloCRC, nil),
+		Entry("keeping a signed value whose line ends the section at the bound", trailerSignedClass, crc32Line, 1024, helloCRC, nil),
+		Entry("keeping an unsigned value whose line ends the section at the bound", unsignedClass, crc32Line, 1024, helloCRC, nil),
 		Entry("answering a signed section one byte past it with LimitExceeded and nothing offered",
-			trailerSignedClass, 1025, trailerAnswer{}, op.ErrLimitExceeded),
+			trailerSignedClass, crc32Line, 1025, trailerAnswer{}, op.ErrLimitExceeded),
 		Entry("answering an unsigned section one byte past it with LimitExceeded and nothing offered",
-			unsignedClass, 1025, trailerAnswer{}, op.ErrLimitExceeded),
+			unsignedClass, crc32Line, 1025, trailerAnswer{}, op.ErrLimitExceeded),
+		Entry("keeping a signed value whose line ends in LF CRLF at the bound", trailerSignedClass, crc32LFLine, 1024, helloCRC, nil),
+		Entry("keeping an unsigned value whose line ends in LF CRLF at the bound", unsignedClass, crc32LFLine, 1024, helloCRC, nil),
+		Entry("counting the LF of a signed section one byte past it", trailerSignedClass, crc32LFLine, 1025, trailerAnswer{}, op.ErrLimitExceeded),
+		Entry("counting the LF of an unsigned section one byte past it", unsignedClass, crc32LFLine, 1025, trailerAnswer{}, op.ErrLimitExceeded),
 	)
 
 	DescribeTable("offers nothing when the trailer signature fails, which stays SignatureDoesNotMatch",
@@ -483,4 +489,185 @@ var _ = Describe("chunkedReader, trailer values", func() {
 		Entry("not across '-' and '_'", "x_amz_checksum_crc32", "x_amz_checksum_crc32:"+helloCRC32+"\r\n", crc32Name, trailerAnswer{}),
 		Entry("not for an empty name, which no part of x-amz-trailer yields", crc32Name+",", ":"+helloCRC32+"\r\n", "", trailerAnswer{}),
 	)
+
+	// Every line here is sent under a trailer signature over crc32Canon, the
+	// bytes a client signs whichever way it ends the line. A signed payload
+	// whose value is another is refused, and an unsigned one keeps that value,
+	// which no checksum equals.
+	DescribeTable("ends a listed trailer's line at CRLF or at one LF and the CRLF",
+		func(ctx SpecContext, line, value string) {
+			signed := chunkedFor(bytes.NewReader(signedWith(ctx, "hello", 5, line, crc32Canon)), trailerSignedClass, 5, crc32Name)
+			got, err := io.ReadAll(signed)
+			Expect(string(got)).To(Equal("hello"))
+			if value == helloCRC32 {
+				Expect(err).NotTo(HaveOccurred(), "signed")
+				Expect(ask(signed, crc32Name)).To(Equal(helloCRC), "signed")
+			} else {
+				Expect(err).To(MatchError(op.ErrSignatureDoesNotMatch), "signed")
+				Expect(ask(signed, crc32Name)).To(BeZero(), "signed")
+			}
+
+			unsigned := chunkedFor(bytes.NewReader(unsignedWith("hello", 5, line)), unsignedClass, 5, crc32Name)
+			readHello(unsigned)
+			Expect(ask(unsigned, crc32Name)).To(Equal(trailerAnswer{value, true}), "unsigned")
+		},
+		Entry("CRLF", crc32Line, helloCRC32),
+		Entry("LF CRLF", crc32LFLine, helloCRC32),
+		Entry("two LFs and CRLF, one of them the value's", crc32Name+":"+helloCRC32+"\n\n\r\n", helloCRC32+"\n"),
+		Entry("LF, a space and CRLF, all but the CRLF the value's", crc32Name+":"+helloCRC32+"\n \r\n", helloCRC32+"\n "),
+		Entry("a space, LF and CRLF, the space the value's", crc32Name+":"+helloCRC32+" \n\r\n", helloCRC32+" "),
+		Entry("LF, CR and CRLF, all but the CRLF the value's", crc32Name+":"+helloCRC32+"\n\r\r\n", helloCRC32+"\n\r"),
+		Entry("LF alone, the next line the value's too", crc32Name+":"+helloCRC32+"\nx-amz-meta-a:b\r\n", helloCRC32+"\nx-amz-meta-a:b"),
+		Entry("LF CRLF after an LF inside the value", crc32Name+":"+helloCRC32+"\nx-amz-meta-a:b\n\r\n", helloCRC32+"\nx-amz-meta-a:b"),
+		Entry("LF CRLF of the second of repeated lines", crc32Line+crc32Name+":AAAAAA==\n\r\n", helloCRC32),
+		Entry("LF CRLF of the first of repeated lines", crc32LFLine+fakeLine, helloCRC32),
+		Entry("LF CRLF of a first line with another value", crc32Name+":AAAAAA==\n\r\n"+crc32Line, "AAAAAA=="),
+	)
+
+	It("keeps an empty value whose line ends in LF CRLF, and signs it as empty", func(ctx SpecContext) {
+		for _, class := range []payloadClass{trailerSignedClass, unsignedClass} {
+			r := chunkedFor(bytes.NewReader(helloWith(ctx, class, crc32Name+":\n\r\n", crc32Name+":\n")), class, 5, crc32Name)
+			readHello(r)
+			Expect(ask(r, crc32Name)).To(Equal(trailerAnswer{"", true}))
+		}
+	})
+
+	It("keeps the value a trailer signature covers, down to an LF of its own", func(ctx SpecContext) {
+		r := chunkedFor(bytes.NewReader(signedWith(ctx, "hello", 5, crc32Name+":"+helloCRC32+"\n\n\r\n", crc32Name+":"+helloCRC32+"\n\n")), trailerSignedClass, 5, crc32Name)
+		readHello(r)
+		Expect(ask(r, crc32Name)).To(Equal(trailerAnswer{helloCRC32 + "\n", true}))
+	})
+
+	DescribeTable("takes no LF from a trailer's name, which is then not the listed one",
+		func(ctx SpecContext, line string) {
+			for _, class := range []payloadClass{trailerSignedClass, unsignedClass} {
+				r := chunkedFor(bytes.NewReader(helloWith(ctx, class, line, "")), class, 5, crc32Name)
+				readHello(r)
+				Expect(ask(r, crc32Name)).To(BeZero())
+			}
+		},
+		Entry("before the name", "\n"+crc32Line),
+		Entry("after the name", crc32Name+"\n:"+helloCRC32+"\r\n"),
+	)
+
+	It("offers no trailer a listed trailer's value holds after an LF", func(ctx SpecContext) {
+		line := "x-amz-meta-a:b\n" + crc32LFLine
+		for _, class := range []payloadClass{trailerSignedClass, unsignedClass} {
+			r := chunkedFor(bytes.NewReader(helloWith(ctx, class, line, "x-amz-meta-a:b\n"+crc32Canon)), class, 5, "x-amz-meta-a,"+crc32Name)
+			readHello(r)
+			Expect(ask(r, crc32Name)).To(BeZero())
+			Expect(ask(r, "x-amz-meta-a")).To(Equal(trailerAnswer{"b\n" + crc32Name + ":" + helloCRC32, true}))
+		}
+	})
+
+	It("signs one LF for each of two lines, however each ends", func(ctx SpecContext) {
+		const sha1, value = "x-amz-checksum-sha1", "qvTGHdzF6KLavt4PO0gs2a6pQ00="
+		for _, ends := range [][2]string{{"\r\n", "\r\n"}, {"\n\r\n", "\r\n"}, {"\r\n", "\n\r\n"}, {"\n\r\n", "\n\r\n"}} {
+			lines := sha1 + ":" + value + ends[0] + crc32Name + ":" + helloCRC32 + ends[1]
+			r := chunkedFor(bytes.NewReader(signedWith(ctx, "hello", 5, lines, crc32Canon+sha1+":"+value+"\n")), trailerSignedClass, 5, sha1+","+crc32Name)
+			readHello(r)
+			Expect(ask(r, crc32Name)).To(Equal(helloCRC), "%q", ends)
+			Expect(ask(r, sha1)).To(Equal(trailerAnswer{value, true}), "%q", ends)
+		}
+	})
+
+	DescribeTable("refuses a trailer signature over other bytes than one LF after the value",
+		func(ctx SpecContext, end string) {
+			for _, line := range []string{crc32Line, crc32LFLine} {
+				r := chunkedFor(bytes.NewReader(signedWith(ctx, "hello", 5, line, crc32Name+":"+helloCRC32+end)), trailerSignedClass, 5, crc32Name)
+				_, err := io.ReadAll(r)
+				Expect(err).To(MatchError(op.ErrSignatureDoesNotMatch), "%q", line)
+				Expect(ask(r, crc32Name)).To(BeZero(), "%q", line)
+			}
+		},
+		Entry("none", ""),
+		Entry("two LFs", "\n\n"),
+		Entry("CRLF", "\r\n"),
+		Entry("LF CRLF, the line as sent", "\n\r\n"),
+	)
+
+	DescribeTable("takes no LF before the CRLF of any other line",
+		func(ctx SpecContext, class payloadClass, before, after string, want error) {
+			stream := string(helloWith(ctx, class, crc32Line, crc32Canon))
+			at := strings.LastIndex(stream, before)
+			Expect(at).To(BeNumerically(">=", 0))
+			end := at + strings.Index(stream[at:], "\r\n")
+			Expect(stream[end:]).To(HavePrefix(after))
+			r := chunkedFor(strings.NewReader(stream[:end]+"\n"+stream[end:]), class, 5, crc32Name)
+			_, err := io.ReadAll(r)
+			Expect(err).To(MatchError(want))
+			Expect(ask(r, crc32Name)).To(BeZero())
+		},
+		Entry("the trailer signature's", trailerSignedClass, "x-amz-trailer-signature:", "\r\n\r\n", op.ErrSignatureDoesNotMatch),
+		Entry("the signed final chunk's", trailerSignedClass, "0"+chunkSigPrefix, "\r\n"+crc32Name, op.ErrInvalidArgument),
+		Entry("the unsigned final chunk's", unsignedClass, "0\r\n", "\r\n"+crc32Name, op.ErrInvalidArgument),
+		Entry("a signed data chunk's", trailerSignedClass, "5"+chunkSigPrefix, "\r\nhello", op.ErrInvalidArgument),
+		Entry("an unsigned data chunk's", unsignedClass, "5\r\n", "\r\nhello", op.ErrInvalidArgument),
+	)
+})
+
+// Sections and signatures others published or sent, none of them computed by
+// this suite.
+var _ = Describe("chunkedReader, trailer vectors", func() {
+	const (
+		crc32c = "x-amz-checksum-crc32c"
+		// amazonSecret is the secret key of Amazon's examples.
+		amazonSecret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+	)
+
+	// Amazon's SDK for Java holds this stream and its signatures
+	// (https://github.com/aws/aws-sdk-java-v2/blob/2.41.0/core/http-auth-aws/src/test/java/software/amazon/awssdk/http/auth/aws/internal/signer/chunkedencoding/ChunkedEncodedInputStreamTest.java#L254-L275),
+	// its trailer's line ending in CRLF.
+	DescribeTable("reads the stream of Amazon's SDK for Java under its own signatures",
+		func(end string) {
+			payload := strings.Repeat("a", 65536+1024)
+			stream := "10000;chunk-signature=b474d8862b1487a5145d686f57f013e54db672cee1c953b3010fb58501ef5aa2\r\n" + payload[:65536] +
+				"\r\n400;chunk-signature=1c1344b170168f8e65b41376b44b20fe354e373826ccbbe2c1d40a8cae51e5c7\r\n" + payload[65536:] +
+				"\r\n0;chunk-signature=2ca2aba2005185cf7159c6277faf83795951dd77a3a99e6e65d5c9f85863f992\r\n" +
+				"x-amz-checksum-crc32c:wdBDMA==" + end +
+				"x-amz-trailer-signature:ce306fa4cdf73aa89071b78358f0d22ea79c43117314c8ed68017f7d6f91048e\r\n\r\n"
+			r := newChunkedReader(strings.NewReader(stream), chunkedParams{
+				date: streamDate, scope: streamScope, signingKey: signingKeyV4(amazonSecret, streamScope),
+				seedSignature: "106e2a8a18243abcf37539882f36619c00e2dfc72633413f02d3b74544bfeb8e",
+				class:         trailerSignedClass, trailerNames: []string{crc32c}, decoded: uint64(len(payload)),
+			})
+			got, err := io.ReadAll(r)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(sha256.Sum256(got)).To(Equal(sha256.Sum256([]byte(payload))), "the payload")
+			Expect(ask(r, crc32c)).To(Equal(trailerAnswer{"wdBDMA==", true}))
+		},
+		Entry("its line ending in CRLF, as sent there", "\r\n"),
+		Entry("its line ending in LF CRLF", "\n\r\n"),
+	)
+
+	DescribeTable("takes a published trailer signature over a line sent either way",
+		func(secret, date, final, value, sig string) {
+			scope := date[:8] + "/us-east-1/s3/aws4_request"
+			for _, end := range []string{"\r\n", "\n\r\n"} {
+				r := newChunkedReader(strings.NewReader(""), chunkedParams{
+					date: date, scope: scope, signingKey: signingKeyV4(secret, scope),
+					class: trailerSignedClass, trailerNames: []string{crc32c},
+				})
+				got, err := r.trailers([]byte(crc32c+":"+value+end+"x-amz-trailer-signature:"+sig+"\r\n\r\n"), final)
+				Expect(err).NotTo(HaveOccurred(), "%q", end)
+				Expect(got).To(Equal(map[string]string{crc32c: value}), "%q", end)
+			}
+		},
+		// https://github.com/minio/minio-go/blob/v7.4.1/pkg/signer/request-signature-streaming_test.go#L94-L107
+		// copies it from Amazon's page on trailers.
+		Entry("Amazon's example, as minio-go's test copies it", amazonSecret, streamDate,
+			"e05ab64fe1dfdbf0b5870abbaabdb063c371d4e96f2767e6934d90529c5ae850", "wdBDMA==",
+			"41e14ac611e27a8bb3d66c3bad6856f209297767d5dd4fc87d8fa9e422e03faf"),
+		Entry("a PutObject captured from minio-go v7.4.1", "SK", "20261223T230850Z",
+			"4093d1133999342ab7c79459e223c1b926a5c5e7cdc5b5e8c0356bc21365d262", "KAwGng==",
+			"b223f7448374ea6355c6836a0a3218c897843130502cf6394c479337df8687f3"),
+	)
+
+	It("reads the unsigned body captured from minio-go v7.4.1", func() {
+		r := chunkedFor(strings.NewReader("a\r\n0123456789\r\n0\r\nx-amz-checksum-crc32c:KAwGng==\n\r\n\r\n"), unsignedClass, 10, crc32c)
+		got, err := io.ReadAll(r)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(got)).To(Equal("0123456789"))
+		Expect(ask(r, crc32c)).To(Equal(trailerAnswer{"KAwGng==", true}))
+	})
 })
