@@ -1,0 +1,1 @@
+{"v":2,"task":"T-gate","kind":"depended","actor":"phase2-controller","reason":"phase 2 ends when its defects are fixed","dependencies":["F72","F73","F74","F75"],"parent":"45c958873f76d27a545065d5888652a9ff173d14"}
