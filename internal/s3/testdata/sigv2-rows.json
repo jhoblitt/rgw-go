@@ -1,0 +1,88 @@
+{
+  "squid": {
+    "service GET": {
+      "left_out": ["usage"]
+    },
+    "bucket GET": {
+      "signed": ["logging", "location", "versioning", "website", "acl", "cors", "requestPayment", "uploads", "lifecycle", "policy", "tagging", "notification", "policyStatus", "publicAccessBlock"],
+      "left_out": ["mdsearch", "object-lock", "replication", "encryption", "ownershipControls", "analytics", "intelligent-tiering", "inventory", "metrics", "metadataConfiguration", "metadataTable"]
+    },
+    "bucket HEAD": {
+      "signed": ["acl", "uploads"]
+    },
+    "bucket PUT": {
+      "signed": ["logging", "versioning", "website", "tagging", "acl", "cors", "requestPayment", "lifecycle", "policy", "notification", "publicAccessBlock"],
+      "left_out": ["object-lock", "replication", "encryption", "ownershipControls", "analytics", "intelligent-tiering", "inventory", "metrics", "metadataConfiguration", "metadataTable"]
+    },
+    "bucket DELETE": {
+      "signed": ["logging", "tagging", "cors", "lifecycle", "policy", "notification", "publicAccessBlock", "website"],
+      "left_out": ["replication", "encryption", "ownershipControls", "mdsearch", "analytics", "intelligent-tiering", "inventory", "metrics", "metadataConfiguration", "metadataTable"]
+    },
+    "bucket POST": {
+      "signed": ["delete"],
+      "left_out": ["mdsearch"]
+    },
+    "object GET": {
+      "signed": ["acl", "uploadId", "tagging"],
+      "left_out": ["layout", "attributes", "retention", "legal-hold", "annotation"]
+    },
+    "object HEAD": {
+      "signed": ["acl", "uploadId"]
+    },
+    "object PUT": {
+      "signed": ["acl", "tagging"],
+      "left_out": ["retention", "legal-hold", "annotation", "renameObject", "encryption"]
+    },
+    "object DELETE": {
+      "signed": ["tagging", "uploadId"],
+      "left_out": ["annotation"]
+    },
+    "object POST": {
+      "signed": ["uploadId", "uploads"],
+      "left_out": ["select-type"]
+    }
+  },
+  "tentacle": {
+    "service GET": {
+      "left_out": ["usage"]
+    },
+    "bucket GET": {
+      "signed": ["logging", "location", "versioning", "website", "acl", "cors", "requestPayment", "uploads", "lifecycle", "policy", "tagging", "notification", "policyStatus", "publicAccessBlock"],
+      "left_out": ["mdsearch", "object-lock", "replication", "encryption", "ownershipControls", "analytics", "intelligent-tiering", "inventory", "metrics", "metadataConfiguration", "metadataTable"]
+    },
+    "bucket HEAD": {
+      "signed": ["acl", "uploads"]
+    },
+    "bucket PUT": {
+      "signed": ["logging", "versioning", "website", "tagging", "acl", "cors", "requestPayment", "lifecycle", "policy", "notification", "publicAccessBlock"],
+      "left_out": ["object-lock", "replication", "encryption", "ownershipControls", "analytics", "intelligent-tiering", "inventory", "metrics", "metadataConfiguration", "metadataTable"]
+    },
+    "bucket DELETE": {
+      "signed": ["tagging", "cors", "lifecycle", "policy", "notification", "publicAccessBlock", "website"],
+      "left_out": ["replication", "encryption", "ownershipControls", "mdsearch", "analytics", "intelligent-tiering", "inventory", "metrics", "metadataConfiguration", "metadataTable"]
+    },
+    "bucket POST": {
+      "signed": ["delete", "logging"],
+      "left_out": ["mdsearch"]
+    },
+    "object GET": {
+      "signed": ["acl", "uploadId", "tagging"],
+      "left_out": ["layout", "attributes", "retention", "legal-hold", "annotation"]
+    },
+    "object HEAD": {
+      "signed": ["acl", "uploadId"]
+    },
+    "object PUT": {
+      "signed": ["acl", "tagging"],
+      "left_out": ["retention", "legal-hold", "annotation", "renameObject", "encryption"]
+    },
+    "object DELETE": {
+      "signed": ["tagging", "uploadId"],
+      "left_out": ["annotation"]
+    },
+    "object POST": {
+      "signed": ["uploadId", "uploads"],
+      "left_out": ["restore", "select-type"]
+    }
+  }
+}

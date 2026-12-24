@@ -139,7 +139,7 @@ its checks against the source at a named tag.
 | [radosgw's is_public judges a wildcard-principal statement against a fixed three-key environment](#radosgws-is_public-judges-a-wildcard-principal-statement-against-a-fixed-three-key-environment) | [#83764](https://tracker.ceph.com/issues/83764) | [ceph/ceph#74525](https://github.com/ceph/ceph/pull/74525) | ✓ |
 | [radosgw's SigV2 date check wraps the request time to 32 bits](#radosgws-sigv2-date-check-wraps-the-request-time-to-32-bits) | none | none | ✓ |
 | [radosgw signs only the last value of a repeated x-amz- header](#radosgw-signs-only-the-last-value-of-a-repeated-x-amz--header) | [#75304](https://tracker.ceph.com/issues/75304) | [ceph/ceph#70459](https://github.com/ceph/ceph/pull/70459) |  |
-| [radosgw's SigV2 resource lists encryption and object-lock but never signs them](#radosgws-sigv2-resource-lists-encryption-and-object-lock-but-never-signs-them) | none | none | ✓ |
+| [radosgw's SigV2 resource lists encryption and object-lock but never signs them](#radosgws-sigv2-resource-lists-encryption-and-object-lock-but-never-signs-them) | [#82418](https://tracker.ceph.com/issues/82418) | none | ✓ |
 | [radosgw cuts an aws-chunked trailer section by its trailers' length, not their position](#radosgw-cuts-an-aws-chunked-trailer-section-by-its-trailers-length-not-their-position) | pending | pending | ✓ |
 | [radosgw reads an aws-chunked trailer line's value only up to a second colon, and drops an empty one](#radosgw-reads-an-aws-chunked-trailer-lines-value-only-up-to-a-second-colon-and-drops-an-empty-one) | pending | pending | ✓ |
 | [radosgw's from_base64 reads before an all-'=' input](#radosgws-from_base64-reads-before-an-all--input) | none | none | ✓ |
@@ -7220,8 +7220,10 @@ Every new entry adds its row to this table, in document order.
 
 ## radosgw's SigV2 resource lists encryption and object-lock but never signs them
 
-- **Kind:** defect, not security-relevant. Unreproduced: derived from the
-  source.
+- **Kind:** defect, not security-relevant. Its `object-lock` half is
+  reproduced on v20.2.4, for
+  [#82418](https://tracker.ceph.com/issues/82418); the rest is derived from
+  the source.
 - **Evidence:** the same at v19.2.6 and v20.2.4; each pair of lines is
   v19.2.6's, then v20.2.4's.
   - `signed_subresources`, the sub-resources SigV2's canonical resource
@@ -7252,11 +7254,12 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** reproduces it: `signedSubresourcesV2`
   (`internal/auth/sigv2.go`) lists both names, and the request parser files
   neither as a sub-resource, so neither is signed.
-- **Upstream:** none. A prior-art search found no report or fix. It is
-  unfiled while filing is paused.
+- **Upstream:** [#82418](https://tracker.ceph.com/issues/82418), which we
+  filed on 2026-10-31 for `object-lock`, not closed on 2026-12-23. It leaves
+  `encryption` alone, as botocore does not sign it.
 - **Found:** phase 1 unit A, Task 8's review, 2026-10-04, checking
   `signed_subresources` against `RGWHTTPArgs::append`; derived from the
-  source, not reproduced.
+  source.
 
 ## radosgw cuts an aws-chunked trailer section by its trailers' length, not their position
 
@@ -40631,11 +40634,17 @@ Every new entry adds its row to this table, in document order.
   chooses a route by query keys the list lacks, `retention` and
   `legal-hold` among them (`internal/s3/dispatch.go`). It serves no append
   (`appendUnserved`, `internal/op/putobject.go`), so `append` chooses no
-  operation there. A numbered plan task will change it.
-- **Upstream:** [#23182](https://tracker.ceph.com/issues/23182) and
-  [#82418](https://tracker.ceph.com/issues/82418), which
-  triage of the sweep names for it. Not found by us. The trackers' own
-  state is not checked here.
+  operation there. rgw-go keeps the defect by the owner's decision FD-10
+  (2026-12-23): it serves a SigV2 request as radosgw does, on the header
+  route and the presigned one (docs/differences.md, "A SigV2 signature
+  leaves out most of the query"). `internal/s3/testdata/sigv2-rows.json`
+  records, per release, each key its dispatch tests as signed or left out.
+- **Upstream:** [#23182](https://tracker.ceph.com/issues/23182), of 2018,
+  which reports the admin API's side, and
+  [#82418](https://tracker.ceph.com/issues/82418), which reports the
+  `object-lock` key and which we filed on 2026-10-31. Neither was closed on
+  2026-12-23. Upstream had it first: a comment of 2018 on #23182 says that
+  SigV2 cannot protect query parameters.
 - **Found:** upstream first; met by the adversarial sweep of
   authentication, 2026-11-21, comparing the keys the dispatch tests with
   the keys the canonical resource writes. Seen on rgw-go over its
@@ -40677,12 +40686,15 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** reproduces it. Its admin handler authenticates with the S3
   verifier, which takes SigV2 (`internal/admin/handler.go`), and chooses
   its operation by the admin sub-resource of the query
-  (`internal/admin/request.go`, `internal/admin/dispatch.go`). A numbered
-  plan task will change it.
-- **Upstream:** [#23182](https://tracker.ceph.com/issues/23182), which
-  triage of the sweep names as exact for the admin API, and
-  [#82418](https://tracker.ceph.com/issues/82418). Not found by us. The
-  trackers' own state is not checked here.
+  (`internal/admin/request.go`, `internal/admin/dispatch.go`). rgw-go keeps
+  the defect by the owner's decision FD-10 (2026-12-23): its admin API takes
+  SigV2 as radosgw's does (docs/differences.md, "A SigV2 signature leaves
+  out most of the query").
+- **Upstream:** [#23182](https://tracker.ceph.com/issues/23182), of 2018,
+  which reports exactly this, and
+  [#82418](https://tracker.ceph.com/issues/82418), which reports the S3
+  API's `object-lock` key. Neither was closed on 2026-12-23. Not found by
+  us.
 - **Found:** upstream first; met by the adversarial sweep of
   authentication, 2026-11-21. Seen on rgw-go's admin handler over its
   in-memory store on both releases; derived from the source for radosgw,
@@ -40749,10 +40761,10 @@ Every new entry adds its row to this table, in document order.
   sub-resource, and every selecting name of the method, writes among them,
   for a signature naming `?policy`. Task F25, which makes `parseQuery` file
   `policy` wherever the query names it, closes the first and not the
-  second, which is task F23's and waits on the owner's ruling FD-10 about
-  SigV2 on the admin API. No cap pair is crossed in
-  either, and no documented request produces a signature of the second
-  kind.
+  second. No cap pair is crossed in
+  either, and no documented request produces a signature of the
+  second kind. That stays, since rgw-go takes a SigV2 admin request as
+  radosgw does (the owner's decision FD-10).
 - **Upstream:** pending.
 - **Found:** the adversarial sweep of authentication, 2026-11-21. Seen on
   rgw-go's admin handler over its in-memory store on both releases;
@@ -40822,9 +40834,9 @@ Every new entry adds its row to this table, in document order.
   it, closes the first window and not the second: of the nine only `policy`
   is in the signed list, so `?policy` and `?policy&key` keep one canonical
   resource. The second closes only by refusing SigV2 for admin requests, or
-  by making the admin operation depend on nothing SigV2 leaves free;
-  whether to refuse it is task F23, which waits on the owner's ruling
-  FD-10. Both windows are shown at the
+  by making the admin operation depend on nothing SigV2 leaves free, and by
+  the owner's decision FD-10 rgw-go takes a SigV2 admin request as radosgw
+  does. Both windows are shown at the
   signature level, by an identical string to sign, and at the dispatch
   level, by enumerating every subset of the nine against every first
   name; neither is reproduced against a running gateway.

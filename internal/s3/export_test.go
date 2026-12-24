@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/jhoblitt/rgw-go/internal/cksum"
+	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/op"
 )
 
@@ -76,4 +77,21 @@ func AddOptionsRowForTest(scope op.Scope, key, name string) (restore func()) {
 	old := table[k]
 	table[k] = method{rows: append([]row{{key: key, name: name}}, old.rows...), def: old.def}
 	return func() { table[k] = old }
+}
+
+// DispatchKeysForTest is the query keys of the dispatch table's rows at rel,
+// sorted, by scope and method as in "object PUT". A method without a row at
+// rel is left out, and a key two of a method's rows test there is named twice.
+func DispatchKeysForTest(rel denc.Release) map[string][]string {
+	keys := map[string][]string{}
+	for k, m := range table {
+		name := scopeNames[k.scope] + " " + k.method
+		for _, rw := range m.rows {
+			if rw.rel.admits(rel) {
+				keys[name] = append(keys[name], rw.key)
+			}
+		}
+		slices.Sort(keys[name])
+	}
+	return keys
 }

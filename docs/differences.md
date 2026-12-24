@@ -847,17 +847,11 @@ review and verified against the tree.
   behaviour (docs/ceph-upstream-bugs.md, "radosgw's SigV2 signature covers
   none of an admin API request's arguments").
 
-  **Task F25 closes the first half and not the second.** It makes the
-  verifier's parser file `policy` wherever the query names it, which gives
-  `?key&policy` a canonical resource of `?policy`, so it stops sharing a
-  signature with plain `/admin/bucket`. It cannot close the second: of the
-  nine only `policy` is in the signed list, so `?policy` and `?policy&key`
-  keep one canonical resource. The second half closes only by refusing
-  SigV2 for admin requests, or by making the admin op depend on nothing
-  SigV2 leaves free; whether to refuse it is task F23, which waits on the
-  owner's ruling FD-10
-  (docs/ceph-upstream-bugs.md, "radosgw's SigV2 canonical resource leaves
-  out policy when another admin sub-resource precedes it").
+  Signing `policy` wherever it stands does not close the second: `?policy`
+  and `?policy&key` keep one canonical resource, as in radosgw. It closes
+  only by refusing SigV2 for admin requests, or by making the admin op
+  depend on nothing SigV2 leaves free, and by the owner's decision FD-10
+  rgw-go takes a SigV2 admin request as radosgw does.
 - **The admin user routes answer store failures, and keep the account
   users index clean where radosgw leaves entries behind.** On
   `/admin/user` create, info, modify and remove, rgw-go differs from
@@ -7290,6 +7284,157 @@ does the following.
   Multisite is excluded (docs/exclusions.md, "Multisite"), so nothing
   rgw-go serves today breaks; the gap is
   the multisite unit's to close.
+- **A SigV2 signature leaves out most of the query, and rgw-go serves what it
+  leaves out, as radosgw does.** This entry records no difference. It says
+  what a SigV2 request can be turned into, so that an operator can choose
+  SigV4. SigV4 signs every name and value of the query, so a request to
+  which one was added, or in which one was changed or dropped, is refused
+  with 403 SignatureDoesNotMatch
+  ([rgw_auth_s3.cc:604-660](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L604-L660),
+  [rgw_auth_s3.cc:610-666](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L610-L666)).
+  rgw-go keeps radosgw's behaviour on both SigV2 routes by the owner's
+  decision FD-10 (2026-12-23): the Ceph dashboard signs its S3 and admin
+  calls with SigV2 and sends names it leaves out
+  ([awsauth.py:43-82](https://github.com/ceph/ceph/blob/v19.2.7/src/pybind/mgr/dashboard/awsauth.py#L43-L82),
+  [awsauth.py:43-82](https://github.com/ceph/ceph/blob/v20.2.4/src/pybind/mgr/dashboard/awsauth.py#L43-L82)),
+  and a gateway that held a signature to those names would refuse it.
+
+  SigV2 signs the method, the path, the date or the expiry, the
+  `Content-MD5`, `Content-Type` and `x-amz-` headers, a presigned query's
+  `x-amz-meta-*` and session token, and the sub-resources on a fixed list,
+  `acl`, `tagging` and `versionId` among them, but not `encryption` and
+  `object-lock`, which radosgw's list names and nothing signs
+  ([rgw_auth_s3.cc:31-60](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L31-L60),
+  [rgw_auth_s3.cc:32-61](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L32-L61);
+  [rgw_auth_s3.cc:91-169](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L91-L169),
+  [rgw_auth_s3.cc:92-170](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L92-L170)).
+  Any other name can be added to the query, changed or dropped, and the
+  signature still verifies; the two entries above give the names rgw-go then
+  does not read. Whoever holds a presigned URL can do that until it expires.
+  So can whoever is able to change a request signed in its `Authorization`
+  header on its way to the gateway, while its date is within 15 minutes of
+  the gateway's clock
+  ([rgw_auth_s3.h:30](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.h#L30),
+  [rgw_auth_s3.h:30](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.h#L30)).
+  The changed request runs as the user who signed it, and does nothing that
+  user may not do.
+
+  **The body is unsigned unless the client signed a `Content-MD5`.** Without
+  one, the same people can replace it: the statements of a bucket policy, the
+  objects a DeleteObjects names, the user record of a `PUT
+  /admin/metadata/user`. With one, rgw-go refuses another body, and radosgw
+  does so for an object's data and PutBucketLifecycleConfiguration alone ("A
+  body read whole is held to its Content-MD5" above). SigV4 signs the body's
+  hash, unless the client signs `UNSIGNED-PAYLOAD`, as presigned URLs do.
+  `Range` and the `If-*` headers are unsigned as well; SigV4 signs them only
+  if the client lists them.
+
+  **On the S3 API the names left out choose the operation.** Adding or
+  dropping one turns a request into another of the same method on the same
+  bucket or object
+  ([rgw_rest_s3.cc:4660-4911](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L4660-L4911),
+  [rgw_rest_s3.cc:5171-5441](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L5171-L5441)),
+  so one signature serves every operation of a line below. `policy` is on the
+  signed list, but goes unsigned behind another of the admin API's
+  sub-resource names, as in `?key&policy`
+  ([rgw_common.cc:962-975](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L962-L975),
+  [rgw_common.cc:975-988](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L975-L988);
+  [rgw_rest_s3.h:704-706](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.h#L704-L706),
+  [rgw_rest_s3.h:731-733](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.h#L731-L733)).
+  That is so in radosgw and, today, in rgw-go; Task F25 has rgw-go sign it
+  wherever it stands.
+  - **Bucket PUT:** CreateBucket; PutBucketPolicy (`?key&policy`);
+    PutObjectLockConfiguration (`?object-lock`); PutBucketEncryption
+    (`?encryption`). Whoever holds a URL signed for any of them can write the
+    bucket's policy, and so decide who may read the bucket.
+  - **Bucket GET:** ListObjects; GetBucketPolicy (`?key&policy`);
+    GetObjectLockConfiguration (`?object-lock`); GetBucketEncryption
+    (`?encryption`). A listing's arguments are left out too, so a URL signed
+    to list one `prefix` lists the whole bucket.
+  - **Bucket DELETE:** DeleteBucket; DeleteBucketPolicy (`?key&policy`);
+    DeleteBucketEncryption (`?encryption`). A URL signed to remove a bucket's
+    default encryption deletes the bucket, if it is empty.
+  - **Object PUT:** PutObject, UploadPart or CopyObject, whichever was
+    signed; PutObjectRetention (`?retention`); PutObjectLegalHold
+    (`?legal-hold`). The holder of an upload URL can lock the object, in a
+    bucket with object lock, until a date of the holder's choosing.
+  - **Object GET:** GetObject; GetObjectAttributes (`?attributes`, which
+    radosgw has on Tentacle only); GetObjectRetention (`?retention`);
+    GetObjectLegalHold (`?legal-hold`); the object's layout (`?layout`). A
+    URL signed for an object's attributes reads its data.
+
+  Signing a sub-resource does not always hold the operation, since a name
+  left out may be tested before the signed one. Of the operations rgw-go
+  serves:
+  - A signature for PutPublicAccessBlock also serves PutBucketPolicy and
+    PutObjectLockConfiguration.
+  - One for GetPublicAccessBlock or GetBucketPolicyStatus also serves
+    GetBucketPolicy and GetObjectLockConfiguration.
+  - One for ListObjectVersions also serves those two and GetBucketEncryption.
+  - One for DeletePublicAccessBlock also serves DeleteBucketPolicy, and one
+    for DeleteBucketWebsite both DeleteBucketPolicy and
+    DeleteBucketEncryption.
+  - One for GetBucketTagging also serves GetBucketPolicy, and one for
+    GetObjectTagging the object's layout.
+
+  rgw-go answers 501 NotImplemented to the other operations whose name SigV2
+  leaves out, but a signature for one still serves the lines above: a URL
+  signed for DeleteBucketReplication deletes an empty bucket.
+  `internal/s3/testdata/sigv2-rows.json` records every name the S3 dispatch
+  tests, per release, as signed or left out when it stands alone in the
+  query, and specs hold it to the dispatch table and to the verifier.
+
+  **On the admin API the query holds the operation and everything it acts
+  on**, and SigV2 signs none of it but, at most, the name `policy`. So one
+  signature serves every admin request of its method and path, for any user,
+  bucket or value, as far as the signer's caps go
+  ([rgw_rest_user.cc:1129-1177](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rest_user.cc#L1129-L1177),
+  [rgw_rest_user.cc:1139-1187](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rest_user.cc#L1139-L1187)):
+  - **PUT `/admin/user`** creates a user, gives any user an access key and
+    secret of the sender's choosing, gives any user any cap, and sets any
+    user's quota.
+  - **POST `/admin/user`** changes any user, and answers with the user's
+    secret keys. Like the PUT, it can make a user the root of an account and,
+    when the signer is a system user, a system user.
+  - **GET `/admin/user`** reads any user, with the user's secret keys when
+    the signer has the cap `users=read` or is an admin or system user.
+  - **DELETE `/admin/user`** removes any user, key, subuser or cap,
+    `purge-data` removing the user's buckets and objects as well.
+  - **GET `/admin/bucket`** reads any bucket's record and policy. It also
+    writes: `?index` with `fix` rewrites the bucket's index, if the signer
+    has `buckets=write`.
+  - **PUT, POST and DELETE `/admin/bucket`** link any bucket to another user,
+    rename it (`new-bucket-name`), set its quota, unlink it, remove any one
+    object (`?object`), and remove the bucket, `purge-objects` removing its
+    objects.
+  - **`/admin/metadata/user`** and the other metadata sections read, replace
+    and remove the entry `key` names, whichever that is.
+  - **DELETE `/admin/usage`** trims the usage log of any user, or of all.
+    Account and rate limit requests can be changed in the same way.
+
+  Neither radosgw nor rgw-go has an option that refuses SigV2 alone, and
+  `rgw_s3_auth_disable_signature_url`, despite its name, refuses every signed
+  request, header-signed ones and SigV4's included. The choice is the
+  client's:
+  - Presign with SigV4. In boto3 always set `signature_version="s3v4"` in the
+    client's configuration: without it botocore presigns with SigV2 for some
+    regions and with SigV4 for others.
+  - Sign admin requests with SigV4, as go-ceph's admin client does, which
+    Rook uses.
+  - Give a client that signs SigV2, as the dashboard does, TLS all the way to
+    the gateway.
+  - Give a SigV2 URL a short life. The gateway sets no limit to its
+    `Expires`, where SigV4's is seven days
+    ([rgw_auth_s3.cc:305-313](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L305-L313),
+    [rgw_auth_s3.cc:308-316](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L308-L316)).
+    One already given out is good until it expires, its access key is
+    removed, or its user is suspended.
+
+  `docs/ceph-upstream-bugs.md` has radosgw's side: "[radosgw's SigV2
+  signature does not cover query keys that choose the
+  operation](ceph-upstream-bugs.md#radosgws-sigv2-signature-does-not-cover-query-keys-that-choose-the-operation)"
+  and "[radosgw's SigV2 signature covers none of an admin API request's
+  arguments](ceph-upstream-bugs.md#radosgws-sigv2-signature-covers-none-of-an-admin-api-requests-arguments)".
 - **A browser upload's identity takes nothing from the query.** radosgw
   authenticates a POST object form's credentials inside the op, through
   `create_apl_local`, which wraps the local applier in `SysReqApplier`
