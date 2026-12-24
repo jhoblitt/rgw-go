@@ -587,13 +587,18 @@ var _ = Describe("the admin removals on a gateway that missed another's change",
 					given.Info.Owner = bobOwner
 					Expect(f.other.PutBucketInfo(ctx, given)).To(Succeed())
 				})
-				Expect(f.removeUser(ctx, "alice")).To(Succeed())
+				Expect(f.removeUser(ctx, "alice")).To(MatchError(op.ErrBucketAlreadyExists))
 				Expect(f.data(rec)).To(HaveLen(3))
 				instance, ep, _ := f.owners(ctx)
 				Expect([]string{instance, ep}).To(Equal([]string{"bob", "alice"}))
 				now, err := f.other.GetBucketUncached(ctx, "", "b")
 				Expect(err).NotTo(HaveOccurred())
 				Expect(now.Version).To(Equal(given.Version), "no claim written")
+
+				Expect(f.link(ctx, "bob", "b", "")).To(Succeed())
+				Expect(f.removeUser(ctx, "alice")).To(Succeed())
+				Expect(f.data(rec)).To(HaveLen(3))
+				f.bobs(ctx)
 			})
 
 			It("leaves a bucket whose chown stopped between its entry point and its instance", func(ctx SpecContext) {
@@ -602,10 +607,15 @@ var _ = Describe("the admin removals on a gateway that missed another's change",
 				f.missed(ctx, func() { epAsRadosgw(ctx, f.other, f.record(ctx, f.other), bobOwner) })
 				err := f.removeUser(ctx, "alice")
 				Expect(f.data(rec)).To(HaveLen(3), "bob's objects, the removal having answered %v", err)
-				Expect(err).NotTo(HaveOccurred())
+				Expect(err).To(MatchError(op.ErrBucketAlreadyExists))
 				instance, ep, _ := f.owners(ctx)
 				Expect([]string{instance, ep}).To(Equal([]string{"alice", "bob"}))
 				Expect(f.claim(rec)).To(BeEmpty())
+
+				Expect(f.link(ctx, "bob", "b", "")).To(Succeed())
+				Expect(f.removeUser(ctx, "alice")).To(Succeed())
+				Expect(f.data(rec)).To(HaveLen(3))
+				f.bobs(ctx)
 			})
 
 			It("removes by its name a bucket another owner holds", func(ctx SpecContext) {
@@ -672,7 +682,12 @@ var _ = Describe("the admin removals on a gateway that missed another's change",
 						f.fill(ctx, 1200)
 						f.onFirstDelete(rec, func() { give(ctx) })
 						if !bypass {
-							Expect(f.removeUser(ctx, "alice")).To(Succeed(), "the user goes, the bucket another owner's by now")
+							err := f.removeUser(ctx, "alice")
+							if instance, _, _ := f.owners(ctx); instance == "alice" {
+								Expect(err).To(MatchError(op.ErrBucketAlreadyExists), "the instance still names the user")
+							} else {
+								Expect(err).NotTo(HaveOccurred(), "the user goes, the bucket another owner's by now")
+							}
 						} else {
 							// A user's removal never takes the bypass-gc pass, whose
 							// hold a removal by name gives no owner to judge.

@@ -139,8 +139,8 @@ func (s *Store) PutUser(_ context.Context, rec *op.UserRecord, opts op.PutUserOp
 }
 
 // RemoveUser implements op.UserStore. It checks rec.Version unless its Ver
-// is 0, and removes nothing when the user is missing or changed; the
-// contract allows a partial removal, which radosgw's order leaves.
+// is 0, and removes nothing when the user is missing or changed, or owns a
+// bucket.
 func (s *Store) RemoveUser(_ context.Context, rec *op.UserRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -151,6 +151,12 @@ func (s *Store) RemoveUser(_ context.Context, rec *op.UserRecord) error {
 	}
 	if rec.Version.Ver != 0 && rec.Version != cur.Version {
 		return fmt.Errorf("user %s: %w", id, op.ErrConcurrentModification)
+	}
+	owner := meta.UserOwner(rec.Info.UserID).String()
+	for _, b := range s.buckets {
+		if b.rec.Info.Owner.String() == owner {
+			return fmt.Errorf("user %s, who holds bucket %s: %w", id, b.rec.Info.Bucket.Name, op.ErrBucketAlreadyExists)
+		}
 	}
 	s.unindexUser(id)
 	delete(s.users, id)

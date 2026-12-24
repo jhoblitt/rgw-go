@@ -658,6 +658,9 @@ var _ = Describe("admin user ops", func() {
 				x = &purgeIndex{versioned: true, entries: listed()}
 				buckets = purgedBucket(rec)
 				buckets.ListObjectsCalls(x.list)
+				buckets.DeleteBucketPurgedCalls(func(ctx context.Context, _ op.BucketHold, _ *meta.Owner) error {
+					return store.DeleteBucket(ctx, rec)
+				})
 				objects = new(opfakes.FakeObjectStore)
 				objects.DeleteObjectCalls(x.del)
 				env.Buckets, env.Objects = buckets, objects

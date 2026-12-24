@@ -3183,8 +3183,9 @@ Found on 2026-12-23 by F64's search. Both cases were run on the emulator on both
 the second's notifies lost; F64's review ran them again.
 
 - **Layer:** driver. **Cluster:** no.
-- **Files:** `RemoveUser` and `releaseKey` (`internal/driver/user.go`); their specs; `docs/differences.md`;
-  `docs/ceph-upstream-bugs.md`.
+- **Files:** `RemoveUser`, the releases and `keyHolderOutsideIndex` (`internal/driver/user.go`); a delete at a
+  RADOS version (`internal/driver/sysobj.go`); the memstore's `RemoveUser` and the conformance suite; their specs;
+  `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
 - **Security boundary:** yes: which user an access key id belongs to. Adversarial review applies.
 - **Why.** F52's rule: nothing that is decided for good rests on a cached record. With a stale cache:
   - A user's removal deletes the key index of each access key the cached record holds, before the guarded
@@ -3193,25 +3194,37 @@ the second's notifies lost; F64's review ran them again.
   - A key holder entry cached as missing is not released with its user. No other user can have the key id
     from then on: the entry names a user that is gone, and nothing takes it from one.
 - **Behaviour:**
-  1. A removal deletes a key index, S3 or Swift, only while it names the user, as `releaseEmail` does for an
-     email, compared in the op that deletes it.
+  1. A removal deletes a key index, S3 or Swift, and an email's only while it names the user, compared in the op
+     that deletes it. `releaseEmail` compared a version the index of a radosgw write does not have.
   2. A key holder entry is released by what RADOS holds.
   3. A removal the user's version refuses leaves every key working, that user's and the others'.
+- **Added by its first review:**
+  4. What a write of the user claims while a removal runs is released once the user is gone, by the removal or by
+     the write, on a read of the user past the cache. A user made again keeps its keys.
+  5. The walk for a key id's holder reads each user past the cache. This was in F67.
+  6. An index that does not decode does not keep the removal from the rest.
+  7. A bucket list that names a bucket whose instance or entry point names the user refuses the removal.
+- **Added by its second review:**
+  8. A write of a user releases what it claimed for one that is gone however it ends. Once it writes the user, its
+     client can no longer stop the rest of it.
+  9. The end of a removal does not cost a user made again the email.
+  10. 7 holds for a user in an account, and for a bucket whose name a delete has taken.
 - **Specs:** on both releases, two gateways, notifies lost: each case; a key given away between the index's read
   and its removal; each read failing. Deliberate breaks: the index removed whoever it names; the entry read
   through the cache.
 - **s3-tests (PP-19):** none: the state needs a second gateway whose notify is lost.
 - **Exclusions and registry:** `docs/differences.md`; the registry, where radosgw removes a key index
   whoever it names.
-- **Depends on:** nothing. It goes before F65. **PR:** one. **Brief:** about 15 lines.
+- **Depends on:** nothing. **PR:** one. **Brief:** about 15 lines.
 
 ### Task F67: op and driver, what is done to an account or with a user's record rests on the record RADOS holds
 
-Found with F66. The first two cases were run on the emulator on both releases.
+Found with F66 and by its reviews. The first two cases were run on the emulator on both releases.
 
-- **Layer:** op, driver. **Cluster:** no.
-- **Files:** `releaseEmail` and `keyHolderOutsideIndex` (`internal/driver/user.go`); `joinAccount` and
-  `accountNameTaken` (`internal/op/adminuser.go`); `RemoveAccount` (`internal/op/adminaccount.go`); `LinkBucket`
+- **Layer:** op, driver. **Cluster:** yes, for its specs, which T-12's fixture gives a cluster.
+- **Files:** `PutAccount` and `RemoveAccount` (`internal/driver/account.go`); the releases of `PutUser`
+  (`internal/driver/user.go`); `joinAccount` and `accountNameTaken` (`internal/op/adminuser.go`); `RemoveAccount`
+  (`internal/op/adminaccount.go`); `LinkBucket`
   (`internal/op/adminbucket.go`); reads of a user and an account past the cache on `op.UserStore` and
   `op.AccountStore`, with memstore and opfakes; their specs; `docs/differences.md`.
 - **Security boundary:** yes: which account and user a bucket or a key id belongs to. Adversarial review applies.
@@ -3219,20 +3232,54 @@ Found with F66. The first two cases were run on the emulator on both releases.
   - An account is removed while a user made since is in it: `accountHasUser` skips a user the cache lacks.
     The user stays, and names an account that is gone.
   - A bucket is linked to a user another gateway has removed.
-  - Not run: a user joins an account that is gone; `releaseEmail` leaves an email index; `keyHolderOutsideIndex`
-    passes a key id that a user radosgw wrote holds, when that user's cached record lacks it; two users of an
-    account get one name.
+  - A change of an account's email decides on the cached redirect (`PutAccount`, `internal/driver/account.go:211`
+    and `:220`). A gateway that holds the redirect as missing drops the email and leaves its index naming the
+    account, past the account's removal, and the email is refused to everybody from then on. F66's review ran it on
+    the emulator. By reading, a change of the name does the same.
+  - Not run: a user joins an account that is gone; two users of an account get one name.
+- **Why, a write takes what a later one has again** (F66's reviews; no stale cache needed). A user write ends by
+  removing the index of each thing it gave up while that names the user, and does not ask whether the user holds
+  it by now. Run on the emulator on both releases:
+  - Write A gives up an email, and before its release write B of the same user takes it back. Both answer 200. The
+    user holds the email without an index, and another user can then take it: two users, one email.
+  - The same with a key's holder entry, which is gone though the key is held. The walk still refuses the id to
+    others.
+  - The user is removed and made again with the key between A's write of the user and its releases. The new user's
+    key has no index and does not authenticate.
+  - A key deactivated while another request activates it stays active without an index, until it is deactivated and
+    activated again.
+- **Why, one more, by reading:** `RemoveAccount` removes an email redirect that carries no version unchecked, whoever
+  it names.
 - **Behaviour:**
   1. An account's removal takes a listed user for gone only on a read past the cache.
   2. A link reads its new owner, and a join its account, past the cache before anything is written.
-  3. An email index is released by what RADOS holds.
-  4. A walk that finds no holder of a key id, or of a name in an account, has read each user past the cache.
-  5. A request pays at most one read more for each record decided on. No S3 request pays any.
-- **Specs:** on both releases, two gateways, notifies lost: each case above, and each uncached read
-  failing. Deliberate breaks: each uncached read made a cached one.
+  3. An account's email and name redirects are released by what RADOS holds, each only while it names the account
+     and is as it was read, one without a version included.
+  4. A walk that finds no holder of a name in an account has read each user past the cache.
+  5. What a write gives up, an S3 key's index, a Swift key's, an email's or a key's holder entry, goes only while the
+     stored user does not hold it, a user made again included. The release reads the user past the cache after it has
+     read the index, as it does today for a user who is gone, and keeps what the user holds. A write that has claimed
+     and not yet stored looks at its claim again once it has, as F66 left it. So of two writes that switch one key,
+     the index ends as the stored user says.
+  6. A request pays at most one read more for each record decided on, and one of the user for each thing given up. No
+     S3 request pays any.
+- **Specs:** on a cluster of each release, two gateways, notifies lost: each case above, and each uncached read
+  failing; a deactivation and an activation of one key landing at each step of the other; each of the four things
+  given up, taken back by a write and by a user made again, at each step of the release. Deliberate breaks: each
+  uncached read made a cached one; a redirect removed whoever it names; the user read before the index.
+- **Specs that F66 left,** each for a break of its code that no spec there catches:
+  - A user made again between a release's read of the user and its delete gets the index or the entry back. The break:
+    a write that finds the user gone releases once and does not settle.
+  - An email with capitals keeps its index when it is looked at again after the user's write. The break: compared with
+    its case.
+  - A write whose client leaves before the user is written ends whole. With T-12's wrapper:
+    `tap.On(cephtap.Writes, cephtap.Object("alice")).Before(leave).Send()`, `leave` cancelling the request, and the
+    write succeeds. The break: the write is kept from its client only once the user is stored. The emulator
+    alone cannot show it, as it looks at the context before a write and never during one.
 - **s3-tests (PP-19):** none: the state needs a second gateway whose notify is lost.
 - **Exclusions and registry:** `docs/differences.md`.
-- **Depends on:** F63 and F65 merged, which change the same files. **PR:** one. **Brief:** about 20 lines.
+- **Depends on:** F63, F65 and F66 merged, which change the same files; T-12's fixture and its wrapper, for the
+  specs. Not beside F69 and F74, which change `PutUser` too. **PR:** one. **Brief:** about 25 lines.
 
 ### Task F68: op, a bucket created as its user is suspended is suspended too
 
@@ -3270,6 +3317,7 @@ Found on 2026-12-23 by F65's review, and run on the emulator on both releases.
      when the user is suspended. F65 writes the user before it walks the list, so either the walk finds the
      bucket or the create finds the suspension. The order in the create binds: list first, then the user.
   2. The create then answers 403 UserSuspended. The bucket stays, suspended, and an enable of the user reaches it.
+     What a create does that finds the user gone is F70's.
   3. A user who cannot be read leaves the bucket suspended and fails the create.
   4. An account's bucket is left alone, as a suspension leaves it.
   5. A change of settings judges the user again, from the cache, after its body is read. An object write does
@@ -3292,18 +3340,124 @@ Found on 2026-12-23 by F65's review, and run on the emulator on both releases.
   an anonymous PUT under a public ACL is then refused. Deliberate break: the request's own context at the list's
   write.
 - **Specs, the second:** on both releases: the create's body held over a suspension; the suspension landing at
-  each read and write of the create; one of an account's user; the user's read failing; a suspended and enabled user; a policy of
-  another owner's bucket held over the suspension; the read counts; the client gone at the user's read and at the
-  suspending write; the suspending write losing to the walk's; an enable at each step of the create; a create of
-  the user's own bucket, listed and unlisted; a rename and a failed delete between `UnlinkGoneBucket`'s read of the
-  name and its write. Deliberate breaks: the user read before the list is written; read through the cache; no
-  retry of the suspending write.
+  each read and write of the create; one of an account's user; the user's read failing; a suspended and enabled
+  user; a policy of another owner's bucket held over the suspension; the read counts; the client gone at the
+  user's read and at the suspending write; the suspending write losing to the walk's; an enable at each step of
+  the create; a create of the user's own bucket, listed and unlisted; a rename and a failed delete between
+  `UnlinkGoneBucket`'s read of the name and its write. Deliberate breaks: the user read before the list is
+  written; read through the cache; no retry of the suspending write.
 - **s3-tests (PP-19):** none: the state needs an administrator's request inside the client's.
 - **Exclusions and registry:** `docs/differences.md`, "A user is suspended whatever the user's bucket list names";
   the registry's "radosgw lets a CreateBucket under way outlive its user's suspension".
-- **Depends on:** F65 merged, whose order it rests on; not beside F67, which adds the same read. The first
-  pull request depends on nothing. **PR:** two: the create that outlives its client first, on its own, then the
-  rest. **Brief:** about 30 lines.
+- **Depends on:** F65 merged, whose order it rests on, and F70, which settles what follows the list's write in a
+  create; not beside F67, which adds the same read. The first pull request depends on nothing. **PR:** two: the
+  create that outlives its client first, on its own, then the rest. **Brief:** about 30 lines.
+
+### Task F69: driver, a user create writes the user exclusively
+
+Found on 2026-12-23 by F66's review, and run on the emulator on both releases.
+
+- **Layer:** op, driver. **Cluster:** yes, for its specs, which T-12's fixture gives a cluster.
+- **Files:** `CreateUser` and `writeUser` (`internal/op/adminuser.go`); `PutUser` (`internal/driver/user.go`); the
+  memstore's; the conformance suite; their specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: which keys a user has, and which user an access key id belongs to. Adversarial review
+  applies.
+- **Why.** `PUT /admin/user` looks for the user, finds none and stores its record without a condition, as
+  `RGWUser::update` does. Two triggers: a gateway whose cache holds the user as missing, since another made it and
+  the notify was lost; and two creates of one uid at once. The second answers 200 and replaces the user: its keys,
+  email, caps, quotas and account are gone, its key indexes still name it, and the key ids of the record that lost
+  stay claimed for a user that does not hold them, so nobody else can have them.
+- **Behaviour:**
+  1. A create stores the user only when no user object is there, compared in the op that writes it. One that finds
+     a user answers 409 UserAlreadyExists, with the user as it was.
+  2. A create that lost, or that was refused before it wrote the user, releases what it claimed, each only while the
+     user as it now stands does not hold it. The keys and the email of the user that is there keep working. Today a
+     create of erin with a key id of her own and an email claimed for another user answers 409 EmailExists, and
+     nobody else can have that key id though she was never made (run on the emulator on both releases). Another
+     create of the uid may rest on the same claim; it looks at its claims again once it has stored the user, as F66
+     left it. One that failed at the user's write any other way keeps its claims, as the user may be there.
+  3. The exclusive condition is the user object's alone. An index left naming a user of this uid that is gone must
+     not fail a create once the user is written, and one naming another user refuses it before.
+  4. A modify, a key or subuser create and a metadata put write as they do now, a create through a metadata put
+     included, which radosgw means as an overwrite.
+  5. A create that succeeds costs no read more.
+- **Specs:** on a cluster of each release: two creates, one landing at each step of the other, with the same and
+  with other keys and emails; a create on a gateway that holds the user as missing; a create after a removal that
+  left an index; the client gone at each write; a create refused for its email, whose key id another user can then
+  have, also with a second create of the uid at each step of its release. The spec "stores a new user
+  non-exclusively, as RGWUser::update does" goes. Deliberate breaks: the write unconditional; no release after a
+  lost create; a release that does not look at the user.
+- **s3-tests (PP-19):** none: the state needs two requests at once or a lost notify.
+- **Exclusions and registry:** `docs/differences.md`; the registry's "radosgw's admin user create writes over a user
+  made since it looked".
+- **Depends on:** F66 merged, whose release it uses; T-12's fixture, for the specs. Not beside F67 and F74, which
+  change `PutUser` too. **PR:** one. **Brief:** about 15 lines.
+
+### Task F70: driver and op, a change of a bucket's owner and the removal of that owner each see the other
+
+Found on 2026-12-23 by F66's second review, and run on the emulator on both releases.
+
+- **Layer:** driver, op. **Cluster:** yes, for its specs, which T-12's fixture gives a cluster.
+- **Files:** the link, the chown and the rename (`internal/driver/bucketadmin.go`); `CreateBucket`
+  (`internal/driver/bucketops.go`); `RemoveUser` (`internal/driver/user.go`); `LinkBucket`, `adoptBuckets` and
+  the user's removal (`internal/op`); the memstore's; the conformance suite; their specs; `docs/differences.md`.
+- **Security boundary:** yes: who owns a bucket. A user made later with the uid of one that is gone owns what still
+  names it. Adversarial review applies.
+- **Why, a change that stopped.** A user's removal asks the user's own bucket list for the buckets whose records it
+  reads. A change of owner writes the two lists and the two records apart, and one that stops, as its client leaves or
+  its gateway dies, can leave a record naming a user whose list lacks the bucket. That user's removal answers 200 at
+  any time later. The writes after which it does:
+
+  | Change | The new owner goes | The old owner goes |
+  |---|---|---|
+  | link to bob | 1, 2 | 2, 3 |
+  | chown to bob | 1 | 3 |
+  | rename to bob | 3 to 5 | 4 to 6 |
+  | rename, same owner | | 4, 5 |
+  | adoption into an account | | 3 |
+
+  After a link that stopped at 2 and both removals, a bob made again deleted the bucket.
+- **Why, a change that runs.** A whole create, link or chown to bob between the removal's delete of bob's list and
+  its delete of bob ends well, and so does the removal. Bob, read past the cache at the end of the change, is still
+  there.
+- **Why, no way out.** After a rename to bob that stopped at 3, and bob's removal, alice cannot be removed. Every
+  link, unlink and metadata put of the bucket answers 409, and the rename 404 as bob is gone. Only making bob again
+  helps.
+- **Behaviour:**
+  1. From its first write on, a link, a chown, a rename or an adoption runs past its client's disconnect.
+  2. The new owner's list names the bucket before any record names that owner, and the old owner's list names it
+     until no record names the old one. A change that stops at any write then leaves each user a record names with a
+     list that has the bucket. An entry for a bucket another user holds grants nothing.
+  3. A change that ends and a removal that ends cannot both succeed: one of them writes what the other's conditional
+     write checks. A re-read alone does not close it: the user is still there when the change ends. Which side
+     writes is the task's choice, under two constraints: the stored formats stay radosgw's, and an S3 request pays
+     nothing. A create is a change too, so its part has to come from the writes it makes already, or from the
+     removal.
+  4. A rename that stopped and whose new owner is gone has a way out that does not need that user.
+- **Outside it:** an unlink that has ended. Nothing stopped or raced there, and the bucket still names a user whose list
+  lacks it: F76.
+- **What a radosgw beside it does, by source.** Its link and chown load the user once, at the start, and set the list
+  entry without a condition, which makes a deleted list again ([buckets.cc:27-43](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/buckets.cc#L27-L43),
+  [buckets.cc:27-43](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/buckets.cc#L27-L43)). They never look
+  at the user again, so nothing rgw-go writes on the user stops them. Its user's removal deletes the list
+  whatever it names and then the user at the version it loaded, and takes a failed check of that version for success
+  ([svc_user_rados.cc:592-645](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_user_rados.cc#L592-L645),
+  [svc_user_rados.cc:566-616](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_user_rados.cc#L566-L616)).
+  So a change that writes the user keeps the user from a radosgw's removal, but not the indexes and the list
+  (registry, "radosgw's user removal reports success over a lost version race, leaving the user without its
+  indexes"). `docs/differences.md` says what is left beside one.
+- **Specs:** on a cluster of each release: each change stopped after each of its writes, and with the client gone at
+  each, then each user's removal, in both orders; each change and a create whole at each step of a removal, and a
+  removal whole at each step of each; the stopped rename without its new owner; radosgw's own link and chown beside
+  a removal; the read and write counts of a create. Deliberate breaks: the records before the list; the old owner's
+  entry taken before the last record; the conditional write made unconditional; the request's own context.
+- **s3-tests (PP-19):** none: the state needs an administrator's requests, two at once or one cut off.
+- **Exclusions and registry:** `docs/differences.md`, "The admin user routes answer store failures, and keep the
+  account users index clean where radosgw leaves entries behind", whose list of what a removal passes loses the
+  entries that name this task.
+- **Depends on:** F66 merged, whose check it completes, F68's first pull request, which lets a create outlive its
+  client, and T-12's fixture, for the specs. Before F68's second, which adds to the same end of a create; not beside
+  F69 and F76, which change the same files. **PR:** one, or two with 4 on its own. **Brief:** about 30 lines.
 
 ### Task F71: driver, a read under way when its record is invalidated is not cached
 
@@ -3493,6 +3647,45 @@ Found on 2026-12-24 by T-12, on a cluster of each release.
 - **Exclusions and registry:** none.
 - **Depends on:** T-12's wrapper on main. **PR:** one. **Brief:** about 4 lines.
 
+### Task F76: op and driver, a user's removal and a bucket an unlink took off the user's list
+
+Found on 2026-12-23 by F66's second review, and run on the emulator on both releases.
+
+- **Layer:** op, driver. **Cluster:** yes.
+- **Files:** the two routes that remove a user (`internal/op/adminuser.go`, `internal/op/metadata.go`); the driver's
+  `RemoveUser` (`internal/driver/user.go`), and its walk of the zone's entry points (`refuseNamedElsewhere`,
+  `internal/driver/metadata_bucket.go`), if it comes to a walk; their specs; `docs/differences.md`;
+  `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: who owns a bucket. Adversarial review applies.
+- **Why.** `POST /admin/bucket` unlinks alice's bucket: it goes off her list, and its instance and its entry point
+  still name her. `DELETE /admin/user` of alice then answers 200, with purge-data too, and the bucket and its objects
+  stay. A user made again with her uid owns them. No step fails, stops or races. radosgw does the same (registry,
+  "radosgw's user removal with purge-data leaves a bucket an unlink took off the user's list").
+- **Decision, the owner's, before it starts:** refuse the removal with 409 naming the bucket, purge-data or not, never
+  deleting it (recommended), or answer as radosgw does. Somebody unlinked the bucket on purpose, so a purge is no
+  leave to delete it.
+- **Cost, and the first question.** The list is what an unlink takes the bucket from, so finding it takes a walk of
+  the zone's buckets, a read for each, on every removal of a user. That is an admin request; an S3 request pays
+  nothing. The task first settles whether a cheaper way exists. A mark that rgw-go's own unlink leaves would miss the
+  buckets radosgw unlinked, and the stored formats stay radosgw's.
+- **Behaviour, if it refuses:**
+  1. Both routes answer 409 BucketAlreadyExists with the bucket's name, purge-data or not, before anything of the user
+     or of a listed bucket is removed. An entry point that names the user is enough, as an unlink leaves the user in
+     both records.
+  2. A bucket that cannot be read refuses the removal with the store's error.
+  3. The way out is a link of the bucket to another user, which works today.
+- **Behaviour, if it answers as radosgw does:** no code. `docs/differences.md` and the registry say that it was decided.
+- **Specs, on a cluster of each release:** the sequence above by both routes, purge-data or not, with an unlink by
+  rgw-go and one by radosgw-admin: refused, everything as it was; the link to another user, then the removal; another
+  user's unlinked bucket; a bucket that cannot be read; the reads of a removal, counted. Deliberate breaks: the walk
+  left out with purge-data; an unreadable bucket passed; the check after the purge.
+- **s3-tests (PP-19):** none: the unlink and the removal are an administrator's requests, and no S3 request shows
+  what the removal answers.
+- **Exclusions and registry:** `docs/differences.md`, "The admin user routes answer store failures, and keep the
+  account users index clean where radosgw leaves entries behind"; the registry entry's rgw-go line.
+- **Depends on:** F66 merged, whose check it adds to; T-12's fixture; the decision. Not beside F70, which changes the
+  same functions. **PR:** one. **Brief:** about 12 lines.
+
 ### Task F59: driver, a bucket's removal takes the OLH heads its index still names
 
 Found by V42's adversarial review on 2026-12-22, on the emulator on both releases. V42 keeps the OLH of a
@@ -3574,12 +3767,15 @@ key whose last version, the null one, a DELETE removed on a bucket never version
 | late sweep | F64 | nothing |
 | late sweep, next | F66 | nothing |
 | late sweep | F65 | F57 merged; not beside F64, which changes the same files |
-| late sweep | F67 | F63 and F65 merged, which change the same files |
-| late sweep | F68, two pull requests | the first nothing; the second F65 merged, whose order it rests on, and not beside F67, which adds the same read |
+| late sweep, once T-12's fixture is on main | F67 | F63, F65 and F66 merged, which change the same files; T-12's fixture and wrapper; not beside F69 and F74 |
+| late sweep | F68, two pull requests | the first nothing; the second F65 merged, whose order it rests on, and F70, and not beside F67, which adds the same read |
+| late sweep, once T-12's fixture is on main | F69 | F66 merged, whose release it uses; T-12's fixture; not beside F67 and F74 |
+| late sweep, between the two of F68 | F70 | F66 and F68's first pull request merged; T-12's fixture; not beside F69 and F76, which change the same files |
 | late sweep, once T-12's wrapper is on main | F71 | F66 merged, which changes the same functions; T-12's wrapper of the Ceph client |
 | late sweep, once T-12's wrapper is on main | F72 | T-12's wrapper of the Ceph client; not beside F59, which changes the same file |
 | late sweep, once T-12's wrapper is on main | F73, F75 | T-12's wrapper of the Ceph client |
 | late sweep, once T-12's wrapper is on main | F74 | F66 merged, which changes the same function; T-12's wrapper; not beside F69 |
+| late sweep, once T-12's fixture is on main and the owner has decided | F76 | F66 merged; T-12's fixture; not beside F70, which changes the same functions |
 
 F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
 controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so
@@ -3606,11 +3802,12 @@ it changes no answer.
 F62 and F63 were numbered on 2026-12-22 from F48's, and get it too.
 F64 and F65 were numbered on 2026-12-23 from F57's
 second review: F64 gets the standard review, F65 adversarial review. F66 and
-F67 were numbered the same day from F64's search, and F68 from F65's review; all three
+F67 were numbered the same day from F64's search, F68 from F65's review, and F69 and F70 from F66's; all five
 get adversarial review. F60 is not used. F71 was numbered on 2026-12-23 from T-12's work on a
 flaky spec, and gets adversarial review.
 F72 to F75 were numbered on 2026-12-24 from specs that T-12 moved to a real cluster. F72, F73 and F74 get
-adversarial review, F75 the standard review.
+adversarial review, F75 the standard review. F76 was numbered the same day from F66's, and gets
+adversarial review.
 F59 was numbered on 2026-12-22 from V42's, and gets adversarial review.
 
 ## Defects

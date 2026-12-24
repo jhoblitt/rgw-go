@@ -220,6 +220,37 @@ func Run(newEnv func(ctx context.Context) (*op.Env, func())) {
 			Expect(err).To(MatchError(op.ErrNoSuchUser), "a removed user's key")
 		})
 
+		It("refuses to remove a user written since it was read, its keys left working", func(ctx SpecContext) {
+			u := newUser(ctx, "written")
+			key := keyOf(u)
+			read, err := env.Users.GetUser(ctx, u.Info.UserID)
+			Expect(err).NotTo(HaveOccurred())
+			cur, err := env.Users.GetUser(ctx, u.Info.UserID)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(env.Users.PutUser(ctx, cur, op.PutUserOptions{IfVersion: &cur.Version})).To(Succeed())
+			Expect(env.Users.RemoveUser(ctx, read)).To(MatchError(op.ErrConcurrentModification))
+			got, err := env.Users.GetUserByAccessKey(ctx, key)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(got.Info.UserID).To(Equal(u.Info.UserID))
+			holder, err := env.Users.FindKeyHolder(ctx, key)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(holder).To(Equal(u.Info.UserID))
+		})
+
+		It("refuses to remove a user who owns a bucket, the user's keys left working", func(ctx SpecContext) {
+			u := newUser(ctx, "holder")
+			newBucket(ctx, u, prefix+"-held", meta.Quota{})
+			cur, err := env.Users.GetUser(ctx, u.Info.UserID)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(env.Users.RemoveUser(ctx, cur)).To(MatchError(op.ErrBucketAlreadyExists))
+			ents, _, _, err := env.Users.ListUserBuckets(ctx, ownerOf(u), "", 10)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ents).To(HaveLen(1))
+			got, err := env.Users.GetUserByAccessKey(ctx, keyOf(u))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(got.Info.UserID).To(Equal(u.Info.UserID))
+		})
+
 		It("removes a shared email's index only while it names the departing user", func(ctx SpecContext) {
 			email := prefix + "-shared@example.com"
 			sharer := func(suffix string) *op.UserRecord {
