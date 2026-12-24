@@ -222,6 +222,16 @@ type wpUpload struct {
 	begin           wpGateway
 	bucket, key, id string
 	etags           []string
+	// numbers are the parts' numbers, nil for 1, 2 and so on.
+	numbers []int
+}
+
+// number is the number of u's part i, counted from 0.
+func (u wpUpload) number(i int) int {
+	if u.numbers == nil {
+		return i + 1
+	}
+	return u.numbers[i]
 }
 
 // wpComplete sends CompleteMultipartUpload of u through g, naming its parts
@@ -231,30 +241,58 @@ func wpComplete(ctx context.Context, g wpGateway, u wpUpload, h http.Header) wpR
 	var b strings.Builder
 	b.WriteString("<CompleteMultipartUpload>")
 	for i, e := range u.etags {
-		fmt.Fprintf(&b, "<Part><PartNumber>%d</PartNumber><ETag>%s</ETag></Part>", i+1, e)
+		fmt.Fprintf(&b, "<Part><PartNumber>%d</PartNumber><ETag>%s</ETag></Part>", u.number(i), e)
 	}
 	b.WriteString("</CompleteMultipartUpload>")
 	return wpSend(ctx, g, http.MethodPost, wpCompletePath(u.bucket, u.key, u.id), h, []byte(b.String()), unsignedPayloadHash)
 }
 
-// wpUploadAcross begins the upload "by-<completer>" through the gateway that
-// is not completer, with the headers h, and uploads parts with alg's checksum
-// in a header: the odd-numbered through the gateway that began it and the
-// even-numbered through completer, so that each gateway writes parts of an
-// upload the other completes. The completion is the caller's.
+// wpUploadAcross is wpUploadParts of the upload "by-<completer>", begun
+// through the gateway that is not completer, so that each gateway writes parts
+// of an upload the other completes.
 func wpUploadAcross(ctx context.Context, gateways map[string]wpGateway, completer, bucket string, h http.Header, alg cksumAlgorithm, parts ...[]byte) wpUpload {
 	GinkgoHelper()
-	begin := gateways[wpOtherGateway(completer)]
-	u := wpUpload{begin: begin, bucket: bucket, key: "by-" + completer}
-	u.id = wpCreateUpload(ctx, begin, bucket, u.key, h)
+	return wpUploadParts(ctx, gateways, wpUpload{begin: gateways[wpOtherGateway(completer)], bucket: bucket, key: "by-" + completer}, h, alg, parts...)
+}
+
+// wpUploadParts begins u, whose id and etags it sets, with the headers h and
+// uploads parts with alg's checksum in a header: the first, third and so on
+// through the gateway that begins u, and the others through the other gateway.
+// The completion is the caller's.
+func wpUploadParts(ctx context.Context, gateways map[string]wpGateway, u wpUpload, h http.Header, alg cksumAlgorithm, parts ...[]byte) wpUpload {
+	GinkgoHelper()
+	u.id = wpCreateUpload(ctx, u.begin, u.bucket, u.key, h)
 	for i, body := range parts {
-		via := begin
+		via := u.begin
 		if i%2 == 1 {
-			via = gateways[completer]
+			via = gateways[wpOtherGateway(u.begin.name)]
 		}
-		u.etags = append(u.etags, checksumPart(ctx, via, bucket, u.key, u.id, i+1, alg, body))
+		u.etags = append(u.etags, checksumPart(ctx, via, u.bucket, u.key, u.id, u.number(i), alg, body))
 	}
 	return u
+}
+
+// wpMetaAttrs are the xattrs of u's meta object as RADOS holds them.
+func wpMetaAttrs(ctx context.Context, u wpUpload) map[string][]byte {
+	GinkgoHelper()
+	rec, err := store.GetBucket(ctx, "", u.bucket)
+	Expect(err).NotTo(HaveOccurred(), "GetBucket %s", u.bucket)
+	rop := radosclient.NewReadOp()
+	x := rop.GetXattrs()
+	_, err = nonECPool(ctx).Read(ctx, metaOID(rec, u.key, u.id), rop, radosclient.OpFlagNone)
+	Expect(err).NotTo(HaveOccurred(), "reading the meta object of %s", u.key)
+	Expect(x.Err).NotTo(HaveOccurred())
+	return x.Xattrs
+}
+
+// expectBadDigest requires g to answer u's completion under each of values, in
+// alg's header, with BadDigest.
+func expectBadDigest(ctx context.Context, g wpGateway, u wpUpload, alg cksumAlgorithm, values map[string]string) {
+	GinkgoHelper()
+	for what, value := range values {
+		r := wpComplete(ctx, g, u, http.Header{alg.valueHeader(): {value}})
+		Expect([]any{r.status, r.code()}).To(Equal([]any{http.StatusBadRequest, "BadDigest"}), "%s's completion under %s, %q: %s", g.name, what, value, r.body)
+	}
 }
 
 // expectCompleted requires r to be a completion's answer for an object of
@@ -410,6 +448,10 @@ func expectIndexed(ctx context.Context, bucket, key string, plaintext int, o adm
 		HaveField("Meta.Size", Equal(o.manifest().ObjSize)),
 	)), "bucket list's entry of %s", key)
 }
+
+// checksumTypeAttr is the attr of an upload's meta object in which both
+// gateways keep the x-amz-checksum-type its creation sent.
+const checksumTypeAttr = meta.AttrPrefix + "x-amz-checksum-type"
 
 // skipOnSquid skips a spec of Tentacle's checksums on a Squid cluster.
 func skipOnSquid() {
@@ -589,6 +631,125 @@ var _ = Describe("the write-path gate", Ordered, ContinueOnFailure, Label("integ
 			Entry("a FULL_OBJECT CRC32 upload", "CRC32", "FULL_OBJECT"),
 		)
 
+		// Amazon S3 makes such an upload COMPOSITE and both gateways make it
+		// FULL_OBJECT (docs/differences.md, "A CRC32 or CRC32C upload created
+		// without a checksum type completes with its composite too").
+		Describe("a CRC32 or CRC32C upload created without a checksum type", func() {
+			DescribeTable("completes through rgw-go with the full-object CRC or the composite, and stores the full-object CRC",
+				func(ctx SpecContext, name, otherName string, numbers []int) {
+					alg, other := wpAlgorithm(name), wpAlgorithm(otherName)
+					radosgw, rgwgo := gateways["radosgw"], gateways["rgw-go"]
+					bucket := wpBucket(ctx, radosgw)
+					parts := make([][]byte, len(numbers))
+					for i := range parts {
+						parts[i] = randBytes(5 << 20)
+					}
+					parts[len(parts)-1] = randBytes(100_007)
+					whole := bytes.Join(parts, nil)
+					full, composite, n := alg.armor(whole), alg.composite(parts...), len(parts)
+					count := "-" + strconv.Itoa(n)
+					upload := func(key string, begin wpGateway) wpUpload {
+						GinkgoHelper()
+						return wpUploadParts(ctx, gateways, wpUpload{begin: begin, bucket: bucket, key: key, numbers: numbers},
+							http.Header{"X-Amz-Checksum-Algorithm": {name}}, alg, parts...)
+					}
+					completes := func(u wpUpload, supplied http.Header) {
+						GinkgoHelper()
+						expectCompleted(fmt.Sprintf("rgw-go's completion of %s under %v", u.key, supplied), wpComplete(ctx, rgwgo, u, supplied), parts, alg, full, "FULL_OBJECT")
+						for _, g := range gateways {
+							expectShownChecksum(ctx, g, wpObjectPath(bucket, u.key), alg, full, "FULL_OBJECT")
+						}
+						expectCksumRecord("the record of "+u.key, cksumAttr(ctx, wpHeadOf(ctx, bucket, u.key)), alg, alg.hash(whole), cksumFlagV2|cksumFlagCombined|cksumFlagFullObject)
+					}
+
+					u := upload("counted", radosgw)
+					Expect(wpMetaAttrs(ctx, u)).NotTo(HaveKey(checksumTypeAttr), "the upload radosgw began")
+					expectBadDigest(ctx, rgwgo, u, alg, map[string]string{
+						"the composite with another part count":    composite + "-" + strconv.Itoa(n+1),
+						"the composite with a zero in its count":   composite + "-0" + strconv.Itoa(n),
+						"the composite with a sign in its count":   composite + "-+" + strconv.Itoa(n),
+						"the composite with a byte past its count": composite + count + "x",
+						"the composite with a byte past it":        composite + "=",
+						"the composite without its padding":        strings.TrimRight(composite, "="),
+						"the full-object CRC with a part count":    full + count,
+						"the other CRC's composite":                other.composite(parts...) + count,
+						"the other CRC's composite, bare":          other.composite(parts...),
+						"no bytes":                                 "",
+					})
+					expectBadDigest(ctx, rgwgo, u, other, map[string]string{
+						"the upload's composite as the other CRC's": composite + count, "the other CRC's own composite": other.composite(parts...) + count,
+					})
+					completes(u, http.Header{alg.valueHeader(): {composite + count}})
+					expectCompleted("radosgw's answer to the retried completion", wpComplete(ctx, radosgw, u, http.Header{alg.valueHeader(): {composite + count}}),
+						parts, alg, full, "FULL_OBJECT")
+
+					u = upload("bare", rgwgo)
+					Expect(wpMetaAttrs(ctx, u)).NotTo(HaveKey(checksumTypeAttr), "the upload rgw-go began")
+					// As minio-go types it.
+					completes(u, http.Header{alg.valueHeader(): {composite}, "X-Amz-Checksum-Type": {"COMPOSITE"}})
+					completes(upload("full", radosgw), http.Header{alg.valueHeader(): {full}})
+					completes(upload("unsupplied", rgwgo), nil)
+					expectBucketCheckClean(ctx, bucket)
+				},
+				Entry("CRC32, one part", "CRC32", "CRC32C", []int{1}),
+				Entry("CRC32, two parts", "CRC32", "CRC32C", []int{1, 2}),
+				Entry("CRC32, parts numbered with a gap", "CRC32", "CRC32C", []int{2, 7}),
+				Entry("CRC32C, one part", "CRC32C", "CRC32", []int{1}),
+				Entry("CRC32C, two parts", "CRC32C", "CRC32", []int{1, 2}),
+				Entry("CRC32C, parts numbered with a gap", "CRC32C", "CRC32", []int{2, 7}),
+			)
+
+			// docs/ceph-upstream-bugs.md, "radosgw refuses the composite of a
+			// CRC32 or CRC32C upload created without a checksum type".
+			DescribeTable("is refused its composite by radosgw",
+				func(ctx SpecContext, name string) {
+					alg := wpAlgorithm(name)
+					bucket := wpBucket(ctx, gateways["radosgw"])
+					parts := [][]byte{randBytes(5 << 20), randBytes(100_003)}
+					u := wpUploadAcross(ctx, gateways, "radosgw", bucket, http.Header{"X-Amz-Checksum-Algorithm": {name}}, alg, parts...)
+					composite, full := alg.composite(parts...), alg.armor(bytes.Join(parts, nil))
+					expectBadDigest(ctx, gateways["radosgw"], u, alg, map[string]string{"the composite": composite + "-2", "the composite, bare": composite})
+					expectCompleted("radosgw's completion", wpComplete(ctx, gateways["radosgw"], u, http.Header{alg.valueHeader(): {full}}), parts, alg, full, "FULL_OBJECT")
+				},
+				Entry("CRC32", "CRC32"),
+				Entry("CRC32C", "CRC32C"),
+			)
+		})
+
+		DescribeTable("completes through rgw-go with one combination alone where the creation, through either gateway, left no choice",
+			func(ctx SpecContext, name, checksumType string) {
+				alg := wpAlgorithm(name)
+				bucket := wpBucket(ctx, gateways["radosgw"])
+				parts := [][]byte{randBytes(5 << 20), randBytes(100_009)}
+				full, composite := alg.armor(bytes.Join(parts, nil)), alg.composite(parts...)
+				h := http.Header{"X-Amz-Checksum-Algorithm": {name}}
+				if checksumType != "" {
+					h.Set("X-Amz-Checksum-Type", checksumType)
+				}
+				want, typ := full, "FULL_OBJECT"
+				refused := map[string]string{"the composite": composite + "-2", "the composite, bare": composite}
+				if checksumType == "COMPOSITE" {
+					want, typ = composite+"-2", "COMPOSITE"
+					refused = map[string]string{"the full-object CRC": full, "the full-object CRC with the part count": full + "-2"}
+				}
+				for beginner, begin := range gateways {
+					u := wpUploadParts(ctx, gateways, wpUpload{begin: begin, bucket: bucket, key: "from-" + beginner}, h, alg, parts...)
+					if checksumType != "" {
+						Expect(wpMetaAttrs(ctx, u)).To(HaveKeyWithValue(checksumTypeAttr, []byte(checksumType+"\x00")), "the upload %s began", beginner)
+					}
+					expectBadDigest(ctx, gateways["rgw-go"], u, alg, refused)
+					expectCompleted("rgw-go's completion of the upload "+beginner+" began", wpComplete(ctx, gateways["rgw-go"], u, http.Header{alg.valueHeader(): {want}}),
+						parts, alg, want, typ)
+				}
+				expectBucketCheckClean(ctx, bucket)
+			},
+			Entry("CRC32 named FULL_OBJECT", "CRC32", "FULL_OBJECT"),
+			Entry("CRC32C named FULL_OBJECT, in lower case", "CRC32C", "full_object"),
+			Entry("CRC64NVME, which has no composite", "CRC64NVME", ""),
+			Entry("CRC32 named COMPOSITE", "CRC32", "COMPOSITE"),
+			Entry("CRC32C named COMPOSITE", "CRC32C", "COMPOSITE"),
+		)
+
 		// The checksums docs/ceph-upstream-bugs.md records radosgw as getting
 		// wrong, which rgw-go does not reproduce, pinned on each gateway. Each
 		// upload is begun on one gateway and completed by the other.
@@ -719,6 +880,33 @@ var _ = Describe("the write-path gate", Ordered, ContinueOnFailure, Label("integ
 			Expect(head.header.Values("X-Amz-Checksum-Type")).To(BeEmpty(), "Squid's radosgw shows no checksum type")
 		} else {
 			expectShownChecksum(ctx, radosgw, wpObjectPath(bucket, "copy"), alg, value, "FULL_OBJECT")
+		}
+		expectBucketCheckClean(ctx, bucket)
+	})
+
+	// Squid's multipart_upload_info has no checksum type
+	// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.h#L1508-L1552 at v19.2.7).
+	It("completes a Squid upload under any checksum, comparing and storing none", func(ctx SpecContext) {
+		if store.Release() >= denc.Tentacle {
+			Skip("a Tentacle upload keeps its checksum type")
+		}
+		alg := wpAlgorithm("CRC32")
+		bucket := wpBucket(ctx, gateways["radosgw"])
+		parts := [][]byte{randBytes(5 << 20), randBytes(100_011)}
+		for completer, c := range gateways {
+			for what, value := range map[string]string{"composite": alg.composite(parts...) + "-2", "wrong": alg.armor([]byte("not the parts"))} {
+				u := wpUpload{begin: gateways[wpOtherGateway(completer)], bucket: bucket, key: what + "-by-" + completer}
+				u.id = wpCreateUpload(ctx, u.begin, bucket, u.key, http.Header{"X-Amz-Checksum-Algorithm": {"CRC32"}})
+				for i, body := range parts {
+					r := wpSend(ctx, u.begin, http.MethodPut, wpPartPath(bucket, u.key, u.id, u.number(i)), nil, body, unsignedPayloadHash)
+					Expect(r.status).To(Equal(http.StatusOK), "part %d of %s: %s", u.number(i), u.key, r.body)
+					u.etags = append(u.etags, r.header.Get("ETag"))
+				}
+				r := wpComplete(ctx, c, u, http.Header{alg.valueHeader(): {value}})
+				Expect(r.status).To(Equal(http.StatusOK), "%s's completion of %s: %s", completer, u.key, r.body)
+				Expect(string(r.body)).NotTo(ContainSubstring("Checksum"), "%s's completion of %s", completer, u.key)
+				Expect(rawXattrs(ctx, wpHeadOf(ctx, bucket, u.key))).NotTo(HaveKey(meta.AttrCksum), u.key)
+			}
 		}
 		expectBucketCheckClean(ctx, bucket)
 	})

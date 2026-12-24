@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/jhoblitt/rgw-go/internal/cksum"
 	"github.com/jhoblitt/rgw-go/internal/denc"
@@ -74,19 +76,25 @@ func (s *Store) listedPartChecksum(ctx context.Context, part meta.UploadPartInfo
 // a checksum, or with one of another type or one that does not decode,
 // ErrInvalidRequest. A value supplied must be the combination's armor, with
 // "-<parts>" when it is composite, or a composite's armor alone, which
-// radosgw accepts for minio's clients, and of the upload's type; any other,
-// the empty value included, is ErrBadDigest. radosgw compares only a
-// non-empty value, of any type but crc64nvme, and accepts one that starts
-// with the armor (docs/differences.md, "CompleteMultipartUpload combines the
-// parts it completes and compares the whole supplied checksum").
-func combineChecksums(uc op.UploadChecksum, named []meta.UploadPartInfo, supplied *op.ChecksumRequest) (*cksum.Cksum, error) {
+// radosgw accepts for minio's clients, and of the upload's type. Where attrs,
+// the meta object's, let the upload take its composite (takesComposite), the
+// value may be that instead, in either form, and the checksum returned is
+// still the full-object CRC. Any other value, the empty one included, is
+// ErrBadDigest. radosgw compares only a non-empty value, of any type but
+// crc64nvme, and accepts one that starts with the armor (docs/differences.md,
+// "CompleteMultipartUpload combines the parts it completes and compares the
+// whole supplied checksum").
+func combineChecksums(uc op.UploadChecksum, attrs map[string][]byte, named []meta.UploadPartInfo, supplied *op.ChecksumRequest) (*cksum.Cksum, error) {
 	if uc.Type == cksum.None {
 		return nil, nil
 	}
 	if err := writableUpload(uc); err != nil {
 		return nil, err
 	}
-	c := cksum.NewCombiner(uc.Type, uc.Flags)
+	combiners := []cksum.Combiner{cksum.NewCombiner(uc.Type, uc.Flags)}
+	if takesComposite(uc, attrs) {
+		combiners = append(combiners, cksum.NewCombiner(uc.Type, cksum.FlagComposite))
+	}
 	for i := range named {
 		p := &named[i]
 		part, err := storedPartChecksum(*p)
@@ -96,15 +104,41 @@ func combineChecksums(uc op.UploadChecksum, named []meta.UploadPartInfo, supplie
 		case part == nil:
 			return nil, fmt.Errorf("%w: part %d of a %s upload has no checksum", op.ErrInvalidRequest, p.Num, uc.Type.Info().Name)
 		}
-		if err := c.Append(*part, p.AccountedSize); err != nil {
-			return nil, fmt.Errorf("%w: part %d: %w", op.ErrInvalidRequest, p.Num, err)
+		for _, c := range combiners {
+			if err := c.Append(*part, p.AccountedSize); err != nil {
+				return nil, fmt.Errorf("%w: part %d: %w", op.ErrInvalidRequest, p.Num, err)
+			}
 		}
 	}
-	sum := c.Final()
-	if err := compareSupplied(sum, len(named), supplied); err != nil {
+	sums := make([]cksum.Cksum, len(combiners))
+	for i, c := range combiners {
+		sums[i] = c.Final()
+	}
+	if err := compareSupplied(sums, len(named), supplied); err != nil {
 		return nil, err
 	}
-	return &sum, nil
+	return &sums[0], nil
+}
+
+// attrChecksumType is the attr of an upload's meta object in which both
+// gateways keep the x-amz-checksum-type its creation sent, an empty one too:
+// radosgw keeps every x-amz- header its blocklist does not name
+// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.h#L2344-L2357 at v20.2.4).
+const attrChecksumType = meta.AttrPrefix + "x-amz-checksum-type"
+
+// takesComposite reports whether the upload of checksum uc, whose meta object
+// holds attrs, completes with the composite of its parts as well as with their
+// full-object CRC: a CRC32 or CRC32C upload whose creation named no checksum
+// type, which Amazon S3 makes COMPOSITE and both gateways FULL_OBJECT. A
+// creation that names FULL_OBJECT stores the same uc, so only the attr tells
+// the two apart (docs/differences.md, "A CRC32 or CRC32C upload created without
+// a checksum type completes with its composite too").
+func takesComposite(uc op.UploadChecksum, attrs map[string][]byte) bool {
+	if uc.Type != cksum.CRC32 && uc.Type != cksum.CRC32C || uc.Flags != cksum.FlagFullObject {
+		return false
+	}
+	_, named := attrs[attrChecksumType]
+	return !named
 }
 
 // writableUpload refuses with ErrNotImplemented an upload whose checksum type
@@ -117,10 +151,10 @@ func writableUpload(uc op.UploadChecksum) error {
 	return nil
 }
 
-// compareSupplied holds the value req supplies to sum, the combination of n
-// parts, as combineChecksums says. Nothing is compared when req supplies no
-// value.
-func compareSupplied(sum cksum.Cksum, n int, req *op.ChecksumRequest) error {
+// compareSupplied holds the value req supplies to sums, the combinations of n
+// parts it may be, all of the upload's type, as combineChecksums says. Nothing
+// is compared when req supplies no value.
+func compareSupplied(sums []cksum.Cksum, n int, req *op.ChecksumRequest) error {
 	if req == nil || req.Expected == nil {
 		return nil
 	}
@@ -128,14 +162,16 @@ func compareSupplied(sum cksum.Cksum, n int, req *op.ChecksumRequest) error {
 	if !ok {
 		return nil
 	}
-	armor := sum.Armor()
-	want := armor
-	if sum.Composite() {
-		want += "-" + strconv.Itoa(n)
+	var want []string
+	for _, sum := range sums {
+		if sum.Composite() {
+			want = append(want, sum.Armor()+"-"+strconv.Itoa(n))
+		}
+		want = append(want, sum.Armor())
 	}
-	if req.Type == sum.Type && (got == want || sum.Composite() && got == armor) {
+	if req.Type == sums[0].Type && slices.Contains(want, got) {
 		return nil
 	}
-	return fmt.Errorf("%w: the supplied %s checksum %q is not the combined %s checksum %s",
-		op.ErrBadDigest, req.Type.Info().Name, got, sum.Type.Info().Name, want)
+	return fmt.Errorf("%w: the supplied %s checksum %q is not the combined %s checksum, %s",
+		op.ErrBadDigest, req.Type.Info().Name, got, sums[0].Type.Info().Name, strings.Join(want, " or "))
 }

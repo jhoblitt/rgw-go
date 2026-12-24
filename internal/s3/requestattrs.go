@@ -31,7 +31,9 @@ const amzEnvPrefix = "HTTP_X_AMZ_"
 // store. v19.2.6 stores a CopyObject's copy-source SSE-C key in the clear,
 // and both store a request's session token (docs/ceph-upstream-bugs.md,
 // "radosgw stores request credentials as object attrs";
-// docs/differences.md).
+// docs/differences.md). x-amz-checksum-type is stored, as radosgw stores it:
+// a completion tells by its attr that the upload's creation named a type
+// (takesComposite in internal/driver).
 var metaBlocklist = map[string]bool{
 	"x-amz-server-side-encryption-customer-algorithm":             true,
 	"x-amz-server-side-encryption-customer-key":                   true,

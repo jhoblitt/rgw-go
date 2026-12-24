@@ -39,7 +39,7 @@ The set's files:
 | `L-object-lock.md` | object lock: configuration, retention, legal hold, enforcement | L1-L5b |
 | `C-lifecycle.md` | lifecycle configuration and the worker | C1-C27 |
 | `B-bucket-config.md` | CORS, website, encryption configuration, ownership controls, public access block, policy status, POST object | BC-2 to BC-35 |
-| `WP-write-path.md` | checksums, compression and placement on writes, `?layout`, admin otp | WP-1 to WP-21, WP-24 to WP-50, WP-52, WP-54 |
+| `WP-write-path.md` | checksums, compression and placement on writes, `?layout`, admin otp | WP-1 to WP-21, WP-24 to WP-50, WP-52, WP-54, WP-55 |
 | `T-gate-tooling.md` | the s3-tests selection in Go, the include list, the harness, the removal of the in-memory stand-ins, the phase 2 gate | T-tasks, with WP-22 and WP-23 |
 | `F-floor-19.2.7.md` | the floor bump to Squid v19.2.7: phase 1 maintenance that lands before phase 2, and F21 to F38, phase 1 maintenance numbered from the sweeps of 2026-11-21 and 2026-11-28 and the fuzz runs of 2026-11-28 and 2026-11-29 | F1-F38 |
 | `CL-citation-links.md` | Ceph citations as clickable links, in the docs and in Go comments | CL1-CL6 |
@@ -2025,6 +2025,7 @@ where an ACL is evaluated".
    - WP-45, WP-46 and WP-47, numbered on 2026-12-22 from WP-44's review, wait for WP-44. WP-45 and WP-46 lose acknowledged data, so they go before other new work.
    - WP-48, WP-49 and WP-50, numbered on 2026-12-23 from WP-46 and its review, wait for WP-46. WP-48 and WP-50 wait for WP-45 too, and WP-50 for WP-48's design. An operator's command can lose acknowledged data until WP-48, so it goes before the other two.
    - WP-54, numbered on 2026-12-23 from WP-42's review, waits for WP-42. A client is told its data is stored and cannot read it back, so it goes before other new work.
+   - WP-55, numbered on 2026-12-23 from WP-52's run of minio-go, waits for nothing. On Squid it lets in an upload that radosgw stores and rgw-go refuses.
    - C25, C26 and C27, numbered on 2026-12-23 from C20's review, wait for C20, and C27 for V49 too. C25 and C27 each lose the read of an acknowledged write, so they go before other new work, one after the other, since both change the same code. C26 follows C25, whose link it changes too.
    - V62, numbered on 2026-12-23 from V53's review, waits for V49 and V53. V37 waits for V62.
    - V60 and V64, numbered on 2026-12-23 from V54's reviews, wait for V54.

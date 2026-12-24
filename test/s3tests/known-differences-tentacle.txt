@@ -338,3 +338,6 @@
 
 # A subuser's access level limits creating and listing its user's buckets, so one with read creates none; radosgw serves both whatever the level (differences: "A subuser's access level limits creating and listing its user's buckets")
 ^s3tests\.functional\.test_s3::test_subuser_read_access_creates_no_bucket$
+
+# A CRC32 or CRC32C upload created without a checksum type completes with the composite of its parts; Tentacle's radosgw answers that value 400 BadDigest (differences: "A CRC32 or CRC32C upload created without a checksum type completes with its composite too")
+^s3tests\.functional\.test_s3::test_multipart_crc_composite_without_checksum_type$

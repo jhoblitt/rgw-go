@@ -668,6 +668,7 @@ its checks against the source at a named tag.
 | [radosgw's admin user create writes over a user made since it looked](#radosgws-admin-user-create-writes-over-a-user-made-since-it-looked) | none | none | ✓ |
 | [Two writes over an OLH head without data leave the first one's tails](#two-writes-over-an-olh-head-without-data-leave-the-first-ones-tails) | none | none | ✓ |
 | [radosgw's clear_olh removes the data of a null PutObject that has not linked yet](#radosgws-clear_olh-removes-the-data-of-a-null-putobject-that-has-not-linked-yet) | none | none | ✓ |
+| [radosgw reads the line feed minio-go writes before a trailer's CRLF as part of its value](#radosgw-reads-the-line-feed-minio-go-writes-before-a-trailers-crlf-as-part-of-its-value) | none | none | ✓ |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -18267,7 +18268,19 @@ Every new entry adds its row to this table, in document order.
     | CRC32C | none | 200, `<ChecksumCRC32C>CmWF0A==`, FULL_OBJECT |
 
     The bare forms are minio-go v7.4.1's, typed, and v7.0.90's, untyped, sent
-    by hand-made requests and not by minio-go itself.
+    by hand-made requests.
+  - minio-go v7.4.1 itself, with `TrailingHeaders` and a three-part object, on
+    a v20.2.4 cluster, task WP-52, 2026-12-23, for CRC32C and CRC32 alike:
+    - from a stream it sends a part's checksum in a header. radosgw takes the
+      parts and answers the completion 400 BadDigest; rgw-go completes the
+      same upload.
+    - from a reader with `ReadAt`, as a file's, it sends the checksum in a
+      trailer whose line it ends with `\n` before the CRLF
+      ([request-signature-streaming-unsigned-trailer.go:116-120](https://github.com/minio/minio-go/blob/v7.4.1/pkg/signer/request-signature-streaming-unsigned-trailer.go#L116-L120)),
+      and radosgw and rgw-go both refuse each part, 400 BadDigest in the form
+      it uses over HTTPS and 403 SignatureDoesNotMatch over HTTP. With that
+      `\n` removed and nothing else changed, each takes the parts and answers
+      the completion as it does from a stream.
   - Amazon's default is its user guide's: the table of checksum types for a
     multipart upload asks for `x-amz-checksum-algorithm` alone to have CRC32
     or CRC32C COMPOSITE, and for `x-amz-checksum-type` as well to have it
@@ -18312,9 +18325,15 @@ Every new entry adds its row to this table, in document order.
   FULL_OBJECT checksum where Amazon S3 has a composite.
 - **Releases:** v20.2.4 and main at 8274733cec9 (2026-12-23). Squid's
   radosgw ignores CreateMultipartUpload's algorithm and compares no value.
-- **rgw-go:** the same: `cksum.FlagsOf` (`internal/cksum/type.go`) is
-  `cksum_flags_of`, and rgw-go answered each request above as the radosgw
-  did.
+- **rgw-go:** differs: a completion of such an upload takes the composite, with
+  its part count or bare, as well as the full-object CRC (`takesComposite`,
+  `internal/driver/mp_cksum.go`; `docs/differences.md`, "A CRC32 or CRC32C
+  upload created without a checksum type completes with its composite too").
+  The upload is FULL_OBJECT all the same: `cksum.FlagsOf`
+  (`internal/cksum/type.go`) is `cksum_flags_of`.
+  The write-path gate (`test/integration/phase2_writepath_test.go`) holds
+  radosgw's half, its 400 to both forms, so a radosgw that takes the composite
+  fails it.
 - **Upstream:** another reporter's [#79572](https://tracker.ceph.com/issues/79572)
   (2026-08-18, before we met it), whose fix,
   [ceph/ceph#71127](https://github.com/ceph/ceph/pull/71127), is open and not in
@@ -43629,3 +43648,88 @@ Every new entry adds its row to this table, in document order.
   have filed nothing.
 - **Found:** plan task T-12, 2026-12-23, by schedules of several gateway requests
   on a Squid cluster.
+
+## radosgw reads the line feed minio-go writes before a trailer's CRLF as part of its value
+
+- **Kind:** defect of interoperability, on v19.2.7, v20.2.4 and main at
+  b2f7fff4efe (2026-12-23). An aws-chunked upload whose trailer line ends in
+  `\n\r\n`, as minio-go writes it, is refused: 403 SignatureDoesNotMatch on both
+  releases when its trailers are signed, and 400 BadDigest on v20.2.4 when
+  they are not. v19.2.7 stores the unsigned form, since it compares no
+  trailing checksum. Not security-relevant: a write is refused, and nothing is
+  stored. Reproduced on v19.2.7 and v20.2.4, 2026-12-23.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - The text of a trailer is everything from its name to the next CRLF
+    (`extract_helper`,
+    [rgw_auth_s3.cc:1474-1486](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L1474-L1486),
+    [rgw_auth_s3.cc:1429-1441](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L1429-L1441)),
+    split at its colons, so an LF before that CRLF ends up in the value
+    (`extract_trailing_headers`,
+    [rgw_auth_s3.cc:1504-1532](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L1504-L1532),
+    [rgw_auth_s3.cc:1459-1487](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L1459-L1487)).
+  - **Signed trailers.** The trailer signature is computed over the name, a
+    colon, the value and an LF (`get_canon_amz_hdrs`,
+    [rgw_auth_s3.cc:68-86](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L68-L86),
+    [rgw_auth_s3.cc:69-87](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L69-L87)),
+    so over two LFs, where the client signed one. The comparison fails
+    ([rgw_auth_s3.cc:1708-1712](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L1708-L1712),
+    [rgw_auth_s3.cc:1663-1667](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L1663-L1667)).
+  - **Unsigned trailers.** A Tentacle radosgw compares the value, LF and all,
+    with the checksum it computed
+    ([rgw_op.cc:4757-4790](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4757-L4790)).
+    A Squid one has no checksum to compare it with.
+  - **What minio-go sends.** v7.4.1 hashes `name:value\n`, and writes those
+    bytes and then `\r\n`
+    ([request-signature-streaming.go:260-281](https://github.com/minio/minio-go/blob/v7.4.1/pkg/signer/request-signature-streaming.go#L260-L281),
+    [request-signature-streaming-unsigned-trailer.go:112-120](https://github.com/minio/minio-go/blob/v7.4.1/pkg/signer/request-signature-streaming-unsigned-trailer.go#L112-L120)).
+    Captured from it, a ten-byte PutObject over HTTP ends in
+    `x-amz-checksum-crc32c:KAwGng==\n`, `\r\n` and its
+    `x-amz-trailer-signature`, and that signature is the one over
+    `x-amz-checksum-crc32c:KAwGng==\n`, with one LF.
+  - **Whose fault it is.** One LF belongs to the string to sign: Amazon's
+    published example gives its signature with one, not with none or two
+    ([request-signature-streaming_test.go:94-107](https://github.com/minio/minio-go/blob/v7.4.1/pkg/signer/request-signature-streaming_test.go#L94-L107)
+    copies it). On the wire, Amazon's own clients end the line in CRLF alone,
+    as its Java SDK's test writes that example
+    ([ChunkedEncodedInputStreamTest.java:271-274](https://github.com/aws/aws-sdk-java-v2/blob/2.41.0/core/http-auth-aws/src/test/java/software/amazon/awssdk/http/auth/aws/internal/signer/chunkedencoding/ChunkedEncodedInputStreamTest.java#L271-L274)).
+    MinIO's server and Garage take the line with the LF and without it
+    ([streaming-v4-unsigned.go:209-233](https://github.com/minio/minio/blob/RELEASE.2025-09-07T16-13-09Z/cmd/streaming-v4-unsigned.go#L209-L233),
+    [streaming-signature-v4.go:517-525](https://github.com/minio/minio/blob/RELEASE.2025-09-07T16-13-09Z/cmd/streaming-signature-v4.go#L517-L525);
+    [streaming.rs:282-286](https://github.com/deuxfleurs-org/garage/blob/v2.1.0/src/api/common/signature/streaming.rs#L282-L286)).
+    Amazon's page on trailers was not read, nor Amazon S3 asked, so whether
+    its grammar allows the LF is open (plan task WP-55).
+- **Reproduction:** minio-go v7.4.1 with `TrailingHeaders` against rooket
+  clusters, task WP-52, 2026-12-23. The multipart uploads are of 12 MiB in
+  three parts, from a reader with `ReadAt`, for CRC32C and for CRC32 alike. The
+  form it uses over HTTPS was sent in the clear.
+
+  | A PutObject or a part, as | v19.2.7 | v20.2.4 | rgw-go, on either |
+  |---|---|---|---|
+  | sent over HTTPS, unsigned trailer | 200 | 400 BadDigest | 400 BadDigest |
+  | the same without the LF | 200 | 200 | 200 |
+  | sent over HTTP, signed trailer | 403 SignatureDoesNotMatch | 403 SignatureDoesNotMatch | 403 SignatureDoesNotMatch |
+  | the same without the LF | 200 | 200 | 200 |
+
+- **Impact:** minio-go sends a trailer when `TrailingHeaders` is set, for the
+  parts of an upload whose reader has `ReadAt`, as a file's, and for a
+  PutObject whose caller names a checksum
+  ([api-put-object-streaming.go:49-51](https://github.com/minio/minio-go/blob/v7.4.1/api-put-object-streaming.go#L49-L51),
+  [api-put-object-streaming.go:189-209](https://github.com/minio/minio-go/blob/v7.4.1/api-put-object-streaming.go#L189-L209),
+  [api-put-object-streaming.go:756-757](https://github.com/minio/minio-go/blob/v7.4.1/api-put-object-streaming.go#L756-L757)).
+  A v20.2.4 radosgw stores none of those, and a v19.2.7 one those sent over
+  HTTPS alone. The parts of any other upload carry their checksum in a header
+  and are not affected.
+- **Releases:** v19.2.7, v20.2.4, v20.2.6 and main at b2f7fff4efe (2026-12-23).
+- **rgw-go:** the same on both releases: `chunkedReader.trailers`
+  (`internal/auth/chunked.go`) reads a line up to its CRLF. So on Squid it refuses the
+  unsigned form, which the radosgw beside it stores, since it compares the
+  checksum there. Plan task WP-55 has it drop the LF.
+- **Upstream:** no report found. A search on 2026-12-23 of the tracker's full
+  text for `aws-chunked`, `x-amz-trailer`, `x-amz-trailer-signature`,
+  `STREAMING-UNSIGNED-PAYLOAD-TRAILER`, `trailer`, `trailing checksum`,
+  `minio checksum` and `minio-go`, and of ceph/ceph's pull requests for the
+  like and `extract_trailing_headers` and `AWSv4ComplMulti`, found other
+  defects of the same code and not this one.
+  [#71183](https://tracker.ceph.com/issues/71183), the Go SDK's trailers, is
+  400 InvalidArgument at authorization, another cause. We have filed nothing.
+- **Found:** plan task WP-52, 2026-12-23, by running minio-go itself.

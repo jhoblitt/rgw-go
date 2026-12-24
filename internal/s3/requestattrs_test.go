@@ -51,6 +51,13 @@ var _ = Describe("requestAttrs", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(attrs).To(BeEmpty(), "rgw_op.h:2344-2357 at v20.2.4; v19.2.6 lists only the first three and the storage class")
 	})
+	It("stores the checksum type a creation names, an empty one too, which tells its completion that a type was named", func() {
+		for _, v := range []string{"FULL_OBJECT", "composite", ""} {
+			attrs, err := s3.RequestAttrsForTest(req(http.Header{"X-Amz-Checksum-Type": {v}}, nil), false)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(attrs).To(Equal(map[string][]byte{"user.rgw.x-amz-checksum-type": []byte(v + "\x00")}), "%q", v)
+		}
+	})
 	It("stores no name that asks for encryption", func() {
 		attrs, err := s3.RequestAttrsForTest(req(http.Header{
 			"X-Amz-Server-Side-Encryption": {"AES256"}, "X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id": {"k"},

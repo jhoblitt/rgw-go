@@ -19449,7 +19449,10 @@ does the following.
     own](ceph-upstream-bugs.md#radosgws-completemultipartupload-accepts-a-supplied-checksum-that-only-starts-with-its-own)").
     rgw-go accepts the armored value, which ends in `-<parts>` for a
     composite, or a composite's armor alone, the form radosgw's comment
-    accepts for minio's clients, and answers 400 BadDigest to any other.
+    accepts for minio's clients, and answers 400 BadDigest to any other. For
+    a CRC32 or CRC32C upload created without a checksum type it accepts the
+    composite in either form as well as the full-object CRC it combines (the
+    next entry).
   - radosgw compares no empty value, where rgw-go answers 400 BadDigest, and
     never reads `x-amz-checksum-crc64nvme`, so it stores a CRC64NVME
     upload's combination whatever value is supplied, where rgw-go compares
@@ -19461,6 +19464,46 @@ does the following.
   A Squid upload has no checksum type, so nothing is combined or compared
   on Squid ("Squid clusters get single-object and part checksums, not an
   upload's").
+- **A CRC32 or CRC32C upload created without a checksum type completes with
+  its composite too.** On Tentacle, a completion of an upload whose creation
+  sent `x-amz-checksum-algorithm: CRC32` or `CRC32C` and no
+  `x-amz-checksum-type` takes the full-object CRC of its parts, or their
+  composite, the CRC of the parts' CRCs, big-endian, concatenated in number
+  order, with its `-<parts>` or bare (`takesComposite`,
+  `internal/driver/mp_cksum.go`). Amazon S3 makes such an upload COMPOSITE
+  and completes it with its composite; both gateways make it FULL_OBJECT, and
+  a Tentacle radosgw answers the composite 400 BadDigest
+  (`docs/ceph-upstream-bugs.md`, "[radosgw refuses the composite of a CRC32 or
+  CRC32C upload created without a checksum
+  type](ceph-upstream-bugs.md#radosgw-refuses-the-composite-of-a-crc32-or-crc32c-upload-created-without-a-checksum-type)").
+  Either value checks every part, and whichever is sent the object stores the
+  full-object CRC.
+  - An upload whose creation named FULL_OBJECT takes the full-object CRC
+    alone, as on Amazon S3. Both creations store the same type and flags;
+    what tells them apart is `user.rgw.x-amz-checksum-type`, the attr in
+    which both gateways keep the header on the upload's meta object
+    ([rgw_op.h:2344-2404](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.h#L2344-L2404)),
+    so the same holds of an upload a radosgw began. A COMPOSITE upload takes
+    its composite alone, and a CRC64NVME one, which has no composite, its
+    full-object CRC alone.
+  - A completion's own `x-amz-checksum-type` is not read, as on a radosgw, so
+    a completion that types its composite COMPOSITE, as minio-go v7.4.1 does
+    ([checksum.go:645-658](https://github.com/minio/minio-go/blob/v7.4.1/checksum.go#L645-L658)),
+    is taken too.
+  - What Amazon S3 shows as COMPOSITE is still FULL_OBJECT here: the
+    creation's answer and ListParts say so, and the completion's answer and
+    every read show the full-object CRC, where Amazon S3 shows the composite.
+    A v20.2.4 radosgw names no type in the first two ("UploadPartCopy and
+    CreateMultipartUpload answer their checksums as Amazon S3 does", "ListParts
+    reports its upload's checksum algorithm and type"). In the last two it
+    agrees for an upload of two parts or more; one of a single part that it
+    completes it shows as COMPOSITE, with the full-object CRC bare in the
+    completion's answer and as `<crc>-1` on a read
+    (`docs/ceph-upstream-bugs.md`, "[radosgw reports a single-part CRC upload's
+    full-object checksum as
+    COMPOSITE](ceph-upstream-bugs.md#radosgw-reports-a-single-part-crc-uploads-full-object-checksum-as-composite)").
+  - An upload rgw-go began and a radosgw completes still answers its
+    composite 400 BadDigest.
 - **Writes answer a SHA512 checksum under AWS's name.** rgw-go names a
   checksum type as Amazon S3 does, and as ceph main does at 8aa24c51928:
   a PutObject or UploadPart whose checksum is SHA512 answers

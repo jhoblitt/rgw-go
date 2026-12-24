@@ -434,7 +434,7 @@ func (s *Store) completeLocked(ctx context.Context, up *op.Upload, ref mpRef, co
 			Tags: cur.Attrs[tags.Attr], OrigSize: cur.OrigSize(),
 		}, released, nil
 	}
-	sum, err := combineChecksums(s.uploadChecksum(ms.info), a.parts, up.SuppliedChecksum)
+	sum, err := combineChecksums(s.uploadChecksum(ms.info), ms.attrs, a.parts, up.SuppliedChecksum)
 	if err != nil {
 		return nil, false, fmt.Errorf("completing upload %s: %w", up.ID, err)
 	}
