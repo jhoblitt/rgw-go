@@ -117,9 +117,12 @@ safe because radosgw itself does not write them in a Rook cluster: the
 data and bucket-index logs are gated on the zone's `log_data` flag, which
 zone creation sets only when the zonegroup has more than one zone, and
 the metadata log is gated on being the metadata master with bucket
-metadata sync enabled. The replication subresource answers with the
-not-found error radosgw returns when no configuration exists, and rejects
-writes. Adding a second zone to a cluster served by rgw-go is unsupported.
+metadata sync enabled. On the replication subresource, rgw-go answers a GET
+with 404 ReplicationConfigurationNotFoundError, as Amazon S3 answers for a
+bucket without a configuration, where radosgw answers 200 with an empty
+document (docs/differences.md, "GetBucketReplication answers that a bucket
+has no replication"), and a PUT or a DELETE with 501 NotImplemented. Adding
+a second zone to a cluster served by rgw-go is unsupported.
 So rgw-go's lifecycle transition does not reproduce radosgw's choice to
 keep a transition out of the bucket-index log where every zone of the
 zonegroup runs lifecycle itself, `zonegroup_lc_check`
@@ -657,7 +660,16 @@ operator and the Ceph dashboard call.
   `security.s3`, `auth.keystone`, `protocols.swift`, and `zone`. Rook
   CephBucketTopic resources with Kafka or AMQP endpoints reconcile but
   receive no events from rgw-go.
-- The Ceph dashboard's bucket replication tab errors.
+- The Ceph dashboard shows no bucket's page, and so no replication tab. It
+  asks the S3 API for JSON
+  ([rest_client.py:347](https://github.com/ceph/ceph/blob/v19.2.7/src/pybind/mgr/dashboard/rest_client.py#L347),
+  [rest_client.py:347](https://github.com/ceph/ceph/blob/v20.2.4/src/pybind/mgr/dashboard/rest_client.py#L347)),
+  and rgw-go writes XML (docs/differences.md, "Every document is XML, and
+  every website error page HTML"), so the first S3 answer the page needs,
+  GetBucketVersioning's, already fails to parse
+  ([rgw.py:509-524](https://github.com/ceph/ceph/blob/v19.2.7/src/pybind/mgr/dashboard/controllers/rgw.py#L509-L524),
+  [rgw.py:623-638](https://github.com/ceph/ceph/blob/v20.2.4/src/pybind/mgr/dashboard/controllers/rgw.py#L623-L638)).
+  This is read from the dashboard's source, not run.
 - Large-bucket listing degrades until an operator reshards.
 - Objects given a Swift delete-at time before the switch are not expired
   by rgw-go; `radosgw-admin objects expire` does it on demand.

@@ -3830,8 +3830,9 @@ answers 501 NotImplemented, and radosgw has no such error: it answers 200 with a
 - **Layer:** s3, op. **Cluster:** no. **Security boundary:** no.
 - **Why.** The Ceph dashboard asks for it whenever it shows a bucket
   ([rgw.py:524](https://github.com/ceph/ceph/blob/v19.2.7/src/pybind/mgr/dashboard/controllers/rgw.py#L524), [rgw.py:638](https://github.com/ceph/ceph/blob/v20.2.4/src/pybind/mgr/dashboard/controllers/rgw.py#L638)), and any error but ReplicationConfigurationNotFoundError fails the
-  whole request ([rgw_client.py:1164-1169](https://github.com/ceph/ceph/blob/v19.2.7/src/pybind/mgr/dashboard/services/rgw_client.py#L1164-L1169), [rgw_client.py:1181-1186](https://github.com/ceph/ceph/blob/v20.2.4/src/pybind/mgr/dashboard/services/rgw_client.py#L1181-L1186)). By reading, no bucket's page
-  opens on rgw-go. That was not run on a dashboard.
+  whole request ([rgw_client.py:1164-1169](https://github.com/ceph/ceph/blob/v19.2.7/src/pybind/mgr/dashboard/services/rgw_client.py#L1164-L1169), [rgw_client.py:1181-1186](https://github.com/ceph/ceph/blob/v20.2.4/src/pybind/mgr/dashboard/services/rgw_client.py#L1181-L1186)). Corrected on 2026-12-24 by the
+  build: this alone opens no bucket's page. The dashboard asks the S3 API for JSON, and rgw-go writes XML, so the page fails
+  at an earlier request (`docs/exclusions.md`, "Costs accepted, collected"). By reading, not run on a dashboard.
 - **Behaviour,** on both releases: `GET /bucket?replication` is 404 ReplicationConfigurationNotFoundError, as AWS answers
   and as the dashboard takes for "none", for whoever `s3:GetReplicationConfiguration` lets read it. Anyone else is refused as
   for the other bucket subresources, and a missing bucket is NoSuchBucket.

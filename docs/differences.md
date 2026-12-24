@@ -5653,6 +5653,22 @@ v20.2.4 tags, rgw-go does the following.
   Content-Length](ceph-upstream-bugs.md#radosgw-sends-a-website-error-page-one-byte-past-its-content-length)").
   rgw-go sends the page alone, the bytes its Content-Length counts
   (`writeHTMLError`, `internal/s3/html.go`).
+- **GetBucketReplication answers that a bucket has no replication.** For a
+  bucket without a replication configuration radosgw answers 200 with a
+  `ReplicationConfiguration` that holds no rule, and for one whose record
+  holds a sync policy, the rules it makes of the policy's two S3 groups
+  ([rgw_rest_s3.cc:1420-1449](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L1420-L1449),
+  [rgw_rest_s3.cc:1523-1552](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L1523-L1552)).
+  rgw-go replicates nothing (docs/exclusions.md, "Multisite"), so it answers
+  both 404 ReplicationConfigurationNotFoundError (`internal/op/bucketreplication.go`),
+  [Amazon S3's error](https://docs.aws.amazon.com/AmazonS3/latest/API/ErrorResponses.html#ReplicationErrorCodeList)
+  for a bucket without a configuration, to whoever
+  `s3:GetReplicationConfiguration` lets read it. The checks before that are
+  radosgw's: a missing bucket is NoSuchBucket, and a requester neither the
+  bucket's ACL nor a policy admits gets AccessDenied.
+  PutBucketReplication and DeleteBucketReplication answer 501
+  NotImplemented. s3-tests' `test_get_bucket_replication_not_configured`
+  checks the answer.
 - **GetBucketEncryption writes BucketKeyEnabled as true.** radosgw writes
   a bucket key that is on as `True`, which botocore, and so boto3 and the
   AWS CLI, reads as false (docs/ceph-upstream-bugs.md, "[radosgw writes
@@ -7383,8 +7399,9 @@ does the following.
     any of them can write the bucket's policy, and so decide who may read the
     bucket.
   - **Bucket GET:** ListObjects; GetObjectLockConfiguration (`?object-lock`);
-    GetBucketEncryption (`?encryption`); in radosgw alone, GetBucketPolicy
-    (`?key&policy`). A listing's arguments are left out too, so a URL signed
+    GetBucketReplication (`?replication`); GetBucketEncryption
+    (`?encryption`); in radosgw alone, GetBucketPolicy (`?key&policy`). A
+    listing's arguments are left out too, so a URL signed
     to list one `prefix` lists the whole bucket.
   - **Bucket DELETE:** DeleteBucket; DeleteBucketEncryption (`?encryption`);
     in radosgw alone, DeleteBucketPolicy (`?key&policy`). A URL signed to
@@ -7404,9 +7421,9 @@ does the following.
   - A signature for PutPublicAccessBlock also serves
     PutObjectLockConfiguration.
   - One for GetPublicAccessBlock or GetBucketPolicyStatus also serves
-    GetObjectLockConfiguration.
-  - One for ListObjectVersions also serves GetObjectLockConfiguration and
-    GetBucketEncryption.
+    GetObjectLockConfiguration and GetBucketReplication.
+  - One for ListObjectVersions also serves GetObjectLockConfiguration,
+    GetBucketReplication and GetBucketEncryption.
   - One for DeleteBucketWebsite also serves DeleteBucketEncryption.
   - One for GetObjectTagging also serves the object's layout.
 

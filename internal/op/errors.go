@@ -169,6 +169,18 @@ var (
 // It is no row of the S3 table, so Errors leaves it out.
 var ErrMetadataNameTooLong = &Error{Code: "UnknownError", Status: 500, Errno: int(syscall.ENAMETOOLONG)}
 
+// ErrNoSuchReplication is Amazon S3's answer to GetBucketReplication for a
+// bucket without a replication configuration
+// (https://docs.aws.amazon.com/AmazonS3/latest/API/ErrorResponses.html#ReplicationErrorCodeList).
+// The message is the one moto's S3 sends
+// (https://github.com/getmoto/moto/blob/master/moto/s3/exceptions.py). No
+// radosgw has the error, so Errors leaves it out, and its errno is the
+// -ENOENT radosgw's ops return for a configuration a bucket lacks.
+var ErrNoSuchReplication = &Error{
+	Code: "ReplicationConfigurationNotFoundError", Status: 404,
+	Message: "The replication configuration was not found", Errno: int(syscall.ENOENT),
+}
+
 // ErrCompletionInProgress is the answer to a CompleteMultipartUpload whose
 // RGWCompleteMultipart lock cannot be taken, because another completion holds
 // it or because the upload's meta object is gone and no earlier completion

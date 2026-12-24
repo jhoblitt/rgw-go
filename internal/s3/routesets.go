@@ -26,6 +26,7 @@ func featureRoutes(env *op.Env, auth Authenticator) []routeSet {
 		publicAccessRoutes(env),
 		encryptionRoutes(env),
 		policyStatusRoutes(env),
+		replicationRoutes(env),
 		ownershipRoutes(env),
 		postObjectRoutes(env, auth),
 	)
