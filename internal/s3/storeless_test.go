@@ -1,12 +1,15 @@
 package s3_test
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -229,6 +232,7 @@ var paramCallers = []string{
 	"putObjectTags",
 	"putBucketVersioning",
 	"putPublicAccessBlock",
+	"putBucketOwnershipControls",
 	"PutBucketEncryption.Execute",
 	"PutBucketLifecycle.Execute",
 	"PutObjectLockConfiguration.Execute",
@@ -601,5 +605,124 @@ var _ = Describe("parseDelete", func() {
 		Expect(entries[0].IfMatch).To(HaveValue(Equal("e")))
 		Expect(entries[0].IfMatchSize).To(HaveValue(BeEquivalentTo(5)))
 		Expect(entries[0].IfMatchLastModified).To(Equal(writeMtime))
+	})
+})
+
+var _ = Describe("Handler", storeless.Spec, func() {
+	var h *s3.Handler
+	BeforeEach(func() { h = newHandler(nil, s3.AnonymousOnly{}, s3.Config{}) })
+
+	It("answers 400 for a NUL in the path before dispatch", func() {
+		rec := serveReq(h, http.MethodGet, "/plain/a%00b", nil)
+		Expect(rec.Code).To(Equal(400))
+		Expect(rec.Body.String()).To(ContainSubstring("<Code>InvalidRequest</Code>"))
+		Expect(rec.Body.String()).NotTo(ContainSubstring("<BucketName>"))
+	})
+	Describe("names the bucket in an error document only once postauth_init has run", func() {
+		It("an object subresource on a bucket, refused in get_handler", func() {
+			rec := serveReq(h, http.MethodGet, "/plain?partNumber=1", nil)
+			Expect(rec.Body.String()).To(ContainSubstring("<Code>MethodNotAllowed</Code>"))
+			Expect(rec.Body.String()).NotTo(ContainSubstring("<BucketName>"))
+		})
+	})
+	// The order radosgw reads a copy source in is handler_test.go's table's.
+	DescribeTable("refuses a copy source radosgw cannot parse where RGWHandler_REST_S3::init does",
+		func(method, target string, code int, errCode string, hdr ...string) {
+			rec := serveReq(h, method, target, nil, hdr...)
+			Expect(rec.Code).To(Equal(code), rec.Body.String())
+			Expect(rec.Body.String()).To(ContainSubstring("<Code>" + errCode + "</Code>"))
+		},
+		Entry("on any method and scope", http.MethodGet, "/plain/k", 400, "InvalidArgument", "x-amz-copy-source", "/src"),
+		Entry("with an empty key", http.MethodPut, "/plain/k", 400, "InvalidArgument", "x-amz-copy-source", "src/"),
+		Entry("before get_op's refusal of an unknown method", "PATCH", "/plain/k", 400, "InvalidArgument", "x-amz-copy-source", "/src"),
+		Entry("before get_op's refusal of a route without an op", http.MethodPut, "/plain?logging", 400, "InvalidArgument", "x-amz-copy-source", "/src"),
+		Entry("before authentication", http.MethodGet, "/plain/k", 400, "InvalidArgument",
+			"x-amz-copy-source", "/src", "Authorization", "AWS4-HMAC-SHA256 Credential=x"),
+		Entry("after get_handler's refusal of an object subresource on a bucket", http.MethodPut, "/plain?partNumber=1", 405, "MethodNotAllowed",
+			"x-amz-copy-source", "/src"),
+	)
+	Describe("route binding", func() {
+		route := func(context.Context, http.ResponseWriter, *op.Request) error { return nil }
+		It("refuses an entry whose scope never routes its name", func() {
+			Expect(func() {
+				s3.NewHandlerWithForTest(testEnv(nil), s3.AnonymousOnly{}, s3.Config{}, s3.UnitHandlersForTest{
+					Object: map[string]s3.HandlerFunc{"list_buckets": route},
+				})
+			}).To(PanicWith(ContainSubstring(`"list_buckets"`)))
+		})
+		It("refuses a multipart entry routed in more than one scope", func() {
+			Expect(func() {
+				s3.NewHandlerWithForTest(testEnv(nil), s3.AnonymousOnly{}, s3.Config{}, s3.UnitHandlersForTest{
+					Multipart: map[string]s3.HandlerFunc{"get_acls": route},
+				})
+			}).To(PanicWith(ContainSubstring(`"get_acls"`)))
+		})
+		It("refuses a scope and name bound twice", func() {
+			Expect(func() {
+				s3.NewHandlerWithForTest(testEnv(nil), s3.AnonymousOnly{}, s3.Config{}, s3.UnitHandlersForTest{
+					Object:    map[string]s3.HandlerFunc{"list_multipart": route},
+					Multipart: map[string]s3.HandlerFunc{"list_multipart": route},
+				})
+			}).To(PanicWith(ContainSubstring(`"list_multipart"`)))
+		})
+	})
+	Describe("the request id is on every line of a request that fails, once", func() {
+		It("refused before dispatch", func() {
+			buf := captureLogAt(slog.LevelDebug)
+			rec := serveReq(h, "PATCH", "/", nil)
+			recs := logRecords(buf)
+			Expect(recs).To(ContainElement(HaveKeyWithValue("msg", "request done")))
+			for _, r := range recs {
+				Expect(r).To(HaveKeyWithValue("request_id", exactHeader(rec.Header(), "x-amz-request-id")), "line %q", r["msg"])
+			}
+			Expect(strings.Count(buf.String(), `"request_id"`)).To(Equal(len(recs)), "one request_id a line")
+		})
+	})
+})
+
+var _ = Describe("response writer", func() {
+	It("sets a length the op names together with Accept-Ranges, as dump_content_length does", storeless.Spec, func() {
+		h := http.Header{}
+		s3.SetContentLength(h, 1024)
+		Expect(h).To(Equal(http.Header{"Content-Length": {"1024"}, "Accept-Ranges": {"bytes"}}))
+	})
+})
+
+// errReader fails every read with err.
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
+
+var _ = Describe("AnonymousOnly", func() {
+	It("authenticates an unsigned request as anonymous, its payload unsigned", func(ctx SpecContext) {
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/?versionId=x", errReader{errors.New("unread")})
+		res, err := s3.AnonymousOnly{}.Authenticate(ctx, req, op.PayloadSigned)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.Identity).To(Equal(op.Anonymous()))
+		Expect(res.PayloadSHA256).To(Equal("UNSIGNED-PAYLOAD"))
+		Expect(res.Body).To(BeNil(), "the request keeps its own body")
+		Expect(res.Route).To(Equal(op.RouteAnonymous), "an unset route would read nothing of the query")
+	})
+	It("refuses credentials however the query spells their names", func(ctx SpecContext) {
+		for _, target := range []string{"/?X-AMZ-CREDENTIAL=a", "/?awsaccesskeyid=a", "/?signature=a"} {
+			_, err := s3.AnonymousOnly{}.Authenticate(ctx, httptest.NewRequestWithContext(ctx, http.MethodGet, target, nil), 0)
+			Expect(err).To(MatchError(op.ErrNotImplemented), target)
+		}
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/", bytes.NewReader(nil))
+		req.Header.Set("Authorization", "")
+		_, err := s3.AnonymousOnly{}.Authenticate(ctx, req, 0)
+		Expect(err).To(MatchError(op.ErrNotImplemented), "an empty Authorization header")
+	})
+	It("refuses every browser upload's credentials, as does a function adapted to Authenticate", func(ctx SpecContext) {
+		creds := op.BrowserUploadCredentials{AccessKey: "AKALICE", Signature: "sig", Policy: "e30="}
+		res, err := s3.AnonymousOnly{}.AuthenticateBrowserUpload(ctx, creds)
+		Expect(err).To(MatchError(op.ErrNotImplemented), "AnonymousOnly")
+		Expect(res).To(BeNil(), "AnonymousOnly")
+		anon := s3.AuthenticatorFunc(func(context.Context, *http.Request, op.PayloadForms) (*op.AuthResult, error) {
+			return &op.AuthResult{Identity: op.Anonymous(), Route: op.RouteAnonymous}, nil
+		})
+		res, err = anon.AuthenticateBrowserUpload(ctx, creds)
+		Expect(err).To(MatchError(op.ErrNotImplemented), "AuthenticatorFunc")
+		Expect(res).To(BeNil(), "AuthenticatorFunc never answers its function's anonymous identity")
 	})
 })

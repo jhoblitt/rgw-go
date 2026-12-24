@@ -19,6 +19,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
@@ -57,6 +58,21 @@ func failRead(s testStore, rec *op.BucketRecord, key string) {
 	GinkgoHelper()
 	pool, ns, oid := ceph(s).Head(rec, meta.ObjKey{Name: key})
 	ceph(s).Site.FailNextRead(pool, ns, oid, syscall.EIO)
+}
+
+// setXattrs writes attrs to the head of rec's key past the gateway, which
+// stores no attr of no bytes.
+func setXattrs(s testStore, rec *op.BucketRecord, key meta.ObjKey, attrs map[string][]byte) {
+	GinkgoHelper()
+	if len(attrs) == 0 {
+		return // Ceph refuses a write of nothing
+	}
+	pool, ns, oid := ceph(s).Head(rec, key)
+	ceph(s).Site.Apply(pool, ns, oid, func(w *radosclient.WriteOp, _ denc.Release) {
+		for name, v := range attrs {
+			w.SetXattr(name, v)
+		}
+	})
 }
 
 // lcEntries are the entries of the lifecycle queue, which hold a bucket each.

@@ -7,9 +7,11 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -512,6 +514,18 @@ var (
 	}
 )
 
+// everyRoute has an entry for each authentication route, in its spec's words.
+func everyRoute() []TableEntry {
+	return []TableEntry{
+		Entry("on a route that is not known", op.RouteUnknown),
+		Entry("on the anonymous route", op.RouteAnonymous),
+		Entry("signed by a v2 header", op.RouteSigV2Header),
+		Entry("signed by a v2 query", op.RouteSigV2Query),
+		Entry("signed by a v4 header", op.RouteSigV4Header),
+		Entry("signed by a v4 query", op.RouteSigV4Query),
+	}
+}
+
 // queryCase is a CreateMultipartUpload whose query names an encryption.
 type queryCase struct {
 	name, query string
@@ -793,58 +807,53 @@ var _ = Describe("the encryption a PutObject or a CreateMultipartUpload asks for
 	// store in the clear what a header, the query or the default asked to have
 	// encrypted. It decides who asks by the names alone, not by the rows'
 	// answers.
-	It("never stores what was asked to be encrypted, and leaves nothing behind a refusal, for every row, place and route", func(ctx SpecContext) {
-		routes := []op.AuthRoute{
-			op.RouteUnknown, op.RouteAnonymous, op.RouteSigV2Header, op.RouteSigV2Query, op.RouteSigV4Header, op.RouteSigV4Query,
-		}
-		asks := func(names []string) bool {
-			for i := 0; i+1 < len(names); i += 2 {
-				name := strings.ToLower(names[i])
-				if names[i+1] != "" && (name == "x-amz-server-side-encryption" || name == "x-amz-server-side-encryption-aws-kms-key-id" ||
-					strings.HasPrefix(name, "x-amz-server-side-encryption-customer-")) {
-					return true
+	for _, a := range askingWrites {
+		DescribeTable("never stores what was asked to be encrypted, and leaves nothing behind a refusal, for a "+a.name+"'s every row and place", func(ctx SpecContext, route op.AuthRoute) {
+			asks := func(names []string) bool {
+				for i := 0; i+1 < len(names); i += 2 {
+					name := strings.ToLower(names[i])
+					if names[i+1] != "" && (name == "x-amz-server-side-encryption" || name == "x-amz-server-side-encryption-aws-kms-key-id" ||
+						strings.HasPrefix(name, "x-amz-server-side-encryption-customer-")) {
+						return true
+					}
 				}
+				return false
 			}
-			return false
-		}
-		defaultAsks := func(stored []byte) bool {
-			d := denc.NewDecoder(stored)
-			c := sse.DecodeBucketEncryptionConfig(d)
-			return stored != nil && (d.Err() != nil || c.Rule != nil && (c.Rule.Apply.SSEAlgorithm != "" || c.Rule.Apply.KMSMasterKeyID != ""))
-		}
-		var refused, kept atomic.Int64
-		rel := cephlink.Release()
-		var rows []cryptRow
-		for _, c := range allCryptCases() {
-			for _, a := range askingWrites {
-				for _, route := range routes {
-					for _, inQuery := range []bool{false, true} {
-						for _, origin := range transports {
-							hdr, query := c.hdr, ""
-							if inQuery {
-								hdr, query = nil, queryNames(c.hdr, strings.ToLower)
-							}
-							rows = append(rows, cryptRow{c.stored, func(w *writeWorld) *httptest.ResponseRecorder {
-								rec := a.send(w, route, w.alice, origin, query, hdr...)
-								why := fmt.Sprintf("release %d, %s, %s, route %d, in the query %t, %s: %s", rel, c.name, a.name, route, inQuery, origin, rec.Body.String())
-								if rec.Code >= 300 {
-									refused.Add(1)
-									expectBucketUntouched(ctx, w, why)
-									return rec
-								}
-								kept.Add(1)
-								Expect(asks(c.hdr) || defaultAsks(c.stored)).To(BeFalse(), why)
-								return rec
-							}})
+			defaultAsks := func(stored []byte) bool {
+				d := denc.NewDecoder(stored)
+				c := sse.DecodeBucketEncryptionConfig(d)
+				return stored != nil && (d.Err() != nil || c.Rule != nil && (c.Rule.Apply.SSEAlgorithm != "" || c.Rule.Apply.KMSMasterKeyID != ""))
+			}
+			var refused, kept atomic.Int64
+			rel := cephlink.Release()
+			var rows []cryptRow
+			for _, c := range allCryptCases() {
+				for _, inQuery := range []bool{false, true} {
+					for _, origin := range transports {
+						hdr, query := c.hdr, ""
+						if inQuery {
+							hdr, query = nil, queryNames(c.hdr, strings.ToLower)
 						}
+						rows = append(rows, cryptRow{c.stored, func(w *writeWorld) *httptest.ResponseRecorder {
+							rec := a.send(w, route, w.alice, origin, query, hdr...)
+							why := fmt.Sprintf("release %d, %s, %s, route %d, in the query %t, %s: %s", rel, c.name, a.name, route, inQuery, origin, rec.Body.String())
+							if rec.Code >= 300 {
+								refused.Add(1)
+								expectBucketUntouched(ctx, w, why)
+								return rec
+							}
+							kept.Add(1)
+							Expect(asks(c.hdr) || defaultAsks(c.stored)).To(BeFalse(), why)
+							return rec
+						}})
 					}
 				}
 			}
-		}
-		serveCryptRows(ctx, cryptWorlds, rows)
-		Expect(refused.Load()).To(BeNumerically(">", 1000), "the rows were sent")
-		Expect(kept.Load()).To(BeNumerically(">", 100), "and not all refused")
-	})
+			serveCryptRows(ctx, cryptWorlds, rows)
+			Expect(refused.Load()).To(BeNumerically(">", 200), "the rows were sent")
+			Expect(kept.Load()).To(BeNumerically(">", 20), "and not all refused")
+		}, everyRoute())
+	}
 
 	Describe("to a bucket policy", func() {
 		deny := func(condition string) []byte {
@@ -1043,9 +1052,9 @@ var (
 // A completion takes neither its bucket's default nor get_encryption_defaults'
 // refusals, so its 501 for a name with a value is its own.
 var _ = Describe("a CompleteMultipartUpload that names an encryption a PutObject would be answered 400 for", cephtest.CheckCluster, func() {
-	It("is 501 with the upload and its part kept, whatever the bucket's default", func(ctx SpecContext) {
-		rel := cephlink.Release()
-		for dflt, stored := range completionDefaults {
+	for _, dflt := range slices.Sorted(maps.Keys(completionDefaults)) {
+		It("is 501 with the upload and its part kept, whatever the bucket's default: "+dflt, func(ctx SpecContext) {
+			rel, stored := cephlink.Release(), completionDefaults[dflt]
 			for name, hdr := range completionNames {
 				for _, inQuery := range []bool{false, true} {
 					w := newWriteWorld(ctx, rel)
@@ -1062,8 +1071,8 @@ var _ = Describe("a CompleteMultipartUpload that names an encryption a PutObject
 					expectNotCompleted(ctx, w, id, rel)
 				}
 			}
-		}
-	})
+		})
+	}
 
 	It("is 403 under a Null Deny without the header, whose key no default fills, and 501 with it", func(ctx SpecContext) {
 		rel := cephlink.Release()

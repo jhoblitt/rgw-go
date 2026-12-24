@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -13,6 +15,8 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // sseCObject stores in a world of release rel the object small as a
@@ -38,7 +42,7 @@ func sseCReads(h *s3.Handler, hdr ...string) []*httptest.ResponseRecorder {
 	}
 }
 
-var _ = Describe("the SSE-C algorithm header of a read", func() {
+var _ = Describe("the SSE-C algorithm header of a read", cephtest.CheckCluster, func() {
 	// rgw_s3_prepare_decrypt reads the header as beast files it, present
 	// when the request sent it, empty or not: an absent one is EINVAL, 400
 	// InvalidArgument; anything but AES256, an empty value included, is 400
@@ -46,13 +50,12 @@ var _ = Describe("the SSE-C algorithm header of a read", func() {
 	// so its status alone is checked.
 	DescribeTable("is answered as rgw_s3_prepare_decrypt answers it, per release, for GET, HEAD and GetObjectAttributes",
 		func(ctx SpecContext, hdr []string, status int, code string) {
-			for _, rel := range sseReleases {
-				_, h := sseCObject(ctx, rel)
-				for i, rec := range sseCReads(h, hdr...) {
-					Expect(rec.Code).To(Equal(status), "release %d, read %d: %s", rel, i, rec.Body.String())
-					if i != 1 {
-						Expect(rec.Body.String()).To(ContainSubstring("<Code>"+code+"</Code>"), "release %d, read %d", rel, i)
-					}
+			rel := cephlink.Release()
+			_, h := sseCObject(ctx, rel)
+			for i, rec := range sseCReads(h, hdr...) {
+				Expect(rec.Code).To(Equal(status), "release %d, read %d: %s", rel, i, rec.Body.String())
+				if i != 1 {
+					Expect(rec.Body.String()).To(ContainSubstring("<Code>"+code+"</Code>"), "release %d, read %d", rel, i)
 				}
 			}
 		},
@@ -68,24 +71,23 @@ var _ = Describe("the SSE-C algorithm header of a read", func() {
 	)
 
 	It("is read only for an object of mode SSE-C, so an object without a crypt mode is served and an SSE-KMS object answers its own refusal", func(ctx SpecContext) {
-		for _, rel := range sseReleases {
-			w := newReadWorld(ctx, rel)
-			h := w.handler(w.env(nil), w.alice)
-			for i, rec := range sseCReads(h, sseCAlgorithmHeader, "") {
-				Expect(rec.Code).To(Equal(200), "release %d, read %d, no crypt mode: %s", rel, i, rec.Body.String())
-			}
-			w.setAttrs(ctx, "small", map[string][]byte{meta.AttrCryptMode: []byte("SSE-KMS"), meta.AttrCryptKeyID: []byte("kid")})
-			for i, rec := range sseCReads(h, sseCAlgorithmHeader, "") {
-				Expect(rec.Code).To(Equal(400), "release %d, read %d, SSE-KMS", rel, i)
-				if i != 1 {
-					Expect(rec.Body.String()).To(ContainSubstring("Failed to retrieve the actual key, kms-keyid: kid"), "release %d, read %d", rel, i)
-				}
+		rel := cephlink.Release()
+		w := newReadWorld(ctx, rel)
+		h := w.handler(w.env(nil), w.alice)
+		for i, rec := range sseCReads(h, sseCAlgorithmHeader, "") {
+			Expect(rec.Code).To(Equal(200), "release %d, read %d, no crypt mode: %s", rel, i, rec.Body.String())
+		}
+		w.setAttrs(ctx, "small", map[string][]byte{meta.AttrCryptMode: []byte("SSE-KMS"), meta.AttrCryptKeyID: []byte("kid")})
+		for i, rec := range sseCReads(h, sseCAlgorithmHeader, "") {
+			Expect(rec.Code).To(Equal(400), "release %d, read %d, SSE-KMS", rel, i)
+			if i != 1 {
+				Expect(rec.Body.String()).To(ContainSubstring("Failed to retrieve the actual key, kms-keyid: kid"), "release %d, read %d", rel, i)
 			}
 		}
 	})
 
 	It("reaches the op from the wire as a header present with no value, which net/http keeps", func(ctx SpecContext) {
-		_, h := sseCObject(ctx, denc.Tentacle)
+		_, h := sseCObject(ctx, cephlink.Release())
 		srv := httptest.NewTLSServer(h)
 		DeferCleanup(srv.Close)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/plain/small", nil)

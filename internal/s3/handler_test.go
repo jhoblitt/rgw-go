@@ -1,89 +1,42 @@
+//go:build integration
+
 package s3_test
 
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"encoding/xml"
-	"errors"
 	"fmt"
 	"io"
-	"log"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/s3"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 	"github.com/jhoblitt/rgw-go/internal/xmltext"
 )
 
-// captureLog is captureLogAt at slog's default level, info.
-func captureLog() *bytes.Buffer { return captureLogAt(slog.LevelInfo) }
-
-// captureLogAt sends slog's default logger at level to a buffer as JSON until
-// the spec ends, through the request-id handler the binary installs.
-// slog.SetDefault also points the log package at the new handler, and
-// restoring the old default leaves it there, so log's writer and flags are
-// restored too.
-func captureLogAt(level slog.Level) *bytes.Buffer {
-	var buf bytes.Buffer
-	oldLogger, oldWriter, oldFlags := slog.Default(), log.Writer(), log.Flags()
-	slog.SetDefault(slog.New(op.NewLogHandler(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: level}))))
-	DeferCleanup(func() {
-		slog.SetDefault(oldLogger)
-		log.SetOutput(oldWriter)
-		log.SetFlags(oldFlags)
-	})
-	return &buf
-}
-
-// logRecords decodes the JSON lines captureLog collected.
-func logRecords(buf *bytes.Buffer) []map[string]any {
-	var recs []map[string]any
-	for line := range strings.SplitSeq(strings.TrimSpace(buf.String()), "\n") {
-		if line == "" {
-			continue
-		}
-		var rec map[string]any
-		Expect(json.Unmarshal([]byte(line), &rec)).To(Succeed())
-		recs = append(recs, rec)
-	}
-	return recs
-}
-
-// ok is a route that answers 200 and records the request it served.
-func ok(seen **op.Request) s3.HandlerFunc {
-	return func(_ context.Context, w http.ResponseWriter, r *op.Request) error {
-		*seen = r
-		w.WriteHeader(http.StatusOK)
-		return nil
-	}
-}
-
-var _ = Describe("Handler", func() {
+var _ = Describe("Handler", cephtest.CheckCluster, func() {
 	var (
 		store testStore
 		h     *s3.Handler
 	)
-	BeforeEach(func() {
-		if storeless.Current() {
-			store = nil
-		} else {
-			store = memstore.New(memstore.Config{})
-		}
+	BeforeEach(func(ctx SpecContext) {
+		store = newStore(ctx, storeConfig{Release: cephlink.Release()})
 		h = newHandler(store, s3.AnonymousOnly{}, s3.Config{})
 	})
 	get := func(target string, hdr ...string) *httptest.ResponseRecorder {
@@ -129,12 +82,6 @@ var _ = Describe("Handler", func() {
 		Expect(rec.Body.String()).To(ContainSubstring("<Code>MethodNotAllowed</Code>"))
 		Expect(rec.Body.String()).NotTo(ContainSubstring("<BucketName>"), "no bucket in a service-scope error")
 	})
-	It("answers 400 for a NUL in the path before dispatch", storeless.Spec, func() {
-		rec := get("/plain/a%00b")
-		Expect(rec.Code).To(Equal(400))
-		Expect(rec.Body.String()).To(ContainSubstring("<Code>InvalidRequest</Code>"))
-		Expect(rec.Body.String()).NotTo(ContainSubstring("<BucketName>"))
-	})
 	DescribeTable("never serves a signed request as anonymous",
 		func(target string, hdr ...string) {
 			rec := get(target, hdr...)
@@ -158,8 +105,11 @@ var _ = Describe("Handler", func() {
 		env := testEnv(store)
 		env.Metrics = m
 		slow := s3.NewHandler(env, s3.AnonymousOnly{}, testConfig(s3.Config{MaxConcurrent: 1}))
+		var served atomic.Int32
 		slow.Register("list_buckets", func(_ context.Context, w http.ResponseWriter, _ *op.Request) error {
-			<-release
+			if served.Add(1) == 1 { // a second, which the cap should refuse, does not wait
+				<-release
+			}
 			w.WriteHeader(200)
 			return nil
 		})
@@ -216,8 +166,7 @@ var _ = Describe("Handler", func() {
 			}
 			Expect(rec.Body.String()).NotTo(ContainSubstring("<BucketName>"))
 		},
-		Entry("a route without an op, refused in get_op", http.MethodPut, "/plain?logging", "<Code>MethodNotAllowed</Code>"),
-		Entry("an object subresource on a bucket, refused in get_handler", storeless.Spec, http.MethodGet, "/plain?partNumber=1", "<Code>MethodNotAllowed</Code>"),
+		Entry("a route without an op, refused in get_op", cephtest.On(denc.Squid), http.MethodPut, "/plain?logging", "<Code>MethodNotAllowed</Code>"),
 		Entry("a bucket token with nothing after its colon, never the unsplit token", http.MethodGet, "/t1:", "<Code>InvalidBucketName</Code>"),
 		Entry("a bad tenant, after the bucket is named", http.MethodGet, "/bad-t:plain", "<BucketName>plain</BucketName>"),
 		Entry("an overlong object name, after the bucket is named", http.MethodGet, "/plain/"+strings.Repeat("k", 1025), "<BucketName>plain</BucketName>"),
@@ -233,14 +182,6 @@ var _ = Describe("Handler", func() {
 			Expect(rec.Code).To(Equal(code), rec.Body.String())
 			Expect(rec.Body.String()).To(ContainSubstring("<Code>" + errCode + "</Code>"))
 		},
-		Entry("on any method and scope", storeless.Spec, http.MethodGet, "/plain/k", 400, "InvalidArgument", "x-amz-copy-source", "/src"),
-		Entry("with an empty key", storeless.Spec, http.MethodPut, "/plain/k", 400, "InvalidArgument", "x-amz-copy-source", "src/"),
-		Entry("before get_op's refusal of an unknown method", storeless.Spec, "PATCH", "/plain/k", 400, "InvalidArgument", "x-amz-copy-source", "/src"),
-		Entry("before get_op's refusal of a route without an op", storeless.Spec, http.MethodPut, "/plain?logging", 400, "InvalidArgument", "x-amz-copy-source", "/src"),
-		Entry("before authentication", storeless.Spec, http.MethodGet, "/plain/k", 400, "InvalidArgument",
-			"x-amz-copy-source", "/src", "Authorization", "AWS4-HMAC-SHA256 Credential=x"),
-		Entry("after get_handler's refusal of an object subresource on a bucket", storeless.Spec, http.MethodPut, "/plain?partNumber=1", 405, "MethodNotAllowed",
-			"x-amz-copy-source", "/src"),
 		Entry("not with x-amz-copy-source-range, which init leaves unparsed", http.MethodPut, "/plain/k", 501, "NotImplemented",
 			"x-amz-copy-source", "/src", "x-amz-copy-source-range", "bytes=0-1"),
 	)
@@ -274,20 +215,20 @@ var _ = Describe("Handler", func() {
 	// so the authenticator sees the dispatched op's payload forms at the
 	// cluster's release.
 	DescribeTable("hands the authenticator the dispatched route's payload forms",
-		func(rel denc.Release, method, target string, want op.PayloadForms) {
+		func(ctx SpecContext, rel denc.Release, method, target string, want op.PayloadForms) {
 			var got op.PayloadForms
 			as := s3.AuthenticatorFunc(func(_ context.Context, _ *http.Request, payloads op.PayloadForms) (*op.AuthResult, error) {
 				got = payloads
 				return &op.AuthResult{Identity: op.Anonymous(), PayloadSHA256: "UNSIGNED-PAYLOAD"}, nil
 			})
-			rs := memstore.New(memstore.Config{Release: rel})
+			rs := newStore(ctx, storeConfig{Release: rel})
 			serveReq(newHandler(rs, as, s3.Config{}), method, target, nil)
 			Expect(got).To(Equal(want))
 		},
-		Entry("PUT object", denc.Squid, "PUT", "/plain/k", op.PayloadSigned|op.PayloadChunked),
-		Entry("GET ?location", denc.Squid, "GET", "/plain?location", op.PayloadForms(0)),
-		Entry("GET ?logging on Squid", denc.Squid, "GET", "/plain?logging", op.PayloadForms(0)),
-		Entry("GET ?logging on Tentacle", denc.Tentacle, "GET", "/plain?logging", op.PayloadSigned),
+		Entry("PUT object", cephtest.On(denc.Squid), denc.Squid, "PUT", "/plain/k", op.PayloadSigned|op.PayloadChunked),
+		Entry("GET ?location", cephtest.On(denc.Squid), denc.Squid, "GET", "/plain?location", op.PayloadForms(0)),
+		Entry("GET ?logging on Squid", cephtest.On(denc.Squid), denc.Squid, "GET", "/plain?logging", op.PayloadForms(0)),
+		Entry("GET ?logging on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "GET", "/plain?logging", op.PayloadSigned),
 	)
 	Describe("the request body", func() {
 		It("is the authenticator's body when it returns one, counted on put_obj as the op reads it", func() {
@@ -407,28 +348,6 @@ var _ = Describe("Handler", func() {
 			Expect(get("/plain?uploads").Code).To(Equal(200))
 			Expect(get("/plain/k?uploadId=u").Code).To(Equal(200))
 			Expect(calls).To(Equal([]string{"uploads", "parts"}))
-		})
-		It("refuses an entry whose scope never routes its name", storeless.Spec, func() {
-			Expect(func() {
-				s3.NewHandlerWithForTest(testEnv(store), s3.AnonymousOnly{}, s3.Config{}, s3.UnitHandlersForTest{
-					Object: map[string]s3.HandlerFunc{"list_buckets": route("x")},
-				})
-			}).To(PanicWith(ContainSubstring(`"list_buckets"`)))
-		})
-		It("refuses a multipart entry routed in more than one scope", storeless.Spec, func() {
-			Expect(func() {
-				s3.NewHandlerWithForTest(testEnv(store), s3.AnonymousOnly{}, s3.Config{}, s3.UnitHandlersForTest{
-					Multipart: map[string]s3.HandlerFunc{"get_acls": route("x")},
-				})
-			}).To(PanicWith(ContainSubstring(`"get_acls"`)))
-		})
-		It("refuses a scope and name bound twice", storeless.Spec, func() {
-			Expect(func() {
-				s3.NewHandlerWithForTest(testEnv(store), s3.AnonymousOnly{}, s3.Config{}, s3.UnitHandlersForTest{
-					Object:    map[string]s3.HandlerFunc{"list_multipart": route("x")},
-					Multipart: map[string]s3.HandlerFunc{"list_multipart": route("y")},
-				})
-			}).To(PanicWith(ContainSubstring(`"list_multipart"`)))
 		})
 		It("registers a name under every scope that routes it, replacing what is there", func() {
 			h.Register("get_acls", route("both"))
@@ -691,7 +610,6 @@ var _ = Describe("Handler", func() {
 				}
 				Expect(strings.Count(buf.String(), `"request_id"`)).To(Equal(len(recs)), "one request_id a line")
 			},
-			Entry("refused before dispatch", storeless.Spec, nil, "PATCH", "request done"),
 			Entry("a route's InternalError", s3.HandlerFunc(func(context.Context, http.ResponseWriter, *op.Request) error {
 				return fmt.Errorf("%w: rados: timed out", op.ErrInternalError)
 			}), http.MethodGet, "request failed"),
@@ -823,7 +741,7 @@ var _ = Describe("Handler", func() {
 				BytesSent: uint64(rec.Body.Len()), Ops: 1, SuccessfulOps: 1,
 			}}))
 		})
-		It("logs a refused request as LogUsage decides", func() {
+		It("logs a refused request as LogUsage decides", func(ctx SpecContext) {
 			alice := store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "alice"}, Suspended: 1, OpMask: op.OpTypeAll})
 			h = newHandler(store, authAs(alice), s3.Config{})
 			rec := get("/")
@@ -832,7 +750,7 @@ var _ = Describe("Handler", func() {
 				Owner: meta.UserOwner(alice.Info.UserID), Time: time.Unix(0x68d7a1b2, 0), Category: "list_buckets",
 				BytesSent: uint64(rec.Body.Len()), Ops: 1,
 			}}), "rgw_log_op runs in process_request's tail for a refused request too")
-			store = memstore.New(memstore.Config{})
+			store = newStore(ctx, storeConfig{Release: cephlink.Release()})
 			h = newHandler(store, s3.AnonymousOnly{}, s3.Config{})
 			Expect(serveReq(h, http.MethodPost, "/", nil).Code).To(Equal(405))
 			Expect(store.Usage()).To(BeEmpty(), "no identity, so radosgw's flush drops the entry")
@@ -858,14 +776,10 @@ func (b *countingBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-var _ = Describe("response writer", func() {
+var _ = Describe("response writer", cephtest.CheckCluster, func() {
 	var store testStore
-	BeforeEach(func() {
-		if storeless.Current() {
-			store = nil
-		} else {
-			store = memstore.New(memstore.Config{})
-		}
+	BeforeEach(func(ctx SpecContext) {
+		store = newStore(ctx, storeConfig{Release: cephlink.Release()})
 	})
 	serve := func(fn s3.HandlerFunc) *httptest.ResponseRecorder {
 		h := newHandler(store, s3.AnonymousOnly{}, s3.Config{})
@@ -881,11 +795,6 @@ var _ = Describe("response writer", func() {
 		})
 		Expect(rec.Header().Get("Content-Length")).To(Equal("2"))
 		Expect(rec.Header()).NotTo(HaveKey("Accept-Ranges"), "only dump_content_length adds it, rgw_rest.cc:388-397")
-	})
-	It("sets a length the op names together with Accept-Ranges, as dump_content_length does", storeless.Spec, func() {
-		h := http.Header{}
-		s3.SetContentLength(h, 1024)
-		Expect(h).To(Equal(http.Header{"Content-Length": {"1024"}, "Accept-Ranges": {"bytes"}}))
 	})
 	It("renders a WriteXML success with its length, no Accept-Ranges and the formatter's escaping", func() {
 		type result struct {
@@ -1003,44 +912,5 @@ var _ = Describe("response writer", func() {
 			Expect(resp.Header.Get("Content-Length")).To(Equal("0"))
 			Expect(resp.Header.Get("Accept-Ranges")).To(BeEmpty())
 		})
-	})
-})
-
-// errReader fails every read with err.
-type errReader struct{ err error }
-
-func (e errReader) Read([]byte) (int, error) { return 0, e.err }
-
-var _ = Describe("AnonymousOnly", func() {
-	It("authenticates an unsigned request as anonymous, its payload unsigned", func(ctx SpecContext) {
-		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/?versionId=x", errReader{errors.New("unread")})
-		res, err := s3.AnonymousOnly{}.Authenticate(ctx, req, op.PayloadSigned)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(res.Identity).To(Equal(op.Anonymous()))
-		Expect(res.PayloadSHA256).To(Equal("UNSIGNED-PAYLOAD"))
-		Expect(res.Body).To(BeNil(), "the request keeps its own body")
-		Expect(res.Route).To(Equal(op.RouteAnonymous), "an unset route would read nothing of the query")
-	})
-	It("refuses credentials however the query spells their names", func(ctx SpecContext) {
-		for _, target := range []string{"/?X-AMZ-CREDENTIAL=a", "/?awsaccesskeyid=a", "/?signature=a"} {
-			_, err := s3.AnonymousOnly{}.Authenticate(ctx, httptest.NewRequestWithContext(ctx, http.MethodGet, target, nil), 0)
-			Expect(err).To(MatchError(op.ErrNotImplemented), target)
-		}
-		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/", bytes.NewReader(nil))
-		req.Header.Set("Authorization", "")
-		_, err := s3.AnonymousOnly{}.Authenticate(ctx, req, 0)
-		Expect(err).To(MatchError(op.ErrNotImplemented), "an empty Authorization header")
-	})
-	It("refuses every browser upload's credentials, as does a function adapted to Authenticate", func(ctx SpecContext) {
-		creds := op.BrowserUploadCredentials{AccessKey: "AKALICE", Signature: "sig", Policy: "e30="}
-		res, err := s3.AnonymousOnly{}.AuthenticateBrowserUpload(ctx, creds)
-		Expect(err).To(MatchError(op.ErrNotImplemented), "AnonymousOnly")
-		Expect(res).To(BeNil(), "AnonymousOnly")
-		anon := s3.AuthenticatorFunc(func(context.Context, *http.Request, op.PayloadForms) (*op.AuthResult, error) {
-			return &op.AuthResult{Identity: op.Anonymous(), Route: op.RouteAnonymous}, nil
-		})
-		res, err = anon.AuthenticateBrowserUpload(ctx, creds)
-		Expect(err).To(MatchError(op.ErrNotImplemented), "AuthenticatorFunc")
-		Expect(res).To(BeNil(), "AuthenticatorFunc never answers its function's anonymous identity")
 	})
 })

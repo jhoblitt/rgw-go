@@ -6,8 +6,11 @@ import (
 	"crypto/md5" //nolint:gosec // an S3 ETag and the name of an SSE-C key are MD5s
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/xml"
 	"io"
+	"log"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -370,3 +373,50 @@ func encodePublicAccess(b acl.PublicAccessBlock) []byte {
 	b.Encode(e, denc.Squid)
 	return e.Bytes()
 }
+
+// captureLog is captureLogAt at slog's default level, info.
+func captureLog() *bytes.Buffer { return captureLogAt(slog.LevelInfo) }
+
+// captureLogAt sends slog's default logger at level to a buffer as JSON until
+// the spec ends, through the request-id handler the binary installs.
+// slog.SetDefault also points the log package at the new handler, and
+// restoring the old default leaves it there, so log's writer and flags are
+// restored too.
+func captureLogAt(level slog.Level) *bytes.Buffer {
+	var buf bytes.Buffer
+	oldLogger, oldWriter, oldFlags := slog.Default(), log.Writer(), log.Flags()
+	slog.SetDefault(slog.New(op.NewLogHandler(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: level}))))
+	DeferCleanup(func() {
+		slog.SetDefault(oldLogger)
+		log.SetOutput(oldWriter)
+		log.SetFlags(oldFlags)
+	})
+	return &buf
+}
+
+// logRecords decodes the JSON lines captureLog collected.
+func logRecords(buf *bytes.Buffer) []map[string]any {
+	var recs []map[string]any
+	for line := range strings.SplitSeq(strings.TrimSpace(buf.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec map[string]any
+		Expect(json.Unmarshal([]byte(line), &rec)).To(Succeed())
+		recs = append(recs, rec)
+	}
+	return recs
+}
+
+// ok is a route that answers 200 and records the request it served.
+func ok(seen **op.Request) s3.HandlerFunc {
+	return func(_ context.Context, w http.ResponseWriter, r *op.Request) error {
+		*seen = r
+		w.WriteHeader(http.StatusOK)
+		return nil
+	}
+}
+
+// unverifiedKey is the id of alice's access key in the specs of an identity
+// granted on its key's id alone.
+const unverifiedKey = "AKALICE"

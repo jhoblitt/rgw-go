@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -9,10 +11,11 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/objectlock"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 	"github.com/jhoblitt/rgw-go/internal/testutil/locktest"
 )
 
@@ -98,9 +101,9 @@ func (w *writeWorld) versionsOf(ctx context.Context, key string) []meta.ObjKey {
 	return keys
 }
 
-var _ = Describe("the object-lock headers of a write", func() {
+var _ = Describe("the object-lock headers of a write", cephtest.CheckCluster, func() {
 	var w *writeWorld
-	BeforeEach(func(ctx SpecContext) { w = newWriteWorld(ctx, denc.Squid) })
+	BeforeEach(func(ctx SpecContext) { w = newWriteWorld(ctx, cephlink.Release()) })
 	copyFrom := func(src string, hdr ...string) []string { return append([]string{"X-Amz-Copy-Source", src}, hdr...) }
 
 	Describe("PutObject", func() {

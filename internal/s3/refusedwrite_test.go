@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -15,10 +17,11 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // storeReads records every store read a request makes through the stores
@@ -167,7 +170,7 @@ var copyHeaders = withSets(partCopyHeaders, map[string][]string{
 	"stored-acl": storedStateHeaders(),
 })
 
-var _ = Describe("what the answer to a write the destination refuses reveals of its stored state", func() {
+var _ = Describe("what the answer to a write the destination refuses reveals of its stored state", cephtest.CheckCluster, func() {
 	var (
 		w     *writeWorld
 		carol *op.UserRecord
@@ -175,7 +178,7 @@ var _ = Describe("what the answer to a write the destination refuses reveals of 
 		id    string
 	)
 	BeforeEach(func(ctx SpecContext) {
-		w = newWriteWorld(ctx, denc.Squid)
+		w = newWriteWorld(ctx, cephlink.Release())
 		// carol may write plain by its ACL, but her op mask holds only read.
 		carol = w.store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "carol"}, DisplayName: "Carol", OpMask: op.OpTypeRead})
 		p := acl.DefaultPolicy(meta.UserOwner(w.alice.Info.UserID), "Alice")
@@ -318,7 +321,7 @@ var _ = Describe("what the answer to a write the destination refuses reveals of 
 	})
 })
 
-var _ = Describe("what a copy onto itself reveals to a requester the destination authorizes", func() {
+var _ = Describe("what a copy onto itself reveals to a requester the destination authorizes", cephtest.CheckCluster, func() {
 	// The residual of the order the specs above pin: bob may write plain but
 	// cannot read src. radosgw answers the same way. RGWCopyObj::verify_permission
 	// reads the source's head and calls check_storage_class before the source's
@@ -330,7 +333,7 @@ var _ = Describe("what a copy onto itself reveals to a requester the destination
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_s3.cc#L3553-L3564 at v19.2.6,
 	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3833-L3844 at v20.2.4).
 	It("answers 400 for an object that exists in the class asked for and 403 for one that does not exist, ahead of the source's own check", func(ctx SpecContext) {
-		w := newWriteWorld(ctx, denc.Squid)
+		w := newWriteWorld(ctx, cephlink.Release())
 		w.grantBob(ctx, acl.PermWrite)
 		itself := func(key string, hdr ...string) *httptest.ResponseRecorder {
 			return w.send(w.bob, http.MethodPut, "/plain/"+key, "", append([]string{"X-Amz-Copy-Source", "/plain/" + key}, hdr...)...)

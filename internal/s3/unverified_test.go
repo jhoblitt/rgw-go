@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -20,10 +22,10 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/auth"
 	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // forgedPreflight is OPTIONS target signed for a key id with a secret that
@@ -36,7 +38,6 @@ type forgedPreflight struct {
 }
 
 const (
-	unverifiedKey    = "AKALICE"
 	unverifiedSecret = "not-the-secret"
 	v2Expiry         = "1441000000"
 )
@@ -116,9 +117,9 @@ func captureErrors() *bytes.Buffer {
 // A forged preflight is granted on its key's id alone, so dispatch sending
 // it to any route but the preflight would be a full authentication bypass:
 // a stray OPTIONS row is the dispatch fault the guard is there for.
-var _ = Describe("An unverified identity a stray dispatch row sends past the preflight", func() {
+var _ = Describe("An unverified identity a stray dispatch row sends past the preflight", cephtest.CheckCluster, func() {
 	newHandler := func(ctx context.Context, rel denc.Release) *s3.Handler {
-		store := memstore.New(memstore.Config{Release: rel, Now: func() time.Time { return unverifiedNow }})
+		store := newStore(ctx, storeConfig{Release: rel, Now: func() time.Time { return unverifiedNow }})
 		info := meta.NewUserInfo()
 		info.UserID = meta.UserID{ID: "alice"}
 		info.AccessKeys = map[string]meta.AccessKey{unverifiedKey: {ID: unverifiedKey, Secret: "secret-alice", Active: true}}
@@ -167,9 +168,9 @@ var _ = Describe("An unverified identity a stray dispatch row sends past the pre
 			Expect(code).To(Equal(http.StatusForbidden), "the preflight itself still runs: %s", body)
 			Expect(body).To(ContainSubstring("<Code>AccessDenied</Code>"), "plain has no CORS configuration")
 		},
-		Entry("on Squid, through the ACL op", denc.Squid, false),
-		Entry("on Tentacle, through the ACL op", denc.Tentacle, false),
-		Entry("on Squid, through a route outside op.Run", denc.Squid, true),
-		Entry("on Tentacle, through a route outside op.Run", denc.Tentacle, true),
+		Entry("on Squid, through the ACL op", cephtest.On(denc.Squid), denc.Squid, false),
+		Entry("on Tentacle, through the ACL op", cephtest.On(denc.Tentacle), denc.Tentacle, false),
+		Entry("on Squid, through a route outside op.Run", cephtest.On(denc.Squid), denc.Squid, true),
+		Entry("on Tentacle, through a route outside op.Run", cephtest.On(denc.Tentacle), denc.Tentacle, true),
 	)
 })

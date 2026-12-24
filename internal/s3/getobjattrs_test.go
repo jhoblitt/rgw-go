@@ -4,6 +4,8 @@ package s3_test
 
 import (
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -15,6 +17,17 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
+
+// goldenManifest decodes a manifest radosgw wrote, from meta's goldens.
+func goldenManifest(name string) meta.Manifest {
+	GinkgoHelper()
+	b, err := os.ReadFile(filepath.Join("..", "meta", "testdata", "manifests", name+".bin"))
+	Expect(err).NotTo(HaveOccurred())
+	d := denc.NewDecoder(b)
+	m := meta.DecodeManifest(d)
+	Expect(d.Err()).NotTo(HaveOccurred())
+	return m
+}
 
 var _ = Describe("get_obj_attrs", cephtest.CheckCluster, func() {
 	const docHead = `<?xml version="1.0" encoding="UTF-8"?><GetObjectAttributes>`

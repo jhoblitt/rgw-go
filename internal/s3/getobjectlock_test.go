@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -15,6 +17,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/policy"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 	"github.com/jhoblitt/rgw-go/internal/testutil/locktest"
 )
 
@@ -51,9 +54,9 @@ var (
 	lockSent      = [3]string{"COMPLIANCE", lockUntilHeader, "ON"}
 )
 
-var _ = Describe("the object-lock headers of GET and HEAD", func() {
+var _ = Describe("the object-lock headers of GET and HEAD", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Describe("on "+rel.String(), func() { lockReadSpecs(rel) })
+		Describe("on "+rel.String(), Label(rel.String()), func() { lockReadSpecs(rel) })
 	}
 })
 
@@ -86,7 +89,8 @@ func lockReadSpecs(rel denc.Release) {
 	for _, method := range []string{http.MethodGet, http.MethodHead} {
 		DescribeTable(method+" sends each header its permission allows, from an attr that decodes",
 			func(ctx SpecContext, attrs map[string][]byte, refused []policy.Action, want [3]string) {
-				w.put(ctx, "k", "data", attrs)
+				w.put(ctx, "k", "data", nil)
+				setXattrs(w.store, w.bucket(ctx), meta.ObjKey{Name: "k"}, attrs)
 				for _, a := range refused {
 					deny[a] = true
 				}
@@ -131,7 +135,6 @@ func lockReadSpecs(rel denc.Release) {
 		Expect(asked).To(BeZero())
 	})
 	It("sends the lock of the version a request names", func(ctx SpecContext) {
-		w.put(ctx, "k", "data", map[string][]byte{meta.AttrObjectLegalHold: holdAttr})
 		_, err := w.store.PutObject(ctx, w.bucket(ctx), meta.ObjKey{Name: "k", Instance: "v1"}, strings.NewReader("v1"), op.PutParams{
 			Size: 2, Attrs: map[string][]byte{
 				meta.AttrACL:             encodeACL(acl.DefaultPolicy(meta.UserOwner(w.alice.Info.UserID), "Alice")),
@@ -139,6 +142,7 @@ func lockReadSpecs(rel denc.Release) {
 			},
 		})
 		Expect(err).NotTo(HaveOccurred())
+		w.put(ctx, "k", "data", map[string][]byte{meta.AttrObjectLegalHold: holdAttr})
 		Expect(lockHeadersOf(http.MethodGet, "/plain/k?versionId=v1")).To(Equal([3]string{"COMPLIANCE", lockUntilHeader, ""}))
 		Expect(lockHeadersOf(http.MethodGet, "/plain/k")).To(Equal([3]string{"", "", "ON"}))
 	})
@@ -156,24 +160,11 @@ func lockReadSpecs(rel denc.Release) {
 		Expect(lockHeadersOf(http.MethodGet, "/plain/k")).To(Equal([3]string{}))
 		Expect(logs.String()).To(ContainSubstring(meta.AttrObjectRetention))
 	})
-	It("sends a part read the object's lock, not the one its part's head holds", func() {
-		objects := multipartObjects()
-		head := objects.StatObjectStub
-		withLock := func(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error) {
-			st, err := head(ctx, rec, key)
-			if err != nil {
-				return nil, err
-			}
-			if key.Name == "k" {
-				st.Attrs[meta.AttrObjectRetention] = locktest.RetentionAttr("GOVERNANCE", lockSourceUntil)
-				return st, nil
-			}
-			st.Attrs[meta.AttrObjectRetention] = retentionAttr
-			st.Attrs[meta.AttrObjectLegalHold] = holdAttr
-			return st, nil
-		}
-		objects.StatObjectStub, objects.PrefetchObjectStub = withLock, withLock
-		w.env.Objects = objects
+	It("sends a part read the object's lock, not the one its part's head holds", func(ctx SpecContext) {
+		plain := w.bucket(ctx)
+		k := addMultipart(w.store, plain, "k")
+		setXattrs(w.store, plain, k.Key, map[string][]byte{meta.AttrObjectRetention: locktest.RetentionAttr("GOVERNANCE", lockSourceUntil)})
+		setXattrs(w.store, plain, k.Manifest.StripeObj(2, 0).Key, map[string][]byte{meta.AttrObjectRetention: retentionAttr, meta.AttrObjectLegalHold: holdAttr})
 		want := [3]string{"GOVERNANCE", "2031-01-01T00:00:00.000000000Z", ""}
 		for _, method := range []string{http.MethodGet, http.MethodHead} {
 			Expect(lockHeadersOf(method, "/plain/k?partNumber=2")).To(Equal(want), method)

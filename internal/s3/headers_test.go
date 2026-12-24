@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -13,8 +15,9 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // wireHeaders sends method for target to h over a plain TCP connection and
@@ -54,7 +57,7 @@ func headerNames(lines []string) []string {
 	return names
 }
 
-var _ = Describe("response header names", func() {
+var _ = Describe("response header names", cephtest.CheckCluster, func() {
 	// radosgw sends each name as dump_header is handed it: a user metadata
 	// name as its attr is stored after user.rgw.
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_s3.cc#L581-L585 at v19.2.6,
@@ -63,7 +66,7 @@ var _ = Describe("response header names", func() {
 	// x-amz-meta- for the metadata key.
 	for _, method := range []string{http.MethodGet, http.MethodHead} {
 		It(method+" sends user metadata, and radosgw's other names, in radosgw's case", func(ctx SpecContext) {
-			w := newReadWorld(ctx, denc.Squid)
+			w := newReadWorld(ctx, cephlink.Release())
 			w.put(ctx, "mixed", []byte("data"), map[string][]byte{
 				meta.AttrMetaPrefix + "lower":     []byte("one\x00"),
 				meta.AttrMetaPrefix + "MixedCase": []byte("two\x00"),
