@@ -41,11 +41,16 @@ type timeout struct {
 	passed atomic.Bool
 }
 
-func (t timeouts) start(parent context.Context, length time.Duration) (context.Context, context.CancelFunc) {
+func newTimeout(parent context.Context) *timeout {
 	ctx, cancel := context.WithCancel(parent)
-	started := &timeout{Context: ctx, length: length, end: cancel}
+	return &timeout{Context: ctx, end: cancel}
+}
+
+func (t timeouts) start(parent context.Context, length time.Duration) (context.Context, context.CancelFunc) {
+	started := newTimeout(parent)
+	started.length = length
 	t <- started
-	return started, cancel
+	return started, started.end
 }
 
 func (t *timeout) Err() error {
