@@ -3686,6 +3686,51 @@ Found on 2026-12-23 by F66's second review, and run on the emulator on both rele
 - **Depends on:** F66 merged, whose check it adds to; T-12's fixture; the decision. Not beside F70, which changes the
   same functions. **PR:** one. **Brief:** about 12 lines.
 
+### Task F77: driver, a bypass-gc purge stops at its first failed delete
+
+Found on 2026-12-24 by T-12, on a cluster of each release.
+
+- **Layer:** driver. **Cluster:** yes.
+- **Files:** `bypassPurge` and `PurgeBypassGC` (`internal/driver/purge.go`); their specs; `docs/differences.md`.
+- **Security boundary:** no: what goes is what an administrator asked to have purged. Standard review.
+- **Why.** The purge keeps at most `rgw_gc_max_concurrent_io` deletes in flight and says that the first failed one stops new
+  ones. It looks for a failure before it waits for room and not after. Each object's head waits in a goroutine of its own, up
+  to a listing page of 1000 keys, and every one that waits when a delete fails is sent. With room for one, and the first of
+  20 removals refused, the other 19 were sent, on both releases. The purge then answers the failure,
+  and the bucket stays without them.
+- **radosgw** collects failures only where it waits for everything in flight, once its budget is spent and at the end.
+  `radosgw-admin` has a budget, 32 by default
+  ([rgw_admin.cc:3519](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_admin.cc#L3519),
+  [radosgw-admin.cc:3725](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/radosgw-admin/radosgw-admin.cc#L3725)), so it
+  stops at the next wait
+  ([rgw_sal_rados.cc:573-580](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L573-L580),
+  [rgw_sal_rados.cc:594-601](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L594-L601)).
+  The admin API leaves the budget at 0, so nothing is waited for before the end, every object goes, and only then does it
+  answer the failure
+  ([rgw_sal_rados.cc:585-589](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L585-L589),
+  [rgw_sal_rados.cc:606-610](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L606-L610);
+  registry, "radosgw's admin API bypass-gc removal leaks a tail and runs unbounded"). By source.
+- **Behaviour:**
+  1. A delete that has waited for room looks for a failure again before it is sent. If there is one it gives the room back and
+     is not sent.
+  2. The pass looks before it reads the next object's head, so the rest of a page is not read for nothing.
+  3. What is in flight when a delete fails runs to its end and is waited for: at most `rgw_gc_max_concurrent_io` deletes, the
+     failed one among them. The purge then returns the first failure recorded, as now.
+  4. An object whose tails went in part keeps its head and its entry, as now, and a retry finishes it. The bucket stays
+     and its claim is given back, as now.
+  5. A purge in which nothing fails sends what it sends today.
+- **Specs, on a cluster of each release,** with T-12's wrapper: room for one and the first of 20 removals refused once every
+  head is read: one removal sent, the other objects served, and a retry removes the bucket (T-12's group 6 has the text of its
+  first half); room for three, one refused while two are held: the two end and no fourth is sent; an object of more tails
+  than there is room for, its first release refused: no other tail after those in flight, the head stays; the heads read
+  after a failure, counted. Deliberate breaks: the second look left out; the room kept, with which the purge never returns; the
+  look before the next head left out.
+- **s3-tests (PP-19):** none: the state needs a failing OSD request, and the purge is an administrator's.
+- **Exclusions and registry:** `docs/differences.md`, "The admin bucket removal with bypass-gc deletes every tail, and with a
+  bound", gains that a failed delete stops the removal, and what radosgw's two callers do. The registry's entry stays.
+- **Depends on:** T-12's wrapper on main, and its move of the purge's specs. Not beside V41, V38 and V37, which change the
+  same file. **PR:** one. **Brief:** about 6 lines.
+
 ### Task F59: driver, a bucket's removal takes the OLH heads its index still names
 
 Found by V42's adversarial review on 2026-12-22, on the emulator on both releases. V42 keeps the OLH of a
@@ -3776,6 +3821,7 @@ key whose last version, the null one, a DELETE removed on a bucket never version
 | late sweep, once T-12's wrapper is on main | F73, F75 | T-12's wrapper of the Ceph client |
 | late sweep, once T-12's wrapper is on main | F74 | F66 merged, which changes the same function; T-12's wrapper; not beside F69 |
 | late sweep, once T-12's fixture is on main and the owner has decided | F76 | F66 merged; T-12's fixture; not beside F70, which changes the same functions |
+| late sweep, once T-12's wrapper is on main | F77 | T-12's wrapper of the Ceph client and its move of the purge's specs; not beside V41, V38 and V37, which change the same file |
 
 F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
 controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so
@@ -3808,6 +3854,8 @@ flaky spec, and gets adversarial review.
 F72 to F75 were numbered on 2026-12-24 from specs that T-12 moved to a real cluster. F72, F73 and F74 get
 adversarial review, F75 the standard review. F76 was numbered the same day from F66's, and gets
 adversarial review.
+F77 was numbered the same day from a spec that T-12 moved to a real cluster, and gets the standard
+review.
 F59 was numbered on 2026-12-22 from V42's, and gets adversarial review.
 
 ## Defects
