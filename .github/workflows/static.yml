@@ -106,6 +106,14 @@ jobs:
           hack/image/run.sh -- squid go build "-tags=${tags}" ./...
           hack/image/run.sh -- squid go test "-tags=${spec_tags}" -race -count=1 -run '^$' ./...
 
+      # They compare the library that holds a radosgw's requests with the
+      # release's radosgw and librados, and need no cluster. The tests job runs
+      # them on Tentacle's.
+      - name: Run the pause library's unit specs on Squid's radosgw
+        run: |
+          tags=$(make -s print-go-tags)
+          hack/image/run.sh -- squid go test "-tags=${tags}" -race -count=1 ./internal/testutil/rgwpause
+
       # What integration.yml's last job holds the cluster specs' reports to.
       # It is made here because this job has just compiled every spec.
       - name: List the specs that need a cluster, running none
