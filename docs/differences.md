@@ -15802,6 +15802,11 @@ does the following.
   then queues that head's tails, the same parts, for the GC. radosgw main
   has the same window, as at 8aa24c51928. rgw-go looks for that head again
   in the read its head write is guarded on, and writes nothing over it.
+  - **Known gap, until plan task WP-57:** rgw-go does not know the head a
+    radosgw's completion wrote, whose manifest has no placement rule for the
+    head. When its own completion stalled past the lock, on a host whose clock
+    stood still too, it writes over that head, finds the upload gone and removes
+    it: the object the radosgw answered 200 for is lost.
 - **CompleteMultipartUpload checks its lock again once its head is
   written.** A completion can stall after it renewed its lock, on a paused
   host or a placement group that blocks, until the lock lapses. An abort then

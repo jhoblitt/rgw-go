@@ -2759,6 +2759,55 @@ Numbered on 2026-12-23 from WP-52's run of minio-go.
 - **Depends on:** nothing. minio-go's streamed uploads complete on Tentacle since WP-52; with this
   task those that send trailers do too. **PR:** one. **Brief:** about 25 lines.
 
+### Task WP-57: a completion yields to a radosgw's completion of the same upload
+
+Found by T-12's upload specs on real clusters on 2026-12-24, and numbered here (PP-12).
+
+- **Layer:** driver, and meta for the manifest. **Cluster:** yes, both releases.
+- **Files:** `internal/driver/headwrite.go` (`namesData`), `internal/meta/manifest_multipart.go`
+  (`Append`), their specs; `docs/differences.md`.
+- **Security boundary:** yes, the request path: it decides whether stored data is replaced and removed.
+  Adversarial review applies (PP-14).
+- **Why:** an acknowledged object is lost on a mixed fleet.
+  - A completion on rgw-go stalls until its lock lapses, on a host whose clock stood still too, so the
+    check before its head write finds nothing due. A radosgw completes the same upload meanwhile and
+    answers 200.
+  - rgw-go then reads that head. `completedUpload` is there to know it as the same upload's and to
+    yield, and it compares the stored manifest with rgw-go's own byte for byte. A radosgw's differs in
+    the head's placement rule: the first part's manifest is copied into the object's
+    ([rgw_sal_rados.cc:3526](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L3526),
+    [rgw_sal_rados.cc:4370](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L4370)), and the copy leaves
+    the rule out
+    ([rgw_obj_manifest.h:229-243](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_obj_manifest.h#L229-L243),
+    [rgw_obj_manifest.h:229-243](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_obj_manifest.h#L229-L243)).
+  - So rgw-go writes its head over the radosgw's, finds the upload gone, and removes the head.
+- **Reproduced** on clusters of both releases: 11 of the 15 specs of "leaves what a radosgw completed the
+  same parts into", every kind of write but a named version. With the rule left out of the compare, in a
+  trial copy, all 15 pass on both. The in-memory stand-in hid it, since its radosgw was rgw-go.
+- **Behaviour,** on both releases:
+  1. A completion that finds a head another completion of its upload wrote, by a radosgw or an rgw-go,
+     leaves it, as it does an rgw-go's today: the object stays whole, and nothing of it goes to the GC.
+  2. What tells such a head is the data its manifest names. The head's placement rule names none of a
+     multipart object's, and does not count. Every other field does.
+  3. The manifest rgw-go stores for a completed upload has the bytes a radosgw of the release stores.
+     Objects stored before keep theirs and are read as today, by both gateways.
+- **Rejected:** the bytes alone (3 without 2). A head an earlier rgw-go stored would then be the one not
+  known, while a fleet is upgraded.
+- **To settle by the task:** whether the manifests of rgw-go's other writers, a PUT, a copy, a transition
+  and a part, have radosgw's bytes, each compared with a real radosgw's. A difference that is a defect of
+  its own is numbered.
+- **Specs:** T-12's converted `mp_complete_stalled_test.go`, whose radosgw is real; heads as rgw-go stored
+  them before; another upload's head, and one that differs in each other field, still told apart; the
+  stored bytes against a radosgw's, for one part and several, with and without a storage class.
+  Deliberate breaks: the rule compared again; the rule stored again; the prefix, the size or the rules
+  left out of the compare.
+- **s3-tests (PP-19):** none: the race needs a gateway stopped halfway.
+- **Exclusions and registry:** `docs/differences.md` drops the gap it names under "CompleteMultipartUpload
+  renews its lock before the head write".
+- **Depends on:** WP-42 merged, which changes the same specs. V48 waits for it: it frees a losing
+  completion's parts unless this check knows the head. T-12's group of the upload specs waits for it too,
+  so it goes before other new work. **PR:** one. **Brief:** about 40 lines.
+
 ## Order
 
 Everything starts after the index's deferred benchmark run and the shared tasks it names.
@@ -2791,6 +2840,7 @@ Everything starts after the index's deferred benchmark run and the shared tasks 
 | after WP-14 (a) | WP-52 | WP-14 merged |
 | late | WP-49, WP-50 | WP-46 merged; WP-45 merged and WP-48's design |
 | any time | WP-55 | nothing |
+| next, before other new work | WP-57 | WP-42 merged |
 
 - Wave 1 is wider than the subagent budget allows at once; the controller starts WP-10 (a),
   WP-1 and WP-16, which unblock the most.
