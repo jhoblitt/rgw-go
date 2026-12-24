@@ -6471,6 +6471,84 @@ overlap, and nothing removes the object later.
   V53 and V68 other parts of the null version's removal: either order, the later rebases. **PR:** one. **Brief:** about
   25 lines.
 
+### Task V72: a DELETE of the null version of a key whose OLH head is lost removes it
+
+Found on 2026-12-24 by T-12's group 8, on a cluster of each release, while it wrote a spec for V49's guard. V49 brought
+it (0b31820a5d5).
+
+- **Layer:** driver. **Cluster:** yes, both releases.
+- **Files:** `internal/driver/olh.go` (`unlinkVersion`), `internal/driver/olh_stranded.go` (`clearLeftOLH`), specs;
+  `docs/differences.md`.
+- **Security boundary:** yes, the request path: it removes a version. Adversarial review applies (PP-14).
+- **What happens.** A key lists the null version, with data, and a named version. Its OLH head is lost, and the null
+  version's data with it, since the two are one object. The index still has the key's OLH entry, which holds a version.
+  - `DELETE k?versionId=null` sends its unlink 100 times, each refused, and the store answers ConcurrentModification.
+    DeleteObject renders that as 204 (`internal/op/deleteobject.go:185`), and the version stays listed. Every later
+    DELETE does the same.
+  - It is so whether the null version is the current one or lies below a named one, on a suspended bucket and on one
+    whose versioning is enabled again, and with `If-Match: *`.
+  - By reading, DeleteObjects names the key among its errors, a bucket removal with purge stops at the version, and the
+    bucket cannot be emptied through S3.
+- **When.** The specs removed the head by hand. No order of requests that leaves the state is known, and none was
+  searched for, so what is known to bring it is the loss of the object. Nothing acknowledged is lost by the defect
+  itself: the data was gone before.
+- **Why,** at 2191f96080a:
+  1. The unlink of null data over a head without an OLH tag compares that the key has no OLH entry
+     (`internal/driver/olh.go:667-672`). V49 added that for an entry that a clear has yet to take, in which the class
+     would log a removal that no replay can read.
+  2. Here the entry holds a version, so the compare fails. `clearLeftOLH` finds that and answers that the entry is to
+     stay (`internal/driver/olh_stranded.go:150`), so that the next attempt goes without the compare
+     (`internal/driver/olh.go:720-723`).
+  3. But the refused attempt has cancelled its modification first (`internal/driver/olh.go:714`). The cancel removes the
+     head that the attempt's own init made, as it has no `olh.info` (`internal/driver/olh_head.go:239-245`). The next
+     attempt finds no tag again and sets the compare again, and so on to the last.
+  - Over a plain head that is still there the cancel leaves the head with its new tag, and the second attempt goes
+    through. A null delete marker's unlink has no such compare; group 8's spec "removes the null delete marker of a key
+    whose OLH head was lost and keeps its version" holds that.
+- **radosgw** removes the version at both tags. Its unlink inits the head and sends the class's call with no compare of
+  the OLH entry ([rgw_rados.cc:8797-8822](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8797-L8822) and
+  [rgw_rados.cc:8210-8214](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8210-L8214);
+  [rgw_rados.cc:9543-9568](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9543-L9568) and
+  [rgw_rados.cc:8956-8960](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L8956-L8960)).
+  The class takes the version out of the list and, where it was the current one, makes the next one current, whatever
+  tag the call carries
+  ([cls_rgw.cc:1936-1984](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1936-L1984),
+  [cls_rgw.cc:2083-2131](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2083-L2131)).
+  Run with a real radosgw of each release, the null version current and not: the other versions stay listed and the
+  OLH entry names the newest of them.
+- **Decision:** what `clearLeftOLH` found holds for the attempts that follow, tied to the entry it was found on. An
+  entry that it leaves is compared as it was read, in place of the compare that there is none. A refusal has the entry
+  read and judged again.
+  - Not a verdict that is only remembered. Another DELETE can take the entry's last version between two attempts, and an
+    unlink that compares nothing would then log its removal in an entry that waits for its clear, which is what V49
+    ended. By reading.
+- **Behaviour:**
+  1. A DELETE of a null version whose OLH head is lost takes it out of the listing. The key's other versions stay, and
+     its OLH entry names the newest of them, as a radosgw's DELETE leaves it.
+  2. Over an entry that waits for its clear, the DELETE clears it first, as today, on whichever attempt it meets it.
+  3. A DELETE whose first unlink is not refused sends the operations it sends today.
+- **Not in this task:** a GET of the key itself. It finds no object before the DELETE and after it, beside a radosgw too:
+  the head that the DELETE's init makes carries a tag of its own, so no replay reads the entry's log. A DELETE with an
+  `If-Match` that names an ETag has no head to be judged on. It is refused before its first unlink
+  (`internal/driver/delete_versioned.go:685`) and stays so.
+- **Tried** in a scratch tree of 2191f96080a, on clusters of both releases, with the verdict only remembered: the second
+  unlink landed, and the listing and the OLH entry were a radosgw's.
+- **Specs,** on a cluster of each release, beside group 8's in `internal/driver/olh_clear_test.go`:
+  - The head removed under a null version that is current, and under one below a named version. A DELETE of it on a
+    suspended bucket, on one enabled again and with `If-Match: *`: the version gone from the listing, the others
+    listed, the entry at the newest, two unlinks sent. The same state after a real radosgw's DELETE.
+  - The key's other version deleted between the first attempt and the second: the null version gone, and no entry left
+    that waits for its clear with a removal logged in it.
+  - The plain head that is still there, and the entry that waits for its clear: V49's specs, unchanged.
+  - **Breaks:** the compare set anew at every attempt, which is today's code; no compare after the verdict; the verdict
+    kept once its entry has changed.
+- **s3-tests (PP-19):** none: no client can cause the state.
+- **Exclusions and registry:** `docs/differences.md`: in "A clear of a key's OLH keeps the entry of a null write that
+  lands beside it" the known gap goes.
+- **Depends on:** V49, merged; C25, which changes the same file's `setOLH` and by reading does not mend this; T-12's
+  tools and its group 8, for the specs. V71 has an unlink refused 100 times answered SlowDown: either order, the later
+  rebases. **PR:** one. **Brief:** about 12 lines.
+
 ## Order
 
 At most three implementers at once. A wave starts when the tasks it depends on have merged;
@@ -6516,6 +6594,7 @@ recordings land one at a time through the controller.
 | after T-12's tools and schedules | V69 | both merged; a leak |
 | after V49 and T-12's tools | V70 | V49 merged, whose clear it changes |
 | after T-12's tools | V71 | the tools merged, for its specs; V44, merged, whose test of a refused compare it uses. A DELETE is answered and does nothing, so it goes before other new work |
+| after C25 and T-12's group 8 | V72 | C25 merged, which changes `internal/driver/olh.go` too, and group 8 with T-12's tools, beside whose specs its own go. A lost object brings the state, no request is known to, so it goes ahead of nothing |
 
 - V41, V38 and V37 all change the purge (`internal/driver/purge.go`) and the reference form V32
   leaves, so they merge one after the other in that order: V41 settles where the reference may be
