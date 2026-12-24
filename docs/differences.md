@@ -7198,8 +7198,9 @@ does the following.
   and the Ceph dashboard's
   ([awsauth.py:43-82](https://github.com/ceph/ceph/blob/v19.2.7/src/pybind/mgr/dashboard/awsauth.py#L43-L82),
   [awsauth.py:43-82](https://github.com/ceph/ceph/blob/v20.2.4/src/pybind/mgr/dashboard/awsauth.py#L43-L82))
-  sign `policy` wherever it stands, so for such a query radosgw refuses their
-  signature and rgw-go takes it. The cost: a client that signs `?key&policy`
+  sign `policy` wherever it stands, so for `?key&policy` radosgw refuses their
+  signature and rgw-go takes it. For `?key&policy=` they sign the `=` too,
+  which neither gateway does, and both refuse it. The cost: a client that signs `?key&policy`
   as radosgw does is refused. A query whose first of the nine is `policy`,
   and one that does not hold it, signs as in radosgw. No more than that
   changes: SigV2 signs none of the other eight, so `?policy` and
