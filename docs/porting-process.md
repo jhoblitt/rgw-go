@@ -1357,6 +1357,8 @@ for something it did not cause.
 - **Approved since** (2026-12-23), and nothing beyond it:
   - a wrapper round the real client, which may hold, delay, repeat or refuse a request, or lose
     its answer. It never answers with data, or with a success Ceph did not give;
+  - a library preloaded into a real radosgw (`internal/testutil/rgwpause`), which holds the requests
+    radosgw sends to RADOS until a spec lets them go. It answers none and changes none;
   - four generated fakes, which stand for rgw-go's own parts: `FakeAuthorizer`, `FakeMetrics`,
     `FakeLayoutDocument` and `FakeNotifier`;
   - a spec may write the state it starts from straight into RADOS, past any gateway.

@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/credentials"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	goadmin "github.com/ceph/go-ceph/rgw/admin"
 	. "github.com/onsi/ginkgo/v2"
@@ -86,18 +85,9 @@ func goCephAdmin(g adminGateway, k keyPair) *goadmin.API {
 	return api
 }
 
-// s3At is an S3 client of k's against the gateway at url that sends a
-// checksum only where an operation requires one and never retries.
+// s3At is an S3 client of k's against the gateway at url.
 func s3At(url string, k keyPair) *awss3.Client {
-	return awss3.New(awss3.Options{
-		Region:                     "us-east-1",
-		BaseEndpoint:               aws.String(url),
-		UsePathStyle:               true,
-		Credentials:                credentials.NewStaticCredentialsProvider(k.access, k.secret, ""),
-		RetryMaxAttempts:           1,
-		RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired,
-		ResponseChecksumValidation: aws.ResponseChecksumValidationWhenRequired,
-	})
+	return cephtest.S3Client(url, k.access, k.secret)
 }
 
 // rgwgoAdminEndpoint is the URL of the rgw-go make rgw-go-up started

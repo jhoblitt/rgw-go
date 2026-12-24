@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"regexp"
 	"slices"
@@ -121,9 +122,9 @@ type Kept struct {
 // StartKept runs argv under keptScript through via, a command that runs its
 // arguments elsewhere with stdin attached, as kubectl exec -i does, or none
 // for this host, with env as the whole environment of via, and stops it at
-// each of stops in turn. It kills the process when the node that started it
-// ends.
-func StartKept(ctx context.Context, via, env []string, stops []Stop, argv []string) *Kept {
+// each of stops in turn. The first process of via has files open, from
+// descriptor 3 on. It kills the process when the node that started it ends.
+func StartKept(ctx context.Context, via, env []string, stops []Stop, argv []string, files ...*os.File) *Kept {
 	GinkgoHelper()
 	lines := make([]string, len(stops))
 	for i, s := range stops {
@@ -134,7 +135,7 @@ func StartKept(ctx context.Context, via, env []string, stops []Stop, argv []stri
 	// Not exec.CommandContext: it outlives the node's context, and its
 	// cleanup ends it.
 	cmd := exec.Command(line[0], line[1:]...) //nolint:noctx,gosec // see above
-	cmd.Env = env
+	cmd.Env, cmd.ExtraFiles = env, files
 	stdin, err := cmd.StdinPipe()
 	Expect(err).NotTo(HaveOccurred())
 	s, err := gexec.Start(cmd, GinkgoWriter, GinkgoWriter)

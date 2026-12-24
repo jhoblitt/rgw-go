@@ -244,7 +244,16 @@ changes a setting of the cluster.
 
 A package's specs get their cluster from `internal/testutil/`: `cephlink` is
 the run's connection and a namespace in its pool, and `cephsite` a
-`driver.Store` on a zone of the spec's own.
+`driver.Store` on a zone of the spec's own. `rgwpause` starts the release's
+radosgw on such a zone, so that rgw-go and radosgw work on the same buckets,
+and holds it before a request to RADOS that the spec names by its pool or its
+object: the spec acts there, lets it go on, or ends it as a crash would. The
+spec fails when the request went on or radosgw ended before that. That radosgw
+runs in the release's builder (`hack/image/run.sh`), on the host as in CI.
+
+At most 16 such radosgw run on a host at once, over every checkout and cluster,
+and two of them for one spec process. A start waits for a free slot.
+`rgwpause.Admin` runs the release's `radosgw-admin` on the zone.
 
 ## Finding the radosgw
 
