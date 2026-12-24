@@ -74,6 +74,7 @@ its checks against the source at a named tag.
 | [Squid's realm reload hangs when a pubsub HTTP push has lost its wakeup](#squids-realm-reload-hangs-when-a-pubsub-http-push-has-lost-its-wakeup) | none | [ceph/ceph#57632](https://github.com/ceph/ceph/pull/57632) |  |
 | [radosgw's realm reload waits out the notification manager's timers](#radosgws-realm-reload-waits-out-the-notification-managers-timers) | [#71963](https://tracker.ceph.com/issues/71963), [#72004](https://tracker.ceph.com/issues/72004), [#72003](https://tracker.ceph.com/issues/72003) | [ceph/ceph#63986](https://github.com/ceph/ceph/pull/63986) |  |
 | [radosgw caches any control-pool UPDATE_OBJ notify payload unchecked](#radosgw-caches-any-control-pool-update_obj-notify-payload-unchecked) | none | none |  |
+| [radosgw caches a record that a read fetched before its invalidation](#radosgw-caches-a-record-that-a-read-fetched-before-its-invalidation) | [#77554](https://tracker.ceph.com/issues/77554) (part) | [ceph/ceph#69748](https://github.com/ceph/ceph/pull/69748) (part), [ceph/ceph#71060](https://github.com/ceph/ceph/pull/71060), [ceph/ceph#71059](https://github.com/ceph/ceph/pull/71059), [ceph/ceph#71061](https://github.com/ceph/ceph/pull/71061) |  |
 | [radosgw aborts the process after 100 failed control-watch re-registrations](#radosgw-aborts-the-process-after-100-failed-control-watch-re-registrations) | [#80992](https://tracker.ceph.com/issues/80992) | [ceph/ceph#72251](https://github.com/ceph/ceph/pull/72251) |  |
 | [radosgw abandons a control watch whose control object is deleted](#radosgw-abandons-a-control-watch-whose-control-object-is-deleted) | [#59217](https://tracker.ceph.com/issues/59217) | none |  |
 | [radosgw keeps only the low 32 bits of rgw_num_control_oids](#radosgw-keeps-only-the-low-32-bits-of-rgw_num_control_oids) | none | none |  |
@@ -3225,6 +3226,117 @@ Every new entry adds its row to this table, in document order.
   Realized in `internal/driver` (`cache.go`'s `onNotify`).
 - **Upstream:** not filed; the behaviour is radosgw's design.
 - **Found:** reported by rgw-rs (rados-rs CEPH-BUG-017); verified 2026-09-27.
+
+## radosgw caches a record that a read fetched before its invalidation
+
+- **Kind:** possible security defect, at v19.2.7 and v20.2.4, fixed in part from v20.2.5: a
+  gateway goes on serving the old form of a record, or one that is gone, after it has
+  handled the notify that said so. Unreproduced: derived from the source. Sent for
+  reproduction and disclosure.
+- **Evidence:** the same lines at v19.2.7 and v20.2.4 unless two are given.
+  - On a miss `RGWSI_SysObj_Cache::read` reads RADOS and puts the answer into the cache,
+    ENOENT included, and looks at nothing that happened since it sent the read
+    ([svc_sys_obj_cache.cc:193-240](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_sys_obj_cache.cc#L193-L240),
+    [svc_sys_obj_cache.cc:193-240](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_sys_obj_cache.cc#L193-L240)).
+  - `ObjectCache::put` refuses a put only while the cache is off. It takes the entry that is
+    there, whatever its version, and writes over it
+    ([rgw_cache.cc:142-215](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_cache.cc#L142-L215),
+    [rgw_cache.cc:142-215](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_cache.cc#L142-L215)).
+  - A notify changes the cache as it is handled. An `UPDATE_OBJ` puts the content it carries
+    in place, and an `INVALIDATE_OBJ` erases the entry and leaves no trace, whether there was
+    one or not
+    ([svc_sys_obj_cache.cc:489-495](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_sys_obj_cache.cc#L489-L495),
+    [svc_sys_obj_cache.cc:489-495](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_sys_obj_cache.cc#L489-L495),
+    [rgw_cache.cc:219-241](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_cache.cc#L219-L241),
+    [rgw_cache.cc:219-241](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_cache.cc#L219-L241)).
+    So a read answered before the write and put after the notify writes the old record over
+    the new one in the first case, and makes the erased entry again in the second.
+  - `INVALIDATE_OBJ` is what `RGWSI_SysObj_Cache::remove` sends
+    ([svc_sys_obj_cache.cc:86-111](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_sys_obj_cache.cc#L86-L111),
+    [svc_sys_obj_cache.cc:86-111](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_sys_obj_cache.cc#L86-L111)).
+    `remove_key_index` takes an access key's index away by it
+    ([svc_user_rados.cc:513-520](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_user_rados.cc#L513-L520),
+    [svc_user_rados.cc:488-495](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_user_rados.cc#L488-L495)).
+    It is also what `robust_notify` sends in place of a notify that timed out
+    ([svc_notify.cc:435-475](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_notify.cc#L435-L475),
+    [svc_notify.cc:442-482](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_notify.cc#L442-L482)).
+  - The cache comes on once every control watch is registered
+    ([svc_notify.cc:323-332](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_notify.cc#L323-L332),
+    [svc_notify.cc:330-339](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_notify.cc#L330-L339)).
+    A read sent before that and put after it stores its record too, and the notify of a
+    write in between may have found no watch of this gateway.
+  - The user an access key finds is cached under the key, tied to the entry of the user's
+    record alone, and made from whatever that entry was given. While it stands the key's
+    index is not read again
+    ([svc_user_rados.cc:681-712](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_user_rados.cc#L681-L712),
+    [svc_user_rados.cc:656-687](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_user_rados.cc#L656-L687),
+    [rgw_cache.cc:98-140](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_cache.cc#L98-L140),
+    [rgw_cache.cc:98-140](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_cache.cc#L98-L140)).
+  - The entry lasts until the next notify for the record, the loss of a watch, or the end of
+    `rgw_cache_expiry_interval`, 900 s by default
+    ([rgw_cache.cc:30-47](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_cache.cc#L30-L47),
+    [rgw_cache.cc:30-47](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_cache.cc#L30-L47),
+    [rgw.yaml.in:3330-3342](https://github.com/ceph/ceph/blob/v19.2.7/src/common/options/rgw.yaml.in#L3330-L3342),
+    [rgw.yaml.in:3509-3521](https://github.com/ceph/ceph/blob/v20.2.4/src/common/options/rgw.yaml.in#L3509-L3521)).
+- **Trigger:** a request on gateway A misses the cache, and the answer to its read of the
+  record is slow to arrive or to be taken up. In that time gateway B writes or removes the
+  record, and A handles B's notify.
+- **Impact:** on gateway A a suspended user or a removed access key goes on working, and a new
+  Deny in a bucket's policy is not applied, for up to 900 s. A record made meanwhile can be
+  answered as missing for as long. The write and its notify both have to fit between the
+  OSD's answer to the read and the put, so it takes a slow gateway or a slow network.
+- **What the fix leaves,** by reading v20.2.6. From v20.2.5 on, `put` refuses a record whose
+  version is lower than the entry's, when both carry a version with the same tag
+  ([rgw_cache.cc:153-164](https://github.com/ceph/ceph/blob/v20.2.6/src/rgw/rgw_cache.cc#L153-L164)).
+  That stops an old record from going over the content of an `UPDATE_OBJ`. It does not stop:
+  - one that finds the entry erased, by a removal or by a notify sent again, so a removed
+    user's key still finds the user;
+  - an ENOENT, which carries no version, going over a record made meanwhile
+    ([svc_sys_obj_cache.cc:203-207](https://github.com/ceph/ceph/blob/v20.2.6/src/rgw/services/svc_sys_obj_cache.cc#L203-L207));
+  - a read that asks for no version, as that of an access key's index does not
+    ([svc_user_rados.cc:626-633](https://github.com/ceph/ceph/blob/v20.2.6/src/rgw/services/svc_user_rados.cc#L626-L633));
+  - a read that the cache's coming on overtakes.
+- **Releases:** v19.2.7, v19.2.8
+  ([rgw_cache.cc:142-215](https://github.com/ceph/ceph/blob/v19.2.8/src/rgw/rgw_cache.cc#L142-L215))
+  and v20.2.4 in full. v20.2.5, v20.2.6 and main at b2f7fff4efe (2026-12-23,
+  [rgw_cache.cc:153-164](https://github.com/ceph/ceph/blob/b2f7fff4efe1eb7730842aa932156126a0268a66/src/rgw/rgw_cache.cc#L153-L164))
+  in what the fix leaves.
+- **rgw-go:** the same, in its own form. It never stores what a notify carries and drops the
+  entry instead, so a late put always finds none and is always kept. Run on the emulator, on
+  Squid, with the order forced, for a notify and for the cache's coming on. Plan task F71 has
+  a read under way when its record is invalidated answer its own request and not be kept;
+  until then `docs/differences.md`, "Metadata cache invalidation, both directions", states it.
+- **Upstream:** the case of an `UPDATE_OBJ` is reported, and fixed at main b2f7fff4efe. No
+  issue or pull request reports what the fix leaves, and we have filed nothing.
+  - [#77554](https://tracker.ceph.com/issues/77554) names "a slow RADOS read that returned an
+    older version" that ends after the notify; its reproducer delays a notify instead. Fixed
+    by [ceph/ceph#69748](https://github.com/ceph/ceph/pull/69748). The tentacle backport,
+    [ceph/ceph#71060](https://github.com/ceph/ceph/pull/71060), is in v20.2.5. The squid
+    one, [ceph/ceph#71059](https://github.com/ceph/ceph/pull/71059), merged on 2026-11-16 and
+    is not in v19.2.8. The umbrella one,
+    [ceph/ceph#71061](https://github.com/ceph/ceph/pull/71061), is open.
+  - [#80389](https://tracker.ceph.com/issues/80389), fixed by
+    [ceph/ceph#71779](https://github.com/ceph/ceph/pull/71779), is what that comparison did to
+    a secondary zone, where a version could go down.
+  - [#62411](https://tracker.ceph.com/issues/62411) saw two notifies arrive out of order in
+    2023, and [ceph/ceph#52961](https://github.com/ceph/ceph/pull/52961), closed unmerged,
+    proposed the same comparison.
+  - [#64480](https://tracker.ceph.com/issues/64480), fixed by
+    [ceph/ceph#55634](https://github.com/ceph/ceph/pull/55634) before both tags, is a removal
+    that dropped its own gateway's entry before the delete landed, so that a read put it back.
+    Dropping it afterwards leaves the read that is put later still.
+  - [#77730](https://tracker.ceph.com/issues/77730) and
+    [ceph/ceph#71143](https://github.com/ceph/ceph/pull/71143), open, are about a notify that
+    is lost.
+  - Searched on 2026-12-23. tracker.ceph.com, every status, by the issue filter "any
+    searchable field contains", which finds #70422 by `register_watch() returned`:
+    `ObjectCache::put`, `invalidate_remove`, `RGWSI_SysObj_Cache`, `UPDATE_OBJ`,
+    `INVALIDATE_OBJ`, `do_invalidate_all`, "repopulate the cache", "stale cache", and every
+    RGW issue with "cache" in its title. ceph/ceph's pull requests by `gh search prs`, which
+    finds #50707 by `unregister_watch cache`: `ObjectCache::put`, `ObjectCache` with `stale`
+    and with `race`, `invalidate_remove`, `RGWSI_SysObj_Cache`, `INVALIDATE_OBJ`, and the
+    words rgw, cache, invalidation and race.
+- **Found:** tracing a flaky spec of the metadata cache for T-12, 2026-12-23.
 
 ## radosgw aborts the process after 100 failed control-watch re-registrations
 

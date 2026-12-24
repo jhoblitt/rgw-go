@@ -91,7 +91,14 @@ review and verified against the tree.
   it on the next access, whichever op the record carries, because
   radosgw applies an `UPDATE_OBJ` payload unchecked
   (`docs/ceph-upstream-bugs.md`, "radosgw caches any control-pool
-  UPDATE_OBJ notify payload unchecked"). It sends `UPDATE_OBJ` with the
+  UPDATE_OBJ notify payload unchecked"). One exception stands until plan
+  task F71: a read of the entry already under way when the notify is
+  handled still puts the record it fetched into the cache, and so does one
+  under way when the cache comes on. rgw-go then serves that record until
+  the next notify for it, or until it expires after
+  `rgw_cache_expiry_interval`, 900 s by default. radosgw does the same
+  (`docs/ceph-upstream-bugs.md`, "radosgw caches a record that a read
+  fetched before its invalidation"). rgw-go sends `UPDATE_OBJ` with the
   written record after its own writes, so that a coexisting radosgw need
   not re-read. A control watch that cannot be registered, at startup or
   after it is lost, is retried after a pause that doubles from 1 s to
