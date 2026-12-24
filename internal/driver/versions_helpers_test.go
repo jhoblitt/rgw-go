@@ -1,9 +1,12 @@
 package driver_test
 
 import (
+	"context"
+	"slices"
 	"strings"
 
 	"github.com/jhoblitt/rgw-go/internal/meta"
+	"github.com/jhoblitt/rgw-go/internal/radosclient"
 )
 
 // The helpers here are for the specs of versions on a real cluster and for
@@ -29,4 +32,23 @@ func afterOLHInit(c cluster, oid string, fn func()) {
 			}
 		}
 	})
+}
+
+// writesManifest reports whether op sets an object's manifest, as a head
+// write does and a tail write or an OLH step does not.
+func writesManifest(op *radosclient.WriteOp) bool {
+	return slices.ContainsFunc(op.Steps(), func(st radosclient.Step) bool {
+		x, ok := st.(*radosclient.SetXattrStep)
+		return ok && x.Name == meta.AttrManifest
+	})
+}
+
+// cancelAfter is an around fn that sends the op and then ends the request's
+// context, as a client that leaves once the op is sent does.
+func cancelAfter(cancel context.CancelFunc) func(sendFunc) (uint64, error) {
+	return func(send sendFunc) (uint64, error) {
+		v, err := send()
+		cancel()
+		return v, err
+	}
 }

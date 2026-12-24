@@ -1,13 +1,13 @@
+//go:build integration
+
 package driver_test
 
 import (
 	"bytes"
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -20,31 +20,15 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
-
-// writesManifest reports whether op sets an object's manifest, as a head
-// write does and a tail write or an OLH step does not.
-func writesManifest(op *radosclient.WriteOp) bool {
-	return slices.ContainsFunc(op.Steps(), func(st radosclient.Step) bool {
-		x, ok := st.(*radosclient.SetXattrStep)
-		return ok && x.Name == meta.AttrManifest
-	})
-}
-
-// cancelAfter is an around fn that sends the op and then ends the request's
-// context, as a client that leaves once the op is sent does.
-func cancelAfter(cancel context.CancelFunc) func(sendFunc) (uint64, error) {
-	return func(send sendFunc) (uint64, error) {
-		v, err := send()
-		cancel()
-		return v, err
-	}
-}
 
 // tailStripes is the oids of the stripes past the head that the manifest of
 // head names.
-func tailStripes(head *fakerados.Object) []string {
+func tailStripes(head *cephstate.Object) []string {
 	GinkgoHelper()
 	Expect(head).NotTo(BeNil(), "the head")
 	m := meta.DecodeManifest(denc.NewDecoder(head.Xattrs[meta.AttrManifest]))
@@ -58,10 +42,20 @@ func tailStripes(head *fakerados.Object) []string {
 	return out
 }
 
-var _ = Describe("a versioned CopyObject", func() {
+// prepareFlags is what a prepare carries of its op's bilog flags: all of them
+// on Squid and none on Tentacle, whose cls_rgw_bucket_prepare_op takes none
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw_client.cc#L266-L281 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw_client.cc#L164-L175 at v20.2.4).
+func prepareFlags(flags uint16) uint16 {
+	if cephlink.Release() < denc.Tentacle {
+		return flags
+	}
+	return 0
+}
+
+var _ = Describe("a versioned CopyObject", cephtest.CheckCluster, func() {
 	var (
-		c     *fakerados.Cluster
-		ac    *aroundCluster
+		c     *site
 		s     *driver.Store
 		rec   *op.BucketRecord
 		clock atomic.Int64
@@ -73,12 +67,9 @@ var _ = Describe("a versioned CopyObject", func() {
 	dst := func(instance string) meta.ObjKey { return meta.ObjKey{Name: "dst", Instance: instance} }
 	BeforeEach(func(ctx SpecContext) {
 		clock.Store(time.Date(2026, 10, 23, 12, 0, 0, 0, time.UTC).UnixNano())
-		c = newPutCluster()
-		c.SetClock(now)
-		ac = &aroundCluster{Cluster: c}
-		r := denc.Squid
+		c = newPutSite(ctx)
 		var err error
-		s, err = driver.Open(ctx, ac, conf(nil), driver.Options{Release: &r})
+		s, err = openOn(ctx, c, nil, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
 		driver.SetClock(s, now)
 		s.SetReshardWaitForTest(0)
@@ -90,10 +81,7 @@ var _ = Describe("a versioned CopyObject", func() {
 		attrs = map[string][]byte{meta.AttrACL: encode(acl.DefaultPolicy(alice, "Alice"))}
 		body = bytes.Repeat([]byte("0123456789abcdef"), (10<<20)/16)
 	})
-	AfterEach(func() {
-		ac.set(nil)
-		settle(s)
-	})
+	AfterEach(func() { settle(s) })
 
 	// putVersion writes data as key under tag, its tails named with prefix.
 	putVersion := func(ctx context.Context, key meta.ObjKey, data []byte, tag, prefix string) {
@@ -119,7 +107,7 @@ var _ = Describe("a versioned CopyObject", func() {
 		s.SetRandForTest(fixedRand(secondPrefix))
 		return s.CopyObject(ctx, from, rec, to, p)
 	}
-	head := func(key meta.ObjKey) *fakerados.Object { return c.Object(testDataPool, "", instanceHeadOID(key)) }
+	head := func(key meta.ObjKey) *cephstate.Object { return c.Object(testDataPool, "", instanceHeadOID(key)) }
 	target := func(name string) meta.ObjKey {
 		GinkgoHelper()
 		o := c.Object(testDataPool, "", olhHeadOID(meta.ObjKey{Name: name}))
@@ -162,14 +150,24 @@ var _ = Describe("a versioned CopyObject", func() {
 		}
 		return out
 	}
-	prepares := func(name string) []rgwcls.PrepareOp {
-		var out []rgwcls.PrepareOp
-		for _, w := range c.WritesTo(rookIndexPool, "", indexShardOID(rec, name)) {
-			if callsMethod(w.Steps(), "bucket_prepare_op") {
-				out = append(out, execIn(w, 2, "bucket_prepare_op", rgwcls.DecodePrepareOp))
+	// sendsVersionedOp checks that the first index op on name says that it is
+	// a version's, in its prepare and in its completion.
+	sendsVersionedOp := func(name string) {
+		GinkgoHelper()
+		sent := func(method string) written {
+			GinkgoHelper()
+			for _, w := range c.WritesTo(rookIndexPool, "", indexShardOID(rec, name)) {
+				if callsMethod(w.Steps(), method) {
+					return w
+				}
 			}
+			Fail("no " + method + " was sent for " + name)
+			return nil
 		}
-		return out
+		prep := execIn(sent("bucket_prepare_op"), 2, "bucket_prepare_op", rgwcls.DecodePrepareOp)
+		Expect(prep.BILogFlags).To(Equal(prepareFlags(rgwcls.BILogFlagVersionedOp)), "the prepare")
+		comp := execIn(sent("bucket_complete_op"), 2, "bucket_complete_op", rgwcls.DecodeCompleteOp)
+		Expect(comp.BILogFlags).To(Equal(rgwcls.BILogFlagVersionedOp), "the completion")
 	}
 
 	It("copies a named noncurrent version into a new version of the destination, sharing its tails under the copy's tag", func(ctx SpecContext) {
@@ -192,7 +190,7 @@ var _ = Describe("a versioned CopyObject", func() {
 		en, ok := c.InstanceEntry(rookIndexPool, "", indexShardOID(rec, "dst"), rgwcls.ObjKey{Name: "dst", Instance: "c1"})
 		Expect(ok).To(BeTrue(), "the instance entry")
 		Expect([]any{en.Flags, en.VersionedEpoch, en.Meta.ETag, en.Tag}).To(Equal([]any{rgwcls.FlagVer | rgwcls.FlagCurrent, uint64(2), md5hex(body), "tx-copy"}))
-		Expect(prepares("dst")[0].BILogFlags).To(Equal(rgwcls.BILogFlagVersionedOp))
+		sendsVersionedOp("dst")
 
 		By("the tails of the version it names, referenced under the tag its head carries")
 		h := head(dst("c1"))
@@ -237,7 +235,7 @@ var _ = Describe("a versioned CopyObject", func() {
 		Expect(res.ETag).To(Equal(md5hex(body)))
 		Expect(target("dst")).To(Equal(dst("c1")))
 		Expect(listed("dst")).To(Equal([]string{"c1"}))
-		Expect(prepares("dst")[0].BILogFlags).To(Equal(rgwcls.BILogFlagVersionedOp))
+		sendsVersionedOp("dst")
 		Expect(c.Object(coldPool, "", tailStripes(head(dst("c1")))[0])).NotTo(BeNil(), "the copy's own tails, in the destination's pool")
 		Expect(readBack(ctx, dst(""))).To(Equal(body))
 	})
@@ -282,11 +280,11 @@ var _ = Describe("a versioned CopyObject", func() {
 	})
 
 	DescribeTable("keeps the tail references its head names when its link fails",
-		func(ctx SpecContext, errno syscall.Errno, want error, removed bool) {
+		func(ctx SpecContext, why cephtap.Refusal, want error, removed bool) {
 			putVersion(ctx, src("v1"), body, "tag-v1", putPrefix)
 			from := prefetch(ctx, src("v1"))
 			v1Tails := tailStripes(head(src("v1")))
-			ac.set(onFirst("bucket_link_olh", failWith(errno)))
+			c.On(cephtap.Calls("bucket_link_olh")).Refuse(why)
 			_, err := copyTo(ctx, from, dst("c1"), op.CopyParams{})
 			Expect(err).To(MatchError(want))
 			settle(s)
@@ -302,8 +300,8 @@ var _ = Describe("a versioned CopyObject", func() {
 			Expect(entries).To(HaveLen(1), "the removal queues the tails under the copy's tag, which drops its reference")
 			Expect(chainOIDs(entries)).To(ConsistOf(v1Tails))
 		},
-		Entry("on a refusal, which removes the version", syscall.EIO, op.ErrUnknown, true),
-		Entry("on a timeout, which leaves it", syscall.ETIMEDOUT, op.ErrRequestTimedOut, false),
+		Entry("on a refusal, which removes the version", cephtap.EIO, op.ErrUnknown, true),
+		Entry("on a timeout, which leaves it", cephtap.ETIMEDOUT, op.ErrRequestTimedOut, false),
 	)
 
 	DescribeTable("links its version though its client leaves once its head is written",
@@ -312,7 +310,8 @@ var _ = Describe("a versioned CopyObject", func() {
 			from := prefetch(ctx, src("v1"))
 			cctx, cancel := context.WithCancel(ctx)
 			defer cancel()
-			ac.set(onFirstMatching(writesManifest, cancelAfter(cancel)))
+			setsManifest := cephtap.Step(func(st *radosclient.SetXattrStep) bool { return st.Name == meta.AttrManifest })
+			c.On(cephtap.Writes, setsManifest).After(func(context.Context, cephtap.Op) { cancel() }).Send()
 			_, err := copyTo(cctx, from, dst("c1"), op.CopyParams{StorageClass: class})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(cctx.Err()).To(MatchError(context.Canceled), "the client left")
