@@ -43115,10 +43115,11 @@ Every new entry adds its row to this table, in document order.
 ## radosgw's listing repair of a key's plain entry lands after a delete and overwrites the version marker
 
 - **Kind:** defect, data corruption (the bucket index): a deleted key is listed
-  again, with no data. Not security-relevant: the bucket is suspended, which one
-  with object lock cannot be, only the key's own entry is changed, and the stats
-  gain phantom usage alone. Seen on rgw-go's emulator, whose class follows the
-  source, not on a cluster.
+  again, with no data. Not security-relevant: only the entries of the key's null
+  version are changed, and the update removes no data. Seen on rgw-go's emulator. On clusters of both
+  releases the class put an update encoded as radosgw's, sent by hand, over the
+  marker: rgw-go's listing then named the key, and `radosgw-admin bucket stats`
+  counted it. A radosgw's own update landing late was not seen.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - A listing that finds a plain entry with a pending op reads the key's head
     and, when it is there, encodes an update that lists the key
@@ -43166,16 +43167,47 @@ Every new entry adds its row to this table, in document order.
 
   A suspended bucket's DELETE without a version writes the marker too, and a
   removal suggested before the PUT wrote its head removes it: both by reading.
+  On a bucket never versioned, a write naming a `versionId` gives a key that is
+  there its first version, and with it the marker, over which an update made
+  before that lands the same way: seen on the emulator and on both clusters.
+
+  A PUT of a version is a second trigger. The first version of a key that is there
+  as a plain object moves the plain entry behind the marker, and an update a
+  listing made of it before that lands over the marker. The null version, whose
+  data is still there, is then listed and counted twice. A null write that had
+  prepared its entry before that PUT has its op on the entry behind the marker;
+  with the marker gone the class looks for the op on the plain entry, and answers
+  the write's completion or its cancel EINVAL
+  ([cls_rgw.cc:1066-1073](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1066-L1073),
+  [cls_rgw.cc:1201-1208](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1201-L1208)).
+  Seen on the emulator.
 - **Impact:** ListObjects and ListObjectVersions show the key, its version
   `null`, with the size and ETag of the object that was deleted, and a GET
   answers 404. The bucket's stats count it, and a bucket delete that checks for
-  emptiness refuses the bucket. The run stops at the listed key, so what a later
-  PUT or DELETE makes of the entry is not shown.
+  emptiness refuses the bucket. What a later request makes of the entry was seen
+  on the emulator with rgw-go's own requests, the update sent as radosgw sends
+  it. Once the key's OLH is cleared, the entry is a plain one, and a PUT or a
+  DELETE sets it right. While the OLH is there, over the marker of a DELETE
+  without a version, a PUT or another DELETE without a version takes the entry
+  for the null version and leaves no version marker. The older null delete
+  marker then stays listed, and after a PUT a DELETE of the version `null` finds
+  nothing to delete, with the new data still listed and served.
+
+  After a PUT of a version, a DELETE of the version `null` through rgw-go takes the
+  late entry and the data and answers 204. The null version stays listed and
+  counted without data, and a later DELETE of `null` does not find it.
 - **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** reproduces it as the sender of the late update, and by reading its
-  delete is as open to another gateway's. On its emulator a purge run at each write of a new
-  key's PUT left the key listed in 3 of 64 runs of the test. Plan task V53
-  carries what rgw-go can do.
+- **rgw-go:** does not reproduce it as the sender: the write that carries the
+  repair compares the entry's stored value, or on a bucket never versioned that
+  the key has no OLH entry (`docs/differences.md`, "A listing's repair of a plain
+  entry lands only on the entry it was made from"). Before, a purge run at each
+  write of a new key's PUT left the key listed in 3 of 64 runs of the test. A late
+  update of another gateway's still lands, and one DELETE of the version `null` or
+  one purge removes what it listed (`docs/differences.md`, "A delete of the null
+  version takes an index entry without data"). After a PUT of a version that holds
+  only on a bucket never versioned; on a suspended or an enabled one plan task V56
+  does it. Plan tasks V55, V56 and V57 carry
+  the states this leaves.
 - **Upstream:** [#81603](https://tracker.ceph.com/issues/81603) (Fix Under
   Review) reports the overwrite for the list entries that racing PUTs and
   DELETEs orphan, not for a late suggestion. Its fix,

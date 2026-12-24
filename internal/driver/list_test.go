@@ -317,14 +317,18 @@ var _ = Describe("ListObjects", func() {
 					got = append(got, "assert_exists")
 				case *radosclient.ExecStep:
 					got = append(got, v.Method)
+				case *radosclient.OmapCmpStep:
+					Expect(v.Key).To(Equal(rgwcls.OLHDataKey("gone")))
+					Expect(v.Value).To(BeNil())
+					got = append(got, "no OLH entry")
 				default:
 					got = append(got, fmt.Sprintf("%T", v))
 				}
 			}
 			Expect(got).To(Equal(methods))
 		},
-		Entry("Squid, v19.2.6 rgw_rados.cc:9899-9912", denc.Squid, []string{"dir_suggest_changes"}),
-		Entry("Tentacle, v20.2.4 rgw_rados.cc:10819-10832", denc.Tentacle, []string{"assert_exists", "guard_bucket_resharding", "dir_suggest_changes"}),
+		Entry("Squid, v19.2.6 rgw_rados.cc:9899-9912", denc.Squid, []string{"no OLH entry", "dir_suggest_changes"}),
+		Entry("Tentacle, v20.2.4 rgw_rados.cc:10819-10832", denc.Tentacle, []string{"assert_exists", "guard_bucket_resharding", "no OLH entry", "dir_suggest_changes"}),
 	)
 	It("lists unordered by shard without common prefixes", func(ctx SpecContext) {
 		for _, n := range []string{"a", "b", "c", "d"} {

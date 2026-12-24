@@ -91,6 +91,9 @@ type nullRemoval struct {
 	cleared bool
 	// backoffs is the waits spent on another write's link (yield).
 	backoffs int
+	// asked is set once the class was asked to remove an entry whose pending
+	// ops this gateway's clock has expired (remark).
+	asked bool
 }
 
 // nullInstances are the instances the null version is indexed at.
@@ -506,6 +509,11 @@ func (n *nullRemoval) step(ctx context.Context) (bool, error) {
 	if storesNull(head) {
 		return n.yield(ctx, e)
 	}
+	if unmarked, err := n.unmarked(ctx, e, head); err != nil {
+		return false, err
+	} else if unmarked {
+		return false, n.remark(ctx, e)
+	}
 	for i := range nullInstances {
 		switch {
 		case n.dels[i] != nil:
@@ -549,7 +557,65 @@ func (n *nullRemoval) step(ctx context.Context) (bool, error) {
 			w.OmapRmKeys(keys)
 		})
 	}
+	if !e.marked && head.Exists {
+		return false, n.busy() // a write is on the entry the version marker would take (unmarked)
+	}
 	return false, n.unlinkMarker(ctx, e, null[0].Key.Instance)
+}
+
+// unmarked reports whether the key has lost the version marker its OLH entry goes
+// with, and no write of it is under way on the entry in its place. A listing's
+// late repair of the plain object the key once was put that entry there
+// (docs/ceph-upstream-bugs.md, "radosgw's listing repair of a key's plain entry
+// lands after a delete and overwrites the version marker"), and a removal of the
+// null version takes it with nothing in its place. Without the marker the class
+// does not find the null version's delete marker, logs its unlink as the OLH's
+// removal, and refuses the next link.
+//
+// A key without a head is to lose its OLH entry (retire): a marker put back until
+// then would hide a write that read the key before it.
+func (n *nullRemoval) unmarked(ctx context.Context, e *nullEntries, head *op.ObjectState) (bool, error) {
+	if e.olh == nil || e.marked || !head.Exists {
+		return false, nil
+	}
+	var last time.Time
+	if e.plain != nil {
+		for _, p := range e.plain.PendingMap {
+			if p.Info.Timestamp.After(last) {
+				last = p.Info.Timestamp
+			}
+		}
+	}
+	if last.IsZero() {
+		return true, nil
+	}
+	if n.asked {
+		return false, nil // the class kept the entry: by its clock an op is live
+	}
+	timeout, err := n.s.indexTagTimeout(ctx, n.idx.x)
+	return err == nil && n.s.now().After(last.Add(timeout)), err
+}
+
+// remark puts the version marker back, in the place of the entry a listing's
+// repair left there and its count in the bucket's stats, if there is one.
+//
+// The class removes no entry with an op pending that its own clock has not
+// expired, and answers success all the same. A marker written in that op would
+// take the op of a live write whenever this gateway's clock is ahead, so such an
+// entry is asked for alone, and the next step puts the marker back once it is
+// gone.
+func (n *nullRemoval) remark(ctx context.Context, e *nullEntries) error {
+	pending := e.plain != nil && len(e.plain.PendingMap) > 0
+	err := n.write(ctx, e, func(w *radosclient.WriteOp) {
+		if e.plain != nil {
+			rgw.SuggestChanges(w, []rgw.Suggestion{{Op: rgw.SuggestRemove, Log: n.idx.x.logOp(), Entry: *e.plain}}, n.s.release)
+		}
+		if !pending {
+			n.idx.putMarker(w)
+		}
+	})
+	n.asked = n.asked || pending && err == nil
+	return err
 }
 
 // yield ends the removals still prepared when another write's data is on the

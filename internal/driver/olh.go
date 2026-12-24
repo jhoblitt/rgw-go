@@ -186,7 +186,9 @@ type olhInited struct {
 // when the unlink lands. Held is other index entries the caller read, which
 // the op compares unchanged with it, one without a value as absent. A refusal
 // of an unlink that carries OLH is errOLHEntryMoved, never tried again on the
-// same reads.
+// same reads. Plain says that the caller read the null version's data from a
+// plain entry no write is pending on (settledPlain), so that a head without
+// that data ends the unlink with errDataless.
 type olhUnlink struct {
 	Epoch       uint64
 	NullVersion bool
@@ -197,6 +199,7 @@ type olhUnlink struct {
 	NoMarker    bool
 	OLH         *rgw.BIEntry
 	Held        []rgw.BIEntry
+	Plain       bool
 }
 
 // errOLHEntryMoved ends an unlink whose name's OLH entry is no longer the one
@@ -656,6 +659,9 @@ func (s *Store) unlinkVersion(ctx context.Context, rec *op.BucketRecord, key met
 				return unlinkNotSent, nil, fmt.Errorf("%w: unlinking %s: the head's write tag is not the one expected", op.ErrConcurrentModification, what)
 			}
 			initTag = p.ExpectTag
+		}
+		if p.Plain && !storesNull(head) {
+			return unlinkNotSent, nil, fmt.Errorf("unlinking %s: %w", what, errDataless)
 		}
 		tagged := olhTagged(head)
 		if !tagged && key.Instance == "" && !p.Marker && p.OLH == nil {

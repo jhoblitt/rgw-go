@@ -116,31 +116,11 @@ func (s *Store) clearStrandedOnce(ctx context.Context, idx *bucketOLHIndex, key 
 	case !marked:
 		return false, marked, nil
 	}
-	head := &op.ObjectState{Bucket: rec, Key: olhHeadKey(key)}
-	e, olh, err := idx.getOLHBI(ctx, head)
-	switch {
-	case errors.Is(err, radosclient.ErrNotFound):
-		return false, marked, nil
-	case err != nil:
-		return false, marked, fmt.Errorf("reading the olh entry of %s: %w", what, err)
-	case e.Exists || !e.PendingRemoval:
-		return false, marked, nil
+	e, olh, stranded, err := s.strandedOLH(ctx, idx, key)
+	if err != nil || !stranded {
+		return false, marked, err
 	}
-	cur, err := s.readOLHHead(ctx, rec, head.Key)
-	switch {
-	case err != nil:
-		return false, marked, fmt.Errorf("reading the olh head of %s: %w", what, err)
-	case cur.Exists:
-		return false, marked, nil
-	}
-	left, err := s.removalsLeft(ctx, rec, e.PendingLog)
-	switch {
-	case err != nil:
-		return false, marked, fmt.Errorf("looking for what the olh of %s leaves behind its version marker: %w", what, err)
-	case left:
-		return false, marked, nil
-	}
-	head.Attrs = map[string][]byte{meta.AttrOLHIDTag: []byte(e.Tag)}
+	head := &op.ObjectState{Bucket: rec, Key: olhHeadKey(key), Attrs: map[string][]byte{meta.AttrOLHIDTag: []byte(e.Tag)}}
 	retry, err = idx.clearOnce(ctx, head, olhClear{olh: &olh, written: true})
 	switch {
 	case retry, errors.Is(err, radosclient.ErrCanceled):
@@ -175,6 +155,39 @@ func (s *Store) clearLeftOLH(ctx context.Context, idx *bucketOLHIndex, head *op.
 		return false, fmt.Errorf("clearing the olh entry a replay left: %w", err)
 	}
 	return true, nil
+}
+
+// strandedOLH reads the OLH entry of key's name through idx and reports
+// whether nothing but its clear is left to come: the entry is marked for removal
+// and holds no version, no head exists, and no version its log names for removal
+// is left (removalsLeft). A null version's data entry behind the version marker
+// may be, which the clear moves (unfileNull). olh is the entry as stored, its
+// zero value when there is none.
+func (s *Store) strandedOLH(ctx context.Context, idx *bucketOLHIndex, key meta.ObjKey) (e rgw.OLHEntry, olh rgw.BIEntry, stranded bool, err error) {
+	rec := idx.x.rec
+	what := rec.Info.Bucket.Name + "/" + key.Name
+	head := &op.ObjectState{Bucket: rec, Key: olhHeadKey(key)}
+	e, olh, err = idx.getOLHBI(ctx, head)
+	switch {
+	case errors.Is(err, radosclient.ErrNotFound):
+		return rgw.OLHEntry{}, rgw.BIEntry{}, false, nil
+	case err != nil:
+		return e, olh, false, fmt.Errorf("reading the olh entry of %s: %w", what, err)
+	case e.Exists || !e.PendingRemoval:
+		return e, olh, false, nil
+	}
+	cur, err := s.readOLHHead(ctx, rec, head.Key)
+	switch {
+	case err != nil:
+		return e, olh, false, fmt.Errorf("reading the olh head of %s: %w", what, err)
+	case cur.Exists:
+		return e, olh, false, nil
+	}
+	left, err := s.removalsLeft(ctx, rec, e.PendingLog)
+	if err != nil {
+		return e, olh, false, fmt.Errorf("looking for what the olh of %s leaves behind its version marker: %w", what, err)
+	}
+	return e, olh, !left, nil
 }
 
 // nullDataKey is the omap key of the null version's data entry of key's

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jhoblitt/rgw-go/internal/cls/rgw"
+	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/objectlock"
 	"github.com/jhoblitt/rgw-go/internal/op"
@@ -361,14 +362,32 @@ func headNullData(head *op.ObjectState, p op.DeleteParams) bool {
 // p.Expect, which a replaced version no longer matches, answers the refusal,
 // ConcurrentModification.
 //
+// A null version read from a settled plain entry (settledPlain) whose head
+// stores no data is none: a listing's late repair put the entry there
+// (dropDataless). The entry is taken, and the delete then starts again and
+// removes what is the null version without it. Finding none is a success then,
+// as the entry was what the caller saw listed. p's conditions are checked again
+// on what is found, so a refusal can come with the entry gone.
+//
 // olh, when not nil, is the name's OLH entry as the caller read it before it
 // chose to remove the version for its place among the name's versions, which
 // the unlink's op compares (olhUnlink.OLH): one that moved is
 // errOLHEntryMoved, with nothing removed.
 func (s *Store) removeVersion(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, p op.DeleteParams, olh *rgw.BIEntry) (*op.DeleteObjectResult, error) {
+	dropped := false
 	for tries := 1; ; tries++ {
-		res, err := s.removeVersionOnce(ctx, rec, key, p, olh)
+		res, bi, err := s.removeVersionOnce(ctx, rec, key, p, olh)
 		restart := errors.Is(err, errMarkerLinked) || errors.Is(err, errMarkerCleared) || p.Expect == nil && errors.Is(err, errMarkerGone)
+		switch {
+		case errors.Is(err, errDataless):
+			derr := s.dropDataless(ctx, rec, key, bi)
+			if derr != nil && !errors.Is(derr, radosclient.ErrCanceled) {
+				return nil, derr
+			}
+			restart, dropped = true, dropped || derr == nil
+		case dropped && errors.Is(err, op.ErrNoSuchKey):
+			return &op.DeleteObjectResult{VersionID: key.Instance}, nil
+		}
 		if !restart || tries >= olhAttempts {
 			return res, err
 		}
@@ -381,8 +400,8 @@ func (s *Store) removeVersion(ctx context.Context, rec *op.BucketRecord, key met
 var errMarkerCleared = fmt.Errorf("%w: the key's olh was cleared while its null version was read", op.ErrUnknown)
 
 // removeVersionOnce is one try of removeVersion, from its read of the
-// version's index entry.
-func (s *Store) removeVersionOnce(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, p op.DeleteParams, olh *rgw.BIEntry) (*op.DeleteObjectResult, error) {
+// version's index entry, which it answers as stored beside its result.
+func (s *Store) removeVersionOnce(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, p op.DeleteParams, olh *rgw.BIEntry) (*op.DeleteObjectResult, rgw.BIEntry, error) {
 	v := key
 	null := key.Instance == meta.NullInstance
 	if null {
@@ -396,34 +415,34 @@ func (s *Store) removeVersionOnce(ctx context.Context, rec *op.BucketRecord, key
 		marked, cerr := s.clearStrandedOLH(ctx, rec, v)
 		switch {
 		case cerr != nil:
-			return nil, fmt.Errorf("deleting %s: %w", versionName(rec, key), cerr)
+			return nil, bi, fmt.Errorf("deleting %s: %w", versionName(rec, key), cerr)
 		case !marked:
-			return nil, fmt.Errorf("deleting %s: %w", versionName(rec, key), errMarkerCleared)
+			return nil, bi, fmt.Errorf("deleting %s: %w", versionName(rec, key), errMarkerCleared)
 		}
 	}
 	switch {
 	case errors.Is(err, radosclient.ErrNotFound):
-		return nil, fmt.Errorf("%s: %w", versionName(rec, key), op.ErrNoSuchKey)
+		return nil, bi, fmt.Errorf("%s: %w", versionName(rec, key), op.ErrNoSuchKey)
 	case err != nil:
-		return nil, fmt.Errorf("reading the index entry of %s: %w", versionName(rec, key), err)
+		return nil, bi, fmt.Errorf("reading the index entry of %s: %w", versionName(rec, key), err)
 	}
 	if cerr := versionConditions(en.Meta, p); cerr != nil {
-		return nil, fmt.Errorf("deleting %s: %w", versionName(rec, key), cerr)
+		return nil, bi, fmt.Errorf("deleting %s: %w", versionName(rec, key), cerr)
 	}
-	u := olhUnlink{NullVersion: null, SkipUpdate: p.SkipOLHUpdate, Marker: en.Flags&rgw.FlagDeleteMarker != 0, OLH: olh}
+	u := olhUnlink{NullVersion: null, SkipUpdate: p.SkipOLHUpdate, Marker: en.Flags&rgw.FlagDeleteMarker != 0, OLH: olh, Plain: null && settledPlain(en, bi)}
 	if u.Marker && v.Instance == "" {
 		u.MarkerCmp = &olhMarkerCmp{bi: bi, en: en}
 	}
 	if p.Expect != nil {
 		tag, eerr := s.expectRemoval(ctx, rec, v, en, p.Expect)
 		if eerr != nil {
-			return nil, fmt.Errorf("deleting %s: %w", versionName(rec, key), eerr)
+			return nil, bi, fmt.Errorf("deleting %s: %w", versionName(rec, key), eerr)
 		}
 		u.ExpectTag, u.SkipUpdate = tag, false
 	} else if null && !u.Marker && comparesData(p) {
-		tag, jerr := s.nullDataJudged(ctx, rec, v, en, p)
+		tag, jerr := s.nullDataJudged(ctx, rec, v, en, p, u.Plain)
 		if jerr != nil {
-			return nil, fmt.Errorf("deleting %s: %w", versionName(rec, key), jerr)
+			return nil, bi, fmt.Errorf("deleting %s: %w", versionName(rec, key), jerr)
 		}
 		u.ExpectTag, u.SkipUpdate = tag, false
 	}
@@ -432,11 +451,11 @@ func (s *Store) removeVersionOnce(ctx context.Context, rec *op.BucketRecord, key
 	switch {
 	case err == nil && p.Expect != nil && !u.Marker:
 		if kerr := s.keptUnderLock(ctx, rec, v); kerr != nil {
-			return nil, fmt.Errorf("deleting %s: %w", versionName(rec, key), kerr)
+			return nil, bi, fmt.Errorf("deleting %s: %w", versionName(rec, key), kerr)
 		}
-		return &op.DeleteObjectResult{VersionID: key.Instance, DeleteMarker: en.Flags&rgw.FlagDeleteMarker != 0}, nil
+		return &op.DeleteObjectResult{VersionID: key.Instance, DeleteMarker: en.Flags&rgw.FlagDeleteMarker != 0}, bi, nil
 	case err == nil:
-		return &op.DeleteObjectResult{VersionID: key.Instance, DeleteMarker: en.Flags&rgw.FlagDeleteMarker != 0}, nil
+		return &op.DeleteObjectResult{VersionID: key.Instance, DeleteMarker: en.Flags&rgw.FlagDeleteMarker != 0}, bi, nil
 	case u.ExpectTag != nil && finalRefusal(err):
 		relist := func(ctx context.Context, clock *relistClock, rec *op.BucketRecord, v meta.ObjKey) error {
 			return s.relistVersion(ctx, clock, rec, v, olhTag)
@@ -444,9 +463,101 @@ func (s *Store) removeVersionOnce(ctx context.Context, rec *op.BucketRecord, key
 		if null {
 			relist = s.relistNull
 		}
-		return nil, s.refusedRemoval(ctx, rec, key, err, relist)
+		return nil, bi, s.refusedRemoval(ctx, rec, key, err, relist)
 	}
-	return nil, err
+	return nil, bi, err
+}
+
+// errDataless ends a delete of a null version whose plain entry was read
+// settled and whose data is not there.
+var errDataless = fmt.Errorf("%w: the null version's index entry has no data", op.ErrConcurrentModification)
+
+// settledPlain reports whether en, stored as bi, is a plain entry with no op
+// pending. A write under way can still have its op elsewhere: one that prepared
+// while the version marker stood has it on the null version's data entry behind
+// the marker, which dropDataless leaves there.
+func settledPlain(en rgw.DirEntry, bi rgw.BIEntry) bool {
+	return bi.Idx == en.Key.Name && en.Exists && len(en.PendingMap) == 0 && en.Flags&(rgw.FlagVer|rgw.FlagVerMarker) == 0
+}
+
+// dropDataless takes the plain entry of key's name, stored as bi, and its count
+// in the bucket's stats, the key's head storing no data. Such an entry is an
+// update that a listing of radosgw's sent while the key had data, and that landed
+// over the version marker a delete had left (docs/ceph-upstream-bugs.md,
+// "radosgw's listing repair of a key's plain entry lands after a delete and
+// overwrites the version marker"; docs/differences.md, "A delete of the null
+// version takes an index entry without data").
+//
+// What the marker stood for goes with the entry or comes back. While the name's
+// OLH entry holds a version, the marker goes back: without it the class finds
+// neither the null version nor its delete marker. An OLH entry that only waits
+// for its clear (strandedOLH) is cleared instead. A write that read the key
+// before this, and found no marker then, would complete its entry behind one,
+// where no listing shows it (clearStrandedOLH). With the null version's data entry
+// still there the marker goes back: the clear that is to come moves that entry
+// (unfileNull), and this delete, which starts again, may have to remove it first.
+//
+// The removal is the one a listing suggests, and compares both entries as read,
+// radosclient.ErrCanceled when either changed. The compare of the plain entry is
+// what keeps a write that began since the head was read. The clear also compares
+// that the null version's data entry is still missing.
+//
+// The class does not log a plain omap write, so the new shards of a v20 reshard
+// that is recording writes would miss the marker: such a shard is SlowDown, with
+// nothing changed.
+func (s *Store) dropDataless(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, bi rgw.BIEntry) error {
+	what := versionName(rec, key)
+	idx := s.newOLHIndex(rec, key)
+	en := rgw.DecodeDirEntry(denc.NewDecoder(bi.Data))
+	e, olh, stranded, err := s.strandedOLH(ctx, idx, key)
+	if err != nil {
+		return err
+	}
+	if stranded {
+		data, derr := idx.rawEntry(ctx, nullDataKey(key))
+		if derr != nil {
+			return fmt.Errorf("reading the null version's data entry of %s: %w", what, derr)
+		}
+		stranded = data == nil
+	}
+	if olh.Data != nil {
+		h, herr := s.shardHeader(ctx, idx.x)
+		if herr != nil {
+			return herr
+		}
+		if h.NewInstance.ReshardStatus == rgw.ReshardInLogRecord {
+			return fmt.Errorf("%w: the bucket index of %s is resharding", op.ErrSlowDown, rec.Info.Bucket.Name)
+		}
+	}
+	err = idx.x.guardedWrite(ctx, func(w *radosclient.WriteOp) {
+		w.OmapCmp(bi.Idx, radosclient.CmpEQ, bi.Data)
+		w.OmapCmp(rgw.OLHDataKey(idx.olhKey().Name), radosclient.CmpEQ, olh.Data)
+		if stranded {
+			w.OmapCmp(nullDataKey(key), radosclient.CmpEQ, nil)
+		}
+		rgw.SuggestChanges(w, []rgw.Suggestion{{Op: rgw.SuggestRemove, Log: idx.x.logOp(), Entry: en}}, s.release)
+		switch {
+		case stranded:
+			rgw.ClearOLH(w, rgw.ClearOLHOp{Key: idx.olhKey(), OLHTag: e.Tag}, s.release)
+		case olh.Data != nil:
+			idx.putMarker(w)
+		}
+	})
+	if err != nil {
+		return fmt.Errorf("removing the index entry without data of %s: %w", what, err)
+	}
+	slog.InfoContext(ctx, "removed an index entry that listed a key without data",
+		slog.String("bucket", rec.Info.Bucket.Name), slog.String("key", key.Name))
+	return nil
+}
+
+// putMarker adds to w the version marker of b's key, as the class writes it. An
+// op of the class's reads no value a plain omap write of the same op left, so the
+// ones before it in w see the entry it replaces.
+func (b *bucketOLHIndex) putMarker(w *radosclient.WriteOp) {
+	marker := rgw.NewDirEntry()
+	marker.Key, marker.Flags = b.olhKey(), rgw.FlagVerMarker
+	w.OmapSet(map[string][]byte{marker.Key.Name: encodeAt(marker, b.x.s.release)})
 }
 
 // expectRemoval checks e, a DeleteParams.Expect, against v's version before
@@ -559,11 +670,15 @@ func comparesData(p op.DeleteParams) bool {
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1082-L1109 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1217-L1244 at v20.2.4).
 // A head that shows other data is ConcurrentModification with nothing
-// written, as an Expect the head no longer matches is (expectRemoval).
-func (s *Store) nullDataJudged(ctx context.Context, rec *op.BucketRecord, v meta.ObjKey, en rgw.DirEntry, p op.DeleteParams) ([]byte, error) {
+// written, as an Expect the head no longer matches is (expectRemoval). plain is
+// olhUnlink's.
+func (s *Store) nullDataJudged(ctx context.Context, rec *op.BucketRecord, v meta.ObjKey, en rgw.DirEntry, p op.DeleteParams, plain bool) ([]byte, error) {
 	head, err := s.readOLHHead(ctx, rec, v)
 	if err != nil {
 		return nil, fmt.Errorf("reading its head: %w", err)
+	}
+	if plain && !storesNull(head) {
+		return nil, errDataless
 	}
 	_, pending := s.checkPendingOLHEntries(ctx, head)
 	if !head.Exists || !headShows(head, en.Meta, p, len(pending) > 0) {

@@ -554,6 +554,214 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 				})
 			}
 
+			// lateRepair is what a radosgw's listing sent of k: an entry with flags,
+			// none when k was a plain object and those of a version's list entry for
+			// the null version's.
+			lateRepair := func(flags uint16) rgwcls.DirEntry {
+				en := rgwcls.NewDirEntry()
+				en.Key.Name, en.Exists, en.Flags, en.Tag = "k", true, flags, "a-put"
+				en.Ver = rgwcls.EntryVer{Pool: c.PoolID(testDataPool), Epoch: 1}
+				en.Meta = rgwcls.DirEntryMeta{Category: rgwcls.CategoryMain, Size: 3, AccountedSize: 3, Mtime: clk.Now()}
+				return en
+			}
+			// lateUpdate lands over k's version marker the update made while k was a
+			// plain object.
+			lateUpdate := func(ctx context.Context) {
+				GinkgoHelper()
+				landLateUpdate(ctx, c, shard, lateRepair(0), rel)
+			}
+			expectMarked := func() {
+				GinkgoHelper()
+				marker, ok := c.Entry(rookIndexPool, "", shard, "k")
+				Expect(ok).To(BeTrue(), "the key has no version marker beside its OLH entry")
+				Expect(marker.Flags).To(Equal(rgwcls.FlagVerMarker))
+				Expect(marker.Exists).To(BeFalse())
+			}
+			for _, versions := range nullStarts {
+				if slices.Equal(versions, []string{""}) {
+					continue
+				}
+				DescribeTable(fmt.Sprintf("puts back the version marker a late repair of radosgw's took, over %q", versions),
+					func(ctx SpecContext, deleted bool, flags uint16, repair byte) {
+						start(ctx, versions...)
+						if deleted {
+							Expect(del(ctx, "")).To(Succeed())
+						}
+						if repair == rgwcls.SuggestUpdate {
+							landLateUpdate(ctx, c, shard, lateRepair(flags), rel)
+						} else {
+							p, err := c.Pool(ctx, rookIndexPool, "")
+							Expect(err).NotTo(HaveOccurred())
+							w := radosclient.NewWriteOp()
+							rgwcls.SuggestChanges(w, []rgwcls.Suggestion{{Op: repair, Entry: lateRepair(flags)}}, rel)
+							Expect(p.Write(ctx, shard, w, radosclient.OpFlagNone)).Error().NotTo(HaveOccurred())
+							Expect(c.Object(rookIndexPool, "", shard).Omap).NotTo(HaveKey("k"))
+						}
+						noRemovalLogged()
+						Expect(del(ctx, "")).To(Succeed())
+						expectDeleted(ctx, slices.Contains(versions, "v1"))
+						expectMarked()
+						w := radosgwPut(ctx, "")
+						for _, step := range w.Steps() {
+							step(ctx)
+						}
+						Expect(w.acked).To(BeTrue(), "the key takes a null write as before")
+						expectServed(ctx, w)
+						Expect(del(ctx, "")).To(Succeed())
+						expectDeleted(ctx, slices.Contains(versions, "v1"))
+					},
+					Entry("an update made from the plain object", false, uint16(0), rgwcls.SuggestUpdate),
+					Entry("one that lands after a DELETE", true, uint16(0), rgwcls.SuggestUpdate),
+					Entry("one made from the null version's list entry", false, rgwcls.FlagVer|rgwcls.FlagCurrent, rgwcls.SuggestUpdate),
+					Entry("one made from it that lands after a DELETE", true, rgwcls.FlagVer|rgwcls.FlagCurrent, rgwcls.SuggestUpdate),
+					Entry("a removal", false, uint16(0), rgwcls.SuggestRemove),
+					Entry("a removal that lands after a DELETE", true, uint16(0), rgwcls.SuggestRemove),
+				)
+				It(fmt.Sprintf("finishes a delete that met a late update of radosgw's and stopped at any of its writes, over %q", versions), func(ctx SpecContext) {
+					for n := int64(0); ; n++ {
+						By(fmt.Sprintf("stopping after %d writes", n))
+						open(ctx, r)
+						start(ctx, versions...)
+						lateUpdate(ctx)
+						noRemovalLogged()
+						dc := &dyingCluster{Cluster: c}
+						dc.left.Store(1 << 40)
+						dying := gateway(ctx, dc)
+						dc.left.Store(n)
+						_, err := dying.DeleteObject(ctx, rec, plainKey, op.DeleteParams{})
+						settle(dying)
+						stopped := dc.died.Load()
+						bury(dying)
+						if !stopped {
+							Expect(err).NotTo(HaveOccurred())
+							Expect(n).To(BeNumerically(">=", 4))
+							return
+						}
+						expectOLHWhole()
+						clk.Advance(5 * time.Minute)
+						Expect(del(ctx, "")).To(Succeed())
+						expectDeleted(ctx, slices.Contains(versions, "v1"))
+						expectMarked()
+					}
+				})
+			}
+
+			for _, versions := range [][]string{{"v1"}, {"v1", ""}, {"v1", "null", ""}} {
+				It(fmt.Sprintf("waits for a write on the entry a late update of radosgw's left, until the index takes it for dead, over %q", versions), func(ctx SpecContext) {
+					start(ctx, versions...)
+					lateUpdate(ctx)
+					noRemovalLogged()
+					Expect(s.NewIndexOpForTest(rec, plainKey, "a-dead-put").Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
+					err := del(ctx, "")
+					if len(versions) > 1 { // a null version to unlink
+						Expect(err).To(MatchError(op.ErrSlowDown))
+						Expect(del(ctx, "")).To(MatchError(op.ErrSlowDown))
+					}
+					en, ok := c.Entry(rookIndexPool, "", shard, "k")
+					Expect(ok).To(BeTrue())
+					Expect(en.PendingMap).To(HaveLen(1), "the write can still complete")
+					clk.Advance(5 * time.Minute)
+					Expect(del(ctx, "")).To(Succeed())
+					expectDeleted(ctx, true)
+					expectMarked()
+				})
+			}
+			It("logs the removal of a late update of radosgw's in a zone that logs data", func(ctx SpecContext) {
+				start(ctx, "v1") // with null data, the removal of that takes the entry
+				lateUpdate(ctx)
+				logData(c)
+				g := gateway(ctx, c)
+				DeferCleanup(g.Close)
+				Expect(g.Zone().LogData).To(BeTrue())
+				Expect(g.DeleteObject(ctx, rec, plainKey, op.DeleteParams{})).Error().NotTo(HaveOccurred())
+				settle(g)
+				expectDeleted(ctx, true)
+				sent := c.Suggestions(rookIndexPool, "", shard)
+				Expect(sent[len(sent)-1]).To(And(HaveField("Op", rgwcls.SuggestRemove), HaveField("Log", true)))
+			})
+
+			// The PUT meets the key without its version marker, as the marker goes
+			// back and with it there.
+			for _, versions := range [][]string{{"null"}, {"v1", ""}, {"v1", "null", ""}} {
+				It(fmt.Sprintf("loses no acknowledged write that meets a delete over a late update of radosgw's, over %q", versions), func(ctx SpecContext) {
+					// meet runs the first n steps of a PUT before index write from of a
+					// delete, and the others once it wrote the index upTo times more, or
+					// is over. It reports whether the delete made write from.
+					meet := func(from, upTo int64, n int) bool {
+						By(fmt.Sprintf("%d steps of a PUT before index write %d of the delete, and the others %d writes on", n, from, upTo))
+						open(ctx, r)
+						driver.SetCondSleepForTest(s, func(context.Context, time.Duration) error { return nil })
+						start(ctx, versions...)
+						lateUpdate(ctx)
+						w := radosgwPut(ctx, "")
+						steps := w.Steps()
+						run := func(steps []func(context.Context)) {
+							for _, step := range steps {
+								step(ctx)
+							}
+						}
+						var seen, since atomic.Int64
+						met, finished := false, false
+						c.BeforeWrite(rookIndexPool, "", shard, func(*fakerados.Object) {
+							if seen.Add(1) != from {
+								return
+							}
+							met = true
+							run(steps[:n])
+							c.AfterWrite(rookIndexPool, "", shard, func() {
+								if since.Add(1) == upTo {
+									finished = true
+									noRemovalLogged()
+									run(steps[n:])
+								}
+							})
+						})
+						err := del(ctx, "")
+						c.BeforeWrite(rookIndexPool, "", shard, nil)
+						noRemovalLogged()
+						if !met {
+							Expect(err).NotTo(HaveOccurred())
+							return false
+						}
+						if err != nil {
+							Expect(err).To(Or(MatchError(op.ErrSlowDown), MatchError(op.ErrConcurrentModification)))
+						}
+						if !finished {
+							run(steps[n:])
+						}
+						if w.acked && len(head().Data) > 0 {
+							// The PUT leaves the version it wrote over listed, and counted,
+							// when it found the entry the late update left.
+							Expect(readAsRadosgw(ctx, w.rgwWriter)).To(Equal("radosgw's"))
+							Expect(data(ctx)).To(Equal("radosgw's"))
+							Expect(listed()).To(ContainElement(""))
+							en, ok := c.InstanceEntry(rookIndexPool, "", shard, rgwcls.ObjKey{Name: "k"})
+							Expect(ok).To(BeTrue(), "the write's entry is gone")
+							Expect(en.Tag).To(Equal(w.tag))
+							Expect(en.Exists).To(BeTrue())
+						}
+						clk.Advance(5 * time.Minute)
+						Expect(del(ctx, "")).To(Succeed())
+						if slices.Contains(versions, "v1") {
+							Expect(listed()).To(Equal([]string{"v1"}))
+							Expect(data(ctx)).To(Equal(string(body("old v1"))))
+						} else {
+							Expect(listed()).To(BeEmpty())
+							Expect(data(ctx)).To(BeEmpty())
+						}
+						expectMarked()
+						return true
+					}
+					for from := int64(1); meet(from, 1, 0); from++ {
+						for n := 1; n < 9; n++ {
+							for _, upTo := range []int64{1, 2, 4, 100} {
+								meet(from, upTo, n)
+							}
+						}
+					}
+				})
+			}
+
 			// clears removes k's head as a radosgw's clear_olh does, once a delete
 			// has taken its data, and runs then.
 			clears := func(ctx context.Context, then func()) {
@@ -580,6 +788,35 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 				}
 				Expect(w.acked).To(BeTrue())
 				expectServed(ctx, w)
+			})
+
+			It("lists a write that found no head, once a radosgw cleared it, over a late update of radosgw's", func(ctx SpecContext) {
+				for n := int64(1); ; n++ {
+					By(fmt.Sprintf("the write going on after index write %d of the delete since the clear", n))
+					open(ctx, r)
+					start(ctx, "null", "null")
+					lateUpdate(ctx)
+					w := radosgwPut(ctx, "")
+					steps := w.Steps()
+					var writes atomic.Int64
+					clears(ctx, func() {
+						steps[0](ctx)
+						c.AfterWrite(rookIndexPool, "", shard, func() {
+							if writes.Add(1) == n {
+								for _, step := range steps[1:] {
+									step(ctx)
+								}
+							}
+						})
+					})
+					Expect(del(ctx, "")).To(Succeed())
+					if writes.Load() < n {
+						Expect(n).To(BeNumerically(">", 2))
+						return
+					}
+					Expect(w.acked).To(BeTrue())
+					expectServed(ctx, w)
+				}
 			})
 
 			It("lists a write that prepared its entry behind the version marker since a radosgw cleared the head", func(ctx SpecContext) {

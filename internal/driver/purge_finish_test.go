@@ -999,17 +999,12 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 					Expect(st.Exists).To(BeTrue(), "%s: version %q is listed", when, key.Instance)
 				}
 			}
-			// A new key's PUT on a suspended bucket is not here: the purge's own
-			// listing deletes it, and the update that listing suggested for its entry
-			// can land after the delete and list the key again without data
-			// (docs/ceph-upstream-bugs.md, "radosgw's listing repair of a key's plain
-			// entry lands after a delete and overwrites the version marker"). Plan
-			// task V53 puts the case back.
 			for what, c := range map[string]struct {
 				suspended bool
 				leave     func(ctx context.Context)
 			}{
 				"a new key on a versioned bucket":  {},
+				"a new key on a suspended bucket":  {suspended: true},
 				"a leftover on a versioned bucket": {leave: func(ctx context.Context) { f.put(ctx, f.s, "k"); f.leave(rec, "k") }},
 				"a leftover on a suspended bucket": {suspended: true, leave: func(ctx context.Context) { f.put(ctx, f.s, "k"); f.leave(rec, "k") }},
 				"a leftover null version": {suspended: true, leave: func(ctx context.Context) {
@@ -1019,6 +1014,9 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 					f.leave(rec, "k")
 				}},
 			} {
+				// A purge lists the plain entry of a new key and deletes the key,
+				// so none is refused for the PUT under way.
+				deletes := c.suspended && c.leave == nil
 				start := func(ctx context.Context) {
 					GinkgoHelper()
 					if c.leave != nil {
@@ -1072,7 +1070,9 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 						Expect(f.listed(ctx)).To(ContainElement(HaveField("Name", "k")), when)
 						served(ctx, when)
 					}
-					Expect(refused).To(BeNumerically(">", 0), "purges that met the PUT under way")
+					if !deletes {
+						Expect(refused).To(BeNumerically(">", 0), "purges that met the PUT under way")
+					}
 				})
 				It("removes what a PUT that died at any of its writes left, once the tag timeout is over, of "+what, func(ctx SpecContext) {
 					refused := 0
@@ -1101,7 +1101,9 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 						}
 						f.gone(ctx, rec)
 					}
-					Expect(refused).To(BeNumerically(">", 0))
+					if !deletes {
+						Expect(refused).To(BeNumerically(">", 0))
+					}
 				})
 			}
 			It("does not wait for a version's entry whose time is far ahead of the clock", func(ctx SpecContext) {
