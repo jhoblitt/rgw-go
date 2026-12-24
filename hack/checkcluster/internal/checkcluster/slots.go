@@ -147,7 +147,9 @@ func (l locks) free(held []*os.File, n int) ([]*os.File, error) {
 			continue
 		}
 		held = append(held, f)
-		if _, err := f.WriteAt([]byte(holder()), 0); err != nil {
+		// A killed run leaves its name behind.
+		_, err = f.WriteAt([]byte(holder()), 0)
+		if err = errors.Join(f.Truncate(int64(len(holder()))), err); err != nil {
 			return held, fmt.Errorf("naming the holder of a slot: %w", err)
 		}
 	}

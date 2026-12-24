@@ -255,6 +255,18 @@ var _ = Describe("the process slots", func() {
 		release()
 	})
 
+	It("name the process that holds them, whatever a killed one left there", func(ctx SpecContext) {
+		dir := GinkgoT().TempDir()
+		slot := filepath.Join(dir, "rgw-go-check.c.slot0")
+		Expect(os.WriteFile(slot, []byte("pid 1234567 in /a/directory/longer/than/any/other"+strings.Repeat("/longer", 40)), 0o600)).To(Succeed())
+		release, err := checkcluster.NewLocks(dir).Slots(ctx, 1, func([]string) {})
+		Expect(err).NotTo(HaveOccurred())
+		defer release()
+		wd, err := os.Getwd()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(os.ReadFile(slot)).To(BeEquivalentTo(fmt.Sprintf("pid %d in %s", os.Getpid(), wd)))
+	})
+
 	It("give up when the caller does", func(ctx SpecContext) {
 		held := take(ctx, checkcluster.Slots)
 		defer held()
