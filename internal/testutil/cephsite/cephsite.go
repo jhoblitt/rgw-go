@@ -64,9 +64,9 @@ func New(ctx context.Context, cfg Config) *Store {
 	s := &Store{options: map[string]string{
 		"rgw_realm_root_pool": root.String(), "rgw_zonegroup_root_pool": root.String(),
 		"rgw_zone_root_pool": root.String(), "rgw_period_root_pool": root.String(),
-		// By their ids, the zone and the zonegroup need no object that maps
-		// their names.
+		// rgw-go finds them by their ids, radosgw by their names.
 		"rgw_zone_id": cfg.Params.ID, "rgw_zonegroup_id": cfg.ZoneGroup.ID,
+		"rgw_zone": cfg.Params.Name, "rgw_zonegroup": cfg.ZoneGroup.Name,
 		// Each control object and garbage collection shard is a write the
 		// store makes as it opens.
 		"rgw_num_control_oids": "1", "rgw_gc_max_objs": "1",
@@ -84,8 +84,9 @@ func New(ctx context.Context, cfg Config) *Store {
 	return s
 }
 
-// Args are the site's options as an rgw-go's command line takes them, for a
-// spec that has a gateway open the site on a connection of its own.
+// Args are the site's options as a gateway's command line takes them, for a
+// spec that has an rgw-go or a radosgw open the site on a connection of its
+// own.
 func (s *Store) Args() []string {
 	var args []string
 	for _, name := range slices.Sorted(maps.Keys(s.options)) {
@@ -233,6 +234,8 @@ func (cfg Config) objects() []object {
 	objs := []object{
 		{meta.ZoneInfoOID(cfg.Params.ID), cfg.Params},
 		{meta.ZoneGroupInfoOID(cfg.ZoneGroup.ID), cfg.ZoneGroup},
+		{meta.ZoneNameOID(cfg.Params.Name), meta.NameToID{ObjID: cfg.Params.ID}},
+		{meta.ZoneGroupNameOID(cfg.ZoneGroup.Name), meta.NameToID{ObjID: cfg.ZoneGroup.ID}},
 	}
 	if cfg.Realm.ID == "" {
 		return objs
