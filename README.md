@@ -85,6 +85,12 @@ to a commit SHA: run `pinact run` after editing a workflow and `actionlint`
 before committing it. Where a `Makefile` is present, `make check` is the local gate,
 `make tools` installs the pinned linter, and that pin lives in the `Makefile`.
 
+`make check` runs no spec that needs a Ceph cluster, and its last line says how many
+that is. `make check-cluster RELEASE=squid|tentacle` runs those that can share one
+([hack/rooket/README.md](hack/rooket/README.md), "Specs that share a cluster"); the
+`integration` workflow runs them all on both releases, and its last job fails unless
+the reports show that each ran and passed.
+
 The integration suite and the phase 0 gate run against disposable one-worker Rook
 clusters, one each for Squid and Tentacle, which [rooket](https://github.com/jhoblitt/rooket)
 stands up on kind. The `integration` workflow runs them on every pull request and on
@@ -95,8 +101,9 @@ workflows and their files under `.github/`, `.commitlintrc.yml`, `.golangci.yml`
 `.goreleaser.yaml`, it brings up both releases' clusters, and after the gate it
 checks radosgw's go-ceph rgw/admin outcomes against `test/admin/baseline/`, then
 runs `make admin-parity` and `make admin-gate` against rgw-go; otherwise it passes
-without a cluster. It does not run the seam microbenchmark. Its `integration` job is
-the check to require.
+without a cluster. No cluster starts until lint, the static checks, govulncheck and
+the build against Squid (`static.yml`) have passed. It does not run the seam
+microbenchmark. Its `integration` job is the check to require.
 
 The `s3tests` workflow runs on every pull request. When the pull request changes the
 S3 path, anything under `internal/`, `cmd/`, `hack/s3tests/`, `hack/rooket/`,

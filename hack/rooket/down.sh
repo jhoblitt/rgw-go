@@ -3,6 +3,8 @@
 # removes that cluster through rooket: the kind cluster, its OSD disk
 # images and iSCSI targets (which, as their setup did, needs root), rooket's
 # state for it, and hack/rooket/out/<release>/. It touches no other cluster.
+# The shared cluster, which others' runs may be on, it takes down only for make
+# cluster-shared, which has kept them off and says so in RGW_GO_SHARED_DOWN.
 #
 # Usage: down.sh squid|tentacle
 set -euo pipefail
@@ -13,6 +15,8 @@ readonly script=down.sh
 # shellcheck source=hack/rooket/lib.sh
 source "${here}/lib.sh"
 use_release "${1:-}"
+[[ "${RGW_GO_CLUSTER:-}" != shared || "${RGW_GO_SHARED_DOWN:-}" == true ]] ||
+	die "${ROOKET_NAME} is every checkout's, and runs may be on it: make cluster-shared RELEASE=${release} REPLACE=true replaces it once none is"
 refuse_other_cluster
 
 # An rgw-go left running would outlive the cluster and the pid file that
@@ -23,4 +27,6 @@ refuse_other_cluster
 # out/ goes even when rooket fails, so a client config never outlives its
 # cluster; the script still exits with rooket's status.
 trap 'rm -rf "${out}"' EXIT
+image=$(osd_image)
 "${rooket}" down --delete-disks
+remove_disk "${image}"

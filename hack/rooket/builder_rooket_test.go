@@ -139,7 +139,29 @@ var _ = Describe("in-builder.sh", func() {
 			Expect(slices.Index(run, "make")).To(Equal(len(run)-2), "the command after the image")
 		})
 
-	DescribeTable("passes the Makefile's RGW_GO_SERVICE_MAP and RGW_GO_CLUSTER into the builder by name when set",
+	It("gives the builder the locks by which the host's runs share the cluster, for the user alone", func(ctx SpecContext) {
+		dir := GinkgoT().TempDir()
+		run, _, _, _ := inBuilder(ctx, "XDG_RUNTIME_DIR="+dir)
+		for _, name := range []string{"runs", "queue", "start", "slot0", "slot15"} {
+			name = "rgw-go-check.rgw-go-squid." + name
+			lock := filepath.Join(dir, name)
+			Expect(run).To(ContainElement(lock + ":/tmp/" + name))
+			info, err := os.Stat(lock)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(info.Mode().Perm() & 0o077).To(BeZero())
+		}
+		Expect(run).To(ContainElement("XDG_RUNTIME_DIR=/tmp"))
+	})
+
+	DescribeTable("gives the builder no locks when XDG_RUNTIME_DIR", func(ctx SpecContext, dir string) {
+		run, _, _, _ := inBuilder(ctx, "XDG_RUNTIME_DIR="+dir)
+		Expect(run).NotTo(ContainElement(ContainSubstring("rgw-go-check.")))
+		Expect(run).NotTo(ContainElement(ContainSubstring("XDG_RUNTIME_DIR")))
+	},
+		Entry("names no directory", "/nonexistent"), Entry("is relative", "."),
+	)
+
+	DescribeTable("passes the Makefile's variables into the builder by name when set",
 		func(ctx SpecContext, env, want []string) {
 			run, _, _, _ := inBuilder(ctx, env...)
 			Expect(passed(run)).To(Equal(want))
@@ -147,6 +169,8 @@ var _ = Describe("in-builder.sh", func() {
 		Entry("set false, as the Makefile exports it", []string{"RGW_GO_SERVICE_MAP=false"},
 			[]string{"ROOKET_NAME", "RGW_GO_SERVICE_MAP"}),
 		Entry("a cluster's suffix", []string{"RGW_GO_CLUSTER=c16"}, []string{"ROOKET_NAME", "RGW_GO_CLUSTER"}),
+		Entry("what make check-cluster was given", []string{"CHECKCLUSTER_FOCUS=a copy's", "CHECKCLUSTER_PROCS=4"},
+			[]string{"ROOKET_NAME", "CHECKCLUSTER_FOCUS", "CHECKCLUSTER_PROCS"}),
 		Entry("unset, as outside the Makefile's targets", []string(nil), []string{"ROOKET_NAME"}),
 	)
 })

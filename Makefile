@@ -149,11 +149,13 @@ test-driver: ## Run internal/driver's suite in DRIVER_PROCS processes with the r
 # vet type-checks the specs behind the integration tag but builds no tree of
 # them, so an error Ginkgo finds only while building it, such as a decorator
 # on a node that does not take it, would otherwise first fail on a cluster in
-# CI. A dry run builds the tree and runs no node, BeforeSuite included, so it
-# needs no cluster.
+# CI. A dry run builds the trees and runs no node, BeforeSuite included, so it
+# needs no cluster. hack/specreport's package doc owns the list it writes.
+EXPECTED_SPECS ?= hack/specreport/out/expected.json
+
 .PHONY: integration-dry-run
-integration-dry-run: ## Build the integration specs' tree without running them
-	go test "-tags=$(SPEC_TAGS)" -count=1 ./test/integration -ginkgo.dry-run
+integration-dry-run: ## Build the tree of every suite that needs a cluster, run none, and list what make check-cluster must run
+	go run ./hack/specreport expect --expected $(EXPECTED_SPECS) --tags "$(SPEC_TAGS)"
 
 .PHONY: goldens
 goldens: ## Regenerate ceph-dencoder goldens from the object corpus (needs podman)
@@ -268,6 +270,7 @@ citecheck-go-fix: ## Rewrite the plain Ceph citations in the Go comments under t
 
 .PHONY: check
 check: generate-check fmt-check vet integration-dry-run lint fix-check tidy-check release-pins-check parity-options-check bench-plan-check ledger-check citation-form-check citation-go-check citecheck-files-check test ## The local gate
+	@go run ./hack/specreport remind --expected $(EXPECTED_SPECS)
 
 # Disposable one-worker Rook clusters on kind, one per release, driven by
 # rooket (hack/rooket/README.md). RELEASE is squid or tentacle; each release is
@@ -297,12 +300,19 @@ SERVICE_MAP_OFF_TARGETS = integration admin-gate lc-gate gate read-gate rgw-go-u
 $(SERVICE_MAP_OFF_TARGETS): export RGW_GO_SERVICE_MAP = false
 
 .PHONY: need-release
+need-release: export RELEASE_GIVEN = $(value RELEASE)
 need-release:
-	@case "$(RELEASE)" in squid | tentacle) ;; *) echo "set RELEASE=squid or RELEASE=tentacle" >&2; exit 1 ;; esac
+	@case "$$RELEASE_GIVEN" in squid | tentacle) ;; *) echo "set RELEASE=squid or RELEASE=tentacle" >&2; exit 1 ;; esac
+
+# Where the OSD's disk is: memory, or a directory on disk. Unset, the shared
+# cluster's is in memory and any other's in rooket's state directory. It never
+# grows past CLUSTER_DISK_GB.
+CLUSTER_DISK ?=
+CLUSTER_DISK_GB ?= 6
 
 .PHONY: cluster-up
 cluster-up: need-release ## Start the RELEASE cluster and write its client config
-	ROOKET=$(ROOKET_BIN) hack/rooket/up.sh $(RELEASE)
+	ROOKET=$(ROOKET_BIN) RGW_GO_OSD_DISK=$(CLUSTER_DISK) RGW_GO_OSD_DISK_GB=$(CLUSTER_DISK_GB) hack/rooket/up.sh $(RELEASE)
 
 # After the data set, populate adds the storage classes the s3-tests conf
 # names, before any rgw-go starts: rgw-go reads the zone only when it starts.
@@ -313,6 +323,52 @@ populate: need-release ## Write the fixed data set through the RELEASE cluster's
 	ROOKET=$(ROOKET_BIN) hack/rooket/populate.sh $(RELEASE)
 	go run ./hack/s3tests classes --config "" --log-level info --log-format json --release $(RELEASE) \
 	  --rooket $(ROOKET_BIN) --root $(CURDIR)
+
+# hack/checkcluster's package doc owns how a run shares its cluster and how it
+# picks one.
+PKGS ?=
+FOCUS ?=
+PROCS ?= 4
+REPLACE ?= false
+# A command that starts a cluster in its own time, for a host that spaces its
+# starts: it takes the cluster's suffix, the release and the start's command.
+CLUSTER_START_WITH ?=
+
+# hack/checkcluster reads what these targets take from its environment, as it
+# is: a spec's name, which FOCUS matches, may hold any character that a shell,
+# or make without $(value), would act on. make gives its commands a variable of
+# its command line too, and expands it for them unless it is unexported.
+unexport PKGS FOCUS PROCS REPLACE CLUSTER_START_WITH CLUSTER_DISK CLUSTER_DISK_GB
+CHECKCLUSTER_TARGETS = check-cluster check-cluster-build check-cluster-run cluster-shared
+$(CHECKCLUSTER_TARGETS): export CHECKCLUSTER_RELEASE = $(value RELEASE)
+$(CHECKCLUSTER_TARGETS): export CHECKCLUSTER_TAGS = $(SPEC_TAGS)
+$(CHECKCLUSTER_TARGETS): export CHECKCLUSTER_PACKAGES = $(value PKGS)
+$(CHECKCLUSTER_TARGETS): export CHECKCLUSTER_FOCUS = $(value FOCUS)
+$(CHECKCLUSTER_TARGETS): export CHECKCLUSTER_PROCS = $(value PROCS)
+$(CHECKCLUSTER_TARGETS): export CHECKCLUSTER_REPLACE = $(value REPLACE)
+$(CHECKCLUSTER_TARGETS): export CHECKCLUSTER_START_WITH = $(value CLUSTER_START_WITH)
+
+.PHONY: check-cluster
+check-cluster: need-release ## Run the RELEASE's cluster specs, or those of PKGS that match FOCUS, on the shared cluster or this checkout's own
+	$(CGO_RUN_RELEASE) go run "-tags=$(GO_TAGS)" ./hack/checkcluster run
+
+# check-cluster in two, for a host where builds take a lock: the first
+# compiles, for both releases, and the second waits for the cluster and runs
+# the specs.
+.PHONY: check-cluster-build
+check-cluster-build: ## Compile the cluster specs of PKGS for check-cluster-run, on either release
+	go run "-tags=$(GO_TAGS)" ./hack/checkcluster build
+
+.PHONY: check-cluster-run
+check-cluster-run: need-release ## Run what check-cluster-build compiled, as check-cluster does, and compile nothing
+	@test -x hack/checkcluster/out/bin/checkcluster || { echo "make check-cluster-build first" >&2; exit 1; }
+	hack/checkcluster/out/bin/checkcluster run --built
+
+.PHONY: cluster-shared
+cluster-shared: export RGW_GO_OSD_DISK = $(or $(value CLUSTER_DISK),memory)
+cluster-shared: export RGW_GO_OSD_DISK_GB = $(value CLUSTER_DISK_GB)
+cluster-shared: need-release ## Attach this checkout to the host's shared RELEASE cluster, starting it when none is sound (REPLACE=true: a new one)
+	ROOKET=$(ROOKET_BIN) go run "-tags=$(GO_TAGS)" ./hack/checkcluster shared
 
 # Every package outside test/ whose specs carry the integration label; the
 # gate is make gate's. -ginkgo.fail-on-empty fails a package whose filter

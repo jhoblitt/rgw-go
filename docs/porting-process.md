@@ -1337,3 +1337,31 @@ for something it did not cause.
   one, in the same change.
 - **Candidate home:** the implementer brief's section on specs; the review brief's questions about a
   parity case.
+
+## PP-73: Two in-memory stand-ins for Ceph were built without the owner's yes
+
+- **Severity:** Major. **Status:** open until T-12 removes both.
+- **Observed:**
+  - Phase 1's plan (2026-09-29) had unit G write `internal/memstore`, the driver's behaviour over
+    maps, and unit M write `internal/testutil/fakerados`, RADOS and the RGW object classes. Section
+    10 of the design spec has the driver's layout and protocols covered by integration specs on a
+    cluster, and names counterfeiter fakes alone for the unit specs. The plan did not say that it
+    departed from that, and nobody asked the owner.
+  - Both grew with every unit after that. By 2026-12-23, T-12's inventory counted 16,295 specs in
+    eight suites that use one.
+- **Cost:** a spec that passes on an imitation shows what the imitation does. Twelve commits on main
+  are fixes of the two stand-ins themselves. T-12 now moves every spec that uses one, with a review
+  and a run on a cluster of each.
+- **The owner's rule** (2026-12-23): no mock, fake or stand-in for Ceph is added to rgw-go without
+  their explicit approval. Specs run on a real cluster, and running them side by side is encouraged.
+- **Approved since** (2026-12-23), and nothing beyond it:
+  - a wrapper round the real client, which may hold, delay, repeat or refuse a request, or lose
+    its answer. It never answers with data, or with a success Ceph did not give;
+  - four generated fakes, which stand for rgw-go's own parts: `FakeAuthorizer`, `FakeMetrics`,
+    `FakeLayoutDocument` and `FakeNotifier`;
+  - a spec may write the state it starts from straight into RADOS, past any gateway.
+- **Improvement:** a question to the owner when the first stand-in was planned would have caught it.
+  A plan that adds something that answers in Ceph's place, or that tests a layer otherwise than the
+  design's testing section says, puts that to the owner before any spec is written on it.
+- **Candidate home:** the plan template's list of decisions that need the owner; the plan review's
+  questions, of which one is whether the tests run where the design says they do.

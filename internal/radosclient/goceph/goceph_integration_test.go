@@ -28,6 +28,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/radosclient/goceph"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
@@ -152,26 +153,28 @@ var _ = Describe("the librados the integration specs run", Label("integration"),
 	It("is the Ceph version of the release whose builder runs them", expectBuilderLibrados)
 })
 
-var _ = Describe("goceph against a cluster", Label("integration"), func() {
+var _ = Describe("goceph against a cluster", cephtest.CheckCluster, func() {
+	const oid = "obj"
 	for _, mode := range []goceph.Mode{goceph.ModeSync, goceph.ModeCallback, goceph.ModePipe} {
 		Context(string(mode), func() {
 			var (
-				conf    string
+				cfg     goceph.Config
 				cluster radosclient.Cluster
+				ns      string
 				pool    radosclient.Pool
-				oid     string
 			)
 
 			BeforeEach(func(ctx SpecContext) {
-				conf = cephtest.Conf()
+				cfg = cephlink.Config()
+				cfg.Mode = mode
 				var err error
-				cluster, err = goceph.Connect(ctx, goceph.Config{ConfigFile: conf, Mode: mode})
+				cluster, err = goceph.Connect(ctx, cfg)
 				Expect(err).NotTo(HaveOccurred())
 				DeferCleanup(func() { Expect(cluster.Close()).To(Succeed()) })
-				pool, err = cluster.Pool(ctx, cephtest.TestPool, "")
+				ns = cephtest.Namespace()
+				pool, err = cluster.Pool(ctx, cephtest.RunPool(), ns)
 				Expect(err).NotTo(HaveOccurred())
 				DeferCleanup(func() { Expect(pool.Close()).To(Succeed()) })
-				oid = fmt.Sprintf("%s-%d-%d", mode, CurrentSpecReport().LeafNodeLocation.LineNumber, time.Now().UnixNano())
 			})
 
 			It("writes then reads a zero-length object", func(ctx SpecContext) {
@@ -380,11 +383,11 @@ var _ = Describe("goceph against a cluster", Label("integration"), func() {
 					} `json:"pools"`
 				}
 				Expect(json.Unmarshal(out, &dump)).To(Succeed())
-				Expect(dump.Pools).To(ContainElement(HaveField("Name", cephtest.TestPool)))
+				Expect(dump.Pools).To(ContainElement(HaveField("Name", cephtest.RunPool())))
 				for _, p := range dump.Pools {
-					if p.Name == cephtest.TestPool {
-						Expect(pool.ID()).To(Equal(p.ID), "pool %s", cephtest.TestPool)
-						Expect(pool.WithLocator("loc").ID()).To(Equal(p.ID), "pool %s with a locator", cephtest.TestPool)
+					if p.Name == cephtest.RunPool() {
+						Expect(pool.ID()).To(Equal(p.ID), "pool %s", cephtest.RunPool())
+						Expect(pool.WithLocator("loc").ID()).To(Equal(p.ID), "pool %s with a locator", cephtest.RunPool())
 					}
 				}
 			})
@@ -483,7 +486,6 @@ var _ = Describe("goceph against a cluster", Label("integration"), func() {
 				w.Create(false)
 				_, err := pool.Write(ctx, oid, w, radosclient.OpFlagNone)
 				Expect(err).NotTo(HaveOccurred())
-				DeferCleanup(removeObject, pool, oid)
 
 				// cls_hello write_return_data sets xattr foo=bar and returns
 				// 42, which librados passes through only with ReturnVec set.
@@ -502,7 +504,7 @@ var _ = Describe("goceph against a cluster", Label("integration"), func() {
 			})
 
 			It("passes a write guarded by guard_bucket_resharding with a positive ret_err on a shard not resharding", func(ctx SpecContext) {
-				ns, err := cluster.Pool(ctx, cephtest.TestPool, "guard-ns-"+oid)
+				ns, err := cluster.Pool(ctx, cephtest.RunPool(), cephtest.Namespace())
 				Expect(err).NotTo(HaveOccurred())
 				DeferCleanup(func() { Expect(ns.Close()).To(Succeed()) })
 
@@ -513,7 +515,6 @@ var _ = Describe("goceph against a cluster", Label("integration"), func() {
 				Expect(err).NotTo(HaveOccurred())
 				_, err = initRes.Bytes()
 				Expect(err).NotTo(HaveOccurred())
-				DeferCleanup(removeObject, ns, oid)
 
 				guarded := radosclient.NewWriteOp()
 				guardRes := guarded.Exec("rgw", "guard_bucket_resharding", encodeGuardResharding(2300))
@@ -604,34 +605,36 @@ var _ = Describe("goceph against a cluster", Label("integration"), func() {
 				}
 			})
 
-			It("returns ctx.Err when the context ends before the op completes", func(ctx SpecContext) {
-				if mode == goceph.ModeSync {
-					Skip("a synchronous op is not abandoned once started")
-				}
-				w := radosclient.NewWriteOp()
-				w.WriteFull(make([]byte, 4096))
-				_, err := pool.Write(ctx, oid, w, radosclient.OpFlagNone)
-				Expect(err).NotTo(HaveOccurred())
+			// A synchronous op is not abandoned once started.
+			if mode != goceph.ModeSync {
+				It("returns ctx.Err when the context ends before the op completes", func(ctx SpecContext) {
+					w := radosclient.NewWriteOp()
+					w.WriteFull(make([]byte, 4096))
+					_, err := pool.Write(ctx, oid, w, radosclient.OpFlagNone)
+					Expect(err).NotTo(HaveOccurred())
 
-				canceled := 0
-				for range 64 {
-					r := radosclient.NewReadOp()
-					r.Read(0, 4096)
-					_, err := pool.Read(newCancelAfterCheck(ctx), oid, r, radosclient.OpFlagNone)
-					if err != nil {
-						Expect(err).To(MatchError(context.Canceled))
-						canceled++
+					canceled := 0
+					for range 64 {
+						r := radosclient.NewReadOp()
+						r.Read(0, 4096)
+						_, err := pool.Read(newCancelAfterCheck(ctx), oid, r, radosclient.OpFlagNone)
+						if err != nil {
+							Expect(err).To(MatchError(context.Canceled))
+							canceled++
+						}
 					}
-				}
-				Expect(canceled).To(BeNumerically(">", 0))
-				// Close waits for the reaped completions; the cleanup would hang otherwise.
-			})
+					Expect(canceled).To(BeNumerically(">", 0))
+					// Close waits for the reaped completions; the cleanup would hang otherwise.
+				})
+			}
 
 			It("never lets more than the op limit into librados", func(ctx SpecContext) {
-				cl, err := goceph.Connect(ctx, goceph.Config{ConfigFile: conf, Mode: mode, MaxInflightOps: 8, MaxInflightBytes: 1 << 20})
+				small := cfg
+				small.MaxInflightOps, small.MaxInflightBytes = 8, 1<<20
+				cl, err := goceph.Connect(ctx, small)
 				Expect(err).NotTo(HaveOccurred())
 				DeferCleanup(func() { Expect(cl.Close()).To(Succeed()) })
-				limited, err := cl.Pool(ctx, cephtest.TestPool, "")
+				limited, err := cl.Pool(ctx, cephtest.RunPool(), ns)
 				Expect(err).NotTo(HaveOccurred())
 				DeferCleanup(func() { Expect(limited.Close()).To(Succeed()) })
 				stats := statsReporter(cl)
@@ -644,7 +647,6 @@ var _ = Describe("goceph against a cluster", Label("integration"), func() {
 					w.WriteFull(make([]byte, 64<<10))
 					_, err := limited.Write(ctx, names[i], w, radosclient.OpFlagNone)
 					Expect(err).NotTo(HaveOccurred())
-					DeferCleanup(removeObject, pool, names[i])
 				}
 				// The spec holds the whole op limit while the reads start, so
 				// that each of them parks: a sync read holds its slot on an OS
@@ -683,10 +685,10 @@ var _ = Describe("goceph against a cluster", Label("integration"), func() {
 			})
 
 			It("counts the operations and payload bytes it submits, and gives back every budget", func(ctx SpecContext) {
-				cl, err := goceph.Connect(ctx, goceph.Config{ConfigFile: conf, Mode: mode})
+				cl, err := goceph.Connect(ctx, cfg)
 				Expect(err).NotTo(HaveOccurred())
 				DeferCleanup(func() { Expect(cl.Close()).To(Succeed()) })
-				counted, err := cl.Pool(ctx, cephtest.TestPool, "")
+				counted, err := cl.Pool(ctx, cephtest.RunPool(), ns)
 				Expect(err).NotTo(HaveOccurred())
 				stats := statsReporter(cl)
 
@@ -696,7 +698,6 @@ var _ = Describe("goceph against a cluster", Label("integration"), func() {
 				w.SetXattr("user.rgw.counted", []byte("no"))
 				_, err = counted.Write(ctx, oid, w, radosclient.OpFlagNone)
 				Expect(err).NotTo(HaveOccurred())
-				DeferCleanup(removeObject, pool, oid)
 				r := radosclient.NewReadOp()
 				r.Stat()
 				r.Read(0, 300)
@@ -733,7 +734,7 @@ var _ = Describe("goceph against a cluster", Label("integration"), func() {
 
 			It("reports a non-zero instance id of its own, and keeps it after Close", func(ctx SpecContext) {
 				Expect(cluster.InstanceID()).NotTo(BeZero())
-				c2, err := goceph.Connect(ctx, goceph.Config{ConfigFile: conf, Mode: mode})
+				c2, err := goceph.Connect(ctx, cfg)
 				Expect(err).NotTo(HaveOccurred())
 				id := c2.InstanceID()
 				Expect(id).NotTo(BeZero())
@@ -745,7 +746,7 @@ var _ = Describe("goceph against a cluster", Label("integration"), func() {
 			It("reports the required OSD release", func(ctx SpecContext) {
 				name, err := cluster.RequiredOSDRelease(ctx)
 				Expect(err).NotTo(HaveOccurred())
-				Expect(name).To(Equal(expectedRelease(conf)))
+				Expect(name).To(Equal(expectedRelease(cfg.ConfigFile)))
 
 				rel, err := goceph.Release(ctx, cluster)
 				Expect(err).NotTo(HaveOccurred())
@@ -904,16 +905,16 @@ var _ = Describe("goceph against a cluster", Label("integration"), func() {
 				r.Stat()
 				_, err = pool.Read(ctx, oid, r, radosclient.OpFlagNone)
 				Expect(err).To(MatchError(radosclient.ErrClosed))
-				_, err = cluster.Pool(ctx, cephtest.TestPool, "")
+				_, err = cluster.Pool(ctx, cephtest.RunPool(), ns)
 				Expect(err).To(HaveOccurred())
 				Expect(pool.Close()).To(Succeed())
 			})
 
 			It("races Pool.Close and Cluster.Close with operations and pool opens in flight", func(ctx SpecContext) {
 				for range 8 {
-					c2, err := goceph.Connect(ctx, goceph.Config{ConfigFile: conf, Mode: mode})
+					c2, err := goceph.Connect(ctx, cfg)
 					Expect(err).NotTo(HaveOccurred())
-					p2, err := c2.Pool(ctx, cephtest.TestPool, "")
+					p2, err := c2.Pool(ctx, cephtest.RunPool(), ns)
 					Expect(err).NotTo(HaveOccurred())
 					w := radosclient.NewWriteOp()
 					w.WriteFull(make([]byte, 4096))
@@ -948,7 +949,7 @@ var _ = Describe("goceph against a cluster", Label("integration"), func() {
 					}
 					wg.Go(func() {
 						for {
-							p3, openErr := c2.Pool(ctx, cephtest.TestPool, "")
+							p3, openErr := c2.Pool(ctx, cephtest.RunPool(), ns)
 							if openErr != nil {
 								if !isClosed(openErr) {
 									unexpected.Add(1)
@@ -975,7 +976,7 @@ var _ = Describe("goceph against a cluster", Label("integration"), func() {
 			})
 
 			It("refuses cluster calls after Close", func(ctx SpecContext) {
-				c2, err := goceph.Connect(ctx, goceph.Config{ConfigFile: conf, Mode: mode})
+				c2, err := goceph.Connect(ctx, cfg)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(c2.Close()).To(Succeed())
 
@@ -985,7 +986,7 @@ var _ = Describe("goceph against a cluster", Label("integration"), func() {
 				Expect(isClosed(err)).To(BeTrue(), "%v", err)
 				_, err = c2.RequiredOSDRelease(ctx)
 				Expect(isClosed(err)).To(BeTrue(), "%v", err)
-				_, err = c2.Pool(ctx, cephtest.TestPool, "")
+				_, err = c2.Pool(ctx, cephtest.RunPool(), ns)
 				Expect(isClosed(err)).To(BeTrue(), "%v", err)
 			})
 
@@ -1068,7 +1069,7 @@ var _ = Describe("goceph against a cluster", Label("integration"), func() {
 			})
 
 			It("lists an object with its locator, which then reads it back", func(ctx SpecContext) {
-				ns, err := cluster.Pool(ctx, cephtest.TestPool, "loc-ns-"+oid)
+				ns, err := cluster.Pool(ctx, cephtest.RunPool(), cephtest.Namespace())
 				Expect(err).NotTo(HaveOccurred())
 				DeferCleanup(func() { Expect(ns.Close()).To(Succeed()) })
 
@@ -1095,7 +1096,7 @@ var _ = Describe("goceph against a cluster", Label("integration"), func() {
 			})
 
 			It("lists the objects in the namespace", func(ctx SpecContext) {
-				ns, err := cluster.Pool(ctx, cephtest.TestPool, "ns-"+oid)
+				ns, err := cluster.Pool(ctx, cephtest.RunPool(), cephtest.Namespace())
 				Expect(err).NotTo(HaveOccurred())
 				DeferCleanup(func() { Expect(ns.Close()).To(Succeed()) })
 				for _, name := range []string{"a", "b"} {
@@ -1165,30 +1166,24 @@ func hobjectOrder(ns string) func(a, b string) int {
 	}
 }
 
-var _ = Describe("goceph listing pages and the fsid", Label("integration"), func() {
+var _ = Describe("goceph listing pages and the fsid", cephtest.CheckCluster, func() {
 	var cluster radosclient.Cluster
 
+	// Not cephlink's connection, which would keep the process in one completion
+	// mode.
 	BeforeEach(func(ctx SpecContext) {
 		var err error
-		cluster, err = goceph.Connect(ctx, goceph.Config{ConfigFile: cephtest.Conf()})
+		cluster, err = goceph.Connect(ctx, cephlink.Config())
 		Expect(err).NotTo(HaveOccurred())
 		DeferCleanup(func() { Expect(cluster.Close()).To(Succeed()) })
 	})
 
-	// fill opens the scratch pool's namespace ns and leaves it holding names
-	// alone, until the spec ends.
+	// fill opens the run's pool's namespace ns and writes names there.
 	fill := func(ctx context.Context, ns string, names []string) radosclient.Pool {
 		GinkgoHelper()
-		pool, err := cluster.Pool(ctx, cephtest.TestPool, ns)
+		pool, err := cluster.Pool(ctx, cephtest.RunPool(), ns)
 		Expect(err).NotTo(HaveOccurred())
 		DeferCleanup(func() { Expect(pool.Close()).To(Succeed()) })
-		removeAll := func(ctx context.Context) {
-			for _, oid := range listAll(ctx, pool) {
-				removeObject(pool, oid)
-			}
-		}
-		removeAll(ctx) // what a killed run left
-		DeferCleanup(func(ctx SpecContext) { removeAll(ctx) })
 		for _, oid := range names {
 			w := radosclient.NewWriteOp()
 			w.Create(false)
@@ -1209,15 +1204,13 @@ var _ = Describe("goceph listing pages and the fsid", Label("integration"), func
 		Expect(cluster.FSID()).To(Equal(mon.FSID))
 	})
 
-	// No namespace of the zone's will do: other packages' specs write there
-	// while this one compares two listings.
 	DescribeTable("pages a namespace into its full listing",
 		func(ctx SpecContext, limit int) {
 			var names []string
 			for i := range 20 {
 				names = append(names, fmt.Sprintf("page-%02d", i))
 			}
-			pool := fill(ctx, "goceph-pages", names)
+			pool := fill(ctx, cephtest.Namespace(), names)
 			all := listAll(ctx, pool)
 			Expect(all).To(ConsistOf(names))
 			Expect(pageFrom(ctx, pool, "", limit, len(all))).To(Equal(all))
@@ -1228,8 +1221,8 @@ var _ = Describe("goceph listing pages and the fsid", Label("integration"), func
 	)
 
 	It("lists a namespace in hobject order and resumes inside placement groups and same-hash pairs", func(ctx SpecContext) {
-		// The pairs share a placement hash only in this namespace, so the
-		// scratch listing takes its name, in the scratch pool.
+		// The pairs share a placement hash only in this namespace, whose name
+		// no other spec takes in the run's pool.
 		const ns = "users.uid"
 		pairs := [][2]string{{"user-155108", "user-327421"}, {"user-318489", "user-326802"}}
 		var names []string
@@ -1250,7 +1243,7 @@ var _ = Describe("goceph listing pages and the fsid", Label("integration"), func
 		// placement group lists an object of another hash before it, so
 		// that resuming after it replays that object, and the first name of
 		// each pair.
-		pgNum := poolPGNum(ctx, cluster, cephtest.TestPool)
+		pgNum := poolPGNum(ctx, cluster, cephtest.RunPool())
 		group := func(oid string) uint32 { return stableMod(radosclient.PlacementHash(ns, oid), pgNum) }
 		replay := -1
 		for i := 1; i < len(all) && replay < 0; i++ {

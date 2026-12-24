@@ -3,9 +3,6 @@
 package version_test
 
 import (
-	"fmt"
-	"time"
-
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -13,6 +10,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/radosclient/goceph"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
@@ -64,18 +62,12 @@ var _ = Describe("version against a cluster", Label("integration"), func() {
 		Expect(d.Err()).NotTo(HaveOccurred())
 		Expect(d.Remaining()).To(BeZero())
 	})
+})
 
+var _ = Describe("version on an object of its own", cephtest.CheckCluster, func() {
 	It("creates, increments, checks and sets a version", func(ctx SpecContext) {
-		pool, err := cluster.Pool(ctx, cephtest.TestPool, "")
-		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(func() { Expect(pool.Close()).To(Succeed()) })
-		oid := fmt.Sprintf("cls-version-%d", time.Now().UnixNano())
-		DeferCleanup(func(ctx SpecContext) {
-			w := radosclient.NewWriteOp()
-			w.Remove()
-			_, err := pool.Write(ctx, oid, w, radosclient.OpFlagNone)
-			Expect(err).NotTo(HaveOccurred())
-		})
+		pool := cephlink.Pool(ctx)
+		const oid = "version"
 		read := func() version.ObjVersion {
 			GinkgoHelper()
 			op := radosclient.NewReadOp()

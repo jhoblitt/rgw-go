@@ -44,11 +44,15 @@ die() {
 # rooket call names the cluster through ROOKET_NAME: without it rooket falls
 # back to a name derived from the working directory. RGW_GO_CLUSTER, when set,
 # ends the cluster's name, so that several clusters of a release run at once,
-# one to a checkout, as out/ holds one cluster of a release.
+# one to a checkout, as out/ holds one cluster of a release. The suffix shared
+# names the cluster make cluster-shared keeps up for every checkout, whose
+# client config has a directory of its own, so that a target meant for the
+# checkout's own cluster never reads it.
 use_release() {
 	release=${1:-}
 	[[ "${release}" == squid || "${release}" == tentacle ]] || die "usage: ${script} squid|tentacle"
 	out=${here}/out/${release}
+	[[ "${RGW_GO_CLUSTER:-}" != shared ]] || out=${here}/out/shared/${release}
 	[[ "${RGW_GO_CLUSTER:-}" =~ ^[a-z0-9]{0,16}$ ]] ||
 		die "RGW_GO_CLUSTER is up to 16 lower-case letters and digits, not '${RGW_GO_CLUSTER}'"
 	export ROOKET_NAME=rgw-go-${release}${RGW_GO_CLUSTER:+-${RGW_GO_CLUSTER}}
@@ -69,6 +73,102 @@ refuse_other_cluster() {
 	held=$(<"${out}/cluster")
 	[[ "${held}" == "${ROOKET_NAME}" ]] ||
 		die "${out} belongs to the cluster ${held}, not ${ROOKET_NAME}: set RGW_GO_CLUSTER to match, or remove ${out} if that cluster is gone"
+}
+
+# write_client_config writes out/ for the running cluster, whose Ceph image is
+# $1: the host's client config, and the cluster's id, which make check-cluster
+# holds the cluster at the config's address to.
+write_client_config() {
+	rm -rf "${out}"
+	record_cluster
+	echo "$1" >"${out}/image"
+	ceph_cmd fsid >"${out}/fsid"
+	"${rooket}" ceph-config --out "${out}"
+}
+
+# harness_digest prints a digest of what up.sh builds the release's cluster
+# from. up.sh stores it in the cluster, as harness_key, where it tells make
+# check-cluster a cluster built from other values.
+readonly harness_key=rgw-go/harness
+# disk_key is where up.sh stores the directory of the OSD's disk, whose free
+# space make check-cluster watches.
+readonly disk_key=rgw-go/disk
+harness_digest() {
+	{ echo "${rook_version}" && cat "${here}/${release}/config.yaml" "${here}/${release}"/values/*.yaml; } | sha256sum | cut -c1-16
+}
+
+# osd_image prints the file behind the cluster's OSD disk, as the kernel that
+# exports it knows it, or nothing when it exports none.
+osd_image() {
+	local paths=(/sys/kernel/config/target/core/fileio_*/"${ROOKET_NAME}"-worker0-disk0/udev_path)
+	[[ ! -r "${paths[0]}" ]] || cat "${paths[0]}"
+}
+
+# memory_dir is where RGW_GO_OSD_DISK=memory puts the cluster's OSD disk.
+memory_dir() { echo "/dev/shm/${ROOKET_NAME}"; }
+
+# own_dir and own_image stop the script unless what is at $1 is the user's.
+# Anybody on the host can take a name in /dev/shm first, and root's targetcli
+# opens the image by its path, so neither may be a link. The sticky bit there
+# keeps others from replacing what passed.
+
+# own_dir wants a directory that is the user's and closed to everybody else.
+own_dir() {
+	local is
+	is=$(LC_ALL=C stat -c '%u %a %F' -- "$1") || die "cannot use $1 for the OSD's disk"
+	[[ "${is}" == "$(id -u) 700 directory" ]] ||
+		die "$1 is not a directory of yours that is closed to everybody else, but (owner, mode, type) ${is}: see whose it is before you remove it"
+}
+
+# own_image wants a plain file that is the user's, or root's, as targetcli may
+# leave it.
+own_image() {
+	local is
+	is=$(LC_ALL=C stat -c '%u %F' -- "$1") || die "cannot use $1 as the OSD's disk"
+	[[ "${is}" =~ ^("$(id -u)"|0)" regular "(empty )?file$ ]] ||
+		die "$1 is not a plain file of yours, but (owner, type) ${is}: see whose it is before you remove it"
+}
+
+# there tells whether anything is at $1, a link that leads nowhere included.
+there() { [[ -e "$1" || -L "$1" ]]; }
+
+# setup_disk makes the cluster's OSD disk where RGW_GO_OSD_DISK says: memory,
+# or a directory. Unset, rooket makes it, in its own state directory. rooket
+# up has no option for it, and keeps a disk that is there already. The image's
+# size, RGW_GO_OSD_DISK_GB, is all it can ever take; Rook takes no disk under
+# 5 GB.
+setup_disk() {
+	local dir=${RGW_GO_OSD_DISK:-} gb=${RGW_GO_OSD_DISK_GB:-6} avail
+	[[ -n "${dir}" && -z "$(osd_image)" ]] || return 0
+	[[ "${gb}" =~ ^[0-9]+$ ]] || die "RGW_GO_OSD_DISK_GB is a number of GiB, not '${gb}'"
+	case "${dir}" in
+	memory) dir=$(memory_dir) ;;
+	/*) dir=${dir%/}/${ROOKET_NAME} ;;
+	*) die "RGW_GO_OSD_DISK is memory or an absolute directory, not '${dir}'" ;;
+	esac
+	mkdir -m 0700 -- "${dir}" 2>/dev/null || own_dir "${dir}"
+	! there "${dir}/worker0-disk0.img" || own_image "${dir}/worker0-disk0.img"
+	avail=$(df --output=avail -B1G "${dir}" | tail -n 1)
+	((avail >= gb)) || die "${dir} has ${avail} GiB free, and the OSD's disk may grow to ${gb}: free some, or name another directory in RGW_GO_OSD_DISK"
+	"${rooket}" block setup --name "${ROOKET_NAME}" --workers 1 --disk-count 1 --disk-size "${gb}" --data-dir "${dir}"
+}
+
+# remove_disk removes the image $1 that rooket down left, one setup_disk made,
+# or the one a dead start left in memory. The kernel must have let go of it:
+# while it exports a file that is gone, no cluster on the host gets a disk.
+remove_disk() {
+	local image=${1:-$(memory_dir)/worker0-disk0.img}
+	there "${image}" || return 0
+	own_dir "$(dirname "${image}")"
+	own_image "${image}"
+	[[ -z "$(osd_image)" ]] || die "the kernel still exports ${image}; it stays"
+	rm -f -- "${image}"
+	rmdir --ignore-fail-on-non-empty -- "$(dirname "${image}")"
+}
+
+# cluster_image prints the Ceph image the running cluster's CephCluster names.
+cluster_image() {
+	k -n rook-ceph get cephcluster -o jsonpath='{.items[0].spec.cephVersion.image}'
 }
 
 # pinned_field prints the field $1 of cephImage in the release's chart values,
