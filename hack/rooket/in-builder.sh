@@ -16,7 +16,8 @@
 # variables, by which make check-cluster gets what it was given, and the locks
 # by which its runs share the cluster (hack/checkcluster), whose directory in
 # the container XDG_RUNTIME_DIR names there. A host that has no directory for
-# them gives the builder none either, and make check-cluster says so.
+# them, or whose XDG_RUNTIME_DIR is relative, gives the builder none either,
+# and make check-cluster says so.
 #
 # Usage: in-builder.sh squid|tentacle command [arguments...]
 set -euo pipefail
@@ -40,7 +41,7 @@ if [[ "${rooket}" == /* && "${rooket}" != /usr/local/bin/rooket ]]; then
 fi
 env=(-e ROOKET_NAME)
 runtime=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
-if [[ -d "${runtime}" && -w "${runtime}" ]]; then
+if [[ "${runtime}" == /* && -d "${runtime}" && -w "${runtime}" ]]; then
 	locks=${runtime}/rgw-go-check.${ROOKET_NAME}
 	(
 		umask 077

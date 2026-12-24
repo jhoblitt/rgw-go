@@ -20,8 +20,12 @@ func LockDir() (string, error) {
 // runtimeDir is the directory named, or else uid's own in users, where a login
 // makes it.
 func runtimeDir(named, users string, uid int) (string, error) {
-	if named != "" {
+	if filepath.IsAbs(named) {
 		return named, nil
+	}
+	if named != "" {
+		return "", fmt.Errorf("set XDG_RUNTIME_DIR to an absolute path: %q is another directory from each one it is used in, "+
+			"and so holds no lock that keeps another off", named)
 	}
 	dir := filepath.Join(users, strconv.Itoa(uid))
 	info, err := os.Lstat(dir)

@@ -30,6 +30,14 @@ var _ = Describe("a host's locks", func() {
 		Expect(err == nil).To(Equal(wantErr == nil))
 	})
 
+	DescribeTable("are nowhere when XDG_RUNTIME_DIR is relative, though it is there", func(named string) {
+		dir, err := checkrun.RuntimeDir(named, GinkgoT().TempDir(), os.Getuid())
+		Expect(err).To(MatchError(And(ContainSubstring("set XDG_RUNTIME_DIR to an absolute path"), ContainSubstring(strconv.Quote(named)))))
+		Expect(dir).To(BeEmpty())
+	},
+		Entry("this directory", "."), Entry("one beside it", "../checkrun"),
+	)
+
 	DescribeTable("are nowhere, and say what to set, when the user's own directory", func(uid int, plant func(dir string) error) {
 		users := GinkgoT().TempDir()
 		Expect(plant(filepath.Join(users, strconv.Itoa(uid)))).To(Succeed())

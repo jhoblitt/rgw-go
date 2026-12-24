@@ -192,10 +192,11 @@ is there but its client config cannot be read. `make cluster-down` refuses the
 shared cluster, since it does not look for runs.
 
 The slots are locks on files in `XDG_RUNTIME_DIR`, or in `/run/user/<uid>`
-without it. Where neither is, nothing runs until `XDG_RUNTIME_DIR` names a
-directory that everything on the host can use. The scripts that start the
-cluster and take it down get no terminal, so rooket cannot ask for root's
-password there; `rooket sudoers install` spares it the question.
+without it. Where neither is, or the variable is relative, nothing runs until
+`XDG_RUNTIME_DIR` is the absolute path of a directory that everything on the
+host can use. The scripts that start the cluster and take it down get no
+terminal, so rooket cannot ask for root's password there; `rooket sudoers
+install` spares it the question.
 
 Use of the cluster outside `make check-cluster` holds no slot. So that no one
 takes the cluster down under it, run it under a shared lock on the last one:

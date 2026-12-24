@@ -153,11 +153,13 @@ var _ = Describe("in-builder.sh", func() {
 		Expect(run).To(ContainElement("XDG_RUNTIME_DIR=/tmp"))
 	})
 
-	It("gives the builder no locks when the host has no directory for them", func(ctx SpecContext) {
-		run, _, _, _ := inBuilder(ctx, "XDG_RUNTIME_DIR=/nonexistent")
+	DescribeTable("gives the builder no locks when XDG_RUNTIME_DIR", func(ctx SpecContext, dir string) {
+		run, _, _, _ := inBuilder(ctx, "XDG_RUNTIME_DIR="+dir)
 		Expect(run).NotTo(ContainElement(ContainSubstring("rgw-go-check.")))
 		Expect(run).NotTo(ContainElement(ContainSubstring("XDG_RUNTIME_DIR")))
-	})
+	},
+		Entry("names no directory", "/nonexistent"), Entry("is relative", "."),
+	)
 
 	DescribeTable("passes the Makefile's variables into the builder by name when set",
 		func(ctx SpecContext, env, want []string) {
