@@ -3,13 +3,12 @@ package checkcluster
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"time"
 )
 
 var (
-	ErrOtherValues  = errOtherValues
 	ErrNoSpecs      = errNoSpecs
-	OnlyOtherValues = onlyOtherValues
 	ClusterPackages = clusterPackages
 	Pick            = pick
 	Caps            = caps
@@ -20,17 +19,37 @@ var (
 	ErrFull         = errFull
 )
 
+// Health is a health check's answer, with the cluster's age.
+type Health struct {
+	Other, Broken error
+	Age           time.Duration
+}
+
 // Judge judges facts, as the mon commands' output, against a site.
-func Judge(fsid, version, harness string, f Facts) error {
+func Judge(fsid, version, harness string, f Facts) (Health, error) {
 	var in facts
 	in.FSID, in.Harness, in.Used, in.Room = f.FSID, f.Harness, f.Used, f.Room
 	if err := json.Unmarshal([]byte(f.Versions), &in.Versions); err != nil {
-		return err
+		return Health{}, err
 	}
 	if err := json.Unmarshal([]byte(f.OSDs), &in.OSDs); err != nil {
-		return err
+		return Health{}, err
 	}
-	return judge(site{Dir: "out", fsid: fsid, Version: version, Harness: harness}, in)
+	h := judge(site{Dir: "out", fsid: fsid, Version: version, Harness: harness}, in)
+	return Health{Other: h.other, Broken: h.broken}, nil
+}
+
+// Share runs make cluster-shared in the checkout root, with look for the
+// health check and drain for how long the runs on a broken cluster have.
+func Share(ctx context.Context, root string, replace bool, drain time.Duration, look func() Health) error {
+	return sharer{
+		root: root, release: "squid", suffix: sharedSuffix, stdout: io.Discard, stderr: io.Discard, replace: replace,
+		pause: time.Millisecond, drain: drain,
+		look: func(context.Context, site) (health, time.Duration) {
+			h := look()
+			return health{other: h.Other, broken: h.Broken}, h.Age
+		},
+	}.share(ctx)
 }
 
 // Remedy is what a run says of a broken cluster of this name.
@@ -48,7 +67,7 @@ type Locks struct{ l locks }
 
 func NewLocks(dir string) Locks { return Locks{locks{dir: dir, name: "c"}} }
 
-func (l Locks) Slots(ctx context.Context, n int, waiting func()) (func(), error) {
+func (l Locks) Slots(ctx context.Context, n int, waiting func(busy []string)) (func(), error) {
 	return l.l.slots(ctx, n, waiting)
 }
 

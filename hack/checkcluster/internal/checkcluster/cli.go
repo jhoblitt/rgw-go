@@ -117,7 +117,8 @@ func newSharedCmd(v *viper.Viper) *cobra.Command {
 			return sharer{
 				root: root, release: release, suffix: sharedSuffix, stdout: cmd.OutOrStdout(), stderr: cmd.ErrOrStderr(),
 				replace: v.GetBool("replace"),
-				start:   strings.Fields(v.GetString("start-with")),
+				look:    look, pause: soundPause, drain: drainLimit,
+				start: strings.Fields(v.GetString("start-with")),
 			}.share(cmd.Context())
 		},
 	}

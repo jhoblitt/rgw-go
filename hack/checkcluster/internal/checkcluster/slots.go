@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"time"
 )
@@ -82,15 +83,61 @@ func wait(ctx context.Context, path string) (*os.File, error) {
 	}
 }
 
+// take takes the lock on what, after a call of waiting if another holds it.
+func (l locks) take(ctx context.Context, what string, waiting func()) (*os.File, error) {
+	f, err := tryLock(l.path(what))
+	if f != nil || err != nil {
+		return f, err
+	}
+	waiting()
+	return wait(ctx, l.path(what))
+}
+
+func (l locks) slot(i int) string { return l.path(fmt.Sprintf("slot%d", i)) }
+
+// holder names this process in the slots it holds, for those that wait.
+func holder() string {
+	dir, err := os.Getwd()
+	if err != nil {
+		dir = "an unknown directory"
+	}
+	return fmt.Sprintf("pid %d in %s", os.Getpid(), dir)
+}
+
+// busy names the other processes that hold the cluster's slots.
+func (l locks) busy() []string {
+	var names []string
+	for i := range Slots {
+		f, err := tryLock(l.slot(i))
+		if f != nil || err != nil {
+			letGo([]*os.File{f})
+			continue
+		}
+		name, err := os.ReadFile(l.slot(i))
+		if err != nil || len(name) == 0 {
+			name = []byte("a run that left no name")
+		}
+		if string(name) != holder() {
+			names = append(names, string(name))
+		}
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
 // free takes the slots nobody holds, up to n of them beside held.
 func (l locks) free(held []*os.File, n int) ([]*os.File, error) {
 	for i := 0; i < Slots && len(held) < n; i++ {
-		f, err := tryLock(l.path(fmt.Sprintf("slot%d", i)))
+		f, err := tryLock(l.slot(i))
 		if err != nil {
 			return held, err
 		}
-		if f != nil {
-			held = append(held, f)
+		if f == nil {
+			continue
+		}
+		held = append(held, f)
+		if _, err := f.WriteAt([]byte(holder()), 0); err != nil {
+			return held, fmt.Errorf("naming the holder of a slot: %w", err)
 		}
 	}
 	return held, nil
@@ -99,7 +146,7 @@ func (l locks) free(held []*os.File, n int) ([]*os.File, error) {
 // letGo lets go of the slots held.
 func letGo(held []*os.File) {
 	for _, f := range held {
-		_ = f.Close() //nolint:errcheck // a lock file nothing was written to
+		_ = errors.Join(f.Truncate(0), f.Close()) //nolint:errcheck // the lock goes with the process at the latest
 	}
 }
 
@@ -116,22 +163,22 @@ func (l locks) idle() (release func(), err error) {
 
 // slots takes n of the cluster's slots and returns what lets them go. Runs
 // are served in the order they came: one that waits for many slots is not
-// passed over by a later one that needs few. waiting is called once, if the
-// run has to wait.
-func (l locks) slots(ctx context.Context, n int, waiting func()) (release func(), err error) {
+// passed over by a later one that needs few. waiting is called once, with who
+// holds the slots, if the run has to wait.
+func (l locks) slots(ctx context.Context, n int, waiting func(busy []string)) (release func(), err error) {
 	if n < 1 || n > Slots {
 		return nil, fmt.Errorf("%d processes: a cluster runs 1 to %d", n, Slots)
 	}
-	queue, err := tryLock(l.path("queue"))
+	said := false
+	say := func() {
+		if !said {
+			waiting(l.busy())
+		}
+		said = true
+	}
+	queue, err := l.take(ctx, "queue", say)
 	if err != nil {
 		return nil, err
-	}
-	if queue == nil {
-		waiting()
-		waiting = func() {}
-		if queue, err = wait(ctx, l.path("queue")); err != nil {
-			return nil, err
-		}
 	}
 	defer queue.Close() //nolint:errcheck // a lock file nothing was written to
 	var held []*os.File
@@ -143,8 +190,7 @@ func (l locks) slots(ctx context.Context, n int, waiting func()) (release func()
 		if len(held) == n {
 			return func() { letGo(held) }, nil
 		}
-		waiting()
-		waiting = func() {}
+		say()
 		select {
 		case <-ctx.Done():
 			letGo(held)

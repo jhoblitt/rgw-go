@@ -26,9 +26,12 @@ const (
 	// startLimit bounds a cluster's removal and its start.
 	startLimit = 40 * time.Minute
 	// soundTries is how often a running cluster fails the health check,
-	// soundPause apart, before it is replaced.
+	// soundPause apart, before it counts as broken.
 	soundTries = 3
 	soundPause = 10 * time.Second
+	// drainLimit is over what a run's watch takes to stop it on a cluster that
+	// no longer answers, and what its specs' cleanup may take after that.
+	drainLimit = 5 * time.Minute
 	// sharedAge is when an idle shared cluster is replaced.
 	sharedAge = 24 * time.Hour
 )
@@ -71,63 +74,130 @@ type sharer struct {
 	// start is a command that starts the cluster in its own time: it is run
 	// with the cluster's suffix, the release and the start's command line.
 	start []string
+	// look is the health check of the cluster the checkout is attached to, and
+	// that cluster's age.
+	look func(ctx context.Context, st site) (health, time.Duration)
+	// pause is between two tries at a cluster, and drain is how long one that
+	// is broken waits for the runs on it to end.
+	pause, drain time.Duration
+}
+
+// found is what there is under the shared cluster's name.
+type found struct {
+	health
+	// none is no such cluster.
+	none bool
+	// unread is why its client config could not be read, which leaves its
+	// health unknown.
+	unread error
+	age    time.Duration
 }
 
 // share leaves the checkout with the client config of a sound shared cluster.
 // It attaches to the one that runs, and starts one when there is none, when
-// the one there is fails the health check, or when that one is a day old and
-// idle. One caller on the host does so at a time.
+// the one there is breaks, or when that one is a day old and idle. It takes
+// none down before it holds every slot, so none goes from under a run. One
+// caller on the host does so at a time.
 func (s sharer) share(ctx context.Context) error {
 	st, err := s.site(ctx)
 	if err != nil {
 		return err
 	}
+	name := slog.String("cluster", st.Name)
 	l := locks{dir: lockDir(), name: st.Name}
-	held, err := wait(ctx, l.path("start"))
+	held, err := l.take(ctx, "start", func() {
+		slog.InfoContext(ctx, "waiting for another make cluster-shared to end", name)
+	})
 	if err != nil {
 		return err
 	}
 	defer held.Close() //nolint:errcheck // a lock file nothing was written to
 
-	age, err := s.attach(ctx, st)
-	switch {
-	case s.replace && (err == nil || onlyOtherValues(err)):
-		release, slotErr := l.slots(ctx, Slots, func() {
-			slog.InfoContext(ctx, "waiting for the runs on the shared cluster to end", slog.String("cluster", st.Name))
-		})
-		if slotErr != nil {
-			return slotErr
-		}
-		defer release()
-		slog.InfoContext(ctx, "replacing the shared cluster, as asked", slog.String("cluster", st.Name))
-	case err == nil && age > sharedAge:
-		release, slotErr := l.idle()
-		if slotErr != nil {
-			return slotErr
-		}
-		if release == nil {
-			return s.ready(st)
-		}
-		defer release()
-		slog.InfoContext(ctx, "replacing the shared cluster, which is idle and over a day old",
-			slog.String("cluster", st.Name), slog.String("age", age.Round(time.Minute).String()))
-	case err == nil:
-		return s.ready(st)
-	case onlyOtherValues(err):
-		return fmt.Errorf("the shared cluster %s is sound, but %w. If this checkout is behind main, rebase it; "+
-			"if its values are the newer ones, replace the cluster for everybody with make cluster-shared RELEASE=%s REPLACE=true; "+
-			"or use a cluster of your own (make cluster-up)", st.Name, err, s.release)
-	default:
-		slog.InfoContext(ctx, "no sound shared cluster; starting one", slog.String("cluster", st.Name), slog.Any("reason", err))
-	}
-
-	if err := s.restart(ctx); err != nil {
+	f := s.find(ctx, st)
+	why, err := s.why(st, f)
+	if err != nil {
 		return err
 	}
-	if _, err := s.attach(ctx, st); err != nil {
+	if why == "" {
+		return s.ready(st)
+	}
+	release, err := s.clear(ctx, l, f)
+	if err != nil {
+		return err
+	}
+	if release == nil {
+		return s.ready(st)
+	}
+	defer release()
+	// The cluster may have been busy, and not broken, and be sound now.
+	if why, err = s.why(st, s.find(ctx, st)); err != nil {
+		return err
+	}
+	if why == "" {
+		return s.ready(st)
+	}
+	slog.InfoContext(ctx, "starting the shared cluster", name, slog.String("reason", why))
+	err = s.restart(ctx)
+	if err != nil {
+		return err
+	}
+	f = s.find(ctx, st)
+	err = errors.Join(f.unread, f.err())
+	if f.none {
+		err = errors.New("there is none")
+	}
+	if err != nil {
 		return fmt.Errorf("the shared cluster %s started and is not sound: %w", st.Name, err)
 	}
 	return s.ready(st)
+}
+
+// why says why a cluster is to be started, in place of the one found if there
+// is one. It is empty for one to use as it is, and an error for one to leave
+// alone.
+func (s sharer) why(st site, f found) (string, error) {
+	switch {
+	case f.none:
+		return "there is none", nil
+	case s.replace:
+		return "a new one was asked for", nil
+	case f.unread != nil:
+		return "", fmt.Errorf("the shared cluster %s is there, but its client config could not be read, which does not make it a broken one, so it "+
+			"was left alone. Try again; make cluster-shared RELEASE=%s REPLACE=true replaces it for everybody, once no run is on it: %w",
+			st.Name, s.release, f.unread)
+	case f.broken != nil:
+		return fmt.Sprintf("it is broken: %v", f.broken), nil //nolint:nilerr // the reason to replace it, and no failure to look
+	case f.other != nil:
+		return "", fmt.Errorf("the shared cluster %s is sound, but not the one this checkout pins, and was left alone. If this checkout is behind "+
+			"main, rebase it; if its values are the newer ones, replace the cluster for everybody with make cluster-shared RELEASE=%s "+
+			"REPLACE=true; or use a cluster of your own (make cluster-up): %w", st.Name, s.release, f.other)
+	case f.age > sharedAge:
+		return "it is " + f.age.Round(time.Minute).String() + " old", nil
+	}
+	return "", nil
+}
+
+// clear takes every slot of the cluster found, and returns what lets them go.
+// It returns nil for a cluster that is in use and only old. For the runs on a
+// broken one it waits no longer than their watch takes to stop them: a
+// cluster whose runs go on is not broken for them.
+func (s sharer) clear(ctx context.Context, l locks, f found) (release func(), err error) {
+	if !f.none && !s.replace && f.broken == nil {
+		return l.idle()
+	}
+	if !s.replace {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.drain)
+		defer cancel()
+	}
+	release, err = l.slots(ctx, Slots, func(busy []string) {
+		slog.InfoContext(ctx, "waiting for the runs on the shared cluster to end", slog.String("cluster", l.name), slog.Any("held_by", busy))
+	})
+	if err != nil {
+		return nil, fmt.Errorf("the shared cluster %s was left alone, as runs are still on it, held by %q: %w",
+			l.name, l.busy(), errors.Join(err, f.broken))
+	}
+	return release, nil
 }
 
 func (s sharer) ready(st site) error {
@@ -135,50 +205,68 @@ func (s sharer) ready(st site) error {
 	return err
 }
 
-// attach gives the checkout the running cluster's client config, unless it
-// has it already, checks the cluster's health and returns its age.
-func (s sharer) attach(ctx context.Context, st site) (age time.Duration, err error) {
-	if age, err = s.sound(ctx, st); err == nil || onlyOtherValues(err) {
-		return age, err
+// find looks at the cluster, for which it gives the checkout the cluster's
+// client config unless it has it already. One that is only slow for a moment
+// has to fail more than once.
+func (s sharer) find(ctx context.Context, st site) (f found) {
+	if f.health, f.age = s.look(ctx, st); f.broken == nil {
+		return f
 	}
-	attach, cancel := context.WithTimeout(ctx, attachLimit)
-	defer cancel()
-	cmd := s.command(attach, s.path("attach.sh"), s.release)
-	cmd.Stdout = s.stdout
-	err = cmd.Run()
-	if err != nil {
-		return 0, fmt.Errorf("attaching to it: %w", errors.Join(err, attach.Err()))
-	}
-	// A cluster is replaced under the runs on it, so one that is only slow for
-	// a moment has to fail more than once.
+	attached := false
 	for try := 1; ; try++ {
-		if age, err = s.sound(ctx, st); err == nil || onlyOtherValues(err) || try == soundTries {
-			return age, err
+		if !attached {
+			f = s.attach(ctx, st)
+			attached = f.unread == nil
 		}
-		slog.InfoContext(ctx, "the shared cluster fails its health check; trying again", slog.String("cluster", st.Name), slog.Any("reason", err))
+		if attached && !f.none {
+			f.health, f.age = s.look(ctx, st)
+		}
+		if f.none || f.unread == nil && f.broken == nil || try == soundTries {
+			return f
+		}
+		slog.InfoContext(ctx, "the shared cluster fails its health check; trying again",
+			slog.String("cluster", st.Name), slog.Any("reason", errors.Join(f.unread, f.broken)))
 		select {
 		case <-ctx.Done():
-			return 0, fmt.Errorf("checking %s: %w", st.Name, ctx.Err())
-		case <-time.After(soundPause):
+			return found{unread: ctx.Err()}
+		case <-time.After(s.pause):
 		}
 	}
 }
 
-// sound checks the cluster the checkout's client config is for.
-func (s sharer) sound(ctx context.Context, st site) (age time.Duration, err error) {
-	if st, err = st.attached(); err != nil {
-		return 0, err
+// noCluster is attach.sh's exit status when no cluster has the name.
+const noCluster = 3
+
+// attach gives the checkout the running cluster's client config.
+func (s sharer) attach(ctx context.Context, st site) found {
+	ctx, cancel := context.WithTimeout(ctx, attachLimit)
+	defer cancel()
+	cmd := s.command(ctx, s.path("attach.sh"), s.release)
+	cmd.Stdout = s.stdout
+	err := cmd.Run()
+	if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() == noCluster {
+		return found{none: true}
+	}
+	if err != nil {
+		return found{unread: fmt.Errorf("attaching to %s: %w", st.Name, errors.Join(err, ctx.Err()))}
+	}
+	return found{}
+}
+
+// look checks the cluster the checkout's client config is for.
+func look(ctx context.Context, st site) (health, time.Duration) {
+	st, err := st.attached()
+	if err != nil {
+		return health{broken: err}, 0
 	}
 	c, err := connect(ctx, st)
 	if err != nil {
-		return 0, err
+		return health{broken: err}, 0
 	}
-	defer func() { err = errors.Join(err, c.Close()) }()
-	err = c.check(ctx)
-	if err != nil {
-		return 0, err
-	}
-	return c.age(ctx, time.Now())
+	h := c.check(ctx)
+	age, err := c.age(ctx, time.Now())
+	h.broken = errors.Join(h.broken, err, c.Close())
+	return h, age
 }
 
 // restart removes what there is of the cluster and starts it anew.

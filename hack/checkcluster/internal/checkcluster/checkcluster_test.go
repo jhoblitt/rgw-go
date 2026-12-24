@@ -66,38 +66,45 @@ var sound = checkcluster.Facts{
 }
 
 var _ = Describe("the health check's judgement", func() {
-	judge := func(change func(*checkcluster.Facts)) error {
+	judge := func(change func(*checkcluster.Facts)) checkcluster.Health {
+		GinkgoHelper()
 		f := sound
 		change(&f)
-		return checkcluster.Judge("f", "19.2.7", "h", f)
+		h, err := checkcluster.Judge("f", "19.2.7", "h", f)
+		Expect(err).NotTo(HaveOccurred())
+		return h
 	}
 
 	It("passes the cluster the checkout pins", func() {
-		Expect(judge(func(*checkcluster.Facts) {})).To(Succeed())
+		Expect(judge(func(*checkcluster.Facts) {})).To(BeZero())
 	})
 
-	DescribeTable("names what is wrong", func(change func(*checkcluster.Facts), want string) {
-		err := judge(change)
-		Expect(err).To(MatchError(ContainSubstring(want)))
-		Expect(checkcluster.OnlyOtherValues(err)).To(BeFalse())
+	DescribeTable("names why no run can use it", func(change func(*checkcluster.Facts), want string) {
+		Expect(judge(change).Broken).To(MatchError(ContainSubstring(want)))
 	},
 		Entry("another cluster at the address", func(f *checkcluster.Facts) { f.FSID = "g" }, "it was replaced"),
-		Entry("a daemon of another version", func(f *checkcluster.Facts) {
-			f.Versions = `{"osd":{"ceph version 19.2.70 (abc) squid (stable)":1}}`
-		}, `its osd daemons run "ceph version 19.2.70`),
 		Entry("no OSD", func(f *checkcluster.Facts) { f.Versions = `{"mon":{}}` }, "no OSD reports a version"),
 		Entry("an OSD that is down", func(f *checkcluster.Facts) { f.OSDs = `[{"osd":0,"up":0,"in":1}]` }, "osd.0 is not up and in"),
-		Entry("a full one", func(f *checkcluster.Facts) { f.Used = 0.61 }, "61 % of its space is used"),
+		Entry("a full one", func(f *checkcluster.Facts) { f.Used = 0.85 }, "85 % of its space is used"),
 		Entry("a host with no room for its disk", func(f *checkcluster.Facts) { f.Room = new(uint64(200 << 20)) }, "the host has 200 MiB left"),
-		Entry("other values and an OSD that is out", func(f *checkcluster.Facts) {
+		Entry("an OSD that is out, on one built from other values", func(f *checkcluster.Facts) {
 			f.Harness, f.OSDs = "old", `[{"osd":0,"up":1,"in":0}]`
 		}, "osd.0 is not up and in"),
 	)
 
-	It("tells a sound cluster built from other values from a broken one", func() {
-		err := judge(func(f *checkcluster.Facts) { f.Harness = "old" })
-		Expect(err).To(MatchError(checkcluster.ErrOtherValues))
-		Expect(checkcluster.OnlyOtherValues(err)).To(BeTrue())
+	DescribeTable("tells a sound cluster that is not the checkout's from a broken one", func(change func(*checkcluster.Facts), want string) {
+		h := judge(change)
+		Expect(h.Broken).NotTo(HaveOccurred())
+		Expect(h.Other).To(MatchError(ContainSubstring(want)))
+	},
+		Entry("other chart values", func(f *checkcluster.Facts) { f.Harness = "old" }, "built from other hack/rooket values"),
+		Entry("another Ceph version", func(f *checkcluster.Facts) {
+			f.Versions = `{"osd":{"ceph version 19.2.70 (abc) squid (stable)":1}}`
+		}, `its osd daemons run "ceph version 19.2.70`),
+	)
+
+	It("leaves a cluster that runs use, up to the share at which they stop", func() {
+		Expect(judge(func(f *checkcluster.Facts) { f.Used = 0.84 })).To(BeZero())
 	})
 })
 
@@ -170,7 +177,7 @@ var _ = Describe("the process slots", func() {
 	BeforeEach(func() { l = checkcluster.NewLocks(GinkgoT().TempDir()) })
 	take := func(ctx context.Context, n int) func() {
 		GinkgoHelper()
-		release, err := l.Slots(ctx, n, func() {})
+		release, err := l.Slots(ctx, n, func([]string) {})
 		Expect(err).NotTo(HaveOccurred())
 		return release
 	}
@@ -181,7 +188,7 @@ var _ = Describe("the process slots", func() {
 		waiting, third := make(chan struct{}), make(chan func())
 		go func() {
 			defer GinkgoRecover()
-			release, err := l.Slots(ctx, 4, func() { close(waiting) })
+			release, err := l.Slots(ctx, 4, func([]string) { close(waiting) })
 			Expect(err).NotTo(HaveOccurred())
 			third <- release
 		}()
@@ -199,7 +206,7 @@ var _ = Describe("the process slots", func() {
 		big, bigWaits := make(chan func()), make(chan struct{})
 		go func() {
 			defer GinkgoRecover()
-			release, err := l.Slots(ctx, 4, func() { close(bigWaits) })
+			release, err := l.Slots(ctx, 4, func([]string) { close(bigWaits) })
 			Expect(err).NotTo(HaveOccurred())
 			big <- release
 		}()
@@ -207,7 +214,7 @@ var _ = Describe("the process slots", func() {
 		small, smallWaits := make(chan func()), make(chan struct{})
 		go func() {
 			defer GinkgoRecover()
-			release, err := l.Slots(ctx, 1, func() { close(smallWaits) })
+			release, err := l.Slots(ctx, 1, func([]string) { close(smallWaits) })
 			Expect(err).NotTo(HaveOccurred())
 			small <- release
 		}()
@@ -226,12 +233,12 @@ var _ = Describe("the process slots", func() {
 		defer held()
 		short, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
 		defer cancel()
-		Expect(l.Slots(short, 1, func() {})).Error().To(MatchError(context.DeadlineExceeded))
+		Expect(l.Slots(short, 1, func([]string) {})).Error().To(MatchError(context.DeadlineExceeded))
 	})
 
 	It("refuse more than the cluster has", func(ctx SpecContext) {
-		Expect(l.Slots(ctx, checkcluster.Slots+1, func() {})).Error().To(MatchError(ContainSubstring("a cluster runs 1 to 8")))
-		Expect(l.Slots(ctx, 0, func() {})).Error().To(HaveOccurred())
+		Expect(l.Slots(ctx, checkcluster.Slots+1, func([]string) {})).Error().To(MatchError(ContainSubstring("a cluster runs 1 to 8")))
+		Expect(l.Slots(ctx, 0, func([]string) {})).Error().To(HaveOccurred())
 	})
 
 	It("are all taken by who asks for an idle cluster, and none while a run holds one", func(ctx SpecContext) {
@@ -248,7 +255,7 @@ var _ = Describe("the process slots", func() {
 
 var _ = DescribeTable("a broken cluster's remedy is the target that replaces that cluster",
 	func(name, remedy string) { Expect(checkcluster.Remedy(name, "squid")).To(Equal(remedy)) },
-	Entry("the shared one", "rgw-go-squid-shared", "make cluster-shared RELEASE=squid replaces it"),
+	Entry("the shared one", "rgw-go-squid-shared", "make cluster-shared RELEASE=squid looks at it, and replaces it when it is broken"),
 	Entry("the checkout's own", "rgw-go-squid", "make cluster-down cluster-up RELEASE=squid replaces it"),
 )
 

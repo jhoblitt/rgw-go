@@ -146,8 +146,9 @@ func (r *runner) run(ctx context.Context) (err error) {
 	l := locks{dir: lockDir(), name: r.site.Name}
 	var letGo func()
 	err = r.phase("slots", func() (err error) {
-		letGo, err = l.slots(ctx, r.procs, func() {
-			slog.InfoContext(ctx, "waiting for process slots", slog.String("cluster", r.site.Name), slog.Int("procs", r.procs))
+		letGo, err = l.slots(ctx, r.procs, func(busy []string) {
+			slog.InfoContext(ctx, "waiting for process slots", slog.String("cluster", r.site.Name), slog.Int("procs", r.procs),
+				slog.Any("held_by", busy))
 		})
 		return err
 	})
@@ -161,7 +162,7 @@ func (r *runner) run(ctx context.Context) (err error) {
 		if c, err = connect(ctx, r.site); err != nil {
 			return err
 		}
-		return c.check(ctx)
+		return c.check(ctx).err()
 	})
 	if err != nil {
 		if c != nil {
@@ -224,7 +225,7 @@ func (r *runner) verdict(ctx context.Context, c *cluster, specs error) error {
 	for _, f := range failed {
 		fmt.Fprintf(r.stdout, "failed: %s\n", f)
 	}
-	if err := c.check(ctx); err != nil {
+	if err := c.check(ctx).err(); err != nil {
 		return fmt.Errorf("the cluster broke: %s passed its health check before the specs and fails it now, so their failures say nothing of rgw-go (%s): %w",
 			r.site.Name, r.site.remedy(r.release), err)
 	}

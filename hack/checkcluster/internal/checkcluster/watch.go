@@ -12,9 +12,6 @@ const (
 	// specs, and watchMisses how many in a row it may leave unanswered.
 	watchEvery  = 5 * time.Second
 	watchMisses = 3
-	// stopUsed is the share of its raw space at which a run is stopped: under
-	// the 95 % at which its writes would wait for ever.
-	stopUsed = 0.85
 )
 
 // watched runs f, and stops it when look finds that the cluster can serve it
@@ -72,7 +69,7 @@ func (c *cluster) look(ctx context.Context) error {
 		return err
 	}
 	f.Room = room(disk)
-	if err := space(f, stopUsed); err != nil {
+	if err := space(f); err != nil {
 		return err
 	}
 	return c.probe(ctx)

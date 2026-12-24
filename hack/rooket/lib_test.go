@@ -344,9 +344,28 @@ var _ = Describe("attach.sh", func() {
 		cmd.Env = append(os.Environ(), "ROOKET=/bin/false", "RGW_GO_CLUSTER=shared")
 		out, err := cmd.CombinedOutput()
 		Expect(err).To(HaveOccurred())
-		Expect(string(out)).To(ContainSubstring("no cluster rgw-go-squid-shared answers"))
+		Expect(string(out)).To(ContainSubstring("rooket cannot list the clusters"))
+		Expect(cmd.ProcessState.ExitCode()).To(Equal(1))
 		Expect(conf).To(BeAnExistingFile())
 	})
+
+	DescribeTable("tells no such cluster, which may be started, from one that does not answer",
+		func(ctx SpecContext, listed string, status int, message string) {
+			dir := copyTree(append(releaseFiles("squid"), "lib.sh", "attach.sh")...)
+			rooket := filepath.Join(dir, "rooket")
+			list := "NAME LIVE REGISTRY-PORT STATE-DIR\nrgw-go-squid podman 5001 /x\n" + listed
+			Expect(os.WriteFile(rooket, []byte("#!/bin/sh\n[ \"$1\" = list ] && printf '"+list+"'\n"), 0o700)).To(Succeed()) //nolint:gosec // a script the spec runs
+			cmd := exec.CommandContext(ctx, filepath.Join(dir, "attach.sh"), "squid")                                        //nolint:gosec // the copied script
+			cmd.Env = append(os.Environ(), "ROOKET="+rooket, "RGW_GO_CLUSTER=shared")
+			out, err := cmd.CombinedOutput()
+			Expect(err).To(HaveOccurred())
+			Expect(cmd.ProcessState.ExitCode()).To(Equal(status), string(out))
+			Expect(string(out)).To(ContainSubstring(message))
+		},
+		Entry("none, beside another cluster of the release", "", 3, "there is no cluster rgw-go-squid-shared"),
+		Entry("one that runs", "rgw-go-squid-shared podman 5002 /y\n", 1, "the cluster rgw-go-squid-shared does not answer"),
+		Entry("one whose nodes are gone", "rgw-go-squid-shared - 5002 /y\n", 1, "the cluster rgw-go-squid-shared does not answer"),
+	)
 })
 
 var _ = Describe("entity_options, the parity options rgw-go-up.sh sets on each gateway's entity", func() {

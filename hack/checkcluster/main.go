@@ -24,8 +24,9 @@
 // hack/specreport judges them.
 //
 // checkcluster shared attaches the checkout to rgw-go-RELEASE-shared, which it
-// first starts when it does not run, fails the health check, or is a day old
-// and idle.
+// first starts when there is none, or when the one there is fails the health
+// check or is a day old and idle. It holds every process slot when it takes a
+// cluster down, so it takes none from under a run.
 //
 // A flag can also come from CHECKCLUSTER_ and its name in capitals, or from
 // the config file --config names.

@@ -171,12 +171,27 @@ make check-cluster RELEASE=squid PKGS="./internal/driver ./internal/cls/..." FOC
 
 `make cluster-shared` attaches the checkout to `rgw-go-<release>-shared`, one
 cluster of a release for every checkout on the host. It starts the cluster
-when none runs, replaces one that fails its health check three times or is a
-day old with no run on it, and leaves the client config in
+when there is none, and leaves the client config in
 `hack/rooket/out/shared/<release>/`, beside the config of a cluster of the
-checkout's own. When a pin or a chart value differs between the checkout and
-the cluster it says so and changes nothing; `REPLACE=true` starts a new
-cluster for everybody. `CLUSTER_START_WITH=<command>` runs the start through
+checkout's own.
+
+It never takes a cluster down under a run. It takes all eight process slots
+first, and the runs that come meanwhile wait behind it:
+
+- A cluster that fails its health check three times is broken. The runs on it
+  are stopped by their own watch, so it waits five minutes for them. Then it
+  looks again, and replaces the cluster if it is still broken. If runs are
+  still on it, it changes nothing and names them.
+- A cluster a day old is replaced when no run is on it, and used otherwise.
+- `REPLACE=true` starts a new cluster for everybody, whatever state the old
+  one is in. It waits as long as the runs on it take.
+
+It changes nothing, and says why, when a pin or a chart value differs between
+the checkout and the cluster, the Ceph version included, and when the cluster
+is there but its client config cannot be read. Use of the cluster outside
+`make check-cluster` holds no slot, so nothing waits for it.
+
+`CLUSTER_START_WITH=<command>` runs the start through
 a command that spaces the host's cluster starts, which gets the suffix
 `shared`, the release and the start's command line.
 
@@ -185,8 +200,8 @@ takes a fraction of the time one takes on disk. The disk never takes more
 than `CLUSTER_DISK_GB`, 6 GiB unless set; `CLUSTER_DISK=<directory>` puts it
 on disk instead, and `CLUSTER_DISK=memory` works for `make cluster-up` too. A
 run watches the cluster while its specs run, and stops with a message when
-the disk fills or the cluster no longer answers, since a write to a full
-cluster waits and never fails. A spec that writes without end can fill the
+the disk is 85 % full, where no run starts either, or the cluster no longer
+answers, since a write to a full cluster waits and never fails. A spec that writes without end can fill the
 disk faster than Ceph reports its use: the OSD then aborts, and the cluster
 has to be replaced, as the message says.
 

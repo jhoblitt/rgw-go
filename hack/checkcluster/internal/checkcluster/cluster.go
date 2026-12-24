@@ -24,8 +24,10 @@ const (
 	connectTimeout, callTimeout = "15", "15"
 	// probeLimit is how long the probe object may take.
 	probeLimit = 5 * time.Second
-	// maxUsed is the share of its raw space a cluster may have used.
-	maxUsed = 0.60
+	// maxUsed is the share of its raw space at which a cluster is too full, to
+	// start a run on and to go on with one: under the 95 % at which its writes
+	// would wait for ever.
+	maxUsed = 0.85
 	// minRoom is what the host must have left for the OSD's disk, whose
 	// writes fail, and the OSD with them, when it has none.
 	minRoom = 256 << 20
@@ -63,10 +65,10 @@ func (s site) attached() (site, error) {
 	return s, nil
 }
 
-// remedy says how to replace the cluster when it is broken.
+// remedy says what to do about a cluster that is broken.
 func (s site) remedy(release string) string {
 	if strings.HasSuffix(s.Name, "-"+sharedSuffix) {
-		return "make cluster-shared RELEASE=" + release + " replaces it"
+		return "make cluster-shared RELEASE=" + release + " looks at it, and replaces it when it is broken"
 	}
 	return "make cluster-down cluster-up RELEASE=" + release + " replaces it"
 }
@@ -203,49 +205,50 @@ func room(dir string) *uint64 {
 // write back, without an error, until there is room.
 var errFull = errors.New("the cluster's disk is full")
 
-// errOtherValues is a cluster built from other hack/rooket values than the
-// checkout's: sound, but not the one the checkout asks for.
-var errOtherValues = errors.New("it was built from other hack/rooket values than this checkout's")
-
-// onlyOtherValues reports whether err is that and nothing worse: the health
-// check looks at everything before it returns.
-func onlyOtherValues(err error) bool {
-	return errors.Is(err, errOtherValues) && err.Error() == errOtherValues.Error()
+// health is what keeps a cluster from being the checkout's to run specs on.
+type health struct {
+	// other is how it differs from what the checkout pins. It may be sound, and
+	// right for another checkout.
+	other error
+	// broken is why no run can use it.
+	broken error
 }
 
-// judge returns why f is not the cluster s describes, fit to run specs on.
-func judge(s site, f facts) error {
-	var errs []error
+func (h health) err() error { return errors.Join(h.other, h.broken) }
+
+// judge holds f to the cluster s describes.
+func judge(s site, f facts) health {
+	var other, broken []error
 	if f.FSID != s.fsid {
-		errs = append(errs, fmt.Errorf("its id is %s, and %s says %s: it was replaced", f.FSID, filepath.Join(s.Dir, "fsid"), s.fsid))
+		broken = append(broken, fmt.Errorf("its id is %s, and %s says %s: it was replaced", f.FSID, filepath.Join(s.Dir, "fsid"), s.fsid))
 	}
 	if f.Harness != s.Harness {
-		errs = append(errs, errOtherValues)
+		other = append(other, errors.New("it was built from other hack/rooket values than this checkout's"))
 	}
 	for _, kind := range slices.Sorted(maps.Keys(f.Versions)) {
 		for v := range f.Versions[kind] {
 			if !strings.HasPrefix(v, "ceph version "+s.Version+" ") {
-				errs = append(errs, fmt.Errorf("its %s daemons run %q, not the pinned %s", kind, v, s.Version))
+				other = append(other, fmt.Errorf("its %s daemons run %q, not the pinned %s", kind, v, s.Version))
 			}
 		}
 	}
 	if len(f.Versions["osd"]) == 0 {
-		errs = append(errs, errors.New("no OSD reports a version"))
+		broken = append(broken, errors.New("no OSD reports a version"))
 	}
 	for _, o := range f.OSDs {
 		if o.Up == 0 || o.In == 0 {
-			errs = append(errs, fmt.Errorf("osd.%d is not up and in", o.ID))
+			broken = append(broken, fmt.Errorf("osd.%d is not up and in", o.ID))
 		}
 	}
-	return errors.Join(append(errs, space(f, maxUsed))...)
+	return health{other: errors.Join(other...), broken: errors.Join(append(broken, space(f))...)}
 }
 
-// space returns why f's cluster has too little room, when it has used the
-// share limit of its own or the host has none for its disk to grow into.
-func space(f facts, limit float64) error {
+// space returns why f's cluster has too little room: it has used its share, or
+// the host has none for its disk to grow into.
+func space(f facts) error {
 	var errs []error
-	if f.Used >= limit {
-		errs = append(errs, fmt.Errorf("%w: %.0f %% of its space is used, and the limit is %.0f %%", errFull, f.Used*100, limit*100))
+	if f.Used >= maxUsed {
+		errs = append(errs, fmt.Errorf("%w: %.0f %% of its space is used, and the limit is %.0f %%", errFull, f.Used*100, maxUsed*100))
 	}
 	if f.Room != nil && *f.Room < minRoom {
 		errs = append(errs, fmt.Errorf("%w: the host has %d MiB left where the OSD's disk is", errFull, *f.Room>>20))
@@ -253,13 +256,15 @@ func space(f facts, limit float64) error {
 	return errors.Join(errs...)
 }
 
-// check is the health check: a nil error is a cluster fit to run specs on.
-func (c *cluster) check(ctx context.Context) error {
+// check is the health check.
+func (c *cluster) check(ctx context.Context) health {
 	f, err := c.facts(ctx)
 	if err != nil {
-		return err
+		return health{broken: err}
 	}
-	return errors.Join(judge(c.site, f), c.probe(ctx))
+	h := judge(c.site, f)
+	h.broken = errors.Join(h.broken, c.probe(ctx))
+	return h
 }
 
 // probe writes an object, reads it back, passes it to an object class and
