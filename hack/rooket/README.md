@@ -188,7 +188,8 @@ first, and the runs that come meanwhile wait behind it:
 
 It changes nothing, and says why, when a pin or a chart value differs between
 the checkout and the cluster, the Ceph version included, and when the cluster
-is there but its client config cannot be read.
+is there but its client config cannot be read. `make cluster-down` refuses the
+shared cluster, since it does not look for runs.
 
 The slots are locks on files in `XDG_RUNTIME_DIR`, or in `/run/user/<uid>`
 without it. Where neither is, nothing runs until `XDG_RUNTIME_DIR` names a

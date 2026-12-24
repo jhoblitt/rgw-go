@@ -286,7 +286,7 @@ func (s sharer) restart(ctx context.Context, slots []*os.File) error {
 		up = append(append(append([]string{}, s.start...), s.suffix, s.release), up...)
 	}
 	down := s.command(ctx, s.path("down.sh"), s.release)
-	down.ExtraFiles = slots
+	down.Env, down.ExtraFiles = append(down.Env, "RGW_GO_SHARED_DOWN=true"), slots
 	for _, cmd := range []*exec.Cmd{down, s.command(ctx, up...)} {
 		cmd.Stdout = s.stdout
 		if err := cmd.Run(); err != nil {

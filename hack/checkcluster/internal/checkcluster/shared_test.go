@@ -41,6 +41,7 @@ func newCluster(attach string) *cluster {
 		"down.sh": `for i in {0..15}; do
 	flock -n "$XDG_RUNTIME_DIR/rgw-go-check.c.slot$i" true && echo "slot $i is free" >>trace
 done
+[ "$RGW_GO_SHARED_DOWN" = true ] || echo refused >>trace
 echo down >>trace`,
 		"up.sh": "echo up >>trace\ntouch started",
 	} {

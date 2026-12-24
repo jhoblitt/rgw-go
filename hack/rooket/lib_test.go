@@ -112,6 +112,33 @@ var _ = Describe("refuse_other_cluster", func() {
 		Entry("up.sh", "up.sh"), Entry("down.sh", "down.sh"),
 	)
 
+	DescribeTable("lets down.sh take a cluster down that others may use", func(ctx SpecContext, held bool, want string, env ...string) {
+		dir := GinkgoT().TempDir()
+		lib, err := os.ReadFile("lib.sh")
+		Expect(err).NotTo(HaveOccurred())
+		script, err := os.ReadFile("down.sh")
+		Expect(err).NotTo(HaveOccurred())
+		for name, body := range map[string]string{
+			// The host may run a cluster of the name, whose disk is not the spec's.
+			"lib.sh": string(lib) + "\nosd_image() { :; }\nremove_disk() { :; }\n", "down.sh": string(script),
+			"rgw-go-down.sh": "#!/bin/bash\n", "rooket": "#!/bin/bash\necho \"$ROOKET_NAME $*\"\n",
+		} {
+			Expect(os.WriteFile(filepath.Join(dir, name), []byte(body), 0o700)).To(Succeed()) //nolint:gosec // scripts the spec runs
+		}
+		out := filepath.Join(dir, "out", "shared", "squid")
+		Expect(os.MkdirAll(out, 0o700)).To(Succeed())
+		cmd := exec.CommandContext(ctx, filepath.Join(dir, "down.sh"), "squid") //nolint:gosec // the copied script
+		cmd.Env = slices.Concat(os.Environ(), []string{"ROOKET=" + filepath.Join(dir, "rooket"), "RGW_GO_CLUSTER=shared"}, env)
+		said, err := cmd.CombinedOutput()
+		Expect(err == nil).To(Equal(!held), string(said))
+		Expect(string(said)).To(ContainSubstring(want))
+		_, err = os.Stat(out)
+		Expect(err == nil).To(Equal(held))
+	},
+		Entry("not by hand", true, "make cluster-shared RELEASE=squid REPLACE=true"),
+		Entry("for make cluster-shared", false, "rgw-go-squid-shared down --delete-disks", "RGW_GO_SHARED_DOWN=true"),
+	)
+
 	It("knows the cluster of an up.sh that failed, and keeps what out/ held", func(ctx SpecContext) {
 		dir := GinkgoT().TempDir()
 		values := filepath.Join("squid", "values", "rook-ceph-cluster.yaml")
