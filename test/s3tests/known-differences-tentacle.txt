@@ -351,3 +351,6 @@
 
 # A SigV2 GET of a bucket's policy that names another admin sub-resource first, refused when its signature leaves policy out and served when it names it; radosgw answers both the other way (differences: "A SigV2 signature covers `policy` wherever the query names it")
 ^s3tests\.functional\.test_headers::test_sigv2_policy_behind_admin_subresource$
+
+# GetBucketReplication of a bucket without a replication configuration, answered 404 ReplicationConfigurationNotFoundError; radosgw answers 200 with an empty configuration (differences: "GetBucketReplication answers that a bucket has no replication")
+^s3tests\.functional\.test_s3::test_get_bucket_replication_not_configured$
