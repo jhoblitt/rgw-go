@@ -18181,6 +18181,17 @@ does the following.
   entry names stay. The object store's delete does this;
   the S3 deletes pass `Expect` on a bucket with object lock ("A delete that
   removes a version for good on an object-lock bucket checks its lock").
+- **The clear of a key's OLH leaves the tails of a null write answered 503
+  (known gap).** A DELETE of the key's only version, the null one, ends in a
+  clear that removes the key's OLH head. A null PutObject that stored its data
+  there since the removal, and gave up its link with 503, loses that data to the
+  clear. Its tails stay in the data pool, named by nothing. radosgw's clear takes
+  such data too, but its PutObject answers 404 and removes the tails it wrote
+  (`docs/ceph-upstream-bugs.md`, "[radosgw's clear_olh removes the data of a null
+  PutObject that has not linked
+  yet](ceph-upstream-bugs.md#radosgws-clear_olh-removes-the-data-of-a-null-putobject-that-has-not-linked-yet)").
+  Both leave the write's index entry, counted in the bucket's stats. Phase 2 Task
+  V70 has the clear compare the head's write tag.
 - **A refused versioned removal re-links the version, unless a newer null
   write owns the null key.** A versioned delete removes a version in two
   steps: the class's unlink, or the null delete marker's link, takes its
