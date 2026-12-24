@@ -666,6 +666,8 @@ its checks against the source at a named tag.
 | [radosgw deletes an access key's index whoever it names](#radosgw-deletes-an-access-keys-index-whoever-it-names) | none | none | ✓ |
 | [radosgw's user removal with purge-data leaves a bucket an unlink took off the user's list](#radosgws-user-removal-with-purge-data-leaves-a-bucket-an-unlink-took-off-the-users-list) | none | none | ✓ |
 | [radosgw's admin user create writes over a user made since it looked](#radosgws-admin-user-create-writes-over-a-user-made-since-it-looked) | none | none | ✓ |
+| [Two writes over an OLH head without data leave the first one's tails](#two-writes-over-an-olh-head-without-data-leave-the-first-ones-tails) | none | none | ✓ |
+| [radosgw's clear_olh removes the data of a null PutObject that has not linked yet](#radosgws-clear_olh-removes-the-data-of-a-null-putobject-that-has-not-linked-yet) | none | none | ✓ |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -31637,12 +31639,33 @@ Every new entry adds its row to this table, in document order.
     Its `unmod_since` is not read there ("[radosgw's versioned delete of a
     named version ignores unmod_since, which its lifecycle relies
     on](#radosgws-versioned-delete-of-a-named-version-ignores-unmod_since-which-its-lifecycle-relies-on)").
+  - The PUT need not run beside the delete. `update_olh` reads the log from
+    marker 0, whatever `olh.ver` the head holds
+    ([rgw_rados.cc:8651-8657](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8651-L8657),
+    [rgw_rados.cc:9397-9403](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9397-L9403)),
+    and trims it in an op after the head op
+    ([rgw_rados.cc:8543-8562](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8543-L8562),
+    [rgw_rados.cc:9289-9308](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9289-L9308)).
+    A gateway that stops between the two, or a trim that fails, leaves the
+    removal in the log though it was carried out. The key's next null PutObject,
+    whenever it comes, reads it in its own replay, which removes the data that
+    the PUT has just linked.
+  - Nor does it take a log left behind. Two replays that read the log at once
+    both hold the removal, and the slower one carries it out after the faster
+    one has written its head op, trimmed the log and answered. A null PutObject
+    that began in between loses its data to that removal, before its link or
+    after it: the removal compares neither `olh.ver` nor the head's write tag.
 - **Trigger:** a null PutObject and one of the two deletes on one key, the
   PUT's head write landing before the delete's link or unlink and the
   PUT's link after it, and a replay reading the log after the PUT's link;
   the PUT's own `update_olh` runs straight after its link. With the PUT's
   link after that replay, the PUT loses its data and its instance entry
-  before it links, and its link then fails with ENOENT.
+  before it links, and its link then fails with ENOENT. Or one of the two
+  deletes whose replay wrote its head op and never trimmed the log, and any
+  later null PutObject of the key. Or two replays of one such removal, each a
+  delete's own, a write's or a read's, and a null PutObject that begins once
+  the first of them has answered and writes its head before the second comes to
+  the removal.
 - **Impact:** the PutObject answered 200, and the key lists its null
   version as current, with the PUT's size and ETag, while that version's
   instance entry is gone and its head holds only its OLH attrs: the write
@@ -31676,7 +31699,12 @@ Every new entry adds its row to this table, in document order.
   names"). On a mixed fleet radosgw's replay still removes the data
   whenever it has read the log, and a replay that runs
   after the PUT's head write but before its link is in the log removes
-  it in rgw-go too, after which the PUT's link fails. Pinned in
+  it in rgw-go too, after which the PUT's link fails. A removal that a stopped
+  replay left in the log takes a later PUT's data in rgw-go only through a read
+  of the key that comes before the PUT's link, and a slow replay beside a
+  faster one takes it only where the PUT's completion has hidden the other
+  removal from the entry. Both were run on 2026-12-23 on clusters of both
+  releases, and phase 2 Task V68 is to mend them. Pinned in
   `internal/driver/olh_head_test.go` and
   `internal/driver/delete_versioned_test.go`. Its lifecycle removes no null
   version, and writes no null delete marker over one, that is not proven to
@@ -43507,3 +43535,97 @@ Every new entry adds its row to this table, in document order.
   create`, and of ceph/ceph's pull requests for `store_user exclusive` and
   `execute_add user`, found no report and no fix. We have filed nothing.
 - **Found:** plan task F66's adversarial review, 2026-12-23.
+
+## Two writes over an OLH head without data leave the first one's tails
+
+- **Kind:** defect, unfixed at v19.2.7 and v20.2.4: a leak. Unreproduced on
+  radosgw: derived from the source. Seen in rgw-go, which writes the head as
+  radosgw does.
+- **Evidence:** the bucket's versioning is suspended, and the key's null version
+  has just been removed, so its OLH head stands without data.
+  - The removal keeps the head's `user.rgw.olh.` attributes alone, so
+    `user.rgw.idtag` goes with the data
+    ([rgw_rados.cc:5798-5803](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5798-L5803),
+    [rgw_rados.cc:6410-6415](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6410-L6415)).
+  - A write of the null version compares `user.rgw.idtag` only when the head it
+    read has a manifest or a tag
+    ([rgw_rados.cc:3201-3202](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L3201-L3202),
+    [rgw_rados.cc:3298-3299](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3298-L3299);
+    [rgw_rados.cc:6731-6745](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6731-L6745),
+    [rgw_rados.cc:7345-7359](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7345-L7359)).
+    Over such a head it compares nothing, and `create(false)` and the class's
+    `obj_remove` replace whatever is there by then.
+  - Two such writes that both read the head before either lands so land one on the
+    other, and neither is refused. `complete_atomic_modification` queues the tails
+    of the manifest that the write read, and the second write read none
+    ([rgw_rados.cc:5455-5461](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5455-L5461),
+    [rgw_rados.cc:6102-6108](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6102-L6108)).
+- **Trigger:** two writes at once of one key in a suspended bucket, after a DELETE
+  of its null version that leaves the key other versions.
+- **Impact:** the first write's tails stay in the data pool for good, named by no
+  head, no index entry and no GC entry. Nothing is lost: the second write is the
+  key's, as for any write that lands later.
+- **Releases:** v19.2.7 and v20.2.4.
+- **rgw-go:** reproduces it (`guardHead`, `internal/driver/headwrite.go`), step
+  by step and in random schedules, on clusters of both releases. Plan task V69
+  has the second write compare that the head still has no write tag. A radosgw's
+  write beside it still compares nothing.
+- **Upstream:** none found on 2026-12-23, searching the tracker's full text and
+  ceph/ceph's pull requests for `set_attr_id_tag`, `prepare_atomic_modification`
+  and `complete_atomic_modification`.
+  [#80898](https://tracker.ceph.com/issues/80898) is the like leak of a delete
+  that races an overwrite, and its fix,
+  [ceph/ceph#72945](https://github.com/ceph/ceph/pull/72945), open, leaves this
+  one. We have filed nothing.
+- **Found:** plan task T-12, 2026-12-23, by schedules of several gateway requests
+  on a Squid cluster.
+
+## radosgw's clear_olh removes the data of a null PutObject that has not linked yet
+
+- **Kind:** defect, unfixed at v19.2.7 and v20.2.4: a write that fails though
+  nothing refused it, and a leak. Unreproduced on radosgw: derived from the
+  source.
+- **Evidence:** the bucket's versioning is suspended, and a delete removes the
+  key's only version, the null one.
+  - The delete's replay removes the data and ends in `clear_olh`, which removes
+    the key's OLH head. It compares the OLH tag and `olh.ver`, and that no
+    pending attribute is there, and nothing of the data that the head stores
+    ([rgw_rados.cc:8614-8621](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8614-L8621),
+    [rgw_rados.cc:9360-9367](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9360-L9367)).
+  - A null PutObject writes its data to that same head and completes its index
+    entry, and only then does `set_olh` put its pending attribute there
+    ([rgw_rados.cc:3322-3375](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L3322-L3375),
+    [rgw_rados.cc:3443-3496](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3443-L3496)).
+    A head write between the delete's removal and its clear is removed by the
+    clear, whose guard sees nothing of it.
+  - `clear_olh` queues no tails for the GC. It clears the index next, the version
+    marker at the plain key with it
+    ([cls_rgw.cc:2162-2187](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L2162-L2187),
+    [cls_rgw.cc:2329-2353](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2329-L2353)),
+    and the PUT's link then finds no entry under the key and fails with ENOENT
+    ([cls_rgw.cc:946-954](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L946-L954),
+    [cls_rgw.cc:1076-1084](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1076-L1084)).
+- **Trigger:** a null PutObject beside a delete of the key's last version, its
+  head write landing between two ops of the delete's replay.
+- **Impact:** the PutObject answers an error. Its tails stay in the data pool,
+  named by no head and no GC entry, and its index entry stays at the null data
+  key, counted in the bucket's stats and in no listing. No acknowledged write is
+  lost: before its link a write has its pending attribute on the head, which
+  refuses the clear.
+- **Releases:** v19.2.7 and v20.2.4.
+- **rgw-go:** has the leak and not the failure: its head write brings the pending
+  attribute with it, so a clear takes only the data of a PUT that has answered
+  503 already. Run on 2026-12-23 on clusters of both releases. Phase 2 Task V70
+  has the clear compare the head's write tag. A radosgw's clear beside it still
+  takes the data of such a write.
+- **Upstream:** none found on 2026-12-24. Searches of tracker.ceph.com's full
+  text for `clear_olh`, `apply_olh_log`, `suspended null version orphan` and `olh
+  orphaned tail objects versioning suspended`, and of ceph/ceph's pull requests
+  for `clear_olh` and `apply_olh_log`, found no report or fix. The searches find
+  known matches: the tracker's `clear_olh` finds
+  [#83191](https://tracker.ceph.com/issues/83191).
+  [ceph/ceph#72945](https://github.com/ceph/ceph/pull/72945), open, guards the
+  removals of a replay with the write tag and leaves the clear as it is. We
+  have filed nothing.
+- **Found:** plan task T-12, 2026-12-23, by schedules of several gateway requests
+  on a Squid cluster.
