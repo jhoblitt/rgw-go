@@ -10,11 +10,21 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
 )
 
 // errNotHarness is a manifest that does not name a cluster hack/rooket
 // brought up.
 var errNotHarness = errors.New("not a hack/rooket cluster")
+
+// errNoReturn is a command killed at its deadline.
+var errNoReturn = errors.New("it did not return")
+
+// harnessTimeout is the time one harness script has. It is well below go
+// test's default of ten minutes, which ends the whole suite and names no
+// command.
+const harnessTimeout = 2 * time.Minute
 
 // RadosgwAdmin runs radosgw-admin in the cluster's toolbox through
 // hack/rooket/admin.sh and returns its stdout; the release comes from the
@@ -42,15 +52,37 @@ func runHarness(ctx context.Context, conf, script string, args ...string) ([]byt
 	if err != nil {
 		return nil, err
 	}
-	path := filepath.Join(root, "hack", "rooket", script)
-	cmd := exec.CommandContext(ctx, path, append([]string{release}, args...)...) //nolint:gosec // the harness's own script, run with the specs' arguments
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if err != nil {
-		return out, fmt.Errorf("%s %s %s: %w: %s", script, release, strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	return runCommand(ctx, harnessTimeout, filepath.Join(root, "hack", "rooket", script), append([]string{release}, args...)...)
+}
+
+// runCommand runs name with args and returns its stdout. At timeout it kills
+// the command's whole process group, as the kubectl a script leaves behind
+// would hold the pipes it reads, and its error has what the command had
+// printed.
+func runCommand(ctx context.Context, timeout time.Duration, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeoutCause(ctx, timeout, fmt.Errorf("%w within %v", errNoReturn, timeout))
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...) //nolint:gosec // the harness's own script, run with the specs' arguments
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
 	}
-	return out, nil
+	cmd.WaitDelay = 10 * time.Second
+	err := cmd.Run()
+	if err == nil {
+		return stdout.Bytes(), nil
+	}
+	line := strings.Join(append([]string{filepath.Base(name)}, args...), " ")
+	if ctx.Err() != nil {
+		return stdout.Bytes(), fmt.Errorf("%s: %w: stdout %q, stderr %q", line, context.Cause(ctx), stdout.String(), stderr.String())
+	}
+	return stdout.Bytes(), fmt.Errorf("%s: %w: %s", line, err, strings.TrimSpace(stderr.String()))
 }
 
 // ClusterName is the rooket name hack/rooket/lib.sh gives release's cluster:
