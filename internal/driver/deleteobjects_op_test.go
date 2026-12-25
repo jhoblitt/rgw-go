@@ -29,6 +29,28 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
+// updateHook is an object store that runs fn as an OLH update starts, before
+// any request of it, and has what came before: the versions deletes returned
+// for, in their order. Its requests run one at a time.
+type updateHook struct {
+	op.ObjectStore
+	fn      func()
+	deleted []string
+	updates int
+}
+
+func (h *updateHook) DeleteObject(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, p op.DeleteParams) (*op.DeleteObjectResult, error) {
+	res, err := h.ObjectStore.DeleteObject(ctx, rec, key, p)
+	h.deleted = append(h.deleted, key.Instance)
+	return res, err
+}
+
+func (h *updateHook) UpdateOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) error {
+	h.updates++
+	h.fn()
+	return h.ObjectStore.UpdateOLH(ctx, rec, key)
+}
+
 // RGWDeleteMultiObj::handle_versioned_objects skips the OLH update of every
 // delete of a name but its last, which replays the rest
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6924-L6979 at v19.2.7,
@@ -40,12 +62,8 @@ var _ = Describe("DeleteObjects over the RADOS store on a versioned bucket", cep
 		s     *driver.Store
 		env   *op.Env
 		alice op.Identity
-		// onResult, when set, runs as each key's outcome is reported,
-		// holding the op's lock; deleteObjects' requests share it.
-		onResult func(op.DeleteResult)
 	)
 	BeforeEach(func(ctx SpecContext) {
-		onResult = nil
 		c = newPutSite(ctx)
 		s = openPutStore(ctx, c, cephlink.Release(), map[string]string{"rgw_cache_enabled": "false", "rgw_multi_obj_del_max_aio": "1"},
 			time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC))
@@ -129,9 +147,6 @@ var _ = Describe("DeleteObjects over the RADOS store on a versioned bucket", cep
 				mu.Lock()
 				defer mu.Unlock()
 				results = append(results, res)
-				if onResult != nil {
-					onResult(res)
-				}
 			},
 		}
 		e := *env
@@ -402,21 +417,21 @@ var _ = Describe("DeleteObjects over the RADOS store on a versioned bucket", cep
 		const updateFailed = "multi-object delete failed to update a key's olh after its last delete"
 		// failedUpdate deletes k@v3, k@v1 and k@missing in bucket grouped,
 		// whose last delete finds its version gone, with stage run once that
-		// delete has been reported, before the name's update starts. It
-		// returns the request's records of the update's failure and of its
-		// summary, and checks that every key was answered Deleted.
+		// delete has returned, as the name's update starts. It returns the
+		// request's records of the update's failure and of its summary, and
+		// checks that every key was answered Deleted.
 		failedUpdate := func(ctx context.Context, stage func()) (failed []map[string]any, summary map[string]any) {
 			GinkgoHelper()
 			logs := gbytes.NewBuffer()
 			DeferCleanup(driver.CaptureLog(logs))
-			onResult = func(res op.DeleteResult) {
-				if res.Key.Instance == "missing" {
-					stage()
-				}
-			}
+			hook := &updateHook{ObjectStore: env.Objects, fn: stage}
+			env.Objects = hook
+			defer func() { env.Objects = hook.ObjectStore }()
 			for _, res := range multiDelete(ctx, "grouped", "1", version("v3"), version("v1"), version("missing")) {
 				Expect(res.Err).NotTo(HaveOccurred(), "%s", res.Key)
 			}
+			Expect(hook.deleted).To(Equal([]string{"v3", "v1", "missing"}), "the deletes that came before the one update")
+			Expect(hook.updates).To(Equal(1))
 			for line := range strings.Lines(string(logs.Contents())) {
 				var rec map[string]any
 				Expect(json.Unmarshal([]byte(line), &rec)).To(Succeed(), "%q", line)

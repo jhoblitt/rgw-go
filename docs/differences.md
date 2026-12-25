@@ -5834,6 +5834,13 @@ v20.2.4 tags, rgw-go does the following.
     leaves while its head is still being read removes nothing, as that read
     runs under the request's context, though once its removal starts it runs
     to its end (`readHead` and `removeHead`, `internal/driver/delete.go`).
+    A DeleteObjects leaves the keys whose removal has not started: of 400
+    whose client closed the connection once it had sent them, rgw-go deleted
+    none, and at most a quarter when the client reset it 20 ms later, where
+    radosgw deleted all 400 both times, as `execute` never looks at what
+    became of its response
+    ([rgw_op.cc:7083-7104](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L7083-L7104),
+    [rgw_op.cc:7985-8006](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7985-L8006)).
     A CopyObject that shares its source's tails copies nothing when its
     client leaves while it takes its references on them or reads the
     source head's bytes, a read that may wait for the memory budget, and
