@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -18,18 +20,11 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 	"github.com/jhoblitt/rgw-go/internal/testutil/mptest"
 )
-
-// partNumbers is the numbers of the listed parts, in listing order.
-func partNumbers(parts []op.Part) []int {
-	out := make([]int, 0, len(parts))
-	for _, p := range parts {
-		out = append(out, p.Number)
-	}
-	return out
-}
 
 // uploadKeysAndIDs is the key and id of each listed upload, in listing order.
 func uploadKeysAndIDs(ups []op.Upload) [][2]string {
@@ -41,7 +36,7 @@ func uploadKeysAndIDs(ups []op.Upload) [][2]string {
 }
 
 // omapRead is the omap step of the last read of the meta object oid.
-func omapRead(c *fakerados.Cluster, oid string) *radosclient.OmapGetValsStep {
+func omapRead(c *site, oid string) *radosclient.OmapGetValsStep {
 	GinkgoHelper()
 	steps := c.LastRead(extraPoolName, "", oid).Steps()
 	Expect(steps).To(HaveLen(1))
@@ -50,28 +45,17 @@ func omapRead(c *fakerados.Cluster, oid string) *radosclient.OmapGetValsStep {
 	return st
 }
 
-// seedPartInfo stores part n's info under omap key k of the meta object oid.
-func seedPartInfo(c cluster, oid, k string, n uint32, etag string) {
-	GinkgoHelper()
-	editOn(c, extraPoolName, "", oid, func(o *stored) {
-		o.Omap[k] = encode(meta.UploadPartInfo{
-			Num: n, Size: uint64(n), AccountedSize: uint64(n), ETag: etag, Modified: indexMtime,
-			Manifest: meta.NewManifest(), Compression: meta.NewCompressionInfo(),
-		})
-	})
-}
-
-var _ = Describe("multipart listings", func() {
+var _ = Describe("multipart listings", cephtest.CheckCluster, func() {
 	var (
-		c     *fakerados.Cluster
+		c     *site
 		s     *driver.Store
 		rec   *op.BucketRecord
 		mtime time.Time
 	)
 	BeforeEach(func(ctx SpecContext) {
 		mtime = time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)
-		c = newPutCluster()
-		s = openPutStore(ctx, c, denc.Squid, nil, mtime)
+		c = newPutSite(ctx)
+		s = openPutStore(ctx, c, cephlink.Release(), nil, mtime)
 		rec = testBucket(putBucketID, 11)
 		seedShards(c, rec)
 		seedRecordInstance(c, rec)
@@ -157,7 +141,7 @@ var _ = Describe("multipart listings", func() {
 			Expect(omapRead(c, oid).Max).To(BeEquivalentTo(1))
 		})
 		It("decodes only the page's values on the sorted path", func(ctx SpecContext) {
-			c.Object(extraPoolName, "", oid).Omap[meta.MultipartPartKey(2)] = []byte{0xff}
+			c.Edit(extraPoolName, "", oid, func(o *cephstate.Object) { o.Omap[meta.MultipartPartKey(2)] = []byte{0xff} })
 			res, err := s.ListParts(ctx, up, 0, 1)
 			Expect(err).NotTo(HaveOccurred(), "the num_parts+1st value is read, never decoded")
 			Expect(partNumbers(res.Parts)).To(Equal([]int{1}))
@@ -207,9 +191,11 @@ var _ = Describe("multipart listings", func() {
 				Expect(res.Parts[0].ETag).To(Equal("e1"), `"part.1" follows "part.01" in omap order`)
 			})
 			It("pages get_all by 1024 while the OSD has more", func(ctx SpecContext) {
-				for n := uint32(11); n <= 1100; n++ {
-					seedPartInfo(c, legacyOID, fmt.Sprintf("part.%d", n), n, "e")
-				}
+				c.Edit(extraPoolName, "", legacyOID, func(o *cephstate.Object) {
+					for n := uint32(11); n <= 1100; n++ {
+						o.Omap[fmt.Sprintf("part.%d", n)] = partInfo(n, "e")
+					}
+				})
 				res, err := s.ListParts(ctx, old(legacy), 1095, 10)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(partNumbers(res.Parts)).To(Equal([]int{1096, 1097, 1098, 1099, 1100}))
@@ -237,9 +223,8 @@ var _ = Describe("multipart listings", func() {
 			Expect(err).NotTo(HaveOccurred())
 		}
 
-		It("returns each part's checksum from its Tentacle record, none for a part without one or one whose checksum does not decode", func(ctx SpecContext) {
+		It("returns each part's checksum from its Tentacle record, none for a part without one or one whose checksum does not decode", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 			req := &op.ChecksumRequest{Type: cksum.CRC32C, Flags: cksum.FlagFullObject}
-			c.SetRequiredOSDRelease("tentacle")
 			s = openPutStore(ctx, c, denc.Tentacle, nil, mtime)
 			up := create(ctx, "k", putPrefix)
 			putWith(ctx, up, 1, check9, req)
@@ -250,7 +235,7 @@ var _ = Describe("multipart listings", func() {
 			info := meta.DecodeUploadPartInfo(denc.NewDecoder(c.Object(extraPoolName, "", oid).Omap[meta.MultipartPartKey(3)]))
 			info.Cksum = slices.Concat([]byte{1}, cksumRecord(9, make([]byte, 16), cksum.FlagFullObject))
 			info.Encode(e, denc.Tentacle)
-			c.Object(extraPoolName, "", oid).Omap[meta.MultipartPartKey(3)] = e.Bytes()
+			c.Edit(extraPoolName, "", oid, func(o *cephstate.Object) { o.Omap[meta.MultipartPartKey(3)] = e.Bytes() })
 			settle(s)
 			res, err := s.ListParts(ctx, up, 0, 10)
 			Expect(err).NotTo(HaveOccurred(), "a checksum that does not decode fails no listing")
@@ -260,7 +245,7 @@ var _ = Describe("multipart listings", func() {
 				HaveField("Checksum", BeNil()),
 			))
 		})
-		It("returns no checksum from a Squid record, which has none", func(ctx SpecContext) {
+		It("returns no checksum from a Squid record, which has none", cephtest.On(denc.Squid), func(ctx SpecContext) {
 			up := create(ctx, "k", putPrefix)
 			putWith(ctx, up, 1, check9, &op.ChecksumRequest{Type: cksum.CRC32C, Flags: cksum.FlagFullObject})
 			settle(s)
@@ -268,7 +253,7 @@ var _ = Describe("multipart listings", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(res.Parts).To(HaveExactElements(HaveField("Checksum", BeNil())))
 		})
-		It("returns no checksum on Squid from a version 6 record a Tentacle radosgw wrote, as Squid's decode reads none", func(ctx SpecContext) {
+		It("returns no checksum on Squid from a version 6 record a Tentacle radosgw wrote, as Squid's decode reads none", cephtest.On(denc.Squid), func(ctx SpecContext) {
 			up := create(ctx, "k", putPrefix)
 			putWith(ctx, up, 1, check9, nil)
 			oid := metaOID(rec, "k", up.ID)
@@ -276,7 +261,7 @@ var _ = Describe("multipart listings", func() {
 			info.Cksum = slices.Concat([]byte{1}, cksumRecord(cksum.CRC32C, check9Digests()[cksum.CRC32C], cksum.FlagFullObject))
 			e := denc.NewEncoder()
 			info.Encode(e, denc.Tentacle)
-			c.Object(extraPoolName, "", oid).Omap[meta.MultipartPartKey(1)] = e.Bytes()
+			c.Edit(extraPoolName, "", oid, func(o *cephstate.Object) { o.Omap[meta.MultipartPartKey(1)] = e.Bytes() })
 			settle(s)
 			res, err := s.ListParts(ctx, up, 0, 10)
 			Expect(err).NotTo(HaveOccurred())
@@ -372,7 +357,7 @@ var _ = Describe("multipart listings", func() {
 	Describe("ListUploads paging", func() {
 		var paged *driver.Store
 		BeforeEach(func(ctx SpecContext) {
-			paged = openPutStore(ctx, c, denc.Squid, map[string]string{"rgw_list_bucket_min_readahead": "4"}, mtime)
+			paged = openPutStore(ctx, c, cephlink.Release(), map[string]string{"rgw_list_bucket_min_readahead": "4"}, mtime)
 		})
 		// seedNames stores an index entry under each multipart name, a meta
 		// name "<key>.<id>.meta" or a part head's "<key>.<id>.<n>", on the
