@@ -43253,10 +43253,26 @@ Every new entry adds its row to this table, in document order.
   plain entries are a multiple of the page, omits its instance entries. A listing
   without a name filter reads every plain key's successor, the special
   entries included, and is not affected.
-- **Releases:** v19.2.7 and v20.2.4.
+- **Callers:** `bi list` is the only one that passes a name
+  ([rgw_admin.cc:7936-7956](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_admin.cc#L7936-L7956),
+  [radosgw-admin.cc:8322-8342](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/radosgw-admin/radosgw-admin.cc#L8322-L8342)),
+  and it only prints. What rewrites or deletes from its listing passes none:
+  the `bi_list` calls of the checks of OLH entries and of unlinked ones
+  ([rgw_bucket.cc:506](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L506) and
+  [719](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L719),
+  [rgw_bucket.cc:643](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L643) and
+  [870](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L870)), v20.2.4's
+  multipart check ([381](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L381)),
+  and a reshard
+  ([rgw_reshard.cc:836-840](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_reshard.cc#L836-L840),
+  [rgw_reshard.cc:1106-1112](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_reshard.cc#L1106-L1112)).
+  So no data is lost or skipped by it.
+- **Releases:** v19.2.7 and v20.2.4. By source, main at 95c0b26c378 has it too.
 - **rgw-go:** not affected: it starts the call past the plain entries
   (`BIListInstances`, `internal/cls/rgw/ops_bi.go`).
-- **Upstream:** pending.
+- **Upstream:** pending. No report or PR as of 2026-12-25: searched
+  tracker.ceph.com and ceph/ceph's PRs for `bi_list`, `list_plain_entries`,
+  `list_instance_entries` and `is_truncated`.
 - **Found:** reading the class for V32's acceptance fix, 2026-12-21.
 
 ## cls_rgw's bi_list goes back to the instance entries from a non-ASCII marker

@@ -51,8 +51,8 @@ type AccountStore interface {
 	//     refused claim (docs/differences.md);
 	//   - Exclusive over a stored id is ErrAccountAlreadyExists;
 	//   - a non-zero rec.Version that differs from the stored version is
-	//     ErrConcurrentModification; a zero one is not checked by the
-	//     memstore and writes only as a create on the RADOS driver.
+	//     ErrConcurrentModification; a zero one writes only as a create on
+	//     the RADOS driver.
 	// The write leaves rec.Version at {1, a fresh tag} for a new account, {2, a
 	// fresh tag} on the RADOS driver, and at {Ver+1, the same tag} over a
 	// stored one, as cls_version_inc counts, and
@@ -63,7 +63,7 @@ type AccountStore interface {
 	// The RADOS driver refuses with ErrBucketNotEmpty and radosgw's message
 	// while the account has a role, a group, an OpenID Connect provider or
 	// a topic, and refuses a zero rec.Version or a name or email redirect
-	// it cannot read; the memstore holds none of those resources.
+	// it cannot read.
 	RemoveAccount(ctx context.Context, rec *AccountRecord) error
 	// The users index "users.<account>" (driver/rados/users.cc): AddAccountUser
 	// is add with exclusive=false and no limit, keyed by the display name;

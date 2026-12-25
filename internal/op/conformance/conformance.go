@@ -1,8 +1,6 @@
 // Package conformance declares the store-conformance specs: the behaviors
 // every implementation of op's store interfaces shares, phrased only through
-// those interfaces, so that memstore's suite and the RADOS driver's
-// integration suite run the same specs and a difference between the two
-// fails one of them.
+// those interfaces.
 package conformance
 
 import (
@@ -39,8 +37,7 @@ type UsageLog interface {
 
 // Run declares the store-conformance specs against an op.Env factory: the
 // behaviors every implementation of the store interfaces shares (users,
-// buckets, listing, stats, usage). memstore's suite and the driver's
-// integration suite both call it.
+// buckets, listing, stats, usage). The driver's integration suite calls it.
 //
 // newEnv returns an Env whose Usage is a UsageLog, and a function that
 // releases it once the spec has removed what it created. Every name a spec

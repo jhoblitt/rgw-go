@@ -15,7 +15,7 @@ const sectionUser = "user"
 
 // userSection is the user section, which op serves over any UserStore and
 // AccountStore (op.GetMetadataUser, op.PutMetadataUser and
-// op.RemoveMetadataUser), so the driver's and the memstore's are one.
+// op.RemoveMetadataUser).
 type userSection struct{}
 
 func (userSection) get(ctx context.Context, s *Store, key string) (op.MetadataEntry, error) {

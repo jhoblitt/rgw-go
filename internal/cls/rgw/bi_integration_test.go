@@ -6,7 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
+	"maps"
+	"slices"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -14,43 +16,23 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/cls/rgw"
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/radosclient/goceph"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
 )
 
-// The driver's specs of an abort's search rest on fakerados's bi_list, so
-// every call here is made on an OSD and on the emulator, over the same omap,
-// and the two answers must be one.
-var _ = Describe("bi_list on an OSD and on the emulator", Label("integration"), func() {
+// The driver's search for an abort's parts rests on what the class answers here.
+var _ = Describe("bi_list", cephtest.CheckCluster, func() {
 	// nonASCII is a name whose plain keys sort past the class's prefix.
-	const nonASCII = "é"
-	var (
-		osd, emulator radosclient.Pool
-		oid           string
+	const (
+		nonASCII = "é"
+		oid      = "shard"
+
+		// The prefixes of the class's special keys, and of two kinds of them.
+		special, instanceKeys, olhKeys = "\x80", "\x801000_", "\x801001_"
 	)
+	var pool radosclient.Pool
 
-	BeforeEach(func(ctx SpecContext) {
-		cluster, err := goceph.Connect(ctx, goceph.Config{ConfigFile: cephtest.Conf()})
-		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(func() { Expect(cluster.Close()).To(Succeed()) })
-		osd, err = cluster.Pool(ctx, cephtest.TestPool, "")
-		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(func() { Expect(osd.Close()).To(Succeed()) })
-
-		fake := fakerados.New()
-		fake.RegisterClassMethods(rgw.Class, fakerados.RGWClass(), fakerados.RGWMethods, fakerados.RGWWriteMethods)
-		emulator, err = fake.Pool(ctx, cephtest.TestPool, "")
-		Expect(err).NotTo(HaveOccurred())
-
-		oid = fmt.Sprintf("cls-rgw-bi-list-%d", time.Now().UnixNano())
-		DeferCleanup(func(ctx SpecContext) {
-			w := radosclient.NewWriteOp()
-			w.Remove()
-			_, err := osd.Write(ctx, oid, w, radosclient.OpFlagNone)
-			Expect(err).To(Or(Succeed(), MatchError(radosclient.ErrNotFound)))
-		})
-	})
+	BeforeEach(func(ctx SpecContext) { pool = cephlink.Pool(ctx) })
 
 	dir := func(name, instance string) []byte {
 		en := rgw.NewDirEntry()
@@ -76,19 +58,17 @@ var _ = Describe("bi_list on an OSD and on the emulator", Label("integration"), 
 	}
 	store := func(ctx context.Context, omap map[string][]byte) {
 		GinkgoHelper()
-		for _, p := range []radosclient.Pool{osd, emulator} {
-			w := radosclient.NewWriteOp()
-			w.Create(false)
-			w.OmapSet(omap)
-			_, err := p.Write(ctx, oid, w, radosclient.OpFlagNone)
-			Expect(err).NotTo(HaveOccurred())
-		}
+		w := radosclient.NewWriteOp()
+		w.Create(false)
+		w.OmapSet(omap)
+		_, err := pool.Write(ctx, oid, w, radosclient.OpFlagNone)
+		Expect(err).NotTo(HaveOccurred())
 	}
-	// call sends one bi_list to p and returns its reply and its error.
-	call := func(ctx context.Context, p radosclient.Pool, in []byte) (rgw.BIListRet, error) {
+	// call sends one bi_list and returns its reply and its error.
+	call := func(ctx context.Context, in []byte) (rgw.BIListRet, error) {
 		r := radosclient.NewReadOp()
 		res := r.Exec(rgw.Class, "bi_list", in)
-		if _, err := p.Read(ctx, oid, r, radosclient.OpFlagNone); err != nil {
+		if _, err := pool.Read(ctx, oid, r, radosclient.OpFlagNone); err != nil {
 			return rgw.BIListRet{}, err
 		}
 		b, err := res.Bytes()
@@ -106,39 +86,57 @@ var _ = Describe("bi_list on an OSD and on the emulator", Label("integration"), 
 		}
 		return append(out, fmt.Sprintf("truncated %t", ret.IsTruncated))
 	}
-	// both sends l to the OSD and to the emulator, at both releases'
-	// encodings, requires one answer of the four, and returns it.
+	// both sends l at both releases' encodings, requires one answer of the
+	// two, and returns it.
 	both := func(ctx context.Context, l rgw.BIListOp) (rgw.BIListRet, error) {
 		GinkgoHelper()
-		var want rgw.BIListRet
-		var wantErr error
-		for i, r := range releases {
-			ret, err := call(ctx, osd, encodeAt(l, r))
-			if i == 0 {
-				want, wantErr = ret, err
+		want, wantErr := call(ctx, encodeAt(l, releases[0]))
+		for _, r := range releases[1:] {
+			ret, err := call(ctx, encodeAt(l, r))
+			if wantErr != nil {
+				Expect(err).To(HaveOccurred(), "the answer to %+v at %s, where the other is %v", l, r, wantErr)
+				Expect(errnoOf(err)).To(Equal(errnoOf(wantErr)), "the answer to %+v at %s", l, r)
+				continue
 			}
-			for who, got := range map[string]func() (rgw.BIListRet, error){
-				"the OSD":      func() (rgw.BIListRet, error) { return ret, err },
-				"the emulator": func() (rgw.BIListRet, error) { return call(ctx, emulator, encodeAt(l, r)) },
-			} {
-				ret, err := got()
-				if wantErr != nil {
-					Expect(err).To(HaveOccurred(), "%s's answer to %+v at %s, where the OSD's is %v", who, l, r, wantErr)
-					Expect(errnoOf(err)).To(Equal(errnoOf(wantErr)), "%s's answer to %+v at %s", who, l, r)
-					continue
-				}
-				Expect(err).NotTo(HaveOccurred(), "%s's answer to %+v at %s", who, l, r)
-				Expect(shape(ret)).To(Equal(shape(want)), "%s's answer to %+v at %s, against the OSD's", who, l, r)
-				Expect(ret).To(Equal(want), "%s's entries' data for %+v at %s", who, l, r)
-			}
+			Expect(err).NotTo(HaveOccurred(), "the answer to %+v at %s", l, r)
+			Expect(ret).To(Equal(want), "the answer to %+v at %s", l, r)
 		}
 		return want, wantErr
+	}
+
+	// keysOf is the keys of name's entries in omap, or every key for "", in the
+	// order the class lists them, that of their bytes.
+	keysOf := func(omap map[string][]byte, name string) []string {
+		GinkgoHelper()
+		var keys []string
+		for k, v := range omap {
+			d := denc.NewDecoder(v)
+			var of string
+			if strings.HasPrefix(k, olhKeys) {
+				of = rgw.DecodeOLHEntry(d).Key.Name
+			} else {
+				of = rgw.DecodeDirEntry(d).Key.Name
+			}
+			Expect(d.Err()).NotTo(HaveOccurred(), k)
+			if name == "" || of == name {
+				keys = append(keys, k)
+			}
+		}
+		slices.Sort(keys)
+		return keys
+	}
+	keys := func(ret rgw.BIListRet) []string {
+		var all []string
+		for _, e := range ret.Entries {
+			all = append(all, e.Idx)
+		}
+		return all
 	}
 
 	// Every key a listing can stop at is a marker, with every page size from
 	// none to more than the shard holds, so that each range's end meets each
 	// page's end.
-	It("answers every marker and page size alike", func(ctx SpecContext) {
+	It("answers every marker and page size with the next entries of the name", func(ctx SpecContext) {
 		omap := map[string][]byte{"j": dir("j", ""), "ka": dir("ka", ""), nonASCII + "a": dir(nonASCII+"a", "")}
 		versions(omap, "k", 3, 2)
 		versions(omap, "kb", 1, 1)
@@ -151,19 +149,40 @@ var _ = Describe("bi_list on an OSD and on the emulator", Label("integration"), 
 		omap[rgw.InstanceIndexKey(rgw.ObjKey{Name: "n"}, false)] = dir("n", "")
 		store(ctx, omap)
 
-		markers := []string{"", "\x80", "\x801000_", "\x801001_", "\x809999_", "z", "\xff"}
-		for k := range omap {
-			markers = append(markers, k)
-		}
+		markers := append(slices.Sorted(maps.Keys(omap)), "", special, instanceKeys, olhKeys, "\x809999_", "z", "\xff")
 		for _, name := range []string{"", "k", "ka", "n", "unlinked", nonASCII, "absent"} {
+			all := keysOf(omap, name)
 			for _, marker := range markers {
-				for limit := range uint32(len(omap) + 2) { //nolint:gosec // a handful
-					_, err := both(ctx, rgw.BIListOp{Max: limit, NameFilter: name, Marker: marker})
+				rest := slices.DeleteFunc(slices.Clone(all), func(k string) bool {
+					// From a marker past the special entries the class lists them
+					// all again: the defect of the table below.
+					return k <= marker && (marker < nonASCII || !strings.HasPrefix(k, special))
+				})
+				for limit := range len(omap) + 2 {
+					ret, err := both(ctx, rgw.BIListOp{Max: uint32(limit), NameFilter: name, Marker: marker}) //nolint:gosec // a handful
 					Expect(err).NotTo(HaveOccurred())
+					page := rest[:min(limit, len(rest))]
+					Expect(keys(ret)).To(HaveExactElements(page), "%d entries of %q after %q", limit, name, marker)
+					for _, e := range ret.Entries {
+						Expect(e.Data).To(Equal(omap[e.Idx]), e.Idx)
+					}
+					switch {
+					case len(page) < limit:
+						Expect(ret.IsTruncated).To(BeFalse(), "%d entries of %q after %q, which has %d", limit, name, marker, len(rest))
+					case limit == 0 || len(page) == len(rest):
+						// The class may say of a page that ends with the name's
+						// last entry that more follow.
+					case !strings.HasPrefix(page[limit-1], special) && strings.HasPrefix(rest[limit], special) && name == "unlinked":
+						// docs/ceph-upstream-bugs.md, "cls_rgw's bi_list for
+						// one name can end before the name's instance entries".
+						Expect(ret.IsTruncated).To(BeFalse(), "a page that ends with the plain entries of a name that no other one starts with hides the entries after them")
+					default:
+						Expect(ret.IsTruncated).To(BeTrue(), "%d entries of %q after %q, which has %d", limit, name, marker, len(rest))
+					}
 				}
 			}
 		}
-	}, NodeTimeout(5*time.Minute))
+	})
 
 	It("pages through more instance entries of a name than one reply holds", func(ctx SpecContext) {
 		const n = 1200
@@ -178,11 +197,11 @@ var _ = Describe("bi_list on an OSD and on the emulator", Label("integration"), 
 				Expect(pages).To(BeNumerically("<", n), "the listing ends")
 				r := radosclient.NewReadOp()
 				res := rgw.BIListInstances(r, "k", after, size, denc.Squid)
-				_, err := osd.Read(ctx, oid, r, radosclient.OpFlagNone)
+				_, err := pool.Read(ctx, oid, r, radosclient.OpFlagNone)
 				Expect(err).NotTo(HaveOccurred())
 				ret, err := res.Result()
 				Expect(err).NotTo(HaveOccurred())
-				same, err := both(ctx, rgw.BIListOp{Max: size, NameFilter: "k", Marker: max(after, "\x801000_")})
+				same, err := both(ctx, rgw.BIListOp{Max: size, NameFilter: "k", Marker: max(after, instanceKeys)})
 				Expect(err).NotTo(HaveOccurred())
 				Expect(shape(ret)).To(Equal(shape(same)), "BIListInstances' call after %q", after)
 				Expect(ret.Entries).NotTo(BeEmpty())
@@ -199,7 +218,7 @@ var _ = Describe("bi_list on an OSD and on the emulator", Label("integration"), 
 			}
 			Expect(got).To(Equal(append(want, fmt.Sprintf("%d %q", rgw.BIIndexOLH, rgw.OLHDataKey("k")))), "every instance entry once, in pages of %d", size)
 		}
-	}, NodeTimeout(5*time.Minute))
+	})
 
 	// The upstream defect of docs/ceph-upstream-bugs.md, "cls_rgw's bi_list
 	// goes back to the instance entries from a non-ASCII marker", which a
