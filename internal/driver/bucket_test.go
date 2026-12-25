@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -10,25 +12,10 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
-
-// seedInstance stores info as a bucket instance object with attrs at
-// version v.
-func seedInstance(c cluster, info meta.BucketInfo, attrs map[string][]byte, v meta.ObjVersion) {
-	seedVersioned(c, info.Bucket.InstanceOID(), encode(info), attrs, v)
-}
-
-// seedBucket stores a bucket in the zone seedRookZone seeds for the store
-// "ceph-objectstore" as radosgw's create_bucket does: the entry point naming
-// info's instance, at epV and without attrs (put_linked_bucket_info,
-// https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rados.cc#L9039-L9075 at v19.2.6),
-// and the instance holding info and attrs at instV.
-func seedBucket(c cluster, info meta.BucketInfo, attrs map[string][]byte, epV, instV meta.ObjVersion) {
-	ep := meta.BucketEntryPoint{Bucket: info.Bucket, Owner: info.Owner, CreationTime: info.CreationTime, Linked: true}
-	seedVersioned(c, info.Bucket.EntryPointOID(), encode(ep), nil, epV)
-	seedInstance(c, info, attrs, instV)
-}
 
 // encodeOldEntryPoint is an entry point as radosgw wrote it before version
 // 8: an RGWBucketInfo encoding of a struct version below 8, which
@@ -44,21 +31,18 @@ func encodeOldEntryPoint(info meta.BucketInfo) []byte {
 	return b
 }
 
-var _ = Describe("BucketStore: entry point and instance", func() {
+var _ = Describe("BucketStore: entry point and instance", cephtest.CheckCluster, func() {
 	const instOID = ".bucket.meta.plain:zone-ceph-objectstore.4155.1"
 	var (
-		c *fakerados.Cluster
+		c *site
 		s *driver.Store
 	)
 	BeforeEach(func(ctx SpecContext) {
-		c = driver.NewCluster()
-		c.SetRequiredOSDRelease("squid")
-		c.RegisterClass("version", fakerados.VersionClass(), fakerados.VersionWriteMethods...)
+		c = newSite(ctx)
 		seedRookZone(c, "ceph-objectstore", true)
 		var err error
-		s, err = driver.Open(ctx, c, conf(map[string]string{"rgw_zone": "ceph-objectstore"}), driver.Options{})
+		s, err = openOn(ctx, c, map[string]string{"rgw_zone": "ceph-objectstore"}, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(s.Close)
 		// The watches outlive this node, so they run on a context its end
 		// does not cancel.
 		runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
@@ -66,7 +50,7 @@ var _ = Describe("BucketStore: entry point and instance", func() {
 		go func() { done <- s.Run(runCtx) }()
 		DeferCleanup(func() {
 			cancel()
-			Eventually(done).WithTimeout(time.Second).WithPolling(5 * time.Millisecond).Should(Receive())
+			Eventually(done).WithTimeout(soon).WithPolling(5 * time.Millisecond).Should(Receive())
 		})
 		// The cache serves once every control watch is up; from then a
 		// lookup of a missing bucket reads RADOS once and caches its absence.
@@ -77,7 +61,7 @@ var _ = Describe("BucketStore: entry point and instance", func() {
 			_, err = s.GetBucket(ctx, "", "probe")
 			g.Expect(err).To(MatchError(op.ErrNoSuchBucket))
 			g.Expect(c.Reads(rookMetaPool, rookRoot, "probe")).To(Equal(n), "the second lookup is served from the cache")
-		}).WithTimeout(time.Second).WithPolling(5 * time.Millisecond).Should(Succeed())
+		}).WithTimeout(soon).WithPolling(5 * time.Millisecond).Should(Succeed())
 	})
 	plain := func(tenant string) meta.BucketInfo {
 		info := meta.NewBucketInfo()
@@ -92,8 +76,8 @@ var _ = Describe("BucketStore: entry point and instance", func() {
 		It("reads a radosgw-written bucket: the entry point, then the instance it names and its attrs", func(ctx SpecContext) {
 			seedBucket(c, plain(""), map[string][]byte{"user.rgw.acl": {9}}, meta.ObjVersion{Ver: 1, Tag: "ep"}, meta.ObjVersion{Ver: 4, Tag: "bi"})
 			instMtime := time.Date(2026, 9, 2, 0, 0, 0, 0, time.UTC)
-			c.Object(rookMetaPool, rookRoot, "plain").Mtime = instMtime.Add(-time.Hour)
-			c.Object(rookMetaPool, rookRoot, instOID).Mtime = instMtime
+			c.Edit(rookMetaPool, rookRoot, "plain", func(o *cephstate.Object) { o.Mtime = instMtime.Add(-time.Hour) })
+			c.Edit(rookMetaPool, rookRoot, instOID, func(o *cephstate.Object) { o.Mtime = instMtime })
 			rec, err := s.GetBucket(ctx, "", "plain")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(rec.EntryPoint.Linked).To(BeTrue())
@@ -205,7 +189,7 @@ var _ = Describe("BucketStore: entry point and instance", func() {
 			Expect(s.PutBucketInfo(ctx, rec)).To(Succeed())
 			Expect(rec.Version).To(Equal(meta.ObjVersion{Ver: 2, Tag: "b"}), "cls_version inc")
 			obj := c.Object(rookMetaPool, rookRoot, instOID)
-			Expect(obj.Data).To(Equal(encode(rec.Info)))
+			Expect(obj.Data).To(Equal(encodeAt(rec.Info, cephlink.Release())))
 			Expect(rec.Mtime).To(BeTemporally("~", time.Now(), time.Minute))
 			Expect(obj.Mtime).To(BeTemporally("==", rec.Mtime))
 			Expect(s.PutBucketInfo(ctx, &stale)).To(MatchError(op.ErrConcurrentModification))
@@ -226,7 +210,7 @@ var _ = Describe("BucketStore: entry point and instance", func() {
 				rec.Info.Flags |= meta.BucketVersioned | meta.BucketObjLockEnabled
 				rec.Info.SetObjectLock(want)
 				Expect(s.PutBucketInfo(ctx, rec)).To(Succeed())
-				Expect(c.Object(rookMetaPool, rookRoot, instOID).Data).To(Equal(encode(rec.Info)))
+				Expect(c.Object(rookMetaPool, rookRoot, instOID).Data).To(Equal(encodeAt(rec.Info, cephlink.Release())))
 				got, err := s.GetBucket(ctx, "", "plain")
 				Expect(err).NotTo(HaveOccurred())
 				Expect(got.Info.Flags).To(Equal(uint32(meta.BucketVersioned | meta.BucketObjLockEnabled)))
@@ -246,7 +230,7 @@ var _ = Describe("BucketStore: entry point and instance", func() {
 			Expect(obj.Xattrs).To(HaveKeyWithValue("user.rgw.acl", []byte{1}))
 			Expect(obj.Xattrs).NotTo(HaveKey("user.rgw.x-amz-tagging"))
 			Expect(obj.Xattrs).NotTo(HaveKey("user.rgw.cors"), "a name both set and removed is removed")
-			Expect(obj.Data).To(Equal(encode(rec.Info)), "the whole instance is rewritten, rgw_bucket.cc:3295-3302")
+			Expect(obj.Data).To(Equal(encodeAt(rec.Info, cephlink.Release())), "the whole instance is rewritten, rgw_bucket.cc:3295-3302")
 			Expect(rec.Attrs).To(Equal(map[string][]byte{"user.rgw.acl": {1}, "user.rgw.iam-policy": []byte("p")}))
 			Expect(rec.Version).To(Equal(meta.ObjVersion{Ver: 2, Tag: "b"}))
 		})
@@ -320,7 +304,7 @@ var _ = Describe("BucketStore: entry point and instance", func() {
 			v, err := driver.WriteEntryPoint(s, ctx, ep, true, meta.ObjVersion{}, meta.ObjVersion{Ver: 1, Tag: "e"})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(v).To(Equal(meta.ObjVersion{Ver: 1, Tag: "e"}))
-			Expect(c.Object(rookMetaPool, rookRoot, "plain").Data).To(Equal(encode(ep)))
+			Expect(c.Object(rookMetaPool, rookRoot, "plain").Data).To(Equal(encodeAt(ep, cephlink.Release())))
 			Expect(storedVersion(c, "plain")).To(Equal(meta.ObjVersion{Ver: 1, Tag: "e"}))
 			_, err = driver.WriteEntryPoint(s, ctx, ep, true, meta.ObjVersion{}, meta.ObjVersion{Ver: 1, Tag: "x"})
 			Expect(err).To(MatchError(op.ErrBucketAlreadyExists))

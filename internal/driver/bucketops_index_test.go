@@ -1,9 +1,10 @@
+//go:build integration
+
 package driver_test
 
 import (
 	"bytes"
 	"context"
-	"maps"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,22 +20,23 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("DeleteBucket's index check", func() {
+var _ = Describe("DeleteBucket's index check", cephtest.CheckCluster, func() {
 	Describe("on a bucket the S3 ops wrote", func() {
 		const zgID = "zg-ceph-objectstore"
 		var (
-			c   *fakerados.Cluster
+			c   *site
 			s   *driver.Store
 			rec *op.BucketRecord
 		)
 		setup := func(ctx context.Context, r denc.Release) {
 			GinkgoHelper()
-			c = newPutCluster()
+			c = newPutSite(ctx)
 			s = openPutStore(ctx, c, r, map[string]string{"rgw_cache_enabled": "false"}, time.Date(2026, 10, 12, 12, 0, 0, 0, time.UTC))
-			DeferCleanup(s.Close)
 			var err error
 			rec, err = s.CreateBucket(ctx, op.CreateBucketParams{
 				Name: "b", Owner: initiator, Zonegroup: zgID,
@@ -103,36 +105,32 @@ var _ = Describe("DeleteBucket's index check", func() {
 				Expect(s.DeleteBucket(ctx, rec)).To(Succeed())
 				Expect(c.Objects(rookIndexPool, "")).To(BeEmpty())
 			},
-			Entry("Squid, a plain object before versioning", denc.Squid, false),
-			Entry("Tentacle, a plain object before versioning", denc.Tentacle, false),
-			Entry("Squid, null data on the OLH", denc.Squid, true),
-			Entry("Tentacle, null data on the OLH", denc.Tentacle, true),
+			Entry("Squid, a plain object before versioning", cephtest.On(denc.Squid), denc.Squid, false),
+			Entry("Tentacle, a plain object before versioning", cephtest.On(denc.Tentacle), denc.Tentacle, false),
+			Entry("Squid, null data on the OLH", cephtest.On(denc.Squid), denc.Squid, true),
+			Entry("Tentacle, null data on the OLH", cephtest.On(denc.Tentacle), denc.Tentacle, true),
 		)
 	})
 
 	Describe("on a versioned bucket", func() {
 		var (
-			c   *fakerados.Cluster
-			ac  *aroundCluster
+			c   *site
 			s   *driver.Store
 			rec *op.BucketRecord
 			v1  meta.ObjKey
 		)
 		setup := func(ctx context.Context, r denc.Release) {
 			GinkgoHelper()
-			c = newPutCluster()
-			ac = &aroundCluster{Cluster: c}
+			c = newPutSite(ctx)
 			var err error
-			s, err = driver.Open(ctx, ac, conf(nil), driver.Options{Release: &r})
+			s, err = openOn(ctx, c, nil, driver.Options{Release: &r})
 			Expect(err).NotTo(HaveOccurred())
-			DeferCleanup(s.Close)
 			s.SetReshardWaitForTest(0)
 			rec = testBucket(putBucketID, 11)
 			rec.Info.Flags |= meta.BucketVersioned
 			seedShards(c, rec)
 			seedRecordInstance(c, rec)
 			v1 = meta.ObjKey{Name: "k", Instance: "v1"}
-			DeferCleanup(func() { ac.set(nil); ac.setBeforeRead(nil) })
 		}
 		// unlinkedWrite leaves v1 as a versioned write whose link never landed:
 		// its head and its completed instance entry, and no list entry.
@@ -161,8 +159,7 @@ var _ = Describe("DeleteBucket's index check", func() {
 			ng := next.Info.Layout.Current
 			for i := range og.Layout.Normal.NumShards {
 				oo, no := rec.Info.IndexShardOID(og, i), next.Info.IndexShardOID(ng, i)
-				seedShardHeader(c, rookIndexPool, no, c.Header(rookIndexPool, "", oo))
-				maps.Copy(c.Object(rookIndexPool, "", no).Omap, c.Object(rookIndexPool, "", oo).Omap)
+				c.CopyShard(rookIndexPool, "", oo, no)
 			}
 			// The commit writes the instance with its attrs, as radosgw's
 			// put_bucket_instance_info does, and at a new version.
@@ -192,8 +189,8 @@ var _ = Describe("DeleteBucket's index check", func() {
 				Expect(c.Objects(rookIndexPool, "")).To(BeEmpty(), "the purge's delete removes the index, as radosgw's does")
 				Expect(headLeft()).To(BeFalse(), "and the version's head before it, which radosgw's leaves")
 			},
-			Entry("on Squid", denc.Squid),
-			Entry("on Tentacle", denc.Tentacle),
+			Entry("on Squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		DescribeTable("refuses a delete whose index a reshard moved after the listing, and leaves no version's head orphaned",
@@ -207,7 +204,7 @@ var _ = Describe("DeleteBucket's index check", func() {
 				)
 				// The listings read the shards in parallel: the first read of
 				// the multipart abort's listing commits the reshard, once.
-				ac.setBeforeRead(func(rop *radosclient.ReadOp) {
+				stop := c.Before(func(_ context.Context, rop cephtap.Op) {
 					for _, st := range rop.Steps() {
 						x, ok := st.(*radosclient.ExecStep)
 						if !ok || x.Method != "bucket_list" {
@@ -223,9 +220,9 @@ var _ = Describe("DeleteBucket's index check", func() {
 						mu.Unlock()
 						return
 					}
-				})
+				}, cephtap.Reads)
 				Expect(s.DeleteBucket(ctx, rec)).To(MatchError(op.ErrBucketNotEmpty))
-				ac.setBeforeRead(nil)
+				stop()
 				Expect(next).NotTo(BeNil(), "the reshard committed at the multipart abort's listing")
 				Expect(headLeft()).To(BeTrue())
 				Expect(claimed()).To(BeFalse())
@@ -233,8 +230,8 @@ var _ = Describe("DeleteBucket's index check", func() {
 				Expect(headLeft()).To(BeTrue())
 				Expect(c.Object(rookIndexPool, "", next.Info.IndexShardOID(next.Info.Layout.Current, 0))).NotTo(BeNil())
 			},
-			Entry("on Squid", denc.Squid),
-			Entry("on Tentacle", denc.Tentacle),
+			Entry("on Squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// A reshard that commits once the check has passed moves the index to a
@@ -264,23 +261,22 @@ var _ = Describe("DeleteBucket's index check", func() {
 				}
 				if atRemoval {
 					writes := 0
-					c.BeforeWrite(rookMetaPool, rookRoot, instanceOID(), func(*fakerados.Object) {
+					c.BeforeWrite(rookMetaPool, rookRoot, instanceOID(), func(*cephstate.Object) {
 						if writes++; writes == 2 {
 							commit()
 						}
 					})
 				} else {
 					var checks atomic.Int32
-					ac.setBeforeRead(func(rop *radosclient.ReadOp) {
-						if callsMethod(rop.Steps(), "bucket_check_index") && checks.Add(1) == int32(orig.Info.Layout.Current.Layout.Normal.NumShards) {
+					DeferCleanup(c.Before(func(context.Context, cephtap.Op) {
+						if checks.Add(1) == int32(orig.Info.Layout.Current.Layout.Normal.NumShards) {
 							c.BeforeRead(rookMetaPool, rookRoot, instanceOID(), commit)
 						}
-					})
+					}, cephtap.Reads, cephtap.Calls("bucket_check_index")))
 				}
 				err := s.DeleteBucket(ctx, orig)
 				c.BeforeWrite(rookMetaPool, rookRoot, instanceOID(), nil)
 				c.BeforeRead(rookMetaPool, rookRoot, instanceOID(), nil)
-				ac.setBeforeRead(nil)
 				Expect(next).NotTo(BeNil(), "the reshard committed")
 				Expect(err).To(MatchError(op.ErrBucketNotEmpty))
 				Expect(err).To(MatchError(ContainSubstring("moved from generation 0 to 1")))
@@ -294,10 +290,10 @@ var _ = Describe("DeleteBucket's index check", func() {
 				Expect(headLeft()).To(BeTrue())
 				Expect(c.Object(rookMetaPool, rookRoot, orig.Info.Bucket.EntryPointOID())).NotTo(BeNil())
 			},
-			Entry("on Squid, before the entry point's removal", denc.Squid, false),
-			Entry("on Tentacle, before the entry point's removal", denc.Tentacle, false),
-			Entry("on Squid, at the instance's removal", denc.Squid, true),
-			Entry("on Tentacle, at the instance's removal", denc.Tentacle, true),
+			Entry("on Squid, before the entry point's removal", cephtest.On(denc.Squid), denc.Squid, false),
+			Entry("on Tentacle, before the entry point's removal", cephtest.On(denc.Tentacle), denc.Tentacle, false),
+			Entry("on Squid, at the instance's removal", cephtest.On(denc.Squid), denc.Squid, true),
+			Entry("on Tentacle, at the instance's removal", cephtest.On(denc.Tentacle), denc.Tentacle, true),
 		)
 
 		// The instance's removal fails otherwise than by a moved generation,
@@ -326,8 +322,8 @@ var _ = Describe("DeleteBucket's index check", func() {
 				Expect(c.Object(rookMetaPool, rookRoot, instanceOID())).To(BeNil())
 				Expect(c.Objects(rookIndexPool, "")).To(BeEmpty())
 			},
-			Entry("on Squid", denc.Squid),
-			Entry("on Tentacle", denc.Tentacle),
+			Entry("on Squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		DescribeTable("answers BucketNotEmpty, removing nothing, when this gateway's completion does not land within the await's bound",
@@ -335,34 +331,23 @@ var _ = Describe("DeleteBucket's index check", func() {
 				setup(ctx, r)
 				unlinkedWrite(ctx)
 				driver.SetIndexAwaitForTest(s, 100*time.Millisecond)
-				release := make(chan struct{})
-				var held atomic.Bool
-				ac.set(onFirstMatching(isCompleteDel, func(send sendFunc) (uint64, error) {
-					held.Store(true)
-					<-release
-					return send()
-				}))
+				gate := c.On(cephtap.Writes, func(o cephtap.Op) bool { return isCompleteDel(o.Write) }).Hold()
 				x := s.NewIndexOpForTest(rec, v1, "del-v1")
 				Expect(x.Prepare(ctx, rgwcls.OpDel)).To(Succeed())
 				x.CompleteDel(rgwcls.EntryVer{Pool: 7, Epoch: 2}, indexMtime)
-				Eventually(held.Load).Should(BeTrue())
+				Eventually(gate.Held).WithTimeout(soon).Should(HaveLen(1))
 				start := time.Now()
 				Expect(s.DeleteBucket(ctx, rec)).To(MatchError(op.ErrBucketNotEmpty))
 				Expect(time.Since(start)).To(BeNumerically("<", 5*time.Second))
 				Expect(c.Object(rookMetaPool, rookRoot, instanceOID())).NotTo(BeNil())
 				Expect(claimed()).To(BeFalse(), "the await comes before the claim")
-				close(release)
+				gate.Open()
 				settle(s)
 				Expect(s.DeleteBucket(ctx, rec)).To(Succeed(), "a retry once the completion landed")
 			},
-			Entry("on Squid", denc.Squid),
-			Entry("on Tentacle", denc.Tentacle),
+			Entry("on Squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
-
-		It("bounds the await at the relist's cap, 32 s", func() {
-			Expect(driver.IndexAwaitCap).To(Equal(driver.RelistCap))
-			Expect(driver.IndexAwaitCap).To(Equal(32 * time.Second))
-		})
 	})
 })
 
