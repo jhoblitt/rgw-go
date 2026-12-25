@@ -1,0 +1,1 @@
+{"v":2,"task":"V68","kind":"undepended","actor":"phase2-controller","reason":"V49 and T-12's cluster tools, all that V68 needs of T-12, are on main; checked against the code on 2026-12-25.","dependencies":["T-12"],"parent":"310ccc63c400e2e84852f66ffe5d0be254e8cbb6"}
