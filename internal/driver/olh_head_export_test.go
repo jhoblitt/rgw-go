@@ -168,7 +168,7 @@ func (s *Store) OLHInitModificationExpectingForTest(ctx context.Context, head *o
 	if cond != nil {
 		g = &olhCondGuard{info: cond.Info, noPending: cond.NoPending, ver: cond.Ver, checkVer: cond.CheckVer}
 	}
-	return s.olhInitModification(ctx, head, g, expectTag)
+	return s.olhInitModification(ctx, head, g, expectTag, "")
 }
 
 // OLHCancelModificationForTest is olhCancelModification for the external

@@ -17368,14 +17368,71 @@ does the following.
     looks for and finds. A key with an epoch of 2^32 or above, which only
     multisite sync gives, costs one more for each 1000 of its versions, as the
     class does not list those in order.
-  - What stays open: a radosgw that wrote the key first, after the loss, has
-    made the entry again at epoch 2. rgw-go's next link finds an entry, lets
-    the class count on from there, and can still read as not written until
-    the write after it. Phase 2 Task C25 is to end that.
-    Another such clear that lands between a write's link and its replay takes
-    the write's new entry too, and the key then reads as not written unless it
-    lists that version alone, which is repaired as above. Phase 2 Task C27 is
-    to end that.
+  - What stays open: another such clear that lands between a write's link and
+    its replay takes the write's new entry too, and the key then reads as not
+    written unless it lists that version alone, which is repaired as above.
+    Phase 2 Task C27 is to end that.
+- **A versioned write whose key's OLH entry is behind its OLH head reads as
+  written.** Where a radosgw writes first to a key that lost its OLH entry
+  (the entry above), the class makes the entry again at epoch 2, and every link
+  after it, of either gateway, takes the next epoch until they pass the head's
+  `olh.ver`. Until then radosgw's PUT answers success and the key reads 404 or
+  an older version (docs/ceph-upstream-bugs.md, "[radosgw's versioned PUT reads
+  404 after a failed removal of the key's OLH
+  head](ceph-upstream-bugs.md#radosgws-versioned-put-reads-404-after-a-failed-removal-of-the-keys-olh-head)").
+  rgw-go's write of a named version or a named delete marker links its version
+  a second time there, at the epoch the entry above chooses (`liftLink`,
+  `internal/driver/olh_behind.go`).
+  - The writer finds its own link in the log its replay reads, at or below the
+    `olh.ver` it read before the link. On any other key the class's epoch is
+    above that, so a write there sends the requests it sent before. A write
+    whose link another replay has taken first cannot tell, and reads the OLH
+    entry and the head once each.
+  - The second link's op requires the OLH entry unchanged. A delete of the
+    version that lands before it stands, and any other write has the writer
+    look again.
+  - Where another write was linked in between, a write without a condition goes
+    above it, both being under way. One with a condition does not, as its
+    condition was not checked on that write: it links that write's version
+    again in place of its own.
+  - A condition is checked on the version the key reads as, so a radosgw's write
+    that no read shows does not fail it.
+  - A write whose second link fails answers the error. Its version stays listed,
+    and the key's next write reads as written.
+  - The retry of a CompleteMultipartUpload that stopped after its link, on any
+    key, makes the second link where one is due, and the replay, before it
+    answers 200 (`showLinked`). It does so only while the OLH entry names the
+    completion's version and its log holds the completion's link, which it knows
+    by the last 8 characters of the op tag: they are made from the write tag of
+    the completion, where radosgw draws them at random. It reads the entry once
+    for that, and answers InternalError when the read fails. Without that proof,
+    as after a replay by any other request of the key, it answers 200 as
+    radosgw does and the key keeps reading as it did, which on such a key is
+    an older version. Phase 2 Task V74 is to end that.
+  - A DeleteObjects that names a key and then a version of it leaves the delete
+    marker's replay to the version's delete, which links the marker again. It
+    does not where that version is itself a noncurrent delete marker, whose
+    removal logs nothing, or is not there: the marker is answered as written and
+    the key keeps reading as it did. Phase 2 Task V74 is to end that.
+  - An entry that has passed `olh.ver` but not the epoch of a version the key
+    lists needs no second link. The key reads as written, and the listings are
+    as the entry above says.
+  - A delete by version id is as radosgw's is: on such a key it can leave the
+    key reading 404 with versions stored. One of another write's version, that
+    lands between a write's first link and its second, can leave that write
+    answered 200 and the key reading as an older version. Phase 2 Task V74 is to
+    end both.
+  - What stays open under a condition, until phase 2 Task V73: a write's check
+    after its link reads the versions listed above the one its condition
+    matched, and a first link is listed below it here.
+    - Two conditional writes that race can both succeed, where one is refused on
+      any other key.
+    - A conditional write that finds another write's second link there answers
+      412 and leaves its own version listed, not current.
+    - Where a replay has brought `olh.ver` down to the entry, a conditional
+      write refused beside another write takes its version back, and the key
+      then reads as an older version, not as the other write, which answered
+      200.
 - **A replay carries out a removal over a stale listing.** Where a delete by
   version id found the OLH entry gone, the version stays listed: at an epoch
   above the entry the class made for the delete, or beside an entry that

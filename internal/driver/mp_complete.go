@@ -649,7 +649,7 @@ func removalPlaceholder(en rgw.DirEntry) bool {
 // wrote under tag, is linked under its key's OLH before the replay answers
 // for it, where ceph/ceph#72103's replay answers whether or not that link
 // landed. recordedLinkState tells, testing the list entry as by says: a
-// version linked needs nothing; one whose
+// version linked is shown, where no replay has taken its link (showLinked); one whose
 // entry that completion completed but no link listed, or one it prepared and
 // never completed, which is first completed from cur as its completion would
 // have, is linked now at the epoch the class assigns, under up's conditions
@@ -688,7 +688,7 @@ func (s *Store) linkRecorded(ctx context.Context, up *op.Upload, cur *op.ObjectS
 	case !rl.found:
 		return unsafe("its index entry is gone", radosclient.ErrNotFound)
 	case rl.linked:
-		return nil
+		return s.showLinked(ctx, rec, key, rl.writeTag)
 	case !rl.ours:
 		return unsafe("its index entry is another write's", radosclient.ErrCanceled)
 	}
@@ -712,7 +712,7 @@ func (s *Store) linkRecorded(ctx context.Context, up *op.Upload, cur *op.ObjectS
 		case eerr != nil:
 			return unsafe("reading its index entry", eerr)
 		}
-		lerr := s.setOLH(ctx, rec, key, olhLink{Cond: s.linkCond(hw), CondInLink: true, KeepVersion: true, Entry: entry})
+		lerr := s.setOLH(ctx, rec, key, olhLink{Cond: s.linkCond(hw), CondInLink: true, KeepVersion: true, Entry: entry, Writer: rl.writeTag})
 		switch {
 		case lerr == nil:
 			return nil

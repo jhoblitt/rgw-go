@@ -260,8 +260,8 @@ func (s *Store) relinkLost(ctx context.Context, idx *bucketOLHIndex, head *op.Ob
 const deadLooks = 16
 
 // aboveLost is f, a link of a version of b's name that names no epoch, as it
-// is sent once the name was found without an OLH entry. The class starts an
-// entry it makes at epoch 2, while head, the name's OLH head, keeps the olh.ver
+// is sent once the name was found without an OLH entry, or with one behind head
+// (liftLink). The class starts an entry it makes at epoch 2, while head, the name's OLH head, keeps the olh.ver
 // its old entry had brought it to, and a replay passes over a link at or below
 // olh.ver. So while the name has no entry, or one that a writer that chose no
 // epoch started since, below olh.ver or below a version the name lists, the
@@ -301,7 +301,7 @@ func (b *bucketOLHIndex) aboveLost(ctx context.Context, head *op.ObjectState, f 
 		err = b.instanceEntries(ctx, func(e instanceEntry) { floor = max(floor, e.en.VersionedEpoch) })
 	}
 	if err != nil {
-		return f, fmt.Errorf("reading the epochs of %s, whose olh entry is gone: %w", b.olhKey().Name, err)
+		return f, fmt.Errorf("reading the epochs of %s, whose olh entry is gone or behind: %w", b.olhKey().Name, err)
 	}
 	floor = max(floor, top.epoch)
 	f.cmps = slices.Concat(f.cmps, top.cmps)
@@ -318,7 +318,7 @@ func (b *bucketOLHIndex) aboveLost(ctx context.Context, head *op.ObjectState, f 
 		}
 	}
 	if floor == math.MaxUint64 {
-		return f, fmt.Errorf("%w: no epoch is left above those of %s, whose olh entry is gone", op.ErrUnknown, b.olhKey().Name)
+		return f, fmt.Errorf("%w: no epoch is left above those of %s, whose olh entry is gone or behind", op.ErrUnknown, b.olhKey().Name)
 	}
 	f.epoch, f.hasOLH = floor+1, false
 	f.cmps = append(f.cmps, rgw.BIEntry{Type: rgw.BIIndexOLH, Idx: k, Data: top.olh})
