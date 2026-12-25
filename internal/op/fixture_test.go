@@ -128,13 +128,6 @@ func (f *writeFixture) fakeZone() *opfakes.FakeZoneInfo {
 	return zone
 }
 
-// on has the fakes say that they run release.
-func (f *writeFixture) on(release denc.Release) *writeFixture {
-	GinkgoHelper()
-	f.fakeZone().ReleaseReturns(release)
-	return f
-}
-
 // fill makes store, which is empty, the fixture's.
 func (f *writeFixture) fill(ctx context.Context, store fixtureStore) {
 	GinkgoHelper()
