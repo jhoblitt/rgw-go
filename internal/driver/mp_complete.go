@@ -263,11 +263,10 @@ func versionID(key meta.ObjKey) string {
 }
 
 // sameCompletion reports that the head st is the object a reaches: the same
-// ETag, size, prefix and rules, so the same part objects.
+// ETag and the same part objects, whichever gateway wrote its rules.
 func sameCompletion(st *op.ObjectState, a *assembly) bool {
 	m := st.Manifest
-	return m != nil && !m.ExplicitObjs && st.ETag == a.etag && m.ObjSize == a.manifest.ObjSize &&
-		m.Prefix == a.manifest.Prefix && maps.Equal(m.Rules, a.manifest.Rules)
+	return m != nil && !m.ExplicitObjs && st.ETag == a.etag && m.SameStripes(a.manifest)
 }
 
 // Complete implements op.MultipartStore as CompleteMultipartUpload completes

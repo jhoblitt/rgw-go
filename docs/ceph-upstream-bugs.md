@@ -41842,7 +41842,9 @@ Every new entry adds its row to this table, in document order.
   cannot be read. Possibly security-relevant too: once such an object is
   deleted, the lost part's data stays, and no quota counts it. Reproduced on
   v20.2.6, 2026-12-23, on a disposable cluster, and seen on rgw-go, which
-  mirrors it. The other releases are read from the source.
+  mirrored it. Reproduced on v19.2.7 and v20.2.4 on 2026-12-24, on disposable
+  clusters, by the specs of `internal/driver/multipart_gap_integration_test.go`.
+  The other releases are read from the source.
 - **Evidence:** links come in threes, v19.2.7's, v20.2.4's and v21.1.2's; a
   file under `src/rgw/driver/rados/` and its namesake in `src/rgw/` are two
   files.
@@ -41893,12 +41895,21 @@ Every new entry adds its row to this table, in document order.
   that differ, or with the lowest part sent once, no part is lost.
 - **Impact:**
   - The completion answers 200, and a read breaks off at the lost part, whose
-    name does not exist. No wrong byte is served. On v20.2.6 a GET of the
-    smallest case answers 404 NoSuchKey; with parts of 10 MiB it answers 200
-    with the whole Content-Length, and the connection closes after 4 MiB. A
-    range inside the other parts is served, and one in the lost part answers
-    404. A HEAD answers 200 with the full size, GetObjectAttributes lists every
-    part, and a CopyObject answers 404.
+    name does not exist. No wrong byte is served. A GET answers 404
+    NoSuchKey, or it answers 200 with the whole Content-Length, sends some or
+    all of the bytes before the lost part and then nothing, and the connection
+    stays open until the frontend's request timeout ends it, 65 s by default
+    ([rgw_asio_frontend.h:11](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_asio_frontend.h#L11),
+    [rgw_asio_frontend.h:11](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_asio_frontend.h#L11),
+    [rgw_asio_frontend.h:11](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_asio_frontend.h#L11)).
+    Parts 1 twice, 2 and 4, read three times each on 2026-12-24: v19.2.7
+    answered 404 with parts of 4 and of 5 MiB, and 200 with parts of 10 MiB,
+    where it sent 14, 18 and 20 MiB. v20.2.4 answered either way with parts of 4
+    and of 5 MiB, and 200 with parts of 10 MiB, where it sent 8, 14 and 20 MiB.
+    Every 200 ended after 65 s. On v20.2.6 the smallest case answered 404, and
+    parts of 10 MiB 200 and 4 MiB. A range inside the other parts is served, and
+    one in the lost part answers 404. A HEAD answers 200 with the full size,
+    GetObjectAttributes lists every part, and a CopyObject answers 404.
   - A copy that shares the tails fails, as its reference on the missing object
     does: `read_refcount` takes no error but ENODATA
     ([rgw_rados.cc:4951-4954](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L4951-L4954),
@@ -41932,11 +41943,12 @@ Every new entry adds its row to this table, in document order.
   v9.0.1, v10.2.0, v12.2.0, v14.2.0, v15.2.0, v16.2.0, v17.2.0, v17.2.8,
   v18.2.0, v19.2.0, v19.2.8, v20.2.0, v20.2.6, v21.2.2, v21.3.0, v22.0.0 and
   main as at b2f7fff4efe (2026-12-23).
-- **rgw-go:** reproduces it (`Manifest.Append`,
-  `internal/meta/manifest_multipart.go`). Over its RADOS emulator, on both
-  releases, the smallest case completed with 200 and a GET broke off at part
-  4. Plan task WP-54 has rgw-go name every part, and read the objects already
-  stored.
+- **rgw-go:** differs since plan task WP-54, before which it lost the same
+  parts: it names every part (`meta.Manifest.Append`), and reads, copies and
+  frees the objects already stored whole (`meta.Manifest.NameParts`). See
+  `docs/differences.md`, "A completed object names a part after a gap in the part
+  numbers under its own prefix" and "An object whose manifest misnames a part is
+  read, copied and deleted whole".
 - **Upstream:** pending: sent for reproduction and disclosure. No report of
   this case and no fix was found on 2026-12-23.
   [#11622](https://tracker.ceph.com/issues/11622), "broken manifest on

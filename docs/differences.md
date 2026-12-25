@@ -15892,7 +15892,7 @@ does the following.
     earlier uploads by the size of its last, however many there
     are](ceph-upstream-bugs.md#radosgws-completion-queues-a-parts-earlier-uploads-by-the-size-of-its-last-however-many-there-are)").
 
-  Seven limits:
+  Six limits:
   - A completion that stalls leaks parts, where radosgw's frees them however
     late it is. The parts' earlier uploads go to the GC until 585 of the
     default 600 seconds of its lock's term have passed, or seven eighths of a
@@ -15918,11 +15918,6 @@ does the following.
     that is removing stripes while the search looks for them can hide some too,
     and no record names the stripes of an UploadPart that stopped before its
     part registered.
-  - A completion of parts that skip a number can write an object that names the
-    part after the gap under another part's prefix (plan task WP-54). When the
-    upload outlived that completion, the retry or the abort that ends it leaves
-    the part's stripes stored, as the object's only copy of that data, and the
-    object's delete does not free them.
   - What a radosgw left of an upload it ended is out of reach, since the
     meta object that registered it is gone: a part below 1, and after its
     abort an empty part's head and the part's earlier uploads. Their index
@@ -16129,10 +16124,12 @@ does the following.
   then queues that head's tails, the same parts, for the GC. radosgw main
   has the same window, as at 8aa24c51928. rgw-go looks for that head again
   in the read its head write is guarded on, and writes nothing over it.
-  - It knows that head, a radosgw's or an rgw-go's, by its manifest: every field
-    but the head's placement rule is what it would store itself. That rule
-    places none of a multipart object's data. radosgw leaves it out when it
-    copies the first part's manifest into the object's
+  - It knows that head, a radosgw's or an rgw-go's, by its manifest, which names
+    the same parts as its own ("A completed object names a part after a gap in
+    the part numbers under its own prefix"), and whose other fields but the
+    head's placement rule are what it would store itself. That rule places none of
+    a multipart object's data. radosgw leaves it out when it copies the first
+    part's manifest into the object's
     ([rgw_obj_manifest.h:229-243](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_obj_manifest.h#L229-L243),
     [rgw_obj_manifest.h:229-243](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_obj_manifest.h#L229-L243)),
     and so does rgw-go. Objects an earlier rgw-go completed have it, and keep it.
@@ -16167,6 +16164,39 @@ does the following.
       (`docs/ceph-upstream-bugs.md`, "[radosgw completes one upload
       into two versions once the first completion's lock lapses](ceph-upstream-bugs.md#radosgw-completes-one-upload-into-two-versions-once-the-first-completions-lock-lapses)").
       Plan task WP-59 is to close it.
+- **A completed object names a part after a gap in the part numbers under its
+  own prefix.** A part that was sent again is stored under a random prefix, and
+  an object takes the prefix of its lowest part. Of two parts of one size and
+  one prefix whose numbers skip some, radosgw gives the second a rule without
+  that prefix
+  ([rgw_obj_manifest.cc:106-114](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_obj_manifest.cc#L106-L114),
+  [rgw_obj_manifest.cc:106-114](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_obj_manifest.cc#L106-L114)),
+  so when the lowest part was sent again the object names the second where it is
+  not, and a read breaks off there (`docs/ceph-upstream-bugs.md`, "[radosgw's
+  CompleteMultipartUpload loses a part after a gap in the part numbers when the
+  first part was sent again](ceph-upstream-bugs.md#radosgws-completemultipartupload-loses-a-part-after-a-gap-in-the-part-numbers-when-the-first-part-was-sent-again)").
+  rgw-go gives the rule the prefix, as both do after a change of size, and a
+  radosgw reads such an object whole. Every other upload's manifest is stored as
+  a radosgw's, byte for byte, but for that of an empty part after a gap, which
+  names no byte.
+- **An object whose manifest misnames a part is read, copied and deleted whole.**
+  A radosgw stores such objects, as above, and rgw-go did. The parts are stored,
+  and the manifest tells where: a random prefix has one part, so when the
+  object's own is random, a rule after another prefix that names none of its own
+  means that one. rgw-go reads the manifest so, with no request more:
+  - A read, a copy and a lifecycle transition give the whole object, where
+    radosgw's fail at the misnamed part. What a copy stores is right for a
+    radosgw too, and a copy of the object onto itself mends it.
+  - A delete, an overwrite and an expiration free the misnamed part, which
+    radosgw's leave in the pool, with nothing to list or count it.
+  - `?layout` shows the part's own names, where radosgw's shows the wrong ones.
+  - A read stores nothing, so a radosgw still cannot read the object until
+    rgw-go has copied it.
+  - Where the part's objects are gone, as after an orphan clean-up that went by
+    a radosgw's `bucket radoslist`, a read fails as a radosgw's does.
+  - An object under its upload's own prefix is taken as it is stored, since any
+    part may be there. One completed from an upload begun before Ceph's upload
+    ids started with `2/` or `2~` would be taken for one under a random prefix.
 - **CompleteMultipartUpload checks its lock again once its head is
   written.** A completion can stall after it renewed its lock, on a paused
   host or a placement group that blocks, until the lock lapses. An abort then

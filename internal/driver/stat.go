@@ -591,6 +591,7 @@ func decodeState(ctx context.Context, st *op.ObjectState) error {
 		}
 		// "patch manifest to reflect the head we just read, some manifests
 		// might be broken due to old bugs"
+		m = m.NameParts()
 		setHead(&m, rec.Info.PlacementRule, meta.Obj{Bucket: rec.Info.Bucket, Key: st.Key}, st.Size)
 		st.Size = m.ObjSize
 		st.Manifest = &m

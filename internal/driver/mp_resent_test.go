@@ -345,10 +345,8 @@ var _ = Describe("a part sent again", func() {
 						})
 					}
 				}
-				// The object's manifest gives part 4 the prefix of part 1's last
-				// upload, under which there is no part 4 (plan task WP-54).
 				for _, retried := range []bool{true, false} {
-					It(fmt.Sprintf("keeps the part after a skipped number, which it names wrongly, retried %t", retried), func(ctx SpecContext) {
+					It(fmt.Sprintf("keeps the part after a skipped number, retried %t", retried), func(ctx SpecContext) {
 						up := w.create(ctx)
 						parts := []op.CompletePart{w.resend(ctx, up, 1, 5*mib, 5*mib), w.resend(ctx, up, 2, 5*mib), w.resend(ctx, up, 4, 5*mib)}
 						w.dying(up, func() { Expect(w.complete(ctx, up, parts...)).To(Succeed()) })

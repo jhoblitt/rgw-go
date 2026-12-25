@@ -5,6 +5,8 @@ import (
 	"cmp"
 	"errors"
 	"maps"
+	"slices"
+	"strings"
 
 	"github.com/jhoblitt/rgw-go/internal/denc"
 )
@@ -53,19 +55,26 @@ func (m Manifest) StripeObj(part uint32, stripe uint64) Obj {
 // Append is RGWObjManifest::append for rule-based manifests
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_obj_manifest.cc#L44-L132 at v19.2.6
 // and v20.2.4), which RadosMultipartUpload::complete calls for each part in
-// turn. A manifest without rules adopts the part whole, but for the head's
-// placement rule, which stays m's: RGWObjManifest's operator= leaves it out
+// turn, but for the name of a part after a gap. A manifest without rules adopts
+// the part whole, but for the head's placement rule, which stays m's:
+// RGWObjManifest's operator= leaves it out
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_obj_manifest.h#L229-L243 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_obj_manifest.h#L229-L243 at v20.2.4).
 // Otherwise each of the part's rules, in order, is absorbed into m's last rule
 // while its part size, stripe size and prefix match and its part number is the
 // one m's last rule reaches next. At the first that is not, it and the rest
-// are added shifted by m's size; where its size or prefix differed, they all
-// take its prefix as their override when that is not m's. A rule without a
-// part size is given the rest of its manifest when it is compared, and m's
-// last rule keeps it. m's size then grows by the part's. Append fails with
-// ErrExplicitManifest, leaving m unchanged, where radosgw would convert both
-// manifests to explicit ones.
+// are added shifted by m's size, and all take its prefix as their override
+// when that is not m's. A rule without a part size is given the rest of its
+// manifest when it is compared, and m's last rule keeps it. m's size then
+// grows by the part's. Append fails with ErrExplicitManifest, leaving m
+// unchanged, where radosgw would convert both manifests to explicit ones.
+//
+// radosgw leaves the override out where only the part number does not match
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_obj_manifest.cc#L106-L114 at v19.2.7
+// and v20.2.4), so the part is named under m's prefix, where it is not when
+// the prefix it shares with the part before it is an override (NameParts;
+// docs/differences.md, "A completed object names a part after a gap in the part
+// numbers under its own prefix").
 func (m *Manifest) Append(part Manifest) error {
 	if m.ExplicitObjs || part.ExplicitObjs {
 		return ErrExplicitManifest
@@ -102,20 +111,16 @@ func (m *Manifest) Append(part Manifest) error {
 		}
 		lastPrefix := cmp.Or(last.OverridePrefix, m.Prefix)
 		nextPrefix := cmp.Or(next.OverridePrefix, part.Prefix)
-		if last.PartSize != next.PartSize || last.StripeMaxSize != next.StripeMaxSize || lastPrefix != nextPrefix {
-			if nextPrefix != m.Prefix {
-				m.appendRules(rules, keys[i:], &nextPrefix)
-			} else {
-				m.appendRules(rules, keys[i:], nil)
-			}
-			break
-		}
 		expected := uint64(last.StartPartNum) + 1
 		if last.PartSize > 0 {
 			expected = uint64(last.StartPartNum) + (m.ObjSize+next.StartOfs-last.StartOfs)/last.PartSize
 		}
-		if expected != uint64(next.StartPartNum) {
-			m.appendRules(rules, keys[i:], nil)
+		if last.PartSize != next.PartSize || last.StripeMaxSize != next.StripeMaxSize || lastPrefix != nextPrefix || expected != uint64(next.StartPartNum) {
+			var override *string
+			if nextPrefix != m.Prefix {
+				override = &nextPrefix
+			}
+			m.appendRules(rules, keys[i:], override)
 			break
 		}
 	}
@@ -123,16 +128,131 @@ func (m *Manifest) Append(part Manifest) error {
 	return nil
 }
 
-// SameParts reports whether m and o, manifests of completed uploads, name the
-// same data: every field but the head's placement rule is the same. That rule
-// places the head's data, of which such an object has none, and it is empty in
-// what Append makes and set in what rgw-go stored before Append left it out.
+// NameParts is m, the manifest stored with an object, with each part under the
+// prefix its data has. RGWObjManifest::append, a radosgw's or that of an
+// rgw-go before Append differed, starts a rule for the second of two parts
+// that share a size and a prefix but not consecutive numbers, and leaves that
+// prefix out of it (Append). Before v9.0.1 it left it out without a gap too
+// (https://tracker.ceph.com/issues/11622). Where the prefix is an override, the
+// rule names the part under the object's prefix, its lowest part's.
+//
+// Such a rule shows itself when the object's prefix is the random one of a part
+// that was sent again: that prefix has one part, the lowest, so no rule after an
+// override can mean it. The rule has the sizes of the one before it, whose
+// override is the one left out. An object whose prefix is its upload's own may
+// have any part under it, and is left as it is, as is every manifest with
+// another such rule, which append does not make. So is an empty last part, of
+// which there is nothing to read. m's own rules are not changed.
+func (m Manifest) NameParts() Manifest {
+	if m.ExplicitObjs || len(m.Rules) < 2 || !randomPrefix(m.Prefix) {
+		return m
+	}
+	keys := m.dataRules()
+	var named map[uint64]ManifestRule
+	var last ManifestRule
+	for i := range keys {
+		r := m.rule(keys, i)
+		if r.OverridePrefix == "" && last.OverridePrefix != "" {
+			if r.PartSize != last.PartSize || r.StripeMaxSize != last.StripeMaxSize {
+				return m
+			}
+			if named == nil {
+				named = maps.Clone(m.Rules)
+			}
+			r.OverridePrefix = last.OverridePrefix
+			stored := m.Rules[keys[i]]
+			stored.OverridePrefix = r.OverridePrefix
+			named[keys[i]] = stored
+		}
+		last = r
+	}
+	if named != nil {
+		m.Rules = named
+	}
+	return m
+}
+
+// dataRules is where m's rules start, in order, but for one past the object's
+// last byte, an empty last part's.
+func (m *Manifest) dataRules() []uint64 {
+	return slices.DeleteFunc(sortedKeys(m.Rules), func(ofs uint64) bool { return ofs >= m.ObjSize })
+}
+
+// rule is m's rule at keys[i], its part size filled in where it is left to the
+// size of the object, as RGWObjManifest::append fills the last rule's.
+func (m *Manifest) rule(keys []uint64, i int) ManifestRule {
+	r := m.Rules[keys[i]]
+	if r.PartSize == 0 && i == len(keys)-1 {
+		r.PartSize = m.ObjSize - r.StartOfs
+	}
+	return r
+}
+
+// randomPrefix reports whether prefix is that of a part sent again,
+// "<key>.<random>", and not an upload's, "<key>.<upload id>": the random
+// characters are gen_rand_alphanumeric's
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/common/random_string.cc#L45-L51 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/common/random_string.cc#L45-L51 at v20.2.4),
+// and an upload id has another as its second
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_multi.h#L15-L16 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_multi.h#L15-L16 at v20.2.4).
+func randomPrefix(prefix string) bool {
+	dot := strings.LastIndexByte(prefix, '.')
+	drawn := prefix[dot+1:]
+	return dot >= 0 && drawn != "" && strings.IndexFunc(drawn, func(c rune) bool {
+		return (c < '0' || c > '9') && (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && c != '-' && c != '_'
+	}) < 0
+}
+
+// SameParts reports whether m and o, manifests of completed uploads, are of one
+// object: every field is the same but the head's placement rule, and the rules
+// name the same parts (SameStripes). The head's rule places the head's data, of
+// which such an object has none, and it is empty in what Append makes and set
+// in what rgw-go stored before Append left it out.
 func (m Manifest) SameParts(o Manifest) bool {
-	m.HeadPlacementRule, o.HeadPlacementRule = PlacementRule{}, PlacementRule{}
-	a, b := denc.NewEncoder(), denc.NewEncoder()
-	m.Encode(a, denc.Tentacle)
-	o.Encode(b, denc.Tentacle)
-	return bytes.Equal(a.Bytes(), b.Bytes())
+	if !m.SameStripes(o) {
+		return false
+	}
+	bare := func(m Manifest) []byte {
+		m.HeadPlacementRule, m.Rules = PlacementRule{}, nil
+		e := denc.NewEncoder()
+		m.Encode(e, denc.Tentacle)
+		return e.Bytes()
+	}
+	return bytes.Equal(bare(m), bare(o))
+}
+
+// SameStripes reports whether the rules of m and o lay out the same parts under
+// the same names, whichever of a radosgw's Append and rgw-go's stored them
+// (NameParts): the two split a run of parts after a gap into rules differently.
+func (m Manifest) SameStripes(o Manifest) bool {
+	return m.ObjSize == o.ObjSize && m.Prefix == o.Prefix && slices.Equal(m.runs(), o.runs())
+}
+
+// runs is the fewest rules that lay out m's parts, in order, each with the
+// prefix its parts are under.
+func (m Manifest) runs() []ManifestRule {
+	m = m.NameParts()
+	keys := m.dataRules()
+	runs := make([]ManifestRule, 0, len(keys))
+	for i := range keys {
+		r := m.rule(keys, i)
+		r.OverridePrefix = cmp.Or(r.OverridePrefix, m.Prefix)
+		if len(runs) > 0 {
+			last := runs[len(runs)-1]
+			next := last
+			next.StartOfs = r.StartOfs
+			if last.PartSize > 0 {
+				size := r.StartOfs - last.StartOfs
+				next.StartPartNum += uint32(size / last.PartSize) //nolint:gosec // a rule's part numbers are 32 bits
+				if size%last.PartSize == 0 && r == next {
+					continue
+				}
+			}
+		}
+		runs = append(runs, r)
+	}
+	return runs
 }
 
 // appendRules is RGWObjManifest::append_rules: the rules at keys, shifted by
