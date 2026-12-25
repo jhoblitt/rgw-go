@@ -117,31 +117,4 @@ var _ = Describe("fuzz findings", func() {
 			Expect(d.Err()).To(HaveOccurred())
 		})
 	})
-
-	// RGWAccessKey's active flag is initialized true
-	// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_acl_types.h#L44-L49 at v19.2.7,
-	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_acl_types.h#L44-L49 at v20.2.4)
-	// and its encode writes it
-	// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_acl_types.h#L55-L63),
-	// while RGWZoneParams::decode reads the system key only from version 3
-	// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_zone.h#L206-L207 at v19.2.7,
-	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_zone.h#L213-L214 at v20.2.4).
-	// So radosgw loads a zone stored below version 3 with the member
-	// initializer's active key, and writes it back active.
-	Describe("a zone params stored below the version that carries a system key", func() {
-		// An RGWZoneParams at version 2 whose ten pools and name are empty.
-		// ceph-dencoder at both floors accepts it and writes its system key
-		// back with active set; rgw-go writes the same bytes but for that one.
-		const stored = "02013700000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000030"
-
-		It("holds the active system key radosgw holds", func() {
-			fuzztest.Unfixed("DecodeZoneParams leaves an absent system key Go's zero value, which is inactive")
-			in, err := hex.DecodeString(stored)
-			Expect(err).NotTo(HaveOccurred())
-			d := denc.NewDecoder(in)
-			z := meta.DecodeZoneParams(d)
-			Expect(d.Err()).NotTo(HaveOccurred())
-			Expect(z.SystemKey).To(Equal(meta.NewAccessKey()))
-		})
-	})
 })

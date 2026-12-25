@@ -117,11 +117,12 @@ func (z ZoneParams) Encode(e *denc.Encoder, r denc.Release) {
 // DecodeZoneParams mirrors RGWZoneParams::decode in main, DECODE_START(19).
 // Version 5 and below stored the name without the RGWSystemMetaObj framing,
 // and versions 8 to 11 stored the tier config as a string map, which is
-// converted through JSONFormattable::set.
+// converted through JSONFormattable::set. Version 2 and below stored no system
+// key, which is then RGWAccessKey's default, an active one.
 func DecodeZoneParams(d *denc.Decoder) ZoneParams {
 	h := d.BeginStruct(19)
 	v := h.Version
-	var z ZoneParams
+	z := ZoneParams{SystemKey: NewAccessKey()}
 	for _, p := range []*Pool{
 		&z.DomainRoot, &z.ControlPool, &z.GCPool, &z.LogPool, &z.IntentLogPool, &z.UsageLogPool,
 		&z.UserKeysPool, &z.UserEmailPool, &z.UserSwiftPool, &z.UserUIDPool,

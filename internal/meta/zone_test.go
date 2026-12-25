@@ -715,3 +715,33 @@ var _ = Describe("JSONFormattable", func() {
 		Expect(decodeWhole(encoded(func(e *denc.Encoder) { j.Encode(e, denc.Squid) }), meta.DecodeJSONFormattable)).To(Equal(j))
 	})
 })
+
+// RGWZoneParams::decode reads the system key only from version 3
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_zone.h#L206-L207 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_zone.h#L213-L214 at v20.2.4),
+// and RGWAccessKey's active flag is initialized true
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_acl_types.h#L44-L49 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_acl_types.h#L44-L49 at v20.2.4),
+// so radosgw writes a zone stored below version 3 back with an active key.
+//
+// testdata/zoneparams holds, for each case, <case>.bin, a zone params at that
+// version whose pools, name and key strings are empty, v3's key being
+// inactive, and <case>.<tag>.reenc, what ceph-dencoder in
+// quay.io/ceph/ceph:<tag> made of it: `ceph-dencoder type RGWZoneParams
+// import <case>.bin decode encode export`.
+var _ = DescribeTable("a stored zone params' system key, re-encoded as each release's dencoder does",
+	func(name string, active bool) {
+		read := func(file string) []byte {
+			GinkgoHelper()
+			b, err := os.ReadFile(filepath.Join("testdata", "zoneparams", file))
+			Expect(err).NotTo(HaveOccurred())
+			return b
+		}
+		z := decodeWhole(read(name+".bin"), meta.DecodeZoneParams)
+		Expect(encodeWith(denc.Squid, z.Encode)).To(Equal(read(name + ".v19.2.7.reenc")))
+		Expect(encodeWith(denc.Tentacle, z.Encode)).To(Equal(read(name + ".v20.2.4.reenc")))
+		Expect(z.SystemKey).To(Equal(meta.AccessKey{Active: active}))
+	},
+	Entry("version 2, which carries none: active", "v2", true),
+	Entry("version 3, whose stored key is inactive", "v3", false),
+)
