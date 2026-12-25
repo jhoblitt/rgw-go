@@ -1,0 +1,1 @@
+{"v":2,"task":"T-gate","kind":"undepended","actor":"phase2-controller","reason":"The owner agreed on 2026-12-26 to drop V29, V38 and V41, and to take off V34 and F50, done already.","dependencies":["V29","V38","V41","V34","F50"],"parent":"c62789fbc72c5358a2958036ac076b5f800b4ba4"}
