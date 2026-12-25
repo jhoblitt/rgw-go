@@ -22,6 +22,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
+	"github.com/jhoblitt/rgw-go/internal/rgwtext"
 	"github.com/jhoblitt/rgw-go/internal/tags"
 )
 
@@ -370,7 +371,7 @@ func (c *checksumSink) finish(rel denc.Release) (checksumResult, error) {
 	if c.req.Expected != nil {
 		if want, ok := c.req.Expected(); ok && want != sum.Armor() {
 			return checksumResult{}, fmt.Errorf("%w: the %s checksum of the body is %s, not %q",
-				op.ErrBadDigest, c.req.Type.Info().Name, sum.Armor(), want)
+				op.ErrBadDigest, c.req.Type.Info().Name, sum.Armor(), rgwtext.Clip(want, maxChecksumLogged))
 		}
 	}
 	if err := sum.Valid(); err != nil {
@@ -378,6 +379,10 @@ func (c *checksumSink) finish(rel denc.Release) (checksumResult, error) {
 	}
 	return checksumResult{cksum: &sum, attr: encodeAt(sum, rel)}, nil
 }
+
+// maxChecksumLogged bounds what an error quotes of a client's checksum, which
+// a form may make as long as itself. The longest armored checksum is 88 bytes.
+const maxChecksumLogged = 128
 
 // plaintext is a write's first stage: the body as RGWPutObj::execute's loop
 // reads it, before any filter makes a stored form of it. Every byte goes to

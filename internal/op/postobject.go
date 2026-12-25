@@ -46,6 +46,10 @@ type PostForm struct {
 	File io.Reader
 	// Drain reads the parts after the file, once File has ended.
 	Drain func() error
+	// Judged, unless it is nil, is told once the op is done with the fields and
+	// the file's name, before it reads the file, about how many bytes of them
+	// it keeps until the file is stored.
+	Judged func(kept int)
 }
 
 // PostObject is RGWPostObj for S3, an HTML form's upload
@@ -118,15 +122,15 @@ func (o *PostObject) Field(name string) (string, bool) {
 }
 
 // Init loads the bucket, a missing one NoSuchBucket, then reads the form
-// (readForm).
+// (ReadForm).
 func (o *PostObject) Init(ctx context.Context, r *Request) error {
 	if err := loadBucket(ctx, r); err != nil {
 		return err
 	}
-	return o.readForm(ctx, r)
+	return o.ReadForm(ctx, r)
 }
 
-// readForm is RGWPostObj_ObjStore_S3::get_params, then
+// ReadForm is RGWPostObj_ObjStore_S3::get_params, then
 // RGWPostObj_ObjStore::verify_params, for the loaded r.BucketRec, in their
 // order
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L2914-L3254 and
@@ -138,7 +142,7 @@ func (o *PostObject) Init(ctx context.Context, r *Request) error {
 // one that the request alone decides. Those that need what the bucket holds,
 // which radosgw makes among these, wait for the requester to be authorized
 // (judgeStored).
-func (o *PostObject) readForm(ctx context.Context, r *Request) error {
+func (o *PostObject) ReadForm(ctx context.Context, r *Request) error {
 	form, err := o.Form(ctx)
 	if err != nil {
 		return err
@@ -548,7 +552,7 @@ func (o *PostObject) Execute(ctx context.Context, r *Request) error {
 	if o.tags != nil {
 		attrs[tags.Attr] = encodeAt(*o.tags, release)
 	}
-	o.dropFields(r)
+	o.dropFields(r, attrs, ck)
 	key := writeKey(r)
 	res, err := r.Env.Objects.PutObject(ctx, r.BucketRec, key, body, PutParams{
 		Attrs: attrs, Size: -1, MaxSize: r.ContentLength, StorageClass: r.PostForm.StorageClass, Tag: r.ID, ContentMD5: sum, Checksum: ck,
@@ -565,23 +569,44 @@ func (o *PostObject) Execute(ctx context.Context, r *Request) error {
 // gives once Execute has begun to store the file.
 var formResponseFields = []string{"success_action_redirect", "success_action_status"}
 
-// dropFields lets go of the form's fields, all judged by now, but for
-// formResponseFields: the file is stored at the client's pace, and the fields
-// can hold as much as the form reader takes. What was cut from a field is
-// copied, since a short string keeps the whole field it was cut from.
-func (o *PostObject) dropFields(r *Request) {
+// dropFields lets go of the form's fields and its file's name, all judged by
+// now, but for formResponseFields and what the write keeps, attrs and the
+// value ck compares, and says how much that is: the file is stored at the
+// client's pace, and each of them can hold as much as the form reader takes.
+// What was cut from a field is copied, since a short string keeps the whole
+// field it was cut from. The rest of what is kept is short by now: the key, a
+// canned ACL's name, a storage class that the zone has and at most ten tags.
+func (o *PostObject) dropFields(r *Request, attrs map[string][]byte, ck *ChecksumRequest) {
 	var kept postpolicy.Env
 	for _, name := range formResponseFields {
 		if v, ok := o.Field(name); ok {
 			kept.Add(name, strings.Clone(v))
 		}
 	}
-	o.fields, o.form.Fields = kept, nil
+	size := 0
+	for _, value := range kept.All() {
+		size += len(value)
+	}
+	for name, value := range attrs {
+		size += attrCost + len(name) + len(value)
+	}
+	if ck != nil && ck.Expected != nil {
+		value, _ := ck.Expected()
+		size += len(value)
+	}
+	o.fields, o.form.Fields, o.form.Filename = kept, nil, ""
 	o.encryption, r.CryptAttrs = Encryption{}, nil
 	r.Object.Name = strings.Clone(r.Object.Name)
 	r.PostForm.CannedACL = strings.Clone(r.PostForm.CannedACL)
 	r.PostForm.StorageClass = strings.Clone(r.PostForm.StorageClass)
+	if o.form.Judged != nil {
+		o.form.Judged(size)
+	}
 }
+
+// attrCost is what an attribute holds beside its bytes: its place in a map
+// that may be half empty, and the rounding of its two allocations.
+const attrCost = 128
 
 // checksumField is the lookup of a checksum field: the form's, and otherwise
 // the request's header, since get_params copies the form's over the headers in

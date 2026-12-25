@@ -281,8 +281,7 @@ Still required, and these three hold the exclusion together:
    below). A PutObject, a CreateMultipartUpload and a CopyObject are, and so
    is a part that asks itself; a default asks nothing of a part, as its
    upload's encryption was decided when the upload was created. A POST object
-   is too, once Task BC-33 routes it, and answered 501 until then. radosgw
-   does not refuse every such write. It answers some 2xx and stores them in the clear, and rgw-go
+   is too. radosgw does not refuse every such write. It answers some 2xx and stores them in the clear, and rgw-go
    refuses those too (docs/differences.md):
    - "A default with a KMS key id and no algorithm is taken for aws:kms";
    - "Encryption named in the query of a write whose query radosgw ignores

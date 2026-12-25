@@ -70,9 +70,9 @@ var alwaysBoundRoutes = []string{
 	"bucket/get_bucket_policy", "bucket/put_bucket_policy", "bucket/delete_bucket_policy",
 	"bucket/get_bucket_tags", "bucket/put_bucket_tags", "bucket/delete_bucket_tags",
 	"bucket/get_lifecycle", "bucket/put_lifecycle", "bucket/delete_lifecycle",
-	"bucket/multi_object_delete", "bucket/list_bucket_multiparts",
+	"bucket/multi_object_delete", "bucket/list_bucket_multiparts", "bucket/post_obj",
 
-	"object/get_obj", "object/get_obj_tags", "object/get_obj_attrs", "object/get_acls", "object/put_obj",
+	"object/get_obj", "object/get_obj_tags", "object/get_obj_attrs", "object/get_acls", "object/put_obj", "object/post_obj",
 	"object/copy_obj", "object/delete_obj", "object/put_acls", "object/put_obj_tags", "object/delete_obj_tags",
 	"object/init_multipart", "object/complete_multipart", "object/abort_multipart", "object/list_multipart",
 }

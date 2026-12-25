@@ -2169,12 +2169,13 @@ BC-29's and BC-32's specs.
      `success_action_redirect` is 303 with Location `<redirect>?bucket=…&key=…&etag=…`
      url-encoded, the tenant first when set; `success_action_status` 200 is 200, 201 is 201
      with a `PostResponse` of Location, Bucket, Key and ETag, anything else 204; the default is
-     204 with the ETag header; radosgw's messages go into the error documents. A policy
-     refusal's message quotes the policy's operands and the form's field names unbounded: a
+     204 with the ETag header. radosgw words its refusals of a form and sends every one of them
+     with an empty `<Message>`: only `send_response` copies the message, and a refusal of
+     `get_params` never gets there. rgw-go sends the messages. A policy refusal's
+     message quotes the policy's operands and the form's field names unbounded: a
      nested operand is written back with each byte past ASCII escaped in six, so a 3 MiB policy
      can give a message of about 18 MiB (BC-30's review). The error document keeps the message
-     whole, as radosgw sends it, and what rgw-go logs of it is cut to a fixed bound, which needs
-     no exclusion; cutting the document would.
+     whole, by rgw-go's choice, and what rgw-go logs of it is cut to a fixed bound.
   3. The 201's Location takes its domain as rgw-go's CompleteMultipartUpload does
      (`internal/s3/multipart.go:341-360`; defect 17).
   4. **Differs from both floors by design (B11):** the usage log counts the body, as main does
