@@ -58,6 +58,7 @@ var _ = Describe("what a dry run lists", func() {
 	},
 		Entry("in two", files, []string{"check-cluster", "integration"}, types.SpecStatePassed, "a spec runs in one place"),
 		Entry("in none", files, nil, types.SpecStatePassed, "nothing runs it"),
+		Entry("in none, labeled as a measurement in another's file", files, []string{"measure"}, types.SpecStatePassed, "nothing runs it"),
 		Entry("in none, its It in a file that needs no cluster", []string{pkg + "/gc_test.go", pkg + "/helper_test.go"}, nil,
 			types.SpecStatePassed, pkg+"/gc_test.go needs a cluster"),
 		Entry("in make test, without a cluster", []string{pkg + "/unit_test.go"}, []string{"check-cluster"}, types.SpecStatePassed, "make test runs it too"),
@@ -65,6 +66,16 @@ var _ = Describe("what a dry run lists", func() {
 		Entry("in none, as it is pending", files, []string{"check-cluster"}, types.SpecStatePending, "it is pending"),
 		Entry("in none, pending in make integration", files, []string{"integration"}, types.SpecStatePending, "it is pending"),
 	)
+
+	It("lets a measurement be run by hand, on no release", func() {
+		file := pkg + "/gc_measure_test.go"
+		r := result("x", types.SpecStatePassed, "measure")
+		r.Files = []string{file}
+		want, faults, err := specreport.List([]specrun.Suite{{Package: pkg, Results: []specrun.Result{r}}}, []string{file})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(faults).To(BeEmpty())
+		Expect(specreport.Count(want)).To(BeZero())
+	})
 
 	It("lets a spec's own file be one that needs no cluster", func() {
 		r := result("x", types.SpecStatePassed, "check-cluster")
