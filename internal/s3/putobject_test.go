@@ -106,6 +106,10 @@ var _ = Describe("put_obj", cephtest.CheckCluster, func() {
 		expectError(w.send(w.alice, http.MethodPut, "/plain/k", "x", "X-Amz-Tagging", strings.Join(eleven, "&")), 400, "InvalidArgument")
 		Expect(w.stat(ctx, "k").Exists).To(BeFalse())
 	})
+	It("refuses an x-amz-tagging that names a key twice, as Amazon S3 does", func(ctx SpecContext) {
+		expectError(w.send(w.alice, http.MethodPut, "/plain/k", "x", "X-Amz-Tagging", "a=1&b=2&a=3"), 400, "InvalidArgument")
+		Expect(w.stat(ctx, "k").Exists).To(BeFalse())
+	})
 	Describe("the object-lock headers", func() {
 		DescribeTable("refuse a value get_params refuses as InvalidArgument",
 			func(hdr ...string) {

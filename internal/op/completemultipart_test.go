@@ -184,6 +184,25 @@ var _ = Describe("CompleteMultipart", cephtest.CheckCluster, func() {
 		_, _, a, perm := authz.VerifyBucketArgsForCall(0)
 		Expect([]any{a, perm}).To(Equal([]any{policy.S3PutObject, acl.PermFor(policy.S3PutObject)}))
 	})
+	DescribeTable("stores the ACL that the bucket's ownership setting asks for as the completion runs, not as the upload began",
+		func(ctx SpecContext, setting []byte, public bool) {
+			asked := acl.DefaultPolicy(f.alice.Owner, "Alice")
+			asked.ACL.AddGrant(acl.Grant{Type: acl.GranteeGroup, Group: acl.GroupAllUsers, Permission: acl.PermRead})
+			begun := &op.InitMultipart{ACL: asked}
+			Expect(op.Run(ctx, begun, f.req(http.MethodPost, "plain", "k"))).To(Succeed())
+			id = begun.UploadID
+			f.setBucketAttrs(ctx, map[string][]byte{acl.AttrOwnershipControls: setting})
+			Expect(op.Run(ctx, &op.CompleteMultipart{UploadID: id}, f.bodyReq(http.MethodPost, "k", onePart(ctx)))).To(Succeed())
+			want := f.aliceACL
+			if public {
+				want = encodedPolicy(asked)
+			}
+			Expect(f.stat(ctx, "k").Attrs[meta.AttrACL]).To(Equal(want))
+		},
+		Entry("the bucket owner's under BucketOwnerEnforced, though the upload asked for a public one", ownershipAttr(acl.BucketOwnerEnforced), false),
+		Entry("the upload's under BucketOwnerPreferred", ownershipAttr(acl.BucketOwnerPreferred), true),
+	)
+
 	It("answers an empty upload id with 500 UnknownError, radosgw's ENOTSUP, once permitted and before the body", func(ctx SpecContext) {
 		authz := &opfakes.FakeAuthorizer{}
 		f.env.Authz = authz

@@ -116,6 +116,19 @@ var _ = Describe("list_bucket and list_bucket_v2", cephtest.CheckCluster, func()
 		Expect(body).To(ContainSubstring(`<Contents><Key>dir/x</Key>`), "the token beats start-after as the marker")
 		Expect(body).NotTo(ContainSubstring("<StartAfter>"))
 	})
+	It("counts v2's common prefixes in KeyCount", func() {
+		body := get("/plain?list-type=2&delimiter=/").Body.String()
+		Expect(body).To(ContainSubstring(`<CommonPrefixes><Prefix>dir/</Prefix></CommonPrefixes>`))
+		Expect(body).To(ContainSubstring(`<KeyCount>4</KeyCount>`), "three keys and a prefix")
+	})
+	It("answers max-keys=0 with nothing, and not as truncated though the bucket holds keys", func() {
+		for _, query := range []string{"", "&list-type=2", "&versions"} {
+			body := get("/plain?max-keys=0" + query).Body.String()
+			Expect(body).To(ContainSubstring(`<MaxKeys>0</MaxKeys>`), query)
+			Expect(body).To(ContainSubstring(`<IsTruncated>false</IsTruncated>`), query)
+			Expect(body).NotTo(ContainSubstring(`<Key>`), query)
+		}
+	})
 	It("lists the versions of a never-versioned bucket as the null versions", Label(denc.Squid.String()), func() {
 		body := get("/plain?versions&max-keys=1&key-marker=_under&version-id-marker=v1").Body.String()
 		Expect(body).To(Equal(`<?xml version="1.0" encoding="UTF-8"?>`+
