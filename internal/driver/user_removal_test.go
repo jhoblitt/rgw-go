@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -19,13 +21,15 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // longest bounds a wait for a step that a broken change never takes.
 const longest = 20 * time.Second
 
-var _ = Describe("taking a user's keys away", func() {
+var _ = Describe("taking a user's keys away", cephtest.CheckCluster, func() {
 	const (
 		keysNS    = "users.keys"
 		swiftNS   = "users.swift"
@@ -35,20 +39,19 @@ var _ = Describe("taking a user's keys away", func() {
 		swiftName = "alice:swift"
 	)
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Describe("on "+rel.String(), func() {
+		Describe("on "+rel.String(), cephtest.On(rel), func() {
 			var (
-				f        *removalFixture
-				c        *fakerados.Cluster
+				f        *removalSite
+				c        *site
 				s, other *driver.Store
 
 				alice, bob meta.UserID
 			)
 			BeforeEach(func(ctx SpecContext) {
-				f = newRemovalFixture(ctx, rel)
+				f = newRemovalSite(ctx)
 				c, s, other = f.c, f.s, f.other
 				alice, bob = meta.UserID{ID: "alice"}, meta.UserID{ID: "bob"}
 				c.Remove(rookMetaPool, uidNS, "alice")
-				c.Remove(rookMetaPool, uidNS, "alice.buckets")
 			})
 			names := func(ns, oid string) string {
 				GinkgoHelper()
@@ -223,15 +226,17 @@ var _ = Describe("taking a user's keys away", func() {
 				func(ctx SpecContext, ns, oid string, drops, gives func(*meta.UserInfo), removes bool) {
 					create(ctx, other)
 					ran := false
-					c.BeforeWrite(rookMetaPool, ns, oid, func(*fakerados.Object) {
+					c.BeforeWrite(rookMetaPool, ns, oid, func(*cephstate.Object) {
 						c.BeforeWrite(rookMetaPool, ns, oid, nil)
 						ran = true
 						if removes {
 							change(ctx, other, alice, drops)
 						} else {
-							c.Remove(rookMetaPool, holdersNS, oid)
+							if ns == keysNS {
+								c.Remove(rookMetaPool, holdersNS, oid)
+							}
+							c.Remove(rookMetaPool, ns, oid)
 						}
-						c.Remove(rookMetaPool, ns, oid)
 						change(ctx, other, bob, gives)
 					})
 					if removes {
@@ -301,7 +306,7 @@ var _ = Describe("taking a user's keys away", func() {
 
 			It("leaves every key working when a write of the user gets in before the user's own removal", func(ctx SpecContext) {
 				create(ctx, s)
-				c.BeforeWrite(rookMetaPool, uidNS, "alice", func(*fakerados.Object) {
+				c.BeforeWrite(rookMetaPool, uidNS, "alice", func(*cephstate.Object) {
 					c.BeforeWrite(rookMetaPool, uidNS, "alice", nil)
 					change(ctx, other, alice, func(u *meta.UserInfo) { drop("AKOFF")(u); give("AKNEW", true)(u) })
 				})
@@ -319,10 +324,10 @@ var _ = Describe("taking a user's keys away", func() {
 
 			It("puts back no index of a key the user drops while a refused removal puts them back", func(ctx SpecContext) {
 				create(ctx, s)
-				c.BeforeWrite(rookMetaPool, uidNS, "alice", func(*fakerados.Object) {
+				c.BeforeWrite(rookMetaPool, uidNS, "alice", func(*cephstate.Object) {
 					c.BeforeWrite(rookMetaPool, uidNS, "alice", nil)
 					change(ctx, other, alice, func(u *meta.UserInfo) { u.DisplayName = "Alice" })
-					c.BeforeWrite(rookMetaPool, keysNS, "AKONE", func(*fakerados.Object) {
+					c.BeforeWrite(rookMetaPool, keysNS, "AKONE", func(*cephstate.Object) {
 						c.BeforeWrite(rookMetaPool, keysNS, "AKONE", nil)
 						change(ctx, other, alice, drop("AKONE"))
 					})
@@ -334,7 +339,7 @@ var _ = Describe("taking a user's keys away", func() {
 
 			It("leaves an email another user takes before a refused removal puts it back", func(ctx SpecContext) {
 				create(ctx, s)
-				c.BeforeWrite(rookMetaPool, uidNS, "alice", func(*fakerados.Object) {
+				c.BeforeWrite(rookMetaPool, uidNS, "alice", func(*cephstate.Object) {
 					c.BeforeWrite(rookMetaPool, uidNS, "alice", nil)
 					change(ctx, other, alice, func(u *meta.UserInfo) { u.DisplayName = "Alice" })
 					change(ctx, other, bob, func(u *meta.UserInfo) { u.Email = "alice@example.com" })
@@ -348,7 +353,7 @@ var _ = Describe("taking a user's keys away", func() {
 			DescribeTable("logs what a refused removal cannot put back, and a second removal takes the rest",
 				func(ctx SpecContext, fail func(), logged string) {
 					create(ctx, s)
-					c.BeforeWrite(rookMetaPool, uidNS, "alice", func(*fakerados.Object) {
+					c.BeforeWrite(rookMetaPool, uidNS, "alice", func(*cephstate.Object) {
 						c.BeforeWrite(rookMetaPool, uidNS, "alice", nil)
 						change(ctx, other, alice, func(u *meta.UserInfo) { u.DisplayName = "Alice" })
 						fail()
@@ -374,7 +379,7 @@ var _ = Describe("taking a user's keys away", func() {
 
 			It("removes a user stored without a version", func(ctx SpecContext) {
 				create(ctx, s)
-				c.Object(rookMetaPool, uidNS, "alice").Xattrs = nil
+				c.Edit(rookMetaPool, uidNS, "alice", func(o *cephstate.Object) { o.Xattrs = nil })
 				Expect(s.RemoveUser(ctx, get(ctx, other, alice))).To(Succeed())
 				gone()
 			})
@@ -382,7 +387,7 @@ var _ = Describe("taking a user's keys away", func() {
 			It("answers NoSuchUser when another removal finished first, leaving nothing", func(ctx SpecContext) {
 				create(ctx, s)
 				rec := get(ctx, s, alice)
-				c.BeforeWrite(rookMetaPool, uidNS, "alice", func(*fakerados.Object) {
+				c.BeforeWrite(rookMetaPool, uidNS, "alice", func(*cephstate.Object) {
 					c.BeforeWrite(rookMetaPool, uidNS, "alice", nil)
 					Expect(other.RemoveUser(ctx, get(ctx, other, alice))).To(Succeed())
 				})
@@ -449,7 +454,7 @@ var _ = Describe("taking a user's keys away", func() {
 				case "read":
 					c.BeforeRead(rookMetaPool, ns, oid, once)
 				case "write":
-					c.BeforeWrite(rookMetaPool, ns, oid, func(*fakerados.Object) { once() })
+					c.BeforeWrite(rookMetaPool, ns, oid, func(*cephstate.Object) { once() })
 				case "after a write":
 					c.AfterWrite(rookMetaPool, ns, oid, once)
 				}
@@ -548,6 +553,7 @@ var _ = Describe("taking a user's keys away", func() {
 							rec := get(ctx, s, alice)
 							var came error
 							at := step(kind, o.ns, o.oid, func() { came = comes(ctx) })
+							c.MayNotRun(rookMetaPool, o.ns, o.oid)
 							err := s.RemoveUser(ctx, rec)
 							unhook()
 							if *at {
@@ -591,6 +597,7 @@ var _ = Describe("taking a user's keys away", func() {
 						var at *bool
 						step("after a write", uidNS, "alice", func() {
 							at = step(kind, o.ns, o.oid, func() { create(ctx, other) })
+							c.MayNotRun(rookMetaPool, o.ns, o.oid)
 						})
 						Expect(s.RemoveUser(ctx, get(ctx, s, alice))).To(Succeed())
 						unhook()
@@ -621,6 +628,7 @@ var _ = Describe("taking a user's keys away", func() {
 									taken = append(taken, o.ns+"/"+o.oid)
 								}
 							})
+							c.MayNotRun(rookMetaPool, o.ns, o.oid)
 						}
 					})
 				})
@@ -644,7 +652,7 @@ var _ = Describe("taking a user's keys away", func() {
 					} else {
 						var writes atomic.Int32
 						claimed, removed, wrote := make(chan struct{}), make(chan struct{}), make(chan error, 1)
-						c.BeforeWrite(rookMetaPool, uidNS, "alice", func(*fakerados.Object) {
+						c.BeforeWrite(rookMetaPool, uidNS, "alice", func(*cephstate.Object) {
 							switch writes.Add(1) {
 							case 1:
 								go func() { wrote <- write() }()
@@ -673,7 +681,7 @@ var _ = Describe("taking a user's keys away", func() {
 					rec := get(ctx, other, alice)
 					edit(&rec.Info)
 					ran := false
-					c.BeforeWrite(rookMetaPool, ns, oid, func(o *fakerados.Object) {
+					c.BeforeWrite(rookMetaPool, ns, oid, func(o *cephstate.Object) {
 						// A claim creates the email's index before the user is written.
 						if !ran && (ns != emailNS || o != nil && c.Writes(rookMetaPool, uidNS, "alice") > 1) {
 							ran = true
@@ -760,7 +768,7 @@ var _ = Describe("taking a user's keys away", func() {
 					change(ctx, other, bob, newEmail)
 					var ran *bool
 					if stored {
-						c.Object(rookMetaPool, uidNS, "alice").Xattrs = nil
+						c.Edit(rookMetaPool, uidNS, "alice", func(o *cephstate.Object) { o.Xattrs = nil })
 						ran = removedAt(ctx, "write", holdersNS, "AKOFF", func() {})
 					}
 					rec := get(ctx, other, alice)
@@ -877,8 +885,8 @@ var _ = Describe("taking a user's keys away", func() {
 			It("leaves nothing claimed for a removed user by a write whose Swift key's index is written and not answered for", func(ctx SpecContext) {
 				create(ctx, other)
 				ran := removedAt(ctx, "write", swiftNS, "alice:new", func() {
-					c.Put(rookMetaPool, swiftNS, "alice:new", encode(meta.UID("alice")))
-					c.FailNextWrite(rookMetaPool, swiftNS, "alice:new", syscall.ETIMEDOUT)
+					c.On(cephtap.Writes, c.At(rookMetaPool, swiftNS, "alice:new")).
+						After(func(context.Context, cephtap.Op) { Expect(names(swiftNS, "alice:new")).To(Equal("alice")) }).LoseReply()
 				})
 				Expect(try(ctx, s, alice, func(u *meta.UserInfo) {
 					u.SwiftKeys["alice:new"] = meta.AccessKey{ID: "alice:new", Secret: "s", Active: true}
@@ -892,7 +900,7 @@ var _ = Describe("taking a user's keys away", func() {
 				create(ctx, s)
 				var writes atomic.Int32
 				reached, back, removed := make(chan struct{}), make(chan struct{}), make(chan error, 1)
-				c.BeforeWrite(rookMetaPool, uidNS, "alice", func(*fakerados.Object) {
+				c.BeforeWrite(rookMetaPool, uidNS, "alice", func(*cephstate.Object) {
 					switch writes.Add(1) {
 					case 1:
 						change(ctx, other, alice, rename)
@@ -997,7 +1005,7 @@ var _ = Describe("taking a user's keys away", func() {
 				func(ctx SpecContext, stored, asked bool) {
 					create(ctx, s)
 					if !stored {
-						c.Object(rookMetaPool, uidNS, "alice").Xattrs = nil
+						c.Edit(rookMetaPool, uidNS, "alice", func(o *cephstate.Object) { o.Xattrs = nil })
 					}
 					rec := get(ctx, other, alice)
 					if !asked {
@@ -1021,13 +1029,14 @@ var _ = Describe("taking a user's keys away", func() {
 				step("write", uidNS, "alice", func() {
 					rec := get(ctx, other, alice)
 					rec.Info.DisplayName = "Alice"
-					o := c.Object(rookMetaPool, uidNS, "alice")
-					o.Data = encode(meta.UserObject{UID: "alice", Info: rec.Info})
-					o.Xattrs[version.XattrName] = encode(meta.ObjVersion{Ver: rec.Version.Ver + 1, Tag: rec.Version.Tag})
-					o.Version++
-					cancel()
+					c.Edit(rookMetaPool, uidNS, "alice", func(o *cephstate.Object) {
+						o.Data = encode(meta.UserObject{UID: "alice", Info: rec.Info})
+						o.Xattrs[version.XattrName] = encode(meta.ObjVersion{Ver: rec.Version.Ver + 1, Tag: rec.Version.Tag})
+					})
 				})
+				c.After(func(context.Context, cephtap.Op) { cancel() }, cephtap.Writes, c.At(rookMetaPool, uidNS, "alice"))
 				Expect(s.RemoveUser(gone, get(ctx, s, alice))).To(MatchError(op.ErrConcurrentModification))
+				Expect(gone.Err()).To(HaveOccurred())
 				works()
 				Expect(disagree()).To(BeEmpty(), "the inactive key has no index")
 				Expect(c.Object(rookMetaPool, emailNS, "alice@example.com").Xattrs).NotTo(BeEmpty(), "the version a write over a shared email's index checks")
@@ -1044,7 +1053,7 @@ var _ = Describe("taking a user's keys away", func() {
 			})
 
 			DescribeTable("tells every gateway to drop an index it removed, or may have",
-				func(ctx SpecContext, fails error) {
+				func(ctx SpecContext, change func(ctx context.Context) error, cutOff bool) {
 					create(ctx, s)
 					reads := func() int {
 						n := c.Reads(rookMetaPool, keysNS, "AKONE")
@@ -1053,23 +1062,20 @@ var _ = Describe("taking a user's keys away", func() {
 						return c.Reads(rookMetaPool, keysNS, "AKONE") - n
 					}
 					Eventually(reads).WithTimeout(5*time.Second).WithPolling(time.Millisecond).Should(BeZero(), "s's cache serves the index")
-					rc := &recordingCluster{Cluster: c}
-					if fails != nil {
-						rc.writeErrs = map[string]error{"AKONE": fails}
-					}
-					st, err := driver.Open(ctx, rc, conf(map[string]string{"rgw_zone": "ceph-objectstore"}), driver.Options{})
-					Expect(err).NotTo(HaveOccurred())
-					DeferCleanup(st.Close)
-					err = try(ctx, st, alice, drop("AKONE"))
-					if fails == nil {
-						Expect(err).NotTo(HaveOccurred())
+					client, leave := context.WithCancel(ctx)
+					defer leave()
+					if cutOff {
+						c.On(cephtap.Writes, c.At(rookMetaPool, keysNS, "AKONE")).After(func(context.Context, cephtap.Op) { leave() }).LoseReply()
+						Expect(change(client)).To(MatchError(context.Canceled))
 					} else {
-						Expect(err).To(MatchError(fails))
+						Expect(change(client)).To(Succeed())
 					}
 					Expect(reads()).To(Equal(1))
 				},
-				Entry("removed", nil),
-				Entry("cut off by its context", context.DeadlineExceeded),
+				Entry("removed", func(ctx context.Context) error { return try(ctx, other, alice, drop("AKONE")) }, false),
+				Entry("cut off by its context", func(ctx context.Context) error {
+					return other.RemoveUser(ctx, &op.UserRecord{Info: meta.UserInfo{UserID: alice}})
+				}, true),
 			)
 
 			DescribeTable("refuses to remove a user who has been given a bucket, whose list stays",
@@ -1151,7 +1157,7 @@ var _ = Describe("taking a user's keys away", func() {
 				create(ctx, s)
 				c.Put(rookMetaPool, uidNS, "alice.buckets", nil)
 				changes, inside := 0, false
-				c.BeforeWrite(rookMetaPool, uidNS, "alice.buckets", func(*fakerados.Object) {
+				c.BeforeWrite(rookMetaPool, uidNS, "alice.buckets", func(*cephstate.Object) {
 					if inside {
 						return
 					}
