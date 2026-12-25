@@ -134,10 +134,6 @@ func writeSelfSigned(path string) *x509.Certificate {
 	return cert
 }
 
-// The binaries cephtest.StartRGWGo built outlive every spec, so the suite
-// removes them once it ends.
-var _ = AfterSuite(func() { cephtest.RemoveRGWGoBuilds() })
-
 var _ = Describe("serve against a cluster", Label("integration"), Ordered, func() {
 	var (
 		conf    string

@@ -34,6 +34,7 @@ var connect = sync.OnceValues(func() (link, error) {
 	if err != nil {
 		return link{}, err
 	}
+	atEnd(c.Close)
 	r, err := goceph.Release(ctx, c)
 	return link{cluster: c, release: r}, err
 })
@@ -55,7 +56,7 @@ func Config() goceph.Config {
 
 // Cluster is the process's connection to the run's cluster. Every spec of the
 // process shares it, and none closes it, so no other connection of the process
-// can take another completion mode.
+// can take another completion mode. The suite's end does.
 func Cluster() radosclient.Cluster {
 	GinkgoHelper()
 	return connected().cluster
@@ -130,8 +131,10 @@ var lister = sync.OnceValues(func() (*rados.Conn, error) {
 		err = conn.Connect()
 	}
 	if err != nil {
+		conn.Shutdown()
 		return nil, fmt.Errorf("connecting as %s: %w", name, err)
 	}
+	atEnd(func() error { conn.Shutdown(); return nil })
 	return conn, nil
 })
 
