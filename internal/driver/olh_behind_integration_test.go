@@ -36,6 +36,7 @@ const behindBucket = "behind"
 // behind is a versioned bucket that rgw-go, on a connection of its own, and a
 // real radosgw both serve.
 type behind struct {
+	site   rgwpause.Site
 	tap    *cephtap.Tap
 	s      *driver.Store
 	other  *driver.Store // a second rgw-go, which tap does not see
@@ -58,7 +59,7 @@ func newBehind(ctx context.Context) *behind {
 	site.AddUser(info)
 
 	placement := site.ZoneParams().PlacementPools["default-placement"]
-	b := &behind{owner: meta.UserOwner(info.UserID), index: placement.IndexPool, extra: placement.DataExtraPool, data: *placement.StorageClasses[meta.StorageClassStandard].DataPool}
+	b := &behind{site: site, owner: meta.UserOwner(info.UserID), index: placement.IndexPool, extra: placement.DataExtraPool, data: *placement.StorageClasses[meta.StorageClassStandard].DataPool}
 	open := func() (*cephtap.Tap, *driver.Store) {
 		GinkgoHelper()
 		conf := cephlink.Config()
