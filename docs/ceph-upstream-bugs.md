@@ -44808,10 +44808,10 @@ Every new entry adds its row to this table, in document order.
   ([rgw_op.cc:5523-5536](https://github.com/ceph/ceph/blob/f56e083a42041d4c5dbac21f618845d9dfe88fd3/src/rgw/rgw_op.cc#L5523-L5536)).
 - **rgw-go:** does not reproduce it for a form, which it judges with the
   bucket's tags as a PutObject (`tagRule`, `internal/authz/tagrule.go`;
-  `docs/differences.md`, "A POST object is judged with the bucket's tags").
-  Its CreateMultipartUpload and CompleteMultipartUpload are judged with the
-  object's tags alone, as radosgw's are, until plan task S39 judges them with
-  the bucket's too.
+  `docs/differences.md`, "A POST object is judged with the bucket's tags"),
+  nor for CreateMultipartUpload and CompleteMultipartUpload, which it judges with
+  the bucket's tags too, and in a Deny with the object's beside them ("A multipart
+  upload is created and completed under the bucket's tags").
 - **Upstream:** pending: sent for reproduction and disclosure; reproduced. No
   public report names this key or has these operations add the bucket's tags.
   Looked at on 2026-12-23, all related:

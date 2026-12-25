@@ -102,5 +102,5 @@ func AmazonOthers(cfg Config, r *op.Request, a policy.Action) []AmazonOther {
 // BuildEnvWithTags is BuildEnv with addTags run where the op for a adds its
 // tag keys.
 func BuildEnvWithTags(cfg Config, r *op.Request, a policy.Action, addTags func(*policy.Env)) policy.Env {
-	return buildEnv(cfg, r, a, addTags, requestVersion(r))
+	return buildEnv(cfg, r, a, envTags{add: addTags}, requestVersion(r))
 }
