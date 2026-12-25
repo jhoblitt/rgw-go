@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -27,33 +29,17 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/objectlock"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
-
-// transitionTo is the enabled rule id moving the current objects under
-// prefix to class a day after their mtime.
-func transitionTo(id, prefix, class string) lifecycle.Rule {
-	return lifecycle.Rule{
-		ID: id, Status: "Enabled", Filter: lifecycle.Filter{Prefix: prefix},
-		Transitions: map[string]lifecycle.Transition{class: {Days: "1", StorageClass: class}},
-	}
-}
 
 // lcListPage is the entries a lifecycle listing page asks for.
 const lcListPage = 1000
 
-// noncurrentTo is the enabled rule id moving the noncurrent versions to class
-// a day after they became noncurrent.
-func noncurrentTo(id, class string) lifecycle.Rule {
-	return lifecycle.Rule{
-		ID: id, Status: "Enabled",
-		NoncurTransitions: map[string]lifecycle.Transition{class: {Days: "1", StorageClass: class}},
-	}
-}
-
-var _ = Describe("the lifecycle transition", func() {
+var _ = Describe("the lifecycle transition", cephtest.CheckCluster, func() {
 	var (
-		c     *fakerados.Cluster
+		c     *site
 		clk   *specClock
 		s     *driver.Store
 		h     *driver.LCHarness
@@ -62,24 +48,23 @@ var _ = Describe("the lifecycle transition", func() {
 		// waited is whether a conditional write's wait on a pending
 		// modification slept.
 		waited bool
+		// workers is the entries a pass acts on at once.
+		workers string
 	)
-	BeforeEach(func() {
-		c = newPutCluster()
+	BeforeEach(func(ctx SpecContext) {
+		c = newPutSite(ctx)
 		editRoot(c, meta.PeriodOID("period-ceph-objectstore", 1), meta.DecodePeriod, func(p *meta.Period) {
 			p.PeriodConfig.BucketQuota = meta.Quota{MaxSize: -1, MaxObjects: -1}
 		})
 		clk = &specClock{t: time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC)}
-		c.SetClock(clk.Now)
-		rel = denc.Squid
-		waited = false
+		rel = cephlink.Release()
+		waited, workers = false, "1"
 	})
 	open := func(ctx context.Context) {
 		GinkgoHelper()
 		var err error
-		s, err = driver.Open(ctx, c, conf(map[string]string{"rgw_lc_debug_interval": "10", "rgw_lc_max_objs": "1", "rgw_lc_max_wp_worker": "1"}),
-			driver.Options{Release: &rel})
+		s, err = openOn(ctx, c, map[string]string{"rgw_lc_debug_interval": "10", "rgw_lc_max_objs": "1", "rgw_lc_max_wp_worker": workers}, driver.Options{Release: &rel})
 		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(s.Close)
 		driver.SetClock(s, clk.Now)
 		driver.SetCondSleepForTest(s, func(context.Context, time.Duration) error {
 			waited = true
@@ -119,10 +104,10 @@ var _ = Describe("the lifecycle transition", func() {
 		Expect(s.SetEntry(ctx, rec)).To(Succeed())
 		return rec, ":" + name + ":" + rec.Info.Bucket.Marker
 	}
-	// put writes data as name, a new version under a fresh instance where
+	// write writes data as name, a new version under a fresh instance where
 	// rec's versioning is enabled, with the attrs and the storage class
 	// given, and returns its key.
-	put := func(ctx context.Context, rec *op.BucketRecord, name, data string, attrs map[string][]byte, class string) meta.ObjKey {
+	write := func(ctx context.Context, rec *op.BucketRecord, name, data string, attrs map[string][]byte, class string) meta.ObjKey {
 		GinkgoHelper()
 		a := map[string][]byte{meta.AttrACL: encode(acl.DefaultPolicy(attrsOwner, "Alice"))}
 		maps.Copy(a, attrs)
@@ -132,6 +117,12 @@ var _ = Describe("the lifecycle transition", func() {
 		}
 		_, err := s.PutObject(ctx, rec, key, strings.NewReader(data), op.PutParams{Attrs: a, Size: int64(len(data)), StorageClass: class})
 		Expect(err).NotTo(HaveOccurred())
+		return key
+	}
+	// put is write, its index completion awaited.
+	put := func(ctx context.Context, rec *op.BucketRecord, name, data string, attrs map[string][]byte, class string) meta.ObjKey {
+		GinkgoHelper()
+		key := write(ctx, rec, name, data, attrs, class)
 		settle(s)
 		return key
 	}
@@ -273,12 +264,14 @@ var _ = Describe("the lifecycle transition", func() {
 			Expect(head.Xattrs).To(HaveKeyWithValue(meta.AttrTailTag, tag))
 			Expect(chainOIDs(allGCEntries(c))).To(ContainElements(oldTails), "complete_atomic_modification of the old head")
 			Expect(lcEntries(c)).To(HaveKeyWithValue(key, rgwcls.LCEntry{Bucket: key, StartTime: uint64(clk.Now().Unix()), Status: rgwcls.LCStatusComplete})) //nolint:gosec // a time_t after the epoch
-			Expect(notes.NotifyCallCount()).To(BeZero(), "Squid's in-cluster transition publishes nothing")
+			if rel == denc.Squid {
+				Expect(notes.NotifyCallCount()).To(BeZero(), "Squid's in-cluster transition publishes nothing")
+			}
 			pass(ctx)
 			Expect(versions(ctx, rec, "k")).To(Equal([]string{"COLD"}), "an object in its target class is not rewritten again")
 		})
 
-		It("notifies the transition on Tentacle", func(ctx SpecContext) {
+		It("notifies the transition on Tentacle", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 			rel = denc.Tentacle
 			open(ctx)
 			rec, _ = create(ctx, "plain", 0, transitionTo("cold", "", "COLD"))
@@ -336,7 +329,7 @@ var _ = Describe("the lifecycle transition", func() {
 			_, err = s.Complete(ctx, up, done)
 			Expect(err).NotTo(HaveOccurred())
 			put(ctx, rec, "kept", "v", map[string][]byte{meta.AttrCryptMode: []byte("AES256"), meta.AttrCryptPrefix + "part-lengths": []byte("as stored")}, "")
-			c.Object(testDataPool, "", headOID(rec, k)).Xattrs[meta.AttrCryptMode] = []byte("AES256")
+			c.Edit(testDataPool, "", headOID(rec, k), func(o *cephstate.Object) { o.Xattrs[meta.AttrCryptMode] = []byte("AES256") })
 			clk.Advance(lcDay)
 			pass(ctx)
 			Expect(versions(ctx, rec, "k")).To(Equal([]string{"COLD"}))
@@ -367,7 +360,7 @@ var _ = Describe("the lifecycle transition", func() {
 				_, err = s.Complete(ctx, up, []op.CompletePart{{Number: 1, ETag: res.ETag}})
 				Expect(err).NotTo(HaveOccurred())
 				record := cksumRecord(cksum.CRC32C, be32(0xe3069283), flags)
-				c.Object(testDataPool, "", headOID(rec, k)).Xattrs[meta.AttrCksum] = record
+				c.Edit(testDataPool, "", headOID(rec, k), func(o *cephstate.Object) { o.Xattrs[meta.AttrCksum] = record })
 				clk.Advance(lcDay)
 				pass(ctx)
 				Expect(versions(ctx, rec, "k")).To(Equal([]string{"COLD"}))
@@ -432,7 +425,7 @@ var _ = Describe("the lifecycle transition", func() {
 			})
 			pass(ctx)
 			Expect(versions(ctx, rec, "k")).To(Equal([]string{""}), "the object written since is not due")
-			Expect(stat(ctx, rec, k).Mtime).To(Equal(clk.Now()), "its own mtime, not the listed one")
+			Expect(stat(ctx, rec, k).Mtime).To(BeTemporally("==", clk.Now()), "its own mtime, not the listed one")
 			Expect(poolObjects(ctx, c, coldPool, "")).To(BeEmpty())
 		})
 
@@ -474,7 +467,7 @@ var _ = Describe("the lifecycle transition", func() {
 			en, ok := c.Entry(rookIndexPool, "", shard, "k")
 			Expect(ok).To(BeTrue())
 			en.Meta.Category = rgwcls.CategoryCloudTiered
-			c.Object(rookIndexPool, "", shard).Omap["k"] = encode(en)
+			c.PutEntry(rookIndexPool, "", shard, "k", en)
 			clk.Advance(lcDay)
 			pass(ctx)
 			Expect(versions(ctx, rec, "k")).To(Equal([]string{""}), "rgw_lc.cc:1473-1477 at v19.2.7")
@@ -545,7 +538,7 @@ var _ = Describe("the lifecycle transition", func() {
 			Expect(pendingAttrs(rec, "k")).To(BeEmpty())
 		})
 
-		It("keeps a noncurrent version noncurrent, olh.info unchanged and no pending attr on the OLH head, so an If-None-Match: * PUT straight after does not wait", func(ctx SpecContext) {
+		It("keeps a noncurrent version noncurrent, olh.info unchanged and no pending attr on the OLH head, so an If-None-Match: * PUT straight after does not wait", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 			rel = denc.Tentacle
 			open(ctx)
 			rec, _ = create(ctx, "versioned", meta.BucketVersioned, noncurrentTo("cold", "COLD"))
@@ -695,7 +688,7 @@ var _ = Describe("the lifecycle transition", func() {
 			}),
 		)
 
-		It("leaves a version a delete takes between its rewrite's index completion and its link to the delete, notifying no transition, where a client's write would succeed", func(ctx SpecContext) {
+		It("leaves a version a delete takes between its rewrite's index completion and its link to the delete, notifying no transition, where a client's write would succeed", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 			rel = denc.Tentacle
 			open(ctx)
 			rec, _ = create(ctx, "versioned", meta.BucketVersioned, transitionTo("cold", "", "COLD"))
@@ -778,8 +771,8 @@ var _ = Describe("the lifecycle transition", func() {
 				tag, _ := s.UnlistedOLHTagForTest(ctx, rec, v2)
 				Expect(string(tag)).To(Equal(olh.Tag), "the OLH tag the transition read its epoch under")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// A delete of the current version v2 unlinks it after the transition
@@ -914,14 +907,14 @@ var _ = Describe("the lifecycle transition", func() {
 						Expect(n).To(Equal(1), "tail %s queued once", oid)
 					}
 				},
-				Entry("unlinked once the transition read it, on squid", denc.Squid, "the transition's read", "lifecycle leaves an object written since its read for a later pass"),
-				Entry("unlinked once the transition read it, on tentacle", denc.Tentacle, "the transition's read", "lifecycle leaves an object written since its read for a later pass"),
-				Entry("unlinked between the link's read of the OLH entry and the link, on squid", denc.Squid, "the transition's link", "lifecycle leaves an object written since its read for a later pass"),
-				Entry("unlinked between the link's read of the OLH entry and the link, on tentacle", denc.Tentacle, "the transition's link", "lifecycle leaves an object written since its read for a later pass"),
-				Entry("unlinked before keepCurrent reads the OLH entry, on squid", denc.Squid, "keepCurrent's read", "lifecycle leaves a transitioned version to the delete removing it"),
-				Entry("unlinked before keepCurrent reads the OLH entry, on tentacle", denc.Tentacle, "keepCurrent's read", "lifecycle leaves a transitioned version to the delete removing it"),
-				Entry("unlinked between keepCurrent's read of the OLH entry and its link, on squid", denc.Squid, "keepCurrent's link", "lifecycle leaves a transitioned version to the delete removing it"),
-				Entry("unlinked between keepCurrent's read of the OLH entry and its link, on tentacle", denc.Tentacle, "keepCurrent's link", "lifecycle leaves a transitioned version to the delete removing it"),
+				Entry("unlinked once the transition read it, on squid", cephtest.On(denc.Squid), denc.Squid, "the transition's read", "lifecycle leaves an object written since its read for a later pass"),
+				Entry("unlinked once the transition read it, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "the transition's read", "lifecycle leaves an object written since its read for a later pass"),
+				Entry("unlinked between the link's read of the OLH entry and the link, on squid", cephtest.On(denc.Squid), denc.Squid, "the transition's link", "lifecycle leaves an object written since its read for a later pass"),
+				Entry("unlinked between the link's read of the OLH entry and the link, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "the transition's link", "lifecycle leaves an object written since its read for a later pass"),
+				Entry("unlinked before keepCurrent reads the OLH entry, on squid", cephtest.On(denc.Squid), denc.Squid, "keepCurrent's read", "lifecycle leaves a transitioned version to the delete removing it"),
+				Entry("unlinked before keepCurrent reads the OLH entry, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "keepCurrent's read", "lifecycle leaves a transitioned version to the delete removing it"),
+				Entry("unlinked between keepCurrent's read of the OLH entry and its link, on squid", cephtest.On(denc.Squid), denc.Squid, "keepCurrent's link", "lifecycle leaves a transitioned version to the delete removing it"),
+				Entry("unlinked between keepCurrent's read of the OLH entry and its link, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "keepCurrent's link", "lifecycle leaves a transitioned version to the delete removing it"),
 			)
 
 			// The delete's removal lands between the rewrite's head write and
@@ -973,7 +966,7 @@ var _ = Describe("the lifecycle transition", func() {
 							// until the second has removed the head and completed.
 							parked, release := make(chan struct{}), make(chan struct{})
 							var removes atomic.Int32
-							c.BeforeWrite(testDataPool, "", v2Head, func(*fakerados.Object) {
+							c.BeforeWrite(testDataPool, "", v2Head, func(*cephstate.Object) {
 								if removes.Add(1) == 1 {
 									close(parked)
 									<-release
@@ -1010,10 +1003,10 @@ var _ = Describe("the lifecycle transition", func() {
 					Expect(versions(ctx, rec, "k")).To(Equal([]string{"*"}), "v1 alone")
 					Expect(chainOIDs(allGCEntries(c))).To(ContainElements(poolObjects(ctx, c, coldPool, "")), "the rewrite's tails, which the delete's removal queued")
 				},
-				Entry("one replay, on squid", denc.Squid, 1),
-				Entry("one replay, on tentacle", denc.Tentacle, 1),
-				Entry("two replays, on squid", denc.Squid, 2),
-				Entry("two replays, on tentacle", denc.Tentacle, 2),
+				Entry("one replay, on squid", cephtest.On(denc.Squid), denc.Squid, 1),
+				Entry("one replay, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, 1),
+				Entry("two replays, on squid", cephtest.On(denc.Squid), denc.Squid, 2),
+				Entry("two replays, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, 2),
 			)
 
 			// An attribute write reads v2's head after the rewrite's head write
@@ -1051,7 +1044,7 @@ var _ = Describe("the lifecycle transition", func() {
 						st := stat(ctx, rec, v2)
 						parked, release := make(chan struct{}), make(chan struct{})
 						var writes atomic.Int32
-						c.BeforeWrite(testDataPool, "", v2Head, func(*fakerados.Object) {
+						c.BeforeWrite(testDataPool, "", v2Head, func(*cephstate.Object) {
 							if writes.Add(1) == 1 {
 								close(parked)
 								<-release
@@ -1082,7 +1075,7 @@ var _ = Describe("the lifecycle transition", func() {
 						var fired atomic.Bool
 						switch variant {
 						case "refused":
-							c.BeforeWrite(rookIndexPool, "", shard, func(*fakerados.Object) {
+							c.BeforeWrite(rookIndexPool, "", shard, func(*cephstate.Object) {
 								en, ok := c.InstanceEntry(rookIndexPool, "", shard, v2Key)
 								if ok && en.Exists && fired.CompareAndSwap(false, true) {
 									changer = s.NewIndexOpForTest(rec, v2, "changer")
@@ -1131,12 +1124,12 @@ var _ = Describe("the lifecycle transition", func() {
 					Expect(c.Header(rookIndexPool, "", shard).Stats[rgwcls.CategoryMain].NumEntries).To(BeEquivalentTo(1), "v1 alone counted")
 					Expect(versions(ctx, rec, "k")).To(Equal([]string{"*"}), "v1 alone")
 				},
-				Entry("on squid", denc.Squid, ""),
-				Entry("on tentacle", denc.Tentacle, ""),
-				Entry("refused once by another writer's prepare, on squid", denc.Squid, "refused"),
-				Entry("refused once by another writer's prepare, on tentacle", denc.Tentacle, "refused"),
-				Entry("listed by a link, on squid", denc.Squid, "listed"),
-				Entry("listed by a link, on tentacle", denc.Tentacle, "listed"),
+				Entry("on squid", cephtest.On(denc.Squid), denc.Squid, ""),
+				Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, ""),
+				Entry("refused once by another writer's prepare, on squid", cephtest.On(denc.Squid), denc.Squid, "refused"),
+				Entry("refused once by another writer's prepare, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "refused"),
+				Entry("listed by a link, on squid", cephtest.On(denc.Squid), denc.Squid, "listed"),
+				Entry("listed by a link, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "listed"),
 			)
 
 			// A delete unlinks v2, its replay left, and a link of v2 follows it
@@ -1182,10 +1175,10 @@ var _ = Describe("the lifecycle transition", func() {
 						Expect(notes.NotifyCallCount()).To(Equal(1), "the transition notified")
 					}
 				},
-				Entry("at the transition's read, on squid", denc.Squid, "the transition's read"),
-				Entry("at the transition's read, on tentacle", denc.Tentacle, "the transition's read"),
-				Entry("at keepCurrent's read, on squid", denc.Squid, "keepCurrent's read"),
-				Entry("at keepCurrent's read, on tentacle", denc.Tentacle, "keepCurrent's read"),
+				Entry("at the transition's read, on squid", cephtest.On(denc.Squid), denc.Squid, "the transition's read"),
+				Entry("at the transition's read, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "the transition's read"),
+				Entry("at keepCurrent's read, on squid", cephtest.On(denc.Squid), denc.Squid, "keepCurrent's read"),
+				Entry("at keepCurrent's read, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "keepCurrent's read"),
 			)
 
 			// The null version's transition writes the OLH head with its own
@@ -1227,8 +1220,8 @@ var _ = Describe("the lifecycle transition", func() {
 					Expect(pendingAttrs(rec, "k")).To(BeEmpty())
 					Expect(versions(ctx, rec, "k")).To(Equal([]string{"*"}), "v1 alone")
 				},
-				Entry("on squid", denc.Squid),
-				Entry("on tentacle", denc.Tentacle),
+				Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+				Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 			)
 		})
 
@@ -1321,13 +1314,11 @@ var _ = Describe("the lifecycle transition", func() {
 			}, []string{"DM*", "@null"}),
 		)
 
-		It("transitions each version of a versions listing of more than one page once", func(ctx SpecContext) {
-			rel = denc.Tentacle
+		It("transitions each version of a versions listing of more than one page once", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
+			rel, workers = denc.Tentacle, "16"
 			open(ctx)
 			rec, _ = create(ctx, "versioned", meta.BucketVersioned, transitionTo("cold", "", "COLD"))
-			for i := range lcListPage + 1 {
-				put(ctx, rec, fmt.Sprintf("k%04d", i), "v", nil, "")
-			}
+			sideBySide(lcListPage+1, func(i int) { write(ctx, rec, fmt.Sprintf("k%04d", i), "v", nil, "") })
 			clk.Advance(lcDay)
 			pass(ctx)
 			Expect(notes.NotifyCallCount()).To(Equal(lcListPage+1), "one transition each")

@@ -1,9 +1,10 @@
+//go:build integration
+
 package driver_test
 
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -23,9 +24,10 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/lifecycle"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/tags"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // lcSeen is what this gateway has handled of another gateway's write when its
@@ -43,10 +45,10 @@ const (
 	lcSeenWatchLost
 )
 
-var _ = Describe("the lifecycle pass on a bucket another gateway changes", func() {
+var _ = Describe("the lifecycle pass on a bucket another gateway changes", cephtest.CheckCluster, func() {
 	const control = "ceph-objectstore.rgw.control"
 	var (
-		c     *fakerados.Cluster
+		c     *site
 		clk   *specClock
 		s     *driver.Store // the gateway whose worker runs, its cache on
 		other *driver.Store
@@ -62,9 +64,8 @@ var _ = Describe("the lifecycle pass on a bucket another gateway changes", func(
 		}
 		for _, st := range []**driver.Store{&s, &other} {
 			var err error
-			*st, err = driver.Open(ctx, c, conf(kv), driver.Options{Release: release})
+			*st, err = openOn(ctx, c, kv, driver.Options{Release: release})
 			Expect(err).NotTo(HaveOccurred())
-			DeferCleanup((*st).Close)
 			driver.SetClock(*st, clk.Now)
 		}
 		h = s.LCHarnessForTest(clk.Now)
@@ -73,18 +74,17 @@ var _ = Describe("the lifecycle pass on a bucket another gateway changes", func(
 		go func() { done <- driver.WatchControlForTest(runCtx, s) }()
 		DeferCleanup(func() {
 			cancel()
-			Eventually(done).WithTimeout(10 * time.Second).WithPolling(time.Millisecond).Should(Receive())
+			Eventually(done).WithTimeout(soon).WithPolling(time.Millisecond).Should(Receive())
 		})
-		Eventually(logs.String).WithTimeout(5*time.Second).WithPolling(time.Millisecond).
-			Should(ContainSubstring("all control watches registered"), "the metadata cache on")
+		Eventually(func() bool { return driver.CacheEnabledForTest(s) }).WithTimeout(soon).WithPolling(time.Millisecond).
+			Should(BeTrue(), "the metadata cache on")
 	}
-	BeforeEach(func() {
-		c = newPutCluster()
+	BeforeEach(func(ctx SpecContext) {
+		c = newPutSite(ctx)
 		editRoot(c, meta.PeriodOID("period-ceph-objectstore", 1), meta.DecodePeriod, func(p *meta.Period) {
 			p.PeriodConfig.BucketQuota = meta.Quota{MaxSize: -1, MaxObjects: -1}
 		})
 		clk = &specClock{t: time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)}
-		c.SetClock(clk.Now)
 		logs, release = &syncBuffer{}, nil
 		DeferCleanup(driver.CaptureLog(logs))
 	})
@@ -156,17 +156,16 @@ var _ = Describe("the lifecycle pass on a bucket another gateway changes", func(
 		GinkgoHelper()
 		before := record(ctx, s).Version
 		if seen != lcSeenNotify {
-			for i := range 8 {
-				c.FailNotify(control, "", "notify."+strconv.Itoa(i), 1000, radosclient.ErrTimedOut)
-			}
+			c.On(cephtap.Is(cephtap.KindNotify)).Every().Refuse(cephtap.ETIMEDOUT)
 		}
 		Expect(write(record(ctx, other))).To(Succeed())
 		if seen == lcSeenWatchLost {
-			for i := range 8 {
-				c.BreakWatches(control, "", "notify."+strconv.Itoa(i), errors.New("watch timed out"))
+			// The OSD disconnects the watchers of an object that is removed.
+			for oid := range c.Objects(control, "") {
+				c.Remove(control, "", oid)
 			}
-			Eventually(logs.String).WithTimeout(5 * time.Second).WithPolling(time.Millisecond).
-				Should(ContainSubstring("a control watch is no longer registered"))
+			Eventually(func() meta.ObjVersion { return record(ctx, s).Version }).WithTimeout(soon).WithPolling(time.Millisecond).
+				ShouldNot(Equal(before), "the loss of the watch empties the cache")
 		}
 		if seen == lcSeenNothing {
 			Expect(record(ctx, s).Version).To(Equal(before), "this gateway's cache still holds the old record")
@@ -381,10 +380,10 @@ var _ = Describe("the lifecycle pass on a bucket another gateway changes", func(
 			past.Wait()
 			close(all)
 		}()
-		Eventually(all).WithTimeout(5*time.Second).WithPolling(time.Millisecond).Should(BeClosed(), "every slot past its check")
+		Eventually(all).WithTimeout(soon).WithPolling(time.Millisecond).Should(BeClosed(), "every slot past its check")
 		change(ctx, lcSeenNothing, withdraw(ctx))
 		close(withdrawn)
-		Eventually(done).WithTimeout(10*time.Second).WithPolling(time.Millisecond).Should(BeClosed(), "the pass")
+		Eventually(done).WithTimeout(soon).WithPolling(time.Millisecond).Should(BeClosed(), "the pass")
 		Expect(held(ctx)).To(HaveLen(20-slots), "the slots' own removals and no more")
 	})
 
@@ -441,7 +440,7 @@ var _ = Describe("the lifecycle pass on a bucket another gateway changes", func(
 	const gaveUp = "lifecycle leaves an expired version whose key other writers keep changing to a later pass"
 
 	for _, r := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Describe(fmt.Sprintf("on %s, in the order of a key's versions", r), func() {
+		Describe(fmt.Sprintf("on %s, in the order of a key's versions", r), cephtest.On(r), func() {
 			BeforeEach(func() { release = &r })
 
 			DescribeTable("keeps a noncurrent version another gateway's delete made current",
@@ -570,7 +569,7 @@ var _ = Describe("the lifecycle pass on a bucket another gateway changes", func(
 				olh, ok := c.OLHEntry(rookIndexPool, "", oid, "k")
 				Expect(ok).To(BeTrue())
 				olh.Key.Instance = "v1"
-				c.Object(rookIndexPool, "", oid).Omap[rgwcls.OLHDataKey("k")] = encode(olh)
+				c.PutEntry(rookIndexPool, "", oid, rgwcls.OLHDataKey("k"), olh)
 				n := onceAt(driver.LCStepDecided, 1, func(context.Context) {})
 				pass(ctx)
 				Expect(*n).To(Equal(1), "due as listed")
@@ -631,20 +630,19 @@ var _ = Describe("the lifecycle pass on a bucket another gateway changes", func(
 						}
 						rec := record(ctx, other)
 						oid := indexShardOID(rec, "k")
-						c.BeforeWrite(rookIndexPool, "", oid, func(old *fakerados.Object) {
+						c.BeforeWrite(rookIndexPool, "", oid, func(*cephstate.Object) {
 							c.BeforeWrite(rookIndexPool, "", oid, nil)
 							next := &op.BucketRecord{Info: rec.Info, Attrs: rec.Attrs}
 							next.Info.Layout.Current.Gen++
 							seedShards(c, next)
-							maps.Copy(c.Object(rookIndexPool, "", indexShardOID(next, "k")).Omap, old.Omap)
+							c.CopyShard(rookIndexPool, "", oid, indexShardOID(next, "k"))
 							seedInstance(c, next.Info, next.Attrs, meta.ObjVersion{Ver: 100, Tag: "resharded"})
 							c.Remove(rookIndexPool, "", oid)
 						})
 					})
 					pass(ctx)
-					fresh, err := driver.Open(ctx, c, conf(nil), driver.Options{})
+					fresh, err := openOn(ctx, c, nil, driver.Options{})
 					Expect(err).NotTo(HaveOccurred())
-					DeferCleanup(fresh.Close)
 					after := record(ctx, fresh)
 					Expect(after.Info.Layout.Current.Gen).To(BeEquivalentTo(1), "resharded")
 					res, err := fresh.ListObjects(ctx, after, op.ListObjectsParams{MaxKeys: 10, ListVersions: true})
@@ -971,9 +969,9 @@ var _ = Describe("the lifecycle pass on a bucket another gateway changes", func(
 						putK(ctx, "v2")
 						// An attr write whose gateway stopped before its index
 						// completion: the null version's entry is as listed.
-						o := c.Object(testDataPool, "", record(ctx, other).Info.Bucket.Marker+"_k")
-						maps.Copy(o.Xattrs, attrs)
-						o.Version++
+						c.Edit(testDataPool, "", record(ctx, other).Info.Bucket.Marker+"_k", func(o *cephstate.Object) {
+							maps.Copy(o.Xattrs, attrs)
+						})
 					})
 					pass(ctx)
 					Expect(versions(ctx)).To(Equal([]string{"v2", "v1", ""}))
@@ -1140,10 +1138,11 @@ var _ = Describe("the lifecycle pass on a bucket another gateway changes", func(
 			// clear_olh does.
 			lose := func(oid string) {
 				GinkgoHelper()
-				omap := c.Object(rookIndexPool, "", oid).Omap
-				Expect(omap).To(HaveKey(rgwcls.OLHDataKey("k")))
-				delete(omap, rgwcls.OLHDataKey("k"))
-				delete(omap, "k")
+				c.Edit(rookIndexPool, "", oid, func(o *cephstate.Object) {
+					Expect(o.Omap).To(HaveKey(rgwcls.OLHDataKey("k")))
+					delete(o.Omap, rgwcls.OLHDataKey("k"))
+					delete(o.Omap, "k")
+				})
 			}
 			// loseAtLink writes k's version instance and loses the entry between
 			// its link and its replay's read of the log, as a clear_olh whose head
@@ -1243,17 +1242,18 @@ var _ = Describe("the lifecycle pass on a bucket another gateway changes", func(
 			asRadosgws := func(ctx context.Context, instance string) {
 				GinkgoHelper()
 				oid := shardOf(ctx)()
-				omap := c.Object(rookIndexPool, "", oid).Omap
 				olh, ok := c.OLHEntry(rookIndexPool, "", oid, "k")
 				Expect(ok).To(BeTrue())
 				Expect([]any{olh.Key.Instance, len(olh.PendingLog)}).To(Equal([]any{instance, 0}))
 				inst := rgwcls.InstanceIndexKey(olh.Key, false)
-				en := rgwcls.DecodeDirEntry(denc.NewDecoder(omap[inst]))
-				delete(omap, rgwcls.ListIndexKey(olh.Key, en.VersionedEpoch))
-				en.VersionedEpoch, olh.Epoch = 2, 2
-				omap[inst], omap[rgwcls.ListIndexKey(olh.Key, 2)] = encodeAt(en, r), encodeAt(en, r)
-				omap[rgwcls.OLHDataKey("k")] = encodeAt(olh, r)
-				c.Object(testDataPool, "", record(ctx, other).Info.Bucket.Marker+"_k").Xattrs[meta.AttrOLHVer] = []byte("2")
+				c.Edit(rookIndexPool, "", oid, func(o *cephstate.Object) {
+					en := rgwcls.DecodeDirEntry(denc.NewDecoder(o.Omap[inst]))
+					delete(o.Omap, rgwcls.ListIndexKey(olh.Key, en.VersionedEpoch))
+					en.VersionedEpoch, olh.Epoch = 2, 2
+					o.Omap[inst], o.Omap[rgwcls.ListIndexKey(olh.Key, 2)] = encodeAt(en, r), encodeAt(en, r)
+					o.Omap[rgwcls.OLHDataKey("k")] = encodeAt(olh, r)
+				})
+				c.Edit(testDataPool, "", record(ctx, other).Info.Bucket.Marker+"_k", func(o *cephstate.Object) { o.Xattrs[meta.AttrOLHVer] = []byte("2") })
 			}
 
 			It("transitions no version over the one a client wrote after the key's olh entry was lost", func(ctx SpecContext) {
@@ -1347,10 +1347,10 @@ var _ = Describe("the lifecycle pass on a bucket another gateway changes", func(
 				n := atLink(ctx, record(ctx, other).Info.Bucket.Marker+"_"+version("v2").OID(), func() {
 					defer GinkgoRecover()
 					lose(shardOf(ctx)())
-					head := c.Object(testDataPool, "", record(ctx, other).Info.Bucket.Marker+"_k")
-					delete(head.Xattrs, meta.AttrOLHInfo)
-					head.Xattrs[meta.AttrOLHVer] = []byte("1")
-					head.Version++
+					c.Edit(testDataPool, "", record(ctx, other).Info.Bucket.Marker+"_k", func(head *cephstate.Object) {
+						delete(head.Xattrs, meta.AttrOLHInfo)
+						head.Xattrs[meta.AttrOLHVer] = []byte("1")
+					})
 					putK(ctx, "v3")
 					if radosgw {
 						asRadosgws(ctx, "v3")

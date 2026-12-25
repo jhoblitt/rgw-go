@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -17,7 +19,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/lifecycle/lifecyclefakes"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // noncurrentExpiry is an enabled rule removing the noncurrent versions filter
@@ -28,10 +30,10 @@ func noncurrentExpiry(filter lifecycle.Filter) lifecycle.Rule {
 
 // A lifecycle pass takes no action on a version at an instance that names
 // none, and says so in the log.
-var _ = Describe("a lifecycle pass over a version whose id holds an underscore", func() {
+var _ = Describe("a lifecycle pass over a version whose id holds an underscore", cephtest.CheckCluster, func() {
 	const day = 10 * time.Second // rgw_lc_debug_interval
 	var (
-		c     *fakerados.Cluster
+		c     *site
 		clk   *specClock
 		s     *driver.Store
 		h     *driver.LCHarness
@@ -42,17 +44,14 @@ var _ = Describe("a lifecycle pass over a version whose id holds an underscore",
 		GinkgoHelper()
 		logs = gbytes.NewBuffer()
 		DeferCleanup(driver.CaptureDebugLog(logs))
-		c = newPutCluster()
+		c = newPutSite(ctx)
 		editRoot(c, meta.PeriodOID("period-ceph-objectstore", 1), meta.DecodePeriod, func(p *meta.Period) {
 			p.PeriodConfig.BucketQuota = meta.Quota{MaxSize: -1, MaxObjects: -1}
 		})
 		clk = &specClock{t: time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)}
-		c.SetClock(clk.Now)
 		var err error
-		s, err = driver.Open(ctx, c, conf(map[string]string{"rgw_lc_debug_interval": "10", "rgw_lc_max_objs": "1", "rgw_lc_max_wp_worker": "1", "rgw_cache_enabled": "false"}),
-			driver.Options{Release: &rel})
+		s, err = openOn(ctx, c, map[string]string{"rgw_lc_debug_interval": "10", "rgw_lc_max_objs": "1", "rgw_lc_max_wp_worker": "1", "rgw_cache_enabled": "false"}, driver.Options{Release: &rel})
 		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(s.Close)
 		driver.SetClock(s, clk.Now)
 		h = s.LCHarnessForTest(clk.Now)
 		notes = &lifecyclefakes.FakeNotifier{}
@@ -91,7 +90,7 @@ var _ = Describe("a lifecycle pass over a version whose id holds an underscore",
 	)
 
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		DescribeTable("skips it on "+rel.String()+", and says so in the log",
+		DescribeTable("skips it on "+rel.String()+", and says so in the log", cephtest.On(rel),
 			func(ctx SpecContext, flags uint32, current bool, rule lifecycle.Rule, line string) {
 				for _, aliased := range []bool{false, true} {
 					open(ctx, rel)
@@ -135,7 +134,7 @@ var _ = Describe("a lifecycle pass over a version whose id holds an underscore",
 			Entry("the current version's expiration on a suspended bucket", enabled|meta.BucketVersionsSuspended, true, expireRule("expire", "k"), unread),
 		)
 
-		It("aborts an expired upload of its key on "+rel.String(), func(ctx SpecContext) {
+		It("aborts an expired upload of its key on "+rel.String(), cephtest.On(rel), func(ctx SpecContext) {
 			open(ctx, rel)
 			rec := create(ctx, enabled, lifecycle.Rule{ID: "abort", Status: "Enabled", MPExpiration: lifecycle.Expiration{Days: "1"}})
 			up, err := s.CreateUpload(ctx, rec, meta.ObjKey{Name: "k"}, op.UploadParams{Owner: attrsOwner, OwnerName: "Alice", Placement: meta.PlacementRule{Name: "default-placement"}, Attrs: attrsWithACL(attrsOwner)})

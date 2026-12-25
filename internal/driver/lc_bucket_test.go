@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -25,62 +27,27 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/tags"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// lcDay is the lifecycle day of the bucket pass specs, which run with
-// rgw_lc_debug_interval at 10 s: an Expiration of one day is due for an
-// object 10 s old, and a bucket completed is due again 10 s later.
-const lcDay = 10 * time.Second
-
-// lcShard is the one lifecycle shard of the specs, which run with
-// rgw_lc_max_objs at 1.
-const lcShard = "lc.0"
-
-// lcAttr is the user.rgw.lc attr of a configuration of rules, as radosgw
-// stores it on Squid.
-func lcAttr(rules ...lifecycle.Rule) []byte {
-	e := denc.NewEncoder()
-	lifecycle.Configuration{Rules: rules}.Encode(e, denc.Squid)
-	return e.Bytes()
-}
-
-// expireRule is the enabled rule id expiring the objects under prefix a day
-// after their mtime.
-func expireRule(id, prefix string) lifecycle.Rule {
-	return lifecycle.Rule{ID: id, Status: "Enabled", Filter: lifecycle.Filter{Prefix: prefix}, Expiration: lifecycle.Expiration{Days: "1"}}
-}
-
-// lcNotified is the keys of the notifications n got, in order.
-func lcNotified(n *lifecyclefakes.FakeNotifier) []string {
-	var keys []string
-	for i := range n.NotifyCallCount() {
-		_, note := n.NotifyArgsForCall(i)
-		keys = append(keys, note.Key.Name)
-	}
-	return keys
-}
-
-var _ = Describe("the lifecycle bucket pass", func() {
+var _ = Describe("the lifecycle bucket pass", cephtest.CheckCluster, func() {
 	var (
-		c     *fakerados.Cluster
+		c     *site
 		clk   *specClock
 		s     *driver.Store
 		h     *driver.LCHarness
 		notes *lifecyclefakes.FakeNotifier
-		// ac, when a spec sets it before open, is the cluster s opens over,
-		// around c, and rel the release s encodes for, when set.
-		ac  *aroundCluster
-		rel *denc.Release
+		rel   *denc.Release // the release s encodes for, when set
 	)
-	BeforeEach(func() {
-		c = newPutCluster()
+	BeforeEach(func(ctx SpecContext) {
+		c = newPutSite(ctx)
 		editRoot(c, meta.PeriodOID("period-ceph-objectstore", 1), meta.DecodePeriod, func(p *meta.Period) {
 			p.PeriodConfig.BucketQuota = meta.Quota{MaxSize: -1, MaxObjects: -1}
 		})
 		clk = &specClock{t: time.Date(2026, 10, 22, 12, 0, 0, 0, time.UTC)}
-		c.SetClock(clk.Now)
-		ac, rel = nil, nil
+		rel = nil
 	})
 	// open opens s over c with the specs' lifecycle day and one shard,
 	// overridden by kv, and a harness h whose notifier is notes.
@@ -88,14 +55,9 @@ var _ = Describe("the lifecycle bucket pass", func() {
 		GinkgoHelper()
 		opts := map[string]string{"rgw_lc_debug_interval": "10", "rgw_lc_max_objs": "1"}
 		maps.Copy(opts, kv)
-		var cl radosclient.Cluster = c
-		if ac != nil {
-			cl = ac
-		}
 		var err error
-		s, err = driver.Open(ctx, cl, conf(opts), driver.Options{Release: rel})
+		s, err = openOn(ctx, c, opts, driver.Options{Release: rel})
 		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(s.Close)
 		driver.SetClock(s, clk.Now)
 		h = s.LCHarnessForTest(clk.Now)
 		notes = &lifecyclefakes.FakeNotifier{}
@@ -222,15 +184,15 @@ var _ = Describe("the lifecycle bucket pass", func() {
 		rec.Info.Flags &^= flags
 		Expect(s.PutBucketInfo(ctx, rec)).To(Succeed())
 	}
-	// written maps the ETag of each body putAs wrote to the body.
-	var written map[string]string
+	// written maps the ETag of each body putAs wrote to the body, under
+	// writing.
+	var (
+		writing sync.Mutex
+		written map[string]string
+	)
 	BeforeEach(func() { written = map[string]string{} })
-	// putAs is put of data under an ACL that owner owns, which the index
-	// entry names as the object's owner, as a new version under a fresh
-	// instance when rec's versioning is enabled, as S3's PutObject names it.
-	// It waits for the write's index completion, which a delete that converts
-	// the entry would otherwise race.
-	putAt := func(ctx context.Context, rec *op.BucketRecord, name, data string, owner meta.Owner, attrs map[string][]byte, mtime time.Time) {
+	// write is putAt without its wait.
+	write := func(ctx context.Context, rec *op.BucketRecord, name, data string, owner meta.Owner, attrs map[string][]byte, mtime time.Time) {
 		GinkgoHelper()
 		a := map[string][]byte{meta.AttrACL: encode(acl.DefaultPolicy(owner, owner.String()))}
 		maps.Copy(a, attrs)
@@ -240,7 +202,18 @@ var _ = Describe("the lifecycle bucket pass", func() {
 		}
 		_, err := s.PutObject(ctx, rec, key, strings.NewReader(data), op.PutParams{Attrs: a, Size: int64(len(data)), Mtime: mtime})
 		Expect(err).NotTo(HaveOccurred())
+		writing.Lock()
+		defer writing.Unlock()
 		written[md5hex(data)] = data
+	}
+	// putAs is put of data under an ACL that owner owns, which the index
+	// entry names as the object's owner, as a new version under a fresh
+	// instance when rec's versioning is enabled, as S3's PutObject names it.
+	// It waits for the write's index completion, which a delete that converts
+	// the entry would otherwise race.
+	putAt := func(ctx context.Context, rec *op.BucketRecord, name, data string, owner meta.Owner, attrs map[string][]byte, mtime time.Time) {
+		GinkgoHelper()
+		write(ctx, rec, name, data, owner, attrs, mtime)
 		settle(s)
 	}
 	putAs := func(ctx context.Context, rec *op.BucketRecord, name, data string, owner meta.Owner, attrs map[string][]byte) {
@@ -250,6 +223,27 @@ var _ = Describe("the lifecycle bucket pass", func() {
 	putVersion := func(ctx context.Context, rec *op.BucketRecord, name, data string) {
 		GinkgoHelper()
 		putAs(ctx, rec, name, data, attrsOwner, nil)
+	}
+	// putVersions is putVersion of n objects or versions, side by side: the
+	// versions of one name end in no order of their own. each gives the name
+	// and the body of the ith.
+	putVersions := func(ctx context.Context, rec *op.BucketRecord, n int, each func(i int) (name, data string)) {
+		GinkgoHelper()
+		sideBySide(n, func(i int) {
+			name, data := each(i)
+			write(ctx, rec, name, data, attrsOwner, nil, time.Time{})
+		})
+		settle(s)
+	}
+	// fillPage puts n objects of one version each that list ahead of a key k on
+	// rec's one shard, side by side, and returns them as versionIDs names them.
+	fillPage := func(ctx context.Context, rec *op.BucketRecord, n int) []string {
+		GinkgoHelper()
+		putVersions(ctx, rec, n, func(i int) (string, string) { return fmt.Sprintf("a%03d", i), "young" })
+		res, err := s.ListObjects(ctx, rec, op.ListObjectsParams{Prefix: "a", ListVersions: true, MaxKeys: n + 1})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.Entries).To(HaveLen(n))
+		return versionIDs(res.Entries)
 	}
 	// listVersions is name's versions in rec, newest first, as an ordered
 	// listing with versions gives them, page after page.
@@ -347,7 +341,7 @@ var _ = Describe("the lifecycle bucket pass", func() {
 				st := stat(ctx, rec, "k")
 				Expect(st.Exists).To(BeTrue())
 				Expect(st.ETag).To(Equal(md5hex(data)))
-				Expect(st.Mtime).To(Equal(written.Add(offset)))
+				Expect(st.Mtime).To(BeTemporally("==", written.Add(offset)))
 				Expect(notes.NotifyCallCount()).To(BeZero())
 			},
 			Entry("with other data, at the time of the pass", "second", lcDay),
@@ -411,7 +405,7 @@ var _ = Describe("the lifecycle bucket pass", func() {
 				put(ctx, rec, "k", "stored", nil)
 				ci := meta.NewCompressionInfo()
 				ci.Type, ci.OrigSize = "zlib", 2000
-				c.Object(testDataPool, "", rec.Info.Bucket.Marker+"_k").Xattrs[meta.AttrCompression] = encode(ci)
+				c.Edit(testDataPool, "", rec.Info.Bucket.Marker+"_k", func(o *cephstate.Object) { o.Xattrs[meta.AttrCompression] = encode(ci) })
 				clk.Advance(lcDay)
 				pass(ctx)
 				Expect(stat(ctx, rec, "k").Exists).To(Equal(!removed))
@@ -525,19 +519,19 @@ var _ = Describe("the lifecycle bucket pass", func() {
 				defer close(done)
 				h.Pass(ctx)
 			}()
-			Eventually(decided).WithTimeout(5*time.Second).WithPolling(time.Millisecond).Should(ConsistOf("a/1", "a/2", "a/3"),
+			Eventually(decided).WithTimeout(soon).WithPolling(time.Millisecond).Should(ConsistOf("a/1", "a/2", "a/3"),
 				"the prefix map orders by prefix, not ID")
 			Consistently(decided).WithTimeout(50*time.Millisecond).WithPolling(time.Millisecond).Should(HaveLen(3),
 				"no b/ entry while an a/ entry runs")
 			close(release)
-			Eventually(done).WithTimeout(5 * time.Second).WithPolling(time.Millisecond).Should(BeClosed())
+			Eventually(done).WithTimeout(soon).WithPolling(time.Millisecond).Should(BeClosed())
 			Expect(decided()[3:]).To(ConsistOf("b/1", "b/2", "b/3"))
 			Expect(listed(ctx, rec)).To(BeEmpty())
 		})
 
 		DescribeTable("lists a rule in pages of 1000, waiting rgw_lc_thread_delay after each",
 			func(ctx SpecContext, objects, pages int) {
-				open(ctx, map[string]string{"rgw_lc_thread_delay": "7"})
+				open(ctx, map[string]string{"rgw_lc_thread_delay": "7", "rgw_lc_max_wp_worker": "16"})
 				var mu sync.Mutex
 				var waits []time.Duration
 				h.SetSleep(func(_ context.Context, d time.Duration) error {
@@ -547,9 +541,7 @@ var _ = Describe("the lifecycle bucket pass", func() {
 					return nil
 				})
 				rec, _ := create(ctx, "many", 0, lcAttr(expireRule("expire", "")))
-				for i := range objects {
-					put(ctx, rec, fmt.Sprintf("k%04d", i), "v", nil)
-				}
+				putVersions(ctx, rec, objects, func(i int) (string, string) { return fmt.Sprintf("k%04d", i), "v" })
 				clk.Advance(lcDay)
 				pass(ctx)
 				Expect(waits).To(Equal(slices.Repeat([]time.Duration{7 * time.Millisecond}, pages)))
@@ -595,21 +587,19 @@ var _ = Describe("the lifecycle bucket pass", func() {
 				defer close(done)
 				h.Pass(ctx)
 			}()
-			Eventually(running).WithTimeout(5 * time.Second).WithPolling(time.Millisecond).Should(Equal(2))
+			Eventually(running).WithTimeout(soon).WithPolling(time.Millisecond).Should(Equal(2))
 			Consistently(running).WithTimeout(50 * time.Millisecond).WithPolling(time.Millisecond).Should(Equal(2))
 			close(release)
-			Eventually(done).WithTimeout(5 * time.Second).WithPolling(time.Millisecond).Should(BeClosed())
+			Eventually(done).WithTimeout(soon).WithPolling(time.Millisecond).Should(BeClosed())
 			Expect(peak).To(Equal(2))
 			Expect(listed(ctx, rec)).To(BeEmpty())
 		})
 
 		DescribeTable("stops at the next page, leaving its objects",
 			func(ctx SpecContext, during func(ctx context.Context, key string), left int, want func(key string) rgwcls.LCEntry) {
-				open(ctx, map[string]string{"rgw_lc_max_wp_worker": "1"})
+				open(ctx, map[string]string{"rgw_lc_max_wp_worker": "16"})
 				rec, key := create(ctx, "many", 0, lcAttr(expireRule("expire", "")))
-				for i := range 1001 {
-					put(ctx, rec, fmt.Sprintf("k%04d", i), "v", nil)
-				}
+				putVersions(ctx, rec, 1001, func(i int) (string, string) { return fmt.Sprintf("k%04d", i), "v" })
 				clk.Advance(lcDay)
 				var once sync.Once
 				h.SetHook(func(ctx context.Context, at driver.LCStep, _ meta.ObjKey) {
@@ -627,7 +617,9 @@ var _ = Describe("the lifecycle bucket pass", func() {
 			},
 			Entry("once the claim is another worker's, recording nothing",
 				func(_ context.Context, key string) {
-					c.Object(rookLCPool, rookLCNS, lcShard).Omap[key] = encode(rgwcls.LCEntry{Bucket: key, StartTime: uint64(clk.Now().Unix()) + 1, Status: rgwcls.LCStatusProcessing}) //nolint:gosec // a time_t after the epoch
+					c.Edit(rookLCPool, rookLCNS, lcShard, func(o *cephstate.Object) {
+						o.Omap[key] = encode(rgwcls.LCEntry{Bucket: key, StartTime: uint64(clk.Now().Unix()) + 1, Status: rgwcls.LCStatusProcessing}) //nolint:gosec // a time_t after the epoch
+					})
 				},
 				1, // the first page's 1000 handed out before the check
 				func(key string) rgwcls.LCEntry {
@@ -648,11 +640,9 @@ var _ = Describe("the lifecycle bucket pass", func() {
 		)
 
 		It("ends a rule, not the bucket, at a later page that fails, as LCObjsLister does", func(ctx SpecContext) {
-			open(ctx, map[string]string{"rgw_override_bucket_index_max_shards": "1"})
+			open(ctx, map[string]string{"rgw_override_bucket_index_max_shards": "1", "rgw_lc_max_wp_worker": "16"})
 			rec, key := create(ctx, "many", 0, lcAttr(expireRule("a", "a/"), expireRule("b", "b/")))
-			for i := range 1001 {
-				put(ctx, rec, fmt.Sprintf("a/%04d", i), "v", nil)
-			}
+			putVersions(ctx, rec, 1001, func(i int) (string, string) { return fmt.Sprintf("a/%04d", i), "v" })
 			put(ctx, rec, "b/0", "v", nil)
 			Expect(rec.Info.Layout.Current.Layout.Normal.NumShards).To(BeEquivalentTo(1))
 			clk.Advance(lcDay)
@@ -671,9 +661,7 @@ var _ = Describe("the lifecycle bucket pass", func() {
 		It("ends the pass on a bucket gone during it and removes its entry, as for any stale entry", func(ctx SpecContext) {
 			open(ctx, map[string]string{"rgw_cache_enabled": "false"})
 			rec, key := create(ctx, "many", 0, lcAttr(expireRule("expire", "")))
-			for i := range 1001 {
-				put(ctx, rec, fmt.Sprintf("k%04d", i), "v", nil)
-			}
+			putVersions(ctx, rec, 1001, func(i int) (string, string) { return fmt.Sprintf("k%04d", i), "v" })
 			clk.Advance(lcDay)
 			var once sync.Once
 			h.SetHook(func(context.Context, driver.LCStep, meta.ObjKey) {
@@ -709,9 +697,7 @@ var _ = Describe("the lifecycle bucket pass", func() {
 		It("ends the pass on the later page's own stop, a bucket gone, over the change a removal found before it", func(ctx SpecContext) {
 			open(ctx, map[string]string{"rgw_lc_max_wp_worker": "1", "rgw_cache_enabled": "false", "rgw_lc_thread_delay": "1"})
 			rec, key := create(ctx, "many", 0, lcAttr(expireRule("expire", "")))
-			for i := range 1001 {
-				put(ctx, rec, fmt.Sprintf("k%04d", i), "v", nil)
-			}
+			putVersions(ctx, rec, 1001, func(i int) (string, string) { return fmt.Sprintf("k%04d", i), "v" })
 			clk.Advance(lcDay)
 			var mu sync.Mutex
 			changed := false
@@ -781,14 +767,12 @@ var _ = Describe("the lifecycle bucket pass", func() {
 
 		DescribeTable("reads the bucket's record again once a page and once a removal, past the metadata cache",
 			func(ctx SpecContext, cache string, want int) {
-				open(ctx, map[string]string{"rgw_cache_enabled": cache})
+				open(ctx, map[string]string{"rgw_cache_enabled": cache, "rgw_lc_max_wp_worker": "16"})
 				if cache == "true" {
 					driver.EnableCacheForTest(s)
 				}
 				rec, _ := create(ctx, "many", 0, lcAttr(expireRule("expire", "")))
-				for i := range 1001 {
-					put(ctx, rec, fmt.Sprintf("k%04d", i), "v", nil)
-				}
+				putVersions(ctx, rec, 1001, func(i int) (string, string) { return fmt.Sprintf("k%04d", i), "v" })
 				clk.Advance(lcDay)
 				settle(s)
 				c.ResetCounters()
@@ -1075,9 +1059,7 @@ var _ = Describe("the lifecycle bucket pass", func() {
 
 		It("keeps the delete marker a DELETE writes during the pass over the object that ended a page, which the next page lists ahead of the object", func(ctx SpecContext) {
 			rec, key = create(ctx, "converted", 0, lcAttr(lifecycle.Rule{ID: "markers", Status: "Enabled", DMExpiration: true}))
-			for i := range 1001 {
-				putVersion(ctx, rec, fmt.Sprintf("k%04d", i), "old")
-			}
+			putVersions(ctx, rec, 1001, func(i int) (string, string) { return fmt.Sprintf("k%04d", i), "old" })
 			setFlags(ctx, "converted", meta.BucketVersioned)
 			rec = reload(ctx, "converted")
 			// The walk's first page, as it lists it: the object it ends on is
@@ -1128,7 +1110,7 @@ var _ = Describe("the lifecycle bucket pass", func() {
 			shard := indexShardOID(rec, "k")
 			null, ok := c.InstanceEntry(rookIndexPool, "", shard, rgwcls.ObjKey{Name: "k"})
 			Expect(ok).To(BeTrue(), "the null version's instance entry")
-			c.Object(rookIndexPool, "", shard).Omap["k"] = encode(null)
+			c.PutEntry(rookIndexPool, "", shard, "k", null)
 			listed := versionIDs(listVersions(ctx, rec, "k"))
 			clk.Advance(lcDay)
 			var mu sync.Mutex
@@ -1154,9 +1136,8 @@ var _ = Describe("the lifecycle bucket pass", func() {
 			putVersion(ctx, reload(ctx, "many"), "k", "null")
 			clearFlags(ctx, "many", meta.BucketVersionsSuspended)
 			rec = reload(ctx, "many")
-			for i := range 999 {
-				putVersion(ctx, rec, "k", fmt.Sprintf("n%03d", i))
-			}
+			putVersions(ctx, rec, 998, func(i int) (string, string) { return "k", fmt.Sprintf("n%03d", i) })
+			putVersion(ctx, rec, "k", "n998")
 			setFlags(ctx, "many", meta.BucketVersionsSuspended)
 			rec = reload(ctx, "many")
 			listed := versionIDs(listVersions(ctx, rec, "k"))
@@ -1270,19 +1251,10 @@ var _ = Describe("the lifecycle bucket pass", func() {
 		})
 
 		It("removes a null delete marker that took a slow completion's pending op from the null entry it replaced, though its listing shows the OLH head's mtime", func(ctx SpecContext) {
-			ac = &aroundCluster{Cluster: c}
-			DeferCleanup(func() { ac.set(nil) })
 			open(ctx, map[string]string{"rgw_lc_max_wp_worker": "1"})
 			rec, _ := create(ctx, "markers", meta.BucketVersioned|meta.BucketVersionsSuspended,
 				lcAttr(lifecycle.Rule{ID: "markers", Status: "Enabled", DMExpiration: true}))
-			arrived, held := make(chan struct{}), make(chan struct{})
-			release := sync.OnceFunc(func() { close(held) })
-			DeferCleanup(release)
-			ac.set(onFirst("bucket_complete_op", func(send sendFunc) (uint64, error) {
-				close(arrived)
-				<-held
-				return send()
-			}))
+			slow := c.On(cephtap.Calls("bucket_complete_op")).Hold()
 			put := make(chan struct{})
 			putTime := clk.Now()
 			go func() {
@@ -1290,18 +1262,18 @@ var _ = Describe("the lifecycle bucket pass", func() {
 				defer close(put)
 				putVersion(ctx, rec, "k", "null")
 			}()
-			Eventually(arrived).WithTimeout(5 * time.Second).Should(BeClosed())
+			held := slow.Next(ctx)
 			clk.Advance(10 * time.Second)
 			m := del(ctx, rec, meta.ObjKey{Name: "k"})
-			release()
-			Eventually(put).WithTimeout(5 * time.Second).Should(BeClosed())
-			ac.set(nil)
+			held.Send()
+			Eventually(put).WithTimeout(soon).Should(BeClosed())
 			// A radosgw gateway's replay of the marker sets back the mtime its
 			// read found, the PUT's, where rgw-go's keeps the time its removal
 			// of the null data stamped (keepHeadMtime).
-			head := c.Object(testDataPool, "", rec.Info.Bucket.Marker+"_k")
-			Expect(head.Mtime).To(Equal(clk.Now()), "the removal's time")
-			head.Mtime = putTime
+			c.Edit(testDataPool, "", rec.Info.Bucket.Marker+"_k", func(head *cephstate.Object) {
+				Expect(head.Mtime).NotTo(BeTemporally("==", putTime), "the removal's time, which the OSD stamps")
+				head.Mtime = putTime
+			})
 			listed := versionOf(ctx, rec, "k", "DM")
 			st, err := s.StatObject(ctx, rec, meta.ObjKey{Name: "k", Instance: m.VersionID})
 			Expect(err).NotTo(HaveOccurred())
@@ -1470,8 +1442,8 @@ var _ = Describe("the lifecycle bucket pass", func() {
 					Bucket: rec.Info.Bucket, Key: v1.Key, ETag: md5hex("v1"), Size: 2, VersionID: v1.Key.Instance, Events: events,
 				}))
 			},
-			Entry("on Squid, ObjectExpirationNoncurrent alone", denc.Squid, []lifecycle.Event{"s3:ObjectLifecycle:Expiration:NonCurrent"}),
-			Entry("on Tentacle, LifecycleExpirationDelete with it", denc.Tentacle,
+			Entry("on Squid, ObjectExpirationNoncurrent alone", cephtest.On(denc.Squid), denc.Squid, []lifecycle.Event{"s3:ObjectLifecycle:Expiration:NonCurrent"}),
+			Entry("on Tentacle, LifecycleExpirationDelete with it", cephtest.On(denc.Tentacle), denc.Tentacle,
 				[]lifecycle.Event{"s3:LifecycleExpiration:Delete", "s3:ObjectLifecycle:Expiration:NonCurrent"}),
 		)
 
@@ -1518,14 +1490,15 @@ var _ = Describe("the lifecycle bucket pass", func() {
 		// differences entry records.
 		DescribeTable("gives a refused expiry's relist its own bound once the pass's stop time has passed",
 			func(ctx SpecContext, foreign, links int, want types.GomegaMatcher) {
-				ac = &aroundCluster{Cluster: c}
 				open(ctx, map[string]string{"rgw_lc_max_wp_worker": "1"})
 				driver.SetCondSleepForTest(s, func(context.Context, time.Duration) error { return nil })
+				// A busy cluster can take the cap's 32 s over the tries.
+				driver.SetRelistCapForTest(s, driver.RelistBackstop)
 				rec, _ := versioned(ctx, 0, noncurrentRule("0"), "v1", "v2")
 				v1 := versionOf(ctx, rec, "k", "v1")
 				clk.Advance(lcDay)
 				var mu sync.Mutex
-				passed, refused, relinks := false, false, 0
+				passed, relinks := false, 0
 				h.SetHook(func(_ context.Context, step driver.LCStep, _ meta.ObjKey) {
 					mu.Lock()
 					defer mu.Unlock()
@@ -1534,33 +1507,22 @@ var _ = Describe("the lifecycle bucket pass", func() {
 						passed = true
 					}
 				})
-				ac.set(func(w *radosclient.WriteOp, send sendFunc) (uint64, error) {
-					defer GinkgoRecover()
-					steps := w.Steps()
-					relink := callsMethod(steps, "bucket_link_olh") && slices.ContainsFunc(steps, func(st radosclient.Step) bool {
-						return comparesEntry(st)
-					})
+				c.On(cephtap.Calls("bucket_unlink_instance")).After(func(context.Context, cephtap.Op) {
+					st, err := s.ReadOLHHeadForTest(ctx, rec, v1.Key)
+					Expect(err).NotTo(HaveOccurred())
+					policy := encode(acl.DefaultPolicy(meta.UserOwner(meta.UserID{ID: "carol"}), "Carol"))
+					Expect(s.SetObjectAttrs(ctx, st, map[string][]byte{meta.AttrACL: policy}, nil)).To(Succeed())
+				}).Send()
+				// The relist's links, which compare the version's entry.
+				c.Before(func(context.Context, cephtap.Op) {
 					mu.Lock()
-					unlink := !refused && callsMethod(steps, "bucket_unlink_instance")
-					refused = refused || unlink
-					if relink {
-						relinks++
-					}
+					relinks++
 					n := relinks
 					mu.Unlock()
-					switch {
-					case unlink:
-						ver, err := send()
-						st, rerr := s.ReadOLHHeadForTest(ctx, rec, v1.Key)
-						Expect(rerr).NotTo(HaveOccurred())
-						policy := encode(acl.DefaultPolicy(meta.UserOwner(meta.UserID{ID: "carol"}), "Carol"))
-						Expect(s.SetObjectAttrs(ctx, st, map[string][]byte{meta.AttrACL: policy}, nil)).To(Succeed())
-						return ver, err
-					case relink && n <= foreign:
+					if n <= foreign {
 						putVersion(ctx, rec, "k", fmt.Sprintf("w%03d", n))
 					}
-					return send()
-				})
+				}, cephtap.Calls("bucket_link_olh"), func(o cephtap.Op) bool { return slices.ContainsFunc(o.Steps(), comparesEntry) })
 				pass(ctx)
 				mu.Lock()
 				crossed, sent := passed, relinks
@@ -1582,43 +1544,33 @@ var _ = Describe("the lifecycle bucket pass", func() {
 		// refused its removal recorded it, and the first pass after the record
 		// settles lists it again before its rules, which then expire it.
 		It("lists again, once its record settles, a version a refused expiry's relist left unlisted, and expires it", func(ctx SpecContext) {
-			ac = &aroundCluster{Cluster: c}
 			open(ctx, map[string]string{"rgw_lc_max_wp_worker": "1"})
 			driver.SetCondSleepForTest(s, func(context.Context, time.Duration) error { return nil })
+			// Its cap leaves v1 unlisted as its try bound does, and sooner.
+			driver.SetRelistCapForTest(s, time.Second)
 			rec, key := versioned(ctx, 0, noncurrentRule("0"), "v1", "v2")
 			v1 := versionOf(ctx, rec, "k", "v1")
 			clk.Advance(lcDay)
 			var mu sync.Mutex
-			refused, relinks := false, 0
-			ac.set(func(w *radosclient.WriteOp, send sendFunc) (uint64, error) {
-				defer GinkgoRecover()
-				steps := w.Steps()
-				relink := callsMethod(steps, "bucket_link_olh") && slices.ContainsFunc(steps, func(st radosclient.Step) bool {
-					return comparesEntry(st)
-				})
+			relinks := 0
+			c.On(cephtap.Calls("bucket_unlink_instance")).After(func(context.Context, cephtap.Op) {
+				st, err := s.ReadOLHHeadForTest(ctx, rec, v1.Key)
+				Expect(err).NotTo(HaveOccurred())
+				policy := encode(acl.DefaultPolicy(meta.UserOwner(meta.UserID{ID: "carol"}), "Carol"))
+				Expect(s.SetObjectAttrs(ctx, st, map[string][]byte{meta.AttrACL: policy}, nil)).To(Succeed())
+			}).Send()
+			// The relist's links, which compare the version's entry.
+			quiet := c.Before(func(context.Context, cephtap.Op) {
 				mu.Lock()
-				unlink := !refused && callsMethod(steps, "bucket_unlink_instance")
-				refused = refused || unlink
-				if relink {
-					relinks++
-				}
+				relinks++
 				n := relinks
 				mu.Unlock()
-				switch {
-				case unlink:
-					ver, err := send()
-					st, rerr := s.ReadOLHHeadForTest(ctx, rec, v1.Key)
-					Expect(rerr).NotTo(HaveOccurred())
-					policy := encode(acl.DefaultPolicy(meta.UserOwner(meta.UserID{ID: "carol"}), "Carol"))
-					Expect(s.SetObjectAttrs(ctx, st, map[string][]byte{meta.AttrACL: policy}, nil)).To(Succeed())
-					return ver, err
-				case relink && n <= 2*driver.OLHAttempts:
+				if n <= 2*driver.OLHAttempts {
 					putVersion(ctx, rec, "k", fmt.Sprintf("w%03d", n))
 				}
-				return send()
-			})
+			}, cephtap.Calls("bucket_link_olh"), func(o cephtap.Op) bool { return slices.ContainsFunc(o.Steps(), comparesEntry) })
 			pass(ctx)
-			ac.set(nil)
+			quiet()
 			Expect(versions(ctx, rec, "k")).NotTo(ContainElement("v1"), "the relist's bound left v1 unlisted")
 			st, err := s.StatObject(ctx, rec, v1.Key)
 			Expect(err).NotTo(HaveOccurred())
@@ -1653,33 +1605,20 @@ var _ = Describe("the lifecycle bucket pass", func() {
 		// fences and cancels the stale DEL, lists v1 again before its rules,
 		// which then expire it.
 		It("lists again, once its record settles, a version a refused expiry's relist gave way to a stopped removal of, and expires it", func(ctx SpecContext) {
-			ac = &aroundCluster{Cluster: c}
+			clk = &specClock{t: time.Now()} // the class stamps the stopped remover's prepare with the OSD's clock
 			open(ctx, map[string]string{"rgw_lc_max_wp_worker": "1"})
 			driver.SetCondSleepForTest(s, func(context.Context, time.Duration) error { return nil })
 			rec, key := versioned(ctx, 0, noncurrentRule("0"), "v1", "v2")
 			v1 := versionOf(ctx, rec, "k", "v1")
 			clk.Advance(lcDay)
-			var mu sync.Mutex
-			refused := false
-			ac.set(func(w *radosclient.WriteOp, send sendFunc) (uint64, error) {
-				defer GinkgoRecover()
-				mu.Lock()
-				first := !refused && callsMethod(w.Steps(), "bucket_unlink_instance")
-				refused = refused || first
-				mu.Unlock()
-				if !first {
-					return send()
-				}
-				ver, err := send()
-				st, rerr := s.ReadOLHHeadForTest(ctx, rec, v1.Key)
-				Expect(rerr).NotTo(HaveOccurred())
+			c.On(cephtap.Calls("bucket_unlink_instance")).After(func(context.Context, cephtap.Op) {
+				st, err := s.ReadOLHHeadForTest(ctx, rec, v1.Key)
+				Expect(err).NotTo(HaveOccurred())
 				policy := encode(acl.DefaultPolicy(meta.UserOwner(meta.UserID{ID: "carol"}), "Carol"))
 				Expect(s.SetObjectAttrs(ctx, st, map[string][]byte{meta.AttrACL: policy}, nil)).To(Succeed())
 				Expect(s.NewIndexOpForTest(rec, v1.Key, "stopped-v1").Prepare(ctx, rgwcls.OpDel)).To(Succeed(), "the stopped remover's prepare")
-				return ver, err
-			})
+			}).Send()
 			pass(ctx)
-			ac.set(nil)
 			Expect(versions(ctx, rec, "k")).NotTo(ContainElement("v1"), "the relist gave way, leaving v1 unlisted")
 			st, err := s.StatObject(ctx, rec, v1.Key)
 			Expect(err).NotTo(HaveOccurred())
@@ -1785,25 +1724,16 @@ var _ = Describe("the lifecycle bucket pass", func() {
 		)
 
 		It("keeps a noncurrent version whose retention lands between its unlink and its removal, listed again at its own epoch, until the retention lapses", func(ctx SpecContext) {
-			ac = &aroundCluster{Cluster: c}
-			hooks := &writeHooks{}
-			ac.set(hooks.around)
-			DeferCleanup(func() { ac.set(nil) })
 			open(ctx, map[string]string{"rgw_lc_max_wp_worker": "1"})
 			rec, key := versioned(ctx, meta.BucketObjLockEnabled, noncurrentRule("0"), "v1", "v2")
 			v1 := versionOf(ctx, rec, "k", "v1")
 			clk.Advance(lcDay)
 			until := clk.Now().Add(lcDay + lcDay/2)
-			hooks.add(&writeHook{
-				match: func(w *radosclient.WriteOp) bool { return callsMethod(w.Steps(), "bucket_unlink_instance") },
-				n:     1,
-				fn: func() {
-					defer GinkgoRecover()
-					st, err := s.StatObject(ctx, rec, v1.Key)
-					Expect(err).NotTo(HaveOccurred())
-					Expect(s.SetObjectAttrs(ctx, st, retention(until), nil)).To(Succeed())
-				},
-			})
+			c.On(cephtap.Calls("bucket_unlink_instance")).After(func(context.Context, cephtap.Op) {
+				st, err := s.StatObject(ctx, rec, v1.Key)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(s.SetObjectAttrs(ctx, st, retention(until), nil)).To(Succeed())
+			}).Send()
 			pass(ctx)
 			Expect(versions(ctx, rec, "k")).To(Equal([]string{"v2*", "v1"}))
 			again := versionOf(ctx, rec, "k", "v1")
@@ -1827,55 +1757,32 @@ var _ = Describe("the lifecycle bucket pass", func() {
 		})
 
 		It("removes every expired version of a key of more than one page, handing each out once", func(ctx SpecContext) {
-			ac = &aroundCluster{Cluster: c}
-			hooks := &writeHooks{}
-			ac.set(hooks.around)
-			DeferCleanup(func() { ac.set(nil) })
-			open(ctx, map[string]string{"rgw_lc_max_wp_worker": "1"})
-			rule := noncurrentRule("0")
-			rule.Filter.Prefix = "k"
-			rec, key := create(ctx, "many", meta.BucketVersioned, lcAttr(rule))
-			for i := range 1500 {
-				putVersion(ctx, rec, "k", fmt.Sprintf("v%04d", i))
+			open(ctx, map[string]string{"rgw_lc_max_wp_worker": "1", "rgw_override_bucket_index_max_shards": "1"})
+			rec, key := create(ctx, "many", meta.BucketVersioned, lcAttr(noncurrentRule("0")))
+			for i := range 15 {
+				putVersion(ctx, rec, "k", fmt.Sprintf("v%02d", i))
 			}
-			listed := versionIDs(listVersions(ctx, rec, "k"))
-			Expect(listed).To(HaveLen(1500))
-			// The removal of the first page's last version answers its DEL
-			// completion at once and lands it only once its next page is
+			ahead := fillPage(ctx, rec, 990)
+			listed := slices.Concat(ahead, versionIDs(listVersions(ctx, rec, "k")))
+			Expect(listed).To(HaveLen(1005), "k's current version and nine more on the first page, five on the second")
+			// The DEL completion of the first page's last version times out, which
+			// its removal goes on after, and lands only once the next page is
 			// chosen, as another gateway's completion that has not reached the
 			// shard looks to rgw-go: until then the version's instance entry
-			// outlasts its list entry. The completion lands before that page
-			// is listed.
+			// outlasts its list entry. The completion lands before that page is
+			// listed.
 			last := strings.TrimPrefix(listed[999], "k@")
-			var send sendFunc
-			arrived := make(chan struct{})
-			hooks.add(&writeHook{
-				match: func(w *radosclient.WriteOp) bool {
-					for _, st := range w.Steps() {
-						if x, ok := st.(*radosclient.ExecStep); ok && x.Method == "bucket_complete_op" {
-							co := rgwcls.DecodeCompleteOp(denc.NewDecoder(x.In))
-							return co.Op == rgwcls.OpDel && co.Key.Instance == last
-						}
-					}
+			late := c.On(cephtap.Step(func(x *radosclient.ExecStep) bool {
+				if x.Method != "bucket_complete_op" {
 					return false
-				},
-				n: 1, late: func(sf sendFunc) {
-					send = sf
-					close(arrived)
-				},
-			})
-			// land waits for the completion to arrive, which one sent unawaited
-			// does from the completion manager's goroutine.
-			land := sync.OnceValue(func() error {
-				select {
-				case <-arrived:
-				case <-time.After(5 * time.Second):
-					return errors.New("the held DEL completion never came")
 				}
-				_, err := send()
+				co := rgwcls.DecodeCompleteOp(denc.NewDecoder(x.In))
+				return co.Op == rgwcls.OpDel && co.Key.Instance == last
+			})).SendLate()
+			land := sync.OnceValue(func() error {
+				_, err := late.Send(ctx)
 				return err
 			})
-			DeferCleanup(land)
 			clk.Advance(lcDay)
 			var mu sync.Mutex
 			var handed []string
@@ -1894,12 +1801,12 @@ var _ = Describe("the lifecycle bucket pass", func() {
 				}
 			})
 			pass(ctx)
-			Expect(drained).To(Equal([]int{999}), "the first page's work done before its next page is chosen: every noncurrent version removed")
+			Expect(drained).To(Equal([]int{9}), "the first page's work done before its next page is chosen: every noncurrent version removed")
 			Expect(handed).To(Equal(listed), "every version once, in the listing's order")
-			Expect(versions(ctx, rec, "k")).To(Equal([]string{"v1499*"}), "none of the second page's versions skipped")
-			Expect(notes.NotifyCallCount()).To(Equal(1499))
+			Expect(versions(ctx, rec, "k")).To(Equal([]string{"v14*"}), "none of the second page's versions skipped")
+			Expect(notes.NotifyCallCount()).To(Equal(14))
 			Expect(lcEntries(c)).To(HaveKeyWithValue(key, completed(key)))
-		})
+		}, SpecTimeout(time.Minute)) // a pager that does not wait for its page's work lists the key for ever
 
 		It("counts no null delete marker the pass wrote toward NewerNoncurrentVersions when it lists the marker's key again", func(ctx SpecContext) {
 			open(ctx, map[string]string{"rgw_lc_max_wp_worker": "1", "rgw_override_bucket_index_max_shards": "1"})
@@ -1914,9 +1821,7 @@ var _ = Describe("the lifecycle bucket pass", func() {
 			clk.Advance(2 * lcDay)
 			// 999 young objects ahead of k, so that k's null version, which
 			// the null delete marker replaces, ends the first page.
-			for i := range 999 {
-				putVersion(ctx, rec, fmt.Sprintf("a%03d", i), "young")
-			}
+			fillPage(ctx, rec, 999)
 			first, err := s.ListObjects(ctx, rec, op.ListObjectsParams{AllowUnordered: true, ListVersions: true, MaxKeys: 1000})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(versionIDs(first.Entries[999:])).To(Equal([]string{"k@null"}), "the null version ends the first page")
@@ -1927,21 +1832,21 @@ var _ = Describe("the lifecycle bucket pass", func() {
 		})
 
 		It("lists a key again from its first version once a page's work removed every version of it the page handed out", func(ctx SpecContext) {
-			open(ctx, map[string]string{"rgw_lc_max_wp_worker": "1"})
+			open(ctx, map[string]string{"rgw_lc_max_wp_worker": "1", "rgw_override_bucket_index_max_shards": "1"})
 			rule := noncurrentRule("")
-			rule.Filter.Prefix = "k"
 			rule.Expiration = lifecycle.Expiration{Days: "1"}
 			rec, key := create(ctx, "gone", meta.BucketVersioned, lcAttr(rule))
-			for i := range 1500 {
-				putVersion(ctx, rec, "k", fmt.Sprintf("v%04d", i))
+			for i := range 14 {
+				putVersion(ctx, rec, "k", fmt.Sprintf("v%02d", i))
 			}
 			setFlags(ctx, "gone", meta.BucketVersionsSuspended)
 			rec = reload(ctx, "gone")
 			putVersion(ctx, rec, "k", "null")
-			listed := versionIDs(listVersions(ctx, rec, "k"))
-			Expect(listed).To(HaveLen(1501))
-			Expect(listed[0]).To(Equal("k@null"), "the null version current, which the null delete marker replaces")
 			clk.Advance(2 * lcDay)
+			ahead := fillPage(ctx, rec, 990) // younger than the rule's day
+			listed := slices.Concat(ahead, versionIDs(listVersions(ctx, rec, "k")))
+			Expect(listed).To(HaveLen(1005), "ten of k's versions on the first page, five on the second")
+			Expect(listed[990]).To(Equal("k@null"), "the null version current, which the null delete marker replaces")
 			var mu sync.Mutex
 			var handed []string
 			h.SetHook(func(_ context.Context, step driver.LCStep, k meta.ObjKey) {
@@ -1954,7 +1859,7 @@ var _ = Describe("the lifecycle bucket pass", func() {
 			pass(ctx)
 			Expect(handed).To(Equal(listed), "every version once, in the listing's order")
 			Expect(versions(ctx, rec, "k")).To(Equal([]string{"DM@null*"}), "none of the versions past the first page skipped")
-			Expect(notes.NotifyCallCount()).To(Equal(1501))
+			Expect(notes.NotifyCallCount()).To(Equal(15))
 			Expect(lcEntries(c)).To(HaveKeyWithValue(key, completed(key)))
 		})
 
@@ -1966,12 +1871,8 @@ var _ = Describe("the lifecycle bucket pass", func() {
 			// Newest first: the current version, 1998 versions the size filter
 			// keeps, then 1002 it expires. The second page ends on the first of
 			// those, the third holds a thousand more, and the fourth the last.
-			for range 1002 {
-				putVersion(ctx, rec, "k", "rr")
-			}
-			for range 1998 {
-				putVersion(ctx, rec, "k", "k")
-			}
+			putVersions(ctx, rec, 1002, func(int) (string, string) { return "k", "rr" })
+			putVersions(ctx, rec, 1998, func(int) (string, string) { return "k", "k" })
 			putVersion(ctx, rec, "k", "current")
 			listed := versionIDs(listVersions(ctx, rec, "k"))
 			Expect(listed).To(HaveLen(3001))
@@ -2079,22 +1980,12 @@ var _ = Describe("the lifecycle bucket pass", func() {
 		}
 
 		It("claims a bucket ever versioned, its noncurrent rules too, and one with a transition rule, and leaves a cloud tier's to radosgw's worker, which claims it where rgw-go left the head", func(ctx SpecContext) {
+			clk.Advance(time.Since(clk.Now()) - lcDay) // the pass is at the time radosgw's clock has
 			logged := day(ctx)
 			for key, reason := range reasons {
 				Expect(logged).To(ContainSubstring(fmt.Sprintf(`"bucket":%q,"reason":%q`, key, reason)))
 			}
-			s2, err := driver.Open(ctx, driver.LCClientForTest(c, "client.2"), conf(map[string]string{"rgw_lc_debug_interval": "10", "rgw_lc_max_objs": "1"}), driver.Options{})
-			Expect(err).NotTo(HaveOccurred())
-			DeferCleanup(s2.Close)
-			var byRadosgw []string
-			s2.RadosgwShardPassForTest(ctx, clk.Now, 0, 0, func(key string) error {
-				byRadosgw = append(byRadosgw, key)
-				return nil
-			})
-			Expect(byRadosgw).To(Equal(refused), "radosgw's walk from the head rgw-go left at the first of them, the others done today")
-			for _, key := range refused {
-				Expect(lcEntries(c)).To(HaveKeyWithValue(key, completed(key)))
-			}
+			Expect(radosgwLCPass(ctx, c)).To(Equal(refused), "radosgw's walk from the head rgw-go left at the first of them, the others done today")
 		})
 
 		It("leaves them unprocessed in an rgw-go-only zone, and processes every other bucket of their shard on every pass", func(ctx SpecContext) {
@@ -2216,7 +2107,7 @@ var _ = Describe("the lifecycle bucket pass", func() {
 			mOID := metaOID(rec, "k", up.ID)
 			head := rec.Info.Bucket.Marker + "_k"
 			armed := false
-			c.BeforeWrite(extraPoolName, "", mOID, func(*fakerados.Object) {
+			c.BeforeWrite(extraPoolName, "", mOID, func(*cephstate.Object) {
 				if !armed && c.Object(testDataPool, "", head) != nil {
 					armed = true
 					c.FailNextWrite(extraPoolName, "", mOID, syscall.EIO)
@@ -2305,26 +2196,5 @@ var _ = Describe("the lifecycle bucket pass", func() {
 			pass(ctx)
 			Expect(uploaded(ctx, up)).To(BeFalse())
 		})
-	})
-})
-
-var _ = Describe("the lifecycle pager's lister states", func() {
-	entry := func(name, instance string, epoch uint64, marker, latest bool) op.ObjectEntry {
-		return op.ObjectEntry{Key: meta.ObjKey{Name: name, Instance: instance}, VersionedEpoch: epoch, DeleteMarker: marker, IsLatest: latest}
-	}
-
-	It("gives an entry the next entry of the page as listed, a dropped one included, so a current delete marker an older version follows has a next of its name", func() {
-		marker := entry("k", "dm", 3, true, true)
-		page := []op.ObjectEntry{marker, entry("k", "", 1, false, false), entry("z", "", 0, false, true)}
-		states := driver.LCStatesForTest(page, []op.ObjectEntry{marker, page[2]}, []int{0, 2}, false)
-		Expect(states[0].HasNext).To(BeTrue())
-		Expect(states[0].Next).To(Equal("k"), "the null version fresh dropped")
-		Expect(states[1].HasNext).To(BeFalse(), "the last entry of a page no other follows")
-	})
-
-	It("counts toward Earlier the kept entries alone, which the walk hands out once each", func() {
-		page := []op.ObjectEntry{entry("k", "v3", 3, false, true), entry("k", "v2", 2, false, false), entry("k", "v1", 1, false, false)}
-		states := driver.LCStatesForTest(page, page[2:], []int{2}, false)
-		Expect(states[0].Earlier).To(BeZero(), "v3 and v2, handed out on an earlier page, counted there")
 	})
 })

@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -17,16 +19,18 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/tags"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // The lifecycle headers of a copy and of a completion name the object the
 // response describes by its tags and its size before compression, which the
 // store reports in the result; a ListParts names its upload's initiation.
-var _ = Describe("what the stores report for the lifecycle headers", func() {
+var _ = Describe("what the stores report for the lifecycle headers", cephtest.CheckCluster, func() {
 	const tagged = "key1=tag1&key5=tag5\x00"
 	var (
-		c     *fakerados.Cluster
+		c     *site
 		s     *driver.Store
 		rec   *op.BucketRecord
 		clock *specClock
@@ -36,9 +40,8 @@ var _ = Describe("what the stores report for the lifecycle headers", func() {
 	BeforeEach(func(ctx SpecContext) {
 		start = time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)
 		clock = &specClock{t: start}
-		c = newPutCluster()
-		c.SetClock(clock.Now)
-		s = openPutStore(ctx, c, denc.Squid, nil, start)
+		c = newPutSite(ctx)
+		s = openPutStore(ctx, c, cephlink.Release(), nil, start)
 		driver.SetClock(s, clock.Now)
 		rec = testBucket(putBucketID, 11)
 		seedShards(c, rec)
@@ -146,19 +149,20 @@ var _ = Describe("what the stores report for the lifecycle headers", func() {
 			up := create(ctx)
 			prefix := "k." + up.ID
 			target := meta.Obj{Bucket: rec.Info.Bucket, Key: key}
-			mObj := c.Object(extraPoolName, "", metaOID(rec, "k", up.ID))
+			infos := map[string][]byte{}
 			var parts []op.CompletePart
 			for n := uint32(1); n <= 2; n++ {
 				m := meta.NewPartManifest(target, rec.Info.PlacementRule, rule, prefix, n, 4<<20)
 				m.SetObjSize(3 << 20)
 				etag := md5hex("compressed" + strconv.Itoa(int(n)))
-				mObj.Omap[meta.MultipartPartKey(n)] = encode(meta.UploadPartInfo{
+				infos[meta.MultipartPartKey(n)] = encode(meta.UploadPartInfo{
 					Num: n, Size: 3 << 20, AccountedSize: 5 << 20, ETag: etag, Modified: start, Manifest: m,
 					Compression: meta.CompressionInfo{Type: "zlib", OrigSize: 5 << 20, Blocks: []meta.CompressionBlock{{Len: 3 << 20}}},
 				})
 				c.Put(testDataPool, "", partHeadOID(prefix, int(n)), bytes.Repeat([]byte("c"), 3<<20))
 				parts = append(parts, op.CompletePart{Number: int(n), ETag: `"` + etag + `"`})
 			}
+			c.Edit(extraPoolName, "", metaOID(rec, "k", up.ID), func(o *cephstate.Object) { maps.Copy(o.Omap, infos) })
 			return up, parts
 		}
 		// leaveMeta completes up with the meta object's removal failing, so
@@ -167,7 +171,7 @@ var _ = Describe("what the stores report for the lifecycle headers", func() {
 			GinkgoHelper()
 			mOID := metaOID(rec, "k", up.ID)
 			armed := false
-			c.BeforeWrite(extraPoolName, "", mOID, func(*fakerados.Object) {
+			c.BeforeWrite(extraPoolName, "", mOID, func(*cephstate.Object) {
 				if !armed && c.Object(testDataPool, "", putBucketID+"_k") != nil {
 					armed = true
 					c.FailNextWrite(extraPoolName, "", mOID, syscall.EIO)
@@ -226,9 +230,7 @@ var _ = Describe("what the stores report for the lifecycle headers", func() {
 		It("reports the head a completion that a gateway without the record left finishes", func(ctx SpecContext) {
 			up, parts := compressed(ctx)
 			first := leaveMeta(ctx, up, parts)
-			obj := c.Object(extraPoolName, "", metaOID(rec, "k", up.ID))
-			delete(obj.Xattrs, "user.rgw.mp_completion_tag")
-			delete(obj.Xattrs, "user.rgw.mp_completion_instance")
+			forget(c, metaOID(rec, "k", up.ID))
 			retried, err := s.Complete(ctx, up, parts)
 			Expect(err).NotTo(HaveOccurred())
 			settle(s)
@@ -239,7 +241,7 @@ var _ = Describe("what the stores report for the lifecycle headers", func() {
 	})
 
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Describe("UploadInitiated on "+rel.String(), func() {
+		Describe("UploadInitiated on "+rel.String(), cephtest.On(rel), func() {
 			BeforeEach(func(ctx SpecContext) {
 				s = openPutStore(ctx, c, rel, nil, start)
 				driver.SetClock(s, clock.Now)
@@ -261,7 +263,8 @@ var _ = Describe("what the stores report for the lifecycle headers", func() {
 				settle(s)
 				got, err := s.GetUpload(ctx, rec, key, up.ID)
 				Expect(err).NotTo(HaveOccurred())
-				Expect(got.Initiated).To(BeTemporally("==", start.Add(time.Hour)), "the part moved the meta object's mtime")
+				Expect(got.Initiated).To(BeTemporally("==", c.Object(extraPoolName, "", metaOID(rec, "k", up.ID)).Mtime))
+				Expect(got.Initiated).NotTo(BeTemporally("==", start), "the part moved the meta object's mtime")
 				initiated, err := s.UploadInitiated(ctx, got)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(initiated).To(BeTemporally("==", start), "the entry CreateUpload wrote")
