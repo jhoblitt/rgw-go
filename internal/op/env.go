@@ -1,6 +1,7 @@
 package op
 
 import (
+	"context"
 	"time"
 
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
@@ -27,6 +28,9 @@ type Env struct {
 	Authz       Authorizer
 	Conf        *cephconf.Options
 	Metrics     Metrics
+	// FormShare is the share of the memory budget that a POST object's form
+	// takes, until ctx ends; nil bounds none.
+	FormShare func(ctx context.Context) MemoryShare
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
 	// HostID is radosgw's host_id, rendered in error documents.
@@ -42,6 +46,14 @@ func (e *Env) Clock() time.Time {
 		return e.Now()
 	}
 	return time.Now()
+}
+
+// MemoryShare is what one request has of the gateway's memory budget.
+type MemoryShare interface {
+	// Hold makes the share n bytes. The first waits for room a while, as a
+	// transfer's first buffer does; one that grows a share later does not wait.
+	// Without room it is ErrSlowDown, and the share stays what it was.
+	Hold(ctx context.Context, n int64) error
 }
 
 //counterfeiter:generate . Metrics

@@ -203,10 +203,10 @@ func (c *radosCollector) Collect(ch chan<- prometheus.Metric) {
 
 var (
 	budgetBytes = prometheus.NewDesc("rgw_go_memory_budget_bytes",
-		"The memory budget every buffer of object data draws on (total), and the most of it the buffers a request keeps for its whole transfer (hold) and prefetched heads (prefetch) may take.",
+		"The memory budget every buffer of object data draws on (total), and the most of it the buffers a request keeps for its whole transfer (hold), prefetched heads (prefetch) and, out of the prefetch room, the forms of POST objects (form) may take.",
 		[]string{"class"}, nil)
 	budgetHeld = prometheus.NewDesc("rgw_go_memory_budget_held_bytes",
-		"Bytes of the memory budget held, by class: transfer buffers (piece), buffers kept for a whole transfer (hold) and prefetched heads (prefetch).",
+		"Bytes of the memory budget held, by class: transfer buffers (piece), buffers kept for a whole transfer (hold), prefetched heads (prefetch) and the forms of POST objects (form).",
 		[]string{"class"}, nil)
 	budgetWaiting = prometheus.NewDesc("rgw_go_memory_budget_waiting",
 		"Draws on the memory budget waiting for room now, by class.",
@@ -218,7 +218,7 @@ var (
 		"Time the draws rgw_go_memory_budget_waits_total counts waited, by class.",
 		[]string{"class"}, nil)
 	budgetSlowdowns = prometheus.NewDesc("rgw_go_memory_budget_slowdowns_total",
-		"First draws of a request on the memory budget that waited out their deadline and were answered 503 SlowDown, by class.",
+		"First draws of a request on the memory budget that waited out their deadline and were answered 503 SlowDown, by class, and the forms so answered because they found no room to grow.",
 		[]string{"class"}, nil)
 	budgetPrefetchSkipped = prometheus.NewDesc("rgw_go_memory_budget_prefetch_skipped_total",
 		"Head prefetches refused, a GET's, a copy source's or a versioned key's followed head, because the memory budget's prefetch room was spent or another draw was waiting; the head's bytes are then read with the data.",
@@ -263,17 +263,23 @@ func (c *budgetCollector) Collect(ch chan<- prometheus.Metric) {
 	gauge(budgetBytes, st.Size, "total")
 	gauge(budgetBytes, st.HoldCap, "hold")
 	gauge(budgetBytes, st.PrefetchCap, "prefetch")
+	gauge(budgetBytes, st.FormCap, "form")
 	gauge(budgetHeld, st.PieceHeld, "piece")
 	gauge(budgetHeld, st.HoldHeld, "hold")
 	gauge(budgetHeld, st.PrefetchHeld, "prefetch")
+	gauge(budgetHeld, st.FormHeld, "form")
 	gauge(budgetWaiting, st.PieceWaiting, "piece")
 	gauge(budgetWaiting, st.HoldWaiting, "hold")
+	gauge(budgetWaiting, st.FormWaiting, "form")
 	counter(budgetWaits, float64(st.PieceWaits), "piece")
 	counter(budgetWaits, float64(st.HoldWaits), "hold")
+	counter(budgetWaits, float64(st.FormWaits), "form")
 	counter(budgetWaited, st.PieceWaited.Seconds(), "piece")
 	counter(budgetWaited, st.HoldWaited.Seconds(), "hold")
+	counter(budgetWaited, st.FormWaited.Seconds(), "form")
 	counter(budgetSlowdowns, float64(st.PieceSlowdowns), "piece")
 	counter(budgetSlowdowns, float64(st.HoldSlowdowns), "hold")
+	counter(budgetSlowdowns, float64(st.FormSlowdowns), "form")
 	ch <- prometheus.MustNewConstMetric(budgetPrefetchSkipped, prometheus.CounterValue, float64(st.PrefetchSkipped))
 	ch <- prometheus.MustNewConstMetric(budgetFreeList, prometheus.GaugeValue, float64(st.FreeListIdle))
 }

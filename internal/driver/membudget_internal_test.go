@@ -54,7 +54,7 @@ var _ = Describe("the memory budget", func() {
 	waiting := func() int {
 		b.mu.Lock()
 		defer b.mu.Unlock()
-		return len(b.continuing) + len(b.starting) + len(b.holds)
+		return len(b.continuing) + len(b.starting) + len(b.holds) + len(b.forms)
 	}
 	take := func(ctx context.Context, c memClass, starting bool, n uint64) int64 {
 		GinkgoHelper()
@@ -156,6 +156,110 @@ var _ = Describe("the memory budget", func() {
 		_, ok := b.tryPrefetch(1)
 		Expect(ok).To(BeFalse(), "room for the prefetch, but a piece waits")
 		Expect(b.stats().PrefetchSkipped).To(BeEquivalentTo(1))
+	})
+
+	Context("a form's share", func() {
+		// A 32-byte budget: prefetches take at most 8, and forms 4 of those.
+		BeforeEach(func() { b = newMemBudget(32, 0) })
+		stats := func() MemoryBudgetStats { return (&Store{mem: b, bufs: newBufLists(b.size)}).MemoryBudgetStats() }
+		form := func(ctx context.Context) op.MemoryShare { return (&Store{mem: b}).FormShare(ctx) }
+
+		It("grows and shrinks while there is room, and is refused what there is none for", func(ctx SpecContext) {
+			f := form(ctx)
+			for _, n := range []int64{2, 3, 1, 4} {
+				Expect(f.Hold(ctx, n)).To(Succeed())
+				Expect(stats().FormHeld).To(Equal(n))
+			}
+			Expect(f.Hold(ctx, 1)).To(Succeed())
+			other := form(ctx)
+			Expect(other.Hold(ctx, 2)).To(Succeed())
+			Expect(f.Hold(ctx, 3)).To(MatchError(op.ErrSlowDown))
+			Expect(stats()).To(And(HaveField("FormHeld", BeEquivalentTo(3)), HaveField("FormSlowdowns", BeEquivalentTo(1)),
+				HaveField("FormWaits", BeZero())), "the share stays what it was")
+		})
+
+		It("takes all its class has for a form larger than that, which then proceeds alone", func(ctx SpecContext) {
+			f := form(ctx)
+			Expect(f.Hold(ctx, 1)).To(Succeed())
+			Expect(f.Hold(ctx, math.MaxInt64)).To(Succeed())
+			Expect(stats().FormHeld).To(Equal(stats().FormCap))
+		})
+
+		It("keeps no hold, no piece and no first piece waiting, whatever forms hold", func(ctx SpecContext) {
+			Expect(form(ctx).Hold(ctx, 4)).To(Succeed())
+			waits := startDraw(ctx, b, memForm, true, 1)
+			Eventually(waiting).WithTimeout(10 * time.Second).Should(Equal(1))
+			Expect(take(ctx, memHold, true, 100)).To(BeEquivalentTo(16), "the largest hold")
+			Expect(take(ctx, memPiece, true, 100)).To(BeEquivalentTo(8), "the largest piece")
+			Expect(waits.finished()).To(BeFalse())
+		})
+
+		It("shares the prefetches' room with them", func(ctx SpecContext) {
+			w, ok := b.tryPrefetch(5)
+			Expect(ok).To(BeTrue())
+			f := form(ctx)
+			Expect(f.Hold(ctx, 3)).To(Succeed())
+			Expect(f.Hold(ctx, 4)).To(MatchError(op.ErrSlowDown))
+			b.release(memPrefetch, w)
+			_, ok = b.tryPrefetch(6)
+			Expect(ok).To(BeFalse(), "a prefetch counts the forms")
+			_, ok = b.tryPrefetch(5)
+			Expect(ok).To(BeTrue())
+		})
+
+		It("waits for its first draw until its request ends, and gives all back when it does", func(ctx SpecContext) {
+			first, end := context.WithCancel(ctx)
+			f := form(first)
+			Expect(f.Hold(first, 4)).To(Succeed())
+			second := make(chan error, 1)
+			go func() { second <- form(ctx).Hold(ctx, 4) }()
+			Eventually(waiting).WithTimeout(10 * time.Second).Should(Equal(1))
+			end()
+			Eventually(second).WithTimeout(10 * time.Second).Should(Receive(BeNil()))
+			Expect(stats()).To(And(HaveField("FormHeld", BeEquivalentTo(4)), HaveField("FormWaits", BeEquivalentTo(1))))
+			Expect(f.Hold(first, 1)).To(MatchError(context.Canceled), "a share whose request is over holds nothing again")
+			Expect(stats().FormHeld).To(BeEquivalentTo(4))
+		})
+
+		It("costs no one a prefetch while it waits for other forms alone", func(ctx SpecContext) {
+			Expect(form(ctx).Hold(ctx, 4)).To(Succeed())
+			waits := startDraw(ctx, b, memForm, true, 1)
+			Eventually(waiting).WithTimeout(10 * time.Second).Should(Equal(1))
+			w, ok := b.tryPrefetch(4)
+			Expect(ok).To(BeTrue(), "the forms' own room is spent")
+			Expect(waits.finished()).To(BeFalse())
+			b.release(memPrefetch, w)
+		})
+
+		It("keeps the prefetches from the room it waits for", func(ctx SpecContext) {
+			w, ok := b.tryPrefetch(8)
+			Expect(ok).To(BeTrue())
+			waits := startDraw(ctx, b, memForm, true, 4)
+			Eventually(waiting).WithTimeout(10 * time.Second).Should(Equal(1))
+			b.release(memPrefetch, 2)
+			_, ok = b.tryPrefetch(2)
+			Expect(ok).To(BeFalse())
+			b.release(memPrefetch, w-2)
+			Eventually(waits.finished).WithTimeout(10 * time.Second).Should(BeTrue())
+		})
+
+		It("gives what it lets go of to the form that waits", func(ctx SpecContext) {
+			f := form(ctx)
+			Expect(f.Hold(ctx, 4)).To(Succeed())
+			waits := startDraw(ctx, b, memForm, true, 2)
+			Eventually(waiting).WithTimeout(10 * time.Second).Should(Equal(1))
+			Expect(f.Hold(ctx, 2)).To(Succeed())
+			Eventually(waits.finished).WithTimeout(10 * time.Second).Should(BeTrue())
+			Expect(stats().FormHeld).To(BeEquivalentTo(4))
+		})
+
+		It("is refused SlowDown once its first draw has waited its time", func(ctx SpecContext) {
+			b = newMemBudget(32, time.Millisecond)
+			Expect(form(ctx).Hold(ctx, 4)).To(Succeed())
+			Expect(form(ctx).Hold(ctx, 1)).To(MatchError(op.ErrSlowDown))
+			Expect(stats()).To(And(HaveField("FormSlowdowns", BeEquivalentTo(1)), HaveField("FormHeld", BeEquivalentTo(4)),
+				HaveField("FormWaiting", BeZero())))
+		})
 	})
 
 	It("answers SlowDown for a starting draw past its deadline and holds nothing", func(ctx SpecContext) {

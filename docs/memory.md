@@ -95,7 +95,10 @@ waits at most 5 s and is then answered 503 SlowDown, before any byte of its
 response and, for a PUT, before its body is read
 (`internal/driver/membudget.go:35`); a transfer already under way waits as
 long as its client stays and is never failed
-(`internal/driver/membudget.go:67-71`). A budget too small for the
+(the comment on `memBudget`, `internal/driver/membudget.go`). A POST object's
+form draws on the budget as well, up to an eighth of it
+(`rgw_go_memory_budget_held_bytes{class="form"}`), and is answered SlowDown
+too when it finds no room to grow. A budget too small for the
 concurrency shows as rising `rgw_go_memory_budget_waits_total` and
 `rgw_go_memory_budget_slowdowns_total` on the `--metrics-addr` endpoint. Slow
 clients cause the same SlowDown, since they hold their shares as long as they
