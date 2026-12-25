@@ -753,6 +753,25 @@ var _ = Describe("bucket CORS ops", cephtest.CheckCluster, func() {
 				func(context.Context) { key = "missing" },
 				http.StatusOK, "Origin", allowed, "Access-Control-Request-Method", "GET"),
 		)
+		It("is logged once, on the bucket's owner with the anonymous user its payer, without a payer when refused, and not at all on a missing bucket",
+			func(ctx SpecContext) {
+				entry := op.UsageEntry{
+					Owner: f.alice.Owner, Payer: meta.UserOwner(op.Anonymous().User.UserID), Bucket: "plain",
+					Time: f.env.Now(), Category: op.OptionsCORSName, Ops: 1, SuccessfulOps: 1,
+				}
+				refused := entry
+				refused.Payer, refused.SuccessfulOps = meta.Owner{}, 0
+				for kind, id := range keys() {
+					logged := func(name, method string) []op.UsageEntry {
+						r := withHeaders(f.req(http.MethodOptions, name, ""), "Origin", allowed, "Access-Control-Request-Method", method)
+						r.Identity = id
+						return answer(ctx, &op.OptionsCORS{}, r).Usage
+					}
+					Expect(logged("plain", "PUT")).To(Equal([]op.UsageEntry{entry}), "%s key", kind)
+					Expect(logged("plain", "POST")).To(Equal([]op.UsageEntry{refused}), "%s key, refused", kind)
+					Expect(logged("missing", "PUT")).To(BeEmpty(), "%s key, a missing bucket", kind)
+				}
+			})
 	})
 
 	Describe("the tenant a forged preflight's bucket resolves under", func() {

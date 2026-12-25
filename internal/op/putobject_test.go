@@ -147,6 +147,13 @@ var _ = Describe("PutObject", cephtest.CheckCluster, func() {
 			Expect(op.Run(ctx, &op.PutObject{Body: failingReader{}, Size: 1}, f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrQuotaExceeded))
 		})
 
+		It("is checked against the announced size, one object, for the bucket's owner", func(ctx SpecContext) {
+			checked, sent := &quotaWatch{StatsStore: f.store}, f.written()
+			f.env.Stats = checked
+			Expect(op.Run(ctx, &op.PutObject{Body: failingReader{}, Size: 5}, f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrQuotaExceeded))
+			Expect(checked.checks).To(Equal([]quotaCheck{{bucket: "plain", owner: f.alice.Owner, bytes: 5, objs: 1}}))
+			Expect(sent.Ops()).To(BeEmpty())
+		})
 		It("is not checked for a body of unknown length", func(ctx SpecContext) {
 			Expect(op.Run(ctx, &op.PutObject{Body: errReader{op.ErrRequestTimeout}, Size: -1}, f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrRequestTimeout), "the body is read")
 			Expect(op.Run(ctx, &op.PutObject{Body: strings.NewReader("x"), Size: -1}, f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrQuotaExceeded), "once its length is known")

@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -13,7 +12,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
@@ -42,30 +40,10 @@ func (f *writeFixture) bodyReq(method, key, body string) *op.Request {
 }
 
 var _ = Describe("InitMultipart", func() {
-	var f *writeFixture
-	BeforeEach(func() { f = newFakeFixture() })
-
 	It("is radosgw's init_multipart, a write of s3:PutObject", storeless.Spec, func() {
 		o := &op.InitMultipart{}
 		Expect(o.Name()).To(Equal("init_multipart"))
 		Expect(o.Action()).To(Equal(policy.S3PutObject))
 		Expect(o.OpMask()).To(Equal(op.OpTypeWrite))
-	})
-	It("hands the store its retention and legal hold as the upload's, and none when it has none", func(ctx SpecContext) {
-		stub := &opfakes.FakeMultipartStore{}
-		stub.CreateUploadReturns(&op.Upload{ID: "2~x"}, nil)
-		f.env.Multipart = stub
-		retention := &meta.ObjectRetention{Mode: "COMPLIANCE", RetainUntil: time.Date(2030, 1, 2, 3, 4, 5, 6, time.UTC)}
-		hold := &meta.ObjectLegalHold{Status: "ON"}
-		o := &op.InitMultipart{ACL: acl.DefaultPolicy(f.alice.Owner, "Alice"), Retention: retention, LegalHold: hold}
-		Expect(op.Run(ctx, o, f.req(http.MethodPost, "plain", "k"))).To(Succeed())
-		Expect(op.Run(ctx, &op.InitMultipart{ACL: acl.DefaultPolicy(f.alice.Owner, "Alice")}, f.req(http.MethodPost, "plain", "j"))).To(Succeed())
-		Expect(stub.CreateUploadCallCount()).To(Equal(2))
-		_, _, _, p := stub.CreateUploadArgsForCall(0)
-		Expect(p.Retention).To(Equal(retention))
-		Expect(p.LegalHold).To(Equal(hold))
-		_, _, _, p = stub.CreateUploadArgsForCall(1)
-		Expect(p.Retention).To(BeNil())
-		Expect(p.LegalHold).To(BeNil())
 	})
 })

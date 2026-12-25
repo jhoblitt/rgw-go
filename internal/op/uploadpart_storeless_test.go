@@ -54,20 +54,6 @@ var _ = Describe("UploadPart", func() {
 		}
 	})
 
-	Describe("the quota", func() {
-		It("is checked for a copy against the request's own length, as radosgw's first check reads it", func(ctx SpecContext) {
-			f, stats, parts := newFakeFixture(), &opfakes.FakeStatsStore{}, &opfakes.FakeMultipartStore{}
-			objs := &opfakes.FakeObjectStore{}
-			objs.PrefetchObjectReturns(&op.ObjectState{Exists: true, Size: 5, Attrs: map[string][]byte{meta.AttrACL: f.aliceACL}}, nil)
-			f.env.Stats, f.env.Multipart, f.env.Objects = stats, parts, objs
-			stats.CheckQuotaReturns(op.ErrQuotaExceeded)
-			Expect(op.Run(ctx, f.copyPartOf("2~upload", 1, "src", ""), f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrQuotaExceeded))
-			_, _, _, n, _ := stats.CheckQuotaArgsForCall(0)
-			Expect(n).To(BeZero())
-			Expect(parts.CopyPartCallCount()).To(BeZero())
-		})
-	})
-
 	Describe("with a copy source", func() {
 		It("refuses a store that reports no source state rather than failing open", func(ctx SpecContext) {
 			f, objs := newFakeFixture(), &opfakes.FakeObjectStore{}

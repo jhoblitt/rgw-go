@@ -332,3 +332,39 @@ var _ = Describe("CompleteMultipart", cephtest.CheckCluster, func() {
 		})
 	})
 })
+
+var _ = Describe("CompleteMultipart, to the store", cephtest.CheckCluster, func() {
+	var (
+		f *writeFixture
+		w *completeWatch
+	)
+	BeforeEach(func(ctx SpecContext) {
+		f = newMPSite(ctx)
+		w = &completeWatch{MultipartStore: f.store}
+		f.env.Multipart = w
+	})
+
+	It("hands the store the sorted parts with the request id and the conditions, and reports the object", func(ctx SpecContext) {
+		id := f.initUpload(ctx, "k")
+		a, b := f.uploadPart(ctx, "k", id, 1, payload(5<<20)), f.uploadPart(ctx, "k", id, 2, []byte("tail"))
+		body := func() *op.Request {
+			return f.bodyReq(http.MethodPost, "k", completeDoc(xmlPart("2", b), xmlPart("1", a)))
+		}
+		Expect(op.Run(ctx, &op.CompleteMultipart{UploadID: id, IfMatch: new(""), IfNoneMatch: new("*")}, body())).NotTo(Succeed(), "there is no k to match")
+		Expect([]any{w.up.ID, w.up.Bucket.Info.Bucket.Name, w.up.Key, w.up.WriteTag}).To(Equal([]any{id, "plain", meta.ObjKey{Name: "k"}, writeReqID}))
+		Expect([]string{w.up.IfMatch, w.up.IfNoneMatch}).To(Equal([]string{"\x00", "*"}), "an empty If-Match is a condition")
+		Expect(w.parts).To(Equal([]op.CompletePart{{Number: 1, ETag: a}, {Number: 2, ETag: b}}))
+
+		o := &op.CompleteMultipart{UploadID: id, IfNoneMatch: new("*")}
+		Expect(op.Run(ctx, o, body())).To(Succeed())
+		st := f.stat(ctx, "k")
+		Expect(o.ETag).To(HaveSuffix("-2"))
+		Expect([]any{o.ETag, o.Size, o.Mtime.Unix()}).To(Equal([]any{st.ETag, uint64(5<<20 + 4), st.Mtime.Unix()}))
+	})
+	It("passes no conditions when the headers are absent", func(ctx SpecContext) {
+		id := f.initUpload(ctx, "k")
+		etag := f.uploadPart(ctx, "k", id, 1, []byte("x"))
+		Expect(op.Run(ctx, &op.CompleteMultipart{UploadID: id}, f.bodyReq(http.MethodPost, "k", completeDoc(xmlPart("1", etag))))).To(Succeed())
+		Expect([]string{w.up.IfMatch, w.up.IfNoneMatch}).To(Equal([]string{"", ""}))
+	})
+})

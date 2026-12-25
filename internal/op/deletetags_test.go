@@ -1,3 +1,5 @@
+//go:build integration
+
 package op_test
 
 import (
@@ -5,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -15,58 +18,80 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// The store is a fake that answers each version's reads from versions, and the
-// authorizer one that refuses a version tagged refusedTag, as an evaluator
-// under a Deny on the tag does.
-var _ = Describe("the tags a delete is checked with", func() {
+// The authorizer refuses a version tagged refusedTag, as an evaluator under a
+// Deny on the tag does.
+var _ = Describe("the tags a delete is checked with", cephtest.CheckCluster, func() {
 	for _, multi := range []bool{false, true} {
 		name := "DeleteObject"
 		if multi {
 			name = "DeleteObjects"
 		}
 		Describe("through "+name, func() {
-			const refusedTag = "protected"
+			const (
+				refusedTag = "protected"
+				suspended  = uint32(meta.BucketVersioned | meta.BucketVersionsSuspended)
+			)
 			var (
-				f     *writeFixture
-				stub  *opfakes.FakeObjectStore
-				authz *opfakes.FakeAuthorizer
-				// versions are the states a read of each instance returns, in
-				// turn, the last for every read past them, and an instance it
-				// does not name is none. judged are the states the authorizer
-				// read.
-				versions map[string][]*op.ObjectState
-				judged   []*op.ObjectState
+				f *writeFixture
+				w *deleteWatch
+				// judged are the states the authorizer read.
+				judged []*op.ObjectState
 			)
 			k := func(instance string) meta.ObjKey { return meta.ObjKey{Name: "k", Instance: instance} }
-			version := func(instance, tag string) *op.ObjectState {
-				st := &op.ObjectState{Bucket: f.rec, Key: k(instance), Exists: true, Epoch: 7, Attrs: map[string][]byte{}}
+			tagged := func(tag string) map[string][]byte {
+				GinkgoHelper()
+				attrs := map[string][]byte{meta.AttrACL: f.aliceACL}
 				if tag != "" {
-					st.Attrs[tags.Attr] = []byte(tag)
+					var set tags.Set
+					Expect(set.Add("class", tag, tags.MaxObjectTags)).To(Succeed())
+					attrs[tags.Attr] = encodeTags(set)
 				}
-				return st
+				return attrs
 			}
-			locked := func(st *op.ObjectState) *op.ObjectState {
-				st.Attrs[meta.AttrObjectLegalHold] = legalHoldBytes("ON")
-				return st
+			// store has plain hold k's null version tagged null, and v1 over it
+			// tagged current, and then have flags.
+			store := func(ctx context.Context, current, null string, flags uint32) {
+				GinkgoHelper()
+				f.putObject(ctx, k(""), []byte("null"), tagged(null))
+				f.setBucketFlags(ctx, meta.BucketVersioned)
+				f.putObject(ctx, k("v1"), []byte("one"), tagged(current))
+				f.rec = editBucket(ctx, f.store, func(rec *op.BucketRecord) { rec.Info.Flags = flags })
 			}
-			BeforeEach(func() {
-				f = newFakeFixture()
-				versions, judged = map[string][]*op.ObjectState{}, nil
-				stub, authz = &opfakes.FakeObjectStore{}, &opfakes.FakeAuthorizer{}
-				read := func(_ context.Context, rec *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error) {
-					states := versions[key.Instance]
-					if len(states) == 0 {
-						return nil, fmt.Errorf("no version: %w", op.ErrNoSuchKey)
-					}
-					if len(states) > 1 {
-						versions[key.Instance] = states[1:]
-					}
-					return states[0], nil
+			// tag tags k's version instance as another request does, and holds
+			// it by a legal hold when hold is set.
+			tag := func(ctx context.Context, instance, with string, hold bool) {
+				GinkgoHelper()
+				st, err := f.store.StatObject(ctx, f.rec, k(instance))
+				Expect(err).NotTo(HaveOccurred())
+				Expect(st.Exists).To(BeTrue())
+				set := tagged(with)
+				var rm []string
+				if with == "" {
+					rm = []string{tags.Attr}
 				}
-				stub.StatObjectStub, stub.StatForRemovalStub = read, read
-				stub.DeleteObjectReturns(&op.DeleteObjectResult{}, nil)
+				if hold {
+					set[meta.AttrObjectLegalHold] = legalHoldBytes("ON")
+				}
+				Expect(f.store.SetObjectAttrs(ctx, st, set, rm)).To(Succeed())
+			}
+			// at runs fn ahead of call n alone.
+			at := func(n int, fn func(ctx context.Context)) func(context.Context, int) {
+				return func(ctx context.Context, i int) {
+					if i == n {
+						fn(ctx)
+					}
+				}
+			}
+			BeforeEach(func(ctx SpecContext) {
+				f = newWriteSite(ctx)
+				judged = nil
+				w = &deleteWatch{ObjectStore: f.store}
+				authz := &opfakes.FakeAuthorizer{}
 				judge := func(ctx context.Context, r *op.Request) error {
 					Expect(r.StatForTags).NotTo(BeNil(), "every delete says which version is checked")
 					st, err := r.StatForTags(ctx)
@@ -74,7 +99,7 @@ var _ = Describe("the tags a delete is checked with", func() {
 						return op.ErrInternalError
 					}
 					judged = append(judged, st)
-					if bytes.Equal(st.Attrs[tags.Attr], []byte(refusedTag)) {
+					if bytes.Contains(st.Attrs[tags.Attr], []byte(refusedTag)) {
 						return op.ErrAccessDenied
 					}
 					return nil
@@ -88,7 +113,7 @@ var _ = Describe("the tags a delete is checked with", func() {
 				authz.VerifyBucketInStub = func(ctx context.Context, r *op.Request, _ policy.Action, _ acl.Permission, _ *op.BucketRecord, _ meta.ObjKey) error {
 					return judge(ctx, r)
 				}
-				f.env.Objects, f.env.Authz = stub, authz
+				f.env.Objects, f.env.Authz = w, authz
 			})
 			// del deletes k's version named instance as id.
 			del := func(ctx context.Context, id op.Identity, instance string) error {
@@ -110,9 +135,8 @@ var _ = Describe("the tags a delete is checked with", func() {
 			// held is the state the store's delete n, from 0, is held to.
 			held := func(n int) op.DeleteParams {
 				GinkgoHelper()
-				Expect(stub.DeleteObjectCallCount()).To(BeNumerically(">", n))
-				_, _, _, p := stub.DeleteObjectArgsForCall(n)
-				return p
+				Expect(len(w.removed())).To(BeNumerically(">", n))
+				return w.removed()[n].p
 			}
 			admin := func() op.Identity {
 				id := f.alice
@@ -122,10 +146,12 @@ var _ = Describe("the tags a delete is checked with", func() {
 
 			DescribeTable("are the current version's and the null version's, which the removal is held to",
 				func(ctx SpecContext, flags uint32) {
-					f.setBucketFlags(ctx, flags)
-					current, null := version("v1", ""), version(meta.NullInstance, "")
-					versions[""], versions[meta.NullInstance] = []*op.ObjectState{current}, []*op.ObjectState{null}
+					store(ctx, "", "", flags)
 					Expect(del(ctx, f.alice, "")).To(Succeed())
+					Expect(w.states()).To(HaveLen(2))
+					current, null := w.states()[0], w.states()[1]
+					Expect(current.Key.Instance).To(Equal("v1"))
+					Expect(null.Key.Instance).To(Equal(meta.NullInstance))
 					Expect(judged).To(HaveExactElements(BeIdenticalTo(current), BeIdenticalTo(null)))
 					if flags == 0 {
 						Expect(held(0)).To(Equal(op.DeleteParams{AssertEpoch: null.Epoch, MarkerOwner: held(0).MarkerOwner, MarkerOwnerDisplayName: held(0).MarkerOwnerDisplayName}))
@@ -134,17 +160,15 @@ var _ = Describe("the tags a delete is checked with", func() {
 						Expect(held(0).AssertEpoch).To(BeZero())
 					}
 				},
-				Entry("on a suspended bucket", uint32(meta.BucketVersioned|meta.BucketVersionsSuspended)),
+				Entry("on a suspended bucket", suspended),
 				Entry("on a bucket never versioned", uint32(0)),
 			)
 			DescribeTable("refuse the delete when either version's do, the current version's first",
 				func(ctx SpecContext, current, null string, reads int) {
-					f.setBucketFlags(ctx, meta.BucketVersioned|meta.BucketVersionsSuspended)
-					versions[""] = []*op.ObjectState{version("v1", current)}
-					versions[meta.NullInstance] = []*op.ObjectState{version(meta.NullInstance, null)}
+					store(ctx, current, null, suspended)
 					Expect(del(ctx, f.alice, "")).To(Equal(op.ErrAccessDenied), "with nothing to say which version refused it")
 					Expect(judged).To(HaveLen(reads))
-					Expect(stub.DeleteObjectCallCount()).To(BeZero())
+					Expect(w.removed()).To(BeEmpty())
 				},
 				Entry("the current version's", refusedTag, "", 1),
 				Entry("the null version's", "", refusedTag, 2),
@@ -153,152 +177,201 @@ var _ = Describe("the tags a delete is checked with", func() {
 			DescribeTable("hold the removal to a version that was not there",
 				func(ctx SpecContext, flags uint32) {
 					f.setBucketFlags(ctx, flags)
-					Expect(del(ctx, f.alice, "")).To(Succeed(), "NoSuchKey from a read is a version that does not exist")
+					Expect(del(ctx, f.alice, "")).To(Succeed())
 					Expect(judged).To(HaveLen(1), "a missing key has no null version")
 					Expect(held(0).Expect).To(HaveField("Exists", false))
 				},
-				Entry("on a suspended bucket", uint32(meta.BucketVersioned|meta.BucketVersionsSuspended)),
+				Entry("on a suspended bucket", suspended),
 				Entry("on a bucket never versioned", uint32(0)),
 			)
 			It("are the null version's under a current delete marker too", func(ctx SpecContext) {
-				f.setBucketFlags(ctx, meta.BucketVersioned|meta.BucketVersionsSuspended)
-				versions[""] = []*op.ObjectState{{Bucket: f.rec, Key: k("m1"), DeleteMarker: true}}
-				versions[meta.NullInstance] = []*op.ObjectState{version(meta.NullInstance, refusedTag)}
+				f.putObject(ctx, k(""), []byte("null"), tagged(refusedTag))
+				f.setBucketFlags(ctx, meta.BucketVersioned)
+				_, err := f.store.DeleteObject(ctx, f.rec, k(""), op.DeleteParams{})
+				Expect(err).NotTo(HaveOccurred())
+				f.setBucketFlags(ctx, suspended)
 				Expect(del(ctx, f.alice, "")).To(MatchError(op.ErrAccessDenied))
-				Expect(stub.DeleteObjectCallCount()).To(BeZero(), "the check refuses it, not the removal")
+				Expect(w.removed()).To(BeEmpty(), "the check refuses it, not the removal")
+				Expect(w.states()[0].DeleteMarker).To(BeTrue())
 			})
 			It("are not judged again when the null version is gone by the removal, which leaves nothing to remove", func(ctx SpecContext) {
-				f.setBucketFlags(ctx, meta.BucketVersioned|meta.BucketVersionsSuspended)
-				gone := &op.ObjectState{Bucket: f.rec, Key: k(meta.NullInstance)}
-				versions[""] = []*op.ObjectState{version("v1", "")}
-				versions[meta.NullInstance] = []*op.ObjectState{version(meta.NullInstance, ""), gone}
-				stub.DeleteObjectReturnsOnCall(0, nil, op.ErrConcurrentModification)
+				store(ctx, "", "", suspended)
+				w.beforeRemoval = at(0, func(ctx context.Context) {
+					_, err := f.store.DeleteObject(ctx, f.rec, k(meta.NullInstance), op.DeleteParams{})
+					Expect(err).NotTo(HaveOccurred())
+				})
 				Expect(del(ctx, f.alice, "")).To(Succeed())
+				Expect(w.removed()).To(HaveLen(2))
+				Expect(w.removed()[0].err).To(MatchError(op.ErrConcurrentModification))
+				Expect(w.states()).To(HaveLen(3))
+				gone := w.states()[2]
+				Expect(gone.Exists).To(BeFalse())
 				Expect(judged).To(HaveLen(2), "a policy that allows by a tag would refuse a version that is not there")
 				Expect(held(1).Expect).To(BeIdenticalTo(gone))
 			})
 			It("are the current version's alone on an enabled bucket, where a delete naming none removes nothing and is not held", func(ctx SpecContext) {
-				f.setBucketFlags(ctx, meta.BucketVersioned)
-				versions[""], versions[meta.NullInstance] = []*op.ObjectState{version("v1", "")}, []*op.ObjectState{version(meta.NullInstance, refusedTag)}
+				store(ctx, "", refusedTag, meta.BucketVersioned)
 				Expect(del(ctx, f.alice, "")).To(Succeed())
 				Expect(judged).To(HaveLen(1))
 				Expect(held(0).Expect).To(BeNil())
-				Expect(stub.StatObjectCallCount() + stub.StatForRemovalCallCount()).To(Equal(1))
+				Expect(w.states()).To(HaveLen(1))
 			})
 			It("are, for a null delete marker over null data its removal clears, the data's too", func(ctx SpecContext) {
-				f.setBucketFlags(ctx, meta.BucketVersioned)
-				marker := &op.ObjectState{Bucket: f.rec, Key: k(meta.NullInstance), DeleteMarker: true, NullData: version(meta.NullInstance, refusedTag)}
-				versions[meta.NullInstance] = []*op.ObjectState{version(meta.NullInstance, ""), marker}
-				stub.DeleteObjectReturns(nil, op.ErrConcurrentModification)
+				store(ctx, "", "", meta.BucketVersioned)
+				// A suspended bucket's delete replaces the null version by a
+				// marker, and a null write after it fails once its data is
+				// stored, which the index then has no record of.
+				w.beforeRemoval = at(0, func(ctx context.Context) {
+					rec := *f.rec
+					rec.Info.Flags = suspended
+					_, err := f.store.DeleteObject(ctx, &rec, k(""), op.DeleteParams{})
+					Expect(err).NotTo(HaveOccurred())
+					f.site().Settle(&rec)
+					failed := f.site().Site.On(cephtap.Writes, cephtap.Calls("bucket_complete_op")).Refuse(cephtap.EIO)
+					_, err = f.store.PutObject(ctx, &rec, k(""), strings.NewReader("again"), op.PutParams{Size: 5, Attrs: tagged(refusedTag)})
+					Expect(err).To(HaveOccurred())
+					Expect(failed.Hits()).To(Equal(1))
+				})
 				Expect(del(ctx, f.alice, meta.NullInstance)).To(MatchError(op.ErrAccessDenied))
+				marker := w.states()[len(w.states())-1]
+				Expect(marker.DeleteMarker).To(BeTrue())
+				Expect(marker.NullData).NotTo(BeNil())
 				Expect(judged[len(judged)-1]).To(BeIdenticalTo(marker.NullData))
-				Expect(stub.DeleteObjectCallCount()).To(Equal(1))
+				Expect(w.removed()).To(HaveLen(1))
 			})
+			// The id is one only radosgw writes, on a versionId it is asked for:
+			// its head has another name than the one the id gives, so the store
+			// answers a read of it NoSuchKey.
+			DescribeTable("take a current version whose id holds an underscore for none, and still judge the null version removed",
+				func(ctx SpecContext, null string, want error) {
+					store(ctx, "", null, suspended)
+					p := f.headOf(k(""))
+					f.site().Site.Edit(p.pool, p.ns, p.oid, func(o *cephstate.Object) {
+						o.Xattrs[meta.AttrOLHInfo] = bytes.ReplaceAll(o.Xattrs[meta.AttrOLHInfo], []byte("v1"), []byte("_1"))
+					})
+					Expect(f.store.StatObject(ctx, f.rec, k(""))).Error().To(MatchError(op.ErrNoSuchKey))
+
+					err := del(ctx, f.alice, "")
+					Expect(judged).To(HaveLen(2))
+					Expect(judged[0].Exists).To(BeFalse())
+					Expect(judged[1].Key.Instance).To(Equal(meta.NullInstance))
+					Expect(w.removed()[0].p.Expect).To(BeIdenticalTo(judged[0]))
+					Expect(w.removed()[0].err).To(MatchError(op.ErrConcurrentModification), "the null version is there")
+					st, serr := f.store.StatObject(ctx, f.rec, k(meta.NullInstance))
+					Expect(serr).NotTo(HaveOccurred())
+					if want == nil {
+						Expect(err).NotTo(HaveOccurred())
+						Expect(st.Exists).To(BeFalse())
+						return
+					}
+					Expect(err).To(MatchError(want))
+					Expect(w.removed()).To(HaveLen(1))
+					Expect(st.Exists).To(BeTrue())
+				},
+				Entry("untagged", "", nil),
+				Entry("protected", refusedTag, op.ErrAccessDenied),
+			)
 			DescribeTable("refuse with 503 SlowDown, and remove nothing, once other writes have refused four removals",
 				func(ctx SpecContext, flags uint32, checks int) {
-					f.setBucketFlags(ctx, flags)
-					versions["v1"] = []*op.ObjectState{version("v1", "")}
-					stub.DeleteObjectReturns(nil, op.ErrConcurrentModification)
+					store(ctx, "", "", flags)
+					w.beforeRemoval = func(ctx context.Context, n int) { tag(ctx, "v1", fmt.Sprint("other", n), false) }
 					err := del(ctx, f.alice, "v1")
 					Expect(err).To(MatchError(op.ErrSlowDown))
 					Expect(op.AsError(err).Status).To(Equal(http.StatusServiceUnavailable))
 					Expect(err).NotTo(MatchError(op.ErrConcurrentModification), "which DeleteObject answers as a success")
-					Expect(stub.DeleteObjectCallCount()).To(Equal(lockedDeleteAttempts))
+					Expect(w.removed()).To(HaveLen(lockedDeleteAttempts))
 					Expect(judged).To(HaveLen(checks), "each try is judged")
+					st, err := f.store.StatObject(ctx, f.rec, k("v1"))
+					Expect(err).NotTo(HaveOccurred())
+					Expect(st.Exists).To(BeTrue(), "the version is kept")
 				},
 				Entry("on a versioned bucket", uint32(meta.BucketVersioned), lockedDeleteAttempts),
 				Entry("under object lock, whose own read is judged too", uint32(meta.BucketVersioned|meta.BucketObjLockEnabled), 1+lockedDeleteAttempts),
 			)
 
 			Describe("under object lock", func() {
-				BeforeEach(func(ctx SpecContext) {
-					f.setBucketFlags(ctx, meta.BucketVersioned|meta.BucketVersionsSuspended|meta.BucketObjLockEnabled)
-					versions[""] = []*op.ObjectState{version("v1", "")}
-				})
+				const locked = suspended | meta.BucketObjLockEnabled
 				It("answer before the lock does", func(ctx SpecContext) {
-					versions[meta.NullInstance] = []*op.ObjectState{locked(version(meta.NullInstance, refusedTag))}
+					store(ctx, "", "", locked)
+					tag(ctx, meta.NullInstance, refusedTag, true)
 					err := del(ctx, f.alice, "")
 					Expect(err).To(MatchError(op.ErrAccessDenied))
 					Expect(op.AsError(err).Message).To(BeEmpty(), "not the lock's message")
-					Expect(stub.DeleteObjectCallCount()).To(BeZero())
+					Expect(w.removed()).To(BeEmpty())
 				})
 				It("leave the lock's own answer to the lock", func(ctx SpecContext) {
-					versions[meta.NullInstance] = []*op.ObjectState{locked(version(meta.NullInstance, ""))}
+					store(ctx, "", "", locked)
+					tag(ctx, meta.NullInstance, "", true)
 					err := del(ctx, f.alice, "")
 					Expect(err).To(MatchError(op.ErrAccessDenied))
 					Expect(op.AsError(err).Message).To(Equal(msgForbiddenByLock))
-					Expect(stub.DeleteObjectCallCount()).To(BeZero())
+					Expect(w.removed()).To(BeEmpty())
 				})
 				It("are judged again, ahead of the lock, on the state read for the lock", func(ctx SpecContext) {
-					versions[meta.NullInstance] = []*op.ObjectState{version(meta.NullInstance, ""), locked(version(meta.NullInstance, refusedTag))}
+					store(ctx, "", "", locked)
+					// The check reads the current version, then the null one, which the lock's read reads again.
+					w.beforeRead = at(2, func(ctx context.Context) { tag(ctx, meta.NullInstance, refusedTag, true) })
 					err := del(ctx, f.alice, "")
 					Expect(err).To(MatchError(op.ErrAccessDenied))
 					Expect(op.AsError(err).Message).To(BeEmpty())
-					Expect(stub.DeleteObjectCallCount()).To(BeZero())
+					Expect(w.removed()).To(BeEmpty())
 				})
 				It("hold the removal to the state the lock was checked on", func(ctx SpecContext) {
-					again := version(meta.NullInstance, "")
-					versions[meta.NullInstance] = []*op.ObjectState{version(meta.NullInstance, ""), again}
+					store(ctx, "", "", locked)
 					Expect(del(ctx, f.alice, "")).To(Succeed())
-					Expect(held(0).Expect).To(BeIdenticalTo(again))
+					Expect(w.states()).To(HaveLen(3))
+					Expect(held(0).Expect).To(BeIdenticalTo(w.states()[2]))
 				})
 			})
 
 			It("bind an admin's DeleteObjects, and not its DeleteObject, which op.Run lets through a policy's refusal", func(ctx SpecContext) {
-				f.setBucketFlags(ctx, meta.BucketVersioned|meta.BucketVersionsSuspended)
-				versions[""] = []*op.ObjectState{version("v1", "")}
-				null := version(meta.NullInstance, refusedTag)
-				versions[meta.NullInstance] = []*op.ObjectState{null}
+				store(ctx, "", refusedTag, suspended)
 				err := del(ctx, admin(), "")
 				if multi {
 					Expect(err).To(MatchError(op.ErrAccessDenied))
-					Expect(stub.DeleteObjectCallCount()).To(BeZero())
-					null.Attrs = nil
+					Expect(w.removed()).To(BeEmpty())
+					tag(ctx, meta.NullInstance, "", false)
 					Expect(del(ctx, admin(), "")).To(Succeed())
-					Expect(held(0).Expect).To(BeIdenticalTo(null))
+					Expect(held(0).Expect).To(BeIdenticalTo(w.states()[len(w.states())-1]))
 					return
 				}
 				Expect(err).NotTo(HaveOccurred())
 				Expect(held(0).Expect).To(BeNil())
-				null.Attrs = nil
+				f.putObject(ctx, k(""), []byte("again"), tagged(""))
 				Expect(del(ctx, admin(), "")).To(Succeed())
 				Expect(held(1).Expect).To(BeNil(), "a tag written since would not refuse it either")
 			})
 
 			Describe("of a delete the store answers ErrVersioningSet", func() {
-				// race makes the store's first delete find flags set since the
-				// request loaded the bucket.
-				race := func(flags uint32) {
-					stub.DeleteObjectReturns(&op.DeleteObjectResult{}, nil)
-					stub.DeleteObjectCalls(func(ctx context.Context, rec *op.BucketRecord, _ meta.ObjKey, _ op.DeleteParams) (*op.DeleteObjectResult, error) {
-						if rec.Info.Versioned() {
-							return &op.DeleteObjectResult{}, nil
-						}
-						f.setBucketFlags(ctx, flags)
-						return nil, op.ErrVersioningSet
+				// race has another request set flags, and tag the null version
+				// null, once the request has loaded the bucket and checked k,
+				// which v1 is over on a bucket whose flags say nothing of it.
+				race := func(ctx context.Context, flags uint32, null string) {
+					GinkgoHelper()
+					store(ctx, "", "", 0)
+					w.beforeRemoval = at(0, func(ctx context.Context) {
+						tag(ctx, meta.NullInstance, null, false)
+						editBucket(ctx, f.store, func(rec *op.BucketRecord) { rec.Info.Flags = flags })
 					})
 				}
 				It("are read again under the bucket's stored record, and refuse it", func(ctx SpecContext) {
-					race(meta.BucketVersioned | meta.BucketVersionsSuspended)
-					versions[""] = []*op.ObjectState{version("v1", "")}
-					versions[meta.NullInstance] = []*op.ObjectState{version(meta.NullInstance, ""), version(meta.NullInstance, refusedTag)}
+					race(ctx, suspended, refusedTag)
 					Expect(del(ctx, f.alice, "")).To(MatchError(op.ErrAccessDenied))
-					Expect(stub.DeleteObjectCallCount()).To(Equal(1))
+					Expect(w.removed()).To(HaveLen(1))
+					Expect(w.removed()[0].err).To(MatchError(op.ErrVersioningSet))
 				})
 				It("hold the second delete to the version read again", func(ctx SpecContext) {
-					race(meta.BucketVersioned | meta.BucketVersionsSuspended)
-					versions[""] = []*op.ObjectState{version("v1", "")}
-					again := version(meta.NullInstance, "")
-					versions[meta.NullInstance] = []*op.ObjectState{version(meta.NullInstance, ""), again}
+					race(ctx, suspended, "other")
 					Expect(del(ctx, f.alice, "")).To(Succeed())
-					Expect(held(1).Expect).To(BeIdenticalTo(again))
+					Expect(w.removed()[0].err).To(MatchError(op.ErrVersioningSet))
+					Expect(w.states()).To(HaveLen(4))
+					Expect(held(1).Expect).To(BeIdenticalTo(w.states()[3]))
 				})
 				It("do not hold a delete that writes a marker on the bucket enabled since", func(ctx SpecContext) {
-					race(meta.BucketVersioned)
-					versions[""] = []*op.ObjectState{version("v1", "")}
-					versions[meta.NullInstance] = []*op.ObjectState{version(meta.NullInstance, ""), version(meta.NullInstance, refusedTag)}
+					race(ctx, meta.BucketVersioned, refusedTag)
 					Expect(del(ctx, f.alice, "")).To(Succeed())
-					Expect(stub.DeleteObjectCallCount()).To(Equal(2))
+					Expect(w.removed()).To(HaveLen(2))
+					Expect(w.removed()[0].err).To(MatchError(op.ErrVersioningSet))
 					Expect(held(1).Expect).To(BeNil())
 				})
 			})
