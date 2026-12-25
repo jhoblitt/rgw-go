@@ -43603,7 +43603,16 @@ Every new entry adds its row to this table, in document order.
     the version
     ([rgw_rados.cc:6429-6433](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6429-L6433),
     [rgw_rados.cc:7043-7047](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7043-L7047)).
+  - It has prepared an index op by then, which it never cancels. The first of
+    its two passes takes the object for one that is not there: it prepares, and
+    creates the head, whose EEXIST starts the second pass. That pass returns
+    the ENOENT of its read, above, and not through the cancel
+    ([rgw_rados.cc:3321-3340](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L3321-L3340),
+    [rgw_rados.cc:3442-3461](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3442-L3461)).
+    Seen on v19.2.7 and v20.2.4, 2026-12-23: the op was still pending on the
+    entry of the instance `null` ten seconds after the 404.
 - **Impact:** the client is told that the key it is writing does not exist.
+  The op it leaves in the index is a dead gateway's to every other writer.
   The same write succeeds once the key has a null version, and one naming no
   version always does.
 - **Releases:** v19.2.7 and v20.2.4.
