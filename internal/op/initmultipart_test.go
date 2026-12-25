@@ -5,11 +5,13 @@ package op_test
 import (
 	"context"
 	"net/http"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
+	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
@@ -63,6 +65,26 @@ var _ = Describe("InitMultipart", cephtest.CheckCluster, func() {
 		up, err := f.upload(ctx, "k", o.UploadID)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(up.Attrs).NotTo(HaveKey(tags.Attr))
+	})
+	It("hands the store its retention and legal hold as the upload's, and none when it has none", func(ctx SpecContext) {
+		stored := func(o *op.InitMultipart, key string) meta.MultipartUploadInfo {
+			GinkgoHelper()
+			o.ACL = acl.DefaultPolicy(f.alice.Owner, "Alice")
+			Expect(op.Run(ctx, o, f.req(http.MethodPost, "plain", key))).To(Succeed())
+			p := f.uploadOf(key, o.UploadID)
+			d := denc.NewDecoder(f.site().Site.Object(p.pool, p.ns, p.oid).Data)
+			info := meta.DecodeMultipartUploadInfo(d)
+			Expect(d.Err()).NotTo(HaveOccurred())
+			return info
+		}
+		retention := &meta.ObjectRetention{Mode: "COMPLIANCE", RetainUntil: time.Date(2030, 1, 2, 3, 4, 5, 6, time.UTC)}
+		hold := &meta.ObjectLegalHold{Status: "ON"}
+		info := stored(&op.InitMultipart{Retention: retention, LegalHold: hold}, "k")
+		Expect(info.Retention).To(Equal(retention))
+		Expect(info.LegalHold).To(Equal(hold))
+		info = stored(&op.InitMultipart{}, "j")
+		Expect(info.Retention).To(BeNil())
+		Expect(info.LegalHold).To(BeNil())
 	})
 	It("takes the bucket's placement with the request's storage class as the upload's", func(ctx SpecContext) {
 		f = newColdSite(ctx)
