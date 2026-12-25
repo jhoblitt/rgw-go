@@ -2516,154 +2516,85 @@ rgw-go line says no client can work around it. By reading, two more forms reach 
   `internal/driver/delete_versioned.go:1007`) and compares nothing.
 
 V22 restores the transition's head check, which covers the transition's own completion (its R2-I1).
-The paths on which rgw-go cancels an index op or completes one late, each opened at origin/main:
+**Since this was numbered** V54 gave the cancels that the completion manager sends a version one epoch below
+the newest completion it remembers of the entry (`entryOrder`, `internal/driver/completion.go`), and V43 and
+V45 end the null version's DEL on the entry as read, its cancel at the entry's own version
+(`completeNullDel`, `internal/driver/null_completion.go`). What still lowers an entry:
 
-- `indexOp.cancel`'s callers: an attribute write's failed head write (`SetObjectAttrs`,
-  `internal/driver/attrs.go:97`); a failed head write through `writeMeta`, which PutObject,
-  CopyObject, the lifecycle transition's raw copy, CompleteMultipartUpload's head write, the
-  multipart meta object's create and a part's head all take (`cancelWrite`,
-  `internal/driver/headwrite.go:595-600`, from `internal/driver/headwrite.go:408`);
-  `writeNullVersion`'s failure (`internal/driver/put_versioned.go:234-239`); `linkVersion` after a
-  completion that failed (`internal/driver/put_versioned.go:343-345`); a refused head removal, which
-  a plain delete, a part's removal and a replay's removal of a version reach (`removeHeadFlagged`,
-  `internal/driver/delete.go:169-170`); CompleteMultipartUpload's cleanup and the abort's removal of
-  the meta object (`deleteMeta`, `internal/driver/mp_cleanup.go:692-696`); the abort's refused
-  removal of a recorded version (`removeUnlinkedRecorded`, `internal/driver/mp_abort.go:341-343`);
-  the bypass purge's failed head removal (`bypassPurge.head`, `internal/driver/purge.go:299-300`);
-- the cancels sent around it: the abort's cancel of an op past the tag timeout, at pool -1
-  (`expireStaleOps`, `internal/driver/mp_abort.go:425-428`), and `resetCurrent`'s;
-- the completions of a write that rewrites an existing entry in place, which can land after a
-  removal: `SetObjectAttrs`'s (`internal/driver/attrs.go:100`), unawaited but for a plain or null
-  entry on a versioned bucket (`completePlain`, `internal/driver/headwrite.go:575-584`); a write
-  with `headWrite.expect`, a copy onto itself or the transition's raw copy
-  (`internal/driver/copy.go:309`, `internal/driver/copy.go:575`), completed by `linkVersion` when
-  versioned (`internal/driver/put_versioned.go:338-339`) and by `completePlain` otherwise; and
-  `completeRecordedEntry`, at the head's epoch as read, from CompleteMultipartUpload's retry and from
-  the abort (`internal/driver/mp_complete.go:669-677`, called at
-  `internal/driver/mp_complete.go:649-653` and `internal/driver/mp_abort.go:327-331`).
+- a cancel of an entry whose newest the manager does not know, which goes at -1:0 (`indexOp.cancel`,
+  `internal/driver/indexop.go`). It knows of none that another gateway sent, none over a second old, and
+  none that rgw-go awaited: those of a version, and of a plain or null entry on a bucket ever versioned;
+- a cancel one epoch below this gateway's newest, where another gateway's is newer still;
+- the cancels sent beside the manager at pool -1: `cancelPendingOp` (`internal/driver/mp_abort.go`) and
+  `endDeadWrite` (`internal/driver/mp_cleanup.go`), the second under a compare;
+- `resetCurrent`'s (`internal/driver/delete_versioned.go`), at the version its caller read, not compared;
+- a completion the class skips as stale. Those that rewrite an entry in place can land after a removal:
+  `SetObjectAttrs`'s (`internal/driver/attrs.go`), a write's with `headWrite.expect` (`linkVersion`,
+  `internal/driver/put_versioned.go`, and `completePlain`, `internal/driver/headwrite.go`), and
+  `completeRecordedEntry`'s (`internal/driver/mp_complete.go`).
 
-Two need no change. The abort's compared DEL (`completeDelAsRead`,
-`internal/driver/mp_abort.go:479-500`) runs only once the abort's prepare is the one op pending
-(`removableEntry`, `internal/driver/mp_abort.go:508-518`), so it removes the entry. `deleteObjIndex`'s
-untagged DEL at pool -1 (`internal/driver/delete.go:221-230`) is radosgw's `delete_obj_index`
-([rgw_rados.cc:6173-6190](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6173-L6190),
-[rgw_rados.cc:6787-6804](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6787-L6804)).
-The bypass purge sends it ahead of the bucket's removal, which takes the shards whole. The listing's
-sweep sends it for a completed upload's part entries (`internal/driver/list.go:795-812`), whose
-heads are that object's tails and stay, so an entry a late completion makes again names a stored
-object.
+Ceph has mended the class: a cancel, and a completion it skips, leave the entry's version
+([ceph/ceph#72097](https://github.com/ceph/ceph/pull/72097), merged on 2026-10-16). That code runs in the OSD,
+and neither release's has it, so a gateway can only send what a class without it leaves right.
 
-- **Layer:** driver. **Files:** `indexOp.cancel` in `internal/driver/indexop.go` and its callers
-  above; `expireStaleOps` in `internal/driver/mp_abort.go`; `resetCurrent` in
-  `internal/driver/delete_versioned.go`; `SetObjectAttrs` in `internal/driver/attrs.go` and
-  `completePlain` in `internal/driver/headwrite.go`; `linkVersion` in
-  `internal/driver/put_versioned.go`; `completeRecordedEntry` in `internal/driver/mp_complete.go`;
-  their specs, `indexop_test.go`'s pin of the cancel's request and of the version it leaves among
-  them; `docs/differences.md`, the text V22 marks "tracked by V26" and the entry "A versioned write
-  awaits its index completion"; in `docs/ceph-upstream-bugs.md`, the rgw-go lines of "cls_rgw
-  complete_op writes a stale epoch back when it cancels" and of the entry V22 adds for R2-M1.
-  **Cluster:** no.
-- **Security boundary:** the versioned write's replay and quota accounting; adversarial review
-  applies (PP-14). Every text on the quota side, here, in `docs/differences.md` and in the registry,
-  states the mechanism only.
+- **Layer:** driver. **Cluster:** yes, both releases.
+- **Files:** `internal/driver/indexop.go` and `internal/driver/completion.go` (the cancel);
+  `internal/driver/mp_abort.go`, `internal/driver/mp_cleanup.go` and `internal/driver/delete_versioned.go`
+  (the cancels sent beside the manager); `internal/driver/attrs.go`, `internal/driver/headwrite.go`,
+  `internal/driver/put_versioned.go` and `internal/driver/mp_complete.go` (the completions in place); specs;
+  `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: the request path and quota accounting. Adversarial review applies (PP-14).
+  Every text on the quota side states the mechanism only.
+- **Decision:** the op that changes the entry compares it as read, and a cancel carries the entry's own
+  version. `completeNullDel` works so today. Rejected:
+  - a version read and not compared: a removal that completes in between is lowered just the same;
+  - a check of the head before the completion: the head is in another pool, so no op covers both;
+  - V54's version alone: this gateway does not know what another one wrote.
 - **Behaviour:**
-  1. No rgw-go cancel changes an index entry's version. Each reads the entry the cancel changes, as
-     `bi_get` answers it (`getInstanceEntryBI`, `internal/driver/olh_index.go:301-312`), and sends
-     its cancel at the entry's own version, with an OMAP_CMP of the bytes read ahead of the class
-     call in the same op, as the abort's DEL compares (`completeDelAsRead`). A write that lands
-     between the read and the cancel changes the bytes: the compare refuses the cancel, nothing is
-     written, and the next round reads again.
-  2. No completion of an in-place rewrite, the third group above, lands on an entry a removal has
-     completed on, or below the version the entry holds. After its head write the writer reads the
-     entry the same way and sends:
-     - nothing when its op's tag is no longer pending, a completion the class would refuse
-       ([cls_rgw.cc:1066-1073](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1066-L1073),
-       [cls_rgw.cc:1201-1208](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1201-L1208));
-     - Behaviour 1's cancel when the entry does not exist, a removal having completed since the
-       prepare, or holds a version at or above the completion's on its pool;
-     - otherwise its ADD, under the same compare.
-
-     A removal completing between the read and the ADD refuses the ADD, and the next round cancels.
-     Each writer answers as today, except that a rewrite with `headWrite.expect` whose completion
-     cancels links nothing and answers as its head write answers a removed head, NoSuchKey
-     (`internal/driver/headwrite.go:602-605`), and `completeRecordedEntry`'s callers answer as for a
-     completion that fails (`internal/driver/mp_complete.go:650-652`,
-     `internal/driver/mp_abort.go:328-330`). `SetObjectAttrs` then awaits its completion of every
-     entry, as it already awaits one of a plain or null entry on a versioned bucket.
-  3. The mechanism, and why. Each candidate leaves a path:
-     - a cancel at the version of the head the op read: another write of that head between the read
-       and the removal carries a higher version, and its late completion still passes;
-     - a cancel at the entry's version read earlier and not compared, `resetCurrent`'s form: a
-       removal completing between the read and the cancel is lowered just the same;
-     - a head check before the completion: the head is in a data pool and the entry in an index
-       shard, so no op covers both, and a removal between the check and the completion leaves the
-       state; the cancels still lower the version;
-     - the cancels alone: a stale completion lowers it too, the first form above.
-
-     Reading the entry and comparing it in the op that changes it closes each, and is the shape the
-     abort's DEL has and V25's link compares take. Its cost is one index read for each cancel, a
-     failure path, and for each in-place completion, and `SetObjectAttrs` waits for its completion
-     of a version. The completions of PutObject's, CopyObject's and CompleteMultipartUpload's other
-     writes of a plain or null key keep their form: a read before each would add an index read to
-     every such write. The registry entry records that they meet the defect as radosgw's do, and
-     Behaviour 8 traces the null version.
-  4. Each read and its op run within `olhAttempts` rounds (`internal/driver/olh.go:33`). Once those
-     are spent the op is left pending and logged, as a head write that times out leaves its prepare
-     (`internal/driver/headwrite.go:596-600`), and the request answers as it does today. A cancel
-     after a prepare whose outcome is unknown must still reach the shard after that prepare, as
-     `resetCurrent` requires today (`internal/driver/delete_versioned.go:1076-1085`), with the read
-     in between. The read and the op run past the request's end, as the unawaited cancel does today.
-  5. The RADOS state stays one radosgw writes. A cancel at the entry's own version writes the bytes
-     the class writes for a completion it skips as stale at the entry's own epoch, an ADD is
-     radosgw's ADD, and the compare writes nothing. Record in `docs/differences.md` the cancel's
-     version, the entry's where radosgw's is pool -1 and epoch 0, and the awaited attribute write;
-     replace the text V22 marks "tracked by V26".
-  6. radosgw is recorded, not fixed. Its `set_attrs` cancel, every `cls_obj_complete_cancel` it
-     sends and its stale completions still lower an entry's version on a mixed fleet. An rgw-go
-     completion that meets an entry radosgw lowered still reads it as not existing and cancels, so
-     the state then needs radosgw's own late completion. The two registry entries' rgw-go lines say
-     what rgw-go does now and what still meets the defect (Behaviour 3). The counted entry with no
-     head that radosgw can still leave goes among the counted records with no data that no S3
-     request reaches, which V24's DeleteBucket PR names.
-  7. V22's transition head check stays.
-  8. Trace, before implementing: the null version. Its data's head is the OLH head, which a removal
-     leaves, so a second removal of its data is refused by its guard and cancels (V22's adversarial
-     R1.4, not run). Say whether a late completion then meets the null data's entry; the specs pin
-     the answer.
-- **Specs:** on both releases, against the emulator:
-  - Q3: an attribute write AW reads version X's head, prepares and writes it, its completion held; a
-    second attribute write AW2 reads X's head and prepares; a delete unlinks X, and its replay removes
-    the head and completes; AW2's head write finds the head gone and cancels; then AW's completion
-    lands. X's head, instance entry and list entry are gone, and the bucket's stats count the
-    versions stored. The same with the transition as the late writer (V22's R2-I1);
-  - two late completions: AW and AW3 both write X's head before the removal, and their completions
-    land after it, AW's first. X is gone as in Q3;
-  - each cancel of the first two groups, landing on an entry a removal completed on while another op
-    stayed pending, leaves the entry at the removal's version; the cancel of a failed write's fresh
-    entry still removes it;
-  - a prepare, a completion or a removal landing between a cancel's or a completion's read and its op
-    refuses the op, and the next round acts on the entry as it then is; the spent bound leaves the op
-    pending and the answer as today;
-  - CompleteMultipartUpload's retry and the abort, `completeRecordedEntry` after a removal of the
-    recorded version completed: no entry is made again, and each answers as Behaviour 2 says;
-  - an attribute write that meets no race completes as today, its entry's meta and the stats as
-    today;
-  - the null version, as Behaviour 8 finds;
-  - Q3 with AW2's cancel sent as radosgw's, at pool -1 and epoch 0: with AW's completion rgw-go's,
-    X is gone; with a late completion sent as radosgw's, the state stays, pinned as recorded;
-  - V21's adversarial harness with V22's adversarial additions, Q3 and RS1 among them, 2000
-    schedules a family, its radosgw model completing an ENOENT removal as radosgw does (V22's
-    adversarial R1.4): no instance entry without its head in any family rgw-go runs alone, Q/P3 and
-    Q3 gone for both late writers, the radosgw families as V25 leaves them, and no new dangling,
-    lost-delete or acknowledged-and-kept outcome;
-  - V22's and V25's specs, and the interleavings V21's specs pin, stay as they are.
-- **Depends on:** V22 and V25. V25 changes `linkVersion`, the CompleteMultipartUpload retry
-  around `completeRecordedEntry` and the relist around `resetCurrent`, and its linkers read the
-  instance entry these completions and cancels write, so this task goes after it.
-  **Does not gate:** V24. V24's DeleteBucket check refuses a bucket that a counted record with
-  no data occupies (its Behaviour 6), the entry this task closes is one, and the admin bucket
-  removal with purge-objects is the operator's way out until this task lands. **PR:** one.
-  **Brief:** about 45 lines.
+  1. No cancel of rgw-go's changes an index entry's version. Each reads the entry and sends its cancel at the
+     entry's version, comparing the bytes read in the same op. A write that lands in between refuses the op,
+     and the next round reads again.
+  2. No completion in place, the last group above, makes again an entry that a removal has completed on, or
+     applies below the entry's version. After its head write the writer reads the entry and sends nothing when
+     its tag is no longer pending, Behaviour 1's cancel when the entry does not exist or holds a version at or
+     above its own, and otherwise its ADD, under the same compare.
+  3. Each writer answers as today, with two exceptions. A write with `headWrite.expect` whose completion
+     cancels links nothing and answers as over a removed head, NoSuchKey. `completeRecordedEntry`'s callers
+     answer as for a completion that fails.
+  4. The completions of other writes of a plain or null key keep their form, so an ordinary write costs no op
+     more. What V54 leaves open between two gateways stays recorded.
+  5. The rounds are bounded by `olhAttempts`. Past them the op stays pending and is logged, as after a head
+     write that times out. The read and the op outlive the request, as the cancel does today. A cancel after a
+     prepare whose outcome is unknown still reaches the shard after that prepare. No request waits for a
+     cancel that it does not wait for today.
+  6. A radosgw's cancels and stale completions still lower an entry, which is recorded.
+- **To settle first:**
+  1. What the read costs where many write one key and most of them lose: the 50 writers' spec, before and
+     after. If the rounds run out there, say what the manager does in place of a read.
+  2. Whether a late completion can meet the entry of the null version's data after a removal, whose head stays
+     as the OLH head. The specs pin the answer.
+- **Specs,** on a cluster of each release, the steps held with T-12's wrapper:
+  - Q3: an attribute write's completion held after its head write; a second one prepares; a delete removes the
+    version; the second one's head write is refused and cancels; the first one's completion lands. No entry of
+    the version is left, and the stats count the versions stored. The same with a lifecycle transition as the
+    late writer, and with two late completions, the older first.
+  - V60's order, through one gateway and through two: the newer write listed.
+  - Each cancel above on an entry with another op pending: the entry's version as it was. The cancel of a failed
+    write's new entry still removes it.
+  - A prepare, a completion and a removal between the read and the op: refused, then judged anew.
+  - CompleteMultipartUpload's retry and the abort after a removal of the recorded version: no entry made again.
+  - Q3 with the second cancel a radosgw's: gone where the late completion is rgw-go's. With both a radosgw's the
+    state stays, as recorded.
+  - The ops of an attribute write that nothing races: one index read more, and its completion awaited.
+  - `make check-schedules` at its default, green.
+  - **Breaks:** no compare; the version read and not compared; -1:0; an ADD sent over an entry that does not exist.
+- **s3-tests (PP-19):** none: the race needs steps held apart.
+- **Exclusions and registry:** `docs/differences.md`, "An index completion older than its entry's newest goes as a
+  cancel" and the text marked "tracked by V26"; the rgw-go lines of "cls_rgw complete_op writes a stale epoch back
+  when it cancels".
+- **Depends on:** V54, merged. Not beside V59, V60 or V64, which change the same cancel, nor V48. V60's order and the
+  one V64 measured both need a cancel that lowers an entry, so this task goes before them. **PR:** one, or one for the
+  cancels and one for the completions in place. **Brief:** about 35 lines.
 
 ### Task V27: a delete naming `null` takes the null marker over kept data on an object-lock bucket
 
@@ -2942,13 +2873,13 @@ Mechanism only:
   [rgw_rados.cc:3308-3318](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3308-L3318)).
 
 - **Layer:** op and driver. **Files:** a `DeleteParams` field in `internal/op/object.go`, and an
-  error the refusal wraps, with opfakes, driverfakes and memstore as the hot-file rule for that
+  error the refusal wraps, with opfakes and driverfakes as the hot-file rule for that
   file says; the three store paths that refuse (Behaviour 2), in `internal/driver/delete.go`,
   `internal/driver/delete_versioned.go` and `internal/driver/olh.go`; the op layer's lock check
   (`deleteUnderLock` in `internal/op/objectlock.go`); the admin removals that set the field (the
   object removal in `internal/op/adminbucket.go` and `PurgeObjects` in `internal/op/adminpurge.go`);
-  a read of a bucket instance past the metadata cache on `op.BucketStore` (`internal/op/bucket.go`),
-  the driver's beside `GetBucketInstance` in `internal/driver/bucket.go`; lifecycle's removals
+  the read of a bucket instance past the metadata cache that `op.BucketStore` has since V42
+  (`GetBucketInstanceUncached`); lifecycle's removals
   (`expireCurrent`, `markCurrent` and `removeVersion` in `internal/driver/lc_actions.go`, and
   `lcBucket.current` in `internal/driver/lc_bucket.go`); their specs, the op layer's over the RADOS
   store in `internal/driver/delete_lock_op_test.go` and lifecycle's in
@@ -2958,11 +2889,11 @@ Mechanism only:
   registry entry above. For the write side (Behaviour 7): the head write (`writeMeta` and
   `doWriteMeta` in `internal/driver/headwrite.go`) and its three callers
   (`internal/driver/put.go`, `internal/driver/copy.go`, `internal/driver/mp_complete.go`); the
-  writes' params in `internal/op/object.go` and `internal/op/multipart.go`, with opfakes,
-  driverfakes and memstore; the three ops (`internal/op/putobject.go`,
+  writes' params in `internal/op/object.go` and `internal/op/multipart.go`, with opfakes
+  and driverfakes; the three ops (`internal/op/putobject.go`,
   `internal/op/copyobject.go`, `internal/op/completemultipart.go`); their specs over the RADOS
   store; a `docs/differences.md` entry for the write; the rgw-go lines of the two registry
-  entries the registry sweep writes for the writes' side. **Cluster:** no.
+  entries the registry sweep writes for the writes' side. **Cluster:** yes, both releases.
 - **MFA delete**, added on 2026-12-22 from V42's adversarial review (F6): the stale record hides MFA
   delete as it hides object lock. The ops ask for the MFA code on the request's record
   (`MFAEnabled`, `internal/op/deleteobject.go` and `internal/op/deleteobjects.go`), so a delete of
@@ -3113,15 +3044,14 @@ Mechanism only:
        tails a streamed write has already stored under its first key.
      - Record the write in `docs/differences.md` beside the two delete entries, and what rgw-go
        does in the rgw-go lines of the registry's entries for the writes' side.
-- **Specs:** on both releases, against the emulator:
+- **Specs:** on a cluster of each release, a step held with T-12's wrapper where one is named between two others:
   - R1L's shape: a versioning-enabled bucket with v1; a request's record read before
     PutObjectLockConfiguration; object lock enabled and a legal hold written on v1 through a fresh
     record; then DeleteObject and DeleteObjects naming v1 with the old record. Each answers 403
     AccessDenied, "forbidden by object lock", and v1 stays, with the delete's own replay and with
     another request's replay first. The same with a COMPLIANCE retention, and with a GOVERNANCE one,
     which refuses without the bypass header and passes with it for a requester allowed the bypass;
-  - the lost notify: two stores on one emulated cluster, the enable's notify failed (`FailNotify`,
-    `internal/testutil/fakerados/cluster.go:371`), the second store's DeleteObject refused as above,
+  - the lost notify: two stores on one cluster, the enable's notify failed by the wrapper, the second store's DeleteObject refused as above,
     and its next request reading the current record from the cache;
   - a lock written between the store's read and its removal, on each of the three paths (a write
     hook): the removal refused, then 403 on the next round;
@@ -3165,12 +3095,10 @@ Mechanism only:
   No s3-tests test: a request in flight across PutObjectLockConfiguration, a lost notify, or an
   object-lock bucket whose versioning is not enabled, which only a metadata put stores, is not
   something an S3 client can arrange.
-- **Depends on:** V24, V25, V26 and V27; V24's Behaviour 7 PR, which adds the registry entry.
-  V27 changes `deleteUnderLock` and lifecycle's `removeVersion`, the code this task changes,
-  and this task's read of a target named `null` is V27's. The store paths are shared with V25,
-  whose links go through `setOLH` in `internal/driver/olh.go`, and with V26, which changes the
-  cancels in `internal/driver/delete.go` and `internal/driver/delete_versioned.go`, so this
-  task goes after both, as the Order has it. **PR split:** the delete side (Behaviours 1 to 6),
+- **Depends on:** V24, V25 and V27, all merged. V26 changes other functions of the same files: either
+  order, the later rebases. The delete side is not beside V71 or V62, which change `deleteChecked` and
+  `deleteUnderOLH`; the write side is not beside V50, V55 or V63, which change `writeMeta`. The paths and
+  lines above are of 2026-11-28: find each function by its name. **PR split:** the delete side (Behaviours 1 to 6),
   then the write side (Behaviour 7), which uses the first's read past the cache and its op
   error. **Brief:** about 50 lines for the delete side and about 35 for the write side.
 
@@ -4235,6 +4163,11 @@ left it rather than changing it — "F5 is an unsettled observation about `compl
     examine first, since V33's ruling hands the repair to it and the null version it repairs can be
     listed; whether the consumer's claim and its own unlisted test exclude that is exactly what is
     unsettled.
+  - **Every completion clears the flag, not only a cancel.** The reset stands before the class looks at the op, so a
+    PutObjectTagging of a listed, current version clears it from the instance entry through either gateway, and
+    neither the class nor radosgw reads it from there. rgw-go reads it there twice, in `keepCurrent`
+    (`internal/driver/lc_transition.go`) and in `writesBegun` (`internal/driver/purge_finish.go`), and both take a
+    cleared flag for what a write leaves.
   - **No client-visible consequence is known.** The reviewer found none — listings read the list
     entry and a stat follows the OLH's own target — and did not build the schedule. Status
     unreproduced (PP-11).
@@ -4627,16 +4560,15 @@ releases, against the emulator. Schedules run on a real Squid cluster on 2026-12
   and its link; V49's specs of a clear that moves the entry under W's reads, whose 503 becomes the 200 of behaviour 2.
   The fourth order, with the other writer's link a named version's and a plain DELETE's: the null version is not listed
   over no data, and the marker stands.
-  V43's schedule family, arm W+D+R, and V45's, arms GRW, GGRW and oGNW, 6000 seeds,
-  with no LISTED-NO-DATA; arm oGGGW, seed 5089, 400 runs, since a seed does not fix the order, with none;
+  `make check-schedules` with no known-defect line for V46, 12,000 schedules a family that holds null PUTs, GETs and
+  DELETEs of `null`, a radosgw's replay among them;
   the third order with its steps held on a real cluster, the clear's head removal let go after W's completion and
-  before W's init; three GETs beside a PutObject on a real cluster, 12,000 schedules, with none either;
-  V43's W+N, X+N and W+D+Q+G stay at none.
+  before W's init; three GETs beside a PutObject on a real cluster, 12,000 schedules, with none either.
 - **s3-tests (PP-19):** none: the race needs steps held apart.
 - **Exclusions and registry:** `docs/differences.md`: the paragraph "One schedule can still end
   listed over no data" goes. radosgw's own link and removal still reach the state, as that entry says.
-- **Depends on:** V43, merged; after V45, which changes `olh.go` and the same specs; after V49, whose refused
-  clear the third order needs. **PR:** one. **Brief:** about 30 lines.
+- **Depends on:** V43, V45 and V49, all merged. Not beside V65 or V55, which change `linkNull` too, nor V68; in
+  either order, but V65 and V68 first, as each loses more. **PR:** one. **Brief:** about 30 lines.
 
 ### Task V47: a copy of a short object onto itself lands old bytes over a newer write
 
@@ -4687,7 +4619,7 @@ a tail is copied so, and ran both on main (88a00c53a9d) on the emulator.
 Known since phase 1 (`docs/ceph-upstream-bugs.md`, "A CompleteMultipartUpload that loses its head write's race
 leaks its parts"), on main, and left open by V44. No task carried it.
 
-- **Layer:** driver. **Cluster:** no.
+- **Layer:** driver. **Cluster:** yes, both releases.
 - **Files:** `internal/driver/mp_complete.go` (`completeLocked`, `retireUpload`), `internal/driver/mp_complete_test.go`,
   `internal/driver/lost_overwrite_test.go`; `docs/ceph-upstream-bugs.md`, `docs/differences.md`.
 - **Security boundary:** yes: it queues stored data for removal. Adversarial review applies (PP-14).
@@ -4707,13 +4639,14 @@ leaks its parts"), on main, and left open by V44. No task carried it.
   3. A completion lost on `If-None-Match: *` or on a condition naming an ETag keeps its upload and its parts.
   4. The parts are queued only while the completion still holds the upload's lock.
 - **Seams:** `headResult` says whether the head that won names the write's data.
-- **Specs:** on both releases: a PUT, a copy and another upload's completion there; another completion of the same
+- **Specs:** on a cluster of each release: a PUT, a copy and another upload's completion there; another completion of the same
   upload there; a copy of the winner's object. `make check-schedules` drops its
   known-defect line for V48 (`internal/driver/schedule_known_integration_test.go`).
 - **s3-tests (PP-19):** none: the race needs steps held apart.
 - **Exclusions and registry:** the registry entry's rgw-go line; a new difference.
 - **Depends on:** V44, merged; V43 for `completeLocked`, whose text it changes; WP-57, without which
-  `completedUpload` does not know a radosgw's head, and this task would free the parts of a live object. **PR:** one. **Brief:** about 20 lines.
+  `completedUpload` does not know a radosgw's head, and this task would free the parts of a live object, merged; WP-59, which lets a second completion of an upload link
+  or remove what the first wrote, and so changes which parts a lost completion may free. Not beside V50 or V51. **PR:** one. **Brief:** about 20 lines.
 
 ### Task V49: an acknowledged null write is in no listing when a delete of the null version clears the key's OLH
 
@@ -4818,7 +4751,7 @@ success. With the write sent once, none of 4,133 did.
 
 V47's review reproduced it on main (34370777bf1) and on V47, on both releases, on the emulator.
 
-- **Layer:** driver. **Cluster:** no.
+- **Layer:** driver. **Cluster:** yes, both releases.
 - **Files:** `internal/driver/copy.go` (`ontoItself`), `internal/driver/self_copy_test.go`,
   `internal/driver/copy_test.go`; `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
 - **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
@@ -4831,14 +4764,22 @@ V47's review reproduced it on main (34370777bf1) and on V47, on both releases, o
 - **Tried:** the one-line change, on both releases: no loss in the three forms and three kinds, undisturbed copies work.
 - **Behaviour:** the copy is guarded, shares its tails without references and answers 409 or 404 exactly as one whose
   source has no `versionId`. A named version copied over the null version stays an overwrite.
+- **Ceph's fix, whole:** Ceph has merged its guard for a copy onto itself
+  ([ceph/ceph#72101](https://github.com/ceph/ceph/pull/72101), 2026-12-09). rgw-go has the guard and not what follows a
+  refusal: there the copy starts again from the source as it is now, conditions included, twice at most, and then
+  answers 500 InternalError. rgw-go answers 409 at the first refusal, an attribute write's included. This task copies
+  again as Ceph does, for every copy onto itself: each round judges the request's copy-source conditions on the object
+  it reads, a source that is gone answers 404, and the tails a streamed round wrote are freed before the next. A second
+  PR, since it changes the answer of every such copy.
 - **Seams:** none new.
 - **Specs:** V47's, with the source named `null`; its spec "is none from a source that names the null version" and
-  copy_test.go's "takes references for a source naming the null version" turn round.
+  copy_test.go's "takes references for a source naming the null version" turn round. For the second PR: a tag write and
+  a PUT before the first round, before two and before three; `x-amz-copy-source-if-match` whose ETag a PUT replaced: 412.
 - **s3-tests (PP-19):** a copy onto itself with `?versionId=null` and REPLACE keeps data and sets metadata, on an
   unversioned and a suspended bucket.
-- **Exclusions and registry:** the last bullet of "A copy onto itself is guarded on the head it read"; the registry
+- **Exclusions and registry:** the last bullet of "A copy onto itself is guarded on the head it read", and the one on the 409; the registry
   entry on radosgw's copy onto itself gains the form.
-- **Depends on:** V47, whose `ontoItself` it changes. **PR:** one. **Brief:** about 15 lines.
+- **Depends on:** V47, merged. Not beside WP-59, V48 or V50. **PR:** two. **Brief:** about 15 lines.
 
 ### Task V52: a read that overlaps a delete finds an empty object where the null version was
 
@@ -4865,6 +4806,10 @@ V47's review found it with a random schedule on main (34370777bf1) and on V47, o
     a new head of attributes alone: it compares a write tag only where its read found one (`SetObjectAttrs`,
     `internal/driver/attrs.go`). Both answer success, and the key stays listed over no data (seed 549 of the family of
     overwrites on a suspended bucket).
+- **C19 is the same state, by reading:** a DELETE of `null` inside a transition's replay leaves the OLH head naming the
+  null version, no data and no pending attr, and the log untrimmed. Nothing replays that log, as a read does so only for
+  a pending attr. So the second follow below replays the log whether or not an attr is pending, which clears the key or
+  names the version below. First step: run C19's schedule on a cluster with that follow.
 - **Behaviour:** a followed OLH head whose target is the null version, and which holds none of its data, is not an
   object: the read follows the OLH again, within its bound, and answers what is current, or NoSuchKey. No read answers
   an object without an ETag because a delete was under way. The read that begins an attribute write or a transition is
@@ -4877,10 +4822,11 @@ V47's review found it with a random schedule on main (34370777bf1) and on V47, o
 - **Seams:** none new.
 - **Specs:** on a cluster of each release with T-12's wrapper, the schedule of seed 3331, step by step, for GET, HEAD and
   CopyObject; the order above, for the same three, for each attribute write and for a transition, the PUT's link let go
-  at the end: nothing listed, no data, no head. With a newer named version in the key: each acts on that one.
+  at the end: nothing listed, no data, no head. C19's schedule, the DELETE before and after each op of the replay: the
+  key absent, or the version below current, and the log empty after one read. With a newer named version in the key: each acts on that one.
 - **s3-tests (PP-19):** none: it needs steps held apart.
 - **Exclusions and registry:** check radosgw's `get_obj_state` at both tags; an entry if it does the same.
-- **Depends on:** T-12's tools, for the specs; V47 touches none of its functions. **PR:** one. **Brief:** about 20 lines.
+- **Depends on:** nothing open: T-12's tools are on main. Not beside V68 or V70, which change the clear; V47 touches none of its functions. **PR:** one. **Brief:** about 20 lines.
 
 ### Task V53: a listing's late repair lists a key a delete has removed
 
@@ -5052,18 +4998,18 @@ by step on both releases, on the emulator, and with real requests on a Squid and
 - **Depends on:** the change to V44's 50 writers' spec that forces the schedule (branch `stale-entry-spec`); not V47.
   **PR:** one. **Brief:** about 25 lines.
 
-### Task V55: a PUT or a DELETE without a version that meets an index entry without data keeps the key's version marker
+### Task V55: a PUT or a DELETE without a version keeps the key's version marker, and puts a lost one back
 
-- **Layer:** driver. **Cluster:** no.
+- **Layer:** driver. **Cluster:** yes, both releases.
 - **Files:** `internal/driver/headwrite.go`, `internal/driver/put_versioned.go` (`linkNull`), the null delete marker's
-  link, `internal/driver/delete_versioned.go` (`dropDataless`), their specs; `docs/differences.md`,
-  `docs/ceph-upstream-bugs.md`.
+  link, `internal/driver/delete_versioned.go` (`dropDataless`), lifecycle's Expiration of a current version, their specs;
+  `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
 - **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
 - **Why:** V53 takes such an entry only on a DELETE of `null` and a purge. On a suspended bucket, a PUT or a DELETE
   without a version that meets it while the key has an OLH entry links over it: the class turns the plain entry into
   the null version's own and writes no marker. The older null delete marker stays listed, a second entry marked
   latest. A later DELETE of `null` answers NoSuchKey (204 to a client) with the PUT's data listed and served, and a
-  purge answers BucketNotEmpty. C22's behaviour 2 mends the DELETE that follows, not the lost marker or the older
+  purge answers BucketNotEmpty. C22 mends the DELETE that follows, not the lost marker or the older
   delete marker's entries. On a bucket never versioned, a PUT without a version over a key that a radosgw write naming a
   `versionId` gave versions does the same to an older null version. V53's DELETE takes both off the listing, and the
   older one's count stays in the bucket's stats.
@@ -5072,6 +5018,22 @@ by step on both releases, on the emulator, and with real requests on a Squid and
   without a version then answers 200 and leaves no marker, and a DELETE of `null` answers 204 with that PUT's data
   still listed and served. A null PUT under way answers 503 with its data stored. On an enabled bucket a DELETE without
   a version leaves the late entry listed as the latest.
+
+  **The marker is gone.** A DELETE of `null` that took a late entry leaves the key with an OLH entry and no plain entry.
+  A radosgw's DELETE does that too, so V56 does not end the state. T-12's work on V76 ran it on 2026-12-25, on v19.2.7
+  and v20.2.4 alike, with one radosgw alone, on a key of a suspended bucket with a version v1 and a null version:
+  1. A DELETE of `null` is held between its index prepare and its completion. A PUT without a version links over it, and
+     the null version's list entry takes the DELETE's pending op.
+  2. A listing writes that entry over the version marker. The null version is listed twice and counted once more.
+  3. A DELETE of `null` answers 204 and removes both. No plain entry is left.
+  4. A later PUT without a version, through either gateway, answers 200 and writes no marker.
+  5. A DELETE of the key answers 204 and links a null delete marker. The PUT's data stays listed beside it and is served
+     by its version id, and a DELETE of `null` answers 204 and removes neither. rgw-go's next DELETE of the key links a
+     second null delete marker.
+
+  rgw-go's lifecycle does no better: Expiration links the delete marker and leaves the data, and
+  NoncurrentVersionExpiration removes v1 and never the null version. Once the bucket is enabled again, each PUT of the
+  key answers 404 NoSuchKey through either gateway, since the link finds no null version to demote.
 - **To settle first:** where the entry is seen at no cost to an ordinary write. A compare in the link's own op, that
   the plain entry is the version marker, sees every state above and costs no read. A read of the plain entry only when
   the head is an OLH head without null data misses the state a PUT of a version leaves.
@@ -5082,21 +5044,34 @@ by step on both releases, on the emulator, and with real requests on a Squid and
      delete marker is listed, and the stats are what they are without the late update.
   2. A write under way is never taken for one. A lost compare starts the write's index step again.
   3. A shard whose v20 reshard is in its log state is refused as V53 refuses it.
-  4. The op counts of a PUT and a DELETE that meet no such entry are unchanged, or the one read is recorded.
-- **Specs:** on both releases, over the marker of a DELETE without a version, alone and with a version v1 under it:
+  4. A PUT and a DELETE without a version, lifecycle's Expiration, and a link that the class refuses as above, that find
+     no plain entry where an OLH entry stands put the marker back before they link, only if there is still no plain
+     entry. The null version that was behind it is then replaced or demoted as any other, with its data and its count,
+     and a DELETE of `null` works again.
+  5. The op counts of a PUT and a DELETE that meet neither state are unchanged, or the one read is recorded.
+- **Specs:** on a cluster of each release, over the marker of a DELETE without a version, alone and with a version v1 under it:
   late update, then PUT; then DELETE; each followed by DELETE of `null` and by a purge, which removes the bucket. The
   entry changed between the read and the removal. The "held" case, a late update between a delete's unlink and its
-  clear: PUT, then DELETE of `null`, which today answers success and leaves the PUT's version. Breaks: no removal; no
-  marker put back; no compare.
+  clear: PUT, then DELETE of `null`, which today answers success and leaves the PUT's version. The marker gone, by the
+  five steps above with a radosgw's DELETE and with rgw-go's: then PUT, DELETE of the key, Expiration and a PUT once
+  the bucket is enabled again, each followed by DELETE of `null` and by a purge; and a write under way that prepares the
+  plain entry between the look and the marker. Breaks: no removal; no marker put back, in either state; no compare.
 - **s3-tests (PP-19):** none: the race needs steps held apart.
 - **Exclusions and registry:** `docs/differences.md`; the registry entry "radosgw's listing repair of a key's plain
-  entry lands after a delete and overwrites the version marker".
-- **Depends on:** V53, and V56, whose rule it uses. Before C22, which then keeps only the states radosgw leaves.
+  entry lands after a delete and overwrites the version marker", and "radosgw's listing repair of a null version's list
+  entry overwrites or removes the key's version marker".
+- **A bucket in the state already:** nothing mends it today, run on both releases. radosgw-admin's `bucket check --fix`,
+  with and without `--check-objects`, `bucket check olh --fix` and `bucket check unlinked --fix` change nothing, and
+  `object reindex`, run on v20.2.4 alone, lists the null version once more. radosgw's DeleteBucket answers
+  BucketNotEmpty once every listed version was deleted with 204. `bucket rm --purge-objects` removes the bucket and
+  leaves the null version's head in the data pool. Behaviour 4 mends a key at its next write, DELETE or Expiration
+  through rgw-go, and C22 at its next DELETE of `null`, a purge's too. No task sweeps a bucket for such keys.
+- **Depends on:** V53, and V56, whose rule it uses. Before C22, which keeps the DELETE of `null` that finds no entry.
   **PR:** one. **Brief:** about 35 lines.
 
 ### Task V56: a DELETE of the null version removes the version behind a late listing repair
 
-- **Layer:** driver. **Cluster:** no.
+- **Layer:** driver. **Cluster:** yes, both releases.
 - **Files:** `internal/driver/olh.go` (`unlinkVersion`), `internal/driver/delete_versioned.go`,
   `internal/driver/list_versions_test.go`; `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
 - **Security boundary:** yes: a delete that removes data. Adversarial review applies (PP-14).
@@ -5119,18 +5094,18 @@ by step on both releases, on the emulator, and with real requests on a Squid and
      changes nothing.
   3. A purge removes the bucket. The stats are what they were before the update.
   4. A delete that meets no such state sends the ops it sent before, or the one read is recorded.
-- **Specs:** on both releases: the schedule above with an update from the plain entry and one from the null version's
+- **Specs:** on a cluster of each release: the schedule above with an update from the plain entry and one from the null version's
   list entry, then DELETE of `null`, DELETE of `null` with If-Match of each ETag, GET, and a purge; a PUT under way
   behind the marker; and a plain object's update landed after a PUT of a version, on a suspended and an enabled bucket,
   alone and with a null PUT under way that completes and one that cancels. Breaks: the write not compared; the plain
   entry taken when the head is its own; equal tags not taken.
 - **s3-tests (PP-19):** none.
 - **Exclusions and registry:** a difference; the two registry entries on radosgw's listing repair.
-- **Depends on:** V53. **PR:** one. **Brief:** about 35 lines.
+- **Depends on:** V53, merged. V55 and V57 use its rule, so it goes before both. Not beside V62 or V72. **PR:** one. **Brief:** about 35 lines.
 
 ### Task V57: a late listing repair between a delete's unlink and its removal leaves no entry behind
 
-- **Layer:** driver. **Cluster:** no.
+- **Layer:** driver. **Cluster:** yes, both releases.
 - **Files:** `internal/driver/olh.go`, `internal/driver/olh_index.go` (the replay's prepare, completion and clear),
   `internal/driver/purge.go`, specs; `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
 - **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
@@ -5150,18 +5125,19 @@ by step on both releases, on the emulator, and with real requests on a Squid and
   3. A purge over the entry an earlier delete left removes the bucket without waiting for the timeout only if no write
      can be behind it; otherwise it answers as today.
   4. A delete that meets no late update sends the ops it sent before.
-- **Specs:** on both releases: the update let go after the unlink, after the prepare, after the head's removal and
+- **Specs:** on a cluster of each release: the update let go after the unlink, after the prepare, after the head's removal and
   after the completion, each followed by a listing, the stats, a PUT and a purge; a PUT of the key at each of those
   points, listed and counted once. Breaks: no compare; an entry with a pending op taken.
 - **s3-tests (PP-19):** none.
 - **Exclusions and registry:** a difference; the registry entry.
-- **Depends on:** V53; V45 and V49, merged. **PR:** one. **Brief:** about 30 lines.
+- **First step:** run the first schedule on a cluster of each release. It is known by reading alone.
+- **Depends on:** V56, whose rule says which entry is whose; V45, V49 and V53, merged. Not beside V55, V68 or V70. **PR:** one. **Brief:** about 30 lines.
 
 ### Task V58: a radosgw's refused write takes the entry of a null marker a failed delete left, and writes answer 404
 
 V42's adversarial review found it (round 5), and V42 reproduced it step by step on both releases, on the emulator.
 
-- **Layer:** driver. **Cluster:** no.
+- **Layer:** driver. **Cluster:** yes, both releases.
 - **Files:** `internal/driver/olh.go` (the link of a write), `internal/driver/damaged_version.go`, specs;
   `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
 - **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
@@ -5181,19 +5157,20 @@ V42's adversarial review found it (round 5), and V42 reproduced it step by step 
 - **Rejected:** a DELETE that keeps the marker's entry from a radosgw's cancel: the class decides on the entry alone,
   and one that exists would be listed and counted as data.
 - **Seams:** none new.
-- **Specs:** the schedule above, then a write naming no version, one naming another, and a DELETE; a rival link between
-  the refused link and the removal; the op count of a write over a whole key. On both releases.
+- **Specs:** on a cluster of each release, the schedule above, then a write naming no version, one naming another, and a DELETE; a rival link between
+  the refused link and the removal; the op count of a write over a whole key.
 - **s3-tests (PP-19):** none: it needs a radosgw's write and a failed delete held in step.
 - **Exclusions and registry:** a difference, since a radosgw answers 404 there; the registry entry if a radosgw's own
   delete can leave the same.
-- **Depends on:** V42 and V45, merged. **PR:** one. **Brief:** about 20 lines.
+- **Depends on:** V42 and V45, merged. C21 takes the same dead entry off the list where an unlink meets it: one
+  removal serves both, so C21 goes first. **PR:** one. **Brief:** about 20 lines.
 
 ### Task V59: a failed null write leaves no empty null version
 
 WP-45's second review found it on 2026-12-23, on the emulator at both releases, on main too. No
 completion takes part.
 
-- **Layer:** driver. **Cluster:** no.
+- **Layer:** driver. **Cluster:** yes, both releases.
 - **Files:** the cancel of a refused write (`cancelWrite`, `internal/driver/headwrite.go`; `cancel`,
   `internal/driver/indexop.go`), the unlink of a version (`internal/driver/olh.go`); specs;
   `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
@@ -5211,23 +5188,27 @@ completion takes part.
      named version is kept or deleted. Once it is deleted, the key is absent: `GET` answers 404 and no listing names it.
   2. A null version that was written stays, whoever wrote it and whenever it landed.
   3. A write that is not refused sends no op more than now, nor does a refused one whose key never had a version.
+- **V61 is the same entry:** the class copies the prepared entry to the null version's list entry, its op still pending.
+  Here the write's cancel takes the instance entry and leaves the list entry; in V61 its completion settles the instance
+  entry and leaves the list entry pending. What mends the list entry after the one should mend it after the other.
 - **To settle:** whether the refused write mends the key after its cancel, or the unlink refuses to make a version
   current whose entry does not exist. The second also mends what a radosgw's refused write prepared, when the
   delete goes through rgw-go, but alone it leaves the null version listed beside a named version that is kept. The
   class decides on its own in the same op, so it takes a compare or a second step.
 - **Specs:** the schedule above with the PUT and the DELETE before each op from the refused head write on; the same with
   the named version kept, whose DELETE comes after the cancel; a null PUT that lands between them; a multipart
-  completion's undo beside them (WP-45, `docs/differences.md`). On both releases.
+  completion's undo beside them (WP-45, `docs/differences.md`). On a cluster of each release.
 - **s3-tests (PP-19):** none: it needs a head write that fails and an index op held.
 - **Exclusions and registry:** the registry entry's rgw-go line; a difference, since radosgw keeps the empty version;
   the line on it in "CompleteMultipartUpload checks its lock again once its head is written".
-- **Depends on:** WP-45 merged. **PR:** one. **Brief:** about 20 lines.
+- **Depends on:** WP-45, merged. C21's removal of a dead entry serves here once it judges a null version: C21 first is
+  cheaper, not needed. Not beside V26, V63 or V69. **PR:** one. **Brief:** about 20 lines.
 
 ### Task V60: on a bucket ever versioned, an older write of a key stays listed after a newer one through one gateway
 
 V54's third review found it and forced it on both releases, on the emulator (2026-12-23). It is older than V54.
 
-- **Layer:** driver. **Cluster:** its forced schedule, as an integration spec.
+- **Layer:** driver. **Cluster:** yes, both releases.
 - **Files:** `internal/driver/indexop.go` (`completeSync`, `completeDelSync`), `internal/driver/headwrite.go`
   (`completePlain`), `internal/driver/completion.go` (`entryOrder`), `internal/driver/null_completion.go`,
   `internal/driver/mp_hold.go` (`undoHead`), specs;
@@ -5259,12 +5240,13 @@ V54's third review found it and forced it on both releases, on the emulator (202
 - **s3-tests (PP-19):** none: the race needs steps held apart.
 - **Exclusions and registry:** the exception for these entries goes from `docs/differences.md`, "An index
   completion older than its entry's newest goes as a cancel", and from the #80894 entry.
-- **Depends on:** V54. **PR:** one. **Brief:** about 25 lines.
+- **First step, once V26 is in:** run the schedule. C's cancel then leaves B's version, so the class skips A's
+  completion. If nothing is left but what a skipped completion lowers, the task ends with its specs.
+- **Depends on:** V54, merged; V26, which mends the order above for two gateways as well. **PR:** one. **Brief:** about 25 lines.
 
 ### Task V61: a write begun before versioning leaves the null version's list entry pending
 
-C20's last check on a cluster met it, 2026-12-23, on Tentacle. V55, V56, V57, V59 and V60 are numbered
-on branches not merged yet.
+C20's last check on a cluster met it, 2026-12-23, on Tentacle.
 
 - **Layer:** driver. **Cluster:** yes, both releases.
 - **Files:** to be settled by the first step; likely `internal/driver/olh.go` and the write that completes
@@ -5291,6 +5273,7 @@ on branches not merged yet.
 - **s3-tests (PP-19):** none: it needs a write held while versioning is switched on.
 - **Exclusions and registry:** this trigger joins the registry entry above, with what a radosgw does; the two
   sentences that say no list entry is left pending are made true or corrected.
+- **Same entry as V59,** whose write cancels where this one completes: one change should mend both.
 - **Depends on:** C20, whose rule for the null version's list entry it extends, and V53, which changes how
   rgw-go's listing repairs an entry. **PR:** one. **Brief:** about 25 lines.
 
@@ -5351,7 +5334,7 @@ makes it.
   passes over such entries, as it would remove a bucket whose listing shows objects.
 - **Seams:** none new. The clear is V49's and the removal V53's, as merged.
 - **Specs:** integration specs against a radosgw, on both releases, beside those in
-  `test/integration/unversioned_olh_test.go`. None is added to fakerados or memstore (T-12).
+  `test/integration/unversioned_olh_test.go`. A step is held with T-12's wrapper.
   - `v3` alone, above and below another named version, above and below null data, and between two: after
     rgw-go's DELETE of `v3`, radosgw lists the others and serves the one below, and a PUT through radosgw
     naming no version reads back. With every version deleted by id, radosgw's DeleteBucket succeeds and the
@@ -5374,8 +5357,9 @@ makes it.
 - **Depends on:** V49 merged, whose guard on the OLH's clear a DELETE on such a bucket now reaches, and V53
   merged, which changes `removeVersion` and `RemoveDamagedVersions`. Not on C25, C26 or C27: they change a
   link and its replay (`olh.go`, `olh_heal.go`), and V62 changes neither file. C27's replay ends an unlink
-  too, so whichever of the two merges second runs the other's specs. V58 also builds on
-  `RemoveDamagedVersions`: either order, the later rebases. V37 follows V62. **PR:** one. **Brief:** about
+  too, so whichever of the two merges second runs the other's specs. C21 takes a dead
+  entry off the list where an unlink is refused for it, which is Behaviour 5 on a bucket ever versioned: C21
+  first, and this task calls its removal. Not beside V71, which changes `deleteUnderOLH`, V56 or V72. V37 follows V62. **PR:** one. **Brief:** about
   50 lines.
 
 ### Task V63: a null write to a key whose OLH entry outlived its OLH head is in no listing
@@ -5457,8 +5441,7 @@ Main's gate is the same by its source, and nothing has run on a cluster.
   the plain key is absent, which refuses every overwrite; clearing an OLH entry that holds a version, as main does,
   which takes the version's OLH from it.
 - **Seams:** none new.
-- **Specs:** on a real cluster of each release, through T-12's wrapper and fixture, with nothing added to fakerados
-  (T-12). The state is made by a removal whose clear the wrapper refuses, and once more by its entries stored directly.
+- **Specs:** on a real cluster of each release, through T-12's wrapper and fixture. The state is made by a removal whose clear the wrapper refuses, and once more by its entries stored directly.
   - PutObject, CopyObject and CompleteMultipartUpload over it: listed once by both gateways, the stats right, the plain
     entry alone left.
   - A PUT, and one with If-Match, over an object hidden by rgw-go and over one hidden by a radosgw. A DELETE of a
@@ -5509,6 +5492,14 @@ V54's fourth review met what is left of it on a Tentacle cluster, 2026-12-23. It
     leaves, and lands. The cancel lands next, one epoch below the DEL, which was the newest when it left, and takes the
     entry's version there. The DEL then applies, and removes the entry of the object that is stored: it is neither
     listed nor counted, and nothing is pending to mend it.
+  - **The other way round,** seed 3331 of T-12's "writes unversioned", on a cluster of each release: a key without data
+    stays listed. A PUT's ADD, a tag write's ADD and a DELETE's DEL leave in that order, each the newest as it leaves,
+    and land with the DEL first. The other two are pending, so the DEL leaves the entry in place as one that does not
+    exist. The PUT's ADD is older: the class skips it, and still sets the entry's version back to it. The tag write's ADD
+    is newer than that, and applies: the key is listed and counted, nothing is stored, and nothing is pending to mend it.
+  - One mend covers both, and a third end, where an older write's entry stays over a newer one's data: each needs
+    completions that land in another order than the one they were judged in. V26 does not cover the second, which has no
+    cancel in it.
   - librados and the OSD keep the order in which one client submits an object's ops, so only the way from the judging to
     librados lacks one.
   - **Measured** at the driver, four DELETEs of a key beside a PUT of it through one gateway on Tentacle: 13 of 96000
@@ -5529,19 +5520,23 @@ V54's fourth review met what is left of it on a Tentacle cluster, 2026-12-23. It
   5. A stop ends every such wait.
   6. *To settle: sync mode.* There the call returns when the op has been answered, so it has no submission to report.
      The completions go as V54 sends them, and the docs say so, unless the brief finds a way.
-- **Seams:** the client reports an op's submission. *To settle in the brief: its shape.* A new method of `Pool` needs
-  one in `internal/testutil/fakerados`, which takes the owner's yes first. A report through the write op needs none.
+- **Seams:** the client reports an op's submission. *To settle in the brief: its shape,* a method of `Pool` or a report through the
+  write op.
 - **Specs:** ops on one object, each submitted once the one before was, land in that order, in callback and in pipe
   mode; a failed submission reports too. The schedule above, with the DEL and the cancel held between the judging and
-  the submission: the ADD stays behind them, and the object is listed. An entry held so holds no other. A stop with one
+  the submission: the ADD stays behind them, and the object is listed. The order of seed 3331, with the two ADDs held there:
+  the DEL stays behind them, and the key is neither listed nor counted. An entry held so holds no other. A stop with one
   waiting. On both releases.
-- **Measured, before and after:** the run above, at least 96000 times, with none unlisted; and what a completion and a
+- **Measured, before and after:** the run above, at least 96000 times, with none unlisted, and none listed without data; and what a completion and a
   key that many write cost.
 - **s3-tests (PP-19):** none: the race needs steps held apart.
 - **Exclusions and registry:** the exception for three completions that change places goes from `docs/differences.md`,
   "An index completion older than its entry's newest goes as a cancel", from "Bucket index completions to one shard can
   land out of order" and from the #80894 entry.
-- **Depends on:** V54. **PR:** one. **Brief:** about 25 lines.
+- **First step, once V26 is in:** measure again. In the schedule above the DEL applies because the cancel lowered the
+  entry, and V26 ends that. What stays is three completions that change places, the oldest landing between the other
+  two: the class skips it and leaves its version. Seed 3331 is one of those, so V26 alone does not make this task needless: run it first.
+- **Depends on:** V54, merged; V26. **PR:** one. **Brief:** about 25 lines.
 
 ### Task V65: the late link of an overwritten null write undoes an acknowledged DELETE
 
@@ -5610,7 +5605,7 @@ releases. V49's author traced five seeds, and all five are one mechanism.
     replay removes the data.
 - **Out of scope:** a named version's link; a transition's; the link of a radosgw.
 - **Seams:** the olhLink given to `setOLH` carries the OLH entry as read, as a transition's does.
-- **Specs:** on a real cluster of each release, through T-12's wrapper and fixture, with nothing added to fakerados.
+- **Specs:** on a real cluster of each release, through T-12's wrapper and fixture.
   - W0's link held until a DELETE of `null` has sent its unlink, W1 answered before the DELETE began: 204, no data, no
     listing entry, the stats at zero. The same with W0's first link refused and its second held; with W0's link listing
     W1's data first; with a plain DELETE, whose marker stays current; over a key with a named version, which becomes
@@ -5622,19 +5617,16 @@ releases. V49's author traced five seeds, and all five are one mechanism.
     the log and its read of the head.
   - W0's own data stored and a DELETE that overlaps it: as on main.
   - The op counts of a null PUT that nothing races, equal to main's.
-  - On the emulator, the OLH schedules of two and three null PUTs beside a DELETE of `null`, GETs and a radosgw's
-    replay: 4,000 seeds an arm, on both releases, with a judge that fails where data stays that a DELETE begun after its
-    write had answered should have removed. None, where main has 1 or 2.
-  - Seed 2561 of T-12's schedules (`make check-schedules`), which is this defect. A known-defect line that names V65
-    goes with this task.
+  - `make check-schedules`, seed 2561 among them, which is this defect: 4,000 seeds a family that holds two null PUTs and
+    a DELETE, with none kept. The known-defect line for V65 goes with this task.
   - Breaks: no read of the log; no compare of the OLH entry; the compare on the first attempt alone; the guard on a
     write's own data as well; an overwritten write that never links; way given to a removal that is over; the head read
     before the log; `olh.ver` alone.
 - **s3-tests (PP-19):** none: the race needs steps held apart.
 - **Exclusions and registry:** `docs/differences.md`, "A replay keeps a version a link lists again after it read the
   log": which links may do so, and the two cases beside a radosgw.
-- **Depends on:** V46, which changes `linkNull` and `setOLH`'s compares; T-12's tools, for the specs. V68 judges a
-  removal in the same log alike: either order, and the second of the two uses the first's test. V58 and V59 change other
+- **Depends on:** nothing open: T-12's tools are on main. Not beside V46 or V55, which change `linkNull` too, nor V68,
+  which judges a removal in the same log alike: V68 first, and this task uses its test. V58 and V59 change other
   parts of `olh.go`: either order.
 - **PR:** one. **Brief:** about 30 lines.
 
@@ -5651,7 +5643,7 @@ Found on 2026-12-23 by T-12's schedules, on a cluster of each release. Their rev
   writes its head op and answers. A null write that begins after that lands its data on the head. Another replay still
   has the removal in hand, and carries it out on the new data. The write finds its entry gone, takes that for a later
   delete, and answers 200. Its data is with the GC, no DELETE was sent since it began, and nothing shows it. Two
-  sequences lead there.
+  sequences lead there, and in a third the write lands just before the head op.
   - **A. The log is left behind.** A DELETE of `null` writes its head op. Then its gateway stops, or its trim of the
     log fails. The key reads as without that version and nothing is pending on its head, so no read replays the log.
     A PUT lands its data and a pending attr. A GET that comes before the PUT's link replays the log from its start,
@@ -5667,7 +5659,19 @@ Found on 2026-12-23 by T-12's schedules, on a cluster of each release. Their rev
        nothing is pending there any more. `nullSeen` knows of no earlier data, since G1 has met none. It removes the
        PUT's data.
     6. The PUT's link finds no entry, and the PUT answers 200.
-  - radosgw has both, run on v20.2.6, and needs no reader: the PUT's own replay removes its data in A, and a late replay
+  - **C. The head op lands after the PUT's data.** Seed 4247 of "replays that clear the key's OLH", on a cluster of each
+    release. The null version is the key's only one, and a DELETE of it stopped once its removal was logged, its pending
+    attr on the head:
+    1. G1 reads the log, removes the data, completes the entry, and is slow to send its head op.
+    2. The PUT lands its data on the head, with a pending attr of its own, and completes its entry.
+    3. G1's head op lands: it compares the OLH's tag and `olh.ver`, and the PUT changed neither. `olh.ver` is now the
+       removal's epoch and the DELETE's pending attr is gone. The PUT's pending attr refuses G1's clear, and no trim
+       follows a clear refused so. The removal stays in the log.
+    4. G0 reads that head, then the log with the removal in it. The entry that the PUT made was never linked, so G0
+       waits three backoffs, and reads the head again after each.
+    5. Each of those reads shows the removal carried out. G0 does not look, and removes the PUT's data.
+    6. The PUT's link finds no entry, and the PUT answers 200. The key is 404.
+  - radosgw has A and B, run on v20.2.6, and needs no reader: the PUT's own replay removes its data in A, and a late replay
     removes what the head holds in B, whether the PUT has linked or not (registry, "radosgw's null version removal takes
     the data of a null PutObject that links after it").
 - **Decision:** a replay passes over a logged removal of the null version when the head that the removal itself has just
@@ -5675,6 +5679,12 @@ Found on 2026-12-23 by T-12's schedules, on a cluster of each release. Their rev
   from there. One head op writes both, after the removals. No op more: `removeVersion` reads that head as it is.
   - The head read just before the removal, and no earlier one. The one that the replay read before the log settles A
     and misses B, where the head op comes after it.
+  - Judged again in every round of the removal, on the head which that round reads. A replay can meet the PUT's data
+    before the record: in C, with G0's log read ahead of G1's head op, its first round finds none and a round after a
+    backoff finds it.
+  - It covers C as it stands: every read of G0's in steps 4 and 5 has the record. Whether the data landed before the
+    head op or after it is not asked. The replay that wrote the record had taken the data the removal was for, or had
+    left it on purpose, as refused, locked or a later write's, so what the head holds beside the record stays.
   - What comes between that read and the removal does no harm. The removal compares the write tag it read, so it takes
     the data that was there at the read or none. If the head op was not on the head yet, that data's write began before
     the removal was over, and may count as the earlier of the two.
@@ -5686,7 +5696,8 @@ Found on 2026-12-23 by T-12's schedules, on a cluster of each release. Their rev
 - **Behaviour:**
   1. A null write that begins once a removal is over keeps its data and its listing, whichever request replays the log,
      how late it is, and whether the write has linked or not. A removal is over when a request that replayed it has
-     answered, or when its head op is written.
+     answered, or when its head op is written. Null data that landed before that head op, and is on the head beside its
+     record, is kept alike (C).
   2. The replay's own removal is judged alike: a DELETE whose removal another replay has carried out answers 204 and
      leaves what was written since. One with a condition is judged so before its condition is compared again, so it is
      not answered as refused.
@@ -5711,6 +5722,7 @@ Found on 2026-12-23 by T-12's schedules, on a cluster of each release. Their rev
     head, and its data is kept without the rule too;
   - of 3,000 random schedules of two or three GETs beside one or two PUTs on Squid, 2 lost a write answered 200 without
     the rule and none did with it, V52's, V69's and V70's rules in as well.
+  - C was drawn later: the rule has not run in it, and its spec comes first.
 - **Specs,** on a cluster of each release with T-12's wrapper, each with an older version in the key and with the null
   version alone:
   - A: the DELETE stopped at its trim, or at its clear where the null version was the only one; a trim that fails to the
@@ -5718,15 +5730,18 @@ Found on 2026-12-23 by T-12's schedules, on a cluster of each release. Their rev
     at their link, a GET beside each: the data served and listed, the log empty.
   - B: the six steps above, with G1 a GET, a DELETE of `null` and the same with `If-Match`: the PUT's data served and
     listed, the DELETE's 204.
+  - C, with the null version alone: the six steps above, and the same with G0's log read before G1's head op, which lands
+    during G0's backoffs. The PUT's data served and listed, the log empty.
   - A DELETE stopped before its head op, and one at an old epoch: carried out by the next reader.
-  - Seed 1783 and the families of replays of `make check-schedules`, whose known-defect line for V68 goes with this
+  - Seeds 1783 and 4247 and the families of replays of `make check-schedules`, whose known-defect line for V68 goes with this
     task: no acknowledged write lost.
   - **Breaks:** the rule on the head read before the log; `olh.ver` alone; the pending attr alone; the own removal
-    carried out; no trim after one passed over.
+    carried out; no trim after one passed over; the rule asked in the removal's first round alone, which only C's second
+    order catches: in the others the record is there at the first read.
 - **s3-tests (PP-19):** none: a gateway has to stop between two ops, or three requests have to be held apart.
 - **Exclusions and registry:** `docs/differences.md`, "A replay's removal of the null version ends on the index entry it
   read".
-- **Depends on:** T-12's tools and schedules, for the specs; V49, which gives `nullSeen` the OLH that the log was read
+- **Depends on:** nothing open: T-12's tools and schedules are on main, and so is V49, which gives `nullSeen` the OLH that the log was read
   under. V53 changes other parts of the same files: either order, the later rebases. V65's guard reads the same log and
   has to judge such a removal alike: whichever of the two merges second does it. V46 changes other parts too. **PR:**
   one. **Brief:** about 25 lines.
@@ -5763,7 +5778,7 @@ Found on 2026-12-23 by T-12's schedules, on a cluster of each release.
   taken for success over a head without data.
 - **s3-tests (PP-19):** none: the race needs steps held apart.
 - **Exclusions and registry:** an entry in `docs/differences.md`; the registry entry's **rgw-go** line.
-- **Depends on:** T-12's schedules on main. V59 and V63 change other parts of `headwrite.go`: either order. **PR:** one.
+- **Depends on:** nothing open: T-12's schedules are on main. V59 and V63 change other parts of `headwrite.go`: either order. **PR:** one.
   **Brief:** about 10 lines.
 
 ### Task V70: the clear of a key's OLH takes a null write's data and leaves its tails
@@ -5939,7 +5954,8 @@ overlap, and nothing removes the object later.
   both releases" the known gap goes and the bound's SlowDown comes; "DeleteObjects checks s3:BypassGovernanceRetention
   for each key, on the key's ARN" still gives 204 past the third round. The registry has v19.2.6's form under
   "radosgw's DeleteObject removes the head without checking its write tag".
-- **Depends on:** V44, merged, whose test it uses; T-12's tools, for the specs. V62 changes `deleteUnderOLH`, and V49,
+- **Taken over from C22:** `errKeptStored`, in the list above, is tried again and past the rounds is SlowDown.
+- **Depends on:** nothing open: V44, whose test it uses, and T-12's tools are on main. Not beside V28's delete side. V62 changes `deleteUnderOLH`, and V49,
   V53 and V68 other parts of the null version's removal: either order, the later rebases. **PR:** one. **Brief:** about
   25 lines.
 
@@ -6017,8 +6033,8 @@ it (0b31820a5d5).
 - **s3-tests (PP-19):** none: no client can cause the state.
 - **Exclusions and registry:** `docs/differences.md`: in "A clear of a key's OLH keeps the entry of a null write that
   lands beside it" the known gap goes.
-- **Depends on:** V49, merged; C25, which changes the same file's `setOLH` and by reading does not mend this; T-12's
-  tools and its group 8, for the specs. V71 has an unlink refused 100 times answered SlowDown: either order, the later
+- **Depends on:** nothing open: V49, C25, which by reading does not mend this, and T-12's group 8 are on main. Not beside
+  V75 or V74, which change `unlinkVersion` too. V71 has an unlink refused 100 times answered SlowDown: either order, the later
   rebases. **PR:** one. **Brief:** about 12 lines.
 
 ### Task V73: a conditional write to a key whose versions are listed above its OLH entry is checked on every write
@@ -6055,8 +6071,10 @@ schedules.
 - **s3-tests (PP-19):** none: no client can cause the state.
 - **Exclusions and registry:** `docs/differences.md`, "A versioned write whose key's OLH entry is behind its OLH head
   reads as written": what stays open under a condition goes.
-- **Depends on:** C25. C26 changes where a link is listed, so it goes first: it may end part of this. Not beside C27 or
-  V74, which change the same code. **PR:** one. **Brief:** about 25 lines.
+- **First step, once C26 is in:** run the three again. Where C26 has a link listed above every version the key lists, the
+  check's walk from the top meets it, and what is left may be small.
+- **Depends on:** C26, for that reason; C25, merged. Not beside C27, V74 or V75, which change the same code: V74 loses
+  more and goes first. **PR:** one. **Brief:** about 25 lines.
 
 ### Task V74: a delete by version id leaves a key behind its OLH head reading as its newest write
 
@@ -6094,8 +6112,8 @@ Found on 2026-12-24 by C25 and its review, on a cluster of each release. Main ha
 - **s3-tests (PP-19):** none: no client can cause the state.
 - **Exclusions and registry:** `docs/differences.md`, the same entry: its lines on deletes by version id and on
   DeleteObjects go.
-- **Depends on:** C25; V72, which changes `unlinkVersion` too, in either order, the later rebases; C26 first, which
-  settles the list's order that the class promotes by. Not beside C27 or V73. **PR:** one. **Brief:** about 25 lines.
+- **Depends on:** C26, which settles the list's order that the class promotes by; C25, merged. Not beside C27, V72, V73 or
+  V75, which change the same code. **PR:** one. **Brief:** about 25 lines.
 
 ### Task V75: a key whose OLH head is gone while its OLH entry stands takes writes again
 
@@ -6314,14 +6332,14 @@ recordings land one at a time through the controller.
 | after T-12's tools | V52 | the tools merged, for its specs; it changes how a read follows an OLH, which V47 leaves alone |
 | after F53 | V53 | F53 merged, whose purge meets the race and whose spec table takes the case back |
 | after the 50 writers' spec | V54 | branch `stale-entry-spec` merged, whose forced schedule V54 turns round for one gateway |
-| after V42 | V58 | V42 and V45 merged: V42's marker is what the write meets, and V45 changes `internal/driver/olh.go` |
-| after V53 | V56, then V55, before C22; V57 | V53 merged, whose removal of an entry without data V55 and V56 use, and V49, whose clear V57 changes; V55 uses V56's rule for which entry goes, and both change `internal/driver/delete_versioned.go`. V56, V57 and V58 all change `internal/driver/olh.go`, so they run one after the other |
-| after WP-45 | V59, not beside V58 | WP-45 merged, whose undo leaves the same state; V58 changes `internal/driver/olh.go` too |
-| after V54 | V60, V64 | V54 merged: V60's awaited completions join its rule, and V64 keeps the order it judges them in. Both change `internal/driver/completion.go`: either order, the later rebases |
-| after C20 and V53 | V61 | C20 and V53 merged: it extends C20's rule for the null version's list entry, and V53 changes the listing's repair |
+| after C21 | V58 | V42 and V45 merged. C21 builds the removal of a dead list entry that V58 calls where a link meets one |
+| after V53, and behind V71, V68 and V51 | V56, then V55, then C22: a DELETE of `null` is answered 204 and removes nothing; V57 | V53 merged, whose removal of an entry without data V55 and V56 use, and V49, whose clear V57 changes; V55 uses V56's rule for which entry goes, and both change `internal/driver/delete_versioned.go`. V56, V57 and V58 all change `internal/driver/olh.go`, so they run one after the other |
+| after WP-45 | V59 and V61, one after the other; not beside V26 or V63 | WP-45 merged. Both start from one list entry, copied while an op is pending on it. C21 first is cheaper |
+| after V54 | V26, then V60, then V64 | V54 merged, whose cancel V26 changes. The orders that V60 and V64 give both need a cancel that lowers an entry, which V26 ends, so each begins by running its own again |
+| after C20 and V53 | V61, not beside V59 | C20 and V53 merged: it extends C20's rule for the null version's list entry, and V53 changes the listing's repair |
 | after V49 and V53 | V62, then V37 | V49 and V53 merged: V62 makes a DELETE reach the clear V49 guards, and V53 changes the removal V62 uses; V37 keeps what V62 leaves of its state |
 | after V49, V53 and T-12's tools | V63, before V62 or beside it; not beside V28's write side, V50 or V55 | V49 and V53 merged: V63 uses the clear of the first as the second splits it, and its specs run through T-12's wrapper; V28, V50 and V55 change the same write path |
-| after V46 and T-12's tools | V65 | V46 merged, which changes the same link and its compares; an acknowledged DELETE is undone until V65 |
+| after T-12's tools | V65, behind V68; not beside V46 or V55 | the tools merged. V68 has the test of a removal that is over, which V65 uses. An acknowledged DELETE is undone until V65, so it goes before V46, which mends a listing |
 | after V49 and T-12's schedules | V68 | V49 merged, whose `nullSeen` it extends; either order with V53, the later rebases. It mends the loss of an acknowledged write, so it goes before other new work |
 | after T-12's tools and schedules | V69 | both merged; a leak |
 | after V49 and T-12's tools | V70 | V49 merged, whose clear it changes |

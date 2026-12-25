@@ -1362,7 +1362,7 @@ merged (PP-12). C17 tried a repair, which did not work on this state, and took i
 Found by the fourth review of C17 on 2026-12-22 (M7), reproduced on the emulator on both releases,
 and numbered before C17 merged (PP-12). C17 did not cause it: main's code does the same.
 
-- **Layer:** driver. **Cluster:** no.
+- **Layer:** driver. **Cluster:** yes, both releases.
 - **Files:** `internal/driver/olh.go` and `internal/driver/olh_head.go` (the replay and the clear),
   `internal/driver/put_versioned.go` (`linkTransition`) and `internal/driver/lc_transition.go`, or
   wherever the cause is found to be; `internal/driver/lc_transition_test.go`; `docs/differences.md`;
@@ -1397,7 +1397,7 @@ and numbered before C17 merged (PP-12). C17 did not cause it: main's code does t
      version that is current, its log trimmed and no pending attr of either left on the head;
   3. nothing a client wrote is lost: a version put before, during or after the two stays, and is
      current when it is the newest.
-- **Specs:** on both releases, against the emulator:
+- **Specs:** on a cluster of each release:
   - the schedule, with the delete before and after each op of the transition's replay, on a bucket
     never versioned before versioning was enabled, and on a suspended one. The point the review
     found fails on main;
@@ -1408,7 +1408,9 @@ and numbered before C17 merged (PP-12). C17 did not cause it: main's code does t
 - **s3-tests (PP-19):** none: the schedule needs a delete inside the worker's replay, which no
   client can time.
 - **Exclusions and registry:** as the second point above settles.
-- **Depends on:** C17, merged, whose `linkTransition` it follows. **Merge order:** apart from C18,
+- **V52 may end it:** its read follows again an OLH head that names a null version without data. Run this schedule with
+  V52 in before anything is changed here.
+- **Depends on:** C17, merged, whose `linkTransition` it follows; V52, for that reason. **Merge order:** apart from C18,
   which may change the same replay. **PR:** one. **Brief:** about 40 lines.
 
 ### Task C20: a write to a key whose OLH entry is gone reads as written
@@ -1458,7 +1460,7 @@ code, and numbered before C18 merged (PP-12).
 Found by C18's second review on 2026-12-22 (F1), on the emulator, and numbered before C18 merged
 (PP-12).
 
-- **Layer:** driver. **Cluster:** one driver integration spec, on both releases.
+- **Layer:** driver. **Cluster:** yes, both releases.
 - **Files:** `internal/driver/olh.go` (`unlinkVersion`, `staleListing`), `internal/driver/olh_index.go`
   and their specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
 - **Security boundary:** a raw removal from the bucket index, on a client's delete. Adversarial
@@ -1535,52 +1537,55 @@ Found by C18's second review on 2026-12-22 (F1), on the emulator, and numbered b
 - **s3-tests (PP-19):** none: no client can cause the state.
 - **Exclusions and registry:** `docs/differences.md`, as radosgw removes no such entry; the rgw-go
   line of the registry entry.
-- **Depends on:** C18. **PR:** one. **Brief:** about 35 lines.
+- **Who else needs the removal:** V58, where a link is refused for the dead entry of the current version; V62, on a bucket
+  never versioned; V59, for the null version's. Give it one function that each can call.
+- **Depends on:** C18 and C20, merged. Not beside V59, V62 or V75. **PR:** one. **Brief:** about 35 lines.
 
 ### Task C22: a DELETE that leaves its version stored does not answer 204
 
 Found by C18's reviews on 2026-12-22 (P4, R5), on the emulator, and numbered before C18 merged
 (PP-12).
 
-- **Layer:** driver and op. **Cluster:** no.
-- **Files:** `internal/driver/olh.go` (`errKeptStored`), `internal/driver/delete_versioned.go`
-  (`removeVersionOnce`), `internal/op/deleteobject.go`, `internal/op/deleteobjects.go` and their
+- **Layer:** driver and op. **Cluster:** yes, both releases.
+- **Files:** `internal/driver/delete_versioned.go` (`removeVersionOnce`), `internal/op/deleteobject.go`, `internal/op/deleteobjects.go` and their
   specs; `docs/differences.md`.
 - **Security boundary:** the answer of a client's delete. Adversarial review applies (PP-14).
 - **Why:**
-  - `errKeptStored` wraps ErrConcurrentModification, which `DeleteObject.Execute`
-    (`internal/op/deleteobject.go`) takes for a lost race and answers 204, though the driver has
-    just read the version still stored. DeleteObjects reports it as the key's error.
   - `DELETE versionId=null` of a null version whose version marker the clear took finds no entry
     (`getInstanceEntryBI`), so it answers NoSuchKey, which both ops answer as success, and the
-    version stays stored. V55 keeps the marker where a PUT or a DELETE without a version meets a late listing repair, so
-    what is left to this task is the marker radosgw's own writers lose there, and the one the clear takes.
+    version stays stored. V55 keeps the marker where a PUT or a DELETE without a version meets a late listing repair, and
+    puts back a lost one, so what is left to this task is the DELETE that comes before such a PUT or DELETE.
+  - T-12's work on V76 ran that DELETE on 2026-12-25, on v19.2.7 and v20.2.4 alike, through a radosgw and through rgw-go.
+    It takes no clear: a listing's repair lands over the marker, and the next DELETE of `null`, a radosgw's too, takes
+    the entry with it (V55, "The marker is gone"). After one more PUT the key reads as that PUT, and every
+    `DELETE versionId=null` answers 204 and removes nothing. DeleteObjects does the same by reading only: it takes the
+    driver's NoSuchKey for success.
+- **In V71, not here:** a DELETE that the driver refused because the version is still stored (`errKeptStored`), which
+  DeleteObject answers 204.
 - **Behaviour:**
-  1. `errKeptStored` gets an answer of its own, one S3 clients retry, in DeleteObject and
-     DeleteObjects. Every other ErrConcurrentModification answers as now.
-  2. For `versionId=null` that finds no entry, the delete looks for the null version's instance
+  1. For `versionId=null` that finds no entry, the delete looks for the null version's instance
      entry behind the marker. If it is there, the delete removes the version or answers the
      retryable error, never 204. The look costs nothing to a delete that finds its version.
+  2. DeleteObjects reports that error as the key's. A null version that is not there is still 204.
 - **To settle first:**
-  1. Which answer: a 5xx SDKs retry, or 409.
+  1. Which answer where it cannot be removed: SlowDown, as V71 gives past its rounds, unless a retry cannot help.
   2. How the null version is removed: the class finds it only behind the version marker, which it
      writes only with a link, so this takes a raw omap write behind the reshard guard, with C21's
      question about Tentacle's reshard log.
-  3. Whether `deleteUnderLock`, which tries again after a lost race, still sees one.
-- **Specs:** on both releases: C18's spec "answers a delete ConcurrentModification where it left the
-  version stored, one listed beside another", through both ops; the lost null version, deleted for
-  good or answered with the error; an absent null version still 204; an ordinary lost race still 204.
-- **s3-tests (PP-19):** none: no client can cause the state.
+- **Specs:** on a cluster of each release: the lost null version, deleted for
+  good or answered with the error, through DeleteObject and DeleteObjects, its marker taken by the clear and by a
+  radosgw's DELETE after a listing's repair; an absent null version still 204; an ordinary lost race still 204.
+- **s3-tests (PP-19):** none: the state needs steps held apart.
 - **Exclusions and registry:** `docs/differences.md`, as radosgw answers 204 to both.
-- **Depends on:** C18, and V42, V43 and V55, which change these paths. **PR:** one, or one for each
-  behaviour. **Brief:** about 35 lines.
+- **Depends on:** V55. C18, V42 and V43 are merged. V71 goes before, and changes the same ops. **PR:** one.
+  **Brief:** about 25 lines.
 
 ### Task C23: lifecycle acts on a version linked before its index completion that C16 skips
 
 Found by C16's second and third reviews (R2-2, R3-2) on 2026-12-22, and numbered before C16
 merged (PP-12).
 
-- **Layer:** driver. **Cluster:** no.
+- **Layer:** driver. **Cluster:** yes, both releases.
 - **Files:** `internal/driver/lc_actions.go`, `internal/driver/lc_same_write_test.go`,
   `docs/differences.md`.
 - **Security boundary:** the pass that removes data. A wrong removal is final, so adversarial
@@ -1619,7 +1624,7 @@ merged (PP-12).
 - **Behaviour:** each of the two versions is acted on at the next pass, or at the one after a
   repair, by its own age. A write in flight, T in state 1 or 2 or a later write of a named version,
   is never removed, marked over or transitioned.
-- **Specs, on both releases:**
+- **Specs, on a cluster of each release:**
   - the null shapes that "a version linked before its index completion" leaves turn to acted on;
   - its entry "its attrs written since" for the named version turns to acted on, for a removal and
     a transition, and "its instance entry of another write" stays as it is;
@@ -1627,7 +1632,7 @@ merged (PP-12).
   - every spec of "keeps a write the listing did not show" passes unchanged.
 - **s3-tests (PP-19):** none: the state needs a reshard that refuses a gateway's completion, which
   no client can time.
-- **Depends on:** C16; V43, which lists null versions again; V44. **PR:** one. **Brief:** about 40
+- **Depends on:** C16, V43, which lists null versions again, and V44, all merged. Not beside V28. **PR:** one. **Brief:** about 40
   lines.
 
 ### Task C24: a lock that times out and lands is released by the lifecycle put and the gc pass
@@ -1635,7 +1640,7 @@ merged (PP-12).
 Found by the review of the lifecycle worker's own shard lock fix on 2026-12-22, and numbered
 before that fix merged (PP-12).
 
-- **Layer:** driver. **Cluster:** no.
+- **Layer:** driver. **Cluster:** yes, both releases.
 - **Files:** `internal/driver/lc_shards.go`, `internal/driver/gc.go`, their specs,
   `docs/differences.md`.
 - **Why:** with `rados_osd_op_timeout` set, which it is not by default, a lock can answer ETIMEDOUT
@@ -1644,14 +1649,16 @@ before that fix merged (PP-12).
   - the lifecycle configuration put and delete (`guardLCModify`), for `rgw_lc_lock_max_time`, 90 s
     by default, where radosgw's `guard_lc_modify` unlocks;
   - the gc pass (`processShard`), for as long as the pass asked for, up to an hour by default.
-- **Decide first:** what radosgw's gc does with such a lock, by source at both tags, and whether a
-  difference is recorded or its defect registered.
+- **radosgw's gc** leaves such a lock too: it returns on every lock error but EBUSY and unlocks only after its work
+  ([rgw_gc.cc:572-579](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_gc.cc#L572-L579),
+  [rgw_gc.cc:586-593](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_gc.cc#L586-L593)). rgw-go unlocks:
+  a difference, and a registry entry, unreproduced.
 - **Behaviour:** each of the two unlocks under its own cookie when the lock's outcome is unknown
   (`outcomeUnknown`), and not when the OSD refused the lock. The caller's error stays the lock's.
   The unlock is bounded as the one that ends the work is.
 - **Take care:** the gc lock's cookie is empty, so the unlock must not release a lock that another
   pass of the same gateway holds on that shard.
-- **Specs, on both releases:** for each lock, one that lands and answers ETIMEDOUT leaves the shard
+- **Specs, on a cluster of each release,** the lock's answer replaced by T-12's wrapper: for each lock, one that lands and answers ETIMEDOUT leaves the shard
   free for the next try; EBUSY and EEXIST send no unlock; two gc passes of one gateway on a shard.
 
 ### Task C25: a write after a radosgw's first write to a key whose OLH entry was lost reads as written
@@ -1698,7 +1705,7 @@ C26 and other new work.
 Found by C20's build and its review on 2026-12-23, on the emulator and on main's code, and
 numbered before C20 merged (PP-12).
 
-- **Layer:** driver. **Cluster:** one driver integration spec, on both releases.
+- **Layer:** driver. **Cluster:** yes, both releases.
 - **Files:** `internal/driver/olh_heal.go`, `internal/driver/olh.go` (`setOLH`) and their specs;
   `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
 - **Security boundary:** the link of every versioned write. Adversarial review applies (PP-14).
@@ -1728,14 +1735,16 @@ numbered before C20 merged (PP-12).
      current again once it is deleted: C18's prototype failed the spec "deletes the null
      version for good though a null write followed the loss", which stays as it is.
   3. Whether a key left so by an earlier write is corrected at the next write, or only listed right.
-- **Specs:** on both releases: ListObjects and ListObjectVersions after a named version, a named
+- **Specs:** on a cluster of each release: ListObjects and ListObjectVersions after a named version, a named
   delete marker, a null version and a null delete marker, over one and over two versions listed,
   then after the next write and after the delete of each; the same after the delete of the latest
   version took the OLH head; a radosgw writing at every step.
 - **s3-tests (PP-19):** none: no client can cause the state.
 - **Exclusions and registry:** the differences entry of C20 and the rgw-go line of the registry
   entry.
-- **Depends on:** C20; after C25, which changes the same link. **PR:** one, or one for the named
+- **To settle with V73 and V74 in view:** both fail because a link or a promotion goes by a list whose order is not the
+  order of the writes. Say what of each is left once this is in.
+- **Depends on:** C20 and C25, merged. After C27, which loses more, and V75. Not beside V73 or V74. **PR:** one, or one for the named
   versions and one for the null ones. **Brief:** about 35 lines.
 
 ### Task C27: a write whose OLH entry a radosgw's clear takes before its replay reads as written
@@ -1743,7 +1752,7 @@ numbered before C20 merged (PP-12).
 Found by C20's third review on 2026-12-23, on the emulator and on main's code, and numbered before
 C20 merged (PP-12). It loses the read of an acknowledged write, so it goes before C26, as C25 does.
 
-- **Layer:** driver. **Cluster:** one driver integration spec, on both releases.
+- **Layer:** driver. **Cluster:** yes, both releases.
 - **Files:** `internal/driver/olh.go` (`finishOLHModification`), `internal/driver/olh_heal.go`
   (`healOLH`, `aboveLost`) and their specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
 - **Security boundary:** the link of every versioned write. Adversarial review applies (PP-14).
@@ -1777,7 +1786,7 @@ C20 merged (PP-12). It loses the read of an acknowledged write, so it goes befor
      whose attr is still on the head, and that its link landed.
   2. Whether C25's second link above a link that landed is the same op. If it is, the two are one task.
   3. A third clear, after the second link.
-- **Specs:** on both releases, the clear held between the link and the replay: over one version, over
+- **Specs:** on a cluster of each release, the clear held between the link and the replay: over one version, over
   two, over a null version, after an earlier loss, before each request of C25's second link, for a delete marker and for a completion under a
   condition; a delete of the new version, and another write, between the clear and the replay; the same
   for the second link of a completion's retry, with a radosgw's PUT and its delete by id of that version
@@ -1785,7 +1794,10 @@ C20 merged (PP-12). It loses the read of an acknowledged write, so it goes befor
 - **s3-tests (PP-19):** none: no client can cause the state.
 - **Exclusions and registry:** the differences entries of C18 and C20, and the rgw-go line of the
   registry entry of radosgw's clear.
-- **Depends on:** C20, V49. It changes the same code as C25, so the two are never in work at once.
+- **C25 does not do it:** its second link ends at a key without an OLH entry (`liftLink`,
+  `internal/driver/olh_behind.go`).
+- **Depends on:** C20, C25 and V49, merged; V75, which acts at the same point, a replay that finds its log gone
+  (`replayAndCheck`, `internal/driver/olh.go`). Not beside C26, V72, V73 or V74.
   **PR:** one. **Brief:** about 35 lines.
 
 ## Order
@@ -1809,7 +1821,7 @@ dependencies allow; none of them waits on versioning.
 | sweep | C19 | C17; it merges apart from C18, which may change the same replay |
 | sweep | C20 | C18 |
 | sweep | C21 | C18 |
-| sweep | C22 | C18, V42 and V43; it takes C21's answer on Tentacle's reshard log |
+| after V55 | C22 | V55, and V71 before it; it takes C21's answer on Tentacle's reshard log |
 | sweep | C16 | C17, which changes the same file; C10b and C11 are on main. It merges apart from V27 and V28, which change it too |
 | sweep | C23 | C16, V43 and V44 |
 | sweep | C24 | nothing open |

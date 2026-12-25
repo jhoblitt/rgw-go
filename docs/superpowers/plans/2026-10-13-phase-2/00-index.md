@@ -1965,7 +1965,8 @@ Found by S31's review on 2026-12-23, on main, and numbered here (PP-12). Mechani
 
 - **Layer:** authz. **Files:** the test for tags (`needsTags`, `internal/authz/load.go`), the tags'
   way into the environment (`internal/authz/tagrule.go`, `internal/authz/env.go`), the environment a
-  Deny reads (`internal/policy/env.go`); their specs. **Cluster:** for the s3-tests run.
+  Deny reads (`internal/policy/env.go`); their specs. **Cluster:** yes, for the specs on both
+  releases and the s3-tests run.
 - **Security boundary:** authorization; adversarial review applies (PP-14).
 - **Why.** An object's tags are read only when a condition's key starts with `s3:ExistingObjectTag`.
   A condition's value is searched for `${s3:ResourceTag` alone. So under a Deny of s3:GetObject on
@@ -1975,7 +1976,8 @@ Found by S31's review on 2026-12-23, on main, and numbered here (PP-12). Mechani
   (`docs/ceph-upstream-bugs.md`, "radosgw does not load an object's tags for a policy variable that
   names one").
 - **Decision:** the tags are loaded, for a Deny alone. In an Allow they would let `StringEquals` grant
-  what a radosgw in the same zone refuses.
+  what a radosgw in the same zone refuses. Ceph has merged no fix: main at 95c0b26c378 (2026-12-24)
+  still looks for `s3:ResourceTag` alone in a value (`rgw_check_policy_condition`).
 - **Behaviour:**
   1. Where a Deny of the bucket policy or of an identity policy names a variable
      `${s3:ExistingObjectTag/<key>}` in a condition's value, its name in any case and at any place of
@@ -1999,7 +2001,7 @@ Found by S31's review on 2026-12-23, on main, and numbered here (PP-12). Mechani
 - **Exclusions and registry:** `docs/differences.md`, the entry on an Allow's key in another case,
   whose exception for this variable stays, and a new entry for the Deny; `docs/ceph-upstream-bugs.md`,
   the entry named above.
-- **Depends on:** S31. **PR:** one. **Brief:** about 40 lines.
+- **Depends on:** nothing left: S31 is merged. **Not beside:** S39, which changes `tagrule.go` too. **PR:** one. **Brief:** about 40 lines.
 
 ### Task S34: an anonymous request holds no aws:username
 
@@ -2054,8 +2056,8 @@ Found by S31's review on 2026-12-23, on main, and numbered here (PP-12). Mechani
 than S33 and S34.
 
 - **Layer:** authz and policy. **Files:** the marks of keys not sent (`internal/authz/env.go`), an
-  Allow's second reading (`internal/policy/condition.go`); their specs. **Cluster:** for the s3-tests
-  run.
+  Allow's second reading (`internal/policy/condition.go`); their specs. **Cluster:** yes, for the specs on both
+  releases and the s3-tests run.
 - **Security boundary:** authorization; adversarial review applies (PP-14).
 - **Why.** S31 reads the ACL keys of a request that sends no ACL as absent. The environment holds
   others for something not sent, which an Allow on their presence still accepts:
@@ -2086,45 +2088,56 @@ than S33 and S34.
   plain HTTP. The runs decide the known-differences lines.
 - **Exclusions and registry:** `docs/differences.md`, the entries on an Allow's condition;
   `docs/ceph-upstream-bugs.md`, an entry for each key the task shows radosgw to grant by.
-- **Depends on:** S31 and S34, which changes the same marks. **PRs:** two, the keys not sent and
+- **Depends on:** nothing left: S31 and S34 are merged. **Not beside:** S36, which changes `env.go` too. **PRs:** two, the keys not sent and
   `aws:SecureTransport` (PP-13). **Brief:** about 45 lines.
 
-### Task S36: a Deny reads the aws:userid of an anonymous request
+### Task S36: a request holds the aws:userid of its user
 
 Found by S34's review on 2026-12-23, on main, and numbered here (PP-12). Mechanism only.
 
-- **Layer:** authz. **Files:** `markAnonymous` or `amazonKeys` (`internal/authz/env.go`); their specs.
-  **Cluster:** for the s3-tests run.
+- **Layer:** authz and policy. **Files:** `baseKeys` and `markAnonymous` (`internal/authz/env.go`); what
+  `IsPublic` counts as a limit (`internal/policy`); their specs. **Cluster:** yes, for the specs on both
+  releases and the s3-tests run.
 - **Security boundary:** authorization; adversarial review applies (PP-14).
 - **Why.** Amazon's
   [principal key values](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_variables.html#principaltable),
   read on 2026-12-23, give an anonymous caller of Amazon S3 the `aws:userid` `anonymous`. radosgw sets
   the key for a role session alone on v19.2.7 and v20.2.4, and rgw-go for no request. On the emulator, on
   both releases, a Deny on `StringEquals` `aws:userid` `anonymous` serves every anonymous read and write.
-  radosgw v21.2.0 sets the key for a local user too: to the user's id, `anonymous` for an anonymous
-  request, and to the account id for an account's root user, as Amazon's table does.
-- **Decision:** a Deny refuses where it holds on radosgw's reading, without the key, or on Amazon S3's,
-  as `amazonKeys` has it for the other keys radosgw lacks. An Allow keeps radosgw's reading, so that no
-  request radosgw refuses is granted: one on `StringEquals` `aws:userid` `anonymous` grants nobody, and
-  the entry in `docs/differences.md` says what to write.
-- **Behaviour:**
-  1. On an anonymous request a Deny reads `aws:userid`, in any case, and `${aws:userid}`, as `anonymous`
-     and as absent. So `StringEquals` and `StringLike` on `anonymous` refuse; `Null` `true` and
-     `StringNotLike` on role sessions' ids still refuse, as today.
-  2. It is judged together with S34's second reading, so that a condition that names two of the three
-     keys is judged on Amazon S3's whole reading.
-  3. A signed request's answers, every Allow and `IsPublic` do not change.
-- **Specs:** per release, through the handler, anonymous and signed: `Null` with each value, each string
-  operator family with its `IfExists` form, the variable, and the key in another case, under a Deny and
-  under an Allow; the generated comparison of S34 with the key added to Amazon S3's reading. Deliberate
-  breaks: the key left out, the absent reading left out, and the key given to an Allow or to a signed
-  request.
+- **Decision:** Ceph has merged the key for every local user
+  ([ceph/ceph#63672](https://github.com/ceph/ceph/pull/63672), 2025-07-19;
+  [rgw_auth.cc:1189-1193](https://github.com/ceph/ceph/blob/v21.2.0/src/rgw/rgw_auth.cc#L1189-L1193)), and
+  rgw-go does the same, whole, on both releases, by the rule on merged fixes. The key is one plain value of
+  the request, as the others `baseKeys` sets, and not a second reading for a Deny. The rest of that pull
+  request, `GetCallerIdentity`, is not this task's, nor are the users of Keystone and LDAP, which
+  `docs/exclusions.md` leaves out.
+- **Behaviour,** on both releases, for an Allow and a Deny, in a bucket policy and an identity policy:
+  1. `aws:userid`, as a condition's key in any case and as `${aws:userid}`, is the user's id without its
+     tenant, `anonymous` for an anonymous request, and the account's id for an account's root user.
+  2. So a Deny on `StringEquals` `aws:userid` `anonymous` refuses anonymous requests, and an Allow on a
+     user's id grants that user. The Allow is one that Squid and Tentacle refuse.
+  3. A Deny that held only because the key was missing, such as `Null` `true` or `StringNotEquals` on the
+     requester's own id, holds no longer. `docs/differences.md` says so, and what to write instead.
+  4. An Allow to everyone on `StringEquals` `aws:userid` `anonymous` now grants every anonymous request.
+     Today `IsPublic` takes such a policy for a limited one, which is safe only while the key is never set.
+     It counts as public from here on, in any case of the key, so that BlockPublicPolicy refuses it and
+     RestrictPublicBuckets restricts it. The task checks each other value and operator the anonymous caller
+     meets.
+  5. S34's readings of `aws:username` and `aws:PrincipalType` stay as they are.
+- **Specs,** on a cluster of each release, through the handler, for an anonymous request, a user, a user with
+  a tenant, a subuser, an account's user and its root user: `Null` with each value, each string operator
+  family with its `IfExists` form, the variable, and the key in another case, under a Deny and under an
+  Allow; a condition that names this key beside S34's two; each public access block setting over the Allows
+  of behaviour 4. Deliberate breaks: the key left out for each kind of requester, the root user's own id,
+  the tenant kept, the key withheld from an Allow, and `IsPublic` as it is today.
 - **s3-tests (PP-19):** an anonymous GetObject is refused under a Deny on `StringEquals` `aws:userid`
   `anonymous` that serves a signed one. The runs decide the known-differences lines.
-- **Exclusions and registry:** `docs/differences.md`, "An anonymous request has no aws:username" and the
-  entry on the condition keys Amazon S3 sets, and what public access blocks say of `aws:UserId`;
-  `docs/ceph-upstream-bugs.md`, "radosgw gives an anonymous request no aws:userid".
-- **Depends on:** S34. **PR:** one. **Brief:** about 35 lines.
+- **Exclusions and registry:** `docs/differences.md`, "An anonymous request has no aws:username", the entry
+  on the condition keys Amazon S3 sets, and what the public access blocks say of `aws:UserId`; a new entry
+  for the key, which Squid and Tentacle do not set; `docs/ceph-upstream-bugs.md`, "radosgw gives an
+  anonymous request no aws:userid".
+- **Depends on:** nothing left: S34 is merged. **Not beside:** S35, which changes `env.go` too. **PR:** one.
+  **Brief:** about 45 lines.
 
 ### Task S38: a subuser's access level limits what ownership decides
 
@@ -2181,7 +2194,8 @@ reproduced on v20.2.6.
   So the requester the Deny names completes an upload whose parts were put before the Deny, or by
   another user, and the object is stored.
 - **Decision:** both are judged with the bucket's tags, as PutObject is. The object's own tags stay beside
-  them for a Deny alone, since a policy may close a tagged object to a new upload today.
+  them for a Deny alone, since a policy may close a tagged object to a new upload today. Ceph has merged no
+  fix: main at 95c0b26c378 (2026-12-24) still judges both with the object's tags.
   - The two sets are not put under one key as its values. A Deny's `Null` or `ForAllValues` condition can
     hold on the object's tag alone and not on both.
   - An Allow does not read the object's tags. It would let a requester whom PutObject refuses create or
@@ -2217,7 +2231,7 @@ reproduced on v20.2.6.
   known-differences lines.
 - **Exclusions and registry:** a `docs/differences.md` entry beside "A POST object is judged with the bucket's
   tags", with what becomes of the object's tags; the registry entry's **rgw-go** line. rgw-rs is told.
-- **Depends on:** BC-32's first pull request, which changes `tagRule`, and T-12's fixture. **PR:** one.
+- **Depends on:** nothing left: BC-32's first pull request and T-12's fixture are on main. **Not beside:** S33. **PR:** one.
   **Brief:** about 40 lines.
 
 ### Task S40: a request parses each policy once
@@ -2287,29 +2301,29 @@ Found by S32 on 2026-12-24, on main, and numbered here (PP-12). Mechanism only.
 2. **Then the units in parallel**, each in its own file's waves. V's foundation (V0 to V3b) comes first among the units, because L and C consume its OLH seams. B and WP start with S2, and the T and SM units start at once. Within the waves:
    - The cluster tasks of every unit run one at a time.
    - The recording tasks, which append to the parity ledgers, land one at a time through the controller.
-   - The tasks numbered on 2026-11-28 from the sweeps of 2026-11-21 and 2026-11-28 wait for no wave. F21, F24, F26, F27, F28, F29, F30, F32, V32, C16, WP-33, WP-35, WP-36 and WP-37 start at once, and so does F22. F22 ships with F23, F25 waits for nothing, F31 for F30, and WP-34 for WP-33. The write side added to V28 follows V28's delete side. C16 merges apart from V27 and V28, which change the same file.
+   - The tasks numbered on 2026-11-28 from the sweeps of 2026-11-21 and 2026-11-28 wait for no wave. F21, F24, F26, F27, F28, F29, F30, F32, V32, C16, WP-33, WP-35, WP-36 and WP-37 start at once, and so does F22. F22 ships with F23, F25 waits for nothing, F31 for F30, and WP-34 for WP-33. The write side added to V28 follows V28's delete side. V28 does not wait for V26. C16 merges apart from V27 and V28, which change the same file.
    - V33 and V35, numbered on 2026-11-28 from V25's task review and its adversarial review, start once V25 lands. The transition's link is done, by ee3b3883dc8.
    - F33, F34, F35, S28 and WP-38, numbered on 2026-11-28 from the fuzz runs of 2026-11-21 to 2026-11-28, wait for no wave and start at once; S28 merges apart from any open task that changes `internal/acl`. The same runs added three forms to F21 and a measurement to S22.
    - F61, numbered on 2026-12-22 from F33's adversarial review, waits for F33.
-   - F71, numbered on 2026-12-23 from T-12's work on a flaky spec, waits for F66 and for T-12's wrapper of the Ceph client. Until it lands a gateway can serve a user for 15 minutes after the suspension.
-   - F72, numbered on 2026-12-24 from a spec that T-12 moved to a real cluster, waits for T-12's wrapper of the Ceph client. Until it lands a bucket creation that fails at one index shard can leave empty shards that no bucket names.
-   - F73, F74 and F75, numbered on 2026-12-24 from specs that T-12 moved to a real cluster, wait for T-12's wrapper of the Ceph client, and F74 for F66 too.
-   - F76, numbered on 2026-12-24 from F66's review, waits for F66, for T-12's fixture and for the owner's decision: whether the removal of a user is refused while a bucket that was unlinked still names the user. Until it lands a user made again with the uid owns that bucket.
-   - F77, numbered on 2026-12-24 from a spec that T-12 moved to a real cluster, waits for T-12's wrapper of the Ceph client and its move of the purge's specs. Until it lands a bypass-gc purge whose delete fails goes on with every delete that was waiting for room, up to a page of 1000 keys.
-   - F78, numbered on 2026-12-24 from T-12's work on the op's specs, waits for T-12's wrapper of the Ceph client. Until it lands an S3 DeleteBucket that parts of an upload overtake 15 times answers 204 and leaves the bucket.
-   - F79, numbered on 2026-12-24 from WP-56's review and widened by the owner the same day, waits for WP-56 and T-12's fixture. It removes what only multisite uses, so it goes after other fixes.
+   - F71, numbered on 2026-12-23 from T-12's work on a flaky spec, waits for nothing, and goes before other new work. Until it lands a gateway can serve a user for 15 minutes after the suspension.
+   - F72, numbered on 2026-12-24 from a spec that T-12 moved to a real cluster, waits for nothing. Until it lands a bucket creation that fails at one index shard can leave empty shards that no bucket names.
+   - F73, F74 and F75, numbered on 2026-12-24 from specs that T-12 moved to a real cluster, wait for nothing. F73 and WP-58 mend the same fault, so they are not side by side.
+   - F76, numbered on 2026-12-24 from F66's review, waits for the owner's decision: whether the removal of a user is refused while a bucket that was unlinked still names the user. Until it lands a user made again with the uid owns that bucket.
+   - F77, numbered on 2026-12-24 from a spec that T-12 moved to a real cluster, waits for nothing. Until it lands a bypass-gc purge whose delete fails goes on with every delete that was waiting for room, up to a page of 1000 keys.
+   - F78, numbered on 2026-12-24 from T-12's work on the op's specs, waits for nothing, and goes before other new work. Until it lands an S3 DeleteBucket that parts of an upload overtake 15 times answers 204 and leaves the bucket.
+   - F79, numbered on 2026-12-24 from WP-56's review and widened by the owner the same day, waits for nothing. It removes what only multisite uses, so it goes after other fixes.
    - F80, numbered on 2026-12-24, waits for nothing. Until it lands the Ceph dashboard, by reading, fails to show any bucket served by rgw-go.
    - S29, numbered on 2026-12-22 from S20's review, waits for S20 and V42.
    - S30, numbered on 2026-12-22 from S22's measurements, waits for S22.
    - S31, numbered on 2026-12-22 from S27's review, waits for S27.
    - S32, numbered on 2026-12-23 from S30's and S31's reviews, ships as five PRs: the first waits for S30, the last for S31 too.
-   - S33, S34 and S35, numbered on 2026-12-23 from S31's review, wait for S31. S35 waits for S34 too.
-   - S36, numbered on 2026-12-23 from S34's review, waits for S34.
+   - S33, S34 and S35, numbered on 2026-12-23 from S31's review, wait for nothing. S33 is not beside S39, nor S35 beside S36.
+   - S36, numbered on 2026-12-23 from S34's review, waits for nothing. It gives every request the `aws:userid` that Ceph's main gives it, by the rule on merged fixes.
    - S38, WP-52 and T-12, added by the owner on 2026-12-23. S38 waits for nothing, WP-52 for WP-14, and T-12's moves for the owner's look at its plan. V40 waits for T-12.
-   - S39, numbered on 2026-12-23 from BC-32's security review, waits for BC-32's first pull request and for T-12's fixture. Until it lands a Deny on a bucket's tag does not refuse CreateMultipartUpload and CompleteMultipartUpload.
-   - WP-45, WP-46 and WP-47, numbered on 2026-12-22 from WP-44's review, wait for WP-44. WP-45 and WP-46 lose acknowledged data, so they go before other new work.
-   - WP-48, WP-49 and WP-50, numbered on 2026-12-23 from WP-46 and its review, wait for WP-46. WP-48 and WP-50 wait for WP-45 too, and WP-50 for WP-48's design. An operator's command can lose acknowledged data until WP-48, so it goes before the other two.
-   - WP-53, numbered on 2026-12-23 from WP-42, a defect, waits for WP-42.
+   - S39, numbered on 2026-12-23 from BC-32's security review, waits for nothing, and goes before other new work. Until it lands a Deny on a bucket's tag does not refuse CreateMultipartUpload and CompleteMultipartUpload.
+   - WP-45, WP-46 and WP-47, numbered on 2026-12-22 from WP-44's review, wait for WP-44, and WP-47 for WP-59 too. WP-45 and WP-46 lose acknowledged data, so they go before other new work.
+   - WP-48, WP-49 and WP-50, numbered on 2026-12-23 from WP-46 and its review, wait for WP-59, and WP-50 for WP-48's design too. An operator's command can lose acknowledged data until WP-48, so it goes before the other two.
+   - WP-53, numbered on 2026-12-23 from WP-42, a defect, waits for nothing. It is not beside WP-58.
    - WP-54, numbered on 2026-12-23 from WP-42's review, waits for WP-42. A client is told its data is stored and cannot read it back, so it goes before other new work.
    - WP-55, numbered on 2026-12-23 from WP-52's run of minio-go, waits for nothing. On Squid it lets in an upload that radosgw stores and rgw-go refuses.
    - WP-57, numbered on 2026-12-24 from T-12's upload specs, waits for WP-42. It mends the loss of an object a radosgw answered 200 for, and V48 and T-12's upload specs wait for it, so it goes before other new work.
@@ -2317,18 +2331,21 @@ Found by S32 on 2026-12-24, on main, and numbered here (PP-12). Mechanism only.
    - WP-56, numbered on 2026-12-24 from a spec that T-12 moved to a real cluster, waits for nothing. T-12's moved spec of the upload's owners fails until it lands.
    - WP-58, numbered on 2026-12-24 from BC-32's review, waits for nothing. Until it lands a system user's PutObject, POST object or part into a bucket whose quota is full is refused.
    - WP-60, numbered on 2026-12-25 from the review of T-12's schedules, waits for WP-59, not beside WP-47 or WP-50. Until it lands an upload whose meta object outlived its completion can be ended by neither a retry nor an abort through rgw-go, once a tag write or a first versioned PUT moved the head's tag. rgw-go loses nothing by it, so it goes ahead of nothing but V77.
-   - C25, C26 and C27, numbered on 2026-12-23 from C20's review, wait for C20, and C27 for V49 too. C25 and C27 each lose the read of an acknowledged write, so they go before other new work, one after the other, since both change the same code. C26 follows C25, whose link it changes too.
-   - V62, numbered on 2026-12-23 from V53's review, waits for V49 and V53. V37 waits for V62.
-   - V63, numbered on 2026-12-23 from V49, waits for V49, V53 and T-12's tools. Its two states each hide acknowledged writes, and V62 makes the first ordinary, so it goes before V62 or beside it.
-   - V60 and V64, numbered on 2026-12-23 from V54's reviews, wait for V54.
-   - V65, numbered on 2026-12-23 from V49's review, waits for V46 and T-12's tools. An acknowledged DELETE of a null version can be undone until it lands, so it goes right behind V46.
-   - V68, V69 and V70, numbered on 2026-12-24 from T-12's schedules, wait for T-12's tools, and V68 and V70 for V49 too. V68 mends the loss of an acknowledged write, which takes no failure, only requests that overlap. So it goes before other new work and before the other two, which mend leaks.
-   - V71, numbered on 2026-12-24 from T-12's schedules, waits for T-12's tools. A DELETE answered 204 can leave its object, for good, when a tag write overlaps it. So it goes before other new work, beside V68.
-   - V72, numbered on 2026-12-24 from T-12's group 8, waits for C25, which changes the same file, and for group 8 with T-12's tools. It mends a DELETE answered 204 that leaves a null version listed. Only a lost OLH head is known to bring it, so it goes ahead of nothing.
-   - V73 and V74, numbered on 2026-12-24 from C25 and its review, wait for C25 and C26 and run one after the other, V74 first, not beside C27. Each loses the read of an acknowledged write, and V73 an update under `If-Match`, on a key a radosgw's failed clear left behind its OLH head.
+   - C25, C26 and C27, numbered on 2026-12-23 from C20's review, wait for C20 and V49, merged. C27 follows V75, which acts at the same point of a replay. C25 and C27 each lose the read of an acknowledged write, so they go before other new work, one after the other, since both change the same code. C26 follows C25, whose link it changes too.
+   - V62, numbered on 2026-12-23 from V53's review, waits for C21, whose removal of a dead list entry it calls. V37 waits for V62.
+   - V63, numbered on 2026-12-23 from V49, waits for nothing open. Its two states each hide acknowledged writes, and V62 makes the first ordinary, so it goes before V62 or beside it.
+   - V60 and V64, numbered on 2026-12-23 from V54's reviews, wait for V54, merged, and for V26. The orders both give need a cancel that lowers an entry, which V26 ends, so each begins by running its own again.
+   - C21 goes before V58, V59 and V62, which use its removal of a dead list entry; V59 can do without it. V59 and V61 start from the same list entry and are not side by side. C19 waits for V52, which may end it. V57 waits for V56, whose rule it uses, and V48 for WP-59.
+   - V56, then V55, then C22, whose fault takes a radosgw's listing or DELETE beside rgw-go, go after V71, V68, V51 and the other faults that clients alone can cause. V56 waits for nothing, V55 for V56, and C22 for V55. Until all three land a `DELETE versionId=null` can answer 204 and remove nothing, with the key still reading as the data, on a key where a listing's late repair met the version marker, and every PUT of such a key answers 404 once the bucket's versioning is enabled again. A radosgw's DELETE leaves that state too, so V56 alone does not end it.
+   - V65, numbered on 2026-12-23 from V49's review, waits for V68, whose test it uses. An acknowledged DELETE of a null version can be undone until it lands, so it goes right behind V68, and before V46.
+   - V68, V69 and V70, numbered on 2026-12-24 from T-12's schedules, wait for nothing open. V68 mends the loss of an acknowledged write, which takes no failure, only requests that overlap. So it goes before other new work and before the other two, which mend leaks.
+   - V71, numbered on 2026-12-24 from T-12's schedules, waits for nothing open. A DELETE answered 204 can leave its object, for good, when a tag write overlaps it. So it goes before other new work, beside V68.
+   - V72, numbered on 2026-12-24 from T-12's group 8, waits for nothing open, and is not beside V74 or V75. It mends a DELETE answered 204 that leaves a null version listed. Only a lost OLH head is known to bring it, so it goes ahead of nothing.
+   - V73 and V74, numbered on 2026-12-24 from C25 and its review, wait for C26 and run one after the other, V74 first, not beside C27 or V75. Each loses the read of an acknowledged write, and V73 an update under `If-Match`, on a key a radosgw's failed clear left behind its OLH head.
    - V75, numbered on 2026-12-25 from C25's third review, waits for C25, not beside V72, V73, V74 or C27. A key whose OLH head is gone while its entry stands refuses every PUT of either gateway, and radosgws alone can bring that, so it goes before V74.
    - V76, numbered on 2026-12-25 from T-12's schedules, waits for T-12's step 2, not beside V60, V68 or V70. Until it lands a null PUT answered 503 can stay stored and in no listing for good, and rgw-go then refuses to delete the bucket. No acknowledged write is lost, so it goes ahead of nothing.
    - V77, numbered on 2026-12-25 from T-12's schedules, waits for WP-60 and T-12's step 2, not beside V60, V68, V70 or V76. Until it lands a null CompleteMultipartUpload answered 503 can stay readable and in no listing until its client, or another write or delete of the key, ends that. No acknowledged data is lost, so it goes ahead of nothing.
+   - Tasks of different units that change the same functions run one after the other: F58, F59 and F77 with V37; WP-43, WP-47 and F78 with V36; WP-48, WP-50 and WP-59 with V48; WP-59 with V51; and WP-49 with V58, since both change `setOLH`.
    - S40, numbered on 2026-12-24 from S32, waits for S32, whose limit does not count a parse.
    - F36, F37 and F38, numbered on 2026-11-29 from the rados-formats fuzz run's remaining findings, wait for no wave either; F38 is an audit of the class F37 belongs to and follows F37's fix.
 3. **The hot-file rule** (PP-5, settled after the whole-plan review). Where two tasks only add a field, a helper or one call line to a shared file, no order is fixed: whichever lands first, the later rebases. A fixed order stays only where two tasks change the same function body: WP-6, V11 and BC-26 on the write-path op files, and V7b and WP-9 on `mp_complete.go`.

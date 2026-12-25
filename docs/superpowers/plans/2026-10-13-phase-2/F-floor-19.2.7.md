@@ -2875,7 +2875,7 @@ releases, on main as well as on F55's branch.
 Found on 2026-12-22 by F53's author and its adversarial review, and run on the emulator on both
 releases, on F53's branch.
 
-- **Layer:** driver. **Cluster:** no.
+- **Layer:** driver. **Cluster:** yes, both releases.
 - **Files:** `removeHeadFlagged` (`internal/driver/delete.go`); the finish of a purge
   (`internal/driver/purge_finish.go`); `completeAtomicModification`
   (`internal/driver/headwrite.go`); the bucket's unlisted-version object
@@ -2910,7 +2910,8 @@ releases, on F53's branch.
   6. The records go with the bucket, after its index. A bucket that is kept drops those it has settled.
   7. A DELETE or an overwrite outside a purge keeps radosgw's order, since a record for each would cost
      every such request a write. `docs/differences.md` says so.
-- **Specs:** on both releases, against the emulator, counting the GC pool's writes too: a version, a null
+- **Specs:** on a cluster of each release, through `internal/testutil/cephsite`, each write refused, held or
+  ended by `internal/testutil/cephtap`, the GC pool's counted too: a version, a null
   version, a multipart and a compressed object over 4 MiB, and a copy sharing its tails, purged with and
   without `bypass-gc` and by user, ended at each write, then retried; the same in F53's finish; the
   removal that lands and times out; a purge that dies, then a link to another owner, whose objects all
@@ -2919,21 +2920,25 @@ releases, on F53's branch.
 - **s3-tests (PP-19):** none: the defect needs a gateway that dies between two RADOS writes.
 - **Exclusions and registry:** the "Not found" line of "An admin purge finishes the removals an earlier
   gateway left" goes. Register radosgw's own form, unreproduced.
-- **Depends on:** F53 merged. **PR:** one. **Brief:** about 30 lines.
+- **Depends on:** nothing left; F53 is merged. **Not beside:** F59, F77 and V37, which change the same removal. **PR:** one. **Brief:** about 30 lines.
 
 ### Task F61: lint, every case fold under internal/ is the ASCII one
 
 Found on 2026-12-22 by F33's adversarial review (its L2).
 
 - **Layer:** meta, op, s3 and the lint configuration. **Cluster:** no.
-- **Files:** `internal/meta/caps.go`, `internal/op/{objectretention,request,writeacltags}.go`,
-  `internal/s3/{auth,copyobject,deleteobjects,listobjects,multipart,requestattrs}.go`;
+- **Files:** `internal/meta/caps.go`, `internal/op/{encryption,objectretention,request,writeacltags}.go`,
+  `internal/s3/{askedencryption,auth,copyobject,deleteobjects,listobjects,multipart,requestattrs}.go`;
   `.golangci.yml`; `CLAUDE.md`.
 - **Security boundary:** none moves: no request is answered differently. Standard review.
 - **Why.** F33 left the calls of `strings.EqualFold` whose literal holds neither `k` nor `s`, since a
-  Unicode fold and an ASCII one agree there: 16 on request and admin paths, and one in
-  `AnonymousOnly`, which serves the specs alone. Each is right only because of its literal. A new
-  one with either letter repeats F33's fault, and nothing would flag it.
+  Unicode fold and an ASCII one agree there. On 2026-12-25 there are 19 calls: 18 on request and admin
+  paths, and one in `AnonymousOnly`, which serves the specs alone. Each is right only because of its
+  operands. A new one with either letter repeats F33's fault, and nothing would flag it.
+  - One came since and does hold an `s`: `hasPrefixFold` (`internal/s3/askedencryption.go`), whose
+    prefixes start with `x-amz-server-side-` or hold it. It is right because it first cuts the name to the
+    prefix's length in bytes: a letter such as U+017F takes two, so the cut name has fewer letters than the
+    prefix and never matches.
 - **Behaviour:**
   1. Each of those calls is `rgwtext.EqualFold`, with its operands, and any `rgwtext.CString` around
      them, as they are. `AnonymousOnly` compares names that hold an `s`, so it stops refusing a name
@@ -2941,13 +2946,13 @@ Found on 2026-12-22 by F33's adversarial review (its L2).
   2. The linter refuses `strings.EqualFold` and `bytes.EqualFold` in `internal/` outside tests, with
      a message that names `rgwtext.EqualFold`. It matches the function, not its text, so a renamed
      import and a function value are refused too.
-  3. `internal/policy/condition.go` is the one exception: it folds by Unicode on purpose, for
-     Amazon's reading of a Deny.
+  3. The rule has no exception outside tests. `internal/policy`, which folds by Unicode on purpose for
+     Amazon's reading of a Deny, has had a fold of its own since S32 and calls neither function.
 - **How the rule lives beside the managed file.** go-conventions owns `.golangci.yml`, and a converge
   writes its template over the file. golangci-lint reads one configuration and the template has no
   place for a repository's own rules, so the rule goes in that file, as the `wire-suites` rule of
   `depguard` and the `go-ceph` entry of `gomoddirectives` do: `forbidigo` enabled, its pattern and
-  its exclusions, each with a comment saying why, as go-conventions asks of a config-level change.
+  its exclusion of tests, each with a comment saying why, as go-conventions asks of a config-level change.
   Every such addition is lost to a converge accepted without reading its diff, so `CLAUDE.md` gains
   a line that names them all and says a converge keeps them. Rejected: a second configuration file,
   which means a second lint run in `make check` and in CI; a change to the plugin's template, since
@@ -2955,7 +2960,8 @@ Found on 2026-12-22 by F33's adversarial review (its L2).
 - **Seams:** none new.
 - **Specs:** the packages' own suites pass unchanged. Deliberate breaks, each refused by `make lint`:
   a `strings.EqualFold` call in `internal/s3`, one under a renamed import, one passed as a value, and
-  a `bytes.EqualFold`; and one in a `_test.go` file and the one in `condition.go`, both let through.
+  a `bytes.EqualFold`; and one in a `_test.go` file, let through. A query name of
+  `x-amz-server-side-encryption` spelled with U+017F is not taken for it, before and after.
 - **s3-tests (PP-19):** none: no answer changes.
 - **Exclusions and registry:** none.
 - **Depends on:** F33 merged. **PR:** one. **Brief:** about 15 lines.
@@ -3227,14 +3233,15 @@ the second's notifies lost; F64's review ran them again.
 
 ### Task F67: op and driver, what is done to an account or with a user's record rests on the record RADOS holds
 
-Found with F66 and by its reviews. The first two cases were run on the emulator on both releases.
+Found with F66 and by its reviews. The first two cases were run on the emulator on both releases, not on a cluster:
+the task's first step is to run them there.
 
 - **Layer:** op, driver. **Cluster:** yes, for its specs, which T-12's fixture gives a cluster.
 - **Files:** `PutAccount` and `RemoveAccount` (`internal/driver/account.go`); the releases of `PutUser`
   (`internal/driver/user.go`); `joinAccount` and `accountNameTaken` (`internal/op/adminuser.go`); `RemoveAccount`
   (`internal/op/adminaccount.go`); `LinkBucket`
   (`internal/op/adminbucket.go`); reads of a user and an account past the cache on `op.UserStore` and
-  `op.AccountStore`, with memstore and opfakes; their specs; `docs/differences.md`.
+  `op.AccountStore`, with opfakes; their specs; `docs/differences.md`.
 - **Security boundary:** yes: which account and user a bucket or a key id belongs to. Adversarial review applies.
 - **Why.** F52's rule, for the rest of what F64's search found. With a stale cache:
   - An account is removed while a user made since is in it: `accountHasUser` skips a user the cache lacks.
@@ -3282,20 +3289,19 @@ Found with F66 and by its reviews. The first two cases were run on the emulator 
     its case.
   - A write whose client leaves before the user is written ends whole. With T-12's wrapper:
     `tap.On(cephtap.Writes, cephtap.Object("alice")).Before(leave).Send()`, `leave` cancelling the request, and the
-    write succeeds. The break: the write is kept from its client only once the user is stored. The emulator
-    alone cannot show it, as it looks at the context before a write and never during one.
+    write succeeds. The break: the write is kept from its client only once the user is stored.
 - **s3-tests (PP-19):** none: the state needs a second gateway whose notify is lost.
 - **Exclusions and registry:** `docs/differences.md`.
-- **Depends on:** F63, F65 and F66 merged, which change the same files; T-12's fixture and its wrapper, for the
-  specs. Not beside F69 and F74, which change `PutUser` too. **PR:** one. **Brief:** about 25 lines.
+- **Depends on:** nothing left: F63, F65 and F66 are merged, and T-12's fixture and wrapper are on main. Not beside
+  F69 and F74, which change `PutUser` too, nor F70, F76 and F68's second pull request, which change the same files. **PR:** one. **Brief:** about 25 lines.
 
 ### Task F68: op, a bucket created as its user is suspended is suspended too
 
 Found on 2026-12-23 by F65's review, and run on the emulator on both releases.
 
-- **Layer:** op. **Cluster:** no.
+- **Layer:** op, driver. **Cluster:** yes, both releases.
 - **Files:** the driver's `CreateBucket` (`internal/driver/bucketops.go`); the op's (`internal/op/bucketops.go`); a
-  read of a user past the cache on `op.UserStore`, with memstore and opfakes; `UnlinkGoneBucket`
+  read of a user past the cache on `op.UserStore`, with opfakes; `UnlinkGoneBucket`
   (`internal/driver/bucketadmin.go`); their specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
 - **Security boundary:** yes: what a suspended user leaves for others to use. Adversarial review applies.
 - **Why.** A user is judged at authentication, and a CreateBucket reads its body after it. A create whose body
@@ -3343,11 +3349,11 @@ Found on 2026-12-23 by F65's review, and run on the emulator on both releases.
       that loads and is the owner's gets its entry back, and the unlink answers as for a bucket that is there. That
       covers a rename or a failed delete that ran meanwhile and has ended. One still running is not covered, and
       the text on it in `docs/differences.md` stays. Drop this one if it takes more than a few lines and a spec.
-- **Specs, the first pull request:** on both releases, the client gone at the entry point's write and at each step
+- **Specs, the first pull request:** on a cluster of each release, each step held by `internal/testutil/cephtap`, the client gone at the entry point's write and at each step
   after it, over a real HTTP server for the first: the bucket is in the owner's list, a suspension reaches it, and
   an anonymous PUT under a public ACL is then refused. Deliberate break: the request's own context at the list's
   write.
-- **Specs, the second:** on both releases: the create's body held over a suspension; the suspension landing at
+- **Specs, the second:** on a cluster of each release: the create's body held over a suspension; the suspension landing at
   each read and write of the create; one of an account's user; the user's read failing; a suspended and enabled
   user; a policy of another owner's bucket held over the suspension; the read counts; the client gone at the
   user's read and at the suspending write; the suspending write losing to the walk's; an enable at each step of
@@ -3358,7 +3364,8 @@ Found on 2026-12-23 by F65's review, and run on the emulator on both releases.
 - **Exclusions and registry:** `docs/differences.md`, "A user is suspended whatever the user's bucket list names";
   the registry's "radosgw lets a CreateBucket under way outlive its user's suspension".
 - **Depends on:** F65 merged, whose order it rests on, and F70, which settles what follows the list's write in a
-  create; not beside F67, which adds the same read. The first pull request depends on nothing. **PR:** two: the
+  create; not beside F67, which adds the same read. The first pull request depends on nothing, and goes before F70.
+  Neither is beside F59 or F72, which change the same file of the driver. **PR:** two: the
   create that outlives its client first, on its own, then the rest. **Brief:** about 30 lines.
 
 ### Task F69: driver, a user create writes the user exclusively
@@ -3366,8 +3373,8 @@ Found on 2026-12-23 by F65's review, and run on the emulator on both releases.
 Found on 2026-12-23 by F66's review, and run on the emulator on both releases.
 
 - **Layer:** op, driver. **Cluster:** yes, for its specs, which T-12's fixture gives a cluster.
-- **Files:** `CreateUser` and `writeUser` (`internal/op/adminuser.go`); `PutUser` (`internal/driver/user.go`); the
-  memstore's; the conformance suite; their specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Files:** `CreateUser` and `writeUser` (`internal/op/adminuser.go`); `PutUser` (`internal/driver/user.go`);
+  their specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
 - **Security boundary:** yes: which keys a user has, and which user an access key id belongs to. Adversarial review
   applies.
 - **Why.** `PUT /admin/user` looks for the user, finds none and stores its record without a condition, as
@@ -3384,6 +3391,8 @@ Found on 2026-12-23 by F66's review, and run on the emulator on both releases.
      nobody else can have that key id though she was never made (run on the emulator on both releases). Another
      create of the uid may rest on the same claim; it looks at its claims again once it has stored the user, as F66
      left it. One that failed at the user's write any other way keeps its claims, as the user may be there.
+     The entry in the account's list of users is claimed too: `writeUserWith` (`internal/op/adminuser.go`) writes it
+     before the user, so a refused create leaves it, and it goes unless the user that is there is in that account.
   3. The exclusive condition is the user object's alone. An index left naming a user of this uid that is gone must
      not fail a create once the user is written, and one naming another user refuses it before.
   4. A modify, a key or subuser create and a metadata put write as they do now, a create through a metadata put
@@ -3392,14 +3401,15 @@ Found on 2026-12-23 by F66's review, and run on the emulator on both releases.
 - **Specs:** on a cluster of each release: two creates, one landing at each step of the other, with the same and
   with other keys and emails; a create on a gateway that holds the user as missing; a create after a removal that
   left an index; the client gone at each write; a create refused for its email, whose key id another user can then
-  have, also with a second create of the uid at each step of its release. The spec "stores a new user
+  have, also with a second create of the uid at each step of its release; a refused create into an account, whose list
+  is then as it was. The spec "stores a new user
   non-exclusively, as RGWUser::update does" goes. Deliberate breaks: the write unconditional; no release after a
   lost create; a release that does not look at the user.
 - **s3-tests (PP-19):** none: the state needs two requests at once or a lost notify.
 - **Exclusions and registry:** `docs/differences.md`; the registry's "radosgw's admin user create writes over a user
   made since it looked".
-- **Depends on:** F66 merged, whose release it uses; T-12's fixture, for the specs. Not beside F67 and F74, which
-  change `PutUser` too. **PR:** one. **Brief:** about 15 lines.
+- **Depends on:** nothing left: F66, whose release it uses, is merged, and T-12's fixture is on main. Not beside F67
+  and F74, which change `PutUser` too, nor F70 and F76. **PR:** one. **Brief:** about 15 lines.
 
 ### Task F70: driver and op, a change of a bucket's owner and the removal of that owner each see the other
 
@@ -3408,7 +3418,7 @@ Found on 2026-12-23 by F66's second review, and run on the emulator on both rele
 - **Layer:** driver, op. **Cluster:** yes, for its specs, which T-12's fixture gives a cluster.
 - **Files:** the link, the chown and the rename (`internal/driver/bucketadmin.go`); `CreateBucket`
   (`internal/driver/bucketops.go`); `RemoveUser` (`internal/driver/user.go`); `LinkBucket`, `adoptBuckets` and
-  the user's removal (`internal/op`); the memstore's; the conformance suite; their specs; `docs/differences.md`.
+  the user's removal (`internal/op`); their specs; `docs/differences.md`.
 - **Security boundary:** yes: who owns a bucket. A user made later with the uid of one that is gone owns what still
   names it. Adversarial review applies.
 - **Why, a change that stopped.** A user's removal asks the user's own bucket list for the buckets whose records it
@@ -3463,9 +3473,9 @@ Found on 2026-12-23 by F66's second review, and run on the emulator on both rele
 - **Exclusions and registry:** `docs/differences.md`, "The admin user routes answer store failures, and keep the
   account users index clean where radosgw leaves entries behind", whose list of what a removal passes loses the
   entries that name this task.
-- **Depends on:** F66 merged, whose check it completes, F68's first pull request, which lets a create outlive its
-  client, and T-12's fixture, for the specs. Before F68's second, which adds to the same end of a create; not beside
-  F69 and F76, which change the same files. **PR:** one, or two with 4 on its own. **Brief:** about 30 lines.
+- **Depends on:** F68's first pull request, which lets a create outlive its client. F66, whose check it completes, is
+  merged, and T-12's fixture is on main. Before F68's second, which adds to the same end of a create; not beside
+  F67, F69, F74 and F76, which change the same files. **PR:** one, or two with 4 on its own. **Brief:** about 30 lines.
 
 ### Task F71: driver, a read under way when its record is invalidated is not cached
 
@@ -3509,36 +3519,47 @@ Squid, with the order forced; not run on a cluster.
      An invalidation of one record keeps no other record's read out, so a site that changes much metadata keeps
      its cache. What is remembered of invalidations goes with the last read or write it concerns, so notifies for
      records nobody is reading or writing leave nothing behind.
+  7. Ceph's merged fix for a part of this comes in with it, on both releases:
+     [ceph/ceph#69748](https://github.com/ceph/ceph/pull/69748), backported by
+     [ceph/ceph#71060](https://github.com/ceph/ceph/pull/71060). A put whose record and the entry that is there both
+     carry a version of one tag, the entry's the higher, changes nothing. Rule 2 does not cover it: of two reads
+     under way, the one sent first may be put last, before the notify of the write between them has come. That fix
+     alone would not do for this task: it compares nothing once an entry is erased, for a record that is gone, or
+     for one made again under another tag.
 - **Seam:** the cache knows of a read before it is sent, and decides and stores in one step under its lock. An
   invalidation between the two would be this defect again.
 - **Specs, on a cluster of each release:** two gateways on one site. T-12's wrapper of the real client lets the
   first gateway's read land, runs the spec's own function, and only then gives the gateway the answer. The second
-  gateway's write returns once the first has handled its notify. Nothing is added to fakerados.
-  - The two orders forced on the emulator: the write and its notify before the put; the write, then the cache
+  gateway's write returns once the first has handled its notify.
+  - The two orders forced on the emulator before, now here: the write and its notify before the put; the write, then the cache
     coming on, before the put. Each time the held read answers the old record and the next one the new.
   - The first of them with a removal, and with a record made while a read that found none is held.
   - A control object removed while a read is held, which costs the gateway a watch; then the write; then the watch
     back.
   - The gateway's own write while its read is held, its notify and the retries refused; two own writes that
     cross, either landing last; another gateway's write handled between an own write's landing and its put.
+  - Two reads of one record held, a write between them, its notify held too, and the older read's answer put last: the
+    entry stays the newer one.
   - Another record invalidated while the read is held: the read is kept, and the next request sends nothing.
   - Through the S3 handler: a user suspended, a key's secret changed and a policy's Deny put on the second gateway,
     each while the first holds its read of that record; a key removed while the first holds its reads of the index
     and of the user. The next request is refused.
   - The ops a hit, a miss and a write send, counted.
 - **Specs of the cache alone,** which needs no storage: reads and invalidations in random order under `-race`,
-  where no entry comes from a read sent before the last invalidation of its record; nothing remembered once
+  where no entry comes from a read sent before the last invalidation of its record, and none is replaced by an older
+  version of its tag; nothing remembered once
   nothing is under way; a benchmark of a hit before and after.
 - **Deliberate breaks:** every read kept; an invalidation counted only when it finds an entry; the gateway's own
   write not counted; the cache's coming on not counted, and its going off; the read known to the cache only once
   it has answered; the end of one of two reads of a record forgetting the invalidation for the other; the decision
-  and the put taken apart; every record's invalidation counted for all.
+  and the put taken apart; every record's invalidation counted for all; the versions not compared; those of two tags
+  compared.
 - **s3-tests (PP-19):** none: the state needs a second gateway and a read held on its way back from RADOS.
 - **Exclusions and registry:** the exception in `docs/differences.md`, "Metadata cache invalidation, both
   directions", goes, and the rgw-go line of the registry's "radosgw caches a record that a read fetched before its
   invalidation" says so. rgw-go cannot mend the cache of a radosgw beside it.
-- **Depends on:** F66 merged, which changes the same functions of `internal/driver/sysobj.go`; T-12's wrapper on
-  main. F63, F65, F67, S33, S35 and S36 change neither of the two files nor `internal/driver/notify.go`, so no
+- **Depends on:** nothing left: F66, which changed the same functions of `internal/driver/sysobj.go`, is merged, and
+  T-12's wrapper is on main. F63, F65, F67, S33, S35 and S36 change neither of the two files nor `internal/driver/notify.go`, so no
   order binds them. The specs on a cluster are a file of their own, so neither this nor T-12's move of the
   driver's specs waits for the other. **PR:** one. **Brief:** about 25 lines.
 
@@ -3584,7 +3605,8 @@ releases. The in-memory cluster hid it, because its write ends before its caller
 - **s3-tests (PP-19):** none: the state needs a failing OSD request, and no S3 request shows the index pool.
 - **Exclusions and registry:** the registry's entry on radosgw names this task's second behaviour. An entry in
   `docs/differences.md` for the fifth.
-- **Depends on:** T-12's wrapper on main. Not beside F59, which changes `cleanIndex` and `deleteBucket` in the same file.
+- **Depends on:** nothing left: T-12's wrapper is on main. Not beside F59, which changes `cleanIndex` and `deleteBucket`
+  in the same file, nor F68 and F70, which change `CreateBucket`.
   **PR:** one. **Brief:** about 15 lines.
 
 ### Task F73: driver, a system request's upload is held to no quota
@@ -3609,7 +3631,8 @@ Found on 2026-12-24 by T-12, on a cluster of each release, by a spec that no lon
   driver's check left out for everybody; the exemption given to an admin who is no system user.
 - **s3-tests (PP-19):** none: the suite has no system user.
 - **Exclusions and registry:** none; rgw-go then does as radosgw.
-- **Depends on:** T-12's wrapper on main. **PR:** one. **Brief:** about 8 lines.
+- **Depends on:** nothing left: T-12's wrapper is on main. **Not beside:** WP-58, which mends the same fault and lists
+  two writes more, the POST object and the UploadPartCopy. **PR:** one. **Brief:** about 8 lines.
 
 ### Task F74: driver, a key named by a user write is indexed even when the stored user has it already
 
@@ -3636,7 +3659,7 @@ Found on 2026-12-24 by T-12, on a cluster of each release.
 - **s3-tests (PP-19):** none: the state needs a failing OSD request.
 - **Exclusions and registry:** an entry in `docs/differences.md`, as radosgw keeps the dead key; the registry's
   rgw-go line.
-- **Depends on:** F66 merged, which changes the same function; not beside F69. **PR:** one. **Brief:** about 10 lines.
+- **Depends on:** nothing left: F66 is merged. Not beside F67, F69, F70 and F76, which change the same file. **PR:** one. **Brief:** about 10 lines.
 
 ### Task F75: driver, an admin listing Ceph refuses answers the code the other admin routes answer
 
@@ -3647,13 +3670,18 @@ Found on 2026-12-24 by T-12, on a cluster of each release.
 - **Security boundary:** no. Standard review.
 - **Why.** A listing of metadata keys or users that an OSD refuses with EIO answers 500 with the code InternalError. The other
   admin routes answer UnknownError for the same refusal, as they map the client's error and this one hands it on.
-- **Behaviour:** the listing maps the error as the reads beside it do. What radosgw answers is checked at both tags first,
-  and decides the code.
+- **Behaviour:** the listing maps the error as the reads beside it do. By source, at both tags, radosgw hands the errno of
+  either listing to its error table: EIO is not in it, so 500 UnknownError
+  ([rgw_common.cc:353](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L353),
+  [rgw_common.cc:366](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L366)), and a timeout is 408
+  RequestTimeout ([rgw_common.cc:112](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L112),
+  [rgw_common.cc:113](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L113)). These are the answers.
+  A marker this gateway did not issue is refused as today.
 - **Specs, on a cluster of each release:** both listings refused with EIO and with a timeout. Deliberate break: the error
   handed on.
 - **s3-tests (PP-19):** none: the state needs a failing OSD request.
 - **Exclusions and registry:** none.
-- **Depends on:** T-12's wrapper on main. **PR:** one. **Brief:** about 4 lines.
+- **Depends on:** nothing left: T-12's wrapper is on main. **PR:** one. **Brief:** about 4 lines.
 
 ### Task F76: op and driver, a user's removal and a bucket an unlink took off the user's list
 
@@ -3740,8 +3768,7 @@ Found on 2026-12-24 by T-12, on a cluster of each release.
 - **s3-tests (PP-19):** none: the state needs a failing OSD request, and the purge is an administrator's.
 - **Exclusions and registry:** `docs/differences.md`, "The admin bucket removal with bypass-gc deletes every tail, and with a
   bound", gains that a failed delete stops the removal, and what radosgw's two callers do. The registry's entry stays.
-- **Depends on:** T-12's wrapper on main, and its move of the purge's specs. Not beside V37 and F59, which change the
-  same file. **PR:** one. **Brief:** about 6 lines.
+- **Depends on:** nothing left: T-12's wrapper is on main. Not beside V37, F59 and F58, which change the same removal. **PR:** one. **Brief:** about 6 lines.
 
 ### Task F78: op, an S3 DeleteBucket whose upload's abort loses every race answers 409
 
@@ -3774,7 +3801,8 @@ Found on 2026-12-24 by T-12, on a cluster of each release.
 - **s3-tests (PP-19):** none: the state needs 15 parts, each between two requests of one abort.
 - **Exclusions and registry:** `docs/differences.md`, "A bucket delete aborts its multipart uploads under their completion
   lock": its last item goes and the 409 is a difference; the registry entry's **rgw-go** line.
-- **Depends on:** T-12's wrapper on main. Either order with F59, which changes a later step of the removal. **PR:** one.
+- **Depends on:** nothing left: T-12's wrapper is on main. Not beside WP-43, WP-47 and V36, which change
+  `internal/driver/mp_abort.go`. Either order with F59, which changes a later step of the removal. **PR:** one.
   **Brief:** about 5 lines.
 
 ### Task F79: what only multisite uses is removed
@@ -3829,7 +3857,8 @@ it, since multisite is excluded, then had the code searched for more of the kind
 - **Exclusions and registry:** `docs/exclusions.md`, "Multisite", lists all eight, and no longer says that the dashboard
   calls the period getter. Each `docs/differences.md` entry that describes one is rewritten or removed, and so are the
   registry's **rgw-go** lines on them. Announce it to rgw-rs.
-- **Depends on:** WP-56 merged; item 3 on T-12's fixture. **PR:** three: item 1; items 2, 4 and 5; items 3, 6, 7 and 8.
+- **Depends on:** nothing left: WP-56 is merged and T-12's fixture is on main. It goes after the other fixes by choice, and
+  not beside F78 or WP-58, which change the same files. **PR:** three: item 1; items 2, 4 and 5; items 3, 6, 7 and 8.
   **Brief:** about 25 lines.
 
 ### Task F80: s3, GET ?replication says that a bucket has no replication
@@ -4167,18 +4196,18 @@ admin purge has removed these heads since 6183983141e (`finishPurge` and `remove
 | late sweep | F64 | nothing |
 | late sweep, next | F66 | nothing |
 | late sweep | F65 | F57 merged; not beside F64, which changes the same files |
-| late sweep, once T-12's fixture is on main | F67 | F63, F65 and F66 merged, which change the same files; T-12's fixture and wrapper; not beside F69 and F74 |
+| late sweep | F67 | nothing left; not beside F69, F70, F74 and F76 |
 | late sweep | F68, two pull requests | the first nothing; the second F65 merged, whose order it rests on, and F70, and not beside F67, which adds the same read |
-| late sweep, once T-12's fixture is on main | F69 | F66 merged, whose release it uses; T-12's fixture; not beside F67 and F74 |
-| late sweep, between the two of F68 | F70 | F66 and F68's first pull request merged; T-12's fixture; not beside F69 and F76, which change the same files |
-| late sweep, once T-12's wrapper is on main | F71 | F66 merged, which changes the same functions; T-12's wrapper of the Ceph client |
-| late sweep, once T-12's wrapper is on main | F72 | T-12's wrapper of the Ceph client; not beside F59, which changes the same file |
-| late sweep, once T-12's wrapper is on main | F73, F75 | T-12's wrapper of the Ceph client |
-| late sweep, once T-12's wrapper is on main | F74 | F66 merged, which changes the same function; T-12's wrapper; not beside F69 |
-| late sweep, once T-12's fixture is on main and the owner has decided | F76 | F66 merged; T-12's fixture; not beside F70, which changes the same functions |
-| late sweep, once T-12's wrapper is on main | F77 | T-12's wrapper of the Ceph client and its move of the purge's specs; not beside V37 and F59, which change the same removal |
-| late sweep, once T-12's wrapper is on main | F78 | T-12's wrapper of the Ceph client |
-| late sweep, after the other fixes | F79 | WP-56 merged; T-12's fixture |
+| late sweep | F69 | nothing left; not beside F67, F70, F74 and F76 |
+| late sweep, between the two of F68 | F70 | F68's first pull request merged; not beside F67, F69, F74 and F76, which change the same files |
+| next, before other new work | F71 | nothing left |
+| late sweep | F72 | nothing left; not beside F59, F68 and F70, which change the same file |
+| late sweep | F73, F75 | nothing left; F73 not beside WP-58, which mends the same fault |
+| late sweep | F74 | nothing left; not beside F67, F69, F70 and F76 |
+| late sweep, once the owner has decided | F76 | the decision; not beside F67, F69, F70 and F74, which change the same file |
+| late sweep | F77 | nothing left; not beside V37, F58 and F59, which change the same removal |
+| next, before other new work | F78 | nothing left; not beside WP-43, WP-47 and V36 |
+| late sweep, after the other fixes | F79 | nothing left; not beside F78 and WP-58 |
 | any time | F80 | nothing |
 | ahead of other new work | F81 | nothing |
 | after F81 | F82 | nothing |
