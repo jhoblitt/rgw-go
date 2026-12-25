@@ -716,10 +716,17 @@ var _ = Describe("checkDiskState's multipart-part sweep", cephtest.CheckCluster,
 		y := st.NewIndexOpForTest(rec, meta.ObjKey{Name: "zzz"}, "tag-zzz")
 		Expect(y.Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
 		reshardAll(ctx, rgwcls.ReshardInProgress)
+		polls := c.Record(cephtap.Reads, cephtap.Calls("get_bucket_resharding"))
 		stop := runStore(ctx, st)
 		for range 3 {
 			listBig(ctx, st)
 		}
+		// A retrier whose first read finds the reshard over never sleeps. The
+		// read comes before the count, which until the retrier takes a
+		// completion to send counts that one too.
+		Eventually(func() bool {
+			return slices.ContainsFunc(polls.Ops(), func(o cephtap.Op) bool { return o.Sent > 0 && o.Err == nil })
+		}).WithTimeout(soon).Should(BeTrue(), "the retrier's read of the reshard status answered, and the reshard still on")
 		Eventually(st.QueuedCompletionsForTest).WithTimeout(soon).Should(BeNumerically(">=", parts-1), "the sweeps' DELs, refused and queued")
 		reshardAll(ctx, rgwcls.ReshardNone)
 		Eventually(completeSync(ctx, y)).WithTimeout(soon).Should(Receive(Succeed()), "no part's entry is zzz's")
