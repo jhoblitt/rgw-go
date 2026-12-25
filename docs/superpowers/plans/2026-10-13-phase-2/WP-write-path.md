@@ -1524,12 +1524,20 @@ Found by the multipart and admin sweep of 2026-11-21 (F1), on main, and numbered
 
 ### Task WP-34: Complete and Abort read an upload's parts once
 
+**Checked on 2026-12-25: the fault stands.** `listAllParts` (`internal/driver/mp_cleanup.go`) still asks
+`listPartsPage` for 1000 parts at a time, and a page whose numbers have a gap still reads the whole omap.
+WP-33 is merged, so an upload of rgw-go's holds at most 10,000 parts, and costs ten such reads. What is left
+is an upload whose parts a radosgw took, under any 32-bit number: only a client of a radosgw on the zone
+brings it. No data is lost; its bucket cannot be deleted through rgw-go. `listAllParts` also returns the parts
+numbered below 1 (`rest`), which the one pass must keep. Line numbers below are those of the day the section
+was written; go by the function's name.
+
 Found by the multipart and admin sweep of 2026-11-21 (F3), on main, and numbered here (PP-12).
 
 - **Layer:** driver. **Files:** `internal/driver/mp_list.go`, `internal/driver/mp_cleanup.go`
   (`listAllParts`), `internal/driver/mp_abort.go`, their specs; `docs/differences.md`;
-  `docs/memory.md`; the rgw-go line of the registry entry the registry sweep adds. **Cluster:**
-  no.
+  `docs/memory.md`; the rgw-go line of the registry entry the registry sweep adds. **Cluster:** yes,
+  both releases.
 - **Security boundary:** the request path, what an untrusted request can make the gateway read
   and hold; adversarial review applies (PP-14).
 - **Why,** mechanism only:
@@ -1573,13 +1581,14 @@ Found by the multipart and admin sweep of 2026-11-21 (F3), on main, and numbered
   5. The parts returned, their order, and every answer of ListParts, Complete and Abort are
      unchanged.
 - **Seams:** none new: `listAllParts` and `listPartsPage`.
-- **Specs:** on the emulator, the release not differing on this path:
+- **Specs:** on a cluster of each release, the meta object's omap written through
+  `internal/testutil/cephstate` and the reads counted through `cephtap`:
   - an upload whose meta object is seeded with N parts at even numbers, for N of 10,000 and
     40,000: Abort reads the omap in the reads of one pass, counted, where the sweep counted 111
     and 1641, and Complete the same; ListParts with max-parts 1 makes one pass, as today;
   - the live memory of one listing of 100,000 parts stays under the bound Behaviour 3 states;
-  - the sweep's case of an abort that outlasted its lock, 40,000 gapped parts with the clock
-    advanced at each read: the abort now ends inside its term, and DeleteBucket succeeds;
+  - the sweep's case of an abort that outlasted its lock, 40,000 gapped parts with the
+    store's clock advanced at each read: the abort now ends inside its term, and DeleteBucket succeeds;
   - the existing specs of ListParts, Complete and Abort, the unsorted upload ids among them,
     unchanged.
 - **s3-tests (PP-19):** none: a cost, on an upload of a size the suite does not make.
@@ -1589,14 +1598,21 @@ Found by the multipart and admin sweep of 2026-11-21 (F3), on main, and numbered
 
 ### Task WP-35: a completion's part checksums are compared with the parts stored
 
+**Checked on 2026-12-25: the fault stands.** `ParseCompleteMultipart` reads `PartNumber` and `ETag` alone, and
+`op.CompletePart` holds no checksum. Any client that sends the element meets it: a wrong value is answered
+200. The part's ETag is still compared, so no wrong part is stored by it, only a check the client asked for is
+not made. `SortCompleteParts` keeps the last ETag of a repeated number, and must keep the same `Part`'s
+element. WP-52 changed what the completion's own checksum header is compared with; this task leaves that
+alone. Line numbers below are those of the day the section was written; go by the function's name.
+
 Found by the encryption and integrity sweep of 2026-11-21 (F1), on main, and numbered here
 (PP-12).
 
 - **Layer:** op and driver. **Files:** the completion document's parse
   (`ParseCompleteMultipart`, `internal/op/multipartxml.go`), the part a completion names
   (`op.CompletePart`, `internal/op/multipart.go`), the assembly (`assemblePart`,
-  `internal/driver/mp_complete.go`), memstore's, their specs; `docs/differences.md`; the rgw-go
-  line of the registry entry the registry sweep adds. **Cluster:** no.
+  `internal/driver/mp_complete.go`), their specs; `docs/differences.md`; the rgw-go
+  line of the registry entry the registry sweep adds. **Cluster:** yes, both releases.
 - **Security boundary:** a parser of a client's document on the request path; adversarial
   review applies (PP-14). The sweep rates the defect itself as integrity, not security.
 - **Why:**
@@ -1635,7 +1651,7 @@ Found by the encryption and integrity sweep of 2026-11-21 (F1), on main, and num
      supplied value.
 - **Seams:** `op.CompletePart` carries the element's algorithm and value, and the stores'
   assembly compares them with the part record's checksum (`meta.UploadPartInfo.Cksum`).
-- **Specs:** per release:
+- **Specs:** on a cluster of each release, but the parser's, which needs no store:
   - Tentacle, a COMPOSITE SHA256 upload and a FULL_OBJECT CRC32 one: every part's element
     right, completed; one element wrong, refused with the upload still listed and no object
     written; an element of another algorithm; no elements, completed as today; an element whose
@@ -1643,7 +1659,9 @@ Found by the encryption and integrity sweep of 2026-11-21 (F1), on main, and num
   - Squid: elements of any value, completed as today;
   - the completion's own supplied checksum header (WD-4), unchanged;
   - the parser against a document with several checksum elements in one `Part`, and S11's
-    bounds.
+    bounds;
+  - deliberate breaks: the element parsed and not compared; compared on an upload with no checksum
+    type; a repeated part number's element taken from another `Part` than its ETag is.
 - **s3-tests (PP-19):** a completion whose `Part` carries a wrong `ChecksumSHA256` is refused.
   radosgw completes it, so the test is `fails_on_rgw`, and step 1 decides `fails_on_aws`. The
   task moves the pin with the known-differences lines.
@@ -1865,10 +1883,17 @@ a tag key twice have been pinned since, in `internal/authz/repeatedtagkey_test.g
 
 ### Task WP-41: the repeated `x-amz-trailer` refusal on every route, or the fail-open clause owned
 
+**Checked on 2026-12-25: the fault stands.** `checksumField` (`internal/s3/checksum.go`) still reads the last
+instance alone, and `docs/differences.md` still calls it "the one place the reading stays fail-open". Any
+anonymous or SigV2 write can meet it: a checksum trailer that an earlier instance lists is not compared, and
+the write succeeds. The refusal is the decision, and the other choice below is a fallback. A POST object reads
+the name from its form (`trailerNames`, `internal/op/checksumreq.go`), not from a header, and does not change.
+Line numbers below are those of the day the section was written; go by the function's name.
+
 WP-36's task review found it (its Important 2), after WP-36's own report mis-scoped the work;
 numbered here because PP-12 forbids a ledger line being a finding's only record.
 
-- **Layer:** s3 and op. **Cluster:** no.
+- **Layer:** s3 and op. **Cluster:** yes, both releases.
 - **Files:** `internal/s3/checksum.go` (`checksumField`), `internal/op/checksumreq.go`
   (`TrailerNames`, `trailerValues`), the ops that build the checksum input
   (`internal/op/putobject.go`, `uploadpart.go`, `initmultipart.go`, `completemultipart.go`) only
@@ -1930,7 +1955,8 @@ numbered here because PP-12 forbids a ledger line being a finding's only record.
   `internal/s3/checksum.go` — whose signature may have to carry every instance of a name rather
   than one. If it does, that new signature is this task's one seam and its report states it; the
   ops above are touched only to pass it through.
-- **Specs:** on both releases:
+- **Specs:** the refusals through `s3.NewHandler` with no store; what is stored, and the single-instance
+  requests, on a cluster of each release:
   - one per route in Behaviour 1, asserting 400 InvalidArgument and that nothing is stored;
   - the case-differing pair, asserting one repetition;
   - a single-instance request on each of those routes, unchanged, including the OWS spelling
