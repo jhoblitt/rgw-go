@@ -1858,14 +1858,15 @@ WP-38's review raised it as its I3. Decided by the owner on 2026-12-23: match Ce
 - **s3-tests (PP-19):** none: no S3 request writes such a block.
 - **Exclusions and registry:** the sentence of `docs/differences.md` that says rgw-go holds no stream to
   a declared window goes.
-- **Depends on:** WP-37 and WP-38 merged. **PR:** one. **Brief:** about 15 lines.
+- **Depends on:** nothing left: WP-37 and WP-38 are merged. **PR:** one. **Brief:** about 15 lines.
 
 ### Task WP-40: s3 and authz, a part's repeated tag key is refused before the permission check
 
 WP-31's review found it. Cut to this one spec by the owner on 2026-12-23: the other paths that can name
 a tag key twice have been pinned since, in `internal/authz/repeatedtagkey_test.go`.
 
-- **Layer:** authz's specs. **Files:** `internal/authz/repeatedtagkey_test.go`. **Cluster:** no.
+- **Layer:** authz's specs. **Files:** `internal/authz/repeatedtagkey_test.go`. **Cluster:** yes: the file's specs run on
+  one of each release.
 - **Security boundary:** yes: which value a policy condition sees for a key the request names twice.
   Adversarial review applies (PP-14).
 - **Why:** no check of a request may read one value of a key the request names twice, and since WP-31
@@ -1879,7 +1880,7 @@ a tag key twice have been pinned since, in `internal/authz/repeatedtagkey_test.g
   moves the check behind the permission check fails it.
 - **s3-tests (PP-19):** none beside WP-31's.
 - **Exclusions and registry:** none.
-- **Depends on:** WP-31 merged. **PR:** one. **Brief:** about 10 lines.
+- **Depends on:** nothing left: WP-31 is merged. **PR:** one. **Brief:** about 10 lines.
 
 ### Task WP-41: the repeated `x-amz-trailer` refusal on every route
 
@@ -2028,7 +2029,7 @@ reproduced on a running radosgw v20.2.6 the same day.
 Found on 2026-12-22 by WP-33's review, on the emulator at both releases, on main and on WP-33's
 branch.
 
-- **Layer:** driver. **Cluster:** for the s3-tests run only.
+- **Layer:** driver. **Cluster:** yes, both releases.
 - **Files:** `abortMultiparts` (`internal/driver/mp_abort.go`), `checkIndexCount` and its caller
   (`internal/driver/bucketops.go`), `deleteMeta`, `retireAborted` and `retireStanding` only if
   behaviour 4 needs them; their specs; `docs/differences.md`; the two registry entries WP-33 adds.
@@ -2059,7 +2060,7 @@ branch.
   4. Outside a bucket delete, an abort of an upload whose meta object is gone answers NoSuchUpload
      as today. The task states what the stats then still count, and whether sending the index op
      first closes the window for a completion, whose replay repeats it, at what cost in operations.
-- **Specs:** on both releases, against the emulator: a complete and an abort stopped at each write
+- **Specs:** on a cluster of each release, through `internal/testutil/cephsite` and `internal/testutil/cephtap`: a complete and an abort stopped at each write
   from the removal on, the index op failed, and the removal timed out but landed; then DeleteBucket
   answers 204 and the index is empty. Entries as a radosgw's abort leaves them. An upload in
   progress, one held under its lock and a part being written each keep every entry. An object key
@@ -2070,7 +2071,8 @@ branch.
 - **Exclusions and registry:** the second of the "Four limits" under "Every part an upload registers
   is retired with it", and the first as far as it reaches; "A bucket delete refuses a bucket whose
   index counts an entry no listing shows"; rgw-go's behaviour in the two registry entries.
-- **Depends on:** WP-33 merged. **PR:** one. **Brief:** about 30 lines.
+- **Depends on:** nothing left: WP-33 is merged. **Not beside:** WP-47, F78 and V36 (`mp_abort.go`), F59 and F72
+  (`bucketops.go`). **PR:** one. **Brief:** about 30 lines.
 
 ### Task WP-44: an abort keeps the parts another version shares with an unlinked one
 
@@ -2233,7 +2235,7 @@ mixes gateways, so it goes before other new work.
 
 Found on 2026-12-22 by WP-44's review.
 
-- **Layer:** driver. **Cluster:** no.
+- **Layer:** driver. **Cluster:** yes, both releases.
 - **Files:** `otherVersions` (`internal/driver/mp_abort.go`), `standingCleanup`, `readKeyVersions`
   (`internal/driver/mp_cleanup.go`); their specs; `docs/differences.md`.
 - **Security boundary:** yes: what an abort frees.
@@ -2265,20 +2267,21 @@ Found on 2026-12-22 by WP-44's review.
      uploads listed after that one are not aborted. It succeeds once the abort does, so the same
      bound holds for it. The admin bucket removal with purge and lifecycle's abort meet the 503 too:
      the task says what each does.
-- **Specs:** both releases: a young op, then the abort repeated after it ended and after the
+- **Specs:** on a cluster of each release, a write held by `internal/testutil/cephtap` between its prepare and its head: a young op, then the abort repeated after it ended and after the
   timeout; a null op, live and dead, on a key with a version and without; each other op of behaviour
   3, live and dead; the bucket deleted while the op is young, which answers 503, and afterwards.
   Deliberate breaks: the meta object removed; the 503 for a dead op.
 - **s3-tests (PP-19):** none: no S3 request holds a write between its prepare and its head.
 - **Exclusions and registry:** `docs/differences.md`, "AbortMultipartUpload leaves a completed
   upload's parts alone".
-- **Depends on:** WP-44 merged. **PR:** one. **Brief:** about 15 lines.
+- **Depends on:** WP-59's first pull request, which splits `readKeyVersions`. WP-44 is merged. **Not beside:** V36, whose 503 is
+  for another pending op, on the upload's own version, F78 and WP-43: all change `mp_abort.go`. **PR:** one. **Brief:** about 15 lines.
 
 ### Task WP-48: no version left unlinked holds the parts of an acknowledged one
 
 Found on 2026-12-23 by WP-46's review, on the emulator at both releases, on main too.
 
-- **Layer:** driver. **Cluster:** one check of the tool, below.
+- **Layer:** driver. **Cluster:** yes, both releases, with a radosgw and `radosgw-admin` beside rgw-go.
 - **Files:** `linkVersion`, `removeRefused` (`internal/driver/put_versioned.go`),
   `internal/driver/mp_complete.go`, and rgw-go's own records of versions it left unlisted
   (`internal/driver/unlisted.go`) if the design uses them; their specs; `docs/differences.md`;
@@ -2326,8 +2329,8 @@ Found on 2026-12-23 by WP-46's review, on the emulator at both releases, on main
      still succeed. The task says what it can tell apart, and records the rest.
   6. If no design protects a stopped gateway's version at an acceptable cost, the task says which
      stops and which order stay open and keeps the warning in `docs/differences.md`.
-- **Specs:** both releases: a stop at each write, then a radosgw-shaped retry and the tool's removal
-  by its own steps on the emulator, in both orders, with every 200 read back after the GC; the tool
+- **Specs:** on a cluster of each release: a stop at each write, made by `internal/testutil/cephtap`, then a real
+  radosgw's retry and the tool itself, in both orders, with every 200 read back after the GC; the tool
   first and then an rgw-go retry, the first completion an rgw-go's and a radosgw's, the GC run before
   the retry and after it; the first order again with a part sent
   again between the two completions; the pass racing the first completion's link; the stats; the
@@ -2340,13 +2343,14 @@ Found on 2026-12-23 by WP-46's review, on the emulator at both releases, on main
 - **Exclusions and registry:** `docs/differences.md`, "rgw-go removes the instance a failed versioned
   write made"; the registry's "radosgw-admin bucket check unlinked --fix can remove a completed
   multipart object's data".
-- **Depends on:** WP-45 and WP-46 merged. **PR:** one. **Brief:** about 25 lines.
+- **Depends on:** WP-59's first pull request, which changes the same functions. WP-45 and WP-46 are merged. **Not beside:**
+  WP-49 and WP-50. **PR:** one. **Brief:** about 25 lines.
 
 ### Task WP-49: a PutObject's and a CopyObject's condition holds in its link
 
 Proposed by WP-46, 2026-12-23.
 
-- **Layer:** driver. **Cluster:** no.
+- **Layer:** driver. **Cluster:** yes, both releases.
 - **Files:** `linkVersion` (`internal/driver/put_versioned.go`), `prepareOLHAttempt`, `condEntry`,
   `checkOLHLink` (`internal/driver/olh_cond.go`), `setOLH` (`internal/driver/olh.go`); their specs;
   `docs/differences.md`.
@@ -2363,7 +2367,7 @@ Proposed by WP-46, 2026-12-23.
   4. The null version's writes, and delete markers, keep their own checks. The task removes
      `checkOLHLink` only if nothing else uses it.
   5. No conditional write costs more operations than today; an unconditional one sends the same.
-- **Specs:** both releases, both ops: another write, a delete marker, a delete of the matched version
+- **Specs:** on a cluster of each release, both ops, each step held by `internal/testutil/cephtap`: another write, a delete marker, a delete of the matched version
   and an overwrite of a matched null version before each op, with a reader after each; a stop before
   and after the link; the epoch raised by the removal of a delete marker; the OLH entry missing,
   cleared, and on a shard a reshard removed; the tails freed; the operations counted. Deliberate
@@ -2372,7 +2376,8 @@ Proposed by WP-46, 2026-12-23.
   between a check and a link.
 - **Exclusions and registry:** `docs/differences.md`, "A conditional write to a versioned bucket
   commits only if its condition held when it linked".
-- **Depends on:** WP-46 merged; one after the other with V42 and C20, which change `olh.go`.
+- **Depends on:** WP-59's first pull request, which changes `put_versioned.go`. WP-46, V42 and C20 are merged. **Not
+  beside:** WP-48 and WP-50.
   **PR:** one. **Brief:** about 15 lines.
 
 ### Task WP-50: a retry finishes a refused completion's stopped removal
@@ -2380,7 +2385,7 @@ Proposed by WP-46, 2026-12-23.
 Proposed by WP-46, 2026-12-23. It is apart from WP-48: this upload still stands and its record names
 the version, where WP-48's is gone. If WP-48's design ends up marking the record, the two become one.
 
-- **Layer:** driver. **Cluster:** no.
+- **Layer:** driver. **Cluster:** yes, both releases.
 - **Files:** `removeRefused` (`internal/driver/put_versioned.go`), `replayRecorded`
   (`internal/driver/mp_complete.go`), `internal/driver/mp_cleanup.go`; their specs;
   `docs/differences.md`.
@@ -2398,15 +2403,15 @@ the version, where WP-48's is gone. If WP-48's design ends up marking the record
   3. A record without the mark, or a version another request removed, answers as today.
   4. A radosgw carrying ceph/ceph#72103 reads the marked record as it reads today's.
   5. An abort frees every part of a marked upload. A completion that is not refused sends no op more.
-- **Specs:** both releases: a stop at each write of the removal, then a retry with and without the
-  condition, a radosgw-shaped retry, and an abort; two retries at once; a retry against the first
+- **Specs:** on a cluster of each release: a stop at each write of the removal, made by
+  `internal/testutil/cephtap`, then a retry with and without the condition, a real radosgw's retry, and an abort; two retries at once; a retry against the first
   completion still running; the version removed by its id before the mark. Deliberate breaks: the
   mark written after the entry's removal; the mark without its compare; the retry trusting a gone
   head without the mark; the retry queueing the tails.
 - **s3-tests (PP-19):** none: no S3 request stops a gateway.
 - **Exclusions and registry:** `docs/differences.md`, "rgw-go removes the instance a failed versioned
   write made".
-- **Depends on:** WP-45 and WP-46 merged; after WP-48's design. **PR:** one. **Brief:** about 15 lines.
+- **Depends on:** WP-48's design. WP-45 and WP-46 are merged. **Not beside:** WP-48 and WP-49. **PR:** one. **Brief:** about 15 lines.
 
 ### Task WP-52: a CRC32 or CRC32C upload's completion accepts the composite of its parts too
 
@@ -2507,7 +2512,8 @@ Proposed by WP-14, and added to phase 2 by the owner on 2026-12-23. WP-51 is num
 
 Found on 2026-12-23 by WP-42, on the emulator and then on running radosgws v19.2.7 and v20.2.4, with both
 gateways' UploadPart. Known upstream as [#80923](https://tracker.ceph.com/issues/80923), whose fix,
-[ceph/ceph#72116](https://github.com/ceph/ceph/pull/72116), is open.
+[ceph/ceph#72116](https://github.com/ceph/ceph/pull/72116), is open on 2026-12-25. If it has merged when this starts, the
+whole of it is implemented on both releases.
 
 - **Layer:** driver, and the op seam if the design needs it; integration. **Cluster:** yes.
 - **Files:** `streamPart`, `putPart` (`internal/driver/mp_part.go`), `GetUpload`
@@ -2557,7 +2563,7 @@ gateways' UploadPart. Known upstream as [#80923](https://tracker.ceph.com/issues
   [ceph/s3-tests#763](https://github.com/ceph/s3-tests/pull/763), needs a gateway with short GC timers.
 - **Exclusions and registry:** `docs/differences.md`: a part sent again after such a completion is
   stored where radosgw answers 409. The registry entry's **rgw-go** line becomes "differs".
-- **Depends on:** WP-42 merged, whose cleanup frees the prefixes this task no longer reuses and whose
+- **Depends on:** nothing left. **Not beside:** WP-58, which changes `putPart` too. WP-42 is merged, whose cleanup frees the prefixes this task no longer reuses and whose
   cluster specs it extends. **PR:** one. **Brief:** about 15 lines.
 
 ### Task WP-54: a completed object names every part it was completed with
@@ -3041,13 +3047,16 @@ Found by BC-32's review on 2026-12-24, on main, and numbered here (PP-12). Mecha
      and its owner's quotas hold, as CopyObject does. No quota is read for them.
   2. What they write still counts: the stats the next check reads include it.
   3. Every other request, an admin's included, is held to both checks as today.
+  4. The op tells the store that the write is exempt, as a value of the write and not by the identity. Every
+     caller of `putStream` and `putPart` says which it is.
 - **Specs** on a cluster of each release: each of the five writes by a system user, and by another user,
-  into a bucket whose own quota is full, one whose owner's is, and one that the body alone overruns; then
+  into a bucket whose own quota is full, one whose owner's is, and one that the body alone overruns, with
+  and without a known length; then
   another user's write refused after a system user's took the last of the room. Deliberate breaks: the
   exemption left out of each store check, given to every request, and given to an admin.
 - **s3-tests (PP-19):** none, unless the harness's conf names a system user by then.
 - **Exclusions and registry:** none; rgw-go then answers as radosgw does.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 40 lines.
+- **Depends on:** nothing. **Not beside:** WP-53, or F73, which mends the same fault. **PR:** one. **Brief:** about 40 lines.
 
 ### Task WP-60: an upload whose completed null version got a new write tag can still be ended
 
@@ -3152,11 +3161,11 @@ Everything starts after the index's deferred benchmark run and the shared tasks 
 | next, before other new work | WP-45, WP-46 | WP-44 merged |
 | next, before other new work | WP-54 | WP-42 merged |
 | any time | WP-56 | nothing |
-| late | WP-47 | WP-44 merged |
-| after WP-46 | WP-48 | WP-45 and WP-46 merged |
+| late | WP-47 | WP-59's first pull request; not beside V36, F78 and WP-43 |
+| next, after WP-59's first pull request | WP-48 | WP-59's first pull request |
 | after WP-14 (a) | WP-52 | WP-14 merged |
 | after WP-42 | WP-53 | WP-42 merged |
-| late | WP-49, WP-50 | WP-46 merged; WP-45 merged and WP-48's design |
+| late | WP-49, WP-50 | WP-59's first pull request, one after the other; WP-50 after WP-48's design |
 | any time | WP-55 | nothing |
 | next, before other new work | WP-57 | WP-42 merged |
 | any time | WP-58 | nothing |
