@@ -12,6 +12,7 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
@@ -73,6 +74,32 @@ var _ = Describe("the writes that create a head on a versioned bucket", cephtest
 		Entry("never versioned, where the object has no version id", uint32(0), ""),
 		Entry("suspended, where the null version's id is null", flagsSuspended, "null"),
 	)
+	It("report the version a completion's store answers with, which for a completion it finishes is the version that completion wrote", func(ctx SpecContext) {
+		// complete runs a completion of up, a new version as its request sees the
+		// bucket, and returns the version id it reported.
+		complete := func(ctx context.Context, up *op.Upload) string {
+			GinkgoHelper()
+			o := &op.CompleteMultipart{UploadID: up.ID}
+			Expect(op.Run(ctx, o, f.bodyReq(http.MethodPost, up.Key.Name, completeDoc(xmlPart("1", md5Hex([]byte("x"))))))).To(Succeed())
+			return o.VersionID
+		}
+		// recorded is an upload of key whose completion under flags wrote its
+		// version, which it returns, and died before it removed the upload.
+		recorded := func(ctx context.Context, key string, flags uint32) (*op.Upload, string) {
+			GinkgoHelper()
+			f.setBucketFlags(ctx, flags)
+			up := f.site().AddUpload(f.rec, meta.ObjKey{Name: key}, op.UploadParams{Attrs: map[string][]byte{meta.AttrACL: f.aliceACL}}, "x")
+			f.site().Site.On(cephtap.Calls("obj_remove"), f.at(f.uploadOf(key, up.ID))).Refuse(cephtap.EIO)
+			return up, complete(ctx, up)
+		}
+		up, wrote := recorded(ctx, "k", flagsEnabled)
+		Expect(wrote).To(MatchRegexp(instanceForm))
+		Expect(complete(ctx, up)).To(Equal(wrote))
+		up, wrote = recorded(ctx, "k2", flagsSuspended)
+		Expect(wrote).To(Equal("null"))
+		f.setBucketFlags(ctx, flagsEnabled)
+		Expect(complete(ctx, up)).To(Equal("null"), "a recorded null version")
+	})
 	It("write a new version on a bucket whose versioning is enabled, ignoring a versionId, and report its id", func(ctx SpecContext) {
 		f.setBucketFlags(ctx, flagsEnabled)
 		for name, w := range writes {

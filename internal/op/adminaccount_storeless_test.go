@@ -2,14 +2,12 @@ package op_test
 
 import (
 	"context"
-	"fmt"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
@@ -52,20 +50,5 @@ var _ = Describe("admin account ops", func() {
 			Entry("a letter in the digits", "RGW0000000000000000a", "account id must end with numeric digits"),
 			Entry("a user id", "alice", "account id must be 20 bytes long"),
 		)
-	})
-
-	Describe("permissions", func() {
-		It("strips the store's error text, which can name the email, from what it returns", func(ctx SpecContext) {
-			fake := &opfakes.FakeAccountStore{}
-			fake.GetAccountByEmailReturns(nil, fmt.Errorf("reading users.email/secret.person@acme.example: %w", op.ErrInternalError))
-			fake.PutAccountReturns(fmt.Errorf("writing users.email/secret.person@acme.example: %w", op.ErrInternalError))
-			env.Accounts = fake
-			err := run(ctx, &op.GetAccountInfo{Params: op.AccountParams{Email: "secret.person@acme.example"}})
-			Expect(err).To(MatchError(op.ErrInternalError))
-			Expect(err.Error()).NotTo(ContainSubstring("secret.person"))
-			err = run(ctx, &op.CreateAccount{Params: op.AccountParams{ID: id1, Email: "secret.person@acme.example"}})
-			Expect(err).To(MatchError(op.ErrInternalError))
-			Expect(err.Error()).NotTo(ContainSubstring("secret.person"))
-		})
 	})
 })

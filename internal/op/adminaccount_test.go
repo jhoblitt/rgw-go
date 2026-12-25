@@ -4,6 +4,7 @@ package op_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -13,6 +14,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
@@ -289,6 +291,29 @@ var _ = Describe("admin account ops", cephtest.CheckCluster, func() {
 			Entry("modify on Squid with accounts=write", cephtest.On(denc.Squid), accountModifyOp, meta.Caps{"accounts": meta.CapWrite}, true),
 			Entry("modify with account=write", accountModifyOp, meta.Caps{"account": meta.CapWrite}, false),
 		)
+		It("strips the store's error text, which can name the email, from what it returns", func(ctx SpecContext) {
+			const email = "secret.person@acme.example"
+			p := store.ZoneParams().UserEmailPool
+			at := store.Site.At(p.Name, p.NS, email)
+			reads := store.Site.On(cephtap.Reads, at).Every().Refuse(cephtap.EIO)
+			// named is what the RADOS error in err's chain says it failed on.
+			named := func(err error) string {
+				if re, ok := errors.AsType[*radosclient.Error](err); ok {
+					return re.Op
+				}
+				return ""
+			}
+			_, err := store.GetAccountByEmail(ctx, email)
+			Expect(named(err)).To(ContainSubstring("secret.person"), "the store's own error names it")
+			err = run(ctx, &op.GetAccountInfo{Params: op.AccountParams{Email: email}})
+			Expect(err).To(MatchError(op.ErrUnknown))
+			Expect(err.Error() + named(err)).NotTo(ContainSubstring("secret.person"))
+			reads.Disarm()
+			store.Site.On(cephtap.Writes, at).Refuse(cephtap.EIO)
+			err = run(ctx, &op.CreateAccount{Params: op.AccountParams{ID: id1, Email: email}})
+			Expect(err).To(MatchError(op.ErrUnknown))
+			Expect(err.Error() + named(err)).NotTo(ContainSubstring("secret.person"))
+		})
 		It("checks the caps before any lookup, so a refused caller learns nothing of the account", func(ctx SpecContext) {
 			sent := store.Site.Record(cephtap.Reads)
 			for _, o := range []op.Op{

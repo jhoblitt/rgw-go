@@ -139,6 +139,12 @@ var _ = Describe("admin bucket ops", cephtest.CheckCluster, func() {
 			o.Bucket = "foo"
 			Expect(run(ctx, o)).To(MatchError(op.ErrNoSuchBucket))
 		})
+		It("answers a failed listing with its error", func(ctx SpecContext) {
+			store.Site.On(cephtap.Is(cephtap.KindList)).Refuse(cephtap.EIO)
+			err := run(ctx, op.NewBucketInfo())
+			Expect(err).To(MatchError(ContainSubstring("list objects: input/output error")))
+			Expect(op.AsError(err)).To(Equal(op.ErrInternalError))
+		})
 		It("reads no index stats for another zonegroup's bucket", func(ctx SpecContext) {
 			rec, err := store.GetBucket(ctx, "", "test")
 			Expect(err).NotTo(HaveOccurred())
@@ -530,6 +536,62 @@ var _ = Describe("admin bucket ops", cephtest.CheckCluster, func() {
 			Entry("another new name", op.RenameIntent{SrcName: "src", DstName: "elsewhere"}, "src", "dst"),
 			Entry("no new name", op.RenameIntent{SrcName: "src", DstName: "dst"}, "src", ""),
 		)
+	})
+
+	// refusedDelete is what the S3 DeleteBucket of "test" by its owner answers,
+	// the bucket still there after it.
+	refusedDelete := func(ctx context.Context) error {
+		GinkgoHelper()
+		rec, err := store.GetBucket(ctx, "", "test")
+		Expect(err).NotTo(HaveOccurred())
+		u := meta.NewUserInfo()
+		u.UserID = uid("admin")
+		env.Authz = op.OwnerOnly{} // asked again once the bucket has changed
+		r := &op.Request{Env: env, BucketRec: rec, Identity: op.Identity{User: &u, Owner: meta.UserOwner(u.UserID), OpMask: op.OpTypeAll}}
+		err = (&op.DeleteBucket{}).Execute(ctx, r)
+		_, gerr := store.GetBucketInstanceUncached(ctx, rec.Info.Bucket)
+		Expect(gerr).NotTo(HaveOccurred(), "the bucket stays")
+		return err
+	}
+	testBucket := func(ctx context.Context) meta.BucketID {
+		GinkgoHelper()
+		rec, err := store.GetBucket(ctx, "", "test")
+		Expect(err).NotTo(HaveOccurred())
+		return rec.Info.Bucket
+	}
+	It("answers an S3 DeleteBucket that lost its entry point after claiming the bucket with 409", func(ctx SpecContext) {
+		store.Site.On(cephtap.Writes, store.Site.At(store.EntryPoint(testBucket(ctx)))).Times(1).Before(func(ctx context.Context, _ cephtap.Op) {
+			rec, err := store.GetBucket(ctx, "", "test")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(store.UnlinkBucketOwner(ctx, rec, meta.UserOwner(uid("admin")))).To(Succeed())
+		}).Send()
+		err := refusedDelete(ctx)
+		Expect(err).To(MatchError(op.ErrConcurrentModification), "the bucket stays, so not success")
+		Expect(err).To(MatchError(op.ErrRemovalRaced))
+	})
+	It("answers an S3 DeleteBucket the store refuses for an unfinished rename with 409", func(ctx SpecContext) {
+		store.Site.On(cephtap.Writes, store.Site.At(store.Instance(testBucket(ctx)))).Times(1).Before(func(ctx context.Context, _ cephtap.Op) {
+			rec, err := store.GetBucket(ctx, "", "test")
+			Expect(err).NotTo(HaveOccurred())
+			i := op.RenameIntent{SrcName: "test", DstName: "dst", Owner: "test-user2"}
+			Expect(store.PutBucketAttrs(ctx, rec, map[string][]byte{op.RenameIntentAttr: i.Encode()}, nil)).To(Succeed())
+		}).Send()
+		err := refusedDelete(ctx)
+		Expect(err).To(MatchError(op.ErrConcurrentModification), "not the lost race taken as success")
+		Expect(err).To(MatchError(op.ErrRenamePending))
+	})
+	It("answers an S3 DeleteBucket of a bucket another name loads with 409", func(ctx SpecContext) {
+		// As radosgw's rename to other leaves it, stopped before it removed the
+		// old name: gone from its owner's list, with an instance at each name.
+		b := testBucket(ctx)
+		Expect(store.UnlinkRemovedBucket(ctx, meta.UserOwner(uid("admin")), b)).To(Succeed())
+		other := meta.BucketID{Name: "other", ID: b.ID, Marker: b.Marker}
+		pool, ns, oid := store.Instance(other)
+		store.Site.Store(pool, ns, oid, store.Site.Object(store.Instance(b)).Clone())
+		lead("", "other", other, nil)
+		err := refusedDelete(ctx)
+		Expect(err).To(MatchError(op.ErrConcurrentModification), "not the lost race taken as success")
+		Expect(err).To(MatchError(op.ErrNamedElsewhere))
 	})
 
 	Describe("remove", func() {

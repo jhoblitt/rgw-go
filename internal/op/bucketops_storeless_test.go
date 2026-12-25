@@ -68,15 +68,6 @@ var _ = Describe("bucket ops", func() {
 			Expect(o.Action()).To(Equal(policy.S3CreateBucket))
 			Expect(o.OpMask()).To(Equal(op.OpTypeWrite))
 		})
-		Describe("the placement", func() {
-			It("is ZonegroupDefaultPlacementMisconfiguration when no default names one", func(ctx SpecContext) {
-				zg := zonegroup()
-				zg.DefaultPlacement = meta.PlacementRule{}
-				zone.ZoneGroupReturns(zg)
-				_, _, err := create(ctx, bob, "plain")
-				Expect(err).To(MatchError(op.ErrZonegroupPlacementMisconfig), "rgw_op.cc:3430-3434")
-			})
-		})
 		Describe("the owner's bucket limit", func() {
 			It("pages the owner's buckets rgw_list_buckets_max_chunk at a time, at least the limit", func(ctx SpecContext) {
 				users := &opfakes.FakeUserStore{}

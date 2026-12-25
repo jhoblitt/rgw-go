@@ -8,10 +8,8 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
@@ -97,23 +95,5 @@ var _ = Describe("admin bucket index check", func() {
 		Expect(lister.listings()).To(BeEmpty(), "nothing is read for a refused caller")
 		Expect(admin.removed).To(BeEmpty())
 		Expect(admin.rebuilds).To(BeZero())
-	}, SpecTimeout(indexCheckTimeout))
-
-	It("fails a listing that stops moving rather than looping", storeless.Spec, func(ctx SpecContext) {
-		zone, buckets := new(opfakes.FakeZoneInfo), new(opfakes.FakeBucketStore)
-		zone.ReleaseReturns(denc.Squid)
-		rec := &op.BucketRecord{Info: meta.BucketInfo{Bucket: meta.BucketID{Name: "test", ID: "test.1", Marker: "test.1"}}}
-		buckets.GetBucketReturns(rec, nil)
-		buckets.GetBucketUncachedReturns(rec, nil)
-		buckets.ListObjectsCalls(func(_ context.Context, _ *op.BucketRecord, p op.ListObjectsParams) (op.ListObjectsResult, error) {
-			return op.ListObjectsResult{Truncated: p.NS == meta.NSMultipart, NextMarker: p.Marker}, nil
-		})
-		env.Zone, lister.BucketStore = zone, buckets
-		short, cancel := context.WithTimeout(ctx, time.Second)
-		defer cancel()
-		o := op.NewCheckBucketIndex()
-		o.Bucket, o.Fix = "test", true
-		Expect(runWith(short, o, meta.Caps{"buckets": meta.CapWrite})).To(MatchError(op.ErrInternalError))
-		Expect(admin.removed).To(BeEmpty())
 	}, SpecTimeout(indexCheckTimeout))
 })

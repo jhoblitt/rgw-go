@@ -17,6 +17,17 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
+// putRecorder is a metadata store that records its puts' options.
+type putRecorder struct {
+	op.MetadataStore
+	opts []op.PutMetadataOptions
+}
+
+func (p *putRecorder) Put(ctx context.Context, section, key string, e op.MetadataEntry, opts op.PutMetadataOptions) error {
+	p.opts = append(p.opts, opts)
+	return p.MetadataStore.Put(ctx, section, key, e, opts)
+}
+
 var _ = Describe("the admin metadata section tables", cephtest.CheckCluster, func() {
 	var (
 		ctx   context.Context
@@ -89,6 +100,46 @@ var _ = Describe("the admin metadata section tables", cephtest.CheckCluster, fun
 				_, err := put(section, "x", op.SyncAlways, []byte(`not json`))
 				Expect(err).To(MatchError(op.ErrInvalidArgument), "section %s", section)
 			}
+		})
+	})
+
+	Describe("a section's put rule", func() {
+		const section, key = "user", "leseb"
+		var got op.MetadataEntry
+		BeforeEach(func() {
+			g := &op.GetMetadata{Section: section, Key: key}
+			Expect(run(ctx, g)).To(Succeed())
+			got = g.Result
+		})
+		DescribeTable("is given whether the put applied and the zone's release",
+			func(sync op.SyncType, applied bool) {
+				type call struct {
+					applied bool
+					rel     denc.Release
+				}
+				var calls []call
+				DeferCleanup(op.SetMetadataPutRuleForTest(section, func(applied bool, rel denc.Release) string {
+					calls = append(calls, call{applied, rel})
+					return "reported"
+				}, false))
+				o, err := put(section, key, sync, envelope(got.Version, got.Data))
+				Expect(err).NotTo(HaveOccurred())
+				Expect(o.Applied).To(Equal(applied))
+				Expect(o.UpdateStatus()).To(Equal("reported"))
+				Expect(calls).To(Equal([]call{{applied, store.Release()}}))
+			},
+			Entry("for an applied put", op.SyncAlways, true),
+			Entry("for a put check_versions skips", op.SyncByVersion, false),
+		)
+		It("reports the zero version for a handler that reads none, and still writes under the version its get read", func() {
+			DeferCleanup(op.SetMetadataPutRuleForTest(section, func(bool, denc.Release) string { return "applied" }, true))
+			puts := &putRecorder{MetadataStore: store}
+			env.Metadata = puts
+			o, err := put(section, key, op.SyncAlways, envelope(meta.ObjVersion{}, got.Data))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(o.Applied).To(BeTrue())
+			Expect(o.OnDisk).To(Equal(meta.ObjVersion{}), "RGWX_UPDATE_VERSION reports ver:0,tag:")
+			Expect(puts.opts).To(HaveExactElements(HaveField("IfVersion", Equal(&got.Version))))
 		})
 	})
 

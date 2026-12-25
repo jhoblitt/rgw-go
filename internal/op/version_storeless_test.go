@@ -1,7 +1,6 @@
 package op_test
 
 import (
-	"context"
 	"net/http"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -9,7 +8,6 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
@@ -77,31 +75,4 @@ var _ = Describe("ResponseVersionID", func() {
 		Entry("the null instance on a bucket never versioned", uint32(0), "null", ""),
 		Entry("the empty instance under the suspended flag alone, which radosgw never writes", uint32(meta.BucketVersionsSuspended), "", ""),
 	)
-})
-
-var _ = Describe("the writes that create a head on a versioned bucket", func() {
-	var (
-		f  *writeFixture
-		mp *opfakes.FakeMultipartStore
-	)
-	BeforeEach(func() {
-		f = newFakeFixture()
-		mp = &opfakes.FakeMultipartStore{}
-		f.env.Multipart = mp
-	})
-	// complete is the version id that a completion of an upload of k reports.
-	complete := func(ctx context.Context) string {
-		GinkgoHelper()
-		o := &op.CompleteMultipart{UploadID: "2~u"}
-		Expect(op.Run(ctx, o, f.bodyReq(http.MethodPost, "k", completeDoc(xmlPart("1", `"x"`))))).To(Succeed())
-		return o.VersionID
-	}
-
-	It("report the version a completion's store answers with, which for a completion it finishes is the version that completion wrote", func(ctx SpecContext) {
-		f.rec.Info.Flags |= flagsEnabled
-		mp.CompleteReturns(&op.PutResult{ETag: "e-1", Version: "recorded"}, nil)
-		Expect(complete(ctx)).To(Equal("recorded"))
-		mp.CompleteReturns(&op.PutResult{ETag: "e-1"}, nil)
-		Expect(complete(ctx)).To(Equal("null"), "a recorded null version")
-	})
 })

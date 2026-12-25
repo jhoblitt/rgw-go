@@ -14,10 +14,12 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/authz"
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
 	"github.com/jhoblitt/rgw-go/internal/denc"
+	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
@@ -208,6 +210,24 @@ var _ = Describe("bucket ops", cephtest.CheckCluster, func() {
 					meta.PlacementRule{Name: "fast"}),
 				Entry("the zonegroup's", meta.PlacementRule{}, meta.PlacementRule{}, meta.PlacementRule{Name: "default-placement"}),
 			)
+			It("is ZonegroupDefaultPlacementMisconfiguration when no default names one", func(ctx SpecContext) {
+				newStore(ctx, false)
+				store.Site.Edit(meta.RootPool, "", meta.ZoneGroupInfoOID(zgID), func(o *cephstate.Object) {
+					GinkgoHelper()
+					d := denc.NewDecoder(o.Data)
+					zg := meta.DecodeZoneGroup(d)
+					Expect(d.Err()).NotTo(HaveOccurred())
+					zg.DefaultPlacement = meta.PlacementRule{}
+					e := denc.NewEncoder()
+					zg.Encode(e, store.Release())
+					o.Data = e.Bytes()
+				})
+				bare, err := store.Site.Open(ctx, nil, driver.Options{})
+				Expect(err).NotTo(HaveOccurred())
+				env.Zone = bare
+				_, _, err = create(ctx, bob, "plain")
+				Expect(err).To(MatchError(op.ErrZonegroupPlacementMisconfig), "rgw_op.cc:3430-3434")
+			})
 			It("must be a placement target of the zonegroup", func(ctx SpecContext) {
 				_, _, err := create(ctx, bob, "plain", func(o *op.CreateBucket) { o.Placement = meta.PlacementRule{Name: "absent"} })
 				Expect(err).To(MatchError(op.ErrInvalidLocationConstraint), "rgw_op.cc:3439-3444")
@@ -230,6 +250,18 @@ var _ = Describe("bucket ops", cephtest.CheckCluster, func() {
 				Expect(err).NotTo(HaveOccurred())
 				_, _, err = create(ctx, alice, "second")
 				Expect(err).To(MatchError(op.ErrTooManyBuckets), "rgw_op.cc:3206-3209")
+			})
+			It("reads the owner's buckets at least the limit at a time, whatever rgw_list_buckets_max_chunk", func(ctx SpecContext) {
+				env.Conf = cephconf.NewOptions(cephconf.MapGetter{"rgw_list_buckets_max_chunk": "1"})
+				bob.Info.MaxBuckets = 3
+				for _, name := range []string{"first", "second"} {
+					_, _, err := create(ctx, bob, name)
+					Expect(err).NotTo(HaveOccurred(), name)
+				}
+				list := store.Site.Record(cephtap.Calls("list_buckets"))
+				_, _, err := create(ctx, bob, "third")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(list.Ops()).To(HaveLen(1), "max(chunk, remaining), rgw_op.cc:3198")
 			})
 			It("refuses every bucket at a negative max_buckets", func(ctx SpecContext) {
 				alice.Info.MaxBuckets = -1

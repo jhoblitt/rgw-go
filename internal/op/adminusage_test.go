@@ -4,15 +4,21 @@ package op_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"math"
 	"slices"
 	"syscall"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	rgwcls "github.com/jhoblitt/rgw-go/internal/cls/rgw"
+	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
@@ -193,6 +199,130 @@ var _ = Describe("admin usage ops", cephtest.CheckCluster, func() {
 			_, err := show(func(o *op.ShowUsage) { o.Bucket = "acctb" })
 			Expect(op.AsError(err)).To(And(HaveField("Code", "UnknownError"), HaveField("Status", 500), HaveField("Errno", int(syscall.ENOTSUP))))
 		})
+
+		// The specs of a log longer than a page: its shards give 1000 records a
+		// read, a page's worth (usageShowPage).
+		const h3 = h2 + 3600
+		var seen []string
+		// fill stores n records of alice's in the hour h3, one a bucket, the
+		// i-th with i+1 requests, and one of bob's.
+		fill := func(n int) {
+			GinkgoHelper()
+			entry := func(user, bucket string, ops uint64) rgwcls.UsageLogEntry {
+				d := rgwcls.UsageData{Ops: ops, SuccessfulOps: ops}
+				return rgwcls.UsageLogEntry{Owner: user, Bucket: bucket, Epoch: h3, TotalUsage: d, UsageMap: map[string]rgwcls.UsageData{"put_obj": d}}
+			}
+			add := func(user string, es []rgwcls.UsageLogEntry) {
+				GinkgoHelper()
+				pool, ns, oid := store.UsageShard(user)
+				store.Site.Apply(pool, ns, oid, func(w *radosclient.WriteOp, r denc.Release) {
+					rgwcls.UsageLogAdd(w, rgwcls.UsageLogInfo{Entries: es}, r)
+				})
+			}
+			es := make([]rgwcls.UsageLogEntry, n)
+			for i := range es {
+				es[i] = entry("alice", fmt.Sprintf("b%05d", i), uint64(i+1))
+			}
+			for part := range slices.Chunk(es, 1000) {
+				add("alice", part)
+			}
+			add("bob", []rgwcls.UsageLogEntry{entry("bob", "b", 1)})
+		}
+		// long shows the hour h3, and leaves in seen the order in which the
+		// log was read and pages reached the sink, the reads between two
+		// pages as one.
+		long := func(c context.Context, sink func([]op.UsageRecord) error) (*op.ShowUsage, error) {
+			seen = nil
+			p := store.ZoneParams().UsageLogPool
+			stop := store.Site.Before(func(context.Context, cephtap.Op) { seen = append(seen, "read") }, cephtap.Reads, cephtap.In(store.Site.Place(p.Name, p.NS)))
+			defer stop()
+			o := &op.ShowUsage{Start: h3, End: math.MaxUint64, ShowEntries: true, ShowSummary: true}
+			o.Page = func(recs []op.UsageRecord) error {
+				seen = append(seen, "page")
+				return sink(recs)
+			}
+			err := runAs(c, o, meta.Caps{"usage": meta.CapRead})
+			seen = slices.Compact(seen)
+			return o, err
+		}
+		collect := func(recs []op.UsageRecord) error {
+			pages = append(pages, slices.Clone(recs))
+			return nil
+		}
+
+		It("hands over each page of a listing of several, and merges the summary across them", func() {
+			fill(1500)
+			o, err := long(ctx, collect)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(pages).To(HaveLen(2))
+			Expect(pages[0]).To(HaveLen(1000))
+			Expect(pages[1]).To(HaveLen(501))
+			Expect(pages).To(HaveEach(ContainElement(HaveField("User", "alice"))), "a user comes back on the later page")
+			var buckets []string
+			for _, p := range pages {
+				for _, rec := range p {
+					if rec.User == "alice" {
+						buckets = append(buckets, rec.Bucket)
+					}
+				}
+			}
+			Expect(buckets).To(HaveLen(1500))
+			Expect(slices.IsSorted(buckets)).To(BeTrue(), "the second page goes on where the first ended")
+			Expect(slices.Compact(buckets)).To(HaveLen(1500), "no record twice")
+			Expect(o.Summary).To(HaveExactElements(
+				And(HaveField("User", "alice"), HaveField("Total.Ops", uint64(1500*1501/2))),
+				And(HaveField("User", "bob"), HaveField("Total.Ops", uint64(1))),
+			), "the summary merges both pages")
+		})
+
+		It("hands a page over before it reads the next, keeping none of it", func() {
+			fill(2500)
+			_, err := long(ctx, collect)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(seen).To(Equal([]string{"read", "page", "read", "page", "read", "page"}))
+			Expect(pages).To(HaveExactElements(HaveLen(1000), HaveLen(1000), HaveLen(501)))
+		})
+
+		It("stops the listing when its sink fails", func() {
+			fill(1500)
+			gone := errors.New("the client is gone")
+			_, err := long(ctx, func([]op.UsageRecord) error { return gone })
+			Expect(err).To(MatchError(gone))
+			Expect(seen).To(Equal([]string{"read", "page"}), "the first page's failure ended the listing")
+		})
+
+		It("holds one page of a listing of many, whatever the page count", func(sctx SpecContext) {
+			fill(9998)
+			var handed, widest int
+			var sum uint64
+			// The sink sums the requests as the page arrives and keeps no
+			// record.
+			o, err := long(sctx, func(recs []op.UsageRecord) error {
+				handed++
+				widest = max(widest, len(recs))
+				for i := range recs {
+					sum += recs[i].Total.Ops
+				}
+				return nil
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(sum).To(Equal(uint64(9998*9999/2+1)), "every page's own record reached the sink")
+			Expect(handed).To(Equal(10), "one hand-over per page")
+			Expect(widest).To(Equal(1000), "no hand-over carried more than the page read")
+			Expect(o.Summary).To(HaveLen(2), "the summary is all the op keeps, one entry a user whatever the page count")
+		}, SpecTimeout(60*time.Second))
+
+		It("stops paging when its context ends", func(sctx SpecContext) {
+			fill(1500)
+			c, cancel := context.WithCancel(sctx)
+			defer cancel()
+			_, err := long(c, func([]op.UsageRecord) error {
+				cancel()
+				return nil
+			})
+			Expect(err).To(MatchError(context.Canceled))
+			Expect(seen).To(Equal([]string{"read", "page"}))
+		}, SpecTimeout(10*time.Second))
 	})
 
 	Describe("TrimUsage", func() {

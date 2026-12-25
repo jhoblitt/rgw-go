@@ -38,15 +38,6 @@ var _ = Describe("admin bucket ops", func() {
 		return op.Run(ctx, o, r)
 	}
 
-	Describe("info", func() {
-		It("answers a failed listing with its error", storeless.Spec, func(ctx SpecContext) {
-			md := new(opfakes.FakeMetadataStore)
-			md.ListReturns(nil, "", false, op.ErrNotImplemented)
-			env.Metadata = md
-			Expect(run(ctx, op.NewBucketInfo())).To(MatchError(op.ErrNotImplemented))
-		})
-	})
-
 	Describe("link by bucket id", func() {
 		// byID links "test" by its id over fakes that hold it alone, whose
 		// listing of the bucket section is stub's, and says whether anything was
@@ -90,32 +81,6 @@ var _ = Describe("admin bucket ops", func() {
 				md.ListReturns([]string{"test"}, "", true, nil)
 			}, op.ErrInternalError),
 		)
-	})
-
-	It("answers an S3 DeleteBucket that lost its entry point after claiming the bucket with 409", storeless.Spec, func(ctx SpecContext) {
-		rec := &op.BucketRecord{Info: meta.BucketInfo{Bucket: meta.BucketID{Name: "test"}}}
-		buckets := new(opfakes.FakeBucketStore)
-		buckets.DeleteBucketAuthorizedReturns(op.ErrRemovalRaced)
-		env.Buckets = buckets
-		r := &op.Request{Env: env, BucketRec: rec}
-		Expect((&op.DeleteBucket{}).Execute(ctx, r)).To(MatchError(op.ErrConcurrentModification), "the bucket stays, so not success")
-	})
-	It("answers an S3 DeleteBucket the store refuses for an unfinished rename with 409", storeless.Spec, func(ctx SpecContext) {
-		rec := &op.BucketRecord{Info: meta.BucketInfo{Bucket: meta.BucketID{Name: "test"}}}
-		buckets := new(opfakes.FakeBucketStore)
-		buckets.DeleteBucketAuthorizedReturns(op.ErrRenamePending)
-		env.Buckets = buckets
-		r := &op.Request{Env: env, BucketRec: rec}
-		Expect((&op.DeleteBucket{}).Execute(ctx, r)).To(MatchError(op.ErrConcurrentModification), "not the lost race taken as success")
-	})
-
-	It("answers an S3 DeleteBucket of a bucket another name loads with 409", storeless.Spec, func(ctx SpecContext) {
-		rec := &op.BucketRecord{Info: meta.BucketInfo{Bucket: meta.BucketID{Name: "test"}}}
-		buckets := new(opfakes.FakeBucketStore)
-		buckets.DeleteBucketAuthorizedReturns(op.ErrNamedElsewhere)
-		env.Buckets = buckets
-		r := &op.Request{Env: env, BucketRec: rec}
-		Expect((&op.DeleteBucket{}).Execute(ctx, r)).To(MatchError(op.ErrConcurrentModification), "not the lost race taken as success")
 	})
 
 	Describe("quota", func() {

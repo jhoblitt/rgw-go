@@ -8,14 +8,17 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	rgwcls "github.com/jhoblitt/rgw-go/internal/cls/rgw"
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
@@ -185,6 +188,27 @@ var _ = Describe("admin bucket index check", cephtest.CheckCluster, func() {
 		Expect(admin.removed[0]).To(HaveLen(1000))
 		Expect(admin.removed[1]).To(Equal([]meta.ObjKey{mp("orph1000.2~zzz.1")}))
 		Expect(multipartNames(ctx)).To(BeEmpty())
+	}, SpecTimeout(indexCheckTimeout))
+
+	It("fails a listing that stops moving rather than looping", func(ctx SpecContext) {
+		// A page and one more of damaged entries, each naming its object as the
+		// namespace alone: a page of them ends at the marker it began at.
+		rec, es := bucket(ctx), map[string][]byte{}
+		en := rgwcls.NewDirEntry()
+		en.Key.Name, en.Exists = "_multipart_", true
+		e := denc.NewEncoder()
+		en.Encode(e, store.Release())
+		for i := range 1001 {
+			es[fmt.Sprintf("_multipart_orph%04d.2~zzz.1", i)] = e.Bytes()
+		}
+		pool, ns, oid := store.Shard(rec, "orph")
+		store.Site.Apply(pool, ns, oid, func(w *radosclient.WriteOp, _ denc.Release) { w.OmapSet(es) })
+		short, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		_, err := check(short, true, false)
+		Expect(err).To(MatchError(op.ErrInternalError))
+		Expect(err).To(MatchError(ContainSubstring("made no progress")))
+		Expect(admin.removed).To(BeEmpty())
 	}, SpecTimeout(indexCheckTimeout))
 
 	Describe("a live upload", func() {
