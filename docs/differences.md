@@ -10116,8 +10116,8 @@ rgw-go does the following.
     keys,
     [bucket-policy-s3-sigv4-conditions.html](http://web.archive.org/web/20260520053457/https://docs.aws.amazon.com/AmazonS3/latest/API/bucket-policy-s3-sigv4-conditions.html),
     as the Wayback Machine held it on 2026-05-20, read 2026-11-21; the live
-    page now redirects to the reference's welcome page). A browser upload,
-    whose op waits for Task BC-33's route, takes the version that signs its
+    page now redirects to the reference's welcome page). A browser upload
+    takes the version that signs its
     form, `AWS4-HMAC-SHA256` for a form whose `x-amz-algorithm` is that and `AWS` for any other, as its authentication
     reads it (`op.AuthResult.FormSigV4`). An anonymous request has none.
   - `s3:authType`: `REST-HEADER` for a request signed in its `Authorization`
@@ -14020,6 +14020,79 @@ does the following.
   through a browser
   form](ceph-upstream-bugs.md#radosgw-lets-a-suspended-user-upload-through-a-browser-form)").
   rgw-go answers 403 UserSuspended, as to the user's other requests.
+- **A POST object's success fields are read as Amazon S3 reads them.** Once
+  the file is stored, radosgw sends a form's `success_action_redirect` as the
+  Location of its 303 whatever it holds, an empty one and one with a CR and LF
+  included, and answers 400 InvalidArgument for a `success_action_status` that
+  is no number, which
+  [6c12ce584c2](https://github.com/ceph/ceph/commit/6c12ce584c221f6f10f7a931d9584655adc991d2)
+  makes 204 in a later release
+  ([rgw_rest_s3.cc:3305-3377](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L3305-L3377),
+  [rgw_rest_s3.cc:3441-3513](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3441-L3513);
+  `docs/ceph-upstream-bugs.md`, "[radosgw sends a POST upload's
+  success_action_redirect with its CR and LF raw in
+  Location](ceph-upstream-bugs.md#radosgw-sends-a-post-uploads-success_action_redirect-with-its-cr-and-lf-raw-in-location)"
+  and "[radosgw answers 400 for a POST object it has stored when
+  success_action_status is no
+  number](ceph-upstream-bugs.md#radosgw-answers-400-for-a-post-object-it-has-stored-when-success_action_status-is-no-number)").
+  Of the redirect Amazon says "If Amazon S3 cannot interpret the URL, it
+  ignores the field", and of the status "If the value is not set or if it is
+  set to an invalid value, Amazon S3 returns an empty document with a 204
+  status code"
+  ([HTTPPOSTForms.md:85-86](https://github.com/awsdocs/amazon-s3-developer-guide/blob/e5e6bbd2771d39e8ce3736849548a94b98d5094b/doc_source/HTTPPOSTForms.md?plain=1#L85-L86)).
+  So rgw-go takes a redirect that is empty, or that `net/url` does not parse,
+  for none, and answers 204 for such a status (`writePostObjectResponse`,
+  `internal/s3/postobject.go`). A number past 32 bits is such a status too,
+  where radosgw keeps its low 32 bits, so that 4294967497, which is 201 and
+  2^32, is answered 201 by radosgw and 204 by rgw-go (`stringtoul`,
+  [rgw_string.h:86-100](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_string.h#L86-L100)
+  at v19.2.7,
+  [rgw_string.h:86-100](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_string.h#L86-L100)
+  at v20.2.4).
+- **A POST object's refusal says why.** radosgw's `get_params` words its
+  refusals of a form, of the policy's failed condition among them, but the
+  error document of each has an empty `<Message>`
+  (`docs/ceph-upstream-bugs.md`, "[radosgw sends no message with its refusal of
+  a POST object's
+  form](ceph-upstream-bugs.md#radosgw-sends-no-message-with-its-refusal-of-a-post-objects-form)").
+  rgw-go sends the message radosgw words, or Amazon S3's where a refusal is
+  rgw-go's own (`internal/op/postobject.go`, `internal/s3/postform.go`). It
+  sends one that quotes the policy whole, however long, and logs its first
+  1024 bytes (`postObject`, `internal/s3/postobject.go`).
+- **A POST object to a URL that names an object's subresource takes no look at
+  that object.** For a POST to `/bucket/o?tagging`, and to the `acl`,
+  `retention` and `legal-hold` of an object, radosgw reads `o`'s ACL before the
+  form, as the anonymous user the request still is
+  (`RGWHandler_REST::read_permissions`,
+  [rgw_rest.cc:1907-1918](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L1907-L1918)
+  at v19.2.7,
+  [rgw_rest.cc:1906-1917](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L1906-L1917)
+  at v20.2.4; `is_obj_update_op`,
+  [rgw_rest_s3.h:761-763](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.h#L761-L763),
+  [rgw_rest_s3.h:791-793](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.h#L791-L793)).
+  So it answers a good form 403 AccessDenied when `o` does not exist and the
+  bucket is not listable by anyone, and stores it under the form's key when `o`
+  does exist. rgw-go stores it either way: the form names its own key, and `o`
+  has no part in it.
+- **The usage log counts a POST object's body.** Neither release's radosgw
+  counts a byte of it, so a `post_obj` entry's `bytes_received` is 0
+  (`docs/ceph-upstream-bugs.md`, "[radosgw's usage log counts no byte of a
+  POST object's
+  body](ceph-upstream-bugs.md#radosgws-usage-log-counts-no-byte-of-a-post-objects-body)").
+  rgw-go counts what it reads of the body, the fields and the delimiters
+  included, as Ceph does at main 8aa24c51928
+  ([rgw_rest.cc:1200-1202](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_rest.cc#L1200-L1202)).
+  On a zone with both gateways the records of the two add up, so a user's
+  total depends on which served each form.
+- **The usage log files a POST object cut short under its bucket.** radosgw
+  answers such a form 404 ("A body cut short is 400 RequestTimeout"), and files
+  every 404 under the bucket `-`, as one whose bucket was not found
+  (`log_usage`,
+  [rgw_log.cc:222-225](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_log.cc#L222-L225)
+  at v19.2.7,
+  [rgw_log.cc:222-225](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_log.cc#L222-L225)
+  at v20.2.4). rgw-go answers it 400 and files it under the bucket it was sent
+  to. Both count one op of the bucket's owner, and no successful one.
 - **A CopyObject that names an encryption is refused as a PutObject is.** A
   v19.2.7 radosgw's CopyObject reads no encryption header: it answers 200
   and stores the copy in the clear, whatever the copy asked for. v20.2.4's
@@ -14825,9 +14898,7 @@ does the following.
   the first two before they look at its credentials. rgw-go reads the form and
   checks its policy first, then authorizes the requester, and only then
   answers for the three, in that order (`PostObject.judgeStored`,
-  `internal/op/postobject.go`). The op waits for Task BC-33's route: until
-  then a POST object is answered 501 NotImplemented without the bucket being
-  read, once a failed authentication and a suspended user have been refused.
+  `internal/op/postobject.go`).
 - **Request headers stored as attrs follow Tentacle's blocklist, and the
   session token is never stored.** radosgw stores every `x-amz-` header,
   and those under its other meta prefixes, as an attr of the object a
@@ -16996,8 +17067,15 @@ does the following.
   which only a placement and storage class whose names together pass about
   4000 bytes make, since radosgw bounds neither name: it is read again by
   the same op, up to `rgw_max_chunk_size`, into a buffer that waits as a
-  transfer's first does. A request that needs a
-  buffer when the budget is spent waits for one, where radosgw would
+  transfer's first does. What a POST object holds of its form counts too, in
+  at most half of the prefetched heads' quarter: the reader's buffer, 1 KiB
+  that doubles up to 64 KiB each time a read fills it, and eight times the bytes
+  the client has sent, more once a signed policy is parsed, and only the buffer
+  and what is stored of the fields while the file streams
+  (`formReader.holdBeside`, `internal/s3/postform.go`). The figures are the
+  most that forms made to hold the most were measured to hold. A form that
+  finds no room to grow is answered 503 SlowDown at once. A
+  request that needs a buffer when the budget is spent waits for one, where radosgw would
   allocate it:
   - The first buffer of a transfer waits at most 5 seconds. A request still
     waiting then is answered 503 SlowDown, radosgw's answer when its
@@ -17034,8 +17112,19 @@ does the following.
   Other GETs and uncompressed part uploads go on, without prefetched heads
   while any draw waits. About forty slow readers, each holding a read
   window and a prefetched head, make every transfer wait. radosgw's would
-  run the pod out of memory. The budget is no defence against slow clients;
-  a minimum transfer rate is.
+  run the pod out of memory.
+
+  These clients are ones the bucket admits. A form's is not: its credentials
+  are among its fields, so what it holds until its file begins is held for
+  anyone who knows a bucket's name, for as long as the client sends a byte
+  within each `request_timeout_ms`. It is at most ten times what the client
+  has sent and 1 KiB, so 1,024 forms of one byte hold 1 MiB, but under a 1 GiB
+  limit, where forms may hold 64 MiB, clients that have sent about 8 MiB of
+  fields between them fill it. Until they go, every other form is answered 503
+  SlowDown, and prefetched heads have half their quarter. Nothing else waits
+  for a form, and one that waits for other forms costs no GET its prefetched
+  head. The budget is no defence against slow clients; a minimum transfer rate
+  is.
 
   A pool's alignment, the stripe width of an erasure-coded pool without
   `allow_ec_overwrites`

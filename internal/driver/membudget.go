@@ -47,28 +47,36 @@ const (
 	memHold
 	// memPrefetch is a prefetched head, kept only while there is room now.
 	memPrefetch
+	// memForm is what a POST object's form holds, taken from the prefetches'
+	// room.
+	memForm
 	memClasses
 )
 
-func (c memClass) String() string { return [...]string{"piece", "hold", "prefetch"}[c] }
+func (c memClass) String() string { return [...]string{"piece", "hold", "prefetch", "form"}[c] }
 
 // memBudget is the gateway-wide budget for the buffers of object data,
 // sized from the Go memory limit. A draw that does not fit waits for room,
-// where radosgw would allocate. Three classes keep it from deadlocking:
+// where radosgw would allocate. Four classes keep it from deadlocking:
 //
 //   - a piece's release never waits on the budget, so pieces always come
-//     back, and the room holds and prefetches cannot take, a quarter of the
-//     budget, is always theirs;
+//     back, and the room the others cannot take, a quarter of the budget, is
+//     always theirs;
 //   - a stage makes at most one hold draw, its first, holding no hold
 //     (memStage.hold), and holds take at most half the budget, so a stage
 //     that holds one only ever waits for pieces;
-//   - prefetch draws never wait.
+//   - prefetch draws never wait;
+//   - a form's share (formShare) is kept while its request draws its PUT's
+//     hold and pieces. Its room is the prefetches', at most half of it, which
+//     no hold or piece waits for, and only its first draw waits: it grows when
+//     the room is there now, or not at all.
 //
 // Room that frees goes first to the pieces of stages already drawing, in
 // order, then to the earlier of the waiting first pieces and holds that
-// fits. A stage's first draw waits at most memStartWait and is then
-// answered SlowDown; any later draw waits as long as its context lives, so
-// the budget never fails a transfer it has let start.
+// fits, forms among them. A stage's or a form's first draw waits at most
+// memStartWait and is then answered SlowDown; any later draw of a stage waits
+// as long as its context lives, so the budget never fails a transfer it has
+// let start.
 //
 // The budget does not defend against slow clients: a client that sends a
 // body or takes a response slowly holds its shares as long as it does. Three
@@ -79,7 +87,7 @@ func (c memClass) String() string { return [...]string{"piece", "hold", "prefetc
 //   - the minimum transfer rate the threat model proposes for every body and
 //     response, which ends the requests whose shares do not move.
 type memBudget struct {
-	size, holdCap, prefetchCap int64
+	size, holdCap, prefetchCap, formCap int64
 	// pieceRoom is the room holds and prefetches cannot take, and so the most
 	// one piece takes.
 	pieceRoom int64
@@ -91,12 +99,12 @@ type memBudget struct {
 	peak  int64
 	seq   uint64
 	// continuing are the waiting pieces of stages that have drawn before,
-	// starting the waiting first pieces, and holds the waiting holds, each
-	// in arrival order.
-	continuing, starting, holds memQueue
-	waits, slowdowns            [memPrefetch]uint64
-	waited                      [memPrefetch]time.Duration
-	prefetchSkips               uint64
+	// starting the waiting first pieces, holds the waiting holds, and forms
+	// the forms waiting for their first draw, each in arrival order.
+	continuing, starting, holds, forms memQueue
+	waits, slowdowns                   [memClasses]uint64
+	waited                             [memClasses]time.Duration
+	prefetchSkips                      uint64
 }
 
 // memQueue is draws waiting in arrival order.
@@ -116,7 +124,7 @@ func (q *memQueue) remove(wt *memWaiter) {
 }
 
 func newMemBudget(size int64, startWait time.Duration) *memBudget {
-	b := &memBudget{size: size, holdCap: size / 2, prefetchCap: size / 4, startWait: startWait}
+	b := &memBudget{size: size, holdCap: size / 2, prefetchCap: size / 4, formCap: size / 8, startWait: startWait}
 	b.pieceRoom = size - b.holdCap - b.prefetchCap
 	return b
 }
@@ -131,6 +139,8 @@ func (b *memBudget) share(c memClass, n uint64) int64 {
 		limit = b.holdCap
 	case memPrefetch:
 		limit = b.prefetchCap
+	case memForm:
+		limit = b.formCap
 	}
 	return int64(min(n, uint64(limit))) //nolint:gosec // within [0, limit]
 }
@@ -146,9 +156,9 @@ type memWaiter struct {
 }
 
 // acquire takes the share of a buffer of n bytes of class c, which is a
-// piece or a hold, waiting for room, and returns it. A starting draw waits
-// at most startWait and then fails with op.ErrSlowDown. A draw that fails
-// holds nothing.
+// piece, a hold or a form's first, waiting for room, and returns it. A
+// starting draw waits at most startWait and then fails with op.ErrSlowDown. A
+// draw that fails holds nothing.
 func (b *memBudget) acquire(ctx context.Context, c memClass, starting bool, n uint64) (int64, error) {
 	w := b.share(c, n)
 	if w == 0 {
@@ -158,6 +168,8 @@ func (b *memBudget) acquire(ctx context.Context, c memClass, starting bool, n ui
 	switch {
 	case c == memHold:
 		q, starting = &b.holds, true
+	case c == memForm:
+		q, starting = &b.forms, true
 	case starting:
 		q = &b.starting
 	}
@@ -215,13 +227,22 @@ func (b *memBudget) acquire(ctx context.Context, c memClass, starting bool, n ui
 	return w, nil
 }
 
+// formPressedLocked reports whether the first waiting form waits for room that
+// is not the forms' own. One that waits for formCap waits for other forms
+// alone, which anyone may send, and a prefetch refused for it would give it
+// nothing.
+func (b *memBudget) formPressedLocked() bool {
+	wt := b.forms.front()
+	return wt != nil && wt.n <= b.formCap-b.held[memForm]
+}
+
 // tryPrefetch takes a prefetch share of n bytes when it fits now and nothing
-// waits, and reports whether it did.
+// waits for its room, and reports whether it did.
 func (b *memBudget) tryPrefetch(n uint64) (int64, bool) {
 	w := b.share(memPrefetch, n)
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if len(b.continuing)+len(b.starting)+len(b.holds) > 0 || !b.fitsLocked(memPrefetch, w) {
+	if len(b.continuing)+len(b.starting)+len(b.holds) > 0 || b.formPressedLocked() || !b.fitsLocked(memPrefetch, w) {
 		b.prefetchSkips++
 		return 0, false
 	}
@@ -264,8 +285,10 @@ func (b *memBudget) fitsLocked(c memClass, w int64) bool {
 	switch c {
 	case memHold:
 		return w <= b.holdCap-b.held[memHold]
+	case memForm:
+		return w <= min(b.formCap, b.prefetchCap-b.held[memPrefetch])-b.held[memForm]
 	case memPrefetch:
-		return w <= b.prefetchCap-b.held[memPrefetch]
+		return w <= b.prefetchCap-b.held[memPrefetch]-b.held[memForm]
 	}
 	return true
 }
@@ -283,7 +306,7 @@ func (b *memBudget) giveLocked(c memClass, w int64) {
 
 // grantLocked grants the waiters room allows: continuing pieces in order
 // while the first fits, and once none waits, the earlier of the first
-// starting piece and the first hold that fits.
+// starting piece, the first hold and the first form that fits.
 func (b *memBudget) grantLocked() {
 	for {
 		if wt := b.continuing.front(); wt != nil {
@@ -294,7 +317,7 @@ func (b *memBudget) grantLocked() {
 			continue
 		}
 		var pick *memWaiter
-		for _, wt := range []*memWaiter{b.starting.front(), b.holds.front()} {
+		for _, wt := range []*memWaiter{b.starting.front(), b.holds.front(), b.forms.front()} {
 			if wt != nil && b.fitsLocked(wt.class, wt.n) && (pick == nil || wt.seq < pick.seq) {
 				pick = wt
 			}
@@ -313,20 +336,92 @@ func (b *memBudget) grantWaiterLocked(wt *memWaiter) {
 	close(wt.ready)
 }
 
+// formShare is the share of a POST object's form (memForm), given back when
+// its request ends.
+type formShare struct {
+	b *memBudget
+
+	mu    sync.Mutex
+	drawn bool
+	over  bool
+	held  int64
+}
+
+var _ op.MemoryShare = (*formShare)(nil)
+
+// FormShare implements op.Env's FormShare. ctx is the request's, which ends
+// when its response is written: a refusal can quote the form at length, and is
+// sent at the client's pace.
+func (s *Store) FormShare(ctx context.Context) op.MemoryShare {
+	f := &formShare{b: s.mem}
+	context.AfterFunc(ctx, f.release)
+	return f
+}
+
+// Hold implements op.MemoryShare.
+func (f *formShare) Hold(ctx context.Context, n int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.over {
+		return ctx.Err()
+	}
+	if !f.drawn {
+		f.drawn = true
+		w, err := f.b.acquire(ctx, memForm, true, uint64(max(n, 0))) //nolint:gosec // not negative
+		f.held = w
+		return err
+	}
+	w, ok := f.b.resizeForm(f.held, uint64(max(n, 0))) //nolint:gosec // not negative
+	f.held = w
+	if !ok {
+		slog.InfoContext(ctx, "no room in the memory budget for a form to grow", slog.Int64("bytes", n))
+		return fmt.Errorf("%w: no room for a form of %d bytes", op.ErrSlowDown, n)
+	}
+	return nil
+}
+
+func (f *formShare) release() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.b.release(memForm, f.held)
+	f.held, f.over = 0, true
+}
+
+// resizeForm makes a form's share w that of n bytes, and returns what the form
+// then holds: w still when it is to grow and there is no room now.
+func (b *memBudget) resizeForm(w int64, n uint64) (int64, bool) {
+	to := b.share(memForm, n)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	switch {
+	case to < w:
+		b.giveLocked(memForm, w-to)
+		b.grantLocked()
+	case to > w:
+		if !b.fitsLocked(memForm, to-w) {
+			b.slowdowns[memForm]++
+			return w, false
+		}
+		b.takeLocked(memForm, to-w)
+	}
+	return to, true
+}
+
 // MemoryBudgetStats is a snapshot of the memory budget.
 type MemoryBudgetStats struct {
-	// Size is the budget; HoldCap and PrefetchCap are the most holds and
-	// prefetches take of it.
-	Size, HoldCap, PrefetchCap int64
-	// Held is the bytes each class holds, by class: piece, hold, prefetch.
-	PieceHeld, HoldHeld, PrefetchHeld int64
+	// Size is the budget; HoldCap, PrefetchCap and FormCap are the most holds,
+	// prefetches and forms take of it, FormCap out of PrefetchCap.
+	Size, HoldCap, PrefetchCap, FormCap int64
+	// Held is the bytes each class holds, by class: piece, hold, prefetch, form.
+	PieceHeld, HoldHeld, PrefetchHeld, FormHeld int64
 	// Waiting is the draws waiting now; Waits the draws that waited, not
 	// those granted at once; Waited the time they waited; Slowdowns the
-	// starting draws that reached their deadline.
-	PieceWaiting, HoldWaiting     int64
-	PieceWaits, HoldWaits         uint64
-	PieceWaited, HoldWaited       time.Duration
-	PieceSlowdowns, HoldSlowdowns uint64
+	// starting draws that reached their deadline, and the forms that found no
+	// room to grow.
+	PieceWaiting, HoldWaiting, FormWaiting       int64
+	PieceWaits, HoldWaits, FormWaits             uint64
+	PieceWaited, HoldWaited, FormWaited          time.Duration
+	PieceSlowdowns, HoldSlowdowns, FormSlowdowns uint64
 	// PrefetchSkipped counts the prefetches refused, for want of room or
 	// because another draw waited.
 	PrefetchSkipped uint64
@@ -339,12 +434,12 @@ func (b *memBudget) stats() MemoryBudgetStats {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return MemoryBudgetStats{
-		Size: b.size, HoldCap: b.holdCap, PrefetchCap: b.prefetchCap,
-		PieceHeld: b.held[memPiece], HoldHeld: b.held[memHold], PrefetchHeld: b.held[memPrefetch],
-		PieceWaiting: int64(len(b.continuing) + len(b.starting)), HoldWaiting: int64(len(b.holds)),
-		PieceWaits: b.waits[memPiece], HoldWaits: b.waits[memHold],
-		PieceWaited: b.waited[memPiece], HoldWaited: b.waited[memHold],
-		PieceSlowdowns: b.slowdowns[memPiece], HoldSlowdowns: b.slowdowns[memHold],
+		Size: b.size, HoldCap: b.holdCap, PrefetchCap: b.prefetchCap, FormCap: b.formCap,
+		PieceHeld: b.held[memPiece], HoldHeld: b.held[memHold], PrefetchHeld: b.held[memPrefetch], FormHeld: b.held[memForm],
+		PieceWaiting: int64(len(b.continuing) + len(b.starting)), HoldWaiting: int64(len(b.holds)), FormWaiting: int64(len(b.forms)),
+		PieceWaits: b.waits[memPiece], HoldWaits: b.waits[memHold], FormWaits: b.waits[memForm],
+		PieceWaited: b.waited[memPiece], HoldWaited: b.waited[memHold], FormWaited: b.waited[memForm],
+		PieceSlowdowns: b.slowdowns[memPiece], HoldSlowdowns: b.slowdowns[memHold], FormSlowdowns: b.slowdowns[memForm],
 		PrefetchSkipped: b.prefetchSkips,
 	}
 }

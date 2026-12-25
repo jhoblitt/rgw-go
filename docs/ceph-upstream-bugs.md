@@ -461,7 +461,11 @@ its checks against the source at a named tag.
 | [radosgw appends CRLF, or the closing boundary, to a POST upload just short of rgw_max_chunk_size](#radosgw-appends-crlf-or-the-closing-boundary-to-a-post-upload-just-short-of-rgw_max_chunk_size) | [#85478](https://tracker.ceph.com/issues/85478) | [ceph/ceph#75772](https://github.com/ceph/ceph/pull/75772) | ✓ |
 | [radosgw answers a website GET of an object with a redirect location twice](#radosgw-answers-a-website-get-of-an-object-with-a-redirect-location-twice) | [#83793](https://tracker.ceph.com/issues/83793) | [ceph/ceph#74600](https://github.com/ceph/ceph/pull/74600) | ✓ |
 | [radosgw's website file test decodes the key a second time](#radosgws-website-file-test-decodes-the-key-a-second-time) | pending | pending | ✓ |
-| [radosgw stores a POST upload's x-amz-website-redirect-location with its CR and LF and sends it raw](#radosgw-stores-a-post-uploads-x-amz-website-redirect-location-with-its-cr-and-lf-and-sends-it-raw) | pending | pending | ✓ |
+| [radosgw stores a POST upload's x-amz-website-redirect-location with its CR and LF and sends it raw](#radosgw-stores-a-post-uploads-x-amz-website-redirect-location-with-its-cr-and-lf-and-sends-it-raw) | [#83782](https://tracker.ceph.com/issues/83782) | [ceph/ceph#74589](https://github.com/ceph/ceph/pull/74589) | ✓ |
+| [radosgw sends a POST upload's success_action_redirect with its CR and LF raw in Location](#radosgw-sends-a-post-uploads-success_action_redirect-with-its-cr-and-lf-raw-in-location) | [#83782](https://tracker.ceph.com/issues/83782) | [ceph/ceph#74589](https://github.com/ceph/ceph/pull/74589) | ✓ |
+| [radosgw's usage log counts no byte of a POST object's body](#radosgws-usage-log-counts-no-byte-of-a-post-objects-body) | [#76157](https://tracker.ceph.com/issues/76157) | [ceph/ceph#68571](https://github.com/ceph/ceph/pull/68571) | ✓ |
+| [radosgw answers 400 for a POST object it has stored when success_action_status is no number](#radosgw-answers-400-for-a-post-object-it-has-stored-when-success_action_status-is-no-number) | [#83400](https://tracker.ceph.com/issues/83400) | [ceph/ceph#74114](https://github.com/ceph/ceph/pull/74114), [ceph/ceph#74973](https://github.com/ceph/ceph/pull/74973), [ceph/ceph#74974](https://github.com/ceph/ceph/pull/74974) |  |
+| [radosgw sends no message with its refusal of a POST object's form](#radosgw-sends-no-message-with-its-refusal-of-a-post-objects-form) | pending | pending | ✓ |
 | [radosgw copies an empty x-amz-website-redirect-location attr from a null pointer](#radosgw-copies-an-empty-x-amz-website-redirect-location-attr-from-a-null-pointer) | pending | pending | ✓ |
 | [radosgw's website GetObject redirects a missing part only under a tag-conditioned policy](#radosgws-website-getobject-redirects-a-missing-part-only-under-a-tag-conditioned-policy) | pending | pending | ✓ |
 | [radosgw answers a read naming a delete marker's version 404 NoSuchKey](#radosgw-answers-a-read-naming-a-delete-markers-version-404-nosuchkey) | pending | pending | ✓ |
@@ -14066,8 +14070,14 @@ Every new entry adds its row to this table, in document order.
     `rgw_rest_init` splits at commas and spaces for matching
     (`rgw_rest.cc:215-218`; `:215-218`), so the fallback writes the whole
     list.
+  - `RGWPostObj_ObjStore_S3::send_response` writes the Location of a POST
+    object's 201 document from the same `compute_domain_uri(s)`, followed by
+    the same names, each url-encoded
+    ([rgw_rest_s3.cc:3382-3400](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L3382-L3400),
+    [rgw_rest_s3.cc:3518-3536](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3518-L3536)).
 - **Impact:** on any gateway with `rgw_dns_name` or a zonegroup hostname,
-  every CompleteMultipartUpload's Location is a scheme-less reference such
+  the Location of every CompleteMultipartUpload, and of every POST object
+  that asks for a 201, is a scheme-less reference such
   as `s3.example.com/bucket/key`, or `a.example.com, b.example.com/bucket/key`
   for a list, and a request without a Host gets `http://<HTTP_HOST>/...`.
   S3's Location is an absolute URI; a client that follows it fails. No
@@ -14076,7 +14086,8 @@ Every new entry adds its row to this table, in document order.
 - **Fix:** prefix the scheme in `compute_domain_uri`'s domain branch, and
   use the matched name rather than the raw `rgw_dns_name` list.
 - **rgw-go:** reproduces it, so both gateways write the same document
-  (`completeLocation`, `internal/s3/multipart.go`).
+  (`domainURI`, `internal/s3/multipart.go`, which `completeLocation` and
+  `postLocation`, `internal/s3/postobject.go`, start with).
 - **Upstream:** pending: triage will classify it.
 - **Found:** review of phase 1 unit P, Task 9, 2026-10-08, transcribing
   `compute_domain_uri`; derived from the source, not reproduced.
@@ -23019,11 +23030,7 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** not affected. Its POST object computes and stores the checksum
   of a form that names an algorithm and sends no value, and compares it with
   nothing (`ChecksumForPut`, `internal/op/checksumreq.go`, which
-  `PostObject.Execute`, `internal/op/postobject.go`, calls). No route reaches
-  that op yet (`internal/s3/postobject.go:10`), so the handler answers every
-  POST object that passes authentication 501 NotImplemented
-  (`docs/differences.md`, "PutObject and CopyObject authorize a request before
-  they read what the store holds for it").
+  `PostObject.Execute`, `internal/op/postobject.go`, calls).
 - **Upstream:** we filed [#83771](https://tracker.ceph.com/issues/83771), whose fix,
   [ceph/ceph#74535](https://github.com/ceph/ceph/pull/74535), is open: it ports
   `RGWPutObj::execute`'s handling, so a missing checksum value is no checksum
@@ -29066,10 +29073,175 @@ Every new entry adds its row to this table, in document order.
   header value's CR and LF go out as spaces"), and its POST object refuses a
   form whose field holds either ("A POST object's fields are stored as
   PutObject stores its headers").
-- **Upstream:** pending: sent for reproduction and disclosure.
+- **Upstream:** sent for reproduction and disclosure. Both sinks are
+  `dump_header`, which we filed as
+  [#83782](https://tracker.ceph.com/issues/83782), whose fix,
+  [ceph/ceph#74589](https://github.com/ceph/ceph/pull/74589), is open: it
+  replaces CR, LF and NUL in a header value with a space. It does not stop
+  the POST form storing those bytes.
 - **Found:** phase 2 unit B, Task BC-14, 2026-10-22, tracing where the
   website GetObject's redirect location comes from. Derived from the
   source, not reproduced.
+
+## radosgw sends a POST upload's success_action_redirect with its CR and LF raw in Location
+
+- **Kind:** defect, possibly security-relevant: response-header injection
+  and response splitting (CWE-113); found by us. The response to the form
+  itself, where "[radosgw stores a POST upload's
+  x-amz-website-redirect-location with its CR and LF and sends it
+  raw](#radosgw-stores-a-post-uploads-x-amz-website-redirect-location-with-its-cr-and-lf-and-sends-it-raw)"
+  is every later reader's. Unfixed at v19.2.7 and v20.2.4. Reproduced on a
+  running radosgw of each, 2026-12-24.
+- **Evidence:**
+  - A signed form whose `success_action_redirect` is
+    `http://a.example/`, CR LF and `X-Injected: yes` is answered 303 with
+    `X-Injected` as a header line of its own, at both tags.
+  - `send_response` takes the form's `success_action_redirect` with
+    `part_str`, which trims white space at the value's ends alone, appends
+    the encoded bucket, key and ETag, checks that the whole is UTF-8 and
+    gives it to `dump_redirect`
+    ([rgw_rest_s3.cc:3305-3353](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L3305-L3353),
+    [rgw_rest_s3.cc:3441-3489](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3441-L3489);
+    [rgw_rest.cc:1372-1385](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L1372-L1385),
+    [rgw_rest.cc:1372-1385](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L1372-L1385)).
+  - `dump_redirect` sends it as Location with no check
+    ([rgw_rest.cc:440-443](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L440-L443),
+    [rgw_rest.cc:440-443](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L440-L443)).
+- **Trigger:** a form that is taken, whose `success_action_redirect` holds
+  a CR LF and a header line, or a CR LF CR LF and text. Its policy must
+  allow the value, as `["starts-with", "$success_action_redirect", ""]`
+  does, or the bucket must take a form with no policy.
+- **Impact:** the browser that sends the form receives the header lines or
+  the body that the form's author wrote, as the gateway's own. The author
+  and the sender differ when a page of the author's submits the form from
+  another's browser.
+- **Releases:** v19.2.7 and v20.2.4, and main at 8aa24c51928 (2026-10-30),
+  where `send_response` and `dump_redirect` are unchanged
+  ([rgw_rest_s3.cc:3602-3650](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_rest_s3.cc#L3602-L3650),
+  [rgw_rest.cc:396-399](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_rest.cc#L396-L399)).
+- **rgw-go:** not affected. A value that holds a control character is no
+  URL, which it ignores (`postRedirect`, `internal/s3/postobject.go`;
+  `docs/differences.md`, "A POST object's success fields are read as Amazon
+  S3 reads them").
+- **Upstream:** sent for reproduction and disclosure. The sink is
+  `dump_header`, which we filed as
+  [#83782](https://tracker.ceph.com/issues/83782), whose fix,
+  [ceph/ceph#74589](https://github.com/ceph/ceph/pull/74589), is open: it
+  replaces CR, LF and NUL in a header value with a space, and
+  `dump_redirect` reaches it. Neither names this field.
+- **Found:** phase 2 task BC-33, 2026-12-24, porting `send_response`;
+  reproduced by its review.
+
+## radosgw's usage log counts no byte of a POST object's body
+
+- **Kind:** defect, S3-correctness: usage accounting, which gateways that
+  share a zone add up in the same records. Unfixed at v19.2.7 and v20.2.4.
+- **Evidence:** the accounting filter counts what it receives only while
+  it is enabled
+  ([rgw_client_io_filters.h:102-110](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_client_io_filters.h#L102-L110),
+  [rgw_client_io_filters.h:102-110](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_client_io_filters.h#L102-L110)).
+  PutObject enables it around each read of its body
+  ([rgw_rest.cc:1087-1098](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L1087-L1098),
+  [rgw_rest.cc:1087-1098](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L1087-L1098)).
+  The form reader, `read_with_boundary`, does not
+  ([rgw_rest.cc:1235](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L1235) and
+  [rgw_rest.cc:1267](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L1267),
+  [rgw_rest.cc:1235](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L1235) and
+  [rgw_rest.cc:1267](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L1267)).
+- **Trigger:** any POST object, with `rgw_enable_usage_log` set.
+- **Impact:** its `post_obj` entry has `bytes_received` 0, so an operator
+  who bills or limits by the usage log misses every browser upload.
+- **Releases:** v19.2.7 and v20.2.4. Fixed on main by 7d2484c45b4
+  (2026-04-23), which enables the filter around both reads
+  ([rgw_rest.cc:1236-1238](https://github.com/ceph/ceph/blob/7d2484c45b4b7ec0129e701717e83ef20a52b753/src/rgw/rgw_rest.cc#L1236-L1238)),
+  and in v21.0.1.
+- **rgw-go:** not affected: it counts the form's whole body
+  (`Handler.serve`, `internal/s3/handler.go`; `docs/differences.md`, "The
+  usage log counts a POST object's body").
+- **Upstream:** [#76157](https://tracker.ceph.com/issues/76157), reported by
+  a user, whose fix, [ceph/ceph#68571](https://github.com/ceph/ceph/pull/68571),
+  is merged, as are its backports to Tentacle,
+  [ceph/ceph#68959](https://github.com/ceph/ceph/pull/68959), and Squid,
+  [ceph/ceph#68960](https://github.com/ceph/ceph/pull/68960), which
+  v20.2.4 and v19.2.7 do not have.
+- **Found:** the phase 2 plan's research (decision B11).
+
+## radosgw answers 400 for a POST object it has stored when success_action_status is no number
+
+- **Kind:** defect, S3-correctness: a failure reported for a write that
+  took place; found by others first. Unfixed at v19.2.7 and v20.2.4.
+  Reproduced on a running radosgw of each, 2026-12-24: `201x` is answered 400
+  InvalidArgument, and the object is there.
+- **Evidence:** `send_response`, which runs once the file is stored, reads
+  the form's `success_action_status` with `stringtoul` and makes its
+  -EINVAL the response's error
+  ([rgw_rest_s3.cc:3354-3377](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L3354-L3377),
+  [rgw_rest_s3.cc:3490-3513](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3490-L3513)),
+  and `stringtoul` refuses a value that anything follows the digits of
+  ([rgw_string.h:86-100](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_string.h#L86-L100),
+  [rgw_string.h:86-100](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_string.h#L86-L100)).
+- **Trigger:** a form that is taken, whose `success_action_status` is
+  `201x`, say.
+- **Impact:** the client is answered 400 InvalidArgument, and the object is
+  in the bucket, in place of any that it replaced. Amazon S3 answers 204:
+  "If the value is not set or if it is set to an invalid value, Amazon S3
+  returns an empty document with a 204 status code"
+  ([HTTPPOSTForms.md:86](https://github.com/awsdocs/amazon-s3-developer-guide/blob/e5e6bbd2771d39e8ce3736849548a94b98d5094b/doc_source/HTTPPOSTForms.md?plain=1#L86)).
+- **Releases:** v19.2.7 and v20.2.4. Fixed on main by 6c12ce584c2
+  (2026-12-08), which takes such a value for none and answers 204; in no
+  release yet.
+- **rgw-go:** not affected: it answers 204, as the fix does (`writePostObjectResponse`,
+  `internal/s3/postobject.go`; `docs/differences.md`, "A POST object's
+  success fields are read as Amazon S3 reads them").
+- **Upstream:** [#83400](https://tracker.ceph.com/issues/83400), reported by
+  another on 2026-11-21, whose fix,
+  [ceph/ceph#74114](https://github.com/ceph/ceph/pull/74114), is merged. Its
+  backports, [ceph/ceph#74974](https://github.com/ceph/ceph/pull/74974) to
+  Tentacle and [ceph/ceph#74973](https://github.com/ceph/ceph/pull/74973) to
+  Umbrella, are open, and there is none to Squid.
+- **Found:** phase 2 task BC-33, 2026-12-24, porting `send_response`;
+  reproduced by its review.
+
+## radosgw sends no message with its refusal of a POST object's form
+
+- **Kind:** defect, S3-correctness: the reason of a refusal is lost; found by
+  us. Unfixed at v19.2.7 and v20.2.4. Reproduced on a running radosgw of each,
+  2026-12-24: a policy's refusal, a form with no key, one of a bad `acl` and one
+  that is malformed are each answered with `<Message></Message>`.
+- **Evidence:**
+  - `get_params` puts the reason in the op's `err_msg`, "Key not specified",
+    say, or the policy condition that failed
+    ([rgw_rest_s3.cc:2989-3006](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L2989-L3006),
+    [rgw_rest_s3.cc:3229-3236](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L3229-L3236);
+    [rgw_rest_s3.cc:3127-3144](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3127-L3144),
+    [rgw_rest_s3.cc:3365-3372](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3365-L3372)).
+  - Only `send_response` copies `err_msg` into the error document
+    ([rgw_rest_s3.cc:3406](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L3406),
+    [rgw_rest_s3.cc:3542](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3542)).
+  - `init_processing` calls `get_params`
+    ([rgw_op.cc:4576-4582](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4576-L4582),
+    [rgw_op.cc:4869-4875](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4869-L4875)),
+    and when it fails `process_request` answers through `abort_early`, which
+    calls no `send_response`
+    ([rgw_rest.cc:676-750](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L676-L750),
+    [rgw_rest.cc:681-750](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L681-L750)).
+- **Trigger:** any form that `get_params` refuses.
+- **Impact:** the author of a form learns the code alone, InvalidArgument or
+  AccessDenied, and not which field or condition is wrong. Amazon S3 names it.
+- **Releases:** v19.2.7 and v20.2.4.
+- **rgw-go:** not affected (`docs/differences.md`, "A POST object's refusal says
+  why").
+- **Upstream:** pending. No issue for it was found on 2026-12-24 in the tracker
+  under `RGWPostObj`, `err_msg` or `abort_early`.
+  [ceph/ceph#12089](https://github.com/ceph/ceph/pull/12089) of 2016, closed
+  unmerged on 2017-05-31, would have fixed it: it proposed a return type,
+  `rgw_ret`, that carries a message beside the code, returned it from
+  `get_params` in place of setting `err_msg`, and had `abort_early` put the
+  message in the error document. Its author closed it in favour of
+  [ceph/ceph#15369](https://github.com/ceph/ceph/pull/15369), merged on
+  2017-09-19, which mends Swift's messages and leaves S3's `get_params` as it
+  was.
+- **Found:** the review of phase 2 task BC-33, 2026-12-24.
 
 ## radosgw copies an empty x-amz-website-redirect-location attr from a null pointer
 

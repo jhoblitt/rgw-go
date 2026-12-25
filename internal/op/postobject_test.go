@@ -142,7 +142,7 @@ func (u *postUpload) add(fields ...string) *postUpload {
 	return u
 }
 
-func (u *postUpload) read(ctx context.Context) error { return u.op.ReadFormForTest(ctx, u.r) }
+func (u *postUpload) read(ctx context.Context) error { return u.op.ReadForm(ctx, u.r) }
 
 // expectRefusal is that err is want with want's status and message.
 func expectRefusal(err error, want *op.Error, message string) {

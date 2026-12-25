@@ -47,12 +47,12 @@ var _ = Describe("the memory budget's metrics", func() {
 		fake := &budgetReporter{}
 		reg.WatchMemoryBudget(fake)
 		fake.set(driver.MemoryBudgetStats{
-			Size: 800, HoldCap: 400, PrefetchCap: 200,
-			PieceHeld: 300, HoldHeld: 100, PrefetchHeld: 50,
-			PieceWaiting: 2, HoldWaiting: 1,
-			PieceWaits: 7, HoldWaits: 3,
-			PieceWaited: 1500 * time.Millisecond, HoldWaited: 250 * time.Millisecond,
-			PieceSlowdowns: 4, HoldSlowdowns: 2,
+			Size: 800, HoldCap: 400, PrefetchCap: 200, FormCap: 100,
+			PieceHeld: 300, HoldHeld: 100, PrefetchHeld: 50, FormHeld: 25,
+			PieceWaiting: 2, HoldWaiting: 1, FormWaiting: 6,
+			PieceWaits: 7, HoldWaits: 3, FormWaits: 11,
+			PieceWaited: 1500 * time.Millisecond, HoldWaited: 250 * time.Millisecond, FormWaited: 500 * time.Millisecond,
+			PieceSlowdowns: 4, HoldSlowdowns: 2, FormSlowdowns: 13,
 			PrefetchSkipped: 9,
 			FreeListIdle:    48 << 20,
 		})
@@ -62,6 +62,12 @@ var _ = Describe("the memory budget's metrics", func() {
 			`rgw_go_memory_budget_bytes{class="total"} 800`,
 			`rgw_go_memory_budget_bytes{class="hold"} 400`,
 			`rgw_go_memory_budget_bytes{class="prefetch"} 200`,
+			`rgw_go_memory_budget_bytes{class="form"} 100`,
+			`rgw_go_memory_budget_held_bytes{class="form"} 25`,
+			`rgw_go_memory_budget_waiting{class="form"} 6`,
+			`rgw_go_memory_budget_waits_total{class="form"} 11`,
+			`rgw_go_memory_budget_wait_seconds_total{class="form"} 0.5`,
+			`rgw_go_memory_budget_slowdowns_total{class="form"} 13`,
 			`rgw_go_memory_budget_held_bytes{class="piece"} 300`,
 			`rgw_go_memory_budget_held_bytes{class="hold"} 100`,
 			`rgw_go_memory_budget_held_bytes{class="prefetch"} 50`,

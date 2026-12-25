@@ -406,7 +406,7 @@ func (h *Handler) serve(ctx context.Context, w *responseWriter, req *http.Reques
 		refuse(ctx, w, r, refused)
 		return
 	}
-	if route.Name == "put_obj" && r.Body != nil {
+	if (route.Name == "put_obj" || route.Name == "post_obj") && r.Body != nil {
 		r.Body = &countingReader{r: r.Body, n: &r.BytesIn}
 	}
 	err = PostAuthInit(ctx, p)
@@ -570,6 +570,10 @@ func ApplyAuth(r *op.Request, res *op.AuthResult) {
 // reads
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest.cc#L1082-L1093 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L1087-L1098 at v20.2.4).
+// rgw-go counts a POST object's body too, its form included, as radosgw does
+// from https://github.com/ceph/ceph/commit/7d2484c45b4b7ec0129e701717e83ef20a52b753 on,
+// which neither release has (docs/differences.md, "The usage log counts a POST
+// object's body").
 type countingReader struct {
 	r io.Reader
 	n *int64

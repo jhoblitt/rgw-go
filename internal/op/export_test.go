@@ -61,11 +61,6 @@ func (o *PutObjectRetention) ParseErrForTest() error { return o.parseErr }
 // the document was not parsed or parsed.
 func (o *PutObjectLegalHold) ParseErrForTest() error { return o.parseErr }
 
-// ReadFormForTest is Init for an r whose BucketRec is loaded.
-func (o *PostObject) ReadFormForTest(ctx context.Context, r *Request) error {
-	return o.readForm(ctx, r)
-}
-
 // ChooseACLForTest is the ACL Execute gives the object.
 func (o *PostObject) ChooseACLForTest(ctx context.Context, r *Request) (acl.Policy, error) {
 	err := o.chooseACL(ctx, r)

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
+	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -170,12 +172,19 @@ func TrailerNames(values []string) ([]string, error) {
 		return nil, nil
 	}
 	names := make([]string, 0, strings.Count(values[0], ",")+1)
-	for part := range strings.SplitSeq(values[0], ",") {
-		if name := strings.Trim(part, " \t"); name != "" {
-			names = append(names, name)
+	return slices.AppendSeq(names, trailerNames(values[0])), nil
+}
+
+// trailerNames is TrailerNames of one list, which it does not hold: a form's
+// field may be as long as the form.
+func trailerNames(list string) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		for part := range strings.SplitSeq(list, ",") {
+			if name := strings.Trim(part, " \t"); name != "" && !yield(name) {
+				return
+			}
 		}
 	}
-	return names, nil
 }
 
 // checksumValue is where a request supplies a checksum's value: a field
@@ -219,12 +228,8 @@ func trailerValues(in ChecksumInput) ([]checksumValue, error) {
 	if !ok {
 		return nil, nil
 	}
-	names, err := TrailerNames([]string{list})
-	if err != nil {
-		return nil, err
-	}
 	var vs []checksumValue
-	for _, name := range names {
+	for name := range trailerNames(list) {
 		if len(name) < len(checksumValuePrefix) || !rgwtext.EqualFold(name[:len(checksumValuePrefix)], checksumValuePrefix) {
 			continue
 		}
@@ -233,7 +238,8 @@ func trailerValues(in ChecksumInput) ([]checksumValue, error) {
 			return nil, err
 		}
 		if known && !listedTrailer(vs, name) {
-			vs = append(vs, checksumValue{name: name, typ: t, trailer: true})
+			// The write keeps the name, which would keep the list.
+			vs = append(vs, checksumValue{name: strings.Clone(name), typ: t, trailer: true})
 		}
 	}
 	return vs, nil

@@ -265,6 +265,7 @@ func (s *Store) Env() *op.Env {
 		MFA:         s,
 		Lifecycle:   s,
 		Layout:      s,
+		FormShare:   s.FormShare,
 		Conf:        s.conf,
 	}
 }

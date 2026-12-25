@@ -78,8 +78,9 @@ func (v *Verifier) browserUpload(ctx context.Context, creds op.BrowserUploadCred
 		return nil, op.ErrSignatureDoesNotMatch
 	}
 	// A view of no request: the identity reads only its rgwx- parameters,
-	// and the form signs none.
-	id, err := v.identity(ctx, &requestView{}, rec, d.accessKey, key, account)
+	// and the form signs none. The key id is copied, since it is cut from a
+	// field as long as the form, which the identity would keep.
+	id, err := v.identity(ctx, &requestView{}, rec, strings.Clone(d.accessKey), key, account)
 	if err != nil {
 		return nil, err
 	}

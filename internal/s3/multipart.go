@@ -547,14 +547,11 @@ func setCryptEcho(h http.Header, e op.CryptEcho) {
 	}
 }
 
-// completeLocation is RGWCompleteMultipart_ObjStore_S3::send_response's
-// Location
-// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_s3.cc#L4086-L4101,
-// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L4616-L4631)
-// over compute_domain_uri
+// domainURI is compute_domain_uri
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest.h#L805-L818 at v19.2.6,
-// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.h#L817-L830 at v20.2.4).
-// Its base is s->info.domain when that is not empty, with no scheme:
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.h#L817-L830 at v20.2.4),
+// what a Location in a document starts with: s->info.domain when that is not
+// empty, with no scheme:
 // RGWREST::preprocess sets it to the configured name the Host matched, as
 // cut from the Host, and otherwise to rgw_dns_name as configured, a list of
 // names included
@@ -567,25 +564,34 @@ func setCryptEcho(h http.Header, e op.CryptEcho) {
 // Otherwise it is the scheme rgw_transport_is_secure names and HTTP_HOST,
 // beast setting no SERVER_NAME, or "<HTTP_HOST>" for a request that sent no
 // Host (docs/ceph-upstream-bugs.md, "radosgw's CompleteMultipartUpload
-// Location has no scheme under a configured domain"). Then
-// "/<bucket>/<key>", or "/<tenant>:<bucket>/<key>" for a tenanted bucket,
-// each name up to its first NUL as "%s" reads it and the key not
-// url-encoded.
-func completeLocation(r *op.Request) string {
+// Location has no scheme under a configured domain").
+func domainURI(r *op.Request) string {
 	base := r.Domain
 	if base == "" && r.Env.Conf != nil {
 		base, _ = r.Env.Conf.String("rgw_dns_name") //nolint:errcheck // an option that cannot be read is radosgw's empty default
 	}
-	if base == "" {
-		host := "<HTTP_HOST>"
-		if r.HTTPHost != nil {
-			host = *r.HTTPHost
-		}
-		base = "http://" + host
-		if secure(r) {
-			base = "https://" + host
-		}
+	if base != "" {
+		return base
 	}
+	host := "<HTTP_HOST>"
+	if r.HTTPHost != nil {
+		host = *r.HTTPHost
+	}
+	if secure(r) {
+		return "https://" + host
+	}
+	return "http://" + host
+}
+
+// completeLocation is RGWCompleteMultipart_ObjStore_S3::send_response's
+// Location
+// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_s3.cc#L4086-L4101,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L4616-L4631):
+// domainURI, then "/<bucket>/<key>", or "/<tenant>:<bucket>/<key>" for a
+// tenanted bucket, each name up to its first NUL as "%s" reads it and the key
+// not url-encoded.
+func completeLocation(r *op.Request) string {
+	base := domainURI(r)
 	bucket, key := rgwtext.CString(r.Bucket), rgwtext.CString(r.Object.Name)
 	if r.Tenant != "" {
 		return base + "/" + rgwtext.CString(r.Tenant) + ":" + bucket + "/" + key

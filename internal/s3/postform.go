@@ -21,9 +21,13 @@ import (
 // its file are bounded").
 const formFieldsAllowance = 1 << 20
 
-// formBufSize is the form reader's buffer, the most it reads from the body at
-// once.
-const formBufSize = 64 << 10
+// formFirstBuf is the form reader's buffer to begin with, and formBufSize the
+// most it grows to, doubling each time a read fills it. So a client that no one
+// has authenticated holds no more than its bytes call for (formReader.more).
+const (
+	formFirstBuf = 1 << 10
+	formBufSize  = 64 << 10
+)
 
 // formMaxPadding is the most white space a delimiter may carry after its
 // boundary, RFC 2046's transport padding, so that a delimiter is always
@@ -76,7 +80,15 @@ var errFormTooLarge = op.ErrInvalidArgument.WithMessage("Your POST request field
 // fields before its file are bounded" and "A quoted POST form parameter keeps
 // its semicolons".
 type formReader struct {
-	body      io.Reader
+	body io.Reader
+	// hold makes the request's share of the memory budget n bytes; nil draws on
+	// none.
+	hold func(n int64) error
+	// beside is what the share covers beside the buffer.
+	beside int64
+	// kept is what the request holds beside the reader once the fields are
+	// judged (judged).
+	kept      int64
 	maxLine   int
 	lineLimit int
 	dash      []byte // "--" and the boundary: a delimiter at a line's start
@@ -87,6 +99,9 @@ type formReader struct {
 	eof  bool
 	err  error // the body's read error, returned from then on
 	line []byte
+	// filled is whether the last read filled the buffer, and small that the
+	// budget had no room for a larger one while the file was read.
+	filled, small bool
 
 	read  int64 // the body's bytes consumed
 	limit int64 // what read may reach before the file's data; 0 for no limit
@@ -120,7 +135,7 @@ func newFormReader(body io.Reader, contentType string, maxLine int) (*formReader
 		lineLimit: satAdd(maxLine, len(dash)+2),
 		dash:      []byte(dash),
 		nlDash:    []byte("\r\n" + dash),
-		buf:       make([]byte, max(formBufSize, 2*(len(dash)+4+formMaxPadding))),
+		buf:       make([]byte, max(formFirstBuf, 2*(len(dash)+4+formMaxPadding))),
 		lineStart: true,
 		inPart:    true,
 	}, nil
@@ -149,6 +164,9 @@ func (fr *formReader) Fields() (formFields, *formFile, error) {
 	}
 	fr.started = true
 	fr.limit = int64(fr.maxLine) + formFieldsAllowance
+	if err := fr.holdBeside(0); err != nil {
+		return fields, nil, err
+	}
 	if err := fr.skipData(-1); err != nil {
 		return fields, nil, err
 	}
@@ -166,6 +184,7 @@ func (fr *formReader) Fields() (formFields, *formFile, error) {
 		if lowerASCIIString(h.name) == "file" {
 			fr.limit = 0
 			fr.atFile = true
+			fr.line = nil
 			return fields, &formFile{Filename: h.filename, fr: fr}, nil
 		}
 		value, err := fr.readValue()
@@ -189,12 +208,13 @@ func (fr *formReader) Drain() error {
 		return errors.New("draining a POST form before its file part")
 	}
 	if err := fr.drain(); err != nil {
-		if fr.err != nil && errors.Is(err, fr.err) {
+		if fr.err != nil && errors.Is(err, fr.err) || errors.Is(err, op.ErrSlowDown) {
 			return err
 		}
 		return op.ErrInvalidArgument
 	}
-	return nil
+	fr.line = nil
+	return fr.holdBeside(fr.kept)
 }
 
 func (fr *formReader) drain() error {
@@ -376,7 +396,13 @@ func (fr *formReader) readLine() (lineKind, error) {
 			}
 		}
 		if need := len(fr.line) + take; need > cap(fr.line) {
-			grown := make([]byte, len(fr.line), max(2*cap(fr.line), 1<<bits.Len(uint(need-1))))
+			size := max(2*cap(fr.line), 1<<bits.Len(uint(need-1)))
+			if fr.atFile && size > len(fr.buf) {
+				if err := fr.holdBeside(fr.kept + 2*int64(size)); err != nil {
+					return lineText, err
+				}
+			}
+			grown := make([]byte, len(fr.line), size)
 			copy(grown, fr.line)
 			fr.line = grown
 		}
@@ -632,6 +658,59 @@ func delimiterEnd(rest []byte, eof bool) (n int, final bool, kind delimKind) {
 	return 0, false, delimNone
 }
 
+// What a form's bytes hold while they are read and judged: the live heap over
+// the form's bytes, measured on forms made to hold the most and rounded up. A
+// form of many short x-amz-meta- fields took 7.8 times its bytes beside the
+// buffer, a tag set of many elements 5.4 times, and a policy of many short conditions 46 times its base64, which
+// only a client with a key can have parsed (postObject). The body's length is no
+// measure of any of it: nothing says how much of a body its file is.
+const (
+	formFieldCost  = 8
+	formPolicyCost = 48
+)
+
+// holdBeside makes the request's share the reader's buffer and n bytes.
+func (fr *formReader) holdBeside(n int64) error {
+	if fr.hold == nil {
+		return nil
+	}
+	if err := fr.hold(int64(len(fr.buf)) + n); err != nil {
+		return err
+	}
+	fr.beside = n
+	return nil
+}
+
+// grow doubles a buffer that the last read filled, its unread bytes at its
+// front. A form with no room for that is refused before its file, and reads its
+// file through the buffer it has.
+func (fr *formReader) grow() error {
+	if !fr.filled || fr.small || len(fr.buf) >= formBufSize {
+		return nil
+	}
+	size := min(2*len(fr.buf), formBufSize)
+	if fr.hold != nil {
+		if err := fr.hold(int64(size) + fr.beside); err != nil {
+			if fr.atFile && errors.Is(err, op.ErrSlowDown) {
+				fr.small = true
+				return nil
+			}
+			return err
+		}
+	}
+	buf := make([]byte, size)
+	copy(buf, fr.buf[:fr.w])
+	fr.buf = buf
+	return nil
+}
+
+// judged tells the reader that the fields are judged and that what is kept of
+// them is kept bytes, each held again as the write encodes it.
+func (fr *formReader) judged(kept int) {
+	fr.kept = 2 * int64(kept)
+	_ = fr.holdBeside(fr.kept) //nolint:errcheck // a smaller share needs no room
+}
+
 func (fr *formReader) consume(n int) {
 	fr.r += n
 	fr.read += int64(n)
@@ -646,7 +725,10 @@ func (fr *formReader) overLimit() error {
 
 // more reads more of the body into the buffer, after moving its unconsumed
 // bytes to the front. A body that has ended is 400 "Couldn't find boundary",
-// since a part's delimiter is still to come.
+// since a part's delimiter is still to come, and one cut short of its length or
+// its framing 400 RequestTimeout, as every body is (docs/differences.md, "A body
+// cut short is 400 RequestTimeout"). Before the file the share grows with what
+// has come, before any of it is parsed.
 func (fr *formReader) more() error {
 	if fr.err != nil {
 		return fr.err
@@ -658,6 +740,9 @@ func (fr *formReader) more() error {
 		fr.w = copy(fr.buf, fr.buf[fr.r:fr.w])
 		fr.r = 0
 	}
+	if err := fr.grow(); err != nil {
+		return err
+	}
 	if fr.w == len(fr.buf) {
 		fr.err = errors.New("reading the POST form: the buffer is full")
 		return fr.err
@@ -665,17 +750,23 @@ func (fr *formReader) more() error {
 	for range 100 {
 		n, err := fr.body.Read(fr.buf[fr.w:])
 		fr.w += n
-		if errors.Is(err, io.EOF) {
+		fr.filled = fr.w == len(fr.buf)
+		switch {
+		case errors.Is(err, io.EOF):
 			fr.eof = true
-			return nil
-		}
-		if err != nil {
+		case errors.Is(err, io.ErrUnexpectedEOF):
+			fr.err = fmt.Errorf("%w: the body ended short of its length or its framing", op.ErrRequestTimeout)
+			return fr.err
+		case err != nil:
 			fr.err = fmt.Errorf("reading the POST form: %w", err)
 			return fr.err
+		case n == 0:
+			continue
 		}
-		if n > 0 {
+		if fr.atFile {
 			return nil
 		}
+		return fr.holdBeside(formFieldCost * (fr.read + int64(fr.w)))
 	}
 	fr.err = fmt.Errorf("reading the POST form: %w", io.ErrNoProgress)
 	return fr.err

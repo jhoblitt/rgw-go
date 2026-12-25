@@ -85,16 +85,6 @@ var _ = Describe("the object writes' authorization order", cephtest.CheckCluster
 		Entry("CopyObject with every header that consults the store", "/plain/dst", "", copyFrom("/plain/src", storedStateHeaders()...)),
 	)
 
-	It("answers a POST-object 501 NotImplemented whatever the store holds, as no route serves it", func(ctx SpecContext) {
-		post := func() {
-			GinkgoHelper()
-			expectError(w.send(w.bob, http.MethodPost, "/plain", "x", "Content-Type", "multipart/form-data; boundary=b"), 501, "NotImplemented")
-		}
-		post()
-		w.configureStoredState(ctx)
-		post()
-	})
-
 	DescribeTable("orders each refusal against the permission check and the request's own refusals",
 		func(ctx SpecContext, who func() *op.UserRecord, setup func(ctx context.Context), target, body string, hdr []string, status int, code string) {
 			if setup != nil {
