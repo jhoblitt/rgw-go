@@ -2032,11 +2032,18 @@ both releases and neither exists, and that neither is reachable from a `Cluster:
 
 ### Task F40: op, the admin bucket listing renders as it reads
 
+**Checked on 2026-12-25: the fault stands,** in `BucketInfo.listOwner` and `BucketInfo.listAll`
+(`internal/op/adminbucket.go`), which `dumpBucketInfo` (`internal/admin/bucket.go`) renders at the end. Only
+an admin with the `buckets` cap reaches it, and what it costs is memory. The usage route's `Page`
+(`ShowUsage`, `internal/op/adminusage.go`) is the pattern. `truncated`, `count` and `marker` come after the
+array, so they need nothing kept. A failure on the first page stays an error answer. Line numbers below are
+those of the day the section was written; go by the function's name.
+
 F27 and F29's task review found, outside both briefs, that `internal/op/adminbucket.go:295-409`
 has the same unbounded collect-then-render shape F29 removed from the usage route. Pre-existing,
 and numbered here (PP-12).
 
-- **Layer:** op and admin. **Cluster:** no.
+- **Layer:** op and admin. **Cluster:** yes, both releases.
 - **Files:** `internal/op/adminbucket.go:295-409` and its specs; `docs/differences.md` if the
   framing changes as F29's did.
 - **Security boundary:** none beyond the standard review: the route is an admin route, and what it
@@ -2063,9 +2070,9 @@ and numbered here (PP-12).
 - **Seams:** `Formatter.Flush` and the page sink F29 introduced; this task consumes them, and
   changes neither.
 - **Specs:** one page held over a listing of many, bitten by moving the handover out of the loop;
-  the single-page document unchanged; the error part-way through. Bound the fake store so the
-  loop ends whatever the code does with a page — F29's runaway came from a fake that always
-  answered truncated.
+  the single-page document unchanged; the error part-way through. They run on a cluster of each
+  release. A user's listing takes its page from `rgw_list_buckets_max_chunk`; the page of the listing of
+  every bucket becomes a value a spec may lower. The page that fails does so through `cephtap`.
 - **s3-tests (PP-19):** none: no S3 request reaches an admin bucket listing.
 - **Exclusions and registry:** a `docs/differences.md` line only if this route's framing changes,
   beside F29's.
@@ -2171,6 +2178,17 @@ Numbered here (PP-12).
 
 ### Task F44: frontend and s3, a target of `*` with bytes after it
 
+**Checked on 2026-12-25, and settled: a recorded difference, not a fix.** net/http parses the target before
+any handler: a target of `*` alone passes, and any other that does not start with `/` and has no scheme is
+refused (`parse`, `net/url/url.go`), 400 with no request id. F32 settled the same for the rest of what
+net/http refuses: only a second HTTP parser in front of it would change an answer. No data and no permission
+is involved, and no known client sends such a target.
+
+So the task is one bullet and one table. The bullet goes beside F32's in `docs/differences.md`, under the
+entry that `internal/frontend/nethttp_test.go` pins, with radosgw's 405 from a run on each release as its
+first step. The table entries go in that spec, which drives a real connection and needs no store: `*?acl`,
+`*x`, and `*` alone, which still reaches the router. The security review and the choice below fall away.
+
 F30's adversarial review found that `*` with any byte after it answers net/http's 400 with no
 request id, where radosgw answers 405 with one. Pre-existing, adjacent to what F30 fixed, recorded
 nowhere, and numbered here (PP-12).
@@ -2205,11 +2223,33 @@ nowhere, and numbered here (PP-12).
 
 ### Task F45: the COPY rule against radosgw's own fix
 
+**Checked on 2026-12-25: waits for the owner's decision.** The fix, ceph/ceph#70051, is merged on Ceph's main
+and is in v21.1.2; neither v19.2.7 nor v20.2.4 has it. `docs/differences.md`, "A write's ACL and tag headers
+need s3:PutObjectAcl and s3:PutObjectTagging", names the three places rgw-go differs from it. They replace the
+list below:
+
+1. **A copy that keeps its source's tags.** The fix gives those tags to the s3:PutObject check and asks for
+s3:PutObjectTagging too. rgw-go does neither, so a user whom a Deny forbids to write a tag can write it by
+copying an object that has it. Choices: do as the fix; do as the fix for a Deny alone; stay as the two
+releases are. Proposed: a Deny alone. An Allow of s3:PutObjectTagging would be asked of clients that both
+releases serve without it, and becomes parity once rgw-go's floor has the fix.
+
+2. **A copy under REPLACE that sends no tag header.** It clears the tags with s3:PutObject alone, where one
+that sends an empty header needs s3:PutObjectTagging. Proposed: ask for it in both, as the fix does.
+
+3. **A tag header with a control character or bytes that are not UTF-8.** rgw-go refuses it, and the fix
+stores it. Proposed: keep the refusal, since both releases store such a header as tags no reader decodes, and
+an s3-test pins it.
+
+If the owner agrees, 1 and 2 are one PR. The source's tags are read from the head the copy has already read. A
+tag set that does not decode refuses the copy where a policy names the key. Each of 1 and 2 gets an s3-test,
+`fails_on_rgw`, and a deliberate break: the source's tags left out, and given to an Allow.
+
 WP-31's task review found that rgw-go's REPLACE copy differs from ceph/ceph#70051 in three places,
 and asked that they be a named question rather than a ledger line. WP-31's `docs/differences.md`
 points at this task by description, so this number lands with it. Numbered here (PP-12).
 
-- **Layer:** s3, op and authz. **Cluster:** no.
+- **Layer:** s3, op and authz. **Cluster:** yes, both releases.
 - **Files:** `internal/s3/copyobject.go`, `internal/op/copyobject.go`, `internal/authz/env.go` and
   their specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`'s tagging-directive entry.
 - **Security boundary:** yes: the rule decides which permission a copy's tags need, so it is an
@@ -2251,6 +2291,12 @@ memstore applies every request attr over the source's under metadata COPY. Dropp
 
 ### Task F47: driver, bucket creation's shard count and upstream's draft clamp
 
+**Checked on 2026-12-25: nothing is broken.** `defaultLayout` bounds neither count, as released radosgw's
+does, and `ShardsMod` (`internal/meta/bucket_layout.go`) reduces the hash by 65521 before the count, so a
+shard it picks always exists and those past 65520 stay empty. The registry entry records that and #72256,
+still a draft when last read. What is left is the spec that pins it and one sentence on rgw-go's position.
+Only a zone's configuration brings the state.
+
 F28's adversarial review found it. Outside F28's change, and numbered here because PP-12 forbids a
 ledger line being a finding's only record.
 
@@ -2283,8 +2329,10 @@ ledger line being a finding's only record.
   3. If any arithmetic cannot be made safe without a bound, the decision above is reversed, and the
      reversal is recorded with the arithmetic that forced it.
 - **Seams:** `defaultLayout`'s returned layout, consumed by every index path.
-- **Specs:** a creation at a count above `meta.ShardsMax`, and a shard selection on that layout at
-  the extremes, per release.
+- **Specs:** with no store: the layout a new bucket gets at a count above `meta.ShardsMax`, on each release;
+  and over that layout, `ShardsMod` at the extremes of the hash, always below `meta.ShardsMax`, with the
+  shard objects a listing, a removal and the in-index log name. No spec creates such a bucket on a cluster:
+  it would make more than 65,521 objects.
 - **s3-tests (PP-19):** none unless the task reverses the decision — the count is zone
   configuration, which s3-tests does not set.
 - **Exclusions and registry:** the registry entry gains rgw-go's position on #72256, so a later
@@ -2336,6 +2384,18 @@ finding's only record.
 
 ### Task F49: cli, a profile's duration is the caller's and nothing bounds it
 
+**Checked on 2026-12-25: the fault stands, and is smaller than below.** The listener is off unless an operator
+gives `--metrics-addr`, which has no default (`internal/cli/serve.go`), so nobody reaches it on a gateway
+started without the flag.
+
+**Decision, in place of the open one below:** a `seconds` over 300 is refused with 400 and a text that gives
+the bound, on `profile`, on `trace` and on every other pprof endpoint that takes it. The bound is a constant.
+Reason: a profile cut short without a word misleads whoever asked for it, and a flag would be one more to
+document for a diagnostic. A second CPU profile beside a running one is net/http/pprof's own error, unchanged.
+radosgw has no such listener to compare with. The `docs/differences.md` entry this task adds also says what
+the listener shows to whoever reaches it, the arguments of the process among it, and that it should be bound
+to loopback (F50). The specs need no store. **Deliberate break:** the bound left off one endpoint.
+
 F41's review found it, as its Minor 3 and its own attack table's one unbounded row. Outside F41's
 change — F41 adds the bounds net/http can apply, and this is the one it cannot — and numbered here
 because PP-12 forbids a ledger line being a finding's only record.
@@ -2383,6 +2443,11 @@ because PP-12 forbids a ledger line being a finding's only record.
   **Brief:** about 20 lines.
 
 ### Task F50: cli, what the metrics listener exposes to anyone who can reach it
+
+**Checked on 2026-12-25: done already.** `--metrics-addr` has no default, and the listener has been off
+without it since 61e70cc8285; the `:9100` below is not in the code. README's example binds loopback. What is
+left is a sentence in `docs/differences.md`, which F49 now carries. The section stays until the owner takes it
+out.
 
 F41's review named this the real exposure, beside which the refusals F41 bounds are not worth
 defending. Outside F41's change and numbered here because PP-12 forbids a ledger line being a
