@@ -3818,8 +3818,12 @@ review and verified against the tree.
   x-amz-object-ownership](ceph-upstream-bugs.md#radosgws-createbucket-checks-s3putbucketownershipcontrols-before-it-reads-x-amz-object-ownership)").
   Amazon S3's CreateBucket reference, retrieved 2026-10-21: "If your
   `CreateBucket` request includes the `x-amz-object-ownership` header, then
-  the `s3:PutBucketOwnershipControls` permission is required." rgw-go stores
-  the setting as v21.1.2 does. Whatever the setting, it evaluates
+  the `s3:PutBucketOwnershipControls` permission is required." rgw-go reads
+  the header (`ownershipHeader`, `internal/s3/ownership.go`) and stores the
+  setting as v21.1.2 does, but for one message: a value it does not parse,
+  beside an `x-amz-bucket-object-lock-enabled` that is neither `true` nor
+  `false`, is answered with the header's message, where v21.1.2, which reads
+  the lock's first, sends none. Whatever the setting, it evaluates
   s3:PutBucketOwnershipControls as it evaluates the object-lock actions, on
   the new bucket's ARN against the requester's own policies, and answers a
   denial with 403 AccessDenied, creating nothing, before it finds that the
@@ -3876,9 +3880,7 @@ review and verified against the tree.
   BucketOwnerEnforced](ceph-upstream-bugs.md#v21s-createbucket-stores-an-acl-other-than-private-on-a-bucket-it-makes-bucketownerenforced)").
   A re-create of the requester's own bucket that names another setting is
   answered as having existed and changes nothing, as v21.1.2 answers it,
-  since its existing-bucket checks compare no setting. The S3 handler does
-  not read the header yet, so no request reaches either check until it
-  does.
+  since its existing-bucket checks compare no setting.
 - **A requested bucket index answers 501 on Tentacle.** Tentacle's
   CreateBucket reads a `BucketIndex` element of `CreateBucketConfiguration`,
   whose `Type` and `NumShards` set the new bucket's index, and refuses a
@@ -4172,20 +4174,21 @@ following.
   authentication while `rgw_enable_static_website` is off; and
   `?mdsearch&ownershipControls`, which a floor serves as
   `RGWDelBucketMetaSearch`, at v20.2.4 only while `rgw_enable_mdsearch` is
-  on. rgw-go answered that one 501 through its metadata search route, and
-  still does. SigV2 signs the key on no release, v21.1.2 included. As
-  v21.1.2's whitelist has it, the PUT takes a single-chunk signed payload
-  and the GET and DELETE neither form
+  on. rgw-go answered that one 501 through its metadata search route, and now
+  removes the bucket's ownership setting. SigV2 signs the key on no
+  release, v21.1.2 included. As v21.1.2's whitelist has it, the PUT takes a
+  single-chunk signed payload and the GET and DELETE neither form
   ([rgw_rest_s3.cc:6793-6842](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_rest_s3.cc#L6793-L6842)).
   Those are the forms the floors' CreateBucket, ListObjects and DeleteBucket
   take, so authentication accepts and refuses each request naming the key
   alone as it did before. DeleteBucketWebsite takes a single chunk, so a
   `?website&ownershipControls` DELETE with a signed, non-empty body is now
-  refused by authentication with 501 NotImplemented. Until rgw-go serves
-  the ops, each of the three answers 501 NotImplemented after
-  authentication, so none lists, creates or deletes a bucket on either
-  release. The PUT's document is read as "A PutBucketOwnershipControls
-  document is held to S3's schema" records, not as v21.1.2 reads it.
+  refused by authentication with 501 NotImplemented. After authentication
+  its own op answers each of the three (`internal/s3/ownership.go`; "rgw-go
+  stores and enforces ownership controls a floor radosgw ignores", below), so
+  none lists, creates or deletes a bucket on either release. The PUT's
+  document is read as "A PutBucketOwnershipControls document is held to S3's
+  schema" records, not as v21.1.2 reads it.
 - **A bucket or object request radosgw has no op for answers 501.** No
   release up to v21.1.2 has an op for Amazon S3's bucket analytics,
   intelligent-tiering, inventory, metrics and metadata configurations, for
@@ -6857,10 +6860,10 @@ does the following.
   and acts on any other body whatever its `Content-MD5` says. rgw-go
   compares it on every op that reads a parameter document (CreateBucket, the
   ACL, policy, tagging, CORS, website, versioning, encryption, public access
-  block, object lock, retention, legal hold and lifecycle PUTs, DeleteObjects,
-  CompleteMultipartUpload, and the admin API's quota and metadata PUTs;
-  `op.CheckContentMD5`, and `internal/op/lifecycle.go` for the lifecycle
-  PUT):
+  block, ownership controls, object lock, retention, legal hold and lifecycle
+  PUTs, DeleteObjects, CompleteMultipartUpload, and the admin API's quota and
+  metadata PUTs; `op.CheckContentMD5`, and `internal/op/lifecycle.go` for the
+  lifecycle PUT):
   - A `Content-MD5` that does not decode to 16 bytes, decoded as PutObject's
     is, an empty one included, is 400 InvalidDigest, and one that is not the
     body's MD5 400 BadDigest. Both are answered once the body has been read
@@ -7425,18 +7428,24 @@ does the following.
   line below. rgw-go signs `policy` wherever it stands, and refuses such a
   request with 403 SignatureDoesNotMatch.
   - **Bucket PUT:** CreateBucket; PutObjectLockConfiguration
-    (`?object-lock`); PutBucketEncryption (`?encryption`); in radosgw alone,
+    (`?object-lock`); PutBucketEncryption (`?encryption`); in rgw-go alone,
+    PutBucketOwnershipControls (`?ownershipControls`); in radosgw alone,
     PutBucketPolicy (`?key&policy`). There, whoever holds a URL signed for
     any of them can write the bucket's policy, and so decide who may read the
     bucket.
   - **Bucket GET:** ListObjects; GetObjectLockConfiguration (`?object-lock`);
     GetBucketReplication (`?replication`); GetBucketEncryption
-    (`?encryption`); in radosgw alone, GetBucketPolicy (`?key&policy`). A
-    listing's arguments are left out too, so a URL signed
+    (`?encryption`); in rgw-go alone, GetBucketOwnershipControls
+    (`?ownershipControls`); in radosgw alone, GetBucketPolicy
+    (`?key&policy`). A listing's arguments are left out too, so a URL signed
     to list one `prefix` lists the whole bucket.
   - **Bucket DELETE:** DeleteBucket; DeleteBucketEncryption (`?encryption`);
+    in rgw-go alone, DeleteBucketOwnershipControls (`?ownershipControls`);
     in radosgw alone, DeleteBucketPolicy (`?key&policy`). A URL signed to
-    remove a bucket's default encryption deletes the bucket, if it is empty.
+    remove a bucket's default encryption or its ownership controls deletes the
+    bucket, if it is empty, and in rgw-go one signed to delete the bucket
+    removes its ownership controls, so that the ACLs BucketOwnerEnforced set
+    aside grant again.
   - **Object PUT:** PutObject, UploadPart or CopyObject, whichever was
     signed; PutObjectRetention (`?retention`); PutObjectLegalHold
     (`?legal-hold`). The holder of an upload URL can lock the object, in a
@@ -7454,8 +7463,10 @@ does the following.
   - One for GetPublicAccessBlock or GetBucketPolicyStatus also serves
     GetObjectLockConfiguration and GetBucketReplication.
   - One for ListObjectVersions also serves GetObjectLockConfiguration,
-    GetBucketReplication and GetBucketEncryption.
-  - One for DeleteBucketWebsite also serves DeleteBucketEncryption.
+    GetBucketReplication, GetBucketEncryption and, in rgw-go,
+    GetBucketOwnershipControls.
+  - One for DeleteBucketWebsite also serves DeleteBucketEncryption and, in
+    rgw-go, DeleteBucketOwnershipControls.
   - One for GetObjectTagging also serves the object's layout.
 
   In radosgw, through `?key&policy`, a signature for PutPublicAccessBlock
@@ -8896,9 +8907,7 @@ rgw-go does the following.
   default of the owner its request loaded
   ([rgw_op.cc:10272-10300](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L10272-L10300)). The two
   defaults differ only when the bucket's ACL changed owner between the
-  request's load and the retry. The S3 handler does not route the three ops
-  yet, so each still answers 501 NotImplemented ("ownershipControls
-  requests are served as v21 serves them", above).
+  request's load and the retry.
 - **DeleteObjects asks for MFA for the keys that name a version.** On a
   bucket with MFA delete, rgw-go refuses a DeleteObjects any of whose keys
   names a version, `null` included, with 403 AccessDenied through its

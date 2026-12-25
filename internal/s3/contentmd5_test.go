@@ -80,6 +80,10 @@ func paramOps() []paramOp {
 			doc: "<PublicAccessBlockConfiguration><BlockPublicAcls>true</BlockPublicAcls></PublicAccessBlockConfiguration>",
 		},
 		{
+			name: "PutBucketOwnershipControls", caller: "putBucketOwnershipControls", method: http.MethodPut, target: "/plain?ownershipControls", status: 200,
+			doc: "<OwnershipControls><Rule><ObjectOwnership>ObjectWriter</ObjectOwnership></Rule></OwnershipControls>",
+		},
+		{
 			name: "PutBucketEncryption", caller: "PutBucketEncryption.Execute", method: http.MethodPut, target: "/plain?encryption",
 			doc: aesEncryptionDoc, status: 200,
 		},

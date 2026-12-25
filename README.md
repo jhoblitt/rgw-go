@@ -65,7 +65,7 @@ unchanged. [docs/memory.md](docs/memory.md) covers how rgw-go sizes its memory a
 | Area | Served today | Not yet |
 |---|---|---|
 | Objects | upload, download, copy, delete, multipart uploads, tags, checksums, compression, storage classes | uploads from a browser form (POST), encryption with the client's own keys (SSE-C) |
-| Buckets | listing, ACLs, policies, quotas, public access block, CORS, static websites, lifecycle | the ownership controls API, event notifications, access logging, request payment settings |
+| Buckets | listing, ACLs, ownership controls, policies, quotas, public access block, CORS, static websites, lifecycle | event notifications, access logging, request payment settings |
 | Versions | versioning, MFA delete, object lock, retention, legal hold | |
 | Access | signatures v4 and v2, presigned URLs, anonymous access, accounts and subusers | IAM and STS requests, rate limits (stored, not enforced) |
 | Admin API | users, keys, caps, quotas, buckets, usage, metadata | roles, groups, user policies and topics |

@@ -49,7 +49,8 @@
     {"source":"b62c60b643108cec950d7e0c76c3aaa041510a90","admitted":"additive"},
     {"source":"cb2878866b5125a300d23e41f1673c3aa326bff1","admitted":"additive"},
     {"source":"0c5196efa7bbb00734df3cb45c9018043b9864b2","admitted":"additive"},
-    {"source":"3f853dc9b703ec64818a498456feeb0fa5c21104","admitted":"additive"}
+    {"source":"3f853dc9b703ec64818a498456feeb0fa5c21104","admitted":"additive"},
+    {"source":"ac4bb587ca688f229889755d9a532c818f8d514e","admitted":"additive"}
   ],
   "tests": {
     "s3tests.functional.test_headers::test_bucket_create_bad_authorization_empty": [
@@ -1094,6 +1095,9 @@
       {"outcome":"passed","source":"4f4a1b6719e216485fd385f6b81170080f23f30b","ceph_version":"20.2.4","recorded":"2026-10-27T23:18:29Z","runs":2,"unstable":false,"meta":{"deselect":"94d276f54f1c","gateway":"radosgw","lc":"off","pytest_freeze":"83c73bf65850"}},
       {"outcome":"passed","source":"5018895083e1b46905afe412bfa91bd2f0f4f6e9","ceph_version":"20.2.4","recorded":"2026-11-11T00:03:52Z","runs":2,"unstable":false,"meta":{"deselect":"81d0d5265464","gateway":"radosgw","lc":"off","pytest_freeze":"f1f5b2da6f99"}}
     ],
+    "s3tests.functional.test_s3::test_bucket_create_delete_bucket_ownership": [
+      {"outcome":"failed","source":"ac4bb587ca688f229889755d9a532c818f8d514e","ceph_version":"20.2.4","recorded":"2026-12-25T00:22:42Z","runs":2,"unstable":false,"meta":{"deselect":"8e378b31f3bf","gateway":"radosgw","lc":"off","pytest_freeze":"20202734bd43"}}
+    ],
     "s3tests.functional.test_s3::test_bucket_create_exists": [
       {"outcome":"passed","source":"f6f2529dd9efccf7710c8a2b561e5a2ab9d48bd3","ceph_version":"20.2.4","recorded":"2026-10-12T17:07:25Z","runs":2,"unstable":false,"meta":{"deselect":"999e22cc41a0","gateway":"radosgw","pytest_freeze":"c53be7f8edea"}},
       {"outcome":"passed","source":"ab228b1b9f0dc8cbc52f6dcbc649519212421c8d","ceph_version":"20.2.4","recorded":"2026-10-15T15:48:33Z","runs":2,"unstable":false,"meta":{"deselect":"999e22cc41a0","gateway":"radosgw","pytest_freeze":"4b86ad0fbb95"}},
@@ -1942,6 +1946,9 @@
       {"outcome":"passed","source":"4f4a1b6719e216485fd385f6b81170080f23f30b","ceph_version":"20.2.4","recorded":"2026-10-27T23:18:29Z","runs":2,"unstable":false,"meta":{"deselect":"94d276f54f1c","gateway":"radosgw","lc":"off","pytest_freeze":"83c73bf65850"}},
       {"outcome":"passed","source":"5018895083e1b46905afe412bfa91bd2f0f4f6e9","ceph_version":"20.2.4","recorded":"2026-11-11T00:03:52Z","runs":2,"unstable":false,"meta":{"deselect":"81d0d5265464","gateway":"radosgw","lc":"off","pytest_freeze":"f1f5b2da6f99"}}
     ],
+    "s3tests.functional.test_s3::test_bucket_ownership_controls_acl_grantee_denied": [
+      {"outcome":"failed","source":"ac4bb587ca688f229889755d9a532c818f8d514e","ceph_version":"20.2.4","recorded":"2026-12-25T00:22:42Z","runs":2,"unstable":false,"meta":{"deselect":"8e378b31f3bf","gateway":"radosgw","lc":"off","pytest_freeze":"20202734bd43"}}
+    ],
     "s3tests.functional.test_s3::test_bucket_policy": [
       {"outcome":"passed","source":"f6f2529dd9efccf7710c8a2b561e5a2ab9d48bd3","ceph_version":"20.2.4","recorded":"2026-10-12T17:07:25Z","runs":2,"unstable":false,"meta":{"deselect":"999e22cc41a0","gateway":"radosgw","pytest_freeze":"c53be7f8edea"}},
       {"outcome":"passed","source":"ab228b1b9f0dc8cbc52f6dcbc649519212421c8d","ceph_version":"20.2.4","recorded":"2026-10-15T15:48:33Z","runs":2,"unstable":false,"meta":{"deselect":"999e22cc41a0","gateway":"radosgw","pytest_freeze":"4b86ad0fbb95"}},
@@ -2493,6 +2500,21 @@
       {"outcome":"passed","source":"4f4a1b6719e216485fd385f6b81170080f23f30b","ceph_version":"20.2.4","recorded":"2026-11-05T21:51:28Z","runs":2,"unstable":false,"meta":{"deselect":"63d3515d98dc","gateway":"radosgw","lc":"off","pytest_freeze":"d3b145c3c2c6"}},
       {"outcome":"passed","source":"5018895083e1b46905afe412bfa91bd2f0f4f6e9","ceph_version":"20.2.4","recorded":"2026-11-11T00:03:52Z","runs":2,"unstable":false,"meta":{"deselect":"81d0d5265464","gateway":"radosgw","lc":"off","pytest_freeze":"f1f5b2da6f99"}}
     ],
+    "s3tests.functional.test_s3::test_create_bucket_bucket_owner_enforced": [
+      {"outcome":"failed","source":"ac4bb587ca688f229889755d9a532c818f8d514e","ceph_version":"20.2.4","recorded":"2026-12-25T00:22:42Z","runs":2,"unstable":false,"meta":{"deselect":"8e378b31f3bf","gateway":"radosgw","lc":"off","pytest_freeze":"20202734bd43"}}
+    ],
+    "s3tests.functional.test_s3::test_create_bucket_bucket_owner_enforced_with_public_acl": [
+      {"outcome":"failed","source":"ac4bb587ca688f229889755d9a532c818f8d514e","ceph_version":"20.2.4","recorded":"2026-12-25T00:22:42Z","runs":2,"unstable":false,"meta":{"deselect":"8e378b31f3bf","gateway":"radosgw","lc":"off","pytest_freeze":"20202734bd43"}}
+    ],
+    "s3tests.functional.test_s3::test_create_bucket_bucket_owner_preferred": [
+      {"outcome":"failed","source":"ac4bb587ca688f229889755d9a532c818f8d514e","ceph_version":"20.2.4","recorded":"2026-12-25T00:22:42Z","runs":2,"unstable":false,"meta":{"deselect":"8e378b31f3bf","gateway":"radosgw","lc":"off","pytest_freeze":"20202734bd43"}}
+    ],
+    "s3tests.functional.test_s3::test_create_bucket_no_ownership_controls": [
+      {"outcome":"failed","source":"ac4bb587ca688f229889755d9a532c818f8d514e","ceph_version":"20.2.4","recorded":"2026-12-25T00:22:42Z","runs":2,"unstable":false,"meta":{"deselect":"8e378b31f3bf","gateway":"radosgw","lc":"off","pytest_freeze":"20202734bd43"}}
+    ],
+    "s3tests.functional.test_s3::test_create_bucket_object_writer": [
+      {"outcome":"failed","source":"ac4bb587ca688f229889755d9a532c818f8d514e","ceph_version":"20.2.4","recorded":"2026-12-25T00:22:42Z","runs":2,"unstable":false,"meta":{"deselect":"8e378b31f3bf","gateway":"radosgw","lc":"off","pytest_freeze":"20202734bd43"}}
+    ],
     "s3tests.functional.test_s3::test_delete_bucket_encryption_kms": [
       {"outcome":"passed","source":"b62c60b643108cec950d7e0c76c3aaa041510a90","ceph_version":"20.2.4","recorded":"2026-12-24T15:41:10Z","runs":2,"unstable":false,"meta":{"deselect":"8e378b31f3bf","gateway":"radosgw","lc":"off","pytest_freeze":"20202734bd43"}}
     ],
@@ -3043,6 +3065,9 @@
     "s3tests.functional.test_s3::test_list_multipart_upload_encoding_echo": [
       {"outcome":"failed","source":"4f4a1b6719e216485fd385f6b81170080f23f30b","ceph_version":"20.2.4","recorded":"2026-10-27T23:18:29Z","runs":2,"unstable":false,"meta":{"deselect":"94d276f54f1c","gateway":"radosgw","lc":"off","pytest_freeze":"83c73bf65850"}},
       {"outcome":"failed","source":"5018895083e1b46905afe412bfa91bd2f0f4f6e9","ceph_version":"20.2.4","recorded":"2026-11-11T00:03:52Z","runs":2,"unstable":false,"meta":{"deselect":"81d0d5265464","gateway":"radosgw","lc":"off","pytest_freeze":"f1f5b2da6f99"}}
+    ],
+    "s3tests.functional.test_s3::test_list_multipart_upload_initiator_bucket_owner_owned": [
+      {"outcome":"failed","source":"ac4bb587ca688f229889755d9a532c818f8d514e","ceph_version":"20.2.4","recorded":"2026-12-25T00:22:42Z","runs":2,"unstable":false,"meta":{"deselect":"8e378b31f3bf","gateway":"radosgw","lc":"off","pytest_freeze":"20202734bd43"}}
     ],
     "s3tests.functional.test_s3::test_list_multipart_upload_owner": [
       {"outcome":"passed","source":"f6f2529dd9efccf7710c8a2b561e5a2ab9d48bd3","ceph_version":"20.2.4","recorded":"2026-10-12T17:07:25Z","runs":2,"unstable":false,"meta":{"deselect":"999e22cc41a0","gateway":"radosgw","pytest_freeze":"c53be7f8edea"}},
@@ -4077,6 +4102,15 @@
     ],
     "s3tests.functional.test_s3::test_put_bucket_encryption_unknown_algorithm_refused": [
       {"outcome":"failed","source":"b62c60b643108cec950d7e0c76c3aaa041510a90","ceph_version":"20.2.4","recorded":"2026-12-24T15:41:10Z","runs":2,"unstable":false,"meta":{"deselect":"8e378b31f3bf","gateway":"radosgw","lc":"off","pytest_freeze":"20202734bd43"}}
+    ],
+    "s3tests.functional.test_s3::test_put_bucket_ownership_bucket_owner_enforced": [
+      {"outcome":"failed","source":"ac4bb587ca688f229889755d9a532c818f8d514e","ceph_version":"20.2.4","recorded":"2026-12-25T00:22:42Z","runs":2,"unstable":false,"meta":{"deselect":"8e378b31f3bf","gateway":"radosgw","lc":"off","pytest_freeze":"20202734bd43"}}
+    ],
+    "s3tests.functional.test_s3::test_put_bucket_ownership_bucket_owner_preferred": [
+      {"outcome":"failed","source":"ac4bb587ca688f229889755d9a532c818f8d514e","ceph_version":"20.2.4","recorded":"2026-12-25T00:22:42Z","runs":2,"unstable":false,"meta":{"deselect":"8e378b31f3bf","gateway":"radosgw","lc":"off","pytest_freeze":"20202734bd43"}}
+    ],
+    "s3tests.functional.test_s3::test_put_bucket_ownership_object_writer": [
+      {"outcome":"failed","source":"ac4bb587ca688f229889755d9a532c818f8d514e","ceph_version":"20.2.4","recorded":"2026-12-25T00:22:42Z","runs":2,"unstable":false,"meta":{"deselect":"8e378b31f3bf","gateway":"radosgw","lc":"off","pytest_freeze":"20202734bd43"}}
     ],
     "s3tests.functional.test_s3::test_put_bucket_tagging_repeated_key": [
       {"outcome":"failed","source":"9e8536710f6698eef7202f537b3823cc5f46fa07","ceph_version":"20.2.4","recorded":"2026-11-29T00:05:25Z","runs":2,"unstable":false,"meta":{"deselect":"8b0f11d9d849","gateway":"radosgw","lc":"off","pytest_freeze":"20202734bd43"}}
