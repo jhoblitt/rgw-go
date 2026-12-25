@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -22,7 +24,9 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // unlinkedWorld is an upload of k in a versioned bucket over a partWorld,
@@ -35,6 +39,8 @@ type unlinkedWorld struct {
 	mOID string
 	// parts is what the next completion names.
 	parts []op.CompletePart
+	// made is the instance radosgw gave each version that a spec names.
+	made map[string]string
 }
 
 const sharedPart = 5 << 20
@@ -51,7 +57,7 @@ func newUnlinkedWorld(ctx context.Context, rel denc.Release, stop string) *unlin
 // sent.
 func newUnlinkedWorldOf(ctx context.Context, rel denc.Release, stop string, before func(*unlinkedWorld)) *unlinkedWorld {
 	GinkgoHelper()
-	w := &unlinkedWorld{partWorld: newPartWorld(ctx, rel, nil), rel: rel}
+	w := &unlinkedWorld{partWorld: newPartWorld(ctx, rel, nil), rel: rel, made: map[string]string{}}
 	w.rec.Info.Flags |= meta.BucketVersioned
 	Expect(w.s.PutBucketInfo(ctx, w.rec)).To(Succeed())
 	if stop == "bucket_link_olh" {
@@ -60,8 +66,8 @@ func newUnlinkedWorldOf(ctx context.Context, rel denc.Release, stop string, befo
 	w.start(ctx)
 	before(w)
 
-	gateway, ac := w.gateway(ctx)
-	ac.set(onFirst(stop, failWith(syscall.ETIMEDOUT)))
+	gateway, tap := w.gateway(ctx)
+	tap.On(cephtap.Calls(stop)).Refuse(cephtap.ETIMEDOUT)
 	gateway.SetRandForTest(fixedRand(strings.Repeat("V", 64)))
 	u := *w.up
 	u.Key.Instance = "v1"
@@ -73,51 +79,39 @@ func newUnlinkedWorldOf(ctx context.Context, rel denc.Release, stop string, befo
 	return w
 }
 
+// id is the instance of the version a spec names instance.
+func (w *unlinkedWorld) id(instance string) string { return cmp.Or(w.made[instance], instance) }
+
 func (w *unlinkedWorld) headOID(instance string) string {
 	if instance == "" {
 		return w.rec.Info.Bucket.Marker + "_k"
 	}
-	return w.rec.Info.Bucket.Marker + "__:" + instance + "_k"
+	return w.rec.Info.Bucket.Marker + "__:" + w.id(instance) + "_k"
 }
 
-func (w *unlinkedWorld) head(instance string) *fakerados.Object {
+func (w *unlinkedWorld) head(instance string) *cephstate.Object {
 	return w.c.Object(testDataPool, "", w.headOID(instance))
 }
 
 func (w *unlinkedWorld) entry(instance string) (rgwcls.DirEntry, bool) {
-	return w.c.InstanceEntry(rookIndexPool, "", indexShardOID(w.rec, "k"), rgwcls.ObjKey{Name: "k", Instance: instance})
+	return w.c.InstanceEntry(rookIndexPool, "", indexShardOID(w.rec, "k"), rgwcls.ObjKey{Name: "k", Instance: w.id(instance)})
 }
 
-// asRadosgw takes off the meta object what tells rgw-go of the earlier
-// completion, the record and the lock's xattr, so that a completion writes a
-// head as a radosgw's does. restore puts the record back.
-func (w *unlinkedWorld) asRadosgw() (restore func()) {
-	attrs := func() map[string][]byte { return w.c.Object(extraPoolName, "", w.mOID).Xattrs }
-	saved := maps.Clone(attrs())
-	maps.DeleteFunc(saved, func(k string, _ []byte) bool { return !strings.HasPrefix(k, "user.rgw.mp_completion_") })
-	w.dropRecord(w.up)
-	delete(attrs(), "lock.RGWCompleteMultipart")
-	return func() {
-		w.dropRecord(w.up)
-		maps.Copy(attrs(), saved)
-	}
-}
-
-// radosgwCompletes completes the upload as the version instance, answered 200,
-// the meta object's removal failing.
+// radosgwCompletes has a radosgw complete the upload as the version that the
+// spec names instance, and die before it removes the meta object.
 func (w *unlinkedWorld) radosgwCompletes(ctx context.Context, instance string) {
 	GinkgoHelper()
-	restore, u, writes := w.asRadosgw(), *w.up, 0
-	u.Key.Instance = instance
-	w.c.BeforeWrite(extraPoolName, "", w.mOID, func(*fakerados.Object) {
-		if writes++; writes == 3 { // the lock, the record, the removal
-			w.c.FailNextWrite(extraPoolName, "", w.mOID, syscall.EIO)
-		}
-	})
-	Expect(w.complete(ctx, &u, w.parts...)).To(Succeed())
-	w.c.BeforeWrite(extraPoolName, "", w.mOID, nil)
-	restore()
+	w.made[instance] = w.radosgw(ctx).completesAndDies(ctx, w.up, w.parts...)
 	w.later(time.Hour)
+}
+
+// radosgwStalls has a radosgw complete the upload as the version that the spec
+// names instance, and returns with it held before it writes the head.
+func (w *unlinkedWorld) radosgwStalls(ctx context.Context, instance string) *stall {
+	GinkgoHelper()
+	s := w.radosgw(ctx).stalls(ctx, w.up, w.parts...)
+	w.made[instance] = s.instance
+	return s
 }
 
 // whole expects the version instance to have every object its manifest names,
@@ -126,7 +120,7 @@ func (w *unlinkedWorld) whole(ctx context.Context, instance string) {
 	GinkgoHelper()
 	w.later(3 * time.Hour)
 	w.collect(ctx)
-	st, err := w.s.StatObject(ctx, w.rec, meta.ObjKey{Name: "k", Instance: cmp.Or(instance, meta.NullInstance)})
+	st, err := w.s.StatObject(ctx, w.rec, meta.ObjKey{Name: "k", Instance: cmp.Or(w.id(instance), meta.NullInstance)})
 	Expect(err).NotTo(HaveOccurred())
 	Expect(st.Exists).To(BeTrue())
 	Expect(slices.Collect(maps.Keys(w.c.Objects(testDataPool, "")))).To(ContainElements(w.stripes(ctx, instance)), "the objects %q names", instance)
@@ -135,7 +129,7 @@ func (w *unlinkedWorld) whole(ctx context.Context, instance string) {
 // stripes is the objects the version instance's manifest names.
 func (w *unlinkedWorld) stripes(ctx context.Context, instance string) []string {
 	GinkgoHelper()
-	st, err := w.s.StatObject(ctx, w.rec, meta.ObjKey{Name: "k", Instance: cmp.Or(instance, meta.NullInstance)})
+	st, err := w.s.StatObject(ctx, w.rec, meta.ObjKey{Name: "k", Instance: cmp.Or(w.id(instance), meta.NullInstance)})
 	Expect(err).NotTo(HaveOccurred())
 	stripes, err := st.Manifest.Stripes()
 	Expect(err).NotTo(HaveOccurred())
@@ -188,10 +182,7 @@ func (w *unlinkedWorld) reshard(ctx context.Context) (stale *op.Upload) {
 	next.Info.Layout.Current.Gen++
 	seedShards(w.c, &next)
 	for i := range max(next.Info.Layout.Current.Layout.Normal.NumShards, 1) {
-		from := w.c.Object(rookIndexPool, "", w.rec.Info.IndexShardOID(w.rec.Info.Layout.Current, i))
-		to := w.c.Object(rookIndexPool, "", next.Info.IndexShardOID(next.Info.Layout.Current, i))
-		maps.Copy(to.Omap, from.Omap)
-		to.OmapHdr = slices.Clone(from.OmapHdr)
+		w.c.CopyShard(rookIndexPool, "", w.rec.Info.IndexShardOID(w.rec.Info.Layout.Current, i), next.Info.IndexShardOID(next.Info.Layout.Current, i))
 	}
 	Expect(w.s.PutBucketInfo(ctx, &next)).To(Succeed())
 	up := *w.up
@@ -209,28 +200,17 @@ func (w *unlinkedWorld) dataLeft(ctx context.Context) []string {
 	return slices.DeleteFunc(w.state().data, func(oid string) bool { return oid == w.headOID("") || oid == w.headOID("base") })
 }
 
-// gateway is another store over the world's cluster, whose write ops ac may
-// hold.
-func (w *unlinkedWorld) gateway(ctx context.Context) (*driver.Store, *aroundCluster) {
+// gateway is another store over the world's site, with a client of its own. The
+// spec picks what it sends from the Tap; a pick of w.c's takes none of it.
+func (w *unlinkedWorld) gateway(ctx context.Context) (*driver.Store, *cephtap.Tap) {
 	GinkgoHelper()
-	ac := &aroundCluster{Cluster: w.c}
-	s, err := driver.Open(ctx, ac, conf(nil), driver.Options{Release: &w.rel})
-	Expect(err).NotTo(HaveOccurred())
-	driver.SetClock(s, w.clock.Now)
+	s, tap := w.own(ctx, nil)
 	s.SetHoldWaitForTest(time.Microsecond)
-	DeferCleanup(func() { settle(s); driver.WaitQuotaRefreshesForTest(s) })
-	return s, ac
+	return s, tap
 }
 
-// cancels matches the write op that cancels the index op tag.
-func cancels(tag string) func(*radosclient.WriteOp) bool {
-	return func(o *radosclient.WriteOp) bool {
-		return slices.ContainsFunc(o.Steps(), func(st radosclient.Step) bool {
-			x, ok := st.(*radosclient.ExecStep)
-			return ok && x.Method == "bucket_complete_op" && rgwcls.DecodeCompleteOp(denc.NewDecoder(x.In)).Tag == tag
-		})
-	}
-}
+// requests matches the reads and the writes of objects.
+var requests = cephtap.Is(cephtap.KindRead, cephtap.KindWrite)
 
 // start starts the upload and sends its two parts.
 func (w *unlinkedWorld) start(ctx context.Context) {
@@ -242,28 +222,30 @@ func (w *unlinkedWorld) start(ctx context.Context) {
 }
 
 // abortStopped aborts the upload on a gateway that stops at its k-th write,
-// whatever it answers, and reports how many it tried. Two hours then pass.
+// whatever it answers, and reports how many it tried, k at most. Two hours
+// then pass.
 func (w *unlinkedWorld) abortStopped(ctx context.Context, k int) int {
 	GinkgoHelper()
-	s, ac := w.gateway(ctx)
-	var writes atomic.Int64
-	ac.set(func(_ *radosclient.WriteOp, send sendFunc) (uint64, error) {
-		if writes.Add(1) >= int64(k) {
-			return failWith(syscall.EIO)(send)
-		}
-		return send()
-	})
+	s, tap := w.gateway(ctx)
+	failed := tap.On(cephtap.Writes).Skip(k - 1).Every().MayTakeNone().Refuse(cephtap.EIO)
 	_ = s.Abort(ctx, w.up) //nolint:errcheck // the caller judges what it left
 	settle(s)
 	driver.WaitQuotaRefreshesForTest(s)
 	w.later(2 * time.Hour)
-	return int(writes.Load())
+	return min(k-1+failed.Hits(), k)
 }
 
-var _ = Describe("an abort of an upload whose recorded version was never linked", func() {
+// cancels matches the write op that cancels the index op tag.
+func cancels(tag string) cephtap.Match {
+	return cephtap.Step(func(x *radosclient.ExecStep) bool {
+		return x.Method == "bucket_complete_op" && rgwcls.DecodeCompleteOp(denc.NewDecoder(x.In)).Tag == tag
+	})
+}
+
+var _ = Describe("an abort of an upload whose recorded version was never linked", cephtest.CheckCluster, func() {
 	const old, young = 121 * time.Second, 120 * time.Second
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Describe(fmt.Sprintf("on %v", rel), func() {
+		Describe(fmt.Sprintf("on %v", rel), cephtest.On(rel), func() {
 			for _, stop := range []string{"bucket_link_olh", "bucket_complete_op"} {
 				It("keeps the version a radosgw completed the same parts into, v1 stopping at "+stop, func(ctx SpecContext) {
 					w := newUnlinkedWorld(ctx, rel, stop)
@@ -304,33 +286,27 @@ var _ = Describe("an abort of an upload whose recorded version was never linked"
 			for _, repeated := range []bool{false, true} {
 				It(fmt.Sprintf("keeps the parts of a version prepared and not written, v1 already removed: %v", repeated), func(ctx SpecContext) {
 					w := newUnlinkedWorld(ctx, rel, "bucket_link_olh")
-					named, restore, aborted := w.stripes(ctx, "v1"), w.asRadosgw(), false
-					w.c.BeforeWrite(testDataPool, "", w.headOID("v2"), func(*fakerados.Object) {
-						w.c.BeforeWrite(testDataPool, "", w.headOID("v2"), nil)
-						restore()
-						delete(w.c.Object(extraPoolName, "", w.mOID).Xattrs, "lock.RGWCompleteMultipart") // its lock lapsed
-						if repeated {
-							writes := 0
-							w.c.BeforeWrite(extraPoolName, "", w.mOID, func(*fakerados.Object) {
-								if writes++; writes == 3 { // the lock, its assertion, the removal
-									w.c.BeforeWrite(extraPoolName, "", w.mOID, nil)
-									w.c.FailNextWrite(extraPoolName, "", w.mOID, syscall.EIO)
-								}
-							})
-							Expect(w.s.Abort(ctx, w.up)).NotTo(Succeed())
-							w.unlinkedGone()
-						}
-						Expect(w.s.Abort(ctx, w.up)).To(Succeed(), "no version stands")
+					named := w.stripes(ctx, "v1")
+					v2 := w.radosgwStalls(ctx, "v2")
+					// its lock lapsed
+					w.dropAttrs(w.mOID, uploadLock)
+					if repeated {
+						writes := 0
+						w.c.BeforeWrite(extraPoolName, "", w.mOID, func(*cephstate.Object) {
+							if writes++; writes == 3 { // the lock, its assertion, the removal
+								w.c.BeforeWrite(extraPoolName, "", w.mOID, nil)
+								w.c.FailNextWrite(extraPoolName, "", w.mOID, syscall.EIO)
+							}
+						})
+						Expect(w.s.Abort(ctx, w.up)).NotTo(Succeed())
 						w.unlinkedGone()
-						Expect(w.c.Object(extraPoolName, "", w.mOID)).To(BeNil())
-						aborted = true
-					})
-					u := *w.up
-					u.Key.Instance = "v2"
-					// It finds its upload gone and removes its head, and no part.
-					Expect(w.complete(ctx, &u, w.parts...)).To(MatchError(op.ErrCompletionInProgress))
-					Expect(aborted).To(BeTrue())
+					}
+					Expect(w.s.Abort(ctx, w.up)).To(Succeed(), "no version stands")
+					w.unlinkedGone()
+					Expect(w.c.Object(extraPoolName, "", w.mOID)).To(BeNil())
 					Expect(w.dataLeft(ctx)).To(ContainElements(named), "the parts v2 was to name")
+					Expect(v2.ends(ctx)).To(Succeed(), "a radosgw does not look at its lock again")
+					w.whole(ctx, "v2")
 				})
 			}
 
@@ -359,20 +335,19 @@ var _ = Describe("an abort of an upload whose recorded version was never linked"
 			It("reads the index entries of its key before the head of another version", func(ctx SpecContext) {
 				w := newUnlinkedWorld(ctx, rel, "bucket_link_olh")
 				w.putOver(ctx, "v0")
-				s, ac := w.gateway(ctx)
+				s, tap := w.gateway(ctx)
 				var mu sync.Mutex
 				var reads []string
-				ac.setReadOID(func(oid string) error {
+				tap.Before(func(_ context.Context, o cephtap.Op) {
 					mu.Lock()
 					defer mu.Unlock()
-					switch oid {
+					switch o.OID {
 					case w.headOID("v0"):
 						reads = append(reads, "head")
 					case indexShardOID(w.rec, "k"):
 						reads = append(reads, "index")
 					}
-					return nil
-				})
+				}, cephtap.Reads)
 				Expect(s.Abort(ctx, w.up)).To(Succeed())
 				settle(s)
 				first := slices.Index(reads, "head")
@@ -403,7 +378,7 @@ var _ = Describe("an abort of an upload whose recorded version was never linked"
 				w.resend(ctx, 2, 100)
 				w.radosgwCompletes(ctx, "v2")
 				// The part's record is again the one v1 was completed from.
-				w.c.Object(extraPoolName, "", w.mOID).Omap["part.00000002"] = second
+				w.c.Edit(extraPoolName, "", w.mOID, func(o *cephstate.Object) { o.Omap["part.00000002"] = second })
 				settle(w.s)
 				queued := chainOIDs(allGCEntries(w.c)) // by v2's completion, every earlier upload of its parts
 				Expect(w.s.Abort(ctx, w.up)).To(MatchError(op.ErrNoSuchUpload))
@@ -569,7 +544,7 @@ var _ = Describe("an abort of an upload whose recorded version was never linked"
 						en, ok := w.entry("crash")
 						Expect(ok).To(BeTrue())
 						change(&en)
-						w.c.Object(rookIndexPool, "", indexShardOID(w.rec, "k")).Omap[rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k", Instance: "crash"}, false)] = encodeAt(en, rel)
+						w.c.PutEntry(rookIndexPool, "", indexShardOID(w.rec, "k"), rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k", Instance: "crash"}, false), en)
 						w.later(old)
 						kept(ctx)
 						Expect(entries("crash")).To(BeTrue())
@@ -578,7 +553,7 @@ var _ = Describe("an abort of an upload whose recorded version was never linked"
 				It("keeps the parts beside an old op on a version with a head, its entry not completed", func(ctx SpecContext) {
 					w.putOver(ctx, "v0")
 					w.putOver(ctx, "v3")
-					delete(w.c.Object(rookIndexPool, "", indexShardOID(w.rec, "k")).Omap, rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k", Instance: "v0"}, false))
+					w.c.RemoveEntry(rookIndexPool, "", indexShardOID(w.rec, "k"), rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k", Instance: "v0"}, false))
 					w.prepared(ctx, "v0", "tx-1", rgwcls.OpAdd)
 					w.later(old)
 					kept(ctx)
@@ -597,11 +572,8 @@ var _ = Describe("an abort of an upload whose recorded version was never linked"
 				It("keeps the parts when the entry changes under the end of its op", func(ctx SpecContext) {
 					w.prepared(ctx, "crash", "tx-1", rgwcls.OpAdd)
 					w.later(old)
-					s, ac := w.gateway(ctx)
-					ac.set(onFirstMatching(cancels("tx-1"), func(send sendFunc) (uint64, error) {
-						w.prepared(ctx, "crash", "tx-2", rgwcls.OpAdd)
-						return send()
-					}))
+					s, tap := w.gateway(ctx)
+					tap.On(cancels("tx-1")).Before(func(context.Context, cephtap.Op) { w.prepared(ctx, "crash", "tx-2", rgwcls.OpAdd) }).Send()
 					Expect(s.Abort(ctx, w.up)).To(Succeed())
 					settle(s)
 					Expect(w.dataLeft(ctx)).To(ContainElement(HaveSuffix(w.up.ID + ".1")))
@@ -610,22 +582,15 @@ var _ = Describe("an abort of an upload whose recorded version was never linked"
 					w.prepared(ctx, "crash", "tx-1", rgwcls.OpAdd)
 					w.prepared(ctx, "crash", "tx-2", rgwcls.OpAdd)
 					w.later(old)
-					s, ac := w.gateway(ctx)
-					ac.set(onFirstMatching(cancels("tx-1"), func(send sendFunc) (uint64, error) {
-						ver, err := send()
-						w.prepared(ctx, "crash", "tx-3", rgwcls.OpAdd)
-						return ver, err
-					}))
+					s, tap := w.gateway(ctx)
+					tap.On(cancels("tx-1")).After(func(context.Context, cephtap.Op) { w.prepared(ctx, "crash", "tx-3", rgwcls.OpAdd) }).Send()
 					Expect(s.Abort(ctx, w.up)).To(Succeed())
 					settle(s)
 					Expect(w.dataLeft(ctx)).To(ContainElement(HaveSuffix(w.up.ID + ".1")))
 				})
 				It("takes the tag timeout of the shard's header", func(ctx SpecContext) {
 					w.prepared(ctx, "crash", "tx-1", rgwcls.OpAdd)
-					o := w.c.Object(rookIndexPool, "", indexShardOID(w.rec, "k"))
-					h := rgwcls.DecodeDirHeader(denc.NewDecoder(o.OmapHdr))
-					h.TagTimeout = 600
-					o.OmapHdr = encode(h)
+					w.c.Apply(rookIndexPool, "", indexShardOID(w.rec, "k"), func(o *radosclient.WriteOp, r denc.Release) { rgwcls.BucketSetTagTimeout(o, 600, r) })
 					w.later(10 * time.Minute)
 					kept(ctx)
 				})
@@ -657,8 +622,8 @@ var _ = Describe("an abort of an upload whose recorded version was never linked"
 				It("answers the error of a cancel that fails, with the upload whole", func(ctx SpecContext) {
 					w.prepared(ctx, "crash", "tx-1", rgwcls.OpAdd)
 					w.later(old)
-					s, ac := w.gateway(ctx)
-					ac.set(onFirstMatching(cancels("tx-1"), failWith(syscall.EIO)))
+					s, tap := w.gateway(ctx)
+					tap.On(cancels("tx-1")).Refuse(cephtap.EIO)
 					Expect(s.Abort(ctx, w.up)).NotTo(Succeed())
 					settle(s)
 					Expect(w.dataLeft(ctx)).To(ContainElement(HaveSuffix(w.up.ID + ".1")))
@@ -672,41 +637,32 @@ var _ = Describe("an abort of an upload whose recorded version was never linked"
 			// timeout, and goes on once the abort is done.
 			It("ends a completion that stalled past its lock, which then links no version over the freed parts", func(ctx SpecContext) {
 				w := newUnlinkedWorld(ctx, rel, "bucket_link_olh")
-				restore, aborted := w.asRadosgw(), false
-				w.c.BeforeWrite(testDataPool, "", w.headOID("v2"), func(*fakerados.Object) {
-					w.c.BeforeWrite(testDataPool, "", w.headOID("v2"), nil)
-					restore()
-					w.later(11 * time.Minute)
-					en, ok := w.entry("v2")
-					Expect(ok).To(BeTrue())
-					Expect(en.PendingMap).To(HaveLen(1))
-					Expect(w.s.Abort(ctx, w.up)).To(Succeed())
-					aborted = true
-				})
-				u := *w.up
-				u.Key.Instance = "v2"
-				err := w.complete(ctx, &u, w.parts...)
-				Expect(aborted).To(BeTrue())
-				Expect(err).To(HaveOccurred(), "it is not acknowledged")
-				_, ok := w.entry("v2")
+				v2 := w.radosgwStalls(ctx, "v2")
+				w.later(11 * time.Minute)
+				en, ok := w.entry("v2")
+				Expect(ok).To(BeTrue())
+				Expect(en.PendingMap).To(HaveLen(1))
+				Expect(w.s.Abort(ctx, w.up)).To(Succeed())
+				Expect(v2.ends(ctx)).To(HaveOccurred(), "it is not acknowledged")
+				_, ok = w.entry("v2")
 				Expect(ok).To(BeFalse())
 				Expect(w.dataLeft(ctx)).NotTo(ContainElement(ContainSubstring(w.up.ID)))
 				st, err := w.s.StatObject(ctx, w.rec, meta.ObjKey{Name: "k"})
 				Expect(err).NotTo(HaveOccurred())
 				Expect(st.Key.Instance).To(Equal("base"))
-				Expect(w.send(ctx, http.MethodGet, "/plain?versions", "").Body.String()).NotTo(ContainSubstring("v2"))
+				Expect(w.send(ctx, http.MethodGet, "/plain?versions", "").Body.String()).NotTo(ContainSubstring(w.id("v2")))
 			})
 
 			// v1 is the key's first version, its link timed out: no link of the key
 			// landed, so its index has no OLH entry.
-			firstVersion := func(ctx context.Context, link func(send sendFunc) (uint64, error)) *unlinkedWorld {
+			firstVersion := func(ctx context.Context, link func(p cephtap.Pick)) *unlinkedWorld {
 				GinkgoHelper()
-				w := &unlinkedWorld{partWorld: newPartWorld(ctx, rel, nil), rel: rel}
+				w := &unlinkedWorld{partWorld: newPartWorld(ctx, rel, nil), rel: rel, made: map[string]string{}}
 				w.rec.Info.Flags |= meta.BucketVersioned
 				Expect(w.s.PutBucketInfo(ctx, w.rec)).To(Succeed())
 				w.start(ctx)
-				s, ac := w.gateway(ctx)
-				ac.set(onFirst("bucket_link_olh", link))
+				s, tap := w.gateway(ctx)
+				link(tap.On(cephtap.Calls("bucket_link_olh")))
 				u := *w.up
 				u.Key.Instance = "v1"
 				Expect(s.Complete(ctx, &u, w.parts)).Error().To(MatchError(op.ErrRequestTimedOut))
@@ -716,7 +672,7 @@ var _ = Describe("an abort of an upload whose recorded version was never linked"
 				return w
 			}
 			It("frees everything when v1 is the first version of its key, once its link's modification expired", func(ctx SpecContext) {
-				w := firstVersion(ctx, failWith(syscall.ETIMEDOUT))
+				w := firstVersion(ctx, func(p cephtap.Pick) { p.Refuse(cephtap.ETIMEDOUT) })
 				w.later(59 * time.Minute)
 				Expect(w.s.Abort(ctx, w.up)).To(MatchError(op.ErrInternalError), "the link may still land")
 				Expect(w.head("v1")).NotTo(BeNil())
@@ -729,75 +685,62 @@ var _ = Describe("an abort of an upload whose recorded version was never linked"
 			})
 			It("changes nothing while the key's OLH entry is not its head's", func(ctx SpecContext) {
 				w := newUnlinkedWorld(ctx, rel, "bucket_link_olh")
-				w.c.Object(testDataPool, "", w.headOID("")).Xattrs[meta.AttrOLHIDTag] = []byte("another")
+				w.c.Edit(testDataPool, "", w.headOID(""), func(o *cephstate.Object) { o.Xattrs[meta.AttrOLHIDTag] = []byte("another") })
 				Expect(w.s.Abort(ctx, w.up)).To(MatchError(op.ErrInternalError))
 				Expect(w.head("v1")).NotTo(BeNil())
 				Expect(w.c.Object(extraPoolName, "", w.mOID)).NotTo(BeNil())
 			})
 			It("keeps an upload whose first version's OLH entry cannot be read", func(ctx SpecContext) {
-				w := firstVersion(ctx, failWith(syscall.ETIMEDOUT))
+				w := firstVersion(ctx, func(p cephtap.Pick) { p.Refuse(cephtap.ETIMEDOUT) })
 				w.later(2 * time.Hour)
-				s, ac := w.gateway(ctx)
-				log := false
-				ac.setBeforeRead(func(o *radosclient.ReadOp) {
-					if log {
-						ac.setBeforeRead(nil)
-						w.c.FailNextRead(rookIndexPool, "", indexShardOID(w.rec, "k"), syscall.EIO)
-					}
-					log = callsMethod(o.Steps(), "bucket_read_olh_log")
-				})
+				s, tap := w.gateway(ctx)
+				tap.On(cephtap.Reads, cephtap.Calls("bucket_read_olh_log")).After(func(context.Context, cephtap.Op) {
+					tap.On(cephtap.Reads, w.c.At(rookIndexPool, "", indexShardOID(w.rec, "k"))).Refuse(cephtap.EIO)
+				}).Send()
 				Expect(s.Abort(ctx, w.up)).NotTo(Succeed())
 				Expect(w.head("v1")).NotTo(BeNil())
 				Expect(w.c.Object(extraPoolName, "", w.mOID)).NotTo(BeNil())
 			})
 			// The timed out link lands before each op of the abort in turn.
-			It("links or removes the first version of a key whose link lands late", func(ctx SpecContext) {
-				ends := map[bool]int{}
-				for k := int64(1); ; k++ {
-					var late sendFunc
-					w := firstVersion(ctx, func(send sendFunc) (uint64, error) {
-						late = send
-						return failWith(syscall.ETIMEDOUT)(send)
-					})
-					w.later(2 * time.Hour)
-					s, ac := w.gateway(ctx)
-					var (
-						ops  atomic.Int64
-						once sync.Once
-						lerr error
-					)
-					land := func() { once.Do(func() { _, lerr = late() }) }
-					ac.setBeforeRead(func(*radosclient.ReadOp) {
-						if ops.Add(1) == k {
-							land()
+			for _, turn := range turns(8) {
+				It("links or removes the first version of a key whose link lands late"+turn.name, func(ctx SpecContext) {
+					ends := map[bool]int{}
+					for k := int64(turn.first); ; k += int64(turn.step) {
+						var late *cephtap.Late
+						w := firstVersion(ctx, func(p cephtap.Pick) { late = p.SendLate() })
+						w.later(2 * time.Hour)
+						s, tap := w.gateway(ctx)
+						var (
+							ops  atomic.Int64
+							once sync.Once
+							lerr error
+						)
+						land := func() { once.Do(func() { _, lerr = late.Send(ctx) }) }
+						tap.Before(func(context.Context, cephtap.Op) {
+							if ops.Add(1) == k {
+								land()
+							}
+						}, requests)
+						_ = s.Abort(ctx, w.up) //nolint:errcheck // whatever it answers, the version is whole or gone
+						settle(s)
+						driver.WaitQuotaRefreshesForTest(s)
+						tried := ops.Load()
+						land()
+						ends[lerr == nil]++
+						if lerr == nil {
+							w.whole(ctx, "v1")
+						} else {
+							Expect(lerr).To(MatchError(radosclient.ErrNotFound), "op %d", k)
+							w.unlinkedGone()
 						}
-					})
-					ac.set(func(_ *radosclient.WriteOp, send sendFunc) (uint64, error) {
-						if ops.Add(1) == k {
-							land()
+						Expect(strings.Contains(w.send(ctx, http.MethodGet, "/plain?versions", "").Body.String(), "<VersionId>v1<")).To(Equal(lerr == nil), "op %d", k)
+						if tried < k {
+							break
 						}
-						return send()
-					})
-					_ = s.Abort(ctx, w.up) //nolint:errcheck // whatever it answers, the version is whole or gone
-					settle(s)
-					driver.WaitQuotaRefreshesForTest(s)
-					tried := ops.Load()
-					land()
-					ends[lerr == nil]++
-					if lerr == nil {
-						w.whole(ctx, "v1")
-					} else {
-						Expect(lerr).To(MatchError(radosclient.ErrNotFound), "op %d", k)
-						w.unlinkedGone()
 					}
-					Expect(strings.Contains(w.send(ctx, http.MethodGet, "/plain?versions", "").Body.String(), "<VersionId>v1<")).To(Equal(lerr == nil), "op %d", k)
-					if tried < k {
-						break
-					}
-				}
-				Expect(ends[true]).To(BeNumerically(">", 5))
-				Expect(ends[false]).To(BeNumerically(">", 2))
-			})
+					Expect(ends).To(HaveLen(2), "both ends")
+				})
+			}
 
 			// A write of the key that pauses between its index prepare and its head
 			// write until an abort of the upload has ended its op.
@@ -805,27 +748,22 @@ var _ = Describe("an abort of an upload whose recorded version was never linked"
 				var (
 					w      *unlinkedWorld
 					s      *driver.Store
-					ac     *aroundCluster
+					tap    *cephtap.Tap
 					key    meta.ObjKey
 					put    op.PutParams
-					paused func(during func()) func(*radosclient.WriteOp, sendFunc) (uint64, error)
+					paused func(during func())
 				)
 				BeforeEach(func(ctx SpecContext) {
 					key = meta.ObjKey{Name: "k", Instance: "live"}
 					put = op.PutParams{Attrs: attrsWithACL(aliceOwner), Size: 1}
 					w = newUnlinkedWorld(ctx, rel, "bucket_link_olh")
-					s, ac = w.gateway(ctx)
-					paused = func(during func()) func(*radosclient.WriteOp, sendFunc) (uint64, error) {
-						return onFirstMatching(func(o *radosclient.WriteOp) bool {
-							return slices.ContainsFunc(o.Steps(), func(st radosclient.Step) bool {
-								x, ok := st.(*radosclient.SetXattrStep)
-								return ok && x.Name == meta.AttrIDTag
-							})
-						}, func(send sendFunc) (uint64, error) {
-							driver.WaitQuotaRefreshesForTest(s)
-							during()
-							return send()
-						})
+					s, tap = w.gateway(ctx)
+					paused = func(during func()) {
+						tap.On(cephtap.Writes, cephtap.Step(func(x *radosclient.SetXattrStep) bool { return x.Name == meta.AttrIDTag })).
+							Before(func(context.Context, cephtap.Op) {
+								driver.WaitQuotaRefreshesForTest(s)
+								during()
+							}).Send()
 					}
 				})
 				aborted := func(ctx context.Context) func() {
@@ -842,8 +780,29 @@ var _ = Describe("an abort of an upload whose recorded version was never linked"
 					_, ok := w.entry("live")
 					Expect(ok).To(BeFalse())
 				}
+				// invalid has Ceph answer EINVAL to the write's index completion,
+				// as it does to one whose tag is not on the entry: the tag is off
+				// it as the completion arrives, and on it again when the gateway
+				// hears. then runs with the answer on its way.
+				invalid := func(then func()) {
+					oid, name := indexShardOID(w.rec, "k"), rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k", Instance: "live"}, false)
+					var pending rgwcls.DirEntry
+					tap.On(cephtap.Calls("bucket_complete_op")).Before(func(context.Context, cephtap.Op) {
+						var ok bool
+						pending, ok = w.c.Entry(rookIndexPool, "", oid, name)
+						Expect(ok).To(BeTrue())
+						Expect(pending.PendingMap).To(HaveLen(1))
+						ended := pending
+						ended.PendingMap = nil
+						w.c.PutEntry(rookIndexPool, "", oid, name, ended)
+					}).After(func(_ context.Context, o cephtap.Op) {
+						Expect(o.Err).To(MatchError(radosclient.ErrInvalid))
+						w.c.PutEntry(rookIndexPool, "", oid, name, pending)
+						then()
+					}).Send()
+				}
 				It("answers a PutObject 503 SlowDown, and the same request again succeeds", func(ctx SpecContext) {
-					ac.set(paused(aborted(ctx)))
+					paused(aborted(ctx))
 					_, err := s.PutObject(ctx, w.rec, key, strings.NewReader("x"), put)
 					refused(err)
 					_, err = s.PutObject(ctx, w.rec, key, strings.NewReader("x"), put)
@@ -852,7 +811,7 @@ var _ = Describe("an abort of an upload whose recorded version was never linked"
 				It("answers a CopyObject so", func(ctx SpecContext) {
 					src, err := w.s.StatObject(ctx, w.rec, meta.ObjKey{Name: "k", Instance: "base"})
 					Expect(err).NotTo(HaveOccurred())
-					ac.set(paused(aborted(ctx)))
+					paused(aborted(ctx))
 					_, err = s.CopyObject(ctx, src, w.rec, key, op.CopyParams{Attrs: attrsWithACL(aliceOwner)})
 					refused(err)
 					_, err = s.CopyObject(ctx, src, w.rec, key, op.CopyParams{Attrs: attrsWithACL(aliceOwner)})
@@ -863,21 +822,20 @@ var _ = Describe("an abort of an upload whose recorded version was never linked"
 					etag := w.put(ctx, &u, 1, 100)
 					settle(w.s)
 					u.Key.Instance = "live"
-					ac.set(paused(aborted(ctx)))
+					paused(aborted(ctx))
 					_, err := s.Complete(ctx, &u, []op.CompletePart{{Number: 1, ETag: etag}})
 					refused(err)
 				})
 				It("keeps the answer of an index completion refused for another cause", func(ctx SpecContext) {
-					ac.set(onFirst("bucket_complete_op", failWith(syscall.EINVAL)))
+					invalid(func() {})
 					_, err := s.PutObject(ctx, w.rec, key, strings.NewReader("x"), put)
 					settle(s)
 					Expect(err).To(MatchError(op.ErrInvalidArgument), "the same request again would meet it again")
 				})
 				It("answers 500 when it cannot tell the cause", func(ctx SpecContext) {
-					ac.set(onFirst("bucket_complete_op", func(send sendFunc) (uint64, error) {
-						w.c.FailNextRead(rookIndexPool, "", indexShardOID(w.rec, "k"), syscall.ETIMEDOUT)
-						return failWith(syscall.EINVAL)(send)
-					}))
+					invalid(func() {
+						tap.On(cephtap.Reads, w.c.At(rookIndexPool, "", indexShardOID(w.rec, "k"))).Refuse(cephtap.ETIMEDOUT)
+					})
 					_, err := s.PutObject(ctx, w.rec, key, strings.NewReader("x"), put)
 					settle(s)
 					Expect(err).To(MatchError(op.ErrInternalError))
@@ -892,141 +850,121 @@ var _ = Describe("an abort of an upload whose recorded version was never linked"
 				how   string
 				pause time.Duration
 			}{{"within the tag timeout", time.Minute}, {"past it", 11 * time.Minute}} {
-				It("keeps the parts or ends the op of a version whose head lands at any point of the abort, its op "+stalled.how, func(ctx SpecContext) {
-					ends := map[bool]int{}
-					for k := int64(1); ; k++ {
-						w := newUnlinkedWorld(ctx, rel, "bucket_link_olh")
-						named, restore := w.stripes(ctx, "v1"), w.asRadosgw()
-						late, _ := w.gateway(ctx)
-						paused, resume, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
-						w.c.BeforeWrite(testDataPool, "", w.headOID("v2"), func(*fakerados.Object) {
-							w.c.BeforeWrite(testDataPool, "", w.headOID("v2"), nil)
-							close(paused)
-							<-resume
-						})
-						v2, parts := *w.up, w.parts
-						v2.Key.Instance = "v2"
-						go func() {
-							_, err := late.Complete(ctx, &v2, parts)
-							done <- err
-						}()
-						Eventually(ctx, paused).Should(BeClosed())
-						restore()
-						delete(w.c.Object(extraPoolName, "", w.mOID).Xattrs, "lock.RGWCompleteMultipart") // broken, or lapsed
-						driver.WaitQuotaRefreshesForTest(late)
-						w.clock.Advance(stalled.pause)
+				for _, turn := range turns(10) {
+					It("keeps the parts or ends the op of a version whose head lands at any point of the abort, its op "+stalled.how+turn.name, func(ctx SpecContext) {
+						ends := map[bool]int{}
+						for k := int64(turn.first); ; k += int64(turn.step) {
+							w := newUnlinkedWorld(ctx, rel, "bucket_link_olh")
+							named := w.stripes(ctx, "v1")
+							v2 := w.radosgwStalls(ctx, "v2")
+							// broken, or lapsed
+							w.dropAttrs(w.mOID, uploadLock)
+							w.passes(stalled.pause)
 
-						s, ac := w.gateway(ctx)
-						var (
-							ops  atomic.Int64
-							once sync.Once
-							err2 error
-						)
-						goOn := func() { once.Do(func() { close(resume); err2 = <-done }) }
-						ac.setBeforeRead(func(*radosclient.ReadOp) {
-							if ops.Add(1) == k {
-								goOn()
+							s, tap := w.gateway(ctx)
+							var ops atomic.Int64
+							tap.Before(func(ctx context.Context, _ cephtap.Op) {
+								if ops.Add(1) == k {
+									_ = v2.ends(ctx) //nolint:errcheck // whatever it answers, the op or the parts stand
+								}
+							}, requests)
+							_ = s.Abort(ctx, w.up) //nolint:errcheck // whatever it answers, the op or the parts stand
+							settle(s)
+							tried := ops.Load()
+							answer := v2.ends(ctx)
+							en, _ := w.entry("v2")
+							left := w.dataLeft(ctx)
+							kept := !slices.ContainsFunc(named, func(oid string) bool { return !slices.Contains(left, oid) })
+							Expect(kept || len(en.PendingMap) == 0).To(BeTrue(), "op %d: parts freed under a version's op", k)
+							if answer == nil {
+								w.whole(ctx, "v2")
 							}
-						})
-						ac.set(func(_ *radosclient.WriteOp, send sendFunc) (uint64, error) {
-							if ops.Add(1) == k {
-								goOn()
+							ends[kept]++
+							if tried < k {
+								break
 							}
-							return send()
-						})
-						_ = s.Abort(ctx, w.up) //nolint:errcheck // whatever it answers, the op or the parts stand
-						settle(s)
-						tried := ops.Load()
-						goOn()
-						settle(late)
-						Expect(err2).To(HaveOccurred(), "its upload is gone, or another's")
-						en, _ := w.entry("v2")
-						left := w.dataLeft(ctx)
-						kept := !slices.ContainsFunc(named, func(oid string) bool { return !slices.Contains(left, oid) })
-						Expect(kept || len(en.PendingMap) == 0).To(BeTrue(), "op %d: parts freed under a version's op", k)
-						ends[kept]++
-						if tried < k {
-							break
 						}
-					}
-					Expect(ends[true]).To(BeNumerically(">", 5))
-					if stalled.pause > old {
-						Expect(ends[false]).To(BeNumerically(">", 5))
-					} else {
-						Expect(ends[false]).To(BeZero())
-					}
-				})
+						Expect(ends[true]).NotTo(BeZero())
+						if stalled.pause > old {
+							Expect(ends[false]).NotTo(BeZero())
+						} else {
+							Expect(ends[false]).To(BeZero())
+						}
+					})
+				}
 			}
 
-			It("leaves every version and the upload whole wherever it stops, and an abort repeated then ends", func(ctx SpecContext) {
-				for k := 1; ; k++ {
-					w := newUnlinkedWorld(ctx, rel, "bucket_link_olh")
-					w.radosgwCompletes(ctx, "v2")
-					tried := w.abortStopped(ctx, k)
-					w.whole(ctx, "v2")
-					Expect(w.s.Abort(ctx, w.up)).To(MatchError(op.ErrNoSuchUpload), "write %d", k)
-					w.unlinkedGone()
-					w.whole(ctx, "v2")
-					if tried < k {
-						Expect(k).To(BeNumerically(">", 4))
-						return
-					}
-				}
-			})
-			It("ends an upload after one abort stopped before the head's removal and the next one after its prepare", func(ctx SpecContext) {
-				w := newUnlinkedWorld(ctx, rel, "bucket_link_olh")
-				stops := func(match func(*radosclient.WriteOp) bool, sent bool) {
-					s, ac := w.gateway(ctx)
-					stopped := false
-					ac.set(func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
-						if stopped {
-							return failWith(syscall.EIO)(send)
-						}
-						if stopped = match(o); stopped && !sent {
-							return failWith(syscall.EIO)(send)
-						}
-						return send()
-					})
-					Expect(s.Abort(ctx, w.up)).NotTo(Succeed())
-					settle(s)
-					Expect(stopped).To(BeTrue())
-					w.later(2 * time.Hour)
-				}
-				stops(func(o *radosclient.WriteOp) bool { return callsMethod(o.Steps(), "obj_remove") }, false)
-				Expect(w.head("v1")).NotTo(BeNil())
-				_, ok := w.entry("v1")
-				Expect(ok).To(BeFalse())
-				stops(func(o *radosclient.WriteOp) bool { return callsMethod(o.Steps(), "bucket_prepare_op") }, true)
-				Expect(w.s.Abort(ctx, w.up)).To(Succeed())
-				w.unlinkedGone()
-				Expect(w.dataLeft(ctx)).To(BeEmpty())
-			})
-			It("leaves an upload a radosgw can complete wherever it stops, and frees all when repeated", func(ctx SpecContext) {
-				for k := 1; ; k++ {
-					w := newUnlinkedWorld(ctx, rel, "bucket_link_olh")
-					tried := w.abortStopped(ctx, k)
-					stands := w.c.Object(extraPoolName, "", w.mOID) != nil
-					if stands {
+			for _, turn := range turns(3) {
+				It("leaves every version and the upload whole wherever it stops, and an abort repeated then ends"+turn.name, func(ctx SpecContext) {
+					for k := turn.first; ; k += turn.step {
+						w := newUnlinkedWorld(ctx, rel, "bucket_link_olh")
 						w.radosgwCompletes(ctx, "v2")
+						tried := w.abortStopped(ctx, k)
 						w.whole(ctx, "v2")
 						Expect(w.s.Abort(ctx, w.up)).To(MatchError(op.ErrNoSuchUpload), "write %d", k)
 						w.unlinkedGone()
 						w.whole(ctx, "v2")
-
-						w = newUnlinkedWorld(ctx, rel, "bucket_link_olh")
-						w.abortStopped(ctx, k)
-						Expect(w.s.Abort(ctx, w.up)).To(Succeed(), "write %d", k)
-						w.unlinkedGone()
-						Expect(w.dataLeft(ctx)).To(BeEmpty(), "write %d", k)
+						if tried < k {
+							Expect(k).To(BeNumerically(">", 4))
+							return
+						}
 					}
-					if tried < k {
-						Expect(stands).To(BeFalse())
-						Expect(w.dataLeft(ctx)).To(BeEmpty())
-						Expect(k).To(BeNumerically(">", 6))
-						return
+				})
+			}
+			It("ends an upload after one abort stopped before the head's removal and the next one after its prepare", func(ctx SpecContext) {
+				w := newUnlinkedWorld(ctx, rel, "bucket_link_olh")
+				stops := func(method string, sent bool) {
+					s, tap := w.gateway(ctx)
+					var stopped atomic.Bool
+					stop := func(context.Context, cephtap.Op) { stopped.Store(true) }
+					if sent {
+						tap.After(stop, cephtap.Writes, cephtap.Calls(method))
+					} else {
+						tap.Before(stop, cephtap.Writes, cephtap.Calls(method))
 					}
+					tap.On(cephtap.Writes, func(cephtap.Op) bool { return stopped.Load() }).Every().Refuse(cephtap.EIO)
+					Expect(s.Abort(ctx, w.up)).NotTo(Succeed())
+					settle(s)
+					Expect(stopped.Load()).To(BeTrue())
+					w.later(2 * time.Hour)
 				}
+				stops("obj_remove", false)
+				Expect(w.head("v1")).NotTo(BeNil())
+				_, ok := w.entry("v1")
+				Expect(ok).To(BeFalse())
+				stops("bucket_prepare_op", true)
+				Expect(w.s.Abort(ctx, w.up)).To(Succeed())
+				w.unlinkedGone()
+				Expect(w.dataLeft(ctx)).To(BeEmpty())
 			})
+			for _, turn := range turns(6) {
+				It("leaves an upload a radosgw can complete wherever it stops, and frees all when repeated"+turn.name, func(ctx SpecContext) {
+					for k := turn.first; ; k += turn.step {
+						w := newUnlinkedWorld(ctx, rel, "bucket_link_olh")
+						tried := w.abortStopped(ctx, k)
+						stands := w.c.Object(extraPoolName, "", w.mOID) != nil
+						if stands {
+							w.radosgwCompletes(ctx, "v2")
+							w.whole(ctx, "v2")
+							Expect(w.s.Abort(ctx, w.up)).To(MatchError(op.ErrNoSuchUpload), "write %d", k)
+							w.unlinkedGone()
+							w.whole(ctx, "v2")
+
+							w = newUnlinkedWorld(ctx, rel, "bucket_link_olh")
+							w.abortStopped(ctx, k)
+							Expect(w.s.Abort(ctx, w.up)).To(Succeed(), "write %d", k)
+							w.unlinkedGone()
+							Expect(w.dataLeft(ctx)).To(BeEmpty(), "write %d", k)
+						}
+						if tried < k {
+							Expect(stands).To(BeFalse())
+							Expect(w.dataLeft(ctx)).To(BeEmpty())
+							Expect(k).To(BeNumerically(">", 6))
+							return
+						}
+					}
+				})
+			}
 		})
 	}
 })
