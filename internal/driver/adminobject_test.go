@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -10,25 +12,26 @@ import (
 	. "github.com/onsi/gomega"
 
 	rgwcls "github.com/jhoblitt/rgw-go/internal/cls/rgw"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("RemoveObjectAdmin over the RADOS store", func() {
+var _ = Describe("RemoveObjectAdmin over the RADOS store", cephtest.CheckCluster, func() {
 	const zgID = "zg-ceph-objectstore"
 	var (
-		c   *fakerados.Cluster
+		c   *site
 		s   *driver.Store
 		rec *op.BucketRecord
 	)
 	headOID := func() string { return rec.Info.Bucket.Marker + "_k" }
 	// dataObjects is the data pool's objects named under the bucket's
 	// marker: the head of k and its tail stripes.
-	dataObjects := func() map[string]*fakerados.Object {
-		out := map[string]*fakerados.Object{}
+	dataObjects := func() map[string]*cephstate.Object {
+		out := map[string]*cephstate.Object{}
 		for oid, o := range c.Objects(testDataPool, "") {
 			if strings.HasPrefix(oid, rec.Info.Bucket.Marker+"_") {
 				out[oid] = o
@@ -37,10 +40,9 @@ var _ = Describe("RemoveObjectAdmin over the RADOS store", func() {
 		return out
 	}
 	BeforeEach(func(ctx SpecContext) {
-		c = newPutCluster()
-		s = openPutStore(ctx, c, denc.Squid, map[string]string{"rgw_cache_enabled": "false"},
+		c = newPutSite(ctx)
+		s = openPutStore(ctx, c, cephlink.Release(), map[string]string{"rgw_cache_enabled": "false"},
 			time.Date(2026, 10, 12, 12, 0, 0, 0, time.UTC))
-		DeferCleanup(s.Close)
 		var err error
 		rec, err = s.CreateBucket(ctx, op.CreateBucketParams{
 			Name: "b", Owner: initiator, Zonegroup: zgID,
@@ -97,9 +99,10 @@ var _ = Describe("RemoveObjectAdmin over the RADOS store", func() {
 		func(ctx SpecContext, flags uint32, suspended, held bool) {
 			cur := versioned(ctx, flags)
 			if held {
-				head := c.Object(testDataPool, "", headOID())
-				head.Xattrs[meta.AttrObjectRetention] = encode(meta.ObjectRetention{Mode: "COMPLIANCE", RetainUntil: time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)})
-				head.Xattrs[meta.AttrObjectLegalHold] = encode(meta.ObjectLegalHold{Status: "ON"})
+				c.Edit(testDataPool, "", headOID(), func(head *cephstate.Object) {
+					head.Xattrs[meta.AttrObjectRetention] = encode(meta.ObjectRetention{Mode: "COMPLIANCE", RetainUntil: time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)})
+					head.Xattrs[meta.AttrObjectLegalHold] = encode(meta.ObjectLegalHold{Status: "ON"})
+				})
 			}
 			before := dataObjects()
 

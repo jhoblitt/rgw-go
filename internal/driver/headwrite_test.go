@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -17,19 +19,21 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("the head write's cancel", func() {
+var _ = Describe("the head write's cancel", cephtest.CheckCluster, func() {
 	var (
-		c     *fakerados.Cluster
+		c     *site
 		s     *driver.Store
 		rec   *op.BucketRecord
 		shard string
 	)
 	BeforeEach(func(ctx SpecContext) {
-		c = newPutCluster()
-		s = openPutStore(ctx, c, denc.Squid, nil, time.Now())
+		c = newPutSite(ctx)
+		s = openPutStore(ctx, c, cephlink.Release(), nil, time.Now())
 		rec = testBucket(putBucketID, 11)
 		seedShards(c, rec)
 		shard = indexShardOID(rec, "k")
@@ -69,15 +73,15 @@ var _ = Describe("the head write's cancel", func() {
 	)
 })
 
-var _ = Describe("the head write's guard", func() {
+var _ = Describe("the head write's guard", cephtest.CheckCluster, func() {
 	var (
-		c       *fakerados.Cluster
+		c       *site
 		rec     *op.BucketRecord
 		key     meta.ObjKey
 		headOID string
 	)
 	BeforeEach(func(ctx SpecContext) {
-		c = newPutCluster()
+		c = newPutSite(ctx)
 		rec = testBucket(putBucketID, 11)
 		seedShards(c, rec)
 		seedRecordInstance(c, rec)
@@ -90,7 +94,7 @@ var _ = Describe("the head write's guard", func() {
 		GinkgoHelper()
 		_, err := s.PutObject(ctx, rec, key, bytes.NewReader(bytes.Repeat([]byte("o"), 6<<20)), op.PutParams{Size: 6 << 20, Tag: "old"})
 		Expect(err).NotTo(HaveOccurred())
-		delete(c.Object(testDataPool, "", headOID).Xattrs, meta.AttrIDTag)
+		c.Edit(testDataPool, "", headOID, func(o *cephstate.Object) { delete(o.Xattrs, meta.AttrIDTag) })
 	}
 
 	DescribeTable("checks the conditions of a head whose tag radosgw would fake, without the guard",
@@ -105,13 +109,14 @@ var _ = Describe("the head write's guard", func() {
 			_, err = s.PutObject(ctx, rec, key, strings.NewReader("new"), op.PutParams{Size: 3, Tag: "new", IfMatch: "*"})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(c.LastWrite(testDataPool, "", headOID).Steps()[0]).To(Equal(&radosclient.CreateStep{Exclusive: false}), "a fake tag is never compared")
+			settle(s)
 		},
-		Entry("on Squid, which v20.2.4's check governs too (docs/differences.md)", denc.Squid),
-		Entry("on Tentacle", denc.Tentacle),
+		Entry("on Squid, which v20.2.4's check governs too (docs/differences.md)", cephtest.On(denc.Squid), denc.Squid),
+		Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 	)
 
-	// The fake bucket index refuses a versioned key, so the guard is driven
-	// directly over a tagged head as read.
+	// The guard is driven directly, over a tagged head as read, since an
+	// unversioned bucket's index refuses an instance.
 	DescribeTable("compares the write tag of a key with no instance, never of an instance",
 		func(ctx SpecContext, rel denc.Release, k meta.ObjKey, want []radosclient.Step) {
 			s := openPutStore(ctx, c, rel, nil, time.Now())
@@ -120,15 +125,15 @@ var _ = Describe("the head write's guard", func() {
 			Expect(s.GuardHeadForTest(w, driver.HeadWriteForTest{Key: k}, st)).To(Succeed())
 			Expect(w.Steps()).To(Equal(want))
 		},
-		Entry("a key with no instance on Squid", denc.Squid, meta.ObjKey{Name: "k"},
+		Entry("a key with no instance on Squid", cephtest.On(denc.Squid), denc.Squid, meta.ObjKey{Name: "k"},
 			[]radosclient.Step{&radosclient.CmpXattrStep{Name: meta.AttrIDTag, Op: radosclient.CmpEQ, Value: []byte("old\x00")}}),
-		Entry("a key with no instance on Tentacle", denc.Tentacle, meta.ObjKey{Name: "k"},
+		Entry("a key with no instance on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, meta.ObjKey{Name: "k"},
 			[]radosclient.Step{&radosclient.CmpXattrStep{Name: meta.AttrIDTag, Op: radosclient.CmpEQ, Value: []byte("old\x00")}}),
-		Entry("a versioned instance on Squid", denc.Squid, meta.ObjKey{Name: "k", Instance: "v1"}, []radosclient.Step(nil)),
-		Entry("a versioned instance on Tentacle", denc.Tentacle, meta.ObjKey{Name: "k", Instance: "v1"}, []radosclient.Step(nil)),
-		Entry("the null instance, whose head is the plain key's, on Squid", denc.Squid,
+		Entry("a versioned instance on Squid", cephtest.On(denc.Squid), denc.Squid, meta.ObjKey{Name: "k", Instance: "v1"}, []radosclient.Step(nil)),
+		Entry("a versioned instance on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, meta.ObjKey{Name: "k", Instance: "v1"}, []radosclient.Step(nil)),
+		Entry("the null instance, whose head is the plain key's, on Squid", cephtest.On(denc.Squid), denc.Squid,
 			meta.ObjKey{Name: "k", Instance: meta.NullInstance}, []radosclient.Step(nil)),
-		Entry("the null instance, whose head is the plain key's, on Tentacle", denc.Tentacle,
+		Entry("the null instance, whose head is the plain key's, on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle,
 			meta.ObjKey{Name: "k", Instance: meta.NullInstance}, []radosclient.Step(nil)),
 	)
 
@@ -139,23 +144,24 @@ var _ = Describe("the head write's guard", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(c.LastWrite(testDataPool, "", headOID).Steps()[0]).To(Equal(&radosclient.CreateStep{Exclusive: true}),
 				"no cmpxattr for If-None-Match: *, the exclusive create guards")
+			settle(s)
 		},
-		Entry("on Squid", denc.Squid),
-		Entry("on Tentacle", denc.Tentacle),
+		Entry("on Squid", cephtest.On(denc.Squid), denc.Squid),
+		Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 	)
 })
 
-var _ = Describe("the head write's placement, atomicity, category and index knobs", func() {
+var _ = Describe("the head write's placement, atomicity, category and index knobs", cephtest.CheckCluster, func() {
 	const metaHeadOID = putBucketID + "__multipart_m.2~id.meta"
 	var (
-		c       *fakerados.Cluster
+		c       *site
 		s       *driver.Store
 		rec     *op.BucketRecord
 		metaKey meta.ObjKey
 	)
 	BeforeEach(func(ctx SpecContext) {
-		c = newPutCluster()
-		s = openPutStore(ctx, c, denc.Squid, nil, time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC))
+		c = newPutSite(ctx)
+		s = openPutStore(ctx, c, cephlink.Release(), nil, time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC))
 		rec = testBucket(putBucketID, 11)
 		seedShards(c, rec)
 		seedRecordInstance(c, rec)
@@ -195,12 +201,14 @@ var _ = Describe("the head write's placement, atomicity, category and index knob
 
 	It("resets an existing object without consulting it when the write is non-atomic", func(ctx SpecContext) {
 		c.Put(extraPoolName, "", metaHeadOID, []byte("old"))
-		old := c.Object(extraPoolName, "", metaHeadOID)
-		old.Xattrs[meta.AttrIDTag] = []byte("tag\x00")
-		old.Omap["part.00000001"] = []byte("p")
+		c.Edit(extraPoolName, "", metaHeadOID, func(old *cephstate.Object) {
+			old.Xattrs[meta.AttrIDTag] = []byte("tag\x00")
+			old.Omap["part.00000001"] = []byte("p")
+		})
 		c.ResetCounters()
 		_, err := s.WriteMetaForTest(ctx, rec, nonAtomic(ctx, []byte("new")), s.NewIndexOpForTest(rec, metaKey, ""))
 		Expect(err).NotTo(HaveOccurred())
+		settle(s)
 		Expect(c.Reads(extraPoolName, "", metaHeadOID)).To(BeZero(),
 			"no head read: write_meta's only pass assumes no entry, so get_state caches a missing state (rgw_rados.cc:3147, :3429-3436)")
 		Expect(c.Writes(extraPoolName, "", metaHeadOID)).To(Equal(1))
@@ -274,19 +282,20 @@ var _ = Describe("the head write's placement, atomicity, category and index knob
 		}, s.NewIndexOpForTest(rec, meta.ObjKey{Name: "k"}, "tag"))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(driver.CachedBucketStatsForTest(s, rec)).To(Equal(op.Stats{NumObjects: 1}), "update_stats(owner, bucket, 1, 0, orig_size), rgw_rados.cc:3359-3362")
+		settle(s)
 	})
 })
 
-var _ = Describe("the head write's alloc hint", func() {
+var _ = Describe("the head write's alloc hint", cephtest.CheckCluster, func() {
 	var (
-		c   *fakerados.Cluster
+		c   *site
 		s   *driver.Store
 		rec *op.BucketRecord
 		key meta.ObjKey
 	)
 	BeforeEach(func(ctx SpecContext) {
-		c = newPutCluster()
-		s = openPutStore(ctx, c, denc.Squid, nil, time.Now())
+		c = newPutSite(ctx)
+		s = openPutStore(ctx, c, cephlink.Release(), nil, time.Now())
 		rec = testBucket(putBucketID, 11)
 		seedShards(c, rec)
 		seedRecordInstance(c, rec)
@@ -299,6 +308,7 @@ var _ = Describe("the head write's alloc hint", func() {
 			Size: uint64(len(data)), AccountedSize: uint64(len(data)), Incompressible: incompressible,
 		}, s.NewIndexOpForTest(rec, key, "tag"))
 		Expect(err).NotTo(HaveOccurred())
+		settle(s)
 		return c.LastWrite(testDataPool, "", putBucketID+"_k").Steps()
 	}
 

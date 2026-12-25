@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -19,24 +21,57 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("planPut", func() {
+// panicCluster is a cluster whose client panics at a write of the object oid.
+type panicCluster struct {
+	radosclient.Cluster
+	oid string
+}
+
+func (c panicCluster) Pool(ctx context.Context, pool, namespace string) (radosclient.Pool, error) {
+	p, err := c.Cluster.Pool(ctx, pool, namespace)
+	if err != nil {
+		return nil, err
+	}
+	return panicPool{Pool: p, oid: c.oid}, nil
+}
+
+type panicPool struct {
+	radosclient.Pool
+	oid string
+}
+
+func (p panicPool) WithLocator(loc string) radosclient.Pool {
+	return panicPool{Pool: p.Pool.WithLocator(loc), oid: p.oid}
+}
+
+func (p panicPool) Write(ctx context.Context, oid string, w *radosclient.WriteOp, flags radosclient.OpFlags) (uint64, error) {
+	if oid == p.oid {
+		panic("boom")
+	}
+	return p.Pool.Write(ctx, oid, w, flags)
+}
+
+var _ = Describe("planPut", cephtest.CheckCluster, func() {
 	var (
-		c   *fakerados.Cluster
+		c   *site
 		s   *driver.Store
 		rec *op.BucketRecord
 		key meta.ObjKey
 	)
 	BeforeEach(func(ctx SpecContext) {
-		c = newPutCluster()
-		s = openPutStore(ctx, c, denc.Squid, nil, time.Now())
+		c = newPutSite(ctx)
+		s = openPutStore(ctx, c, cephlink.Release(), nil, time.Now())
 		rec = testBucket(putBucketID, 11)
 		key = meta.ObjKey{Name: "k"}
 	})
@@ -47,15 +82,15 @@ var _ = Describe("planPut", func() {
 		Expect(l.MaxHead).To(BeEquivalentTo(4 << 20))
 		Expect(l.Chunk).To(BeEquivalentTo(4 << 20))
 		Expect(l.Stripe).To(BeEquivalentTo(4 << 20))
-		Expect(l.HeadPool.Name()).To(Equal(testDataPool))
-		Expect(l.TailPool.Name()).To(Equal(testDataPool))
+		Expect(poolOf(l.HeadPool)).To(Equal(c.Place(testDataPool, "")))
+		Expect(poolOf(l.TailPool)).To(Equal(c.Place(testDataPool, "")))
 		Expect(l.TailRule).To(Equal(meta.PlacementRule{Name: "default-placement"}), "inherit_from the bucket rule")
 	})
 	It("keeps the head empty when the storage class lives in another pool", func(ctx SpecContext) {
 		l, err := s.PlanPutForTest(ctx, rec, key, "COLD")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(l.MaxHead).To(BeZero(), "rgw_putobj_processor.cc:292-301")
-		Expect(l.TailPool.Name()).To(Equal(coldPool))
+		Expect(poolOf(l.TailPool)).To(Equal(c.Place(coldPool, "")))
 		Expect(l.TailRule).To(Equal(meta.PlacementRule{Name: "default-placement", StorageClass: "COLD"}))
 	})
 	It("keeps the head empty when the placement keeps no data inline", func(ctx SpecContext) {
@@ -64,7 +99,7 @@ var _ = Describe("planPut", func() {
 			pi.InlineData = false
 			z.PlacementPools["default-placement"] = pi
 		})
-		s = openPutStore(ctx, c, denc.Squid, nil, time.Now())
+		s = openPutStore(ctx, c, cephlink.Release(), nil, time.Now())
 		l, err := s.PlanPutForTest(ctx, rec, key, "")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(l.MaxHead).To(BeZero(), "rgw_putobj_processor.cc:304-310")
@@ -76,66 +111,34 @@ var _ = Describe("planPut", func() {
 			pi.InlineData = false
 			z.PlacementPools["default-placement"] = pi
 		})
-		s = openPutStore(ctx, c, denc.Squid, nil, time.Now())
+		s = openPutStore(ctx, c, cephlink.Release(), nil, time.Now())
 		rec.Info.PlacementRule = meta.PlacementRule{}
 		l, err := s.PlanPutForTest(ctx, rec, key, "")
 		Expect(err).NotTo(HaveOccurred())
-		Expect(l.HeadPool.Name()).To(Equal(testDataPool), "the zonegroup's default placement holds the data")
+		Expect(poolOf(l.HeadPool)).To(Equal(c.Place(testDataPool, "")), "the zonegroup's default placement holds the data")
 		Expect(l.MaxHead).To(BeEquivalentTo(4<<20), "get_placement(\"\") fails, which inlines")
-	})
-	DescribeTable("aligns the chunk and stripe to the pool's alignment, as get_max_aligned_size does",
-		func(ctx SpecContext, alignment, chunk, stripe uint64) {
-			c.SetRequiredAlignment(testDataPool, alignment)
-			l, err := s.PlanPutForTest(ctx, rec, key, "")
-			Expect(err).NotTo(HaveOccurred())
-			Expect([]uint64{l.Chunk, l.Stripe, l.MaxHead}).To(Equal([]uint64{chunk, stripe, chunk}))
-		},
-		Entry("rounded down to a multiple", uint64(3<<20), uint64(3<<20), uint64(3<<20)),
-		Entry("raised to an alignment above the size", uint64(8<<20), uint64(8<<20), uint64(8<<20)),
-		Entry("kept by no alignment", uint64(0), uint64(4<<20), uint64(4<<20)),
-	)
-	It("aligns a tail in another pool's chunk to that pool and its stripe to the head pool's alignment", func(ctx SpecContext) {
-		c.SetRequiredAlignment(coldPool, 3<<20)
-		l, err := s.PlanPutForTest(ctx, rec, key, "COLD")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(l.Chunk).To(BeEquivalentTo(3<<20), "rgw_putobj_processor.cc:295")
-		Expect(l.Stripe).To(BeEquivalentTo(4<<20), "rgw_putobj_processor.cc:317 aligns the stripe by the head pool")
-	})
-	It("refuses a PUT whose aligned chunk passes the put window with radosgw's UnknownError", func(ctx SpecContext) {
-		c.SetRequiredAlignment(testDataPool, 32<<20)
-		_, err := s.PlanPutForTest(ctx, rec, key, "")
-		Expect(err).To(MatchError(op.ErrUnknown),
-			"BlockingAioThrottle::get fails a piece above the window with EDEADLK (rgw_aio_throttle.cc:40-42), which no S3 error names")
-	})
-	It("asks the pool for its alignment on every PUT, as radosgw does", func(ctx SpecContext) {
-		_, err := s.PlanPutForTest(ctx, rec, key, "")
-		Expect(err).NotTo(HaveOccurred())
-		c.SetRequiredAlignment(testDataPool, 3<<20)
-		l, err := s.PlanPutForTest(ctx, rec, key, "")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(l.Chunk).To(BeEquivalentTo(3 << 20))
 	})
 	It("fails with UnknownError when no placement gives the bucket a data pool", func(ctx SpecContext) {
 		rec.Info.PlacementRule = meta.PlacementRule{Name: "nope"}
 		editRoot(c, meta.ZoneInfoOID(putZoneID), meta.DecodeZoneParams, func(z *meta.ZoneParams) {
 			z.PlacementPools = map[string]meta.ZonePlacementInfo{}
 		})
-		s = openPutStore(ctx, c, denc.Squid, nil, time.Now())
+		s = openPutStore(ctx, c, cephlink.Release(), nil, time.Now())
 		_, err := s.PlanPutForTest(ctx, rec, key, "")
 		Expect(err).To(MatchError(op.ErrUnknown), "prepare's -EIO, rgw_putobj_processor.cc:276-278")
 	})
 })
 
-var _ = Describe("tailWriter", func() {
+var _ = Describe("tailWriter", cephtest.CheckCluster, func() {
 	var (
-		c   *fakerados.Cluster
+		c   *site
 		s   *driver.Store
 		rec *op.BucketRecord
 		key meta.ObjKey
 	)
 	BeforeEach(func(ctx SpecContext) {
-		c = newPutCluster()
-		s = openPutStore(ctx, c, denc.Squid, nil, time.Now())
+		c = newPutSite(ctx)
+		s = openPutStore(ctx, c, cephlink.Release(), nil, time.Now())
 		rec = testBucket(putBucketID, 11)
 		key = meta.ObjKey{Name: "k"}
 	})
@@ -169,7 +172,7 @@ var _ = Describe("tailWriter", func() {
 	})
 
 	It("hints every tail write of compressed data incompressible", func(ctx SpecContext) {
-		s = openPutStore(ctx, c, denc.Squid, map[string]string{"rgw_max_chunk_size": "1048576"}, time.Now())
+		s = openPutStore(ctx, c, cephlink.Release(), map[string]string{"rgw_max_chunk_size": "1048576"}, time.Now())
 		body := mibPattern(6)
 		tw := writer(ctx)
 		tw.SetIncompressibleForTest()
@@ -188,7 +191,7 @@ var _ = Describe("tailWriter", func() {
 	})
 
 	It("writes a stripe in pieces when the chunk is smaller than the stripe", func(ctx SpecContext) {
-		s = openPutStore(ctx, c, denc.Squid, map[string]string{"rgw_max_chunk_size": "1048576"}, time.Now())
+		s = openPutStore(ctx, c, cephlink.Release(), map[string]string{"rgw_max_chunk_size": "1048576"}, time.Now())
 		body := bytes.Repeat([]byte("abcdefgh"), (6<<20)/8)
 		tw := writer(ctx)
 		head, size, err := tw.Consume(ctx, bytes.NewReader(body), int64(len(body)), md5.New())
@@ -211,11 +214,11 @@ var _ = Describe("tailWriter", func() {
 	})
 
 	It("writes a stripe's pieces one at a time in stream order, while other stripes go on", func(ctx SpecContext) {
-		s = openPutStore(ctx, c, denc.Squid, map[string]string{"rgw_max_chunk_size": "1048576"}, time.Now())
+		s = openPutStore(ctx, c, cephlink.Release(), map[string]string{"rgw_max_chunk_size": "1048576"}, time.Now())
 		body := mibPattern(6)
 		var started atomic.Int32
 		release := make(chan struct{})
-		c.BeforeWrite(testDataPool, "", tailOID(putPrefix, 1), func(*fakerados.Object) {
+		c.BeforeWrite(testDataPool, "", tailOID(putPrefix, 1), func(*cephstate.Object) {
 			if started.Add(1) == 1 {
 				<-release
 			}
@@ -228,10 +231,11 @@ var _ = Describe("tailWriter", func() {
 		}()
 		Eventually(func() int { return c.Writes(testDataPool, "", tailOID(putPrefix, 2)) }).
 			WithTimeout(5*time.Second).WithPolling(time.Millisecond).Should(Equal(1), "stripe _2 is written while _1's first piece is held")
+		Eventually(started.Load).WithTimeout(soon).WithPolling(time.Millisecond).Should(BeEquivalentTo(1))
 		Consistently(started.Load).WithTimeout(100*time.Millisecond).WithPolling(5*time.Millisecond).Should(BeEquivalentTo(1),
 			"RadosWriter::process submits a stripe's pieces in stream order: none starts before the one before it ends")
 		close(release)
-		Eventually(done).WithTimeout(5 * time.Second).Should(Receive(BeNil()))
+		Eventually(done).WithTimeout(soon).Should(Receive(BeNil()))
 		Expect(tw.Drain()).To(Succeed())
 		var offsets []uint64
 		for _, w := range c.WritesTo(testDataPool, "", tailOID(putPrefix, 1)) {
@@ -249,7 +253,7 @@ var _ = Describe("tailWriter", func() {
 	It("keeps every piece of a stripe on one processor, where a newer goroutine runs first", func(ctx SpecContext) {
 		prev := runtime.GOMAXPROCS(1)
 		DeferCleanup(func() { runtime.GOMAXPROCS(prev) })
-		s = openPutStore(ctx, c, denc.Squid, map[string]string{"rgw_max_chunk_size": "1048576"}, time.Now())
+		s = openPutStore(ctx, c, cephlink.Release(), map[string]string{"rgw_max_chunk_size": "1048576"}, time.Now())
 		body := mibPattern(4)
 		tw := writer(ctx)
 		_, size, err := tw.Consume(ctx, bytes.NewReader(body), int64(len(body)), md5.New())
@@ -260,11 +264,11 @@ var _ = Describe("tailWriter", func() {
 	})
 
 	It("keeps at most the put window in flight", func(ctx SpecContext) {
-		s = openPutStore(ctx, c, denc.Squid, map[string]string{"rgw_put_obj_min_window_size": "8388608"}, time.Now())
+		s = openPutStore(ctx, c, cephlink.Release(), map[string]string{"rgw_put_obj_min_window_size": "8388608"}, time.Now())
 		var started atomic.Int32
 		release := make(chan struct{})
 		for n := 1; n <= 4; n++ {
-			c.BeforeWrite(testDataPool, "", tailOID(putPrefix, n), func(*fakerados.Object) {
+			c.BeforeWrite(testDataPool, "", tailOID(putPrefix, n), func(*cephstate.Object) {
 				started.Add(1)
 				<-release
 			})
@@ -276,24 +280,26 @@ var _ = Describe("tailWriter", func() {
 			_, _, err := tw.Consume(ctx, bytes.NewReader(body), int64(len(body)), md5.New())
 			done <- err
 		}()
-		Eventually(started.Load).WithTimeout(5 * time.Second).WithPolling(time.Millisecond).Should(BeEquivalentTo(2))
+		Eventually(started.Load).WithTimeout(soon).WithPolling(time.Millisecond).Should(BeEquivalentTo(2))
 		Consistently(started.Load).WithTimeout(100*time.Millisecond).WithPolling(5*time.Millisecond).Should(BeEquivalentTo(2),
 			"two 4 MiB writes fill an 8 MiB window")
 		close(release)
-		Eventually(done).WithTimeout(5 * time.Second).Should(Receive(BeNil()))
+		Eventually(done).WithTimeout(soon).Should(Receive(BeNil()))
 		Expect(tw.Drain()).To(Succeed())
 		Expect(started.Load()).To(BeEquivalentTo(4))
 	})
 
 	DescribeTable("holds no more than the window and one chunk of tail buffers while the writes are slow, however long the body",
 		func(ctx SpecContext, chunk uint64, started int32, stop int64) {
-			s = openPutStore(ctx, c, denc.Squid, map[string]string{"rgw_max_chunk_size": strconv.FormatUint(chunk, 10)}, time.Now())
+			s = openPutStore(ctx, c, cephlink.Release(), map[string]string{"rgw_max_chunk_size": strconv.FormatUint(chunk, 10)}, time.Now())
 			release := make(chan struct{})
 			unblock := sync.OnceFunc(func() { close(release) })
 			DeferCleanup(unblock)
 			var held atomic.Int32
-			for n := 1; n <= 32; n++ {
-				c.BeforeWrite(testDataPool, "", tailOID(putPrefix, n), func(*fakerados.Object) {
+			// 64 MiB is a head and as many whole stripes as the rest fills.
+			tails := int((64<<20 - chunk + 4<<20 - 1) >> 22)
+			for n := 1; n <= tails; n++ {
+				c.BeforeWrite(testDataPool, "", tailOID(putPrefix, n), func(*cephstate.Object) {
 					held.Add(1)
 					<-release
 				})
@@ -380,7 +386,7 @@ var _ = Describe("tailWriter", func() {
 		release := make(chan struct{})
 		entered := make(chan struct{})
 		enter := sync.OnceFunc(func() { close(entered) })
-		c.BeforeWrite(testDataPool, "", tailOID(putPrefix, 1), func(*fakerados.Object) {
+		c.BeforeWrite(testDataPool, "", tailOID(putPrefix, 1), func(*cephstate.Object) {
 			enter()
 			<-release
 		})
@@ -391,23 +397,26 @@ var _ = Describe("tailWriter", func() {
 			_, _, err := tw.Consume(reqCtx, body, 12<<20, md5.New())
 			done <- err
 		}()
-		Eventually(entered).WithTimeout(5 * time.Second).Should(BeClosed())
+		Eventually(entered).WithTimeout(soon).Should(BeClosed())
 		cancel()
-		Eventually(done).WithTimeout(5 * time.Second).Should(Receive(MatchError(context.Canceled)))
+		Eventually(done).WithTimeout(soon).Should(Receive(MatchError(context.Canceled)))
 		close(release)
-		Eventually(func() *fakerados.Object { return c.Object(testDataPool, "", tailOID(putPrefix, 1)) }).
+		Eventually(func() *cephstate.Object { return c.Object(testDataPool, "", tailOID(putPrefix, 1)) }).
 			WithTimeout(5*time.Second).WithPolling(time.Millisecond).ShouldNot(BeNil(), "the write in flight lands under the driver's lifetime")
 		tw.Discard()
 		Expect(c.Object(testDataPool, "", tailOID(putPrefix, 1))).To(BeNil())
 	})
 
 	It("reports a failed tail write no later than drain, as process_completed and drain do", func(ctx SpecContext) {
+		// The connection that closes is the gateway's own.
+		g := c.gateway(ctx, nil)
 		closed := make(chan error, 1)
-		shut := sync.OnceFunc(func() { closed <- c.Close() })
-		c.BeforeWrite(testDataPool, "", tailOID(putPrefix, 1), func(*fakerados.Object) { shut() })
-		tw := writer(ctx)
+		g.Tap.On(cephtap.Writes, cephtap.In(c.Place(testDataPool, ""))).
+			Before(func(context.Context, cephtap.Op) { closed <- g.Tap.Direct.Close() }).Send()
+		tw, err := g.NewTailWriterForTest(ctx, rec, key, "")
+		Expect(err).NotTo(HaveOccurred())
 		body := bytes.Repeat([]byte("f"), 10<<20)
-		_, _, err := tw.Consume(ctx, bytes.NewReader(body), int64(len(body)), md5.New())
+		_, _, err = tw.Consume(ctx, bytes.NewReader(body), int64(len(body)), md5.New())
 		if err == nil {
 			err = tw.Drain()
 		}
@@ -417,23 +426,26 @@ var _ = Describe("tailWriter", func() {
 	})
 
 	It("refuses to plan a PUT whose tail pool does not open", func(ctx SpecContext) {
-		c.FailPool(coldPool)
+		editRoot(c, meta.ZoneInfoOID(putZoneID), meta.DecodeZoneParams, func(z *meta.ZoneParams) {
+			z.PlacementPools["default-placement"].StorageClasses["COLD"] = meta.ZoneStorageClass{DataPool: new(cephsite.NoPool)}
+		})
+		s = openPutStore(ctx, c, cephlink.Release(), nil, time.Now())
 		_, err := s.NewTailWriterForTest(ctx, rec, key, "COLD")
-		Expect(err).To(MatchError(ContainSubstring(coldPool)))
+		Expect(err).To(MatchError(ContainSubstring(cephsite.NoPool.Name)))
 	})
 })
 
-var _ = Describe("part writer", func() {
+var _ = Describe("part writer", cephtest.CheckCluster, func() {
 	const prefix = "k.2~id"
 	var (
-		c      *fakerados.Cluster
+		c      *site
 		s      *driver.Store
 		rec    *op.BucketRecord
 		target meta.Obj
 	)
 	BeforeEach(func(ctx SpecContext) {
-		c = newPutCluster()
-		s = openPutStore(ctx, c, denc.Squid, nil, time.Now())
+		c = newPutSite(ctx)
+		s = openPutStore(ctx, c, cephlink.Release(), nil, time.Now())
 		rec = testBucket(putBucketID, 11)
 		target = meta.Obj{Bucket: rec.Info.Bucket, Key: meta.ObjKey{Name: "k"}}
 	})
@@ -486,7 +498,7 @@ var _ = Describe("part writer", func() {
 	})
 
 	It("writes the whole first stripe in one exclusive write when the chunk is smaller", func(ctx SpecContext) {
-		s = openPutStore(ctx, c, denc.Squid, map[string]string{"rgw_max_chunk_size": "1048576"}, time.Now())
+		s = openPutStore(ctx, c, cephlink.Release(), map[string]string{"rgw_max_chunk_size": "1048576"}, time.Now())
 		body := mibPattern(6)
 		tw := writer(ctx, 1)
 		_, err := tw.Consume(ctx, bytes.NewReader(body), -1, md5.New())
@@ -502,11 +514,11 @@ var _ = Describe("part writer", func() {
 	})
 
 	It("writes a shadow stripe's pieces one at a time in stream order", func(ctx SpecContext) {
-		s = openPutStore(ctx, c, denc.Squid, map[string]string{"rgw_max_chunk_size": "1048576"}, time.Now())
+		s = openPutStore(ctx, c, cephlink.Release(), map[string]string{"rgw_max_chunk_size": "1048576"}, time.Now())
 		body := mibPattern(10)
 		var started atomic.Int32
 		release := make(chan struct{})
-		c.BeforeWrite(testDataPool, "", shadowOID(1, 1), func(*fakerados.Object) {
+		c.BeforeWrite(testDataPool, "", shadowOID(1, 1), func(*cephstate.Object) {
 			if started.Add(1) == 1 {
 				<-release
 			}
@@ -519,22 +531,23 @@ var _ = Describe("part writer", func() {
 		}()
 		Eventually(func() int { return c.Writes(testDataPool, "", shadowOID(1, 2)) }).
 			WithTimeout(5*time.Second).WithPolling(time.Millisecond).Should(Equal(2), "stripe _2 is written while _1's first piece is held")
+		Eventually(started.Load).WithTimeout(soon).WithPolling(time.Millisecond).Should(BeEquivalentTo(1))
 		Consistently(started.Load).WithTimeout(100*time.Millisecond).WithPolling(5*time.Millisecond).Should(BeEquivalentTo(1),
 			"RadosWriter::process submits a stripe's pieces in stream order")
 		close(release)
-		Eventually(done).WithTimeout(5 * time.Second).Should(Receive(BeNil()))
+		Eventually(done).WithTimeout(soon).Should(Receive(BeNil()))
 		Expect(tw.Drain()).To(Succeed())
 		Expect(c.Object(testDataPool, "", shadowOID(1, 1)).Data).To(Equal(body[4<<20 : 8<<20]))
 		Expect(c.Object(testDataPool, "", shadowOID(1, 2)).Data).To(Equal(body[8<<20:]))
 	})
 
 	It("holds no more than the window and one stripe of buffers while the writes are slow", func(ctx SpecContext) {
-		s = openPutStore(ctx, c, denc.Squid, map[string]string{"rgw_max_chunk_size": "1048576"}, time.Now())
+		s = openPutStore(ctx, c, cephlink.Release(), map[string]string{"rgw_max_chunk_size": "1048576"}, time.Now())
 		release := make(chan struct{})
 		unblock := sync.OnceFunc(func() { close(release) })
 		DeferCleanup(unblock)
-		for n := 1; n <= 32; n++ {
-			c.BeforeWrite(testDataPool, "", shadowOID(1, n), func(*fakerados.Object) { <-release })
+		for n := 1; n <= 15; n++ {
+			c.BeforeWrite(testDataPool, "", shadowOID(1, n), func(*cephstate.Object) { <-release })
 		}
 		tw := writer(ctx, 1)
 		var read atomic.Int64
@@ -594,7 +607,7 @@ var _ = Describe("part writer", func() {
 	})
 
 	It("fails a first stripe longer than the put window with radosgw's UnknownError, and takes a shorter one", func(ctx SpecContext) {
-		s = openPutStore(ctx, c, denc.Squid, map[string]string{"rgw_obj_stripe_size": "33554432"}, time.Now())
+		s = openPutStore(ctx, c, cephlink.Release(), map[string]string{"rgw_obj_stripe_size": "33554432"}, time.Now())
 		tw := writer(ctx, 1)
 		var read atomic.Int64
 		body := &countingReader{r: bytes.NewReader(make([]byte, 20<<20)), n: &read}
@@ -614,7 +627,7 @@ var _ = Describe("part writer", func() {
 	It("stops counting as lent a first-stripe buffer of one chunk that the body outgrows", func(ctx SpecContext) {
 		// A 32 MiB stripe grows past the 4 MiB the part declares, to the
 		// window and one byte, a buffer the free list does not lend.
-		s = openPutStore(ctx, c, denc.Squid, map[string]string{"rgw_obj_stripe_size": "33554432"}, time.Now())
+		s = openPutStore(ctx, c, cephlink.Release(), map[string]string{"rgw_obj_stripe_size": "33554432"}, time.Now())
 		tw := writer(ctx, 1)
 		body := mibPattern(5)
 		size, err := tw.Consume(ctx, bytes.NewReader(body), 4<<20, md5.New())
@@ -701,15 +714,15 @@ var _ = Describe("part writer", func() {
 	)
 })
 
-var _ = Describe("memory budget on the write path", func() {
+var _ = Describe("memory budget on the write path", cephtest.CheckCluster, func() {
 	var (
-		c   *fakerados.Cluster
+		c   *site
 		s   *driver.Store
 		rec *op.BucketRecord
 	)
 	BeforeEach(func(ctx SpecContext) {
-		c = newPutCluster()
-		s = openPutStore(ctx, c, denc.Squid, nil, time.Now())
+		c = newPutSite(ctx)
+		s = openPutStore(ctx, c, cephlink.Release(), nil, time.Now())
 		rec = testBucket(putBucketID, 11)
 	})
 	// prefix is the tail prefix of the i-th PUT of a spec.
@@ -729,7 +742,7 @@ var _ = Describe("memory budget on the write path", func() {
 		unblock := sync.OnceFunc(func() { close(ch) })
 		DeferCleanup(unblock)
 		for t := 1; t <= n; t++ {
-			c.BeforeWrite(testDataPool, "", tailOID(prefix(i), t), func(*fakerados.Object) { <-ch })
+			c.BeforeWrite(testDataPool, "", tailOID(prefix(i), t), func(*cephstate.Object) { <-ch })
 		}
 		return unblock
 	}
@@ -740,8 +753,7 @@ var _ = Describe("memory budget on the write path", func() {
 
 	DescribeTable("is sized from the Go memory limit",
 		func(ctx SpecContext, limit int64, ratio float64, want func(*driver.Store) int64) {
-			rel := denc.Squid
-			st, err := driver.Open(ctx, c, conf(nil), driver.Options{Release: &rel, MaxConcurrentRequests: 1024, MemoryLimit: limit, MemoryBudgetRatio: ratio})
+			st, err := openOn(ctx, c, nil, driver.Options{MaxConcurrentRequests: 1024, MemoryLimit: limit, MemoryBudgetRatio: ratio})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(st.MaxConcurrentRequests()).To(BeEquivalentTo(1024), "the cap the store was given")
 			Expect(st.MemoryBudgetForTest().Size).To(Equal(want(st)))
@@ -753,8 +765,7 @@ var _ = Describe("memory budget on the write path", func() {
 	)
 
 	It("caps the free list's idle bytes at the budget it sizes", func(ctx SpecContext) {
-		rel := denc.Squid
-		st, err := driver.Open(ctx, c, conf(nil), driver.Options{Release: &rel, MemoryLimit: 256 << 20})
+		st, err := openOn(ctx, c, nil, driver.Options{MemoryLimit: 256 << 20})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(st.MemoryBudgetForTest().Size).To(BeEquivalentTo(128 << 20))
 		const half = 64<<20 + 1
@@ -765,28 +776,27 @@ var _ = Describe("memory budget on the write path", func() {
 	})
 
 	It("does not hand back a tail buffer whose write is abandoned to the driver's lifetime, and no later get is lent it", func(ctx SpecContext) {
-		held := make(chan []byte, 1)
-		cl := abandoningCluster{Cluster: c, stall: func(oid string) bool { return strings.Contains(oid, "__shadow_") }, held: held}
-		rel := denc.Squid
-		st, err := driver.Open(ctx, cl, conf(nil), driver.Options{Release: &rel})
+		st, err := openOn(ctx, c, nil, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(st.Close)
 		st.SetRandForTest(fixedRand(prefix(0)))
+		gate := c.On(cephtap.Writes, cephtap.In(c.Place(testDataPool, ""))).MayNotLand().Hold()
+		buf := new(make([]byte, 4<<20))
+		st.PutBufForTest(buf)
+		drawn := st.CountDrawsForTest(buf)
 		tw, err := st.NewTailWriterForTest(ctx, rec, meta.ObjKey{Name: prefix(0)}, "")
 		Expect(err).NotTo(HaveOccurred())
 		// A 4 MiB head and a 3 MiB tail piece: the body ends inside the
-		// piece, so the writer draws one buffer, which the stalled write holds.
+		// piece, so the writer draws one buffer, buf, which the held write has.
 		_, _, err = tw.Consume(ctx, bytes.NewReader(mibPattern(7)), 7<<20, md5.New())
 		Expect(err).NotTo(HaveOccurred())
-		var tail []byte
-		Eventually(held).WithTimeout(5*time.Second).Should(Receive(&tail), "the tail write is in flight")
+		tail := gate.Next(ctx).Op()
+		Expect(tail.Steps()).To(ContainElement(HaveField("Data", HaveLen(3<<20))), "the tail write is in flight")
+		Expect(drawn()).To(Equal(1))
 		st.EndLifetimeForTest()
 		Expect(tw.Drain()).To(HaveOccurred(), "the write was abandoned")
-		Expect(tail).To(HaveLen(3 << 20))
 		Expect(st.IdleBufsForTest(4<<20)).To(BeZero(), "librados may still read the buffer, so it did not go back")
 		Expect(st.LentBufBytesForTest()).To(BeZero(), "and it is not counted as lent")
-		next := st.GetBufForTest(4 << 20)
-		Expect(&(*next)[0]).NotTo(BeIdenticalTo(&tail[0]), "a later get of 4 MiB is not lent the abandoned write's buffer")
+		Expect(st.GetBufForTest(4<<20)).NotTo(BeIdenticalTo(buf), "a later get of 4 MiB is not lent the abandoned write's buffer")
 	})
 
 	It("needs at the defaults room for a copy's hold twice and the largest piece four times", func() {
@@ -822,7 +832,7 @@ var _ = Describe("memory budget on the write path", func() {
 			"the stalled clients hold back the next PUT's tail")
 		cancel()
 		for range 4 {
-			Eventually(slowDone).WithTimeout(5 * time.Second).Should(Receive(MatchError(context.Canceled)))
+			Eventually(slowDone).WithTimeout(soon).Should(Receive(MatchError(context.Canceled)))
 		}
 		Eventually(fastDone).WithTimeout(5*time.Second).Should(Receive(BeNil()), "the shares they gave back let it through")
 		Expect(fast.Drain()).To(Succeed())
@@ -841,8 +851,8 @@ var _ = Describe("memory budget on the write path", func() {
 		var started atomic.Int32
 		writers := make([]*driver.TailWriter, puts)
 		for i := range writers {
-			for n := 1; n <= 8; n++ {
-				c.BeforeWrite(testDataPool, "", tailOID(prefix(i), n), func(*fakerados.Object) {
+			for n := 1; n <= 2; n++ {
+				c.BeforeWrite(testDataPool, "", tailOID(prefix(i), n), func(*cephstate.Object) {
 					started.Add(1)
 					<-release
 				})
@@ -907,10 +917,10 @@ var _ = Describe("memory budget on the write path", func() {
 		Consistently(read.Load).WithTimeout(100*time.Millisecond).WithPolling(5*time.Millisecond).Should(BeEquivalentTo(4<<20),
 			"the tail piece is not read before its share is taken")
 		cancel()
-		Eventually(secondDone).WithTimeout(5 * time.Second).Should(Receive(MatchError(context.Canceled)))
+		Eventually(secondDone).WithTimeout(soon).Should(Receive(MatchError(context.Canceled)))
 		Expect(held()).To(BeEquivalentTo(16<<20), "the canceled PUT took nothing")
 		unblock()
-		Eventually(firstDone).WithTimeout(5 * time.Second).Should(Receive(BeNil()))
+		Eventually(firstDone).WithTimeout(soon).Should(Receive(BeNil()))
 		Expect(first.Drain()).To(Succeed())
 		Expect(held()).To(BeZero())
 	})
@@ -924,13 +934,13 @@ var _ = Describe("memory budget on the write path", func() {
 			_, _, err := first.Consume(ctx, bytes.NewReader(mibPattern(20)), 20<<20, md5.New())
 			firstDone <- err
 		}()
-		Eventually(held).WithTimeout(5 * time.Second).WithPolling(time.Millisecond).Should(BeEquivalentTo(16 << 20))
+		Eventually(held).WithTimeout(soon).WithPolling(time.Millisecond).Should(BeEquivalentTo(16 << 20))
 		_, _, err := writer(ctx, 1).Consume(ctx, bytes.NewReader(mibPattern(8)), 8<<20, md5.New())
 		Expect(err).To(MatchError(op.ErrSlowDown))
 		Expect(held()).To(BeEquivalentTo(16<<20), "the refused PUT took nothing")
 		Expect(s.MemoryBudgetStats()).To(HaveField("PieceSlowdowns", BeEquivalentTo(1)))
 		unblock()
-		Eventually(firstDone).WithTimeout(5 * time.Second).Should(Receive(BeNil()))
+		Eventually(firstDone).WithTimeout(soon).Should(Receive(BeNil()))
 		Expect(first.Drain()).To(Succeed())
 	}, SpecTimeout(10*time.Second))
 
@@ -961,7 +971,7 @@ var _ = Describe("memory budget on the write path", func() {
 			"the next PUT's tail waits for the budget")
 		cancel()
 		for range stalled {
-			Eventually(stalledDone).WithTimeout(5 * time.Second).Should(Receive(MatchError(context.Canceled)))
+			Eventually(stalledDone).WithTimeout(soon).Should(Receive(MatchError(context.Canceled)))
 		}
 		Eventually(nextDone).WithTimeout(5*time.Second).Should(Receive(BeNil()), "the canceled PUTs' shares let the next one read")
 		Expect(next.Drain()).To(Succeed())
@@ -1045,7 +1055,7 @@ var _ = Describe("memory budget on the write path", func() {
 
 	DescribeTable("gives a part's first-stripe share back when it cannot be read whole",
 		func(ctx SpecContext, kv map[string]string, body func() io.Reader, want error) {
-			s = openPutStore(ctx, c, denc.Squid, kv, time.Now())
+			s = openPutStore(ctx, c, cephlink.Release(), kv, time.Now())
 			s.SetMemoryBudgetForTest(256<<20, 0)
 			_, err := partWriter(ctx).Consume(ctx, body(), -1, md5.New())
 			Expect(err).To(MatchError(want))
@@ -1060,7 +1070,7 @@ var _ = Describe("memory budget on the write path", func() {
 	)
 
 	It("gives a tail piece's share back when the body passes rgw_max_put_size", func(ctx SpecContext) {
-		s = openPutStore(ctx, c, denc.Squid, map[string]string{"rgw_max_put_size": "6291456"}, time.Now())
+		s = openPutStore(ctx, c, cephlink.Release(), map[string]string{"rgw_max_put_size": "6291456"}, time.Now())
 		s.SetMemoryBudgetForTest(32<<20, 0)
 		tw := writer(ctx, 0)
 		_, _, err := tw.Consume(ctx, bytes.NewReader(mibPattern(10)), -1, md5.New())
@@ -1076,7 +1086,7 @@ var _ = Describe("memory budget on the write path", func() {
 			var err error
 			Expect(func() { err = consume() }).To(PanicWith("boom"))
 			Expect(err).NotTo(HaveOccurred(), "Consume never returned")
-			Eventually(held).WithTimeout(5 * time.Second).WithPolling(time.Millisecond).Should(BeZero())
+			Eventually(held).WithTimeout(soon).WithPolling(time.Millisecond).Should(BeZero())
 		},
 		Entry("a body reader that panics mid-piece", func(ctx context.Context) func() error {
 			tw := writer(ctx, 0)
@@ -1093,7 +1103,11 @@ var _ = Describe("memory budget on the write path", func() {
 			}
 		}),
 		Entry("a write of a part's first stripe that panics", func(ctx context.Context) func() error {
-			c.BeforeWrite(testDataPool, "", partHead, func(*fakerados.Object) { panic("boom") })
+			var err error
+			s, err = driver.Open(ctx, panicCluster{Cluster: c.Tap, oid: partHead}, c.options(nil), driver.Options{})
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(s.Close)
+			s.SetMemoryBudgetForTest(32<<20, 0)
 			pw := partWriter(ctx)
 			return func() error {
 				_, err := pw.Consume(ctx, bytes.NewReader(mibPattern(5)), 5<<20, md5.New())
@@ -1111,7 +1125,7 @@ var _ = Describe("memory budget on the write path", func() {
 			_, _, err := tail.Consume(ctx, bytes.NewReader(mibPattern(20)), 20<<20, md5.New())
 			tailDone <- err
 		}()
-		Eventually(held).WithTimeout(5 * time.Second).WithPolling(time.Millisecond).Should(BeEquivalentTo(16 << 20))
+		Eventually(held).WithTimeout(soon).WithPolling(time.Millisecond).Should(BeEquivalentTo(16 << 20))
 		part := partWriter(ctx)
 		var read atomic.Int64
 		partDone := make(chan error, 1)
@@ -1122,8 +1136,8 @@ var _ = Describe("memory budget on the write path", func() {
 		Consistently(read.Load).WithTimeout(100*time.Millisecond).WithPolling(5*time.Millisecond).Should(BeZero(),
 			"the part's first stripe waits for its share before it is read")
 		unblock()
-		Eventually(tailDone).WithTimeout(5 * time.Second).Should(Receive(BeNil()))
-		Eventually(partDone).WithTimeout(5 * time.Second).Should(Receive(BeNil()))
+		Eventually(tailDone).WithTimeout(soon).Should(Receive(BeNil()))
+		Eventually(partDone).WithTimeout(soon).Should(Receive(BeNil()))
 		Expect(tail.Drain()).To(Succeed())
 		Expect(part.Drain()).To(Succeed())
 		Expect(read.Load()).To(BeEquivalentTo(5 << 20))
@@ -1142,16 +1156,6 @@ func (p panicReader) Read(b []byte) (int, error) {
 	return n, err
 }
 
-// mibPattern is n MiB whose every MiB holds its own byte value, 1 to n, so
-// a piece written at the wrong place shows.
-func mibPattern(n int) []byte {
-	b := make([]byte, n<<20)
-	for i := range b {
-		b[i] = byte(1 + i>>20)
-	}
-	return b
-}
-
 // partPattern is mibPattern for the k-th of several bodies, k below 15: n MiB,
 // n below 16, whose every MiB holds a byte value of its own and of k, so a
 // piece of another body or of another MiB shows.
@@ -1161,75 +1165,4 @@ func partPattern(k, n int) []byte {
 		b[i] = byte(16*k + 1 + i>>20)
 	}
 	return b
-}
-
-// abandoningCluster is a cluster whose pools hold each write to an oid stall
-// matches until the write's context ends, as an op abandoned to it, and send
-// the data of each such write on held first.
-type abandoningCluster struct {
-	*fakerados.Cluster
-	stall func(oid string) bool
-	held  chan<- []byte
-}
-
-func (c abandoningCluster) Pool(ctx context.Context, pool, namespace string) (radosclient.Pool, error) {
-	p, err := c.Cluster.Pool(ctx, pool, namespace)
-	if err != nil {
-		return nil, err
-	}
-	return abandoningPool{Pool: p, c: c}, nil
-}
-
-type abandoningPool struct {
-	radosclient.Pool
-	c abandoningCluster
-}
-
-func (p abandoningPool) WithLocator(loc string) radosclient.Pool {
-	return abandoningPool{Pool: p.Pool.WithLocator(loc), c: p.c}
-}
-
-func (p abandoningPool) Write(ctx context.Context, oid string, w *radosclient.WriteOp, flags radosclient.OpFlags) (uint64, error) {
-	if !p.c.stall(oid) {
-		return p.Pool.Write(ctx, oid, w, flags)
-	}
-	for _, step := range w.Steps() {
-		switch st := step.(type) {
-		case *radosclient.WriteFullStep:
-			p.c.held <- st.Data
-		case *radosclient.WriteStep:
-			p.c.held <- st.Data
-		}
-	}
-	<-ctx.Done()
-	return 0, ctx.Err()
-}
-
-// zeros reads as an endless run of zero bytes.
-type zeros struct{}
-
-func (zeros) Read(p []byte) (int, error) {
-	clear(p)
-	return len(p), nil
-}
-
-// countingReader counts the bytes read through it into n.
-type countingReader struct {
-	r io.Reader
-	n *atomic.Int64
-}
-
-func (c *countingReader) Read(p []byte) (int, error) {
-	k, err := c.r.Read(p)
-	c.n.Add(int64(k))
-	return k, err
-}
-
-// ctxReader blocks until ctx ends and then fails with its error, as a
-// request body does when its client goes away.
-type ctxReader struct{ ctx context.Context }
-
-func (r ctxReader) Read([]byte) (int, error) {
-	<-r.ctx.Done()
-	return 0, r.ctx.Err()
 }

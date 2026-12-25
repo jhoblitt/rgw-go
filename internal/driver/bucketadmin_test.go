@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -5,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -21,7 +24,9 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // renameSteps are the writes of a rename of src to dst, by their index in
@@ -41,7 +46,7 @@ var renameSteps = []TableEntry{
 // domain root's entry points, as the RADOS driver's will.
 type entryPointLister struct {
 	op.MetadataStore
-	c *fakerados.Cluster
+	c *site
 }
 
 func (l *entryPointLister) List(_ context.Context, section, marker string, _ int) (keys []string, next string, more bool, err error) {
@@ -60,78 +65,13 @@ func (l *entryPointLister) List(_ context.Context, section, marker string, _ int
 	return keys, next, false, nil
 }
 
-// lostReplyCluster is c with pools whose write failAfter names lands and
-// then answers ETIMEDOUT, as a write does whose reply is lost after the OSD
-// applied it, where FailNextWrite fails a write that never lands.
-type lostReplyCluster struct {
-	*fakerados.Cluster
-	mu    sync.Mutex
-	oid   string
-	n     int
-	fired bool
-}
-
-// failAfter makes the n-th write to oid from here on land and answer
-// ETIMEDOUT.
-func (c *lostReplyCluster) failAfter(oid string, n int) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.oid, c.n, c.fired = oid, n, false
-}
-
-// lose counts a write to oid that landed, and reports whether its reply is
-// the one to lose.
-func (c *lostReplyCluster) lose(oid string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if oid != c.oid || c.n == 0 {
-		return false
-	}
-	c.n--
-	c.fired = c.n == 0
-	return c.fired
-}
-
-// lost reports whether the write failAfter named has landed and lost its
-// reply.
-func (c *lostReplyCluster) lost() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.fired
-}
-
-func (c *lostReplyCluster) Pool(ctx context.Context, pool, ns string) (radosclient.Pool, error) {
-	p, err := c.Cluster.Pool(ctx, pool, ns)
-	if err != nil {
-		return nil, err
-	}
-	return &lostReplyPool{Pool: p, c: c}, nil
-}
-
-// lostReplyPool is a pool of a lostReplyCluster.
-type lostReplyPool struct {
-	radosclient.Pool
-	c *lostReplyCluster
-}
-
-func (p *lostReplyPool) Write(ctx context.Context, oid string, w *radosclient.WriteOp, flags radosclient.OpFlags) (uint64, error) {
-	v, err := p.Pool.Write(ctx, oid, w, flags)
-	if err != nil || !p.c.lose(oid) {
-		return v, err
-	}
-	return v, &radosclient.Error{Errno: int32(syscall.ETIMEDOUT), Op: "write " + oid}
-}
-
-// carolOwner is a third owner the bucket admin specs move buckets to.
-var carolOwner = meta.UserOwner(meta.UserID{ID: "carol"})
-
-var _ = Describe("BucketAdminStore", func() {
+var _ = Describe("BucketAdminStore", cephtest.CheckCluster, func() {
 	const (
 		indexPool = "ceph-objectstore.rgw.buckets.index"
 		zgID      = "zg-ceph-objectstore"
 	)
 	var (
-		c *fakerados.Cluster
+		c *site
 		s *driver.Store
 	)
 	aclOf := func(o meta.Owner, name string) []byte {
@@ -185,33 +125,35 @@ var _ = Describe("BucketAdminStore", func() {
 		return names
 	}
 	BeforeEach(func(ctx SpecContext) {
-		c = newIndexCluster()
-		st, err := driver.Open(ctx, c, conf(map[string]string{"rgw_cache_enabled": "false"}), driver.Options{})
+		c = newIndexSite(ctx)
+		st, err := openOn(ctx, c, map[string]string{"rgw_cache_enabled": "false"}, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(st.Close)
 		s = st
 	})
 
-	Describe("IndexStats", func() {
-		It("names the categories and renders the shard strings as radosgw does", func() {
-			Expect(driver.CategoryName(rgwcls.CategoryNone)).To(Equal("rgw.none"))
-			Expect(driver.CategoryName(rgwcls.CategoryMain)).To(Equal("rgw.main"))
-			Expect(driver.CategoryName(rgwcls.CategoryShadow)).To(Equal("rgw.shadow"))
-			Expect(driver.CategoryName(rgwcls.CategoryMultiMeta)).To(Equal("rgw.multimeta"))
-			Expect(driver.CategoryName(rgwcls.CategoryCloudTiered)).To(Equal("rgw.cloudtiered"))
-			Expect(driver.CategoryName(9)).To(Equal("unknown"))
-			Expect(driver.ShardString([]string{"5", "", "7"})).To(Equal("0#5,1#,2#7"))
-			Expect(driver.ShardString(nil)).To(Equal(""))
+	// logged adds e to the shard as a gateway of a zone that logs its data
+	// does, and returns the marker the class gives the shard's header then.
+	logged := func(oid string, e rgwcls.DirEntry) string {
+		GinkgoHelper()
+		c.Apply(indexPool, "", oid, func(w *radosclient.WriteOp, r denc.Release) {
+			rgwcls.BucketCompleteOp(w, rgwcls.CompleteOp{Op: rgwcls.OpAdd, Key: e.Key, Meta: e.Meta, LogOp: true}, r)
 		})
+		marker := c.Header(indexPool, "", oid).MaxMarker
+		Expect(marker).NotTo(BeEmpty())
+		return marker
+	}
+
+	Describe("IndexStats", func() {
 		It("sums shard headers per category and renders the shard strings", func(ctx SpecContext) {
 			rec := createBucket(ctx, "plain", aliceOwner)
 			n := int(rec.Info.Layout.Current.Layout.Normal.NumShards)
 			Expect(n).To(BeNumerically(">", 3))
 			shard := func(i int) string { return fmt.Sprintf(".dir.%s.%d", rec.Info.Bucket.ID, i) }
-			seedShardHeader(c, indexPool, shard(0), rgwcls.DirHeader{Ver: 9, MasterVer: 2, MaxMarker: "m0", Stats: map[uint8]rgwcls.CategoryStats{
-				rgwcls.CategoryMain:      {TotalSize: 4096, TotalSizeRounded: 5000, NumEntries: 3, ActualSize: 4000},
+			seedShardHeader(c, indexPool, shard(0), rgwcls.DirHeader{Ver: 8, Stats: map[uint8]rgwcls.CategoryStats{
+				rgwcls.CategoryMain:      {TotalSize: 3096, TotalSizeRounded: 904, NumEntries: 2, ActualSize: 3000},
 				rgwcls.CategoryMultiMeta: {NumEntries: 1},
 			}})
+			marker := logged(shard(0), entry("k", 1000))
 			seedShardHeader(c, indexPool, shard(3), rgwcls.DirHeader{Ver: 4, Stats: map[uint8]rgwcls.CategoryStats{
 				rgwcls.CategoryMain: {TotalSize: 1024, TotalSizeRounded: 1024, NumEntries: 1, ActualSize: 1024},
 			}})
@@ -223,8 +165,8 @@ var _ = Describe("BucketAdminStore", func() {
 			}))
 			Expect(st.Ver).To(HavePrefix("0#9,1#1,2#1,3#4,"), "bucket_init_index leaves each header at version 1")
 			Expect(strings.Count(st.Ver, ",")).To(Equal(n - 1))
-			Expect(st.MasterVer).To(HavePrefix("0#2,1#0,"))
-			Expect(st.MaxMarker).To(HavePrefix("0#m0,1#,"))
+			Expect(st.MasterVer).To(HavePrefix("0#0,1#0,"), "no class method sets one")
+			Expect(st.MaxMarker).To(HavePrefix("0#" + marker + ",1#,"))
 		})
 		It("reads nothing for an indexless bucket", func(ctx SpecContext) {
 			rec := createBucket(ctx, "plain", aliceOwner)
@@ -268,9 +210,10 @@ var _ = Describe("BucketAdminStore", func() {
 			upload.Meta.Category = rgwcls.CategoryMultiMeta
 			seedIndexEntry(c, indexPool, shardOID("obj"), upload)
 			stored := c.Header(indexPool, "", shardOID("a"))
-			stored.TagTimeout, stored.MasterVer, stored.MaxMarker = 30, 2, "m0"
+			stored.Ver, stored.TagTimeout = 0, 30
 			stored.Stats = map[uint8]rgwcls.CategoryStats{rgwcls.CategoryMain: {NumEntries: 2, TotalSize: 30, TotalSizeRounded: 8192, ActualSize: 30}}
 			seedShardHeader(c, indexPool, shardOID("a"), stored)
+			logged(shardOID("a"), entry("a", 10))
 		})
 		calculated := func() map[string]op.CategoryStats {
 			return map[string]op.CategoryStats{
@@ -303,7 +246,7 @@ var _ = Describe("BucketAdminStore", func() {
 			after := c.Header(indexPool, "", shardOID("a"))
 			Expect(after.Ver).To(Equal(before.Ver+1), "write_bucket_header counts the write")
 			Expect(after.TagTimeout).To(Equal(uint64(30)), "the tag timeout is kept")
-			Expect(after.MasterVer).To(BeZero(), "check_index's header copies no master version")
+			Expect(after.MasterVer).To(BeZero())
 			Expect(after.MaxMarker).To(BeEmpty(), "nor a max marker")
 			existing, calc, err := s.CheckIndex(ctx, rec)
 			Expect(err).NotTo(HaveOccurred())
@@ -715,19 +658,23 @@ var _ = Describe("BucketAdminStore", func() {
 			id := rec.Info.Bucket.ID
 			// The check reads no entry point; the exclusive claim then meets
 			// one, as it would a bucket created in between.
-			c.FailNextWrite(rookMetaPool, rookRoot, "dst", syscall.EEXIST)
+			c.BeforeWrite(rookMetaPool, rookRoot, "dst", func(*cephstate.Object) {
+				c.BeforeWrite(rookMetaPool, rookRoot, "dst", nil)
+				c.Put(rookMetaPool, rookRoot, "dst", []byte("another bucket's"))
+			})
 			c.ResetCounters()
 			Expect(s.ChangeBucketOwner(ctx, rec, bobOwner, "Bob", &meta.BucketID{Name: "dst"})).To(MatchError(op.ErrBucketAlreadyExists))
 			Expect(c.WriteOrder(rookMetaPool, rookRoot)).To(BeEmpty(), "no write after the refused claim")
 			alicePool, _ := driver.OwnerBucketsObj(s, aliceOwner)
 			Expect(c.WriteOrder(alicePool.Name, alicePool.NS)).To(BeEmpty())
+			c.Remove(rookMetaPool, rookRoot, "dst")
 			asBefore(ctx, id)
 		})
 		It("loses a name created between its read and its exclusive claim, writing nothing", func(ctx SpecContext) {
 			rec := createBucket(ctx, "src", aliceOwner)
 			id := rec.Info.Bucket.ID
 			var raced *op.BucketRecord
-			c.BeforeWrite(rookMetaPool, rookRoot, "dst", func(*fakerados.Object) {
+			c.BeforeWrite(rookMetaPool, rookRoot, "dst", func(*cephstate.Object) {
 				c.BeforeWrite(rookMetaPool, rookRoot, "dst", nil)
 				raced = createBucket(ctx, "dst", carolOwner)
 			})
@@ -782,7 +729,7 @@ var _ = Describe("BucketAdminStore", func() {
 			info.Bucket.Name = "dst"
 			info.Owner = bobOwner
 			Expect(driver.WriteInstance(s, ctx, info, true, meta.ObjVersion{Ver: 1, Tag: "_rgw"})).To(Succeed())
-			c.Object(rookMetaPool, rookRoot, info.Bucket.InstanceOID()).Xattrs[meta.AttrACL] = aclOf(bobOwner, "Bob")
+			c.Edit(rookMetaPool, rookRoot, info.Bucket.InstanceOID(), func(o *cephstate.Object) { o.Xattrs[meta.AttrACL] = aclOf(bobOwner, "Bob") })
 			if !atLastWrite {
 				return
 			}
@@ -876,7 +823,7 @@ var _ = Describe("BucketAdminStore", func() {
 				ep.Bucket, ep.Owner, ep.Linked = meta.BucketID{Name: "ghost", Marker: "g", ID: "g"}, aliceOwner, true
 				_, err := driver.WriteEntryPoint(s, ctx, ep, true, meta.ObjVersion{}, meta.ObjVersion{Ver: 1, Tag: "_g"})
 				Expect(err).NotTo(HaveOccurred())
-				c.BeforeWrite(rookMetaPool, rookRoot, "ghost", func(*fakerados.Object) {
+				c.BeforeWrite(rookMetaPool, rookRoot, "ghost", func(*cephstate.Object) {
 					c.BeforeWrite(rookMetaPool, rookRoot, "ghost", nil)
 					claimed := ep
 					claimed.Owner = carolOwner
@@ -896,7 +843,7 @@ var _ = Describe("BucketAdminStore", func() {
 				rec := createBucket(ctx, "src", aliceOwner)
 				id := rec.Info.Bucket.ID
 				inst := rec.Info.Bucket.InstanceOID()
-				c.BeforeWrite(rookMetaPool, rookRoot, inst, func(*fakerados.Object) {
+				c.BeforeWrite(rookMetaPool, rookRoot, inst, func(*cephstate.Object) {
 					c.BeforeWrite(rookMetaPool, rookRoot, inst, nil)
 					cur, err := s.GetBucket(ctx, "", "src")
 					Expect(err).NotTo(HaveOccurred())
@@ -912,7 +859,7 @@ var _ = Describe("BucketAdminStore", func() {
 				rec := createBucket(ctx, "src", aliceOwner)
 				id := rec.Info.Bucket.ID
 				inst := rec.Info.Bucket.InstanceOID()
-				c.BeforeWrite(rookMetaPool, rookRoot, inst, func(*fakerados.Object) {
+				c.BeforeWrite(rookMetaPool, rookRoot, inst, func(*cephstate.Object) {
 					c.BeforeWrite(rookMetaPool, rookRoot, inst, nil)
 					cur, err := s.GetBucket(ctx, "", "src")
 					Expect(err).NotTo(HaveOccurred())
@@ -946,7 +893,7 @@ var _ = Describe("BucketAdminStore", func() {
 				info.Bucket.Tenant, info.Bucket.Name = "t2", "src"
 				info.Owner = bobOwner
 				Expect(driver.WriteInstance(s, ctx, info, true, meta.ObjVersion{Ver: 1, Tag: "_rgw"})).To(Succeed())
-				c.Object(rookMetaPool, rookRoot, info.Bucket.InstanceOID()).Xattrs[meta.AttrACL] = aclOf(bobOwner, "Bob")
+				c.Edit(rookMetaPool, rookRoot, info.Bucket.InstanceOID(), func(o *cephstate.Object) { o.Xattrs[meta.AttrACL] = aclOf(bobOwner, "Bob") })
 				ep := meta.NewBucketEntryPoint()
 				ep.Bucket, ep.Owner, ep.Linked = info.Bucket, bobOwner, true
 				_, err := driver.WriteEntryPoint(s, ctx, ep, true, meta.ObjVersion{}, meta.ObjVersion{Ver: 1, Tag: "_rgwep"})
@@ -962,7 +909,7 @@ var _ = Describe("BucketAdminStore", func() {
 				id := rec.Info.Bucket.ID
 				inst := rec.Info.Bucket.InstanceOID()
 				var delErr error
-				c.BeforeWrite(rookMetaPool, rookRoot, inst, func(*fakerados.Object) {
+				c.BeforeWrite(rookMetaPool, rookRoot, inst, func(*cephstate.Object) {
 					c.BeforeWrite(rookMetaPool, rookRoot, inst, nil)
 					cur, err := s.GetBucket(ctx, "", "src")
 					Expect(err).NotTo(HaveOccurred())
@@ -975,7 +922,7 @@ var _ = Describe("BucketAdminStore", func() {
 			})
 			It("clears a removal's claim when it loses the entry point after it, and answers the race", func(ctx SpecContext) {
 				rec := createBucket(ctx, "src", aliceOwner)
-				c.BeforeWrite(rookMetaPool, rookRoot, "src", func(*fakerados.Object) {
+				c.BeforeWrite(rookMetaPool, rookRoot, "src", func(*cephstate.Object) {
 					c.BeforeWrite(rookMetaPool, rookRoot, "src", nil)
 					cur, err := s.GetBucket(ctx, "", "src")
 					Expect(err).NotTo(HaveOccurred())
@@ -996,7 +943,7 @@ var _ = Describe("BucketAdminStore", func() {
 			})
 			It("fails a dangling entry point's removal when a retry claims the name after its checks", func(ctx SpecContext) {
 				id := failRename(ctx, 1)
-				c.BeforeWrite(rookMetaPool, rookRoot, "dst", func(*fakerados.Object) {
+				c.BeforeWrite(rookMetaPool, rookRoot, "dst", func(*cephstate.Object) {
 					c.BeforeWrite(rookMetaPool, rookRoot, "dst", nil)
 					Expect(retryRename(ctx)).To(Succeed())
 				})
@@ -1007,7 +954,7 @@ var _ = Describe("BucketAdminStore", func() {
 				id := failRename(ctx, 1)
 				srcInst := meta.BucketID{Name: "src", ID: id}.InstanceOID()
 				var rdeErr error
-				c.BeforeWrite(rookMetaPool, rookRoot, srcInst, func(*fakerados.Object) {
+				c.BeforeWrite(rookMetaPool, rookRoot, srcInst, func(*cephstate.Object) {
 					c.BeforeWrite(rookMetaPool, rookRoot, srcInst, nil)
 					rdeErr = s.RemoveDanglingEntryPoint(ctx, "", "dst")
 				})
@@ -1029,11 +976,24 @@ var _ = Describe("BucketAdminStore", func() {
 				_, err := s.GetBucket(ctx, "", "live")
 				Expect(err).NotTo(HaveOccurred())
 			})
+			// radosgwLinker starts a real radosgw, whose link of src to carol it is.
+			radosgwLinker := func(ctx context.Context) func() {
+				GinkgoHelper()
+				u := meta.NewUserInfo()
+				u.UserID, u.DisplayName = meta.UserID{ID: "carol"}, "Carol"
+				seedUser(c, u, nil, meta.ObjVersion{Ver: 1, Tag: "_carol"})
+				gw := startAdminRadosgw(ctx, c, c)
+				return func() {
+					GinkgoHelper()
+					Expect(gw.link(ctx, "carol", "src", "")).To(Equal(http.StatusOK))
+				}
+			}
 			It("keeps a link of radosgw's that rewrote the instance after a removal's claim, and clears the claim", func(ctx SpecContext) {
 				rec := createBucket(ctx, "src", aliceOwner)
-				c.BeforeWrite(rookMetaPool, rookRoot, "src", func(*fakerados.Object) {
+				linkToCarol := radosgwLinker(ctx)
+				c.BeforeWrite(rookMetaPool, rookRoot, "src", func(*cephstate.Object) {
 					c.BeforeWrite(rookMetaPool, rookRoot, "src", nil)
-					linkAsRadosgw(ctx, s, "src", carolOwner)
+					linkToCarol()
 				})
 				Expect(s.DeleteBucket(ctx, rec)).To(MatchError(op.ErrRemovalRaced))
 				cur, err := s.GetBucket(ctx, "", "src")
@@ -1050,9 +1010,10 @@ var _ = Describe("BucketAdminStore", func() {
 				rec := createBucket(ctx, "src", aliceOwner)
 				inst := rec.Info.Bucket.InstanceOID()
 				var later []byte
-				c.BeforeWrite(rookMetaPool, rookRoot, "src", func(*fakerados.Object) {
+				linkToCarol := radosgwLinker(ctx)
+				c.BeforeWrite(rookMetaPool, rookRoot, "src", func(*cephstate.Object) {
 					c.BeforeWrite(rookMetaPool, rookRoot, "src", nil)
-					linkAsRadosgw(ctx, s, "src", carolOwner)
+					linkToCarol()
 					cur, err := s.GetBucket(ctx, "", "src")
 					Expect(err).NotTo(HaveOccurred())
 					c.FailNextWrite(rookMetaPool, rookRoot, "src", syscall.ETIMEDOUT)
@@ -1329,7 +1290,7 @@ var _ = Describe("BucketAdminStore", func() {
 				beforeRemoval := func(id string, fn func()) {
 					srcInst := meta.BucketID{Name: "src", ID: id}.InstanceOID()
 					seen := 0
-					c.BeforeWrite(rookMetaPool, rookRoot, srcInst, func(*fakerados.Object) {
+					c.BeforeWrite(rookMetaPool, rookRoot, srcInst, func(*cephstate.Object) {
 						if seen++; seen < 2 {
 							return
 						}
@@ -1588,7 +1549,7 @@ var _ = Describe("BucketAdminStore", func() {
 				It("refuses the next retry after a policy written through the new name met that retry's copy, keeping the policy", func(ctx SpecContext) {
 					id := failAtLink(ctx)
 					dstInst := meta.BucketID{Name: "dst", ID: id}.InstanceOID()
-					c.BeforeWrite(rookMetaPool, rookRoot, dstInst, func(*fakerados.Object) {
+					c.BeforeWrite(rookMetaPool, rookRoot, dstInst, func(*cephstate.Object) {
 						c.BeforeWrite(rookMetaPool, rookRoot, dstInst, nil)
 						writeVia(ctx, "dst", op.AttrIAMPolicy, `{"open":1}`)
 					})
@@ -1734,7 +1695,7 @@ var _ = Describe("BucketAdminStore", func() {
 					// to A's.
 					c.AfterWrite(rookMetaPool, rookRoot, srcInst, func() {
 						c.AfterWrite(rookMetaPool, rookRoot, srcInst, nil)
-						c.BeforeWrite(rookMetaPool, rookRoot, srcInst, func(*fakerados.Object) {
+						c.BeforeWrite(rookMetaPool, rookRoot, srcInst, func(*cephstate.Object) {
 							c.BeforeWrite(rookMetaPool, rookRoot, srcInst, nil)
 							close(bReady)
 							<-release
@@ -1752,7 +1713,7 @@ var _ = Describe("BucketAdminStore", func() {
 					errA := retryVia(ctx, "src")
 					letGo()
 					var errB error
-					Eventually(bDone).WithTimeout(5 * time.Second).WithPolling(time.Millisecond).Should(Receive(&errB))
+					Eventually(bDone).WithTimeout(soon).WithPolling(time.Millisecond).Should(Receive(&errB))
 					Expect(errA).To(MatchError(op.ErrRequestTimedOut), "A failed past its copy")
 					Expect(errB).To(MatchError(op.ErrConcurrentModification), "B's copy met A's")
 
@@ -1788,7 +1749,7 @@ var _ = Describe("BucketAdminStore", func() {
 				It("fails a retry whose creation of the new instance meets one a concurrent retry created", func(ctx SpecContext) {
 					id := failRename(ctx, 3)
 					dstInst := meta.BucketID{Name: "dst", ID: id}.InstanceOID()
-					c.BeforeWrite(rookMetaPool, rookRoot, dstInst, func(*fakerados.Object) {
+					c.BeforeWrite(rookMetaPool, rookRoot, dstInst, func(*cephstate.Object) {
 						c.BeforeWrite(rookMetaPool, rookRoot, dstInst, nil)
 						Expect(retryVia(ctx, "src")).To(Succeed(), "the concurrent retry")
 						c.ResetCounters()
@@ -1866,20 +1827,7 @@ var _ = Describe("BucketAdminStore", func() {
 				completed(ctx, id)
 			})
 			Describe("when a write of the rename lands and its reply is lost", func() {
-				// w is a gateway over lc, which loses the reply of the write
-				// failAfter names once it has landed.
-				var (
-					lc *lostReplyCluster
-					w  *driver.Store
-				)
-				BeforeEach(func(ctx SpecContext) {
-					lc = &lostReplyCluster{Cluster: c}
-					st, err := driver.Open(ctx, lc, conf(map[string]string{"rgw_cache_enabled": "false"}), driver.Options{})
-					Expect(err).NotTo(HaveOccurred())
-					DeferCleanup(st.Close)
-					w = st
-				})
-				// lostReply runs an attempt of the rename on w, the first or,
+				// lostReply runs an attempt of the rename, the first or,
 				// with retry, one after a failure at the new owner's link,
 				// whose n-th write of the instance under name lands and
 				// answers ETIMEDOUT. With during, a policy is written through
@@ -1900,11 +1848,11 @@ var _ = Describe("BucketAdminStore", func() {
 							writeVia(ctx, "src", op.AttrIAMPolicy, `{"during":1}`)
 						})
 					}
-					lc.failAfter(meta.BucketID{Name: name, ID: id}.InstanceOID(), n)
-					rec, err := w.GetBucket(ctx, "", "src")
+					lost := c.On(cephtap.Writes, c.At(rookMetaPool, rookRoot, meta.BucketID{Name: name, ID: id}.InstanceOID())).Skip(n - 1).LoseReply()
+					rec, err := s.GetBucket(ctx, "", "src")
 					Expect(err).NotTo(HaveOccurred())
-					Expect(w.ChangeBucketOwner(ctx, rec, bobOwner, "Bob", &meta.BucketID{Name: "dst"})).To(MatchError(op.ErrRequestTimedOut))
-					Expect(lc.lost()).To(BeTrue(), "the write landed and its reply was lost")
+					Expect(s.ChangeBucketOwner(ctx, rec, bobOwner, "Bob", &meta.BucketID{Name: "dst"})).To(MatchError(op.ErrRequestTimedOut))
+					Expect(lost.Hits()).To(Equal(1), "the write landed and its reply was lost")
 					holds(ctx, id)
 					return id
 				}
@@ -1950,15 +1898,14 @@ var _ = Describe("BucketAdminStore", func() {
 				var other *driver.Store
 				BeforeEach(func(ctx SpecContext) {
 					other = s
-					st, err := driver.Open(ctx, c, conf(nil), driver.Options{})
+					st, err := openOn(ctx, c, nil, driver.Options{})
 					Expect(err).NotTo(HaveOccurred())
-					DeferCleanup(st.Close)
 					runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 					done := make(chan error, 1)
 					go func() { done <- st.Run(runCtx) }()
 					DeferCleanup(func() {
 						cancel()
-						Eventually(done).WithTimeout(time.Second).WithPolling(5 * time.Millisecond).Should(Receive())
+						Eventually(done).WithTimeout(soon).WithPolling(5 * time.Millisecond).Should(Receive())
 					})
 					Eventually(func(g Gomega) {
 						_, err := st.GetBucket(ctx, "", "probe")
@@ -1967,16 +1914,9 @@ var _ = Describe("BucketAdminStore", func() {
 						_, err = st.GetBucket(ctx, "", "probe")
 						g.Expect(err).To(MatchError(op.ErrNoSuchBucket))
 						g.Expect(c.Reads(rookMetaPool, rookRoot, "probe")).To(Equal(n), "the second lookup is served from the cache")
-					}).WithTimeout(time.Second).WithPolling(5 * time.Millisecond).Should(Succeed())
+					}).WithTimeout(soon).WithPolling(5 * time.Millisecond).Should(Succeed())
 					s = st
 				})
-				// failNotifies makes the next cache notify sent on each
-				// control object fail, or, with n 0, none.
-				failNotifies := func(n int) {
-					for i := range 8 {
-						c.FailNotify(controlPool, "", fmt.Sprintf("notify.%d", i), n, radosclient.ErrPermission)
-					}
-				}
 				// staleWrite caches on s the bucket name loads, then writes a
 				// policy through name on other, whose cache notify is lost,
 				// and expects s to serve the old copy while RADOS holds the
@@ -1984,11 +1924,11 @@ var _ = Describe("BucketAdminStore", func() {
 				staleWrite := func(ctx context.Context, name, policy string) {
 					GinkgoHelper()
 					before := loaded(ctx, name)
-					failNotifies(1)
+					lost := refuseNotifies(c, controlPool, cephtap.EPERM)
 					rec, err := other.GetBucket(ctx, "", name)
 					Expect(err).NotTo(HaveOccurred())
 					Expect(other.PutBucketAttrs(ctx, rec, map[string][]byte{op.AttrIAMPolicy: []byte(policy)}, nil)).To(Succeed())
-					failNotifies(0)
+					lost.Disarm()
 					Expect(loaded(ctx, name).Attrs).To(Equal(before.Attrs), "this gateway's cache still holds the old copy")
 					inRADOS, err := other.GetBucket(ctx, "", name)
 					Expect(err).NotTo(HaveOccurred())
@@ -2139,7 +2079,7 @@ var _ = Describe("BucketAdminStore", func() {
 			rec := createBucket(ctx, "plain", aliceOwner)
 			inst := rec.Info.Bucket.InstanceOID()
 			raced := 0
-			c.BeforeWrite(rookMetaPool, rookRoot, inst, func(*fakerados.Object) {
+			c.BeforeWrite(rookMetaPool, rookRoot, inst, func(*cephstate.Object) {
 				c.BeforeWrite(rookMetaPool, rookRoot, inst, nil)
 				raced++
 				cur, err := s.GetBucket(ctx, "", "plain")
@@ -2188,7 +2128,7 @@ var _ = Describe("BucketAdminStore", func() {
 		It("refuses a round that finds the instance given to another owner since it was read, with nothing written", func(ctx SpecContext) {
 			rec := createBucket(ctx, "plain", aliceOwner)
 			inst := rec.Info.Bucket.InstanceOID()
-			c.BeforeWrite(rookMetaPool, rookRoot, inst, func(*fakerados.Object) {
+			c.BeforeWrite(rookMetaPool, rookRoot, inst, func(*cephstate.Object) {
 				c.BeforeWrite(rookMetaPool, rookRoot, inst, nil)
 				cur, err := s.GetBucket(ctx, "", "plain")
 				Expect(err).NotTo(HaveOccurred())
@@ -2256,7 +2196,7 @@ var _ = Describe("BucketAdminStore", func() {
 		})
 		It("takes the bucket off the new owner's list when its name goes before the entry point's write", func(ctx SpecContext) {
 			rec := createBucket(ctx, "plain", aliceOwner)
-			c.BeforeWrite(rookMetaPool, rookRoot, "plain", func(*fakerados.Object) {
+			c.BeforeWrite(rookMetaPool, rookRoot, "plain", func(*cephstate.Object) {
 				c.BeforeWrite(rookMetaPool, rookRoot, "plain", nil)
 				Expect(driver.RemoveEntryPoint(s, ctx, "", "plain", meta.ObjVersion{})).To(Succeed())
 			})

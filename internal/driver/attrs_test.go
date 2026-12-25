@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -17,20 +19,19 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/tags"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // attrsTag is the tag set_attrs makes, append_rand_alpha's "_" and 31
 // characters, which the PUT fixture's random source fixes.
 const attrsTag = "_" + putPrefix
 
-// attrsOwner is the owner of the fixture's object.
-var attrsOwner = meta.UserOwner(meta.UserID{ID: "alice"})
-
-var _ = Describe("SetObjectAttrs", func() {
+var _ = Describe("SetObjectAttrs", cephtest.CheckCluster, func() {
 	const tagSet = "tagset"
 	var (
-		c       *fakerados.Cluster
+		c       *site
 		s       *driver.Store
 		rec     *op.BucketRecord
 		key     meta.ObjKey
@@ -40,11 +41,11 @@ var _ = Describe("SetObjectAttrs", func() {
 		shard   string
 		st      *op.ObjectState
 	)
-	// setup opens the store at rel and writes k, 6 MiB with a tail, under the
+	// setup opens the store and writes k, 6 MiB with a tail, under the
 	// write tag tx-put, then reads its state as the op's Init does.
-	setup := func(ctx context.Context, rel denc.Release) {
+	setup := func(ctx context.Context) {
 		GinkgoHelper()
-		s = openPutStore(ctx, c, rel, nil, mtime)
+		s = openPutStore(ctx, c, cephlink.Release(), nil, mtime)
 		_, err := s.PutObject(ctx, rec, key, bytes.NewReader(body), op.PutParams{
 			Attrs: map[string][]byte{
 				meta.AttrACL:         encode(acl.DefaultPolicy(attrsOwner, "Alice")),
@@ -67,11 +68,9 @@ var _ = Describe("SetObjectAttrs", func() {
 		Expect(ok).To(BeTrue(), "the index entry of k")
 		return en
 	}
-	BeforeEach(func() {
+	BeforeEach(func(ctx SpecContext) {
 		mtime = time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)
-		c = newPutCluster()
-		clock := mtime
-		c.SetClock(func() time.Time { return clock })
+		c = newPutSite(ctx)
 		rec = testBucket(putBucketID, 11)
 		seedShards(c, rec)
 		seedRecordInstance(c, rec)
@@ -82,8 +81,8 @@ var _ = Describe("SetObjectAttrs", func() {
 	})
 
 	DescribeTable("replaces the ACL behind the tag guard, retags the head, and rebuilds the index entry",
-		func(ctx SpecContext, rel denc.Release) {
-			setup(ctx, rel)
+		func(ctx SpecContext) {
+			setup(ctx)
 			newACL := encode(acl.DefaultPolicy(attrsOwner, "Alice Renamed"))
 			Expect(s.SetObjectAttrs(ctx, st, map[string][]byte{meta.AttrACL: newACL}, nil)).To(Succeed())
 			Expect(c.Reads(testDataPool, "", headOID)).To(BeZero(), "the op's Init did the stat")
@@ -96,11 +95,11 @@ var _ = Describe("SetObjectAttrs", func() {
 			}), "append_atomic_test, the attrs, then the new tag NUL-terminated (rgw_rados.cc:6615, :6634-6676)")
 			mt, ok := w.Mtime()
 			Expect(ok).To(BeTrue())
-			Expect(mt).To(Equal(mtime.Add(time.Nanosecond)), "set_obj_attrs' nudge, rgw_sal_rados.cc:2382-2384")
+			Expect(mt).To(Equal(mtime.Add(time.Nanosecond).Local()), "set_obj_attrs' nudge, rgw_sal_rados.cc:2382-2384")
 			Expect(w.Flags()).To(Equal(radosclient.OpFlagNone))
 
 			head := c.Object(testDataPool, "", headOID)
-			Expect(head.Mtime).To(Equal(mtime.Add(time.Nanosecond)))
+			Expect(head.Mtime).To(Equal(mtime.Add(time.Nanosecond).Local()))
 			Expect(head.Xattrs).To(HaveKeyWithValue("user.rgw.acl", newACL))
 			Expect(head.Xattrs).To(HaveKeyWithValue("user.rgw.idtag", []byte(attrsTag+"\x00")))
 			Expect(head.Xattrs).To(HaveKeyWithValue("user.rgw.tail_tag", []byte("tx-put\x00")), "the tails keep their tag")
@@ -120,12 +119,12 @@ var _ = Describe("SetObjectAttrs", func() {
 				Owner: "alice", OwnerDisplayName: "Alice Renamed",
 			}), "owner from the new ACL, the rest from the existing attrs (rgw_rados.cc:6693-6725)")
 		},
-		Entry("on Squid", denc.Squid),
-		Entry("on Tentacle", denc.Tentacle),
+		Entry("on Squid", cephtest.On(denc.Squid)),
+		Entry("on Tentacle", cephtest.On(denc.Tentacle)),
 	)
 
 	It("removes the tagging attr and rebuilds the entry from the existing attrs", func(ctx SpecContext) {
-		setup(ctx, denc.Squid)
+		setup(ctx)
 		Expect(s.SetObjectAttrs(ctx, st, nil, []string{tags.Attr})).To(Succeed())
 		Expect(c.LastWrite(testDataPool, "", headOID).Steps()).To(Equal([]radosclient.Step{
 			&radosclient.CmpXattrStep{Name: "user.rgw.idtag", Op: radosclient.CmpEQ, Value: []byte("tx-put\x00")},
@@ -140,7 +139,7 @@ var _ = Describe("SetObjectAttrs", func() {
 	})
 
 	It("removes in name order once each, then sets in name order, skipping empty values", func(ctx SpecContext) {
-		setup(ctx, denc.Squid)
+		setup(ctx)
 		set := map[string][]byte{
 			"user.rgw.x-amz-meta-b": []byte("b"),
 			"user.rgw.x-amz-meta-a": []byte("a"),
@@ -163,7 +162,7 @@ var _ = Describe("SetObjectAttrs", func() {
 	})
 
 	It("reads an attr the change names from the change, even when empty", func(ctx SpecContext) {
-		setup(ctx, denc.Squid)
+		setup(ctx)
 		set := map[string][]byte{meta.AttrACL: {}, meta.AttrContentType: {}, meta.AttrETag: []byte("e\x00")}
 		Expect(s.SetObjectAttrs(ctx, st, set, nil)).To(Succeed())
 		Expect(names(c.LastWrite(testDataPool, "", headOID).Steps())).To(Equal([]string{"user.rgw.etag", "user.rgw.idtag"}))
@@ -174,7 +173,7 @@ var _ = Describe("SetObjectAttrs", func() {
 	})
 
 	It("names the owner of an ACL whose grants do not decode, as decode_policy reads the owner alone", func(ctx SpecContext) {
-		setup(ctx, denc.Squid)
+		setup(ctx)
 		e := denc.NewEncoder()
 		f := e.BeginStruct(2, 2)
 		acl.Owner{ID: "alice", DisplayName: "Alice"}.Encode(e, denc.Squid)
@@ -186,7 +185,7 @@ var _ = Describe("SetObjectAttrs", func() {
 	})
 
 	It("still retags a guarded head for a change that sets nothing", func(ctx SpecContext) {
-		setup(ctx, denc.Squid)
+		setup(ctx)
 		Expect(s.SetObjectAttrs(ctx, st, map[string][]byte{"user.rgw.empty": {}}, nil)).To(Succeed())
 		w := c.LastWrite(testDataPool, "", headOID)
 		Expect(w.Steps()).To(Equal([]radosclient.Step{
@@ -194,15 +193,15 @@ var _ = Describe("SetObjectAttrs", func() {
 			&radosclient.SetXattrStep{Name: "user.rgw.idtag", Value: []byte(attrsTag + "\x00")},
 		}), "the guard makes op.size() nonzero (rgw_rados.cc:6658-6659)")
 		mt, _ := w.Mtime()
-		Expect(mt).To(Equal(mtime.Add(time.Nanosecond)))
+		Expect(mt).To(Equal(mtime.Add(time.Nanosecond).Local()))
 		Expect(entry().Tag).To(Equal(attrsTag))
 		Expect(c.Writes(rookIndexPool, "", shard)).To(Equal(2))
 	})
 
 	It("does nothing for a change that sets nothing on a head without a tag", func(ctx SpecContext) {
-		s = openPutStore(ctx, c, denc.Squid, nil, mtime)
+		s = openPutStore(ctx, c, cephlink.Release(), nil, mtime)
 		c.Put(testDataPool, "", headOID, []byte("bare"))
-		c.Object(testDataPool, "", headOID).Xattrs[meta.AttrACL] = encode(acl.DefaultPolicy(attrsOwner, "Alice"))
+		c.Edit(testDataPool, "", headOID, func(o *cephstate.Object) { o.Xattrs[meta.AttrACL] = encode(acl.DefaultPolicy(attrsOwner, "Alice")) })
 		bare, err := s.StatObject(ctx, rec, key)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(bare.Manifest).To(BeNil())
@@ -214,8 +213,8 @@ var _ = Describe("SetObjectAttrs", func() {
 	})
 
 	It("sends no guard for a head whose tag radosgw would fake", func(ctx SpecContext) {
-		setup(ctx, denc.Squid)
-		delete(c.Object(testDataPool, "", headOID).Xattrs, meta.AttrIDTag)
+		setup(ctx)
+		c.Edit(testDataPool, "", headOID, func(o *cephstate.Object) { delete(o.Xattrs, meta.AttrIDTag) })
 		tagless, err := s.StatObject(ctx, rec, key)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(tagless.Manifest).NotTo(BeNil())
@@ -230,9 +229,9 @@ var _ = Describe("SetObjectAttrs", func() {
 	})
 
 	It("cancels with radosgw's -1:0 and reports the race when the tag moved", func(ctx SpecContext) {
-		setup(ctx, denc.Squid)
+		setup(ctx)
 		s.ForgetOrdersForTest()
-		c.BeforeWrite(testDataPool, "", headOID, func(o *fakerados.Object) { o.Xattrs["user.rgw.idtag"] = []byte("tx-racer\x00") })
+		c.BeforeWrite(testDataPool, "", headOID, func(o *cephstate.Object) { o.Xattrs["user.rgw.idtag"] = []byte("tx-racer\x00") })
 		err := s.SetObjectAttrs(ctx, st, map[string][]byte{meta.AttrACL: encode(acl.DefaultPolicy(attrsOwner, "x"))}, nil)
 		Expect(err).To(MatchError(op.ErrConcurrentModification))
 		settle(s)
@@ -243,12 +242,12 @@ var _ = Describe("SetObjectAttrs", func() {
 		Expect(cancel.Ver).To(Equal(rgwcls.EntryVer{Pool: -1, Epoch: 0}), "index_op.cancel, rgw_rados.cc:6726-6731")
 		head := c.Object(testDataPool, "", headOID)
 		Expect(head.Xattrs).To(HaveKeyWithValue("user.rgw.acl", encode(acl.DefaultPolicy(attrsOwner, "Alice"))))
-		Expect(head.Mtime).To(Equal(mtime))
+		Expect(head.Mtime).To(Equal(mtime.Local()))
 	})
 
 	It("cancels and answers NoSuchKey when the head is gone", func(ctx SpecContext) {
-		setup(ctx, denc.Squid)
-		c.BeforeWrite(testDataPool, "", headOID, func(*fakerados.Object) { c.Remove(testDataPool, "", headOID) })
+		setup(ctx)
+		c.BeforeWrite(testDataPool, "", headOID, func(*cephstate.Object) { c.Remove(testDataPool, "", headOID) })
 		err := s.SetObjectAttrs(ctx, st, nil, []string{tags.Attr})
 		Expect(err).To(MatchError(op.ErrNoSuchKey))
 		settle(s)
@@ -256,7 +255,7 @@ var _ = Describe("SetObjectAttrs", func() {
 	})
 
 	It("cancels whatever the failure, unlike a PUT's head write", func(ctx SpecContext) {
-		setup(ctx, denc.Squid)
+		setup(ctx)
 		long := meta.AttrMetaPrefix + string(bytes.Repeat([]byte("n"), 100))
 		err := s.SetObjectAttrs(ctx, st, map[string][]byte{long: []byte("v")}, nil)
 		Expect(err).To(MatchError(op.ErrUnknown),
@@ -268,7 +267,7 @@ var _ = Describe("SetObjectAttrs", func() {
 	})
 
 	It("cancels a timed-out write too, unlike a PUT's head write", func(ctx SpecContext) {
-		setup(ctx, denc.Squid)
+		setup(ctx)
 		c.FailNextWrite(testDataPool, "", headOID, syscall.ETIMEDOUT)
 		err := s.SetObjectAttrs(ctx, st, nil, []string{tags.Attr})
 		Expect(err).To(MatchError(op.ErrRequestTimedOut))
@@ -282,14 +281,14 @@ var _ = Describe("SetObjectAttrs", func() {
 	})
 
 	It("writes no head when the prepare fails", func(ctx SpecContext) {
-		setup(ctx, denc.Squid)
+		setup(ctx)
 		c.Remove(rookIndexPool, "", shard)
 		Expect(s.SetObjectAttrs(ctx, st, nil, []string{tags.Attr})).To(MatchError(op.ErrNoSuchKey), "the prepare's assert_exists")
 		Expect(c.Writes(testDataPool, "", headOID)).To(BeZero())
 	})
 
 	It("accounts a compressed object at its original size", func(ctx SpecContext) {
-		setup(ctx, denc.Squid)
+		setup(ctx)
 		st.Compression = &meta.CompressionInfo{Type: "zlib", OrigSize: 9 << 20}
 		Expect(s.SetObjectAttrs(ctx, st, nil, []string{tags.Attr})).To(Succeed())
 		en := entry()
@@ -299,7 +298,7 @@ var _ = Describe("SetObjectAttrs", func() {
 
 	Describe("a null version id", func() {
 		It("writes the plain head of an object with a manifest", func(ctx SpecContext) {
-			setup(ctx, denc.Squid)
+			setup(ctx)
 			null := *st
 			null.Key.Instance = "null"
 			Expect(s.SetObjectAttrs(ctx, &null, nil, []string{tags.Attr})).To(Succeed())
@@ -307,7 +306,7 @@ var _ = Describe("SetObjectAttrs", func() {
 			Expect(entry().Tag).To(Equal(attrsTag), "the plain key's entry")
 		})
 		It("is NoSuchKey for a head without one", func(ctx SpecContext) {
-			s = openPutStore(ctx, c, denc.Squid, nil, mtime)
+			s = openPutStore(ctx, c, cephlink.Release(), nil, mtime)
 			c.Put(testDataPool, "", headOID, []byte("bare"))
 			bare, err := s.StatObject(ctx, rec, key)
 			Expect(err).NotTo(HaveOccurred())
@@ -320,32 +319,32 @@ var _ = Describe("SetObjectAttrs", func() {
 	})
 
 	DescribeTable("files a restoring or temporarily restored object under the cloud-tiered category on Tentacle",
-		func(ctx SpecContext, rel denc.Release, set map[string][]byte, category uint8, storageClass string) {
-			setup(ctx, rel)
+		func(ctx SpecContext, set map[string][]byte, category uint8, storageClass string) {
+			setup(ctx)
 			Expect(s.SetObjectAttrs(ctx, st, set, nil)).To(Succeed())
 			en := entry()
 			Expect(en.Meta.Category).To(Equal(category))
 			Expect(en.Meta.StorageClass).To(Equal(storageClass))
 		},
-		Entry("a restore in progress", denc.Tentacle,
+		Entry("a restore in progress", cephtest.On(denc.Tentacle),
 			map[string][]byte{meta.AttrRestoreStatus: {byte(meta.RestoreAlreadyInProgress)}}, rgwcls.CategoryCloudTiered, ""),
-		Entry("a failed restore", denc.Tentacle,
+		Entry("a failed restore", cephtest.On(denc.Tentacle),
 			map[string][]byte{meta.AttrRestoreStatus: {byte(meta.RestoreFailed)}}, rgwcls.CategoryCloudTiered, ""),
-		Entry("a permanent restore", denc.Tentacle,
+		Entry("a permanent restore", cephtest.On(denc.Tentacle),
 			map[string][]byte{meta.AttrRestoreStatus: {byte(meta.CloudRestored)}, meta.AttrRestoreType: {2}}, rgwcls.CategoryMain, ""),
-		Entry("a temporary restore, under the tier's storage class", denc.Tentacle,
+		Entry("a temporary restore, under the tier's storage class", cephtest.On(denc.Tentacle),
 			map[string][]byte{
 				meta.AttrRestoreStatus: {byte(meta.CloudRestored)}, meta.AttrRestoreType: {1},
 				meta.AttrStorageClass: []byte("STANDARD"), meta.AttrCloudTierStorageClass: []byte("CLOUD\x00"),
 			}, rgwcls.CategoryCloudTiered, "CLOUD"),
-		Entry("a temporary restore without a tier class", denc.Tentacle,
+		Entry("a temporary restore without a tier class", cephtest.On(denc.Tentacle),
 			map[string][]byte{meta.AttrRestoreStatus: {byte(meta.CloudRestored)}, meta.AttrRestoreType: {1}, meta.AttrStorageClass: []byte("COLD")},
 			rgwcls.CategoryCloudTiered, "COLD"),
-		Entry("a restore type that does not decode", denc.Tentacle,
+		Entry("a restore type that does not decode", cephtest.On(denc.Tentacle),
 			map[string][]byte{meta.AttrRestoreStatus: {byte(meta.CloudRestored)}, meta.AttrRestoreType: {}}, rgwcls.CategoryMain, ""),
-		Entry("a restore status that does not decode", denc.Tentacle,
+		Entry("a restore status that does not decode", cephtest.On(denc.Tentacle),
 			map[string][]byte{meta.AttrRestoreStatus: {}}, rgwcls.CategoryMain, ""),
-		Entry("a restore in progress on Squid, which has no restore", denc.Squid,
+		Entry("a restore in progress on Squid, which has no restore", cephtest.On(denc.Squid),
 			map[string][]byte{meta.AttrRestoreStatus: {byte(meta.RestoreAlreadyInProgress)}}, rgwcls.CategoryMain, ""),
 	)
 })

@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -15,6 +17,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/radosclient/radosclientfakes"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 	"github.com/jhoblitt/rgw-go/test/bench/seam"
 )
 
@@ -73,12 +76,11 @@ func shapeWrites(ctx context.Context, name string, rel denc.Release) []compositi
 // The seam benchmark's headwrite4k and indexrtt shapes stand for the RADOS
 // ops of a PUT within the head; their numbers say something about the
 // gateway only while the driver sends those ops.
-var _ = Describe("the seam benchmark's PUT shapes", func() {
+var _ = Describe("the seam benchmark's PUT shapes", cephtest.CheckCluster, func() {
 	DescribeTable("compose what PutObject sends for a new 4 KiB object",
 		func(ctx SpecContext, rel denc.Release) {
 			mtime := time.Date(2026, 10, 11, 12, 0, 0, 0, time.UTC)
-			c := newPutCluster()
-			c.SetClock(func() time.Time { return mtime })
+			c := newPutSite(ctx)
 			s := openPutStore(ctx, c, rel, nil, mtime)
 			rec := testBucket(putBucketID, 11)
 			seedShards(c, rec)
@@ -113,7 +115,7 @@ var _ = Describe("the seam benchmark's PUT shapes", func() {
 			}
 			Expect(got).To(Equal(shapeWrites(ctx, "indexrtt", rel)), "the index prepare and complete against indexrtt")
 		},
-		Entry("on Squid", denc.Squid),
-		Entry("on Tentacle", denc.Tentacle),
+		Entry("on Squid", cephtest.On(denc.Squid), denc.Squid),
+		Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 	)
 })

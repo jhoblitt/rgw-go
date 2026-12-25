@@ -15,7 +15,6 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
-	"github.com/jhoblitt/rgw-go/internal/cls/otp"
 	rgwcls "github.com/jhoblitt/rgw-go/internal/cls/rgw"
 	"github.com/jhoblitt/rgw-go/internal/cls/version"
 	"github.com/jhoblitt/rgw-go/internal/denc"
@@ -122,12 +121,6 @@ const rookMetaPool = "ceph-objectstore.rgw.meta"
 // rookOTPNS is the namespace of rookMetaPool that holds the zone's
 // otp_pool, the users' MFA devices.
 const rookOTPNS = "otp"
-
-// registerOTPClass registers the otp class an MFA check calls, reading the
-// OSD's clock from now.
-func registerOTPClass(c *fakerados.Cluster, now func() time.Time) {
-	c.RegisterClassMethods(otp.Class, fakerados.OTPClassAt(now), fakerados.OTPMethods, fakerados.OTPWriteMethods)
-}
 
 // seedUser stores info in that zone as radosgw's PutOperation does: the
 // users.uid object holding the RGWUID and the RGWUserInfo, with attrs and
@@ -361,23 +354,6 @@ func purgeBucket(ctx context.Context, c cluster, s *driver.Store, rec *op.Bucket
 	return op.Run(ctx, o, &op.Request{Env: s.Env(), Identity: op.Identity{
 		User: &admin, Owner: meta.UserOwner(admin.UserID), OpMask: op.OpTypeAll, Caps: meta.Caps{"buckets": meta.CapAll},
 	}})
-}
-
-// linkAsRadosgw gives the bucket name to owner as radosgw's bucket link does,
-// which reads no removal's claim: the instance under its version, keeping
-// every attr but the ACL, then the lists and the entry point.
-func linkAsRadosgw(ctx context.Context, s *driver.Store, name string, owner meta.Owner) {
-	GinkgoHelper()
-	cur, err := s.GetBucketUncached(ctx, "", name)
-	Expect(err).NotTo(HaveOccurred())
-	from := cur.Info.Owner
-	cur.Attrs = maps.Clone(cur.Attrs)
-	maps.Copy(cur.Attrs, attrsWithACL(owner))
-	cur.Info.Owner = owner
-	Expect(s.PutBucketInfo(ctx, cur)).To(Succeed())
-	Expect(s.UnlinkBucketOwner(ctx, cur, from)).To(Succeed())
-	Expect(s.LinkBucketForTest(ctx, owner, cur.Info.Bucket)).To(Succeed())
-	epAsRadosgw(ctx, s, cur, owner)
 }
 
 // epAsRadosgw points cur's entry point at owner as radosgw writes it, under

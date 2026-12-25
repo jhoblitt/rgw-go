@@ -1,9 +1,13 @@
+//go:build integration
+
 package driver_test
 
 import (
 	"context"
 	"fmt"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"syscall"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -14,13 +18,14 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // requestBy is uid's S3 request for b through s, judged by the real
 // authorizer.
-func (f *removalFixture) requestBy(uid string) *op.Request {
+func (f *removalSite) requestBy(uid string) *op.Request {
 	u := meta.NewUserInfo()
 	u.UserID, u.DisplayName = meta.UserID{ID: uid}, uid
 	env := *f.s.Env()
@@ -28,12 +33,12 @@ func (f *removalFixture) requestBy(uid string) *op.Request {
 	return &op.Request{Env: &env, Bucket: "b", Identity: op.Identity{User: &u, Owner: meta.UserOwner(u.UserID), OpMask: op.OpTypeAll}}
 }
 
-func (f *removalFixture) deleteBy(ctx context.Context, uid string) error {
+func (f *removalSite) deleteBy(ctx context.Context, uid string) error {
 	return op.Run(ctx, &op.DeleteBucket{}, f.requestBy(uid))
 }
 
 // bobs checks that b is bob's, whole and claimed by no removal.
-func (f *removalFixture) bobs(ctx context.Context) {
+func (f *removalSite) bobs(ctx context.Context) {
 	GinkgoHelper()
 	instance, ep, lists := f.owners(ctx)
 	Expect([]string{instance, ep}).To(Equal([]string{"bob", "bob"}))
@@ -45,7 +50,7 @@ func (f *removalFixture) bobs(ctx context.Context) {
 }
 
 // uploadBy starts an upload of each key in b through the other gateway.
-func (f *removalFixture) uploadBy(ctx context.Context, owner meta.Owner, keys ...string) {
+func (f *removalSite) uploadBy(ctx context.Context, owner meta.Owner, keys ...string) {
 	GinkgoHelper()
 	for _, key := range keys {
 		_, err := f.other.CreateUpload(ctx, f.record(ctx, f.other), meta.ObjKey{Name: key}, op.UploadParams{
@@ -57,48 +62,47 @@ func (f *removalFixture) uploadBy(ctx context.Context, owner meta.Owner, keys ..
 }
 
 // uploadsLeft is how many upload meta objects the cluster holds.
-func (f *removalFixture) uploadsLeft() int {
+func (f *removalSite) uploadsLeft() int {
 	GinkgoHelper()
 	settle(f.s)
-	return len(f.c.Objects(extraPoolName, ""))
+	return len(objectNames(f.c, extraPoolName, ""))
 }
 
 // linkedAt runs change with b linked to bob, by the other gateway, at change's
 // n-th read or write of b's entry point or instance, or first write of uid's
 // bucket list, and reports whether there was an n-th and what the link answered.
-func (f *removalFixture) linkedAt(ctx context.Context, rec *op.BucketRecord, uid string, n int, change func()) (reached bool, link error) {
-	steps, linking := 0, false
-	step := func() {
-		if linking {
+func (f *removalSite) linkedAt(ctx context.Context, rec *op.BucketRecord, uid string, n int, change func()) (reached bool, link error) {
+	var (
+		steps   atomic.Int64
+		linking atomic.Bool
+	)
+	step := func(context.Context, cephtap.Op) {
+		if linking.Load() {
 			return
 		}
-		if steps++; steps == n {
-			linking = true
+		if steps.Add(1) == int64(n) {
+			linking.Store(true)
 			link = f.link(ctx, "bob", "b", "")
-			linking = false
+			linking.Store(false)
 		}
 	}
 	pool, list := driver.OwnerBucketsObj(f.s, meta.UserOwner(meta.UserID{ID: uid}))
-	objects := [][3]string{{rookMetaPool, rookRoot, "b"}, {rookMetaPool, rookRoot, rec.Info.Bucket.InstanceOID()}, {pool.Name, pool.NS, list}}
-	for i, o := range objects {
-		if i < 2 {
-			f.c.BeforeRead(o[0], o[1], o[2], step)
-		}
-		f.c.BeforeWrite(o[0], o[1], o[2], func(*fakerados.Object) { step() })
+	stops := []func(){
+		f.c.Before(step, readsOrWrites, f.anyOf(metadataOf(rec)...)),
+		f.c.Before(step, cephtap.Writes, f.anyOf(object{pool.Name, pool.NS, list})),
 	}
 	change()
-	for _, o := range objects {
-		f.c.BeforeRead(o[0], o[1], o[2], nil)
-		f.c.BeforeWrite(o[0], o[1], o[2], nil)
+	for _, stop := range stops {
+		stop()
 	}
-	return steps >= n, link
+	return steps.Load() >= int64(n), link
 }
 
-var _ = Describe("a DeleteBucket of a bucket that has changed hands", func() {
+var _ = Describe("a DeleteBucket of a bucket that has changed hands", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Context(fmt.Sprintf("on %v", rel), func() {
+		Context(fmt.Sprintf("on %v", rel), cephtest.On(rel), func() {
 			var (
-				f   *removalFixture
+				f   *removalSite
 				rec *op.BucketRecord
 			)
 			toBob := func(ctx context.Context) {
@@ -106,23 +110,31 @@ var _ = Describe("a DeleteBucket of a bucket that has changed hands", func() {
 				Expect(f.link(ctx, "bob", "b", "")).To(Succeed())
 			}
 			BeforeEach(func(ctx SpecContext) {
-				f = newRemovalFixture(ctx, rel)
+				f = newRemovalSite(ctx)
 				rec = f.create(ctx, 0)
 			})
 
 			It("is refused to the former owner when any one of the link's notifies is lost", func(ctx SpecContext) {
-				stale := 0
+				f = newRemovalSiteWith(ctx, map[string]string{"rgw_num_control_oids": "8"})
+				f.create(ctx, 0)
+				stale, lost := 0, 0
 				for i := range 8 {
-					f = newRemovalFixture(ctx, rel)
-					f.create(ctx, 0)
-					f.c.FailNotify(removalControl, "", "notify."+strconv.Itoa(i), 100000, radosclient.ErrTimedOut)
+					deaf := f.c.On(cephtap.Is(cephtap.KindNotify), f.c.At(removalControl, "", "notify."+strconv.Itoa(i))).Every().MayTakeNone().Refuse(cephtap.ETIMEDOUT)
 					toBob(ctx)
 					if f.record(ctx, f.s).Info.Owner.String() == "alice" {
 						stale++
 					}
 					Expect(f.deleteBy(ctx, "alice")).To(MatchError(op.ErrAccessDenied), "notify.%d", i)
 					f.bobs(ctx)
+					deaf.Disarm()
+					if deaf.Hits() > 0 {
+						lost++
+					}
+					// The notifies of the link back, none lost, mend s's cache.
+					Expect(f.link(ctx, "alice", "b", "")).To(Succeed())
+					Expect(f.record(ctx, f.s).Info.Owner.String()).To(Equal("alice"))
 				}
+				Expect(lost).To(BeNumerically(">=", stale))
 				Expect(stale).To(BeNumerically(">", 0))
 			})
 
@@ -161,13 +173,9 @@ var _ = Describe("a DeleteBucket of a bucket that has changed hands", func() {
 
 			It("aborts no more than the page of uploads in hand once a link has given the bucket away", func(ctx SpecContext) {
 				left := f.uploads(ctx, 1100)
-				for oid := range f.c.Objects(extraPoolName, "") {
-					f.c.BeforeWrite(extraPoolName, "", oid, func(*fakerados.Object) {
-						if f.record(ctx, f.other).Info.Owner.String() == "alice" {
-							toBob(ctx)
-						}
-					})
-				}
+				var linked sync.Once
+				f.c.Before(func(context.Context, cephtap.Op) { linked.Do(func() { toBob(ctx) }) },
+					cephtap.Writes, cephtap.In(f.c.Place(extraPoolName, "")))
 				Expect(f.deleteBy(ctx, "alice")).To(MatchError(op.ErrAccessDenied))
 				Expect(left()).To(HaveLen(100))
 				f.bobs(ctx)
@@ -193,7 +201,7 @@ var _ = Describe("a DeleteBucket of a bucket that has changed hands", func() {
 			It("never takes the bucket from an owner a link gave it to, wherever the link lands", func(ctx SpecContext) {
 				kept := 0
 				for n, more := 1, true; more; n++ {
-					f = newRemovalFixture(ctx, rel)
+					f = newRemovalSite(ctx)
 					rec = f.create(ctx, 0)
 					var link, err error
 					more, link = f.linkedAt(ctx, rec, "alice", n, func() { err = f.deleteBy(ctx, "alice") })
@@ -231,7 +239,7 @@ var _ = Describe("a DeleteBucket of a bucket that has changed hands", func() {
 						return f.run(ctx, f.s.Env(), o)
 					},
 				} {
-					f = newRemovalFixture(ctx, rel)
+					f = newRemovalSite(ctx)
 					rec = f.create(ctx, 0)
 					f.missed(ctx, func() { toBob(ctx) })
 					if what == "bob" {
@@ -251,17 +259,17 @@ var _ = Describe("a DeleteBucket of a bucket that has changed hands", func() {
 	}
 })
 
-var _ = Describe("an unlink a link of the bucket races", func() {
+var _ = Describe("an unlink a link of the bucket races", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Context(fmt.Sprintf("on %v", rel), func() {
-			for what, stage := range map[string]func(ctx context.Context, f *removalFixture){
-				"another user's": func(context.Context, *removalFixture) {},
-				"unlinked":       func(ctx context.Context, f *removalFixture) { Expect(f.unlinkBy(ctx, f.other, "alice")).To(Succeed()) },
+		Context(fmt.Sprintf("on %v", rel), cephtest.On(rel), func() {
+			for what, stage := range map[string]func(ctx context.Context, f *removalSite){
+				"another user's": func(context.Context, *removalSite) {},
+				"unlinked":       func(ctx context.Context, f *removalSite) { Expect(f.unlinkBy(ctx, f.other, "alice")).To(Succeed()) },
 			} {
 				It("never answers that it is done with a bucket linked to its user and off the list, the bucket "+what+" before", func(ctx SpecContext) {
 					again := 0
 					for n, more := 1, true; more; n++ {
-						f := newRemovalFixture(ctx, rel)
+						f := newRemovalSite(ctx)
 						rec := f.create(ctx, 0)
 						stage(ctx, f)
 						var link, err error
@@ -282,7 +290,7 @@ var _ = Describe("an unlink a link of the bucket races", func() {
 			}
 
 			It("takes the entry of a link that stopped before the entry point, and says whose bucket it is", func(ctx SpecContext) {
-				f := newRemovalFixture(ctx, rel)
+				f := newRemovalSite(ctx)
 				f.create(ctx, 0)
 				f.via(ctx, "b", func(rec *op.BucketRecord) { rec.Info.Owner = bobOwner })
 				Expect(f.other.LinkBucketForTest(ctx, bobOwner, f.record(ctx, f.other).Info.Bucket)).To(Succeed())
@@ -291,10 +299,10 @@ var _ = Describe("an unlink a link of the bucket races", func() {
 			})
 
 			It("is refused while a link that has written the list has yet to write the entry point", func(ctx SpecContext) {
-				f := newRemovalFixture(ctx, rel)
+				f := newRemovalSite(ctx)
 				f.create(ctx, 0)
 				pool, oid := driver.OwnerBucketsObj(f.s, bobOwner)
-				f.c.BeforeWrite(pool.Name, pool.NS, oid, func(*fakerados.Object) {
+				f.c.BeforeWrite(pool.Name, pool.NS, oid, func(*cephstate.Object) {
 					f.c.BeforeWrite(pool.Name, pool.NS, oid, nil)
 					f.via(ctx, "b", func(rec *op.BucketRecord) { rec.Info.Owner = bobOwner })
 					Expect(f.other.LinkBucketForTest(ctx, bobOwner, f.record(ctx, f.other).Info.Bucket)).To(Succeed())
@@ -304,7 +312,7 @@ var _ = Describe("an unlink a link of the bucket races", func() {
 			})
 
 			It("fails, with nothing written, when the instance cannot be read and there is no entry point", func(ctx SpecContext) {
-				f := newRemovalFixture(ctx, rel)
+				f := newRemovalSite(ctx)
 				rec := f.create(ctx, 0)
 				f.missed(ctx, func() { Expect(driver.RemoveEntryPoint(f.other, ctx, "", "b", meta.ObjVersion{})).To(Succeed()) })
 				f.c.FailNextRead(rookMetaPool, rookRoot, rec.Info.Bucket.InstanceOID(), syscall.EIO)
@@ -313,7 +321,7 @@ var _ = Describe("an unlink a link of the bucket races", func() {
 			})
 
 			It("loses to a link that writes the entry point just before it does", func(ctx SpecContext) {
-				f := newRemovalFixture(ctx, rel)
+				f := newRemovalSite(ctx)
 				f.create(ctx, 0)
 				f.before("b", func() { Expect(f.link(ctx, "bob", "b", "")).To(Succeed()) })
 				Expect(f.unlinkBy(ctx, f.s, "alice")).To(MatchError(op.ErrConcurrentModification))
@@ -323,18 +331,18 @@ var _ = Describe("an unlink a link of the bucket races", func() {
 	}
 })
 
-var _ = Describe("a link through a gateway whose cache is stale", func() {
+var _ = Describe("a link through a gateway whose cache is stale", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		for what, stage := range map[string]func(ctx context.Context, f *removalFixture){
-			"holds no such bucket":                func(ctx context.Context, f *removalFixture) { f.missedCreate(ctx, aliceOwner) },
-			"holds an earlier bucket of the name": func(ctx context.Context, f *removalFixture) { f.missedReplace(ctx, aliceOwner) },
-			"names another user": func(ctx context.Context, f *removalFixture) {
+		for what, stage := range map[string]func(ctx context.Context, f *removalSite){
+			"holds no such bucket":                func(ctx context.Context, f *removalSite) { f.missedCreate(ctx, aliceOwner) },
+			"holds an earlier bucket of the name": func(ctx context.Context, f *removalSite) { f.missedReplace(ctx, aliceOwner) },
+			"names another user": func(ctx context.Context, f *removalSite) {
 				f.create(ctx, 0)
 				f.missed(ctx, func() { Expect(f.link(ctx, "carol", "b", "")).To(Succeed()) })
 			},
 		} {
 			It(fmt.Sprintf("goes through on the first try when the cache %s, on %v", what, rel), func(ctx SpecContext) {
-				f := newRemovalFixture(ctx, rel)
+				f := newRemovalSite(ctx)
 				stage(ctx, f)
 				l := op.NewLinkBucket()
 				l.UID, l.Bucket = meta.UserID{ID: "bob"}, "b"

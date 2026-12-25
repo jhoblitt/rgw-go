@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -12,6 +14,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/jhoblitt/rgw-go/internal/authz"
 	"github.com/jhoblitt/rgw-go/internal/denc"
@@ -19,25 +22,24 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/tags"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // The keys of one DeleteObjects judged by their tags over the RADOS store,
 // where a name's deletes skip their OLH update until its last
 // (docs/differences.md, "DeleteObjects judges each key with the key's tags").
-var _ = Describe("DeleteObjects over the RADOS store under a policy naming a tag", func() {
+var _ = Describe("DeleteObjects over the RADOS store under a policy naming a tag", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Describe("on "+rel.String(), func() {
+		Describe("on "+rel.String(), cephtest.On(rel), func() {
 			var (
-				c     *fakerados.Cluster
+				c     *site
 				s     *driver.Store
 				env   *op.Env
 				alice op.Identity
 			)
 			BeforeEach(func(ctx SpecContext) {
-				c = newPutCluster()
+				c = newPutSite(ctx)
 				s = openPutStore(ctx, c, rel, map[string]string{"rgw_cache_enabled": "false"}, time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
-				DeferCleanup(s.Close)
 				env = s.Env()
 				env.Authz = authz.New(authz.DefaultConfig(rel))
 				u := meta.NewUserInfo()
@@ -156,12 +158,17 @@ var _ = Describe("DeleteObjects over the RADOS store under a policy naming a tag
 				rec := bucket(ctx, 0, policy)
 				keys := make([]meta.ObjKey, 1000)
 				shards := map[string]bool{}
+				var puts errgroup.Group
+				puts.SetLimit(16)
 				for i := range keys {
 					keys[i].Name = fmt.Sprintf("key%04d", i)
-					_, err := s.PutObject(ctx, rec, keys[i], strings.NewReader("x"), op.PutParams{Attrs: attrsWithACL(initiator), Size: 1})
-					Expect(err).NotTo(HaveOccurred())
 					shards[indexShardOID(rec, keys[i].Name)] = true
+					puts.Go(func() error {
+						_, err := s.PutObject(ctx, rec, keys[i], strings.NewReader("x"), op.PutParams{Attrs: attrsWithACL(initiator), Size: 1})
+						return err
+					})
 				}
+				Expect(puts.Wait()).To(Succeed())
 				settle(s)
 				c.ResetCounters()
 				for k, err := range deleteKeys(ctx, "16", keys...) {

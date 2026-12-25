@@ -18,6 +18,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	"golang.org/x/sync/semaphore"
 
+	"github.com/jhoblitt/rgw-go/internal/cephconf"
 	"github.com/jhoblitt/rgw-go/internal/cls/rgw"
 	"github.com/jhoblitt/rgw-go/internal/cls/version"
 	"github.com/jhoblitt/rgw-go/internal/compression"
@@ -335,8 +336,16 @@ type WriteOptions struct {
 }
 
 // WriteOptionsForTest is the write options Open read.
-func (s *Store) WriteOptionsForTest() WriteOptions {
-	o := s.w.opts
+func (s *Store) WriteOptionsForTest() WriteOptions { return s.w.opts.exported() }
+
+// ReadWriteOptionsForTest is the write options a store opened with conf would
+// have.
+func ReadWriteOptionsForTest(conf *cephconf.Options) (WriteOptions, error) {
+	o, err := readWriteOptions(conf)
+	return o.exported(), err
+}
+
+func (o writeOptions) exported() WriteOptions {
 	return WriteOptions{
 		PutWindow: o.putWindow, StripeSize: o.stripeSize, ChunkSize: o.chunkSize, MaxPutSize: o.maxPutSize,
 		GCMaxObjs: o.gcMaxObjs, GCObjMinWait: o.gcObjMinWait,

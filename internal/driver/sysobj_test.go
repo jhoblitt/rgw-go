@@ -1,12 +1,11 @@
+//go:build integration
+
 package driver
 
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
-	"slices"
-	"sync"
 	"syscall"
 	"time"
 
@@ -17,137 +16,14 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// opLogCluster is a fakerados cluster whose pools record, by object, the
-// read lengths of each read op and the steps of each write op. They run
-// afterRead once each read op returns, afterWrite once a write op has
-// applied, whose error then replaces the op's result as a context ending
-// while librados completes the op does, and beforeNotify before a notify is
-// delivered.
-type opLogCluster struct {
-	*fakerados.Cluster
-	mu           sync.Mutex
-	readLens     map[string][][]uint64
-	writes       map[string][][]radosclient.Step
-	afterRead    func(oid string)
-	afterWrite   func(oid string) error
-	beforeNotify func(oid string)
-}
-
-func newOpLogCluster(c *fakerados.Cluster) *opLogCluster {
-	return &opLogCluster{Cluster: c, readLens: map[string][][]uint64{}, writes: map[string][][]radosclient.Step{}}
-}
-
-func (c *opLogCluster) Pool(ctx context.Context, pool, namespace string) (radosclient.Pool, error) {
-	p, err := c.Cluster.Pool(ctx, pool, namespace)
-	if err != nil {
-		return nil, err
-	}
-	return &opLogPool{Pool: p, log: c}, nil
-}
-
-// reads returns the read lengths of each read op run on oid.
-func (c *opLogCluster) reads(oid string) [][]uint64 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return slices.Clone(c.readLens[oid])
-}
-
-// lastWrite describes the steps of the last write op run on oid.
-func (c *opLogCluster) lastWrite(oid string) []string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	ops := c.writes[oid]
-	if len(ops) == 0 {
-		return nil
-	}
-	return describeSteps(ops[len(ops)-1])
-}
-
-type opLogPool struct {
-	radosclient.Pool
-	log *opLogCluster
-}
-
-func (p *opLogPool) Read(ctx context.Context, oid string, op *radosclient.ReadOp, flags radosclient.OpFlags) (uint64, error) {
-	var lens []uint64
-	for _, st := range op.Steps() {
-		if r, ok := st.(*radosclient.ReadStep); ok {
-			lens = append(lens, r.Length)
-		}
-	}
-	p.log.mu.Lock()
-	p.log.readLens[oid] = append(p.log.readLens[oid], lens)
-	after := p.log.afterRead
-	p.log.mu.Unlock()
-	v, err := p.Pool.Read(ctx, oid, op, flags)
-	if after != nil {
-		after(oid)
-	}
-	return v, err
-}
-
-func (p *opLogPool) Write(ctx context.Context, oid string, op *radosclient.WriteOp, flags radosclient.OpFlags) (uint64, error) {
-	p.log.mu.Lock()
-	p.log.writes[oid] = append(p.log.writes[oid], op.Steps())
-	after := p.log.afterWrite
-	p.log.mu.Unlock()
-	v, err := p.Pool.Write(ctx, oid, op, flags)
-	if err == nil && after != nil {
-		if herr := after(oid); herr != nil {
-			return 0, herr
-		}
-	}
-	return v, err
-}
-
-func (p *opLogPool) Notify(ctx context.Context, oid string, payload []byte, timeout time.Duration) ([]radosclient.NotifyAck, error) {
-	p.log.mu.Lock()
-	before := p.log.beforeNotify
-	p.log.mu.Unlock()
-	if before != nil {
-		before(oid)
-	}
-	return p.Pool.Notify(ctx, oid, payload, timeout)
-}
-
-// describeSteps names an op's steps as the specs compare them.
-func describeSteps(steps []radosclient.Step) []string {
-	var out []string
-	for _, st := range steps {
-		switch s := st.(type) {
-		case *radosclient.CreateStep:
-			out = append(out, fmt.Sprintf("create(exclusive=%t)", s.Exclusive))
-		case *radosclient.RemoveStep:
-			out = append(out, "remove")
-		case *radosclient.StepFlagsStep:
-			out = append(out, fmt.Sprintf("flags(%#x)", uint32(s.Flags)))
-		case *radosclient.ExecStep:
-			out = append(out, "exec("+s.Class+"."+s.Method+")")
-		case *radosclient.WriteFullStep:
-			out = append(out, "write_full("+string(s.Data)+")")
-		case *radosclient.SetXattrStep:
-			out = append(out, "setxattr("+s.Name+")")
-		case *radosclient.RmXattrStep:
-			out = append(out, "rmxattr("+s.Name+")")
-		default:
-			out = append(out, fmt.Sprintf("%T", st))
-		}
-	}
-	return out
-}
-
-// cacheEnabled reports whether c is enabled.
-func cacheEnabled(c *objectCache) bool {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.enabled
-}
-
 // lastNotify decodes the last record delivered on the control object oid.
-func lastNotify(c *fakerados.Cluster, oid string) meta.CacheNotifyInfo {
+func lastNotify(c *cephstate.Cluster, oid string) meta.CacheNotifyInfo {
 	GinkgoHelper()
 	payloads := c.Notifies("zone.rgw.control", "", oid)
 	Expect(payloads).NotTo(BeEmpty())
@@ -157,51 +33,10 @@ func lastNotify(c *fakerados.Cluster, oid string) meta.CacheNotifyInfo {
 	return info
 }
 
-var _ = Describe("newWriteVersion", func() {
-	It("is version 1 with generate_new_write_ver's tag, an underscore and 23 random characters", func() {
-		v := newWriteVersion()
-		Expect(v.Ver).To(BeEquivalentTo(1))
-		Expect(v.Tag).To(MatchRegexp(`^_[A-Za-z0-9_-]{23}$`), "append_rand_alpha with TAG_LEN 24, rgw_common.h:1621-1628")
-		Expect(newWriteVersion().Tag).NotTo(Equal(v.Tag))
-	})
-})
-
-// knownVersion is a version a tracker read before.
-var knownVersion = meta.ObjVersion{Ver: 3, Tag: "t"}
-
-var _ = Describe("objv", func() {
-	It("reads the version, checking it first when one was read before", func() {
-		rop := radosclient.NewReadOp()
-		(&objv{}).prepareRead(rop, denc.Squid)
-		Expect(describeSteps(rop.Steps())).To(Equal([]string{"exec(version.read)"}))
-		rop = radosclient.NewReadOp()
-		(&objv{read: knownVersion}).prepareRead(rop, denc.Squid)
-		Expect(describeSteps(rop.Steps())).To(Equal([]string{"exec(version.check_conds)", "exec(version.read)"}), "rgw_rados.cc:158-167")
-	})
-
-	DescribeTable("prepares a write and applies it as RGWObjVersionTracker does",
-		func(v objv, steps []string, after meta.ObjVersion) {
-			wop := radosclient.NewWriteOp()
-			v.prepareWrite(wop, denc.Squid)
-			Expect(describeSteps(wop.Steps())).To(Equal(steps), "rgw_rados.cc:169-183")
-			v.applyWrite()
-			Expect(v.read).To(Equal(after), "rgw_rados.cc:185-197")
-			Expect(v.write).To(BeZero())
-		},
-		Entry("checked and incremented: the read version moves on by one",
-			objv{read: knownVersion}, []string{"exec(version.check_conds)", "exec(version.inc)"}, meta.ObjVersion{Ver: 4, Tag: "t"}),
-		Entry("checked and set: the read version becomes the written one",
-			objv{read: knownVersion, write: meta.ObjVersion{Ver: 1, Tag: "n"}}, []string{"exec(version.check_conds)", "exec(version.set)"}, meta.ObjVersion{Ver: 1, Tag: "n"}),
-		Entry("set unchecked", objv{write: meta.ObjVersion{Ver: 1, Tag: "n"}}, []string{"exec(version.set)"}, meta.ObjVersion{Ver: 1, Tag: "n"}),
-		Entry("incremented unchecked: the version it reached is unknown", objv{}, []string{"exec(version.inc)"}, meta.ObjVersion{}),
-	)
-})
-
-var _ = Describe("sysobjs", func() {
+var _ = Describe("sysobjs", cephtest.CheckCluster, func() {
 	const control = "zone.rgw.control"
 	var (
-		c     *fakerados.Cluster
-		ops   *opLogCluster
+		c     *cephstate.Cluster
 		s     *sysobjs
 		cache *objectCache
 		root  meta.Pool
@@ -209,20 +44,36 @@ var _ = Describe("sysobjs", func() {
 		name  string
 		now   time.Time
 	)
+	// reads returns the read lengths of each read op sent to oid.
+	reads := func(oid string) [][]uint64 {
+		var all [][]uint64
+		for _, r := range c.ReadsOf("zone.rgw.meta", "root", oid) {
+			var lens []uint64
+			for _, st := range r.Steps() {
+				if data, ok := st.(*radosclient.ReadStep); ok {
+					lens = append(lens, data.Length)
+				}
+			}
+			all = append(all, lens)
+		}
+		return all
+	}
+	// lastWrite describes the steps of the last write op sent to oid.
+	lastWrite := func(oid string) []string {
+		return describeSteps(c.LastWrite("zone.rgw.meta", "root", oid).Steps())
+	}
 	BeforeEach(func(ctx SpecContext) {
-		root = meta.ParsePool("zone.rgw.meta:root")
+		now = time.Date(2026, 9, 28, 12, 0, 0, 0, time.UTC)
+		c = cephstate.New(ctx, cephstate.Config{})
+		root = c.Place("zone.rgw.meta", "root")
 		obj = sysObj{pool: root, oid: "plain"}
 		name = normalName(root, "plain")
-		now = time.Date(2026, 9, 28, 12, 0, 0, 0, time.UTC)
-		c = NewCluster()
-		c.RegisterClass("version", fakerados.VersionClass(), fakerados.VersionWriteMethods...)
-		ops = newOpLogCluster(c)
-		pools := newPoolCache(ops)
+		pools := newPoolCache(c)
 		DeferCleanup(pools.closeAll)
-		ctrl, err := pools.get(ctx, meta.ParsePool(control))
+		ctrl, err := pools.get(ctx, c.Place(control, ""))
 		Expect(err).NotTo(HaveOccurred())
 		cache = newObjectCache(25000, 900*time.Second, root, func() time.Time { return now })
-		n := newNotifier(ctrl, controlOIDs(8), denc.Squid, 10, cache.onNotify, cache.setEnabled)
+		n := newNotifier(ctrl, controlOIDs(8), cephlink.Release(), 10, cache.onNotify, cache.setEnabled)
 		Expect(n.createControlObjects(ctx)).To(Succeed())
 		// The watches outlive this node, so they run on a context its end
 		// does not cancel.
@@ -231,10 +82,10 @@ var _ = Describe("sysobjs", func() {
 		go func() { done <- n.run(runCtx) }()
 		DeferCleanup(func() {
 			cancel()
-			Eventually(done).WithTimeout(time.Second).Should(Receive())
+			Eventually(done).WithTimeout(soon).Should(Receive())
 		})
-		Eventually(func() bool { return cacheEnabled(cache) }).WithTimeout(time.Second).WithPolling(time.Millisecond).Should(BeTrue())
-		s = &sysobjs{pools: pools, cache: cache, notify: n, release: denc.Squid, now: func() time.Time { return now }}
+		Eventually(func() bool { return cacheEnabled(cache) }).WithTimeout(soon).WithPolling(time.Millisecond).Should(BeTrue())
+		s = &sysobjs{pools: pools, cache: cache, notify: n, release: cephlink.Release(), now: func() time.Time { return now }}
 	})
 
 	It("writes exclusively with a fresh version, caches the record, distributes it, and drops it on its own notify", func(ctx SpecContext) {
@@ -242,19 +93,19 @@ var _ = Describe("sysobjs", func() {
 			during    cacheInfo
 			duringErr error
 		)
-		ops.beforeNotify = func(string) {
+		c.On(cephtap.Is(cephtap.KindNotify)).Before(func(context.Context, cephtap.Op) {
 			during, duringErr = cache.get(name, meta.CacheFlagData|meta.CacheFlagXattrs|meta.CacheFlagMeta|meta.CacheFlagObjVersion)
-		}
+		}).Send()
 		v := &objv{write: meta.ObjVersion{Ver: 1, Tag: "tagtagtagtagtagtagtagtag"}}
 		mt, err := s.write(ctx, obj, []byte("data"), map[string][]byte{"user.rgw.acl": {7}, "empty": {}}, true, time.Time{}, v)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(mt).To(Equal(now), "mtime defaults to now, svc_sys_obj_core.cc:508-510")
-		Expect(ops.lastWrite("plain")).To(Equal([]string{
+		Expect(lastWrite("plain")).To(Equal([]string{
 			"create(exclusive=true)", "exec(version.set)", "write_full(data)", "setxattr(user.rgw.acl)",
 		}), "svc_sys_obj_core.cc:496-526; an empty attr is skipped, :522-523")
 		stored := c.Object("zone.rgw.meta", "root", "plain")
 		Expect(stored.Data).To(Equal([]byte("data")))
-		Expect(stored.Mtime).To(Equal(now))
+		Expect(stored.Mtime).To(Equal(now.Local()))
 		Expect(stored.Xattrs).To(HaveKeyWithValue("user.rgw.acl", []byte{7}))
 		Expect(stored.Xattrs).NotTo(HaveKey("empty"))
 		d := denc.NewDecoder(stored.Xattrs[version.XattrName])
@@ -286,10 +137,10 @@ var _ = Describe("sysobjs", func() {
 		got, err := s.write(ctx, obj, []byte("new"), nil, false, mt, &objv{write: meta.ObjVersion{Ver: 1, Tag: "n"}})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(got).To(Equal(mt), "the mtime given is the one stored and returned")
-		Expect(ops.lastWrite("plain")).To(Equal([]string{
+		Expect(lastWrite("plain")).To(Equal([]string{
 			"remove", fmt.Sprintf("flags(%#x)", uint32(radosclient.StepFlagFailOK)), "create(exclusive=false)", "exec(version.set)", "write_full(new)",
 		}), "svc_sys_obj_core.cc:496-502")
-		Expect(c.Object("zone.rgw.meta", "root", "plain").Mtime).To(Equal(mt))
+		Expect(c.Object("zone.rgw.meta", "root", "plain").Mtime).To(Equal(mt.Local()))
 		_, err = s.write(ctx, sysObj{pool: root, oid: "fresh"}, []byte("x"), nil, false, now, nil)
 		Expect(err).NotTo(HaveOccurred(), "the failed remove of a missing object does not fail the op")
 	})
@@ -308,24 +159,21 @@ var _ = Describe("sysobjs", func() {
 	It("does not overwrite a newer record announced while it distributes its own", func(ctx SpecContext) {
 		_, err := s.write(ctx, obj, []byte("v1"), nil, true, now, nil)
 		Expect(err).NotTo(HaveOccurred())
-		ctrl, err := s.pools.get(ctx, meta.ParsePool(control))
+		at := c.Place(control, "")
+		ctrl, err := c.Direct.Pool(ctx, at.Name, at.NS)
 		Expect(err).NotTo(HaveOccurred())
-		announced := false
-		ops.beforeNotify = func(oid string) {
-			if announced {
-				return
-			}
-			announced = true
+		DeferCleanup(ctrl.Close)
+		// The notify is not refused as a timeout: that would send invalidation
+		// retries our own watch receives, which drop the entry under either
+		// order.
+		c.On(cephtap.Is(cephtap.KindNotify)).Before(func(ctx context.Context, sent cephtap.Op) {
 			// another gateway writes after us and announces it before our
 			// notify is delivered, which then never reaches our own watch
-			c.Object("zone.rgw.meta", "root", "plain").Data = []byte("theirs")
+			c.Edit("zone.rgw.meta", "root", "plain", func(o *cephstate.Object) { o.Data = []byte("theirs") })
 			theirs := meta.CacheNotifyInfo{Op: meta.CacheUpdateObj, Obj: meta.RawObj{Pool: root, OID: "plain"}}
-			_, nerr := ctrl.Notify(ctx, oid, encodeAt(theirs, denc.Squid), 0)
+			_, nerr := ctrl.Notify(ctx, sent.OID, encodeAt(theirs, cephlink.Release()), 0)
 			Expect(nerr).NotTo(HaveOccurred())
-			// Not a timeout: that would send invalidation retries our own
-			// watch receives, which drop the entry under either order.
-			c.FailNotify(control, "", oid, 1, errors.New("notify refused"))
-		}
+		}).Refuse(cephtap.EIO)
 		_, err = s.write(ctx, obj, []byte("v2"), nil, false, now, nil)
 		Expect(err).NotTo(HaveOccurred())
 		got, err := s.read(ctx, obj, readParams{data: true})
@@ -355,10 +203,7 @@ var _ = Describe("sysobjs", func() {
 			oid := s.notify.pick(name)
 			before := len(c.Notifies(control, "", oid))
 			changeCtx, cancel := context.WithCancel(ctx)
-			ops.afterWrite = func(string) error {
-				cancel()
-				return nil
-			}
+			c.AfterWrite("zone.rgw.meta", "root", "plain", cancel)
 			Expect(change(changeCtx, kind)).To(Succeed())
 			Expect(changeCtx.Err()).To(MatchError(context.Canceled))
 			Expect(c.Notifies(control, "", oid)).To(HaveLen(before+1), "radosgw never cancels its notify")
@@ -378,10 +223,8 @@ var _ = Describe("sysobjs", func() {
 			oid := s.notify.pick(name)
 			before := len(c.Notifies(control, "", oid))
 			changeCtx, cancel := context.WithCancel(ctx)
-			ops.afterWrite = func(string) error {
-				cancel()
-				return changeCtx.Err()
-			}
+			c.On(cephtap.Writes, c.At("zone.rgw.meta", "root", "plain")).
+				After(func(context.Context, cephtap.Op) { cancel() }).LoseReply()
 			Expect(change(changeCtx, kind)).To(MatchError(context.Canceled))
 			Expect(c.Notifies(control, "", oid)).To(HaveLen(before + 1))
 			last := lastNotify(c, oid)
@@ -423,11 +266,11 @@ var _ = Describe("sysobjs", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(got.data).To(Equal([]byte("late")))
 		Expect(got.size).To(BeEquivalentTo(4))
-		c.Object("zone.rgw.meta", "root", "plain").Data = []byte("changed behind the cache")
+		c.Edit("zone.rgw.meta", "root", "plain", func(o *cephstate.Object) { o.Data = []byte("changed behind the cache") })
 		got, err = s.read(ctx, obj, readParams{data: true})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(got.data).To(Equal([]byte("late")), "served from the entry")
-		Expect(ops.reads("plain")).To(HaveLen(2), "the first miss and the read that filled the entry")
+		Expect(reads("plain")).To(HaveLen(2), "the first miss and the read that filled the entry")
 	})
 
 	It("reads past the cache what RADOS holds, leaving the cache's entry, or its lack of one, as it was", func(ctx SpecContext) {
@@ -515,7 +358,7 @@ var _ = Describe("sysobjs", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(got.data).To(Equal([]byte("small")))
 		Expect(got.size).To(BeZero(), "the size only when meta is asked for")
-		Expect(ops.reads("plain")).To(Equal([][]uint64{{sysobjReadSize}}))
+		Expect(reads("plain")).To(Equal([][]uint64{{sysobjReadSize}}))
 
 		big := bytes.Repeat([]byte("b"), 3*sysobjReadSize+1)
 		c.Put("zone.rgw.meta", "root", "big", big)
@@ -523,7 +366,7 @@ var _ = Describe("sysobjs", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(got.data).To(Equal(big))
 		Expect(got.size).To(BeEquivalentTo(len(big)))
-		Expect(ops.reads("big")).To(Equal([][]uint64{{sysobjReadSize}, {uint64(len(big))}}))
+		Expect(reads("big")).To(Equal([][]uint64{{sysobjReadSize}, {uint64(len(big))}}))
 		cached, err := cache.get(normalName(root, "big"), meta.CacheFlagData)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(cached.data).To(Equal(big))
@@ -531,13 +374,14 @@ var _ = Describe("sysobjs", func() {
 
 	It("gives up on an object that outgrows every read", func(ctx SpecContext) {
 		c.Put("zone.rgw.meta", "root", "plain", bytes.Repeat([]byte("g"), sysobjReadSize+1))
-		ops.afterRead = func(oid string) {
-			o := c.Object("zone.rgw.meta", "root", oid)
-			o.Data = append(o.Data, bytes.Repeat([]byte("g"), sysobjReadSize)...)
-		}
+		c.On(cephtap.Reads, c.At("zone.rgw.meta", "root", "plain")).Every().After(func(context.Context, cephtap.Op) {
+			c.Edit("zone.rgw.meta", "root", "plain", func(o *cephstate.Object) {
+				o.Data = append(o.Data, bytes.Repeat([]byte("g"), sysobjReadSize)...)
+			})
+		}).Send()
 		_, err := s.read(ctx, obj, readParams{data: true})
 		Expect(err).To(MatchError(ContainSubstring("grew")))
-		Expect(ops.reads("plain")).To(HaveLen(sysobjReadTries))
+		Expect(reads("plain")).To(HaveLen(sysobjReadTries))
 		_, err = cache.get(name, 0)
 		Expect(err).To(MatchError(errCacheMiss))
 	})
@@ -550,14 +394,14 @@ var _ = Describe("sysobjs", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(got.data).To(Equal([]byte("mine")))
 		// another gateway overwrites the object and announces a forged record
-		c.Object("zone.rgw.meta", "root", "plain").Data = []byte("theirs")
-		ctrl, err := s.pools.get(ctx, meta.ParsePool(control))
+		c.Edit("zone.rgw.meta", "root", "plain", func(o *cephstate.Object) { o.Data = []byte("theirs") })
+		ctrl, err := s.pools.get(ctx, c.Place(control, ""))
 		Expect(err).NotTo(HaveOccurred())
 		forged := meta.CacheNotifyInfo{
 			Op: meta.CacheUpdateObj, Obj: meta.RawObj{Pool: root, OID: "plain"},
 			ObjInfo: meta.ObjectCacheInfo{Flags: meta.CacheFlagData, Data: []byte("forged")},
 		}
-		_, err = ctrl.Notify(ctx, s.notify.pick(name), encodeAt(forged, denc.Squid), 0)
+		_, err = ctrl.Notify(ctx, s.notify.pick(name), encodeAt(forged, cephlink.Release()), 0)
 		Expect(err).NotTo(HaveOccurred())
 		got, err = s.read(ctx, obj, readParams{data: true})
 		Expect(err).NotTo(HaveOccurred())
@@ -570,7 +414,7 @@ var _ = Describe("sysobjs", func() {
 		Expect(err).NotTo(HaveOccurred())
 		mod := &objv{read: v.read}
 		Expect(s.setAttrs(ctx, obj, map[string][]byte{"b": {2}, "e": {}}, []string{"a"}, false, mod)).To(Succeed())
-		Expect(ops.lastWrite("plain")).To(Equal([]string{
+		Expect(lastWrite("plain")).To(Equal([]string{
 			"exec(version.check_conds)", "exec(version.inc)", "rmxattr(a)", "setxattr(b)",
 		}), "svc_sys_obj_core.cc:253-276")
 		Expect(mod.read).To(Equal(meta.ObjVersion{Ver: v.read.Ver + 1, Tag: v.read.Tag}))
@@ -599,7 +443,7 @@ var _ = Describe("sysobjs", func() {
 
 	It("skips an empty attr change but still records and distributes it", func(ctx SpecContext) {
 		Expect(s.setAttrs(ctx, obj, map[string][]byte{"e": {}}, nil, false, nil)).To(Succeed())
-		Expect(ops.lastWrite("plain")).To(BeNil(), "an empty op is not sent, svc_sys_obj_core.cc:278-279")
+		Expect(lastWrite("plain")).To(BeNil(), "an empty op is not sent, svc_sys_obj_core.cc:278-279")
 		Expect(c.Object("zone.rgw.meta", "root", "plain")).To(BeNil())
 		Expect(lastNotify(c, s.notify.pick(name)).ObjInfo.Flags).To(Equal(meta.CacheFlagModifyXattrs))
 	})
@@ -608,7 +452,7 @@ var _ = Describe("sysobjs", func() {
 		c.Put("zone.rgw.meta", "root", "plain", []byte("d"))
 		err := s.setAttrs(ctx, obj, map[string][]byte{"b": {2}}, nil, true, nil)
 		Expect(err).To(MatchError(radosclient.ErrExists))
-		Expect(ops.lastWrite("plain")).To(Equal([]string{"create(exclusive=true)", "setxattr(b)"}), "svc_sys_obj_core.cc:253-255")
+		Expect(lastWrite("plain")).To(Equal([]string{"create(exclusive=true)", "setxattr(b)"}), "svc_sys_obj_core.cc:253-255")
 	})
 
 	It("removes under the version check and keeps the object when it fails", func(ctx SpecContext) {
@@ -626,7 +470,7 @@ var _ = Describe("sysobjs", func() {
 		Expect(err).NotTo(HaveOccurred(), "a failed remove leaves the entry, svc_sys_obj_cache.cc:92-95")
 		Expect(c.Notifies(control, "", oid)).To(HaveLen(before), "and announces nothing")
 		Expect(s.remove(ctx, obj, &objv{read: v.read})).To(Succeed())
-		Expect(ops.lastWrite("plain")).To(Equal([]string{"exec(version.check_conds)", "exec(version.inc)", "remove"}), "svc_sys_obj_core.cc:463-469")
+		Expect(lastWrite("plain")).To(Equal([]string{"exec(version.check_conds)", "exec(version.inc)", "remove"}), "svc_sys_obj_core.cc:463-469")
 		Expect(c.Object("zone.rgw.meta", "root", "plain")).To(BeNil())
 	})
 
@@ -635,7 +479,7 @@ var _ = Describe("sysobjs", func() {
 		_, err := s.write(ctx, obj, []byte("d"), nil, true, now, &objv{write: newWriteVersion()})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(lastNotify(c, s.notify.pick(name)).Op).To(Equal(meta.CacheUpdateObj))
-		c.Object("zone.rgw.meta", "root", "plain").Data = []byte("changed")
+		c.Edit("zone.rgw.meta", "root", "plain", func(o *cephstate.Object) { o.Data = []byte("changed") })
 		got, err := s.read(ctx, obj, readParams{data: true})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(got.data).To(Equal([]byte("changed")))
@@ -644,14 +488,14 @@ var _ = Describe("sysobjs", func() {
 	It("logs and carries on when the notify cannot be delivered", func(ctx SpecContext) {
 		var buf bytes.Buffer
 		DeferCleanup(captureLog(&buf))
-		c.FailNotify(control, "", s.notify.pick(name), 20, errors.New("no watchers"))
+		c.On(cephtap.Is(cephtap.KindNotify)).Every().Refuse(cephtap.EIO)
 		_, err := s.write(ctx, obj, []byte("d"), nil, true, now, &objv{write: newWriteVersion()})
 		Expect(err).NotTo(HaveOccurred(), "svc_sys_obj_cache.cc:346-348: not fatal")
 		Expect(logRecords(&buf)).To(ContainElement(SatisfyAll(
 			HaveKeyWithValue("level", "ERROR"),
 			HaveKeyWithValue("oid", "plain"),
 			HaveKeyWithValue("pool", root.String()),
-			HaveKeyWithValue("error", ContainSubstring("no watchers")),
+			HaveKeyWithValue("error", ContainSubstring(syscall.EIO.Error())),
 		)))
 		_, err = cache.get(name, meta.CacheFlagData)
 		Expect(err).NotTo(HaveOccurred(), "the local entry is kept")
@@ -659,35 +503,35 @@ var _ = Describe("sysobjs", func() {
 	})
 })
 
-var _ = Describe("openSysObj", func() {
+var _ = Describe("openSysObj", cephtest.CheckCluster, func() {
 	const control = "zone.rgw.control"
 	var (
-		c      *fakerados.Cluster
+		c      *cephstate.Cluster
 		pools  *poolCache
 		params meta.ZoneParams
 		o      options
 	)
-	BeforeEach(func() {
-		c = NewCluster()
-		c.RegisterClass("version", fakerados.VersionClass(), fakerados.VersionWriteMethods...)
+	BeforeEach(func(ctx SpecContext) {
+		c = cephstate.New(ctx, cephstate.Config{})
 		pools = newPoolCache(c)
 		DeferCleanup(pools.closeAll)
-		params = meta.ZoneParams{DomainRoot: meta.ParsePool("zone.rgw.meta:root"), ControlPool: meta.ParsePool(control)}
+		params = meta.ZoneParams{DomainRoot: c.Place("zone.rgw.meta", "root"), ControlPool: c.Place(control, "")}
 		o = options{cacheEnabled: true, cacheLRUSize: 25000, cacheExpiry: 900 * time.Second, numControlOIDs: 8, maxNotifyRetries: 10}
 	})
 
 	// run runs the notifier until the spec ends and waits for every control
 	// watch.
 	run := func(ctx context.Context, n *notifier) {
+		watchers := Watchers(ctx, c, control)
 		runCtx, cancel := context.WithCancel(ctx)
 		done := make(chan error, 1)
 		go func() { done <- n.run(runCtx) }()
 		DeferCleanup(func() {
 			cancel()
-			Eventually(done).WithTimeout(time.Second).Should(Receive())
+			Eventually(done).WithTimeout(soon).Should(Receive())
 		})
 		for _, oid := range n.oids {
-			Eventually(func() int { return c.Watches(control, "", oid) }).WithTimeout(time.Second).WithPolling(time.Millisecond).Should(Equal(1), oid)
+			Eventually(func() int { return watchers(oid) }).WithTimeout(soon).WithPolling(time.Millisecond).Should(Equal(1), oid)
 		}
 	}
 
@@ -707,15 +551,15 @@ var _ = Describe("openSysObj", func() {
 	})
 
 	It("enables the cache once every control watch is registered", func(ctx SpecContext) {
-		sys, err := openSysObj(ctx, pools, params, o, denc.Squid)
+		sys, err := openSysObj(ctx, pools, params, o, cephlink.Release())
 		Expect(err).NotTo(HaveOccurred())
 		run(ctx, sys.notify)
-		Eventually(func() bool { return cacheEnabled(sys.cache) }).WithTimeout(time.Second).WithPolling(time.Millisecond).Should(BeTrue())
+		Eventually(func() bool { return cacheEnabled(sys.cache) }).WithTimeout(soon).WithPolling(time.Millisecond).Should(BeTrue())
 	})
 
 	It("keeps the cache off when rgw_cache_enabled is false, and still watches and sends", func(ctx SpecContext) {
 		o.cacheEnabled = false
-		sys, err := openSysObj(ctx, pools, params, o, denc.Squid)
+		sys, err := openSysObj(ctx, pools, params, o, cephlink.Release())
 		Expect(err).NotTo(HaveOccurred())
 		run(ctx, sys.notify)
 		Consistently(func() bool { return cacheEnabled(sys.cache) }).WithTimeout(50 * time.Millisecond).WithPolling(5 * time.Millisecond).Should(BeFalse())
@@ -726,9 +570,10 @@ var _ = Describe("openSysObj", func() {
 	})
 
 	It("fails naming the control pool it cannot open", func(ctx SpecContext) {
-		c.FailPool(control)
-		_, err := openSysObj(ctx, pools, params, o, denc.Squid)
+		// c gives every name a namespace of the spec's, its tap none.
+		params.ControlPool = meta.Pool{Name: noPool}
+		_, err := openSysObj(ctx, newPoolCache(c.Tap), params, o, cephlink.Release())
 		Expect(err).To(MatchError(radosclient.ErrNotFound))
-		Expect(err).To(MatchError(ContainSubstring(control)))
+		Expect(err).To(MatchError(ContainSubstring(noPool)))
 	})
 })

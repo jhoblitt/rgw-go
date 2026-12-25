@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -18,24 +20,20 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// The owners the bucket specs create for.
-var (
-	aliceOwner = meta.UserOwner(meta.UserID{ID: "alice"})
-	bobOwner   = meta.UserOwner(meta.UserID{ID: "bob"})
-)
-
-var _ = Describe("CreateBucket and DeleteBucket", func() {
+var _ = Describe("CreateBucket and DeleteBucket", cephtest.CheckCluster, func() {
 	const (
 		indexPool = "ceph-objectstore.rgw.buckets.index"
 		zoneID    = "zone-ceph-objectstore"
 		zgID      = "zg-ceph-objectstore"
 	)
 	var (
-		c *fakerados.Cluster
+		c *site
 		s *driver.Store
 	)
 	params := func(name string) op.CreateBucketParams {
@@ -47,9 +45,8 @@ var _ = Describe("CreateBucket and DeleteBucket", func() {
 	}
 	open := func(ctx context.Context, kv map[string]string) *driver.Store {
 		GinkgoHelper()
-		st, err := driver.Open(ctx, c, conf(kv), driver.Options{})
+		st, err := openOn(ctx, c, kv, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(st.Close)
 		return st
 	}
 	// uncached is a store that reads every metadata object from RADOS, so it
@@ -67,7 +64,7 @@ var _ = Describe("CreateBucket and DeleteBucket", func() {
 		go func() { done <- st.Run(runCtx) }()
 		DeferCleanup(func() {
 			cancel()
-			Eventually(done).WithTimeout(time.Second).WithPolling(5 * time.Millisecond).Should(Receive())
+			Eventually(done).WithTimeout(soon).WithPolling(5 * time.Millisecond).Should(Receive())
 		})
 		Eventually(func(g Gomega) {
 			_, err := st.GetBucket(ctx, "", "probe")
@@ -76,10 +73,10 @@ var _ = Describe("CreateBucket and DeleteBucket", func() {
 			_, err = st.GetBucket(ctx, "", "probe")
 			g.Expect(err).To(MatchError(op.ErrNoSuchBucket))
 			g.Expect(c.Reads(rookMetaPool, rookRoot, "probe")).To(Equal(n), "the second lookup is served from the cache")
-		}).WithTimeout(time.Second).WithPolling(5 * time.Millisecond).Should(Succeed())
+		}).WithTimeout(soon).WithPolling(5 * time.Millisecond).Should(Succeed())
 		return st
 	}
-	shards := func() map[string]*fakerados.Object { return c.Objects(indexPool, "") }
+	shards := func() map[string]*cephstate.Object { return c.Objects(indexPool, "") }
 	instances := func(name string) []string {
 		var oids []string
 		for oid := range c.Objects(rookMetaPool, rookRoot) {
@@ -116,9 +113,11 @@ var _ = Describe("CreateBucket and DeleteBucket", func() {
 		zp.PlacementPools["default-placement"] = pi
 		c.Put(meta.RootPool, "", oid, encode(zp))
 	}
+	// bucketID is the nth id a store gives a bucket.
+	bucketID := func(n int) string { return fmt.Sprintf("%s.%d.%d", zoneID, c.InstanceID(), n) }
 	writesTo := func(oid string) int { return c.Writes(rookMetaPool, rookRoot, oid) }
 	BeforeEach(func(ctx SpecContext) {
-		c = newIndexCluster()
+		c = newIndexSite(ctx)
 		s = open(ctx, nil)
 	})
 
@@ -127,7 +126,7 @@ var _ = Describe("CreateBucket and DeleteBucket", func() {
 			rec, err := s.CreateBucket(ctx, params("plain"))
 			Expect(err).NotTo(HaveOccurred())
 			id := rec.Info.Bucket.ID
-			Expect(id).To(Equal(zoneID+".4155.1"), "create_bucket_id: <zone id>.<instance id>.<n>, rgw_rados.cc:2344-2352")
+			Expect(id).To(Equal(bucketID(1)), "create_bucket_id: <zone id>.<instance id>.<n>, rgw_rados.cc:2344-2352")
 			Expect(rec.Info.Bucket.Marker).To(Equal(id))
 			Expect(rec.Info.Layout.Current.Layout.Normal.NumShards).To(BeEquivalentTo(11), "zone.bucket_index_max_shards")
 			Expect(rec.Info.Layout.Logs).To(HaveLen(1), "init_default_bucket_layout adds the in-index log layout")
@@ -137,7 +136,7 @@ var _ = Describe("CreateBucket and DeleteBucket", func() {
 			for i := range 11 {
 				oid := fmt.Sprintf(".dir.%s.%d", id, i)
 				Expect(shards()).To(HaveKey(oid), "shard %d", i)
-				Expect(shards()[oid].OmapHdr).NotTo(BeEmpty(), "bucket_init_index wrote the header of shard %d", i)
+				Expect(callsMethod(c.LastWrite(indexPool, "", oid).Steps(), "bucket_init_index")).To(BeTrue(), "bucket_init_index wrote the header of shard %d", i)
 			}
 			Expect(c.Object(rookMetaPool, rookRoot, ".bucket.meta.plain:"+id)).NotTo(BeNil())
 			Expect(c.Object(rookMetaPool, rookRoot, ".bucket.meta.plain:"+id).Xattrs).To(HaveKeyWithValue(meta.AttrACL, []byte{1}))
@@ -157,7 +156,7 @@ var _ = Describe("CreateBucket and DeleteBucket", func() {
 			Expect(got.Info.Bucket).To(Equal(rec.Info.Bucket))
 			again, err := s.CreateBucket(ctx, params("second"))
 			Expect(err).NotTo(HaveOccurred())
-			Expect(again.Info.Bucket.ID).To(Equal(zoneID+".4155.2"), "next_bucket_id counts up")
+			Expect(again.Info.Bucket.ID).To(Equal(bucketID(2)), "next_bucket_id counts up")
 		})
 		DescribeTable("writes a bucket with object lock versioned, its obj_lock RGWObjectLock(), and one without with neither",
 			func(ctx SpecContext, lock bool, flags uint32, objLock meta.RawStruct) {
@@ -167,7 +166,7 @@ var _ = Describe("CreateBucket and DeleteBucket", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(rec.Info.Flags).To(Equal(flags))
 				data := c.Object(rookMetaPool, rookRoot, ".bucket.meta.plain:"+rec.Info.Bucket.ID).Data
-				Expect(data).To(Equal(encode(rec.Info)))
+				Expect(data).To(Equal(encodeAt(rec.Info, cephlink.Release())))
 				stored := meta.DecodeBucketInfo(denc.NewDecoder(data))
 				Expect(stored.Flags).To(Equal(flags), "rgw_rados.cc:2404-2406 at v19.2.7, :2496-2498 at v20.2.4")
 				Expect(stored.ObjLock).To(Equal(objLock), "RGWObjectLock() as RGWObjectLock::encode writes it, which v19.2.7 and v20.2.4 write alike")
@@ -178,6 +177,17 @@ var _ = Describe("CreateBucket and DeleteBucket", func() {
 			Entry("with object lock", true, uint32(meta.BucketVersioned|meta.BucketObjLockEnabled), meta.RawStruct{1, 1, 2, 0, 0, 0, 1, 0}),
 			Entry("without", false, uint32(0), meta.RawStruct(nil)),
 		)
+		// One shard at a time, so that no init is in flight as another fails: one
+		// that is lands after initIndex has given up on it, and stays.
+		It("removes the shards it created when one fails to initialize, and writes nothing else", func(ctx SpecContext) {
+			st := open(ctx, map[string]string{"rgw_bucket_index_max_aio": "1"})
+			c.FailNextWrite(indexPool, "", ".dir."+bucketID(1)+".3", syscall.EIO)
+			_, err := st.CreateBucket(ctx, params("plain"))
+			Expect(err).To(HaveOccurred())
+			Expect(shards()).To(BeEmpty(), "CLSRGWIssueBucketIndexInit::cleanup, cls_rgw_client.cc:236-242")
+			Expect(instances("plain")).To(BeEmpty())
+			Expect(c.Object(rookMetaPool, rookRoot, "plain")).To(BeNil())
+		})
 		It("gives the index rgw_override_bucket_index_max_shards shards, unclamped, when it is set", func(ctx SpecContext) {
 			st := open(ctx, map[string]string{"rgw_override_bucket_index_max_shards": "3"})
 			rec, err := st.CreateBucket(ctx, params("plain"))
@@ -186,8 +196,7 @@ var _ = Describe("CreateBucket and DeleteBucket", func() {
 			Expect(shards()).To(HaveLen(3))
 		})
 		DescribeTable("creates the shard objects of an indexless bucket on Squid alone",
-			func(ctx SpecContext, release string, wantShards int) {
-				c.SetRequiredOSDRelease(release)
+			func(ctx SpecContext, wantShards int) {
 				indexless()
 				st := open(ctx, nil)
 				rec, err := st.CreateBucket(ctx, params("plain"))
@@ -196,8 +205,8 @@ var _ = Describe("CreateBucket and DeleteBucket", func() {
 				Expect(rec.Info.Layout.Logs).To(BeEmpty(), "no in-index log for an indexless index")
 				Expect(shards()).To(HaveLen(wantShards))
 			},
-			Entry("Squid's init_index creates them whatever the type, svc_bi_rados.cc:354-372 at v19.2.6", "squid", 11),
-			Entry("Tentacle's creates none, svc_bi_rados.cc:456-458 at v20.2.4", "tentacle", 0),
+			Entry("Squid's init_index creates them whatever the type, svc_bi_rados.cc:354-372 at v19.2.6", cephtest.On(denc.Squid), 11),
+			Entry("Tentacle's creates none, svc_bi_rados.cc:456-458 at v20.2.4", cephtest.On(denc.Tentacle), 0),
 		)
 		It("returns the existing record with BucketAlreadyExists and cleans up the losing instance", func(ctx SpecContext) {
 			first, err := s.CreateBucket(ctx, params("plain"))
@@ -256,7 +265,7 @@ var _ = Describe("CreateBucket and DeleteBucket", func() {
 		})
 		It("tries again with a new instance when the bucket it lost to is gone", func(ctx SpecContext) {
 			calls := 0
-			c.BeforeWrite(rookMetaPool, rookRoot, "plain", func(*fakerados.Object) {
+			c.BeforeWrite(rookMetaPool, rookRoot, "plain", func(*cephstate.Object) {
 				calls++
 				if calls == 1 {
 					ghostEntryPoint("plain")
@@ -266,7 +275,7 @@ var _ = Describe("CreateBucket and DeleteBucket", func() {
 			})
 			rec, err := s.CreateBucket(ctx, params("plain"))
 			Expect(err).NotTo(HaveOccurred())
-			Expect(rec.Info.Bucket.ID).To(Equal(zoneID+".4155.2"), "rgw_rados.cc:2425-2429 continues with a new id")
+			Expect(rec.Info.Bucket.ID).To(Equal(bucketID(2)), "rgw_rados.cc:2425-2429 continues with a new id")
 			Expect(rec.Info.Layout.Logs).To(HaveLen(1), "a fresh layout, where radosgw's carries the first try's log")
 			Expect(instances("plain")).To(Equal([]string{".bucket.meta.plain:" + rec.Info.Bucket.ID}),
 				"the first try's instance is removed, which radosgw leaves behind")
@@ -274,7 +283,7 @@ var _ = Describe("CreateBucket and DeleteBucket", func() {
 			Expect(linked(ctx, s, aliceOwner)).To(Equal([]string{"plain:" + rec.Info.Bucket.ID}))
 		})
 		It("gives up after twenty tries with radosgw's -ENOENT, NoSuchKey with no message", func(ctx SpecContext) {
-			c.BeforeWrite(rookMetaPool, rookRoot, "plain", func(*fakerados.Object) { ghostEntryPoint("plain") })
+			c.BeforeWrite(rookMetaPool, rookRoot, "plain", func(*cephstate.Object) { ghostEntryPoint("plain") })
 			_, err := s.CreateBucket(ctx, params("plain"))
 			Expect(err).To(MatchError(op.ErrNoSuchKey), "rgw_rados.cc:2455-2457 logs and returns -ENOENT")
 			Expect(op.AsError(err).Message).To(BeEmpty())
@@ -282,16 +291,8 @@ var _ = Describe("CreateBucket and DeleteBucket", func() {
 			Expect(shards()).To(BeEmpty())
 			Expect(linked(ctx, s, aliceOwner)).To(BeEmpty())
 		})
-		It("removes the shards it created when one fails to initialize, and writes nothing else", func(ctx SpecContext) {
-			c.FailNextWrite(indexPool, "", ".dir."+zoneID+".4155.1.3", syscall.EIO)
-			_, err := s.CreateBucket(ctx, params("plain"))
-			Expect(err).To(HaveOccurred())
-			Expect(shards()).To(BeEmpty(), "CLSRGWIssueBucketIndexInit::cleanup, cls_rgw_client.cc:236-242")
-			Expect(instances("plain")).To(BeEmpty())
-			Expect(c.Object(rookMetaPool, rookRoot, "plain")).To(BeNil())
-		})
 		It("leaves alone another owner's bucket that lands before its entry point", func(ctx SpecContext) {
-			c.BeforeWrite(rookMetaPool, rookRoot, "plain", func(*fakerados.Object) {
+			c.BeforeWrite(rookMetaPool, rookRoot, "plain", func(*cephstate.Object) {
 				c.BeforeWrite(rookMetaPool, rookRoot, "plain", nil)
 				p := params("plain")
 				p.Owner = bobOwner
@@ -306,7 +307,7 @@ var _ = Describe("CreateBucket and DeleteBucket", func() {
 			Expect(linked(ctx, s, bobOwner)).To(Equal([]string{"plain:" + got.Info.Bucket.ID}))
 		})
 		It("removes its try when the bucket it lost to cannot be read", func(ctx SpecContext) {
-			c.BeforeWrite(rookMetaPool, rookRoot, "plain", func(*fakerados.Object) {
+			c.BeforeWrite(rookMetaPool, rookRoot, "plain", func(*cephstate.Object) {
 				c.BeforeWrite(rookMetaPool, rookRoot, "plain", nil)
 				ghostEntryPoint("plain")
 				c.FailNextRead(rookMetaPool, rookRoot, "plain", syscall.EIO)
@@ -358,7 +359,7 @@ var _ = Describe("CreateBucket and DeleteBucket", func() {
 			seedIndexEntry(c, indexPool, shard, entry("k", 1))
 			Expect(s.DeleteBucket(ctx, rec)).To(MatchError(op.ErrBucketNotEmpty))
 			Expect(c.Object(rookMetaPool, rookRoot, "plain")).NotTo(BeNil())
-			c.Object(indexPool, "", shard).Omap = map[string][]byte{}
+			c.RemoveEntry(indexPool, "", shard, "k")
 			Expect(s.DeleteBucket(ctx, rec)).To(Succeed())
 			Expect(c.Object(rookMetaPool, rookRoot, "plain")).To(BeNil())
 			Expect(instances("plain")).To(BeEmpty())
@@ -400,15 +401,6 @@ var _ = Describe("CreateBucket and DeleteBucket", func() {
 				v1 = meta.ObjKey{Name: "k", Instance: "v1"}
 				versionMeta = rgwcls.DirEntryMeta{Category: rgwcls.CategoryMain, Size: 5, AccountedSize: 5, Mtime: indexMtime}
 			})
-			// openAt sets the cluster's release and opens a store over cl at it.
-			openAt := func(ctx context.Context, cl radosclient.Cluster, release string) *driver.Store {
-				GinkgoHelper()
-				c.SetRequiredOSDRelease(release)
-				st, err := driver.Open(ctx, cl, conf(nil), driver.Options{})
-				Expect(err).NotTo(HaveOccurred())
-				DeferCleanup(st.Close)
-				return st
-			}
 			addVersion := func(ctx context.Context, st *driver.Store, rec *op.BucketRecord) {
 				GinkgoHelper()
 				x := st.NewIndexOpForTest(rec, v1, "add-v1")
@@ -433,8 +425,8 @@ var _ = Describe("CreateBucket and DeleteBucket", func() {
 			}
 
 			DescribeTable("answers BucketNotEmpty and keeps the bucket and the version whole, through the admin index fix, until the version is removed",
-				func(ctx SpecContext, release string) {
-					st := openAt(ctx, c, release)
+				func(ctx SpecContext) {
+					st := open(ctx, nil)
 					rec, err := st.CreateBucket(ctx, params("plain"))
 					Expect(err).NotTo(HaveOccurred())
 					addVersion(ctx, st, rec)
@@ -463,13 +455,13 @@ var _ = Describe("CreateBucket and DeleteBucket", func() {
 					Expect(shards()).To(BeEmpty(), "clean_index")
 					Expect(linked(ctx, st, aliceOwner)).To(BeEmpty())
 				},
-				Entry("on Squid", "squid"),
-				Entry("on Tentacle", "tentacle"),
+				Entry("on Squid", cephtest.On(denc.Squid)),
+				Entry("on Tentacle", cephtest.On(denc.Tentacle)),
 			)
 
 			DescribeTable("deletes a bucket whose stored header counts entries its index does not hold, judging the recount",
-				func(ctx SpecContext, release string, stored uint64) {
-					st := openAt(ctx, c, release)
+				func(ctx SpecContext, stored uint64) {
+					st := open(ctx, nil)
 					rec, err := st.CreateBucket(ctx, params("plain"))
 					Expect(err).NotTo(HaveOccurred())
 					seedShardHeader(c, indexPool, ".dir."+rec.Info.Bucket.ID+".3", rgwcls.DirHeader{Stats: map[uint8]rgwcls.CategoryStats{
@@ -484,39 +476,29 @@ var _ = Describe("CreateBucket and DeleteBucket", func() {
 					Expect(c.Object(rookMetaPool, rookRoot, "plain")).To(BeNil())
 					Expect(shards()).To(BeEmpty())
 				},
-				Entry("on Squid, three entries", "squid", uint64(3)),
-				Entry("on Tentacle, three entries", "tentacle", uint64(3)),
-				Entry("on Squid, a count decremented past zero", "squid", ^uint64(0)),
-				Entry("on Tentacle, a count decremented past zero", "tentacle", ^uint64(0)),
+				Entry("on Squid, three entries", cephtest.On(denc.Squid), uint64(3)),
+				Entry("on Tentacle, three entries", cephtest.On(denc.Tentacle), uint64(3)),
+				Entry("on Squid, a count decremented past zero", cephtest.On(denc.Squid), ^uint64(0)),
+				Entry("on Tentacle, a count decremented past zero", cephtest.On(denc.Tentacle), ^uint64(0)),
 			)
 
 			// rgw-go's index completions run in goroutines of their own, so
 			// a delete answered before DeleteBucket may not yet have reached
 			// the shard: here v1's removal is held there for 200 ms.
 			It("waits for the index completions this gateway sent for the bucket before it reads the counts", func(ctx SpecContext) {
-				ac := &aroundCluster{Cluster: c}
-				st := openAt(ctx, ac, "squid")
+				st := open(ctx, nil)
 				rec, err := st.CreateBucket(ctx, params("plain"))
 				Expect(err).NotTo(HaveOccurred())
 				addVersion(ctx, st, rec)
-				isDel := func(w *radosclient.WriteOp) bool {
-					for _, step := range w.Steps() {
-						if x, ok := step.(*radosclient.ExecStep); ok && x.Method == "bucket_complete_op" {
-							return rgwcls.DecodeCompleteOp(denc.NewDecoder(x.In)).Op == rgwcls.OpDel
-						}
-					}
-					return false
-				}
 				var landed atomic.Bool
-				ac.set(onFirstMatching(isDel, func(send sendFunc) (uint64, error) {
-					time.Sleep(200 * time.Millisecond)
-					defer landed.Store(true)
-					return send()
-				}))
+				gate := c.On(cephtap.Writes, func(o cephtap.Op) bool { return isCompleteDel(o.Write) }).
+					After(func(context.Context, cephtap.Op) { landed.Store(true) }).Hold()
 				x := st.NewIndexOpForTest(rec, v1, "del-v1")
 				Expect(x.Prepare(ctx, rgwcls.OpDel)).To(Succeed())
 				x.CompleteDel(rgwcls.EntryVer{Pool: 7, Epoch: 2}, indexMtime)
+				Eventually(gate.Held).WithTimeout(soon).Should(HaveLen(1))
 				Expect(landed.Load()).To(BeFalse(), "the removal's completion is still held")
+				time.AfterFunc(200*time.Millisecond, gate.Open)
 				Expect(st.DeleteBucket(ctx, rec)).To(Succeed())
 				Expect(landed.Load()).To(BeTrue())
 				Expect(shards()).To(BeEmpty())
@@ -560,7 +542,9 @@ var _ = Describe("CreateBucket and DeleteBucket", func() {
 			st := uncached(ctx)
 			rec, err := st.CreateBucket(ctx, params("plain"))
 			Expect(err).NotTo(HaveOccurred())
-			c.Object(rookMetaPool, rookRoot, "plain").Xattrs[version.XattrName] = encode(version.ObjVersion{Ver: 9, Tag: "other"})
+			c.Edit(rookMetaPool, rookRoot, "plain", func(o *cephstate.Object) {
+				o.Xattrs[version.XattrName] = encode(version.ObjVersion{Ver: 9, Tag: "other"})
+			})
 			Expect(st.DeleteBucket(ctx, rec)).To(Succeed(), "RadosBucket::remove passes a fresh tracker, rgw_sal_rados.cc:441-445")
 			Expect(c.Object(rookMetaPool, rookRoot, "plain")).To(BeNil())
 			Expect(instances("plain")).To(BeEmpty())
@@ -570,7 +554,7 @@ var _ = Describe("CreateBucket and DeleteBucket", func() {
 		It("returns ConcurrentModification and leaves the instance, index and owner link when the entry point changes before its removal", func(ctx SpecContext) {
 			rec, err := s.CreateBucket(ctx, params("plain"))
 			Expect(err).NotTo(HaveOccurred())
-			c.BeforeWrite(rookMetaPool, rookRoot, "plain", func(o *fakerados.Object) {
+			c.BeforeWrite(rookMetaPool, rookRoot, "plain", func(o *cephstate.Object) {
 				c.BeforeWrite(rookMetaPool, rookRoot, "plain", nil)
 				o.Xattrs[version.XattrName] = encode(version.ObjVersion{Ver: 9, Tag: "other"})
 			})
@@ -613,7 +597,7 @@ var _ = Describe("CreateBucket and DeleteBucket", func() {
 		It("tolerates index shards gone after the emptiness check", func(ctx SpecContext) {
 			rec, err := s.CreateBucket(ctx, params("plain"))
 			Expect(err).NotTo(HaveOccurred())
-			c.BeforeWrite(rookMetaPool, rookRoot, "plain", func(*fakerados.Object) {
+			c.BeforeWrite(rookMetaPool, rookRoot, "plain", func(*cephstate.Object) {
 				c.BeforeWrite(rookMetaPool, rookRoot, "plain", nil)
 				for oid := range shards() {
 					c.Remove(indexPool, "", oid)
@@ -653,7 +637,7 @@ var _ = Describe("CreateBucket and DeleteBucket", func() {
 				Expect(err).NotTo(HaveOccurred())
 				oid := ".bucket.meta.plain:" + rec.Info.Bucket.ID
 				raced := false
-				c.BeforeWrite(rookMetaPool, rookRoot, oid, func(o *fakerados.Object) {
+				c.BeforeWrite(rookMetaPool, rookRoot, oid, func(o *cephstate.Object) {
 					if !raced && o != nil && o.Xattrs[op.RemovingAttr] != nil {
 						raced = true
 						o.Xattrs[version.XattrName] = encode(version.ObjVersion{Ver: 9, Tag: "other"})
@@ -674,7 +658,7 @@ var _ = Describe("CreateBucket and DeleteBucket", func() {
 			rec, err := s.CreateBucket(ctx, params("plain"))
 			Expect(err).NotTo(HaveOccurred())
 			writes := 0
-			c.BeforeWrite(rookMetaPool, "users.uid", "alice.buckets", func(*fakerados.Object) {
+			c.BeforeWrite(rookMetaPool, "users.uid", "alice.buckets", func(*cephstate.Object) {
 				writes++
 				if writes == 2 {
 					c.Remove(rookMetaPool, "users.uid", "alice.buckets")
@@ -716,8 +700,7 @@ var _ = Describe("CreateBucket and DeleteBucket", func() {
 			Expect(shards()).To(BeEmpty(), "the index is cleaned")
 			Expect(linked(ctx, s, aliceOwner)).To(BeEmpty(), "the owner's list names no bucket that is gone")
 		})
-		It("answers Tentacle's NoSuchKey for an indexless bucket it created, and keeps the bucket", func(ctx SpecContext) {
-			c.SetRequiredOSDRelease("tentacle")
+		It("answers Tentacle's NoSuchKey for an indexless bucket it created, and keeps the bucket", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 			indexless()
 			st := open(ctx, nil)
 			rec, err := st.CreateBucket(ctx, params("plain"))
@@ -748,10 +731,10 @@ var _ = Describe("CreateBucket and DeleteBucket", func() {
 			It("drops the entry of a bucket carrying user.rgw.lc as the delete's last step, and releases the shard", func(ctx SpecContext) {
 				withLC(ctx)
 				instance := ".bucket.meta.plain:" + rec.Info.Bucket.ID
-				var instanceThen *fakerados.Object
+				var instanceThen *cephstate.Object
 				var listedThen []string
 				shardsThen := -1
-				c.BeforeWrite(rookLCPool, rookLCNS, lcShard, func(*fakerados.Object) {
+				c.BeforeWrite(rookLCPool, rookLCNS, lcShard, func(*cephstate.Object) {
 					instanceThen = c.Object(rookMetaPool, rookRoot, instance)
 					listedThen = linked(ctx, s, aliceOwner)
 					shardsThen = len(shards())
@@ -814,7 +797,7 @@ var _ = Describe("CreateBucket and DeleteBucket", func() {
 
 			It("keeps the entry of a bucket whose removal fails after the multipart abort", func(ctx SpecContext) {
 				withLC(ctx)
-				c.BeforeWrite(rookMetaPool, rookRoot, "plain", func(o *fakerados.Object) {
+				c.BeforeWrite(rookMetaPool, rookRoot, "plain", func(o *cephstate.Object) {
 					c.BeforeWrite(rookMetaPool, rookRoot, "plain", nil)
 					o.Xattrs[version.XattrName] = encode(version.ObjVersion{Ver: 9, Tag: "other"})
 				})

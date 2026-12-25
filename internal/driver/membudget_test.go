@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -19,28 +21,18 @@ import (
 	"golang.org/x/sync/semaphore"
 
 	"github.com/jhoblitt/rgw-go/internal/compression"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
-
-// uniqueRand returns a different string of digits on every call, so
-// concurrent writes get tail prefixes and tags of their own.
-func uniqueRand() func(int) string {
-	var n atomic.Int64
-	return func(k int) string {
-		s := fmt.Sprintf("%031d", n.Add(1))
-		return s[:min(k, len(s))]
-	}
-}
 
 // limitedCluster is a cluster whose pools let ops run sem's weight at a
 // time, as the in-flight limiter does: held only while an op runs.
 type limitedCluster struct {
-	*fakerados.Cluster
+	radosclient.Cluster
 	sem *semaphore.Weighted
 }
 
@@ -89,24 +81,17 @@ func (w *matchWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-var _ = Describe("the memory budget", func() {
+var _ = Describe("the memory budget", cephtest.CheckCluster, func() {
 	var (
-		c   *fakerados.Cluster
+		c   *site
 		s   *driver.Store
 		rec *op.BucketRecord
 	)
 	var zlibClass string
-	open := func(ctx context.Context, cl radosclient.Cluster) {
-		GinkgoHelper()
-		rel := denc.Squid
-		var err error
-		s, err = driver.Open(ctx, cl, conf(nil), driver.Options{Release: &rel})
-		Expect(err).NotTo(HaveOccurred())
-		s.SetRandForTest(uniqueRand())
-	}
+
 	BeforeEach(func(ctx SpecContext) {
 		zlibClass = compClass(compression.Zlib)
-		c = newPutCluster()
+		c = newPutSite(ctx)
 		// The fixture's period caps a bucket at 7 objects, fewer than a spec
 		// of many transfers writes.
 		editRoot(c, meta.PeriodOID("period-ceph-objectstore", 1), meta.DecodePeriod, func(p *meta.Period) {
@@ -116,7 +101,10 @@ var _ = Describe("the memory budget", func() {
 		rec = testBucket(putBucketID, 11)
 		seedShards(c, rec)
 		seedRecordInstance(c, rec)
-		open(ctx, c)
+		var err error
+		s, err = openOn(ctx, c, nil, driver.Options{})
+		Expect(err).NotTo(HaveOccurred())
+		s.SetRandForTest(uniqueRand())
 	})
 	key := func(name string, i int) meta.ObjKey { return meta.ObjKey{Name: name + strconv.Itoa(i)} }
 	held := func() int64 { return s.MemoryBudgetForTest().Held }
@@ -156,7 +144,7 @@ var _ = Describe("the memory budget", func() {
 	// included, which goes back when the request's context ends.
 	drained := func() {
 		GinkgoHelper()
-		Eventually(held).WithTimeout(time.Second).WithPolling(time.Millisecond).Should(BeZero())
+		Eventually(held).WithTimeout(soon).WithPolling(time.Millisecond).Should(BeZero())
 	}
 	// all runs each of fns at once and returns their errors, nil for none.
 	all := func(fns ...func() error) []error {
@@ -198,13 +186,14 @@ var _ = Describe("the memory budget", func() {
 	stallTails := func(ctx context.Context, n int) (stop func()) {
 		GinkgoHelper()
 		data := mibPattern(4 + 4*n)
+		others := poolObjects(ctx, c, testDataPool, "")
 		mustPut(ctx, meta.ObjKey{Name: "stalling"}, data, "")
 		st, err := s.StatObject(ctx, rec, meta.ObjKey{Name: "stalling"})
 		Expect(err).NotTo(HaveOccurred())
 		release := make(chan struct{})
 		var once sync.Once
 		for _, oid := range poolObjects(ctx, c, testDataPool, "") {
-			if strings.Contains(oid, "__shadow_") {
+			if strings.Contains(oid, "__shadow_") && !slices.Contains(others, oid) {
 				c.BeforeRead(testDataPool, "", oid, func() { <-release })
 			}
 		}
@@ -216,7 +205,7 @@ var _ = Describe("the memory budget", func() {
 			Should(HaveField("PieceHeld", BeEquivalentTo(n*(4<<20))), "the stalled GET holds its pieces")
 		return func() {
 			once.Do(func() { close(release) })
-			Eventually(done).WithTimeout(5 * time.Second).Should(Receive(BeNil()))
+			Eventually(done).WithTimeout(soon).Should(Receive(BeNil()))
 		}
 	}
 
@@ -361,7 +350,11 @@ var _ = Describe("the memory budget", func() {
 		}, SpecTimeout(deadlockTimeout))
 
 		It("lets transfers finish under an in-flight limiter that runs one op at a time", func(ctx SpecContext) {
-			open(ctx, limitedCluster{Cluster: c, sem: semaphore.NewWeighted(1)})
+			var err error
+			s, err = driver.Open(ctx, limitedCluster{Cluster: c.Tap, sem: semaphore.NewWeighted(1)}, c.options(nil), driver.Options{})
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(s.Close)
+			s.SetRandForTest(uniqueRand())
 			data := mibPattern(20)
 			mustPut(ctx, meta.ObjKey{Name: "big"}, data, "")
 			st, err := s.StatObject(ctx, rec, meta.ObjKey{Name: "big"})
@@ -412,7 +405,7 @@ var _ = Describe("the memory budget", func() {
 			Consistently(done).WithTimeout(200*time.Millisecond).WithPolling(10*time.Millisecond).ShouldNot(Receive(),
 				"past the deadline, a GET that has started waits")
 			stop()
-			Eventually(done).WithTimeout(5 * time.Second).Should(Receive(BeNil()))
+			Eventually(done).WithTimeout(soon).Should(Receive(BeNil()))
 			Expect(sink.Bytes()).To(Equal(data))
 		}, SpecTimeout(10*time.Second))
 
@@ -437,7 +430,7 @@ var _ = Describe("the memory budget", func() {
 			Consistently(done).WithTimeout(200*time.Millisecond).WithPolling(10*time.Millisecond).ShouldNot(Receive(),
 				"its head held, its pieces wait")
 			stop()
-			Eventually(done).WithTimeout(5 * time.Second).Should(Receive(BeNil()))
+			Eventually(done).WithTimeout(soon).Should(Receive(BeNil()))
 			settle(s)
 			Expect(read(ctx, meta.ObjKey{Name: "k"})).To(Equal(data))
 		}, SpecTimeout(10*time.Second))
@@ -472,7 +465,7 @@ var _ = Describe("the memory budget", func() {
 			Expect(s.ReadObject(reqCtx, st, op.ByteRange{Length: st.Size}, io.Discard)).To(Succeed())
 			Expect(prefetched()).To(BeEquivalentTo(4<<20), "written, the copy lives on in the request's state")
 			end()
-			Eventually(prefetched).WithTimeout(time.Second).WithPolling(time.Millisecond).Should(BeZero(),
+			Eventually(prefetched).WithTimeout(soon).WithPolling(time.Millisecond).Should(BeZero(),
 				"the request ended, and its copy with it")
 		})
 
@@ -542,7 +535,7 @@ var _ = Describe("the memory budget", func() {
 		release := func() {}
 		var once sync.Once
 		st2 := s
-		c.BeforeWrite(testDataPool, "", tails[0], func(*fakerados.Object) { once.Do(func() { release = st2.FillMemoryBudgetForTest() }) })
+		c.BeforeWrite(testDataPool, "", tails[0], func(*cephstate.Object) { once.Do(func() { release = st2.FillMemoryBudgetForTest() }) })
 		DeferCleanup(func() { release() })
 		reqCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
@@ -598,7 +591,7 @@ var _ = Describe("the memory budget", func() {
 			Eventually(holdHeld).WithTimeout(5*time.Second).WithPolling(time.Millisecond).Should(BeEquivalentTo(4<<20+10<<20),
 				"a 4 MiB head, a 4 MiB plaintext block and room for its 6 MiB encoded form")
 			cancel()
-			Eventually(done).WithTimeout(5 * time.Second).Should(Receive(MatchError(context.Canceled)))
+			Eventually(done).WithTimeout(soon).Should(Receive(MatchError(context.Canceled)))
 			drained()
 		})
 
@@ -617,7 +610,7 @@ var _ = Describe("the memory budget", func() {
 			Eventually(holdHeld).WithTimeout(5*time.Second).WithPolling(time.Millisecond).Should(BeEquivalentTo(10<<20),
 				"a part keeps no head, only the compressor's buffers")
 			cancel()
-			Eventually(done).WithTimeout(5 * time.Second).Should(Receive(MatchError(context.Canceled)))
+			Eventually(done).WithTimeout(soon).Should(Receive(MatchError(context.Canceled)))
 			drained()
 		})
 
@@ -629,7 +622,7 @@ var _ = Describe("the memory budget", func() {
 			s.SetRandForTest(fixedRand(secondPrefix))
 			release := make(chan struct{})
 			var once sync.Once
-			c.BeforeWrite(coldPool, "", tailOID(secondPrefix, 0), func(*fakerados.Object) { once.Do(func() { <-release }) })
+			c.BeforeWrite(coldPool, "", tailOID(secondPrefix, 0), func(*cephstate.Object) { once.Do(func() { <-release }) })
 			done := make(chan error, 1)
 			go func() {
 				_, err := s.CopyObject(ctx, st, rec, meta.ObjKey{Name: "dst"}, op.CopyParams{Attrs: attrsWithACL(initiator), StorageClass: "COLD", Tag: "tx-copy"})
@@ -638,7 +631,7 @@ var _ = Describe("the memory budget", func() {
 			Eventually(holdHeld).WithTimeout(5*time.Second).WithPolling(time.Millisecond).Should(BeEquivalentTo(16<<20),
 				"the 16 MiB read window; the COLD pool keeps no head and does not compress")
 			close(release)
-			Eventually(done).WithTimeout(5 * time.Second).Should(Receive(BeNil()))
+			Eventually(done).WithTimeout(soon).Should(Receive(BeNil()))
 			drained()
 		})
 
@@ -658,7 +651,7 @@ var _ = Describe("the memory budget", func() {
 			}()
 			Eventually(holdHeld).WithTimeout(5*time.Second).WithPolling(time.Millisecond).Should(BeEquivalentTo(4<<20), "the source's 4 MiB head")
 			close(release)
-			Eventually(done).WithTimeout(5 * time.Second).Should(Receive(BeNil()))
+			Eventually(done).WithTimeout(soon).Should(Receive(BeNil()))
 			drained()
 		})
 
@@ -673,7 +666,7 @@ var _ = Describe("the memory budget", func() {
 			Expect(err).NotTo(HaveOccurred())
 			release := make(chan struct{})
 			var once sync.Once
-			c.BeforeWrite(testDataPool, "", partHeadOID("mp."+up.ID, 1), func(*fakerados.Object) { once.Do(func() { <-release }) })
+			c.BeforeWrite(testDataPool, "", partHeadOID("mp."+up.ID, 1), func(*cephstate.Object) { once.Do(func() { <-release }) })
 			done := make(chan error, 1)
 			go func() {
 				_, err := s.CopyPart(ctx, up, 1, st, op.ByteRange{Length: uint64(len(plain))})
@@ -682,7 +675,7 @@ var _ = Describe("the memory budget", func() {
 			Eventually(holdHeld).WithTimeout(5*time.Second).WithPolling(time.Millisecond).Should(Equal(16<<20+decoderOf(st)),
 				"the 16 MiB read window and the decoder's blocks; the plain upload does not compress")
 			close(release)
-			Eventually(done).WithTimeout(5 * time.Second).Should(Receive(BeNil()))
+			Eventually(done).WithTimeout(soon).Should(Receive(BeNil()))
 			drained()
 		})
 
@@ -694,9 +687,9 @@ var _ = Describe("the memory budget", func() {
 			sink := &gateSink{release: make(chan struct{})}
 			done := make(chan error, 1)
 			go func() { done <- s.ReadObject(ctx, st, op.ByteRange{Length: uint64(len(plain))}, sink) }()
-			Eventually(holdHeld).WithTimeout(5 * time.Second).WithPolling(time.Millisecond).Should(Equal(decoderOf(st)))
+			Eventually(holdHeld).WithTimeout(soon).WithPolling(time.Millisecond).Should(Equal(decoderOf(st)))
 			close(sink.release)
-			Eventually(done).WithTimeout(5 * time.Second).Should(Receive(BeNil()))
+			Eventually(done).WithTimeout(soon).Should(Receive(BeNil()))
 			drained()
 		})
 	})

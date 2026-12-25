@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -21,7 +23,8 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // A radosgw's write naming a versionId on a bucket whose versioning was never
@@ -31,13 +34,13 @@ import (
 // and a delete naming no version of it removes the null version
 // (docs/differences.md, "A DELETE of a key with versions on a bucket never
 // versioned removes the null version").
-var _ = Describe("a delete naming no version of a key with versions, on a bucket never versioned", func() {
+var _ = Describe("a delete naming no version of a key with versions, on a bucket never versioned", cephtest.CheckCluster, func() {
 	const (
 		day      = 10 * time.Second // rgw_lc_debug_interval
 		nullBody = 6 << 20
 	)
 	var (
-		c     *fakerados.Cluster
+		c     *site
 		clk   *specClock
 		s     *driver.Store
 		rec   *op.BucketRecord
@@ -46,18 +49,15 @@ var _ = Describe("a delete naming no version of a key with versions, on a bucket
 		written time.Time
 		etag    string
 	)
-	open := func(ctx context.Context, rel denc.Release, cache string) {
+	open := func(ctx context.Context, cache string) {
 		GinkgoHelper()
 		DeferCleanup(driver.CaptureDebugLog(GinkgoWriter))
-		c = newPutCluster()
+		c = newPutSite(ctx)
 		clk = &specClock{t: time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)}
 		etag = md5hex(bytes.Repeat([]byte("n"), nullBody))
-		c.SetClock(clk.Now)
 		var err error
-		s, err = driver.Open(ctx, c, conf(map[string]string{"rgw_lc_debug_interval": "10", "rgw_lc_max_objs": "1", "rgw_lc_max_wp_worker": "1", "rgw_cache_enabled": cache}),
-			driver.Options{Release: &rel})
+		s, err = openOn(ctx, c, map[string]string{"rgw_lc_debug_interval": "10", "rgw_lc_max_objs": "1", "rgw_lc_max_wp_worker": "1", "rgw_cache_enabled": cache}, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(s.Close)
 		driver.SetClock(s, clk.Now)
 		rec, err = s.CreateBucket(ctx, op.CreateBucketParams{
 			Name: "b", Owner: initiator, Zonegroup: "zg-ceph-objectstore", Placement: meta.PlacementRule{Name: "default-placement"},
@@ -96,7 +96,7 @@ var _ = Describe("a delete naming no version of a key with versions, on a bucket
 		return v
 	}
 	headOID := func() string { return rec.Info.Bucket.Marker + "_k" }
-	head := func() *fakerados.Object { return c.Object(testDataPool, "", headOID()) }
+	head := func() *cephstate.Object { return c.Object(testDataPool, "", headOID()) }
 	// nullTails is the null version's tail objects.
 	nullTails := func(ctx context.Context) []string {
 		GinkgoHelper()
@@ -211,8 +211,9 @@ var _ = Describe("a delete naming no version of a key with versions, on a bucket
 	// giveOLHAttrs gives the object at oid what a write naming a versionId
 	// gives a key's head before it links the version.
 	giveOLHAttrs := func(oid string) {
-		x := c.Object(testDataPool, "", oid).Xattrs
-		x[meta.AttrOLHVer], x[meta.AttrOLHIDTag] = []byte("1"), []byte("an-olh-tag")
+		c.Edit(testDataPool, "", oid, func(o *cephstate.Object) {
+			o.Xattrs[meta.AttrOLHVer], o.Xattrs[meta.AttrOLHIDTag] = []byte("1"), []byte("an-olh-tag")
+		})
 	}
 	// setVersioning sets the bucket's flags as another gateway's
 	// PutBucketVersioning does, and returns its record.
@@ -228,8 +229,8 @@ var _ = Describe("a delete naming no version of a key with versions, on a bucket
 	}
 
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Describe("on "+rel.String(), func() {
-			BeforeEach(func(ctx SpecContext) { open(ctx, rel, "false") })
+		Describe("on "+rel.String(), cephtest.On(rel), func() {
+			BeforeEach(func(ctx SpecContext) { open(ctx, "false") })
 			AfterEach(func() { settle(s) })
 
 			for _, aliased := range []bool{false, true} {
@@ -508,7 +509,7 @@ var _ = Describe("a delete naming no version of a key with versions, on a bucket
 				put(ctx, rec, "", []byte("first"))
 				giveOLHAttrs(headOID())
 				pending := meta.AttrOLHPendingPrefix + meta.NewOLHOpTag(clk.Now())
-				head().Xattrs[pending] = encode(meta.OLHPendingInfo{Time: clk.Now()})
+				c.Edit(testDataPool, "", headOID(), func(o *cephstate.Object) { o.Xattrs[pending] = encode(meta.OLHPendingInfo{Time: clk.Now()}) })
 				Expect(s.DeleteObject(ctx, rec, plainKey, op.DeleteParams{})).To(Equal(&op.DeleteObjectResult{}))
 				settle(s)
 				Expect(head()).NotTo(BeNil(), "the write's link needs the head")
@@ -516,17 +517,16 @@ var _ = Describe("a delete naming no version of a key with versions, on a bucket
 				Expect(head().Xattrs).To(HaveKey(pending))
 			})
 
-			DescribeTable("leaves the head of an OLH no version was linked in to a write that has reached it", func(ctx SpecContext, write func(o *fakerados.Object)) {
+			DescribeTable("leaves the head of an OLH no version was linked in to a write that has reached it", func(ctx SpecContext, write func(o *cephstate.Object)) {
 				put(ctx, rec, "", []byte("first"))
 				giveOLHAttrs(headOID())
 				raced := false
-				c.BeforeWrite(testDataPool, "", headOID(), func(o *fakerados.Object) {
+				c.BeforeWrite(testDataPool, "", headOID(), func(o *cephstate.Object) {
 					if raced || len(o.Data) > 0 {
 						return
 					}
 					raced = true
 					write(o)
-					o.Version++
 				})
 				Expect(s.DeleteObject(ctx, rec, plainKey, op.DeleteParams{})).To(Equal(&op.DeleteObjectResult{}))
 				settle(s)
@@ -534,21 +534,21 @@ var _ = Describe("a delete naming no version of a key with versions, on a bucket
 				Expect(head()).NotTo(BeNil())
 				Expect(listed(ctx, true)).To(BeEmpty(), "the write has not linked its version yet")
 			},
-				Entry("with its data", func(o *fakerados.Object) {
+				Entry("with its data", func(o *cephstate.Object) {
 					o.Data, o.Xattrs[meta.AttrIDTag] = []byte("newer"), []byte("another-write")
 				}),
-				Entry("with its ETag", func(o *fakerados.Object) { o.Xattrs[meta.AttrETag] = []byte("newer") }),
-				Entry("with its pending modification", func(o *fakerados.Object) {
+				Entry("with its ETag", func(o *cephstate.Object) { o.Xattrs[meta.AttrETag] = []byte("newer") }),
+				Entry("with its pending modification", func(o *cephstate.Object) {
 					o.Xattrs[meta.AttrOLHPendingPrefix+meta.NewOLHOpTag(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))] = encode(meta.OLHPendingInfo{Time: time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)})
 				}),
-				Entry("with another OLH", func(o *fakerados.Object) { o.Xattrs[meta.AttrOLHIDTag] = []byte("another-olh") }),
+				Entry("with another OLH", func(o *cephstate.Object) { o.Xattrs[meta.AttrOLHIDTag] = []byte("another-olh") }),
 			)
 
 			It("removes an unindexed object only while it is the one read", func(ctx SpecContext) {
 				makeIndexless(ctx)
 				put(ctx, rec, "", []byte("null"))
 				giveOLHAttrs(headOID())
-				c.BeforeWrite(testDataPool, "", headOID(), func(o *fakerados.Object) {
+				c.BeforeWrite(testDataPool, "", headOID(), func(o *cephstate.Object) {
 					o.Data, o.Xattrs[meta.AttrIDTag] = []byte("newer"), []byte("another-write")
 				})
 				Expect(s.DeleteObject(ctx, rec, plainKey, op.DeleteParams{})).Error().To(MatchError(op.ErrConcurrentModification))
@@ -632,14 +632,14 @@ var _ = Describe("a delete naming no version of a key with versions, on a bucket
 			})
 
 			It("finds the versioning another gateway set in the stored record, not the one it has cached", func(ctx SpecContext) {
-				open(ctx, rel, "true")
+				open(ctx, "true")
 				driver.EnableCacheForTest(s)
 				seed(ctx, true, false)
 				stale, err := s.GetBucket(ctx, "", "b")
 				Expect(err).NotTo(HaveOccurred())
 				set := stale.Info
 				set.Flags |= meta.BucketVersioned
-				c.Object(rookMetaPool, rookRoot, set.Bucket.InstanceOID()).Data = encode(set)
+				c.Edit(rookMetaPool, rookRoot, set.Bucket.InstanceOID(), func(o *cephstate.Object) { o.Data = encode(set) })
 				cached, err := s.GetBucket(ctx, "", "b")
 				Expect(err).NotTo(HaveOccurred())
 				Expect(cached.Info.Versioned()).To(BeFalse(), "the gateway missed the change")

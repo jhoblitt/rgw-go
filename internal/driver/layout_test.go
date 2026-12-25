@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -5,7 +7,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,8 +19,9 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // The documents here are written out by hand from RadosObject::dump_obj_layout
@@ -29,7 +31,7 @@ import (
 // at the top level. The manifests of the striped and the multipart object are
 // the ones radosgw v19.2.6 wrote for the populated cluster, and their dumps are
 // the ones its object stat printed, without the whitespace.
-var _ = Describe("ObjectLayout", func() {
+var _ = Describe("ObjectLayout", cephtest.CheckCluster, func() {
 	const (
 		pool = testDataPool
 		// plainBucket is rgw_bucket::dump of the bucket {plain, m1, m1}.
@@ -40,7 +42,7 @@ var _ = Describe("ObjectLayout", func() {
 		goldMarker = "e7bceed5-d2a6-4b0b-b484-cac20e0beb53.4156.1"
 	)
 	var (
-		c     *fakerados.Cluster
+		c     *site
 		plain *op.BucketRecord
 	)
 	raw := func(oid, loc string) string {
@@ -86,14 +88,12 @@ var _ = Describe("ObjectLayout", func() {
 		return e.Bytes()
 	}
 	put := func(oid string, data []byte, attrs map[string][]byte) {
-		c.Put(pool, "", oid, data)
-		maps.Copy(c.Object(pool, "", oid).Xattrs, attrs)
+		storeOn(c, pool, "", oid, data, attrs)
 	}
 	open := func(ctx context.Context, rel denc.Release) *driver.Store {
 		GinkgoHelper()
-		s, err := driver.Open(ctx, c, conf(map[string]string{"rgw_zone": "ceph-objectstore"}), driver.Options{Release: &rel})
+		s, err := openOn(ctx, c, map[string]string{"rgw_zone": "ceph-objectstore"}, driver.Options{Release: &rel})
 		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(s.Close)
 		return s
 	}
 	layout := func(ctx context.Context, s *driver.Store, rec *op.BucketRecord, key string) (string, error) {
@@ -110,7 +110,7 @@ var _ = Describe("ObjectLayout", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(n).To(Equal(doc.Len()), "WriteTo's count")
 		Expect(int64(out.Len())).To(Equal(doc.Len()), "the bytes written")
-		return out.String(), nil
+		return strings.ReplaceAll(out.String(), `"pool":"`+c.Place(pool, "").String()+`"`, `"pool":"`+pool+`"`), nil
 	}
 	// golden reads the manifest radosgw stored for name and the dump its
 	// object stat printed, compacted as a JSONFormatter writes it.
@@ -126,13 +126,8 @@ var _ = Describe("ObjectLayout", func() {
 		return bin, out.Bytes()
 	}
 
-	BeforeEach(func() {
-		if storeless.Current() {
-			c, plain = nil, nil
-			return
-		}
-		c = driver.NewCluster()
-		c.RegisterClass("version", fakerados.VersionClass(), fakerados.VersionWriteMethods...)
+	BeforeEach(func(ctx SpecContext) {
+		c = newSite(ctx)
 		seedRookZone(c, "ceph-objectstore", true)
 		plain = &op.BucketRecord{Info: meta.BucketInfo{
 			Bucket:        meta.BucketID{Name: "plain", Marker: "m1", ID: "m1"},
@@ -141,33 +136,36 @@ var _ = Describe("ObjectLayout", func() {
 	})
 
 	It("lays out an object in its head as its one stripe", func(ctx SpecContext) {
-		put("m1_small.bin", make([]byte, 1024), map[string][]byte{meta.AttrManifest: encodeAt(inHead("small.bin", 1024), denc.Squid)})
-		Expect(layout(ctx, open(ctx, denc.Squid), plain, "small.bin")).To(Equal(inHeadDoc("small.bin", "m1_small.bin", "", "1024")))
+		put("m1_small.bin", make([]byte, 1024), map[string][]byte{meta.AttrManifest: encodeAt(inHead("small.bin", 1024), cephlink.Release())})
+		Expect(layout(ctx, open(ctx, cephlink.Release()), plain, "small.bin")).To(Equal(inHeadDoc("small.bin", "m1_small.bin", "", "1024")))
 	})
 
 	It("names an object whose key starts with _ by its escaped oid and its locator", func(ctx SpecContext) {
-		put("m1___underscore", make([]byte, 5), map[string][]byte{meta.AttrManifest: encodeAt(inHead("_underscore", 5), denc.Squid)})
-		Expect(layout(ctx, open(ctx, denc.Squid), plain, "_underscore")).
+		c.Store(pool, "", "m1___underscore", &cephstate.Object{
+			Data: make([]byte, 5), Locator: "m1__underscore",
+			Xattrs: map[string][]byte{meta.AttrManifest: encodeAt(inHead("_underscore", 5), cephlink.Release())},
+		})
+		Expect(layout(ctx, open(ctx, cephlink.Release()), plain, "_underscore")).
 			To(Equal(inHeadDoc("_underscore", "m1___underscore", "m1__underscore", "5")))
 	})
 
 	It("lays out a compressed object in its stored bytes, not its original size", func(ctx SpecContext) {
 		ci := meta.CompressionInfo{Type: "zlib", OrigSize: 1000, Blocks: []meta.CompressionBlock{{Len: 300}}}
 		put("m1_comp.bin", make([]byte, 300), map[string][]byte{
-			meta.AttrManifest: encodeAt(inHead("comp.bin", 300), denc.Squid), meta.AttrCompression: encode(ci),
+			meta.AttrManifest: encodeAt(inHead("comp.bin", 300), cephlink.Release()), meta.AttrCompression: encode(ci),
 		})
-		Expect(layout(ctx, open(ctx, denc.Squid), plain, "comp.bin")).To(Equal(inHeadDoc("comp.bin", "m1_comp.bin", "", "300")))
+		Expect(layout(ctx, open(ctx, cephlink.Release()), plain, "comp.bin")).To(Equal(inHeadDoc("comp.bin", "m1_comp.bin", "", "300")))
 	})
 
 	It("lays out an empty object as no stripes, its iterators seeking past a head that holds nothing", func(ctx SpecContext) {
-		put("m1_empty", nil, map[string][]byte{meta.AttrManifest: encodeAt(inHead("empty", 0), denc.Squid)})
+		put("m1_empty", nil, map[string][]byte{meta.AttrManifest: encodeAt(inHead("empty", 0), cephlink.Release())})
 		// Both iterators seek to 0 on the rule, as head_size is 0: stripe_ofs
 		// wraps back to 0, and cur_stripe stays the int -1, as no head holds
 		// data to bump it past.
 		iter := `{"part_ofs":4194304,"stripe_ofs":0,"ofs":0,"stripe_size":0,"cur_part_id":0,"cur_stripe":-1,"cur_override_prefix":"",` +
 			`"location":{"placement_rule":"default-placement","obj":{"bucket":` + plainBucket +
 			`,"key":{"name":"empty","instance":"","ns":""}},` + noRaw + `}}`
-		Expect(layout(ctx, open(ctx, denc.Squid), plain, "empty")).To(Equal(`{"head":` + raw("m1_empty", "") +
+		Expect(layout(ctx, open(ctx, cephlink.Release()), plain, "empty")).To(Equal(`{"head":` + raw("m1_empty", "") +
 			`,"manifest":{"objs":[],"obj_size":0,"explicit_objs":false,"head_size":0,"max_head_size":4194304,"prefix":".Pfx_",` +
 			`"rules":[{"key":0,"val":{"start_part_num":0,"start_ofs":4194304,"part_size":0,"stripe_max_size":4194304,"override_prefix":""}}],` +
 			`"tail_instance":"","tail_placement":{"bucket":` + plainBucket + `,"placement_rule":"default-placement"},"tier_type":"",` +
@@ -185,11 +183,11 @@ var _ = Describe("ObjectLayout", func() {
 		m.Rules = map[uint64]meta.ManifestRule{0: {StartPartNum: 1, StripeMaxSize: 4 << 20}}
 		m.HeadPlacementRule = plain.Info.PlacementRule
 		m.TailPlacement = meta.BucketPlacement{Bucket: plain.Info.Bucket, PlacementRule: plain.Info.PlacementRule}
-		put("m1_mp", nil, map[string][]byte{meta.AttrManifest: encodeAt(m, denc.Squid)})
+		put("m1_mp", nil, map[string][]byte{meta.AttrManifest: encodeAt(m, cephlink.Release())})
 		iter := `{"part_ofs":0,"stripe_ofs":0,"ofs":0,"stripe_size":0,"cur_part_id":1,"cur_stripe":0,"cur_override_prefix":"",` +
 			`"location":{"placement_rule":"default-placement","obj":{"bucket":` + plainBucket +
 			`,"key":{"name":"mp.2~x.1","instance":"","ns":"multipart"}},` + noRaw + `}}`
-		Expect(layout(ctx, open(ctx, denc.Squid), plain, "mp")).To(Equal(`{"head":` + raw("m1_mp", "") +
+		Expect(layout(ctx, open(ctx, cephlink.Release()), plain, "mp")).To(Equal(`{"head":` + raw("m1_mp", "") +
 			`,"manifest":{"objs":[],"obj_size":0,"explicit_objs":false,"head_size":0,"max_head_size":0,"prefix":"mp.2~x",` +
 			`"rules":[{"key":0,"val":{"start_part_num":1,"start_ofs":0,"part_size":0,"stripe_max_size":4194304,"override_prefix":""}}],` +
 			`"tail_instance":"","tail_placement":{"bucket":` + plainBucket + `,"placement_rule":"default-placement"},"tier_type":"",` +
@@ -205,7 +203,7 @@ var _ = Describe("ObjectLayout", func() {
 		put(goldMarker+"_large.bin", make([]byte, 4<<20), map[string][]byte{meta.AttrManifest: bin})
 		shadow := goldMarker + "__shadow_.AkTbQPoXT3s8QcthZt-DpS5NPRLqS5u_"
 		head := raw(goldMarker+"_large.bin", "")
-		Expect(layout(ctx, open(ctx, denc.Squid), rec, "large.bin")).To(Equal(`{"head":` + head + `,"manifest":` + string(dump) +
+		Expect(layout(ctx, open(ctx, cephlink.Release()), rec, "large.bin")).To(Equal(`{"head":` + head + `,"manifest":` + string(dump) +
 			`,"data_location":[` + stripe("0", head, "4194304") + `,` + stripe("4194304", raw(shadow+"1", ""), "4194304") + `,` +
 			stripe("8388608", raw(shadow+"2", ""), "2097152") + `]}`))
 	})
@@ -220,7 +218,7 @@ var _ = Describe("ObjectLayout", func() {
 		const prefix = "multipart.bin.2~vXcCS0UgSATwQOecOwRkZrWyEyux7jO"
 		part := func(n string) string { return raw(goldMarker+"__multipart_"+prefix+"."+n, "") }
 		shadow := func(n string) string { return raw(goldMarker+"__shadow_"+prefix+"."+n, "") }
-		Expect(layout(ctx, open(ctx, denc.Squid), rec, "multipart.bin")).To(Equal(`{"head":` + raw(goldMarker+"_multipart.bin", "") +
+		Expect(layout(ctx, open(ctx, cephlink.Release()), rec, "multipart.bin")).To(Equal(`{"head":` + raw(goldMarker+"_multipart.bin", "") +
 			`,"manifest":` + string(dump) + `,"data_location":[` +
 			stripe("0", part("1"), "4194304") + `,` + stripe("4194304", shadow("1_1"), "4194304") + `,` +
 			stripe("8388608", part("2"), "4194304") + `,` + stripe("12582912", shadow("2_1"), "4194304") + `,` +
@@ -235,9 +233,9 @@ var _ = Describe("ObjectLayout", func() {
 			put("m1_cold.bin", make([]byte, 3), map[string][]byte{meta.AttrManifest: encodeAt(m, rel)})
 			Expect(layout(ctx, open(ctx, rel), plain, "cold.bin")).To(want)
 		},
-		Entry("leaving a cloud-s3-glacier tier out on Squid, as v19.2.7 does", denc.Squid,
+		Entry("leaving a cloud-s3-glacier tier out on Squid, as v19.2.7 does", cephtest.On(denc.Squid), denc.Squid,
 			ContainSubstring(`"tier_type":"cloud-s3-glacier","begin_iter":`)),
-		Entry("writing it on Tentacle", denc.Tentacle,
+		Entry("writing it on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle,
 			ContainSubstring(`"tier_type":"cloud-s3-glacier","tier_config":{"name":"glacier","tier_placement":`)),
 	)
 
@@ -259,21 +257,21 @@ var _ = Describe("ObjectLayout", func() {
 			Expect(doc).To(ContainSubstring(`"s3":{"endpoint":"http://cloud","access_key":"AKCLOUD","secret":"` + want + `","region":""`))
 			Expect(doc).NotTo(ContainSubstring("cloud-secret"))
 		},
-		Entry("a set cloud-s3 secret on Squid", denc.Squid, meta.TierTypeCloudS3, "cloud-secret", "******"),
-		Entry("a set cloud-s3 secret on Tentacle", denc.Tentacle, meta.TierTypeCloudS3, "cloud-secret", "******"),
-		Entry("a set cloud-s3-glacier secret on Tentacle, which writes that tier's config", denc.Tentacle, meta.TierTypeCloudS3Glacier, "cloud-secret", "******"),
-		Entry("an empty secret, which stays empty", denc.Tentacle, meta.TierTypeCloudS3, "", ""),
+		Entry("a set cloud-s3 secret on Squid", cephtest.On(denc.Squid), denc.Squid, meta.TierTypeCloudS3, "cloud-secret", "******"),
+		Entry("a set cloud-s3 secret on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, meta.TierTypeCloudS3, "cloud-secret", "******"),
+		Entry("a set cloud-s3-glacier secret on Tentacle, which writes that tier's config", cephtest.On(denc.Tentacle), denc.Tentacle, meta.TierTypeCloudS3Glacier, "cloud-secret", "******"),
+		Entry("an empty secret, which stays empty", cephtest.On(denc.Tentacle), denc.Tentacle, meta.TierTypeCloudS3, "", ""),
 	)
 
 	It("answers InternalError for an object without a manifest, which radosgw dereferences", func(ctx SpecContext) {
 		put("m1_bare", make([]byte, 3), map[string][]byte{meta.AttrETag: []byte("e")})
-		doc, err := layout(ctx, open(ctx, denc.Squid), plain, "bare")
+		doc, err := layout(ctx, open(ctx, cephlink.Release()), plain, "bare")
 		Expect(err).To(MatchError(op.ErrInternalError))
 		Expect(doc).To(BeEmpty())
 	})
 
 	It("answers NoSuchKey for an object that does not exist", func(ctx SpecContext) {
-		_, err := layout(ctx, open(ctx, denc.Squid), plain, "missing")
+		_, err := layout(ctx, open(ctx, cephlink.Release()), plain, "missing")
 		Expect(err).To(MatchError(op.ErrNoSuchKey))
 	})
 
@@ -281,8 +279,8 @@ var _ = Describe("ObjectLayout", func() {
 		m := inHead("stuck", 4)
 		m.ObjSize, m.MaxHeadSize = 8, 4
 		m.Rules = map[uint64]meta.ManifestRule{0: {StartOfs: 4}}
-		put("m1_stuck", make([]byte, 4), map[string][]byte{meta.AttrManifest: encodeAt(m, denc.Squid)})
-		doc, err := layout(ctx, open(ctx, denc.Squid), plain, "stuck")
+		put("m1_stuck", make([]byte, 4), map[string][]byte{meta.AttrManifest: encodeAt(m, cephlink.Release())})
+		doc, err := layout(ctx, open(ctx, cephlink.Release()), plain, "stuck")
 		Expect(err).To(MatchError(denc.ErrMalformed))
 		Expect(err).To(MatchError(op.ErrUnknown))
 		Expect(doc).To(BeEmpty())
@@ -298,31 +296,18 @@ var _ = Describe("ObjectLayout", func() {
 	// them is the capture they were made from: hack/layoutgolden makes them
 	// again from a new one, as hack/rooket/README.md says.
 	Describe("the layouts of the integration gate's objects", func() {
-		goldenPath := func(dir, shape, ext string) string {
-			return filepath.Join("testdata", "layout", dir, shape+ext)
-		}
-		shapes := func(dir string) []string {
-			names, err := filepath.Glob(goldenPath(dir, "*", ".bin"))
-			if err != nil || len(names) == 0 {
-				panic(fmt.Sprintf("no layout goldens in testdata/layout/%s: %v", dir, err))
-			}
-			for i, n := range names {
-				names[i] = strings.TrimSuffix(filepath.Base(n), ".bin")
-			}
-			return names
-		}
 		var entries []TableEntry
 		for _, r := range layoutGoldenReleases {
-			for _, shape := range shapes(r.dir) {
-				entries = append(entries, Entry(r.dir+" "+shape, r.rel, r.dir, shape))
+			for _, shape := range layoutShapes(r.dir) {
+				entries = append(entries, Entry(r.dir+" "+shape, cephtest.On(r.rel), r.rel, r.dir, shape))
 			}
 		}
 
 		DescribeTable("lays an object out as the cluster's radosgw did",
 			func(ctx SpecContext, rel denc.Release, dir, shape string) {
-				bin, err := os.ReadFile(goldenPath(dir, shape, ".bin"))
+				bin, err := os.ReadFile(layoutGoldenPath(dir, shape, ".bin"))
 				Expect(err).NotTo(HaveOccurred())
-				want, err := os.ReadFile(goldenPath(dir, shape, ".json"))
+				want, err := os.ReadFile(layoutGoldenPath(dir, shape, ".json"))
 				Expect(err).NotTo(HaveOccurred())
 				d := denc.NewDecoder(bin)
 				m := meta.DecodeManifest(d)
@@ -330,6 +315,7 @@ var _ = Describe("ObjectLayout", func() {
 				var doc struct {
 					Head struct {
 						OID string `json:"oid"`
+						Loc string `json:"loc"`
 					} `json:"head"`
 					Manifest struct {
 						HeadSize uint64 `json:"head_size"`
@@ -343,25 +329,15 @@ var _ = Describe("ObjectLayout", func() {
 				// radosgw dumps the manifest with its head_size patched from the
 				// head's stored size, as the driver does, so the document's is
 				// the length of the head the cluster held.
-				put(doc.Head.OID, make([]byte, doc.Manifest.HeadSize), map[string][]byte{meta.AttrManifest: bin})
+				c.Store(pool, "", doc.Head.OID, &cephstate.Object{
+					Data: make([]byte, doc.Manifest.HeadSize), Locator: doc.Head.Loc,
+					Xattrs: map[string][]byte{meta.AttrManifest: bin},
+				})
 				got, err := layout(ctx, open(ctx, rel), rec, m.Obj.Key.Name)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(got).To(Equal(string(want)))
 			},
 			entries,
 		)
-
-		It("holds a golden for every shape the gate prints, on each release", storeless.Spec, func() {
-			for _, r := range layoutGoldenReleases {
-				Expect(shapes(r.dir)).To(HaveLen(24), r.dir)
-			}
-		})
 	})
 })
-
-// layoutGoldenReleases are the releases testdata/layout holds captures of,
-// each by its directory.
-var layoutGoldenReleases = []struct {
-	dir string
-	rel denc.Release
-}{{"squid", denc.Squid}, {"tentacle", denc.Tentacle}}

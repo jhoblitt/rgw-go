@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -5,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net/http"
 	"sync/atomic"
 	"syscall"
 
@@ -15,68 +18,16 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// opTap counts the reads and the whole object listings sent to a cluster, and
-// can fail a listing or hide an object from it, or every write past a number of
-// them, as those of a process that stopped there.
-type opTap struct {
-	*fakerados.Cluster
-	reads, listings atomic.Int64
-	failList        atomic.Pointer[error]
-	hide            atomic.Pointer[string]
-	onList          atomic.Pointer[func()]
-	stops           atomic.Bool
-	writesLeft      atomic.Int64
-}
-
-func (t *opTap) Pool(ctx context.Context, pool, namespace string) (radosclient.Pool, error) {
-	p, err := t.Cluster.Pool(ctx, pool, namespace)
-	if err != nil {
-		return nil, err
-	}
-	return &tappedPool{Pool: p, tap: t}, nil
-}
-
-type tappedPool struct {
-	radosclient.Pool
-	tap *opTap
-}
-
-func (p *tappedPool) Read(ctx context.Context, oid string, rop *radosclient.ReadOp, flags radosclient.OpFlags) (uint64, error) {
-	p.tap.reads.Add(1)
-	return p.Pool.Read(ctx, oid, rop, flags)
-}
-
-func (p *tappedPool) Write(ctx context.Context, oid string, w *radosclient.WriteOp, flags radosclient.OpFlags) (uint64, error) {
-	if p.tap.stops.Load() && p.tap.writesLeft.Add(-1) < 0 {
-		return 0, &radosclient.Error{Errno: int32(syscall.EIO), Op: "write " + oid}
-	}
-	return p.Pool.Write(ctx, oid, w, flags)
-}
-
-func (p *tappedPool) ListObjects(ctx context.Context, fn func(oid, locator string) error) error {
-	p.tap.listings.Add(1)
-	if on := p.tap.onList.Load(); on != nil {
-		(*on)()
-	}
-	if err := p.tap.failList.Load(); err != nil {
-		return *err
-	}
-	hide := p.tap.hide.Load()
-	return p.Pool.ListObjects(ctx, func(oid, locator string) error {
-		if hide != nil && oid == *hide {
-			return nil
-		}
-		return fn(oid, locator)
-	})
-}
-
 // radosgwRename is the writes of radosgw's rename of rec to the name to for
-// owner, in its order, made through the gateway that is not f.s.
-func (f *removalFixture) radosgwRename(ctx context.Context, rec *op.BucketRecord, to meta.BucketID, owner meta.Owner) []func() {
+// owner, in its order, made through the gateway that is not f.s. The specs of "a
+// radosgw killed in its rename of a bucket" show that the first n of them leave
+// what a real radosgw does.
+func (f *removalSite) radosgwRename(ctx context.Context, rec *op.BucketRecord, to meta.BucketID, owner meta.Owner) []func() {
 	return radosgwRenameSteps(ctx, f.c, f.other, rec, to, owner)
 }
 
@@ -109,11 +60,12 @@ func radosgwRenameSteps(ctx context.Context, c cluster, s *driver.Store, rec *op
 }
 
 // newNameWritten and oldNameRemoved are the writes of radosgwRename that give
-// the bucket its second name and take its first.
+// the bucket its second name and take its first. wholeRename is all of them.
 const (
 	newInstanceWritten = 2
 	newNameWritten     = 4
 	oldNameRemoved     = 5
+	wholeRename        = 6
 )
 
 // stopAfter runs the first n of a rename's writes.
@@ -125,7 +77,7 @@ func stopAfter(writes []func(), n int) {
 
 // whole checks that the bucket under the name of b is owner's, with its index
 // and the n objects it lists.
-func (f *removalFixture) whole(ctx context.Context, b meta.BucketID, owner meta.Owner, n int) {
+func (f *removalSite) whole(ctx context.Context, b meta.BucketID, owner meta.Owner, n int) {
 	GinkgoHelper()
 	rec, err := f.other.GetBucketUncached(ctx, b.Tenant, b.Name)
 	Expect(err).NotTo(HaveOccurred())
@@ -138,7 +90,7 @@ func (f *removalFixture) whole(ctx context.Context, b meta.BucketID, owner meta.
 }
 
 // deleteBucket is S3's DELETE of b, past its permission check.
-func (f *removalFixture) deleteBucket(ctx context.Context) error {
+func (f *removalSite) deleteBucket(ctx context.Context) error {
 	o, r := &op.DeleteBucket{}, &op.Request{Env: f.s.Env(), Bucket: "b"}
 	if err := o.Init(ctx, r); err != nil {
 		return err
@@ -148,7 +100,7 @@ func (f *removalFixture) deleteBucket(ctx context.Context) error {
 
 // reshard is a reshard that moved the index of the bucket of b's name to its
 // next generation, removed the old one, and wrote that name's instance alone.
-func (f *removalFixture) reshard(ctx context.Context, b meta.BucketID) {
+func (f *removalSite) reshard(ctx context.Context, b meta.BucketID) {
 	GinkgoHelper()
 	rec, err := f.other.GetBucketUncached(ctx, b.Tenant, b.Name)
 	Expect(err).NotTo(HaveOccurred())
@@ -156,17 +108,14 @@ func (f *removalFixture) reshard(ctx context.Context, b meta.BucketID) {
 	rec.Info.Layout.Current.Gen++
 	for shard := range max(from.Layout.Normal.NumShards, 1) {
 		src, dst := rec.Info.IndexShardOID(from, shard), rec.Info.IndexShardOID(rec.Info.Layout.Current, shard)
-		o := f.c.Object(rookIndexPool, "", src)
-		f.c.Put(rookIndexPool, "", dst, nil)
-		n := f.c.Object(rookIndexPool, "", dst)
-		n.Omap, n.OmapHdr, n.Xattrs = maps.Clone(o.Omap), o.OmapHdr, maps.Clone(o.Xattrs)
+		f.c.CopyShard(rookIndexPool, "", src, dst)
 		f.c.Remove(rookIndexPool, "", src)
 	}
 	Expect(f.other.PutBucketInfo(ctx, rec)).To(Succeed())
 }
 
 // loader gives the bucket of b another name, which loads its id when loads.
-func (f *removalFixture) loader(ctx context.Context, rec *op.BucketRecord, name string, loads bool) {
+func (f *removalSite) loader(ctx context.Context, rec *op.BucketRecord, name string, loads bool) {
 	GinkgoHelper()
 	info := rec.Info
 	info.Bucket.Name = name
@@ -181,7 +130,7 @@ func (f *removalFixture) loader(ctx context.Context, rec *op.BucketRecord, name 
 
 // createAgain is the old owner's CreateBucket of b, through the gateway that
 // made it, as the emulator's two gateways would give two buckets one id.
-func (f *removalFixture) createAgain(ctx context.Context) error {
+func (f *removalSite) createAgain(ctx context.Context) error {
 	_, err := f.s.CreateBucket(ctx, op.CreateBucketParams{
 		Name: "b", Owner: aliceOwner, Zonegroup: "zg-ceph-objectstore", Placement: meta.PlacementRule{Name: "default-placement"},
 		Attrs: attrsWithACL(aliceOwner), Exclusive: true,
@@ -190,7 +139,7 @@ func (f *removalFixture) createAgain(ctx context.Context) error {
 }
 
 // link is PUT /admin/bucket of name for uid, renamed when to is not empty.
-func (f *removalFixture) link(ctx context.Context, uid, name, to string) error {
+func (f *removalSite) link(ctx context.Context, uid, name, to string) error {
 	l := op.NewLinkBucket()
 	l.UID, l.Bucket, l.NewBucketName = meta.UserID{ID: uid}, name, to
 	return f.run(ctx, f.other.Env(), l)
@@ -200,52 +149,52 @@ func (f *removalFixture) link(ctx context.Context, uid, name, to string) error {
 var renamedTo = meta.BucketID{Name: "c"}
 
 // purges are the admin removals that delete what b holds.
-var purges = map[string]func(ctx context.Context, f *removalFixture) error{
-	"a purge":                 func(ctx context.Context, f *removalFixture) error { return f.removeBucket(ctx, false) },
-	"a purge with bypass-gc":  func(ctx context.Context, f *removalFixture) error { return f.removeBucket(ctx, true) },
-	"the old owner's removal": func(ctx context.Context, f *removalFixture) error { return f.removeUser(ctx, "alice") },
+var purges = map[string]func(ctx context.Context, f *removalSite) error{
+	"a purge":                 func(ctx context.Context, f *removalSite) error { return f.removeBucket(ctx, false) },
+	"a purge with bypass-gc":  func(ctx context.Context, f *removalSite) error { return f.removeBucket(ctx, true) },
+	"the old owner's removal": func(ctx context.Context, f *removalSite) error { return f.removeUser(ctx, "alice") },
 }
 
 // empties are the removals of b, which must be empty.
-var empties = map[string]func(ctx context.Context, f *removalFixture) error{
-	"the admin removal without a purge": func(ctx context.Context, f *removalFixture) error {
+var empties = map[string]func(ctx context.Context, f *removalSite) error{
+	"the admin removal without a purge": func(ctx context.Context, f *removalSite) error {
 		o := op.NewRemoveBucketAdmin()
 		o.Bucket = "b"
 		return f.run(ctx, f.s.Env(), o)
 	},
-	"S3's DeleteBucket": func(ctx context.Context, f *removalFixture) error { return f.deleteBucket(ctx) },
+	"S3's DeleteBucket": func(ctx context.Context, f *removalSite) error { return f.deleteBucket(ctx) },
 }
 
-var _ = Describe("a removal of a bucket radosgw's rename left two names", func() {
+var _ = Describe("a removal of a bucket radosgw's rename left two names", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Context(fmt.Sprintf("on %v", rel), func() {
+		Context(fmt.Sprintf("on %v", rel), cephtest.On(rel), func() {
 			var (
-				f   *removalFixture
+				f   *removalSite
 				rec *op.BucketRecord
 			)
 			BeforeEach(func(ctx SpecContext) {
-				f = newRemovalFixture(ctx, rel)
+				f = newRemovalSite(ctx)
 				rec = f.create(ctx, 0)
 			})
 			for how, purge := range purges {
-				for n := newInstanceWritten; n <= 6; n++ {
+				for n := newInstanceWritten; n <= wholeRename; n++ {
 					It(fmt.Sprintf("leaves every object and the index to %s, by the old name, after write %d of the rename", how, n), func(ctx SpecContext) {
 						f.fill(ctx, 3)
-						writes := f.radosgwRename(ctx, rec, renamedTo, bobOwner)
 						// The rename runs once the removal has read what it starts
 						// from, alice's list or the name.
-						at := f.atStep(rec, 1, func() { stopAfter(writes, n) })
+						at := f.atStep(rec, 1, f.renameAt(ctx, rec, n))
 						err := purge(ctx, f)
 						Expect(at()).To(BeTrue())
 						if n < oldNameRemoved {
 							Expect(err).To(MatchError(op.ErrConcurrentModification))
 							f.whole(ctx, rec.Info.Bucket, aliceOwner, 3)
 							Expect(f.claim(rec)).To(BeEmpty())
-							stopAfter(writes[n:], len(writes)-n)
 						} else if n == oldNameRemoved || how != "the old owner's removal" {
 							Expect(err).To(HaveOccurred())
 						}
-						f.whole(ctx, renamedTo, bobOwner, 3)
+						if n >= newNameWritten {
+							f.whole(ctx, renamedTo, bobOwner, 3)
+						}
 						Expect(f.logs.String()).NotTo(ContainSubstring("could not"))
 					})
 				}
@@ -263,12 +212,11 @@ var _ = Describe("a removal of a bucket radosgw's rename left two names", func()
 
 				It("leaves it to "+how+" while the zone's buckets cannot be listed, and removes one of one name once they can", func(ctx SpecContext) {
 					f.fill(ctx, 3)
-					failed := error(syscall.EIO)
-					f.ops.failList.Store(&failed)
+					failed := f.failListings()
 					Expect(purge(ctx, f)).To(MatchError(op.ErrConcurrentModification))
 					f.whole(ctx, rec.Info.Bucket, aliceOwner, 3)
 					Expect(f.claim(rec)).To(BeEmpty())
-					f.ops.failList.Store(nil)
+					failed.Disarm()
 					Expect(purge(ctx, f)).To(Succeed())
 					f.gone(ctx, rec)
 				})
@@ -276,21 +224,50 @@ var _ = Describe("a removal of a bucket radosgw's rename left two names", func()
 				It("removes by "+how+" a bucket no list names, whose rename has written nothing more", func(ctx SpecContext) {
 					f.fill(ctx, 3)
 					if how == "the old owner's removal" {
-						at := f.atStep(rec, 1, func() { stopAfter(f.radosgwRename(ctx, rec, renamedTo, bobOwner), 1) })
+						at := f.atStep(rec, 1, f.renameAt(ctx, rec, 1))
 						Expect(purge(ctx, f)).To(Succeed())
 						Expect(at()).To(BeTrue())
 					} else {
-						stopAfter(f.radosgwRename(ctx, rec, renamedTo, bobOwner), 1)
+						f.renameAt(ctx, rec, 1)()
 						Expect(purge(ctx, f)).To(Succeed())
 					}
 					f.gone(ctx, rec)
 				})
 			}
 
+			for n := 1; n < oldNameRemoved; n++ {
+				It(fmt.Sprintf("is whole by its new name once radosgw's rename, killed after write %d, is run again", n), func(ctx SpecContext) {
+					f.fill(ctx, 3)
+					f.renameDies(ctx, rec, n)
+					if n >= newInstanceWritten {
+						Expect(f.removeBucket(ctx, false)).To(MatchError(op.ErrConcurrentModification))
+					}
+					f.radosgwLink(ctx, "bob", "b", "c")
+					f.whole(ctx, renamedTo, bobOwner, 3)
+					Expect(f.listing("c")).To(Equal([]string{"bob"}))
+					Expect(f.lists()).To(BeEmpty())
+					_, err := f.other.GetBucketUncached(ctx, "", "b")
+					Expect(err).To(MatchError(op.ErrNoSuchBucket))
+					Expect(f.c.Object(rookMetaPool, rookRoot, rec.Info.Bucket.InstanceOID())).To(BeNil(), "the old instance")
+				})
+			}
+
+			It("keeps its old instance when radosgw's rename, killed after write 5, is run again and finds no bucket of the old name", func(ctx SpecContext) {
+				f.fill(ctx, 3)
+				f.renameDies(ctx, rec, oldNameRemoved)
+				Expect(f.byRadosgw(ctx, func(g *adminGateway) int { return g.link(ctx, "bob", "b", "c") })).To(Equal(http.StatusNotFound))
+				f.whole(ctx, renamedTo, bobOwner, 3)
+				Expect(f.c.Object(rookMetaPool, rookRoot, rec.Info.Bucket.InstanceOID())).NotTo(BeNil())
+			})
+
 			It("leaves it to a purge when the listing lacks the bucket itself", func(ctx SpecContext) {
 				f.fill(ctx, 3)
 				own := rec.Info.Bucket.InstanceOID()
-				f.ops.hide.Store(&own)
+				var was *cephstate.Object
+				f.c.On(cephtap.Is(cephtap.KindList)).Before(func(context.Context, cephtap.Op) {
+					was = f.c.Object(rookMetaPool, rookRoot, own)
+					f.c.Remove(rookMetaPool, rookRoot, own)
+				}).After(func(context.Context, cephtap.Op) { f.c.Store(rookMetaPool, rookRoot, own, was) }).Send()
 				Expect(f.removeBucket(ctx, false)).To(MatchError(op.ErrConcurrentModification))
 				f.whole(ctx, rec.Info.Bucket, aliceOwner, 3)
 			})
@@ -319,13 +296,17 @@ var _ = Describe("a removal of a bucket radosgw's rename left two names", func()
 
 			It("leaves it to a purge by the new name while the old one loads it, and not once that is gone", func(ctx SpecContext) {
 				f.fill(ctx, 3)
-				writes := f.radosgwRename(ctx, rec, renamedTo, bobOwner)
-				stopAfter(writes, newNameWritten)
+				f.startRadosgw(ctx)
+				writes := f.renameWrites(rec)
+				held := f.gw.linkHeld(ctx, writes[newNameWritten], "bob", "b", "c")
 				o := op.NewRemoveBucketAdmin()
 				o.Bucket, o.PurgeObjects = "c", true
 				Expect(f.run(ctx, f.s.Env(), o)).To(MatchError(op.ErrConcurrentModification))
 				f.whole(ctx, renamedTo, bobOwner, 3)
-				writes[newNameWritten]()
+				last := f.gw.Hold(writes[oldNameRemoved])
+				Expect(held.Release()).To(Succeed())
+				_, err := last.Reached(ctx)
+				Expect(err).NotTo(HaveOccurred())
 				Expect(f.run(ctx, f.s.Env(), o)).To(Succeed(), "the old instance, which no name loads, does not keep it")
 				Expect(f.data(rec)).To(BeEmpty())
 				Expect(f.indexObjects(rec)).To(BeEmpty())
@@ -378,12 +359,12 @@ var _ = Describe("a removal of a bucket radosgw's rename left two names", func()
 
 				It("lists the zone's buckets for "+how+" only when the owner's list and the ACL do not vouch for it", func(ctx SpecContext) {
 					Expect(remove(ctx, f)).To(Succeed())
-					Expect(f.ops.listings.Load()).To(BeZero())
+					Expect(f.listings.Ops()).To(BeEmpty())
 					f.gone(ctx, rec)
 
 					pool, oid := driver.OwnerBucketsObj(f.s, aliceOwner)
 					for doubt, change := range map[string]func(rec *op.BucketRecord){
-						"the list lacks it": func(*op.BucketRecord) { delete(f.c.Object(pool.Name, pool.NS, oid).Omap, "b") },
+						"the list lacks it": func(*op.BucketRecord) { f.unlist(aliceOwner, "b") },
 						"the list names another bucket": func(rec *op.BucketRecord) {
 							other := rec.Info.Bucket
 							other.ID += "0"
@@ -406,24 +387,24 @@ var _ = Describe("a removal of a bucket radosgw's rename left two names", func()
 						rec = f.create(ctx, 0)
 						change(rec)
 
-						f.ops.listings.Store(0)
+						f.listings.Clear()
 						Expect(remove(ctx, f)).To(Succeed(), doubt)
 						if doubt == "the list cannot be read" {
-							Expect(f.ops.listings.Load()).To(BeEquivalentTo(1), doubt+" before the abort, and vouches after the claim")
+							Expect(f.listings.Ops()).To(HaveLen(1), doubt+" before the abort, and vouches after the claim")
 						} else {
-							Expect(f.ops.listings.Load()).To(BeEquivalentTo(2), doubt+" before the abort and after the claim")
+							Expect(f.listings.Ops()).To(HaveLen(2), doubt+" before the abort and after the claim")
 						}
 						Expect(f.c.Object(rookMetaPool, rookRoot, "b")).To(BeNil(), doubt)
 						Expect(f.indexObjects(rec)).To(BeEmpty(), doubt)
-						delete(f.c.Object(pool.Name, pool.NS, oid).Omap, "b")
+						f.unlist(aliceOwner, "b")
 					}
 				})
 			}
 
-			for n := 1; n <= 6; n++ {
+			for n := 1; n <= wholeRename; n++ {
 				It(fmt.Sprintf("keeps them from the old owner's CreateBucket and DeleteBucket after write %d of the rename", n), func(ctx SpecContext) {
 					f.uploads(ctx, 2)
-					stopAfter(f.radosgwRename(ctx, rec, renamedTo, bobOwner), n)
+					f.renameAt(ctx, rec, n)()
 					err := f.createAgain(ctx)
 					switch {
 					case n < newInstanceWritten:
@@ -455,30 +436,27 @@ var _ = Describe("a removal of a bucket radosgw's rename left two names", func()
 
 			It("has the old owner's CreateBucket put back a lost entry of a bucket of one name, at one listing, and read no more for one listed", func(ctx SpecContext) {
 				Expect(f.createAgain(ctx)).To(MatchError(op.ErrBucketAlreadyExists))
-				Expect(f.ops.listings.Load()).To(BeZero())
-				pool, oid := driver.OwnerBucketsObj(f.s, aliceOwner)
+				Expect(f.listings.Ops()).To(BeEmpty())
 				stale := rec.Info.Bucket
 				stale.ID += "0"
 				for _, lose := range []func(){
-					func() { delete(f.c.Object(pool.Name, pool.NS, oid).Omap, "b") },
+					func() { f.unlist(aliceOwner, "b") },
 					func() { Expect(f.other.LinkBucketForTest(ctx, aliceOwner, stale)).To(Succeed()) },
 					func() { Expect(f.other.LinkBucketForTest(ctx, aliceOwner, meta.BucketID{Name: "b"})).To(Succeed()) },
 				} {
 					lose()
-					f.ops.listings.Store(0)
+					f.listings.Clear()
 					Expect(f.createAgain(ctx)).To(MatchError(op.ErrBucketAlreadyExists))
-					Expect(f.ops.listings.Load()).To(BeEquivalentTo(1))
-					f.ops.listings.Store(0)
+					Expect(f.listings.Ops()).To(HaveLen(1))
+					f.listings.Clear()
 					Expect(f.createAgain(ctx)).To(MatchError(op.ErrBucketAlreadyExists))
-					Expect(f.ops.listings.Load()).To(BeZero(), "the list names the bucket by its id again")
+					Expect(f.listings.Ops()).To(BeEmpty(), "the list names the bucket by its id again")
 				}
 			})
 
 			It("has the old owner's CreateBucket leave the list while the zone's buckets cannot be listed", func(ctx SpecContext) {
-				pool, oid := driver.OwnerBucketsObj(f.s, aliceOwner)
-				delete(f.c.Object(pool.Name, pool.NS, oid).Omap, "b")
-				failed := error(syscall.EIO)
-				f.ops.failList.Store(&failed)
+				f.unlist(aliceOwner, "b")
+				f.failListings()
 				Expect(f.createAgain(ctx)).To(MatchError(op.ErrBucketAlreadyExists))
 				Expect(f.lists()).To(BeEmpty())
 				Expect(f.logs.String()).To(ContainSubstring("so it is not put back"))
@@ -531,10 +509,9 @@ var _ = Describe("a removal of a bucket radosgw's rename left two names", func()
 					f.whole(ctx, renamedTo, bobOwner, 0)
 					f.c.FailNextRead(rookMetaPool, rookRoot, "c", syscall.EIO)
 					Expect(change(ctx)).To(HaveOccurred())
-					failed := error(syscall.EIO)
-					f.ops.failList.Store(&failed)
+					failed := f.failListings()
 					Expect(change(ctx)).To(MatchError(op.ErrNamedElsewhere))
-					f.ops.failList.Store(nil)
+					failed.Disarm()
 					Expect(f.lists()).To(BeEmpty())
 					if how == "a link of the new name" {
 						Expect(driver.RemoveEntryPoint(f.other, ctx, "", "b", meta.ObjVersion{})).To(Succeed())
@@ -552,27 +529,26 @@ var _ = Describe("a removal of a bucket radosgw's rename left two names", func()
 			})
 
 			for how, remove := range empties {
-				for n := newInstanceWritten; n <= 6; n++ {
+				for n := newInstanceWritten; n <= wholeRename; n++ {
 					It(fmt.Sprintf("keeps the index from %s when the rename makes its first %d writes as the uploads are aborted, or at the claim", how, n), func(ctx SpecContext) {
 						for _, when := range []string{"abort", "claim"} {
 							if when == "claim" {
-								f = newRemovalFixture(ctx, rel)
+								f.endRadosgw()
+								f = newRemovalSite(ctx)
 								rec = f.create(ctx, 0)
 							}
 							f.uploads(ctx, 2)
-							writes := f.radosgwRename(ctx, rec, renamedTo, bobOwner)
+							made := f.renameAt(ctx, rec, n)
 							var fired atomic.Bool
-							rename := func(*fakerados.Object) {
+							rename := func(context.Context, cephtap.Op) {
 								if !fired.Swap(true) {
-									stopAfter(writes, n)
+									made()
 								}
 							}
 							if when == "claim" {
-								f.c.BeforeWrite(rookMetaPool, rookRoot, rec.Info.Bucket.InstanceOID(), rename)
+								f.c.Before(rename, cephtap.Writes, f.c.At(rookMetaPool, rookRoot, rec.Info.Bucket.InstanceOID()))
 							} else {
-								for _, oid := range f.indexObjects(rec) {
-									f.c.BeforeWrite(rookIndexPool, "", oid, rename)
-								}
+								f.c.Before(rename, cephtap.Writes, cephtap.In(f.c.Place(rookIndexPool, "")))
 							}
 							err := remove(ctx, f)
 							Expect(fired.Load()).To(BeTrue())
@@ -589,18 +565,17 @@ var _ = Describe("a removal of a bucket radosgw's rename left two names", func()
 				}
 
 				It("has "+how+" leave no claim behind when its client goes during the listing after the claim", func(ctx SpecContext) {
-					pool, oid := driver.OwnerBucketsObj(f.s, aliceOwner)
-					delete(f.c.Object(pool.Name, pool.NS, oid).Omap, "b")
+					f.unlist(aliceOwner, "b")
 					cctx, cancel := context.WithCancel(ctx)
 					defer cancel()
 					claimed := false
-					on := func() {
+					on := func(context.Context, cephtap.Op) {
 						if len(f.claim(rec)) > 0 {
 							claimed = true
 							cancel()
 						}
 					}
-					f.ops.onList.Store(&on)
+					f.c.Before(on, cephtap.Is(cephtap.KindList))
 					Expect(remove(cctx, f)).To(HaveOccurred())
 					Expect(claimed).To(BeTrue())
 					Expect(f.claim(rec)).To(BeEmpty())
@@ -639,7 +614,7 @@ var _ = Describe("a removal of a bucket radosgw's rename left two names", func()
 					Expect(remove(ctx, f)).To(MatchError(op.ErrNamedElsewhere))
 					f.whole(ctx, rec.Info.Bucket, aliceOwner, 0)
 
-					f = newRemovalFixture(ctx, rel)
+					f = newRemovalSite(ctx)
 					rec = f.create(ctx, 0)
 					stopAfter(f.radosgwRename(ctx, rec, renamedTo, bobOwner), newNameWritten)
 					f.reshard(ctx, renamedTo)
@@ -660,7 +635,7 @@ var _ = Describe("a removal of a bucket radosgw's rename left two names", func()
 					Expect(err).NotTo(HaveOccurred())
 					versions, data := f.listed(ctx), f.data(rec)
 					Expect(versions).To(HaveLen(3), "two versions and a delete marker")
-					at := f.atStep(rec, 1, func() { stopAfter(f.radosgwRename(ctx, rec, renamedTo, bobOwner), newNameWritten) })
+					at := f.atStep(rec, 1, f.renameAt(ctx, rec, newNameWritten))
 					Expect(purge(ctx, f)).To(MatchError(op.ErrNamedElsewhere))
 					Expect(at()).To(BeTrue())
 					Expect(f.data(rec)).To(ConsistOf(data))
@@ -674,7 +649,7 @@ var _ = Describe("a removal of a bucket radosgw's rename left two names", func()
 				It("leaves every object to "+how+" when the bucket was resharded through either name since the rename stopped", func(ctx SpecContext) {
 					for i, b := range []meta.BucketID{rec.Info.Bucket, renamedTo} {
 						if i > 0 {
-							f = newRemovalFixture(ctx, rel)
+							f = newRemovalSite(ctx)
 							rec = f.create(ctx, 0)
 						}
 						f.fill(ctx, 3)
@@ -693,8 +668,8 @@ var _ = Describe("a removal of a bucket radosgw's rename left two names", func()
 					f.fill(ctx, 3)
 					cctx, cancel := context.WithCancel(ctx)
 					defer cancel()
-					on := func() { cancel() }
-					f.ops.onList.Store(&on)
+					on := func(context.Context, cephtap.Op) { cancel() }
+					f.c.Before(on, cephtap.Is(cephtap.KindList))
 					Expect(purge(cctx, f)).To(HaveOccurred())
 					Expect(cctx.Err()).To(HaveOccurred())
 					Expect(f.claim(rec)).To(BeEmpty())
@@ -713,7 +688,7 @@ var _ = Describe("a removal of a bucket radosgw's rename left two names", func()
 				It("looks past instances no name loads for "+how, func(ctx SpecContext) {
 					// Each in turn loads the bucket, so one that does not is listed first.
 					for _, loads := range []string{"a", "m", "z"} {
-						f = newRemovalFixture(ctx, rel)
+						f = newRemovalSite(ctx)
 						rec = f.create(ctx, 0)
 						f.fill(ctx, 3)
 						for _, name := range []string{"a", "m", "z"} {
@@ -781,8 +756,7 @@ var _ = Describe("a removal of a bucket radosgw's rename left two names", func()
 
 			It("refuses the renamed bucket while the old instance is left and its owner's list lacks it, until a link puts it back", func(ctx SpecContext) {
 				stopAfter(f.radosgwRename(ctx, rec, renamedTo, bobOwner), oldNameRemoved)
-				pool, oid := driver.OwnerBucketsObj(f.s, bobOwner)
-				delete(f.c.Object(pool.Name, pool.NS, oid).Omap, "c")
+				f.unlist(bobOwner, "c")
 				c, err := f.other.GetBucketUncached(ctx, "", "c")
 				Expect(err).NotTo(HaveOccurred())
 				Expect(f.s.DeleteBucket(ctx, c)).To(MatchError(op.ErrNamedElsewhere))
@@ -793,7 +767,7 @@ var _ = Describe("a removal of a bucket radosgw's rename left two names", func()
 
 			It("lists nothing for a chown of a bucket its owner's list names", func(ctx SpecContext) {
 				Expect(f.other.ChownBucket(ctx, rec, carolOwner, "carol")).To(Succeed())
-				Expect(f.ops.listings.Load()).To(BeZero())
+				Expect(f.listings.Ops()).To(BeEmpty())
 			})
 
 			It("takes an account's list and a tenant's bucket as it takes a user's", func(ctx SpecContext) {
@@ -814,16 +788,15 @@ var _ = Describe("a removal of a bucket radosgw's rename left two names", func()
 						Expect(err).NotTo(HaveOccurred())
 						return rec
 					}
-					f.ops.listings.Store(0)
+					f.listings.Clear()
 					Expect(f.s.DeleteBucket(ctx, create())).To(Succeed())
-					Expect(f.ops.listings.Load()).To(BeZero(), own.owner.String())
+					Expect(f.listings.Ops()).To(BeEmpty(), own.owner.String())
 
 					two := create()
 					to := meta.BucketID{Tenant: own.tenant, Name: "e"}
 					stopAfter(f.radosgwRename(ctx, two, to, bobOwner), newNameWritten)
 					Expect(f.s.DeleteBucket(ctx, two)).To(MatchError(op.ErrConcurrentModification), own.owner.String())
 					f.whole(ctx, to, bobOwner, 0)
-					stopAfter(f.radosgwRename(ctx, two, to, bobOwner)[newNameWritten:], 2)
 				}
 			})
 		})

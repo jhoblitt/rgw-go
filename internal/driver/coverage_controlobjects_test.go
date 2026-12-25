@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -11,35 +13,36 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // This pins docs/differences.md, "Metadata cache invalidation, both
 // directions": rgw-go creates, watches and sends on the control objects
 // whatever rgw_cache_enabled says, where radosgw with the option false sends
 // no notify and, on Tentacle, neither creates nor watches the objects.
-var _ = Describe("the control objects of a gateway whose metadata cache is disabled", func() {
+var _ = Describe("the control objects of a gateway whose metadata cache is disabled", cephtest.CheckCluster, func() {
 	It("are created, watched and notified on a metadata write", func(ctx SpecContext) {
 		const control = "ceph-objectstore.rgw.control"
-		c := newIndexCluster()
-		s, err := driver.Open(ctx, c, conf(map[string]string{"rgw_cache_enabled": "false"}), driver.Options{})
+		c := newIndexSite(ctx)
+		s, err := openOn(ctx, c, map[string]string{"rgw_cache_enabled": "false", "rgw_num_control_oids": "8"}, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(s.Close)
 		for i := range 8 {
 			Expect(c.Object(control, "", fmt.Sprintf("notify.%d", i))).NotTo(BeNil(), "notify.%d created at Open", i)
 		}
 
+		watchers := driver.Watchers(ctx, c.Cluster, control)
 		runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		done := make(chan error, 1)
 		go func() { done <- s.Run(runCtx) }()
 		DeferCleanup(func() {
 			cancel()
-			Eventually(done).WithTimeout(time.Second).WithPolling(5 * time.Millisecond).Should(Receive())
+			Eventually(done).WithTimeout(soon).WithPolling(5 * time.Millisecond).Should(Receive())
 		})
 		Eventually(func(g Gomega) {
 			for i := range 8 {
-				g.Expect(c.Watches(control, "", fmt.Sprintf("notify.%d", i))).To(Equal(1), "notify.%d watched", i)
+				g.Expect(watchers(fmt.Sprintf("notify.%d", i))).To(Equal(1), "notify.%d watched", i)
 			}
-		}).WithTimeout(time.Second).WithPolling(5 * time.Millisecond).Should(Succeed())
+		}).WithTimeout(soon).WithPolling(5 * time.Millisecond).Should(Succeed())
 
 		_, err = s.CreateBucket(ctx, op.CreateBucketParams{
 			Name: "plain", Owner: aliceOwner, Zonegroup: "zg-ceph-objectstore",

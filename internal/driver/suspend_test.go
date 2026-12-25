@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -5,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -22,19 +25,21 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // suspendWorld is bob's bucket b on two gateways, each reached by signed
 // requests of bob's and of an administrator's.
 type suspendWorld struct {
-	*removalFixture
+	*removalSite
 	rec *op.BucketRecord
 }
 
-func newSuspendWorld(ctx context.Context, rel denc.Release) *suspendWorld {
+func newSuspendWorld(ctx context.Context) *suspendWorld {
 	GinkgoHelper()
-	w := &suspendWorld{removalFixture: newRemovalFixture(ctx, rel)}
+	w := &suspendWorld{removalSite: newRemovalSite(ctx)}
 	for _, id := range []string{"bob", "root"} {
 		u := meta.NewUserInfo()
 		u.UserID, u.DisplayName = meta.UserID{ID: id}, id
@@ -46,7 +51,7 @@ func newSuspendWorld(ctx context.Context, rel denc.Release) *suspendWorld {
 	}
 	w.create(ctx, 0)
 	Expect(w.link(ctx, "bob", "b", "")).To(Succeed())
-	Eventually(func() string { return w.record(ctx, w.s).Info.Owner.String() }).WithTimeout(5 * time.Second).Should(Equal("bob"))
+	Eventually(func() string { return w.record(ctx, w.s).Info.Owner.String() }).WithTimeout(soon).Should(Equal("bob"))
 	w.rec = w.record(ctx, w.other)
 	return w
 }
@@ -130,10 +135,21 @@ func (w *suspendWorld) bucketSuspended(ctx context.Context, name string) bool {
 	return rec.Info.Flags&meta.BucketSuspended != 0
 }
 
-// listsGone puts a bucket that is not there in bob's list.
-func (w *suspendWorld) listsGone(ctx context.Context, name string) {
+// listsGone puts buckets that are not there in bob's list.
+func (w *suspendWorld) listsGone(ctx context.Context, names ...string) {
 	GinkgoHelper()
-	Expect(w.other.LinkBucketForTest(ctx, bobOwner, meta.BucketID{Name: name, ID: "gone-" + name, Marker: "gone-" + name})).To(Succeed())
+	atOnce(ctx, len(names), func(ctx context.Context, i int) error {
+		return w.other.LinkBucketForTest(ctx, bobOwner, meta.BucketID{Name: names[i], ID: "gone-" + names[i], Marker: "gone-" + names[i]})
+	})
+}
+
+// numbered are n names, each of the letter and its number.
+func numbered(letter string, n int) []string {
+	names := make([]string, n)
+	for i := range names {
+		names[i] = fmt.Sprintf("%s%04d", letter, i)
+	}
+	return names
 }
 
 func (w *suspendWorld) deleteB(ctx context.Context) error {
@@ -142,7 +158,9 @@ func (w *suspendWorld) deleteB(ctx context.Context) error {
 
 // garble leaves what a bucket metadata object holds undecodable.
 func (w *suspendWorld) garble(ctx context.Context, oid string) {
-	w.c.Object(rookMetaPool, rookRoot, oid).Data = []byte("x")
+	if string(w.c.Object(rookMetaPool, rookRoot, oid).Data) != "x" {
+		w.c.Edit(rookMetaPool, rookRoot, oid, func(o *cephstate.Object) { o.Data = []byte("x") })
+	}
 	driver.DropCachedInstance(w.s, w.rec.Info.Bucket)
 	driver.DropCachedEntryPoint(w.s, w.rec.Info.Bucket)
 	driver.DropCachedInstance(w.other, w.rec.Info.Bucket)
@@ -174,7 +192,7 @@ var suspendStates = map[string]struct {
 	"a bucket another gateway deleted before its create had listed it, the notifies lost": {func(ctx context.Context, w *suspendWorld) {
 		w.loseNotifies()
 		pool, oid := driver.OwnerBucketsObj(w.s, bobOwner)
-		w.c.BeforeWrite(pool.Name, pool.NS, oid, func(*fakerados.Object) {
+		w.c.BeforeWrite(pool.Name, pool.NS, oid, func(*cephstate.Object) {
 			w.c.BeforeWrite(pool.Name, pool.NS, oid, nil)
 			rec, err := w.other.GetBucketUncached(ctx, "", "n")
 			Expect(err).NotTo(HaveOccurred())
@@ -206,12 +224,12 @@ var suspendStates = map[string]struct {
 	}, "409 ConcurrentModification"},
 }
 
-var _ = Describe("a user's suspension, whatever the user's bucket list holds", func() {
+var _ = Describe("a user's suspension, whatever the user's bucket list holds", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Context(fmt.Sprintf("on %v", rel), func() {
+		Context(fmt.Sprintf("on %v", rel), cephtest.On(rel), func() {
 			for what, state := range suspendStates {
 				It("stops the user's requests over "+what, func(ctx SpecContext) {
-					w := newSuspendWorld(ctx, rel)
+					w := newSuspendWorld(ctx)
 					Expect(w.bobAnswered(ctx)).To(Equal(served))
 					state.stage(ctx, w)
 					answer := w.suspendBob(ctx)
@@ -237,7 +255,7 @@ var _ = Describe("a user's suspension, whatever the user's bucket list holds", f
 				It("stops the user's requests wherever "+what+" stopped", func(ctx SpecContext) {
 					n := 0
 					for more := true; more; n++ {
-						w := newSuspendWorld(ctx, rel)
+						w := newSuspendWorld(ctx)
 						more = w.stopped(n, func() { GinkgoWriter.Println(change(ctx, w)) })
 						Expect(w.suspendBob(ctx)).To(Equal("200"), "after %d writes", n)
 						Expect(w.bobAnswered(ctx)).To(Equal(refused), "after %d writes", n)
@@ -247,7 +265,7 @@ var _ = Describe("a user's suspension, whatever the user's bucket list holds", f
 			}
 
 			It("stops the user's requests though the walk of a long list is cut off", func(ctx SpecContext) {
-				w := newSuspendWorld(ctx, rel)
+				w := newSuspendWorld(ctx)
 				cut, cancel := context.WithCancel(ctx)
 				defer cancel()
 				pool, oid := driver.OwnerBucketsObj(w.s, bobOwner)
@@ -261,10 +279,8 @@ var _ = Describe("a user's suspension, whatever the user's bucket list holds", f
 			})
 
 			It("suspends a bucket of the list's second page when the first names buckets that are gone", func(ctx SpecContext) {
-				w := newSuspendWorld(ctx, rel)
-				for i := range 1005 {
-					w.listsGone(ctx, fmt.Sprintf("a%04d", i))
-				}
+				w := newSuspendWorld(ctx)
+				w.listsGone(ctx, numbered("a", 1005)...)
 				Expect(w.suspendBob(ctx)).To(Equal("200"))
 				Expect(w.bobAnswered(ctx)).To(Equal(refused))
 				Expect(w.bucketSuspended(ctx, "b")).To(BeTrue())
@@ -277,17 +293,15 @@ var _ = Describe("a user's suspension, whatever the user's bucket list holds", f
 			}{
 				"does not decode": {func(ctx context.Context, w *suspendWorld) { w.garble(ctx, w.rec.Info.Bucket.InstanceOID()) }, "500"},
 				"changes each time it is written": {func(ctx context.Context, w *suspendWorld) {
-					w.c.BeforeWrite(rookMetaPool, rookRoot, w.rec.Info.Bucket.InstanceOID(), func(o *fakerados.Object) {
+					w.c.BeforeWrite(rookMetaPool, rookRoot, w.rec.Info.Bucket.InstanceOID(), func(o *cephstate.Object) {
 						w.c.BeforeWrite(rookMetaPool, rookRoot, w.rec.Info.Bucket.InstanceOID(), nil)
 						w.via(ctx, "b", versioned)
 					})
 				}, "409 ConcurrentModification"},
 			} {
 				It("reaches the buckets of the list's later pages past one that "+what, func(ctx SpecContext) {
-					w := newSuspendWorld(ctx, rel)
-					for i := range 1005 {
-						w.listsGone(ctx, fmt.Sprintf("m%04d", i))
-					}
+					w := newSuspendWorld(ctx)
+					w.listsGone(ctx, numbered("m", 1005)...)
 					w.otherCreates(ctx, "z", bobOwner)
 					state.spoil(ctx, w)
 					Expect(w.suspendBob(ctx)).To(Equal(state.answers))
@@ -301,7 +315,7 @@ var _ = Describe("a user's suspension, whatever the user's bucket list holds", f
 			}
 
 			It("answers 500 over a bucket whose record does not decode until the object is removed and the cache has let go of it", func(ctx SpecContext) {
-				w := newSuspendWorld(ctx, rel)
+				w := newSuspendWorld(ctx)
 				w.garble(ctx, w.rec.Info.Bucket.InstanceOID())
 				Expect(w.suspendBob(ctx)).To(Equal("500"))
 				Expect(w.suspendBob(ctx)).To(Equal("500"))
@@ -315,7 +329,7 @@ var _ = Describe("a user's suspension, whatever the user's bucket list holds", f
 			})
 
 			It("suspends a bucket the gateway's cache holds as missing", func(ctx SpecContext) {
-				w := newSuspendWorld(ctx, rel)
+				w := newSuspendWorld(ctx)
 				_, err := w.s.GetBucket(ctx, "", "n")
 				Expect(err).To(MatchError(op.ErrNoSuchBucket))
 				w.loseNotifies()
@@ -327,7 +341,7 @@ var _ = Describe("a user's suspension, whatever the user's bucket list holds", f
 			})
 
 			It("answers the failure of a read past the cache, and finishes when it is sent again", func(ctx SpecContext) {
-				w := newSuspendWorld(ctx, rel)
+				w := newSuspendWorld(ctx)
 				_, err := w.s.GetBucket(ctx, "", "n")
 				Expect(err).To(MatchError(op.ErrNoSuchBucket))
 				w.loseNotifies()
@@ -341,13 +355,13 @@ var _ = Describe("a user's suspension, whatever the user's bucket list holds", f
 			})
 
 			It("reads no bucket more when the cache is current", func(ctx SpecContext) {
-				w := newSuspendWorld(ctx, rel)
+				w := newSuspendWorld(ctx)
 				ep, instance := w.readsOf(w.rec, func() { Expect(w.suspendBob(ctx)).To(Equal("200")) })
 				Expect([]int{ep, instance}).To(Equal([]int{0, 0}))
 			})
 
 			It("enables a user over a listed bucket that is gone, and not one whose bucket cannot be read", func(ctx SpecContext) {
-				w := newSuspendWorld(ctx, rel)
+				w := newSuspendWorld(ctx)
 				Expect(w.suspendBob(ctx)).To(Equal("200"))
 				w.listsGone(ctx, "a")
 				driver.DropCachedInstance(w.s, w.rec.Info.Bucket)
@@ -362,11 +376,11 @@ var _ = Describe("a user's suspension, whatever the user's bucket list holds", f
 	}
 })
 
-var _ = Describe("an unlink of a listed bucket that is gone", func() {
+var _ = Describe("an unlink of a listed bucket that is gone", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Context(fmt.Sprintf("on %v", rel), func() {
+		Context(fmt.Sprintf("on %v", rel), cephtest.On(rel), func() {
 			var w *suspendWorld
-			BeforeEach(func(ctx SpecContext) { w = newSuspendWorld(ctx, rel) })
+			BeforeEach(func(ctx SpecContext) { w = newSuspendWorld(ctx) })
 
 			It("takes the entry off the list and writes nothing else", func(ctx SpecContext) {
 				w.listsGone(ctx, "a")
@@ -378,9 +392,14 @@ var _ = Describe("an unlink of a listed bucket that is gone", func() {
 			})
 
 			It("takes the entry a delete that stopped left, wherever it stopped after the name went", func(ctx SpecContext) {
+				w = newSuspendWorld(ctx)
+				writes := w.c.Record(cephtap.Writes)
+				Expect(w.deleteB(ctx)).To(Succeed())
+				named := slices.IndexFunc(writes.Ops(), func(o cephtap.Op) bool { return w.c.At(rookMetaPool, rookRoot, "b")(o) })
+				Expect(named).To(BeNumerically(">", 0), "the write that took the name away")
 				seen := 0
-				for n, more := 0, true; more; n++ {
-					w = newSuspendWorld(ctx, rel)
+				for n, more := named, true; more; n++ {
+					w = newSuspendWorld(ctx)
 					more = w.stopped(n, func() { GinkgoWriter.Println(w.deleteB(ctx)) })
 					if w.c.Object(rookMetaPool, rookRoot, "b") != nil || len(w.listing("b")) == 0 {
 						continue
@@ -438,7 +457,7 @@ var _ = Describe("an unlink of a listed bucket that is gone", func() {
 			It("keeps the entry of a bucket created under the name since", func(ctx SpecContext) {
 				w.listsGone(ctx, "a")
 				pool, oid := driver.OwnerBucketsObj(w.s, bobOwner)
-				w.c.BeforeWrite(pool.Name, pool.NS, oid, func(*fakerados.Object) {
+				w.c.BeforeWrite(pool.Name, pool.NS, oid, func(*cephstate.Object) {
 					w.c.BeforeWrite(pool.Name, pool.NS, oid, nil)
 					w.otherCreates(ctx, "a", bobOwner)
 				})

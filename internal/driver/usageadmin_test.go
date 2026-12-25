@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -12,18 +14,17 @@ import (
 	. "github.com/onsi/gomega"
 
 	rgwcls "github.com/jhoblitt/rgw-go/internal/cls/rgw"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // usageTimeout bounds a spec that pages the usage log, so a walk that never
 // ends fails the spec rather than the suite.
 const usageTimeout = 20 * time.Second
 
-var _ = Describe("the usage log's read and trim", func() {
+var _ = Describe("the usage log's read and trim", cephtest.CheckCluster, func() {
 	const (
 		logPool = "ceph-objectstore.rgw.log"
 		usageNS = "usage"
@@ -32,21 +33,18 @@ var _ = Describe("the usage log's read and trim", func() {
 		return uint64(time.Date(2026, 9, 28, h, 0, 0, 0, time.UTC).Unix())
 	}
 	var (
-		c     *fakerados.Cluster
+		c     *site
 		store *driver.Store
 		p     radosclient.Pool
 	)
 	BeforeEach(func(ctx SpecContext) {
-		c = driver.NewCluster()
-		c.SetRequiredOSDRelease("squid")
-		c.RegisterClassMethods("rgw", fakerados.RGWClass(), fakerados.RGWMethods, fakerados.RGWWriteMethods)
+		c = newSite(ctx)
 		seedRookZone(c, "ceph-objectstore", true)
 		var err error
-		store, err = driver.Open(ctx, c, conf(map[string]string{
+		store, err = openOn(ctx, c, map[string]string{
 			"rgw_zone": "ceph-objectstore", "rgw_usage_max_shards": "4", "rgw_usage_max_user_shards": "2",
-		}), driver.Options{})
+		}, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(store.Close)
 		p, err = c.Pool(ctx, logPool, usageNS)
 		Expect(err).NotTo(HaveOccurred())
 		DeferCleanup(p.Close)
@@ -63,7 +61,7 @@ var _ = Describe("the usage log's read and trim", func() {
 	addAt := func(ctx context.Context, user string, index uint32, entries ...rgwcls.UsageLogEntry) {
 		GinkgoHelper()
 		w := radosclient.NewWriteOp()
-		rgwcls.UsageLogAdd(w, rgwcls.UsageLogInfo{Entries: entries}, denc.Squid)
+		rgwcls.UsageLogAdd(w, rgwcls.UsageLogInfo{Entries: entries}, c.Release())
 		_, err := p.Write(ctx, driver.UsageOIDForTest(store, user, index), w, radosclient.OpFlagNone)
 		Expect(err).NotTo(HaveOccurred())
 	}

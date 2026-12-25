@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -5,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"sync"
 	"syscall"
 	"time"
 
@@ -19,95 +20,30 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// readGate holds each read until want reads are in flight at once, or a
-// second has passed, and records the most reads it saw in flight and the
-// objects read.
-type readGate struct {
-	mu       sync.Mutex
-	want     int
-	inFlight int
-	peak     int
-	reads    []string
-	full     chan struct{}
-}
-
-func newReadGate(want int) *readGate { return &readGate{want: want, full: make(chan struct{})} }
-
-// gatedCluster is a fakerados cluster whose handles on pool read through
-// gate.
-type gatedCluster struct {
-	*fakerados.Cluster
-	pool string
-	gate *readGate
-}
-
-func (c *gatedCluster) Pool(ctx context.Context, pool, namespace string) (radosclient.Pool, error) {
-	p, err := c.Cluster.Pool(ctx, pool, namespace)
-	if err != nil || pool != c.pool {
-		return p, err
-	}
-	return &gatedPool{Pool: p, gate: c.gate}, nil
-}
-
-type gatedPool struct {
-	radosclient.Pool
-	gate *readGate
-}
-
-func (p *gatedPool) Read(ctx context.Context, oid string, rop *radosclient.ReadOp, flags radosclient.OpFlags) (uint64, error) {
-	g := p.gate
-	g.mu.Lock()
-	g.inFlight++
-	g.peak = max(g.peak, g.inFlight)
-	g.reads = append(g.reads, oid)
-	if g.inFlight == g.want {
-		select {
-		case <-g.full:
-		default:
-			close(g.full)
-		}
-	}
-	g.mu.Unlock()
-	select {
-	case <-g.full:
-	case <-ctx.Done():
-	case <-time.After(time.Second):
-	}
-	defer func() {
-		g.mu.Lock()
-		g.inFlight--
-		g.mu.Unlock()
-	}()
-	return p.Pool.Read(ctx, oid, rop, flags)
-}
-
-var _ = Describe("the owner's bucket list", func() {
+var _ = Describe("the owner's bucket list", cephtest.CheckCluster, func() {
 	const (
 		index = "ceph-objectstore.rgw.buckets.index"
 		uids  = "users.uid"
 	)
 	var (
-		c *fakerados.Cluster
+		c *site
 		s *driver.Store
 	)
-	open := func(ctx context.Context, cluster radosclient.Cluster, kv map[string]string) *driver.Store {
+	open := func(ctx context.Context, on *site, kv map[string]string) *driver.Store {
 		GinkgoHelper()
 		opts := map[string]string{"rgw_zone": "ceph-objectstore"}
 		maps.Copy(opts, kv)
-		st, err := driver.Open(ctx, cluster, conf(opts), driver.Options{})
+		st, err := openOn(ctx, on, opts, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(st.Close)
 		return st
 	}
 	BeforeEach(func(ctx SpecContext) {
-		c = driver.NewCluster()
-		c.SetRequiredOSDRelease("squid")
-		c.RegisterClass("version", fakerados.VersionClass(), fakerados.VersionWriteMethods...)
-		c.RegisterClass("user", fakerados.UserClass(), fakerados.UserWriteMethods...)
-		c.RegisterClassMethods("rgw", fakerados.RGWClass(), fakerados.RGWMethods, fakerados.RGWWriteMethods)
+		c = newSite(ctx)
 		seedRookZone(c, "ceph-objectstore", true)
 		s = open(ctx, c, nil)
 	})
@@ -136,7 +72,7 @@ var _ = Describe("the owner's bucket list", func() {
 		if c.Object(rookMetaPool, uids, "alice.buckets") == nil {
 			c.Put(rookMetaPool, uids, "alice.buckets", nil)
 		}
-		maps.Copy(c.Object(rookMetaPool, uids, "alice.buckets").Omap, entries)
+		c.Edit(rookMetaPool, uids, "alice.buckets", func(o *cephstate.Object) { maps.Copy(o.Omap, entries) })
 	}
 	entryOf := func(name string) []byte {
 		return encode(user.BucketEntry{Bucket: user.Bucket{Name: name, Marker: "m-" + name, BucketID: "m-" + name}, Size: 1, SizeRounded: 4096, Count: 1})
@@ -319,10 +255,9 @@ var _ = Describe("the owner's bucket list", func() {
 		})
 
 		It("fails when the bucket list cannot be read", func(ctx SpecContext) {
-			boom := errors.New("osd down")
-			rs := open(ctx, &recordingCluster{Cluster: c, readErrs: map[string]error{"alice.buckets": boom}}, nil)
-			_, _, _, err := rs.ListUserBuckets(ctx, alice, "", 10)
-			Expect(err).To(MatchError(boom))
+			c.FailNextRead(rookMetaPool, uids, "alice.buckets", syscall.ETIMEDOUT)
+			_, _, _, err := s.ListUserBuckets(ctx, alice, "", 10)
+			Expect(err).To(MatchError(radosclient.ErrTimedOut))
 		})
 	})
 
@@ -333,8 +268,7 @@ var _ = Describe("the owner's bucket list", func() {
 			Expect(stats).To(Equal(op.Stats{}))
 			Expect(lastSync).To(BeZero())
 			Expect(lastUpdate).To(BeZero())
-			seedEntries(nil)
-			c.Object(rookMetaPool, uids, "alice.buckets").OmapHdr = encode(user.Header{
+			putOwnerHeader(c, rookMetaPool, uids, "alice.buckets", user.Header{
 				Stats:         user.Stats{TotalEntries: 3, TotalBytes: 15, TotalBytesRounded: 8192},
 				LastStatsSync: time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), LastStatsUpdate: time.Date(2026, 9, 2, 0, 0, 0, 0, time.UTC),
 			})
@@ -346,8 +280,9 @@ var _ = Describe("the owner's bucket list", func() {
 		})
 
 		It("answers UnknownError for a header the class cannot decode", func(ctx SpecContext) {
-			seedEntries(nil)
-			c.Object(rookMetaPool, uids, "alice.buckets").OmapHdr = []byte{1}
+			// No client writes an omap header, so the class's answer to a
+			// damaged one is given for it.
+			c.FailNextRead(rookMetaPool, uids, "alice.buckets", syscall.EIO)
 			_, _, _, err := driver.ReadOwnerStats(s, ctx, alice)
 			Expect(op.FromRADOS(err, op.ScopeService)).To(MatchError(op.ErrUnknown), "the class's -EIO, cls_user.cc:91-96")
 		})
@@ -452,19 +387,34 @@ var _ = Describe("the owner's bucket list", func() {
 		})
 
 		It("reads at most rgw_bucket_index_max_aio shards at once", func(ctx SpecContext) {
-			gate := newReadGate(2)
-			gs := open(ctx, &gatedCluster{Cluster: c, pool: index, gate: gate}, map[string]string{"rgw_bucket_index_max_aio": "2"})
+			gs := open(ctx, c, map[string]string{"rgw_bucket_index_max_aio": "2"})
 			info := sharded(6)
 			for i := range 6 {
 				seedShardHeader(c, index, fmt.Sprintf(".dir.m-a.%d", i), main(1, 4096, 1))
 			}
-			ent, err := driver.ReadIndexStats(gs, ctx, &info)
+			gate := c.On(cephtap.Reads, cephtap.In(c.Place(index, ""))).Times(6).Hold()
+			var (
+				ent meta.BucketEnt
+				err error
+			)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				ent, err = driver.ReadIndexStats(gs, ctx, &info)
+			}()
+			for left := 6; left > 0; left-- {
+				Eventually(gate.Held).WithTimeout(soon).Should(HaveLen(min(left, 2)))
+				Consistently(gate.Held).WithTimeout(50*time.Millisecond).Should(HaveLen(min(left, 2)), "cls_bucket_head, svc_bi_rados.cc:342-343")
+				gate.Next(ctx).Send()
+			}
+			Eventually(done).WithTimeout(soon).Should(BeClosed())
 			Expect(err).NotTo(HaveOccurred())
 			Expect(ent.Count).To(BeEquivalentTo(6))
-			gate.mu.Lock()
-			defer gate.mu.Unlock()
-			Expect(gate.peak).To(Equal(2), "cls_bucket_head, svc_bi_rados.cc:342-343")
-			Expect(gate.reads).To(ConsistOf(".dir.m-a.0", ".dir.m-a.1", ".dir.m-a.2", ".dir.m-a.3", ".dir.m-a.4", ".dir.m-a.5"))
+			var read []string
+			for _, o := range gate.Ops() {
+				read = append(read, o.OID)
+			}
+			Expect(read).To(ConsistOf(".dir.m-a.0", ".dir.m-a.1", ".dir.m-a.2", ".dir.m-a.3", ".dir.m-a.4", ".dir.m-a.5"))
 		})
 
 		It("reads an unsharded index from the bucket's own .dir object", func(ctx SpecContext) {
@@ -515,7 +465,7 @@ var _ = Describe("the owner's bucket list", func() {
 
 		It("reads the index pool of an explicitly placed bucket", func(ctx SpecContext) {
 			info := sharded(0)
-			info.Bucket.ExplicitPlacement = meta.DataPlacement{DataPool: meta.Pool{Name: "legacy.data"}, IndexPool: meta.Pool{Name: "legacy.index"}}
+			info.Bucket.ExplicitPlacement = meta.DataPlacement{DataPool: meta.Pool{Name: "legacy.data"}, IndexPool: c.AddPool("legacy.index", "")}
 			info.PlacementRule = meta.PlacementRule{Name: "gone-placement"}
 			seedShardHeader(c, "legacy.index", ".dir.m-a", main(15, 8192, 3))
 			ent, err := driver.ReadIndexStats(s, ctx, &info)
@@ -559,10 +509,8 @@ var _ = Describe("the owner's bucket list", func() {
 		})
 
 		It("opens the default placement's index for a bucket without a rule though the default names a class the zone lacks", func(ctx SpecContext) {
-			c2 := driver.NewCluster()
-			c2.SetRequiredOSDRelease("squid")
-			c2.RegisterClass("version", fakerados.VersionClass(), fakerados.VersionWriteMethods...)
-			c2.RegisterClassMethods("rgw", fakerados.RGWClass(), fakerados.RGWMethods, fakerados.RGWWriteMethods)
+			c2 := newSite(ctx)
+
 			ids := seedRookZone(c2, "ceph-objectstore", false)
 			d := denc.NewDecoder(c2.Object(meta.RootPool, "", meta.ZoneGroupInfoOID(ids.zgID)).Data)
 			zg := meta.DecodeZoneGroup(d)
@@ -622,7 +570,7 @@ var _ = Describe("the owner's bucket list", func() {
 			pool, err := c.Pool(ctx, rookMetaPool, uids)
 			Expect(err).NotTo(HaveOccurred())
 			rop := radosclient.NewReadOp()
-			res := user.ListBuckets(rop, marker, end, n, denc.Squid)
+			res := user.ListBuckets(rop, marker, end, n, c.Release())
 			_, err = pool.Read(ctx, "alice.buckets", rop, radosclient.OpFlagNone)
 			Expect(err).NotTo(HaveOccurred())
 			var ret user.ListBucketsRet
@@ -667,18 +615,20 @@ var _ = Describe("the owner's bucket list", func() {
 		It("leaves the header untouched when remove_bucket removes an unsynced entry", func(ctx SpecContext) {
 			old := user.BucketEntry{Bucket: user.Bucket{Name: "old", Marker: "m-old", BucketID: "m-old"}, Size: 5, SizeRounded: 4096, Count: 1}
 			seedEntries(map[string][]byte{"old": encode(old)})
-			hdr := encode(user.Header{Stats: user.Stats{TotalEntries: 7, TotalBytes: 77, TotalBytesRounded: 8192}})
-			c.Object(rookMetaPool, uids, "alice.buckets").OmapHdr = hdr
+			putOwnerHeader(c, rookMetaPool, uids, "alice.buckets", user.Header{Stats: user.Stats{TotalEntries: 7, TotalBytes: 77, TotalBytesRounded: 8192}})
+			_, syncedBefore, updatedBefore, err := driver.ReadOwnerStats(s, ctx, alice)
+			Expect(err).NotTo(HaveOccurred())
 			Expect(driver.UnlinkBucket(s, ctx, alice, meta.BucketID{Name: "old", Marker: "m-old", ID: "m-old"})).To(Succeed())
-			obj := c.Object(rookMetaPool, uids, "alice.buckets")
-			Expect(obj.Omap).NotTo(HaveKey("old"))
-			Expect(obj.OmapHdr).To(Equal(hdr), "cls_user.cc:278-280")
+			Expect(c.Object(rookMetaPool, uids, "alice.buckets").Omap).NotTo(HaveKey("old"))
+			stats, synced, updated, err := driver.ReadOwnerStats(s, ctx, alice)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(stats).To(Equal(op.Stats{Size: 77, SizeRounded: 8192, NumObjects: 7}), "cls_user.cc:278-280")
+			Expect([]time.Time{synced, updated}).To(Equal([]time.Time{syncedBefore, updatedBefore}))
 		})
 
 		It("answers EIO for a shard header the rgw class cannot decode", func(ctx SpecContext) {
 			info := sharded(0)
-			c.Put(index, "", ".dir.m-a", nil)
-			c.Object(index, "", ".dir.m-a").OmapHdr = []byte{1}
+			c.FailNextRead(index, "", ".dir.m-a", syscall.EIO)
 			_, err := driver.ReadIndexStats(s, ctx, &info)
 			Expect(err).To(MatchError(ContainSubstring(".dir.m-a")))
 			var rerr *radosclient.Error
@@ -704,7 +654,7 @@ var _ = Describe("the owner's bucket list", func() {
 			)
 			for {
 				rop := radosclient.NewReadOp()
-				res := user.ResetStats2(rop, at, marker, acc, denc.Squid)
+				res := user.ResetStats2(rop, at, marker, acc, c.Release())
 				_, err = pool.Read(ctx, "alice.buckets", rop, radosclient.OpFlagReturnVec)
 				Expect(err).NotTo(HaveOccurred())
 				var ret user.ResetStats2Ret

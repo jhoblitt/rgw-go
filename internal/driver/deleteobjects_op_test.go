@@ -1,9 +1,12 @@
+//go:build integration
+
 package driver_test
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -21,17 +24,19 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // RGWDeleteMultiObj::handle_versioned_objects skips the OLH update of every
 // delete of a name but its last, which replays the rest
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6924-L6979 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7857-L7892 at v20.2.4).
-var _ = Describe("DeleteObjects over the RADOS store on a versioned bucket", func() {
+var _ = Describe("DeleteObjects over the RADOS store on a versioned bucket", cephtest.CheckCluster, func() {
 	const zgID = "zg-ceph-objectstore"
 	var (
-		c     *fakerados.Cluster
+		c     *site
 		s     *driver.Store
 		env   *op.Env
 		alice op.Identity
@@ -41,10 +46,9 @@ var _ = Describe("DeleteObjects over the RADOS store on a versioned bucket", fun
 	)
 	BeforeEach(func(ctx SpecContext) {
 		onResult = nil
-		c = newPutCluster()
-		s = openPutStore(ctx, c, denc.Squid, map[string]string{"rgw_cache_enabled": "false", "rgw_multi_obj_del_max_aio": "1"},
+		c = newPutSite(ctx)
+		s = openPutStore(ctx, c, cephlink.Release(), map[string]string{"rgw_cache_enabled": "false", "rgw_multi_obj_del_max_aio": "1"},
 			time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC))
-		DeferCleanup(s.Close)
 		env = s.Env()
 		env.Authz = op.OwnerOnly{}
 		u := meta.NewUserInfo()
@@ -225,7 +229,6 @@ var _ = Describe("DeleteObjects over the RADOS store on a versioned bucket", fun
 		func(ctx SpecContext, r denc.Release, writer string) {
 			s = openPutStore(ctx, c, r, map[string]string{"rgw_cache_enabled": "false", "rgw_multi_obj_del_max_aio": "1"},
 				time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC))
-			DeferCleanup(s.Close)
 			env = s.Env()
 			env.Authz = op.OwnerOnly{}
 			rec := bucket(ctx, "suspended")
@@ -236,7 +239,7 @@ var _ = Describe("DeleteObjects over the RADOS store on a versioned bucket", fun
 			Expect(s.DeleteObject(ctx, rec, meta.ObjKey{Name: "k"}, op.DeleteParams{})).To(HaveField("DeleteMarker", true), "the null marker over v3")
 			settle(s)
 			head := rec.Info.Bucket.Marker + "_k"
-			c.BeforeWrite(testDataPool, "", head, func(*fakerados.Object) {
+			c.BeforeWrite(testDataPool, "", head, func(*cephstate.Object) {
 				c.BeforeWrite(testDataPool, "", head, nil)
 				switch writer {
 				case "marker":
@@ -258,10 +261,10 @@ var _ = Describe("DeleteObjects over the RADOS store on a versioned bucket", fun
 			Expect(err).NotTo(HaveOccurred())
 			Expect(st.Key.Instance).To(Equal("v3"), "v3 current again")
 		},
-		Entry("a second null marker, on squid", denc.Squid, "marker"),
-		Entry("a second null marker, on tentacle", denc.Tentacle, "marker"),
-		Entry("a conditional null write, on squid", denc.Squid, "conditional write"),
-		Entry("a conditional null write, on tentacle", denc.Tentacle, "conditional write"),
+		Entry("a second null marker, on squid", cephtest.On(denc.Squid), denc.Squid, "marker"),
+		Entry("a second null marker, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "marker"),
+		Entry("a conditional null write, on squid", cephtest.On(denc.Squid), denc.Squid, "conditional write"),
+		Entry("a conditional null write, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "conditional write"),
 	)
 
 	It("ends in the state the same deletes reach one by one, each with its own update, deleting one at a time", func(ctx SpecContext) {
@@ -454,12 +457,9 @@ var _ = Describe("DeleteObjects over the RADOS store on a versioned bucket", fun
 		It("logs a failure to read the OLH entry at error level", func(ctx SpecContext) {
 			rec := bucket(ctx, "grouped")
 			failed, summary := failedUpdate(ctx, func() {
-				head := c.Object(testDataPool, "", rec.Info.Bucket.Marker+"_k")
-				for attr := range head.Xattrs {
-					if strings.HasPrefix(attr, meta.AttrOLHPendingPrefix) {
-						delete(head.Xattrs, attr)
-					}
-				}
+				c.Edit(testDataPool, "", rec.Info.Bucket.Marker+"_k", func(head *cephstate.Object) {
+					maps.DeleteFunc(head.Xattrs, func(attr string, _ []byte) bool { return strings.HasPrefix(attr, meta.AttrOLHPendingPrefix) })
+				})
 				c.FailNextRead(rookIndexPool, "", indexShardOID(rec, "k"), syscall.EPERM)
 			})
 			Expect(failed).To(ConsistOf(And(
@@ -488,7 +488,7 @@ var _ = Describe("DeleteObjects over the RADOS store on a versioned bucket", fun
 		)
 		// The outer request's replay removes v1, then v2: its first write to
 		// v2's head is that removal, v1 gone and v2 and v3 still indexed.
-		c.BeforeWrite(testDataPool, "", v2Head, func(*fakerados.Object) {
+		c.BeforeWrite(testDataPool, "", v2Head, func(*cephstate.Object) {
 			c.BeforeWrite(testDataPool, "", v2Head, nil)
 			ran = true
 			inner, innerErr = deleteObjects(ctx, "grouped", "1", version("v2"), version("v3"), version("v1"))
@@ -520,7 +520,7 @@ var _ = Describe("DeleteObjects over the RADOS store on a versioned bucket", fun
 		)
 		// The outer request's first write to the shard is its unlink of v1,
 		// once its init's pending attr is on the head.
-		c.BeforeWrite(rookIndexPool, "", shard, func(*fakerados.Object) {
+		c.BeforeWrite(rookIndexPool, "", shard, func(*cephstate.Object) {
 			c.BeforeWrite(rookIndexPool, "", shard, nil)
 			ran = true
 			inner, innerErr = deleteObjects(ctx, "grouped", "1", version("v1"), version("v2"), version("v3"))

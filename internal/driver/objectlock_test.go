@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -15,12 +17,14 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 	"github.com/jhoblitt/rgw-go/internal/testutil/locktest"
 )
 
 // setXattrIn is the value the steps of w set name to, and whether they set it.
-func setXattrIn(w fakerados.RecordedWrite, name string) ([]byte, bool) {
+func setXattrIn(w cephstate.Sent, name string) ([]byte, bool) {
 	for _, st := range w.Steps() {
 		if x, ok := st.(*radosclient.SetXattrStep); ok && x.Name == name {
 			return x.Value, true
@@ -41,10 +45,10 @@ var (
 // object lock, versioned and locked, its rule a day of GOVERNANCE, written
 // with instance keys as the ops choose them in a versioned bucket, on a clock
 // with nanoseconds.
-var _ = Describe("a create write to a bucket with object lock", func() {
+var _ = Describe("a create write to a bucket with object lock", cephtest.CheckCluster, func() {
 	const day, year = 24 * time.Hour, 31556952 * time.Second
 	var (
-		c     *fakerados.Cluster
+		c     *site
 		s     *driver.Store
 		rec   *op.BucketRecord
 		mtime time.Time
@@ -72,7 +76,7 @@ var _ = Describe("a create write to a bucket with object lock", func() {
 	open := func(ctx context.Context, rel denc.Release) {
 		GinkgoHelper()
 		var err error
-		s, err = driver.Open(ctx, c, conf(nil), driver.Options{Release: &rel})
+		s, err = openOn(ctx, c, nil, driver.Options{Release: &rel})
 		Expect(err).NotTo(HaveOccurred())
 		driver.SetClock(s, clock)
 		s.SetRandForTest(fixedRand(putPrefix))
@@ -82,9 +86,8 @@ var _ = Describe("a create write to a bucket with object lock", func() {
 	BeforeEach(func(ctx SpecContext) {
 		mtime = time.Date(2026, 10, 27, 9, 30, 15, 123456789, time.UTC)
 		setNow(mtime)
-		c = newPutCluster()
-		c.SetClock(clock)
-		open(ctx, denc.Squid)
+		c = newPutSite(ctx)
+		open(ctx, cephlink.Release())
 		rec = testBucket(putBucketID, 11)
 		rec.Info.Flags |= meta.BucketVersioned | meta.BucketObjLockEnabled
 		setRule(meta.DefaultRetention{Mode: "GOVERNANCE", Days: 1})
@@ -108,7 +111,7 @@ var _ = Describe("a create write to a bucket with object lock", func() {
 		Expect(err).NotTo(HaveOccurred(), "the put of %q", instance)
 		settle(s)
 	}
-	head := func(instance string) *fakerados.Object {
+	head := func(instance string) *cephstate.Object {
 		return c.Object(testDataPool, "", instanceHeadOID(version(instance)))
 	}
 	listed := func() []string {
@@ -120,9 +123,9 @@ var _ = Describe("a create write to a bucket with object lock", func() {
 	}
 	// headWrite is the head write of instance's head: the last write to it
 	// that set its manifest, which no OLH step sets.
-	headWrite := func(instance string) fakerados.RecordedWrite {
+	headWrite := func(instance string) cephstate.Sent {
 		GinkgoHelper()
-		var hw fakerados.RecordedWrite
+		var hw cephstate.Sent
 		found := false
 		for _, w := range c.WritesTo(testDataPool, "", instanceHeadOID(version(instance))) {
 			if _, ok := setXattrIn(w, meta.AttrManifest); ok {
@@ -184,7 +187,7 @@ var _ = Describe("a create write to a bucket with object lock", func() {
 			later := mtime.Add(90 * time.Minute)
 			setNow(later)
 			instance := write(ctx)
-			Expect(head(instance).Mtime).To(Equal(later), "the head's mtime is the clock's")
+			Expect(head(instance).Mtime).To(Equal(later.Local()), "the head's mtime is the clock's")
 			Expect(retention(instance)).To(Equal(locktest.RetentionAttr("GOVERNANCE", later.Add(day))))
 			olh := c.Object(testDataPool, "", olhHeadOID(version(instance)))
 			Expect(olh).NotTo(BeNil(), "the key's OLH head")
@@ -249,7 +252,7 @@ var _ = Describe("a create write to a bucket with object lock", func() {
 	It("takes the date from the mtime the write is given, not the clock", func(ctx SpecContext) {
 		given := time.Date(2026, 1, 2, 3, 4, 5, 6, time.UTC)
 		mustPut(ctx, "v1", body, op.PutParams{Mtime: given})
-		Expect(head("v1").Mtime).To(Equal(given))
+		Expect(head("v1").Mtime).To(Equal(given.Local()))
 		Expect(retention("v1")).To(Equal(locktest.RetentionAttr("GOVERNANCE", given.Add(day))))
 	})
 
@@ -260,13 +263,13 @@ var _ = Describe("a create write to a bucket with object lock", func() {
 			mustPut(ctx, "v1", body[:1024], op.PutParams{})
 			Expect(retention("v1")).To(Equal(locktest.RetentionAttr(r.Mode, want)))
 		},
-		Entry("a day of GOVERNANCE on Squid", denc.Squid, meta.DefaultRetention{Mode: "GOVERNANCE", Days: 1},
+		Entry("a day of GOVERNANCE on Squid", cephtest.On(denc.Squid), denc.Squid, meta.DefaultRetention{Mode: "GOVERNANCE", Days: 1},
 			time.Date(2026, 10, 28, 9, 30, 15, 123456789, time.UTC)),
-		Entry("30 days of COMPLIANCE on Tentacle", denc.Tentacle, meta.DefaultRetention{Mode: "COMPLIANCE", Days: 30},
+		Entry("30 days of COMPLIANCE on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, meta.DefaultRetention{Mode: "COMPLIANCE", Days: 30},
 			time.Date(2026, 11, 26, 9, 30, 15, 123456789, time.UTC)),
-		Entry("2 years of COMPLIANCE, std::chrono::years of 365.2425 days", denc.Squid, meta.DefaultRetention{Mode: "COMPLIANCE", Years: 2},
+		Entry("2 years of COMPLIANCE, std::chrono::years of 365.2425 days", cephtest.On(denc.Squid), denc.Squid, meta.DefaultRetention{Mode: "COMPLIANCE", Years: 2},
 			time.Date(2026, 10, 27, 9, 30, 15, 123456789, time.UTC).Add(2*year)),
-		Entry("600 years, clamped to real_time's last instant", denc.Tentacle, meta.DefaultRetention{Mode: "COMPLIANCE", Years: 600},
+		Entry("600 years, clamped to real_time's last instant", cephtest.On(denc.Tentacle), denc.Tentacle, meta.DefaultRetention{Mode: "COMPLIANCE", Years: 600},
 			meta.MaxRealTime),
 	)
 
@@ -373,8 +376,9 @@ var _ = Describe("a create write to a bucket with object lock", func() {
 
 	It("refuses a completion whose upload info does not decode, where radosgw completes it without the upload's lock", func(ctx SpecContext) {
 		up, etag := upload(ctx, op.UploadParams{Retention: new(lockRetention), LegalHold: new(lockHold)}, 1024)
-		mo := c.Object(extraPoolName, "", metaOID(rec, "k", up.ID))
-		mo.Data = []byte{0xff, 0xff, 0xff}
+		c.Edit(extraPoolName, "", metaOID(rec, "k", up.ID), func(mo *cephstate.Object) {
+			mo.Data = []byte{0xff, 0xff, 0xff}
+		})
 		Expect(completeInto(ctx, up, "v1", etag)).To(MatchError(op.ErrUnknown), "get_info's -EIO, which radosgw's complete does not check")
 		Expect(head("v1")).To(BeNil(), "no object without the upload's retention and legal hold")
 		Expect(listed()).To(BeEmpty(), "no index entry")
@@ -382,14 +386,14 @@ var _ = Describe("a create write to a bucket with object lock", func() {
 	})
 })
 
-var _ = Describe("CreateUpload's object lock settings", func() {
+var _ = Describe("CreateUpload's object lock settings", cephtest.CheckCluster, func() {
 	var (
-		c   *fakerados.Cluster
+		c   *site
 		s   *driver.Store
 		rec *op.BucketRecord
 	)
-	BeforeEach(func() {
-		c = newPutCluster()
+	BeforeEach(func(ctx SpecContext) {
+		c = newPutSite(ctx)
 		rec = testBucket(putBucketID, 11)
 		rec.Info.Flags |= meta.BucketVersioned | meta.BucketObjLockEnabled
 		seedShards(c, rec)
@@ -400,7 +404,6 @@ var _ = Describe("CreateUpload's object lock settings", func() {
 	DescribeTable("are multipart_upload_info's four fields",
 		func(ctx SpecContext, rel denc.Release, p op.UploadParams, want meta.MultipartUploadInfo) {
 			now := time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC)
-			c.SetClock(func() time.Time { return now })
 			s = openPutStore(ctx, c, rel, nil, now)
 			p.Owner, p.Placement, p.Attrs = initiator, lockPlacement, attrsWithACL(initiator)
 			up, err := s.CreateUpload(ctx, rec, meta.ObjKey{Name: "k"}, p)
@@ -413,12 +416,12 @@ var _ = Describe("CreateUpload's object lock settings", func() {
 			Expect(mo.Xattrs).NotTo(HaveKey(meta.AttrObjectRetention), "the settings are the info's, not the meta object's attrs")
 			Expect(mo.Xattrs).NotTo(HaveKey(meta.AttrObjectLegalHold))
 		},
-		Entry("none on Squid", denc.Squid, op.UploadParams{}, meta.MultipartUploadInfo{DestPlacement: lockPlacement}),
-		Entry("both on Squid", denc.Squid, op.UploadParams{Retention: new(lockRetention), LegalHold: new(lockHold)},
+		Entry("none on Squid", cephtest.On(denc.Squid), denc.Squid, op.UploadParams{}, meta.MultipartUploadInfo{DestPlacement: lockPlacement}),
+		Entry("both on Squid", cephtest.On(denc.Squid), denc.Squid, op.UploadParams{Retention: new(lockRetention), LegalHold: new(lockHold)},
 			meta.MultipartUploadInfo{DestPlacement: lockPlacement, Retention: new(lockRetention), LegalHold: new(lockHold)}),
-		Entry("a retention alone on Tentacle", denc.Tentacle, op.UploadParams{Retention: new(lockRetention)},
+		Entry("a retention alone on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, op.UploadParams{Retention: new(lockRetention)},
 			meta.MultipartUploadInfo{DestPlacement: lockPlacement, Retention: new(lockRetention)}),
-		Entry("a legal hold alone on Tentacle", denc.Tentacle, op.UploadParams{LegalHold: new(lockHold)},
+		Entry("a legal hold alone on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, op.UploadParams{LegalHold: new(lockHold)},
 			meta.MultipartUploadInfo{DestPlacement: lockPlacement, LegalHold: new(lockHold)}),
 	)
 })

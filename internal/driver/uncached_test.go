@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -13,25 +15,24 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-const movedTo = "RGW00000000000000001"
-
 // unlinkBy is POST /admin/bucket of b for uid through st.
-func (f *removalFixture) unlinkBy(ctx context.Context, st *driver.Store, uid string) error {
+func (f *removalSite) unlinkBy(ctx context.Context, st *driver.Store, uid string) error {
 	u := op.NewUnlinkBucket()
 	u.UID, u.Bucket = meta.UserID{ID: uid}, "b"
 	return f.run(ctx, st.Env(), u)
 }
 
 // moveBob is bob's move into the account through s.
-func (f *removalFixture) moveBob(ctx context.Context) error {
+func (f *removalSite) moveBob(ctx context.Context) error {
 	m := op.NewModifyUser()
 	m.UID, m.AccountID = meta.UserID{ID: "bob"}, movedTo
 	return f.run(ctx, f.s.Env(), m)
 }
 
-func (f *removalFixture) createAccount(ctx context.Context) {
+func (f *removalSite) createAccount(ctx context.Context) {
 	GinkgoHelper()
 	a := meta.NewAccountInfo()
 	a.ID, a.Name = movedTo, "acme"
@@ -39,7 +40,7 @@ func (f *removalFixture) createAccount(ctx context.Context) {
 }
 
 // missedCreate leaves s's cache holding the absence of b, which other creates.
-func (f *removalFixture) missedCreate(ctx context.Context, owner meta.Owner) *op.BucketRecord {
+func (f *removalSite) missedCreate(ctx context.Context, owner meta.Owner) *op.BucketRecord {
 	GinkgoHelper()
 	_, err := f.s.GetBucket(ctx, "", "b")
 	Expect(err).To(MatchError(op.ErrNoSuchBucket))
@@ -50,7 +51,7 @@ func (f *removalFixture) missedCreate(ctx context.Context, owner meta.Owner) *op
 	return rec
 }
 
-func (f *removalFixture) otherCreates(ctx context.Context, name string, owner meta.Owner) *op.BucketRecord {
+func (f *removalSite) otherCreates(ctx context.Context, name string, owner meta.Owner) *op.BucketRecord {
 	GinkgoHelper()
 	rec, err := f.other.CreateBucket(ctx, op.CreateBucketParams{
 		Name: name, Owner: owner, Zonegroup: "zg-ceph-objectstore", Placement: meta.PlacementRule{Name: "default-placement"},
@@ -62,7 +63,7 @@ func (f *removalFixture) otherCreates(ctx context.Context, name string, owner me
 
 // missedReplace leaves s's cache holding alice's b, which other removes and
 // makes again for owner.
-func (f *removalFixture) missedReplace(ctx context.Context, owner meta.Owner) *op.BucketRecord {
+func (f *removalSite) missedReplace(ctx context.Context, owner meta.Owner) *op.BucketRecord {
 	GinkgoHelper()
 	old := f.create(ctx, 0)
 	f.otherCreates(ctx, "first", carolOwner) // it has the id of s's first bucket
@@ -76,7 +77,7 @@ func (f *removalFixture) missedReplace(ctx context.Context, owner meta.Owner) *o
 }
 
 // entryPoint is b's entry point as RADOS holds it.
-func (f *removalFixture) entryPoint(ctx context.Context) meta.BucketEntryPoint {
+func (f *removalSite) entryPoint(ctx context.Context) meta.BucketEntryPoint {
 	GinkgoHelper()
 	ep, _, _, err := driver.ReadEntryPoint(f.other, ctx, "", "b")
 	Expect(err).NotTo(HaveOccurred())
@@ -85,7 +86,7 @@ func (f *removalFixture) entryPoint(ctx context.Context) meta.BucketEntryPoint {
 
 // writesNothing runs change, which must fail, and checks that it asked for no
 // write.
-func (f *removalFixture) writesNothing(change func() error) error {
+func (f *removalSite) writesNothing(change func() error) error {
 	GinkgoHelper()
 	var err error
 	Expect(f.stopped(0, func() { err = change() })).To(BeFalse(), "it wrote something: %v", err)
@@ -94,21 +95,22 @@ func (f *removalFixture) writesNothing(change func() error) error {
 }
 
 // readsOf counts the reads of b's entry point and of its instance change makes.
-func (f *removalFixture) readsOf(rec *op.BucketRecord, change func()) (ep, instance int) {
-	iOID := rec.Info.Bucket.InstanceOID()
-	f.c.BeforeRead(rookMetaPool, rookRoot, "b", func() { ep++ })
-	f.c.BeforeRead(rookMetaPool, rookRoot, iOID, func() { instance++ })
+func (f *removalSite) readsOf(rec *op.BucketRecord, change func()) (ep, instance int) {
+	GinkgoHelper()
+	of := func() (ep, instance int) {
+		return f.c.Reads(rookMetaPool, rookRoot, "b"), f.c.Reads(rookMetaPool, rookRoot, rec.Info.Bucket.InstanceOID())
+	}
+	epBefore, instanceBefore := of()
 	change()
-	f.c.BeforeRead(rookMetaPool, rookRoot, "b", nil)
-	f.c.BeforeRead(rookMetaPool, rookRoot, iOID, nil)
-	return ep, instance
+	ep, instance = of()
+	return ep - epBefore, instance - instanceBefore
 }
 
-var _ = Describe("an unlink through a gateway whose cache is stale", func() {
+var _ = Describe("an unlink through a gateway whose cache is stale", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Context(fmt.Sprintf("on %v", rel), func() {
-			var f *removalFixture
-			BeforeEach(func(ctx SpecContext) { f = newRemovalFixture(ctx, rel) })
+		Context(fmt.Sprintf("on %v", rel), cephtest.On(rel), func() {
+			var f *removalSite
+			BeforeEach(func(ctx SpecContext) { f = newRemovalSite(ctx) })
 
 			toBob := func(ctx context.Context) {
 				GinkgoHelper()
@@ -149,7 +151,7 @@ var _ = Describe("an unlink through a gateway whose cache is stale", func() {
 			It("is refused, with nothing written, during a rename the gateway has not seen", func(ctx SpecContext) {
 				for n := oldMarked; n < oldInstanceGone; n++ {
 					for _, uid := range []string{"alice", "bob"} {
-						f = newRemovalFixture(ctx, rel)
+						f = newRemovalSite(ctx)
 						f.create(ctx, 0)
 						f.missed(ctx, func() { Expect(f.linkStopped(ctx, "b", n)).To(BeTrue()) })
 						Expect(f.writesNothing(func() error { return f.unlinkBy(ctx, f.s, uid) })).
@@ -203,15 +205,15 @@ var _ = Describe("an unlink through a gateway whose cache is stale", func() {
 	}
 })
 
-var _ = Describe("a user's move into an account through a gateway whose cache is stale", func() {
+var _ = Describe("a user's move into an account through a gateway whose cache is stale", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Context(fmt.Sprintf("on %v", rel), func() {
+		Context(fmt.Sprintf("on %v", rel), cephtest.On(rel), func() {
 			var (
-				f   *removalFixture
+				f   *removalSite
 				rec *op.BucketRecord
 			)
 			BeforeEach(func(ctx SpecContext) {
-				f = newRemovalFixture(ctx, rel)
+				f = newRemovalSite(ctx)
 				f.createAccount(ctx)
 				rec = f.create(ctx, 0)
 			})
@@ -281,11 +283,11 @@ var _ = Describe("a user's move into an account through a gateway whose cache is
 	}
 })
 
-var _ = Describe("what else rests on the bucket's record in a stale cache", func() {
+var _ = Describe("what else rests on the bucket's record in a stale cache", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Context(fmt.Sprintf("on %v", rel), func() {
-			var f *removalFixture
-			BeforeEach(func(ctx SpecContext) { f = newRemovalFixture(ctx, rel) })
+		Context(fmt.Sprintf("on %v", rel), cephtest.On(rel), func() {
+			var f *removalSite
+			BeforeEach(func(ctx SpecContext) { f = newRemovalSite(ctx) })
 
 			putOwner := func(ctx context.Context, rec *op.BucketRecord, owner meta.Owner) error {
 				GinkgoHelper()

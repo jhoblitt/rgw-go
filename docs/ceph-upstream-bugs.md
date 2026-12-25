@@ -14224,8 +14224,9 @@ Every new entry adds its row to this table, in document order.
 
 - **Kind:** defect, security-relevant; unfixed at v19.2.6 and v20.2.4: a
   failure partway through a rename leaves one bucket's data under two
-  owners until the rename is retried. Unreproduced: derived from the
-  source.
+  owners until the rename is retried. Reproduced on radosgw v19.2.7 and
+  v20.2.4 on 2026-12-23 for a radosgw killed between its writes, and for the
+  retry; the removals below are derived from the source.
 - **Evidence:** paths are under `src/rgw/driver/rados/` unless named;
   each pair of lines is v19.2.6's, then v20.2.4's.
   - A rename writes the new owner and its default ACL only into the
@@ -14246,6 +14247,18 @@ Every new entry adds its row to this table, in document order.
     `store_bucket_instance_info` turns that -EEXIST into 0
     (`src/rgw/services/svc_bucket_sobj.cc:548`; `:488`); the rest of the
     retry is unchecked and succeeds.
+  - Shown on both releases: once a radosgw has made its rename's fourth write,
+    the new entry point, and no further one, both names load the bucket with the
+    same objects, the old name for the old owner and the new name for the new
+    one. The same request to another radosgw, after the first was killed behind
+    any of its first four writes, answers 200, and nothing of the old name is
+    left. Behind the fifth, the old entry point's removal, it answers 404
+    NoSuchKey: the new name is whole by then, and the old instance stays
+    ("[radosgw's stale-instance cleanup purges a live bucket's
+    index](#radosgws-stale-instance-cleanup-purges-a-live-buckets-index)").
+    The specs are in `internal/driver/othername_test.go` ("is whole by its new
+    name once radosgw's rename, killed after write", "keeps its old instance
+    when radosgw's rename") and `internal/driver/radosgw_admin_integration_test.go`.
   - A rename to the same new name for another user than the failed one's meets
     that -EEXIST too. It keeps the instance the failed try wrote, with that try's
     owner and default ACL, writes the new user into the entry point and their
@@ -14320,7 +14333,7 @@ Every new entry adds its row to this table, in document order.
   name back when that fails. Triage classified it on 2026-10-08 (transient;
   heals on retry).
 - **Found:** phase 1 unit N, Task 6, 2026-10-08, reading the admin bucket
-  routes; derived from the source, not reproduced.
+  routes; reproduced on 2026-12-23 (plan task T-12).
 
 ## radosgw's bucket rename loses a bucket config write made through the old name
 
@@ -14594,6 +14607,11 @@ Every new entry adds its row to this table, in document order.
     after the new instance's write and before the new entry point's
     (`:1144` and `:1159`; `:1295` and `:1310`), leaves an instance its
     name does not load, so the id check does not spare it.
+  - The leftover of the first kind is shown on radosgw v19.2.7 and v20.2.4
+    (2026-12-23): one killed before the old instance's removal leaves it, and
+    the same rename, sent again, answers 404 NoSuchKey and leaves it too
+    (`internal/driver/othername_test.go`, "keeps its old instance when radosgw's
+    rename"). The cleanup itself was not run.
 - **Impact:** after a failed admin rename, the documented stale-instance
   cleanup removes the renamed bucket's index: its object heads and data
   stay, but no listing reaches them, and quota stats are lost. Admin-only.
@@ -14616,7 +14634,8 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** pending: triage classified it on 2026-10-12
   (non-security).
 - **Found:** review of phase 1 unit N, Task 6, 2026-10-08; derived from
-  the source, not reproduced.
+  the source. The leftover is reproduced since 2026-12-23, the cleanup's purge
+  is not.
 
 ## radosgw's beast frontend passes Boost error codes off as errno
 

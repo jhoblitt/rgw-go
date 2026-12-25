@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -5,11 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"runtime"
 	"slices"
-	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -21,359 +20,19 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// removalFixture is two gateways on one cluster: s, which runs the admin
-// removals with its metadata cache on, and other, whose changes s may miss.
-type removalFixture struct {
-	c        *fakerados.Cluster
-	s, other *driver.Store
-	logs     *syncBuffer
-	ahead    atomic.Int64 // how far both gateways' clocks have moved
-	ops      *opTap       // what both gateways send
-}
-
-const removalControl = "ceph-objectstore.rgw.control"
-
-func newRemovalFixture(ctx context.Context, rel denc.Release) *removalFixture {
-	GinkgoHelper()
-	f := &removalFixture{c: newPutCluster(), logs: &syncBuffer{}}
-	DeferCleanup(driver.CaptureLog(f.logs))
-	for _, name := range []string{"bob", "carol"} {
-		u := meta.NewUserInfo()
-		u.UserID, u.DisplayName = meta.UserID{ID: name}, name
-		seedUser(f.c, u, nil, meta.ObjVersion{Ver: 1, Tag: name})
-	}
-	f.ops = &opTap{Cluster: f.c}
-	for _, st := range []**driver.Store{&f.s, &f.other} {
-		var err error
-		*st, err = driver.Open(ctx, f.ops, conf(nil), driver.Options{Release: &rel})
-		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup((*st).Close)
-		driver.SetClock(*st, func() time.Time { return time.Now().Add(time.Duration(f.ahead.Load())) })
-	}
-	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	done := make(chan error, 1)
-	go func() { done <- driver.WatchControlForTest(runCtx, f.s) }()
-	DeferCleanup(func() {
-		cancel()
-		Eventually(done).WithTimeout(10 * time.Second).WithPolling(time.Millisecond).Should(Receive())
-	})
-	// The log's "all control watches registered" comes before the cache is on.
-	Eventually(func() bool { return driver.CacheEnabledForTest(f.s) }).WithTimeout(5*time.Second).WithPolling(time.Millisecond).
-		Should(BeTrue(), "the metadata cache on")
-	return f
-}
-
-// create makes alice's bucket b with flags and leaves its record in s's
-// cache.
-func (f *removalFixture) create(ctx context.Context, flags uint32) *op.BucketRecord {
-	GinkgoHelper()
-	rec, err := f.s.CreateBucket(ctx, op.CreateBucketParams{
-		Name: "b", Owner: aliceOwner, Zonegroup: "zg-ceph-objectstore", Placement: meta.PlacementRule{Name: "default-placement"},
-		Attrs: attrsWithACL(aliceOwner), Exclusive: true,
-	})
-	Expect(err).NotTo(HaveOccurred())
-	if flags != 0 {
-		rec.Info.Flags |= flags
-		Expect(f.s.PutBucketInfo(ctx, rec)).To(Succeed())
-	}
-	return f.record(ctx, f.s)
-}
-
-func (f *removalFixture) record(ctx context.Context, st *driver.Store) *op.BucketRecord {
-	GinkgoHelper()
-	rec, err := st.GetBucket(ctx, "", "b")
-	Expect(err).NotTo(HaveOccurred())
-	return rec
-}
-
-func (f *removalFixture) put(ctx context.Context, st *driver.Store, name string) meta.ObjKey {
-	GinkgoHelper()
-	rec := f.record(ctx, st)
-	key := meta.ObjKey{Name: name}
-	if rec.Info.VersioningEnabled() {
-		key.Instance = meta.NewInstance()
-	}
-	_, err := st.PutObject(ctx, rec, key, strings.NewReader("v"), op.PutParams{Attrs: attrsWithACL(aliceOwner), Size: 1})
-	Expect(err).NotTo(HaveOccurred())
-	settle(st)
-	return key
-}
-
-// loseNotifies makes every later cache notify fail, so that s keeps what its
-// cache holds.
-func (f *removalFixture) loseNotifies() {
-	for i := range 8 {
-		f.c.FailNotify(removalControl, "", "notify."+strconv.Itoa(i), 100000, radosclient.ErrTimedOut)
-	}
-}
-
-// missed runs change, another gateway's, with its notifies lost, and checks
-// that s's cache still holds the bucket's record from before it.
-func (f *removalFixture) missed(ctx context.Context, change func()) {
-	GinkgoHelper()
-	before := f.record(ctx, f.s)
-	f.loseNotifies()
-	change()
-	Expect(f.record(ctx, f.s).Version).To(Equal(before.Version), "s's cache still holds the old record")
-	Expect(f.record(ctx, f.s).EPVersion).To(Equal(before.EPVersion), "and the old entry point")
-}
-
-// keepListed runs change and puts owner's list entry for b back as it was, as
-// a link that failed to remove it leaves it.
-func (f *removalFixture) keepListed(owner meta.Owner, change func()) {
-	GinkgoHelper()
-	pool, oid := driver.OwnerBucketsObj(f.s, owner)
-	entry := f.c.Object(pool.Name, pool.NS, oid).Omap["b"]
-	Expect(entry).NotTo(BeEmpty())
-	change()
-	f.c.Object(pool.Name, pool.NS, oid).Omap["b"] = entry
-}
-
-func (f *removalFixture) run(ctx context.Context, env *op.Env, o op.Op) error {
-	admin := meta.NewUserInfo()
-	admin.UserID = meta.UserID{ID: "admin"}
-	return op.Run(ctx, o, &op.Request{Env: env, Identity: op.Identity{
-		User: &admin, Owner: meta.UserOwner(admin.UserID), OpMask: op.OpTypeAll, Caps: meta.Caps{"buckets": meta.CapAll, "users": meta.CapAll},
-	}})
-}
-
-// removeUser is DELETE /admin/user with purge-data for uid through s.
-func (f *removalFixture) removeUser(ctx context.Context, uid string) error {
-	o := op.NewRemoveUser()
-	o.UID, o.PurgeData = meta.UserID{ID: uid}, true
-	return f.run(ctx, f.s.Env(), o)
-}
-
-// removeBucket is DELETE /admin/bucket of b through s, with purge-objects or
-// bypass-gc.
-func (f *removalFixture) removeBucket(ctx context.Context, bypass bool) error {
-	o := op.NewRemoveBucketAdmin()
-	o.Bucket, o.PurgeObjects, o.BypassGC = "b", !bypass, bypass
-	return f.run(ctx, f.s.Env(), o)
-}
-
-// listed is every version b lists.
-func (f *removalFixture) listed(ctx context.Context) []meta.ObjKey {
-	GinkgoHelper()
-	settle(f.s)
-	settle(f.other)
-	res, err := f.other.ListObjects(ctx, f.record(ctx, f.other), op.ListObjectsParams{ListVersions: true, MaxKeys: 10000})
-	Expect(err).NotTo(HaveOccurred())
-	keys := []meta.ObjKey{}
-	for i := range res.Entries {
-		keys = append(keys, res.Entries[i].Key)
-	}
-	return keys
-}
-
-// data is the data pool's objects of the bucket rec.
-func (f *removalFixture) data(rec *op.BucketRecord) []string {
-	settle(f.s)
-	settle(f.other)
-	oids := []string{}
-	for oid := range maps.Keys(f.c.Objects(testDataPool, "")) {
-		if strings.HasPrefix(oid, rec.Info.Bucket.Marker+"_") {
-			oids = append(oids, oid)
-		}
-	}
-	return oids
-}
-
-// indexObjects is the index shards left of the bucket rec.
-func (f *removalFixture) indexObjects(rec *op.BucketRecord) []string {
-	oids := []string{}
-	for oid := range maps.Keys(f.c.Objects(rookIndexPool, "")) {
-		if strings.HasPrefix(oid, ".dir."+rec.Info.Bucket.ID) {
-			oids = append(oids, oid)
-		}
-	}
-	return oids
-}
-
-// gone checks that nothing of the bucket rec is left but its garbage.
-func (f *removalFixture) gone(ctx context.Context, rec *op.BucketRecord) {
-	GinkgoHelper()
-	Expect(f.data(rec)).To(BeEmpty(), "no data")
-	Expect(f.indexObjects(rec)).To(BeEmpty(), "no index")
-	Expect(f.c.Object(rookMetaPool, rookRoot, "b")).To(BeNil(), "no entry point")
-	Expect(f.c.Object(rookMetaPool, rookRoot, rec.Info.Bucket.InstanceOID())).To(BeNil(), "no instance")
-}
-
-// owners is who holds b: the instance's owner, the entry point's, and the
-// users whose bucket lists name it.
-func (f *removalFixture) owners(ctx context.Context) (instance, entryPoint string, lists []string) {
-	GinkgoHelper()
-	rec, err := f.other.GetBucketUncached(ctx, "", "b")
-	Expect(err).NotTo(HaveOccurred())
-	return rec.Info.Owner.String(), rec.EntryPoint.Owner.String(), f.lists()
-}
-
-// lists is the users whose bucket lists name b.
-func (f *removalFixture) lists() []string { return f.listing("b") }
-
-// listing are the owners whose lists name the bucket under name.
-func (f *removalFixture) listing(name string) []string {
-	lists := []string{}
-	for _, owner := range []meta.Owner{aliceOwner, bobOwner, carolOwner} {
-		pool, oid := driver.OwnerBucketsObj(f.s, owner)
-		if o := f.c.Object(pool.Name, pool.NS, oid); o != nil && len(o.Omap[name]) > 0 {
-			lists = append(lists, owner.String())
-		}
-	}
-	return lists
-}
-
-// fill puts n objects in b.
-func (f *removalFixture) fill(ctx context.Context, n int) {
-	GinkgoHelper()
-	rec := f.record(ctx, f.s)
-	rec.Info.Quota = meta.Quota{Enabled: true, MaxSize: -1, MaxObjects: -1}
-	for i := range n {
-		_, err := f.s.PutObject(ctx, rec, meta.ObjKey{Name: fmt.Sprintf("k%04d", i)}, strings.NewReader("v"), op.PutParams{Attrs: attrsWithACL(aliceOwner), Size: 1})
-		Expect(err).NotTo(HaveOccurred())
-	}
-	settle(f.s)
-}
-
-// onFirstDelete runs change once, when the removal deletes the first of rec's
-// objects.
-func (f *removalFixture) onFirstDelete(rec *op.BucketRecord, change func()) {
-	var done atomic.Bool
-	for _, oid := range f.data(rec) {
-		f.c.BeforeWrite(testDataPool, "", oid, func(*fakerados.Object) {
-			if !done.Swap(true) {
-				change()
-			}
-		})
-	}
-}
-
-// atStep runs change at the n-th time, from 1, that anything reads or writes
-// b's entry point or its instance, and reports whether there was one.
-func (f *removalFixture) atStep(rec *op.BucketRecord, n int, change func()) (reached func() bool) {
-	var (
-		mu    sync.Mutex
-		steps int
-	)
-	step := func() {
-		mu.Lock()
-		steps++
-		now := steps == n
-		mu.Unlock()
-		if now {
-			change()
-		}
-	}
-	for _, oid := range []string{"b", rec.Info.Bucket.InstanceOID()} {
-		f.c.BeforeRead(rookMetaPool, rookRoot, oid, step)
-		f.c.BeforeWrite(rookMetaPool, rookRoot, oid, func(*fakerados.Object) { step() })
-	}
-	return func() bool {
-		for _, oid := range []string{"b", rec.Info.Bucket.InstanceOID()} {
-			f.c.BeforeRead(rookMetaPool, rookRoot, oid, nil)
-			f.c.BeforeWrite(rookMetaPool, rookRoot, oid, nil)
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		return steps >= n
-	}
-}
-
-// die runs fn and ends its goroutine at the n-th write, from 1, to b's
-// metadata, its owners' lists or its data, as a gateway that dies there does,
-// and reports whether it got that far.
-func (f *removalFixture) die(rec *op.BucketRecord, n int, fn func() error) bool {
-	GinkgoHelper()
-	type object struct{ pool, ns, oid string }
-	objects := []object{{rookMetaPool, rookRoot, "b"}, {rookMetaPool, rookRoot, rec.Info.Bucket.InstanceOID()}}
-	for _, owner := range []meta.Owner{aliceOwner, bobOwner} {
-		pool, oid := driver.OwnerBucketsObj(f.s, owner)
-		objects = append(objects, object{pool.Name, pool.NS, oid})
-	}
-	for _, oid := range f.data(rec) {
-		objects = append(objects, object{testDataPool, "", oid})
-	}
-	var steps atomic.Int64
-	for _, o := range objects {
-		f.c.BeforeWrite(o.pool, o.ns, o.oid, func(*fakerados.Object) {
-			if steps.Add(1) == int64(n) {
-				runtime.Goexit()
-			}
-		})
-	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		if err := fn(); err != nil {
-			GinkgoWriter.Println("the request that was to die answered", err)
-		}
-	}()
-	Eventually(done).WithTimeout(30 * time.Second).Should(BeClosed())
-	for _, o := range objects {
-		f.c.BeforeWrite(o.pool, o.ns, o.oid, nil)
-	}
-	return steps.Load() >= int64(n)
-}
-
-// takeName leaves b as a removal that died after it took the name does: its
-// instance claimed, and nothing naming it but alice's list.
-func (f *removalFixture) takeName(ctx context.Context) {
-	GinkgoHelper()
-	cur, err := f.other.GetBucketUncached(ctx, "", "b")
-	Expect(err).NotTo(HaveOccurred())
-	_, err = f.other.ClaimRemoval(ctx, cur)
-	Expect(err).NotTo(HaveOccurred())
-	Expect(driver.RemoveEntryPoint(f.other, ctx, "", "b", cur.EPVersion)).To(Succeed())
-	Expect(f.lists()).To(Equal([]string{"alice"}))
-}
-
-// linkByID is PUT /admin/bucket of b by its bucket id for uid, through other.
-func (f *removalFixture) linkByID(ctx context.Context, rec *op.BucketRecord, uid string) error {
-	l := op.NewLinkBucket()
-	l.UID, l.Bucket, l.BucketID = meta.UserID{ID: uid}, "b", rec.Info.Bucket.ID
-	return f.run(ctx, f.other.Env(), l)
-}
-
-// uploads makes n uploads in b, and is the names of the ones it has.
-func (f *removalFixture) uploads(ctx context.Context, n int) (left func() []string) {
-	GinkgoHelper()
-	rec := f.record(ctx, f.s)
-	for i := range n {
-		_, err := f.s.CreateUpload(ctx, rec, meta.ObjKey{Name: fmt.Sprintf("u%04d", i)}, op.UploadParams{
-			Owner: aliceOwner, OwnerName: "Alice", Placement: meta.PlacementRule{Name: "default-placement"}, Attrs: attrsWithACL(aliceOwner),
-		})
-		Expect(err).NotTo(HaveOccurred())
-	}
-	settle(f.s)
-	return func() []string {
-		GinkgoHelper()
-		settle(f.s)
-		res, err := f.other.ListObjects(ctx, f.record(ctx, f.other), op.ListObjectsParams{NS: meta.NSMultipart, MaxKeys: 10000})
-		Expect(err).NotTo(HaveOccurred())
-		names := []string{}
-		for i := range res.Entries {
-			names = append(names, res.Entries[i].Key.Name)
-		}
-		return names
-	}
-}
-
-// onDelete runs change with the number, from 1, of each write to rec's data.
-func (f *removalFixture) onDelete(rec *op.BucketRecord, change func(n int64)) {
-	var n atomic.Int64
-	for _, oid := range f.data(rec) {
-		f.c.BeforeWrite(testDataPool, "", oid, func(*fakerados.Object) { change(n.Add(1)) })
-	}
-}
-
-// claim is the removal's claim b's instance carries, or nil.
-func (f *removalFixture) claim(rec *op.BucketRecord) []byte {
-	return f.c.Object(rookMetaPool, rookRoot, rec.Info.Bucket.InstanceOID()).Xattrs[op.RemovingAttr]
-}
+// These specs want a real "radosgw-admin bucket chown", which no request to a
+// radosgw runs, stopped before its write of the instance. rgwpause.Admin holds
+// none of radosgw-admin's requests, so chownStops writes what it leaves:
+//   - "leaves a bucket whose chown stopped between its entry point and its instance"
+//   - "deletes no more than the page in hand after radosgw's chown that stops at
+//     the instance", with bypass-gc and without
+//   - "keeps a bucket radosgw's chown that stops at the instance gives away at
+//     any odd step of its owner's removal", and any even one
 
 // giveaways are the ways another gateway gives the bucket to bob.
 var giveaways = map[string]func(ctx context.Context, other *driver.Store, rec *op.BucketRecord) error{
@@ -385,11 +44,11 @@ var giveaways = map[string]func(ctx context.Context, other *driver.Store, rec *o
 	},
 }
 
-var _ = Describe("the admin removals on a gateway that missed another's change", func() {
+var _ = Describe("the admin removals on a gateway that missed another's change", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Context(fmt.Sprintf("on %v", rel), func() {
-			var f *removalFixture
-			BeforeEach(func(ctx SpecContext) { f = newRemovalFixture(ctx, rel) })
+		Context(fmt.Sprintf("on %v", rel), cephtest.On(rel), func() {
+			var f *removalSite
+			BeforeEach(func(ctx SpecContext) { f = newRemovalSite(ctx) })
 
 			It("leaves a bucket linked to another owner, and every object, when the old owner's list still names it", func(ctx SpecContext) {
 				rec := f.create(ctx, 0)
@@ -503,10 +162,11 @@ var _ = Describe("the admin removals on a gateway that missed another's change",
 				lost, stored := f.put(ctx, f.s, "k"), f.put(ctx, f.s, "kept")
 				damage(ctx, lost)
 				for _, oid := range f.indexObjects(rec) {
-					omap := f.c.Object(rookIndexPool, "", oid).Omap
-					maps.DeleteFunc(omap, func(k string, _ []byte) bool {
-						return strings.HasPrefix(k, "\x801001_k") && !strings.HasPrefix(k, "\x801001_kept") || strings.HasPrefix(k, "\x801000_kept\x00")
-					})
+					for k := range f.c.Object(rookIndexPool, "", oid).Omap {
+						if strings.HasPrefix(k, "\x801001_k") && !strings.HasPrefix(k, "\x801001_kept") || strings.HasPrefix(k, "\x801000_kept\x00") {
+							f.c.RemoveEntry(rookIndexPool, "", oid, k)
+						}
+					}
 				}
 				Expect(f.s.RemoveDamagedVersions(ctx, rec, lost)).To(Equal(1))
 				Expect(f.s.RemoveDamagedVersions(ctx, rec, stored)).To(BeZero())
@@ -528,7 +188,7 @@ var _ = Describe("the admin removals on a gateway that missed another's change",
 					}
 					instKey := "\x801000_k\x00i" + lost.Instance
 					var after []byte
-					f.c.BeforeWrite(rookIndexPool, "", shard, func(o *fakerados.Object) {
+					f.c.BeforeWrite(rookIndexPool, "", shard, func(o *cephstate.Object) {
 						f.c.BeforeWrite(rookIndexPool, "", shard, nil)
 						if change == "the instance entry back" {
 							o.Omap[instKey] = o.Omap[listKey]
@@ -541,7 +201,9 @@ var _ = Describe("the admin removals on a gateway that missed another's change",
 					o := f.c.Object(rookIndexPool, "", shard)
 					Expect(o.Omap).To(HaveKey(listKey), change)
 					Expect(o.Omap[instKey]).To(Equal(after), change)
-					delete(o.Omap, instKey)
+					if after != nil {
+						f.c.RemoveEntry(rookIndexPool, "", shard, instKey)
+					}
 				}
 			})
 
@@ -561,7 +223,7 @@ var _ = Describe("the admin removals on a gateway that missed another's change",
 					instKey := "\x801000_k\x00i" + lost.Instance
 					listed := f.c.Object(rookIndexPool, "", shard).Omap[listKey]
 					var changed atomic.Bool
-					f.c.BeforeWrite(rookIndexPool, "", shard, func(o *fakerados.Object) {
+					f.c.BeforeWrite(rookIndexPool, "", shard, func(o *cephstate.Object) {
 						if len(o.Omap[listKey]) > 0 || len(o.Omap[instKey]) == 0 || changed.Swap(true) {
 							return
 						}
@@ -604,7 +266,10 @@ var _ = Describe("the admin removals on a gateway that missed another's change",
 			It("leaves a bucket whose chown stopped between its entry point and its instance", func(ctx SpecContext) {
 				rec := f.create(ctx, 0)
 				f.fill(ctx, 3)
-				f.missed(ctx, func() { epAsRadosgw(ctx, f.other, f.record(ctx, f.other), bobOwner) })
+				f.missed(ctx, func() {
+					// radosgw goes on when it cannot take the bucket off a list.
+					f.keepListed(aliceOwner, func() { f.chownStops(ctx) })
+				})
 				err := f.removeUser(ctx, "alice")
 				Expect(f.data(rec)).To(HaveLen(3), "bob's objects, the removal having answered %v", err)
 				Expect(err).To(MatchError(op.ErrBucketAlreadyExists))
@@ -621,7 +286,7 @@ var _ = Describe("the admin removals on a gateway that missed another's change",
 			It("removes by its name a bucket another owner holds", func(ctx SpecContext) {
 				rec := f.create(ctx, 0)
 				f.fill(ctx, 3)
-				f.missed(ctx, func() { linkAsRadosgw(ctx, f.other, "b", bobOwner) })
+				f.missed(ctx, func() { f.radosgwLink(ctx, "bob", "b", "") })
 				Expect(f.removeBucket(ctx, false)).To(Succeed())
 				f.gone(ctx, rec)
 				Expect(f.lists()).To(BeEmpty())
@@ -632,7 +297,7 @@ var _ = Describe("the admin removals on a gateway that missed another's change",
 					It(fmt.Sprintf("never both purges the bucket and gives it away by a %s, at any step, read before the removal %t", how, early), func(ctx SpecContext) {
 						var given, refused int
 						for n := 1; ; n++ {
-							f = newRemovalFixture(ctx, rel)
+							f = newRemovalSite(ctx)
 							rec := f.create(ctx, 0)
 							f.fill(ctx, 2)
 							read, err := f.other.GetBucketUncached(ctx, "", "b")
@@ -674,20 +339,20 @@ var _ = Describe("the admin removals on a gateway that missed another's change",
 
 			for _, bypass := range []bool{false, true} {
 				for how, give := range map[string]func(ctx context.Context){
-					"link":                             func(ctx context.Context) { linkAsRadosgw(ctx, f.other, "b", bobOwner) },
-					"chown that stops at the instance": func(ctx context.Context) { epAsRadosgw(ctx, f.other, f.record(ctx, f.other), bobOwner) },
+					"link":                             func(ctx context.Context) { f.radosgwLink(ctx, "bob", "b", "") },
+					"chown that stops at the instance": func(ctx context.Context) { f.chownStops(ctx) },
 				} {
 					It(fmt.Sprintf("deletes no more than the page in hand after radosgw's %s, bypass-gc %t", how, bypass), func(ctx SpecContext) {
 						rec := f.create(ctx, 0)
 						f.fill(ctx, 1200)
+						if how == "link" {
+							f.startRadosgw(ctx)
+						}
 						f.onFirstDelete(rec, func() { give(ctx) })
 						if !bypass {
-							err := f.removeUser(ctx, "alice")
-							if instance, _, _ := f.owners(ctx); instance == "alice" {
-								Expect(err).To(MatchError(op.ErrBucketAlreadyExists), "the instance still names the user")
-							} else {
-								Expect(err).NotTo(HaveOccurred(), "the user goes, the bucket another owner's by now")
-							}
+							// Either takes b off alice's list first, and a user's
+							// removal passes a bucket the list lacks, as radosgw's does.
+							Expect(f.removeUser(ctx, "alice")).To(Succeed(), "the bucket is off the user's list")
 						} else {
 							// A user's removal never takes the bypass-gc pass, whose
 							// hold a removal by name gives no owner to judge.
@@ -746,50 +411,55 @@ var _ = Describe("the admin removals on a gateway that missed another's change",
 			}
 
 			for how, stops := range map[string]bool{"link": false, "chown that stops at the instance": true} {
-				It(fmt.Sprintf("keeps a bucket radosgw's %s gives away at any step of its owner's removal", how), func(ctx SpecContext) {
-					var given int
-					for n := 1; ; n++ {
-						f = newRemovalFixture(ctx, rel)
-						rec := f.create(ctx, 0)
-						f.fill(ctx, 2)
-						var gerr error
-						reached := f.atStep(rec, n, func() {
-							var cur *op.BucketRecord
-							cur, gerr = f.other.GetBucketUncached(ctx, "", "b")
-							switch {
-							case gerr != nil:
-							case stops:
-								epAsRadosgw(ctx, f.other, cur, bobOwner)
-							default:
-								linkAsRadosgw(ctx, f.other, "b", bobOwner)
+				for which, first := range map[string]int{"odd": 1, "even": 2} {
+					It(fmt.Sprintf("keeps a bucket radosgw's %s gives away at any %s step of its owner's removal", how, which), func(ctx SpecContext) {
+						var given int
+						for n := first; ; n += 2 {
+							f.endRadosgw()
+							f = newRemovalSite(ctx)
+							rec := f.create(ctx, 0)
+							f.fill(ctx, 2)
+							if !stops {
+								f.startRadosgw(ctx)
 							}
-						})
-						rerr := f.removeUser(ctx, "alice")
-						if !reached() {
-							break
+							var gerr error
+							reached := f.atStep(rec, n, func() {
+								_, gerr = f.other.GetBucketUncached(ctx, "", "b")
+								switch {
+								case gerr != nil:
+								case stops:
+									f.chownStops(ctx)
+								default:
+									f.radosgwLink(ctx, "bob", "b", "")
+								}
+							})
+							rerr := f.removeUser(ctx, "alice")
+							if !reached() {
+								break
+							}
+							at := fmt.Sprintf("step %d: the removal answered %v", n, rerr)
+							if gerr != nil {
+								Expect(rerr).NotTo(HaveOccurred(), at)
+								f.gone(ctx, rec)
+								continue
+							}
+							given++
+							instance, ep, lists := f.owners(ctx)
+							Expect(ep).To(Equal("bob"), at)
+							if !stops {
+								Expect(instance).To(Equal("bob"), at)
+								Expect(lists).To(Equal([]string{"bob"}), at)
+							}
+							Expect(f.claim(rec)).To(BeEmpty(), at)
 						}
-						at := fmt.Sprintf("step %d: the removal answered %v", n, rerr)
-						if gerr != nil {
-							Expect(rerr).NotTo(HaveOccurred(), at)
-							f.gone(ctx, rec)
-							continue
-						}
-						given++
-						instance, ep, lists := f.owners(ctx)
-						Expect(ep).To(Equal("bob"), at)
-						if !stops {
-							Expect(instance).To(Equal("bob"), at)
-							Expect(lists).To(Equal([]string{"bob"}), at)
-						}
-						Expect(f.claim(rec)).To(BeEmpty(), at)
-					}
-					Expect(given).To(BeNumerically(">", 5))
-				})
+						Expect(given).To(BeNumerically(">", 2))
+					})
+				}
 			}
 			It("puts a bucket's name back when its instance changes hands after the purge took the name", func(ctx SpecContext) {
 				rec := f.create(ctx, 0)
 				inst := rec.Info.Bucket.InstanceOID()
-				f.c.BeforeWrite(rookMetaPool, rookRoot, inst, func(*fakerados.Object) {
+				f.c.BeforeWrite(rookMetaPool, rookRoot, inst, func(*cephstate.Object) {
 					if f.c.Object(rookMetaPool, rookRoot, "b") != nil {
 						return
 					}
@@ -830,7 +500,7 @@ var _ = Describe("the admin removals on a gateway that missed another's change",
 				rec := f.create(ctx, 0)
 				inst := rec.Info.Bucket.InstanceOID()
 				var later *op.BucketRecord
-				f.c.BeforeWrite(rookMetaPool, rookRoot, inst, func(*fakerados.Object) {
+				f.c.BeforeWrite(rookMetaPool, rookRoot, inst, func(*cephstate.Object) {
 					if f.c.Object(rookMetaPool, rookRoot, "b") != nil {
 						return
 					}
@@ -872,11 +542,7 @@ var _ = Describe("the admin removals on a gateway that missed another's change",
 					moved := *rec
 					moved.Info.Layout.Current.Gen++
 					for shard := range max(rec.Info.Layout.Current.Layout.Normal.NumShards, 1) {
-						from := f.c.Object(rookIndexPool, "", rec.Info.IndexShardOID(rec.Info.Layout.Current, shard))
-						to := moved.Info.IndexShardOID(moved.Info.Layout.Current, shard)
-						f.c.Put(rookIndexPool, "", to, nil)
-						o := f.c.Object(rookIndexPool, "", to)
-						o.Omap, o.OmapHdr, o.Xattrs = maps.Clone(from.Omap), from.OmapHdr, maps.Clone(from.Xattrs)
+						f.c.CopyShard(rookIndexPool, "", rec.Info.IndexShardOID(rec.Info.Layout.Current, shard), moved.Info.IndexShardOID(moved.Info.Layout.Current, shard))
 					}
 					rec = &moved
 					return rec, nil
@@ -896,27 +562,26 @@ var _ = Describe("the admin removals on a gateway that missed another's change",
 				holds, atRefusal := 0, 0
 				err := f.s.PurgeBypassGC(ctx, func(context.Context) (*op.BucketRecord, error) {
 					if holds++; holds == 4 { // the first, the uploads' page, the first page's
-						atRefusal = len(f.c.Objects(testDataPool, ""))
+						atRefusal = len(objectNames(f.c, testDataPool, ""))
 						return nil, stopped
 					}
 					return rec, nil
 				})
 				Expect(err).To(MatchError(stopped))
 				Expect(atRefusal).To(Equal(200))
-				Expect(f.c.Objects(testDataPool, "")).To(HaveLen(atRefusal))
+				Expect(objectNames(f.c, testDataPool, "")).To(HaveLen(atRefusal))
 			})
 
 			It("aborts no more than the page of uploads in hand after radosgw's link", func(ctx SpecContext) {
 				rec := f.create(ctx, 0)
 				left := f.uploads(ctx, 1100)
+				f.startRadosgw(ctx)
 				var given atomic.Bool
-				for oid := range f.c.Objects(extraPoolName, "") {
-					f.c.BeforeWrite(extraPoolName, "", oid, func(*fakerados.Object) {
-						if !given.Swap(true) {
-							linkAsRadosgw(ctx, f.other, "b", bobOwner)
-						}
-					})
-				}
+				f.c.Before(func(context.Context, cephtap.Op) {
+					if !given.Swap(true) {
+						f.radosgwLink(ctx, "bob", "b", "")
+					}
+				}, cephtap.Writes, cephtap.In(f.c.Place(extraPoolName, "")))
 				Expect(f.removeUser(ctx, "alice")).To(Succeed())
 				Expect(given.Load()).To(BeTrue())
 				Expect(left()).To(HaveLen(100))
@@ -1000,7 +665,7 @@ var _ = Describe("the admin removals on a gateway that missed another's change",
 			for _, bypass := range []bool{false, true} {
 				It(fmt.Sprintf("keeps a claim it renews as it goes, but not on every page, bypass-gc %t", bypass), func(ctx SpecContext) {
 					rec := f.create(ctx, 0)
-					f.fill(ctx, 2200)
+					f.fill(ctx, 2020)
 					inst := rec.Info.Bucket.InstanceOID()
 					before := f.c.Writes(rookMetaPool, rookRoot, inst)
 					var writes int
@@ -1011,7 +676,7 @@ var _ = Describe("the admin removals on a gateway that missed another's change",
 							f.ahead.Add(int64(6 * time.Minute))
 						case 1100:
 							writes = f.c.Writes(rookMetaPool, rookRoot, inst) - before
-						case 2100:
+						case 2010:
 							var cur *op.BucketRecord
 							if cur, gerr = f.other.GetBucketUncached(ctx, "", "b"); gerr == nil {
 								gerr = f.other.ChangeBucketOwner(ctx, cur, bobOwner, "Bob", nil)
@@ -1060,13 +725,13 @@ var _ = Describe("the admin removals on a gateway that missed another's change",
 							Expect(f.other.Put(ctx, "bucket", "b", doc, op.PutMetadataOptions{})).To(Succeed())
 						}
 						if nameless {
-							f.c.BeforeWrite(rookMetaPool, rookRoot, inst, func(*fakerados.Object) {
+							f.c.BeforeWrite(rookMetaPool, rookRoot, inst, func(*cephstate.Object) {
 								if f.c.Object(rookMetaPool, rookRoot, "b") == nil {
 									take()
 								}
 							})
 						} else {
-							f.c.BeforeWrite(rookMetaPool, rookRoot, "b", func(*fakerados.Object) { take() })
+							f.c.BeforeWrite(rookMetaPool, rookRoot, "b", func(*cephstate.Object) { take() })
 						}
 						Expect(remove(ctx)).To(MatchError(op.ErrRemovalRaced))
 						now, err := f.other.GetBucketUncached(ctx, "", "b")
@@ -1081,7 +746,7 @@ var _ = Describe("the admin removals on a gateway that missed another's change",
 					rec := f.create(ctx, 0)
 					inst := rec.Info.Bucket.InstanceOID()
 					var linked bool
-					f.c.BeforeWrite(rookMetaPool, rookRoot, inst, func(*fakerados.Object) {
+					f.c.BeforeWrite(rookMetaPool, rookRoot, inst, func(*cephstate.Object) {
 						if f.c.Object(rookMetaPool, rookRoot, "b") != nil || len(f.claim(rec)) == 0 {
 							return
 						}
@@ -1103,7 +768,7 @@ var _ = Describe("the admin removals on a gateway that missed another's change",
 			It("finishes through its owner's removal a removal that died at any write, once a bucket without its name has it back", func(ctx SpecContext) {
 				unnamed := 0
 				for n := 1; ; n++ {
-					f = newRemovalFixture(ctx, rel)
+					f = newRemovalSite(ctx)
 					rec := f.create(ctx, 0)
 					f.fill(ctx, 2)
 					if !f.die(rec, n, func() error { return f.removeUser(ctx, "alice") }) {
@@ -1156,7 +821,7 @@ var _ = Describe("the admin removals on a gateway that missed another's change",
 				Expect(err).NotTo(HaveOccurred())
 				renamed := false
 				// The purge of a, listed before b, claims it.
-				f.c.BeforeWrite(rookMetaPool, rookRoot, first.Info.Bucket.InstanceOID(), func(*fakerados.Object) {
+				f.c.BeforeWrite(rookMetaPool, rookRoot, first.Info.Bucket.InstanceOID(), func(*cephstate.Object) {
 					if renamed {
 						return
 					}
@@ -1228,7 +893,7 @@ var _ = Describe("the admin removals on a gateway that missed another's change",
 				entry := f.c.Object(pool.Name, pool.NS, oid).Omap["b"]
 				next := f.create(ctx, 0)
 				f.fill(ctx, 1)
-				f.c.Object(pool.Name, pool.NS, oid).Omap["b"] = entry
+				f.c.Edit(pool.Name, pool.NS, oid, func(o *cephstate.Object) { o.Omap["b"] = entry })
 				Expect(f.removeUser(ctx, "alice")).To(MatchError(op.ErrNoSuchUser))
 				Expect(f.data(rec)).To(HaveLen(2))
 				Expect(f.data(next)).To(HaveLen(1))
@@ -1240,7 +905,7 @@ var _ = Describe("the admin removals on a gateway that missed another's change",
 				Expect(f.removeBucket(ctx, false)).To(Succeed())
 				next := f.create(ctx, 0)
 				f.fill(ctx, 1)
-				f.c.Object(pool.Name, pool.NS, oid).Omap["b"] = entry
+				f.c.Edit(pool.Name, pool.NS, oid, func(o *cephstate.Object) { o.Omap["b"] = entry })
 				Expect(f.removeUser(ctx, "alice")).To(Succeed())
 				f.gone(ctx, rec)
 				f.gone(ctx, next)
@@ -1252,7 +917,7 @@ var _ = Describe("the admin removals on a gateway that missed another's change",
 					after := map[string]int{"link": 1, "chown": 2}[how]
 					hazard := 0
 					for n := 1; ; n++ {
-						f = newRemovalFixture(ctx, rel)
+						f = newRemovalSite(ctx)
 						rec := f.create(ctx, 0)
 						cur := f.record(ctx, f.other)
 						if !f.die(rec, n, func() error { return give(ctx, f.other, cur) }) {
@@ -1378,7 +1043,7 @@ var _ = Describe("the admin removals on a gateway that missed another's change",
 				f.ahead.Store(int64(op.RemovalClaimLife))
 				inst := rec.Info.Bucket.InstanceOID()
 				var later *op.BucketRecord
-				f.c.BeforeWrite(rookMetaPool, rookRoot, inst, func(*fakerados.Object) {
+				f.c.BeforeWrite(rookMetaPool, rookRoot, inst, func(*cephstate.Object) {
 					f.c.BeforeWrite(rookMetaPool, rookRoot, inst, nil)
 					later, err = f.s.ClaimRemoval(ctx, claimed)
 				})
@@ -1392,7 +1057,7 @@ var _ = Describe("the admin removals on a gateway that missed another's change",
 				Expect(err).NotTo(HaveOccurred())
 				stale := f.record(ctx, f.s)
 				Expect(stale.Attrs).To(HaveKey(op.RemovingAttr))
-				delete(f.c.Object(rookMetaPool, rookRoot, rec.Info.Bucket.InstanceOID()).Xattrs, op.RemovingAttr) // rados rmxattr
+				f.c.Edit(rookMetaPool, rookRoot, rec.Info.Bucket.InstanceOID(), func(o *cephstate.Object) { delete(o.Xattrs, op.RemovingAttr) }) // rados rmxattr
 				attr := meta.AttrPrefix + "probe"
 				r := &op.Request{Env: f.s.Env(), BucketRec: stale}
 				Expect(op.RetryRacedBucketWrite(ctx, r, func() error {
