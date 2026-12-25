@@ -9562,8 +9562,9 @@ Every new entry adds its row to this table, in document order.
   ([rgw_op.cc:5302-5304](https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L5302-L5304)).
   The object stayed stored and listed. Fixed in v19.2.7 by the change above
   (ce98cebb815), which dropped the guard, so v19.2.7 and v20.2.4 are not
-  affected. By the source, not reproduced. rgw-go, which keeps the guard, does
-  the same, reproduced on a cluster of each release (phase 2 Task V71).
+  affected. By the source, not reproduced. rgw-go, which keeps the guard,
+  deletes again while the head holds the data the delete read
+  (`deleteUnversioned`, `internal/driver/delete.go`).
 - **rgw-go:** unaffected: rgw-go keeps the guard on both releases
   (`internal/driver/delete.go`; `docs/differences.md`, "Delete conditions
   are Tentacle's, and a delete is guarded, on both releases"), the replay's
@@ -34380,9 +34381,11 @@ Every new entry adds its row to this table, in document order.
   writes that change only that head's attrs send the mtime they read from
   it, to keep it. None of their guards refuses a null write that lands
   between that read and the write, so the null version's mtime as its head
-  reports it goes back to the one read, before the null write's own.
-  Unreproduced on a running radosgw: derived from the source and seen on
-  fakerados.
+  reports it goes back to the one read, before the null write's own. The
+  link of a write naming `versionId=null` does so with no other request beside it:
+  it sends the mtime of the head as read before that write. That one is
+  reproduced on a running radosgw of each release; the race is derived from
+  the source and seen on fakerados.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - `olh_init_modification_impl` asserts an existing head and sends the
     head's mtime as read with `mtime2`
@@ -34456,7 +34459,12 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** pending; prior art not searched.
 - **Found:** phase 2 task C10b's review, round 2, 2026-10-23, reading every
   write of an OLH head's mtime; registered by phase 2 task V12b,
-  2026-10-27. Derived from the source, not reproduced.
+  2026-10-27. Derived from the source, not reproduced. Phase 2 task V71 met
+  it on v19.2.7 and v20.2.4, 2026-12-25: after a PutObject naming
+  `versionId=null` over a null version, the head held the new data and ETag
+  with the replaced version's mtime to the nanosecond ("loses no write a
+  radosgw makes", `internal/driver/delete_null_test.go`, fails when a delete
+  takes an equal mtime for the same data).
 
 ## Squid's 404 for a key whose current version is a delete marker carries no x-amz-delete-marker
 
