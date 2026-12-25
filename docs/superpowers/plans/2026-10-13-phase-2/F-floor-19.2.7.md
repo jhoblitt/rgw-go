@@ -1992,6 +1992,41 @@ each side can be identical, so only a comparison against the C++ struct finds it
   differing, with its reason; nothing otherwise.
 - **Depends on:** F37, whose fix is the pattern this follows. **PR:** one per package, since the
   packages are unrelated (PP-13). **Brief:** about 30 lines, with the audit table's columns.
+- **Outcome (2026-12-25).** Three values differed:
+  - `RGWZoneParams`' system key below version 3, which F37 fixes.
+  - The checksum in `RGWUploadPartInfo`, which `decodeCksum` kept at the version it read; radosgw
+    writes version 2, with the flags 0 for a version 1 record
+    ([rgw_cksum.h:258-281](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_cksum.h#L258-L281)). F38
+    fixes it, with a golden per release. No answer and no stored byte changed with it: rgw-go writes back
+    no part record it read, and Squid's has no checksum.
+  - The `rgw_user` in a pipe of a sync policy, which rgw-go carries as bytes. It is left differing until
+    a phase models the policy (`docs/differences.md`, "Some bucket sub-records are carried opaque").
+
+  The last two have no version condition in our decoder, which stores the bytes with their version, so the
+  search for conditions missed them. Every other value kept that way was then looked at, and agrees: the
+  object lock configuration, a locker's address as every release writes it, the two `compat_v` of the lifecycle listing, and what
+  Ceph keeps as bytes too.
+
+  All 220 conditional reads in the 214 decoders outside the two
+  test packages about to be deleted were read against the C++ struct at v19.2.7 and v20.2.4: member
+  initializers, constructors, `else` branches and thresholds. Beside the reading, ceph-dencoder at both
+  floors and rgw-go re-encoded 4014 goldens with a struct's version lowered: 1559 gave the same bytes,
+  nearly all the others both refuse, and the 9 that one side alone decodes at v19.2.7, 7 at v20.2.4,
+  are no record a release writes or an artefact of the tool. So did 55 lifecycle configurations written
+  field by field as each older version of the rule, filter and expiration wrote them, all the same
+  bytes. In all, 56 of the 71 structs with such a field were compared; the other 15, which
+  ceph-dencoder does not know or no golden covers, rest on reading, except where a compared struct
+  holds them. A read on a condition in the body, a flag, a type, a length or a presence byte, is not among
+  the 220. Those are 34, looked at apart in our decoders and Ceph's, and two differ, on records no gateway
+  writes: an upload info whose retention or legal hold has a value under a flag that is off, and a
+  locker's address of length 0. Both are left (`docs/differences.md`, "Two records no gateway writes
+  re-encode differently"). What a decoder does with a map that repeats a key also differs, in 12 of 37
+  maps, which is F83.
+  Not looked at: every Ceph caller. A search for one that decodes twice into one object found the reload
+  of a user after a lost race, `retry_raced_user_write`
+  ([rgw_rest_iam.h:42-54](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_iam.h#L42-L54)), where
+  a field the second record's version omits keeps the first's; both floors write the newest version, so
+  it takes an older release's write in between, and rgw-go decodes afresh.
 
 ### Task F39: admin, a tag key's rendering is checked against radosgw's on a cluster
 
@@ -4093,6 +4128,86 @@ Found on 2026-12-24 by the same runs, on both releases beside radosgw.
   the leading zeros and the long extensions, which net/http bounds. `docs/exclusions.md`: nothing.
 - **Depends on:** nothing. **PR:** one.
 
+### Task F83: denc, a map that repeats a key decodes as Ceph's does
+
+Found by F38's audit on 2026-12-25, on main, and numbered here (PP-12). Low priority: nothing is known
+to store such a record.
+
+- **Layer:** denc and meta. **Cluster:** no.
+- **Files:** `internal/denc/containers.go`; `DecodeManifest` (`internal/meta/manifest.go`); the decoders
+  of the maps in the table and their specs.
+- **Security boundary:** none while no client and no admin can store such a record. The values decide a
+  key's validity and an object's layout, so a path that stores one raises the task's rank and its review.
+- **Why:**
+  - Ceph decodes a `std::map` or a `flat_map` whose key or value lacks denc traits with
+    `decode(m[k], p)`
+    ([encoding.h:1102-1112](https://github.com/ceph/ceph/blob/v19.2.7/src/include/encoding.h#L1102-L1112)
+    at v19.2.7,
+    [encoding.h:1103-1113](https://github.com/ceph/ceph/blob/v20.2.4/src/include/encoding.h#L1103-L1113)
+    at v20.2.4): the last value wins, decoded into the earlier one, so a field that it omits, for its
+    struct version or for a flag in its body, keeps the earlier value.
+  - `denc.DecodeMapLast` replaces the value whole. Run: a user info that holds one access key id first at
+    version 4, inactive, and then at version 2 is inactive to ceph-dencoder at both floors and active to
+    rgw-go.
+  - `DecodeManifest` reads both its maps with `denc.DecodeMap`, which keeps the first value. Run: of two
+    parts at one offset ceph-dencoder keeps the second and rgw-go the first. The second also keeps the
+    first's explicit pools when it has none, at current versions: `rgw_bucket` reads them only under a flag
+    ([rgw_bucket_types.h:130-138](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_bucket_types.h#L130-L138) at v19.2.7,
+    [rgw_bucket_types.h:130-138](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_bucket_types.h#L130-L138) at v20.2.4).
+  - 12 of the 37 maps in the records our decoders read differ. The rest agree: they have denc traits,
+    omit no field on any condition or are multimaps; one is carried whole, undecoded. The access keys, the
+    manifest's two rows and the lockers were run; the others are read from `encoding.h` and the values'
+    decoders.
+
+  | Map | rgw-go keeps | Ceph also keeps from the earlier value |
+  |---|---|---|
+  | `RGWUserInfo` access keys | the last | the active flag, the creation date |
+  | `RGWUserInfo` Swift keys | the last | the same; Swift is not served |
+  | `RGWObjManifest` objs | the first, where Ceph keeps the last | the bucket's explicit pools, when the later one's flag is off, and what older versions of the bucket and the object omit |
+  | `RGWObjManifest` rules | the first, where Ceph keeps the last | the override prefix |
+  | `RGWZoneParams` placement pools | the last | the extra data pool, the index type, the storage classes, the standard class's compression type when the later one names none below version 7, the inline data flag |
+  | `RGWZoneGroup` zones | the last | what versions 2 to 8 added, but the id |
+  | `RGWZoneGroup` placement targets | the last | the storage classes, the tier targets |
+  | `RGWZoneGroupPlacementTarget` tier targets | the last | the S3 or Glacier configuration, when the later one's type has none, and what later versions added |
+  | `RGWPeriodMap` zonegroups | the last | what versions 2 to 6 added, but the id |
+  | `rgw_bucket_dir` entries | the last | what later versions added; the OSD builds the reply from a map |
+  | `rgw_cls_usage_log_read_ret` usage | the last | the payer, the S3 Select usage, the usage map under a version 1 entry; the OSD builds the reply from a map |
+  | `cls_lock_get_info_reply` lockers | the last | the socket address, when the later one's length is 0; the OSD builds the reply from a map |
+
+  - By reading, nothing stores such a record. Both gateways encode from maps, which hold a key once. JSON
+    that repeats an access key id, a `metadata put` of a user included, becomes one key, the last, in
+    `decode_access_keys`
+    ([rgw_common.cc:2638-2643](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L2638-L2643)
+    at v19.2.7,
+    [rgw_common.cc:2694-2699](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L2694-L2699)
+    at v20.2.4). A manifest is built in a map by every write. A `metadata put` takes attrs as raw bytes,
+    so an admin can store an ACL, a lifecycle configuration or user policies that repeat a key, but
+    those maps agree. What remains is a write to RADOS itself.
+- **Decision:** a repeated key decodes into the value already held, and the manifest's two maps decode
+  that way too. Reason: the rule is part of the format, and one helper carries it for every map.
+  Rejected: refusing the record, since radosgw reads it; recording the difference instead, since it
+  decides a key's validity.
+- **Behaviour:**
+  1. In every map whose key or value lacks denc traits the last value of a repeated key wins, the
+     manifest's two included.
+  2. A field that the later value omits for any reason, its struct version or a flag, a type or a length
+     in its body, keeps the earlier value's, in nested structs too. The lockers are left out: we carry the
+     address as bytes, and no reply repeats a locker.
+  3. A map whose key and value both have denc traits, and an unordered map, keep the first value, as now.
+  4. A record that repeats no key decodes and re-encodes as before.
+- **Seams:** a value decoder that starts from a given value, beside the one that starts from the default.
+- **Specs:** per release, goldens of ceph-dencoder's re-encoding: a user info with one access key id at
+  version 4, inactive, then at version 2; a manifest that repeats an offset among its objs, the first part
+  with explicit pools and the second without, both at current versions, and one among its rules, the
+  second rule at version 1; a zone group that repeats a zone, the second at an older
+  version.
+- **s3-tests (PP-19):** none: no S3 request stores such a record.
+- **Exclusions and registry:** none. `DecodeMapLast`'s comment states the difference today and
+  `docs/differences.md` has no line for it; the fix ends the difference, and the comment's sentence goes
+  with it.
+- **Depends on:** nothing. **PR:** one, since the helper and its users change together. **Brief:** about
+  25 lines.
+
 ### Task F59: driver, an S3 bucket delete takes the OLH heads its index still names
 
 Found by V42's adversarial review on 2026-12-22, and in a second form by V24's lifecycle-and-listing work. An
@@ -4660,6 +4775,7 @@ Found on 2026-12-25 by WP-59's spec of a bucket resharded in a zone that logs da
 | ahead of other new work | F81 | nothing |
 | after F81 | F82 | nothing |
 | late sweep | F91 | nothing left; not beside F79, which changes the same file |
+| any time, low priority | F83 | nothing |
 
 F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
 controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so
@@ -4699,6 +4815,7 @@ F79 was numbered the same day from WP-56's review, and gets adversarial review.
 F80 was numbered the same day from the search for what only multisite uses.
 F81 and F82 were numbered the same day from F32's runs of malformed chunked bodies, and get adversarial
 review.
+F83 was numbered on 2026-12-25 from F38's audit, and gets the standard review.
 F59 was numbered on 2026-12-22 from V42's, and gets adversarial review.
 F91 was numbered on 2026-12-25 from WP-59's work, and gets adversarial review.
 
