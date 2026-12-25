@@ -24,6 +24,8 @@ var (
 	TagSet           = tagSet
 	NeedsTags        = needsTags
 	BaseEnv          = baseEnv
+
+	LookupFailedForTest = lookupFailed
 )
 
 // BucketPolicy is op.Request.BucketPolicy of rec, a bucket of tenant's, outside
