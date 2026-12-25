@@ -6671,6 +6671,77 @@ cluster of each release. Main has it, and so does radosgw.
 - **Depends on:** C25. Not beside V72, V73, V74 or C27, which change the same code. **PR:** one. **Brief:** about 25
   lines.
 
+### Task V76: a null write that gives way while a pass settles the key's record is left in no listing for good
+
+Found on 2026-12-25 by T-12's schedules: seed 4639 of the family "beside a write whose gateway's clock is behind", one in
+6,000, on both releases. T-12 then held the steps in order on a cluster of each release, with one clock for every gateway:
+the skew is not needed. Main has it.
+
+- **Layer:** driver. **Cluster:** yes, both releases.
+- **Files:** `internal/driver/logged_removal.go` (`finishNullRemoval`) or `internal/driver/unlisted.go`
+  (`recordUnlisted`), by the decision below; `internal/driver/schedule_known_integration_test.go`, specs;
+  `docs/differences.md`.
+- **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
+- **The order,** on a suspended bucket, on a key with a named version v1, every step rgw-go's:
+  1. A DELETE of the null version, D, prepares its DEL and stalls before it removes the head, until the record of step 2
+     has settled (512 s, `unlistedSettle`).
+  2. The null PUT that D was sent to remove waits for that DEL, gives way, answers 503 and records the null version with
+     D's DEL. A GET's replay removes its data and trims the log.
+  3. A lifecycle pass, or a bucket delete, reads the head without data and claims the record.
+  4. A second null PUT, X, stores its data and completes its index entry, waits, gives way to the same DEL and answers
+     503.
+  5. D goes on. The write tag refuses its removal of X's data, it cancels its DEL and answers 204.
+  6. The pass reads the entry, finds no DEL on it, and removes the record.
+- **How rare:** besides D's stall, the pass must stand still between steps 3 and 6 for X's whole wait, 318 ms or more. No
+  gateway need stop.
+- **Why:** X's record would say what the record says already, and `recordUnlisted` writes nothing when a merge changes
+  nothing. So the pass's claim stands, and nothing tells the pass of X. `finishNullRemoval` then takes an entry that exists
+  with no DEL for one that is no stopped removal's and answers done, and `settleListed` removes the record.
+- **What a client sees,** alike on both releases and through both gateways:
+  - X was answered 503, and its data stays. A GET of the key answers v1. A GET of `versionId=null` answers 200 with X's
+    data. Neither ListObjects nor ListObjectVersions shows the null version.
+  - Later passes find no record and change nothing. By reading, no lifecycle rule can expire the version, since the rules
+    act on what is listed. The bucket's stats count it.
+  - A later null PUT replaces it and is listed. A DELETE of the key while the bucket is suspended, and a DELETE of
+    `versionId=null`, remove it.
+  - Once every listed version is deleted by id through rgw-go, the listings are empty and a GET of `versionId=null` still
+    answers 200. rgw-go's DeleteBucket answers 409 BucketNotEmpty over an empty listing. radosgw's answers 204 and leaves
+    the object in the data pool (the registry's "radosgw's bucket delete leaves the objects of a version no listing
+    shows"). When it is radosgw that deletes the last listed version, the head goes too.
+- **No acknowledged request is undone.** In no run did X's data come back as the key's current content after a later write
+  or delete was acknowledged. The runs were a null PUT and a PUT with the bucket enabled again, a DELETE of the key with
+  the bucket suspended and enabled, a DELETE of the null version and of v1, and two conditional DELETEs that were refused.
+  A refused DELETE of the null version under a newer marker lists X's data again, noncurrent, below v1.
+- **radosgw:** by reading, it has no such record, no pass over one and no give-way, so radosgws alone cannot bring the
+  state in this way, and none can stand in the pass's place. A radosgw's PUT in X's place, run, links its version and
+  answers 200. No registry entry.
+- **To settle first:** which of the two mends it, or both.
+  1. The pass. `finishNullRemoval`, at an entry that exists with no DEL, reads the head again and answers not done when it
+     holds null data, so the claim is given back and the next pass lists the version. X completes its entry after its data
+     lands, so a pass that sees the entry sees the data. T-12 tried this: seeds 3000 to 5999, 4639 among them, are green in
+     each of the seven families of a stopped removal, and so are the specs of a null write's first link, on both releases.
+     It costs one read, in this case only.
+  2. The write. A give-way that finds the record claimed rewrites it without the claim, so that the pass's compare fails.
+     It covers any reader that drops a claimed record, and costs a write only while a claim stands. Not tried.
+
+  Before the first is taken alone, check the other ways `settleListed` removes a claimed record, with data stored when the
+  pass first read the head, for an X that gives way meanwhile.
+- **Behaviour:**
+  1. After the order above, the next pass lists the null version, noncurrent, and removes the record.
+  2. A pass never removes the record of a null version that is stored and in no listing.
+  3. A give-way that changes nothing in a record no reader has claimed still writes nothing.
+  4. A pass over a removal that did stop, and one over a version listed already, send the ops they send today.
+- **Specs:** on both releases: the order above, held step by step, then the next pass, both gateways' listings, and a
+  DeleteBucket once every version they show is deleted; X's give-way before the claim, and after the record is gone; the
+  ops of Behaviours 3 and 4. The fix takes out T-12's excuse for V76 (`knownDefects`), and `make check-schedules` is green
+  at its default without it.
+- **s3-tests (PP-19):** none: the order needs steps held apart.
+- **Exclusions and registry:** `docs/differences.md`, "Lifecycle and a bucket delete list again a version a replay left
+  unlisted": what a pass does when a null write has given way under its claim.
+- **Depends on:** T-12's step 2, whose schedules find it and whose excuse it takes out. Not beside V60, which changes the
+  completions of the same DEL and ADD, V68, which changes what a null removal is held to, or V70, which changes the clear
+  that can take X's data. V75 changes other code: either order. **PR:** one. **Brief:** about 20 lines.
+
 ## Order
 
 At most three implementers at once. A wave starts when the tasks it depends on have merged;
@@ -6719,6 +6790,7 @@ recordings land one at a time through the controller.
 | after C25 and T-12's group 8 | V72 | C25 merged, which changes `internal/driver/olh.go` too, and group 8 with T-12's tools, beside whose specs its own go. A lost object brings the state, no request is known to, so it goes ahead of nothing |
 | after C25 | V75, before V74; not beside V72, V73, V74 or C27 | C25 merged, which changes `setOLH` too. A key in the state refuses every write of both gateways, and radosgws alone can bring it, so it goes before V74 and V73 |
 | after C26 | V74, then V73 | C25 and C26 merged: both build on C25's second link and on the list's order that C26 settles, and change the same code, as C27 does. Each loses the read of an acknowledged write, in a state only a radosgw's failed clear brings, so they go ahead of C-unit and V-unit work that loses none |
+| after T-12's step 2 | V76, not beside V60, V68 or V70 | step 2 merged, whose schedules find it and whose excuse it takes out. The write it leaves unlisted was answered 503, and it takes a DELETE stalled for minutes, so it goes ahead of nothing |
 
 - V41, V38 and V37 all change the purge (`internal/driver/purge.go`) and the reference form V32
   leaves, so they merge one after the other in that order: V41 settles where the reference may be
