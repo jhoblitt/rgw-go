@@ -200,6 +200,9 @@ func New(ctx context.Context, cfg Config) *Cluster {
 }
 
 func (c *Cluster) finish() {
+	// The suite may hold the Cluster, in a variable of a container's, until the
+	// process ends.
+	defer c.log.Clear()
 	defer c.empty()
 	Expect(c.lease.end()).To(Succeed())
 	c.mu.Lock()
