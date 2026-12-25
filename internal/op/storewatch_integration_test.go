@@ -95,3 +95,21 @@ func (w *completeWatch) Complete(ctx context.Context, up *op.Upload, parts []op.
 	w.up, w.parts = &given, parts
 	return w.MultipartStore.Complete(ctx, up, parts)
 }
+
+// quotaCheck is one CheckQuota.
+type quotaCheck struct {
+	bucket      string
+	owner       meta.Owner
+	bytes, objs int64
+}
+
+// quotaWatch passes each quota check on to the store and keeps it.
+type quotaWatch struct {
+	op.StatsStore
+	checks []quotaCheck
+}
+
+func (w *quotaWatch) CheckQuota(ctx context.Context, rec *op.BucketRecord, owner meta.Owner, addBytes, addObjs int64) error {
+	w.checks = append(w.checks, quotaCheck{rec.Info.Bucket.Name, owner, addBytes, addObjs})
+	return w.StatsStore.CheckQuota(ctx, rec, owner, addBytes, addObjs)
+}

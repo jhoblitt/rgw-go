@@ -12,7 +12,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
@@ -35,29 +34,11 @@ func (failingReader) Read([]byte) (int, error) {
 }
 
 var _ = Describe("PutObject", func() {
-	var f *writeFixture
-	BeforeEach(func() { f = newFakeFixture() })
-
 	It("is radosgw's put_obj, a write of s3:PutObject", storeless.Spec, func() {
 		o := &op.PutObject{}
 		Expect(o.Name()).To(Equal("put_obj"))
 		Expect(o.Action()).To(Equal(policy.S3PutObject))
 		Expect(o.OpMask()).To(Equal(op.OpTypeWrite))
-	})
-	Describe("the quota", func() {
-		It("is checked against the announced size, one object, for the bucket's owner", func(ctx SpecContext) {
-			stats, objects := &opfakes.FakeStatsStore{}, &opfakes.FakeObjectStore{}
-			f.env.Stats, f.env.Objects = stats, objects
-			stats.CheckQuotaReturns(op.ErrQuotaExceeded)
-			Expect(op.Run(ctx, &op.PutObject{Body: failingReader{}, Size: 5}, f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrQuotaExceeded))
-			Expect(stats.CheckQuotaCallCount()).To(Equal(1))
-			_, rec, owner, bytes, objs := stats.CheckQuotaArgsForCall(0)
-			Expect(rec.Info.Bucket.Name).To(Equal("plain"))
-			Expect(owner).To(Equal(f.alice.Owner))
-			Expect(bytes).To(Equal(int64(5)))
-			Expect(objs).To(Equal(int64(1)))
-			Expect(objects.PutObjectCallCount()).To(BeZero())
-		})
 	})
 })
 

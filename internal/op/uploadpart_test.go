@@ -234,6 +234,17 @@ var _ = Describe("UploadPart", cephtest.CheckCluster, func() {
 			Expect(f.store.PutUser(ctx, owner, op.PutUserOptions{IfVersion: &owner.Version})).To(Succeed())
 			Expect(announce(ctx, 1, false)).To(MatchError(op.ErrQuotaExceeded))
 		})
+		It("is checked for a copy against the request's own length, as radosgw's first check reads it", func(ctx SpecContext) {
+			f.put(ctx, "src", []byte("12345"))
+			under(ctx, meta.Quota{MaxSize: -1, MaxObjects: 1})
+			checked, sent := &quotaWatch{StatsStore: f.store}, f.written()
+			f.env.Stats, f.env.Authz = checked, &opfakes.FakeAuthorizer{}
+			r := f.req(http.MethodPut, "plain", "k")
+			r.Identity = f.bob
+			Expect(op.Run(ctx, f.copyPartOf(id, 1, "src", ""), r)).To(MatchError(op.ErrQuotaExceeded))
+			Expect(checked.checks).To(Equal([]quotaCheck{{bucket: "plain", owner: f.alice.Owner, bytes: 0, objs: 1}}), "the bucket's owner, not the requester")
+			Expect(sent.Ops()).To(BeEmpty())
+		})
 		It("is not checked for a body of unknown length", func(ctx SpecContext) {
 			under(ctx, meta.Quota{MaxSize: -1, MaxObjects: 1})
 			Expect(announce(ctx, 1, false)).To(MatchError(op.ErrQuotaExceeded))
