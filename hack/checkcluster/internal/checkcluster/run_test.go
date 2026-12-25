@@ -18,20 +18,23 @@ import (
 )
 
 // openFiles are those the process has.
-func openFiles(pid int) []string {
-	GinkgoHelper()
+func openFiles(pid int) ([]string, error) {
 	fds, err := filepath.Glob(filepath.Join("/proc", strconv.Itoa(pid), "fd", "*"))
-	Expect(err).NotTo(HaveOccurred())
+	if err != nil {
+		return nil, err
+	}
 	var names []string
 	for _, fd := range fds {
 		name, err := os.Readlink(fd)
 		if errors.Is(err, os.ErrNotExist) {
 			continue // A shell closes some on its way to the command.
 		}
-		Expect(err).NotTo(HaveOccurred())
+		if err != nil {
+			return nil, err
+		}
 		names = append(names, name)
 	}
-	return names
+	return names, nil
 }
 
 var _ = Describe("a run's hold on its cluster", func() {
@@ -60,7 +63,8 @@ var _ = Describe("a run's hold on its cluster", func() {
 		Expect(err).NotTo(HaveOccurred())
 		pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
 		Expect(err).NotTo(HaveOccurred())
-		Expect(openFiles(pid)).To(ContainElement(HaveSuffix(".runs/" + run.Name)))
+		// While the shell's child becomes sleep, /proc hides its files.
+		Eventually(openFiles).WithArguments(pid).Should(ContainElement(HaveSuffix(".runs/" + run.Name)))
 		Expect(run.Die()).To(Succeed())
 
 		others, err := l.Slots(ctx, checkcluster.Slots-3, func([]string) {})
