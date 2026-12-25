@@ -1,9 +1,12 @@
+//go:build integration
+
 package op_test
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -14,13 +17,12 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/authz"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/tags"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // The messages the retention and legal-hold ops set in s->err.message
@@ -36,80 +38,26 @@ const (
 	msgFromGovernance  = "can't change retention mode from GOVERNANCE without governance bypass"
 )
 
-// retentionDoc is a PutObjectRetention body in S3's namespace.
-func retentionDoc(mode, until string) string {
-	return `<Retention xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Mode>` + mode +
-		`</Mode><RetainUntilDate>` + until + `</RetainUntilDate></Retention>`
-}
-
-// legalHoldDoc is a PutObjectLegalHold body in S3's namespace.
-func legalHoldDoc(status string) string {
-	return `<LegalHold xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>` + status + `</Status></LegalHold>`
-}
-
-// retentionBytes is the retention as RGWObjectRetention::encode writes it.
-func retentionBytes(mode string, until time.Time) []byte {
-	e := denc.NewEncoder()
-	meta.ObjectRetention{Mode: mode, RetainUntil: until}.Encode(e, denc.Squid)
-	return e.Bytes()
-}
-
-// legalHoldBytes is the legal hold as RGWObjectLegalHold::encode writes it.
-func legalHoldBytes(status string) []byte {
-	e := denc.NewEncoder()
-	meta.ObjectLegalHold{Status: status}.Encode(e, denc.Squid)
-	return e.Bytes()
-}
-
-// day is midnight UTC of the day in 2030, for retain-until dates.
-func day(d int) time.Time { return time.Date(2030, 1, d, 0, 0, 0, 0, time.UTC) }
-
-// The specs' fixed values: the two versions of k they write, the current one,
-// named without an instance, and the noncurrent v1; retentions to
-// 2030-01-03; and the documents they send.
-var (
-	lockCurrent      = meta.ObjKey{Name: "k"}
-	lockNoncurrent   = meta.ObjKey{Name: "k", Instance: "v1"}
-	governanceTo3    = meta.ObjectRetention{Mode: "GOVERNANCE", RetainUntil: day(3)}
-	complianceTo3    = meta.ObjectRetention{Mode: "COMPLIANCE", RetainUntil: day(3)}
-	governanceTo1Doc = retentionDoc("GOVERNANCE", "2030-01-01T00:00:00Z")
-	legalHoldOnDoc   = legalHoldDoc("ON")
-	// bobWriteGrant is an object ACL's grant of WRITE to bob.
-	bobWriteGrant = acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Bob", Permission: acl.PermWrite}
-)
-
 // prelude is the step VerifyObjectPrelude takes in the specs' order.
 const prelude = "prelude"
 
-// markerHeads is an object store whose StatObject reads the key named name,
-// named without an instance, as a current delete marker, whose state does not
-// exist.
-type markerHeads struct {
-	op.ObjectStore
-	name string
-}
-
-func (m markerHeads) StatObject(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error) {
-	if key.Name == m.name && key.Instance == "" {
-		return &op.ObjectState{Bucket: rec, Key: meta.ObjKey{Name: key.Name, Instance: "dm"}, DeleteMarker: true}, nil
-	}
-	return m.ObjectStore.StatObject(ctx, rec, key)
-}
-
-var _ = Describe("object retention and legal hold ops", func() {
+var _ = Describe("object retention and legal hold ops", cephtest.CheckCluster, func() {
 	var f *writeFixture
 	BeforeEach(func(ctx SpecContext) {
-		f = newWriteFixture(ctx, denc.Squid)
+		f = newWriteSite(ctx)
 		f.env.Now = func() time.Time { return lockNow }
-		if storeless.Current() {
-			return
-		}
 		f.setBucketFlags(ctx, meta.BucketVersioned|meta.BucketObjLockEnabled)
+		f.putVersion(ctx, "k", lockNoncurrent.Instance, "old")
 		f.put(ctx, "k", []byte("current"))
-		_, err := f.store.PutObject(ctx, f.rec, lockNoncurrent, strings.NewReader("old"),
-			op.PutParams{Size: 3, Attrs: map[string][]byte{meta.AttrACL: f.aliceACL}})
-		Expect(err).NotTo(HaveOccurred())
 	})
+
+	// hide puts a delete marker over k, as a DELETE of it does.
+	hide := func(ctx context.Context) {
+		GinkgoHelper()
+		res, err := f.store.DeleteObject(ctx, f.rec, lockCurrent, op.DeleteParams{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.DeleteMarker).To(BeTrue())
+	}
 
 	stat := func(ctx context.Context, key meta.ObjKey) *op.ObjectState {
 		GinkgoHelper()
@@ -157,22 +105,6 @@ var _ = Describe("object retention and legal hold ops", func() {
 		Expect(op.AsError(err).Message).To(Equal(message))
 	}
 
-	DescribeTable("is radosgw's op, authorized as its action under its op mask", storeless.Spec,
-		func(o op.Op, name string, a policy.Action, mask uint32) {
-			Expect(o.Name()).To(Equal(name))
-			Expect(o.Action()).To(Equal(a))
-			Expect(o.OpMask()).To(Equal(mask))
-		},
-		Entry("PutObjectRetention, rgw_op.h:2465-2481 at v19.2.7", &op.PutObjectRetention{}, "put_obj_retention",
-			policy.S3PutObjectRetention, op.OpTypeWrite),
-		Entry("GetObjectRetention, rgw_op.h:2483-2494 at v19.2.7", &op.GetObjectRetention{}, "get_obj_retention",
-			policy.S3GetObjectRetention, op.OpTypeRead),
-		Entry("PutObjectLegalHold, rgw_op.h:2496-2509 at v19.2.7", &op.PutObjectLegalHold{}, "put_obj_legal_hold",
-			policy.S3PutObjectLegalHold, op.OpTypeWrite),
-		Entry("GetObjectLegalHold, rgw_op.h:2511-2522 at v19.2.7", &op.GetObjectLegalHold{}, "get_obj_legal_hold",
-			policy.S3GetObjectLegalHold, op.OpTypeRead),
-	)
-
 	// lockParser is a document-taking op and the error its Init kept of
 	// parsing the document.
 	type lockParser interface {
@@ -209,18 +141,6 @@ var _ = Describe("object retention and legal hold ops", func() {
 			func() lockParser { return &op.PutObjectLegalHold{} }, legalHoldOnDoc, op.OpTypeAll, false),
 	)
 
-	DescribeTable("BypassGovernanceHeader reads x-amz-bypass-governance-retention url-decoded and \"true\" in any case, rgw_rest_s3.cc:4523-4527 at v19.2.7", storeless.Spec,
-		func(v string, want bool) { Expect(op.BypassGovernanceHeader(v)).To(Equal(want)) },
-		Entry("true", "true", true),
-		Entry("TRUE, iequals", "TRUE", true),
-		Entry("%74rue, url_decode first", "%74rue", true),
-		Entry("yes, which is not true", "yes", false),
-		Entry("an absent header, read as empty", "", false),
-		Entry("true with a space after it, which nothing trims", "true ", false),
-		Entry("true with an encoded NUL after it, which iequals compares", "true%00", false),
-		Entry("a bad escape, which url_decode empties", "%zztrue", false),
-	)
-
 	Describe("PutObjectRetention", func() {
 		It("stores the retention on the current version as RGWObjectRetention version 2, its nanoseconds kept, which GetObjectRetention reads back", func(ctx SpecContext) {
 			until := time.Date(2030, 1, 1, 0, 0, 0, 123456789, time.UTC)
@@ -239,7 +159,9 @@ var _ = Describe("object retention and legal hold ops", func() {
 			Expect(putRetention(ctx, lockCurrent, retentionDoc("COMPLIANCE", "2030-01-01T00:00:00Z"), false)).To(Succeed())
 			after := stat(ctx, lockCurrent).Attrs
 			for name, v := range before {
-				Expect(after).To(HaveKeyWithValue(name, v))
+				if name != meta.AttrIDTag {
+					Expect(after).To(HaveKeyWithValue(name, v))
+				}
 			}
 			Expect(after).To(HaveLen(len(before) + 1))
 		})
@@ -261,32 +183,25 @@ var _ = Describe("object retention and legal hold ops", func() {
 			Expect(got.RetainUntil).To(Equal(day(1)))
 		})
 		It("hands SetObjectAttrs the state Init read, whose mtime the store moves on by a nanosecond and whose write tag it replaces", func(ctx SpecContext) {
-			stub := &opfakes.FakeObjectStore{}
-			st := &op.ObjectState{
-				Bucket: f.rec, Key: lockNoncurrent, Exists: true, Mtime: smallMtime(), WriteTag: "tx-put",
-				Attrs: map[string][]byte{meta.AttrACL: f.aliceACL, meta.AttrIDTag: []byte("tx-put\x00")},
-			}
-			stub.StatObjectReturns(st, nil)
-			f.env.Objects = stub
-			Expect(putRetention(ctx, lockNoncurrent, retentionDoc("GOVERNANCE", "2030-01-01T00:00:00Z"), false)).To(Succeed())
-			Expect(stub.SetObjectAttrsCallCount()).To(Equal(1))
-			_, gotSt, set, rm := stub.SetObjectAttrsArgsForCall(0)
-			Expect(gotSt).To(BeIdenticalTo(st), "the driver writes st.Mtime plus 1 ns under a fresh tag, guarded on st's, driver/attrs.go")
-			Expect(set).To(Equal(map[string][]byte{
-				meta.AttrACL: f.aliceACL, meta.AttrIDTag: []byte("tx-put\x00"),
-				meta.AttrObjectRetention: retentionBytes("GOVERNANCE", day(1)),
-			}))
-			Expect(rm).To(BeNil())
-			_, _, key := stub.StatObjectArgsForCall(0)
-			Expect(key).To(Equal(lockNoncurrent))
+			r := req(http.MethodPut, lockNoncurrent, retentionDoc("GOVERNANCE", "2030-01-01T00:00:00Z"))
+			f.site().Site.ResetCounters()
+			Expect(op.Run(ctx, &op.PutObjectRetention{}, r)).To(Succeed())
+			w, st := f.writeOfHead(lockNoncurrent), r.ObjState
+			Expect(st.Key).To(Equal(lockNoncurrent))
+			Expect(w.guard).To(Equal(st.Attrs[meta.AttrIDTag]), "over the head Init read")
+			Expect(w.mtime).To(BeTemporally("==", st.Mtime.Add(time.Nanosecond)))
+			Expect(w.set[meta.AttrIDTag]).NotTo(Or(BeEmpty(), Equal(st.Attrs[meta.AttrIDTag])))
+			want := maps.Clone(st.Attrs)
+			want[meta.AttrObjectRetention], want[meta.AttrIDTag] = retentionBytes("GOVERNANCE", day(1)), w.set[meta.AttrIDTag]
+			Expect(w.set).To(Equal(want))
+			Expect(w.rm).To(BeEmpty())
 		})
 		DescribeTable("writes nothing to a state that does not exist, answering NoSuchKey",
 			func(ctx SpecContext, run func(context.Context) error) {
-				stub := &opfakes.FakeObjectStore{}
-				stub.StatObjectReturns(&op.ObjectState{Bucket: f.rec, Key: meta.ObjKey{Name: "k", Instance: "dm"}, DeleteMarker: true}, nil)
-				f.env.Objects = stub
+				hide(ctx)
+				sent := f.written()
 				Expect(run(ctx)).To(MatchError(op.ErrNoSuchKey))
-				Expect(stub.SetObjectAttrsCallCount()).To(BeZero())
+				Expect(sent.Ops()).To(BeEmpty())
 			},
 			Entry("PutObjectRetention", func(ctx context.Context) error {
 				return putRetention(ctx, lockCurrent, retentionDoc("GOVERNANCE", "2030-01-01T00:00:00Z"), false)
@@ -294,13 +209,15 @@ var _ = Describe("object retention and legal hold ops", func() {
 			Entry("PutObjectLegalHold", func(ctx context.Context) error { return putLegalHold(ctx, lockCurrent, legalHoldDoc("ON")) }),
 		)
 		It("passes a lost race on as 409 ConcurrentModification, radosgw's -ECANCELED", func(ctx SpecContext) {
-			stub := &opfakes.FakeObjectStore{}
-			stub.StatObjectReturns(&op.ObjectState{Bucket: f.rec, Key: lockCurrent, Exists: true}, nil)
-			stub.SetObjectAttrsReturns(op.ErrConcurrentModification)
-			f.env.Objects = stub
+			other := f.rival(ctx)
+			f.loseRaces(1, f.headOf(lockCurrent), func(ctx context.Context) {
+				f.setHeadAttrs(ctx, other, "k", map[string][]byte{meta.AttrObjectLegalHold: legalHoldBytes("ON")})
+			})
 			err := putRetention(ctx, lockCurrent, retentionDoc("GOVERNANCE", "2030-01-01T00:00:00Z"), false)
 			Expect(err).To(MatchError(op.ErrConcurrentModification))
 			Expect(op.AsError(err).Status).To(Equal(http.StatusConflict))
+			Expect(f.answers(f.headOf(lockCurrent))).To(HaveExactElements(lost))
+			Expect(stat(ctx, lockCurrent).Attrs).To(And(HaveKey(meta.AttrObjectLegalHold), Not(HaveKey(meta.AttrObjectRetention))))
 		})
 
 		Describe("in radosgw's order", func() {
@@ -584,10 +501,10 @@ var _ = Describe("object retention and legal hold ops", func() {
 		)
 
 		It("answers a current delete marker 404 NoSuchKey, writing nothing", func(ctx SpecContext) {
-			f.env.Objects = markerHeads{ObjectStore: f.store, name: "k"}
-			before := stat(ctx, lockCurrent).Epoch
+			hide(ctx)
+			sent := f.written()
 			Expect(putRetention(ctx, lockCurrent, retentionDoc("GOVERNANCE", "2030-01-01T00:00:00Z"), false)).To(MatchError(op.ErrNoSuchKey))
-			Expect(stat(ctx, lockCurrent).Epoch).To(Equal(before))
+			Expect(sent.Ops()).To(BeEmpty())
 		})
 	})
 
@@ -621,7 +538,7 @@ var _ = Describe("object retention and legal hold ops", func() {
 		DescribeTable("answers a version that does not exist 404 NoSuchKey",
 			func(ctx SpecContext, key meta.ObjKey, marker bool) {
 				if marker {
-					f.env.Objects = markerHeads{ObjectStore: f.store, name: "k"}
+					hide(ctx)
 				}
 				_, err := getRetention(ctx, key)
 				Expect(err).To(MatchError(op.ErrNoSuchKey))
@@ -657,18 +574,19 @@ var _ = Describe("object retention and legal hold ops", func() {
 			Expect(got.Status).To(Equal("ON"))
 		})
 		It("hands SetObjectAttrs the state Init read, with every attr it carried and the legal hold", func(ctx SpecContext) {
-			stub := &opfakes.FakeObjectStore{}
-			st := &op.ObjectState{
-				Bucket: f.rec, Key: lockCurrent, Exists: true, Mtime: smallMtime(), WriteTag: "tx-put",
-				Attrs: map[string][]byte{meta.AttrACL: f.aliceACL},
-			}
-			stub.StatObjectReturns(st, nil)
-			f.env.Objects = stub
-			Expect(putLegalHold(ctx, lockCurrent, legalHoldDoc("ON"))).To(Succeed())
-			_, gotSt, set, rm := stub.SetObjectAttrsArgsForCall(0)
-			Expect(gotSt).To(BeIdenticalTo(st))
-			Expect(set).To(Equal(map[string][]byte{meta.AttrACL: f.aliceACL, meta.AttrObjectLegalHold: legalHoldBytes("ON")}))
-			Expect(rm).To(BeNil())
+			r := req(http.MethodPut, lockCurrent, legalHoldDoc("ON"))
+			f.site().Site.ResetCounters()
+			Expect(op.Run(ctx, &op.PutObjectLegalHold{}, r)).To(Succeed())
+			w, st := f.writeOfHead(lockCurrent), r.ObjState
+			Expect(w.guard).To(Equal(st.Attrs[meta.AttrIDTag]), "over the head Init read")
+			want := maps.Clone(st.Attrs)
+			want[meta.AttrObjectLegalHold], want[meta.AttrIDTag] = legalHoldBytes("ON"), w.set[meta.AttrIDTag]
+			// The state of a null version also has the attrs of the key's OLH, which
+			// lives on the same head and which no version's write touches.
+			maps.DeleteFunc(want, func(name string, _ []byte) bool { return strings.HasPrefix(name, meta.AttrOLHPrefix) })
+			Expect(w.set).To(Equal(want))
+			Expect(w.set).To(HaveKeyWithValue(meta.AttrACL, f.aliceACL))
+			Expect(w.rm).To(BeEmpty())
 		})
 
 		Describe("in radosgw's order", func() {
@@ -766,7 +684,7 @@ var _ = Describe("object retention and legal hold ops", func() {
 		})
 
 		It("answers a current delete marker 404 NoSuchKey", func(ctx SpecContext) {
-			f.env.Objects = markerHeads{ObjectStore: f.store, name: "k"}
+			hide(ctx)
 			Expect(putLegalHold(ctx, lockCurrent, legalHoldDoc("ON"))).To(MatchError(op.ErrNoSuchKey))
 		})
 	})
@@ -797,14 +715,14 @@ var _ = Describe("object retention and legal hold ops", func() {
 			Entry("bytes past its encoding, left unread", append(legalHoldBytes("ON"), 0xff), nil),
 		)
 		It("answers a current delete marker 404 NoSuchKey", func(ctx SpecContext) {
-			f.env.Objects = markerHeads{ObjectStore: f.store, name: "k"}
+			hide(ctx)
 			_, err := getLegalHold(ctx, lockCurrent)
 			Expect(err).To(MatchError(op.ErrNoSuchKey))
 		})
 	})
 
 	Describe("through the policy evaluator", func() {
-		BeforeEach(func() { f.env.Authz = authz.New(authz.DefaultConfig(denc.Squid)) })
+		BeforeEach(func() { f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release())) })
 		statement := func(effect, principal, action, resource, cond string) string {
 			c := ""
 			if cond != "" {
