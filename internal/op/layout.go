@@ -8,8 +8,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/policy"
 )
 
-//counterfeiter:generate . LayoutStore
-
 // LayoutStore reads where an object's data sits in RADOS. It stays off
 // ObjectStore, which every data path calls.
 type LayoutStore interface {

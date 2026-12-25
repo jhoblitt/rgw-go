@@ -2,7 +2,6 @@ package op_test
 
 import (
 	"context"
-	"encoding/base64"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -45,16 +44,6 @@ var _ = Describe("the admin metadata section tables", func() {
 			Expect(o.Keys).To(Equal([]string{"bucket", "bucket.instance", "otp", "user"}))
 			Expect(o.Truncated).To(BeFalse())
 			Expect(fake.ListCallCount()).To(BeZero(), "the top level asks no section for its keys")
-		}, SpecTimeout(listTimeout))
-		It("pages from the first section not below the marker, over the store's sections", storeless.Spec, func(sctx SpecContext) {
-			fake := new(opfakes.FakeMetadataStore)
-			fake.SectionsReturns([]string{"user", "otp", "bucket"})
-			env.Metadata = fake
-			o := &op.ListMetadata{Extended: true, MaxEntries: 1, Marker: base64.StdEncoding.EncodeToString([]byte("c"))}
-			Expect(run(sctx, o)).To(Succeed())
-			Expect(o.Keys).To(Equal([]string{"otp"}))
-			Expect(o.Truncated).To(BeTrue())
-			Expect(o.NextMarker).To(Equal("user"))
 		}, SpecTimeout(listTimeout))
 	})
 

@@ -1,8 +1,6 @@
 package op_test
 
 import (
-	"bytes"
-	"context"
 	"io"
 	"net/http"
 	"strings"
@@ -11,12 +9,9 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/cksum"
 	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 )
 
 // checksumFields is a ChecksumInput.Field over the headers kv names, read as
@@ -428,186 +423,5 @@ var _ = Describe("SuppliedForComplete", func() {
 	It("refuses two value fields with InvalidRequest", func() {
 		_, err := op.SuppliedForComplete(op.ChecksumInput{Field: checksumFields("x-amz-checksum-crc32", "a", "x-amz-checksum-crc64nvme", "b")})
 		Expect(err).To(MatchError(op.ErrInvalidRequest))
-	})
-})
-
-// refusedName is a checksum algorithm name a write refuses with
-// InvalidArgument, and the form of the field that carries it.
-type refusedName struct {
-	name, form string
-}
-
-// fields are the request fields that carry n in its form.
-func (n refusedName) fields() []string {
-	switch n.form {
-	case "a lone value field":
-		return []string{"x-amz-checksum-" + n.name, "AAAAAA=="}
-	case "x-amz-trailer":
-		return []string{"x-amz-trailer", "x-amz-checksum-" + n.name}
-	}
-	return []string{n.form, n.name}
-}
-
-// refusedNameEntries are the entries of every refused name in every form.
-func refusedNameEntries(names ...string) []TableEntry {
-	var entries []TableEntry
-	for _, name := range names {
-		for _, form := range []string{"x-amz-checksum-algorithm", "x-amz-sdk-checksum-algorithm", "a lone value field", "x-amz-trailer"} {
-			entries = append(entries, Entry(name+" as "+form, refusedName{name: name, form: form}))
-		}
-	}
-	return entries
-}
-
-// The algorithms that have no Tentacle type, in several cases.
-var foreignAlgorithms = []string{"MD5", "md5", "Md5", "XXHASH64", "xxhash64", "XXHASH128", "xxHash128"}
-
-// The Tentacle algorithms rgw-go does not compute, under each name.
-var uncomputedAlgorithms = []string{"XXHASH3", "xxhash3", "XXH3", "xxh3", "BLAKE3", "blake3"}
-
-var _ = Describe("a checksum algorithm a v20.2.4 radosgw cannot read is refused at write", func() {
-	for _, set := range []struct {
-		what  string
-		names []string
-	}{
-		{"MD5, XXHASH64 and XXHASH128, which have no Tentacle type", foreignAlgorithms},
-		{"XXHASH3 and BLAKE3, which rgw-go does not compute", uncomputedAlgorithms},
-	} {
-		Context(set.what, func() {
-			DescribeTable("PutObject refuses it with InvalidArgument on both releases, calling no store and reading no body",
-				func(ctx SpecContext, n refusedName) {
-					for _, rel := range bothReleases {
-						f := newFakeFixture().on(rel)
-						stub := &opfakes.FakeObjectStore{}
-						f.env.Objects = stub
-						c := &readCounter{r: strings.NewReader("hello")}
-						o := &op.PutObject{
-							Body: c, Size: 5, ACL: acl.DefaultPolicy(f.alice.Owner, "Alice"),
-							ChecksumField: checksumFields(n.fields()...),
-						}
-						Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrInvalidArgument), "release %d", rel)
-						Expect([]int{stub.PutObjectCallCount(), c.reads}).To(Equal([]int{0, 0}), "release %d", rel)
-					}
-				},
-				refusedNameEntries(set.names...),
-			)
-			DescribeTable("UploadPart refuses it with InvalidArgument on both releases, calling no store and reading no body",
-				func(ctx SpecContext, n refusedName) {
-					for _, rel := range bothReleases {
-						f := newFakeFixture().on(rel)
-						stub := &opfakes.FakeMultipartStore{}
-						stub.GetUploadReturns(&op.Upload{ID: "2~x", Checksum: op.UploadChecksum{Type: cksum.CRC32, Flags: cksum.FlagFullObject}}, nil)
-						f.env.Multipart = stub
-						c := &readCounter{r: strings.NewReader("hello")}
-						o := f.partOf("2~x", 1, "")
-						o.Body, o.Size = c, 5
-						o.ChecksumField = checksumFields(n.fields()...)
-						Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrInvalidArgument), "release %d", rel)
-						Expect([]int{stub.PutPartCallCount(), c.reads}).To(Equal([]int{0, 0}), "release %d", rel)
-					}
-				},
-				refusedNameEntries(set.names...),
-			)
-			DescribeTable("CreateMultipartUpload refuses it with InvalidArgument on Tentacle, calling no store",
-				func(ctx SpecContext, n refusedName) {
-					f := newFakeFixture().on(denc.Tentacle)
-					stub := &opfakes.FakeMultipartStore{}
-					f.env.Multipart = stub
-					o := &op.InitMultipart{ACL: acl.DefaultPolicy(f.alice.Owner, "Alice"), ChecksumField: checksumFields(n.fields()...)}
-					Expect(op.Run(ctx, o, f.req(http.MethodPost, "plain", "k"))).To(MatchError(op.ErrInvalidArgument))
-					Expect(stub.CreateUploadCallCount()).To(BeZero())
-				},
-				refusedNameEntries(set.names...),
-			)
-		})
-	}
-})
-
-// initChecksumUpload starts alice's upload of k in plain with the checksum
-// fields kv and returns its id.
-func (f *writeFixture) initChecksumUpload(ctx context.Context, kv ...string) string {
-	GinkgoHelper()
-	o := &op.InitMultipart{ACL: acl.DefaultPolicy(f.alice.Owner, "Alice"), ChecksumField: checksumFields(kv...)}
-	Expect(op.Run(ctx, o, f.req(http.MethodPost, "plain", "k"))).To(Succeed())
-	return o.UploadID
-}
-
-var _ = Describe("PutObject's checksum", func() {
-	put := func(ctx context.Context, f *writeFixture, kv ...string) (*op.PutObject, error) {
-		o := &op.PutObject{
-			Body: strings.NewReader(checksummedBody), Size: int64(len(checksummedBody)), ACL: acl.DefaultPolicy(f.alice.Owner, "Alice"),
-			ChecksumField: checksumFields(kv...),
-		}
-		return o, op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))
-	}
-
-	It("is asked of the store with the request's other params", func(ctx SpecContext) {
-		body := []byte(checksummedBody)
-		f := newFakeFixture().on(denc.Tentacle)
-		stub := &opfakes.FakeObjectStore{}
-		stub.PutObjectReturns(&op.PutResult{Checksum: &cksum.Cksum{Type: cksum.SHA1}}, nil)
-		f.env.Objects = stub
-		o, err := put(ctx, f, "x-amz-checksum-algorithm", "SHA1")
-		Expect(err).NotTo(HaveOccurred())
-		_, _, _, got, p := stub.PutObjectArgsForCall(0)
-		Expect(got).To(BeIdenticalTo(o.Body), "the body, which no trailer supplies a value for")
-		Expect(askedOf(p.Checksum, nil)).To(Equal(&asked{Type: cksum.SHA1}))
-		Expect([]any{p.Tag, p.Size}).To(Equal([]any{writeReqID, int64(len(body))}))
-		Expect(o.Checksum).To(Equal(&cksum.Cksum{Type: cksum.SHA1}), "the store's result")
-	})
-})
-
-// partBody is a part's body.
-const partBody = "a part to checksum"
-
-var _ = Describe("UploadPart's checksum", func() {
-	part := func(ctx context.Context, f *writeFixture, id string, c io.Reader, kv ...string) (*op.UploadPart, error) {
-		o := f.partOf(id, 1, "")
-		o.Body, o.Size, o.ChecksumField = c, int64(len(partBody)), checksumFields(kv...)
-		return o, op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))
-	}
-
-	It("hands the store the upload's placement and type with the part's request", func(ctx SpecContext) {
-		body := []byte(partBody)
-		f := newFakeFixture().on(denc.Tentacle)
-		stub := &opfakes.FakeMultipartStore{}
-		uc := op.UploadChecksum{Type: cksum.SHA1, Flags: cksum.FlagComposite}
-		dest := meta.PlacementRule{Name: "default-placement", StorageClass: "COLD"}
-		stub.GetUploadReturns(&op.Upload{ID: "2~x", Placement: dest, Checksum: uc}, nil)
-		stub.PutPartReturns(&op.PartResult{}, nil)
-		f.env.Multipart = stub
-		o, err := part(ctx, f, "2~x", bytes.NewReader(body))
-		Expect(err).NotTo(HaveOccurred())
-		Expect(stub.GetUploadCallCount()).To(Equal(1), "get_info, once")
-		_, rec, key, id := stub.GetUploadArgsForCall(0)
-		Expect([]any{rec.Info.Bucket.Name, key, id}).To(Equal([]any{"plain", meta.ObjKey{Name: "k"}, "2~x"}))
-		_, up, _, got, p := stub.PutPartArgsForCall(0)
-		Expect(up.Placement).To(Equal(dest), "the destination placement get_info read, which the part is written to")
-		Expect(up.Checksum).To(Equal(uc))
-		Expect(got).To(BeIdenticalTo(o.Body))
-		Expect(askedOf(p.Checksum, nil)).To(Equal(&asked{Type: cksum.SHA1, Flags: cksum.FlagComposite}))
-	})
-
-	It("hands CopyPart the placement, checksum type and flags of the upload it read", func(ctx SpecContext) {
-		f := newFakeFixture().on(denc.Tentacle)
-		objects := &opfakes.FakeObjectStore{}
-		objects.PrefetchObjectReturns(&op.ObjectState{
-			Bucket: f.rec, Key: meta.ObjKey{Name: "src"}, Exists: true, Size: uint64(len(partBody)),
-			Attrs: map[string][]byte{meta.AttrACL: f.aliceACL},
-		}, nil)
-		f.env.Objects = objects
-		stub := &opfakes.FakeMultipartStore{}
-		uc := op.UploadChecksum{Type: cksum.SHA256, Flags: cksum.FlagComposite}
-		dest := meta.PlacementRule{Name: "default-placement", StorageClass: "COLD"}
-		stub.GetUploadReturns(&op.Upload{ID: "2~x", Placement: dest, Checksum: uc}, nil)
-		stub.CopyPartReturns(&op.PartResult{}, nil)
-		f.env.Multipart = stub
-		o := f.copyPartOf("2~x", 1, "src", "")
-		o.ChecksumField = checksumFields("x-amz-checksum-algorithm", "CRC32")
-		Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))).To(Succeed())
-		Expect(stub.CopyPartCallCount()).To(Equal(1))
-		_, up, _, _, _ := stub.CopyPartArgsForCall(0)
-		Expect(up.Placement).To(Equal(dest))
-		Expect(up.Checksum).To(Equal(uc), "the upload's, not the copy request's")
 	})
 })

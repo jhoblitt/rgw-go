@@ -4,6 +4,7 @@ package op_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"time"
 
@@ -91,6 +92,13 @@ var _ = Describe("the admin metadata section tables", cephtest.CheckCluster, fun
 			o := &op.ListMetadata{}
 			Expect(run(sctx, o)).To(Succeed())
 			Expect(o.Keys).To(Equal([]string{"bucket", "bucket.instance", "otp", "user"}))
+		}, SpecTimeout(listTimeout))
+		It("pages from the first section not below the marker, over the store's sections", func(sctx SpecContext) {
+			o := &op.ListMetadata{Extended: true, MaxEntries: 1, Marker: base64.StdEncoding.EncodeToString([]byte("c"))}
+			Expect(run(sctx, o)).To(Succeed())
+			Expect(o.Keys).To(Equal([]string{"otp"}))
+			Expect(o.Truncated).To(BeTrue())
+			Expect(o.NextMarker).To(Equal("user"))
 		}, SpecTimeout(listTimeout))
 	})
 
