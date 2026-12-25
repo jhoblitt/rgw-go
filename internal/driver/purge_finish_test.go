@@ -29,6 +29,11 @@ import (
 // 1, that counts counts: that write and every later op of any kind fail, so
 // nothing the gateway does from then on reaches RADOS, as when its process
 // dies. n 0 never ends it.
+//
+// Each write is counted and applied before the next is looked at. A purge sends
+// index completions and a listing's repairs without waiting for them, and one
+// counted while the bucket had its name could otherwise end the gateway once
+// the bucket was gone, whose OLH heads no retry finds.
 type mortalCluster struct {
 	*fakerados.Cluster
 	n      int
@@ -47,15 +52,10 @@ func (m *mortalCluster) Pool(ctx context.Context, pool, namespace string) (rados
 	return &mortalPool{Pool: p, m: m}, nil
 }
 
-// died reports whether the connection has ended, counting oid's write.
-func (m *mortalCluster) died(pool, oid string, write bool) bool {
-	counted := write && m.counts(pool, oid)
+// ended reports whether the connection has ended.
+func (m *mortalCluster) ended() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if counted && !m.dead {
-		m.steps++
-		m.dead = m.steps == m.n
-	}
 	return m.dead
 }
 
@@ -69,14 +69,20 @@ func (p *mortalPool) WithLocator(loc string) radosclient.Pool {
 }
 
 func (p *mortalPool) Read(ctx context.Context, oid string, rop *radosclient.ReadOp, flags radosclient.OpFlags) (uint64, error) {
-	if p.m.died(p.Name(), oid, false) {
+	if p.m.ended() {
 		return 0, radosclient.ErrClosed
 	}
 	return p.Pool.Read(ctx, oid, rop, flags)
 }
 
 func (p *mortalPool) Write(ctx context.Context, oid string, wop *radosclient.WriteOp, flags radosclient.OpFlags) (uint64, error) {
-	if p.m.died(p.Name(), oid, true) {
+	p.m.mu.Lock()
+	defer p.m.mu.Unlock()
+	if !p.m.dead && p.m.counts(p.Name(), oid) {
+		p.m.steps++
+		p.m.dead = p.m.steps == p.m.n
+	}
+	if p.m.dead {
 		return 0, radosclient.ErrClosed
 	}
 	return p.Pool.Write(ctx, oid, wop, flags)
