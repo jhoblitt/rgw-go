@@ -13,6 +13,7 @@ import (
 
 	"github.com/jhoblitt/rgw-go/hack/internal/specrun"
 	"github.com/jhoblitt/rgw-go/hack/specreport/internal/specreport"
+	"github.com/jhoblitt/rgw-go/internal/testutil/checkrun"
 )
 
 const pkg = "internal/cls/gc"
@@ -185,6 +186,35 @@ var _ = Describe("Judge", func() {
 		}(), "squid: internal/cls/gc: timed out"),
 	)
 
+	Describe("of the parts of a release's specs", func() {
+		part := func(p string, results ...specrun.Result) specreport.Results {
+			r := run("squid", results...)
+			r.Record.Part = p
+			return r
+		}
+
+		It("passes them when all are there", func() {
+			others := func(text string) specrun.Result { return result(text, types.SpecStateSkipped) }
+			Expect(specreport.Judge(want, pins, []specreport.Results{part("2/2", others("a"), b), part("1/2", a, others("b")), tentacle})).To(BeEmpty())
+		})
+
+		DescribeTable("faults", func(squid []specreport.Results, faults ...string) {
+			Expect(specreport.Judge(want, pins, append(squid, tentacle))).To(Equal(faults))
+		},
+			Entry("one that no run had, though no spec is missing", []specreport.Results{part("1/3", a), part("3/3", b)}, "squid: no run of part 2/3"),
+			Entry("one that no run had, with its specs", []specreport.Results{part("1/2", a)},
+				"squid: did not pass: internal/cls/gc: b", "squid: no run of part 2/2"),
+			Entry("one of the part's own that skipped itself", []specreport.Results{part("1/2", a), part("2/2", result("b", types.SpecStateSkipped, checkrun.PartLabel))},
+				"squid: did not pass: internal/cls/gc: b", "squid: skipped: internal/cls/gc: b"),
+			Entry("a spec that ran in none", []specreport.Results{part("1/2", a), part("2/2")}, "squid: did not pass: internal/cls/gc: b"),
+			Entry("a spec that ran in two", []specreport.Results{part("1/2", a, b), part("2/2", b)},
+				"squid: passed 1 times more than the dry run lists it: internal/cls/gc: b"),
+			Entry("runs that do not agree on how many there are", []specreport.Results{part("1/2", a), part("2/3", b)},
+				"squid: no run of part 1/3", "squid: no run of part 2/2", "squid: no run of part 3/3"),
+			Entry("a part that is none", []specreport.Results{part("1", a, b)}, `squid: the part of the specs is "1", not like 2/3, the second of three`),
+		)
+	})
+
 	It("faults two releases' runs on one cluster", func() {
 		one := run("squid", a, b)
 		one.Record.FSID = tentacle.Record.FSID
@@ -226,7 +256,7 @@ var _ = Describe("Run", func() {
 		Expect(os.WriteFile(script, []byte("#!/bin/sh\n[ $1 = squid ] && echo '{\"ceph_version\":\"19.2.7\"}'\n"), 0o700)).To(Succeed()) //nolint:gosec // a script the spec runs
 		GinkgoT().Chdir(root)
 		Expect(specrun.WriteJSON(filepath.Join(dir, specrun.RecordFile), specrun.Record{
-			Release: "squid", Root: "/src", FSID: "f", CephVersion: "ceph version 19.2.7 (abc)", Writes: 9, Seconds: map[string]float64{"to_first_spec": 12},
+			Release: "squid", Root: "/src", FSID: "f", CephVersion: "ceph version 19.2.7 (abc)", Writes: 9, Part: "1/1", Seconds: map[string]float64{"to_first_spec": 12, "specs": 40},
 		})).To(Succeed())
 		report, err := json.Marshal([]types.Report{{SuitePath: "/src/" + pkg, SuiteSucceeded: true, SpecReports: types.SpecReports{{
 			LeafNodeType: types.NodeTypeIt, LeafNodeText: "a", State: types.SpecStatePassed,
@@ -237,7 +267,7 @@ var _ = Describe("Run", func() {
 
 		out, err := run(ctx, "judge", "--expected", expected(specrun.Expected{"squid": {spec("a")}}), dir)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(out).To(Equal("squid: cluster f, ceph version 19.2.7 (abc), 9 writes, first spec after 12 s\ninternal/cls/gc/gc_test.go: squid: 1 passed in 0s\n"))
+		Expect(out).To(Equal("squid 1/1: cluster f, ceph version 19.2.7 (abc), 9 writes, first spec after 12 s, the specs took 40 s\ninternal/cls/gc/gc_test.go: squid: 1 passed in 0s\n"))
 
 		out, err = run(ctx, "judge", "--expected", expected(specrun.Expected{"squid": {spec("a"), spec("b")}}), dir)
 		Expect(err).To(MatchError(ContainSubstring("1 faults")))

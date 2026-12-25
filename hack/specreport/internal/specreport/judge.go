@@ -12,6 +12,7 @@ import (
 	"github.com/onsi/ginkgo/v2/types"
 
 	"github.com/jhoblitt/rgw-go/hack/internal/specrun"
+	"github.com/jhoblitt/rgw-go/internal/testutil/checkrun"
 )
 
 // Results are one run's: its record and its suites.
@@ -57,6 +58,7 @@ func Judge(want specrun.Expected, pins map[string]string, runs []Results) []stri
 	fault := func(format string, a ...any) { faults = append(faults, fmt.Sprintf(format, a...)) }
 	passed := map[string]map[specrun.Spec]int{}
 	clusters := map[string]string{}
+	parts := map[string][]string{}
 	for i := range runs {
 		run := &runs[i]
 		rec := run.Record
@@ -64,6 +66,7 @@ func Judge(want specrun.Expected, pins map[string]string, runs []Results) []stri
 			fault("%s: its release is %q, which has no expected specs", run.Dir, rec.Release)
 			continue
 		}
+		parts[rec.Release] = append(parts[rec.Release], rec.Part)
 		if rec.FSID == "" {
 			fault("%s: it does not name its cluster", run.Dir)
 		} else if other, ok := clusters[rec.FSID]; ok && other != rec.Release {
@@ -90,9 +93,9 @@ func Judge(want specrun.Expected, pins map[string]string, runs []Results) []stri
 					passed[rec.Release][res.Spec]++
 				case res.State.Is(types.SpecStateFailureStates):
 					fault("%s: failed: %s: %s", rec.Release, res, res.Message)
-				case !slices.Contains(want[rec.Release], res.Spec):
+				case rec.Part != "" && !slices.Contains(res.Labels, checkrun.PartLabel), !slices.Contains(want[rec.Release], res.Spec):
 					// Ginkgo reports the specs the label filter leaves out as
-					// skipped too.
+					// skipped too, those of the other parts among them.
 				case res.State.Is(types.SpecStateSkipped) && res.Message != "":
 					fault("%s: skipped: %s: %s", rec.Release, res, res.Message)
 				default:
@@ -107,9 +110,30 @@ func Judge(want specrun.Expected, pins map[string]string, runs []Results) []stri
 			fault("%s: no run", release)
 			continue
 		}
+		faults = append(faults, missing(release, parts[release])...)
 		faults = append(faults, compare(release, specs, ran)...)
 	}
 	slices.Sort(faults)
+	return faults
+}
+
+// missing returns a line for each part of a release's specs that no run had, of
+// as many as the runs say there are.
+func missing(release string, ran []string) []string {
+	var faults []string
+	for _, s := range ran {
+		p, err := checkrun.ParsePart(s)
+		if err != nil {
+			return []string{fmt.Sprintf("%s: %s", release, err)}
+		}
+		for no := range p.Of {
+			due := checkrun.Part{No: no + 1, Of: p.Of}.String()
+			line := fmt.Sprintf("%s: no run of part %s", release, due)
+			if !slices.Contains(ran, due) && !slices.Contains(faults, line) {
+				faults = append(faults, line)
+			}
+		}
+	}
 	return faults
 }
 
