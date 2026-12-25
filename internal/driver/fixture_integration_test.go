@@ -81,7 +81,7 @@ var _ = Describe("the driver's fixtures on a cluster", cephtest.CheckCluster, fu
 		Expect(ok).To(BeTrue())
 		Expect(en.Ver).To(Equal(rgwcls.EntryVer{Pool: c.PoolID(testDataPool), Epoch: res.Epoch}))
 		Expect(indexCompletions(c, shard, rgwcls.OpAdd)).To(HaveLen(1))
-		Expect(execMethods(writesOn(c, rookIndexPool, "", shard))).To(ContainElements("bucket_prepare_op", "bucket_complete_op"))
+		Expect(execMethods(c.written(rookIndexPool, "", shard))).To(ContainElements("bucket_prepare_op", "bucket_complete_op"))
 		Expect(poolObjects(ctx, c, testDataPool, "")).To(ConsistOf(olhHeadOID(k)))
 		Expect(allGCEntries(c)).To(BeEmpty())
 		expectReadableChecksums(c)
@@ -204,7 +204,7 @@ var _ = Describe("the driver's fixtures on a cluster", cephtest.CheckCluster, fu
 		racer := []byte("tx-racer\x00")
 		put(ctx, k, "hello")
 		writes := 0
-		beforeWriteOn(c, testDataPool, "", olhHeadOID(k), func(o *stored) {
+		c.beforeWrite(testDataPool, "", olhHeadOID(k), func(o *stored) {
 			// The first is the exclusive create, which finds the object. A racer
 			// that left the ETag would be one that set an attribute, and the
 			// write would go again.
@@ -277,7 +277,7 @@ var _ = Describe("the driver's fixtures on a cluster", cephtest.CheckCluster, fu
 	// The null writer's third step stores the head, whose data anyone reads.
 	DescribeTable("leave what a radosgw that died writing a key with no version left", func(ctx SpecContext, steps int, served string) {
 		put(ctx, meta.ObjKey{Name: "other"}, "radosgw's")
-		w := &rgwNullWriter{rgwWriter: newRGWWriter(c, s, rec, rel, ""), o: storedOn(c, testDataPool, "", putBucketID+"_other")}
+		w := &rgwNullWriter{rgwWriter: newRGWWriter(c, s, rec, rel, ""), o: c.stored(testDataPool, "", putBucketID+"_other")}
 		for _, step := range w.Steps()[:steps] {
 			step(ctx)
 		}

@@ -54,8 +54,8 @@ func seedMeta(ctx context.Context, c cluster, rec *op.BucketRecord, key, id stri
 	if v != nil {
 		xattrs = withVersion(attrs, meta.ObjVersion(*v))
 	}
-	storeOn(c, extraPoolName, "", oid, data, xattrs)
-	obj := storedOn(c, extraPoolName, "", oid)
+	c.store(extraPoolName, "", oid, &stored{Data: data, Xattrs: xattrs})
+	obj := c.stored(extraPoolName, "", oid)
 	p, err := c.Pool(ctx, rookIndexPool, "")
 	Expect(err).NotTo(HaveOccurred())
 	shard := indexShardOID(rec, key)

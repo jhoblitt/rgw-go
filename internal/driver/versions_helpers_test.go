@@ -17,10 +17,9 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 )
 
-// The helpers here are for the specs of versions on a real cluster and for
-// files whose specs still run on the in-memory one, which a file behind the
-// integration tag cannot serve. Each goes with its last user of the second
-// kind.
+// The helpers here are for the specs of versions, on a real cluster, and for
+// the storeless files beside them, which a file behind the integration tag
+// cannot serve.
 
 // aliasedKey is the version a request names, whose instance holds an
 // underscore, and aliasedOwner the version whose head its name spells: OID
@@ -59,7 +58,7 @@ func ifNoneMatchAny(_ context.Context, cur *op.ObjectState) (driver.OLHPass, err
 // modifications have inited and none has been applied, the replay's head op
 // of the writer that inited last.
 func beforeReplayHeadOp(c cluster, oid string, n int, fn func()) {
-	beforeWriteOn(c, testDataPool, "", oid, func(o *stored) {
+	c.beforeWrite(testDataPool, "", oid, func(o *stored) {
 		if o == nil {
 			return
 		}
@@ -70,7 +69,7 @@ func beforeReplayHeadOp(c cluster, oid string, n int, fn func()) {
 			}
 		}
 		if held == n {
-			beforeWriteOn(c, testDataPool, "", oid, nil)
+			c.beforeWrite(testDataPool, "", oid, nil)
 			fn()
 		}
 	})
@@ -82,7 +81,7 @@ func beforeReplayHeadOp(c cluster, oid string, n int, fn func()) {
 // index completion; any other writer inits in the op before its link.
 func afterOLHInit(c cluster, oid string, fn func()) {
 	c.AfterWrite(testDataPool, "", oid, func() {
-		o := storedOn(c, testDataPool, "", oid)
+		o := c.stored(testDataPool, "", oid)
 		if o == nil {
 			return
 		}

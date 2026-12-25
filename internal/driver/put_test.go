@@ -562,8 +562,8 @@ func afterWriteFull(steps []radosclient.Step) radosclient.Step {
 func tailHints(c cluster, prefix string) []radosclient.AllocHintFlags {
 	GinkgoHelper()
 	var out []radosclient.AllocHintFlags
-	for n := 1; storedOn(c, testDataPool, "", tailOID(prefix, n)) != nil; n++ {
-		for _, w := range writesOn(c, testDataPool, "", tailOID(prefix, n)) {
+	for n := 1; c.stored(testDataPool, "", tailOID(prefix, n)) != nil; n++ {
+		for _, w := range c.written(testDataPool, "", tailOID(prefix, n)) {
 			if h, ok := w.Steps()[0].(*radosclient.SetAllocHintStep); ok {
 				out = append(out, h.Flags)
 			}

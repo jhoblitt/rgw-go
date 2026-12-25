@@ -31,7 +31,7 @@ func partIndexKey(prefix string, n int) string { return "_multipart_" + prefix +
 // storedPart decodes the part info the meta object holds under key.
 func storedPart(c cluster, oid, key string) meta.UploadPartInfo {
 	GinkgoHelper()
-	obj := storedOn(c, extraPoolName, "", oid)
+	obj := c.stored(extraPoolName, "", oid)
 	Expect(obj).NotTo(BeNil())
 	b, ok := obj.Omap[key]
 	Expect(ok).To(BeTrue(), "the meta object holds %s", key)

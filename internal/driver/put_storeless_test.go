@@ -28,7 +28,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
 )
 
 // The PUT fixture: the zone seedRookZone seeds for "ceph-objectstore", whose
@@ -47,25 +46,6 @@ const (
 
 // alice is the fixture bucket's owner.
 var alice = meta.UserOwner(meta.UserID{ID: "alice"})
-
-// seedGCShards creates gc.0 to gc.<n-1> in the gc pool at cls version 1, as
-// RGWGC::initialize leaves a shard that has moved to the rgw_gc queue.
-func seedGCShards(c cluster, n int) {
-	for i := range n {
-		storeOn(c, gcPoolName, gcNS, fmt.Sprintf("gc.%d", i), nil, withVersion(nil, meta.ObjVersion{Ver: 1}))
-	}
-}
-
-// newPutCluster is the cluster of the PUT fixture, with the classes a PUT
-// calls and the user alice, whose quotas a PUT's quota check loads.
-func newPutCluster() *fakerados.Cluster {
-	c := newIndexCluster()
-	c.RegisterClass("rgw_gc", fakerados.GCQueueClass(), fakerados.GCQueueWriteMethods...)
-	c.RegisterClass("refcount", fakerados.RefcountClass(), fakerados.RefcountWriteMethods...)
-	seedGCShards(c, 32)
-	stagePut(c)
-	return c
-}
 
 // stagePut makes the zone seedRookZone stored the PUT fixture's: a GC pool,
 // inline data, a COLD class and the zone's short id, and the user alice.
@@ -248,7 +228,7 @@ func expectReadableChecksums(c cluster) {
 	}
 	for _, pool := range []string{testDataPool, extraPoolName} {
 		for _, oid := range slices.Compact(slices.Sorted(slices.Values(c.WriteOrder(pool, "")))) {
-			for _, w := range writesOn(c, pool, "", oid) {
+			for _, w := range c.written(pool, "", oid) {
 				for _, st := range w.Steps() {
 					switch st := st.(type) {
 					case *radosclient.SetXattrStep:

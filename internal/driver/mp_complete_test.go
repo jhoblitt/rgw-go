@@ -62,7 +62,7 @@ func execMethods[W written](writes []W) []string {
 func indexCompletions(c cluster, shard string, mod rgwcls.ModifyOp) []rgwcls.CompleteOp {
 	GinkgoHelper()
 	var out []rgwcls.CompleteOp
-	for _, w := range writesOn(c, rookIndexPool, "", shard) {
+	for _, w := range c.written(rookIndexPool, "", shard) {
 		for _, st := range w.Steps() {
 			x, ok := st.(*radosclient.ExecStep)
 			if !ok || x.Method != "bucket_complete_op" {

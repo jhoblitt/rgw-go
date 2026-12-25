@@ -22,17 +22,13 @@ func editRoot[T encoder](c cluster, oid string, decode func(*denc.Decoder) T, ed
 		edit(&v)
 		return encode(v)
 	}
-	if _, ok := inMemory(c); ok {
-		c.Put(meta.RootPool, "", oid, edited(rootData(c, oid)))
-		return
-	}
-	realOne(c).editRoot(oid, edited)
+	c.editRoot(oid, edited)
 }
 
 // rootData returns a root object's bytes.
 func rootData(c cluster, oid string) []byte {
 	GinkgoHelper()
-	obj := storedOn(c, meta.RootPool, "", oid)
+	obj := c.stored(meta.RootPool, "", oid)
 	Expect(obj).NotTo(BeNil(), oid)
 	return bytes.Clone(obj.Data)
 }

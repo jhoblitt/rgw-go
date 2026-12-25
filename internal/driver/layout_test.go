@@ -88,7 +88,7 @@ var _ = Describe("ObjectLayout", cephtest.CheckCluster, func() {
 		return e.Bytes()
 	}
 	put := func(oid string, data []byte, attrs map[string][]byte) {
-		storeOn(c, pool, "", oid, data, attrs)
+		c.store(pool, "", oid, &stored{Data: data, Xattrs: attrs})
 	}
 	open := func(ctx context.Context, rel denc.Release) *driver.Store {
 		GinkgoHelper()
