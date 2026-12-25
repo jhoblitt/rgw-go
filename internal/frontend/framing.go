@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"sync/atomic"
 	"time"
 )
@@ -50,6 +51,12 @@ type framing struct {
 	closeBy atomic.Pointer[time.Time]
 	// linger is the listener's, and nil for a framing without a connection.
 	linger *linger
+	// done is a request with a chunked body from its handler's return until
+	// the end of that body is judged.
+	done atomic.Pointer[http.Request]
+	// unread is set when that handler returned before the end of the body.
+	// Only the connection's goroutine uses it.
+	unread bool
 }
 
 // fieldCount is one field's two counts. The connection's goroutine alone
@@ -209,8 +216,9 @@ type linger struct {
 //     after it. One net/http itself is sending, in a CloseWrite, it waits for,
 //     as it does on a connection that did not end.
 //   - The Close of an idle connection (http.Server.Shutdown) holds the lock
-//     too, and none that ended is idle, as no handler takes Connection: close
-//     back.
+//     too, and none that ended is idle and open: one whose response says
+//     Connection: close never becomes idle, as no handler takes that back, and
+//     any other is closed before it does (finished).
 //
 // A handler that hijacked a connection would wait in its own Close, and
 // rgw-go has none.
@@ -294,7 +302,7 @@ func (c *framingConn) Read(p []byte) (int, error) {
 // CloseWrite is what net/http sends its FIN with, before it waits for a client
 // still sending to read the response (conn.closeWriteAndWait).
 func (c *framingConn) CloseWrite() error {
-	c.f.beginClose()
+	c.f.closing()
 	return closeWrite(c.Conn)
 }
 
@@ -302,6 +310,12 @@ func (c *framingConn) Write(p []byte) (int, error) {
 	n, err := c.Conn.Write(p)
 	c.f.wrote(err)
 	return n, err
+}
+
+func (c *framingConn) SetWriteDeadline(t time.Time) error {
+	err := c.Conn.SetWriteDeadline(t)
+	c.f.finished(c, t)
+	return err
 }
 
 func (c *framingConn) Close() error { return c.f.close(c.Conn, c.Conn) }
@@ -327,13 +341,100 @@ func (c *framingTLSConn) Write(p []byte) (int, error) {
 }
 
 func (c *framingTLSConn) CloseWrite() error {
-	c.f.beginClose()
+	c.f.closing()
 	return c.Conn.CloseWrite()
+}
+
+func (c *framingTLSConn) SetWriteDeadline(t time.Time) error {
+	err := c.Conn.SetWriteDeadline(t)
+	c.f.finished(c, t)
+	return err
 }
 
 func (c *framingTLSConn) Close() error { return c.f.close(c.Conn, c.NetConn()) }
 
 func (c *framingTLSConn) framing() *framing { return &c.f }
+
+// The end of a chunked body.
+//
+// Two readers of the same bytes may also place the end of a chunked body
+// differently when anything but the CRLF of an empty trailer section follows
+// its last chunk. net/http takes a trailer line that ends in a bare LF, or
+// whose name holds a space, for a valid one. A trailer it refuses ends the
+// connection of a plain server, but not of one whose handlers run in full
+// duplex, as withDeadlines has them
+// (https://github.com/golang/go/issues/81143, in go1.27.5). So a request
+// whose chunked body ended in an error, or with a trailer section of any kind,
+// is its connection's last.
+//
+// The error shows where the handler reads the body (deadlineBody.Read). A
+// trailer shows in the Trailer of net/http's own request, which is nil after
+// an empty section and nothing else: a bare LF alone leaves an empty map. It
+// is set by the read that ends the body, which is net/http's own, in
+// finishRequest, when the handler left some of the body unread.
+
+// bodyEnded notes a read of r's chunked body that returned err.
+func (f *framing) bodyEnded(r *http.Request, err error) {
+	switch {
+	case errors.Is(err, io.EOF):
+		if r.Trailer == nil {
+			return
+		}
+	case errors.Is(err, http.ErrBodyReadAfterClose), errors.Is(err, os.ErrDeadlineExceeded):
+		// The handler closed the body itself, whose end is judged after it
+		// returns, or the connection's deadlines have expired for good, and no
+		// response is left to deliver (connDeadlines.disarm).
+		return
+	}
+	f.ended.Store(true)
+}
+
+// handled notes that the handler of r, whose body is chunked, has returned.
+func (f *framing) handled(r *http.Request, unread bool) {
+	f.unread = unread
+	f.done.Store(r)
+}
+
+// judge sets ended when the body of the request last handled ended with a
+// trailer. It must run in the connection's goroutine, once net/http has read
+// that body to its end.
+func (f *framing) judge() {
+	if r := f.done.Swap(nil); r != nil && r.Trailer != nil {
+		f.ended.Store(true)
+	}
+}
+
+// finished closes c when the request net/http is done with was to be its
+// last. It is called where net/http clears the write deadline, t being zero:
+// behind finishRequest, which has sent the response and read what the handler
+// left of the body, and before the connection becomes idle
+// (https://github.com/golang/go/blob/go1.27.5/src/net/http/server.go#L2168-L2176).
+// Shutdown closes the connections that are idle, under the server's lock, and
+// would cut this close short or wait in it; one that is active it waits for.
+//
+// net/http then goes on with the closed connection. It may hold the next
+// request in its buffer, which endUnsafeReuse stops, and an answer of its own
+// fails to be written.
+func (f *framing) finished(c net.Conn, t time.Time) {
+	if f.done.Load() == nil || !t.IsZero() {
+		return
+	}
+	f.judge()
+	if f.ended.Load() {
+		_ = c.Close() //nolint:errcheck // net/http ignores the error of its own Close too
+	}
+}
+
+// closing starts the time the connection's close may take, when net/http sends
+// its FIN. It does so for a request whose body it could not read to its end,
+// which makes a chunked one the connection's last, whose response is delivered
+// as any such.
+func (f *framing) closing() {
+	if f.unread {
+		f.ended.Store(true)
+	}
+	f.beginClose()
+}
 
 type framingKey struct{}
 
@@ -347,20 +448,26 @@ func withFraming(ctx context.Context, c net.Conn) context.Context {
 }
 
 // endUnsafeReuse answers r as its connection's last request when its header
-// held a framing field net/http deleted, and serves no request behind one so
-// answered.
-func endUnsafeReuse(w http.ResponseWriter, r *http.Request) {
+// held a framing field net/http deleted, and serves no request behind one that
+// was the last. It returns the framing of r's connection, nil without one.
+func endUnsafeReuse(w http.ResponseWriter, r *http.Request) *framing {
 	f, ok := r.Context().Value(framingKey{}).(*framing)
 	if !ok {
-		return
+		return nil
 	}
+	// finished has judged the request before, or a net/http that no longer
+	// clears the write deadline behind each would have it judged here.
+	f.judge()
 	if f.ended.Load() {
-		// The handler took Connection: close out of the response it was put
-		// in, so net/http read on.
+		// net/http had this request in its buffer when the connection was
+		// closed behind the last one, or a handler took Connection: close out
+		// of the response it was put in.
 		panic(http.ErrAbortHandler)
 	}
+	f.unread = false
 	if f.serve(r) {
 		f.ended.Store(true)
 		w.Header().Set("Connection", "close")
 	}
+	return f
 }

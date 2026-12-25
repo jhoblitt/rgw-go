@@ -63,6 +63,14 @@ func (f *framing) Lines() (contentLength, transferEncoding uint64) {
 	return f.contentLength.lines.Load(), f.transferEncoding.lines.Load()
 }
 
+// Handled notes that the handler of r, whose body is chunked, has returned.
+func (f *framing) Handled(r *http.Request) { f.handled(r, false) }
+
+// OnFraming is r on the connection f is of.
+func OnFraming(r *http.Request, f *Framing) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), framingKey{}, f))
+}
+
 // FramingListener is l as Serve listens on it.
 func FramingListener(l net.Listener) net.Listener {
 	return framingListener{l, &linger{time: lingerTime}}
