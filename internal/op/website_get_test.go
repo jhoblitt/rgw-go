@@ -201,6 +201,14 @@ var _ = Describe("GetObject's website retarget", cephtest.CheckCluster, func() {
 			Expect(err).To(MatchError(op.ErrInvalidArgument))
 			Expect(op.AsError(err).Message).To(Equal(noIndexSuffix), "rgw_rest_s3.cc:5409-5414 at v19.2.7")
 		})
+		It("answers NoSuchBucket for a request that names no bucket, which init_permissions does not load", func(ctx SpecContext) {
+			asked := store.Site.Record()
+			r := webReq("")
+			r.Bucket = ""
+			_, _, err := run(ctx, r, nil)
+			Expect(err).To(MatchError(op.ErrNoSuchBucket))
+			Expect(asked.Ops()).To(BeEmpty(), "the OSD refuses the empty oid an entry point read names, PrimaryLogPG.cc:2067-2071 at v19.2.7")
+		})
 	})
 
 	Describe("a redirect", func() {

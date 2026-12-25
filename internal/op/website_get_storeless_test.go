@@ -2,7 +2,6 @@ package op_test
 
 import (
 	"bytes"
-	"context"
 	"log"
 	"log/slog"
 	"net/http"
@@ -14,7 +13,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
@@ -60,35 +58,6 @@ var _ = Describe("GetObject's website retarget", func() {
 			HTTPHost: new("site.web.example.com"), Identity: alice, Env: env, Header: http.Header{}, Query: url.Values{},
 		}
 	}
-	run := func(ctx context.Context, r *op.Request, mut func(o *op.GetObject)) (*op.GetObject, *captureSink, error) {
-		sink := &captureSink{}
-		o := &op.GetObject{GetData: true, Sink: sink, Retarget: &op.WebsiteRetarget{}}
-		if mut != nil {
-			mut(o)
-		}
-		return o, sink, op.Run(ctx, o, r)
-	}
-
-	Describe("its refusals, before any object is read", func() {
-		var objects *opfakes.FakeObjectStore
-		BeforeEach(func() {
-			objects = &opfakes.FakeObjectStore{}
-			env.Objects = objects
-		})
-		AfterEach(func() {
-			Expect(objects.StatObjectCallCount()).To(BeZero())
-			Expect(objects.PrefetchObjectCallCount()).To(BeZero())
-		})
-		It("answers NoSuchBucket for a request that names no bucket, which init_permissions does not load", storeless.Spec, func(ctx SpecContext) {
-			buckets := &opfakes.FakeBucketStore{}
-			env.Buckets = buckets
-			r := webReq("")
-			r.Bucket = ""
-			_, _, err := run(ctx, r, nil)
-			Expect(err).To(MatchError(op.ErrNoSuchBucket))
-			Expect(buckets.GetBucketCallCount()).To(BeZero(), "the OSD refuses the empty oid an entry point read names, PrimaryLogPG.cc:2067-2071 at v19.2.7")
-		})
-	})
 
 	DescribeTable("WebsiteRedirect matches one key at a status and builds the Location from another", storeless.Spec,
 		func(status int, ok bool) {

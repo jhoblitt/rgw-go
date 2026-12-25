@@ -75,6 +75,24 @@ var _ = Describe("ListParts", cephtest.CheckCluster, func() {
 		Expect(o.Upload.ID).To(Equal(id))
 		Expect(f.store.Usage()).To(BeEmpty(), "the handler logs usage, not the op")
 	})
+	It("lists the parts of the upload named, not another's of the key, from the marker for the page size", func(ctx SpecContext) {
+		data := make([]string, 14)
+		for i := range data {
+			data[i] = "x"
+		}
+		attrs := map[string][]byte{meta.AttrACL: f.aliceACL}
+		up := f.site().AddUpload(f.rec, meta.ObjKey{Name: "k"}, op.UploadParams{Placement: f.rec.Info.PlacementRule, Attrs: attrs}, data...)
+		o := &op.ListParts{UploadID: up.ID, Marker: 4, MaxParts: 9}
+		Expect(op.Run(ctx, o, f.req(http.MethodGet, "plain", "k"))).To(Succeed())
+		numbers := make([]int, 0, len(o.Result.Parts))
+		for _, p := range o.Result.Parts {
+			numbers = append(numbers, p.Number)
+		}
+		Expect(numbers).To(Equal([]int{5, 6, 7, 8, 9, 10, 11, 12, 13}))
+		other := &op.ListParts{UploadID: id, MaxParts: 9}
+		Expect(op.Run(ctx, other, f.req(http.MethodGet, "plain", "k"))).To(Succeed())
+		Expect(other.Result.Parts).To(BeEmpty())
+	})
 	DescribeTable("reports the upload's checksum algorithm and type, and each part's checksum, on Tentacle, and none on Squid",
 		func(ctx SpecContext, algorithm, wantType string) {
 			init := &op.InitMultipart{ACL: acl.DefaultPolicy(f.alice.Owner, "Alice"), ChecksumField: checksumFields("x-amz-checksum-algorithm", algorithm)}
@@ -296,5 +314,15 @@ var _ = Describe("ListParts", cephtest.CheckCluster, func() {
 			Expect(err).To(MatchError(op.ErrNoSuchUpload))
 			Expect(o.Result.Parts).To(BeEmpty())
 		})
+	})
+	It("reports the storage class of the upload's placement", func(ctx SpecContext) {
+		f := newColdSite(ctx)
+		f.env.Multipart = f.store
+		up := f.site().AddUpload(f.rec, meta.ObjKey{Name: "k"}, op.UploadParams{
+			Placement: meta.PlacementRule{Name: "default-placement", StorageClass: "COLD"}, Attrs: map[string][]byte{meta.AttrACL: f.aliceACL},
+		})
+		o := &op.ListParts{UploadID: up.ID, MaxParts: 10}
+		Expect(op.Run(ctx, o, f.req(http.MethodGet, "plain", "k"))).To(Succeed())
+		Expect(o.StorageClass).To(Equal("COLD"))
 	})
 })

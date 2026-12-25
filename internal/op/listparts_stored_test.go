@@ -1,9 +1,12 @@
+//go:build integration
+
 package op_test
 
 import (
 	"bytes"
 	"crypto/md5" //nolint:gosec // a Content-MD5 is an MD5
 	"encoding/base64"
+	"maps"
 	"net/http"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -11,9 +14,11 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
 	"github.com/jhoblitt/rgw-go/internal/cksum"
+	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // listPartsSSECKey is the SSE-C key the encrypted ListParts specs' upload
@@ -45,25 +50,57 @@ func overHTTP(headers func(*op.ListParts)) func(*op.ListParts) {
 	}
 }
 
-var _ = Describe("ListParts", func() {
-	var (
-		f  *writeFixture
-		id string
-	)
-	BeforeEach(func() { f, id = newFakeFixture(), "2~upload" })
-	// stubbed makes the multipart store a fake whose GetUpload returns up.
-	stubbed := func(up *op.Upload) *opfakes.FakeMultipartStore {
-		stub := &opfakes.FakeMultipartStore{}
-		stub.GetUploadReturns(up, nil)
-		f.env.Multipart = stub
-		return stub
+// Squid's records hold no checksum, of an upload or of a part.
+var _ = Describe("ListParts", cephtest.CheckCluster, cephtest.On(denc.Tentacle), func() {
+	const key = "k"
+	var f *writeFixture
+	BeforeEach(func(ctx SpecContext) { f = newMPSite(ctx) })
+	// stored starts an upload of key whose record says that its checksum is
+	// uc, with attrs beside alice's ACL and a part of a byte for each of sums,
+	// whose record holds that checksum. It returns the upload's id.
+	stored := func(uc op.UploadChecksum, attrs map[string][]byte, sums ...*cksum.Cksum) string {
+		GinkgoHelper()
+		data := make([]string, len(sums))
+		for i := range data {
+			data[i] = "x"
+		}
+		up := f.site().AddUpload(f.rec, meta.ObjKey{Name: key}, op.UploadParams{
+			Owner: f.alice.Owner, OwnerName: "Alice", Placement: f.rec.Info.PlacementRule, Attrs: map[string][]byte{meta.AttrACL: f.aliceACL},
+		}, data...)
+		f.editUpload(key, up.ID, func(info *meta.MultipartUploadInfo) {
+			info.CksumType, info.CksumFlags = uint16(uc.Type), uc.Flags
+		})
+		if len(attrs)+len(sums) == 0 {
+			return up.ID
+		}
+		p := f.uploadOf(key, up.ID)
+		f.site().Site.Edit(p.pool, p.ns, p.oid, func(o *cephstate.Object) {
+			maps.Copy(o.Xattrs, attrs)
+			for i, sum := range sums {
+				name := meta.MultipartPartKey(uint32(i + 1)) //nolint:gosec // a few parts
+				d := denc.NewDecoder(o.Omap[name])
+				part := meta.DecodeUploadPartInfo(d)
+				Expect(d.Err()).NotTo(HaveOccurred())
+				part.Cksum = nil
+				if sum != nil {
+					e := denc.NewEncoder()
+					e.Bool(true)
+					sum.Encode(e, denc.Tentacle)
+					part.Cksum = e.Bytes()
+				}
+				e := denc.NewEncoder()
+				part.Encode(e, denc.Tentacle)
+				o.Omap[name] = e.Bytes()
+			}
+		})
+		return up.ID
 	}
 
 	DescribeTable("types the upload's checksum by how its completion combines the parts",
 		func(ctx SpecContext, uc op.UploadChecksum, want string) {
-			stubbed(&op.Upload{ID: id, Attrs: map[string][]byte{meta.AttrACL: f.aliceACL}, Checksum: uc})
+			id := stored(uc, nil)
 			o := &op.ListParts{UploadID: id, MaxParts: 10}
-			Expect(op.Run(ctx, o, f.req(http.MethodGet, "plain", "k"))).To(Succeed())
+			Expect(op.Run(ctx, o, f.req(http.MethodGet, "plain", key))).To(Succeed())
 			Expect([]any{o.ChecksumAlgorithm, o.ChecksumType}).To(Equal([]any{uc.Type, want}))
 		},
 		Entry("a CRC created FULL_OBJECT", op.UploadChecksum{Type: cksum.CRC32, Flags: cksum.FlagFullObject}, cksum.FullObjectType),
@@ -73,12 +110,11 @@ var _ = Describe("ListParts", func() {
 		Entry("xxhash3, an AWS type under its AWS name", op.UploadChecksum{Type: cksum.XXH3, Flags: cksum.FlagComposite}, cksum.CompositeType),
 	)
 	It("reports no algorithm, and no part checksum, of a type AWS does not define, as radosgw renders only AWS types", func(ctx SpecContext) {
-		stub := stubbed(&op.Upload{ID: id, Attrs: map[string][]byte{meta.AttrACL: f.aliceACL}, Checksum: op.UploadChecksum{Type: cksum.BLAKE3, Flags: cksum.FlagComposite}})
 		blake := &cksum.Cksum{Type: cksum.BLAKE3, Digest: make([]byte, 32), Flags: cksum.FlagComposite}
 		crc := &cksum.Cksum{Type: cksum.CRC32, Digest: make([]byte, 4)}
-		stub.ListPartsReturns(op.ListPartsResult{Parts: []op.Part{{Number: 1, Checksum: blake}, {Number: 2, Checksum: crc}, {Number: 3}}}, nil)
+		id := stored(op.UploadChecksum{Type: cksum.BLAKE3, Flags: cksum.FlagComposite}, nil, blake, crc, nil)
 		o := &op.ListParts{UploadID: id, MaxParts: 10}
-		Expect(op.Run(ctx, o, f.req(http.MethodGet, "plain", "k"))).To(Succeed())
+		Expect(op.Run(ctx, o, f.req(http.MethodGet, "plain", key))).To(Succeed())
 		Expect([]any{o.ChecksumAlgorithm, o.ChecksumType}).To(Equal([]any{cksum.None, ""}))
 		Expect(o.Result.Parts).To(HaveExactElements(HaveField("Checksum", BeNil()), HaveField("Checksum", Equal(crc)), HaveField("Checksum", BeNil())))
 	})
@@ -92,16 +128,13 @@ var _ = Describe("ListParts", func() {
 			if requireSSL != "" {
 				f.env.Conf = cephconf.NewOptions(cephconf.MapGetter{"rgw_crypt_require_ssl": requireSSL})
 			}
-			stored := md5.Sum(storedKey) //nolint:gosec // SSE-C names its key by the key's MD5
+			keyMD5 := md5.Sum(storedKey) //nolint:gosec // SSE-C names its key by the key's MD5
 			sha := &cksum.Cksum{Type: cksum.SHA256, Digest: make([]byte, 32), Flags: cksum.FlagComposite}
-			stub := stubbed(&op.Upload{
-				ID: id, Checksum: op.UploadChecksum{Type: cksum.SHA256, Flags: cksum.FlagComposite},
-				Attrs: map[string][]byte{meta.AttrACL: f.aliceACL, meta.AttrCryptMode: []byte(mode), meta.AttrCryptKeyMD5: stored[:]},
-			})
-			stub.ListPartsReturns(op.ListPartsResult{Parts: []op.Part{{Number: 1, Checksum: sha}, {Number: 2}}}, nil)
+			id := stored(op.UploadChecksum{Type: cksum.SHA256, Flags: cksum.FlagComposite},
+				map[string][]byte{meta.AttrCryptMode: []byte(mode), meta.AttrCryptKeyMD5: keyMD5[:]}, sha, nil)
 			o := &op.ListParts{UploadID: id, MaxParts: 10}
 			headers(o)
-			Expect(op.Run(ctx, o, f.req(http.MethodGet, "plain", "k"))).To(Succeed())
+			Expect(op.Run(ctx, o, f.req(http.MethodGet, "plain", key))).To(Succeed())
 			if shown {
 				Expect([]any{o.ChecksumAlgorithm, o.ChecksumType}).To(Equal([]any{cksum.SHA256, cksum.CompositeType}))
 				Expect(o.Result.Parts).To(HaveExactElements(HaveField("Checksum", Equal(sha)), HaveField("Checksum", BeNil())))
@@ -131,19 +164,4 @@ var _ = Describe("ListParts", func() {
 			withSSEC("AES256", listPartsSSECKey(), nil), false),
 		Entry("a mode rgw-go does not know", "DSSE-KMS", listPartsSSECKey(), "", withSSEC("", nil, nil), false),
 	)
-	It("reports the storage class of the upload's placement", func(ctx SpecContext) {
-		stubbed(&op.Upload{ID: id, Placement: meta.PlacementRule{Name: "default-placement", StorageClass: "COLD"}, Attrs: map[string][]byte{meta.AttrACL: f.aliceACL}})
-		o := &op.ListParts{UploadID: id, MaxParts: 10}
-		Expect(op.Run(ctx, o, f.req(http.MethodGet, "plain", "k"))).To(Succeed())
-		Expect(o.StorageClass).To(Equal("COLD"))
-	})
-	It("hands the store the upload, the marker and the page size", func(ctx SpecContext) {
-		up := &op.Upload{ID: id, Attrs: map[string][]byte{meta.AttrACL: f.aliceACL}}
-		stub := stubbed(up)
-		Expect(op.Run(ctx, &op.ListParts{UploadID: id, Marker: 4, MaxParts: 9}, f.req(http.MethodGet, "plain", "k"))).To(Succeed())
-		_, rec, key, uploadID := stub.GetUploadArgsForCall(0)
-		Expect([]any{rec.Info.Bucket.Name, key, uploadID}).To(Equal([]any{"plain", meta.ObjKey{Name: "k"}, id}))
-		_, got, marker, maxParts := stub.ListPartsArgsForCall(0)
-		Expect([]any{got, marker, maxParts}).To(Equal([]any{up, 4, 9}))
-	})
 })

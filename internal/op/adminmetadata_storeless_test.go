@@ -62,23 +62,6 @@ var _ = Describe("admin metadata ops", func() {
 	})
 
 	Describe("ListMetadata", func() {
-		It("asks the store for 1000 at a time until it reports no more, without max-entries", storeless.Spec, func(sctx SpecContext) {
-			fake := new(opfakes.FakeMetadataStore)
-			fake.ListReturnsOnCall(0, []string{"a"}, "a", true, nil)
-			fake.ListReturnsOnCall(1, []string{"b"}, "b", true, nil)
-			fake.ListReturnsOnCall(2, []string{"c"}, "c", false, nil)
-			env.Metadata = fake
-			o := &op.ListMetadata{Section: "user"}
-			Expect(runIn(sctx, o)).To(Succeed())
-			Expect(o.Keys).To(Equal([]string{"a", "b", "c"}))
-			Expect(fake.ListCallCount()).To(Equal(3))
-			for i, marker := range []string{"", "a", "b"} {
-				_, section, m, maxEntries := fake.ListArgsForCall(i)
-				Expect(section).To(Equal("user"))
-				Expect(m).To(Equal(marker), "call %d", i)
-				Expect(maxEntries).To(Equal(1000), "call %d", i)
-			}
-		}, SpecTimeout(listTimeout))
 		It("asks for what max-entries leaves, a last time for none, and reports the truncation", storeless.Spec, func(sctx SpecContext) {
 			fake := new(opfakes.FakeMetadataStore)
 			fake.ListReturnsOnCall(0, []string{"a", "b"}, "b", true, nil)
@@ -97,20 +80,6 @@ var _ = Describe("admin metadata ops", func() {
 				Expect(maxEntries).To(Equal(want), "call %d", i)
 			}
 		}, SpecTimeout(listTimeout))
-		It("stops when the request's context ends", storeless.Spec, func() {
-			fake := new(opfakes.FakeMetadataStore)
-			canceled, cancel := context.WithCancel(ctx)
-			DeferCleanup(cancel)
-			// The lister reports more for three pages, so a listing that
-			// ignores its context ends rather than hangs.
-			fake.ListCalls(func(context.Context, string, string, int) ([]string, string, bool, error) {
-				cancel()
-				return []string{"a"}, "a", fake.ListCallCount() < 3, nil
-			})
-			env.Metadata = fake
-			Expect(runIn(canceled, &op.ListMetadata{Section: "user"})).To(MatchError(context.Canceled))
-			Expect(fake.ListCallCount()).To(Equal(1))
-		})
 	})
 
 	Describe("PutMetadata", func() {
@@ -129,20 +98,6 @@ var _ = Describe("admin metadata ops", func() {
 			Entry("a ver that is no object", `{"ver":2,"data":{}}`),
 			Entry("an mtime that is no time", `{"mtime":"yesterday","data":{}}`),
 			Entry("an mtime of bare seconds", `{"mtime":"5","data":{}}`),
-		)
-		DescribeTable("answers NoSuchKey for a section it does not serve before it reads the body", storeless.Spec,
-			func(body string) {
-				fake := new(opfakes.FakeMetadataStore)
-				env.Metadata = fake
-				o, err := put("kittens", "x", op.SyncByVersion, []byte(body))
-				Expect(err).To(MatchError(op.ErrNoSuchKey))
-				Expect(o.Applied).To(BeFalse())
-				Expect(o.OnDisk).To(Equal(meta.ObjVersion{}))
-				Expect(fake.GetCallCount()).To(BeZero())
-				Expect(fake.PutCallCount()).To(BeZero())
-			},
-			Entry("a document update-by-version would skip", `{"data":{}}`),
-			Entry("a body that is not JSON", `not json`),
 		)
 		It("refuses a put on the top level with UnknownError once the body reads", storeless.Spec, func() {
 			_, err := put("", "", op.SyncAlways, []byte(`{"data":{}}`))

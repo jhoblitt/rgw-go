@@ -323,6 +323,13 @@ var _ = Describe("admin usage ops", cephtest.CheckCluster, func() {
 			Expect(err).To(MatchError(context.Canceled))
 			Expect(seen).To(Equal([]string{"read", "page"}))
 		}, SpecTimeout(10*time.Second))
+		It("refuses a caller without usage=read before reading", func() {
+			asked := store.Site.Record()
+			for _, caps := range []meta.Caps{nil, {"usage": meta.CapWrite}, {"users": meta.CapAll, "buckets": meta.CapAll}} {
+				Expect(runAs(ctx, &op.ShowUsage{End: math.MaxUint64}, caps)).To(MatchError(op.ErrAccessDenied), "caps %v", caps)
+			}
+			Expect(asked.Ops()).To(BeEmpty())
+		})
 	})
 
 	Describe("TrimUsage", func() {

@@ -114,8 +114,7 @@ var _ = Describe("bucket CORS ops", cephtest.CheckCluster, func() {
 	// it.
 	answer := func(ctx context.Context, o *op.OptionsCORS, r *op.Request) preflightAnswer {
 		GinkgoHelper()
-		usage := &opfakes.FakeUsageLogger{}
-		f.env.Usage = usage
+		logged := len(f.store.Usage())
 		err := op.Run(ctx, o, r)
 		a := preflightAnswer{Status: http.StatusOK, Rule: o.Rule, Origin: o.Origin, Method: o.Method, Headers: o.Headers}
 		if err != nil {
@@ -124,10 +123,7 @@ var _ = Describe("bucket CORS ops", cephtest.CheckCluster, func() {
 		}
 		r.Status = a.Status
 		op.LogUsage(ctx, r, op.OptionsCORSName)
-		for i := range usage.LogCallCount() {
-			_, e := usage.LogArgsForCall(i)
-			a.Usage = append(a.Usage, e)
-		}
+		a.Usage = append(a.Usage, f.store.Usage()[logged:]...)
 		return a
 	}
 	teamTag := func() []byte {

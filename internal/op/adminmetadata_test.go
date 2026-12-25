@@ -7,6 +7,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
 	"strconv"
 	"syscall"
 	"time"
@@ -21,6 +23,28 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
+
+// metadataPages is a store that keeps what each of its listings was asked for
+// and calls after once the listing is answered.
+type metadataPages struct {
+	op.MetadataStore
+	after func()
+	pages []metadataPage
+}
+
+type metadataPage struct {
+	section, marker, next string
+	maxEntries            int
+}
+
+func (p *metadataPages) List(ctx context.Context, section, marker string, maxEntries int) (keys []string, next string, more bool, err error) {
+	keys, next, more, err = p.MetadataStore.List(ctx, section, marker, maxEntries)
+	p.pages = append(p.pages, metadataPage{section, marker, next, maxEntries})
+	if p.after != nil {
+		p.after()
+	}
+	return keys, next, more, err
+}
 
 var _ = Describe("admin metadata ops", cephtest.CheckCluster, func() {
 	var (
@@ -198,6 +222,36 @@ var _ = Describe("admin metadata ops", cephtest.CheckCluster, func() {
 			Expect(o.Keys).To(Equal([]string{"bucket.instance"}), "lower_bound: the marker's own section comes first")
 			Expect(o.NextMarker).To(Equal("otp"))
 		}, SpecTimeout(listTimeout))
+		It("asks the store for 1000 at a time until it reports no more, without max-entries", func(sctx SpecContext) {
+			names, want := make([]string, 1000), []string{"admin", "carol", "leseb"}
+			for i := range names {
+				names[i] = fmt.Sprintf("u%03d", i)
+			}
+			pool, ns, _ := store.User(meta.UserID{ID: "u"})
+			atOnce(names, func(name string) { store.Site.Put(pool, ns, name, nil) })
+			listed := &metadataPages{MetadataStore: store}
+			env.Metadata = listed
+			o := &op.ListMetadata{Section: "user"}
+			Expect(runIn(sctx, o)).To(Succeed())
+			Expect(slices.Sorted(slices.Values(o.Keys))).To(Equal(append(want, names...)))
+			Expect(listed.pages).To(HaveLen(2))
+			marker := ""
+			for i, p := range listed.pages {
+				Expect(p.section).To(Equal("user"))
+				Expect(p.marker).To(Equal(marker), "call %d", i)
+				Expect(p.maxEntries).To(Equal(1000), "call %d", i)
+				marker = p.next
+			}
+		}, SpecTimeout(listTimeout))
+		It("stops when the request's context ends", func() {
+			canceled, cancel := context.WithCancel(ctx)
+			DeferCleanup(cancel)
+			listed := &metadataPages{MetadataStore: store, after: cancel}
+			env.Metadata = listed
+			// Two of the three users, so that the first listing, of one page, has more to tell.
+			Expect(runIn(canceled, &op.ListMetadata{Section: "user", Extended: true, MaxEntries: 2})).To(MatchError(context.Canceled))
+			Expect(listed.pages).To(HaveLen(1))
+		})
 	})
 
 	Describe("PutMetadata", func() {
@@ -365,6 +419,18 @@ var _ = Describe("admin metadata ops", cephtest.CheckCluster, func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(o.UpdateStatus()).To(Equal("applied"))
 		})
+		DescribeTable("answers NoSuchKey for a section it does not serve before it reads the body",
+			func(body string) {
+				asked := store.Site.Record()
+				o, err := put("kittens", "x", op.SyncByVersion, []byte(body))
+				Expect(err).To(MatchError(op.ErrNoSuchKey))
+				Expect(o.Applied).To(BeFalse())
+				Expect(o.OnDisk).To(Equal(meta.ObjVersion{}))
+				Expect(asked.Ops()).To(BeEmpty())
+			},
+			Entry("a document update-by-version would skip", `{"data":{}}`),
+			Entry("a body that is not JSON", `not json`),
+		)
 	})
 
 	Describe("RemoveMetadata", func() {
