@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -21,13 +23,14 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/tags"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // taggedDeletes is a bucket b whose key k holds what a spec writes, on the
 // RADOS store under the policy evaluator.
 type taggedDeletes struct {
-	c   *fakerados.Cluster
+	c   *site
 	s   *driver.Store
 	env *op.Env
 	rec *op.BucketRecord
@@ -38,12 +41,11 @@ type taggedDeletes struct {
 
 func newTaggedDeletes(ctx context.Context, rel denc.Release) *taggedDeletes {
 	GinkgoHelper()
-	d := &taggedDeletes{c: newPutCluster()}
+	d := &taggedDeletes{c: newPutSite(ctx)}
 	var err error
-	d.s, err = driver.Open(ctx, d.c, conf(map[string]string{"rgw_cache_enabled": "false"}), driver.Options{Release: &rel})
+	d.s, err = openOn(ctx, d.c, map[string]string{"rgw_cache_enabled": "false"}, driver.Options{Release: &rel})
 	Expect(err).NotTo(HaveOccurred())
 	driver.SetCondSleepForTest(d.s, func(context.Context, time.Duration) error { return nil })
-	DeferCleanup(d.s.Close)
 	DeferCleanup(func() { settle(d.s) })
 	d.env = d.s.Env()
 	d.env.Authz = authz.New(authz.DefaultConfig(rel))
@@ -227,14 +229,14 @@ var (
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L5528-L5541 at v20.2.4;
 // docs/differences.md, "A delete is checked with the tags of the version it
 // removes").
-var _ = Describe("a delete over the RADOS store under a policy naming a tag", func() {
+var _ = Describe("a delete over the RADOS store under a policy naming a tag", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
 		for _, multi := range []bool{false, true} {
 			name := "DeleteObject"
 			if multi {
 				name = "DeleteObjects"
 			}
-			Describe("on "+rel.String()+", through "+name, func() {
+			Describe("on "+rel.String()+", through "+name, cephtest.On(rel), func() {
 				var d *taggedDeletes
 				BeforeEach(func(ctx SpecContext) { d = newTaggedDeletes(ctx, rel) })
 
@@ -360,7 +362,7 @@ var _ = Describe("a delete over the RADOS store under a policy naming a tag", fu
 						Expect(d.stat(ctx, "").Key.Instance).To(Equal("v1"), "v1 stays current")
 					},
 					Entry("since they do not decode", func(head string) {
-						d.c.Object(testDataPool, "", head).Xattrs[tags.Attr] = []byte{0xff, '&'}
+						d.c.Edit(testDataPool, "", head, func(o *cephstate.Object) { o.Xattrs[tags.Attr] = []byte{0xff, '&'} })
 					}),
 					Entry("since its head's read fails", func(head string) {
 						reads := 0
@@ -492,6 +494,7 @@ var _ = Describe("a delete over the RADOS store under a policy naming a tag", fu
 								}
 								was := d.listed()
 								var writing atomic.Bool
+								writes := 0
 								write := func() {
 									if !writing.CompareAndSwap(false, true) {
 										return
@@ -499,6 +502,7 @@ var _ = Describe("a delete over the RADOS store under a policy naming a tag", fu
 									defer writing.Store(false)
 									if d.exists(ctx, removed) {
 										d.tag(ctx, removed, tagOpen)
+										writes++
 									}
 								}
 								index, head := indexShardOID(d.rec, "k"), d.rec.Info.Bucket.Marker+"_"+versionOfK(race.removed).OID()
@@ -512,7 +516,7 @@ var _ = Describe("a delete over the RADOS store under a policy naming a tag", fu
 										}
 									})
 								} else {
-									d.c.BeforeWrite(testDataPool, "", head, func(*fakerados.Object) {
+									d.c.BeforeWrite(testDataPool, "", head, func(*cephstate.Object) {
 										defer GinkgoRecover()
 										write()
 									})
@@ -521,6 +525,11 @@ var _ = Describe("a delete over the RADOS store under a policy naming a tag", fu
 								d.c.AfterWrite(rookIndexPool, "", index, nil)
 								d.c.BeforeWrite(testDataPool, "", head, nil)
 								Expect(err).To(MatchError(op.ErrSlowDown))
+								if race.versioned {
+									Expect(writes).To(Equal(8), "one after each removal's index change, and one after the link that undoes it")
+								} else {
+									Expect(writes).To(Equal(4), "one before each removal")
+								}
 								Expect(op.AsError(err).Status).To(Equal(http.StatusServiceUnavailable))
 								Expect(d.exists(ctx, removed)).To(BeTrue())
 								Expect(d.listed()).To(Equal(was))
