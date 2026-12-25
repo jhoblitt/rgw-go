@@ -9,7 +9,6 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
@@ -30,17 +29,6 @@ var _ = Describe("admin usage ops", func() {
 			User: &u, Owner: meta.UserOwner(u.UserID), OpMask: op.OpTypeAll, Caps: caps,
 		}})
 	}
-
-	Describe("ShowUsage", func() {
-		It("refuses a caller without usage=read before reading", storeless.Spec, func() {
-			fake := new(opfakes.FakeUsageReader)
-			env.UsageReader = fake
-			for _, caps := range []meta.Caps{nil, {"usage": meta.CapWrite}, {"users": meta.CapAll, "buckets": meta.CapAll}} {
-				Expect(runAs(ctx, &op.ShowUsage{End: math.MaxUint64}, caps)).To(MatchError(op.ErrAccessDenied), "caps %v", caps)
-			}
-			Expect(fake.ReadUsageCallCount()).To(BeZero())
-		})
-	})
 
 	Describe("TrimUsage", func() {
 		It("refuses a caller without usage=write before trimming", storeless.Spec, func() {

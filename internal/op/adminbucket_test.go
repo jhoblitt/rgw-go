@@ -1005,5 +1005,35 @@ var _ = Describe("admin bucket ops", cephtest.CheckCluster, func() {
 			Expect(err).To(MatchError(op.ErrUnknown))
 			Expect(err.Error()).NotTo(Or(ContainSubstring("test-user1"), ContainSubstring("rados")))
 		})
+		It("checks the caps before any lookup, so a refused caller learns nothing", func(ctx SpecContext) {
+			asked := store.Site.Record()
+			info := op.NewBucketInfo()
+			info.Bucket = "test"
+			list := op.NewBucketInfo()
+			link := op.NewLinkBucket()
+			link.UID, link.Bucket = uid("test-user1"), "test"
+			acctLink := op.NewLinkBucket()
+			acctLink.AccountID, acctLink.Bucket = acct, "test"
+			unlink := op.NewUnlinkBucket()
+			unlink.UID, unlink.Bucket = uid("admin"), "test"
+			rm := op.NewRemoveBucketAdmin()
+			rm.Bucket, rm.PurgeObjects = "test", true
+			q := op.NewSetBucketQuota()
+			q.UID, q.UIDGiven, q.Bucket, q.BucketGiven = uid("admin"), true, "test", true
+			q.Params.MaxObjects = new(int64(1))
+			pol := op.NewGetBucketPolicyAdmin()
+			pol.Bucket, pol.Object = "test", "k"
+			obj := op.NewRemoveObjectAdmin()
+			obj.Bucket, obj.Object = "test", "k"
+			for _, o := range []op.Op{info, list, link, acctLink, unlink, rm, q, pol, obj} {
+				Expect(runAs(ctx, o, meta.Caps{"users": meta.CapAll, "metadata": meta.CapAll})).To(MatchError(op.ErrAccessDenied), o.Name())
+				need := meta.CapWrite
+				if o.Name() == "get_bucket_info" || o.Name() == "get_policy" {
+					need = meta.CapRead
+				}
+				Expect(runAs(ctx, o, meta.Caps{"buckets": meta.CapAll &^ need})).To(MatchError(op.ErrAccessDenied), o.Name()+" with the other buckets bit")
+			}
+			Expect(asked.Ops()).To(BeEmpty())
+		})
 	})
 })

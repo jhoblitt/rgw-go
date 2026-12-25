@@ -929,4 +929,22 @@ var _ = Describe("admin user ops", cephtest.CheckCluster, func() {
 			Expect(run(ctx, d)).To(Succeed(), "once the bucket has its name again")
 		})
 	})
+
+	Describe("security", func() {
+		It("checks the caps before any user lookup, so a refused caller learns nothing", func(ctx SpecContext) {
+			asked := store.Site.Record()
+			noUsersCap := meta.Caps{"buckets": meta.CapAll, "user-info-without-keys": meta.CapWrite}
+			info := op.NewGetUserInfo()
+			info.UID = meta.UserID{ID: "admin"}
+			rm := op.NewRemoveUser()
+			rm.UID = meta.UserID{ID: "admin"}
+			md := modify("admin")
+			md.Email = new("x@example.com")
+			for _, o := range []op.Op{newCreate("admin", "a@b", "AKIA", "s"), md, info, rm, op.NewListUsers()} {
+				Expect(runAs(ctx, o, noUsersCap)).To(MatchError(op.ErrAccessDenied), o.Name())
+				Expect(runAs(ctx, o, meta.Caps{"users": meta.CapAll &^ needs(o)})).To(MatchError(op.ErrAccessDenied), o.Name()+" with the other users bit")
+			}
+			Expect(asked.Ops()).To(BeEmpty())
+		})
+	})
 })

@@ -42,22 +42,6 @@ var _ = Describe("admin user ops", func() {
 		return m
 	}
 	Describe("security", func() {
-		It("checks the caps before any user lookup, so a refused caller learns nothing", storeless.Spec, func(ctx SpecContext) {
-			users := new(opfakes.FakeUserStore)
-			env.Users = users
-			noUsersCap := meta.Caps{"buckets": meta.CapAll, "user-info-without-keys": meta.CapWrite}
-			info := op.NewGetUserInfo()
-			info.UID = meta.UserID{ID: "admin"}
-			rm := op.NewRemoveUser()
-			rm.UID = meta.UserID{ID: "admin"}
-			md := modify("admin")
-			md.Email = new("x@example.com")
-			for _, o := range []op.Op{newCreate("admin", "a@b", "AKIA", "s"), md, info, rm, op.NewListUsers()} {
-				Expect(runAs(ctx, o, noUsersCap)).To(MatchError(op.ErrAccessDenied), o.Name())
-				Expect(runAs(ctx, o, meta.Caps{"users": meta.CapAll &^ needs(o)})).To(MatchError(op.ErrAccessDenied), o.Name()+" with the other users bit")
-			}
-			Expect(users.Invocations()).To(BeEmpty())
-		})
 		// The driver takes keys and emails out of its own errors, so a spec on a
 		// cluster cannot see one of them get past the mask.
 		DescribeTable("masks a user store's error, which can name an access key or an email, down to its S3 error", storeless.Spec,
