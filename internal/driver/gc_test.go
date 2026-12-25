@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -25,15 +27,18 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("gc worker", func() {
+var _ = Describe("gc worker", cephtest.CheckCluster, func() {
 	// tag is the GC tag of the object queueTails overwrites: its tail_tag's
 	// bytes, NUL included.
 	const tag = "tx-put\x00"
 	var (
-		c     *fakerados.Cluster
+		c     *site
 		clock *fakeClock
 		s     *driver.Store
 		g     *driver.GCWorker
@@ -41,11 +46,10 @@ var _ = Describe("gc worker", func() {
 		kv    map[string]string
 		t0    time.Time
 	)
-	BeforeEach(func() {
-		t0 = time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)
+	BeforeEach(func(ctx SpecContext) {
+		t0 = time.Now().UTC() // the class adds a wait to the OSD's clock
 		clock = newFakeClock(t0)
-		c = newPutCluster()
-		c.SetClock(clock.Now)
+		c = newPutSite(ctx)
 		kv = map[string]string{"rgw_gc_max_objs": "4"}
 		rec = testBucket(putBucketID, 11)
 		seedShards(c, rec)
@@ -54,9 +58,9 @@ var _ = Describe("gc worker", func() {
 	// reopen opens s over c with the options kv, and g, its worker.
 	reopen := func(ctx context.Context) {
 		GinkgoHelper()
-		rel := denc.Squid
+		rel := cephlink.Release()
 		var err error
-		s, err = driver.Open(ctx, c, conf(kv), driver.Options{Release: &rel})
+		s, err = openOn(ctx, c, kv, driver.Options{Release: &rel})
 		Expect(err).NotTo(HaveOccurred())
 		driver.SetClock(s, clock.Now)
 		s.SetRandForTest(fixedRand(putPrefix))
@@ -83,7 +87,7 @@ var _ = Describe("gc worker", func() {
 		var out []rgwcls.GCObj
 		for _, oid := range oids {
 			c.Put(testDataPool, "", oid, []byte("tail"))
-			out = append(out, rgwcls.GCObj{Pool: testDataPool, Key: rgwcls.ObjKey{Name: oid}})
+			out = append(out, rgwcls.GCObj{Pool: c.Place(testDataPool, "").String(), Key: rgwcls.ObjKey{Name: oid}})
 		}
 		return out
 	}
@@ -92,7 +96,7 @@ var _ = Describe("gc worker", func() {
 	enqueue := func(ctx context.Context, shard, t string, ch []rgwcls.GCObj) {
 		GinkgoHelper()
 		gcWrite(ctx, shard, func(w *radosclient.WriteOp) {
-			gc.QueueEnqueue(w, 0, rgwcls.GCObjInfo{Tag: t, Chain: ch}, denc.Squid)
+			gc.QueueEnqueue(w, 0, rgwcls.GCObjInfo{Tag: t, Chain: ch}, cephlink.Release())
 		})
 	}
 	// queueTails writes a 10 MiB object under the tag tx-put and overwrites
@@ -148,7 +152,7 @@ var _ = Describe("gc worker", func() {
 		var mu sync.Mutex
 		var held [][]radosclient.Locker
 		for _, t := range tails {
-			c.BeforeWrite(testDataPool, "", t, func(*fakerados.Object) {
+			c.BeforeWrite(testDataPool, "", t, func(*cephstate.Object) {
 				mu.Lock()
 				held = append(held, c.Locks(gcPoolName, gcNS, shard, "gc_process"))
 				mu.Unlock()
@@ -163,6 +167,7 @@ var _ = Describe("gc worker", func() {
 		Expect(c.Writes(gcPoolName, gcNS, shard)).To(BeZero())
 
 		clock.Advance(2 * time.Hour)
+		fallDue(c, shard)
 		Expect(g.Process(ctx, true)).To(Succeed())
 		for _, t := range tails {
 			Expect(c.Object(testDataPool, "", t)).To(BeNil(), "the wildcard ref dropped, the object removed")
@@ -171,7 +176,8 @@ var _ = Describe("gc worker", func() {
 			Expect(execIn(w, 0, "put", refcount.DecodePutOp)).To(Equal(refcount.PutOp{Tag: tag, ImplicitRef: true}), "rgw_gc.cc:683-684")
 			Expect(w.Flags()).To(Equal(radosclient.OpFlagFullTry), "set_pool_full_try, rgw_gc.cc:677")
 		}
-		Expect(held).To(Equal([][]radosclient.Locker{{{Client: "client.4155"}}, {{Client: "client.4155"}}}), "gc_process held, cookie empty")
+		Expect(held).To(HaveLen(2))
+		Expect(held).To(HaveEach(ConsistOf(heldBy(c, ""))), "gc_process held, cookie empty")
 		Expect(c.Locks(gcPoolName, gcNS, shard, "gc_process")).To(BeEmpty(), "and released")
 		writes := c.WritesTo(gcPoolName, gcNS, shard)
 		Expect(writes).To(HaveLen(1))
@@ -193,6 +199,7 @@ var _ = Describe("gc worker", func() {
 		Expect(c.GCEntries(gcPoolName, gcNS, shard)).To(HaveLen(1))
 		tails := []string{tailOID(putPrefix, 1), tailOID(putPrefix, 2)}
 		clock.Advance(2 * time.Hour)
+		fallDue(c, shard)
 		Expect(g.Process(ctx, true)).To(Succeed())
 		for _, t := range tails {
 			Expect(c.Object(testDataPool, "", t)).To(BeNil())
@@ -205,7 +212,7 @@ var _ = Describe("gc worker", func() {
 		clock.Advance(time.Second)
 		pass, stop := context.WithCancel(ctx)
 		defer stop()
-		c.BeforeWrite(testDataPool, "", "c1", func(*fakerados.Object) { stop() })
+		c.BeforeWrite(testDataPool, "", "c1", func(*cephstate.Object) { stop() })
 		c.ResetCounters()
 		Expect(g.ProcessShardForTest(pass, 0, time.Hour, true)).To(Succeed())
 		Expect(c.GCEntries(gcPoolName, gcNS, "gc.0")).To(HaveLen(1), "drain_ios answers -EAGAIN going down, rgw_gc.cc:472-484 and :703-707")
@@ -222,8 +229,11 @@ var _ = Describe("gc worker", func() {
 
 	It("puts the tag the entry recorded, so a tail another object still references survives", func(ctx SpecContext) {
 		shard, tails := queueTails(ctx)
-		c.Object(testDataPool, "", tails[0]).Xattrs[refcount.XattrName] = encode(refcount.Refcount{Refs: map[string]bool{tag: true, "tx-copy\x00": true}})
+		c.Edit(testDataPool, "", tails[0], func(o *cephstate.Object) {
+			o.Xattrs[refcount.XattrName] = encode(refcount.Refcount{Refs: map[string]bool{tag: true, "tx-copy\x00": true}})
+		})
 		clock.Advance(2 * time.Hour)
+		fallDue(c, shard)
 		Expect(g.Process(ctx, true)).To(Succeed())
 		kept := c.Object(testDataPool, "", tails[0])
 		Expect(kept).NotTo(BeNil())
@@ -235,7 +245,7 @@ var _ = Describe("gc worker", func() {
 
 	It("removes queue entries by count, so an entry not yet due ahead of a due one goes uncollected, as in radosgw", func(ctx SpecContext) {
 		gcWrite(ctx, "gc.0", func(w *radosclient.WriteOp) {
-			gc.QueueEnqueue(w, 7200, rgwcls.GCObjInfo{Tag: "later", Chain: chain("t7")}, denc.Squid)
+			gc.QueueEnqueue(w, 7200, rgwcls.GCObjInfo{Tag: "later", Chain: chain("t7")}, cephlink.Release())
 		})
 		enqueue(ctx, "gc.0", "due", chain("t8"))
 		clock.Advance(time.Second)
@@ -252,13 +262,14 @@ var _ = Describe("gc worker", func() {
 
 		It("queues the tails due after the default wait, where radosgw's due time wraps into the past", func(ctx SpecContext) {
 			shard, tails := queueTails(ctx)
-			Expect(c.GCEntries(gcPoolName, gcNS, shard)[0].Time).To(Equal(t0.Add(2*time.Hour)),
+			Expect(c.GCEntries(gcPoolName, gcNS, shard)[0].Time).To(BeTemporally("~", t0.Add(2*time.Hour), time.Minute),
 				"radosgw sends 2^32-1 s, which encode(real_time)'s 32-bit seconds wrap to one second ago (docs/ceph-upstream-bugs.md)")
 			Expect(g.Process(ctx, true)).To(Succeed())
 			for _, t := range tails {
 				Expect(c.Object(testDataPool, "", t)).NotTo(BeNil(), "readers keep the tails until the wait is over")
 			}
 			clock.Advance(2 * time.Hour)
+			fallDue(c, shard)
 			Expect(g.Process(ctx, true)).To(Succeed())
 			for _, t := range tails {
 				Expect(c.Object(testDataPool, "", t)).To(BeNil())
@@ -266,22 +277,20 @@ var _ = Describe("gc worker", func() {
 		})
 	})
 
-	// t0Unix is the specs' t0, 2026-10-05T12:00:00Z, in Unix seconds.
-	const t0Unix = 1791201600
 	DescribeTable("saturates a wait reaching past 2106 a day short of it, where radosgw's due time wraps into the past",
 		func(ctx SpecContext, wait string) {
 			kv["rgw_gc_obj_min_wait"] = wait
 			reopen(ctx)
 			shard, tails := queueTails(ctx)
 			due := time.Unix(math.MaxUint32-24*60*60, 0).UTC()
-			Expect(c.GCEntries(gcPoolName, gcNS, shard)[0].Time).To(Equal(due), "docs/ceph-upstream-bugs.md")
+			Expect(c.GCEntries(gcPoolName, gcNS, shard)[0].Time).To(BeTemporally("~", due, time.Minute), "docs/ceph-upstream-bugs.md")
 			Expect(g.Process(ctx, true)).To(Succeed())
 			for _, t := range tails {
 				Expect(c.Object(testDataPool, "", t)).NotTo(BeNil())
 			}
 		},
 		Entry("MaxInt64", strconv.FormatInt(math.MaxInt64, 10)),
-		Entry("the first wait whose due time overflows 32 bits", strconv.FormatInt(1<<32-t0Unix, 10)),
+		Entry("the first wait whose due time overflows 32 bits", strconv.FormatInt(1<<32-time.Now().Unix(), 10)),
 	)
 
 	Describe("an omap-era shard", func() {
@@ -291,9 +300,9 @@ var _ = Describe("gc worker", func() {
 		seedOmap := func(ctx context.Context, t string, ch []rgwcls.GCObj) {
 			GinkgoHelper()
 			gcWrite(ctx, "gc.1", func(w *radosclient.WriteOp) {
-				rgwcls.GCSetEntry(w, 0, rgwcls.GCObjInfo{Tag: t, Chain: ch}, denc.Squid)
+				rgwcls.GCSetEntry(w, 0, rgwcls.GCObjInfo{Tag: t, Chain: ch}, cephlink.Release())
 			})
-			delete(c.Object(gcPoolName, gcNS, "gc.1").Xattrs, version.XattrName)
+			c.Edit(gcPoolName, gcNS, "gc.1", func(o *cephstate.Object) { delete(o.Xattrs, version.XattrName) })
 		}
 
 		It("processes it through gc_list and removes the tag once its objects are gone", func(ctx SpecContext) {
@@ -325,8 +334,7 @@ var _ = Describe("gc worker", func() {
 		})
 
 		It("keeps the tag of an object whose pool cannot be opened, freeing the rest", func(ctx SpecContext) {
-			c.FailPool("gone.data")
-			ch := append([]rgwcls.GCObj{{Pool: "gone.data", Key: rgwcls.ObjKey{Name: "lost"}}}, chain("t1")...)
+			ch := append([]rgwcls.GCObj{{Pool: cephsite.NoPool.Name, Key: rgwcls.ObjKey{Name: "lost"}}}, chain("t1")...)
 			seedOmap(ctx, "omap-tag", ch)
 			clock.Advance(time.Second)
 			Expect(g.Process(ctx, true)).To(Succeed())
@@ -338,12 +346,12 @@ var _ = Describe("gc worker", func() {
 			BeforeEach(func() { kv["rgw_gc_max_trim_chunk"] = "2" })
 
 			It("removes the freed tags two at a time during the pass, and the rest at the drain", func(ctx SpecContext) {
-				for i, t := range []string{"a", "b", "c"} {
+				for _, t := range []string{"a", "b", "c"} { // listed as they fell due
 					gcWrite(ctx, "gc.1", func(w *radosclient.WriteOp) {
-						rgwcls.GCSetEntry(w, uint32(i), rgwcls.GCObjInfo{Tag: t}, denc.Squid) //nolint:gosec // 0 to 2
+						rgwcls.GCSetEntry(w, 0, rgwcls.GCObjInfo{Tag: t}, cephlink.Release())
 					})
 				}
-				delete(c.Object(gcPoolName, gcNS, "gc.1").Xattrs, version.XattrName)
+				c.Edit(gcPoolName, gcNS, "gc.1", func(o *cephstate.Object) { delete(o.Xattrs, version.XattrName) })
 				clock.Advance(3 * time.Second)
 				c.ResetCounters()
 				Expect(g.Process(ctx, true)).To(Succeed())
@@ -384,7 +392,7 @@ var _ = Describe("gc worker", func() {
 
 	It("leaves a version 1 shard on its omap log while it holds an entry not yet due", func(ctx SpecContext) {
 		gcWrite(ctx, "gc.2", func(w *radosclient.WriteOp) {
-			rgwcls.GCSetEntry(w, 60, rgwcls.GCObjInfo{Tag: "later", Chain: chain("t4")}, denc.Squid)
+			rgwcls.GCSetEntry(w, 60, rgwcls.GCObjInfo{Tag: "later", Chain: chain("t4")}, cephlink.Release())
 		})
 		enqueue(ctx, "gc.2", "q", chain("t3"))
 		clock.Advance(time.Second)
@@ -401,7 +409,7 @@ var _ = Describe("gc worker", func() {
 		c.ResetCounters()
 		Expect(g.ProcessShardForTest(ctx, 3, time.Hour, true)).To(Succeed())
 		Expect(c.Reads(gcPoolName, gcNS, "gc.3")).To(BeZero(), "EBUSY: nothing listed (rgw_gc.cc:571-576)")
-		Expect(c.Locks(gcPoolName, gcNS, "gc.3", "gc_process")).To(Equal([]radosclient.Locker{{Client: "client.4155", Cookie: "other-cookie"}}))
+		Expect(c.Locks(gcPoolName, gcNS, "gc.3", "gc_process")).To(ConsistOf(heldBy(c, "other-cookie")))
 	})
 
 	It("refuses a pass with no time to hold the lock for, before taking it", func(ctx SpecContext) {
@@ -423,18 +431,18 @@ var _ = Describe("gc worker", func() {
 		var started atomic.Int32
 		gate := make(chan struct{})
 		for _, oid := range oids {
-			c.BeforeWrite(testDataPool, "", oid, func(*fakerados.Object) {
+			c.BeforeWrite(testDataPool, "", oid, func(*cephstate.Object) {
 				started.Add(1)
 				<-gate
 			})
 		}
 		done := make(chan error, 1)
 		go func() { done <- g.ProcessShardForTest(ctx, 0, time.Hour, true) }()
-		Eventually(started.Load).WithTimeout(5 * time.Second).WithPolling(time.Millisecond).Should(BeEquivalentTo(11))
+		Eventually(started.Load).WithTimeout(soon).WithPolling(time.Millisecond).Should(BeEquivalentTo(11))
 		Consistently(started.Load).WithTimeout(50*time.Millisecond).WithPolling(time.Millisecond).
 			Should(BeEquivalentTo(11), "ios.size() > max_aio, rgw_gc.cc:384")
 		close(gate)
-		Eventually(done).WithTimeout(5 * time.Second).Should(Receive(Succeed()))
+		Eventually(done).WithTimeout(soon).Should(Receive(Succeed()))
 		for _, oid := range oids {
 			Expect(c.Object(testDataPool, "", oid)).To(BeNil())
 		}
@@ -486,6 +494,7 @@ var _ = Describe("gc worker", func() {
 	It("does not remove a queue page whose puts failed, and retries it on the next pass", func(ctx SpecContext) {
 		shard, tails := queueTails(ctx)
 		clock.Advance(2 * time.Hour)
+		fallDue(c, shard)
 		c.FailNextWrite(testDataPool, "", tails[0], syscall.EIO)
 		c.ResetCounters()
 		Expect(g.Process(ctx, true)).To(Succeed())
@@ -500,7 +509,6 @@ var _ = Describe("gc worker", func() {
 	})
 
 	It("leaves a queue entry whose object's pool cannot be opened, where radosgw faults on one without a pool", func(ctx SpecContext) {
-		c.FailPool("")
 		enqueue(ctx, "gc.0", "nopool", []rgwcls.GCObj{{Key: rgwcls.ObjKey{Name: "x"}}})
 		clock.Advance(time.Second)
 		Expect(g.ProcessShardForTest(ctx, 0, time.Hour, true)).To(Succeed())
@@ -614,10 +622,10 @@ var _ = Describe("gc worker", func() {
 			DeferCleanup(driver.CaptureLog(logs))
 			done := make(chan error, 1)
 			go func() { done <- s.Run(runCtx) }()
-			Eventually(logs.String).WithTimeout(5 * time.Second).WithPolling(time.Millisecond).
+			Eventually(logs.String).WithTimeout(soon).WithPolling(time.Millisecond).
 				Should(ContainSubstring(`"msg":"worker started","worker":"gc"`))
 			cancel()
-			Eventually(done).WithTimeout(5 * time.Second).Should(Receive(Succeed()))
+			Eventually(done).WithTimeout(soon).Should(Receive(Succeed()))
 
 			kv["rgw_enable_gc_threads"] = "false"
 			reopen(ctx)
@@ -626,10 +634,10 @@ var _ = Describe("gc worker", func() {
 			bareCtx, bareCancel := context.WithCancel(ctx)
 			defer bareCancel()
 			go func() { done <- s.Run(bareCtx) }()
-			Eventually(bareLogs.String).WithTimeout(5 * time.Second).WithPolling(time.Millisecond).
+			Eventually(bareLogs.String).WithTimeout(soon).WithPolling(time.Millisecond).
 				Should(ContainSubstring(`"worker":"index-completions"`))
 			bareCancel()
-			Eventually(done).WithTimeout(5 * time.Second).Should(Receive(Succeed()))
+			Eventually(done).WithTimeout(soon).Should(Receive(Succeed()))
 			Expect(bareLogs.String()).NotTo(ContainSubstring(`"worker":"gc"`))
 		})
 	})
