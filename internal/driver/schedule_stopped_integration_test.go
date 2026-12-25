@@ -14,9 +14,13 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/jhoblitt/rgw-go/internal/cls/lock"
+	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/radosclient"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephsched"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
@@ -44,7 +48,8 @@ const (
 // completion of an upload of the key, E one of another upload, R a second
 // completion of the first upload and A its abort. A leading s has a second write
 // answered 503 before the pass, and a leading c has the write that gives way be
-// the completion.
+// the completion. A leading o has the null version be the key's only one, whose
+// removal takes the key's OLH too, and the gateway of the completion C die.
 var _ = Describe("a schedule of the requests for one key", cephtest.CheckCluster, func() {
 	for _, group := range []struct {
 		name string
@@ -56,6 +61,7 @@ var _ = Describe("a schedule of the requests for one key", cephtest.CheckCluster
 		{name: "beside a write whose gateway's clock is behind", arms: []string{"PX", "PXQ", "PXU", "PXN", "PXDQG"}},
 		{name: "beside a completion that gave way to it", arms: []string{"cP", "cPR", "cPA", "cPW", "cPD", "cPE", "cPRD", "cPAD", "cPQ"}},
 		{name: "beside a completion that lands meanwhile", arms: []string{"PC", "PCR", "PCA", "PCD", "PCW", "PCQ", "PCRD", "PCAD"}},
+		{name: "beside a completion that dies over the key's last removal", arms: []string{"oPC", "oPCQ", "oPCW", "oPCD", "oPCG"}},
 	} {
 		It("settles a removal that stopped after its prepare by a pass "+group.name, func() {
 			report := schedules("stopped, "+group.name, 150, func(l *schedLane, s *cephsched.Sched) cephsched.Outcome {
@@ -169,7 +175,7 @@ func (e *stopped) completesAgain(name string, u *schedUpload) *aside {
 		return err
 	})
 	a.again = u
-	a.When = func() bool { return u.done.Done }
+	a.When = func() bool { return u.done.Done || u.done.Dies != nil }
 	return a
 }
 
@@ -184,11 +190,30 @@ func (e *stopped) aborts(name string, u *schedUpload) *aside {
 func (e *stopped) ended() {
 	e.Rest()
 	for _, a := range e.asides {
-		if u := a.again; u != nil && a.Done && a.Err == nil && u.done.Err != nil {
+		u := a.again
+		if u == nil || !a.Done || a.Err != nil {
+			continue
+		}
+		if u.done.Err != nil || !u.done.Done {
 			u.done.Err, u.done.Ended = nil, a.Ended
 		}
 	}
 	e.settled()
+}
+
+// lapses has the lock of a completion that died run out: the OSD tells that by
+// its own clock and not by the schedule's.
+func (e *stopped) lapses(u *schedUpload) {
+	const name = "lock.RGWCompleteMultipart"
+	time.Sleep(20 * time.Minute)
+	free := denc.NewEncoder()
+	lock.Info{Type: lock.TypeExclusive}.Encode(free, cephlink.Release())
+	w := radosclient.NewWriteOp()
+	w.CmpXattr(name, radosclient.CmpNE, nil)
+	w.SetXattr(name, free.Bytes())
+	if err := e.write(schedExtra, e.metaOID(u.ID), w); err != nil && !errors.Is(err, radosclient.ErrCanceled) {
+		schedMust("having the lock run out", err)
+	}
 }
 
 // aged is past the age at which a pass takes a record up.
@@ -218,7 +243,11 @@ func stoppedRemoval(l *schedLane, s *cephsched.Sched, arms []string) cephsched.O
 	arm := arms[s.Rand.IntN(len(arms))]
 	e := &stopped{schedEnv: l.open(s, 2)}
 	e.suspended()
-	letters, gaveWay := strings.CutPrefix(arm, "c")
+	letters, only := strings.CutPrefix(arm, "o")
+	if only {
+		e.onlyNull()
+	}
+	letters, gaveWay := strings.CutPrefix(letters, "c")
 	letters, second := strings.CutPrefix(letters, "s")
 	var first *schedUpload
 	if gaveWay || strings.Contains(arm, "C") {
@@ -267,6 +296,12 @@ func stoppedRemoval(l *schedLane, s *cephsched.Sched, arms []string) cephsched.O
 		case 'N':
 			others = append(others, e.deletes(0, name, meta.NullInstance).Actor)
 		case 'C':
+			if only {
+				r := e.completes(1, name, first)
+				r.Dies = new(8 + s.Rand.IntN(60))
+				others = append(others, r.Actor)
+				continue
+			}
 			others = append(others, e.completes(0, name, first).Actor)
 		case 'E':
 			others = append(others, e.completes(0, name, other).Actor)
@@ -375,6 +410,9 @@ func (e *stopped) settles(arm string, found ...found) cephsched.Outcome {
 		if !e.listed(u) {
 			continue
 		}
+		if !u.done.Done {
+			e.lapses(u)
+		}
 		if e.Rand.IntN(2) == 0 {
 			e.completesAgain(fmt.Sprint("retry", i), u)
 			e.ended()
@@ -405,6 +443,13 @@ func (e *stopped) settles(arm string, found ...found) cephsched.Outcome {
 		e.rest(0)
 		st = e.state("v1")
 	}
+	if strings.HasPrefix(arm, "o") {
+		// A completion that died half way leaves its operation pending in the
+		// entry, data that is not listed, or a link not carried out. What mends
+		// those asks how old the operation is by the OSD's clock, which the
+		// schedule cannot move.
+		e.unjudged = []string{removalLeft, recordLeft, entryOther, listedNoData, storedNotListed, logLeft, keyServes}
+	}
 	out := e.judge(st, append(found, e.passFaults(st)...))
 	out.Line = arm + ": " + out.Line
 	return out
@@ -414,7 +459,10 @@ func (e *stopped) settles(arm string, found ...found) cephsched.Outcome {
 // can.
 func (e *stopped) stuck() (out verdict) {
 	for _, u := range e.uploads {
-		out.add(e.listed(u), uploadStuck, u.done.Name, "the upload of %s can be neither completed nor aborted", u.done.Name)
+		// The entry alone stays where the dead one has an operation pending in it
+		// (docs/differences.md, "A pending multipart upload's index entry").
+		gone := !u.done.Done && e.lane.site.Object(schedExtra, "", e.metaOID(u.ID)) == nil
+		out.add(e.listed(u) && !gone, uploadStuck, u.done.Name, "the upload of %s can be neither completed nor aborted", u.done.Name)
 	}
 	return out
 }
@@ -457,10 +505,7 @@ func (e *stopped) passFaults(st *keyState) (out verdict) {
 			// it is answered 503, and may be gone. So it may be, whatever its answer,
 			// once a link of it was refused and the next has not begun
 			// (docs/differences.md, "a write in flight on such a gateway").
-			old := held != nil && held.Who == e.behind && (e.request(held.Who).Err != nil ||
-				slices.ContainsFunc(e.Taken(), func(st cephsched.Step) bool {
-					return st.Who == held.Who && st.At < h.At && st.Refused != "" && cephsched.Sends(cephtap.Calls("bucket_link_olh"))(st)
-				}))
+			old := held != nil && held.Who == e.behind && (e.request(held.Who).Err != nil || e.betweenLinks(held.Who, h.At))
 			out.add(e.passed(h.Who) && held != nil && !since && !old, laterTaken, h.Who, "%s took the data of %s, over which no removal was logged", h.Who, held.who())
 			held = nil
 		}
@@ -474,6 +519,22 @@ func (e *stopped) passFaults(st *keyState) (out verdict) {
 		out.add(!landed && !moved, neverLanded, r.Name, "%s was answered 200, and neither its data nor another's change came to the head", r.Name)
 	}
 	return out
+}
+
+// betweenLinks reports whether the last thing that came of who's links before the
+// step before is that one was refused: who has put no pending attribute on the
+// head for another.
+func (e *stopped) betweenLinks(who string, before int) bool {
+	refused := 0
+	for _, st := range e.Taken() {
+		if st.Who == who && st.At < before && st.Refused != "" && cephsched.Sends(cephtap.Calls("bucket_link_olh"))(st) {
+			refused = st.At
+		}
+	}
+	return refused > 0 && !slices.ContainsFunc(e.headSteps(), func(h headStep) bool {
+		return h.Who == who && h.At > refused && h.At < before &&
+			slices.ContainsFunc(h.sets, func(name string) bool { return strings.HasPrefix(name, meta.AttrOLHPendingPrefix) })
+	})
 }
 
 // passed reports whether who is a pass over the bucket's record.

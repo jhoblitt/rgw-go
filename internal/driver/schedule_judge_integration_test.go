@@ -361,11 +361,12 @@ const nullData = ""
 
 // found is a fault, with what it is about: a version by its instance, a tail by
 // its name or a request by its own. An empty one is of a read that gave an object
-// without data.
+// without data, and extra is how many entries the shard counts beyond those it has.
 type found struct {
 	cephsched.Fault
 	about string
 	empty bool
+	extra int64
 }
 
 type verdict []found
@@ -468,8 +469,13 @@ func (st *keyState) entryFaults(out *verdict) {
 		counted.NumEntries += s.NumEntries
 		counted.TotalSize += s.TotalSize
 	}
-	out.add(counted.NumEntries != objects || counted.TotalSize != size, stats, "",
-		"the shard counts %d objects of %d bytes, and has %d of %d", counted.NumEntries, counted.TotalSize, objects, size)
+	if counted.NumEntries != objects || counted.TotalSize != size {
+		*out = append(*out, found{
+			Kind:  stats,
+			What:  fmt.Sprintf("the shard counts %d objects of %d bytes, and has %d of %d", counted.NumEntries, counted.TotalSize, objects, size),
+			extra: int64(counted.NumEntries) - int64(objects), //nolint:gosec // a handful of entries
+		})
+	}
 }
 
 // olhFaults compares the key's OLH, on its head and in the index, with each
@@ -622,13 +628,13 @@ func (e *schedEnv) answerFaults(st *keyState) (out verdict) {
 		}
 		switch {
 		case r.stores != "" && r != holds:
-			out.add(holds != nil && holds.Ended < r.Began, writeLost, r.Name, "%s was answered 200, and the key holds what %s stored before it began", r.Name, holds.name())
+			out.add(holds != nil && holds.Done && holds.Ended < r.Began, writeLost, r.Name, "%s was answered 200, and the key holds what %s stored before it began", r.Name, holds.name())
 			out.add(holds == nil && !removed(r), writeLost, r.Name, "%s was answered 200, and the key holds nothing", r.Name)
 		case r.stores != "":
 			out.add(!removed(r) && (current == nil || current.Key.Instance != "" || current.Flags&rgwcls.FlagDeleteMarker != 0), writeHidden, r.Name,
 				"%s was answered 200 and is stored, and is not what the listing calls current", r.Name)
 		case r.removes:
-			out.add(holds != nil && holds.Ended < r.Began, deleteKept, r.Name, "%s was answered 204, and the key holds what %s stored before it began", r.Name, holds.name())
+			out.add(holds != nil && holds.Done && holds.Ended < r.Began, deleteKept, r.Name, "%s was answered 204, and the key holds what %s stored before it began", r.Name, holds.name())
 			out.add(r.marks && r.Err == nil && !changed(r) && (current == nil || current.Flags&rgwcls.FlagDeleteMarker == 0), noMarker, r.Name, "%s was answered 204, and no delete marker is current", r.Name)
 		}
 	}

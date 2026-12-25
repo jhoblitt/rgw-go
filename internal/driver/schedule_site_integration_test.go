@@ -259,6 +259,11 @@ func (e *schedEnv) write(pool, oid string, w *radosclient.WriteOp) error {
 // on matches the operations on an object of the site's.
 func (e *schedEnv) on(pool, oid string) cephtap.Match { return e.lane.site.At(pool, "", oid) }
 
+// metaOID is the meta object of the upload of k of that id.
+func (e *schedEnv) metaOID(id string) string {
+	return e.rec.Info.Bucket.Marker + "__multipart_k." + id + ".meta"
+}
+
 func schedKey(instance string) meta.ObjKey { return meta.ObjKey{Name: "k", Instance: instance} }
 
 // headOID is the head of k's version, that of "" the key's OLH, which holds the
