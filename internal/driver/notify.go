@@ -216,7 +216,8 @@ func (n *notifier) hold(ctx context.Context, i int, oid string, w radosclient.Wa
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/services/svc_notify.cc#L343-L365 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_notify.cc#L330-L352 at v20.2.4).
 // onEnabled runs under the lock, as _set_enabled runs under watchers_lock,
-// so two watches changing at once cannot reorder the calls.
+// so two watches changing at once cannot reorder the calls. What is logged has
+// taken effect.
 func (n *notifier) setUp(ctx context.Context, i int, up bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -228,11 +229,11 @@ func (n *notifier) setUp(ctx context.Context, i int, up bool) {
 	}
 	switch after := len(n.up) == len(n.oids); {
 	case after && !before:
-		slog.InfoContext(ctx, "all control watches registered", slog.Int("watches", len(n.oids)))
 		n.onEnabled(true)
+		slog.InfoContext(ctx, "all control watches registered", slog.Int("watches", len(n.oids)))
 	case before && !after:
-		slog.InfoContext(ctx, "a control watch is no longer registered", slog.Int("watches", len(n.oids)))
 		n.onEnabled(false)
+		slog.InfoContext(ctx, "a control watch is no longer registered", slog.Int("watches", len(n.oids)))
 	}
 }
 
