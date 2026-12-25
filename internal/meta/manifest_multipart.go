@@ -1,9 +1,12 @@
 package meta
 
 import (
+	"bytes"
 	"cmp"
 	"errors"
 	"maps"
+
+	"github.com/jhoblitt/rgw-go/internal/denc"
 )
 
 // ErrExplicitManifest is Append's refusal of an explicit manifest, or of a
@@ -50,22 +53,27 @@ func (m Manifest) StripeObj(part uint32, stripe uint64) Obj {
 // Append is RGWObjManifest::append for rule-based manifests
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_obj_manifest.cc#L44-L132 at v19.2.6
 // and v20.2.4), which RadosMultipartUpload::complete calls for each part in
-// turn. A manifest without rules adopts the part whole. Otherwise each of
-// the part's rules, in order, is absorbed into m's last rule while its part
-// size, stripe size and prefix match and its part number is the one m's
-// last rule reaches next. At the first that is not, it and the rest are
-// added shifted by m's size; where its size or prefix differed, they all
+// turn. A manifest without rules adopts the part whole, but for the head's
+// placement rule, which stays m's: RGWObjManifest's operator= leaves it out
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_obj_manifest.h#L229-L243 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_obj_manifest.h#L229-L243 at v20.2.4).
+// Otherwise each of the part's rules, in order, is absorbed into m's last rule
+// while its part size, stripe size and prefix match and its part number is the
+// one m's last rule reaches next. At the first that is not, it and the rest
+// are added shifted by m's size; where its size or prefix differed, they all
 // take its prefix as their override when that is not m's. A rule without a
 // part size is given the rest of its manifest when it is compared, and m's
 // last rule keeps it. m's size then grows by the part's. Append fails with
-// ErrExplicitManifest, leaving m unchanged, where radosgw would convert
-// both manifests to explicit ones.
+// ErrExplicitManifest, leaving m unchanged, where radosgw would convert both
+// manifests to explicit ones.
 func (m *Manifest) Append(part Manifest) error {
 	if m.ExplicitObjs || part.ExplicitObjs {
 		return ErrExplicitManifest
 	}
 	if len(m.Rules) == 0 {
+		rule := m.HeadPlacementRule
 		*m = part
+		m.HeadPlacementRule = rule
 		m.Objs = maps.Clone(part.Objs)
 		m.Rules = maps.Clone(part.Rules)
 		return nil
@@ -113,6 +121,18 @@ func (m *Manifest) Append(part Manifest) error {
 	}
 	m.ObjSize += part.ObjSize
 	return nil
+}
+
+// SameParts reports whether m and o, manifests of completed uploads, name the
+// same data: every field but the head's placement rule is the same. That rule
+// places the head's data, of which such an object has none, and it is empty in
+// what Append makes and set in what rgw-go stored before Append left it out.
+func (m Manifest) SameParts(o Manifest) bool {
+	m.HeadPlacementRule, o.HeadPlacementRule = PlacementRule{}, PlacementRule{}
+	a, b := denc.NewEncoder(), denc.NewEncoder()
+	m.Encode(a, denc.Tentacle)
+	o.Encode(b, denc.Tentacle)
+	return bytes.Equal(a.Bytes(), b.Bytes())
 }
 
 // appendRules is RGWObjManifest::append_rules: the rules at keys, shifted by

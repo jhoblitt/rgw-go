@@ -468,7 +468,7 @@ func (s *Store) completeLocked(ctx context.Context, up *op.Upload, hold *complet
 	hw := &headWrite{
 		rec: rec, key: key, tag: tag, manifest: &a.manifest, attrs: attrs, mtime: s.now(), create: true, modifyTail: true,
 		completeMultipart: true, size: a.size, accountedSize: a.accounted, ifMatch: up.IfMatch, ifNoneMatch: up.IfNoneMatch,
-		olhEpoch: new(uint64(0)), hold: hold,
+		olhEpoch: new(uint64(0)), hold: hold, uploadPrefixes: uploadPrefixes(key.Name, up.ID, reg.all()),
 	}
 	hr, err := s.writeMeta(ctx, hw, s.newIndexOp(rec, key, tag))
 	if err != nil {

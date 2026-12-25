@@ -252,7 +252,7 @@ var _ = Describe("PutPart", func() {
 		Expect(stored.Manifest.ObjSize).To(BeEquivalentTo(9 << 20))
 		Expect(stored.Manifest.HeadSize).To(BeZero())
 		Expect(stored.Manifest.Obj.Key).To(Equal(key), "the manifest's head is the UPLOAD key")
-		Expect(stored.Manifest.HeadPlacementRule).To(Equal(rec.Info.PlacementRule))
+		Expect(stored.Manifest.HeadPlacementRule).To(BeZero(), "as radosgw's operator= leaves it")
 		Expect(stored.Compression.Type).To(Equal("none"))
 		Expect(stored.PastPrefixes).To(BeEmpty())
 		v := version.DecodeObjVersion(denc.NewDecoder(c.Object(extraPoolName, "", metaObj).Xattrs[version.XattrName]))

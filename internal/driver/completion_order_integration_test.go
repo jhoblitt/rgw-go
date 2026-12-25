@@ -287,6 +287,7 @@ var _ = Describe("a write of a key that other requests race for, on a cluster", 
 		var (
 			one    *driver.Store
 			others atomic.Bool // the other writes run
+			landed atomic.Bool // the completion's head is written
 			mu     sync.Mutex
 			steps  []string // of the completion, in the order they reach the cluster
 		)
@@ -316,6 +317,7 @@ var _ = Describe("a write of a key that other requests race for, on a cluster", 
 					v, werr := send()
 					if werr == nil {
 						did("writes its head")
+						landed.Store(true)
 					}
 					return v, werr
 				}
@@ -326,6 +328,9 @@ var _ = Describe("a write of a key that other requests race for, on a cluster", 
 					return
 				}
 				did("asks for its lock")
+				if !landed.Load() {
+					return // before it writes over the old object
+				}
 				others.Store(true)
 				defer others.Store(false)
 				put(ctx, one, "loser", "a loser")
@@ -334,7 +339,7 @@ var _ = Describe("a write of a key that other requests race for, on a cluster", 
 		})
 		Expect(one.Complete(ctx, up, []op.CompletePart{{Number: 1, ETag: part.ETag}})).Error().NotTo(HaveOccurred())
 		settle(one)
-		Expect(steps).To(Equal([]string{"writes its head", "asks for its lock", "queues the old tail", "completes its index entry"}))
+		Expect(steps).To(Equal([]string{"asks for its lock", "writes its head", "asks for its lock", "queues the old tail", "completes its index entry"}))
 		isListed(ctx, body)
 	})
 })

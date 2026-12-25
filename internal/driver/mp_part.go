@@ -253,9 +253,15 @@ func (s *Store) registerPart(ctx context.Context, rec *op.BucketRecord, key meta
 		s.discardPart(ctx, rec, key, pl, pr.tw, false)
 		return time.Time{}, err
 	}
+	// radosgw assigns the manifest to its record, and RGWObjManifest's operator=
+	// leaves the head's placement rule out
+	// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_putobj_processor.cc#L549,
+	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_putobj_processor.cc#L588).
+	recorded := pr.m
+	recorded.HeadPlacementRule = meta.PlacementRule{}
 	info := meta.UploadPartInfo{
 		Num: n, Size: pr.size, AccountedSize: pr.accounted, ETag: pr.etag, Modified: s.now(),
-		Manifest: pr.m, Compression: cs, Cksum: recordCksum,
+		Manifest: recorded, Compression: cs, Cksum: recordCksum,
 	}
 	w := radosclient.NewWriteOp()
 	w.AssertExists()
