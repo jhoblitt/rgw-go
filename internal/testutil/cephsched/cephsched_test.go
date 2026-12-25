@@ -138,6 +138,19 @@ var _ = Describe("Run", func() {
 		Expect(rep.Err()).NotTo(HaveOccurred())
 	})
 
+	It("runs one request up to where it dies, and no further", func() {
+		rep := run(cephsched.Config{Seeds: 1}, func(s *cephsched.Sched) cephsched.Outcome {
+			var done []string
+			dies := paused(s, "dies", 5, &done)
+			dies.Dies = new(3)
+			Expect(s.Until(dies, func(cephsched.Step) bool { return false })).To(BeFalse())
+			Expect(done).To(Equal([]string{"dies0", "dies1"}))
+			Expect(dies.Done).To(BeFalse())
+			return line(done)
+		})
+		Expect(rep.Err()).NotTo(HaveOccurred())
+	})
+
 	It("lets the clock run for a request that waits for a time, and ends the wait of one whose context ends", func() {
 		rep := run(cephsched.Config{Seeds: 1}, func(s *cephsched.Sched) cephsched.Outcome {
 			var slept time.Duration

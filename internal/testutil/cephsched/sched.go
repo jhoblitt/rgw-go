@@ -374,11 +374,11 @@ func (s *Sched) Let(a *Actor) bool {
 }
 
 // Until runs a, with what is no actor's, up to a step that at takes, and
-// reports whether a came to one before it answered.
+// reports whether a came to one before it answered or died.
 func (s *Sched) Until(a *Actor, at func(Step) bool) bool {
 	for idle := time.Duration(0); ; {
 		s.quiet()
-		if a.Done {
+		if a.Done || a.dead() {
 			return false
 		}
 		who, by := s.choices()
