@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -7,7 +9,7 @@ import (
 	"maps"
 	"runtime"
 	"strings"
-	"syscall"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -19,27 +21,19 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// docOf is e's Doc as the document type T.
-func docOf[T any](e op.MetadataEntry) T {
-	GinkgoHelper()
-	d, ok := e.Doc.(T)
-	if !ok {
-		Fail(fmt.Sprintf("the entry's document is %T", e.Doc))
-	}
-	return d
-}
-
-var _ = Describe("MetadataStore", func() {
+var _ = Describe("MetadataStore", cephtest.CheckCluster, func() {
 	const (
 		zgID      = "zg-ceph-objectstore"
 		indexPool = "ceph-objectstore.rgw.buckets.index"
 		acctID    = "RGW00000000000000001"
 	)
 	var (
-		c          *fakerados.Cluster
+		c          *site
 		s          *driver.Store
 		alice, bob meta.UserID
 		plain      *op.BucketRecord
@@ -87,7 +81,7 @@ var _ = Describe("MetadataStore", func() {
 	// race makes the next write of the domain-root object oid meet a
 	// version another writer stored after the put read it.
 	race := func(ns, oid string) {
-		c.BeforeWrite(rookMetaPool, ns, oid, func(o *fakerados.Object) {
+		c.BeforeWrite(rookMetaPool, ns, oid, func(o *cephstate.Object) {
 			c.BeforeWrite(rookMetaPool, ns, oid, nil)
 			if o != nil {
 				e := denc.NewEncoder()
@@ -106,10 +100,9 @@ var _ = Describe("MetadataStore", func() {
 		return true
 	}
 	BeforeEach(func(ctx SpecContext) {
-		c = newIndexCluster()
-		st, err := driver.Open(ctx, c, conf(map[string]string{"rgw_cache_enabled": "false"}), driver.Options{})
+		c = newIndexSite(ctx)
+		st, err := openOn(ctx, c, map[string]string{"rgw_cache_enabled": "false"}, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(st.Close)
 		s = st
 		alice, bob = meta.UserID{ID: "alice"}, meta.UserID{ID: "bob"}
 		putUser(ctx, alice)
@@ -279,7 +272,7 @@ var _ = Describe("MetadataStore", func() {
 		u.UserID, u.DisplayName = meta.UserID{ID: "carol"}, "Carol"
 		data, err := json.Marshal(meta.UserCompleteInfo{Info: u})
 		Expect(err).NotTo(HaveOccurred())
-		c.BeforeWrite(rookMetaPool, "users.uid", "carol", func(*fakerados.Object) {
+		c.BeforeWrite(rookMetaPool, "users.uid", "carol", func(*cephstate.Object) {
 			c.BeforeWrite(rookMetaPool, "users.uid", "carol", nil)
 			c.Put(rookMetaPool, "users.uid", "carol", []byte("the racer's"))
 		})
@@ -561,7 +554,7 @@ var _ = Describe("MetadataStore", func() {
 			Expect(driver.RemoveEntryPoint(s, ctx, "", "plain", plain.EPVersion)).To(Succeed())
 			data, err := json.Marshal(ep)
 			Expect(err).NotTo(HaveOccurred())
-			c.BeforeWrite(rookMetaPool, rookRoot, "plain", func(*fakerados.Object) {
+			c.BeforeWrite(rookMetaPool, rookRoot, "plain", func(*cephstate.Object) {
 				c.BeforeWrite(rookMetaPool, rookRoot, "plain", nil)
 				c.Put(rookMetaPool, rookRoot, "plain", []byte("the racer's"))
 			})
@@ -652,7 +645,7 @@ var _ = Describe("MetadataStore", func() {
 		}
 
 		It("gives one of two new instances naming one id under two names the id", func(ctx SpecContext) {
-			c.BeforeWrite(rookMetaPool, claims, id, func(*fakerados.Object) {
+			c.BeforeWrite(rookMetaPool, claims, id, func(*cephstate.Object) {
 				c.BeforeWrite(rookMetaPool, claims, id, nil)
 				Expect(putInst(ctx, "b", fresh("b", bob))).To(Succeed(), "the second put, between the first's scan and its claim")
 			})
@@ -672,7 +665,7 @@ var _ = Describe("MetadataStore", func() {
 
 		It("refuses an entry point put an instance put changes the owner under, between its check and its write", func(ctx SpecContext) {
 			Expect(putInst(ctx, "fresh", fresh("fresh", alice))).To(Succeed())
-			c.BeforeWrite(rookMetaPool, claims, id, func(*fakerados.Object) {
+			c.BeforeWrite(rookMetaPool, claims, id, func(*cephstate.Object) {
 				c.BeforeWrite(rookMetaPool, claims, id, nil)
 				Expect(putInst(ctx, "fresh", owned(ctx, bob))).To(Succeed(), "no entry point names the instance yet")
 			})
@@ -685,7 +678,7 @@ var _ = Describe("MetadataStore", func() {
 		It("refuses an instance put changing the owner that an entry point put lands under, between its check and its write", func(ctx SpecContext) {
 			Expect(putInst(ctx, "fresh", fresh("fresh", alice))).To(Succeed())
 			doc := owned(ctx, bob)
-			c.BeforeWrite(rookMetaPool, claims, id, func(*fakerados.Object) {
+			c.BeforeWrite(rookMetaPool, claims, id, func(*cephstate.Object) {
 				c.BeforeWrite(rookMetaPool, claims, id, nil)
 				Expect(putEP(ctx, alice)).To(Succeed())
 			})
@@ -697,7 +690,7 @@ var _ = Describe("MetadataStore", func() {
 		It("refuses an entry point put landing between an instance put's claim and its write", func(ctx SpecContext) {
 			Expect(putInst(ctx, "fresh", fresh("fresh", alice))).To(Succeed())
 			doc := owned(ctx, bob)
-			c.BeforeWrite(rookMetaPool, rookRoot, instOid, func(*fakerados.Object) {
+			c.BeforeWrite(rookMetaPool, rookRoot, instOid, func(*cephstate.Object) {
 				c.BeforeWrite(rookMetaPool, rookRoot, instOid, nil)
 				Expect(putEP(ctx, alice)).To(MatchError(op.ErrConcurrentModification), "the claim names bob as the owner being written")
 			})
@@ -735,7 +728,7 @@ var _ = Describe("MetadataStore", func() {
 			}{&info})).To(Succeed())
 			Expect(driver.WriteInstance(s, ctx, info, true, meta.ObjVersion{Ver: 1, Tag: "r"})).To(Succeed(), "an instance without a claim, as radosgw writes one")
 			doc := owned(ctx, bob)
-			c.BeforeWrite(rookMetaPool, claims, id, func(*fakerados.Object) {
+			c.BeforeWrite(rookMetaPool, claims, id, func(*cephstate.Object) {
 				c.BeforeWrite(rookMetaPool, claims, id, nil)
 				Expect(putInst(ctx, "fresh", doc)).To(Succeed())
 			})
@@ -799,7 +792,7 @@ var _ = Describe("MetadataStore", func() {
 		It("moves a renamed bucket's claim to its new name before the rename writes there", func(ctx SpecContext) {
 			Expect(reput(ctx, "bucket", "plain")).To(Succeed(), "the put claims the id for plain")
 			var atWrite map[string]string
-			c.BeforeWrite(rookMetaPool, rookRoot, "moved", func(*fakerados.Object) {
+			c.BeforeWrite(rookMetaPool, rookRoot, "moved", func(*cephstate.Object) {
 				c.BeforeWrite(rookMetaPool, rookRoot, "moved", nil)
 				atWrite = claimOf()
 			})
@@ -897,9 +890,8 @@ var _ = Describe("MetadataStore", func() {
 		}
 		openAt := func(ctx context.Context, rel denc.Release) {
 			GinkgoHelper()
-			st, err := driver.Open(ctx, c, conf(map[string]string{"rgw_cache_enabled": "false"}), driver.Options{Release: &rel})
+			st, err := openOn(ctx, c, map[string]string{"rgw_cache_enabled": "false"}, driver.Options{Release: &rel})
 			Expect(err).NotTo(HaveOccurred())
-			DeferCleanup(st.Close)
 			s = st
 		}
 
@@ -1000,17 +992,25 @@ var _ = Describe("MetadataStore", func() {
 				return after.TotalAlloc - before.TotalAlloc
 			}
 
+			// putWithoutIndex puts doc under key with every write of an index
+			// shard refused. The put stores the instance before it makes the
+			// index, so its count is seen without 65,000 objects.
+			putWithoutIndex := func(ctx context.Context, key string, doc json.RawMessage, opts op.PutMetadataOptions) {
+				GinkgoHelper()
+				c.On(cephtap.Writes, cephtap.Calls("bucket_init_index")).Every().Refuse(cephtap.EIO)
+				Expect(s.Put(ctx, "bucket.instance", key, op.MetadataEntry{Data: doc}, opts)).
+					To(MatchError(ContainSubstring("initializing index shard")), "the count accepted, and the instance stored")
+			}
 			DescribeTable("stores a count of 65521, the most a key hashes to",
 				func(ctx SpecContext, rel denc.Release) {
 					openAt(ctx, rel)
-					Expect(s.Put(ctx, "bucket.instance", "fresh:z.1.9", op.MetadataEntry{Data: doc(65521)}, op.PutMetadataOptions{})).To(Succeed())
+					putWithoutIndex(ctx, "fresh:z.1.9", doc(65521), op.PutMetadataOptions{})
 					got, err := s.GetBucketInstance(ctx, meta.BucketID{Name: "fresh", ID: "z.1.9"})
 					Expect(err).NotTo(HaveOccurred())
 					Expect(got.Info.Layout.Current.Layout.Normal.NumShards).To(Equal(uint32(65521)), "meta.ShardsMax, rgw_shards_max()")
-					Expect(shardsExist(&got.Info)).To(BeTrue())
 				},
-				Entry("on Squid", denc.Squid),
-				Entry("on Tentacle", denc.Tentacle),
+				Entry("on Squid", cephtest.On(denc.Squid), denc.Squid),
+				Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 			)
 
 			// The 4294967295 entries are refused before shardOIDs runs. With
@@ -1027,10 +1027,10 @@ var _ = Describe("MetadataStore", func() {
 					_, err := s.GetBucketInstance(ctx, meta.BucketID{Name: "fresh", ID: "z.1.9"})
 					Expect(err).To(MatchError(op.ErrNoSuchBucket))
 				},
-				Entry("on Squid, one shard past the bound", denc.Squid, uint32(65522)),
-				Entry("on Squid, every 32-bit count", denc.Squid, uint32(4294967295)),
-				Entry("on Tentacle, one shard past the bound", denc.Tentacle, uint32(65522)),
-				Entry("on Tentacle, every 32-bit count", denc.Tentacle, uint32(4294967295)),
+				Entry("on Squid, one shard past the bound", cephtest.On(denc.Squid), denc.Squid, uint32(65522)),
+				Entry("on Squid, every 32-bit count", cephtest.On(denc.Squid), denc.Squid, uint32(4294967295)),
+				Entry("on Tentacle, one shard past the bound", cephtest.On(denc.Tentacle), denc.Tentacle, uint32(65522)),
+				Entry("on Tentacle, every 32-bit count", cephtest.On(denc.Tentacle), denc.Tentacle, uint32(4294967295)),
 			)
 
 			DescribeTable("refuses a count of 2000000 before the index allocates a name for every shard",
@@ -1047,8 +1047,8 @@ var _ = Describe("MetadataStore", func() {
 						"the put allocated %d bytes; shardOIDs' slice of %d names alone is %d", used, shards, shards*16)
 					Expect(written()).To(BeEmpty())
 				},
-				Entry("on Squid", denc.Squid),
-				Entry("on Tentacle", denc.Tentacle),
+				Entry("on Squid", cephtest.On(denc.Squid), denc.Squid),
+				Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 			)
 
 			DescribeTable("leaves a stored instance's larger count alone, as radosgw stored it",
@@ -1060,14 +1060,14 @@ var _ = Describe("MetadataStore", func() {
 					rec.Info.Layout.Logs = []meta.LogLayoutGen{meta.LogLayoutFromIndex(0, rec.Info.Layout.Current)}
 					Expect(s.PutBucketInfo(ctx, &rec)).To(Succeed())
 					data, v := instDoc(ctx, key, func(bi *meta.BucketCompleteInfo) { bi.Info.RequesterPays = true })
-					Expect(s.Put(ctx, "bucket.instance", key, op.MetadataEntry{Data: data}, op.PutMetadataOptions{IfVersion: &v})).To(Succeed())
+					putWithoutIndex(ctx, key, data, op.PutMetadataOptions{IfVersion: &v})
 					got, err := s.GetBucketInstance(ctx, plain.Info.Bucket)
 					Expect(err).NotTo(HaveOccurred())
 					Expect(got.Info.RequesterPays).To(BeTrue(), "the put lands")
 					Expect(got.Info.Layout.Current.Layout.Normal.NumShards).To(Equal(uint32(65522)), "the bound reaches a new instance alone")
 				},
-				Entry("on Squid", denc.Squid),
-				Entry("on Tentacle", denc.Tentacle),
+				Entry("on Squid", cephtest.On(denc.Squid), denc.Squid),
+				Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 			)
 		})
 
@@ -1115,7 +1115,7 @@ var _ = Describe("MetadataStore", func() {
 		It("creates an instance exclusively, so a create racing it wins", func(ctx SpecContext) {
 			data, err := json.Marshal(meta.BucketCompleteInfo{Info: freshInfo("fresh", "z.1.9")})
 			Expect(err).NotTo(HaveOccurred())
-			c.BeforeWrite(rookMetaPool, rookRoot, ".bucket.meta.fresh:z.1.9", func(*fakerados.Object) {
+			c.BeforeWrite(rookMetaPool, rookRoot, ".bucket.meta.fresh:z.1.9", func(*cephstate.Object) {
 				c.BeforeWrite(rookMetaPool, rookRoot, ".bucket.meta.fresh:z.1.9", nil)
 				c.Put(rookMetaPool, rookRoot, ".bucket.meta.fresh:z.1.9", []byte("the racer's"))
 			})
@@ -1204,8 +1204,8 @@ var _ = Describe("MetadataStore", func() {
 					Expect(s.Put(ctx, "bucket.instance", key, op.MetadataEntry{Data: data}, op.PutMetadataOptions{IfVersion: &v})).To(Succeed())
 					Expect(storedLock(ctx, plain.Info.Bucket)).To(Equal(lockOf(30)))
 				},
-				Entry("on Squid", denc.Squid),
-				Entry("on Tentacle, where radosgw's put never reads obj_lock", denc.Tentacle),
+				Entry("on Squid", cephtest.On(denc.Squid), denc.Squid),
+				Entry("on Tentacle, where radosgw's put never reads obj_lock", cephtest.On(denc.Tentacle), denc.Tentacle),
 			)
 
 			DescribeTable("stores no rule over a stored instance's from a document whose obj_lock has none",
@@ -1216,12 +1216,12 @@ var _ = Describe("MetadataStore", func() {
 					Expect(s.Put(ctx, "bucket.instance", key, op.MetadataEntry{Data: withObjLock(data, json.RawMessage(raw))}, op.PutMetadataOptions{IfVersion: &v})).To(Succeed())
 					Expect(storedLock(ctx, plain.Info.Bucket)).To(Equal(want), "obj_lock %s", raw)
 				},
-				Entry("on Squid, from v19.2.7's dump of RGWObjectLock()", denc.Squid, `{"enabled":true,"rule_exist":false}`, meta.ObjectLock{Enabled: true}),
-				Entry("on Squid, from a rule_exist alone", denc.Squid, `{"rule_exist":false}`, meta.ObjectLock{}),
-				Entry("on Squid, from an empty object", denc.Squid, `{}`, meta.ObjectLock{}),
-				Entry("on Tentacle, from v19.2.7's dump of RGWObjectLock()", denc.Tentacle, `{"enabled":true,"rule_exist":false}`, meta.ObjectLock{Enabled: true}),
-				Entry("on Tentacle, from a rule_exist alone", denc.Tentacle, `{"rule_exist":false}`, meta.ObjectLock{}),
-				Entry("on Tentacle, from an empty object", denc.Tentacle, `{}`, meta.ObjectLock{}),
+				Entry("on Squid, from v19.2.7's dump of RGWObjectLock()", cephtest.On(denc.Squid), denc.Squid, `{"enabled":true,"rule_exist":false}`, meta.ObjectLock{Enabled: true}),
+				Entry("on Squid, from a rule_exist alone", cephtest.On(denc.Squid), denc.Squid, `{"rule_exist":false}`, meta.ObjectLock{}),
+				Entry("on Squid, from an empty object", cephtest.On(denc.Squid), denc.Squid, `{}`, meta.ObjectLock{}),
+				Entry("on Tentacle, from v19.2.7's dump of RGWObjectLock()", cephtest.On(denc.Tentacle), denc.Tentacle, `{"enabled":true,"rule_exist":false}`, meta.ObjectLock{Enabled: true}),
+				Entry("on Tentacle, from a rule_exist alone", cephtest.On(denc.Tentacle), denc.Tentacle, `{"rule_exist":false}`, meta.ObjectLock{}),
+				Entry("on Tentacle, from an empty object", cephtest.On(denc.Tentacle), denc.Tentacle, `{}`, meta.ObjectLock{}),
 			)
 
 			DescribeTable("keeps a stored instance's rule through a document without obj_lock",
@@ -1235,8 +1235,8 @@ var _ = Describe("MetadataStore", func() {
 					Expect(got.Info.RequesterPays).To(BeTrue(), "the put lands")
 					Expect(storedLock(ctx, plain.Info.Bucket)).To(Equal(lockOf(7)), "the stored rule, which v19.2.7 resets to RGWObjectLock()")
 				},
-				Entry("on Squid", denc.Squid),
-				Entry("on Tentacle", denc.Tentacle),
+				Entry("on Squid", cephtest.On(denc.Squid), denc.Squid),
+				Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 			)
 
 			DescribeTable("creates an instance with the rule its document carries, and the default without one",
@@ -1256,8 +1256,8 @@ var _ = Describe("MetadataStore", func() {
 					Expect(s.Put(ctx, "bucket.instance", "bare:z.1.10", op.MetadataEntry{Data: withoutObjLock(data)}, op.PutMetadataOptions{})).To(Succeed())
 					Expect(storedLock(ctx, bare.Bucket)).To(Equal(meta.ObjectLock{Enabled: true}), "RGWObjectLock()")
 				},
-				Entry("on Squid", denc.Squid),
-				Entry("on Tentacle", denc.Tentacle),
+				Entry("on Squid", cephtest.On(denc.Squid), denc.Squid),
+				Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 			)
 		})
 
@@ -1290,7 +1290,7 @@ var _ = Describe("MetadataStore", func() {
 						Expect(s.PutBucketAttrs(ctx, plain, map[string][]byte{op.AttrLC: {1}}, nil)).To(Succeed())
 					}
 					Expect(s.SetEntry(ctx, plain)).To(Succeed())
-					c.Object(rookLCPool, rookLCNS, lcShard).Omap[lcKey] = encode(passed())
+					c.Edit(rookLCPool, rookLCNS, lcShard, func(o *cephstate.Object) { o.Omap[lcKey] = encode(passed()) })
 					data, v := instDoc(ctx, key, func(bi *meta.BucketCompleteInfo) {
 						delete(bi.Attrs, op.AttrLC)
 						if put {
@@ -1331,15 +1331,21 @@ var _ = Describe("MetadataStore", func() {
 					bi.Info.RequesterPays = true
 					bi.Attrs[op.AttrLC] = []byte{1}
 				})
-				c.FailNextWrite(rookLCPool, rookLCNS, lcShard, syscall.EBUSY)
-				err := s.Put(ctx, "bucket.instance", key, op.MetadataEntry{Data: data}, op.PutMetadataOptions{IfVersion: &v})
+				// Another holder keeps the shard's lock through all the tries.
+				driver.SetLCSleepForTest(s, func(context.Context, time.Duration) error { return nil })
+				at := c.Place(rookLCPool, rookLCNS)
+				shards, err := c.Direct.Pool(ctx, at.Name, at.NS)
+				Expect(err).NotTo(HaveOccurred())
+				DeferCleanup(shards.Close)
+				Expect(shards.LockExclusive(ctx, lcShard, "lc_process", "another gateway's", "", time.Minute, 0)).To(Succeed())
+				err = s.Put(ctx, "bucket.instance", key, op.MetadataEntry{Data: data}, op.PutMetadataOptions{IfVersion: &v})
 				Expect(err).To(MatchError(op.ErrServiceUnavailable), "put_post returns set_bucket_config's -EBUSY, 503 at rgw_common.cc:134 at v19.2.7")
 				got, gerr := s.GetBucketInstance(ctx, plain.Info.Bucket)
 				Expect(gerr).NotTo(HaveOccurred())
 				Expect(got.Info.RequesterPays).To(BeTrue(), "the instance was written first")
 				Expect(got.Attrs).To(HaveKey(op.AttrLC))
 				Expect(lcEntries(c)).To(BeEmpty())
-				Expect(c.Locks(rookLCPool, rookLCNS, lcShard, "lc_process")).To(BeEmpty())
+				Expect(c.Locks(rookLCPool, rookLCNS, lcShard, "lc_process")).To(HaveExactElements(HaveField("Cookie", "another gateway's")), "the put releases no lock it did not take")
 			})
 		})
 	})
@@ -1368,7 +1374,7 @@ var _ = Describe("MetadataStore", func() {
 			Expect(s.Remove(ctx, "bucket", "plain")).To(MatchError(op.ErrNoSuchKey))
 		})
 
-		It("removes only an instance no entry point names, under its version", func(ctx SpecContext) {
+		It("removes only an instance no entry point names, under its version", cephtest.On(denc.Squid), func(ctx SpecContext) {
 			key := "plain:" + plain.Info.Bucket.ID
 			Expect(s.Remove(ctx, "bucket.instance", key)).To(MatchError(op.ErrConcurrentModification))
 			Expect(c.Object(rookMetaPool, rookRoot, ".bucket.meta."+key)).NotTo(BeNil())
@@ -1388,11 +1394,10 @@ var _ = Describe("MetadataStore", func() {
 			Expect(s.Remove(ctx, "kittens", "x")).To(MatchError(op.ErrNoSuchKey))
 		})
 
-		It("removes no instance on Tentacle, whose handler leaves them to trimming", func(ctx SpecContext) {
+		It("removes no instance on Tentacle, whose handler leaves them to trimming", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 			rel := denc.Tentacle
-			t, err := driver.Open(ctx, c, conf(map[string]string{"rgw_cache_enabled": "false"}), driver.Options{Release: &rel})
+			t, err := openOn(ctx, c, map[string]string{"rgw_cache_enabled": "false"}, driver.Options{Release: &rel})
 			Expect(err).NotTo(HaveOccurred())
-			DeferCleanup(t.Close)
 			stale := plain.Info
 			stale.Bucket.ID, stale.Bucket.Marker = "old.1", "old.1"
 			Expect(driver.WriteInstance(t, ctx, stale, true, meta.ObjVersion{Ver: 1, Tag: "s"})).To(Succeed())

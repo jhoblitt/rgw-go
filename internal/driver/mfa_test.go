@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -17,7 +19,10 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 	"github.com/jhoblitt/rgw-go/internal/testutil/otptest"
 )
 
@@ -61,7 +66,7 @@ func onlyExecIn(steps []radosclient.Step) []byte {
 	return ins[0]
 }
 
-var _ = Describe("VerifyMFA", func() {
+var _ = Describe("VerifyMFA", cephtest.CheckCluster, func() {
 	BeforeEach(otptest.RedactDevices)
 
 	const (
@@ -70,21 +75,19 @@ var _ = Describe("VerifyMFA", func() {
 		wrongCode = "00000000"
 	)
 	var (
-		c     *fakerados.Cluster
+		c     *site
 		s     *driver.Store
 		clock time.Time
+		shift time.Duration
 		user  *meta.UserInfo
 	)
 	BeforeEach(func(ctx SpecContext) {
-		c = driver.NewCluster()
-		c.SetRequiredOSDRelease("squid")
+		c = newSite(ctx)
 		seedRookZone(c, storeName, true)
 		clock = stepTime(rfcStep, 5)
-		registerOTPClass(c, func() time.Time { return clock })
 		var err error
-		s, err = driver.Open(ctx, c, conf(map[string]string{"rgw_zone": storeName}), driver.Options{})
+		s, err = openOn(ctx, c, map[string]string{"rgw_zone": storeName}, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(s.Close)
 		u := meta.NewUserInfo()
 		u.UserID = meta.UserID{ID: "alice"}
 		u.MFAIDs = []string{"rfc"}
@@ -102,26 +105,67 @@ var _ = Describe("VerifyMFA", func() {
 		Expect(err).NotTo(HaveOccurred())
 		return p
 	}
+	// sinceClock is the whole seconds the OSD's clock is past the spec's.
+	sinceClock := func() time.Duration { return time.Since(clock).Truncate(time.Second) }
+	seconds := func(d time.Duration) int32 { return int32(d / time.Second) } //nolint:gosec // some 30 years
 	// seedDevices stores devs in alice's otp object as radosgw-admin mfa
-	// create does, through otp_set, and forgets the op.
+	// create does, through otp_set, and forgets the op. The otp class goes
+	// by the OSD's clock, which a spec cannot set, so shift, how far that is
+	// past the spec's clock, is in the time offset each device is stored with.
 	seedDevices := func(ctx SpecContext, devs ...otp.OTPInfo) {
 		GinkgoHelper()
+		shift = sinceClock()
+		for i := range devs {
+			devs[i].TimeOfs += seconds(shift)
+		}
 		w := radosclient.NewWriteOp()
-		otp.Set(w, devs, denc.Squid)
+		otp.Set(w, devs, c.Release())
 		_, err := handle(ctx).Write(ctx, otpOID, w, radosclient.OpFlagNone)
 		Expect(err).NotTo(HaveOccurred())
 		c.ResetCounters()
 	}
-	object := func() *fakerados.Object { return c.Object(rookMetaPool, rookOTPNS, otpOID) }
-	record := func() otp.Instance {
+	object := func() *cephstate.Object { return c.Object(rookMetaPool, rookOTPNS, otpOID) }
+	recordIn := func(o *cephstate.Object) otp.Instance {
 		GinkgoHelper()
-		Expect(object()).NotTo(BeNil())
-		Expect(object().Omap).To(HaveKey(otp.InstanceKey("rfc")))
-		d := denc.NewDecoder(object().Omap[otp.InstanceKey("rfc")])
+		Expect(o).NotTo(BeNil())
+		Expect(o.Omap).To(HaveKey(otp.InstanceKey("rfc")))
+		d := denc.NewDecoder(o.Omap[otp.InstanceKey("rfc")])
 		inst := otp.DecodeInstance(d)
 		Expect(d.Err()).NotTo(HaveOccurred())
 		return inst
 	}
+	// record is the stored device, its checks at the spec's times.
+	record := func() otp.Instance {
+		GinkgoHelper()
+		inst := recordIn(object())
+		for i := range inst.LastChecks {
+			inst.LastChecks[i].Timestamp = inst.LastChecks[i].Timestamp.Add(-shift)
+		}
+		return inst
+	}
+	// turnTo sets the spec's clock. The stored device's time offset and the
+	// times of its checks move by as much as the OSD's clock has not.
+	turnTo := func(at time.Time) {
+		GinkgoHelper()
+		clock = at
+		by := sinceClock() - shift
+		if by == 0 {
+			return
+		}
+		shift += by
+		c.Edit(rookMetaPool, rookOTPNS, otpOID, func(o *cephstate.Object) {
+			GinkgoHelper()
+			inst := recordIn(o)
+			inst.OTP.TimeOfs += seconds(by)
+			for i := range inst.LastChecks {
+				inst.LastChecks[i].Timestamp = inst.LastChecks[i].Timestamp.Add(by)
+			}
+			o.Omap[otp.InstanceKey("rfc")] = encode(inst)
+		})
+	}
+	// about matches the time of a check made at t of the spec's clock, whose
+	// device's offset is in whole seconds.
+	about := func(t time.Time) OmegaMatcher { return BeTemporally("~", t.Add(time.Second), 2*time.Second) }
 	lastCheck := func() otp.OTPCheck {
 		GinkgoHelper()
 		r := record()
@@ -134,16 +178,18 @@ var _ = Describe("VerifyMFA", func() {
 		p := handle(ctx)
 		c.AfterWrite(rookMetaPool, rookOTPNS, otpOID, func() {
 			c.AfterWrite(rookMetaPool, rookOTPNS, otpOID, nil)
-			clock = at
+			if at != clock {
+				turnTo(at)
+			}
 			w := radosclient.NewWriteOp()
-			otp.Check(w, otp.CheckOp{ID: "rfc", Val: val, Token: "racer-token-0001"}, denc.Squid)
+			otp.Check(w, otp.CheckOp{ID: "rfc", Val: val, Token: "racer-token-0001"}, c.Release())
 			_, err := p.Write(ctx, otpOID, w, radosclient.OpFlagNone)
 			Expect(err).NotTo(HaveOccurred())
 		})
 	}
 	verifyAt := func(ctx SpecContext, at time.Time, pin string) bool {
 		GinkgoHelper()
-		clock = at
+		turnTo(at)
 		ok, err := s.VerifyMFA(ctx, user, "rfc", pin)
 		Expect(err).NotTo(HaveOccurred())
 		return ok
@@ -158,15 +204,11 @@ var _ = Describe("VerifyMFA", func() {
 		}
 		return got
 	}
-	// failingMethod makes method of the otp class fail with errno.
-	failingMethod := func(method string, errno syscall.Errno) {
-		inner := fakerados.OTPClassAt(func() time.Time { return clock })
-		c.RegisterClassMethods(otp.Class, func(call *fakerados.ClassCall) ([]byte, int32) {
-			if call.Method == method {
-				return nil, -int32(errno)
-			}
-			return inner(call)
-		}, fakerados.OTPMethods, fakerados.OTPWriteMethods)
+	// neverChecks keeps every check from the OSD, for a device whose check
+	// would fault or hang it if rgw-go sent one, and counts them.
+	neverChecks := func() *cephtap.Arm {
+		GinkgoHelper()
+		return c.On(cephtap.Writes, c.At(rookMetaPool, rookOTPNS, otpOID)).Every().MayTakeNone().Refuse(cephtap.EIO)
 	}
 
 	It("checks RFC 6238's codes", func() {
@@ -222,8 +264,9 @@ var _ = Describe("VerifyMFA", func() {
 			dev := rfcDevice()
 			dev.StepSize = 0
 			seedDevices(ctx, dev)
+			checks := neverChecks()
 			Expect(s.VerifyMFA(ctx, user, "rfc", totp(rfcStep))).To(BeFalse())
-			Expect(c.Writes(rookMetaPool, rookOTPNS, otpOID)).To(BeZero(), "cls_otp.cc:143 divides by the stored step")
+			Expect(checks.Hits()).To(BeZero(), "cls_otp.cc:143 divides by the stored step")
 		})
 
 		// Devices outside the otp metadata put's bounds, which radosgw writes
@@ -235,8 +278,9 @@ var _ = Describe("VerifyMFA", func() {
 				dev := rfcDevice()
 				edit(&dev)
 				seedDevices(ctx, dev)
+				checks := neverChecks()
 				Expect(s.VerifyMFA(ctx, user, "rfc", code)).To(BeFalse())
-				Expect(c.Writes(rookMetaPool, rookOTPNS, otpOID)).To(BeZero(), "no otp_check was sent")
+				Expect(checks.Hits()).To(BeZero(), "no otp_check was sent")
 			},
 			Entry("a hex seed led by a NUL, which the class parses into an empty key, whose codes anyone can make",
 				func(d *otp.OTPInfo) { d.Seed = "\x00" + d.Seed }, driver.EmptyKeyCode(rfcStep)),
@@ -256,7 +300,7 @@ var _ = Describe("VerifyMFA", func() {
 
 		It("verifies the device's current code", func(ctx SpecContext) {
 			Expect(verifyAt(ctx, stepTime(rfcStep, 5), totp(rfcStep))).To(BeTrue())
-			Expect(record().LastChecks).To(Equal([]otp.OTPCheck{{Token: lastCheck().Token, Timestamp: stepTime(rfcStep, 5), Result: otp.CheckSuccess}}))
+			Expect(record().LastChecks).To(HaveExactElements(And(HaveField("Timestamp", about(stepTime(rfcStep, 5))), HaveField("Result", otp.CheckSuccess))))
 			Expect(record().LastSuccess).To(Equal(uint64(rfcStep)))
 		})
 
@@ -385,8 +429,9 @@ var _ = Describe("VerifyMFA", func() {
 				Expect(verifyAt(ctx, stepTime(rfcStep, 15), wrongCode)).To(BeFalse())
 			}
 			Expect(verifyAt(ctx, stepTime(rfcStep, 15), totp(rfcStep))).To(BeTrue())
+			turnTo(stepTime(rfcStep+1, 5))
 			five := maps.Clone(object().Omap)
-			Expect(verifyAt(ctx, stepTime(rfcStep+1, 5), wrongCode)).To(BeFalse(), "the next TOTP step, twenty seconds after the five")
+			Expect(s.VerifyMFA(ctx, user, "rfc", wrongCode)).To(BeFalse(), "the next TOTP step, twenty seconds after the five")
 			Expect(object().Omap).To(Equal(five), "otp_instance::check declines the sixth and writes nothing, cls_otp.cc:113-117")
 		})
 
@@ -427,20 +472,20 @@ var _ = Describe("VerifyMFA", func() {
 
 		It("checks the device as it read it, checking again when another check lands in between", func(ctx SpecContext) {
 			p := handle(ctx)
-			c.BeforeWrite(rookMetaPool, rookOTPNS, otpOID, func(*fakerados.Object) {
+			c.BeforeWrite(rookMetaPool, rookOTPNS, otpOID, func(*cephstate.Object) {
 				c.BeforeWrite(rookMetaPool, rookOTPNS, otpOID, nil)
 				at := clock
-				clock = stepTime(rfcStep, 25)
+				turnTo(stepTime(rfcStep, 25))
 				w := radosclient.NewWriteOp()
-				otp.Check(w, otp.CheckOp{ID: "rfc", Val: totp(rfcStep), Token: "racer"}, denc.Squid)
+				otp.Check(w, otp.CheckOp{ID: "rfc", Val: totp(rfcStep), Token: "racer"}, c.Release())
 				_, err := p.Write(ctx, otpOID, w, radosclient.OpFlagNone)
 				Expect(err).NotTo(HaveOccurred())
-				clock = at
+				turnTo(at)
 			})
 			Expect(verifyAt(ctx, stepTime(rfcStep+1, 5), totp(rfcStep))).To(BeFalse(), "the racer used the code first")
 			Expect(c.WritesTo(rookMetaPool, rookOTPNS, otpOID)).To(HaveLen(3), "the canceled check, the racer's and the check again")
 			Expect(record().LastChecks).To(HaveExactElements(
-				otp.OTPCheck{Token: "racer", Timestamp: stepTime(rfcStep, 25), Result: otp.CheckSuccess},
+				And(HaveField("Token", "racer"), HaveField("Timestamp", about(stepTime(rfcStep, 25))), HaveField("Result", otp.CheckSuccess)),
 				HaveField("Result", otp.CheckSuccess),
 			))
 		})
@@ -455,7 +500,7 @@ var _ = Describe("VerifyMFA", func() {
 			for range 5 {
 				Expect(verifyAt(ctx, stepTime(rfcStep, 2), wrongCode)).To(BeFalse())
 			}
-			racer(ctx, totp(rfcStep+1), stepTime(rfcStep+1, 3))
+			racer(ctx, totp(rfcStep+1), stepTime(rfcStep+1, 5))
 			Expect(verifyAt(ctx, stepTime(rfcStep, 12), wrongCode)).To(BeFalse(), "the sixth is declined, its lookup OTP_CHECK_UNKNOWN")
 			Expect(record().LastChecks).To(HaveExactElements(HaveField("Token", "racer-token-0001")), "the racer's check, once the five expired")
 			Expect(lastCheck().Result).To(Equal(otp.CheckSuccess))
@@ -469,7 +514,7 @@ var _ = Describe("VerifyMFA", func() {
 		})
 
 		It("fails after six tries when the device changes before every check", func(ctx SpecContext) {
-			c.BeforeWrite(rookMetaPool, rookOTPNS, otpOID, func(o *fakerados.Object) {
+			c.BeforeWrite(rookMetaPool, rookOTPNS, otpOID, func(o *cephstate.Object) {
 				b := slices.Clone(o.Omap[otp.InstanceKey("rfc")])
 				b[len(b)-1] ^= 1
 				o.Omap[otp.InstanceKey("rfc")] = b
@@ -483,7 +528,11 @@ var _ = Describe("VerifyMFA", func() {
 
 		DescribeTable("sends no lookup when otp_check fails",
 			func(ctx SpecContext, errno syscall.Errno, fails bool) {
-				failingMethod(otp.MethodCheck, errno)
+				if errno == syscall.ENOENT {
+					c.BeforeWrite(rookMetaPool, rookOTPNS, otpOID, func(*cephstate.Object) { c.Remove(rookMetaPool, rookOTPNS, otpOID) })
+				} else {
+					c.FailNextWrite(rookMetaPool, rookOTPNS, otpOID, errno)
+				}
 				ok, err := s.VerifyMFA(ctx, user, "rfc", totp(rfcStep))
 				Expect(ok).To(BeFalse())
 				if fails {
@@ -499,7 +548,7 @@ var _ = Describe("VerifyMFA", func() {
 		)
 
 		It("fails with otp_get_result's error", func(ctx SpecContext) {
-			failingMethod(otp.MethodGetResult, syscall.EIO)
+			c.On(cephtap.Reads, c.At(rookMetaPool, rookOTPNS, otpOID), cephtap.Calls(otp.MethodGetResult)).Refuse(cephtap.EIO)
 			ok, err := s.VerifyMFA(ctx, user, "rfc", totp(rfcStep))
 			Expect(err).To(MatchError(ContainSubstring(syscall.EIO.Error())))
 			Expect(ok).To(BeFalse())
@@ -514,9 +563,11 @@ var _ = Describe("VerifyMFA", func() {
 		})
 
 		It("fails with the error of opening the zone's otp pool", func(ctx SpecContext) {
-			c.FailPool(rookMetaPool)
+			editRoot(c, meta.ZoneInfoOID("zone-"+storeName), meta.DecodeZoneParams, func(z *meta.ZoneParams) { z.OTPPool = cephsite.NoPool })
+			s, err := openOn(ctx, c, map[string]string{"rgw_zone": storeName}, driver.Options{})
+			Expect(err).NotTo(HaveOccurred())
 			ok, err := s.VerifyMFA(ctx, user, "rfc", totp(rfcStep))
-			Expect(err).To(MatchError(ContainSubstring(rookMetaPool)))
+			Expect(err).To(MatchError(ContainSubstring(cephsite.NoPool.Name)))
 			Expect(ok).To(BeFalse())
 		})
 	})

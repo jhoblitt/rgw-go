@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -26,7 +28,9 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/s3"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 	"github.com/jhoblitt/rgw-go/internal/testutil/otptest"
 )
 
@@ -80,26 +84,24 @@ func otpSteps(steps []radosclient.Step) []string {
 	return out
 }
 
-var _ = Describe("the otp metadata section", func() {
+var _ = Describe("the otp metadata section", cephtest.CheckCluster, func() {
 	const rookControlPool = "ceph-objectstore.rgw.control"
 	var (
-		c *fakerados.Cluster
+		c *site
 		s *driver.Store
 	)
 	open := func(ctx context.Context, rel denc.Release) *driver.Store {
 		GinkgoHelper()
-		st, err := driver.Open(ctx, c, conf(map[string]string{"rgw_cache_enabled": "false"}), driver.Options{Release: &rel})
+		st, err := openOn(ctx, c, map[string]string{"rgw_cache_enabled": "false"}, driver.Options{Release: &rel})
 		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(st.Close)
 		return st
 	}
 	BeforeEach(func(ctx SpecContext) {
 		otptest.RedactDevices()
-		c = newIndexCluster()
-		registerOTPClass(c, time.Now)
-		s = open(ctx, denc.Squid)
+		c = newIndexSite(ctx)
+		s = open(ctx, cephlink.Release())
 	})
-	object := func(key string) *fakerados.Object { return c.Object(rookMetaPool, rookOTPNS, key) }
+	object := func(key string) *cephstate.Object { return c.Object(rookMetaPool, rookOTPNS, key) }
 	// seedDevices stores devs in key as radosgw-admin mfa create stores one,
 	// otp_set under the version v at the mtime t, in one op.
 	seedDevices := func(ctx context.Context, key string, v meta.ObjVersion, t time.Time, devs ...otp.OTPInfo) {
@@ -167,12 +169,10 @@ var _ = Describe("the otp metadata section", func() {
 	notifies := func() []meta.CacheNotifyInfo {
 		GinkgoHelper()
 		var out []meta.CacheNotifyInfo
-		for i := range 8 {
-			for _, p := range c.Notifies(rookControlPool, "", "notify."+strconv.Itoa(i)) {
-				d := denc.NewDecoder(p)
-				out = append(out, meta.DecodeCacheNotifyInfo(d))
-				Expect(d.Err()).NotTo(HaveOccurred())
-			}
+		for _, p := range c.Notifies(rookControlPool, "", "notify.0") {
+			d := denc.NewDecoder(p)
+			out = append(out, meta.DecodeCacheNotifyInfo(d))
+			Expect(d.Err()).NotTo(HaveOccurred())
 		}
 		return out
 	}
@@ -198,7 +198,7 @@ var _ = Describe("the otp metadata section", func() {
 			_, err := s.Get(ctx, "otp", otpKey)
 			Expect(err).To(MatchError(op.ErrNoSuchKey))
 			seedDevices(ctx, otpKey, meta.ObjVersion{Ver: 1, Tag: "t"}, otpStamp, otpDevice("a"), otpDevice("b"))
-			delete(object(otpKey).Omap, otp.InstanceKey("b"))
+			c.Edit(rookMetaPool, rookOTPNS, otpKey, func(o *cephstate.Object) { delete(o.Omap, otp.InstanceKey("b")) })
 			_, err = s.Get(ctx, "otp", otpKey)
 			Expect(err).To(MatchError(op.ErrNoSuchKey))
 		})
@@ -285,7 +285,7 @@ var _ = Describe("the otp metadata section", func() {
 			kept.LastSuccess = 58_000_000
 			e := denc.NewEncoder()
 			kept.Encode(e, denc.Squid)
-			object(otpKey).Omap[otp.InstanceKey("keep")] = e.Bytes()
+			c.Edit(rookMetaPool, rookOTPNS, otpKey, func(o *cephstate.Object) { o.Omap[otp.InstanceKey("keep")] = e.Bytes() })
 			changed := otpDevice("keep")
 			changed.Window = 3
 			Expect(put(ctx, op.MetadataEntry{Data: document(changed, otpDevice("add")), Mtime: otpStamp})).To(Succeed())
@@ -392,13 +392,13 @@ var _ = Describe("the otp metadata section", func() {
 			sent := notifies()
 			Expect(sent).To(HaveLen(1))
 			Expect(sent[0].Op).To(Equal(meta.CacheInvalidateObj))
-			Expect(sent[0].Obj).To(Equal(meta.RawObj{Pool: meta.ParsePool(rookMetaPool + ":" + rookOTPNS), OID: otpKey}))
+			Expect(sent[0].Obj).To(Equal(meta.RawObj{Pool: c.Place(rookMetaPool, rookOTPNS), OID: otpKey}))
 			Expect(s.Remove(ctx, "otp", otpKey)).To(MatchError(op.ErrNoSuchKey))
 		})
 
 		It("refuses a remove a write lands under between its read and its removal", func(ctx SpecContext) {
 			seedDevices(ctx, otpKey, meta.ObjVersion{Ver: 4, Tag: "t"}, otpStamp, otpDevice("a"))
-			c.BeforeWrite(rookMetaPool, rookOTPNS, otpKey, func(o *fakerados.Object) {
+			c.BeforeWrite(rookMetaPool, rookOTPNS, otpKey, func(o *cephstate.Object) {
 				c.BeforeWrite(rookMetaPool, rookOTPNS, otpKey, nil)
 				o.Xattrs[version.XattrName] = encode(version.ObjVersion{Ver: 5, Tag: "t"})
 			})
@@ -438,8 +438,8 @@ var _ = Describe("the otp metadata section", func() {
 				Expect(o.OnDisk).To(Equal(meta.ObjVersion{}), "RGWX_UPDATE_VERSION reports ver:0,tag:")
 				Expect(storedVersion(otpKey)).To(Equal(meta.ObjVersion{Ver: 9, Tag: "t"}))
 			},
-			Entry("on Squid, whose do_put answers STATUS_APPLIED", denc.Squid, "applied"),
-			Entry("on Tentacle, whose put answers what the mdlog's complete_entry returns", denc.Tentacle, ""),
+			Entry("on Squid, whose do_put answers STATUS_APPLIED", cephtest.On(denc.Squid), denc.Squid, "applied"),
+			Entry("on Tentacle, whose put answers what the mdlog's complete_entry returns", cephtest.On(denc.Tentacle), denc.Tentacle, ""),
 		)
 
 		DescribeTable("honors update-type, writing nothing for a put it skips",
@@ -456,12 +456,12 @@ var _ = Describe("the otp metadata section", func() {
 				}
 				Expect(record(otpKey, "b").OTP.ID).To(Equal("b"))
 			},
-			Entry("by version, a lower version on Squid", denc.Squid, op.SyncByVersion, meta.ObjVersion{Ver: 4, Tag: "t"}, "", false),
-			Entry("by version, a lower version on Tentacle, whose radosgw applies it", denc.Tentacle, op.SyncByVersion, meta.ObjVersion{Ver: 4, Tag: "t"}, "", false),
-			Entry("by version, another tag", denc.Squid, op.SyncByVersion, meta.ObjVersion{Ver: 6, Tag: "u"}, "", false),
-			Entry("by version, a higher version", denc.Squid, op.SyncByVersion, meta.ObjVersion{Ver: 6, Tag: "t"}, "", true),
-			Entry("by timestamp, an older mtime", denc.Squid, op.SyncByTimestamp, meta.ObjVersion{}, "2026-10-19T00:00:00.000000Z", false),
-			Entry("by timestamp, a newer mtime", denc.Squid, op.SyncByTimestamp, meta.ObjVersion{}, "2026-10-21T00:00:00.000000Z", true),
+			Entry("by version, a lower version on Squid", cephtest.On(denc.Squid), denc.Squid, op.SyncByVersion, meta.ObjVersion{Ver: 4, Tag: "t"}, "", false),
+			Entry("by version, a lower version on Tentacle, whose radosgw applies it", cephtest.On(denc.Tentacle), denc.Tentacle, op.SyncByVersion, meta.ObjVersion{Ver: 4, Tag: "t"}, "", false),
+			Entry("by version, another tag", cephtest.On(denc.Squid), denc.Squid, op.SyncByVersion, meta.ObjVersion{Ver: 6, Tag: "u"}, "", false),
+			Entry("by version, a higher version", cephtest.On(denc.Squid), denc.Squid, op.SyncByVersion, meta.ObjVersion{Ver: 6, Tag: "t"}, "", true),
+			Entry("by timestamp, an older mtime", cephtest.On(denc.Squid), denc.Squid, op.SyncByTimestamp, meta.ObjVersion{}, "2026-10-19T00:00:00.000000Z", false),
+			Entry("by timestamp, a newer mtime", cephtest.On(denc.Squid), denc.Squid, op.SyncByTimestamp, meta.ObjVersion{}, "2026-10-21T00:00:00.000000Z", true),
 		)
 
 		It("round-trips a document through a get and a put", func(ctx SpecContext) {
@@ -522,8 +522,8 @@ var _ = Describe("the otp metadata section", func() {
 				Expect(headerAt(rec.Header(), "RGWX_UPDATE_STATUS")).To(Equal(status))
 				Expect(headerAt(rec.Header(), "RGWX_UPDATE_VERSION")).To(Equal([]string{"ver:0,tag:"}))
 			},
-			Entry("Squid's 204 applied", denc.Squid, http.StatusNoContent, []string{"applied"}),
-			Entry("Tentacle's 200 without a status", denc.Tentacle, http.StatusOK, nil),
+			Entry("Squid's 204 applied", cephtest.On(denc.Squid), denc.Squid, http.StatusNoContent, []string{"applied"}),
+			Entry("Tentacle's 200 without a status", cephtest.On(denc.Tentacle), denc.Tentacle, http.StatusOK, nil),
 		)
 
 		It("names no seed in a log line or an error, whatever the document", func(ctx SpecContext) {
@@ -541,7 +541,8 @@ var _ = Describe("the otp metadata section", func() {
 			c.FailNextWrite(rookMetaPool, rookOTPNS, otpKey, syscall.EIO)
 			rec := serve(ctx, handler, http.MethodPut, putBody(device(goodSeedB, 30)))
 			Expect(rec.Code).To(BeNumerically(">=", 500), "an EIO from the OSD, which WriteError logs with its cause")
-			Expect(serve(ctx, handler, http.MethodPut, putBody(device(goodSeed, 30))).Code).To(Equal(http.StatusNoContent))
+			applied := map[denc.Release]int{denc.Squid: http.StatusNoContent, denc.Tentacle: http.StatusOK}[cephlink.Release()]
+			Expect(serve(ctx, handler, http.MethodPut, putBody(device(goodSeed, 30))).Code).To(Equal(applied))
 			got := serve(ctx, handler, http.MethodGet, "")
 			Expect(got.Code).To(Equal(http.StatusOK))
 			Expect(strings.Contains(got.Body.String(), goodSeed)).To(BeTrue(), "a get answers the seed, as radosgw's does")

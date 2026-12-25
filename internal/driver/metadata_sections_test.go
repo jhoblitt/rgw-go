@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -11,14 +13,14 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("the metadata section table", func() {
+var _ = Describe("the metadata section table", cephtest.CheckCluster, func() {
 	var s *driver.Store
 	BeforeEach(func(ctx SpecContext) {
-		st, err := driver.Open(ctx, newIndexCluster(), conf(map[string]string{"rgw_cache_enabled": "false"}), driver.Options{})
+		st, err := openOn(ctx, newIndexSite(ctx), map[string]string{"rgw_cache_enabled": "false"}, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(st.Close)
 		s = st
 		info := meta.NewUserInfo()
 		info.UserID = meta.UserID{ID: "alice"}
