@@ -11,9 +11,6 @@ cloud_transition
 cloud_restore
 target_by_bucket
 
-# phase 2: ownership controls
-object_ownership
-
 # phase 4: SSE-C; excluded: Key management: SSE-KMS and SSE-S3 with every backend
 encryption
 bucket_encryption

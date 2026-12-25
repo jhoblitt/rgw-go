@@ -39,7 +39,7 @@
 ^s3tests\.functional\.test_s3::test_versioning_bucket_invalid_status$
 ^s3tests\.functional\.test_s3::test_versioning_bucket_invalid_mfa_delete$
 
-# DeleteBucketOwnershipControls answered 501, the bucket kept; radosgw serves it as DeleteBucket and deletes the empty bucket (differences: "ownershipControls requests are served as v21 serves them")
+# DeleteBucketOwnershipControls answered 204, the bucket kept; radosgw serves it as DeleteBucket and deletes the empty bucket (differences: "ownershipControls requests are served as v21 serves them")
 ^s3tests\.functional\.test_s3::test_bucket_delete_ownership_controls_keeps_bucket$
 
 # A DELETE of a bucket's analytics, intelligent-tiering, inventory, metrics, metadata or metadata table configuration, answered 501 with the bucket kept; radosgw serves it as DeleteBucket and deletes the empty bucket (differences: "A bucket or object request radosgw has no op for answers 501")
@@ -358,3 +358,16 @@
 # A checksum trailer whose line ends in LF CRLF, as minio-go sends it, is read without the LF; Tentacle's radosgw keeps the LF, and refuses the signed form 403 SignatureDoesNotMatch and the unsigned one 400 BadDigest (differences: "aws-chunked trailer sections are read line by line")
 ^s3tests\.functional\.test_headers::test_sigv4_unsigned_trailer_line_ends_in_lf_crlf$
 ^s3tests\.functional\.test_headers::test_sigv4_signed_trailer_line_ends_in_lf_crlf$
+
+# A bucket's ownership controls, served by their three routes and set by CreateBucket's x-amz-object-ownership; radosgw has no op for them, lists, creates or deletes the bucket for the requests, and ignores the header (differences: "rgw-go stores and enforces ownership controls a floor radosgw ignores")
+^s3tests\.functional\.test_s3::test_create_bucket_no_ownership_controls$
+^s3tests\.functional\.test_s3::test_create_bucket_bucket_owner_enforced$
+^s3tests\.functional\.test_s3::test_create_bucket_bucket_owner_preferred$
+^s3tests\.functional\.test_s3::test_create_bucket_object_writer$
+^s3tests\.functional\.test_s3::test_put_bucket_ownership_bucket_owner_enforced$
+^s3tests\.functional\.test_s3::test_put_bucket_ownership_bucket_owner_preferred$
+^s3tests\.functional\.test_s3::test_put_bucket_ownership_object_writer$
+^s3tests\.functional\.test_s3::test_bucket_create_delete_bucket_ownership$
+^s3tests\.functional\.test_s3::test_create_bucket_bucket_owner_enforced_with_public_acl$
+^s3tests\.functional\.test_s3::test_bucket_ownership_controls_acl_grantee_denied$
+^s3tests\.functional\.test_s3::test_list_multipart_upload_initiator_bucket_owner_owned$
