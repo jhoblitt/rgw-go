@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -13,14 +15,16 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // The specs of this file pin entries of docs/differences.md, "Object read
 // differences", that no other spec pinned.
-var _ = Describe("GET and HEAD, as docs/differences.md records them", func() {
+var _ = Describe("GET and HEAD, as docs/differences.md records them", cephtest.CheckCluster, func() {
 	var w *writeWorld
 	BeforeEach(func(ctx SpecContext) {
-		w = newWriteWorld(ctx, denc.Squid)
+		w = newWriteWorld(ctx, cephlink.Release())
 		w.put(ctx, "empty", "", nil)
 	})
 
@@ -65,9 +69,9 @@ var _ = Describe("GET and HEAD, as docs/differences.md records them", func() {
 
 // "A user metadata name that is not a valid field name is not sent": net/http
 // drops such a header, where radosgw sends the name as stored.
-var _ = Describe("user metadata whose name is no valid field name, as docs/differences.md records it", func() {
+var _ = Describe("user metadata whose name is no valid field name, as docs/differences.md records it", cephtest.CheckCluster, func() {
 	It("is left out of a GET and a HEAD on the wire, the rest of the metadata sent", func(ctx SpecContext) {
-		w := newReadWorld(ctx, denc.Squid)
+		w := newReadWorld(ctx, cephlink.Release())
 		w.setAttrs(ctx, "small", map[string][]byte{meta.AttrMetaPrefix + "a b": []byte("v")})
 		h := w.handler(w.env(nil), w.alice)
 		for _, method := range []string{http.MethodGet, http.MethodHead} {
@@ -86,8 +90,8 @@ var _ = Describe("user metadata whose name is no valid field name, as docs/diffe
 // permissions": Tentacle refuses a system request lacking either permission
 // with 403 AccessDenied; rgw-go serves it, each header left to its
 // permission.
-var _ = Describe("a system request's read of a locked object, as docs/differences.md records it", func() {
-	It("is served on Tentacle without the lock headers its permissions refuse", func(ctx SpecContext) {
+var _ = Describe("a system request's read of a locked object, as docs/differences.md records it", cephtest.CheckCluster, func() {
+	It("is served on Tentacle without the lock headers its permissions refuse", Label(denc.Tentacle.String()), func(ctx SpecContext) {
 		w := newWriteWorld(ctx, denc.Tentacle)
 		w.lockPlain(ctx, nil)
 		asked := 0

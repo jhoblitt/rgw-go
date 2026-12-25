@@ -1,17 +1,17 @@
+//go:build integration
+
 package s3_test
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"slices"
 	"strings"
-	"sync"
-	"sync/atomic"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -21,53 +21,15 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
 	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
-
-// countedStats counts the heads read through StatObject.
-type countedStats struct {
-	op.ObjectStore
-	n *atomic.Int64
-}
-
-func (c countedStats) StatObject(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error) {
-	c.n.Add(1)
-	return c.ObjectStore.StatObject(ctx, rec, key)
-}
-
-// unreadable is a store none of whose heads can be read: each read calls
-// onRead, when set, and fails with ctx's error once ctx is over.
-type unreadable struct {
-	op.ObjectStore
-	onRead func()
-}
-
-func (u unreadable) StatObject(ctx context.Context, _ *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error) {
-	if u.onRead != nil {
-		u.onRead()
-	}
-	return nil, fmt.Errorf("reading the head of %s: %w", key.Name, cmp.Or[error](ctx.Err(), op.ErrServiceUnavailable))
-}
-
-// deletedVersions is a store of versions whose DeleteObject records the key
-// it is handed, memstore serving no versioned delete.
-type deletedVersions struct {
-	versions
-	mu      *sync.Mutex
-	deleted *[]meta.ObjKey
-}
-
-func (d deletedVersions) DeleteObject(_ context.Context, _ *op.BucketRecord, key meta.ObjKey, _ op.DeleteParams) (*op.DeleteObjectResult, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	*d.deleted = append(*d.deleted, key)
-	return &op.DeleteObjectResult{}, nil
-}
 
 // One policy gives one answer whichever op deletes
 // (docs/differences.md, "DeleteObjects judges each key with the key's tags").
-var _ = Describe("multi_object_delete under a policy naming an object's tag", func() {
+var _ = Describe("multi_object_delete under a policy naming an object's tag", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Describe("on "+rel.String(), func() {
+		Describe("on "+rel.String(), Label(rel.String()), func() {
 			var w *writeWorld
 			BeforeEach(func(ctx SpecContext) { w = newWriteWorld(ctx, rel) })
 
@@ -158,40 +120,36 @@ var _ = Describe("multi_object_delete under a policy naming an object's tag", fu
 				Expect(w.stat(ctx, "bare").Exists).To(BeFalse())
 			})
 			It("judges a key naming a version by that version's tags, and one naming none by the current version's", func(ctx SpecContext) {
-				w.put(ctx, "k", "x", nil)
-				for _, v := range []struct {
-					instance string
-					attrs    map[string][]byte
-				}{{"v1", tagged("protected", "true")}, {"v2", nil}} {
-					_, err := w.store.PutObject(ctx, w.bucket(ctx), meta.ObjKey{Name: "k", Instance: v.instance}, strings.NewReader("x"),
-						op.PutParams{Size: 1, Attrs: v.attrs})
-					Expect(err).NotTo(HaveOccurred())
-				}
 				setPolicy("Deny", "alice", isProtected)
 				w.setBucketInfo(ctx, func(i *meta.BucketInfo) { i.Flags |= meta.BucketVersioned })
-				for _, current := range []string{"v2", "v1"} {
-					var deleted []meta.ObjKey
-					w.env.Objects = deletedVersions{
-						ObjectStore: w.store, current: map[string]string{"k": current},
-						mu: &sync.Mutex{}, deleted: &deleted,
+				attrs := map[string]map[string][]byte{"v1": tagged("protected", "true"), "v2": nil}
+				for _, order := range [][]string{{"v1", "v2"}, {"v2", "v1"}} {
+					current := order[1]
+					k := "with-" + current + "-current"
+					for _, v := range order {
+						w.store.AddObject(w.bucket(ctx), meta.ObjKey{Name: k, Instance: v}, "x", op.PutParams{Attrs: attrs[v]})
 					}
+					// The last delete of a name starts once its others are done,
+					// so the key naming no version comes before v2's removal.
 					rec := w.send(w.alice, http.MethodPost, "/plain?delete", deleteDoc(
-						"<Key>k</Key><VersionId>v1</VersionId>", "<Key>k</Key><VersionId>v2</VersionId>", "<Key>k</Key>"))
-					Expect(rec.Body.String()).To(ContainSubstring("<Error><Key>k</Key><VersionId>v1</VersionId><Code>AccessDenied</Code>"), "v1, protected")
-					want := []meta.ObjKey{{Name: "k", Instance: "v2"}}
-					if current == "v2" {
-						want = append(want, meta.ObjKey{Name: "k"})
+						"<Key>"+k+"</Key>", "<Key>"+k+"</Key><VersionId>v1</VersionId>", "<Key>"+k+"</Key><VersionId>v2</VersionId>"))
+					Expect(rec.Body.String()).To(ContainSubstring("<Error><Key>"+k+"</Key><VersionId>v1</VersionId><Code>AccessDenied</Code>"), "v1, protected")
+					left := []meta.ObjKey{{Name: k, Instance: "v1"}}
+					if current == "v1" {
+						Expect(rec.Body.String()).To(ContainSubstring("<Error><Key>"+k+"</Key><VersionId></VersionId><Code>AccessDenied</Code>"), "v1 current")
 					} else {
-						Expect(rec.Body.String()).To(ContainSubstring("<Error><Key>k</Key><VersionId></VersionId><Code>AccessDenied</Code>"), "v1 current")
+						marker := regexp.MustCompile("<DeleteMarkerVersionId>([^<]+)</DeleteMarkerVersionId>").FindStringSubmatch(rec.Body.String())
+						Expect(marker).To(HaveLen(2), rec.Body.String())
+						left = append(left, meta.ObjKey{Name: k, Instance: marker[1]})
 					}
-					Expect(deleted).To(ConsistOf(want), "with %s current", current)
+					Expect(w.versionsOf(ctx, k)).To(ConsistOf(left), "with %s current", current)
 				}
 			})
 			It("refuses and keeps a key whose tags cannot be read, as a refused key, and deletes the others", func(ctx SpecContext) {
 				setPolicy("Deny", "alice", isProtected)
 				put(ctx)
 				w.put(ctx, "bad", "x", map[string][]byte{tags.Attr: {0xff, '&'}})
-				w.env.Objects = failingStats{ObjectStore: w.store, k: "ok"}
+				failRead(w.store, w.bucket(ctx), "ok")
 				Expect(deleteKeys(w.alice, "bad", "ok", "bare")).To(Equal([]string{"bad", "ok"}))
 				Expect(w.stat(ctx, "bad").Exists).To(BeTrue())
 				Expect(w.stat(ctx, "ok").Exists).To(BeTrue())
@@ -225,11 +183,12 @@ var _ = Describe("multi_object_delete under a policy naming an object's tag", fu
 					}
 					rctx, cancel := context.WithCancel(ctx)
 					defer cancel()
-					u := unreadable{ObjectStore: w.store}
+					heads := w.store.Site.On(cephtap.Reads, inData(w.store, w.bucket(ctx)))
 					if canceled {
-						u.onRead = cancel
+						heads.Before(func(context.Context, cephtap.Op) { cancel() }).Send()
+					} else {
+						heads.Every().Refuse(cephtap.EIO)
 					}
-					w.env.Objects = u
 					logs := captureLogAt(slog.LevelWarn)
 					req := httptest.NewRequestWithContext(rctx, http.MethodPost, "/plain?delete", strings.NewReader(deleteDoc(names...)))
 					rec := httptest.NewRecorder()
@@ -263,12 +222,12 @@ var _ = Describe("multi_object_delete under a policy naming an object's tag", fu
 					names := make([]string, keys)
 					for i := range names {
 						names[i] = fmt.Sprintf("key%04d", i)
-						w.put(ctx, names[i], "x", nil)
 					}
-					var n atomic.Int64
-					w.env.Objects = countedStats{ObjectStore: w.store, n: &n}
+					putAll(ctx, w.store, w.bucket(ctx), names)
+					heads := w.store.Site.Record(cephtap.Reads, inData(w.store, w.bucket(ctx)))
 					Expect(deleteKeys(w.alice, names...)).To(BeEmpty())
-					Expect(n.Load()).To(BeEquivalentTo(keys * perKey))
+					const removal = 1 // the read each key's removal makes of its head
+					Expect(heads.Ops()).To(HaveLen(keys * (perKey + removal)))
 				},
 				Entry("no policy", "", 0),
 				Entry("a policy naming no tag", `{"StringEquals":{"aws:UserAgent":"nobody"}}`, 0),

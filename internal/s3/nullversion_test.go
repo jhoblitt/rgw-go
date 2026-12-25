@@ -1,6 +1,9 @@
+//go:build integration
+
 package s3_test
 
 import (
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +15,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // nullVersionOf is target naming the null version.
@@ -33,15 +37,19 @@ func comparableHeaders(rec *httptest.ResponseRecorder) http.Header {
 }
 
 // objectView is what a client can learn of st: whether it exists, its size,
-// its mtime and its attrs. The bucket record st carries differs between two
-// stores in its version tags.
+// its mtime and its attrs but those that name the write itself. The bucket
+// record st carries differs between two stores in its version tags.
 func objectView(st *op.ObjectState) op.ObjectState {
-	return op.ObjectState{Exists: st.Exists, Size: st.Size, Mtime: st.Mtime, Attrs: st.Attrs}
+	attrs := maps.Clone(st.Attrs)
+	for _, a := range []string{meta.AttrIDTag, meta.AttrTailTag, meta.AttrManifest, meta.AttrPGVer} {
+		delete(attrs, a)
+	}
+	return op.ObjectState{Exists: st.Exists, Size: st.Size, Mtime: st.Mtime, Attrs: attrs}
 }
 
-var _ = Describe("a request naming the null version", func() {
+var _ = Describe("a request naming the null version", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Describe("on "+rel.String(), func() {
+		Describe("on "+rel.String(), Label(rel.String()), func() {
 			tagged := func(ctx SpecContext, w *writeWorld) {
 				set := tags.Set{}
 				Expect(set.Add("a", "1", tags.MaxObjectTags)).To(Succeed())
@@ -111,15 +119,17 @@ var _ = Describe("a request naming the null version", func() {
 			DescribeTable("on a bucket whose versioning is or was enabled is handed to the store's delete as the null version",
 				func(ctx SpecContext, flags uint32) {
 					w := newWriteWorld(ctx, rel)
+					w.put(ctx, "other", "hello", nil)
 					w.setBucketInfo(ctx, func(i *meta.BucketInfo) { i.Flags |= flags })
-					store := answering(w.store, &op.DeleteObjectResult{VersionID: meta.NullInstance}, nil)
-					w.env.Objects = store
+					Expect(w.versionsOf(ctx, "src")).To(HaveLen(1))
+					Expect(w.versionsOf(ctx, "other")).To(HaveLen(1))
 					rec := w.send(w.alice, http.MethodPost, "/plain?delete", deleteDoc("<Key>src</Key><VersionId>null</VersionId>"))
 					Expect(rec.Body.String()).To(Equal(deleteResultOpen + "<Deleted><Key>src</Key><VersionId>null</VersionId></Deleted></DeleteResult>"))
-					rec = w.send(w.alice, http.MethodDelete, "/plain/src?versionId=null", "")
+					Expect(w.versionsOf(ctx, "src")).To(BeEmpty())
+					rec = w.send(w.alice, http.MethodDelete, "/plain/other?versionId=null", "")
 					expectNoContent(rec)
 					Expect(rec.Header()).To(HaveKeyWithValue("x-amz-version-id", []string{"null"}))
-					Expect(store.keys).To(Equal([]meta.ObjKey{{Name: "src", Instance: "null"}, {Name: "src", Instance: "null"}}))
+					Expect(w.versionsOf(ctx, "other")).To(BeEmpty())
 				},
 				Entry("enabled", uint32(meta.BucketVersioned)),
 				Entry("suspended", uint32(meta.BucketVersioned|meta.BucketVersionsSuspended)),

@@ -1,16 +1,13 @@
+//go:build integration
+
 package s3_test
 
 import (
 	"bytes"
 	"context"
-	"crypto/md5" //nolint:gosec // an S3 ETag is an MD5
-	"encoding/hex"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strconv"
 	"time"
 
@@ -22,13 +19,16 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/compression"
 	"github.com/jhoblitt/rgw-go/internal/cors"
 	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/s3"
 	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // readMtime is when the read specs' objects were written; Last-Modified keeps
@@ -46,29 +46,18 @@ func readPayload(n int) []byte {
 	return b
 }
 
-func md5Of(b []byte) string {
-	sum := md5.Sum(b) //nolint:gosec // an S3 ETag is an MD5
-	return hex.EncodeToString(sum[:])
-}
-
-func encodeTags(set tags.Set) []byte {
-	e := denc.NewEncoder()
-	set.Encode(e, denc.Squid)
-	return e.Bytes()
-}
-
 // readWorld is the read specs' cluster: alice's bucket plain holding small,
 // 1024 bytes of text/plain whose user metadata and cache control radosgw
 // stores NUL-terminated, and empty; bob is another user.
 type readWorld struct {
-	store      *memstore.Store
+	store      *cephsite.Store
 	alice, bob *op.UserRecord
 	plain      *op.BucketRecord
 }
 
 func newReadWorld(ctx context.Context, rel denc.Release) *readWorld {
 	GinkgoHelper()
-	w := &readWorld{store: memstore.New(memstore.Config{Release: rel, Now: func() time.Time { return readMtime }})}
+	w := &readWorld{store: newStore(ctx, storeConfig{Release: rel, Now: at(readMtime)})}
 	w.alice = w.store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "alice"}, DisplayName: "Alice", OpMask: op.OpTypeAll})
 	w.bob = w.store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "bob"}, DisplayName: "Bob", OpMask: op.OpTypeAll})
 	var err error
@@ -128,27 +117,6 @@ func send(h http.Handler, method, target string, hdr map[string]string) *httptes
 	return serveReq(h, method, target, nil, pairs...)
 }
 
-// failingReads serves objects as its store does, except that a read writes
-// the first n bytes of its range and then fails with err.
-type failingReads struct {
-	*memstore.Store
-	n   int
-	err error
-}
-
-func (f failingReads) ReadObject(ctx context.Context, st *op.ObjectState, rng op.ByteRange, sink io.Writer) error {
-	var buf bytes.Buffer
-	if err := f.Store.ReadObject(ctx, st, rng, &buf); err != nil {
-		return err
-	}
-	if f.n > 0 {
-		if _, err := sink.Write(buf.Bytes()[:f.n]); err != nil {
-			return err
-		}
-	}
-	return f.err
-}
-
 // missingObjectRule is OwnerOnly with the authorizer's refusal of a missing
 // object, which radosgw makes in read_permissions, before verify_permission
 // (read_obj_policy,
@@ -164,54 +132,21 @@ func missingObjectRule() *opfakes.FakeAuthorizer {
 	return a
 }
 
-// goldenManifest decodes a manifest radosgw wrote, from meta's goldens.
-func goldenManifest(name string) meta.Manifest {
-	GinkgoHelper()
-	b, err := os.ReadFile(filepath.Join("..", "meta", "testdata", "manifests", name+".bin"))
-	Expect(err).NotTo(HaveOccurred())
-	d := denc.NewDecoder(b)
-	m := meta.DecodeManifest(d)
-	Expect(d.Err()).NotTo(HaveOccurred())
-	return m
-}
+// Two blocks that snappy refuses: noLength before it knows how long the block's
+// data is, and noData, which promises 10 bytes, once it does.
+var (
+	noLength = bytes.Repeat([]byte{0xff}, 11)
+	noData   = []byte{10, 0xff}
+)
 
-// multipartObjects holds k, a three-part object of 8, 8 and 4 MiB with the
-// squid-multipart golden's manifest, whose part heads carry no manifest of
-// their own, as radosgw writes them, and whose bytes are zeros. Every other
-// key is a part head.
-func multipartObjects() *opfakes.FakeObjectStore {
-	m := goldenManifest("squid-multipart")
-	head := func(_ context.Context, rec *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error) {
-		if key.Name == "k" {
-			mm := m
-			return &op.ObjectState{
-				Bucket: rec, Key: key, Exists: true, Size: m.ObjSize, Mtime: readMtime, Manifest: &mm, ETag: "mp-3",
-				Attrs: map[string][]byte{meta.AttrETag: []byte("mp-3")},
-			}, nil
-		}
-		return &op.ObjectState{
-			Bucket: rec, Key: key, Exists: true, Size: 4 << 20, Mtime: readMtime, ETag: "part",
-			Attrs: map[string][]byte{meta.AttrETag: []byte("part")},
-		}, nil
-	}
-	f := &opfakes.FakeObjectStore{}
-	f.StatObjectStub = head
-	f.PrefetchObjectStub = head
-	f.ReadObjectStub = func(_ context.Context, _ *op.ObjectState, rng op.ByteRange, sink io.Writer) error {
-		_, err := sink.Write(make([]byte, rng.Length))
-		return err
-	}
-	return f
-}
-
-var _ = Describe("get_obj", func() {
+var _ = Describe("get_obj", cephtest.CheckCluster, func() {
 	var (
 		w   *readWorld
 		h   *s3.Handler
 		env *op.Env
 	)
 	BeforeEach(func(ctx SpecContext) {
-		w = newReadWorld(ctx, denc.Squid)
+		w = newReadWorld(ctx, cephlink.Release())
 		env = w.env(nil)
 		h = w.handler(env, w.alice)
 	})
@@ -594,72 +529,95 @@ var _ = Describe("get_obj", func() {
 			To(ContainSubstring("<Code>InvalidRequest</Code>"), "X-Forwarded-Proto is compared exactly, rgw_common.cc:1090")
 	})
 	It("an error after the first byte aborts the connection, never ending a 200 as if whole", func(ctx SpecContext) {
+		const head = 4 << 20
+		data := readPayload(head + 1024)
+		w.put(ctx, "tailed", data, nil)
+		st, err := w.store.StatObject(ctx, w.plain, meta.ObjKey{Name: "tailed"})
+		Expect(err).NotTo(HaveOccurred())
+		site := w.store.Site
+		site.On(cephtap.Reads, site.At(w.store.Head(w.plain, st.Manifest.TailObj(1).Key))).Every().Refuse(cephtap.EIO)
 		m := &opfakes.FakeMetrics{}
-		failEnv := w.env(failingReads{Store: w.store, n: 10, err: op.ErrServiceUnavailable})
-		failEnv.Metrics = m
-		fh := w.handler(failEnv, w.alice)
-		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/plain/small", nil)
+		env.Metrics = m
+		fh := w.handler(env, w.alice)
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/plain/tailed", nil)
 		rec := httptest.NewRecorder()
 		Expect(func() { fh.ServeHTTP(rec, req) }).To(PanicWith(http.ErrAbortHandler))
 		Expect(rec.Code).To(Equal(200))
-		Expect(rec.Header().Get("Content-Length")).To(Equal("1024"))
-		Expect(rec.Body.Bytes()).To(Equal(readPayload(1024)[:10]), "what went out before the failure")
+		Expect(rec.Header().Get("Content-Length")).To(Equal(strconv.Itoa(len(data))))
+		Expect(bytes.Equal(rec.Body.Bytes(), data[:head])).To(BeTrue(), "what went out before the failure, %d bytes", rec.Body.Len())
 		Expect(m.ObserveCallCount()).To(Equal(1))
 		_, status, _, _, _ := m.ObserveArgsForCall(0)
 		Expect(status).To(Equal(200))
 
 		srv := httptest.NewServer(fh)
 		DeferCleanup(srv.Close)
-		hreq, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/plain/small", nil)
+		hreq, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/plain/tailed", nil)
 		Expect(err).NotTo(HaveOccurred())
 		resp, err := http.DefaultClient.Do(hreq)
 		Expect(err).NotTo(HaveOccurred())
 		DeferCleanup(resp.Body.Close)
 		b, err := io.ReadAll(resp.Body)
 		Expect(err).To(MatchError(io.ErrUnexpectedEOF))
-		Expect(b).To(Equal(readPayload(1024)[:10]))
+		Expect(bytes.Equal(b, data[:head])).To(BeTrue(), "%d bytes", len(b))
 	})
+	// putSnappy stores key as radosgw stores an object that snappy compressed,
+	// in blocks that stand for blockLen bytes each.
+	putSnappy := func(ctx context.Context, key string, blockLen int, blocks ...[]byte) {
+		GinkgoHelper()
+		size := func(n int) uint64 { return uint64(n) } //nolint:gosec // a length is never negative
+		info := meta.CompressionInfo{Type: compression.Snappy, OrigSize: size(blockLen * len(blocks))}
+		var stored []byte
+		for i, b := range blocks {
+			info.Blocks = append(info.Blocks, meta.CompressionBlock{OldOfs: size(blockLen * i), NewOfs: size(len(stored)), Len: size(len(b))})
+			stored = append(stored, b...)
+		}
+		e := denc.NewEncoder()
+		info.Encode(e, cephlink.Release())
+		w.put(ctx, key, stored, map[string][]byte{meta.AttrCompression: e.Bytes()})
+	}
 	DescribeTable("answers a block its codec refuses before the first byte as radosgw's decompress return reads",
-		func(ret, status int, code string) {
-			decodeErr := fmt.Errorf("decoding small: %w", &compression.DecodeError{Codec: compression.Snappy, Ret: ret})
-			rec := send(w.handler(w.env(failingReads{Store: w.store, err: decodeErr}), w.alice), "GET", "/plain/small", nil)
+		func(ctx SpecContext, block []byte, status int, code string) {
+			putSnappy(ctx, "snappy", 10, block)
+			rec := do("GET", "/plain/snappy", nil)
 			Expect(rec.Code).To(Equal(status))
 			Expect(rec.Body.String()).To(ContainSubstring("<Code>" + code + "</Code>"))
 		},
-		Entry("-1, EPERM", -1, 403, "AccessDenied"),
-		Entry("-2, ENOENT", -2, 404, "NoSuchKey"),
+		Entry("-1, EPERM", noLength, 403, "AccessDenied"),
+		Entry("-2, ENOENT", noData, 404, "NoSuchKey"),
 	)
 	It("aborts the connection when a block fails to decode after the first byte", func(ctx SpecContext) {
-		decodeErr := &compression.DecodeError{Codec: compression.Snappy, Ret: -2}
-		fh := w.handler(w.env(failingReads{Store: w.store, n: 10, err: decodeErr}), w.alice)
-		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/plain/small", nil)
+		snappy, err := compression.NewEncoder(compression.Snappy, compression.EncoderOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		good, _, err := snappy.Encode(nil, readPayload(10))
+		Expect(err).NotTo(HaveOccurred())
+		putSnappy(ctx, "snappy", 10, good, noData)
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/plain/snappy", nil)
 		rec := httptest.NewRecorder()
-		Expect(func() { fh.ServeHTTP(rec, req) }).To(PanicWith(http.ErrAbortHandler))
+		Expect(func() { h.ServeHTTP(rec, req) }).To(PanicWith(http.ErrAbortHandler))
 		Expect(rec.Code).To(Equal(200))
 		Expect(rec.Body.Len()).To(Equal(10), "no error document after the bytes")
 	})
 	It("Tentacle emits x-amz-mp-parts-count on a plain GET of a multipart object; Squid does not", func(ctx SpecContext) {
-		Expect(send(w.handler(w.env(multipartObjects()), w.alice), "HEAD", "/plain/k", nil).Header()).NotTo(haveHeaderAnyCase("x-amz-mp-parts-count"))
-		tw := newReadWorld(ctx, denc.Tentacle)
-		rec := send(tw.handler(tw.env(multipartObjects()), tw.alice), "HEAD", "/plain/k", nil)
+		k := addMultipart(w.store, w.plain, "k")
+		rec := do("HEAD", "/plain/k", nil)
+		Expect(rec.Header().Get("Content-Length")).To(Equal(strconv.FormatUint(k.Size, 10)))
+		if cephlink.Release() < denc.Tentacle {
+			Expect(rec.Header()).NotTo(haveHeaderAnyCase("x-amz-mp-parts-count"))
+			return
+		}
 		Expect(exactHeader(rec.Header(), "x-amz-mp-parts-count")).To(Equal("3"))
-		Expect(rec.Header().Get("Content-Length")).To(Equal(strconv.FormatUint(goldenManifest("squid-multipart").ObjSize, 10)))
 	})
 	It("serves a part of a multipart object with its length, range and the parts count", func() {
-		rec := send(w.handler(w.env(multipartObjects()), w.alice), "GET", "/plain/k?partNumber=2", nil)
+		addMultipart(w.store, w.plain, "k")
+		rec := do("GET", "/plain/k?partNumber=2", nil)
 		Expect(rec.Code).To(Equal(200))
 		Expect(rec.Header().Get("Content-Length")).To(Equal(strconv.Itoa(8 << 20)))
 		Expect(exactHeader(rec.Header(), "x-amz-mp-parts-count")).To(Equal("3"))
-		Expect(exactHeader(rec.Header(), "ETag")).To(Equal(`"part"`), "the part head's attrs")
+		Expect(exactHeader(rec.Header(), "ETag")).To(Equal(`"`+md5Of(make([]byte, partSizes[1]))+`"`), "the part head's attrs")
 		Expect(rec.Body.Len()).To(Equal(8 << 20))
 	})
 
-	Describe("on Tentacle, a restored object", func() {
-		BeforeEach(func(ctx SpecContext) {
-			w = newReadWorld(ctx, denc.Tentacle)
-			env = w.env(nil)
-			h = w.handler(env, w.alice)
-		})
+	Describe("on Tentacle, a restored object", cephtest.On(denc.Tentacle), func() {
 		expiry := func(t time.Time) []byte {
 			e := denc.NewEncoder()
 			e.Time(t)
@@ -690,7 +648,7 @@ var _ = Describe("get_obj", func() {
 			Expect(hd).NotTo(HaveKey("X-Amz-Storage-Class"))
 		})
 		It("omits the header for a restore attr that does not decode, where radosgw terminates", func(ctx SpecContext) {
-			w.setAttrs(ctx, "small", map[string][]byte{meta.AttrRestoreStatus: {}})
+			setXattrs(w.store, w.plain, meta.ObjKey{Name: "small"}, map[string][]byte{meta.AttrRestoreStatus: {}})
 			rec := do("HEAD", "/plain/small", nil)
 			Expect(rec.Code).To(Equal(200))
 			Expect(rec.Header()).NotTo(haveHeaderAnyCase("x-amz-restore"))
@@ -700,7 +658,7 @@ var _ = Describe("get_obj", func() {
 			Expect(rec.Header()).NotTo(haveHeaderAnyCase("x-amz-restore"))
 		})
 	})
-	It("ignores the restore attrs on Squid", func(ctx SpecContext) {
+	It("ignores the restore attrs on Squid", cephtest.On(denc.Squid), func(ctx SpecContext) {
 		w.setAttrs(ctx, "small", map[string][]byte{meta.AttrRestoreStatus: {byte(meta.RestoreAlreadyInProgress)}})
 		rec := do("HEAD", "/plain/small", nil)
 		Expect(rec.Code).To(Equal(200))
@@ -708,13 +666,13 @@ var _ = Describe("get_obj", func() {
 	})
 })
 
-var _ = Describe("get_obj_tags and object get_acls", func() {
+var _ = Describe("get_obj_tags and object get_acls", cephtest.CheckCluster, func() {
 	var (
 		w *readWorld
 		h *s3.Handler
 	)
 	BeforeEach(func(ctx SpecContext) {
-		w = newReadWorld(ctx, denc.Squid)
+		w = newReadWorld(ctx, cephlink.Release())
 		h = w.handler(w.env(nil), w.alice)
 	})
 	do := func(method, target string) *httptest.ResponseRecorder { return send(h, method, target, nil) }

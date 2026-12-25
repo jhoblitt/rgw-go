@@ -1,7 +1,8 @@
+//go:build integration
+
 package s3_test
 
 import (
-	"context"
 	"net/http"
 	"strings"
 
@@ -11,20 +12,9 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
-
-// failingStats is an object store whose StatObject of key k fails.
-type failingStats struct {
-	op.ObjectStore
-	k string
-}
-
-func (o failingStats) StatObject(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error) {
-	if key.Name == o.k {
-		return nil, op.ErrServiceUnavailable
-	}
-	return o.ObjectStore.StatObject(ctx, rec, key)
-}
 
 // Tentacle's read_permissions adds x-amz-delete-marker to a GET or HEAD whose
 // object policies were refused with -ENOENT, naming whether the key's current
@@ -32,8 +22,8 @@ func (o failingStats) StatObject(ctx context.Context, rec *op.BucketRecord, key 
 // (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L1936-L1945 at v20.2.4);
 // Squid's adds nothing
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest.cc#L1893-L1933 at v19.2.6).
-var _ = Describe("x-amz-delete-marker on a missing object", func() {
-	Context("on Tentacle", func() {
+var _ = Describe("x-amz-delete-marker on a missing object", cephtest.CheckCluster, func() {
+	Context("on Tentacle", Label(denc.Tentacle.String()), func() {
 		var w *subresWorld
 		BeforeEach(func(ctx SpecContext) {
 			w = newSubresWorld(ctx, denc.Tentacle)
@@ -65,7 +55,7 @@ var _ = Describe("x-amz-delete-marker on a missing object", func() {
 			Entry("ListParts of a missing upload, whose key exists", http.MethodGet, "/plain/here?uploadId=2~nope"),
 		)
 		It("sends false when the stat of ListParts' key fails, as radosgw ignores the load's failure", func(ctx SpecContext) {
-			w.env.Objects = failingStats{ObjectStore: w.env.Objects, k: "unread"}
+			failRead(w.store, w.bucket(ctx), "unread")
 			rec := w.send(w.alice, http.MethodGet, "/plain/unread?uploadId=2~nope", "")
 			Expect(rec.Code).To(Equal(http.StatusNotFound), rec.Body.String())
 			Expect(exactHeader(rec.Header(), "x-amz-delete-marker")).To(Equal("false"))
@@ -91,8 +81,8 @@ var _ = Describe("x-amz-delete-marker on a missing object", func() {
 			Expect(rec.Header()).NotTo(haveHeaderAnyCase("x-amz-delete-marker"))
 		})
 	})
-	It("is not sent on Squid", func(ctx SpecContext) {
-		w := newSubresWorld(ctx, denc.Squid)
+	It("is not sent on Squid", Label(denc.Squid.String()), func(ctx SpecContext) {
+		w := newSubresWorld(ctx, cephlink.Release())
 		for _, m := range []string{http.MethodGet, http.MethodHead} {
 			rec := w.send(w.alice, m, "/plain/nope", "")
 			Expect(rec.Code).To(Equal(http.StatusNotFound))

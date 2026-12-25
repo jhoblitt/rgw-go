@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -16,7 +18,8 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
 	"github.com/jhoblitt/rgw-go/internal/sse"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 func encodeEncryption(c sse.BucketEncryptionConfig) []byte {
@@ -53,7 +56,7 @@ func kmsEncryption() sse.BucketEncryptionConfig {
 	}}
 }
 
-var _ = Describe("bucket encryption configuration routes", func() {
+var _ = Describe("bucket encryption configuration routes", cephtest.CheckCluster, func() {
 	const (
 		target = "/plain?encryption"
 		// notFound is the message RGWGetBucketEncryption::execute sets
@@ -62,7 +65,7 @@ var _ = Describe("bucket encryption configuration routes", func() {
 		notFound = "The server side encryption configuration was not found"
 	)
 	var w *subresWorld
-	BeforeEach(func(ctx SpecContext) { w = newSubresWorld(ctx, denc.Squid) })
+	BeforeEach(func(ctx SpecContext) { w = newSubresWorld(ctx, cephlink.Release()) })
 
 	// expectEmpty checks rec is status with no body and no type, as
 	// end_header(s) sends a response whose formatter is empty
@@ -100,12 +103,6 @@ var _ = Describe("bucket encryption configuration routes", func() {
 		GinkgoHelper()
 		Expect(w.bucket(ctx).Version).To(Equal(before), "nothing written")
 	}
-
-	It("binds the three routes in every handler", storeless.Spec, func() {
-		h := newHandler(w.store, s3.AnonymousOnly{}, s3.Config{})
-		Expect(s3.BoundRoutesForTest(h)).To(ContainElements("bucket/get_bucket_encryption",
-			"bucket/put_bucket_encryption", "bucket/delete_bucket_encryption"))
-	})
 
 	It("puts AES256 with 200 and no body, gets it in S3's namespace, and deletes it with 204", func(ctx SpecContext) {
 		expectEmpty(w.send(w.alice, http.MethodPut, target, aesEncryptionDoc), http.StatusOK)

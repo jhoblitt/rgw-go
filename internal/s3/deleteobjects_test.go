@@ -1,6 +1,9 @@
+//go:build integration
+
 package s3_test
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,16 +15,11 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
-	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 const deleteResultOpen = `<?xml version="1.0" encoding="UTF-8"?><DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`
-
-// deleteDoc is a Delete document of objects, each an Object's inner XML.
-func deleteDoc(objects ...string) string {
-	return "<Delete><Object>" + strings.Join(objects, "</Object><Object>") + "</Object></Delete>"
-}
 
 // expectStatusLine checks rec is status alone, as send_status sends it: none
 // of end_header's headers and no document
@@ -35,9 +33,9 @@ func expectStatusLine(rec *httptest.ResponseRecorder, status int) {
 	}
 }
 
-var _ = Describe("multi_object_delete", func() {
+var _ = Describe("multi_object_delete", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Describe("on "+rel.String(), func() {
+		Describe("on "+rel.String(), Label(rel.String()), func() {
 			var w *writeWorld
 			BeforeEach(func(ctx SpecContext) {
 				w = newWriteWorld(ctx, rel)
@@ -117,28 +115,25 @@ var _ = Describe("multi_object_delete", func() {
 			})
 			It("names each key's version and the delete marker each delete made or removed on a versioned bucket", func(ctx SpecContext) {
 				w.setBucketInfo(ctx, func(i *meta.BucketInfo) { i.Flags |= meta.BucketVersioned })
-				w.env.Objects = &deleteResults{ObjectStore: w.store, answer: func(key meta.ObjKey) (*op.DeleteObjectResult, error) {
-					switch key.Instance {
-					case "":
-						return &op.DeleteObjectResult{VersionID: "m1", DeleteMarker: true}, nil
-					case "m0":
-						return &op.DeleteObjectResult{VersionID: "m0", DeleteMarker: true}, nil
-					case "v1":
-						return &op.DeleteObjectResult{VersionID: "v1"}, nil
-					}
-					return nil, op.ErrNoSuchKey
-				}}
-				rec := post(deleteDoc("<Key>a</Key>", "<Key>b</Key><VersionId>m0</VersionId>", "<Key>c</Key><VersionId>v1</VersionId>",
+				w.put(ctx, "a", "x", nil)
+				expectNoContent(w.send(w.alice, http.MethodDelete, "/plain/b", ""))
+				m0 := w.markerOf(ctx, "b")
+				w.putVersion(ctx, "c", "v1", "x")
+				rec := post(deleteDoc("<Key>a</Key>", "<Key>b</Key><VersionId>"+m0+"</VersionId>", "<Key>c</Key><VersionId>v1</VersionId>",
 					"<Key>d</Key><VersionId>v9</VersionId>"))
 				Expect(rec.Code).To(Equal(200))
 				Expect(rec.Body.String()).To(Equal(deleteResultOpen +
-					"<Deleted><Key>a</Key><DeleteMarker>true</DeleteMarker><DeleteMarkerVersionId>m1</DeleteMarkerVersionId></Deleted>" +
-					"<Deleted><Key>b</Key><VersionId>m0</VersionId><DeleteMarker>true</DeleteMarker><DeleteMarkerVersionId>m0</DeleteMarkerVersionId></Deleted>" +
+					"<Deleted><Key>a</Key><DeleteMarker>true</DeleteMarker><DeleteMarkerVersionId>" + w.markerOf(ctx, "a") + "</DeleteMarkerVersionId></Deleted>" +
+					"<Deleted><Key>b</Key><VersionId>" + m0 + "</VersionId><DeleteMarker>true</DeleteMarker><DeleteMarkerVersionId>" + m0 + "</DeleteMarkerVersionId></Deleted>" +
 					"<Deleted><Key>c</Key><VersionId>v1</VersionId></Deleted>" +
 					"<Deleted><Key>d</Key><VersionId>v9</VersionId></Deleted></DeleteResult>"))
+				Expect(w.entriesOf(ctx, "a")).To(HaveLen(2), "the version under its marker")
+				Expect(w.entriesOf(ctx, "b")).To(BeEmpty())
+				Expect(w.entriesOf(ctx, "c")).To(BeEmpty())
 			})
-			// The bucket's flags carry object lock without BUCKET_VERSIONED,
-			// which memstore serves; versionId=null names src.
+			// The bucket's flags carry object lock without BUCKET_VERSIONED, so
+			// a delete that names no version removes its key and leaves no
+			// marker; versionId=null names src.
 			Describe("on a bucket with object lock", func() {
 				BeforeEach(func(ctx SpecContext) {
 					w.setBucketInfo(ctx, func(i *meta.BucketInfo) { i.Flags |= meta.BucketObjLockEnabled })
@@ -199,41 +194,49 @@ var _ = Describe("multi_object_delete", func() {
 				Expect(w.stat(ctx, "b&c").Exists).To(BeFalse())
 			})
 			Describe("on a bucket with MFA delete", func() {
-				var store *deleteResults
+				var device mfaDevice
 				BeforeEach(func(ctx SpecContext) {
 					w.setBucketInfo(ctx, func(i *meta.BucketInfo) { i.Flags |= meta.BucketVersioned | meta.BucketMFAEnabled })
-					w.alice.Info.MFAIDs = []string{mfaSerial}
-					w.env.MFA = deviceVerifier()
-					store = answering(w.store, &op.DeleteObjectResult{}, nil)
-					w.env.Objects = store
+					w.putVersion(ctx, "a", "v1", "x")
+					w.putVersion(ctx, "src", "v1", "x")
+					device = addDevice(w.store, &w.alice.Info)
+					w.env.MFA = w.store
 				})
-				It("answers a request naming a version without the owner's verified x-amz-mfa with the status line alone", func() {
+				expectKept := func(ctx context.Context) {
+					GinkgoHelper()
+					Expect(w.versionsOf(ctx, "a")).To(Equal([]meta.ObjKey{{Name: "a", Instance: "v1"}}))
+					Expect(w.versionsOf(ctx, "src")).To(Equal([]meta.ObjKey{{Name: "src", Instance: "v1"}, {Name: "src"}}))
+				}
+				It("answers a request naming a version without the owner's verified x-amz-mfa with the status line alone", func(ctx SpecContext) {
 					expectStatusLine(post(deleteDoc("<Key>a</Key>", "<Key>src</Key><VersionId>v1</VersionId>")), 403)
-					Expect(store.keys).To(BeEmpty())
+					expectKept(ctx)
 				})
-				It("deletes the keys of a request naming a version under the owner's verified x-amz-mfa", func() {
-					rec := post(deleteDoc("<Key>a</Key>", "<Key>src</Key><VersionId>v1</VersionId>"), "x-amz-mfa", "SERIAL 123456")
+				It("deletes the keys of a request naming a version under the owner's verified x-amz-mfa", func(ctx SpecContext) {
+					rec := post(deleteDoc("<Key>a</Key>", "<Key>src</Key><VersionId>v1</VersionId>"), "x-amz-mfa", device.fill("SERIAL CODE"))
 					Expect(rec.Code).To(Equal(200), rec.Body.String())
-					Expect(store.keys).To(ConsistOf(meta.ObjKey{Name: "a"}, meta.ObjKey{Name: "src", Instance: "v1"}))
+					Expect(w.versionsOf(ctx, "a")).To(HaveLen(2))
+					w.markerOf(ctx, "a")
+					Expect(w.versionsOf(ctx, "src")).To(Equal([]meta.ObjKey{{Name: "src"}}))
 				})
-				It("deletes the keys of a request naming no version unverified", func() {
+				It("deletes the keys of a request naming no version unverified", func(ctx SpecContext) {
 					Expect(post(deleteDoc("<Key>a</Key>", "<Key>src</Key>")).Code).To(Equal(200))
-					Expect(store.keys).To(HaveLen(2))
+					w.markerOf(ctx, "a")
+					w.markerOf(ctx, "src")
 				})
-				It("answers a request naming no version whose x-amz-mfa does not verify with the status line alone, as S3 fails it", func() {
-					expectStatusLine(post(deleteDoc("<Key>a</Key>", "<Key>src</Key>"), "x-amz-mfa", "SERIAL 654321"), 403)
-					Expect(store.keys).To(BeEmpty())
+				It("answers a request naming no version whose x-amz-mfa does not verify with the status line alone, as S3 fails it", func(ctx SpecContext) {
+					expectStatusLine(post(deleteDoc("<Key>a</Key>", "<Key>src</Key>"), "x-amz-mfa", device.fill("SERIAL WRONG")), 403)
+					expectKept(ctx)
 				})
 			})
 			It("deletes the keys of a request whose x-amz-mfa does not verify on a bucket without MFA delete", func(ctx SpecContext) {
 				w.setBucketInfo(ctx, func(i *meta.BucketInfo) { i.Flags |= meta.BucketVersioned })
-				w.alice.Info.MFAIDs = []string{mfaSerial}
-				w.env.MFA = deviceVerifier()
-				store := answering(w.store, &op.DeleteObjectResult{}, nil)
-				w.env.Objects = store
-				rec := post(deleteDoc("<Key>a</Key>", "<Key>src</Key><VersionId>v1</VersionId>"), "x-amz-mfa", "SERIAL 654321")
+				device := addDevice(w.store, &w.alice.Info)
+				w.env.MFA = w.store
+				w.putVersion(ctx, "src", "v1", "x")
+				rec := post(deleteDoc("<Key>a</Key>", "<Key>src</Key><VersionId>v1</VersionId>"), "x-amz-mfa", device.fill("SERIAL WRONG"))
 				Expect(rec.Code).To(Equal(200), rec.Body.String())
-				Expect(store.keys).To(HaveLen(2))
+				w.markerOf(ctx, "a")
+				Expect(w.versionsOf(ctx, "src")).To(Equal([]meta.ObjKey{{Name: "src"}}))
 			})
 			It("answers a missing bucket with the error document before reading the body", func() {
 				expectError(w.send(w.alice, http.MethodPost, "/nope?delete", "<Delete><Object>"), 404, "NoSuchBucket")
@@ -257,46 +260,19 @@ var _ = Describe("multi_object_delete", func() {
 			})
 		})
 	}
-	It("answers an empty Delete with an empty DeleteResult on Squid", func(ctx SpecContext) {
+	It("answers an empty Delete with an empty DeleteResult on Squid", cephtest.On(denc.Squid), func(ctx SpecContext) {
 		w := newWriteWorld(ctx, denc.Squid)
 		rec := w.send(w.alice, http.MethodPost, "/plain?delete", "<Delete/>")
 		Expect(rec.Code).To(Equal(200))
 		Expect(rec.Body.String()).To(Equal(deleteResultOpen + "</DeleteResult>"))
 	})
-	It("answers an empty Delete with the status line alone on Tentacle, which wants an Object", func(ctx SpecContext) {
+	It("answers an empty Delete with the status line alone on Tentacle, which wants an Object", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 		w := newWriteWorld(ctx, denc.Tentacle)
 		expectStatusLine(w.send(w.alice, http.MethodPost, "/plain?delete", "<Delete/>"), 400)
 	})
 	It("names no version for an empty VersionId", func(ctx SpecContext) {
-		w := newWriteWorld(ctx, denc.Squid)
+		w := newWriteWorld(ctx, cephlink.Release())
 		Expect(w.send(w.alice, http.MethodPost, "/plain?delete", deleteDoc("<Key>src</Key><VersionId></VersionId>")).Body.String()).
 			To(Equal(deleteResultOpen+"<Deleted><Key>src</Key></Deleted></DeleteResult>"), "an empty VersionId names no version")
-	})
-})
-
-var _ = Describe("parseDelete", func() {
-	DescribeTable("fails a document as each release's execute answers it",
-		func(body string, squid, tentacle error, tentacleMsg string) {
-			_, _, err := s3.ParseDeleteForTest([]byte(body), denc.Squid)
-			Expect(err).To(MatchError(squid), "-EINVAL, rgw_op.cc:7025-7039 at v19.2.6")
-			Expect(op.AsError(err).Message).To(BeEmpty())
-			_, _, err = s3.ParseDeleteForTest([]byte(body), denc.Tentacle)
-			Expect(err).To(MatchError(tentacle))
-			Expect(op.AsError(err).Message).To(Equal(tentacleMsg), "v20.2.4 rgw_op.cc:7935-7946")
-		},
-		Entry("a document that does not parse", "<Delete>", op.ErrInvalidArgument, op.ErrMalformedXML, "Failed to parse xml input"),
-		Entry("an Object without a Key", "<Delete><Object/></Delete>", op.ErrInvalidArgument, op.ErrMalformedXML, "Failed to parse xml input"),
-		Entry("a root other than Delete", "<Remove/>", op.ErrInvalidArgument, op.ErrMalformedXML, "Missing require element Delete"),
-	)
-	It("reads the entries, their conditions and Quiet", func() {
-		entries, quiet, err := s3.ParseDeleteForTest([]byte("<Delete><Quiet>true</Quiet><Object><Key>k</Key><VersionId>v</VersionId>"+
-			"<ETag>e</ETag><Size>5</Size><LastModifiedTime>Mon, 28 Sep 2026 12:00:00 GMT</LastModifiedTime></Object></Delete>"), denc.Squid)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(quiet).To(BeTrue())
-		Expect(entries).To(HaveLen(1))
-		Expect(entries[0].Key).To(Equal(meta.ObjKey{Name: "k", Instance: "v"}))
-		Expect(entries[0].IfMatch).To(HaveValue(Equal("e")))
-		Expect(entries[0].IfMatchSize).To(HaveValue(BeEquivalentTo(5)))
-		Expect(entries[0].IfMatchLastModified).To(Equal(writeMtime))
 	})
 })

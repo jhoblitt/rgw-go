@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -9,9 +11,10 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // allUsersURI is the AllUsers group a grant header names to make a policy
@@ -34,25 +37,10 @@ func (w *writeWorld) addBucket(ctx context.Context, name string, owner meta.Owne
 	return rec
 }
 
-// configureStoredState gives plain everything a refusal could depend on: object
-// lock, versioning, a quota no write fits, a default encryption and a block of
-// public ACLs.
-func (w *writeWorld) configureStoredState(ctx context.Context) {
-	GinkgoHelper()
-	w.setBucketInfo(ctx, func(i *meta.BucketInfo) {
-		i.Flags |= meta.BucketObjLockEnabled | meta.BucketVersioned
-		i.Quota = meta.Quota{MaxSize: -1, MaxObjects: 0, Enabled: true}
-	})
-	w.setBucketAttrs(ctx, map[string][]byte{
-		op.AttrBucketEncryption: {1},
-		op.AttrPublicAccess:     encodePublicAccess(acl.PublicAccessBlock{BlockPublicACLs: true}),
-	})
-}
-
-var _ = Describe("the object writes' authorization order", func() {
+var _ = Describe("the object writes' authorization order", cephtest.CheckCluster, func() {
 	var w *writeWorld
 	BeforeEach(func(ctx SpecContext) {
-		w = newWriteWorld(ctx, denc.Squid)
+		w = newWriteWorld(ctx, cephlink.Release())
 		// bob owns "bobs", holding "src" under his ACL and "broken", whose ACL
 		// does not decode.
 		bob := meta.UserOwner(w.bob.Info.UserID)

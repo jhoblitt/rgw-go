@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -13,19 +15,19 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/s3"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("bucket versioning routes", func() {
+var _ = Describe("bucket versioning routes", cephtest.CheckCluster, func() {
 	const (
 		enable  = `<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>`
 		suspend = `<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Suspended</Status></VersioningConfiguration>`
 	)
 	var w *subresWorld
-	BeforeEach(func(ctx SpecContext) { w = newSubresWorld(ctx, denc.Squid) })
+	BeforeEach(func(ctx SpecContext) { w = newSubresWorld(ctx, cephlink.Release()) })
 
 	setFlags := func(ctx context.Context, flags uint32) {
 		GinkgoHelper()
@@ -41,11 +43,6 @@ var _ = Describe("bucket versioning routes", func() {
 		Expect(rec.Body.String()).To(ContainSubstring("<Code>" + code + "</Code>"))
 		Expect(w.bucket(ctx).Version).To(Equal(before), "nothing written")
 	}
-
-	It("binds both routes in every handler", storeless.Spec, func() {
-		h := newHandler(w.store, s3.AnonymousOnly{}, s3.Config{})
-		Expect(s3.BoundRoutesForTest(h)).To(ContainElements("bucket/get_bucket_versioning", "bucket/set_bucket_versioning"))
-	})
 
 	DescribeTable("GET renders VersioningConfiguration in S3's namespace, with Status and MfaDelete once the bucket was versioned",
 		func(ctx SpecContext, flags uint32, inner string) {
@@ -127,17 +124,18 @@ var _ = Describe("bucket versioning routes", func() {
 		Context("with a verifier for alice's device", func() {
 			const mfaOn = `<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">` +
 				`<Status>Enabled</Status><MfaDelete>Enabled</MfaDelete></VersioningConfiguration>`
+			var device mfaDevice
 			BeforeEach(func() {
-				w.alice.Info.MFAIDs = []string{mfaSerial}
-				w.env.MFA = deviceVerifier()
+				device = addDevice(w.store, &w.alice.Info)
+				w.env.MFA = w.store
 			})
 			It("makes the MFA delete change a verified x-amz-mfa allows", func(ctx SpecContext) {
-				expectEmptyXML(w.send(w.alice, http.MethodPut, "/plain?versioning", mfaOn, "x-amz-mfa", "SERIAL 123456"), http.StatusOK)
+				expectEmptyXML(w.send(w.alice, http.MethodPut, "/plain?versioning", mfaOn, "x-amz-mfa", device.fill("SERIAL CODE")), http.StatusOK)
 				Expect(w.bucket(ctx).Info.Flags).To(Equal(uint32(meta.BucketVersioned | meta.BucketMFAEnabled)))
 			})
 			It("refuses it with 403 AccessDenied for a code the device does not take, writing nothing", func(ctx SpecContext) {
 				before := w.bucket(ctx).Version
-				expectRefused(ctx, w.send(w.alice, http.MethodPut, "/plain?versioning", mfaOn, "x-amz-mfa", "SERIAL 654321"),
+				expectRefused(ctx, w.send(w.alice, http.MethodPut, "/plain?versioning", mfaOn, "x-amz-mfa", device.fill("SERIAL WRONG")),
 					before, http.StatusForbidden, "AccessDenied")
 			})
 		})

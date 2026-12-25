@@ -1,23 +1,33 @@
+//go:build integration
+
 package s3_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/xml"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/denc"
+	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/sse"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 const (
@@ -28,36 +38,6 @@ const (
 	requireSSLConfName = "rgw_crypt_require_ssl"
 )
 
-// The messages a v19.2.7 and a v20.2.4 radosgw without a key server answered
-// with, recorded on 2026-12-23 (docs/exclusions.md, "What radosgw answers
-// without a key server"), and the two rgw-go gives a name sent empty that
-// radosgw takes for none (docs/differences.md).
-const (
-	msgPair         = "Server side error - can't do sse-c & sse-kms|sse-s3"
-	msgUndecodable  = "Server side error - can't decode bucket_encryption_conf"
-	msgIncomplete   = "incomplete rest sse parms: %s not valid without kms"
-	msgMismatch     = "algorithm <%s> but got sse-kms attributes"
-	msgRetrieve     = "Failed to retrieve the actual key, kms-keyid: "
-	msgKeyIDMissing = "Server Side Encryption with KMS managed key requires HTTP header x-amz-server-side-encryption-aws-kms-key-id"
-	msgAlgorithm    = "Server Side Encryption with KMS managed key requires HTTP header x-amz-server-side-encryption : aws:kms or AES256"
-	msgEmptySSEC    = "Requests specifying Server Side Encryption with Customer provided keys must not send a server-side-encryption-customer header with no value."
-
-	msgContextBase64   = "bad context: attempt to decode a value not in base64 char set"
-	msgContextNotJSON  = "bad context: did not consume all of input: @ 1"
-	msgContextTrailing = "bad context: did not consume all of input: @ 3"
-	msgContextNUL      = "bad context: did not consume all of input: @ 2"
-	msgContextCut      = "bad context: parse error: @ 5 Invalid value."
-	msgContextArray    = "context: internal error adding defaults"
-	msgContextNumber   = "context: can't make canonical"
-)
-
-// writeAnswer is one write's answer: 200, or the status, code and message of
-// its error document.
-type writeAnswer struct {
-	Status        int
-	Code, Message string
-}
-
 func (a writeAnswer) String() string { return fmt.Sprintf("%d %s %q", a.Status, a.Code, a.Message) }
 
 var (
@@ -67,20 +47,7 @@ var (
 	insecure      = writeAnswer{Status: 400, Code: "InvalidRequest"}
 )
 
-func badArgument(msg string) writeAnswer { return writeAnswer{400, "InvalidArgument", msg} }
-
 func badContext(msg string) writeAnswer { return writeAnswer{400, "InvalidRequest", msg} }
-
-// answered is rec's answer, the message read back from the document.
-func answered(rec *httptest.ResponseRecorder) writeAnswer {
-	GinkgoHelper()
-	if rec.Code < 300 {
-		return writeAnswer{Status: rec.Code}
-	}
-	var doc struct{ Code, Message string }
-	Expect(xml.Unmarshal(rec.Body.Bytes(), &doc)).To(Succeed(), rec.Body.String())
-	return writeAnswer{rec.Code, doc.Code, doc.Message}
-}
 
 // transportCheck is where rgw_crypt_require_ssl refuses a kind of encryption
 // over plain HTTP: v19.2.7 checks every algorithm, v20.2.4 aws:kms alone, and
@@ -430,9 +397,84 @@ func cryptWorld(ctx context.Context, rel denc.Release, stored []byte) *writeWorl
 	GinkgoHelper()
 	w := newWriteWorld(ctx, rel)
 	if stored != nil {
-		w.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: stored})
+		w.setDefault(ctx, stored)
 	}
 	return w
+}
+
+// setDefault stores plain's default encryption.
+func (w *writeWorld) setDefault(ctx context.Context, stored []byte) {
+	GinkgoHelper()
+	if len(stored) > 0 {
+		w.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: stored})
+		return
+	}
+	// No gateway stores an attr of no bytes, and one that is running has the
+	// bucket in its cache.
+	site := w.store.Site
+	pool, ns, oid := w.store.Instance(w.bucket(ctx).Info.Bucket)
+	site.Apply(pool, ns, oid, func(w *radosclient.WriteOp, _ denc.Release) { w.SetXattr(op.AttrBucketEncryption, stored) })
+	store, err := site.Open(ctx, nil, driver.Options{})
+	Expect(err).NotTo(HaveOccurred())
+	w.store = store
+	w.env.Zone, w.env.Users, w.env.Accounts, w.env.Buckets, w.env.Objects = store, store, store, store, store
+	w.env.Multipart, w.env.Stats, w.env.Usage, w.env.Metadata = store, store, store, store
+}
+
+// cryptWorlds is how many worlds a spec of many rows serves them from.
+const cryptWorlds = 8
+
+// cryptRow is one request into a bucket whose default encryption is stored,
+// nil for none. serve sends it, checks what came of it and returns its answer.
+type cryptRow struct {
+	stored []byte
+	serve  func(w *writeWorld) *httptest.ResponseRecorder
+}
+
+// serveCryptRows serves rows from up to worlds worlds at once. A row finds
+// plain as newWriteWorld left it but for the default: a refused one leaves it
+// so, and what another stored is removed after it.
+func serveCryptRows(ctx context.Context, worlds int, rows []cryptRow) {
+	GinkgoHelper()
+	next := make(chan cryptRow, len(rows))
+	for _, r := range rows {
+		next <- r
+	}
+	close(next)
+	var wg sync.WaitGroup
+	for range min(worlds, len(rows)) {
+		w := newWriteWorld(ctx, cephlink.Release())
+		wg.Go(func() {
+			defer GinkgoRecover()
+			var stored []byte
+			for r := range next {
+				clear(w.conf)
+				switch {
+				case r.stored != nil && (stored == nil || !bytes.Equal(stored, r.stored)):
+					w.setDefault(ctx, r.stored)
+				case r.stored == nil && stored != nil:
+					Expect(w.store.PutBucketAttrs(ctx, w.bucket(ctx), nil, []string{op.AttrBucketEncryption})).To(Succeed())
+				}
+				stored = r.stored
+				if r.serve(w).Code < http.StatusMultipleChoices {
+					w.removeNew(ctx)
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// removeNew removes what a write of askingWrites or followingWrites stored,
+// and the upload of the latter.
+func (w *writeWorld) removeNew(ctx context.Context) {
+	GinkgoHelper()
+	for _, up := range w.uploads(ctx) {
+		Expect(w.send(w.alice, http.MethodDelete, "/plain/"+up.Key.Name+"?uploadId="+up.ID, "").Code).To(Equal(http.StatusNoContent))
+	}
+	for _, key := range []string{"new", "dst"} {
+		Expect(w.send(w.alice, http.MethodDelete, "/plain/"+key, "").Code).To(Equal(http.StatusNoContent))
+	}
 }
 
 // expectAnswer checks rec against want, what a refusal left in plain, and
@@ -475,6 +517,18 @@ var (
 	}
 )
 
+// everyRoute has an entry for each authentication route, in its spec's words.
+func everyRoute() []TableEntry {
+	return []TableEntry{
+		Entry("on a route that is not known", op.RouteUnknown),
+		Entry("on the anonymous route", op.RouteAnonymous),
+		Entry("signed by a v2 header", op.RouteSigV2Header),
+		Entry("signed by a v2 query", op.RouteSigV2Query),
+		Entry("signed by a v4 header", op.RouteSigV4Header),
+		Entry("signed by a v4 query", op.RouteSigV4Query),
+	}
+}
+
 // queryCase is a CreateMultipartUpload whose query names an encryption.
 type queryCase struct {
 	name, query string
@@ -515,147 +569,169 @@ func createQueryCases() []queryCase {
 // server answers: get_encryption_defaults' refusal of names and of a default,
 // and rgw_s3_prepare_encrypt's of an algorithm (docs/exclusions.md, "Key
 // management: SSE-KMS and SSE-S3 with every backend").
-var _ = Describe("the encryption a PutObject or a CreateMultipartUpload asks for, itself or through its bucket's default", func() {
+var _ = Describe("the encryption a PutObject or a CreateMultipartUpload asks for, itself or through its bucket's default", cephtest.CheckCluster, func() {
 	for _, a := range askingWrites {
 		for _, c := range allCryptCases() {
 			It(fmt.Sprintf("answers a %s asking by its headers over each transport, per release: %s", a.name, c.name), func(ctx SpecContext) {
-				for _, rel := range sseReleases {
-					for tls, origin := range transports {
-						w := cryptWorld(ctx, rel, c.stored)
+				rel := cephlink.Release()
+				var rows []cryptRow
+				for tls, origin := range transports {
+					rows = append(rows, cryptRow{c.stored, func(w *writeWorld) *httptest.ResponseRecorder {
 						rec := a.send(w, op.RouteSigV4Header, w.alice, origin, "", c.hdr...)
 						expectAnswer(ctx, w, a, rec, c.wantOf(a).at(rel, tls), c.attrs, fmt.Sprintf("release %d, tls %t", rel, tls))
-					}
+						return rec
+					}})
 				}
+				serveCryptRows(ctx, 1, rows)
 			})
 
 			It(fmt.Sprintf("tells a requester the bucket refuses only what the request shows, for a %s: %s", a.name, c.name), func(ctx SpecContext) {
-				for _, rel := range sseReleases {
-					for tls, origin := range transports {
-						w := cryptWorld(ctx, rel, c.stored)
+				rel := cephlink.Release()
+				var rows []cryptRow
+				for tls, origin := range transports {
+					rows = append(rows, cryptRow{c.stored, func(w *writeWorld) *httptest.ResponseRecorder {
 						want := accessDenied
 						if c.early && a.early {
 							want = c.want.at(rel, tls)
 						}
 						rec := a.send(w, op.RouteSigV4Header, w.bob, origin, "", c.hdr...)
 						expectAnswer(ctx, w, a, rec, want, nil, fmt.Sprintf("release %d, tls %t", rel, tls))
-					}
+						return rec
+					}})
 				}
+				serveCryptRows(ctx, 1, rows)
 			})
 		}
 	}
 
 	It("answers as over TLS over plain HTTP when rgw_crypt_require_ssl is off", func(ctx SpecContext) {
-		for _, rel := range sseReleases {
-			for _, a := range askingWrites {
-				for _, c := range allCryptCases() {
-					w := cryptWorld(ctx, rel, c.stored)
+		rel := cephlink.Release()
+		var rows []cryptRow
+		for _, a := range askingWrites {
+			for _, c := range allCryptCases() {
+				rows = append(rows, cryptRow{c.stored, func(w *writeWorld) *httptest.ResponseRecorder {
 					w.conf[requireSSLConfName] = "false"
 					rec := a.send(w, op.RouteSigV4Header, w.alice, overHTTP, "", c.hdr...)
 					Expect(answered(rec)).To(Equal(c.wantOf(a).at(rel, true)), "release %d, %s, %s", rel, a.name, c.name)
-				}
+					return rec
+				}})
 			}
 		}
+		serveCryptRows(ctx, cryptWorlds, rows)
 	})
 
 	It("answers the bucket's default to a versioned bucket's writes, leaving no version", func(ctx SpecContext) {
-		for _, rel := range sseReleases {
-			w := cryptWorld(ctx, rel, defaultRule("AES256", "", false))
-			w.setBucketInfo(ctx, func(i *meta.BucketInfo) { i.Flags |= meta.BucketVersioned })
-			for _, a := range askingWrites {
-				rec := a.send(w, op.RouteSigV4Header, w.alice, overTLS, "")
-				Expect(answered(rec)).To(Equal(badArgument("")), "release %d, %s", rel, a.name)
-			}
-			expectBucketUntouched(ctx, w, fmt.Sprintf("release %d", rel))
+		rel := cephlink.Release()
+		w := cryptWorld(ctx, rel, defaultRule("AES256", "", false))
+		w.setBucketInfo(ctx, func(i *meta.BucketInfo) { i.Flags |= meta.BucketVersioned })
+		for _, a := range askingWrites {
+			rec := a.send(w, op.RouteSigV4Header, w.alice, overTLS, "")
+			Expect(answered(rec)).To(Equal(badArgument("")), "release %d, %s", rel, a.name)
 		}
+		expectBucketUntouched(ctx, w, fmt.Sprintf("release %d", rel))
 	})
 
 	Describe("named in the query", func() {
 		It("is a PutObject's as its headers', in any case, on the routes that take a query's encryption", func(ctx SpecContext) {
-			for _, rel := range sseReleases {
-				for name, route := range signedQueryRoutes {
-					for _, c := range allCryptCases() {
-						if len(c.hdr) == 0 || c.hdr[0] == sseCopyKeyHeader {
-							continue
-						}
-						for spelling, spell := range querySpellings {
-							w := cryptWorld(ctx, rel, c.stored)
+			rel := cephlink.Release()
+			var rows []cryptRow
+			for name, route := range signedQueryRoutes {
+				for _, c := range allCryptCases() {
+					if len(c.hdr) == 0 || c.hdr[0] == sseCopyKeyHeader {
+						continue
+					}
+					for spelling, spell := range querySpellings {
+						rows = append(rows, cryptRow{c.stored, func(w *writeWorld) *httptest.ResponseRecorder {
 							rec := askingWrites[0].send(w, route, w.alice, overTLS, queryNames(c.hdr, spell))
 							expectAnswer(ctx, w, askingWrites[0], rec, c.want.at(rel, true), nil,
 								fmt.Sprintf("release %d, %s, %s: %s", rel, name, spelling, c.name))
-						}
+							return rec
+						}})
 					}
 				}
 			}
+			serveCryptRows(ctx, cryptWorlds, rows)
 		})
 
 		It("is a CreateMultipartUpload's when it asks, on every route, and otherwise ignored", func(ctx SpecContext) {
-			for _, rel := range sseReleases {
-				for _, routes := range []map[string]op.AuthRoute{signedQueryRoutes, unsignedQueryRoutes} {
-					for name, route := range routes {
-						for _, c := range createQueryCases() {
-							for tls, origin := range transports {
-								why := fmt.Sprintf("release %d, %s, tls %t: %s", rel, name, tls, c.name)
-								w := newWriteWorld(ctx, rel)
-								expectAnswer(ctx, w, askingWrites[1], askingWrites[1].send(w, route, w.alice, origin, c.query, c.hdr...), c.want.at(rel, tls), nil, why)
-
-								w = newWriteWorld(ctx, rel)
-								expectAnswer(ctx, w, askingWrites[1], askingWrites[1].send(w, route, w.bob, origin, c.query, c.hdr...), accessDenied, nil, why)
-							}
+			rel := cephlink.Release()
+			var rows []cryptRow
+			for _, routes := range []map[string]op.AuthRoute{signedQueryRoutes, unsignedQueryRoutes} {
+				for name, route := range routes {
+					for _, c := range createQueryCases() {
+						for tls, origin := range transports {
+							why := fmt.Sprintf("release %d, %s, tls %t: %s", rel, name, tls, c.name)
+							rows = append(rows, cryptRow{nil, func(w *writeWorld) *httptest.ResponseRecorder {
+								rec := askingWrites[1].send(w, route, w.alice, origin, c.query, c.hdr...)
+								expectAnswer(ctx, w, askingWrites[1], rec, c.want.at(rel, tls), nil, why)
+								return rec
+							}}, cryptRow{nil, func(w *writeWorld) *httptest.ResponseRecorder {
+								rec := askingWrites[1].send(w, route, w.bob, origin, c.query, c.hdr...)
+								expectAnswer(ctx, w, askingWrites[1], rec, accessDenied, nil, why)
+								return rec
+							}})
 						}
 					}
 				}
 			}
+			serveCryptRows(ctx, cryptWorlds, rows)
 		})
 
 		It("only refuses a PutObject on the routes whose signature leaves the query's encryption out", func(ctx SpecContext) {
-			for _, rel := range sseReleases {
-				for name, route := range unsignedQueryRoutes {
-					for _, c := range []struct {
-						name, query string
-						hdr         []string
-						want        writeAnswer
-						early       bool
-					}{
-						{name: "AES256", query: "x-amz-server-side-encryption=AES256", want: badArgument("")},
-						{name: "aws:kms", query: "x-amz-server-side-encryption=aws:kms", want: badArgument(msgKeyIDMissing)},
-						{name: "a key id alone", query: "x-amz-server-side-encryption-aws-kms-key-id=k", want: incomplete(sseKMSKeyHeader).answer, early: true},
-						{name: "the SSE-C algorithm", query: "x-amz-server-side-encryption-customer-algorithm=AES256", want: notServed, early: true},
-						{name: "an SSE-C name beside a header's AES256", query: "x-amz-server-side-encryption-customer-algorithm=AES256", hdr: []string{sseHeaderName, "AES256"}, want: badArgument(msgPair), early: true},
-						{name: "an empty algorithm", query: "x-amz-server-side-encryption=", want: badArgument(msgAlgorithm), early: true},
-						{name: "a header's AES256 beside an empty query one", query: "x-amz-server-side-encryption=", hdr: []string{sseHeaderName, "AES256"}, want: badArgument("")},
-						{name: "a query's AES256 beside an empty header", query: "x-amz-server-side-encryption=AES256", hdr: []string{sseHeaderName, ""}, want: badArgument("")},
-						{name: "a header's aws:kms, which takes no key id from the query", query: "x-amz-server-side-encryption-aws-kms-key-id=k", hdr: []string{sseHeaderName, "aws:kms"}, want: badArgument(msgKeyIDMissing)},
-						{name: "a header's aws:kms, which takes no context from the query", query: "x-amz-server-side-encryption-context=" + url.QueryEscape("%%%"), hdr: []string{sseHeaderName, "aws:kms", sseKMSKeyHeader, "k"}, want: badArgument(msgRetrieve + "k")},
-						{name: "a header's AES256 beside a query's key id", query: "x-amz-server-side-encryption-aws-kms-key-id=k", hdr: []string{sseHeaderName, "AES256"}, want: mismatch("AES256").answer, early: true},
-					} {
-						why := fmt.Sprintf("release %d, %s: %s", rel, name, c.name)
-						w := newWriteWorld(ctx, rel)
-						expectAnswer(ctx, w, askingWrites[0], askingWrites[0].send(w, route, w.alice, overTLS, c.query, c.hdr...), c.want, nil, why)
-						refused := accessDenied
-						if c.early {
-							refused = c.want
-						}
-						expectAnswer(ctx, w, askingWrites[0], askingWrites[0].send(w, route, w.bob, overTLS, c.query, c.hdr...), refused, nil, why)
+			rel := cephlink.Release()
+			var rows []cryptRow
+			for name, route := range unsignedQueryRoutes {
+				for _, c := range []struct {
+					name, query string
+					hdr         []string
+					want        writeAnswer
+					early       bool
+				}{
+					{name: "AES256", query: "x-amz-server-side-encryption=AES256", want: badArgument("")},
+					{name: "aws:kms", query: "x-amz-server-side-encryption=aws:kms", want: badArgument(msgKeyIDMissing)},
+					{name: "a key id alone", query: "x-amz-server-side-encryption-aws-kms-key-id=k", want: incomplete(sseKMSKeyHeader).answer, early: true},
+					{name: "the SSE-C algorithm", query: "x-amz-server-side-encryption-customer-algorithm=AES256", want: notServed, early: true},
+					{name: "an SSE-C name beside a header's AES256", query: "x-amz-server-side-encryption-customer-algorithm=AES256", hdr: []string{sseHeaderName, "AES256"}, want: badArgument(msgPair), early: true},
+					{name: "an empty algorithm", query: "x-amz-server-side-encryption=", want: badArgument(msgAlgorithm), early: true},
+					{name: "a header's AES256 beside an empty query one", query: "x-amz-server-side-encryption=", hdr: []string{sseHeaderName, "AES256"}, want: badArgument("")},
+					{name: "a query's AES256 beside an empty header", query: "x-amz-server-side-encryption=AES256", hdr: []string{sseHeaderName, ""}, want: badArgument("")},
+					{name: "a header's aws:kms, which takes no key id from the query", query: "x-amz-server-side-encryption-aws-kms-key-id=k", hdr: []string{sseHeaderName, "aws:kms"}, want: badArgument(msgKeyIDMissing)},
+					{name: "a header's aws:kms, which takes no context from the query", query: "x-amz-server-side-encryption-context=" + url.QueryEscape("%%%"), hdr: []string{sseHeaderName, "aws:kms", sseKMSKeyHeader, "k"}, want: badArgument(msgRetrieve + "k")},
+					{name: "a header's AES256 beside a query's key id", query: "x-amz-server-side-encryption-aws-kms-key-id=k", hdr: []string{sseHeaderName, "AES256"}, want: mismatch("AES256").answer, early: true},
+				} {
+					why := fmt.Sprintf("release %d, %s: %s", rel, name, c.name)
+					refused := accessDenied
+					if c.early {
+						refused = c.want
 					}
+					rows = append(rows, cryptRow{nil, func(w *writeWorld) *httptest.ResponseRecorder {
+						rec := askingWrites[0].send(w, route, w.alice, overTLS, c.query, c.hdr...)
+						expectAnswer(ctx, w, askingWrites[0], rec, c.want, nil, why)
+						return rec
+					}}, cryptRow{nil, func(w *writeWorld) *httptest.ResponseRecorder {
+						rec := askingWrites[0].send(w, route, w.bob, overTLS, c.query, c.hdr...)
+						expectAnswer(ctx, w, askingWrites[0], rec, refused, nil, why)
+						return rec
+					}})
 				}
 			}
+			serveCryptRows(ctx, cryptWorlds, rows)
 		})
 
 		It("wins over the header on the routes that take it and loses to it on the others", func(ctx SpecContext) {
-			for _, rel := range sseReleases {
-				for _, a := range askingWrites {
-					for name, route := range signedQueryRoutes {
-						w := newWriteWorld(ctx, rel)
-						rec := a.send(w, route, w.alice, overTLS, "x-amz-server-side-encryption=AES256", sseHeaderName, "aws:kms")
-						Expect(answered(rec)).To(Equal(badArgument("")), "release %d, %s, %s", rel, a.name, name)
-						expectBucketUntouched(ctx, w, a.name)
-					}
-					for name, route := range unsignedQueryRoutes {
-						w := newWriteWorld(ctx, rel)
-						rec := a.send(w, route, w.alice, overTLS, "x-amz-server-side-encryption=AES256", sseHeaderName, "aws:kms")
-						Expect(answered(rec)).To(Equal(badArgument(msgKeyIDMissing)), "release %d, %s, %s", rel, a.name, name)
-						expectBucketUntouched(ctx, w, a.name)
-					}
+			rel := cephlink.Release()
+			for _, a := range askingWrites {
+				for name, route := range signedQueryRoutes {
+					w := newWriteWorld(ctx, rel)
+					rec := a.send(w, route, w.alice, overTLS, "x-amz-server-side-encryption=AES256", sseHeaderName, "aws:kms")
+					Expect(answered(rec)).To(Equal(badArgument("")), "release %d, %s, %s", rel, a.name, name)
+					expectBucketUntouched(ctx, w, a.name)
+				}
+				for name, route := range unsignedQueryRoutes {
+					w := newWriteWorld(ctx, rel)
+					rec := a.send(w, route, w.alice, overTLS, "x-amz-server-side-encryption=AES256", sseHeaderName, "aws:kms")
+					Expect(answered(rec)).To(Equal(badArgument(msgKeyIDMissing)), "release %d, %s, %s", rel, a.name, name)
+					expectBucketUntouched(ctx, w, a.name)
 				}
 			}
 		})
@@ -669,12 +745,11 @@ var _ = Describe("the encryption a PutObject or a CreateMultipartUpload asks for
 
 		DescribeTable("takes the one in lower case, wherever it stands, and a value over an empty one",
 			func(ctx SpecContext, query string, want writeAnswer) {
-				for _, rel := range sseReleases {
-					for name, route := range signedQueryRoutes {
-						w := newWriteWorld(ctx, rel)
-						rec := askingWrites[0].send(w, route, w.alice, overTLS, query)
-						expectAnswer(ctx, w, askingWrites[0], rec, want, nil, fmt.Sprintf("release %d, %s", rel, name))
-					}
+				rel := cephlink.Release()
+				for name, route := range signedQueryRoutes {
+					w := newWriteWorld(ctx, rel)
+					rec := askingWrites[0].send(w, route, w.alice, overTLS, query)
+					expectAnswer(ctx, w, askingWrites[0], rec, want, nil, fmt.Sprintf("release %d, %s", rel, name))
 				}
 			},
 			Entry("before the other", lower+"ROT13&"+upper+"AES256", badArgument(msgAlgorithm)),
@@ -689,47 +764,44 @@ var _ = Describe("the encryption a PutObject or a CreateMultipartUpload asks for
 		It("shows a policy the one in lower case", func(ctx SpecContext) {
 			unlessAES256 := []byte(`{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":{"AWS":["arn:aws:iam:::user/alice"]},` +
 				`"Action":["s3:PutObject"],"Resource":["arn:aws:s3:::plain/*"],"Condition":{"StringNotEquals":{"s3:x-amz-server-side-encryption":"AES256"}}}]}`)
-			for _, rel := range sseReleases {
-				for query, want := range map[string]writeAnswer{
-					lower + "ROT13&" + upper + "AES256": accessDenied, upper + "AES256&" + lower + "ROT13": accessDenied,
-					lower + "AES256&" + upper + "ROT13": badArgument(""), upper + "ROT13&" + lower + "AES256": badArgument(""),
-				} {
-					w := newWriteWorld(ctx, rel)
-					w.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: unlessAES256})
-					rec := askingWrites[0].send(w, op.RouteSigV4Header, w.alice, overTLS, query)
-					expectAnswer(ctx, w, askingWrites[0], rec, want, nil, fmt.Sprintf("release %d, %s", rel, query))
-				}
+			rel := cephlink.Release()
+			for query, want := range map[string]writeAnswer{
+				lower + "ROT13&" + upper + "AES256": accessDenied, upper + "AES256&" + lower + "ROT13": accessDenied,
+				lower + "AES256&" + upper + "ROT13": badArgument(""), upper + "ROT13&" + lower + "AES256": badArgument(""),
+			} {
+				w := newWriteWorld(ctx, rel)
+				w.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: unlessAES256})
+				rec := askingWrites[0].send(w, op.RouteSigV4Header, w.alice, overTLS, query)
+				expectAnswer(ctx, w, askingWrites[0], rec, want, nil, fmt.Sprintf("release %d, %s", rel, query))
 			}
 		})
 	})
 
 	It("gives a CreateMultipartUpload's aws:kms header a key id from its query on the routes that sign it alone", func(ctx SpecContext) {
-		for _, rel := range sseReleases {
-			for _, routes := range []map[string]op.AuthRoute{signedQueryRoutes, unsignedQueryRoutes} {
-				for name, route := range routes {
-					want := badArgument(msgRetrieve + "k")
-					if _, unsigned := unsignedQueryRoutes[name]; unsigned {
-						want = badArgument(msgKeyIDMissing)
-					}
-					w := newWriteWorld(ctx, rel)
-					rec := askingWrites[1].send(w, route, w.alice, overTLS, "x-amz-server-side-encryption-aws-kms-key-id=k", sseHeaderName, "aws:kms")
-					expectAnswer(ctx, w, askingWrites[1], rec, want, nil, fmt.Sprintf("release %d, %s", rel, name))
+		rel := cephlink.Release()
+		for _, routes := range []map[string]op.AuthRoute{signedQueryRoutes, unsignedQueryRoutes} {
+			for name, route := range routes {
+				want := badArgument(msgRetrieve + "k")
+				if _, unsigned := unsignedQueryRoutes[name]; unsigned {
+					want = badArgument(msgKeyIDMissing)
 				}
+				w := newWriteWorld(ctx, rel)
+				rec := askingWrites[1].send(w, route, w.alice, overTLS, "x-amz-server-side-encryption-aws-kms-key-id=k", sseHeaderName, "aws:kms")
+				expectAnswer(ctx, w, askingWrites[1], rec, want, nil, fmt.Sprintf("release %d, %s", rel, name))
 			}
 		}
 	})
 
 	It("answers as over TLS a write forwarded from it, only under rgw_trust_forwarded_https", func(ctx SpecContext) {
-		for _, rel := range sseReleases {
-			for _, a := range askingWrites {
-				for _, hdr := range [][]string{{"X-Forwarded-Proto", "https"}, {"Forwarded", "for=1.2.3.4; proto=https"}} {
-					why := fmt.Sprintf("release %d, %s, %v", rel, a.name, hdr)
-					w := newWriteWorld(ctx, rel)
-					sent := append([]string{sseHeaderName, "aws:kms"}, hdr...)
-					expectAnswer(ctx, w, a, a.send(w, op.RouteSigV4Header, w.alice, overHTTP, "", sent...), insecure, nil, why)
-					w.conf["rgw_trust_forwarded_https"] = "true"
-					expectAnswer(ctx, w, a, a.send(w, op.RouteSigV4Header, w.alice, overHTTP, "", sent...), badArgument(msgKeyIDMissing), nil, why)
-				}
+		rel := cephlink.Release()
+		for _, a := range askingWrites {
+			for _, hdr := range [][]string{{"X-Forwarded-Proto", "https"}, {"Forwarded", "for=1.2.3.4; proto=https"}} {
+				why := fmt.Sprintf("release %d, %s, %v", rel, a.name, hdr)
+				w := newWriteWorld(ctx, rel)
+				sent := append([]string{sseHeaderName, "aws:kms"}, hdr...)
+				expectAnswer(ctx, w, a, a.send(w, op.RouteSigV4Header, w.alice, overHTTP, "", sent...), insecure, nil, why)
+				w.conf["rgw_trust_forwarded_https"] = "true"
+				expectAnswer(ctx, w, a, a.send(w, op.RouteSigV4Header, w.alice, overHTTP, "", sent...), badArgument(msgKeyIDMissing), nil, why)
 			}
 		}
 	})
@@ -738,55 +810,53 @@ var _ = Describe("the encryption a PutObject or a CreateMultipartUpload asks for
 	// store in the clear what a header, the query or the default asked to have
 	// encrypted. It decides who asks by the names alone, not by the rows'
 	// answers.
-	It("never stores what was asked to be encrypted, and leaves nothing behind a refusal, for every row, place and route", func(ctx SpecContext) {
-		routes := []op.AuthRoute{
-			op.RouteUnknown, op.RouteAnonymous, op.RouteSigV2Header, op.RouteSigV2Query, op.RouteSigV4Header, op.RouteSigV4Query,
-		}
-		asks := func(names []string) bool {
-			for i := 0; i+1 < len(names); i += 2 {
-				name := strings.ToLower(names[i])
-				if names[i+1] != "" && (name == "x-amz-server-side-encryption" || name == "x-amz-server-side-encryption-aws-kms-key-id" ||
-					strings.HasPrefix(name, "x-amz-server-side-encryption-customer-")) {
-					return true
+	for _, a := range askingWrites {
+		DescribeTable("never stores what was asked to be encrypted, and leaves nothing behind a refusal, for a "+a.name+"'s every row and place", func(ctx SpecContext, route op.AuthRoute) {
+			asks := func(names []string) bool {
+				for i := 0; i+1 < len(names); i += 2 {
+					name := strings.ToLower(names[i])
+					if names[i+1] != "" && (name == "x-amz-server-side-encryption" || name == "x-amz-server-side-encryption-aws-kms-key-id" ||
+						strings.HasPrefix(name, "x-amz-server-side-encryption-customer-")) {
+						return true
+					}
 				}
+				return false
 			}
-			return false
-		}
-		defaultAsks := func(stored []byte) bool {
-			d := denc.NewDecoder(stored)
-			c := sse.DecodeBucketEncryptionConfig(d)
-			return stored != nil && (d.Err() != nil || c.Rule != nil && (c.Rule.Apply.SSEAlgorithm != "" || c.Rule.Apply.KMSMasterKeyID != ""))
-		}
-		var refused, kept int
-		for _, rel := range sseReleases {
+			defaultAsks := func(stored []byte) bool {
+				d := denc.NewDecoder(stored)
+				c := sse.DecodeBucketEncryptionConfig(d)
+				return stored != nil && (d.Err() != nil || c.Rule != nil && (c.Rule.Apply.SSEAlgorithm != "" || c.Rule.Apply.KMSMasterKeyID != ""))
+			}
+			var refused, kept atomic.Int64
+			rel := cephlink.Release()
+			var rows []cryptRow
 			for _, c := range allCryptCases() {
-				for _, a := range askingWrites {
-					for _, route := range routes {
-						for _, inQuery := range []bool{false, true} {
-							for _, origin := range transports {
-								w := cryptWorld(ctx, rel, c.stored)
-								hdr, query := c.hdr, ""
-								if inQuery {
-									hdr, query = nil, queryNames(c.hdr, strings.ToLower)
-								}
-								rec := a.send(w, route, w.alice, origin, query, hdr...)
-								why := fmt.Sprintf("release %d, %s, %s, route %d, in the query %t, %s: %s", rel, c.name, a.name, route, inQuery, origin, rec.Body.String())
-								if rec.Code >= 300 {
-									refused++
-									expectBucketUntouched(ctx, w, why)
-									continue
-								}
-								kept++
-								Expect(asks(c.hdr) || defaultAsks(c.stored)).To(BeFalse(), why)
-							}
+				for _, inQuery := range []bool{false, true} {
+					for _, origin := range transports {
+						hdr, query := c.hdr, ""
+						if inQuery {
+							hdr, query = nil, queryNames(c.hdr, strings.ToLower)
 						}
+						rows = append(rows, cryptRow{c.stored, func(w *writeWorld) *httptest.ResponseRecorder {
+							rec := a.send(w, route, w.alice, origin, query, hdr...)
+							why := fmt.Sprintf("release %d, %s, %s, route %d, in the query %t, %s: %s", rel, c.name, a.name, route, inQuery, origin, rec.Body.String())
+							if rec.Code >= 300 {
+								refused.Add(1)
+								expectBucketUntouched(ctx, w, why)
+								return rec
+							}
+							kept.Add(1)
+							Expect(asks(c.hdr) || defaultAsks(c.stored)).To(BeFalse(), why)
+							return rec
+						}})
 					}
 				}
 			}
-		}
-		Expect(refused).To(BeNumerically(">", 1000), "the rows were sent")
-		Expect(kept).To(BeNumerically(">", 100), "and not all refused")
-	})
+			serveCryptRows(ctx, cryptWorlds, rows)
+			Expect(refused.Load()).To(BeNumerically(">", 200), "the rows were sent")
+			Expect(kept.Load()).To(BeNumerically(">", 20), "and not all refused")
+		}, everyRoute())
+	}
 
 	Describe("to a bucket policy", func() {
 		deny := func(condition string) []byte {
@@ -805,16 +875,15 @@ var _ = Describe("the encryption a PutObject or a CreateMultipartUpload asks for
 		// CreateMultipartUpload's, whose are read after it.
 		DescribeTable("shows a default to a PutObject and only the request's names to a CreateMultipartUpload",
 			func(ctx SpecContext, stored []byte, hdr []string, bucketPolicy []byte, put, create writeAnswer) {
-				for _, rel := range sseReleases {
-					for i, want := range []writeAnswer{put, create} {
-						a := askingWrites[i]
-						w := cryptWorld(ctx, rel, stored)
-						w.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: bucketPolicy})
-						rec := a.send(w, op.RouteSigV4Header, w.alice, overTLS, "", hdr...)
-						Expect(answered(rec)).To(Equal(want), "release %d, %s", rel, a.name)
-						if want.Status != 200 {
-							expectBucketUntouched(ctx, w, a.name)
-						}
+				rel := cephlink.Release()
+				for i, want := range []writeAnswer{put, create} {
+					a := askingWrites[i]
+					w := cryptWorld(ctx, rel, stored)
+					w.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: bucketPolicy})
+					rec := a.send(w, op.RouteSigV4Header, w.alice, overTLS, "", hdr...)
+					Expect(answered(rec)).To(Equal(want), "release %d, %s", rel, a.name)
+					if want.Status != 200 {
+						expectBucketUntouched(ctx, w, a.name)
 					}
 				}
 			},
@@ -853,121 +922,121 @@ var _ = Describe("the encryption a PutObject or a CreateMultipartUpload asks for
 
 		// Tentacle's rgw_iam_add_crypt_attrs adds the key and Squid's does not.
 		It("shows a CreateMultipartUpload's SSE-C algorithm on Tentacle alone, before its 501", func(ctx SpecContext) {
-			for rel, want := range map[denc.Release]writeAnswer{denc.Squid: accessDenied, denc.Tentacle: notServed} {
-				w := newWriteWorld(ctx, rel)
-				w.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: null("s3:x-amz-server-side-encryption-customer-algorithm")})
-				rec := askingWrites[1].send(w, op.RouteSigV4Header, w.alice, overTLS, "", sseCAlgorithmHeader, "AES256")
-				expectAnswer(ctx, w, askingWrites[1], rec, want, nil, fmt.Sprintf("release %d", rel))
+			rel := cephlink.Release()
+			want := accessDenied
+			if rel >= denc.Tentacle {
+				want = notServed
 			}
+			w := newWriteWorld(ctx, rel)
+			w.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: null("s3:x-amz-server-side-encryption-customer-algorithm")})
+			rec := askingWrites[1].send(w, op.RouteSigV4Header, w.alice, overTLS, "", sseCAlgorithmHeader, "AES256")
+			expectAnswer(ctx, w, askingWrites[1], rec, want, nil, fmt.Sprintf("release %d", rel))
 		})
 
 		It("shows a query's algorithm to a PutObject on the routes that sign it alone, and to a CreateMultipartUpload on none", func(ctx SpecContext) {
-			for _, rel := range sseReleases {
-				for route, reads := range map[op.AuthRoute]bool{
-					op.RouteSigV4Header: true, op.RouteSigV4Query: true, op.RouteAnonymous: true,
-					op.RouteSigV2Header: false, op.RouteSigV2Query: false, op.RouteUnknown: false,
-				} {
-					for i, a := range askingWrites {
-						w := newWriteWorld(ctx, rel)
-						w.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: null(algorithmKey)})
-						want := accessDenied
-						if reads && i == 0 {
-							want = badArgument("")
-						}
-						rec := a.send(w, route, w.alice, overTLS, "x-amz-server-side-encryption=AES256")
-						Expect(answered(rec)).To(Equal(want), "release %d, %s, route %d", rel, a.name, route)
-						expectBucketUntouched(ctx, w, a.name)
+			rel := cephlink.Release()
+			for route, reads := range map[op.AuthRoute]bool{
+				op.RouteSigV4Header: true, op.RouteSigV4Query: true, op.RouteAnonymous: true,
+				op.RouteSigV2Header: false, op.RouteSigV2Query: false, op.RouteUnknown: false,
+			} {
+				for i, a := range askingWrites {
+					w := newWriteWorld(ctx, rel)
+					w.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: null(algorithmKey)})
+					want := accessDenied
+					if reads && i == 0 {
+						want = badArgument("")
 					}
+					rec := a.send(w, route, w.alice, overTLS, "x-amz-server-side-encryption=AES256")
+					Expect(answered(rec)).To(Equal(want), "release %d, %s, route %d", rel, a.name, route)
+					expectBucketUntouched(ctx, w, a.name)
 				}
 			}
 		})
 
 		It("shows the header's algorithm and not the query's on SigV2", func(ctx SpecContext) {
-			for _, rel := range sseReleases {
-				for _, route := range []op.AuthRoute{op.RouteSigV2Header, op.RouteSigV2Query} {
-					for value, want := range map[string]writeAnswer{"AES256": badArgument(msgKeyIDMissing), "aws:kms": accessDenied} {
-						w := newWriteWorld(ctx, rel)
-						w.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: equals(algorithmKey, value)})
-						rec := askingWrites[0].send(w, route, w.alice, overTLS, "x-amz-server-side-encryption=AES256", sseHeaderName, "aws:kms")
-						Expect(answered(rec)).To(Equal(want), "release %d, route %d, a Deny of %s", rel, route, value)
-					}
+			rel := cephlink.Release()
+			for _, route := range []op.AuthRoute{op.RouteSigV2Header, op.RouteSigV2Query} {
+				for value, want := range map[string]writeAnswer{"AES256": badArgument(msgKeyIDMissing), "aws:kms": accessDenied} {
+					w := newWriteWorld(ctx, rel)
+					w.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: equals(algorithmKey, value)})
+					rec := askingWrites[0].send(w, route, w.alice, overTLS, "x-amz-server-side-encryption=AES256", sseHeaderName, "aws:kms")
+					Expect(answered(rec)).To(Equal(want), "release %d, route %d, a Deny of %s", rel, route, value)
 				}
 			}
 		})
 	})
 
 	It("refuses in radosgw's order: the default's names before the ACL's grantees, its algorithm after them and after the size", func(ctx SpecContext) {
-		for _, rel := range sseReleases {
-			noUser := []string{"X-Amz-Grant-Read", `id="nobody"`}
-			for _, a := range askingWrites {
-				w := cryptWorld(ctx, rel, defaultRule("AES256", "", true))
-				Expect(answered(a.send(w, op.RouteSigV4Header, w.alice, overTLS, "", noUser...))).To(Equal(mismatch("AES256").answer), "release %d, %s", rel, a.name)
-				w = cryptWorld(ctx, rel, []byte{1})
-				Expect(answered(a.send(w, op.RouteSigV4Header, w.alice, overTLS, "", noUser...))).To(Equal(badArgument(msgUndecodable)), "release %d, %s", rel, a.name)
-				w = cryptWorld(ctx, rel, defaultRule("AES256", "", false))
-				Expect(answered(a.send(w, op.RouteSigV4Header, w.alice, overTLS, "", noUser...)).Code).To(Equal("NoSuchKey"), "release %d, %s", rel, a.name)
-			}
-			w := cryptWorld(ctx, rel, defaultRule("AES256", "", false))
-			w.conf["rgw_max_put_size"] = "0"
-			Expect(answered(askingWrites[0].send(w, op.RouteSigV4Header, w.alice, overTLS, "")).Code).To(Equal("EntityTooLarge"), "release %d", rel)
+		rel := cephlink.Release()
+		noUser := []string{"X-Amz-Grant-Read", `id="nobody"`}
+		for _, a := range askingWrites {
+			w := cryptWorld(ctx, rel, defaultRule("AES256", "", true))
+			Expect(answered(a.send(w, op.RouteSigV4Header, w.alice, overTLS, "", noUser...))).To(Equal(mismatch("AES256").answer), "release %d, %s", rel, a.name)
+			w = cryptWorld(ctx, rel, []byte{1})
+			Expect(answered(a.send(w, op.RouteSigV4Header, w.alice, overTLS, "", noUser...))).To(Equal(badArgument(msgUndecodable)), "release %d, %s", rel, a.name)
 			w = cryptWorld(ctx, rel, defaultRule("AES256", "", false))
-			w.setBucketInfo(ctx, func(i *meta.BucketInfo) { i.Quota = meta.Quota{MaxSize: -1, MaxObjects: 0, Enabled: true} })
-			Expect(answered(askingWrites[0].send(w, op.RouteSigV4Header, w.alice, overTLS, "")).Code).To(Equal("QuotaExceeded"), "release %d", rel)
+			Expect(answered(a.send(w, op.RouteSigV4Header, w.alice, overTLS, "", noUser...)).Code).To(Equal("NoSuchKey"), "release %d, %s", rel, a.name)
 		}
+		w := cryptWorld(ctx, rel, defaultRule("AES256", "", false))
+		w.conf["rgw_max_put_size"] = "0"
+		Expect(answered(askingWrites[0].send(w, op.RouteSigV4Header, w.alice, overTLS, "")).Code).To(Equal("EntityTooLarge"), "release %d", rel)
+		w = cryptWorld(ctx, rel, defaultRule("AES256", "", false))
+		w.setBucketInfo(ctx, func(i *meta.BucketInfo) { i.Quota = meta.Quota{MaxSize: -1, MaxObjects: 0, Enabled: true} })
+		Expect(answered(askingWrites[0].send(w, op.RouteSigV4Header, w.alice, overTLS, "")).Code).To(Equal("QuotaExceeded"), "release %d", rel)
 	})
 
 	// init_processing refuses the storage class and the canned ACL before
 	// get_params reads the default, which reads the encryption before the tags,
 	// and get_encrypt_filter runs before the checksum request is read.
 	It("refuses a PutObject in radosgw's order: its storage class, its canned ACL, its encryption, its tags, then its checksum", func(ctx SpecContext) {
-		for _, rel := range sseReleases {
-			why := fmt.Sprintf("release %d", rel)
-			for _, a := range askingWrites {
-				w := cryptWorld(ctx, rel, []byte{1})
-				rec := a.send(w, op.RouteSigV4Header, w.alice, overTLS, "", "X-Amz-Storage-Class", "NOSUCHCLASS")
-				expectAnswer(ctx, w, a, rec, badArgument(""), nil, why+", "+a.name)
-			}
-			put := askingWrites[0]
+		rel := cephlink.Release()
+		why := fmt.Sprintf("release %d", rel)
+		for _, a := range askingWrites {
 			w := cryptWorld(ctx, rel, []byte{1})
-			w.setBucketAttrs(ctx, map[string][]byte{op.AttrPublicAccess: encodePublicAccess(acl.PublicAccessBlock{BlockPublicACLs: true})})
-			expectAnswer(ctx, w, put, put.send(w, op.RouteSigV4Header, w.alice, overTLS, "", "X-Amz-Acl", "public-read"), accessDenied, nil, why)
-
-			w = newWriteWorld(ctx, rel)
-			rec := put.send(w, op.RouteSigV4Header, w.alice, overTLS, "", sseContextHeader, "e30=", "X-Amz-Tagging", "a=1&a=2")
-			expectAnswer(ctx, w, put, rec, incomplete(sseContextHeader).answer, nil, why)
-			rec = put.send(w, op.RouteSigV4Header, w.alice, overTLS, "", sseHeaderName, "aws:kms", "X-Amz-Checksum-Algorithm", "NOSUCHSUM")
-			expectAnswer(ctx, w, put, rec, badArgument(msgKeyIDMissing), nil, why)
+			rec := a.send(w, op.RouteSigV4Header, w.alice, overTLS, "", "X-Amz-Storage-Class", "NOSUCHCLASS")
+			expectAnswer(ctx, w, a, rec, badArgument(""), nil, why+", "+a.name)
 		}
+		put := askingWrites[0]
+		w := cryptWorld(ctx, rel, []byte{1})
+		w.setBucketAttrs(ctx, map[string][]byte{op.AttrPublicAccess: encodePublicAccess(acl.PublicAccessBlock{BlockPublicACLs: true})})
+		expectAnswer(ctx, w, put, put.send(w, op.RouteSigV4Header, w.alice, overTLS, "", "X-Amz-Acl", "public-read"), accessDenied, nil, why)
+
+		w = newWriteWorld(ctx, rel)
+		rec := put.send(w, op.RouteSigV4Header, w.alice, overTLS, "", sseContextHeader, "e30=", "X-Amz-Tagging", "a=1&a=2")
+		expectAnswer(ctx, w, put, rec, incomplete(sseContextHeader).answer, nil, why)
+		rec = put.send(w, op.RouteSigV4Header, w.alice, overTLS, "", sseHeaderName, "aws:kms", "X-Amz-Checksum-Algorithm", "NOSUCHSUM")
+		expectAnswer(ctx, w, put, rec, badArgument(msgKeyIDMissing), nil, why)
 	})
 
 	It("refuses a CreateMultipartUpload in radosgw's order: its checksum fields, its encryption, then its metadata", func(ctx SpecContext) {
-		for _, rel := range sseReleases {
-			w := newWriteWorld(ctx, rel)
-			w.conf["rgw_max_attr_name_len"] = "30"
-			longName := []string{sseHeaderName, "AES256", "X-Amz-Meta-" + strings.Repeat("n", 40), "v"}
-			rec := askingWrites[1].send(w, op.RouteSigV4Header, w.alice, overTLS, "", longName...)
-			Expect(answered(rec)).To(Equal(badArgument("")), "release %d", rel)
-			rec = askingWrites[1].send(w, op.RouteSigV4Header, w.alice, overTLS, "", longName[2:]...)
-			Expect(answered(rec).Code).To(Equal("UnknownError"), "release %d", rel)
-			expectBucketUntouched(ctx, w, "metadata")
+		rel := cephlink.Release()
+		w := newWriteWorld(ctx, rel)
+		w.conf["rgw_max_attr_name_len"] = "30"
+		longName := []string{sseHeaderName, "AES256", "X-Amz-Meta-" + strings.Repeat("n", 40), "v"}
+		rec := askingWrites[1].send(w, op.RouteSigV4Header, w.alice, overTLS, "", longName...)
+		Expect(answered(rec)).To(Equal(badArgument("")), "release %d", rel)
+		rec = askingWrites[1].send(w, op.RouteSigV4Header, w.alice, overTLS, "", longName[2:]...)
+		Expect(answered(rec).Code).To(Equal("UnknownError"), "release %d", rel)
+		expectBucketUntouched(ctx, w, "metadata")
+		if rel < denc.Tentacle {
+			return // Squid reads no checksum fields
 		}
-		w := newWriteWorld(ctx, denc.Tentacle)
-		rec := askingWrites[1].send(w, op.RouteSigV4Header, w.alice, overTLS, "", sseHeaderName, "AES256",
+		w = newWriteWorld(ctx, rel)
+		rec = askingWrites[1].send(w, op.RouteSigV4Header, w.alice, overTLS, "", sseHeaderName, "AES256",
 			"X-Amz-Checksum-Algorithm", "CRC64NVME", "X-Amz-Checksum-Type", "COMPOSITE")
 		Expect(answered(rec).Code).To(Equal("InvalidRequest"))
 		expectBucketUntouched(ctx, w, "checksum")
 	})
 
 	It("leaves an append to its own refusal, whatever algorithm it names or its bucket's default holds", func(ctx SpecContext) {
-		for _, rel := range sseReleases {
-			const target = overTLS + "/plain/new?append&position=0"
-			w := cryptWorld(ctx, rel, defaultRule("AES256", "", false))
-			Expect(answered(w.sendAll(w.alice, http.MethodPut, target, "x"))).To(Equal(notServed), "release %d", rel)
-			Expect(answered(w.sendAll(w.alice, http.MethodPut, target, "x", sseHeaderName, "AES256"))).To(Equal(notServed), "release %d", rel)
-			w = cryptWorld(ctx, rel, defaultRule("AES256", "", true))
-			Expect(answered(w.sendAll(w.alice, http.MethodPut, target, "x"))).To(Equal(mismatch("AES256").answer), "release %d", rel)
-			expectBucketUntouched(ctx, w, "append")
-		}
+		rel := cephlink.Release()
+		const target = overTLS + "/plain/new?append&position=0"
+		w := cryptWorld(ctx, rel, defaultRule("AES256", "", false))
+		Expect(answered(w.sendAll(w.alice, http.MethodPut, target, "x"))).To(Equal(notServed), "release %d", rel)
+		Expect(answered(w.sendAll(w.alice, http.MethodPut, target, "x", sseHeaderName, "AES256"))).To(Equal(notServed), "release %d", rel)
+		w = cryptWorld(ctx, rel, defaultRule("AES256", "", true))
+		Expect(answered(w.sendAll(w.alice, http.MethodPut, target, "x"))).To(Equal(mismatch("AES256").answer), "release %d", rel)
+		expectBucketUntouched(ctx, w, "append")
 	})
 })
 
@@ -985,63 +1054,60 @@ var (
 
 // A completion takes neither its bucket's default nor get_encryption_defaults'
 // refusals, so its 501 for a name with a value is its own.
-var _ = Describe("a CompleteMultipartUpload that names an encryption a PutObject would be answered 400 for", func() {
-	It("is 501 with the upload and its part kept, whatever the bucket's default", func(ctx SpecContext) {
-		for _, rel := range sseReleases {
-			for dflt, stored := range completionDefaults {
-				for name, hdr := range completionNames {
-					for _, inQuery := range []bool{false, true} {
-						w := newWriteWorld(ctx, rel)
-						id := plainUploadWithPart(w)
-						if stored != nil {
-							w.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: stored})
-						}
-						sent, query := hdr, ""
-						if inQuery {
-							sent, query = nil, queryNames(hdr, strings.ToLower)
-						}
-						rec := completePlain(w, op.RouteSigV4Header, id, query, sent...)
-						Expect(answered(rec)).To(Equal(notServed), "release %d, %s, a default of %s, in the query %t", rel, name, dflt, inQuery)
-						expectNotCompleted(ctx, w, id, rel)
+var _ = Describe("a CompleteMultipartUpload that names an encryption a PutObject would be answered 400 for", cephtest.CheckCluster, func() {
+	for _, dflt := range slices.Sorted(maps.Keys(completionDefaults)) {
+		It("is 501 with the upload and its part kept, whatever the bucket's default: "+dflt, func(ctx SpecContext) {
+			rel, stored := cephlink.Release(), completionDefaults[dflt]
+			for name, hdr := range completionNames {
+				for _, inQuery := range []bool{false, true} {
+					w := newWriteWorld(ctx, rel)
+					id := plainUploadWithPart(w)
+					if stored != nil {
+						w.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: stored})
 					}
+					sent, query := hdr, ""
+					if inQuery {
+						sent, query = nil, queryNames(hdr, strings.ToLower)
+					}
+					rec := completePlain(w, op.RouteSigV4Header, id, query, sent...)
+					Expect(answered(rec)).To(Equal(notServed), "release %d, %s, a default of %s, in the query %t", rel, name, dflt, inQuery)
+					expectNotCompleted(ctx, w, id, rel)
 				}
 			}
-		}
-	})
+		})
+	}
 
 	It("is 403 under a Null Deny without the header, whose key no default fills, and 501 with it", func(ctx SpecContext) {
-		for _, rel := range sseReleases {
-			for dflt, stored := range completionDefaults {
-				w := newWriteWorld(ctx, rel)
-				id := plainUploadWithPart(w)
-				attrs := map[string][]byte{op.AttrIAMPolicy: []byte(`{"Version":"2012-10-17","Statement":[{"Effect":"Deny",` +
-					`"Principal":{"AWS":["arn:aws:iam:::user/alice"]},"Action":["s3:PutObject"],"Resource":["arn:aws:s3:::plain/*"],` +
-					`"Condition":{"Null":{"s3:x-amz-server-side-encryption":"true"}}}]}`)}
-				if stored != nil {
-					attrs[op.AttrBucketEncryption] = stored
-				}
-				w.setBucketAttrs(ctx, attrs)
-				Expect(answered(completePlain(w, op.RouteSigV4Header, id, ""))).To(Equal(accessDenied), "release %d, a default of %s", rel, dflt)
-				for name, hdr := range completionNames {
-					Expect(answered(completePlain(w, op.RouteSigV4Header, id, "", hdr...))).To(Equal(notServed), "release %d, %s, a default of %s", rel, name, dflt)
-				}
-				expectNotCompleted(ctx, w, id, rel)
+		rel := cephlink.Release()
+		for dflt, stored := range completionDefaults {
+			w := newWriteWorld(ctx, rel)
+			id := plainUploadWithPart(w)
+			attrs := map[string][]byte{op.AttrIAMPolicy: []byte(`{"Version":"2012-10-17","Statement":[{"Effect":"Deny",` +
+				`"Principal":{"AWS":["arn:aws:iam:::user/alice"]},"Action":["s3:PutObject"],"Resource":["arn:aws:s3:::plain/*"],` +
+				`"Condition":{"Null":{"s3:x-amz-server-side-encryption":"true"}}}]}`)}
+			if stored != nil {
+				attrs[op.AttrBucketEncryption] = stored
 			}
+			w.setBucketAttrs(ctx, attrs)
+			Expect(answered(completePlain(w, op.RouteSigV4Header, id, ""))).To(Equal(accessDenied), "release %d, a default of %s", rel, dflt)
+			for name, hdr := range completionNames {
+				Expect(answered(completePlain(w, op.RouteSigV4Header, id, "", hdr...))).To(Equal(notServed), "release %d, %s, a default of %s", rel, name, dflt)
+			}
+			expectNotCompleted(ctx, w, id, rel)
 		}
 	})
 
 	It("completes an upload that names nothing, whatever default its bucket has by then", func(ctx SpecContext) {
-		for _, rel := range sseReleases {
-			for dflt, stored := range completionDefaults {
-				if stored == nil {
-					continue
-				}
-				w := newWriteWorld(ctx, rel)
-				id := plainUploadWithPart(w)
-				w.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: stored})
-				rec := completePlain(w, op.RouteSigV4Header, id, "")
-				Expect(rec.Code).To(Equal(200), "release %d, a default of %s: %s", rel, dflt, rec.Body.String())
+		rel := cephlink.Release()
+		for dflt, stored := range completionDefaults {
+			if stored == nil {
+				continue
 			}
+			w := newWriteWorld(ctx, rel)
+			id := plainUploadWithPart(w)
+			w.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: stored})
+			rec := completePlain(w, op.RouteSigV4Header, id, "")
+			Expect(rec.Code).To(Equal(200), "release %d, a default of %s: %s", rel, dflt, rec.Body.String())
 		}
 	})
 })

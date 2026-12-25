@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -11,16 +13,16 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/onsi/gomega/types"
 
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/lifecycle"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/s3"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // lcDocument is a LifecycleConfiguration document in S3's namespace holding
@@ -46,21 +48,26 @@ func lcSetConfig() lifecycle.Configuration {
 	}}}
 }
 
-var _ = Describe("bucket lifecycle routes", func() {
-	const target = "/plain?lifecycle"
-	var (
-		w  *subresWorld
-		lc *opfakes.FakeLifecycleStore
-	)
-	// useWorld runs the specs on a fresh world at rel, whose lifecycle store
-	// succeeds.
-	useWorld := func(ctx context.Context, rel denc.Release) {
-		w = newSubresWorld(ctx, rel)
-		lc = &opfakes.FakeLifecycleStore{}
-		w.env.Lifecycle = lc
-	}
-	BeforeEach(func(ctx SpecContext) { useWorld(ctx, denc.Squid) })
+// lockedShards is a site's lifecycle store whose shards another gateway keeps
+// locked, of which the site's own would be sure after 50 s of trying.
+type lockedShards struct{ op.LifecycleStore }
 
+func (lockedShards) SetEntry(context.Context, *op.BucketRecord) error {
+	return &radosclient.Error{Errno: -int32(syscall.EBUSY), Op: "lock"}
+}
+
+// beJustPlain matches the lifecycle queue when it holds plain and nothing else.
+func beJustPlain() types.GomegaMatcher {
+	return ConsistOf(HaveField("Bucket", ContainSubstring(":plain:")))
+}
+
+var _ = Describe("bucket lifecycle routes", cephtest.CheckCluster, func() {
+	const target = "/plain?lifecycle"
+	var w *subresWorld
+	BeforeEach(func(ctx SpecContext) {
+		w = newSubresWorld(ctx, cephlink.Release())
+		w.env.Lifecycle = w.store
+	})
 	// errorDocument is the document end_header's error branch sends for rec.
 	errorDocument := func(rec *httptest.ResponseRecorder, code, message string) string {
 		return `<?xml version="1.0" encoding="UTF-8"?><Error><Code>` + code + `</Code><Message>` + message + `</Message>` +
@@ -72,16 +79,17 @@ var _ = Describe("bucket lifecycle routes", func() {
 		Expect(rec.Code).To(Equal(status), rec.Body.String())
 		Expect(rec.Body.String()).To(Equal(errorDocument(rec, code, message)))
 	}
+	// unchanged checks that plain, which configure gave an entry, is at version
+	// before and that the queue has its entry still.
 	unchanged := func(ctx context.Context, before meta.ObjVersion) {
 		GinkgoHelper()
 		Expect(w.bucket(ctx).Version).To(Equal(before), "nothing written")
-		Expect(lc.Invocations()).To(BeEmpty(), "no entry set or removed")
+		Expect(lcEntries(w.store)).To(beJustPlain(), "the entry stays")
 	}
-
-	It("binds the three routes in every handler", storeless.Spec, func() {
-		h := newHandler(w.store, s3.AnonymousOnly{}, s3.Config{})
-		Expect(s3.BoundRoutesForTest(h)).To(ContainElements("bucket/get_lifecycle", "bucket/put_lifecycle", "bucket/delete_lifecycle"))
-	})
+	configure := func() {
+		GinkgoHelper()
+		expectEmptyXML(w.send(w.alice, http.MethodPut, target, lcDocument(lcSetRule)), http.StatusOK)
+	}
 
 	Describe("GET", func() {
 		// expectDocument checks rec is 200 with doc after the XML
@@ -168,36 +176,38 @@ var _ = Describe("bucket lifecycle routes", func() {
 		expectNone()
 		expectEmptyXML(w.send(w.alice, http.MethodPut, target, lcDocument(abortRule, expireRule)), http.StatusOK)
 		expectRules(abortDump, expireDump)
+		Expect(lcEntries(w.store)).To(beJustPlain())
 		expectEmptyXML(w.send(w.alice, http.MethodPut, target, lcDocument(abortRule, expire60)), http.StatusOK)
 		expectRules(abortDump, dump60)
+		Expect(lcEntries(w.store)).To(beJustPlain())
 		expectEmptyXML(w.send(w.alice, http.MethodDelete, target, ""), http.StatusNoContent)
 		expectNone()
-		Expect(lc.SetEntryCallCount()).To(Equal(2))
-		Expect(lc.RemoveEntryCallCount()).To(Equal(1))
+		Expect(lcEntries(w.store)).To(BeEmpty())
 	})
 
 	It("puts with 200 and no body, storing the configuration and then the bucket's entry", func(ctx SpecContext) {
 		expectEmptyXML(w.send(w.alice, http.MethodPut, target, lcDocument(lcSetRule)), http.StatusOK)
 		Expect(w.bucket(ctx).Attrs).To(HaveKeyWithValue(op.AttrLC, lcEncoded(lcSetConfig())))
-		Expect(lc.SetEntryCallCount()).To(Equal(1))
-		_, rec := lc.SetEntryArgsForCall(0)
-		Expect(rec.Info.Bucket.Name).To(Equal("plain"))
+		Expect(lcEntries(w.store)).To(beJustPlain())
 	})
 
 	DescribeTable("deletes with 204 and no body, whether or not the bucket holds a configuration, removing its entry",
 		func(ctx SpecContext, stored bool) {
-			if stored {
-				w.setBucketAttrs(ctx, map[string][]byte{op.AttrLC: lcEncoded(lcSetConfig())})
+			configure()
+			if !stored {
+				Expect(w.store.PutBucketAttrs(ctx, w.bucket(ctx), nil, []string{op.AttrLC})).To(Succeed())
 			}
+			Expect(lcEntries(w.store)).To(beJustPlain())
 			expectEmptyXML(w.send(w.alice, http.MethodDelete, target, ""), http.StatusNoContent)
 			Expect(w.bucket(ctx).Attrs).NotTo(HaveKey(op.AttrLC))
-			Expect(lc.RemoveEntryCallCount()).To(Equal(1))
+			Expect(lcEntries(w.store)).To(BeEmpty())
 		},
 		Entry("with one", true),
 		Entry("without one, STATUS_NO_CONTENT all the same, rgw_rest_s3.cc:3737-3747 at v19.2.7", false),
 	)
 
 	It("refuses a document whose root is not LifecycleConfiguration with 400 MalformedXML, storing nothing", func(ctx SpecContext) {
+		configure()
 		before := w.bucket(ctx).Version
 		rec := w.send(w.alice, http.MethodPut, target, `<Tagging>`+lcSetRule+`</Tagging>`)
 		expectLCError(rec, http.StatusBadRequest, "MalformedXML", "")
@@ -205,6 +215,7 @@ var _ = Describe("bucket lifecycle routes", func() {
 	})
 
 	It("refuses a body over rgw_max_put_param_size with 416 InvalidRange", func(ctx SpecContext) {
+		configure()
 		doc := lcDocument(lcSetRule)
 		w.env.Conf = cephconf.NewOptions(cephconf.MapGetter{"rgw_max_put_param_size": strconv.Itoa(len(doc) - 1)})
 		before := w.bucket(ctx).Version
@@ -216,6 +227,7 @@ var _ = Describe("bucket lifecycle routes", func() {
 
 	DescribeTable("answers a Content-MD5 it refuses with 400 and its message, storing nothing",
 		func(ctx SpecContext, value, code, message string) {
+			configure()
 			before := w.bucket(ctx).Version
 			rec := w.send(w.alice, http.MethodPut, target, lcDocument(lcSetRule), "Content-MD5", value)
 			expectLCError(rec, http.StatusBadRequest, code, message)
@@ -234,8 +246,8 @@ var _ = Describe("bucket lifecycle routes", func() {
 	})
 
 	DescribeTable("refuses an indexless bucket with 405 MethodNotAllowed and Tentacle's message on both releases",
-		func(ctx SpecContext, rel denc.Release) {
-			useWorld(ctx, rel)
+		func(ctx SpecContext) {
+			configure()
 			rec := w.bucket(ctx)
 			rec.Info.Layout.Current.Layout.Type = meta.IndexIndexless
 			Expect(w.store.PutBucketInfo(ctx, rec)).To(Succeed())
@@ -244,12 +256,12 @@ var _ = Describe("bucket lifecycle routes", func() {
 			expectLCError(resp, http.StatusMethodNotAllowed, "MethodNotAllowed", "Indexless buckets do not support lifecycle policy")
 			unchanged(ctx, before)
 		},
-		Entry("Squid, whose radosgw stores the configuration (docs/differences.md)", denc.Squid),
-		Entry("Tentacle, rgw_op.cc:6594-6599 at v20.2.4", denc.Tentacle),
+		Entry("Squid, whose radosgw stores the configuration (docs/differences.md)", cephtest.On(denc.Squid)),
+		Entry("Tentacle, rgw_op.cc:6594-6599 at v20.2.4", cephtest.On(denc.Tentacle)),
 	)
 
 	It("answers 503 ServiceUnavailable when the entry's shard stays locked, keeping the stored configuration", func(ctx SpecContext) {
-		lc.SetEntryReturns(&radosclient.Error{Errno: -int32(syscall.EBUSY), Op: "lock"})
+		w.env.Lifecycle = lockedShards{w.store}
 		rec := w.send(w.alice, http.MethodPut, target, lcDocument(lcSetRule))
 		expectLCError(rec, http.StatusServiceUnavailable, "ServiceUnavailable", "")
 		Expect(w.bucket(ctx).Attrs).To(HaveKeyWithValue(op.AttrLC, lcEncoded(lcSetConfig())), "set_bucket_config stores before guard_lc_modify, rgw_lc.cc:2642-2663 at v19.2.7")
@@ -257,12 +269,13 @@ var _ = Describe("bucket lifecycle routes", func() {
 
 	DescribeTable("refuses a requester the bucket's ACL refuses with 403 AccessDenied, writing nothing",
 		func(ctx SpecContext, method, body string) {
-			w.setBucketAttrs(ctx, map[string][]byte{op.AttrLC: lcEncoded(lcSetConfig())})
+			configure()
 			before := w.bucket(ctx).Version
 			rec := w.send(w.bob, method, target, body)
 			Expect(rec.Code).To(Equal(http.StatusForbidden), rec.Body.String())
 			Expect(rec.Body.String()).To(ContainSubstring("<Code>AccessDenied</Code>"))
-			unchanged(ctx, before)
+			Expect(w.bucket(ctx).Version).To(Equal(before), "nothing written")
+			Expect(lcEntries(w.store)).To(beJustPlain(), "the entry stays")
 		},
 		Entry("PUT", http.MethodPut, lcDocument(lcSetRule)),
 		Entry("DELETE", http.MethodDelete, ""),

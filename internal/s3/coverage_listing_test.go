@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -7,19 +9,20 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // docs/differences.md, "A system user's listing carries no sync fields":
 // radosgw adds RgwxTag to each entry, and VersionedEpoch and RgwxMtime to
 // each version, of a system user's listing, for multisite sync.
-var _ = Describe("a system user's listing, as docs/differences.md records it", func() {
+var _ = Describe("a system user's listing, as docs/differences.md records it", cephtest.CheckCluster, func() {
 	DescribeTable("renders no sync field, as any other user's listing",
 		func(ctx SpecContext, target string) {
-			w := newWriteWorld(ctx, denc.Squid)
+			w := newWriteWorld(ctx, cephlink.Release())
 			system := s3.AuthenticatorFunc(func(context.Context, *http.Request, op.PayloadForms) (*op.AuthResult, error) {
 				return &op.AuthResult{Identity: op.Identity{
 					User: &w.alice.Info, Owner: meta.UserOwner(w.alice.Info.UserID), OpMask: op.OpTypeAll, System: true,

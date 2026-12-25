@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -13,7 +15,8 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/s3"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // lockConfigDoc is a PutObjectLockConfiguration body in S3's namespace: a
@@ -22,10 +25,10 @@ const lockConfigDoc = `<ObjectLockConfiguration xmlns="http://s3.amazonaws.com/d
 	`<ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Days>1</Days>` +
 	`</DefaultRetention></Rule></ObjectLockConfiguration>`
 
-var _ = Describe("bucket object-lock configuration routes", func() {
+var _ = Describe("bucket object-lock configuration routes", cephtest.CheckCluster, func() {
 	const target = "/plain?object-lock"
 	var w *subresWorld
-	BeforeEach(func(ctx SpecContext) { w = newSubresWorld(ctx, denc.Squid) })
+	BeforeEach(func(ctx SpecContext) { w = newSubresWorld(ctx, cephlink.Release()) })
 
 	setFlags := func(ctx context.Context, flags uint32) {
 		GinkgoHelper()
@@ -70,11 +73,6 @@ var _ = Describe("bucket object-lock configuration routes", func() {
 		Expect(rec.Body.String()).To(Equal(errorDocument(rec, code, message)))
 		Expect(rec.Header().Get("Content-Length")).To(Equal(strconv.Itoa(rec.Body.Len())))
 	}
-
-	It("binds both routes in every handler", storeless.Spec, func() {
-		h := newHandler(w.store, s3.AnonymousOnly{}, s3.Config{})
-		Expect(s3.BoundRoutesForTest(h)).To(ContainElements("bucket/get_bucket_object_lock", "bucket/put_bucket_object_lock"))
-	})
 
 	It("puts a rule with 200 and no body, and gets it back without a namespace", func(ctx SpecContext) {
 		setFlags(ctx, meta.BucketVersioned)
@@ -200,7 +198,7 @@ var _ = Describe("bucket object-lock configuration routes", func() {
 		Expect(after.Info.Flags).To(Equal(before.Info.Flags), "rgw_op.cc:2788-2793 at v19.2.7, :3020-3025 at v20.2.4")
 		Expect(after.Version).To(Equal(before.Version), "nothing written")
 	})
-	It("serves the same on Tentacle", func(ctx SpecContext) {
+	It("serves the same on Tentacle", Label(denc.Tentacle.String()), func(ctx SpecContext) {
 		w = newSubresWorld(ctx, denc.Tentacle)
 		setFlags(ctx, meta.BucketVersioned)
 		expectEmpty(w.send(w.alice, http.MethodPut, target, lockConfigDoc))

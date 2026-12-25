@@ -1,7 +1,11 @@
+//go:build integration
+
 package s3_test
 
 import (
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -10,23 +14,37 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("get_obj_attrs", func() {
+// goldenManifest decodes a manifest radosgw wrote, from meta's goldens.
+func goldenManifest(name string) meta.Manifest {
+	GinkgoHelper()
+	b, err := os.ReadFile(filepath.Join("..", "meta", "testdata", "manifests", name+".bin"))
+	Expect(err).NotTo(HaveOccurred())
+	d := denc.NewDecoder(b)
+	m := meta.DecodeManifest(d)
+	Expect(d.Err()).NotTo(HaveOccurred())
+	return m
+}
+
+var _ = Describe("get_obj_attrs", cephtest.CheckCluster, func() {
 	const docHead = `<?xml version="1.0" encoding="UTF-8"?><GetObjectAttributes>`
 	var (
 		w *readWorld
 		h *s3.Handler
 	)
 	BeforeEach(func(ctx SpecContext) {
-		w = newReadWorld(ctx, denc.Squid)
+		w = newReadWorld(ctx, cephlink.Release())
 		h = w.handler(w.env(nil), w.alice)
 	})
 	do := func(method, target string, hdr map[string]string) *httptest.ResponseRecorder {
 		return send(h, method, target, hdr)
 	}
 	multipart := func(hdr map[string]string) *httptest.ResponseRecorder {
-		return send(w.handler(w.env(multipartObjects()), w.alice), "GET", "/plain/k?attributes", hdr)
+		addMultipart(w.store, w.plain, "k")
+		return do("GET", "/plain/k?attributes", hdr)
 	}
 
 	It("renders the requested attributes of a single-part object, on Squid too", func() {
@@ -85,12 +103,13 @@ var _ = Describe("get_obj_attrs", func() {
 		Expect(rec.Header().Get("Content-Length")).To(Equal("1024"))
 		Expect(exactHeader(rec.Header(), "ETag")).To(Equal(`"` + md5Of(readPayload(1024)) + `"`))
 	})
-	It("files a Squid request under get_obj and a Tentacle one under get_obj_attrs in the usage log", func(ctx SpecContext) {
+	It("files a Squid request under get_obj and a Tentacle one under get_obj_attrs in the usage log", func() {
+		category := "get_obj" // a Squid radosgw runs ?attributes as GetObject
+		if cephlink.Release() >= denc.Tentacle {
+			category = "get_obj_attrs"
+		}
 		Expect(do("GET", "/plain/small?attributes", nil).Code).To(Equal(200))
-		Expect(w.store.Usage()).To(ConsistOf(HaveField("Category", "get_obj")), "a Squid radosgw runs ?attributes as GetObject")
-		tw := newReadWorld(ctx, denc.Tentacle)
-		Expect(send(tw.handler(tw.env(nil), tw.alice), "GET", "/plain/small?attributes", nil).Code).To(Equal(200))
-		Expect(tw.store.Usage()).To(ConsistOf(HaveField("Category", "get_obj_attrs")))
+		Expect(w.store.Usage()).To(ConsistOf(HaveField("Category", category)))
 	})
 	It("answers a refusal with the error document", func() {
 		rec := send(w.handler(w.env(nil), w.bob), "GET", "/plain/small?attributes", nil)

@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -16,6 +18,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 	"github.com/jhoblitt/rgw-go/internal/testutil/locktest"
 )
 
@@ -35,9 +38,9 @@ var (
 	lockHoldHeaders      = []string{"X-Amz-Object-Lock-Legal-Hold", "ON"}
 )
 
-var _ = Describe("the permissions a write's object-lock headers need", func() {
+var _ = Describe("the permissions a write's object-lock headers need", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Describe("on "+rel.String(), func() {
+		Describe("on "+rel.String(), Label(rel.String()), func() {
 			var (
 				w *writeWorld
 				// writes are who's three writes of k in plain naming hdr, a
@@ -165,9 +168,9 @@ var (
 	lockShorter = retentionBody("GOVERNANCE", "2026-01-01T00:00:00Z")
 )
 
-var _ = Describe("the permissions PutObjectRetention and PutObjectLegalHold need", func() {
+var _ = Describe("the permissions PutObjectRetention and PutObjectLegalHold need", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Describe("on "+rel.String(), func() {
+		Describe("on "+rel.String(), Label(rel.String()), func() {
 			var w *writeWorld
 			BeforeEach(func(ctx SpecContext) {
 				w = newWriteWorld(ctx, rel)

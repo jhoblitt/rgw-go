@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -17,30 +19,28 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/authz"
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
 	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
+	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/s3"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// subresWorld is the memstore the bucket subresource specs run on: alice's
+// subresWorld is the store the bucket subresource specs run on: alice's
 // bucket "plain", whose ACL is her private default under "Alice", and bob,
-// who owns nothing, authorized by the policy evaluator. A storeless spec's
-// has none of them.
+// who owns nothing, authorized by the policy evaluator.
 type subresWorld struct {
-	store      *memstore.Store
+	store      *cephsite.Store
 	env        *op.Env
 	alice, bob *op.UserRecord
 }
 
 func newSubresWorld(ctx context.Context, rel denc.Release) *subresWorld {
 	GinkgoHelper()
-	if storeless.Current() {
-		return &subresWorld{env: testEnv(nil)}
-	}
-	store := memstore.New(memstore.Config{Release: rel})
+	store := newStore(ctx, storeConfig{Release: rel})
 	w := &subresWorld{store: store}
 	w.alice = store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "alice"}, DisplayName: "Alice", OpMask: op.OpTypeAll})
 	w.bob = store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "bob"}, DisplayName: "Bob", OpMask: op.OpTypeAll})
@@ -82,7 +82,7 @@ func (w *subresWorld) sendTampered(target, body string) *httptest.ResponseRecord
 // bucket is plain as stored.
 func (w *subresWorld) bucket(ctx context.Context) *op.BucketRecord {
 	GinkgoHelper()
-	rec, err := w.store.GetBucket(ctx, "", "plain")
+	rec, err := w.store.GetBucketUncached(ctx, "", "plain")
 	Expect(err).NotTo(HaveOccurred())
 	return rec
 }
@@ -91,18 +91,6 @@ func (w *subresWorld) bucket(ctx context.Context) *op.BucketRecord {
 func (w *subresWorld) setBucketAttrs(ctx context.Context, set map[string][]byte) {
 	GinkgoHelper()
 	Expect(w.store.PutBucketAttrs(ctx, w.bucket(ctx), set, nil)).To(Succeed())
-}
-
-func encodeACL(p acl.Policy) []byte {
-	e := denc.NewEncoder()
-	p.Encode(e, denc.Squid)
-	return e.Bytes()
-}
-
-func encodePublicAccess(b acl.PublicAccessBlock) []byte {
-	e := denc.NewEncoder()
-	b.Encode(e, denc.Squid)
-	return e.Bytes()
 }
 
 // expectEmptyXML checks rec is status with Content-Type: application/xml and
@@ -135,9 +123,23 @@ func expectEmptyXML(rec *httptest.ResponseRecorder, status int) {
 
 const allUsersRead = `<Grant><Grantee xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="Group"><URI>http://acs.amazonaws.com/groups/global/AllUsers</URI></Grantee><Permission>READ</Permission></Grant>`
 
-var _ = Describe("bucket get_acls and put_acls", func() {
+// anotherFirst has another gateway do write to plain, as that gateway reads it,
+// before each write of plain's record that w's gateway sends.
+func anotherFirst(ctx context.Context, w *subresWorld, write func(ctx context.Context, other op.BucketStore, plain *op.BucketRecord) error) *cephtap.Arm {
+	GinkgoHelper()
+	site := w.store.Site
+	other := site.Gateway(ctx, nil, driver.Options{})
+	return site.On(cephtap.Writes, site.At(w.store.Instance(w.bucket(ctx).Info.Bucket))).Every().Before(func(ctx context.Context, _ cephtap.Op) {
+		defer GinkgoRecover()
+		plain, err := other.GetBucketUncached(ctx, "", "plain")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(write(ctx, other, plain)).To(Succeed())
+	}).Send()
+}
+
+var _ = Describe("bucket get_acls and put_acls", cephtest.CheckCluster, func() {
 	var w *subresWorld
-	BeforeEach(func(ctx SpecContext) { w = newSubresWorld(ctx, denc.Squid) })
+	BeforeEach(func(ctx SpecContext) { w = newSubresWorld(ctx, cephlink.Release()) })
 
 	aclDoc := func(owner string, grants ...string) string {
 		return `<AccessControlPolicy xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Owner><ID>` + owner +
@@ -219,34 +221,33 @@ var _ = Describe("bucket get_acls and put_acls", func() {
 			Expect(storedACL(ctx).ACL.Grants).To(ContainElement(HaveField("Grant.ID", "bob")))
 		})
 		It("answers 409 ConcurrentModification when every try loses a race, where radosgw answers 200", func(ctx SpecContext) {
-			buckets := &opfakes.FakeBucketStore{}
-			buckets.GetBucketStub = w.store.GetBucket
-			buckets.PutBucketAttrsReturns(op.ErrConcurrentModification)
-			w.env.Buckets = buckets
+			var others int
+			races := anotherFirst(ctx, w, func(ctx context.Context, other op.BucketStore, plain *op.BucketRecord) error {
+				others++
+				return other.PutBucketAttrs(ctx, plain, map[string][]byte{meta.AttrPrefix + "other": []byte(strconv.Itoa(others))}, nil)
+			})
 			rec := w.send(w.alice, http.MethodPut, "/plain?acl", "", "x-amz-acl", "public-read", "Content-Length", "0")
 			Expect(rec.Code).To(Equal(409), "rgw_op.cc:5925-5927 at v19.2.6")
 			Expect(rec.Body.String()).To(ContainSubstring("<Code>ConcurrentModification</Code>"))
-			Expect(buckets.PutBucketAttrsCallCount()).To(Equal(16))
+			Expect(races.Hits()).To(Equal(16))
 			Expect(storedACL(ctx)).To(Equal(private()))
 		})
 		It("answers 200 without a second write when the request it lost to stored the same canned ACL", func(ctx SpecContext) {
-			buckets := &opfakes.FakeBucketStore{}
-			buckets.GetBucketStub = w.store.GetBucket
-			buckets.PutBucketAttrsStub = func(ctx context.Context, rec *op.BucketRecord, set map[string][]byte, rm []string) error {
-				if buckets.PutBucketAttrsCallCount() > 1 {
-					return w.store.PutBucketAttrs(ctx, rec, set, rm)
+			// A concurrent PUT ?acl of public-read, the request
+			// test_bucket_concurrent_set_canned_acl sends fifty times, lands
+			// before each write of this one.
+			races := anotherFirst(ctx, w, func(ctx context.Context, other op.BucketStore, _ *op.BucketRecord) error {
+				env := *w.env
+				env.Buckets = other
+				h := s3.NewHandler(&env, authAs(w.alice), testConfig(s3.Config{}))
+				if rec := serveReq(h, http.MethodPut, "/plain?acl", nil, "x-amz-acl", "public-read", "Content-Length", "0"); rec.Code != 200 {
+					return fmt.Errorf("the other PUT ?acl: %d %s", rec.Code, rec.Body)
 				}
-				// A concurrent PUT ?acl of public-read, the request
-				// test_bucket_concurrent_set_canned_acl sends fifty times, lands first.
-				winner, err := w.store.GetBucket(ctx, "", "plain")
-				Expect(err).NotTo(HaveOccurred())
-				Expect(w.store.PutBucketAttrs(ctx, winner, set, rm)).To(Succeed())
-				return op.ErrConcurrentModification
-			}
-			w.env.Buckets = buckets
+				return nil
+			})
 			rec := w.send(w.alice, http.MethodPut, "/plain?acl", "", "x-amz-acl", "public-read", "Content-Length", "0")
 			Expect(rec.Code).To(Equal(200), "radosgw answers 200 to a lost race, rgw_op.cc:5925-5927 at v19.2.6")
-			Expect(buckets.PutBucketAttrsCallCount()).To(Equal(1))
+			Expect(races.Hits()).To(Equal(1), "it writes no second time")
 			Expect(storedACL(ctx).IsPublic()).To(BeTrue())
 		})
 		It("refuses a request without a Content-Length with MissingContentLength", func() {
@@ -280,33 +281,22 @@ var _ = Describe("bucket get_acls and put_acls", func() {
 	})
 })
 
-// goneEmails is a user store whose email lookup ends as a client's
-// departure ends it: cancel runs, and the error names the email's index
-// object, as a store's read error does.
-type goneEmails struct {
-	*memstore.Store
-	cancel func()
-}
-
-func (g goneEmails) GetUserByEmail(ctx context.Context, email string) (*op.UserRecord, error) {
-	g.cancel()
-	return nil, op.FromRADOS(fmt.Errorf("reading default.rgw.meta/%s: %w", email, ctx.Err()), op.ScopeUser)
-}
-
-var _ = Describe("a grant's email lookup cut short", func() {
+var _ = Describe("a grant's email lookup cut short", cephtest.CheckCluster, func() {
 	It("ends the request of a client that went away, logging none of the email", func(ctx SpecContext) {
 		const email = "gone.secret@example.com"
 		buf := captureLogAt(slog.LevelDebug)
-		w := newSubresWorld(ctx, denc.Squid)
+		w := newSubresWorld(ctx, cephlink.Release())
 		rctx, cancel := context.WithCancel(ctx)
 		defer cancel()
-		w.env.Users = goneEmails{Store: w.store, cancel: cancel}
+		site, emails := w.store.Site, w.store.ZoneParams().UserEmailPool
+		lookup := site.On(cephtap.Reads, site.At(emails.Name, emails.NS, email)).Before(func(context.Context, cephtap.Op) { cancel() }).Send()
 		req := httptest.NewRequestWithContext(rctx, http.MethodPut, "/plain?acl", nil)
 		req.Header.Set("x-amz-grant-read", `emailAddress="`+email+`"`)
 		req.Header.Set("Content-Length", "0")
 		rec := httptest.NewRecorder()
 		h := s3.NewHandler(w.env, authAs(w.alice), testConfig(s3.Config{}))
 		Expect(func() { h.ServeHTTP(rec, req) }).To(PanicWith(http.ErrAbortHandler), "the gone-client path, not a 408")
+		Expect(lookup.Hits()).To(Equal(1))
 		Expect(rec.Body.Len()).To(BeZero())
 		Expect(logRecords(buf)).To(ContainElement(SatisfyAll(
 			HaveKeyWithValue("msg", "client went away"),

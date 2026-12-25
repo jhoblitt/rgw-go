@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -12,10 +14,10 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"github.com/onsi/gomega/types"
 
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // wireHeaders sends method for target to h over a plain TCP connection and
@@ -46,32 +48,6 @@ func wireHeaders(ctx context.Context, h http.Handler, method, target string) []s
 	}
 }
 
-// exactHeader is the first value the handler's header map h holds under
-// exactly name, or "" when there is none. net/http writes a key as the
-// handler spelled it; http.Header.Get would look up the canonical spelling
-// instead.
-func exactHeader(h http.Header, name string) string {
-	if v := h[name]; len(v) > 0 {
-		return v[0]
-	}
-	return ""
-}
-
-// haveHeaderAnyCase matches a header map holding name in any spelling, so a
-// negated check also catches a stray write under the canonical one. It
-// fails with the spellings found.
-func haveHeaderAnyCase(name string) types.GomegaMatcher {
-	return WithTransform(func(h http.Header) []string {
-		var found []string
-		for k := range h {
-			if strings.EqualFold(k, name) {
-				found = append(found, k)
-			}
-		}
-		return found
-	}, Not(BeEmpty()))
-}
-
 // headerNames is the name of each header line.
 func headerNames(lines []string) []string {
 	names := make([]string, len(lines))
@@ -81,7 +57,7 @@ func headerNames(lines []string) []string {
 	return names
 }
 
-var _ = Describe("response header names", func() {
+var _ = Describe("response header names", cephtest.CheckCluster, func() {
 	// radosgw sends each name as dump_header is handed it: a user metadata
 	// name as its attr is stored after user.rgw.
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_s3.cc#L581-L585 at v19.2.6,
@@ -90,7 +66,7 @@ var _ = Describe("response header names", func() {
 	// x-amz-meta- for the metadata key.
 	for _, method := range []string{http.MethodGet, http.MethodHead} {
 		It(method+" sends user metadata, and radosgw's other names, in radosgw's case", func(ctx SpecContext) {
-			w := newReadWorld(ctx, denc.Squid)
+			w := newReadWorld(ctx, cephlink.Release())
 			w.put(ctx, "mixed", []byte("data"), map[string][]byte{
 				meta.AttrMetaPrefix + "lower":     []byte("one\x00"),
 				meta.AttrMetaPrefix + "MixedCase": []byte("two\x00"),

@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -9,6 +11,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // tagSet is the set of the pairs k1, v1, k2, v2, ..., given in key order.
@@ -26,9 +29,9 @@ func sourceTags() tags.Set { return tagSet("key1", "value1", "key2", "value2") }
 // A copy's tags follow x-amz-tagging-directive, whatever its
 // x-amz-metadata-directive: the source's under COPY, the default, and the
 // request's x-amz-tagging under REPLACE, none when it is absent.
-var _ = Describe("a copy's x-amz-tagging-directive", func() {
+var _ = Describe("a copy's x-amz-tagging-directive", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Describe("on "+rel.String(), func() {
+		Describe("on "+rel.String(), Label(rel.String()), func() {
 			var w *writeWorld
 			BeforeEach(func(ctx SpecContext) {
 				w = newWriteWorld(ctx, rel)

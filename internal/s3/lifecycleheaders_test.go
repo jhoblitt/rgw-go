@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -15,8 +17,8 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/lifecycle"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // putLifecycle puts a configuration of rules on plain through
@@ -87,13 +89,13 @@ func abortRule(id, prefix, days string) string {
 // after it.
 const day1Expiry = `expiry-date="Wed, 30 Sep 2026 00:00:00 GMT", rule-id="rule1"`
 
-var _ = Describe("the lifecycle response headers", func() {
+var _ = Describe("the lifecycle response headers", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Describe("on "+rel.String(), func() {
+		Describe("on "+rel.String(), Label(rel.String()), func() {
 			var w *writeWorld
 			BeforeEach(func(ctx SpecContext) {
 				w = newWriteWorld(ctx, rel)
-				w.env.Lifecycle = &opfakes.FakeLifecycleStore{}
+				w.env.Lifecycle = w.store
 			})
 
 			Describe("x-amz-expiration", func() {
@@ -199,7 +201,6 @@ var _ = Describe("the lifecycle response headers", func() {
 						w.setBucketInfo(ctx, func(i *meta.BucketInfo) { i.Flags |= meta.BucketVersioned })
 						w.put(ctx, "k", "null version", nil)
 						w.putVersion(ctx, "k", "v1", "current version")
-						w.env.Objects = versions{ObjectStore: w.store, current: map[string]string{"k": "v1"}, markers: map[meta.ObjKey]bool{}}
 					})
 
 					DescribeTable("takes the request's versionId, not the instance the read resolves",

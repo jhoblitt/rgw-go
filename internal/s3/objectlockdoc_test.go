@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -16,6 +18,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // lockDocTargets are a lock document's targets in plain under subresource
@@ -47,9 +50,9 @@ func firstResponseLine(ctx context.Context, srv *httptest.Server, target string)
 	return strings.TrimSpace(line)
 }
 
-var _ = Describe("a refused requester's PutObjectRetention and PutObjectLegalHold", func() {
+var _ = Describe("a refused requester's PutObjectRetention and PutObjectLegalHold", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Describe("on "+rel.String(), func() {
+		Describe("on "+rel.String(), Label(rel.String()), func() {
 			var (
 				w *subresWorld
 				// requesters are the two whom plain refuses both actions: bob,

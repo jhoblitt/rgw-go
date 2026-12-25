@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -13,14 +15,16 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // newInstance matches a version id gen_rand_obj_instance_name draws.
 const newInstance = `^[A-Za-z0-9.-]{31}$`
 
-var _ = Describe("the writes that create a head on a versioned bucket", func() {
+var _ = Describe("the writes that create a head on a versioned bucket", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Describe("on "+rel.String(), func() {
+		Describe("on "+rel.String(), Label(rel.String()), func() {
 			// writes are alice's three writes of k in plain, the query
 			// appended to the target.
 			var (
@@ -121,17 +125,33 @@ var _ = Describe("the writes that create a head on a versioned bucket", func() {
 
 			Describe("CopyObject's x-amz-copy-source-version-id", func() {
 				// source is a bucket "versions" of alice's with flags, holding
-				// "src" at the plain key and at instance v1.
+				// "src", written before any versioning. One with flags holds it at
+				// instance v1 too, and wrote its null version last.
 				source := func(ctx context.Context, flags uint32) {
 					GinkgoHelper()
 					owner := meta.UserOwner(w.alice.Info.UserID)
 					aliceACL := encodeACL(acl.DefaultPolicy(owner, "Alice"))
-					rec := w.addBucket(ctx, "versions", owner, map[string][]byte{meta.AttrACL: aliceACL}, map[string][]byte{"src": aliceACL})
-					_, err := w.store.PutObject(ctx, rec, meta.ObjKey{Name: "src", Instance: "v1"}, strings.NewReader("one"),
-						op.PutParams{Size: 3, Attrs: map[string][]byte{meta.AttrACL: aliceACL}})
-					Expect(err).NotTo(HaveOccurred())
-					rec.Info.Flags |= flags
-					Expect(w.store.PutBucketInfo(ctx, rec)).To(Succeed())
+					w.addBucket(ctx, "versions", owner, map[string][]byte{meta.AttrACL: aliceACL}, map[string][]byte{"src": aliceACL})
+					if flags == 0 {
+						return
+					}
+					// with stores data at instance while the bucket's flags are given.
+					with := func(given uint32, instance, data string) {
+						GinkgoHelper()
+						rec, err := w.store.GetBucketUncached(ctx, "", "versions")
+						Expect(err).NotTo(HaveOccurred())
+						rec.Info.Flags = given
+						Expect(w.store.PutBucketInfo(ctx, rec)).To(Succeed())
+						if data == "" {
+							return
+						}
+						_, err = w.store.PutObject(ctx, rec, meta.ObjKey{Name: "src", Instance: instance}, strings.NewReader(data),
+							op.PutParams{Size: int64(len(data)), Attrs: map[string][]byte{meta.AttrACL: aliceACL}})
+						Expect(err).NotTo(HaveOccurred())
+					}
+					with(meta.BucketVersioned, "v1", "one")
+					with(meta.BucketVersioned|meta.BucketVersionsSuspended, "", "null")
+					with(flags, "", "")
 				}
 				DescribeTable("names the version copied by its bucket's versioning, whatever the destination's",
 					func(ctx SpecContext, flags uint32, src, want string) {
@@ -192,9 +212,9 @@ var _ = Describe("the writes that create a head on a versioned bucket", func() {
 	}
 })
 
-var _ = Describe("an append", func() {
+var _ = Describe("an append", cephtest.CheckCluster, func() {
 	var w *writeWorld
-	BeforeEach(func(ctx SpecContext) { w = newWriteWorld(ctx, denc.Squid) })
+	BeforeEach(func(ctx SpecContext) { w = newWriteWorld(ctx, cephlink.Release()) })
 
 	DescribeTable("is 409 InvalidBucketState on a bucket whose versioning was ever enabled, and stores nothing",
 		func(ctx SpecContext, flags uint32) {

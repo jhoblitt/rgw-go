@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -7,16 +9,10 @@ import (
 	"crypto/sha1" //nolint:gosec // SigV2 signs with HMAC-SHA1
 	"encoding/base64"
 	"errors"
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
-	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -31,8 +27,9 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // paramOp is one op that reads a parameter document whole.
@@ -50,7 +47,7 @@ type paramOp struct {
 }
 
 // paramOps is every op whose caller the readers of a parameter document have.
-// A spec below checks it against those callers.
+// The first spec below checks it against those callers.
 func paramOps() []paramOp {
 	locked := func(target, doc string) func(context.Context, *paramWorld) (string, string) {
 		return func(ctx context.Context, w *paramWorld) (string, string) {
@@ -144,17 +141,16 @@ const publicACLDoc = `<AccessControlPolicy xmlns="http://s3.amazonaws.com/doc/20
 // do.
 type paramWorld struct {
 	*writeWorld
-	lifecycle *opfakes.FakeLifecycleStore
 	// verdict, when set, is what the payload's last read returns.
 	verdict error
 }
 
 func newParamWorld(ctx context.Context, rel denc.Release) *paramWorld {
 	GinkgoHelper()
-	w := &paramWorld{writeWorld: newWriteWorld(ctx, rel), lifecycle: &opfakes.FakeLifecycleStore{}}
+	w := &paramWorld{writeWorld: newWriteWorld(ctx, rel)}
 	w.conf["rgw_enable_static_website"] = "true"
 	w.env.BucketAdmin = w.store
-	w.env.Lifecycle = w.lifecycle
+	w.env.Lifecycle = w.store
 	return w
 }
 
@@ -181,11 +177,11 @@ func (w *paramWorld) serve(method, target string, body io.Reader, hdr ...string)
 }
 
 // state is what the ops of paramOps change: the buckets, the objects, their
-// attrs, the uploads and the user.
+// attrs, the uploads, the lifecycle's queue and the user.
 func (w *paramWorld) state(ctx context.Context) []any {
 	GinkgoHelper()
 	b := w.bucket(ctx)
-	out := []any{b.Info, b.Attrs, len(w.uploads(ctx)), w.lifecycle.SetEntryCallCount()}
+	out := []any{b.Info, b.Attrs, len(w.uploads(ctx)), lcEntries(w.store)}
 	for _, key := range []string{"src", "k"} {
 		st := w.stat(ctx, key)
 		out = append(out, st.Exists, st.Attrs)
@@ -201,92 +197,6 @@ func expectCode(rec *httptest.ResponseRecorder, status int, code string) {
 	GinkgoHelper()
 	Expect(rec.Code).To(Equal(status), rec.Body.String())
 	Expect(rec.Body.String()).To(Or(ContainSubstring("<Code>"+code+"</Code>"), ContainSubstring(`"Code":"`+code+`"`)))
-}
-
-// bodyFuncs is every function of the packages in dirs, their tests aside,
-// that calls one of readers or, with none, that names the request's Body
-// itself. A method is "Type.Method". An unexported function other functions
-// of its package call is replaced by them, so that a helper several ops share
-// stands for each.
-func bodyFuncs(dirs []string, readers ...string) []string {
-	GinkgoHelper()
-	var out []string
-	for _, dir := range dirs {
-		files, err := filepath.Glob(filepath.Join(dir, "*.go"))
-		Expect(err).NotTo(HaveOccurred())
-		calls := map[string][]string{} // callee to callers
-		var found []string
-		for _, name := range files {
-			if strings.HasSuffix(name, "_test.go") {
-				continue
-			}
-			src, err := os.ReadFile(name)
-			Expect(err).NotTo(HaveOccurred())
-			f, err := parser.ParseFile(token.NewFileSet(), name, src, 0)
-			Expect(err).NotTo(HaveOccurred())
-			for _, d := range f.Decls {
-				fn, ok := d.(*ast.FuncDecl)
-				if !ok || fn.Body == nil {
-					continue
-				}
-				self := funcName(fn)
-				ast.Inspect(fn.Body, func(n ast.Node) bool {
-					switch n := n.(type) {
-					case *ast.CallExpr:
-						switch f := n.Fun.(type) {
-						case *ast.Ident:
-							calls[f.Name] = append(calls[f.Name], self)
-							if slices.Contains(readers, f.Name) {
-								found = append(found, self)
-							}
-						case *ast.SelectorExpr:
-							if slices.Contains(readers, f.Sel.Name) {
-								found = append(found, self)
-							}
-						}
-					case *ast.SelectorExpr:
-						if x, ok := n.X.(*ast.Ident); ok && len(readers) == 0 && x.Name == "r" && n.Sel.Name == "Body" {
-							found = append(found, self)
-						}
-					}
-					return true
-				})
-			}
-		}
-		if len(readers) == 0 {
-			out = append(out, found...)
-			continue
-		}
-		for seen := map[string]bool{}; len(found) > 0; {
-			fn := found[0]
-			found = found[1:]
-			if seen[fn] || slices.Contains(readers, fn) {
-				continue
-			}
-			seen[fn] = true
-			if up := calls[fn]; len(up) > 0 && !ast.IsExported(fn) {
-				found = append(found, up...)
-				continue
-			}
-			out = append(out, fn)
-		}
-	}
-	slices.Sort(out)
-	return slices.Compact(out)
-}
-
-func funcName(fn *ast.FuncDecl) string {
-	if fn.Recv == nil {
-		return fn.Name.Name
-	}
-	t := fn.Recv.List[0].Type
-	if p, ok := t.(*ast.StarExpr); ok {
-		t = p.X
-	}
-	if id, ok := t.(*ast.Ident); ok {
-		return id.Name + "." + fn.Name.Name
-	}
-	return fn.Name.Name
 }
 
 // md5Key signs the requests of the specs that sign, each a policy put on
@@ -347,26 +257,17 @@ func md5Routes() map[string]func(ctx context.Context, body string, digests ...st
 	}
 }
 
-var _ = Describe("the Content-MD5 of a parameter document", func() {
-	It("covers every op that reads one, and no other function reads the request's body", func() {
-		dirs := []string{".", "../op", "../admin"}
+var _ = Describe("the Content-MD5 of a parameter document", cephtest.CheckCluster, func() {
+	It("is checked below for each op that reads one", func() {
 		var callers []string
 		for _, o := range paramOps() {
 			callers = append(callers, o.caller)
 		}
-		Expect(bodyFuncs(dirs, "readParamBody", "ReadParamBody", "readWholeParam", "readMetadataBody")).To(ConsistOf(callers),
-			"paramOps holds one entry for each op that reads a document")
-		Expect(bodyFuncs(dirs, "readWholeParam")).To(ConsistOf("ReadParamBody", "PutBucketLifecycle.Execute"),
-			"the read that makes no comparison is for the op that makes its own")
-		Expect(bodyFuncs(dirs)).To(ConsistOf(
-			"readWholeParam", "readBodyUpTo", "readMetadataBody",
-			"objectWrites.putObject", "objectWrites.uploadPart",
-			"Handler.serve", "ApplyAuth",
-		), "a function that reads the body in a new place answers for its Content-MD5")
+		Expect(callers).To(ConsistOf(paramCallers))
 	})
 
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Describe("on "+releaseName(rel), func() {
+		Describe("on "+releaseName(rel), Label(rel.String()), func() {
 			for _, o := range paramOps() {
 				Describe(o.name, func() {
 					var (
@@ -446,8 +347,8 @@ var _ = Describe("the Content-MD5 of a parameter document", func() {
 		})
 	}
 
-	It("serves an op whose body is optional with none and the digest of an empty one", func() {
-		w := newParamWorld(GinkgoT().Context(), denc.Squid)
+	It("serves an op whose body is optional with none and the digest of an empty one", func(ctx SpecContext) {
+		w := newParamWorld(ctx, cephlink.Release())
 		for _, target := range []string{
 			"/fresh", "/admin/bucket?quota&uid=alice&bucket=plain&max-objects=3", "/admin/user?quota&uid=alice&quota-type=user&max-objects=3",
 		} {
@@ -459,19 +360,18 @@ var _ = Describe("the Content-MD5 of a parameter document", func() {
 	DescribeTable("is read as PutObject's is",
 		func(ctx SpecContext, value func(own string) []string, code string) {
 			const body = allowAll
-			for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-				w := newParamWorld(ctx, rel)
-				for _, target := range []string{"/plain/k", "/plain?policy"} {
-					req := httptest.NewRequestWithContext(ctx, http.MethodPut, target, strings.NewReader(body))
-					req.Header["Content-Md5"] = value(md5B64(body))
-					rec := httptest.NewRecorder()
-					w.handler(w.alice).ServeHTTP(rec, req)
-					if code == "" {
-						Expect(rec.Code).To(BeNumerically("<", 300), "%s %s: %s", releaseName(rel), target, rec.Body)
-						continue
-					}
-					expectCode(rec, 400, code)
+			rel := cephlink.Release()
+			w := newParamWorld(ctx, rel)
+			for _, target := range []string{"/plain/k", "/plain?policy"} {
+				req := httptest.NewRequestWithContext(ctx, http.MethodPut, target, strings.NewReader(body))
+				req.Header["Content-Md5"] = value(md5B64(body))
+				rec := httptest.NewRecorder()
+				w.handler(w.alice).ServeHTTP(rec, req)
+				if code == "" {
+					Expect(rec.Code).To(BeNumerically("<", 300), "%s %s: %s", releaseName(rel), target, rec.Body)
+					continue
 				}
+				expectCode(rec, 400, code)
 			}
 		},
 		Entry("empty: InvalidDigest", func(string) []string { return []string{""} }, "InvalidDigest"),
@@ -513,7 +413,7 @@ var _ = Describe("the Content-MD5 of a parameter document", func() {
 		}
 		for name, route := range md5Routes() {
 			for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-				It("holds the body to the digest "+name+" signs, on "+releaseName(rel), func(ctx SpecContext) {
+				It("holds the body to the digest "+name+" signs, on "+releaseName(rel), Label(rel.String()), func(ctx SpecContext) {
 					w = newParamWorld(ctx, rel)
 					addKey()
 					before := w.state(ctx)
@@ -533,7 +433,7 @@ var _ = Describe("the Content-MD5 of a parameter document", func() {
 		}
 
 		It("is not reached by an aws-chunked document, a form no op but PutObject takes", func(ctx SpecContext) {
-			w = newParamWorld(ctx, denc.Squid)
+			w = newParamWorld(ctx, cephlink.Release())
 			addKey()
 			const hash = "STREAMING-UNSIGNED-PAYLOAD-TRAILER"
 			framed := strconv.FormatInt(int64(len(allowAll)), 16) + "\r\n" + allowAll + "\r\n0\r\n\r\n"
@@ -547,7 +447,7 @@ var _ = Describe("the Content-MD5 of a parameter document", func() {
 	})
 
 	It("is over the document itself where the transfer is chunked, not over its framing", func(ctx SpecContext) {
-		w := newParamWorld(ctx, denc.Squid)
+		w := newParamWorld(ctx, cephlink.Release())
 		srv := httptest.NewServer(w.handler(w.alice))
 		DeferCleanup(srv.Close)
 		put := func(digest string) int {

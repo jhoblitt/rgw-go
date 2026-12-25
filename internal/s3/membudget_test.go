@@ -1,46 +1,80 @@
+//go:build integration
+
 package s3_test
 
 import (
 	"context"
-	"fmt"
-	"io"
 	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
 
-	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/meta"
-	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/driver"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// errNoRoom is the RADOS driver's refusal of a request whose first draw on
-// the memory budget waited out its deadline.
-var errNoRoom = fmt.Errorf("%w: waited 5s for 4194304 bytes of the memory budget's piece room", op.ErrSlowDown)
-
-// noRoomObjects is an object store whose reads and writes find no room in
-// the memory budget, before any byte of their data goes out or comes in.
-type noRoomObjects struct{ op.ObjectStore }
-
-func (noRoomObjects) ReadObject(context.Context, *op.ObjectState, op.ByteRange, io.Writer) error {
-	return errNoRoom
-}
-
-func (noRoomObjects) PutObject(context.Context, *op.BucketRecord, meta.ObjKey, io.Reader, op.PutParams) (*op.PutResult, error) {
-	return nil, errNoRoom
-}
-
-var _ = Describe("a request the memory budget refuses", func() {
+var _ = Describe("a request the memory budget refuses", cephtest.CheckCluster, func() {
+	// piece is what a read draws at once, rgw_get_obj_max_req_size, and a write
+	// at most, rgw_max_chunk_size.
+	const piece = 4 << 20
 	var w *writeWorld
+	// The world's gateway has the least memory budget that its options let a
+	// request run in. The reads of big, held on their way to the OSD, take it
+	// whole, so that another request finds no room before it moves any byte of
+	// its data, and waits out its deadline of 5 s.
 	BeforeEach(func(ctx SpecContext) {
-		w = newWriteWorld(ctx, denc.Squid)
-		w.env.Objects = noRoomObjects{ObjectStore: w.store}
+		w = newWriteWorld(ctx, cephlink.Release())
+		w.put(ctx, "k", strings.Repeat("x", piece), nil)
+		stripes, err := addMultipart(w.store, w.bucket(ctx), "big").Manifest.Stripes()
+		Expect(err).NotTo(HaveOccurred())
+		var data []string
+		for _, st := range stripes {
+			_, _, oid := w.store.Head(w.bucket(ctx), st.Obj.Key)
+			data = append(data, oid)
+		}
+		site := w.store.Site
+		small, err := site.Open(ctx, nil, driver.Options{MemoryLimit: 1})
+		Expect(err).NotTo(HaveOccurred())
+		w.env.Objects = small
+		gate := site.On(cephtap.Reads, inData(w.store, w.bucket(ctx)), func(o cephtap.Op) bool { return slices.Contains(data, o.OID) }).Every().Hold()
+
+		srv := serveWorld(w)
+		// ctx ends with this node, and the reads must last as long as the spec.
+		getting, stop := context.WithCancel(context.WithoutCancel(ctx))
+		var gets sync.WaitGroup
+		DeferCleanup(func() {
+			gate.Open()
+			stop()
+			gets.Wait()
+		})
+		for range 8 {
+			gets.Go(func() { // stops once the spec's end cancels getting
+				req, err := http.NewRequestWithContext(getting, http.MethodGet, srv.URL+"/plain/big", nil)
+				if err != nil {
+					return
+				}
+				if resp, err := srv.Client().Do(req); err == nil {
+					_ = resp.Body.Close() //nolint:errcheck // nothing of it is read
+				}
+			})
+		}
+		Eventually(func() int64 {
+			st := small.MemoryBudgetStats()
+			return st.Size - st.PieceHeld - st.HoldHeld - st.PrefetchHeld
+		}).WithContext(ctx).WithTimeout(10 * time.Second).WithPolling(time.Millisecond).Should(BeNumerically("<", piece))
 	})
 
 	It("answers a GET 503 SlowDown with radosgw's error document", func() {
-		expectError(w.send(w.alice, http.MethodGet, "/plain/src", ""), http.StatusServiceUnavailable, "SlowDown")
+		expectError(w.send(w.alice, http.MethodGet, "/plain/k", ""), http.StatusServiceUnavailable, "SlowDown")
 	})
 
 	It("answers a PUT 503 SlowDown with radosgw's error document", func() {
-		expectError(w.send(w.alice, http.MethodPut, "/plain/k", "hello"), http.StatusServiceUnavailable, "SlowDown")
+		expectError(w.send(w.alice, http.MethodPut, "/plain/new", strings.Repeat("x", piece)), http.StatusServiceUnavailable, "SlowDown")
 	})
 })

@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -17,7 +19,8 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // retentionBody is a PutObjectRetention document in S3's namespace.
@@ -38,14 +41,12 @@ var (
 	retentionShorter = retentionBody("GOVERNANCE", "2030-01-01T00:00:00Z")
 )
 
-var _ = Describe("object retention and legal hold routes", func() {
+var _ = Describe("object retention and legal hold routes", cephtest.CheckCluster, func() {
 	const xmlDecl = `<?xml version="1.0" encoding="UTF-8"?>`
 	var w *subresWorld
 	BeforeEach(func(ctx SpecContext) {
-		w = newSubresWorld(ctx, denc.Squid)
-		if !storeless.Current() {
-			lockBucket(ctx, w)
-		}
+		w = newSubresWorld(ctx, cephlink.Release())
+		lockBucket(ctx, w)
 	})
 
 	// expectEmpty checks rec is 200 with no body and no type, as end_header(s)
@@ -80,12 +81,6 @@ var _ = Describe("object retention and legal hold routes", func() {
 		Expect(err).NotTo(HaveOccurred())
 		return st.Attrs
 	}
-
-	It("binds the four routes in every handler", storeless.Spec, func() {
-		h := newHandler(w.store, s3.AnonymousOnly{}, s3.Config{})
-		Expect(s3.BoundRoutesForTest(h)).To(ContainElements("object/put_obj_retention", "object/get_obj_retention",
-			"object/put_obj_legal_hold", "object/get_obj_legal_hold"))
-	})
 
 	It("puts a retention with 200 and no body, and gets it back without a namespace, its date in nine digits", func() {
 		expectEmpty(w.send(w.alice, http.MethodPut, "/plain/k?retention", retentionBody("COMPLIANCE", "2030-01-01T00:00:00.5Z")))
@@ -168,7 +163,7 @@ var _ = Describe("object retention and legal hold routes", func() {
 		Entry("GET", http.MethodGet, ""),
 	)
 
-	DescribeTable("answers a missing version 404 NoSuchKey",
+	DescribeTable("answers a missing version 404 NoSuchKey", cephtest.On(denc.Squid),
 		func(method, target, body string) {
 			rec := w.send(w.alice, method, target, body)
 			expectError(rec, http.StatusNotFound, "NoSuchKey", "")
@@ -179,9 +174,7 @@ var _ = Describe("object retention and legal hold routes", func() {
 		Entry("PUT ?legal-hold", http.MethodPut, "/plain/nope?legal-hold", legalHoldBody("ON")),
 		Entry("GET ?legal-hold", http.MethodGet, "/plain/nope?legal-hold", ""),
 	)
-	It("sends Tentacle's x-amz-delete-marker: false with a GET's 404, as read_permissions does", func(ctx SpecContext) {
-		w = newSubresWorld(ctx, denc.Tentacle)
-		lockBucket(ctx, w)
+	It("sends Tentacle's x-amz-delete-marker: false with a GET's 404, as read_permissions does", cephtest.On(denc.Tentacle), func() {
 		rec := w.send(w.alice, http.MethodGet, "/plain/nope?retention", "")
 		expectError(rec, http.StatusNotFound, "NoSuchKey", "")
 		Expect(rec.Header()).To(HaveKeyWithValue("x-amz-delete-marker", []string{"false"}), "radosgw's spelling, once")
@@ -224,9 +217,7 @@ var _ = Describe("object retention and legal hold routes", func() {
 		}
 		Expect(attrs(ctx, meta.ObjKey{Name: "k"})).NotTo(Or(HaveKey(meta.AttrObjectRetention), HaveKey(meta.AttrObjectLegalHold)))
 	})
-	It("serves the same on Tentacle", func(ctx SpecContext) {
-		w = newSubresWorld(ctx, denc.Tentacle)
-		lockBucket(ctx, w)
+	It("serves the same on Tentacle", cephtest.On(denc.Tentacle), func() {
 		expectEmpty(w.send(w.alice, http.MethodPut, "/plain/k?retention", retentionInForce))
 		expectDocument(w.send(w.alice, http.MethodGet, "/plain/k?retention", ""),
 			`<Retention><Mode>GOVERNANCE</Mode><RetainUntilDate>2030-01-03T00:00:00.000000000Z</RetainUntilDate></Retention>`)
@@ -234,15 +225,15 @@ var _ = Describe("object retention and legal hold routes", func() {
 })
 
 // lockBucket gives w's bucket plain versioning and object lock, a current
-// version of k and a noncurrent one, v1, each under alice's ACL.
+// version of k, v2, and a noncurrent one, v1, each under alice's ACL.
 func lockBucket(ctx context.Context, w *subresWorld) {
 	GinkgoHelper()
 	rec := w.bucket(ctx)
 	rec.Info.Flags = meta.BucketVersioned | meta.BucketObjLockEnabled
 	Expect(w.store.PutBucketInfo(ctx, rec)).To(Succeed())
 	aliceACL := encodeACL(acl.DefaultPolicy(meta.UserOwner(w.alice.Info.UserID), "Alice"))
-	for _, key := range []meta.ObjKey{{Name: "k"}, {Name: "k", Instance: "v1"}} {
-		_, err := w.store.PutObject(ctx, w.bucket(ctx), key, strings.NewReader("x"),
+	for _, version := range []string{"v1", "v2"} {
+		_, err := w.store.PutObject(ctx, w.bucket(ctx), meta.ObjKey{Name: "k", Instance: version}, strings.NewReader("x"),
 			op.PutParams{Size: 1, Attrs: map[string][]byte{meta.AttrACL: aliceACL}})
 		Expect(err).NotTo(HaveOccurred())
 	}

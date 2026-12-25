@@ -1,3 +1,5 @@
+//go:build integration
+
 package s3_test
 
 import (
@@ -17,6 +19,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // The armored checksums of "hello", the bytes each write spec sends, of the
@@ -39,20 +42,6 @@ const (
 
 	threePartSHA256Composite = "OCY3WtYi7K6v4iUtW1YIg7A/IOZpEn0Kbppoj0+M+ds=-3"
 )
-
-// checksumHeaders is every header h holds under a name that starts with
-// x-amz-checksum- or x-rgw-checksum-, in any case, keyed as spelled, so an
-// Equal pins each header's spelling and value and that there is no other.
-func checksumHeaders(h http.Header) map[string]string {
-	got := map[string]string{}
-	for k, v := range h {
-		l := strings.ToLower(k)
-		if strings.HasPrefix(l, "x-amz-checksum-") || strings.HasPrefix(l, "x-rgw-checksum-") {
-			got[k] = strings.Join(v, ",")
-		}
-	}
-	return got
-}
 
 // encodeCksum is c's record as user.rgw.cksum holds it.
 func encodeCksum(c cksum.Cksum) []byte {
@@ -124,12 +113,6 @@ func initiateResultPattern() string {
 		`<Bucket>plain</Bucket><Key>k</Key><UploadId>2~[A-Za-z0-9_-]{31}</UploadId></InitiateMultipartUploadResult>$`
 }
 
-// storedDigest is the 32-byte digest the retried completion specs plant,
-// which digestArmor armors.
-func storedDigest() []byte { return bytes.Repeat([]byte{0xab}, 32) }
-
-const digestArmor = "q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s="
-
 // completeDoc is the CompleteMultipartUploadResult of key in plain whose
 // ETag is etag, extra following the ETag.
 func completeDoc(key, etag, extra string) string {
@@ -138,11 +121,11 @@ func completeDoc(key, etag, extra string) string {
 		`</CompleteMultipartUploadResult>`
 }
 
-var _ = Describe("checksums on writes", func() {
+var _ = Describe("checksums on writes", cephtest.CheckCluster, func() {
 	var w *writeWorld
 
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Context("PutObject on "+rel.String(), func() {
+		Context("PutObject on "+rel.String(), Label(rel.String()), func() {
 			BeforeEach(func(ctx SpecContext) { w = newWriteWorld(ctx, rel) })
 
 			// RGWPutObj_ObjStore_S3::send_response
@@ -257,7 +240,7 @@ var _ = Describe("checksums on writes", func() {
 			})
 		})
 
-		Context("UploadPart on "+rel.String(), func() {
+		Context("UploadPart on "+rel.String(), Label(rel.String()), func() {
 			BeforeEach(func(ctx SpecContext) { w = newWriteWorld(ctx, rel) })
 
 			It("answers a part's own checksum as a PutObject's", func() {
@@ -276,7 +259,7 @@ var _ = Describe("checksums on writes", func() {
 	}
 
 	Context("UploadPart and UploadPartCopy of an upload with a checksum type", func() {
-		It("answers the upload's type, FULL_OBJECT whatever the upload's flags, on Tentacle", func(ctx SpecContext) {
+		It("answers the upload's type, FULL_OBJECT whatever the upload's flags, on Tentacle", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 			w = newWriteWorld(ctx, denc.Tentacle)
 			id := w.initUpload(w.alice, "/plain/k", "X-Amz-Checksum-Algorithm", "SHA256")
 			up, err := w.upload(ctx, "k", id)
@@ -287,13 +270,13 @@ var _ = Describe("checksums on writes", func() {
 			Expect(checksumHeaders(rec.Header())).To(Equal(map[string]string{"x-amz-checksum-type": "FULL_OBJECT", "x-amz-checksum-sha256": helloSHA256}),
 				"send_response names FULL_OBJECT for a part, rgw_rest_s3.cc:2915 at v20.2.4")
 		})
-		It("refuses a part naming another algorithm than its upload's with InvalidRequest, on Tentacle", func(ctx SpecContext) {
+		It("refuses a part naming another algorithm than its upload's with InvalidRequest, on Tentacle", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 			w = newWriteWorld(ctx, denc.Tentacle)
 			id := w.initUpload(w.alice, "/plain/k", "X-Amz-Checksum-Algorithm", "SHA256")
 			expectError(w.send(w.alice, http.MethodPut, "/plain/k?uploadId="+id+"&partNumber=1", "hello", "X-Amz-Checksum-Algorithm", "CRC32"), 400, "InvalidRequest")
 			Expect(w.parts(ctx, "k", id)).To(BeEmpty())
 		})
-		It("computes nothing for a part of an upload Squid created with an algorithm", func(ctx SpecContext) {
+		It("computes nothing for a part of an upload Squid created with an algorithm", cephtest.On(denc.Squid), func(ctx SpecContext) {
 			w = newWriteWorld(ctx, denc.Squid)
 			id := w.initUpload(w.alice, "/plain/k", "X-Amz-Checksum-Algorithm", "SHA256")
 			rec := w.send(w.alice, http.MethodPut, "/plain/k?uploadId="+id+"&partNumber=1", "hello")
@@ -309,7 +292,7 @@ var _ = Describe("checksums on writes", func() {
 			return w.send(w.alice, http.MethodPut, "/plain/k?uploadId="+id+"&partNumber=1", "",
 				append([]string{"Content-Length", "0", "X-Amz-Copy-Source", "/plain/src"}, hdr...)...)
 		}
-		DescribeTable("answers a copied part's checksum, its upload's type, in CopyPartResult alone, on Tentacle",
+		DescribeTable("answers a copied part's checksum, its upload's type, in CopyPartResult alone, on Tentacle", cephtest.On(denc.Tentacle),
 			func(ctx SpecContext, algorithm, element string) {
 				w = newWriteWorld(ctx, denc.Tentacle)
 				id := w.initUpload(w.alice, "/plain/k", "X-Amz-Checksum-Algorithm", algorithm)
@@ -321,7 +304,7 @@ var _ = Describe("checksums on writes", func() {
 			Entry("CRC32C", "CRC32C", "<ChecksumCRC32C>"+helloCRC32C+"</ChecksumCRC32C>"),
 			Entry("SHA512 under AWS's ChecksumSHA512", "SHA512", "<ChecksumSHA512>"+helloSHA512+"</ChecksumSHA512>"),
 		)
-		It("answers no checksum for a copied part on Squid, whose uploads have no type", func(ctx SpecContext) {
+		It("answers no checksum for a copied part on Squid, whose uploads have no type", cephtest.On(denc.Squid), func(ctx SpecContext) {
 			w = newWriteWorld(ctx, denc.Squid)
 			id := w.initUpload(w.alice, "/plain/k", "X-Amz-Checksum-Algorithm", "CRC32C")
 			rec := copyPart(id)
@@ -329,7 +312,7 @@ var _ = Describe("checksums on writes", func() {
 			Expect(checksumHeaders(rec.Header())).To(BeEmpty())
 			Expect(rec.Body.String()).To(Equal(srcCopyPartResult("")))
 		})
-		It("reads no checksum request header for a copied part", func(ctx SpecContext) {
+		It("reads no checksum request header for a copied part", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 			w = newWriteWorld(ctx, denc.Tentacle)
 			id := w.initUpload(w.alice, "/plain/k")
 			rec := copyPart(id, "X-Amz-Checksum-Algorithm", "SHA256", "X-Amz-Checksum-Sha256", helloSHA1)
@@ -344,7 +327,7 @@ var _ = Describe("checksums on writes", func() {
 	// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L4540-L4542 at v20.2.4);
 	// Amazon S3 answers both.
 	Context("CreateMultipartUpload", func() {
-		DescribeTable("answers x-amz-checksum-algorithm upper-cased and the upload's x-amz-checksum-type, on Tentacle",
+		DescribeTable("answers x-amz-checksum-algorithm upper-cased and the upload's x-amz-checksum-type, on Tentacle", cephtest.On(denc.Tentacle),
 			func(ctx SpecContext, hdr []string, want, typ string, uc op.UploadChecksum) {
 				w = newWriteWorld(ctx, denc.Tentacle)
 				rec := w.send(w.alice, http.MethodPost, "/plain/k?uploads", "", hdr...)
@@ -375,11 +358,11 @@ var _ = Describe("checksums on writes", func() {
 				Expect(rec.Body.String()).To(MatchRegexp(initiateResultPattern()))
 				Expect(w.uploads(ctx)).To(ConsistOf(HaveField("Checksum", op.UploadChecksum{})))
 			},
-			Entry("no algorithm, on Tentacle", denc.Tentacle),
-			Entry("a name that names no algorithm, on Tentacle", denc.Tentacle, "X-Amz-Checksum-Algorithm", "FOO"),
-			Entry("an algorithm on Squid, which keeps no upload type", denc.Squid, "X-Amz-Checksum-Algorithm", "CRC32"),
+			Entry("no algorithm, on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
+			Entry("a name that names no algorithm, on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "X-Amz-Checksum-Algorithm", "FOO"),
+			Entry("an algorithm on Squid, which keeps no upload type", cephtest.On(denc.Squid), denc.Squid, "X-Amz-Checksum-Algorithm", "CRC32"),
 		)
-		DescribeTable("refuses what get_params refuses, creating no upload, on Tentacle",
+		DescribeTable("refuses what get_params refuses, creating no upload, on Tentacle", cephtest.On(denc.Tentacle),
 			func(ctx SpecContext, status int, code string, hdr ...string) {
 				w = newWriteWorld(ctx, denc.Tentacle)
 				rec := w.send(w.alice, http.MethodPost, "/plain/k?uploads", "", hdr...)
@@ -397,7 +380,7 @@ var _ = Describe("checksums on writes", func() {
 	// its armor from try_sum_part_cksums
 	// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7145-L7151 at v20.2.4).
 	Context("CompleteMultipartUpload", func() {
-		DescribeTable("answers the combined checksum and its type after the ETag, on Tentacle",
+		DescribeTable("answers the combined checksum and its type after the ETag, on Tentacle", cephtest.On(denc.Tentacle),
 			func(ctx SpecContext, create []string, element, value, typ string) {
 				w = newWriteWorld(ctx, denc.Tentacle)
 				id, doc := w.twoPartUpload("k", create, nil)
@@ -413,7 +396,7 @@ var _ = Describe("checksums on writes", func() {
 			Entry("a CRC32 upload created COMPOSITE", []string{"X-Amz-Checksum-Algorithm", "CRC32", "X-Amz-Checksum-Type", "COMPOSITE"},
 				"ChecksumCRC32", twoPartCRC32Composite, "COMPOSITE"),
 		)
-		It("compares the value the completion supplies, answering BadDigest and writing nothing when it differs, on Tentacle", func(ctx SpecContext) {
+		It("compares the value the completion supplies, answering BadDigest and writing nothing when it differs, on Tentacle", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 			w = newWriteWorld(ctx, denc.Tentacle)
 			id, doc := w.twoPartUpload("k", []string{"X-Amz-Checksum-Algorithm", "SHA256"}, nil)
 			expectError(w.send(w.alice, http.MethodPost, "/plain/k?uploadId="+id, doc, "X-Amz-Checksum-Sha256", helloSHA256), 400, "BadDigest")
@@ -422,7 +405,7 @@ var _ = Describe("checksums on writes", func() {
 			Expect(rec.Code).To(Equal(200), rec.Body.String())
 			Expect(rec.Body.String()).To(ContainSubstring("<ChecksumSHA256>" + twoPartSHA256Composite + "</ChecksumSHA256>"))
 		})
-		It("answers the stored checksum again to a completion retried after it succeeded, on Tentacle", func(ctx SpecContext) {
+		It("answers the stored checksum again to a completion retried after it succeeded, on Tentacle", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 			w = newWriteWorld(ctx, denc.Tentacle)
 			id, doc := w.twoPartUpload("k", []string{"X-Amz-Checksum-Algorithm", "SHA256"}, nil)
 			first := w.send(w.alice, http.MethodPost, "/plain/k?uploadId="+id, doc)
@@ -432,7 +415,7 @@ var _ = Describe("checksums on writes", func() {
 			Expect(again.Body.String()).To(Equal(first.Body.String()))
 			Expect(again.Body.String()).To(ContainSubstring("<ChecksumSHA256>" + twoPartSHA256Composite + "</ChecksumSHA256><ChecksumType>COMPOSITE</ChecksumType>"))
 		})
-		It("suffixes a composite with the completion's part count, three parts answering -3, fresh and retried, on Tentacle", func(ctx SpecContext) {
+		It("suffixes a composite with the completion's part count, three parts answering -3, fresh and retried, on Tentacle", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 			w = newWriteWorld(ctx, denc.Tentacle)
 			id, doc := w.partsUpload("k", []string{"X-Amz-Checksum-Algorithm", "SHA256"}, nil,
 				bytes.Repeat([]byte("a"), partFiveMiB), bytes.Repeat([]byte("c"), partFiveMiB), []byte("b"))
@@ -453,8 +436,8 @@ var _ = Describe("checksums on writes", func() {
 				Expect(rec.Body.String()).To(Equal(completeDoc("k", w.stat(ctx, "k").ETag, "")))
 				Expect(w.stat(ctx, "k").Checksum).To(BeNil())
 			},
-			Entry("for an upload without a type, its parts' own checksums aside, on Tentacle", denc.Tentacle, nil, []string{"X-Amz-Checksum-Algorithm", "SHA256"}),
-			Entry("on Squid, whose uploads have no type", denc.Squid, []string{"X-Amz-Checksum-Algorithm", "SHA256"}, []string{"X-Amz-Checksum-Algorithm", "SHA256"}),
+			Entry("for an upload without a type, its parts' own checksums aside, on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, nil, []string{"X-Amz-Checksum-Algorithm", "SHA256"}),
+			Entry("on Squid, whose uploads have no type", cephtest.On(denc.Squid), denc.Squid, []string{"X-Amz-Checksum-Algorithm", "SHA256"}, []string{"X-Amz-Checksum-Algorithm", "SHA256"}),
 		)
 
 		// A retried completion answers the record its head holds, as
@@ -470,7 +453,7 @@ var _ = Describe("checksums on writes", func() {
 			Expect(rec.Code).To(Equal(200), rec.Body.String())
 			return rec.Body.String()
 		}
-		DescribeTable("types a retried completion's stored record by get_checksum_type, on Tentacle",
+		DescribeTable("types a retried completion's stored record by get_checksum_type, on Tentacle", cephtest.On(denc.Tentacle),
 			func(ctx SpecContext, flags uint16, extra string) {
 				body := retried(ctx, denc.Tentacle, cksum.Cksum{Type: cksum.SHA256, Digest: storedDigest(), Flags: flags})
 				Expect(body).To(Equal(completeDoc("k", w.stat(ctx, "k").ETag, extra)))
@@ -479,34 +462,21 @@ var _ = Describe("checksums on writes", func() {
 			Entry("a record without V2 or the composite flags bare, typed COMPOSITE", uint16(0), "<ChecksumSHA256>"+digestArmor+"</ChecksumSHA256><ChecksumType>COMPOSITE</ChecksumType>"),
 			Entry("a V2 full-object record bare", cksum.FlagV2|cksum.FlagCombined|cksum.FlagFullObject, "<ChecksumSHA256>"+digestArmor+"</ChecksumSHA256><ChecksumType>FULL_OBJECT</ChecksumType>"),
 		)
-		It("answers no stored checksum to a retried completion on Squid", func(ctx SpecContext) {
+		It("answers no stored checksum to a retried completion on Squid", cephtest.On(denc.Squid), func(ctx SpecContext) {
 			body := retried(ctx, denc.Squid, cksum.Cksum{Type: cksum.SHA256, Digest: storedDigest(), Flags: cksum.FlagV2 | cksum.FlagCombined | cksum.FlagComposite})
 			Expect(body).To(Equal(completeDoc("k", w.stat(ctx, "k").ETag, "")))
 		})
 		// Only a Tentacle radosgw completes an xxh3 upload, and its element
 		// for one is ChecksumXXH3
 		// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_cksum.h#L189-L192 at v20.2.4).
-		It("names a stored xxh3 record ChecksumXXHASH3, Amazon S3's name for the type, on Tentacle", func(ctx SpecContext) {
+		It("names a stored xxh3 record ChecksumXXHASH3, Amazon S3's name for the type, on Tentacle", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 			body := retried(ctx, denc.Tentacle, cksum.Cksum{Type: cksum.XXH3, Digest: storedDigest()[:8], Flags: cksum.FlagV2 | cksum.FlagCombined | cksum.FlagComposite})
 			Expect(body).To(Equal(completeDoc("k", w.stat(ctx, "k").ETag,
 				"<ChecksumXXHASH3>q6urq6urq6s=-2</ChecksumXXHASH3><ChecksumType>COMPOSITE</ChecksumType>")))
 		})
-		It("answers no stored record of type none, which holds no digest, on Tentacle", func(ctx SpecContext) {
+		It("answers no stored record of type none, which holds no digest, on Tentacle", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 			body := retried(ctx, denc.Tentacle, cksum.Cksum{Type: cksum.None, Flags: cksum.FlagV2})
 			Expect(body).To(Equal(completeDoc("k", w.stat(ctx, "k").ETag, "")))
 		})
-	})
-
-	It("answers no checksum header for a type AWS does not define, as radosgw's aws() check sends none", func() {
-		h := http.Header{}
-		s3.SetChecksumHeadersForTest(h, &cksum.Cksum{Type: cksum.BLAKE3, Digest: make([]byte, 32)})
-		Expect(h).To(BeEmpty())
-		s3.SetChecksumHeadersForTest(h, nil)
-		Expect(h).To(BeEmpty())
-	})
-	It("answers no CopyPartResult checksum for a type AWS does not define, which the document has no element for", func() {
-		Expect(s3.CopyPartChecksumForTest(&cksum.Cksum{Type: cksum.BLAKE3, Digest: make([]byte, 32)})).To(BeFalse())
-		Expect(s3.CopyPartChecksumForTest(nil)).To(BeFalse())
-		Expect(s3.CopyPartChecksumForTest(&cksum.Cksum{Type: cksum.SHA1, Digest: make([]byte, 20)})).To(BeTrue())
 	})
 })
