@@ -192,14 +192,20 @@ func (f *writeFixture) written() *cephtap.Log {
 // type of its checksums, which rgw-go creates no upload with.
 func (f *writeFixture) storeChecksumType(key, id string, t cksum.Type) {
 	GinkgoHelper()
-	p, rel := f.uploadOf(key, id), f.store.Release()
+	f.editUpload(key, id, func(info *meta.MultipartUploadInfo) { info.CksumType = uint16(t) })
+}
+
+// editUpload changes the record of key's upload id in plain.
+func (f *writeFixture) editUpload(key, id string, change func(info *meta.MultipartUploadInfo)) {
+	GinkgoHelper()
+	p := f.uploadOf(key, id)
 	f.site().Site.Edit(p.pool, p.ns, p.oid, func(o *cephstate.Object) {
 		d := denc.NewDecoder(o.Data)
 		info := meta.DecodeMultipartUploadInfo(d)
 		Expect(d.Err()).NotTo(HaveOccurred())
-		info.CksumType = uint16(t)
+		change(&info)
 		e := denc.NewEncoder()
-		info.Encode(e, rel)
+		info.Encode(e, f.store.Release())
 		o.Data = e.Bytes()
 	})
 }
