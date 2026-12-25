@@ -4,6 +4,7 @@ package op_test
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -274,6 +275,28 @@ var _ = Describe("admin user ops", cephtest.CheckCluster, func() {
 			o.DisplayName, o.AccountID = "alpha", acct3
 			Expect(run(ctx, o)).To(Succeed(), "another account's users are no conflict")
 		})
+		It("refuses a display name held past the first page of the account's users", func(ctx SpecContext) {
+			o := newCreate("u1", "", "", "")
+			o.DisplayName, o.AccountID = "Zeta", acct2
+			Expect(run(ctx, o)).To(Succeed())
+			// A page is 1000 users. These come before zeta, and their user is gone.
+			gone := meta.NewUserInfo()
+			gone.UserID, gone.DisplayName, gone.AccountID = meta.UserID{ID: "gone"}, "a", acct2
+			Expect(store.AddAccountUser(ctx, acct2, gone)).To(Succeed())
+			pool, ns, oid := store.AccountUsers(acct2)
+			store.Site.Edit(pool, ns, oid, func(o *cephstate.Object) {
+				for i := range 1000 {
+					o.Omap[fmt.Sprintf("a%04d", i)] = o.Omap["a"]
+				}
+			})
+			ids, next, err := store.ListAccountUsers(ctx, acct2, "", 1000)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ids).To(And(HaveLen(1000), Not(ContainElement("u1"))))
+			Expect(next).NotTo(BeEmpty())
+			o = newCreate("u2", "", "", "")
+			o.DisplayName, o.AccountID = "zeta", acct2
+			Expect(run(ctx, o)).To(MatchError(op.ErrUserAlreadyExists))
+		})
 	})
 
 	Describe("modify", func() {
@@ -318,6 +341,19 @@ var _ = Describe("admin user ops", cephtest.CheckCluster, func() {
 			m.System = new(true)
 			Expect(run(ctx, m)).To(MatchError(op.ErrInvalidArgument), "a non-system requester")
 		})
+		It("refuses another user's email when rgw_user_unique_email is off too, as execute_modify asks no option", func(ctx SpecContext) {
+			env.Conf = cephconf.NewOptions(cephconf.MapGetter{"rgw_user_unique_email": "false"})
+			create(ctx, "leseb", "leseb@example.com", "", "")
+			create(ctx, "other", "other@example.com", "", "")
+			m := modify("leseb")
+			m.Email = new("other@example.com")
+			// https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_user.cc#L2052-L2061,
+			// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L2058-L2067
+			Expect(run(ctx, m)).To(MatchError(op.ErrEmailExists))
+			rec, err := store.GetUserByEmail(ctx, "other@example.com")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(rec.Info.UserID.ID).To(Equal("other"))
+		})
 		It("adds a key the request names and refuses one another user holds", func(ctx SpecContext) {
 			create(ctx, "leseb", "", "AKIAMINE", "s1")
 			create(ctx, "other", "", "AKIATHEIRS", "s2")
@@ -359,6 +395,38 @@ var _ = Describe("admin user ops", cephtest.CheckCluster, func() {
 			rec, err = store.GetBucket(ctx, "", "b1")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(rec.Info.Flags & meta.BucketSuspended).To(BeZero())
+		})
+		It("suspends the buckets of every page of the user's list", func(ctx SpecContext) {
+			env.Conf = cephconf.NewOptions(cephconf.MapGetter{"rgw_list_buckets_max_chunk": "1"})
+			create(ctx, "leseb", "", "", "")
+			for _, name := range []string{"b1", "b2", "b3"} {
+				bucket(ctx, name, user("leseb"))
+			}
+			m := modify("leseb")
+			m.Suspended = new(true)
+			Expect(run(ctx, m)).To(Succeed())
+			for _, name := range []string{"b1", "b2", "b3"} {
+				rec, err := store.GetBucketUncached(ctx, "", name)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(rec.Info.Flags&meta.BucketSuspended).NotTo(BeZero(), name)
+			}
+		})
+		It("answers a bucket's suspension that fails, with the user and the other buckets suspended", func(ctx SpecContext) {
+			create(ctx, "leseb", "", "", "")
+			first := bucket(ctx, "b1", user("leseb"))
+			bucket(ctx, "b2", user("leseb"))
+			store.Site.On(cephtap.Writes, store.Site.At(store.Instance(first.Info.Bucket))).Refuse(cephtap.EIO)
+			m := modify("leseb")
+			m.Suspended = new(true)
+			Expect(run(ctx, m)).To(MatchError(op.ErrUnknown))
+			u, err := store.GetUser(ctx, meta.UserID{ID: "leseb"})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(u.Info.Suspended).To(Equal(uint8(1)))
+			for name, want := range map[string]uint32{"b1": 0, "b2": meta.BucketSuspended} {
+				rec, err := store.GetBucketUncached(ctx, "", name)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(rec.Info.Flags&meta.BucketSuspended).To(Equal(want), name)
+			}
 		})
 		It("adopts buckets when joining an account and refuses to leave one", func(ctx SpecContext) {
 			create(ctx, "u", "", "", "")

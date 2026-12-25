@@ -931,6 +931,15 @@ var _ = Describe("bucket ops", cephtest.CheckCluster, func() {
 			Expect(op.Run(ctx, &op.StatBucket{}, request(bob, "plain"))).To(Succeed())
 			Expect(index.Ops()).To(BeEmpty(), "v20.2.4 rgw_op.cc:3262-3264")
 		})
+		It("redirects a request for another zonegroup's bucket, its owner's too", func(ctx SpecContext) {
+			rec, err := store.GetBucket(ctx, "", "plain")
+			Expect(err).NotTo(HaveOccurred())
+			rec.Info.Zonegroup = "elsewhere"
+			Expect(store.PutBucketInfo(ctx, rec)).To(Succeed())
+			// https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L558-L574,
+			// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L588-L604
+			Expect(op.Run(ctx, &op.StatBucket{}, request(bob, "plain"))).To(MatchError(op.ErrPermanentRedirect))
+		})
 		It("answers NoSuchBucket for a missing bucket", func(ctx SpecContext) {
 			Expect(op.Run(ctx, &op.StatBucket{}, request(bob, "missing"))).To(MatchError(op.ErrNoSuchBucket))
 		})

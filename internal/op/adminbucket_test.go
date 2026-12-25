@@ -778,6 +778,24 @@ var _ = Describe("admin bucket ops", cephtest.CheckCluster, func() {
 				Entry("purge-objects", false),
 				Entry("bypass-gc", true),
 			)
+			It("deletes nothing once another removal has taken the bucket over, and leaves that one its claim", func(ctx SpecContext) {
+				rec := fill(ctx, meta.BucketVersioned)
+				all := left(ctx)
+				var theirs *op.BucketRecord
+				// The purge has its claim before it reads these records, and has listed nothing.
+				store.Site.On(cephtap.Reads, cephtap.Object("rgw-go.unlisted."+rec.Info.Bucket.ID)).Before(func(ctx context.Context, _ cephtap.Op) {
+					now, err := store.GetBucketUncached(ctx, "", "test")
+					Expect(err).NotTo(HaveOccurred())
+					Expect(now.Attrs).To(HaveKey(op.RemovingAttr))
+					theirs, err = store.ClaimRemoval(ctx, now)
+					Expect(err).NotTo(HaveOccurred())
+				}).Send()
+				Expect(run(ctx, remove(false))).To(MatchError(op.ErrRemovalRaced))
+				Expect(left(ctx)).To(Equal(all))
+				now, err := store.GetBucketUncached(ctx, "", "test")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(now.Attrs[op.RemovingAttr]).To(Equal(theirs.Attrs[op.RemovingAttr]))
+			})
 			It("removes a bucket without purge-objects through the store's checked delete", func(ctx SpecContext) {
 				rec := fill(ctx, meta.BucketVersioned)
 				d := op.NewRemoveBucketAdmin()
