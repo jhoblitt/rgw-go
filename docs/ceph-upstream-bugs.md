@@ -41859,8 +41859,8 @@ Every new entry adds its row to this table, in document order.
 ## radosgw writes a bucket tag's key as a member name, unescaped, in the admin bucket stats
 
 - **Kind:** defect, possibly security-relevant (the document an admin
-  tool parses). Unreproduced on radosgw: derived from the source, and seen
-  on rgw-go, which mirrors it.
+  tool parses). Reproduced on v19.2.7 and v20.2.4 on 2026-12-25, on
+  disposable clusters, with keys set by PutBucketTagging.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - `RGWObjTags::dump` writes each tag with
     `f->dump_string(tag.first.c_str(), tag.second)`, so the tag's key is
@@ -41897,6 +41897,36 @@ Every new entry adds its row to this table, in document order.
     not as text, in each of the three formats. A neighbouring entry
     records the ACL names the S3 XML writes so:
     "[radosgw writes ACL owner and grantee names into its XML unescaped](#radosgw-writes-acl-owner-and-grantee-names-into-its-xml-unescaped)".
+  - `internal/admin/tagkey_integration_test.go` holds the keys and the bytes
+    both releases write for them, which are the same. A key of `<`, `&`, `"`
+    and a tab gives JSON and XML that a parser refuses. Another key gives
+    JSON and XML that parse, with a second `owner` member or element outside
+    the tag set.
+  - `radosgw-admin lc get` prints a bucket's lifecycle configuration with
+    names of the same kind, which the bucket's owner chooses
+    ([rgw_admin.cc:8875-8902](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_admin.cc#L8875-L8902),
+    [radosgw-admin.cc:9393-9420](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/radosgw-admin/radosgw-admin.cc#L9393-L9420)).
+    A filter's tag key is one, through `LCFilter::dump` and `lc_op::dump`,
+    which call `RGWObjTags::dump`
+    ([rgw_lc.cc:2986-2993](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L2986-L2993),
+    [rgw_lc.cc:3050-3063](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L3050-L3063);
+    [rgw_lc.cc:2970-2972](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L2970-L2972),
+    [rgw_lc.cc:3034-3036](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L3034-L3036)).
+    A rule's prefix is another: `RGWLifecycleConfiguration::dump` names a
+    member of `prefix_map` by it
+    ([rgw_lc.cc:3025-3031](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L3025-L3031),
+    [rgw_lc.cc:3098-3104](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L3098-L3104)).
+    Reproduced on both releases on 2026-12-25 with a rule of the prefix
+    `p"<q` and a tag key of `<`, `&`, `"` and a tab: the JSON holds both as
+    they are, and does not parse.
+  - A PutBucketTagging document read as UTF-8 stores no control byte XML
+    excludes, raw or as a reference, and no byte that is not UTF-8: each is
+    a 400 MalformedXML on both releases. In a document that declares
+    ISO-8859-1 both take a raw 0xff and store U+00FF, which is UTF-8;
+    rgw-go refuses that document (`docs/differences.md`, "S3 XML request
+    bodies are read with Go's `encoding/xml`, not expat"). A put of the
+    bucket instance's metadata stores 0x01 and 0xff on v19.2.7; v20.2.4
+    aborts on one over an existing instance ("[Tentacle's radosgw aborts on a metadata put over an existing bucket instance](#tentacles-radosgw-aborts-on-a-metadata-put-over-an-existing-bucket-instance)").
 - **Releases:** v19.2.7 and v20.2.4.
 - **rgw-go:** no longer writes a name as markup. `dumpBucketStats` renders
   the tag set with each key as its member's name, as radosgw does
@@ -41916,11 +41946,15 @@ Every new entry adds its row to this table, in document order.
   `k\0z` radosgw writes the member `k`; and in the admin document every rune
   XML 1.0's `Char` production excludes is written as U+FFFD, where radosgw
   writes the `&#x00;` no reader accepts for a C0 control and copies U+FFFE and
-  U+FFFF. A value that is not UTF-8 is the next entry's.
+  U+FFFF. A value that is not UTF-8 is the next entry's. rgw-go has no
+  `lc get`: `radosgw-admin` is radosgw's (`docs/exclusions.md`, "The
+  radosgw-admin CLI"), and rgw-go stores the configuration it reads in
+  radosgw's form, so by the source it prints a rule set through rgw-go the
+  same way.
 - **Upstream:** pending.
 - **Found:** the adversarial sweep of multipart and the admin API,
   2026-11-21; seen on rgw-go's admin handler on both releases, and derived
-  from the source for radosgw, not reproduced.
+  from the source for radosgw. Reproduced on radosgw by phase-2 task F39.
 
 ## radosgw's admin JSON copies a string that is not UTF-8
 
