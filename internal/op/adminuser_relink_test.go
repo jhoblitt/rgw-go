@@ -1,3 +1,5 @@
+//go:build integration
+
 package op_test
 
 import (
@@ -7,78 +9,28 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// stopStore is the memstore with one call of a named method failing before
-// it changes anything, as a gateway that stops there leaves the store.
-type stopStore struct {
-	*memstore.Store
-	stop map[string]error
-}
-
-func (s *stopStore) take(method string) error {
-	err, ok := s.stop[method]
-	if ok {
-		delete(s.stop, method)
-	}
-	return err
-}
-
-func (s *stopStore) PutUser(ctx context.Context, rec *op.UserRecord, opts op.PutUserOptions) error {
-	if err := s.take("PutUser"); err != nil {
-		return err
-	}
-	return s.Store.PutUser(ctx, rec, opts)
-}
-
-func (s *stopStore) RemoveUser(ctx context.Context, rec *op.UserRecord) error {
-	if err := s.take("RemoveUser"); err != nil {
-		return err
-	}
-	return s.Store.RemoveUser(ctx, rec)
-}
-
-func (s *stopStore) AddAccountUser(ctx context.Context, accountID string, info meta.UserInfo) error {
-	if err := s.take("AddAccountUser"); err != nil {
-		return err
-	}
-	return s.Store.AddAccountUser(ctx, accountID, info)
-}
-
-func (s *stopStore) RemoveAccountUser(ctx context.Context, accountID, displayName string) error {
-	if err := s.take("RemoveAccountUser"); err != nil {
-		return err
-	}
-	return s.Store.RemoveAccountUser(ctx, accountID, displayName)
-}
-
-func (s *stopStore) ListAccountUsers(ctx context.Context, accountID, marker string, maxIDs uint32) ([]string, string, error) {
-	if err := s.take("ListAccountUsers"); err != nil {
-		return nil, "", err
-	}
-	return s.Store.ListAccountUsers(ctx, accountID, marker, maxIDs)
-}
-
-var _ = Describe("account membership that stops part way", func() {
+var _ = Describe("account membership that stops part way", cephtest.CheckCluster, func() {
 	const acct = "RGW00000000000000001"
 	var (
-		store *memstore.Store
-		stops *stopStore
+		store *cephsite.Store
 		env   *op.Env
 	)
-	BeforeEach(func() {
+	BeforeEach(func(ctx SpecContext) {
 		pools := meta.NewZonePlacementInfo()
 		pools.StorageClasses = meta.ZoneStorageClasses{meta.StorageClassStandard: {}}
-		store = memstore.New(memstore.Config{Params: meta.ZoneParams{
+		store = cephsite.New(ctx, cephsite.Config{Params: meta.ZoneParams{
 			Name: "z1", PlacementPools: map[string]meta.ZonePlacementInfo{"default-placement": pools},
 		}})
 		store.AddAccount(meta.AccountInfo{ID: acct, Name: "acme"})
-		stops = &stopStore{Store: store, stop: map[string]error{}}
 		env = &op.Env{
-			Zone: store, Users: stops, Accounts: stops, Buckets: store, Objects: store, Multipart: store,
+			Zone: store, Users: store, Accounts: store, Buckets: store, Objects: store, Multipart: store,
 			Stats: store, BucketAdmin: store, Metadata: store, Usage: store, Metrics: op.NopMetrics{},
 		}
 	})
@@ -91,7 +43,31 @@ var _ = Describe("account membership that stops part way", func() {
 			User: &u, Owner: meta.UserOwner(u.UserID), OpMask: op.OpTypeAll, Caps: caps,
 		}})
 	}
-	stopAt := func(method string, err error) { stops.stop[method] = err }
+	// stopAt has Ceph refuse the write or the read that does what the store's
+	// method is for, as a gateway that stops there leaves it. A lost race is
+	// one: another gateway stores the user first.
+	stopAt := func(method string, err error) {
+		GinkgoHelper()
+		user, index := store.Site.At(store.User(meta.UserID{ID: "u"})), store.Site.At(store.AccountUsers(acct))
+		switch {
+		case method == "PutUser" && errors.Is(err, op.ErrConcurrentModification):
+			store.Site.On(cephtap.Writes, user).Before(func(ctx context.Context, _ cephtap.Op) {
+				rec, err := store.GetUser(ctx, meta.UserID{ID: "u"})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(store.PutUser(ctx, rec, op.PutUserOptions{})).To(Succeed())
+			}).Send()
+		case method == "PutUser", method == "RemoveUser":
+			store.Site.On(cephtap.Writes, user).Refuse(cephtap.EIO)
+		case method == "AddAccountUser":
+			store.Site.On(index, cephtap.Calls("account_resource_add")).Refuse(cephtap.EIO)
+		case method == "RemoveAccountUser":
+			store.Site.On(index, cephtap.Calls("account_resource_rm")).Refuse(cephtap.EIO)
+		case method == "ListAccountUsers":
+			store.Site.On(index, cephtap.Calls("account_resource_list")).Refuse(cephtap.EIO)
+		default:
+			Fail("no step for " + method)
+		}
+	}
 	newUser := func(ctx context.Context, display, account string) {
 		GinkgoHelper()
 		o := op.NewCreateUser()
@@ -151,8 +127,8 @@ var _ = Describe("account membership that stops part way", func() {
 		It("stopped after the buckets moved, before the write, leaves the account held by them", func(ctx SpecContext) {
 			_, err := store.CreateBucket(ctx, op.CreateBucketParams{Name: "b", Owner: meta.UserOwner(meta.UserID{ID: "u"}), Placement: meta.PlacementRule{Name: "default-placement"}})
 			Expect(err).NotTo(HaveOccurred())
-			stopAt("ListAccountUsers", op.ErrInternalError)
-			Expect(run(ctx, join())).To(MatchError(op.ErrInternalError))
+			stopAt("ListAccountUsers", op.ErrUnknown)
+			Expect(run(ctx, join())).To(MatchError(op.ErrUnknown))
 			expectHeld(ctx)
 			Expect(run(ctx, unrelated())).To(Succeed())
 			expectHeld(ctx)
@@ -175,7 +151,7 @@ var _ = Describe("account membership that stops part way", func() {
 				expectHeld(ctx)
 				Expect(hasKey(ctx, "alpha")).To(BeTrue())
 			},
-			Entry("on a failure", op.ErrInternalError),
+			Entry("on a failure", op.ErrUnknown),
 			Entry("on a lost version race", op.ErrConcurrentModification),
 		)
 	})
@@ -187,8 +163,8 @@ var _ = Describe("account membership that stops part way", func() {
 			return o
 		}
 		It("stopped after its entry, before the user, leaves only an entry naming no user, and the retry joins", func(ctx SpecContext) {
-			stopAt("PutUser", op.ErrInternalError)
-			Expect(run(ctx, create())).To(MatchError(op.ErrInternalError))
+			stopAt("PutUser", op.ErrUnknown)
+			Expect(run(ctx, create())).To(MatchError(op.ErrUnknown))
 			_, err := store.GetUser(ctx, meta.UserID{ID: "u"})
 			Expect(err).To(MatchError(op.ErrNoSuchUser))
 			Expect(members(ctx)).To(ConsistOf("u"))
@@ -196,8 +172,8 @@ var _ = Describe("account membership that stops part way", func() {
 			expectHeld(ctx)
 		})
 		It("stopped at its entry stores no user, so no user names the account without an entry", func(ctx SpecContext) {
-			stopAt("AddAccountUser", op.ErrInternalError)
-			Expect(run(ctx, create())).To(MatchError(op.ErrInternalError))
+			stopAt("AddAccountUser", op.ErrUnknown)
+			Expect(run(ctx, create())).To(MatchError(op.ErrUnknown))
 			_, err := store.GetUser(ctx, meta.UserID{ID: "u"})
 			Expect(err).To(MatchError(op.ErrNoSuchUser), "the user is stored only once its entry is")
 			Expect(run(ctx, create())).To(Succeed(), "the retry")
@@ -212,8 +188,8 @@ var _ = Describe("account membership that stops part way", func() {
 		rename := func() *op.ModifyUser { return modify(func(m *op.ModifyUser) { m.DisplayName = "gamma" }) }
 
 		It("stopped after the new entry, before the user, keeps both entries and the retry drops the old one", func(ctx SpecContext) {
-			stopAt("PutUser", op.ErrInternalError)
-			Expect(run(ctx, rename())).To(MatchError(op.ErrInternalError))
+			stopAt("PutUser", op.ErrUnknown)
+			Expect(run(ctx, rename())).To(MatchError(op.ErrUnknown))
 			Expect(stored(ctx).DisplayName).To(Equal("alpha"))
 			expectHeld(ctx)
 			Expect(run(ctx, unrelated())).To(Succeed())
@@ -226,8 +202,8 @@ var _ = Describe("account membership that stops part way", func() {
 		})
 		DescribeTable("stopped after the user, before the old entry goes, keeps the new entry",
 			func(ctx SpecContext, retry func() *op.ModifyUser) {
-				stopAt("RemoveAccountUser", op.ErrInternalError)
-				Expect(run(ctx, rename())).To(MatchError(op.ErrInternalError))
+				stopAt("RemoveAccountUser", op.ErrUnknown)
+				Expect(run(ctx, rename())).To(MatchError(op.ErrUnknown))
 				Expect(stored(ctx).DisplayName).To(Equal("gamma"))
 				expectHeld(ctx)
 				Expect(run(ctx, retry())).To(Succeed())
@@ -239,8 +215,8 @@ var _ = Describe("account membership that stops part way", func() {
 		)
 		It("keeps the entry of a path change, at a stop and once retried", func(ctx SpecContext) {
 			path := func() *op.ModifyUser { return modify(func(m *op.ModifyUser) { m.Path = "/x/" }) }
-			stopAt("PutUser", op.ErrInternalError)
-			Expect(run(ctx, path())).To(MatchError(op.ErrInternalError))
+			stopAt("PutUser", op.ErrUnknown)
+			Expect(run(ctx, path())).To(MatchError(op.ErrUnknown))
 			expectHeld(ctx)
 			Expect(run(ctx, path())).To(Succeed(), "the retry")
 			Expect(stored(ctx).Path).To(Equal("/x/"))
@@ -248,8 +224,8 @@ var _ = Describe("account membership that stops part way", func() {
 		})
 		It("keeps the entry of a change of case alone, at a stop and once retried", func(ctx SpecContext) {
 			upper := func() *op.ModifyUser { return modify(func(m *op.ModifyUser) { m.DisplayName = "ALPHA" }) }
-			stopAt("PutUser", op.ErrInternalError)
-			Expect(run(ctx, upper())).To(MatchError(op.ErrInternalError))
+			stopAt("PutUser", op.ErrUnknown)
+			Expect(run(ctx, upper())).To(MatchError(op.ErrUnknown))
 			expectHeld(ctx)
 			Expect(run(ctx, upper())).To(Succeed(), "the retry")
 			Expect(stored(ctx).DisplayName).To(Equal("ALPHA"))
@@ -277,16 +253,16 @@ var _ = Describe("account membership that stops part way", func() {
 			return d
 		}
 		It("stopped after the user, before its entry, leaves only an entry naming no user", func(ctx SpecContext) {
-			stopAt("RemoveAccountUser", op.ErrInternalError)
-			Expect(run(ctx, remove())).To(MatchError(op.ErrInternalError))
+			stopAt("RemoveAccountUser", op.ErrUnknown)
+			Expect(run(ctx, remove())).To(MatchError(op.ErrUnknown))
 			_, err := store.GetUser(ctx, meta.UserID{ID: "u"})
 			Expect(err).To(MatchError(op.ErrNoSuchUser), "the user goes first")
 			Expect(run(ctx, remove())).To(MatchError(op.ErrNoSuchUser), "nothing is left to remove")
 			Expect(removeAccount(ctx)).To(Succeed(), "an entry naming a gone user holds nothing off")
 		})
 		It("stopped at the user leaves the user and its entry, and the retry removes both", func(ctx SpecContext) {
-			stopAt("RemoveUser", op.ErrInternalError)
-			Expect(run(ctx, remove())).To(MatchError(op.ErrInternalError))
+			stopAt("RemoveUser", op.ErrUnknown)
+			Expect(run(ctx, remove())).To(MatchError(op.ErrUnknown))
 			Expect(stored(ctx).AccountID).To(Equal(acct))
 			expectHeld(ctx)
 			Expect(run(ctx, remove())).To(Succeed(), "the retry")

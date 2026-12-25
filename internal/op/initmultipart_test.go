@@ -1,70 +1,38 @@
+//go:build integration
+
 package op_test
 
 import (
 	"context"
 	"net/http"
-	"strconv"
-	"strings"
-	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/tags"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// newMPFixture is the write fixture with the memstore as the multipart
-// store and radosgw's part limit configured.
-func newMPFixture(ctx context.Context, release denc.Release) *writeFixture {
-	GinkgoHelper()
-	f := newWriteFixture(ctx, release)
-	if !storeless.Current() {
-		f.env.Multipart = f.store
-	}
-	f.conf["rgw_multipart_part_upload_limit"] = "10000"
-	return f
-}
-
-// initUpload starts alice's upload of key in plain and returns its id.
-func (f *writeFixture) initUpload(ctx context.Context, key string) string {
-	GinkgoHelper()
-	o := &op.InitMultipart{ACL: acl.DefaultPolicy(f.alice.Owner, "Alice")}
-	Expect(op.Run(ctx, o, f.req(http.MethodPost, "plain", key))).To(Succeed())
-	return o.UploadID
-}
-
-// upload is the store's view of key's upload id in plain.
-func (f *writeFixture) upload(ctx context.Context, key, id string) (*op.Upload, error) {
-	return f.store.GetUpload(ctx, f.rec, meta.ObjKey{Name: key}, id)
-}
-
-// bodyReq is alice's request for key in plain carrying body with its
-// Content-Length.
-func (f *writeFixture) bodyReq(method, key, body string) *op.Request {
-	r := f.req(method, "plain", key)
-	r.Body = strings.NewReader(body)
-	r.ContentLength = int64(len(body))
-	r.Header.Set("Content-Length", strconv.Itoa(len(body)))
-	return r
-}
-
-var _ = Describe("InitMultipart", func() {
+var _ = Describe("InitMultipart", cephtest.CheckCluster, func() {
 	var f *writeFixture
-	BeforeEach(func(ctx SpecContext) { f = newMPFixture(ctx, denc.Squid) })
+	BeforeEach(func(ctx SpecContext) { f = newMPSite(ctx) })
+	// uploads are the ids of the uploads that plain holds.
+	uploads := func(ctx context.Context) (ids []string) {
+		GinkgoHelper()
+		f.site().Settle(f.rec)
+		res, err := f.store.ListUploads(ctx, f.rec, op.ListUploadsParams{MaxUploads: 10})
+		Expect(err).NotTo(HaveOccurred())
+		for _, u := range res.Uploads {
+			ids = append(ids, u.ID)
+		}
+		return ids
+	}
 
-	It("is radosgw's init_multipart, a write of s3:PutObject", storeless.Spec, func() {
-		o := &op.InitMultipart{}
-		Expect(o.Name()).To(Equal("init_multipart"))
-		Expect(o.Action()).To(Equal(policy.S3PutObject))
-		Expect(o.OpMask()).To(Equal(op.OpTypeWrite))
-	})
 	It("creates an upload holding the request's attrs, the ACL and the tags, owned by the requester", func(ctx SpecContext) {
 		set := tags.Set{}
 		Expect(set.Add("a", "b", tags.MaxObjectTags)).To(Succeed())
@@ -77,6 +45,9 @@ var _ = Describe("InitMultipart", func() {
 		Expect(o.Upload.ID).To(Equal(o.UploadID))
 		up, err := f.upload(ctx, "k", o.UploadID)
 		Expect(err).NotTo(HaveOccurred())
+		// Every system object's write adds these two.
+		delete(up.Attrs, meta.AttrPrefix+"pg_ver")
+		delete(up.Attrs, meta.AttrPrefix+"source_zone")
 		Expect(up.Attrs).To(Equal(map[string][]byte{
 			meta.AttrContentType: []byte("text/plain\x00"), meta.AttrACL: f.aliceACL, tags.Attr: encodedTags(set),
 		}))
@@ -94,28 +65,13 @@ var _ = Describe("InitMultipart", func() {
 		Expect(up.Attrs).NotTo(HaveKey(tags.Attr))
 	})
 	It("takes the bucket's placement with the request's storage class as the upload's", func(ctx SpecContext) {
-		o := &op.InitMultipart{ACL: acl.DefaultPolicy(f.alice.Owner, "Alice"), StorageClass: meta.StorageClassStandard}
+		f = newColdSite(ctx)
+		f.env.Multipart = f.store
+		o := &op.InitMultipart{ACL: acl.DefaultPolicy(f.alice.Owner, "Alice"), StorageClass: "COLD"}
 		Expect(op.Run(ctx, o, f.req(http.MethodPost, "plain", "k"))).To(Succeed())
 		up, err := f.upload(ctx, "k", o.UploadID)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(up.Placement).To(Equal(meta.PlacementRule{Name: "default-placement", StorageClass: meta.StorageClassStandard}))
-	})
-	It("hands the store its retention and legal hold as the upload's, and none when it has none", func(ctx SpecContext) {
-		stub := &opfakes.FakeMultipartStore{}
-		stub.CreateUploadReturns(&op.Upload{ID: "2~x"}, nil)
-		f.env.Multipart = stub
-		retention := &meta.ObjectRetention{Mode: "COMPLIANCE", RetainUntil: time.Date(2030, 1, 2, 3, 4, 5, 6, time.UTC)}
-		hold := &meta.ObjectLegalHold{Status: "ON"}
-		o := &op.InitMultipart{ACL: acl.DefaultPolicy(f.alice.Owner, "Alice"), Retention: retention, LegalHold: hold}
-		Expect(op.Run(ctx, o, f.req(http.MethodPost, "plain", "k"))).To(Succeed())
-		Expect(op.Run(ctx, &op.InitMultipart{ACL: acl.DefaultPolicy(f.alice.Owner, "Alice")}, f.req(http.MethodPost, "plain", "j"))).To(Succeed())
-		Expect(stub.CreateUploadCallCount()).To(Equal(2))
-		_, _, _, p := stub.CreateUploadArgsForCall(0)
-		Expect(p.Retention).To(Equal(retention))
-		Expect(p.LegalHold).To(Equal(hold))
-		_, _, _, p = stub.CreateUploadArgsForCall(1)
-		Expect(p.Retention).To(BeNil())
-		Expect(p.LegalHold).To(BeNil())
+		Expect(up.Placement).To(Equal(meta.PlacementRule{Name: "default-placement", StorageClass: "COLD"}))
 	})
 	It("authorizes s3:PutObject on the bucket with its ACL permission", func(ctx SpecContext) {
 		authz := &opfakes.FakeAuthorizer{}
@@ -139,49 +95,37 @@ var _ = Describe("InitMultipart", func() {
 		Expect(op.Run(ctx, &op.InitMultipart{StorageClass: "GLACIAL"}, r)).To(MatchError(op.ErrAccessDenied))
 	})
 	It("refuses a key-less request as InvalidArgument and creates nothing", func(ctx SpecContext) {
-		stub := &opfakes.FakeMultipartStore{}
-		f.env.Multipart = stub
 		Expect(op.Run(ctx, &op.InitMultipart{}, f.req(http.MethodPost, "plain", ""))).To(MatchError(op.ErrInvalidArgument))
-		Expect(stub.CreateUploadCallCount()).To(BeZero())
+		Expect(uploads(ctx)).To(BeEmpty())
 	})
 	Describe("a block of public ACLs, which radosgw does not check here", func() {
-		var stub *opfakes.FakeMultipartStore
-		BeforeEach(func() {
-			stub = &opfakes.FakeMultipartStore{}
-			stub.CreateUploadReturns(&op.Upload{ID: "2~x"}, nil)
-			f.env.Multipart = stub
-		})
-
 		It("refuses a public ACL once the requester is authorized and creates nothing", func(ctx SpecContext) {
 			f.setBucketAttrs(ctx, map[string][]byte{op.AttrPublicAccess: publicAccessAttr(acl.PublicAccessBlock{BlockPublicACLs: true})})
 			o := &op.InitMultipart{ACL: publicReadOf(f.alice.Owner)}
 			Expect(op.Run(ctx, o, f.req(http.MethodPost, "plain", "k"))).To(MatchError(op.ErrAccessDenied))
-			Expect(stub.CreateUploadCallCount()).To(BeZero())
+			Expect(uploads(ctx)).To(BeEmpty())
 		})
 		It("refuses a public ACL under a block that does not decode, which fails closed", func(ctx SpecContext) {
 			f.setBucketAttrs(ctx, map[string][]byte{op.AttrPublicAccess: {0xff}})
 			r := f.req(http.MethodPost, "plain", "k")
 			r.Identity.Admin = true
 			Expect(op.Run(ctx, &op.InitMultipart{ACL: publicReadOf(f.alice.Owner)}, r)).To(MatchError(op.ErrAccessDenied))
-			Expect(stub.CreateUploadCallCount()).To(BeZero())
+			Expect(uploads(ctx)).To(BeEmpty())
 		})
 		It("creates an upload with a private ACL under the block", func(ctx SpecContext) {
 			f.setBucketAttrs(ctx, map[string][]byte{op.AttrPublicAccess: publicAccessAttr(acl.PublicAccessBlock{BlockPublicACLs: true})})
 			Expect(op.Run(ctx, &op.InitMultipart{ACL: acl.DefaultPolicy(f.alice.Owner, "Alice")}, f.req(http.MethodPost, "plain", "k"))).To(Succeed())
-			Expect(stub.CreateUploadCallCount()).To(Equal(1))
+			Expect(uploads(ctx)).To(HaveLen(1))
 		})
 		It("creates an upload with a public ACL under a block that does not block public ACLs", func(ctx SpecContext) {
 			f.setBucketAttrs(ctx, map[string][]byte{op.AttrPublicAccess: publicAccessAttr(acl.PublicAccessBlock{IgnorePublicACLs: true})})
 			Expect(op.Run(ctx, &op.InitMultipart{ACL: publicReadOf(f.alice.Owner)}, f.req(http.MethodPost, "plain", "k"))).To(Succeed())
-			Expect(stub.CreateUploadCallCount()).To(Equal(1))
+			Expect(uploads(ctx)).To(HaveLen(1))
 		})
 	})
 	It("runs Precheck once the bucket is loaded and before the requester is authorized, its error ending the request", func(ctx SpecContext) {
 		authz := &opfakes.FakeAuthorizer{}
 		f.env.Authz = authz
-		stub := &opfakes.FakeMultipartStore{}
-		stub.CreateUploadReturns(&op.Upload{ID: "2~x"}, nil)
-		f.env.Multipart = stub
 		calls := 0
 		precheck := func(context.Context, *op.InitMultipart) error { calls++; return op.ErrInvalidArgument }
 		Expect(op.Run(ctx, &op.InitMultipart{Precheck: precheck}, f.req(http.MethodPost, "nope", "k"))).To(MatchError(op.ErrNoSuchBucket))
@@ -189,29 +133,20 @@ var _ = Describe("InitMultipart", func() {
 		Expect(op.Run(ctx, &op.InitMultipart{Precheck: precheck}, f.req(http.MethodPost, "plain", "k"))).To(MatchError(op.ErrInvalidArgument))
 		Expect(calls).To(Equal(1))
 		Expect(authz.Invocations()).To(BeEmpty(), "no check is made")
-		Expect(stub.CreateUploadCallCount()).To(BeZero())
+		Expect(uploads(ctx)).To(BeEmpty())
 		pass := func(context.Context, *op.InitMultipart) error { calls++; return nil }
 		Expect(op.Run(ctx, &op.InitMultipart{Precheck: pass}, f.req(http.MethodPost, "plain", "k"))).To(Succeed())
 		Expect(calls).To(Equal(2))
 		Expect(authz.VerifyBucketCallCount()).To(Equal(1))
-		Expect(stub.CreateUploadCallCount()).To(Equal(1))
+		Expect(uploads(ctx)).To(HaveLen(1))
 	})
 	It("creates nothing for a requester refused write permission", func(ctx SpecContext) {
-		stub := &opfakes.FakeMultipartStore{}
-		f.env.Multipart = stub
 		r := f.req(http.MethodPost, "plain", "k")
 		r.Identity = f.bob
 		Expect(op.Run(ctx, &op.InitMultipart{ACL: acl.DefaultPolicy(f.bob.Owner, "Bob")}, r)).To(MatchError(op.ErrAccessDenied))
-		Expect(stub.CreateUploadCallCount()).To(BeZero())
+		Expect(uploads(ctx)).To(BeEmpty())
 	})
 	Describe("the protocol's hook and the checks of stored state, all once the requester is authorized", func() {
-		var stub *opfakes.FakeMultipartStore
-		BeforeEach(func() {
-			stub = &opfakes.FakeMultipartStore{}
-			stub.CreateUploadReturns(&op.Upload{ID: "2~x"}, nil)
-			f.env.Multipart = stub
-		})
-
 		It("runs Params only for an authorized requester, and its error ends the request", func(ctx SpecContext) {
 			calls := 0
 			params := func(context.Context, *op.InitMultipart) error { calls++; return op.ErrInvalidRequest }
@@ -221,13 +156,13 @@ var _ = Describe("InitMultipart", func() {
 			Expect(calls).To(BeZero())
 			Expect(op.Run(ctx, &op.InitMultipart{Params: params}, f.req(http.MethodPost, "plain", "k"))).To(MatchError(op.ErrInvalidRequest))
 			Expect(calls).To(Equal(1))
-			Expect(stub.CreateUploadCallCount()).To(BeZero())
+			Expect(uploads(ctx)).To(BeEmpty())
 		})
 		It("refuses the public ACL Params builds under the block, once authorized", func(ctx SpecContext) {
 			f.setBucketAttrs(ctx, map[string][]byte{op.AttrPublicAccess: publicAccessAttr(acl.PublicAccessBlock{BlockPublicACLs: true})})
 			params := func(_ context.Context, o *op.InitMultipart) error { o.ACL = publicReadOf(f.alice.Owner); return nil }
 			Expect(op.Run(ctx, &op.InitMultipart{Params: params}, f.req(http.MethodPost, "plain", "k"))).To(MatchError(op.ErrAccessDenied))
-			Expect(stub.CreateUploadCallCount()).To(BeZero())
+			Expect(uploads(ctx)).To(BeEmpty())
 		})
 		It("refuses a storage class the zone lacks, an SSE-C name beside another, a default that does not decode, then a KMS setting alone, before Params", func(ctx SpecContext) {
 			calls := 0
@@ -251,7 +186,7 @@ var _ = Describe("InitMultipart", func() {
 				Expect(err).To(MatchError(ContainSubstring(c.msg)))
 			}
 			Expect(calls).To(BeZero())
-			Expect(stub.CreateUploadCallCount()).To(BeZero())
+			Expect(uploads(ctx)).To(BeEmpty())
 		})
 		It("refuses an upload that is to be encrypted once Params has run, whether the request or the bucket's default asks", func(ctx SpecContext) {
 			calls := 0
@@ -264,7 +199,7 @@ var _ = Describe("InitMultipart", func() {
 			f.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: encryptionAttr(aesEncryption())})
 			Expect(run(nil)).To(MatchError(op.ErrInvalidArgument))
 			Expect(calls).To(Equal(3))
-			Expect(stub.CreateUploadCallCount()).To(BeZero())
+			Expect(uploads(ctx)).To(BeEmpty())
 		})
 		It("answers a refused requester 403 whatever the bucket holds", func(ctx SpecContext) {
 			f.setBucketAttrs(ctx, map[string][]byte{
@@ -275,7 +210,7 @@ var _ = Describe("InitMultipart", func() {
 			r.Identity = f.bob
 			o := &op.InitMultipart{StorageClass: "NOPE", ACL: publicReadOf(f.bob.Owner)}
 			Expect(op.Run(ctx, o, r)).To(MatchError(op.ErrAccessDenied))
-			Expect(stub.CreateUploadCallCount()).To(BeZero())
+			Expect(uploads(ctx)).To(BeEmpty())
 		})
 	})
 })

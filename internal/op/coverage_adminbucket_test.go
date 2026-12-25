@@ -1,3 +1,5 @@
+//go:build integration
+
 package op_test
 
 import (
@@ -6,20 +8,21 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // This spec pins docs/differences.md, "The admin bucket info reports a
 // bucket named tenant/name whatever the uid's tenant".
-var _ = Describe("admin bucket info of a tenant/name bucket", func() {
+var _ = Describe("admin bucket info of a tenant/name bucket", cephtest.CheckCluster, func() {
 	var (
-		store *memstore.Store
+		store *cephsite.Store
 		env   *op.Env
 	)
 	BeforeEach(func(ctx SpecContext) {
-		store = memstore.New(memstore.Config{})
+		store = cephsite.New(ctx, cephsite.Config{})
 		for _, id := range []meta.UserID{{ID: "admin"}, {Tenant: "t2", ID: "u"}} {
 			info := meta.NewUserInfo()
 			info.UserID, info.DisplayName = id, "This is "+id.ID

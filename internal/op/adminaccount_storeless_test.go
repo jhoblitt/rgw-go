@@ -1,0 +1,54 @@
+package op_test
+
+import (
+	"context"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	"github.com/jhoblitt/rgw-go/internal/meta"
+	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+)
+
+var _ = Describe("admin account ops", func() {
+	const id1 = "RGW00000000000000001"
+	var env *op.Env
+	BeforeEach(func() { env = &op.Env{Metrics: op.NopMetrics{}} })
+	runAs := func(ctx context.Context, o op.Op, caps meta.Caps) error {
+		u := meta.NewUserInfo()
+		u.UserID = meta.UserID{ID: "admin"}
+		u.Caps = caps
+		return op.Run(ctx, o, &op.Request{Env: env, Identity: op.Identity{
+			User: &u, Owner: meta.UserOwner(u.UserID), OpMask: op.OpTypeAll, Caps: caps,
+		}})
+	}
+	run := func(ctx context.Context, o op.Op) error {
+		return runAs(ctx, o, meta.Caps{"accounts": meta.CapAll, "account": meta.CapAll})
+	}
+
+	Describe("create", func() {
+		DescribeTable("refuses an account name validate_name refuses, writing nothing", storeless.Spec,
+			func(ctx SpecContext, name, msg string) {
+				err := run(ctx, &op.CreateAccount{Params: op.AccountParams{ID: id1, Name: name}})
+				Expect(err).To(MatchError(op.ErrInvalidArgument))
+				Expect(op.AsError(err).Message).To(Equal(msg))
+			},
+			Entry("the tenant delimiter", "a$b", "account name must not contain $"),
+			Entry("the metadata delimiter", "a:b", "account name must not contain :"),
+			Entry("invalid UTF-8", "a\xffb", "account name must be valid utf8"),
+			Entry("a UTF-16 surrogate", "a\xed\xa0\x80", "account name must be valid utf8"),
+		)
+		DescribeTable("refuses an id validate_id refuses", storeless.Spec,
+			func(ctx SpecContext, id, msg string) {
+				err := run(ctx, &op.CreateAccount{Params: op.AccountParams{ID: id}})
+				Expect(err).To(MatchError(op.ErrInvalidArgument))
+				Expect(op.AsError(err).Message).To(Equal(msg))
+			},
+			Entry("too short", "RGW0000000000000001", "account id must be 20 bytes long"),
+			Entry("another prefix", "ABC00000000000000001", "account id must start with RGW"),
+			Entry("a letter in the digits", "RGW0000000000000000a", "account id must end with numeric digits"),
+			Entry("a user id", "alice", "account id must be 20 bytes long"),
+		)
+	})
+})

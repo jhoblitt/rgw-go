@@ -1,10 +1,12 @@
+//go:build integration
+
 package op_test
 
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
-	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -18,18 +20,22 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// publicReadOf is alice's policy with READ granted to AllUsers.
-func publicReadOf(owner meta.Owner) acl.Policy {
-	p := acl.DefaultPolicy(owner, "Alice")
-	p.ACL.AddGrant(acl.Grant{Type: acl.GranteeGroup, Group: acl.GroupAllUsers, Permission: acl.PermRead})
-	return p
+// blockPublicACLs has plain block public ACLs, through s.
+func blockPublicACLs(ctx context.Context, s op.BucketStore) {
+	GinkgoHelper()
+	editBucket(ctx, s, func(rec *op.BucketRecord) {
+		rec.Attrs[op.AttrPublicAccess] = publicAccessAttr(acl.PublicAccessBlock{BlockPublicACLs: true})
+	})
 }
 
-var _ = Describe("PutObjectACL", func() {
+var _ = Describe("PutObjectACL", cephtest.CheckCluster, func() {
 	var f *writeFixture
-	BeforeEach(func(ctx SpecContext) { f = newWriteFixture(ctx, denc.Squid) })
+	BeforeEach(func(ctx SpecContext) { f = newWriteSite(ctx) })
 
 	DescribeTable("is radosgw's put_acls at object scope, a write of the action the instance selects",
 		func(ctx SpecContext, instance string, want policy.Action, wantErr error) {
@@ -38,7 +44,10 @@ var _ = Describe("PutObjectACL", func() {
 			o := &op.PutObjectACL{Build: func(p acl.Policy) (acl.Policy, error) { return p, nil }}
 			r := f.req(http.MethodPut, "plain", "small")
 			r.Object.Instance = instance
-			f.putVersion(ctx, "small", "v1", "one")
+			if instance == "v1" {
+				f.setBucketFlags(ctx, meta.BucketVersioned)
+				f.putVersion(ctx, "small", instance, "one")
+			}
 			err := op.Run(ctx, o, r)
 			if wantErr == nil {
 				Expect(err).NotTo(HaveOccurred())
@@ -56,6 +65,9 @@ var _ = Describe("PutObjectACL", func() {
 		Entry("the null instance, the plain object on a bucket whose versioning was never enabled", "null", policy.S3PutObjectVersionAcl, nil),
 		Entry("a version", "v1", policy.S3PutObjectVersionAcl, nil),
 	)
+	// Every attr write gives the head a new tag, as RGWRados::set_attrs does
+	// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6852-L6861 at v19.2.7,
+	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7466-L7475 at v20.2.4).
 	It("builds the new policy from the stored one and stores it, keeping every other attr", func(ctx SpecContext) {
 		before := f.stat(ctx, "small")
 		var existing acl.Policy
@@ -69,23 +81,25 @@ var _ = Describe("PutObjectACL", func() {
 		after := f.stat(ctx, "small")
 		Expect(after.Attrs).To(HaveKeyWithValue(meta.AttrACL, encodedPolicy(newP)))
 		for k, v := range before.Attrs {
-			if k != meta.AttrACL {
+			if k != meta.AttrACL && k != meta.AttrIDTag {
 				Expect(after.Attrs).To(HaveKeyWithValue(k, v))
 			}
 		}
 		Expect(f.store.Usage()).To(BeEmpty(), "the handler logs usage, not the op")
 	})
 	It("passes the object's whole attr set with the ACL replaced to the store", func(ctx SpecContext) {
-		stub := &opfakes.FakeObjectStore{}
-		st := &op.ObjectState{Exists: true, Attrs: map[string][]byte{meta.AttrACL: f.aliceACL, meta.AttrETag: []byte("e"), tags.Attr: []byte("t")}}
-		stub.StatObjectReturns(st, nil)
-		f.env.Objects = stub
+		f.setHeadAttrs(ctx, f.store, "small", map[string][]byte{tags.Attr: encodedTags(tags.Set{})})
 		newP := publicReadOf(f.alice.Owner)
-		Expect(op.Run(ctx, &op.PutObjectACL{Build: func(acl.Policy) (acl.Policy, error) { return newP, nil }}, f.req(http.MethodPut, "plain", "small"))).To(Succeed())
-		_, gotSt, set, rm := stub.SetObjectAttrsArgsForCall(0)
-		Expect(gotSt).To(BeIdenticalTo(st))
-		Expect(set).To(Equal(map[string][]byte{meta.AttrACL: encodedPolicy(newP), meta.AttrETag: []byte("e"), tags.Attr: []byte("t")}))
-		Expect(rm).To(BeEmpty())
+		r := f.req(http.MethodPut, "plain", "small")
+		f.site().Site.ResetCounters()
+		Expect(op.Run(ctx, &op.PutObjectACL{Build: func(acl.Policy) (acl.Policy, error) { return newP, nil }}, r)).To(Succeed())
+		w, st := f.writeOfHead(r.Object), r.ObjState
+		Expect(w.guard).To(Equal(st.Attrs[meta.AttrIDTag]), "over the head Init read")
+		want := maps.Clone(st.Attrs)
+		want[meta.AttrACL], want[meta.AttrIDTag] = encodedPolicy(newP), w.set[meta.AttrIDTag]
+		Expect(w.set).To(Equal(want))
+		Expect(w.set).To(And(HaveKey(tags.Attr), HaveKey(meta.AttrETag)))
+		Expect(w.rm).To(BeEmpty())
 		Expect(st.Attrs).To(HaveKeyWithValue(meta.AttrACL, f.aliceACL), "the state's own attrs are not changed")
 	})
 	It("gives Build the default policy of the bucket's owner for an object without an ACL", func(ctx SpecContext) {
@@ -118,51 +132,57 @@ var _ = Describe("PutObjectACL", func() {
 		Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "small"))).To(Succeed())
 	})
 	Describe("a write that loses a race", func() {
-		var stub *opfakes.FakeObjectStore
+		var (
+			other *cephsite.Gateway
+			small meta.ObjKey
+		)
+		BeforeEach(func(ctx SpecContext) { other, small = f.rival(ctx), meta.ObjKey{Name: "small"} })
+		// loseTo has another gateway's write of the object's attrs win against
+		// each of the request's next n.
+		loseTo := func(n int, attrs map[string][]byte) {
+			GinkgoHelper()
+			f.loseRaces(n, f.headOf(small), func(ctx context.Context) { f.setHeadAttrs(ctx, other, "small", attrs) })
+		}
 		keep := func(p acl.Policy) (acl.Policy, error) { return p, nil }
 		// publicRead asks for an ACL other than the one every read finds, so
 		// that no retry finds it already in place.
 		publicRead := func(acl.Policy) (acl.Policy, error) { return publicReadOf(f.alice.Owner), nil }
-		BeforeEach(func() {
-			stub = &opfakes.FakeObjectStore{}
-			stub.StatObjectReturns(&op.ObjectState{Exists: true, Attrs: map[string][]byte{meta.AttrACL: f.aliceACL}}, nil)
-			f.env.Objects = stub
-		})
 		It("is retried after the head is read again, and answers ConcurrentModification after the last try, where radosgw answers success", func(ctx SpecContext) {
-			stub.SetObjectAttrsReturns(op.ErrConcurrentModification)
+			loseTo(16, map[string][]byte{meta.AttrACL: f.aliceACL})
+			head := f.headOf(small)
+			reads := f.watch(cephtap.Reads, f.site().Site.At(head.pool, head.ns, head.oid))
 			Expect(op.Run(ctx, &op.PutObjectACL{Build: publicRead}, f.req(http.MethodPut, "plain", "small"))).To(MatchError(op.ErrConcurrentModification),
 				"rgw_op.cc:5925-5927 at v19.2.6 answers 0")
-			Expect(stub.SetObjectAttrsCallCount()).To(Equal(16), "the first try and retry_raced_bucket_write's fifteen")
-			Expect(stub.StatObjectCallCount()).To(Equal(16), "Init's read and one before each retry")
+			Expect(f.answers(head)).To(And(HaveLen(16), HaveEach(lost)), "the first try and retry_raced_bucket_write's fifteen")
+			Expect(reads.Hits()).To(Equal(16), "Init's read and one before each retry")
 		})
 		It("stores the ACL over the head the winning retry read", func(ctx SpecContext) {
-			reread := &op.ObjectState{Exists: true, Attrs: map[string][]byte{meta.AttrACL: f.aliceACL, meta.AttrETag: []byte("new")}}
-			stub.StatObjectReturnsOnCall(1, reread, nil)
-			stub.SetObjectAttrsReturnsOnCall(0, op.ErrConcurrentModification)
-			Expect(op.Run(ctx, &op.PutObjectACL{Build: publicRead}, f.req(http.MethodPut, "plain", "small"))).To(Succeed())
-			Expect(stub.SetObjectAttrsCallCount()).To(Equal(2))
-			_, st, set, _ := stub.SetObjectAttrsArgsForCall(1)
-			Expect(st).To(BeIdenticalTo(reread))
-			Expect(set).To(HaveKeyWithValue(meta.AttrETag, []byte("new")), "the retry writes back the attrs it read")
+			loseTo(1, map[string][]byte{meta.AttrETag: []byte("new")})
+			r := f.req(http.MethodPut, "plain", "small")
+			Expect(op.Run(ctx, &op.PutObjectACL{Build: publicRead}, r)).To(Succeed())
+			head := f.headOf(small)
+			Expect(f.answers(head)).To(HaveExactElements(lost, landed))
+			w := headWriteOf(f.site().Site.LastWrite(head.pool, head.ns, head.oid))
+			Expect(w.guard).To(Equal(r.ObjState.Attrs[meta.AttrIDTag]))
+			Expect(w.set).To(HaveKeyWithValue(meta.AttrETag, []byte("new")), "the retry writes back the attrs it read")
+			Expect(f.stat(ctx, "small").Attrs).To(And(HaveKeyWithValue(meta.AttrETag, []byte("new")),
+				HaveKeyWithValue(meta.AttrACL, encodedPolicy(publicReadOf(f.alice.Owner)))))
 		})
 		It("refuses a retry once another write gave the object another owner", func(ctx SpecContext) {
-			stub.StatObjectReturnsOnCall(1, &op.ObjectState{Exists: true, Attrs: map[string][]byte{
-				meta.AttrACL: encodedPolicy(acl.DefaultPolicy(f.bob.Owner, "Bob")),
-			}}, nil)
-			stub.SetObjectAttrsReturnsOnCall(0, op.ErrConcurrentModification)
+			loseTo(1, map[string][]byte{meta.AttrACL: encodedPolicy(acl.DefaultPolicy(f.bob.Owner, "Bob"))})
 			err := op.Run(ctx, &op.PutObjectACL{Build: keep}, f.req(http.MethodPut, "plain", "small"))
 			Expect(err).To(MatchError(op.ErrAccessDenied))
 			Expect(op.AsError(err).Message).To(Equal("Cannot modify ACL Owner"))
-			Expect(stub.SetObjectAttrsCallCount()).To(Equal(1))
+			Expect(f.answers(f.headOf(small))).To(HaveExactElements(lost))
 		})
 		It("refuses a public policy on a retry once the bucket blocks public ACLs", func(ctx SpecContext) {
-			stub.SetObjectAttrsStub = func(context.Context, *op.ObjectState, map[string][]byte, []string) error {
-				f.setBucketAttrs(ctx, map[string][]byte{op.AttrPublicAccess: publicAccessAttr(acl.PublicAccessBlock{BlockPublicACLs: true})})
-				return op.ErrConcurrentModification
-			}
+			f.loseRaces(1, f.headOf(small), func(ctx context.Context) {
+				blockPublicACLs(ctx, other)
+				f.setHeadAttrs(ctx, other, "small", map[string][]byte{meta.AttrACL: f.aliceACL})
+			})
 			o := &op.PutObjectACL{Build: func(acl.Policy) (acl.Policy, error) { return publicReadOf(f.alice.Owner), nil }}
 			Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "small"))).To(MatchError(op.ErrAccessDenied))
-			Expect(stub.SetObjectAttrsCallCount()).To(Equal(1))
+			Expect(f.answers(f.headOf(small))).To(HaveExactElements(lost))
 		})
 		Describe("re-authorized on every retry against the head it read", func() {
 			// bobCanWriteACP is alice's policy with WRITE_ACP granted to bob.
@@ -172,21 +192,12 @@ var _ = Describe("PutObjectACL", func() {
 				return p
 			}
 			// race makes the first write lose to a concurrent write of the
-			// object's ACL as concurrent, then lets the retries through to the store.
+			// object's ACL as concurrent, then lets the retries through.
 			race := func(ctx context.Context, concurrent acl.Policy) {
-				f.env.Authz = authz.New(authz.DefaultConfig(denc.Squid))
-				st := f.stat(ctx, "small")
-				Expect(f.store.SetObjectAttrs(ctx, st, map[string][]byte{meta.AttrACL: encodedPolicy(bobCanWriteACP())}, nil)).To(Succeed())
-				stub.StatObjectStub = f.store.StatObject
-				stub.SetObjectAttrsStub = func(ctx context.Context, st *op.ObjectState, set map[string][]byte, rm []string) error {
-					if stub.SetObjectAttrsCallCount() == 1 {
-						cur, err := f.store.StatObject(ctx, f.rec, meta.ObjKey{Name: "small"})
-						Expect(err).NotTo(HaveOccurred())
-						Expect(f.store.SetObjectAttrs(ctx, cur, map[string][]byte{meta.AttrACL: encodedPolicy(concurrent)}, nil)).To(Succeed())
-						return op.ErrConcurrentModification
-					}
-					return f.store.SetObjectAttrs(ctx, st, set, rm)
-				}
+				GinkgoHelper()
+				f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release()))
+				f.setHeadAttrs(ctx, f.store, "small", map[string][]byte{meta.AttrACL: encodedPolicy(bobCanWriteACP())})
+				loseTo(1, map[string][]byte{meta.AttrACL: encodedPolicy(concurrent)})
 			}
 			bobsRequest := func() *op.Request {
 				r := f.req(http.MethodPut, "plain", "small")
@@ -203,7 +214,7 @@ var _ = Describe("PutObjectACL", func() {
 				race(ctx, revoking)
 				o := &op.PutObjectACL{Build: func(acl.Policy) (acl.Policy, error) { return wanted(), nil }}
 				Expect(op.Run(ctx, o, bobsRequest())).To(MatchError(op.ErrAccessDenied))
-				Expect(stub.SetObjectAttrsCallCount()).To(Equal(1), "the retry writes nothing")
+				Expect(f.answers(f.headOf(small))).To(HaveExactElements(lost), "the retry writes nothing")
 				Expect(f.stat(ctx, "small").Attrs).To(HaveKeyWithValue(meta.AttrACL, encodedPolicy(revoking)))
 			})
 			It("lets an admin through a retry's refusal, as Run lets one through the first check", func(ctx SpecContext) {
@@ -212,20 +223,20 @@ var _ = Describe("PutObjectACL", func() {
 				r.Identity.Admin = true
 				o := &op.PutObjectACL{Build: func(acl.Policy) (acl.Policy, error) { return wanted(), nil }}
 				Expect(op.Run(ctx, o, r)).To(Succeed())
-				Expect(stub.SetObjectAttrsCallCount()).To(Equal(2))
+				Expect(f.answers(f.headOf(small))).To(HaveExactElements(lost, landed))
 			})
 			DescribeTable("lets an admin through no retry refusal Run would not override, and a non-admin through none",
 				func(ctx SpecContext, admin bool, refusal error) {
 					fake := &opfakes.FakeAuthorizer{}
 					fake.VerifyObjectReturnsOnCall(1, refusal)
 					f.env.Authz = fake
-					stub.SetObjectAttrsReturnsOnCall(0, op.ErrConcurrentModification)
+					loseTo(1, map[string][]byte{meta.AttrACL: f.aliceACL})
 					r := f.req(http.MethodPut, "plain", "small")
 					r.Identity.Admin = admin
 					o := &op.PutObjectACL{Build: func(p acl.Policy) (acl.Policy, error) { return p, nil }}
 					Expect(op.Run(ctx, o, r)).To(MatchError(refusal))
 					Expect(fake.VerifyObjectCallCount()).To(Equal(2), "Run's check and the retry's")
-					Expect(stub.SetObjectAttrsCallCount()).To(Equal(1), "the retry writes nothing")
+					Expect(f.answers(f.headOf(small))).To(HaveExactElements(lost), "the retry writes nothing")
 				},
 				Entry("a non-admin under an unmarked access denial", false, op.ErrAccessDenied),
 				Entry("an admin under a refusal marked BeforeVerify", true, op.BeforeVerify(op.ErrAccessDenied)),
@@ -236,7 +247,7 @@ var _ = Describe("PutObjectACL", func() {
 				race(ctx, bobCanWriteACP())
 				o := &op.PutObjectACL{Build: func(acl.Policy) (acl.Policy, error) { return wanted(), nil }}
 				Expect(op.Run(ctx, o, bobsRequest())).To(Succeed())
-				Expect(stub.SetObjectAttrsCallCount()).To(Equal(2))
+				Expect(f.answers(f.headOf(small))).To(HaveExactElements(lost, landed))
 				Expect(f.stat(ctx, "small").Attrs).To(HaveKeyWithValue(meta.AttrACL, encodedPolicy(wanted())))
 			})
 
@@ -262,21 +273,21 @@ var _ = Describe("PutObjectACL", func() {
 				It("answers success without writing when that ACL is the requested one", func(ctx SpecContext) {
 					race(ctx, wanted())
 					Expect(op.Run(ctx, putOf(wanted()), bobsRequest())).To(Succeed(), "radosgw answers 200 to a lost race, rgw_op.cc:5925-5927 at v19.2.6")
-					Expect(stub.SetObjectAttrsCallCount()).To(Equal(1), "the retry finds the client's ACL in place and writes nothing")
+					Expect(f.answers(f.headOf(small))).To(HaveExactElements(lost), "the retry finds the client's ACL in place and writes nothing")
 					Expect(f.stat(ctx, "small").Attrs).To(HaveKeyWithValue(meta.AttrACL, encodedPolicy(wanted())))
 				})
 				It("compares the decoded policies, so the same grants stored in another order are the requested ACL", func(ctx SpecContext) {
 					Expect(encodedPolicy(bothGroupsRead(false))).NotTo(Equal(encodedPolicy(bothGroupsRead(true))), "the two encodings differ")
 					race(ctx, bothGroupsRead(false))
 					Expect(op.Run(ctx, putOf(bothGroupsRead(true)), bobsRequest())).To(Succeed())
-					Expect(stub.SetObjectAttrsCallCount()).To(Equal(1))
+					Expect(f.answers(f.headOf(small))).To(HaveExactElements(lost))
 					Expect(f.stat(ctx, "small").Attrs).To(HaveKeyWithValue(meta.AttrACL, encodedPolicy(bothGroupsRead(false))))
 				})
 				DescribeTable("retries, and stores the requested ACL, when that ACL differs",
 					func(ctx SpecContext, stored func() acl.Policy) {
 						race(ctx, stored())
 						Expect(op.Run(ctx, putOf(wanted()), bobsRequest())).To(Succeed())
-						Expect(stub.SetObjectAttrsCallCount()).To(Equal(2), "the first try lost, the retry wrote")
+						Expect(f.answers(f.headOf(small))).To(HaveExactElements(lost, landed), "the first try lost, the retry wrote")
 						Expect(f.stat(ctx, "small").Attrs).To(HaveKeyWithValue(meta.AttrACL, encodedPolicy(wanted())))
 					},
 					Entry("by a grant more", func() acl.Policy {
@@ -311,39 +322,46 @@ var _ = Describe("PutObjectACL", func() {
 					revoking := publicReadOf(f.alice.Owner)
 					race(ctx, revoking)
 					Expect(op.Run(ctx, putOf(revoking), bobsRequest())).To(MatchError(op.ErrAccessDenied))
-					Expect(stub.SetObjectAttrsCallCount()).To(Equal(1), "the retry writes nothing")
+					Expect(f.answers(f.headOf(small))).To(HaveExactElements(lost), "the retry writes nothing")
 					Expect(f.stat(ctx, "small").Attrs).To(HaveKeyWithValue(meta.AttrACL, encodedPolicy(revoking)))
 				})
 				It("refuses with 403 the requested public ACL once the bucket blocks public ACLs", func(ctx SpecContext) {
 					public := bothGroupsRead(true)
-					race(ctx, public)
-					lose := stub.SetObjectAttrsStub
-					stub.SetObjectAttrsStub = func(ctx context.Context, st *op.ObjectState, set map[string][]byte, rm []string) error {
-						if stub.SetObjectAttrsCallCount() == 1 {
-							f.setBucketAttrs(ctx, map[string][]byte{op.AttrPublicAccess: publicAccessAttr(acl.PublicAccessBlock{BlockPublicACLs: true})})
-						}
-						return lose(ctx, st, set, rm)
-					}
+					f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release()))
+					f.setHeadAttrs(ctx, f.store, "small", map[string][]byte{meta.AttrACL: encodedPolicy(bobCanWriteACP())})
+					f.loseRaces(1, f.headOf(small), func(ctx context.Context) {
+						blockPublicACLs(ctx, other)
+						f.setHeadAttrs(ctx, other, "small", map[string][]byte{meta.AttrACL: encodedPolicy(public)})
+					})
 					Expect(op.Run(ctx, putOf(public), bobsRequest())).To(MatchError(op.ErrAccessDenied))
-					Expect(stub.SetObjectAttrsCallCount()).To(Equal(1), "the retry writes nothing")
+					Expect(f.answers(f.headOf(small))).To(HaveExactElements(lost), "the retry writes nothing")
 				})
 				It("still writes an ACL the object already holds when its first try loses no race", func(ctx SpecContext) {
-					f.env.Authz = authz.New(authz.DefaultConfig(denc.Squid))
+					f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release()))
 					held := bobCanWriteACP()
-					st := f.stat(ctx, "small")
-					Expect(f.store.SetObjectAttrs(ctx, st, map[string][]byte{meta.AttrACL: encodedPolicy(held)}, nil)).To(Succeed())
-					stub.StatObjectStub = f.store.StatObject
-					stub.SetObjectAttrsStub = f.store.SetObjectAttrs
+					f.setHeadAttrs(ctx, f.store, "small", map[string][]byte{meta.AttrACL: encodedPolicy(held)})
+					f.site().Site.ResetCounters()
 					Expect(op.Run(ctx, putOf(held), bobsRequest())).To(Succeed())
-					Expect(stub.SetObjectAttrsCallCount()).To(Equal(1), "radosgw writes it, rgw_op.cc:5916-5919 at v19.2.6")
+					Expect(f.answers(f.headOf(small))).To(HaveExactElements(landed), "radosgw writes it, rgw_op.cc:5916-5919 at v19.2.6")
 				})
 			})
 		})
 		It("answers NoSuchKey when the object is gone by the retry", func(ctx SpecContext) {
-			stub.StatObjectReturnsOnCall(1, &op.ObjectState{}, nil)
-			stub.SetObjectAttrsReturnsOnCall(0, op.ErrConcurrentModification)
+			// Gone before the write, the head would answer it with ENOENT, and
+			// there would be no retry.
+			s, head := f.site().Site, f.headOf(small)
+			try := s.On(cephtap.Writes, s.At(head.pool, head.ns, head.oid)).
+				Before(func(ctx context.Context, _ cephtap.Op) {
+					f.setHeadAttrs(ctx, other, "small", map[string][]byte{meta.AttrACL: f.aliceACL})
+				}).
+				After(func(ctx context.Context, _ cephtap.Op) {
+					_, err := other.DeleteObject(ctx, f.rec, small, op.DeleteParams{})
+					Expect(err).NotTo(HaveOccurred())
+				}).Send()
+			again := f.watch(cephtap.Writes, s.At(head.pool, head.ns, head.oid))
 			Expect(op.Run(ctx, &op.PutObjectACL{Build: keep}, f.req(http.MethodPut, "plain", "small"))).To(MatchError(op.ErrNoSuchKey))
-			Expect(stub.SetObjectAttrsCallCount()).To(Equal(1))
+			Expect(try.Ops()).To(HaveExactElements(HaveField("Err", lost)))
+			Expect(again.Hits()).To(BeZero(), "the retry finds no object to write")
 		})
 	})
 	It("answers a missing object with NoSuchKey without building a policy", func(ctx SpecContext) {
@@ -357,9 +375,9 @@ var _ = Describe("PutObjectACL", func() {
 	})
 })
 
-var _ = Describe("PutObjectTagging", func() {
+var _ = Describe("PutObjectTagging", cephtest.CheckCluster, func() {
 	var f *writeFixture
-	BeforeEach(func(ctx SpecContext) { f = newWriteFixture(ctx, denc.Squid) })
+	BeforeEach(func(ctx SpecContext) { f = newWriteSite(ctx) })
 
 	DescribeTable("is radosgw's put_obj_tags, a write of the action the instance selects",
 		func(ctx SpecContext, instance string, want policy.Action, wantErr error) {
@@ -368,7 +386,10 @@ var _ = Describe("PutObjectTagging", func() {
 			o := &op.PutObjectTagging{}
 			r := f.req(http.MethodPut, "plain", "small")
 			r.Object.Instance = instance
-			f.putVersion(ctx, "small", "v1", "one")
+			if instance == "v1" {
+				f.setBucketFlags(ctx, meta.BucketVersioned)
+				f.putVersion(ctx, "small", instance, "one")
+			}
 			err := op.Run(ctx, o, r)
 			if wantErr == nil {
 				Expect(err).NotTo(HaveOccurred())
@@ -394,7 +415,9 @@ var _ = Describe("PutObjectTagging", func() {
 		after := f.stat(ctx, "small")
 		Expect(after.Attrs).To(HaveKeyWithValue(tags.Attr, encodedTags(set)))
 		for k, v := range before.Attrs {
-			Expect(after.Attrs).To(HaveKeyWithValue(k, v))
+			if k != meta.AttrIDTag {
+				Expect(after.Attrs).To(HaveKeyWithValue(k, v))
+			}
 		}
 		Expect(f.store.Usage()).To(BeEmpty(), "the handler logs usage, not the op")
 	})
@@ -403,22 +426,27 @@ var _ = Describe("PutObjectTagging", func() {
 		Expect(f.stat(ctx, "small").Attrs).To(HaveKeyWithValue(tags.Attr, encodedTags(tags.Set{})))
 	})
 	It("passes the object's whole attr set with the tags replaced to the store", func(ctx SpecContext) {
-		stub := &opfakes.FakeObjectStore{}
-		st := &op.ObjectState{Exists: true, Attrs: map[string][]byte{meta.AttrACL: f.aliceACL, tags.Attr: []byte("old")}}
-		stub.StatObjectReturns(st, nil)
-		f.env.Objects = stub
-		Expect(op.Run(ctx, &op.PutObjectTagging{}, f.req(http.MethodPut, "plain", "small"))).To(Succeed())
-		_, gotSt, set, rm := stub.SetObjectAttrsArgsForCall(0)
-		Expect(gotSt).To(BeIdenticalTo(st))
-		Expect(set).To(Equal(map[string][]byte{meta.AttrACL: f.aliceACL, tags.Attr: encodedTags(tags.Set{})}))
-		Expect(rm).To(BeEmpty())
+		old := tags.Set{}
+		Expect(old.Add("old", "o", tags.MaxObjectTags)).To(Succeed())
+		f.setHeadAttrs(ctx, f.store, "small", map[string][]byte{tags.Attr: encodedTags(old)})
+		r := f.req(http.MethodPut, "plain", "small")
+		f.site().Site.ResetCounters()
+		Expect(op.Run(ctx, &op.PutObjectTagging{}, r)).To(Succeed())
+		w, st := f.writeOfHead(r.Object), r.ObjState
+		Expect(w.guard).To(Equal(st.Attrs[meta.AttrIDTag]), "over the head Init read")
+		want := maps.Clone(st.Attrs)
+		want[tags.Attr], want[meta.AttrIDTag] = encodedTags(tags.Set{}), w.set[meta.AttrIDTag]
+		Expect(w.set).To(Equal(want))
+		Expect(w.set).To(HaveKeyWithValue(meta.AttrACL, f.aliceACL))
+		Expect(w.rm).To(BeEmpty())
 	})
 	It("answers a lost race with 409 OperationAborted", func(ctx SpecContext) {
-		stub := &opfakes.FakeObjectStore{}
-		stub.StatObjectReturns(&op.ObjectState{Exists: true, Attrs: map[string][]byte{}}, nil)
-		stub.SetObjectAttrsReturns(op.ErrConcurrentModification)
-		f.env.Objects = stub
+		other, head := f.rival(ctx), f.headOf(meta.ObjKey{Name: "small"})
+		f.loseRaces(1, head, func(ctx context.Context) {
+			f.setHeadAttrs(ctx, other, "small", map[string][]byte{meta.AttrACL: f.aliceACL})
+		})
 		Expect(op.Run(ctx, &op.PutObjectTagging{}, f.req(http.MethodPut, "plain", "small"))).To(MatchError(op.ErrTagConflict))
+		Expect(f.answers(head)).To(HaveExactElements(lost))
 	})
 	It("answers a missing object with NoSuchKey", func(ctx SpecContext) {
 		Expect(op.Run(ctx, &op.PutObjectTagging{}, f.req(http.MethodPut, "plain", "missing"))).To(MatchError(op.ErrNoSuchKey))
@@ -461,9 +489,9 @@ var _ = Describe("PutObjectTagging", func() {
 	})
 })
 
-var _ = Describe("DeleteObjectTagging", func() {
+var _ = Describe("DeleteObjectTagging", cephtest.CheckCluster, func() {
 	var f *writeFixture
-	BeforeEach(func(ctx SpecContext) { f = newWriteFixture(ctx, denc.Squid) })
+	BeforeEach(func(ctx SpecContext) { f = newWriteSite(ctx) })
 
 	DescribeTable("is radosgw's delete_obj_tags, a delete of the action the instance selects",
 		func(ctx SpecContext, instance string, want policy.Action, wantErr error) {
@@ -472,7 +500,10 @@ var _ = Describe("DeleteObjectTagging", func() {
 			o := &op.DeleteObjectTagging{}
 			r := f.req(http.MethodDelete, "plain", "small")
 			r.Object.Instance = instance
-			f.putVersion(ctx, "small", "v1", "one")
+			if instance == "v1" {
+				f.setBucketFlags(ctx, meta.BucketVersioned)
+				f.putVersion(ctx, "small", instance, "one")
+			}
 			err := op.Run(ctx, o, r)
 			if wantErr == nil {
 				Expect(err).NotTo(HaveOccurred())
@@ -501,75 +532,51 @@ var _ = Describe("DeleteObjectTagging", func() {
 	})
 	DescribeTable("removes the tags from the state Init read, whose mtime the store advances, on both releases",
 		func(ctx SpecContext, release denc.Release) {
-			f = newWriteFixture(ctx, release)
-			stub := &opfakes.FakeObjectStore{}
-			st := &op.ObjectState{Exists: true, Mtime: smallMtime(), Attrs: map[string][]byte{tags.Attr: []byte("t")}}
-			stub.StatObjectReturns(st, nil)
-			f.env.Objects = stub
-			Expect(op.Run(ctx, &op.DeleteObjectTagging{}, f.req(http.MethodDelete, "plain", "small"))).To(Succeed())
-			_, gotSt, set, rm := stub.SetObjectAttrsArgsForCall(0)
-			Expect(gotSt).To(BeIdenticalTo(st))
-			Expect(gotSt.Mtime).To(Equal(smallMtime()), "not Squid's zero mtime")
-			Expect(set).To(BeEmpty())
-			Expect(rm).To(Equal([]string{tags.Attr}))
+			Expect(f.store.Release()).To(Equal(release))
+			f.setHeadAttrs(ctx, f.store, "small", map[string][]byte{tags.Attr: encodedTags(tags.Set{})})
+			r := f.req(http.MethodDelete, "plain", "small")
+			f.site().Site.ResetCounters()
+			Expect(op.Run(ctx, &op.DeleteObjectTagging{}, r)).To(Succeed())
+			w, st := f.writeOfHead(r.Object), r.ObjState
+			Expect(w.guard).To(Equal(st.Attrs[meta.AttrIDTag]), "over the head Init read")
+			Expect(st.Mtime).To(BeTemporally("~", smallMtime(), time.Millisecond))
+			Expect(w.mtime).To(Equal(st.Mtime.Add(time.Nanosecond)), "not Squid's zero mtime")
+			Expect(w.set).To(And(HaveLen(1), HaveKey(meta.AttrIDTag)))
+			Expect(w.rm).To(Equal([]string{tags.Attr}))
 		},
-		Entry("Squid", denc.Squid),
-		Entry("Tentacle", denc.Tentacle),
+		Entry("Squid", cephtest.On(denc.Squid), denc.Squid),
+		Entry("Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 	)
 	It("passes a lost race on as 409 ConcurrentModification", func(ctx SpecContext) {
-		stub := &opfakes.FakeObjectStore{}
-		stub.StatObjectReturns(&op.ObjectState{Exists: true, Mtime: time.Unix(1, 0)}, nil)
-		stub.SetObjectAttrsReturns(op.ErrConcurrentModification)
-		f.env.Objects = stub
+		other, head := f.rival(ctx), f.headOf(meta.ObjKey{Name: "small"})
+		f.loseRaces(1, head, func(ctx context.Context) {
+			f.setHeadAttrs(ctx, other, "small", map[string][]byte{meta.AttrACL: f.aliceACL})
+		})
 		Expect(op.Run(ctx, &op.DeleteObjectTagging{}, f.req(http.MethodDelete, "plain", "small"))).To(MatchError(op.ErrConcurrentModification))
+		Expect(f.answers(head)).To(HaveExactElements(lost))
 	})
 	It("answers a missing object with NoSuchKey", func(ctx SpecContext) {
 		Expect(op.Run(ctx, &op.DeleteObjectTagging{}, f.req(http.MethodDelete, "plain", "missing"))).To(MatchError(op.ErrNoSuchKey))
 	})
 })
 
-// currentVersion is the object store a read meets once the driver follows a
-// versioned key's OLH: a read of key's name without an instance reads key,
-// its current version.
-type currentVersion struct {
-	op.ObjectStore
-	key meta.ObjKey
-}
-
-func (c currentVersion) StatObject(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error) {
-	if key.Name == c.key.Name && key.Instance == "" {
-		key = c.key
-	}
-	return c.ObjectStore.StatObject(ctx, rec, key)
-}
-
-// putVersion stores key in plain at instance with data and alice's ACL.
-func (f *writeFixture) putVersion(ctx context.Context, key, instance, data string) {
-	GinkgoHelper()
-	_, err := f.store.PutObject(ctx, f.rec, meta.ObjKey{Name: key, Instance: instance}, strings.NewReader(data),
-		op.PutParams{Size: int64(len(data)), Attrs: map[string][]byte{meta.AttrACL: f.aliceACL}})
-	Expect(err).NotTo(HaveOccurred())
-}
-
-var _ = Describe("the object ACL and tagging writes on a bucket whose versioning is or was enabled", func() {
+var _ = Describe("the object ACL and tagging writes on a bucket whose versioning is or was enabled", cephtest.CheckCluster, func() {
 	var f *writeFixture
-	BeforeEach(func(ctx SpecContext) { f = newWriteFixture(ctx, denc.Squid) })
+	BeforeEach(func(ctx SpecContext) { f = newWriteSite(ctx) })
 
 	DescribeTable("write the state Init read, on any bucket and for any version",
 		func(ctx SpecContext, flags uint32, instance string) {
-			if flags != 0 {
-				f.setBucketFlags(ctx, flags)
+			if instance != "" && instance != "null" {
+				f.setBucketFlags(ctx, meta.BucketVersioned)
+				f.putVersion(ctx, "small", instance, "one")
 			}
+			editBucket(ctx, f.store, func(rec *op.BucketRecord) { rec.Info.Flags = flags })
 			for name, c := range attrWriteOps {
-				stub := &opfakes.FakeObjectStore{}
-				st := &op.ObjectState{Exists: true, Key: meta.ObjKey{Name: "small", Instance: instance}, Attrs: map[string][]byte{meta.AttrACL: f.aliceACL}}
-				stub.StatObjectReturns(st, nil)
-				f.env.Objects = stub
 				o, r := c(f, instance)
+				f.site().Site.ResetCounters()
 				Expect(op.Run(ctx, o, r)).To(Succeed(), name)
-				Expect(stub.SetObjectAttrsCallCount()).To(Equal(1), name)
-				_, got, _, _ := stub.SetObjectAttrsArgsForCall(0)
-				Expect(got).To(BeIdenticalTo(st), name)
+				Expect(r.ObjState.Key.Instance).To(Equal(instance), name)
+				Expect(f.writeOfHead(r.Object).guard).To(Equal(r.ObjState.Attrs[meta.AttrIDTag]), name)
 			}
 		},
 		Entry("an enabled bucket", uint32(meta.BucketVersioned), ""),
@@ -583,7 +590,6 @@ var _ = Describe("the object ACL and tagging writes on a bucket whose versioning
 			f.setBucketFlags(ctx, meta.BucketVersioned)
 			f.putVersion(ctx, "small", "v1", "one")
 			f.putVersion(ctx, "small", "v2", "two")
-			f.env.Objects = currentVersion{ObjectStore: f.store, key: meta.ObjKey{Name: "small", Instance: "v2"}}
 			stat := func(instance string) *op.ObjectState {
 				GinkgoHelper()
 				st, err := f.store.StatObject(ctx, f.rec, meta.ObjKey{Name: "small", Instance: instance})

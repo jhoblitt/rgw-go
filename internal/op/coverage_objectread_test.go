@@ -26,8 +26,8 @@ var _ = Describe("object reads, as docs/differences.md records them", func() {
 		f       *objectReadFixture
 		objects *opfakes.FakeObjectStore
 	)
-	BeforeEach(func(ctx SpecContext) {
-		f = newObjectReadFixture(ctx, denc.Squid)
+	BeforeEach(func() {
+		f = newFakeObjectRead()
 		objects = &opfakes.FakeObjectStore{}
 		f.env.Objects = objects
 	})

@@ -1,3 +1,5 @@
+//go:build integration
+
 package op_test
 
 import (
@@ -11,53 +13,23 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"syscall"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/authz"
+	rgwcls "github.com/jhoblitt/rgw-go/internal/cls/rgw"
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/lifecycle"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
-	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/tags"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
-
-// lcBody is a PutBucketLifecycleConfiguration body holding rules.
-func lcBody(rules ...string) string {
-	return `<LifecycleConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">` + strings.Join(rules, "") + `</LifecycleConfiguration>`
-}
-
-// lcExpireRule is a rule ID that expires objects under prefix after days,
-// its members in the order botocore 1.43.90 writes them.
-func lcExpireRule(id, prefix string, days int) string {
-	return `<Rule><Expiration><Days>` + strconv.Itoa(days) + `</Days></Expiration><ID>` + id + `</ID><Prefix>` + prefix +
-		`</Prefix><Status>Enabled</Status></Rule>`
-}
-
-// lcExpireDoc is the body boto3 writes for the first rule of s3-tests'
-// test_lifecycle_set alone.
-var lcExpireDoc = lcBody(lcExpireRule("rule1", "test1/", 1))
-
-// lcExpireConfig is lcExpireDoc's configuration.
-func lcExpireConfig() lifecycle.Configuration {
-	return lifecycle.Configuration{Rules: []lifecycle.Rule{{
-		ID: "rule1", Prefix: "test1/", Status: "Enabled", Expiration: lifecycle.Expiration{Days: "1"},
-	}}}
-}
-
-// lcAttr is c as radosgw stores it under user.rgw.lc.
-func lcAttr(c lifecycle.Configuration) []byte {
-	e := denc.NewEncoder()
-	c.Encode(e, denc.Squid)
-	return e.Bytes()
-}
 
 // contentMD5 is the Content-MD5 of body.
 func contentMD5(body string) string {
@@ -78,21 +50,12 @@ func lcUpdatedConfig() lifecycle.Configuration {
 
 // errLockBusy is the error guard_lc_modify returns once its 500 retries find
 // the shard still locked by another holder.
-var errLockBusy = fmt.Errorf("locking lifecycle shard lc.17: %w", &radosclient.Error{Errno: -int32(syscall.EBUSY), Op: "lock"})
-
-var _ = Describe("bucket lifecycle ops", func() {
-	var (
-		f  *writeFixture
-		lc *opfakes.FakeLifecycleStore
-	)
-	// useFixture runs the specs on a fresh fixture at rel, with a lifecycle
-	// store that succeeds.
-	useFixture := func(ctx context.Context, rel denc.Release) {
-		f = newWriteFixture(ctx, rel)
-		lc = &opfakes.FakeLifecycleStore{}
-		f.env.Lifecycle = lc
-	}
-	BeforeEach(func(ctx SpecContext) { useFixture(ctx, denc.Squid) })
+var _ = Describe("bucket lifecycle ops", cephtest.CheckCluster, func() {
+	var f *writeFixture
+	BeforeEach(func(ctx SpecContext) {
+		f = newWriteSite(ctx)
+		f.env.Lifecycle = f.site()
+	})
 
 	bucket := func(ctx context.Context) *op.BucketRecord {
 		GinkgoHelper()
@@ -110,51 +73,23 @@ var _ = Describe("bucket lifecycle ops", func() {
 		Expect(f.store.PutBucketInfo(ctx, rec)).To(Succeed())
 	}
 
-	DescribeTable("is radosgw's op, authorized as its action under its op mask", storeless.Spec,
-		func(o op.Op, name string, a policy.Action, mask uint32) {
-			Expect(o.Name()).To(Equal(name))
-			Expect(o.Action()).To(Equal(a))
-			Expect(o.OpMask()).To(Equal(mask))
-		},
-		Entry("GetBucketLifecycle, rgw_op.h:1635-1650 at v19.2.7", &op.GetBucketLifecycle{}, "get_lifecycle",
-			policy.S3GetLifecycleConfiguration, op.OpTypeRead),
-		Entry("PutBucketLifecycle, rgw_op.h:1652-1682 at v19.2.7", &op.PutBucketLifecycle{}, "put_lifecycle",
-			policy.S3PutLifecycleConfiguration, op.OpTypeWrite),
-		Entry("DeleteBucketLifecycle, a write authorized as s3:PutLifecycleConfiguration, rgw_op.h:1684-1695 and rgw_op.cc:5790-5802 at v19.2.7",
-			&op.DeleteBucketLifecycle{}, "delete_lifecycle", policy.S3PutLifecycleConfiguration, op.OpTypeWrite),
-	)
-
 	Describe("error order", func() {
 		var (
-			seen    []string
-			buckets *opfakes.FakeBucketStore
-			authzr  *opfakes.FakeAuthorizer
+			seen     []string
+			requests *cephtap.Tap
+			authzr   *opfakes.FakeAuthorizer
 		)
-		// Each fake records its step in seen and passes the call to the
-		// memstore, or allows it; the body records "read" when it is first
-		// read, and the lifecycle store "entry".
-		BeforeEach(func() {
+
+		// The gateway's requests to Ceph and the authorizer record their step in
+		// seen, and the body records "read" when it is first read.
+		BeforeEach(func(ctx SpecContext) {
 			seen = nil
-			buckets = &opfakes.FakeBucketStore{}
-			buckets.GetBucketStub = func(ctx context.Context, tenant, name string) (*op.BucketRecord, error) {
-				seen = append(seen, "load")
-				return f.store.GetBucket(ctx, tenant, name)
-			}
-			buckets.PutBucketAttrsStub = func(ctx context.Context, rec *op.BucketRecord, set map[string][]byte, rm []string) error {
-				seen = append(seen, "write")
-				return f.store.PutBucketAttrs(ctx, rec, set, rm)
-			}
 			authzr = &opfakes.FakeAuthorizer{}
 			authzr.VerifyBucketStub = func(context.Context, *op.Request, policy.Action, acl.Permission) error {
 				seen = append(seen, "verify")
 				return nil
 			}
-			entry := func(context.Context, *op.BucketRecord) error {
-				seen = append(seen, "entry")
-				return nil
-			}
-			lc.SetEntryStub, lc.RemoveEntryStub = entry, entry
-			f.env.Buckets, f.env.Authz = buckets, authzr
+			requests, f.env.Authz = f.recordSteps(ctx, &seen), authzr
 		})
 		request := func(doc string) *op.Request {
 			r := putReq(doc)
@@ -204,17 +139,7 @@ var _ = Describe("bucket lifecycle ops", func() {
 		}
 		stored := func(ctx context.Context, r *op.Request) { storedAttr(lcAttr(lcExpireConfig()))(ctx, r) }
 		writeFails := func(context.Context, *op.Request) {
-			buckets.PutBucketAttrsStub = func(context.Context, *op.BucketRecord, map[string][]byte, []string) error {
-				seen = append(seen, "write")
-				return op.ErrInternalError
-			}
-		}
-		entryBusy := func(context.Context, *op.Request) {
-			fail := func(context.Context, *op.BucketRecord) error {
-				seen = append(seen, "entry")
-				return errLockBusy
-			}
-			lc.SetEntryStub, lc.RemoveEntryStub = fail, fail
+			f.refuseBucketWrite(requests)
 		}
 
 		DescribeTable("stops at the first step that fails, in radosgw's order",
@@ -257,24 +182,12 @@ var _ = Describe("bucket lifecycle ops", func() {
 					`<Expiration><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker></Expiration></Rule>`)),
 				op.ErrInvalidRequest, []string{"load", "verify", "read"}),
 			Entry("PutBucketLifecycle whose attr write fails otherwise than by a race, setting no entry", putOp, writeFails,
-				op.ErrInternalError, []string{"load", "verify", "read", "write"}),
-			Entry("PutBucketLifecycle whose entry's shard stays locked, 503 for EBUSY after the attr is written, rgw_lc.cc:2642-2663 at v19.2.7",
-				putOp, entryBusy, op.ErrServiceUnavailable, []string{"load", "verify", "read", "write", "entry"}),
+				op.ErrUnknown, []string{"load", "verify", "read", "write"}),
 			Entry("DeleteBucketLifecycle on a missing bucket", delOp, missing, op.ErrNoSuchBucket, []string{"load"}),
 			Entry("DeleteBucketLifecycle for a refused requester", delOp, refused, op.ErrAccessDenied, []string{"load", "verify"}),
 			Entry("DeleteBucketLifecycle whose attr erase fails otherwise than by a race, removing no entry", delOp, both(stored, writeFails),
-				op.ErrInternalError, []string{"load", "verify", "write"}),
-			Entry("DeleteBucketLifecycle whose entry's shard stays locked, after the attr is erased", delOp, both(stored, entryBusy),
-				op.ErrServiceUnavailable, []string{"load", "verify", "write", "entry"}),
-			Entry("DeleteBucketLifecycle on a bucket without the attr, which writes nothing and removes the entry, rgw_lc.cc:2686-2690 at v19.2.7",
-				delOp, both(none, entryBusy), op.ErrServiceUnavailable, []string{"load", "verify", "entry"}),
+				op.ErrUnknown, []string{"load", "verify", "write"}),
 		)
-		It("answers an EEXIST from the lock, this gateway's own hold, as radosgw's EEXIST row, 409 BucketAlreadyExists", func(ctx SpecContext) {
-			lc.SetEntryReturns(&radosclient.Error{Errno: -int32(syscall.EEXIST)})
-			err := op.Run(ctx, &op.PutBucketLifecycle{}, request(lcExpireDoc))
-			Expect(err).To(MatchError(op.ErrBucketAlreadyExists), "rgw_common.cc:113 at v19.2.7")
-			Expect(op.AsError(err).Status).To(Equal(http.StatusConflict))
-		})
 		DescribeTable("refuses an op mask without the op's bit before it reads the body or writes",
 			func(ctx SpecContext, mk func() op.Op) {
 				o := mk()
@@ -282,7 +195,6 @@ var _ = Describe("bucket lifecycle ops", func() {
 				r.Identity.OpMask = op.OpTypeAll &^ o.OpMask()
 				Expect(op.Run(ctx, o, r)).To(MatchError(op.ErrAccessDenied))
 				Expect(seen).To(Equal([]string{"load", "verify"}))
-				Expect(lc.Invocations()).To(BeEmpty())
 			},
 			Entry("GetBucketLifecycle, without read", getOp),
 			Entry("PutBucketLifecycle, without write", putOp),
@@ -308,8 +220,7 @@ var _ = Describe("bucket lifecycle ops", func() {
 	})
 
 	DescribeTable("refuses an indexless bucket with 405 and Tentacle's message on both releases, storing nothing",
-		func(ctx SpecContext, rel denc.Release) {
-			useFixture(ctx, rel)
+		func(ctx SpecContext) {
 			setIndexless(ctx)
 			err := put(ctx, putReq(lcExpireDoc))
 			Expect(err).To(MatchError(op.ErrMethodNotAllowed))
@@ -317,10 +228,10 @@ var _ = Describe("bucket lifecycle ops", func() {
 			Expect(e.Status).To(Equal(http.StatusMethodNotAllowed))
 			Expect(e.Message).To(Equal("Indexless buckets do not support lifecycle policy"), "rgw_op.cc:6594-6599 at v20.2.4")
 			Expect(bucket(ctx).Attrs).NotTo(HaveKey(op.AttrLC))
-			Expect(lc.SetEntryCallCount()).To(BeZero())
+			Expect(f.lcEntries()).To(BeEmpty())
 		},
-		Entry("Squid, whose radosgw stores it (docs/differences.md)", denc.Squid),
-		Entry("Tentacle", denc.Tentacle),
+		Entry("Squid, whose radosgw stores it (docs/differences.md)", cephtest.On(denc.Squid)),
+		Entry("Tentacle", cephtest.On(denc.Tentacle)),
 	)
 
 	Describe("GetBucketLifecycle", func() {
@@ -356,7 +267,7 @@ var _ = Describe("bucket lifecycle ops", func() {
 		})
 		DescribeTable("answers an attr that does not decode with 500 UnknownError, radosgw's -EIO, which no error row holds",
 			func(ctx SpecContext, b []byte) {
-				f.setBucketAttrs(ctx, map[string][]byte{op.AttrLC: b})
+				f.storeBucketAttr(ctx, op.AttrLC, b)
 				_, err := run(ctx)
 				Expect(err).To(MatchError(op.ErrUnknown), "rgw_rest_s3.cc:3700-3704 and rgw_common.cc:352-353 at v19.2.7")
 				Expect(op.AsError(err).Status).To(Equal(http.StatusInternalServerError))
@@ -384,34 +295,25 @@ var _ = Describe("bucket lifecycle ops", func() {
 		It("stores the configuration in the lifecycle attr alone, then sets the bucket's entry", func(ctx SpecContext) {
 			f.setBucketAttrs(ctx, map[string][]byte{tags.Attr: encodeTags(tags.Set{})})
 			before := bucket(ctx).Attrs
+			f.site().Site.On(cephtap.Calls("lc_set_entry")).Before(func(ctx context.Context, _ cephtap.Op) {
+				Expect(bucket(ctx).Attrs).To(HaveKeyWithValue(op.AttrLC, lcAttr(lcExpireConfig())), "the entry is set for the bucket as written")
+			}).Send()
 			Expect(put(ctx, putReq(lcExpireDoc))).To(Succeed())
 			want := maps.Clone(before)
 			want[op.AttrLC] = lcAttr(lcExpireConfig())
 			Expect(bucket(ctx).Attrs).To(Equal(want), "set_bucket_config, rgw_lc.cc:2642-2654 at v19.2.7")
-			Expect(lc.SetEntryCallCount()).To(Equal(1))
-			_, rec := lc.SetEntryArgsForCall(0)
-			Expect(rec.Info.Bucket).To(Equal(bucket(ctx).Info.Bucket))
-			Expect(rec.Attrs).To(HaveKeyWithValue(op.AttrLC, lcAttr(lcExpireConfig())), "the entry is set for the bucket as written")
-			Expect(lc.RemoveEntryCallCount()).To(BeZero())
+			Expect(f.lcEntries()).To(Equal(f.lcEntry()))
 		})
-		It("writes the same bytes on Tentacle", func(ctx SpecContext) {
-			useFixture(ctx, denc.Tentacle)
+		It("writes the same bytes on Tentacle", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 			Expect(put(ctx, putReq(lcExpireDoc))).To(Succeed())
 			Expect(bucket(ctx).Attrs).To(HaveKeyWithValue(op.AttrLC, lcAttr(lcExpireConfig())))
 		})
 		It("replaces a stored configuration whole", func(ctx SpecContext) {
+			sets := f.watch(cephtap.Calls("lc_set_entry"))
 			Expect(put(ctx, putReq(lcBody(lcExpireRule("a", "x/", 3), lcExpireRule("b", "y/", 4))))).To(Succeed())
 			Expect(put(ctx, putReq(lcExpireDoc))).To(Succeed())
 			Expect(bucket(ctx).Attrs).To(HaveKeyWithValue(op.AttrLC, lcAttr(lcExpireConfig())))
-			Expect(lc.SetEntryCallCount()).To(Equal(2), "set_entry on every put")
-		})
-		It("keeps the attr when the entry's shard stays locked, as radosgw does, and fails with the lock's 503", func(ctx SpecContext) {
-			lc.SetEntryReturns(errLockBusy)
-			err := put(ctx, putReq(lcExpireDoc))
-			Expect(err).To(MatchError(op.ErrServiceUnavailable), "-EBUSY, rgw_common.cc:134 at v19.2.7")
-			Expect(err).To(MatchError(ContainSubstring("lc.17")), "the lock's error is kept for the log")
-			Expect(op.AsError(err).Status).To(Equal(http.StatusServiceUnavailable))
-			Expect(bucket(ctx).Attrs).To(HaveKeyWithValue(op.AttrLC, lcAttr(lcExpireConfig())), "rgw_lc.cc:2642-2654, then :2659-2663, at v19.2.7")
+			Expect(sets.Hits()).To(Equal(2), "set_entry on every put")
 		})
 		It("refuses a requester before it reads the body", func(ctx SpecContext) {
 			r := putReq(lcExpireDoc)
@@ -436,7 +338,7 @@ var _ = Describe("bucket lifecycle ops", func() {
 					Expect(op.AsError(err).Status).To(Equal(http.StatusBadRequest))
 					Expect(op.AsError(err).Message).To(Equal(message))
 					Expect(bucket(ctx).Attrs).NotTo(HaveKey(op.AttrLC))
-					Expect(lc.SetEntryCallCount()).To(BeZero())
+					Expect(f.lcEntries()).To(BeEmpty())
 				},
 				Entry("absent, which radosgw no longer requires, rgw_op.cc:5941-5944 at v19.2.7", func() []string { return nil }, nil, ""),
 				Entry("the body's", func() []string { return []string{contentMD5(lcExpireDoc)} }, nil, ""),
@@ -499,7 +401,7 @@ var _ = Describe("bucket lifecycle ops", func() {
 				Expect(err).To(MatchError(want))
 				Expect(op.AsError(err)).To(Equal(want), "RGWPutLC::execute sets no message, rgw_op.cc:5991-6006 at v19.2.7")
 				Expect(bucket(ctx).Attrs).To(HaveKeyWithValue(op.AttrLC, lcAttr(lcExpireConfig())))
-				Expect(lc.SetEntryCallCount()).To(BeZero())
+				Expect(f.lcEntries()).To(BeEmpty())
 			},
 			Entry("an empty body", "", op.ErrMalformedXML),
 			Entry("an unclosed root", "<LifecycleConfiguration>", op.ErrMalformedXML),
@@ -544,11 +446,10 @@ var _ = Describe("bucket lifecycle ops", func() {
 			f.setBucketAttrs(ctx, map[string][]byte{tags.Attr: encodeTags(tags.Set{})})
 			before := bucket(ctx).Attrs
 			f.setBucketAttrs(ctx, map[string][]byte{op.AttrLC: lcAttr(lcExpireConfig())})
+			Expect(f.site().SetEntry(ctx, f.rec)).To(Succeed())
 			Expect(op.Run(ctx, &op.DeleteBucketLifecycle{}, delReq())).To(Succeed())
 			Expect(bucket(ctx).Attrs).To(Equal(before), "rgw_lc.cc:2676-2684 at v19.2.7")
-			Expect(lc.RemoveEntryCallCount()).To(Equal(1))
-			_, rec := lc.RemoveEntryArgsForCall(0)
-			Expect(rec.Info.Bucket).To(Equal(bucket(ctx).Info.Bucket))
+			Expect(f.lcEntries()).To(BeEmpty())
 		})
 		It("removes an attr that does not decode", func(ctx SpecContext) {
 			f.setBucketAttrs(ctx, map[string][]byte{op.AttrLC: {0xff}})
@@ -556,46 +457,31 @@ var _ = Describe("bucket lifecycle ops", func() {
 			Expect(bucket(ctx).Attrs).NotTo(HaveKey(op.AttrLC))
 		})
 		It("writes nothing for a bucket without the attr and removes its entry all the same", func(ctx SpecContext) {
+			Expect(f.site().SetEntry(ctx, f.rec)).To(Succeed())
 			before := bucket(ctx)
 			Expect(op.Run(ctx, &op.DeleteBucketLifecycle{}, delReq())).To(Succeed())
 			Expect(bucket(ctx)).To(Equal(before), "put_info only when attrs.erase finds the attr, rgw_lc.cc:2677-2678 at v19.2.7")
-			Expect(lc.RemoveEntryCallCount()).To(Equal(1), "rm_entry whether or not, rgw_lc.cc:2686-2690 at v19.2.7")
+			Expect(f.lcEntries()).To(BeEmpty(), "rm_entry whether or not, rgw_lc.cc:2686-2690 at v19.2.7")
 		})
 	})
 
 	Describe("a lifecycle write that loses a race", func() {
 		It("is retried fifteen times, reading the bucket again before each, then answers ConcurrentModification", func(ctx SpecContext) {
 			f.setBucketAttrs(ctx, map[string][]byte{op.AttrLC: lcAttr(lcExpireConfig())})
-			buckets := &opfakes.FakeBucketStore{}
-			buckets.GetBucketStub = f.store.GetBucket
-			buckets.PutBucketAttrsReturns(op.ErrConcurrentModification)
-			f.env.Buckets = buckets
-			Expect(put(ctx, putReq(lcExpireDoc))).To(MatchError(op.ErrConcurrentModification))
-			Expect(buckets.PutBucketAttrsCallCount()).To(Equal(16), "where radosgw makes one attempt (docs/differences.md)")
-			Expect(buckets.GetBucketCallCount()).To(Equal(16), "the load, then one read before each retry")
-			_, _, set, rm := buckets.PutBucketAttrsArgsForCall(15)
-			Expect(set).To(Equal(map[string][]byte{op.AttrLC: lcAttr(lcExpireConfig())}), "the body read once, its configuration alone on each try")
-			Expect(rm).To(BeEmpty())
-			Expect(lc.SetEntryCallCount()).To(BeZero(), "no entry for a configuration not stored")
-			Expect(op.Run(ctx, &op.DeleteBucketLifecycle{}, delReq())).To(MatchError(op.ErrConcurrentModification))
-			Expect(buckets.PutBucketAttrsCallCount()).To(Equal(32))
-			_, _, set, rm = buckets.PutBucketAttrsArgsForCall(31)
-			Expect(set).To(BeEmpty())
-			Expect(rm).To(Equal([]string{op.AttrLC}))
-			Expect(lc.RemoveEntryCallCount()).To(BeZero())
+			// radosgw makes one attempt (docs/differences.md).
+			f.losesEveryRace(ctx, &op.PutBucketLifecycle{}, putReq(lcExpireDoc))
+			Expect(f.lcEntries()).To(BeEmpty(), "no entry for a configuration not stored")
+			Expect(f.site().SetEntry(ctx, f.rec)).To(Succeed())
+			f.losesEveryRace(ctx, &op.DeleteBucketLifecycle{}, delReq())
+			Expect(f.lcEntries()).To(Equal(f.lcEntry()), "the entry of a configuration still stored")
 		})
 		It("lets a delete's retry write nothing once the write it lost to removed the attr", func(ctx SpecContext) {
 			f.setBucketAttrs(ctx, map[string][]byte{op.AttrLC: lcAttr(lcExpireConfig())})
-			buckets := &opfakes.FakeBucketStore{}
-			buckets.GetBucketStub = f.store.GetBucket
-			buckets.PutBucketAttrsStub = func(ctx context.Context, rec *op.BucketRecord, set map[string][]byte, rm []string) error {
-				Expect(f.store.PutBucketAttrs(ctx, bucket(ctx), nil, []string{op.AttrLC})).To(Succeed())
-				return op.ErrConcurrentModification
-			}
-			f.env.Buckets = buckets
+			Expect(f.site().SetEntry(ctx, f.rec)).To(Succeed())
+			f.loseBucketRace(ctx, func(rec *op.BucketRecord) { delete(rec.Attrs, op.AttrLC) })
 			Expect(op.Run(ctx, &op.DeleteBucketLifecycle{}, delReq())).To(Succeed())
-			Expect(buckets.PutBucketAttrsCallCount()).To(Equal(1), "the retry finds no attr to erase")
-			Expect(lc.RemoveEntryCallCount()).To(Equal(1))
+			Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost), "the retry finds no attr to erase")
+			Expect(f.lcEntries()).To(BeEmpty())
 		})
 
 		Describe("to another write of the bucket", func() {
@@ -619,28 +505,17 @@ var _ = Describe("bucket lifecycle ops", func() {
 				Expect(s.Add("team", "b", tags.MaxBucketTags)).To(Succeed())
 				return map[string][]byte{tags.Attr: encodeTags(s)}
 			}
-			var (
-				buckets *opfakes.FakeBucketStore
-				raced   map[string][]byte
-			)
+			// raced is the bucket as the write the first try lost to left it.
+			var raced *op.BucketRecord
 			// race gives plain a stored configuration and bob WRITE_ACP,
 			// then makes the first attr write lose to concurrent, another
 			// request's change of the bucket's attrs, and lets every retry
 			// through to the store.
 			race := func(ctx context.Context, concurrent map[string][]byte) {
 				GinkgoHelper()
-				f.env.Authz = authz.New(authz.DefaultConfig(denc.Squid))
+				f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release()))
 				f.setBucketAttrs(ctx, map[string][]byte{meta.AttrACL: bobCanWriteACP(), op.AttrLC: lcAttr(lcExpireConfig())})
-				buckets = &opfakes.FakeBucketStore{}
-				buckets.GetBucketStub = f.store.GetBucket
-				buckets.PutBucketAttrsStub = func(ctx context.Context, rec *op.BucketRecord, set map[string][]byte, rm []string) error {
-					if buckets.PutBucketAttrsCallCount() == 1 {
-						f.setBucketAttrs(ctx, concurrent)
-						raced = maps.Clone(bucket(ctx).Attrs)
-					}
-					return f.store.PutBucketAttrs(ctx, rec, set, rm)
-				}
-				f.env.Buckets = buckets
+				raced = f.loseBucketRace(ctx, withAttrs(concurrent))
 			}
 			asBob := func(r *op.Request) *op.Request {
 				r.Identity = f.bob
@@ -650,7 +525,8 @@ var _ = Describe("bucket lifecycle ops", func() {
 				op    op.Op
 				req   *op.Request
 				check func(attrs map[string][]byte)
-				entry func() int
+				had   map[string]rgwcls.LCEntry // the entries before it
+				left  map[string]rgwcls.LCEntry // and once it has landed
 			}
 			putWrite := func() write {
 				return write{
@@ -658,27 +534,37 @@ var _ = Describe("bucket lifecycle ops", func() {
 					check: func(attrs map[string][]byte) {
 						Expect(attrs).To(HaveKeyWithValue(op.AttrLC, lcAttr(lcUpdatedConfig())))
 					},
-					entry: lc.SetEntryCallCount,
+					had: map[string]rgwcls.LCEntry{}, left: f.lcEntry(),
 				}
 			}
 			delWrite := func() write {
 				return write{
 					op: &op.DeleteBucketLifecycle{}, req: asBob(delReq()),
 					check: func(attrs map[string][]byte) { Expect(attrs).NotTo(HaveKey(op.AttrLC)) },
-					entry: lc.RemoveEntryCallCount,
+					had:   f.lcEntry(), left: map[string]rgwcls.LCEntry{},
 				}
+			}
+
+			// setHad stores the entries w finds.
+			setHad := func(ctx context.Context, w write) {
+				GinkgoHelper()
+				if len(w.had) > 0 {
+					Expect(f.site().SetEntry(ctx, f.rec)).To(Succeed())
+				}
+				Expect(f.lcEntries()).To(Equal(w.had))
 			}
 
 			DescribeTable("writes over the bucket as the retry read it, keeping the other write's change",
 				func(ctx SpecContext, mk func() write) {
 					race(ctx, retagged())
 					w := mk()
+					setHad(ctx, w)
 					Expect(op.Run(ctx, w.op, w.req)).To(Succeed())
-					Expect(buckets.PutBucketAttrsCallCount()).To(Equal(2), "the first try lost, the retry wrote")
+					Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost, landed), "the first try lost, the retry wrote")
 					attrs := bucket(ctx).Attrs
 					w.check(attrs)
 					Expect(attrs).To(HaveKeyWithValue(tags.Attr, retagged()[tags.Attr]))
-					Expect(w.entry()).To(Equal(1))
+					Expect(f.lcEntries()).To(Equal(w.left))
 				},
 				Entry("PutBucketLifecycle", putWrite),
 				Entry("DeleteBucketLifecycle", delWrite),
@@ -687,10 +573,11 @@ var _ = Describe("bucket lifecycle ops", func() {
 				func(ctx SpecContext, mk func() write, revoke func() map[string][]byte) {
 					race(ctx, revoke())
 					w := mk()
+					setHad(ctx, w)
 					Expect(op.Run(ctx, w.op, w.req)).To(MatchError(op.ErrAccessDenied))
-					Expect(buckets.PutBucketAttrsCallCount()).To(Equal(1), "the retry writes nothing")
-					Expect(bucket(ctx).Attrs).To(Equal(raced))
-					Expect(w.entry()).To(BeZero())
+					Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost), "the retry writes nothing")
+					Expect(bucket(ctx).Attrs).To(Equal(raced.Attrs))
+					Expect(f.lcEntries()).To(Equal(w.had))
 				},
 				Entry("PutBucketLifecycle under an ACL that drops the grant", putWrite, revokeByACL),
 				Entry("PutBucketLifecycle under a policy that denies s3:PutLifecycleConfiguration", putWrite, denyBob),

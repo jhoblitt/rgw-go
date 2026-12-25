@@ -1,3 +1,5 @@
+//go:build integration
+
 package op_test
 
 import (
@@ -20,7 +22,8 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/tags"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // The messages PutObjectLockConfiguration sets in s->err.message
@@ -30,9 +33,6 @@ const (
 	msgLockNeedsVersioning = "Object lock cannot be enabled unless the bucket has versioning enabled"
 	msgRetentionPeriod     = "retention period must be a positive integer value"
 )
-
-// lockNow is the clock the object-lock specs run on.
-var lockNow = time.Date(2026, 10, 21, 0, 0, 0, 0, time.UTC)
 
 // lockDoc is a PutObjectLockConfiguration body holding retention, the
 // DefaultRetention's elements, in a Rule, or no Rule when retention is "".
@@ -59,10 +59,10 @@ func lockBytes(l meta.ObjectLock) []byte {
 
 var governanceDayDoc = lockDoc("<Mode>GOVERNANCE</Mode><Days>1</Days>")
 
-var _ = Describe("bucket object-lock ops", func() {
+var _ = Describe("bucket object-lock ops", cephtest.CheckCluster, func() {
 	var f *writeFixture
 	BeforeEach(func(ctx SpecContext) {
-		f = newWriteFixture(ctx, denc.Squid)
+		f = newWriteSite(ctx)
 		f.env.Now = func() time.Time { return lockNow }
 	})
 
@@ -97,45 +97,24 @@ var _ = Describe("bucket object-lock ops", func() {
 	get := func() op.Op { return &op.GetObjectLockConfiguration{} }
 	put := func() op.Op { return &op.PutObjectLockConfiguration{} }
 
-	DescribeTable("is radosgw's op, authorized as its action under its op mask", storeless.Spec,
-		func(o op.Op, name string, a policy.Action, mask uint32) {
-			Expect(o.Name()).To(Equal(name))
-			Expect(o.Action()).To(Equal(a))
-			Expect(o.OpMask()).To(Equal(mask))
-		},
-		Entry("GetObjectLockConfiguration, rgw_op.h:2454-2463 at v19.2.7", get(), "get_bucket_object_lock",
-			policy.S3GetBucketObjectLockConfiguration, op.OpTypeRead),
-		Entry("PutObjectLockConfiguration, rgw_op.h:2436-2452 at v19.2.7", put(), "put_bucket_object_lock",
-			policy.S3PutBucketObjectLockConfiguration, op.OpTypeWrite),
-	)
-
 	Describe("error order", func() {
 		var (
-			seen    []string
-			buckets *opfakes.FakeBucketStore
-			authzr  *opfakes.FakeAuthorizer
+			seen     []string
+			requests *cephtap.Tap
+			authzr   *opfakes.FakeAuthorizer
 		)
-		// Each fake records its step in seen and passes the call to the
-		// memstore, or allows it; the body records "read" when it is first
+		// The gateway's requests to Ceph and the authorizer record their step in
+		// seen; the body records "read" when it is first
 		// read.
 		BeforeEach(func(ctx SpecContext) {
 			setFlags(ctx, meta.BucketVersioned)
 			seen = nil
-			buckets = &opfakes.FakeBucketStore{}
-			buckets.GetBucketStub = func(ctx context.Context, tenant, name string) (*op.BucketRecord, error) {
-				seen = append(seen, "load")
-				return f.store.GetBucket(ctx, tenant, name)
-			}
-			buckets.PutBucketInfoStub = func(ctx context.Context, rec *op.BucketRecord) error {
-				seen = append(seen, "write")
-				return f.store.PutBucketInfo(ctx, rec)
-			}
 			authzr = &opfakes.FakeAuthorizer{}
 			authzr.VerifyBucketStub = func(context.Context, *op.Request, policy.Action, acl.Permission) error {
 				seen = append(seen, "verify")
 				return nil
 			}
-			f.env.Buckets, f.env.Authz = buckets, authzr
+			requests, f.env.Authz = f.recordSteps(ctx, &seen), authzr
 		})
 		request := func(doc string) *op.Request {
 			r := putReq(doc)
@@ -173,10 +152,7 @@ var _ = Describe("bucket object-lock ops", func() {
 			f.conf["rgw_max_put_param_size"] = strconv.Itoa(len(governanceDayDoc) - 1)
 		}
 		writeFails := func(context.Context, *op.Request) {
-			buckets.PutBucketInfoStub = func(context.Context, *op.BucketRecord) error {
-				seen = append(seen, "write")
-				return op.ErrInternalError
-			}
+			f.refuseBucketWrite(requests)
 		}
 
 		DescribeTable("stops at the first step that fails, in radosgw's order",
@@ -207,7 +183,7 @@ var _ = Describe("bucket object-lock ops", func() {
 			Entry("PutObjectLockConfiguration whose rule's Years run past real_time's range, writing nothing",
 				put, body(lockDoc("<Mode>GOVERNANCE</Mode><Years>600</Years>")), op.ErrInvalidRetentionPeriod, []string{"load", "verify", "read"}),
 			Entry("PutObjectLockConfiguration whose write fails otherwise than by a race, retrying nothing", put, writeFails,
-				op.ErrInternalError, []string{"load", "verify", "read", "write"}),
+				op.ErrUnknown, []string{"load", "verify", "read", "write"}),
 		)
 		DescribeTable("refuses an op mask without the op's bit before it reads the body or writes",
 			func(ctx SpecContext, mk func() op.Op) {
@@ -331,20 +307,14 @@ var _ = Describe("bucket object-lock ops", func() {
 			Expect(set.Add("team", "a", tags.MaxBucketTags)).To(Succeed())
 			f.setBucketAttrs(ctx, map[string][]byte{tags.Attr: encodeTags(set)})
 			before := bucket(ctx)
-			buckets := &opfakes.FakeBucketStore{}
-			buckets.GetBucketStub = f.store.GetBucket
-			buckets.PutBucketInfoStub = f.store.PutBucketInfo
-			f.env.Buckets = buckets
+			f.site().Site.ResetCounters()
 			Expect(run(ctx, governanceDayDoc)).To(Succeed())
-			Expect(buckets.PutBucketInfoCallCount()).To(Equal(1), "put_info, rgw_op.cc:8302 at v19.2.7")
-			Expect(buckets.PutBucketAttrsCallCount()).To(BeZero())
+			Expect(f.answers(f.instanceOf())).To(HaveExactElements(landed), "put_info, rgw_op.cc:8302 at v19.2.7")
 			got := bucket(ctx)
 			Expect(got.Attrs).To(Equal(before.Attrs))
 			Expect(got.Version.Ver).To(Equal(before.Version.Ver + 1))
 		})
-		It("writes the same bytes on Tentacle", func(ctx SpecContext) {
-			f = newWriteFixture(ctx, denc.Tentacle)
-			f.env.Now = func() time.Time { return lockNow }
+		It("writes the same bytes on Tentacle", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 			setFlags(ctx, meta.BucketVersioned)
 			Expect(run(ctx, governanceDayDoc)).To(Succeed())
 			Expect([]byte(bucket(ctx).Info.ObjLock)).To(Equal(lockBytes(lockRule("GOVERNANCE", 1, 0))))
@@ -455,80 +425,42 @@ var _ = Describe("bucket object-lock ops", func() {
 	})
 
 	Describe("a configuration write that loses a race", func() {
-		var buckets *opfakes.FakeBucketStore
-		// raceWith makes the first write of plain lose to concurrent, another
-		// request's change of the bucket as stored, and lets every retry
-		// through to the store.
-		raceWith := func(concurrent func(rec *op.BucketRecord)) {
-			buckets = &opfakes.FakeBucketStore{}
-			buckets.GetBucketStub = f.store.GetBucket
-			buckets.PutBucketInfoStub = func(ctx context.Context, rec *op.BucketRecord) error {
-				if buckets.PutBucketInfoCallCount() == 1 {
-					other := bucket(ctx)
-					concurrent(other)
-					Expect(f.store.PutBucketInfo(ctx, other)).To(Succeed())
-				}
-				return f.store.PutBucketInfo(ctx, rec)
-			}
-			f.env.Buckets = buckets
-		}
 		BeforeEach(func(ctx SpecContext) { setFlags(ctx, meta.BucketVersioned) })
 
 		It("is retried over the bucket as the retry read it, keeping the other write's change", func(ctx SpecContext) {
 			var set tags.Set
 			Expect(set.Add("team", "b", tags.MaxBucketTags)).To(Succeed())
-			raceWith(func(rec *op.BucketRecord) { rec.Attrs[tags.Attr] = encodeTags(set) })
+			f.loseBucketRace(ctx, func(rec *op.BucketRecord) { rec.Attrs[tags.Attr] = encodeTags(set) })
 			Expect(op.Run(ctx, &op.PutObjectLockConfiguration{}, putReq(governanceDayDoc))).To(Succeed())
-			Expect(buckets.PutBucketInfoCallCount()).To(Equal(2), "the first try lost, the retry wrote, rgw_op.cc:8289-8304 at v19.2.7")
+			Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost, landed), "the first try lost, the retry wrote, rgw_op.cc:8289-8304 at v19.2.7")
 			got := bucket(ctx)
 			Expect(got.Attrs).To(HaveKeyWithValue(tags.Attr, encodeTags(set)))
 			Expect(got.Info.Flags).To(Equal(uint32(meta.BucketVersioned | meta.BucketObjLockEnabled)))
 			Expect(storedLock(ctx)).To(Equal(lockRule("GOVERNANCE", 1, 0)))
 		})
 		It("is retried fifteen times, reading the bucket again before each, then answers ConcurrentModification", func(ctx SpecContext) {
-			buckets = &opfakes.FakeBucketStore{}
-			buckets.GetBucketStub = f.store.GetBucket
-			buckets.PutBucketInfoReturns(op.ErrConcurrentModification)
-			f.env.Buckets = buckets
-			Expect(op.Run(ctx, &op.PutObjectLockConfiguration{}, putReq(governanceDayDoc))).To(MatchError(op.ErrConcurrentModification))
-			Expect(buckets.PutBucketInfoCallCount()).To(Equal(16), "rgw_op.h:184-197 at v19.2.7")
-			Expect(buckets.GetBucketCallCount()).To(Equal(16), "the load, then one read before each retry")
-			_, rec := buckets.PutBucketInfoArgsForCall(15)
-			Expect([]byte(rec.Info.ObjLock)).To(Equal(lockBytes(lockRule("GOVERNANCE", 1, 0))), "the body read once")
+			f.losesEveryRace(ctx, &op.PutObjectLockConfiguration{}, putReq(governanceDayDoc))
 		})
 		It("checks versioning again when the flag is still missing, refusing a bucket the write it lost to suspended", func(ctx SpecContext) {
-			raceWith(func(rec *op.BucketRecord) { rec.Info.Flags |= meta.BucketVersionsSuspended })
+			f.loseBucketRace(ctx, func(rec *op.BucketRecord) { rec.Info.Flags |= meta.BucketVersionsSuspended })
 			err := op.Run(ctx, &op.PutObjectLockConfiguration{}, putReq(governanceDayDoc))
 			Expect(err).To(MatchError(op.ErrInvalidBucketState), "rgw_op.cc:8290-8297 at v19.2.7")
 			Expect(op.AsError(err).Message).To(Equal(msgLockNeedsVersioning))
-			Expect(buckets.PutBucketInfoCallCount()).To(Equal(1), "the retry writes nothing")
+			Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost), "the retry writes nothing")
 			Expect(bucket(ctx).Info.Flags).To(Equal(uint32(meta.BucketVersioned | meta.BucketVersionsSuspended)))
 		})
 		It("replaces the rule of a bucket the write it lost to locked, without checking versioning again", func(ctx SpecContext) {
-			raceWith(func(rec *op.BucketRecord) {
+			f.loseBucketRace(ctx, func(rec *op.BucketRecord) {
 				rec.Info.Flags |= meta.BucketObjLockEnabled | meta.BucketVersionsSuspended
 				rec.Info.SetObjectLock(lockRule("COMPLIANCE", 9, 0))
 			})
 			Expect(op.Run(ctx, &op.PutObjectLockConfiguration{}, putReq(governanceDayDoc))).To(Succeed(),
 				"the flag is set, so the retry makes no versioning check, rgw_op.cc:8290-8301 at v19.2.7")
+			Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost, landed))
 			Expect(storedLock(ctx)).To(Equal(lockRule("GOVERNANCE", 1, 0)))
 		})
 		It("stops without writing when the name now names another bucket", func(ctx SpecContext) {
-			other := bucket(ctx)
-			other.Info.Bucket.ID = "another-instance"
-			buckets = &opfakes.FakeBucketStore{}
-			buckets.GetBucketStub = func(ctx context.Context, tenant, name string) (*op.BucketRecord, error) {
-				if buckets.GetBucketCallCount() == 1 {
-					return f.store.GetBucket(ctx, tenant, name)
-				}
-				return other, nil
-			}
-			buckets.PutBucketInfoReturns(op.ErrConcurrentModification)
-			f.env.Buckets = buckets
-			before := bucket(ctx)
-			Expect(op.Run(ctx, &op.PutObjectLockConfiguration{}, putReq(governanceDayDoc))).To(MatchError(op.ErrConcurrentModification))
-			Expect(buckets.PutBucketInfoCallCount()).To(Equal(1), "radosgw writes into the bucket re-created under the name")
-			Expect(bucket(ctx)).To(Equal(before))
+			f.stopsAtAnotherBucket(ctx, &op.PutObjectLockConfiguration{}, putReq(governanceDayDoc))
 		})
 
 		Describe("to a write that changes the requester's permission", func() {
@@ -550,15 +482,15 @@ var _ = Describe("bucket object-lock ops", func() {
 				return r
 			}
 			BeforeEach(func(ctx SpecContext) {
-				f.env.Authz = authz.New(authz.DefaultConfig(denc.Squid))
+				f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release()))
 				f.setBucketAttrs(ctx, map[string][]byte{meta.AttrACL: bobCanWriteACP()})
 			})
 
 			DescribeTable("refuses the retry once the write it lost to revoked it, leaving the revoking bucket",
 				func(ctx SpecContext, revoke func(rec *op.BucketRecord)) {
-					raceWith(revoke)
+					f.loseBucketRace(ctx, revoke)
 					Expect(op.Run(ctx, &op.PutObjectLockConfiguration{}, asBob())).To(MatchError(op.ErrAccessDenied))
-					Expect(buckets.PutBucketInfoCallCount()).To(Equal(1), "the retry writes nothing")
+					Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost), "the retry writes nothing")
 					got := bucket(ctx)
 					Expect(got.Info.ObjLockEnabled()).To(BeFalse())
 				},
@@ -568,19 +500,19 @@ var _ = Describe("bucket object-lock ops", func() {
 				}),
 			)
 			It("writes on a retry whose requester still holds it", func(ctx SpecContext) {
-				raceWith(func(rec *op.BucketRecord) {
+				f.loseBucketRace(ctx, func(rec *op.BucketRecord) {
 					rec.Attrs[op.AttrIAMPolicy] = denyBob("s3:GetBucketObjectLockConfiguration")
 				})
 				Expect(op.Run(ctx, &op.PutObjectLockConfiguration{}, asBob())).To(Succeed())
-				Expect(buckets.PutBucketInfoCallCount()).To(Equal(2))
+				Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost, landed))
 				Expect(storedLock(ctx)).To(Equal(lockRule("GOVERNANCE", 1, 0)))
 			})
 			It("lets an admin through a retry's refusal, as Run lets one through the first check", func(ctx SpecContext) {
-				raceWith(func(rec *op.BucketRecord) { rec.Attrs[meta.AttrACL] = f.aliceACL })
+				f.loseBucketRace(ctx, func(rec *op.BucketRecord) { rec.Attrs[meta.AttrACL] = f.aliceACL })
 				r := asBob()
 				r.Identity.Admin = true
 				Expect(op.Run(ctx, &op.PutObjectLockConfiguration{}, r)).To(Succeed())
-				Expect(buckets.PutBucketInfoCallCount()).To(Equal(2))
+				Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost, landed))
 				Expect(storedLock(ctx)).To(Equal(lockRule("GOVERNANCE", 1, 0)))
 			})
 		})
@@ -588,7 +520,7 @@ var _ = Describe("bucket object-lock ops", func() {
 
 	Describe("through the policy evaluator", func() {
 		BeforeEach(func(ctx SpecContext) {
-			f.env.Authz = authz.New(authz.DefaultConfig(denc.Squid))
+			f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release()))
 			setLock(ctx, meta.BucketVersioned|meta.BucketObjLockEnabled, nil)
 		})
 		bobOn := func(action, cond string) []byte {

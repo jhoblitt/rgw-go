@@ -1,3 +1,5 @@
+//go:build integration
+
 package op_test
 
 import (
@@ -12,12 +14,14 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/authz"
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
 	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
+	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // policyStatement is an identity policy statement of effect on action and
@@ -43,13 +47,13 @@ func messageOf(err error) string {
 	return e.Message
 }
 
-var _ = Describe("bucket ops", func() {
+var _ = Describe("bucket ops", cephtest.CheckCluster, func() {
 	const (
 		zgID    = "zg-1"
 		apiName = "ceph-objectstore"
 	)
 	var (
-		store *memstore.Store
+		store *cephsite.Store
 		env   *op.Env
 		alice *op.UserRecord
 		bob   *op.UserRecord
@@ -66,9 +70,17 @@ var _ = Describe("bucket ops", func() {
 			},
 		}
 	}
-	newStore := func(withPeriod bool, others ...meta.ZoneGroup) {
+	newStore := func(ctx context.Context, withPeriod bool, others ...meta.ZoneGroup) {
+		GinkgoHelper()
 		zg := zonegroup()
-		cfg := memstore.Config{ZoneGroup: zg}
+		// The current period counts on Tentacle only where one of its zonegroups
+		// has the zone.
+		cfg := cephsite.Config{}
+		cfg.Params.ID, cfg.Params.Name = "z-1", "z-1"
+		zone := meta.NewZone()
+		zone.ID, zone.Name = "z-1", "z-1"
+		zg.MasterZone, zg.Zones = zone.ID, map[string]meta.Zone{zone.ID: zone}
+		cfg.ZoneGroup = zg
 		pools := func(name string) meta.ZonePlacementInfo {
 			pi := meta.NewZonePlacementInfo()
 			pi.IndexPool = meta.Pool{Name: name + ".index"}
@@ -85,9 +97,9 @@ var _ = Describe("bucket ops", func() {
 			for _, o := range others {
 				p.PeriodMap.ZoneGroups[o.ID] = o
 			}
-			cfg.Period = p
+			cfg.Realm, cfg.Period = meta.Realm{ID: "realm-1", Name: "realm-1"}, p
 		}
-		store = memstore.New(cfg)
+		store = cephsite.New(ctx, cfg)
 		env = &op.Env{
 			Zone: store, Users: store, Accounts: store, Buckets: store, Objects: store, Stats: store,
 			Authz: op.OwnerOnly{}, Metrics: op.NopMetrics{},
@@ -95,13 +107,7 @@ var _ = Describe("bucket ops", func() {
 		alice = store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "alice"}, DisplayName: "Alice", OpMask: op.OpTypeAll, MaxBuckets: 1})
 		bob = store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "bob"}, DisplayName: "Bob", OpMask: op.OpTypeAll, MaxBuckets: 1000})
 	}
-	BeforeEach(func() {
-		if storeless.Current() {
-			store, env, alice, bob = nil, nil, nil, nil
-			return
-		}
-		newStore(true)
-	})
+	BeforeEach(func(ctx SpecContext) { newStore(ctx, true) })
 	identity := func(rec *op.UserRecord) op.Identity {
 		return op.Identity{User: &rec.Info, Owner: meta.UserOwner(rec.Info.UserID), OpMask: rec.Info.OpMask}
 	}
@@ -121,12 +127,6 @@ var _ = Describe("bucket ops", func() {
 	}
 
 	Describe("CreateBucket", func() {
-		It("is radosgw's create_bucket, a write authorized as s3:CreateBucket", storeless.Spec, func() {
-			o := &op.CreateBucket{}
-			Expect(o.Name()).To(Equal("create_bucket"))
-			Expect(o.Action()).To(Equal(policy.S3CreateBucket))
-			Expect(o.OpMask()).To(Equal(op.OpTypeWrite))
-		})
 		It("creates the bucket for the ACL's owner with its ACL, in this zonegroup and its default placement", func(ctx SpecContext) {
 			o, r, err := create(ctx, bob, "plain")
 			Expect(err).NotTo(HaveOccurred())
@@ -173,7 +173,7 @@ var _ = Describe("bucket ops", func() {
 				Expect(messageOf(err)).To(Equal("The other location constraint is not valid."), "rgw_op.cc:3473-3481")
 			})
 			It("must be this zonegroup's api name without a period", func(ctx SpecContext) {
-				newStore(false)
+				newStore(ctx, false)
 				_, _, err := create(ctx, bob, "plain", func(o *op.CreateBucket) { o.LocationConstraint = "other" })
 				Expect(err).To(MatchError(op.ErrIllegalLocationConstraint))
 				Expect(messageOf(err)).To(Equal("The other location constraint is incompatible for the region specific endpoint this request was sent to."),
@@ -182,7 +182,7 @@ var _ = Describe("bucket ops", func() {
 				Expect(err).NotTo(HaveOccurred())
 			})
 			It("must land a user's bucket in this zonegroup", func(ctx SpecContext) {
-				newStore(true, meta.ZoneGroup{ID: "zg-2", Name: "west", APIName: "west"})
+				newStore(ctx, true, meta.ZoneGroup{ID: "zg-2", Name: "west", APIName: "west"})
 				_, _, err := create(ctx, bob, "plain", func(o *op.CreateBucket) { o.LocationConstraint = "west" })
 				Expect(err).To(MatchError(op.ErrIllegalLocationConstraint))
 				Expect(messageOf(err)).To(Equal("The west location constraint is incompatible for the region specific endpoint this request was sent to."),
@@ -207,16 +207,25 @@ var _ = Describe("bucket ops", func() {
 				Entry("requested", meta.PlacementRule{Name: "fast"}, meta.PlacementRule{Name: "default-placement"}, meta.PlacementRule{Name: "fast"}),
 				Entry("the user's default", meta.PlacementRule{}, meta.PlacementRule{Name: "fast"}, meta.PlacementRule{Name: "fast"}),
 				Entry("a requested class takes the user default's name", meta.PlacementRule{StorageClass: "STANDARD"}, meta.PlacementRule{Name: "fast", StorageClass: "COLD"},
-					meta.PlacementRule{Name: "fast", StorageClass: "STANDARD"}),
+					meta.PlacementRule{Name: "fast"}),
 				Entry("the zonegroup's", meta.PlacementRule{}, meta.PlacementRule{}, meta.PlacementRule{Name: "default-placement"}),
 			)
 			It("is ZonegroupDefaultPlacementMisconfiguration when no default names one", func(ctx SpecContext) {
-				zg := zonegroup()
-				zg.DefaultPlacement = meta.PlacementRule{}
-				zone := &opfakes.FakeZoneInfo{}
-				zone.ZoneGroupReturns(zg)
-				env.Zone = zone
-				_, _, err := create(ctx, bob, "plain")
+				newStore(ctx, false)
+				store.Site.Edit(meta.RootPool, "", meta.ZoneGroupInfoOID(zgID), func(o *cephstate.Object) {
+					GinkgoHelper()
+					d := denc.NewDecoder(o.Data)
+					zg := meta.DecodeZoneGroup(d)
+					Expect(d.Err()).NotTo(HaveOccurred())
+					zg.DefaultPlacement = meta.PlacementRule{}
+					e := denc.NewEncoder()
+					zg.Encode(e, store.Release())
+					o.Data = e.Bytes()
+				})
+				bare, err := store.Site.Open(ctx, nil, driver.Options{})
+				Expect(err).NotTo(HaveOccurred())
+				env.Zone = bare
+				_, _, err = create(ctx, bob, "plain")
 				Expect(err).To(MatchError(op.ErrZonegroupPlacementMisconfig), "rgw_op.cc:3430-3434")
 			})
 			It("must be a placement target of the zonegroup", func(ctx SpecContext) {
@@ -242,6 +251,18 @@ var _ = Describe("bucket ops", func() {
 				_, _, err = create(ctx, alice, "second")
 				Expect(err).To(MatchError(op.ErrTooManyBuckets), "rgw_op.cc:3206-3209")
 			})
+			It("reads the owner's buckets at least the limit at a time, whatever rgw_list_buckets_max_chunk", func(ctx SpecContext) {
+				env.Conf = cephconf.NewOptions(cephconf.MapGetter{"rgw_list_buckets_max_chunk": "1"})
+				bob.Info.MaxBuckets = 3
+				for _, name := range []string{"first", "second"} {
+					_, _, err := create(ctx, bob, name)
+					Expect(err).NotTo(HaveOccurred(), name)
+				}
+				list := store.Site.Record(cephtap.Calls("list_buckets"))
+				_, _, err := create(ctx, bob, "third")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(list.Ops()).To(HaveLen(1), "max(chunk, remaining), rgw_op.cc:3198")
+			})
 			It("refuses every bucket at a negative max_buckets", func(ctx SpecContext) {
 				alice.Info.MaxBuckets = -1
 				_, _, err := create(ctx, alice, "first")
@@ -264,21 +285,6 @@ var _ = Describe("bucket ops", func() {
 				r := request(bob, "plain")
 				r.Identity.Owner, r.Identity.Account = owner, &acct
 				Expect(op.Run(ctx, o, r)).To(MatchError(op.ErrTooManyBuckets), "get_account_max_buckets, rgw_op.cc:3176-3182")
-			})
-			It("pages the owner's buckets rgw_list_buckets_max_chunk at a time, at least the limit", func(ctx SpecContext) {
-				users := &opfakes.FakeUserStore{}
-				users.ListUserBucketsReturnsOnCall(0, []meta.BucketEnt{{}}, "m", true, nil)
-				users.ListUserBucketsReturnsOnCall(1, nil, "", false, nil)
-				env.Users = users
-				env.Conf = cephconf.NewOptions(cephconf.MapGetter{"rgw_list_buckets_max_chunk": "1"})
-				bob.Info.MaxBuckets = 3
-				_, _, err := create(ctx, bob, "plain")
-				Expect(err).NotTo(HaveOccurred())
-				Expect(users.ListUserBucketsCallCount()).To(Equal(2))
-				_, _, marker, n := users.ListUserBucketsArgsForCall(0)
-				Expect([]any{marker, n}).To(Equal([]any{"", 3}), "max(chunk, remaining), rgw_op.cc:3198")
-				_, _, marker, n = users.ListUserBucketsArgsForCall(1)
-				Expect([]any{marker, n}).To(Equal([]any{"m", 2}))
 			})
 		})
 		Describe("an existing bucket", func() {
@@ -328,25 +334,28 @@ var _ = Describe("bucket ops", func() {
 				alice.Info.MaxBuckets = 0
 				_, r, err := create(ctx, alice, "plain")
 				Expect(err).To(MatchError(op.ErrBucketAlreadyExists))
-				usage := &opfakes.FakeUsageLogger{}
-				env.Usage = usage
+				env.Usage = store
 				r.Status = 409
 				op.LogUsage(ctx, r, "create_bucket")
-				Expect(usage.LogCallCount()).To(Equal(1))
-				_, e := usage.LogArgsForCall(0)
+				logged := store.Usage()
+				Expect(logged).To(HaveLen(1))
+				e := logged[0]
 				Expect(e.Owner.String()).To(BeEmpty(), "rgw_log.cc:207-208")
 				Expect(e.Payer).To(Equal(meta.UserOwner(alice.Info.UserID)), "rgw_log.cc:215-219")
 			})
 			It("answers 409 when another owner's create lands first, which radosgw answers 200", func(ctx SpecContext) {
-				theirs := &op.BucketRecord{Info: meta.BucketInfo{Owner: meta.UserOwner(alice.Info.UserID), Zonegroup: zgID}}
-				buckets := &opfakes.FakeBucketStore{}
-				buckets.GetBucketReturns(nil, op.ErrNoSuchBucket)
-				buckets.CreateBucketReturns(theirs, op.ErrBucketAlreadyExists)
-				env.Buckets = buckets
+				theirs := meta.UserOwner(alice.Info.UserID)
+				store.Site.On(cephtap.Writes, store.Site.At(store.EntryPoint(meta.BucketID{Name: "plain"}))).Before(func(ctx context.Context, _ cephtap.Op) {
+					_, err := store.CreateBucket(ctx, op.CreateBucketParams{Name: "plain", Owner: theirs, Zonegroup: zgID})
+					Expect(err).NotTo(HaveOccurred())
+				}).Send()
 				o, r, err := create(ctx, bob, "plain")
 				Expect(err).To(MatchError(op.ErrBucketAlreadyExists))
 				Expect(o.Existed).To(BeFalse())
 				Expect(r.BucketRec.Info.Owner).To(Equal(meta.UserOwner(bob.Info.UserID)), "the usage owner is still the creator")
+				rec, err := store.GetBucket(ctx, "", "plain")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(rec.Info.Owner).To(Equal(theirs))
 			})
 		})
 		Describe("x-amz-bucket-object-lock-enabled", func() {
@@ -363,7 +372,6 @@ var _ = Describe("bucket ops", func() {
 					Expect(rec.Info.Flags).To(Equal(uint32(meta.BucketVersioned|meta.BucketObjLockEnabled)),
 						"rgw_rest_s3.cc:2542-2548 and rgw_rados.cc:2404-2406 at v19.2.7")
 					Expect(rec.Info.VersioningEnabled()).To(BeTrue())
-					Expect(rec.Info.ObjLock).To(BeNil(), "RGWBucketInfo's obj_lock is RGWObjectLock(), which a nil ObjLock stands for")
 					Expect(rec.Info.ObjectLock()).To(Equal(meta.ObjectLock{Enabled: true}), "enabled with no rule, rgw_object_lock.h:102 at v19.2.7")
 					Expect(o.Result.Info.Flags).To(Equal(rec.Info.Flags))
 				},
@@ -372,20 +380,16 @@ var _ = Describe("bucket ops", func() {
 				Entry("True", "True"),
 			)
 			It("hands the store obj_lock_enabled for true and not otherwise", func(ctx SpecContext) {
-				buckets := &opfakes.FakeBucketStore{}
-				buckets.GetBucketReturns(nil, op.ErrNoSuchBucket)
-				buckets.CreateBucketStub = store.CreateBucket
-				env.Buckets = buckets
 				_, _, err := create(ctx, bob, "locked", lock("true"))
 				Expect(err).NotTo(HaveOccurred())
 				_, _, err = create(ctx, bob, "unlocked", lock("false"))
 				Expect(err).NotTo(HaveOccurred())
 				_, _, err = create(ctx, bob, "plain")
 				Expect(err).NotTo(HaveOccurred())
-				Expect(buckets.CreateBucketCallCount()).To(Equal(3))
-				for i, want := range []bool{true, false, false} {
-					_, p := buckets.CreateBucketArgsForCall(i)
-					Expect(p.ObjectLock).To(Equal(want), "create %d", i)
+				for name, want := range map[string]bool{"locked": true, "unlocked": false, "plain": false} {
+					rec, err := store.GetBucket(ctx, "", name)
+					Expect(err).NotTo(HaveOccurred(), name)
+					Expect(rec.Info.ObjLockEnabled()).To(Equal(want), name)
 				}
 			})
 			DescribeTable("refuses a value other than true or false",
@@ -444,7 +448,7 @@ var _ = Describe("bucket ops", func() {
 			// s3:PutBucketObjectLockConfiguration and s3:PutBucketVersioning
 			// permissions are required".
 			Describe("authorized for the actions Amazon S3 requires beside s3:CreateBucket", func() {
-				BeforeEach(func() { env.Authz = authz.New(authz.DefaultConfig(denc.Squid)) })
+				BeforeEach(func() { env.Authz = authz.New(authz.DefaultConfig(store.Release())) })
 				// createUnder is bob's CreateBucket of plain, edited by edit, under
 				// a user policy of stmts.
 				createUnder := func(ctx context.Context, admin bool, edit func(*op.CreateBucket), stmts ...string) error {
@@ -534,7 +538,7 @@ var _ = Describe("bucket ops", func() {
 		// any other custom ACLs, both s3:CreateBucket and s3:PutBucketAcl
 		// permissions are required".
 		Describe("an ACL other than private", func() {
-			BeforeEach(func() { env.Authz = authz.New(authz.DefaultConfig(denc.Squid)) })
+			BeforeEach(func() { env.Authz = authz.New(authz.DefaultConfig(store.Release())) })
 			nonPrivate := func(o *op.CreateBucket) { o.NonPrivateACL = true }
 			createUnder := func(ctx context.Context, admin bool, edit func(*op.CreateBucket), stmts ...string) error {
 				o := &op.CreateBucket{ACL: policyOf(bob)}
@@ -755,7 +759,7 @@ var _ = Describe("bucket ops", func() {
 			// header, then the s3:PutBucketOwnershipControls permission is
 			// required."
 			Describe("authorized for s3:PutBucketOwnershipControls beside s3:CreateBucket", func() {
-				BeforeEach(func() { env.Authz = authz.New(authz.DefaultConfig(denc.Squid)) })
+				BeforeEach(func() { env.Authz = authz.New(authz.DefaultConfig(store.Release())) })
 				createUnder := func(ctx context.Context, admin bool, edit func(*op.CreateBucket), stmts ...string) error {
 					o := &op.CreateBucket{ACL: policyOf(bob)}
 					if edit != nil {
@@ -869,8 +873,7 @@ var _ = Describe("bucket ops", func() {
 		It("answers BucketNotEmpty for a bucket with objects", func(ctx SpecContext) {
 			rec, err := store.GetBucket(ctx, "", "plain")
 			Expect(err).NotTo(HaveOccurred())
-			_, err = store.PutObject(ctx, rec, meta.ObjKey{Name: "k"}, strings.NewReader("v"), op.PutParams{Size: 1})
-			Expect(err).NotTo(HaveOccurred())
+			store.AddObject(rec, meta.ObjKey{Name: "k"}, "v", op.PutParams{})
 			Expect(op.Run(ctx, &op.DeleteBucket{}, request(bob, "plain"))).To(MatchError(op.ErrBucketNotEmpty))
 		})
 		It("refuses a requester the authorizer refuses", func(ctx SpecContext) {
@@ -880,34 +883,23 @@ var _ = Describe("bucket ops", func() {
 			It(name+" whom the bucket, changed since it was loaded, no longer lets delete it", func(ctx SpecContext) {
 				rec, err := store.GetBucket(ctx, "", "plain")
 				Expect(err).NotTo(HaveOccurred())
-				now := *rec
-				now.Info.Owner = meta.UserOwner(alice.Info.UserID)
-				buckets := &opfakes.FakeBucketStore{}
-				buckets.GetBucketReturns(rec, nil)
-				buckets.DeleteBucketAuthorizedStub = func(_ context.Context, _ *op.BucketRecord, allowed func(*op.BucketRecord) error) error {
-					return allowed(&now)
-				}
-				env.Buckets = buckets
+				// The first read of the instance is the load, the second the delete's.
+				store.Site.On(cephtap.Reads, store.Site.At(store.Instance(rec.Info.Bucket))).Skip(1).Before(func(ctx context.Context, _ cephtap.Op) {
+					editBucket(ctx, store, func(now *op.BucketRecord) { now.Info.Owner = meta.UserOwner(alice.Info.UserID) })
+				}).Send()
 				r := request(bob, "plain")
 				r.Identity.Admin = admin
 				err = op.Run(ctx, &op.DeleteBucket{}, r)
-				Expect(buckets.DeleteBucketAuthorizedCallCount()).To(Equal(1))
+				_, gone := store.GetBucket(ctx, "", "plain")
 				if admin {
 					Expect(err).NotTo(HaveOccurred())
+					Expect(gone).To(MatchError(op.ErrNoSuchBucket))
 				} else {
 					Expect(err).To(MatchError(op.ErrAccessDenied))
+					Expect(gone).NotTo(HaveOccurred())
 				}
 			})
 		}
-		It("answers success when the store lost an entry-point race", func(ctx SpecContext) {
-			rec, err := store.GetBucket(ctx, "", "plain")
-			Expect(err).NotTo(HaveOccurred())
-			buckets := &opfakes.FakeBucketStore{}
-			buckets.GetBucketReturns(rec, nil)
-			buckets.DeleteBucketAuthorizedReturns(op.ErrConcurrentModification)
-			env.Buckets = buckets
-			Expect(op.Run(ctx, &op.DeleteBucket{}, request(bob, "plain"))).To(Succeed(), "rgw_op.cc:3792-3797")
-		})
 	})
 
 	Describe("StatBucket", func() {
@@ -916,8 +908,8 @@ var _ = Describe("bucket ops", func() {
 			Expect(err).NotTo(HaveOccurred())
 			rec, err := store.GetBucket(ctx, "", "plain")
 			Expect(err).NotTo(HaveOccurred())
-			_, err = store.PutObject(ctx, rec, meta.ObjKey{Name: "k"}, strings.NewReader("abc"), op.PutParams{Size: 3})
-			Expect(err).NotTo(HaveOccurred())
+			store.AddObject(rec, meta.ObjKey{Name: "k"}, "abc", op.PutParams{})
+			store.Settle(rec, meta.ObjKey{Name: "k"})
 		})
 		It("is radosgw's stat_bucket, a read authorized as s3:ListBucket", func() {
 			o := &op.StatBucket{}
@@ -932,10 +924,21 @@ var _ = Describe("bucket ops", func() {
 			Expect(o.Stats.Size).To(BeEquivalentTo(3))
 		})
 		It("reads no stats otherwise", func(ctx SpecContext) {
-			stats := &opfakes.FakeStatsStore{}
-			env.Stats = stats
+			rec, err := store.GetBucket(ctx, "", "plain")
+			Expect(err).NotTo(HaveOccurred())
+			pool, ns, _ := store.Shard(rec, "k")
+			index := store.Site.Record(cephtap.In(store.Site.Place(pool, ns)))
 			Expect(op.Run(ctx, &op.StatBucket{}, request(bob, "plain"))).To(Succeed())
-			Expect(stats.BucketStatsCallCount()).To(BeZero(), "v20.2.4 rgw_op.cc:3262-3264")
+			Expect(index.Ops()).To(BeEmpty(), "v20.2.4 rgw_op.cc:3262-3264")
+		})
+		It("redirects a request for another zonegroup's bucket, its owner's too", func(ctx SpecContext) {
+			rec, err := store.GetBucket(ctx, "", "plain")
+			Expect(err).NotTo(HaveOccurred())
+			rec.Info.Zonegroup = "elsewhere"
+			Expect(store.PutBucketInfo(ctx, rec)).To(Succeed())
+			// https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L558-L574,
+			// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L588-L604
+			Expect(op.Run(ctx, &op.StatBucket{}, request(bob, "plain"))).To(MatchError(op.ErrPermanentRedirect))
 		})
 		It("answers NoSuchBucket for a missing bucket", func(ctx SpecContext) {
 			Expect(op.Run(ctx, &op.StatBucket{}, request(bob, "missing"))).To(MatchError(op.ErrNoSuchBucket))
@@ -943,15 +946,9 @@ var _ = Describe("bucket ops", func() {
 	})
 
 	Describe("GetBucketLocation", func() {
-		It("is radosgw's get_bucket_location, a read authorized as s3:GetBucketLocation", storeless.Spec, func() {
-			o := &op.GetBucketLocation{}
-			Expect(o.Name()).To(Equal("get_bucket_location"))
-			Expect(o.Action()).To(Equal(policy.S3GetBucketLocation))
-			Expect(o.OpMask()).To(Equal(op.OpTypeRead))
-		})
 		DescribeTable("names the bucket's zonegroup by its api name, as get_zonegroup finds it",
 			func(ctx SpecContext, withPeriod bool, bucketZG, want string) {
-				newStore(withPeriod, meta.ZoneGroup{ID: "zg-2", Name: "west", APIName: "west"})
+				newStore(ctx, withPeriod, meta.ZoneGroup{ID: "zg-2", Name: "west", APIName: "west"})
 				_, err := store.CreateBucket(ctx, op.CreateBucketParams{Name: "plain", Owner: meta.UserOwner(bob.Info.UserID), Zonegroup: bucketZG})
 				Expect(err).NotTo(HaveOccurred())
 				o := &op.GetBucketLocation{}

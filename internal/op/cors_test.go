@@ -1,3 +1,5 @@
+//go:build integration
+
 package op_test
 
 import (
@@ -16,13 +18,13 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/authz"
 	"github.com/jhoblitt/rgw-go/internal/cors"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/tags"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // appCORS is three rules: https://app.example may GET and PUT with x-amz-*
@@ -43,14 +45,6 @@ func otherCORS() *cors.Configuration {
 	return &cors.Configuration{Rules: []cors.Rule{
 		{ID: "other", MaxAge: 30, Methods: cors.MethodGet, AllowedOrigins: []string{"https://other.example"}},
 	}}
-}
-
-// decodedCORS is c as GetBucketCORS reads it back from its stored form.
-func decodedCORS(c *cors.Configuration) *cors.Configuration {
-	GinkgoHelper()
-	d, err := cors.Decode(c.Encode())
-	Expect(err).NotTo(HaveOccurred())
-	return d
 }
 
 // withHeaders adds each name and value pair of kv to r's headers: a header
@@ -90,9 +84,9 @@ type preflightAnswer struct {
 	Usage   []op.UsageEntry
 }
 
-var _ = Describe("bucket CORS ops", func() {
+var _ = Describe("bucket CORS ops", cephtest.CheckCluster, func() {
 	var f *writeFixture
-	BeforeEach(func(ctx SpecContext) { f = newWriteFixture(ctx, denc.Squid) })
+	BeforeEach(func(ctx SpecContext) { f = newWriteSite(ctx) })
 
 	bucket := func(ctx context.Context) *op.BucketRecord {
 		GinkgoHelper()
@@ -143,49 +137,22 @@ var _ = Describe("bucket CORS ops", func() {
 		return encodeTags(s)
 	}
 
-	It("stores the configuration under radosgw's RGW_ATTR_CORS", storeless.Spec, func() {
-		Expect(op.AttrCORS).To(Equal("user.rgw.cors"), "rgw_common.h:83 at v19.2.7, :88 at v20.2.4")
-	})
-
-	DescribeTable("is radosgw's op, authorized as its action under its op mask", storeless.Spec,
-		func(o op.Op, name string, a policy.Action, mask uint32) {
-			Expect(o.Name()).To(Equal(name))
-			Expect(o.Action()).To(Equal(a))
-			Expect(o.OpMask()).To(Equal(mask))
-		},
-		Entry("GetBucketCORS, rgw_op.h:1707-1709 at v19.2.7", &op.GetBucketCORS{}, "get_cors", policy.S3GetBucketCORS, op.OpTypeRead),
-		Entry("PutBucketCORS, rgw_op.h:1726-1728 at v19.2.7", &op.PutBucketCORS{}, "put_cors", policy.S3PutBucketCORS, op.OpTypeWrite),
-		Entry("DeleteBucketCORS, a write authorized as s3:PutBucketCORS, rgw_op.h:1741-1743 and rgw_op.cc:6116-6117 at v19.2.7",
-			&op.DeleteBucketCORS{}, "delete_cors", policy.S3PutBucketCORS, op.OpTypeWrite),
-		Entry("OptionsCORS, which IAM never evaluates and which asks for no op mask, where radosgw's asks for read",
-			&op.OptionsCORS{}, op.OptionsCORSName, policy.ActionNone, uint32(0)),
-	)
-
 	Describe("error order", func() {
 		var (
-			seen    []string
-			buckets *opfakes.FakeBucketStore
-			authzr  *opfakes.FakeAuthorizer
+			seen     []string
+			requests *cephtap.Tap
+			authzr   *opfakes.FakeAuthorizer
 		)
-		// Each fake records its step in seen and passes the call to the
-		// memstore, or allows it.
-		BeforeEach(func() {
+		// Each step is recorded in seen: the load and the write as Ceph is asked
+		// for them, the check as the authorizer, which allows it, is.
+		BeforeEach(func(ctx SpecContext) {
 			seen = nil
-			buckets = &opfakes.FakeBucketStore{}
-			buckets.GetBucketStub = func(ctx context.Context, tenant, name string) (*op.BucketRecord, error) {
-				seen = append(seen, "load")
-				return f.store.GetBucket(ctx, tenant, name)
-			}
-			buckets.PutBucketAttrsStub = func(ctx context.Context, rec *op.BucketRecord, set map[string][]byte, rm []string) error {
-				seen = append(seen, "write")
-				return f.store.PutBucketAttrs(ctx, rec, set, rm)
-			}
 			authzr = &opfakes.FakeAuthorizer{}
 			authzr.VerifyBucketStub = func(context.Context, *op.Request, policy.Action, acl.Permission) error {
 				seen = append(seen, "verify")
 				return nil
 			}
-			f.env.Buckets, f.env.Authz = buckets, authzr
+			requests, f.env.Authz = f.recordSteps(ctx, &seen), authzr
 		})
 
 		get := func() op.Op { return &op.GetBucketCORS{} }
@@ -231,15 +198,10 @@ var _ = Describe("bucket CORS ops", func() {
 		}
 		writeFails := func(ctx context.Context, r *op.Request) {
 			configured(ctx, r)
-			buckets.PutBucketAttrsStub = func(context.Context, *op.BucketRecord, map[string][]byte, []string) error {
-				seen = append(seen, "write")
-				return op.ErrInternalError
-			}
+			f.refuseBucketWrite(requests)
 		}
 		unverified := func(ctx context.Context, r *op.Request) {
-			if !storeless.Current() {
-				configured(ctx, r)
-			}
+			configured(ctx, r)
 			r.Identity.Unverified = true
 		}
 		// asks is the preflight's own headers on a configured bucket, kv as
@@ -272,8 +234,6 @@ var _ = Describe("bucket CORS ops", func() {
 				}
 				Expect(seen).To(Equal(steps))
 			},
-			Entry("GetBucketCORS refuses an identity granted without a signature compare before it loads anything", storeless.Spec,
-				get, unverified, op.ErrInternalError, []string(nil)),
 			Entry("GetBucketCORS on a missing bucket, before any permission check", get, missing, op.ErrNoSuchBucket, []string{"load"}),
 			Entry("GetBucketCORS for a refused requester, before it decodes the configuration",
 				get, refusedUndecodable, op.ErrAccessDenied, []string{"load", "verify"}),
@@ -281,21 +241,19 @@ var _ = Describe("bucket CORS ops", func() {
 				get, unconfigured, op.ErrNoCORSFound, []string{"load", "verify"}),
 			Entry("GetBucketCORS on a configuration that does not decode, read_bucket_cors's -EIO, rgw_op.cc:1498-1504 at v19.2.7",
 				get, undecodable, op.ErrUnknown, []string{"load", "verify"}),
-			Entry("PutBucketCORS refuses an identity granted without a signature compare", storeless.Spec, put, unverified, op.ErrInternalError, []string(nil)),
 			Entry("PutBucketCORS on a missing bucket", put, missing, op.ErrNoSuchBucket, []string{"load"}),
 			Entry("PutBucketCORS for a refused requester, before it reads the body", put, refused, op.ErrAccessDenied, []string{"load", "verify"}),
 			Entry("PutBucketCORS whose Params refuses the body, writing nothing",
 				putRefusedParams, configured, op.ErrMalformedXML, []string{"load", "verify", "params"}),
 			Entry("PutBucketCORS whose write fails otherwise than by a race, retrying nothing",
-				put, writeFails, op.ErrInternalError, []string{"load", "verify", "params", "write"}),
-			Entry("DeleteBucketCORS refuses an identity granted without a signature compare", storeless.Spec, del, unverified, op.ErrInternalError, []string(nil)),
+				put, writeFails, op.ErrUnknown, []string{"load", "verify", "params", "write"}),
 			Entry("DeleteBucketCORS on a missing bucket", del, missing, op.ErrNoSuchBucket, []string{"load"}),
 			Entry("DeleteBucketCORS for a refused requester", del, refusedUndecodable, op.ErrAccessDenied, []string{"load", "verify"}),
 			Entry("DeleteBucketCORS on a bucket without a configuration, which succeeds without a write, rgw_op.cc:6138-6142 at v19.2.7",
 				del, unconfigured, nil, []string{"load", "verify"}),
 			Entry("DeleteBucketCORS on a configuration that does not decode, which it removes where radosgw answers 500, rgw_op.cc:6134-6136 at v19.2.7",
 				del, undecodable, nil, []string{"load", "verify", "write"}),
-			Entry("DeleteBucketCORS whose write fails otherwise than by a race", del, writeFails, op.ErrInternalError, []string{"load", "verify", "write"}),
+			Entry("DeleteBucketCORS whose write fails otherwise than by a race", del, writeFails, op.ErrUnknown, []string{"load", "verify", "write"}),
 			Entry("OptionsCORS on a missing bucket", options, missing, op.ErrNoSuchBucket, []string{"load"}),
 			Entry("OptionsCORS on a configuration that does not decode, before it reads the Origin, rgw_op.cc:6179-6181 at v19.2.7",
 				options, undecodable, op.ErrUnknown, []string{"load"}),
@@ -409,7 +367,7 @@ var _ = Describe("bucket CORS ops", func() {
 
 	DescribeTable("gives a policy the bucket's tags",
 		func(ctx SpecContext, mk func() op.Op, name string) {
-			f.env.Authz = authz.New(authz.DefaultConfig(denc.Squid))
+			f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release()))
 			setCORS(ctx, appCORS())
 			f.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: fmt.Appendf(nil,
 				`{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":%q,"Resource":"arn:aws:s3:::plain","Condition":{"StringEquals":{"s3:ResourceTag/team":"a"}}}]}`,
@@ -522,45 +480,21 @@ var _ = Describe("bucket CORS ops", func() {
 	Describe("a CORS write that loses a race", func() {
 		It("is retried fifteen times, reading the bucket again before each, then answers ConcurrentModification", func(ctx SpecContext) {
 			setCORS(ctx, otherCORS())
-			buckets := &opfakes.FakeBucketStore{}
-			buckets.GetBucketStub = f.store.GetBucket
-			buckets.PutBucketAttrsReturns(op.ErrConcurrentModification)
-			f.env.Buckets = buckets
 			calls := 0
 			put := &op.PutBucketCORS{Params: func(_ context.Context, o *op.PutBucketCORS) error {
 				calls++
 				o.Config = appCORS()
 				return nil
 			}}
-			Expect(op.Run(ctx, put, f.req(http.MethodPut, "plain", ""))).To(MatchError(op.ErrConcurrentModification))
-			Expect(buckets.PutBucketAttrsCallCount()).To(Equal(16), "rgw_op.h:189-195 at v19.2.7")
-			Expect(buckets.GetBucketCallCount()).To(Equal(16), "the load, then one read before each retry")
+			f.losesEveryRace(ctx, put, f.req(http.MethodPut, "plain", ""))
 			Expect(calls).To(Equal(1), "the body is read once")
-			_, _, set, rm := buckets.PutBucketAttrsArgsForCall(15)
-			Expect(set).To(Equal(map[string][]byte{op.AttrCORS: appCORS().Encode()}), "each try sets the attr alone")
-			Expect(rm).To(BeEmpty())
-			Expect(op.Run(ctx, &op.DeleteBucketCORS{}, f.req(http.MethodDelete, "plain", ""))).To(MatchError(op.ErrConcurrentModification))
-			Expect(buckets.PutBucketAttrsCallCount()).To(Equal(32))
-			_, _, set, rm = buckets.PutBucketAttrsArgsForCall(31)
-			Expect(set).To(BeEmpty())
-			Expect(rm).To(Equal([]string{op.AttrCORS}), "each try removes the attr alone")
+			f.losesEveryRace(ctx, &op.DeleteBucketCORS{}, f.req(http.MethodDelete, "plain", ""))
+			Expect(bucket(ctx).Attrs).To(HaveKeyWithValue(op.AttrCORS, otherCORS().Encode()))
 		})
 		DescribeTable("stops without writing when the name now names another bucket",
 			func(ctx SpecContext, o op.Op) {
 				setCORS(ctx, otherCORS())
-				other := bucket(ctx)
-				other.Info.Bucket.ID = "another-instance"
-				buckets := &opfakes.FakeBucketStore{}
-				buckets.GetBucketStub = func(ctx context.Context, tenant, name string) (*op.BucketRecord, error) {
-					if buckets.GetBucketCallCount() == 1 {
-						return f.store.GetBucket(ctx, tenant, name)
-					}
-					return other, nil
-				}
-				buckets.PutBucketAttrsReturns(op.ErrConcurrentModification)
-				f.env.Buckets = buckets
-				Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", ""))).To(MatchError(op.ErrConcurrentModification))
-				Expect(buckets.PutBucketAttrsCallCount()).To(Equal(1), "radosgw writes into the bucket re-created under the name")
+				f.stopsAtAnotherBucket(ctx, o, f.req(http.MethodPut, "plain", ""))
 			},
 			Entry("PutBucketCORS, rgw_op.cc:6103-6107 at v19.2.7", &op.PutBucketCORS{Config: appCORS()}),
 			Entry("DeleteBucketCORS, rgw_op.cc:6133-6152 at v19.2.7", &op.DeleteBucketCORS{}),
@@ -597,30 +531,17 @@ var _ = Describe("bucket CORS ops", func() {
 				}
 			}
 
-			var (
-				buckets *opfakes.FakeBucketStore
-				// raced is the bucket's attrs as the write the first try lost
-				// to left them.
-				raced map[string][]byte
-			)
+			// raced is the bucket as the write the first try lost to left it.
+			var raced *op.BucketRecord
 			// race gives plain bob's WRITE_ACP grant and otherCORS, then makes
 			// the first write of the bucket lose to concurrent, another
 			// request's change of the bucket's attrs, and lets every retry
 			// through to the store.
 			race := func(ctx context.Context, concurrent map[string][]byte) {
 				GinkgoHelper()
-				f.env.Authz = authz.New(authz.DefaultConfig(denc.Squid))
+				f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release()))
 				f.setBucketAttrs(ctx, map[string][]byte{meta.AttrACL: encodedPolicy(bobCanWriteACP()), op.AttrCORS: otherCORS().Encode()})
-				buckets = &opfakes.FakeBucketStore{}
-				buckets.GetBucketStub = f.store.GetBucket
-				buckets.PutBucketAttrsStub = func(ctx context.Context, rec *op.BucketRecord, set map[string][]byte, rm []string) error {
-					if buckets.PutBucketAttrsCallCount() == 1 {
-						f.setBucketAttrs(ctx, concurrent)
-						raced = maps.Clone(bucket(ctx).Attrs)
-					}
-					return f.store.PutBucketAttrs(ctx, rec, set, rm)
-				}
-				f.env.Buckets = buckets
+				raced = f.loseBucketRace(ctx, withAttrs(concurrent))
 			}
 			put := func() op.Op { return &op.PutBucketCORS{Config: appCORS()} }
 			del := func() op.Op { return &op.DeleteBucketCORS{} }
@@ -629,7 +550,7 @@ var _ = Describe("bucket CORS ops", func() {
 				func(ctx SpecContext, mk func() op.Op, check func(attrs map[string][]byte)) {
 					race(ctx, keepGrant())
 					Expect(op.Run(ctx, mk(), asBob(http.MethodPut))).To(Succeed())
-					Expect(buckets.PutBucketAttrsCallCount()).To(Equal(2), "the first try lost, the retry wrote")
+					Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost, landed), "the first try lost, the retry wrote")
 					attrs := bucket(ctx).Attrs
 					Expect(attrs).To(HaveKeyWithValue(meta.AttrACL, keepGrant()[meta.AttrACL]),
 						"radosgw's retry merges the ACL its request loaded back, rgw_op.cc:6104-6106 at v19.2.7")
@@ -644,8 +565,8 @@ var _ = Describe("bucket CORS ops", func() {
 				func(ctx SpecContext, mk func() op.Op, revoke func() map[string][]byte) {
 					race(ctx, revoke())
 					Expect(op.Run(ctx, mk(), asBob(http.MethodPut))).To(MatchError(op.ErrAccessDenied))
-					Expect(buckets.PutBucketAttrsCallCount()).To(Equal(1), "the retry writes nothing")
-					Expect(bucket(ctx).Attrs).To(Equal(raced))
+					Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost), "the retry writes nothing")
+					Expect(bucket(ctx).Attrs).To(Equal(raced.Attrs))
 				},
 				Entry("PutBucketCORS under an ACL that drops the grant", put, revokeByACL),
 				Entry("PutBucketCORS under a policy that denies s3:PutBucketCORS alone", put, denyBobOn("s3:PutBucketCORS")),
@@ -657,7 +578,7 @@ var _ = Describe("bucket CORS ops", func() {
 				func(ctx SpecContext, mk func() op.Op) {
 					race(ctx, denyBobOn("s3:PutBucketAcl", "s3:PutBucketPolicy", "s3:PutBucketTagging", "s3:GetBucketCORS")())
 					Expect(op.Run(ctx, mk(), asBob(http.MethodPut))).To(Succeed())
-					Expect(buckets.PutBucketAttrsCallCount()).To(Equal(2))
+					Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost, landed))
 				},
 				Entry("PutBucketCORS", put),
 				Entry("DeleteBucketCORS", del),
@@ -708,11 +629,8 @@ var _ = Describe("bucket CORS ops", func() {
 			Expect(op.Run(ctx, &op.OptionsCORS{}, r)).To(MatchError(op.ErrAccessDenied), "the any-origin rule allows HEAD")
 		})
 		It("redirects a preflight of another zonegroup's bucket, from the master zonegroup for a system key too", func(ctx SpecContext) {
-			zone := &opfakes.FakeZoneInfo{}
-			zone.ZoneGroupReturns(meta.ZoneGroup{ID: "zg", IsMaster: true})
-			zone.ReleaseReturns(denc.Squid)
-			f.env.Zone = zone
 			rec := bucket(ctx)
+			Expect(f.store.ZoneGroup().IsMaster).To(BeTrue())
 			rec.Info.Zonegroup = "elsewhere"
 			Expect(f.store.PutBucketInfo(ctx, rec)).To(Succeed())
 			r := preflight("Origin", "https://app.example", "Access-Control-Request-Method", "GET")
@@ -761,7 +679,7 @@ var _ = Describe("bucket CORS ops", func() {
 		BeforeEach(func(ctx SpecContext) {
 			name, key, class, query = "plain", "", "", url.Values{}
 			f.env.Now = func() time.Time { return time.Date(2026, 10, 19, 12, 0, 0, 0, time.UTC) }
-			f.env.Authz = authz.New(authz.DefaultConfig(denc.Squid))
+			f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release()))
 			rec := bucket(ctx)
 			rec.Info.RequesterPays = true
 			Expect(f.store.PutBucketInfo(ctx, rec)).To(Succeed())
@@ -808,10 +726,6 @@ var _ = Describe("bucket CORS ops", func() {
 				http.StatusNotFound, "Origin", allowed, "Access-Control-Request-Method", "GET"),
 			Entry("on another zonegroup's bucket from the master zonegroup, where radosgw lets a system key through",
 				func(ctx context.Context) {
-					zone := &opfakes.FakeZoneInfo{}
-					zone.ZoneGroupReturns(meta.ZoneGroup{ID: "zg", IsMaster: true})
-					zone.ReleaseReturns(denc.Squid)
-					f.env.Zone = zone
 					rec := bucket(ctx)
 					rec.Info.Zonegroup = "elsewhere"
 					Expect(f.store.PutBucketInfo(ctx, rec)).To(Succeed())

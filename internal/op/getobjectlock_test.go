@@ -1,3 +1,5 @@
+//go:build integration
+
 package op_test
 
 import (
@@ -10,20 +12,22 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
+
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
 	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("GetObject's object-lock read permissions", func() {
+var _ = Describe("GetObject's object-lock read permissions", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Describe("on "+rel.String(), func() {
+		Describe("on "+rel.String(), cephtest.On(rel), func() {
 			var (
-				store  *memstore.Store
+				store  *cephsite.Store
 				env    *op.Env
 				alice  op.Identity
 				authz  *opfakes.FakeAuthorizer
@@ -38,7 +42,7 @@ var _ = Describe("GetObject's object-lock read permissions", func() {
 				Expect(store.PutBucketInfo(ctx, rec)).To(Succeed())
 			}
 			BeforeEach(func(ctx SpecContext) {
-				store = memstore.New(memstore.Config{Release: rel, Now: smallMtime})
+				store = cephsite.New(ctx, cephsite.Config{Now: smallMtime})
 				denied = map[policy.Action]error{}
 				authz = &opfakes.FakeAuthorizer{}
 				authz.VerifyObjectStub = func(_ context.Context, _ *op.Request, a policy.Action, _ acl.Permission) error {

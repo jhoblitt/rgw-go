@@ -1,3 +1,5 @@
+//go:build integration
+
 package op_test
 
 import (
@@ -17,7 +19,8 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/tags"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // indexWebsite is an index document, an error document and a routing rule,
@@ -56,9 +59,9 @@ func websiteFrame(conf meta.WebsiteConf, v uint8) []byte {
 	return e.Bytes()
 }
 
-var _ = Describe("bucket website ops", func() {
+var _ = Describe("bucket website ops", cephtest.CheckCluster, func() {
 	var f *writeFixture
-	BeforeEach(func(ctx SpecContext) { f = newWriteFixture(ctx, denc.Squid) })
+	BeforeEach(func(ctx SpecContext) { f = newWriteSite(ctx) })
 
 	bucket := func(ctx context.Context) *op.BucketRecord {
 		GinkgoHelper()
@@ -84,42 +87,22 @@ var _ = Describe("bucket website ops", func() {
 		return r
 	}
 
-	DescribeTable("is radosgw's op, authorized as its action under its op mask", storeless.Spec,
-		func(o op.Op, name string, a policy.Action, mask uint32) {
-			Expect(o.Name()).To(Equal(name))
-			Expect(o.Action()).To(Equal(a))
-			Expect(o.OpMask()).To(Equal(mask))
-		},
-		Entry("GetBucketWebsite, rgw_op.h:1057-1059 at v19.2.7", &op.GetBucketWebsite{}, "get_bucket_website", policy.S3GetBucketWebsite, op.OpTypeRead),
-		Entry("SetBucketWebsite, rgw_op.h:1076-1078 at v19.2.7", &op.SetBucketWebsite{}, "set_bucket_website", policy.S3PutBucketWebsite, op.OpTypeWrite),
-		Entry("DeleteBucketWebsite, a write, rgw_op.h:1090-1092 at v19.2.7", &op.DeleteBucketWebsite{}, "delete_bucket_website", policy.S3DeleteBucketWebsite, op.OpTypeWrite),
-	)
-
 	Describe("error order", func() {
 		var (
-			seen    []string
-			buckets *opfakes.FakeBucketStore
-			authzr  *opfakes.FakeAuthorizer
+			seen     []string
+			requests *cephtap.Tap
+			authzr   *opfakes.FakeAuthorizer
 		)
-		// Each fake records its step in seen and passes the call to the
-		// memstore, or allows it.
-		BeforeEach(func() {
+		// Each step is recorded in seen: the load and the write as Ceph is asked
+		// for them, the check as the authorizer, which allows it, is.
+		BeforeEach(func(ctx SpecContext) {
 			seen = nil
-			buckets = &opfakes.FakeBucketStore{}
-			buckets.GetBucketStub = func(ctx context.Context, tenant, name string) (*op.BucketRecord, error) {
-				seen = append(seen, "load")
-				return f.store.GetBucket(ctx, tenant, name)
-			}
-			buckets.PutBucketInfoStub = func(ctx context.Context, rec *op.BucketRecord) error {
-				seen = append(seen, "write")
-				return f.store.PutBucketInfo(ctx, rec)
-			}
 			authzr = &opfakes.FakeAuthorizer{}
 			authzr.VerifyBucketStub = func(context.Context, *op.Request, policy.Action, acl.Permission) error {
 				seen = append(seen, "verify")
 				return nil
 			}
-			f.env.Buckets, f.env.Authz = buckets, authzr
+			requests, f.env.Authz = f.recordSteps(ctx, &seen), authzr
 		})
 
 		get := func() op.Op { return &op.GetBucketWebsite{} }
@@ -147,10 +130,7 @@ var _ = Describe("bucket website ops", func() {
 			}
 		}
 		writeFails := func(*op.Request, op.Op) {
-			buckets.PutBucketInfoStub = func(context.Context, *op.BucketRecord) error {
-				seen = append(seen, "write")
-				return op.ErrInternalError
-			}
+			f.refuseBucketWrite(requests)
 		}
 
 		DescribeTable("stops at the first step that fails, in radosgw's order",
@@ -167,10 +147,10 @@ var _ = Describe("bucket website ops", func() {
 			Entry("SetBucketWebsite on a missing bucket", set, missing, op.ErrNoSuchBucket, []string{"load"}),
 			Entry("SetBucketWebsite for a refused requester, before it reads the body", set, refused, op.ErrAccessDenied, []string{"load", "verify"}),
 			Entry("SetBucketWebsite whose Params refuses the body, writing nothing", setRefusedParams, none, op.ErrMalformedXML, []string{"load", "verify", "params"}),
-			Entry("SetBucketWebsite whose write fails otherwise than by a race, retrying nothing", set, writeFails, op.ErrInternalError, []string{"load", "verify", "params", "write"}),
+			Entry("SetBucketWebsite whose write fails otherwise than by a race, retrying nothing", set, writeFails, op.ErrUnknown, []string{"load", "verify", "params", "write"}),
 			Entry("DeleteBucketWebsite on a missing bucket", del, missing, op.ErrNoSuchBucket, []string{"load"}),
 			Entry("DeleteBucketWebsite for a refused requester", del, refused, op.ErrAccessDenied, []string{"load", "verify"}),
-			Entry("DeleteBucketWebsite whose write fails otherwise than by a race", del, writeFails, op.ErrInternalError, []string{"load", "verify", "write"}),
+			Entry("DeleteBucketWebsite whose write fails otherwise than by a race", del, writeFails, op.ErrUnknown, []string{"load", "verify", "write"}),
 		)
 		DescribeTable("refuses an op mask without the op's bit before it reads the body or writes",
 			func(ctx SpecContext, mk func() op.Op) {
@@ -213,7 +193,7 @@ var _ = Describe("bucket website ops", func() {
 
 	DescribeTable("gives a policy the bucket's tags",
 		func(ctx SpecContext, mk func() op.Op, name string, untagged error) {
-			f.env.Authz = authz.New(authz.DefaultConfig(denc.Squid))
+			f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release()))
 			f.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: fmt.Appendf(nil,
 				`{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":%q,"Resource":"arn:aws:s3:::plain","Condition":{"StringEquals":{"s3:ResourceTag/team":"a"}}}]}`,
 				name)})
@@ -340,24 +320,15 @@ var _ = Describe("bucket website ops", func() {
 
 	Describe("a website write that loses a race", func() {
 		It("is retried fifteen times, reading the bucket again before each, then answers ConcurrentModification", func(ctx SpecContext) {
-			buckets := &opfakes.FakeBucketStore{}
-			buckets.GetBucketStub = f.store.GetBucket
-			buckets.PutBucketInfoReturns(op.ErrConcurrentModification)
-			f.env.Buckets = buckets
 			calls := 0
 			set := &op.SetBucketWebsite{Params: func(_ context.Context, o *op.SetBucketWebsite) error {
 				calls++
 				o.Conf = indexWebsite()
 				return nil
 			}}
-			Expect(op.Run(ctx, set, f.req(http.MethodPut, "plain", ""))).To(MatchError(op.ErrConcurrentModification))
-			Expect(buckets.PutBucketInfoCallCount()).To(Equal(16), "rgw_op.h:189-195 at v19.2.7")
-			Expect(buckets.GetBucketCallCount()).To(Equal(16), "the load, then one read before each retry")
+			f.losesEveryRace(ctx, set, f.req(http.MethodPut, "plain", ""))
 			Expect(calls).To(Equal(1), "the body is read once")
-			_, last := buckets.PutBucketInfoArgsForCall(15)
-			Expect(last.Info.Website).To(Equal(new(indexWebsite())))
-			Expect(op.Run(ctx, &op.DeleteBucketWebsite{}, f.req(http.MethodDelete, "plain", ""))).To(MatchError(op.ErrConcurrentModification))
-			Expect(buckets.PutBucketInfoCallCount()).To(Equal(32))
+			f.losesEveryRace(ctx, &op.DeleteBucketWebsite{}, f.req(http.MethodDelete, "plain", ""))
 		})
 
 		Describe("to another write of the bucket", func() {
@@ -368,50 +339,34 @@ var _ = Describe("bucket website ops", func() {
 				p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Bob", Permission: acl.PermWriteACP})
 				return encodedPolicy(p)
 			}
-			revokeByACL := func(ctx context.Context) {
-				f.setBucketAttrs(ctx, map[string][]byte{meta.AttrACL: f.aliceACL})
-			}
-			denyBobOn := func(actions ...string) func(ctx context.Context) {
-				return func(ctx context.Context) {
+			revokeByACL := func(rec *op.BucketRecord) { rec.Attrs[meta.AttrACL] = f.aliceACL }
+			denyBobOn := func(actions ...string) func(rec *op.BucketRecord) {
+				return func(rec *op.BucketRecord) {
 					names, err := json.Marshal(actions)
 					Expect(err).NotTo(HaveOccurred())
-					f.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: fmt.Appendf(nil,
+					rec.Attrs[op.AttrIAMPolicy] = fmt.Appendf(nil,
 						`{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":{"AWS":["arn:aws:iam:::user/bob"]},"Action":%s,"Resource":"arn:aws:s3:::plain"}]}`,
-						names)})
+						names)
 				}
 			}
 			// tagAndVersion is another request's change of both the attrs and
 			// the instance: a tag set and the versioning flag.
-			tagAndVersion := func(ctx context.Context) {
-				f.setBucketAttrs(ctx, map[string][]byte{tags.Attr: teamTag()})
-				f.setBucketFlags(ctx, meta.BucketVersioned)
+			tagAndVersion := func(rec *op.BucketRecord) {
+				rec.Attrs[tags.Attr] = teamTag()
+				rec.Info.Flags |= meta.BucketVersioned
 			}
 
-			var (
-				buckets *opfakes.FakeBucketStore
-				// raced is the bucket as the write the first try lost to
-				// left it.
-				raced *op.BucketRecord
-			)
+			// raced is the bucket as the write the first try lost to left it.
+			var raced *op.BucketRecord
 			// race gives plain a website and bob WRITE_ACP, then makes the
-			// first instance write lose to concurrent, another request's
-			// change of the bucket, and lets every retry through to the
-			// store.
-			race := func(ctx context.Context, concurrent func(ctx context.Context)) {
+			// first instance write lose to concurrent, another gateway's
+			// change of the bucket, and lets every retry through.
+			race := func(ctx context.Context, concurrent func(rec *op.BucketRecord)) {
 				GinkgoHelper()
-				f.env.Authz = authz.New(authz.DefaultConfig(denc.Squid))
+				f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release()))
 				f.setBucketAttrs(ctx, map[string][]byte{meta.AttrACL: bobCanWriteACP()})
 				setWebsite(ctx, new(redirectWebsite()))
-				buckets = &opfakes.FakeBucketStore{}
-				buckets.GetBucketStub = f.store.GetBucket
-				buckets.PutBucketInfoStub = func(ctx context.Context, rec *op.BucketRecord) error {
-					if buckets.PutBucketInfoCallCount() == 1 {
-						concurrent(ctx)
-						raced = bucket(ctx)
-					}
-					return f.store.PutBucketInfo(ctx, rec)
-				}
-				f.env.Buckets = buckets
+				raced = f.loseBucketRace(ctx, concurrent)
 			}
 			set := func() op.Op { return &op.SetBucketWebsite{Conf: indexWebsite()} }
 			del := func() op.Op { return &op.DeleteBucketWebsite{} }
@@ -420,7 +375,7 @@ var _ = Describe("bucket website ops", func() {
 				func(ctx SpecContext, mk func() op.Op, want *meta.WebsiteConf) {
 					race(ctx, tagAndVersion)
 					Expect(op.Run(ctx, mk(), f.req(http.MethodPut, "plain", ""))).To(Succeed())
-					Expect(buckets.PutBucketInfoCallCount()).To(Equal(2), "the first try lost, the retry wrote")
+					Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost, landed), "the first try lost, the retry wrote")
 					rec := bucket(ctx)
 					Expect(rec.Info.Website).To(Equal(want))
 					Expect(rec.Attrs).To(HaveKeyWithValue(tags.Attr, teamTag()), "put_info writes the attrs try_refresh_info read, rgw_sal_rados.cc:753-757 and :780-783 at v19.2.7")
@@ -430,10 +385,10 @@ var _ = Describe("bucket website ops", func() {
 				Entry("DeleteBucketWebsite", del, (*meta.WebsiteConf)(nil)),
 			)
 			DescribeTable("refuses the retry once the write it lost to revoked the requester's permission, leaving that write's bucket",
-				func(ctx SpecContext, mk func() op.Op, revoke func(ctx context.Context)) {
+				func(ctx SpecContext, mk func() op.Op, revoke func(rec *op.BucketRecord)) {
 					race(ctx, revoke)
 					Expect(op.Run(ctx, mk(), asBob(http.MethodPut))).To(MatchError(op.ErrAccessDenied))
-					Expect(buckets.PutBucketInfoCallCount()).To(Equal(1), "the retry writes nothing")
+					Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost), "the retry writes nothing")
 					Expect(bucket(ctx)).To(Equal(raced))
 				},
 				Entry("SetBucketWebsite under an ACL that drops the grant", set, revokeByACL),
@@ -445,7 +400,7 @@ var _ = Describe("bucket website ops", func() {
 				func(ctx SpecContext, mk func() op.Op, want *meta.WebsiteConf) {
 					race(ctx, denyBobOn("s3:PutBucketAcl", "s3:PutBucketPolicy", "s3:PutBucketTagging", "s3:GetBucketWebsite"))
 					Expect(op.Run(ctx, mk(), asBob(http.MethodPut))).To(Succeed())
-					Expect(buckets.PutBucketInfoCallCount()).To(Equal(2))
+					Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost, landed))
 					Expect(bucket(ctx).Info.Website).To(Equal(want))
 				},
 				Entry("SetBucketWebsite", set, new(indexWebsite())),
@@ -456,7 +411,7 @@ var _ = Describe("bucket website ops", func() {
 				r := asBob(http.MethodPut)
 				r.Identity.Admin = true
 				Expect(op.Run(ctx, set(), r)).To(Succeed())
-				Expect(buckets.PutBucketInfoCallCount()).To(Equal(2))
+				Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost, landed))
 				Expect(bucket(ctx).Info.Website).To(Equal(new(indexWebsite())))
 			})
 		})

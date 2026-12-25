@@ -1,3 +1,5 @@
+//go:build integration
+
 package op_test
 
 import (
@@ -8,89 +10,12 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
 	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/policy"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
-
-var _ = Describe("admin ops", func() {
-	const fsid = "75d1938b-2949-4933-8386-fb2d1449ff03"
-	var (
-		store *memstore.Store
-		env   *op.Env
-	)
-	BeforeEach(func() {
-		store, env = nil, &op.Env{Metrics: op.NopMetrics{}, ClusterID: fsid}
-		if !storeless.Current() {
-			store = memstore.New(memstore.Config{Params: meta.ZoneParams{Name: "z1"}})
-			env.Zone, env.Usage = store, store
-		}
-	})
-	withCaps := func(caps meta.Caps) op.Identity {
-		u := meta.NewUserInfo()
-		u.UserID = meta.UserID{ID: "admin"}
-		u.Caps = caps
-		return op.Identity{User: &u, Owner: meta.UserOwner(u.UserID), OpMask: op.OpTypeAll, Caps: caps}
-	}
-	It("checks the info cap and returns the fsid", storeless.Spec, func(ctx SpecContext) {
-		o := op.NewGetInfo()
-		r := &op.Request{Env: env, Identity: withCaps(meta.Caps{"info": meta.CapRead})}
-		Expect(op.Run(ctx, o, r)).To(Succeed())
-		Expect(o.ClusterID).To(Equal(fsid))
-	})
-	It("denies a missing cap and an anonymous identity", storeless.Spec, func(ctx SpecContext) {
-		Expect(op.Run(ctx, &op.GetInfo{}, &op.Request{Env: env, Identity: withCaps(meta.Caps{"info": meta.CapWrite})})).To(MatchError(op.ErrAccessDenied))
-		Expect(op.Run(ctx, &op.GetInfo{}, &op.Request{Env: env, Identity: op.Anonymous()})).To(MatchError(op.ErrAccessDenied))
-	})
-	It("lets an admin identity through without caps, as rgw_process_authenticated does", storeless.Spec, func(ctx SpecContext) {
-		id := withCaps(nil)
-		id.Admin = true
-		o := &op.GetInfo{}
-		Expect(op.Run(ctx, o, &op.Request{Env: env, Identity: id})).To(Succeed())
-		Expect(o.ClusterID).To(Equal(fsid))
-	})
-	It("passes the op-mask check with a zero mask", storeless.Spec, func(ctx SpecContext) {
-		id := withCaps(meta.Caps{"info": meta.CapRead})
-		id.OpMask = 0
-		Expect(op.Run(ctx, &op.GetInfo{}, &op.Request{Env: env, Identity: id})).To(Succeed())
-	})
-	It("reads the zone params under zone=read", func(ctx SpecContext) {
-		o := op.NewGetZoneConfig()
-		r := &op.Request{Env: env, Identity: withCaps(meta.Caps{"zone": meta.CapAll})}
-		Expect(op.Run(ctx, o, r)).To(Succeed())
-		Expect(o.Params.Name).To(Equal("z1"))
-		Expect(op.Run(ctx, op.NewGetZoneConfig(), &op.Request{Env: env, Identity: withCaps(meta.Caps{"info": meta.CapRead})})).To(MatchError(op.ErrAccessDenied))
-	})
-	It("names itself and asks for no action and no op-mask bit", storeless.Spec, func() {
-		Expect((&op.GetInfo{}).Name()).To(Equal("get_info"))
-		Expect((&op.GetZoneConfig{}).Name()).To(Equal("get_zone_config"))
-		Expect((&op.GetInfo{}).Action()).To(Equal(policy.ActionNone))
-		Expect((&op.GetInfo{}).OpMask()).To(BeZero())
-	})
-	It("logs no usage: radosgw registers the admin API without set_logging", func(ctx SpecContext) {
-		r := &op.Request{Env: env, Identity: withCaps(meta.Caps{"info": meta.CapRead, "zone": meta.CapRead})}
-		Expect(op.Run(ctx, &op.GetInfo{}, r)).To(Succeed())
-		Expect(op.Run(ctx, &op.GetZoneConfig{}, r)).To(Succeed())
-		Expect(store.Usage()).To(BeEmpty())
-	})
-})
-
-// racingUsers runs race after each user it reads, as another writer that
-// changes the user between the op's read and its write.
-type racingUsers struct {
-	op.UserStore
-	race func(ctx context.Context)
-}
-
-func (u racingUsers) GetUser(ctx context.Context, id meta.UserID) (*op.UserRecord, error) {
-	rec, err := u.UserStore.GetUser(ctx, id)
-	if err == nil && u.race != nil {
-		u.race(ctx)
-	}
-	return rec, err
-}
 
 // optsUsers records the options of each user write.
 type optsUsers struct {
@@ -103,23 +28,40 @@ func (u optsUsers) PutUser(ctx context.Context, rec *op.UserRecord, opts op.PutU
 	return u.UserStore.PutUser(ctx, rec, opts)
 }
 
-// racingBuckets is racingUsers for the bucket a ratelimit op reads.
-type racingBuckets struct {
-	op.BucketStore
-	race func(ctx context.Context)
-}
-
-func (b racingBuckets) GetBucket(ctx context.Context, tenant, name string) (*op.BucketRecord, error) {
-	rec, err := b.BucketStore.GetBucket(ctx, tenant, name)
-	if err == nil && b.race != nil {
-		b.race(ctx)
-	}
-	return rec, err
-}
-
-var _ = Describe("admin realm, period and ratelimit ops", func() {
+var _ = Describe("admin ops", cephtest.CheckCluster, func() {
+	const fsid = "75d1938b-2949-4933-8386-fb2d1449ff03"
 	var (
-		store    *memstore.Store
+		store *cephsite.Store
+		env   *op.Env
+	)
+	BeforeEach(func(ctx SpecContext) {
+		store = cephsite.New(ctx, cephsite.Config{Params: meta.ZoneParams{Name: "z1"}})
+		env = &op.Env{Metrics: op.NopMetrics{}, ClusterID: fsid, Zone: store, Usage: store}
+	})
+	withCaps := func(caps meta.Caps) op.Identity {
+		u := meta.NewUserInfo()
+		u.UserID = meta.UserID{ID: "admin"}
+		u.Caps = caps
+		return op.Identity{User: &u, Owner: meta.UserOwner(u.UserID), OpMask: op.OpTypeAll, Caps: caps}
+	}
+	It("reads the zone params under zone=read", func(ctx SpecContext) {
+		o := op.NewGetZoneConfig()
+		r := &op.Request{Env: env, Identity: withCaps(meta.Caps{"zone": meta.CapAll})}
+		Expect(op.Run(ctx, o, r)).To(Succeed())
+		Expect(o.Params.Name).To(Equal("z1"))
+		Expect(op.Run(ctx, op.NewGetZoneConfig(), &op.Request{Env: env, Identity: withCaps(meta.Caps{"info": meta.CapRead})})).To(MatchError(op.ErrAccessDenied))
+	})
+	It("logs no usage: radosgw registers the admin API without set_logging", func(ctx SpecContext) {
+		r := &op.Request{Env: env, Identity: withCaps(meta.Caps{"info": meta.CapRead, "zone": meta.CapRead})}
+		Expect(op.Run(ctx, &op.GetInfo{}, r)).To(Succeed())
+		Expect(op.Run(ctx, &op.GetZoneConfig{}, r)).To(Succeed())
+		Expect(store.Usage()).To(BeEmpty())
+	})
+})
+
+var _ = Describe("admin realm, period and ratelimit ops", cephtest.CheckCluster, func() {
+	var (
+		store    *cephsite.Store
 		env      *op.Env
 		realm    meta.Realm
 		zoneRead meta.Caps
@@ -130,15 +72,11 @@ var _ = Describe("admin realm, period and ratelimit ops", func() {
 		zoneRead = meta.Caps{"zone": meta.CapRead}
 		rlAll = meta.Caps{"ratelimit": meta.CapAll}
 		yes = true
-		if storeless.Current() {
-			store, env = nil, &op.Env{Metrics: op.NopMetrics{}}
-			return
-		}
 		realm = meta.Realm{ID: "R", Name: "r1", CurrentPeriod: "P", Epoch: 2}
 		period := meta.NewPeriod()
-		period.ID, period.Epoch, period.RealmID = "P", 2, "R"
-		store = memstore.New(memstore.Config{Params: meta.ZoneParams{Name: "z1"}, Realm: realm, Period: period})
-		period.Epoch = 1
+		period.ID, period.Epoch, period.RealmID = "P", 1, "R"
+		store = cephsite.New(ctx, cephsite.Config{Params: meta.ZoneParams{Name: "z1"}, Realm: realm, Period: period})
+		period.Epoch = 2
 		store.AddPeriod(period)
 		info := meta.NewUserInfo()
 		info.UserID = meta.UserID{Tenant: "t", ID: "alice"}
@@ -196,42 +134,9 @@ var _ = Describe("admin realm, period and ratelimit ops", func() {
 			Expect(runAs(ctx, &op.GetRealm{RealmName: "nosuch"}, zoneRead)).To(MatchError(op.ErrNoSuchKey))
 			Expect(runAs(ctx, &op.GetPeriod{PeriodID: "P", Epoch: 9}, zoneRead)).To(MatchError(op.ErrNoSuchKey))
 		})
-		DescribeTable("refuse a caller without zone=read before reading anything", storeless.Spec,
-			func(ctx SpecContext, caps meta.Caps) {
-				g := &op.GetRealm{}
-				Expect(runAs(ctx, g, caps)).To(MatchError(op.ErrAccessDenied))
-				Expect(g.Result).To(BeZero())
-				l := &op.ListRealms{}
-				Expect(runAs(ctx, l, caps)).To(MatchError(op.ErrAccessDenied))
-				Expect(l.Names).To(BeNil())
-				p := &op.GetPeriod{}
-				Expect(runAs(ctx, p, caps)).To(MatchError(op.ErrAccessDenied))
-				Expect(p.Result.ID).To(BeEmpty())
-			},
-			Entry("no caps", meta.Caps(nil)),
-			Entry("zone=write", meta.Caps{"zone": meta.CapWrite}),
-			Entry("another type", meta.Caps{"users": meta.CapAll, "ratelimit": meta.CapAll}),
-		)
-		It("name themselves as radosgw does", storeless.Spec, func() {
-			Expect((&op.GetRealm{}).Name()).To(Equal("get_realm"))
-			Expect((&op.ListRealms{}).Name()).To(Equal("list_realms"))
-			Expect((&op.GetPeriod{}).Name()).To(Equal("get_period"))
-			Expect((&op.GetRateLimit{}).Name()).To(Equal("get_ratelimit_info"))
-			Expect((&op.SetRateLimit{}).Name()).To(Equal("put_ratelimit_info"))
-		})
 	})
 
 	Describe("ratelimit", func() {
-		DescribeTable("refuses a request naming no scope it serves with InvalidArgument", storeless.Spec,
-			func(ctx SpecContext, o *op.GetRateLimit) {
-				Expect(runAs(ctx, o, rlAll)).To(MatchError(op.ErrInvalidArgument))
-			},
-			Entry("no scope", &op.GetRateLimit{UID: "t$alice", Bucket: "b"}),
-			Entry("bucket scope without a bucket", &op.GetRateLimit{Scope: "bucket", UID: "t$alice"}),
-			Entry("user scope without a uid", &op.GetRateLimit{Scope: "user", Bucket: "b"}),
-			Entry("anon scope, which only the global config has", &op.GetRateLimit{Scope: "anon"}),
-			Entry("an unknown scope", &op.GetRateLimit{Scope: "group", UID: "t$alice"}),
-		)
 		It("reads the global config whatever the scope, the zero config when there is none", func(ctx SpecContext) {
 			o := &op.GetRateLimit{Scope: "bucket", Bucket: "b", Tenant: "t", Global: true}
 			Expect(runAs(ctx, o, rlAll)).To(Succeed())
@@ -281,13 +186,6 @@ var _ = Describe("admin realm, period and ratelimit ops", func() {
 			_, err := store.GetPeriodConfig(ctx, "R")
 			Expect(err).To(MatchError(op.ErrNotFound))
 		})
-		DescribeTable("refuses a set that configures nothing with InvalidArgument, writing nothing", storeless.Spec,
-			func(ctx SpecContext, o *op.SetRateLimit) {
-				Expect(runAs(ctx, o, rlAll)).To(MatchError(op.ErrInvalidArgument))
-			},
-			Entry("no limit and no enabled", &op.SetRateLimit{Scope: "user", UID: "t$alice"}),
-			Entry("negative limits alone, which radosgw ignores", &op.SetRateLimit{Scope: "user", UID: "t$alice", MaxReadOps: ptr(-1), MaxWriteOps: ptr(-5)}),
-		)
 		It("answers NoSuchKey, radosgw's -ENOENT, for a missing user or bucket", func(ctx SpecContext) {
 			Expect(runAs(ctx, &op.GetRateLimit{Scope: "user", UID: "nosuch"}, rlAll)).To(MatchError(op.ErrNoSuchKey))
 			Expect(runAs(ctx, &op.GetRateLimit{Scope: "bucket", Bucket: "nosuch"}, rlAll)).To(MatchError(op.ErrNoSuchKey))
@@ -331,17 +229,12 @@ var _ = Describe("admin realm, period and ratelimit ops", func() {
 			Expect(writes[0].IfVersion).NotTo(BeNil())
 		})
 		It("loses a race with another user write as radosgw's versioned write does, keeping that write", func(ctx SpecContext) {
-			raced := false
-			env.Users = racingUsers{UserStore: store, race: func(ctx context.Context) {
-				if raced {
-					return
-				}
-				raced = true
+			store.Site.On(cephtap.Writes, store.Site.At(store.User(meta.UserID{Tenant: "t", ID: "alice"}))).Before(func(ctx context.Context, _ cephtap.Op) {
 				rec, err := store.GetUser(ctx, meta.UserID{Tenant: "t", ID: "alice"})
 				Expect(err).NotTo(HaveOccurred())
 				rec.Info.DisplayName = "raced"
 				Expect(store.PutUser(ctx, rec, op.PutUserOptions{IfVersion: &rec.Version})).To(Succeed())
-			}}
+			}).Send()
 			Expect(runAs(ctx, &op.SetRateLimit{Scope: "user", UID: "t$alice", Enabled: &yes}, rlAll)).To(MatchError(op.ErrConcurrentModification))
 			rec, err := store.GetUser(ctx, meta.UserID{Tenant: "t", ID: "alice"})
 			Expect(err).NotTo(HaveOccurred())
@@ -349,36 +242,18 @@ var _ = Describe("admin realm, period and ratelimit ops", func() {
 			Expect(rec.Attrs).NotTo(HaveKey(meta.AttrRateLimit))
 		})
 		It("loses a race with another bucket write as radosgw's versioned write does, keeping that write", func(ctx SpecContext) {
-			raced := false
-			env.Buckets = racingBuckets{BucketStore: store, race: func(ctx context.Context) {
-				if raced {
-					return
-				}
-				raced = true
-				rec, err := store.GetBucket(ctx, "t", "b")
-				Expect(err).NotTo(HaveOccurred())
+			b, err := store.GetBucket(ctx, "t", "b")
+			Expect(err).NotTo(HaveOccurred())
+			store.Site.On(cephtap.Writes, store.Site.At(store.Instance(b.Info.Bucket))).Before(func(ctx context.Context, _ cephtap.Op) {
+				rec, rerr := store.GetBucket(ctx, "t", "b")
+				Expect(rerr).NotTo(HaveOccurred())
 				Expect(store.PutBucketAttrs(ctx, rec, map[string][]byte{"user.rgw.raced": []byte("x")}, nil)).To(Succeed())
-			}}
+			}).Send()
 			Expect(runAs(ctx, &op.SetRateLimit{Scope: "bucket", Bucket: "b", Tenant: "t", Enabled: &yes}, rlAll)).To(MatchError(op.ErrConcurrentModification))
 			rec, err := store.GetBucket(ctx, "t", "b")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(rec.Attrs).To(HaveKeyWithValue("user.rgw.raced", []byte("x")))
 			Expect(rec.Attrs).NotTo(HaveKey(meta.AttrRateLimit))
 		})
-		DescribeTable("refuses a caller without radosgw's cap before reading or writing anything", storeless.Spec,
-			func(ctx SpecContext, caps meta.Caps, set bool) {
-				var o op.Op = &op.GetRateLimit{Scope: "user", UID: "t$alice"}
-				if set {
-					o = &op.SetRateLimit{Scope: "user", UID: "t$alice", Enabled: &yes}
-				}
-				Expect(runAs(ctx, o, caps)).To(MatchError(op.ErrAccessDenied))
-			},
-			Entry("get without caps", meta.Caps(nil), false),
-			Entry("get with ratelimit=write", meta.Caps{"ratelimit": meta.CapWrite}, false),
-			Entry("get with another type", meta.Caps{"users": meta.CapAll, "zone": meta.CapAll}, false),
-			Entry("set without caps", meta.Caps(nil), true),
-			Entry("set with ratelimit=read", meta.Caps{"ratelimit": meta.CapRead}, true),
-			Entry("set with another type", meta.Caps{"users": meta.CapAll, "buckets": meta.CapAll}, true),
-		)
 	})
 })

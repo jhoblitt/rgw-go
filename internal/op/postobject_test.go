@@ -31,6 +31,11 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
+// errReader fails its first Read with err.
+type errReader struct{ err error }
+
+func (r errReader) Read([]byte) (int, error) { return 0, r.err }
+
 // postExpires is the expiration of the specs' policies, and postNow the time
 // they are checked at.
 const postExpires = "2030-01-01T00:00:00Z"

@@ -7,18 +7,16 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 )
 
-// lender is a memstore whose PrefetchObject lends: every state it returns
-// carries a HeadRelease and a HeadForget that share one guard, as the
-// driver's do for a buffer of its free list, and count the one that acts. A
-// read notes how many releases had run when it began, which is what the op
-// must still hold while the store reads the head.
+// lender is a store of objects that counts what becomes of the heads it lends:
+// it passes the HeadRelease and the HeadForget of a state on to the store, and
+// counts the one that acts. A read notes how many releases had run when it
+// began, which is what the op must still hold while the store reads the head.
 type lender struct {
-	*memstore.Store
+	op.ObjectStore
 
 	mu         sync.Mutex
 	prefetched []*op.ObjectState
@@ -27,16 +25,24 @@ type lender struct {
 	reads      atomic.Int32
 	// releasedAtRead is the releases that had run when the last read began.
 	releasedAtRead atomic.Int32
+	// releasedAtCopy is the releases that had run when the last copy ended.
+	copies, releasedAtCopy atomic.Int32
 }
 
-func newLender(s *memstore.Store) *lender { return &lender{Store: s} }
-
 func (l *lender) PrefetchObject(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error) {
-	st, err := l.Store.PrefetchObject(ctx, rec, key)
+	st, err := l.ObjectStore.PrefetchObject(ctx, rec, key)
 	if st != nil {
 		var once sync.Once
-		st.HeadRelease = func() { once.Do(func() { l.released.Add(1) }) }
-		st.HeadForget = func() { once.Do(func() { l.forgotten.Add(1) }) }
+		release, forget := st.HeadRelease, st.HeadForget
+		counted := func(n *atomic.Int32, next func()) func() {
+			return func() {
+				once.Do(func() { n.Add(1) })
+				if next != nil {
+					next()
+				}
+			}
+		}
+		st.HeadRelease, st.HeadForget = counted(&l.released, release), counted(&l.forgotten, forget)
 		l.mu.Lock()
 		l.prefetched = append(l.prefetched, st)
 		l.mu.Unlock()
@@ -47,7 +53,13 @@ func (l *lender) PrefetchObject(ctx context.Context, rec *op.BucketRecord, key m
 func (l *lender) ReadObject(ctx context.Context, st *op.ObjectState, rng op.ByteRange, sink io.Writer) error {
 	l.reads.Add(1)
 	l.releasedAtRead.Store(l.released.Load())
-	return l.Store.ReadObject(ctx, st, rng, sink)
+	return l.ObjectStore.ReadObject(ctx, st, rng, sink)
+}
+
+func (l *lender) CopyObject(ctx context.Context, src *op.ObjectState, dst *op.BucketRecord, key meta.ObjKey, p op.CopyParams) (*op.PutResult, error) {
+	l.copies.Add(1)
+	defer func() { l.releasedAtCopy.Store(l.released.Load()) }()
+	return l.ObjectStore.CopyObject(ctx, src, dst, key, p)
 }
 
 // lent is the states PrefetchObject has returned.

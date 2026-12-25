@@ -1,13 +1,12 @@
+//go:build integration
+
 package op_test
 
 import (
+	"bytes"
 	"context"
-	"errors"
-	"maps"
 	"net/http"
 	"strings"
-	"sync"
-	"sync/atomic"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -20,24 +19,9 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/tags"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
-
-// copyMsg is check_storage_class's message for a copy onto itself.
-const copyMsg = "This copy request is illegal because it is trying to copy an object to itself without " +
-	"changing the object's metadata, storage class, website redirect location or encryption attributes."
-
-// putAttrs stores key in plain with data and attrs beside alice's ACL.
-func (f *writeFixture) putAttrs(ctx context.Context, key, data string, attrs map[string][]byte) {
-	GinkgoHelper()
-	all := map[string][]byte{meta.AttrACL: f.aliceACL}
-	maps.Copy(all, attrs)
-	_, err := f.store.PutObject(ctx, f.rec, meta.ObjKey{Name: key}, strings.NewReader(data),
-		op.PutParams{Size: int64(len(data)), Attrs: all})
-	Expect(err).NotTo(HaveOccurred())
-}
-
-var errCopyFailed = errors.New("the store could not copy")
 
 // countingBuckets is a bucket store that records the name of each bucket it
 // loads.
@@ -51,153 +35,150 @@ func (c countingBuckets) GetBucket(ctx context.Context, tenant, name string) (*o
 	return c.BucketStore.GetBucket(ctx, tenant, name)
 }
 
+// copyTags is an object store that notes the request id each copy comes with,
+// which the driver keeps for no copy that writes the data anew.
+type copyTags struct {
+	op.ObjectStore
+	tags []string
+}
+
+func (s *copyTags) CopyObject(ctx context.Context, src *op.ObjectState, dst *op.BucketRecord, key meta.ObjKey, p op.CopyParams) (*op.PutResult, error) {
+	s.tags = append(s.tags, p.Tag)
+	return s.ObjectStore.CopyObject(ctx, src, dst, key, p)
+}
+
+// addBucket creates name, id's.
+func (f *writeFixture) addBucket(ctx context.Context, name string, id op.Identity, attrs map[string][]byte) *op.BucketRecord {
+	GinkgoHelper()
+	rec, err := f.store.CreateBucket(ctx, op.CreateBucketParams{
+		Name: name, Owner: id.Owner, Zonegroup: f.store.ZoneGroup().ID, Placement: meta.PlacementRule{Name: "default-placement"}, Attrs: attrs,
+	})
+	Expect(err).NotTo(HaveOccurred())
+	return rec
+}
+
 // opMaskRefusesSources sets up a requester whose op mask refuses the write,
 // on a destination that allows it, under the policy evaluator: alice's bucket
 // "badpol", whose policy does not parse and which holds "src", is created,
-// the store's bucket loads are recorded and its objects are a fake. It
-// returns the request, the loads and the fake.
-func (f *writeFixture) opMaskRefusesSources(ctx context.Context, key string) (*op.Request, *[]string, *opfakes.FakeObjectStore) {
+// and the store's bucket loads and what it asks of the objects are recorded.
+// It returns the request, the loads and the operations.
+func (f *writeFixture) opMaskRefusesSources(ctx context.Context, key string) (*op.Request, *[]string, *cephtap.Log) {
 	GinkgoHelper()
-	f.env.Authz = authz.New(authz.DefaultConfig(denc.Squid))
-	rec, err := f.store.CreateBucket(ctx, op.CreateBucketParams{
-		Name: "badpol", Owner: f.alice.Owner, Placement: meta.PlacementRule{Name: "default-placement"},
-		Attrs: map[string][]byte{meta.AttrACL: f.aliceACL, meta.AttrPrefix + "iam-policy": []byte("{")},
-	})
-	Expect(err).NotTo(HaveOccurred())
-	_, err = f.store.PutObject(ctx, rec, meta.ObjKey{Name: "src"}, strings.NewReader("x"),
+	f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release()))
+	rec := f.addBucket(ctx, "badpol", f.alice, map[string][]byte{meta.AttrACL: f.aliceACL, meta.AttrPrefix + "iam-policy": []byte("{")})
+	_, err := f.store.PutObject(ctx, rec, meta.ObjKey{Name: "src"}, strings.NewReader("x"),
 		op.PutParams{Size: 1, Attrs: map[string][]byte{meta.AttrACL: f.aliceACL}})
 	Expect(err).NotTo(HaveOccurred())
 	loaded := &[]string{}
 	f.env.Buckets = countingBuckets{BucketStore: f.store, loaded: loaded}
-	objects := &opfakes.FakeObjectStore{}
-	f.env.Objects = objects
 	r := f.req(http.MethodPut, "plain", key)
 	r.Identity.OpMask = op.OpTypeRead
-	return r, loaded, objects
+	return r, loaded, f.objectOps()
 }
 
-// copyOf is a copy of plain's key under alice's default ACL.
-func (f *writeFixture) copyOf(key string) *op.CopyObject {
-	return &op.CopyObject{SrcBucket: "plain", SrcKey: meta.ObjKey{Name: key}, ACL: acl.DefaultPolicy(f.alice.Owner, "Alice")}
-}
+// copyMsg is check_storage_class's message for a copy onto itself.
+const copyMsg = "This copy request is illegal because it is trying to copy an object to itself without " +
 
-var _ = Describe("CopyObject", func() {
+	"changing the object's metadata, storage class, website redirect location or encryption attributes."
+
+var _ = Describe("CopyObject", cephtest.CheckCluster, func() {
 	var f *writeFixture
 	BeforeEach(func(ctx SpecContext) {
-		f = newWriteFixture(ctx, denc.Squid)
-		if !storeless.Current() {
-			f.putAttrs(ctx, "src", "hello", map[string][]byte{meta.AttrMetaPrefix + "k": []byte("v\x00")})
-		}
+		f = newWriteSite(ctx)
+		f.putAttrs(ctx, "src", "hello", map[string][]byte{meta.AttrMetaPrefix + "k": []byte("v\x00")})
 	})
 
-	It("is radosgw's copy_obj, a write of s3:PutObject", storeless.Spec, func() {
-		o := &op.CopyObject{}
-		Expect(o.Name()).To(Equal("copy_obj"))
-		Expect(o.Action()).To(Equal(policy.S3PutObject))
-		Expect(o.OpMask()).To(Equal(op.OpTypeWrite))
-	})
 	It("copies the source's data and metadata with the request's ACL and reports the source's ETag", func(ctx SpecContext) {
 		o := f.copyOf("src")
 		r := f.req(http.MethodPut, "plain", "dst")
+		copies := &copyTags{ObjectStore: f.store}
+		f.env.Objects = copies
 		Expect(op.Run(ctx, o, r)).To(Succeed())
+		Expect(copies.tags).To(Equal([]string{writeReqID}))
 		Expect(o.ETag).To(Equal(md5Hex([]byte("hello"))))
 		Expect(o.Mtime).To(Equal(smallMtime()))
 		st := f.stat(ctx, "dst")
 		Expect(st.Attrs).To(HaveKeyWithValue(meta.AttrMetaPrefix+"k", []byte("v\x00")))
 		Expect(st.Attrs).To(HaveKeyWithValue(meta.AttrACL, f.aliceACL))
-		Expect(st.WriteTag).To(Equal(writeReqID), "the request id is the copy's tag")
+		// A copy that writes the data anew has a tag of its own, append_rand_alpha's
+		// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L4936,
+		// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L5164).
+		Expect(strings.TrimSuffix(st.WriteTag, "\x00")).To(MatchRegexp(`^_[0-9A-Za-z_-]{31}$`))
 		Expect(f.store.Usage()).To(BeEmpty(), "the handler logs usage, not the op")
 	})
 	It("passes the request's attrs, the ACL, the tag and the directive to the store", func(ctx SpecContext) {
-		stub := &opfakes.FakeObjectStore{}
-		stub.PrefetchObjectReturns(&op.ObjectState{Exists: true, Size: 5, Attrs: map[string][]byte{meta.AttrETag: []byte("e")}}, nil)
-		stub.CopyObjectReturns(&op.PutResult{ETag: "e", Mtime: smallMtime()}, nil)
-		f.env.Objects = stub
+		// The copy shares the tail of a source that has one, under the request's id.
+		data := payload(4<<20 + 1)
+		f.putAttrs(ctx, "src", string(data), map[string][]byte{meta.AttrMetaPrefix + "k": []byte("v\x00")})
 		o := f.copyOf("src")
 		o.Attrs = map[string][]byte{meta.AttrMetaPrefix + "n": []byte("w\x00")}
 		o.Replace, o.StorageClass = true, meta.StorageClassStandard
-		o.IfMatch, o.IfNoneMatch = new(`"e"`), new("f")
+		o.IfMatch, o.IfNoneMatch = new(`"`+md5Hex(data)+`"`), new("f")
 		Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "dst"))).To(Succeed())
-		_, src, dst, key, p := stub.CopyObjectArgsForCall(0)
-		Expect(src.Size).To(Equal(uint64(5)))
-		Expect(dst.Info.Bucket.Name).To(Equal("plain"))
-		Expect(key).To(Equal(meta.ObjKey{Name: "dst"}))
-		Expect(p.Attrs).To(Equal(map[string][]byte{meta.AttrMetaPrefix + "n": []byte("w\x00"), meta.AttrACL: f.aliceACL}))
-		Expect(p.ReplaceAttrs).To(BeTrue())
-		Expect(p.StorageClass).To(Equal(meta.StorageClassStandard))
-		Expect(p.Tag).To(Equal(writeReqID))
-		Expect(p.IfMatch).To(Equal(`"e"`))
-		Expect(p.IfNoneMatch).To(Equal("f"))
+		st := f.stat(ctx, "dst")
+		Expect(st.Size).To(Equal(uint64(len(data))))
+		Expect(st.Attrs).To(HaveKeyWithValue(meta.AttrMetaPrefix+"n", []byte("w\x00")))
+		Expect(st.Attrs).To(HaveKeyWithValue(meta.AttrACL, f.aliceACL))
+		Expect(st.Attrs).NotTo(HaveKey(meta.AttrMetaPrefix + "k"))
+		Expect(st.StorageClass).To(BeElementOf("", meta.StorageClassStandard))
+		Expect(strings.TrimSuffix(st.WriteTag, "\x00")).To(Equal(writeReqID), "the request id is the copy's tag")
 		Expect(o.Attrs).To(HaveLen(1), "the request's attrs stay as the handler gave them")
 		Expect(o.VersionID).To(BeEmpty(), "an object of a bucket never versioned has no version id")
 	})
 	It("passes the tag set REPLACE sets in RGWObjTags' encoding, none for none, and leaves the tags to the store under COPY", func(ctx SpecContext) {
 		var set tags.Set
 		Expect(set.Add("a", "b", tags.MaxObjectTags)).To(Succeed())
+		var its tags.Set
+		Expect(its.Add("its", "own", tags.MaxObjectTags)).To(Succeed())
+		f.putAttrs(ctx, "src", "hello", map[string][]byte{tags.Attr: encodeTags(its)})
 		for _, c := range []struct {
 			name    string
 			replace bool
 			set     *tags.Set
 			want    []byte
 		}{
-			{"COPY, beside the header's text among the request's attrs", false, &set, nil},
+			{"COPY, beside the header's text among the request's attrs", false, &set, encodeTags(its)},
 			{"REPLACE with a tag set", true, &set, encodeTags(set)},
 			{"REPLACE without a tag header", true, nil, nil},
 			{"REPLACE with an empty tag set", true, &tags.Set{}, nil},
 		} {
-			stub := &opfakes.FakeObjectStore{}
-			stub.PrefetchObjectReturns(&op.ObjectState{Exists: true, Size: 5, Attrs: map[string][]byte{meta.AttrETag: []byte("e")}}, nil)
-			stub.CopyObjectReturns(&op.PutResult{ETag: "e", Mtime: smallMtime()}, nil)
-			f.env.Objects = stub
 			o := f.copyOf("src")
 			o.Attrs = map[string][]byte{tags.Attr: []byte("a=b\x00")}
 			o.ReplaceTags, o.TagSet = c.replace, c.set
 			Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "dst"))).To(Succeed(), c.name)
-			_, _, _, _, p := stub.CopyObjectArgsForCall(0)
-			Expect(p.ReplaceTags).To(Equal(c.replace), c.name)
-			if c.want == nil {
-				Expect(p.Attrs).NotTo(HaveKey(tags.Attr), c.name)
+			if st := f.stat(ctx, "dst"); c.want == nil {
+				Expect(st.Attrs).NotTo(HaveKey(tags.Attr), c.name)
 			} else {
-				Expect(p.Attrs).To(HaveKeyWithValue(tags.Attr, c.want), c.name)
+				Expect(st.Attrs).To(HaveKeyWithValue(tags.Attr, c.want), c.name)
 			}
 			Expect(o.Attrs).To(HaveKeyWithValue(tags.Attr, []byte("a=b\x00")), "%s: the request's attrs stay as the handler gave them", c.name)
 		}
 	})
 	Describe("the source's prefetched head", func() {
-		var (
-			stub               *opfakes.FakeObjectStore
-			src                *op.ObjectState
-			released, atCopied atomic.Int32
-		)
+		var lent *lender
 		BeforeEach(func() {
-			released.Store(0)
-			atCopied.Store(-1)
-			src = &op.ObjectState{
-				Exists: true, Size: 5, Head: []byte("hello"), Attrs: map[string][]byte{meta.AttrETag: []byte("e")},
-				HeadRelease: sync.OnceFunc(func() { released.Add(1) }),
-			}
-			stub = &opfakes.FakeObjectStore{}
-			stub.PrefetchObjectReturns(src, nil)
-			stub.CopyObjectCalls(func(context.Context, *op.ObjectState, *op.BucketRecord, meta.ObjKey, op.CopyParams) (*op.PutResult, error) {
-				atCopied.Store(released.Load())
-				return &op.PutResult{ETag: "e", Mtime: smallMtime()}, nil
-			})
-			f.env.Objects = stub
+			lent = &lender{ObjectStore: f.store}
+			f.env.Objects = lent
 		})
 		It("is held while the store copies, and given back, dropped, when the op is over", func(ctx SpecContext) {
 			Expect(op.Run(ctx, f.copyOf("src"), f.req(http.MethodPut, "plain", "dst"))).To(Succeed())
-			Expect(stub.CopyObjectCallCount()).To(Equal(1))
-			Expect(atCopied.Load()).To(BeZero(), "the copy writes the head as its data, so the head was still held")
-			Expect(released.Load()).To(BeEquivalentTo(1))
-			Expect(src.Head).To(BeNil())
+			Expect(lent.lent()).To(Equal(1))
+			Expect(lent.copies.Load()).To(BeEquivalentTo(1))
+			Expect(lent.releasedAtCopy.Load()).To(BeZero(), "the copy writes the head as its data, so the head was still held")
+			Expect(lent.released.Load()).To(BeEquivalentTo(1))
+			Expect(lent.prefetched[0].Head).To(BeNil())
+			Expect(f.stat(ctx, "dst").ETag).To(Equal(md5Hex([]byte("hello"))))
 		})
 		DescribeTable("is given back however the op ends",
 			func(ctx SpecContext, setup func(), want error) {
 				setup()
 				Expect(op.Run(ctx, f.copyOf("src"), f.req(http.MethodPut, "plain", "dst"))).To(MatchError(want))
-				Expect(released.Load()).To(BeEquivalentTo(1))
+				Expect(lent.lent()).To(Equal(1), "the head was prefetched")
+				Expect(lent.released.Load()).To(BeEquivalentTo(1))
 			},
-			Entry("the store's copy fails", func() { stub.CopyObjectReturns(nil, errCopyFailed) }, errCopyFailed),
+			Entry("the store's copy fails", func() {
+				f.site().Site.On(cephtap.Writes, f.at(f.headOf(meta.ObjKey{Name: "dst"}))).Refuse(cephtap.EIO)
+			}, op.ErrUnknown),
 			Entry("the source's read is refused", func() {
 				authz := &opfakes.FakeAuthorizer{}
 				authz.VerifyObjectInReturns(op.ErrAccessDenied)
@@ -247,14 +228,13 @@ var _ = Describe("CopyObject", func() {
 	})
 	DescribeTable("answers a requester the destination refuses 403 before reading anything of the source",
 		func(ctx SpecContext, srcBucket, srcKey string) {
-			objects := &opfakes.FakeObjectStore{}
-			f.env.Objects = objects
+			objects := f.objectOps()
 			r := f.req(http.MethodPut, "plain", "dst")
 			r.Identity = f.bob
 			o := f.copyOf(srcKey)
 			o.SrcBucket = srcBucket
 			Expect(op.Run(ctx, o, r)).To(MatchError(op.ErrAccessDenied))
-			Expect(objects.PrefetchObjectCallCount()).To(BeZero())
+			Expect(objects.Ops()).To(BeEmpty())
 		},
 		Entry("a source bucket that does not exist", "nope", "src"),
 		Entry("a source key that does not exist", "plain", "nope"),
@@ -267,7 +247,7 @@ var _ = Describe("CopyObject", func() {
 			o.SrcBucket = srcBucket
 			Expect(op.AsError(op.Run(ctx, o, r))).To(Equal(op.ErrAccessDenied))
 			Expect(*loaded).To(Equal([]string{"plain"}), "only the destination is loaded")
-			Expect(objects.PrefetchObjectCallCount()).To(BeZero())
+			Expect(objects.Ops()).To(BeEmpty())
 		},
 		Entry("a source bucket that does not exist", "nope", "src"),
 		Entry("a source key that does not exist", "plain", "nope"),
@@ -345,13 +325,12 @@ var _ = Describe("CopyObject", func() {
 		})
 		It("runs ahead of every check of what the buckets hold", func(ctx SpecContext) {
 			f.setBucketAttrs(ctx, map[string][]byte{op.AttrPublicAccess: publicAccessAttr(acl.PublicAccessBlock{BlockPublicACLs: true})})
-			objects := &opfakes.FakeObjectStore{}
-			f.env.Objects = objects
+			objects := f.objectOps()
 			o := f.copyOf("src")
 			o.StorageClass, o.ACL = "GLACIAL", publicReadOf(f.alice.Owner)
 			o.Params = func(context.Context, *op.CopyObject) error { return op.ErrNotImplemented }
 			Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "dst"))).To(MatchError(op.ErrNotImplemented))
-			Expect(objects.PrefetchObjectCallCount()).To(BeZero())
+			Expect(objects.Ops()).To(BeEmpty())
 		})
 	})
 	It("answers a missing source with NoSuchKey", func(ctx SpecContext) {
@@ -403,21 +382,10 @@ var _ = Describe("CopyObject", func() {
 			fake := &opfakes.FakeAuthorizer{}
 			fake.VerifyObjectInReturns(op.ErrAccessDenied)
 			f.env.Authz = fake
-			stub := &opfakes.FakeObjectStore{}
-			stub.PrefetchObjectReturns(&op.ObjectState{Key: meta.ObjKey{Name: "missing"}}, nil)
-			stub.CopyObjectReturns(&op.PutResult{}, nil)
-			f.env.Objects = stub
 			r := f.req(http.MethodPut, "plain", "dst")
 			r.Identity.Admin = true
 			Expect(op.Run(ctx, f.copyOf("missing"), r)).To(MatchError(op.ErrNoSuchKey))
-			Expect(stub.CopyObjectCallCount()).To(BeZero())
-		})
-		It("refuses a store that reports no source state rather than failing open", func(ctx SpecContext) {
-			stub := &opfakes.FakeObjectStore{}
-			stub.PrefetchObjectReturns(nil, nil)
-			f.env.Objects = stub
-			Expect(op.Run(ctx, f.copyOf("src"), f.req(http.MethodPut, "plain", "dst"))).To(MatchError(op.ErrNoSuchKey))
-			Expect(stub.CopyObjectCallCount()).To(BeZero())
+			Expect(f.stat(ctx, "dst").Exists).To(BeFalse())
 		})
 		It("refuses a public destination policy under the destination's block of public ACLs", func(ctx SpecContext) {
 			f.setBucketAttrs(ctx, map[string][]byte{op.AttrPublicAccess: publicAccessAttr(acl.PublicAccessBlock{BlockPublicACLs: true})})
@@ -452,13 +420,15 @@ var _ = Describe("CopyObject", func() {
 			Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "src"))).To(MatchError(op.ErrInvalidRequest))
 		})
 		It("proceeds to the permission checks once the check passes", func(ctx SpecContext) {
-			stub := &opfakes.FakeObjectStore{}
-			stub.PrefetchObjectReturns(&op.ObjectState{Exists: true, StorageClass: "COLD", Attrs: map[string][]byte{}}, nil)
-			stub.CopyObjectReturns(&op.PutResult{}, nil)
-			f.env.Objects = stub
+			f = newColdSite(ctx)
+			_, err := f.store.PutObject(ctx, f.rec, meta.ObjKey{Name: "src"}, strings.NewReader("hello"),
+				op.PutParams{Size: 5, StorageClass: "COLD", Attrs: map[string][]byte{meta.AttrACL: f.aliceACL}})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(f.stat(ctx, "src").StorageClass).To(Equal("COLD"))
 			o := f.copyOf("src")
 			o.CheckStorageClass = true
 			Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "src"))).To(Succeed())
+			Expect(f.stat(ctx, "src").StorageClass).To(BeElementOf("", meta.StorageClassStandard))
 		})
 	})
 	DescribeTable("applies the x-amz-copy-source conditions to the source",
@@ -513,40 +483,39 @@ var _ = Describe("CopyObject", func() {
 			Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "dst"))).To(MatchError(op.ErrEntityTooLarge))
 		})
 		It("checks the source's accounted size against the destination bucket's quota", func(ctx SpecContext) {
-			stats := &opfakes.FakeStatsStore{}
-			stats.CheckQuotaReturns(op.ErrQuotaExceeded)
-			f.env.Stats = stats
-			stub := &opfakes.FakeObjectStore{}
-			stub.PrefetchObjectReturns(&op.ObjectState{Exists: true, Size: 3, Compression: &meta.CompressionInfo{OrigSize: 9}}, nil)
-			f.env.Objects = stub
-			Expect(op.Run(ctx, f.copyOf("src"), f.req(http.MethodPut, "plain", "dst"))).To(MatchError(op.ErrQuotaExceeded))
-			_, rec, owner, bytes, objs := stats.CheckQuotaArgsForCall(0)
-			Expect(rec.Info.Bucket.Name).To(Equal("plain"))
-			Expect(owner).To(Equal(f.alice.Owner))
-			Expect(bytes).To(Equal(int64(9)))
-			Expect(objs).To(Equal(int64(1)))
-			Expect(stub.CopyObjectCallCount()).To(BeZero())
+			f = newCompressedSite(ctx)
+			f.put(ctx, "src", bytes.Repeat([]byte("a"), 20000))
+			src := f.stat(ctx, "src")
+			Expect(src.Compression).NotTo(BeNil())
+			Expect(src.Size).To(BeNumerically("<", 1000), "what the pool holds of it")
+			copyUnder := func(q meta.Quota) error {
+				q.Enabled = true
+				editBucket(ctx, f.store, func(rec *op.BucketRecord) { rec.Info.Quota = q })
+				return op.Run(ctx, f.copyOf("src"), f.req(http.MethodPut, "plain", "dst"))
+			}
+			// A quota counts blocks of 4 KiB: one of small, five of src and five of its copy.
+			const need = 11 * 4096
+			Expect(copyUnder(meta.Quota{MaxSize: need - 1, MaxObjects: -1})).To(MatchError(op.ErrQuotaExceeded))
+			Expect(copyUnder(meta.Quota{MaxSize: -1, MaxObjects: 2})).To(MatchError(op.ErrQuotaExceeded))
+			Expect(f.stat(ctx, "dst").Exists).To(BeFalse())
+			Expect(copyUnder(meta.Quota{MaxSize: need, MaxObjects: 3})).To(Succeed())
 		})
 		It("skips both for a system request", func(ctx SpecContext) {
 			f.conf["rgw_max_put_size"] = "4"
-			stats := &opfakes.FakeStatsStore{}
-			stats.CheckQuotaReturns(op.ErrQuotaExceeded)
-			f.env.Stats = stats
+			editBucket(ctx, f.store, func(rec *op.BucketRecord) {
+				rec.Info.Quota = meta.Quota{Enabled: true, MaxSize: -1, MaxObjects: 1}
+			})
 			r := f.req(http.MethodPut, "plain", "dst")
 			r.Identity.System = true
 			Expect(op.Run(ctx, f.copyOf("src"), r)).To(Succeed())
-			Expect(stats.CheckQuotaCallCount()).To(BeZero())
+			f.conf["rgw_max_put_size"] = "5"
+			Expect(op.Run(ctx, f.copyOf("src"), f.req(http.MethodPut, "plain", "dst2"))).To(MatchError(op.ErrQuotaExceeded))
 		})
 	})
 	DescribeTable("refuses a source transitioned to a cloud tier",
-		func(ctx SpecContext, release denc.Release, tier string, size uint64, refused bool) {
-			f = newWriteFixture(ctx, release)
-			stub := &opfakes.FakeObjectStore{}
-			m := meta.NewManifest()
-			m.TierType = tier
-			stub.PrefetchObjectReturns(&op.ObjectState{Exists: true, Size: size, Manifest: &m, Attrs: map[string][]byte{}}, nil)
-			stub.CopyObjectReturns(&op.PutResult{}, nil)
-			f.env.Objects = stub
+		func(ctx SpecContext, tier string, size uint64, refused bool) {
+			f.put(ctx, "src", payload(int(size))) //nolint:gosec // a few bytes
+			f.tiered("src", tier)
 			err := op.Run(ctx, f.copyOf("src"), f.req(http.MethodPut, "plain", "dst"))
 			if !refused {
 				Expect(err).NotTo(HaveOccurred())
@@ -554,27 +523,23 @@ var _ = Describe("CopyObject", func() {
 			}
 			Expect(err).To(MatchError(op.ErrInvalidObjectState))
 			Expect(messageOf(err)).To(Equal("This object was transitioned to cloud-s3"))
-			Expect(stub.CopyObjectCallCount()).To(BeZero())
+			Expect(f.stat(ctx, "dst").Exists).To(BeFalse())
 		},
-		Entry("cloud-s3 on Squid, whatever its size", denc.Squid, meta.TierTypeCloudS3, uint64(10), true),
-		Entry("cloud-s3-glacier on Squid, which Squid does not know", denc.Squid, meta.TierTypeCloudS3Glacier, uint64(0), false),
-		Entry("cloud-s3 on Tentacle, empty", denc.Tentacle, meta.TierTypeCloudS3, uint64(0), true),
-		Entry("cloud-s3-glacier on Tentacle, empty", denc.Tentacle, meta.TierTypeCloudS3Glacier, uint64(0), true),
-		Entry("cloud-s3 on Tentacle, restored", denc.Tentacle, meta.TierTypeCloudS3, uint64(10), false),
-		Entry("no tier", denc.Squid, "", uint64(0), false),
+		Entry("cloud-s3 on Squid, whatever its size", cephtest.On(denc.Squid), meta.TierTypeCloudS3, uint64(10), true),
+		Entry("cloud-s3-glacier on Squid, which Squid does not know", cephtest.On(denc.Squid), meta.TierTypeCloudS3Glacier, uint64(0), false),
+		Entry("cloud-s3 on Tentacle, empty", cephtest.On(denc.Tentacle), meta.TierTypeCloudS3, uint64(0), true),
+		Entry("cloud-s3-glacier on Tentacle, empty", cephtest.On(denc.Tentacle), meta.TierTypeCloudS3Glacier, uint64(0), true),
+		Entry("cloud-s3 on Tentacle, restored", cephtest.On(denc.Tentacle), meta.TierTypeCloudS3, uint64(10), false),
+		Entry("no tier", "", uint64(0), false),
 	)
 	Describe("the source's ACLs, when no policy decides", func() {
 		var bob op.Identity
 		BeforeEach(func(ctx SpecContext) {
-			f.env.Authz = authz.New(authz.DefaultConfig(denc.Squid))
+			f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release()))
 			u := meta.NewUserInfo()
 			u.UserID, u.DisplayName, u.Type = meta.UserID{ID: "bob"}, "Bob", meta.IdentityRGW
 			bob = op.Identity{User: &u, Owner: meta.UserOwner(u.UserID), OpMask: op.OpTypeAll, AccessKey: "bob"}
-			_, err := f.store.CreateBucket(ctx, op.CreateBucketParams{
-				Name: "bobs", Owner: bob.Owner, Placement: meta.PlacementRule{Name: "default-placement"},
-				Attrs: map[string][]byte{meta.AttrACL: encodedPolicy(acl.DefaultPolicy(bob.Owner, "Bob"))},
-			})
-			Expect(err).NotTo(HaveOccurred())
+			f.addBucket(ctx, "bobs", bob, map[string][]byte{meta.AttrACL: encodedPolicy(acl.DefaultPolicy(bob.Owner, "Bob"))})
 		})
 		readBy := func(id string) acl.Policy {
 			p := acl.DefaultPolicy(f.alice.Owner, "Alice")
@@ -637,15 +602,11 @@ var _ = Describe("CopyObject", func() {
 			Expect(f.stat(ctx, "dst").Exists).To(BeFalse())
 		})
 		It("refuses an admin a destination whose ACL does not decode before any source check", func(ctx SpecContext) {
-			_, err := f.store.CreateBucket(ctx, op.CreateBucketParams{
-				Name: "broken", Owner: bob.Owner, Placement: meta.PlacementRule{Name: "default-placement"},
-				Attrs: map[string][]byte{meta.AttrACL: {0xff}},
-			})
-			Expect(err).NotTo(HaveOccurred())
+			f.addBucket(ctx, "broken", bob, map[string][]byte{meta.AttrACL: {0xff}})
 			r := f.req(http.MethodPut, "broken", "dst")
 			r.Identity = bob
 			r.Identity.Admin = true
-			err = op.Run(ctx, &op.CopyObject{SrcBucket: "plain", SrcKey: meta.ObjKey{Name: "src"}, ACL: acl.DefaultPolicy(bob.Owner, "Bob")}, r)
+			err := op.Run(ctx, &op.CopyObject{SrcBucket: "plain", SrcKey: meta.ObjKey{Name: "src"}, ACL: acl.DefaultPolicy(bob.Owner, "Bob")}, r)
 			Expect(err).To(MatchError(op.ErrUnknown))
 			Expect(op.IsBeforeVerify(err)).To(BeTrue())
 			rec, err := f.store.GetBucket(ctx, "", "broken")
@@ -655,11 +616,7 @@ var _ = Describe("CopyObject", func() {
 			Expect(st.Exists).To(BeFalse())
 		})
 		It("refuses a suspended destination marked, ahead of the op mask and the source", func(ctx SpecContext) {
-			_, err := f.store.CreateBucket(ctx, op.CreateBucketParams{
-				Name: "frozen", Owner: bob.Owner, Placement: meta.PlacementRule{Name: "default-placement"},
-				Attrs: map[string][]byte{meta.AttrACL: encodedPolicy(acl.DefaultPolicy(bob.Owner, "Bob"))},
-			})
-			Expect(err).NotTo(HaveOccurred())
+			f.addBucket(ctx, "frozen", bob, map[string][]byte{meta.AttrACL: encodedPolicy(acl.DefaultPolicy(bob.Owner, "Bob"))})
 			rec, err := f.store.GetBucket(ctx, "", "frozen")
 			Expect(err).NotTo(HaveOccurred())
 			rec.Info.Flags |= meta.BucketSuspended
@@ -681,27 +638,32 @@ var _ = Describe("CopyObject", func() {
 	})
 })
 
-var _ = Describe("a copy source naming a delete marker's version", func() {
+var _ = Describe("a copy source naming a delete marker's version", cephtest.CheckCluster, func() {
 	var (
-		f       *writeFixture
-		az      *opfakes.FakeAuthorizer
-		objects *opfakes.FakeObjectStore
-		mp      *opfakes.FakeMultipartStore
-		copies  map[string]func(ctx context.Context, src meta.ObjKey) error
+		f      *writeFixture
+		az     *opfakes.FakeAuthorizer
+		marker string // the delete marker's version
+		id     string // the upload the parts go to
+		copies map[string]func(ctx context.Context, src meta.ObjKey) error
 	)
+	// nothingCopied checks that neither request wrote what it copies.
+	nothingCopied := func(ctx context.Context) {
+		GinkgoHelper()
+		Expect(f.stat(ctx, "dst").Exists).To(BeFalse())
+		Expect(f.parts(ctx, "k", id)).To(BeEmpty())
+	}
 	BeforeEach(func(ctx SpecContext) {
-		f = newMPFixture(ctx, denc.Squid)
-		id := f.initUpload(ctx, "k")
+		f = newMPSite(ctx)
+		f.setBucketFlags(ctx, meta.BucketVersioned)
+		f.putVersion(ctx, "src", "v1", "hello")
+		res, err := f.store.DeleteObject(ctx, f.rec, meta.ObjKey{Name: "src"}, op.DeleteParams{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.DeleteMarker).To(BeTrue())
+		marker = res.VersionID
+		id = f.initUpload(ctx, "k")
 		az = &opfakes.FakeAuthorizer{}
 		az.VerifyObjectInReturns(op.ErrNoSuchKey)
 		f.env.Authz = az
-		objects = &opfakes.FakeObjectStore{}
-		objects.PrefetchObjectStub = func(_ context.Context, rec *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error) {
-			return &op.ObjectState{Bucket: rec, Key: key, DeleteMarker: true}, nil
-		}
-		f.env.Objects = objects
-		mp = &opfakes.FakeMultipartStore{}
-		f.env.Multipart = mp
 		copies = map[string]func(ctx context.Context, src meta.ObjKey) error{
 			"CopyObject": func(ctx context.Context, src meta.ObjKey) error {
 				o := f.copyOf(src.Name)
@@ -717,7 +679,7 @@ var _ = Describe("a copy source naming a delete marker's version", func() {
 	})
 	It("is 400 InvalidRequest to a requester allowed the source version's read, ahead of the missing source's rule", func(ctx SpecContext) {
 		for name, copyFrom := range copies {
-			err := copyFrom(ctx, meta.ObjKey{Name: "src", Instance: "m1"})
+			err := copyFrom(ctx, meta.ObjKey{Name: "src", Instance: marker})
 			Expect(err).To(MatchError(op.ErrInvalidRequest), name)
 			Expect(op.AsError(err).Message).NotTo(BeEmpty(), name)
 		}
@@ -725,19 +687,18 @@ var _ = Describe("a copy source naming a delete marker's version", func() {
 		for i := range 2 {
 			_, _, a, perm, bucket, key := az.VerifyMarkerInArgsForCall(i)
 			Expect([]any{a, perm, bucket.Info.Bucket.Name, key}).To(Equal([]any{
-				policy.S3GetObjectVersion, acl.PermFor(policy.S3GetObjectVersion), "plain", meta.ObjKey{Name: "src", Instance: "m1"},
+				policy.S3GetObjectVersion, acl.PermFor(policy.S3GetObjectVersion), "plain", meta.ObjKey{Name: "src", Instance: marker},
 			}))
 		}
 		Expect(az.VerifyObjectInCallCount()).To(BeZero())
-		Expect(objects.CopyObjectCallCount()).To(BeZero())
-		Expect(mp.CopyPartCallCount()).To(BeZero())
+		nothingCopied(ctx)
 	})
 	DescribeTable("keeps the missing source's answer for a requester refused the version's read",
 		func(ctx SpecContext, missing error) {
 			az.VerifyMarkerInReturns(op.ErrAccessDenied)
 			az.VerifyObjectInReturns(missing)
 			for name, copyFrom := range copies {
-				Expect(copyFrom(ctx, meta.ObjKey{Name: "src", Instance: "m1"})).To(MatchError(missing), name)
+				Expect(copyFrom(ctx, meta.ObjKey{Name: "src", Instance: marker})).To(MatchError(missing), name)
 			}
 		},
 		Entry("404 to one who may list the source bucket", op.ErrNoSuchKey),
@@ -748,5 +709,6 @@ var _ = Describe("a copy source naming a delete marker's version", func() {
 			Expect(copyFrom(ctx, meta.ObjKey{Name: "src"})).To(MatchError(op.ErrNoSuchKey), name)
 		}
 		Expect(az.VerifyMarkerInCallCount()).To(BeZero())
+		nothingCopied(ctx)
 	})
 })

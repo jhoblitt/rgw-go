@@ -1,3 +1,5 @@
+//go:build integration
+
 package op_test
 
 import (
@@ -15,6 +17,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // listPlainPolicy is a policy of one Allow statement granting principal
@@ -32,13 +35,10 @@ func listPlainPolicy(principal, condition string) string {
 // unparsablePolicy is a stored policy radosgw's parser refuses.
 const unparsablePolicy = `{"Version": "2012-10-17", "Statement": [{"Effect": "Maybe"}]}`
 
-// policyStatusReleases are the releases the policy-status specs run on.
-var policyStatusReleases = []denc.Release{denc.Squid, denc.Tentacle}
-
 // policyStatusBlock sets every flag of a public-access block.
 var policyStatusBlock = acl.PublicAccessBlock{BlockPublicACLs: true, IgnorePublicACLs: true, BlockPublicPolicy: true, RestrictPublicBuckets: true}
 
-var _ = Describe("GetBucketPolicyStatus", func() {
+var _ = Describe("GetBucketPolicyStatus", cephtest.CheckCluster, func() {
 	// cannedACL is plain's ACL as alice's canned ACL names it.
 	cannedACL := func(f *writeFixture, canned string) []byte {
 		GinkgoHelper()
@@ -47,11 +47,11 @@ var _ = Describe("GetBucketPolicyStatus", func() {
 		Expect(err).NotTo(HaveOccurred())
 		return encodedPolicy(p)
 	}
-	// plainWith is a fixture on release whose bucket plain holds the canned
+	// plainWith is a fixture whose bucket plain holds the canned
 	// ACL and, unless it is "", the policy.
-	plainWith := func(ctx context.Context, rel denc.Release, canned, bucketPolicy string) *writeFixture {
+	plainWith := func(ctx context.Context, canned, bucketPolicy string) *writeFixture {
 		GinkgoHelper()
-		f := newWriteFixture(ctx, rel)
+		f := newWriteSite(ctx)
 		set := map[string][]byte{meta.AttrACL: cannedACL(f, canned)}
 		if bucketPolicy != "" {
 			set[op.AttrIAMPolicy] = []byte(bucketPolicy)
@@ -75,7 +75,7 @@ var _ = Describe("GetBucketPolicyStatus", func() {
 	})
 
 	It("answers NoSuchBucket before any permission check", func(ctx SpecContext) {
-		f := newWriteFixture(ctx, denc.Squid)
+		f := newWriteSite(ctx)
 		r := f.req(http.MethodGet, "missing", "")
 		r.Identity = f.bob
 		Expect(op.Run(ctx, &op.GetBucketPolicyStatus{}, r)).To(MatchError(op.ErrNoSuchBucket))
@@ -83,10 +83,8 @@ var _ = Describe("GetBucketPolicyStatus", func() {
 
 	DescribeTable("is public when the bucket's ACL or its policy is, judging the policy as Amazon S3 does on both releases",
 		func(ctx SpecContext, canned, bucketPolicy string, want bool) {
-			for _, rel := range policyStatusReleases {
-				f := plainWith(ctx, rel, canned, bucketPolicy)
-				Expect(isPublic(ctx, f.req(http.MethodGet, "plain", ""))).To(Equal(want), "%v: a %s ACL and the policy %q", rel, canned, bucketPolicy)
-			}
+			f := plainWith(ctx, canned, bucketPolicy)
+			Expect(isPublic(ctx, f.req(http.MethodGet, "plain", ""))).To(Equal(want), "a %s ACL and the policy %q", canned, bucketPolicy)
 		},
 		Entry("a new bucket, test_get_bucket_policy_status", "private", "", false),
 		Entry("a public-read ACL, test_get_public_acl_bucket_policy_status", "public-read", "", true),
@@ -114,12 +112,10 @@ var _ = Describe("GetBucketPolicyStatus", func() {
 
 	DescribeTable("ignores the bucket's public-access block",
 		func(ctx SpecContext, canned, bucketPolicy string) {
-			for _, rel := range policyStatusReleases {
-				f := plainWith(ctx, rel, canned, bucketPolicy)
-				f.env.Authz = authz.New(authz.DefaultConfig(rel))
-				f.setBucketAttrs(ctx, map[string][]byte{op.AttrPublicAccess: publicAccessAttr(policyStatusBlock)})
-				Expect(isPublic(ctx, f.req(http.MethodGet, "plain", ""))).To(BeTrue(), "%v: a %s ACL and the policy %q under %+v", rel, canned, bucketPolicy, policyStatusBlock)
-			}
+			f := plainWith(ctx, canned, bucketPolicy)
+			f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release()))
+			f.setBucketAttrs(ctx, map[string][]byte{op.AttrPublicAccess: publicAccessAttr(policyStatusBlock)})
+			Expect(isPublic(ctx, f.req(http.MethodGet, "plain", ""))).To(BeTrue(), "a %s ACL and the policy %q under %+v", canned, bucketPolicy, policyStatusBlock)
 		},
 		Entry("for a public policy stored before the block", "private", listPlainPolicy(`"*"`, "")),
 		Entry("for a public ACL stored before the block", "public-read", ""),
@@ -132,13 +128,11 @@ var _ = Describe("GetBucketPolicyStatus", func() {
 	// but for an anonymous writer's own").
 	DescribeTable("is public when the bucket's private ACL holds a grant IgnorePublicAcls sets aside, on both releases",
 		func(ctx SpecContext, g acl.Grant) {
-			for _, rel := range policyStatusReleases {
-				f := newWriteFixture(ctx, rel)
-				p := acl.DefaultPolicy(f.alice.Owner, "Alice")
-				p.ACL.AddGrant(g)
-				f.setBucketAttrs(ctx, map[string][]byte{meta.AttrACL: encodedPolicy(p)})
-				Expect(isPublic(ctx, f.req(http.MethodGet, "plain", ""))).To(BeTrue(), "%v: a private ACL and %+v", rel, g)
-			}
+			f := newWriteSite(ctx)
+			p := acl.DefaultPolicy(f.alice.Owner, "Alice")
+			p.ACL.AddGrant(g)
+			f.setBucketAttrs(ctx, map[string][]byte{meta.AttrACL: encodedPolicy(p)})
+			Expect(isPublic(ctx, f.req(http.MethodGet, "plain", ""))).To(BeTrue(), "a private ACL and %+v", g)
 		},
 		Entry("a referer grant", acl.Grant{Type: acl.GranteeReferer, URLSpec: ".example.com", Permission: acl.PermRead}),
 		Entry("a grant to the user anonymous", acl.Grant{Type: acl.GranteeCanonUser, ID: "anonymous", Permission: acl.PermRead}),
@@ -148,17 +142,16 @@ var _ = Describe("GetBucketPolicyStatus", func() {
 		// Squid's parse drops a Service principal, which leaves the statement
 		// none; Tentacle's keeps the wildcard service.
 		doc := listPlainPolicy(`{"Service": ["s3.amazonaws.com", "*"]}`, "")
-		for rel, want := range map[denc.Release]bool{denc.Squid: false, denc.Tentacle: true} {
-			f := plainWith(ctx, rel, "private", doc)
-			Expect(isPublic(ctx, f.req(http.MethodGet, "plain", ""))).To(Equal(want), "%v: %s", rel, doc)
-		}
+		want := map[denc.Release]bool{denc.Squid: false, denc.Tentacle: true}
+		f := plainWith(ctx, "private", doc)
+		Expect(isPublic(ctx, f.req(http.MethodGet, "plain", ""))).To(Equal(want[f.store.Release()]), doc)
 	})
 
 	// An admin is let through a policy that does not parse for the tenant.
 	DescribeTable("parses the policy as one of the bucket's tenant",
 		func(ctx SpecContext, resource string, want bool) {
-			f := newWriteFixture(ctx, denc.Squid)
-			f.env.Authz = authz.New(authz.DefaultConfig(denc.Squid))
+			f := newWriteSite(ctx)
+			f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release()))
 			doc := `{"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": "*", "Action": "s3:ListBucket", "Resource": "` + resource + `"}]}`
 			_, err := f.store.CreateBucket(ctx, op.CreateBucketParams{
 				Tenant: "t1", Name: "tb", Owner: f.alice.Owner, Placement: meta.PlacementRule{Name: "default-placement"},
@@ -176,7 +169,7 @@ var _ = Describe("GetBucketPolicyStatus", func() {
 
 	Describe("authorization", func() {
 		It("refuses a requester the authorizer refuses", func(ctx SpecContext) {
-			f := newWriteFixture(ctx, denc.Squid)
+			f := newWriteSite(ctx)
 			r := f.req(http.MethodGet, "plain", "")
 			r.Identity = f.bob
 			Expect(op.Run(ctx, &op.GetBucketPolicyStatus{}, r)).To(MatchError(op.ErrAccessDenied))
@@ -184,8 +177,8 @@ var _ = Describe("GetBucketPolicyStatus", func() {
 
 		DescribeTable("needs READ_ACP from the bucket's ACL",
 			func(ctx SpecContext, perm acl.Permission, want error) {
-				f := newWriteFixture(ctx, denc.Squid)
-				f.env.Authz = authz.New(authz.DefaultConfig(denc.Squid))
+				f := newWriteSite(ctx)
+				f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release()))
 				p := acl.DefaultPolicy(f.alice.Owner, "Alice")
 				p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Bob", Permission: perm})
 				f.setBucketAttrs(ctx, map[string][]byte{meta.AttrACL: encodedPolicy(p)})
@@ -204,8 +197,8 @@ var _ = Describe("GetBucketPolicyStatus", func() {
 
 		DescribeTable("adds the bucket's tags for a policy that names them",
 			func(ctx SpecContext, value string, want error) {
-				f := newWriteFixture(ctx, denc.Squid)
-				f.env.Authz = authz.New(authz.DefaultConfig(denc.Squid))
+				f := newWriteSite(ctx)
+				f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release()))
 				var set tags.Set
 				Expect(set.Add("k", value, tags.MaxBucketTags)).To(Succeed())
 				f.setBucketAttrs(ctx, map[string][]byte{
@@ -230,38 +223,32 @@ var _ = Describe("GetBucketPolicyStatus", func() {
 
 	Describe("a stored policy that does not parse", func() {
 		It("refuses every requester but an admin before the op runs", func(ctx SpecContext) {
-			for _, rel := range policyStatusReleases {
-				f := plainWith(ctx, rel, "public-read", unparsablePolicy)
-				f.env.Authz = authz.New(authz.DefaultConfig(rel))
-				err := op.Run(ctx, &op.GetBucketPolicyStatus{}, f.req(http.MethodGet, "plain", ""))
-				Expect(err).To(MatchError(op.ErrAccessDenied), "%v: the owner", rel)
-				Expect(op.IsBeforeVerify(err)).To(BeTrue(), "%v: %v is refused before verify_permission", rel, err)
-			}
+			f := plainWith(ctx, "public-read", unparsablePolicy)
+			f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release()))
+			err := op.Run(ctx, &op.GetBucketPolicyStatus{}, f.req(http.MethodGet, "plain", ""))
+			Expect(err).To(MatchError(op.ErrAccessDenied), "the owner")
+			Expect(op.IsBeforeVerify(err)).To(BeTrue(), "%v is refused before verify_permission", err)
 		})
 
 		It("logs a bounded part of the parse error, which quotes the policy", func(ctx SpecContext) {
-			for _, rel := range policyStatusReleases {
-				f := plainWith(ctx, rel, "private", `{"Statement": [{"Effect": "`+strings.Repeat("x", 1<<20)+`"}]}`)
-				f.env.Authz = authz.New(authz.DefaultConfig(rel))
-				r := f.req(http.MethodGet, "plain", "")
-				r.Identity.Admin = true
-				logs := captureLogs()
-				Expect(isPublic(ctx, r)).To(BeFalse(), "%v", rel)
-				Expect(logs.String()).To(And(ContainSubstring("At character offset"), ContainSubstring("`xxx")), "%v", rel)
-				Expect(logs.Len()).To(BeNumerically("<", 2048), "%v", rel)
-			}
+			f := plainWith(ctx, "private", `{"Statement": [{"Effect": "`+strings.Repeat("x", 1<<20)+`"}]}`)
+			f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release()))
+			r := f.req(http.MethodGet, "plain", "")
+			r.Identity.Admin = true
+			logs := captureLogs()
+			Expect(isPublic(ctx, r)).To(BeFalse())
+			Expect(logs.String()).To(And(ContainSubstring("At character offset"), ContainSubstring("`xxx")))
+			Expect(logs.Len()).To(BeNumerically("<", 2048))
 		})
 
 		// radosgw leaves an exempt requester's s->iam_policy unset.
 		DescribeTable("counts as none for an admin",
 			func(ctx SpecContext, canned string, want bool) {
-				for _, rel := range policyStatusReleases {
-					f := plainWith(ctx, rel, canned, unparsablePolicy)
-					f.env.Authz = authz.New(authz.DefaultConfig(rel))
-					r := f.req(http.MethodGet, "plain", "")
-					r.Identity.Admin = true
-					Expect(isPublic(ctx, r)).To(Equal(want), "%v: a %s ACL", rel, canned)
-				}
+				f := plainWith(ctx, canned, unparsablePolicy)
+				f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release()))
+				r := f.req(http.MethodGet, "plain", "")
+				r.Identity.Admin = true
+				Expect(isPublic(ctx, r)).To(Equal(want), "a %s ACL", canned)
 			},
 			Entry("beside a public-read ACL", "public-read", true),
 			Entry("beside a private ACL", "private", false),

@@ -1,8 +1,9 @@
+//go:build integration
+
 package op_test
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -10,24 +11,22 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/jhoblitt/rgw-go/internal/memstore"
+	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("admin user key, subuser, caps and quota ops", func() {
+var _ = Describe("admin user key, subuser, caps and quota ops", cephtest.CheckCluster, func() {
 	var (
-		store *memstore.Store
+		store *cephsite.Store
 		env   *op.Env
 	)
-	BeforeEach(func() {
-		if storeless.Current() {
-			store, env = nil, &op.Env{Metrics: op.NopMetrics{}}
-			return
-		}
-		store = memstore.New(memstore.Config{Params: meta.ZoneParams{Name: "z1"}})
+	BeforeEach(func(ctx SpecContext) {
+		store = cephsite.New(ctx, cephsite.Config{Params: meta.ZoneParams{Name: "z1"}})
 		admin := meta.NewUserInfo()
 		admin.UserID = meta.UserID{ID: "admin"}
 		admin.DisplayName = "Admin"
@@ -74,6 +73,29 @@ var _ = Describe("admin user key, subuser, caps and quota ops", func() {
 		Expect(err).NotTo(HaveOccurred())
 		return rec.Info
 	}
+	// holdToo adds key to uid's record as radosgw writes it, which keeps no
+	// index of the holders of inactive keys, whoever else holds the id.
+	holdToo := func(uid string, key meta.AccessKey) {
+		GinkgoHelper()
+		create(uid, "", "")
+		encode := func(v cephstate.Encoder) []byte {
+			e := denc.NewEncoder()
+			v.Encode(e, store.Release())
+			return e.Bytes()
+		}
+		pool, ns, oid := store.User(meta.UserID{ID: uid})
+		store.Site.Edit(pool, ns, oid, func(o *cephstate.Object) {
+			d := denc.NewDecoder(o.Data)
+			u := meta.DecodeUserObject(d)
+			Expect(d.Err()).NotTo(HaveOccurred())
+			u.Info.AccessKeys = map[string]meta.AccessKey{key.ID: key}
+			o.Data = encode(u)
+		})
+		if key.Active {
+			pool, ns, oid = store.AccessKey(key.ID)
+			store.Site.Put(pool, ns, oid, encode(meta.UID(uid)))
+		}
+	}
 	newKey := func(uid string) *op.CreateKey {
 		k := op.NewCreateKey()
 		k.UID = meta.ParseUserID(uid)
@@ -107,16 +129,14 @@ var _ = Describe("admin user key, subuser, caps and quota ops", func() {
 			Expect(k.Result.AccessKeys["HDNEZQXZAA6NIWOBOL0U"].Secret).To(Equal("new"))
 			Expect(stored(ctx, "admin2").AccessKeys["HDNEZQXZAA6NIWOBOL0U"].Secret).To(Equal("new"))
 			create("other", "OTHERKEY0000000000AK", "s")
-			flaky := &flakyUsers{Store: store}
-			env.Users = flaky
+			sent := store.Site.Record(cephtap.Writes)
 			k = newKey("admin2")
 			k.Key.AccessKey = "OTHERKEY0000000000AK"
 			k.Key.SecretKey = "s"
 			err := run(ctx, k)
 			Expect(err).To(MatchError(op.ErrKeyExists))
 			Expect(err.Error()).NotTo(ContainSubstring("OTHERKEY0000000000AK"))
-			Expect(flaky.puts).To(BeEmpty(), "generate_key refuses it before any write")
-			env.Users = store
+			Expect(sent.Ops()).To(BeEmpty(), "generate_key refuses it before any write")
 			Expect(stored(ctx, "other").AccessKeys["OTHERKEY0000000000AK"].Secret).To(Equal("s"))
 			k = newKey("admin2")
 			k.Key.AccessKey, k.Key.GenerateKey = "X", false
@@ -132,8 +152,7 @@ var _ = Describe("admin user key, subuser, caps and quota ops", func() {
 			holder.AccessKeys = map[string]meta.AccessKey{"AKDORMANT": {ID: "AKDORMANT", Secret: "s", Active: false}}
 			store.AddUser(holder)
 			create("u", "", "")
-			flaky := &flakyUsers{Store: store}
-			env.Users = flaky
+			sent := store.Site.Record(cephtap.Writes)
 			k := newKey("u")
 			k.Key.AccessKey, k.Key.SecretKey = "AKDORMANT", "mine"
 			err := run(ctx, k)
@@ -146,16 +165,16 @@ var _ = Describe("admin user key, subuser, caps and quota ops", func() {
 			nu.UID, nu.DisplayName = meta.UserID{ID: "newcomer"}, "N"
 			nu.Key.AccessKey, nu.Key.SecretKey = "AKDORMANT", "mine"
 			Expect(run(ctx, nu)).To(MatchError(op.ErrKeyExists))
-			Expect(flaky.puts).To(BeEmpty(), "nothing written")
+			Expect(sent.Ops()).To(BeEmpty(), "nothing written")
 			Expect(stored(ctx, "holder").AccessKeys["AKDORMANT"].Secret).To(Equal("s"))
 		})
 		It("refuses the id when the holder lookup fails, naming no credential", func(ctx SpecContext) {
 			create("u", "", "")
-			env.Users = holderless{Store: store, err: fmt.Errorf("reading the holder of AKLOOKUP: %w", op.ErrInternalError)}
+			store.Site.On(cephtap.Reads, store.Site.At(store.AccessKey("AKLOOKUP"))).Refuse(cephtap.EIO)
 			k := newKey("u")
 			k.Key.AccessKey, k.Key.SecretKey = "AKLOOKUP", "s"
 			err := run(ctx, k)
-			Expect(err).To(MatchError(op.ErrInternalError))
+			Expect(err).To(MatchError(op.ErrUnknown))
 			Expect(err.Error()).NotTo(ContainSubstring("AKLOOKUP"))
 			_, err = store.GetUserByAccessKey(ctx, "AKLOOKUP")
 			Expect(err).To(MatchError(op.ErrNoSuchUser), "nothing written")
@@ -165,22 +184,18 @@ var _ = Describe("admin user key, subuser, caps and quota ops", func() {
 			a.UserID = meta.UserID{ID: "a"}
 			a.AccessKeys = map[string]meta.AccessKey{"AKTWICE": {ID: "AKTWICE", Secret: "sa", Active: false}}
 			store.AddUser(a)
-			b := meta.NewUserInfo()
-			b.UserID = meta.UserID{ID: "b"}
-			b.AccessKeys = map[string]meta.AccessKey{"AKTWICE": {ID: "AKTWICE", Secret: "sb", Active: true}}
-			store.AddUser(b)
+			holdToo("b", meta.AccessKey{ID: "AKTWICE", Secret: "sb", Active: true})
 			k := newKey("a")
 			k.Key.AccessKey, k.Key.GenerateKey, k.Key.Active = "AKTWICE", false, new(true)
 			Expect(run(ctx, k)).To(MatchError(op.ErrKeyExists))
 			Expect(stored(ctx, "a").AccessKeys["AKTWICE"].Active).To(BeFalse())
 		})
 		It("refuses a key modify whose id another user holds inactive", func(ctx SpecContext) {
-			for _, id := range []string{"a", "b"} {
-				u := meta.NewUserInfo()
-				u.UserID = meta.UserID{ID: id}
-				u.AccessKeys = map[string]meta.AccessKey{"AKBOTH": {ID: "AKBOTH", Secret: "s" + id, Active: false}}
-				store.AddUser(u)
-			}
+			a := meta.NewUserInfo()
+			a.UserID = meta.UserID{ID: "a"}
+			a.AccessKeys = map[string]meta.AccessKey{"AKBOTH": {ID: "AKBOTH", Secret: "sa", Active: false}}
+			store.AddUser(a)
+			holdToo("b", meta.AccessKey{ID: "AKBOTH", Secret: "sb", Active: false})
 			k := newKey("b")
 			k.Key.AccessKey, k.Key.SecretKey, k.Key.Active = "AKBOTH", "new", new(true)
 			Expect(run(ctx, k)).To(MatchError(op.ErrKeyExists), "a holds the id, as the first to store it")
@@ -193,23 +208,19 @@ var _ = Describe("admin user key, subuser, caps and quota ops", func() {
 			holder.AccessKeys = map[string]meta.AccessKey{"AKQUIET": {ID: "AKQUIET", Secret: "s", Active: false}}
 			store.AddUser(holder)
 			create("u", "", "")
-			flaky := &flakyUsers{Store: store}
-			env.Users = flaky
+			sent := store.Site.Record(cephtap.Writes)
 			k := newKey("u")
 			k.Key.AccessKey, k.Key.SecretKey, k.Key.Active = "AKQUIET", "mine", new(false)
 			Expect(run(ctx, k)).To(MatchError(op.ErrKeyExists), "two holders would follow any later reactivation")
-			Expect(flaky.puts).To(BeEmpty(), "nothing written")
+			Expect(sent.Ops()).To(BeEmpty(), "nothing written")
 			Expect(stored(ctx, "u").AccessKeys).NotTo(HaveKey("AKQUIET"))
 		})
 		It("lets a modify that leaves the key inactive, or a removal, through where another user holds the id", func(ctx SpecContext) {
-			hold := func(uid string, active bool) {
-				u := meta.NewUserInfo()
-				u.UserID = meta.UserID{ID: uid}
-				u.AccessKeys = map[string]meta.AccessKey{"AKTWICE": {ID: "AKTWICE", Secret: "s" + uid, Active: active}}
-				store.AddUser(u)
-			}
-			hold("a", false)
-			hold("b", true)
+			a := meta.NewUserInfo()
+			a.UserID = meta.UserID{ID: "a"}
+			a.AccessKeys = map[string]meta.AccessKey{"AKTWICE": {ID: "AKTWICE", Secret: "sa", Active: false}}
+			store.AddUser(a)
+			holdToo("b", meta.AccessKey{ID: "AKTWICE", Secret: "sb", Active: true})
 			k := newKey("a")
 			k.Key.AccessKey, k.Key.SecretKey = "AKTWICE", "rotated"
 			Expect(run(ctx, k)).To(Succeed(), "a rotation that keeps the key inactive")
@@ -741,102 +752,54 @@ var _ = Describe("admin user key, subuser, caps and quota ops", func() {
 	})
 
 	Describe("security", func() {
-		ops := func() []op.Op {
-			uid := meta.UserID{ID: "admin"}
-			k := op.NewCreateKey()
-			k.UID, k.Key.AccessKey, k.Key.GenerateKey = uid, "AKIA", true
-			rk := op.NewRemoveKey()
-			rk.UID, rk.Key.AccessKey = uid, "AKIA"
-			cs := op.NewCreateSubuser()
-			cs.UID, cs.Subuser = uid, "s"
-			cs.Key.Type, cs.Key.AccessKey = op.KeyTypeS3, "AKIA"
-			ms := op.NewModifySubuser()
-			ms.UID, ms.Subuser = uid, "s"
-			rs := op.NewRemoveSubuser()
-			rs.UID, rs.Subuser = uid, "s"
-			ac := op.NewAddCaps()
-			ac.UID, ac.Caps = uid, "users=*"
-			rc := op.NewRemoveCaps()
-			rc.UID, rc.Caps = uid, "users=*"
-			gq := op.NewGetUserQuota()
-			gq.UID = uid
-			sq := op.NewSetUserQuota()
-			sq.UID, sq.QuotaType = uid, "user"
-			return []op.Op{k, rk, cs, ms, rs, ac, rc, gq, sq}
-		}
-		It("checks the caps before any user lookup, so a refused caller learns nothing", storeless.Spec, func(ctx SpecContext) {
-			users := new(opfakes.FakeUserStore)
-			env.Users = users
-			for _, o := range ops() {
-				Expect(runAs(ctx, o, meta.Caps{"buckets": meta.CapAll, "user-info-without-keys": meta.CapAll})).
-					To(MatchError(op.ErrAccessDenied), o.Name())
-				other := meta.CapRead
-				if o.Name() == "get_quota_info" {
-					other = meta.CapWrite
-				}
-				Expect(runAs(ctx, o, meta.Caps{"users": other})).To(MatchError(op.ErrAccessDenied), o.Name()+" with the other users bit")
-			}
-			Expect(users.Invocations()).To(BeEmpty())
-		})
 		It("names no credential in an error when the store fails", func(ctx SpecContext) {
 			create("u", "AKSTORED", "s")
-			flaky := &flakyUsers{Store: store}
-			env.Users = flaky
-			flaky.keyReadErr = fmt.Errorf("reading users.keys/AKIALOOKUP: %w", op.ErrInternalError)
+			store.Site.On(cephtap.Reads, store.Site.At(store.AccessKey("AKIALOOKUP"))).Refuse(cephtap.EIO)
 			k := newKey("u")
 			k.Key.AccessKey, k.Key.SecretKey = "AKIALOOKUP", "s"
 			err := run(ctx, k)
-			Expect(err).To(MatchError(op.ErrInternalError), "a failed duplicate check refuses the key")
+			Expect(err).To(MatchError(op.ErrUnknown), "a failed duplicate check refuses the key")
 			Expect(err.Error()).NotTo(ContainSubstring("AKIALOOKUP"))
-			flaky.keyReadErr = nil
-			flaky.putErr = fmt.Errorf("writing users.keys/AKIAPUT with secret SECRETPUT: %w", op.ErrInternalError)
+			store.Site.On(cephtap.Writes, store.Site.At(store.AccessKey("AKIAPUT"))).Refuse(cephtap.EIO)
 			k = newKey("u")
 			k.Key.AccessKey, k.Key.SecretKey = "AKIAPUT", "SECRETPUT"
 			err = run(ctx, k)
-			Expect(err).To(MatchError(op.ErrInternalError))
+			Expect(err).To(MatchError(op.ErrUnknown))
 			Expect(err.Error()).NotTo(ContainSubstring("AKIAPUT"))
 			Expect(err.Error()).NotTo(ContainSubstring("SECRETPUT"))
 			s := newSubuser("u", "sub")
 			s.Key = op.UserKeyParams{Type: op.KeyTypeS3, AccessKey: "AKIAPUT", SecretKey: "SECRETPUT"}
+			store.Site.On(cephtap.Writes, store.Site.At(store.User(meta.UserID{ID: "u"}))).Refuse(cephtap.EIO)
 			err = run(ctx, s)
-			Expect(err).To(MatchError(op.ErrInternalError))
+			Expect(err).To(MatchError(op.ErrUnknown))
 			Expect(err.Error()).NotTo(ContainSubstring("SECRETPUT"))
 		})
 		It("completes a key create on retry after a failed write", func(ctx SpecContext) {
 			create("u", "", "")
-			flaky := &flakyUsers{Store: store, putErr: op.ErrInternalError}
-			env.Users = flaky
+			store.Site.On(cephtap.Writes, store.Site.At(store.AccessKey("AKRETRY"))).Refuse(cephtap.EIO)
 			k := newKey("u")
 			k.Key.AccessKey, k.Key.SecretKey = "AKRETRY", "s"
-			Expect(run(ctx, k)).To(MatchError(op.ErrInternalError))
-			flaky.putErr = nil
+			Expect(run(ctx, k)).To(MatchError(op.ErrUnknown))
 			k = newKey("u")
 			k.Key.AccessKey, k.Key.SecretKey = "AKRETRY", "s"
 			Expect(run(ctx, k)).To(Succeed(), "the stored key is modified, as radosgw's retry modifies it")
 			Expect(stored(ctx, "u").AccessKeys["AKRETRY"].Secret).To(Equal("s"))
-			Expect(flaky.removed).To(BeEmpty(), "nothing is undone by deletion")
 		})
 		It("writes each change against the version it read", func(ctx SpecContext) {
 			create("u", "", "")
-			flaky := &flakyUsers{Store: store}
-			env.Users = flaky
 			a := op.NewAddCaps()
 			a.UID, a.Caps = meta.UserID{ID: "u"}, "usage=read"
+			store.Site.On(cephtap.Writes, store.Site.At(store.User(a.UID))).Before(func(ctx context.Context, _ cephtap.Op) {
+				rec, err := store.GetUser(ctx, a.UID)
+				Expect(err).NotTo(HaveOccurred())
+				rec.Info.DisplayName = "raced"
+				Expect(store.PutUser(ctx, rec, op.PutUserOptions{IfVersion: &rec.Version})).To(Succeed())
+			}).Send()
+			Expect(run(ctx, a)).To(MatchError(op.ErrConcurrentModification))
+			Expect(stored(ctx, "u").DisplayName).To(Equal("raced"))
+			Expect(stored(ctx, "u").Caps).To(BeEmpty())
 			Expect(run(ctx, a)).To(Succeed())
-			Expect(flaky.puts).To(HaveLen(1))
-			Expect(flaky.puts[0].IfVersion).NotTo(BeNil())
-			Expect(flaky.puts[0].IfVersion.Ver).NotTo(BeZero())
+			Expect(stored(ctx, "u").Caps).To(Equal(meta.Caps{"usage": meta.CapRead}))
 		})
 	})
 })
-
-// listing is a metadata store whose listing fails with err.
-// holderless is the memstore's user store failing FindKeyHolder with err.
-type holderless struct {
-	*memstore.Store
-	err error
-}
-
-func (h holderless) FindKeyHolder(context.Context, string) (meta.UserID, error) {
-	return meta.UserID{}, h.err
-}

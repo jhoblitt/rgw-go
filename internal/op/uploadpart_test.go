@@ -1,14 +1,15 @@
+//go:build integration
+
 package op_test
 
 import (
 	"bytes"
 	"context"
 	"crypto/md5" //nolint:gosec // a Content-MD5 is an MD5
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -21,7 +22,48 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
+
+// partHead is the object that holds the head of part n of key's upload id in
+// plain, as radosgw names it when the part is written once.
+func (f *writeFixture) partHead(key, id string, n int) *cephstate.Object {
+	GinkgoHelper()
+	p := f.headOf(meta.ObjKey{Name: key})
+	oid := fmt.Sprintf("%s__multipart_%s.%s.%d", f.rec.Info.Bucket.Marker, key, id, n)
+	o := f.site().Site.Object(p.pool, p.ns, oid)
+	Expect(o).NotTo(BeNil(), oid)
+	return o
+}
+
+// copyLender is a store of uploads that notes in lent, as lender does for
+// CopyObject, how many heads had been given back when a part's copy ended.
+type copyLender struct {
+	op.MultipartStore
+	lent *lender
+}
+
+func (l copyLender) CopyPart(ctx context.Context, up *op.Upload, n int, src *op.ObjectState, rng op.ByteRange) (*op.PartResult, error) {
+	l.lent.copies.Add(1)
+	defer func() { l.lent.releasedAtCopy.Store(l.lent.released.Load()) }()
+	return l.MultipartStore.CopyPart(ctx, up, n, src, rng)
+}
+
+// partParams is a store of uploads that notes the request id and the
+// Content-MD5 each part comes with, which the driver leaves out of the part's
+// head, as radosgw does.
+type partParams struct {
+	op.MultipartStore
+	tags []string
+	md5s [][]byte
+}
+
+func (s *partParams) PutPart(ctx context.Context, up *op.Upload, n int, body io.Reader, p op.PutParams) (*op.PartResult, error) {
+	s.tags, s.md5s = append(s.tags, p.Tag), append(s.md5s, p.ContentMD5)
+	return s.MultipartStore.PutPart(ctx, up, n, body, p)
+}
 
 // verdictAfter delivers data whole, with no error, and fails the Read after
 // it with err, as a single-chunk payload's verifier gives its verdict only
@@ -40,53 +82,16 @@ func (v *verdictAfter) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// partOf is alice's part n of upload id carrying body.
-func (f *writeFixture) partOf(id string, n int, body string) *op.UploadPart {
-	return &op.UploadPart{
-		UploadID: id, PartNumber: n, Body: strings.NewReader(body), Size: int64(len(body)),
-		ACL: acl.DefaultPolicy(f.alice.Owner, "Alice"),
-	}
-}
-
-// copyPartOf is alice's part n of upload id copied from plain's key.
-func (f *writeFixture) copyPartOf(id string, n int, key, rng string) *op.UploadPart {
-	o := &op.UploadPart{
-		UploadID: id, PartNumber: n, CopySource: true, SrcBucket: "plain", SrcKey: meta.ObjKey{Name: key},
-		ACL: acl.DefaultPolicy(f.alice.Owner, "Alice"),
-	}
-	if rng != "" {
-		o.Range = new(rng)
-	}
-	return o
-}
-
-// parts are the parts the store holds for key's upload id in plain.
-func (f *writeFixture) parts(ctx context.Context, key, id string) []op.Part {
-	GinkgoHelper()
-	up, err := f.upload(ctx, key, id)
-	Expect(err).NotTo(HaveOccurred())
-	res, err := f.store.ListParts(ctx, up, 0, 1000)
-	Expect(err).NotTo(HaveOccurred())
-	return res.Parts
-}
-
-var _ = Describe("UploadPart", func() {
+var _ = Describe("UploadPart", cephtest.CheckCluster, func() {
 	var (
 		f  *writeFixture
 		id string
 	)
 	BeforeEach(func(ctx SpecContext) {
-		f = newMPFixture(ctx, denc.Squid)
+		f = newMPSite(ctx)
 		id = f.initUpload(ctx, "k")
 	})
 
-	It("is radosgw's put_obj, a write of s3:PutObject, for both forms", func() {
-		for _, o := range []*op.UploadPart{{}, {CopySource: true}} {
-			Expect(o.Name()).To(Equal("put_obj"))
-			Expect(o.Action()).To(Equal(policy.S3PutObject))
-			Expect(o.OpMask()).To(Equal(op.OpTypeWrite))
-		}
-	})
 	It("stores the body as the part and reports its ETag", func(ctx SpecContext) {
 		o := f.partOf(id, 3, "hello")
 		Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))).To(Succeed())
@@ -96,19 +101,19 @@ var _ = Describe("UploadPart", func() {
 		Expect(f.store.Usage()).To(BeEmpty(), "the handler logs usage, not the op")
 	})
 	It("passes the request's attrs with the ACL, the length, the Content-MD5 and the request id to the store", func(ctx SpecContext) {
-		stub := &opfakes.FakeMultipartStore{}
-		stub.PutPartReturns(&op.PartResult{ETag: "e"}, nil)
-		f.env.Multipart = stub
 		o := f.partOf(id, 2, "hello")
 		o.Attrs = map[string][]byte{meta.AttrContentType: []byte("text/plain\x00")}
-		o.ContentMD5 = []byte("0123456789abcdef")
+		sum := md5.Sum([]byte("hello")) //nolint:gosec // a Content-MD5 is an MD5
+		o.ContentMD5 = sum[:]
+		parts := &partParams{MultipartStore: f.store}
+		f.env.Multipart = parts
 		Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))).To(Succeed())
-		_, up, n, body, p := stub.PutPartArgsForCall(0)
-		Expect([]any{up.ID, up.Bucket.Info.Bucket.Name, up.Key, n}).To(Equal([]any{id, "plain", meta.ObjKey{Name: "k"}, 2}))
-		Expect(body).To(BeIdenticalTo(o.Body))
-		Expect(p.Attrs).To(Equal(map[string][]byte{meta.AttrContentType: []byte("text/plain\x00"), meta.AttrACL: f.aliceACL}))
-		Expect(up.Attrs).To(Equal(p.Attrs))
-		Expect([]any{p.Size, p.ContentMD5, p.Tag}).To(Equal([]any{int64(5), []byte("0123456789abcdef"), writeReqID}))
+		Expect(f.parts(ctx, "k", id)).To(ConsistOf(And(
+			HaveField("Number", 2), HaveField("Size", uint64(5)), HaveField("ETag", md5Hex([]byte("hello"))))))
+		Expect(f.partHead("k", id, 2).Xattrs).To(And(
+			HaveKeyWithValue(meta.AttrContentType, []byte("text/plain\x00")), HaveKeyWithValue(meta.AttrACL, f.aliceACL)))
+		Expect(parts.tags).To(Equal([]string{writeReqID}))
+		Expect(parts.md5s).To(Equal([][]byte{sum[:]}))
 		Expect(o.Attrs).To(HaveLen(1), "the request's attrs stay as the handler gave them")
 	})
 	It("reports BadDigest for a body whose MD5 is not the Content-MD5, storing nothing", func(ctx SpecContext) {
@@ -167,15 +172,14 @@ var _ = Describe("UploadPart", func() {
 		Expect(authz.VerifyBucketInCallCount()+authz.VerifyObjectInCallCount()).To(BeZero(), "no source to check")
 	})
 	It("writes nothing for a requester refused write permission", func(ctx SpecContext) {
-		stub := &opfakes.FakeMultipartStore{}
-		stub.PutPartReturns(&op.PartResult{}, nil)
-		f.env.Multipart = stub
+		objects, uploads := f.objectOps(), f.site().Site.Record(f.at(f.uploadOf("k", id)))
 		r := f.req(http.MethodPut, "plain", "k")
 		r.Identity = f.bob
 		o := f.partOf(id, 1, "")
 		o.Body, o.Size = failingReader{}, 1
 		Expect(op.Run(ctx, o, r)).To(MatchError(op.ErrAccessDenied))
-		Expect(stub.Invocations()).To(BeEmpty())
+		Expect(objects.Ops()).To(BeEmpty())
+		Expect(uploads.Ops()).To(BeEmpty())
 	})
 	Describe("a Content-Length over rgw_max_put_size", func() {
 		BeforeEach(func() { f.conf["rgw_max_put_size"] = "10" })
@@ -200,41 +204,47 @@ var _ = Describe("UploadPart", func() {
 		})
 	})
 	Describe("the quota", func() {
-		var stats *opfakes.FakeStatsStore
-		BeforeEach(func() {
-			stats = &opfakes.FakeStatsStore{}
-			f.env.Stats = stats
-		})
+		// under has plain's quota be q. plain holds small, 1024 bytes, and the
+		// upload, which counts as an object without a size.
+		under := func(ctx context.Context, q meta.Quota) {
+			GinkgoHelper()
+			q.Enabled = true
+			editBucket(ctx, f.store, func(rec *op.BucketRecord) { rec.Info.Quota = q })
+		}
+		// announce sends a part of size whose body fails when it is read.
+		announce := func(ctx context.Context, size int64, system bool) error {
+			o := f.partOf(id, 1, "")
+			o.Body, o.Size = errReader{op.ErrRequestTimeout}, size
+			r := f.req(http.MethodPut, "plain", "k")
+			r.Identity.System = system
+			return op.Run(ctx, o, r)
+		}
 
 		It("is checked against the announced size, one object, for the bucket's owner, before the body", func(ctx SpecContext) {
-			stats.CheckQuotaReturns(op.ErrQuotaExceeded)
-			o := f.partOf(id, 1, "")
-			o.Body, o.Size = failingReader{}, 5
-			Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrQuotaExceeded))
-			_, rec, owner, n, objs := stats.CheckQuotaArgsForCall(0)
-			Expect([]any{rec.Info.Bucket.Name, owner, n, objs}).To(Equal([]any{"plain", f.alice.Owner, int64(5), int64(1)}))
-		})
-		It("is checked for a copy against the request's own length, as radosgw's first check reads it", func(ctx SpecContext) {
-			f.put(ctx, "src", []byte("hello"))
-			stats.CheckQuotaReturns(op.ErrQuotaExceeded)
-			stub := &opfakes.FakeMultipartStore{}
-			f.env.Multipart = stub
-			Expect(op.Run(ctx, f.copyPartOf(id, 1, "src", ""), f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrQuotaExceeded))
-			_, _, _, n, _ := stats.CheckQuotaArgsForCall(0)
-			Expect(n).To(BeZero())
-			Expect(stub.CopyPartCallCount()).To(BeZero())
+			under(ctx, meta.Quota{MaxSize: 1024 + 5, MaxObjects: 3, CheckOnRaw: true})
+			Expect(announce(ctx, 6, false)).To(MatchError(op.ErrQuotaExceeded))
+			Expect(announce(ctx, 5, false)).To(MatchError(op.ErrRequestTimeout), "the body is read")
+			under(ctx, meta.Quota{MaxSize: -1, MaxObjects: 2})
+			Expect(announce(ctx, 1, false)).To(MatchError(op.ErrQuotaExceeded))
+			editBucket(ctx, f.store, func(rec *op.BucketRecord) { rec.Info.Quota.Enabled = false })
+			Expect(announce(ctx, 1, false)).To(MatchError(op.ErrRequestTimeout), "the body is read")
+			owner, err := f.store.GetUser(ctx, f.alice.User.UserID)
+			Expect(err).NotTo(HaveOccurred())
+			owner.Info.UserQuota = meta.Quota{Enabled: true, MaxSize: -1, MaxObjects: 0}
+			Expect(f.store.PutUser(ctx, owner, op.PutUserOptions{IfVersion: &owner.Version})).To(Succeed())
+			Expect(announce(ctx, 1, false)).To(MatchError(op.ErrQuotaExceeded))
 		})
 		It("is not checked for a body of unknown length", func(ctx SpecContext) {
+			under(ctx, meta.Quota{MaxSize: -1, MaxObjects: 1})
+			Expect(announce(ctx, 1, false)).To(MatchError(op.ErrQuotaExceeded))
+			Expect(announce(ctx, -1, false)).To(MatchError(op.ErrRequestTimeout), "the body is read")
 			o := f.partOf(id, 1, "x")
 			o.Size = -1
-			Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))).To(Succeed())
-			Expect(stats.CheckQuotaCallCount()).To(BeZero())
+			Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrQuotaExceeded), "once its length is known")
 		})
 		It("is not checked for a system request", func(ctx SpecContext) {
-			r := f.req(http.MethodPut, "plain", "k")
-			r.Identity.System = true
-			Expect(op.Run(ctx, f.partOf(id, 1, "x"), r)).To(Succeed())
-			Expect(stats.CheckQuotaCallCount()).To(BeZero())
+			under(ctx, meta.Quota{MaxSize: -1, MaxObjects: 1})
+			Expect(announce(ctx, 1, true)).To(MatchError(op.ErrRequestTimeout), "the body is read")
 		})
 	})
 
@@ -264,11 +274,8 @@ var _ = Describe("UploadPart", func() {
 		})
 		DescribeTable("answers InvalidRange for a range past the source, writing nothing",
 			func(ctx SpecContext, rng string) {
-				stub := &opfakes.FakeMultipartStore{}
-				stub.CopyPartReturns(&op.PartResult{}, nil)
-				f.env.Multipart = stub
 				Expect(op.Run(ctx, f.copyPartOf(id, 1, "src", rng), f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrInvalidRange))
-				Expect(stub.CopyPartCallCount()).To(BeZero())
+				Expect(f.parts(ctx, "k", id)).To(BeEmpty())
 			},
 			Entry("one starting at its end", "bytes=65536-70000"),
 			Entry("one ending past its end, whose next piece range_to_ofs refuses", "bytes=0-65536"),
@@ -281,70 +288,48 @@ var _ = Describe("UploadPart", func() {
 			Expect(o.ETag).To(Equal(md5Hex(nil)))
 		})
 		It("hands the store the source state it authorized, the range and the part's attrs", func(ctx SpecContext) {
-			stub := &opfakes.FakeMultipartStore{}
-			stub.CopyPartReturns(&op.PartResult{ETag: "e"}, nil)
-			f.env.Multipart = stub
 			o := f.copyPartOf(id, 4, "src", "bytes=10-19")
 			o.Attrs = map[string][]byte{meta.AttrContentType: []byte("text/plain\x00")}
 			Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))).To(Succeed())
-			_, up, n, st, rng := stub.CopyPartArgsForCall(0)
-			Expect([]any{up.ID, up.Key, n, rng}).To(Equal([]any{id, meta.ObjKey{Name: "k"}, 4, op.ByteRange{Offset: 10, Length: 10}}))
-			Expect(up.Attrs).To(Equal(map[string][]byte{meta.AttrContentType: []byte("text/plain\x00"), meta.AttrACL: f.aliceACL}))
-			Expect([]any{st.Key.Name, st.Exists, st.Size}).To(Equal([]any{"src", true, uint64(len(src))}))
-			Expect(stub.PutPartCallCount()).To(BeZero())
+			Expect(o.ETag).To(Equal(md5Hex(src[10:20])))
+			Expect(f.parts(ctx, "k", id)).To(ConsistOf(And(HaveField("Number", 4), HaveField("Size", uint64(10)))))
+			Expect(f.partHead("k", id, 4).Xattrs).To(And(
+				HaveKeyWithValue(meta.AttrContentType, []byte("text/plain\x00")), HaveKeyWithValue(meta.AttrACL, f.aliceACL)))
 		})
 		It("sizes the range by the source's uncompressed length", func(ctx SpecContext) {
-			objs := &opfakes.FakeObjectStore{}
-			objs.PrefetchObjectReturns(&op.ObjectState{
-				Exists: true, Key: meta.ObjKey{Name: "src"}, Size: 10, Compression: &meta.CompressionInfo{OrigSize: 1000},
-				Attrs: map[string][]byte{meta.AttrACL: f.aliceACL, meta.AttrETag: []byte("e")},
-			}, nil)
-			f.env.Objects = objs
-			stub := &opfakes.FakeMultipartStore{}
-			stub.CopyPartReturns(&op.PartResult{}, nil)
-			f.env.Multipart = stub
-			Expect(op.Run(ctx, f.copyPartOf(id, 1, "src", ""), f.req(http.MethodPut, "plain", "k"))).To(Succeed())
-			_, _, _, _, rng := stub.CopyPartArgsForCall(0)
-			Expect(rng).To(Equal(op.ByteRange{Offset: 0, Length: 1000}))
-			Expect(op.Run(ctx, f.copyPartOf(id, 1, "src", "bytes=500-999"), f.req(http.MethodPut, "plain", "k"))).To(Succeed())
-			_, _, _, _, rng = stub.CopyPartArgsForCall(1)
-			Expect(rng).To(Equal(op.ByteRange{Offset: 500, Length: 500}))
+			f = newCompressedSite(ctx)
+			f.env.Multipart = f.store
+			id = f.initUpload(ctx, "k")
+			long := bytes.Repeat([]byte("0123456789"), 1000)
+			f.put(ctx, "src", long)
+			Expect(f.stat(ctx, "src").Size).To(BeNumerically("<", 5000), "what the pool holds of it")
+			o := f.copyPartOf(id, 1, "src", "")
+			Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))).To(Succeed())
+			Expect(o.ETag).To(Equal(md5Hex(long)))
+			o = f.copyPartOf(id, 2, "src", "bytes=5005-9999")
+			Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))).To(Succeed())
+			Expect(o.ETag).To(Equal(md5Hex(long[5005:])))
+			Expect(op.Run(ctx, f.copyPartOf(id, 3, "src", "bytes=5005-10000"), f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrInvalidRange))
 		})
 		Describe("the source's prefetched head", func() {
-			var (
-				partStub           *opfakes.FakeMultipartStore
-				srcState           *op.ObjectState
-				released, atCopied atomic.Int32
-			)
+			var lent *lender
 			BeforeEach(func() {
-				released.Store(0)
-				atCopied.Store(-1)
-				srcState = &op.ObjectState{
-					Exists: true, Key: meta.ObjKey{Name: "src"}, Size: 5, Head: []byte("hello"),
-					Attrs:       map[string][]byte{meta.AttrACL: f.aliceACL, meta.AttrETag: []byte("e")},
-					HeadRelease: sync.OnceFunc(func() { released.Add(1) }),
-				}
-				objs := &opfakes.FakeObjectStore{}
-				objs.PrefetchObjectReturns(srcState, nil)
-				f.env.Objects = objs
-				partStub = &opfakes.FakeMultipartStore{}
-				partStub.CopyPartCalls(func(context.Context, *op.Upload, int, *op.ObjectState, op.ByteRange) (*op.PartResult, error) {
-					atCopied.Store(released.Load())
-					return &op.PartResult{ETag: "e"}, nil
-				})
-				f.env.Multipart = partStub
+				lent = &lender{ObjectStore: f.store}
+				f.env.Objects, f.env.Multipart = lent, copyLender{MultipartStore: f.store, lent: lent}
 			})
 			It("is held while the store copies the part, and given back, dropped, when the op is over", func(ctx SpecContext) {
 				Expect(op.Run(ctx, f.copyPartOf(id, 1, "src", ""), f.req(http.MethodPut, "plain", "k"))).To(Succeed())
-				Expect(partStub.CopyPartCallCount()).To(Equal(1))
-				Expect(atCopied.Load()).To(BeZero(), "the part reads the head while it is copied, so the head was still held")
-				Expect(released.Load()).To(BeEquivalentTo(1))
-				Expect(srcState.Head).To(BeNil())
+				Expect(lent.lent()).To(Equal(1))
+				Expect(lent.copies.Load()).To(BeEquivalentTo(1))
+				Expect(lent.releasedAtCopy.Load()).To(BeZero(), "the part reads the head while it is copied, so the head was still held")
+				Expect(lent.released.Load()).To(BeEquivalentTo(1))
+				Expect(lent.prefetched[0].Head).To(BeNil())
 			})
 			It("is given back when the store's copy fails", func(ctx SpecContext) {
-				partStub.CopyPartReturns(nil, errCopyFailed)
-				Expect(op.Run(ctx, f.copyPartOf(id, 1, "src", ""), f.req(http.MethodPut, "plain", "k"))).To(MatchError(errCopyFailed))
-				Expect(released.Load()).To(BeEquivalentTo(1))
+				f.site().Site.On(cephtap.Writes, f.at(f.uploadOf("k", id))).Refuse(cephtap.EIO)
+				Expect(op.Run(ctx, f.copyPartOf(id, 1, "src", ""), f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrUnknown))
+				Expect(lent.lent()).To(Equal(1))
+				Expect(lent.released.Load()).To(BeEquivalentTo(1))
 			})
 		})
 		DescribeTable("refuses a range radosgw's parse refuses before checking permissions",
@@ -409,11 +394,8 @@ var _ = Describe("UploadPart", func() {
 				fake := &opfakes.FakeAuthorizer{}
 				refuse(fake)
 				f.env.Authz = fake
-				stub := &opfakes.FakeMultipartStore{}
-				stub.CopyPartReturns(&op.PartResult{}, nil)
-				f.env.Multipart = stub
 				Expect(op.Run(ctx, f.copyPartOf(id, 1, "src", ""), f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrAccessDenied))
-				Expect(stub.Invocations()).To(BeEmpty())
+				Expect(f.parts(ctx, "k", id)).To(BeEmpty())
 			},
 			Entry("the source bucket's", func(a *opfakes.FakeAuthorizer) { a.VerifyBucketInReturns(op.ErrAccessDenied) }),
 			Entry("the source object's", func(a *opfakes.FakeAuthorizer) { a.VerifyObjectInReturns(op.ErrAccessDenied) }),
@@ -434,31 +416,17 @@ var _ = Describe("UploadPart", func() {
 		})
 		It("refuses a missing source itself when the authorizer lets it through, reaching no store", func(ctx SpecContext) {
 			f.env.Authz = &opfakes.FakeAuthorizer{}
-			stub := &opfakes.FakeMultipartStore{}
-			stub.CopyPartReturns(&op.PartResult{}, nil)
-			f.env.Multipart = stub
 			Expect(op.Run(ctx, f.copyPartOf(id, 1, "missing", ""), f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrNoSuchKey))
-			Expect(stub.Invocations()).To(BeEmpty())
+			Expect(f.parts(ctx, "k", id)).To(BeEmpty())
 		})
 		It("does not copy a missing source for an admin let through a refusal", func(ctx SpecContext) {
 			fake := &opfakes.FakeAuthorizer{}
 			fake.VerifyObjectInReturns(op.ErrAccessDenied)
 			f.env.Authz = fake
-			stub := &opfakes.FakeMultipartStore{}
-			f.env.Multipart = stub
 			r := f.req(http.MethodPut, "plain", "k")
 			r.Identity.Admin = true
 			Expect(op.Run(ctx, f.copyPartOf(id, 1, "missing", ""), r)).To(MatchError(op.ErrNoSuchKey))
-			Expect(stub.CopyPartCallCount()).To(BeZero())
-		})
-		It("refuses a store that reports no source state rather than failing open", func(ctx SpecContext) {
-			objs := &opfakes.FakeObjectStore{}
-			objs.PrefetchObjectReturns(nil, nil)
-			f.env.Objects = objs
-			stub := &opfakes.FakeMultipartStore{}
-			f.env.Multipart = stub
-			Expect(op.Run(ctx, f.copyPartOf(id, 1, "src", ""), f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrNoSuchKey))
-			Expect(stub.CopyPartCallCount()).To(BeZero())
+			Expect(f.parts(ctx, "k", id)).To(BeEmpty())
 		})
 		It("refuses a source whose ACL does not decode before checking its permission", func(ctx SpecContext) {
 			f.putAttrs(ctx, "bad", "x", map[string][]byte{meta.AttrACL: {0xff}})
@@ -471,17 +439,9 @@ var _ = Describe("UploadPart", func() {
 			Expect(op.Run(ctx, f.copyPartOf("2~nope", 1, "src", "bytes=99999-99999"), f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrNoSuchUpload))
 		})
 		DescribeTable("refuses a source transitioned to a cloud tier, with a range or not",
-			func(ctx SpecContext, release denc.Release, tier, rng string, refused bool) {
-				f = newMPFixture(ctx, release)
-				id = f.initUpload(ctx, "k")
-				objs := &opfakes.FakeObjectStore{}
-				m := meta.NewManifest()
-				m.TierType = tier
-				objs.PrefetchObjectReturns(&op.ObjectState{Exists: true, Key: meta.ObjKey{Name: "src"}, Size: 10, Manifest: &m, Attrs: map[string][]byte{meta.AttrACL: f.aliceACL}}, nil)
-				f.env.Objects = objs
-				stub := &opfakes.FakeMultipartStore{}
-				stub.CopyPartReturns(&op.PartResult{}, nil)
-				f.env.Multipart = stub
+			func(ctx SpecContext, tier, rng string, refused bool) {
+				f.put(ctx, "src", []byte("0123456789"))
+				f.tiered("src", tier)
 				err := op.Run(ctx, f.copyPartOf(id, 1, "src", rng), f.req(http.MethodPut, "plain", "k"))
 				if !refused {
 					Expect(err).NotTo(HaveOccurred())
@@ -489,30 +449,27 @@ var _ = Describe("UploadPart", func() {
 				}
 				Expect(err).To(MatchError(op.ErrInvalidObjectState))
 				Expect(messageOf(err)).To(Equal("This object was transitioned to cloud-s3"))
-				Expect(stub.CopyPartCallCount()).To(BeZero())
+				Expect(f.parts(ctx, "k", id)).To(BeEmpty())
 			},
-			Entry("cloud-s3 on Squid", denc.Squid, meta.TierTypeCloudS3, "", true),
-			Entry("cloud-s3 on Squid with a range, which radosgw does not check", denc.Squid, meta.TierTypeCloudS3, "bytes=0-1", true),
-			Entry("cloud-s3-glacier on Squid, which Squid does not know", denc.Squid, meta.TierTypeCloudS3Glacier, "", false),
-			Entry("cloud-s3-glacier on Tentacle", denc.Tentacle, meta.TierTypeCloudS3Glacier, "", true),
-			Entry("cloud-s3 on Tentacle, whatever its size", denc.Tentacle, meta.TierTypeCloudS3, "", true),
-			Entry("no tier", denc.Tentacle, "", "", false),
+			Entry("cloud-s3 on Squid", cephtest.On(denc.Squid), meta.TierTypeCloudS3, "", true),
+			Entry("cloud-s3 on Squid with a range, which radosgw does not check", cephtest.On(denc.Squid), meta.TierTypeCloudS3, "bytes=0-1", true),
+			Entry("cloud-s3-glacier on Squid, which Squid does not know", cephtest.On(denc.Squid), meta.TierTypeCloudS3Glacier, "", false),
+			Entry("cloud-s3-glacier on Tentacle", cephtest.On(denc.Tentacle), meta.TierTypeCloudS3Glacier, "", true),
+			Entry("cloud-s3 on Tentacle, whatever its size", cephtest.On(denc.Tentacle), meta.TierTypeCloudS3, "", true),
+			Entry("no tier", "", "", false),
 		)
 		DescribeTable("checks the x-amz-copy-source-if-* conditions against the state it copies, which radosgw ignores",
 			func(ctx SpecContext, set func(o *op.UploadPart), want error) {
-				stub := &opfakes.FakeMultipartStore{}
-				stub.CopyPartReturns(&op.PartResult{}, nil)
-				f.env.Multipart = stub
 				o := f.copyPartOf(id, 1, "src", "")
 				set(o)
 				err := op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))
 				if want == nil {
 					Expect(err).NotTo(HaveOccurred())
-					Expect(stub.CopyPartCallCount()).To(Equal(1))
+					Expect(f.parts(ctx, "k", id)).To(HaveLen(1))
 					return
 				}
 				Expect(err).To(MatchError(want))
-				Expect(stub.CopyPartCallCount()).To(BeZero())
+				Expect(f.parts(ctx, "k", id)).To(BeEmpty())
 			},
 			Entry("If-Match naming the source's ETag, quoted, copies", func(o *op.UploadPart) { o.IfMatch = new(`"` + md5Hex(src) + `"`) }, nil),
 			Entry("If-Match naming another ETag fails", func(o *op.UploadPart) { o.IfMatch = new(md5Hex([]byte("other"))) }, op.ErrPreconditionFailed),
@@ -528,21 +485,14 @@ var _ = Describe("UploadPart", func() {
 			Entry("a date radosgw does not parse is InvalidArgument", func(o *op.UploadPart) { o.IfModifiedSince = new("yesterday") }, op.ErrInvalidArgument),
 		)
 		It("reads the version the source names and hands the store that state", func(ctx SpecContext) {
-			objs := &opfakes.FakeObjectStore{}
-			st := &op.ObjectState{Exists: true, Key: meta.ObjKey{Name: "src", Instance: "v1"}, Size: 3, Attrs: map[string][]byte{meta.AttrACL: f.aliceACL}}
-			objs.PrefetchObjectReturns(st, nil)
-			f.env.Objects = objs
-			stub := &opfakes.FakeMultipartStore{}
-			stub.CopyPartReturns(&op.PartResult{}, nil)
-			f.env.Multipart = stub
+			f.putVersion(ctx, "src", "v1", "one")
+			reads := f.site().Site.Record(cephtap.Reads, f.at(f.headOf(meta.ObjKey{Name: "src", Instance: "v1"})))
 			o := f.copyPartOf(id, 1, "src", "")
 			o.SrcKey.Instance = "v1"
 			Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))).To(Succeed())
-			_, _, key := objs.PrefetchObjectArgsForCall(0)
-			Expect(key).To(Equal(meta.ObjKey{Name: "src", Instance: "v1"}))
-			_, _, _, got, rng := stub.CopyPartArgsForCall(0)
-			Expect(got).To(BeIdenticalTo(st))
-			Expect(rng).To(Equal(op.ByteRange{Offset: 0, Length: 3}))
+			Expect(reads.Ops()).To(HaveLen(1), "the store copies what the op read, and reads no head again")
+			Expect(o.ETag).To(Equal(md5Hex([]byte("one"))))
+			Expect(f.parts(ctx, "k", id)).To(ConsistOf(HaveField("Size", uint64(3))))
 		})
 
 		Describe("the source's ACLs, when no policy decides", func() {
@@ -551,15 +501,11 @@ var _ = Describe("UploadPart", func() {
 				bobID string
 			)
 			BeforeEach(func(ctx SpecContext) {
-				f.env.Authz = authz.New(authz.DefaultConfig(denc.Squid))
+				f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release()))
 				u := meta.NewUserInfo()
 				u.UserID, u.DisplayName, u.Type = meta.UserID{ID: "bob"}, "Bob", meta.IdentityRGW
 				bob = op.Identity{User: &u, Owner: meta.UserOwner(u.UserID), OpMask: op.OpTypeAll, AccessKey: "bob"}
-				_, err := f.store.CreateBucket(ctx, op.CreateBucketParams{
-					Name: "bobs", Owner: bob.Owner, Placement: meta.PlacementRule{Name: "default-placement"},
-					Attrs: map[string][]byte{meta.AttrACL: encodedPolicy(acl.DefaultPolicy(bob.Owner, "Bob"))},
-				})
-				Expect(err).NotTo(HaveOccurred())
+				f.addBucket(ctx, "bobs", bob, map[string][]byte{meta.AttrACL: encodedPolicy(acl.DefaultPolicy(bob.Owner, "Bob"))})
 				r := f.req(http.MethodPost, "bobs", "dst")
 				r.Identity = bob
 				init := &op.InitMultipart{ACL: acl.DefaultPolicy(bob.Owner, "Bob")}
@@ -667,12 +613,11 @@ var _ = Describe("UploadPart", func() {
 			Expect(f.parts(ctx, "k", id)).To(BeEmpty())
 		})
 		It("refuses a copy's storage class the zone lacks before reading the source, as init_permissions checks it", func(ctx SpecContext) {
-			objects := &opfakes.FakeObjectStore{}
-			f.env.Objects = objects
+			objects := f.objectOps()
 			o := f.copyPartOf(id, 1, "src", "")
 			o.SrcBucket, o.StorageClass = "nope", "NOPE"
 			Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrInvalidArgument))
-			Expect(objects.PrefetchObjectCallCount()).To(BeZero())
+			Expect(objects.Ops()).To(BeEmpty())
 		})
 		DescribeTable("answers a requester whose op mask refuses the write an identical 403 before reading anything of the source, as verify_op_mask precedes read_obj_policy",
 			func(ctx SpecContext, srcBucket, srcKey string) {
@@ -681,7 +626,7 @@ var _ = Describe("UploadPart", func() {
 				o.SrcBucket = srcBucket
 				Expect(op.AsError(op.Run(ctx, o, r))).To(Equal(op.ErrAccessDenied))
 				Expect(*loaded).To(Equal([]string{"plain"}), "only the destination is loaded")
-				Expect(objects.PrefetchObjectCallCount()).To(BeZero())
+				Expect(objects.Ops()).To(BeEmpty())
 			},
 			Entry("a source bucket that does not exist", "nope", "src"),
 			Entry("a source key that does not exist", "plain", "nope"),
@@ -690,13 +635,12 @@ var _ = Describe("UploadPart", func() {
 		)
 		DescribeTable("answers a requester the destination refuses 403 before reading anything of the source",
 			func(ctx SpecContext, srcBucket, srcKey string) {
-				objects := &opfakes.FakeObjectStore{}
-				f.env.Objects = objects
+				objects := f.objectOps()
 				r := f.req(http.MethodPut, "plain", "k")
 				r.Identity = f.bob
 				o := &op.UploadPart{UploadID: id, PartNumber: 1, CopySource: true, SrcBucket: srcBucket, SrcKey: meta.ObjKey{Name: srcKey}}
 				Expect(op.Run(ctx, o, r)).To(MatchError(op.ErrAccessDenied))
-				Expect(objects.PrefetchObjectCallCount()).To(BeZero())
+				Expect(objects.Ops()).To(BeEmpty())
 			},
 			Entry("a source bucket that does not exist", "nope", "src"),
 			Entry("a source key that does not exist", "plain", "nope"),

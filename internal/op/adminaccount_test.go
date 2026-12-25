@@ -1,7 +1,10 @@
+//go:build integration
+
 package op_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -9,38 +12,50 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
 	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/radosclient"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("admin account ops", func() {
+func accountGetOp() op.Op {
+	return &op.GetAccountInfo{Params: op.AccountParams{ID: "RGW00000000000000001"}}
+}
+
+func accountRemoveOp() op.Op {
+	return &op.RemoveAccount{Params: op.AccountParams{ID: "RGW00000000000000001"}}
+}
+
+func accountCreateOp() op.Op {
+	return &op.CreateAccount{Params: op.AccountParams{ID: "RGW00000000000000002"}}
+}
+
+func accountModifyOp() op.Op {
+	return &op.ModifyAccount{Params: op.AccountParams{ID: "RGW00000000000000001", MaxUsers: new(int32(2))}}
+}
+
+var _ = Describe("admin account ops", cephtest.CheckCluster, func() {
 	const (
 		id1 = "RGW00000000000000001"
 		id2 = "RGW00000000000000002"
 	)
 	var (
-		store *memstore.Store
+		store *cephsite.Store
 		env   *op.Env
 	)
-	newEnv := func(rel denc.Release) {
-		if storeless.Current() {
-			store, env = nil, &op.Env{Metrics: op.NopMetrics{}}
-			return
-		}
+	BeforeEach(func(ctx SpecContext) {
 		pools := meta.NewZonePlacementInfo()
 		pools.StorageClasses = meta.ZoneStorageClasses{meta.StorageClassStandard: {}}
-		store = memstore.New(memstore.Config{Release: rel, Params: meta.ZoneParams{
+		store = cephsite.New(ctx, cephsite.Config{Params: meta.ZoneParams{
 			Name: "z1", PlacementPools: map[string]meta.ZonePlacementInfo{"default-placement": pools},
 		}})
 		env = &op.Env{
 			Zone: store, Users: store, Accounts: store, Buckets: store, Objects: store, Multipart: store,
 			Stats: store, BucketAdmin: store, Metadata: store, Usage: store, Metrics: op.NopMetrics{},
 		}
-	}
-	BeforeEach(func() { newEnv(denc.Squid) })
+	})
 	runAs := func(ctx context.Context, o op.Op, caps meta.Caps) error {
 		u := meta.NewUserInfo()
 		u.UserID = meta.UserID{ID: "admin"}
@@ -101,28 +116,6 @@ var _ = Describe("admin account ops", func() {
 				seen[got.ID] = true
 			}
 		})
-		DescribeTable("refuses an account name validate_name refuses, writing nothing", storeless.Spec,
-			func(ctx SpecContext, name, msg string) {
-				err := run(ctx, &op.CreateAccount{Params: op.AccountParams{ID: id1, Name: name}})
-				Expect(err).To(MatchError(op.ErrInvalidArgument))
-				Expect(op.AsError(err).Message).To(Equal(msg))
-			},
-			Entry("the tenant delimiter", "a$b", "account name must not contain $"),
-			Entry("the metadata delimiter", "a:b", "account name must not contain :"),
-			Entry("invalid UTF-8", "a\xffb", "account name must be valid utf8"),
-			Entry("a UTF-16 surrogate", "a\xed\xa0\x80", "account name must be valid utf8"),
-		)
-		DescribeTable("refuses an id validate_id refuses", storeless.Spec,
-			func(ctx SpecContext, id, msg string) {
-				err := run(ctx, &op.CreateAccount{Params: op.AccountParams{ID: id}})
-				Expect(err).To(MatchError(op.ErrInvalidArgument))
-				Expect(op.AsError(err).Message).To(Equal(msg))
-			},
-			Entry("too short", "RGW0000000000000001", "account id must be 20 bytes long"),
-			Entry("another prefix", "ABC00000000000000001", "account id must start with RGW"),
-			Entry("a letter in the digits", "RGW0000000000000000a", "account id must end with numeric digits"),
-			Entry("a user id", "alice", "account id must be 20 bytes long"),
-		)
 		It("answers an empty name as radosgw does, with no name", func(ctx SpecContext) {
 			got := create(ctx, op.AccountParams{ID: id1})
 			Expect(got.Name).To(BeEmpty(), "create validates a name only when one is given, rgw_account.cc:119-123")
@@ -264,20 +257,18 @@ var _ = Describe("admin account ops", func() {
 			Expect(remove(ctx, op.AccountParams{Name: "acme"})).To(Succeed())
 		})
 		It("answers an account removed meanwhile with NoSuchKey", func(ctx SpecContext) {
-			fake := &opfakes.FakeAccountStore{}
-			rec, err := store.GetAccount(ctx, id1)
-			Expect(err).NotTo(HaveOccurred())
-			fake.GetAccountReturns(rec, nil)
-			fake.RemoveAccountReturns(fmt.Errorf("account %s: %w", id1, op.ErrNoSuchEntity))
-			env.Accounts = fake
+			store.Site.On(cephtap.Writes, store.Site.At(store.Account(id1))).Before(func(ctx context.Context, _ cephtap.Op) {
+				rec, err := store.GetAccount(ctx, id1)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(store.RemoveAccount(ctx, rec)).To(Succeed())
+			}).Send()
 			Expect(remove(ctx, op.AccountParams{ID: id1})).To(MatchError(op.ErrNoSuchKey))
 		})
 	})
 
 	Describe("permissions", func() {
 		DescribeTable("checks the caps each release's op checks",
-			func(ctx SpecContext, rel denc.Release, o func() op.Op, caps meta.Caps, admitted bool) {
-				newEnv(rel)
+			func(ctx SpecContext, o func() op.Op, caps meta.Caps, admitted bool) {
 				create(ctx, op.AccountParams{ID: id1, Name: "acme"})
 				err := runAs(ctx, o(), caps)
 				if admitted {
@@ -286,25 +277,45 @@ var _ = Describe("admin account ops", func() {
 					Expect(err).To(MatchError(op.ErrAccessDenied))
 				}
 			},
-			Entry("get on Squid with account=read", denc.Squid, accountGetOp, meta.Caps{"account": meta.CapRead}, true),
-			Entry("get on Squid with accounts=read", denc.Squid, accountGetOp, meta.Caps{"accounts": meta.CapRead}, false),
-			Entry("get on Tentacle with accounts=read", denc.Tentacle, accountGetOp, meta.Caps{"accounts": meta.CapRead}, true),
-			Entry("get on Tentacle with account=read", denc.Tentacle, accountGetOp, meta.Caps{"account": meta.CapRead}, false),
-			Entry("remove on Squid with account=write", denc.Squid, accountRemoveOp, meta.Caps{"account": meta.CapWrite}, true),
-			Entry("remove on Squid with accounts=write", denc.Squid, accountRemoveOp, meta.Caps{"accounts": meta.CapWrite}, false),
-			Entry("remove on Tentacle with accounts=write", denc.Tentacle, accountRemoveOp, meta.Caps{"accounts": meta.CapWrite}, true),
-			Entry("remove on Tentacle with account=write", denc.Tentacle, accountRemoveOp, meta.Caps{"account": meta.CapWrite}, false),
-			Entry("create on Squid with accounts=write", denc.Squid, accountCreateOp, meta.Caps{"accounts": meta.CapWrite}, true),
-			Entry("create with accounts=read", denc.Tentacle, accountCreateOp, meta.Caps{"accounts": meta.CapRead}, false),
-			Entry("create with account=write", denc.Squid, accountCreateOp, meta.Caps{"account": meta.CapWrite}, false),
-			Entry("modify on Squid with accounts=write", denc.Squid, accountModifyOp, meta.Caps{"accounts": meta.CapWrite}, true),
-			Entry("modify with account=write", denc.Tentacle, accountModifyOp, meta.Caps{"account": meta.CapWrite}, false),
+			Entry("get on Squid with account=read", cephtest.On(denc.Squid), accountGetOp, meta.Caps{"account": meta.CapRead}, true),
+			Entry("get on Squid with accounts=read", cephtest.On(denc.Squid), accountGetOp, meta.Caps{"accounts": meta.CapRead}, false),
+			Entry("get on Tentacle with accounts=read", cephtest.On(denc.Tentacle), accountGetOp, meta.Caps{"accounts": meta.CapRead}, true),
+			Entry("get on Tentacle with account=read", cephtest.On(denc.Tentacle), accountGetOp, meta.Caps{"account": meta.CapRead}, false),
+			Entry("remove on Squid with account=write", cephtest.On(denc.Squid), accountRemoveOp, meta.Caps{"account": meta.CapWrite}, true),
+			Entry("remove on Squid with accounts=write", cephtest.On(denc.Squid), accountRemoveOp, meta.Caps{"accounts": meta.CapWrite}, false),
+			Entry("remove on Tentacle with accounts=write", cephtest.On(denc.Tentacle), accountRemoveOp, meta.Caps{"accounts": meta.CapWrite}, true),
+			Entry("remove on Tentacle with account=write", cephtest.On(denc.Tentacle), accountRemoveOp, meta.Caps{"account": meta.CapWrite}, false),
+			Entry("create on Squid with accounts=write", cephtest.On(denc.Squid), accountCreateOp, meta.Caps{"accounts": meta.CapWrite}, true),
+			Entry("create with accounts=read", accountCreateOp, meta.Caps{"accounts": meta.CapRead}, false),
+			Entry("create with account=write", accountCreateOp, meta.Caps{"account": meta.CapWrite}, false),
+			Entry("modify on Squid with accounts=write", cephtest.On(denc.Squid), accountModifyOp, meta.Caps{"accounts": meta.CapWrite}, true),
+			Entry("modify with account=write", accountModifyOp, meta.Caps{"account": meta.CapWrite}, false),
 		)
+		It("strips the store's error text, which can name the email, from what it returns", func(ctx SpecContext) {
+			const email = "secret.person@acme.example"
+			p := store.ZoneParams().UserEmailPool
+			at := store.Site.At(p.Name, p.NS, email)
+			reads := store.Site.On(cephtap.Reads, at).Every().Refuse(cephtap.EIO)
+			// named is what the RADOS error in err's chain says it failed on.
+			named := func(err error) string {
+				if re, ok := errors.AsType[*radosclient.Error](err); ok {
+					return re.Op
+				}
+				return ""
+			}
+			_, err := store.GetAccountByEmail(ctx, email)
+			Expect(named(err)).To(ContainSubstring("secret.person"), "the store's own error names it")
+			err = run(ctx, &op.GetAccountInfo{Params: op.AccountParams{Email: email}})
+			Expect(err).To(MatchError(op.ErrUnknown))
+			Expect(err.Error() + named(err)).NotTo(ContainSubstring("secret.person"))
+			reads.Disarm()
+			store.Site.On(cephtap.Writes, at).Refuse(cephtap.EIO)
+			err = run(ctx, &op.CreateAccount{Params: op.AccountParams{ID: id1, Email: email}})
+			Expect(err).To(MatchError(op.ErrUnknown))
+			Expect(err.Error() + named(err)).NotTo(ContainSubstring("secret.person"))
+		})
 		It("checks the caps before any lookup, so a refused caller learns nothing of the account", func(ctx SpecContext) {
-			fake := &opfakes.FakeAccountStore{}
-			env.Accounts = fake
-			users := &opfakes.FakeUserStore{}
-			env.Users = users
+			sent := store.Site.Record(cephtap.Reads)
 			for _, o := range []op.Op{
 				&op.GetAccountInfo{Params: op.AccountParams{ID: id2}},
 				&op.GetAccountInfo{Params: op.AccountParams{Name: "nosuch"}},
@@ -314,36 +325,7 @@ var _ = Describe("admin account ops", func() {
 			} {
 				Expect(runAs(ctx, o, meta.Caps{"users": meta.CapAll})).To(MatchError(op.ErrAccessDenied), "%T", o)
 			}
-			Expect(fake.Invocations()).To(BeEmpty())
-			Expect(users.Invocations()).To(BeEmpty())
-		})
-		It("strips the store's error text, which can name the email, from what it returns", func(ctx SpecContext) {
-			fake := &opfakes.FakeAccountStore{}
-			fake.GetAccountByEmailReturns(nil, fmt.Errorf("reading users.email/secret.person@acme.example: %w", op.ErrInternalError))
-			fake.PutAccountReturns(fmt.Errorf("writing users.email/secret.person@acme.example: %w", op.ErrInternalError))
-			env.Accounts = fake
-			err := run(ctx, &op.GetAccountInfo{Params: op.AccountParams{Email: "secret.person@acme.example"}})
-			Expect(err).To(MatchError(op.ErrInternalError))
-			Expect(err.Error()).NotTo(ContainSubstring("secret.person"))
-			err = run(ctx, &op.CreateAccount{Params: op.AccountParams{ID: id1, Email: "secret.person@acme.example"}})
-			Expect(err).To(MatchError(op.ErrInternalError))
-			Expect(err.Error()).NotTo(ContainSubstring("secret.person"))
+			Expect(sent.Ops()).To(BeEmpty())
 		})
 	})
 })
-
-func accountGetOp() op.Op {
-	return &op.GetAccountInfo{Params: op.AccountParams{ID: "RGW00000000000000001"}}
-}
-
-func accountRemoveOp() op.Op {
-	return &op.RemoveAccount{Params: op.AccountParams{ID: "RGW00000000000000001"}}
-}
-
-func accountCreateOp() op.Op {
-	return &op.CreateAccount{Params: op.AccountParams{ID: "RGW00000000000000002"}}
-}
-
-func accountModifyOp() op.Op {
-	return &op.ModifyAccount{Params: op.AccountParams{ID: "RGW00000000000000001", MaxUsers: new(int32(2))}}
-}

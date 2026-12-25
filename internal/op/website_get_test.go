@@ -1,3 +1,5 @@
+//go:build integration
+
 package op_test
 
 import (
@@ -5,65 +7,34 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log"
-	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
+	"syscall"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
-	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 	"github.com/jhoblitt/rgw-go/internal/website"
 )
 
-// statLog records the keys StatObject is asked for, and fails each with err
-// when it is set.
-type statLog struct {
-	op.ObjectStore
-	keys []string
-	err  error
-}
-
-func (s *statLog) StatObject(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error) {
-	s.keys = append(s.keys, key.Name)
-	if s.err != nil {
-		return nil, s.err
-	}
-	return s.ObjectStore.StatObject(ctx, rec, key)
-}
-
-// captureDebugLogs is captureLogs at debug level.
-func captureDebugLogs() *bytes.Buffer {
-	var buf bytes.Buffer
-	oldLogger, oldWriter, oldFlags := slog.Default(), log.Writer(), log.Flags()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
-	DeferCleanup(func() {
-		slog.SetDefault(oldLogger)
-		log.SetOutput(oldWriter)
-		log.SetFlags(oldFlags)
-	})
-	return &buf
-}
-
-var _ = Describe("GetObject's website retarget", func() {
+var _ = Describe("GetObject's website retarget", cephtest.CheckCluster, func() {
 	const noIndexSuffix = "The IndexDocument Suffix is not configurated or not well formed!"
 	var (
-		store *memstore.Store
+		store *cephsite.Store
 		env   *op.Env
 		alice op.Identity
 		bob   op.Identity
 		rec   *op.BucketRecord
-		stats *statLog
+		heads *cephtap.Log
 	)
 	body := func(key string) string { return "body of " + key }
 	put := func(ctx context.Context, key string, attrs map[string][]byte) {
@@ -95,13 +66,8 @@ var _ = Describe("GetObject's website retarget", func() {
 			Authz: op.OwnerOnly{}, Metrics: op.NopMetrics{},
 			Conf: cephconf.NewOptions(cephconf.MapGetter{"rgw_ignore_get_invalid_range": "false", "rgw_crypt_require_ssl": "true"}),
 		}
-		if storeless.Current() {
-			store, stats, rec, alice, bob = nil, nil, nil, op.Identity{}, op.Identity{}
-			return
-		}
-		store = memstore.New(memstore.Config{Release: denc.Squid, Now: smallMtime})
-		stats = &statLog{ObjectStore: store}
-		env.Zone, env.Users, env.Buckets, env.Objects, env.Usage = store, store, store, stats, store
+		store = cephsite.New(ctx, cephsite.Config{Now: smallMtime})
+		env.Zone, env.Users, env.Buckets, env.Objects, env.Usage = store, store, store, store, store
 		a := store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "alice"}, OpMask: op.OpTypeAll})
 		alice = op.Identity{User: &a.Info, Owner: meta.UserOwner(a.Info.UserID), OpMask: op.OpTypeAll}
 		b := store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "bob"}, OpMask: op.OpTypeAll})
@@ -109,11 +75,21 @@ var _ = Describe("GetObject's website retarget", func() {
 		var err error
 		rec, err = store.CreateBucket(ctx, op.CreateBucketParams{Name: "site", Owner: alice.Owner, Placement: meta.PlacementRule{Name: "default-placement"}})
 		Expect(err).NotTo(HaveOccurred())
-		for _, key := range []string{"index.html", "page.html", "dir/index.html", "docs", "docs/index.html", "dir2/", "dir2/index.html", "100%", "100%/index.html"} {
-			put(ctx, key, nil)
-		}
+		atOnce([]string{"index.html", "page.html", "dir/index.html", "docs", "docs/index.html", "dir2/", "dir2/index.html", "100%", "100%/index.html"},
+			func(key string) { put(ctx, key, nil) })
 		setWebsite(ctx, &meta.WebsiteConf{IndexDocSuffix: "index.html", ErrorDoc: "error.html"})
+		at := placeOf(store.Head(rec, meta.ObjKey{Name: "k"}))
+		heads = store.Site.Record(cephtap.Reads, cephtap.In(store.Site.Place(at.pool, at.ns)))
 	})
+	// read are the keys whose heads were read since the last call, in order.
+	read := func() []string {
+		var keys []string
+		for _, o := range heads.Ops() {
+			keys = append(keys, strings.TrimPrefix(o.OID, rec.Info.Bucket.Marker+"_"))
+		}
+		heads.Clear()
+		return keys
+	}
 	webReq := func(key string) *op.Request {
 		return &op.Request{
 			Method: http.MethodGet, Bucket: "site", Object: meta.ObjKey{Name: key}, Website: true,
@@ -157,28 +133,30 @@ var _ = Describe("GetObject's website retarget", func() {
 		Entry("docs exists and docs reads it", "docs", "docs"),
 	)
 	It("stats the key as the request names it, and only where get_effective_key reads the answer", func(ctx SpecContext) {
-		for key, want := range map[string][]string{"page.html": {"page.html"}, "dir": {"dir"}, "": nil, "dir/": nil} {
-			stats.keys = nil
+		// The read of the object it serves comes last.
+		for key, want := range map[string][]string{
+			"page.html": {"page.html", "page.html"}, "dir": {"dir", "dir/index.html"}, "": {"index.html"}, "dir/": {"dir/index.html"},
+		} {
 			_, _, err := run(ctx, webReq(key), nil)
 			Expect(err).NotTo(HaveOccurred(), "%q", key)
-			Expect(stats.keys).To(Equal(want), "%q", key)
+			Expect(read()).To(Equal(want), "%q", key)
 		}
-		stats.keys = nil
 		setWebsite(ctx, &meta.WebsiteConf{RedirectAll: meta.RedirectInfo{Hostname: "example.org"}})
 		_, _, err := run(ctx, webReq("page.html"), nil)
 		Expect(err).To(MatchError(op.ErrInvalidArgument))
-		Expect(stats.keys).To(BeEmpty(), "no suffix: get_effective_key fails before it reads is_file")
+		Expect(read()).To(BeEmpty(), "no suffix: get_effective_key fails before it reads is_file")
 	})
 	It("stats a key holding % as it is, where radosgw's web_dir decodes it a second time", func(ctx SpecContext) {
 		r := webReq("100%")
 		_, sink, err := run(ctx, r, nil)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(stats.keys).To(Equal([]string{"100%"}))
+		Expect(read()).To(Equal([]string{"100%", "100%"}), "the stat and the object's own read")
 		Expect(r.Object.Name).To(Equal("100%"), "radosgw stats url_decode(\"100%\"), \"100\", and reads 100%/index.html")
 		Expect(sink.body.String()).To(Equal(body("100%")))
 	})
 	It("takes a stat that fails for no file, as web_dir does", func(ctx SpecContext) {
-		stats.err = errors.New("the OSD went away")
+		at := placeOf(store.Head(rec, meta.ObjKey{Name: "page.html"}))
+		store.Site.FailNextRead(at.pool, at.ns, at.oid, syscall.EIO)
 		r := webReq("page.html")
 		_, _, err := run(ctx, r, nil)
 		Expect(err).To(MatchError(op.ErrNoSuchKey))
@@ -186,7 +164,8 @@ var _ = Describe("GetObject's website retarget", func() {
 	})
 	It("logs a failed stat with the bucket, the key and the error", func(ctx SpecContext) {
 		logs := captureDebugLogs()
-		stats.err = errors.New("the OSD went away")
+		at := placeOf(store.Head(rec, meta.ObjKey{Name: "page.html"}))
+		store.Site.FailNextRead(at.pool, at.ns, at.oid, syscall.EIO)
 		_, _, err := run(ctx, webReq("page.html"), nil)
 		Expect(err).To(MatchError(op.ErrNoSuchKey))
 		var records []map[string]any
@@ -199,29 +178,12 @@ var _ = Describe("GetObject's website retarget", func() {
 			HaveKeyWithValue("msg", "website file test failed, taking the key for no file"),
 			HaveKeyWithValue("bucket", "site"),
 			HaveKeyWithValue("key", "page.html"),
-			HaveKeyWithValue("error", "the OSD went away"),
+			HaveKeyWithValue("error", ContainSubstring("page.html")),
 		)))
 	})
 
 	Describe("its refusals, before any object is read", func() {
-		var objects *opfakes.FakeObjectStore
-		BeforeEach(func() {
-			objects = &opfakes.FakeObjectStore{}
-			env.Objects = objects
-		})
-		AfterEach(func() {
-			Expect(objects.StatObjectCallCount()).To(BeZero())
-			Expect(objects.PrefetchObjectCallCount()).To(BeZero())
-		})
-		It("answers NoSuchBucket for a request that names no bucket, which init_permissions does not load", storeless.Spec, func(ctx SpecContext) {
-			buckets := &opfakes.FakeBucketStore{}
-			env.Buckets = buckets
-			r := webReq("")
-			r.Bucket = ""
-			_, _, err := run(ctx, r, nil)
-			Expect(err).To(MatchError(op.ErrNoSuchBucket))
-			Expect(buckets.GetBucketCallCount()).To(BeZero(), "the OSD refuses the empty oid an entry point read names, PrimaryLogPG.cc:2067-2071 at v19.2.7")
-		})
+		AfterEach(func() { Expect(read()).To(BeEmpty()) })
 		It("answers NoSuchBucket for a missing bucket", func(ctx SpecContext) {
 			r := webReq("page.html")
 			r.Bucket = "nope"
@@ -358,7 +320,7 @@ var _ = Describe("GetObject's website retarget", func() {
 		r := webReq("page.html")
 		r.Object.Instance = "v1"
 		o, sink, err := run(ctx, r, nil)
-		Expect(err).NotTo(HaveOccurred(), "memstore has no instance v1")
+		Expect(err).NotTo(HaveOccurred(), "plain has no instance v1")
 		Expect(r.Object).To(Equal(meta.ObjKey{Name: "page.html"}))
 		Expect(o.Versioned).To(BeFalse())
 		Expect(o.VersionID).To(BeEmpty())
@@ -371,22 +333,8 @@ var _ = Describe("GetObject's website retarget", func() {
 		_, _, err := run(ctx, r, nil)
 		Expect(err).To(MatchError(op.ErrNoSuchKey))
 		Expect(r.Object.Name).To(Equal("dir/"))
-		Expect(stats.keys).To(BeEmpty())
+		Expect(read()).To(Equal([]string{"dir/"}), "the object's own read")
 	})
-	DescribeTable("WebsiteRedirect matches one key at a status and builds the Location from another", storeless.Spec,
-		func(status int, ok bool) {
-			r404 := rule("old/", 0)
-			r404.Condition.HTTPErrorCodeReturnedEquals = http.StatusNotFound
-			loc, code, matched, err := op.WebsiteRedirect(webReq("x"), *withRules(r404), "old/page", "old/other", status, false)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(matched).To(Equal(ok))
-			if ok {
-				Expect([]any{loc, code}).To(Equal([]any{"http://example.com/new/other", http.StatusMovedPermanently}))
-			}
-		},
-		Entry("the error handler's status matches the rule", http.StatusNotFound, true),
-		Entry("retarget's 0 does not", 0, false),
-	)
 
 	Describe("an object's x-amz-website-redirect-location", func() {
 		const loc = "/new.html"
@@ -458,7 +406,9 @@ var _ = Describe("GetObject's website retarget", func() {
 		})
 		DescribeTable("takes an attr radosgw's POST did not write as its bytes up to any NUL",
 			func(ctx SpecContext, attr, want string) {
-				put(ctx, "odd.html", map[string][]byte{meta.AttrWebsiteRedirect: []byte(attr)})
+				put(ctx, "odd.html", nil)
+				at := placeOf(store.Head(rec, meta.ObjKey{Name: "odd.html"}))
+				store.Site.Edit(at.pool, at.ns, at.oid, func(o *cephstate.Object) { o.Xattrs[meta.AttrWebsiteRedirect] = []byte(attr) })
 				r := webReq("odd.html")
 				_, _, err := run(ctx, r, nil)
 				Expect(redirect(err)).To(Equal(objectRedirect()))
@@ -470,31 +420,20 @@ var _ = Describe("GetObject's website retarget", func() {
 		)
 
 		Describe("with partNumber", func() {
-			const partKey = "multipart.bin.2~vXcCS0UgSATwQOecOwRkZrWyEyux7jO.2"
-			var objects *opfakes.FakeObjectStore
-			BeforeEach(func() {
-				m := decodeGoldenManifest("squid-multipart")
-				head := &op.ObjectState{
-					Exists: true, Size: m.ObjSize, Manifest: &m, Mtime: time.Unix(1700000200, 0), Key: meta.ObjKey{Name: "k"},
-					Attrs: map[string][]byte{meta.AttrETag: []byte("mp-3"), meta.AttrWebsiteRedirect: []byte(loc + "\x00")},
-				}
-				pm := meta.NewManifest()
-				pm.ObjSize = 8 << 20
-				part := &op.ObjectState{
-					Exists: true, Size: 8 << 20, Manifest: &pm, Mtime: time.Unix(1700000100, 0), Key: meta.ObjKey{Name: partKey, NS: meta.NSMultipart},
-					Attrs: map[string][]byte{meta.AttrETag: []byte("part2")},
-				}
-				objects = &opfakes.FakeObjectStore{}
-				env.Objects = objects
-				objects.StatObjectReturns(head, nil)
-				objects.PrefetchObjectReturnsOnCall(0, head, nil)
-				objects.PrefetchObjectReturnsOnCall(1, part, nil)
+			BeforeEach(func(ctx SpecContext) {
+				up := store.AddUpload(rec, meta.ObjKey{Name: "k"}, op.UploadParams{Placement: rec.Info.PlacementRule, Attrs: map[string][]byte{
+					meta.AttrWebsiteRedirect: []byte(loc + "\x00"),
+				}}, strings.Repeat("a", 5<<20), "part 2")
+				_, err := store.Complete(ctx, up, []op.CompletePart{
+					{Number: 1, ETag: md5Hex([]byte(strings.Repeat("a", 5<<20)))}, {Number: 2, ETag: md5Hex([]byte("part 2"))},
+				})
+				Expect(err).NotTo(HaveOccurred())
 			})
 			It("serves a part whose head holds no redirect, as prepare reads the part's attrs", func(ctx SpecContext) {
 				r := webReq("k")
-				o, _, err := run(ctx, r, func(o *op.GetObject) { o.PartNumber = new(2) })
+				_, sink, err := run(ctx, r, func(o *op.GetObject) { o.PartNumber = new(2) })
 				Expect(err).NotTo(HaveOccurred())
-				Expect(o.State.Key.Name).To(Equal(partKey))
+				Expect(sink.body.String()).To(Equal("part 2"))
 				Expect(r.Redirect).To(BeEmpty())
 			})
 			It("answers InvalidPart for a part the object has not, which prepare refuses before it copies the attrs", func(ctx SpecContext) {

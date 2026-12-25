@@ -8,7 +8,6 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
@@ -22,8 +21,8 @@ var _ = Describe("GetBucketReplication", storeless.Spec, func() {
 		buckets *opfakes.FakeBucketStore
 		authzr  *opfakes.FakeAuthorizer
 	)
-	BeforeEach(func(ctx SpecContext) {
-		f = newWriteFixture(ctx, denc.Squid)
+	BeforeEach(func() {
+		f = newWriteUsers()
 		buckets, authzr = &opfakes.FakeBucketStore{}, &opfakes.FakeAuthorizer{}
 		buckets.GetBucketReturns(&op.BucketRecord{Info: meta.BucketInfo{Bucket: meta.BucketID{Name: "plain"}, Owner: f.alice.Owner}}, nil)
 		f.env.Buckets, f.env.Authz, f.env.Zone = buckets, authzr, &opfakes.FakeZoneInfo{}
