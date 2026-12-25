@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -9,7 +11,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -25,7 +26,9 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // mpETag is the object ETag RadosMultipartUpload::complete computes: the hex
@@ -39,14 +42,6 @@ func mpETag(etags ...string) string {
 		h.Write(raw)
 	}
 	return hex.EncodeToString(h.Sum(nil)) + "-" + strconv.Itoa(len(etags))
-}
-
-// execStep is st as the exec step it must be.
-func execStep(st radosclient.Step) *radosclient.ExecStep {
-	GinkgoHelper()
-	x, ok := st.(*radosclient.ExecStep)
-	Expect(ok).To(BeTrue(), "%T is not an exec step", st)
-	return x
 }
 
 // execMethods lists the class methods the exec steps of writes call, in
@@ -82,53 +77,13 @@ func indexCompletions(c cluster, shard string, mod rgwcls.ModifyOp) []rgwcls.Com
 	return out
 }
 
-// allGCEntries is every entry queued on the fixture's 32 gc shards.
-func allGCEntries(c cluster) []rgwcls.GCObjInfo {
-	var out []rgwcls.GCObjInfo
-	for i := range 32 {
-		out = append(out, c.GCEntries(gcPoolName, gcNS, fmt.Sprintf("gc.%d", i))...)
-	}
-	return out
-}
-
-// chainOIDs is the oids the entries' chains name.
-func chainOIDs(entries []rgwcls.GCObjInfo) []string {
-	var out []string
-	for _, e := range entries {
-		for _, o := range e.Chain {
-			out = append(out, o.Key.Name)
-		}
-	}
-	return out
-}
-
-// specClock is a cluster clock one spec owns and moves. The cluster reads it
-// from the store's index completion goroutines too, so it is guarded.
-type specClock struct {
-	mu sync.Mutex
-	t  time.Time
-}
-
-func (k *specClock) Now() time.Time {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	return k.t
-}
-
-func (k *specClock) Advance(d time.Duration) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	k.t = k.t.Add(d)
-}
-
-var _ = Describe("Complete", func() {
+var _ = Describe("Complete", cephtest.CheckCluster, func() {
 	var (
-		c       *fakerados.Cluster
+		c       *site
 		s       *driver.Store
 		rec     *op.BucketRecord
 		key     meta.ObjKey
 		mtime   time.Time
-		clock   *specClock
 		shard   string
 		headOID string
 		before  op.Stats
@@ -145,11 +100,9 @@ var _ = Describe("Complete", func() {
 	}
 	BeforeEach(func(ctx SpecContext) {
 		mtime = time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)
-		clock = &specClock{t: mtime}
-		c = newPutCluster()
-		c.SetClock(clock.Now)
+		c = newPutSite(ctx)
 		stores = nil
-		s = openStore(ctx, denc.Squid)
+		s = openStore(ctx, cephlink.Release())
 		rec = testBucket(putBucketID, 11)
 		seedShards(c, rec)
 		seedRecordInstance(c, rec)
@@ -217,7 +170,7 @@ var _ = Describe("Complete", func() {
 	failMetaDeleteWith := func(up *op.Upload, errno syscall.Errno) {
 		cl, head, oid := c, headOID, metaOID(rec, "k", up.ID)
 		armed := false
-		cl.BeforeWrite(extraPoolName, "", oid, func(*fakerados.Object) {
+		cl.BeforeWrite(extraPoolName, "", oid, func(*cephstate.Object) {
 			if !armed && cl.Object(testDataPool, "", head) != nil {
 				armed = true
 				cl.FailNextWrite(extraPoolName, "", oid, errno)
@@ -406,17 +359,18 @@ var _ = Describe("Complete", func() {
 		p, err := c.Pool(ctx, extraPoolName, "")
 		Expect(err).NotTo(HaveOccurred())
 		w := radosclient.NewWriteOp()
-		lock.LockExisting(w, "RGWCompleteMultipart", "", "", 10*time.Minute, denc.Squid)
+		lock.LockExisting(w, "RGWCompleteMultipart", "", "", 10*time.Minute, cephlink.Release())
 		_, err = p.Write(ctx, mOID, w, radosclient.OpFlagNone)
 		Expect(err).NotTo(HaveOccurred())
-		obj := c.Object(extraPoolName, "", mOID)
-		info := lock.DecodeInfo(denc.NewDecoder(obj.Xattrs["lock.RGWCompleteMultipart"]))
-		for id, li := range info.Lockers {
-			delete(info.Lockers, id)
-			id.Locker.Num = 999
-			info.Lockers[id] = li
-		}
-		obj.Xattrs["lock.RGWCompleteMultipart"] = encode(info)
+		c.Edit(extraPoolName, "", mOID, func(obj *cephstate.Object) {
+			info := lock.DecodeInfo(denc.NewDecoder(obj.Xattrs["lock.RGWCompleteMultipart"]))
+			for id, li := range info.Lockers {
+				delete(info.Lockers, id)
+				id.Locker.Num = 999
+				info.Lockers[id] = li
+			}
+			obj.Xattrs["lock.RGWCompleteMultipart"] = encode(info)
+		})
 		_, err = s.Complete(ctx, up, completeParts(etags))
 		Expect(err).To(MatchError(op.ErrInternalError))
 		Expect(op.AsError(err).Message).To(Equal("This multipart completion is already in progress"))
@@ -430,7 +384,7 @@ var _ = Describe("Complete", func() {
 		p, err := c.Pool(ctx, extraPoolName, "")
 		Expect(err).NotTo(HaveOccurred())
 		w := radosclient.NewWriteOp()
-		lock.LockExisting(w, "RGWCompleteMultipart", "", "", 10*time.Minute, denc.Squid)
+		lock.LockExisting(w, "RGWCompleteMultipart", "", "", 10*time.Minute, cephlink.Release())
 		_, err = p.Write(ctx, metaOID(rec, "k", up.ID), w, radosclient.OpFlagNone)
 		Expect(err).NotTo(HaveOccurred())
 		_, err = s.Complete(ctx, up, completeParts(etags))
@@ -441,13 +395,13 @@ var _ = Describe("Complete", func() {
 
 	It("fails closed when the lock lapsed before the head write", func(ctx SpecContext) {
 		up, etags := uploadWithParts(ctx, 5<<20, 5<<20)
-		lockedOnce(c, metaOID(rec, "k", up.ID))
+		mOID := metaOID(rec, "k", up.ID)
+		lockedOnce(c, mOID)
 		lapsed := false
-		k := clock
 		c.BeforeRead(testDataPool, "", headOID, func() {
 			if !lapsed {
 				lapsed = true
-				k.Advance(11 * time.Minute)
+				lapseLock(c, mOID)
 			}
 		})
 		_, err := s.Complete(ctx, up, completeParts(etags))
@@ -467,8 +421,12 @@ var _ = Describe("Complete", func() {
 		settle(s)
 		c.ResetCounters()
 		want := &op.PutResult{ETag: first.ETag, Size: first.Size, Mtime: first.Mtime, Epoch: first.Epoch, OrigSize: first.Size}
-		for _, st := range []*driver.Store{s, openStore(ctx, denc.Tentacle)} {
-			Expect(st.Complete(ctx, up, completeParts(etags))).To(Equal(want),
+		for _, st := range []*driver.Store{s, openStore(ctx, cephlink.Release())} {
+			again, rerr := st.Complete(ctx, up, completeParts(etags))
+			Expect(rerr).NotTo(HaveOccurred())
+			Expect(again.Mtime).To(BeTemporally("==", first.Mtime))
+			again.Mtime = first.Mtime // the same instant, in another zone
+			Expect(again).To(Equal(want),
 				"%v: check_previously_completed matches the etags and sets etag = oetag (rgw_op.cc:6584 at v19.2.7, :7472 at v20.2.4)", st.Release())
 		}
 		Expect(c.Writes(testDataPool, "", headOID)).To(BeZero())
@@ -498,7 +456,7 @@ var _ = Describe("Complete", func() {
 		mOID := metaOID(rec, "k", up.ID)
 		raced := false
 		cl, st, head := c, s, headOID
-		cl.BeforeWrite(extraPoolName, "", mOID, func(*fakerados.Object) {
+		cl.BeforeWrite(extraPoolName, "", mOID, func(*cephstate.Object) {
 			if !raced && cl.Object(testDataPool, "", head) != nil {
 				raced = true
 				_, err := st.PutPart(ctx, up, 3, bytes.NewReader(bytes.Repeat([]byte("z"), 5<<20)), op.PutParams{Attrs: partAttrs(), Size: 5 << 20})
@@ -578,7 +536,7 @@ var _ = Describe("Complete", func() {
 			mOID := metaOID(rec, "k", up.ID)
 			raced := false
 			cl, st, head := c, s, headOID
-			cl.BeforeWrite(extraPoolName, "", mOID, func(*fakerados.Object) {
+			cl.BeforeWrite(extraPoolName, "", mOID, func(*cephstate.Object) {
 				if !raced && cl.Object(testDataPool, "", head) != nil {
 					raced = true
 					// The racing part has room of its own, and the budget is
@@ -635,7 +593,7 @@ var _ = Describe("Complete", func() {
 			up, etags := uploadWithParts(ctx, 5<<20, 5<<20)
 			raced := false
 			cl, head := c, headOID
-			cl.BeforeWrite(testDataPool, "", head, func(o *fakerados.Object) {
+			cl.BeforeWrite(testDataPool, "", head, func(o *cephstate.Object) {
 				if !raced && o == nil {
 					raced = true
 					cl.Put(testDataPool, "", head, []byte("racer"))
@@ -657,7 +615,7 @@ var _ = Describe("Complete", func() {
 			_, err = s.Complete(ctx, up, completeParts(etags))
 			Expect(err).NotTo(HaveOccurred(), "so the upload can still be completed")
 		})
-		It("honors If-None-Match: * on Tentacle", func(ctx SpecContext) {
+		It("honors If-None-Match: * on Tentacle", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 			s2 := openStore(ctx, denc.Tentacle)
 			_, err := s2.PutObject(ctx, rec, key, strings.NewReader("old"), op.PutParams{Attrs: attrsWithACL(alice), Size: 3, Tag: "t"})
 			Expect(err).NotTo(HaveOccurred())
@@ -704,9 +662,10 @@ var _ = Describe("Complete", func() {
 		It("refuses a retry after a crash between the completion record and the head write", func(ctx SpecContext) {
 			up, etags := uploadWithParts(ctx, 5<<20, 5<<20)
 			mOID := metaOID(rec, "k", up.ID)
-			obj := c.Object(extraPoolName, "", mOID)
-			obj.Xattrs["user.rgw.mp_completion_tag"] = []byte("tx-crashed\x00")
-			obj.Xattrs["user.rgw.mp_completion_instance"] = []byte("null")
+			c.Edit(extraPoolName, "", mOID, func(obj *cephstate.Object) {
+				obj.Xattrs["user.rgw.mp_completion_tag"] = []byte("tx-crashed\x00")
+				obj.Xattrs["user.rgw.mp_completion_instance"] = []byte("null")
+			})
 			c.ResetCounters()
 			_, err := s.Complete(ctx, up, completeParts(etags))
 			Expect(err).To(MatchError(op.ErrNoSuchUpload), "upstream's trade-off: the upload must be aborted")
@@ -749,9 +708,10 @@ var _ = Describe("Complete", func() {
 			up, etags := uploadWithParts(ctx, 5<<20, 5<<20)
 			up.WriteTag = "tx-first"
 			leaveMeta(ctx, up, etags)
-			obj := c.Object(extraPoolName, "", metaOID(rec, "k", up.ID))
-			delete(obj.Xattrs, "user.rgw.mp_completion_tag")
-			delete(obj.Xattrs, "user.rgw.mp_completion_instance")
+			c.Edit(extraPoolName, "", metaOID(rec, "k", up.ID), func(obj *cephstate.Object) {
+				delete(obj.Xattrs, "user.rgw.mp_completion_tag")
+				delete(obj.Xattrs, "user.rgw.mp_completion_instance")
+			})
 			headWrites := c.Writes(testDataPool, "", headOID)
 			res, err := s.Complete(ctx, up, completeParts(etags))
 			Expect(err).NotTo(HaveOccurred())
@@ -823,7 +783,7 @@ var _ = Describe("Complete", func() {
 		Expect(err).NotTo(HaveOccurred())
 		up, etags := uploadWithParts(ctx, 5<<20, 5<<20)
 		writes := 0
-		c.BeforeWrite(testDataPool, "", headOID, func(o *fakerados.Object) {
+		c.BeforeWrite(testDataPool, "", headOID, func(o *cephstate.Object) {
 			writes++
 			if writes == 2 { // the guarded pass, after the exclusive create met the head
 				o.Mtime = o.Mtime.Add(time.Second)
@@ -855,7 +815,6 @@ var _ = Describe("Complete", func() {
 		settle(s)
 		target := meta.Obj{Bucket: rec.Info.Bucket, Key: key}
 		prefix := "k." + up.ID
-		mObj := c.Object(extraPoolName, "", metaOID(rec, "k", up.ID))
 		seed := func(n uint32, codec string) string {
 			m := meta.NewPartManifest(target, rec.Info.PlacementRule, meta.PlacementRule{Name: "default-placement"}, prefix, n, 4<<20)
 			m.SetObjSize(3 << 20)
@@ -864,7 +823,9 @@ var _ = Describe("Complete", func() {
 				Num: n, Size: 3 << 20, AccountedSize: 5 << 20, ETag: etag, Modified: mtime, Manifest: m,
 				Compression: meta.CompressionInfo{Type: codec, OrigSize: 5 << 20, Blocks: []meta.CompressionBlock{{OldOfs: 0, NewOfs: 0, Len: 3 << 20}}},
 			}
-			mObj.Omap[meta.MultipartPartKey(n)] = encode(info)
+			c.Edit(extraPoolName, "", metaOID(rec, "k", up.ID), func(o *cephstate.Object) {
+				o.Omap[meta.MultipartPartKey(n)] = encodeAt(info, cephlink.Release())
+			})
 			c.Put(testDataPool, "", partHeadOID(prefix, int(n)), bytes.Repeat([]byte("c"), 3<<20))
 			return etag
 		}
@@ -889,7 +850,6 @@ var _ = Describe("Complete", func() {
 		Expect(err).NotTo(HaveOccurred())
 		settle(s)
 		prefix = "k." + up.ID
-		mObj = c.Object(extraPoolName, "", metaOID(rec, "k", up.ID))
 		f1, f2 := seed(1, "zlib"), seed(2, "snappy")
 		headWrites := c.Writes(testDataPool, "", headOID)
 		_, err = s.Complete(ctx, up, completeParts([]string{f1, f2}))

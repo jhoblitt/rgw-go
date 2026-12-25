@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -21,13 +23,15 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("a versioned CompleteMultipartUpload", func() {
+var _ = Describe("a versioned CompleteMultipartUpload", cephtest.CheckCluster, func() {
 	var (
-		c     *fakerados.Cluster
-		ac    *aroundCluster
+		c     *site
 		s     *driver.Store
 		rec   *op.BucketRecord
 		clock atomic.Int64
@@ -37,13 +41,11 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 	now := func() time.Time { return time.Unix(0, clock.Load()).UTC() }
 	version := func(instance string) meta.ObjKey { return meta.ObjKey{Name: "k", Instance: instance} }
 	BeforeEach(func(ctx SpecContext) {
-		clock.Store(time.Date(2026, 10, 23, 12, 0, 0, 0, time.UTC).UnixNano())
-		c = newPutCluster()
-		c.SetClock(now)
-		ac = &aroundCluster{Cluster: c}
-		r := denc.Squid
+		clock.Store(time.Now().UnixNano()) // the class stamps an op pending with the OSD's clock
+		c = newPutSite(ctx)
+		r := cephlink.Release()
 		var err error
-		s, err = driver.Open(ctx, ac, conf(nil), driver.Options{Release: &r})
+		s, err = openOn(ctx, c, nil, driver.Options{Release: &r})
 		Expect(err).NotTo(HaveOccurred())
 		driver.SetClock(s, now)
 		s.SetReshardWaitForTest(0)
@@ -56,10 +58,7 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 		shard = indexShardOID(rec, "k")
 		attrs = map[string][]byte{meta.AttrACL: encode(acl.DefaultPolicy(alice, "Alice"))}
 	})
-	AfterEach(func() {
-		ac.set(nil)
-		settle(s)
-	})
+	AfterEach(func() { settle(s) })
 
 	mustPut := func(ctx context.Context, instance, body string) {
 		GinkgoHelper()
@@ -102,7 +101,7 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 	failMetaDelete := func(up *op.Upload, instance string) {
 		cl, head, oid, tag := c, instanceHeadOID(version(instance)), mOID(up), up.WriteTag+"\x00"
 		armed := false
-		cl.BeforeWrite(extraPoolName, "", oid, func(*fakerados.Object) {
+		cl.BeforeWrite(extraPoolName, "", oid, func(*cephstate.Object) {
 			if h := cl.Object(testDataPool, "", head); !armed && h != nil && string(h.Xattrs[meta.AttrIDTag]) == tag {
 				armed = true
 				cl.FailNextWrite(extraPoolName, "", oid, syscall.EIO)
@@ -115,7 +114,7 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 		Expect(o).NotTo(BeNil(), "the meta object")
 		return []string{string(o.Xattrs["user.rgw.mp_completion_tag"]), string(o.Xattrs["user.rgw.mp_completion_instance"])}
 	}
-	head := func(instance string) *fakerados.Object {
+	head := func(instance string) *cephstate.Object {
 		return c.Object(testDataPool, "", instanceHeadOID(version(instance)))
 	}
 	target := func() meta.ObjKey {
@@ -192,7 +191,11 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 		Expect(ok).To(BeTrue())
 		Expect([]any{en.Flags, en.VersionedEpoch, en.Meta.ETag}).To(Equal([]any{rgwcls.FlagVer | rgwcls.FlagCurrent, uint64(3), want}))
 		prep := execIn(c.WritesTo(rookIndexPool, "", shard)[0], 2, "bucket_prepare_op", rgwcls.DecodePrepareOp)
-		Expect([]any{prep.Key, prep.BILogFlags}).To(Equal([]any{rgwcls.ObjKey{Name: "k", Instance: "c1"}, rgwcls.BILogFlagVersionedOp}))
+		flags := rgwcls.BILogFlagVersionedOp
+		if cephlink.Release() == denc.Tentacle {
+			flags = 0 // cls_rgw_bucket_prepare_op takes none there
+		}
+		Expect([]any{prep.Key, prep.BILogFlags}).To(Equal([]any{rgwcls.ObjKey{Name: "k", Instance: "c1"}, flags}))
 		Expect(links()).To(Equal(1), "the version's link alone")
 
 		By("the upload retired with its meta object")
@@ -295,6 +298,8 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 		settle(s)
 		again, err := complete(ctx, up, "c2", etags)
 		Expect(err).NotTo(HaveOccurred(), "check_previously_completed reads the key's current version (rgw_op.cc:6438-6445 at v19.2.7)")
+		Expect(again.Mtime).To(BeTemporally("==", first.Mtime))
+		again.Mtime = first.Mtime // the same instant, in another zone
 		Expect(again).To(Equal(&op.PutResult{ETag: first.ETag, Size: first.Size, Mtime: first.Mtime, Epoch: first.Epoch, Version: "c1", OrigSize: first.Size}))
 		Expect(head("c2")).To(BeNil())
 	})
@@ -400,14 +405,14 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 			clock.Add(int64(time.Hour))
 			up, etags := upload(ctx, reprefix, 5<<20)
 			up.WriteTag = "tx-first"
-			ac.set(onFirst("bucket_link_olh", failWith(syscall.ETIMEDOUT)))
+			c.On(cephtap.Calls("bucket_link_olh")).Refuse(cephtap.ETIMEDOUT)
 			_, err := complete(ctx, up, "", etags)
 			Expect(err).To(MatchError(op.ErrRequestTimedOut))
 			settle(s)
-			ac.set(nil)
-			o := c.Object(extraPoolName, "", mOID(up))
-			delete(o.Xattrs, "user.rgw.mp_completion_tag")
-			delete(o.Xattrs, "user.rgw.mp_completion_instance")
+			c.Edit(extraPoolName, "", mOID(up), func(o *cephstate.Object) {
+				delete(o.Xattrs, "user.rgw.mp_completion_tag")
+				delete(o.Xattrs, "user.rgw.mp_completion_instance")
+			})
 			Expect(listed()).To(Equal([]string{"v2", "", "v1"}), "the null list entry is n1's, below v2")
 			return up, etags
 		}
@@ -429,14 +434,14 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 			suspend()
 			up, etags := upload(ctx, reprefix, 5<<20)
 			up.WriteTag = "tx-first"
-			ac.set(onFirst("bucket_link_olh", failWith(syscall.ETIMEDOUT)))
+			c.On(cephtap.Calls("bucket_link_olh")).Refuse(cephtap.ETIMEDOUT)
 			_, err := complete(ctx, up, "", etags)
 			Expect(err).To(MatchError(op.ErrRequestTimedOut))
 			settle(s)
-			ac.set(nil)
-			o := c.Object(extraPoolName, "", mOID(up))
-			delete(o.Xattrs, "user.rgw.mp_completion_tag")
-			delete(o.Xattrs, "user.rgw.mp_completion_instance")
+			c.Edit(extraPoolName, "", mOID(up), func(o *cephstate.Object) {
+				delete(o.Xattrs, "user.rgw.mp_completion_tag")
+				delete(o.Xattrs, "user.rgw.mp_completion_instance")
+			})
 			Expect(listed()).To(Equal([]string{"v1"}), "the null version is not listed")
 			up.WriteTag = "tx-retry"
 			res, err := complete(ctx, up, "", etags)
@@ -453,19 +458,19 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 			suspend()
 			up, etags := upload(ctx, reprefix, 5<<20)
 			up.WriteTag = "tx-first"
-			ac.set(onFirst("bucket_link_olh", failWith(syscall.ETIMEDOUT)))
+			c.On(cephtap.Calls("bucket_link_olh")).Refuse(cephtap.ETIMEDOUT)
 			_, err := complete(ctx, up, "", etags)
 			Expect(err).To(MatchError(op.ErrRequestTimedOut))
 			settle(s)
-			o := c.Object(extraPoolName, "", mOID(up))
-			delete(o.Xattrs, "user.rgw.mp_completion_tag")
-			delete(o.Xattrs, "user.rgw.mp_completion_instance")
-			ac.set(onFirst("bucket_link_olh", failWith(syscall.EIO)))
+			c.Edit(extraPoolName, "", mOID(up), func(o *cephstate.Object) {
+				delete(o.Xattrs, "user.rgw.mp_completion_tag")
+				delete(o.Xattrs, "user.rgw.mp_completion_instance")
+			})
+			c.On(cephtap.Calls("bucket_link_olh")).Refuse(cephtap.EIO)
 			up.WriteTag = "tx-retry"
 			_, err = complete(ctx, up, "", etags)
 			Expect(err).To(MatchError(op.ErrInternalError))
 			settle(s)
-			ac.set(nil)
 			Expect(target()).To(Equal(version("v1")))
 			Expect(c.Object(extraPoolName, "", mOID(up))).NotTo(BeNil(), "the meta object stays")
 			partsIntact(up, 1)
@@ -484,9 +489,10 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 			up.WriteTag = "tx-first"
 			clock.Add(-int64(time.Hour))
 			leaveMeta(ctx, up, "c1", etags)
-			o := c.Object(extraPoolName, "", mOID(up))
-			delete(o.Xattrs, "user.rgw.mp_completion_tag")
-			delete(o.Xattrs, "user.rgw.mp_completion_instance")
+			c.Edit(extraPoolName, "", mOID(up), func(o *cephstate.Object) {
+				delete(o.Xattrs, "user.rgw.mp_completion_tag")
+				delete(o.Xattrs, "user.rgw.mp_completion_instance")
+			})
 			clock.Add(int64(2 * time.Hour))
 			mustPut(ctx, "v2", "two")
 			metaEntry := meta.ObjKey{Name: "k." + up.ID + ".meta", NS: meta.NSMultipart}.IndexKeyName()
@@ -509,9 +515,10 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 				up.WriteTag = "tx-first"
 				clock.Add(-int64(skew))
 				leaveMeta(ctx, up, "c1", etags)
-				o := c.Object(extraPoolName, "", mOID(up))
-				delete(o.Xattrs, "user.rgw.mp_completion_tag")
-				delete(o.Xattrs, "user.rgw.mp_completion_instance")
+				c.Edit(extraPoolName, "", mOID(up), func(o *cephstate.Object) {
+					delete(o.Xattrs, "user.rgw.mp_completion_tag")
+					delete(o.Xattrs, "user.rgw.mp_completion_instance")
+				})
 				clock.Add(int64(skew + time.Hour))
 				mustPut(ctx, "v2", "two")
 				res, err := complete(ctx, up, "c2", etags)
@@ -527,9 +534,10 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 			up, etags := upload(ctx, reprefix, 5<<20)
 			up.WriteTag = "tx-first"
 			leaveMeta(ctx, up, "c1", etags)
-			o := c.Object(extraPoolName, "", mOID(up))
-			delete(o.Xattrs, "user.rgw.mp_completion_tag")
-			delete(o.Xattrs, "user.rgw.mp_completion_instance")
+			c.Edit(extraPoolName, "", mOID(up), func(o *cephstate.Object) {
+				delete(o.Xattrs, "user.rgw.mp_completion_tag")
+				delete(o.Xattrs, "user.rgw.mp_completion_instance")
+			})
 			mustPut(ctx, "v2", "two")
 			res, err := complete(ctx, up, "c2", etags)
 			Expect(err).NotTo(HaveOccurred())
@@ -543,9 +551,10 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 			up, etags := upload(ctx, reprefix, 5<<20)
 			up.WriteTag = "tx-first"
 			leaveMeta(ctx, up, "c1", etags)
-			o := c.Object(extraPoolName, "", mOID(up))
-			delete(o.Xattrs, "user.rgw.mp_completion_tag")
-			delete(o.Xattrs, "user.rgw.mp_completion_instance")
+			c.Edit(extraPoolName, "", mOID(up), func(o *cephstate.Object) {
+				delete(o.Xattrs, "user.rgw.mp_completion_tag")
+				delete(o.Xattrs, "user.rgw.mp_completion_instance")
+			})
 			res, err := complete(ctx, up, "c2", etags)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(res.Version).To(Equal("c1"))
@@ -557,9 +566,10 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 			// stripRecord removes up's completion record, as a floor radosgw's
 			// completion leaves the meta object.
 			stripRecord := func(up *op.Upload) {
-				o := c.Object(extraPoolName, "", mOID(up))
-				delete(o.Xattrs, "user.rgw.mp_completion_tag")
-				delete(o.Xattrs, "user.rgw.mp_completion_instance")
+				c.Edit(extraPoolName, "", mOID(up), func(o *cephstate.Object) {
+					delete(o.Xattrs, "user.rgw.mp_completion_tag")
+					delete(o.Xattrs, "user.rgw.mp_completion_instance")
+				})
 			}
 			// changeAttrs sets an attr on key's version, as set_attrs does under a
 			// fresh tag on the head and its instance entry, and checks that the
@@ -630,12 +640,10 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 				mustPut(ctx, "v2", "two")
 				By("a repair that rewrote c1's instance entry and not its list entry, as dir_suggest_changes does")
 				idx := rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k", Instance: "c1"}, false)
-				o := c.Object(rookIndexPool, "", shard)
-				d := denc.NewDecoder(o.Omap[idx])
-				en := rgwcls.DecodeDirEntry(d)
-				Expect(d.Err()).NotTo(HaveOccurred())
+				en, ok := c.Entry(rookIndexPool, "", shard, idx)
+				Expect(ok).To(BeTrue(), "c1's instance entry")
 				en.Meta.Size++
-				o.Omap[idx] = encode(en)
+				c.PutEntry(rookIndexPool, "", shard, idx, en)
 				linked := links()
 				res, err := complete(ctx, up, "c2", etags)
 				Expect(err).NotTo(HaveOccurred())
@@ -672,11 +680,10 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 	It("takes its record back after a refused link, its version removed and its parts kept, and a retry completes the upload", func(ctx SpecContext) {
 		up, etags := upload(ctx, reprefix, 5<<20)
 		up.WriteTag = "tx-first"
-		ac.set(onFirst("bucket_link_olh", failWith(syscall.EIO)))
+		c.On(cephtap.Calls("bucket_link_olh")).Refuse(cephtap.EIO)
 		_, err := complete(ctx, up, "c1", etags)
 		Expect(err).To(MatchError(op.ErrUnknown))
 		settle(s)
-		ac.set(nil)
 		Expect(head("c1")).To(BeNil())
 		Expect(record(up)).To(Equal([]string{"", ""}))
 		Expect(chainOIDs(allGCEntries(c))).NotTo(ContainElement(ContainSubstring(up.ID)))
@@ -691,7 +698,6 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 		// checked linked and current.
 		retry := func(ctx context.Context, up *op.Upload, etags []string) {
 			GinkgoHelper()
-			ac.set(nil)
 			up.WriteTag = "tx-retry"
 			res, err := complete(ctx, up, "c2", etags)
 			Expect(err).NotTo(HaveOccurred())
@@ -711,7 +717,7 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 			mustPut(ctx, "v1", "one")
 			up, etags := upload(ctx, reprefix, 5<<20)
 			up.WriteTag = "tx-first"
-			ac.set(onFirst("bucket_link_olh", failWith(syscall.ETIMEDOUT)))
+			c.On(cephtap.Calls("bucket_link_olh")).Refuse(cephtap.ETIMEDOUT)
 			_, err := complete(ctx, up, "c1", etags)
 			Expect(err).To(MatchError(op.ErrRequestTimedOut))
 			settle(s)
@@ -727,7 +733,7 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 			mustPut(ctx, "v1", "one")
 			up, etags := upload(ctx, reprefix, 5<<20)
 			up.WriteTag = "tx-first"
-			ac.set(onFirst("bucket_link_olh", failWith(syscall.ETIMEDOUT)))
+			c.On(cephtap.Calls("bucket_link_olh")).Refuse(cephtap.ETIMEDOUT)
 			_, err := complete(ctx, up, "c1", etags)
 			Expect(err).To(MatchError(op.ErrRequestTimedOut))
 			settle(s)
@@ -744,23 +750,20 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 				_, rerr := complete(ctx, &u, "c2", etags)
 				retried <- rerr
 			}
-			var unlinked, held atomic.Bool
-			ac.set(func(w *radosclient.WriteOp, send sendFunc) (uint64, error) {
-				ver, serr := send()
-				switch {
-				case serr == nil && callsMethod(w.Steps(), "bucket_unlink_instance") && unlinked.CompareAndSwap(false, true):
-					oid := instanceHeadOID(version("c1"))
-					c.BeforeRead(testDataPool, "", oid, func() {
-						c.BeforeRead(testDataPool, "", oid, nil)
-						go retry()
-						Eventually(linked).WithTimeout(10*time.Second).Should(BeClosed(), "the retry's link")
-					})
-				case serr == nil && callsMethod(w.Steps(), "bucket_link_olh") && held.CompareAndSwap(false, true):
-					close(linked)
-					<-resume
-				}
-				return ver, serr
-			})
+			c.On(cephtap.Calls("bucket_unlink_instance")).After(func(_ context.Context, o cephtap.Op) {
+				Expect(o.Err).NotTo(HaveOccurred(), "the delete's unlink")
+				oid := instanceHeadOID(version("c1"))
+				c.BeforeRead(testDataPool, "", oid, func() {
+					c.BeforeRead(testDataPool, "", oid, nil)
+					go retry()
+					Eventually(linked).WithTimeout(soon).Should(BeClosed(), "the retry's link")
+				})
+			}).Send()
+			c.On(cephtap.Calls("bucket_link_olh")).After(func(_ context.Context, o cephtap.Op) {
+				Expect(o.Err).NotTo(HaveOccurred(), "the retry's link")
+				close(linked)
+				<-resume
+			}).Send()
 			res, err := s.DeleteObject(ctx, rec, version("c1"), op.DeleteParams{})
 			Expect(err).NotTo(HaveOccurred(), "the delete, its replay having read its removal before the retry's link")
 			Expect(res).To(Equal(&op.DeleteObjectResult{VersionID: "c1"}))
@@ -772,8 +775,7 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 			Expect(target()).To(Equal(version("v1")), "the link is still to be applied")
 
 			release()
-			Eventually(retried).WithTimeout(10*time.Second).Should(Receive(BeNil()), "the retry, which answers 200")
-			ac.set(nil)
+			Eventually(retried).WithTimeout(soon).Should(Receive(BeNil()), "the retry, which answers 200")
 			settle(s)
 			Expect(target()).To(Equal(version("c1")), "the retry's replay applied its link")
 			Expect(readBack(ctx, version(""))).To(Equal(bytes.Repeat([]byte("a"), 5<<20)))
@@ -788,7 +790,7 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 		// of it can land: until then the delete fails and keeps the version.
 		DescribeTable("keeps the bucket of a completion whose link never landed, and the version",
 			func(ctx SpecContext, r denc.Release) {
-				st, err := driver.Open(ctx, ac, conf(nil), driver.Options{Release: &r})
+				st, err := openOn(ctx, c, nil, driver.Options{Release: &r})
 				Expect(err).NotTo(HaveOccurred())
 				driver.SetClock(st, now)
 				st.SetReshardWaitForTest(0)
@@ -796,11 +798,10 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 				s = st
 				up, etags := upload(ctx, reprefix, 5<<20)
 				up.WriteTag = "tx-first"
-				ac.set(onFirst("bucket_link_olh", failWith(syscall.ETIMEDOUT)))
+				c.On(cephtap.Calls("bucket_link_olh")).Refuse(cephtap.ETIMEDOUT)
 				_, err = complete(ctx, up, "c1", etags)
 				Expect(err).To(MatchError(op.ErrRequestTimedOut))
 				settle(s)
-				ac.set(nil)
 				Expect(listed()).To(BeEmpty(), "no link landed")
 				Expect(head("c1")).NotTo(BeNil())
 				before, err := s.BucketStats(ctx, rec)
@@ -816,15 +817,15 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(after).To(Equal(before))
 			},
-			Entry("on Squid", denc.Squid),
-			Entry("on Tentacle", denc.Tentacle),
+			Entry("on Squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		It("completes its index entry and links it after a gateway stopped once the head was written", func(ctx SpecContext) {
 			mustPut(ctx, "v1", "one")
 			up, etags := upload(ctx, reprefix, 5<<20)
 			up.WriteTag = "tx-first"
-			ac.set(onFirst("bucket_complete_op", failWith(syscall.ETIMEDOUT)))
+			c.On(cephtap.Calls("bucket_complete_op")).Refuse(cephtap.ETIMEDOUT)
 			_, err := complete(ctx, up, "c1", etags)
 			Expect(err).To(MatchError(op.ErrRequestTimedOut))
 			settle(s)
@@ -838,12 +839,11 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 			suspend()
 			up, etags := upload(ctx, reprefix, 5<<20)
 			up.WriteTag = "tx-first"
-			ac.set(onFirst("bucket_link_olh", failWith(syscall.ETIMEDOUT)))
+			c.On(cephtap.Calls("bucket_link_olh")).Refuse(cephtap.ETIMEDOUT)
 			_, err := complete(ctx, up, "", etags)
 			Expect(err).To(MatchError(op.ErrRequestTimedOut))
 			settle(s)
 			Expect(target()).To(Equal(version("v1")), "no link landed")
-			ac.set(nil)
 			up.WriteTag = "tx-retry"
 			res, err := complete(ctx, up, "", etags)
 			Expect(err).NotTo(HaveOccurred())
@@ -856,11 +856,10 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 		It("answers 500 and keeps the meta object when the version's head never landed", func(ctx SpecContext) {
 			up, etags := upload(ctx, reprefix, 5<<20)
 			up.WriteTag = "tx-first"
-			ac.set(onFirstMatching(writesManifest, failWith(syscall.ETIMEDOUT)))
+			c.On(cephtap.Writes, manifestWrite).Refuse(cephtap.ETIMEDOUT)
 			_, err := complete(ctx, up, "c1", etags)
 			Expect(err).To(MatchError(op.ErrRequestTimedOut))
 			settle(s)
-			ac.set(nil)
 			Expect(head("c1")).To(BeNil())
 			Expect(record(up)).To(Equal([]string{"tx-first\x00", "c1"}), "the head may yet land")
 			up.WriteTag = "tx-retry"
@@ -874,18 +873,17 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 			mustPut(ctx, "v1", "one")
 			up, etags := upload(ctx, reprefix, 5<<20)
 			up.WriteTag = "tx-first"
-			ac.set(onFirst("bucket_link_olh", failWith(syscall.ETIMEDOUT)))
+			c.On(cephtap.Calls("bucket_link_olh")).Refuse(cephtap.ETIMEDOUT)
 			_, err := complete(ctx, up, "c1", etags)
 			Expect(err).To(MatchError(op.ErrRequestTimedOut))
 			settle(s)
-			ac.set(onFirst("bucket_link_olh", failWith(syscall.EIO)))
+			c.On(cephtap.Calls("bucket_link_olh")).Refuse(cephtap.EIO)
 			up.WriteTag = "tx-retry"
 			_, err = complete(ctx, up, "c2", etags)
 			Expect(err).To(MatchError(op.ErrInternalError))
 			settle(s)
 			Expect(head("c1")).NotTo(BeNil(), "the version stays, its parts with it")
 			Expect(c.Object(extraPoolName, "", mOID(up))).NotTo(BeNil())
-			ac.set(nil)
 			retry(ctx, up, etags)
 		})
 
@@ -898,7 +896,7 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 			suspend()
 			up, etags := upload(ctx, reprefix, 5<<20)
 			up.WriteTag = "tx-first"
-			ac.set(onFirst("bucket_link_olh", failWith(syscall.ETIMEDOUT)))
+			c.On(cephtap.Calls("bucket_link_olh")).Refuse(cephtap.ETIMEDOUT)
 			_, err := complete(ctx, up, "", etags)
 			Expect(err).To(MatchError(op.ErrRequestTimedOut))
 			settle(s)
@@ -906,7 +904,6 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 			en, ok := c.InstanceEntry(rookIndexPool, "", shard, rgwcls.ObjKey{Name: "k"})
 			Expect(ok).To(BeTrue())
 			Expect([]any{en.Tag, en.VersionedEpoch > 0}).To(Equal([]any{"tx-first", true}), "complete_op kept n1's epoch")
-			ac.set(nil)
 			up.WriteTag = "tx-retry"
 			res, err := complete(ctx, up, "", etags)
 			Expect(err).NotTo(HaveOccurred())
@@ -920,11 +917,10 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 			up, etags := upload(ctx, reprefix, 5<<20)
 			up.WriteTag = "tx-first"
 			up.IfNoneMatch = "*"
-			ac.set(onFirst("bucket_link_olh", failWith(syscall.ETIMEDOUT)))
+			c.On(cephtap.Calls("bucket_link_olh")).Refuse(cephtap.ETIMEDOUT)
 			_, err := complete(ctx, up, "c1", etags)
 			Expect(err).To(MatchError(op.ErrRequestTimedOut))
 			settle(s)
-			ac.set(nil)
 			mustPut(ctx, "v2", "two")
 			up.WriteTag = "tx-retry"
 			_, err = complete(ctx, up, "c2", etags)
@@ -953,7 +949,7 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 		// and removes c1.
 		DescribeTable("waits for a removal of the version that has sent its prepare, then gives way with 500",
 			func(ctx SpecContext, r denc.Release, held bool) {
-				st, err := driver.Open(ctx, ac, conf(nil), driver.Options{Release: &r})
+				st, err := openOn(ctx, c, nil, driver.Options{Release: &r})
 				Expect(err).NotTo(HaveOccurred())
 				driver.SetClock(st, now)
 				st.SetReshardWaitForTest(0)
@@ -961,7 +957,7 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 				mustPut(ctx, "v1", "one")
 				up, etags := upload(ctx, reprefix, 5<<20)
 				up.WriteTag = "tx-first"
-				ac.set(onFirst("bucket_link_olh", failWith(syscall.ETIMEDOUT)))
+				c.On(cephtap.Calls("bucket_link_olh")).Refuse(cephtap.ETIMEDOUT)
 				_, err = complete(ctx, up, "c1", etags)
 				Expect(err).To(MatchError(op.ErrRequestTimedOut))
 				settle(s)
@@ -969,24 +965,24 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 
 				parked, goOn, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 				release := sync.OnceFunc(func() { close(goOn) })
-				DeferCleanup(release)
-				var once atomic.Bool
-				ac.set(func(w *radosclient.WriteOp, send sendFunc) (uint64, error) {
-					ver, serr := send()
-					if k, ok := removalPrepareKey(w); ok && k == "c1" && once.CompareAndSwap(false, true) {
+				c.On(cephtap.Writes, func(o cephtap.Op) bool { k, ok := removalPrepareKey(o.Write); return ok && k == "c1" }).
+					After(func(context.Context, cephtap.Op) {
 						close(parked)
 						<-goOn
-					}
-					return ver, serr
+					}).Send()
+				DeferCleanup(func() { // before the pick's own cleanup, which waits for its After
+					release()
+					Eventually(done).WithTimeout(soon).Should(BeClosed(), "the other replay ends with the spec")
 				})
 				// The removal's prepare takes a tag of its own, which a later
 				// abort's does not share.
 				s.SetRandForTest(fixedRand("REMOVERREMOVERREMOVERREMOVERREM"))
 				go func() {
 					defer GinkgoRecover()
+					defer close(done)
 					done <- s.NewOLHIndexForTest(rec, version("c1")).RemoveInstance(ctx, version("c1"), nil)
 				}()
-				Eventually(parked).WithTimeout(10*time.Second).Should(BeClosed(), "the other replay's removal of c1, parked after its prepare")
+				Eventually(parked).WithTimeout(soon).Should(BeClosed(), "the other replay's removal of c1, parked after its prepare")
 				s.SetRandForTest(fixedRand(reprefix))
 				var waits atomic.Int32
 				driver.SetCondSleepForTest(s, func(context.Context, time.Duration) error {
@@ -1006,14 +1002,12 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 				if held {
 					Expect(int(waits.Load())).To(Equal(driver.OLHCondBackoffs), "the wait, to its bound")
 					Expect(head("c1")).NotTo(BeNil(), "c1, as the removal left it")
-					ac.set(nil)
 					clock.Add(int64(2 * time.Hour))
 					Expect(s.Abort(ctx, up)).To(Succeed(), "the abort cancels the stale DEL and removes c1")
 					settle(s)
 					Expect(c.Object(extraPoolName, "", mOID(up))).To(BeNil(), "the upload is gone")
 				} else {
 					Expect(int(waits.Load())).To(BeNumerically(">=", 1), "the retry waited")
-					ac.set(nil)
 				}
 				settle(s)
 				Expect(head("c1")).To(BeNil(), "c1's head")
@@ -1025,10 +1019,10 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 				Expect(target()).To(Equal(version("v3")), "a later PutObject of the key links")
 				Expect(listed()).To(Equal([]string{"v3", "v1"}))
 			},
-			Entry("the removal completing, on squid", denc.Squid, false),
-			Entry("the removal completing, on tentacle", denc.Tentacle, false),
-			Entry("the removal held, on squid", denc.Squid, true),
-			Entry("the removal held, on tentacle", denc.Tentacle, true),
+			Entry("the removal completing, on squid", cephtest.On(denc.Squid), denc.Squid, false),
+			Entry("the removal completing, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false),
+			Entry("the removal held, on squid", cephtest.On(denc.Squid), denc.Squid, true),
+			Entry("the removal held, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true),
 		)
 
 		// A reader's fence of a version's head moves the write tag an earlier
@@ -1043,7 +1037,7 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 		// unlisted").
 		DescribeTable("is refused once a reader's fence has moved the write tag its earlier completion left",
 			func(ctx SpecContext, r denc.Release, fenced bool) {
-				st, err := driver.Open(ctx, ac, conf(nil), driver.Options{Release: &r})
+				st, err := openOn(ctx, c, nil, driver.Options{Release: &r})
 				Expect(err).NotTo(HaveOccurred())
 				driver.SetClock(st, now)
 				st.SetReshardWaitForTest(0)
@@ -1051,11 +1045,10 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 				mustPut(ctx, "v1", "one")
 				up, etags := upload(ctx, reprefix, 5<<20)
 				up.WriteTag = "tx-first"
-				ac.set(onFirst("bucket_link_olh", failWith(syscall.ETIMEDOUT)))
+				c.On(cephtap.Calls("bucket_link_olh")).Refuse(cephtap.ETIMEDOUT)
 				_, err = complete(ctx, up, "c1", etags)
 				Expect(err).To(MatchError(op.ErrRequestTimedOut))
 				settle(s)
-				ac.set(nil)
 				Expect(listed()).To(Equal([]string{"v1"}), "no link landed")
 				en, ok := c.InstanceEntry(rookIndexPool, "", shard, rgwcls.ObjKey{Name: "k", Instance: "c1"})
 				Expect(ok).To(BeTrue(), "c1's instance entry")
@@ -1107,10 +1100,10 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 				Expect(c.Object(extraPoolName, "", mOID(up))).To(BeNil(), "the upload is gone")
 				Expect(s.DeleteBucket(ctx, rec)).To(MatchError(op.ErrBucketNotEmpty), "the bucket holds v1 alone")
 			},
-			Entry("fenced, on squid", denc.Squid, true),
-			Entry("fenced, on tentacle", denc.Tentacle, true),
-			Entry("unfenced, on squid", denc.Squid, false),
-			Entry("unfenced, on tentacle", denc.Tentacle, false),
+			Entry("fenced, on squid", cephtest.On(denc.Squid), denc.Squid, true),
+			Entry("fenced, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true),
+			Entry("unfenced, on squid", cephtest.On(denc.Squid), denc.Squid, false),
+			Entry("unfenced, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false),
 		)
 
 		// An attr write of a recorded completion's object — a PutObjectAcl,
@@ -1129,7 +1122,7 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 		// exit from the upload.
 		DescribeTable("answers an attr write of its recorded version as it answers the version",
 			func(ctx SpecContext, r denc.Release, linked bool) {
-				st, err := driver.Open(ctx, ac, conf(nil), driver.Options{Release: &r})
+				st, err := openOn(ctx, c, nil, driver.Options{Release: &r})
 				Expect(err).NotTo(HaveOccurred())
 				driver.SetClock(st, now)
 				st.SetReshardWaitForTest(0)
@@ -1140,18 +1133,15 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 				if linked {
 					// The link lands and the reply times out, which is what
 					// leaves a record of a listed version.
-					ac.set(onFirst("bucket_link_olh", func(send sendFunc) (uint64, error) {
-						_, serr := send()
-						Expect(serr).NotTo(HaveOccurred(), "the link itself lands")
-						return 0, &radosclient.Error{Errno: int32(syscall.ETIMEDOUT), Op: "write"}
-					}))
+					c.On(cephtap.Calls("bucket_link_olh")).After(func(_ context.Context, o cephtap.Op) {
+						Expect(o.Err).NotTo(HaveOccurred(), "the link itself lands")
+					}).LoseReply()
 				} else {
-					ac.set(onFirst("bucket_link_olh", failWith(syscall.ETIMEDOUT)))
+					c.On(cephtap.Calls("bucket_link_olh")).Refuse(cephtap.ETIMEDOUT)
 				}
 				_, err = complete(ctx, up, "c1", etags)
 				Expect(err).To(MatchError(op.ErrRequestTimedOut))
 				settle(s)
-				ac.set(nil)
 				Expect(record(up)).To(Equal([]string{"tx-first\x00", "c1"}), "the record stays")
 				if linked {
 					Expect(listed()).To(Equal([]string{"c1", "v1"}), "the link landed")
@@ -1192,10 +1182,10 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 				Expect(chainOIDs(allGCEntries(c))).To(ContainElement(partHeadOID("k."+up.ID, 1)), "its parts, queued for the GC")
 				Expect(c.Object(extraPoolName, "", mOID(up))).To(BeNil(), "the upload is gone")
 			},
-			Entry("linked, on squid", denc.Squid, true),
-			Entry("linked, on tentacle", denc.Tentacle, true),
-			Entry("unlinked, on squid", denc.Squid, false),
-			Entry("unlinked, on tentacle", denc.Tentacle, false),
+			Entry("linked, on squid", cephtest.On(denc.Squid), denc.Squid, true),
+			Entry("linked, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true),
+			Entry("unlinked, on squid", cephtest.On(denc.Squid), denc.Squid, false),
+			Entry("unlinked, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false),
 		)
 
 		// The third outcome of that judgement, which a third write reaches:
@@ -1210,7 +1200,7 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 		// removal that cannot succeed.
 		DescribeTable("refuses the abort of a recorded version whose index entry is neither tag's",
 			func(ctx SpecContext, r denc.Release) {
-				st, err := driver.Open(ctx, ac, conf(nil), driver.Options{Release: &r})
+				st, err := openOn(ctx, c, nil, driver.Options{Release: &r})
 				Expect(err).NotTo(HaveOccurred())
 				driver.SetClock(st, now)
 				st.SetReshardWaitForTest(0)
@@ -1218,15 +1208,12 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 				mustPut(ctx, "v1", "one")
 				up, etags := upload(ctx, reprefix, 5<<20)
 				up.WriteTag = "tx-first"
-				ac.set(onFirst("bucket_link_olh", func(send sendFunc) (uint64, error) {
-					_, serr := send()
-					Expect(serr).NotTo(HaveOccurred(), "the link itself lands")
-					return 0, &radosclient.Error{Errno: int32(syscall.ETIMEDOUT), Op: "write"}
-				}))
+				c.On(cephtap.Calls("bucket_link_olh")).After(func(_ context.Context, o cephtap.Op) {
+					Expect(o.Err).NotTo(HaveOccurred(), "the link itself lands")
+				}).LoseReply()
 				_, err = complete(ctx, up, "c1", etags)
 				Expect(err).To(MatchError(op.ErrRequestTimedOut))
 				settle(s)
-				ac.set(nil)
 				Expect(listed()).To(Equal([]string{"c1", "v1"}), "the link landed")
 				// Every write from here needs a tag of its own: the fence's
 				// has to differ from the attr write's, where the suite's
@@ -1280,8 +1267,8 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 				Expect(listed()).To(Equal([]string{"c1", "v1"}), "the object still stands")
 				Expect(c.Object(extraPoolName, "", mOID(up))).To(BeNil(), "the meta object is removed")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// A removal's prepare that lands between the retry's read of the
@@ -1290,7 +1277,7 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 		// the DEL and gives way with 500.
 		DescribeTable("a removal's prepare landing between its read of the entry and its link refuses the link",
 			func(ctx SpecContext, r denc.Release) {
-				st, err := driver.Open(ctx, ac, conf(nil), driver.Options{Release: &r})
+				st, err := openOn(ctx, c, nil, driver.Options{Release: &r})
 				Expect(err).NotTo(HaveOccurred())
 				driver.SetClock(st, now)
 				st.SetReshardWaitForTest(0)
@@ -1303,18 +1290,14 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 				mustPut(ctx, "v1", "one")
 				up, etags := upload(ctx, reprefix, 5<<20)
 				up.WriteTag = "tx-first"
-				ac.set(onFirst("bucket_link_olh", failWith(syscall.ETIMEDOUT)))
+				c.On(cephtap.Calls("bucket_link_olh")).Refuse(cephtap.ETIMEDOUT)
 				_, err = complete(ctx, up, "c1", etags)
 				Expect(err).To(MatchError(op.ErrRequestTimedOut))
 				settle(s)
 				remover := s.NewIndexOpForTest(rec, version("c1"), "stopped")
-				var once atomic.Bool
-				ac.set(func(w *radosclient.WriteOp, send sendFunc) (uint64, error) {
-					if callsMethod(w.Steps(), "bucket_link_olh") && once.CompareAndSwap(false, true) {
-						Expect(remover.Prepare(ctx, rgwcls.OpDel)).To(Succeed(), "a removal's prepare, before the retry's link")
-					}
-					return send()
-				})
+				c.On(cephtap.Calls("bucket_link_olh")).Before(func(context.Context, cephtap.Op) {
+					Expect(remover.Prepare(ctx, rgwcls.OpDel)).To(Succeed(), "a removal's prepare, before the retry's link")
+				}).Send()
 				waits.Store(0)
 				up.WriteTag = "tx-retry"
 				_, err = complete(ctx, up, "c2", etags)
@@ -1322,13 +1305,12 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 				Expect(int(waits.Load())).To(BeNumerically(">", driver.OLHCondBackoffs-1), "the retry read again and waited")
 				Expect(listed()).To(Equal([]string{"v1"}), "nothing linked")
 				Expect(c.Object(extraPoolName, "", mOID(up))).NotTo(BeNil(), "the meta object stays")
-				ac.set(nil)
 				remover.Cancel()
 				settle(s)
 				retry(ctx, up, etags)
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		DescribeTable("an abort after a retry answered 500 removes the unlinked version, and its parts go to the GC",
@@ -1336,16 +1318,15 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 				mustPut(ctx, "v1", "one")
 				up, etags := upload(ctx, reprefix, 5<<20)
 				up.WriteTag = "tx-first"
-				ac.set(onFirst(fail, failWith(syscall.ETIMEDOUT)))
+				c.On(cephtap.Calls(fail)).Refuse(cephtap.ETIMEDOUT)
 				_, err := complete(ctx, up, "c1", etags)
 				Expect(err).To(MatchError(op.ErrRequestTimedOut))
 				settle(s)
-				ac.set(onFirst("bucket_link_olh", failWith(syscall.EIO)))
+				c.On(cephtap.Calls("bucket_link_olh")).Refuse(cephtap.EIO)
 				up.WriteTag = "tx-retry"
 				_, err = complete(ctx, up, "c2", etags)
 				Expect(err).To(MatchError(op.ErrInternalError))
 				settle(s)
-				ac.set(nil)
 				clock.Add(int64(2 * time.Hour))
 				Expect(s.Abort(ctx, up)).To(Succeed(), "the first link's pending modification expired, so no link of c1 can land")
 				settle(s)
@@ -1391,11 +1372,10 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 			mustPut(ctx, "v1", "one")
 			up, etags := upload(ctx, reprefix, 5<<20)
 			up.WriteTag = "tx-first"
-			ac.set(onFirst("bucket_link_olh", failWith(syscall.ETIMEDOUT)))
+			c.On(cephtap.Calls("bucket_link_olh")).Refuse(cephtap.ETIMEDOUT)
 			_, err := complete(ctx, up, "c1", etags)
 			Expect(err).To(MatchError(op.ErrRequestTimedOut))
 			settle(s)
-			ac.set(nil)
 			Expect(pendingOLH()).To(HaveLen(1), "the init landed; the link may yet")
 			Expect(s.Abort(ctx, up)).To(MatchError(op.ErrInternalError))
 			settle(s)
@@ -1413,11 +1393,10 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 			mustPut(ctx, "v1", "one")
 			up, etags := upload(ctx, reprefix, 5<<20)
 			up.WriteTag = "tx-first"
-			ac.set(onFirst("bucket_link_olh", failWith(syscall.ETIMEDOUT)))
+			c.On(cephtap.Calls("bucket_link_olh")).Refuse(cephtap.ETIMEDOUT)
 			_, err := complete(ctx, up, "c1", etags)
 			Expect(err).To(MatchError(op.ErrRequestTimedOut))
 			settle(s)
-			ac.set(nil)
 			clock.Add(int64(2 * time.Hour))
 			en, ok := c.OLHEntry(rookIndexPool, "", shard, "k")
 			Expect(ok).To(BeTrue())
@@ -1426,7 +1405,7 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 			}
 			epoch := en.Epoch + 1
 			en.PendingLog[epoch] = append(en.PendingLog[epoch], rgwcls.OLHLogEntry{Epoch: epoch, Op: rgwcls.OLHOpLinkOLH, OpTag: "landed", Key: rgwcls.ObjKey{Name: "k", Instance: "c1"}})
-			c.Object(rookIndexPool, "", shard).Omap[rgwcls.OLHDataKey("k")] = encode(en)
+			c.PutEntry(rookIndexPool, "", shard, rgwcls.OLHDataKey("k"), en)
 			Expect(s.Abort(ctx, up)).To(MatchError(op.ErrInternalError), "a link of c1 is in the log, not yet replayed")
 			settle(s)
 			unlinkedKept(up)
@@ -1436,11 +1415,10 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 			mustPut(ctx, "v1", "one")
 			up, etags := upload(ctx, reprefix, 5<<20)
 			up.WriteTag = "tx-first"
-			ac.set(onFirst("bucket_link_olh", failWith(syscall.ETIMEDOUT)))
+			c.On(cephtap.Calls("bucket_link_olh")).Refuse(cephtap.ETIMEDOUT)
 			_, err := complete(ctx, up, "c1", etags)
 			Expect(err).To(MatchError(op.ErrRequestTimedOut))
 			settle(s)
-			ac.set(nil)
 			clock.Add(int64(2 * time.Hour))
 			armed := false
 			c.AfterWrite(extraPoolName, "", mOID(up), func() {
@@ -1459,21 +1437,18 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 			mustPut(ctx, "v1", "one")
 			up, etags := upload(ctx, reprefix, 5<<20)
 			up.WriteTag = "tx-first"
-			ac.set(onFirst("bucket_link_olh", failWith(syscall.ETIMEDOUT)))
+			c.On(cephtap.Calls("bucket_link_olh")).Refuse(cephtap.ETIMEDOUT)
 			_, err := complete(ctx, up, "c1", etags)
 			Expect(err).To(MatchError(op.ErrRequestTimedOut))
 			settle(s)
 			clock.Add(int64(2 * time.Hour))
 			oid := mOID(up)
-			ac.set(onFirstMatching(func(w *radosclient.WriteOp) bool {
-				return callsMethod(w.Steps(), "assert_locked") && !callsMethod(w.Steps(), "obj_remove")
-			}, func(send sendFunc) (uint64, error) {
-				releaseLock(c, oid)
-				holdLock(ctx, c, oid)
-				return send()
-			}))
+			c.On(cephtap.Writes, cephtap.Calls("assert_locked"), func(o cephtap.Op) bool { return !callsMethod(o.Steps(), "obj_remove") }).
+				Before(func(context.Context, cephtap.Op) {
+					releaseLock(c, oid)
+					holdLock(ctx, c, oid)
+				}).Send()
 			Expect(s.Abort(ctx, up)).To(MatchError(op.ErrServiceUnavailable), "another gateway holds the lock now")
-			ac.set(nil)
 			settle(s)
 			unlinkedKept(up)
 		})
@@ -1487,11 +1462,10 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 				mustPut(ctx, "v1", "one")
 				up, etags := upload(ctx, reprefix, 5<<20)
 				up.WriteTag = "tx-first"
-				ac.set(onFirst("bucket_link_olh", failWith(syscall.ETIMEDOUT)))
+				c.On(cephtap.Calls("bucket_link_olh")).Refuse(cephtap.ETIMEDOUT)
 				_, err := complete(ctx, up, "c1", etags)
 				Expect(err).To(MatchError(op.ErrRequestTimedOut))
 				settle(s)
-				ac.set(nil)
 				clock.Add(int64(2 * time.Hour))
 				return up, etags
 			}
@@ -1501,8 +1475,8 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 				Expect(s.SetOLHForTest(ctx, rec, version("c1"), driver.OLHLink{})).To(Succeed())
 			}
 			// preparesDelOfC1 matches the index prepare DEL of c1's instance key.
-			preparesDelOfC1 := func(w *radosclient.WriteOp) bool {
-				for _, st := range w.Steps() {
+			preparesDelOfC1 := func(o cephtap.Op) bool {
+				for _, st := range o.Steps() {
 					if x, ok := st.(*radosclient.ExecStep); ok && x.Method == "bucket_prepare_op" {
 						p := rgwcls.DecodePrepareOp(denc.NewDecoder(x.In))
 						return p.Op == rgwcls.OpDel && p.Key == rgwcls.ObjKey{Name: "k", Instance: "c1"}
@@ -1511,10 +1485,8 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 				return false
 			}
 			// comparesEntry matches a write op that compares an omap value.
-			comparesEntry := func(w *radosclient.WriteOp) bool {
-				return slices.ContainsFunc(w.Steps(), func(st radosclient.Step) bool {
-					return comparesEntry(st)
-				})
+			comparesEntry := func(o cephtap.Op) bool {
+				return o.Kind == cephtap.KindWrite && slices.ContainsFunc(o.Steps(), comparesEntry)
 			}
 			// linkedKept checks that c1 is linked and current with its head, and
 			// the upload and its parts stand, nothing queued.
@@ -1530,30 +1502,26 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 
 			It("answers 500 and removes nothing when a link lands between its prepare and its read of the entry", func(ctx SpecContext) {
 				up, _ := leaveUnlinked(ctx)
-				ac.set(onFirstMatching(preparesDelOfC1, func(send sendFunc) (uint64, error) {
-					v, err := send()
-					linkC1(ctx)
-					return v, err
-				}))
+				c.On(preparesDelOfC1).After(func(context.Context, cephtap.Op) { linkC1(ctx) }).Send()
 				Expect(s.Abort(ctx, up)).To(MatchError(op.ErrInternalError), "the entry it read carries the link's versioned epoch")
-				ac.set(nil)
 				settle(s)
 				linkedKept(ctx, up)
 			})
 
 			It("answers 500 and removes nothing when a link lands between its read of the entry and the removal, which compares it", func(ctx SpecContext) {
 				up, _ := leaveUnlinked(ctx)
-				ac.set(onFirstMatching(comparesEntry, func(send sendFunc) (uint64, error) {
-					linkC1(ctx)
-					return send()
-				}))
+				c.On(comparesEntry).Before(func(context.Context, cephtap.Op) { linkC1(ctx) }).Send()
 				Expect(s.Abort(ctx, up)).To(MatchError(op.ErrInternalError), "OMAP_CMP answers ECANCELED for the entry the link rewrote")
-				ac.set(nil)
 				settle(s)
 				linkedKept(ctx, up)
 			})
 
 			Describe("meeting another op pending on the version", func() {
+				// The class stamps a pending op with the OSD's clock. The spec's
+				// starts as far back as leaveUnlinked moves it, and stamped brings
+				// it to the time of the op just prepared.
+				BeforeEach(func() { clock.Add(-int64(2 * time.Hour)) })
+				stamped := func() { clock.Store(time.Now().UnixNano()) }
 				// pendingTags is the tags of the ops pending on c1's instance entry.
 				pendingTags := func() []string {
 					GinkgoHelper()
@@ -1600,9 +1568,9 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 				reopen := func(ctx context.Context, kv map[string]string) {
 					GinkgoHelper()
 					settle(s)
-					r := denc.Squid
+					r := cephlink.Release()
 					var err error
-					s, err = driver.Open(ctx, ac, conf(kv), driver.Options{Release: &r})
+					s, err = openOn(ctx, c, kv, driver.Options{Release: &r})
 					Expect(err).NotTo(HaveOccurred())
 					driver.SetClock(s, now)
 					s.SetReshardWaitForTest(0)
@@ -1613,17 +1581,13 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 				// bucket_set_tag_timeout stores it.
 				setTagTimeout := func(seconds uint64) {
 					GinkgoHelper()
-					o := c.Object(rookIndexPool, "", shard)
-					d := denc.NewDecoder(o.OmapHdr)
-					h := rgwcls.DecodeDirHeader(d)
-					Expect(d.Err()).NotTo(HaveOccurred())
-					h.TagTimeout = seconds
-					o.OmapHdr = encode(h)
+					c.Apply(rookIndexPool, "", shard, func(w *radosclient.WriteOp, r denc.Release) { rgwcls.BucketSetTagTimeout(w, seconds, r) })
 				}
 
 				It("answers 500 and removes nothing while that op is younger than the tag timeout", func(ctx SpecContext) {
 					up, _ := leaveUnlinked(ctx)
 					Expect(s.NewIndexOpForTest(rec, version("c1"), "tx-other").Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
+					stamped()
 					clock.Add(int64(100 * time.Second))
 					Expect(s.Abort(ctx, up)).To(MatchError(op.ErrInternalError), "complete_op would keep an entry with another op pending")
 					settle(s)
@@ -1635,6 +1599,7 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 				It("cancels another writer's op older than the tag timeout, as dir_suggest_changes drops one, and removes the version", func(ctx SpecContext) {
 					up, _ := leaveUnlinked(ctx)
 					Expect(s.NewIndexOpForTest(rec, version("c1"), "tx-other").Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
+					stamped()
 					clock.Add(int64(130 * time.Second))
 					Expect(s.Abort(ctx, up)).To(Succeed())
 					settle(s)
@@ -1645,15 +1610,12 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 				It("answers a later abort 500 while the prepare an interrupted abort left is younger than the tag timeout, and removes the version once it is older", func(ctx SpecContext) {
 					up, _ := leaveUnlinked(ctx)
 					By("an abort whose removal and its cancel are both lost, as a gateway that stops after its prepare leaves them")
-					ac.set(func(w *radosclient.WriteOp, send sendFunc) (uint64, error) {
-						if callsMethod(w.Steps(), "bucket_complete_op") {
-							return failWith(syscall.ETIMEDOUT)(send)
-						}
-						return send()
-					})
+					lost := c.On(cephtap.Calls("bucket_complete_op")).Every().Refuse(cephtap.ETIMEDOUT)
 					Expect(s.Abort(ctx, up)).To(MatchError(op.ErrRequestTimedOut))
 					settle(s)
-					ac.set(nil)
+					lost.Disarm()
+					c.ResetCounters() // the refused cancel was counted
+					stamped()
 					stuck := pendingTags()
 					Expect(stuck).To(HaveLen(1), "the interrupted abort's prepare")
 					partsIntact(up, 1)
@@ -1684,6 +1646,7 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 						up, _ := leaveUnlinked(ctx)
 						setTagTimeout(header)
 						Expect(s.NewIndexOpForTest(rec, version("c1"), "tx-other").Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
+						stamped()
 						clock.Add(int64(age))
 						err := s.Abort(ctx, up)
 						settle(s)
@@ -1731,15 +1694,10 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 				mustPut(ctx, "v1", "one")
 				up, etags := upload(ctx, reprefix, 5<<20)
 				up.WriteTag = "tx-first"
-				var stalled sendFunc
-				ac.set(onFirst("bucket_complete_op", func(send sendFunc) (uint64, error) {
-					stalled = send
-					return failWith(syscall.ETIMEDOUT)(send)
-				}))
+				stalled := c.On(cephtap.Calls("bucket_complete_op")).SendLate()
 				_, err := complete(ctx, up, "c1", etags)
 				Expect(err).To(MatchError(op.ErrRequestTimedOut))
 				settle(s)
-				ac.set(nil)
 				en, ok := c.InstanceEntry(rookIndexPool, "", shard, rgwcls.ObjKey{Name: "k", Instance: "c1"})
 				Expect(ok).To(BeTrue())
 				Expect([]any{en.Exists, len(en.PendingMap)}).To(Equal([]any{false, 1}), "the completion's prepare alone landed")
@@ -1750,7 +1708,7 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 				Expect(ok).To(BeFalse(), "no entry stays for the completion's pending op")
 
 				By("the stalled completion's index op lands")
-				_, err = stalled()
+				_, err = stalled.Send(ctx)
 				Expect(err).To(MatchError(radosclient.ErrInvalid), "complete_op's EINVAL for a tag no entry holds (cls_rgw.cc:1066-1073 at v19.2.7)")
 				_, ok = c.InstanceEntry(rookIndexPool, "", shard, rgwcls.ObjKey{Name: "k", Instance: "c1"})
 				Expect(ok).To(BeFalse())
@@ -1768,11 +1726,10 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 			suspend()
 			up, etags := upload(ctx, reprefix, 5<<20)
 			up.WriteTag = "tx-first"
-			ac.set(onFirst("bucket_link_olh", failWith(syscall.ETIMEDOUT)))
+			c.On(cephtap.Calls("bucket_link_olh")).Refuse(cephtap.ETIMEDOUT)
 			_, err := complete(ctx, up, "", etags)
 			Expect(err).To(MatchError(op.ErrRequestTimedOut))
 			settle(s)
-			ac.set(nil)
 			Expect(s.Abort(ctx, up)).To(Succeed())
 			settle(s)
 			Expect(c.Object(extraPoolName, "", mOID(up))).To(BeNil(), "the meta object is removed")
@@ -1786,7 +1743,7 @@ var _ = Describe("a versioned CompleteMultipartUpload", func() {
 		up, etags := upload(ctx, reprefix, 5<<20)
 		cctx, cancel := context.WithCancel(ctx)
 		defer cancel()
-		ac.set(onFirstMatching(writesManifest, cancelAfter(cancel)))
+		c.On(cephtap.Writes, manifestWrite).After(func(context.Context, cephtap.Op) { cancel() }).Send()
 		_, err := complete(cctx, up, "c1", etags)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(cctx.Err()).To(MatchError(context.Canceled), "the client left")
