@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -25,22 +27,15 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// refsOf decodes the refcount xattr of a stored object.
-func refsOf(c cluster, pool, oid string) refcount.Refcount {
-	GinkgoHelper()
-	o := storedOn(c, pool, "", oid)
-	Expect(o).NotTo(BeNil(), "%s exists", oid)
-	b, ok := o.Xattrs[refcount.XattrName]
-	Expect(ok).To(BeTrue(), "%s has a refcount", oid)
-	return refcount.DecodeRefcount(denc.NewDecoder(b))
-}
-
-var _ = Describe("CopyObject", func() {
+var _ = Describe("CopyObject", cephtest.CheckCluster, func() {
 	var (
-		c      *fakerados.Cluster
+		c      *site
 		s      *driver.Store
 		rec    *op.BucketRecord
 		mtime  time.Time
@@ -83,9 +78,8 @@ var _ = Describe("CopyObject", func() {
 	}
 	BeforeEach(func(ctx SpecContext) {
 		mtime = time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)
-		c = newPutCluster()
-		clock := mtime
-		c.SetClock(func() time.Time { return clock })
+		c = newPutSite(ctx)
+
 		rec = testBucket(putBucketID, 11)
 		seedShards(c, rec)
 		seedRecordInstance(c, rec)
@@ -96,7 +90,7 @@ var _ = Describe("CopyObject", func() {
 		dstKey = meta.ObjKey{Name: "dst"}
 		dstOID = putBucketID + "_dst"
 		shard = indexShardOID(rec, "dst")
-		s = openPutStore(ctx, c, denc.Squid, nil, mtime)
+		s = openPutStore(ctx, c, cephlink.Release(), nil, mtime)
 		putObject(ctx, srcKey, body, op.PutParams{
 			Tag:   "tx-src",
 			Attrs: reqAttrs(meta.AttrMetaPrefix+"a", "1", meta.AttrContentType, "text/plain"),
@@ -106,6 +100,7 @@ var _ = Describe("CopyObject", func() {
 		Expect(err).NotTo(HaveOccurred())
 		s.SetRandForTest(fixedRand(secondPrefix))
 	})
+	AfterEach(func() { settle(s) })
 	readBack := func(ctx context.Context, key meta.ObjKey) []byte {
 		GinkgoHelper()
 		st, err := s.StatObject(ctx, rec, key)
@@ -120,7 +115,7 @@ var _ = Describe("CopyObject", func() {
 		c.ResetCounters()
 		release := make(chan struct{})
 		indexWrites := 0
-		c.BeforeWrite(rookIndexPool, "", shard, func(*fakerados.Object) {
+		c.BeforeWrite(rookIndexPool, "", shard, func(*cephstate.Object) {
 			indexWrites++
 			if indexWrites == 2 {
 				<-release
@@ -194,7 +189,7 @@ var _ = Describe("CopyObject", func() {
 		Expect(s.LentBufBytesForTest()).To(BeEquivalentTo(4 << 20))
 		idle := s.IdleBufsForTest(4 << 20)
 		prefetched := func() int64 { return s.MemoryBudgetStats().PrefetchHeld }
-		c.BeforeWrite(testDataPool, "", dstOID, func(*fakerados.Object) {
+		c.BeforeWrite(testDataPool, "", dstOID, func(*cephstate.Object) {
 			leave()
 			Eventually(prefetched).WithTimeout(5*time.Second).WithPolling(time.Millisecond).Should(BeZero(),
 				"the budget's share went back with the client's context")
@@ -223,9 +218,7 @@ var _ = Describe("CopyObject", func() {
 		Expect(head.Xattrs).To(HaveKeyWithValue("user.rgw.x-amz-meta-c", []byte("3\x00")))
 		Expect(head.Xattrs).NotTo(HaveKey("user.rgw.x-amz-meta-a"))
 		Expect(c.Object(testDataPool, "", tail1)).NotTo(BeNil(), "keep_tail: nothing was queued for GC")
-		for i := range 32 {
-			Expect(c.GCEntries(gcPoolName, gcNS, fmt.Sprintf("gc.%d", i))).To(BeEmpty())
-		}
+		Expect(garbage(c)).To(BeEmpty())
 		Expect(c.Writes(testDataPool, "", srcOID)).To(Equal(1), "one write, guarded on the head it read; no exclusive create")
 		Expect(c.Reads(testDataPool, "", srcOID)).To(BeZero(), "and no read of its own")
 		Expect(c.LastWrite(testDataPool, "", srcOID).Steps()[0]).
@@ -247,9 +240,7 @@ var _ = Describe("CopyObject", func() {
 		Expect(head.Xattrs).To(HaveKeyWithValue("user.rgw.tail_tag", []byte("tx-src\x00")), "keep_tail: the tails stay under the old tag")
 		Expect(head.Xattrs).To(HaveKeyWithValue("user.rgw.x-amz-meta-c", []byte("3\x00")))
 		Expect(head.Xattrs).NotTo(HaveKey("user.rgw.x-amz-meta-a"))
-		for i := range 32 {
-			Expect(c.GCEntries(gcPoolName, gcNS, fmt.Sprintf("gc.%d", i))).To(BeEmpty(), "nothing was queued for the GC")
-		}
+		Expect(garbage(c)).To(BeEmpty(), "nothing was queued for the GC")
 		Expect(readBack(ctx, srcKey)).To(Equal(body))
 	})
 
@@ -395,7 +386,7 @@ var _ = Describe("CopyObject", func() {
 	DescribeTable("refuses an encrypted source with NotImplemented and writes nothing",
 		func(ctx SpecContext, rel denc.Release) {
 			openStore(ctx, rel, nil)
-			c.Object(testDataPool, "", srcOID).Xattrs[meta.AttrCryptMode] = []byte("SSE-C-AES256")
+			c.Edit(testDataPool, "", srcOID, func(o *cephstate.Object) { o.Xattrs[meta.AttrCryptMode] = []byte("SSE-C-AES256") })
 			st, err := s.PrefetchObject(ctx, rec, srcKey)
 			Expect(err).NotTo(HaveOccurred())
 			c.ResetCounters()
@@ -406,8 +397,8 @@ var _ = Describe("CopyObject", func() {
 			Expect(c.Writes(testDataPool, "", tail2)).To(BeZero())
 			Expect(c.Writes(rookIndexPool, "", shard)).To(BeZero())
 		},
-		Entry("Squid, as rgw_rados.cc:4755-4763 refuses it", denc.Squid),
-		Entry("Tentacle, which would decrypt it", denc.Tentacle),
+		Entry("Squid, as rgw_rados.cc:4755-4763 refuses it", cephtest.On(denc.Squid), denc.Squid),
+		Entry("Tentacle, which would decrypt it", cephtest.On(denc.Tentacle), denc.Tentacle),
 	)
 
 	// classCase is a copy between storage classes: a 5 MiB source PUT under
@@ -426,7 +417,7 @@ var _ = Describe("CopyObject", func() {
 			key := meta.ObjKey{Name: "classed"}
 			putObject(ctx, key, bytes.Repeat([]byte("c"), 5<<20), op.PutParams{Tag: "tx-classed", StorageClass: cc.srcClass})
 			if cc.label != "" {
-				c.Object(testDataPool, "", putBucketID+"_classed").Xattrs[meta.AttrStorageClass] = []byte(cc.label)
+				c.Edit(testDataPool, "", putBucketID+"_classed", func(o *cephstate.Object) { o.Xattrs[meta.AttrStorageClass] = []byte(cc.label) })
 			}
 			st, err := s.PrefetchObject(ctx, rec, key)
 			Expect(err).NotTo(HaveOccurred())
@@ -462,37 +453,37 @@ var _ = Describe("CopyObject", func() {
 			Expect(en.Meta.StorageClass).To(Equal(cc.want), "the class a listing reports")
 		},
 		Entry("Squid: COLD to the default class reports STANDARD, where its radosgw keeps COLD",
-			denc.Squid, classCase{srcClass: "COLD"}),
+			cephtest.On(denc.Squid), denc.Squid, classCase{srcClass: "COLD"}),
 		Entry("Tentacle: COLD to the default class reports STANDARD, v20.2.4 rgw_rados.cc:5028",
-			denc.Tentacle, classCase{srcClass: "COLD"}),
+			cephtest.On(denc.Tentacle), denc.Tentacle, classCase{srcClass: "COLD"}),
 		Entry("Squid: COLD to the default class with REPLACE reports STANDARD",
-			denc.Squid, classCase{srcClass: "COLD", replace: true}),
+			cephtest.On(denc.Squid), denc.Squid, classCase{srcClass: "COLD", replace: true}),
 		Entry("Tentacle: COLD to the default class with REPLACE reports STANDARD",
-			denc.Tentacle, classCase{srcClass: "COLD", replace: true}),
+			cephtest.On(denc.Tentacle), denc.Tentacle, classCase{srcClass: "COLD", replace: true}),
 		Entry("Squid: COLD to an explicit STANDARD is labeled STANDARD",
-			denc.Squid, classCase{srcClass: "COLD", reqClass: "STANDARD", want: "STANDARD"}),
+			cephtest.On(denc.Squid), denc.Squid, classCase{srcClass: "COLD", reqClass: "STANDARD", want: "STANDARD"}),
 		Entry("Tentacle: COLD to an explicit STANDARD is labeled STANDARD",
-			denc.Tentacle, classCase{srcClass: "COLD", reqClass: "STANDARD", want: "STANDARD"}),
+			cephtest.On(denc.Tentacle), denc.Tentacle, classCase{srcClass: "COLD", reqClass: "STANDARD", want: "STANDARD"}),
 		Entry("Squid: a STANDARD source labeled COLD shares its tails and drops the label",
-			denc.Squid, classCase{label: "COLD", shared: true}),
+			cephtest.On(denc.Squid), denc.Squid, classCase{label: "COLD", shared: true}),
 		Entry("Tentacle: a STANDARD source labeled COLD shares its tails and drops the label",
-			denc.Tentacle, classCase{label: "COLD", shared: true}),
+			cephtest.On(denc.Tentacle), denc.Tentacle, classCase{label: "COLD", shared: true}),
 		Entry("Squid: STANDARD to COLD reports COLD",
-			denc.Squid, classCase{reqClass: "COLD", want: "COLD"}),
+			cephtest.On(denc.Squid), denc.Squid, classCase{reqClass: "COLD", want: "COLD"}),
 		Entry("Tentacle: STANDARD to COLD reports COLD",
-			denc.Tentacle, classCase{reqClass: "COLD", want: "COLD"}),
+			cephtest.On(denc.Tentacle), denc.Tentacle, classCase{reqClass: "COLD", want: "COLD"}),
 		Entry("Squid: COLD to COLD shares its tails and stays COLD",
-			denc.Squid, classCase{srcClass: "COLD", reqClass: "COLD", shared: true, want: "COLD"}),
+			cephtest.On(denc.Squid), denc.Squid, classCase{srcClass: "COLD", reqClass: "COLD", shared: true, want: "COLD"}),
 		Entry("Tentacle: COLD to COLD shares its tails and stays COLD",
-			denc.Tentacle, classCase{srcClass: "COLD", reqClass: "COLD", shared: true, want: "COLD"}),
+			cephtest.On(denc.Tentacle), denc.Tentacle, classCase{srcClass: "COLD", reqClass: "COLD", shared: true, want: "COLD"}),
 		Entry("Squid: a source in the default class to an explicit STANDARD shares its tails",
-			denc.Squid, classCase{reqClass: "STANDARD", shared: true}),
+			cephtest.On(denc.Squid), denc.Squid, classCase{reqClass: "STANDARD", shared: true}),
 		Entry("Tentacle: a source in the default class to an explicit STANDARD shares its tails",
-			denc.Tentacle, classCase{reqClass: "STANDARD", shared: true}),
+			cephtest.On(denc.Tentacle), denc.Tentacle, classCase{reqClass: "STANDARD", shared: true}),
 		Entry("Squid: a source PUT as an explicit STANDARD to the default class shares its tails",
-			denc.Squid, classCase{srcClass: "STANDARD", shared: true}),
+			cephtest.On(denc.Squid), denc.Squid, classCase{srcClass: "STANDARD", shared: true}),
 		Entry("Tentacle: a source PUT as an explicit STANDARD to the default class shares its tails",
-			denc.Tentacle, classCase{srcClass: "STANDARD", shared: true}),
+			cephtest.On(denc.Tentacle), denc.Tentacle, classCase{srcClass: "STANDARD", shared: true}),
 	)
 
 	// ruleCase is a copy of a 5 MiB source PUT under srcClass, whose manifest's
@@ -535,27 +526,27 @@ var _ = Describe("CopyObject", func() {
 			Expect(readBack(ctx, dstKey)).To(Equal(data))
 		},
 		Entry("Squid: a source whose tail rule names STANDARD, to the default class",
-			denc.Squid, ruleCase{tailRule: new(meta.PlacementRule{Name: "default-placement", StorageClass: "STANDARD"}), shared: true}),
+			cephtest.On(denc.Squid), denc.Squid, ruleCase{tailRule: new(meta.PlacementRule{Name: "default-placement", StorageClass: "STANDARD"}), shared: true}),
 		Entry("Tentacle: a source whose tail rule names STANDARD, to the default class",
-			denc.Tentacle, ruleCase{tailRule: new(meta.PlacementRule{Name: "default-placement", StorageClass: "STANDARD"}), shared: true}),
+			cephtest.On(denc.Tentacle), denc.Tentacle, ruleCase{tailRule: new(meta.PlacementRule{Name: "default-placement", StorageClass: "STANDARD"}), shared: true}),
 		Entry("Squid: a source whose tails lie under another placement's rule streams, though its pool is the same",
-			denc.Squid, ruleCase{tailRule: new(meta.PlacementRule{Name: "other-placement"})}),
+			cephtest.On(denc.Squid), denc.Squid, ruleCase{tailRule: new(meta.PlacementRule{Name: "other-placement"})}),
 		Entry("Tentacle: a source whose tails lie under another placement's rule streams, though its pool is the same",
-			denc.Tentacle, ruleCase{tailRule: new(meta.PlacementRule{Name: "other-placement"})}),
+			cephtest.On(denc.Tentacle), denc.Tentacle, ruleCase{tailRule: new(meta.PlacementRule{Name: "other-placement"})}),
 		Entry("Squid: the default class to WARM streams, though its pool is the same",
-			denc.Squid, ruleCase{reqClass: "WARM"}),
+			cephtest.On(denc.Squid), denc.Squid, ruleCase{reqClass: "WARM"}),
 		Entry("Tentacle: the default class to WARM streams, though its pool is the same",
-			denc.Tentacle, ruleCase{reqClass: "WARM"}),
+			cephtest.On(denc.Tentacle), denc.Tentacle, ruleCase{reqClass: "WARM"}),
 		Entry("Squid: WARM to the default class streams, though its pool is the same",
-			denc.Squid, ruleCase{srcClass: "WARM"}),
+			cephtest.On(denc.Squid), denc.Squid, ruleCase{srcClass: "WARM"}),
 		Entry("Tentacle: WARM to the default class streams, though its pool is the same",
-			denc.Tentacle, ruleCase{srcClass: "WARM"}),
+			cephtest.On(denc.Tentacle), denc.Tentacle, ruleCase{srcClass: "WARM"}),
 	)
 
 	It("drops the references it took when a tail is gone, and keeps the tails' own", func(ctx SpecContext) {
-		openStore(ctx, denc.Squid, map[string]string{"rgw_max_copy_obj_concurrent_io": "1"})
+		openStore(ctx, cephlink.Release(), map[string]string{"rgw_max_copy_obj_concurrent_io": "1"})
 		c.ResetCounters()
-		c.BeforeWrite(testDataPool, "", tail2, func(*fakerados.Object) { c.Remove(testDataPool, "", tail2) })
+		c.BeforeWrite(testDataPool, "", tail2, func(*cephstate.Object) { c.Remove(testDataPool, "", tail2) })
 		_, err := s.CopyObject(ctx, srcSt, rec, dstKey, op.CopyParams{Attrs: reqAttrs(), Tag: "tx-copy"})
 		Expect(err).To(MatchError(op.ErrNoSuchKey), "the get's ENOENT, rgw_rados.cc:4938-4943")
 		w := c.LastWrite(testDataPool, "", tail1)
@@ -588,17 +579,13 @@ var _ = Describe("CopyObject", func() {
 	It("drops the references it took when its client leaves, and takes no more", func(ctx SpecContext) {
 		reqCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
-		// The client leaves as tail1's get is sent: a get made under the
-		// request's context fails the pool's context check and is never
-		// recorded, while one under the driver's context lands.
-		wc := &cancelingCluster{Cluster: c, oid: tail1, cancel: cancel}
-		rel := denc.Squid
-		var err error
-		s, err = driver.Open(ctx, wc, conf(map[string]string{"rgw_max_copy_obj_concurrent_io": "1"}), driver.Options{Release: &rel})
-		Expect(err).NotTo(HaveOccurred())
-		driver.SetClock(s, func() time.Time { return mtime })
+		openStore(ctx, cephlink.Release(), map[string]string{"rgw_max_copy_obj_concurrent_io": "1"})
 		c.ResetCounters()
-		_, err = s.CopyObject(reqCtx, srcSt, rec, dstKey, op.CopyParams{Attrs: reqAttrs(), Tag: "tx-copy"})
+		// The client leaves as tail1's get is sent: a get made under the
+		// request's context fails the client's context check and never
+		// lands, while one under the driver's context does.
+		c.On(cephtap.Writes, c.At(testDataPool, "", tail1)).Before(func(context.Context, cephtap.Op) { cancel() }).Send()
+		_, err := s.CopyObject(reqCtx, srcSt, rec, dstKey, op.CopyParams{Attrs: reqAttrs(), Tag: "tx-copy"})
 		Expect(err).To(MatchError(context.Canceled))
 		gets := c.WritesTo(testDataPool, "", tail1)
 		Expect(gets).To(HaveLen(2), "the get, which ran to its end under the driver's context, then the put")
@@ -626,7 +613,7 @@ var _ = Describe("CopyObject", func() {
 	It("drops the references when its head write loses a race, and answers success", func(ctx SpecContext) {
 		putObject(ctx, dstKey, []byte("first"), op.PutParams{Tag: "tx-1"})
 		writes := 0
-		c.BeforeWrite(testDataPool, "", dstOID, func(o *fakerados.Object) {
+		c.BeforeWrite(testDataPool, "", dstOID, func(o *cephstate.Object) {
 			writes++
 			if writes == 2 && o != nil {
 				o.Mtime = o.Mtime.Add(time.Second)
@@ -663,7 +650,7 @@ var _ = Describe("CopyObject", func() {
 		entries := c.GCEntries(gcPoolName, gcNS, gcOID)
 		Expect(entries).To(HaveLen(1))
 		Expect(entries[0].Tag).To(Equal("tx-old\x00"))
-		Expect(entries[0].Chain).To(Equal([]rgwcls.GCObj{{Pool: testDataPool, Key: rgwcls.ObjKey{Name: oldTail}}}))
+		Expect(entries[0].Chain).To(Equal([]rgwcls.GCObj{{Pool: c.Place(testDataPool, "").String(), Key: rgwcls.ObjKey{Name: oldTail}}}))
 		for _, t := range []string{tail1, tail2} {
 			Expect(refsOf(c, testDataPool, t).Refs).To(HaveKey("tx-copy\x00"))
 		}
@@ -671,7 +658,7 @@ var _ = Describe("CopyObject", func() {
 	})
 
 	It("shares tails with rgw_max_copy_obj_concurrent_io 0 used as 1, where radosgw fails with EDEADLK", func(ctx SpecContext) {
-		openStore(ctx, denc.Squid, map[string]string{"rgw_max_copy_obj_concurrent_io": "0"})
+		openStore(ctx, cephlink.Release(), map[string]string{"rgw_max_copy_obj_concurrent_io": "0"})
 		_, err := s.CopyObject(ctx, srcSt, rec, dstKey, op.CopyParams{Attrs: reqAttrs(), Tag: "tx-copy"})
 		Expect(err).NotTo(HaveOccurred())
 		for _, t := range []string{tail1, tail2} {
@@ -758,9 +745,10 @@ var _ = Describe("CopyObject", func() {
 	It("streams a source written without a manifest", func(ctx SpecContext) {
 		bare := []byte(strings.Repeat("b", 100))
 		c.Put(testDataPool, "", putBucketID+"_bare", bare)
-		o := c.Object(testDataPool, "", putBucketID+"_bare")
-		o.Xattrs[meta.AttrETag] = []byte("e-bare")
-		o.Xattrs[meta.AttrACL] = aliceACL()
+		c.Edit(testDataPool, "", putBucketID+"_bare", func(o *cephstate.Object) {
+			o.Xattrs[meta.AttrETag] = []byte("e-bare")
+			o.Xattrs[meta.AttrACL] = aliceACL()
+		})
 		st, err := s.PrefetchObject(ctx, rec, meta.ObjKey{Name: "bare"})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(st.Manifest).To(BeNil())
@@ -771,72 +759,13 @@ var _ = Describe("CopyObject", func() {
 	})
 })
 
-// cancelingCluster is c with pools that call cancel just before each write to
-// oid reaches the fake, ahead of its context check.
-type cancelingCluster struct {
-	*fakerados.Cluster
-	oid    string
-	cancel context.CancelFunc
-}
-
-func (c *cancelingCluster) Pool(ctx context.Context, pool, ns string) (radosclient.Pool, error) {
-	p, err := c.Cluster.Pool(ctx, pool, ns)
-	if err != nil {
-		return nil, err
-	}
-	return &cancelingPool{Pool: p, c: c}, nil
-}
-
-// cancelingPool is a pool of a cancelingCluster.
-type cancelingPool struct {
-	radosclient.Pool
-	c *cancelingCluster
-}
-
-func (p *cancelingPool) Write(ctx context.Context, oid string, w *radosclient.WriteOp, flags radosclient.OpFlags) (uint64, error) {
-	if oid == p.c.oid {
-		p.c.cancel()
-	}
-	return p.Pool.Write(ctx, oid, w, flags)
-}
-
-// seedCompressedSource writes the head <marker>_<name> holding stored, with
-// the etag "e-<name>", alice's ACL, a trivial manifest of len(stored) bytes
-// in 4 MiB head and stripe chunks, and ci as its compression info; a source
-// longer than the head chunk gets the rest as its first tail. It returns the
-// prefetched state.
-func seedCompressedSource(ctx context.Context, c cluster, s *driver.Store, rec *op.BucketRecord, name string, stored []byte, ci meta.CompressionInfo) *op.ObjectState {
-	GinkgoHelper()
-	key := meta.ObjKey{Name: name}
-	rule := meta.PlacementRule{Name: "default-placement"}
-	m := meta.NewTrivialManifest(meta.Obj{Bucket: rec.Info.Bucket, Key: key}, rule, rule, ".comp_", 4<<20, 4<<20)
-	m.SetObjSize(uint64(len(stored)))
-	head := stored[:m.HeadSize]
-	storeOn(c, testDataPool, "", rec.Info.Bucket.Marker+"_"+name, head, map[string][]byte{
-		meta.AttrETag:        []byte("e-" + name),
-		meta.AttrACL:         encode(acl.DefaultPolicy(alice, "Alice")),
-		meta.AttrManifest:    encode(m),
-		meta.AttrCompression: encode(ci),
-		meta.AttrIDTag:       []byte("tx-" + name + "\x00"),
-	})
-	if rest := stored[m.HeadSize:]; len(rest) > 0 {
-		c.Put(testDataPool, "", meta.Stripe{Obj: m.TailObj(1)}.OID(), rest)
-	}
-	st, err := s.PrefetchObject(ctx, rec, key)
-	Expect(err).NotTo(HaveOccurred())
-	return st
-}
-
 // snappyClass and zlibClass are the PUT fixture's classes that compress with
 // snappy and zlib, once withCompressionClasses has made them.
 var snappyClass, zlibClass = compClass(compression.Snappy), compClass(compression.Zlib)
 
-// compositeFlags are the flags of a checksum combined as a composite.
-const compositeFlags = cksum.FlagV2 | cksum.FlagCombined | cksum.FlagComposite
-
-var _ = Describe("a copy's compression and checksum records", func() {
+var _ = Describe("a copy's compression and checksum records", cephtest.CheckCluster, func() {
 	var (
-		c      *fakerados.Cluster
+		c      *site
 		s      *driver.Store
 		rec    *op.BucketRecord
 		mtime  time.Time
@@ -847,12 +776,11 @@ var _ = Describe("a copy's compression and checksum records", func() {
 		dstOID string
 		shard  string
 	)
-	BeforeEach(func() {
+	BeforeEach(func(ctx SpecContext) {
 		mtime = time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC)
-		c = newPutCluster()
+		c = newPutSite(ctx)
 		withCompressionClasses(c, compression.Snappy, compression.Zlib, "random")
-		clock := mtime
-		c.SetClock(func() time.Time { return clock })
+
 		rec = testBucket(putBucketID, 11)
 		seedShards(c, rec)
 		seedRecordInstance(c, rec)
@@ -861,6 +789,7 @@ var _ = Describe("a copy's compression and checksum records", func() {
 		dstKey, dstOID = meta.ObjKey{Name: "dst"}, putBucketID+"_dst"
 		shard = indexShardOID(rec, "dst")
 	})
+	AfterEach(func() { settle(s) })
 	// prefetched reads the source's state once its index completions are
 	// done; the copy that follows draws fixedRand(secondPrefix).
 	prefetched := func(ctx context.Context) *op.ObjectState {
@@ -983,19 +912,19 @@ var _ = Describe("a copy's compression and checksum records", func() {
 				"the stored size, and the plaintext's accounted")
 		},
 		Entry("Squid: an uncompressed source into a zlib class is compressed, where Squid's radosgw stores it as it is",
-			denc.Squid, compressionCase{dstClass: zlibClass, want: compression.Zlib}),
+			cephtest.On(denc.Squid), denc.Squid, compressionCase{dstClass: zlibClass, want: compression.Zlib}),
 		Entry("Tentacle: an uncompressed source into a zlib class is compressed, as RGWCopyObjDPF compresses it",
-			denc.Tentacle, compressionCase{dstClass: zlibClass, want: compression.Zlib}),
+			cephtest.On(denc.Tentacle), denc.Tentacle, compressionCase{dstClass: zlibClass, want: compression.Zlib}),
 		Entry("Squid: an uncompressed source into a class without a compression type is stored as it is",
-			denc.Squid, compressionCase{dstClass: "COLD"}),
+			cephtest.On(denc.Squid), denc.Squid, compressionCase{dstClass: "COLD"}),
 		Entry("Tentacle: a snappy source into a zlib class keeps its snappy blocks, hinted as set_compressed marks the copy, where Tentacle's radosgw encodes it with zlib",
-			denc.Tentacle, compressionCase{srcClass: snappyClass, dstClass: zlibClass, want: compression.Snappy, raw: true, hinted: true}),
+			cephtest.On(denc.Tentacle), denc.Tentacle, compressionCase{srcClass: snappyClass, dstClass: zlibClass, want: compression.Snappy, raw: true, hinted: true}),
 		Entry("Squid: a snappy source into a zlib class keeps its snappy blocks, unhinted, as copy_obj_data copies them",
-			denc.Squid, compressionCase{srcClass: snappyClass, dstClass: zlibClass, want: compression.Snappy, raw: true}),
+			cephtest.On(denc.Squid), denc.Squid, compressionCase{srcClass: snappyClass, dstClass: zlibClass, want: compression.Snappy, raw: true}),
 		Entry("Tentacle: a snappy source into a class without a compression type keeps its snappy blocks, unhinted, where Tentacle's radosgw stores it decoded",
-			denc.Tentacle, compressionCase{srcClass: snappyClass, want: compression.Snappy, raw: true}),
+			cephtest.On(denc.Tentacle), denc.Tentacle, compressionCase{srcClass: snappyClass, want: compression.Snappy, raw: true}),
 		Entry("Tentacle: a snappy source into a random class keeps its snappy blocks, unhinted, as rgw-go loads no codec for random",
-			denc.Tentacle, compressionCase{srcClass: snappyClass, dstClass: compClass("random"), want: compression.Snappy, raw: true}),
+			cephtest.On(denc.Tentacle), denc.Tentacle, compressionCase{srcClass: snappyClass, dstClass: compClass("random"), want: compression.Snappy, raw: true}),
 	)
 
 	// rawAttrs is src's attrs as transition_obj hands them to copy_obj_data:
@@ -1009,9 +938,9 @@ var _ = Describe("a copy's compression and checksum records", func() {
 
 	DescribeTable("copies the stored bytes and both records as they are under the raw flag, as transition_obj's copy_obj_data runs without a data-processor factory",
 		func(ctx SpecContext, srcClass string) {
-			source(ctx, denc.Tentacle, srcClass)
+			source(ctx, cephlink.Release(), srcClass)
 			record := cksumRecord(cksum.CRC32C, be32(0xe3069283), compositeFlags)
-			c.Object(testDataPool, "", srcOID).Xattrs[meta.AttrCksum] = record
+			c.Edit(testDataPool, "", srcOID, func(o *cephstate.Object) { o.Xattrs[meta.AttrCksum] = record })
 			src := prefetched(ctx)
 			want := stored(ctx, src)
 			_, err := s.CopyDataForTest(ctx, src, rec, srcKey, zlibClass, rawAttrs(src), true)
@@ -1035,7 +964,7 @@ var _ = Describe("a copy's compression and checksum records", func() {
 	)
 
 	It("guards its head write under the raw flag on the write tag of the head the source was read from", func(ctx SpecContext) {
-		src := source(ctx, denc.Squid, "")
+		src := source(ctx, cephlink.Release(), "")
 		c.ResetCounters()
 		_, err := s.CopyDataForTest(ctx, src, rec, srcKey, "COLD", rawAttrs(src), true)
 		Expect(err).NotTo(HaveOccurred())
@@ -1047,7 +976,7 @@ var _ = Describe("a copy's compression and checksum records", func() {
 
 	DescribeTable("fails under the raw flag once the head the source was read from is written or removed, leaving the head and none of its tails",
 		func(ctx SpecContext, write func(ctx context.Context, src *op.ObjectState), want error) {
-			src := source(ctx, denc.Tentacle, "")
+			src := source(ctx, cephlink.Release(), "")
 			s.SetRandForTest(fixedRand("THIRDTHIRDTHIRDTHIRDTHIRDTHIRD1"))
 			write(ctx, src)
 			settle(s)
@@ -1096,7 +1025,7 @@ var _ = Describe("a copy's compression and checksum records", func() {
 				source(ctx, rel, "")
 			}
 			record := cksumRecord(cksum.CRC32C, be32(0xe3069283), cc.flags)
-			c.Object(testDataPool, "", srcOID).Xattrs[meta.AttrCksum] = record
+			c.Edit(testDataPool, "", srcOID, func(o *cephstate.Object) { o.Xattrs[meta.AttrCksum] = record })
 			src := prefetched(ctx)
 			Expect(src.Checksum).NotTo(BeNil())
 			copyTo(ctx, src, cc.class, cc.replace)
@@ -1112,33 +1041,33 @@ var _ = Describe("a copy's compression and checksum records", func() {
 			Expect(readBack(ctx, s, dst, 0, 10<<20)).To(Equal(plain))
 		},
 		Entry("Squid: COPY keeps a record on a copy that shares the tails",
-			denc.Squid, checksumCase{kept: true}),
+			cephtest.On(denc.Squid), denc.Squid, checksumCase{kept: true}),
 		Entry("Tentacle: COPY keeps a record on a copy that streams",
-			denc.Tentacle, checksumCase{class: "COLD", kept: true}),
+			cephtest.On(denc.Tentacle), denc.Tentacle, checksumCase{class: "COLD", kept: true}),
 		Entry("Tentacle: REPLACE drops it from a copy that shares the tails, rgw_rados.cc:3866-3876 at v20.2.4",
-			denc.Tentacle, checksumCase{replace: true}),
+			cephtest.On(denc.Tentacle), denc.Tentacle, checksumCase{replace: true}),
 		Entry("Squid: REPLACE drops it from a copy that streams",
-			denc.Squid, checksumCase{replace: true, class: "COLD"}),
+			cephtest.On(denc.Squid), denc.Squid, checksumCase{replace: true, class: "COLD"}),
 		Entry("Tentacle: a composite record stays on a copy that shares the tails",
-			denc.Tentacle, checksumCase{flags: compositeFlags, kept: true}),
+			cephtest.On(denc.Tentacle), denc.Tentacle, checksumCase{flags: compositeFlags, kept: true}),
 		Entry("Squid: a composite record is dropped from a copy that streams",
-			denc.Squid, checksumCase{flags: compositeFlags, class: "COLD"}),
+			cephtest.On(denc.Squid), denc.Squid, checksumCase{flags: compositeFlags, class: "COLD"}),
 		Entry("Tentacle: a multipart source's composite record stays on a copy that shares its parts",
-			denc.Tentacle, checksumCase{multipart: true, flags: compositeFlags, kept: true}),
+			cephtest.On(denc.Tentacle), denc.Tentacle, checksumCase{multipart: true, flags: compositeFlags, kept: true}),
 		Entry("Tentacle: a multipart source's composite record is dropped from a copy that streams, which has no parts",
-			denc.Tentacle, checksumCase{multipart: true, flags: compositeFlags, class: "COLD"}),
+			cephtest.On(denc.Tentacle), denc.Tentacle, checksumCase{multipart: true, flags: compositeFlags, class: "COLD"}),
 		Entry("Tentacle: a multipart source's record with neither V2 nor FULL_OBJECT, COMPOSITE to get_checksum_type, is dropped from a copy that streams",
-			denc.Tentacle, checksumCase{multipart: true, flags: cksum.FlagCombined, class: "COLD"}),
+			cephtest.On(denc.Tentacle), denc.Tentacle, checksumCase{multipart: true, flags: cksum.FlagCombined, class: "COLD"}),
 		Entry("Squid: a multipart source's full-object CRC rides a copy that streams",
-			denc.Squid, checksumCase{multipart: true, flags: cksum.FlagV2 | cksum.FlagCombined | cksum.FlagFullObject, class: "COLD", kept: true}),
+			cephtest.On(denc.Squid), denc.Squid, checksumCase{multipart: true, flags: cksum.FlagV2 | cksum.FlagCombined | cksum.FlagFullObject, class: "COLD", kept: true}),
 		Entry("Tentacle: a multipart source's full-object CRC without V2, as a one-part upload's is, rides a copy that streams",
-			denc.Tentacle, checksumCase{multipart: true, flags: cksum.FlagCombined | cksum.FlagFullObject, class: "COLD", kept: true}),
+			cephtest.On(denc.Tentacle), denc.Tentacle, checksumCase{multipart: true, flags: cksum.FlagCombined | cksum.FlagFullObject, class: "COLD", kept: true}),
 	)
 
 	DescribeTable("drops from a copy that streams a checksum attr cksum.DecodeAttr refuses, and keeps it on one that shares the tails, as set_copy_attrs does",
 		func(ctx SpecContext, attr []byte, class string, kept bool) {
-			source(ctx, denc.Tentacle, "")
-			c.Object(testDataPool, "", srcOID).Xattrs[meta.AttrCksum] = attr
+			source(ctx, cephlink.Release(), "")
+			c.Edit(testDataPool, "", srcOID, func(o *cephstate.Object) { o.Xattrs[meta.AttrCksum] = attr })
 			src := prefetched(ctx)
 			Expect(src.Checksum).To(BeNil(), "the source reads as having none")
 			copyTo(ctx, src, class, false)
@@ -1159,9 +1088,9 @@ var _ = Describe("a copy's compression and checksum records", func() {
 			slices.Concat(cksumRecord(cksum.CRC32C, be32(0xe3069283), compositeFlags), []byte{0x99}), "", true),
 	)
 	It("keeps a checksum attr cksum.DecodeAttr refuses under the raw flag, as transition_obj copies every attr", func(ctx SpecContext) {
-		source(ctx, denc.Tentacle, "")
+		source(ctx, cephlink.Release(), "")
 		attr := slices.Concat(cksumRecord(cksum.CRC32C, be32(0xe3069283), compositeFlags), []byte{0x99})
-		c.Object(testDataPool, "", srcOID).Xattrs[meta.AttrCksum] = attr
+		c.Edit(testDataPool, "", srcOID, func(o *cephstate.Object) { o.Xattrs[meta.AttrCksum] = attr })
 		src := prefetched(ctx)
 		_, err := s.CopyDataForTest(ctx, src, rec, srcKey, "COLD", rawAttrs(src), true)
 		Expect(err).NotTo(HaveOccurred())
@@ -1170,7 +1099,7 @@ var _ = Describe("a copy's compression and checksum records", func() {
 	})
 
 	It("computes no checksum for a copy, as RGWCopyObj computes none", func(ctx SpecContext) {
-		src := source(ctx, denc.Tentacle, "")
+		src := source(ctx, cephlink.Release(), "")
 		res, err := s.CopyObject(ctx, src, rec, dstKey, op.CopyParams{Attrs: attrsWithACL(initiator), StorageClass: zlibClass, Tag: "tx-copy"})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(res.Checksum).To(BeNil())
@@ -1178,7 +1107,7 @@ var _ = Describe("a copy's compression and checksum records", func() {
 	})
 
 	It("recompresses a compressed source's decoded range into a copied part, as PutPart compresses a part", func(ctx SpecContext) {
-		src := source(ctx, denc.Squid, snappyClass)
+		src := source(ctx, cephlink.Release(), snappyClass)
 		Expect(src.Compression).NotTo(BeNil())
 		up, err := s.CreateUpload(ctx, rec, meta.ObjKey{Name: "k"}, op.UploadParams{
 			Owner: initiator, OwnerName: "Alice", Placement: meta.PlacementRule{Name: "default-placement", StorageClass: zlibClass}, Attrs: attrsWithACL(initiator),
