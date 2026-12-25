@@ -92,6 +92,16 @@ func ChecksumBatchForTest(req *op.ChecksumRequest, size int64, p []byte) (int, e
 	return c.batch.Size(), nil
 }
 
+// ChecksumSinkForTest is the checksum sink of req for a body of size bytes,
+// and what finishes it once the body is read.
+func ChecksumSinkForTest(req *op.ChecksumRequest, size int64) (sink io.Writer, finish func() error, err error) {
+	c, err := newChecksumSink(req, size)
+	if err != nil {
+		return nil, nil, err
+	}
+	return c, func() error { _, err := c.finish(denc.Tentacle); return err }, nil
+}
+
 // CombineChecksums is combineChecksums for the external specs.
 var CombineChecksums = combineChecksums
 

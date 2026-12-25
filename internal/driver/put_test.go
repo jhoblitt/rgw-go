@@ -36,6 +36,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
@@ -855,6 +856,65 @@ func (e *eofReader) Read(p []byte) (int, error) {
 	}
 	return n, err
 }
+
+var _ = Describe("PutObject on a pool that aligns its writes", cephtest.CheckCluster, func() {
+	const headOID = putBucketID + "_k"
+	var (
+		c   *site
+		s   *driver.Store
+		rec *op.BucketRecord
+	)
+	open := func(ctx context.Context, alignment uint64) {
+		GinkgoHelper()
+		c = newPutSiteOf(ctx, cephsite.Config{Alignments: map[string]uint64{testDataPool: alignment}})
+		withCompressionClasses(c, compression.Zstd)
+		s = openPutStore(ctx, c, cephlink.Release(), nil, time.Date(2026, 10, 4, 12, 0, 0, 0, time.UTC))
+		rec = testBucket(putBucketID, 11)
+		seedShards(c, rec)
+		seedRecordInstance(c, rec)
+	}
+	put := func(ctx context.Context, body []byte, class string) error {
+		attrs := map[string][]byte{meta.AttrACL: encode(acl.DefaultPolicy(alice, "Alice"))}
+		_, err := s.PutObject(ctx, rec, meta.ObjKey{Name: "k"}, bytes.NewReader(body), op.PutParams{Attrs: attrs, StorageClass: class, Size: int64(len(body)), Tag: "t"})
+		return err
+	}
+
+	It("refuses a PUT whose aligned chunk passes the put window before it writes anything", func(ctx SpecContext) {
+		open(ctx, 32<<20)
+		Expect(put(ctx, []byte("small"), "")).To(MatchError(op.ErrUnknown), "BlockingAioThrottle's EDEADLK, which set_req_state_err answers with 500 UnknownError")
+		Expect(poolObjects(ctx, c, testDataPool, "")).To(BeEmpty())
+		Expect(c.Writes(rookIndexPool, "", indexShardOID(rec, "k"))).To(BeZero())
+	})
+
+	It("stores a head and stripes of the aligned size", func(ctx SpecContext) {
+		open(ctx, 3<<20)
+		body := mibPattern(10)
+		Expect(put(ctx, body, "")).To(Succeed())
+		var sizes []int
+		for _, o := range c.Objects(testDataPool, "") {
+			sizes = append(sizes, len(o.Data))
+		}
+		Expect(sizes).To(ConsistOf(3<<20, 3<<20, 3<<20, 1<<20))
+		st, err := s.StatObject(ctx, rec, meta.ObjKey{Name: "k"})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(bytes.Equal(readBack(ctx, s, st, 0, 10<<20), body)).To(BeTrue(), "the body reads back")
+	})
+
+	It("cuts its blocks by rgw_max_chunk_size, not by the chunk a pool's alignment makes", func(ctx SpecContext) {
+		open(ctx, 3<<20)
+		body := hexNoise(10 << 20)
+		Expect(put(ctx, body, compClass(compression.Zstd))).To(Succeed())
+		d := denc.NewDecoder(c.Object(testDataPool, "", headOID).Xattrs[meta.AttrCompression])
+		ci := meta.DecodeCompressionInfo(d)
+		Expect(d.Err()).NotTo(HaveOccurred())
+		Expect(ci.Blocks).To(HaveLen(3))
+		Expect([]uint64{ci.Blocks[1].OldOfs, ci.Blocks[2].OldOfs}).To(Equal([]uint64{4 << 20, 8 << 20}), "get_data reads rgw_max_chunk_size, rgw_rest.cc:1076")
+		Expect(c.Object(testDataPool, "", headOID).Data).To(HaveLen(3<<20), "the head chunk is the aligned one")
+		st, err := s.StatObject(ctx, rec, meta.ObjKey{Name: "k"})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(bytes.Equal(readBack(ctx, s, st, 0, 10<<20), body)).To(BeTrue(), "what the pool took of the writes is the body")
+	})
+})
 
 var _ = Describe("PutObject's checksum", cephtest.CheckCluster, func() {
 	var (

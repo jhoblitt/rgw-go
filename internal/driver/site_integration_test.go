@@ -49,7 +49,14 @@ func newIndexSite(ctx context.Context) *site {
 // collection shards, which the first store to open stores as radosgw does.
 func newPutSite(ctx context.Context) *site {
 	GinkgoHelper()
-	c := newIndexSite(ctx)
+	return newPutSiteOf(ctx, cephsite.Config{})
+}
+
+// newPutSiteOf is newPutSite with what cfg sets, as the alignments of pools.
+func newPutSiteOf(ctx context.Context, cfg cephsite.Config) *site {
+	GinkgoHelper()
+	c := &site{cephsite.Empty(ctx, cfg)}
+	seedRookZone(c, "ceph-objectstore", true)
 	stagePut(c)
 	return c
 }
