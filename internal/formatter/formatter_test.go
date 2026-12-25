@@ -13,6 +13,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/formatter"
+	"github.com/jhoblitt/rgw-go/internal/xmltext"
 )
 
 // xmlParses reads doc to its end, so a spec can assert that a document every
@@ -316,13 +317,13 @@ var _ = Describe("formatter", func() {
 	It("writes XML and HTML text through xml_stream_escaper", func() {
 		x := formatter.NewAdminXML(false, false)
 		x.DumpString("k", "\"'<&>\t\r\x01\x7f\xff")
-		Expect(string(x.Bytes())).To(Equal("<k>&quot;&apos;&lt;&amp;&gt;\t&#x0d;�&#x7f;�</k>"),
+		Expect(string(x.Bytes())).To(Equal("<k>&quot;&apos;&lt;&amp;&gt;\t&#x0d;\ufffd01&#x7f;\ufffdFF</k>"),
 			"radosgw writes &#x01; and the raw 0xff, which XML forbids")
 		h := formatter.NewAdminHTML(false)
 		h.DumpString("k", "a<b")
 		Expect(string(h.Bytes())).To(Equal("<li>k: a&lt;b</li>"))
 	})
-	It("replaces in an admin value every byte XML cannot carry, which radosgw writes", func() {
+	It("marks in an admin value every byte XML cannot carry, which radosgw writes", func() {
 		x := formatter.NewAdminXML(false, false)
 		x.OpenObjectSection("tagset")
 		x.DumpString("k", "a\x00b")
@@ -339,17 +340,72 @@ var _ = Describe("formatter", func() {
 		x.DumpString("z", "a\uffffb")
 		x.CloseSection()
 		doc := string(x.Bytes())
-		Expect(doc).To(Equal("<tagset><k>a�b</k><m>c�d</m><t>e�f</t>" +
-			"<u>\u00e9�f</u><w>\u4e00�g</w>" +
-			"<y>a�b</y><z>a�b</z></tagset>"))
+		Expect(doc).To(Equal("<tagset><k>a\ufffd00b</k><m>c\ufffdFFd</m><t>e\ufffd1Ff</t>" +
+			"<u>\u00e9\ufffd00f</u><w>\u4e00\ufffd1Dg</w>" +
+			"<y>a\ufffdEF\ufffdBF\ufffdBEb</y><z>a\ufffdEF\ufffdBF\ufffdBFb</z></tagset>"))
 		Expect(xmlParses(doc)).To(Succeed(), doc)
 		h := formatter.NewAdminHTML(false)
 		h.DumpString("a\x00b", "c\xffd")
-		Expect(string(h.Bytes())).To(Equal("<li>a�b: c�d</li>"), "the name is text here too")
+		Expect(string(h.Bytes())).To(Equal("<li>a\ufffd00b: c\ufffdFFd</li>"), "the name is text here too")
+	})
+	DescribeTable("marks in admin XML and HTML text the bytes XML cannot carry and changes no other",
+		func(in, want string) {
+			for _, dump := range []func(f formatter.Formatter, name string){
+				func(f formatter.Formatter, name string) { f.DumpString(name, in) },
+				func(f formatter.Formatter, name string) { f.DumpStream(name, in) },
+			} {
+				x := formatter.NewAdminXML(false, false)
+				dump(x, "k")
+				Expect(string(x.Bytes())).To(Equal("<k>" + want + "</k>"))
+				Expect(xmlParses(string(x.Bytes()))).To(Succeed())
+				h := formatter.NewAdminHTML(false)
+				dump(h, in)
+				Expect(string(h.Bytes())).To(Equal("<li>"+want+": "+want+"</li>"), "the name is text here too")
+				Expect(xmlParses(string(h.Bytes()))).To(Succeed())
+
+				// The S3 forms are radosgw's, whatever the string holds.
+				x = formatter.NewXML(false, false)
+				dump(x, "k")
+				Expect(string(x.Bytes())).To(Equal("<k>" + xmltext.Escape(in) + "</k>"))
+				h = formatter.NewHTML(false)
+				dump(h, in)
+				Expect(string(h.Bytes())).To(Equal("<li>" + xmltext.Escape(in) + ": " + xmltext.Escape(in) + "</li>"))
+			}
+		},
+		Entry("a lone byte", "a\xffb", "a\ufffdFFb"),
+		Entry("a surrogate", "\xed\xa0\x80", "\ufffdED\ufffdA0\ufffd80"),
+		Entry("an overlong encoding", "\xc0\xaf", "\ufffdC0\ufffdAF"),
+		Entry("an overlong encoding of markup", "\xc0\xbc", "\ufffdC0\ufffdBC"),
+		Entry("a truncated final rune after a whole one", "é\xc3", "é\ufffdC3"),
+		Entry("a truncated rune before markup", "\xe4\xb8<b>", "\ufffdE4\ufffdB8&lt;b&gt;"),
+		Entry("a rune past U+10FFFF", "\xf4\x90\x80\x80", "\ufffdF4\ufffd90\ufffd80\ufffd80"),
+		Entry("the rest of such a value", "a /%\"\x00\xff\ufffd%", "a /%&quot;\ufffd00\ufffdFF\ufffd%"),
+		Entry("a NUL", "a\x00b", "a\ufffd00b"),
+		Entry("the last control character", "a\x1fb", "a\ufffd1Fb"),
+		Entry("U+FFFE", "a\ufffeb", "a\ufffdEF\ufffdBF\ufffdBEb"),
+		Entry("U+FFFF", "a\uffffb", "a\ufffdEF\ufffdBF\ufffdBFb"),
+		Entry("a noncharacter XML carries", "\ufdd0\U0001ffff", "\ufdd0\U0001ffff"),
+		Entry("the characters below a space XML carries", "\t\n\r", "\t\n&#x0d;"),
+		Entry("a DEL and a C1 control, which XML carries", "\x7f\u0080", "&#x7f;\u0080"),
+		Entry("a character reference", "&#x00;", "&amp;#x00;"),
+		Entry("a percent-encoding", "caf%E9", "caf%E9"),
+		Entry("the text of a mark", "a\ufffdFFb", "a\ufffdFFb"),
+		Entry("two bytes of UTF-8", "é", "é"),
+		Entry("four", "\U0010ffff", "\U0010ffff"),
+		Entry("a U+FFFD the value held", "\ufffd", "\ufffd"),
+		Entry("nothing", "", ""),
+	)
+	It("marks an unquoted admin value too, up to its first NUL", func() {
+		x := formatter.NewAdminXML(false, false)
+		x.DumpUnquoted("k", "a\xff\x01b\x00c")
+		Expect(string(x.Bytes())).To(Equal("<k>a\ufffdFF\ufffd01b</k>"))
+		h := formatter.NewAdminHTML(false)
+		h.DumpUnquoted("k", "a\xff\x01b\x00c")
+		Expect(string(h.Bytes())).To(Equal("<li>k: a\ufffdFF\ufffd01b</li>"))
 	})
 	It("keeps every byte of an S3 value, as radosgw's own formatter does", func() {
 		// The S3 responses are radosgw's byte for byte, an ill-formed
-		// document included: only an admin formatter replaces (NewAdminXML).
+		// document included: only an admin formatter marks (NewAdminXML).
 		x := formatter.NewXML(false, false)
 		x.DumpString("k", "a\x00b")
 		x.DumpString("m", "c\xffd")

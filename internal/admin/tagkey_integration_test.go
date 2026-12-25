@@ -201,7 +201,7 @@ var _ = Describe("a bucket tag's key in the admin bucket stats, beside a radosgw
 			[3]string{
 				`"tagset":{"k<&\"\u0001` + "\ufffd" + `FFz":"v"}`,
 				`<tagset><_escaped name="k%3C%26%22%01%FFz">v</_escaped></tagset>`,
-				"<tagset><li>k&lt;&amp;&quot;\ufffd\ufffdz: v</li></tagset>",
+				"<tagset><li>k&lt;&amp;&quot;\ufffd01\ufffdFFz: v</li></tagset>",
 			}, [3]string{
 				"\"tagset\":{\"k<&\"\x01\xffz\":\"v\"}",
 				"<tagset><k<&\"\x01\xffz>v</k<&\"\x01\xffz></tagset>",

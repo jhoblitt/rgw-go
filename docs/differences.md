@@ -573,14 +573,18 @@ review and verified against the tree.
   - In HTML the name is escaped as the list item's text is, so one holding
     no `&`, `<`, `>`, `'`, `"`, byte below 0x20 or 0x7f keeps radosgw's
     bytes.
-  - **Every value, and an HTML name, drops what XML cannot carry: the rule
-    is the `Char` production, not a list of characters.** Every rune XML
-    1.0's
+  - **Every value, and an HTML name, marks what XML cannot carry: the rule
+    is the `Char` production, not a list of characters.** Each byte that is
+    not part of valid UTF-8, a surrogate's and an overlong encoding's bytes
+    included, is written as the mark JSON has ("An admin JSON document is
+    always UTF-8" below): U+FFFD, the replacement character, and the byte's
+    two hex digits, upper case. So is each byte of the UTF-8 form of a rune
+    XML 1.0's
     [Char](https://www.w3.org/TR/2006/REC-xml-20060816/#NT-Char) production
-    excludes is written as U+FFFD, the replacement character a conforming
-    writer uses, and so is a byte that is not part of valid UTF-8, a
-    surrogate's and an overlong encoding's bytes included, which the decode
-    yields as U+FFFD. `Char` is
+    excludes: a NUL is written U+FFFD, `00`, and U+FFFF is U+FFFD, `EF`,
+    U+FFFD, `BF`, U+FFFD, `BF`. JSON marks neither, since it has an escape for
+    the one and carries the other, so in those two a value's text differs from
+    one format to the other. `Char` is
     `#x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]`,
     so what it excludes is a C0 control other than tab, line feed and
     carriage return, for which `xml_stream_escaper` writes a character
@@ -590,7 +594,20 @@ review and verified against the tree.
     tab, the line feed, `&#x0d;` for a carriage return, 0x7f and a U+FFFD
     the value already held among them. The rule is stated as the production
     rather than as the characters met so far, so a character of this kind
-    needs no entry of its own. **Only a formatter the admin handler built does this**, which the
+    needs no entry of its own.
+    - **A name is sent back as its bytes**, `%` and the two digits for each
+      mark, as JSON's is. An element's name holds no mark: `_escaped` carries
+      the name percent-encoded.
+    - **One collision is left**, JSON's: a string that holds U+FFFD and two
+      hex digits is written as the string whose byte they mark is. Two
+      different strings are otherwise never written alike.
+    - **The `marker` of a user's bucket listing is text like any other when it
+      is UTF-8**, so one that holds a character `Char` excludes, which no S3
+      request creates, is marked. Sent back as it is written it skips names, or
+      repeats a page for ever, as the single U+FFFD written before did; the
+      JSON document carries the name itself.
+
+    **Only a formatter the admin handler built does this**, which the
     formatter carries as its own state and not as a property of the package
     it lives in: the S3 responses, the website endpoint's HTML error page
     among them, write radosgw's bytes exactly, an ill-formed document
@@ -603,7 +620,7 @@ review and verified against the tree.
     [rgw_tag.cc:59-66](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_tag.cc#L59-L66)),
     so for a key `k\0z` radosgw writes the member `k`: `"k":"v"` and
     `<k>v</k>`. rgw-go writes the key it stored, `"k\u0000z"`,
-    `<_escaped name="k%00z">v</_escaped>` and `<li>k\ufffdz: v</li>`, so two
+    `<_escaped name="k%00z">v</_escaped>` and `<li>k\ufffd00z: v</li>`, so two
     keys that radosgw's document cannot tell apart stay distinct in
     rgw-go's.
 - **An admin JSON document is always UTF-8.** `json_stream_escaper` copies
@@ -619,7 +636,9 @@ review and verified against the tree.
   included, rgw-go writes each byte that is not part of valid UTF-8 as U+FFFD,
   the replacement character, followed by the byte's two hex digits, upper
   case, in a member's value and in its name alike. The bytes `a`, 0xff, `b`
-  are written `a`, U+FFFD, `FFb`.
+  are written `a`, U+FFFD, `FFb`. The XML and HTML documents write the same
+  mark, for more bytes ("Every value, and an HTML name, marks what XML cannot
+  carry" above).
   - **Everything else keeps radosgw's bytes**, and a string that is valid
     UTF-8 is written whole as radosgw writes it: a noncharacter such as
     U+FFFF, a U+FFFD the string holds, and a string that spells a

@@ -273,7 +273,7 @@ var _ = Describe("admin bucket routes", cephtest.CheckCluster, func() {
 			}), "every key an element of its own, in multimap order; only a space takes get_xml_name's form")
 			Expect(els).To(ContainElement("stats/owner"))
 			Expect(els).NotTo(ContainElement("stats/tagset/owner"), "no element a key's bytes opened")
-			Expect(xmlBody).To(ContainSubstring("<nulval>a\ufffdb</nulval>"), "a value XML cannot carry")
+			Expect(xmlBody).To(ContainSubstring("<nulval>a\ufffd00b</nulval>"), "a value XML cannot carry")
 		},
 		Entry("Squid", cephtest.On(denc.Squid), denc.Squid, []string{
 			"bucket", "bucket_quota", "creation_time", "explicit_placement", "id", "index_generation",

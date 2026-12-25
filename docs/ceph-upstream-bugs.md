@@ -41943,10 +41943,11 @@ Every new entry adds its row to this table, in document order.
   is escaped in JSON and an element's is an XML name"). Two differences from
   radosgw's document remain, both recorded there: rgw-go writes the whole
   key, where radosgw's `c_str()` ends its name at a NUL, so for the key
-  `k\0z` radosgw writes the member `k`; and in the admin document every rune
-  XML 1.0's `Char` production excludes is written as U+FFFD, where radosgw
-  writes the `&#x00;` no reader accepts for a C0 control and copies U+FFFE and
-  U+FFFF. A value that is not UTF-8 is the next entry's. rgw-go has no
+  `k\0z` radosgw writes the member `k`; and in the admin document each byte of a
+  rune XML 1.0's `Char` production excludes is written as U+FFFD and the
+  byte's two hex digits, where radosgw writes the `&#x00;` no reader accepts
+  for a C0 control and copies U+FFFE and U+FFFF. A value that is not UTF-8 is
+  the next entry's. rgw-go has no
   `lc get`: `radosgw-admin` is radosgw's (`docs/exclusions.md`, "The
   radosgw-admin CLI"), and rgw-go stores the configuration it reads in
   radosgw's form, so by the source it prints a rule set through rgw-go the
@@ -41990,7 +41991,8 @@ Every new entry adds its row to this table, in document order.
 - **Releases:** v19.2.7 and v20.2.4.
 - **rgw-go:** writes each byte that is not UTF-8 as U+FFFD and its two hex
   digits in the admin API's JSON (`adminJSONText`, `internal/formatter/name.go`; docs/differences.md, "An
-  admin JSON document is always UTF-8").
+  admin JSON document is always UTF-8"), and in the text of its XML and HTML
+  (`xmlCharData`, in the same file).
 - **Upstream:** none for the formatter. A prior-art search on 2026-12-22 of
   the tracker's full text and of ceph/ceph's pull requests, for
   `json_stream_escaper`, `print_quoted_string`, `JSONFormatter`, `check_utf8`,
