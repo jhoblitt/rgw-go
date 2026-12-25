@@ -34,12 +34,12 @@ The set's files:
 
 | File | Unit | Tasks |
 |---|---|---|
-| `00-index.md` | this index, and the shared tasks S1 to S36, S38, S39 and S40 | 39 |
+| `00-index.md` | this index, and the shared tasks S1 to S36 and S38 to S44 | 43 |
 | `V-versioning.md` | the OLH protocol, versioned ops, ListObjectVersions, MFA delete | V0-V77 |
 | `L-object-lock.md` | object lock: configuration, retention, legal hold, enforcement | L1-L5b |
-| `C-lifecycle.md` | lifecycle configuration and the worker | C1-C27 |
+| `C-lifecycle.md` | lifecycle configuration and the worker | C1-C29 |
 | `B-bucket-config.md` | CORS, website, encryption configuration, ownership controls, public access block, policy status, POST object | BC-2 to BC-35 |
-| `WP-write-path.md` | checksums, compression and placement on writes, `?layout`, admin otp | WP-1 to WP-21, WP-24 to WP-50, WP-52 to WP-60 |
+| `WP-write-path.md` | checksums, compression and placement on writes, `?layout`, admin otp | WP-1 to WP-21, WP-24 to WP-50, WP-52 to WP-62 |
 | `T-gate-tooling.md` | the s3-tests selection in Go, the include list, the harness, the removal of the in-memory stand-ins, the phase 2 gate | T-tasks, with WP-22 and WP-23 |
 | `F-floor-19.2.7.md` | the floor bump to Squid v19.2.7: phase 1 maintenance that lands before phase 2, and F21 to F38, phase 1 maintenance numbered from the sweeps of 2026-11-21 and 2026-11-28 and the fuzz runs of 2026-11-28 and 2026-11-29 | F1-F38 |
 | `CL-citation-links.md` | Ceph citations as clickable links, in the docs and in Go comments | CL1-CL6 |
@@ -2295,6 +2295,209 @@ Found by S32 on 2026-12-24, on main, and numbered here (PP-12). Mechanism only.
 - **s3-tests (PP-19):** none; no answer changes.
 - **Depends on:** S32, which changes the same file. **PR:** one. **Brief:** about 40 lines.
 
+### Task S41: on Squid a negated condition with several values holds only when none matches
+
+Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, and numbered here (PP-12).
+
+- **Layer:** policy. **Cluster:** yes: Squid for the change, Tentacle to show that nothing moved.
+- **Files:** `SemanticsFor` (`internal/policy/semantics.go`), `eval` and the negated operators
+  (`internal/policy/condition.go`), their specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: policy evaluation. Adversarial review applies (PP-14).
+- **What the fixes do.** v20.2.3 and later have both. v19.2.7 and v19.2.8 have neither; the squid branch has
+  both since 2026-12-03.
+  - A negated operator holds when no value of the policy matches, where v19.2.7 lets it hold as soon as one
+    does not
+    ([rgw_iam_policy.cc:905-1008](https://github.com/ceph/ceph/blob/225241d6ae6fc43fd6515910a5450006006d4ce0/src/rgw/rgw_iam_policy.cc#L905-L1008)).
+  - `Null` compares its value with whether the key is there, where v19.2.7 takes any value for true
+    ([rgw_iam_policy.cc:874-880](https://github.com/ceph/ceph/blob/1d0c8c286ccb39ca1afd809dec7669001853e4b2/src/rgw/rgw_iam_policy.cc#L874-L880)).
+- **Why:** on Squid an Allow with `StringNotEquals` of `[alice, bob]` serves a request whose value is bob,
+  which the policy means to leave out. An Allow with `Null: false` serves the requests that lack the key,
+  and none that has it.
+- **Decision:** Tentacle's evaluation on both releases, for an Allow and a Deny. Reason: the owner's rule
+  (design spec §8): where Ceph has merged a fix, rgw-go does all of it on both releases, also where it then
+  refuses a request that radosgw 19 serves.
+- **What a client meets.** On Squid a request whose value the policy lists under a negated operator is
+  refused with 403, where only that Allow granted it. Under an Allow with `Null: false`, a request that has
+  the key is served and one that lacks it is refused.
+- **Behaviour:**
+  1. StringNotEquals, StringNotEqualsIgnoreCase, StringNotLike, ArnNotEquals, ArnNotLike, NumericNotEquals,
+     DateNotEquals, NotIpAddress and Null evaluate on Squid as on Tentacle, with their `IfExists` forms.
+  2. A Deny holds where Amazon S3's evaluation or the fixed radosgw's holds (S9). It no longer holds only
+     because v19.2.7's would, so a Deny with several listed values stops refusing those values on Squid.
+  3. An absent key, a value that does not convert and a repeated key answer as on Tentacle today.
+  4. What differs between the releases for another reason stays: service principals, a feature, and which of
+     a key's repeated values is read.
+- **Seams:** none new. The two release switches go, and with them the code only they reach.
+- **Specs,** for the evaluator, without a store: each operator with one value, with several of which one
+  matches, and with several of which none does; an Allow and a Deny; the key absent, repeated and not
+  converting. Both releases give one answer. On a cluster of each release: a bucket policy of each effect,
+  with a listed and an unlisted value.
+
+  Deliberate breaks: one negated operator left on the old rule; Null read as true whatever its value; the
+  change made for an Allow alone.
+- **s3-tests (PP-19):** an Allow with StringNotEquals of two values, a request for each listed value refused
+  and one for an unlisted value served; the same with a Deny. `fails_on_rgw` on Squid only.
+  `test_bucket_policy_deny_null_false_key_present` and `test_bucket_policy_allow_null_false_key_absent`
+  exist and stay. The pin moves in the same task.
+- **Exclusions and registry:** `docs/differences.md` gains an entry for Squid that says what a client meets.
+  The passages of the Deny's entries that give each release its own negated rule change. The registry's
+  "Squid's negated condition operators hold when any pair differs, and its Null ignores its values": its
+  rgw-go line.
+- **Depends on:** nothing. **Not beside:** S18, S23, S33 and S35, which change the same evaluation. **PR:**
+  one. **Brief:** about 25 lines.
+
+### Task S42: an Allow reads the request's time as Amazon S3 defines it, and a copy's encryption headers
+
+Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, and numbered here (PP-12).
+
+- **Layer:** authz. **Cluster:** yes, both releases.
+- **Files:** `baseKeys`, `amazonKeys`, `opKeys`, `copyKeys` and `cryptKeys` (`internal/authz/env.go`), their
+  specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: the condition keys of every request. Adversarial review applies (PP-14).
+- **What the fixes do.** Both are on main alone, since November 2026.
+  - `aws:CurrentTime` is the date and time, and `aws:EpochTime` the seconds, where both floors have them the
+    other way round
+    ([rgw_op.cc:994-996](https://github.com/ceph/ceph/blob/40ae264f6cd91bbee4cbaaaf28178bd610635f58/src/rgw/rgw_op.cc#L994-L996)).
+  - A copy adds the `s3:x-amz-server-side-encryption` keys of its request before it checks its source and
+    its destination
+    ([rgw_op.cc:6469-6475](https://github.com/ceph/ceph/blob/dcb688afe01d61a7119b5d17ee03aa1585ef4227/src/rgw/rgw_op.cc#L6469-L6475)).
+- **Why:**
+  - An Allow with a Numeric operator on `aws:EpochTime` grants nobody. S14 gave a Deny both forms; an Allow
+    still reads radosgw's.
+  - A policy that denies `s3:PutObject` unless the encryption header is there refuses every copy, also one
+    that asks for encryption. A Deny of a named algorithm or key never meets a copy, whatever the copy asks
+    for.
+- **Decision:** both fixes, on both releases, for an Allow as for a Deny. Reason: the owner's rule (design
+  spec §8).
+- **What a client meets.** An Allow written to radosgw's swapped spelling, such as a `StringLike` on seconds
+  under `aws:CurrentTime`, grants nothing. The Date operators answer as before. A copy that asks for an
+  algorithm or key that a Deny lists is refused with 403.
+- **Behaviour:**
+  1. An Allow reads `aws:CurrentTime` as an ISO 8601 date and time and `aws:EpochTime` as whole seconds.
+  2. A Deny keeps holding where it holds in Amazon S3's forms. It stops holding on radosgw's swapped ones
+     alone.
+  3. The checks of a copy's source and destination carry the algorithm, the KMS key id and, on Tentacle, the
+     customer algorithm, from the request's headers. A copy's query is not read for them.
+  4. The destination bucket's default encryption is not among them, since radosgw fills it in for no copy. A
+     `Null` condition thus reads what the client sent.
+  5. A copy that asks for encryption still ends NotImplemented where rgw-go encrypts nothing. The policy's
+     403 comes first.
+- **Seams:** none new.
+- **Specs,** for the environment, without a store: both time keys under Date, Numeric and String operators
+  for each effect. On a cluster of each release: a copy with no header, with AES256 and with a KMS key,
+  under a Deny with `Null: true`, a Deny of the value, and an Allow of the value as the only grant; the same
+  conditions on the source's `s3:GetObject`.
+
+  Deliberate breaks: one time key left swapped; the encryption keys added to the destination's check alone;
+  the bucket's default put in.
+- **s3-tests (PP-19):** Ceph's own, unmodified: `test_bucket_policy_condition_current_time`,
+  `test_bucket_policy_condition_epoch_time_numeric`, `test_bucket_policy_condition_epoch_time_date` and
+  `test_bucket_policy_copy_obj_s3_noenc`. Added: a copy that asks for AES256 under a Deny of AES256 is
+  refused, and one without the header served. `fails_on_rgw` on the releases whose radosgw fails them. The
+  pin moves in the same task.
+- **Exclusions and registry:** `docs/differences.md`, "A Deny reads the condition keys Amazon S3 sets",
+  speaks of both effects for these keys and says what a client meets. The registry's "radosgw swaps
+  aws:CurrentTime and aws:EpochTime" and "radosgw's CopyObject ignores the destination's default encryption,
+  and Squid's every encryption header": their rgw-go lines.
+- **Depends on:** S24, the last of S19, F45 and S24, which change the same functions one after the other.
+  **Not beside:** S17, S18, S26, S35 and S36, which change `internal/authz/env.go`. **PR:** one.
+  **Brief:** about 25 lines.
+
+### Task S43: a policy that allows the account still needs an identity policy that allows
+
+**Open question, and the task does not start before the owner's answer:** does the fix hold too for users
+outside any account and for a user whom one statement allows by name and another through the account?
+
+Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, and numbered here (PP-12).
+
+- **Layer:** authz and policy. **Cluster:** yes, both releases.
+- **Files:** `evaluate`, `permit` and `permitOne` (`internal/authz/evaluator.go`), `Policy.Eval`
+  (`internal/policy/policy.go`), `Statement.EvalPrincipal` (`internal/policy/statement.go`), their specs;
+  `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: authorization. Adversarial review applies (PP-14).
+- **What the fix does,** [ceph/ceph#66999](https://github.com/ceph/ceph/pull/66999), on main since
+  2026-09-25 and in no release of the floors' lines. Within one account, an Allow of the bucket's policy
+  that matched an account principal (`arn:aws:iam::ID:root` or the bare id) no longer suffices: an identity
+  policy must allow too, unless the requester is the account's root. A user principal and `*` suffice as
+  before. Across accounts nothing changes
+  ([rgw_common.cc:1245-1270](https://github.com/ceph/ceph/blob/20b13596a12ebcd25e3e1269bd7b4cac9e038e1c/src/rgw/rgw_common.cc#L1245-L1270)).
+  The policy reports which principal matched
+  ([rgw_iam_policy.cc:1999-2030](https://github.com/ceph/ceph/blob/f7c44ac833ed099176edfaab865d0e0e2e023ae4/src/rgw/rgw_iam_policy.cc#L1999-L2030)).
+  Main counts two users outside any account as being in one account, and `arn:aws:iam::TENANT:root` as an
+  account principal, so a bucket policy's grant to a tenant no longer suffices for the tenant's plain users,
+  nor one to `arn:aws:iam:::root` for the empty tenant's and the anonymous requester. The release note, the
+  commits and the tests speak of accounts alone. Of several statements that allow, main keeps the principal
+  of the last, so the answer depends on their order.
+- **Why:** a bucket policy that allows the account means that the account may hand the access on. On rgw-go
+  it lets in every user of the account at once, also one whom no identity policy allows anything.
+- **Decision:** the fix, on both releases, for the users of an account. Reason: the owner's rule (design
+  spec §8).
+- **What a client meets.** An account's user whom only the bucket's policy allows, through the account, is
+  refused with 403. The user needs an identity policy, or an ARN of their own in the bucket's policy.
+- **Behaviour:**
+  1. For a user of an account whom the bucket's policy allows in one way alone, the order is: identity Deny,
+     bucket Deny, bucket Allow by the user or `*`, identity Allow, account root, refused.
+  2. Every check that takes a bucket's policy follows it, a copy's source and the keys of DeleteObjects
+     among them.
+  3. A requester of another account is judged as today: both sides must allow.
+  4. ACLs, ownership and the public access block keep their place and their answers.
+- **Seams:** the policy's answer says which kind of principal an Allow came through. S21, which
+  reads a request's policy once, keeps that answer with it.
+- **Specs,** for the evaluator, without a store: the table of principal form, requester and identity policy,
+  for users of an account. On a cluster of each release: an account's root, a user with no policy, one with
+  an Allow and one with a Deny; a user of another account.
+
+  Deliberate breaks: the account's root made to need a policy; the rule applied across accounts; a copy's
+  source left on the old rule.
+- **s3-tests (PP-19):** Ceph's own, unmodified: `test_same_account_bucket_policy_allow_user_arn`,
+  `test_same_account_bucket_policy_allow_account_arn` and
+  `test_same_account_bucket_policy_allow_account_id`. `fails_on_rgw` on the releases whose radosgw fails
+  them. The pin moves in the same task.
+- **Exclusions and registry:** `docs/differences.md` gains an entry that says who loses access and how to
+  give it back. The registry gains an entry for the defect, [#74471](https://tracker.ceph.com/issues/74471);
+  the two that name ceph/ceph#66999 stay.
+- **Depends on:** the owner's answer. **Not beside:** S21, S23 and S44, which change the same functions.
+  **PR:** one. **Brief:** about 30 lines.
+
+### Task S44: on Squid a policy may not allow everyone but those it names
+
+**Open question, and the task does not start before the owner's answer:** what does a policy with the pair
+that was stored before still do?
+
+Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, and numbered here (PP-12).
+
+- **Layer:** policy, op and authz. **Cluster:** yes, both releases.
+- **Files:** `SemanticsFor` (`internal/policy/semantics.go`), the parser (`internal/policy/parse.go`),
+  `requestBucket` and `explicitBucket` (`internal/authz/evaluator.go`), their specs; `docs/differences.md`;
+  `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: authorization. Adversarial review applies (PP-14).
+- **What the fix does,** from v20.2.0 on: the parser refuses a statement with Effect Allow and NotPrincipal
+  ([rgw_iam_policy.cc:758-763](https://github.com/ceph/ceph/blob/fbb7c3df31e94eeed860e15d2cb563921f10aa9b/src/rgw/rgw_iam_policy.cc#L758-L763)).
+  The same parser reads a stored policy. On v19.2.7 such a policy keeps granting. v20.2.4 and main cannot
+  read it: every request to the bucket is refused with 403 but an admin's, and the policy's Deny statements
+  are not evaluated. A copy that names such a bucket as its source ends radosgw there (registry, "radosgw
+  terminates on a copy source or system request whose bucket policy does not parse").
+- **Why:** on Squid PutBucketPolicy takes such a policy with 204, and it then grants every requester it does
+  not name, the anonymous one too. AWS does not support the pair.
+- **Decision:** PutBucketPolicy refuses it with Tentacle's 400 on both releases. Reason: the owner's rule
+  (design spec §8).
+- **What a client meets.** PutBucketPolicy with Allow and NotPrincipal answers 400 on Squid. An Allow of `*`
+  beside a Deny with NotPrincipal says the same and is taken.
+- **Behaviour:**
+  1. The put is refused before anything is stored, and the policy stored before stays.
+  2. A Deny with NotPrincipal is taken as today.
+- **Seams:** none new for the put.
+- **Specs,** for the parser, without a store: the pair alone, beside other statements and beside a
+  Principal, for each effect. On a cluster of each release: the put, over no policy and over one that stands.
+
+  Deliberate breaks: the check made on one release; the check made after the store.
+- **s3-tests (PP-19):** the put refused, and a Deny with NotPrincipal still taken. `fails_on_rgw` on Squid.
+  The pin moves in the same task.
+- **Exclusions and registry:** `docs/differences.md` gains an entry for Squid, with what a client meets.
+  The registry gains an entry for the defect, with [ceph/ceph#58686](https://github.com/ceph/ceph/pull/58686).
+- **Depends on:** the owner's answer. **Not beside:** S21, S23 and S43. **PR:** one. **Brief:** about 20
+  lines.
+
 ## Order
 
 1. **Before any phase 2 task:** unit F, the floor bump, then the deferred benchmark run on v19.2.7 and v20.2.4 (spec §9), then S1, S2 and S3 in parallel, S4 once S1 lands, S5 at once, S6 once V2 lands, S7 once V10, BC-17, BC-23, BC-10 and BC-28a land, S8 and S11 at once, S9 and S10 once L7 lands, S12 once S8 lands, S13 once S12 lands, S14 once S9 lands, S15 and S16 once S13 lands, S17 and S18 once S14 lands, S19 once WP-31 lands, S20, S21, S22, S23, S25 and S26 at once, S24 once S16, S19 and F45 land, S27 once S15 lands, and S28 at once, apart from any open task that changes `internal/acl`.
@@ -2345,8 +2548,12 @@ Found by S32 on 2026-12-24, on main, and numbered here (PP-12). Mechanism only.
    - V75, numbered on 2026-12-25 from C25's third review, waits for C25, not beside V72, V73, V74 or C27. A key whose OLH head is gone while its entry stands refuses every PUT of either gateway, and radosgws alone can bring that, so it goes before V74.
    - V76, numbered on 2026-12-25 from T-12's schedules, waits for T-12's step 2, not beside V60, V68 or V70. Until it lands a null PUT answered 503 can stay stored and in no listing for good, and rgw-go then refuses to delete the bucket. No acknowledged write is lost, so it goes ahead of nothing.
    - V77, numbered on 2026-12-25 from T-12's schedules, waits for WP-60 and T-12's step 2, not beside V60, V68, V70 or V76. Until it lands a null CompleteMultipartUpload answered 503 can stay readable and in no listing until its client, or another write or delete of the key, ends that. No acknowledged data is lost, so it goes ahead of nothing.
-   - Tasks of different units that change the same functions run one after the other: F58, F59 and F77 with V37; WP-43, WP-47 and F78 with V36; WP-48, WP-50 and WP-59 with V48; WP-59 with V51; and WP-49 with V58, since both change `setOLH`.
+   - Tasks of different units that change the same functions run one after the other: F58, F59 and F77 with V37; WP-43, WP-47 and F78 with V36; WP-48, WP-50 and WP-59 with V48; WP-59 with V51; WP-49 with V58, since both change `setOLH`; WP-61 with V51 and WP-49; F90 with WP-61, C28 and V26; F85 with V56 and V57; WP-62 with V39 and V52; F84 with S24; F87 with WP-41; and F89 with S28. Within a unit, S41 is not beside S18, S23, S33 or S35; S42 not beside S17, S18, S26, S35 or S36; S43 and S44 not beside each other, S21 or S23; C28 not beside C21, C23, C27 or C29; C29 not beside C24; F86 not beside F47, F68, F70, F72 or F89; and F88 not beside F67 or F75.
    - S40, numbered on 2026-12-24 from S32, waits for S32, whose limit does not count a parse.
+   - S41 to S44, C28, C29, F84 to F90, WP-61 and WP-62, numbered on 2026-12-25, are fixes Ceph has merged that rgw-go lacks. The owner's rule takes a merged fix on both releases; what S43 and S44 leave open is not settled by it.
+   - S41 waits for nothing. Until it lands a policy on Squid serves requesters it means to leave out. F84 waits for nothing: until it lands a misspelt tagging body clears an object's tags with 200, and a part with an empty copy source loses its data. WP-61 waits for nothing, not beside V51, WP-49 or F90: a copy of an object that a radosgw appends to shares what each extends, and an append to one that streamed or that lifecycle moved loses its data. F90 waits for nothing, not beside WP-61, C28 or V26: a tag put on an object that a radosgw moved to a cloud lets lifecycle overwrite it later. C28 waits for C26: lifecycle can remove the newest version of a key whose index entries contradict each other. These five go before other new work.
+   - F85 to F89, C29 and WP-62 wait for nothing, and S42 for S24. They go ahead of nothing.
+   - S43 and S44 do not start before the owner's answer to the question each names. Each decides whom a bucket's policy lets in.
    - F36, F37 and F38, numbered on 2026-11-29 from the rados-formats fuzz run's remaining findings, wait for no wave either; F38 is an audit of the class F37 belongs to and follows F37's fix.
 3. **The hot-file rule** (PP-5, settled after the whole-plan review). Where two tasks only add a field, a helper or one call line to a shared file, no order is fixed: whichever lands first, the later rebases. A fixed order stays only where two tasks change the same function body: WP-6, V11 and BC-26 on the write-path op files, and V7b and WP-9 on `mp_complete.go`.
 4. **The cross-unit dependencies,** stated in each unit's Seams:

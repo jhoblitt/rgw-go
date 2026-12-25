@@ -4770,7 +4770,11 @@ V47's review reproduced it on main (34370777bf1) and on V47, on both releases, o
   answers 500 InternalError. rgw-go answers 409 at the first refusal, an attribute write's included. This task copies
   again as Ceph does, for every copy onto itself: each round judges the request's copy-source conditions on the object
   it reads, a source that is gone answers 404, and the tails a streamed round wrote are freed before the next. A second
-  PR, since it changes the answer of every such copy.
+  PR, since it changes the answer of every such copy. Each round starts from the request's own attributes and takes
+  the rest, the tags among them, from the head it read, so tags set meanwhile are kept when the request does not
+  replace them. Ceph's rounds can put the first round's tags back, which
+  [ceph/ceph#75156](https://github.com/ceph/ceph/pull/75156), open on 2026-12-25, mends. On a suspended bucket whose
+  current version has an instance, `ontoItself` stays false, so such a copy is not guarded; Ceph's answers 500 there.
 - **Seams:** none new.
 - **Specs:** V47's, with the source named `null`; its spec "is none from a source that names the null version" and
   copy_test.go's "takes references for a source naming the null version" turn round. For the second PR: a tag write and
@@ -4779,7 +4783,7 @@ V47's review reproduced it on main (34370777bf1) and on V47, on both releases, o
   unversioned and a suspended bucket.
 - **Exclusions and registry:** the last bullet of "A copy onto itself is guarded on the head it read", and the one on the 409; the registry
   entry on radosgw's copy onto itself gains the form.
-- **Depends on:** V47, merged. Not beside WP-59, V48 or V50. **PR:** two. **Brief:** about 15 lines.
+- **Depends on:** V47, merged. Not beside WP-59, WP-61, V48 or V50. **PR:** two. **Brief:** about 15 lines.
 
 ### Task V52: a read that overlaps a delete finds an empty object where the null version was
 

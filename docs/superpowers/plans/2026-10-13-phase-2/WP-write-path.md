@@ -3133,6 +3133,147 @@ need no race. Main has it.
   replay: either order. WP-48 deals with a version left unlinked, which this one is not. V77 waits for it. **PR:** one.
   **Brief:** about 25 lines.
 
+### Task WP-61: a copy of an object a radosgw appends to gets data of its own, and is a normal object
+
+Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, and numbered here (PP-12). Two
+pull requests: the appendable objects, whose data is at stake, then what else a copy must not take over.
+
+- **Layer:** driver and cls. **Cluster:** yes, both releases.
+- **Files:** `CopyObject`, `copyAttrs`, `copyData` and `refTails` (`internal/driver/copy.go`),
+  `transitionAttrs` (`internal/driver/lc_transition.go`), `Get` and `GetOp` (`internal/cls/refcount`), their
+  specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: the request path. Adversarial review applies (PP-14).
+- **What the fixes do.** Neither floor has any of them.
+  - A copy to another key of an object with the append attr, or without a tail tag, copies the data, since a
+    copy that shares the tails would append under the source's prefix
+    ([rgw_rados.cc:5426-5430](https://github.com/ceph/ceph/blob/02a60f496743753f6b863fbfe34682f80eec399c/src/rgw/driver/rados/rgw_rados.cc#L5426-L5430)).
+    One that shares them names the source's tail tag to the refcount class
+    ([rgw_rados.cc:5491-5496](https://github.com/ceph/ceph/blob/02a60f496743753f6b863fbfe34682f80eec399c/src/rgw/driver/rados/rgw_rados.cc#L5491-L5496)).
+    [ceph/ceph#72314](https://github.com/ceph/ceph/pull/72314): in v21.2.1 and later, and merged to the
+    squid branch on 2026-11-10 and to tentacle's on 2026-12-15, in no tag of either.
+  - Every write of a whole object drops the append attr, so a copy, and an object moved to another storage
+    class, is a normal one
+    ([rgw_putobj_processor.cc:427-429](https://github.com/ceph/ceph/blob/1d01305de27352e8eaf1dcb8937041f016baaedf/src/rgw/driver/rados/rgw_putobj_processor.cc#L427-L429)).
+    An append to a copy made before is refused
+    ([rgw_putobj_processor.cc:708-715](https://github.com/ceph/ceph/blob/1d01305de27352e8eaf1dcb8937041f016baaedf/src/rgw/driver/rados/rgw_putobj_processor.cc#L708-L715)).
+    [ceph/ceph#73881](https://github.com/ceph/ceph/pull/73881): on main since 2026-12-23, its backports
+    open.
+  - A copy of an object restored from a cloud for a time copies the data and carries none of the
+    transition's and the restore's attrs
+    ([rgw_rados.cc:5360-5367](https://github.com/ceph/ceph/blob/b5895e1efe61891197c423ef212f7ae2e0c9b79b/src/rgw/driver/rados/rgw_rados.cc#L5360-L5367),
+    [rgw_rados.cc:5457-5461](https://github.com/ceph/ceph/blob/b5895e1efe61891197c423ef212f7ae2e0c9b79b/src/rgw/driver/rados/rgw_rados.cc#L5457-L5461)).
+    [ceph/ceph#73913](https://github.com/ceph/ceph/pull/73913): on main since 2026-12-23, its backports
+    open.
+  - A copy and a transition drop the two attrs of radosgw's deduplication
+    ([rgw_rados.cc:5305-5308](https://github.com/ceph/ceph/blob/15a0e8f172406eca23100b72f2fc6955c94cd14b/src/rgw/driver/rados/rgw_rados.cc#L5305-L5308),
+    [rgw_rados.cc:5347-5350](https://github.com/ceph/ceph/blob/15a0e8f172406eca23100b72f2fc6955c94cd14b/src/rgw/driver/rados/rgw_rados.cc#L5347-L5350),
+    [rgw_rados.cc:5704-5707](https://github.com/ceph/ceph/blob/15a0e8f172406eca23100b72f2fc6955c94cd14b/src/rgw/driver/rados/rgw_rados.cc#L5704-L5707)).
+    In v21.1.2 and later.
+- **Why:** rgw-go makes no such objects, but a radosgw on the same zone does.
+  - An append puts its part under the manifest's prefix, with the next number. A copy that shares the tails
+    has the same of both, so appends to the copy and to the source write under one name: one object's data
+    ends in the other's, or the append fails, and a delete of one can take what the other names.
+  - A copy that streams, and a lifecycle transition, write a manifest that no append can extend, and keep
+    the attr. A radosgw's next append removes the head's data, and a GET is then 404 while the object is
+    still listed.
+  - A copy of a restored object passes for one in the cloud: its GET can be 404, and a restore of it can
+    lose its data.
+- **Decision:** all of it, on both releases. Reason: the owner's rule (design spec §8).
+- **What a client meets.** A copy of an appendable object, and one that lifecycle moved, is a normal object:
+  a HEAD says so, and an append to it by a radosgw is 409 ObjectNotAppendable. An append to the source is
+  taken as before.
+- **Behaviour:**
+  1. A copy to another key streams the data when the source has the append attr, has no tail tag or is a
+     restored object, whatever its size and class. The copy gets a prefix of its own.
+  2. A copy that streams and a transition write no append attr. A copy onto itself that keeps its tails and
+     its manifest keeps the attr, and stays appendable.
+  3. No copy carries the transition's, the restore's or the deduplication's attrs, whichever form it takes.
+  4. The reference on a shared tail is taken with the source's tail tag. The class of either floor skips the
+     added field, so what is stored there does not change. A later class records it, as for its own radosgw.
+  5. An object that rgw-go copied or moved before keeps what it has. An operator mends a copy by copying it
+     again to another key; `docs/differences.md` says so.
+- **Seams:** the refcount get takes the source's tag.
+- **Specs,** on a cluster of each release, with a radosgw beside rgw-go: an object of two appends, copied by
+  rgw-go to another key, to another bucket and to another storage class, copied onto itself with new
+  metadata, and moved by lifecycle. Then the radosgw appends to each and to the source, taken or refused as
+  above, and each is read back whole through both gateways. Then each is deleted, the others read again, and
+  the pool looked at for what is left. Sources written without a tail tag, as restored and as deduplicated,
+  copied and read. The encoding of the get, against Ceph's class.
+
+  Deliberate breaks: the tails shared; the prefix taken from the source; the attr kept by the stream, and by
+  the transition; the attr dropped by the copy that keeps its manifest; the source's tag left out.
+- **s3-tests (PP-19):** none in the suite: rgw-go does not serve AppendObject (`docs/exclusions.md`), so no
+  test can make the source through it. The specs with a radosgw stand in.
+- **Exclusions and registry:** `docs/differences.md` gains an entry with what a client meets. The registry
+  gains entries for the append under a shared prefix, with [#81312](https://tracker.ceph.com/issues/81312);
+  the append onto a whole object's manifest, with [#83163](https://tracker.ceph.com/issues/83163); and the
+  copy of a restored object, with [#83199](https://tracker.ceph.com/issues/83199).
+- **Depends on:** nothing. **Not beside:** V51, whose second pull request changes the same function, WP-49,
+  and F90, which changes the transition. **PR:** two. **Brief:** about 30 lines.
+
+### Task WP-62: a read by partNumber finds its part and says where it lies
+
+Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, and numbered here (PP-12). Two
+pull requests: the part reads, then the conditions.
+
+- **Layer:** op, s3 and driver. **Cluster:** yes, both releases.
+- **Files:** `resolveRange`, `redirectToPart` and `partBucket` (`internal/op/getobject.go`), the parts of
+  GetObjectAttributes (`internal/op/objectread.go`), `readConds.check` (`internal/op/readconds.go`),
+  `headers` (`internal/s3/getobject.go`), the head's read (`internal/driver/readpool.go`), their specs;
+  `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: the request path. Adversarial review applies (PP-14).
+- **What the fixes do:**
+  - A GET and HEAD with `partNumber` answers 206 with a `Content-Range`: the part's place in the whole
+    object, both in the client's bytes, for plain and compressed objects
+    ([rgw_rest_s3.cc:453-469](https://github.com/ceph/ceph/blob/099eec5651f73ab4d253cf52d4e60f3568e0ae14/src/rgw/rgw_rest_s3.cc#L453-L469),
+    [rgw_rados.cc:8551-8588](https://github.com/ceph/ceph/blob/5c6d9c31f3e1b583caede0247b03b5d660c24309/src/rgw/driver/rados/rgw_rados.cc#L8551-L8588)).
+    Part 1 of an object that was not uploaded in parts is the whole of it
+    ([rgw_rados.cc:8541-8546](https://github.com/ceph/ceph/blob/005e73f08e9427e7ecc5e64a547a3cfa70402b7c/src/rgw/driver/rados/rgw_rados.cc#L8541-L8546)).
+    On main alone.
+  - The part's head is read in the pool of the upload's storage class, and in the bucket's own pool when it
+    is not there or has no ETag, as parts written before v16.2.8 are
+    ([rgw_rados.cc:8286-8306](https://github.com/ceph/ceph/blob/a1775f91a7f31f0459deb99f3241aa4cf5aefe69/src/rgw/driver/rados/rgw_rados.cc#L8286-L8306)).
+    On main, and on the tentacle branch since 2026-11-25, in no tag.
+  - The ETag is the object's, not the part's
+    ([rgw_rados.cc:7690-7694](https://github.com/ceph/ceph/blob/9100fd50c8bcdcc52fb5de821cc15806740ef53c/src/rgw/driver/rados/rgw_rados.cc#L7690-L7694)).
+    In v21.0.0 and later.
+  - `If-Match: *` holds for an object that exists, and `If-None-Match: *` answers 304
+    ([rgw_rados.cc:7746-7770](https://github.com/ceph/ceph/blob/beba28f2f4da12bd572325d80469709037009d98/src/rgw/driver/rados/rgw_rados.cc#L7746-L7770)).
+    In v21.0.0 and later.
+- **Why:** the AWS SDKs' downloads by part read the object's size from `Content-Range` and check each part's
+  ETag against the first's. An object uploaded to another storage class answers 400 to every partNumber.
+- **Decision:** all four, on both releases. Reason: the owner's rule (design spec §8).
+- **What a client meets.** A read by part answers 206 in place of 200, and the object's ETag in place of the
+  part's. A GET with `If-None-Match: *` is 304 without a body.
+- **Behaviour:**
+  1. GET and HEAD answer 206 and `Content-Range` with one part's bounds and the object's whole size. A
+     `Range` header beside `partNumber` answers as today, with its own range. A part or object without
+     bytes, and an object uploaded in parts that has no part 1, answer without the header and with 200.
+  2. A compressed part's start is that of the block that begins at its stored offset. Where none does, there
+     is no header, and 200.
+  3. The part's head is looked for as above, for GET, HEAD and GetObjectAttributes, whose part checksums and
+     sizes come from it. A failure to read is not taken for an absent head.
+  4. Conditions are judged on the object's ETag, as today, and the answer names that ETag.
+  5. `*` is read after its quotes are taken off, for GET, HEAD and the source conditions of CopyObject and
+     UploadPartCopy, where a failed condition is 412. An object without an ETag attr exists all the same.
+- **Seams:** the driver reads a part's head by a placement that its caller gives.
+- **Specs,** on a cluster of each release: an object of three parts, of one part, of an unequal last part,
+  and one not uploaded in parts; plain and compressed; in the default and in another storage class, written
+  by rgw-go and by radosgw; a part's head only in the bucket's own pool; `Range` with `partNumber`; each
+  condition with `*`, alone and both. An SDK download by parts of each.
+
+  Deliberate breaks: a compressed part's stored offset sent; the total taken from the part; the second pool
+  tried after any error; `*` compared with the ETag.
+- **s3-tests (PP-19):** Ceph's own, unmodified: `test_multipart_get_part`,
+  `test_multipart_get_part_storage_class` and `test_non_multipart_get_part` as main has them now. The SSE-C
+  forms wait for encryption. Added: GET and HEAD with each condition as `*`. `fails_on_rgw` on the releases
+  whose radosgw fails them. The pin moves in the same task.
+- **Exclusions and registry:** `docs/differences.md` gains an entry for Squid and Tentacle with what a
+  client meets. The registry's "radosgw's GET compares If-Match and If-None-Match as prefixes and takes `*`
+  literally": its rgw-go line for the `*`; entries for the other three.
+- **Depends on:** nothing. **Not beside:** V39 and V52, which change how a read finds its head. **PR:**
+  two. **Brief:** about 30 lines.
+
 ## Order
 
 Everything starts after the index's deferred benchmark run and the shared tasks it names.
