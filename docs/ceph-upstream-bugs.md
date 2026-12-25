@@ -685,6 +685,8 @@ its checks against the source at a named tag.
 | [radosgw matches a bucket policy's patterns however long that takes](#radosgw-matches-a-bucket-policys-patterns-however-long-that-takes) | none | none | ✓ |
 | [radosgw reads the body of a request as the next request unless its Transfer-Encoding holds chunked once, and last](#radosgw-reads-the-body-of-a-request-as-the-next-request-unless-its-transfer-encoding-holds-chunked-once-and-last) | none | [boostorg/beast#3098](https://github.com/boostorg/beast/pull/3098), [boostorg/beast#3100](https://github.com/boostorg/beast/pull/3100) |  |
 | [radosgw's cancelled link removes an OLH head the index still names, and every later PUT of the key is 404](#radosgws-cancelled-link-removes-an-olh-head-the-index-still-names-and-every-later-put-of-the-key-is-404) | none | none | ✓ |
+| [radosgw 20 and later keeps its data log outside the namespace of its log pool](#radosgw-20-and-later-keeps-its-data-log-outside-the-namespace-of-its-log-pool) | none | none | ✓ |
+| [radosgw with an old cached bucket record reopens the index a reshard left behind](#radosgw-with-an-old-cached-bucket-record-reopens-the-index-a-reshard-left-behind) | none | none | ✓ |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -45029,3 +45031,94 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#51700](https://github.com/ceph/ceph/pull/51700).
 - **Found:** phase 2 Task C25's third review, in a sweep of schedules, and
   reduced by Task C25, 2026-12-25.
+
+## radosgw 20 and later keeps its data log outside the namespace of its log pool
+
+- **Kind:** defect, unfixed on main at 95c0b26c378 (2026-12-24). The cause is
+  derived from the source. On a cluster of v20.2.4, WP-59's spec found the log's
+  objects in the namespace "" of a zone whose `log_pool` names another.
+- **Evidence:**
+  - `RGWDataChangesLog::start` opens the pool with its namespace
+    ([rgw_datalog.cc:487-489](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_datalog.cc#L487-L489)).
+    The constructor of `RGWDataChangesFIFO` takes that context by value,
+    moves it into its base class, and then makes each shard's FIFO from the
+    parameter it has moved from
+    ([rgw_datalog.cc:276-284](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_datalog.cc#L276-L284)).
+    `IOContext`'s move constructor moves the locator
+    ([RADOS.cc:205-210](https://github.com/ceph/ceph/blob/v20.2.4/src/neorados/RADOS.cc#L205-L210)):
+    the pool's id is a number and stays, the namespace is a string and is left
+    empty.
+  - So the head object and the parts of each shard, `data_log.<shard>` and
+    what follows it, go to the namespace "". The generations' metadata, the
+    semaphores and the head of shard 0 that the probe at startup makes use
+    the right context.
+  - v19.2.7 is not affected: its FIFO is made from the opened `IoCtx`
+    ([rgw_datalog.cc:266-272](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_datalog.cc#L266-L272)).
+    Nor is the omap backend. The refactor to coroutines, 08c0ffdc892, brought
+    the defect.
+- **Impact:** none where `log_pool` names no namespace, which is radosgw's
+  default, or where the zone does not log data. Elsewhere, by the source and
+  not run:
+  - Two zones that share a pool and are told apart by namespace, as Rook's
+    shared pools are, write one data log. Each zone's peers read the other's
+    entries, bucket names included, and a trim by one zone removes entries
+    the other's peers have not read.
+  - After an upgrade from Squid the entries still in the namespace are not
+    read, and a peer's marker, taken from the old log, is compared with a new
+    one that starts at zero. Changes can stay unsynced. A fix of the defect
+    moves the log once more.
+  - Removing a log generation looks in the right namespace, so the objects in
+    "" stay.
+- **Releases:** v20.2.0, v20.2.4, v20.2.6, v21.2.2 and main at 95c0b26c378
+  ([rgw_datalog.cc:289-297](https://github.com/ceph/ceph/blob/95c0b26c378635df3fa308071382a73335e4fd2c/src/rgw/driver/rados/rgw_datalog.cc#L289-L297)).
+- **rgw-go:** not affected. It writes and reads no data log on either release
+  (`docs/exclusions.md`, "Multisite").
+- **Upstream:** none found. Searches of tracker.ceph.com's full text for
+  `RGWDataChangesFIFO`, `data_log namespace`, `datalog namespace`, `data_log
+  fifo namespace`, `datalog fifo` and `log_pool namespace`, and of ceph/ceph's
+  pull requests for `RGWDataChangesFIFO`, `data_log namespace` and `datalog`
+  in the title, found no report or fix (2026-12-25). The last finds the known
+  [ceph/ceph#62770](https://github.com/ceph/ceph/pull/62770), on another fault
+  of the data log.
+- **Found:** phase 2 Task WP-59's cluster specs, and traced in the source,
+  2026-12-25.
+
+## radosgw with an old cached bucket record reopens the index a reshard left behind
+
+- **Kind:** defect. Unreproduced: derived from the source.
+- **Evidence:**
+  - In a zone with `log_data` a reshard keeps the old index shards, still
+    marked as resharding, until the bucket's log in them is trimmed
+    ([rgw_reshard.cc:669-677](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_reshard.cc#L669-L677),
+    [rgw_reshard.cc:896-904](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_reshard.cc#L896-L904)).
+    The mark is all that keeps a write with an old bucket record out of them.
+  - A write they refuse takes the bucket's reshard lock, which is free once
+    the reshard is done, reads the bucket again, and calls
+    `clear_resharding` with what it read
+    ([rgw_rados.cc:8079-8095](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8079-L8095),
+    [rgw_rados.cc:8825-8841](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L8825-L8841)).
+    That read, `get_bucket_info`, goes through the metadata cache.
+  - `clear_resharding` clears the mark on the shards of the record's current
+    index, and compares no version before it does
+    ([rgw_reshard.cc:533-553](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_reshard.cc#L533-L553),
+    [rgw_reshard.cc:760-780](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_reshard.cc#L760-L780)).
+    When the cached record is from before the reshard, those are the old
+    shards. The write then finds them open and goes to the old index.
+  - The cached record is old when the gateway's watch missed the reshard's
+    notify, for up to `rgw_cache_expiry_interval`, 900 s by default.
+- **Impact:** the write is answered 200 and the new index does not have it: a
+  new object is not listed, and a deleted one still is. The old shards then
+  take such a write from every gateway with an old record. Without `log_data`
+  the old shards are removed, and the defect is not met.
+- **Releases:** v19.2.7 and v20.2.4.
+- **rgw-go:** does not clear the mark, so it does not cause this. An rgw-go
+  with an old cached record writes to the old index once a radosgw has
+  cleared it, and cannot tell.
+- **Upstream:** none found. Searches of tracker.ceph.com's full text and of
+  ceph/ceph's pull requests for `clear_resharding` and
+  `block_while_resharding` found neighbours only (2026-12-25):
+  [#82451](https://tracker.ceph.com/issues/82451), a stale status once the old
+  shard is gone, and
+  [ceph/ceph#74686](https://github.com/ceph/ceph/pull/74686), open, a stale
+  record from during the reshard whose revert removes the new index.
+- **Found:** while Task F91 was planned, 2026-12-25.
