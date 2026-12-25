@@ -1,3 +1,5 @@
+//go:build integration
+
 package op_test
 
 import (
@@ -19,7 +21,8 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/tags"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // allBlockSettings sets all four of a public access block's settings, and
@@ -29,9 +32,9 @@ var (
 	someBlockSettings = acl.PublicAccessBlock{IgnorePublicACLs: true, RestrictPublicBuckets: true}
 )
 
-var _ = Describe("public access block ops", func() {
+var _ = Describe("public access block ops", cephtest.CheckCluster, func() {
 	var f *writeFixture
-	BeforeEach(func(ctx SpecContext) { f = newWriteFixture(ctx, denc.Squid) })
+	BeforeEach(func(ctx SpecContext) { f = newWriteSite(ctx) })
 
 	bucket := func(ctx context.Context) *op.BucketRecord {
 		GinkgoHelper()
@@ -44,7 +47,7 @@ var _ = Describe("public access block ops", func() {
 		r.Identity = id
 		return r
 	}
-	evaluate := func() { f.env.Authz = authz.New(authz.DefaultConfig(denc.Squid)) }
+	evaluate := func() { f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release())) }
 	get := func() op.Op { return &op.GetPublicAccessBlock{} }
 	put := func(b acl.PublicAccessBlock) func() op.Op {
 		return func() op.Op { return &op.PutPublicAccessBlock{Block: b} }
@@ -66,40 +69,17 @@ var _ = Describe("public access block ops", func() {
 			effect, principal)
 	}
 
-	DescribeTable("is radosgw's op, authorized as its action under its op mask", storeless.Spec,
-		func(o op.Op, name string, a policy.Action, mask uint32) {
-			Expect(o.Name()).To(Equal(name))
-			Expect(o.Action()).To(Equal(a))
-			Expect(o.OpMask()).To(Equal(mask))
-		},
-		Entry("GetPublicAccessBlock, rgw_op.h:2610-2621 at v19.2.7", &op.GetPublicAccessBlock{},
-			"get_bucket_public_access_block", policy.S3GetBucketPublicAccessBlock, op.OpTypeRead),
-		Entry("PutPublicAccessBlock, rgw_op.h:2596-2608 at v19.2.7", &op.PutPublicAccessBlock{},
-			"put_bucket_public_access_block", policy.S3PutBucketPublicAccessBlock, op.OpTypeWrite),
-		Entry("DeletePublicAccessBlock, a write authorized as s3:PutBucketPublicAccessBlock, rgw_op.h:2623-2635 and rgw_op.cc:8733 at v19.2.7",
-			&op.DeletePublicAccessBlock{}, "delete_bucket_public_access_block", policy.S3PutBucketPublicAccessBlock, op.OpTypeWrite),
-	)
-
 	Describe("error order", func() {
 		var (
-			seen    []string
-			buckets *opfakes.FakeBucketStore
-			authzr  *opfakes.FakeAuthorizer
+			seen     []string
+			requests *cephtap.Tap
+			authzr   *opfakes.FakeAuthorizer
 		)
-		// Each fake records its step in seen and passes the call to the
-		// memstore, or allows it. The ACL-consulting bucket check fails the
+		// Each step is recorded in seen: the load and the write as Ceph is asked
+		// for them, the check as the authorizer, which allows it, is. The ACL-consulting bucket check fails the
 		// spec: no block op may ask it.
-		BeforeEach(func() {
+		BeforeEach(func(ctx SpecContext) {
 			seen = nil
-			buckets = &opfakes.FakeBucketStore{}
-			buckets.GetBucketStub = func(ctx context.Context, tenant, name string) (*op.BucketRecord, error) {
-				seen = append(seen, "load")
-				return f.store.GetBucket(ctx, tenant, name)
-			}
-			buckets.PutBucketAttrsStub = func(ctx context.Context, rec *op.BucketRecord, set map[string][]byte, rm []string) error {
-				seen = append(seen, "write")
-				return f.store.PutBucketAttrs(ctx, rec, set, rm)
-			}
 			authzr = &opfakes.FakeAuthorizer{}
 			authzr.VerifyBucketOwnerOrPolicyStub = func(context.Context, *op.Request, policy.Action, acl.Permission) error {
 				seen = append(seen, "verify")
@@ -109,7 +89,7 @@ var _ = Describe("public access block ops", func() {
 				Fail("a block op asked for the check with the ACL fallback")
 				return nil
 			}
-			f.env.Buckets, f.env.Authz = buckets, authzr
+			requests, f.env.Authz = f.recordSteps(ctx, &seen), authzr
 		})
 
 		putParams := func() op.Op {
@@ -138,10 +118,7 @@ var _ = Describe("public access block ops", func() {
 			f.setBucketAttrs(ctx, map[string][]byte{op.AttrPublicAccess: {0xff}})
 		}
 		writeFails := func(context.Context, *op.Request) {
-			buckets.PutBucketAttrsStub = func(context.Context, *op.BucketRecord, map[string][]byte, []string) error {
-				seen = append(seen, "write")
-				return op.ErrInternalError
-			}
+			f.refuseBucketWrite(requests)
 		}
 
 		DescribeTable("stops at the first step that fails, in radosgw's order",
@@ -162,10 +139,10 @@ var _ = Describe("public access block ops", func() {
 			Entry("PutPublicAccessBlock whose Params refuses the body, writing nothing", putRefusedParams, none, op.ErrMalformedXML,
 				[]string{"load", "verify", "params"}),
 			Entry("PutPublicAccessBlock whose write fails otherwise than by a race, retrying nothing", putParams, writeFails,
-				op.ErrInternalError, []string{"load", "verify", "params", "write"}),
+				op.ErrUnknown, []string{"load", "verify", "params", "write"}),
 			Entry("DeletePublicAccessBlock on a missing bucket", del, missing, op.ErrNoSuchBucket, []string{"load"}),
 			Entry("DeletePublicAccessBlock for a refused requester", del, refused, op.ErrAccessDenied, []string{"load", "verify"}),
-			Entry("DeletePublicAccessBlock whose write fails otherwise than by a race", del, writeFails, op.ErrInternalError,
+			Entry("DeletePublicAccessBlock whose write fails otherwise than by a race", del, writeFails, op.ErrUnknown,
 				[]string{"load", "verify", "write"}),
 		)
 		DescribeTable("refuses an op mask without the op's bit before it reads the body or writes",
@@ -515,39 +492,20 @@ var _ = Describe("public access block ops", func() {
 
 	Describe("a block write that loses a race", func() {
 		It("is retried fifteen times, reading the bucket again before each, then answers ConcurrentModification", func(ctx SpecContext) {
-			buckets := &opfakes.FakeBucketStore{}
-			buckets.GetBucketStub = f.store.GetBucket
-			buckets.PutBucketAttrsReturns(op.ErrConcurrentModification)
-			f.env.Buckets = buckets
 			calls := 0
 			o := &op.PutPublicAccessBlock{Params: func(_ context.Context, o *op.PutPublicAccessBlock) error {
 				calls++
 				o.Block = allBlockSettings
 				return nil
 			}}
-			Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", ""))).To(MatchError(op.ErrConcurrentModification))
-			Expect(buckets.PutBucketAttrsCallCount()).To(Equal(16), "rgw_op.h:189-195 at v19.2.7")
-			Expect(buckets.GetBucketCallCount()).To(Equal(16), "the load, then one read before each retry")
+			f.losesEveryRace(ctx, o, f.req(http.MethodPut, "plain", ""))
 			Expect(calls).To(Equal(1), "the body is read once")
-			Expect(op.Run(ctx, &op.DeletePublicAccessBlock{}, f.req(http.MethodDelete, "plain", ""))).To(MatchError(op.ErrConcurrentModification))
-			Expect(buckets.PutBucketAttrsCallCount()).To(Equal(32))
+			f.losesEveryRace(ctx, &op.DeletePublicAccessBlock{}, f.req(http.MethodDelete, "plain", ""))
 		})
 
 		DescribeTable("stops without writing when the name now names another bucket",
 			func(ctx SpecContext, mk func() op.Op) {
-				other := bucket(ctx)
-				other.Info.Bucket.ID = "another-instance"
-				buckets := &opfakes.FakeBucketStore{}
-				buckets.GetBucketStub = func(ctx context.Context, tenant, name string) (*op.BucketRecord, error) {
-					if buckets.GetBucketCallCount() > 1 {
-						return other, nil
-					}
-					return f.store.GetBucket(ctx, tenant, name)
-				}
-				buckets.PutBucketAttrsReturns(op.ErrConcurrentModification)
-				f.env.Buckets = buckets
-				Expect(op.Run(ctx, mk(), f.req(http.MethodPut, "plain", ""))).To(MatchError(op.ErrConcurrentModification))
-				Expect(buckets.PutBucketAttrsCallCount()).To(Equal(1), "radosgw writes into the bucket re-created under the name")
+				f.stopsAtAnotherBucket(ctx, mk(), f.req(http.MethodPut, "plain", ""))
 			},
 			Entry("PutPublicAccessBlock", put(allBlockSettings)),
 			Entry("DeletePublicAccessBlock", del),
@@ -559,12 +517,8 @@ var _ = Describe("public access block ops", func() {
 			bobMayBlock := func() map[string][]byte {
 				return map[string][]byte{op.AttrIAMPolicy: blockPolicy("Allow", `{"AWS":["arn:aws:iam:::user/bob"]}`)}
 			}
-			var (
-				buckets *opfakes.FakeBucketStore
-				// raced is the bucket's attrs as the write the first try lost
-				// to left them.
-				raced map[string][]byte
-			)
+			// raced is the bucket as the write the first try lost to left it.
+			var raced *op.BucketRecord
 			// race gives plain the block someBlockSettings and bob's policy, then makes
 			// the first attr write lose to concurrent, another request's
 			// change of the bucket's attrs, and lets every retry through.
@@ -574,16 +528,7 @@ var _ = Describe("public access block ops", func() {
 				set := bobMayBlock()
 				set[op.AttrPublicAccess] = publicAccessAttr(someBlockSettings)
 				f.setBucketAttrs(ctx, set)
-				buckets = &opfakes.FakeBucketStore{}
-				buckets.GetBucketStub = f.store.GetBucket
-				buckets.PutBucketAttrsStub = func(ctx context.Context, rec *op.BucketRecord, set map[string][]byte, rm []string) error {
-					if buckets.PutBucketAttrsCallCount() == 1 {
-						f.setBucketAttrs(ctx, concurrent)
-						raced = maps.Clone(bucket(ctx).Attrs)
-					}
-					return f.store.PutBucketAttrs(ctx, rec, set, rm)
-				}
-				f.env.Buckets = buckets
+				raced = f.loseBucketRace(ctx, withAttrs(concurrent))
 			}
 			// noLongerAllowed is a policy that grants bob nothing of the block.
 			noLongerAllowed := func() map[string][]byte {
@@ -598,7 +543,7 @@ var _ = Describe("public access block ops", func() {
 				func(ctx SpecContext, mk func() op.Op, check func(attrs map[string][]byte)) {
 					race(ctx, map[string][]byte{meta.AttrACL: winnersACL()})
 					Expect(op.Run(ctx, mk(), as(f.bob, http.MethodPut))).To(Succeed())
-					Expect(buckets.PutBucketAttrsCallCount()).To(Equal(2), "the first try lost, the retry wrote")
+					Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost, landed), "the first try lost, the retry wrote")
 					attrs := bucket(ctx).Attrs
 					Expect(attrs).To(HaveKeyWithValue(meta.AttrACL, winnersACL()),
 						"radosgw merges the request-start attrs back, rgw_op.cc:8669-8673 at v19.2.7")
@@ -615,8 +560,8 @@ var _ = Describe("public access block ops", func() {
 				func(ctx SpecContext, mk func() op.Op, revoke func() map[string][]byte) {
 					race(ctx, revoke())
 					Expect(op.Run(ctx, mk(), as(f.bob, http.MethodPut))).To(MatchError(op.ErrAccessDenied))
-					Expect(buckets.PutBucketAttrsCallCount()).To(Equal(1), "the retry writes nothing")
-					Expect(bucket(ctx).Attrs).To(Equal(raced))
+					Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost), "the retry writes nothing")
+					Expect(bucket(ctx).Attrs).To(Equal(raced.Attrs))
 				},
 				Entry("PutPublicAccessBlock under a policy that no longer allows bob", put(allBlockSettings), noLongerAllowed),
 				Entry("PutPublicAccessBlock under a policy that denies bob s3:PutBucketPublicAccessBlock", put(allBlockSettings), func() map[string][]byte {
@@ -636,7 +581,7 @@ var _ = Describe("public access block ops", func() {
 				admin := f.bob
 				admin.Admin = true
 				Expect(op.Run(ctx, &op.PutPublicAccessBlock{Block: allBlockSettings}, as(admin, http.MethodPut))).To(Succeed())
-				Expect(buckets.PutBucketAttrsCallCount()).To(Equal(2))
+				Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost, landed))
 				Expect(bucket(ctx).Attrs).To(HaveKeyWithValue(op.AttrPublicAccess, publicAccessAttr(allBlockSettings)))
 			})
 		})

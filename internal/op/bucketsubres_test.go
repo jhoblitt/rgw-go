@@ -1,10 +1,11 @@
+//go:build integration
+
 package op_test
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"net/http"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -15,10 +16,9 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/tags"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 const allowAll = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::plain/*"}]}`
@@ -27,9 +27,9 @@ const allowAll = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Princi
 // (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.h#L177 at v20.2.4).
 const removeSelfAccess = meta.AttrPrefix + "iam-policy-remove-self-access"
 
-var _ = Describe("bucket subresource ops", func() {
+var _ = Describe("bucket subresource ops", cephtest.CheckCluster, func() {
 	var f *writeFixture
-	BeforeEach(func(ctx SpecContext) { f = newWriteFixture(ctx, denc.Squid) })
+	BeforeEach(func(ctx SpecContext) { f = newWriteSite(ctx) })
 
 	bucket := func(ctx context.Context) *op.BucketRecord {
 		GinkgoHelper()
@@ -50,22 +50,6 @@ var _ = Describe("bucket subresource ops", func() {
 		}
 		return s
 	}
-
-	DescribeTable("is radosgw's op, authorized as its action under its op mask", storeless.Spec,
-		func(o op.Op, name string, a policy.Action, mask uint32) {
-			Expect(o.Name()).To(Equal(name))
-			Expect(o.Action()).To(Equal(a))
-			Expect(o.OpMask()).To(Equal(mask))
-		},
-		Entry("GetBucketACL", &op.GetBucketACL{}, "get_acls", policy.S3GetBucketAcl, op.OpTypeRead),
-		Entry("PutBucketACL", &op.PutBucketACL{}, "put_acls", policy.S3PutBucketAcl, op.OpTypeWrite),
-		Entry("GetBucketPolicy", &op.GetBucketPolicy{}, "get_bucket_policy", policy.S3GetBucketPolicy, op.OpTypeRead),
-		Entry("PutBucketPolicy", &op.PutBucketPolicy{}, "put_bucket_policy", policy.S3PutBucketPolicy, op.OpTypeWrite),
-		Entry("DeleteBucketPolicy, a write", &op.DeleteBucketPolicy{}, "delete_bucket_policy", policy.S3DeleteBucketPolicy, op.OpTypeWrite),
-		Entry("GetBucketTagging", &op.GetBucketTagging{}, "get_bucket_tags", policy.S3GetBucketTagging, op.OpTypeRead),
-		Entry("PutBucketTagging", &op.PutBucketTagging{}, "put_bucket_tags", policy.S3PutBucketTagging, op.OpTypeWrite),
-		Entry("DeleteBucketTagging, a delete authorized as s3:PutBucketTagging", &op.DeleteBucketTagging{}, "delete_bucket_tags", policy.S3PutBucketTagging, op.OpTypeDelete),
-	)
 
 	DescribeTable("answers NoSuchBucket before any permission check",
 		func(ctx SpecContext, o op.Op) {
@@ -151,19 +135,11 @@ var _ = Describe("bucket subresource ops", func() {
 			Expect(storedACL(ctx)).To(Equal(acl.DefaultPolicy(f.alice.Owner, "Alice")))
 		})
 		It("retries a write that loses a race and answers ConcurrentModification after the last, where radosgw answers success", func(ctx SpecContext) {
-			buckets := &opfakes.FakeBucketStore{}
-			buckets.GetBucketReturns(bucket(ctx), nil)
-			buckets.PutBucketAttrsReturns(op.ErrConcurrentModification)
-			f.env.Buckets = buckets
 			builds := 0
 			o := &op.PutBucketACL{Build: func(acl.Policy) (acl.Policy, error) { builds++; return publicRead(), nil }}
-			Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", ""))).To(MatchError(op.ErrConcurrentModification),
-				"rgw_op.cc:5925-5927 at v19.2.6 answers 0 with nothing stored")
-			Expect(buckets.PutBucketAttrsCallCount()).To(Equal(16))
+			// rgw_op.cc:5925-5927 at v19.2.6 answers 0 with nothing stored.
+			f.losesEveryRace(ctx, o, f.req(http.MethodPut, "plain", ""))
 			Expect(builds).To(Equal(1), "the body is read once")
-			_, _, set, rm := buckets.PutBucketAttrsArgsForCall(15)
-			Expect(set).To(HaveKeyWithValue(meta.AttrACL, encodedPolicy(publicRead())))
-			Expect(rm).To(BeEmpty())
 		})
 		It("writes the ACL over the bucket as a lost race left it, keeping what the other write set", func(ctx SpecContext) {
 			o := &op.PutBucketACL{Build: func(acl.Policy) (acl.Policy, error) {
@@ -274,12 +250,11 @@ var _ = Describe("bucket subresource ops", func() {
 		It("removes Tentacle's remove-self-access flag with the policy on Tentacle alone", func(ctx SpecContext) {
 			f.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: []byte(allowAll), removeSelfAccess: []byte("x")})
 			Expect(op.Run(ctx, &op.DeleteBucketPolicy{}, f.req(http.MethodDelete, "plain", ""))).To(Succeed())
-			Expect(bucket(ctx).Attrs).To(HaveKey(removeSelfAccess), "Squid knows no such attr")
-
-			f = newWriteFixture(ctx, denc.Tentacle)
-			f.setBucketAttrs(ctx, map[string][]byte{op.AttrIAMPolicy: []byte(allowAll), removeSelfAccess: []byte("x")})
-			Expect(op.Run(ctx, &op.DeleteBucketPolicy{}, f.req(http.MethodDelete, "plain", ""))).To(Succeed())
-			Expect(bucket(ctx).Attrs).NotTo(HaveKey(removeSelfAccess), "rgw_op.cc:9151-9157 at v20.2.4")
+			if f.store.Release() == denc.Squid {
+				Expect(bucket(ctx).Attrs).To(HaveKey(removeSelfAccess), "Squid knows no such attr")
+			} else {
+				Expect(bucket(ctx).Attrs).NotTo(HaveKey(removeSelfAccess), "rgw_op.cc:9151-9157 at v20.2.4")
+			}
 			Expect(bucket(ctx).Attrs).NotTo(HaveKey(op.AttrIAMPolicy))
 		})
 		It("writes the policy over the bucket as a lost race left it, keeping what the other write set", func(ctx SpecContext) {
@@ -336,90 +311,14 @@ var _ = Describe("bucket subresource ops", func() {
 	})
 
 	Describe("RetryRacedBucketWrite", func() {
-		var buckets *opfakes.FakeBucketStore
-		// plain is the bucket as a request loads it.
-		plain := func() *op.BucketRecord {
-			return &op.BucketRecord{Info: meta.BucketInfo{Bucket: meta.BucketID{Name: "plain", Marker: "m1", ID: "m1"}, Owner: f.alice.Owner}}
-		}
-		BeforeEach(func() {
-			buckets = &opfakes.FakeBucketStore{}
-			buckets.GetBucketReturns(plain(), nil)
-			f.env.Buckets = buckets
-		})
-		request := func() *op.Request {
-			r := f.req(http.MethodPut, "plain", "")
-			r.BucketRec = plain()
-			return r
-		}
-
-		It("retries a raced write fifteen times, reading the bucket again before each, then gives up", storeless.Spec, func(ctx SpecContext) {
-			calls := 0
-			err := op.RetryRacedBucketWrite(ctx, request(), func() error { calls++; return op.ErrConcurrentModification })
-			Expect(err).To(MatchError(op.ErrConcurrentModification))
-			Expect(calls).To(Equal(16), "rgw_op.h:188-195 at v19.2.6")
-			Expect(buckets.GetBucketCallCount()).To(Equal(15))
-			_, tenant, name := buckets.GetBucketArgsForCall(0)
-			Expect([]string{tenant, name}).To(Equal([]string{"", "plain"}), "try_refresh_info reads by name, rgw_rados.cc:9016-9017 at v19.2.6")
-		})
-		It("writes into the bucket it read again", storeless.Spec, func(ctx SpecContext) {
-			r := request()
-			fresh := plain()
-			fresh.Version.Ver++
-			buckets.GetBucketReturns(fresh, nil)
-			var seen []*op.BucketRecord
-			err := op.RetryRacedBucketWrite(ctx, r, func() error {
-				seen = append(seen, r.BucketRec)
-				if len(seen) == 1 {
-					return op.ErrConcurrentModification
-				}
-				return nil
-			})
-			Expect(err).NotTo(HaveOccurred())
-			Expect(seen).To(HaveLen(2))
-			Expect(seen[1]).To(BeIdenticalTo(fresh))
-		})
-		It("passes on any other error without a retry", storeless.Spec, func(ctx SpecContext) {
-			calls := 0
-			err := op.RetryRacedBucketWrite(ctx, request(), func() error { calls++; return op.ErrInternalError })
-			Expect(err).To(MatchError(op.ErrInternalError))
-			Expect(calls).To(Equal(1))
-			Expect(buckets.GetBucketCallCount()).To(BeZero())
-		})
-		It("answers a bucket removed during the write with radosgw's -ENOENT, NoSuchKey", storeless.Spec, func(ctx SpecContext) {
-			buckets.GetBucketReturns(nil, op.ErrNoSuchBucket)
-			calls := 0
-			err := op.RetryRacedBucketWrite(ctx, request(), func() error { calls++; return op.ErrConcurrentModification })
-			Expect(err).To(MatchError(op.ErrNoSuchKey), "try_refresh_info's -ENOENT, rgw_common.cc:97 at v19.2.6, :98 at v20.2.4")
-			Expect(err).NotTo(MatchError(op.ErrNoSuchBucket))
-			Expect(calls).To(Equal(1))
-		})
-		It("returns the error of a read that fails otherwise", storeless.Spec, func(ctx SpecContext) {
-			buckets.GetBucketReturns(nil, op.ErrInternalError)
-			err := op.RetryRacedBucketWrite(ctx, request(), func() error { return op.ErrConcurrentModification })
-			Expect(err).To(MatchError(op.ErrInternalError))
-		})
-		It("stops without writing when the name now names another bucket", storeless.Spec, func(ctx SpecContext) {
-			other := plain()
-			other.Info.Bucket.ID = "another-instance"
-			buckets.GetBucketReturns(other, nil)
-			r := request()
-			calls := 0
-			err := op.RetryRacedBucketWrite(ctx, r, func() error { calls++; return op.ErrConcurrentModification })
-			Expect(err).To(MatchError(op.ErrConcurrentModification))
-			Expect(calls).To(Equal(1), "radosgw writes into the bucket re-created under the name")
-			Expect(r.BucketRec.Info.Bucket.ID).NotTo(Equal("another-instance"))
-		})
 		It("retries the ACL, tagging and policy writes", func(ctx SpecContext) {
-			buckets.GetBucketReturns(bucket(ctx), nil)
-			buckets.PutBucketAttrsReturns(op.ErrConcurrentModification)
 			ops := []op.Op{
 				&op.PutBucketACL{Build: func(acl.Policy) (acl.Policy, error) { return publicReadOf(f.alice.Owner), nil }},
 				&op.PutBucketTagging{}, &op.DeleteBucketTagging{},
 				&op.PutBucketPolicy{Policy: &policy.Policy{Text: allowAll}}, &op.DeleteBucketPolicy{},
 			}
-			for i, o := range ops {
-				Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", ""))).To(MatchError(op.ErrConcurrentModification), o.Name())
-				Expect(buckets.PutBucketAttrsCallCount()).To(Equal(16*(i+1)), o.Name())
+			for _, o := range ops {
+				f.losesEveryRace(ctx, o, f.req(http.MethodPut, "plain", ""))
 			}
 		})
 	})
@@ -469,32 +368,23 @@ var _ = Describe("bucket subresource ops", func() {
 			return p
 		}
 
-		var (
-			buckets *opfakes.FakeBucketStore
-			// raced is the bucket's attrs as the write the first try lost to
-			// left them.
-			raced map[string][]byte
-		)
-		// raceFrom gives plain the ACL start, a policy and a tag set for the
-		// deletes to remove, then makes the first write of the bucket lose to
-		// concurrent, another request's change of the bucket's attrs, and lets
-		// every retry through to the store.
-		raceFrom := func(ctx context.Context, start acl.Policy, concurrent map[string][]byte) {
+		// raced is the bucket as the write the first try lost to left it.
+		var raced *op.BucketRecord
+		// start gives plain the ACL p, a policy and a tag set for the deletes to
+		// remove.
+		start := func(ctx context.Context, p acl.Policy) {
 			GinkgoHelper()
-			f.env.Authz = authz.New(authz.DefaultConfig(denc.Squid))
+			f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release()))
 			f.setBucketAttrs(ctx, map[string][]byte{
-				meta.AttrACL: encodedPolicy(start), op.AttrIAMPolicy: []byte(bobReads), tags.Attr: encodeTags(tagSet("k", "v")),
+				meta.AttrACL: encodedPolicy(p), op.AttrIAMPolicy: []byte(bobReads), tags.Attr: encodeTags(tagSet("k", "v")),
 			})
-			buckets = &opfakes.FakeBucketStore{}
-			buckets.GetBucketStub = f.store.GetBucket
-			buckets.PutBucketAttrsStub = func(ctx context.Context, rec *op.BucketRecord, set map[string][]byte, rm []string) error {
-				if buckets.PutBucketAttrsCallCount() == 1 {
-					f.setBucketAttrs(ctx, concurrent)
-					raced = maps.Clone(bucket(ctx).Attrs)
-				}
-				return f.store.PutBucketAttrs(ctx, rec, set, rm)
-			}
-			f.env.Buckets = buckets
+		}
+		// raceFrom is start, and then makes the first write of the bucket lose
+		// to concurrent, another request's change of the bucket's attrs.
+		raceFrom := func(ctx context.Context, p acl.Policy, concurrent map[string][]byte) {
+			GinkgoHelper()
+			start(ctx, p)
+			raced = f.loseBucketRace(ctx, withAttrs(concurrent))
 		}
 		// race is raceFrom with WRITE_ACP granted to bob.
 		race := func(ctx context.Context, concurrent map[string][]byte) {
@@ -549,8 +439,8 @@ var _ = Describe("bucket subresource ops", func() {
 				race(ctx, revoke())
 				o := write().op
 				Expect(op.Run(ctx, o, asBob(http.MethodPut))).To(MatchError(op.ErrAccessDenied), o.Name())
-				Expect(buckets.PutBucketAttrsCallCount()).To(Equal(1), "the retry writes nothing")
-				Expect(bucket(ctx).Attrs).To(Equal(raced))
+				Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost), "the retry writes nothing")
+				Expect(bucket(ctx).Attrs).To(Equal(raced.Attrs))
 			},
 			Entry("PutBucketACL under an ACL that drops the grant", putACL, revokeByACL),
 			Entry("PutBucketACL under a policy that denies s3:PutBucketAcl alone", putACL, denyBobOn("s3:PutBucketAcl")),
@@ -571,8 +461,8 @@ var _ = Describe("bucket subresource ops", func() {
 				raceFrom(ctx, publicWriteACP(), ignorePublicACLs())
 				o := write().op
 				Expect(op.Run(ctx, o, asBob(http.MethodPut))).To(MatchError(op.ErrAccessDenied), o.Name())
-				Expect(buckets.PutBucketAttrsCallCount()).To(Equal(1), "the retry writes nothing")
-				Expect(bucket(ctx).Attrs).To(Equal(raced))
+				Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost), "the retry writes nothing")
+				Expect(bucket(ctx).Attrs).To(Equal(raced.Attrs))
 			},
 			Entry("PutBucketACL, which the block of public ACLs it re-checks would not refuse", putACL),
 			Entry("PutBucketPolicy, which the block of public policies it re-checks would not refuse", putPolicy),
@@ -583,7 +473,7 @@ var _ = Describe("bucket subresource ops", func() {
 				w := write()
 				o := w.op
 				Expect(op.Run(ctx, o, asBob(http.MethodPut))).To(Succeed(), o.Name())
-				Expect(buckets.PutBucketAttrsCallCount()).To(Equal(2), "the first try lost, the retry wrote")
+				Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost, landed), "the first try lost, the retry wrote")
 				w.check(bucket(ctx).Attrs)
 			},
 			Entry("PutBucketACL under an ACL that keeps the grant", putACL, keepGrant),
@@ -608,7 +498,7 @@ var _ = Describe("bucket subresource ops", func() {
 			r.Identity.Admin = true
 			w := deleteTagging()
 			Expect(op.Run(ctx, w.op, r)).To(Succeed())
-			Expect(buckets.PutBucketAttrsCallCount()).To(Equal(2))
+			Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost, landed))
 			w.check(bucket(ctx).Attrs)
 		})
 
@@ -634,16 +524,16 @@ var _ = Describe("bucket subresource ops", func() {
 			It("answers success without writing when that ACL is the requested one", func(ctx SpecContext) {
 				race(ctx, map[string][]byte{meta.AttrACL: encodedPolicy(wantedACL())})
 				Expect(op.Run(ctx, putACL().op, asBob(http.MethodPut))).To(Succeed(), "radosgw answers 200 to a lost race, rgw_op.cc:5925-5927 at v19.2.6")
-				Expect(buckets.PutBucketAttrsCallCount()).To(Equal(1), "the retry finds the client's ACL in place and writes nothing")
-				Expect(bucket(ctx).Attrs).To(Equal(raced))
+				Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost), "the retry finds the client's ACL in place and writes nothing")
+				Expect(bucket(ctx).Attrs).To(Equal(raced.Attrs))
 			})
 			It("compares the decoded policies, so the same grants stored in another order are the requested ACL", func(ctx SpecContext) {
 				stored := encodedPolicy(bothGroupsRead(false))
 				Expect(stored).NotTo(Equal(encodedPolicy(bothGroupsRead(true))), "the two encodings differ")
 				race(ctx, map[string][]byte{meta.AttrACL: stored})
 				Expect(op.Run(ctx, putOf(bothGroupsRead(true)), asBob(http.MethodPut))).To(Succeed())
-				Expect(buckets.PutBucketAttrsCallCount()).To(Equal(1))
-				Expect(bucket(ctx).Attrs).To(Equal(raced))
+				Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost))
+				Expect(bucket(ctx).Attrs).To(Equal(raced.Attrs))
 			})
 			DescribeTable("retries, and stores the requested ACL, when that ACL differs",
 				func(ctx SpecContext, differ func(p *acl.Policy)) {
@@ -651,7 +541,7 @@ var _ = Describe("bucket subresource ops", func() {
 					differ(&stored)
 					race(ctx, map[string][]byte{meta.AttrACL: encodedPolicy(stored)})
 					Expect(op.Run(ctx, putACL().op, asBob(http.MethodPut))).To(Succeed())
-					Expect(buckets.PutBucketAttrsCallCount()).To(Equal(2), "the first try lost, the retry wrote")
+					Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost, landed), "the first try lost, the retry wrote")
 					Expect(bucket(ctx).Attrs).To(HaveKeyWithValue(meta.AttrACL, encodedPolicy(wantedACL())))
 				},
 				Entry("by a grant more", func(p *acl.Policy) {
@@ -691,8 +581,8 @@ var _ = Describe("bucket subresource ops", func() {
 				revoking := publicReadOf(f.alice.Owner)
 				race(ctx, map[string][]byte{meta.AttrACL: encodedPolicy(revoking)})
 				Expect(op.Run(ctx, putOf(revoking), asBob(http.MethodPut))).To(MatchError(op.ErrAccessDenied))
-				Expect(buckets.PutBucketAttrsCallCount()).To(Equal(1), "the retry writes nothing")
-				Expect(bucket(ctx).Attrs).To(Equal(raced))
+				Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost), "the retry writes nothing")
+				Expect(bucket(ctx).Attrs).To(Equal(raced.Attrs))
 			})
 			It("refuses with 403 the requested public ACL once the same write blocked public ACLs", func(ctx SpecContext) {
 				race(ctx, map[string][]byte{
@@ -700,24 +590,15 @@ var _ = Describe("bucket subresource ops", func() {
 					op.AttrPublicAccess: publicAccessAttr(acl.PublicAccessBlock{BlockPublicACLs: true}),
 				})
 				Expect(op.Run(ctx, putACL().op, asBob(http.MethodPut))).To(MatchError(op.ErrAccessDenied))
-				Expect(buckets.PutBucketAttrsCallCount()).To(Equal(1), "the retry writes nothing")
-				Expect(bucket(ctx).Attrs).To(Equal(raced))
+				Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost), "the retry writes nothing")
+				Expect(bucket(ctx).Attrs).To(Equal(raced.Attrs))
 			})
 			It("still writes an ACL the bucket already holds when its first try loses no race", func(ctx SpecContext) {
-				raceFrom(ctx, wantedACL(), nil)
-				buckets.PutBucketAttrsStub = func(ctx context.Context, rec *op.BucketRecord, set map[string][]byte, rm []string) error {
-					return f.store.PutBucketAttrs(ctx, rec, set, rm)
-				}
+				start(ctx, wantedACL())
+				f.site().Site.ResetCounters()
 				Expect(op.Run(ctx, putACL().op, asBob(http.MethodPut))).To(Succeed())
-				Expect(buckets.PutBucketAttrsCallCount()).To(Equal(1), "radosgw writes it, rgw_op.cc:5920-5924 at v19.2.6")
+				Expect(f.answers(f.instanceOf())).To(HaveExactElements(landed), "radosgw writes it, rgw_op.cc:5920-5924 at v19.2.6")
 			})
 		})
 	})
 })
-
-// encodeTags is set as RGWObjTags::encode writes it.
-func encodeTags(set tags.Set) []byte {
-	e := denc.NewEncoder()
-	set.Encode(e, denc.Squid)
-	return e.Bytes()
-}

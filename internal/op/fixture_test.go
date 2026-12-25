@@ -3,8 +3,10 @@ package op_test
 import (
 	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"net/url"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -15,6 +17,8 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
@@ -38,6 +42,16 @@ type settler interface {
 	Settle(rec *op.BucketRecord, keys ...meta.ObjKey)
 }
 
+// place is where an object is stored, as a Site's methods name it.
+type place struct{ pool, ns, oid string }
+
+// race is what loseRaces has armed on an object, of what the fixture's own
+// gateway sends there.
+type race struct {
+	at    place
+	tries []*cephtap.Arm
+}
+
 // writeFixture is the store the object write specs run on: alice's bucket
 // "plain", whose ACL names her "Alice", holding "small", 1024 bytes under the
 // same ACL, and bob, who owns nothing. A storeless spec's has the users alone.
@@ -49,6 +63,7 @@ type writeFixture struct {
 	bob      op.Identity
 	rec      *op.BucketRecord
 	aliceACL []byte
+	raced    *race // what loseRaces armed last
 }
 
 // newWriteFixture is a writeFixture on a store in memory.
@@ -157,3 +172,44 @@ func publicReadOf(owner meta.Owner) acl.Policy {
 	p.ACL.AddGrant(acl.Grant{Type: acl.GranteeGroup, Group: acl.GroupAllUsers, Permission: acl.PermRead})
 	return p
 }
+
+// stepReader appends "read" to seen at its first Read.
+type stepReader struct {
+	r    io.Reader
+	seen *[]string
+	read bool
+}
+
+func (s *stepReader) Read(p []byte) (int, error) {
+	if !s.read {
+		s.read = true
+		*s.seen = append(*s.seen, "read")
+	}
+	return s.r.Read(p)
+}
+
+// lockNow is the clock the object-lock specs run on.
+var lockNow = time.Date(2026, 10, 21, 0, 0, 0, 0, time.UTC)
+
+// encodeTags is set as RGWObjTags::encode writes it.
+func encodeTags(set tags.Set) []byte {
+	e := denc.NewEncoder()
+	set.Encode(e, denc.Squid)
+	return e.Bytes()
+}
+
+// ownershipAttr is o as v21.1.2 stores it, its byte inside ENCODE_START(1, 1)
+// (https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_object_ownership.cc#L77-L82 at v21.1.2),
+// built field by field.
+func ownershipAttr(o acl.Ownership) []byte {
+	e := denc.NewEncoder()
+	f := e.BeginStruct(1, 1)
+	e.U8(uint8(o))
+	e.EndStruct(f)
+	return e.Bytes()
+}
+
+// privateMessage is v21.1.2's message for BucketOwnerEnforced over an ACL
+// other than the default
+// (https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L10295-L10296 at v21.1.2).
+const privateMessage = "The bucket's ACL must be made private before setting BucketOwnerEnforced."

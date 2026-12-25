@@ -5,12 +5,12 @@ package op_test
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
@@ -41,12 +41,35 @@ func newMPSite(ctx context.Context) *writeFixture {
 	return f
 }
 
-// on labels a spec that only release can pass, so that a run on the other
-// leaves it out.
-func on(release denc.Release) Labels { return Label(release.String()) }
+// atOnce runs fn for each name, side by side: a cluster stores a spec's many
+// objects in little more time than one.
+func atOnce(names []string, fn func(name string)) {
+	GinkgoHelper()
+	var wg sync.WaitGroup
+	for _, name := range names {
+		wg.Go(func() {
+			defer GinkgoRecover()
+			fn(name)
+		})
+	}
+	wg.Wait()
+}
 
-// place is where an object is stored, as a Site's methods name it.
-type place struct{ pool, ns, oid string }
+// newCompressedSite is newWriteSite with a zone that compresses what it stores.
+func newCompressedSite(ctx context.Context) *writeFixture {
+	GinkgoHelper()
+	s := cephsite.Stage(ctx, cephsite.Config{Now: smallMtime})
+	s.EditZone("default", func(p *meta.ZoneParams) {
+		class := p.PlacementPools["default-placement"].StorageClasses["STANDARD"]
+		class.CompressionType = new("zlib")
+		p.PlacementPools["default-placement"].StorageClasses["STANDARD"] = class
+	})
+	store, err := s.Open(ctx, nil, driver.Options{})
+	Expect(err).NotTo(HaveOccurred())
+	f := newWriteUsers()
+	f.fill(ctx, store)
+	return f
+}
 
 func placeOf(pool, ns, oid string) place { return place{pool, ns, oid} }
 
@@ -70,32 +93,57 @@ func (f *writeFixture) instanceOf() place {
 	return placeOf(f.site().Instance(f.rec.Info.Bucket))
 }
 
-// rival is a second gateway on f's site, over a connection of its own: what it
-// sends meets none of f's picks and is in none of f's counts.
+// rival is a second gateway on f's site, over a connection of its own.
 func (f *writeFixture) rival(ctx context.Context) *cephsite.Gateway {
 	GinkgoHelper()
 	return f.site().Site.Gateway(ctx, nil, driver.Options{})
 }
 
+// watch takes every operation of f's own gateway that match picks and no
+// earlier pick has taken, and only sends it on. The site's counters would have
+// a rival's too.
+func (f *writeFixture) watch(match ...cephtap.Match) *cephtap.Arm {
+	return f.site().Site.On(match...).Every().MayTakeNone().Before(func(context.Context, cephtap.Op) {}).Send()
+}
+
 // loseRaces has win run before each of the next n writes f's gateway sends to
 // the object at p, so that the write meets what win stored, and Ceph refuses
-// it. The spec fails unless n writes come. It forgets what f has sent before.
+// it. The spec fails unless n writes come.
 func (f *writeFixture) loseRaces(n int, p place, win func(ctx context.Context)) {
 	GinkgoHelper()
 	s := f.site().Site
-	s.On(cephtap.Writes, s.At(p.pool, p.ns, p.oid)).Times(n).
-		Before(func(ctx context.Context, _ cephtap.Op) { win(ctx) }).Send()
-	s.ResetCounters()
+	at := s.At(p.pool, p.ns, p.oid)
+	if f.raced != nil {
+		for _, a := range f.raced.tries {
+			a.Disarm()
+		}
+	}
+	f.raced = &race{at: p, tries: []*cephtap.Arm{
+		s.On(cephtap.Writes, at).Times(n).Before(func(ctx context.Context, _ cephtap.Op) { win(ctx) }).Send(),
+		f.watch(cephtap.Writes, at),
+	}}
 }
 
 // answers is what Ceph said to each write f's gateway has sent to the object at
-// p, nil for one that landed.
+// p, nil for one that landed: since loseRaces there, or since the site's
+// counters were last reset.
 func (f *writeFixture) answers(p place) []error {
 	GinkgoHelper()
+	var ops []cephtap.Op
+	if f.raced != nil && f.raced.at == p {
+		for _, a := range f.raced.tries {
+			Expect(a.Ops()).To(HaveLen(a.Hits()))
+			ops = append(ops, a.Ops()...)
+		}
+	} else {
+		for _, w := range f.site().Site.WritesTo(p.pool, p.ns, p.oid) {
+			ops = append(ops, w.Op)
+		}
+	}
 	var errs []error
-	for _, w := range f.site().Site.WritesTo(p.pool, p.ns, p.oid) {
-		Expect(w.Op.Sent).To(Equal(1), "a write that Ceph has not answered, or twice")
-		errs = append(errs, w.Op.Err)
+	for i := range ops {
+		Expect(ops[i].Sent).To(Equal(1), "a write that Ceph has not answered, or twice")
+		errs = append(errs, ops[i].Err)
 	}
 	return errs
 }
@@ -157,11 +205,15 @@ func (f *writeFixture) setHeadAttrs(ctx context.Context, s op.ObjectStore, key s
 	Expect(s.SetObjectAttrs(ctx, st, set, nil)).To(Succeed())
 }
 
-// editBucket stores through s what change makes of plain's record.
-func editBucket(ctx context.Context, s op.BucketStore, change func(rec *op.BucketRecord)) {
+// editBucket stores through s what change makes of plain's record, and returns
+// the record as s then reads it.
+func editBucket(ctx context.Context, s op.BucketStore, change func(rec *op.BucketRecord)) *op.BucketRecord {
 	GinkgoHelper()
 	rec, err := s.GetBucket(ctx, "", "plain")
 	Expect(err).NotTo(HaveOccurred())
 	change(rec)
 	Expect(s.PutBucketInfo(ctx, rec)).To(Succeed())
+	rec, err = s.GetBucket(ctx, "", "plain")
+	Expect(err).NotTo(HaveOccurred())
+	return rec
 }

@@ -1,3 +1,5 @@
+//go:build integration
+
 package op_test
 
 import (
@@ -17,19 +19,9 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/tags"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
-
-// ownershipAttr is o as v21.1.2 stores it, its byte inside ENCODE_START(1, 1)
-// (https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_object_ownership.cc#L77-L82 at v21.1.2),
-// built field by field.
-func ownershipAttr(o acl.Ownership) []byte {
-	e := denc.NewEncoder()
-	f := e.BeginStruct(1, 1)
-	e.U8(uint8(o))
-	e.EndStruct(f)
-	return e.Bytes()
-}
 
 // rawGrant is one entry of an ACL's grant multimap, its key and the fields
 // ACLGrant::encode writes.
@@ -124,14 +116,9 @@ func ownershipPolicy(effect, arn string) []byte {
 // otherAccount is an account other than the bucket owner's.
 const otherAccount = "RGW11111111111111111"
 
-// privateMessage is v21.1.2's message for BucketOwnerEnforced over an ACL
-// other than the default
-// (https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L10295-L10296 at v21.1.2).
-const privateMessage = "The bucket's ACL must be made private before setting BucketOwnerEnforced."
-
-var _ = Describe("bucket ownership controls ops", func() {
+var _ = Describe("bucket ownership controls ops", cephtest.CheckCluster, func() {
 	var f *writeFixture
-	BeforeEach(func(ctx SpecContext) { f = newWriteFixture(ctx, denc.Squid) })
+	BeforeEach(func(ctx SpecContext) { f = newWriteSite(ctx) })
 
 	bucket := func(ctx context.Context) *op.BucketRecord {
 		GinkgoHelper()
@@ -159,45 +146,22 @@ var _ = Describe("bucket ownership controls ops", func() {
 		return encodeTags(s)
 	}
 
-	DescribeTable("is v21.1.2's op, authorized as its action under its op mask", storeless.Spec,
-		func(o op.Op, name string, a policy.Action, mask uint32) {
-			Expect(o.Name()).To(Equal(name))
-			Expect(o.Action()).To(Equal(a))
-			Expect(o.OpMask()).To(Equal(mask))
-		},
-		Entry("GetBucketOwnershipControls, rgw_op.h:2012-2021 at v21.1.2", &op.GetBucketOwnershipControls{},
-			"get_bucket_ownership_controls", policy.S3GetBucketOwnershipControls, op.OpTypeRead),
-		Entry("PutBucketOwnershipControls, rgw_op.h:1999-2010 at v21.1.2", &op.PutBucketOwnershipControls{},
-			"put_bucket_ownership_controls", policy.S3PutBucketOwnershipControls, op.OpTypeWrite),
-		Entry("DeleteBucketOwnershipControls, a write authorized as s3:PutBucketOwnershipControls, rgw_op.h:2023-2030 and rgw_op.cc:10336-10342 at v21.1.2",
-			&op.DeleteBucketOwnershipControls{}, "delete_bucket_ownership_controls", policy.S3PutBucketOwnershipControls, op.OpTypeWrite),
-	)
-
 	Describe("error order", func() {
 		var (
-			seen    []string
-			buckets *opfakes.FakeBucketStore
-			authzr  *opfakes.FakeAuthorizer
+			seen     []string
+			requests *cephtap.Tap
+			authzr   *opfakes.FakeAuthorizer
 		)
-		// Each fake records its step in seen and passes the call to the
-		// memstore, or allows it; Params records "params".
-		BeforeEach(func() {
+		// The gateway's requests to Ceph and the authorizer record their step in
+		// seen; Params records "params".
+		BeforeEach(func(ctx SpecContext) {
 			seen = nil
-			buckets = &opfakes.FakeBucketStore{}
-			buckets.GetBucketStub = func(ctx context.Context, tenant, name string) (*op.BucketRecord, error) {
-				seen = append(seen, "load")
-				return f.store.GetBucket(ctx, tenant, name)
-			}
-			buckets.PutBucketAttrsStub = func(ctx context.Context, rec *op.BucketRecord, set map[string][]byte, rm []string) error {
-				seen = append(seen, "write")
-				return f.store.PutBucketAttrs(ctx, rec, set, rm)
-			}
 			authzr = &opfakes.FakeAuthorizer{}
 			authzr.VerifyBucketOwnerOrPolicyStub = func(context.Context, *op.Request, policy.Action, acl.Permission) error {
 				seen = append(seen, "verify")
 				return nil
 			}
-			f.env.Buckets, f.env.Authz = buckets, authzr
+			requests, f.env.Authz = f.recordSteps(ctx, &seen), authzr
 		})
 		params := func(own acl.Ownership, err error) func(context.Context, *op.PutBucketOwnershipControls) error {
 			return func(_ context.Context, o *op.PutBucketOwnershipControls) error {
@@ -230,10 +194,7 @@ var _ = Describe("bucket ownership controls ops", func() {
 			return a.bytes()
 		}
 		writeFails := func(context.Context, *op.Request) {
-			buckets.PutBucketAttrsStub = func(context.Context, *op.BucketRecord, map[string][]byte, []string) error {
-				seen = append(seen, "write")
-				return op.ErrInternalError
-			}
+			f.refuseBucketWrite(requests)
 		}
 
 		DescribeTable("stops at the first step that fails, in v21.1.2's order",
@@ -259,10 +220,10 @@ var _ = Describe("bucket ownership controls ops", func() {
 			Entry("PutBucketOwnershipControls of BucketOwnerEnforced over an ACL that does not decode, -EIO, rgw_op.cc:10287-10293 at v21.1.2",
 				putOf(acl.BucketOwnerEnforced, nil), stored(map[string][]byte{meta.AttrACL: {0xff}}), op.ErrUnknown, []string{"load", "verify", "params"}),
 			Entry("PutBucketOwnershipControls whose write fails otherwise than by a race, retrying nothing", putOf(acl.ObjectWriter, nil), writeFails,
-				op.ErrInternalError, []string{"load", "verify", "params", "write"}),
+				op.ErrUnknown, []string{"load", "verify", "params", "write"}),
 			Entry("DeleteBucketOwnershipControls on a missing bucket", del, missing, op.ErrNoSuchBucket, []string{"load"}),
 			Entry("DeleteBucketOwnershipControls for a refused requester", del, refused, op.ErrAccessDenied, []string{"load", "verify"}),
-			Entry("DeleteBucketOwnershipControls whose write fails otherwise than by a race", del, writeFails, op.ErrInternalError,
+			Entry("DeleteBucketOwnershipControls whose write fails otherwise than by a race", del, writeFails, op.ErrUnknown,
 				[]string{"load", "verify", "write"}),
 		)
 		DescribeTable("refuses an op mask without the op's bit before Params or a write",
@@ -306,7 +267,7 @@ var _ = Describe("bucket ownership controls ops", func() {
 	// (https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_iam_policy.h#L314-L315 and
 	// https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_iam_policy.h#L338-L339 at v21.1.2).
 	Describe("authorization by the owner and policies alone", func() {
-		BeforeEach(func() { f.env.Authz = authz.New(authz.DefaultConfig(denc.Squid)) })
+		BeforeEach(func() { f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release())) })
 		type namedOp struct {
 			name string
 			mk   func() op.Op
@@ -480,7 +441,7 @@ var _ = Describe("bucket ownership controls ops", func() {
 		)
 		DescribeTable("answers an attr that does not decode with 500 UnknownError, v21.1.2's -EIO, which no error row holds",
 			func(ctx SpecContext, b []byte) {
-				f.setBucketAttrs(ctx, map[string][]byte{acl.AttrOwnershipControls: b})
+				f.storeBucketAttr(ctx, acl.AttrOwnershipControls, b)
 				_, err := run(ctx)
 				Expect(err).To(MatchError(op.ErrUnknown), "rgw_op.cc:10324-10332 at v21.1.2")
 				Expect(op.AsError(err).Status).To(Equal(500))
@@ -515,8 +476,7 @@ var _ = Describe("bucket ownership controls ops", func() {
 			Entry("BucketOwnerPreferred", acl.BucketOwnerPreferred),
 			Entry("ObjectWriter", acl.ObjectWriter),
 		)
-		It("writes the same bytes on Tentacle", func(ctx SpecContext) {
-			f = newWriteFixture(ctx, denc.Tentacle)
+		It("writes the same bytes on Tentacle", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 			Expect(op.Run(ctx, put(acl.BucketOwnerPreferred), putReq())).To(Succeed())
 			Expect(bucket(ctx).Attrs).To(HaveKeyWithValue(acl.AttrOwnershipControls, ownershipAttr(acl.BucketOwnerPreferred)))
 		})
@@ -647,39 +607,12 @@ var _ = Describe("bucket ownership controls ops", func() {
 
 	Describe("an ownership controls write that loses a race", func() {
 		It("is retried fifteen times, reading the bucket again before each, then answers ConcurrentModification", func(ctx SpecContext) {
-			buckets := &opfakes.FakeBucketStore{}
-			buckets.GetBucketStub = f.store.GetBucket
-			buckets.PutBucketAttrsReturns(op.ErrConcurrentModification)
-			f.env.Buckets = buckets
-			Expect(op.Run(ctx, put(acl.BucketOwnerPreferred), putReq())).To(MatchError(op.ErrConcurrentModification))
-			Expect(buckets.PutBucketAttrsCallCount()).To(Equal(16), "retry_raced_bucket_write, rgw_op.cc:10277 at v21.1.2")
-			Expect(buckets.GetBucketCallCount()).To(Equal(16), "the load, then one read before each retry")
-			_, _, set, rm := buckets.PutBucketAttrsArgsForCall(15)
-			Expect(set).To(Equal(map[string][]byte{acl.AttrOwnershipControls: ownershipAttr(acl.BucketOwnerPreferred)}), "the setting alone on each try")
-			Expect(rm).To(BeEmpty())
-			Expect(op.Run(ctx, &op.DeleteBucketOwnershipControls{}, delReq())).To(MatchError(op.ErrConcurrentModification))
-			Expect(buckets.PutBucketAttrsCallCount()).To(Equal(32))
-			_, _, set, rm = buckets.PutBucketAttrsArgsForCall(31)
-			Expect(set).To(BeEmpty())
-			Expect(rm).To(ConsistOf(acl.AttrOwnershipControls))
+			f.losesEveryRace(ctx, put(acl.BucketOwnerPreferred), putReq())
+			f.losesEveryRace(ctx, &op.DeleteBucketOwnershipControls{}, delReq())
 		})
 		DescribeTable("stops without writing when the name now names another bucket",
 			func(ctx SpecContext, mk func() op.Op, req func() *op.Request) {
-				other := bucket(ctx)
-				other.Info.Bucket.ID = "another-instance"
-				buckets := &opfakes.FakeBucketStore{}
-				buckets.GetBucketStub = func(ctx context.Context, tenant, name string) (*op.BucketRecord, error) {
-					if buckets.GetBucketCallCount() == 1 {
-						return f.store.GetBucket(ctx, tenant, name)
-					}
-					return other, nil
-				}
-				buckets.PutBucketAttrsReturns(op.ErrConcurrentModification)
-				f.env.Buckets = buckets
-				before := bucket(ctx)
-				Expect(op.Run(ctx, mk(), req())).To(MatchError(op.ErrConcurrentModification))
-				Expect(buckets.PutBucketAttrsCallCount()).To(Equal(1), "v21.1.2 writes into the bucket re-created under the name, rgw_op.cc:10277-10304 at v21.1.2")
-				Expect(bucket(ctx)).To(Equal(before))
+				f.stopsAtAnotherBucket(ctx, mk(), req())
 			},
 			Entry("PutBucketOwnershipControls", func() op.Op { return put(acl.ObjectWriter) }, putReq),
 			Entry("DeleteBucketOwnershipControls, rgw_op.cc:10353-10357 at v21.1.2", func() op.Op { return &op.DeleteBucketOwnershipControls{} }, delReq),
@@ -696,32 +629,19 @@ var _ = Describe("bucket ownership controls ops", func() {
 			}
 			retagged := func() map[string][]byte { return map[string][]byte{tags.Attr: teamTag("b")} }
 
-			var (
-				buckets *opfakes.FakeBucketStore
-				// raced is the bucket's attrs as the write the first try
-				// lost to left them.
-				raced map[string][]byte
-			)
+			// raced is the bucket as the write the first try lost to left it.
+			var raced *op.BucketRecord
 			// race gives plain the setting ObjectWriter, the tag set team=a and
 			// bob's policy, then makes the first attr write lose to concurrent,
 			// another request's change of the bucket's attrs, and lets every
 			// retry through to the store.
 			race := func(ctx context.Context, concurrent map[string][]byte) {
 				GinkgoHelper()
-				f.env.Authz = authz.New(authz.DefaultConfig(denc.Squid))
+				f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release()))
 				f.setBucketAttrs(ctx, map[string][]byte{
 					op.AttrIAMPolicy: bobMayOwn(), acl.AttrOwnershipControls: ownershipAttr(acl.ObjectWriter), tags.Attr: teamTag("a"),
 				})
-				buckets = &opfakes.FakeBucketStore{}
-				buckets.GetBucketStub = f.store.GetBucket
-				buckets.PutBucketAttrsStub = func(ctx context.Context, rec *op.BucketRecord, set map[string][]byte, rm []string) error {
-					if buckets.PutBucketAttrsCallCount() == 1 {
-						f.setBucketAttrs(ctx, concurrent)
-						raced = maps.Clone(bucket(ctx).Attrs)
-					}
-					return f.store.PutBucketAttrs(ctx, rec, set, rm)
-				}
-				f.env.Buckets = buckets
+				raced = f.loseBucketRace(ctx, withAttrs(concurrent))
 			}
 			asBob := func(r *op.Request) *op.Request {
 				r.Identity = f.bob
@@ -752,7 +672,7 @@ var _ = Describe("bucket ownership controls ops", func() {
 					race(ctx, retagged())
 					w := mk()
 					Expect(op.Run(ctx, w.op, w.req)).To(Succeed())
-					Expect(buckets.PutBucketAttrsCallCount()).To(Equal(2), "the first try lost, the retry wrote")
+					Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost, landed), "the first try lost, the retry wrote")
 					attrs := bucket(ctx).Attrs
 					w.check(attrs)
 					Expect(attrs).To(HaveKeyWithValue(tags.Attr, teamTag("b")), "s->bucket->get_attrs() inside the retry, rgw_op.cc:10279 and :10354 at v21.1.2")
@@ -765,8 +685,8 @@ var _ = Describe("bucket ownership controls ops", func() {
 					race(ctx, revoke())
 					w := mk()
 					Expect(op.Run(ctx, w.op, w.req)).To(MatchError(op.ErrAccessDenied))
-					Expect(buckets.PutBucketAttrsCallCount()).To(Equal(1), "the retry writes nothing")
-					Expect(bucket(ctx).Attrs).To(Equal(raced))
+					Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost), "the retry writes nothing")
+					Expect(bucket(ctx).Attrs).To(Equal(raced.Attrs))
 				},
 				Entry("PutBucketOwnershipControls under a policy that no longer allows bob", putPreferred, noLongerAllowed),
 				Entry("PutBucketOwnershipControls under a policy that denies bob the setting", putPreferred, denyBob),
@@ -786,7 +706,7 @@ var _ = Describe("bucket ownership controls ops", func() {
 					race(ctx, map[string][]byte{meta.AttrACL: f.aliceACL, op.AttrIAMPolicy: append(bobMayOwn(), ' ')})
 					w := mk()
 					Expect(op.Run(ctx, w.op, w.req)).To(Succeed())
-					Expect(buckets.PutBucketAttrsCallCount()).To(Equal(2))
+					Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost, landed))
 					w.check(bucket(ctx).Attrs)
 				},
 				Entry("PutBucketOwnershipControls", putPreferred),
@@ -797,7 +717,7 @@ var _ = Describe("bucket ownership controls ops", func() {
 				w := putPreferred()
 				w.req.Identity.Admin = true
 				Expect(op.Run(ctx, w.op, w.req)).To(Succeed())
-				Expect(buckets.PutBucketAttrsCallCount()).To(Equal(2))
+				Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost, landed))
 				w.check(bucket(ctx).Attrs)
 			})
 			It("compares BucketOwnerEnforced with the ACL the retry read, refusing it once the write it lost to made the ACL public", func(ctx SpecContext) {
@@ -807,8 +727,8 @@ var _ = Describe("bucket ownership controls ops", func() {
 				race(ctx, map[string][]byte{meta.AttrACL: public.bytes()})
 				err := op.Run(ctx, put(acl.BucketOwnerEnforced), putReq())
 				Expect(err).To(MatchError(op.ErrInvalidBucketACL), "the try's attrs, rgw_op.cc:10279-10299 at v21.1.2")
-				Expect(buckets.PutBucketAttrsCallCount()).To(Equal(1), "the retry writes nothing")
-				Expect(bucket(ctx).Attrs).To(Equal(raced))
+				Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost), "the retry writes nothing")
+				Expect(bucket(ctx).Attrs).To(Equal(raced.Attrs))
 			})
 		})
 	})
@@ -819,9 +739,9 @@ var _ = Describe("bucket ownership controls ops", func() {
 // (https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L6868-L6870 at v21.1.2).
 const aclsNotSupported = "Cannot set ACLs when ObjectOwnership is BucketOwnerEnforced."
 
-var _ = Describe("ACL writes under the bucket's ownership setting", func() {
+var _ = Describe("ACL writes under the bucket's ownership setting", cephtest.CheckCluster, func() {
 	var f *writeFixture
-	BeforeEach(func(ctx SpecContext) { f = newWriteFixture(ctx, denc.Squid) })
+	BeforeEach(func(ctx SpecContext) { f = newWriteSite(ctx) })
 
 	bucket := func(ctx context.Context) *op.BucketRecord {
 		GinkgoHelper()
@@ -927,24 +847,22 @@ var _ = Describe("ACL writes under the bucket's ownership setting", func() {
 		Expect(bucket(ctx).Attrs).To(HaveKeyWithValue(meta.AttrACL, f.aliceACL))
 	})
 	It("refuses a PutObjectAcl retry once the write it lost to set BucketOwnerEnforced on the object's bucket", func(ctx SpecContext) {
-		stub := &opfakes.FakeObjectStore{}
-		stub.StatObjectReturns(&op.ObjectState{Exists: true, Attrs: map[string][]byte{meta.AttrACL: f.aliceACL}}, nil)
-		stub.SetObjectAttrsStub = func(context.Context, *op.ObjectState, map[string][]byte, []string) error {
-			setting(ctx, ownershipAttr(acl.BucketOwnerEnforced))
-			return op.ErrConcurrentModification
-		}
-		f.env.Objects = stub
+		other, small := f.rival(ctx), meta.ObjKey{Name: "small"}
+		f.loseRaces(1, f.headOf(small), func(ctx context.Context) {
+			editBucket(ctx, other, withAttrs(map[string][]byte{acl.AttrOwnershipControls: ownershipAttr(acl.BucketOwnerEnforced)}))
+			f.setHeadAttrs(ctx, other, "small", map[string][]byte{meta.AttrACL: f.aliceACL})
+		})
 		err := op.Run(ctx, &op.PutObjectACL{Build: func(acl.Policy) (acl.Policy, error) { return publicRead(), nil }},
 			f.req(http.MethodPut, "plain", "small"))
 		Expect(err).To(MatchError(op.ErrACLsNotSupported), "the retry reads the bucket again")
-		Expect(stub.SetObjectAttrsCallCount()).To(Equal(1), "the retry writes nothing")
+		Expect(f.answers(f.headOf(small))).To(HaveExactElements(lost), "the retry writes nothing")
 	})
 })
 
 // The bucket's ACL grants everyone READ and the object small belongs to bob
 // and grants everyone READ, as a floor radosgw's ACL writes can leave them
 // under any setting.
-var _ = Describe("the ACLs a bucket's object ownership shows", func() {
+var _ = Describe("the ACLs a bucket's object ownership shows", cephtest.CheckCluster, func() {
 	publicOf := func(owner op.Identity, name string) acl.Policy {
 		p := acl.DefaultPolicy(owner.Owner, name)
 		p.ACL.AddGrant(acl.Grant{Type: acl.GranteeGroup, Group: acl.GroupAllUsers, Permission: acl.PermRead})
@@ -967,11 +885,11 @@ var _ = Describe("the ACLs a bucket's object ownership shows", func() {
 		Expect(op.Run(ctx, s, f.req(http.MethodGet, "plain", ""))).To(Succeed())
 		return answer(b.Policy, o.Policy, s.IsPublic)
 	}
-	for _, rel := range policyStatusReleases {
-		Describe(fmt.Sprintf("on release %v", rel), func() {
+	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
+		Describe(fmt.Sprintf("on release %v", rel), cephtest.On(rel), func() {
 			var f *writeFixture
 			BeforeEach(func(ctx SpecContext) {
-				f = newWriteFixture(ctx, rel)
+				f = newWriteSite(ctx)
 				f.setBucketAttrs(ctx, map[string][]byte{meta.AttrACL: encodedPolicy(publicOf(f.alice, "Alice"))})
 				Expect(f.store.SetObjectAttrs(ctx, f.stat(ctx, "small"),
 					map[string][]byte{meta.AttrACL: encodedPolicy(publicOf(f.bob, "Bob"))}, nil)).To(Succeed())

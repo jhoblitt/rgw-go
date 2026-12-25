@@ -149,11 +149,12 @@ var _ = Describe("PutObjectACL", cephtest.CheckCluster, func() {
 		publicRead := func(acl.Policy) (acl.Policy, error) { return publicReadOf(f.alice.Owner), nil }
 		It("is retried after the head is read again, and answers ConcurrentModification after the last try, where radosgw answers success", func(ctx SpecContext) {
 			loseTo(16, map[string][]byte{meta.AttrACL: f.aliceACL})
+			head := f.headOf(small)
+			reads := f.watch(cephtap.Reads, f.site().Site.At(head.pool, head.ns, head.oid))
 			Expect(op.Run(ctx, &op.PutObjectACL{Build: publicRead}, f.req(http.MethodPut, "plain", "small"))).To(MatchError(op.ErrConcurrentModification),
 				"rgw_op.cc:5925-5927 at v19.2.6 answers 0")
-			head := f.headOf(small)
 			Expect(f.answers(head)).To(And(HaveLen(16), HaveEach(lost)), "the first try and retry_raced_bucket_write's fifteen")
-			Expect(f.site().Site.Reads(head.pool, head.ns, head.oid)).To(Equal(16), "Init's read and one before each retry")
+			Expect(reads.Hits()).To(Equal(16), "Init's read and one before each retry")
 		})
 		It("stores the ACL over the head the winning retry read", func(ctx SpecContext) {
 			loseTo(1, map[string][]byte{meta.AttrETag: []byte("new")})
@@ -349,7 +350,7 @@ var _ = Describe("PutObjectACL", cephtest.CheckCluster, func() {
 			// Gone before the write, the head would answer it with ENOENT, and
 			// there would be no retry.
 			s, head := f.site().Site, f.headOf(small)
-			s.On(cephtap.Writes, s.At(head.pool, head.ns, head.oid)).
+			try := s.On(cephtap.Writes, s.At(head.pool, head.ns, head.oid)).
 				Before(func(ctx context.Context, _ cephtap.Op) {
 					f.setHeadAttrs(ctx, other, "small", map[string][]byte{meta.AttrACL: f.aliceACL})
 				}).
@@ -357,9 +358,10 @@ var _ = Describe("PutObjectACL", cephtest.CheckCluster, func() {
 					_, err := other.DeleteObject(ctx, f.rec, small, op.DeleteParams{})
 					Expect(err).NotTo(HaveOccurred())
 				}).Send()
-			s.ResetCounters()
+			again := f.watch(cephtap.Writes, s.At(head.pool, head.ns, head.oid))
 			Expect(op.Run(ctx, &op.PutObjectACL{Build: keep}, f.req(http.MethodPut, "plain", "small"))).To(MatchError(op.ErrNoSuchKey))
-			Expect(f.answers(f.headOf(small))).To(HaveExactElements(lost))
+			Expect(try.Ops()).To(HaveExactElements(HaveField("Err", lost)))
+			Expect(again.Hits()).To(BeZero(), "the retry finds no object to write")
 		})
 	})
 	It("answers a missing object with NoSuchKey without building a policy", func(ctx SpecContext) {
@@ -542,8 +544,8 @@ var _ = Describe("DeleteObjectTagging", cephtest.CheckCluster, func() {
 			Expect(w.set).To(And(HaveLen(1), HaveKey(meta.AttrIDTag)))
 			Expect(w.rm).To(Equal([]string{tags.Attr}))
 		},
-		Entry("Squid", on(denc.Squid), denc.Squid),
-		Entry("Tentacle", on(denc.Tentacle), denc.Tentacle),
+		Entry("Squid", cephtest.On(denc.Squid), denc.Squid),
+		Entry("Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 	)
 	It("passes a lost race on as 409 ConcurrentModification", func(ctx SpecContext) {
 		other, head := f.rival(ctx), f.headOf(meta.ObjKey{Name: "small"})

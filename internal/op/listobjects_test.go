@@ -1,10 +1,11 @@
+//go:build integration
+
 package op_test
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -12,37 +13,29 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
 	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("ListObjects", func() {
+var _ = Describe("ListObjects", cephtest.CheckCluster, func() {
 	var (
-		store *memstore.Store
+		store *cephsite.Store
 		env   *op.Env
 		alice *op.UserRecord
 	)
-	newStore := func(ctx context.Context, rel denc.Release) {
-		store = memstore.New(memstore.Config{Release: rel})
+	BeforeEach(func(ctx SpecContext) {
+		store = cephsite.New(ctx, cephsite.Config{})
 		env = &op.Env{Zone: store, Users: store, Buckets: store, Objects: store, Authz: op.OwnerOnly{}, Metrics: op.NopMetrics{}}
 		alice = store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "alice"}, DisplayName: "Alice", OpMask: op.OpTypeAll})
 		rec, err := store.CreateBucket(ctx, op.CreateBucketParams{Name: "plain", Owner: meta.UserOwner(alice.Info.UserID)})
 		Expect(err).NotTo(HaveOccurred())
-		for i := range 5 {
-			_, err := store.PutObject(ctx, rec, meta.ObjKey{Name: fmt.Sprintf("k%d", i)}, strings.NewReader("v"), op.PutParams{Size: 1})
-			Expect(err).NotTo(HaveOccurred())
-		}
-	}
-	BeforeEach(func(ctx SpecContext) {
-		if storeless.Current() {
-			store, env, alice = nil, nil, nil
-			return
-		}
-		newStore(ctx, denc.Squid)
+		atOnce([]string{"k0", "k1", "k2", "k3", "k4"}, func(key string) {
+			store.AddObject(rec, meta.ObjKey{Name: key}, "v", op.PutParams{})
+		})
 	})
 	request := func() *op.Request {
 		return &op.Request{
@@ -58,13 +51,6 @@ var _ = Describe("ListObjects", func() {
 		Expect(store.PutBucketInfo(ctx, rec)).To(Succeed())
 	}
 
-	It("is radosgw's list_bucket for both versions, a read authorized as s3:ListBucket", storeless.Spec, func() {
-		o := &op.ListObjects{V2: true}
-		Expect(o.Name()).To(Equal("list_bucket"), "RGWListBucket::name, rgw_op.h:970 at v19.2.6, which the v2 handler inherits")
-		Expect(o.Action()).To(Equal(policy.S3ListBucket))
-		Expect(o.OpMask()).To(Equal(op.OpTypeRead))
-		Expect((&op.ListObjects{ListVersions: true}).Action()).To(Equal(policy.S3ListBucketVersions), "rgw_op.cc:3054-3057")
-	})
 	DescribeTable("bounds max-keys as parse_value_and_bound does",
 		func(ctx SpecContext, maxKeys string, conf map[string]string, wantMax, wantEntries int, truncated bool) {
 			if conf != nil {
@@ -83,14 +69,13 @@ var _ = Describe("ListObjects", func() {
 		Entry("negative: raised to 0", "-4", nil, 0, 0, true),
 	)
 	DescribeTable("bounds max-keys by each release's rgw_max_listing_results default",
-		func(ctx SpecContext, rel denc.Release, want int) {
-			newStore(ctx, rel)
+		func(ctx SpecContext, want int) {
 			o := &op.ListObjects{MaxKeys: "25000"}
 			Expect(op.Run(ctx, o, request())).To(Succeed())
 			Expect(o.Max).To(Equal(want))
 		},
-		Entry("Squid, 1000: rgw.yaml.in:3428-3435 at v19.2.6", denc.Squid, 1000),
-		Entry("Tentacle, 5000: rgw.yaml.in:3613-3620 at v20.2.4", denc.Tentacle, 5000),
+		Entry("Squid, 1000: rgw.yaml.in:3428-3435 at v19.2.6", cephtest.On(denc.Squid), 1000),
+		Entry("Tentacle, 5000: rgw.yaml.in:3613-3620 at v20.2.4", cephtest.On(denc.Tentacle), 5000),
 	)
 	It("hands the authorizer its condition keys, max-keys bounded, before it authorizes", func(ctx SpecContext) {
 		env.Conf = cephconf.NewOptions(cephconf.MapGetter(map[string]string{"rgw_max_listing_results": "3"}))
@@ -121,20 +106,49 @@ var _ = Describe("ListObjects", func() {
 		Expect(o.Result.Entries).To(HaveLen(5))
 	})
 	It("passes its marker and its instance, prefix, delimiter and versions to the store", func(ctx SpecContext) {
-		buckets := &opfakes.FakeBucketStore{}
+		setInfo(ctx, func(i *meta.BucketInfo) { i.Flags |= meta.BucketVersioned })
 		rec, err := store.GetBucket(ctx, "", "plain")
 		Expect(err).NotTo(HaveOccurred())
-		buckets.GetBucketReturns(rec, nil)
-		env.Buckets = buckets
-		o := &op.ListObjects{Prefix: "p", Delimiter: "/", Marker: "m", MarkerInstance: "null", MaxKeys: "7", ListVersions: true}
-		Expect(op.Run(ctx, o, request())).To(Succeed())
-		_, _, p := buckets.ListObjectsArgsForCall(0)
-		Expect(p).To(Equal(op.ListObjectsParams{Prefix: "p", Delimiter: "/", Marker: "m", MarkerInstance: "null", MaxKeys: 7, ListVersions: true}),
-			"the null version's version-id-marker reaches the store as null, as rgw_rest_s3.cc:1758-1759 at v19.2.7 passes it to the class")
-		o = &op.ListObjects{V2: true, Marker: "m", RelistMarker: true, ListVersions: true}
-		Expect(op.Run(ctx, o, request())).To(Succeed())
-		_, _, p = buckets.ListObjectsArgsForCall(1)
-		Expect(p).To(Equal(op.ListObjectsParams{Marker: "m", RelistMarker: true, MaxKeys: 1000, ListVersions: true}))
+		put := func(key, instance string) {
+			GinkgoHelper()
+			store.AddObject(rec, meta.ObjKey{Name: key, Instance: instance}, "v", op.PutParams{})
+		}
+		// m has a version over its null one and one under it.
+		put("pm", "v1")
+		put("pm", "")
+		put("pm", "v3")
+		for _, key := range []string{"pa", "pn", "po/x", "po/y", "pp", "q"} {
+			put(key, "v1")
+		}
+		// matter expects the op's listing to be the store's by p, and not
+		// the store's by p with any of the changes.
+		matter := func(o *op.ListObjects, p op.ListObjectsParams, changes ...func(p *op.ListObjectsParams)) {
+			GinkgoHelper()
+			Expect(op.Run(ctx, o, request())).To(Succeed())
+			want, err := store.ListObjects(ctx, rec, p)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(o.Result).To(Equal(want))
+			for i, change := range changes {
+				q := p
+				change(&q)
+				other, err := store.ListObjects(ctx, rec, q)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(o.Result).NotTo(Equal(other), "change %d of the parameters", i)
+			}
+		}
+		matter(&op.ListObjects{Prefix: "p", Delimiter: "/", Marker: "pm", MarkerInstance: "null", MaxKeys: "100", ListVersions: true},
+			op.ListObjectsParams{Prefix: "p", Delimiter: "/", Marker: "pm", MarkerInstance: "null", MaxKeys: 100, ListVersions: true},
+			func(p *op.ListObjectsParams) { p.Prefix = "" },
+			func(p *op.ListObjectsParams) { p.Delimiter = "" },
+			func(p *op.ListObjectsParams) { p.Marker = "" },
+			// The null version's version-id-marker reaches the store as null,
+			// as rgw_rest_s3.cc:1758-1759 at v19.2.7 passes it to the class.
+			func(p *op.ListObjectsParams) { p.MarkerInstance = "" },
+			func(p *op.ListObjectsParams) { p.ListVersions = false })
+		matter(&op.ListObjects{V2: true, Marker: "pm", RelistMarker: true, MaxKeys: "2", ListVersions: true},
+			op.ListObjectsParams{Marker: "pm", RelistMarker: true, MaxKeys: 2, ListVersions: true},
+			func(p *op.ListObjectsParams) { p.RelistMarker = false },
+			func(p *op.ListObjectsParams) { p.MaxKeys = 1000 })
 	})
 	It("answers NoSuchBucket for a missing bucket before its parameters", func(ctx SpecContext) {
 		r := request()
@@ -142,8 +156,7 @@ var _ = Describe("ListObjects", func() {
 		Expect(op.Run(ctx, &op.ListObjects{MaxKeys: "x"}, r)).To(MatchError(op.ErrNoSuchBucket),
 			"rgw_build_bucket_policies fails init_permissions, rgw_op.cc:538-541 at v19.2.6")
 	})
-	It("refuses an indexless bucket on Tentacle with radosgw's message", func(ctx SpecContext) {
-		newStore(ctx, denc.Tentacle)
+	It("refuses an indexless bucket on Tentacle with radosgw's message", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 		setInfo(ctx, func(i *meta.BucketInfo) { i.Layout.Current.Layout.Type = meta.IndexIndexless })
 		err := op.Run(ctx, &op.ListObjects{}, request())
 		Expect(err).To(MatchError(op.ErrMethodNotAllowed), "v20.2.4 rgw_op.cc:3319-3324")
@@ -151,11 +164,36 @@ var _ = Describe("ListObjects", func() {
 		Expect(ok).To(BeTrue())
 		Expect(e.Message).To(Equal("Indexless buckets cannot be listed"))
 	})
-	It("lists an indexless bucket on Squid", func(ctx SpecContext) {
+	It("lists an indexless bucket on Squid", cephtest.On(denc.Squid), func(ctx SpecContext) {
+		rec, err := store.GetBucket(ctx, "", "plain")
+		Expect(err).NotTo(HaveOccurred())
+		inFirst := func(key string) bool {
+			shard, ok := meta.IndexShard(key, rec.Info.Layout.Current.Layout.Normal.NumShards)
+			return ok && shard == 0
+		}
+		first := "f0"
+		for i := 1; !inFirst(first); i++ {
+			first = fmt.Sprintf("f%d", i)
+		}
+		store.AddObject(rec, meta.ObjKey{Name: first}, "v", op.PutParams{})
+		var want []string
+		for _, key := range []string{first, "k0", "k1", "k2", "k3", "k4"} {
+			if inFirst(key) {
+				want = append(want, key)
+			}
+		}
+		Expect(len(want)).To(BeNumerically("<", 6), "some keys lie in other shards")
 		setInfo(ctx, func(i *meta.BucketInfo) { i.Layout.Current.Layout.Type = meta.IndexIndexless })
 		o := &op.ListObjects{}
 		Expect(op.Run(ctx, o, request())).To(Succeed())
-		Expect(o.Result.Entries).To(HaveLen(5))
+		// An indexless layout is stored without its shard count, so the listing
+		// reads the first shard alone
+		// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_bucket_layout.cc#L109-L134).
+		var keys []string
+		for _, e := range o.Result.Entries {
+			keys = append(keys, e.Key.Name)
+		}
+		Expect(keys).To(Equal(want))
 	})
 	It("lists the versions of a bucket whose versioning was never enabled", func(ctx SpecContext) {
 		o := &op.ListObjects{ListVersions: true}

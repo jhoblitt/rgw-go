@@ -1,3 +1,5 @@
+//go:build integration
+
 package op_test
 
 import (
@@ -7,20 +9,20 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
-	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/meta"
+
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("AbortMultipart", func() {
+var _ = Describe("AbortMultipart", cephtest.CheckCluster, func() {
 	var (
 		f  *writeFixture
 		id string
 	)
 	BeforeEach(func(ctx SpecContext) {
-		f = newMPFixture(ctx, denc.Squid)
+		f = newMPSite(ctx)
 		id = f.initUpload(ctx, "k")
 	})
 
@@ -38,21 +40,21 @@ var _ = Describe("AbortMultipart", func() {
 		Expect(f.store.Usage()).To(BeEmpty(), "the handler logs usage, not the op")
 	})
 	It("hands the store the upload of the request's key in its bucket", func(ctx SpecContext) {
-		stub := &opfakes.FakeMultipartStore{}
-		f.env.Multipart = stub
+		other, same := f.initUpload(ctx, "j"), f.initUpload(ctx, "k")
+		Expect(op.Run(ctx, &op.AbortMultipart{UploadID: id}, f.req(http.MethodDelete, "plain", "j"))).To(MatchError(op.ErrNoSuchUpload), "the id is an upload of k")
 		Expect(op.Run(ctx, &op.AbortMultipart{UploadID: id}, f.req(http.MethodDelete, "plain", "k"))).To(Succeed())
-		_, up := stub.AbortArgsForCall(0)
-		Expect([]any{up.ID, up.Bucket.Info.Bucket.Name, up.Key}).To(Equal([]any{id, "plain", meta.ObjKey{Name: "k"}}))
+		left, err := f.store.ListUploads(ctx, f.rec, op.ListUploadsParams{MaxUploads: 10})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(left.Uploads).To(ConsistOf(HaveField("ID", other), HaveField("ID", same)))
 	})
 	DescribeTable("answers InvalidArgument once permitted, aborting nothing, for",
 		func(ctx SpecContext, uploadID, key string) {
 			authz := &opfakes.FakeAuthorizer{}
 			f.env.Authz = authz
-			stub := &opfakes.FakeMultipartStore{}
-			f.env.Multipart = stub
 			Expect(op.Run(ctx, &op.AbortMultipart{UploadID: uploadID}, f.req(http.MethodDelete, "plain", key))).To(MatchError(op.ErrInvalidArgument))
 			Expect(authz.VerifyBucketCallCount()).To(Equal(1))
-			Expect(stub.Invocations()).To(BeEmpty())
+			_, err := f.upload(ctx, "k", id)
+			Expect(err).NotTo(HaveOccurred())
 		},
 		Entry("an empty upload id", "", "k"),
 		Entry("no key", "2~x", ""),
