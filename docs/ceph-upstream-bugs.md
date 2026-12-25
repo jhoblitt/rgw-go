@@ -638,6 +638,7 @@ its checks against the source at a named tag.
 | [radosgw's lifecycle never transitions a version whose attrs were written after its link](#radosgws-lifecycle-never-transitions-a-version-whose-attrs-were-written-after-its-link) | pending | pending | ✓ |
 | [JSONFormattable's decode recurses once per nesting level, and faults at about 16,000](#jsonformattables-decode-recurses-once-per-nesting-level-and-faults-at-about-16000) | pending | pending | ✓ |
 | [radosgw's user id string form and its parse are not inverses when an id holds the tenant delimiter](#radosgws-user-id-string-form-and-its-parse-are-not-inverses-when-an-id-holds-the-tenant-delimiter) | pending | pending | ✓ |
+| [An OSD takes no more writes once a listing misses BlueStore's wakeup](#an-osd-takes-no-more-writes-once-a-listing-misses-bluestores-wakeup) | [#72031](https://tracker.ceph.com/issues/72031) | [ceph/ceph#70847](https://github.com/ceph/ceph/pull/70847) |  |
 | [librados segfaults in the OSD op reply path under radosgw-admin bucket list](#librados-segfaults-in-the-osd-op-reply-path-under-radosgw-admin-bucket-list) | pending | pending | ✓ |
 | [radosgw applies a subuser's access level only where an ACL is evaluated](#radosgw-applies-a-subusers-access-level-only-where-an-acl-is-evaluated) | [#63791](https://tracker.ceph.com/issues/63791) | [ceph/ceph#75532](https://github.com/ceph/ceph/pull/75532) |  |
 | [radosgw's user policy API passes a subuser of any access level on its user's caps](#radosgws-user-policy-api-passes-a-subuser-of-any-access-level-on-its-users-caps) | none | none | ✓ |
@@ -44403,3 +44404,45 @@ Every new entry adds its row to this table, in document order.
   fnmatch(3), [ceph/ceph#53156](https://github.com/ceph/ceph/pull/53156), and no
   report of its cost. Sent for reproduction and disclosure.
 - **Found:** plan task S32, 2026-12-23.
+
+## An OSD takes no more writes once a listing misses BlueStore's wakeup
+
+- **Kind:** defect; unfixed at v19.2.7, v20.2.4, v20.2.6 and v21.1.2, fixed
+  on Ceph's main at
+  [13bf60bce51](https://github.com/ceph/ceph/commit/13bf60bce515484d130d723085e9377a6c1caf6e).
+- **Evidence:**
+  - Seen once, on 2026-12-25, on a v20.2.4 cluster of one OSD that specs
+    share: it stopped taking writes, those of new clients included, and
+    stayed so for over 15 minutes, until the cluster was replaced.
+    `ceph status` said that the OSD was up and every PG active+clean, and
+    `dump_blocked_ops` was empty. The specs were listing pools beside many
+    small writes.
+  - The OSD's stacks: one worker listed a PG and waited in
+    `BlueStore::Collection::flush`, called by `BlueStore::collection_list`
+    ([BlueStore.cc:13591-13596](https://github.com/ceph/ceph/blob/v20.2.4/src/os/bluestore/BlueStore.cc#L13591-L13596)
+    at v20.2.4,
+    [BlueStore.cc:13351-13356](https://github.com/ceph/ceph/blob/v19.2.7/src/os/bluestore/BlueStore.cc#L13351-L13356)
+    at v19.2.7). It held the PG's lock, on which the other four workers
+    waited. The two threads that commit transactions had nothing to do.
+  - `flush` waits until the newest transaction of the collection is
+    submitted
+    ([BlueStore.h:2272-2286](https://github.com/ceph/ceph/blob/v20.2.4/src/os/bluestore/BlueStore.h#L2272-L2286)).
+    `_txc_apply_kv` sets that state and wakes a waiter only if it sees one
+    ([BlueStore.cc:14702-14708](https://github.com/ceph/ceph/blob/v20.2.4/src/os/bluestore/BlueStore.cc#L14702-L14708)).
+  - How the wakeup is missed is not proven. By the source, the state is a
+    plain field
+    ([BlueStore.h:2043](https://github.com/ceph/ceph/blob/v20.2.4/src/os/bluestore/BlueStore.h#L2043)),
+    written before the count of waiters is read, and neither the compiler nor
+    an x86 processor has to keep that order: the writer may see no waiter
+    while the waiter sees the old state. The fix's author found no sequence
+    either.
+- **Releases:** the code is the same at v19.2.7, where it has not been seen.
+- **rgw-go:** has no part in it, and nothing works around it: a request that
+  needs the OSD waits for it, as radosgw's does. A test cluster that hangs so
+  is replaced.
+- **Upstream:** [#72031](https://tracker.ceph.com/issues/72031);
+  [ceph/ceph#70847](https://github.com/ceph/ceph/pull/70847), merged into
+  main at
+  [13bf60bce51](https://github.com/ceph/ceph/commit/13bf60bce515484d130d723085e9377a6c1caf6e)
+  on 2026-12-09.
+- **Found:** the cluster runs of T-12, 2026-12-25.
