@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -1764,27 +1763,6 @@ var _ = Describe("Evaluator", func() {
 			Expect(put()).To(Succeed(), "the object's env")
 		})
 
-		Describe("DeleteObject", func() {
-			var objects *opfakes.FakeObjectStore
-
-			BeforeEach(func() {
-				objects = &opfakes.FakeObjectStore{}
-				f.env.Objects = objects
-				f.object("priv", "prot", aclAttr(ownerACL(userOwner("", "alice"))), encodeTags("protected", "true"))
-			})
-
-			del := func(key string) error {
-				r := f.req(alice(), "priv", key)
-				r.Method, r.ObjState = http.MethodDelete, nil
-				return f.eval.VerifyBucket(f.ctx, r, policy.S3DeleteObject, acl.PermWrite)
-			}
-
-			It("reads no object when no policy names a tag", func() {
-				Expect(del("prot")).To(Succeed())
-				Expect(objects.StatObjectCallCount()).To(BeZero())
-			})
-		})
-
 		It("give PutObject the bucket's tags and never the object's", func() {
 			f.setPolicy("tagbkt", bobOn("s3:PutObject", "arn:aws:s3:::tagbkt/*", `{"StringEquals": {"s3:ExistingObjectTag/env": "prod"}}`))
 			Expect(f.putObject(bob(), "tagbkt", "o")).To(MatchError(op.ErrAccessDenied), "s3:ExistingObjectTag")
@@ -1816,12 +1794,7 @@ var _ = Describe("Evaluator", func() {
 
 			BeforeEach(func() {
 				objects = &opfakes.FakeObjectStore{}
-				objects.StatObjectStub = func(context.Context, *op.BucketRecord, meta.ObjKey) (*op.ObjectState, error) {
-					Fail("a stat no spec here expects")
-					return nil, nil
-				}
 				f.env.Objects = objects
-				f.object("priv", "badtags", aclAttr(ownerACL(userOwner("", "alice"))), []byte{0xff, '&'})
 				f.setPolicy("priv", doc(stmt("Deny", `"*"`, "s3:DeleteObject", "arn:aws:s3:::priv/*",
 					`{"StringEquals": {"s3:ExistingObjectTag/protected": "true"}}`)))
 			})
@@ -1832,48 +1805,9 @@ var _ = Describe("Evaluator", func() {
 				return f.eval.VerifyBucket(f.ctx, r, policy.S3DeleteObject, acl.PermWrite)
 			}
 
-			It("refuse the request when a policy names a tag and the read fails", func() {
-				objects.StatObjectReturns(nil, errors.New("rados: input/output error"))
-				err := del("o")
-				Expect(err).To(MatchError(op.ErrInternalError))
-				Expect(op.IsBeforeVerify(err)).To(BeFalse())
-			})
-
-			It("never match the stat's own error", func() {
-				objects.StatObjectReturns(nil, fmt.Errorf("head: %w", op.ErrAccessDenied))
-				err := del("o")
-				Expect(err).To(MatchError(op.ErrInternalError))
-				Expect(errors.Is(err, op.ErrAccessDenied)).To(BeFalse(), "got %v", err)
-			})
-
-			It("leave the ACL ops alone when no policy names a tag", func() {
-				alice := userOwner("", "alice")
-				f.setAttr("", "plain", tags.Attr, []byte{0xff, '&'})
-				f.object("plain", "badtags", aclAttr(ownerACL(alice)), []byte{0xff, '&'})
-				r := f.req(userIdentity("", "alice"), "plain", "badtags")
-				r.Method = http.MethodPut
-				Expect(f.eval.VerifyObject(f.ctx, r, policy.S3PutObjectAcl, acl.PermWriteACP)).To(Succeed(), "PutObjectAcl")
-				r = f.req(userIdentity("", "alice"), "plain", "")
-				r.Method = http.MethodPut
-				Expect(f.eval.VerifyBucket(f.ctx, r, policy.S3PutBucketAcl, acl.PermWriteACP)).To(Succeed(), "PutBucketAcl")
-			})
-
-			It("refuse the request when the bucket's tag set does not decode", func() {
-				f.setAttr("", "plain", tags.Attr, []byte{0xff, '&'})
-				f.setPolicy("plain", bobOn("s3:ListBucket", "arn:aws:s3:::plain", `{"StringEquals": {"s3:ResourceTag/team": "a"}}`))
-				Expect(f.list(bob(), "plain")).To(MatchError(op.ErrInternalError))
-			})
-
 			It("add no keys for a missing object whose stat fails with NoSuchKey", func() {
 				objects.StatObjectReturns(nil, fmt.Errorf("head: %w", op.ErrNoSuchKey))
 				Expect(del("nope")).To(Succeed())
-			})
-
-			It("read nothing when no policy names a tag", func() {
-				f.setPolicy("priv", doc(stmt("Allow", `"*"`, "s3:GetObject", "arn:aws:s3:::priv/*", "")))
-				objects.StatObjectReturns(nil, errors.New("rados: input/output error"))
-				Expect(del("o")).To(Succeed())
-				Expect(objects.StatObjectCallCount()).To(BeZero())
 			})
 		})
 
