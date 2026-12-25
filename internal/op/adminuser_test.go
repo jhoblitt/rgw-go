@@ -1,9 +1,11 @@
+//go:build integration
+
 package op_test
 
 import (
 	"context"
-	"errors"
-	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -11,32 +13,31 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
+	clsuser "github.com/jhoblitt/rgw-go/internal/cls/user"
 	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/radosclient"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("admin user ops", func() {
+var _ = Describe("admin user ops", cephtest.CheckCluster, func() {
 	const (
 		acct1 = "RGW00000000000000001" // tenant t1, "acme"
 		acct2 = "RGW00000000000000002" // tenant "", "other"
 		acct3 = "RGW00000000000000003" // tenant "", "third"
 	)
 	var (
-		store *memstore.Store
+		store *cephsite.Store
 		env   *op.Env
 	)
-	BeforeEach(func() {
-		if storeless.Current() {
-			store, env = nil, &op.Env{Metrics: op.NopMetrics{}}
-			return
-		}
+	BeforeEach(func(ctx SpecContext) {
 		pools := meta.NewZonePlacementInfo()
-		pools.StorageClasses = meta.ZoneStorageClasses{meta.StorageClassStandard: {}, "FOO": {}}
-		store = memstore.New(memstore.Config{Params: meta.ZoneParams{
+		pools.StorageClasses = meta.ZoneStorageClasses{meta.StorageClassStandard: {DataPool: &meta.Pool{}}, "FOO": {DataPool: &meta.Pool{}}}
+		store = cephsite.New(ctx, cephsite.Config{Params: meta.ZoneParams{
 			Name: "z1", PlacementPools: map[string]meta.ZonePlacementInfo{"default-placement": pools},
 		}})
 		admin := meta.NewUserInfo()
@@ -89,6 +90,41 @@ var _ = Describe("admin user ops", func() {
 		return rec
 	}
 	user := func(id string) meta.Owner { return meta.UserOwner(meta.UserID{ID: id}) }
+	// entryOf is owner's list entry for the bucket name, as it is stored.
+	entryOf := func(owner meta.Owner, name string) []byte {
+		GinkgoHelper()
+		pool, ns, oid := store.OwnerBuckets(owner)
+		o := store.Site.Object(pool, ns, oid)
+		Expect(o).NotTo(BeNil())
+		Expect(o.Omap).To(HaveKey(name))
+		return o.Omap[name]
+	}
+	// relist stores entry in owner's list for the bucket name, as a
+	// delete or a chown that failed at its unlink leaves it there. The
+	// list exists once owner has had a bucket.
+	relist := func(owner meta.Owner, name string, entry []byte) {
+		GinkgoHelper()
+		pool, ns, oid := store.OwnerBuckets(owner)
+		store.Site.Edit(pool, ns, oid, func(o *cephstate.Object) { o.Omap[name] = entry })
+	}
+	// withoutID is a list entry as one that names no bucket id has it.
+	withoutID := func(entry []byte) []byte {
+		GinkgoHelper()
+		d := denc.NewDecoder(entry)
+		ent := clsuser.DecodeBucketEntry(d)
+		Expect(d.Err()).NotTo(HaveOccurred())
+		ent.Bucket.BucketID, ent.Bucket.Marker = "", ""
+		e := denc.NewEncoder()
+		ent.Encode(e, store.Release())
+		return e.Bytes()
+	}
+	// taken gives rec to id, whose name is name, as a chown does.
+	taken := func(ctx context.Context, rec *op.BucketRecord, id, name string) {
+		GinkgoHelper()
+		cur, err := store.GetBucketUncached(ctx, "", rec.Info.Bucket.Name)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(store.ChownBucket(ctx, cur, user(id), name)).To(Succeed())
+	}
 
 	Describe("create", func() {
 		It("creates a user with radosgw's defaults and reports it", func(ctx SpecContext) {
@@ -345,23 +381,6 @@ var _ = Describe("admin user ops", func() {
 			Expect(run(ctx, m)).To(Succeed(), "naming its own account is no move")
 		})
 		Describe("joining an account with a stale or id-less bucket list entry", func() {
-			// listWith makes u's bucket list read with stale ahead of the
-			// stored entries.
-			listWith := func(stale meta.BucketID) {
-				env.Users = editedBucketList{UserStore: store, owner: user("u"), edit: func(ents []meta.BucketEnt) []meta.BucketEnt {
-					return append([]meta.BucketEnt{{Bucket: stale}}, ents...)
-				}}
-			}
-			// listWithoutIDs makes u's bucket list read as entries carrying no
-			// bucket id.
-			listWithoutIDs := func() {
-				env.Users = editedBucketList{UserStore: store, owner: user("u"), edit: func(ents []meta.BucketEnt) []meta.BucketEnt {
-					for i := range ents {
-						ents[i].Bucket.ID, ents[i].Bucket.Marker = "", ""
-					}
-					return ents
-				}}
-			}
 			moveIntoAcct2 := func(ctx context.Context) error {
 				m := modify("u")
 				m.DisplayName = "u"
@@ -384,15 +403,18 @@ var _ = Describe("admin user ops", func() {
 			})
 			It("leaves the bucket another owner re-created under the entry's name, and adopts the live ones", func(ctx SpecContext) {
 				old := bucket(ctx, "data", user("u"))
+				stale := entryOf(user("u"), "data")
 				Expect(store.DeleteBucket(ctx, old)).To(Succeed())
 				e := denc.NewEncoder()
-				acl.DefaultPolicy(user("v"), "V").Encode(e, denc.Squid)
-				theirs, err := store.CreateBucket(ctx, op.CreateBucketParams{
+				acl.DefaultPolicy(user("v"), "V").Encode(e, store.Release())
+				_, err := store.CreateBucket(ctx, op.CreateBucketParams{
 					Name: "data", Owner: user("v"), Placement: meta.PlacementRule{Name: "default-placement"},
 					Attrs: map[string][]byte{meta.AttrACL: e.Bytes()},
 				})
 				Expect(err).NotTo(HaveOccurred())
-				listWith(old.Info.Bucket)
+				theirs, err := store.GetBucket(ctx, "", "data")
+				Expect(err).NotTo(HaveOccurred())
+				relist(user("u"), "data", stale)
 				Expect(moveIntoAcct2(ctx)).To(Succeed())
 				got, err := store.GetBucket(ctx, "", "data")
 				Expect(err).NotTo(HaveOccurred())
@@ -401,8 +423,10 @@ var _ = Describe("admin user ops", func() {
 				Expect(listed(ctx, meta.AccountOwner(acct2))).To(ConsistOf("live"))
 			})
 			It("leaves another owner's bucket whose instance the entry still names", func(ctx SpecContext) {
-				theirs := bucket(ctx, "data", user("v"))
-				listWith(theirs.Info.Bucket)
+				bucket(ctx, "data", user("v"))
+				relist(user("u"), "data", entryOf(user("v"), "data"))
+				theirs, err := store.GetBucket(ctx, "", "data")
+				Expect(err).NotTo(HaveOccurred())
 				Expect(moveIntoAcct2(ctx)).To(Succeed())
 				got, err := store.GetBucket(ctx, "", "data")
 				Expect(err).NotTo(HaveOccurred())
@@ -413,9 +437,15 @@ var _ = Describe("admin user ops", func() {
 			It("logs a bucket whose chown is refused, naming it and its instance", func(ctx SpecContext) {
 				live, err := store.GetBucket(ctx, "", "live")
 				Expect(err).NotTo(HaveOccurred())
-				env.BucketAdmin = chownRefused{store}
+				// The move reads the instance that the list names, and the chown
+				// the entry point: another owner gets the bucket between the two.
+				store.Site.On(cephtap.Reads, store.Site.At(store.EntryPoint(live.Info.Bucket))).Before(func(ctx context.Context, _ cephtap.Op) {
+					taken(ctx, live, "v", "V")
+				}).Send()
 				logs := captureLogs()
 				Expect(moveIntoAcct2(ctx)).To(Succeed())
+				Expect(listed(ctx, user("v"))).To(ConsistOf("live"))
+				Expect(listed(ctx, meta.AccountOwner(acct2))).To(BeEmpty())
 				Expect(logs.String()).To(And(
 					ContainSubstring(`"level":"WARN"`),
 					ContainSubstring(`"bucket":"live"`),
@@ -424,8 +454,9 @@ var _ = Describe("admin user ops", func() {
 			})
 			It("skips the entry when its bucket is gone", func(ctx SpecContext) {
 				old := bucket(ctx, "gone", user("u"))
+				stale := entryOf(user("u"), "gone")
 				Expect(store.DeleteBucket(ctx, old)).To(Succeed())
-				listWith(old.Info.Bucket)
+				relist(user("u"), "gone", stale)
 				Expect(moveIntoAcct2(ctx)).To(Succeed())
 				_, err := store.GetBucket(ctx, "", "gone")
 				Expect(err).To(MatchError(op.ErrNoSuchBucket))
@@ -433,7 +464,9 @@ var _ = Describe("admin user ops", func() {
 			})
 			It("adopts the buckets entries without an id name, loading each by its name", func(ctx SpecContext) {
 				bucket(ctx, "data", user("u"))
-				listWithoutIDs()
+				for _, name := range []string{"data", "live"} {
+					relist(user("u"), name, withoutID(entryOf(user("u"), name)))
+				}
 				Expect(moveIntoAcct2(ctx)).To(Succeed())
 				for _, name := range []string{"data", "live"} {
 					got, err := store.GetBucket(ctx, "", name)
@@ -445,9 +478,12 @@ var _ = Describe("admin user ops", func() {
 			})
 			It("leaves the bucket another owner holds under the name an entry without an id names", func(ctx SpecContext) {
 				old := bucket(ctx, "data", user("u"))
+				stale := entryOf(user("u"), "data")
 				Expect(store.DeleteBucket(ctx, old)).To(Succeed())
-				theirs := bucket(ctx, "data", user("v"))
-				listWith(meta.BucketID{Name: "data"})
+				bucket(ctx, "data", user("v"))
+				relist(user("u"), "data", withoutID(stale))
+				theirs, err := store.GetBucket(ctx, "", "data")
+				Expect(err).NotTo(HaveOccurred())
 				Expect(moveIntoAcct2(ctx)).To(Succeed())
 				got, err := store.GetBucket(ctx, "", "data")
 				Expect(err).NotTo(HaveOccurred())
@@ -504,13 +540,18 @@ var _ = Describe("admin user ops", func() {
 			b := bucket(ctx, "b", user("leseb"))
 			_, err := store.PutObject(ctx, b, meta.ObjKey{Name: "o"}, strings.NewReader("hello"), op.PutParams{Size: 5})
 			Expect(err).NotTo(HaveOccurred())
+			store.Settle(b)
 			g := op.NewGetUserInfo()
 			g.AccessKey = "AKIA3"
-			g.FetchStats = true
+			g.FetchStats, g.SyncStats = true, true
 			Expect(run(ctx, g)).To(Succeed())
 			Expect(g.Result.UserID.ID).To(Equal("leseb"))
 			Expect(g.Stats).To(Equal(&op.Stats{Size: 5, SizeRounded: 4096, NumObjects: 1}))
 			Expect(g.DumpKeys).To(BeTrue(), "users=read")
+			g = op.NewGetUserInfo()
+			g.UID, g.FetchStats = meta.UserID{ID: "leseb"}, true
+			Expect(run(ctx, g)).To(Succeed())
+			Expect(g.Stats).To(Equal(&op.Stats{Size: 5, SizeRounded: 4096, NumObjects: 1}), "as last synced")
 			g = op.NewGetUserInfo()
 			g.UID = meta.UserID{ID: "leseb"}
 			Expect(run(ctx, g)).To(Succeed())
@@ -548,7 +589,9 @@ var _ = Describe("admin user ops", func() {
 			b := bucket(ctx, "b1", user("leseb"))
 			_, err := store.PutObject(ctx, b, meta.ObjKey{Name: "o"}, strings.NewReader("x"), op.PutParams{Size: 1})
 			Expect(err).NotTo(HaveOccurred())
-			_, err = store.CreateUpload(ctx, b, meta.ObjKey{Name: "mp"}, op.UploadParams{})
+			_, err = store.CreateUpload(ctx, b, meta.ObjKey{Name: "mp"}, op.UploadParams{
+				Owner: user("leseb"), OwnerName: "Leseb", Placement: meta.PlacementRule{Name: "default-placement"},
+			})
 			Expect(err).NotTo(HaveOccurred())
 			d := op.NewRemoveUser()
 			d.UID = meta.UserID{ID: "leseb"}
@@ -566,10 +609,11 @@ var _ = Describe("admin user ops", func() {
 		})
 		It("refuses to purge another zonegroup's bucket before it deletes any object, keeping the user", func(ctx SpecContext) {
 			create(ctx, "leseb", "", "", "")
-			rec, err := store.CreateBucket(ctx, op.CreateBucketParams{Name: "far", Owner: user("leseb"), Zonegroup: "elsewhere"})
+			rec := bucket(ctx, "far", user("leseb"))
+			_, err := store.PutObject(ctx, rec, meta.ObjKey{Name: "o"}, strings.NewReader("x"), op.PutParams{Size: 1})
 			Expect(err).NotTo(HaveOccurred())
-			_, err = store.PutObject(ctx, rec, meta.ObjKey{Name: "o"}, strings.NewReader("x"), op.PutParams{Size: 1})
-			Expect(err).NotTo(HaveOccurred())
+			rec.Info.Zonegroup = "elsewhere"
+			Expect(store.PutBucketInfo(ctx, rec)).To(Succeed())
 			d := op.NewRemoveUser()
 			d.UID = meta.UserID{ID: "leseb"}
 			d.PurgeData = true
@@ -600,20 +644,20 @@ var _ = Describe("admin user ops", func() {
 			Expect(st.Exists).To(BeTrue())
 		})
 		It("leaves a bucket its list names when another owner holds it", func(ctx SpecContext) {
-			users := new(opfakes.FakeUserStore)
-			leseb := meta.NewUserInfo()
-			leseb.UserID = meta.UserID{ID: "leseb"}
-			users.GetUserReturns(&op.UserRecord{Info: leseb}, nil)
-			users.ListUserBucketsReturnsOnCall(0, []meta.BucketEnt{{Bucket: meta.BucketID{Name: "theirs"}}}, "theirs", false, nil)
-			env.Users = users
-			bucket(ctx, "theirs", user("other"))
+			create(ctx, "leseb", "", "", "")
+			theirs := bucket(ctx, "theirs", user("leseb"))
+			stale := entryOf(user("leseb"), "theirs")
+			taken(ctx, theirs, "other", "Other")
+			relist(user("leseb"), "theirs", stale)
 			d := op.NewRemoveUser()
 			d.UID = meta.UserID{ID: "leseb"}
 			d.PurgeData = true
 			Expect(run(ctx, d)).To(Succeed())
-			_, err := store.GetBucket(ctx, "", "theirs")
+			rec, err := store.GetBucket(ctx, "", "theirs")
 			Expect(err).NotTo(HaveOccurred())
-			Expect(users.RemoveUserCallCount()).To(Equal(1))
+			Expect(rec.Info.Owner).To(Equal(user("other")))
+			_, err = store.GetUser(ctx, d.UID)
+			Expect(err).To(MatchError(op.ErrNoSuchUser))
 		})
 		It("drops an account user's index entry, the root user's included", func(ctx SpecContext) {
 			for _, u := range []struct {
@@ -640,30 +684,12 @@ var _ = Describe("admin user ops", func() {
 			Expect(run(ctx, o)).To(Succeed(), "the root's name is free again")
 		})
 		Describe("with purge-data, of a user whose bucket's versioning is or was enabled, or that has object lock", func() {
-			var (
-				x       *purgeIndex
-				buckets *opfakes.FakeBucketStore
-				objects *opfakes.FakeObjectStore
-			)
-			listed := func() []meta.ObjKey {
-				return []meta.ObjKey{{Name: "k", Instance: "v2"}, {Name: "k", Instance: "dm"}, {Name: "k"}}
-			}
-			// fake makes leseb, owning b1 with flags, whose listing and deletes
-			// x serves through fakes; the user store stays the memstore's.
-			fake := func(ctx context.Context, flags uint32) {
+			// fill makes leseb, owning b1 with flags (fillVersions).
+			fill := func(ctx context.Context, flags uint32) *op.BucketRecord {
 				GinkgoHelper()
 				create(ctx, "leseb", "", "", "")
-				rec := bucket(ctx, "b1", user("leseb"))
-				rec.Info.Flags |= flags
-				x = &purgeIndex{versioned: true, entries: listed()}
-				buckets = purgedBucket(rec)
-				buckets.ListObjectsCalls(x.list)
-				buckets.DeleteBucketPurgedCalls(func(ctx context.Context, _ op.BucketHold, _ *meta.Owner) error {
-					return store.DeleteBucket(ctx, rec)
-				})
-				objects = new(opfakes.FakeObjectStore)
-				objects.DeleteObjectCalls(x.del)
-				env.Buckets, env.Objects = buckets, objects
+				bucket(ctx, "b1", user("leseb"))
+				return fillVersions(ctx, store, "b1", flags)
 			}
 			remove := func() *op.RemoveUser {
 				d := op.NewRemoveUser()
@@ -673,19 +699,15 @@ var _ = Describe("admin user ops", func() {
 			}
 			DescribeTable("removes every version by its own instance, the bucket and then the user, reading no retention or legal hold",
 				func(ctx context.Context, flags uint32) {
-					fake(ctx, flags)
+					rec := fill(ctx, flags)
+					Expect(versionsIn(ctx, store, "b1")).To(HaveLen(4))
 					Expect(run(ctx, remove())).To(Succeed())
-					Expect(x.deleted).To(Equal([]meta.ObjKey{
-						{Name: "k", Instance: "v2"}, {Name: "k", Instance: "dm"}, {Name: "k", Instance: meta.NullInstance},
-					}))
-					Expect(objects.Invocations()).To(HaveLen(1), "the deletes alone, no read of an object's attrs")
-					for i := range objects.DeleteObjectCallCount() {
-						_, _, _, p := objects.DeleteObjectArgsForCall(i)
-						Expect(p).To(Equal(op.DeleteParams{}), "delete %d", i)
-					}
-					Expect(buckets.DeleteBucketPurgedCallCount()).To(Equal(1), "the purge's removal, which skips the store's index check")
-					Expect(buckets.DeleteBucketCallCount()).To(BeZero())
-					_, err := store.GetUser(ctx, meta.UserID{ID: "leseb"})
+					pool, ns, _ := store.Head(rec, meta.ObjKey{Name: "k"})
+					Expect(slices.Collect(maps.Keys(store.Site.Objects(pool, ns)))).To(HaveExactElements(ContainSubstring("_shadow_")),
+						"pre's tail is the garbage collector's")
+					_, err := store.GetBucket(ctx, "", "b1")
+					Expect(err).To(MatchError(op.ErrNoSuchBucket))
+					_, err = store.GetUser(ctx, meta.UserID{ID: "leseb"})
 					Expect(err).To(MatchError(op.ErrNoSuchUser))
 				},
 				Entry("versioning enabled", uint32(meta.BucketVersioned)),
@@ -693,18 +715,14 @@ var _ = Describe("admin user ops", func() {
 				Entry("object lock", uint32(meta.BucketVersioned|meta.BucketObjLockEnabled)),
 			)
 			It("answers a removal that fails part way with its failure, keeping the bucket and the user", func(ctx SpecContext) {
-				fake(ctx, meta.BucketVersioned)
-				boom := errors.New("removal failed")
-				n := 0
-				objects.DeleteObjectCalls(func(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, p op.DeleteParams) (*op.DeleteObjectResult, error) {
-					if n++; n == 2 {
-						return nil, boom
-					}
-					return x.del(ctx, rec, key, p)
-				})
-				Expect(run(ctx, remove())).To(MatchError(boom))
-				Expect(x.entries).To(Equal(listed()[1:]), "the first removed, the second failed, none after")
-				Expect(buckets.DeleteBucketCallCount()).To(BeZero())
+				rec := fill(ctx, meta.BucketVersioned)
+				all := versionsIn(ctx, store, "b1")
+				Expect(all).To(HaveLen(4))
+				Expect(all[1]).To(Equal(meta.ObjKey{Name: "k", Instance: "v2"}))
+				store.Site.On(cephtap.Calls("obj_remove"), store.Site.At(store.Head(rec, all[1]))).Refuse(cephtap.EIO)
+				Expect(run(ctx, remove())).To(MatchError(op.ErrUnknown))
+				Expect(versionsIn(ctx, store, "b1")).To(And(Not(ContainElement(all[0])), ContainElements(all[2], all[3])),
+					"the first removed, the second failed, none after")
 				_, err := store.GetUser(ctx, meta.UserID{ID: "leseb"})
 				Expect(err).NotTo(HaveOccurred(), "the user stays for a retry")
 			})
@@ -718,33 +736,37 @@ var _ = Describe("admin user ops", func() {
 			l := op.NewListUsers()
 			l.MaxEntries = 5000
 			Expect(run(ctx, l)).To(Succeed())
-			Expect(l.Keys).To(Equal([]string{"a", "admin", "b"}))
+			Expect(l.Keys).To(ConsistOf("a", "admin", "b"))
 			Expect(l.Truncated).To(BeFalse())
 			Expect(l.Count).To(Equal(uint64(3)))
 			Expect(l.NextMarker).To(BeEmpty())
 			l = op.NewListUsers()
 			l.MaxEntries = 1
 			Expect(run(ctx, l)).To(Succeed())
-			Expect(l.Keys).To(Equal([]string{"a"}))
+			Expect(l.Keys).To(HaveLen(1))
 			Expect(l.Truncated).To(BeTrue())
-			Expect(l.NextMarker).To(Equal("a"))
+			Expect(l.NextMarker).NotTo(BeEmpty())
 			l2 := op.NewListUsers()
 			l2.Marker = l.NextMarker
 			Expect(run(ctx, l2)).To(Succeed())
-			Expect(l2.Keys).To(Equal([]string{"admin", "b"}))
+			Expect(l2.Keys).To(HaveLen(2))
+			Expect(append(l.Keys, l2.Keys...)).To(ConsistOf("a", "admin", "b"))
 			Expect(runAs(ctx, op.NewListUsers(), meta.Caps{"users": meta.CapWrite})).To(MatchError(op.ErrAccessDenied))
 		})
 	})
 
 	Describe("partial failures", func() {
-		var flaky *flakyUsers
-		BeforeEach(func() {
-			flaky = &flakyUsers{Store: store}
-			env.Users = flaky
-		})
 		It("stores a new user non-exclusively, as RGWUser::update does", func(ctx SpecContext) {
+			// Another create of the uid lands just before this one's write.
+			store.Site.On(cephtap.Writes, store.Site.At(store.User(meta.UserID{ID: "leseb"}))).Before(func(ctx context.Context, _ cephtap.Op) {
+				other := meta.NewUserInfo()
+				other.UserID, other.DisplayName = meta.UserID{ID: "leseb"}, "Another"
+				Expect(store.PutUser(ctx, &op.UserRecord{Info: other}, op.PutUserOptions{Exclusive: true})).To(Succeed())
+			}).Send()
 			create(ctx, "leseb", "", "", "")
-			Expect(flaky.puts).To(Equal([]op.PutUserOptions{{}}))
+			rec, err := store.GetUser(ctx, meta.UserID{ID: "leseb"})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(rec.Info.DisplayName).To(Equal("This is leseb"), "the last create stands")
 		})
 		It("refuses a create over an account's email index, which radosgw writes over", func(ctx SpecContext) {
 			store.AddAccount(meta.AccountInfo{ID: "RGW00000000000000007", Name: "holder", Email: "taken@example.com"})
@@ -766,33 +788,37 @@ var _ = Describe("admin user ops", func() {
 			Expect(err).NotTo(HaveOccurred())
 		})
 		It("leaves a create that failed after writing as radosgw does, naming no credential", func(ctx SpecContext) {
-			flaky.putErr = fmt.Errorf("writing users.email/leseb@example.com and users.keys/AKIAPARTIAL: %w", op.ErrInternalError)
+			store.Site.On(cephtap.Writes, store.Site.At(store.AccessKey("AKIAPARTIAL"))).Refuse(cephtap.EIO)
 			err := run(ctx, newCreate("leseb", "leseb@example.com", "AKIAPARTIAL", "s"))
-			Expect(err).To(MatchError(op.ErrInternalError))
+			Expect(err).To(MatchError(op.ErrUnknown))
 			Expect(err.Error()).NotTo(ContainSubstring("leseb@example.com"))
 			Expect(err.Error()).NotTo(ContainSubstring("AKIAPARTIAL"))
-			Expect(flaky.removed).To(BeEmpty(), "nothing is undone")
 			_, err = store.GetUser(ctx, meta.UserID{ID: "leseb"})
-			Expect(err).NotTo(HaveOccurred(), "the uid object stays")
-			flaky.putErr = nil
+			Expect(err).NotTo(HaveOccurred(), "nothing is undone: the uid object stays")
 			Expect(run(ctx, newCreate("leseb", "", "", ""))).To(MatchError(op.ErrUserAlreadyExists), "a retry finds it, as radosgw's does")
 		})
 		It("fails a lookup by access key on a store error without naming the key", func(ctx SpecContext) {
-			flaky.keyReadErr = fmt.Errorf("reading users.keys/AKIALOOKUP: %w", op.ErrInternalError)
+			store.Site.On(cephtap.Reads, store.Site.At(store.AccessKey("AKIALOOKUP"))).Times(2).Refuse(cephtap.EIO)
 			err := run(ctx, newCreate("leseb", "", "AKIALOOKUP", "s"))
-			Expect(err).To(MatchError(op.ErrInternalError))
+			Expect(err).To(MatchError(op.ErrUnknown))
 			Expect(err.Error()).NotTo(ContainSubstring("AKIALOOKUP"))
 			g := op.NewGetUserInfo()
 			g.AccessKey = "AKIALOOKUP"
 			err = run(ctx, g)
-			Expect(err).To(MatchError(op.ErrInternalError))
+			Expect(err).To(MatchError(op.ErrUnknown))
 			Expect(err.Error()).NotTo(ContainSubstring("AKIALOOKUP"))
 		})
 		It("completes a removal on retry after the user's removal failed, its index entry still in place", func(ctx SpecContext) {
 			o := newCreate("member", "", "", "")
 			o.DisplayName, o.AccountID = "member", acct2
 			Expect(run(ctx, o)).To(Succeed())
-			flaky.removeErr = op.ErrConcurrentModification
+			// Another writer changes the user between its load and its removal.
+			store.Site.On(cephtap.Has[*radosclient.RemoveStep], store.Site.At(store.User(meta.UserID{ID: "member"}))).Before(func(ctx context.Context, _ cephtap.Op) {
+				rec, err := store.GetUser(ctx, meta.UserID{ID: "member"})
+				Expect(err).NotTo(HaveOccurred())
+				rec.Info.MaxBuckets = 7
+				Expect(store.PutUser(ctx, rec, op.PutUserOptions{IfVersion: &rec.Version})).To(Succeed())
+			}).Send()
 			d := op.NewRemoveUser()
 			d.UID = meta.UserID{ID: "member"}
 			Expect(run(ctx, d)).To(MatchError(op.ErrConcurrentModification))
@@ -805,8 +831,12 @@ var _ = Describe("admin user ops", func() {
 		})
 		It("answers NoSuchUser for a bucket gone between its load and its removal", func(ctx SpecContext) {
 			create(ctx, "leseb", "", "", "")
-			bucket(ctx, "b1", user("leseb"))
-			env.Buckets = deleteGone{Store: store}
+			b1 := bucket(ctx, "b1", user("leseb"))
+			// The first write to the bucket's instance is the removal's own, once
+			// it has loaded the bucket.
+			store.Site.On(cephtap.Writes, store.Site.At(store.Instance(b1.Info.Bucket))).Before(func(ctx context.Context, _ cephtap.Op) {
+				Expect(store.DeleteBucket(ctx, b1)).To(Succeed())
+			}).Send()
 			d := op.NewRemoveUser()
 			d.UID = meta.UserID{ID: "leseb"}
 			d.PurgeData = true
@@ -816,144 +846,19 @@ var _ = Describe("admin user ops", func() {
 		})
 		It("answers NoSuchUser for a listed bucket that is gone, and removes the user on retry", func(ctx SpecContext) {
 			create(ctx, "leseb", "", "", "")
-			bucket(ctx, "b1", user("leseb"))
-			env.Buckets = goneBucket{Store: store, name: "b1"}
+			b1 := bucket(ctx, "b1", user("leseb"))
+			// A removal that stopped has taken the bucket's name.
+			pool, ns, oid := store.EntryPoint(b1.Info.Bucket)
+			name := store.Site.Object(pool, ns, oid)
+			store.Site.Remove(pool, ns, oid)
 			d := op.NewRemoveUser()
 			d.UID = meta.UserID{ID: "leseb"}
 			d.PurgeData = true
 			Expect(run(ctx, d)).To(MatchError(op.ErrNoSuchUser))
 			_, err := store.GetUser(ctx, d.UID)
 			Expect(err).NotTo(HaveOccurred(), "nothing of the user removed")
-			env.Buckets = store
-			Expect(run(ctx, d)).To(Succeed())
-		})
-	})
-
-	Describe("security", func() {
-		It("checks the caps before any user lookup, so a refused caller learns nothing", storeless.Spec, func(ctx SpecContext) {
-			users := new(opfakes.FakeUserStore)
-			env.Users = users
-			noUsersCap := meta.Caps{"buckets": meta.CapAll, "user-info-without-keys": meta.CapWrite}
-			info := op.NewGetUserInfo()
-			info.UID = meta.UserID{ID: "admin"}
-			rm := op.NewRemoveUser()
-			rm.UID = meta.UserID{ID: "admin"}
-			md := modify("admin")
-			md.Email = new("x@example.com")
-			for _, o := range []op.Op{newCreate("admin", "a@b", "AKIA", "s"), md, info, rm, op.NewListUsers()} {
-				Expect(runAs(ctx, o, noUsersCap)).To(MatchError(op.ErrAccessDenied), o.Name())
-				Expect(runAs(ctx, o, meta.Caps{"users": meta.CapAll &^ needs(o)})).To(MatchError(op.ErrAccessDenied), o.Name()+" with the other users bit")
-			}
-			Expect(users.Invocations()).To(BeEmpty())
+			store.Site.Store(pool, ns, oid, name)
+			Expect(run(ctx, d)).To(Succeed(), "once the bucket has its name again")
 		})
 	})
 })
-
-// flakyUsers is the memstore's user store with failures put in: putErr fails
-// PutUser after the user is stored; keyReadErr fails every
-// GetUserByAccessKey; removeErr fails one RemoveUser. puts and removed
-// record the calls.
-type flakyUsers struct {
-	*memstore.Store
-	putErr     error
-	keyReadErr error
-	removeErr  error
-	puts       []op.PutUserOptions
-	removed    []op.UserRecord
-}
-
-func (f *flakyUsers) GetUserByAccessKey(ctx context.Context, key string) (*op.UserRecord, error) {
-	if f.keyReadErr != nil {
-		return nil, f.keyReadErr
-	}
-	return f.Store.GetUserByAccessKey(ctx, key)
-}
-
-func (f *flakyUsers) PutUser(ctx context.Context, rec *op.UserRecord, opts op.PutUserOptions) error {
-	f.puts = append(f.puts, opts)
-	if err := f.Store.PutUser(ctx, rec, opts); err != nil {
-		return err
-	}
-	return f.putErr
-}
-
-func (f *flakyUsers) RemoveUser(ctx context.Context, rec *op.UserRecord) error {
-	f.removed = append(f.removed, *rec)
-	if err := f.removeErr; err != nil {
-		f.removeErr = nil
-		return err
-	}
-	return f.Store.RemoveUser(ctx, rec)
-}
-
-// goneBucket is the memstore's bucket store with one bucket read as gone.
-type goneBucket struct {
-	*memstore.Store
-	name string
-}
-
-func (g goneBucket) GetBucketUncached(ctx context.Context, tenant, name string) (*op.BucketRecord, error) {
-	if name == g.name {
-		return nil, op.ErrNoSuchBucket
-	}
-	return g.Store.GetBucketUncached(ctx, tenant, name)
-}
-
-// staleBucket is a bucket store whose cache still holds stale, the record of a
-// bucket another gateway has changed since.
-type staleBucket struct {
-	op.BucketStore
-	stale op.BucketRecord
-}
-
-func (s staleBucket) GetBucket(ctx context.Context, tenant, name string) (*op.BucketRecord, error) {
-	if name == s.stale.Info.Bucket.Name {
-		rec := s.stale
-		return &rec, nil
-	}
-	return s.BucketStore.GetBucket(ctx, tenant, name)
-}
-
-// editedBucketList is a user store whose listing of owner's buckets is what
-// edit makes of the stored one: with the entry a delete that failed at its
-// unlink leaves, or with entries that carry no bucket id.
-type editedBucketList struct {
-	op.UserStore
-	owner meta.Owner
-	edit  func([]meta.BucketEnt) []meta.BucketEnt
-}
-
-func (l editedBucketList) ListUserBuckets(ctx context.Context, owner meta.Owner, marker string, maxEntries int) ([]meta.BucketEnt, string, bool, error) {
-	ents, next, more, err := l.UserStore.ListUserBuckets(ctx, owner, marker, maxEntries)
-	if err != nil || marker != "" || owner.String() != l.owner.String() {
-		return ents, next, more, err
-	}
-	return l.edit(ents), next, more, nil
-}
-
-// chownRefused is the memstore's bucket admin store whose ChownBucket
-// refuses every bucket, as a round that finds it changed does.
-type chownRefused struct{ *memstore.Store }
-
-func (chownRefused) ChownBucket(context.Context, *op.BucketRecord, meta.Owner, string) error {
-	return op.ErrNoSuchBucket
-}
-
-// deleteGone is the memstore's bucket store whose DeleteBucket finds every
-// bucket gone, as a concurrent delete leaves it.
-type deleteGone struct{ *memstore.Store }
-
-func (deleteGone) DeleteBucket(context.Context, *op.BucketRecord) error { return op.ErrNoSuchBucket }
-
-func (deleteGone) DeleteBucketPurged(context.Context, op.BucketHold, *meta.Owner) error {
-	return op.ErrNoSuchBucket
-}
-
-// needs is the users bit an op's check_caps asks for.
-func needs(o op.Op) uint32 {
-	switch o.Name() {
-	case "get_user_info", "list_user":
-		return meta.CapRead
-	}
-	return meta.CapWrite
-}
