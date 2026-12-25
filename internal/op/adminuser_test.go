@@ -4,6 +4,7 @@ package op_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -82,6 +83,11 @@ var _ = Describe("admin user ops", cephtest.CheckCluster, func() {
 	modify := func(uid string) *op.ModifyUser {
 		m := op.NewModifyUser()
 		m.UID = meta.UserID{ID: uid}
+		return m
+	}
+	renamed := func(uid string) *op.ModifyUser {
+		m := modify(uid)
+		m.DisplayName = "renamed"
 		return m
 	}
 	bucket := func(ctx context.Context, name string, owner meta.Owner) *op.BucketRecord {
@@ -953,6 +959,43 @@ var _ = Describe("admin user ops", cephtest.CheckCluster, func() {
 	})
 
 	Describe("security", func() {
+		// The error that the driver answers with holds the RADOS error, which names
+		// the object that failed: an access key or an email, for some.
+		DescribeTable("drops the store's own error from the answer to a request the cluster refuses",
+			func(ctx SpecContext, refused func() []cephtap.Match, request func() op.Op) {
+				for id, account := range map[string]string{"leseb": "", "member": acct2} {
+					u := meta.NewUserInfo()
+					u.UserID, u.DisplayName, u.AccountID = meta.UserID{ID: id}, id, account
+					store.AddUser(u)
+				}
+				store.Site.On(refused()...).Every().Refuse(cephtap.EIO)
+				err := runAs(ctx, request(), meta.Caps{"users": meta.CapAll, "accounts": meta.CapAll, "account": meta.CapAll})
+				Expect(err).To(MatchError(op.ErrUnknown))
+				raw, kept := errors.AsType[*radosclient.Error](err)
+				Expect(kept).To(BeFalse(), "the store's own error: %v", raw)
+			},
+			Entry("the write of a user", func() []cephtap.Match {
+				return []cephtap.Match{cephtap.Writes, store.Site.At(store.User(meta.UserID{ID: "new"}))}
+			}, func() op.Op { return newCreate("new", "", "", "") }),
+			Entry("a new key's lookup", func() []cephtap.Match {
+				return []cephtap.Match{cephtap.Reads, store.Site.At(store.AccessKey("AKIASECRETHOLDER"))}
+			}, func() op.Op { return newCreate("new", "", "AKIASECRETHOLDER", "s") }),
+			Entry("the list of an account's users", func() []cephtap.Match {
+				return []cephtap.Match{cephtap.Reads, store.Site.At(store.AccountUsers(acct2))}
+			}, func() op.Op { return renamed("member") }),
+			Entry("an addition to an account's users", func() []cephtap.Match {
+				return []cephtap.Match{cephtap.Writes, store.Site.At(store.AccountUsers(acct2))}
+			}, func() op.Op { return renamed("member") }),
+			Entry("the read of an account", func() []cephtap.Match {
+				return []cephtap.Match{cephtap.Reads, store.Site.At(store.Account(acct2))}
+			}, func() op.Op { return &op.GetAccountInfo{Params: op.AccountParams{ID: acct2}} }),
+			Entry("the removal of an account", func() []cephtap.Match {
+				return []cephtap.Match{cephtap.Writes, store.Site.At(store.Account(acct3))}
+			}, func() op.Op { return &op.RemoveAccount{Params: op.AccountParams{ID: acct3}} }),
+			Entry("the removal of a user", func() []cephtap.Match {
+				return []cephtap.Match{cephtap.Writes, store.Site.At(store.User(meta.UserID{ID: "leseb"}))}
+			}, func() op.Op { return removeUser("leseb") }),
+		)
 		It("checks the caps before any user lookup, so a refused caller learns nothing", func(ctx SpecContext) {
 			asked := store.Site.Record()
 			noUsersCap := meta.Caps{"buckets": meta.CapAll, "user-info-without-keys": meta.CapWrite}

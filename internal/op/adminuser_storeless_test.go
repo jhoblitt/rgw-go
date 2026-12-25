@@ -42,8 +42,8 @@ var _ = Describe("admin user ops", func() {
 		return m
 	}
 	Describe("security", func() {
-		// The driver takes keys and emails out of its own errors, so a spec on a
-		// cluster cannot see one of them get past the mask.
+		// The driver takes keys and emails out of its errors' text, so a cluster
+		// shows a lost mask by the chain alone (adminuser_test.go).
 		DescribeTable("masks a user store's error, which can name an access key or an email, down to its S3 error", storeless.Spec,
 			func(cause, want error) {
 				failed := fmt.Errorf("writing users.keys/AKIASECRETHOLDER of users.email/secret.person@acme.example: %w", cause)
@@ -59,8 +59,8 @@ var _ = Describe("admin user ops", func() {
 			Entry("one that wraps none", errors.New("rados: input/output error"), op.ErrInternalError),
 			Entry("one of a context that ended", context.DeadlineExceeded, op.ErrRequestTimedOut),
 		)
-		// On a cluster the driver's own guard hides a route that lost the mask, so
-		// these fakes fail as a store without that guard would.
+		// The driver's own guard keeps the text clean of a route that lost the mask,
+		// so these fakes fail as a store without that guard would.
 		DescribeTable("masks a user or account store's error on every route that can answer one",
 			func(ctx SpecContext, route func(ctx context.Context, s *failingStores) error) {
 				failed := errors.New("users.keys/AKIASECRETHOLDER of users.email/secret.person@acme.example: input/output error")
