@@ -10,18 +10,13 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
 )
 
 var _ = Describe("the driver", func() {
-	Describe("Open", func() {
-		It("refuses a cluster below the Squid floor", func(ctx SpecContext) {
-			cluster := fakerados.New()
-			cluster.SetRequiredOSDRelease("reef")
-			_, err := driver.Open(ctx, cluster, conf(map[string]string{"rgw_realm": "ceph-objectstore", "rgw_zonegroup": "ceph-objectstore", "rgw_zone": "ceph-objectstore"}), driver.Options{})
-			Expect(err).To(MatchError(radosclient.ErrReleaseTooOld))
-			Expect(err).To(MatchError(ContainSubstring(`"reef"`)))
-		})
+	It("serves no cluster below the Squid floor", func(ctx SpecContext) {
+		_, err := driver.ServedReleaseForTest(ctx, "reef")
+		Expect(err).To(MatchError(radosclient.ErrReleaseTooOld))
+		Expect(err).To(MatchError(ContainSubstring(`"reef"`)))
 	})
 
 	Context("once open", func() {

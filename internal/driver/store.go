@@ -238,6 +238,12 @@ func detectRelease(ctx context.Context, cluster radosclient.Cluster, override *d
 	if err != nil {
 		return 0, fmt.Errorf("reading the required osd release: %w", err)
 	}
+	return servedRelease(ctx, name)
+}
+
+// servedRelease is the release of a cluster that requires name of its OSDs, or
+// [radosclient.ErrReleaseTooOld].
+func servedRelease(ctx context.Context, name string) (denc.Release, error) {
 	r, ok := denc.ClusterRelease(ctx, name)
 	if !ok {
 		return 0, fmt.Errorf("required osd release %q: %w", name, radosclient.ErrReleaseTooOld)
