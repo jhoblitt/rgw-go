@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -9,6 +11,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // This pins docs/differences.md, "A purging bucket removal checks the index
@@ -16,13 +19,12 @@ import (
 // not the listing's check, so an object written after the purge listed the
 // bucket fails the removal with BucketNotEmpty, where radosgw removes the
 // bucket over it.
-var _ = Describe("the removal a purge ends with", func() {
+var _ = Describe("the removal a purge ends with", cephtest.CheckCluster, func() {
 	It("refuses a bucket whose listing shows an object, keeping the bucket", func(ctx SpecContext) {
 		const indexPool = "ceph-objectstore.rgw.buckets.index"
-		c := newIndexCluster()
-		s, err := driver.Open(ctx, c, conf(nil), driver.Options{})
+		c := newIndexSite(ctx)
+		s, err := openOn(ctx, c, nil, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(s.Close)
 		rec, err := s.CreateBucket(ctx, op.CreateBucketParams{
 			Name: "plain", Owner: aliceOwner, Zonegroup: "zg-ceph-objectstore",
 			Placement: meta.PlacementRule{Name: "default-placement"},

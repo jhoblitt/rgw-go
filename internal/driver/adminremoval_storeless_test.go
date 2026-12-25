@@ -117,19 +117,6 @@ func (f *removalFixture) record(ctx context.Context, st *driver.Store) *op.Bucke
 	return rec
 }
 
-func (f *removalFixture) put(ctx context.Context, st *driver.Store, name string) meta.ObjKey {
-	GinkgoHelper()
-	rec := f.record(ctx, st)
-	key := meta.ObjKey{Name: name}
-	if rec.Info.VersioningEnabled() {
-		key.Instance = meta.NewInstance()
-	}
-	_, err := st.PutObject(ctx, rec, key, strings.NewReader("v"), op.PutParams{Attrs: attrsWithACL(aliceOwner), Size: 1})
-	Expect(err).NotTo(HaveOccurred())
-	settle(st)
-	return key
-}
-
 func (f *removalFixture) run(ctx context.Context, env *op.Env, o op.Op) error {
 	admin := meta.NewUserInfo()
 	admin.UserID = meta.UserID{ID: "admin"}
@@ -145,41 +132,6 @@ func (f *removalFixture) removeUser(ctx context.Context, uid string) error {
 	return f.run(ctx, f.s.Env(), o)
 }
 
-// removeBucket is DELETE /admin/bucket of b through s, with purge-objects or
-// bypass-gc.
-func (f *removalFixture) removeBucket(ctx context.Context, bypass bool) error {
-	o := op.NewRemoveBucketAdmin()
-	o.Bucket, o.PurgeObjects, o.BypassGC = "b", !bypass, bypass
-	return f.run(ctx, f.s.Env(), o)
-}
-
-// listed is every version b lists.
-func (f *removalFixture) listed(ctx context.Context) []meta.ObjKey {
-	GinkgoHelper()
-	settle(f.s)
-	settle(f.other)
-	res, err := f.other.ListObjects(ctx, f.record(ctx, f.other), op.ListObjectsParams{ListVersions: true, MaxKeys: 10000})
-	Expect(err).NotTo(HaveOccurred())
-	keys := []meta.ObjKey{}
-	for i := range res.Entries {
-		keys = append(keys, res.Entries[i].Key)
-	}
-	return keys
-}
-
-// data is the data pool's objects of the bucket rec.
-func (f *removalFixture) data(rec *op.BucketRecord) []string {
-	settle(f.s)
-	settle(f.other)
-	oids := []string{}
-	for oid := range maps.Keys(f.c.Objects(testDataPool, "")) {
-		if strings.HasPrefix(oid, rec.Info.Bucket.Marker+"_") {
-			oids = append(oids, oid)
-		}
-	}
-	return oids
-}
-
 // indexObjects is the index shards left of the bucket rec.
 func (f *removalFixture) indexObjects(rec *op.BucketRecord) []string {
 	oids := []string{}
@@ -189,15 +141,6 @@ func (f *removalFixture) indexObjects(rec *op.BucketRecord) []string {
 		}
 	}
 	return oids
-}
-
-// gone checks that nothing of the bucket rec is left but its garbage.
-func (f *removalFixture) gone(ctx context.Context, rec *op.BucketRecord) {
-	GinkgoHelper()
-	Expect(f.data(rec)).To(BeEmpty(), "no data")
-	Expect(f.indexObjects(rec)).To(BeEmpty(), "no index")
-	Expect(f.c.Object(rookMetaPool, rookRoot, "b")).To(BeNil(), "no entry point")
-	Expect(f.c.Object(rookMetaPool, rookRoot, rec.Info.Bucket.InstanceOID())).To(BeNil(), "no instance")
 }
 
 // owners is who holds b: the instance's owner, the entry point's, and the
