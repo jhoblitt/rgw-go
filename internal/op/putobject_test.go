@@ -1,13 +1,11 @@
 package op_test
 
 import (
-	"bytes"
 	"context"
 	"crypto/md5" //nolint:gosec // a Content-MD5 is an MD5
 	"errors"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"syscall"
 
@@ -15,9 +13,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
-	"github.com/jhoblitt/rgw-go/internal/cephconf"
 	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
@@ -28,92 +24,6 @@ import (
 
 // writeReqID is the transaction id of the write specs' requests.
 const writeReqID = "tx00000000000000000001-0066f5a0c3-1234-default"
-
-// writeFixture is the memstore the object write specs run on: alice's
-// bucket "plain", whose ACL names her "Alice", holding "small", 1024 bytes
-// under the same ACL, and bob, who owns nothing. A storeless spec's has the
-// users alone.
-type writeFixture struct {
-	store    *memstore.Store
-	env      *op.Env
-	conf     cephconf.MapGetter
-	alice    op.Identity
-	bob      op.Identity
-	rec      *op.BucketRecord
-	aliceACL []byte
-}
-
-func newWriteFixture(ctx context.Context, release denc.Release) *writeFixture {
-	GinkgoHelper()
-	f := &writeFixture{conf: cephconf.MapGetter{
-		"rgw_max_put_size": "5368709120", "rgw_max_put_param_size": "1048576",
-		"rgw_delete_multi_obj_max_num": "1000", "rgw_multi_obj_del_max_aio": "16",
-	}}
-	f.env = &op.Env{Authz: op.OwnerOnly{}, Metrics: op.NopMetrics{}, Conf: cephconf.NewOptions(f.conf)}
-	alice := meta.UserInfo{UserID: meta.UserID{ID: "alice"}, DisplayName: "Alice", OpMask: op.OpTypeAll}
-	f.alice = op.Identity{User: &alice, Owner: meta.UserOwner(alice.UserID), OpMask: op.OpTypeAll}
-	bob := meta.UserInfo{UserID: meta.UserID{ID: "bob"}, DisplayName: "Bob", OpMask: op.OpTypeAll}
-	f.bob = op.Identity{User: &bob, Owner: meta.UserOwner(bob.UserID), OpMask: op.OpTypeAll}
-	f.aliceACL = encodedPolicy(acl.DefaultPolicy(f.alice.Owner, "Alice"))
-	if storeless.Current() {
-		return f
-	}
-	store := memstore.New(memstore.Config{Release: release, Now: smallMtime})
-	store.AddUser(alice)
-	store.AddUser(bob)
-	f.store = store
-	f.env.Zone, f.env.Users, f.env.Buckets = store, store, store
-	f.env.Objects, f.env.Stats, f.env.Usage = store, store, store
-	var err error
-	f.rec, err = store.CreateBucket(ctx, op.CreateBucketParams{
-		Name: "plain", Owner: f.alice.Owner, Placement: meta.PlacementRule{Name: "default-placement"},
-		Attrs: map[string][]byte{meta.AttrACL: f.aliceACL},
-	})
-	Expect(err).NotTo(HaveOccurred())
-	f.put(ctx, "small", payload(1024))
-	return f
-}
-
-// put stores key in plain with data and alice's ACL.
-func (f *writeFixture) put(ctx context.Context, key string, data []byte) {
-	GinkgoHelper()
-	_, err := f.store.PutObject(ctx, f.rec, meta.ObjKey{Name: key}, bytes.NewReader(data),
-		op.PutParams{Size: int64(len(data)), Attrs: map[string][]byte{meta.AttrACL: f.aliceACL}})
-	Expect(err).NotTo(HaveOccurred())
-}
-
-// req is alice's request for key in bucket.
-func (f *writeFixture) req(method, bucket, key string) *op.Request {
-	return &op.Request{
-		ID: writeReqID, Method: method, Bucket: bucket, Object: meta.ObjKey{Name: key},
-		Identity: f.alice, Env: f.env, Header: http.Header{}, Query: url.Values{}, ContentLength: -1,
-	}
-}
-
-// stat is key's state in plain.
-func (f *writeFixture) stat(ctx context.Context, key string) *op.ObjectState {
-	GinkgoHelper()
-	st, err := f.store.StatObject(ctx, f.rec, meta.ObjKey{Name: key})
-	Expect(err).NotTo(HaveOccurred())
-	return st
-}
-
-// setBucketAttrs sets attrs on plain.
-func (f *writeFixture) setBucketAttrs(ctx context.Context, set map[string][]byte) {
-	GinkgoHelper()
-	rec, err := f.store.GetBucket(ctx, "", "plain")
-	Expect(err).NotTo(HaveOccurred())
-	Expect(f.store.PutBucketAttrs(ctx, rec, set, nil)).To(Succeed())
-}
-
-// setBucketFlags sets plain's flags.
-func (f *writeFixture) setBucketFlags(ctx context.Context, flags uint32) {
-	GinkgoHelper()
-	rec, err := f.store.GetBucket(ctx, "", "plain")
-	Expect(err).NotTo(HaveOccurred())
-	rec.Info.Flags |= flags
-	Expect(f.store.PutBucketInfo(ctx, rec)).To(Succeed())
-}
 
 func publicAccessAttr(b acl.PublicAccessBlock) []byte {
 	e := denc.NewEncoder()

@@ -1,3 +1,5 @@
+//go:build integration
+
 package op_test
 
 import (
@@ -9,13 +11,12 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/authz"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
-	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/tags"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // The bucket flags a versioning change reads and writes.
@@ -26,9 +27,9 @@ const (
 	verFlagLock      = meta.BucketObjLockEnabled
 )
 
-var _ = Describe("bucket versioning ops", func() {
+var _ = Describe("bucket versioning ops", cephtest.CheckCluster, func() {
 	var f *writeFixture
-	BeforeEach(func(ctx SpecContext) { f = newWriteFixture(ctx, denc.Squid) })
+	BeforeEach(func(ctx SpecContext) { f = newWriteSite(ctx) })
 
 	bucket := func(ctx context.Context) *op.BucketRecord {
 		GinkgoHelper()
@@ -46,16 +47,6 @@ var _ = Describe("bucket versioning ops", func() {
 	put := func(status op.VersioningStatus, mfaDelete *bool) *op.PutBucketVersioning {
 		return &op.PutBucketVersioning{Status: status, MFADelete: mfaDelete}
 	}
-
-	DescribeTable("is radosgw's op, authorized as its action under its op mask", storeless.Spec,
-		func(o op.Op, name string, a policy.Action, mask uint32) {
-			Expect(o.Name()).To(Equal(name))
-			Expect(o.Action()).To(Equal(a))
-			Expect(o.OpMask()).To(Equal(mask))
-		},
-		Entry("GetBucketVersioning", &op.GetBucketVersioning{}, "get_bucket_versioning", policy.S3GetBucketVersioning, op.OpTypeRead),
-		Entry("PutBucketVersioning", &op.PutBucketVersioning{}, "set_bucket_versioning", policy.S3PutBucketVersioning, op.OpTypeWrite),
-	)
 
 	DescribeTable("answers NoSuchBucket before any permission check",
 		func(ctx SpecContext, o op.Op) {
@@ -138,16 +129,13 @@ var _ = Describe("bucket versioning ops", func() {
 
 		It("rewrites the instance through PutBucketInfo, which sends its cache notify, even when no flag changes", func(ctx SpecContext) {
 			setFlags(ctx, verFlagEnabled)
-			buckets := &opfakes.FakeBucketStore{}
-			buckets.GetBucketStub = f.store.GetBucket
-			buckets.PutBucketInfoStub = f.store.PutBucketInfo
-			f.env.Buckets = buckets
-			before := bucket(ctx).Version
+			before, at := bucket(ctx).Version, f.instanceOf()
+			notifies := f.site().Site.Record(cephtap.Is(cephtap.KindNotify))
+			f.site().Site.ResetCounters()
 			Expect(op.Run(ctx, put(op.VersioningEnabled, nil), f.req(http.MethodPut, "plain", ""))).To(Succeed())
-			Expect(buckets.PutBucketInfoCallCount()).To(Equal(1), "put_info, rgw_op.cc:2848 at v19.2.7")
-			Expect(buckets.PutBucketAttrsCallCount()).To(BeZero())
-			_, rec := buckets.PutBucketInfoArgsForCall(0)
-			Expect(rec.Info.Flags).To(Equal(uint32(verFlagEnabled)))
+			Expect(f.answers(at)).To(HaveExactElements(landed), "put_info, rgw_op.cc:2848 at v19.2.7")
+			Expect(notifies.Ops()).To(HaveExactElements(HaveField("Payload", ContainSubstring(at.oid))), "the cache notify names the instance")
+			Expect(bucket(ctx).Info.Flags).To(Equal(uint32(verFlagEnabled)))
 			Expect(bucket(ctx).Version.Ver).To(Equal(before.Ver+1), "modified is set for every valid status, rgw_op.cc:2837-2846 at v19.2.7")
 		})
 
@@ -308,70 +296,61 @@ var _ = Describe("bucket versioning ops", func() {
 		})
 
 		Describe("a write that loses a race", func() {
-			var buckets *opfakes.FakeBucketStore
 			// raceWith makes the first write of plain lose to concurrent,
-			// another request's change of the bucket as stored, and lets every
-			// retry through to the store.
-			raceWith := func(concurrent func(rec *op.BucketRecord)) {
-				buckets = &opfakes.FakeBucketStore{}
-				buckets.GetBucketStub = f.store.GetBucket
-				buckets.PutBucketInfoStub = func(ctx context.Context, rec *op.BucketRecord) error {
-					if buckets.PutBucketInfoCallCount() == 1 {
-						other := bucket(ctx)
-						concurrent(other)
-						Expect(f.store.PutBucketInfo(ctx, other)).To(Succeed())
-					}
-					return f.store.PutBucketInfo(ctx, rec)
-				}
-				f.env.Buckets = buckets
+			// another gateway's change of the bucket as stored, and lets every
+			// retry through.
+			raceWith := func(ctx context.Context, concurrent func(rec *op.BucketRecord)) {
+				GinkgoHelper()
+				other := f.rival(ctx)
+				f.loseRaces(1, f.instanceOf(), func(ctx context.Context) { editBucket(ctx, other, concurrent) })
 			}
 
 			It("refuses the retry once the write it lost to enabled MFA delete, writing nothing more", func(ctx SpecContext) {
 				setFlags(ctx, verFlagEnabled)
-				raceWith(func(rec *op.BucketRecord) { rec.Info.Flags |= verFlagMFA })
+				raceWith(ctx, func(rec *op.BucketRecord) { rec.Info.Flags |= verFlagMFA })
 				err := op.Run(ctx, put(op.VersioningSuspended, new(false)), f.req(http.MethodPut, "plain", ""))
 				Expect(err).To(MatchError(op.ErrMFARequired))
-				Expect(buckets.PutBucketInfoCallCount()).To(Equal(1), "the retry writes nothing")
+				Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost), "the retry writes nothing")
 				Expect(bucket(ctx).Info.Flags).To(Equal(uint32(verFlagEnabled | verFlagMFA)))
 			})
 			It("refuses the retry once the write it lost to enabled object lock, writing nothing more", func(ctx SpecContext) {
 				setFlags(ctx, verFlagEnabled)
-				raceWith(func(rec *op.BucketRecord) { rec.Info.Flags |= verFlagLock })
+				raceWith(ctx, func(rec *op.BucketRecord) { rec.Info.Flags |= verFlagLock })
 				err := op.Run(ctx, put(op.VersioningSuspended, nil), f.req(http.MethodPut, "plain", ""))
 				Expect(err).To(MatchError(op.ErrInvalidBucketState))
-				Expect(buckets.PutBucketInfoCallCount()).To(Equal(1), "the retry writes nothing")
+				Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost), "the retry writes nothing")
 				Expect(bucket(ctx).Info.Flags).To(Equal(uint32(verFlagEnabled | verFlagLock)))
 			})
 			It("keeps the attrs the write it lost to changed", func(ctx SpecContext) {
 				var set tags.Set
 				Expect(set.Add("k", "v", tags.MaxBucketTags)).To(Succeed())
-				raceWith(func(rec *op.BucketRecord) { rec.Attrs[tags.Attr] = encodeTags(set) })
+				raceWith(ctx, func(rec *op.BucketRecord) { rec.Attrs[tags.Attr] = encodeTags(set) })
 				Expect(op.Run(ctx, put(op.VersioningEnabled, nil), f.req(http.MethodPut, "plain", ""))).To(Succeed())
-				Expect(buckets.PutBucketInfoCallCount()).To(Equal(2))
+				Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost, landed))
 				got := bucket(ctx)
 				Expect(got.Info.Flags).To(Equal(uint32(verFlagEnabled)))
 				Expect(got.Attrs).To(HaveKeyWithValue(tags.Attr, encodeTags(set)),
 					"radosgw's retry writes s->bucket_attrs back, rgw_op.cc:2847 at v19.2.7")
 			})
 			It("authorizes the retry again against the ACL the write it lost to stored", func(ctx SpecContext) {
-				f.env.Authz = authz.New(authz.DefaultConfig(denc.Squid))
+				f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release()))
 				p := acl.DefaultPolicy(f.alice.Owner, "Alice")
 				p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Bob", Permission: acl.PermWriteACP})
 				f.setBucketAttrs(ctx, map[string][]byte{meta.AttrACL: encodedPolicy(p)})
-				raceWith(func(rec *op.BucketRecord) {
+				raceWith(ctx, func(rec *op.BucketRecord) {
 					rec.Attrs[meta.AttrACL] = encodedPolicy(acl.DefaultPolicy(f.alice.Owner, "Alice"))
 				})
 				r := f.req(http.MethodPut, "plain", "")
 				r.Identity = f.bob
 				Expect(op.Run(ctx, put(op.VersioningEnabled, nil), r)).To(MatchError(op.ErrAccessDenied))
-				Expect(buckets.PutBucketInfoCallCount()).To(Equal(1), "the retry writes nothing")
+				Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost), "the retry writes nothing")
 				Expect(bucket(ctx).Info.Flags).To(BeZero())
 			})
 		})
 	})
 
 	Describe("through the policy evaluator", func() {
-		BeforeEach(func() { f.env.Authz = authz.New(authz.DefaultConfig(denc.Squid)) })
+		BeforeEach(func() { f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release())) })
 		bobOn := func(effect, action, cond string) []byte {
 			c := ""
 			if cond != "" {

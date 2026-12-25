@@ -1,3 +1,5 @@
+//go:build integration
+
 package op_test
 
 import (
@@ -9,13 +11,13 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("the permissions a write's ACL and tag headers need", func() {
+var _ = Describe("the permissions a write's ACL and tag headers need", cephtest.CheckCluster, func() {
 	var (
 		f      *writeFixture
 		authz  *opfakes.FakeAuthorizer
@@ -24,7 +26,7 @@ var _ = Describe("the permissions a write's ACL and tag headers need", func() {
 		writes map[string]func(ctx context.Context, r *op.Request) error
 	)
 	BeforeEach(func(ctx SpecContext) {
-		f = newMPFixture(ctx, denc.Squid)
+		f = newMPSite(ctx)
 		denied = map[policy.Action]bool{}
 		authz = &opfakes.FakeAuthorizer{}
 		authz.VerifyBucketStub = func(_ context.Context, _ *op.Request, a policy.Action, _ acl.Permission) error {
