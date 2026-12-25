@@ -49,9 +49,9 @@ var _ = Describe("the Makefile's targets", func() {
 
 	DescribeTable("hand hack/checkcluster what they are given as it is", func(ctx SpecContext, args ...string) {
 		dir := GinkgoT().TempDir()
-		env := given(ctx, dir, append(args, "FOCUS="+nasty, "PKGS="+nasty, "PROCS="+nasty,
+		env := given(ctx, dir, append(args, "FOCUS="+nasty, "PKGS="+nasty, "PART="+nasty, "PROCS="+nasty,
 			"REPLACE="+nasty, "CLUSTER_START_WITH="+nasty, "CLUSTER_DISK="+nasty)...)
-		for _, name := range []string{"FOCUS", "PACKAGES", "PROCS", "REPLACE", "START_WITH"} {
+		for _, name := range []string{"FOCUS", "PACKAGES", "PART", "PROCS", "REPLACE", "START_WITH"} {
 			Expect(env).To(HaveKeyWithValue("CHECKCLUSTER_"+name, nasty))
 		}
 		Expect(env["CHECKCLUSTER_TAGS"]).To(ContainSubstring("integration"))

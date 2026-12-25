@@ -84,6 +84,10 @@ func newRunCmd(v *viper.Viper) *cobra.Command {
 		Short: "Run the packages' cluster specs, every package's by default",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			part, err := checkrun.ParsePart(v.GetString("part"))
+			if err != nil {
+				return fmt.Errorf("--part, or %s_PART: %w", envPrefix, err)
+			}
 			release, root, err := target(v)
 			if err != nil {
 				return err
@@ -100,7 +104,7 @@ func newRunCmd(v *viper.Viper) *cobra.Command {
 			}
 			defer done()
 			r := &runner{
-				release: release, prebuilt: v.GetBool("built"), focus: v.GetString("focus"), procs: v.GetInt("procs"),
+				release: release, prebuilt: v.GetBool("built"), focus: v.GetString("focus"), part: part, procs: v.GetInt("procs"),
 				timeout: v.GetDuration("timeout"), patterns: strings.Fields(v.GetString("packages")),
 				root: root, tags: v.GetString("tags"), stdout: cmd.OutOrStdout(), stderr: cmd.ErrOrStderr(),
 				out: out, site: st, seconds: map[string]float64{},
@@ -112,6 +116,7 @@ func newRunCmd(v *viper.Viper) *cobra.Command {
 	f := cmd.Flags()
 	f.Bool("built", false, "compile nothing, and run what checkcluster build compiled from these sources")
 	f.String("focus", "", "run only the specs whose text matches this regular expression")
+	f.String("part", "", "run only this part of the specs, as 2/3 for the second of three, which the tool deals out evenly")
 	f.Int("procs", 4, "the spec processes to run at once, each a slot of the cluster's "+strconv.Itoa(Slots))
 	f.Duration("timeout", time.Hour, "how long the specs may take")
 	return cmd

@@ -239,6 +239,14 @@ run each of the two under it, so that the lock is free between them. The
 second part fails when a source changed since the first, or when a package it
 is to run was not in it.
 
+`PART=2/3` runs the second of three parts of the specs. CI runs each part of a
+release in a job of its own, on a cluster of its own, and `PARTS` in
+`.github/workflows/integration.yml` says how many there are. A spec's full text
+decides its part, so a new spec needs no entry anywhere, and an `Ordered`
+container goes to one part whole. `hack/specreport` then holds the reports of
+all the parts together to the dry run's list: it fails on a part that did not
+run and on a spec that ran in no part or in two.
+
 Three more pools belong to the cluster, for the specs of a write's alignment:
 `rgw-go-align-3`, `-8` and `-32`, erasure-coded, whose alignment is that many
 MiB. The first run on a cluster makes them (`aligned-pools.sh`). A run may

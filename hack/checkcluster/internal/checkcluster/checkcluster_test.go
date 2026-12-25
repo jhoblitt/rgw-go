@@ -378,6 +378,7 @@ var _ = Describe("Run", func() {
 		Expect(run(ctx, command, "--release", "squid")).To(MatchError(ContainSubstring(name)))
 	},
 		Entry("PROCS=many", "run", "CHECKCLUSTER_PROCS", "many"),
+		Entry("PART=4/3", "run", "CHECKCLUSTER_PART", "4/3"),
 		Entry("REPLACE=yes", "shared", "CHECKCLUSTER_REPLACE", "yes"),
 		Entry("a time without a unit", "run", "CHECKCLUSTER_TIMEOUT", "30"),
 	)
