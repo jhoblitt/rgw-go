@@ -1,9 +1,10 @@
+//go:build integration
+
 package op_test
 
 import (
 	"context"
 	"net/http"
-	"sync"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -11,40 +12,39 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // The handler recovers a panic on its own goroutine alone, so that one on any
 // goroutine of the op has to reach it there.
-var _ = Describe("a panic within DeleteObjects", storeless.Spec, func() {
+var _ = Describe("a panic within DeleteObjects", cephtest.CheckCluster, func() {
 	var (
-		f       *writeFixture
-		m       *multiDelete
-		o       *op.DeleteObjects
-		mu      sync.Mutex
-		deleted []string
+		f *writeFixture
+		m *multiDelete
+		o *op.DeleteObjects
 	)
-	BeforeEach(func() {
-		f, m, deleted = newFakeFixture(), &multiDelete{}, nil
-		o = m.op(entriesOf("a", "b", "c", "d"), nil)
+	BeforeEach(func(ctx SpecContext) {
+		f, m = newWriteSite(ctx), &multiDelete{}
+		names := []string{"a", "b", "c", "d"}
+		atOnce(names, func(name string) { f.put(ctx, name, []byte("v")) })
+		o = m.op(entriesOf(names...), nil)
 	})
-	// run is what op.Run panics with, a delete of the key named bad panicking.
-	run := func(ctx context.Context, bad string) (v any) {
-		stub := &opfakes.FakeObjectStore{}
-		stub.DeleteObjectStub = func(_ context.Context, _ *op.BucketRecord, key meta.ObjKey, _ op.DeleteParams) (*op.DeleteObjectResult, error) {
-			if key.Name == bad {
-				panic("the delete of " + bad)
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			deleted = append(deleted, key.Name)
-			return &op.DeleteObjectResult{}, nil
-		}
-		f.env.Objects = stub
+	// run is what op.Run panics with.
+	run := func(ctx context.Context) (v any) {
 		defer func() { v = recover() }()
 		Expect(op.Run(ctx, o, f.multiReq("x"))).To(Succeed())
 		return nil
+	}
+	// left are the names of a, b, c and d that a request still reads.
+	left := func(ctx context.Context) []string {
+		GinkgoHelper()
+		var names []string
+		for _, name := range []string{"a", "b", "c", "d"} {
+			if f.stat(ctx, name).Exists {
+				names = append(names, name)
+			}
+		}
+		return names
 	}
 
 	DescribeTable("of the response reaches the caller's goroutine as it was, every key done",
@@ -58,8 +58,8 @@ var _ = Describe("a panic within DeleteObjects", storeless.Spec, func() {
 					panic(value)
 				}
 			}
-			Expect(run(ctx, "")).To(BeIdenticalTo(value))
-			Expect(deleted).To(ConsistOf("a", "b", "c", "d"))
+			Expect(run(ctx)).To(BeIdenticalTo(value))
+			Expect(left(ctx)).To(BeEmpty())
 			Expect(m.results).To(HaveLen(results))
 		},
 		Entry("Begin's", "begin", 0),
@@ -70,23 +70,27 @@ var _ = Describe("a panic within DeleteObjects", storeless.Spec, func() {
 
 	DescribeTable("of a key's delete reaches the caller's goroutine once nothing writes the response any more",
 		func(ctx SpecContext, flags uint32) {
-			f.rec.Info.Flags = flags
+			f.setBucketFlags(ctx, flags)
+			// One delete at a time, so that c and d start after the panic.
+			f.conf["rgw_multi_obj_del_max_aio"] = "1"
+			f.env.Objects = &deleteWatch{ObjectStore: f.store, beforeRemoval: onCall(1, func(context.Context) { panic("the delete of b") })}
 			began, release := make(chan struct{}), make(chan struct{})
 			o.Begin = func() error {
 				close(began)
 				<-release
 				return nil
 			}
-			left := make(chan any, 1)
+			ended := make(chan any, 1)
 			go func() {
 				defer GinkgoRecover()
-				left <- run(ctx, "b")
+				ended <- run(ctx)
 			}()
-			Eventually(began).WithTimeout(time.Minute).Should(BeClosed())
-			Consistently(left).WithTimeout(200*time.Millisecond).ShouldNot(Receive(), "the response is still being written")
+			Eventually(began).WithTimeout(10 * time.Second).Should(BeClosed())
+			// The other keys are done, so that the response alone is waited for.
+			Eventually(left).WithArguments(ctx).WithTimeout(10 * time.Second).Should(Equal([]string{"b"}))
+			Consistently(ended).WithTimeout(200*time.Millisecond).ShouldNot(Receive(), "the response is still being written")
 			close(release)
-			Eventually(left).WithTimeout(time.Minute).Should(Receive(Equal("the delete of b")))
-			Expect(deleted).To(ConsistOf("a", "c", "d"))
+			Eventually(ended).WithTimeout(10 * time.Second).Should(Receive(Equal("the delete of b")))
 			Expect(m.results).To(HaveLen(3), "the other keys' results")
 		},
 		Entry("in a bucket never versioned", uint32(0)),
