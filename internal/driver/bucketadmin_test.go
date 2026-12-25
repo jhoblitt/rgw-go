@@ -920,6 +920,31 @@ var _ = Describe("BucketAdminStore", cephtest.CheckCluster, func() {
 				Expect(delErr).To(HaveOccurred())
 				asBefore(ctx, id)
 			})
+			// DeleteBucket's caller is authorized on the record it read, and the
+			// write that beats the claim may give the bucket to another owner.
+			It("judges the caller again when another write of the instance lands before the removal's claim", func(ctx SpecContext) {
+				rec := createBucket(ctx, "src", aliceOwner)
+				id := rec.Info.Bucket.ID
+				inst := rec.Info.Bucket.InstanceOID()
+				c.BeforeWrite(rookMetaPool, rookRoot, inst, func(*cephstate.Object) {
+					c.BeforeWrite(rookMetaPool, rookRoot, inst, nil)
+					cur, err := s.GetBucket(ctx, "", "src")
+					Expect(err).NotTo(HaveOccurred())
+					Expect(s.PutBucketAttrs(ctx, cur, map[string][]byte{meta.AttrACL: aclOf(bobOwner, "Bob")}, nil)).To(Succeed())
+				})
+				var judged []*op.BucketRecord
+				Expect(s.DeleteBucketAuthorized(ctx, rec, func(now *op.BucketRecord) error {
+					judged = append(judged, now)
+					return op.ErrAccessDenied
+				})).To(MatchError(op.ErrAccessDenied))
+				Expect(judged).To(HaveLen(1), "judged once, on the record the other write left")
+				Expect(judged[0].Attrs[meta.AttrACL]).To(Equal(aclOf(bobOwner, "Bob")))
+				Expect(readEP(ctx, "", "src").Bucket.ID).To(Equal(id), "the entry point stays")
+				Expect(instancesOf(id)).To(ConsistOf("src"))
+				cur, err := s.GetBucket(ctx, "", "src")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(cur.Attrs).NotTo(HaveKey(op.RemovingAttr), "no claim is left")
+			})
 			It("clears a removal's claim when it loses the entry point after it, and answers the race", func(ctx SpecContext) {
 				rec := createBucket(ctx, "src", aliceOwner)
 				c.BeforeWrite(rookMetaPool, rookRoot, "src", func(*cephstate.Object) {

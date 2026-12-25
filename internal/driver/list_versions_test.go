@@ -616,6 +616,17 @@ var _ = Describe("ListObjects with versions", cephtest.CheckCluster, func() {
 			Expect(versionIDs(res.Entries)).To(Equal([]string{"k@dm3", "k@null"}),
 				"the listing's head check must read the OLH head itself, not the version it names")
 		})
+		It("keeps a delete marker listed, which has no head", func(ctx SpecContext) {
+			version(ctx, "k", "v1")
+			marker(ctx, "k", "dm3")
+			oid := pendingListEntry("k", "dm3", 3)
+			real, err := openOn(ctx, c, nil, driver.Options{})
+			Expect(err).NotTo(HaveOccurred())
+			res := list(ctx, real, op.ListObjectsParams{MaxKeys: 10, ListVersions: true})
+			Expect(versionIDs(res.Entries)).To(ContainElement("k@dm3"))
+			settleSuggestions(real)
+			Expect(c.Object(rookIndexPool, "", oid).Omap).To(HaveKey(rgwcls.ListIndexKey(rgwcls.ObjKey{Name: "k", Instance: "dm3"}, 3)), "its list entry")
+		})
 		It("suggests a named version's repair under its key, which the class applies to its instance entry", func(ctx SpecContext) {
 			version(ctx, "k", "v1")
 			oid := pendingListEntry("k", "v1", 2)
