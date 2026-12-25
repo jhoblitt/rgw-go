@@ -223,8 +223,9 @@ func (c *connDeadlines) set(apply func(time.Time) error, t time.Time) {
 	}
 }
 
-// deadlineBody times each read of the request body, and has the connection of
-// a chunked one told how it ends.
+// deadlineBody times each read of the request body, has the connection of a
+// chunked one told how it ends, and tells a malformed one apart (bodyErr). It
+// is the first to read the body from net/http.
 type deadlineBody struct {
 	io.ReadCloser
 	c *connDeadlines
@@ -271,6 +272,7 @@ func (b *deadlineBody) Read(p []byte) (int, error) {
 		}
 		if f := b.c.framing; f != nil {
 			f.bodyEnded(b.req, err)
+			err = f.bodyErr(err)
 		}
 	}
 	b.c.disarm(true, false, err)

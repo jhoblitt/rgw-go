@@ -5,12 +5,15 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"sync/atomic"
 	"time"
+
+	"github.com/jhoblitt/rgw-go/internal/op"
 )
 
 // framing finds, on one connection, the requests whose header held a framing
@@ -51,6 +54,9 @@ type framing struct {
 	closeBy atomic.Pointer[time.Time]
 	// linger is the listener's, and nil for a framing without a connection.
 	linger *linger
+	// readFailed is why a read of the connection failed, for the request being
+	// served.
+	readFailed atomic.Pointer[error]
 	// done is a request with a chunked body from its handler's return until
 	// the end of that body is judged.
 	done atomic.Pointer[http.Request]
@@ -114,6 +120,19 @@ func (f *framing) scan(p []byte, n int) {
 		return
 	}
 	f.lines.scan(p[:n], &f.contentLength.lines, &f.transferEncoding.lines)
+}
+
+// read notes a read of the connection into p, and returns the error net/http
+// is to have of it. One that came with bytes is left out, which the next read
+// returns again: so a failure is noted only once net/http lacks bytes, and is
+// why it could not read on.
+func (f *framing) read(p []byte, n int, err error) error {
+	f.scan(p, n)
+	if err == nil || n > 0 {
+		return nil
+	}
+	f.readFailed.Store(&err)
+	return err
 }
 
 // lineMatcher counts the lines of a stream that begin with a framing field's
@@ -295,8 +314,7 @@ type framingConn struct {
 
 func (c *framingConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
-	c.f.scan(p, n)
-	return n, err
+	return n, c.f.read(p, n, err)
 }
 
 // CloseWrite is what net/http sends its FIN with, before it waits for a client
@@ -330,8 +348,7 @@ type framingTLSConn struct {
 
 func (c *framingTLSConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
-	c.f.scan(p, n)
-	return n, err
+	return n, c.f.read(p, n, err)
 }
 
 func (c *framingTLSConn) Write(p []byte) (int, error) {
@@ -373,7 +390,32 @@ func (c *framingTLSConn) framing() *framing { return &c.f }
 // is set by the read that ends the body, which is net/http's own, in
 // finishRequest, when the handler left some of the body unread.
 
-// bodyEnded notes a read of r's chunked body that returned err.
+// bodyErr is the error a handler has of a read of its request's chunked body
+// that net/http answered with err: err itself, or 400 InvalidArgument for a
+// body whose framing net/http refused. net/http has no type for these, so an
+// error is one when it is none of net/http's others and the connection did not
+// fail. No error of a store comes through here.
+//
+// net/http hands on the failure of a connection, but for one inside the
+// trailer, which reads as a trailer it refuses
+// (https://github.com/golang/go/blob/go1.27.5/src/net/http/transfer.go#L930-L961).
+// The connection's own failure is the error then.
+func (f *framing) bodyErr(err error) error {
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, http.ErrBodyReadAfterClose) {
+		return err
+	}
+	if failed := f.readFailed.Load(); failed != nil {
+		if errors.Is(*failed, io.EOF) {
+			return io.ErrUnexpectedEOF
+		}
+		return *failed
+	}
+	return fmt.Errorf("%w: the chunked body: %w", op.ErrInvalidArgument, err)
+}
+
+// bodyEnded notes a read of r's chunked body that net/http answered with err.
+// It must not have bodyErr's error: behind a trailer that timed out net/http
+// takes the body for closed and would go on to what it holds of the trailer.
 func (f *framing) bodyEnded(r *http.Request, err error) {
 	switch {
 	case errors.Is(err, io.EOF):
@@ -465,6 +507,7 @@ func endUnsafeReuse(w http.ResponseWriter, r *http.Request) *framing {
 		panic(http.ErrAbortHandler)
 	}
 	f.unread = false
+	f.readFailed.Store(nil)
 	if f.serve(r) {
 		f.ended.Store(true)
 		w.Header().Set("Connection", "close")
