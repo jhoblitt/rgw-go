@@ -77,6 +77,18 @@ func newWriteFixture(ctx context.Context, release denc.Release) *writeFixture {
 	return f
 }
 
+// newMPFixture is newWriteFixture with the store as the multipart store and
+// radosgw's part limit configured.
+func newMPFixture(ctx context.Context, release denc.Release) *writeFixture {
+	GinkgoHelper()
+	f := newWriteFixture(ctx, release)
+	if !storeless.Current() {
+		f.env.Multipart = f.store
+	}
+	f.conf["rgw_multipart_part_upload_limit"] = "10000"
+	return f
+}
+
 // newWriteUsers is a writeFixture without a store.
 func newWriteUsers() *writeFixture {
 	f := &writeFixture{conf: cephconf.MapGetter{

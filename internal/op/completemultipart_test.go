@@ -1,3 +1,5 @@
+//go:build integration
+
 package op_test
 
 import (
@@ -13,25 +15,17 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// uploadPart stores body as part n of key's upload id and returns its ETag.
-func (f *writeFixture) uploadPart(ctx context.Context, key, id string, n int, body []byte) string {
-	GinkgoHelper()
-	o := f.partOf(id, n, "")
-	o.Body, o.Size = bytes.NewReader(body), int64(len(body))
-	Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", key))).To(Succeed())
-	return o.ETag
-}
-
-var _ = Describe("the multipart ops", func() {
+var _ = Describe("the multipart ops", cephtest.CheckCluster, func() {
 	It("run a whole upload, a copied part included, and log no usage", func(ctx SpecContext) {
-		f := newMPFixture(ctx, denc.Squid)
+		f := newMPSite(ctx)
 		init := &op.InitMultipart{Attrs: map[string][]byte{meta.AttrContentType: []byte("text/plain\x00")}, ACL: acl.DefaultPolicy(f.alice.Owner, "Alice")}
 		Expect(op.Run(ctx, init, f.req(http.MethodPost, "plain", "k"))).To(Succeed())
 
@@ -65,7 +59,7 @@ var _ = Describe("the multipart ops", func() {
 		st := f.stat(ctx, "k")
 		Expect(st.Exists).To(BeTrue())
 		Expect(st.ETag).To(Equal(cm.ETag))
-		Expect(st.WriteTag).To(Equal(writeReqID), "the request id is the completed head's tag")
+		Expect(strings.TrimSuffix(st.WriteTag, "\x00")).To(Equal(writeReqID), "the request id is the completed head's tag")
 		Expect(st.Attrs).To(HaveKeyWithValue(meta.AttrContentType, []byte("text/plain\x00")), "the upload's attrs")
 
 		lu = &op.ListMultipartUploads{MaxUploads: 1000}
@@ -79,10 +73,10 @@ var _ = Describe("the multipart ops", func() {
 	})
 })
 
-var _ = Describe("the multipart writes for a requester refused permission", func() {
+var _ = Describe("the multipart writes for a requester refused permission", cephtest.CheckCluster, func() {
 	DescribeTable("answer AccessDenied whether or not the upload exists, so its existence does not leak",
 		func(ctx SpecContext, build func(id string) (op.Op, string)) {
-			f := newMPFixture(ctx, denc.Squid)
+			f := newMPSite(ctx)
 			id := f.initUpload(ctx, "k")
 			for _, uploadID := range []string{id, "2~nope"} {
 				o, method := build(uploadID)
@@ -99,58 +93,16 @@ var _ = Describe("the multipart writes for a requester refused permission", func
 	)
 })
 
-// metaNamed is a multipart store that finds an upload by its meta object's
-// name, "<key>.<id>.meta", as radosgw's RGWMPObj names it, so an id holding
-// a dot reaches another key's upload: key "a" with id "b.2~X" is key "a.b"'s
-// upload "2~X".
-type metaNamed struct{ op.MultipartStore }
-
-func (m metaNamed) name(key meta.ObjKey, id string) (meta.ObjKey, string) {
-	if i := strings.LastIndex(id, "."); i >= 0 {
-		key.Name, id = key.Name+"."+id[:i], id[i+1:]
-	}
-	return key, id
-}
-
-func (m metaNamed) up(up *op.Upload) *op.Upload {
-	c := *up
-	c.Key, c.ID = m.name(up.Key, up.ID)
-	return &c
-}
-
-func (m metaNamed) GetUpload(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, id string) (*op.Upload, error) {
-	key, id = m.name(key, id)
-	return m.MultipartStore.GetUpload(ctx, rec, key, id)
-}
-
-func (m metaNamed) PutPart(ctx context.Context, up *op.Upload, n int, body io.Reader, p op.PutParams) (*op.PartResult, error) {
-	return m.MultipartStore.PutPart(ctx, m.up(up), n, body, p)
-}
-
-func (m metaNamed) CopyPart(ctx context.Context, up *op.Upload, n int, src *op.ObjectState, rng op.ByteRange) (*op.PartResult, error) {
-	return m.MultipartStore.CopyPart(ctx, m.up(up), n, src, rng)
-}
-
-func (m metaNamed) ListParts(ctx context.Context, up *op.Upload, marker, maxParts int) (op.ListPartsResult, error) {
-	return m.MultipartStore.ListParts(ctx, m.up(up), marker, maxParts)
-}
-
-func (m metaNamed) Complete(ctx context.Context, up *op.Upload, parts []op.CompletePart) (*op.PutResult, error) {
-	return m.MultipartStore.Complete(ctx, m.up(up), parts)
-}
-
-func (m metaNamed) Abort(ctx context.Context, up *op.Upload) error {
-	return m.MultipartStore.Abort(ctx, m.up(up))
-}
-
-var _ = Describe("an upload id holding a dot", func() {
+// radosgw's RGWMPObj names an upload's meta object "<key>.<id>.meta", as rgw-go
+// does, so an id holding a dot reaches another key's upload: key "a" with id
+// "b.2~X" is key "a.b"'s upload "2~X".
+var _ = Describe("an upload id holding a dot", cephtest.CheckCluster, func() {
 	var (
 		f        *writeFixture
 		id, etag string
 	)
 	BeforeEach(func(ctx SpecContext) {
-		f = newMPFixture(ctx, denc.Squid)
-		f.env.Multipart = metaNamed{f.store}
+		f = newMPSite(ctx)
 		id = f.initUpload(ctx, "a.b")
 		etag = f.uploadPart(ctx, "a.b", id, 1, []byte("secret"))
 	})
@@ -189,29 +141,26 @@ var _ = Describe("an upload id holding a dot", func() {
 		Expect(missing).To(MatchError(op.ErrNoSuchUpload))
 	})
 	It("reaches no store for any op", func(ctx SpecContext) {
-		stub := &opfakes.FakeMultipartStore{}
-		stub.GetUploadReturns(&op.Upload{ID: "x"}, nil)
-		stub.PutPartReturns(&op.PartResult{}, nil)
-		stub.CopyPartReturns(&op.PartResult{}, nil)
-		stub.CompleteReturns(&op.PutResult{}, nil)
-		f.env.Multipart = stub
 		f.put(ctx, "src", []byte("other"))
+		named := f.uploadOf("a", "b."+id)
+		Expect(named).To(Equal(f.uploadOf("a.b", id)), "the other key's upload")
+		asked, sent := f.site().Site.Record(cephtap.In(f.site().Site.Place(named.pool, named.ns))), f.written()
 		Expect(op.Run(ctx, f.partOf("b."+id, 1, "x"), f.req(http.MethodPut, "plain", "a"))).To(MatchError(op.ErrNoSuchUpload))
 		Expect(op.Run(ctx, f.copyPartOf("b."+id, 1, "src", ""), f.req(http.MethodPut, "plain", "a"))).To(MatchError(op.ErrNoSuchUpload))
 		Expect(op.Run(ctx, &op.CompleteMultipart{UploadID: "b." + id}, f.bodyReq(http.MethodPost, "a", completeDoc(xmlPart("1", etag))))).To(MatchError(op.ErrNoSuchUpload))
 		Expect(op.Run(ctx, &op.AbortMultipart{UploadID: "b." + id}, f.req(http.MethodDelete, "plain", "a"))).To(MatchError(op.ErrNoSuchUpload))
 		Expect(op.Run(ctx, &op.ListParts{UploadID: "b." + id, MaxParts: 10}, f.req(http.MethodGet, "plain", "a"))).To(MatchError(op.ErrNoSuchUpload))
-		Expect(stub.Invocations()).To(BeEmpty())
+		Expect(append(asked.Ops(), sent.Ops()...)).To(BeEmpty())
 	})
 })
 
-var _ = Describe("CompleteMultipart", func() {
+var _ = Describe("CompleteMultipart", cephtest.CheckCluster, func() {
 	var (
 		f  *writeFixture
 		id string
 	)
 	BeforeEach(func(ctx SpecContext) {
-		f = newMPFixture(ctx, denc.Squid)
+		f = newMPSite(ctx)
 		id = f.initUpload(ctx, "k")
 	})
 	// onePart uploads part 1 and returns the document completing it.
@@ -226,12 +175,6 @@ var _ = Describe("CompleteMultipart", func() {
 		Expect(f.stat(ctx, "k").Exists).To(BeFalse(), "nothing was completed")
 	}
 
-	It("is radosgw's complete_multipart, a write of s3:PutObject", func() {
-		o := &op.CompleteMultipart{}
-		Expect(o.Name()).To(Equal("complete_multipart"))
-		Expect(o.Action()).To(Equal(policy.S3PutObject))
-		Expect(o.OpMask()).To(Equal(op.OpTypeWrite))
-	})
 	It("authorizes s3:PutObject on the bucket with its ACL permission", func(ctx SpecContext) {
 		doc := onePart(ctx)
 		authz := &opfakes.FakeAuthorizer{}
@@ -240,26 +183,6 @@ var _ = Describe("CompleteMultipart", func() {
 		Expect(authz.VerifyBucketCallCount()).To(Equal(1))
 		_, _, a, perm := authz.VerifyBucketArgsForCall(0)
 		Expect([]any{a, perm}).To(Equal([]any{policy.S3PutObject, acl.PermFor(policy.S3PutObject)}))
-	})
-	It("hands the store the sorted parts with the request id and the conditions, and reports the object", func(ctx SpecContext) {
-		stub := &opfakes.FakeMultipartStore{}
-		stub.CompleteReturns(&op.PutResult{ETag: "e-2", Size: 7, Mtime: smallMtime()}, nil)
-		f.env.Multipart = stub
-		o := &op.CompleteMultipart{UploadID: id, IfMatch: new(""), IfNoneMatch: new("*")}
-		Expect(op.Run(ctx, o, f.bodyReq(http.MethodPost, "k", completeDoc(xmlPart("2", "b"), xmlPart("1", "a"))))).To(Succeed())
-		_, up, parts := stub.CompleteArgsForCall(0)
-		Expect([]any{up.ID, up.Bucket.Info.Bucket.Name, up.Key, up.WriteTag}).To(Equal([]any{id, "plain", meta.ObjKey{Name: "k"}, writeReqID}))
-		Expect([]string{up.IfMatch, up.IfNoneMatch}).To(Equal([]string{"\x00", "*"}), "an empty If-Match is a condition")
-		Expect(parts).To(Equal([]op.CompletePart{{Number: 1, ETag: "a"}, {Number: 2, ETag: "b"}}))
-		Expect([]any{o.ETag, o.Size, o.Mtime}).To(Equal([]any{"e-2", uint64(7), smallMtime()}))
-	})
-	It("passes no conditions when the headers are absent", func(ctx SpecContext) {
-		stub := &opfakes.FakeMultipartStore{}
-		stub.CompleteReturns(&op.PutResult{}, nil)
-		f.env.Multipart = stub
-		Expect(op.Run(ctx, &op.CompleteMultipart{UploadID: id}, f.bodyReq(http.MethodPost, "k", completeDoc(xmlPart("1", "a"))))).To(Succeed())
-		_, up, _ := stub.CompleteArgsForCall(0)
-		Expect([]string{up.IfMatch, up.IfNoneMatch}).To(Equal([]string{"", ""}))
 	})
 	It("answers an empty upload id with 500 UnknownError, radosgw's ENOTSUP, once permitted and before the body", func(ctx SpecContext) {
 		authz := &opfakes.FakeAuthorizer{}

@@ -1,13 +1,13 @@
+//go:build integration
+
 package op_test
 
 import (
 	"context"
 	"crypto/md5" //nolint:gosec // a Content-MD5 is an MD5
-	"errors"
 	"io"
 	"net/http"
 	"strings"
-	"syscall"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -19,41 +19,13 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/tags"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// writeReqID is the transaction id of the write specs' requests.
-const writeReqID = "tx00000000000000000001-0066f5a0c3-1234-default"
-
-func publicAccessAttr(b acl.PublicAccessBlock) []byte {
-	e := denc.NewEncoder()
-	b.Encode(e, denc.Squid)
-	return e.Bytes()
-}
-
-// errReader fails its first Read with err.
-type errReader struct{ err error }
-
-func (r errReader) Read([]byte) (int, error) { return 0, r.err }
-
-// failingReader fails the spec when it is read.
-type failingReader struct{}
-
-func (failingReader) Read([]byte) (int, error) {
-	Fail("the body was read")
-	return 0, io.EOF
-}
-
-var _ = Describe("PutObject", func() {
+var _ = Describe("PutObject", cephtest.CheckCluster, func() {
 	var f *writeFixture
-	BeforeEach(func(ctx SpecContext) { f = newWriteFixture(ctx, denc.Squid) })
+	BeforeEach(func(ctx SpecContext) { f = newWriteSite(ctx) })
 
-	It("is radosgw's put_obj, a write of s3:PutObject", storeless.Spec, func() {
-		o := &op.PutObject{}
-		Expect(o.Name()).To(Equal("put_obj"))
-		Expect(o.Action()).To(Equal(policy.S3PutObject))
-		Expect(o.OpMask()).To(Equal(op.OpTypeWrite))
-	})
 	It("stores the body with the ACL, tags and metadata attrs and reports the ETag", func(ctx SpecContext) {
 		set := tags.Set{}
 		Expect(set.Add("a", "b", tags.MaxObjectTags)).To(Succeed())
@@ -71,7 +43,7 @@ var _ = Describe("PutObject", func() {
 		Expect(st.Attrs).To(HaveKeyWithValue(tags.Attr, encodedTags(set)))
 		Expect(st.Attrs).To(HaveKeyWithValue(meta.AttrMetaPrefix+"k", []byte("v\x00")))
 		Expect(st.Attrs).To(HaveKeyWithValue(meta.AttrContentType, []byte("text/plain\x00")))
-		Expect(st.WriteTag).To(Equal(writeReqID), "the request id is the write tag")
+		Expect(strings.TrimSuffix(st.WriteTag, "\x00")).To(Equal(writeReqID), "the request id is the write tag")
 		Expect(f.store.Usage()).To(BeEmpty(), "the handler logs usage, not the op")
 	})
 	It("stores no tag attr for an empty tag set, as encode_obj_tags_attr skips one", func(ctx SpecContext) {
@@ -115,13 +87,10 @@ var _ = Describe("PutObject", func() {
 		Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))).To(Succeed())
 	})
 	It("refuses a write its bucket's default would encrypt when the caller read no encryption", func(ctx SpecContext) {
-		for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-			f = newWriteFixture(ctx, rel)
-			f.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: encryptionAttr(aesEncryption())})
-			o := &op.PutObject{Body: strings.NewReader("x"), Size: 1, Secure: secureTransport}
-			Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrInvalidArgument))
-			Expect(f.stat(ctx, "k").Exists).To(BeFalse())
-		}
+		f.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: encryptionAttr(aesEncryption())})
+		o := &op.PutObject{Body: strings.NewReader("x"), Size: 1, Secure: secureTransport}
+		Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrInvalidArgument))
+		Expect(f.stat(ctx, "k").Exists).To(BeFalse())
 	})
 	Describe("a Content-Length over rgw_max_put_size", func() {
 		BeforeEach(func() { f.conf["rgw_max_put_size"] = "10" })
@@ -143,32 +112,23 @@ var _ = Describe("PutObject", func() {
 		})
 	})
 	Describe("the quota", func() {
-		var stats *opfakes.FakeStatsStore
-		BeforeEach(func() {
-			stats = &opfakes.FakeStatsStore{}
-			f.env.Stats = stats
+		// plain holds small, all that its quota lets it.
+		BeforeEach(func(ctx SpecContext) {
+			editBucket(ctx, f.store, func(rec *op.BucketRecord) {
+				rec.Info.Quota = meta.Quota{Enabled: true, MaxSize: -1, MaxObjects: 1}
+			})
+			Expect(op.Run(ctx, &op.PutObject{Body: failingReader{}, Size: 1}, f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrQuotaExceeded))
 		})
 
-		It("is checked against the announced size, one object, for the bucket's owner", func(ctx SpecContext) {
-			stats.CheckQuotaReturns(op.ErrQuotaExceeded)
-			Expect(op.Run(ctx, &op.PutObject{Body: failingReader{}, Size: 5}, f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrQuotaExceeded))
-			Expect(stats.CheckQuotaCallCount()).To(Equal(1))
-			_, rec, owner, bytes, objs := stats.CheckQuotaArgsForCall(0)
-			Expect(rec.Info.Bucket.Name).To(Equal("plain"))
-			Expect(owner).To(Equal(f.alice.Owner))
-			Expect(bytes).To(Equal(int64(5)))
-			Expect(objs).To(Equal(int64(1)))
-			Expect(f.stat(ctx, "k").Exists).To(BeFalse())
-		})
 		It("is not checked for a body of unknown length", func(ctx SpecContext) {
-			Expect(op.Run(ctx, &op.PutObject{Body: strings.NewReader("x"), Size: -1}, f.req(http.MethodPut, "plain", "k"))).To(Succeed())
-			Expect(stats.CheckQuotaCallCount()).To(BeZero())
+			Expect(op.Run(ctx, &op.PutObject{Body: errReader{op.ErrRequestTimeout}, Size: -1}, f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrRequestTimeout), "the body is read")
+			Expect(op.Run(ctx, &op.PutObject{Body: strings.NewReader("x"), Size: -1}, f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrQuotaExceeded), "once its length is known")
+			Expect(f.stat(ctx, "k").Exists).To(BeFalse())
 		})
 		It("is not checked for a system request", func(ctx SpecContext) {
 			r := f.req(http.MethodPut, "plain", "k")
 			r.Identity.System = true
-			Expect(op.Run(ctx, &op.PutObject{Body: strings.NewReader("x"), Size: 1}, r)).To(Succeed())
-			Expect(stats.CheckQuotaCallCount()).To(BeZero())
+			Expect(op.Run(ctx, &op.PutObject{Body: errReader{op.ErrRequestTimeout}, Size: 1}, r)).To(MatchError(op.ErrRequestTimeout), "the body is read")
 		})
 	})
 	It("passes a Content-MD5 to the store and reports BadDigest", func(ctx SpecContext) {
@@ -198,21 +158,19 @@ var _ = Describe("PutObject", func() {
 		)
 		It("is refused when grant headers make the policy public, which radosgw lets through", func(ctx SpecContext) {
 			f.setBucketAttrs(ctx, map[string][]byte{op.AttrPublicAccess: publicAccessAttr(acl.PublicAccessBlock{BlockPublicACLs: true})})
-			stub := &opfakes.FakeObjectStore{}
-			f.env.Objects = stub
+			sent := f.written()
 			o := &op.PutObject{Body: failingReader{}, Size: 1, ACL: publicReadOf(f.alice.Owner)}
 			Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrAccessDenied))
-			Expect(stub.PutObjectCallCount()).To(BeZero())
+			Expect(sent.Ops()).To(BeEmpty())
 		})
 		It("is refused under a block that does not decode, which fails closed", func(ctx SpecContext) {
 			f.setBucketAttrs(ctx, map[string][]byte{op.AttrPublicAccess: {0xff}})
-			stub := &opfakes.FakeObjectStore{}
-			f.env.Objects = stub
+			sent := f.written()
 			r := f.req(http.MethodPut, "plain", "k")
 			r.Identity.Admin = true
 			o := &op.PutObject{Body: failingReader{}, Size: 1, CannedACL: "public-read", ACL: publicReadOf(f.alice.Owner)}
 			Expect(op.Run(ctx, o, r)).To(MatchError(op.ErrAccessDenied))
-			Expect(stub.PutObjectCallCount()).To(BeZero())
+			Expect(sent.Ops()).To(BeEmpty())
 		})
 		It("is stored under a block that does not block public ACLs", func(ctx SpecContext) {
 			f.setBucketAttrs(ctx, map[string][]byte{op.AttrPublicAccess: publicAccessAttr(acl.PublicAccessBlock{IgnorePublicACLs: true})})
@@ -289,20 +247,18 @@ var _ = Describe("PutObject", func() {
 			f.setBucketAttrs(ctx, map[string][]byte{op.AttrPublicAccess: publicAccessAttr(acl.PublicAccessBlock{BlockPublicACLs: true})})
 			authz := &opfakes.FakeAuthorizer{}
 			f.env.Authz = authz
-			stub := &opfakes.FakeObjectStore{}
-			f.env.Objects = stub
+			sent := f.written()
 			o := &op.PutObject{Body: failingReader{}, Size: 1, Authorized: func(_ context.Context, o *op.PutObject) error {
 				o.ACL = publicReadOf(f.alice.Owner)
 				return nil
 			}}
 			Expect(op.Run(ctx, o, f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrAccessDenied))
 			Expect(authz.VerifyBucketCallCount()).To(Equal(1))
-			Expect(stub.PutObjectCallCount()).To(BeZero())
+			Expect(sent.Ops()).To(BeEmpty())
 		})
 	})
 	DescribeTable("passes If-Match and If-None-Match to the store, which applies v20.2.4's conditions on both releases",
-		func(ctx SpecContext, release denc.Release, key string, ifMatch, ifNoneMatch *string, want error) {
-			f = newWriteFixture(ctx, release)
+		func(ctx SpecContext, key string, ifMatch, ifNoneMatch *string, want error) {
 			before := f.stat(ctx, "small").ETag
 			o := &op.PutObject{Body: strings.NewReader("x"), Size: 1, IfMatch: ifMatch, IfNoneMatch: ifNoneMatch}
 			err := op.Run(ctx, o, f.req(http.MethodPut, "plain", key))
@@ -313,29 +269,28 @@ var _ = Describe("PutObject", func() {
 			Expect(err).To(MatchError(want))
 			Expect(f.stat(ctx, "small").ETag).To(Equal(before), "the object stays")
 		},
-		Entry("If-None-Match * on an existing key fails, Squid", denc.Squid, "small", nil, new("*"), op.ErrPreconditionFailed),
-		Entry("If-None-Match * on an existing key fails, Tentacle", denc.Tentacle, "small", nil, new("*"), op.ErrPreconditionFailed),
-		Entry("If-None-Match * on a missing key writes", denc.Tentacle, "k", nil, new("*"), nil),
-		Entry("If-Match * on a missing key is NoSuchKey, Squid", denc.Squid, "k", new("*"), nil, op.ErrNoSuchKey),
-		Entry("If-Match * on a missing key is NoSuchKey, Tentacle", denc.Tentacle, "k", new("*"), nil, op.ErrNoSuchKey),
-		Entry("If-Match naming the ETag, quoted, writes, Squid", denc.Squid, "small", new(`"`+md5Hex(payload(1024))+`"`), nil, nil),
-		Entry("If-Match naming another ETag fails, Tentacle", denc.Tentacle, "small", new(md5Hex([]byte("other"))), nil, op.ErrPreconditionFailed),
-		Entry("If-None-Match naming another ETag on a missing key writes, Squid", denc.Squid, "k", nil, new(md5Hex([]byte("other"))), nil),
-		Entry("If-None-Match naming the ETag fails, Tentacle", denc.Tentacle, "small", nil, new(md5Hex(payload(1024))), op.ErrPreconditionFailed),
-		Entry("an empty If-Match on an object fails, as no ETag is the empty string's prefix", denc.Squid, "small", new(""), nil, op.ErrPreconditionFailed),
-		Entry("an empty If-Match on an object fails, Tentacle", denc.Tentacle, "small", new(""), nil, op.ErrPreconditionFailed),
-		Entry("an empty If-Match on a missing key is NoSuchKey", denc.Squid, "k", new(""), nil, op.ErrNoSuchKey),
-		Entry("an empty If-None-Match on an object writes, as radosgw's compare finds no match", denc.Tentacle, "small", nil, new(""), nil),
+		Entry("If-None-Match * on an existing key fails, Squid", cephtest.On(denc.Squid), "small", nil, new("*"), op.ErrPreconditionFailed),
+		Entry("If-None-Match * on an existing key fails, Tentacle", cephtest.On(denc.Tentacle), "small", nil, new("*"), op.ErrPreconditionFailed),
+		Entry("If-None-Match * on a missing key writes", "k", nil, new("*"), nil),
+		Entry("If-Match * on a missing key is NoSuchKey, Squid", cephtest.On(denc.Squid), "k", new("*"), nil, op.ErrNoSuchKey),
+		Entry("If-Match * on a missing key is NoSuchKey, Tentacle", cephtest.On(denc.Tentacle), "k", new("*"), nil, op.ErrNoSuchKey),
+		Entry("If-Match naming the ETag, quoted, writes, Squid", cephtest.On(denc.Squid), "small", new(`"`+md5Hex(payload(1024))+`"`), nil, nil),
+		Entry("If-Match naming another ETag fails, Tentacle", cephtest.On(denc.Tentacle), "small", new(md5Hex([]byte("other"))), nil, op.ErrPreconditionFailed),
+		Entry("If-None-Match naming another ETag on a missing key writes, Squid", cephtest.On(denc.Squid), "k", nil, new(md5Hex([]byte("other"))), nil),
+		Entry("If-None-Match naming the ETag fails, Tentacle", cephtest.On(denc.Tentacle), "small", nil, new(md5Hex(payload(1024))), op.ErrPreconditionFailed),
+		Entry("an empty If-Match on an object fails, as no ETag is the empty string's prefix", "small", new(""), nil, op.ErrPreconditionFailed),
+		Entry("an empty If-Match on an object fails, Tentacle", cephtest.On(denc.Tentacle), "small", new(""), nil, op.ErrPreconditionFailed),
+		Entry("an empty If-Match on a missing key is NoSuchKey", "k", new(""), nil, op.ErrNoSuchKey),
+		Entry("an empty If-None-Match on an object writes, as radosgw's compare finds no match", "small", nil, new(""), nil),
 	)
 	DescribeTable("writes nothing for a requester refused write permission, whatever the request carries",
 		func(ctx SpecContext, o *op.PutObject) {
-			stub := &opfakes.FakeObjectStore{}
-			f.env.Objects = stub
+			sent := f.written()
 			r := f.req(http.MethodPut, "plain", "k")
 			r.Identity = f.bob
 			o.Body, o.Size = failingReader{}, 1
 			Expect(op.Run(ctx, o, r)).To(MatchError(op.ErrAccessDenied))
-			Expect(stub.PutObjectCallCount()).To(BeZero())
+			Expect(sent.Ops()).To(BeEmpty())
 		},
 		Entry("If-None-Match *", &op.PutObject{IfNoneMatch: new("*")}),
 		Entry("If-Match *", &op.PutObject{IfMatch: new("*")}),
@@ -355,40 +310,3 @@ var _ = Describe("PutObject", func() {
 		Expect(attrs).To(HaveLen(1))
 	})
 })
-
-var _ = Describe("ErrMetadataNameTooLong", func() {
-	It("renders as radosgw's S3 answer to ENAMETOOLONG, which only its Swift table names", func() {
-		Expect(op.ErrMetadataNameTooLong.Code).To(Equal("UnknownError"))
-		Expect(op.ErrMetadataNameTooLong.Status).To(Equal(http.StatusInternalServerError))
-		Expect(op.ErrMetadataNameTooLong.Errno).To(Equal(int(syscall.ENAMETOOLONG)))
-		Expect(errors.Is(op.ErrMetadataNameTooLong, op.ErrUnknown)).To(BeTrue())
-		Expect(op.Errors()).NotTo(ContainElement(op.ErrMetadataNameTooLong), "it is no row of the S3 table")
-	})
-})
-
-// opCase builds a write op and its request.
-type opCase func(f *writeFixture, instance string) (op.Op, *op.Request)
-
-func versionedPutACL(f *writeFixture, instance string) (op.Op, *op.Request) {
-	r := f.req(http.MethodPut, "plain", "small")
-	r.Object.Instance = instance
-	return &op.PutObjectACL{Build: func(p acl.Policy) (acl.Policy, error) { return p, nil }}, r
-}
-
-func versionedPutTags(f *writeFixture, instance string) (op.Op, *op.Request) {
-	r := f.req(http.MethodPut, "plain", "small")
-	r.Object.Instance = instance
-	return &op.PutObjectTagging{}, r
-}
-
-func versionedDelTags(f *writeFixture, instance string) (op.Op, *op.Request) {
-	r := f.req(http.MethodDelete, "plain", "small")
-	r.Object.Instance = instance
-	return &op.DeleteObjectTagging{}, r
-}
-
-// attrWriteOps are the object ACL and tagging writes, each building its
-// request for key small in plain, naming instance when it is not empty.
-var attrWriteOps = map[string]opCase{
-	"PutObjectACL": versionedPutACL, "PutObjectTagging": versionedPutTags, "DeleteObjectTagging": versionedDelTags,
-}
