@@ -6,6 +6,8 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,6 +25,15 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
+
+// msgForbiddenByLock is the s->err.message DeleteObject sets when object lock
+// refuses it
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L5213-L5219 at v19.2.7).
+const msgForbiddenByLock = "forbidden by object lock"
+
+// lockedDeleteAttempts is the delete under object lock's first attempt and
+// its three re-checks.
+const lockedDeleteAttempts = 4
 
 // The retain-until dates the delete matrix tries, by how their whole second
 // relates to lockNow's, which falls on a whole second.
@@ -353,4 +364,605 @@ var _ = Describe("the object-lock check of DeleteObject and DeleteObjects", ceph
 			})
 		})
 	})
+
+	compliance := func() map[string][]byte {
+		return map[string][]byte{meta.AttrObjectRetention: retentionBytes("COMPLIANCE", day(3))}
+	}
+	governance := func() map[string][]byte {
+		return map[string][]byte{meta.AttrObjectRetention: retentionBytes("GOVERNANCE", day(3))}
+	}
+	held := func() map[string][]byte {
+		return map[string][]byte{meta.AttrObjectLegalHold: legalHoldBytes("ON")}
+	}
+	// watch has f's requests delete through a deleteWatch.
+	watch := func() *deleteWatch {
+		w := &deleteWatch{ObjectStore: f.store}
+		f.env.Objects = w
+		return w
+	}
+	// setAttrs lays attrs over those of small's version instance, as another
+	// request does.
+	setAttrs := func(ctx context.Context, instance string, attrs map[string][]byte) {
+		GinkgoHelper()
+		st, err := f.store.StatObject(ctx, f.rec, small(instance))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(st.Exists).To(BeTrue())
+		Expect(f.store.SetObjectAttrs(ctx, st, attrs, nil)).To(Succeed())
+	}
+	// touch changes an attribute of small's version instance that no check
+	// reads, to value.
+	touch := func(ctx context.Context, instance, value string) {
+		GinkgoHelper()
+		setAttrs(ctx, instance, map[string][]byte{meta.AttrPrefix + "x-amz-meta-a": []byte(value)})
+	}
+	// exists reports whether plain holds the version key names.
+	exists := func(ctx context.Context, key meta.ObjKey) bool {
+		GinkgoHelper()
+		st, err := f.store.StatObject(ctx, f.rec, key)
+		Expect(err).NotTo(HaveOccurred())
+		return st.Exists
+	}
+
+	Describe("of a delete the store answers ErrVersioningSet", func() {
+		var w *deleteWatch
+		// race makes the store's first delete find flags set on the bucket
+		// since the request loaded it, over a null version holding attrs, which
+		// v1 is over on a bucket whose flags say nothing of it.
+		race := func(ctx context.Context, flags uint32, attrs map[string][]byte) {
+			GinkgoHelper()
+			f.setBucketFlags(ctx, meta.BucketVersioned)
+			f.putVersion(ctx, "small", "v1", "one")
+			f.rec = editBucket(ctx, f.store, func(rec *op.BucketRecord) { rec.Info.Flags = 0 })
+			if attrs != nil {
+				setAttrs(ctx, meta.NullInstance, attrs)
+			}
+			w = watch()
+			w.beforeRemoval = onCall(0, func(ctx context.Context) {
+				editBucket(ctx, f.store, func(rec *op.BucketRecord) { rec.Info.Flags = flags })
+			})
+		}
+		// expectSet checks that the store answered the first of n deletes
+		// ErrVersioningSet.
+		expectSet := func(n int) {
+			GinkgoHelper()
+			Expect(w.removed()).To(HaveLen(n))
+			Expect(w.removed()[0].err).To(MatchError(op.ErrVersioningSet))
+		}
+		// expectMarker checks that small's current version is the delete marker
+		// version.
+		expectMarker := func(ctx context.Context, version string) {
+			GinkgoHelper()
+			Expect(f.stat(ctx, "small").DeleteMarker).To(BeTrue())
+			f.site().Settle(f.rec)
+			Expect(versionsIn(ctx, f.site(), "plain")[0]).To(Equal(small(version)))
+		}
+
+		DescribeTable("deletes again under the bucket's stored record",
+			func(ctx SpecContext, viaMulti bool) {
+				race(ctx, meta.BucketVersioned, nil)
+				if viaMulti {
+					Expect(multi(ctx, f.alice, false, small(""))["small"]).NotTo(HaveOccurred())
+					expectMarker(ctx, m.results[0].MarkerVersionID)
+				} else {
+					o, err := del(ctx, f.alice, small(""), false)
+					Expect(err).NotTo(HaveOccurred())
+					expectMarker(ctx, o.VersionID)
+					Expect(o.DeleteMarker).To(BeTrue())
+				}
+				expectSet(2)
+				Expect(w.removed()[1].rec.Info.VersioningEnabled()).To(BeTrue())
+				Expect(exists(ctx, small(meta.NullInstance))).To(BeTrue(), "the marker is over it")
+			},
+			Entry("DeleteObject", false),
+			Entry("DeleteObjects", true),
+		)
+
+		It("reads that record past the cache, and leaves the request the one it loaded", func(ctx SpecContext) {
+			f.setBucketFlags(ctx, meta.BucketVersioned)
+			f.putVersion(ctx, "small", "v1", "one")
+			f.rec = editBucket(ctx, f.store, func(rec *op.BucketRecord) { rec.Info.Flags = 0 })
+			g := staleGateway(ctx, f.site(), "plain", func(rec *op.BucketRecord) { rec.Info.Flags = meta.BucketVersioned })
+			w = &deleteWatch{ObjectStore: g}
+			f.env.Buckets, f.env.Objects = g, w
+			r := f.req(http.MethodDelete, "plain", "small")
+			r.Object, r.Identity = small(""), f.alice
+			o := &op.DeleteObject{}
+			Expect(op.Run(ctx, o, r)).To(Succeed())
+			Expect(o.DeleteMarker).To(BeTrue())
+			expectSet(2)
+			Expect(r.BucketRec.Info.Versioned()).To(BeFalse(), "another key of a DeleteObjects may be reading it")
+		})
+
+		DescribeTable("checks the lock the bucket has since, for a delete naming null",
+			func(ctx SpecContext, viaMulti, locked bool) {
+				var attrs map[string][]byte
+				if locked {
+					attrs = held()
+				}
+				race(ctx, meta.BucketVersioned|meta.BucketObjLockEnabled, attrs)
+				var err error
+				if viaMulti {
+					err = multi(ctx, f.alice, false, small(meta.NullInstance))["small"]
+				} else {
+					_, err = del(ctx, f.alice, small(meta.NullInstance), false)
+				}
+				if locked {
+					expectForbidden(err)
+					expectSet(1)
+					Expect(exists(ctx, small(meta.NullInstance))).To(BeTrue(), "the version is kept")
+					return
+				}
+				Expect(err).NotTo(HaveOccurred())
+				expectSet(2)
+				Expect(w.states()).To(HaveLen(1))
+				Expect(w.removed()[1].p.Expect).To(BeIdenticalTo(w.states()[0]), "the removal is held to the state checked")
+				Expect(exists(ctx, small(meta.NullInstance))).To(BeFalse())
+			},
+			Entry("DeleteObject, locked", false, true),
+			Entry("DeleteObject, not locked", false, false),
+			Entry("DeleteObjects, locked", true, true),
+			Entry("DeleteObjects, not locked", true, false),
+		)
+
+		DescribeTable("asks for the governance bypass under the lock the bucket has since",
+			func(ctx SpecContext, viaMulti, header bool) {
+				race(ctx, meta.BucketVersioned|meta.BucketObjLockEnabled, governance())
+				f.env.Authz = bypassFake(func(*op.Request) bool { return true })
+				var err error
+				if viaMulti {
+					err = multi(ctx, f.alice, header, small(meta.NullInstance))["small"]
+				} else {
+					_, err = del(ctx, f.alice, small(meta.NullInstance), header)
+				}
+				if header {
+					Expect(err).NotTo(HaveOccurred())
+					expectSet(2)
+				} else {
+					expectForbidden(err)
+					expectSet(1)
+				}
+				Expect(exists(ctx, small(meta.NullInstance))).To(Equal(!header))
+			},
+			Entry("DeleteObject without the header", false, false),
+			Entry("DeleteObject with it", false, true),
+			Entry("DeleteObjects without the header", true, false),
+			Entry("DeleteObjects with it", true, true),
+		)
+
+		DescribeTable("asks for the owner's MFA under the MFA delete the bucket has since",
+			func(ctx SpecContext, instance string, verified, refused bool) {
+				race(ctx, meta.BucketVersioned|meta.BucketMFAEnabled, nil)
+				r := f.req(http.MethodDelete, "plain", "small")
+				r.Object, r.Identity, r.MFAVerified = small(instance), f.alice, verified
+				err := op.Run(ctx, &op.DeleteObject{}, r)
+				if refused {
+					Expect(err).To(MatchError(op.ErrMFARequired))
+					Expect(op.AsError(err).Errno).To(Equal(op.ErrMFARequired.Errno))
+					expectSet(1)
+					Expect(exists(ctx, small(meta.NullInstance))).To(BeTrue())
+					return
+				}
+				Expect(err).NotTo(HaveOccurred())
+				expectSet(2)
+			},
+			Entry("refusing a delete naming null without it", meta.NullInstance, false, true),
+			Entry("making a delete naming null with it", meta.NullInstance, true, false),
+			Entry("making a delete naming no version without it", "", false, false),
+		)
+	})
+
+	// small has a null version, and v1 over it.
+	Describe("on a versioned bucket with object lock", func() {
+		var w *deleteWatch
+		BeforeEach(func(ctx SpecContext) {
+			f.setBucketFlags(ctx, meta.BucketVersioned|meta.BucketObjLockEnabled)
+			f.putVersion(ctx, "small", "v1", "one")
+			w = watch()
+		})
+		// expectNoDelete checks that nothing was asked of the store's delete,
+		// and that small's version instance is there.
+		expectNoDelete := func(ctx context.Context, instance string) {
+			GinkgoHelper()
+			Expect(w.removed()).To(BeEmpty(), "the version is kept")
+			Expect(exists(ctx, small(instance))).To(BeTrue(), "the version is kept")
+		}
+
+		DescribeTable("reads the version a delete names as its removal resolves it and holds its removal to the state read",
+			func(ctx SpecContext, viaMulti bool, instance string) {
+				if viaMulti {
+					Expect(multi(ctx, f.alice, false, small(instance))["small"]).NotTo(HaveOccurred())
+				} else {
+					_, err := del(ctx, f.alice, small(instance), false)
+					Expect(err).NotTo(HaveOccurred())
+				}
+				Expect(w.asked()).To(HaveLen(1))
+				read := w.asked()[0]
+				Expect(read.forRemoval).To(BeTrue())
+				Expect(read.rec.Info.Bucket.Name).To(Equal("plain"))
+				Expect(read.key).To(Equal(small(instance)))
+				Expect(read.st.Exists).To(BeTrue())
+				Expect(w.removed()).To(HaveLen(1))
+				Expect(w.removed()[0].key).To(Equal(small(instance)))
+				Expect(w.removed()[0].p.Expect).To(BeIdenticalTo(read.st))
+				Expect(w.removed()[0].p.AssertEpoch).To(BeZero())
+				Expect(exists(ctx, small(instance))).To(BeFalse())
+			},
+			Entry("DeleteObject of a version", false, "v1"),
+			Entry("DeleteObject of the null version", false, meta.NullInstance),
+			Entry("a DeleteObjects key naming a version", true, "v1"),
+			Entry("a DeleteObjects key naming the null version", true, meta.NullInstance),
+		)
+		DescribeTable("refuses a locked version, never reaching the store's delete",
+			func(ctx SpecContext, viaMulti bool, attrs map[string][]byte) {
+				setAttrs(ctx, "v1", attrs)
+				if viaMulti {
+					Expect(multi(ctx, f.alice, false, small("v1"))["small"]).To(MatchError(op.ErrAccessDenied))
+				} else {
+					_, err := del(ctx, f.alice, small("v1"), false)
+					expectForbidden(err)
+				}
+				expectNoDelete(ctx, "v1")
+			},
+			Entry("COMPLIANCE, DeleteObject", false, compliance()),
+			Entry("GOVERNANCE without the bypass, DeleteObject", false, governance()),
+			Entry("a legal hold, DeleteObjects", true, held()),
+			Entry("COMPLIANCE, DeleteObjects", true, compliance()),
+		)
+		DescribeTable("keeps an unlocked version that a DeleteObjects entry's condition does not match",
+			func(ctx SpecContext, e op.DeleteObjectsEntry) {
+				e.Key = small("v1")
+				m = &multiDelete{}
+				Expect(op.Run(ctx, m.op([]op.DeleteObjectsEntry{e}, nil), f.multiReq("x"))).To(Succeed())
+				Expect(errByKey(m.results)).To(HaveKeyWithValue("small", MatchError(op.ErrPreconditionFailed)))
+				Expect(exists(ctx, small("v1"))).To(BeTrue(), "the version is kept")
+			},
+			Entry("another ETag", op.DeleteObjectsEntry{IfMatch: new(md5Hex([]byte("other")))}),
+			Entry("another size", op.DeleteObjectsEntry{IfMatchSize: new(uint64(1))}),
+		)
+		It("removes a delete marker's own version unchecked, holding the removal to the marker's state", func(ctx SpecContext) {
+			made, err := f.store.DeleteObject(ctx, f.rec, small(""), op.DeleteParams{})
+			Expect(err).NotTo(HaveOccurred())
+			fake := bypassFake(func(*op.Request) bool { return true })
+			f.env.Authz = fake
+			o, err := del(ctx, f.alice, small(made.VersionID), true)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(o.DeleteMarker).To(BeTrue())
+			Expect(w.states()).To(HaveLen(1))
+			Expect(w.states()[0].DeleteMarker).To(BeTrue())
+			Expect(w.removed()[0].p.Expect).To(BeIdenticalTo(w.states()[0]))
+			Expect(fake.VerifyBucketOwnerOrPolicyCallCount()).To(BeZero(), "a marker holds no lock to bypass")
+			Expect(f.stat(ctx, "small").Key.Instance).To(Equal("v1"), "the version below is current again")
+		})
+		// A null delete marker the read answers above null data the key's OLH
+		// head holds carries that data's state, whose lock the check judges as
+		// the marker's: the data is what a request naming null reads.
+		DescribeTable("checks the lock of the null data below a null delete marker, holding the removal to the marker",
+			func(ctx SpecContext, viaMulti bool, attrs map[string][]byte, header, locked bool) {
+				// A suspended bucket's delete replaces the null version by a
+				// marker, and a null write after it fails once its data is
+				// stored, which the index then has no record of.
+				rec := *f.rec
+				rec.Info.Flags |= meta.BucketVersionsSuspended
+				_, err := f.store.DeleteObject(ctx, &rec, small(""), op.DeleteParams{})
+				Expect(err).NotTo(HaveOccurred())
+				f.site().Settle(&rec)
+				failed := f.site().Site.On(cephtap.Writes, cephtap.Calls("bucket_complete_op")).Refuse(cephtap.EIO)
+				_, err = f.store.PutObject(ctx, &rec, small(""), strings.NewReader("again"), op.PutParams{Size: 5, Attrs: attrs})
+				Expect(err).To(HaveOccurred())
+				Expect(failed.Hits()).To(Equal(1))
+
+				f.env.Authz = bypassFake(func(*op.Request) bool { return true })
+				if viaMulti {
+					err = multi(ctx, f.alice, header, small(meta.NullInstance))["small"]
+				} else {
+					_, err = del(ctx, f.alice, small(meta.NullInstance), header)
+				}
+				Expect(w.states()).To(HaveLen(1))
+				marker := w.states()[0]
+				Expect(marker.DeleteMarker).To(BeTrue())
+				Expect(marker.NullData).NotTo(BeNil())
+				if locked {
+					Expect(err).To(MatchError(op.ErrAccessDenied))
+					if !viaMulti {
+						expectForbidden(err)
+					}
+					Expect(w.removed()).To(BeEmpty(), "the version is kept")
+					return
+				}
+				Expect(err).NotTo(HaveOccurred())
+				Expect(w.removed()).To(HaveLen(1))
+				Expect(w.removed()[0].p.Expect).To(BeIdenticalTo(marker), "the removal held to the marker")
+			},
+			Entry("COMPLIANCE, DeleteObject", false, compliance(), false, true),
+			Entry("a legal hold, DeleteObjects", true, held(), false, true),
+			Entry("GOVERNANCE without the bypass, DeleteObject", false, governance(), false, true),
+			Entry("GOVERNANCE bypassed, DeleteObject", false, governance(), true, false),
+			Entry("no lock, DeleteObjects", true, nil, false, false),
+		)
+		It("holds the removal of a version that does not exist to the state that found none, which the store answers NoSuchKey, radosgw's 204", func(ctx SpecContext) {
+			_, err := del(ctx, f.alice, small("v9"), false)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(w.states()).To(HaveLen(1))
+			Expect(w.states()[0].Exists).To(BeFalse())
+			Expect(w.removed()).To(HaveLen(1))
+			Expect(w.removed()[0].p.Expect).To(BeIdenticalTo(w.states()[0]))
+			Expect(w.removed()[0].err).To(MatchError(op.ErrNoSuchKey))
+		})
+		DescribeTable("reads nothing for a delete naming no version on an enabled bucket, whose delete marker goes over a locked version",
+			func(ctx SpecContext, viaMulti bool) {
+				setAttrs(ctx, "v1", compliance())
+				if viaMulti {
+					Expect(multi(ctx, f.alice, true, small(""))["small"]).NotTo(HaveOccurred())
+				} else {
+					_, err := del(ctx, f.alice, small(""), true)
+					Expect(err).NotTo(HaveOccurred())
+				}
+				Expect(w.asked()).To(BeEmpty())
+				Expect(w.removed()).To(HaveLen(1))
+				Expect(w.removed()[0].key).To(Equal(small("")))
+				Expect(w.removed()[0].p.Expect).To(BeNil())
+				Expect(exists(ctx, small("v1"))).To(BeTrue(), "below the marker")
+			},
+			Entry("DeleteObject", false),
+			Entry("DeleteObjects", true),
+		)
+		Describe("on a suspended bucket", func() {
+			BeforeEach(func(ctx SpecContext) { f.setBucketFlags(ctx, meta.BucketVersionsSuspended) })
+			It("checks the null version a delete naming no version replaces with the null delete marker, read as StatObject reads it", func(ctx SpecContext) {
+				setAttrs(ctx, meta.NullInstance, compliance())
+				_, err := del(ctx, f.alice, small(""), false)
+				expectForbidden(err)
+				expectNoDelete(ctx, meta.NullInstance)
+				Expect(w.asked()).To(HaveLen(1))
+				Expect(w.asked()[0].forRemoval).To(BeFalse(), "the marker replaces the null version's entry and removes its data, whose lock it checks")
+				Expect(w.asked()[0].key).To(Equal(small(meta.NullInstance)))
+			})
+			It("holds the null delete marker to the null version it replaces", func(ctx SpecContext) {
+				Expect(multi(ctx, f.alice, false, small(""))["small"]).NotTo(HaveOccurred())
+				Expect(w.states()).To(HaveLen(1))
+				Expect(w.states()[0].Exists).To(BeTrue())
+				Expect(w.removed()).To(HaveLen(1))
+				Expect(w.removed()[0].key).To(Equal(small("")), "the delete still names no version")
+				Expect(w.removed()[0].p.Expect).To(BeIdenticalTo(w.states()[0]))
+				Expect(exists(ctx, small(meta.NullInstance))).To(BeFalse())
+			})
+			It("holds the null delete marker to the read that found no null version", func(ctx SpecContext) {
+				_, err := f.store.DeleteObject(ctx, f.rec, small(meta.NullInstance), op.DeleteParams{})
+				Expect(err).NotTo(HaveOccurred())
+				_, err = del(ctx, f.alice, small(""), false)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(w.states()).To(HaveLen(1))
+				Expect(w.states()[0].Exists).To(BeFalse())
+				Expect(w.removed()).To(HaveLen(1))
+				Expect(w.removed()[0].p.Expect).To(BeIdenticalTo(w.states()[0]))
+			})
+		})
+		It("answers a failed read as the delete's error, for DeleteObject and a DeleteObjects key", func(ctx SpecContext) {
+			failing := f.site().Site.On(cephtap.Reads, f.at(f.headOf(small("v1")))).Every().Refuse(cephtap.EIO)
+			_, err := del(ctx, f.alice, small("v1"), false)
+			perKey := multi(ctx, f.alice, false, small("v1"))["small"]
+			failing.Disarm()
+			Expect(w.asked()).To(HaveLen(2))
+			for i, got := range []error{err, perKey} {
+				Expect(got).To(MatchError(ContainSubstring("input/output error")))
+				Expect(got).To(BeIdenticalTo(w.asked()[i].err))
+			}
+			expectNoDelete(ctx, "v1")
+		})
+
+		Describe("after a refused removal", func() {
+			// expectRefused checks that the store refused the first n of the
+			// removals so far as those of another state.
+			expectRefused := func(n int) {
+				GinkgoHelper()
+				Expect(len(w.removed())).To(BeNumerically(">=", n))
+				for _, r := range w.removed()[:n] {
+					Expect(r.err).To(MatchError(op.ErrConcurrentModification))
+				}
+			}
+			It("reads the version again and refuses it when it is locked now", func(ctx SpecContext) {
+				w.beforeRemoval = onCall(0, func(ctx context.Context) { setAttrs(ctx, "v1", compliance()) })
+				_, err := del(ctx, f.alice, small("v1"), false)
+				expectForbidden(err)
+				Expect(w.removed()).To(HaveLen(1))
+				expectRefused(1)
+				Expect(w.asked()).To(HaveLen(2))
+				for _, read := range w.asked() {
+					Expect(read.forRemoval).To(BeTrue())
+				}
+				Expect(exists(ctx, small("v1"))).To(BeTrue(), "the version is kept")
+			})
+			DescribeTable("retries the delete held to the state read again",
+				func(ctx SpecContext, viaMulti bool) {
+					w.beforeRemoval = onCall(0, func(ctx context.Context) { touch(ctx, "v1", "b") })
+					if viaMulti {
+						Expect(multi(ctx, f.alice, false, small("v1"))["small"]).NotTo(HaveOccurred())
+					} else {
+						o, err := del(ctx, f.alice, small("v1"), false)
+						Expect(err).NotTo(HaveOccurred())
+						Expect(o.VersionID).To(Equal("v1"), "the retry's removal answers")
+					}
+					Expect(w.removed()).To(HaveLen(2))
+					expectRefused(1)
+					Expect(w.states()).To(HaveLen(2))
+					Expect(w.removed()[0].p.Expect).To(BeIdenticalTo(w.states()[0]))
+					Expect(w.removed()[1].p.Expect).To(BeIdenticalTo(w.states()[1]))
+					Expect(exists(ctx, small("v1"))).To(BeFalse())
+				},
+				Entry("DeleteObject", false),
+				Entry("DeleteObjects", true),
+			)
+			It("gives up past the bound, answering DeleteObject's lost race as radosgw does, 204", func(ctx SpecContext) {
+				w.beforeRemoval = func(ctx context.Context, n int) { touch(ctx, "v1", strconv.Itoa(n)) }
+				o, err := del(ctx, f.alice, small("v1"), false)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(o.VersionID).To(BeEmpty())
+				Expect(w.removed()).To(HaveLen(lockedDeleteAttempts))
+				expectRefused(lockedDeleteAttempts)
+				Expect(exists(ctx, small("v1"))).To(BeTrue())
+			})
+			It("gives up past the bound, answering a DeleteObjects key's lost race as its error", func(ctx SpecContext) {
+				w.beforeRemoval = func(ctx context.Context, n int) { touch(ctx, "v1", strconv.Itoa(n)) }
+				Expect(multi(ctx, f.alice, false, small("v1"))["small"]).To(MatchError(op.ErrConcurrentModification))
+				Expect(w.removed()).To(HaveLen(lockedDeleteAttempts))
+				expectRefused(lockedDeleteAttempts)
+				Expect(exists(ctx, small("v1"))).To(BeTrue())
+			})
+			It("evaluates the bypass again on the state read again", func(ctx SpecContext) {
+				setAttrs(ctx, "v1", governance())
+				w.beforeRemoval = onCall(0, func(ctx context.Context) { touch(ctx, "v1", "b") })
+				fake := bypassFake(func(*op.Request) bool { return true })
+				f.env.Authz = fake
+				_, err := del(ctx, f.alice, small("v1"), true)
+				Expect(err).NotTo(HaveOccurred())
+				expectRefused(1)
+				Expect(fake.VerifyBucketOwnerOrPolicyCallCount()).To(Equal(2))
+				Expect(w.states()).To(HaveLen(2))
+				for i, want := range w.states() {
+					_, r, _, _ := fake.VerifyBucketOwnerOrPolicyArgsForCall(i)
+					Expect(r.ObjState).To(BeIdenticalTo(want))
+				}
+			})
+			DescribeTable("reads again a version the first read found none of, and refuses it when a lock came with it",
+				func(ctx SpecContext, viaMulti bool) {
+					w.beforeRemoval = onCall(0, func(ctx context.Context) {
+						f.putObject(ctx, small("v9"), []byte("nine"), compliance())
+					})
+					if viaMulti {
+						Expect(multi(ctx, f.alice, false, small("v9"))["small"]).To(MatchError(op.ErrAccessDenied))
+					} else {
+						_, err := del(ctx, f.alice, small("v9"), false)
+						expectForbidden(err)
+					}
+					Expect(w.states()).To(HaveLen(2))
+					Expect(w.states()[0].Exists).To(BeFalse())
+					Expect(w.asked()[1].forRemoval).To(BeTrue())
+					Expect(w.removed()).To(HaveLen(1))
+					Expect(w.removed()[0].p.Expect).To(BeIdenticalTo(w.states()[0]))
+					expectRefused(1)
+					Expect(exists(ctx, small("v9"))).To(BeTrue(), "the version is kept")
+				},
+				Entry("DeleteObject", false),
+				Entry("DeleteObjects", true),
+			)
+		})
+
+		Describe("the bypass permission", func() {
+			BeforeEach(func(ctx SpecContext) { setAttrs(ctx, "v1", governance()) })
+			It("is not evaluated without the header, for either delete", func(ctx SpecContext) {
+				fake := bypassFake(func(*op.Request) bool { return true })
+				f.env.Authz = fake
+				_, err := del(ctx, f.alice, small("v1"), false)
+				expectForbidden(err)
+				Expect(multi(ctx, f.alice, false, small("v1"))["small"]).To(MatchError(op.ErrAccessDenied))
+				Expect(fake.VerifyBucketOwnerOrPolicyCallCount()).To(BeZero())
+				Expect(fake.VerifyBucketCallCount()).To(Equal(2), "the delete's own permission and DeleteObjects' request check")
+				Expect(fake.VerifyBucketInCallCount()).To(Equal(1), "the key's permission")
+				expectNoDelete(ctx, "v1")
+			})
+			It("is s3:BypassGovernanceRetention on the version's object, WRITE its ACL permission, with the state the check read", func(ctx SpecContext) {
+				fake := bypassFake(func(*op.Request) bool { return true })
+				f.env.Authz = fake
+				r := f.req(http.MethodDelete, "plain", "small")
+				r.Object = small("v1")
+				Expect(op.Run(ctx, &op.DeleteObject{BypassHeader: true}, r)).To(Succeed())
+				Expect(fake.VerifyBucketOwnerOrPolicyCallCount()).To(Equal(1))
+				_, br, a, perm := fake.VerifyBucketOwnerOrPolicyArgsForCall(0)
+				Expect(a).To(Equal(policy.S3BypassGovernanceRetention))
+				Expect(perm).To(Equal(acl.PermWrite), "rgw_iam_policy.h op_to_perm")
+				Expect(br.Object).To(Equal(small("v1")))
+				Expect(w.states()).To(HaveLen(1))
+				Expect(br.ObjState).To(BeIdenticalTo(w.states()[0]))
+				Expect(br.Identity).To(Equal(r.Identity))
+				Expect(br.BucketRec).To(BeIdenticalTo(r.BucketRec))
+				Expect(br).NotTo(BeIdenticalTo(r))
+				Expect(r.ObjState).To(BeNil(), "the request itself is left as it was")
+				Expect(w.removed()).To(HaveLen(1))
+				Expect(exists(ctx, small("v1"))).To(BeFalse())
+			})
+			It("is evaluated for each DeleteObjects key on its own ARN", func(ctx SpecContext) {
+				a, b := meta.ObjKey{Name: "a", Instance: "v1"}, meta.ObjKey{Name: "b", Instance: "v1"}
+				f.putObject(ctx, a, []byte("a"), governance())
+				f.putObject(ctx, b, []byte("b"), governance())
+				fake := bypassFake(func(r *op.Request) bool { return r.Object.Name != "a" })
+				f.env.Authz = fake
+				errs := multi(ctx, f.alice, true, a, b)
+				Expect(errs["a"]).To(MatchError(op.ErrAccessDenied))
+				Expect(errs["b"]).NotTo(HaveOccurred())
+				Expect(fake.VerifyBucketOwnerOrPolicyCallCount()).To(Equal(2))
+				var names []string
+				for i := range 2 {
+					_, r, _, _ := fake.VerifyBucketOwnerOrPolicyArgsForCall(i)
+					names = append(names, r.Object.Name)
+				}
+				Expect(names).To(ConsistOf("a", "b"))
+				Expect(w.removed()).To(HaveLen(1))
+				Expect(w.removed()[0].key.Name).To(Equal("b"))
+				Expect(exists(ctx, a)).To(BeTrue())
+				Expect(exists(ctx, b)).To(BeFalse())
+			})
+			DescribeTable("takes a refusal of any kind for no bypass and fails nothing on its account",
+				func(ctx SpecContext, refusal error) {
+					fake := &opfakes.FakeAuthorizer{}
+					fake.VerifyBucketOwnerOrPolicyReturns(refusal)
+					f.env.Authz = fake
+					_, err := del(ctx, f.alice, small("v1"), true)
+					expectForbidden(err)
+					expectNoDelete(ctx, "v1")
+				},
+				Entry("an access denial", op.ErrAccessDenied),
+				Entry("a fault, tags it could not read", fmt.Errorf("%w: tags unreadable", op.ErrInternalError)),
+				Entry("a refusal marked before verify_permission", op.BeforeVerify(op.ErrUserSuspended)),
+			)
+			It("is not evaluated for a requester the delete's permission refused and op.Run lets through, stricter than radosgw, whose bypass_perm stays true for it", func(ctx SpecContext) {
+				fake := bypassFake(func(*op.Request) bool { return true })
+				fake.VerifyBucketReturns(op.ErrAccessDenied)
+				f.env.Authz = fake
+				admin := f.alice
+				admin.Admin = true
+				_, err := del(ctx, admin, small("v1"), true)
+				expectForbidden(err)
+				Expect(fake.VerifyBucketOwnerOrPolicyCallCount()).To(BeZero())
+				expectNoDelete(ctx, "v1")
+			})
+		})
+	})
+
+	// Every version is under COMPLIANCE, so a check made where none belongs
+	// would read it and refuse the delete.
+	DescribeTable("reads nothing and checks nothing on a bucket without object lock",
+		func(ctx SpecContext, flags uint32) {
+			// Each key names the version its object has, or the one written last.
+			single := []meta.ObjKey{{Name: "d"}, {Name: "e", Instance: meta.NullInstance}, {Name: "g", Instance: "v1"}}
+			keys := []meta.ObjKey{{Name: "a"}, {Name: "b", Instance: meta.NullInstance}, {Name: "c", Instance: "v1"}}
+			for _, key := range slices.Concat(single, keys) {
+				f.putObject(ctx, meta.ObjKey{Name: key.Name}, []byte("x"), compliance())
+			}
+			f.setBucketFlags(ctx, flags)
+			if flags != 0 {
+				f.putObject(ctx, single[2], []byte("one"), compliance())
+				f.putObject(ctx, keys[2], []byte("one"), compliance())
+			}
+			w := watch()
+			fake := bypassFake(func(*op.Request) bool { return true })
+			f.env.Authz = fake
+			for _, key := range single {
+				_, err := del(ctx, f.alice, key, true)
+				Expect(err).NotTo(HaveOccurred(), "DeleteObject of %q", key.Instance)
+			}
+			Expect(multi(ctx, f.alice, true, keys...)).To(Equal(map[string]error{"a": nil, "b": nil, "c": nil}))
+			Expect(w.asked()).To(BeEmpty())
+			Expect(fake.VerifyBucketOwnerOrPolicyCallCount()).To(BeZero())
+			Expect(w.removed()).To(HaveLen(6))
+			for _, r := range w.removed() {
+				Expect(r.p.Expect).To(BeNil())
+				Expect(r.p.AssertEpoch).To(BeZero())
+			}
+			for _, key := range slices.Concat(single, keys) {
+				Expect(exists(ctx, key)).To(BeFalse(), "%v", key)
+			}
+		},
+		Entry("a versioned bucket", uint32(meta.BucketVersioned)),
+		Entry("a bucket whose versioning was never enabled", uint32(0)),
+	)
 })

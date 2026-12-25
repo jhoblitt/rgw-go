@@ -79,14 +79,6 @@ var _ = Describe("the tags a delete is checked with", cephtest.CheckCluster, fun
 				}
 				Expect(f.store.SetObjectAttrs(ctx, st, set, rm)).To(Succeed())
 			}
-			// at runs fn ahead of call n alone.
-			at := func(n int, fn func(ctx context.Context)) func(context.Context, int) {
-				return func(ctx context.Context, i int) {
-					if i == n {
-						fn(ctx)
-					}
-				}
-			}
 			BeforeEach(func(ctx SpecContext) {
 				f = newWriteSite(ctx)
 				judged = nil
@@ -196,7 +188,7 @@ var _ = Describe("the tags a delete is checked with", cephtest.CheckCluster, fun
 			})
 			It("are not judged again when the null version is gone by the removal, which leaves nothing to remove", func(ctx SpecContext) {
 				store(ctx, "", "", suspended)
-				w.beforeRemoval = at(0, func(ctx context.Context) {
+				w.beforeRemoval = onCall(0, func(ctx context.Context) {
 					_, err := f.store.DeleteObject(ctx, f.rec, k(meta.NullInstance), op.DeleteParams{})
 					Expect(err).NotTo(HaveOccurred())
 				})
@@ -221,7 +213,7 @@ var _ = Describe("the tags a delete is checked with", cephtest.CheckCluster, fun
 				// A suspended bucket's delete replaces the null version by a
 				// marker, and a null write after it fails once its data is
 				// stored, which the index then has no record of.
-				w.beforeRemoval = at(0, func(ctx context.Context) {
+				w.beforeRemoval = onCall(0, func(ctx context.Context) {
 					rec := *f.rec
 					rec.Info.Flags = suspended
 					_, err := f.store.DeleteObject(ctx, &rec, k(""), op.DeleteParams{})
@@ -310,7 +302,7 @@ var _ = Describe("the tags a delete is checked with", cephtest.CheckCluster, fun
 				It("are judged again, ahead of the lock, on the state read for the lock", func(ctx SpecContext) {
 					store(ctx, "", "", locked)
 					// The check reads the current version, then the null one, which the lock's read reads again.
-					w.beforeRead = at(2, func(ctx context.Context) { tag(ctx, meta.NullInstance, refusedTag, true) })
+					w.beforeRead = onCall(2, func(ctx context.Context) { tag(ctx, meta.NullInstance, refusedTag, true) })
 					err := del(ctx, f.alice, "")
 					Expect(err).To(MatchError(op.ErrAccessDenied))
 					Expect(op.AsError(err).Message).To(BeEmpty())
@@ -349,7 +341,7 @@ var _ = Describe("the tags a delete is checked with", cephtest.CheckCluster, fun
 				race := func(ctx context.Context, flags uint32, null string) {
 					GinkgoHelper()
 					store(ctx, "", "", 0)
-					w.beforeRemoval = at(0, func(ctx context.Context) {
+					w.beforeRemoval = onCall(0, func(ctx context.Context) {
 						tag(ctx, meta.NullInstance, null, false)
 						editBucket(ctx, f.store, func(rec *op.BucketRecord) { rec.Info.Flags = flags })
 					})
